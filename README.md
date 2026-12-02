@@ -92,18 +92,18 @@ python3 benchmarks/bench.py --backend whistle
 
 ### Shipped Backends (End-to-End Wall Time, Warm Median on Apple M4 Max)
 
-Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory) with **100% exact token parity** against `parakeet-mlx` across English, German, French, and 21 s clips:
+Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory) with **100% exact token parity** against `parakeet-mlx` across English, German, French, and 21 s clips (🟢 `< 20 ms` · 🔵 `20–30 ms` · 🟡 `30–65 ms` · 🔴 `> 80 ms`):
 
 | Clip | Python `parakeet-mlx` (FP32) | `ane-dictate` Parakeet `q8` (MLX GPU + CPU INT8) | `ane-dictate` Parakeet `fp16` (MLX GPU + CPU INT8) | `ane-dictate` Whistle (ANE + CPU INT8) |
 |---|---:|---:|---:|---:|
-| `0.5 s` | — | **6.0 ms** (`5.3` GPU + `0.6` CPU) | — | — |
-| `2.0 s` | — | **10.0 ms** (`9.3` GPU + `0.7` CPU) | — | — |
-| `7.4 s` (`say_en`) | 99.1 ms | **21.3 ms** (`17.3` GPU + `3.9` CPU) | 26.2 ms (`22.3` GPU + `3.9` CPU) | **17.2 ms** (`3.2` ANE + `13.8` CPU) |
-| `say_de` (~5.3 s) | — | **19.5 ms** (`16.9` GPU + `2.6` CPU) | 24.5 ms (`21.9` GPU + `2.6` CPU) | **19.0 ms** (`3.0` ANE + `15.8` CPU) |
-| `say_fr` (~4.7 s) | — | **16.5 ms** (`13.6` GPU + `2.9` CPU) | 20.0 ms (`17.1` GPU + `2.9` CPU) | **16.6 ms** (`3.0` ANE + `13.4` CPU) |
-| `20.9 s` (`long_en`) | — | **56.8 ms** (`44.8` GPU + `12.1` CPU) | 59.2 ms (`47.1` GPU + `12.1` CPU) | **58.7 ms** (`10.6` ANE + `47.2` CPU) |
-| **Cold load + warmup** | ~1.6 s | **~0.3–0.4 s** | **~0.3–0.4 s** | ~19 s (ANE MIL compile) |
-| **Resident RAM (RSS)** | — | **120–156 MB** | ~240 MB | ~140 MB |
+| `0.5 s` | — | 🟢 **6.0 ms** (`5.3` GPU + `0.6` CPU) | — | — |
+| `2.0 s` | — | 🟢 **10.0 ms** (`9.3` GPU + `0.7` CPU) | — | — |
+| `7.4 s` (`say_en`) | 🔴 99.1 ms | 🔵 **21.3 ms** (`17.3` GPU + `3.9` CPU) | 🔵 26.2 ms (`22.3` GPU + `3.9` CPU) | 🟢 **17.2 ms** (`3.2` ANE + `13.8` CPU) |
+| `say_de` (~5.3 s) | — | 🟢 **19.5 ms** (`16.9` GPU + `2.6` CPU) | 🔵 24.5 ms (`21.9` GPU + `2.6` CPU) | 🟢 **19.0 ms** (`3.0` ANE + `15.8` CPU) |
+| `say_fr` (~4.7 s) | — | 🟢 **16.5 ms** (`13.6` GPU + `2.9` CPU) | 🔵 20.0 ms (`17.1` GPU + `2.9` CPU) | 🟢 **16.6 ms** (`3.0` ANE + `13.4` CPU) |
+| `20.9 s` (`long_en`) | — | 🟡 **56.8 ms** (`44.8` GPU + `12.1` CPU) | 🟡 59.2 ms (`47.1` GPU + `12.1` CPU) | 🟡 **58.7 ms** (`10.6` ANE + `47.2` CPU) |
+| **Cold load (daemon boot)** | 🟡 ~1.6 s | 🟢 **~0.3–0.4 s** | 🟢 **~0.3–0.4 s** | 🔴 ~19 s (once at boot) |
+| **Resident RAM (RSS)** | — | 🟢 **120–156 MB** | 🔵 ~240 MB | 🟢 ~140 MB |
 | **Languages** | 25 European | 25 European (auto) | 25 European (auto) | 7 (EN/DE/FR/ES/IT/NL/PL) |
 
 *Quantizing Whistle's CPU decoder to per-row INT8 NEON SDOT + `vvexpf` softmax cut its decode time **1.8×** (`24.6 → 13.8 ms` on `say_en`, `84.5 → 47.2 ms` on `long_en`).*
@@ -112,12 +112,12 @@ Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory) with
 
 We also compiled all 24 real FastConformer layers of Parakeet TDT 0.6B v3 directly onto the M4 Max ANE in **one single session** (after empirically probing `_ANEInMemoryModel` up to its `4 GiB − 1 B` ceiling and upstreaming fixes to `paoloanzn/ane-native`):
 
-| Encoder Variant (Real Weights) | Weights | Cold Compile / Load | `say_en` (`T=93`) | `say_de` (`T=66`) | `say_fr` (`T=59`) | `long_en` (`T=262`) | Rel L2 vs FP32 | Tokens vs FP32 |
+| Encoder Variant (Real Weights) | Weights | Cold Compile (once at boot) | `say_en` (`T=93`) | `say_de` (`T=66`) | `say_fr` (`T=59`) | `long_en` (`T=262`) | Rel L2 vs FP32 | Tokens vs FP32 |
 |---|---:|---|---:|---:|---:|---:|---:|---|
-| ANE FP16 (24 layers only, padded `T=96/264`) | 1153 MiB | 5.1 s / 10.0 s | 13.0 ms | 13.0 ms | 13.0 ms | 60.4 ms | 2.15–6.22% | **100% identical** |
-| **ANE W8A16 INT8** (`constexpr_affine_dequantize`) | **578 MiB** | 4.6 s / 8.3 s | **12.4 ms** | **12.3 ms** | **12.1 ms** | **53.7 ms** | 2.96–9.79% | **100% identical** |
-| MLX GPU `fp16` (full encoder incl. mel + subsampling) | ~1200 MiB | **0.27 s** | 22.3 ms | 21.9 ms | 17.1 ms | **47.1 ms** | **0.16–0.90%** | **100% identical** |
-| **MLX GPU `q8`** (full encoder, shipped default) | **~600 MiB** | **0.26 s** | 18.0 ms | 16.9 ms | 13.6 ms | 50.2 ms | — | **100% identical** |
+| ANE FP16 (24 layers only, padded `T=96/264`) | 1153 MiB | 🟡 5.1 s / 10.0 s | 🟢 13.0 ms | 🟢 13.0 ms | 🟢 13.0 ms | 🟡 60.4 ms | 🟡 2.15–6.22% | 🟢 **100% identical** |
+| **ANE W8A16 INT8** (`constexpr_affine_dequantize`) | **578 MiB** | 🟡 4.6 s / 8.3 s | 🟢 **12.4 ms** | 🟢 **12.3 ms** | 🟢 **12.1 ms** | 🟡 **53.7 ms** | 🟡 2.96–9.79% | 🟢 **100% identical** |
+| MLX GPU `fp16` (full encoder incl. mel + subsampling) | ~1200 MiB | 🟢 **0.27 s** | 🔵 22.3 ms | 🔵 21.9 ms | 🟢 17.1 ms | 🟡 **47.1 ms** | 🟢 **0.16–0.90%** | 🟢 **100% identical** |
+| **MLX GPU `q8`** (full encoder, shipped default) | **~600 MiB** | 🟢 **0.26 s** | 🟢 18.0 ms | 🟢 16.9 ms | 🟢 13.6 ms | 🟡 50.2 ms | — | 🟢 **100% identical** |
 
 ## How It Works
 
