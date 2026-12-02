@@ -27,7 +27,7 @@ namespace mx = mlx::core;
 constexpr int mels = 128, n_fft = 512, window = 400, hop = 160, bins = n_fft / 2 + 1;
 constexpr float preemphasis = 0.97f, log_guard = 1e-5f, norm_eps = 1e-5f;
 constexpr int d_model = 1024, heads = 8, head_dim = d_model / heads, layers = 24, ff_dim = 4 * d_model, kernel = 9;
-constexpr int sub_channels = 256, sub_freq = mels / 8;
+constexpr int sub_channels = 256, sub_freq = mels / 8, max_pos_t = 400;
 constexpr int pred_dim = 640, joint_dim = 640, vocab = 8192, blank = vocab, lstm_layers = 2;
 constexpr std::array<int, 5> durations{0, 1, 2, 3, 4};
 constexpr int outputs = vocab + 1 + int(durations.size());
@@ -115,7 +115,7 @@ struct Norm {
 
 struct Layer {
     Norm ff1_norm, att_norm, conv_norm, ff2_norm, out_norm;
-    Linear ff1_up, ff1_down, q, k, v, out, pos, pw1, pw2, ff2_up, ff2_down;
+    Linear ff1_up, ff1_down, qkv, out, pos, pw1, pw2, ff2_up, ff2_down;
     mx::array pos_bias_u, pos_bias_v, dw_weight, dw_bias; // the depthwise conv with BatchNorm folded in
 };
 
@@ -266,7 +266,7 @@ std::vector<float> slaney_filterbank() {
 }
 
 struct Model {
-    mx::array filterbank, window;
+    mx::array filterbank, window, pos_table; // pos_table: [1][2*max_pos_t-1][d_model], pre-scaled by 1/sqrt(head_dim)
     std::vector<mx::array> sub_weight, sub_bias; // pre_encode.conv.{0,2,3,5,6}
     Linear sub_out;
     std::vector<Layer> layers;
@@ -293,6 +293,20 @@ mx::array hann() {
     for (int i = 0; i < window; ++i)
         w[size_t(i)] = float(0.5 - 0.5 * std::cos(2 * M_PI * i / window));
     return mx::array(w.data(), {n_fft}, mx::float32);
+}
+
+// Relative positions T-1 .. -(T-1) as sinusoids [1][2T-1][d_model], pre-scaled by 1/sqrt(head_dim).
+mx::array build_positions(int t) {
+    const float inv_sqrt_d = 1.f / std::sqrt(float(head_dim));
+    const auto position = mx::expand_dims(mx::arange(double(t - 1), double(-t), -1.0, mx::float32), 1);
+    const auto inverse =
+        mx::exp(mx::arange(0.0, double(d_model), 2.0, mx::float32) * mx::array(float(-std::log(10000.0) / d_model)));
+    const auto angle = position * inverse;
+    const auto table = mx::astype(
+        mx::reshape(mx::stack({mx::sin(angle), mx::cos(angle)}, -1), {1, 2 * t - 1, d_model}) * mx::array(inv_sqrt_d),
+        compute);
+    mx::eval(table);
+    return table;
 }
 
 Model load(const std::string &dir, Precision precision) {
@@ -343,6 +357,15 @@ Model load(const std::string &dir, Precision precision) {
         const auto mean = w.take(p + "conv.batch_norm.running_mean", {d_model});
         const auto var = w.take(p + "conv.batch_norm.running_var", {d_model});
         const auto scale = gamma * mx::rsqrt(var + mx::array(1e-5f));
+        const auto qkv = mx::concatenate({w.take(p + "self_attn.linear_q.weight", {d_model, d_model}),
+                                          w.take(p + "self_attn.linear_k.weight", {d_model, d_model}),
+                                          w.take(p + "self_attn.linear_v.weight", {d_model, d_model})},
+                                         0);
+        // The 0.5 Macaron residual scale folds losslessly into the bias-free down-projection weights.
+        auto ff1_down = Linear(w.take(p + "feed_forward1.linear2.weight", {d_model, ff_dim}) * mx::array(0.5f),
+                               std::nullopt, bits);
+        auto ff2_down = Linear(w.take(p + "feed_forward2.linear2.weight", {d_model, ff_dim}) * mx::array(0.5f),
+                               std::nullopt, bits);
         layers_list.push_back(Layer{
             norm(p + "norm_feed_forward1"),
             norm(p + "norm_self_att"),
@@ -350,16 +373,14 @@ Model load(const std::string &dir, Precision precision) {
             norm(p + "norm_feed_forward2"),
             norm(p + "norm_out"),
             linear(p + "feed_forward1.linear1", ff_dim, d_model, false, bits),
-            linear(p + "feed_forward1.linear2", d_model, ff_dim, false, bits),
-            linear(p + "self_attn.linear_q", d_model, d_model, false, bits),
-            linear(p + "self_attn.linear_k", d_model, d_model, false, bits),
-            linear(p + "self_attn.linear_v", d_model, d_model, false, bits),
+            std::move(ff1_down),
+            Linear(qkv, std::nullopt, bits),
             linear(p + "self_attn.linear_out", d_model, d_model, false, bits),
             linear(p + "self_attn.linear_pos", d_model, d_model, false, bits),
             pointwise(p + "conv.pointwise_conv1", 2 * d_model, d_model),
             pointwise(p + "conv.pointwise_conv2", d_model, d_model),
             linear(p + "feed_forward2.linear1", ff_dim, d_model, false, bits),
-            linear(p + "feed_forward2.linear2", d_model, ff_dim, false, bits),
+            std::move(ff2_down),
             cast(w.take(p + "self_attn.pos_bias_u", {heads, head_dim})),
             cast(w.take(p + "self_attn.pos_bias_v", {heads, head_dim})),
             cast(w.take(p + "conv.depthwise_conv.weight", {d_model, kernel, 1}) * mx::reshape(scale, {d_model, 1, 1})),
@@ -383,6 +404,7 @@ Model load(const std::string &dir, Precision precision) {
     const auto bank = slaney_filterbank();
     return Model{mx::array(bank.data(), {mels, bins}, mx::float32),
                  hann(),
+                 build_positions(max_pos_t),
                  std::move(sub_weight),
                  std::move(sub_bias),
                  std::move(sub_out),
@@ -395,7 +417,6 @@ Model load(const std::string &dir, Precision precision) {
 class Parakeet final : public Transcriber {
     Model m_;
 
-    static mx::array scalar(float v) { return mx::array(v, compute); }
     static mx::array silu(const mx::array &x) { return x * mx::sigmoid(x); }
 
     // Normalized log-mel [1][frames][mels] in float32, as parakeet_mlx.audio.get_logmel.
@@ -423,14 +444,11 @@ class Parakeet final : public Transcriber {
         return mx::expand_dims(mx::transpose((mel - mean) / (deviation + mx::array(norm_eps))), 0);
     }
 
-    // Relative positions T-1 .. -(T-1) as sinusoids [1][2T-1][d_model], sin at even and cos at odd channels.
+    // Slices the precomputed pre-scaled sinusoidal table for length t (falls back dynamically only beyond max_pos_t).
     mx::array positions(int t) const {
-        const auto position = mx::expand_dims(mx::arange(double(t - 1), double(-t), -1.0, mx::float32), 1);
-        const auto inverse = mx::exp(mx::arange(0.0, double(d_model), 2.0, mx::float32) *
-                                     mx::array(float(-std::log(10000.0) / d_model)));
-        const auto angle = position * inverse;
-        return mx::astype(mx::reshape(mx::stack({mx::sin(angle), mx::cos(angle)}, -1), {1, 2 * t - 1, d_model}),
-                          compute);
+        if (t <= max_pos_t)
+            return mx::slice(m_.pos_table, {0, max_pos_t - t, 0}, {1, max_pos_t + t - 1, d_model});
+        return build_positions(t);
     }
 
     // Transformer-XL attention with relative positions (RelPositionMultiHeadAttention).
@@ -439,17 +457,16 @@ class Parakeet final : public Transcriber {
         const float scale = 1.f / std::sqrt(float(head_dim));
         const auto split = [&](const mx::array &a, int len) { return mx::reshape(a, {1, len, heads, head_dim}); };
         const auto heads_first = [](const mx::array &a) { return mx::transpose(a, {0, 2, 1, 3}); };
-        const auto q = split(l.q(x), t);
-        const auto k = heads_first(split(l.k(x), t)), v = heads_first(split(l.v(x), t));
+        const auto qkv = mx::split(l.qkv(x), 3, -1);
+        const auto q = split(qkv[0], t);
+        const auto k = heads_first(split(qkv[1], t)), v = heads_first(split(qkv[2], t));
         const auto p = heads_first(split(l.pos(pos), 2 * t - 1));
         const auto q_u = heads_first(q + l.pos_bias_u), q_v = heads_first(q + l.pos_bias_v);
-        // rel_shift: score (i, j) takes column j + T-1 - i of q_v p^T, so a strided view of its rows replaces
-        // the pad-reshape-slice of the reference.
+        // rel_shift: score (i, j) takes column j + T-1 - i of q_v p^T, where p is already scaled by 1/sqrt(head_dim).
         const auto bd_full = mx::contiguous(mx::matmul(q_v, mx::swapaxes(p, -2, -1)));
-        const auto bd =
-            mx::as_strided(bd_full, {1, heads, t, t},
-                           {int64_t(heads) * t * (2 * t - 1), int64_t(t) * (2 * t - 1), 2 * t - 2, 1}, size_t(t - 1)) *
-            scalar(scale);
+        const auto bd = mx::as_strided(bd_full, {1, heads, t, t},
+                                       {int64_t(heads) * t * (2 * t - 1), int64_t(t) * (2 * t - 1), 2 * t - 2, 1},
+                                       size_t(t - 1));
         const auto o = mx::fast::scaled_dot_product_attention(q_u, k, v, scale, -1, "array", bd);
         return l.out(mx::reshape(heads_first(o), {1, t, d_model}));
     }
@@ -464,10 +481,10 @@ class Parakeet final : public Transcriber {
     }
 
     mx::array block(const Layer &l, mx::array x, const mx::array &pos) const {
-        x = x + scalar(0.5f) * l.ff1_down(silu(l.ff1_up(l.ff1_norm(x))));
+        x = x + l.ff1_down(silu(l.ff1_up(l.ff1_norm(x))));
         x = x + attention(l, l.att_norm(x), pos);
         x = x + convolution(l, l.conv_norm(x));
-        x = x + scalar(0.5f) * l.ff2_down(silu(l.ff2_up(l.ff2_norm(x))));
+        x = x + l.ff2_down(silu(l.ff2_up(l.ff2_norm(x))));
         return l.out_norm(x);
     }
 
