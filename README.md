@@ -41,24 +41,24 @@ python3 benchmarks/bench.py --backend parakeet --precision q8
 
 Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory) with 100% exact transcript parity against `parakeet-mlx` across English, German, French, and 21 s clips:
 
-| Clip | Python `parakeet-mlx` (FP32) | `ane-dictate` Parakeet `q8` (GPU + CPU INT8) | `ane-dictate` Whistle (ANE + CPU FP16) |
+| Clip | Python `parakeet-mlx` (FP32) | `ane-dictate` Parakeet `q8` (GPU + CPU INT8) | `ane-dictate` Whistle (ANE + CPU INT8) |
 |---|---:|---:|---:|
-| `0.5 s` | — | **6.0 ms** (`5.3` GPU + `0.6` CPU) | **15.2 ms** (`3.1` ANE + `12.0` CPU) |
-| `2.0 s` | — | **10.0 ms** (`9.3` GPU + `0.7` CPU) | **33.5 ms** (`3.0` ANE + `30.3` CPU) |
-| `7.4 s` (`say_en`) | 99.1 ms | **21.3 ms** (`17.3` GPU + `3.9` CPU) | **71.3 ms** (`3.0` ANE + `67.9` CPU) |
-| `20.9 s` (`long_en`) | — | **56.8 ms** (`44.8` GPU + `12.1` CPU) | **228.6 ms** (`10.9` ANE + `216.6` CPU) |
+| `0.5 s` | — | **6.0 ms** (`5.3` GPU + `0.6` CPU) | **—** |
+| `2.0 s` | — | **10.0 ms** (`9.3` GPU + `0.7` CPU) | **—** |
+| `7.4 s` (`say_en`) | 99.1 ms | **21.3 ms** (`17.3` GPU + `3.9` CPU) | **17.2 ms** (`3.2` ANE + `13.8` CPU) |
+| `20.9 s` (`long_en`) | — | **56.8 ms** (`44.8` GPU + `12.1` CPU) | **58.7 ms** (`10.6` ANE + `47.2` CPU) |
 | **Cold load + warmup** | ~1.6 s (first pass) | **~0.4 s** (warm on first press) | **~19 s** (ANE MIL compile) |
 | **Resident RAM (RSS)** | — | **120 MB** (`q8` / `q4`) | ~140 MB |
 | **Languages** | 25 European | 25 European (auto-detected) | 7 (EN/DE/FR/ES/IT/NL/PL) |
 
 ### Why Parakeet runs on Metal GPU + CPU INT8 SDOT while Whistle runs on ANE
 
-This project started by compiling [Whistle](https://huggingface.co/Cactus-Compute/whistle) directly onto the Apple Neural Engine via a custom MIL 1.3 / MILBlob v2 compiler ([scripts/ir.py](scripts/ir.py), [scripts/export.py](scripts/export.py)) and [ane-native](https://github.com/avion23/ane-native). Whistle's ANE encoder is blazingly fast (**3.0 ms**), but its 80M parameter size limits accuracy and 96% of total time sits in its autoregressive CPU decoder.
+This project started by compiling [Whistle](https://huggingface.co/Cactus-Compute/whistle) directly onto the Apple Neural Engine via a custom MIL 1.3 / MILBlob v2 compiler ([scripts/ir.py](scripts/ir.py), [scripts/export.py](scripts/export.py)) and [ane-native](https://github.com/avion23/ane-native). Whistle's ANE encoder takes **3.0 ms**, and quantizing its CPU decoder projections to per-row INT8 NEON SDOT (`vdotq_s32`) + vectorized `vvexpf` softmax cut its decode time **1.8×** (`24.6 → 13.8 ms` on 7.4 s, `84.5 → 47.2 ms` on 20.9 s).
 
-When adding **NVIDIA Parakeet TDT 0.6B v3** (604M parameters, far higher accuracy), benchmarking Parakeet-shaped FastConformer blocks directly on the ANE revealed the hardware roofline:
+When adding **NVIDIA Parakeet TDT 0.6B v3** (604M parameters, far higher accuracy), hardware probes of 24-layer Parakeet FastConformer stacks directly on the M4 Max ANE showed:
 
-1. **ANE weight-streaming floor (~110 GB/s):** Parakeet's 604M FP16 encoder weights total 1.21 GB → **≥11 ms minimum** on ANE regardless of clip length (versus **5.3 ms** on Metal GPU for a 0.5 s streaming window), plus ≥5 chained ANE sessions (256 MiB weight cap), static bucket shapes, FP16 accumulation drift, and ~19 s compilation.
-2. **Metal GPU encoder hits 82–92% of MLX GEMM roof:** Fused QKV projections, precomputed pre-scaled sinusoidal relative positions, folded 0.5× Macaron residual scales, BatchNorm-folded depthwise convolutions, and `mlx::core::compile(..., shapeless=true)` reach **7.6–9.5 TFLOPS** on M4 Max.
+1. **ANE single-session capacity & INT8 roofline:** Raising `ane-native`'s 256 MiB software cap shows M4 Max accepts a single MILBlob up to `4 GiB − 1 B`, compiling a full 24-layer INT8 (`constexpr_affine_dequantize`, 576 MiB) Parakeet stack in **3.2 s** and running **5.1 ms** at `T=7` and **10.7 ms** at `T=88` (~120 GB/s weight streaming, on-the-fly dequant into FP16 MACs). However, at `T=262` ANE slows to **52.3 ms** (slower than Metal GPU), requires static bucket shapes, and accumulates **2.3–4.6% FP16/INT8 drift** across 24 conformer layers (WER on real weights unverified).
+2. **Metal GPU encoder hits 82–92% of MLX GEMM roof:** Fused QKV projections, precomputed pre-scaled sinusoidal relative positions, folded 0.5× Macaron residual scales, BatchNorm-folded depthwise convolutions, and `mlx::core::compile(..., shapeless=true)` reach **7.6–9.5 TFLOPS** on M4 Max with **100% exact token parity**, dynamic sequence lengths, and 0.4 s cold start.
 3. **Why the TDT decoder runs on CPU (not GPU):** Greedy TDT decoding executes one small GEMV (`[8198×640]` + 2-layer LSTM) per step with data-dependent duration skips. On the GPU, per-step Metal command-buffer syncs cost 12.8–41.2 ms. Moving the decoder to CPU with **per-row symmetric INT8 NEON SDOT (`vdotq_s32`)** shrinks its working set to **~12 MB** (fitting entirely inside one 16 MB P-core L2 cache) across `min(6, P-cores)` interactive GCD lanes — cutting decode time **3.6×** (`12.8 ms → 3.5 ms` on 7.4 s, `41.2 ms → 12.0 ms` on 20.9 s) with **100% exact token parity**.
 
 ## Architecture
@@ -75,7 +75,7 @@ When adding **NVIDIA Parakeet TDT 0.6B v3** (604M parameters, far higher accurac
              │              ▼                               ▼
              │     Parakeet TDT 0.6B v3 (default)    Whistle 80M (--backend whistle)
              │     • Metal/MLX FastConformer (q8)    • Custom MIL 1.3 / MILBlob v2 on ANE
-             │     • CPU INT8 NEON SDOT TDT decoder  • FP16 NEON CPU decoder (Kronecker MLP)
+             │     • CPU INT8 NEON SDOT TDT decoder  • CPU INT8 NEON SDOT decoder (Kronecker MLP)
              │              └───────────────┬───────────────┘
              │                              ▼
              │                      LocalAgreement-2
