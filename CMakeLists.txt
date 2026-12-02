@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ane_dictate VERSION 0.5.1 LANGUAGES CXX OBJCXX)
+project(ane_dictate VERSION 0.6.0 LANGUAGES CXX OBJCXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "ane-dictate requires macOS on Apple silicon (arm64)")
 endif()
