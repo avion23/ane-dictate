@@ -137,10 +137,15 @@ void Hotkeys::run() {
     const void *keys[] = {kAXTrustedCheckOptionPrompt}, *values[] = {kCFBooleanTrue};
     const Owned<CFDictionaryRef> prompt(CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
                                                            &kCFTypeDictionaryValueCallBacks));
+    const auto try_tap = [&] {
+        return CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), on_event, this);
+    };
     if (!AXIsProcessTrustedWithOptions(prompt.get())) {
         std::fprintf(stderr,
                      "ane-dictate: waiting for Accessibility permission for %s in System Settings -> "
-                     "Privacy & Security -> Accessibility (hotkeys activate automatically once granted)\n",
+                     "Privacy & Security -> Accessibility (hotkeys activate automatically once granted; "
+                     "run 'brew services restart ane-dictate' if macOS caches the prior state)\n",
                      executable().c_str());
         std::unique_lock lock(stop_mutex_);
         while (!stop_) {
@@ -149,14 +154,15 @@ void Hotkeys::run() {
                 return;
             if (AXIsProcessTrusted())
                 break;
+            if ((tap_ = try_tap()))
+                break;
         }
     }
     if (stop_)
         return;
     // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
     for (int attempt = 0; !stop_ && !tap_; ++attempt) {
-        tap_ = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-                                CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), on_event, this);
+        tap_ = try_tap();
         if (tap_)
             break;
         if (attempt == 0)
@@ -169,6 +175,7 @@ void Hotkeys::run() {
     const Owned<CFRunLoopSourceRef> source(CFMachPortCreateRunLoopSource(nullptr, tap_, 0));
     CFRunLoopAddSource(CFRunLoopGetCurrent(), source.get(), kCFRunLoopCommonModes);
     CGEventTapEnable(tap_, true);
+    attached_.store(true, std::memory_order_relaxed);
     std::fputs("ane-dictate: hotkeys F18 / Ctrl+Cmd+D toggle live dictation, Escape cancels\n", stderr);
     // Retained so the destructor may stop it even while this thread exits.
     CFRetain(CFRunLoopGetCurrent());

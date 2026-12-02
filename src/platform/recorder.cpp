@@ -1,6 +1,7 @@
 #include "platform/recorder.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <stdexcept>
@@ -27,11 +28,19 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     auto &r = *static_cast<Recorder *>(self);
     const auto *pcm = static_cast<const int16_t *>(buffer->mAudioData);
     const size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
+    double sum_sq = 0.0;
     {
         const std::lock_guard lock(r.mutex_);
         const size_t keep = std::min(n, max_record_samples - r.samples_.size());
-        std::transform(pcm, pcm + keep, std::back_inserter(r.samples_), [](int16_t s) { return float(s) / 32768.f; });
+        r.samples_.reserve(r.samples_.size() + keep);
+        for (size_t i = 0; i < keep; ++i) {
+            const float s = float(pcm[i]) / 32768.f;
+            r.samples_.push_back(s);
+            sum_sq += double(s) * s;
+        }
     }
+    if (r.on_level_ && n > 0)
+        r.on_level_(float(std::sqrt(sum_sq / double(n))));
     if (r.recording_)
         AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
 }

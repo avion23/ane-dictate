@@ -175,11 +175,18 @@ class Live {
             engine_.owner = Owner::live;
         }
         active_ = true;
-        if (hud_)
-            hud_->set(HudState::listening);
+        const std::string_view tag =
+            std::strcmp(engine_.transcriber.encoder_device(), "ANE") == 0 ? "ANE" : "MLX";
+        if (hud_) {
+            HudTelemetry t{};
+            t.backend = tag;
+            t.rms = 0.f;
+            hud_->set(HudState::listening, t);
+        }
         std::fputs("ane-dictate: live dictation started\n", stderr);
         Agreement agreement;
         size_t offset = 0, seen = 0, recorded = 0; // window start; window samples at last transcript; total seen samples
+        float last_latency_ms = -1.f;
         auto last_audio = Clock::now();
         for (auto next = Clock::now() + live_tick;; next = std::max(next + live_tick, Clock::now())) {
             switch (take(next)) {
@@ -187,13 +194,14 @@ class Live {
             case Request::cancel:
                 return cancel();
             case Request::toggle:
-                return finish(agreement, offset);
+                return finish(agreement, offset, tag, last_latency_ms);
             case Request::none:
                 break;
             }
             std::string text;
             float pending_conf = -1.f;
             bool stalled = false;
+            bool active_speech = false;
             {
                 const std::lock_guard lock(engine_.mutex);
                 if (engine_.owner != Owner::live) {
@@ -229,12 +237,21 @@ class Live {
                         offset += window.size();
                         seen = 0;
                     }
+                    if (hud_) {
+                        HudTelemetry t{};
+                        t.latency_ms = last_latency_ms;
+                        t.backend = tag;
+                        hud_->set(HudState::listening, t);
+                    }
                     continue;
                 } else {
+                    active_speech = true;
                     seen = window.size();
                     if (window.size() <= window_limit) {
                         const bool settled = trailing_silence(window, live_pause);
                         const auto timed = engine_.transcriber.words(window, engine_.language);
+                        const auto &tm = engine_.transcriber.timing();
+                        last_latency_ms = float(tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
                         std::vector<std::string> words;
                         std::vector<size_t> ends;
                         words.reserve(timed.size());
@@ -279,6 +296,9 @@ class Live {
                         text = advance(agreement, is_silent(first)
                                                       ? std::string()
                                                       : engine_.transcribe(first, engine_.language, "live window"));
+                        const auto &tm = engine_.transcriber.timing();
+                        if (tm.chunks > 0)
+                            last_latency_ms = float(tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
                         offset += cut;
                         seen = 0;
                     }
@@ -294,7 +314,14 @@ class Live {
                         preview += ' ';
                     preview += word;
                 }
-                hud_->set(HudState::listening, preview, pending_conf);
+                HudTelemetry t{};
+                t.preview = preview;
+                t.confidence = pending_conf;
+                t.latency_ms = last_latency_ms;
+                t.backend = tag;
+                const HudState next_state =
+                    (!preview.empty() || active_speech) ? HudState::speaking : HudState::listening;
+                hud_->set(next_state, t);
             }
         }
     }
@@ -314,7 +341,7 @@ class Live {
         }
     }
 
-    void finish(Agreement &agreement, size_t offset) {
+    void finish(Agreement &agreement, size_t offset, std::string_view tag, float last_latency_ms) {
         std::string rest;
         {
             const std::lock_guard lock(engine_.mutex);
@@ -326,13 +353,25 @@ class Live {
             }
             auto samples = engine_.recorder.stop();
             engine_.owner = Owner::none;
-            if (hud_)
-                hud_->set(HudState::hidden);
             samples.erase(samples.begin(), samples.begin() + std::ptrdiff_t(std::min(offset, samples.size())));
-            if (!is_silent(samples))
+            if (!is_silent(samples)) {
                 rest = engine_.transcribe(samples, engine_.language, "live dictation");
+                const auto &tm = engine_.transcriber.timing();
+                if (tm.chunks > 0)
+                    last_latency_ms = float(tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
+            }
         }
-        type(flush(agreement, rest));
+        const std::string emitted = flush(agreement, rest);
+        type(emitted);
+        if (hud_) {
+            HudTelemetry t{};
+            t.preview = trim(emitted);
+            t.latency_ms = last_latency_ms;
+            t.backend = tag;
+            t.rms = 0.f;
+            t.auto_hide_ms = 450;
+            hud_->set(HudState::committing, t);
+        }
         active_ = false;
         std::fputs("ane-dictate: live dictation stopped\n", stderr);
     }
@@ -365,6 +404,7 @@ class Live {
 struct Daemon {
     Engine &engine;
     Hud *hud = nullptr;
+    const Hotkeys *hotkeys = nullptr;
 
     std::string handle(std::string_view line) {
         const auto [command, rest] = head(trim(line));
@@ -416,8 +456,12 @@ struct Daemon {
                 hud->set(HudState::hidden);
             return "OK";
         }
-        if (command == "STATUS")
-            return engine.owner != Owner::none ? "OK recording" : "OK idle";
+        if (command == "STATUS") {
+            std::string status = engine.owner != Owner::none ? "OK recording" : "OK idle";
+            if (hotkeys && !hotkeys->attached())
+                status += " (waiting for Accessibility)";
+            return status;
+        }
         throw std::runtime_error("unknown command '" + std::string(command) + "'");
     }
 
@@ -499,11 +543,17 @@ void serve(const ServeOptions &options) {
         serve_loop();
         return;
     }
-    // Destroyed in reverse: the tap stops calling Live, Live finishes before Hud closes on the main thread.
+    // Destroyed in reverse: tap stops calling Live, Live & callback clear finish before Hud closes on the main thread.
     Hud hud;
+    struct ClearLevel {
+        Recorder &r;
+        ~ClearLevel() { r.set_level_callback({}); }
+    } clear_level{recorder};
+    recorder.set_level_callback([&hud](float rms) { hud.set_level(rms); });
     daemon.hud = &hud;
     Live live(engine, &hud);
     Hotkeys hotkeys([&live](Hotkey key) { return live.on_key(key); });
+    daemon.hotkeys = &hotkeys;
     std::exception_ptr loop_error;
     std::thread server_thread([&] {
         try {

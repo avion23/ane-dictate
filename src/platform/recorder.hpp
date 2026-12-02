@@ -4,6 +4,7 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -19,6 +20,7 @@ class Recorder {
     std::atomic<bool> recording_{false};
     mutable std::mutex mutex_;
     std::vector<float> samples_; // guarded by mutex_
+    std::function<void(float)> on_level_;
 
     static void on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,
                          const AudioStreamPacketDescription *);
@@ -29,6 +31,9 @@ class Recorder {
     Recorder(const Recorder &) = delete;
     Recorder &operator=(const Recorder &) = delete;
     ~Recorder() { close(); }
+
+    // Optional real-time RMS callback (invoked on the AudioQueue thread every ~40 ms); set before start().
+    void set_level_callback(std::function<void(float)> cb) { on_level_ = std::move(cb); }
 
     // Throws std::runtime_error if already recording or the input queue cannot start.
     void start();

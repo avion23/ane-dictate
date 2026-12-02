@@ -28,6 +28,7 @@ class Hotkeys {
     std::mutex stop_mutex_;
     std::condition_variable stop_cv_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> attached_{false};
     std::atomic<CFRunLoopRef> loop_{nullptr};
     std::thread thread_;
     int64_t swallow_up_ = -1; // keycode whose next keyUp belongs to a swallowed keyDown (tap thread only)
@@ -41,5 +42,6 @@ class Hotkeys {
     Hotkeys(const Hotkeys &) = delete;
     Hotkeys &operator=(const Hotkeys &) = delete;
     ~Hotkeys();
+    bool attached() const { return attached_.load(std::memory_order_relaxed); }
 };
 } // namespace dictate
