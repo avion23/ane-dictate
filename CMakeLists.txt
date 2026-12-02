@@ -40,8 +40,8 @@ if(ANE_DICTATE_MLX)
   endif()
 endif()
 
-add_executable(ane-dictate src/main.cpp src/server.cpp src/audio.cpp src/stream.cpp src/macos.cpp src/hud.mm
-  src/transcriber.cpp src/backend_whistle.cpp src/frontend.cpp src/encoder.cpp src/decoder.cpp)
+add_executable(ane-dictate src/main.cpp src/config.cpp src/server.cpp src/audio.cpp src/stream.cpp src/macos.cpp
+  src/hud.mm src/transcriber.cpp src/backend_whistle.cpp src/frontend.cpp src/encoder.cpp src/decoder.cpp)
 set_source_files_properties(src/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_definitions(ane-dictate PRIVATE ACCELERATE_NEW_LAPACK ANE_DICTATE_VERSION="${PROJECT_VERSION}")
 if(ANE_DICTATE_MLX AND MLX_FOUND)
@@ -76,6 +76,11 @@ target_include_directories(audio-test PRIVATE src)
 target_compile_options(audio-test PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
 target_link_libraries(audio-test PRIVATE "-framework AudioToolbox")
 add_test(NAME audio COMMAND audio-test)
+
+add_executable(config-test tests/config_test.cpp src/config.cpp)
+target_include_directories(config-test PRIVATE src)
+target_compile_options(config-test PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
+add_test(NAME config COMMAND config-test)
 
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES scripts/export.py scripts/ir.py scripts/reference.py scripts/keymap.py

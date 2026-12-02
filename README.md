@@ -99,7 +99,23 @@ ane-dictate transcribe [--backend ...] CLIP.wav   # mono 16 kHz PCM16 or float32
 ane-dictate --version
 ```
 
-Environment variables: `ANE_DICTATE_BACKEND` (`parakeet` or `whistle`), `ANE_DICTATE_PRECISION` (`q8`, `fp16`, `q4`), `ANE_DICTATE_MODEL`, `ANE_DICTATE_SOCKET`.
+Environment variables: `ANE_DICTATE_BACKEND` (`parakeet` or `whistle`), `ANE_DICTATE_PRECISION` (`q8`, `fp16`, `q4`), `ANE_DICTATE_MODEL`, `ANE_DICTATE_SOCKET`, `ANE_DICTATE_CONFIG`.
+
+### Configuration File
+
+Configure the background service persistently (survives `brew upgrade`) in `~/.config/ane-dictate/config` (`$XDG_CONFIG_HOME/ane-dictate/config`, or `$ANE_DICTATE_CONFIG`):
+
+```ini
+# Precedence: CLI flags > environment variables > config file > defaults
+backend   = parakeet   # parakeet | whistle
+precision = q8         # q8 | fp16 | q4 (parakeet only)
+lang      = auto       # auto | en | de | fr | es | it | nl | pl
+hotkey    = true       # true | false
+# model   = ~/Library/Application Support/ane-dictate/parakeet
+# socket  = ~/run/ane-dictate.sock
+```
+
+Apply changes with `brew services restart ane-dictate` and verify with `ane-dictate doctor`.
 
 ### Unix Socket Protocol
 

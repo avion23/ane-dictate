@@ -24,7 +24,7 @@ class AneDictate < Formula
   end
 
   service do
-    run [opt_bin/"ane-dictate", "serve", "--backend", "parakeet", "--precision", "q8"]
+    run [opt_bin/"ane-dictate", "serve"]
     keep_alive crashed: true
     process_type :interactive
     log_path var/"log/ane-dictate.log"
