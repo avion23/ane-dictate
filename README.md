@@ -155,7 +155,7 @@ ctest --test-dir build --output-on-failure
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a PR, please run all 4 test targets cleanly with `-Wall -Wextra -Wpedantic`:
+Issues and pull requests are welcome. Before opening a PR, please run all 5 test targets cleanly with `-Wall -Wextra -Wpedantic`:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
