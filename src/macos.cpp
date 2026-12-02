@@ -43,13 +43,49 @@ std::string executable() {
         return "ane-dictate";
     return realpath(path, resolved) ? resolved : path;
 }
+
+// `text` without the bytes that are not part of a well-formed UTF-8 sequence (RFC 3629: no overlong forms, no
+// surrogates, nothing above U+10FFFF).
+std::string well_formed(std::string_view text) {
+    std::string out;
+    const auto byte = [&](size_t i) { return i < text.size() ? static_cast<unsigned char>(text[i]) : 0u; };
+    for (size_t at = 0; at < text.size();) {
+        const unsigned lead = byte(at);
+        const size_t length = lead < 0x80                    ? 1
+                              : lead >= 0xC2 && lead <= 0xDF ? 2
+                              : (lead & 0xF0) == 0xE0        ? 3
+                              : lead >= 0xF0 && lead <= 0xF4 ? 4
+                                                             : 0;
+        // The second byte's range excludes overlong forms, surrogates and code points above U+10FFFF.
+        const unsigned lo = lead == 0xE0 ? 0xA0 : lead == 0xF0 ? 0x90 : 0x80;
+        const unsigned hi = lead == 0xED ? 0x9F : lead == 0xF4 ? 0x8F : 0xBF;
+        bool valid = length > 0 && (length == 1 || (byte(at + 1) >= lo && byte(at + 1) <= hi));
+        for (size_t i = 2; valid && i < length; ++i)
+            valid = (byte(at + i) & 0xC0) == 0x80;
+        if (valid)
+            out.append(text, at, length);
+        at += valid ? length : 1;
+    }
+    return out;
+}
+
+Owned<CFStringRef> decode(std::string_view utf8) {
+    return Owned<CFStringRef>(CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(utf8.data()),
+                                                      CFIndex(utf8.size()), kCFStringEncodingUTF8, false));
+}
 } // namespace
 
 void type_text(std::string_view utf8) {
-    const Owned<CFStringRef> string(CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(utf8.data()),
-                                                            CFIndex(utf8.size()), kCFStringEncodingUTF8, false));
+    auto string = decode(utf8);
     if (!string) {
-        std::fputs("ane-dictate: not typing text that is not valid UTF-8\n", stderr);
+        // A transcript can end inside a multi-byte character; one bad byte must not cost the words around it.
+        const auto kept = well_formed(utf8);
+        std::fprintf(stderr, "ane-dictate: typing without %zu byte(s) that are not valid UTF-8\n",
+                     utf8.size() - kept.size());
+        string = decode(kept);
+    }
+    if (!string) {
+        std::fputs("ane-dictate: cannot decode the text to type\n", stderr);
         return;
     }
     std::vector<UniChar> units(size_t(CFStringGetLength(string.get())));
@@ -63,9 +99,14 @@ void type_text(std::string_view utf8) {
         size_t end = at;
         while (end < units.size() && end - at < max_units && units[end] != u'\n')
             ++end;
-        // Keep a surrogate pair in one event.
-        if (end - at == max_units && end < units.size() && CFStringIsSurrogateHighCharacter(units[end - 1]))
-            --end;
+        // Keep a surrogate pair or a base character and its combining marks in one event, unless it alone is longer.
+        if (end < units.size()) {
+            const auto start = size_t(CFStringGetRangeOfComposedCharactersAtIndex(string.get(), CFIndex(end)).location);
+            if (start > at && start < end)
+                end = start;
+            else if (start <= at && CFStringIsSurrogateHighCharacter(units[end - 1]) && end - at > 1)
+                --end;
+        }
         post_key(0, units.data() + at, end - at);
         at = end;
     }
@@ -99,6 +140,7 @@ Hotkeys::~Hotkeys() {
     if (const auto loop = loop_.load())
         CFRunLoopStop(loop);
     thread_.join();
+    CFRelease(loop_.load()); // set and retained by run(), which has returned
     CFMachPortInvalidate(tap_);
     CFRelease(tap_);
 }
@@ -107,10 +149,14 @@ void Hotkeys::run() {
     const Owned<CFRunLoopSourceRef> source(CFMachPortCreateRunLoopSource(nullptr, tap_, 0));
     CFRunLoopAddSource(CFRunLoopGetCurrent(), source.get(), kCFRunLoopCommonModes);
     CGEventTapEnable(tap_, true);
+    // Retained so the destructor may stop it even while this thread exits.
+    CFRetain(CFRunLoopGetCurrent());
     loop_ = CFRunLoopGetCurrent();
     // The timeout bounds the wait for a stop request that arrives before the loop runs.
     while (!stop_)
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+    // An enabled tap that nobody services stalls every key press until macOS times it out.
+    CGEventTapEnable(tap_, false);
     CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source.get(), kCFRunLoopCommonModes);
 }
 
@@ -122,6 +168,8 @@ CGEventRef Hotkeys::handle(CGEventType type, CGEventRef event) {
     switch (type) {
     case kCGEventTapDisabledByTimeout:
     case kCGEventTapDisabledByUserInput:
+        // The keyUp of a swallowed keyDown may have passed while the tap was off.
+        swallow_up_ = -1;
         CGEventTapEnable(tap_, true);
         return event;
     case kCGEventKeyUp: {
@@ -140,6 +188,8 @@ CGEventRef Hotkeys::handle(CGEventType type, CGEventRef event) {
     const bool repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
     if (repeat)
         return key == swallow_up_ ? nullptr : event;
+    if (key == swallow_up_)
+        swallow_up_ = -1; // a new press: its keyUp is swallowed only if this keyDown is
     const bool toggle = (key == key_f18 && flags == 0) ||
                         (key == key_d && flags == (kCGEventFlagMaskControl | kCGEventFlagMaskCommand));
     const bool cancel = key == key_escape && flags == 0;

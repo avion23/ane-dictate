@@ -336,8 +336,18 @@ class Live {
                     post(Request::toggle);
                     continue;
                 }
-                if (window.size() == seen || window.size() < live_min || is_silent(window))
+                if (window.size() == seen || window.size() < live_min)
                     continue;
+                if (is_silent(window)) {
+                    // A muted stretch holds no words; without this the window would grow past the cut for good.
+                    if (window.size() > window_limit) {
+                        agreement.committed.clear();
+                        agreement.pending.clear();
+                        offset += window.size();
+                        seen = 0;
+                    }
+                    continue;
+                }
                 seen = window.size();
                 if (window.size() <= window_limit) {
                     text = commit(agreement, engine_.transcriber(window, engine_.language));
@@ -345,7 +355,9 @@ class Live {
                     const size_t cut = window_cut(window.data(), window.size(), agreement.committed.size(),
                                                   agreement.committed.size() + agreement.pending.size());
                     const std::vector<float> first(window.begin(), window.begin() + std::ptrdiff_t(cut));
-                    text = advance(agreement, engine_.transcribe(first, engine_.language, "live window"));
+                    // The model turns a silent head into a hallucinated phrase.
+                    text = advance(agreement, is_silent(first) ? std::string()
+                                                               : engine_.transcribe(first, engine_.language, "live window"));
                     offset += cut;
                     seen = 0;
                 }

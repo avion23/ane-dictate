@@ -1,6 +1,7 @@
 // Checks the LocalAgreement-2 committer and the window cut; exits non-zero on the first failure.
 #include "stream.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -94,6 +95,38 @@ int main() {
         const size_t cut = window_cut(audio.data(), audio.size(), 0, 0);
         expect(cut > 0 && cut <= 6 * stream_rate ? "in range" : std::to_string(cut), "in range",
                "no commits: cut within the first 6 s");
+    }
+
+    {
+        // Random transcripts over a tiny vocabulary (many repeated words), random cuts: under the sanitizers this
+        // checks the index math; everywhere it checks that no call types a word twice or takes one back.
+        uint32_t seed = 1;
+        const auto next = [&seed](uint32_t n) { return ((seed = seed * 1664525u + 1013904223u) >> 16) % n; };
+        const char *vocabulary[] = {"a", "a.", "A", "the", "the,", "no", "...", "x"};
+        for (int round = 0; round < 20000; ++round) {
+            Agreement s;
+            for (int step = 0; step < 12; ++step) {
+                std::string text(next(3), ' ');
+                for (uint32_t words = next(30); words > 0; --words)
+                    text += std::string(vocabulary[next(8)]) + (next(4) ? " " : " \t\n ");
+                const size_t before = s.committed.size();
+                const uint32_t op = next(8);
+                const auto typed = op == 0 ? flush(s, text) : op == 1 ? advance(s, text) : commit(s, text);
+                if (op > 1 && s.committed.size() != before + split_words(typed).size())
+                    expect(s.committed.size(), before + split_words(typed).size(), "commit appends exactly what it types");
+                if (op == 0 && s.committed.size() + s.pending.size() != 0)
+                    expect(s.committed.size() + s.pending.size(), 0, "fuzzed flush starts an empty window");
+                if (op == 1 && (s.committed.size() > before || !s.pending.empty()) && typed.empty())
+                    expect("grew", "carried", "advance that types nothing only drops committed words");
+            }
+        }
+        std::vector<float> audio(40 * stream_rate, 0.25f);
+        for (size_t n = window_limit + 1; n <= audio.size(); n += 7919)
+            for (const size_t committed : {size_t(0), size_t(1), size_t(50), size_t(100)}) {
+                const size_t cut = window_cut(audio.data(), n, committed, 100);
+                if (cut == 0 || cut + 2 * stream_rate > n)
+                    expect(cut, n / 2, "cut leaves audio on both sides");
+            }
     }
 
     if (failures)
