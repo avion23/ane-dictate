@@ -35,7 +35,7 @@ constexpr int outputs = vocab + 1 + int(durations.size());
 constexpr int max_symbols = 10;
 constexpr int group_size = 64;
 constexpr auto compute = mx::float16;
-constexpr size_t cache_limit = 256ULL << 20;
+constexpr size_t cache_limit = 64ULL << 20;
 constexpr size_t decoder_lanes = 6;
 
 using Clock = std::chrono::steady_clock;
@@ -95,11 +95,12 @@ class Linear {
         }
         if (bias)
             bias_ = mx::astype(*bias, compute);
-        std::vector<mx::array> all{w_};
+    }
+    void collect(std::vector<mx::array> &out) const {
+        out.push_back(w_);
         for (const auto *a : {&scales_, &biases_, &bias_})
             if (*a)
-                all.push_back(**a);
-        mx::eval(all);
+                out.push_back(**a);
     }
     mx::array operator()(const mx::array &x) const {
         auto y = bits_ ? mx::quantized_matmul(x, w_, *scales_, biases_, true, group_size, bits_)
@@ -110,6 +111,10 @@ class Linear {
 
 struct Norm {
     mx::array weight, bias;
+    void collect(std::vector<mx::array> &out) const {
+        out.push_back(weight);
+        out.push_back(bias);
+    }
     mx::array operator()(const mx::array &x) const { return mx::fast::layer_norm(x, weight, bias, norm_eps); }
 };
 
@@ -117,6 +122,13 @@ struct Layer {
     Norm ff1_norm, att_norm, conv_norm, ff2_norm, out_norm;
     Linear ff1_up, ff1_down, qkv, out, pos, pw1, pw2, ff2_up, ff2_down;
     mx::array pos_bias_u, pos_bias_v, dw_weight, dw_bias; // the depthwise conv with BatchNorm folded in
+    void collect(std::vector<mx::array> &out_vec) const {
+        for (const auto *n : {&ff1_norm, &att_norm, &conv_norm, &ff2_norm, &out_norm})
+            n->collect(out_vec);
+        for (const auto *l : {&ff1_up, &ff1_down, &qkv, &out, &pos, &pw1, &pw2, &ff2_up, &ff2_down})
+            l->collect(out_vec);
+        out_vec.insert(out_vec.end(), {pos_bias_u, pos_bias_v, dw_weight, dw_bias});
+    }
 };
 
 // Per-row symmetric INT8 matrix [rows][cols] with row dequantization scales (cols % 64 == 0).
@@ -126,41 +138,36 @@ struct Matrix8 {
     size_t rows = 0, cols = 0;
 };
 
-// The values of `a`, row-major, as float32.
-std::vector<float> floats(mx::array a) {
-    a = mx::contiguous(a);
-    mx::eval(a);
-    return {a.data<float>(), a.data<float>() + a.size()};
+// Quantizes w [rows][cols] to per-row symmetric INT8 on the GPU before transferring to CPU, avoiding FP32 staging.
+Matrix8 quantize_rows(mx::array w, mx::array bias) {
+    const size_t rows = size_t(w.shape(0)), cols = size_t(w.shape(1));
+    const auto peak = mx::max(mx::abs(w), -1, true);
+    const auto scale = peak / mx::array(127.f);
+    const auto safe = mx::where(peak > mx::array(0.f), scale, mx::array(1.f));
+    auto q = mx::contiguous(mx::astype(mx::clip(mx::round(w / safe), mx::array(-127.f), mx::array(127.f)), mx::int8));
+    auto s = mx::contiguous(mx::squeeze(scale, -1));
+    auto b = mx::contiguous(std::move(bias));
+    mx::eval({q, s, b});
+    return Matrix8{
+        {q.data<int8_t>(), q.data<int8_t>() + q.size()},
+        {s.data<float>(), s.data<float>() + s.size()},
+        {b.data<float>(), b.data<float>() + b.size()},
+        rows,
+        cols,
+    };
 }
 
-Matrix8 quantize_rows(mx::array w, mx::array bias) {
-    const auto wf = floats(std::move(w));
-    auto bf = floats(std::move(bias));
-    const size_t rows = bf.size(), cols = wf.size() / rows;
-    Matrix8 m{std::vector<int8_t>(wf.size()), std::vector<float>(rows), std::move(bf), rows, cols};
-    for (size_t r = 0; r < rows; ++r) {
-        const float *src = wf.data() + r * cols;
-        float peak = 0;
-        vDSP_maxmgv(src, 1, &peak, cols);
-        const float s = peak > 0 ? peak / 127.f : 0.f;
-        m.scale[r] = s;
-        int8_t *dst = m.w.data() + r * cols;
-        if (s == 0.f) {
-            std::memset(dst, 0, cols);
-            continue;
-        }
-        const float inv = 127.f / peak;
-        for (size_t c = 0; c < cols; ++c)
-            dst[c] = int8_t(std::lrintf(src[c] * inv));
-    }
-    return m;
+std::vector<float16_t> halves(mx::array a) {
+    a = mx::contiguous(mx::astype(std::move(a), mx::float16));
+    mx::eval(a);
+    return {a.data<float16_t>(), a.data<float16_t>() + a.size()};
 }
 
 // The prediction and joint networks on the CPU. A greedy TDT step is a few matrix-vector products whose result picks
 // the next step, so on the GPU every token cost one command buffer and a wait (0.33 ms) for 12 M multiply-adds.
 // As per-row INT8 the weights (~12 MB) stay inside one 16 MB P-core L2 cache and run via NEON SDOT across cores.
 struct Decoder {
-    std::vector<float> embed; // [vocab + 1][pred_dim]
+    std::vector<float16_t> embed; // [vocab + 1][pred_dim]
     std::array<Matrix8, lstm_layers> lstm;
     Matrix8 pred, out; // joint.pred [joint_dim][pred_dim], joint.joint_net.2 [outputs][joint_dim]
 };
@@ -310,14 +317,11 @@ mx::array build_positions(int t) {
 }
 
 Model load(const std::string &dir, Precision precision) {
-    mx::set_cache_limit(cache_limit);
+    // Keep the buffer cache at 0 while loading so temporary FP32 source tensors are freed after each layer.
+    mx::set_cache_limit(0);
     const int bits = bits_of(precision);
     Loader w(dir + "/model.safetensors");
-    const auto cast = [](mx::array a) {
-        a = mx::astype(a, compute);
-        mx::eval(a);
-        return a;
-    };
+    const auto cast = [](mx::array a) { return mx::astype(std::move(a), compute); };
     const auto linear = [&](const std::string &name, int out, int in, bool bias, int linear_bits) {
         auto weight = w.take(name + ".weight", {out, in});
         std::optional<mx::array> b;
@@ -333,7 +337,7 @@ Model load(const std::string &dir, Precision precision) {
     };
 
     // The subsampling convolutions stay float32 like the reference's float32 mel input.
-    std::vector<mx::array> sub_weight, sub_bias;
+    std::vector<mx::array> sub_weight, sub_bias, batch;
     for (const int i : {0, 2, 3, 5, 6}) {
         const auto name = "encoder.pre_encode.conv." + std::to_string(i);
         const bool pointwise_conv = i == 3 || i == 6;
@@ -341,11 +345,13 @@ Model load(const std::string &dir, Precision precision) {
                                                                      : mx::Shape{sub_channels, 3, 3, 1}));
         sub_bias.push_back(w.take(name + ".bias", {sub_channels}));
     }
-    mx::eval(sub_weight);
-    mx::eval(sub_bias);
     // At 4 bits this first projection alone turns "tombe dehors" in say_fr.wav into "tombe d'or" (as parakeet-mlx
     // quantized to 4 bits does), so it keeps 8.
     auto sub_out = linear("encoder.pre_encode.out", d_model, sub_channels * sub_freq, true, bits ? 8 : 0);
+    batch.insert(batch.end(), sub_weight.begin(), sub_weight.end());
+    batch.insert(batch.end(), sub_bias.begin(), sub_bias.end());
+    sub_out.collect(batch);
+    mx::eval(batch);
 
     std::vector<Layer> layers_list;
     layers_list.reserve(layers);
@@ -386,21 +392,29 @@ Model load(const std::string &dir, Precision precision) {
             cast(w.take(p + "conv.depthwise_conv.weight", {d_model, kernel, 1}) * mx::reshape(scale, {d_model, 1, 1})),
             cast(beta - mean * scale),
         });
+        // One batched GPU evaluation per layer eliminates ~200 syncs and frees each layer's FP32 source immediately.
+        batch.clear();
+        layers_list.back().collect(batch);
+        mx::eval(batch);
     }
 
     Decoder decoder;
-    decoder.embed = floats(w.take("decoder.prediction.embed.weight", {vocab + 1, pred_dim}));
+    decoder.embed = halves(w.take("decoder.prediction.embed.weight", {vocab + 1, pred_dim}));
     for (int i = 0; i < lstm_layers; ++i) {
         const auto p = "decoder.prediction.dec_rnn.lstm." + std::to_string(i) + ".";
         const auto wx = w.take(p + "Wx", {4 * pred_dim, pred_dim}), wh = w.take(p + "Wh", {4 * pred_dim, pred_dim});
         decoder.lstm[size_t(i)] = quantize_rows(mx::concatenate({wx, wh}, 1), w.take(p + "bias", {4 * pred_dim}));
     }
     auto joint_enc = linear("joint.enc", joint_dim, d_model, true, bits);
+    batch.clear();
+    joint_enc.collect(batch);
+    mx::eval(batch);
     decoder.pred = quantize_rows(w.take("joint.pred.weight", {joint_dim, pred_dim}),
                                  w.take("joint.pred.bias", {joint_dim}));
     decoder.out = quantize_rows(w.take("joint.joint_net.2.weight", {outputs, joint_dim}),
                                 w.take("joint.joint_net.2.bias", {outputs}));
     w.check_consumed();
+    mx::set_cache_limit(cache_limit);
     const auto bank = slaney_filterbank();
     return Model{mx::array(bank.data(), {mels, bins}, mx::float32),
                  hann(),
@@ -582,16 +596,15 @@ class Parakeet final : public Transcriber {
     std::vector<int> decode(const float *enc, int t) const {
         const auto &d = m_.decoder;
         std::array<float, lstm_layers * pred_dim> h{}, c{};
-        std::array<float, pred_dim> start{}; // the start symbol embeds to zeros
+        std::array<float, pred_dim> embed_row{}; // the start symbol embeds to zeros
         std::array<float, joint_dim> pred, hidden;
         std::array<int8_t, joint_dim> qhidden;
         std::array<float, outputs> logits;
-        const float *input = start.data();
         bool stale = true; // pred is behind the last emitted token
         std::vector<int> tokens;
         for (int step = 0, symbols = 0; step < t;) {
             if (stale)
-                predict(input, h.data(), c.data(), pred.data());
+                predict(embed_row.data(), h.data(), c.data(), pred.data());
             stale = false;
             constexpr float zero = 0;
             vDSP_vadd(enc + size_t(step) * joint_dim, 1, pred.data(), 1, hidden.data(), 1, joint_dim);
@@ -606,7 +619,9 @@ class Parakeet final : public Transcriber {
                                              (logits.begin() + vocab + 1))];
             if (id != blank) {
                 tokens.push_back(id);
-                input = d.embed.data() + size_t(id) * pred_dim;
+                const float16_t *src = d.embed.data() + size_t(id) * pred_dim;
+                for (size_t i = 0; i < pred_dim; i += 4)
+                    vst1q_f32(embed_row.data() + i, vcvt_f32_f16(vld1_f16(src + i)));
                 stale = true;
             }
             step += skip;
