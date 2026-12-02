@@ -1,8 +1,10 @@
 #pragma once
 #include <ApplicationServices/ApplicationServices.h>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <thread>
 
@@ -14,11 +16,14 @@ void type_text(std::string_view utf8);
 enum class Hotkey : uint8_t { toggle, cancel };
 
 // A global key tap on its own CFRunLoop thread: F18 or Ctrl+Cmd+D call on_key(toggle) and are swallowed; Escape calls
-// on_key(cancel) and is swallowed if that returns true. Without Accessibility permission it logs how to grant it and
-// stays inactive. on_key runs on the tap thread and must return quickly.
+// on_key(cancel) and is swallowed if that returns true. Without Accessibility permission it logs how to grant it,
+// polls quietly until granted, and attaches automatically with no daemon restart. on_key runs on the tap thread and
+// must return quickly.
 class Hotkeys {
     std::function<bool(Hotkey)> on_key_;
-    CFMachPortRef tap_ = nullptr;
+    CFMachPortRef tap_ = nullptr; // owned exclusively by the tap thread
+    std::mutex stop_mutex_;
+    std::condition_variable stop_cv_;
     std::atomic<bool> stop_{false};
     std::atomic<CFRunLoopRef> loop_{nullptr};
     std::thread thread_;

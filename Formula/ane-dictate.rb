@@ -50,9 +50,7 @@ class AneDictate < Formula
       Live dictation: F18 or Ctrl+Cmd+D starts and stops it (with a floating non-activating HUD),
       Escape cancels; words are typed at the cursor as you speak, without touching the clipboard.
       The hotkeys and typing need Accessibility: allow ane-dictate in
-      System Settings -> Privacy & Security -> Accessibility, then
-        brew services restart ane-dictate
-      Grant it again after an upgrade, which changes the binary's path.
+      System Settings -> Privacy & Security -> Accessibility (hotkeys activate automatically).
 
       To make the MacBook dictation key send F18 (until the next reboot):
         python3 #{opt_pkgshare}/scripts/keymap.py apply

@@ -71,9 +71,11 @@ One request line per connection on the Unix socket, one reply line (`OK [text]` 
 Text is typed as synthetic Unicode key events, so the clipboard (and clipboard managers such as CopyClip) is never
 touched. Dictation runs in windows of up to 22 s cut at pauses, so it can go on for the 5 minute recording limit.
 
-The hotkey and typing need Accessibility permission. Until it is granted the daemon logs a one-line hint and serves
-only the socket. Allow `ane-dictate` in System Settings → Privacy & Security → Accessibility, then restart it with
-`brew services restart ane-dictate`. macOS ties the grant to the binary's path, so grant it again after an upgrade.
+The hotkey and typing need Accessibility permission. Until it is granted the daemon logs a one-line hint, serves the
+socket, and polls quietly every 2 s — allow `ane-dictate` in System Settings → Privacy & Security → Accessibility and
+hotkeys activate automatically without restarting. To preserve the grant across upgrades on your Mac, sign the binary
+with a persistent Code Signing certificate in Keychain Access (using `CFBundleIdentifier`
+`io.github.avion23.ane-dictate`).
 
 The MacBook dictation (microphone) key does not reach event taps. Optionally remap it to F18 (until the next reboot):
 
