@@ -17,6 +17,10 @@ std::vector<float> read_wav(const std::string &path);
 // -60 dBFS (a muted or denied microphone). The model turns such input into a hallucinated phrase.
 bool is_silent(const std::vector<float> &samples);
 
+// True when `samples` ends with at least `tail_samples` of quiet relative to the window's active speech level,
+// signalling a pause where the held-back last word of live dictation is safe to commit.
+bool trailing_silence(const std::vector<float> &samples, size_t tail_samples);
+
 // Records the default input device as 16 kHz mono PCM16 into float samples in [-1, 1). Audio beyond
 // max_record_samples is dropped. Not movable: the AudioQueue callback holds `this`.
 class Recorder {

@@ -35,6 +35,7 @@ int main() {
     expect(split_words("  hello \t world\n").size(), 2, "split ignores runs of whitespace");
     expect(split_words("   ").size(), 0, "split of blanks");
     expect(same_word("Bad", "bad?") ? "1" : "0", "1", "case and trailing punctuation");
+    expect(same_word("\"Active.", "(active)") ? "1" : "0", "1", "leading and trailing punctuation");
     expect(same_word("bad", "bat") ? "1" : "0", "0", "different words");
     expect(same_word("...", "") ? "1" : "0", "1", "punctuation only");
 
@@ -63,6 +64,23 @@ int main() {
     expect(session({"I can not go", "I can not go home", "I cannot go home now", "I cannot go home now please"},
                    "I cannot go home now please."),
            "I can not go home now please.", "a merged committed word does not shift the tail");
+    {
+        // Trailing speech pause (settled=true) commits the agreed final word without waiting for stop.
+        Agreement s;
+        expect(commit(s, "Hello world", true), "", "settled still requires two ticks to agree");
+        expect(commit(s, "Hello world", true), "Hello world", "settled commits agreed final word");
+        expect(commit(s, "Hello world", true), "", "settled does not repeat committed words");
+        expect(flush(s, "Hello world."), "", "final flush after settled emits nothing extra");
+    }
+    {
+        // Revised final committed word + earlier word insertion stays aligned and never duplicates the boundary word.
+        Agreement s;
+        commit(s, "Thank now streaming is active.");
+        expect(commit(s, "Thank now streaming is active. But"), "Thank now streaming is active.", "initial commit");
+        expect(commit(s, "Thank you now streaming is actively. But it"), " But", "revised tail + insertion stays aligned");
+        expect(commit(s, "Thank you now streaming is actively. But it works"), " it", "continues cleanly after revision");
+        expect(flush(s, "Thank you now streaming is actively. But it works."), " works.", "final flush without duplication");
+    }
 
     {
         // The cut falls inside the committed words: the ones after it carry over and are not typed again.
@@ -111,7 +129,8 @@ int main() {
                     text += std::string(vocabulary[next(8)]) + (next(4) ? " " : " \t\n ");
                 const size_t before = s.committed.size();
                 const uint32_t op = next(8);
-                const auto typed = op == 0 ? flush(s, text) : op == 1 ? advance(s, text) : commit(s, text);
+                const auto typed =
+                    op == 0 ? flush(s, text) : op == 1 ? advance(s, text) : commit(s, text, (op & 1) != 0);
                 if (op > 1 && s.committed.size() != before + split_words(typed).size())
                     expect(s.committed.size(), before + split_words(typed).size(), "commit appends exactly what it types");
                 if (op == 0 && s.committed.size() + s.pending.size() != 0)

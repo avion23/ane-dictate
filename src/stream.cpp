@@ -10,28 +10,41 @@ using Words = std::vector<std::string>;
 constexpr size_t anchor = 4, slack = 8; // words matched to locate a prefix; how far it may have shifted
 
 std::string_view stem(std::string_view word) {
+    while (!word.empty() && std::ispunct(static_cast<unsigned char>(word.front())))
+        word.remove_prefix(1);
     while (!word.empty() && std::ispunct(static_cast<unsigned char>(word.back())))
         word.remove_suffix(1);
     return word;
 }
 
 struct Match {
-    size_t end, score;
+    size_t end, score, rank;
 };
 
 // Where `prefix`, transcribed separately, ends in `words`: the position after the best match of its last `anchor`
-// words within `slack` of prefix.size(), the nearest among equals; prefix.size() (at most words.size()) if none match.
+// words within `slack` of prefix.size(). Strict contiguous suffix matches rank highest, while positional matches
+// across the anchor window still anchor alignment if the final committed word was revised; nearest wins ties.
 Match locate(const Words &prefix, const Words &words) {
     const size_t m = prefix.size();
-    Match best{std::min(m, words.size()), 0};
+    Match best{std::min(m, words.size()), 0, 0};
     const size_t first = m > slack ? m - slack : 1, last = std::min(words.size(), m + slack);
     for (size_t end = first; end <= last; ++end) {
-        size_t score = 0;
-        while (score < std::min({anchor, m, end}) && same_word(prefix[m - 1 - score], words[end - 1 - score]))
-            ++score;
+        const size_t len = std::min({anchor, m, end});
+        size_t suffix = 0, matches = 0;
+        bool unbroken = true;
+        for (size_t k = 0; k < len; ++k) {
+            if (same_word(prefix[m - 1 - k], words[end - 1 - k])) {
+                ++matches;
+                if (unbroken)
+                    ++suffix;
+            } else {
+                unbroken = false;
+            }
+        }
+        const size_t rank = suffix * (anchor + 1) + matches;
         const auto distance = [m](size_t e) { return e > m ? e - m : m - e; };
-        if (score > best.score || (score && score == best.score && distance(end) < distance(best.end)))
-            best = {end, score};
+        if (rank > best.rank || (rank && rank == best.rank && distance(end) < distance(best.end)))
+            best = {end, matches, rank};
     }
     return best;
 }
@@ -70,10 +83,16 @@ bool same_word(std::string_view a, std::string_view b) {
            });
 }
 
-std::string commit(Agreement &state, std::string_view hypothesis) {
+std::string commit(Agreement &state, std::string_view hypothesis, bool settled) {
     const auto words = split_words(hypothesis);
-    const size_t from = locate(state.committed, words).end;
-    const size_t n = std::min(state.pending.size(), words.size() > from ? words.size() - from - 1 : 0);
+    const auto match = locate(state.committed, words);
+    size_t from = match.end;
+    if (match.score == 0 && from < words.size() && !state.committed.empty() &&
+        same_word(state.committed.back(), words[from]))
+        ++from;
+    const size_t hold = settled ? 0 : 1;
+    const size_t avail = words.size() > from + hold ? words.size() - from - hold : 0;
+    const size_t n = std::min(state.pending.size(), avail);
     size_t agreed = 0;
     while (agreed < n && same_word(state.pending[agreed], words[from + agreed]))
         ++agreed;
@@ -84,7 +103,12 @@ std::string commit(Agreement &state, std::string_view hypothesis) {
 
 std::string flush(Agreement &state, std::string_view final_text) {
     const auto words = split_words(final_text);
-    auto text = emit(state, words, locate(state.committed, words).end, words.size());
+    const auto match = locate(state.committed, words);
+    size_t from = match.end;
+    if (match.score == 0 && from < words.size() && !state.committed.empty() &&
+        same_word(state.committed.back(), words[from]))
+        ++from;
+    auto text = emit(state, words, from, words.size());
     state.committed.clear();
     state.pending.clear();
     return text;

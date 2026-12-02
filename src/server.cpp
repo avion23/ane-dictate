@@ -28,8 +28,9 @@ constexpr size_t max_request = 4096, max_reply = 1 << 20;
 constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};
 constexpr int signals[] = {SIGINT, SIGTERM};
 // Live dictation re-transcribes its window this often once it holds at least `live_min` of audio.
-constexpr auto live_tick = std::chrono::milliseconds(375);
-constexpr size_t live_min = sample_rate;
+// After `live_pause` of trailing quiet, the held-back last word is committed once two ticks agree.
+constexpr auto live_tick = std::chrono::milliseconds(200);
+constexpr size_t live_min = sample_rate / 2, live_pause = sample_rate * 6 / 10;
 static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
 using Clock = std::chrono::steady_clock;
@@ -329,7 +330,8 @@ class Live {
                 }
                 seen = window.size();
                 if (window.size() <= window_limit) {
-                    text = commit(agreement, engine_.transcriber(window, engine_.language));
+                    const bool settled = trailing_silence(window, live_pause);
+                    text = commit(agreement, engine_.transcriber(window, engine_.language), settled);
                 } else {
                     const size_t cut = window_cut(window.data(), window.size(), agreement.committed.size(),
                                                   agreement.committed.size() + agreement.pending.size());

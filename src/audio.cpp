@@ -88,6 +88,20 @@ bool is_silent(const std::vector<float> &samples) {
     return energy < min_rms * min_rms * double(samples.size());
 }
 
+bool trailing_silence(const std::vector<float> &samples, size_t tail_samples) {
+    if (samples.size() < tail_samples || tail_samples == 0)
+        return false;
+    double total = 0, tail = 0;
+    const size_t split = samples.size() - tail_samples;
+    for (size_t i = 0; i < split; ++i)
+        total += double(samples[i]) * samples[i];
+    for (size_t i = split; i < samples.size(); ++i)
+        tail += double(samples[i]) * samples[i];
+    const double window_rms = std::sqrt((total + tail) / double(samples.size()));
+    const double tail_rms = std::sqrt(tail / double(tail_samples));
+    return tail_rms < std::max(3e-3, 0.12 * window_rms);
+}
+
 void Recorder::Close::operator()(AudioQueueRef queue) const {
     // Synchronous: returns after the last callback, so nothing touches the Recorder afterwards.
     AudioQueueStop(queue, true);

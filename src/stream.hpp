@@ -22,8 +22,9 @@ std::vector<std::string> split_words(std::string_view text);
 bool same_word(std::string_view a, std::string_view b);
 // Returns the text to type for `hypothesis`, the window's newest transcript. Its words after the committed ones
 // (found by their last words, so an earlier word that splits or merges does not shift them) that also start the
-// pending words of the previous transcript are typed, except its last word, which may be cut off mid-speech.
-std::string commit(Agreement &state, std::string_view hypothesis);
+// pending words of the previous transcript are typed. When `settled` is false, the last word is held back because it
+// may still be cut off mid-speech; when `settled` is true (trailing speech pause), the agreed last word is emitted.
+std::string commit(Agreement &state, std::string_view hypothesis, bool settled = false);
 // Returns the text to type for the window's final transcript, all its words after the committed ones, and starts an
 // empty window.
 std::string flush(Agreement &state, std::string_view final_text);
