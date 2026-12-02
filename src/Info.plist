@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.avion23.ane-dictate</string>
+	<key>CFBundleName</key>
+	<string>ane-dictate</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ane-dictate records speech while dictation is active and transcribes it on this Mac.</string>
+</dict>
+</plist>
