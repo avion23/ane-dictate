@@ -52,14 +52,15 @@ Match locate(const Words &prefix, const Words &words) {
     return best;
 }
 
-// Types words[from, to) and appends them to the committed words.
-std::string emit(Agreement &state, const Words &words, size_t from, size_t to) {
+// Types words[from, to) and appends them (and optional end timestamps) to the committed words.
+std::string emit(Agreement &state, const Words &words, const std::vector<size_t> *ends, size_t from, size_t to) {
     std::string text;
     for (size_t i = from; i < to; ++i) {
         if (state.typed || !text.empty())
             text += ' ';
         text += words[i];
         state.committed.push_back(words[i]);
+        state.committed_ends.push_back(ends && i < ends->size() ? (*ends)[i] : 0);
     }
     state.typed = state.typed || !text.empty();
     return text;
@@ -87,8 +88,7 @@ bool same_word(std::string_view a, std::string_view b) {
            });
 }
 
-std::string commit(Agreement &state, std::string_view hypothesis, bool settled) {
-    const auto words = split_words(hypothesis);
+std::string commit(Agreement &state, const Words &words, const std::vector<size_t> &ends, bool settled) {
     const auto match = locate(state.committed, words);
     size_t from = match.end;
     if (match.score == 0 && from < words.size() && !state.committed.empty() &&
@@ -100,9 +100,26 @@ std::string commit(Agreement &state, std::string_view hypothesis, bool settled) 
     size_t agreed = 0;
     while (agreed < n && same_word(state.pending[agreed], words[from + agreed]))
         ++agreed;
-    auto text = emit(state, words, from, from + agreed);
+    auto text = emit(state, words, &ends, from, from + agreed);
     state.pending.assign(words.begin() + std::ptrdiff_t(from + agreed), words.end());
     return text;
+}
+
+std::string commit(Agreement &state, std::string_view hypothesis, bool settled) {
+    static const std::vector<size_t> no_ends;
+    return commit(state, split_words(hypothesis), no_ends, settled);
+}
+
+size_t trim_committed(Agreement &state, size_t cut_sample) {
+    size_t drop = 0;
+    while (drop < state.committed.size() && drop < state.committed_ends.size() &&
+           state.committed_ends[drop] <= cut_sample)
+        ++drop;
+    state.committed.erase(state.committed.begin(), state.committed.begin() + std::ptrdiff_t(drop));
+    state.committed_ends.erase(state.committed_ends.begin(), state.committed_ends.begin() + std::ptrdiff_t(drop));
+    for (size_t &end : state.committed_ends)
+        end = end > cut_sample ? end - cut_sample : 0;
+    return drop;
 }
 
 std::string flush(Agreement &state, std::string_view final_text) {
@@ -112,8 +129,9 @@ std::string flush(Agreement &state, std::string_view final_text) {
     if (match.score == 0 && from < words.size() && !state.committed.empty() &&
         same_word(state.committed.back(), words[from]))
         ++from;
-    auto text = emit(state, words, from, words.size());
+    auto text = emit(state, words, nullptr, from, words.size());
     state.committed.clear();
+    state.committed_ends.clear();
     state.pending.clear();
     return text;
 }
@@ -124,6 +142,11 @@ std::string advance(Agreement &state, std::string_view head) {
     if (inside.score < std::min<size_t>(2, words.size()))
         return flush(state, head);
     state.committed.erase(state.committed.begin(), state.committed.begin() + std::ptrdiff_t(inside.end));
+    if (inside.end <= state.committed_ends.size())
+        state.committed_ends.erase(state.committed_ends.begin(),
+                                   state.committed_ends.begin() + std::ptrdiff_t(inside.end));
+    else
+        state.committed_ends.clear();
     state.pending.clear();
     return {};
 }

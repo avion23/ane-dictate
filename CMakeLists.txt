@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ane_dictate VERSION 0.4.0 LANGUAGES CXX OBJCXX)
+project(ane_dictate VERSION 0.5.0 LANGUAGES CXX OBJCXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "ane-dictate requires macOS on Apple silicon (arm64)")
 endif()
@@ -63,7 +63,7 @@ target_link_options(ane-dictate PRIVATE
 set_property(TARGET ane-dictate APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Info.plist")
 target_link_libraries(ane-dictate PRIVATE ane::ane_native
   "-framework Accelerate" "-framework AppKit" "-framework AudioToolbox" "-framework CoreFoundation"
-  "-framework ApplicationServices" "-framework CoreGraphics")
+  "-framework ApplicationServices" "-framework CoreGraphics" "-framework QuartzCore")
 
 enable_testing()
 add_executable(stream-test tests/stream_test.cpp src/stream.cpp)

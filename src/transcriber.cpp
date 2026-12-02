@@ -42,6 +42,28 @@ std::string_view trim(std::string_view s) {
 }
 } // namespace
 
+std::vector<Word> Transcriber::transcribe_words(const float *samples, size_t n, Language language) {
+    const auto text = transcribe(samples, n, language);
+    std::vector<Word> out;
+    for (size_t at = 0;;) {
+        at = text.find_first_not_of(" \t\r\n", at);
+        if (at == std::string::npos)
+            return out;
+        const size_t end = std::min(text.find_first_of(" \t\r\n", at), text.size());
+        out.push_back({text.substr(at, end - at), 0, 1.f});
+        at = end;
+    }
+}
+
+std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language language) {
+    timing_ = {};
+    if (samples.size() < sample_rate / 100)
+        return {};
+    auto out = transcribe_words(samples.data(), std::min(samples.size(), max_piece_samples), language);
+    timing_.chunks = 1;
+    return out;
+}
+
 std::string Transcriber::operator()(const std::vector<float> &samples, Language language) {
     timing_ = {};
     const size_t n = samples.size();

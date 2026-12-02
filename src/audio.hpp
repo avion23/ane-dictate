@@ -13,8 +13,8 @@ inline constexpr size_t sample_rate = 16000, max_record_samples = 5 * 60 * sampl
 // Mono 16 kHz PCM16 or float32 samples of a RIFF/WAVE file, in [-1, 1) for PCM16.
 std::vector<float> read_wav(const std::string &path);
 
-// True for a recording that cannot hold speech: shorter than 0.15 s (an accidental key tap) or with an RMS below
-// -60 dBFS (a muted or denied microphone). The model turns such input into a hallucinated phrase.
+// True for a recording that cannot hold speech: shorter than 0.15 s (an accidental key tap) or with every 100 ms
+// frame below -40 dBFS (quiet room tone or soft breathing that per-utterance mel norm would amplify into filler words).
 bool is_silent(const std::vector<float> &samples);
 
 // True when `samples` ends with at least `tail_samples` of quiet relative to the window's active speech level,

@@ -90,6 +90,22 @@ int main() {
                "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12", "commit 12 words");
         expect(flush(s, "w11 w12 tail"), " tail", "shrunk by >slack words still locates tail");
     }
+    {
+        // TDT timestamp-bounded window trimming drops old committed words and shifts remaining timestamps cleanly.
+        Agreement s;
+        const std::vector<std::string> w1{"one", "two", "three", "four", "five"};
+        const std::vector<size_t> e1{16000, 32000, 48000, 64000, 80000};
+        expect(commit(s, w1, e1), "", "first timed tick holds all pending");
+        const std::vector<std::string> w2{"one", "two", "three", "four", "five", "six"};
+        const std::vector<size_t> e2{16000, 32000, 48000, 64000, 80000, 96000};
+        expect(commit(s, w2, e2), "one two three four five", "timed commit emits agreed prefix");
+        expect(trim_committed(s, 48000), 3, "trim drops words ending <= cut");
+        expect(s.committed.size(), 2, "remaining committed anchor words");
+        expect(s.committed_ends.size() == 2 && s.committed_ends[0] == 16000 && s.committed_ends[1] == 32000 ? "ok"
+                                                                                                              : "bad",
+               "ok", "remaining timestamps shifted by cut");
+        expect(flush(s, "four five six."), " six.", "continuation after timestamp trim emits no duplicates");
+    }
 
     {
         // The cut falls inside the committed words: the ones after it carry over and are not typed again.

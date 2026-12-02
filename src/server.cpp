@@ -31,9 +31,11 @@ constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};
 constexpr int signals[] = {SIGINT, SIGTERM};
 // Live dictation re-transcribes its window this often once it holds at least `live_min` of audio.
 // After `live_pause` of trailing quiet, the held-back last word is committed once two ticks agree;
-// if the microphone stops delivering audio for `audio_stall`, the session cancels instead of hanging.
+// when TDT timestamps are available, windows longer than `timed_window_limit` trim to `timed_context` of committed
+// audio so per-tick latency stays flat (~12-20 ms) even during multi-minute speech.
 constexpr auto live_tick = std::chrono::milliseconds(200), audio_stall = std::chrono::milliseconds(3000);
-constexpr size_t live_min = sample_rate / 2, live_pause = sample_rate * 45 / 100, short_pad = sample_rate * 6 / 10;
+constexpr size_t live_min = sample_rate / 2, live_pause = sample_rate * 45 / 100;
+constexpr size_t timed_window_limit = 6 * sample_rate, timed_context = 2 * sample_rate;
 static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
 using Clock = std::chrono::steady_clock;
@@ -314,6 +316,7 @@ class Live {
                 break;
             }
             std::string text;
+            float pending_conf = -1.f;
             bool stalled = false;
             {
                 const std::lock_guard lock(engine_.mutex);
@@ -345,6 +348,7 @@ class Live {
                     // A muted stretch holds no words; without this the window would grow past the cut for good.
                     if (window.size() > window_limit) {
                         agreement.committed.clear();
+                        agreement.committed_ends.clear();
                         agreement.pending.clear();
                         offset += window.size();
                         seen = 0;
@@ -354,23 +358,42 @@ class Live {
                     seen = window.size();
                     if (window.size() <= window_limit) {
                         const bool settled = trailing_silence(window, live_pause);
-                        // Prepending brief silence when speech begins right at sample 0 cuts first-word latency.
-                        std::string hypothesis;
-                        if (offset == 0 && window.size() < 2 * sample_rate) {
-                            std::vector<float> padded(short_pad + window.size(), 0.f);
-                            std::copy(window.begin(), window.end(), padded.begin() + std::ptrdiff_t(short_pad));
-                            hypothesis = engine_.transcriber(padded, engine_.language);
-                        } else {
-                            hypothesis = engine_.transcriber(window, engine_.language);
+                        const auto timed = engine_.transcriber.words(window, engine_.language);
+                        std::vector<std::string> words;
+                        std::vector<size_t> ends;
+                        words.reserve(timed.size());
+                        ends.reserve(timed.size());
+                        for (const auto &w : timed) {
+                            words.push_back(w.text);
+                            ends.push_back(w.end_sample);
                         }
-                        text = commit(agreement, hypothesis, settled);
+                        text = commit(agreement, words, ends, settled);
+                        if (!agreement.pending.empty() && agreement.pending.size() <= timed.size()) {
+                            float sum = 0.f;
+                            const size_t start = timed.size() - agreement.pending.size();
+                            for (size_t i = start; i < timed.size(); ++i)
+                                sum += timed[i].confidence;
+                            pending_conf = sum / float(agreement.pending.size());
+                        }
                         // Once a pause settles every word in the window, drop the finished prefix so silence does not
                         // trigger repeated full-window encoder passes.
                         if (settled && agreement.pending.empty()) {
                             const size_t keep = std::min(window.size(), sample_rate / 2);
                             offset += window.size() - keep;
                             agreement.committed.clear();
+                            agreement.committed_ends.clear();
                             seen = keep;
+                        } else if (window.size() > timed_window_limit && !agreement.committed_ends.empty() &&
+                                   agreement.committed_ends.back() > timed_context) {
+                            // Bound continuous-speech windows using TDT token timestamps, keeping 2 s of committed
+                            // audio context so per-tick latency stays flat without a second re-transcription pass.
+                            const size_t cut =
+                                std::min(agreement.committed_ends.back() - timed_context, window.size() - sample_rate);
+                            if (cut >= sample_rate) {
+                                trim_committed(agreement, cut);
+                                offset += cut;
+                                seen = window.size() - cut;
+                            }
                         }
                     } else {
                         const size_t cut = window_cut(window.data(), window.size(), agreement.committed.size(),
@@ -395,7 +418,7 @@ class Live {
                         preview += ' ';
                     preview += word;
                 }
-                hud_->set(HudState::listening, preview);
+                hud_->set(HudState::listening, preview, pending_conf);
             }
         }
     }

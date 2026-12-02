@@ -79,14 +79,19 @@ std::vector<float> read_wav(const std::string &path) {
 }
 
 bool is_silent(const std::vector<float> &samples) {
-    constexpr size_t min_samples = sample_rate * 15 / 100;
-    constexpr double min_rms = 1e-3;
+    constexpr size_t min_samples = sample_rate * 15 / 100, frame = sample_rate / 10;
+    constexpr double min_rms = 1e-2; // -40 dBFS active-frame floor; rejects quiet room noise (-55..-45 dBFS)
     if (samples.size() < min_samples)
         return true;
-    double energy = 0;
-    for (const float s : samples)
-        energy += double(s) * s;
-    return energy < min_rms * min_rms * double(samples.size());
+    const double thresh = min_rms * min_rms * double(frame);
+    for (size_t at = 0; at + frame <= samples.size(); at += frame / 2) {
+        double energy = 0;
+        for (size_t i = at; i < at + frame; ++i)
+            energy += double(samples[i]) * samples[i];
+        if (energy >= thresh)
+            return false;
+    }
+    return true;
 }
 
 bool trailing_silence(const std::vector<float> &samples, size_t tail_samples) {

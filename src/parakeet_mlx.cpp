@@ -604,8 +604,13 @@ class Parakeet final : public Transcriber {
         affine8(d.pred, qxh.data(), xs, pred, 1);
     }
 
-    // Greedy TDT decoding as ParakeetTDT.decode_greedy over enc [t][joint_dim], the encoder output after joint.enc.
-    std::vector<int> decode(const float *enc, int t) const {
+    struct Token {
+        int id, end_frame;
+        float prob;
+    };
+
+    // Greedy TDT decoding as ParakeetTDT.decode_greedy over enc [t][joint_dim], recording frame end and softmax prob.
+    std::vector<Token> decode(const float *enc, int t) const {
         const auto &d = m_.decoder;
         std::array<float, lstm_layers * pred_dim> h{}, c{};
         std::array<float, pred_dim> embed_row{}; // the start symbol embeds to zeros
@@ -613,7 +618,7 @@ class Parakeet final : public Transcriber {
         std::array<int8_t, joint_dim> qhidden;
         std::array<float, outputs> logits;
         bool stale = true; // pred is behind the last emitted token
-        std::vector<int> tokens;
+        std::vector<Token> tokens;
         for (int step = 0, symbols = 0; step < t;) {
             if (stale)
                 predict(embed_row.data(), h.data(), c.data(), pred.data());
@@ -630,7 +635,13 @@ class Parakeet final : public Transcriber {
             const int skip = durations[size_t(std::max_element(logits.begin() + vocab + 1, logits.end()) -
                                              (logits.begin() + vocab + 1))];
             if (id != blank) {
-                tokens.push_back(id);
+                // Exact softmax probability of the winning token (logits > 12 below best contribute < 6e-6).
+                float sum_exp = 0.f;
+                const float cutoff = best - 12.f;
+                for (int i = 0; i <= vocab; ++i)
+                    if (logits[size_t(i)] > cutoff)
+                        sum_exp += std::exp(logits[size_t(i)] - best);
+                tokens.push_back({id, step + std::max(skip, 1), 1.f / std::max(sum_exp, 1.f)});
                 const float16_t *src = d.embed.data() + size_t(id) * pred_dim;
                 for (size_t i = 0; i < pred_dim; i += 4)
                     vst1q_f32(embed_row.data() + i, vcvt_f32_f16(vld1_f16(src + i)));
@@ -649,7 +660,9 @@ class Parakeet final : public Transcriber {
     }
 
     // SentencePiece pieces with U+2581 as a space and <0xNN> byte fallbacks; a space before . ! ? is dropped (NeMo).
-    std::string detokenize(const std::vector<int> &tokens) const {
+    // Groups pieces into words carrying end timestamp (80 ms/frame = 1280 samples) and geometric-mean token confidence.
+    std::vector<Word> detokenize_words(const std::vector<Token> &tokens) const {
+        constexpr size_t frame_samples = size_t(hop) * 8; // 1280 samples (80 ms) per encoder frame
         const auto hex = [](char c) -> int {
             if (c >= '0' && c <= '9')
                 return c - '0';
@@ -659,41 +672,73 @@ class Parakeet final : public Transcriber {
                 return 10 + (c - 'a');
             return -1;
         };
-        std::string text;
-        for (const int id : tokens) {
-            const std::string &raw = m_.pieces[size_t(id)];
+        const auto is_space = [](char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+        };
+        std::vector<Word> words;
+        std::string cur;
+        size_t cur_end = 0;
+        double cur_logp = 0.0;
+        int cur_n = 0;
+        const auto flush_word = [&] {
+            if (cur.empty())
+                return;
+            const float conf = cur_n ? float(std::exp(cur_logp / double(cur_n))) : 1.f;
+            words.push_back({std::move(cur), cur_end, std::clamp(conf, 0.f, 1.f)});
+            cur.clear();
+            cur_end = 0;
+            cur_logp = 0.0;
+            cur_n = 0;
+        };
+        for (const auto &tok : tokens) {
+            const std::string &raw = m_.pieces[size_t(tok.id)];
+            std::string cleaned;
             if (raw.size() == 6 && raw.rfind("<0x", 0) == 0 && raw[5] == '>') {
                 const int hi = hex(raw[3]), lo = hex(raw[4]);
-                if (hi >= 0 && lo >= 0) {
-                    text += static_cast<char>((hi << 4) | lo);
-                    continue;
+                if (hi >= 0 && lo >= 0)
+                    cleaned += static_cast<char>((hi << 4) | lo);
+            }
+            if (cleaned.empty()) {
+                std::string piece;
+                for (size_t at = 0; at < raw.size();) {
+                    if (raw.compare(at, 3, "\xE2\x96\x81") == 0) {
+                        piece += ' ';
+                        at += 3;
+                    } else {
+                        piece += raw[at++];
+                    }
+                }
+                for (size_t i = 0; i < piece.size(); ++i) {
+                    if (is_space(piece[i]) && i + 1 < piece.size() &&
+                        (piece[i + 1] == '.' || piece[i + 1] == '!' || piece[i + 1] == '?'))
+                        continue;
+                    cleaned += piece[i];
                 }
             }
-            std::string piece;
-            for (size_t at = 0; at < raw.size();) {
-                if (raw.compare(at, 3, "\xE2\x96\x81") == 0) {
-                    piece += ' ';
-                    at += 3;
+            const size_t end_sample = size_t(tok.end_frame) * frame_samples;
+            const double logp = std::log(double(std::max(tok.prob, 1e-6f)));
+            bool counted = false;
+            for (const char c : cleaned) {
+                if (is_space(c)) {
+                    flush_word();
+                    counted = false;
                 } else {
-                    piece += raw[at++];
+                    cur += c;
+                    cur_end = end_sample;
+                    if (!counted) {
+                        cur_logp += logp;
+                        ++cur_n;
+                        counted = true;
+                    }
                 }
             }
-            std::string cleaned;
-            for (size_t i = 0; i < piece.size(); ++i) {
-                const bool space = piece[i] == ' ' || piece[i] == '\t' || piece[i] == '\n' || piece[i] == '\r' ||
-                                   piece[i] == '\f' || piece[i] == '\v';
-                if (space && i + 1 < piece.size() &&
-                    (piece[i + 1] == '.' || piece[i + 1] == '!' || piece[i + 1] == '?'))
-                    continue;
-                cleaned += piece[i];
-            }
-            text += cleaned;
         }
-        return text;
+        flush_word();
+        return words;
     }
 
   protected:
-    std::string transcribe(const float *samples, size_t n, Language) override {
+    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
         // Reflect padding needs more than n_fft / 2 samples; 32 ms holds no word.
         if (n < size_t(n_fft))
             return {};
@@ -709,10 +754,21 @@ class Parakeet final : public Transcriber {
         if (!std::isfinite(finite_check))
             throw std::runtime_error("non-finite encoder output");
         const auto t2 = Clock::now();
-        auto text = detokenize(decode(enc.data<float>(), enc.shape(0)));
+        auto words = detokenize_words(decode(enc.data<float>(), enc.shape(0)));
         timing_.frontend_ms += ms_between(t0, t1);
         timing_.encoder_ms += ms_between(t1, t2);
         timing_.decoder_ms += ms_between(t2, Clock::now());
+        return words;
+    }
+
+    std::string transcribe(const float *samples, size_t n, Language language) override {
+        const auto words = transcribe_words(samples, n, language);
+        std::string text;
+        for (const auto &w : words) {
+            if (!text.empty())
+                text += ' ';
+            text += w.text;
+        }
         return text;
     }
 

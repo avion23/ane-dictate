@@ -98,6 +98,10 @@ int main() {
     {
         check(is_silent(std::vector<float>(sample_rate / 10, 0.5f)), "sub-0.15s counts as silent");
         check(is_silent(std::vector<float>(sample_rate, 0.f)), "zero buffer counts as silent");
+        check(is_silent(std::vector<float>(sample_rate * 2, 0.005f)), "-46 dBFS room noise counts as silent");
+        std::vector<float> sparse(sample_rate * 4, 0.004f);
+        std::fill(sparse.begin() + sample_rate, sparse.begin() + sample_rate + sample_rate / 5, 0.05f);
+        check(!is_silent(sparse), "short soft word inside quiet room tone is not silent");
         std::vector<float> speech(sample_rate * 2, 0.1f);
         check(!is_silent(speech), "active speech is not silent");
         check(!trailing_silence(speech, sample_rate / 2), "active speech has no trailing silence");

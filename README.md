@@ -28,10 +28,16 @@ Most local macOS dictation tools either wrap Python (`whisper.cpp` / `mlx-whispe
 `ane-dictate` is a single ~440 KB native daemon that stays warm in the background:
 
 - **Zero clipboard touch:** injects committed UTF-8 text via `CGEventKeyboardSetUnicodeString` (preserving surrogate pairs and combining marks).
-- **Live streaming + instant HUD preview:** runs LocalAgreement-2 every 200 ms, shows uncommitted pending words immediately in a non-activating frosted `NSPanel` (~120 ms perceived latency, never steals window focus), and flushes the final word automatically after a 450 ms speech pause.
+- **Live streaming + confidence HUD:** runs LocalAgreement-2 every 200 ms, bounds continuous-speech windows to ~2 s of committed context using Parakeet's TDT token timestamps (keeping ticks flat at ~12–20 ms even over 5-minute monologues), displays uncommitted pending words immediately in a non-activating frosted `NSPanel` with a logit-probability confidence hairline (green → amber → orange), and flushes the final word automatically after a 450 ms speech pause.
 - **Crash-safe & composable:** exposes a line-oriented Unix domain socket (`START`, `STOP`, `ABORT`, `STATUS`, `TRANSCRIBE`) with `O_EXLOCK` lockfiles and `kqueue` signal handling.
 
 ## Benchmarks & Hardware Roofline (Apple M4 Max)
+
+Reproduce on your own Mac (generates deterministic speech + room-noise clips via macOS `say` / `afconvert`, zero repo audio assets needed):
+
+```sh
+python3 benchmarks/bench.py --backend parakeet --precision q8
+```
 
 Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory) with 100% exact transcript parity against `parakeet-mlx` across English, German, French, and 21 s clips:
 

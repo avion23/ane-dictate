@@ -1,6 +1,7 @@
 #include "hud.hpp"
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
 #include <atomic>
@@ -25,11 +26,12 @@ struct Hud::State {
     AneHudPanel *panel = nil;
     NSImageView *icon = nil;
     NSTextField *label = nil;
+    CALayer *meter = nil;
     std::atomic<bool> closed{false};
     std::atomic<bool> stopped{false};
     std::atomic<uint64_t> generation{0};
 
-    void apply(HudState next, uint64_t gen, const std::string &preview) {
+    void apply(HudState next, uint64_t gen, const std::string &preview, float confidence) {
         if (closed.load() || !panel)
             return;
         if (next == HudState::hidden) {
@@ -48,7 +50,8 @@ struct Hud::State {
 
         const BOOL listening = next == HudState::listening;
         NSString *text = listening ? @"Listening\u2026" : @"Cancelled";
-        if (listening && !preview.empty()) {
+        const BOOL has_preview = listening && !preview.empty();
+        if (has_preview) {
             NSString *live = [[NSString alloc] initWithBytes:preview.data()
                                                       length:preview.size()
                                                     encoding:NSUTF8StringEncoding];
@@ -56,6 +59,9 @@ struct Hud::State {
                 text = live;
         }
         label.stringValue = text;
+        const float clamped = std::clamp(confidence, 0.f, 1.f);
+        label.alphaValue = (has_preview && confidence >= 0.f && clamped < 0.55f) ? 0.78 : 1.0;
+
         NSString *symbol = listening ? @"mic.fill" : @"xmark.circle.fill";
         NSImage *img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:text];
         if (img) {
@@ -75,6 +81,24 @@ struct Hud::State {
         [panel setContentSize:bounds.size];
         panel.contentView.frame = bounds;
         label.frame = NSMakeRect(42, 9, width - 56, 20);
+
+        if (meter) {
+            [CATransaction begin];
+            [CATransaction setAnimationDuration:0.12];
+            if (has_preview && confidence >= 0.f) {
+                const CGFloat inset = 18.0;
+                const CGFloat bar_w = std::max<CGFloat>(6.0, (width - 2.0 * inset) * CGFloat(clamped));
+                meter.frame = CGRectMake(inset, 2.0, bar_w, 2.0);
+                NSColor *tint = clamped >= 0.80f   ? [NSColor systemGreenColor]
+                                : clamped >= 0.55f ? [NSColor systemYellowColor]
+                                                   : [NSColor systemOrangeColor];
+                meter.backgroundColor = [tint colorWithAlphaComponent:0.85].CGColor;
+                meter.opacity = 1.0f;
+            } else {
+                meter.opacity = 0.0f;
+            }
+            [CATransaction commit];
+        }
 
         // Place centered near the top of the screen currently holding the pointer, clearing any notch.
         NSScreen *screen = nil;
@@ -156,11 +180,16 @@ Hud::Hud() : state_(std::make_shared<State>()) {
 
         [bg addSubview:icon];
         [bg addSubview:label];
+        CALayer *meter = [CALayer layer];
+        meter.cornerRadius = 1.0;
+        meter.opacity = 0.0f;
+        [bg.layer addSublayer:meter];
         panel.contentView = bg;
 
         state_->panel = panel;
         state_->icon = icon;
         state_->label = label;
+        state_->meter = meter;
     }
 }
 
@@ -174,23 +203,24 @@ Hud::~Hud() {
         }
         state_->icon = nil;
         state_->label = nil;
+        state_->meter = nil;
     }
 }
 
-void Hud::set(HudState next, std::string_view preview) {
+void Hud::set(HudState next, std::string_view preview, float confidence) {
     const uint64_t gen = ++state_->generation;
     auto s = state_;
     std::string text(preview);
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            s->apply(next, gen, text);
+            s->apply(next, gen, text, confidence);
         }
     });
     if (next == HudState::cancelled) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.9 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
                            @autoreleasepool {
-                               s->apply(HudState::hidden, gen, {});
+                               s->apply(HudState::hidden, gen, {}, -1.f);
                            }
                        });
     }

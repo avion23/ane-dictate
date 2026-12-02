@@ -18,7 +18,9 @@ class Hud {
     Hud &operator=(const Hud &) = delete;
     ~Hud();
 
-    void set(HudState state, std::string_view preview = {});
+    // `confidence` in [0, 1] tints and sizes the subtle confidence hairline while showing live pending words;
+    // pass < 0 to hide the hairline (e.g. idle "Listening..." or "Cancelled").
+    void set(HudState state, std::string_view preview = {}, float confidence = -1.f);
     void run();
     void stop();
 };
