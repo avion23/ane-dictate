@@ -2,6 +2,7 @@
 
 #import <AppKit/AppKit.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -72,8 +73,13 @@ struct Hud::State {
         if (screen) {
             const NSRect vis = screen.visibleFrame;
             const NSSize size = panel.frame.size;
+            CGFloat safe_top = vis.origin.y + vis.size.height;
+            if (@available(macOS 12.0, *)) {
+                const CGFloat notch_bottom = screen.frame.origin.y + screen.frame.size.height - screen.safeAreaInsets.top;
+                safe_top = std::min(safe_top, notch_bottom);
+            }
             const CGFloat x = std::floor(vis.origin.x + (vis.size.width - size.width) * 0.5);
-            const CGFloat y = std::floor(vis.origin.y + vis.size.height - size.height - 24.0);
+            const CGFloat y = std::floor(safe_top - size.height - 20.0);
             [panel setFrameOrigin:NSMakePoint(x, y)];
         }
 

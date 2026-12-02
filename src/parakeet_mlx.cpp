@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <sys/sysctl.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -28,6 +29,8 @@ constexpr int mels = 128, n_fft = 512, window = 400, hop = 160, bins = n_fft / 2
 constexpr float preemphasis = 0.97f, log_guard = 1e-5f, norm_eps = 1e-5f;
 constexpr int d_model = 1024, heads = 8, head_dim = d_model / heads, layers = 24, ff_dim = 4 * d_model, kernel = 9;
 constexpr int sub_channels = 256, sub_freq = mels / 8, max_pos_t = 400;
+static_assert(((max_piece_samples + n_fft - window + hop) / hop + 7) / 8 <= max_pos_t,
+              "max_pos_t must cover max_piece_samples after 8x subsampling");
 constexpr int pred_dim = 640, joint_dim = 640, vocab = 8192, blank = vocab, lstm_layers = 2;
 constexpr std::array<int, 5> durations{0, 1, 2, 3, 4};
 constexpr int outputs = vocab + 1 + int(durations.size());
@@ -36,7 +39,14 @@ constexpr int max_symbols = 10;
 constexpr int group_size = 64;
 constexpr auto compute = mx::float16;
 constexpr size_t cache_limit = 64ULL << 20;
-constexpr size_t decoder_lanes = 6;
+
+size_t pick_decoder_lanes() {
+    uint32_t p_cores = 0;
+    size_t size = sizeof p_cores;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &size, nullptr, 0) != 0 || p_cores == 0)
+        return 4;
+    return std::clamp<size_t>(p_cores, 1, 6);
+}
 
 using Clock = std::chrono::steady_clock;
 using Weights = std::unordered_map<std::string, mx::array>;
@@ -430,6 +440,7 @@ Model load(const std::string &dir, Precision precision) {
 
 class Parakeet final : public Transcriber {
     Model m_;
+    size_t lanes_;
     using Compiled = std::function<std::vector<mx::array>(const std::vector<mx::array> &)>;
     Compiled silu_fn_, glu_fn_, dw_act_fn_, q_uv_fn_, sub_relu_fn_, mel_norm_fn_;
 
@@ -502,11 +513,11 @@ class Parakeet final : public Transcriber {
         return mel_norm_fn_({spectrum, m_.filterbank})[0];
     }
 
-    // Slices the precomputed pre-scaled sinusoidal table for length t (falls back dynamically only beyond max_pos_t).
+    // Slices the precomputed pre-scaled sinusoidal table for length t (bounded by max_piece_samples <= max_pos_t).
     mx::array positions(int t) const {
-        if (t <= max_pos_t)
-            return mx::slice(m_.pos_table, {0, max_pos_t - t, 0}, {1, max_pos_t + t - 1, d_model});
-        return build_positions(t);
+        if (t > max_pos_t)
+            return build_positions(t);
+        return mx::slice(m_.pos_table, {0, max_pos_t - t, 0}, {1, max_pos_t + t - 1, d_model});
     }
 
     // Transformer-XL attention with relative positions (RelPositionMultiHeadAttention).
@@ -575,7 +586,7 @@ class Parakeet final : public Transcriber {
             std::memcpy(xh.data(), input, sizeof(float) * n);
             std::memcpy(xh.data() + n, h, sizeof(float) * n);
             const float xs = quantize_vec(xh.data(), qxh.data(), 2 * n);
-            affine8(d.lstm[layer], qxh.data(), xs, gates.data(), decoder_lanes);
+            affine8(d.lstm[layer], qxh.data(), xs, gates.data(), lanes_);
             vDSP_vsmul(gates.data(), 1, &half, gates.data(), 1, 2 * n);
             vDSP_vsmul(gates.data() + 3 * n, 1, &half, gates.data() + 3 * n, 1, n);
             const int count = 4 * n;
@@ -611,7 +622,7 @@ class Parakeet final : public Transcriber {
             vDSP_vadd(enc + size_t(step) * joint_dim, 1, pred.data(), 1, hidden.data(), 1, joint_dim);
             vDSP_vthres(hidden.data(), 1, &zero, hidden.data(), 1, joint_dim);
             const float hs = quantize_vec(hidden.data(), qhidden.data(), joint_dim);
-            affine8(d.out, qhidden.data(), hs, logits.data(), decoder_lanes);
+            affine8(d.out, qhidden.data(), hs, logits.data(), lanes_);
             float best = 0;
             vDSP_Length id_at = 0;
             vDSP_maxvi(logits.data(), 1, &best, &id_at, vocab + 1);
@@ -674,8 +685,13 @@ class Parakeet final : public Transcriber {
         const auto mel = features(samples, int(n));
         const auto t1 = Clock::now();
         // mel and joint.enc ride in the encoder's graph, so the GPU runs one continuous stream with a single sync.
+        // frontend_ms reflects CPU pre-emphasis/padding; GPU FFT + mel norm are included in encoder_ms.
         const auto enc = mx::astype(m_.joint_enc(mx::reshape(encode(mel), {-1, d_model})), mx::float32);
         mx::eval(enc);
+        float finite_check = 0;
+        vDSP_sve(enc.data<float>(), 1, &finite_check, size_t(enc.size()));
+        if (!std::isfinite(finite_check))
+            throw std::runtime_error("non-finite encoder output");
         const auto t2 = Clock::now();
         auto text = detokenize(decode(enc.data<float>(), enc.shape(0)));
         timing_.frontend_ms += ms_between(t0, t1);
@@ -685,10 +701,18 @@ class Parakeet final : public Transcriber {
     }
 
   public:
-    // The cache limit keeps the long-running daemon from holding on to the buffers of every clip length it saw.
+    // Pre-compiles Metal shaders on a short and medium zero clip so the very first dictation runs warm (~20 ms).
     Parakeet(const std::string &dir, Precision precision)
-        : m_(load(dir, precision)), silu_fn_(make_silu()), glu_fn_(make_glu()), dw_act_fn_(make_dw_act()),
-          q_uv_fn_(make_q_uv()), sub_relu_fn_(make_sub_relu()), mel_norm_fn_(make_mel_norm()) {
+        : m_(load(dir, precision)), lanes_(pick_decoder_lanes()), silu_fn_(make_silu()), glu_fn_(make_glu()),
+          dw_act_fn_(make_dw_act()), q_uv_fn_(make_q_uv()), sub_relu_fn_(make_sub_relu()),
+          mel_norm_fn_(make_mel_norm()) {
+        for (const int warmup_samples : {16000, 16 * 16000}) {
+            const std::vector<float> zeros(size_t(warmup_samples), 0.f);
+            const auto enc = mx::astype(m_.joint_enc(mx::reshape(encode(features(zeros.data(), warmup_samples)),
+                                                                 {-1, d_model})),
+                                        mx::float32);
+            mx::eval(enc);
+        }
         mx::clear_cache();
     }
 

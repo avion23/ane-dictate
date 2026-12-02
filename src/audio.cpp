@@ -65,8 +65,9 @@ std::vector<float> read_wav(const std::string &path) {
             } else if (format == 3 && bits == 32) {
                 samples.resize(size / 4);
                 std::memcpy(samples.data(), b.data() + body, samples.size() * 4);
-                if (!std::all_of(samples.begin(), samples.end(), [](float x) { return std::isfinite(x); }))
-                    throw std::runtime_error(path + ": non-finite samples");
+                if (!std::all_of(samples.begin(), samples.end(),
+                                 [](float x) { return std::isfinite(x) && std::fabs(x) <= 16.f; }))
+                    throw std::runtime_error(path + ": out-of-range or non-finite samples");
             } else {
                 throw std::runtime_error(path + ": expected PCM16 or float32 samples");
             }

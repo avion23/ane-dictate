@@ -30,8 +30,9 @@ constexpr size_t max_request = 4096, max_reply = 1 << 20;
 constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};
 constexpr int signals[] = {SIGINT, SIGTERM};
 // Live dictation re-transcribes its window this often once it holds at least `live_min` of audio.
-// After `live_pause` of trailing quiet, the held-back last word is committed once two ticks agree.
-constexpr auto live_tick = std::chrono::milliseconds(200);
+// After `live_pause` of trailing quiet, the held-back last word is committed once two ticks agree;
+// if the microphone stops delivering audio for `audio_stall`, the session cancels instead of hanging.
+constexpr auto live_tick = std::chrono::milliseconds(200), audio_stall = std::chrono::milliseconds(3000);
 constexpr size_t live_min = sample_rate / 2, live_pause = sample_rate * 6 / 10;
 static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
@@ -280,12 +281,16 @@ class Live {
         {
             const std::lock_guard lock(engine_.mutex);
             if (engine_.owner != Owner::none) {
+                if (hud_)
+                    hud_->set(HudState::cancelled);
                 std::fputs("ane-dictate: live dictation not started: recording for a socket client\n", stderr);
                 return;
             }
             try {
                 engine_.recorder.start();
             } catch (const std::exception &e) {
+                if (hud_)
+                    hud_->set(HudState::cancelled);
                 std::fprintf(stderr, "ane-dictate: live dictation not started: %s\n", e.what());
                 return;
             }
@@ -296,7 +301,8 @@ class Live {
             hud_->set(HudState::listening);
         std::fputs("ane-dictate: live dictation started\n", stderr);
         Agreement agreement;
-        size_t offset = 0, seen = 0; // window start in the recording; window samples at the last transcript
+        size_t offset = 0, seen = 0, recorded = 0; // window start; window samples at last transcript; total seen samples
+        auto last_audio = Clock::now();
         for (auto next = Clock::now() + live_tick;; next = std::max(next + live_tick, Clock::now())) {
             switch (take(next)) {
             case Request::quit:
@@ -308,6 +314,7 @@ class Live {
                 break;
             }
             std::string text;
+            bool stalled = false;
             {
                 const std::lock_guard lock(engine_.mutex);
                 if (engine_.owner != Owner::live) {
@@ -318,14 +325,23 @@ class Live {
                     return;
                 }
                 const auto window = engine_.recorder.snapshot(offset);
-                if (offset + window.size() >= max_record_samples) {
+                const size_t total_samples = offset + window.size();
+                if (total_samples >= max_record_samples) {
                     std::fputs("ane-dictate: live dictation reached the 5 minute limit\n", stderr);
                     post(Request::toggle);
                     continue;
                 }
-                if (window.size() == seen || window.size() < live_min)
+                if (total_samples == recorded) {
+                    stalled = Clock::now() - last_audio >= audio_stall;
+                } else {
+                    recorded = total_samples;
+                    last_audio = Clock::now();
+                }
+                if (stalled) {
+                    std::fputs("ane-dictate: live dictation cancelled: microphone stopped producing audio\n", stderr);
+                } else if (window.size() == seen || window.size() < live_min) {
                     continue;
-                if (is_silent(window)) {
+                } else if (is_silent(window)) {
                     // A muted stretch holds no words; without this the window would grow past the cut for good.
                     if (window.size() > window_limit) {
                         agreement.committed.clear();
@@ -334,22 +350,34 @@ class Live {
                         seen = 0;
                     }
                     continue;
-                }
-                seen = window.size();
-                if (window.size() <= window_limit) {
-                    const bool settled = trailing_silence(window, live_pause);
-                    text = commit(agreement, engine_.transcriber(window, engine_.language), settled);
                 } else {
-                    const size_t cut = window_cut(window.data(), window.size(), agreement.committed.size(),
-                                                  agreement.committed.size() + agreement.pending.size());
-                    const std::vector<float> first(window.begin(), window.begin() + std::ptrdiff_t(cut));
-                    // The model turns a silent head into a hallucinated phrase.
-                    text = advance(agreement, is_silent(first) ? std::string()
-                                                               : engine_.transcribe(first, engine_.language, "live window"));
-                    offset += cut;
-                    seen = 0;
+                    seen = window.size();
+                    if (window.size() <= window_limit) {
+                        const bool settled = trailing_silence(window, live_pause);
+                        text = commit(agreement, engine_.transcriber(window, engine_.language), settled);
+                        // Once a pause settles every word in the window, drop the finished prefix so silence does not
+                        // trigger repeated full-window encoder passes.
+                        if (settled && agreement.pending.empty()) {
+                            const size_t keep = std::min(window.size(), live_pause / 3);
+                            offset += window.size() - keep;
+                            agreement.committed.clear();
+                            seen = keep;
+                        }
+                    } else {
+                        const size_t cut = window_cut(window.data(), window.size(), agreement.committed.size(),
+                                                      agreement.committed.size() + agreement.pending.size());
+                        const std::vector<float> first(window.begin(), window.begin() + std::ptrdiff_t(cut));
+                        // The model turns a silent head into a hallucinated phrase.
+                        text = advance(agreement, is_silent(first)
+                                                      ? std::string()
+                                                      : engine_.transcribe(first, engine_.language, "live window"));
+                        offset += cut;
+                        seen = 0;
+                    }
                 }
             }
+            if (stalled)
+                return cancel();
             type(text);
         }
     }
@@ -422,6 +450,23 @@ struct Daemon {
 
     std::string handle(std::string_view line) {
         const auto [command, rest] = head(trim(line));
+        if (command == "TRANSCRIBE") {
+            // The path may contain spaces; a trailing word is a language only if it names one.
+            auto path = rest;
+            auto lang = engine.language;
+            if (const auto space = rest.rfind(' '); space != std::string_view::npos) {
+                if (const auto code = parse_language(rest.substr(space + 1))) {
+                    lang = *code;
+                    path = trim(rest.substr(0, space));
+                }
+            }
+            if (path.empty() || path[0] != '/')
+                throw std::runtime_error("TRANSCRIBE needs an absolute WAV path");
+            // Read the file before locking engine.mutex so disk I/O never stalls live dictation.
+            const auto samples = read_wav(std::string(path));
+            const std::lock_guard lock(engine.mutex);
+            return "OK " + engine.transcribe(samples, lang, "file");
+        }
         const std::lock_guard lock(engine.mutex);
         if (command == "START") {
             if (engine.owner != Owner::none)
@@ -452,20 +497,6 @@ struct Daemon {
         }
         if (command == "STATUS")
             return engine.owner != Owner::none ? "OK recording" : "OK idle";
-        if (command == "TRANSCRIBE") {
-            // The path may contain spaces; a trailing word is a language only if it names one.
-            auto path = rest;
-            auto lang = engine.language;
-            if (const auto space = rest.rfind(' '); space != std::string_view::npos) {
-                if (const auto code = parse_language(rest.substr(space + 1))) {
-                    lang = *code;
-                    path = trim(rest.substr(0, space));
-                }
-            }
-            if (path.empty() || path[0] != '/')
-                throw std::runtime_error("TRANSCRIBE needs an absolute WAV path");
-            return "OK " + engine.transcribe(read_wav(std::string(path)), lang, "file");
-        }
         throw std::runtime_error("unknown command '" + std::string(command) + "'");
     }
 
