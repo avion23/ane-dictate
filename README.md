@@ -24,6 +24,7 @@
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="#engineering-trade-offs">Trade-offs</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#contributing">Contributing</a>
 </p>
@@ -74,6 +75,14 @@ ane-dictate doctor                       # checks model, daemon, and Accessibili
 
 ## Benchmarks
 
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg">
+  <img alt="Apple M4 Max end-to-end latency benchmark chart" src="assets/benchmarks-light.svg" width="760">
+</picture>
+</div>
+
 Reproduce on your own Mac (synthesizes deterministic speech + room-noise clips via macOS `say` / `afconvert`, zero binary audio assets in git):
 
 ```sh
@@ -118,20 +127,49 @@ We also compiled all 24 real FastConformer layers of Parakeet TDT 0.6B v3 direct
 
 ## Architecture
 
-Enforced as a strict acyclic CMake static-library DAG in [CMakeLists.txt](CMakeLists.txt) — `dictate_core` has zero macOS/GPU/ANE dependencies and all unit tests link only the module they test:
+### Live Dictation Data Flow
 
-```text
-  src/cli/        Composition root: CLI parser, doctor, SHA-256 model download
-      │
-      ├──► src/daemon/    IPC (AF_UNIX, O_EXLOCK, getpeereid) + kqueue reactor + live FSM
-      ├──► src/platform/  macOS edge adapters: AudioQueue mic, CGEventTap/Unicode, Liquid Glass HUD
-      └──► src/asr/       Transcriber facade + shared NEON SDOT INT8 GEMV
-             ├── whistle/   ANE MIL 1.3 encoder (ane-native) + CPU INT8 decoder
-             └── parakeet/  Metal/MLX FastConformer (q8) + CPU INT8 TDT decoder
-      │
-      ▼
-  src/core/       Pure domain logic (C++17 stdlib only): types, WAV/VAD, LocalAgreement-2, config
+```mermaid
+flowchart LR
+    Mic["Mic (16 kHz PCM16)"] --> AQ["AudioQueue (40 ms buf)"]
+    AQ -- "20 Hz RMS" --> HUD["Liquid Glass HUD"]
+    AQ -- "200 ms tick" --> VAD{"-40 dBFS Gate"}
+    VAD -- "quiet" --> HUD
+    VAD -- "speech" --> Enc["Encoder (MLX GPU / ANE)"]
+    Enc --> Dec["Decoder (CPU INT8 SDOT)"]
+    Dec --> LA["LocalAgreement-2"]
+    LA -- "pending tail + conf" --> HUD
+    LA -- "committed words" --> Key["CGEvent Unicode Typing"]
 ```
+
+### Enforced Module Dependency DAG
+
+Every module is a separate CMake static library in [CMakeLists.txt](CMakeLists.txt) — `dictate_core` has zero macOS, GPU, ANE, or audio-hardware dependencies, and all 5 unit-test targets link only the module they verify:
+
+```mermaid
+flowchart TD
+    CLI["cli (main, SHA-256 download)"] --> Daemon["daemon (AF_UNIX IPC, kqueue, live FSM)"]
+    Daemon --> Platform["platform (AudioQueue, CGEventTap, Liquid Glass HUD)"]
+    Daemon --> ASR["asr (Transcriber facade, 30 s chunker)"]
+    ASR --> Whistle["asr/whistle (ANE MIL 1.3 + CPU INT8)"]
+    ASR --> Parakeet["asr/parakeet (MLX GPU + CPU INT8, C++20)"]
+    Whistle --> INT8["asr/int8_gemv (NEON vdotq_s32 + GCD)"]
+    Parakeet --> INT8
+    Platform --> Core["core (types, WAV/VAD, LocalAgreement-2, config — stdlib only)"]
+    ASR --> Core
+    Daemon --> Core
+```
+
+## Engineering Trade-offs
+
+| Decision | What We Chose | What We Gave Up | Why |
+|---|---|---|---|
+| **Parakeet encoder: MLX GPU vs ANE** | Metal GPU (`q8`) default; Whistle ANE optional | Zero-GPU Parakeet execution | Real-weight M4 Max probes showed ANE W8A16 ties MLX `q8` at 7 s (`~15–16 ms` incl. subsampling) and loses at 21 s (`53.7+ ms` vs `50.2 ms`), while adding 4.6–10 s compile per static bucket and 3–10% activation drift vs MLX's 0.3 s cold start and 0.16–0.90% rel L2. |
+| **Decoders: CPU INT8 NEON SDOT vs GPU** | Per-row symmetric INT8 on P-core L2 (`12–18 MB`) | FP32 decoder weights | Greedy TDT/autoregressive steps are tiny GEMVs where Metal command-buffer sync dominates. Keeping weights inside one 16 MB P-core L2 cuts Parakeet decode **3.6×** and Whistle **1.8×** with 100% token parity on Parakeet. |
+| **Streaming edits: LocalAgreement-2 vs retraction** | Monotone commit (never sends synthetic Backspaces) | Instant emission of the very last unfinished word | Synthetic Backspaces corrupt terminals, Vim modes, and undo stacks. Holding the tail for 2 ticks (or 450 ms pause) while showing uncommitted words immediately in the HUD avoids every retraction hazard. |
+| **Text injection: `CGEvent` Unicode vs clipboard** | `CGEventKeyboardSetUnicodeString` | Zero-permission paste shortcuts | Never touches or clobbers system pasteboard / Raycast / Alfred / CopyClip history, while preserving UTF-16 surrogate pairs and combining marks. |
+| **Silence gating: `-40 dBFS` energy floor vs neural VAD** | Deterministic 100 ms max-frame RMS gate | Speech-vs-music classification | Zero extra model/RAM/latency; prevents per-utterance mel normalization from amplifying `-55..-45 dBFS` room tone into `"Mm-hmm."` / `"Yeah."` hallucinations. |
+| **Distribution: Homebrew Mach-O vs notarized `.app`** | Single ~515 KB Homebrew CLI + `brew services` | Automatic TCC persistence across upgrades | Avoids a paid Apple Developer ID notarization pipeline and installs from source in 7 s; users who want persistent Accessibility across upgrades can self-sign once with a local Keychain cert. |
 
 ## Configuration
 
