@@ -8,7 +8,7 @@
 
 <br/>
 
-[![Release](https://img.shields.io/github/v/release/avion23/ane-dictate?style=flat-square&color=111827&labelColor=26282E)](https://github.com/avion23/ane-dictate/releases/latest)
+[![Release](https://img.shields.io/github/v/tag/avion23/ane-dictate?label=version&style=flat-square&color=111827&labelColor=26282E)](https://github.com/avion23/ane-dictate/tags)
 [![Platform](https://img.shields.io/badge/macOS-Apple%20silicon%20(arm64)-111827?style=flat-square&logo=apple&logoColor=white&labelColor=26282E)](#quickstart)
 [![Language](https://img.shields.io/badge/C%2B%2B17%20%2F%20C%2B%2B20-ObjC%2B%2B-111827?style=flat-square&labelColor=26282E)](#architecture)
 [![Accelerators](https://img.shields.io/badge/Metal%20MLX%20%2B%20ANE-NEON%20SDOT-111827?style=flat-square&labelColor=26282E)](#benchmarks)
