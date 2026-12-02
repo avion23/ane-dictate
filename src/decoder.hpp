@@ -23,21 +23,30 @@ class Decoder {
         size_t layers, lanes, dim, heads, kv_heads, qk, vd, hada_a, hada_b, max_tokens, frames;
         size_t group, q_dim, k_dim, v_dim, qkv, self_cols, cross_cols, cross_kv, mhc;
     };
-    // FP16 matrices are [out][in]; float32 vectors, small matrices and the Kronecker factors are as in export.py.
+    // Per-row symmetric INT8 matrix [rows][cols] with row dequantization scales (cols % 16 == 0).
+    struct Matrix8 {
+        std::vector<int8_t> w;
+        std::vector<float> scale;
+        size_t rows = 0, cols = 0;
+    };
+    // Quantized projection matrices are [out][in]; float32 vectors, small matrices and Kronecker factors as in export.py.
     struct Layer {
-        const uint16_t *mhc_w, *self_w, *self_out, *cross_w, *cross_out;
+        Matrix8 mhc_w, self_w, self_out, cross_w, cross_out;
         const float *mhc_b, *taps, *q_gain, *k_gain, *self_post, *cq_gain, *ck_gain, *cross_post, *cond_v, *cond_u, *d2,
             *b2, *d1, *w1a, *w1b, *w2a, *w2b, *d3, *w3a, *w3b, *d4;
     };
     struct Site {
-        const uint16_t *tables, *kv;
+        std::vector<uint16_t> tables;
+        Matrix8 kv;
         const float *taps;
     };
 
     Geometry g_;
+    size_t dispatch_lanes_ = 1;
     std::vector<float> f32_, wide_;
-    std::vector<uint16_t> f16_, x16_;
-    const uint16_t *embedding_, *perm1_, *perm2_;
+    std::vector<uint16_t> embedding_, perm1_, perm2_;
+    std::vector<int8_t> x8_;
+    Matrix8 lm_head_;
     const float *final_scale_, *pe_, *cross_kv_;
     std::vector<Layer> layers_;
     std::vector<Site> sites_;
@@ -47,7 +56,7 @@ class Decoder {
     float *mem_, *ckv_, *kcache_, *vcache_, *ring_, *vring_, *ek_, *ev_, *stream_, *next_, *nx_, *proj_, *u_, *x_,
         *n_, *h_, *qkv_, *scores_, *att_, *out_, *e_, *ekv_, *cond_, *gain_, *logits_, *cos_, *sin_;
 
-    void gemv16(const uint16_t *w, const float *x, size_t rows, size_t cols, float *y);
+    void gemv8(const Matrix8 &m, const float *x, float *y);
     void prepare(const float *embeddings, size_t frames);
     void step(const int32_t *tokens, size_t pos, size_t frames);
     void engram(size_t site, const int32_t *tokens, size_t pos);

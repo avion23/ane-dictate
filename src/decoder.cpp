@@ -5,9 +5,11 @@
 #include <arm_neon.h>
 #include <cmath>
 #include <cstring>
+#include <dispatch/dispatch.h>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <sys/sysctl.h>
 
 namespace whistle {
 namespace {
@@ -35,10 +37,14 @@ void unit(const float *x, float *y, size_t n) {
 }
 float sigmoid(float x) { return 1 / (1 + std::exp(-x)); }
 void softmax(float *x, size_t n) {
-    const float m = *std::max_element(x, x + n);
+    float m = 0;
+    vDSP_maxv(x, 1, &m, n);
+    const float neg = -m;
+    vDSP_vsadd(x, 1, &neg, x, 1, n);
+    const int ni = int(n);
+    vvexpf(x, x, &ni);
     float sum = 0;
-    for (size_t i = 0; i < n; ++i)
-        sum += x[i] = std::exp(x[i] - m);
+    vDSP_sve(x, 1, &sum, n);
     const float inv = 1 / sum;
     vDSP_vsmul(x, 1, &inv, x, 1, n);
 }
@@ -71,32 +77,6 @@ void sinkhorn(float *m, size_t n) {
 void gemv(const float *x, const float *w, size_t rows, size_t cols, float *y, float beta = 0) {
     cblas_sgemv(CblasRowMajor, CblasTrans, int(rows), int(cols), 1, w, int(cols), x, 1, beta, y, 1);
 }
-// y[R] = w[R][cols] @ x[cols] for FP16 w and x, FP16 products accumulated in float32 (FMLAL); cols % 16 == 0.
-template <size_t R> void rows16(const uint16_t *w, const uint16_t *x, size_t cols, float *y) {
-    float32x4_t acc[R][4];
-    for (auto &row : acc)
-        for (auto &v : row)
-            v = vdupq_n_f32(0);
-    for (size_t c = 0; c < cols; c += 16) {
-        const float16x8_t x0 = vreinterpretq_f16_u16(vld1q_u16(x + c)),
-                          x1 = vreinterpretq_f16_u16(vld1q_u16(x + c + 8));
-        for (size_t r = 0; r < R; ++r) {
-            const float16x8_t lo = vreinterpretq_f16_u16(vld1q_u16(w + r * cols + c)),
-                              hi = vreinterpretq_f16_u16(vld1q_u16(w + r * cols + c + 8));
-            acc[r][0] = vfmlalq_low_f16(acc[r][0], lo, x0);
-            acc[r][1] = vfmlalq_high_f16(acc[r][1], lo, x0);
-            acc[r][2] = vfmlalq_low_f16(acc[r][2], hi, x1);
-            acc[r][3] = vfmlalq_high_f16(acc[r][3], hi, x1);
-        }
-    }
-    for (size_t r = 0; r < R; ++r)
-        y[r] = vaddvq_f32(vaddq_f32(vaddq_f32(acc[r][0], acc[r][1]), vaddq_f32(acc[r][2], acc[r][3])));
-}
-// float32 to FP16; n % 4 == 0.
-void narrow(const float *f, uint16_t *h, size_t n) {
-    for (size_t i = 0; i < n; i += 4)
-        vst1_u16(h + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(f + i))));
-}
 // FP16 to float32; n % 8 == 0.
 void widen(const uint16_t *h, float *f, size_t n) {
     for (size_t i = 0; i < n; i += 8) {
@@ -104,6 +84,63 @@ void widen(const uint16_t *h, float *f, size_t n) {
         vst1q_f32(f + i, vcvt_f32_f16(vget_low_f16(v)));
         vst1q_f32(f + i + 4, vcvt_high_f32_f16(v));
     }
+}
+// Quantizes float32 x[n] into symmetric int8 q[n] and returns its scale (n % 16 == 0).
+float quantize_vec(const float *x, int8_t *q, size_t n) {
+    float peak = 0;
+    vDSP_maxmgv(x, 1, &peak, n);
+    if (peak == 0.f) {
+        std::memset(q, 0, n);
+        return 0.f;
+    }
+    const float inv = 127.f / peak;
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    for (size_t i = 0; i < n; i += 16) {
+        const int32x4_t a0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv));
+        const int32x4_t a1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv));
+        const int32x4_t a2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv));
+        const int32x4_t a3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv));
+        const int16x8_t b0 = vcombine_s16(vqmovn_s32(a0), vqmovn_s32(a1));
+        const int16x8_t b1 = vcombine_s16(vqmovn_s32(a2), vqmovn_s32(a3));
+        vst1q_s8(q + i, vcombine_s8(vqmovn_s16(b0), vqmovn_s16(b1)));
+    }
+    return peak / 127.f;
+}
+// y[R] = (scale[R] * x_scale) * (w[R][cols] . x[cols]); cols % 16 == 0.
+template <size_t R>
+void dot_rows8(const int8_t *w, const float *scale, const int8_t *x, float x_scale, size_t cols, float *y) {
+    int32x4_t acc[R][4];
+    for (auto &row : acc)
+        for (auto &v : row)
+            v = vdupq_n_s32(0);
+    size_t c = 0;
+    for (; c + 64 <= cols; c += 64) {
+        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
+        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
+        for (size_t r = 0; r < R; ++r) {
+            const int8_t *wr = w + r * cols + c;
+            acc[r][0] = vdotq_s32(acc[r][0], vld1q_s8(wr), x0);
+            acc[r][1] = vdotq_s32(acc[r][1], vld1q_s8(wr + 16), x1);
+            acc[r][2] = vdotq_s32(acc[r][2], vld1q_s8(wr + 32), x2);
+            acc[r][3] = vdotq_s32(acc[r][3], vld1q_s8(wr + 48), x3);
+        }
+    }
+    for (; c < cols; c += 16) {
+        const int8x16_t x0 = vld1q_s8(x + c);
+        for (size_t r = 0; r < R; ++r)
+            acc[r][0] = vdotq_s32(acc[r][0], vld1q_s8(w + r * cols + c), x0);
+    }
+    for (size_t r = 0; r < R; ++r) {
+        const int32_t sum = vaddvq_s32(vaddq_s32(vaddq_s32(acc[r][0], acc[r][1]), vaddq_s32(acc[r][2], acc[r][3])));
+        y[r] = float(sum) * (scale[r] * x_scale);
+    }
+}
+size_t perf_lanes() {
+    uint32_t cores = 1;
+    size_t sz = sizeof cores;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &sz, nullptr, 0) != 0)
+        cores = 1;
+    return std::clamp<size_t>(cores, 1, 6);
 }
 // y[a][b] = kron(ka, kb) applied to x[a][b]: ka^T @ x @ kb, through tmp[a][b].
 void kron(const float *ka, const float *kb, size_t a, size_t b, const float *x, float *tmp, float *y) {
@@ -165,9 +202,10 @@ Decoder::Decoder(const std::string &dir) {
     if (bytes != expected)
         throw std::runtime_error(path + ": expected " + std::to_string(expected) + " bytes, got " +
                                  std::to_string(bytes));
-    f32_.resize(h.f32), f16_.resize(h.f16);
+    std::vector<uint16_t> f16_raw(h.f16);
+    f32_.resize(h.f32);
     file.read(reinterpret_cast<char *>(f32_.data()), std::streamsize(f32_.size() * sizeof(float)))
-        .read(reinterpret_cast<char *>(f16_.data()), std::streamsize(f16_.size() * sizeof(uint16_t)));
+        .read(reinterpret_cast<char *>(f16_raw.data()), std::streamsize(f16_raw.size() * sizeof(uint16_t)));
     if (!file)
         throw std::runtime_error(path + ": read failed");
 
@@ -178,10 +216,22 @@ Decoder::Decoder(const std::string &dir) {
         return v.data() + (used += n) - n;
     };
     auto f32 = [&](size_t n) { return take(f32_, n32, n); };
-    auto f16 = [&](size_t n) { return take(f16_, n16, n); };
+    auto f16 = [&](size_t n) { return take(f16_raw, n16, n); };
+    std::vector<float> row_buf;
+    auto quant = [&](const uint16_t *w, size_t rows, size_t cols) {
+        Matrix8 m{std::vector<int8_t>(rows * cols), std::vector<float>(rows), rows, cols};
+        row_buf.resize(cols);
+        for (size_t r = 0; r < rows; ++r) {
+            widen(w + r * cols, row_buf.data(), cols);
+            m.scale[r] = quantize_vec(row_buf.data(), m.w.data() + r * cols, cols);
+        }
+        return m;
+    };
     const size_t d = g.dim, a2 = g.hada_a * g.hada_a, b2 = g.hada_b * g.hada_b, ckv = g.layers * g.cross_kv;
     final_scale_ = f32(d);
-    embedding_ = f16(vocab * d);
+    const uint16_t *emb = f16(vocab * d);
+    embedding_.assign(emb, emb + vocab * d);
+    lm_head_ = quant(emb, vocab, d);
     const uint16_t *pe = f16(g.frames * d), *cross_kv = f16(d * ckv);
     for (size_t l = 0; l < g.layers; ++l) {
         Layer w{};
@@ -190,22 +240,30 @@ Decoder::Decoder(const std::string &dir) {
         w.cond_v = f32(d * cond_rank), w.cond_u = f32(cond_rank * d), w.d2 = f32(d), w.b2 = f32(d), w.d1 = f32(d);
         w.w1a = f32(a2), w.w1b = f32(b2), w.w2a = f32(a2), w.w2b = f32(b2), w.d3 = f32(d), w.w3a = f32(a2);
         w.w3b = f32(b2), w.d4 = f32(d);
-        w.mhc_w = f16(g.mhc * g.lanes * d), w.self_w = f16(g.self_cols * d), w.self_out = f16(d * d);
-        w.cross_w = f16(g.cross_cols * d), w.cross_out = f16(d * d);
-        layers_.push_back(w);
+        w.mhc_w = quant(f16(g.mhc * g.lanes * d), g.mhc, g.lanes * d);
+        w.self_w = quant(f16(g.self_cols * d), g.self_cols, d);
+        w.self_out = quant(f16(d * d), d, d);
+        w.cross_w = quant(f16(g.cross_cols * d), g.cross_cols, d);
+        w.cross_out = quant(f16(d * d), d, d);
+        layers_.push_back(std::move(w));
     }
-    for (size_t s = 0; s < sites; ++s)
-        sites_.push_back({f16(tables * slots * sub), f16(2 * d * tables * sub), f32(engram_taps * d)});
-    perm1_ = f16(d), perm2_ = f16(d);
-    if (n32 != f32_.size() || n16 != f16_.size())
+    for (size_t s = 0; s < sites; ++s) {
+        const uint16_t *tbl = f16(tables * slots * sub);
+        sites_.push_back({{tbl, tbl + tables * slots * sub}, quant(f16(2 * d * tables * sub), 2 * d, tables * sub),
+                          f32(engram_taps * d)});
+    }
+    const uint16_t *p1 = f16(d), *p2 = f16(d);
+    if (n32 != f32_.size() || n16 != f16_raw.size())
         throw std::runtime_error(path + ": sections longer than the geometry needs");
-    if (!is_permutation(perm1_, d) || !is_permutation(perm2_, d))
+    if (!is_permutation(p1, d) || !is_permutation(p2, d))
         throw std::runtime_error(path + ": malformed HadamardMLP permutations");
+    perm1_.assign(p1, p1 + d), perm2_.assign(p2, p2 + d);
     wide_.resize(g.frames * d + d * ckv);
     widen(pe, wide_.data(), g.frames * d);
     widen(cross_kv, wide_.data() + g.frames * d, d * ckv);
     pe_ = wide_.data(), cross_kv_ = pe_ + g.frames * d;
-    x16_.resize(std::max(g.lanes * d, tables * sub));
+    x8_.resize(std::max(g.lanes * d, tables * sub));
+    dispatch_lanes_ = perf_lanes();
 
     const auto table = slurp(dir + "/vocab.bin");
     const size_t count = table.size() >= 4 ? field<uint32_t>(table.data()) : 0, start = 4 + 4 * (count + 1);
@@ -243,14 +301,35 @@ Decoder::Decoder(const std::string &dir) {
     }
 }
 
-// y[rows] = w[rows][cols] @ x[cols] for FP16 w, with x rounded to FP16 in a scratch row.
-void Decoder::gemv16(const uint16_t *w, const float *x, size_t rows, size_t cols, float *y) {
-    narrow(x, x16_.data(), cols);
-    size_t r = 0;
-    for (; r + 4 <= rows; r += 4)
-        rows16<4>(w + r * cols, x16_.data(), cols, y + r);
-    for (; r < rows; ++r)
-        rows16<1>(w + r * cols, x16_.data(), cols, y + r);
+// y[rows] = m.w[rows][cols] @ x[cols] via per-row symmetric INT8 NEON SDOT.
+void Decoder::gemv8(const Matrix8 &m, const float *x, float *y) {
+    const float x_scale = quantize_vec(x, x8_.data(), m.cols);
+    if (x_scale == 0.f) {
+        std::fill_n(y, m.rows, 0.f);
+        return;
+    }
+    struct Job {
+        const Matrix8 *m;
+        const int8_t *x;
+        float x_scale;
+        float *y;
+        size_t share;
+    };
+    const size_t lanes = m.rows * m.cols >= (1u << 20) ? dispatch_lanes_ : 1;
+    Job job{&m, x8_.data(), x_scale, y, (m.rows + lanes - 1) / lanes};
+    const auto run = [](void *ctx, size_t lane) {
+        const auto &p = *static_cast<const Job *>(ctx);
+        const auto &mat = *p.m;
+        size_t r = lane * p.share;
+        const size_t end = std::min(mat.rows, r + p.share);
+        for (; r + 4 <= end; r += 4)
+            dot_rows8<4>(mat.w.data() + r * mat.cols, mat.scale.data() + r, p.x, p.x_scale, mat.cols, p.y + r);
+        for (; r < end; ++r)
+            dot_rows8<1>(mat.w.data() + r * mat.cols, mat.scale.data() + r, p.x, p.x_scale, mat.cols, p.y + r);
+    };
+    if (lanes == 1)
+        return run(&job, 0);
+    dispatch_apply_f(lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, run);
 }
 
 // ckv_ [layers * cross_kv][frames]: one row per cross-attention channel, per layer heads x qk keys then heads x vd
@@ -293,9 +372,9 @@ void Decoder::engram(size_t site, const int32_t *tokens, size_t pos) {
             for (size_t j = 0; j < orders[o]; ++j)
                 acc = (acc ^ uint32_t(tokens[pos - j])) * 0x01000193u;
             acc ^= acc >> 15;
-            widen(w.tables + (t * slots + acc % slots) * sub, dst, sub);
+            widen(w.tables.data() + (t * slots + acc % slots) * sub, dst, sub);
         }
-    gemv16(w.kv, e_, 2 * d, tables * sub, ekv_);
+    gemv8(w.kv, e_, ekv_);
     unit(ekv_, ek_ + site * d, d);
     std::copy_n(ekv_ + d, d, vring_ + (site * vring + pos % vring) * d);
     float *v = ev_ + site * d;
@@ -308,7 +387,7 @@ void Decoder::self_attention(const Layer &w, size_t layer, size_t pos) {
     const auto &g = g_;
     const size_t n = pos + 1, half = g.qk / 2, d = g.dim;
     unit(x_, n_, d);
-    gemv16(w.self_w, n_, g.self_cols, d, h_);
+    gemv8(w.self_w, n_, h_);
     float *ring = ring_ + layer * taps * g.qkv;
     std::copy_n(h_, g.qkv, ring + pos % taps * g.qkv);
     std::fill_n(qkv_, g.qkv, 0.f);
@@ -336,7 +415,7 @@ void Decoder::self_attention(const Layer &w, size_t layer, size_t pos) {
     }
     for (size_t c = 0; c < d; ++c)
         att_[c] *= sigmoid(h_[g.qkv + c]);
-    gemv16(w.self_out, att_, d, d, out_);
+    gemv8(w.self_out, att_, out_);
     const float s = rms_scale(out_, d);
     for (size_t c = 0; c < d; ++c)
         x_[c] += w.self_post[c] * s * out_[c];
@@ -346,7 +425,7 @@ void Decoder::cross_attention(const Layer &w, size_t layer, size_t frames) {
     const auto &g = g_;
     const size_t d = g.dim;
     unit(x_, n_, d);
-    gemv16(w.cross_w, n_, g.cross_cols, d, h_);
+    gemv8(w.cross_w, n_, h_);
     for (size_t h = 0; h < g.heads; ++h) {
         float *q = h_ + h * g.qk;
         const float s = rms_scale(q, g.qk);
@@ -361,7 +440,7 @@ void Decoder::cross_attention(const Layer &w, size_t layer, size_t frames) {
     }
     for (size_t c = 0; c < d; ++c)
         att_[c] *= sigmoid(h_[g.q_dim + c]);
-    gemv16(w.cross_out, att_, d, d, out_);
+    gemv8(w.cross_out, att_, out_);
     const float s = rms_scale(out_, d);
     for (size_t c = 0; c < d; ++c)
         x_[c] += w.cross_post[c] * s * out_[c];
@@ -394,7 +473,7 @@ void Decoder::step(const int32_t *tokens, size_t pos, size_t frames) {
     const auto &g = g_;
     const size_t d = g.dim;
     const float scale = std::sqrt(float(d));
-    widen(embedding_ + size_t(tokens[pos]) * d, stream_, d);
+    widen(embedding_.data() + size_t(tokens[pos]) * d, stream_, d);
     vDSP_vsmul(stream_, 1, &scale, stream_, 1, d);
     for (size_t i = 1; i < g.lanes; ++i)
         std::copy_n(stream_, d, stream_ + i * d);
@@ -403,7 +482,7 @@ void Decoder::step(const int32_t *tokens, size_t pos, size_t frames) {
     for (size_t l = 0; l < g.layers; ++l) {
         const auto &w = layers_[l];
         unit(stream_, nx_, g.lanes * d);
-        gemv16(w.mhc_w, nx_, g.mhc, g.lanes * d, proj_);
+        gemv8(w.mhc_w, nx_, proj_);
         vDSP_vadd(proj_, 1, w.mhc_b, 1, proj_, 1, g.mhc);
         float *res = proj_ + 2 * g.lanes;
         sinkhorn(res, g.lanes);
@@ -441,7 +520,7 @@ void Decoder::step(const int32_t *tokens, size_t pos, size_t frames) {
     vDSP_vsmul(x_, 1, &inv_lanes, x_, 1, d);
     unit(x_, x_, d);
     vDSP_vmul(x_, 1, final_scale_, 1, x_, 1, d);
-    gemv16(embedding_, x_, vocab, d, logits_);
+    gemv8(lm_head_, x_, logits_);
 }
 
 Transcript Decoder::decode(const float *embeddings, size_t frames, Language language, float *logits) {

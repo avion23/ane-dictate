@@ -181,8 +181,11 @@ Args parse(int argc, char **argv) {
     if (!backend_choice)
         throw Usage("--backend expects whistle or parakeet");
     a.backend = *backend_choice;
-    if (a.backend == dictate::Backend::whistle && !a.precision_name.empty())
-        throw Usage("--precision applies only to --backend parakeet");
+    if (a.backend == dictate::Backend::whistle) {
+        if (!a.precision_name.empty())
+            throw Usage("--precision applies only to --backend parakeet");
+        a.precision = dictate::Precision::fp16;
+    }
     if (a.backend == dictate::Backend::parakeet) {
         const auto precision_choice =
             parse_precision(a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", "q8") : a.precision_name);
@@ -293,9 +296,9 @@ void doctor(const Args &a) {
     std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
     std::printf("binary:        %s\n", dictate::executable_path().c_str());
 #ifdef ANE_DICTATE_MLX
-    std::printf("backends:      parakeet (MLX GPU + CPU INT8, default), whistle (ANE + CPU FP16)\n");
+    std::printf("backends:      parakeet (MLX GPU + CPU INT8, default), whistle (ANE + CPU INT8)\n");
 #else
-    std::printf("backends:      whistle (ANE + CPU FP16, default; built without MLX)\n");
+    std::printf("backends:      whistle (ANE + CPU INT8, default; built without MLX)\n");
 #endif
     const fs::path parakeet_dir = default_model_dir("parakeet");
     const bool has_parakeet =
