@@ -30,8 +30,8 @@ class Hotkeys {
     std::atomic<bool> stop_{false};
     std::atomic<bool> attached_{false};
     std::atomic<CFRunLoopRef> loop_{nullptr};
-    std::thread thread_;
     int64_t swallow_up_ = -1; // keycode whose next keyUp belongs to a swallowed keyDown (tap thread only)
+    std::thread thread_;      // last: run() uses every member above
 
     static CGEventRef on_event(CGEventTapProxy, CGEventType type, CGEventRef event, void *self);
     CGEventRef handle(CGEventType type, CGEventRef event);

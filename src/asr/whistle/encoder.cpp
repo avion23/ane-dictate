@@ -34,7 +34,7 @@ std::vector<Encoder::Bucket> inspect(ane::session &s) {
         buckets.push_back({p, mel, valid, output, m.width, o.width});
     }
     std::sort(buckets.begin(), buckets.end(), [](const auto &a, const auto &b) { return a.frames < b.frames; });
-    if (buckets.back().frames != frames)
+    if (buckets.empty() || buckets.back().frames != frames)
         throw std::runtime_error("compiled model has no 30 s encoder bucket");
     return buckets;
 }

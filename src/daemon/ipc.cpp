@@ -1,5 +1,6 @@
 #include "daemon/ipc.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -57,12 +58,13 @@ void write_all(int fd, std::string_view s) {
 }
 
 std::optional<std::string> read_line(int fd, size_t max_line, Clock::time_point deadline) {
+    // A connection carries one line each way, so bytes read past the newline are dropped.
     std::string line;
-    char c = 0;
+    char buffer[4096];
     while (line.size() < max_line) {
         if (Clock::now() > deadline)
             throw std::runtime_error("timed out waiting for a complete line");
-        const auto n = read(fd, &c, 1);
+        const auto n = read(fd, buffer, std::min(sizeof buffer, max_line - line.size()));
         if (n < 0 && errno == EINTR)
             continue;
         if (n < 0 && errno == EAGAIN)
@@ -73,9 +75,10 @@ std::optional<std::string> read_line(int fd, size_t max_line, Clock::time_point 
             return std::nullopt;
         if (n == 0)
             throw std::runtime_error("connection closed before a complete line");
-        if (c == '\n')
+        const char *const end = std::find(buffer, buffer + n, '\n');
+        line.append(buffer, size_t(end - buffer));
+        if (end != buffer + n)
             return line;
-        line += c;
     }
     throw std::runtime_error("line longer than " + std::to_string(max_line) + " bytes");
 }

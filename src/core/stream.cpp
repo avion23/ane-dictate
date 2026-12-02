@@ -89,11 +89,7 @@ bool same_word(std::string_view a, std::string_view b) {
 }
 
 std::string commit(Agreement &state, const Words &words, const std::vector<size_t> &ends, bool settled) {
-    const auto match = locate(state.committed, words);
-    size_t from = match.end;
-    if (match.score == 0 && from < words.size() && !state.committed.empty() &&
-        same_word(state.committed.back(), words[from]))
-        ++from;
+    const size_t from = locate(state.committed, words).end;
     const size_t hold = settled ? 0 : 1;
     const size_t avail = words.size() > from + hold ? words.size() - from - hold : 0;
     const size_t n = std::min(state.pending.size(), avail);
@@ -124,12 +120,7 @@ size_t trim_committed(Agreement &state, size_t cut_sample) {
 
 std::string flush(Agreement &state, std::string_view final_text) {
     const auto words = split_words(final_text);
-    const auto match = locate(state.committed, words);
-    size_t from = match.end;
-    if (match.score == 0 && from < words.size() && !state.committed.empty() &&
-        same_word(state.committed.back(), words[from]))
-        ++from;
-    auto text = emit(state, words, nullptr, from, words.size());
+    auto text = emit(state, words, nullptr, locate(state.committed, words).end, words.size());
     state.committed.clear();
     state.committed_ends.clear();
     state.pending.clear();

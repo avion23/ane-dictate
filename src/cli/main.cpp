@@ -190,7 +190,7 @@ Args parse(int argc, char **argv) {
             throw Usage("--precision expects fp16, q8 or q4");
         a.precision = *precision_choice;
     }
-    if (a.model.empty()) {
+    if (a.model.empty() && (spec->options & model)) {
         const char *subdir = a.command == Command::download ? "parakeet" : model_subdir(a.backend);
         const std::string model_fallback =
             (a.command != Command::download && a.config.model) ? *a.config.model : default_model_dir(subdir);

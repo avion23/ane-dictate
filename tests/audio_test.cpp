@@ -95,6 +95,10 @@ int main() {
         write_wav(p, 1, 2, sample_rate, 16, stereo.data(), uint32_t(stereo.size() * sizeof(int16_t)));
         expect_throw([&] { read_wav(p.string()); }, "reject stereo WAV");
     }
+    // The daemon reads any path a client names: an endless device must be refused, not read into memory.
+    expect_throw([] { read_wav("/dev/zero"); }, "reject a device");
+    expect_throw([&] { read_wav(dir.string()); }, "reject a directory");
+    expect_throw([&] { read_wav((dir / "missing.wav").string()); }, "reject a missing file");
     {
         check(is_silent(std::vector<float>(sample_rate / 10, 0.5f)), "sub-0.15s counts as silent");
         check(is_silent(std::vector<float>(sample_rate, 0.f)), "zero buffer counts as silent");

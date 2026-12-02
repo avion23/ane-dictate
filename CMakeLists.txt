@@ -140,6 +140,12 @@ target_compile_options(config-test PRIVATE ${strict_flags})
 target_link_libraries(config-test PRIVATE dictate_core)
 add_test(NAME config COMMAND config-test)
 
+# ipc.cpp alone: the line protocol needs none of the daemon's model or platform dependencies.
+add_executable(ipc-test tests/ipc_test.cpp src/daemon/ipc.cpp)
+target_include_directories(ipc-test PRIVATE src)
+target_compile_options(ipc-test PRIVATE ${strict_flags})
+add_test(NAME ipc COMMAND ipc-test)
+
 add_executable(int8-gemv-test tests/int8_gemv_test.cpp)
 target_compile_options(int8-gemv-test PRIVATE ${strict_flags})
 target_link_libraries(int8-gemv-test PRIVATE dictate_int8)

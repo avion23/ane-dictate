@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -21,6 +22,11 @@ template <class T> T field(const std::vector<char> &b, size_t at) {
 } // namespace
 
 std::vector<float> read_wav(const std::string &path) {
+    // A device or FIFO never ends or never opens; the daemon reads whatever path a client names.
+    std::error_code ec;
+    const auto status = std::filesystem::status(path, ec);
+    if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
+        throw std::runtime_error(path + ": not a regular file");
     std::ifstream file(path, std::ios::binary);
     if (!file)
         throw std::runtime_error(path + ": cannot open");

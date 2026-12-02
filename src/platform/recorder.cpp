@@ -32,7 +32,6 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     {
         const std::lock_guard lock(r.mutex_);
         const size_t keep = std::min(n, max_record_samples - r.samples_.size());
-        r.samples_.reserve(r.samples_.size() + keep);
         for (size_t i = 0; i < keep; ++i) {
             const float s = float(pcm[i]) / 32768.f;
             r.samples_.push_back(s);
@@ -51,6 +50,9 @@ void Recorder::start() {
     {
         const std::lock_guard lock(mutex_);
         samples_.clear();
+        // The whole recording up front (untouched pages cost nothing), so the callback never reallocates: an exact
+        // reserve per buffer there copied everything recorded so far every 40 ms.
+        samples_.reserve(max_record_samples);
     }
     AudioStreamBasicDescription format{};
     format.mSampleRate = sample_rate;

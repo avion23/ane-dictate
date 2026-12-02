@@ -547,7 +547,11 @@ void serve(const ServeOptions &options) {
     Hud hud;
     struct ClearLevel {
         Recorder &r;
-        ~ClearLevel() { r.set_level_callback({}); }
+        // A socket client's recording may still run; the callback is only replaced while the queue is stopped.
+        ~ClearLevel() {
+            r.abort();
+            r.set_level_callback({});
+        }
     } clear_level{recorder};
     recorder.set_level_callback([&hud](float rms) { hud.set_level(rms); });
     daemon.hud = &hud;
