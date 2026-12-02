@@ -483,8 +483,9 @@ class Parakeet final : public Transcriber {
     mx::array features(const float *samples, int n) const {
         constexpr int pad = n_fft / 2;
         const int frames = (n + 2 * pad - window + hop) / hop;
-        // Pre-emphasis, reflect padding, and zeros past the end that only meet the window's zero tail.
-        std::vector<float> padded(size_t((frames - 1) * hop + n_fft), 0.f);
+        // Pre-emphasis, reflect padding (needs n + 2*pad), and zeros past the end for the window's zero tail.
+        const size_t total = std::max(size_t(n + 2 * pad), size_t((frames - 1) * hop + n_fft));
+        std::vector<float> padded(total, 0.f);
         float *x = padded.data() + pad;
         x[0] = samples[0];
         for (int i = 1; i < n; ++i) {
