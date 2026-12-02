@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 116" width="680" height="116" fill="none" role="img" aria-label="ane-dictate floating Liquid Glass HUD preview">
+  <defs>
+    <linearGradient id="pillBgL" x1="340" y1="18" x2="340" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#F2F4F8" stop-opacity="0.96"/>
+    </linearGradient>
+    <linearGradient id="pillRimL" x1="340" y1="18" x2="340" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#0F172A" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.16"/>
+    </linearGradient>
+    <filter id="pillShadowL" x="-10%" y="-40%" width="120%" height="240%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.16"/>
+    </filter>
+  </defs>
+
+  <!-- Floating Liquid Glass HUD Pill (480x44 centered at x=100, y=18) -->
+  <g filter="url(#pillShadowL)">
+    <rect x="100" y="18" width="480" height="44" rx="22" fill="url(#pillBgL)"/>
+    <rect x="100.5" y="18.5" width="479" height="43" rx="21.5" stroke="url(#pillRimL)" stroke-width="1"/>
+  </g>
+
+  <!-- Zone 1: Live recording dot + 5-bar symmetric RMS equalizer -->
+  <circle cx="118.5" cy="40" r="2.8" fill="#FF3B30"/>
+  <rect x="129.5" y="36.5" width="2.8" height="7" rx="1.4" fill="#111827" opacity="0.65"/>
+  <rect x="135.0" y="33.0" width="2.8" height="14" rx="1.4" fill="#111827" opacity="0.80"/>
+  <rect x="140.5" y="30.0" width="2.8" height="20" rx="1.4" fill="#111827" opacity="0.92"/>
+  <rect x="146.0" y="33.0" width="2.8" height="14" rx="1.4" fill="#111827" opacity="0.80"/>
+  <rect x="151.5" y="36.5" width="2.8" height="7" rx="1.4" fill="#111827" opacity="0.65"/>
+
+  <!-- Zone 2: Live uncommitted pending words -->
+  <text x="166" y="44.5" fill="#111827" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500">Speech recognition on Apple silicon</text>
+
+  <!-- Zone 3: Divider + Confidence dot + Tabular latency + Backend micro-badge -->
+  <line x1="471" y1="32" x2="471" y2="48" stroke="#111827" stroke-opacity="0.14" stroke-width="1"/>
+  <circle cx="483.5" cy="40" r="3" fill="#248A3D"/>
+  <text x="494" y="43.5" fill="#57606A" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace" font-size="11" font-weight="500">14 ms</text>
+  <rect x="535" y="31" width="32" height="18" rx="6" fill="#0F172A" fill-opacity="0.06" stroke="#0F172A" stroke-opacity="0.10" stroke-width="0.75"/>
+  <text x="551" y="43.2" text-anchor="middle" fill="#4B5563" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace" font-size="9.5" font-weight="600" letter-spacing="0.4">MLX</text>
+
+  <!-- Subtle engineering callout labels underneath -->
+  <line x1="142" y1="68" x2="142" y2="83" stroke="#8C959F" stroke-width="1" stroke-dasharray="2 2"/>
+  <text x="142" y="98" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">20 Hz RMS waveform</text>
+
+  <line x1="305" y1="68" x2="305" y2="83" stroke="#8C959F" stroke-width="1" stroke-dasharray="2 2"/>
+  <text x="305" y="98" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">Live uncommitted tail</text>
+
+  <line x1="520" y1="68" x2="520" y2="83" stroke="#8C959F" stroke-width="1" stroke-dasharray="2 2"/>
+  <text x="520" y="98" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">Confidence · latency · backend</text>
+</svg>
