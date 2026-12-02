@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ane_dictate VERSION 0.2.0 LANGUAGES CXX)
+project(ane_dictate VERSION 0.3.0 LANGUAGES CXX OBJCXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "ane-dictate requires macOS on Apple silicon (arm64)")
 endif()
@@ -9,6 +9,9 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_OBJCXX_STANDARD 17)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_EXTENSIONS OFF)
 include(GNUInstallDirs)
 include(FetchContent)
 
@@ -37,8 +40,9 @@ if(ANE_DICTATE_MLX)
   endif()
 endif()
 
-add_executable(ane-dictate src/main.cpp src/server.cpp src/audio.cpp src/stream.cpp src/macos.cpp
+add_executable(ane-dictate src/main.cpp src/server.cpp src/audio.cpp src/stream.cpp src/macos.cpp src/hud.mm
   src/transcriber.cpp src/backend_whistle.cpp src/frontend.cpp src/encoder.cpp src/decoder.cpp)
+set_source_files_properties(src/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_definitions(ane-dictate PRIVATE ACCELERATE_NEW_LAPACK ANE_DICTATE_VERSION="${PROJECT_VERSION}")
 if(ANE_DICTATE_MLX AND MLX_FOUND)
   # MLX needs C++20; it stays inside this library, whose header is C++17.
@@ -58,8 +62,8 @@ target_link_options(ane-dictate PRIVATE
   "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/src/Info.plist")
 set_property(TARGET ane-dictate APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Info.plist")
 target_link_libraries(ane-dictate PRIVATE ane::ane_native
-  "-framework Accelerate" "-framework AudioToolbox" "-framework CoreFoundation" "-framework ApplicationServices"
-  "-framework CoreGraphics")
+  "-framework Accelerate" "-framework AppKit" "-framework AudioToolbox" "-framework CoreFoundation"
+  "-framework ApplicationServices" "-framework CoreGraphics")
 
 enable_testing()
 add_executable(stream-test tests/stream_test.cpp src/stream.cpp)

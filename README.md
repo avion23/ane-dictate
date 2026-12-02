@@ -1,12 +1,11 @@
 # ane-dictate
 
-Local live dictation for Apple silicon Macs. A warm daemon keeps the
-[Whistle](https://huggingface.co/Cactus-Compute/whistle) speech model loaded: the encoder runs on the Apple Neural
-Engine through [ane-native](https://github.com/paoloanzn/ane-native), the greedy decoder on the CPU (FP16 NEON).
-A 7 s utterance transcribes in about 30 ms (≈3 ms ANE, ≈25 ms CPU) on an M4 Max. No network, no cloud, no Python at
+Local live dictation for Apple silicon Macs. A warm native daemon keeps either
+[NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) (GPU encoder via MLX +
+INT8 NEON CPU decoder, 25 European languages) or [Whistle](https://huggingface.co/Cactus-Compute/whistle) (Apple Neural
+Engine encoder via [ane-native](https://github.com/paoloanzn/ane-native) + FP16 NEON CPU decoder, 7 languages) loaded
+in memory. A 7 s utterance transcribes in ≈20–24 ms on an M4 Max (`parakeet` `q8`). No network, no cloud, no Python at
 runtime, no Hammerspoon.
-
-Languages: English, German, French, Spanish, Italian, Dutch, Polish (auto-detected or fixed with `--lang`).
 
 ## Install
 
@@ -42,15 +41,16 @@ socket to `$ANE_DICTATE_SOCKET` or `$TMPDIR/ane-dictate.sock` (mode 0600). Recor
 audio over 30 s is transcribed in pieces cut at pauses. `stop` prints nothing for a recording under 0.15 s or of
 silence. The daemon holds a lock on `<socket>.lock`, so a second one on the same socket exits at once.
 
-### Parakeet backend (GPU)
+### Parakeet backend (GPU + CPU TDT)
 
 `--backend parakeet` (or `$ANE_DICTATE_BACKEND`) runs [NVIDIA Parakeet TDT 0.6B
-v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) natively on the GPU through MLX (`brew install mlx`
-before building; `-DANE_DICTATE_MLX=OFF` builds without it). It detects 25 European languages itself and ignores a
-fixed `--lang`. Download `model.safetensors` and `tokenizer.vocab` of `mlx-community/parakeet-tdt-0.6b-v3`
-into `~/Library/Application Support/ane-dictate/parakeet` (the default `--model` for this backend).
-`--precision` (or `$ANE_DICTATE_PRECISION`) picks fp16 weights (default) or 8/4-bit quantized linear layers; q4 keeps
-the subsampling projection at 8 bits. A 7 s utterance takes about 35 ms on an M4 Max.
+v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) natively through MLX (`brew install mlx` before
+building; `-DANE_DICTATE_MLX=OFF` builds without it). It detects 25 European languages itself and ignores a fixed
+`--lang`. Download `model.safetensors` and `tokenizer.vocab` of `mlx-community/parakeet-tdt-0.6b-v3` into
+`~/Library/Application Support/ane-dictate/parakeet` (the default `--model` for this backend). `--precision` (or
+`$ANE_DICTATE_PRECISION`) picks `fp16` (default), `q8` or `q4` linear layers (`q4` keeps the subsampling projection at
+8 bits); the Homebrew service defaults to `--backend parakeet --precision q8` (≈200 ms cold load, ≈120 MB RSS, ≈20–24 ms
+for a 7 s utterance on an M4 Max).
 
 ### Protocol
 
@@ -59,13 +59,14 @@ One request line per connection on the Unix socket, one reply line (`OK [text]` 
 
 ## Live dictation
 
-`ane-dictate serve` installs a global hotkey (disable with `--no-hotkey`):
+`ane-dictate serve` installs a global hotkey and a floating non-activating status HUD (disable both with `--no-hotkey`):
 
-- **F18** or **Ctrl+Cmd+D** starts dictation. About every 375 ms the daemon re-transcribes the recording and types
-  the words that two consecutive transcripts agree on at the cursor (LocalAgreement-2). Typed text is never taken
-  back, so a word the model revises later stays as first typed.
+- **F18** or **Ctrl+Cmd+D** starts dictation (showing a frosted `"Listening…"` pill that never steals focus). Every
+  200 ms the daemon re-transcribes the recording and types the words that two consecutive transcripts agree on at the
+  cursor (LocalAgreement-2). A 0.6 s pause automatically commits the held-back last word once two ticks agree; typed
+  text is never taken back.
 - Pressing the hotkey again stops recording, transcribes once more and types the rest.
-- **Escape** while dictating cancels and discards whatever has not been typed yet.
+- **Escape** while dictating cancels (briefly showing `"Cancelled"`) and discards whatever has not been typed yet.
 
 Text is typed as synthetic Unicode key events, so the clipboard (and clipboard managers such as CopyClip) is never
 touched. Dictation runs in windows of up to 22 s cut at pauses, so it can go on for the 5 minute recording limit.

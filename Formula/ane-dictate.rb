@@ -1,5 +1,5 @@
 class AneDictate < Formula
-  desc "Local push-to-talk dictation on the Apple Neural Engine (Whistle speech model)"
+  desc "Local live dictation for Apple silicon (Parakeet TDT via MLX + Whistle on ANE)"
   homepage "https://github.com/avion23/ane-dictate"
   url "https://github.com/avion23/ane-dictate/archive/refs/tags/v0.2.0.tar.gz"
   sha256 "6bab863cbeaf70b28f3937936f4c208735ff2af01e1bda5e376d6df683e6160e"
@@ -9,6 +9,7 @@ class AneDictate < Formula
   depends_on "cmake" => :build
   depends_on arch: :arm64
   depends_on :macos
+  depends_on "mlx"
 
   resource "ane-native" do
     url "https://github.com/avion23/ane-native/archive/bbca4b4d22712a670e1c54baa832d9350f84440e.tar.gz"
@@ -23,7 +24,7 @@ class AneDictate < Formula
   end
 
   service do
-    run [opt_bin/"ane-dictate", "serve"]
+    run [opt_bin/"ane-dictate", "serve", "--backend", "parakeet", "--precision", "q8"]
     keep_alive true
     process_type :interactive
     log_path var/"log/ane-dictate.log"
@@ -32,16 +33,24 @@ class AneDictate < Formula
 
   def caveats
     <<~EOS
-      Export the Whistle model once (about 220 MB download, needs uv):
+      Download the Parakeet TDT 0.6B v3 model once (2.5 GB, 25 European languages):
+        mkdir -p "$HOME/Library/Application Support/ane-dictate/parakeet"
+        curl -fL -o "$HOME/Library/Application Support/ane-dictate/parakeet/model.safetensors" \\
+          https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/model.safetensors
+        curl -fL -o "$HOME/Library/Application Support/ane-dictate/parakeet/tokenizer.vocab" \\
+          https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/tokenizer.vocab
+
+      Or export the smaller Whistle ANE model (about 220 MB, needs uv) for --backend whistle:
         uv run --script #{opt_pkgshare}/scripts/export.py --download \\
           --out "$HOME/Library/Application Support/ane-dictate/model"
 
-      Start the warm daemon (compiles the model on the Neural Engine in about 20 s):
+      Start the warm daemon:
         brew services start ane-dictate
 
-      Live dictation: F18 or Ctrl+Cmd+D starts and stops it, Escape cancels; words are typed at the
-      cursor as you speak, without touching the clipboard. The hotkeys and typing need Accessibility:
-      allow ane-dictate in System Settings -> Privacy & Security -> Accessibility, then
+      Live dictation: F18 or Ctrl+Cmd+D starts and stops it (with a floating non-activating HUD),
+      Escape cancels; words are typed at the cursor as you speak, without touching the clipboard.
+      The hotkeys and typing need Accessibility: allow ane-dictate in
+      System Settings -> Privacy & Security -> Accessibility, then
         brew services restart ane-dictate
       Grant it again after an upgrade, which changes the binary's path.
 

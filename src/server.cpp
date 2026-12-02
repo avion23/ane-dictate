@@ -1,6 +1,7 @@
 #include "server.hpp"
 
 #include "audio.hpp"
+#include "hud.hpp"
 #include "macos.hpp"
 #include "stream.hpp"
 
@@ -11,6 +12,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <mutex>
 #include <stdexcept>
@@ -218,6 +220,7 @@ class Live {
     enum class Request : uint8_t { none, toggle, cancel, quit }; // by priority
 
     Engine &engine_;
+    Hud *hud_ = nullptr;
     std::mutex mutex_;
     std::condition_variable wake_;
     Request request_ = Request::none; // guarded by mutex_
@@ -289,6 +292,8 @@ class Live {
             engine_.owner = Owner::live;
         }
         active_ = true;
+        if (hud_)
+            hud_->set(HudState::listening);
         std::fputs("ane-dictate: live dictation started\n", stderr);
         Agreement agreement;
         size_t offset = 0, seen = 0; // window start in the recording; window samples at the last transcript
@@ -307,6 +312,8 @@ class Live {
                 const std::lock_guard lock(engine_.mutex);
                 if (engine_.owner != Owner::live) {
                     active_ = false;
+                    if (hud_)
+                        hud_->set(HudState::hidden);
                     std::fputs("ane-dictate: live dictation aborted by a socket client\n", stderr);
                     return;
                 }
@@ -355,8 +362,11 @@ class Live {
                 engine_.owner = Owner::none;
             }
         }
-        if (active_.exchange(false))
+        if (active_.exchange(false)) {
+            if (hud_)
+                hud_->set(HudState::cancelled);
             std::fputs("ane-dictate: live dictation cancelled\n", stderr);
+        }
     }
 
     void finish(Agreement &agreement, size_t offset) {
@@ -365,10 +375,14 @@ class Live {
             const std::lock_guard lock(engine_.mutex);
             if (engine_.owner != Owner::live) {
                 active_ = false;
+                if (hud_)
+                    hud_->set(HudState::hidden);
                 return;
             }
             auto samples = engine_.recorder.stop();
             engine_.owner = Owner::none;
+            if (hud_)
+                hud_->set(HudState::hidden);
             samples.erase(samples.begin(), samples.begin() + std::ptrdiff_t(std::min(offset, samples.size())));
             if (!is_silent(samples))
                 rest = engine_.transcribe(samples, engine_.language, "live dictation");
@@ -379,7 +393,7 @@ class Live {
     }
 
   public:
-    explicit Live(Engine &engine) : engine_(engine), thread_([this] { run(); }) {}
+    explicit Live(Engine &engine, Hud *hud = nullptr) : engine_(engine), hud_(hud), thread_([this] { run(); }) {}
     Live(const Live &) = delete;
     Live &operator=(const Live &) = delete;
     ~Live() {
@@ -534,26 +548,42 @@ void serve(const ServeOptions &options) {
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
     Engine engine{*transcriber, recorder, options.language, {}, Owner::none};
     Daemon daemon{engine};
-    // Destroyed in reverse: the tap stops calling into Live before Live ends a running session.
-    std::optional<Live> live;
-    std::optional<Hotkeys> hotkeys;
-    if (options.hotkeys) {
-        live.emplace(engine);
-        hotkeys.emplace([&live](Hotkey key) { return live->on_key(key); });
-    }
-    for (;;) {
-        struct kevent event {};
-        const int n = kevent(events.get(), nullptr, 0, &event, 1, nullptr);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0)
-            throw system_error("kevent");
-        if (event.filter == EVFILT_SIGNAL) {
-            std::fprintf(stderr, "ane-dictate: %s, shutting down\n", strsignal(int(event.ident)));
-            return;
+    const auto serve_loop = [&] {
+        for (;;) {
+            struct kevent event {};
+            const int n = kevent(events.get(), nullptr, 0, &event, 1, nullptr);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0)
+                throw system_error("kevent");
+            if (event.filter == EVFILT_SIGNAL) {
+                std::fprintf(stderr, "ane-dictate: %s, shutting down\n", strsignal(int(event.ident)));
+                return;
+            }
+            daemon.serve_client(listener.fd());
         }
-        daemon.serve_client(listener.fd());
+    };
+    if (!options.hotkeys) {
+        serve_loop();
+        return;
     }
+    // Destroyed in reverse: the tap stops calling Live, Live finishes before Hud closes on the main thread.
+    Hud hud;
+    Live live(engine, &hud);
+    Hotkeys hotkeys([&live](Hotkey key) { return live.on_key(key); });
+    std::exception_ptr loop_error;
+    std::thread server_thread([&] {
+        try {
+            serve_loop();
+        } catch (...) {
+            loop_error = std::current_exception();
+        }
+        hud.stop();
+    });
+    hud.run();
+    server_thread.join();
+    if (loop_error)
+        std::rethrow_exception(loop_error);
 }
 
 std::optional<std::string> request(const std::string &socket, const std::string &line) {
