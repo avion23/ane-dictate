@@ -31,7 +31,8 @@ class Transcriber {
 
   public:
     explicit Transcriber(const std::string &model_dir);
-    // Transcribes clips longer than 30 s as equal chunks of at most 28 s, joined by a space; the text is one line.
+    // Transcribes clips longer than 30 s in pieces cut at the quietest point of the last 8 s of each 30 s window,
+    // joined by a space; the text is one line.
     std::string operator()(const std::vector<float> &samples, whistle::Language language);
     const Timing &timing() const { return timing_; }
 };

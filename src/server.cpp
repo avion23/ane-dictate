@@ -8,6 +8,8 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <limits>
 #include <stdexcept>
 #include <sys/event.h>
 #include <sys/socket.h>
@@ -18,7 +20,10 @@
 
 namespace dictate {
 namespace {
-constexpr size_t chunk_samples = 28 * whistle::rate, max_request = 4096, max_reply = 1 << 20;
+constexpr size_t max_request = 4096, max_reply = 1 << 20;
+// A clip over 30 s is cut at the quietest `quiet` samples within the last `search` samples of each 30 s window,
+// leaving at least `min_tail` for the next piece.
+constexpr size_t search = 8 * whistle::rate, quiet = whistle::rate / 10, min_tail = 2 * whistle::rate;
 constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};
 constexpr int signals[] = {SIGINT, SIGTERM};
 
@@ -72,8 +77,7 @@ void write_all(int fd, std::string_view s) {
     }
 }
 
-// Reads up to the first newline, or nothing if the peer closes without sending a byte (a liveness probe); throws on
-// overflow, a peer that closes mid-line, or a line not complete by `deadline` (SO_RCVTIMEO bounds each read).
+// Reads up to the first newline, or nothing if the peer closes without sending a byte; throws on overflow, a peer that closes mid-line, or a line not complete by `deadline` (SO_RCVTIMEO bounds each read).
 std::optional<std::string> read_line(int fd, size_t max_line, Clock::time_point deadline) {
     std::string line;
     char c = 0;
@@ -83,6 +87,8 @@ std::optional<std::string> read_line(int fd, size_t max_line, Clock::time_point 
         const auto n = read(fd, &c, 1);
         if (n < 0 && errno == EINTR)
             continue;
+        if (n < 0 && errno == EAGAIN)
+            throw std::runtime_error("timed out waiting for a complete line");
         if (n < 0)
             throw system_error("read");
         if (n == 0 && line.empty())
@@ -101,11 +107,34 @@ bool set_timeouts(int fd, const timeval &receive, const timeval &send) {
            !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send, sizeof send);
 }
 
-// Owns the bound, listening socket file; removes it on destruction unless another process replaced it.
+// Takes the daemon's exclusive lock on PATH.lock and removes a socket file left behind by a dead daemon. The kernel
+// drops the lock with the process, so a crash never blocks the next start and a live daemon is never replaced.
+Fd claim(const std::string &path) {
+    address(path);
+    const std::string lock_path = path + ".lock";
+    Fd lock(open(lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0600));
+    if (lock.get() < 0 && errno == EWOULDBLOCK)
+        throw std::runtime_error(path + ": another ane-dictate daemon is serving");
+    if (lock.get() < 0)
+        throw system_error(lock_path);
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0) {
+        if (errno == ENOENT)
+            return lock;
+        throw system_error(path);
+    }
+    if (!S_ISSOCK(st.st_mode))
+        throw std::runtime_error(path + ": exists and is not a socket");
+    if (unlink(path.c_str()) != 0)
+        throw system_error(path);
+    std::fprintf(stderr, "ane-dictate: removed stale socket %s\n", path.c_str());
+    return lock;
+}
+
+// Owns the bound, listening socket file (mode 0600); the caller holds claim()'s lock for longer than this lives.
 class Listener {
     Fd fd_;
     std::string path_;
-    ino_t inode_ = 0;
 
   public:
     explicit Listener(std::string path) : fd_(socket(AF_UNIX, SOCK_STREAM, 0)), path_(std::move(path)) {
@@ -114,45 +143,38 @@ class Listener {
         const auto a = address(path_);
         const mode_t mask = umask(0177);
         const int bound = bind(fd_.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a);
+        const int bind_errno = errno;
         umask(mask);
-        if (bound != 0)
+        if (bound != 0) {
+            errno = bind_errno;
             throw system_error(path_);
-        struct stat st {};
-        if (chmod(path_.c_str(), 0600) != 0 || stat(path_.c_str(), &st) != 0) {
-            const auto error = system_error(path_);
+        }
+        if (listen(fd_.get(), 8) != 0) {
+            const auto error = system_error("listen");
             unlink(path_.c_str());
             throw error;
         }
-        inode_ = st.st_ino;
-        if (listen(fd_.get(), 8) != 0)
-            throw system_error("listen");
     }
     Listener(const Listener &) = delete;
     Listener &operator=(const Listener &) = delete;
-    ~Listener() {
-        struct stat st {};
-        if (stat(path_.c_str(), &st) == 0 && st.st_ino == inode_)
-            unlink(path_.c_str());
-    }
+    ~Listener() { unlink(path_.c_str()); }
     int fd() const { return fd_.get(); }
 };
 
-// Refuses to replace a live daemon or a non-socket file; removes a socket nobody listens on.
-void claim(const std::string &path) {
-    struct stat st {};
-    if (lstat(path.c_str(), &st) != 0) {
-        if (errno == ENOENT)
-            return;
-        throw system_error(path);
+// The length of the first piece of a clip of n > whistle::max_samples samples.
+size_t split_point(const float *samples, size_t n) {
+    const size_t hi = std::min(whistle::max_samples, n - min_tail);
+    size_t best = hi;
+    float least = std::numeric_limits<float>::infinity();
+    for (size_t at = hi - search; at + quiet <= hi; at += quiet / 2) {
+        float energy = 0;
+        vDSP_svesq(samples + at, 1, &energy, quiet);
+        if (energy < least) {
+            least = energy;
+            best = at + quiet / 2;
+        }
     }
-    if (!S_ISSOCK(st.st_mode))
-        throw std::runtime_error(path + ": exists and is not a socket");
-    int error = 0;
-    if (connect_to(path, error).get() >= 0)
-        throw std::runtime_error(path + ": another ane-dictate daemon is serving");
-    if (unlink(path.c_str()) != 0)
-        throw system_error(path);
-    std::fprintf(stderr, "ane-dictate: removed stale socket %s\n", path.c_str());
+    return best;
 }
 
 std::string_view trim(std::string_view s) {
@@ -205,7 +227,12 @@ struct Daemon {
             const auto lang = language_or(rest, language);
             if (!recorder.is_recording())
                 throw std::runtime_error("not recording");
-            return transcribe(recorder.stop(), lang, "dictation");
+            const auto samples = recorder.stop();
+            if (is_silent(samples)) {
+                std::fprintf(stderr, "ane-dictate: dictation %.2f s: no speech\n", double(samples.size()) / whistle::rate);
+                return "OK";
+            }
+            return transcribe(samples, lang, "dictation");
         }
         if (command == "ABORT") {
             recorder.abort();
@@ -238,7 +265,7 @@ struct Daemon {
         }
         uid_t uid = 0;
         gid_t gid = 0;
-        // Fails only for a peer that already hung up, such as another daemon's liveness probe.
+        // getpeereid fails only for a peer that already hung up.
         if (getpeereid(client.get(), &uid, &gid) != 0 || !set_timeouts(client.get(), io_timeout, io_timeout))
             return;
         std::string reply;
@@ -295,11 +322,11 @@ std::string Transcriber::operator()(const std::vector<float> &samples, whistle::
     const size_t n = samples.size();
     if (n < whistle::hop)
         return {};
-    const size_t chunks = (n + chunk_samples - 1) / chunk_samples, size = (n + chunks - 1) / chunks;
     std::string text;
-    for (size_t at = 0; at < n; at += size) {
+    for (size_t at = 0, size = 0; at < n; at += size) {
+        size = n - at <= whistle::max_samples ? n - at : split_point(samples.data() + at, n - at);
         const auto t0 = Clock::now();
-        const size_t valid = frontend_(samples.data() + at, std::min(size, n - at), mel_.data());
+        const size_t valid = frontend_(samples.data() + at, size, mel_.data());
         const auto t1 = Clock::now();
         const size_t frames = encoder_(mel_.data(), valid, embeddings_.data());
         const auto t2 = Clock::now();
@@ -331,7 +358,7 @@ void serve(const ServeOptions &options) {
         if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
             throw system_error("kevent");
     }
-    claim(options.socket);
+    const Fd lock = claim(options.socket);
     const auto t = Clock::now();
     Transcriber transcriber(options.model);
     std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), ms_since(t));

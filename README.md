@@ -11,7 +11,8 @@ Languages: English, German, French, Spanish, Italian, Dutch, Polish (auto-detect
 ## Install
 
 ```sh
-brew install --HEAD ./Formula/ane-dictate.rb        # or: cmake -B build && cmake --build build && cmake --install build
+brew tap avion23/ane-dictate https://github.com/avion23/ane-dictate
+brew install --HEAD avion23/ane-dictate/ane-dictate   # or: cmake -B build && cmake --build build && cmake --install build
 uv run --script "$(brew --prefix)/share/ane-dictate/scripts/export.py" --download \
   --out "$HOME/Library/Application Support/ane-dictate/model"
 brew services start ane-dictate
@@ -37,7 +38,8 @@ ane-dictate transcribe [--lang LANG] clip.wav   # mono 16 kHz WAV; standalone if
 
 The model directory defaults to `$ANE_DICTATE_MODEL` or `~/Library/Application Support/ane-dictate/model`, the
 socket to `$ANE_DICTATE_SOCKET` or `$TMPDIR/ane-dictate.sock` (mode 0600). Recordings are capped at 5 minutes;
-audio over 30 s is transcribed in equal chunks of at most 28 s.
+audio over 30 s is transcribed in pieces cut at pauses. `stop` prints nothing for a recording under 0.15 s or of
+silence. The daemon holds a lock on `<socket>.lock`, so a second one on the same socket exits at once.
 
 ### Protocol
 

@@ -15,6 +15,17 @@ void check(OSStatus status, const char *what) {
 }
 } // namespace
 
+bool is_silent(const std::vector<float> &samples) {
+    constexpr size_t min_samples = sample_rate * 15 / 100;
+    constexpr double min_rms = 1e-3;
+    if (samples.size() < min_samples)
+        return true;
+    double energy = 0;
+    for (const float s : samples)
+        energy += double(s) * s;
+    return energy < min_rms * min_rms * double(samples.size());
+}
+
 void Recorder::Close::operator()(AudioQueueRef queue) const {
     // Synchronous: returns after the last callback, so nothing touches the Recorder afterwards.
     AudioQueueStop(queue, true);

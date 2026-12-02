@@ -9,6 +9,10 @@
 namespace dictate {
 inline constexpr size_t sample_rate = 16000, max_record_samples = 5 * 60 * sample_rate;
 
+// True for a recording that cannot hold speech: shorter than 0.15 s (an accidental key tap) or with an RMS below
+// -60 dBFS (a muted or denied microphone). The model turns such input into a hallucinated phrase.
+bool is_silent(const std::vector<float> &samples);
+
 // Records the default input device as 16 kHz mono PCM16 into float samples in [-1, 1). Audio beyond
 // max_record_samples is dropped. Not movable: the AudioQueue callback holds `this`.
 class Recorder {
