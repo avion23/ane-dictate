@@ -1,20 +1,25 @@
 #include "server.hpp"
 
 #include "audio.hpp"
+#include "macos.hpp"
+#include "stream.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -26,6 +31,10 @@ constexpr size_t max_request = 4096, max_reply = 1 << 20;
 constexpr size_t search = 8 * whistle::rate, quiet = whistle::rate / 10, min_tail = 2 * whistle::rate;
 constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};
 constexpr int signals[] = {SIGINT, SIGTERM};
+// Live dictation re-transcribes its window this often once it holds at least `live_min` of audio.
+constexpr auto live_tick = std::chrono::milliseconds(375);
+constexpr size_t live_min = whistle::rate;
+static_assert(stream_rate == whistle::rate && window_limit < whistle::max_samples);
 
 using Clock = std::chrono::steady_clock;
 
@@ -201,10 +210,15 @@ whistle::Language language_or(std::string_view code, whistle::Language fallback)
     return *language;
 }
 
-struct Daemon {
+enum class Owner : uint8_t { none, socket, live };
+
+// The model and the microphone, shared by the socket loop and the live dictation worker.
+struct Engine {
     Transcriber &transcriber;
     Recorder &recorder;
-    whistle::Language language;
+    const whistle::Language language;
+    std::mutex mutex; // guards all of the above and `owner`
+    Owner owner = Owner::none;
 
     std::string transcribe(const std::vector<float> &samples, whistle::Language lang, const char *source) {
         const auto t = Clock::now();
@@ -214,36 +228,226 @@ struct Daemon {
                      "ane-dictate: %s %.2f s in %zu chunk(s): %.1f ms (frontend %.1f, ANE %.1f, decoder %.1f)\n",
                      source, double(samples.size()) / whistle::rate, timing.chunks, ms_since(t), timing.frontend_ms,
                      timing.encoder_ms, timing.decoder_ms);
-        return "OK " + text;
+        return text;
     }
+};
+
+// Live dictation on its own thread: a toggle starts recording, every tick types the words two consecutive transcripts
+// of the window agree on, the next toggle types the rest; cancel discards the rest.
+class Live {
+    enum class Request : uint8_t { none, toggle, cancel, quit }; // by priority
+
+    Engine &engine_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    Request request_ = Request::none; // guarded by mutex_
+    std::atomic<bool> active_{false};
+    std::thread thread_;
+
+    void post(Request request) {
+        {
+            const std::lock_guard lock(mutex_);
+            request_ = std::max(request_, request);
+        }
+        wake_.notify_one();
+    }
+
+    // The pending request, waiting for one until `deadline` or, without one, indefinitely; quit stays pending.
+    Request take(std::optional<Clock::time_point> deadline) {
+        std::unique_lock lock(mutex_);
+        const auto pending = [this] { return request_ != Request::none; };
+        if (deadline)
+            wake_.wait_until(lock, *deadline, pending);
+        else
+            wake_.wait(lock, pending);
+        return request_ == Request::quit ? request_ : std::exchange(request_, Request::none);
+    }
+
+    bool cancelled() {
+        const std::lock_guard lock(mutex_);
+        return request_ >= Request::cancel;
+    }
+
+    void type(const std::string &text) {
+        if (!text.empty() && !cancelled())
+            type_text(text);
+    }
+
+    void run() {
+        for (;;) {
+            switch (take(std::nullopt)) {
+            case Request::quit:
+                return;
+            case Request::toggle:
+                try {
+                    session();
+                } catch (const std::exception &e) {
+                    std::fprintf(stderr, "ane-dictate: live dictation failed: %s\n", e.what());
+                    cancel();
+                }
+                break;
+            case Request::none:
+            case Request::cancel:
+                break;
+            }
+        }
+    }
+
+    void session() {
+        {
+            const std::lock_guard lock(engine_.mutex);
+            if (engine_.owner != Owner::none) {
+                std::fputs("ane-dictate: live dictation not started: recording for a socket client\n", stderr);
+                return;
+            }
+            try {
+                engine_.recorder.start();
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "ane-dictate: live dictation not started: %s\n", e.what());
+                return;
+            }
+            engine_.owner = Owner::live;
+        }
+        active_ = true;
+        std::fputs("ane-dictate: live dictation started\n", stderr);
+        Agreement agreement;
+        size_t offset = 0, seen = 0; // window start in the recording; window samples at the last transcript
+        for (auto next = Clock::now() + live_tick;; next = std::max(next + live_tick, Clock::now())) {
+            switch (take(next)) {
+            case Request::quit:
+            case Request::cancel:
+                return cancel();
+            case Request::toggle:
+                return finish(agreement, offset);
+            case Request::none:
+                break;
+            }
+            std::string text;
+            {
+                const std::lock_guard lock(engine_.mutex);
+                if (engine_.owner != Owner::live) {
+                    active_ = false;
+                    std::fputs("ane-dictate: live dictation aborted by a socket client\n", stderr);
+                    return;
+                }
+                const auto window = engine_.recorder.snapshot(offset);
+                if (offset + window.size() >= max_record_samples) {
+                    std::fputs("ane-dictate: live dictation reached the 5 minute limit\n", stderr);
+                    post(Request::toggle);
+                    continue;
+                }
+                if (window.size() == seen || window.size() < live_min || is_silent(window))
+                    continue;
+                seen = window.size();
+                if (window.size() <= window_limit) {
+                    text = commit(agreement, engine_.transcriber(window, engine_.language));
+                } else {
+                    const size_t cut = window_cut(window.data(), window.size(), agreement.committed.size(),
+                                                  agreement.committed.size() + agreement.pending.size());
+                    const std::vector<float> first(window.begin(), window.begin() + std::ptrdiff_t(cut));
+                    text = advance(agreement, engine_.transcribe(first, engine_.language, "live window"));
+                    offset += cut;
+                    seen = 0;
+                }
+            }
+            type(text);
+        }
+    }
+
+    void cancel() {
+        {
+            const std::lock_guard lock(engine_.mutex);
+            if (engine_.owner == Owner::live) {
+                engine_.recorder.abort();
+                engine_.owner = Owner::none;
+            }
+        }
+        if (active_.exchange(false))
+            std::fputs("ane-dictate: live dictation cancelled\n", stderr);
+    }
+
+    void finish(Agreement &agreement, size_t offset) {
+        std::string rest;
+        {
+            const std::lock_guard lock(engine_.mutex);
+            if (engine_.owner != Owner::live) {
+                active_ = false;
+                return;
+            }
+            auto samples = engine_.recorder.stop();
+            engine_.owner = Owner::none;
+            samples.erase(samples.begin(), samples.begin() + std::ptrdiff_t(std::min(offset, samples.size())));
+            if (!is_silent(samples))
+                rest = engine_.transcribe(samples, engine_.language, "live dictation");
+        }
+        type(flush(agreement, rest));
+        active_ = false;
+        std::fputs("ane-dictate: live dictation stopped\n", stderr);
+    }
+
+  public:
+    explicit Live(Engine &engine) : engine_(engine), thread_([this] { run(); }) {}
+    Live(const Live &) = delete;
+    Live &operator=(const Live &) = delete;
+    ~Live() {
+        post(Request::quit);
+        thread_.join();
+    }
+
+    // Called on the hotkey thread; true if the key was used.
+    bool on_key(Hotkey key) {
+        switch (key) {
+        case Hotkey::toggle:
+            post(Request::toggle);
+            return true;
+        case Hotkey::cancel:
+            if (!active_)
+                return false;
+            post(Request::cancel);
+            return true;
+        }
+        return false;
+    }
+};
+
+struct Daemon {
+    Engine &engine;
 
     std::string handle(std::string_view line) {
         const auto [command, rest] = head(trim(line));
+        const std::lock_guard lock(engine.mutex);
         if (command == "START") {
-            recorder.start();
+            if (engine.owner != Owner::none)
+                throw std::runtime_error("already recording");
+            engine.recorder.start();
+            engine.owner = Owner::socket;
             return "OK";
         }
         if (command == "STOP") {
-            const auto lang = language_or(rest, language);
-            if (!recorder.is_recording())
+            const auto lang = language_or(rest, engine.language);
+            if (engine.owner == Owner::live)
+                throw std::runtime_error("live dictation is running; stop it with the hotkey");
+            if (engine.owner != Owner::socket)
                 throw std::runtime_error("not recording");
-            const auto samples = recorder.stop();
+            const auto samples = engine.recorder.stop();
+            engine.owner = Owner::none;
             if (is_silent(samples)) {
                 std::fprintf(stderr, "ane-dictate: dictation %.2f s: no speech\n", double(samples.size()) / whistle::rate);
                 return "OK";
             }
-            return transcribe(samples, lang, "dictation");
+            return "OK " + engine.transcribe(samples, lang, "dictation");
         }
         if (command == "ABORT") {
-            recorder.abort();
+            engine.recorder.abort();
+            engine.owner = Owner::none;
             return "OK";
         }
         if (command == "STATUS")
-            return recorder.is_recording() ? "OK recording" : "OK idle";
+            return engine.owner != Owner::none ? "OK recording" : "OK idle";
         if (command == "TRANSCRIBE") {
             // The path may contain spaces; a trailing word is a language only if it names one.
             auto path = rest;
-            auto lang = language;
+            auto lang = engine.language;
             if (const auto space = rest.rfind(' '); space != std::string_view::npos) {
                 if (const auto code = parse_language(rest.substr(space + 1))) {
                     lang = *code;
@@ -252,7 +456,7 @@ struct Daemon {
             }
             if (path.empty() || path[0] != '/')
                 throw std::runtime_error("TRANSCRIBE needs an absolute WAV path");
-            return transcribe(whistle::read_wav(std::string(path)), lang, "file");
+            return "OK " + engine.transcribe(whistle::read_wav(std::string(path)), lang, "file");
         }
         throw std::runtime_error("unknown command '" + std::string(command) + "'");
     }
@@ -371,7 +575,15 @@ void serve(const ServeOptions &options) {
             throw system_error("kevent");
     }
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
-    Daemon daemon{transcriber, recorder, options.language};
+    Engine engine{transcriber, recorder, options.language, {}, Owner::none};
+    Daemon daemon{engine};
+    // Destroyed in reverse: the tap stops calling into Live before Live ends a running session.
+    std::optional<Live> live;
+    std::optional<Hotkeys> hotkeys;
+    if (options.hotkeys) {
+        live.emplace(engine);
+        hotkeys.emplace([&live](Hotkey key) { return live->on_key(key); });
+    }
     for (;;) {
         struct kevent event {};
         const int n = kevent(events.get(), nullptr, 0, &event, 1, nullptr);

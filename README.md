@@ -1,10 +1,10 @@
 # ane-dictate
 
-Local push-to-talk dictation for Apple silicon Macs. A warm daemon keeps the
+Local live dictation for Apple silicon Macs. A warm daemon keeps the
 [Whistle](https://huggingface.co/Cactus-Compute/whistle) speech model loaded: the encoder runs on the Apple Neural
 Engine through [ane-native](https://github.com/paoloanzn/ane-native), the greedy decoder on the CPU (FP16 NEON).
 A 7 s utterance transcribes in about 30 ms (≈3 ms ANE, ≈25 ms CPU) on an M4 Max. No network, no cloud, no Python at
-runtime.
+runtime, no Hammerspoon.
 
 Languages: English, German, French, Spanish, Italian, Dutch, Polish (auto-detected or fixed with `--lang`).
 
@@ -28,7 +28,7 @@ Building from source needs CMake ≥ 3.28. It fetches ane-native at the pinned c
 ## Use
 
 ```sh
-ane-dictate serve [--model DIR] [--socket PATH] [--lang auto|en|de|fr|es|it|nl|pl]
+ane-dictate serve [--model DIR] [--socket PATH] [--lang auto|en|de|fr|es|it|nl|pl] [--no-hotkey]
 ane-dictate start                 # start recording
 ane-dictate stop [--lang LANG]    # stop and print the text
 ane-dictate abort                 # stop and discard
@@ -46,16 +46,28 @@ silence. The daemon holds a lock on `<socket>.lock`, so a second one on the same
 One request line per connection on the Unix socket, one reply line (`OK [text]` or `ERR message`):
 `START`, `STOP [lang]`, `ABORT`, `STATUS`, `TRANSCRIBE /absolute/path.wav [lang]`.
 
-## Hotkey (Hammerspoon)
+## Live dictation
+
+`ane-dictate serve` installs a global hotkey (disable with `--no-hotkey`):
+
+- **F18** or **Ctrl+Cmd+D** starts dictation. About every 375 ms the daemon re-transcribes the recording and types
+  the words that two consecutive transcripts agree on at the cursor (LocalAgreement-2). Typed text is never taken
+  back, so a word the model revises later stays as first typed.
+- Pressing the hotkey again stops recording, transcribes once more and types the rest.
+- **Escape** while dictating cancels and discards whatever has not been typed yet.
+
+Text is typed as synthetic Unicode key events, so the clipboard (and clipboard managers such as CopyClip) is never
+touched. Dictation runs in windows of up to 22 s cut at pauses, so it can go on for the 5 minute recording limit.
+
+The hotkey and typing need Accessibility permission. Until it is granted the daemon logs a one-line hint and serves
+only the socket. Allow `ane-dictate` in System Settings → Privacy & Security → Accessibility, then restart it with
+`brew services restart ane-dictate`. macOS ties the grant to the binary's path, so grant it again after an upgrade.
+
+The MacBook dictation (microphone) key does not reach event taps. Optionally remap it to F18 (until the next reboot):
 
 ```sh
-cp "$(brew --prefix)/share/ane-dictate/hammerspoon/init.lua" ~/.hammerspoon/ane-dictate.lua
-echo 'dofile(hs.configdir .. "/ane-dictate.lua")' >> ~/.hammerspoon/init.lua
-python3 "$(brew --prefix)/share/ane-dictate/hammerspoon/keymap.py" apply   # dictation key -> F18, until reboot
+python3 "$(brew --prefix)/share/ane-dictate/scripts/keymap.py" apply   # also: reset, status
 ```
-
-F18 (the MacBook dictation key) or Ctrl+Cmd+D starts listening; pressing again transcribes and types at the cursor
-without touching the clipboard. Escape cancels.
 
 ## License
 

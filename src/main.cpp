@@ -12,13 +12,14 @@
 
 namespace {
 constexpr char usage[] =
-    "usage: ane-dictate serve [--model DIR] [--socket PATH] [--lang LANG]\n"
+    "usage: ane-dictate serve [--model DIR] [--socket PATH] [--lang LANG] [--no-hotkey]\n"
     "       ane-dictate start|abort|status [--socket PATH]\n"
     "       ane-dictate stop [--socket PATH] [--lang LANG]\n"
     "       ane-dictate transcribe [--model DIR] [--socket PATH] [--lang LANG] CLIP.wav\n"
     "  Dictation on the Apple Neural Engine. 'serve' keeps the Whistle model warm and records the microphone\n"
-    "  between 'start' and 'stop', which prints the text. 'transcribe' uses the daemon if it runs, else loads\n"
-    "  the model itself; clips are mono 16 kHz PCM16 or float32 WAV.\n"
+    "  between 'start' and 'stop', which prints the text. Unless --no-hotkey, F18 or Ctrl+Cmd+D toggles live\n"
+    "  dictation typed at the cursor (needs Accessibility permission) and Escape cancels it. 'transcribe' uses the\n"
+    "  daemon if it runs, else loads the model itself; clips are mono 16 kHz PCM16 or float32 WAV.\n"
     "  LANG: auto (default), en, de, fr, es, it, nl, pl.\n"
     "  --model defaults to $ANE_DICTATE_MODEL or ~/Library/Application Support/ane-dictate/model.\n"
     "  --socket defaults to $ANE_DICTATE_SOCKET or $TMPDIR/ane-dictate.sock.\n";
@@ -30,11 +31,12 @@ struct Usage : std::runtime_error {
 };
 
 enum class Command { serve, start, stop, abort, status, transcribe };
-enum Option : unsigned { model = 1, socket = 2, lang = 4 };
+enum Option : unsigned { model = 1, socket = 2, lang = 4, no_hotkey = 8 };
 
 struct Args {
     Command command;
     std::string model, socket, lang, clip;
+    bool hotkeys = true;
 };
 
 struct Spec {
@@ -43,7 +45,7 @@ struct Spec {
     unsigned options;
 };
 constexpr Spec specs[] = {
-    {"serve", Command::serve, model | socket | lang},       {"start", Command::start, socket},
+    {"serve", Command::serve, model | socket | lang | no_hotkey}, {"start", Command::start, socket},
     {"stop", Command::stop, socket | lang},                 {"abort", Command::abort, socket},
     {"status", Command::status, socket},                    {"transcribe", Command::transcribe, model | socket | lang},
 };
@@ -67,9 +69,12 @@ Args parse(int argc, char **argv) {
     Args a{spec->command, {}, {}, {}, {}};
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
-        auto value = [&](Option option) {
+        auto allow = [&](Option option) {
             if (!(spec->options & option))
                 throw Usage(arg + " does not apply to '" + spec->name + "'");
+        };
+        auto value = [&](Option option) {
+            allow(option);
             if (i + 1 >= argc)
                 throw Usage(arg + " needs a value");
             return std::string(argv[++i]);
@@ -80,6 +85,10 @@ Args parse(int argc, char **argv) {
             a.socket = value(socket);
         else if (arg == "--lang")
             a.lang = value(lang);
+        else if (arg == "--no-hotkey") {
+            allow(no_hotkey);
+            a.hotkeys = false;
+        }
         else if (arg == "--help" || arg == "-h")
             throw Usage(usage, true);
         else if (arg.rfind("-", 0) == 0 || a.command != Command::transcribe || !a.clip.empty())
@@ -145,7 +154,7 @@ int main(int argc, char **argv) try {
     const auto a = parse(argc, argv);
     switch (a.command) {
     case Command::serve:
-        dictate::serve({a.model, a.socket, *dictate::parse_language(a.lang.empty() ? "auto" : a.lang)});
+        dictate::serve({a.model, a.socket, *dictate::parse_language(a.lang.empty() ? "auto" : a.lang), a.hotkeys});
         return 0;
     case Command::start:
         call(a, "START");

@@ -21,7 +21,7 @@ class Recorder {
     };
     std::unique_ptr<OpaqueAudioQueue, Close> queue_;
     std::atomic<bool> recording_{false};
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::vector<float> samples_; // guarded by mutex_
 
     static void on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *,
@@ -38,6 +38,8 @@ class Recorder {
     void start();
     // Stops and returns everything recorded; empty if not recording.
     std::vector<float> stop();
+    // Copies the samples recorded so far from index `from` on (empty if fewer) while recording continues.
+    std::vector<float> snapshot(size_t from) const;
     // Stops and discards the recording.
     void abort();
     bool is_recording() const { return recording_; }

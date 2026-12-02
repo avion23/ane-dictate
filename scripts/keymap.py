@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Manage the HID remap that turns the MacBook dictation key into F18.
 
-macOS handles the dedicated microphone/dictation key before Hammerspoon can
+macOS handles the dedicated microphone/dictation key before an event tap can
 reliably see it. Remapping at the HID layer converts it into an ordinary F18
-key event, which Hammerspoon can bind normally.
+key event, which the ane-dictate daemon's hotkey catches.
 """
 
 from __future__ import annotations

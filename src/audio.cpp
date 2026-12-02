@@ -91,6 +91,13 @@ std::vector<float> Recorder::stop() {
     return std::move(samples_);
 }
 
+std::vector<float> Recorder::snapshot(size_t from) const {
+    const std::lock_guard lock(mutex_);
+    if (from >= samples_.size())
+        return {};
+    return {samples_.begin() + std::ptrdiff_t(from), samples_.end()};
+}
+
 void Recorder::abort() {
     close();
     const std::lock_guard lock(mutex_);

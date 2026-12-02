@@ -1,0 +1,36 @@
+#pragma once
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Live dictation re-transcribes a growing window of the recording every tick and types only what two consecutive
+// transcripts agree on (LocalAgreement-2). Typed text is never taken back.
+namespace dictate {
+inline constexpr size_t stream_rate = 16000;
+// A window longer than this is cut, so every tick stays one encoder pass of at most 30 s.
+inline constexpr size_t window_limit = 22 * stream_rate;
+
+// The words of the current window: those already typed and those of its last transcript that follow them.
+struct Agreement {
+    std::vector<std::string> committed, pending;
+    bool typed = false; // anything typed this session, so the next text needs a leading space
+};
+
+std::vector<std::string> split_words(std::string_view text);
+// Equal up to ASCII case and trailing punctuation, so "Bad" and "bad?" agree.
+bool same_word(std::string_view a, std::string_view b);
+// Returns the text to type for `hypothesis`, the window's newest transcript. Its words after the committed ones
+// (found by their last words, so an earlier word that splits or merges does not shift them) that also start the
+// pending words of the previous transcript are typed, except its last word, which may be cut off mid-speech.
+std::string commit(Agreement &state, std::string_view hypothesis);
+// Returns the text to type for the window's final transcript, all its words after the committed ones, and starts an
+// empty window.
+std::string flush(Agreement &state, std::string_view final_text);
+// Starts the next window at a cut whose first part transcribes to `head`. If `head` ends inside the committed words,
+// the committed words after it carry over and nothing is typed; otherwise this is flush(state, head).
+std::string advance(Agreement &state, std::string_view head);
+// Where to cut a window of n > window_limit samples: the middle of its quietest 100 ms in the 6 s before the estimated
+// end of the committed words (their share of all words of the last transcript), kept 6 s to n - 2 s.
+size_t window_cut(const float *samples, size_t n, size_t committed, size_t words);
+} // namespace dictate

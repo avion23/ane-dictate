@@ -1,0 +1,153 @@
+#include "macos.hpp"
+
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <mach-o/dyld.h>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace dictate {
+namespace {
+constexpr CGKeyCode key_return = 36, key_d = 0x02, key_escape = 0x35, key_f18 = 0x4F;
+constexpr size_t max_units = 20; // UTF-16 code units per synthetic key event
+constexpr CGEventFlags modifiers =
+    kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
+
+struct Release {
+    void operator()(CFTypeRef ref) const { CFRelease(ref); }
+};
+template <typename T> using Owned = std::unique_ptr<std::remove_pointer_t<T>, Release>;
+
+// keyDown and keyUp, with no modifiers so a held Ctrl or Cmd does not turn text into shortcuts.
+void post_key(CGKeyCode key, const UniChar *units, size_t count) {
+    for (const bool down : {true, false}) {
+        const Owned<CGEventRef> event(CGEventCreateKeyboardEvent(nullptr, key, down));
+        if (!event) {
+            std::fputs("ane-dictate: cannot create a keyboard event\n", stderr);
+            return;
+        }
+        CGEventSetFlags(event.get(), 0);
+        if (count)
+            CGEventKeyboardSetUnicodeString(event.get(), UniCharCount(count), units);
+        CGEventPost(kCGHIDEventTap, event.get());
+    }
+}
+
+std::string executable() {
+    char path[PATH_MAX], resolved[PATH_MAX];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) != 0)
+        return "ane-dictate";
+    return realpath(path, resolved) ? resolved : path;
+}
+} // namespace
+
+void type_text(std::string_view utf8) {
+    const Owned<CFStringRef> string(CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(utf8.data()),
+                                                            CFIndex(utf8.size()), kCFStringEncodingUTF8, false));
+    if (!string) {
+        std::fputs("ane-dictate: not typing text that is not valid UTF-8\n", stderr);
+        return;
+    }
+    std::vector<UniChar> units(size_t(CFStringGetLength(string.get())));
+    CFStringGetCharacters(string.get(), CFRangeMake(0, CFIndex(units.size())), units.data());
+    for (size_t at = 0; at < units.size();) {
+        if (units[at] == u'\n') {
+            post_key(key_return, nullptr, 0);
+            ++at;
+            continue;
+        }
+        size_t end = at;
+        while (end < units.size() && end - at < max_units && units[end] != u'\n')
+            ++end;
+        // Keep a surrogate pair in one event.
+        if (end - at == max_units && end < units.size() && CFStringIsSurrogateHighCharacter(units[end - 1]))
+            --end;
+        post_key(0, units.data() + at, end - at);
+        at = end;
+    }
+}
+
+Hotkeys::Hotkeys(std::function<bool(Hotkey)> on_key) : on_key_(std::move(on_key)) {
+    const void *keys[] = {kAXTrustedCheckOptionPrompt}, *values[] = {kCFBooleanTrue};
+    const Owned<CFDictionaryRef> prompt(CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                           &kCFTypeDictionaryValueCallBacks));
+    if (!AXIsProcessTrustedWithOptions(prompt.get())) {
+        std::fprintf(stderr,
+                     "ane-dictate: hotkeys and typing are off: grant Accessibility to %s in System Settings -> "
+                     "Privacy & Security -> Accessibility, then restart ane-dictate\n",
+                     executable().c_str());
+        return;
+    }
+    tap_ = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                            CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), on_event, this);
+    if (!tap_) {
+        std::fputs("ane-dictate: hotkeys are off: cannot create the keyboard event tap\n", stderr);
+        return;
+    }
+    thread_ = std::thread([this] { run(); });
+    std::fputs("ane-dictate: hotkeys F18 / Ctrl+Cmd+D toggle live dictation, Escape cancels\n", stderr);
+}
+
+Hotkeys::~Hotkeys() {
+    if (!tap_)
+        return;
+    stop_ = true;
+    if (const auto loop = loop_.load())
+        CFRunLoopStop(loop);
+    thread_.join();
+    CFMachPortInvalidate(tap_);
+    CFRelease(tap_);
+}
+
+void Hotkeys::run() {
+    const Owned<CFRunLoopSourceRef> source(CFMachPortCreateRunLoopSource(nullptr, tap_, 0));
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), source.get(), kCFRunLoopCommonModes);
+    CGEventTapEnable(tap_, true);
+    loop_ = CFRunLoopGetCurrent();
+    // The timeout bounds the wait for a stop request that arrives before the loop runs.
+    while (!stop_)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source.get(), kCFRunLoopCommonModes);
+}
+
+CGEventRef Hotkeys::on_event(CGEventTapProxy, CGEventType type, CGEventRef event, void *self) {
+    return static_cast<Hotkeys *>(self)->handle(type, event);
+}
+
+CGEventRef Hotkeys::handle(CGEventType type, CGEventRef event) {
+    switch (type) {
+    case kCGEventTapDisabledByTimeout:
+    case kCGEventTapDisabledByUserInput:
+        CGEventTapEnable(tap_, true);
+        return event;
+    case kCGEventKeyUp: {
+        if (CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) != swallow_up_)
+            return event;
+        swallow_up_ = -1;
+        return nullptr;
+    }
+    case kCGEventKeyDown:
+        break;
+    default:
+        return event;
+    }
+    const auto key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    const auto flags = CGEventGetFlags(event) & modifiers;
+    const bool repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+    if (repeat)
+        return key == swallow_up_ ? nullptr : event;
+    const bool toggle = (key == key_f18 && flags == 0) ||
+                        (key == key_d && flags == (kCGEventFlagMaskControl | kCGEventFlagMaskCommand));
+    const bool cancel = key == key_escape && flags == 0;
+    if (toggle)
+        on_key_(Hotkey::toggle);
+    else if (!cancel || !on_key_(Hotkey::cancel))
+        return event;
+    swallow_up_ = key;
+    return nullptr;
+}
+} // namespace dictate
