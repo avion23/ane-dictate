@@ -1,9 +1,12 @@
-#include "audio.hpp"
-#include "config.hpp"
-#include "macos.hpp"
-#include "server.hpp"
+#include "asr/transcriber.hpp"
+#include "cli/download.hpp"
+#include "core/audio_io.hpp"
+#include "core/config.hpp"
+#include "core/types.hpp"
+#include "daemon/ipc.hpp"
+#include "daemon/server.hpp"
+#include "platform/macos.hpp"
 
-#include <CommonCrypto/CommonDigest.h>
 #include <cerrno>
 #include <climits>
 #include <csignal>
@@ -11,15 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <optional>
-#include <spawn.h>
 #include <stdexcept>
 #include <string>
-#include <sys/wait.h>
-#include <vector>
-
-extern char **environ;
 
 namespace {
 namespace fs = std::filesystem;
@@ -97,24 +94,6 @@ std::string default_model_dir(const char *subdir) {
     return home + "/Library/Application Support/ane-dictate/" + subdir;
 }
 
-std::optional<dictate::Backend> parse_backend(const std::string &name) {
-    if (name == "whistle")
-        return dictate::Backend::whistle;
-    if (name == "parakeet")
-        return dictate::Backend::parakeet;
-    return std::nullopt;
-}
-
-std::optional<dictate::Precision> parse_precision(const std::string &name) {
-    if (name == "fp16")
-        return dictate::Precision::fp16;
-    if (name == "q8")
-        return dictate::Precision::q8;
-    if (name == "q4")
-        return dictate::Precision::q4;
-    return std::nullopt;
-}
-
 const char *model_subdir(dictate::Backend backend) {
     switch (backend) {
     case dictate::Backend::whistle:
@@ -180,9 +159,9 @@ Args parse(int argc, char **argv) {
     if (a.command == Command::transcribe && a.clip.empty())
         throw Usage("transcribe needs a WAV file");
     a.config = dictate::load_config();
-    if (a.config.backend && !parse_backend(*a.config.backend))
+    if (a.config.backend && !dictate::parse_backend(*a.config.backend))
         throw std::runtime_error(a.config.path + ": backend expects whistle or parakeet");
-    if (a.config.precision && !parse_precision(*a.config.precision))
+    if (a.config.precision && !dictate::parse_precision(*a.config.precision))
         throw std::runtime_error(a.config.path + ": precision expects fp16, q8 or q4");
     if (a.config.lang && !dictate::parse_language(*a.config.lang))
         throw std::runtime_error(a.config.path + ": lang expects auto, en, de, fr, es, it, nl or pl");
@@ -194,7 +173,7 @@ Args parse(int argc, char **argv) {
         throw Usage("--lang expects auto, en, de, fr, es, it, nl or pl");
     const std::string backend_fallback = a.config.backend.value_or(default_backend);
     const auto backend_choice =
-        parse_backend(a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
+        dictate::parse_backend(a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
     if (!backend_choice)
         throw Usage("--backend expects whistle or parakeet");
     a.backend = *backend_choice;
@@ -205,7 +184,7 @@ Args parse(int argc, char **argv) {
     }
     if (a.backend == dictate::Backend::parakeet) {
         const std::string precision_fallback = a.config.precision.value_or("q8");
-        const auto precision_choice = parse_precision(
+        const auto precision_choice = dictate::parse_precision(
             a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", precision_fallback) : a.precision_name);
         if (!precision_choice)
             throw Usage("--precision expects fp16, q8 or q4");
@@ -218,12 +197,12 @@ Args parse(int argc, char **argv) {
         a.model = env_or("ANE_DICTATE_MODEL", model_fallback);
     }
     if (a.socket.empty())
-        a.socket = env_or("ANE_DICTATE_SOCKET", a.config.socket.value_or(dictate::default_socket()));
+        a.socket = env_or("ANE_DICTATE_SOCKET", a.config.socket.value_or(dictate::ipc::default_socket()));
     return a;
 }
 
 std::optional<std::string> call(const Args &a, const std::string &line, bool required = true) {
-    const auto reply = dictate::request(a.socket, line);
+    const auto reply = dictate::ipc::request(a.socket, line);
     if (!reply) {
         if (!required)
             return std::nullopt;
@@ -245,73 +224,6 @@ void print(const std::string &text) {
 
 std::string with_lang(std::string line, const std::string &lang) { return lang.empty() ? line : line + " " + lang; }
 
-std::string sha256_file(const fs::path &path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        throw std::runtime_error(path.string() + ": cannot open");
-    CC_SHA256_CTX ctx{};
-    CC_SHA256_Init(&ctx);
-    std::vector<char> buf(1 << 20);
-    while (file.read(buf.data(), std::streamsize(buf.size())) || file.gcount() > 0)
-        CC_SHA256_Update(&ctx, buf.data(), CC_LONG(file.gcount()));
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(digest, &ctx);
-    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i)
-        std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
-    return hex;
-}
-
-void run_curl(const std::string &url, const fs::path &dest) {
-    std::string dest_str = dest.string();
-    char *argv[] = {
-        const_cast<char *>("/usr/bin/curl"), const_cast<char *>("-fL"),     const_cast<char *>("-C"),
-        const_cast<char *>("-"),             const_cast<char *>("--progress-bar"),
-        const_cast<char *>("-o"),            dest_str.data(),               const_cast<char *>(url.c_str()),
-        nullptr,
-    };
-    pid_t pid = 0;
-    const int rc = posix_spawn(&pid, "/usr/bin/curl", nullptr, nullptr, argv, environ);
-    if (rc != 0)
-        throw std::runtime_error(std::string("posix_spawn(/usr/bin/curl): ") + std::strerror(rc));
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        throw std::runtime_error("download failed for " + url);
-}
-
-void download_parakeet(const std::string &dir_str) {
-    struct Asset {
-        const char *name, *url, *sha256;
-    };
-    constexpr Asset assets[] = {
-        {"model.safetensors",
-         "https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/model.safetensors",
-         "05e01c7f396c298cf7d23f61da7b504adeab698f0aaeafd9c82d198625464592"},
-        {"tokenizer.vocab",
-         "https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/tokenizer.vocab",
-         "41130ff456706304a1adec782ccc9e003c4d417e8e324353d281be958cac4e17"},
-    };
-    const fs::path dir(dir_str);
-    fs::create_directories(dir);
-    for (const auto &asset : assets) {
-        const fs::path dest = dir / asset.name;
-        if (fs::exists(dest) && sha256_file(dest) == asset.sha256) {
-            std::printf("ok  %s (already verified)\n", dest.c_str());
-            continue;
-        }
-        const fs::path part = dir / (std::string(asset.name) + ".part");
-        std::printf("downloading %s -> %s\n", asset.name, dest.c_str());
-        run_curl(asset.url, part);
-        const auto got = sha256_file(part);
-        if (got != asset.sha256)
-            throw std::runtime_error(std::string(asset.name) + ": SHA-256 mismatch (got " + got + ", expected " +
-                                     asset.sha256 + "); remove " + part.string() + " and retry");
-        fs::rename(part, dest);
-        std::printf("ok  %s (SHA-256 verified)\n", dest.c_str());
-    }
-}
-
 void doctor(const Args &a) {
     std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
     std::printf("binary:        %s\n", dictate::executable_path().c_str());
@@ -332,7 +244,7 @@ void doctor(const Args &a) {
         fs::exists(whistle_dir / "encoder.mil") && fs::exists(whistle_dir / "weight.bin") &&
         fs::exists(whistle_dir / "decoder.bin") && fs::exists(whistle_dir / "vocab.bin");
     std::printf("whistle:       %s (%s)\n", has_whistle ? "ready" : "not exported (optional)", whistle_dir.c_str());
-    const auto reply = dictate::request(a.socket, "STATUS");
+    const auto reply = dictate::ipc::request(a.socket, "STATUS");
     std::printf("daemon:        %s (%s)\n", reply ? reply->c_str() : "not running — run 'brew services start ane-dictate'",
                 a.socket.c_str());
     std::printf("accessibility: %s\n",
@@ -369,7 +281,7 @@ int main(int argc, char **argv) try {
         std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
         return 0;
     case Command::download:
-        download_parakeet(a.model);
+        dictate::download_parakeet(a.model);
         return 0;
     case Command::doctor:
         doctor(a);

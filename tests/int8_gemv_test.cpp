@@ -1,0 +1,66 @@
+#include "asr/int8_gemv.hpp"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+void check(bool ok, const char *what) {
+    if (!ok)
+        throw std::runtime_error(std::string("failed: ") + what);
+}
+
+void verify_shape(size_t rows, size_t cols, bool with_bias, size_t lanes) {
+    dictate::simd::Matrix8 m{};
+    m.rows = rows;
+    m.cols = cols;
+    m.w.resize(rows * cols);
+    m.scale.resize(rows);
+    if (with_bias)
+        m.bias.resize(rows);
+
+    std::vector<float> wf(rows * cols), xf(cols);
+    for (size_t r = 0; r < rows; ++r) {
+        if (with_bias)
+            m.bias[r] = float(int(r % 7) - 3) * 0.25f;
+        for (size_t c = 0; c < cols; ++c)
+            wf[r * cols + c] = std::sin(float((r + 1) * 13 + c * 7) * 0.17f);
+        m.scale[r] = dictate::simd::quantize_vec(wf.data() + r * cols, m.w.data() + r * cols, cols);
+    }
+    for (size_t c = 0; c < cols; ++c)
+        xf[c] = std::cos(float(c * 11 + 3) * 0.13f);
+
+    std::vector<int8_t> xq(cols);
+    const float xs = dictate::simd::quantize_vec(xf.data(), xq.data(), cols);
+    std::vector<float> y(rows, -999.f);
+    dictate::simd::gemv8(m, xq.data(), xs, y.data(), lanes);
+
+    for (size_t r = 0; r < rows; ++r) {
+        int32_t acc = 0;
+        for (size_t c = 0; c < cols; ++c)
+            acc += int32_t(m.w[r * cols + c]) * int32_t(xq[c]);
+        const float expected = (with_bias ? m.bias[r] : 0.f) + float(acc) * (m.scale[r] * xs);
+        check(std::fabs(y[r] - expected) <= 1e-4f * (1.f + std::fabs(expected)), "exact int8 dot match");
+    }
+
+    // All-zero input vector must return bias (or 0 when bias-free).
+    std::vector<float> zero(cols, 0.f);
+    const float zs = dictate::simd::quantize_vec(zero.data(), xq.data(), cols);
+    check(zs == 0.f, "zero scale");
+    dictate::simd::gemv8(m, xq.data(), zs, y.data(), lanes);
+    for (size_t r = 0; r < rows; ++r)
+        check(y[r] == (with_bias ? m.bias[r] : 0.f), "zero input output");
+}
+} // namespace
+
+int main() {
+    check(dictate::simd::perf_lanes() >= 1 && dictate::simd::perf_lanes() <= 6, "perf_lanes bounds");
+    verify_shape(13, 16, false, 1);  // tail cols < 64, non-multiple-of-4 rows
+    verify_shape(17, 64, true, 1);   // exact 64-col fast path, bias
+    verify_shape(35, 80, false, 4);  // 64 + 16 tail, multi-lane GCD
+    verify_shape(129, 128, true, 6); // larger multi-lane GCD with bias
+    return 0;
+}

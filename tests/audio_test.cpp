@@ -1,5 +1,5 @@
 // Checks WAV decoding, bounds/NaN rejection, silence detection, and trailing-silence pause detection.
-#include "audio.hpp"
+#include "core/audio_io.hpp"
 
 #include <cmath>
 #include <cstdint>

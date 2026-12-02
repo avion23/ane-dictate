@@ -1,15 +1,13 @@
-#include "decoder.hpp"
+#include "asr/whistle/decoder.hpp"
 
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <arm_neon.h>
 #include <cmath>
 #include <cstring>
-#include <dispatch/dispatch.h>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
-#include <sys/sysctl.h>
 
 namespace whistle {
 namespace {
@@ -84,63 +82,6 @@ void widen(const uint16_t *h, float *f, size_t n) {
         vst1q_f32(f + i, vcvt_f32_f16(vget_low_f16(v)));
         vst1q_f32(f + i + 4, vcvt_high_f32_f16(v));
     }
-}
-// Quantizes float32 x[n] into symmetric int8 q[n] and returns its scale (n % 16 == 0).
-float quantize_vec(const float *x, int8_t *q, size_t n) {
-    float peak = 0;
-    vDSP_maxmgv(x, 1, &peak, n);
-    if (peak == 0.f) {
-        std::memset(q, 0, n);
-        return 0.f;
-    }
-    const float inv = 127.f / peak;
-    const float32x4_t vinv = vdupq_n_f32(inv);
-    for (size_t i = 0; i < n; i += 16) {
-        const int32x4_t a0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv));
-        const int32x4_t a1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv));
-        const int32x4_t a2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv));
-        const int32x4_t a3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv));
-        const int16x8_t b0 = vcombine_s16(vqmovn_s32(a0), vqmovn_s32(a1));
-        const int16x8_t b1 = vcombine_s16(vqmovn_s32(a2), vqmovn_s32(a3));
-        vst1q_s8(q + i, vcombine_s8(vqmovn_s16(b0), vqmovn_s16(b1)));
-    }
-    return peak / 127.f;
-}
-// y[R] = (scale[R] * x_scale) * (w[R][cols] . x[cols]); cols % 16 == 0.
-template <size_t R>
-void dot_rows8(const int8_t *w, const float *scale, const int8_t *x, float x_scale, size_t cols, float *y) {
-    int32x4_t acc[R][4];
-    for (auto &row : acc)
-        for (auto &v : row)
-            v = vdupq_n_s32(0);
-    size_t c = 0;
-    for (; c + 64 <= cols; c += 64) {
-        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
-        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
-        for (size_t r = 0; r < R; ++r) {
-            const int8_t *wr = w + r * cols + c;
-            acc[r][0] = vdotq_s32(acc[r][0], vld1q_s8(wr), x0);
-            acc[r][1] = vdotq_s32(acc[r][1], vld1q_s8(wr + 16), x1);
-            acc[r][2] = vdotq_s32(acc[r][2], vld1q_s8(wr + 32), x2);
-            acc[r][3] = vdotq_s32(acc[r][3], vld1q_s8(wr + 48), x3);
-        }
-    }
-    for (; c < cols; c += 16) {
-        const int8x16_t x0 = vld1q_s8(x + c);
-        for (size_t r = 0; r < R; ++r)
-            acc[r][0] = vdotq_s32(acc[r][0], vld1q_s8(w + r * cols + c), x0);
-    }
-    for (size_t r = 0; r < R; ++r) {
-        const int32_t sum = vaddvq_s32(vaddq_s32(vaddq_s32(acc[r][0], acc[r][1]), vaddq_s32(acc[r][2], acc[r][3])));
-        y[r] = float(sum) * (scale[r] * x_scale);
-    }
-}
-size_t perf_lanes() {
-    uint32_t cores = 1;
-    size_t sz = sizeof cores;
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &sz, nullptr, 0) != 0)
-        cores = 1;
-    return std::clamp<size_t>(cores, 1, 6);
 }
 // y[a][b] = kron(ka, kb) applied to x[a][b]: ka^T @ x @ kb, through tmp[a][b].
 void kron(const float *ka, const float *kb, size_t a, size_t b, const float *x, float *tmp, float *y) {
@@ -219,11 +160,11 @@ Decoder::Decoder(const std::string &dir) {
     auto f16 = [&](size_t n) { return take(f16_raw, n16, n); };
     std::vector<float> row_buf;
     auto quant = [&](const uint16_t *w, size_t rows, size_t cols) {
-        Matrix8 m{std::vector<int8_t>(rows * cols), std::vector<float>(rows), rows, cols};
+        Matrix8 m{std::vector<int8_t>(rows * cols), std::vector<float>(rows), {}, rows, cols};
         row_buf.resize(cols);
         for (size_t r = 0; r < rows; ++r) {
             widen(w + r * cols, row_buf.data(), cols);
-            m.scale[r] = quantize_vec(row_buf.data(), m.w.data() + r * cols, cols);
+            m.scale[r] = dictate::simd::quantize_vec(row_buf.data(), m.w.data() + r * cols, cols);
         }
         return m;
     };
@@ -263,7 +204,7 @@ Decoder::Decoder(const std::string &dir) {
     widen(cross_kv, wide_.data() + g.frames * d, d * ckv);
     pe_ = wide_.data(), cross_kv_ = pe_ + g.frames * d;
     x8_.resize(std::max(g.lanes * d, tables * sub));
-    dispatch_lanes_ = perf_lanes();
+    dispatch_lanes_ = dictate::simd::perf_lanes();
 
     const auto table = slurp(dir + "/vocab.bin");
     const size_t count = table.size() >= 4 ? field<uint32_t>(table.data()) : 0, start = 4 + 4 * (count + 1);
@@ -301,35 +242,11 @@ Decoder::Decoder(const std::string &dir) {
     }
 }
 
-// y[rows] = m.w[rows][cols] @ x[cols] via per-row symmetric INT8 NEON SDOT.
+// y[rows] = m.w[rows][cols] @ x[cols] via shared per-row symmetric INT8 NEON SDOT.
 void Decoder::gemv8(const Matrix8 &m, const float *x, float *y) {
-    const float x_scale = quantize_vec(x, x8_.data(), m.cols);
-    if (x_scale == 0.f) {
-        std::fill_n(y, m.rows, 0.f);
-        return;
-    }
-    struct Job {
-        const Matrix8 *m;
-        const int8_t *x;
-        float x_scale;
-        float *y;
-        size_t share;
-    };
+    const float x_scale = dictate::simd::quantize_vec(x, x8_.data(), m.cols);
     const size_t lanes = m.rows * m.cols >= (1u << 20) ? dispatch_lanes_ : 1;
-    Job job{&m, x8_.data(), x_scale, y, (m.rows + lanes - 1) / lanes};
-    const auto run = [](void *ctx, size_t lane) {
-        const auto &p = *static_cast<const Job *>(ctx);
-        const auto &mat = *p.m;
-        size_t r = lane * p.share;
-        const size_t end = std::min(mat.rows, r + p.share);
-        for (; r + 4 <= end; r += 4)
-            dot_rows8<4>(mat.w.data() + r * mat.cols, mat.scale.data() + r, p.x, p.x_scale, mat.cols, p.y + r);
-        for (; r < end; ++r)
-            dot_rows8<1>(mat.w.data() + r * mat.cols, mat.scale.data() + r, p.x, p.x_scale, mat.cols, p.y + r);
-    };
-    if (lanes == 1)
-        return run(&job, 0);
-    dispatch_apply_f(lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, run);
+    dictate::simd::gemv8(m, x8_.data(), x_scale, y, lanes);
 }
 
 // ckv_ [layers * cross_kv][frames]: one row per cross-attention channel, per layer heads x qk keys then heads x vd

@@ -64,26 +64,16 @@ When adding **NVIDIA Parakeet TDT 0.6B v3** (604M parameters, far higher accurac
 ## Architecture
 
 ```text
-  F18 / Ctrl+Cmd+D / Escape          16 kHz PCM16 mic
-             │                              │
-      [CGEventTap]                    [AudioQueue]
-             │                              │
-             ▼                              ▼
-        Live Session ───────► Sliding Window (200 ms tick, 450 ms pause flush)
-             │                              │
-             │              ┌───────────────┴───────────────┐
-             │              ▼                               ▼
-             │     Parakeet TDT 0.6B v3 (default)    Whistle 80M (--backend whistle)
-             │     • Metal/MLX FastConformer (q8)    • Custom MIL 1.3 / MILBlob v2 on ANE
-             │     • CPU INT8 NEON SDOT TDT decoder  • CPU INT8 NEON SDOT decoder (Kronecker MLP)
-             │              └───────────────┬───────────────┘
-             │                              ▼
-             │                      LocalAgreement-2
-             │                    ┌─────────┴─────────┐
-             ▼                    ▼                   ▼
-     [NSPanel Floating HUD]  Pending tail      Committed words
-     (non-activating pill)   shown live        typed via CGEvent
-                             (~120 ms)         (zero clipboard)
+  src/cli/        Composition root: CLI parser, doctor, SHA-256 model download
+      │
+      ├──► src/daemon/    IPC (AF_UNIX, O_EXLOCK, getpeereid) + kqueue reactor + live FSM
+      ├──► src/platform/  macOS edge adapters: AudioQueue mic, CGEventTap/Unicode, AppKit HUD
+      └──► src/asr/       Transcriber facade + shared NEON SDOT INT8 GEMV
+             ├── whistle/   ANE MIL 1.3 encoder (ane-native) + CPU INT8 decoder
+             └── parakeet/  Metal/MLX FastConformer (q8) + CPU INT8 TDT decoder
+      │
+      ▼
+  src/core/       Pure domain logic (zero OS/GPU/ANE deps): types, WAV/VAD, LocalAgreement-2, config
 ```
 
 ## Usage

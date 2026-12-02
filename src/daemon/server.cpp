@@ -1,9 +1,12 @@
-#include "server.hpp"
+#include "daemon/server.hpp"
 
-#include "audio.hpp"
-#include "hud.hpp"
-#include "macos.hpp"
-#include "stream.hpp"
+#include "asr/transcriber.hpp"
+#include "core/audio_io.hpp"
+#include "core/stream.hpp"
+#include "daemon/ipc.hpp"
+#include "platform/hud.hpp"
+#include "platform/macos.hpp"
+#include "platform/recorder.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -13,21 +16,26 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
-#include <fcntl.h>
 #include <mutex>
 #include <stdexcept>
 #include <sys/event.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
 
 namespace dictate {
 namespace {
-constexpr size_t max_request = 4096, max_reply = 1 << 20;
-constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};
+using ipc::Clock;
+using ipc::Fd;
+using ipc::Listener;
+using ipc::io_timeout;
+using ipc::max_request;
+using ipc::read_line;
+using ipc::set_timeouts;
+using ipc::system_error;
+using ipc::write_all;
+
 constexpr int signals[] = {SIGINT, SIGTERM};
 // Live dictation re-transcribes its window this often once it holds at least `live_min` of audio.
 // After `live_pause` of trailing quiet, the held-back last word is committed once two ticks agree;
@@ -38,139 +46,7 @@ constexpr size_t live_min = sample_rate / 2, live_pause = sample_rate * 45 / 100
 constexpr size_t timed_window_limit = 6 * sample_rate, timed_context = 2 * sample_rate;
 static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
-using Clock = std::chrono::steady_clock;
-
-std::runtime_error system_error(const std::string &what) { return std::runtime_error(what + ": " + std::strerror(errno)); }
-
-class Fd {
-    int fd_;
-
-  public:
-    explicit Fd(int fd) : fd_(fd) {}
-    Fd(Fd &&other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-    Fd &operator=(Fd &&) = delete;
-    ~Fd() {
-        if (fd_ >= 0)
-            ::close(fd_);
-    }
-    int get() const { return fd_; }
-};
-
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
-
-sockaddr_un address(const std::string &path) {
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    if (path.empty() || path.size() >= sizeof a.sun_path)
-        throw std::runtime_error("socket path must be 1 to " + std::to_string(sizeof a.sun_path - 1) + " bytes");
-    std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
-    return a;
-}
-
-// A connected stream socket, or an invalid one with connect()'s errno in `error`.
-Fd connect_to(const std::string &path, int &error) {
-    const auto a = address(path);
-    Fd fd(socket(AF_UNIX, SOCK_STREAM, 0));
-    if (fd.get() < 0)
-        throw system_error("socket");
-    error = connect(fd.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a) == 0 ? 0 : errno;
-    return error ? Fd(-1) : std::move(fd);
-}
-
-void write_all(int fd, std::string_view s) {
-    while (!s.empty()) {
-        const auto n = write(fd, s.data(), s.size());
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            throw system_error("write");
-        s.remove_prefix(size_t(n));
-    }
-}
-
-// Reads up to the first newline, or nothing if the peer closes without sending a byte; throws on overflow, a peer that closes mid-line, or a line not complete by `deadline` (SO_RCVTIMEO bounds each read).
-std::optional<std::string> read_line(int fd, size_t max_line, Clock::time_point deadline) {
-    std::string line;
-    char c = 0;
-    while (line.size() < max_line) {
-        if (Clock::now() > deadline)
-            throw std::runtime_error("timed out waiting for a complete line");
-        const auto n = read(fd, &c, 1);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0 && errno == EAGAIN)
-            throw std::runtime_error("timed out waiting for a complete line");
-        if (n < 0)
-            throw system_error("read");
-        if (n == 0 && line.empty())
-            return std::nullopt;
-        if (n == 0)
-            throw std::runtime_error("connection closed before a complete line");
-        if (c == '\n')
-            return line;
-        line += c;
-    }
-    throw std::runtime_error("line longer than " + std::to_string(max_line) + " bytes");
-}
-
-bool set_timeouts(int fd, const timeval &receive, const timeval &send) {
-    return !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receive, sizeof receive) &&
-           !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send, sizeof send);
-}
-
-// Takes the daemon's exclusive lock on PATH.lock and removes a socket file left behind by a dead daemon. The kernel
-// drops the lock with the process, so a crash never blocks the next start and a live daemon is never replaced.
-Fd claim(const std::string &path) {
-    address(path);
-    const std::string lock_path = path + ".lock";
-    Fd lock(open(lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0600));
-    if (lock.get() < 0 && errno == EWOULDBLOCK)
-        throw std::runtime_error(path + ": another ane-dictate daemon is serving");
-    if (lock.get() < 0)
-        throw system_error(lock_path);
-    struct stat st {};
-    if (lstat(path.c_str(), &st) != 0) {
-        if (errno == ENOENT)
-            return lock;
-        throw system_error(path);
-    }
-    if (!S_ISSOCK(st.st_mode))
-        throw std::runtime_error(path + ": exists and is not a socket");
-    if (unlink(path.c_str()) != 0)
-        throw system_error(path);
-    std::fprintf(stderr, "ane-dictate: removed stale socket %s\n", path.c_str());
-    return lock;
-}
-
-// Owns the bound, listening socket file (mode 0600); the caller holds claim()'s lock for longer than this lives.
-class Listener {
-    Fd fd_;
-    std::string path_;
-
-  public:
-    explicit Listener(std::string path) : fd_(socket(AF_UNIX, SOCK_STREAM, 0)), path_(std::move(path)) {
-        if (fd_.get() < 0)
-            throw system_error("socket");
-        const auto a = address(path_);
-        const mode_t mask = umask(0177);
-        const int bound = bind(fd_.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a);
-        const int bind_errno = errno;
-        umask(mask);
-        if (bound != 0) {
-            errno = bind_errno;
-            throw system_error(path_);
-        }
-        if (listen(fd_.get(), 8) != 0) {
-            const auto error = system_error("listen");
-            unlink(path_.c_str());
-            throw error;
-        }
-    }
-    Listener(const Listener &) = delete;
-    Listener &operator=(const Listener &) = delete;
-    ~Listener() { unlink(path_.c_str()); }
-    int fd() const { return fd_.get(); }
-};
 
 std::string_view trim(std::string_view s) {
     const auto first = s.find_first_not_of(" \t\r\n");
@@ -577,26 +453,6 @@ struct Daemon {
 };
 } // namespace
 
-std::optional<Language> parse_language(std::string_view code) {
-    if (code == "auto")
-        return Language::detect;
-    const auto at = std::find(language_codes.begin(), language_codes.end(), code);
-    if (at == language_codes.end())
-        return std::nullopt;
-    return Language(at - language_codes.begin());
-}
-
-std::string default_socket() {
-    char dir[PATH_MAX];
-    const size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof dir);
-    if (n == 0 || n > sizeof dir)
-        throw std::runtime_error("cannot determine the per-user temporary directory");
-    std::string path(dir);
-    if (path.back() != '/')
-        path += '/';
-    return path + "ane-dictate.sock";
-}
-
 void serve(const ServeOptions &options) {
     // Signals are taken from the kqueue, so a SIGTERM during model compilation still ends in a clean shutdown.
     Fd events(kqueue());
@@ -609,7 +465,7 @@ void serve(const ServeOptions &options) {
         if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
             throw system_error("kevent");
     }
-    const Fd lock = claim(options.socket);
+    const Fd lock = ipc::claim(options.socket);
     const auto t = Clock::now();
     const auto transcriber = make_transcriber(options.backend, options.model, options.precision);
     std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), ms_since(t));
@@ -661,21 +517,5 @@ void serve(const ServeOptions &options) {
     server_thread.join();
     if (loop_error)
         std::rethrow_exception(loop_error);
-}
-
-std::optional<std::string> request(const std::string &socket, const std::string &line) {
-    int error = 0;
-    const auto fd = connect_to(socket, error);
-    if (error == ENOENT || error == ECONNREFUSED)
-        return std::nullopt;
-    if (error)
-        throw std::runtime_error(socket + ": " + std::strerror(error));
-    if (!set_timeouts(fd.get(), reply_timeout, io_timeout))
-        throw system_error("setsockopt");
-    write_all(fd.get(), line + "\n");
-    auto reply = read_line(fd.get(), max_reply, Clock::now() + std::chrono::seconds(reply_timeout.tv_sec));
-    if (!reply)
-        throw std::runtime_error(socket + ": daemon closed the connection without a reply");
-    return reply;
 }
 } // namespace dictate

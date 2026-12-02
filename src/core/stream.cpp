@@ -1,4 +1,4 @@
-#include "stream.hpp"
+#include "core/stream.hpp"
 
 #include <algorithm>
 #include <cctype>

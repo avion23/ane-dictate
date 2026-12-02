@@ -1,5 +1,5 @@
 #pragma once
-#include "transcriber.hpp"
+#include "asr/transcriber.hpp"
 
 #include <memory>
 #include <string>

@@ -1,4 +1,6 @@
-#include "parakeet_mlx.hpp"
+#include "asr/parakeet/parakeet_mlx.hpp"
+
+#include "asr/int8_gemv.hpp"
 
 #include <mlx/mlx.h>
 
@@ -10,12 +12,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <dispatch/dispatch.h>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <sys/sysctl.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -40,12 +40,13 @@ constexpr int group_size = 64;
 constexpr auto compute = mx::float16;
 constexpr size_t cache_limit = 64ULL << 20;
 
-size_t pick_decoder_lanes() {
-    uint32_t p_cores = 0;
-    size_t size = sizeof p_cores;
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &size, nullptr, 0) != 0 || p_cores == 0)
-        return 4;
-    return std::clamp<size_t>(p_cores, 1, 6);
+// MLX >= 0.30 added `int window_size` before `mask_mode`; older bottles omit it.
+template <class Q, class K, class V, class M>
+mx::array sdpa(const Q &q, const K &k, const V &v, float scale, const M &mask) {
+    if constexpr (requires { mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, "array", mask); })
+        return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, "array", mask);
+    else
+        return mx::fast::scaled_dot_product_attention(q, k, v, scale, "array", mask);
 }
 
 using Clock = std::chrono::steady_clock;
@@ -141,12 +142,7 @@ struct Layer {
     }
 };
 
-// Per-row symmetric INT8 matrix [rows][cols] with row dequantization scales (cols % 64 == 0).
-struct Matrix8 {
-    std::vector<int8_t> w;
-    std::vector<float> scale, bias;
-    size_t rows = 0, cols = 0;
-};
+using simd::Matrix8;
 
 // Quantizes w [rows][cols] to per-row symmetric INT8 on the GPU before transferring to CPU, avoiding FP32 staging.
 Matrix8 quantize_rows(mx::array w, mx::array bias) {
@@ -181,79 +177,6 @@ struct Decoder {
     std::array<Matrix8, lstm_layers> lstm;
     Matrix8 pred, out; // joint.pred [joint_dim][pred_dim], joint.joint_net.2 [outputs][joint_dim]
 };
-
-// Quantizes float32 x[n] into symmetric int8 q[n] and returns its scale (n % 16 == 0).
-float quantize_vec(const float *x, int8_t *q, size_t n) {
-    float peak = 0;
-    vDSP_maxmgv(x, 1, &peak, n);
-    if (peak == 0.f) {
-        std::memset(q, 0, n);
-        return 0.f;
-    }
-    const float inv = 127.f / peak;
-    const float32x4_t vinv = vdupq_n_f32(inv);
-    for (size_t i = 0; i < n; i += 16) {
-        const int32x4_t a0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv));
-        const int32x4_t a1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv));
-        const int32x4_t a2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv));
-        const int32x4_t a3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv));
-        const int16x8_t b0 = vcombine_s16(vqmovn_s32(a0), vqmovn_s32(a1));
-        const int16x8_t b1 = vcombine_s16(vqmovn_s32(a2), vqmovn_s32(a3));
-        vst1q_s8(q + i, vcombine_s8(vqmovn_s16(b0), vqmovn_s16(b1)));
-    }
-    return peak / 127.f;
-}
-
-// y[R] = bias[R] + (scale[R] * x_scale) * (w[R][cols] . x[cols]); cols % 64 == 0.
-template <size_t R>
-void dot_rows8(const int8_t *w, const float *scale, const float *bias, const int8_t *x, float x_scale, size_t cols,
-               float *y) {
-    int32x4_t acc[R][4];
-    for (auto &row : acc)
-        for (auto &v : row)
-            v = vdupq_n_s32(0);
-    for (size_t c = 0; c < cols; c += 64) {
-        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
-        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
-        for (size_t r = 0; r < R; ++r) {
-            const int8_t *wr = w + r * cols + c;
-            acc[r][0] = vdotq_s32(acc[r][0], vld1q_s8(wr), x0);
-            acc[r][1] = vdotq_s32(acc[r][1], vld1q_s8(wr + 16), x1);
-            acc[r][2] = vdotq_s32(acc[r][2], vld1q_s8(wr + 32), x2);
-            acc[r][3] = vdotq_s32(acc[r][3], vld1q_s8(wr + 48), x3);
-        }
-    }
-    for (size_t r = 0; r < R; ++r) {
-        const int32_t sum = vaddvq_s32(vaddq_s32(vaddq_s32(acc[r][0], acc[r][1]), vaddq_s32(acc[r][2], acc[r][3])));
-        y[r] = bias[r] + float(sum) * (scale[r] * x_scale);
-    }
-}
-
-struct Product8 {
-    const Matrix8 *m;
-    const int8_t *x;
-    float x_scale;
-    float *y;
-    size_t share;
-};
-
-void product8_lane(void *context, size_t lane) {
-    const auto &p = *static_cast<const Product8 *>(context);
-    const auto &m = *p.m;
-    size_t r = lane * p.share;
-    const size_t end = std::min(m.rows, r + p.share);
-    for (; r + 4 <= end; r += 4)
-        dot_rows8<4>(m.w.data() + r * m.cols, m.scale.data() + r, m.bias.data() + r, p.x, p.x_scale, m.cols, p.y + r);
-    for (; r < end; ++r)
-        dot_rows8<1>(m.w.data() + r * m.cols, m.scale.data() + r, m.bias.data() + r, p.x, p.x_scale, m.cols, p.y + r);
-}
-
-void affine8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t lanes) {
-    Product8 p{&m, x, x_scale, y, (m.rows + lanes - 1) / lanes};
-    if (lanes == 1)
-        return product8_lane(&p, 0);
-    dispatch_apply_f(lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &p, product8_lane);
-}
 
 // librosa's Slaney mel filter bank [mels][bins] as parakeet-mlx builds it: triangles rounded to float32, then scaled.
 std::vector<float> slaney_filterbank() {
@@ -536,7 +459,7 @@ class Parakeet final : public Transcriber {
         const auto bd = mx::as_strided(bd_full, {1, heads, t, t},
                                        {int64_t(heads) * t * (2 * t - 1), int64_t(t) * (2 * t - 1), 2 * t - 2, 1},
                                        size_t(t - 1));
-        const auto o = mx::fast::scaled_dot_product_attention(quv[0], k, v, scale, -1, "array", bd);
+        const auto o = sdpa(quv[0], k, v, scale, bd);
         return l.out(mx::reshape(heads_first(o), {1, t, d_model}));
     }
 
@@ -585,8 +508,8 @@ class Parakeet final : public Transcriber {
         for (size_t layer = 0; layer < d.lstm.size(); ++layer, h += n, c += n) {
             std::memcpy(xh.data(), input, sizeof(float) * n);
             std::memcpy(xh.data() + n, h, sizeof(float) * n);
-            const float xs = quantize_vec(xh.data(), qxh.data(), 2 * n);
-            affine8(d.lstm[layer], qxh.data(), xs, gates.data(), lanes_);
+            const float xs = simd::quantize_vec(xh.data(), qxh.data(), 2 * n);
+            simd::gemv8(d.lstm[layer], qxh.data(), xs, gates.data(), lanes_);
             vDSP_vsmul(gates.data(), 1, &half, gates.data(), 1, 2 * n);
             vDSP_vsmul(gates.data() + 3 * n, 1, &half, gates.data() + 3 * n, 1, n);
             const int count = 4 * n;
@@ -600,8 +523,8 @@ class Parakeet final : public Transcriber {
                 h[j] = (half * gates[size_t(3 * n + j)] + half) * squashed[size_t(j)];
             input = h;
         }
-        const float xs = quantize_vec(input, qxh.data(), n);
-        affine8(d.pred, qxh.data(), xs, pred, 1);
+        const float xs = simd::quantize_vec(input, qxh.data(), n);
+        simd::gemv8(d.pred, qxh.data(), xs, pred, 1);
     }
 
     struct Token {
@@ -626,8 +549,8 @@ class Parakeet final : public Transcriber {
             constexpr float zero = 0;
             vDSP_vadd(enc + size_t(step) * joint_dim, 1, pred.data(), 1, hidden.data(), 1, joint_dim);
             vDSP_vthres(hidden.data(), 1, &zero, hidden.data(), 1, joint_dim);
-            const float hs = quantize_vec(hidden.data(), qhidden.data(), joint_dim);
-            affine8(d.out, qhidden.data(), hs, logits.data(), lanes_);
+            const float hs = simd::quantize_vec(hidden.data(), qhidden.data(), joint_dim);
+            simd::gemv8(d.out, qhidden.data(), hs, logits.data(), lanes_);
             float best = 0;
             vDSP_Length id_at = 0;
             vDSP_maxvi(logits.data(), 1, &best, &id_at, vocab + 1);
@@ -775,7 +698,7 @@ class Parakeet final : public Transcriber {
   public:
     // Pre-compiles Metal shaders on a short and medium zero clip so the very first dictation runs warm (~20 ms).
     Parakeet(const std::string &dir, Precision precision)
-        : m_(load(dir, precision)), lanes_(pick_decoder_lanes()), silu_fn_(make_silu()), glu_fn_(make_glu()),
+        : m_(load(dir, precision)), lanes_(simd::perf_lanes()), silu_fn_(make_silu()), glu_fn_(make_glu()),
           dw_act_fn_(make_dw_act()), q_uv_fn_(make_q_uv()), sub_relu_fn_(make_sub_relu()),
           mel_norm_fn_(make_mel_norm()) {
         for (const int warmup_samples : {16000, 16 * 16000}) {

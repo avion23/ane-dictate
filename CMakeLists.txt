@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ane_dictate VERSION 0.6.0 LANGUAGES CXX OBJCXX)
+project(ane_dictate VERSION 0.6.1 LANGUAGES CXX OBJCXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "ane-dictate requires macOS on Apple silicon (arm64)")
 endif()
@@ -24,9 +24,10 @@ FetchContent_Declare(ane_native
   GIT_TAG bbca4b4d22712a670e1c54baa832d9350f84440e
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(ane_native)
-# Homebrew configures with CMAKE_BUILD_TYPE=None, which carries no optimization flags; the decoder is several times
+# Homebrew configures with CMAKE_BUILD_TYPE=None, which carries no optimization flags; the decoders are several times
 # slower unoptimized.
 set(release_flags $<$<OR:$<CONFIG:None>,$<CONFIG:>>:-O3 -DNDEBUG>)
+set(strict_flags -Wall -Wextra -Wpedantic ${release_flags})
 target_compile_options(ane_native PRIVATE ${release_flags})
 
 option(ANE_DICTATE_MLX "Enable MLX Parakeet backend" ON)
@@ -40,47 +41,109 @@ if(ANE_DICTATE_MLX)
   endif()
 endif()
 
-add_executable(ane-dictate src/main.cpp src/config.cpp src/server.cpp src/audio.cpp src/stream.cpp src/macos.cpp
-  src/hud.mm src/transcriber.cpp src/backend_whistle.cpp src/frontend.cpp src/encoder.cpp src/decoder.cpp)
-set_source_files_properties(src/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_compile_definitions(ane-dictate PRIVATE ACCELERATE_NEW_LAPACK ANE_DICTATE_VERSION="${PROJECT_VERSION}")
+# 1. Pure domain core: ZERO macOS framework, GPU, ANE, or audio-hardware dependencies.
+add_library(dictate_core STATIC
+  src/core/audio_io.cpp
+  src/core/config.cpp
+  src/core/stream.cpp)
+target_include_directories(dictate_core PUBLIC src)
+target_compile_options(dictate_core PRIVATE ${strict_flags})
+
+# 2. Shared NEON SDOT INT8 linear-algebra primitive (used by both Whistle and Parakeet CPU decoders).
+add_library(dictate_int8 STATIC src/asr/int8_gemv.cpp)
+target_include_directories(dictate_int8 PUBLIC src)
+target_compile_options(dictate_int8 PRIVATE ${strict_flags})
+target_compile_definitions(dictate_int8 PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_int8 PRIVATE "-framework Accelerate")
+
+# 3a. Whistle ANE speech backend (MIL 1.3 / ane-native encoder + CPU INT8 decoder).
+add_library(dictate_whistle STATIC
+  src/asr/whistle/frontend.cpp
+  src/asr/whistle/encoder.cpp
+  src/asr/whistle/decoder.cpp
+  src/asr/whistle/backend.cpp)
+target_include_directories(dictate_whistle PUBLIC src)
+target_compile_options(dictate_whistle PRIVATE ${strict_flags})
+target_compile_definitions(dictate_whistle PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_whistle PUBLIC dictate_core PRIVATE dictate_int8 ane::ane_native "-framework Accelerate")
+
+# 3b. Parakeet TDT 0.6B v3 MLX GPU + CPU INT8 backend (optional C++20 module).
 if(ANE_DICTATE_MLX AND MLX_FOUND)
-  # MLX needs C++20; it stays inside this library, whose header is C++17.
-  add_library(parakeet_mlx STATIC src/parakeet_mlx.cpp)
-  target_compile_features(parakeet_mlx PRIVATE cxx_std_20)
-  target_compile_options(parakeet_mlx PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
-  target_compile_definitions(parakeet_mlx PRIVATE ACCELERATE_NEW_LAPACK)
-  target_link_libraries(parakeet_mlx PRIVATE mlx "-framework Accelerate")
-  target_link_libraries(ane-dictate PRIVATE parakeet_mlx)
-  target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_MLX=1)
+  add_library(dictate_parakeet STATIC src/asr/parakeet/parakeet_mlx.cpp)
+  target_include_directories(dictate_parakeet PUBLIC src)
+  target_compile_features(dictate_parakeet PRIVATE cxx_std_20)
+  target_compile_options(dictate_parakeet PRIVATE ${strict_flags})
+  target_compile_definitions(dictate_parakeet PRIVATE ACCELERATE_NEW_LAPACK)
+  target_link_libraries(dictate_parakeet PUBLIC dictate_core PRIVATE dictate_int8 mlx "-framework Accelerate")
+endif()
+
+# 3. ASR facade: 30 s quiet-point chunking and backend factory.
+add_library(dictate_asr STATIC src/asr/transcriber.cpp)
+target_include_directories(dictate_asr PUBLIC src)
+target_compile_options(dictate_asr PRIVATE ${strict_flags})
+target_compile_definitions(dictate_asr PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle "-framework Accelerate")
+if(TARGET dictate_parakeet)
+  target_link_libraries(dictate_asr PRIVATE dictate_parakeet)
+  target_compile_definitions(dictate_asr PUBLIC ANE_DICTATE_MLX=1)
+endif()
+
+# 4. macOS platform adapters: CoreAudio recorder, CGEventTap hotkeys/typing, AppKit floating HUD. Zero ML deps.
+add_library(dictate_platform STATIC
+  src/platform/recorder.cpp
+  src/platform/macos.cpp
+  src/platform/hud.mm)
+set_source_files_properties(src/platform/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_include_directories(dictate_platform PUBLIC src)
+target_compile_options(dictate_platform PRIVATE ${strict_flags})
+target_link_libraries(dictate_platform PUBLIC dictate_core
+  PRIVATE "-framework AudioToolbox" "-framework AppKit" "-framework ApplicationServices"
+          "-framework CoreFoundation" "-framework CoreGraphics" "-framework QuartzCore")
+
+# 5. Daemon: Unix domain socket IPC + kqueue reactor + live dictation FSM.
+add_library(dictate_daemon STATIC
+  src/daemon/ipc.cpp
+  src/daemon/server.cpp)
+target_include_directories(dictate_daemon PUBLIC src)
+target_compile_options(dictate_daemon PRIVATE ${strict_flags})
+target_link_libraries(dictate_daemon PUBLIC dictate_core dictate_asr dictate_platform)
+
+# 6. CLI composition root & model provisioning.
+add_executable(ane-dictate
+  src/cli/main.cpp
+  src/cli/download.cpp)
+target_compile_options(ane-dictate PRIVATE ${strict_flags})
+target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_VERSION="${PROJECT_VERSION}")
+target_link_libraries(ane-dictate PRIVATE dictate_daemon)
+if(TARGET dictate_parakeet)
   # libmlx.dylib loads mlx.metallib from its own directory; the installed binary finds both there.
   set_target_properties(ane-dictate PROPERTIES INSTALL_RPATH "${MLX_LIBRARY_DIRS}")
 endif()
-target_compile_options(ane-dictate PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
 # The embedded Info.plist names the microphone use for the macOS privacy prompt of the background service.
 target_link_options(ane-dictate PRIVATE
-  "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/src/Info.plist")
-set_property(TARGET ane-dictate APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/Info.plist")
-target_link_libraries(ane-dictate PRIVATE ane::ane_native
-  "-framework Accelerate" "-framework AppKit" "-framework AudioToolbox" "-framework CoreFoundation"
-  "-framework ApplicationServices" "-framework CoreGraphics" "-framework QuartzCore")
+  "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/src/platform/Info.plist")
+set_property(TARGET ane-dictate APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/Info.plist")
 
 enable_testing()
-add_executable(stream-test tests/stream_test.cpp src/stream.cpp)
-target_include_directories(stream-test PRIVATE src)
-target_compile_options(stream-test PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
+add_executable(stream-test tests/stream_test.cpp)
+target_compile_options(stream-test PRIVATE ${strict_flags})
+target_link_libraries(stream-test PRIVATE dictate_core)
 add_test(NAME stream COMMAND stream-test)
 
-add_executable(audio-test tests/audio_test.cpp src/audio.cpp)
-target_include_directories(audio-test PRIVATE src)
-target_compile_options(audio-test PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
-target_link_libraries(audio-test PRIVATE "-framework AudioToolbox")
+add_executable(audio-test tests/audio_test.cpp)
+target_compile_options(audio-test PRIVATE ${strict_flags})
+target_link_libraries(audio-test PRIVATE dictate_core)
 add_test(NAME audio COMMAND audio-test)
 
-add_executable(config-test tests/config_test.cpp src/config.cpp)
-target_include_directories(config-test PRIVATE src)
-target_compile_options(config-test PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
+add_executable(config-test tests/config_test.cpp)
+target_compile_options(config-test PRIVATE ${strict_flags})
+target_link_libraries(config-test PRIVATE dictate_core)
 add_test(NAME config COMMAND config-test)
+
+add_executable(int8-gemv-test tests/int8_gemv_test.cpp)
+target_compile_options(int8-gemv-test PRIVATE ${strict_flags})
+target_link_libraries(int8-gemv-test PRIVATE dictate_int8)
+add_test(NAME int8_gemv COMMAND int8-gemv-test)
 
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES scripts/export.py scripts/ir.py scripts/reference.py scripts/keymap.py

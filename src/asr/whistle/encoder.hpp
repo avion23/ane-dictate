@@ -1,5 +1,5 @@
 #pragma once
-#include "frontend.hpp"
+#include "asr/whistle/frontend.hpp"
 
 #include <ane/ane.hpp>
 #include <string>

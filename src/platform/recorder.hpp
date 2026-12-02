@@ -1,26 +1,14 @@
 #pragma once
+#include "core/types.hpp"
+
 #include <AudioToolbox/AudioToolbox.h>
 #include <atomic>
 #include <cstddef>
 #include <memory>
 #include <mutex>
-#include <string>
 #include <vector>
 
 namespace dictate {
-inline constexpr size_t sample_rate = 16000, max_record_samples = 5 * 60 * sample_rate;
-
-// Mono 16 kHz PCM16 or float32 samples of a RIFF/WAVE file, in [-1, 1) for PCM16.
-std::vector<float> read_wav(const std::string &path);
-
-// True for a recording that cannot hold speech: shorter than 0.15 s (an accidental key tap) or with every 100 ms
-// frame below -40 dBFS (quiet room tone or soft breathing that per-utterance mel norm would amplify into filler words).
-bool is_silent(const std::vector<float> &samples);
-
-// True when `samples` ends with at least `tail_samples` of quiet relative to the window's active speech level,
-// signalling a pause where the held-back last word of live dictation is safe to commit.
-bool trailing_silence(const std::vector<float> &samples, size_t tail_samples);
-
 // Records the default input device as 16 kHz mono PCM16 into float samples in [-1, 1). Audio beyond
 // max_record_samples is dropped. Not movable: the AudioQueue callback holds `this`.
 class Recorder {
@@ -32,8 +20,8 @@ class Recorder {
     mutable std::mutex mutex_;
     std::vector<float> samples_; // guarded by mutex_
 
-    static void on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *,
-                         UInt32, const AudioStreamPacketDescription *);
+    static void on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,
+                         const AudioStreamPacketDescription *);
     void close();
 
   public:

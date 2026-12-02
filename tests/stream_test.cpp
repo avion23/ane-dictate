@@ -1,5 +1,5 @@
 // Checks the LocalAgreement-2 committer and the window cut; exits non-zero on the first failure.
-#include "stream.hpp"
+#include "core/stream.hpp"
 
 #include <cstdint>
 #include <cstdio>

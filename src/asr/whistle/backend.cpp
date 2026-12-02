@@ -1,8 +1,8 @@
-#include "backend_whistle.hpp"
+#include "asr/whistle/backend.hpp"
 
-#include "decoder.hpp"
-#include "encoder.hpp"
-#include "frontend.hpp"
+#include "asr/whistle/decoder.hpp"
+#include "asr/whistle/encoder.hpp"
+#include "asr/whistle/frontend.hpp"
 
 #include <chrono>
 #include <stdexcept>

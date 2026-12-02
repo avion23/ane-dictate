@@ -1,4 +1,6 @@
 #pragma once
+#include "asr/int8_gemv.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -23,12 +25,7 @@ class Decoder {
         size_t layers, lanes, dim, heads, kv_heads, qk, vd, hada_a, hada_b, max_tokens, frames;
         size_t group, q_dim, k_dim, v_dim, qkv, self_cols, cross_cols, cross_kv, mhc;
     };
-    // Per-row symmetric INT8 matrix [rows][cols] with row dequantization scales (cols % 16 == 0).
-    struct Matrix8 {
-        std::vector<int8_t> w;
-        std::vector<float> scale;
-        size_t rows = 0, cols = 0;
-    };
+    using Matrix8 = dictate::simd::Matrix8;
     // Quantized projection matrices are [out][in]; float32 vectors, small matrices and Kronecker factors as in export.py.
     struct Layer {
         Matrix8 mhc_w, self_w, self_out, cross_w, cross_out;

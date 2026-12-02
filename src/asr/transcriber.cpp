@@ -1,9 +1,8 @@
-#include "transcriber.hpp"
+#include "asr/transcriber.hpp"
 
-#include "audio.hpp"
-#include "backend_whistle.hpp"
+#include "asr/whistle/backend.hpp"
 #if ANE_DICTATE_MLX
-#include "parakeet_mlx.hpp"
+#include "asr/parakeet/parakeet_mlx.hpp"
 #endif
 
 #include <Accelerate/Accelerate.h>
