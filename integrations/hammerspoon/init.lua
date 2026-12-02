@@ -1,8 +1,7 @@
 -- ane-dictate: press F18 (the remapped MacBook dictation key) or Ctrl+Cmd+D to start dictating, press again to
--- transcribe on the Neural Engine and paste; Escape while listening cancels. Needs `ane-dictate serve` running.
+-- transcribe on the Neural Engine and type at the cursor; Escape while listening cancels. Needs `ane-dictate serve` running.
 
 local BIN = "/opt/homebrew/bin/ane-dictate"
-local PASTE_RESTORE_DELAY = 0.5 -- seconds before the previous clipboard comes back
 
 local state = "idle" -- idle | starting | listening | transcribing | aborting
 local cancel
@@ -27,17 +26,9 @@ local function fail(message)
   alert("Dictation: " .. (message:gsub("%s+$", "")), 3)
 end
 
-local function paste(text)
-  local saved = hs.pasteboard.readAllData()
-  hs.pasteboard.setContents(text)
-  hs.eventtap.keyStroke({ "cmd" }, "v", 0)
-  hs.timer.doAfter(PASTE_RESTORE_DELAY, function()
-    if saved and next(saved) then
-      hs.pasteboard.writeAllData(saved)
-    else
-      hs.pasteboard.clearContents()
-    end
-  end)
+local function insert(text)
+  -- Type via CGEventKeyboardSetUnicodeString instead of the pasteboard so clipboard managers (e.g. CopyClip) stay clean.
+  hs.eventtap.keyStrokes(text)
 end
 
 local function toggleDictation()
@@ -59,7 +50,7 @@ local function toggleDictation()
       state = "idle"
       local text = output:gsub("%s+$", "")
       if text == "" then return alert("No speech") end
-      paste(text)
+      insert(text)
       alert("Done", 0.6)
     end)
   end

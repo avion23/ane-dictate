@@ -9,8 +9,8 @@ class AneDictate < Formula
   depends_on :macos
 
   resource "ane-native" do
-    url "https://github.com/paoloanzn/ane-native/archive/b0701f3969f54f2dbbb22ee708a0b185e3a64378.tar.gz"
-    sha256 "5f3575dd688e1f17afa7c6da789c7688097cc36438766deea530cba69fb833db"
+    url "https://github.com/avion23/ane-native/archive/bbca4b4d22712a670e1c54baa832d9350f84440e.tar.gz"
+    sha256 "3bd754b0279445cc17ef25846d9b1b12d250238077df5c4976dc1acbb84e454d"
   end
 
   def install

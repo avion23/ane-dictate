@@ -17,8 +17,8 @@ if(ANE_NATIVE_SOURCE_DIR)
   set(FETCHCONTENT_SOURCE_DIR_ANE_NATIVE "${ANE_NATIVE_SOURCE_DIR}")
 endif()
 FetchContent_Declare(ane_native
-  GIT_REPOSITORY https://github.com/paoloanzn/ane-native.git
-  GIT_TAG b0701f3969f54f2dbbb22ee708a0b185e3a64378
+  GIT_REPOSITORY https://github.com/avion23/ane-native.git
+  GIT_TAG bbca4b4d22712a670e1c54baa832d9350f84440e
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(ane_native)
 
