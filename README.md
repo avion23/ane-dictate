@@ -125,7 +125,16 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-`CMakeLists.txt` fetches [avion23/ane-native](https://github.com/avion23/ane-native) at commit `bbca4b4` (our fork of [paoloanzn/ane-native](https://github.com/paoloanzn/ane-native) adding `O_EXLOCK` stale staging-directory recovery, submitted upstream as [PR #1](https://github.com/paoloanzn/ane-native/pull/1)). Pass `-DANE_NATIVE_SOURCE_DIR=/path/to/ane-native` to build offline.
+`CMakeLists.txt` currently fetches [avion23/ane-native](https://github.com/avion23/ane-native) at commit `bbca4b4` (our fork of [paoloanzn/ane-native](https://github.com/paoloanzn/ane-native) adding `O_EXLOCK` stale staging-directory recovery, open upstream as [PR #1](https://github.com/paoloanzn/ane-native/pull/1); our 1×1 transfer fast path is already merged upstream in [PR #3](https://github.com/paoloanzn/ane-native/pull/3)). Once PR #1 lands upstream, `ane-dictate` will point directly at `paoloanzn/ane-native` releases. Pass `-DANE_NATIVE_SOURCE_DIR=/path/to/ane-native` to build offline.
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a PR, please run both test targets cleanly with `-Wall -Wextra -Wpedantic`:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
 
 ## Trade-offs & Notes
 
