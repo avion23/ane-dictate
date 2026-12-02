@@ -1,6 +1,8 @@
 class AneDictate < Formula
   desc "Local push-to-talk dictation on the Apple Neural Engine (Whistle speech model)"
   homepage "https://github.com/avion23/ane-dictate"
+  url "https://github.com/avion23/ane-dictate/archive/refs/tags/v0.1.0.tar.gz"
+  sha256 "868ca346e0738781d38e1f6cd3e25da84f7808666ddeaa43cf8ac772eb1c3b26"
   license "Apache-2.0"
   head "https://github.com/avion23/ane-dictate.git", branch: "main"
 

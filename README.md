@@ -12,7 +12,7 @@ Languages: English, German, French, Spanish, Italian, Dutch, Polish (auto-detect
 
 ```sh
 brew tap avion23/ane-dictate https://github.com/avion23/ane-dictate
-brew install --HEAD avion23/ane-dictate/ane-dictate   # or: cmake -B build && cmake --build build && cmake --install build
+brew install avion23/ane-dictate/ane-dictate   # or: cmake -B build && cmake --build build && cmake --install build
 uv run --script "$(brew --prefix)/share/ane-dictate/scripts/export.py" --download \
   --out "$HOME/Library/Application Support/ane-dictate/model"
 brew services start ane-dictate
@@ -54,8 +54,8 @@ echo 'dofile(hs.configdir .. "/ane-dictate.lua")' >> ~/.hammerspoon/init.lua
 python3 "$(brew --prefix)/share/ane-dictate/hammerspoon/keymap.py" apply   # dictation key -> F18, until reboot
 ```
 
-F18 (the MacBook dictation key) or Ctrl+Cmd+D starts listening; pressing again transcribes and pastes at the cursor,
-then restores the clipboard. Escape cancels.
+F18 (the MacBook dictation key) or Ctrl+Cmd+D starts listening; pressing again transcribes and types at the cursor
+without touching the clipboard. Escape cancels.
 
 ## License
 
