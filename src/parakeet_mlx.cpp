@@ -416,8 +416,54 @@ Model load(const std::string &dir, Precision precision) {
 
 class Parakeet final : public Transcriber {
     Model m_;
+    using Compiled = std::function<std::vector<mx::array>(const std::vector<mx::array> &)>;
+    Compiled silu_fn_, glu_fn_, dw_act_fn_, q_uv_fn_, sub_relu_fn_, mel_norm_fn_;
 
-    static mx::array silu(const mx::array &x) { return x * mx::sigmoid(x); }
+    static Compiled make_silu() {
+        return mx::compile(
+            [](const std::vector<mx::array> &in) -> std::vector<mx::array> { return {in[0] * mx::sigmoid(in[0])}; },
+            true);
+    }
+    static Compiled make_glu() {
+        return mx::compile(
+            [](const std::vector<mx::array> &in) -> std::vector<mx::array> { return {in[0] * mx::sigmoid(in[1])}; },
+            true);
+    }
+    static Compiled make_dw_act() {
+        return mx::compile(
+            [](const std::vector<mx::array> &in) -> std::vector<mx::array> {
+                const auto v = in[0] + in[1];
+                return {v * mx::sigmoid(v)};
+            },
+            true);
+    }
+    static Compiled make_q_uv() {
+        return mx::compile(
+            [](const std::vector<mx::array> &in) -> std::vector<mx::array> {
+                return {mx::transpose(in[0] + in[1], {0, 2, 1, 3}), mx::transpose(in[0] + in[2], {0, 2, 1, 3})};
+            },
+            true);
+    }
+    static Compiled make_sub_relu() {
+        return mx::compile(
+            [](const std::vector<mx::array> &in) -> std::vector<mx::array> {
+                const auto v = in[0] + in[1];
+                return {mx::maximum(v, mx::array(0.f, v.dtype()))};
+            },
+            true);
+    }
+    static Compiled make_mel_norm() {
+        return mx::compile(
+            [](const std::vector<mx::array> &in) -> std::vector<mx::array> {
+                const auto mag = mx::square(mx::abs(mx::real(in[0])) + mx::abs(mx::imag(in[0])));
+                const auto mel = mx::log(mx::matmul(in[1], mx::transpose(mag)) + mx::array(log_guard));
+                const auto mean = mx::mean(mel, 1, true), deviation = mx::std(mel, 1, true);
+                return {mx::expand_dims(mx::transpose((mel - mean) / (deviation + mx::array(norm_eps))), 0)};
+            },
+            true);
+    }
+
+    mx::array silu(const mx::array &x) const { return silu_fn_({x})[0]; }
 
     // Normalized log-mel [1][frames][mels] in float32, as parakeet_mlx.audio.get_logmel.
     mx::array features(const float *samples, int n) const {
@@ -438,10 +484,7 @@ class Parakeet final : public Transcriber {
         const mx::array signal(padded.data(), {int(padded.size())}, mx::float32);
         const auto spectrum =
             mx::fft::rfft(mx::as_strided(signal, {frames, n_fft}, {hop, 1}, 0) * m_.window, n_fft, -1);
-        const auto magnitude = mx::power(mx::abs(mx::real(spectrum)) + mx::abs(mx::imag(spectrum)), mx::array(2.f));
-        const auto mel = mx::log(mx::matmul(m_.filterbank, mx::transpose(magnitude)) + mx::array(log_guard));
-        const auto mean = mx::mean(mel, 1, true), deviation = mx::std(mel, 1, true);
-        return mx::expand_dims(mx::transpose((mel - mean) / (deviation + mx::array(norm_eps))), 0);
+        return mel_norm_fn_({spectrum, m_.filterbank})[0];
     }
 
     // Slices the precomputed pre-scaled sinusoidal table for length t (falls back dynamically only beyond max_pos_t).
@@ -461,23 +504,20 @@ class Parakeet final : public Transcriber {
         const auto q = split(qkv[0], t);
         const auto k = heads_first(split(qkv[1], t)), v = heads_first(split(qkv[2], t));
         const auto p = heads_first(split(l.pos(pos), 2 * t - 1));
-        const auto q_u = heads_first(q + l.pos_bias_u), q_v = heads_first(q + l.pos_bias_v);
+        const auto quv = q_uv_fn_({q, l.pos_bias_u, l.pos_bias_v});
         // rel_shift: score (i, j) takes column j + T-1 - i of q_v p^T, where p is already scaled by 1/sqrt(head_dim).
-        const auto bd_full = mx::contiguous(mx::matmul(q_v, mx::swapaxes(p, -2, -1)));
+        const auto bd_full = mx::contiguous(mx::matmul(quv[1], mx::swapaxes(p, -2, -1)));
         const auto bd = mx::as_strided(bd_full, {1, heads, t, t},
                                        {int64_t(heads) * t * (2 * t - 1), int64_t(t) * (2 * t - 1), 2 * t - 2, 1},
                                        size_t(t - 1));
-        const auto o = mx::fast::scaled_dot_product_attention(q_u, k, v, scale, -1, "array", bd);
+        const auto o = mx::fast::scaled_dot_product_attention(quv[0], k, v, scale, -1, "array", bd);
         return l.out(mx::reshape(heads_first(o), {1, t, d_model}));
     }
 
     mx::array convolution(const Layer &l, const mx::array &x) const {
-        const int t = x.shape(1);
-        const auto y = l.pw1(x);
-        auto z =
-            mx::slice(y, {0, 0, 0}, {1, t, d_model}) * mx::sigmoid(mx::slice(y, {0, 0, d_model}, {1, t, 2 * d_model}));
-        z = mx::conv1d(z, l.dw_weight, 1, (kernel - 1) / 2, 1, d_model) + l.dw_bias;
-        return l.pw2(silu(z));
+        const auto parts = mx::split(l.pw1(x), 2, -1);
+        const auto z = mx::conv1d(glu_fn_({parts[0], parts[1]})[0], l.dw_weight, 1, (kernel - 1) / 2, 1, d_model);
+        return l.pw2(dw_act_fn_({z, l.dw_bias})[0]);
     }
 
     mx::array block(const Layer &l, mx::array x, const mx::array &pos) const {
@@ -490,13 +530,12 @@ class Parakeet final : public Transcriber {
 
     // FastConformer: 8x depthwise-striding subsampling, then the conformer blocks; [1][T/8][d_model].
     mx::array encode(const mx::array &mel) const {
-        const auto relu = [](const mx::array &a) { return mx::maximum(a, mx::array(0.f, a.dtype())); };
         auto x = mx::expand_dims(mel, -1); // NHWC: time, frequency, one channel
-        x = relu(mx::conv2d(x, m_.sub_weight[0], {2, 2}, {1, 1}) + m_.sub_bias[0]);
+        x = sub_relu_fn_({mx::conv2d(x, m_.sub_weight[0], {2, 2}, {1, 1}), m_.sub_bias[0]})[0];
         x = mx::conv2d(x, m_.sub_weight[1], {2, 2}, {1, 1}, {1, 1}, sub_channels) + m_.sub_bias[1];
-        x = relu(mx::conv2d(x, m_.sub_weight[2]) + m_.sub_bias[2]);
+        x = sub_relu_fn_({mx::conv2d(x, m_.sub_weight[2]), m_.sub_bias[2]})[0];
         x = mx::conv2d(x, m_.sub_weight[3], {2, 2}, {1, 1}, {1, 1}, sub_channels) + m_.sub_bias[3];
-        x = relu(mx::conv2d(x, m_.sub_weight[4]) + m_.sub_bias[4]);
+        x = sub_relu_fn_({mx::conv2d(x, m_.sub_weight[4]), m_.sub_bias[4]})[0];
         const int t = x.shape(1);
         // Channel-major features per frame, as the reference's (0, 3, 1, 2) transpose and reshape.
         x = m_.sub_out(
@@ -617,9 +656,8 @@ class Parakeet final : public Transcriber {
             return {};
         const auto t0 = Clock::now();
         const auto mel = features(samples, int(n));
-        mx::eval(mel);
         const auto t1 = Clock::now();
-        // joint.enc rides in the encoder's graph, so the decoder never waits for the GPU.
+        // mel and joint.enc ride in the encoder's graph, so the GPU runs one continuous stream with a single sync.
         const auto enc = mx::astype(m_.joint_enc(mx::reshape(encode(mel), {-1, d_model})), mx::float32);
         mx::eval(enc);
         const auto t2 = Clock::now();
@@ -632,7 +670,11 @@ class Parakeet final : public Transcriber {
 
   public:
     // The cache limit keeps the long-running daemon from holding on to the buffers of every clip length it saw.
-    Parakeet(const std::string &dir, Precision precision) : m_(load(dir, precision)) { mx::clear_cache(); }
+    Parakeet(const std::string &dir, Precision precision)
+        : m_(load(dir, precision)), silu_fn_(make_silu()), glu_fn_(make_glu()), dw_act_fn_(make_dw_act()),
+          q_uv_fn_(make_q_uv()), sub_relu_fn_(make_sub_relu()), mel_norm_fn_(make_mel_norm()) {
+        mx::clear_cache();
+    }
 
     const char *encoder_device() const override { return "GPU"; }
 };
