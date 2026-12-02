@@ -4,10 +4,14 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace dictate {
 inline constexpr size_t sample_rate = 16000, max_record_samples = 5 * 60 * sample_rate;
+
+// Mono 16 kHz PCM16 or float32 samples of a RIFF/WAVE file, in [-1, 1) for PCM16.
+std::vector<float> read_wav(const std::string &path);
 
 // True for a recording that cannot hold speech: shorter than 0.15 s (an accidental key tap) or with an RMS below
 // -60 dBFS (a muted or denied microphone). The model turns such input into a hallucinated phrase.

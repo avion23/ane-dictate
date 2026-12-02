@@ -3,77 +3,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <fstream>
-#include <iterator>
 #include <stdexcept>
 
 namespace whistle {
 namespace {
 constexpr double pi = 3.14159265358979323846;
-template <class T> T field(const std::vector<char> &b, size_t at) {
-    if (at + sizeof(T) > b.size())
-        throw std::runtime_error("truncated WAV");
-    T v;
-    std::memcpy(&v, b.data() + at, sizeof v);
-    return v;
-}
 double to_mel(double f) {
     return f < 1000 ? f * 3 / 200 : 15 + std::log(std::max(f, 1e-9) / 1000) * 27 / std::log(6.4);
 }
 double to_hz(double m) { return m < 15 ? m * 200 / 3 : 1000 * std::exp((m - 15) * std::log(6.4) / 27); }
 double linspace(double a, double b, size_t n, size_t i) { return i + 1 == n ? b : a + double(i) * ((b - a) / double(n - 1)); }
 } // namespace
-
-std::vector<float> read_wav(const std::string &path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        throw std::runtime_error(path + ": cannot open");
-    const std::vector<char> b{std::istreambuf_iterator<char>(file), {}};
-    if (b.size() < 12 || std::memcmp(b.data(), "RIFF", 4) || std::memcmp(b.data() + 8, "WAVE", 4))
-        throw std::runtime_error(path + ": not a RIFF/WAVE file");
-    uint16_t format = 0, channels = 0, bits = 0;
-    uint32_t sample_rate = 0;
-    for (size_t at = 12; at + 8 <= b.size();) {
-        const auto size = field<uint32_t>(b, at + 4);
-        const size_t body = at + 8;
-        if (size > b.size() - body)
-            throw std::runtime_error(path + ": truncated chunk");
-        if (!std::memcmp(b.data() + at, "fmt ", 4)) {
-            if (size < 16)
-                throw std::runtime_error(path + ": malformed fmt chunk");
-            format = field<uint16_t>(b, body);
-            channels = field<uint16_t>(b, body + 2);
-            sample_rate = field<uint32_t>(b, body + 4);
-            bits = field<uint16_t>(b, body + 14);
-            if (format == 0xfffe && size < 26)
-                throw std::runtime_error(path + ": malformed fmt chunk");
-            if (format == 0xfffe)
-                format = field<uint16_t>(b, body + 24);
-        } else if (!std::memcmp(b.data() + at, "data", 4)) {
-            if (!channels)
-                throw std::runtime_error(path + ": data chunk before fmt chunk");
-            if (channels != 1 || sample_rate != rate)
-                throw std::runtime_error(path + ": expected mono 16 kHz audio");
-            std::vector<float> samples;
-            if (format == 1 && bits == 16) {
-                samples.resize(size / 2);
-                for (size_t i = 0; i < samples.size(); ++i)
-                    samples[i] = float(field<int16_t>(b, body + 2 * i)) / 32768.f;
-            } else if (format == 3 && bits == 32) {
-                samples.resize(size / 4);
-                std::memcpy(samples.data(), b.data() + body, samples.size() * 4);
-                if (!std::all_of(samples.begin(), samples.end(), [](float x) { return std::isfinite(x); }))
-                    throw std::runtime_error(path + ": non-finite samples");
-            } else {
-                throw std::runtime_error(path + ": expected PCM16 or float32 samples");
-            }
-            return samples;
-        }
-        at = body + size + (size & 1);
-    }
-    throw std::runtime_error(path + ": no data chunk");
-}
 
 Frontend::Frontend()
     : setup_(vDSP_create_fftsetup(9, kFFTRadix2), vDSP_destroy_fftsetup), window_(window),

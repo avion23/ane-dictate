@@ -12,7 +12,6 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
-#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <sys/event.h>
@@ -26,15 +25,12 @@
 namespace dictate {
 namespace {
 constexpr size_t max_request = 4096, max_reply = 1 << 20;
-// A clip over 30 s is cut at the quietest `quiet` samples within the last `search` samples of each 30 s window,
-// leaving at least `min_tail` for the next piece.
-constexpr size_t search = 8 * whistle::rate, quiet = whistle::rate / 10, min_tail = 2 * whistle::rate;
 constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};
 constexpr int signals[] = {SIGINT, SIGTERM};
 // Live dictation re-transcribes its window this often once it holds at least `live_min` of audio.
 constexpr auto live_tick = std::chrono::milliseconds(375);
-constexpr size_t live_min = whistle::rate;
-static_assert(stream_rate == whistle::rate && window_limit < whistle::max_samples);
+constexpr size_t live_min = sample_rate;
+static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
 using Clock = std::chrono::steady_clock;
 
@@ -170,22 +166,6 @@ class Listener {
     int fd() const { return fd_.get(); }
 };
 
-// The length of the first piece of a clip of n > whistle::max_samples samples.
-size_t split_point(const float *samples, size_t n) {
-    const size_t hi = std::min(whistle::max_samples, n - min_tail);
-    size_t best = hi;
-    float least = std::numeric_limits<float>::infinity();
-    for (size_t at = hi - search; at + quiet <= hi; at += quiet / 2) {
-        float energy = 0;
-        vDSP_svesq(samples + at, 1, &energy, quiet);
-        if (energy < least) {
-            least = energy;
-            best = at + quiet / 2;
-        }
-    }
-    return best;
-}
-
 std::string_view trim(std::string_view s) {
     const auto first = s.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos)
@@ -201,7 +181,7 @@ std::pair<std::string_view, std::string_view> head(std::string_view s) {
     return {s.substr(0, space), trim(s.substr(space + 1))};
 }
 
-whistle::Language language_or(std::string_view code, whistle::Language fallback) {
+Language language_or(std::string_view code, Language fallback) {
     if (code.empty())
         return fallback;
     const auto language = parse_language(code);
@@ -216,18 +196,17 @@ enum class Owner : uint8_t { none, socket, live };
 struct Engine {
     Transcriber &transcriber;
     Recorder &recorder;
-    const whistle::Language language;
+    const Language language;
     std::mutex mutex; // guards all of the above and `owner`
     Owner owner = Owner::none;
 
-    std::string transcribe(const std::vector<float> &samples, whistle::Language lang, const char *source) {
+    std::string transcribe(const std::vector<float> &samples, Language lang, const char *source) {
         const auto t = Clock::now();
         auto text = transcriber(samples, lang);
         const auto &timing = transcriber.timing();
-        std::fprintf(stderr,
-                     "ane-dictate: %s %.2f s in %zu chunk(s): %.1f ms (frontend %.1f, ANE %.1f, decoder %.1f)\n",
-                     source, double(samples.size()) / whistle::rate, timing.chunks, ms_since(t), timing.frontend_ms,
-                     timing.encoder_ms, timing.decoder_ms);
+        std::fprintf(stderr, "ane-dictate: %s %.2f s in %zu chunk(s): %.1f ms (frontend %.1f, %s %.1f, decoder %.1f)\n",
+                     source, double(samples.size()) / sample_rate, timing.chunks, ms_since(t), timing.frontend_ms,
+                     transcriber.encoder_device(), timing.encoder_ms, timing.decoder_ms);
         return text;
     }
 };
@@ -444,7 +423,8 @@ struct Daemon {
             const auto samples = engine.recorder.stop();
             engine.owner = Owner::none;
             if (is_silent(samples)) {
-                std::fprintf(stderr, "ane-dictate: dictation %.2f s: no speech\n", double(samples.size()) / whistle::rate);
+                std::fprintf(stderr, "ane-dictate: dictation %.2f s: no speech\n",
+                             double(samples.size()) / sample_rate);
                 return "OK";
             }
             return "OK " + engine.transcribe(samples, lang, "dictation");
@@ -468,7 +448,7 @@ struct Daemon {
             }
             if (path.empty() || path[0] != '/')
                 throw std::runtime_error("TRANSCRIBE needs an absolute WAV path");
-            return "OK " + engine.transcribe(whistle::read_wav(std::string(path)), lang, "file");
+            return "OK " + engine.transcribe(read_wav(std::string(path)), lang, "file");
         }
         throw std::runtime_error("unknown command '" + std::string(command) + "'");
     }
@@ -505,14 +485,13 @@ struct Daemon {
 };
 } // namespace
 
-std::optional<whistle::Language> parse_language(std::string_view code) {
+std::optional<Language> parse_language(std::string_view code) {
     if (code == "auto")
-        return whistle::Language::detect;
-    const auto &codes = whistle::language_codes;
-    const auto at = std::find(codes.begin(), codes.end(), code);
-    if (at == codes.end())
+        return Language::detect;
+    const auto at = std::find(language_codes.begin(), language_codes.end(), code);
+    if (at == language_codes.end())
         return std::nullopt;
-    return whistle::Language(at - codes.begin());
+    return Language(at - language_codes.begin());
 }
 
 std::string default_socket() {
@@ -524,42 +503,6 @@ std::string default_socket() {
     if (path.back() != '/')
         path += '/';
     return path + "ane-dictate.sock";
-}
-
-Transcriber::Transcriber(const std::string &model_dir)
-    : encoder_(model_dir), decoder_(model_dir), mel_(whistle::mels * whistle::frames),
-      embeddings_(encoder_.capacity() * whistle::dim) {
-    if (decoder_.dim() != whistle::dim || decoder_.frames() < encoder_.capacity())
-        throw std::runtime_error(model_dir + ": decoder.bin does not match the encoder's width or frame count");
-}
-
-std::string Transcriber::operator()(const std::vector<float> &samples, whistle::Language language) {
-    timing_ = {};
-    const size_t n = samples.size();
-    if (n < whistle::hop)
-        return {};
-    std::string text;
-    for (size_t at = 0, size = 0; at < n; at += size) {
-        size = n - at <= whistle::max_samples ? n - at : split_point(samples.data() + at, n - at);
-        const auto t0 = Clock::now();
-        const size_t valid = frontend_(samples.data() + at, size, mel_.data());
-        const auto t1 = Clock::now();
-        const size_t frames = encoder_(mel_.data(), valid, embeddings_.data());
-        const auto t2 = Clock::now();
-        const auto piece = decoder_.decode(embeddings_.data(), frames, language).text;
-        timing_.frontend_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        timing_.encoder_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        timing_.decoder_ms += ms_since(t2);
-        ++timing_.chunks;
-        const auto trimmed = trim(piece);
-        if (trimmed.empty())
-            continue;
-        if (!text.empty())
-            text += ' ';
-        text += trimmed;
-    }
-    std::replace_if(text.begin(), text.end(), [](char c) { return c == '\n' || c == '\r'; }, ' ');
-    return text;
 }
 
 void serve(const ServeOptions &options) {
@@ -576,7 +519,7 @@ void serve(const ServeOptions &options) {
     }
     const Fd lock = claim(options.socket);
     const auto t = Clock::now();
-    Transcriber transcriber(options.model);
+    const auto transcriber = make_transcriber(options.backend, options.model, options.precision);
     std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), ms_since(t));
     Recorder recorder;
     Listener listener(options.socket);
@@ -587,7 +530,7 @@ void serve(const ServeOptions &options) {
             throw system_error("kevent");
     }
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
-    Engine engine{transcriber, recorder, options.language, {}, Owner::none};
+    Engine engine{*transcriber, recorder, options.language, {}, Owner::none};
     Daemon daemon{engine};
     // Destroyed in reverse: the tap stops calling into Live before Live ends a running session.
     std::optional<Live> live;

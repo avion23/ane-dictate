@@ -28,7 +28,8 @@ Building from source needs CMake ≥ 3.28. It fetches ane-native at the pinned c
 ## Use
 
 ```sh
-ane-dictate serve [--model DIR] [--socket PATH] [--lang auto|en|de|fr|es|it|nl|pl] [--no-hotkey]
+ane-dictate serve [--backend whistle|parakeet] [--precision fp16|q8|q4] [--model DIR] [--socket PATH]
+                  [--lang auto|en|de|fr|es|it|nl|pl] [--no-hotkey]
 ane-dictate start                 # start recording
 ane-dictate stop [--lang LANG]    # stop and print the text
 ane-dictate abort                 # stop and discard
@@ -40,6 +41,16 @@ The model directory defaults to `$ANE_DICTATE_MODEL` or `~/Library/Application S
 socket to `$ANE_DICTATE_SOCKET` or `$TMPDIR/ane-dictate.sock` (mode 0600). Recordings are capped at 5 minutes;
 audio over 30 s is transcribed in pieces cut at pauses. `stop` prints nothing for a recording under 0.15 s or of
 silence. The daemon holds a lock on `<socket>.lock`, so a second one on the same socket exits at once.
+
+### Parakeet backend (GPU)
+
+`--backend parakeet` (or `$ANE_DICTATE_BACKEND`) runs [NVIDIA Parakeet TDT 0.6B
+v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) natively on the GPU through MLX (`brew install mlx`
+before building; `-DANE_DICTATE_MLX=OFF` builds without it). It detects 25 European languages itself and ignores a
+fixed `--lang`. Download `model.safetensors` and `tokenizer.vocab` of `mlx-community/parakeet-tdt-0.6b-v3`
+into `~/Library/Application Support/ane-dictate/parakeet` (the default `--model` for this backend).
+`--precision` (or `$ANE_DICTATE_PRECISION`) picks fp16 weights (default) or 8/4-bit quantized linear layers; q4 keeps
+the subsampling projection at 8 bits. A 7 s utterance takes about 35 ms on an M4 Max.
 
 ### Protocol
 

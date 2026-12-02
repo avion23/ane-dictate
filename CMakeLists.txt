@@ -26,9 +26,31 @@ FetchContent_MakeAvailable(ane_native)
 set(release_flags $<$<OR:$<CONFIG:None>,$<CONFIG:>>:-O3 -DNDEBUG>)
 target_compile_options(ane_native PRIVATE ${release_flags})
 
+option(ANE_DICTATE_MLX "Enable MLX Parakeet backend" ON)
+if(ANE_DICTATE_MLX)
+  if(EXISTS /opt/homebrew/opt/mlx)
+    list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/mlx)
+  endif()
+  find_package(MLX CONFIG QUIET)
+  if(NOT MLX_FOUND)
+    message(WARNING "MLX not found (brew install mlx, or set CMAKE_PREFIX_PATH); building without the Parakeet backend")
+  endif()
+endif()
+
 add_executable(ane-dictate src/main.cpp src/server.cpp src/audio.cpp src/stream.cpp src/macos.cpp
-  src/frontend.cpp src/encoder.cpp src/decoder.cpp)
+  src/transcriber.cpp src/backend_whistle.cpp src/frontend.cpp src/encoder.cpp src/decoder.cpp)
 target_compile_definitions(ane-dictate PRIVATE ACCELERATE_NEW_LAPACK ANE_DICTATE_VERSION="${PROJECT_VERSION}")
+if(ANE_DICTATE_MLX AND MLX_FOUND)
+  # MLX needs C++20; it stays inside this library, whose header is C++17.
+  add_library(parakeet_mlx STATIC src/parakeet_mlx.cpp)
+  target_compile_features(parakeet_mlx PRIVATE cxx_std_20)
+  target_compile_options(parakeet_mlx PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
+  target_link_libraries(parakeet_mlx PRIVATE mlx)
+  target_link_libraries(ane-dictate PRIVATE parakeet_mlx)
+  target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_MLX=1)
+  # libmlx.dylib loads mlx.metallib from its own directory; the installed binary finds both there.
+  set_target_properties(ane-dictate PROPERTIES INSTALL_RPATH "${MLX_LIBRARY_DIRS}")
+endif()
 target_compile_options(ane-dictate PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
 # The embedded Info.plist names the microphone use for the macOS privacy prompt of the background service.
 target_link_options(ane-dictate PRIVATE
