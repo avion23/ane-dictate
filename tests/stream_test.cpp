@@ -37,7 +37,8 @@ int main() {
     expect(same_word("Bad", "bad?") ? "1" : "0", "1", "case and trailing punctuation");
     expect(same_word("\"Active.", "(active)") ? "1" : "0", "1", "leading and trailing punctuation");
     expect(same_word("bad", "bat") ? "1" : "0", "0", "different words");
-    expect(same_word("...", "") ? "1" : "0", "1", "punctuation only");
+    expect(same_word("...", "") ? "1" : "0", "0", "punctuation only does not match empty");
+    expect(same_word("...", "...") ? "1" : "0", "1", "identical punctuation");
 
     {
         Agreement s;
@@ -80,6 +81,14 @@ int main() {
         expect(commit(s, "Thank you now streaming is actively. But it"), " But", "revised tail + insertion stays aligned");
         expect(commit(s, "Thank you now streaming is actively. But it works"), " it", "continues cleanly after revision");
         expect(flush(s, "Thank you now streaming is actively. But it works."), " works.", "final flush without duplication");
+    }
+    {
+        // Hypothesis shrinking by more than `slack` (8) words must still locate without skipping alignment.
+        Agreement s;
+        commit(s, "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12");
+        expect(commit(s, "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13"),
+               "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12", "commit 12 words");
+        expect(flush(s, "w11 w12 tail"), " tail", "shrunk by >slack words still locates tail");
     }
 
     {

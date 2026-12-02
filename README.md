@@ -1,88 +1,139 @@
 # ane-dictate
 
-Local live dictation for Apple silicon Macs. A warm native daemon keeps either
-[NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) (GPU encoder via MLX +
-INT8 NEON CPU decoder, 25 European languages) or [Whistle](https://huggingface.co/Cactus-Compute/whistle) (Apple Neural
-Engine encoder via [ane-native](https://github.com/paoloanzn/ane-native) + FP16 NEON CPU decoder, 7 languages) loaded
-in memory. A 7 s utterance transcribes in ≈20–24 ms on an M4 Max (`parakeet` `q8`). No network, no cloud, no Python at
-runtime, no Hammerspoon.
+Native local live dictation for Apple silicon Macs (C++17 / C++20 / Objective-C++). Press **F18** (or **Ctrl+Cmd+D**) in any app, speak, and watch words appear live at your cursor with a floating non-activating HUD — **no cloud, no Python at runtime, no Electron, no Hammerspoon, and zero clipboard pollution**.
 
-## Install
+On an Apple M4 Max, the default backend (**Parakeet TDT 0.6B v3**, 25 European languages) transcribes a 7.4 s utterance in **21 ms** (**4.6× faster than Python `parakeet-mlx`**) using **120 MB RSS** and **0.4 s** cold start. A second built-in backend (**Whistle 80M**) runs a hand-written MIL 1.3 / MILBlob v2 compiler directly on the **Apple Neural Engine**.
+
+## Quickstart (macOS arm64)
 
 ```sh
 brew tap avion23/ane-dictate https://github.com/avion23/ane-dictate
-brew install avion23/ane-dictate/ane-dictate   # or: cmake -B build && cmake --build build && cmake --install build
+brew install avion23/ane-dictate/ane-dictate
+ane-dictate download                     # fetches & SHA-256-verifies Parakeet TDT 0.6B v3 (2.5 GB)
+brew services start ane-dictate
+ane-dictate doctor                       # checks model, daemon, and Accessibility permission
+```
+
+1. Allow `ane-dictate` once in **System Settings → Privacy & Security → Accessibility** (hotkeys and HUD attach automatically within 2 s — no restart required).
+2. Press **F18** or **Ctrl+Cmd+D** to start/stop dictating; press **Escape** to cancel. macOS prompts for microphone access on your first recording.
+3. Optional: remap the MacBook dictation key to F18 (until reboot):
+   ```sh
+   python3 "$(brew --prefix)/share/ane-dictate/scripts/keymap.py" apply
+   ```
+
+## Why This Exists
+
+Most local macOS dictation tools either wrap Python (`whisper.cpp` / `mlx-whisper` / `parakeet-mlx` via scripts), paste through the system clipboard (clobbering clipboard history in CopyClip/Raycast/Alfred), or wait until you stop talking before emitting text.
+
+`ane-dictate` is a single ~440 KB native daemon that stays warm in the background:
+
+- **Zero clipboard touch:** injects committed UTF-8 text via `CGEventKeyboardSetUnicodeString` (preserving surrogate pairs and combining marks).
+- **Live streaming + instant HUD preview:** runs LocalAgreement-2 every 200 ms, shows uncommitted pending words immediately in a non-activating frosted `NSPanel` (~120 ms perceived latency, never steals window focus), and flushes the final word automatically after a 450 ms speech pause.
+- **Crash-safe & composable:** exposes a line-oriented Unix domain socket (`START`, `STOP`, `ABORT`, `STATUS`, `TRANSCRIBE`) with `O_EXLOCK` lockfiles and `kqueue` signal handling.
+
+## Benchmarks & Hardware Roofline (Apple M4 Max)
+
+Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory) with 100% exact transcript parity against `parakeet-mlx` across English, German, French, and 21 s clips:
+
+| Clip | Python `parakeet-mlx` (FP32) | `ane-dictate` Parakeet `q8` (GPU + CPU INT8) | `ane-dictate` Whistle (ANE + CPU FP16) |
+|---|---:|---:|---:|
+| `0.5 s` | — | **6.0 ms** (`5.3` GPU + `0.6` CPU) | **15.2 ms** (`3.1` ANE + `12.0` CPU) |
+| `2.0 s` | — | **10.0 ms** (`9.3` GPU + `0.7` CPU) | **33.5 ms** (`3.0` ANE + `30.3` CPU) |
+| `7.4 s` (`say_en`) | 99.1 ms | **21.3 ms** (`17.3` GPU + `3.9` CPU) | **71.3 ms** (`3.0` ANE + `67.9` CPU) |
+| `20.9 s` (`long_en`) | — | **56.8 ms** (`44.8` GPU + `12.1` CPU) | **228.6 ms** (`10.9` ANE + `216.6` CPU) |
+| **Cold load + warmup** | ~1.6 s (first pass) | **~0.4 s** (warm on first press) | **~19 s** (ANE MIL compile) |
+| **Resident RAM (RSS)** | — | **120 MB** (`q8` / `q4`) | ~140 MB |
+| **Languages** | 25 European | 25 European (auto-detected) | 7 (EN/DE/FR/ES/IT/NL/PL) |
+
+### Why Parakeet runs on Metal GPU + CPU INT8 SDOT while Whistle runs on ANE
+
+This project started by compiling [Whistle](https://huggingface.co/Cactus-Compute/whistle) directly onto the Apple Neural Engine via a custom MIL 1.3 / MILBlob v2 compiler ([scripts/ir.py](scripts/ir.py), [scripts/export.py](scripts/export.py)) and [ane-native](https://github.com/avion23/ane-native). Whistle's ANE encoder is blazingly fast (**3.0 ms**), but its 80M parameter size limits accuracy and 96% of total time sits in its autoregressive CPU decoder.
+
+When adding **NVIDIA Parakeet TDT 0.6B v3** (604M parameters, far higher accuracy), benchmarking Parakeet-shaped FastConformer blocks directly on the ANE revealed the hardware roofline:
+
+1. **ANE weight-streaming floor (~110 GB/s):** Parakeet's 604M FP16 encoder weights total 1.21 GB → **≥11 ms minimum** on ANE regardless of clip length (versus **5.3 ms** on Metal GPU for a 0.5 s streaming window), plus ≥5 chained ANE sessions (256 MiB weight cap), static bucket shapes, FP16 accumulation drift, and ~19 s compilation.
+2. **Metal GPU encoder hits 82–92% of MLX GEMM roof:** Fused QKV projections, precomputed pre-scaled sinusoidal relative positions, folded 0.5× Macaron residual scales, BatchNorm-folded depthwise convolutions, and `mlx::core::compile(..., shapeless=true)` reach **7.6–9.5 TFLOPS** on M4 Max.
+3. **Why the TDT decoder runs on CPU (not GPU):** Greedy TDT decoding executes one small GEMV (`[8198×640]` + 2-layer LSTM) per step with data-dependent duration skips. On the GPU, per-step Metal command-buffer syncs cost 12.8–41.2 ms. Moving the decoder to CPU with **per-row symmetric INT8 NEON SDOT (`vdotq_s32`)** shrinks its working set to **~12 MB** (fitting entirely inside one 16 MB P-core L2 cache) across `min(6, P-cores)` interactive GCD lanes — cutting decode time **3.6×** (`12.8 ms → 3.5 ms` on 7.4 s, `41.2 ms → 12.0 ms` on 20.9 s) with **100% exact token parity**.
+
+## Architecture
+
+```text
+  F18 / Ctrl+Cmd+D / Escape          16 kHz PCM16 mic
+             │                              │
+      [CGEventTap]                    [AudioQueue]
+             │                              │
+             ▼                              ▼
+        Live Session ───────► Sliding Window (200 ms tick, 450 ms pause flush)
+             │                              │
+             │              ┌───────────────┴───────────────┐
+             │              ▼                               ▼
+             │     Parakeet TDT 0.6B v3 (default)    Whistle 80M (--backend whistle)
+             │     • Metal/MLX FastConformer (q8)    • Custom MIL 1.3 / MILBlob v2 on ANE
+             │     • CPU INT8 NEON SDOT TDT decoder  • FP16 NEON CPU decoder (Kronecker MLP)
+             │              └───────────────┬───────────────┘
+             │                              ▼
+             │                      LocalAgreement-2
+             │                    ┌─────────┴─────────┐
+             ▼                    ▼                   ▼
+     [NSPanel Floating HUD]  Pending tail      Committed words
+     (non-activating pill)   shown live        typed via CGEvent
+                             (~120 ms)         (zero clipboard)
+```
+
+## Usage
+
+```sh
+ane-dictate serve [--backend parakeet|whistle] [--precision q8|fp16|q4]
+                  [--model DIR] [--socket PATH] [--lang auto|en|de|fr|es|it|nl|pl] [--no-hotkey]
+ane-dictate download [--model DIR]          # download & verify Parakeet TDT 0.6B v3
+ane-dictate doctor [--socket PATH]          # inspect models, daemon, and Accessibility
+ane-dictate start | abort | status          # control daemon over Unix socket
+ane-dictate stop [--lang LANG]              # stop recording and print transcript to stdout
+ane-dictate transcribe [--backend ...] CLIP.wav   # mono 16 kHz PCM16 or float32 WAV
+ane-dictate --version
+```
+
+Environment variables: `ANE_DICTATE_BACKEND` (`parakeet` or `whistle`), `ANE_DICTATE_PRECISION` (`q8`, `fp16`, `q4`), `ANE_DICTATE_MODEL`, `ANE_DICTATE_SOCKET`.
+
+### Unix Socket Protocol
+
+One line per connection on `$TMPDIR/ane-dictate.sock` (mode `0600`, peer UID verified via `getpeereid`), replying `OK [text]` or `ERR message`:
+
+```text
+START
+STOP [lang]
+ABORT
+STATUS
+TRANSCRIBE /absolute/path.wav [lang]
+```
+
+### Optional Whistle ANE Backend
+
+```sh
 uv run --script "$(brew --prefix)/share/ane-dictate/scripts/export.py" --download \
   --out "$HOME/Library/Application Support/ane-dictate/model"
-brew services start ane-dictate
+ane-dictate serve --backend whistle
 ```
 
-The export fetches the pinned checkpoint (≈220 MB) into `~/Library/Caches/ane-dictate` and writes `encoder.mil`,
-`weight.bin`, `decoder.bin` and `vocab.bin`. The daemon compiles the encoder for the Neural Engine at startup
-(≈20 s), then answers every request warm. macOS asks for microphone access on the first recording.
+## Building from Source
 
-Building from source needs CMake ≥ 3.28. It fetches ane-native at the pinned commit; pass
-`-DANE_NATIVE_SOURCE_DIR=/path/to/ane-native` to build offline against a local checkout.
-
-## Use
+Requires macOS on Apple silicon (`arm64`), Xcode Command Line Tools, CMake ≥ 3.28, and `brew install mlx` (pass `-DANE_DICTATE_MLX=OFF` to build Whistle-only without MLX):
 
 ```sh
-ane-dictate serve [--backend whistle|parakeet] [--precision fp16|q8|q4] [--model DIR] [--socket PATH]
-                  [--lang auto|en|de|fr|es|it|nl|pl] [--no-hotkey]
-ane-dictate start                 # start recording
-ane-dictate stop [--lang LANG]    # stop and print the text
-ane-dictate abort                 # stop and discard
-ane-dictate status                # idle | recording
-ane-dictate transcribe [--lang LANG] clip.wav   # mono 16 kHz WAV; standalone if no daemon runs
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```
 
-The model directory defaults to `$ANE_DICTATE_MODEL` or `~/Library/Application Support/ane-dictate/model`, the
-socket to `$ANE_DICTATE_SOCKET` or `$TMPDIR/ane-dictate.sock` (mode 0600). Recordings are capped at 5 minutes;
-audio over 30 s is transcribed in pieces cut at pauses. `stop` prints nothing for a recording under 0.15 s or of
-silence. The daemon holds a lock on `<socket>.lock`, so a second one on the same socket exits at once.
+`CMakeLists.txt` fetches [avion23/ane-native](https://github.com/avion23/ane-native) at commit `bbca4b4` (our fork of [paoloanzn/ane-native](https://github.com/paoloanzn/ane-native) adding `O_EXLOCK` stale staging-directory recovery, submitted upstream as [PR #1](https://github.com/paoloanzn/ane-native/pull/1)). Pass `-DANE_NATIVE_SOURCE_DIR=/path/to/ane-native` to build offline.
 
-### Parakeet backend (GPU + CPU TDT)
+## Trade-offs & Notes
 
-`--backend parakeet` (or `$ANE_DICTATE_BACKEND`) runs [NVIDIA Parakeet TDT 0.6B
-v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) natively through MLX (`brew install mlx` before
-building; `-DANE_DICTATE_MLX=OFF` builds without it). It detects 25 European languages itself and ignores a fixed
-`--lang`. Download `model.safetensors` and `tokenizer.vocab` of `mlx-community/parakeet-tdt-0.6b-v3` into
-`~/Library/Application Support/ane-dictate/parakeet` (the default `--model` for this backend). `--precision` (or
-`$ANE_DICTATE_PRECISION`) picks `fp16` (default), `q8` or `q4` linear layers (`q4` keeps the subsampling projection at
-8 bits); the Homebrew service defaults to `--backend parakeet --precision q8` (≈200 ms cold load, ≈120 MB RSS, ≈20–24 ms
-for a 7 s utterance on an M4 Max).
-
-### Protocol
-
-One request line per connection on the Unix socket, one reply line (`OK [text]` or `ERR message`):
-`START`, `STOP [lang]`, `ABORT`, `STATUS`, `TRANSCRIBE /absolute/path.wav [lang]`.
-
-## Live dictation
-
-`ane-dictate serve` installs a global hotkey and a floating non-activating status HUD (disable both with `--no-hotkey`):
-
-- **F18** or **Ctrl+Cmd+D** starts dictation (showing a frosted `"Listening…"` pill that never steals focus). Every
-  200 ms the daemon re-transcribes the recording and types the words that two consecutive transcripts agree on at the
-  cursor (LocalAgreement-2). A 0.6 s pause automatically commits the held-back last word once two ticks agree; typed
-  text is never taken back.
-- Pressing the hotkey again stops recording, transcribes once more and types the rest.
-- **Escape** while dictating cancels (briefly showing `"Cancelled"`) and discards whatever has not been typed yet.
-
-Text is typed as synthetic Unicode key events, so the clipboard (and clipboard managers such as CopyClip) is never
-touched. Dictation runs in windows of up to 22 s cut at pauses, so it can go on for the 5 minute recording limit.
-
-The hotkey and typing need Accessibility permission. Until it is granted the daemon logs a one-line hint, serves the
-socket, and polls quietly every 2 s — allow `ane-dictate` in System Settings → Privacy & Security → Accessibility and
-hotkeys activate automatically without restarting. To preserve the grant across upgrades on your Mac, sign the binary
-with a persistent Code Signing certificate in Keychain Access (using `CFBundleIdentifier`
-`io.github.avion23.ane-dictate`).
-
-The MacBook dictation (microphone) key does not reach event taps. Optionally remap it to F18 (until the next reboot):
-
-```sh
-python3 "$(brew --prefix)/share/ane-dictate/scripts/keymap.py" apply   # also: reset, status
-```
+- **macOS Apple silicon only:** relies on Metal/MLX, Apple Neural Engine, CoreAudio, CoreGraphics, and AppKit.
+- **No text retraction:** LocalAgreement-2 never sends synthetic Backspaces into your active document, so words are held until two ticks agree (or 450 ms of trailing quiet / stop). Uncommitted words appear immediately in the floating HUD.
+- **Accessibility across Homebrew upgrades:** macOS TCC keys ad-hoc binaries to their versioned Cellar path. To preserve Accessibility across upgrades, sign the binary with a persistent local Code Signing certificate in Keychain Access (`codesign --force --sign "Your Cert" --identifier io.github.avion23.ane-dictate "$(brew --prefix)/opt/ane-dictate/bin/ane-dictate"`).
+- **Daemon logs:** `$(brew --prefix)/var/log/ane-dictate.log`.
 
 ## License
 
-Apache-2.0. The Whistle weights are downloaded separately under their own license.
+Apache-2.0. Speech model weights (`mlx-community/parakeet-tdt-0.6b-v3` and `Cactus-Compute/whistle`) are downloaded separately under their respective licenses.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ane_dictate VERSION 0.3.2 LANGUAGES CXX OBJCXX)
+project(ane_dictate VERSION 0.4.0 LANGUAGES CXX OBJCXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "ane-dictate requires macOS on Apple silicon (arm64)")
 endif()
@@ -70,6 +70,12 @@ add_executable(stream-test tests/stream_test.cpp src/stream.cpp)
 target_include_directories(stream-test PRIVATE src)
 target_compile_options(stream-test PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
 add_test(NAME stream COMMAND stream-test)
+
+add_executable(audio-test tests/audio_test.cpp src/audio.cpp)
+target_include_directories(audio-test PRIVATE src)
+target_compile_options(audio-test PRIVATE -Wall -Wextra -Wpedantic ${release_flags})
+target_link_libraries(audio-test PRIVATE "-framework AudioToolbox")
+add_test(NAME audio COMMAND audio-test)
 
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES scripts/export.py scripts/ir.py scripts/reference.py scripts/keymap.py

@@ -648,12 +648,28 @@ class Parakeet final : public Transcriber {
         return tokens;
     }
 
-    // SentencePiece pieces with U+2581 as a space; a space a piece puts before . ! ? is dropped (NeMo's decode).
+    // SentencePiece pieces with U+2581 as a space and <0xNN> byte fallbacks; a space before . ! ? is dropped (NeMo).
     std::string detokenize(const std::vector<int> &tokens) const {
+        const auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9')
+                return c - '0';
+            if (c >= 'A' && c <= 'F')
+                return 10 + (c - 'A');
+            if (c >= 'a' && c <= 'f')
+                return 10 + (c - 'a');
+            return -1;
+        };
         std::string text;
         for (const int id : tokens) {
-            std::string piece;
             const std::string &raw = m_.pieces[size_t(id)];
+            if (raw.size() == 6 && raw.rfind("<0x", 0) == 0 && raw[5] == '>') {
+                const int hi = hex(raw[3]), lo = hex(raw[4]);
+                if (hi >= 0 && lo >= 0) {
+                    text += static_cast<char>((hi << 4) | lo);
+                    continue;
+                }
+            }
+            std::string piece;
             for (size_t at = 0; at < raw.size();) {
                 if (raw.compare(at, 3, "\xE2\x96\x81") == 0) {
                     piece += ' ';

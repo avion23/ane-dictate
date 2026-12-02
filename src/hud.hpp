@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
 namespace dictate {
 enum class HudState : uint8_t { hidden, listening, cancelled };
@@ -17,7 +18,7 @@ class Hud {
     Hud &operator=(const Hud &) = delete;
     ~Hud();
 
-    void set(HudState state);
+    void set(HudState state, std::string_view preview = {});
     void run();
     void stop();
 };

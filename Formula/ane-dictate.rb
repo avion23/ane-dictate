@@ -33,19 +33,16 @@ class AneDictate < Formula
 
   def caveats
     <<~EOS
-      Download the Parakeet TDT 0.6B v3 model once (2.5 GB, 25 European languages):
-        mkdir -p "$HOME/Library/Application Support/ane-dictate/parakeet"
-        curl -fL -o "$HOME/Library/Application Support/ane-dictate/parakeet/model.safetensors" \\
-          https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/model.safetensors
-        curl -fL -o "$HOME/Library/Application Support/ane-dictate/parakeet/tokenizer.vocab" \\
-          https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/tokenizer.vocab
+      Download and SHA-256-verify the Parakeet TDT 0.6B v3 model once (2.5 GB, 25 languages):
+        ane-dictate download
 
       Or export the smaller Whistle ANE model (about 220 MB, needs uv) for --backend whistle:
         uv run --script #{opt_pkgshare}/scripts/export.py --download \\
           --out "$HOME/Library/Application Support/ane-dictate/model"
 
-      Start the warm daemon:
+      Start the warm daemon and verify setup:
         brew services start ane-dictate
+        ane-dictate doctor
 
       Live dictation: F18 or Ctrl+Cmd+D starts and stops it (with a floating non-activating HUD),
       Escape cancels; words are typed at the cursor as you speak, without touching the clipboard.
@@ -60,6 +57,7 @@ class AneDictate < Formula
   end
 
   test do
+    assert_match version.to_s, shell_output("#{bin}/ane-dictate --version")
     assert_match "usage: ane-dictate", shell_output("#{bin}/ane-dictate --help")
     assert_match "no daemon", shell_output("#{bin}/ane-dictate status --socket #{testpath}/none.sock 2>&1", 1)
   end

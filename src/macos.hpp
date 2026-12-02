@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <thread>
 
@@ -12,6 +13,8 @@ namespace dictate {
 // Types UTF-8 text at the keyboard focus as synthetic key events carrying Unicode strings; never uses the pasteboard.
 // Needs Accessibility permission, without which macOS drops the events.
 void type_text(std::string_view utf8);
+bool accessibility_trusted();
+std::string executable_path();
 
 enum class Hotkey : uint8_t { toggle, cancel };
 

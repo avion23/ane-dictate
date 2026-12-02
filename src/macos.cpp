@@ -76,6 +76,9 @@ Owned<CFStringRef> decode(std::string_view utf8) {
 }
 } // namespace
 
+bool accessibility_trusted() { return AXIsProcessTrusted(); }
+std::string executable_path() { return executable(); }
+
 void type_text(std::string_view utf8) {
     auto string = decode(utf8);
     if (!string) {

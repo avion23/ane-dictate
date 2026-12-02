@@ -27,7 +27,10 @@ struct Match {
 Match locate(const Words &prefix, const Words &words) {
     const size_t m = prefix.size();
     Match best{std::min(m, words.size()), 0, 0};
-    const size_t first = m > slack ? m - slack : 1, last = std::min(words.size(), m + slack);
+    const size_t last = std::min(words.size(), m + slack);
+    if (m == 0 || last == 0)
+        return best;
+    const size_t first = m > slack && m - slack <= last ? m - slack : 1;
     for (size_t end = first; end <= last; ++end) {
         const size_t len = std::min({anchor, m, end});
         size_t suffix = 0, matches = 0;
@@ -76,9 +79,10 @@ std::vector<std::string> split_words(std::string_view text) {
 }
 
 bool same_word(std::string_view a, std::string_view b) {
-    a = stem(a);
-    b = stem(b);
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+    const auto sa = stem(a), sb = stem(b);
+    if (sa.empty() && sb.empty())
+        return a == b;
+    return sa.size() == sb.size() && std::equal(sa.begin(), sa.end(), sb.begin(), [](char x, char y) {
                return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
            });
 }

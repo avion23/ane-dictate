@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 @interface AneHudPanel : NSPanel
 @end
@@ -28,7 +29,7 @@ struct Hud::State {
     std::atomic<bool> stopped{false};
     std::atomic<uint64_t> generation{0};
 
-    void apply(HudState next, uint64_t gen) {
+    void apply(HudState next, uint64_t gen, const std::string &preview) {
         if (closed.load() || !panel)
             return;
         if (next == HudState::hidden) {
@@ -46,9 +47,17 @@ struct Hud::State {
         }
 
         const BOOL listening = next == HudState::listening;
-        label.stringValue = listening ? @"Listening\u2026" : @"Cancelled";
+        NSString *text = listening ? @"Listening\u2026" : @"Cancelled";
+        if (listening && !preview.empty()) {
+            NSString *live = [[NSString alloc] initWithBytes:preview.data()
+                                                      length:preview.size()
+                                                    encoding:NSUTF8StringEncoding];
+            if (live && live.length > 0)
+                text = live;
+        }
+        label.stringValue = text;
         NSString *symbol = listening ? @"mic.fill" : @"xmark.circle.fill";
-        NSImage *img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:label.stringValue];
+        NSImage *img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:text];
         if (img) {
             NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:15.0
                                                                                               weight:NSFontWeightSemibold];
@@ -59,7 +68,15 @@ struct Hud::State {
             icon.hidden = YES;
         }
 
-        // Place centered near the top of the screen currently holding the pointer.
+        constexpr CGFloat min_width = 164.0, max_width = 440.0, height = 38.0;
+        const CGFloat text_w = std::ceil([label sizeThatFits:NSMakeSize(max_width - 58.0, 20.0)].width);
+        const CGFloat width = std::clamp(text_w + 60.0, min_width, max_width);
+        const NSRect bounds = NSMakeRect(0, 0, width, height);
+        [panel setContentSize:bounds.size];
+        panel.contentView.frame = bounds;
+        label.frame = NSMakeRect(42, 9, width - 56, 20);
+
+        // Place centered near the top of the screen currently holding the pointer, clearing any notch.
         NSScreen *screen = nil;
         const NSPoint mouse = [NSEvent mouseLocation];
         for (NSScreen *s in [NSScreen screens]) {
@@ -135,7 +152,7 @@ Hud::Hud() : state_(std::make_shared<State>()) {
         label.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightMedium];
         label.textColor = [NSColor labelColor];
         label.alignment = NSTextAlignmentLeft;
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        label.lineBreakMode = NSLineBreakByTruncatingHead;
 
         [bg addSubview:icon];
         [bg addSubview:label];
@@ -160,19 +177,20 @@ Hud::~Hud() {
     }
 }
 
-void Hud::set(HudState next) {
+void Hud::set(HudState next, std::string_view preview) {
     const uint64_t gen = ++state_->generation;
     auto s = state_;
+    std::string text(preview);
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            s->apply(next, gen);
+            s->apply(next, gen, text);
         }
     });
     if (next == HudState::cancelled) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.9 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
                            @autoreleasepool {
-                               s->apply(HudState::hidden, gen);
+                               s->apply(HudState::hidden, gen, {});
                            }
                        });
     }

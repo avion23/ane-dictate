@@ -60,7 +60,6 @@ class Decoder {
     explicit Decoder(const std::string &dir);
     Decoder(const Decoder &) = delete;
     Decoder &operator=(const Decoder &) = delete;
-    size_t max_tokens() const { return g_.max_tokens; }
     size_t frames() const { return g_.frames; }
     size_t dim() const { return g_.dim; }
     // Greedy decode of [frames][dim()] valid encoder states; logits, if given, receives [tokens.size() - 1][vocab].

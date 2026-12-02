@@ -50,6 +50,5 @@ class Recorder {
     std::vector<float> snapshot(size_t from) const;
     // Stops and discards the recording.
     void abort();
-    bool is_recording() const { return recording_; }
 };
 } // namespace dictate

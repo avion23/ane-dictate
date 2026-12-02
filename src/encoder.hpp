@@ -25,12 +25,8 @@ class Encoder {
   public:
     // Compiles DIR/encoder.mil with DIR/weight.bin as written by export.py.
     explicit Encoder(const std::string &dir);
-    const ane_setup_times &setup() const { return times_; }
-    const std::vector<Bucket> &buckets() const { return buckets_; }
-    // The bucket of the last call, whose procedure stays selected on session().
     const Bucket &bucket() const { return buckets_[bucket_]; }
     size_t capacity() const { return buckets_.back().capacity; }
-    ane::session &session() { return session_; }
     // mel [mels][frames] from Frontend, run in the smallest bucket that holds `valid` frames; writes [result][dim]
     // time-major into out, which needs capacity() rows.
     size_t operator()(const float *mel, size_t valid, float *out);

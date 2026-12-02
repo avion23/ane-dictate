@@ -33,7 +33,7 @@ constexpr int signals[] = {SIGINT, SIGTERM};
 // After `live_pause` of trailing quiet, the held-back last word is committed once two ticks agree;
 // if the microphone stops delivering audio for `audio_stall`, the session cancels instead of hanging.
 constexpr auto live_tick = std::chrono::milliseconds(200), audio_stall = std::chrono::milliseconds(3000);
-constexpr size_t live_min = sample_rate / 2, live_pause = sample_rate * 6 / 10;
+constexpr size_t live_min = sample_rate / 2, live_pause = sample_rate * 45 / 100, short_pad = sample_rate * 6 / 10;
 static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
 using Clock = std::chrono::steady_clock;
@@ -354,11 +354,20 @@ class Live {
                     seen = window.size();
                     if (window.size() <= window_limit) {
                         const bool settled = trailing_silence(window, live_pause);
-                        text = commit(agreement, engine_.transcriber(window, engine_.language), settled);
+                        // Prepending brief silence when speech begins right at sample 0 cuts first-word latency.
+                        std::string hypothesis;
+                        if (offset == 0 && window.size() < 2 * sample_rate) {
+                            std::vector<float> padded(short_pad + window.size(), 0.f);
+                            std::copy(window.begin(), window.end(), padded.begin() + std::ptrdiff_t(short_pad));
+                            hypothesis = engine_.transcriber(padded, engine_.language);
+                        } else {
+                            hypothesis = engine_.transcriber(window, engine_.language);
+                        }
+                        text = commit(agreement, hypothesis, settled);
                         // Once a pause settles every word in the window, drop the finished prefix so silence does not
                         // trigger repeated full-window encoder passes.
                         if (settled && agreement.pending.empty()) {
-                            const size_t keep = std::min(window.size(), live_pause / 3);
+                            const size_t keep = std::min(window.size(), sample_rate / 2);
                             offset += window.size() - keep;
                             agreement.committed.clear();
                             seen = keep;
@@ -379,6 +388,15 @@ class Live {
             if (stalled)
                 return cancel();
             type(text);
+            if (hud_ && !cancelled()) {
+                std::string preview;
+                for (const auto &word : agreement.pending) {
+                    if (!preview.empty())
+                        preview += ' ';
+                    preview += word;
+                }
+                hud_->set(HudState::listening, preview);
+            }
         }
     }
 
@@ -447,6 +465,7 @@ class Live {
 
 struct Daemon {
     Engine &engine;
+    Hud *hud = nullptr;
 
     std::string handle(std::string_view line) {
         const auto [command, rest] = head(trim(line));
@@ -491,8 +510,11 @@ struct Daemon {
             return "OK " + engine.transcribe(samples, lang, "dictation");
         }
         if (command == "ABORT") {
+            const bool was_live = engine.owner == Owner::live;
             engine.recorder.abort();
             engine.owner = Owner::none;
+            if (was_live && hud)
+                hud->set(HudState::hidden);
             return "OK";
         }
         if (command == "STATUS")
@@ -600,6 +622,7 @@ void serve(const ServeOptions &options) {
     }
     // Destroyed in reverse: the tap stops calling Live, Live finishes before Hud closes on the main thread.
     Hud hud;
+    daemon.hud = &hud;
     Live live(engine, &hud);
     Hotkeys hotkeys([&live](Hotkey key) { return live.on_key(key); });
     std::exception_ptr loop_error;
