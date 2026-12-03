@@ -7,35 +7,22 @@
 #include "asr/parakeet/parakeet_mlx.hpp"
 #endif
 
-#include <Accelerate/Accelerate.h>
 #include <algorithm>
-#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 
 namespace dictate {
 namespace {
-// A clip over `limit` is cut at the quietest `quiet` samples within the last `search` samples of the window,
-// leaving at least `min_tail` for the next piece.
-constexpr size_t max_search = 8 * sample_rate, quiet = sample_rate / 10, min_tail = 2 * sample_rate;
+// A clip over `limit` is cut at the quietest 100 ms window within the last `search` samples, leaving at least `min_tail`.
+constexpr size_t max_search = 8 * sample_rate, min_tail = 2 * sample_rate;
 static_assert(max_piece_samples == 30 * sample_rate);
 
 // The length of the first piece of a clip of n > limit samples.
 size_t split_point(const float *samples, size_t n, size_t limit) {
     const size_t hi = std::min(limit, n - min_tail);
     const size_t search = std::min(max_search, hi / 3);
-    size_t best = hi;
-    float least = std::numeric_limits<float>::infinity();
-    for (size_t at = hi - search; at + quiet <= hi; at += quiet / 2) {
-        float energy = 0;
-        vDSP_svesq(samples + at, 1, &energy, quiet);
-        if (energy < least) {
-            least = energy;
-            best = at + quiet / 2;
-        }
-    }
-    return best;
+    return quietest_point(samples, hi - search, hi);
 }
 
 // Calls piece(offset, size) for each consecutive piece of at most `limit` samples and returns how many there were.
@@ -47,13 +34,6 @@ template <class Fn> size_t for_each_piece(const std::vector<float> &samples, siz
         piece(at, size);
     }
     return count;
-}
-
-std::string_view trim(std::string_view s) {
-    const auto first = s.find_first_not_of(" \t\r\n");
-    if (first == std::string_view::npos)
-        return {};
-    return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
 }
 } // namespace
 
@@ -103,7 +83,7 @@ std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string
         return make_parakeet_ane_transcriber(model_dir, precision);
     case Backend::parakeet_mlx:
 #if ANE_DICTATE_MLX
-        return make_parakeet_transcriber(model_dir, precision);
+        return make_parakeet_mlx_transcriber(model_dir, precision);
 #else
         throw std::runtime_error(
             "this build has no MLX backend (configure with -DANE_DICTATE_MLX=ON and MLX, or use --backend parakeet-ane)");

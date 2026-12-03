@@ -1,5 +1,7 @@
 #include "core/config.hpp"
 
+#include "core/types.hpp"
+
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -9,14 +11,6 @@
 
 namespace dictate {
 namespace {
-std::string_view trim(std::string_view s) {
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
-        s.remove_prefix(1);
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
-        s.remove_suffix(1);
-    return s;
-}
-
 std::string unquote(std::string_view s) {
     if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\'')))
         return std::string(s.substr(1, s.size() - 2));

@@ -1,4 +1,5 @@
 #include "core/config.hpp"
+#include "core/types.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -72,5 +73,19 @@ int main() {
     }
     check(threw, "missing explicit ANE_DICTATE_CONFIG throws");
     unsetenv("ANE_DICTATE_CONFIG");
+
+    // Backend, precision, and language enum parsers.
+    check(dictate::parse_backend("parakeet-ane") == dictate::Backend::parakeet_ane, "parse parakeet-ane");
+    check(dictate::parse_backend("parakeet") == dictate::Backend::parakeet_ane, "parse parakeet alias");
+    check(dictate::parse_backend("parakeet-mlx") == dictate::Backend::parakeet_mlx, "parse parakeet-mlx");
+    check(dictate::parse_backend("whistle") == dictate::Backend::whistle, "parse whistle");
+    check(!dictate::parse_backend("unknown").has_value(), "reject unknown backend");
+    check(dictate::parse_precision("q8") == dictate::Precision::q8, "parse q8");
+    check(dictate::parse_precision("fp16") == dictate::Precision::fp16, "parse fp16");
+    check(dictate::parse_precision("q4") == dictate::Precision::q4, "parse q4");
+    check(!dictate::parse_precision("int8").has_value(), "reject unknown precision");
+    check(dictate::parse_language("auto") == dictate::Language::detect, "parse auto");
+    check(dictate::parse_language("de") == dictate::Language::de, "parse de");
+    check(!dictate::parse_language("xx").has_value(), "reject unknown lang");
     return 0;
 }

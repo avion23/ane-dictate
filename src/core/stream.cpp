@@ -142,11 +142,9 @@ std::string advance(Agreement &state, std::string_view head) {
     return {};
 }
 
-size_t window_cut(const float *samples, size_t n, size_t committed, size_t words) {
-    constexpr size_t span = stream_rate / 10, range = 6 * stream_rate;
-    const size_t estimate = words ? size_t(double(n) * double(committed) / double(words)) : 0;
-    const size_t hi = std::clamp(estimate, range, n - 2 * stream_rate), lo = hi - range;
-    size_t best = hi - span / 2;
+size_t quietest_point(const float *samples, size_t lo, size_t hi) {
+    constexpr size_t span = stream_rate / 10;
+    size_t best = hi;
     double least = std::numeric_limits<double>::infinity();
     for (size_t at = lo; at + span <= hi; at += span / 2) {
         double energy = 0;
@@ -158,5 +156,12 @@ size_t window_cut(const float *samples, size_t n, size_t committed, size_t words
         }
     }
     return best;
+}
+
+size_t window_cut(const float *samples, size_t n, size_t committed, size_t words) {
+    constexpr size_t range = 6 * stream_rate;
+    const size_t estimate = words ? size_t(double(n) * double(committed) / double(words)) : 0;
+    const size_t hi = std::clamp(estimate, range, n - 2 * stream_rate);
+    return quietest_point(samples, hi - range, hi);
 }
 } // namespace dictate

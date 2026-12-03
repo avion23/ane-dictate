@@ -1,22 +1,16 @@
 #include "asr/whistle/encoder.hpp"
 
+#include "asr/whistle/decoder.hpp"
+
 #include <algorithm>
-#include <fstream>
-#include <iterator>
 #include <stdexcept>
 
 namespace whistle {
 namespace {
-std::string slurp(const std::string &path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        throw std::runtime_error(path + ": cannot open");
-    return {std::istreambuf_iterator<char>(file), {}};
-}
-ane::session open(const std::string &dir, ane_setup_times *times) {
-    const auto mil = slurp(dir + "/encoder.mil"), blob = slurp(dir + "/weight.bin");
+ane::session open(const std::string &dir) {
+    const auto mil = read_binary(dir + "/encoder.mil"), blob = read_binary(dir + "/weight.bin");
     const ane_weight weight{"weight.bin", blob.data(), blob.size()};
-    return ane::session(ane_program{mil.data(), mil.size(), &weight, 1}, times);
+    return ane::session(ane_program{mil.data(), mil.size(), &weight, 1});
 }
 size_t subsample(size_t frames) { return (((frames + 1) / 2 + 1) / 2 + 1) / 2; }
 // Every procedure is a bucket: inputs mel [1][mels][frames] and valid [frames], and an output encoder
@@ -41,17 +35,15 @@ std::vector<Encoder::Bucket> inspect(ane::session &s) {
 } // namespace
 
 Encoder::Encoder(const std::string &dir)
-    : session_(open(dir, &times_)), buckets_(inspect(session_)), bucket_(buckets_.size() - 1), mask_(frames),
-      packed_(mels * frames), planar_(dim * capacity()) {
-    session_.select_procedure(bucket().procedure);
+    : session_(open(dir)), buckets_(inspect(session_)), mask_(frames), packed_(mels * frames),
+      planar_(dim * capacity()) {
+    session_.select_procedure(buckets_.back().procedure);
 }
 
 size_t Encoder::operator()(const float *mel, size_t valid, float *out) {
     if (!valid || valid >= frames)
         throw std::invalid_argument("valid mel frames out of range");
-    bucket_ = size_t(std::find_if(buckets_.begin(), buckets_.end(), [=](const Bucket &b) { return valid < b.frames; }) -
-                     buckets_.begin());
-    const auto &b = bucket();
+    const auto &b = *std::find_if(buckets_.begin(), buckets_.end(), [=](const Bucket &x) { return valid < x.frames; });
     std::fill_n(mask_.begin(), valid, 1.f);
     std::fill(mask_.begin() + ptrdiff_t(valid), mask_.begin() + ptrdiff_t(b.frames), 0.f);
     vDSP_mmov(mel, packed_.data(), b.frames, mels, frames, b.frames);

@@ -169,25 +169,32 @@ Args parse(int argc, char **argv) {
         a.lang = *a.config.lang;
     if (!a.lang.empty() && !dictate::parse_language(a.lang))
         throw Usage("--lang expects auto, en, de, fr, es, it, nl or pl");
-    const std::string backend_fallback = a.config.backend.value_or(default_backend);
-    const auto backend_choice =
-        dictate::parse_backend(a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
-    if (!backend_choice)
-        throw Usage("--backend expects parakeet-ane, parakeet-mlx or whistle");
-    a.backend = *backend_choice;
-    if (a.backend == dictate::Backend::whistle) {
-        if (!a.precision_name.empty())
-            throw Usage("--precision applies only to Parakeet backends");
-        a.precision = dictate::Precision::fp16;
-    } else {
-        const std::string precision_fallback = a.config.precision.value_or("q8");
-        const auto precision_choice = dictate::parse_precision(
-            a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", precision_fallback) : a.precision_name);
-        if (!precision_choice)
-            throw Usage("--precision expects fp16, q8 or q4");
-        if (a.backend == dictate::Backend::parakeet_ane && *precision_choice == dictate::Precision::q4)
-            throw Usage("--precision q4 is supported only with --backend parakeet-mlx");
-        a.precision = *precision_choice;
+    if (spec->options & backend) {
+        const std::string backend_fallback = a.config.backend.value_or(default_backend);
+        const auto backend_choice = dictate::parse_backend(
+            a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
+        if (!backend_choice)
+            throw Usage("--backend expects parakeet-ane, parakeet-mlx or whistle");
+        a.backend = *backend_choice;
+        if (a.backend == dictate::Backend::whistle) {
+            if (!a.precision_name.empty())
+                throw Usage("--precision applies only to Parakeet backends");
+            a.precision = dictate::Precision::fp16;
+        } else {
+            // Do not inherit a config precision (e.g. q4 for parakeet-mlx) when CLI --backend switched backends.
+            const bool same_config_backend =
+                a.backend_name.empty() ||
+                (a.config.backend && dictate::parse_backend(*a.config.backend) == a.backend);
+            const std::string precision_fallback =
+                (same_config_backend && a.config.precision) ? *a.config.precision : "q8";
+            const auto precision_choice = dictate::parse_precision(
+                a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", precision_fallback) : a.precision_name);
+            if (!precision_choice)
+                throw Usage("--precision expects fp16, q8 or q4");
+            if (a.backend == dictate::Backend::parakeet_ane && *precision_choice == dictate::Precision::q4)
+                throw Usage("precision 'q4' is supported only with --backend parakeet-mlx");
+            a.precision = *precision_choice;
+        }
     }
     if (a.model.empty() && (spec->options & model)) {
         const char *subdir = a.command == Command::download ? "parakeet" : model_subdir(a.backend);
@@ -262,8 +269,11 @@ void transcribe(const Args &a) {
     if (path.find_first_of("\r\n") != std::string::npos)
         throw std::runtime_error(a.clip + ": path contains a line break");
     const std::string lang = a.lang.empty() ? "auto" : a.lang;
-    // Only reuse the warm daemon when the caller did not explicitly override backend, precision, or model.
-    const bool use_daemon = a.backend_name.empty() && a.precision_name.empty() && !a.explicit_model;
+    // Only reuse the warm daemon when the caller did not override backend, precision, or model via CLI or env.
+    const bool env_override = !env_or("ANE_DICTATE_BACKEND", "").empty() ||
+                              !env_or("ANE_DICTATE_PRECISION", "").empty() ||
+                              !env_or("ANE_DICTATE_MODEL", "").empty();
+    const bool use_daemon = !env_override && a.backend_name.empty() && a.precision_name.empty() && !a.explicit_model;
     if (use_daemon) {
         if (const auto text = call(a, "TRANSCRIBE " + path + " " + lang, false))
             return print(*text);

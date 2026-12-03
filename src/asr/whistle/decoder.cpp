@@ -97,12 +97,6 @@ void rope(float *z, size_t half, const float *cos, const float *sin) {
         z[half + i] = hi * cos[i] + lo * sin[i];
     }
 }
-std::string slurp(const std::string &path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        throw std::runtime_error(path + ": cannot open");
-    return {std::istreambuf_iterator<char>(file), {}};
-}
 template <class T> T field(const char *at) {
     T v;
     std::memcpy(&v, at, sizeof v);
@@ -118,6 +112,19 @@ bool is_permutation(const uint16_t *p, size_t n) {
     return true;
 }
 } // namespace
+
+std::string read_binary(const std::string &path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+        throw std::runtime_error(path + ": cannot open");
+    const auto pos = file.tellg();
+    if (pos < 0)
+        throw std::runtime_error(path + ": cannot size");
+    std::string data(size_t(pos), '\0');
+    if (!data.empty() && !file.seekg(0).read(data.data(), std::streamsize(data.size())))
+        throw std::runtime_error(path + ": read failed");
+    return data;
+}
 
 Decoder::Decoder(const std::string &dir) {
     const auto path = dir + "/decoder.bin";
@@ -206,7 +213,7 @@ Decoder::Decoder(const std::string &dir) {
     x8_.resize(std::max(g.lanes * d, tables * sub));
     dispatch_lanes_ = dictate::simd::perf_lanes();
 
-    const auto table = slurp(dir + "/vocab.bin");
+    const auto table = read_binary(dir + "/vocab.bin");
     const size_t count = table.size() >= 4 ? field<uint32_t>(table.data()) : 0, start = 4 + 4 * (count + 1);
     if (count != vocab || table.size() < start)
         throw std::runtime_error(dir + "/vocab.bin: expected " + std::to_string(vocab) + " pieces");

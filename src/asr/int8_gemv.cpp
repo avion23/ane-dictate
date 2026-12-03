@@ -87,6 +87,19 @@ float quantize_vec(const float *x, int8_t *q, size_t n) {
     return peak / 127.f;
 }
 
+Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols) {
+    Matrix8 m{};
+    m.rows = rows;
+    m.cols = cols;
+    m.w.resize(rows * cols);
+    m.scale.resize(rows);
+    if (bias)
+        m.bias.assign(bias, bias + rows);
+    for (size_t r = 0; r < rows; ++r)
+        m.scale[r] = quantize_vec(w + r * cols, m.w.data() + r * cols, cols);
+    return m;
+}
+
 void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t lanes) {
     if (x_scale == 0.f) {
         if (!m.bias.empty())

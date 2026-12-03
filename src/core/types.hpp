@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -7,6 +8,20 @@
 #include <string_view>
 
 namespace dictate {
+using Clock = std::chrono::steady_clock;
+
+inline double ms_between(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+inline double ms_since(Clock::time_point t) { return ms_between(t, Clock::now()); }
+
+inline std::string_view trim(std::string_view s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos)
+        return {};
+    return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
+}
 enum class Backend : uint8_t { parakeet_ane, parakeet_mlx, whistle };
 enum class Precision : uint8_t { fp16, q8, q4 };
 enum class Language : uint8_t { en, de, fr, es, it, nl, pl, detect };

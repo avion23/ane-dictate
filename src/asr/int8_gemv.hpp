@@ -14,6 +14,9 @@ struct Matrix8 {
 // Quantizes float32 x[n] into symmetric int8 q[n] and returns its scale (n % 16 == 0); returns 0 for all-zero input.
 float quantize_vec(const float *x, int8_t *q, size_t n);
 
+// Quantizes row-major float32 w[rows][cols] into per-row symmetric INT8 (cols % 16 == 0); bias may be nullptr.
+Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols);
+
 // y[rows] = (bias[r] +) (scale[r] * x_scale) * (w[r] . x) via NEON SDOT (vdotq_s32), optionally across `lanes` P-cores.
 void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t lanes = 1);
 

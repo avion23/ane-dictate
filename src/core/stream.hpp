@@ -37,6 +37,8 @@ std::string flush(Agreement &state, std::string_view final_text);
 // Starts the next window at a cut whose first part transcribes to `head`. If `head` ends inside the committed words,
 // the committed words after it carry over and nothing is typed; otherwise this is flush(state, head).
 std::string advance(Agreement &state, std::string_view head);
+// Midpoint of the lowest-energy 100 ms window (50 ms hop) inside [lo, hi]; falls back to hi if hi - lo < 100 ms.
+size_t quietest_point(const float *samples, size_t lo, size_t hi);
 // Where to cut a window of n > window_limit samples: the middle of its quietest 100 ms in the 6 s before the estimated
 // end of the committed words (their share of all words of the last transcript), kept 6 s to n - 2 s.
 size_t window_cut(const float *samples, size_t n, size_t committed, size_t words);

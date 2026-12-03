@@ -1,17 +1,19 @@
 #pragma once
 #include "asr/int8_gemv.hpp"
+#include "core/types.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace whistle {
-enum class Language : uint8_t { en, de, fr, es, it, nl, pl, detect };
-inline constexpr std::array<std::string_view, 7> language_codes{"en", "de", "fr", "es", "it", "nl", "pl"};
+using dictate::Language;
+using dictate::language_codes;
 inline constexpr size_t text_vocab = 8192, vocab = text_vocab + language_codes.size();
+
+// Reads an entire binary file in one bulk read; throws std::runtime_error on I/O failure.
+std::string read_binary(const std::string &path);
 
 struct Transcript {
     std::vector<int32_t> tokens; // BOS, language tag, text, and EOS unless the sequence hit max_tokens()

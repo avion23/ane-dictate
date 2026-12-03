@@ -69,11 +69,8 @@ std::vector<float> compute_mel(const float *samples, int n, const std::vector<fl
 // Relative positions T-1 .. -(T-1) as sinusoids [2T-1][d_model] in float32, pre-scaled by 1/sqrt(head_dim).
 std::vector<float> relative_positions(int t);
 
-// Per-row symmetric INT8 quantization on CPU for the prediction/joint decoder matrices.
-simd::Matrix8 quantize_matrix8(const float *w, const float *bias, size_t rows, size_t cols);
-
-// Converts float32 values to IEEE FP16.
-std::vector<float16_t> to_f16(const float *src, size_t n);
+// Converts float32 values to IEEE FP16 via NEON into caller-provided `dst`.
+void to_f16(const float *src, float16_t *dst, size_t n);
 
 // The prediction and joint networks on the CPU (~12 MB INT8 weights, NEON SDOT).
 struct TdtDecoder {

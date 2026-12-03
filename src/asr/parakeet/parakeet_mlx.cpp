@@ -6,13 +6,10 @@
 #include <mlx/mlx.h>
 
 #include <Accelerate/Accelerate.h>
-#include <algorithm>
 #include <arm_neon.h>
-#include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -38,12 +35,7 @@ mx::array sdpa(const Q &q, const K &k, const V &v, float scale, const M &mask) {
         return mx::fast::scaled_dot_product_attention(q, k, v, scale, "array", mask);
 }
 
-using Clock = std::chrono::steady_clock;
 using Weights = std::unordered_map<std::string, mx::array>;
-
-double ms_between(Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-}
 
 int bits_of(Precision precision) {
     switch (precision) {
@@ -457,7 +449,7 @@ class ParakeetMlx final : public Transcriber {
 };
 } // namespace
 
-std::unique_ptr<Transcriber> make_parakeet_transcriber(const std::string &model_dir, Precision precision) {
+std::unique_ptr<Transcriber> make_parakeet_mlx_transcriber(const std::string &model_dir, Precision precision) {
     return std::make_unique<ParakeetMlx>(model_dir, precision);
 }
 } // namespace dictate

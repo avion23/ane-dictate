@@ -48,15 +48,6 @@ constexpr size_t live_min = sample_rate / 2, live_pause = sample_rate * 45 / 100
 constexpr size_t timed_window_limit = 6 * sample_rate, timed_context = 2 * sample_rate;
 static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
-double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
-
-std::string_view trim(std::string_view s) {
-    const auto first = s.find_first_not_of(" \t\r\n");
-    if (first == std::string_view::npos)
-        return {};
-    return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
-}
-
 // Splits "WORD rest" at the first space.
 std::pair<std::string_view, std::string_view> head(std::string_view s) {
     const auto space = s.find(' ');

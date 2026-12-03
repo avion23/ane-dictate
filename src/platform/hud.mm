@@ -9,7 +9,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <string>
 
 @interface AneHudPanel : NSPanel
@@ -67,7 +66,7 @@ NSString *utf8_string(const std::string &s) {
 }
 } // namespace
 
-struct Hud::State {
+struct Hud::State : std::enable_shared_from_this<Hud::State> {
     AneHudPanel *panel = nil;
     NSView *content = nil;
     CAGradientLayer *rim_gradient = nil; // macOS < 26 specular border only
@@ -239,21 +238,22 @@ struct Hud::State {
             visible.store(false, std::memory_order_relaxed);
             current_state = HudState::hidden;
             set_dot_breathing(false);
+            auto self = shared_from_this();
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
                 ctx.duration = 0.14;
                 ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.4f :0.0f :1.0f :1.0f];
-                panel.animator.alphaValue = 0.0;
-                if (!reduce_motion && panel.contentView.layer)
-                    panel.contentView.layer.transform = centered_scale(panel.frame.size, 0.96);
+                self->panel.animator.alphaValue = 0.0;
+                if (!reduce_motion && self->panel.contentView.layer)
+                    self->panel.contentView.layer.transform = centered_scale(self->panel.frame.size, 0.96);
             }
                 completionHandler:^{
-                    if (!closed.load() && generation.load() == gen) {
-                        [panel orderOut:nil];
-                        if (panel.contentView.layer)
-                            panel.contentView.layer.transform = CATransform3DIdentity;
-                        reset_bars();
-                        locked_screen = nil;
-                        current_width = min_width;
+                    if (!self->closed.load() && self->generation.load() == gen) {
+                        [self->panel orderOut:nil];
+                        if (self->panel.contentView.layer)
+                            self->panel.contentView.layer.transform = CATransform3DIdentity;
+                        self->reset_bars();
+                        self->locked_screen = nil;
+                        self->current_width = min_width;
                     }
                 }];
             return;
@@ -465,16 +465,17 @@ struct Hud::State {
             } else {
                 const bool size_changed = std::fabs(panel.frame.size.width - width) > 0.5;
                 if (size_changed) {
+                    auto self = shared_from_this();
                     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
                         ctx.duration = 0.15;
                         ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-                        [panel.animator setFrame:target_frame display:YES];
-                        panel.contentView.frame = NSMakeRect(0, 0, width, pill_height);
-                        content.frame = NSMakeRect(0, 0, width, pill_height);
+                        [self->panel.animator setFrame:target_frame display:YES];
+                        self->panel.contentView.frame = NSMakeRect(0, 0, width, pill_height);
+                        self->content.frame = NSMakeRect(0, 0, width, pill_height);
                     }
                         completionHandler:^{
-                            if (!closed.load())
-                                [panel invalidateShadow];
+                            if (!self->closed.load())
+                                [self->panel invalidateShadow];
                         }];
                 } else {
                     panel.contentView.frame = NSMakeRect(0, 0, width, pill_height);

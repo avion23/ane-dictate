@@ -243,8 +243,6 @@ void predict_step(const TdtDecoder &d, const float *input, float *h, float *c, f
     simd::gemv8(d.pred, qxh.data(), xs, pred, 1);
 }
 
-} // namespace
-
 void pread_exact(int fd, void *dst, size_t bytes, size_t offset, const char *what) {
     auto *p = static_cast<uint8_t *>(dst);
     size_t done = 0;
@@ -260,6 +258,8 @@ void pread_exact(int fd, void *dst, size_t bytes, size_t offset, const char *wha
         done += size_t(got);
     }
 }
+
+} // namespace
 
 SafetensorsFile::SafetensorsFile(const std::string &path) {
     fd_ = ::open(path.c_str(), O_RDONLY);
@@ -529,45 +529,19 @@ std::vector<float> relative_positions(int t) {
     return out;
 }
 
-simd::Matrix8 quantize_matrix8(const float *w, const float *bias, size_t rows, size_t cols) {
-    simd::Matrix8 m{};
-    m.rows = rows;
-    m.cols = cols;
-    m.w.resize(rows * cols);
-    m.scale.resize(rows);
-    m.bias.assign(bias, bias + rows);
-    for (size_t r = 0; r < rows; ++r) {
-        const float *src = w + r * cols;
-        int8_t *dst = m.w.data() + r * cols;
-        float peak = 0.f;
-        vDSP_maxmgv(src, 1, &peak, cols);
-        const float scale = peak / 127.f;
-        m.scale[r] = scale;
-        if (peak == 0.f) {
-            std::memset(dst, 0, cols);
-            continue;
-        }
-        const float inv = 127.f / peak;
-        for (size_t c = 0; c < cols; ++c)
-            dst[c] = int8_t(std::clamp(std::nearbyint(src[c] * inv), -127.f, 127.f));
-    }
-    return m;
-}
-
-std::vector<float16_t> to_f16(const float *src, size_t n) {
-    std::vector<float16_t> out(n);
+void to_f16(const float *src, float16_t *dst, size_t n) {
     size_t i = 0;
     for (; i + 4 <= n; i += 4)
-        vst1_f16(out.data() + i, vcvt_f16_f32(vld1q_f32(src + i)));
+        vst1_f16(dst + i, vcvt_f16_f32(vld1q_f32(src + i)));
     for (; i < n; ++i)
-        out[i] = float16_t(src[i]);
-    return out;
+        dst[i] = float16_t(src[i]);
 }
 
 TdtDecoder load_tdt_decoder(SafetensorsFile &st) {
     TdtDecoder d{};
     const auto embed_f32 = st.take_f32("decoder.prediction.embed.weight", {vocab + 1, pred_dim});
-    d.embed = to_f16(embed_f32.data(), embed_f32.size());
+    d.embed.resize(embed_f32.size());
+    to_f16(embed_f32.data(), d.embed.data(), embed_f32.size());
     for (int i = 0; i < lstm_layers; ++i) {
         const auto p = "decoder.prediction.dec_rnn.lstm." + std::to_string(i) + ".";
         const auto wx = st.take_f32(p + "Wx", {4 * pred_dim, pred_dim});
@@ -580,15 +554,15 @@ TdtDecoder load_tdt_decoder(SafetensorsFile &st) {
             std::memcpy(cat.data() + size_t(r) * size_t(2 * pred_dim) + pred_dim, wh.data() + size_t(r) * pred_dim,
                         sizeof(float) * pred_dim);
         }
-        d.lstm[size_t(i)] = quantize_matrix8(cat.data(), bias.data(), size_t(4 * pred_dim), size_t(2 * pred_dim));
+        d.lstm[size_t(i)] = simd::quantize_matrix(cat.data(), bias.data(), size_t(4 * pred_dim), size_t(2 * pred_dim));
     }
     const auto pred_w = st.take_f32("joint.pred.weight", {joint_dim, pred_dim});
     const auto pred_b = st.take_f32("joint.pred.bias", {joint_dim});
-    d.pred = quantize_matrix8(pred_w.data(), pred_b.data(), joint_dim, pred_dim);
+    d.pred = simd::quantize_matrix(pred_w.data(), pred_b.data(), joint_dim, pred_dim);
 
     const auto out_w = st.take_f32("joint.joint_net.2.weight", {outputs, joint_dim});
     const auto out_b = st.take_f32("joint.joint_net.2.bias", {outputs});
-    d.out = quantize_matrix8(out_w.data(), out_b.data(), outputs, joint_dim);
+    d.out = simd::quantize_matrix(out_w.data(), out_b.data(), outputs, joint_dim);
     return d;
 }
 

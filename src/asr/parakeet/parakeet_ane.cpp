@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -20,11 +19,6 @@
 namespace dictate {
 namespace {
 using namespace parakeet;
-using Clock = std::chrono::steady_clock;
-
-double ms_between(Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-}
 
 // Multi-procedure ANE buckets sharing one weight blob:
 // - t32 (T=32, 2.56 s) covers short commands and early live-dictation ticks (~5 ms).
@@ -67,12 +61,7 @@ class MilBlob {
     uint64_t add_f16(const float *data, size_t n) {
         size_t data_start = 0;
         const uint64_t meta = reserve_record(blob_dtype_fp16, n * sizeof(float16_t), data_start);
-        auto *dst = reinterpret_cast<float16_t *>(buf_.data() + data_start);
-        size_t i = 0;
-        for (; i + 4 <= n; i += 4)
-            vst1_f16(dst + i, vcvt_f16_f32(vld1q_f32(data + i)));
-        for (; i < n; ++i)
-            dst[i] = float16_t(data[i]);
+        to_f16(data, reinterpret_cast<float16_t *>(buf_.data() + data_start), n);
         return meta;
     }
 

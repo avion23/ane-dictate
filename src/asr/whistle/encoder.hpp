@@ -16,16 +16,13 @@ class Encoder {
     };
 
   private:
-    ane_setup_times times_{};
     ane::session session_;
     std::vector<Bucket> buckets_; // by ascending frames; the last one is the whole 30 s
-    size_t bucket_;
     std::vector<float> mask_, packed_, planar_;
 
   public:
     // Compiles DIR/encoder.mil with DIR/weight.bin as written by export.py.
     explicit Encoder(const std::string &dir);
-    const Bucket &bucket() const { return buckets_[bucket_]; }
     size_t capacity() const { return buckets_.back().capacity; }
     // mel [mels][frames] from Frontend, run in the smallest bucket that holds `valid` frames; writes [result][dim]
     // time-major into out, which needs capacity() rows.
