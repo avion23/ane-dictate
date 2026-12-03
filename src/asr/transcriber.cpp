@@ -2,6 +2,7 @@
 
 #include "asr/parakeet/parakeet_ane.hpp"
 #include "asr/whistle/backend.hpp"
+#include "core/stream.hpp"
 #if ANE_DICTATE_MLX
 #include "asr/parakeet/parakeet_mlx.hpp"
 #endif
@@ -10,6 +11,8 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 
 namespace dictate {
 namespace {
@@ -35,6 +38,17 @@ size_t split_point(const float *samples, size_t n, size_t limit) {
     return best;
 }
 
+// Calls piece(offset, size) for each consecutive piece of at most `limit` samples and returns how many there were.
+template <class Fn> size_t for_each_piece(const std::vector<float> &samples, size_t limit, Fn &&piece) {
+    size_t count = 0;
+    for (size_t at = 0, size = 0; at < samples.size(); at += size, ++count) {
+        const size_t left = samples.size() - at;
+        size = left <= limit ? left : split_point(samples.data() + at, left, limit);
+        piece(at, size);
+    }
+    return count;
+}
+
 std::string_view trim(std::string_view s) {
     const auto first = s.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos)
@@ -44,45 +58,41 @@ std::string_view trim(std::string_view s) {
 } // namespace
 
 std::vector<Word> Transcriber::transcribe_words(const float *samples, size_t n, Language language) {
-    const auto text = transcribe(samples, n, language);
     std::vector<Word> out;
-    for (size_t at = 0;;) {
-        at = text.find_first_not_of(" \t\r\n", at);
-        if (at == std::string::npos)
-            return out;
-        const size_t end = std::min(text.find_first_of(" \t\r\n", at), text.size());
-        out.push_back({text.substr(at, end - at), 0, 1.f});
-        at = end;
-    }
+    for (auto &word : split_words(transcribe(samples, n, language)))
+        out.push_back({std::move(word), 0, 1.f});
+    return out;
 }
 
 std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language language) {
     timing_ = {};
+    std::vector<Word> out;
     if (samples.size() < sample_rate / 100)
-        return {};
-    auto out = transcribe_words(samples.data(), std::min(samples.size(), max_piece_samples), language);
-    timing_.chunks = 1;
+        return out;
+    timing_.chunks = for_each_piece(samples, chunk_limit(), [&](size_t at, size_t size) {
+        for (auto &word : transcribe_words(samples.data() + at, size, language)) {
+            if (word.end_sample)
+                word.end_sample += at;
+            out.push_back(std::move(word));
+        }
+    });
     return out;
 }
 
 std::string Transcriber::operator()(const std::vector<float> &samples, Language language) {
     timing_ = {};
-    const size_t n = samples.size();
-    if (n < sample_rate / 100)
-        return {};
-    const size_t limit = std::min(max_chunk_samples(), max_piece_samples);
     std::string text;
-    for (size_t at = 0, size = 0; at < n; at += size) {
-        size = n - at <= limit ? n - at : split_point(samples.data() + at, n - at, limit);
+    if (samples.size() < sample_rate / 100)
+        return text;
+    timing_.chunks = for_each_piece(samples, chunk_limit(), [&](size_t at, size_t size) {
         const auto piece = transcribe(samples.data() + at, size, language);
-        ++timing_.chunks;
         const auto trimmed = trim(piece);
         if (trimmed.empty())
-            continue;
+            return;
         if (!text.empty())
             text += ' ';
         text += trimmed;
-    }
+    });
     std::replace_if(text.begin(), text.end(), [](char c) { return c == '\n' || c == '\r'; }, ' ');
     return text;
 }

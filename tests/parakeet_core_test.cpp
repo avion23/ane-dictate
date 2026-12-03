@@ -97,6 +97,46 @@ void test_mel() {
     check(mel.size() == size_t(frames) * size_t(pk::mels), "mel element count");
     for (const float v : mel)
         check(std::isfinite(v), "mel values finite");
+
+    // Reflect padding reads n_fft / 2 samples past each end, so shorter clips are rejected instead of read out of
+    // bounds.
+    bool threw = false;
+    try {
+        (void)pk::compute_mel(audio.data(), pk::n_fft / 2, bank, hann, frames);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    check(threw, "too-short clip throws");
+}
+
+// A decoder with all-zero weights: every frame's logits are the output bias.
+pk::TdtDecoder constant_decoder(int token, int duration_index) {
+    const auto zeros = [](size_t rows, size_t cols) {
+        return dictate::simd::Matrix8{std::vector<int8_t>(rows * cols), std::vector<float>(rows),
+                                      std::vector<float>(rows), rows, cols};
+    };
+    pk::TdtDecoder d;
+    d.embed.assign(size_t(pk::vocab + 1) * pk::pred_dim, 0);
+    for (auto &m : d.lstm)
+        m = zeros(4 * pk::pred_dim, 2 * pk::pred_dim);
+    d.pred = zeros(pk::joint_dim, pk::pred_dim);
+    d.out = zeros(pk::outputs, pk::joint_dim);
+    d.out.bias[size_t(token)] = 5.f;
+    d.out.bias[size_t(pk::vocab + 1 + duration_index)] = 5.f;
+    return d;
+}
+
+void test_decode() {
+    constexpr int t = 6;
+    const std::vector<float> enc(size_t(t) * pk::joint_dim, 0.f);
+
+    // Token 7 with duration 4 at frames 0 and 4: the second would end at frame 8, past the 6 encoder frames.
+    const auto tokens = pk::decode_greedy(constant_decoder(7, 4), enc.data(), t, 1);
+    check(tokens.size() == 2 && tokens[0].id == 7 && tokens[1].id == 7, "one token per duration step");
+    check(tokens[0].end_frame == 4 && tokens[1].end_frame == t, "end frame clamped to the clip");
+
+    // Blank with duration 0 on every frame advances frame by frame and emits nothing.
+    check(pk::decode_greedy(constant_decoder(pk::blank, 0), enc.data(), t, 1).empty(), "blank duration 0 ends");
 }
 
 void test_detokenize() {
@@ -125,6 +165,7 @@ void test_detokenize() {
 int main() {
     test_safetensors();
     test_mel();
+    test_decode();
     test_detokenize();
     return 0;
 }

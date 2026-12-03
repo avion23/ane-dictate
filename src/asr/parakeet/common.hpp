@@ -58,7 +58,11 @@ std::vector<float> slaney_filterbank();
 // Periodic Hann window of `window` samples, zero-padded to `n_fft`.
 std::vector<float> hann_window();
 
-// Normalized log-mel [frames][mels] in float32 via Accelerate vDSP/BLAS, matching parakeet-mlx.
+// Pre-emphasized samples, reflect-padded by n_fft / 2 on both sides and zero-extended so each of the `frames` hops
+// holds n_fft samples. Reflection needs n > n_fft / 2; throws std::invalid_argument otherwise.
+std::vector<float> padded_signal(const float *samples, int n, int &frames);
+
+// Normalized log-mel [frames][mels] in float32 via Accelerate vDSP/BLAS, matching parakeet-mlx (n > n_fft / 2).
 std::vector<float> compute_mel(const float *samples, int n, const std::vector<float> &filterbank,
                                const std::vector<float> &hann, int &out_frames);
 
@@ -86,7 +90,7 @@ struct Token {
     float prob = 1.f;
 };
 
-// Greedy TDT decoding over enc [t][joint_dim], recording frame end and winning token softmax probability.
+// Greedy TDT decoding over enc [t][joint_dim], recording frame end (at most t) and winning token softmax probability.
 std::vector<Token> decode_greedy(const TdtDecoder &decoder, const float *enc, int t, size_t lanes);
 
 // Reads the 8192 SentencePiece pieces from tokenizer.vocab.

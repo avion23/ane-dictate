@@ -1,6 +1,7 @@
 #pragma once
 #include "core/types.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -19,7 +20,7 @@ class Transcriber {
     // Transcribes clips longer than max_chunk_samples() in pieces cut at the quietest point near the end of each
     // window, joined by a space; the text is one line. Parakeet detects the language itself and ignores `language`.
     std::string operator()(const std::vector<float> &samples, Language language);
-    // Single-window transcription (n <= max_piece_samples) returning words with end timestamps and logit confidences.
+    // The same pieces as words with end timestamps (samples from the start of `samples`) and softmax confidences.
     std::vector<Word> words(const std::vector<float> &samples, Language language);
     const Timing &timing() const { return timing_; }
     // Where the encoder runs: "ANE" or "GPU".
@@ -32,6 +33,9 @@ class Transcriber {
     virtual std::string transcribe(const float *samples, size_t n, Language language) = 0;
     virtual std::vector<Word> transcribe_words(const float *samples, size_t n, Language language);
     Timing timing_{};
+
+  private:
+    size_t chunk_limit() const { return std::min(max_chunk_samples(), max_piece_samples); }
 };
 
 // Throws if the backend is not built in or DIR does not hold its model.

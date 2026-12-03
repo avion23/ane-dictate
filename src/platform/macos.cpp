@@ -158,8 +158,6 @@ void Hotkeys::run() {
                 break;
         }
     }
-    if (stop_)
-        return;
     // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
     for (int attempt = 0; !stop_ && !tap_; ++attempt) {
         tap_ = try_tap();

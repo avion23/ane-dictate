@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -30,7 +29,7 @@ double ms_between(Clock::time_point a, Clock::time_point b) {
 // Multi-procedure ANE buckets sharing one weight blob:
 // - t32 (T=32, 2.56 s) covers short commands and early live-dictation ticks (~5 ms).
 // - main (T=112, 8.96 s) covers full utterances and the bounded 6 s live window (~12 ms) without hitting the T=264
-//   ANE throughput cliff. Clips > 8.8 s are quiet-point chunked by Transcriber into <= 8.8 s pieces.
+//   ANE throughput cliff. Longer clips are quiet-point chunked by Transcriber into <= 8.8 s pieces.
 constexpr int bucket_small = 32;
 constexpr int bucket_large = 112;
 // 8.8 s -> 881 mel frames -> 111 subsampled frames <= bucket_large (112).
@@ -38,6 +37,7 @@ constexpr size_t ane_max_chunk_samples = 8800 * sample_rate / 1000;
 
 constexpr uint32_t blob_dtype_fp16 = 1;
 constexpr uint32_t blob_dtype_int8 = 4;
+constexpr float fp16_min_normal = 0x1p-14f;
 
 // Canonical little-endian MILBlob v2 writer (64-byte header + 64-byte aligned metadata/payload records).
 class MilBlob {
@@ -106,18 +106,12 @@ class MilBlob {
             int8_t *dst = q.data() + size_t(o) * size_t(in_c);
             float peak = 0.f;
             vDSP_maxmgv(row, 1, &peak, size_t(in_c));
-            peak *= std::fabs(mul_scale);
-            // Avoid FP16 subnormal/zero scales for tiny or zero rows.
-            if (peak <= 1e-6f) {
-                scales[size_t(o)] = 1.f;
-                std::memset(dst, 0, size_t(in_c));
-                continue;
-            }
-            const float s = peak / 127.f;
-            // Quantize against the FP16-rounded scale so ANE's dequantized values match cleanly.
-            const float s16 = float(float16_t(s));
-            scales[size_t(o)] = s16 > 0.f ? s16 : s;
-            const float inv = mul_scale / scales[size_t(o)];
+            // The scale is stored as FP16. Flooring it at the smallest normal FP16 keeps tiny and all-zero rows from
+            // a subnormal or zero scale (and a division by zero); quantizing against the FP16-rounded value makes
+            // ANE's dequantized weights the ones chosen here.
+            const float s = float(float16_t(std::max(peak * std::fabs(mul_scale) / 127.f, fp16_min_normal)));
+            scales[size_t(o)] = s;
+            const float inv = mul_scale / s;
             for (int i = 0; i < in_c; ++i)
                 dst[i] = int8_t(std::clamp(std::nearbyint(row[i] * inv), -127.f, 127.f));
         }
@@ -138,11 +132,12 @@ struct LayerRefs {
     uint64_t out_norm_w, out_norm_b;
 
     MilBlob::WeightRef ff1_up, ff1_down;
-    MilBlob::WeightRef qkv, att_out, att_pos;
+    MilBlob::WeightRef qkv, att_out;
     MilBlob::WeightRef pw1, pw2;
     MilBlob::WeightRef ff2_up, ff2_down;
 
     uint64_t pos_bias_u, pos_bias_v;
+    uint64_t pos_small, pos_large; // linear_pos(positions) per bucket: [1, heads, head_dim, 2*T - 1]
     uint64_t dw_w, dw_b;
 };
 
@@ -150,8 +145,6 @@ struct ProgramRefs {
     std::vector<LayerRefs> layers;
     MilBlob::WeightRef joint_enc_w;
     uint64_t joint_enc_b = 0;
-    uint64_t pos_small = 0; // [1, d_model, 1, 2*bucket_small - 1]
-    uint64_t pos_large = 0; // [1, d_model, 1, 2*bucket_large - 1]
     uint64_t zero_small = 0; // [1, heads, bucket_small, 1]
     uint64_t zero_large = 0; // [1, heads, bucket_large, 1]
 };
@@ -320,7 +313,7 @@ class MilFunc {
         return v;
     }
 
-    std::string build(const std::string &func_name, int t, const ProgramRefs &refs, uint64_t pos_off,
+    std::string build(const std::string &func_name, int t, const ProgramRefs &refs, uint64_t LayerRefs::*pos,
                       uint64_t zero_off) {
         const std::string sh_x = shape4(1, d_model, 1, t);
         const std::string sh_ff = shape4(1, ff_dim, 1, t);
@@ -329,7 +322,6 @@ class MilFunc {
         const int pos_len = 2 * t - 1;
         const std::string sh_pos_bd = shape4(1, heads, t, pos_len);
 
-        const std::string pos_enc = const_f16(shape4(1, d_model, 1, pos_len), pos_off, "pos_enc");
         const std::string zero_col = const_f16(shape4(1, heads, t, 1), zero_off, "zcol");
 
         std::string x = "x";
@@ -364,9 +356,9 @@ class MilFunc {
                 const std::string ac_raw = matmul(sh_htt, q_u, k, true, false);
                 const std::string ac = mul_scalar(sh_htt, ac_raw, "0.0883883476");
 
-                // p = linear_pos(pos_enc) -> [1, H, D, 2T-1]; pos_enc is already pre-scaled by 1/sqrt(head_dim)
-                const std::string p = reshape4(conv1x1(pos_enc, d_model, d_model, pos_len, L.att_pos), 1, heads,
-                                               head_dim, pos_len);
+                // p = linear_pos(positions) [1, H, D, 2T-1], a constant folded at load and pre-scaled by
+                // 1/sqrt(head_dim)
+                const std::string p = const_f16(shape4(1, heads, head_dim, pos_len), L.*pos, "pos");
                 const std::string bd_full = matmul(sh_pos_bd, q_v, p, true, false);
 
                 // Rel-shift: (i, j) picks column j + (T - 1) - i from bd_full
@@ -481,7 +473,7 @@ struct Subsampling {
                 drow[0] = dw_pixel(src, h_in, w_in, k, b, oh, 0);
                 int ow = 1;
                 // NEON 4-wide branchless interior: vld2q_f32 reads 8 floats from off2 (ow*2+1..ow*2+8).
-                for (; ow + 4 <= w_out && ow * 2 + 8 <= w_in; ow += 4) {
+                for (; ow + 4 <= w_out && ow * 2 + 8 < w_in; ow += 4) {
                     const size_t off0 = size_t(ow * 2 - 1);
                     const size_t off2 = size_t(ow * 2 + 1);
                     float32x4_t acc = vb;
@@ -663,6 +655,8 @@ LoadedAne load_ane(const std::string &dir, Precision precision) {
     MilBlob blob(quantize ? (600ULL << 20) : (1200ULL << 20));
     ProgramRefs refs{};
     refs.layers.resize(size_t(layers));
+    const auto pos_small = planar_positions(bucket_small), pos_large = planar_positions(bucket_large);
+    std::vector<float> proj;
 
     for (int i = 0; i < layers; ++i) {
         const std::string p = "encoder.layers." + std::to_string(i) + ".";
@@ -702,8 +696,18 @@ LoadedAne load_ane(const std::string &dir, Precision precision) {
             L.att_out = blob.add_linear(w.data(), d_model, d_model, quantize);
         }
         {
+            // The positions are constants, so their projection is too: fold it here in FP32 rather than run a
+            // 1024x1024 conv over 2T-1 positions in every layer of every ANE evaluation.
             const auto w = st.take_f32(p + "self_attn.linear_pos.weight", {d_model, d_model});
-            L.att_pos = blob.add_linear(w.data(), d_model, d_model, quantize);
+            const auto project = [&](const std::vector<float> &pos, int t) {
+                const int len = 2 * t - 1;
+                proj.resize(size_t(d_model) * size_t(len));
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, d_model, len, d_model, 1.f, w.data(), d_model,
+                            pos.data(), len, 0.f, proj.data(), len);
+                return blob.add_f16(proj.data(), proj.size());
+            };
+            L.pos_small = project(pos_small, bucket_small);
+            L.pos_large = project(pos_large, bucket_large);
         }
         {
             const auto u = st.take_f32(p + "self_attn.pos_bias_u", {heads, head_dim});
@@ -756,24 +760,19 @@ LoadedAne load_ane(const std::string &dir, Precision precision) {
     TdtDecoder decoder = load_tdt_decoder(st);
     st.check_consumed();
 
-    // Shared position encodings and zero padding columns for both bucket procedures.
-    const auto pos_s = planar_positions(bucket_small);
-    const auto pos_l = planar_positions(bucket_large);
-    refs.pos_small = blob.add_f16(pos_s.data(), pos_s.size());
-    refs.pos_large = blob.add_f16(pos_l.data(), pos_l.size());
+    // Zero padding columns of the relative shift for both bucket procedures.
     const std::vector<float> z_s(size_t(heads) * size_t(bucket_small), 0.f);
     const std::vector<float> z_l(size_t(heads) * size_t(bucket_large), 0.f);
     refs.zero_small = blob.add_f16(z_s.data(), z_s.size());
     refs.zero_large = blob.add_f16(z_l.data(), z_l.size());
 
     std::string mil = "program(1.3)\n{\n";
-    mil += MilFunc().build("main", bucket_large, refs, refs.pos_large, refs.zero_large);
-    mil += MilFunc().build("t32", bucket_small, refs, refs.pos_small, refs.zero_small);
+    mil += MilFunc().build("main", bucket_large, refs, &LayerRefs::pos_large, refs.zero_large);
+    mil += MilFunc().build("t32", bucket_small, refs, &LayerRefs::pos_small, refs.zero_small);
     mil += "}\n";
 
     const ane_weight weight{"weight.bin", blob.data(), blob.size()};
-    ane_setup_times times{};
-    ane::session session(ane_program{mil.data(), mil.size(), &weight, 1}, &times);
+    ane::session session(ane_program{mil.data(), mil.size(), &weight, 1});
 
     std::array<Bucket, 2> buckets{
         inspect_bucket(session, "t32", bucket_small),
@@ -792,24 +791,6 @@ LoadedAne load_ane(const std::string &dir, Precision precision) {
     };
 }
 
-// Quiet-point split for internal multi-chunk handling inside transcribe_words() when a live window > 8.8 s.
-size_t quiet_split(const float *samples, size_t n) {
-    constexpr size_t quiet = sample_rate / 10, min_tail = 2 * sample_rate;
-    const size_t hi = std::min(ane_max_chunk_samples, n - min_tail);
-    const size_t search = std::min(size_t(3 * sample_rate), hi / 2);
-    size_t best = hi;
-    float least = std::numeric_limits<float>::infinity();
-    for (size_t at = hi - search; at + quiet <= hi; at += quiet / 2) {
-        float energy = 0.f;
-        vDSP_svesq(samples + at, 1, &energy, quiet);
-        if (energy < least) {
-            least = energy;
-            best = at + quiet / 2;
-        }
-    }
-    return best;
-}
-
 class ParakeetAne final : public Transcriber {
     LoadedAne m_;
     size_t lanes_;
@@ -821,7 +802,10 @@ class ParakeetAne final : public Transcriber {
     std::vector<float> enc_planar_;
     std::vector<float> enc_row_;
 
-    std::vector<Word> transcribe_single_chunk(const float *samples, size_t n) {
+  protected:
+    size_t max_chunk_samples() const override { return ane_max_chunk_samples; }
+
+    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
         if (n < size_t(n_fft))
             return {};
         const auto t0 = Clock::now();
@@ -874,25 +858,6 @@ class ParakeetAne final : public Transcriber {
         timing_.encoder_ms += ms_between(t1, t2);
         timing_.decoder_ms += ms_between(t2, Clock::now());
         return words;
-    }
-
-  protected:
-    size_t max_chunk_samples() const override { return ane_max_chunk_samples; }
-
-    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
-        if (n <= ane_max_chunk_samples)
-            return transcribe_single_chunk(samples, n);
-        std::vector<Word> all;
-        for (size_t at = 0, len = 0; at < n; at += len) {
-            len = (n - at <= ane_max_chunk_samples) ? (n - at) : quiet_split(samples + at, n - at);
-            auto chunk_words = transcribe_single_chunk(samples + at, len);
-            for (auto &w : chunk_words) {
-                if (w.end_sample > 0)
-                    w.end_sample += at;
-                all.push_back(std::move(w));
-            }
-        }
-        return all;
     }
 
     std::string transcribe(const float *samples, size_t n, Language language) override {

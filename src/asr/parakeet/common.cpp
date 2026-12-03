@@ -435,11 +435,11 @@ std::vector<float> hann_window() {
     return w;
 }
 
-std::vector<float> compute_mel(const float *samples, int n, const std::vector<float> &filterbank,
-                               const std::vector<float> &hann, int &out_frames) {
+std::vector<float> padded_signal(const float *samples, int n, int &frames) {
     constexpr int pad = n_fft / 2;
-    const int frames = (n + 2 * pad - window + hop) / hop;
-    out_frames = frames;
+    if (n <= pad)
+        throw std::invalid_argument("parakeet: clip too short for reflect padding");
+    frames = (n + 2 * pad - window + hop) / hop;
     const size_t total = std::max(size_t(n + 2 * pad), size_t((frames - 1) * hop + n_fft));
     std::vector<float> padded(total, 0.f);
     float *x = padded.data() + pad;
@@ -450,6 +450,14 @@ std::vector<float> compute_mel(const float *samples, int n, const std::vector<fl
         x[-i] = x[i];
         x[n - 1 + i] = x[n - 1 - i];
     }
+    return padded;
+}
+
+std::vector<float> compute_mel(const float *samples, int n, const std::vector<float> &filterbank,
+                               const std::vector<float> &hann, int &out_frames) {
+    int frames = 0;
+    const auto padded = padded_signal(samples, n, frames);
+    out_frames = frames;
 
     // FFT per frame via Accelerate vDSP_fft_zrip -> mag_t [bins][frames].
     // Matches parakeet_mlx.audio.get_logmel: mag = (|re| + |im|)^2.
@@ -614,17 +622,19 @@ std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, s
             for (int i = 0; i <= vocab; ++i)
                 if (logits[size_t(i)] > cutoff)
                     sum_exp += std::exp(logits[size_t(i)] - best);
-            tokens.push_back({id, step + std::max(skip, 1), 1.f / std::max(sum_exp, 1.f)});
+            tokens.push_back({id, std::min(step + std::max(skip, 1), t), 1.f / std::max(sum_exp, 1.f)});
             const float16_t *src = d.embed.data() + size_t(id) * pred_dim;
             for (size_t i = 0; i < pred_dim; i += 4)
                 vst1q_f32(embed_row.data() + i, vcvt_f32_f16(vld1_f16(src + i)));
             stale = true;
         }
-        step += skip;
-        ++symbols;
-        if (skip != 0)
+        // A blank with duration 0 changes no state, so re-evaluating the frame would only repeat it max_symbols
+        // times; advance one frame at once (as NeMo's greedy TDT does).
+        const int advance = id == blank && skip == 0 ? 1 : skip;
+        step += advance;
+        if (advance != 0)
             symbols = 0;
-        else if (symbols >= max_symbols) {
+        else if (++symbols >= max_symbols) {
             ++step;
             symbols = 0;
         }

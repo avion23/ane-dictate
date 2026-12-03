@@ -342,19 +342,8 @@ class ParakeetMlx final : public Transcriber {
 
     // Normalized log-mel [1][frames][mels] in float32, as parakeet_mlx.audio.get_logmel.
     mx::array features(const float *samples, int n) const {
-        constexpr int pad = n_fft / 2;
-        const int frames = (n + 2 * pad - window + hop) / hop;
-        // Pre-emphasis, reflect padding (needs n + 2*pad), and zeros past the end for the window's zero tail.
-        const size_t total = std::max(size_t(n + 2 * pad), size_t((frames - 1) * hop + n_fft));
-        std::vector<float> padded(total, 0.f);
-        float *x = padded.data() + pad;
-        x[0] = samples[0];
-        for (int i = 1; i < n; ++i)
-            x[i] = samples[i] - preemphasis * samples[i - 1];
-        for (int i = 1; i <= pad; ++i) {
-            x[-i] = x[i];
-            x[n - 1 + i] = x[n - 1 - i];
-        }
+        int frames = 0;
+        const auto padded = padded_signal(samples, n, frames);
         const mx::array signal(padded.data(), {int(padded.size())}, mx::float32);
         const auto spectrum =
             mx::fft::rfft(mx::as_strided(signal, {frames, n_fft}, {hop, 1}, 0) * m_.window, n_fft, -1);
