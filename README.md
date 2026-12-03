@@ -92,23 +92,32 @@ python3 benchmarks/bench.py --backend parakeet-mlx --precision q8
 python3 benchmarks/bench.py --backend whistle
 ```
 
-### Shipped Backends (End-to-End Wall Time, Warm Median on Apple M4 Max)
+### Shipped Backends (Warm Median on Apple M4 Max)
 
-Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory), median of 10 warm runs per clip, with **100% exact token parity** between `parakeet-ane`, `parakeet-mlx`, and Python `parakeet-mlx` across English, German, French, and 21 s clips (🟢 `< 20 ms` · 🔵 `20–30 ms` · 🟡 `30–65 ms` · 🔴 `> 80 ms`):
+Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory), median of 10 warm runs, with **100% exact token parity** across English, German, French, and 21 s clips (🟢 `< 20 ms` · 🔵 `20–30 ms` · 🟡 `30–65 ms` · 🔴 `> 80 ms`):
 
-| Clip | `parakeet-ane` `q8` (**default**, ANE + CPU) | `parakeet-ane` `fp16` (ANE + CPU) | `parakeet-mlx` `q8` (MLX GPU + CPU) | `parakeet-mlx` `fp16` (MLX GPU + CPU) | `whistle` (ANE + CPU INT8) | Python `parakeet-mlx` |
-|---|---:|---:|---:|---:|---:|---:|
-| `short_2s` (1.3 s) | 🟢 **8.9 ms** (`6.5` ANE + `2.5` CPU) | 🟢 **12.9 ms** (`10.4` ANE + `2.5` CPU) | 🟢 **9.7 ms** (`8.7` GPU + `0.9` CPU) | 🟢 14.6 ms (`13.5` GPU + `0.9` CPU) | 🟢 **6.8 ms** (`3.0` ANE + `3.8` CPU) | — |
-| `say_en` (7.4 s) | 🔵 **20.5 ms** (`12.8` ANE + `7.6` CPU) | 🔵 **20.7 ms** (`13.3` ANE + `7.6` CPU) | 🔵 **20.3 ms** (`16.8` GPU + `3.4` CPU) | 🔵 24.3 ms (`20.5` GPU + `3.5` CPU) | 🟢 **17.1 ms** (`3.0` ANE + `14.1` CPU) | 🔴 99.1 ms |
-| `say_de` (5.2 s) | 🟢 **18.0 ms** (`12.8` ANE + `5.4` CPU) | 🟢 **18.6 ms** (`13.2` ANE + `5.4` CPU) | 🟢 **18.5 ms** (`16.1` GPU + `2.4` CPU) | 🔵 22.8 ms (`19.9` GPU + `2.8` CPU) | 🟢 **19.1 ms** (`3.0` ANE + `16.1` CPU) | — |
-| `say_fr` (4.7 s) | 🟢 **18.1 ms** (`12.8` ANE + `5.3` CPU) | 🟢 **18.6 ms** (`13.3` ANE + `5.3` CPU) | 🟢 **15.9 ms** (`12.8` GPU + `3.0` CPU) | 🟢 18.8 ms (`15.9` GPU + `2.9` CPU) | 🟢 **16.7 ms** (`3.0` ANE + `13.6` CPU) | — |
-| `long_en` (20.9 s) | 🟡 **61.4 ms** (`38.3` ANE + `23.0` CPU, 3ch) | 🟡 **62.7 ms** (`39.6` ANE + `23.0` CPU, 3ch) | 🟡 **53.4 ms** (`42.3` GPU + `11.2` CPU) | 🟡 54.8 ms (`43.4` GPU + `11.2` CPU) | 🟡 **58.5 ms** (`10.9` ANE + `47.5` CPU) | — |
-| **Metal GPU load** | 🟢 **0% (free for LLMs)** | 🟢 **0% (free for LLMs)** | 🟡 Active | 🟡 Active | 🟢 **0% (free for LLMs)** | 🟡 Active |
-| **Daemon boot load** | 🟡 9.1 s (once at boot) | 🟡 10.7 s (once at boot) | 🟢 **0.29 s** | 🟢 **0.22 s** | 🔴 17.8 s (once at boot) | 🟡 ~1.6 s |
-| **Peak / Max RSS** | 🔵 1,261 / 1,270 MB | 🟡 2,367 / 2,375 MB | 🔵 1,263 / 120 MB | 🟡 1,871 / 142 MB | 🟢 **245 / 254 MB** | — |
-| **Languages** | 25 European (auto) | 25 European (auto) | 25 European (auto) | 25 European (auto) | 7 (EN/DE/FR/ES/IT/NL/PL) | 25 European |
+| Backend | `1.3 s` | `7.4 s` | `20.9 s` | Boot | Peak RAM | GPU |
+|---|---:|---:|---:|---:|---:|---|
+| **`parakeet-ane` `q8`** *(default)* | 🟢 **8.9 ms** | 🔵 **20.5 ms** | 🟡 **61.4 ms** | 🟡 9.1 s | 1.26 GB | 🟢 **0%** |
+| `parakeet-ane` `fp16` | 🟢 12.9 ms | 🔵 20.7 ms | 🟡 62.7 ms | 🟡 10.7 s | 2.37 GB | 🟢 **0%** |
+| `parakeet-mlx` `q8` | 🟢 9.7 ms | 🔵 20.3 ms | 🟡 53.4 ms | 🟢 0.29 s | 1.26 GB | Metal |
+| `parakeet-mlx` `fp16` | 🟢 14.6 ms | 🔵 24.3 ms | 🟡 54.8 ms | 🟢 0.22 s | 1.87 GB | Metal |
+| `whistle` *(7 langs)* | 🟢 6.8 ms | 🟢 17.1 ms | 🟡 58.5 ms | 🔴 17.8 s | 245 MB | 🟢 **0%** |
 
-*Both `parakeet-ane` and `parakeet-mlx` read the exact same `model.safetensors` + `tokenizer.vocab` downloaded by `ane-dictate download`, with zero separate export step.*
+*Both `parakeet-ane` and `parakeet-mlx` read the exact same `model.safetensors` + `tokenizer.vocab` (25 European languages, auto-detected) with zero export step. Python `parakeet-mlx` takes 🔴 `99.1 ms` on the `7.4 s` clip.*
+
+<details>
+<summary><strong>Per-language &amp; stage breakdown (EN / DE / FR / room noise)</strong></summary>
+
+| Backend | `say_en` (7.4 s) | `say_de` (5.2 s) | `say_fr` (4.7 s) | Noise (-46 dBFS) |
+|---|---:|---:|---:|---|
+| **`parakeet-ane` `q8`** | **20.5 ms** (`12.8` ANE + `7.6` CPU) | **18.0 ms** (`12.8` ANE + `5.4` CPU) | **18.1 ms** (`12.8` ANE + `5.3` CPU) | Empty (0 hallucinations) |
+| `parakeet-ane` `fp16` | 20.7 ms (`13.3` ANE + `7.6` CPU) | 18.6 ms (`13.2` ANE + `5.4` CPU) | 18.6 ms (`13.3` ANE + `5.3` CPU) | Empty (0 hallucinations) |
+| `parakeet-mlx` `q8` | 20.3 ms (`16.8` GPU + `3.4` CPU) | 18.5 ms (`16.1` GPU + `2.4` CPU) | 15.9 ms (`12.8` GPU + `3.0` CPU) | Empty (0 hallucinations) |
+| `parakeet-mlx` `fp16` | 24.3 ms (`20.5` GPU + `3.5` CPU) | 22.8 ms (`19.9` GPU + `2.8` CPU) | 18.8 ms (`15.9` GPU + `2.9` CPU) | Empty (0 hallucinations) |
+| `whistle` | 17.1 ms (`3.0` ANE + `14.1` CPU) | 19.1 ms (`3.0` ANE + `16.1` CPU) | 16.7 ms (`3.0` ANE + `13.6` CPU) | `"Thank you."` |
+
+</details>
 
 ## How It Works
 
@@ -122,53 +131,34 @@ Measured on an Apple M4 Max (12 P-cores, 16 MB L2, 546 GB/s unified memory), med
 
 ## Architecture
 
-### Live Dictation Data Flow
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/dataflow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/dataflow-light.svg">
+  <img alt="Live dictation 200 ms streaming data flow" src="assets/dataflow-light.svg" width="760">
+</picture>
+</div>
 
-```mermaid
-flowchart LR
-    Mic["Mic (16 kHz PCM16)"] --> AQ["AudioQueue (40 ms buf)"]
-    AQ -- "20 Hz RMS" --> HUD["Liquid Glass HUD"]
-    AQ -- "200 ms tick" --> VAD{"-40 dBFS Gate"}
-    VAD -- "quiet" --> HUD
-    VAD -- "speech" --> Enc["Encoder (ANE default / MLX GPU)"]
-    Enc --> Dec["Decoder (CPU INT8 SDOT)"]
-    Dec --> LA["LocalAgreement-2"]
-    LA -- "pending tail + conf" --> HUD
-    LA -- "committed words" --> Key["CGEvent Unicode Typing"]
-```
+<br/>
 
-### Enforced Module Dependency DAG
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+  <img alt="Enforced CMake static-library dependency DAG" src="assets/architecture-light.svg" width="760">
+</picture>
+</div>
 
-Every module is a separate CMake static library in [CMakeLists.txt](CMakeLists.txt) — `dictate_core` has zero macOS, GPU, ANE, or audio-hardware dependencies, `dictate_parakeet_ane` has zero MLX dependency (so `-DANE_DICTATE_MLX=OFF` still builds with `parakeet-ane` as default), and all 6 unit-test targets link only the module they verify:
-
-```mermaid
-flowchart TD
-    CLI["cli (main, SHA-256 download)"] --> Daemon["daemon (AF_UNIX IPC, kqueue, live FSM)"]
-    Daemon --> Platform["platform (AudioQueue, CGEventTap, Liquid Glass HUD)"]
-    Daemon --> ASR["asr (Transcriber facade, quiet-point chunker)"]
-    ASR --> PANE["asr/parakeet_ane (ANE MIL 1.3 + Accelerate, 0% GPU)"]
-    ASR --> PMLX["asr/parakeet_mlx (MLX GPU, optional C++20)"]
-    ASR --> Whistle["asr/whistle (ANE MIL 1.3 + CPU INT8)"]
-    PANE --> PCore["asr/parakeet_core (safetensors, mel, TDT decoder)"]
-    PMLX --> PCore
-    PCore --> INT8["asr/int8_gemv (NEON vdotq_s32 + GCD)"]
-    Whistle --> INT8
-    Platform --> Core["core (types, WAV/VAD, LocalAgreement-2, config — stdlib only)"]
-    ASR --> Core
-    Daemon --> Core
-```
+Every module is a separate CMake static library in [CMakeLists.txt](CMakeLists.txt) — `dictate_core` has zero macOS, GPU, ANE, or audio-hardware dependencies, `dictate_parakeet_ane` has zero MLX dependency (so `-DANE_DICTATE_MLX=OFF` still builds with `parakeet-ane` as default), and all 6 unit-test targets link only the module they verify.
 
 ## Engineering Trade-offs
 
-| Decision | What We Chose | What We Gave Up | Why |
-|---|---|---|---|
-| **Default Parakeet accelerator: ANE vs MLX GPU** | `parakeet-ane` (`q8`) default; `parakeet-mlx` optional | Sub-second cold CLI startup (~9 s ANE compile vs 0.3 s MLX) | `ane-dictate` runs as a warm `brew services` daemon, so the 9 s compile happens **once at boot** while every dictation tick runs in **9–21 ms** with **0% GPU load** — leaving Metal completely free for local LLMs. Users who run one-shot CLI `transcribe` without a daemon can pass `--backend parakeet-mlx`. |
-| **ANE bucket sizes: `{32, 112}` + 8.8 s chunking vs `T=264`** | Two shared-weight buckets (`2.56 s` / `8.96 s`) | Single-pass 21 s ANE evaluation | Covers 100% of live dictation ticks (6 s bounded window) in **6.5–12.8 ms**, avoids the 54 ms `T=264` ANE throughput cliff, and cuts boot compile time in half. |
-| **ANE SiLU/sigmoid: `0.5·tanh(0.5·x)+0.5` vs native MIL ops** | Rewritten overflow-proof `tanh` identity | ~0.5 ms per eval | Native ANE SiLU/sigmoid error (up to `0.0146`) is amplified ~200× by BatchNorm-folded depthwise convs; the `tanh` rewrite cuts drift to weight-quantization floor with 100% token parity. |
-| **Decoders: CPU INT8 NEON SDOT vs GPU** | Per-row symmetric INT8 on P-core L2 (`12–18 MB`) | FP32 decoder weights | Greedy TDT/autoregressive steps are tiny GEMVs where GPU command-buffer sync dominates. Keeping weights inside one 16 MB P-core L2 cuts Parakeet decode **3.6×** and Whistle **1.8×**. |
-| **Streaming edits: LocalAgreement-2 vs retraction** | Monotone commit (never sends synthetic Backspaces) | Instant emission of the very last unfinished word | Synthetic Backspaces corrupt terminals, Vim modes, and undo stacks. Holding the tail for 2 ticks (or 450 ms pause) while showing uncommitted words immediately in the HUD avoids every retraction hazard. |
-| **Text injection: `CGEvent` Unicode vs clipboard** | `CGEventKeyboardSetUnicodeString` | Zero-permission paste shortcuts | Never touches or clobbers system pasteboard / Raycast / Alfred / CopyClip history, while preserving UTF-16 surrogate pairs and combining marks. |
-| **Silence gating: `-40 dBFS` energy floor vs neural VAD** | Deterministic 100 ms max-frame RMS gate | Speech-vs-music classification | Zero extra model/RAM/latency; prevents per-utterance mel normalization from amplifying `-55..-45 dBFS` room tone into hallucinations. |
+- **Default on ANE (`parakeet-ane`) over MLX GPU:** Pays a one-time `9.1 s` compile at daemon boot (vs `0.3 s` for MLX) so every live dictation tick runs in `9–21 ms` with **0% Metal GPU load**, leaving the GPU free for local LLMs. Pass `--backend parakeet-mlx` for fast one-shot CLI runs without a daemon.
+- **Two shared-weight ANE buckets (`T=32`, `T=112`) + `8.8 s` quiet-point chunking:** Covers all live dictation ticks (`6 s` bounded window) in `6.5–12.8 ms`, avoids the `54 ms` `T=264` ANE throughput cliff, and halves boot compile time.
+- **Rewritten ANE SiLU/sigmoid (`0.5·tanh(0.5·x)+0.5`):** Costs ~`0.5 ms` vs native MIL ops, avoids native ANE approximation error (amplified ~200× by BatchNorm-folded depthwise convs), and stays overflow-proof in FP16 for **100% token parity**.
+- **CPU INT8 NEON SDOT decoders over GPU:** Greedy TDT/autoregressive decoding is tiny GEMVs where GPU command-buffer sync dominates. Keeping `12–18 MB` of INT8 weights inside one 16 MB P-core L2 cuts Parakeet decode **3.6×** and Whistle **1.8×**.
+- **LocalAgreement-2 monotone commit (no Backspaces):** Holds the last unfinished word for 2 ticks (or `450 ms` pause) rather than sending synthetic Backspaces that corrupt terminals, Vim modes, and undo stacks; uncommitted words appear immediately in the HUD.
+- **`CGEvent` Unicode typing + `-40 dBFS` RMS gate:** Injects UTF-8 directly at the cursor without touching clipboard history, and blocks room-tone hallucinations with zero extra neural VAD model.
 
 ## Configuration
 
