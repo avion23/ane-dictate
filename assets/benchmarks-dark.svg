@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 284" width="760" height="284" fill="none" role="img" aria-label="Apple M4 Max end-to-end latency benchmark chart">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 314" width="760" height="314" fill="none" role="img" aria-label="Apple M4 Max end-to-end latency benchmark chart">
   <!-- Background card -->
-  <rect x="0.5" y="0.5" width="759" height="283" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <rect x="0.5" y="0.5" width="759" height="313" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
 
   <!-- Header & Legend -->
   <text x="20" y="30" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, sans-serif" font-size="14" font-weight="600">Apple M4 Max — Warm End-to-End Latency</text>
@@ -17,35 +17,35 @@
   <text x="638" y="29" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">Python FP32</text>
 
   <!-- Subtle vertical gridlines (x=224 is 0 ms; 4.1 px/ms -> 25=326.5, 50=429, 75=531.5, 100=634) -->
-  <line x1="224" y1="62" x2="224" y2="254" stroke="#30363D" stroke-width="1"/>
-  <line x1="326.5" y1="62" x2="326.5" y2="254" stroke="#21262D" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="429" y1="62" x2="429" y2="254" stroke="#21262D" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="531.5" y1="62" x2="531.5" y2="254" stroke="#21262D" stroke-width="1" stroke-dasharray="3 3"/>
-  <line x1="634" y1="62" x2="634" y2="254" stroke="#21262D" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="224" y1="62" x2="224" y2="286" stroke="#30363D" stroke-width="1"/>
+  <line x1="326.5" y1="62" x2="326.5" y2="286" stroke="#21262D" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="429" y1="62" x2="429" y2="286" stroke="#21262D" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="531.5" y1="62" x2="531.5" y2="286" stroke="#21262D" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="634" y1="62" x2="634" y2="286" stroke="#21262D" stroke-width="1" stroke-dasharray="3 3"/>
 
   <!-- Group 1: 7.4 s clip (say_en) -->
   <text x="20" y="75" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">7.4 s CLIP (say_en)</text>
 
-  <!-- Row 1: Whistle 17.2 ms (3.2 ANE = 13.1px, 13.8 CPU = 56.6px -> 70.5px total) -->
-  <text x="214" y="99" text-anchor="end" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="500">Whistle (ANE + INT8)</text>
-  <rect x="224" y="86" width="13.5" height="17" rx="3" fill="#30D158"/>
-  <rect x="236" y="86" width="58.5" height="17" rx="3" fill="#7C7AFF"/>
-  <text x="303" y="99" fill="#30D158" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">17.2 ms</text>
-  <text x="359" y="99" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">5.8×</text>
+  <!-- Row 1: Parakeet ANE q8 (default) 20.5 ms (12.8 ANE = 52.5px, 7.7 CPU = 31.6px -> 84.1px) -->
+  <text x="214" y="99" text-anchor="end" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">Parakeet ANE q8 (default)</text>
+  <rect x="224" y="86" width="52.5" height="17" rx="3" fill="#30D158"/>
+  <rect x="275" y="86" width="33.1" height="17" rx="3" fill="#7C7AFF"/>
+  <text x="317" y="99" fill="#30D158" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">20.5 ms</text>
+  <text x="373" y="99" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">4.8× · 0% GPU · 100% parity</text>
 
-  <!-- Row 2: Parakeet q8 21.3 ms (17.3 GPU = 70.9px, 3.9 CPU = 16.0px -> 87.3px total) -->
-  <text x="214" y="125" text-anchor="end" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">Parakeet q8 (default)</text>
-  <rect x="224" y="112" width="71" height="17" rx="3" fill="#0A84FF"/>
-  <rect x="293.5" y="112" width="17.8" height="17" rx="3" fill="#7C7AFF"/>
-  <text x="320" y="125" fill="#58A6FF" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">21.3 ms</text>
-  <text x="376" y="125" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">4.6× · 100% parity</text>
+  <!-- Row 2: Parakeet MLX q8 20.3 ms (16.8 GPU = 68.9px, 3.5 CPU = 14.3px -> 83.2px) -->
+  <text x="214" y="125" text-anchor="end" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="500">Parakeet MLX q8 (GPU)</text>
+  <rect x="224" y="112" width="68.9" height="17" rx="3" fill="#0A84FF"/>
+  <rect x="291.5" y="112" width="15.7" height="17" rx="3" fill="#7C7AFF"/>
+  <text x="316" y="125" fill="#58A6FF" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">20.3 ms</text>
+  <text x="372" y="125" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">4.9× · 0.3 s boot</text>
 
-  <!-- Row 3: Parakeet fp16 26.2 ms (22.3 GPU = 91.4px, 3.9 CPU = 16.0px -> 107.4px total) -->
-  <text x="214" y="151" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12">Parakeet fp16 (MLX)</text>
-  <rect x="224" y="138" width="91.5" height="17" rx="3" fill="#0A84FF" opacity="0.72"/>
-  <rect x="314" y="138" width="17.4" height="17" rx="3" fill="#7C7AFF"/>
-  <text x="340" y="151" fill="#C9D1D9" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="500">26.2 ms</text>
-  <text x="396" y="151" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">3.8×</text>
+  <!-- Row 3: Whistle 17.1 ms (3.0 ANE = 12.3px, 14.1 CPU = 57.8px -> 70.1px) -->
+  <text x="214" y="151" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12">Whistle (ANE + INT8)</text>
+  <rect x="224" y="138" width="12.5" height="17" rx="3" fill="#30D158" opacity="0.8"/>
+  <rect x="235" y="138" width="59.1" height="17" rx="3" fill="#7C7AFF"/>
+  <text x="303" y="151" fill="#C9D1D9" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="500">17.1 ms</text>
+  <text x="359" y="151" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">5.8× · 245 MB · 7 langs</text>
 
   <!-- Row 4: Python parakeet-mlx 99.1 ms (406.3px) -->
   <text x="214" y="177" text-anchor="end" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12">Python parakeet-mlx</text>
@@ -59,24 +59,31 @@
   <!-- Group 2: 20.9 s clip (long_en) -->
   <text x="20" y="210" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4">20.9 s CLIP (long_en)</text>
 
-  <!-- Row 5: Parakeet q8 56.8 ms (44.8 GPU = 183.7px, 12.1 CPU = 49.6px -> 233px total) -->
-  <text x="214" y="232" text-anchor="end" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">Parakeet q8 (default)</text>
-  <rect x="224" y="219" width="183.7" height="17" rx="3" fill="#0A84FF"/>
-  <rect x="406" y="219" width="51" height="17" rx="3" fill="#7C7AFF"/>
-  <text x="466" y="232" fill="#58A6FF" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">56.8 ms</text>
-  <text x="524" y="232" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">0.0027× RTF</text>
+  <!-- Row 5: Parakeet ANE q8 61.4 ms (38.3 ANE = 157px, 23.1 CPU = 94.7px -> 251.7px) -->
+  <text x="214" y="232" text-anchor="end" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">Parakeet ANE q8 (default)</text>
+  <rect x="224" y="219" width="157" height="17" rx="3" fill="#30D158"/>
+  <rect x="379.5" y="219" width="96.2" height="17" rx="3" fill="#7C7AFF"/>
+  <text x="485" y="232" fill="#30D158" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">61.4 ms</text>
+  <text x="543" y="232" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">0.0029× · 0% GPU</text>
 
-  <!-- Row 6: Whistle 58.7 ms (10.6 ANE = 43.5px, 47.2 CPU = 193.5px -> 240.7px total) -->
-  <text x="214" y="256" text-anchor="end" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="500">Whistle (ANE + INT8)</text>
-  <rect x="224" y="243" width="44" height="17" rx="3" fill="#30D158"/>
-  <rect x="266.5" y="243" width="198" height="17" rx="3" fill="#7C7AFF"/>
-  <text x="473" y="256" fill="#30D158" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">58.7 ms</text>
-  <text x="531" y="256" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">0.0028× RTF</text>
+  <!-- Row 6: Parakeet MLX q8 53.4 ms (42.3 GPU = 173.4px, 11.1 CPU = 45.5px -> 218.9px) -->
+  <text x="214" y="258" text-anchor="end" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="500">Parakeet MLX q8 (GPU)</text>
+  <rect x="224" y="245" width="173.4" height="17" rx="3" fill="#0A84FF"/>
+  <rect x="396" y="245" width="46.9" height="17" rx="3" fill="#7C7AFF"/>
+  <text x="452" y="258" fill="#58A6FF" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">53.4 ms</text>
+  <text x="510" y="258" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">0.0025× RTF</text>
+
+  <!-- Row 7: Whistle 58.5 ms (10.9 ANE = 44.7px, 47.6 CPU = 195.2px -> 239.9px) -->
+  <text x="214" y="284" text-anchor="end" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12">Whistle (ANE + INT8)</text>
+  <rect x="224" y="271" width="44.7" height="17" rx="3" fill="#30D158" opacity="0.8"/>
+  <rect x="267.5" y="271" width="196.4" height="17" rx="3" fill="#7C7AFF"/>
+  <text x="473" y="284" fill="#C9D1D9" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="500">58.5 ms</text>
+  <text x="531" y="284" fill="#8B949E" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5">0.0028× RTF</text>
 
   <!-- X-axis labels -->
-  <text x="224" y="274" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">0</text>
-  <text x="326.5" y="274" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">25 ms</text>
-  <text x="429" y="274" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">50 ms</text>
-  <text x="531.5" y="274" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">75 ms</text>
-  <text x="634" y="274" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">100 ms</text>
+  <text x="224" y="304" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">0</text>
+  <text x="326.5" y="304" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">25 ms</text>
+  <text x="429" y="304" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">50 ms</text>
+  <text x="531.5" y="304" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">75 ms</text>
+  <text x="634" y="304" text-anchor="middle" fill="#6E7681" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10">100 ms</text>
 </svg>
