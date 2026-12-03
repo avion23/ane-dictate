@@ -1,5 +1,5 @@
 class AneDictate < Formula
-  desc "Local live dictation for Apple silicon (Parakeet TDT via MLX + Whistle on ANE)"
+  desc "Local live dictation for Apple silicon (Parakeet TDT on ANE/MLX + Whistle on ANE)"
   homepage "https://github.com/avion23/ane-dictate"
   url "https://github.com/avion23/ane-dictate/archive/refs/tags/v0.7.1.tar.gz"
   sha256 "5ea20393704b78f9a88f9bc274cd05bc590e4b6fb829e0e13829a251269e3d28"
@@ -12,8 +12,8 @@ class AneDictate < Formula
   depends_on "mlx"
 
   resource "ane-native" do
-    url "https://github.com/avion23/ane-native/archive/bbca4b4d22712a670e1c54baa832d9350f84440e.tar.gz"
-    sha256 "3bd754b0279445cc17ef25846d9b1b12d250238077df5c4976dc1acbb84e454d"
+    url "https://github.com/avion23/ane-native/archive/68426f1dc3819e5149eeeae43b5a0adbf17b75b0.tar.gz"
+    sha256 "5c2f592bae0f5cec339fc08debb6980124c38af766d7e3d9941ba1ae542be1e9"
   end
 
   def install

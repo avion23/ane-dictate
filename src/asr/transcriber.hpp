@@ -16,7 +16,7 @@ class Transcriber {
     };
 
     virtual ~Transcriber() = default;
-    // Transcribes clips longer than max_piece_samples in pieces cut at the quietest point of the last 8 s of each 30 s
+    // Transcribes clips longer than max_chunk_samples() in pieces cut at the quietest point near the end of each
     // window, joined by a space; the text is one line. Parakeet detects the language itself and ignores `language`.
     std::string operator()(const std::vector<float> &samples, Language language);
     // Single-window transcription (n <= max_piece_samples) returning words with end timestamps and logit confidences.
@@ -26,6 +26,8 @@ class Transcriber {
     virtual const char *encoder_device() const = 0;
 
   protected:
+    // Preferred chunk ceiling for operator(); defaults to max_piece_samples (30 s).
+    virtual size_t max_chunk_samples() const { return max_piece_samples; }
     // One piece of 1 to max_piece_samples samples; adds its stages to timing_.
     virtual std::string transcribe(const float *samples, size_t n, Language language) = 0;
     virtual std::vector<Word> transcribe_words(const float *samples, size_t n, Language language);

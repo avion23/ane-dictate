@@ -21,11 +21,7 @@
 namespace {
 namespace fs = std::filesystem;
 
-#ifdef ANE_DICTATE_MLX
-constexpr char default_backend[] = "parakeet";
-#else
-constexpr char default_backend[] = "whistle";
-#endif
+constexpr char default_backend[] = "parakeet-ane";
 
 constexpr char usage[] =
     "usage: ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--no-hotkey]\n"
@@ -39,9 +35,10 @@ constexpr char usage[] =
     "  between 'start' and 'stop'. Unless --no-hotkey, F18 or Ctrl+Cmd+D toggles live dictation typed at the\n"
     "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches and SHA-256-verifies Parakeet\n"
     "  TDT 0.6B v3 weights. 'doctor' checks models, daemon, and Accessibility permission.\n"
-    "  B: parakeet (Parakeet TDT 0.6B v3 on GPU via MLX + CPU INT8 decoder, default) or whistle (Whistle on ANE);\n"
-    "  defaults to $ANE_DICTATE_BACKEND. P: q8 (default), fp16 or q4 weights, parakeet only; defaults to\n"
-    "  $ANE_DICTATE_PRECISION.\n"
+    "  B: parakeet-ane (Parakeet TDT 0.6B v3 on ANE + CPU INT8, 0% GPU, default; alias: parakeet),\n"
+    "     parakeet-mlx (Parakeet TDT 0.6B v3 on GPU via MLX + CPU INT8), or whistle (Whistle on ANE);\n"
+    "     defaults to $ANE_DICTATE_BACKEND.\n"
+    "  P: q8 (default), fp16, or q4 (parakeet-mlx only); defaults to $ANE_DICTATE_PRECISION.\n"
     "  LANG: auto (default), en, de, fr, es, it, nl, pl. Parakeet detects 25 European languages itself and\n"
     "  ignores a fixed LANG.\n"
     "  --model defaults to $ANE_DICTATE_MODEL, config, or ~/Library/Application Support/ane-dictate/{parakeet|model}.\n"
@@ -61,7 +58,7 @@ struct Args {
     Command command;
     std::string model, socket, lang, clip, backend_name, precision_name;
     bool hotkeys = true, explicit_model = false, explicit_no_hotkey = false;
-    dictate::Backend backend = dictate::Backend::parakeet;
+    dictate::Backend backend = dictate::Backend::parakeet_ane;
     dictate::Precision precision = dictate::Precision::q8;
     dictate::Config config{};
 };
@@ -96,10 +93,11 @@ std::string default_model_dir(const char *subdir) {
 
 const char *model_subdir(dictate::Backend backend) {
     switch (backend) {
+    case dictate::Backend::parakeet_ane:
+    case dictate::Backend::parakeet_mlx:
+        return "parakeet";
     case dictate::Backend::whistle:
         return "model";
-    case dictate::Backend::parakeet:
-        return "parakeet";
     }
     throw std::logic_error("unknown backend");
 }
@@ -160,7 +158,7 @@ Args parse(int argc, char **argv) {
         throw Usage("transcribe needs a WAV file");
     a.config = dictate::load_config();
     if (a.config.backend && !dictate::parse_backend(*a.config.backend))
-        throw std::runtime_error(a.config.path + ": backend expects whistle or parakeet");
+        throw std::runtime_error(a.config.path + ": backend expects parakeet-ane, parakeet-mlx or whistle");
     if (a.config.precision && !dictate::parse_precision(*a.config.precision))
         throw std::runtime_error(a.config.path + ": precision expects fp16, q8 or q4");
     if (a.config.lang && !dictate::parse_language(*a.config.lang))
@@ -175,19 +173,20 @@ Args parse(int argc, char **argv) {
     const auto backend_choice =
         dictate::parse_backend(a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
     if (!backend_choice)
-        throw Usage("--backend expects whistle or parakeet");
+        throw Usage("--backend expects parakeet-ane, parakeet-mlx or whistle");
     a.backend = *backend_choice;
     if (a.backend == dictate::Backend::whistle) {
         if (!a.precision_name.empty())
-            throw Usage("--precision applies only to --backend parakeet");
+            throw Usage("--precision applies only to Parakeet backends");
         a.precision = dictate::Precision::fp16;
-    }
-    if (a.backend == dictate::Backend::parakeet) {
+    } else {
         const std::string precision_fallback = a.config.precision.value_or("q8");
         const auto precision_choice = dictate::parse_precision(
             a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", precision_fallback) : a.precision_name);
         if (!precision_choice)
             throw Usage("--precision expects fp16, q8 or q4");
+        if (a.backend == dictate::Backend::parakeet_ane && *precision_choice == dictate::Precision::q4)
+            throw Usage("--precision q4 is supported only with --backend parakeet-mlx");
         a.precision = *precision_choice;
     }
     if (a.model.empty() && (spec->options & model)) {
@@ -230,9 +229,11 @@ void doctor(const Args &a) {
     std::printf("config:        %s (%s)\n", a.config.path.empty() ? "(none)" : a.config.path.c_str(),
                 a.config.loaded ? "loaded" : "not set, using defaults");
 #ifdef ANE_DICTATE_MLX
-    std::printf("backends:      parakeet (MLX GPU + CPU INT8, default), whistle (ANE + CPU INT8)\n");
+    std::printf(
+        "backends:      parakeet-ane (ANE + CPU INT8, 0%% GPU, default), parakeet-mlx (MLX GPU + CPU INT8), whistle (ANE + CPU INT8)\n");
 #else
-    std::printf("backends:      whistle (ANE + CPU INT8, default; built without MLX)\n");
+    std::printf(
+        "backends:      parakeet-ane (ANE + CPU INT8, 0%% GPU, default), whistle (ANE + CPU INT8; built without MLX)\n");
 #endif
     const fs::path parakeet_dir = default_model_dir("parakeet");
     const bool has_parakeet =

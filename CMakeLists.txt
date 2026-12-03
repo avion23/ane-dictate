@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ane_dictate VERSION 0.7.1 LANGUAGES CXX OBJCXX)
+project(ane_dictate VERSION 0.8.0 LANGUAGES CXX OBJCXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "ane-dictate requires macOS on Apple silicon (arm64)")
 endif()
@@ -21,7 +21,7 @@ if(ANE_NATIVE_SOURCE_DIR)
 endif()
 FetchContent_Declare(ane_native
   GIT_REPOSITORY https://github.com/avion23/ane-native.git
-  GIT_TAG bbca4b4d22712a670e1c54baa832d9350f84440e
+  GIT_TAG 68426f1dc3819e5149eeeae43b5a0adbf17b75b0
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(ane_native)
 # Homebrew configures with CMAKE_BUILD_TYPE=None, which carries no optimization flags; the decoders are several times
@@ -30,14 +30,14 @@ set(release_flags $<$<OR:$<CONFIG:None>,$<CONFIG:>>:-O3 -DNDEBUG>)
 set(strict_flags -Wall -Wextra -Wpedantic ${release_flags})
 target_compile_options(ane_native PRIVATE ${release_flags})
 
-option(ANE_DICTATE_MLX "Enable MLX Parakeet backend" ON)
+option(ANE_DICTATE_MLX "Enable optional MLX GPU Parakeet backend" ON)
 if(ANE_DICTATE_MLX)
   if(EXISTS /opt/homebrew/opt/mlx)
     list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/mlx)
   endif()
   find_package(MLX CONFIG QUIET)
   if(NOT MLX_FOUND)
-    message(WARNING "MLX not found (brew install mlx, or set CMAKE_PREFIX_PATH); building without the Parakeet backend")
+    message(WARNING "MLX not found (brew install mlx, or set CMAKE_PREFIX_PATH); building without parakeet-mlx (parakeet-ane remains default)")
   endif()
 endif()
 
@@ -67,24 +67,38 @@ target_compile_options(dictate_whistle PRIVATE ${strict_flags})
 target_compile_definitions(dictate_whistle PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_whistle PUBLIC dictate_core PRIVATE dictate_int8 ane::ane_native "-framework Accelerate")
 
-# 3b. Parakeet TDT 0.6B v3 MLX GPU + CPU INT8 backend (optional C++20 module).
+# 3b. Shared Parakeet core: safetensors reader, Accelerate mel, CPU INT8 TDT decoder, SentencePiece detokenizer.
+add_library(dictate_parakeet_core STATIC src/asr/parakeet/common.cpp)
+target_include_directories(dictate_parakeet_core PUBLIC src)
+target_compile_options(dictate_parakeet_core PRIVATE ${strict_flags})
+target_compile_definitions(dictate_parakeet_core PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_parakeet_core PUBLIC dictate_core dictate_int8 PRIVATE "-framework Accelerate")
+
+# 3c. Parakeet TDT 0.6B v3 ANE backend (default; 0% GPU, MIL 1.3 W8A16/FP16 FastConformer on ANE + CPU INT8 decoder).
+add_library(dictate_parakeet_ane STATIC src/asr/parakeet/parakeet_ane.cpp)
+target_include_directories(dictate_parakeet_ane PUBLIC src)
+target_compile_options(dictate_parakeet_ane PRIVATE ${strict_flags})
+target_compile_definitions(dictate_parakeet_ane PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_parakeet_ane PUBLIC dictate_core PRIVATE dictate_parakeet_core ane::ane_native "-framework Accelerate")
+
+# 3d. Parakeet TDT 0.6B v3 MLX GPU backend (optional C++20 module).
 if(ANE_DICTATE_MLX AND MLX_FOUND)
-  add_library(dictate_parakeet STATIC src/asr/parakeet/parakeet_mlx.cpp)
-  target_include_directories(dictate_parakeet PUBLIC src)
-  target_compile_features(dictate_parakeet PRIVATE cxx_std_20)
-  target_compile_options(dictate_parakeet PRIVATE ${strict_flags})
-  target_compile_definitions(dictate_parakeet PRIVATE ACCELERATE_NEW_LAPACK)
-  target_link_libraries(dictate_parakeet PUBLIC dictate_core PRIVATE dictate_int8 mlx "-framework Accelerate")
+  add_library(dictate_parakeet_mlx STATIC src/asr/parakeet/parakeet_mlx.cpp)
+  target_include_directories(dictate_parakeet_mlx PUBLIC src)
+  target_compile_features(dictate_parakeet_mlx PRIVATE cxx_std_20)
+  target_compile_options(dictate_parakeet_mlx PRIVATE ${strict_flags})
+  target_compile_definitions(dictate_parakeet_mlx PRIVATE ACCELERATE_NEW_LAPACK)
+  target_link_libraries(dictate_parakeet_mlx PUBLIC dictate_core PRIVATE dictate_parakeet_core mlx "-framework Accelerate")
 endif()
 
-# 3. ASR facade: 30 s quiet-point chunking and backend factory.
+# 3. ASR facade: quiet-point chunking and backend factory.
 add_library(dictate_asr STATIC src/asr/transcriber.cpp)
 target_include_directories(dictate_asr PUBLIC src)
 target_compile_options(dictate_asr PRIVATE ${strict_flags})
 target_compile_definitions(dictate_asr PRIVATE ACCELERATE_NEW_LAPACK)
-target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle "-framework Accelerate")
-if(TARGET dictate_parakeet)
-  target_link_libraries(dictate_asr PRIVATE dictate_parakeet)
+target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle dictate_parakeet_ane "-framework Accelerate")
+if(TARGET dictate_parakeet_mlx)
+  target_link_libraries(dictate_asr PRIVATE dictate_parakeet_mlx)
   target_compile_definitions(dictate_asr PUBLIC ANE_DICTATE_MLX=1)
 endif()
 
@@ -115,7 +129,7 @@ add_executable(ane-dictate
 target_compile_options(ane-dictate PRIVATE ${strict_flags})
 target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ane-dictate PRIVATE dictate_daemon)
-if(TARGET dictate_parakeet)
+if(TARGET dictate_parakeet_mlx)
   # libmlx.dylib loads mlx.metallib from its own directory; the installed binary finds both there.
   set_target_properties(ane-dictate PROPERTIES INSTALL_RPATH "${MLX_LIBRARY_DIRS}")
 endif()
@@ -150,6 +164,11 @@ add_executable(int8-gemv-test tests/int8_gemv_test.cpp)
 target_compile_options(int8-gemv-test PRIVATE ${strict_flags})
 target_link_libraries(int8-gemv-test PRIVATE dictate_int8)
 add_test(NAME int8_gemv COMMAND int8-gemv-test)
+
+add_executable(parakeet-core-test tests/parakeet_core_test.cpp)
+target_compile_options(parakeet-core-test PRIVATE ${strict_flags})
+target_link_libraries(parakeet-core-test PRIVATE dictate_parakeet_core)
+add_test(NAME parakeet_core COMMAND parakeet-core-test)
 
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES scripts/export.py scripts/ir.py scripts/reference.py scripts/keymap.py

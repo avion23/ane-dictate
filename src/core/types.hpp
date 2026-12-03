@@ -7,7 +7,7 @@
 #include <string_view>
 
 namespace dictate {
-enum class Backend : uint8_t { whistle, parakeet };
+enum class Backend : uint8_t { parakeet_ane, parakeet_mlx, whistle };
 enum class Precision : uint8_t { fp16, q8, q4 };
 enum class Language : uint8_t { en, de, fr, es, it, nl, pl, detect };
 
@@ -15,7 +15,7 @@ inline constexpr std::array<std::string_view, 7> language_codes{"en", "de", "fr"
 
 inline constexpr size_t sample_rate = 16000;
 inline constexpr size_t max_record_samples = 5 * 60 * sample_rate;
-// Every backend transcribes at most this much audio in one pass.
+// Every backend transcribes at most this much audio in one pass (backends with tighter buckets may chunk earlier).
 inline constexpr size_t max_piece_samples = 30 * sample_rate;
 
 // One recognized word with optional end timestamp (16 kHz samples from window start; 0 if unavailable) and token
@@ -27,10 +27,12 @@ struct Word {
 };
 
 inline std::optional<Backend> parse_backend(std::string_view name) {
+    if (name == "parakeet-ane" || name == "parakeet")
+        return Backend::parakeet_ane;
+    if (name == "parakeet-mlx")
+        return Backend::parakeet_mlx;
     if (name == "whistle")
         return Backend::whistle;
-    if (name == "parakeet")
-        return Backend::parakeet;
     return std::nullopt;
 }
 

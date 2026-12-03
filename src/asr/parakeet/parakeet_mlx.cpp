@@ -1,6 +1,7 @@
 #include "asr/parakeet/parakeet_mlx.hpp"
 
 #include "asr/int8_gemv.hpp"
+#include "asr/parakeet/common.hpp"
 
 #include <mlx/mlx.h>
 
@@ -12,7 +13,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -23,19 +23,8 @@
 namespace dictate {
 namespace {
 namespace mx = mlx::core;
+using namespace parakeet;
 
-// Preprocessor, encoder and decoder geometry of parakeet-tdt-0.6b-v3 (config.json); load() checks every tensor shape.
-constexpr int mels = 128, n_fft = 512, window = 400, hop = 160, bins = n_fft / 2 + 1;
-constexpr float preemphasis = 0.97f, log_guard = 1e-5f, norm_eps = 1e-5f;
-constexpr int d_model = 1024, heads = 8, head_dim = d_model / heads, layers = 24, ff_dim = 4 * d_model, kernel = 9;
-constexpr int sub_channels = 256, sub_freq = mels / 8, max_pos_t = 400;
-static_assert(((max_piece_samples + n_fft - window + hop) / hop + 7) / 8 <= max_pos_t,
-              "max_pos_t must cover max_piece_samples after 8x subsampling");
-constexpr int pred_dim = 640, joint_dim = 640, vocab = 8192, blank = vocab, lstm_layers = 2;
-constexpr std::array<int, 5> durations{0, 1, 2, 3, 4};
-constexpr int outputs = vocab + 1 + int(durations.size());
-// Greedy TDT moves on one frame after this many symbols without advancing (decoding.greedy.max_symbols).
-constexpr int max_symbols = 10;
 constexpr int group_size = 64;
 constexpr auto compute = mx::float16;
 constexpr size_t cache_limit = 64ULL << 20;
@@ -169,82 +158,19 @@ std::vector<float16_t> halves(mx::array a) {
     return {a.data<float16_t>(), a.data<float16_t>() + a.size()};
 }
 
-// The prediction and joint networks on the CPU. A greedy TDT step is a few matrix-vector products whose result picks
-// the next step, so on the GPU every token cost one command buffer and a wait (0.33 ms) for 12 M multiply-adds.
-// As per-row INT8 the weights (~12 MB) stay inside one 16 MB P-core L2 cache and run via NEON SDOT across cores.
-struct Decoder {
-    std::vector<float16_t> embed; // [vocab + 1][pred_dim]
-    std::array<Matrix8, lstm_layers> lstm;
-    Matrix8 pred, out; // joint.pred [joint_dim][pred_dim], joint.joint_net.2 [outputs][joint_dim]
-};
-
-// librosa's Slaney mel filter bank [mels][bins] as parakeet-mlx builds it: triangles rounded to float32, then scaled.
-std::vector<float> slaney_filterbank() {
-    constexpr double sp = 200.0 / 3, min_log_hz = 1000, min_log_mel = min_log_hz / sp;
-    const double log_step = std::log(6.4) / 27;
-    const auto to_mel = [&](double hz) {
-        return hz >= min_log_hz ? min_log_mel + std::log(hz / min_log_hz) / log_step : hz / sp;
-    };
-    const auto to_hz = [&](double m) {
-        return m >= min_log_mel ? min_log_hz * std::exp(log_step * (m - min_log_mel)) : sp * m;
-    };
-    std::array<double, mels + 2> edges{};
-    const double top = to_mel(8000), step = top / double(mels + 1);
-    for (int i = 0; i < mels + 2; ++i)
-        edges[size_t(i)] = to_hz(i == mels + 1 ? top : double(i) * step);
-    std::vector<float> bank(size_t(mels) * bins);
-    for (int m = 0; m < mels; ++m) {
-        const double lo = edges[size_t(m)], mid = edges[size_t(m) + 1], hi = edges[size_t(m) + 2];
-        for (int k = 0; k < bins; ++k) {
-            const double f = double(k) * 16000.0 / n_fft;
-            const double rising = (f - lo) / (mid - lo), falling = (hi - f) / (hi - mid);
-            const float w = float(std::max(0.0, std::min(rising, falling)));
-            bank[size_t(m) * bins + size_t(k)] = float(double(w) * (2.0 / (hi - lo)));
-        }
-    }
-    return bank;
-}
-
 struct Model {
     mx::array filterbank, window, pos_table; // pos_table: [1][2*max_pos_t-1][d_model], pre-scaled by 1/sqrt(head_dim)
     std::vector<mx::array> sub_weight, sub_bias; // pre_encode.conv.{0,2,3,5,6}
     Linear sub_out;
     std::vector<Layer> layers;
     Linear joint_enc;
-    Decoder decoder;
+    TdtDecoder decoder;
     std::vector<std::string> pieces;
 };
 
-std::vector<std::string> read_pieces(const std::string &path) {
-    std::ifstream file(path);
-    if (!file)
-        throw std::runtime_error(path + ": cannot open");
-    std::vector<std::string> pieces;
-    for (std::string line; std::getline(file, line);)
-        pieces.push_back(line.substr(0, line.find('\t')));
-    if (pieces.size() != size_t(vocab))
-        throw std::runtime_error(path + ": expected " + std::to_string(vocab) + " pieces");
-    return pieces;
-}
-
-// Periodic Hann of `window` samples, zero-padded at the end to n_fft.
-mx::array hann() {
-    std::vector<float> w(n_fft, 0.f);
-    for (int i = 0; i < window; ++i)
-        w[size_t(i)] = float(0.5 - 0.5 * std::cos(2 * M_PI * i / window));
-    return mx::array(w.data(), {n_fft}, mx::float32);
-}
-
-// Relative positions T-1 .. -(T-1) as sinusoids [1][2T-1][d_model], pre-scaled by 1/sqrt(head_dim).
 mx::array build_positions(int t) {
-    const float inv_sqrt_d = 1.f / std::sqrt(float(head_dim));
-    const auto position = mx::expand_dims(mx::arange(double(t - 1), double(-t), -1.0, mx::float32), 1);
-    const auto inverse =
-        mx::exp(mx::arange(0.0, double(d_model), 2.0, mx::float32) * mx::array(float(-std::log(10000.0) / d_model)));
-    const auto angle = position * inverse;
-    const auto table = mx::astype(
-        mx::reshape(mx::stack({mx::sin(angle), mx::cos(angle)}, -1), {1, 2 * t - 1, d_model}) * mx::array(inv_sqrt_d),
-        compute);
+    const auto table_f32 = relative_positions(t);
+    auto table = mx::astype(mx::array(table_f32.data(), {1, 2 * t - 1, d_model}, mx::float32), compute);
     mx::eval(table);
     return table;
 }
@@ -331,7 +257,7 @@ Model load(const std::string &dir, Precision precision) {
         mx::eval(batch);
     }
 
-    Decoder decoder;
+    TdtDecoder decoder;
     decoder.embed = halves(w.take("decoder.prediction.embed.weight", {vocab + 1, pred_dim}));
     for (int i = 0; i < lstm_layers; ++i) {
         const auto p = "decoder.prediction.dec_rnn.lstm." + std::to_string(i) + ".";
@@ -349,8 +275,9 @@ Model load(const std::string &dir, Precision precision) {
     w.check_consumed();
     mx::set_cache_limit(cache_limit);
     const auto bank = slaney_filterbank();
+    const auto win = hann_window();
     return Model{mx::array(bank.data(), {mels, bins}, mx::float32),
-                 hann(),
+                 mx::array(win.data(), {n_fft}, mx::float32),
                  build_positions(max_pos_t),
                  std::move(sub_weight),
                  std::move(sub_bias),
@@ -361,7 +288,7 @@ Model load(const std::string &dir, Precision precision) {
                  read_pieces(dir + "/tokenizer.vocab")};
 }
 
-class Parakeet final : public Transcriber {
+class ParakeetMlx final : public Transcriber {
     Model m_;
     size_t lanes_;
     using Compiled = std::function<std::vector<mx::array>(const std::vector<mx::array> &)>;
@@ -422,10 +349,8 @@ class Parakeet final : public Transcriber {
         std::vector<float> padded(total, 0.f);
         float *x = padded.data() + pad;
         x[0] = samples[0];
-        for (int i = 1; i < n; ++i) {
-            const float previous = preemphasis * samples[i - 1];
-            x[i] = samples[i] - previous;
-        }
+        for (int i = 1; i < n; ++i)
+            x[i] = samples[i] - preemphasis * samples[i - 1];
         for (int i = 1; i <= pad; ++i) {
             x[-i] = x[i];
             x[n - 1 + i] = x[n - 1 - i];
@@ -495,171 +420,6 @@ class Parakeet final : public Transcriber {
         return x;
     }
 
-    // Feeds one token embedding through the 2-layer prediction LSTM and joint.pred; h and c are [layer][pred_dim].
-    // sigmoid(x) = (1 + tanh(x / 2)) / 2, so one vectorized tanh covers all four gates.
-    void predict(const float *input, float *h, float *c, float *pred) const {
-        constexpr float half = 0.5f;
-        constexpr int n = pred_dim;
-        std::array<float, 2 * n> xh;
-        std::array<int8_t, 2 * n> qxh;
-        std::array<float, 4 * n> gates;
-        std::array<float, n> squashed;
-        const auto &d = m_.decoder;
-        for (size_t layer = 0; layer < d.lstm.size(); ++layer, h += n, c += n) {
-            std::memcpy(xh.data(), input, sizeof(float) * n);
-            std::memcpy(xh.data() + n, h, sizeof(float) * n);
-            const float xs = simd::quantize_vec(xh.data(), qxh.data(), 2 * n);
-            simd::gemv8(d.lstm[layer], qxh.data(), xs, gates.data(), lanes_);
-            vDSP_vsmul(gates.data(), 1, &half, gates.data(), 1, 2 * n);
-            vDSP_vsmul(gates.data() + 3 * n, 1, &half, gates.data() + 3 * n, 1, n);
-            const int count = 4 * n;
-            vvtanhf(gates.data(), gates.data(), &count);
-            for (int j = 0; j < n; ++j) {
-                const float in = half * gates[size_t(j)] + half, forget = half * gates[size_t(n + j)] + half;
-                c[j] = forget * c[j] + in * gates[size_t(2 * n + j)];
-            }
-            vvtanhf(squashed.data(), c, &n);
-            for (int j = 0; j < n; ++j)
-                h[j] = (half * gates[size_t(3 * n + j)] + half) * squashed[size_t(j)];
-            input = h;
-        }
-        const float xs = simd::quantize_vec(input, qxh.data(), n);
-        simd::gemv8(d.pred, qxh.data(), xs, pred, 1);
-    }
-
-    struct Token {
-        int id, end_frame;
-        float prob;
-    };
-
-    // Greedy TDT decoding as ParakeetTDT.decode_greedy over enc [t][joint_dim], recording frame end and softmax prob.
-    std::vector<Token> decode(const float *enc, int t) const {
-        const auto &d = m_.decoder;
-        std::array<float, lstm_layers * pred_dim> h{}, c{};
-        std::array<float, pred_dim> embed_row{}; // the start symbol embeds to zeros
-        std::array<float, joint_dim> pred, hidden;
-        std::array<int8_t, joint_dim> qhidden;
-        std::array<float, outputs> logits;
-        bool stale = true; // pred is behind the last emitted token
-        std::vector<Token> tokens;
-        for (int step = 0, symbols = 0; step < t;) {
-            if (stale)
-                predict(embed_row.data(), h.data(), c.data(), pred.data());
-            stale = false;
-            constexpr float zero = 0;
-            vDSP_vadd(enc + size_t(step) * joint_dim, 1, pred.data(), 1, hidden.data(), 1, joint_dim);
-            vDSP_vthres(hidden.data(), 1, &zero, hidden.data(), 1, joint_dim);
-            const float hs = simd::quantize_vec(hidden.data(), qhidden.data(), joint_dim);
-            simd::gemv8(d.out, qhidden.data(), hs, logits.data(), lanes_);
-            float best = 0;
-            vDSP_Length id_at = 0;
-            vDSP_maxvi(logits.data(), 1, &best, &id_at, vocab + 1);
-            const int id = int(id_at);
-            const int skip = durations[size_t(std::max_element(logits.begin() + vocab + 1, logits.end()) -
-                                             (logits.begin() + vocab + 1))];
-            if (id != blank) {
-                // Exact softmax probability of the winning token (logits > 12 below best contribute < 6e-6).
-                float sum_exp = 0.f;
-                const float cutoff = best - 12.f;
-                for (int i = 0; i <= vocab; ++i)
-                    if (logits[size_t(i)] > cutoff)
-                        sum_exp += std::exp(logits[size_t(i)] - best);
-                tokens.push_back({id, step + std::max(skip, 1), 1.f / std::max(sum_exp, 1.f)});
-                const float16_t *src = d.embed.data() + size_t(id) * pred_dim;
-                for (size_t i = 0; i < pred_dim; i += 4)
-                    vst1q_f32(embed_row.data() + i, vcvt_f32_f16(vld1_f16(src + i)));
-                stale = true;
-            }
-            step += skip;
-            ++symbols;
-            if (skip != 0)
-                symbols = 0;
-            else if (symbols >= max_symbols) {
-                ++step;
-                symbols = 0;
-            }
-        }
-        return tokens;
-    }
-
-    // SentencePiece pieces with U+2581 as a space and <0xNN> byte fallbacks; a space before . ! ? is dropped (NeMo).
-    // Groups pieces into words carrying end timestamp (80 ms/frame = 1280 samples) and geometric-mean token confidence.
-    std::vector<Word> detokenize_words(const std::vector<Token> &tokens) const {
-        constexpr size_t frame_samples = size_t(hop) * 8; // 1280 samples (80 ms) per encoder frame
-        const auto hex = [](char c) -> int {
-            if (c >= '0' && c <= '9')
-                return c - '0';
-            if (c >= 'A' && c <= 'F')
-                return 10 + (c - 'A');
-            if (c >= 'a' && c <= 'f')
-                return 10 + (c - 'a');
-            return -1;
-        };
-        const auto is_space = [](char c) {
-            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-        };
-        std::vector<Word> words;
-        std::string cur;
-        size_t cur_end = 0;
-        double cur_logp = 0.0;
-        int cur_n = 0;
-        const auto flush_word = [&] {
-            if (cur.empty())
-                return;
-            const float conf = cur_n ? float(std::exp(cur_logp / double(cur_n))) : 1.f;
-            words.push_back({std::move(cur), cur_end, std::clamp(conf, 0.f, 1.f)});
-            cur.clear();
-            cur_end = 0;
-            cur_logp = 0.0;
-            cur_n = 0;
-        };
-        for (const auto &tok : tokens) {
-            const std::string &raw = m_.pieces[size_t(tok.id)];
-            std::string cleaned;
-            if (raw.size() == 6 && raw.rfind("<0x", 0) == 0 && raw[5] == '>') {
-                const int hi = hex(raw[3]), lo = hex(raw[4]);
-                if (hi >= 0 && lo >= 0)
-                    cleaned += static_cast<char>((hi << 4) | lo);
-            }
-            if (cleaned.empty()) {
-                std::string piece;
-                for (size_t at = 0; at < raw.size();) {
-                    if (raw.compare(at, 3, "\xE2\x96\x81") == 0) {
-                        piece += ' ';
-                        at += 3;
-                    } else {
-                        piece += raw[at++];
-                    }
-                }
-                for (size_t i = 0; i < piece.size(); ++i) {
-                    if (is_space(piece[i]) && i + 1 < piece.size() &&
-                        (piece[i + 1] == '.' || piece[i + 1] == '!' || piece[i + 1] == '?'))
-                        continue;
-                    cleaned += piece[i];
-                }
-            }
-            const size_t end_sample = size_t(tok.end_frame) * frame_samples;
-            const double logp = std::log(double(std::max(tok.prob, 1e-6f)));
-            bool counted = false;
-            for (const char c : cleaned) {
-                if (is_space(c)) {
-                    flush_word();
-                    counted = false;
-                } else {
-                    cur += c;
-                    cur_end = end_sample;
-                    if (!counted) {
-                        cur_logp += logp;
-                        ++cur_n;
-                        counted = true;
-                    }
-                }
-            }
-        }
-        flush_word();
-        return words;
-    }
-
   protected:
     std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
         // Reflect padding needs more than n_fft / 2 samples; 32 ms holds no word.
@@ -677,7 +437,7 @@ class Parakeet final : public Transcriber {
         if (!std::isfinite(finite_check))
             throw std::runtime_error("non-finite encoder output");
         const auto t2 = Clock::now();
-        auto words = detokenize_words(decode(enc.data<float>(), enc.shape(0)));
+        auto words = detokenize_words(m_.pieces, decode_greedy(m_.decoder, enc.data<float>(), enc.shape(0), lanes_));
         timing_.frontend_ms += ms_between(t0, t1);
         timing_.encoder_ms += ms_between(t1, t2);
         timing_.decoder_ms += ms_between(t2, Clock::now());
@@ -685,19 +445,12 @@ class Parakeet final : public Transcriber {
     }
 
     std::string transcribe(const float *samples, size_t n, Language language) override {
-        const auto words = transcribe_words(samples, n, language);
-        std::string text;
-        for (const auto &w : words) {
-            if (!text.empty())
-                text += ' ';
-            text += w.text;
-        }
-        return text;
+        return join_words(transcribe_words(samples, n, language));
     }
 
   public:
     // Pre-compiles Metal shaders on a short and medium zero clip so the very first dictation runs warm (~20 ms).
-    Parakeet(const std::string &dir, Precision precision)
+    ParakeetMlx(const std::string &dir, Precision precision)
         : m_(load(dir, precision)), lanes_(simd::perf_lanes()), silu_fn_(make_silu()), glu_fn_(make_glu()),
           dw_act_fn_(make_dw_act()), q_uv_fn_(make_q_uv()), sub_relu_fn_(make_sub_relu()),
           mel_norm_fn_(make_mel_norm()) {
@@ -716,6 +469,6 @@ class Parakeet final : public Transcriber {
 } // namespace
 
 std::unique_ptr<Transcriber> make_parakeet_transcriber(const std::string &model_dir, Precision precision) {
-    return std::make_unique<Parakeet>(model_dir, precision);
+    return std::make_unique<ParakeetMlx>(model_dir, precision);
 }
 } // namespace dictate

@@ -6,7 +6,7 @@ launches a headless `ane-dictate serve --no-hotkey` daemon, verifies transcript 
 and prints a Markdown table of load time, warm median latency, RTF, peak memory footprint, and max RSS.
 
 Usage:
-  python3 benchmarks/bench.py [--binary PATH] [--backend parakeet|whistle] [--precision q8|fp16|q4] [--runs 10]
+  python3 benchmarks/bench.py [--binary PATH] [--backend parakeet-ane|parakeet-mlx|whistle] [--precision q8|fp16|q4] [--runs 10]
 """
 import argparse
 import os
@@ -72,7 +72,7 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs):
     with tempfile.TemporaryDirectory() as tmp:
         sock, log_path = os.path.join(tmp, "s.sock"), os.path.join(tmp, "log")
         cmd = ["/usr/bin/time", "-l", binary, "serve", "--no-hotkey", "--backend", backend, "--socket", sock]
-        if backend == "parakeet":
+        if backend != "whistle":
             cmd += ["--precision", precision]
         if model:
             cmd += ["--model", model]
@@ -117,7 +117,7 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs):
 def main():
     ap = argparse.ArgumentParser(description="End-to-end benchmark for ane-dictate")
     ap.add_argument("--binary", default=shutil.which("ane-dictate") or "./build/ane-dictate")
-    ap.add_argument("--backend", choices=["parakeet", "whistle"], default="parakeet")
+    ap.add_argument("--backend", choices=["parakeet-ane", "parakeet-mlx", "whistle"], default="parakeet-ane")
     ap.add_argument("--precision", choices=["q8", "fp16", "q4"], default="q8")
     ap.add_argument("--model", default=None)
     ap.add_argument("--warmups", type=int, default=2)
@@ -127,7 +127,7 @@ def main():
     if not os.path.exists(args.binary):
         sys.exit(f"binary not found: {args.binary}")
 
-    label = f"{args.backend} ({args.precision})" if args.backend == "parakeet" else args.backend
+    label = f"{args.backend} ({args.precision})" if args.backend != "whistle" else args.backend
     print(f"Hardware: {chip_name()} | Backend: {label} | Median of {args.runs} warm runs\n")
     print("| Clip | Audio | Frontend | Encoder | Decoder | Total | RTF | Load | Peak MB | RSS MB |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
