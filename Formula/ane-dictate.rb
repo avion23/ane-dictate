@@ -1,8 +1,8 @@
 class AneDictate < Formula
   desc "Local live dictation for Apple silicon (Parakeet TDT on ANE/MLX + Whistle)"
   homepage "https://github.com/avion23/ane-dictate"
-  url "https://github.com/avion23/ane-dictate/archive/refs/tags/v0.8.0.tar.gz"
-  sha256 "00a2c7f8d7b645a66c4a0c57f43ca02d66ab9737c15ca5d5210806d78a44e192"
+  url "https://github.com/avion23/ane-dictate/archive/refs/tags/v0.8.1.tar.gz"
+  sha256 "fdf10381e5a91a71333f66641b19bd634e75db6aa8c9f500750f99552346b3a8"
   license "Apache-2.0"
   head "https://github.com/avion23/ane-dictate.git", branch: "main"
 
