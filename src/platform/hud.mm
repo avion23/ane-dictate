@@ -81,6 +81,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     CALayer *badge_bg = nil;
     NSTextField *badge_label = nil;
     NSScreen *locked_screen = nil;
+    id<NSObject> activity = nil;
 
     HudState current_state = HudState::hidden;
     CGFloat current_width = min_width;
@@ -495,6 +496,11 @@ Hud::Hud() : state_(std::make_shared<State>()) {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [app finishLaunching];
+        // Accessory NSApplications with no visible window enter App Nap (E-core/ANE throttling, 2x latency);
+        // hold a latency-critical activity that still permits normal idle system sleep.
+        state_->activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                              reason:@"ane-dictate low-latency speech daemon"];
 
         const NSRect frame = NSMakeRect(0, 0, min_width, pill_height);
         AneHudPanel *panel =
@@ -651,6 +657,10 @@ Hud::~Hud() {
         state_->badge_bg = nil;
         state_->badge_label = nil;
         state_->locked_screen = nil;
+        if (state_->activity) {
+            [[NSProcessInfo processInfo] endActivity:state_->activity];
+            state_->activity = nil;
+        }
     }
 }
 
