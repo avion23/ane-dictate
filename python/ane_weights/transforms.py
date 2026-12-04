@@ -31,9 +31,14 @@ from ane_weights.gauges import (
     center_joint_softmax_nullspace,
     center_residual_nullspace,
     copy_weights,
+    fold_attention_value_bias,
     norm_imbalance_ratio,
     rel_l2_weight_delta,
+    rotate_mha_head_gauge,
+    sort_q4_group_permutations,
+    static_accumulator_certificate,
     vector_norm_along,
+    zero_attention_key_bias,
 )
 from ane_weights.geometry import ane_q8_quantize_rows, ane_q8_row_rel_l2, quantize_row_sym_int8
 from ane_weights.parakeet_ref import ParakeetMLX, relative_positions_mlx
@@ -46,6 +51,7 @@ from ane_weights.policy import (
     ane_linear_mul_scale,
     ane_q8_blob_matrix,
     default_cache_dir,
+    default_model_dir,
     is_ane_forced_fp16_weight,
     is_fastconformer_linear_weight,
 )
@@ -667,6 +673,8 @@ def measure_residual_ln_stats(
 ALGEBRAIC_GAUGE_ORDER: tuple[str, ...] = (
     "center_residual_nullspace",
     "balance_conv_bn_gauge",
+    "zero_attention_key_bias",
+    "fold_attention_value_bias",
     "balance_mha_gauges",
     "balance_pre_ln_columns",
     "center_joint_softmax_nullspace",
@@ -677,6 +685,8 @@ REGAUGE_ORDER: tuple[str, ...] = (
     "center_residual_nullspace",
     "balance_conv_bn_gauge",
     "balance_residual_stream_gauge",
+    "zero_attention_key_bias",
+    "fold_attention_value_bias",
     "balance_mha_gauges",
     "balance_pre_ln_columns",
     "center_joint_softmax_nullspace",
@@ -694,13 +704,17 @@ def _stream_gauges(weights: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray
 def _branch_and_head_gauges(
     weights: dict[str, np.ndarray], *, balance_pre_ln: bool
 ) -> tuple[dict[str, np.ndarray], list[TransformStepReport]]:
-    """Steps 3-6 of `apply_algebraic_gauges`: gauges inside the attention branch, the Pre-LN blocks and the head.
+    """Steps 3-8 of `apply_algebraic_gauges`: attention biases and gauges inside attention, Pre-LN and head.
 
     None of them changes a residual-stream value, so they may run after the residual scale gauge without
     invalidating the statistics it was derived from.
     """
     steps: list[TransformStepReport] = []
-    out, rep = balance_mha_gauges(weights, mode=BalanceMode.L2)
+    out, rep = zero_attention_key_bias(weights)
+    steps.append(rep)
+    out, rep = fold_attention_value_bias(out)
+    steps.append(rep)
+    out, rep = balance_mha_gauges(out, mode=BalanceMode.L2)
     steps.append(rep)
     if balance_pre_ln:
         out, rep = balance_pre_ln_columns(out)
@@ -805,7 +819,10 @@ def apply_fix_pipeline(
     filler_margin: float | None = None,
     center_residual: bool = False,
     balance_conv_bn: bool = False,
+    zero_key_bias: bool = False,
+    fold_value_bias: bool = False,
     balance_mha: BalanceMode | None = None,
+    rotate_mha_heads: bool = False,
     balance_pre_ln: bool = False,
     center_softmax: bool = False,
     fourier_symmetrize: bool = False,
@@ -858,6 +875,8 @@ def apply_fix_pipeline(
     if canonicalize_pre_distill:
         center_residual = True
         balance_conv_bn = True
+        zero_key_bias = True
+        fold_value_bias = True
         balance_mha = BalanceMode.L2
         balance_pre_ln = True
         balance_joint = True
@@ -865,7 +884,7 @@ def apply_fix_pipeline(
         center_softmax = True
     src_path = Path(model_dir)
     out_path = Path(out_dir)
-    forbidden = (Path.home() / "Library/Application Support/ane-dictate").resolve()
+    forbidden = default_model_dir().parent.resolve()
     resolved_out = out_path.resolve()
     if resolved_out == forbidden or forbidden in resolved_out.parents:
         raise ValueError(f"Refusing to write patched weights inside {forbidden}")
@@ -909,8 +928,20 @@ def apply_fix_pipeline(
         )
         steps.append(rep)
 
+    if zero_key_bias:
+        weights, rep = zero_attention_key_bias(weights)
+        steps.append(rep)
+
+    if fold_value_bias:
+        weights, rep = fold_attention_value_bias(weights)
+        steps.append(rep)
+
     if balance_mha is not None:
         weights, rep = balance_mha_gauges(weights, mode=BalanceMode(balance_mha))
+        steps.append(rep)
+
+    if rotate_mha_heads:
+        weights, rep = rotate_mha_head_gauge(weights)
         steps.append(rep)
 
     if balance_pre_ln:
@@ -976,6 +1007,7 @@ __all__ = [
     "balance_joint_relu_gauge",
     "cached_speech_wavs",
     "calibrate_filler_margins",
+    "fold_attention_value_bias",
     "is_ane_forced_fp16_weight",
     "is_fastconformer_linear_weight",
     "measure_residual_ln_stats",
@@ -983,5 +1015,9 @@ __all__ = [
     "recanonicalize_and_regauge",
     "residual_ln_stats_per_clip",
     "residual_gauge_report",
+    "rotate_mha_head_gauge",
+    "sort_q4_group_permutations",
+    "static_accumulator_certificate",
     "suppress_breath_subspace",
+    "zero_attention_key_bias",
 ]

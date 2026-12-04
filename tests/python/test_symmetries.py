@@ -19,6 +19,7 @@ from ane_weights.fourier import (
     rfft_power_spectrum,
 )
 from ane_weights.gauges import (
+    _rows_q8_rel_l2_max,
     apply_residual_scale_gauge,
     balance_conv_bn_gauge,
     balance_mha_gauges,
@@ -26,8 +27,13 @@ from ane_weights.gauges import (
     balance_residual_stream_gauge,
     center_joint_softmax_nullspace,
     center_residual_nullspace,
+    fold_attention_value_bias,
     ln_variance_alpha_floor,
     residual_stream_alphas,
+    rotate_mha_head_gauge,
+    sort_q4_group_permutations,
+    static_accumulator_certificate,
+    zero_attention_key_bias,
 )
 from ane_weights.geometry import ane_q8_row_rel_l2, cosine_sim
 from ane_weights.policy import (
@@ -1153,3 +1159,181 @@ def test_pre_ln_balance_softmax_nullspace_stats_and_muon(tmp_path: Path) -> None
         _step(g)
         mx.eval(p_tree, opt.state)
     assert float(_loss(p_tree)) < 0.2 * loss0
+
+
+def _mha_forward_np(
+    w: dict[str, np.ndarray],
+    x: np.ndarray,
+    *,
+    heads: int = 4,
+    prefix: str = "",
+) -> np.ndarray:
+    """Standard multi-head self-attention forward pass for generic `*_proj` blocks."""
+    b, t, d = x.shape
+    hd = d // heads
+    q = x @ w[prefix + "q_proj.weight"].T + w.get(prefix + "q_proj.bias", np.float32(0.0))
+    k = x @ w[prefix + "k_proj.weight"].T + w.get(prefix + "k_proj.bias", np.float32(0.0))
+    v = x @ w[prefix + "v_proj.weight"].T + w.get(prefix + "v_proj.bias", np.float32(0.0))
+    qh = q.reshape(b, t, heads, hd).transpose(0, 2, 1, 3)
+    kh = k.reshape(b, t, heads, hd).transpose(0, 2, 1, 3)
+    vh = v.reshape(b, t, heads, hd).transpose(0, 2, 1, 3)
+    scores = np.matmul(qh, np.swapaxes(kh, -2, -1)) * np.float32(1.0 / math.sqrt(hd))
+    scores -= np.max(scores, axis=-1, keepdims=True)
+    probs = np.exp(scores) / np.sum(np.exp(scores), axis=-1, keepdims=True)
+    o = np.matmul(probs, vh).transpose(0, 2, 1, 3).reshape(b, t, d)
+    return (o @ w[prefix + "out_proj.weight"].T + w.get(prefix + "out_proj.bias", np.float32(0.0))).astype(np.float32)
+
+
+def test_universal_key_and_value_bias_gauges_exact_invariance() -> None:
+    orig = _make_synthetic_fastconformer(seed=311)
+    _add_biases(orig)
+    snap = {k: v.copy() for k, v in orig.items()}
+
+    zk, rep_k = zero_attention_key_bias(orig)
+    assert all(np.array_equal(orig[k], v) for k, v in snap.items())
+    assert rep_k.metrics["biases_zeroed"] == 6
+    for i in range(3):
+        p = f"encoder.layers.{i}.self_attn."
+        assert not np.any(zk[p + "linear_k.bias"])
+        assert not np.any(zk[p + "linear_pos.bias"])
+    assert _logits_pair(orig, zk, 312) < 1e-5
+
+    fv, rep_v = fold_attention_value_bias(zk)
+    assert rep_v.metrics["layers_folded"] == 3
+    for i in range(3):
+        p = f"encoder.layers.{i}.self_attn."
+        assert not np.any(fv[p + "linear_v.bias"])
+    assert _logits_pair(orig, fv, 312) < 1e-5
+
+    # Generic MHA block (v_proj / out_proj / k_proj) + RoPE skip for k_proj.bias + skip missing out_proj.bias.
+    rng = np.random.default_rng(313)
+    mha = {
+        "attn.q_proj.weight": rng.normal(0.0, 0.15, (32, 32)).astype(np.float32),
+        "attn.q_proj.bias": rng.normal(0.0, 0.2, (32,)).astype(np.float32),
+        "attn.k_proj.weight": rng.normal(0.0, 0.15, (32, 32)).astype(np.float32),
+        "attn.k_proj.bias": rng.normal(0.0, 0.5, (32,)).astype(np.float32),
+        "attn.v_proj.weight": rng.normal(0.0, 0.15, (32, 32)).astype(np.float32),
+        "attn.v_proj.bias": rng.normal(0.0, 0.4, (32,)).astype(np.float32),
+        "attn.out_proj.weight": rng.normal(0.0, 0.15, (32, 32)).astype(np.float32),
+        "attn.out_proj.bias": rng.normal(0.0, 0.2, (32,)).astype(np.float32),
+    }
+    x_mha = rng.normal(0.0, 1.5, (2, 8, 32)).astype(np.float32)
+    y0 = _mha_forward_np(mha, x_mha, prefix="attn.")
+    mha_k, _ = zero_attention_key_bias(mha)
+    assert not np.any(mha_k["attn.k_proj.bias"])
+    mha_kv, _ = fold_attention_value_bias(mha_k)
+    assert not np.any(mha_kv["attn.v_proj.bias"])
+    assert float(np.max(np.abs(_mha_forward_np(mha_kv, x_mha, prefix="attn.") - y0))) < 1e-5
+
+    # RoPE checkpoint must leave k_proj.bias untouched; missing out_proj.bias skips fold safely.
+    rope_mha = {**mha, "attn.rotary_emb.inv_freq": np.ones(4, dtype=np.float32)}
+    rope_k, rep_rk = zero_attention_key_bias(rope_mha)
+    assert rep_rk.metrics["skipped_rope_k_bias"] is True
+    assert np.array_equal(rope_k["attn.k_proj.bias"], mha["attn.k_proj.bias"])
+    no_ob = {k: v for k, v in mha.items() if k != "attn.out_proj.bias"}
+    no_ob_out, rep_no_ob = fold_attention_value_bias(no_ob)
+    assert rep_no_ob.metrics["layers_folded"] == 0
+    assert np.array_equal(no_ob_out["attn.v_proj.bias"], no_ob["attn.v_proj.bias"])
+
+
+def test_rotate_mha_head_gauge_exact_invariance_q8_gate_and_rope_safety() -> None:
+    orig = _make_synthetic_fastconformer(seed=321, d_model=128, heads=4, ff_dim=128)
+    _add_biases(orig, d_model=128)
+    # Inject per-row Q8 outliers (> 0.04) in head 0 (rows 0..31) and column spikes in head 1 (cols 32..63) of W_O.
+    p0 = "encoder.layers.0.self_attn."
+    for key in (p0 + "linear_v.weight", p0 + "linear_q.weight", p0 + "linear_k.weight", p0 + "linear_pos.weight"):
+        orig[key][0, :] = 0.0039
+        orig[key][0, 0] = 1.0
+    orig[p0 + "linear_out.weight"][:, :] = 0.0039
+    orig[p0 + "linear_out.weight"][:, 32] = 1.0  # head 1 (cols 32..63) dominates row peaks of linear_out
+
+    before_vo = max(
+        float(np.max(_rows_q8_rel_l2_max(orig[p0 + "linear_v.weight"][:32]))),
+        float(np.max(_rows_q8_rel_l2_max(orig[p0 + "linear_out.weight"]))),
+    )
+    before_qk = max(
+        float(np.max(_rows_q8_rel_l2_max(orig[p0 + k][:32])))
+        for k in ("linear_q.weight", "linear_k.weight", "linear_pos.weight")
+    )
+    assert before_vo > 0.04 and before_qk > 0.04
+
+    rot, rep = rotate_mha_head_gauge(orig)
+    assert rep.metrics["vo_heads_rotated"] >= 1
+    assert rep.metrics["qk_heads_rotated"] >= 1
+    assert rep.metrics["worst_q8_rel_l2_after"] <= rep.metrics["worst_q8_rel_l2_before"]
+    assert _logits_pair(orig, rot, 322) < 1e-4
+
+    after_vo = max(
+        float(np.max(_rows_q8_rel_l2_max(rot[p0 + "linear_v.weight"][:32]))),
+        float(np.max(_rows_q8_rel_l2_max(rot[p0 + "linear_out.weight"]))),
+    )
+    after_qk = max(
+        float(np.max(_rows_q8_rel_l2_max(rot[p0 + k][:32])))
+        for k in ("linear_q.weight", "linear_k.weight", "linear_pos.weight")
+    )
+    assert after_vo < before_vo and after_qk < before_qk
+
+    # When RoPE keys are present, Q/K/pos are never rotated while V/O still rotates safely.
+    rng = np.random.default_rng(323)
+    mha = {
+        "rotary_emb.inv_freq": np.ones(4, dtype=np.float32),
+        "q_proj.weight": rng.normal(0.0, 0.02, (32, 32)).astype(np.float32),
+        "k_proj.weight": rng.normal(0.0, 0.02, (32, 32)).astype(np.float32),
+        "v_proj.weight": rng.normal(0.0, 0.02, (32, 32)).astype(np.float32),
+        "out_proj.weight": rng.normal(0.0, 0.02, (32, 32)).astype(np.float32),
+    }
+    mha["q_proj.weight"][0, 0] = 3.0
+    mha["v_proj.weight"][0, 0] = 3.0
+    x_mha = rng.normal(0.0, 1.0, (2, 6, 32)).astype(np.float32)
+    y0 = _mha_forward_np(mha, x_mha)
+    mha_rot, rep_rope = rotate_mha_head_gauge(mha, head_dim=8)
+    assert rep_rope.metrics["skipped_rope_qk"] is True
+    assert rep_rope.metrics["qk_heads_rotated"] == 0 and rep_rope.metrics["vo_heads_rotated"] >= 1
+    assert np.array_equal(mha_rot["q_proj.weight"], mha["q_proj.weight"])
+    assert np.array_equal(mha_rot["k_proj.weight"], mha["k_proj.weight"])
+    assert float(np.max(np.abs(_mha_forward_np(mha_rot, x_mha) - y0))) < 1e-5
+
+
+def test_sort_q4_group_permutations_and_static_accumulator_certificate() -> None:
+    orig = _make_synthetic_fastconformer(seed=331)
+    # Mix large and small row scales inside FFN linear1 so 32-row Q4 groups have high norm variance.
+    rng = np.random.default_rng(332)
+    row_scales = rng.uniform(0.05, 1.0, size=(64, 1)).astype(np.float32)
+    for i in range(3):
+        p = f"encoder.layers.{i}."
+        orig[p + "feed_forward1.linear1.weight"] *= row_scales
+        orig[p + "feed_forward1.linear1.bias"] = rng.normal(0.0, 0.2, (64,)).astype(np.float32)
+        orig[p + "feed_forward2.linear1.weight"] *= row_scales
+
+    # Also test generic fc1/fc2 block.
+    orig["mlp.fc1.weight"] = (rng.normal(0.0, 0.1, (64, 32)) * row_scales).astype(np.float32)
+    orig["mlp.fc1.bias"] = rng.normal(0.0, 0.1, (64,)).astype(np.float32)
+    orig["mlp.fc2.weight"] = rng.normal(0.0, 0.1, (32, 64)).astype(np.float32)
+
+    perm_w, rep_p = sort_q4_group_permutations(orig, group_size=32)
+    assert rep_p.metrics["pairs_permuted"] == 7
+    assert rep_p.metrics["mean_group_norm_std_after"] < rep_p.metrics["mean_group_norm_std_before"]
+    norms_sorted = np.linalg.norm(perm_w["encoder.layers.0.feed_forward1.linear1.weight"].astype(np.float64), axis=1)
+    assert np.all(np.diff(norms_sorted) >= -1e-7)
+    assert _logits_pair(orig, perm_w, 333) < 1e-5
+
+    x_mlp = rng.normal(0.0, 1.0, (4, 32)).astype(np.float32)
+    y_mlp0 = _silu_np(x_mlp @ orig["mlp.fc1.weight"].T + orig["mlp.fc1.bias"]) @ orig["mlp.fc2.weight"].T
+    y_mlp1 = _silu_np(x_mlp @ perm_w["mlp.fc1.weight"].T + perm_w["mlp.fc1.bias"]) @ perm_w["mlp.fc2.weight"].T
+    assert float(np.max(np.abs(y_mlp0 - y_mlp1))) < 1e-5
+
+    # Static post-LN accumulator certificate against ANE_M2_ACC_LIMIT.
+    cert_safe = static_accumulator_certificate(orig)
+    assert cert_safe["acc_limit"] == ANE_M2_ACC_LIMIT
+    assert len(cert_safe["certified_safe_ops"]) == 3 * 6 + 1
+    assert cert_safe["audit_required_ops"] == []
+    assert cert_safe["worst_bound"] < ANE_M2_ACC_LIMIT
+
+    # Push one op above 32,768 analytically and verify it moves to audit_required_ops.
+    hot = {k: v.copy() for k, v in orig.items()}
+    hot_key = "encoder.layers.1.feed_forward1.linear1.weight"
+    hot[hot_key][0, :] = 1000.0
+    cert_hot = static_accumulator_certificate(hot)
+    assert hot_key in cert_hot["audit_required_ops"]
+    assert cert_hot["worst_bound"] >= ANE_M2_ACC_LIMIT
+    assert cert_hot["details"][hot_key]["certified_safe"] is False

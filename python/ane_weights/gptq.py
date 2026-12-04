@@ -683,15 +683,16 @@ def gptq_quantize_matrix(
     return out_f16.astype(np.float32).reshape(orig_shape)
 
 
-def _gram_from_activations(acts: list[np.ndarray]) -> np.ndarray:
-    """Computes H = (2 / N) * sum_c X_c^T X_c in float64 from [T_c, in_c] activation matrices."""
+def activation_moments(acts: Sequence[np.ndarray]) -> tuple[np.ndarray, np.ndarray, int]:
+    """Accumulates uncentered S = (1 / N) sum x^T x, mean mu = (1 / N) sum x, and token count N."""
     if not acts:
         raise ValueError("Expected non-empty calibration activation list")
     first = np.asarray(acts[0])
     if first.ndim < 1 or first.shape[-1] == 0:
         raise ValueError(f"Expected non-empty feature dimension, got shape {first.shape}")
     in_c = int(first.shape[-1])
-    gram = np.zeros((in_c, in_c), dtype=np.float64)
+    sum_xtx = np.zeros((in_c, in_c), dtype=np.float64)
+    sum_x = np.zeros(in_c, dtype=np.float64)
     total_tokens = 0
     for idx, a in enumerate(acts):
         raw = np.asarray(a, dtype=np.float64)
@@ -701,11 +702,115 @@ def _gram_from_activations(acts: list[np.ndarray]) -> np.ndarray:
         if not np.all(np.isfinite(a2d)):
             raise ValueError(f"Calibration activation {idx} contains non-finite values")
         total_tokens += a2d.shape[0]
-        gram += a2d.T @ a2d
+        sum_x += np.sum(a2d, axis=0)
+        sum_xtx += a2d.T @ a2d
     if total_tokens == 0:
         raise ValueError("Calibration activations contain zero tokens")
-    scale = 2.0 / float(total_tokens)
-    return gram * scale
+    inv_n = 1.0 / float(total_tokens)
+    return sum_xtx * inv_n, sum_x * inv_n, total_tokens
+
+
+def centered_covariance(second_moment: np.ndarray, mean: np.ndarray) -> np.ndarray:
+    """Forms Sigma_X = S - mu^T mu, symmetrized and clamped positive semidefinite."""
+    s = np.asarray(second_moment, dtype=np.float64)
+    mu = np.asarray(mean, dtype=np.float64).reshape(-1)
+    if s.ndim != 2 or s.shape[0] != s.shape[1] or s.shape[0] != mu.shape[0]:
+        raise ValueError(f"Incompatible second_moment {s.shape} and mean {mu.shape}")
+    if not (np.all(np.isfinite(s)) and np.all(np.isfinite(mu))):
+        raise ValueError("Non-finite entries in second_moment or mean")
+    if s.shape[0] == 0:
+        return s.copy()
+
+    cov = s - np.outer(mu, mu)
+    cov = 0.5 * (cov + cov.T)
+    diag = np.diag(cov)
+    if np.any(diag < 0.0):
+        np.fill_diagonal(cov, np.maximum(diag, 0.0))
+
+    mean_diag = float(np.mean(np.diag(cov)))
+    jitter = max(mean_diag, 1.0) * 1e-12
+    try:
+        np.linalg.cholesky(cov + jitter * np.eye(cov.shape[0], dtype=np.float64))
+    except np.linalg.LinAlgError:
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        eigvals = np.maximum(eigvals, 0.0)
+        cov = (eigvecs * eigvals) @ eigvecs.T
+        cov = 0.5 * (cov + cov.T)
+        np.fill_diagonal(cov, np.maximum(np.diag(cov), 0.0))
+    return cov
+
+
+def gptq_bias_correction(
+    w_orig: np.ndarray,
+    w_quant: np.ndarray,
+    bias: np.ndarray,
+    input_mean: np.ndarray,
+    *,
+    weight_scale: float = 1.0,
+) -> np.ndarray:
+    """Closed-form LS bias update b_hat = b + ((W - W_hat) / weight_scale) @ mu minimizing E[||y - y_hat||^2]."""
+    w0 = np.asarray(w_orig, dtype=np.float64).reshape(w_orig.shape[0], -1)
+    wq = np.asarray(w_quant, dtype=np.float64).reshape(w_quant.shape[0], -1)
+    b = np.asarray(bias, dtype=np.float64).reshape(-1)
+    mu = np.asarray(input_mean, dtype=np.float64).reshape(-1)
+    if w0.shape != wq.shape:
+        raise ValueError(f"Weight shapes disagree: {w0.shape} vs {wq.shape}")
+    if b.shape != (w0.shape[0],):
+        raise ValueError(f"Bias shape {b.shape} != expected {(w0.shape[0],)}")
+    if mu.shape != (w0.shape[1],):
+        raise ValueError(f"Input mean shape {mu.shape} != expected {(w0.shape[1],)}")
+    if not (math.isfinite(weight_scale) and weight_scale != 0.0):
+        raise ValueError(f"weight_scale must be finite and non-zero, got {weight_scale}")
+    if not (np.all(np.isfinite(w0)) and np.all(np.isfinite(wq)) and np.all(np.isfinite(b)) and np.all(np.isfinite(mu))):
+        raise ValueError("Non-finite inputs to gptq_bias_correction")
+    b_hat = b + ((w0 - wq) / float(weight_scale)) @ mu
+    if not np.all(np.isfinite(b_hat)):
+        raise ValueError("gptq_bias_correction produced non-finite bias")
+    return b_hat.astype(np.float32)
+
+
+def gptq_quantize_linear(
+    w_f32: np.ndarray,
+    acts: Sequence[np.ndarray],
+    mode: Literal["q4", "q8"],
+    *,
+    bias: np.ndarray | None = None,
+    damp_frac: float = 0.01,
+    blocksize: int = 32,
+    group_size: int = 32,
+    n_centroids: int = 16,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """GPTQ quantizes a linear layer using centered covariance + LS bias correction when `bias` is present."""
+    second_moment, mu, _ = activation_moments(acts)
+    if bias is not None:
+        cov = centered_covariance(second_moment, mu)
+        w_q = gptq_quantize_matrix(
+            w_f32,
+            2.0 * cov,
+            mode,
+            damp_frac=damp_frac,
+            blocksize=blocksize,
+            group_size=group_size,
+            n_centroids=n_centroids,
+        )
+        b_hat = gptq_bias_correction(w_f32, w_q, bias, mu)
+        return w_q, b_hat
+    w_q = gptq_quantize_matrix(
+        w_f32,
+        2.0 * second_moment,
+        mode,
+        damp_frac=damp_frac,
+        blocksize=blocksize,
+        group_size=group_size,
+        n_centroids=n_centroids,
+    )
+    return w_q, None
+
+
+def _gram_from_activations(acts: list[np.ndarray]) -> np.ndarray:
+    """Computes H = (2 / N) * sum_c X_c^T X_c in float64 from [T_c, in_c] activation matrices."""
+    second_moment, _, _ = activation_moments(acts)
+    return second_moment * 2.0
 
 
 def expected_parakeet_linear_ops() -> tuple[str, ...]:
@@ -804,11 +909,14 @@ def run_sequential_parakeet_gptq(
     group_size: int = 32,
     progress: bool = True,
     ane_ln: LnGuard | None = None,
-) -> dict[str, np.ndarray]:
+    return_biases: bool = False,
+) -> dict[str, np.ndarray] | tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Runs sequential layer-by-layer GPTQ over Parakeet's 24 FastConformer layers + joint.enc.
 
     Returns a mapping from CoreML linear op name (`l0_ff1_up`, ..., `enc`) to quantized FP32 weights
-    ready for `export_coreml.build_encoder_model` + `compress_model`.
+    ready for `export_coreml.build_encoder_model` + `compress_model`. When `return_biases=True`, also
+    returns a mapping of bias tensor keys (`joint.enc.bias` and any present encoder linear biases) to
+    their closed-form LS-corrected FP32 biases.
 
     Calibration activations use the FP32 reference LayerNorm, or with `ane_ln` the exported graph's (FP16
     epsilon, peak guard per that policy), which is the one that matters for residual-gauged checkpoints.
@@ -832,27 +940,107 @@ def run_sequential_parakeet_gptq(
         pos_tables.append(relative_positions_mlx(int(h0.shape[1]), mx.float32))
 
     quantized_ops: dict[str, np.ndarray] = {}
+    bias_updates: dict[str, np.ndarray] = {}
+
+    op_modules: dict[str, tuple[str, ...]] = {}
+    for i in range(LAYERS):
+        p = encoder_layer_prefix(i)
+        for suffix, modules in _LINEAR_OP_MODULES:
+            op_modules[f"l{i}_{suffix}"] = tuple(f"{p}{m}" for m in modules)
+    op_modules["enc"] = ("joint.enc",)
+
+    def _quantize_slice(
+        w_slice: np.ndarray, prec: Literal["fp16", "q8", "q4"], hess: np.ndarray
+    ) -> np.ndarray:
+        if prec == "fp16":
+            return np.clip(w_slice, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float32)
+        return gptq_quantize_matrix(
+            w_slice,
+            hess,
+            prec,
+            damp_frac=damp_frac,
+            blocksize=blocksize,
+            group_size=group_size,
+        )
+
+    def _op_bias_mx(op_name: str, out_c: int) -> mx.array | None:
+        mods = op_modules[op_name]
+        parts: list[np.ndarray] = []
+        any_present = False
+        for mod in mods:
+            w_key = f"{mod}.weight"
+            b_key = f"{mod}.bias"
+            n_rows = int(weights[w_key].shape[0])
+            if b_key in bias_updates:
+                parts.append(bias_updates[b_key] * np.float32(ane_linear_mul_scale(w_key)))
+                any_present = True
+            elif b_key in weights:
+                parts.append(np.asarray(weights[b_key], dtype=np.float32) * np.float32(ane_linear_mul_scale(w_key)))
+                any_present = True
+            else:
+                parts.append(np.zeros((n_rows,), dtype=np.float32))
+        if not any_present:
+            return None
+        cat = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+        assert cat.shape == (out_c,)
+        return mx.array(cat, dtype=mx.float32)
 
     def quantize_op(op_name: str, w_f32: np.ndarray, act_list: list[mx.array]) -> mx.array:
         prec = _layer_precisions(op_name, mode, q8_outliers, q4_outliers)
         w_mat = np.asarray(w_f32, dtype=np.float32).reshape(w_f32.shape[0], -1)
         if not np.all(np.isfinite(w_mat)):
             raise ValueError(f"{op_name}: weight matrix contains non-finite entries")
-        if prec == "fp16":
-            w_q = np.clip(w_mat, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float32)
+
+        mods = op_modules[op_name]
+        slices: list[tuple[str, int, int, str | None]] = []
+        row_cursor = 0
+        for mod in mods:
+            n_rows = int(weights[f"{mod}.weight"].shape[0])
+            b_key = f"{mod}.bias"
+            slices.append((mod, row_cursor, row_cursor + n_rows, b_key if b_key in weights else None))
+            row_cursor += n_rows
+        has_any_bias = any(b_key is not None for *_, b_key in slices)
+
+        if not has_any_bias:
+            if prec == "fp16":
+                w_q = np.clip(w_mat, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float32)
+            else:
+                acts_np = [np.array(a, dtype=np.float64).reshape(-1, a.shape[-1]) for a in act_list]
+                second_moment, _, _ = activation_moments(acts_np)
+                w_q = gptq_quantize_matrix(
+                    w_mat,
+                    2.0 * second_moment,
+                    prec,
+                    damp_frac=damp_frac,
+                    blocksize=blocksize,
+                    group_size=group_size,
+                )
         else:
             acts_np = [np.array(a, dtype=np.float64).reshape(-1, a.shape[-1]) for a in act_list]
-            hess = _gram_from_activations(acts_np)
-            w_q = gptq_quantize_matrix(
-                w_mat,
-                hess,
-                prec,
-                damp_frac=damp_frac,
-                blocksize=blocksize,
-                group_size=group_size,
-            )
+            second_moment, mu, _ = activation_moments(acts_np)
+            cov = centered_covariance(second_moment, mu)
+            h_uncentered = 2.0 * second_moment
+            h_centered = 2.0 * cov
+            q_parts: list[np.ndarray] = []
+            for mod, r0, r1, b_key in slices:
+                w_sub = w_mat[r0:r1]
+                if b_key is not None:
+                    w_sub_q = _quantize_slice(w_sub, prec, h_centered)
+                    scale = ane_linear_mul_scale(f"{mod}.weight")
+                    bias_updates[b_key] = gptq_bias_correction(
+                        w_sub, w_sub_q, weights[b_key], mu, weight_scale=scale
+                    )
+                else:
+                    w_sub_q = _quantize_slice(w_sub, prec, h_uncentered)
+                q_parts.append(w_sub_q)
+            w_q = q_parts[0] if len(q_parts) == 1 else np.concatenate(q_parts, axis=0)
+
         quantized_ops[op_name] = w_q
         return mx.array(w_q, dtype=mx.float32)
+
+    def _linear_mx(x: mx.array, w_q: mx.array, b_mx: mx.array | None) -> mx.array:
+        y = mx.matmul(x, w_q.T)
+        return y if b_mx is None else (y + b_mx)
 
     for i in range(LAYERS):
         layer = ref.layers[i]
@@ -867,25 +1055,31 @@ def run_sequential_parakeet_gptq(
         h1_list = [norm(x, layer["ff1_nw"], layer["ff1_nb"]) for x in hidden_states]
         mx.eval(h1_list)
         w_ff1_up = quantize_op(f"l{i}_ff1_up", np.array(layer["ff1_w1"], dtype=np.float32), h1_list)
-        ff1_mid = [_silu(mx.matmul(h1, w_ff1_up.T)) for h1 in h1_list]
+        b_ff1_up = _op_bias_mx(f"l{i}_ff1_up", int(w_ff1_up.shape[0]))
+        ff1_mid = [_silu(_linear_mx(h1, w_ff1_up, b_ff1_up)) for h1 in h1_list]
         mx.eval(ff1_mid)
         w_ff1_down = quantize_op(f"l{i}_ff1_down", np.array(layer["ff1_w2"], dtype=np.float32), ff1_mid)
-        x1_list = [x + mx.matmul(m, w_ff1_down.T) for x, m in zip(hidden_states, ff1_mid, strict=True)]
+        b_ff1_down = _op_bias_mx(f"l{i}_ff1_down", int(w_ff1_down.shape[0]))
+        x1_list = [x + _linear_mx(m, w_ff1_down, b_ff1_down) for x, m in zip(hidden_states, ff1_mid, strict=True)]
         mx.eval(x1_list)
 
         # 2. RelPos MHA
         ha_list = [norm(x1, layer["att_nw"], layer["att_nb"]) for x1 in x1_list]
         mx.eval(ha_list)
         w_qkv = quantize_op(f"l{i}_qkv", np.array(layer["qkv_w"], dtype=np.float32), ha_list)
+        b_qkv = _op_bias_mx(f"l{i}_qkv", int(w_qkv.shape[0]))
+        p_key = encoder_layer_prefix(i) + "self_attn.linear_pos.bias"
+        b_pos = mx.array(np.asarray(weights[p_key], dtype=np.float32)) if p_key in weights else None
         o_list: list[mx.array] = []
         for ha, pos in zip(ha_list, pos_tables, strict=True):
             b_sz, t_len, _ = ha.shape
-            qkv = mx.matmul(ha, w_qkv.T)
+            qkv = _linear_mx(ha, w_qkv, b_qkv)
             q_raw, k_raw, v_raw = mx.split(qkv, 3, axis=-1)
             q_r = q_raw.reshape(b_sz, t_len, HEADS, HEAD_DIM)
             k = k_raw.reshape(b_sz, t_len, HEADS, HEAD_DIM).transpose(0, 2, 1, 3)
             v = v_raw.reshape(b_sz, t_len, HEADS, HEAD_DIM).transpose(0, 2, 1, 3)
-            p = mx.matmul(pos, layer["pos_w"].T).reshape(1, 2 * t_len - 1, HEADS, HEAD_DIM).transpose(0, 2, 1, 3)
+            p_proj = _linear_mx(pos, layer["pos_w"], b_pos)
+            p = p_proj.reshape(1, 2 * t_len - 1, HEADS, HEAD_DIM).transpose(0, 2, 1, 3)
             q_u = (q_r + layer["pos_u"]).transpose(0, 2, 1, 3)
             q_v = (q_r + layer["pos_v"]).transpose(0, 2, 1, 3)
             ac = mx.matmul(q_u, k.swapaxes(-2, -1)) * (1.0 / math.sqrt(HEAD_DIM))
@@ -894,33 +1088,38 @@ def run_sequential_parakeet_gptq(
             o_list.append(mx.matmul(probs, v).transpose(0, 2, 1, 3).reshape(b_sz, t_len, D_MODEL))
         mx.eval(o_list)
         w_att_out = quantize_op(f"l{i}_att_out", np.array(layer["att_out_w"], dtype=np.float32), o_list)
-        x2_list = [x1 + mx.matmul(o, w_att_out.T) for x1, o in zip(x1_list, o_list, strict=True)]
+        b_att_out = _op_bias_mx(f"l{i}_att_out", int(w_att_out.shape[0]))
+        x2_list = [x1 + _linear_mx(o, w_att_out, b_att_out) for x1, o in zip(x1_list, o_list, strict=True)]
         mx.eval(x2_list)
 
         # 3. Conformer Conv
         hc_list = [norm(x2, layer["conv_nw"], layer["conv_nb"]) for x2 in x2_list]
         mx.eval(hc_list)
         w_pw1 = quantize_op(f"l{i}_pw1", np.array(layer["pw1_w"], dtype=np.float32), hc_list)
+        b_pw1 = _op_bias_mx(f"l{i}_pw1", int(w_pw1.shape[0]))
         z_act_list: list[mx.array] = []
         for hc in hc_list:
-            pw1_a, pw1_b = mx.split(mx.matmul(hc, w_pw1.T), 2, axis=-1)
+            pw1_a, pw1_b = mx.split(_linear_mx(hc, w_pw1, b_pw1), 2, axis=-1)
             g = pw1_a * mx.sigmoid(pw1_b)
             z = _dw_conv1d(g, layer["dw_w"], layer["dw_b"])
             z_act_list.append(_silu(z))
         mx.eval(z_act_list)
         w_pw2 = quantize_op(f"l{i}_pw2", np.array(layer["pw2_w"], dtype=np.float32), z_act_list)
-        x3_list = [x2 + mx.matmul(za, w_pw2.T) for x2, za in zip(x2_list, z_act_list, strict=True)]
+        b_pw2 = _op_bias_mx(f"l{i}_pw2", int(w_pw2.shape[0]))
+        x3_list = [x2 + _linear_mx(za, w_pw2, b_pw2) for x2, za in zip(x2_list, z_act_list, strict=True)]
         mx.eval(x3_list)
 
         # 4. FF2 + 5. Out norm
         h2_list = [norm(x3, layer["ff2_nw"], layer["ff2_nb"]) for x3 in x3_list]
         mx.eval(h2_list)
         w_ff2_up = quantize_op(f"l{i}_ff2_up", np.array(layer["ff2_w1"], dtype=np.float32), h2_list)
-        ff2_mid = [_silu(mx.matmul(h2, w_ff2_up.T)) for h2 in h2_list]
+        b_ff2_up = _op_bias_mx(f"l{i}_ff2_up", int(w_ff2_up.shape[0]))
+        ff2_mid = [_silu(_linear_mx(h2, w_ff2_up, b_ff2_up)) for h2 in h2_list]
         mx.eval(ff2_mid)
         w_ff2_down = quantize_op(f"l{i}_ff2_down", np.array(layer["ff2_w2"], dtype=np.float32), ff2_mid)
+        b_ff2_down = _op_bias_mx(f"l{i}_ff2_down", int(w_ff2_down.shape[0]))
         hidden_states = [
-            norm(x3 + mx.matmul(m, w_ff2_down.T), layer["out_nw"], layer["out_nb"])
+            norm(x3 + _linear_mx(m, w_ff2_down, b_ff2_down), layer["out_nw"], layer["out_nb"])
             for x3, m in zip(x3_list, ff2_mid, strict=True)
         ]
         mx.eval(hidden_states)
@@ -935,14 +1134,18 @@ def run_sequential_parakeet_gptq(
         missing = sorted(expected - set(quantized_ops))
         extra = sorted(set(quantized_ops) - expected)
         raise RuntimeError(f"GPTQ key coverage mismatch: missing={missing}, extra={extra}")
+    if return_biases:
+        return quantized_ops, bias_updates
     return quantized_ops
 
 
 def apply_gptq_ops_to_weights(
     weights: dict[str, np.ndarray],
     quantized_ops: dict[str, np.ndarray],
+    *,
+    bias_updates: dict[str, np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Maps CoreML-named quantized_ops back into a safetensors-compatible weight dictionary."""
+    """Maps CoreML-named quantized_ops (and optional bias updates) back into a safetensors weight dict."""
     out = {k: np.array(v, copy=True) for k, v in weights.items()}
     unfold_macaron = np.float32(1.0 / LINEAR2_PRE_SCALE)
     expected = set(expected_parakeet_linear_ops())
@@ -988,18 +1191,27 @@ def apply_gptq_ops_to_weights(
             _assign_checked(p + "feed_forward2.linear2.weight", quantized_ops[f"l{i}_ff2_down"] * unfold_macaron)
     if "enc" in quantized_ops:
         _assign_checked("joint.enc.weight", quantized_ops["enc"])
+    if bias_updates:
+        for b_key, b_arr in bias_updates.items():
+            if b_key not in out:
+                raise ValueError(f"Unexpected bias update key: {b_key}")
+            _assign_checked(b_key, b_arr)
     return out
 
 
 __all__ = [
     "CALIBRATION_PROMPTS",
+    "activation_moments",
     "apply_gptq_ops_to_weights",
+    "centered_covariance",
     "cholesky_hessian_inv_upper",
     "compute_parakeet_outlier_sets",
     "discover_wav_paths",
     "expected_parakeet_linear_ops",
     "forced_fp16_linear_ops",
     "generate_calibration_clips",
+    "gptq_bias_correction",
+    "gptq_quantize_linear",
     "gptq_quantize_matrix",
     "load_calibration_clips",
     "parakeet_linear_ops_f32",

@@ -40,13 +40,18 @@ from ane_weights.distill_ane import (
 from ane_weights.gptq import (
     CALIBRATION_PROMPTS,
     _gram_from_activations,
+    activation_moments,
     apply_gptq_ops_to_weights,
+    centered_covariance,
     cholesky_hessian_inv_upper,
     compute_parakeet_outlier_sets,
     expected_parakeet_linear_ops,
     forced_fp16_linear_ops,
+    gptq_bias_correction,
+    gptq_quantize_linear,
     gptq_quantize_matrix,
     load_calibration_clips,
+    run_sequential_parakeet_gptq,
     weighted_kmeans_1d_fp16,
 )
 from ane_weights.types import (
@@ -1031,3 +1036,73 @@ def test_export_student_params_preserves_mlx_pointwise_conv_shape() -> None:
         assert exported[p + "pointwise_conv2.weight"].shape == (D_MODEL, 1, D_MODEL)
         assert np.allclose(exported[p + "pointwise_conv1.weight"], weights[p + "pointwise_conv1.weight"], atol=1e-6)
         assert np.allclose(exported[p + "pointwise_conv2.weight"], weights[p + "pointwise_conv2.weight"], atol=1e-6)
+
+
+@pytest.mark.parametrize("mode", ["q4", "q8"])
+def test_gptq_centered_covariance_and_bias_correction_reduces_mse_for_nonzero_mean(mode: str) -> None:
+    rng = np.random.default_rng(404)
+    out_c, in_c = 64, 128
+    # Strong non-zero activation mean alongside correlated non-isotropic zero-mean fluctuations.
+    mu_true = np.linspace(3.0, 12.0, in_c)
+    z = rng.normal(0.0, 0.4, size=(512, in_c)) * np.geomspace(2.0, 0.2, in_c)
+    z[:, :16] += 0.7 * z[:, 16:32]
+    x = z + mu_true[None, :]
+    w = rng.normal(0.0, 0.15, size=(out_c, in_c)).astype(np.float32)
+    b = rng.normal(0.0, 0.2, size=(out_c,)).astype(np.float32)
+
+    s_mat, mu_hat, n_tok = activation_moments([x[:200], x[200:]])
+    assert n_tok == 512 and np.allclose(mu_hat, x.mean(axis=0), atol=1e-12)
+    cov = centered_covariance(s_mat, mu_hat)
+    assert np.all(np.linalg.eigvalsh(cov) >= -1e-12)
+
+    # Uncentered GPTQ without bias correction vs centered covariance + closed-form LS bias correction.
+    w_uncentered = gptq_quantize_matrix(w, 2.0 * s_mat, mode, damp_frac=0.01, blocksize=32, group_size=32)
+    w_centered, b_hat = gptq_quantize_linear(
+        w, [x[:200], x[200:]], mode, bias=b, damp_frac=0.01, blocksize=32, group_size=32
+    )
+    assert b_hat is not None
+
+    y_ref = x @ w.astype(np.float64).T + b.astype(np.float64)
+    y_unc = x @ w_uncentered.astype(np.float64).T + b.astype(np.float64)
+    y_cen = x @ w_centered.astype(np.float64).T + b_hat.astype(np.float64)
+    mse_unc = float(np.mean((y_ref - y_unc) ** 2))
+    mse_cen = float(np.mean((y_ref - y_cen) ** 2))
+    assert mse_cen < mse_unc, f"{mode}: centered+bias MSE {mse_cen} not < uncentered MSE {mse_unc}"
+    # Closed-form bias correction cancels output mean shift exactly (up to FP32 bias cast).
+    assert float(np.max(np.abs(np.mean(y_ref - y_cen, axis=0)))) < 1e-4
+
+    # Verify Macaron scale=0.5 in gptq_bias_correction keeps 0.5*(W_q x + b_hat) unbiased.
+    b_mac = gptq_bias_correction(0.5 * w, 0.5 * w_centered, b, mu_hat, weight_scale=0.5)
+    y_mac_ref = 0.5 * (x @ w.astype(np.float64).T + b.astype(np.float64))
+    y_mac_hat = x @ (0.5 * w_centered.astype(np.float64)).T + 0.5 * b_mac.astype(np.float64)
+    assert float(np.max(np.abs(np.mean(y_mac_ref - y_mac_hat, axis=0)))) < 1e-4
+
+
+def test_run_sequential_parakeet_gptq_bias_updates_and_stacked_qkv_slices() -> None:
+    weights = _make_synthetic_parakeet_weights(seed=51, scale=0.04)
+    # Give layer 0's stacked QKV biases only on Q and V (not K), plus non-zero joint.enc.bias.
+    weights["encoder.layers.0.self_attn.linear_q.bias"] = np.full((D_MODEL,), 0.1, dtype=np.float32)
+    weights["encoder.layers.0.self_attn.linear_v.bias"] = np.full((D_MODEL,), -0.2, dtype=np.float32)
+    weights["joint.enc.bias"] = np.full((JOINT_DIM,), 0.3, dtype=np.float32)
+
+    t = np.arange(8000, dtype=np.float32) / 16000.0
+    clips = [(0.15 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)]
+    q8_out, q4_out = compute_parakeet_outlier_sets(weights, "q8")
+    q_ops, bias_updates = run_sequential_parakeet_gptq(
+        weights,
+        clips,
+        "q8",
+        q8_outliers=q8_out,
+        q4_outliers=q4_out,
+        progress=False,
+        return_biases=True,
+    )
+    assert set(q_ops) == set(expected_parakeet_linear_ops())
+    assert set(bias_updates) == {
+        "encoder.layers.0.self_attn.linear_q.bias",
+        "encoder.layers.0.self_attn.linear_v.bias",
+        "joint.enc.bias",
+    }
+    applied = apply_gptq_ops_to_weights(weights, q_ops, bias_updates=bias_updates)
+    for k, v in bias_updates.items():
+        assert np.array_equal(applied[k], v) and np.all(np.isfinite(v))
