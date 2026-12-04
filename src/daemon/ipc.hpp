@@ -42,7 +42,8 @@ bool set_timeouts(int fd, const timeval &receive, const timeval &send);
 // Takes the daemon's exclusive O_EXLOCK on PATH.lock and removes a stale socket left by a dead daemon.
 Fd claim(const std::string &path);
 
-// Owns a bound, listening AF_UNIX socket file (mode 0600); caller holds claim()'s lock longer than this lives.
+// Owns a bound, listening AF_UNIX socket file (mode 0600) that, like the sockets accepted from it, never raises
+// SIGPIPE; caller holds claim()'s lock longer than this lives.
 class Listener {
     Fd fd_;
     std::string path_;
@@ -55,6 +56,7 @@ class Listener {
     int fd() const { return fd_.get(); }
 };
 
-// Sends one request line and returns the reply line without its newline, or nothing if no daemon listens.
+// Sends one request line and returns the reply line without its newline, or nothing if no daemon listens. Throws
+// before connecting if `line` contains a line break or is too long for the daemon to read.
 std::optional<std::string> request(const std::string &socket, const std::string &line);
 } // namespace dictate::ipc

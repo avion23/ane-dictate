@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ane_dictate VERSION 0.8.1 LANGUAGES CXX OBJCXX)
+project(ane_dictate VERSION 0.9.0 LANGUAGES CXX OBJCXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "ane-dictate requires macOS on Apple silicon (arm64)")
 endif()
@@ -20,10 +20,32 @@ if(ANE_NATIVE_SOURCE_DIR)
   set(FETCHCONTENT_SOURCE_DIR_ANE_NATIVE "${ANE_NATIVE_SOURCE_DIR}")
 endif()
 FetchContent_Declare(ane_native
-  GIT_REPOSITORY https://github.com/avion23/ane-native.git
-  GIT_TAG 68426f1dc3819e5149eeeae43b5a0adbf17b75b0
+  GIT_REPOSITORY https://github.com/paoloanzn/ane-native.git
+  GIT_TAG dccd647bd25dc89ea210bf0813f2461113b2fc97
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(ane_native)
+# Upstream v0.2.0 lacks two fixes this project depends on (all MILBlob v2 record types; reclaiming the stage directory
+# of a crashed process). The patch touches no CMake file, so it is applied after the subproject is configured. A tree
+# that already carries it (a reconfigure, or the Homebrew formula's own apply) is left alone.
+find_package(Git REQUIRED)
+set(ane_native_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/ane-native-v0.2.0.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ane_native_patch}")
+# The ceiling keeps git from resolving patch paths against a repository that merely contains the source directory.
+get_filename_component(ane_native_parent "${ane_native_SOURCE_DIR}" DIRECTORY)
+set(ane_native_apply ${CMAKE_COMMAND} -E env "GIT_CEILING_DIRECTORIES=${ane_native_parent}" "${GIT_EXECUTABLE}" apply)
+execute_process(COMMAND ${ane_native_apply} --reverse --check "${ane_native_patch}"
+  WORKING_DIRECTORY "${ane_native_SOURCE_DIR}" RESULT_VARIABLE ane_native_patched OUTPUT_QUIET ERROR_QUIET)
+if(ane_native_patched EQUAL 0)
+  message(STATUS "ane-native: patches/ane-native-v0.2.0.patch already applied")
+else()
+  execute_process(COMMAND ${ane_native_apply} "${ane_native_patch}"
+    WORKING_DIRECTORY "${ane_native_SOURCE_DIR}" RESULT_VARIABLE ane_native_apply_result ERROR_VARIABLE ane_native_apply_error)
+  if(NOT ane_native_apply_result EQUAL 0)
+    message(FATAL_ERROR "ane-native: patches/ane-native-v0.2.0.patch neither applies to ${ane_native_SOURCE_DIR} nor is "
+      "already applied there (expected upstream v0.2.0, dccd647):\n${ane_native_apply_error}")
+  endif()
+  message(STATUS "ane-native: applied patches/ane-native-v0.2.0.patch")
+endif()
 # Homebrew configures with CMAKE_BUILD_TYPE=None, which carries no optimization flags; the decoders are several times
 # slower unoptimized.
 set(release_flags $<$<OR:$<CONFIG:None>,$<CONFIG:>>:-O3 -DNDEBUG>)
@@ -68,18 +90,34 @@ target_compile_definitions(dictate_whistle PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_whistle PUBLIC dictate_core PRIVATE dictate_int8 ane::ane_native "-framework Accelerate")
 
 # 3b. Shared Parakeet core: safetensors reader, Accelerate mel, CPU INT8 TDT decoder, SentencePiece detokenizer.
-add_library(dictate_parakeet_core STATIC src/asr/parakeet/common.cpp)
+add_library(dictate_parakeet_core STATIC
+  src/asr/parakeet/safetensors.cpp
+  src/asr/parakeet/frontend.cpp
+  src/asr/parakeet/tdt_decoder.cpp
+  src/asr/parakeet/common.cpp)
 target_include_directories(dictate_parakeet_core PUBLIC src)
 target_compile_options(dictate_parakeet_core PRIVATE ${strict_flags})
 target_compile_definitions(dictate_parakeet_core PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_parakeet_core PUBLIC dictate_core dictate_int8 PRIVATE "-framework Accelerate")
 
 # 3c. Parakeet TDT 0.6B v3 ANE backend (default; 0% GPU, MIL 1.3 W8A16/FP16 FastConformer on ANE + CPU INT8 decoder).
-add_library(dictate_parakeet_ane STATIC src/asr/parakeet/parakeet_ane.cpp)
+add_library(dictate_parakeet_ane STATIC
+  src/asr/parakeet/mil_blob.cpp
+  src/asr/parakeet/mil_ir.cpp
+  src/asr/parakeet/parakeet_ane.cpp)
 target_include_directories(dictate_parakeet_ane PUBLIC src)
 target_compile_options(dictate_parakeet_ane PRIVATE ${strict_flags})
 target_compile_definitions(dictate_parakeet_ane PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_parakeet_ane PUBLIC dictate_core PRIVATE dictate_parakeet_core ane::ane_native "-framework Accelerate")
+
+# 3c2. Parakeet TDT 0.6B v3 CoreML ANE backend (CoreML ANE encoder + CPU INT8 decoder).
+add_library(dictate_parakeet_coreml STATIC src/asr/parakeet/parakeet_coreml.mm)
+set_source_files_properties(src/asr/parakeet/parakeet_coreml.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_include_directories(dictate_parakeet_coreml PUBLIC src)
+target_compile_options(dictate_parakeet_coreml PRIVATE ${strict_flags})
+target_compile_definitions(dictate_parakeet_coreml PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_parakeet_coreml PUBLIC dictate_core
+  PRIVATE dictate_parakeet_core "-framework CoreML" "-framework Foundation" "-framework Accelerate")
 
 # 3d. Parakeet TDT 0.6B v3 MLX GPU backend (optional C++20 module).
 if(ANE_DICTATE_MLX AND MLX_FOUND)
@@ -95,7 +133,7 @@ endif()
 add_library(dictate_asr STATIC src/asr/transcriber.cpp)
 target_include_directories(dictate_asr PUBLIC src)
 target_compile_options(dictate_asr PRIVATE ${strict_flags})
-target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle dictate_parakeet_ane)
+target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle dictate_parakeet_ane dictate_parakeet_coreml)
 if(TARGET dictate_parakeet_mlx)
   target_link_libraries(dictate_asr PRIVATE dictate_parakeet_mlx)
   target_compile_definitions(dictate_asr PUBLIC ANE_DICTATE_MLX=1)
@@ -111,7 +149,7 @@ target_include_directories(dictate_platform PUBLIC src)
 target_compile_options(dictate_platform PRIVATE ${strict_flags})
 target_link_libraries(dictate_platform PUBLIC dictate_core
   PRIVATE "-framework AudioToolbox" "-framework AppKit" "-framework ApplicationServices"
-          "-framework CoreFoundation" "-framework CoreGraphics" "-framework QuartzCore")
+          "-framework Carbon" "-framework CoreFoundation" "-framework CoreGraphics" "-framework QuartzCore")
 
 # 5. Daemon: Unix domain socket IPC + kqueue reactor + live dictation FSM.
 add_library(dictate_daemon STATIC
@@ -164,11 +202,39 @@ target_compile_options(int8-gemv-test PRIVATE ${strict_flags})
 target_link_libraries(int8-gemv-test PRIVATE dictate_int8)
 add_test(NAME int8_gemv COMMAND int8-gemv-test)
 
-add_executable(parakeet-core-test tests/parakeet_core_test.cpp)
+add_executable(parakeet-core-test
+  tests/parakeet_core_test.cpp
+  src/asr/parakeet/mil_blob.cpp
+  src/asr/parakeet/mil_ir.cpp)
 target_compile_options(parakeet-core-test PRIVATE ${strict_flags})
-target_link_libraries(parakeet-core-test PRIVATE dictate_parakeet_core)
+target_compile_definitions(parakeet-core-test PRIVATE ACCELERATE_NEW_LAPACK)
+# ane_native only for ane_preflight, its offline weight validator: the test proves the patched runtime accepts MilBlob's output.
+# The Transcriber base class under ParakeetBackend is defined in transcriber.cpp next to the backend factory, so the test
+# links dictate_asr, which brings the two libraries the test uses directly: naming them again would link them twice.
+target_link_libraries(parakeet-core-test PRIVATE
+  dictate_asr $<COMPILE_ONLY:dictate_parakeet_core> $<COMPILE_ONLY:ane::ane_native>)
 add_test(NAME parakeet_core COMMAND parakeet-core-test)
 
+add_executable(eval-stream tests/eval_stream.cpp)
+target_compile_options(eval-stream PRIVATE ${strict_flags})
+target_link_libraries(eval-stream PRIVATE dictate_asr)
+# The --mode parser runs everywhere; the single-load equivalence of --mode both needs a downloaded model and is
+# skipped (exit 77) without one.
+find_package(Python3 3.11 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME eval_stream_cli
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/eval_stream_modes_test.py cli $<TARGET_FILE:eval-stream>)
+  add_test(NAME eval_stream_modes
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/eval_stream_modes_test.py modes
+            $<TARGET_FILE:eval-stream> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sample_en.wav)
+  set_tests_properties(eval_stream_modes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
+
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES scripts/export.py scripts/ir.py scripts/reference.py scripts/keymap.py
+install(FILES scripts/export.py scripts/export_coreml.py scripts/ir.py scripts/reference.py scripts/keymap.py scripts/weight_space.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/scripts)
+install(PROGRAMS scripts/sign_local.sh
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/scripts)
+install(DIRECTORY python/ane_weights
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/python
+  PATTERN "__pycache__" EXCLUDE)

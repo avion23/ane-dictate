@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -14,17 +15,23 @@ namespace dictate {
 // Needs Accessibility permission, without which macOS drops the events.
 void type_text(std::string_view utf8);
 bool accessibility_trusted();
+// As accessibility_trusted(), and when untrusted asks macOS to show its "allow in System Settings" dialog.
+bool prompt_accessibility();
 std::string executable_path();
 
 enum class Hotkey : uint8_t { toggle, cancel };
 
-// A global key tap on its own CFRunLoop thread: F18 or Ctrl+Cmd+D call on_key(toggle) and are swallowed; Escape calls
-// on_key(cancel) and is swallowed if that returns true. Without Accessibility permission it logs how to grant it,
-// polls quietly until granted, and attaches automatically with no daemon restart. on_key runs on the tap thread and
-// must return quickly.
+// Global hotkey listener on its own CFRunLoop thread plus a zero-permission Carbon RegisterEventHotKey fallback
+// on the Cocoa main loop while Accessibility is not yet granted, so F18 / Ctrl+Cmd+D still start and stop
+// recording immediately. Once Accessibility is granted, the Carbon fallback unregisters and CGEventTap takes over
+// (adding Escape-to-cancel without hijacking Escape globally). The fallback needs the main thread to run the
+// NSApplication event loop. on_key runs on the tap thread or, for the fallback, on the main thread; it must return
+// quickly and must not destroy this object.
 class Hotkeys {
+    struct FallbackState;
     std::function<bool(Hotkey)> on_key_;
     CFMachPortRef tap_ = nullptr; // owned exclusively by the tap thread
+    std::shared_ptr<FallbackState> fallback_;
     std::mutex stop_mutex_;
     std::condition_variable stop_cv_;
     std::atomic<bool> stop_{false};
@@ -35,6 +42,8 @@ class Hotkeys {
 
     static CGEventRef on_event(CGEventTapProxy, CGEventType type, CGEventRef event, void *self);
     CGEventRef handle(CGEventType type, CGEventRef event);
+    void arm_fallback();
+    void disarm_fallback();
     void run();
 
   public:

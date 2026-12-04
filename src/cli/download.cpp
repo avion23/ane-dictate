@@ -48,22 +48,29 @@ void run_curl(const std::string &url, const fs::path &dest) {
     if (rc != 0)
         throw std::runtime_error(std::string("posix_spawn(/usr/bin/curl): ") + std::strerror(rc));
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    pid_t waited;
+    while ((waited = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+    if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
         throw std::runtime_error("download failed for " + url);
 }
 } // namespace
 
-void download_parakeet(const std::string &dir_str) {
+void download_parakeet(const std::string &dir_str, bool stock) {
     struct Asset {
         const char *name, *url, *sha256;
     };
-    constexpr Asset assets[] = {
-        {"model.safetensors",
-         "https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/model.safetensors",
-         "05e01c7f396c298cf7d23f61da7b504adeab698f0aaeafd9c82d198625464592"},
+    const Asset model_asset =
+        stock ? Asset{"model.safetensors",
+                      "https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/model.safetensors",
+                      "05e01c7f396c298cf7d23f61da7b504adeab698f0aaeafd9c82d198625464592"}
+              : Asset{"model.safetensors",
+                      "https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane/resolve/main/model.safetensors",
+                      "9b397e9a94e5aa0e878456b4f1e6d8aeb9117f4549a66f28faf72a7aa7399c92"};
+    const Asset assets[] = {
+        model_asset,
         {"tokenizer.vocab",
-         "https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/tokenizer.vocab",
+         stock ? "https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/main/tokenizer.vocab"
+               : "https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane/resolve/main/tokenizer.vocab",
          "41130ff456706304a1adec782ccc9e003c4d417e8e324353d281be958cac4e17"},
     };
     const fs::path dir(dir_str);
@@ -75,12 +82,19 @@ void download_parakeet(const std::string &dir_str) {
             continue;
         }
         const fs::path part = dir / (std::string(asset.name) + ".part");
-        std::printf("downloading %s -> %s\n", asset.name, dest.c_str());
-        run_curl(asset.url, part);
-        const auto got = sha256_file(part);
-        if (got != asset.sha256)
-            throw std::runtime_error(std::string(asset.name) + ": SHA-256 mismatch (got " + got + ", expected " +
-                                     asset.sha256 + "); remove " + part.string() + " and retry");
+        // A complete .part (an earlier run died before the rename) needs no transfer: resuming it makes the server
+        // answer 416, which curl reports as a failure on every retry.
+        if (!fs::exists(part) || sha256_file(part) != asset.sha256) {
+            std::printf("downloading %s -> %s\n", asset.name, dest.c_str());
+            run_curl(asset.url, part);
+            const auto got = sha256_file(part);
+            if (got != asset.sha256) {
+                // curl finished, so the file is whole and wrong; resuming it could never repair it.
+                fs::remove(part);
+                throw std::runtime_error(std::string(asset.name) + ": SHA-256 mismatch (got " + got + ", expected " +
+                                         asset.sha256 + "); removed " + part.string() + ", retry the download");
+            }
+        }
         fs::rename(part, dest);
         std::printf("ok  %s (SHA-256 verified)\n", dest.c_str());
     }

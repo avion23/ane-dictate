@@ -1,6 +1,7 @@
 #pragma once
 #include "core/types.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace dictate {
@@ -10,6 +11,7 @@ struct ServeOptions {
     std::string model, socket;
     Language language;
     bool hotkeys;
+    uint32_t max_minutes = 0; // live dictation stops itself after this long; 0: never
 };
 
 // Serves the line protocol on a Unix socket until SIGINT or SIGTERM, and with `hotkeys` live dictation typed at the

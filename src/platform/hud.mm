@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 
 @interface AneHudPanel : NSPanel
 @end
@@ -23,26 +25,47 @@
 }
 @end
 
+@interface AneHudContentView : NSView
+@property(nonatomic, copy) void (^onAppearanceChange)(void);
+@end
+
+@implementation AneHudContentView
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    if (self.onAppearanceChange)
+        self.onAppearanceChange();
+}
+@end
+
 namespace dictate {
 namespace {
-constexpr CGFloat pill_height = 40.0;
-constexpr CGFloat pill_radius = 20.0;
-constexpr CGFloat min_width = 168.0;
-constexpr CGFloat max_width = 460.0;
+// Invariant zero-layout-shift geometry: the pill, its status zone, and its three text rows never move or resize.
+constexpr CGFloat pill_width = 340.0;
+constexpr CGFloat pill_height = 68.0;
+constexpr CGFloat pill_radius = 22.0;
+constexpr CGFloat status_x = 31.5;    // center of the status zone (x = 18 .. 46)
+constexpr CGFloat text_x = 56.0;
+constexpr CGFloat text_width = 268.0; // 56 .. 324 -> 16 pt right pad
+constexpr CGFloat fade_width = 18.0;
+// Rows from the top: 13 pt primary line, then two 11 pt alternative lines; 2 pt apart, 9 pt above and below.
+constexpr CGFloat primary_y = 41.0;
+constexpr CGFloat primary_height = 18.0;
+constexpr size_t alt_rows = 2;
+constexpr std::array<CGFloat, alt_rows> alt_y{25.0, 9.0};
+constexpr CGFloat alt_height = 14.0;
+constexpr CGFloat percent_width = 34.0; // "100%" in 11 pt tabular digits
+constexpr CGFloat alt_gap = 8.0;
 constexpr size_t bar_count = 5;
-constexpr float speech_gate_rms = 1e-2f; // -40 dBFS (matches core/audio_io.cpp is_silent)
-constexpr uint64_t level_interval_ns = 50ULL * 1000ULL * 1000ULL; // 20 Hz
+constexpr CGFloat bar_min = 4.0, bar_span = 24.0;                 // bar heights 4 .. 28 pt
+constexpr float speech_gate_rms = 0.012f;                        // matches speech VAD floor (~-38.4 dBFS)
+constexpr float clip_rms = 0.70f;
+constexpr float decided_high = 0.85f, decided_low = 0.55f;       // shared by the bars and the pending words
+constexpr uint64_t level_interval_ns = 30ULL * 1000ULL * 1000ULL; // 33 Hz (> 25 Hz AudioQueue, zero beat-aliasing)
 
 uint64_t steady_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now().time_since_epoch())
                         .count());
-}
-
-CATransform3D centered_scale(CGSize s, CGFloat k) {
-    CATransform3D t = CATransform3DMakeTranslation(s.width * 0.5, s.height * 0.5, 0.0);
-    t = CATransform3DScale(t, k, k, 1.0);
-    return CATransform3DTranslate(t, -s.width * 0.5, -s.height * 0.5, 0.0);
 }
 
 BOOL is_dark_appearance(NSAppearance *appearance) {
@@ -53,41 +76,74 @@ BOOL is_dark_appearance(NSAppearance *appearance) {
     return [best isEqualToString:NSAppearanceNameDarkAqua];
 }
 
-NSString *format_latency(float ms) {
-    if (ms >= 1000.f)
-        return [NSString stringWithFormat:@"%.1f s", ms / 1000.f];
-    return [NSString stringWithFormat:@"%ld ms", std::lround(ms)];
-}
-
 NSString *utf8_string(const std::string &s) {
     if (s.empty())
         return nil;
     return [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
 }
+
+// A color with one variant per appearance, each dark or light enough to read as text on the HUD material (>= 4.5:1).
+NSColor *adaptive_color(CGFloat dr, CGFloat dg, CGFloat db, CGFloat lr, CGFloat lg, CGFloat lb) {
+    return [NSColor colorWithName:nil
+                  dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                      return is_dark_appearance(appearance) ? [NSColor colorWithSRGBRed:dr green:dg blue:db alpha:1.0]
+                                                            : [NSColor colorWithSRGBRed:lr green:lg blue:lb alpha:1.0];
+                  }];
+}
+NSColor *amber_color() { return adaptive_color(1.00, 0.78, 0.28, 0.54, 0.35, 0.00); }
+NSColor *coral_color() { return adaptive_color(1.00, 0.56, 0.38, 0.72, 0.25, 0.05); }
+
+enum class Certainty : uint8_t { high, medium, low };
+Certainty certainty(float value) {
+    // Written so that NaN counts as low.
+    return value >= decided_high ? Certainty::high : value >= decided_low ? Certainty::medium : Certainty::low;
+}
+
+NSAttributedString *styled(NSString *text, NSFont *font, NSColor *color) {
+    return [[NSAttributedString alloc] initWithString:text
+                                           attributes:@{NSFontAttributeName : font, NSForegroundColorAttributeName : color}];
+}
+
+// An attributed string carries its own line breaking: without this a label wraps by word and drops what does not fit.
+NSAttributedString *truncating_tail(NSAttributedString *text) {
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSMutableAttributedString *line = [text mutableCopy];
+    [line addAttribute:NSParagraphStyleAttributeName value:style range:NSMakeRange(0, line.length)];
+    return line;
+}
+
+// What the text rows show. Copied into the main-thread block of every update.
+struct Content {
+    std::vector<HudWord> words;
+    std::vector<LogitCandidate> alternatives;
+    std::string message; // error text
+    bool settling_tail = false;
+};
 } // namespace
 
 struct Hud::State : std::enable_shared_from_this<Hud::State> {
     AneHudPanel *panel = nil;
-    NSView *content = nil;
-    CAGradientLayer *rim_gradient = nil; // macOS < 26 specular border only
+    AneHudContentView *content = nil;
+    CAGradientLayer *rim_gradient = nil; // macOS < 26 specular border (or high-contrast ring)
     CAShapeLayer *rim_mask = nil;
-    CALayer *rec_dot = nil;
     std::array<CALayer *, bar_count> bars{};
     NSImageView *icon = nil;
-    NSTextField *label = nil;
-    CALayer *divider = nil;
-    CALayer *conf_dot = nil;
-    NSTextField *latency_label = nil;
-    CALayer *badge_bg = nil;
-    NSTextField *badge_label = nil;
+    NSProgressIndicator *spinner = nil;
+    NSView *live_group = nil; // the three rows shown while listening and finalizing
+    NSView *clip_container = nil;
+    CAGradientLayer *fade_mask = nil;
+    NSTextField *label = nil; // row 1
+    std::array<NSTextField *, alt_rows> alt_text{};
+    std::array<NSTextField *, alt_rows> alt_percent{};
+    NSTextField *status_label = nil; // the one centered line of the closing states
     NSScreen *locked_screen = nil;
     id<NSObject> activity = nil;
 
     HudState current_state = HudState::hidden;
-    CGFloat current_width = min_width;
     float env = 0.f;
+    float idle_phase = 0.f;
     std::array<float, 3> hist{0.f, 0.f, 0.f};
-    bool has_preview = false;
     bool using_glass = false;
 
     std::atomic<bool> closed{false};
@@ -95,20 +151,27 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     std::atomic<bool> visible{false};
     std::atomic<uint64_t> generation{0};
     std::atomic<float> latest_rms{0.f};
+    std::atomic<float> decidedness{1.f};
     std::atomic<uint64_t> next_level_ns{0};
     std::atomic<bool> level_pending{false};
 
-    void update_rim(CGSize size, BOOL dark) {
+    void update_rim(BOOL dark) {
         if (using_glass || !rim_gradient || !rim_mask)
             return;
-        const CGRect bounds = CGRectMake(0, 0, size.width, size.height);
+        const CGRect bounds = CGRectMake(0, 0, pill_width, pill_height);
         rim_gradient.frame = bounds;
         rim_mask.frame = bounds;
+        const BOOL high_contrast = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldIncreaseContrast] ||
+                                   [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceTransparency];
         const CGPathRef path = CGPathCreateWithRoundedRect(CGRectInset(bounds, 0.5, 0.5), pill_radius - 0.5,
                                                            pill_radius - 0.5, nullptr);
         rim_mask.path = path;
         CGPathRelease(path);
-        if (dark) {
+        rim_mask.lineWidth = high_contrast ? 1.0 : 0.75;
+        if (high_contrast) {
+            CGColorRef sep = [[NSColor separatorColor] colorWithAlphaComponent:0.85].CGColor;
+            rim_gradient.colors = @[ (__bridge id)sep, (__bridge id)sep, (__bridge id)sep ];
+        } else if (dark) {
             rim_gradient.colors = @[
                 (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.28].CGColor,
                 (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.09].CGColor,
@@ -123,76 +186,90 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         }
     }
 
-    void set_dot_breathing(bool breathing) {
-        if (!rec_dot)
+    void refresh_appearance() {
+        if (closed.load() || !panel)
             return;
-        if (breathing) {
-            if (![rec_dot animationForKey:@"breath"]) {
-                CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"opacity"];
-                anim.fromValue = @0.42;
-                anim.toValue = @0.95;
-                anim.duration = 1.6;
-                anim.autoreverses = YES;
-                anim.repeatCount = HUGE_VALF;
-                anim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-                [rec_dot addAnimation:anim forKey:@"breath"];
-            }
-        } else {
-            [rec_dot removeAnimationForKey:@"breath"];
-        }
+        [panel.effectiveAppearance performAsCurrentDrawingAppearance:^{
+            update_rim(is_dark_appearance(panel.effectiveAppearance));
+            if (current_state == HudState::listening)
+                apply_level(latest_rms.load(std::memory_order_relaxed));
+        }];
     }
 
     void reset_bars() {
         env = 0.f;
+        idle_phase = 0.f;
         hist = {0.f, 0.f, 0.f};
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         for (size_t i = 0; i < bar_count; ++i)
-            bars[i].bounds = CGRectMake(0, 0, 2.5, 3.0);
+            bars[i].bounds = CGRectMake(0, 0, 3.0, bar_min);
         [CATransaction commit];
     }
 
     void apply_level(float rms) {
-        if (closed.load() || !panel || !visible.load())
-            return;
-        if (current_state != HudState::listening && current_state != HudState::speaking)
+        if (closed.load() || !panel || !visible.load() || current_state != HudState::listening)
             return;
 
+        const BOOL reduce_motion = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
         const float db = 20.f * std::log10(std::max(rms, 1e-5f));
         const bool active = rms >= speech_gate_rms;
-        float u = 0.f;
-        if (active)
-            u = std::pow(std::clamp((db + 40.f) / 32.f, 0.f, 1.f), 0.78f);
-        else
-            u = 0.08f * std::clamp((db + 48.f) / 8.f, 0.f, 1.f);
 
-        env = (u > env) ? (0.65f * u + 0.35f * env) : (0.28f * u + 0.72f * env);
-        hist = {env, hist[0], hist[1]};
+        std::array<CGFloat, bar_count> heights{};
+        if (active) {
+            const float u = std::pow(std::clamp((db + 38.4f) / 30.f, 0.f, 1.f), 0.78f);
+            env = (u > env) ? (0.68f * u + 0.32f * env) : (0.28f * u + 0.72f * env);
+            hist = {env, hist[0], hist[1]};
+            heights = {
+                bar_min + bar_span * (0.46 * (0.45 * hist[1] + 0.55 * hist[2])),
+                bar_min + bar_span * (0.76 * (0.65 * hist[0] + 0.35 * hist[1])),
+                bar_min + bar_span * (1.00 * hist[0]),
+                bar_min + bar_span * (0.76 * (0.65 * hist[0] + 0.35 * hist[1])),
+                bar_min + bar_span * (0.46 * (0.45 * hist[1] + 0.55 * hist[2])),
+            };
+        } else {
+            env *= 0.72f;
+            hist = {env, hist[0], hist[1]};
+            idle_phase += 0.14f;
+            if (idle_phase > float(2.0 * M_PI))
+                idle_phase -= float(2.0 * M_PI);
+            if (reduce_motion) {
+                heights = {4.5, 7.0, 10.0, 7.0, 4.5};
+            } else {
+                for (size_t i = 0; i < bar_count; ++i) {
+                    const float wave = 0.5f + 0.5f * std::sin(idle_phase - float(i) * 0.55f);
+                    const float base = (i == 2) ? 7.0f : ((i == 1 || i == 3) ? 5.5f : 4.2f);
+                    heights[i] = std::max<CGFloat>(base + 3.4f * wave, bar_min + bar_span * env * 0.5);
+                }
+            }
+        }
 
-        const std::array<CGFloat, bar_count> heights = {
-            3.0 + 15.0 * (0.46 * (0.45 * hist[1] + 0.55 * hist[2])),
-            3.0 + 15.0 * (0.76 * (0.65 * hist[0] + 0.35 * hist[1])),
-            3.0 + 15.0 * (1.00 * hist[0]),
-            3.0 + 15.0 * (0.76 * (0.65 * hist[0] + 0.35 * hist[1])),
-            3.0 + 15.0 * (0.46 * (0.45 * hist[1] + 0.55 * hist[2])),
-        };
-
-        const bool speaking_visual = active || has_preview || current_state == HudState::speaking;
-        set_dot_breathing(!speaking_visual);
         [panel.effectiveAppearance performAsCurrentDrawingAppearance:^{
             [CATransaction begin];
-            [CATransaction setAnimationDuration:0.085];
+            [CATransaction setAnimationDuration:(reduce_motion ? 0.0 : 0.08)];
             [CATransaction setAnimationTimingFunction:
                                [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
-            CGColorRef idle_color = [NSColor tertiaryLabelColor].CGColor;
-            CGColorRef live_color = [[NSColor labelColor] colorWithAlphaComponent:0.90].CGColor;
-            CGColorRef clip_color = [[NSColor systemOrangeColor] colorWithAlphaComponent:0.90].CGColor;
-            rec_dot.opacity = 1.0f;
+            // Height is the microphone level; the tint of speech is how decided the model is about what it hears.
+            NSColor *decided = nil;
+            switch (certainty(decidedness.load(std::memory_order_relaxed))) {
+            case Certainty::high:
+                decided = [NSColor systemGreenColor];
+                break;
+            case Certainty::medium:
+                decided = amber_color();
+                break;
+            case Certainty::low:
+                decided = coral_color();
+                break;
+            }
+            CGColorRef idle_color = [[NSColor secondaryLabelColor] colorWithAlphaComponent:0.68].CGColor;
+            CGColorRef live_color = [decided colorWithAlphaComponent:0.95].CGColor;
+            CGColorRef clip_color = [NSColor systemRedColor].CGColor;
             for (size_t i = 0; i < bar_count; ++i) {
-                bars[i].bounds = CGRectMake(0, 0, 2.5, heights[i]);
+                bars[i].bounds = CGRectMake(0, 0, 3.0, heights[i]);
                 if (!active)
                     bars[i].backgroundColor = idle_color;
-                else if (i == 2 && rms > 0.65f)
+                else if (i == 2 && rms > clip_rms)
                     bars[i].backgroundColor = clip_color;
                 else
                     bars[i].backgroundColor = live_color;
@@ -201,7 +278,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         }];
     }
 
-    NSPoint origin_for_width(CGFloat width) {
+    NSPoint origin_for_pill() {
         if (!locked_screen) {
             const NSPoint mouse = [NSEvent mouseLocation];
             for (NSScreen *s in [NSScreen screens]) {
@@ -222,13 +299,110 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                 locked_screen.frame.origin.y + locked_screen.frame.size.height - locked_screen.safeAreaInsets.top;
             safe_top = std::min(safe_top, notch_bottom);
         }
-        const CGFloat x = std::floor(vis.origin.x + (vis.size.width - width) * 0.5);
+        const CGFloat x = std::floor(vis.origin.x + (vis.size.width - pill_width) * 0.5);
         const CGFloat y = std::floor(safe_top - pill_height - 14.0);
         return NSMakePoint(x, y);
     }
 
-    void apply(HudState next, uint64_t gen, const std::string &preview, float confidence, float latency_ms,
-               const std::string &backend, float rms) {
+    // Row 1: fits, or is pinned to its right edge with the older words dissolving on the left (no "..." snapping).
+    void update_primary(NSAttributedString *attr_text) {
+        label.attributedStringValue = attr_text;
+        const CGFloat measured = std::ceil([label sizeThatFits:NSMakeSize(10000.0, primary_height)].width);
+        if (measured <= text_width) {
+            clip_container.layer.mask = nil;
+            label.frame = NSMakeRect(0.0, 0.0, text_width, primary_height);
+        } else {
+            label.frame = NSMakeRect(text_width - measured, 0.0, measured, primary_height);
+            fade_mask.frame = CGRectMake(0.0, 0.0, text_width, primary_height);
+            clip_container.layer.mask = fade_mask;
+        }
+    }
+
+    NSAttributedString *primary_line(HudState state, const Content &content) {
+        NSFont *font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+        if (state == HudState::finalizing)
+            return styled(@"Finishing…", font, [NSColor secondaryLabelColor]);
+        NSMutableAttributedString *line = [[NSMutableAttributedString alloc] init];
+        size_t last_pending = content.words.size();
+        if (content.settling_tail)
+            for (size_t i = 0; i < content.words.size(); ++i)
+                if (content.words[i].pending && !content.words[i].text.empty())
+                    last_pending = i;
+        for (size_t i = 0; i < content.words.size(); ++i) {
+            const HudWord &word = content.words[i];
+            NSString *text = utf8_string(word.text);
+            if (!text)
+                continue;
+            if (line.length)
+                [line appendAttributedString:styled(@" ", font, [NSColor secondaryLabelColor])];
+            NSColor *color = [NSColor secondaryLabelColor]; // typed: muted
+            if (word.pending) {
+                switch (certainty(word.confidence)) {
+                case Certainty::high:
+                    color = [NSColor labelColor];
+                    break;
+                case Certainty::medium:
+                    color = amber_color();
+                    break;
+                case Certainty::low:
+                    color = coral_color();
+                    break;
+                }
+            }
+            NSMutableDictionary *attributes =
+                [@{NSFontAttributeName : font, NSForegroundColorAttributeName : color} mutableCopy];
+            if (i == last_pending) {
+                // The word still being settled: it may yet change.
+                attributes[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+                attributes[NSUnderlineColorAttributeName] = [NSColor controlAccentColor];
+            }
+            [line appendAttributedString:[[NSAttributedString alloc] initWithString:text attributes:attributes]];
+        }
+        if (!line.length)
+            return styled(@"Listening", font, [NSColor secondaryLabelColor]);
+        if (last_pending < content.words.size())
+            [line appendAttributedString:styled(@" ·", font, [NSColor controlAccentColor])];
+        return line;
+    }
+
+    // Rows 2 and 3 always hold a line: a runner-up with its share, or a dash when the model has none.
+    void update_alternatives(HudState state, const Content &content) {
+        NSFont *font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
+        NSFont *digits = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+        static NSString *const ranks[alt_rows] = {@"2nd", @"3rd"};
+        for (size_t row = 0; row < alt_rows; ++row) {
+            NSString *text = nil;
+            if (state == HudState::listening && content.settling_tail && row < content.alternatives.size())
+                text = utf8_string(content.alternatives[row].text);
+            if (!text) {
+                alt_text[row].attributedStringValue = styled(@"—", font, [NSColor tertiaryLabelColor]);
+                alt_percent[row].stringValue = @"";
+                continue;
+            }
+            NSMutableAttributedString *line = [[NSMutableAttributedString alloc] init];
+            [line appendAttributedString:styled(ranks[row], digits, [NSColor tertiaryLabelColor])];
+            [line appendAttributedString:styled(@"  ", font, [NSColor tertiaryLabelColor])];
+            [line appendAttributedString:styled(text, font, [NSColor secondaryLabelColor])];
+            alt_text[row].attributedStringValue = truncating_tail(line);
+            const float share = content.alternatives[row].probability;
+            const int percent = share >= 0.f ? std::clamp(int(std::lround(share * 100.f)), 0, 100) : 0;
+            alt_percent[row].attributedStringValue =
+                styled(percent < 1 ? @"<1%" : [NSString stringWithFormat:@"%d%%", percent], digits,
+                       [NSColor secondaryLabelColor]);
+        }
+    }
+
+    void reveal_spinner(uint64_t gen) {
+        if (closed.load() || !panel || generation.load() != gen || current_state != HudState::finalizing)
+            return;
+        icon.hidden = YES;
+        for (size_t i = 0; i < bar_count; ++i)
+            bars[i].opacity = 0.0f; // the spinner takes their place
+        spinner.hidden = NO;
+        [spinner startAnimation:nil];
+    }
+
+    void apply(HudState next, uint64_t gen, const Content &content) {
         if (closed.load() || !panel)
             return;
         const BOOL reduce_motion = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
@@ -238,23 +412,24 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                 return;
             visible.store(false, std::memory_order_relaxed);
             current_state = HudState::hidden;
-            set_dot_breathing(false);
+            [spinner stopAnimation:nil];
+            spinner.hidden = YES;
+            const NSRect cur_frame = panel.frame;
+            const NSRect exit_frame =
+                reduce_motion ? cur_frame : NSOffsetRect(cur_frame, 0.0, 4.0);
             auto self = shared_from_this();
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
                 ctx.duration = 0.14;
                 ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.4f :0.0f :1.0f :1.0f];
                 self->panel.animator.alphaValue = 0.0;
-                if (!reduce_motion && self->panel.contentView.layer)
-                    self->panel.contentView.layer.transform = centered_scale(self->panel.frame.size, 0.96);
+                if (!reduce_motion)
+                    [self->panel.animator setFrame:exit_frame display:NO];
             }
                 completionHandler:^{
                     if (!self->closed.load() && self->generation.load() == gen) {
                         [self->panel orderOut:nil];
-                        if (self->panel.contentView.layer)
-                            self->panel.contentView.layer.transform = CATransform3DIdentity;
                         self->reset_bars();
                         self->locked_screen = nil;
-                        self->current_width = min_width;
                     }
                 }];
             return;
@@ -262,72 +437,87 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
 
         const bool was_visible = visible.load(std::memory_order_relaxed);
         const bool state_changed = next != current_state;
+        if (!was_visible && next == HudState::listening) {
+            // Fresh session entrance: clear residual RMS/screen cache so position & bars start clean.
+            locked_screen = nil;
+            latest_rms.store(0.f, std::memory_order_relaxed);
+            decidedness.store(1.f, std::memory_order_relaxed);
+            reset_bars();
+        }
         current_state = next;
         visible.store(true, std::memory_order_relaxed);
-        if (rms >= 0.f)
-            latest_rms.store(rms, std::memory_order_relaxed);
 
-        const bool wave_mode = next == HudState::listening || next == HudState::speaking;
-        const bool show_telemetry = next != HudState::cancelled;
-        const bool preview_present = !preview.empty();
-        has_preview = wave_mode && preview_present;
-
-        // Zone 2 text + tone.
-        NSString *text = @"Listening";
-        if (next == HudState::cancelled)
-            text = @"Cancelled";
-        else if (next == HudState::committing)
-            text = preview_present ? utf8_string(preview) : @"Done";
-        else if (preview_present)
-            text = utf8_string(preview);
-        if (!text)
-            text = @"Listening";
-        label.stringValue = text;
-
-        const float clamped_conf = std::clamp(confidence, 0.f, 1.f);
+        // Listening and finalizing keep the three rows; the closing states say one thing, centered beside their icon.
+        const bool live = next == HudState::listening || next == HudState::finalizing;
+        NSString *status = nil;
+        NSColor *status_color = [NSColor labelColor];
         if (next == HudState::cancelled) {
-            label.textColor = [NSColor secondaryLabelColor];
-            label.alphaValue = 1.0;
+            status = @"Cancelled";
+            status_color = [NSColor secondaryLabelColor];
         } else if (next == HudState::committing) {
-            label.textColor = [NSColor labelColor];
-            label.alphaValue = 0.92;
-        } else if (preview_present) {
-            label.textColor = [NSColor labelColor];
-            label.alphaValue = (confidence >= 0.f && clamped_conf < 0.55f) ? 0.72 : 1.0;
-        } else {
-            label.textColor = next == HudState::speaking ? [NSColor labelColor] : [NSColor secondaryLabelColor];
-            label.alphaValue = next == HudState::speaking ? 0.85 : 1.0;
+            status = @"Done";
+        } else if (next == HudState::error) {
+            NSString *message = utf8_string(content.message);
+            status = message ? message : @"Error";
         }
 
-        // Zone 1 leading indicator (5-bar waveform + dot vs SF Symbol).
         [panel.effectiveAppearance performAsCurrentDrawingAppearance:^{
-            const BOOL dark = is_dark_appearance(panel.effectiveAppearance);
+            update_rim(is_dark_appearance(panel.effectiveAppearance));
+            if (live) {
+                update_primary(primary_line(next, content));
+                update_alternatives(next, content);
+            } else {
+                status_label.attributedStringValue = truncating_tail(
+                    styled(status, [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium], status_color));
+            }
+            if (state_changed) {
+                [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                    ctx.duration = (reduce_motion || !was_visible) ? 0.0 : 0.12;
+                    ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+                    live_group.animator.alphaValue = live ? 1.0 : 0.0;
+                    status_label.animator.alphaValue = live ? 0.0 : 1.0;
+                }];
+            }
+
             [CATransaction begin];
-            [CATransaction setAnimationDuration:0.12];
-            rec_dot.backgroundColor = [NSColor systemRedColor].CGColor;
-            if (wave_mode) {
-                rec_dot.opacity = 1.0f;
+            [CATransaction setAnimationDuration:0.10];
+            if (next == HudState::listening) {
                 for (size_t i = 0; i < bar_count; ++i)
                     bars[i].opacity = 1.0f;
                 icon.hidden = YES;
-                set_dot_breathing(next == HudState::listening && !preview_present);
+                [spinner stopAnimation:nil];
+                spinner.hidden = YES;
+            } else if (next == HudState::finalizing) {
+                // Keep bars softly visible for 100 ms before revealing spinner so fast finishes don't flicker.
+                for (size_t i = 0; i < bar_count; ++i)
+                    bars[i].opacity = 0.55f;
+                icon.hidden = YES;
+                auto self = shared_from_this();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    @autoreleasepool {
+                        self->reveal_spinner(gen);
+                    }
+                });
             } else {
-                set_dot_breathing(false);
-                rec_dot.opacity = 0.0f;
                 for (size_t i = 0; i < bar_count; ++i)
                     bars[i].opacity = 0.0f;
-                NSString *sym = next == HudState::committing ? @"checkmark.circle.fill" : @"xmark.circle.fill";
-                NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:text];
+                [spinner stopAnimation:nil];
+                spinner.hidden = YES;
+                NSString *sym = next == HudState::committing ? @"checkmark.circle.fill"
+                                : next == HudState::error    ? @"exclamationmark.triangle.fill"
+                                                             : @"xmark.circle.fill";
+                NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:status];
                 if (img) {
                     NSImageSymbolConfiguration *cfg =
                         [NSImageSymbolConfiguration configurationWithPointSize:15.5 weight:NSFontWeightSemibold];
                     icon.image = [img imageWithSymbolConfiguration:cfg];
                     icon.contentTintColor = next == HudState::committing ? [NSColor systemGreenColor]
+                                            : next == HudState::error    ? [NSColor systemOrangeColor]
                                                                          : [NSColor secondaryLabelColor];
                     icon.hidden = NO;
                     if (next == HudState::committing && state_changed && !reduce_motion && icon.layer) {
                         CABasicAnimation *pop = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-                        pop.fromValue = @0.78;
+                        pop.fromValue = @0.80;
                         pop.toValue = @1.0;
                         pop.duration = 0.14;
                         pop.timingFunction =
@@ -338,155 +528,33 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                     icon.hidden = YES;
                 }
             }
-
-            // Zone 3 trailing telemetry metrics.
-            const bool show_badge = show_telemetry && !backend.empty();
-            const bool show_latency = show_telemetry && latency_ms >= 0.f;
-            const bool show_conf = show_telemetry && confidence >= 0.f;
-            const bool any_telemetry = show_badge || show_latency || show_conf;
-
-            CGFloat badge_w = 0.0;
-            if (show_badge) {
-                NSString *tag = utf8_string(backend);
-                NSDictionary *attrs = @{
-                    NSFontAttributeName : [NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightSemibold],
-                    NSForegroundColorAttributeName : [NSColor secondaryLabelColor],
-                    NSKernAttributeName : @0.4,
-                };
-                badge_label.attributedStringValue = [[NSAttributedString alloc] initWithString:(tag ? tag : @"")
-                                                                                    attributes:attrs];
-                const CGFloat tw = std::ceil([badge_label sizeThatFits:NSMakeSize(80, 17)].width);
-                badge_w = std::max<CGFloat>(28.0, tw + 11.0);
-                badge_bg.backgroundColor = [NSColor colorWithWhite:(dark ? 1.0 : 0.0) alpha:(dark ? 0.09 : 0.06)].CGColor;
-                badge_bg.borderColor = [NSColor colorWithWhite:(dark ? 1.0 : 0.0) alpha:(dark ? 0.12 : 0.09)].CGColor;
-                badge_bg.opacity = 1.0f;
-                badge_label.hidden = NO;
-            } else {
-                badge_bg.opacity = 0.0f;
-                badge_label.hidden = YES;
-            }
-
-            CGFloat lat_w = 0.0;
-            if (show_latency) {
-                latency_label.stringValue = format_latency(latency_ms);
-                lat_w = std::max<CGFloat>(36.0, std::ceil([latency_label sizeThatFits:NSMakeSize(72, 14)].width));
-                latency_label.hidden = NO;
-            } else {
-                latency_label.hidden = YES;
-            }
-
-            if (show_conf) {
-                NSColor *tint = nil;
-                if (clamped_conf >= 0.80f)
-                    tint = [NSColor systemGreenColor];
-                else if (clamped_conf >= 0.55f)
-                    tint = dark ? [NSColor systemYellowColor]
-                                : [NSColor colorWithSRGBRed:0.698 green:0.314 blue:0.0 alpha:1.0];
-                else
-                    tint = dark ? [NSColor systemOrangeColor]
-                                : [NSColor colorWithSRGBRed:0.788 green:0.204 blue:0.0 alpha:1.0];
-                conf_dot.backgroundColor = tint.CGColor;
-                conf_dot.opacity = 1.0f;
-            } else {
-                conf_dot.opacity = 0.0f;
-            }
-
-            divider.backgroundColor = [[NSColor separatorColor] colorWithAlphaComponent:0.28].CGColor;
-            divider.opacity = any_telemetry ? 1.0f : 0.0f;
-
-            // Compute total telemetry width from right edge.
-            CGFloat tele_w = 0.0;
-            if (any_telemetry) {
-                if (show_badge)
-                    tele_w += badge_w;
-                if (show_latency)
-                    tele_w += (show_badge ? 6.0 : 0.0) + lat_w;
-                if (show_conf)
-                    tele_w += (show_latency ? 5.0 : (show_badge ? 6.0 : 0.0)) + 5.5;
-                tele_w += 8.0 + 0.5; // gap + hairline divider
-            }
-
-            const CGFloat label_x = wave_mode ? 58.0 : 40.0;
-            const CGFloat right_pad = any_telemetry ? (tele_w + 10.0 + 12.0) : 16.0;
-            const CGFloat text_w = std::ceil([label sizeThatFits:NSMakeSize(max_width - label_x - right_pad, 18.0)].width);
-            const CGFloat raw_w = std::clamp(label_x + text_w + right_pad, min_width, max_width);
-            const CGFloat quant_w = std::min(max_width, std::ceil(raw_w / 8.0) * 8.0);
-
-            CGFloat width = current_width;
-            if (!was_visible || state_changed || quant_w >= current_width + 8.0 || quant_w <= current_width - 32.0)
-                width = std::clamp(quant_w, min_width, max_width);
-            current_width = width;
-
-            // Position right-to-left telemetry sublayers/views.
-            CGFloat cursor = width - 12.0;
-            if (show_badge) {
-                cursor -= badge_w;
-                badge_bg.frame = CGRectMake(cursor, 11.5, badge_w, 17.0);
-                badge_label.frame = NSMakeRect(cursor, 13.0, badge_w, 14.0);
-            }
-            if (show_latency) {
-                if (show_badge)
-                    cursor -= 6.0;
-                cursor -= lat_w;
-                latency_label.frame = NSMakeRect(cursor, 13.0, lat_w, 14.0);
-            }
-            if (show_conf) {
-                cursor -= (show_latency ? 5.0 : (show_badge ? 6.0 : 0.0)) + 5.5;
-                conf_dot.frame = CGRectMake(cursor, 17.25, 5.5, 5.5);
-            }
-            if (any_telemetry) {
-                cursor -= 8.5;
-                divider.frame = CGRectMake(cursor, 13.0, 0.5, 14.0);
-            }
-
-            const CGFloat label_w = std::max<CGFloat>(24.0, (any_telemetry ? (cursor - 10.0) : (width - 16.0)) - label_x);
-            label.frame = NSMakeRect(label_x, 11.0, label_w, 18.0);
-
-            const NSPoint origin = origin_for_width(width);
-            const NSRect target_frame = NSMakeRect(origin.x, origin.y, width, pill_height);
-            update_rim(target_frame.size, dark);
             [CATransaction commit];
-
-            if (!was_visible) {
-                [panel setFrame:target_frame display:YES];
-                panel.contentView.frame = NSMakeRect(0, 0, width, pill_height);
-                content.frame = NSMakeRect(0, 0, width, pill_height);
-                panel.alphaValue = 0.0;
-                if (!reduce_motion && panel.contentView.layer)
-                    panel.contentView.layer.transform = centered_scale(target_frame.size, 0.95);
-                [panel orderFrontRegardless];
-                [panel invalidateShadow];
-                [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                    ctx.duration = 0.16;
-                    ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
-                    panel.animator.alphaValue = 1.0;
-                    if (!reduce_motion && panel.contentView.layer)
-                        panel.contentView.layer.transform = CATransform3DIdentity;
-                }];
-            } else {
-                const bool size_changed = std::fabs(panel.frame.size.width - width) > 0.5;
-                if (size_changed) {
-                    auto self = shared_from_this();
-                    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                        ctx.duration = 0.15;
-                        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-                        [self->panel.animator setFrame:target_frame display:YES];
-                        self->panel.contentView.frame = NSMakeRect(0, 0, width, pill_height);
-                        self->content.frame = NSMakeRect(0, 0, width, pill_height);
-                    }
-                        completionHandler:^{
-                            if (!self->closed.load())
-                                [self->panel invalidateShadow];
-                        }];
-                } else {
-                    panel.contentView.frame = NSMakeRect(0, 0, width, pill_height);
-                    content.frame = NSMakeRect(0, 0, width, pill_height);
-                }
-                [panel orderFrontRegardless];
-            }
         }];
 
-        if (wave_mode)
+        if (!was_visible) {
+            const NSPoint origin = origin_for_pill();
+            const NSRect target_frame = NSMakeRect(origin.x, origin.y, pill_width, pill_height);
+            const NSRect start_frame =
+                reduce_motion ? target_frame : NSOffsetRect(target_frame, 0.0, 4.0);
+            const BOOL interrupting_hide = panel.isVisible && panel.alphaValue > 0.02;
+            if (!interrupting_hide) {
+                [panel setFrame:start_frame display:YES];
+                panel.alphaValue = 0.0;
+            }
+            [panel orderFrontRegardless];
+            [panel invalidateShadow];
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                ctx.duration = 0.16;
+                ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+                panel.animator.alphaValue = 1.0;
+                if (!reduce_motion)
+                    [panel.animator setFrame:target_frame display:YES];
+            }];
+        } else {
+            [panel orderFrontRegardless];
+        }
+
+        if (next == HudState::listening)
             apply_level(latest_rms.load(std::memory_order_relaxed));
     }
 };
@@ -496,13 +564,8 @@ Hud::Hud() : state_(std::make_shared<State>()) {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [app finishLaunching];
-        // Accessory NSApplications with no visible window enter App Nap (E-core/ANE throttling, 2x latency);
-        // hold a latency-critical activity that still permits normal idle system sleep.
-        state_->activity = [[NSProcessInfo processInfo]
-            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
-                              reason:@"ane-dictate low-latency speech daemon"];
 
-        const NSRect frame = NSMakeRect(0, 0, min_width, pill_height);
+        const NSRect frame = NSMakeRect(0, 0, pill_width, pill_height);
         AneHudPanel *panel =
             [[AneHudPanel alloc] initWithContentRect:frame
                                            styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
@@ -519,9 +582,14 @@ Hud::Hud() : state_(std::make_shared<State>()) {
         panel.hidesOnDeactivate = NO;
         panel.releasedWhenClosed = NO;
 
-        NSView *content = [[NSView alloc] initWithFrame:frame];
+        AneHudContentView *content = [[AneHudContentView alloc] initWithFrame:frame];
         content.wantsLayer = YES;
         content.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        auto weak_state = std::weak_ptr<State>(state_);
+        content.onAppearanceChange = ^{
+            if (auto s = weak_state.lock())
+                s->refresh_appearance();
+        };
 
         if (@available(macOS 26.0, *)) {
             NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:frame];
@@ -543,11 +611,11 @@ Hud::Hud() : state_(std::make_shared<State>()) {
             [bg addSubview:content];
 
             CAGradientLayer *rim = [CAGradientLayer layer];
-            rim.startPoint = CGPointMake(0.5, 1.0); // top (AppKit non-flipped Y-up)
-            rim.endPoint = CGPointMake(0.5, 0.0);   // bottom
+            rim.startPoint = CGPointMake(0.5, 1.0);
+            rim.endPoint = CGPointMake(0.5, 0.0);
             rim.locations = @[@0.0, @0.45, @1.0];
             CAShapeLayer *mask = [CAShapeLayer layer];
-            mask.lineWidth = 1.0;
+            mask.lineWidth = 0.75;
             mask.fillColor = [NSColor clearColor].CGColor;
             mask.strokeColor = [NSColor whiteColor].CGColor;
             rim.mask = mask;
@@ -559,78 +627,98 @@ Hud::Hud() : state_(std::make_shared<State>()) {
             state_->using_glass = false;
         }
 
-        // Zone 1: recording dot + 5-bar symmetric equalizer + state SF Symbol icon.
-        CALayer *dot = [CALayer layer];
-        dot.frame = CGRectMake(14.0, 17.5, 5.0, 5.0);
-        dot.cornerRadius = 2.5;
-        [content.layer addSublayer:dot];
-
-        constexpr std::array<CGFloat, bar_count> bar_x = {26.75, 31.75, 36.75, 41.75, 46.75};
+        // Zone 1 (x = 18 .. 46, centered at 31.5 x 34): 5 pixel-aligned 3 pt bars, spinner, and state SF Symbol.
         for (size_t i = 0; i < bar_count; ++i) {
             CALayer *bar = [CALayer layer];
             bar.anchorPoint = CGPointMake(0.5, 0.5);
-            bar.position = CGPointMake(bar_x[i], 20.0);
-            bar.bounds = CGRectMake(0, 0, 2.5, 3.0);
-            bar.cornerRadius = 1.25;
+            bar.position = CGPointMake(status_x + 6.0 * (CGFloat(i) - 2.0), pill_height * 0.5);
+            bar.bounds = CGRectMake(0, 0, 3.0, bar_min);
+            bar.cornerRadius = 1.5;
             [content.layer addSublayer:bar];
             state_->bars[i] = bar;
         }
 
-        NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(14.0, 11.0, 18.0, 18.0)];
+        NSImageView *icon =
+            [[NSImageView alloc] initWithFrame:NSMakeRect(status_x - 9.0, pill_height * 0.5 - 9.0, 18.0, 18.0)];
         icon.wantsLayer = YES;
         icon.imageScaling = NSImageScaleProportionallyDown;
         icon.hidden = YES;
         [content addSubview:icon];
 
-        // Zone 2: live preview / state text.
-        NSTextField *label = [NSTextField labelWithString:@"Listening"];
-        label.frame = NSMakeRect(58.0, 11.0, min_width - 74.0, 18.0);
-        label.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
-        label.textColor = [NSColor secondaryLabelColor];
-        label.alignment = NSTextAlignmentLeft;
-        label.lineBreakMode = NSLineBreakByTruncatingHead;
-        label.maximumNumberOfLines = 1;
-        [content addSubview:label];
+        NSProgressIndicator *spinner =
+            [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(status_x - 7.0, pill_height * 0.5 - 7.0, 14.0, 14.0)];
+        spinner.style = NSProgressIndicatorStyleSpinning;
+        spinner.controlSize = NSControlSizeSmall;
+        spinner.indeterminate = YES;
+        spinner.hidden = YES;
+        [content addSubview:spinner];
 
-        // Zone 3: divider + confidence dot + tabular latency + backend micro-badge.
-        CALayer *divider = [CALayer layer];
-        divider.opacity = 0.0f;
-        [content.layer addSublayer:divider];
+        // Zone 2 (fixed 268 pt viewport at x = 56 .. 324): three rows of fixed height, so nothing shifts as text comes
+        // and goes.
+        NSView *live_group = [[NSView alloc] initWithFrame:NSMakeRect(text_x, 0.0, text_width, pill_height)];
+        live_group.wantsLayer = YES;
+        [content addSubview:live_group];
+        const auto make_label = [](NSRect rect, CGFloat size, NSTextAlignment alignment, NSLineBreakMode mode) {
+            NSTextField *field = [NSTextField labelWithString:@""];
+            field.frame = rect;
+            field.font = [NSFont systemFontOfSize:size weight:NSFontWeightMedium];
+            field.textColor = [NSColor secondaryLabelColor];
+            field.alignment = alignment;
+            field.lineBreakMode = mode;
+            field.maximumNumberOfLines = 1;
+            return field;
+        };
 
-        CALayer *conf_dot = [CALayer layer];
-        conf_dot.cornerRadius = 2.75;
-        conf_dot.opacity = 0.0f;
-        [content.layer addSublayer:conf_dot];
+        // Row 1 with an 18 pt left alpha fade mask on overflow.
+        NSView *clip_container = [[NSView alloc] initWithFrame:NSMakeRect(0.0, primary_y, text_width, primary_height)];
+        clip_container.wantsLayer = YES;
+        clip_container.layer.masksToBounds = YES;
+        [live_group addSubview:clip_container];
 
-        NSTextField *latency = [NSTextField labelWithString:@""];
-        latency.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
-        latency.textColor = [NSColor secondaryLabelColor];
-        latency.alignment = NSTextAlignmentRight;
-        latency.hidden = YES;
-        [content addSubview:latency];
+        CAGradientLayer *fade_mask = [CAGradientLayer layer];
+        fade_mask.startPoint = CGPointMake(0.0, 0.5);
+        fade_mask.endPoint = CGPointMake(1.0, 0.5);
+        fade_mask.locations = @[@0.0, @(fade_width / text_width), @1.0];
+        fade_mask.colors = @[
+            (__bridge id)[NSColor colorWithWhite:1.0 alpha:0.0].CGColor,
+            (__bridge id)[NSColor colorWithWhite:1.0 alpha:1.0].CGColor,
+            (__bridge id)[NSColor colorWithWhite:1.0 alpha:1.0].CGColor,
+        ];
 
-        CALayer *badge_bg = [CALayer layer];
-        badge_bg.cornerRadius = 5.5;
-        badge_bg.cornerCurve = kCACornerCurveContinuous;
-        badge_bg.borderWidth = 0.5;
-        badge_bg.opacity = 0.0f;
-        [content.layer addSublayer:badge_bg];
+        NSTextField *label = make_label(NSMakeRect(0.0, 0.0, text_width, primary_height), 13.0, NSTextAlignmentLeft,
+                                        NSLineBreakByClipping);
+        label.stringValue = @"Listening";
+        [clip_container addSubview:label];
 
-        NSTextField *badge_label = [NSTextField labelWithString:@""];
-        badge_label.alignment = NSTextAlignmentCenter;
-        badge_label.hidden = YES;
-        [content addSubview:badge_label];
+        // Rows 2 and 3: a runner-up, cut with an ellipsis where it would reach its share in the right column.
+        for (size_t row = 0; row < alt_rows; ++row) {
+            NSTextField *text =
+                make_label(NSMakeRect(0.0, alt_y[row], text_width - percent_width - alt_gap, alt_height), 11.0,
+                           NSTextAlignmentLeft, NSLineBreakByTruncatingTail);
+            NSTextField *percent =
+                make_label(NSMakeRect(text_width - percent_width, alt_y[row], percent_width, alt_height), 11.0,
+                           NSTextAlignmentRight, NSLineBreakByClipping);
+            [live_group addSubview:text];
+            [live_group addSubview:percent];
+            state_->alt_text[row] = text;
+            state_->alt_percent[row] = percent;
+        }
+
+        NSTextField *status_label =
+            make_label(NSMakeRect(text_x, (pill_height - primary_height) * 0.5, text_width, primary_height), 13.0,
+                       NSTextAlignmentLeft, NSLineBreakByTruncatingTail);
+        status_label.alphaValue = 0.0;
+        [content addSubview:status_label];
 
         state_->panel = panel;
         state_->content = content;
-        state_->rec_dot = dot;
         state_->icon = icon;
+        state_->spinner = spinner;
+        state_->live_group = live_group;
+        state_->clip_container = clip_container;
+        state_->fade_mask = fade_mask;
         state_->label = label;
-        state_->divider = divider;
-        state_->conf_dot = conf_dot;
-        state_->latency_label = latency;
-        state_->badge_bg = badge_bg;
-        state_->badge_label = badge_label;
+        state_->status_label = status_label;
     }
 }
 
@@ -639,7 +727,7 @@ Hud::~Hud() {
     state_->visible = false;
     @autoreleasepool {
         if (state_->panel) {
-            state_->set_dot_breathing(false);
+            [state_->spinner stopAnimation:nil];
             [state_->panel orderOut:nil];
             [state_->panel close];
             state_->panel = nil;
@@ -647,15 +735,16 @@ Hud::~Hud() {
         state_->content = nil;
         state_->rim_gradient = nil;
         state_->rim_mask = nil;
-        state_->rec_dot = nil;
         state_->bars = {};
         state_->icon = nil;
+        state_->spinner = nil;
+        state_->live_group = nil;
+        state_->clip_container = nil;
+        state_->fade_mask = nil;
         state_->label = nil;
-        state_->divider = nil;
-        state_->conf_dot = nil;
-        state_->latency_label = nil;
-        state_->badge_bg = nil;
-        state_->badge_label = nil;
+        state_->alt_text = {};
+        state_->alt_percent = {};
+        state_->status_label = nil;
         state_->locked_screen = nil;
         if (state_->activity) {
             [[NSProcessInfo processInfo] endActivity:state_->activity];
@@ -664,26 +753,42 @@ Hud::~Hud() {
     }
 }
 
-void Hud::set(HudState next, const HudTelemetry &telemetry) {
+void Hud::set(HudState next, const HudUpdate &update) {
     const uint64_t gen = ++state_->generation;
     auto s = state_;
-    std::string preview(telemetry.preview);
-    std::string backend(telemetry.backend);
-    const float conf = telemetry.confidence;
-    const float lat = telemetry.latency_ms;
-    const float rms = telemetry.rms;
+    Content content;
+    if (next == HudState::error) {
+        content.message = std::string(update.pending_text);
+    } else if (update.live) {
+        content.words = update.live->words;
+        content.alternatives = update.live->tail_alternatives;
+        content.settling_tail = update.live->settling_tail;
+    } else {
+        // The two plain texts: typed words, then pending ones at full confidence and without the settling mark.
+        if (!update.committed_text.empty())
+            content.words.push_back({std::string(update.committed_text), 1.f, false});
+        if (!update.pending_text.empty())
+            content.words.push_back({std::string(update.pending_text), 1.f, true});
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            s->apply(next, gen, preview, conf, lat, backend, rms);
+            s->apply(next, gen, content);
         }
     });
-    const uint16_t hide_ms =
-        telemetry.auto_hide_ms ? telemetry.auto_hide_ms : (next == HudState::cancelled ? uint16_t(850) : uint16_t(0));
+    uint16_t hide_ms = update.auto_hide_ms;
+    if (!hide_ms) {
+        if (next == HudState::committing)
+            hide_ms = 450;
+        else if (next == HudState::cancelled)
+            hide_ms = 750;
+        else if (next == HudState::error)
+            hide_ms = 1500;
+    }
     if (hide_ms > 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(hide_ms) * NSEC_PER_MSEC),
                        dispatch_get_main_queue(), ^{
                            @autoreleasepool {
-                               s->apply(HudState::hidden, gen, {}, -1.f, -1.f, {}, -1.f);
+                               s->apply(HudState::hidden, gen, {});
                            }
                        });
     }
@@ -707,6 +812,28 @@ void Hud::set_level(float rms) {
         s->level_pending.store(false, std::memory_order_release);
         @autoreleasepool {
             s->apply_level(s->latest_rms.load(std::memory_order_relaxed));
+        }
+    });
+}
+
+void Hud::set_decidedness(float decidedness) {
+    state_->decidedness.store(decidedness, std::memory_order_relaxed);
+}
+
+void Hud::set_session_active(bool active) {
+    auto s = state_;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (s->closed.load())
+                return;
+            if (active && !s->activity) {
+                s->activity = [[NSProcessInfo processInfo]
+                    beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                                      reason:@"ane-dictate active dictation"];
+            } else if (!active && s->activity) {
+                [[NSProcessInfo processInfo] endActivity:s->activity];
+                s->activity = nil;
+            }
         }
     });
 }

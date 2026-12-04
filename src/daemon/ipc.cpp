@@ -15,17 +15,29 @@ namespace {
 sockaddr_un address(const std::string &path) {
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
-    if (path.empty() || path.size() >= sizeof a.sun_path)
-        throw std::runtime_error("socket path must be 1 to " + std::to_string(sizeof a.sun_path - 1) + " bytes");
+    // A NUL would silently name the shorter path before it.
+    if (path.empty() || path.size() >= sizeof a.sun_path || path.find('\0') != std::string::npos)
+        throw std::runtime_error("socket path must be 1 to " + std::to_string(sizeof a.sun_path - 1) +
+                                 " bytes without NUL");
     std::memcpy(a.sun_path, path.c_str(), path.size() + 1);
     return a;
 }
 
-Fd connect_to(const std::string &path, int &error) {
-    const auto a = address(path);
+// A stream socket whose writes to a vanished peer fail with EPIPE instead of raising SIGPIPE, whatever the process
+// does about that signal. Sockets accepted from a listening one inherit the option.
+Fd stream_socket() {
     Fd fd(socket(AF_UNIX, SOCK_STREAM, 0));
     if (fd.get() < 0)
         throw system_error("socket");
+    const int on = 1;
+    if (setsockopt(fd.get(), SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) != 0)
+        throw system_error("setsockopt(SO_NOSIGPIPE)");
+    return fd;
+}
+
+Fd connect_to(const std::string &path, int &error) {
+    const auto a = address(path);
+    Fd fd = stream_socket();
     error = connect(fd.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a) == 0 ? 0 : errno;
     return error ? Fd(-1) : std::move(fd);
 }
@@ -110,9 +122,7 @@ Fd claim(const std::string &path) {
     return lock;
 }
 
-Listener::Listener(std::string path) : fd_(socket(AF_UNIX, SOCK_STREAM, 0)), path_(std::move(path)) {
-    if (fd_.get() < 0)
-        throw system_error("socket");
+Listener::Listener(std::string path) : fd_(stream_socket()), path_(std::move(path)) {
     const auto a = address(path_);
     const mode_t mask = umask(0177);
     const int bound = bind(fd_.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a);
@@ -132,6 +142,11 @@ Listener::Listener(std::string path) : fd_(socket(AF_UNIX, SOCK_STREAM, 0)), pat
 Listener::~Listener() { unlink(path_.c_str()); }
 
 std::optional<std::string> request(const std::string &socket, const std::string &line) {
+    // One line each way: a line break would cut the request short, and the daemon reads at most max_request bytes.
+    if (line.find_first_of("\r\n") != std::string::npos)
+        throw std::runtime_error("request contains a line break");
+    if (line.size() >= max_request)
+        throw std::runtime_error("request longer than " + std::to_string(max_request - 1) + " bytes");
     int error = 0;
     const auto fd = connect_to(socket, error);
     if (error == ENOENT || error == ECONNREFUSED)

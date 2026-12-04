@@ -9,6 +9,24 @@
 namespace dictate {
 namespace {
 constexpr size_t buffers = 4, buffer_samples = sample_rate / 25; // 40 ms each
+constexpr size_t fade_in_samples = sample_rate / 50;             // 20 ms ADC/Bluetooth start-pop ramp
+
+// 2nd-order 80 Hz Butterworth high-pass filter @ 16 kHz (Q = 1/sqrt(2)): removes DC offset, 60 Hz hum, and breath puffs.
+struct HpfCoeffs {
+    double b0, b1, b2, a1, a2;
+};
+
+const HpfCoeffs &hpf_80hz() {
+    static const HpfCoeffs c = [] {
+        const double w0 = 2.0 * M_PI * 80.0 / double(sample_rate);
+        const double cos_w0 = std::cos(w0);
+        const double alpha = std::sin(w0) / std::sqrt(2.0);
+        const double inv_a0 = 1.0 / (1.0 + alpha);
+        const double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
+        return HpfCoeffs{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
+    }();
+    return c;
+}
 
 void check(OSStatus status, const char *what) {
     if (status != noErr)
@@ -27,13 +45,22 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     auto &r = *static_cast<Recorder *>(self);
     const auto *pcm = static_cast<const int16_t *>(buffer->mAudioData);
     const size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
+    const auto &c = hpf_80hz();
     double sum_sq = 0.0;
     {
         const std::lock_guard lock(r.mutex_);
-        const size_t keep = std::min(n, max_record_samples - r.samples_.size());
+        const size_t keep = r.samples_.accept(n);
         for (size_t i = 0; i < keep; ++i) {
-            const float s = float(pcm[i]) / 32768.f;
-            r.samples_.push_back(s);
+            const double x = double(pcm[i]) / 32768.0;
+            const double y = c.b0 * x + r.hpf_z1_;
+            r.hpf_z1_ = c.b1 * x - c.a1 * y + r.hpf_z2_;
+            r.hpf_z2_ = c.b2 * x - c.a2 * y;
+            const double gain = r.captured_ < fade_in_samples
+                                    ? double(r.captured_) / double(fade_in_samples)
+                                    : 1.0;
+            ++r.captured_;
+            const float s = float(std::clamp(y * gain, -1.0, 1.0));
+            r.samples_.push(s);
             sum_sq += double(s) * s;
         }
     }
@@ -43,16 +70,18 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
         AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
 }
 
-void Recorder::start() {
+void Recorder::start(bool unlimited) {
     if (recording_)
         throw std::runtime_error("already recording");
     {
         const std::lock_guard lock(mutex_);
-        samples_.clear();
-        // The whole recording up front (untouched pages cost nothing), so the callback never reallocates: an exact
-        // reserve per buffer there copied everything recorded so far every 40 ms.
-        samples_.reserve(max_record_samples);
+        // Reserved here so the callback does not reallocate: an exact reserve per buffer there copied everything
+        // recorded so far every 40 ms.
+        samples_.reset(unlimited);
     }
+    hpf_z1_ = 0.0;
+    hpf_z2_ = 0.0;
+    captured_ = 0;
     AudioStreamBasicDescription format{};
     format.mSampleRate = sample_rate;
     format.mFormatID = kAudioFormatLinearPCM;
@@ -83,24 +112,27 @@ void Recorder::close() {
     queue_.reset();
 }
 
-std::vector<float> Recorder::stop() {
+std::vector<float> Recorder::stop_from(size_t from) {
     if (!recording_)
         return {};
     close();
     const std::lock_guard lock(mutex_);
-    return std::move(samples_);
+    return samples_.take_from(from);
 }
 
 std::vector<float> Recorder::snapshot(size_t from) const {
     const std::lock_guard lock(mutex_);
-    if (from >= samples_.size())
-        return {};
-    return {samples_.begin() + std::ptrdiff_t(from), samples_.end()};
+    return samples_.snapshot(from);
+}
+
+void Recorder::discard_before(size_t abs_sample) {
+    const std::lock_guard lock(mutex_);
+    samples_.discard_before(abs_sample);
 }
 
 void Recorder::abort() {
     close();
     const std::lock_guard lock(mutex_);
-    samples_ = {};
+    (void)samples_.take_from(0);
 }
 } // namespace dictate

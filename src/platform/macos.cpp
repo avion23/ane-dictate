@@ -1,11 +1,14 @@
 #include "platform/macos.hpp"
 
+#include <Carbon/Carbon.h>
 #include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <memory>
+#include <pthread.h>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -13,7 +16,8 @@
 namespace dictate {
 namespace {
 constexpr CGKeyCode key_return = 36, key_d = 0x02, key_escape = 0x35, key_f18 = 0x4F;
-constexpr size_t max_units = 20; // UTF-16 code units per synthetic key event
+constexpr UInt32 carbon_sig = 0x414E4544u; // 'ANED'
+constexpr size_t max_units = 20;           // UTF-16 code units per synthetic key event
 constexpr CGEventFlags modifiers =
     kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
 
@@ -77,9 +81,19 @@ Owned<CFStringRef> decode(std::string_view utf8) {
 } // namespace
 
 bool accessibility_trusted() { return AXIsProcessTrusted(); }
+
+bool prompt_accessibility() {
+    const void *keys[] = {kAXTrustedCheckOptionPrompt}, *values[] = {kCFBooleanTrue};
+    const Owned<CFDictionaryRef> prompt(CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                           &kCFTypeDictionaryValueCallBacks));
+    return AXIsProcessTrustedWithOptions(prompt.get());
+}
+
 std::string executable_path() { return executable(); }
 
 void type_text(std::string_view utf8) {
+    if (utf8.empty())
+        return; // nothing to post, and an empty view may carry no byte pointer to decode from
     auto string = decode(utf8);
     if (!string) {
         // A transcript can end inside a multi-byte character; one bad byte must not cost the words around it.
@@ -116,10 +130,59 @@ void type_text(std::string_view utf8) {
     }
 }
 
+struct Hotkeys::FallbackState {
+    std::mutex mutex; // guards every member below; the Carbon refs are also touched only on the main thread
+    bool alive = true;
+    std::function<bool(Hotkey)> on_key;
+    EventHandlerRef handler = nullptr;
+    EventHotKeyRef hk_f18 = nullptr;
+    EventHotKeyRef hk_ctrl_cmd_d = nullptr;
+    std::shared_ptr<FallbackState> *self_holder = nullptr;
+
+    explicit FallbackState(std::function<bool(Hotkey)> cb) : on_key(std::move(cb)) {}
+
+    static OSStatus on_carbon_hotkey(EventHandlerCallRef, EventRef event, void *refcon) {
+        auto *holder = static_cast<std::shared_ptr<FallbackState> *>(refcon);
+        if (!holder || !*holder)
+            return eventNotHandledErr;
+        EventHotKeyID hk_id{};
+        if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, nullptr, sizeof(hk_id), nullptr,
+                              &hk_id) != noErr ||
+            hk_id.signature != carbon_sig) {
+            return eventNotHandledErr;
+        }
+        // Held across the callback, so disarm_fallback() returns only once no fallback callback is in flight and
+        // ~Hotkeys may run on any thread without on_key outliving what it captured.
+        const std::lock_guard lock((*holder)->mutex);
+        if (!(*holder)->alive || !(*holder)->on_key)
+            return eventNotHandledErr;
+        (*holder)->on_key(Hotkey::toggle);
+        return noErr;
+    }
+
+    void teardown_on_main() {
+        if (hk_f18) {
+            UnregisterEventHotKey(hk_f18);
+            hk_f18 = nullptr;
+        }
+        if (hk_ctrl_cmd_d) {
+            UnregisterEventHotKey(hk_ctrl_cmd_d);
+            hk_ctrl_cmd_d = nullptr;
+        }
+        if (handler) {
+            RemoveEventHandler(handler);
+            handler = nullptr;
+        }
+        delete self_holder;
+        self_holder = nullptr;
+    }
+};
+
 Hotkeys::Hotkeys(std::function<bool(Hotkey)> on_key)
-    : on_key_(std::move(on_key)), thread_([this] { run(); }) {}
+    : on_key_(std::move(on_key)), fallback_(std::make_shared<FallbackState>(on_key_)), thread_([this] { run(); }) {}
 
 Hotkeys::~Hotkeys() {
+    disarm_fallback();
     {
         const std::lock_guard lock(stop_mutex_);
         stop_ = true;
@@ -133,19 +196,70 @@ Hotkeys::~Hotkeys() {
         CFRelease(loop); // set and retained by run(), which has returned
 }
 
+void Hotkeys::arm_fallback() {
+    auto *ctx = new std::shared_ptr<FallbackState>(fallback_);
+    dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
+        std::unique_ptr<std::shared_ptr<FallbackState>> owned(static_cast<std::shared_ptr<FallbackState> *>(raw));
+        auto state = *owned;
+        const std::lock_guard lock(state->mutex);
+        if (!state->alive || state->handler)
+            return;
+        auto *holder = new std::shared_ptr<FallbackState>(state);
+        EventTypeSpec spec{kEventClassKeyboard, kEventHotKeyPressed};
+        if (InstallEventHandler(
+                GetEventDispatcherTarget(), &FallbackState::on_carbon_hotkey, 1, &spec, holder, &state->handler) !=
+            noErr) {
+            delete holder;
+            state->handler = nullptr;
+            return;
+        }
+        state->self_holder = holder;
+        const EventHotKeyID id_f18{carbon_sig, 1};
+        const EventHotKeyID id_d{carbon_sig, 2};
+        const OSStatus rc1 =
+            RegisterEventHotKey(UInt32(key_f18), 0, id_f18, GetEventDispatcherTarget(), 0, &state->hk_f18);
+        const OSStatus rc2 = RegisterEventHotKey(
+            UInt32(key_d), controlKey | cmdKey, id_d, GetEventDispatcherTarget(), 0, &state->hk_ctrl_cmd_d);
+        if (rc1 != noErr && rc2 != noErr) {
+            state->teardown_on_main();
+            return;
+        }
+        std::fputs("ane-dictate: Carbon hotkeys F18 / Ctrl+Cmd+D active for recording while Accessibility is pending\n",
+                   stderr);
+    });
+}
+
+void Hotkeys::disarm_fallback() {
+    auto state = fallback_;
+    {
+        const std::lock_guard lock(state->mutex);
+        state->alive = false;
+        state->on_key = nullptr;
+    }
+    if (pthread_main_np() != 0) {
+        const std::lock_guard lock(state->mutex);
+        state->teardown_on_main();
+        return;
+    }
+    auto *ctx = new std::shared_ptr<FallbackState>(state);
+    dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
+        std::unique_ptr<std::shared_ptr<FallbackState>> owned(static_cast<std::shared_ptr<FallbackState> *>(raw));
+        const std::lock_guard lock((*owned)->mutex);
+        (*owned)->teardown_on_main();
+    });
+}
+
 void Hotkeys::run() {
-    const void *keys[] = {kAXTrustedCheckOptionPrompt}, *values[] = {kCFBooleanTrue};
-    const Owned<CFDictionaryRef> prompt(CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
-                                                           &kCFTypeDictionaryValueCallBacks));
     const auto try_tap = [&] {
         return CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
                                 CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), on_event, this);
     };
-    if (!AXIsProcessTrustedWithOptions(prompt.get())) {
+    if (!prompt_accessibility()) {
+        arm_fallback();
         std::fprintf(stderr,
                      "ane-dictate: waiting for Accessibility permission for %s in System Settings -> "
-                     "Privacy & Security -> Accessibility (hotkeys activate automatically once granted; "
-                     "run 'brew services restart ane-dictate' if macOS caches the prior state)\n",
+                     "Privacy & Security -> Accessibility (dictation keys still record via Carbon; grant Accessibility "
+                     "to enable typing at the cursor, or sign persistently with sign_local.sh)\n",
                      executable().c_str());
         std::unique_lock lock(stop_mutex_);
         while (!stop_) {
@@ -157,6 +271,7 @@ void Hotkeys::run() {
             if ((tap_ = try_tap()))
                 break;
         }
+        disarm_fallback();
     }
     // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
     for (int attempt = 0; !stop_ && !tap_; ++attempt) {
