@@ -238,9 +238,8 @@ class Live {
                     text = std::move(settled);
                     if (plan.action == LiveStream::Action::run_words) {
                         const auto cond = stream.conditioned_window(window.data(), window.size());
-                        auto timed = engine_.transcriber.words_with_alternatives(cond, engine_.language);
-                        text += stream.apply_words_with_alts(window.data(), window.size(), std::move(timed),
-                                                             plan.hold_words);
+                        auto timed = engine_.transcriber.words(cond, engine_.language);
+                        text += stream.apply_words(window.data(), window.size(), std::move(timed), plan.hold_words);
                     } else if (plan.action == LiveStream::Action::run_long_cut) {
                         const std::vector<float> first(window.begin(), window.begin() + std::ptrdiff_t(plan.cut_at));
                         // The model turns a silent head into a hallucinated phrase.

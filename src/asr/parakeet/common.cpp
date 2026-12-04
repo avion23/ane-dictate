@@ -8,7 +8,6 @@ namespace dictate::parakeet {
 namespace {
 // The encoder outputs the block transpose serves: whole 4-lane blocks, so its scalar channel tail never runs for them.
 static_assert(joint_dim > 0 && joint_dim % 4 == 0 && d_model % 4 == 0, "encoder widths must be multiples of 4");
-static_assert(ParakeetBackend::tail_frames > 0, "the tail beam needs at least one frame");
 
 constexpr uint32_t exponent_mask = 0x7F800000u; // IEEE-754 binary32: all ones for NaN and +-Inf only
 
@@ -86,28 +85,15 @@ CpuHead load_cpu_head(const std::string &path) {
 ParakeetBackend::ParakeetBackend(TdtDecoder decoder, std::vector<std::string> pieces)
     : decoder_(std::move(decoder)), pieces_(std::move(pieces)), lanes_(simd::perf_lanes()) {}
 
-template <class Decode> auto ParakeetBackend::decode_piece(const float *samples, size_t n, Decode &&decode) {
+std::vector<Word> ParakeetBackend::transcribe_words(const float *samples, size_t n, Language language) {
     const float *enc = nullptr;
     const int valid_t = encode_piece(samples, n, enc);
     if (valid_t <= 0)
-        return decltype(decode(enc, valid_t)){};
+        return {};
     const auto start = Clock::now();
-    auto result = decode(enc, valid_t);
+    auto words = detokenize_words(pieces_, decode_greedy(decoder_, enc, valid_t, lanes_), language);
     timing_.decoder_ms += ms_since(start);
-    return result;
-}
-
-std::vector<Word> ParakeetBackend::transcribe_words(const float *samples, size_t n, Language) {
-    return decode_piece(samples, n, [this](const float *enc, int valid_t) {
-        return detokenize_words(pieces_, decode_greedy(decoder_, enc, valid_t, lanes_));
-    });
-}
-
-WordsWithAlternatives ParakeetBackend::transcribe_alternatives(const float *samples, size_t n, Language) {
-    return decode_piece(samples, n, [this](const float *enc, int valid_t) {
-        return detokenize_with_alternatives(pieces_,
-                                            decode_with_alternatives(decoder_, enc, valid_t, lanes_, tail_frames));
-    });
+    return words;
 }
 
 std::string ParakeetBackend::transcribe(const float *samples, size_t n, Language language) {

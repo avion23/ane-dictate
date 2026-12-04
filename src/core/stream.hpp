@@ -60,30 +60,24 @@ struct HudWord {
 inline bool operator==(const HudWord &a, const HudWord &b) {
     return a.text == b.text && a.confidence == b.confidence && a.pending == b.pending;
 }
-inline bool operator==(const LogitCandidate &a, const LogitCandidate &b) {
-    return a.text == b.text && a.probability == b.probability;
-}
 
-// What a live session shows: the last typed words followed by the pending ones, what else the pending tail could
-// have been, and how decided the model is about it. Without pending words there are no alternatives and decidedness
-// is 1.
+// What a live session shows: the last typed words followed by the pending ones, and how decided the model is about
+// the pending ones (the geometric mean of their confidences; 1 without pending words).
 struct HudSnapshot {
     std::vector<HudWord> words;
-    std::vector<LogitCandidate> tail_alternatives;
     float decidedness = 1.f;
     bool settling_tail = false; // words are pending: the last one shown is not typed yet
 };
 // Bit-exact on purpose: this only decides whether the HUD has anything new to draw.
 inline bool operator==(const HudSnapshot &a, const HudSnapshot &b) {
-    return a.words == b.words && a.tail_alternatives == b.tail_alternatives && a.decidedness == b.decidedness &&
-           a.settling_tail == b.settling_tail;
+    return a.words == b.words && a.decidedness == b.decidedness && a.settling_tail == b.settling_tail;
 }
 
 // Pure state machine governing live dictation windowing, VAD pause gating (0% ANE on silence), inter-word
 // quiet-point trimming, and rolling HUD display text. Shared identically by the daemon and eval-stream.
 class LiveStream {
   public:
-    static constexpr size_t min_window = stream_rate / 2;              // 500 ms
+    static constexpr size_t min_window = stream_rate * 32 / 100;       // 320 ms before the first tick is planned
     static constexpr size_t clause_pause = stream_rate * 60 / 100;     // 600 ms -> hold 1 word (avoid premature '.')
     static constexpr size_t utterance_pause = stream_rate * 90 / 100;  // 900 ms -> settle final word, keep context
     static constexpr size_t timed_window_limit = stream_rate * 70 / 10; // 7.0 s (+240 ms pad <= 8.8 s ANE bucket)
@@ -101,7 +95,6 @@ class LiveStream {
 
     size_t offset() const { return offset_; }
     const Agreement &agreement() const { return agreement_; }
-    float pending_confidence() const { return pending_conf_; }
     // The transcript held words settle from, in window samples; empty until one aligns and after a long cut.
     const std::vector<Word> &last_hypothesis() const { return last_words_; }
     std::string hud_pending() const;
@@ -120,16 +113,14 @@ class LiveStream {
     // cleanly at an inter-word quietest point when > timed_window_limit. A transcription that does not contain the
     // committed anchor types nothing and replaces neither the pending words nor the hypothesis cached for settling.
     std::string apply_words(const float *window, size_t window_len, std::vector<Word> timed, size_t hold_words);
-    // apply_words() that also keeps the transcript's tail alternatives and decidedness for hud_snapshot(), for as
-    // long as its words are pending.
-    std::string apply_words_with_alts(const float *window, size_t window_len, WordsWithAlternatives timed,
-                                      size_t hold_words);
 
     // Applies fallback long-window cut transcription for [0, cut_at) and advances offset by cut_at; committed words
     // carried past the cut get their timestamps moved to the new window origin.
     std::string apply_long_cut(std::string_view head_text, size_t cut_at);
 
-    // True if `tail` contains new un-evaluated speech beyond what `plan_tick`/`apply_words` already processed.
+    // True if `tail` contains new un-evaluated speech beyond what `plan_tick`/`apply_words` already processed. A
+    // session in which the gate never opened is double-checked by the model when its last >= 200 ms hold any sample
+    // of at least 0.002, so a soft or short utterance is not dropped unheard.
     bool needs_finish_asr(const float *tail, size_t tail_len) const;
     // Emits remaining uncommitted words (either from `final_text` when `needs_finish_asr` was true, or from cache).
     // A `final_text` that is empty or holds neither the committed anchor nor the pending words settles from cache too.
@@ -138,17 +129,14 @@ class LiveStream {
   private:
     void trim_if_needed(const float *window, size_t window_len);
     void append_hud_committed(const std::string &newly_typed);
-    void clear_tail();
 
     Agreement agreement_{};
     std::vector<Word> last_words_; // the hypothesis `agreement_.pending` is the tail of
     std::vector<std::string> hud_committed_;
-    std::vector<LogitCandidate> tail_alternatives_; // of the hypothesis `agreement_.pending` is the tail of
-    float decidedness_ = 1.f;
+    float decidedness_ = 1.f; // of `agreement_.pending`; 1 when nothing is pending
     size_t offset_ = 0;
     size_t seen_len_ = 0;
     size_t last_eval_end_ = 0; // absolute sample index of the end of the last ASR pass
-    float pending_conf_ = -1.f;
     bool speech_started_ = false;
     bool clause_settled_ = false;
     bool utterance_settled_ = false;

@@ -423,8 +423,8 @@ int main() {
     }
 
     {
-        // The HUD snapshot: typed words, pending words with their confidences, and the tail alternatives of the
-        // hypothesis the pending words belong to. The utterance pause is 900 ms; the clause pause stays at 600 ms.
+        // The HUD snapshot: typed words, pending words with their confidences, and the decidedness of the pending
+        // tail. The utterance pause is 900 ms; the clause pause stays at 600 ms.
         expect(LiveStream::utterance_pause, stream_rate * 9 / 10, "utterance pause is 900 ms");
         expect(LiveStream::clause_pause, stream_rate * 6 / 10, "clause pause is 600 ms");
         LiveStream ls;
@@ -438,13 +438,14 @@ int main() {
             {"a", 4000, 12000, 0.9f},  {"b", 12000, 20000, 0.9f}, {"c", 20000, 28000, 0.9f}, {"d", 28000, 34000, 0.9f},
             {"e", 34000, 38000, 0.9f}, {"f", 38000, 42000, 0.7f}, {"g", 42000, 46000, 0.3f},
         };
-        const std::vector<LogitCandidate> alts{{"gee", 0.2f}, {"jee", 0.1f}};
-        ls.apply_words_with_alts(audio.data(), stream_rate * 3, {good, alts, 0.6f}, 2);
+        const auto near = [](float got, double want) { return std::fabs(double(got) - want) < 1e-5; };
+        ls.apply_words(audio.data(), stream_rate * 3, good, 2);
         auto snap = ls.hud_snapshot();
         expect(snap.words.size(), 7, "hud: first hypothesis is all pending");
         expect(snap.settling_tail && snap.words.front().pending ? "pending" : "other", "pending", "hud: settling");
-        expect(ls.apply_words_with_alts(audio.data(), stream_rate * 3 + 3200, {good, alts, 0.6f}, 2), "a b c d e",
-               "hud: agreed prefix is typed");
+        expect(near(snap.decidedness, std::pow(0.9 * 0.9 * 0.9 * 0.9 * 0.9 * 0.7 * 0.3, 1.0 / 7.0)) ? "mean" : "other",
+               "mean", "hud: decidedness is the geometric mean of all seven pending confidences");
+        expect(ls.apply_words(audio.data(), stream_rate * 3 + 3200, good, 2), "a b c d e", "hud: agreed prefix is typed");
         snap = ls.hud_snapshot();
         expect(snap.words.size(), 7, "hud: typed and pending words");
         expect(!snap.words[4].pending && snap.words[4].text == "e" && snap.words[4].confidence == 1.f ? "typed" : "other",
@@ -454,15 +455,15 @@ int main() {
                    ? "confident"
                    : "other",
                "confident", "hud: pending words carry their own confidence");
-        expect(snap.settling_tail && snap.tail_alternatives == alts && snap.decidedness == 0.6f ? "alts" : "other", "alts",
-               "hud: alternatives and decidedness of the pending tail");
+        expect(snap.settling_tail && near(snap.decidedness, std::sqrt(0.7 * 0.3)) ? "mean" : "other", "mean",
+               "hud: decidedness is the geometric mean of the pending confidences");
         expect(ls.hud_snapshot(2).words.size(), 4, "hud: committed tail is bounded");
         expect(ls.hud_snapshot(2).words.front().text, "d", "hud: the newest typed words are kept");
         expect(ls.hud_snapshot() == snap ? "same" : "other", "same", "hud: snapshot is stable between ticks");
 
-        // A hypothesis without the committed anchor replaces neither the pending words nor their alternatives.
+        // A hypothesis without the committed anchor replaces neither the pending words nor their decidedness.
         const std::vector<Word> glitch{{"unrelated", 4000, 12000, 0.2f}, {"glitch", 12000, 20000, 0.2f}};
-        ls.apply_words_with_alts(audio.data(), stream_rate * 3 + 3200, {glitch, {{"other", 0.5f}}, 0.1f}, 2);
+        ls.apply_words(audio.data(), stream_rate * 3 + 3200, glitch, 2);
         expect(ls.hud_snapshot() == snap ? "kept" : "other", "kept", "hud: an unaligned hypothesis changes nothing shown");
 
         // 850 ms of silence is a clause pause, not yet an utterance pause.
@@ -470,37 +471,120 @@ int main() {
         expect(plan.action == LiveStream::Action::run_words && plan.hold_words == 1 && settled.empty() ? "clause" : "other",
                "clause", "hud: 850 ms of silence does not settle the utterance");
 
-        // 900 ms settles: everything is typed, nothing is pending, and the alternatives go with the pending words.
+        // 900 ms settles: everything is typed, nothing is pending, and nothing is undecided.
         ls.plan_tick(audio.data(), stream_rate * 3 + stream_rate * 9 / 10, settled);
         expect(settled, " f g", "hud: 900 ms of silence settles the tail");
         snap = ls.hud_snapshot();
         expect(snap.words.size(), 7, "hud: settled words stay on show");
-        expect(!snap.settling_tail && !snap.words.back().pending && snap.tail_alternatives.empty() &&
-                       snap.decidedness == 1.f
-                   ? "settled"
-                   : "other",
-               "settled", "hud: a settled tail has no alternatives");
+        expect(!snap.settling_tail && !snap.words.back().pending && snap.decidedness == 1.f ? "settled" : "other",
+               "settled", "hud: a settled tail is decided");
     }
 
     {
-        // Decidedness is kept in [0, 1] (NaN counts as undecided); plain apply_words() reports no alternatives.
+        // Decidedness stays in (0, 1] whatever confidences a backend reports: each one is clamped to [1e-6, 1] and a
+        // NaN takes the floor.
         const std::vector<float> audio(stream_rate * 3, 0.1f);
-        const std::vector<Word> words{{"a", 4000, 12000, 0.9f}, {"b", 12000, 20000, 0.9f}};
-        const auto decidedness_of = [&](float reported) {
+        const auto decidedness_of = [&](float first, float second) {
             LiveStream ls;
-            ls.apply_words_with_alts(audio.data(), audio.size(), {words, {{"x", 0.5f}}, reported}, 2);
-            return ls.hud_snapshot().decidedness;
+            ls.apply_words(audio.data(), audio.size(), {{"a", 4000, 12000, first}, {"b", 12000, 20000, second}}, 2);
+            return double(ls.hud_snapshot().decidedness);
         };
-        expect(decidedness_of(std::nanf("")) == 0.f ? "0" : "other", "0", "hud: NaN decidedness is undecided");
-        expect(decidedness_of(-3.f) == 0.f ? "0" : "other", "0", "hud: negative decidedness clamps to 0");
-        expect(decidedness_of(7.f) == 1.f ? "1" : "other", "1", "hud: decidedness clamps to 1");
+        const auto near = [](double got, double want) { return std::fabs(got - want) < 1e-6 * want + 1e-9; };
+        expect(near(decidedness_of(0.25f, 1.f), 0.5) ? "0.5" : "other", "0.5", "hud: geometric mean of two words");
+        expect(near(decidedness_of(std::nanf(""), 1.f), 1e-3) ? "floor" : "other", "floor", "hud: NaN confidence takes the floor");
+        expect(near(decidedness_of(-3.f, 0.f), 1e-6) ? "floor" : "other", "floor", "hud: confidences at or below 0 take the floor");
+        expect(decidedness_of(7.f, 1.f) == 1.0 ? "1" : "other", "1", "hud: confidences above 1 clamp to 1");
         LiveStream ls;
-        ls.apply_words(audio.data(), audio.size(), words, 2);
-        const auto snap = ls.hud_snapshot();
-        expect(snap.settling_tail && snap.tail_alternatives.empty() && snap.decidedness == 1.f ? "plain" : "other", "plain",
-               "hud: apply_words has no alternatives");
+        ls.apply_words(audio.data(), audio.size(), {{"a", 4000, 12000, 0.9f}, {"b", 12000, 20000, 0.9f}}, 2);
+        expect(ls.hud_snapshot().settling_tail ? "pending" : "done", "pending", "hud: words are pending");
         ls.finish();
-        expect(ls.hud_snapshot().settling_tail ? "pending" : "done", "done", "hud: finish leaves nothing pending");
+        const auto snap = ls.hud_snapshot();
+        expect(!snap.settling_tail && snap.decidedness == 1.f ? "done" : "pending", "done",
+               "hud: finish leaves nothing pending");
+    }
+
+    {
+        // Startup: the first tick is planned from 320 ms on, and a gate that stays closed keeps 2 s of pre-roll.
+        expect(LiveStream::min_window, 5120, "min_window is 320 ms");
+        const auto speech = [](size_t len) {
+            std::vector<float> v(len);
+            for (size_t i = 0; i < len; ++i)
+                v[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+            return v;
+        };
+        const auto voiced = speech(stream_rate);
+        std::string settled;
+        LiveStream early;
+        expect(early.plan_tick(voiced.data(), LiveStream::min_window - 1, settled).action == LiveStream::Action::skip
+                   ? "skip"
+                   : "run",
+               "skip", "startup: under 320 ms nothing is planned");
+        expect(early.plan_tick(voiced.data(), LiveStream::min_window, settled).action == LiveStream::Action::run_words
+                   ? "run"
+                   : "skip",
+               "run", "startup: 320 ms of speech runs the model");
+
+        LiveStream idle;
+        const std::vector<float> silence(stream_rate * 5, 0.f);
+        idle.plan_tick(silence.data(), 4 * stream_rate, settled);
+        expect(idle.offset(), 0, "startup: 4 s of silence is kept whole");
+        idle.plan_tick(silence.data(), 4 * stream_rate + 3200, settled);
+        expect(idle.offset(), 2 * stream_rate + 3200, "startup: past 4 s of silence, 2 s of pre-roll stay");
+
+        // Stop with the gate still closed: the model double-checks anything audible in >= 200 ms.
+        std::vector<float> faint(stream_rate / 2, 0.0005f);
+        expect(idle.needs_finish_asr(faint.data(), faint.size()) ? "yes" : "no", "no", "stop: nothing audible, no ASR");
+        faint[1000] = -0.002f;
+        expect(idle.needs_finish_asr(faint.data(), faint.size()) ? "yes" : "no", "yes",
+               "stop: a sample of 0.002 behind a closed gate is double-checked");
+        expect(idle.needs_finish_asr(faint.data(), stream_rate / 5) ? "yes" : "no", "yes", "stop: 200 ms is enough");
+        expect(idle.needs_finish_asr(faint.data(), stream_rate / 5 - 1) ? "yes" : "no", "no", "stop: under 200 ms is not");
+        expect(idle.needs_finish_asr(nullptr, 0) ? "yes" : "no", "no", "stop: an empty tail needs no ASR");
+    }
+
+    {
+        // A long pause is compacted without closing the gate again: the silence after it costs no evals, and speech
+        // resumes on its first tick. 3 s of speech, 14 s of silence, then speech.
+        LiveStream ls;
+        std::vector<float> audio(stream_rate * 19, 0.f);
+        const auto fill = [&](size_t from, size_t to) {
+            for (size_t i = from; i < to; ++i)
+                audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+        };
+        fill(0, stream_rate * 3);
+        std::string settled;
+        auto plan = ls.plan_tick(audio.data(), stream_rate * 3, settled);
+        const std::vector<Word> words{{"a", 4000, 12000, 0.9f}, {"b", 12000, 20000, 0.9f}, {"c", 20000, 28000, 0.9f}};
+        ls.apply_words(audio.data(), stream_rate * 3, words, plan.hold_words);
+        expect(ls.apply_words(audio.data(), stream_rate * 3 + 3200, words, 2), "a", "compaction: agreed prefix");
+        plan = ls.plan_tick(audio.data(), stream_rate * 5, settled);
+        expect(settled, " b c", "compaction: the pause settles the tail");
+        plan = ls.plan_tick(audio.data(), stream_rate * 16, settled);
+        expect(ls.offset(), 0, "compaction: a 16 s window is kept");
+        const size_t at = stream_rate * 16 + 3200;
+        plan = ls.plan_tick(audio.data(), at, settled);
+        expect(ls.offset(), at - LiveStream::utterance_pause, "compaction: past 16 s the window shrinks to its last 900 ms");
+        expect(plan.action == LiveStream::Action::skip && settled.empty() && ls.agreement().committed.empty() &&
+                       ls.last_hypothesis().empty()
+                   ? "compacted"
+                   : "other",
+               "compacted", "compaction: the window starts empty and nothing is typed");
+        // Silence goes on: every tick is skipped, however little audio it adds.
+        size_t runs = 0;
+        runs += ls.plan_tick(audio.data() + ls.offset(), at + 160 - ls.offset(), settled).action != LiveStream::Action::skip;
+        for (size_t end = at + 3200; end <= stream_rate * 18; end += 3200)
+            runs += ls.plan_tick(audio.data() + ls.offset(), end - ls.offset(), settled).action != LiveStream::Action::skip;
+        expect(runs, 0, "compaction: silence after it costs no evals");
+        expect(ls.needs_finish_asr(audio.data() + ls.offset(), stream_rate * 18 - ls.offset()) ? "yes" : "no", "no",
+               "compaction: a stop in the silence needs no ASR");
+        // Speech resumes at 18 s: the first tick holding 200 ms of it runs the model.
+        fill(stream_rate * 18, audio.size());
+        const size_t resumed = stream_rate * 18 + 3200;
+        plan = ls.plan_tick(audio.data() + ls.offset(), resumed - ls.offset(), settled);
+        expect(plan.action == LiveStream::Action::run_words && plan.hold_words == 2 ? "run" : "skip", "run",
+               "compaction: speech resumes on its first tick");
+        expect(ls.needs_finish_asr(audio.data() + ls.offset(), resumed - ls.offset()) ? "yes" : "no", "yes",
+               "compaction: a stop in resumed speech runs the final ASR");
     }
 
     if (failures)

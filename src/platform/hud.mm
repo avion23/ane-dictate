@@ -39,25 +39,20 @@
 
 namespace dictate {
 namespace {
-// Invariant zero-layout-shift geometry: the pill, its status zone, and its three text rows never move or resize.
-constexpr CGFloat pill_width = 340.0;
-constexpr CGFloat pill_height = 68.0;
-constexpr CGFloat pill_radius = 22.0;
-constexpr CGFloat status_x = 31.5;    // center of the status zone (x = 18 .. 46)
+// Invariant zero-layout-shift geometry: the capsule, its status zone, and its one text row never move or resize.
+constexpr CGFloat pill_width = 300.0;
+constexpr CGFloat pill_height = 38.0;
+constexpr CGFloat pill_radius = 19.0;
+constexpr CGFloat status_x = 30.5;    // center of the status zone (bars span x = 17 .. 44)
 constexpr CGFloat text_x = 56.0;
-constexpr CGFloat text_width = 268.0; // 56 .. 324 -> 16 pt right pad
+constexpr CGFloat text_width = 228.0; // 56 .. 284 -> 16 pt right pad
 constexpr CGFloat fade_width = 18.0;
-// Rows from the top: 13 pt primary line, then two 11 pt alternative lines; 2 pt apart, 9 pt above and below.
-constexpr CGFloat primary_y = 41.0;
+// The one 13 pt line, 10 pt above and below.
+constexpr CGFloat primary_y = 10.0;
 constexpr CGFloat primary_height = 18.0;
-constexpr size_t alt_rows = 2;
-constexpr std::array<CGFloat, alt_rows> alt_y{25.0, 9.0};
-constexpr CGFloat alt_height = 14.0;
-constexpr CGFloat percent_width = 34.0; // "100%" in 11 pt tabular digits
-constexpr CGFloat alt_gap = 8.0;
 constexpr size_t bar_count = 5;
-constexpr CGFloat bar_min = 4.0, bar_span = 24.0;                 // bar heights 4 .. 28 pt
-constexpr float speech_gate_rms = 0.0035f;                       // matches speech VAD floor (~-49.1 dBFS)
+constexpr CGFloat bar_min = 4.0, bar_span = 18.0;                 // bar heights 4 .. 22 pt -> 8 pt above and below
+constexpr float speech_gate_rms = 0.0010f;                       // the gate of is_silent() (-60.0 dBFS)
 constexpr float clip_rms = 0.70f;
 constexpr float decided_high = 0.85f, decided_low = 0.55f;       // shared by the bars and the pending words
 constexpr uint64_t level_interval_ns = 30ULL * 1000ULL * 1000ULL; // 33 Hz (> 25 Hz AudioQueue, zero beat-aliasing)
@@ -113,10 +108,9 @@ NSAttributedString *truncating_tail(NSAttributedString *text) {
     return line;
 }
 
-// What the text rows show. Copied into the main-thread block of every update.
+// What the text row shows. Copied into the main-thread block of every update.
 struct Content {
     std::vector<HudWord> words;
-    std::vector<LogitCandidate> alternatives;
     std::string message; // error text
     bool settling_tail = false;
 };
@@ -130,12 +124,10 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     std::array<CALayer *, bar_count> bars{};
     NSImageView *icon = nil;
     NSProgressIndicator *spinner = nil;
-    NSView *live_group = nil; // the three rows shown while listening and finalizing
+    NSView *live_group = nil; // the row shown while listening and finalizing
     NSView *clip_container = nil;
     CAGradientLayer *fade_mask = nil;
-    NSTextField *label = nil; // row 1
-    std::array<NSTextField *, alt_rows> alt_text{};
-    std::array<NSTextField *, alt_rows> alt_percent{};
+    NSTextField *label = nil; // the live words
     NSTextField *status_label = nil; // the one centered line of the closing states
     NSScreen *locked_screen = nil;
     id<NSObject> activity = nil;
@@ -217,7 +209,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
 
         std::array<CGFloat, bar_count> heights{};
         if (active) {
-            const float u = std::pow(std::clamp((db + 49.1f) / 38.f, 0.f, 1.f), 0.78f);
+            const float u = std::pow(std::clamp((db + 60.0f) / 48.0f, 0.f, 1.f), 0.78f); // -60 .. -12 dBFS
             env = (u > env) ? (0.68f * u + 0.32f * env) : (0.28f * u + 0.72f * env);
             hist = {env, hist[0], hist[1]};
             heights = {
@@ -304,7 +296,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         return NSMakePoint(x, y);
     }
 
-    // Row 1: fits, or is pinned to its right edge with the older words dissolving on the left (no "..." snapping).
+    // The live words: the line fits, or is pinned to its right edge with the older words dissolving on the left (no "..." snapping).
     void update_primary(NSAttributedString *attr_text) {
         label.attributedStringValue = attr_text;
         const CGFloat measured = std::ceil([label sizeThatFits:NSMakeSize(10000.0, primary_height)].width);
@@ -365,33 +357,6 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         return line;
     }
 
-    // Rows 2 and 3 always hold a line: a runner-up with its share, or a dash when the model has none.
-    void update_alternatives(HudState state, const Content &content) {
-        NSFont *font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
-        NSFont *digits = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
-        static NSString *const ranks[alt_rows] = {@"2nd", @"3rd"};
-        for (size_t row = 0; row < alt_rows; ++row) {
-            NSString *text = nil;
-            if (state == HudState::listening && content.settling_tail && row < content.alternatives.size())
-                text = utf8_string(content.alternatives[row].text);
-            if (!text) {
-                alt_text[row].attributedStringValue = styled(@"—", font, [NSColor tertiaryLabelColor]);
-                alt_percent[row].stringValue = @"";
-                continue;
-            }
-            NSMutableAttributedString *line = [[NSMutableAttributedString alloc] init];
-            [line appendAttributedString:styled(ranks[row], digits, [NSColor tertiaryLabelColor])];
-            [line appendAttributedString:styled(@"  ", font, [NSColor tertiaryLabelColor])];
-            [line appendAttributedString:styled(text, font, [NSColor secondaryLabelColor])];
-            alt_text[row].attributedStringValue = truncating_tail(line);
-            const float share = content.alternatives[row].probability;
-            const int percent = share >= 0.f ? std::clamp(int(std::lround(share * 100.f)), 0, 100) : 0;
-            alt_percent[row].attributedStringValue =
-                styled(percent < 1 ? @"<1%" : [NSString stringWithFormat:@"%d%%", percent], digits,
-                       [NSColor secondaryLabelColor]);
-        }
-    }
-
     void reveal_spinner(uint64_t gen) {
         if (closed.load() || !panel || generation.load() != gen || current_state != HudState::finalizing)
             return;
@@ -447,7 +412,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         current_state = next;
         visible.store(true, std::memory_order_relaxed);
 
-        // Listening and finalizing keep the three rows; the closing states say one thing, centered beside their icon.
+        // Listening and finalizing show the live words; the closing states say one thing in the same place.
         const bool live = next == HudState::listening || next == HudState::finalizing;
         NSString *status = nil;
         NSColor *status_color = [NSColor labelColor];
@@ -465,7 +430,6 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
             update_rim(is_dark_appearance(panel.effectiveAppearance));
             if (live) {
                 update_primary(primary_line(next, content));
-                update_alternatives(next, content);
             } else {
                 status_label.attributedStringValue = truncating_tail(
                     styled(status, [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium], status_color));
@@ -627,7 +591,7 @@ Hud::Hud() : state_(std::make_shared<State>()) {
             state_->using_glass = false;
         }
 
-        // Zone 1 (x = 18 .. 46, centered at 31.5 x 34): 5 pixel-aligned 3 pt bars, spinner, and state SF Symbol.
+        // Zone 1 (x = 17 .. 44, centered at 30.5 x 19): 5 pixel-aligned 3 pt bars, spinner, and state SF Symbol.
         for (size_t i = 0; i < bar_count; ++i) {
             CALayer *bar = [CALayer layer];
             bar.anchorPoint = CGPointMake(0.5, 0.5);
@@ -653,23 +617,23 @@ Hud::Hud() : state_(std::make_shared<State>()) {
         spinner.hidden = YES;
         [content addSubview:spinner];
 
-        // Zone 2 (fixed 268 pt viewport at x = 56 .. 324): three rows of fixed height, so nothing shifts as text comes
+        // Zone 2 (fixed 228 pt viewport at x = 56 .. 284): one row of fixed height, so nothing shifts as text comes
         // and goes.
         NSView *live_group = [[NSView alloc] initWithFrame:NSMakeRect(text_x, 0.0, text_width, pill_height)];
         live_group.wantsLayer = YES;
         [content addSubview:live_group];
-        const auto make_label = [](NSRect rect, CGFloat size, NSTextAlignment alignment, NSLineBreakMode mode) {
+        const auto make_label = [](NSRect rect, NSLineBreakMode mode) {
             NSTextField *field = [NSTextField labelWithString:@""];
             field.frame = rect;
-            field.font = [NSFont systemFontOfSize:size weight:NSFontWeightMedium];
+            field.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
             field.textColor = [NSColor secondaryLabelColor];
-            field.alignment = alignment;
+            field.alignment = NSTextAlignmentLeft;
             field.lineBreakMode = mode;
             field.maximumNumberOfLines = 1;
             return field;
         };
 
-        // Row 1 with an 18 pt left alpha fade mask on overflow.
+        // The live words, with an 18 pt left alpha fade mask on overflow.
         NSView *clip_container = [[NSView alloc] initWithFrame:NSMakeRect(0.0, primary_y, text_width, primary_height)];
         clip_container.wantsLayer = YES;
         clip_container.layer.masksToBounds = YES;
@@ -685,28 +649,13 @@ Hud::Hud() : state_(std::make_shared<State>()) {
             (__bridge id)[NSColor colorWithWhite:1.0 alpha:1.0].CGColor,
         ];
 
-        NSTextField *label = make_label(NSMakeRect(0.0, 0.0, text_width, primary_height), 13.0, NSTextAlignmentLeft,
-                                        NSLineBreakByClipping);
+        NSTextField *label = make_label(NSMakeRect(0.0, 0.0, text_width, primary_height), NSLineBreakByClipping);
         label.stringValue = @"Listening";
         [clip_container addSubview:label];
 
-        // Rows 2 and 3: a runner-up, cut with an ellipsis where it would reach its share in the right column.
-        for (size_t row = 0; row < alt_rows; ++row) {
-            NSTextField *text =
-                make_label(NSMakeRect(0.0, alt_y[row], text_width - percent_width - alt_gap, alt_height), 11.0,
-                           NSTextAlignmentLeft, NSLineBreakByTruncatingTail);
-            NSTextField *percent =
-                make_label(NSMakeRect(text_width - percent_width, alt_y[row], percent_width, alt_height), 11.0,
-                           NSTextAlignmentRight, NSLineBreakByClipping);
-            [live_group addSubview:text];
-            [live_group addSubview:percent];
-            state_->alt_text[row] = text;
-            state_->alt_percent[row] = percent;
-        }
-
         NSTextField *status_label =
-            make_label(NSMakeRect(text_x, (pill_height - primary_height) * 0.5, text_width, primary_height), 13.0,
-                       NSTextAlignmentLeft, NSLineBreakByTruncatingTail);
+            make_label(NSMakeRect(text_x, (pill_height - primary_height) * 0.5, text_width, primary_height),
+                       NSLineBreakByTruncatingTail);
         status_label.alphaValue = 0.0;
         [content addSubview:status_label];
 
@@ -742,8 +691,6 @@ Hud::~Hud() {
         state_->clip_container = nil;
         state_->fade_mask = nil;
         state_->label = nil;
-        state_->alt_text = {};
-        state_->alt_percent = {};
         state_->status_label = nil;
         state_->locked_screen = nil;
         if (state_->activity) {
@@ -761,7 +708,6 @@ void Hud::set(HudState next, const HudUpdate &update) {
         content.message = std::string(update.pending_text);
     } else if (update.live) {
         content.words = update.live->words;
-        content.alternatives = update.live->tail_alternatives;
         content.settling_tail = update.live->settling_tail;
     } else {
         // The two plain texts: typed words, then pending ones at full confidence and without the settling mark.

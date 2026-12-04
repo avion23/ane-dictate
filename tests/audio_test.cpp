@@ -114,10 +114,11 @@ int main() {
         std::fill(speech.end() - sample_rate / 2, speech.end(), 0.001f);
         check(trailing_silence(speech, sample_rate / 2), "quiet tail triggers trailing_silence");
 
-        // Real AC waveforms: DC + 15 ms click must stay silent; -33 dBFS quiet speech after -14 dBFS must NOT look silent.
+        // Real AC waveforms: DC + a -63 dBFS 120 Hz bed + 12.5 ms click must stay silent; -33 dBFS quiet speech after
+        // -14 dBFS must NOT look silent.
         std::vector<float> click_dc(sample_rate * 2, 0.018f);
         for (size_t i = 0; i < click_dc.size(); ++i)
-            click_dc[i] += 0.002f * std::sin(2.f * 3.1415926f * 120.f * float(i) / float(sample_rate));
+            click_dc[i] += 0.001f * std::sin(2.f * 3.1415926f * 120.f * float(i) / float(sample_rate));
         for (size_t i = 0; i < 200; ++i)
             click_dc[sample_rate + i] += 0.08f * std::sin(2.f * 3.1415926f * 1800.f * float(i) / float(sample_rate));
         check(is_silent(click_dc), "DC offset + 12.5 ms click counts as silent");
@@ -151,6 +152,118 @@ int main() {
         }
         check(trailing_silence(fan_pause, sample_rate * 12 / 10),
               "steady -47 dBFS ambient noise after louder speech triggers trailing_silence");
+
+        // The -60 dBFS gate. Deterministic uniform white noise of a given RMS:
+        uint32_t seed = 12345;
+        const auto noise = [&seed](size_t len, float rms) {
+            std::vector<float> v(len);
+            for (float &x : v) {
+                seed = seed * 1664525u + 1013904223u;
+                x = rms * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f); // uniform in [-sqrt(3) rms, sqrt(3) rms)
+            }
+            return v;
+        };
+        const auto rms_of = [](const std::vector<float> &v) {
+            double sq = 0.0;
+            for (const float x : v)
+                sq += double(x) * x;
+            return std::sqrt(sq / double(v.size()));
+        };
+        // Voiced speech as a laptop microphone hears a soft speaker: a 140 Hz pitch with 8 harmonics in 4 Hz
+        // syllables, scaled to -55 dBFS RMS (0.00178), which puts its peak near 0.01.
+        const auto soft_speech = [&](size_t len) {
+            std::vector<float> v(len);
+            for (size_t i = 0; i < len; ++i) {
+                const float time = float(i) / float(sample_rate);
+                float x = 0.f;
+                for (int k = 1; k <= 8; ++k)
+                    x += std::cos(2.f * 3.1415926f * 140.f * float(k) * time) / float(k);
+                v[i] = x * (0.5f - 0.5f * std::cos(2.f * 3.1415926f * 4.f * time));
+            }
+            const float gain = 0.00178f / float(rms_of(v));
+            for (float &x : v)
+                x *= gain;
+            return v;
+        };
+        const auto quiet = soft_speech(sample_rate * 2);
+        float quiet_peak = 0.f;
+        for (const float x : quiet)
+            quiet_peak = std::max(quiet_peak, std::fabs(x));
+        check(std::fabs(rms_of(quiet) - 0.00178) < 1e-5 && quiet_peak > 0.007f && quiet_peak < 0.014f,
+              "soft speech fixture: -55 dBFS RMS, peak ~0.01");
+        check(!is_silent(quiet), "-55 dBFS voiced speech is detected as speech");
+        check(!is_silent(quiet.data(), sample_rate * 3 / 10), "one -55 dBFS syllable is detected as speech");
+        check(!trailing_silence(quiet, sample_rate * 9 / 10), "-55 dBFS speech on its own has no trailing silence");
+
+        const auto floor_noise = noise(sample_rate * 2, 0.00056f);
+        check(is_silent(floor_noise), "-65 dBFS noise counts as silent");
+        check(!is_silent(noise(sample_rate * 2, 0.0018f)), "-55 dBFS broadband noise is above the gate");
+
+        // A click of up to 20 ms fills at most two frames wherever it falls on the 10 ms grid; 50 ms always fills 3.
+        const auto burst_silent = [&](size_t burst, size_t shift) {
+            auto v = floor_noise;
+            for (size_t i = 0; i < burst; ++i)
+                v[sample_rate + shift + i] += 0.08f * std::sin(2.f * 3.1415926f * 1800.f * float(i) / float(sample_rate));
+            return is_silent(v);
+        };
+        bool clicks_silent = true, bursts_heard = true;
+        for (const size_t shift : {size_t(0), size_t(1), size_t(40), size_t(80), size_t(120), size_t(159)}) {
+            clicks_silent = clicks_silent && burst_silent(sample_rate * 15 / 1000, shift) &&
+                            burst_silent(sample_rate * 20 / 1000, shift);
+            bursts_heard = bursts_heard && !burst_silent(sample_rate * 50 / 1000, shift);
+        }
+        check(clicks_silent, "15 ms and 20 ms clicks count as silent at any grid phase");
+        check(bursts_heard, "a 50 ms burst is heard at any grid phase");
+
+        // Pops and thumps are one-sided: they shift the mean of the whole buffer, which must not make the rest of it
+        // look loud. A rectangular pulse, a half-sine thump and a decaying pop of 10 and 20 ms in 1 s of floor noise.
+        bool pops_silent = true;
+        for (const size_t len : {size_t(sample_rate / 100), size_t(sample_rate / 50)})
+            for (int shape = 0; shape < 3; ++shape)
+                for (const size_t shift : {size_t(0), size_t(1), size_t(40), size_t(80), size_t(120), size_t(159)}) {
+                    auto v = noise(sample_rate, 0.0001f);
+                    for (size_t i = 0; i < len; ++i) {
+                        const float u = float(i) / float(len);
+                        v[sample_rate / 2 + shift + i] +=
+                            shape == 0 ? 0.5f : shape == 1 ? 0.8f * std::sin(3.1415926f * u) : 0.8f * std::exp(-8.f * u);
+                    }
+                    pops_silent = pops_silent && is_silent(v);
+                }
+        check(pops_silent, "one-sided pops of up to 20 ms count as silent at any grid phase");
+        // A DC offset far above the gate changes nothing either way.
+        auto biased = floor_noise, biased_speech = quiet;
+        for (float &x : biased)
+            x += 0.2f;
+        for (float &x : biased_speech)
+            x += 0.2f;
+        check(is_silent(biased) && !is_silent(biased_speech), "a DC offset neither opens nor closes the gate");
+
+        // Mains hum fails the ~90 Hz crossover at every level, alone or on a noise floor.
+        bool hum_silent = true;
+        for (const float hz : {50.f, 60.f})
+            for (const float amp : {0.002f, 0.010f, 0.2f, 0.9f}) {
+                hum_silent = hum_silent && is_silent(tone(sample_rate * 2, amp, hz)) &&
+                             is_silent(tone(sample_rate * 2 + 1234, amp, hz));
+            }
+        check(hum_silent, "50/60 Hz hum counts as silent from -57 to -4 dBFS");
+
+        // After 2 s of -22 dBFS speech: soft speech going on is not a pause, a steady broadband fan at -47 dBFS is,
+        // although the fan is the louder of the two.
+        const auto after_loud = [&](const std::vector<float> &tail) {
+            auto v = tone(sample_rate * 2, 0.113f, 400.f);
+            v.insert(v.end(), tail.begin(), tail.end());
+            return v;
+        };
+        for (const size_t pause : {size_t(sample_rate * 6 / 10), size_t(sample_rate * 9 / 10)}) {
+            check(!trailing_silence(after_loud(soft_speech(sample_rate * 12 / 10)), pause),
+                  "-55 dBFS speech after louder speech is not a pause");
+            check(trailing_silence(after_loud(noise(sample_rate * 12 / 10, 0.0045f)), pause),
+                  "-47 dBFS fan noise after louder speech is a pause");
+            check(trailing_silence(after_loud(noise(sample_rate * 12 / 10, 0.00056f)), pause),
+                  "-65 dBFS noise after speech is a pause");
+        }
+        check(!trailing_silence(noise(sample_rate * 3, 0.0045f), sample_rate * 9 / 10),
+              "a fan with no louder speech before it is not a pause");
     }
 
     {

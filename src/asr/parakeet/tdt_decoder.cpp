@@ -7,6 +7,7 @@
 #include <fstream>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 namespace dictate::parakeet {
 namespace {
@@ -181,28 +182,22 @@ TdtDecoder load_tdt_decoder(SafetensorsFile &st) {
 }
 
 namespace {
-// One decoding hypothesis: the prediction network's state after its tokens, and its place in the clip.
+// The greedy hypothesis: the prediction network's state after its tokens, and its place in the clip.
 struct Hypothesis {
     std::array<float, lstm_layers * pred_dim> h{}, c{};
     std::array<float, pred_dim> embed_row{}; // the start symbol embeds to zeros
     std::array<float, joint_dim> pred{};
     std::vector<Token> tokens;
-    double log_prob = 0.0;
     int step = 0, symbols = 0;
     bool stale = true; // pred is behind the last emitted token
 };
 
-struct Rival {
-    int id = -1;
-    float prob = 0.f;
-};
-
-// What the joint network says at a hypothesis's frame.
+// What the joint network says at the hypothesis's frame.
 struct Emission {
     int id = blank;
     int skip = 0;
-    float prob = 1.f;            // softmax probability of `id`; exact when scored, else unset
-    std::array<Rival, 2> rivals; // the next most probable outputs, best first; id -1 if none is within e^-12
+    float prob = 1.f;   // softmax probability of `id`; exact for a token, unset for the blank
+    float margin = 1.f; // prob minus the probability of the runner-up (0 if none is within e^-12); set with prob
 };
 
 struct Scratch {
@@ -212,9 +207,9 @@ struct Scratch {
     std::array<float, durations.size()> dur_logits;
 };
 
-// Runs the joint network for `hyp` at its frame. The softmax over 8193 logits is only paid for when `score` is set or
-// a token wins, the cases whose probabilities are used.
-Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes, bool score) {
+// Runs the joint network for `hyp` at its frame. The softmax over 8193 logits is only paid for when a token wins,
+// the case whose probability is used.
+Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes) {
     if (hyp.stale)
         predict_step(d, hyp.embed_row.data(), hyp.h.data(), hyp.c.data(), hyp.pred.data(), lanes);
     hyp.stale = false;
@@ -233,31 +228,22 @@ Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch
     Emission e;
     e.id = int(id_at);
     e.skip = durations[size_t(std::max_element(s.dur_logits.begin(), s.dur_logits.end()) - s.dur_logits.begin())];
-    if (e.id == blank && !score)
+    if (e.id == blank)
         return e;
     // Exact softmax probability of the winner (logits > 12 below best contribute < 6e-6), and in the same pass the
-    // two best of the others. Sixteen logits at a time are screened by one NEON compare; surviving blocks are summed
+    // best of the others. Sixteen logits at a time are screened by one NEON compare; surviving blocks are summed
     // in index order so results match the scalar scan bit-for-bit.
     float sum_exp = 0.f;
     const float cutoff = best - 12.f;
     const float32x4_t vcut = vdupq_n_f32(cutoff);
-    std::array<float, 2> rival_logit{cutoff, cutoff};
+    float rival_logit = cutoff;
     const auto visit = [&](int i) {
         const float v = s.logits[size_t(i)];
         if (v <= cutoff)
             return;
         sum_exp += std::exp(v - best);
-        if (i == e.id || v <= rival_logit[1])
-            return;
-        if (v > rival_logit[0]) {
-            rival_logit[1] = rival_logit[0];
-            e.rivals[1] = e.rivals[0];
-            rival_logit[0] = v;
-            e.rivals[0].id = i;
-        } else {
-            rival_logit[1] = v;
-            e.rivals[1].id = i;
-        }
+        if (i != e.id && v > rival_logit)
+            rival_logit = v;
     };
     int i = 0;
     for (; i + 16 <= vocab + 1; i += 16) {
@@ -273,23 +259,20 @@ Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch
     for (; i <= vocab; ++i)
         visit(i);
     e.prob = 1.f / std::max(sum_exp, 1.f);
-    for (size_t k = 0; k < e.rivals.size(); ++k)
-        if (e.rivals[k].id >= 0)
-            e.rivals[k].prob = std::exp(rival_logit[k] - best) * e.prob;
+    e.margin = e.prob - (rival_logit > cutoff ? std::exp(rival_logit - best) * e.prob : 0.f);
     return e;
 }
 
-// Moves `hyp` on by output `id` (probability `prob`, `margin` over its runner-up) of emission `e` in a clip of `t`
-// frames.
-void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int id, float prob, float margin, int t) {
-    if (id != blank) {
-        hyp.tokens.push_back({id, hyp.step, std::min(hyp.step + std::max(e.skip, 1), t), prob, margin});
-        f16_to_f32(d.embed.data() + size_t(id) * pred_dim, hyp.embed_row.data(), pred_dim);
+// Moves `hyp` on by emission `e` in a clip of `t` frames.
+void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int t) {
+    if (e.id != blank) {
+        hyp.tokens.push_back({e.id, hyp.step, std::min(hyp.step + std::max(e.skip, 1), t), e.prob, e.margin});
+        f16_to_f32(d.embed.data() + size_t(e.id) * pred_dim, hyp.embed_row.data(), pred_dim);
         hyp.stale = true;
     }
     // A blank with duration 0 changes no state, so re-evaluating the frame would only repeat it max_symbols
     // times; advance one frame at once (as NeMo's greedy TDT does).
-    const int advance = id == blank && e.skip == 0 ? 1 : e.skip;
+    const int advance = e.id == blank && e.skip == 0 ? 1 : e.skip;
     hyp.step += advance;
     if (advance != 0)
         hyp.symbols = 0;
@@ -299,126 +282,62 @@ void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int id, float
     }
 }
 
-float margin_of(const Emission &e) { return e.prob - e.rivals[0].prob; }
-
-// Greedy decoding of `hyp` until it reaches frame `stop`.
-void run_greedy(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes, int stop, int t) {
-    while (hyp.step < stop) {
-        const Emission e = emit_at(d, enc, hyp, s, lanes, false);
-        take(d, hyp, e, e.id, e.prob, margin_of(e), t);
+// Whether `word` is a vocalized hesitation rather than something said; `confidence` and `margin` are the word's.
+bool is_hesitation(std::string_view word, float confidence, float margin, Language language) {
+    constexpr std::string_view outer = ".,!?;:";
+    const size_t first = word.find_first_not_of(outer);
+    if (first == std::string_view::npos)
+        return false;
+    word = word.substr(first, word.find_last_not_of(outer) - first + 1);
+    if (word.size() > 6) // longer than "mm-hmm"
+        return false;
+    std::array<char, 6> lower{};
+    bool capitals = word.size() >= 2;
+    for (size_t i = 0; i < word.size(); ++i) {
+        const char c = word[i];
+        const bool upper = c >= 'A' && c <= 'Z';
+        capitals = capitals && upper;
+        lower[i] = upper ? char(c - 'A' + 'a') : c;
     }
+    if (capitals)
+        return false; // "ER", "MM": an abbreviation
+    const std::string_view stem(lower.data(), word.size());
+    // Written so that a NaN confidence or margin counts as unsure.
+    if (stem == "yeah")
+        return !(confidence >= 0.78f && margin >= 0.45f);
+    if (stem == "um" || stem == "er") {
+        switch (language) {
+        case Language::de:
+        case Language::nl:
+            return false; // "um fünf Uhr", "er is": words
+        case Language::en:
+        case Language::fr:
+        case Language::es:
+        case Language::it:
+        case Language::pl:
+        case Language::detect:
+            return true;
+        }
+    }
+    for (const std::string_view filler : {"uh", "uhh", "umm", "hm", "hmm", "mm", "mm-hmm", "erm"})
+        if (stem == filler)
+            return true;
+    return false;
 }
+} // namespace
 
-void check_decode_input(const TdtDecoder &d, const float *enc, int t) {
+std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, size_t lanes) {
     if (!valid_decoder(d))
         throw std::invalid_argument("parakeet: invalid TDT decoder weights");
     if (t < 0 || (t > 0 && !enc))
         throw std::invalid_argument("parakeet: invalid encoder frame buffer");
     if (t > 0 && !all_finite(enc, size_t(t) * size_t(joint_dim)))
         throw std::invalid_argument("parakeet: encoder output must be finite");
-}
-
-bool same_ids(const std::vector<Token> &a, const std::vector<Token> &b) {
-    return a.size() == b.size() &&
-           std::equal(a.begin(), a.end(), b.begin(), [](const Token &x, const Token &y) { return x.id == y.id; });
-}
-
-double log_add(double a, double b) { return std::max(a, b) + std::log1p(std::exp(-std::fabs(a - b))); }
-} // namespace
-
-std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, size_t lanes) {
-    check_decode_input(d, enc, t);
     Hypothesis hyp;
     Scratch scratch;
-    run_greedy(d, enc, hyp, scratch, lanes, t, t);
+    while (hyp.step < t)
+        take(d, hyp, emit_at(d, enc, hyp, scratch, lanes), t);
     return std::move(hyp.tokens);
-}
-
-TailDecode decode_with_alternatives(const TdtDecoder &d, const float *enc, int t, size_t lanes, int tail_frames) {
-    check_decode_input(d, enc, t);
-    if (tail_frames < 0)
-        throw std::invalid_argument("parakeet: negative tail length");
-    // An output this unlikely is not worth a hypothesis: it would only displace a real alternative.
-    constexpr float min_branch_prob = 0.02f;
-
-    // beams[0] is the greedy hypothesis throughout; a branch copies 16 KB of state.
-    std::vector<Hypothesis> beams(1);
-    beams.reserve(size_t(beam_width) + 2);
-    Scratch scratch;
-    run_greedy(d, enc, beams[0], scratch, lanes, std::max(0, t - tail_frames), t);
-    const size_t head_tokens = beams[0].tokens.size();
-    double tail_log_prob = 0.0;
-
-    for (;;) {
-        // Hypotheses advance by their own durations, so the one furthest behind goes next: all stay within one
-        // duration of each other and their scores cover about the same audio when compared.
-        size_t at = beams.size();
-        for (size_t i = 0; i < beams.size(); ++i)
-            if (beams[i].step < t && (at == beams.size() || beams[i].step < beams[at].step))
-                at = i;
-        if (at == beams.size())
-            break;
-        const Emission e = emit_at(d, enc, beams[at], scratch, lanes, true);
-        if (e.prob < decided_prob) {
-            for (const Rival &rival : e.rivals) {
-                if (rival.id < 0 || rival.prob < min_branch_prob)
-                    continue;
-                beams.push_back(beams[at]);
-                Hypothesis &branch = beams.back();
-                take(d, branch, e, rival.id, rival.prob, rival.prob - e.prob, t);
-                branch.log_prob += std::log(double(rival.prob));
-            }
-        }
-        take(d, beams[at], e, e.id, e.prob, margin_of(e), t);
-        beams[at].log_prob += std::log(double(e.prob));
-
-        // Two hypotheses with the same tokens at the same frame have the same network state and the same future (they
-        // differ only in when they emitted those tokens), and two finished ones are the same transcript: the less
-        // likely one (never the greedy one) is folded into the other. Before they meet at a frame their scores cover
-        // different audio and must not be added.
-        const auto met = [t](const Hypothesis &a, const Hypothesis &b) {
-            return (a.step == b.step || (a.step >= t && b.step >= t)) && same_ids(a.tokens, b.tokens);
-        };
-        for (size_t i = 1; i < beams.size();) {
-            size_t twin = beams.size();
-            for (size_t j = 0; j < beams.size() && twin == beams.size(); ++j)
-                if (j != i && met(beams[i], beams[j]))
-                    twin = j;
-            if (twin == beams.size()) {
-                ++i;
-                continue;
-            }
-            const size_t keep = twin == 0 || beams[twin].log_prob >= beams[i].log_prob ? twin : i;
-            const size_t drop = keep == i ? twin : i;
-            beams[keep].log_prob = log_add(beams[keep].log_prob, beams[drop].log_prob);
-            beams.erase(beams.begin() + std::ptrdiff_t(drop));
-            i = 1;
-        }
-        while (beams.size() > size_t(beam_width)) {
-            size_t worst = 1;
-            for (size_t i = 2; i < beams.size(); ++i)
-                if (beams[i].log_prob < beams[worst].log_prob)
-                    worst = i;
-            beams.erase(beams.begin() + std::ptrdiff_t(worst));
-        }
-    }
-
-    TailDecode out;
-    int tail_tokens = 0;
-    for (size_t i = head_tokens; i < beams[0].tokens.size(); ++i, ++tail_tokens)
-        tail_log_prob += std::log(double(std::clamp(beams[0].tokens[i].prob, 1e-6f, 1.f)));
-    out.decidedness = tail_tokens ? float(std::exp(tail_log_prob / double(tail_tokens))) : 1.f;
-
-    double total = beams[0].log_prob;
-    for (size_t i = 1; i < beams.size(); ++i)
-        total = log_add(total, beams[i].log_prob);
-    out.primary_probability = float(std::exp(beams[0].log_prob - total));
-    std::sort(beams.begin() + 1, beams.end(),
-              [](const Hypothesis &a, const Hypothesis &b) { return a.log_prob > b.log_prob; });
-    for (size_t i = 1; i < beams.size(); ++i)
-        out.alternatives.push_back({std::move(beams[i].tokens), float(std::exp(beams[i].log_prob - total))});
-    out.primary = std::move(beams[0].tokens);
-    return out;
 }
 
 std::vector<std::string> read_pieces(const std::string &path) {
@@ -433,7 +352,8 @@ std::vector<std::string> read_pieces(const std::string &path) {
     return pieces;
 }
 
-std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const std::vector<Token> &tokens) {
+std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const std::vector<Token> &tokens,
+                                   Language language) {
     constexpr size_t frame_samples = size_t(hop) * 8; // 1280 samples (80 ms) per encoder frame
     std::vector<Word> words;
     std::string cur;
@@ -444,8 +364,9 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
     const auto flush_word = [&] {
         if (cur.empty())
             return;
-        const float conf = cur_n ? float(std::exp(cur_logp / double(cur_n))) : 1.f;
-        words.push_back({well_formed_utf8(cur), cur_start, cur_end, std::clamp(conf, 0.f, 1.f), cur_margin});
+        const float conf = std::clamp(cur_n ? float(std::exp(cur_logp / double(cur_n))) : 1.f, 0.f, 1.f);
+        if (!is_hesitation(cur, conf, cur_margin, language))
+            words.push_back({well_formed_utf8(cur), cur_start, cur_end, conf, cur_margin});
         cur.clear();
         cur_start = 0;
         cur_end = 0;
@@ -463,7 +384,7 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
         const size_t end_sample = size_t(tok.end_frame) * frame_samples;
         // Written so that a NaN probability takes the floor as well.
         const double logp = std::log(double(tok.prob >= 1e-6f ? std::min(tok.prob, 1.f) : 1e-6f));
-        // NaN takes the floor here too. A margin is negative for a token the beam chose over a more likely one.
+        // NaN takes the floor here too.
         const float margin = tok.margin >= -1.f ? std::min(tok.margin, 1.f) : -1.f;
         bool counted = false;
         for (const char c : *cleaned) {
@@ -486,42 +407,6 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
     }
     flush_word();
     return words;
-}
-
-WordsWithAlternatives detokenize_with_alternatives(const std::vector<std::string> &pieces, const TailDecode &decode) {
-    WordsWithAlternatives out;
-    out.words = detokenize_words(pieces, decode.primary);
-    out.decidedness = std::clamp(decode.decidedness >= 0.f ? decode.decidedness : 0.f, 0.f, 1.f);
-    for (const auto &alt : decode.alternatives) {
-        const auto words = detokenize_words(pieces, alt.tokens);
-        size_t differ = 0;
-        while (differ < words.size() && differ < out.words.size() && words[differ].text == out.words[differ].text)
-            ++differ;
-        if (differ == words.size() && differ == out.words.size())
-            continue; // other tokens, same words
-        if (words.empty())
-            continue; // "nothing was said" has no text to show
-        // An alternative that only stops earlier is shown by the word it stops at.
-        std::string text;
-        for (size_t i = std::min(differ, words.size() - 1); i < words.size(); ++i) {
-            if (!text.empty())
-                text += ' ';
-            text += words[i].text;
-        }
-        const auto same = std::find_if(out.tail_alternatives.begin(), out.tail_alternatives.end(),
-                                       [&](const LogitCandidate &c) { return c.text == text; });
-        if (same != out.tail_alternatives.end())
-            same->probability += alt.probability;
-        else
-            out.tail_alternatives.push_back({std::move(text), alt.probability});
-    }
-    std::stable_sort(out.tail_alternatives.begin(), out.tail_alternatives.end(),
-                     [](const LogitCandidate &a, const LogitCandidate &b) { return a.probability > b.probability; });
-    // A hypothesis can survive the beam and still end up with next to no share; that is not an alternative.
-    constexpr float min_share = 0.01f;
-    while (!out.tail_alternatives.empty() && !(out.tail_alternatives.back().probability >= min_share))
-        out.tail_alternatives.pop_back();
-    return out;
 }
 
 std::string join_words(const std::vector<Word> &words) {

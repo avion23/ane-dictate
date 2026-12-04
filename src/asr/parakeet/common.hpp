@@ -31,10 +31,6 @@ bool transpose_planar_f32_to_row_checked(const float *src, size_t src_stride, si
 
 // What the Parakeet backends share: the CPU TDT decoder and detokenizer behind an encoder that differs per backend.
 class ParakeetBackend : public Transcriber {
-  public:
-    // How many final encoder frames (80 ms each) the tail beam of transcribe_alternatives() covers.
-    static constexpr int tail_frames = 12;
-
   protected:
     ParakeetBackend(TdtDecoder decoder, std::vector<std::string> pieces);
 
@@ -44,16 +40,13 @@ class ParakeetBackend : public Transcriber {
     virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;
 
     std::string transcribe(const float *samples, size_t n, Language language) final;
+    // Greedy decoding of the encoded piece, timed as the decoder stage; no words for a piece too short. The model
+    // detects the language itself; `language` only tells the detokenizer which hesitation words to leave out.
     std::vector<Word> transcribe_words(const float *samples, size_t n, Language language) final;
-    WordsWithAlternatives transcribe_alternatives(const float *samples, size_t n, Language language) final;
 
     TdtDecoder decoder_;
     std::vector<std::string> pieces_;
     size_t lanes_; // P-cores the decoder's large matrix products are split across
-
-  private:
-    // decode(enc, valid_t) on the encoded piece, timed as the decoder stage; an empty result for a piece too short.
-    template <class Decode> auto decode_piece(const float *samples, size_t n, Decode &&decode);
 };
 
 } // namespace dictate::parakeet

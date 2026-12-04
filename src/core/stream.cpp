@@ -332,16 +332,9 @@ HudSnapshot LiveStream::hud_snapshot(size_t max_committed) const {
     for (size_t i = 0; i < pending.size(); ++i)
         snap.words.push_back({pending[i], timed ? std::clamp(last_words_[tail + i].confidence, 0.f, 1.f) : 1.f, true});
     snap.settling_tail = !pending.empty();
-    if (snap.settling_tail) {
-        snap.tail_alternatives = tail_alternatives_;
+    if (snap.settling_tail)
         snap.decidedness = decidedness_;
-    }
     return snap;
-}
-
-void LiveStream::clear_tail() {
-    tail_alternatives_.clear();
-    decidedness_ = 1.f;
 }
 
 void LiveStream::append_hud_committed(const std::string &newly_typed) {
@@ -363,7 +356,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
     if (!speech_started_) {
         if (is_silent(window, window_len)) {
             if (window_len > 4 * stream_rate) {
-                const size_t keep = stream_rate;
+                const size_t keep = 2 * stream_rate; // pre-roll: the onset of speech the gate has yet to confirm
                 offset_ += window_len - keep;
                 seen_len_ = keep;
             }
@@ -382,22 +375,24 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
         if (!utterance_settled_ && !last_words_.empty()) {
             settled_text = commit(agreement_, last_words_, 0);
             append_hud_committed(settled_text);
-            pending_conf_ = -1.f;
-            clear_tail();
+            decidedness_ = 1.f;
             utterance_settled_ = true;
         }
         if (window_len > 16 * stream_rate && is_silent(window + (window_len - 4 * stream_rate), 4 * stream_rate)) {
-            const size_t keep = stream_rate / 2;
+            // What is kept is itself an utterance pause, so the next tick is gated whatever its length.
+            const size_t keep = utterance_pause;
             offset_ += window_len - keep;
             agreement_.committed.clear();
             agreement_.committed_starts.clear();
             agreement_.committed_ends.clear();
             agreement_.pending.clear();
             last_words_.clear();
-            clear_tail();
-            speech_started_ = false;
-            clause_settled_ = false;
-            utterance_settled_ = false;
+            decidedness_ = 1.f;
+            // Compacting a long pause is not a new session: speech_started_ stays, so speech resumes on its first
+            // audible tick instead of waiting for the startup gate again. Nothing is left to settle, and with both
+            // marks set the pause gates above keep the silence that follows at 0 evals.
+            clause_settled_ = true;
+            utterance_settled_ = true;
             seen_len_ = keep;
             last_eval_end_ = offset_;
         }
@@ -433,12 +428,6 @@ std::vector<float> LiveStream::conditioned_window(const float *window, size_t wi
 
 std::string LiveStream::apply_words(const float *window, size_t window_len, std::vector<Word> timed,
                                     size_t hold_words) {
-    return apply_words_with_alts(window, window_len, {std::move(timed), {}, 1.f}, hold_words);
-}
-
-std::string LiveStream::apply_words_with_alts(const float *window, size_t window_len, WordsWithAlternatives result,
-                                              size_t hold_words) {
-    auto &timed = result.words;
     last_eval_end_ = offset_ + window_len;
     for (auto &w : timed) {
         w.start_sample = std::min(w.start_sample, window_len);
@@ -466,28 +455,17 @@ std::string LiveStream::apply_words_with_alts(const float *window, size_t window
         return {};
     }
     std::string typed = std::move(*aligned);
-    last_words_ = timed;
-    // The alternatives describe the end of this transcript, which is on show only while its last words are pending.
-    if (agreement_.pending.empty()) {
-        clear_tail();
-    } else {
-        tail_alternatives_ = std::move(result.tail_alternatives);
-        // Written so that NaN counts as undecided.
-        decidedness_ = result.decidedness >= 0.f ? std::min(result.decidedness, 1.f) : 0.f;
-    }
+    // The pending words are the last words of `timed`. Their geometric mean confidence, in log space; written so that
+    // a NaN confidence takes the floor.
+    const size_t pending = agreement_.pending.size();
+    double log_conf = 0.0;
+    for (size_t i = timed.size() - pending; i < timed.size(); ++i)
+        log_conf += std::log(double(timed[i].confidence >= 1e-6f ? std::min(timed[i].confidence, 1.f) : 1e-6f));
+    decidedness_ = pending ? float(std::exp(log_conf / double(pending))) : 1.f;
+    last_words_ = std::move(timed);
     clause_settled_ = (hold_words <= 1);
     utterance_settled_ = (hold_words == 0);
     append_hud_committed(typed);
-
-    if (!agreement_.pending.empty() && agreement_.pending.size() <= timed.size()) {
-        float sum = 0.f;
-        const size_t start = timed.size() - agreement_.pending.size();
-        for (size_t i = start; i < timed.size(); ++i)
-            sum += timed[i].confidence;
-        pending_conf_ = sum / float(agreement_.pending.size());
-    } else {
-        pending_conf_ = -1.f;
-    }
 
     trim_if_needed(window, window_len);
     return typed;
@@ -538,7 +516,7 @@ std::string LiveStream::apply_long_cut(std::string_view head_text, size_t cut_at
         end = end > cut_at ? end - cut_at : 0;
     append_hud_committed(typed);
     last_words_.clear();
-    clear_tail();
+    decidedness_ = 1.f;
     offset_ += cut_at;
     seen_len_ = 0;
     last_eval_end_ = offset_;
@@ -548,7 +526,14 @@ std::string LiveStream::apply_long_cut(std::string_view head_text, size_t cut_at
 }
 
 bool LiveStream::needs_finish_asr(const float *tail, size_t tail_len) const {
-    if (!speech_started_ || tail_len < stream_rate * 15 / 100 || is_silent(tail, tail_len))
+    if (!speech_started_) {
+        // The gate never opened, so no tick ran the model. It gets the last word on anything audible; `tail` is at
+        // most the 4 s the closed gate keeps.
+        constexpr float audible = 0.002f;
+        return tail_len >= stream_rate / 5 &&
+               std::any_of(tail, tail + tail_len, [](float x) { return std::fabs(x) >= audible; });
+    }
+    if (tail_len < stream_rate * 15 / 100 || is_silent(tail, tail_len))
         return false;
     const size_t eval_rel = last_eval_end_ > offset_ ? std::min(tail_len, last_eval_end_ - offset_) : 0;
     const size_t delta_len = tail_len - eval_rel;
@@ -581,8 +566,7 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text) {
     }
     append_hud_committed(typed);
     last_words_.clear();
-    clear_tail();
-    pending_conf_ = -1.f;
+    decidedness_ = 1.f;
     return typed;
 }
 } // namespace dictate

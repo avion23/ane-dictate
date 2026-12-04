@@ -47,10 +47,6 @@ std::vector<Word> Transcriber::transcribe_words(const float *samples, size_t n, 
     return out;
 }
 
-WordsWithAlternatives Transcriber::transcribe_alternatives(const float *samples, size_t n, Language language) {
-    return {transcribe_words(samples, n, language), {}, 1.f};
-}
-
 // Appends the words of the piece at sample `at` to `out` with their timestamps moved to the clip's origin.
 static void append_piece(std::vector<Word> &out, std::vector<Word> piece, size_t at) {
     for (auto &word : piece) {
@@ -69,23 +65,6 @@ std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language
         return out;
     timing_.chunks = for_each_piece(samples, chunk_limit(), [&](size_t at, size_t size) {
         append_piece(out, transcribe_words(samples.data() + at, size, language), at);
-    });
-    return out;
-}
-
-WordsWithAlternatives Transcriber::words_with_alternatives(const std::vector<float> &samples, Language language) {
-    timing_ = {};
-    WordsWithAlternatives out;
-    if (samples.size() < sample_rate / 100)
-        return out;
-    timing_.chunks = for_each_piece(samples, chunk_limit(), [&](size_t at, size_t size) {
-        // Only the last piece ends where the clip ends, so only it needs the tail beam.
-        if (at + size < samples.size())
-            return append_piece(out.words, transcribe_words(samples.data() + at, size, language), at);
-        auto last = transcribe_alternatives(samples.data() + at, size, language);
-        append_piece(out.words, std::move(last.words), at);
-        out.tail_alternatives = std::move(last.tail_alternatives);
-        out.decidedness = last.decidedness;
     });
     return out;
 }

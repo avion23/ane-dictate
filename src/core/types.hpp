@@ -46,21 +46,6 @@ struct Word {
     float margin = 1.f;
 };
 
-// Another way the model could have ended the transcript: the words from where it departs from the chosen one, and its
-// share of the probability of all candidates kept.
-struct LogitCandidate {
-    std::string text;
-    float probability = 0.f;
-};
-
-// A transcript, up to two runner-up endings (most probable first), and how decided the model was about the chosen
-// ending: the geometric mean of its recent token probabilities, in [0, 1].
-struct WordsWithAlternatives {
-    std::vector<Word> words;
-    std::vector<LogitCandidate> tail_alternatives;
-    float decidedness = 1.f;
-};
-
 inline std::optional<Backend> parse_backend(std::string_view name) {
     if (name == "parakeet-ane" || name == "parakeet")
         return Backend::parakeet_ane;

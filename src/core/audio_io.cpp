@@ -113,32 +113,50 @@ bool is_silent(const float *samples, size_t n) {
         return true;
     }
 
-    // Real audio: strip DC offset and require >= 4 active 20 ms frames (within a 6-frame / 70 ms window) having
-    // broadband AC RMS >= 0.0035 (-49.1 dBFS) and first-difference RMS >= 0.035 * ac_rms (~90 Hz crossover),
-    // rejecting <= 15 ms clicks and 50/60 Hz mains hum without attenuating voiced 120-700 Hz speech.
-    const double dc = sum / double(n);
-    constexpr size_t frame = sample_rate / 50; // 20 ms (320 samples)
-    constexpr size_t hop = frame / 2;          // 10 ms (160 samples)
-    constexpr double min_ac_sq = 0.0035 * 0.0035 * double(frame);
+    // Real audio: look for sustained speech-band energy on a 10 ms grid. A cell is loud when its variance (its energy
+    // about its own mean) reaches -60 dBFS RMS. A 20 ms frame (two cells, 10 ms hop) is active when both of its cells
+    // are loud and its first-difference energy is >= 0.035^2 of its energy about the frame mean. For a sinusoid that
+    // ratio is 4 sin^2(pi f / 16000), i.e. a ~90 Hz crossover independent of amplitude: 50 and 60 Hz mains hum (0.020
+    // and 0.024, at most 1.14x that over a partial cycle) never passes, voiced speech from 120 Hz up (>= 0.047) does.
+    // Speech is >= 3 active frames among 6 consecutive ones (70 ms). Every statistic is local to its cell or frame, so
+    // no DC offset and no event elsewhere in the buffer changes it. A burst of L samples of any shape therefore
+    // touches at most ceil(L / 160) + 1 cells and makes at most ceil(L / 160) frames active: a click, pop or thump of
+    // up to 20 ms activates at most 2 and is never speech, while sound sustained for 50 ms always fills 3.
+    constexpr size_t cell = sample_rate / 100; // 10 ms (160 samples)
+    constexpr double min_cell_sq = 0.0010 * 0.0010 * double(cell);
+    constexpr double min_diff_ratio = 0.035 * 0.035;
 
     int active_run = 0;
     uint32_t mask = 0;
-    for (size_t at = 0; at + frame <= n; at += hop) {
-        double ac_sq = 0.0, diff_sq = 0.0;
-        double prev = double(samples[at]) - dc;
-        ac_sq += prev * prev;
-        for (size_t i = at + 1; i < at + frame; ++i) {
-            const double x = double(samples[i]) - dc;
+    // Of the previous cell: sum, sum of squares, whether it is loud, and the first-difference energy between its own
+    // samples.
+    double prev_sum = 0.0, prev_sq = 0.0, prev_inner = 0.0;
+    bool prev_loud = false;
+    double prev = 0.0;
+    for (size_t at = 0; at + cell <= n; at += cell) {
+        double cell_sum = 0.0, cell_sq = 0.0, inner = 0.0, lead = 0.0; // lead: the step from the previous cell into this one
+        for (size_t i = at; i < at + cell; ++i) {
+            const double x = double(samples[i]);
             const double d = x - prev;
             prev = x;
-            ac_sq += x * x;
-            diff_sq += d * d;
+            cell_sum += x;
+            cell_sq += x * x;
+            (i == at ? lead : inner) += d * d;
         }
-        const bool active = ac_sq >= min_ac_sq && diff_sq >= (0.035 * 0.035) * ac_sq;
-        mask = ((mask << 1) | (active ? 1u : 0u)) & 0x3Fu; // 6-frame (70 ms) sliding density window
-        active_run = active ? active_run + 1 : 0;
-        if (active_run >= 4 || __builtin_popcount(mask) >= 4)
-            return false;
+        const bool loud = cell_sq - cell_sum * cell_sum / double(cell) >= min_cell_sq;
+        if (at > 0) {
+            const double frame_sum = prev_sum + cell_sum;
+            const double frame_ac = prev_sq + cell_sq - frame_sum * frame_sum / double(2 * cell);
+            const bool active = prev_loud && loud && prev_inner + lead + inner >= min_diff_ratio * frame_ac;
+            mask = ((mask << 1) | (active ? 1u : 0u)) & 0x3Fu; // 6-frame (70 ms) sliding density window
+            active_run = active ? active_run + 1 : 0;
+            if (active_run >= 3 || __builtin_popcount(mask) >= 3)
+                return false;
+        }
+        prev_sum = cell_sum;
+        prev_sq = cell_sq;
+        prev_inner = inner;
+        prev_loud = loud;
     }
     return true;
 }
@@ -155,12 +173,22 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
     mean /= double(tail_samples);
     if (!std::isfinite(mean))
         return false;
-    double raw_sq = 0.0, ac_sq = 0.0;
+    // Besides the level of the tail, how steady it is: the energy of its consecutive 20 ms frames.
+    constexpr size_t frame = sample_rate / 50;
+    double raw_sq = 0.0, ac_sq = 0.0, frame_sq = 0.0, sum_e = 0.0, sum_e2 = 0.0;
+    size_t frames = 0;
     for (size_t i = split; i < n; ++i) {
         const double raw = double(samples[i]);
         const double ac = raw - mean;
         raw_sq += raw * raw;
         ac_sq += ac * ac;
+        frame_sq += ac * ac;
+        if ((i - split + 1) % frame == 0) {
+            sum_e += frame_sq;
+            sum_e2 += frame_sq * frame_sq;
+            frame_sq = 0.0;
+            ++frames;
+        }
     }
     const double raw_rms = std::sqrt(raw_sq / double(tail_samples));
     const double ac_rms = std::sqrt(ac_sq / double(tail_samples));
@@ -169,23 +197,31 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
         return false;
     if (is_silent(samples + split, tail_samples))
         return true;
-    // Steady low ambient noise (-49..-43 dBFS) after louder speech (> 5.5x louder) still counts as a trailing pause.
-    if (split >= sample_rate / 5) {
-        double head_mean = 0.0;
-        for (size_t i = 0; i < split; ++i)
-            head_mean += double(samples[i]);
-        head_mean /= double(split);
-        if (!std::isfinite(head_mean))
-            return false;
-        double head_sq = 0.0;
-        for (size_t i = 0; i < split; ++i) {
-            const double ac = double(samples[i]) - head_mean;
-            head_sq += ac * ac;
-        }
-        const double head_ac_rms = std::sqrt(head_sq / double(split));
-        return eff_rms < 0.18 * head_ac_rms;
+    // The tail holds sound between the -60 dBFS speech gate and -43 dBFS: quiet speech or ambient noise. Level cannot
+    // tell them apart (a fan at -47 dBFS is louder than speech at -55 dBFS), steadiness can: the frame energy of
+    // stationary noise varies little (coefficient of variation ~sqrt(2 / degrees of freedom), under 0.3 for anything
+    // broadband), that of speech swings with its syllables (~1). Only steady noise well below (< 0.18x) the audio
+    // before it is a pause.
+    if (split < sample_rate / 5 || frames < 4)
+        return false;
+    const double mean_e = sum_e / double(frames);
+    const double var_e = sum_e2 / double(frames) - mean_e * mean_e;
+    constexpr double max_cv = 0.5;
+    if (!(var_e < max_cv * max_cv * mean_e * mean_e))
+        return false;
+    double head_mean = 0.0;
+    for (size_t i = 0; i < split; ++i)
+        head_mean += double(samples[i]);
+    head_mean /= double(split);
+    if (!std::isfinite(head_mean))
+        return false;
+    double head_sq = 0.0;
+    for (size_t i = 0; i < split; ++i) {
+        const double ac = double(samples[i]) - head_mean;
+        head_sq += ac * ac;
     }
-    return false;
+    const double head_ac_rms = std::sqrt(head_sq / double(split));
+    return eff_rms < 0.18 * head_ac_rms;
 }
 
 bool trailing_silence(const std::vector<float> &samples, size_t tail_samples) {

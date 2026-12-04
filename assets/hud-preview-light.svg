@@ -12,41 +12,29 @@
     <filter id="pillShadowL" x="-10%" y="-40%" width="120%" height="240%">
       <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.16"/>
     </filter>
-    <linearGradient id="fadeMaskL" x1="252" y1="0" x2="270" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="1"/>
-    </linearGradient>
-    <mask id="textFadeL">
-      <rect x="252" y="18" width="216" height="38" fill="url(#fadeMaskL)"/>
-      <rect x="270" y="18" width="198" height="38" fill="#FFFFFF"/>
-    </mask>
   </defs>
 
-  <!-- Floating Liquid Glass HUD Pill (288x38 centered at x=196, y=18) -->
+  <!-- Floating Liquid Glass HUD capsule: one row, 300x38 at x=190, y=18 -->
   <g filter="url(#pillShadowL)">
-    <rect x="196" y="18" width="288" height="38" rx="19" fill="url(#pillBgL)"/>
-    <rect x="196.5" y="18.5" width="287" height="37" rx="18.5" stroke="url(#pillRimL)" stroke-width="1"/>
+    <rect x="190" y="18" width="300" height="38" rx="19" fill="url(#pillBgL)"/>
+    <rect x="190.5" y="18.5" width="299" height="37" rx="18.5" stroke="url(#pillRimL)" stroke-width="1"/>
   </g>
 
-  <!-- Zone 1: Leading 5-bar Waveform ONLY (no red dot) -->
-  <rect x="213" y="33.5" width="3" height="7" rx="1.5" fill="#111827" opacity="0.62"/>
-  <rect x="219" y="30.0" width="3" height="14" rx="1.5" fill="#111827" opacity="0.78"/>
-  <rect x="225" y="27.5" width="3" height="19" rx="1.5" fill="#111827" opacity="0.92"/>
-  <rect x="231" y="30.0" width="3" height="14" rx="1.5" fill="#111827" opacity="0.78"/>
-  <rect x="237" y="33.5" width="3" height="7" rx="1.5" fill="#111827" opacity="0.62"/>
+  <!-- Zone 1: 5-bar level, 4..22 pt tall around x=220.5; the tint is the model's decidedness (green: decided) -->
+  <rect x="207" y="33.0" width="3" height="8" rx="1.5" fill="#28CD41" opacity="0.95"/>
+  <rect x="213" y="30.0" width="3" height="14" rx="1.5" fill="#28CD41" opacity="0.95"/>
+  <rect x="219" y="27.0" width="3" height="20" rx="1.5" fill="#28CD41" opacity="0.95"/>
+  <rect x="225" y="30.0" width="3" height="14" rx="1.5" fill="#28CD41" opacity="0.95"/>
+  <rect x="231" y="33.0" width="3" height="8" rx="1.5" fill="#28CD41" opacity="0.95"/>
 
-  <!-- Zone 2: Fixed 216px Text Viewport with Soft Left-Edge Fade -->
-  <g mask="url(#textFadeL)">
-    <text x="252" y="41.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">
-      <tspan fill="#111827" fill-opacity="0.58">recognition on </tspan>
-      <tspan fill="#111827">Apple silicon</tspan>
-    </text>
-  </g>
+  <!-- Zone 2: fixed 228 pt text viewport (x=246..474): typed words muted, pending words toned by confidence, the
+       word still settling underlined -->
+  <text xml:space="preserve" x="246" y="41.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="500"><tspan fill="#111827" fill-opacity="0.58">recognition on </tspan><tspan fill="#111827">Apple </tspan><tspan fill="#8A5900" text-decoration="underline">silicon</tspan><tspan fill="#007AFF"> ·</tspan></text>
 
-  <!-- Two clean engineering callouts underneath -->
-  <line x1="226.5" y1="66" x2="226.5" y2="81" stroke="#8C959F" stroke-width="1" stroke-dasharray="2 2"/>
-  <text x="226.5" y="96" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">33 Hz RMS waveform</text>
+  <!-- Two engineering callouts underneath -->
+  <line x1="220.5" y1="66" x2="220.5" y2="81" stroke="#8C959F" stroke-width="1" stroke-dasharray="2 2"/>
+  <text x="220.5" y="96" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">Level · decidedness tint</text>
 
-  <line x1="360" y1="66" x2="360" y2="81" stroke="#8C959F" stroke-width="1" stroke-dasharray="2 2"/>
-  <text x="360" y="96" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">Fixed 288×38 pill · fade-clipped live text</text>
+  <line x1="420" y1="66" x2="420" y2="81" stroke="#8C959F" stroke-width="1" stroke-dasharray="2 2"/>
+  <text x="420" y="96" text-anchor="middle" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">Fixed 300×38 capsule · confidence-toned words</text>
 </svg>

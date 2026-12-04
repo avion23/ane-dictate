@@ -340,7 +340,7 @@ Although CoreML `q4`/`q8` keeps host-app RSS around `131–188 MB` via `aned` we
 
 Because ANE firmware arbitrates requests across system-wide clients using 8 hardware priority queues and aggressively power-gates the engine after idle periods (`~260 ms` wake penalty after `> 5 s` idle):
 
-* **Zero-duty silence gating ([`stream.cpp`](../src/core/stream.cpp)):** Incoming 16 kHz audio passes through an `80 Hz` 2nd-order Butterworth high-pass filter and a speech-band RMS VAD (`is_silent` threshold `0.012` RMS, **`-38.4 dBFS`**). Silent intervals and mic pauses trigger **`0%` ANE duty cycle**, avoiding needless background wakes and thermal throttling while sharing the engine cleanly with media/system workloads.
+* **Zero-duty silence gating ([`stream.cpp`](../src/core/stream.cpp)):** Incoming 16 kHz audio passes through a speech-band RMS VAD (`is_silent`: 3 active 20 ms frames within 70 ms at `0.0010` AC RMS, **`-60 dBFS`**, above a `~90 Hz` first-difference crossover that rejects mains hum). Silent intervals and mic pauses trigger **`0%` ANE duty cycle**, avoiding needless background wakes and thermal throttling while sharing the engine cleanly with media/system workloads.
 * **Session-scoped Latency-Critical QoS ([`hud.mm`](../src/platform/hud.mm)):** Active dictation windows hold a process activity assertion scoped strictly to the recording session using `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical` so ANE/P-core scheduling avoids efficiency-core throttling without blocking system sleep once dictation stops.
 
 ---

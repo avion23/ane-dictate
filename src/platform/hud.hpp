@@ -20,13 +20,12 @@ struct HudUpdate {
     std::string_view pending_text{};   // Uncommitted live words (crisp label tone), or error message
     uint16_t auto_hide_ms = 0;         // > 0 auto-hides (generation-guarded)
     // Listening only; replaces the two texts. Typed words are muted, pending ones take the tone of their confidence,
-    // the last pending one is underlined, and rows 2 and 3 list the tail alternatives. Copied by set().
+    // and the last pending one is underlined. Copied by set().
     const HudSnapshot *live = nullptr;
 };
 
 // Native macOS non-activating floating HUD backed by an accessory NSApplication on the main thread: a fixed
-// 340 x 68 pt pill with a level/status zone on the left and three text rows that never move (row 1: typed and pending
-// words; rows 2 and 3: the model's runner-up endings with their share, or a dash).
+// 300 x 38 pt capsule with a level/status zone on the left and one text row that never moves (typed and pending words).
 // Must be constructed, run(), and destroyed on the main thread; all setters and stop() are thread-safe.
 class Hud {
     struct State;

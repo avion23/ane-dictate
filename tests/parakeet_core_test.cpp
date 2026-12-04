@@ -479,24 +479,7 @@ std::vector<float> steady_clip(int t) {
     return enc;
 }
 
-std::vector<int> ids_of(const std::vector<pk::Token> &tokens) {
-    std::vector<int> ids;
-    for (const auto &tok : tokens)
-        ids.push_back(tok.id);
-    return ids;
-}
-
 bool near(float got, double want, double tolerance = 2e-3) { return std::fabs(double(got) - want) <= tolerance; }
-
-bool same_tokens(const std::vector<pk::Token> &a, const std::vector<pk::Token> &b) {
-    if (a.size() != b.size())
-        return false;
-    for (size_t i = 0; i < a.size(); ++i)
-        if (a[i].id != b[i].id || a[i].start_frame != b[i].start_frame || a[i].end_frame != b[i].end_frame ||
-            a[i].prob != b[i].prob || a[i].margin != b[i].margin)
-            return false;
-    return true;
-}
 
 void test_decode_margin() {
     constexpr int t = 40;
@@ -521,185 +504,12 @@ void test_decode_margin() {
     pieces[7] = "\xE2\x96\x81se";
     pieces[9] = "ven";
     const std::vector<pk::Token> word_tokens = {{7, 0, 1, 0.9f, 0.8f}, {9, 1, 2, 0.4f, 0.1f}, {7, 2, 3, 1.f, 1.f}};
-    const auto words = pk::detokenize_words(pieces, word_tokens);
+    const auto words = pk::detokenize_words(pieces, word_tokens, dictate::Language::en);
     check(words.size() == 2 && words[0].text == "seven" && words[0].margin == 0.1f && words[1].margin == 1.f,
           "word margin is the smallest token margin");
     check(near(words[0].confidence, std::sqrt(0.9 * 0.4), 1e-5), "word confidence unchanged");
     const std::vector<pk::Token> odd = {{7, 0, 1, 0.9f, std::numeric_limits<float>::quiet_NaN()}, {9, 1, 2, 0.4f, 5.f}};
-    check(pk::detokenize_words(pieces, odd)[0].margin == -1.f, "NaN margin takes the floor");
-}
-
-void test_decode_alternatives() {
-    constexpr int t = 40; // the tail is frames 10 .. 39
-    const auto d = feature_decoder();
-    std::vector<std::string> pieces(size_t(pk::vocab), "x");
-    pieces[7] = "\xE2\x96\x81seven";
-    pieces[9] = "\xE2\x96\x81nine";
-    pieces[11] = "\xE2\x96\x81" "eleven";
-
-    // 1. Decided everywhere: one hypothesis, identical to greedy, nothing else to report.
-    {
-        const auto enc = steady_clip(t);
-        const auto greedy = pk::decode_greedy(d, enc.data(), t, 1);
-        const auto got = pk::decode_with_alternatives(d, enc.data(), t, 1);
-        check(same_tokens(got.primary, greedy), "decided: primary is the greedy transcript");
-        check(got.alternatives.empty() && got.primary_probability == 1.f, "decided: no alternatives");
-        check(near(got.decidedness, 1.0, 1e-5), "decided: decidedness 1");
-        const auto words = pk::detokenize_with_alternatives(pieces, got);
-        check(words.words.size() == 20 && words.tail_alternatives.empty() && near(words.decidedness, 1.0, 1e-5),
-              "decided: words without alternatives");
-    }
-
-    // 2. One contested frame in the tail: the runner-up becomes the one alternative, with its softmax share.
-    {
-        auto enc = steady_clip(t);
-        set_frame(enc, 36, 7, {{9, 1.f}});
-        const double p1 = 1.0 / (1.0 + std::exp(-1.0)), p2 = 1.0 - p1;
-        const auto greedy = pk::decode_greedy(d, enc.data(), t, 1);
-        const auto got = pk::decode_with_alternatives(d, enc.data(), t, 1);
-        check(same_tokens(got.primary, greedy), "contested: primary is still the greedy transcript");
-        check(got.alternatives.size() == 1, "contested: one alternative");
-        auto want = ids_of(greedy);
-        want[18] = 9; // the token of frame 36
-        check(ids_of(got.alternatives[0].tokens) == want, "contested: alternative swaps the contested token");
-        check(near(got.primary_probability, p1) && near(got.alternatives[0].probability, p2),
-              "contested: posteriors are the softmax shares");
-        check(near(got.alternatives[0].tokens[18].prob, p2) && near(got.alternatives[0].tokens[18].margin, p2 - p1),
-              "contested: the alternative's token knows it was the runner-up");
-        // 15 tail tokens (even frames 10 .. 38), one of them at p1.
-        check(near(got.decidedness, std::exp(std::log(p1) / 15.0)), "contested: decidedness is the tail's geometric mean");
-        const auto words = pk::detokenize_with_alternatives(pieces, got);
-        check(pk::join_words(words.words) == pk::join_words(pk::detokenize_words(pieces, greedy)),
-              "contested: words equal the greedy words");
-        check(words.tail_alternatives.size() == 1 && words.tail_alternatives[0].text == "nine seven" &&
-                  near(words.tail_alternatives[0].probability, p2),
-              "contested: alternative text starts at the first differing word");
-
-        // The same contest before the tail is not explored: greedy only, at greedy's cost.
-        auto head = steady_clip(t);
-        set_frame(head, 4, 7, {{9, 1.f}});
-        const auto head_got = pk::decode_with_alternatives(d, head.data(), t, 1);
-        check(head_got.alternatives.empty() && head_got.primary_probability == 1.f &&
-                  near(head_got.decidedness, 1.0, 1e-5) && near(head_got.primary[2].margin, p1 - p2),
-              "contested head: no alternatives, margin still recorded");
-        // A tail as long as the clip explores it; an empty tail explores nothing.
-        check(pk::decode_with_alternatives(d, head.data(), t, 1, t).alternatives.size() == 1 &&
-                  pk::decode_with_alternatives(d, head.data(), t, 1, 1000).alternatives.size() == 1,
-              "tail covering the clip");
-        const auto none = pk::decode_with_alternatives(d, enc.data(), t, 1, 0);
-        check(same_tokens(none.primary, greedy) && none.alternatives.empty() && none.decidedness == 1.f, "empty tail");
-    }
-
-    // 3. Three-way contest: two alternatives, most probable first.
-    {
-        auto enc = steady_clip(t);
-        set_frame(enc, 36, 7, {{11, 1.f}, {9, 0.5f}});
-        const double sum = 1.0 + std::exp(-0.5) + std::exp(-1.0);
-        const auto got = pk::decode_with_alternatives(d, enc.data(), t, 1);
-        check(got.alternatives.size() == 2 && got.alternatives[0].tokens[18].id == 9 &&
-                  got.alternatives[1].tokens[18].id == 11,
-              "three-way: runner-ups in order");
-        check(near(got.primary_probability, 1.0 / sum) && near(got.alternatives[0].probability, std::exp(-0.5) / sum) &&
-                  near(got.alternatives[1].probability, std::exp(-1.0) / sum),
-              "three-way: posteriors");
-    }
-
-    // 4. Two contested frames make four transcripts; the beam keeps greedy and the two likeliest others, and the
-    //    posteriors are normalized over those three.
-    {
-        auto enc = steady_clip(t);
-        set_frame(enc, 30, 7, {{9, 0.5f}});
-        set_frame(enc, 36, 7, {{9, 1.f}});
-        const double a1 = 1.0 / (1.0 + std::exp(-0.5)), a2 = 1.0 - a1, b1 = 1.0 / (1.0 + std::exp(-1.0)), b2 = 1.0 - b1;
-        const double kept = a1 * b1 + a2 * b1 + a1 * b2; // 9 at both frames (a2 * b2) is the one pruned
-        const auto got = pk::decode_with_alternatives(d, enc.data(), t, 1);
-        check(same_tokens(got.primary, pk::decode_greedy(d, enc.data(), t, 1)), "beam: primary is greedy");
-        check(got.alternatives.size() == size_t(pk::beam_width) - 1, "beam: width 3");
-        check(got.alternatives[0].tokens[15].id == 9 && got.alternatives[0].tokens[18].id == 7 &&
-                  got.alternatives[1].tokens[15].id == 7 && got.alternatives[1].tokens[18].id == 9,
-              "beam: the two likeliest alternatives survive");
-        check(near(got.primary_probability, a1 * b1 / kept) && near(got.alternatives[0].probability, a2 * b1 / kept) &&
-                  near(got.alternatives[1].probability, a1 * b2 / kept),
-              "beam: posteriors normalized over the survivors");
-        check(near(got.primary_probability + got.alternatives[0].probability + got.alternatives[1].probability, 1.0, 1e-5),
-              "beam: posteriors sum to 1");
-    }
-
-    // 5. The same token one frame earlier or later is the same transcript: both paths to it are merged.
-    //    Frame 30: blank 0.62 / token 0.38. Frame 31: token 0.62 / blank 0.38. Greedy says one token, at frame 31.
-    {
-        std::vector<float> enc(size_t(t) * pk::joint_dim, 0.f);
-        for (int f = 0; f < t; ++f)
-            set_frame(enc, f, pk::blank);
-        set_frame(enc, 2, 7);
-        set_frame(enc, 30, pk::blank, {{7, 0.5f}});
-        set_frame(enc, 31, 7, {{pk::blank, 0.5f}});
-        const double hi = 1.0 / (1.0 + std::exp(-0.5)), lo = 1.0 - hi;
-        const auto got = pk::decode_with_alternatives(d, enc.data(), t, 1);
-        check(ids_of(got.primary) == std::vector<int>({7, 7}) && got.primary[1].start_frame == 31, "merge: greedy");
-        check(near(got.primary_probability, hi * hi + lo * lo), "merge: both timings of the token count for it");
-        check(got.alternatives.size() == 2 && near(got.alternatives[0].probability, hi * lo) &&
-                  near(got.alternatives[1].probability, hi * lo),
-              "merge: the two other transcripts");
-        std::vector<size_t> lengths{got.alternatives[0].tokens.size(), got.alternatives[1].tokens.size()};
-        std::sort(lengths.begin(), lengths.end());
-        check(lengths == std::vector<size_t>({1, 3}), "merge: one alternative drops the token, one doubles it");
-        const auto words = pk::detokenize_with_alternatives(pieces, got);
-        // Dropping the last word is shown by the word the alternative ends on, doubling it by the extra word: here
-        // both read "seven", so the HUD gets one line carrying both shares.
-        check(words.words.size() == 2 && words.tail_alternatives.size() == 1 &&
-                  words.tail_alternatives[0].text == "seven" && near(words.tail_alternatives[0].probability, 2 * hi * lo),
-              "merge: alternatives that read the same share a line");
-    }
-
-    // 6. Boundaries.
-    {
-        const auto empty = pk::decode_with_alternatives(d, nullptr, 0, 1);
-        check(empty.primary.empty() && empty.alternatives.empty() && empty.primary_probability == 1.f &&
-                  empty.decidedness == 1.f,
-              "zero frames");
-        const auto enc = steady_clip(4);
-        check(throws<std::invalid_argument>([&] { (void)pk::decode_with_alternatives(d, enc.data(), 4, 1, -1); }),
-              "negative tail throws");
-        check(throws<std::invalid_argument>([&] { (void)pk::decode_with_alternatives(d, nullptr, 4, 1); }),
-              "null frames throw");
-        check(throws<std::invalid_argument>([&] { (void)pk::decode_with_alternatives(pk::TdtDecoder{}, enc.data(), 4, 1); }),
-              "uninitialized decoder throws");
-        auto nan = enc;
-        nan[5] = std::numeric_limits<float>::quiet_NaN();
-        check(throws<std::invalid_argument>([&] { (void)pk::decode_with_alternatives(d, nan.data(), 4, 1); }),
-              "NaN encoder output throws");
-        // A token that is never decided (p = 0.018 against 8192 equal others) but has no rival worth a hypothesis:
-        // the duration-0 loop still ends at max_symbols, as in greedy.
-        const auto loop = constant_decoder(7, 0);
-        const std::vector<float> zero_enc(size_t(2) * pk::joint_dim, 0.f);
-        const auto capped = pk::decode_with_alternatives(loop, zero_enc.data(), 2, 1);
-        check(same_tokens(capped.primary, pk::decode_greedy(loop, zero_enc.data(), 2, 1)) &&
-                  capped.primary.size() == size_t(2 * pk::max_symbols) && capped.alternatives.empty(),
-              "undecided without rivals: greedy");
-        check(capped.decidedness > 0.f && capped.decidedness < 0.05f, "undecided: low decidedness");
-    }
-
-    // 7. Alternatives as words: same words are dropped, same text is merged, empty transcripts are skipped.
-    {
-        pk::TailDecode decode;
-        decode.primary = {{7, 0, 1, 0.9f, 0.5f}, {9, 1, 2, 0.9f, 0.5f}};
-        decode.decidedness = std::numeric_limits<float>::quiet_NaN();
-        decode.alternatives = {
-            {{{7, 0, 1, 0.9f, 0.5f}, {11, 1, 2, 0.1f, -0.5f}}, 0.10f}, // "seven eleven" -> "eleven"
-            {{{7, 0, 2, 0.9f, 0.5f}, {9, 2, 3, 0.9f, 0.5f}}, 0.05f},   // same words, other timing -> dropped
-            {{}, 0.04f},                                                // nothing -> skipped
-            {{{7, 0, 1, 0.9f, 0.5f}, {11, 2, 3, 0.2f, -0.1f}}, 0.20f}, // "eleven" again -> merged
-            {{{7, 0, 1, 0.9f, 0.5f}}, 0.25f},                          // stops early -> "seven"
-            {{{13, 0, 1, 0.9f, 0.5f}}, 0.004f},                        // "x", under 1% -> left out
-        };
-        const auto words = pk::detokenize_with_alternatives(pieces, decode);
-        check(pk::join_words(words.words) == "seven nine" && words.decidedness == 0.f, "words: primary, NaN decidedness");
-        check(words.tail_alternatives.size() == 2 && words.tail_alternatives[0].text == "eleven" &&
-                  near(words.tail_alternatives[0].probability, 0.30, 1e-6) && words.tail_alternatives[1].text == "seven" &&
-                  near(words.tail_alternatives[1].probability, 0.25, 1e-6),
-              "words: merged, deduplicated, most probable first");
-    }
+    check(pk::detokenize_words(pieces, odd, dictate::Language::en)[0].margin == -1.f, "NaN margin takes the floor");
 }
 
 void test_detokenize() {
@@ -719,13 +529,78 @@ void test_detokenize() {
         {3, 5, 6, 0.95f},
         {4, 6, 7, 1.0f},
     };
-    const auto words = pk::detokenize_words(pieces, tokens);
+    const auto words = pk::detokenize_words(pieces, tokens, dictate::Language::en);
     check(words.size() == 2, "two words (control token skipped)");
     check(words[0].text == "Hello" && words[0].start_sample == 1 * 1280 && words[0].end_sample == 2 * 1280,
           "first word + start/end timestamp");
     check(words[1].text == "world!?" && words[1].start_sample == 2 * 1280 && words[1].end_sample == 7 * 1280,
           "second word + punct merge + byte fallback");
     check(pk::join_words(words) == "Hello world!?", "join_words");
+}
+
+// Vocalized hesitations are left out of the words; everything that merely looks like one stays.
+void test_detokenize_hesitations() {
+    // One piece per word; a token's piece is looked up by the word's index in `vocabulary`.
+    const std::vector<std::string> vocabulary = {
+        "uh",   "Uh,",  "uhh",    "um",     "Um...", "umm",      "hm",   "Hmm.",  "hmm?",    "mm",       "Mm-hmm.",
+        "er",   "Erm,", "yeah",   "Yeah.",  "year",  "years",    "yes",  "yet",   "umbrella", "uh-huh",  "ER",
+        "MM",   "I",    "think",  "so",     "hmmm",  "human",    "her",  "mmm",   "...",     "summer",   "yeah-yeah",
+    };
+    std::vector<std::string> pieces;
+    for (const auto &word : vocabulary)
+        pieces.push_back("\xE2\x96\x81" + word);
+    using dictate::Language;
+    const auto said = [&](std::initializer_list<const char *> spoken, Language language, float prob = 0.99f,
+                          float margin = 0.98f) {
+        std::vector<pk::Token> tokens;
+        for (const char *word : spoken) {
+            const auto at = std::find(vocabulary.begin(), vocabulary.end(), word);
+            check(at != vocabulary.end(), "test word is in the vocabulary");
+            const int frame = int(tokens.size());
+            tokens.push_back({int(at - vocabulary.begin()), frame, frame + 1, prob, margin});
+        }
+        return pk::detokenize_words(pieces, tokens, language);
+    };
+    const auto text = [&](std::initializer_list<const char *> spoken, Language language = Language::en) {
+        return pk::join_words(said(spoken, language));
+    };
+
+    check(text({"uh"}).empty() && text({"um"}).empty() && text({"hmm?"}).empty(), "uh, um and hmm alone are dropped");
+    check(text({"Uh,", "I", "um", "think", "Hmm.", "so"}) == "I think so", "hesitations inside a sentence are dropped");
+    check(text({"uh", "Uh,", "uhh", "um", "Um...", "umm", "hm", "Hmm.", "hmm?", "mm", "Mm-hmm.", "er", "Erm,"}).empty(),
+          "every listed hesitation is dropped, whatever its case and outer punctuation");
+    const auto kept = said({"I", "um", "think"}, Language::en);
+    check(kept.size() == 2 && kept[1].text == "think" && kept[1].start_sample == 2 * 1280 &&
+              kept[1].end_sample == 3 * 1280,
+          "the words around a hesitation keep their timestamps");
+
+    // "yeah" is what the model writes for a breath or a hum: kept only when it was sure on both counts.
+    check(pk::join_words(said({"Yeah."}, Language::en, 0.60f, 0.90f)).empty(), "low-confidence Yeah. is dropped");
+    check(pk::join_words(said({"Yeah."}, Language::en, 0.95f, 0.30f)).empty(), "low-margin Yeah. is dropped");
+    check(pk::join_words(said({"yeah"}, Language::en, 0.77f, 0.45f)).empty(), "yeah just under 0.78 is dropped");
+    check(pk::join_words(said({"yeah"}, Language::en, 0.78f, 0.44f)).empty(), "yeah just under margin 0.45 is dropped");
+    check(pk::join_words(said({"yeah"}, Language::en, 0.78f, 0.45f)) == "yeah", "yeah at both thresholds is kept");
+    check(pk::join_words(said({"Yeah.", "I", "think", "so"}, Language::en, 0.95f, 0.90f)) == "Yeah. I think so",
+          "high-confidence Yeah is kept");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    check(pk::join_words(said({"yeah"}, Language::en, 0.95f, nan)).empty(), "yeah with a NaN margin is dropped");
+
+    // Words that contain or resemble a hesitation, at any confidence.
+    for (const float prob : {0.99f, 0.05f}) {
+        check(pk::join_words(said({"year", "years", "yes", "yet", "umbrella", "uh-huh"}, Language::en, prob, prob)) ==
+                  "year years yes yet umbrella uh-huh",
+              "year, years, yes, yet, umbrella and uh-huh are preserved");
+        check(pk::join_words(said({"hmmm", "human", "her", "mmm", "...", "summer", "yeah-yeah"}, Language::en, prob,
+                                  prob)) == "hmmm human her mmm... summer yeah-yeah",
+              "near misses are preserved");
+        check(pk::join_words(said({"ER", "MM"}, Language::en, prob, prob)) == "ER MM", "abbreviations are preserved");
+    }
+
+    // "um" and "er" are words in German and Dutch; the other hesitations are not.
+    for (const Language language : {Language::de, Language::nl})
+        check(text({"er", "um", "uh", "Hmm.", "Erm,"}, language) == "er um", "um and er are kept as words in de and nl");
+    for (const Language language : {Language::en, Language::fr, Language::es, Language::it, Language::pl, Language::detect})
+        check(text({"er", "um", "I"}, language) == "I", "um and er are hesitations elsewhere and by default");
 }
 
 void write_named_safetensors(const std::filesystem::path &path,
@@ -935,14 +810,15 @@ void test_detokenize_bounds() {
     const std::vector<std::string> pieces = {"\xE2\x96\x81" "a", "b"};
     for (const pk::Token bad : {pk::Token{2, 0, 1, 1.f}, pk::Token{-1, 0, 1, 1.f}, pk::Token{pk::blank, 0, 1, 1.f},
                                 pk::Token{0, -1, 1, 1.f}, pk::Token{0, 3, 2, 1.f}})
-        check(throws<std::out_of_range>([&] { (void)pk::detokenize_words(pieces, {{0, 0, 1, 1.f}, bad}); }),
+        check(throws<std::out_of_range>([&] { (void)pk::detokenize_words(pieces, {{0, 0, 1, 1.f}, bad}, dictate::Language::en); }),
               "token outside the vocabulary or clip throws");
 
     // Confidence stays in [0, 1] for NaN, negative, and > 1 token probabilities.
     const auto words = pk::detokenize_words(pieces, {{0, 0, 1, std::numeric_limits<float>::quiet_NaN()},
                                                      {0, 1, 2, -3.f},
                                                      {0, 2, 3, 7.f},
-                                                     {1, 3, 4, std::numeric_limits<float>::infinity()}});
+                                                     {1, 3, 4, std::numeric_limits<float>::infinity()}},
+                                          dictate::Language::en);
     check(words.size() == 3, "three words");
     for (const auto &w : words)
         check(w.confidence >= 0.f && w.confidence <= 1.f, "confidence in [0, 1]");
@@ -958,7 +834,7 @@ void test_detokenize_utf8() {
         std::vector<pk::Token> tokens;
         for (const int id : ids)
             tokens.push_back({id, int(tokens.size()), int(tokens.size()) + 1, 0.9f});
-        return pk::join_words(pk::detokenize_words(pieces, tokens));
+        return pk::join_words(pk::detokenize_words(pieces, tokens, dictate::Language::en));
     };
     const std::string fffd = "\xEF\xBF\xBD";
     check(text({0, 1, 2, 3}) == "caf\xC3\xA9 ok", "byte pieces assemble a character");
@@ -1494,14 +1370,13 @@ void test_backend() {
     // A piece the encoder finds too short yields nothing from any entry point and never reaches the decoder.
     check(backend.words(clip, dictate::Language::en).empty() && backend(clip, dictate::Language::en).empty(),
           "no frames, no words");
-    const auto none = backend.words_with_alternatives(clip, dictate::Language::en);
-    check(none.words.empty() && none.tail_alternatives.empty() && none.decidedness == 1.f, "no frames, no alternatives");
-    check(backend.encoded == 3 && backend.timing().decoder_ms == 0.0 && backend.timing().chunks == 1,
+    check(backend.encoded == 2 && backend.timing().decoder_ms == 0.0 && backend.timing().chunks == 1,
           "an empty piece costs no decoder time");
 
     backend.enc.assign(size_t(t) * pk::joint_dim, 0.f);
     backend.valid_t = t;
-    const auto want = pk::detokenize_words(pieces, pk::decode_greedy(decoder, backend.enc.data(), t, 1));
+    const auto want =
+        pk::detokenize_words(pieces, pk::decode_greedy(decoder, backend.enc.data(), t, 1), dictate::Language::en);
     check(want.size() == 2 && want[0].text == "hi", "reference transcript");
     const auto same = [](const std::vector<dictate::Word> &a, const std::vector<dictate::Word> &b) {
         return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto &x, const auto &y) {
@@ -1515,12 +1390,16 @@ void test_backend() {
           "each stage is timed once per piece");
     check(backend(clip, dictate::Language::en) == "hi hi", "text joins the words");
 
-    const auto tail = pk::detokenize_with_alternatives(
-        pieces, pk::decode_with_alternatives(decoder, backend.enc.data(), t, 1, pk::ParakeetBackend::tail_frames));
-    const auto got = backend.words_with_alternatives(clip, dictate::Language::en);
-    check(same(got.words, want) && got.decidedness == tail.decidedness &&
-              got.tail_alternatives.size() == tail.tail_alternatives.size(),
-          "alternatives come from the 12-frame tail beam");
+    // The backend hands the session's language to the detokenizer: "um" is a hesitation in English, a word in German.
+    auto um_pieces = pieces;
+    um_pieces[7] = "\xE2\x96\x81um";
+    CannedBackend um_backend(decoder, um_pieces);
+    um_backend.enc = backend.enc;
+    um_backend.valid_t = t;
+    check(um_backend.words(clip, dictate::Language::en).empty() && um_backend(clip, dictate::Language::en).empty() &&
+              um_backend(clip, dictate::Language::detect).empty(),
+          "hesitations are left out of words and text");
+    check(um_backend(clip, dictate::Language::de) == "um um", "the backend passes the language on");
 
     // Non-finite frames from an encoder that failed to check them stop at the decoder's ingress.
     backend.enc[5] = std::numeric_limits<float>::quiet_NaN();
@@ -1538,8 +1417,8 @@ int main(int argc, char **argv) {
         {"subsampling_fp16", test_subsampling_fp16},
         {"decode", test_decode},
         {"decode_margin", test_decode_margin},
-        {"decode_alternatives", test_decode_alternatives},
         {"detokenize", test_detokenize},
+        {"detokenize_hesitations", test_detokenize_hesitations},
         {"subsampling_and_cpu_head", test_subsampling_and_cpu_head},
         {"safetensors_nonfinite", test_safetensors_nonfinite},
         {"mel_nonfinite", test_mel_nonfinite},
