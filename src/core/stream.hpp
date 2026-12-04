@@ -46,7 +46,7 @@ bool same_word(std::string_view a, std::string_view b);
 // Returns the text to type for `hypothesis`, the window's newest transcript. Its words after the committed ones
 // (found by their last words, so an earlier word that splits or merges does not shift them) that also start the
 // pending words of the previous transcript are typed. `hold_words` words are held back at the tail (e.g. 1 during
-// active speech and on a brief clause pause, 0 when settled at utterance end).
+// active speech, 0 in a pause).
 // When the last committed word itself is gone (the model rewrote "twenty eight dollars" into "$28" after "twenty" was
 // typed), typing resumes no later than the first word ending more than 500 ms past the committed audio and no later
 // than the pending words: such a word is typed in full rather than dropped, at the cost of repeating its typed part.
@@ -214,6 +214,7 @@ class LiveStream {
     size_t judged_end_ = 0;
     size_t rest_since_ = 0;
     double floor_rms_ = 0.0;
+    double floor_cap_ = 0.0; // the most floor_rms_ may rise to while the pause lasts
     size_t unaligned_ticks_ = 0; // transcripts in a row without the committed anchor
     Phase phase_ = Phase::listening;
     bool active_speech_ = true; // the last planned tick was not in a word pause

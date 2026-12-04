@@ -790,6 +790,17 @@ int main() {
         expect(ls.hud_pending(), "", "dropped tail: nothing is pending");
         expect(ls.needs_finish_asr(audio.data(), audio.size()) ? "yes" : "no", "yes",
                "dropped tail: the final pass still runs");
+        // A pause settles the session and nothing is said in it; the dropped words still get their final pass, and
+        // the window that holds them is kept for it.
+        audio.resize(stream_rate * 6, 0.f);
+        ls.plan_tick(audio.data(), stream_rate * 4 + 3200, settled);
+        expect(ls.phase() == LiveStream::Phase::settled ? "settled" : "other", "settled", "dropped tail: the pause settles");
+        ls.plan_tick(audio.data(), audio.size(), settled);
+        expect(ls.phase() == LiveStream::Phase::settled && ls.offset() == 0 ? "kept" : "compacted", "kept",
+               "dropped tail: the window is kept past the compaction pause");
+        expect(ls.needs_finish_asr(audio.data(), audio.size()) ? "yes" : "no", "yes",
+               "dropped tail: the final pass runs after a settled pause too");
+        expect(ls.finish("a b c d e f g"), " f g", "dropped tail: and types the words");
     }
 
     // The cases below run whole sessions tick by tick through step() and finish_with(), the path of the daemon and of

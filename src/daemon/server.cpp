@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -172,10 +171,11 @@ class Live {
         return false;
     }
 
-    // The words in `text`; text that does not start with a space only completes the word typed before it.
-    static size_t count_words(const std::string &text) {
+    // The words in `text`, typed after `before` words: but for the first text of a session, text that does not start
+    // with a space only completes the word typed before it (the punctuation held back at a word pause).
+    static size_t count_words(const std::string &text, size_t before) {
         const size_t words = split_words(text).size();
-        return words - (words > 0 && text.front() != ' ' && !std::isalnum(static_cast<unsigned char>(text.front())) ? 1 : 0);
+        return words - (words > 0 && before > 0 && text.front() != ' ' ? 1 : 0);
     }
 
     void run() {
@@ -301,7 +301,7 @@ class Live {
                 shown.reset(); // the error is on show; draw the words again once there is something new
                 continue;
             }
-            typed_words += count_words(text);
+            typed_words += count_words(text, typed_words);
             if (hud_ && !cancelled()) {
                 auto snapshot = stream.hud_snapshot();
                 if (!shown || !(*shown == snapshot)) {
@@ -363,7 +363,7 @@ class Live {
                   }).typed;
         const bool typed = type(emitted);
         if (typed)
-            typed_words += count_words(emitted);
+            typed_words += count_words(emitted, typed_words);
         if (hud_) {
             if (typed) // otherwise the Accessibility error stays on show
                 hud_->set(HudState::committing);
