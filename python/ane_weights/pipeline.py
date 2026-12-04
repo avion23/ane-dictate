@@ -95,6 +95,7 @@ from ane_weights.policy import (
     LN_UNGUARDED_TARGET_SUM_X2,
     LnGuard,
     default_cache_dir,
+    default_model_dir,
     discover_encoder_layer_indices,
     encoder_layer_prefix,
     fold_conformer_bn,
@@ -586,7 +587,7 @@ def max_folded_dw_l1(weights: Weights) -> float:
 
 
 def ane_accumulator_health(weights: Weights, bundle: EvalBundle, ln_guard: LnGuard) -> dict[str, Any]:
-    """Accumulator health of the graph `export_coreml.py` would emit for `ln_guard`, in two parts.
+    """Accumulator health of the graph `parakeet_coreml.py` would emit for `ln_guard`, in two parts.
 
     The exact M2 fixed-point audit runs on the stress clips and the audit speech: latched accumulators of the
     emitted LayerNorms, of the 1x1 convolutions after the loader's FP16 promotion, of the depthwise convolutions
@@ -833,7 +834,7 @@ class PipelineConfig:
         src = Path(self.src).resolve()
         if out == src or out == src.parent or out in src.parents:
             raise ValueError("out must not be, or contain, the source checkpoint")
-        live = (Path.home() / "Library/Application Support/ane-dictate").resolve()
+        live = default_model_dir().parent.resolve()
         if out == live or live in out.parents:
             raise ValueError(f"Refusing to write pipeline output inside {live}")
 
@@ -866,7 +867,7 @@ class PipelineOps:
 
 
 def export_guard_flags(ln_guard: LnGuard) -> list[str]:
-    """The `export_coreml.py` LayerNorm flags of a guard policy."""
+    """The `parakeet_coreml.py` LayerNorm flags of a guard policy."""
     match LnGuard(ln_guard):
         case LnGuard.ALL:
             return []
@@ -889,11 +890,11 @@ def check_plan_report(plan: dict[str, Any]) -> list[str]:
 
 
 def _repo_export_script() -> Path:
-    return Path(__file__).resolve().parents[2] / "scripts" / "export_coreml.py"
+    return Path(__file__).resolve().parents[2] / "export" / "parakeet_coreml.py"
 
 
 def export_interpreter(script: Path) -> list[str]:
-    """How to start `export_coreml.py`: it is a uv script that declares its own Python and coremltools.
+    """How to start `parakeet_coreml.py`: it is a uv script that declares its own Python and coremltools.
 
     With uv on PATH that declaration is honoured (the documented invocation); without it the script runs in the
     current interpreter, which then has to provide coremltools itself.
@@ -977,7 +978,7 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
             cmd += ["--calib-dir", str(config.corpus_dir)]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
-            raise RuntimeError(f"export_coreml.py --precision {precision} failed: {proc.stderr.strip()[-2000:]}")
+            raise RuntimeError(f"parakeet_coreml.py --precision {precision} failed: {proc.stderr.strip()[-2000:]}")
         return json.loads((out_dir / "plan_report.json").read_text(encoding="utf-8"))
 
     def evaluate_exported(model_dir: Path, precision: str, weight_health: StageFitness) -> StageFitness | None:
@@ -1166,15 +1167,32 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
         min_alpha_l0=relative_l0_floor(config.min_alpha_l0, state.alpha_l0),
     )
     gauge = _gauge_summary(residual_gauge_report(steps))
-    state, measured = gated(
-        pre, "gauges_and_residual_scale", GATE_PRE_CANONICALIZE, candidate, LnGuard.L0_ONLY,
-        state.alpha_l0 * gauge["alphas"][0], t0, {"steps": _steps_summary(steps), "residual": gauge},
-    )  # fmt: skip
-    if state.ln_guard is LnGuard.ALL and measured is not None and measured.sticky_inf_count > 0:
+    rec_guard = LnGuard(gauge["recommended_ln_guard"])
+    if rec_guard is LnGuard.ALL:
+        v_layers = gauge["variance_limited_layers"]
+        record(
+            pre,
+            "gauges_and_residual_scale",
+            Decision.SKIPPED,
+            None,
+            f"blocked by variance_limited_layers={v_layers} (recommended_ln_guard={rec_guard.value})",
+            t0,
+            {"steps": _steps_summary(steps), "residual": gauge},
+        )
         t0 = time.perf_counter()
         candidate, steps = apply_algebraic_gauges(state.weights)
         state, _ = gated(pre, "algebraic_gauges_only", GATE_PRE_CANONICALIZE, candidate, LnGuard.ALL,
                          state.alpha_l0, t0, {"steps": _steps_summary(steps)})  # fmt: skip
+    else:
+        state, measured = gated(
+            pre, "gauges_and_residual_scale", GATE_PRE_CANONICALIZE, candidate, rec_guard,
+            state.alpha_l0 * gauge["alphas"][0], t0, {"steps": _steps_summary(steps), "residual": gauge},
+        )  # fmt: skip
+        if state.ln_guard is LnGuard.ALL and measured is not None and measured.sticky_inf_count > 0:
+            t0 = time.perf_counter()
+            candidate, steps = apply_algebraic_gauges(state.weights)
+            state, _ = gated(pre, "algebraic_gauges_only", GATE_PRE_CANONICALIZE, candidate, LnGuard.ALL,
+                             state.alpha_l0, t0, {"steps": _steps_summary(steps)})  # fmt: skip
     del candidate
 
     # Stages 2 and 3: distill from the accepted checkpoint, measure it as trained, re-normalize, then decide.
@@ -1320,15 +1338,31 @@ def _distill_stages(
         min_alpha_l0=relative_l0_floor(config.min_alpha_l0, raw_alpha_l0),
     )
     gauge = _gauge_summary(residual_gauge_report(steps))
+    rec_guard = LnGuard(gauge["recommended_ln_guard"])
     alpha_l0 = raw_alpha_l0 * gauge["alphas"][0]
     details = {"steps": _steps_summary(steps), "residual": gauge, "raw_distill_fitness": raw_fitness.fitness}
-    after, measured = gated(
-        post, "gauges_and_residual_scale", GATE_POST_DISTILL, candidate, LnGuard.L0_ONLY, alpha_l0, t0, details
-    )
-    if after is state and measured is not None and measured.sticky_inf_count > 0:
+    if rec_guard is LnGuard.ALL:
+        v_layers = gauge["variance_limited_layers"]
+        record(
+            post,
+            "gauges_and_residual_scale",
+            Decision.SKIPPED,
+            None,
+            f"blocked by variance_limited_layers={v_layers} (recommended_ln_guard={rec_guard.value})",
+            t0,
+            details,
+        )
         after, _ = gated(
             post, "all_layer_guard", GATE_POST_DISTILL, candidate, LnGuard.ALL, alpha_l0, time.perf_counter(), {}
         )
+    else:
+        after, measured = gated(
+            post, "gauges_and_residual_scale", GATE_POST_DISTILL, candidate, rec_guard, alpha_l0, t0, details
+        )
+        if after is state and measured is not None and measured.sticky_inf_count > 0:
+            after, _ = gated(
+                post, "all_layer_guard", GATE_POST_DISTILL, candidate, LnGuard.ALL, alpha_l0, time.perf_counter(), {}
+            )
     return after
 
 
@@ -1367,7 +1401,7 @@ CLI_DESCRIPTION = "Stage-gated Parakeet fine-tuning pipeline with a per-stage fi
 
 
 def add_pipeline_arguments(ap: argparse.ArgumentParser) -> None:
-    """Arguments of `python -m ane_weights.pipeline` and of `ane-weights pipeline`."""
+    """Arguments of `ane-weights pipeline`."""
     ap.add_argument("--src", required=True, help="Stock checkpoint directory or .safetensors file (read-only)")
     ap.add_argument("--out", required=True, help="Output directory: final/, pipeline_report.json, CoreML bundles")
     ap.add_argument("--corpus-dir", default=None, help="Distillation corpus (required unless --skip-distill)")
@@ -1449,12 +1483,6 @@ def run_pipeline_args(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=CLI_DESCRIPTION)
-    add_pipeline_arguments(ap)
-    return run_pipeline_args(ap.parse_args(argv))
-
-
 __all__ = [
     "CLI_DESCRIPTION",
     "EXPORT_PRECISIONS",
@@ -1497,7 +1525,6 @@ __all__ = [
     "format_summary_table",
     "inspect_source",
     "json_safe",
-    "main",
     "max_folded_dw_l1",
     "real_pipeline_ops",
     "relative_l0_floor",
@@ -1506,7 +1533,3 @@ __all__ = [
     "score_bundle_transcripts",
     "write_bundle_wavs",
 ]
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

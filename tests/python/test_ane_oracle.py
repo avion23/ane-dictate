@@ -274,7 +274,7 @@ def test_oracle_auxiliary_audits_and_mil_activations() -> None:
 
 def test_core_types_io_audio_and_geometry_roundtrip(tmp_path: Path) -> None:
     """Smoke-tests package version, dataclasses, safetensors IO, audio mel, and geometry metrics."""
-    assert __version__ == "0.8.1"
+    assert __version__ == "0.9.0"
     assert Arch("auto") is Arch.AUTO
     assert Command.AUDIT_ANE == "audit-ane"
 

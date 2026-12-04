@@ -93,6 +93,7 @@ target_link_libraries(dictate_whistle PUBLIC dictate_core PRIVATE dictate_int8 a
 add_library(dictate_parakeet_core STATIC
   src/asr/parakeet/safetensors.cpp
   src/asr/parakeet/frontend.cpp
+  src/asr/parakeet/hotwords.cpp
   src/asr/parakeet/tdt_decoder.cpp
   src/asr/parakeet/common.cpp)
 target_include_directories(dictate_parakeet_core PUBLIC src)
@@ -175,41 +176,48 @@ target_link_options(ane-dictate PRIVATE
   "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/src/platform/Info.plist")
 set_property(TARGET ane-dictate APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/Info.plist")
 
+# Tests carry CTest labels: "unit" (C++, no model, no device), "integration" (drive a built binary from Python),
+# "python" (the pytest suite of the offline tooling) and "model" (skipped, exit 77, without a downloaded model).
 enable_testing()
-add_executable(stream-test tests/stream_test.cpp)
+add_executable(stream-test tests/unit/stream_test.cpp)
 target_compile_options(stream-test PRIVATE ${strict_flags})
 target_link_libraries(stream-test PRIVATE dictate_core)
 add_test(NAME stream COMMAND stream-test)
 
-add_executable(audio-test tests/audio_test.cpp)
+add_executable(audio-test tests/unit/audio_test.cpp)
 target_compile_options(audio-test PRIVATE ${strict_flags})
 target_link_libraries(audio-test PRIVATE dictate_core)
 add_test(NAME audio COMMAND audio-test)
 
+add_executable(sample-window-test tests/unit/sample_window_test.cpp)
+target_compile_options(sample-window-test PRIVATE ${strict_flags})
+target_link_libraries(sample-window-test PRIVATE dictate_core)
+add_test(NAME sample_window COMMAND sample-window-test)
+
 # The event that drives a live session. The registered test needs no audio device; "recorder-test --device" records.
-add_executable(recorder-test tests/recorder_test.cpp)
+add_executable(recorder-test tests/unit/recorder_test.cpp)
 target_compile_options(recorder-test PRIVATE ${strict_flags})
 target_link_libraries(recorder-test PRIVATE dictate_platform)
 add_test(NAME recorder COMMAND recorder-test)
 
-add_executable(config-test tests/config_test.cpp)
+add_executable(config-test tests/unit/config_test.cpp)
 target_compile_options(config-test PRIVATE ${strict_flags})
 target_link_libraries(config-test PRIVATE dictate_core)
 add_test(NAME config COMMAND config-test)
 
 # ipc.cpp alone: the line protocol needs none of the daemon's model or platform dependencies.
-add_executable(ipc-test tests/ipc_test.cpp src/daemon/ipc.cpp)
+add_executable(ipc-test tests/unit/ipc_test.cpp src/daemon/ipc.cpp)
 target_include_directories(ipc-test PRIVATE src)
 target_compile_options(ipc-test PRIVATE ${strict_flags})
 add_test(NAME ipc COMMAND ipc-test)
 
-add_executable(int8-gemv-test tests/int8_gemv_test.cpp)
+add_executable(int8-gemv-test tests/unit/int8_gemv_test.cpp)
 target_compile_options(int8-gemv-test PRIVATE ${strict_flags})
 target_link_libraries(int8-gemv-test PRIVATE dictate_int8)
 add_test(NAME int8_gemv COMMAND int8-gemv-test)
 
 add_executable(parakeet-core-test
-  tests/parakeet_core_test.cpp
+  tests/unit/parakeet_core_test.cpp
   src/asr/parakeet/mil_blob.cpp
   src/asr/parakeet/mil_ir.cpp)
 target_compile_options(parakeet-core-test PRIVATE ${strict_flags})
@@ -220,8 +228,10 @@ target_compile_definitions(parakeet-core-test PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(parakeet-core-test PRIVATE
   dictate_asr $<COMPILE_ONLY:dictate_parakeet_core> $<COMPILE_ONLY:ane::ane_native>)
 add_test(NAME parakeet_core COMMAND parakeet-core-test)
+set_tests_properties(stream audio sample_window recorder config ipc int8_gemv parakeet_core PROPERTIES LABELS "unit")
 
-add_executable(eval-stream tests/eval_stream.cpp)
+# Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
+add_executable(eval-stream tools/eval_stream.cpp)
 target_compile_options(eval-stream PRIVATE ${strict_flags})
 target_link_libraries(eval-stream PRIVATE dictate_asr)
 # The --mode parser runs everywhere; the single-load equivalence of --mode both needs a downloaded model and is
@@ -229,19 +239,54 @@ target_link_libraries(eval-stream PRIVATE dictate_asr)
 find_package(Python3 3.11 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME eval_stream_cli
-    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/eval_stream_modes_test.py cli $<TARGET_FILE:eval-stream>)
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/eval_stream_modes_test.py cli
+            $<TARGET_FILE:eval-stream>)
+  set_tests_properties(eval_stream_cli PROPERTIES LABELS "integration")
   add_test(NAME eval_stream_modes
-    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/eval_stream_modes_test.py modes
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/eval_stream_modes_test.py modes
             $<TARGET_FILE:eval-stream> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sample_en.wav)
-  set_tests_properties(eval_stream_modes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  set_tests_properties(eval_stream_modes PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 600)
   # Real speech (synthesized with say) across pauses and abrupt stops through the real model; skipped without one.
   add_test(NAME e2e_stream
-    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_stream_test.py --eval-stream $<TARGET_FILE:eval-stream>)
-  set_tests_properties(e2e_stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/e2e_stream_test.py
+            --eval-stream $<TARGET_FILE:eval-stream>)
+  set_tests_properties(e2e_stream PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
+add_executable(e2e-ui-harness tests/integration/e2e_ui_harness.mm)
+set_source_files_properties(tests/integration/e2e_ui_harness.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_compile_options(e2e-ui-harness PRIVATE ${strict_flags})
+target_link_libraries(e2e-ui-harness PRIVATE dictate_daemon "-framework AppKit")
+if(Python3_Interpreter_FOUND)
+  add_test(NAME e2e_ui
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/e2e_ui_test.py
+            --harness $<TARGET_FILE:e2e-ui-harness>
+            --wav ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sample_en.wav)
+  set_tests_properties(e2e_ui PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
+
+# The pytest suite of the offline tooling (python/ane_weights, export/, bench/), in the project environment uv
+# builds from pyproject.toml. Its real-model cases skip themselves without a downloaded model.
+find_program(UV_EXECUTABLE uv)
+if(UV_EXECUTABLE)
+  add_test(NAME pytest
+    COMMAND ${UV_EXECUTABLE} run --extra dev pytest -q tests/python
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(pytest PROPERTIES LABELS "python" TIMEOUT 1800)
+else()
+  message(STATUS "uv not found: the pytest suite (ctest -L python) is not registered")
+endif()
+
+# The share tree keeps the source layout, so python/ane_weights finds export/parakeet_coreml.py and bench/latency.py
+# two directories above itself in both.
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES scripts/export.py scripts/export_coreml.py scripts/ir.py scripts/reference.py scripts/keymap.py scripts/weight_space.py
+install(FILES export/whistle/export.py export/whistle/ir.py export/whistle/reference.py
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/export/whistle)
+install(FILES export/parakeet_coreml.py
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/export)
+install(FILES bench/latency.py
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/bench)
+install(FILES scripts/keymap.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/scripts)
 install(PROGRAMS scripts/sign_local.sh
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/scripts)

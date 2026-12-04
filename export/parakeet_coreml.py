@@ -31,7 +31,7 @@ from safetensors.numpy import save_file
 # `uv run --script` builds an isolated environment without the repo package, so put python/ on sys.path.
 _REPO_PYTHON = Path(__file__).resolve().parents[1] / "python"
 if not (_REPO_PYTHON / "ane_weights" / "policy.py").is_file():
-    sys.exit(f"export_coreml.py needs the canonical ANE policy at {_REPO_PYTHON / 'ane_weights' / 'policy.py'}")
+    sys.exit(f"parakeet_coreml.py needs the canonical ANE policy at {_REPO_PYTHON / 'ane_weights' / 'policy.py'}")
 if str(_REPO_PYTHON) not in sys.path:
     sys.path.insert(0, str(_REPO_PYTHON))
 
@@ -51,6 +51,7 @@ from ane_weights.policy import (  # noqa: E402
     Q8_ROW_ENERGY_FLOOR,
     LnGuard,
     ane_linear_mul_scale,
+    default_model_dir,
     encoder_layer_prefix,
     fold_conformer_bn,
     is_ane_forced_fp16_linear,
@@ -742,7 +743,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Export Parakeet TDT 0.6B v3 CoreML ANE encoder bundles")
     ap.add_argument(
         "--model",
-        default="~/Library/Application Support/ane-dictate/parakeet",
+        default=str(default_model_dir()),
         help="Input Parakeet directory containing model.safetensors and tokenizer.vocab",
     )
     ap.add_argument(

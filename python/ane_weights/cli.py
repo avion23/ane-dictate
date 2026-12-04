@@ -1,14 +1,19 @@
-"""Command-line interface for weight-space inspection, probing, transforms, diff, and verification."""
+"""Command-line interface for weight-space inspection, probing, transforms, diff, verification, and evaluation."""
 
 from __future__ import annotations
 
 import argparse
+import functools
+import importlib.util
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
-from ane_weights import cma_es, distill_ane, pipeline, raw_weights
+from ane_weights import cma_es, distill_ane, pipeline, prior_audit, raw_weights, tts_corpus, vocab_learn
 from ane_weights.audit_ane import run_audit_ane
+from ane_weights.eval import closed_loop, multilingual, quality
 from ane_weights.fourier import DEFAULT_FOURIER_SYM_THRESHOLD
 from ane_weights.geometry import analyze_checkpoint_stats
 from ane_weights.jlens import run_jlens
@@ -19,15 +24,28 @@ from ane_weights.policy import (
     Q8_OUTLIER_REL_L2,
     LnGuard,
     default_cache_dir,
+    default_model_dir,
 )
 from ane_weights.probing import run_probe_sounds
 from ane_weights.safetensors_io import load_safetensors_numpy, resolve_safetensors_path
 from ane_weights.transforms import apply_fix_pipeline
-from ane_weights.types import FP16_MAX, Arch, BalanceMode, Command, MagMode
+from ane_weights.types import FP16_MAX, Arch, BalanceMode, Command, EvalCommand, MagMode
 from ane_weights.verify import diff_checkpoints, verify_checkpoints
 from ane_weights.whisper_inspect import run_inspect
 
-_DEFAULT_MODEL = str(Path.home() / "Library/Application Support/ane-dictate/parakeet")
+# The daemon latency benchmark is a standard-library script that also runs without this package
+# (`python3 bench/latency.py`); `ane-weights bench` loads it from the source or installed share tree.
+BENCH_LATENCY_SCRIPT = Path(__file__).resolve().parents[2] / "bench" / "latency.py"
+
+
+@functools.cache
+def _bench_latency() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("ane_dictate_bench_latency", BENCH_LATENCY_SCRIPT)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {BENCH_LATENCY_SCRIPT}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _optional_float(text: str) -> float | None:
@@ -210,7 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
         "stats",
         help="Report all-layer statistical & spectral metrics (bias, kurtosis, Gini, rank, sparsity, softmax).",
     )
-    p_st.add_argument("--model", default=_DEFAULT_MODEL, help="Model directory or .safetensors path.")
+    p_st.add_argument("--model", default=str(default_model_dir()), help="Model directory or .safetensors path.")
     p_st.add_argument("--no-svd", action="store_true", help="Skip SVD effective-rank calculation for fast scan.")
     p_st.add_argument("--json", help="Optional JSON output path.")
 
@@ -254,7 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
         "audit-ane",
         help="Simulate exact M2 ANE fixed-point running sums & sticky-Inf cliff across all 24 layers.",
     )
-    p_aud.add_argument("--model", default=_DEFAULT_MODEL, help="Parakeet model directory.")
+    p_aud.add_argument("--model", default=str(default_model_dir()), help="Parakeet model directory.")
     p_aud.add_argument(
         "--human-dir",
         default=str(default_cache_dir() / "librispeech_human"),
@@ -274,6 +292,32 @@ def build_parser() -> argparse.ArgumentParser:
     raw_weights.add_raw_weights_arguments(sub.add_parser(Command.RAW_WEIGHTS.value, help=raw_weights.CLI_DESCRIPTION))
     cma_es.add_cma_es_arguments(sub.add_parser(Command.CMA_ES.value, help=cma_es.CLI_DESCRIPTION))
     pipeline.add_pipeline_arguments(sub.add_parser(Command.PIPELINE.value, help=pipeline.CLI_DESCRIPTION))
+    prior_audit.add_prior_audit_arguments(sub.add_parser(Command.PRIOR_AUDIT.value, help=prior_audit.CLI_DESCRIPTION))
+    vocab_learn.add_vocab_arguments(
+        sub.add_parser(Command.VOCAB.value, help="Learn custom hotwords and replacements from correction logs.")
+    )
+    tts_corpus.add_tts_corpus_arguments(sub.add_parser(Command.TTS_CORPUS.value, help=tts_corpus.CLI_DESCRIPTION))
+
+    p_eval = sub.add_parser(Command.EVAL.value, help="Score eval-stream transcripts on a synthesized suite.")
+    eval_sub = p_eval.add_subparsers(dest="eval_command", required=True)
+    quality.add_quality_arguments(eval_sub.add_parser(EvalCommand.QUALITY.value, help=quality.CLI_DESCRIPTION))
+    closed_loop.add_closed_loop_arguments(
+        eval_sub.add_parser(EvalCommand.CLOSED_LOOP.value, help=closed_loop.CLI_DESCRIPTION)
+    )
+    multilingual.add_multilingual_arguments(
+        eval_sub.add_parser(
+            EvalCommand.MULTILINGUAL.value,
+            help="Multilingual, DE/EN code-switching and custom-vocabulary jargon suite via eval-stream.",
+        )
+    )
+
+    p_bench = sub.add_parser(
+        Command.BENCH.value, help="End-to-end daemon latency benchmark with an optional regression gate."
+    )
+    if BENCH_LATENCY_SCRIPT.is_file():
+        _bench_latency().add_bench_arguments(p_bench)
+    else:
+        p_bench.description = f"Unavailable: {BENCH_LATENCY_SCRIPT} not found (run from a source checkout)."
     return parser
 
 
@@ -392,7 +436,8 @@ def _print_audit_ane(res: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint dispatching across inspect, probe-sounds, jlens, fix/edit, diff, verify, audit-ane, and
-    the distill-ane / raw-weights / cma-es / pipeline entrypoints of their modules (which write their own reports)."""
+    the distill-ane / raw-weights / cma-es / pipeline / prior-audit / vocab / tts-corpus / eval / bench entrypoints
+    of their modules (which write their own reports)."""
     args = build_parser().parse_args(argv)
     cmd = Command(args.command)
     exit_code = 0
@@ -406,6 +451,25 @@ def main(argv: list[str] | None = None) -> int:
             return cma_es.run_cma_es_args(args)
         case Command.PIPELINE:
             return pipeline.run_pipeline_args(args)
+        case Command.PRIOR_AUDIT:
+            return prior_audit.run_prior_audit_args(args)
+        case Command.VOCAB:
+            return vocab_learn.run_vocab_command(args)
+        case Command.TTS_CORPUS:
+            return tts_corpus.run_tts_corpus_args(args)
+        case Command.EVAL:
+            match EvalCommand(args.eval_command):
+                case EvalCommand.QUALITY:
+                    return quality.run_quality_args(args)
+                case EvalCommand.CLOSED_LOOP:
+                    return closed_loop.run_closed_loop_args(args)
+                case EvalCommand.MULTILINGUAL:
+                    return multilingual.run_multilingual(args)
+        case Command.BENCH:
+            if not BENCH_LATENCY_SCRIPT.is_file():
+                print(f"[bench] {BENCH_LATENCY_SCRIPT} not found: run from a source checkout", file=sys.stderr)
+                return 2
+            return _bench_latency().run_bench_args(args)
         case Command.INSPECT:
             payload = run_inspect(args.model, arch=Arch(args.arch))
             _print_inspect(payload)

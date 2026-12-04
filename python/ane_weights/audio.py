@@ -132,20 +132,35 @@ def compute_mel(
     return norm_mel, diag
 
 
-def read_wav_f32(path: str | Path) -> np.ndarray:
-    """Reads a 16 kHz mono PCM16 WAV into float32 [-1, 1]."""
+def read_wav_pcm16(path: str | Path) -> tuple[np.ndarray, int]:
+    """Reads a mono PCM16 WAV of any sample rate into float32 [-1, 1]; returns (samples, sample_rate)."""
     p = Path(path)
     with wave.open(str(p), "rb") as w:
-        if w.getnchannels() != 1 or w.getframerate() != RATE or w.getsampwidth() != 2:
-            raise ValueError(f"{p}: expected mono 16 kHz PCM16 WAV")
-        return np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+        if w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise ValueError(f"{p}: expected mono PCM16 WAV (got ch={w.getnchannels()}, width={w.getsampwidth()})")
+        rate = w.getframerate()
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+    return pcm.astype(np.float32) / 32768.0, rate
+
+
+def read_wav_f32(path: str | Path) -> np.ndarray:
+    """Reads a 16 kHz mono PCM16 WAV into float32 [-1, 1]."""
+    samples, rate = read_wav_pcm16(path)
+    if rate != RATE:
+        raise ValueError(f"{Path(path)}: expected mono 16 kHz PCM16 WAV (got {rate} Hz)")
+    return samples
 
 
 def write_wav_f32(path: str | Path, samples: np.ndarray) -> None:
-    """Writes float32 samples [-1, 1] as a mono 16 kHz PCM16 WAV."""
+    """Writes finite 1D float32 samples [-1, 1] as a mono 16 kHz PCM16 WAV."""
     p = Path(path)
+    x = np.asarray(samples, dtype=np.float32)
+    if x.ndim != 1:
+        raise ValueError(f"{p}: expected 1D mono audio, got shape {x.shape}")
+    if not np.isfinite(x).all():
+        raise ValueError(f"{p}: refusing to write non-finite samples")
     p.parent.mkdir(parents=True, exist_ok=True)
-    pcm = np.clip(np.round(np.asarray(samples, dtype=np.float32) * 32768.0), -32768, 32767).astype("<i2")
+    pcm = np.clip(np.round(x * 32768.0), -32768, 32767).astype("<i2")
     with wave.open(str(p), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
@@ -153,16 +168,57 @@ def write_wav_f32(path: str | Path, samples: np.ndarray) -> None:
         w.writeframes(pcm.tobytes())
 
 
-def synthesize_say(text: str, out_wav: str | Path, voice: str | None = None) -> np.ndarray:
-    """Uses macOS `say` to generate a 16 kHz mono PCM16 WAV and returns float32 samples."""
+SAY_BIN = "/usr/bin/say"
+
+
+def installed_say_voices() -> set[str]:
+    """Names of the installed macOS `say` voices (first word and full name); empty without `say`."""
+    if not Path(SAY_BIN).is_file():
+        return set()
+    proc = subprocess.run([SAY_BIN, "-v", "?"], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return set()
+    voices: set[str] = set()
+    for line in proc.stdout.splitlines():
+        # Voice names may include the locale in parentheses, e.g. "Daniel (English (UK))".
+        head = line.split("#", 1)[0].strip()
+        if not head:
+            continue
+        voices.add(head.split()[0])
+        if "(" in head:
+            voices.add(head.split("(", 1)[0].strip())
+    return voices
+
+
+def synthesize_say(
+    text: str, out_wav: str | Path, voice: str | None = None, rate_wpm: int | None = None
+) -> np.ndarray:
+    """Uses macOS `say` to generate a 16 kHz mono PCM16 WAV at `out_wav` and returns its float32 samples.
+
+    `voice` and `rate_wpm` (words per minute) default to the system voice and its own rate.
+    """
     out_path = Path(out_wav)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["say", "-o", str(out_path), "--data-format=LEI16@16000"]
+    cmd = [SAY_BIN, "-o", str(out_path), f"--data-format=LEI16@{RATE}"]
     if voice:
         cmd.extend(["-v", voice])
+    if rate_wpm is not None:
+        cmd.extend(["-r", str(rate_wpm)])
     cmd.append(text)
     subprocess.run(cmd, check=True)
     return read_wav_f32(out_path)
+
+
+def pink_noise(rng: np.random.Generator, n: int) -> np.ndarray:
+    """Unit-RMS 1/sqrt(f) pink noise of `n` samples at 16 kHz, flat below 20 Hz, as float32 (empty for n <= 0)."""
+    if n <= 0:
+        return np.empty(0, dtype=np.float32)
+    white = rng.standard_normal(n)
+    freqs = np.fft.rfftfreq(n, 1.0 / RATE)
+    scale = 1.0 / np.maximum(freqs, 20.0) ** 0.5
+    pink = np.fft.irfft(np.fft.rfft(white) * scale, n=n)
+    pink /= np.sqrt(np.mean(pink**2) + 1e-12)
+    return pink.astype(np.float32)
 
 
 def _taper_edges(y: np.ndarray, taper_s: float) -> np.ndarray:
@@ -269,12 +325,7 @@ def _hvac_pink(rng: np.random.Generator, dur_s: float, rms_dbfs: float) -> np.nd
         + 0.25 * np.sin(2.0 * math.pi * 120.0 * t)
         + 0.1 * np.sin(2.0 * math.pi * 180.0 * t)
     )
-    white = rng.standard_normal(n)
-    freqs = np.fft.rfftfreq(n, 1.0 / RATE)
-    scale = 1.0 / np.sqrt(np.maximum(freqs, 20.0))
-    pink = np.fft.irfft(np.fft.rfft(white) * scale, n=n)
-    pink /= np.sqrt(np.mean(pink**2)) + 1e-12
-    y = 0.5 * hum + 0.5 * pink
+    y = 0.5 * hum + 0.5 * pink_noise(rng, n)
     return _scale_to_rms_dbfs(y, rms_dbfs)
 
 
@@ -420,6 +471,7 @@ def build_stress_audio_clips(human_dir: str | Path | None = None) -> list[dict[s
 
 __all__ = [
     "QUIET_SPEECH_RMS_DBFS",
+    "SAY_BIN",
     "_bandpass_noise",
     "_formant_resonator",
     "_glottal_click",
@@ -432,8 +484,11 @@ __all__ = [
     "compute_mel",
     "embed_in_cold_window",
     "hann_window",
+    "installed_say_voices",
+    "pink_noise",
     "quiet_speech_copy",
     "read_wav_f32",
+    "read_wav_pcm16",
     "slaney_center_freqs",
     "slaney_filterbank",
     "synthesize_say",

@@ -1,4 +1,5 @@
 #include "platform/hud.hpp"
+#include "core/audio_constants.hpp"
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -52,10 +53,10 @@ constexpr CGFloat primary_y = 10.0;
 constexpr CGFloat primary_height = 18.0;
 constexpr size_t bar_count = 5;
 constexpr CGFloat bar_min = 4.0, bar_span = 18.0;                 // bar heights 4 .. 22 pt -> 8 pt above and below
-constexpr float speech_gate_rms = 0.0010f;                       // the gate of is_silent() (-60.0 dBFS)
+constexpr float speech_gate_rms = float(audio::speech_gate_rms); // the gate of is_silent() (-60.0 dBFS)
 constexpr float clip_rms = 0.70f;
 constexpr float decided_high = 0.85f, decided_low = 0.55f;       // shared by the bars and the pending words
-constexpr uint64_t level_interval_ns = 30ULL * 1000ULL * 1000ULL; // at most 33 Hz of the AudioQueue's 50 Hz
+constexpr uint64_t level_interval_ns = uint64_t(audio::level_emit_interval_ms) * 1000ULL * 1000ULL; // at most 33 Hz of the AudioQueue's 50 Hz
 
 uint64_t steady_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(

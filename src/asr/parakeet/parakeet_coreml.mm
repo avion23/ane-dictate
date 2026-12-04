@@ -79,7 +79,7 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
                                      ? (cand / "encoder_t32.mlmodelc")
                                      : (cand / "encoder_t112.mlmodelc");
         throw std::runtime_error("parakeet-coreml: missing " + missing.string() +
-                                 "; export CoreML models with: uv run scripts/export_coreml.py --precision " + tag +
+                                 "; export CoreML models with: uv run --script export/parakeet_coreml.py --precision " + tag +
                                  " --model \"" + model_dir + "\"");
     }
 
@@ -94,7 +94,7 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
     }
     if (weights_path.empty()) {
         throw std::runtime_error("parakeet-coreml: missing " + (bundle_dir / "cpu_head.safetensors").string() +
-                                 " (or model.safetensors); run: uv run scripts/export_coreml.py --precision " + tag +
+                                 " (or model.safetensors); run: uv run --script export/parakeet_coreml.py --precision " + tag +
                                  " --model \"" + model_dir + "\"");
     }
 
@@ -472,7 +472,10 @@ CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Preci
                                load_error = error;
                                dispatch_semaphore_signal(sem);
                            }];
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
+                throw std::runtime_error("parakeet-coreml: MLComputePlan timed out after 60 s for " +
+                                         mlmodelc.string());
+            }
 
             if (!loaded_plan) {
                 throw std::runtime_error("parakeet-coreml: MLComputePlan failed for " + mlmodelc.string() +

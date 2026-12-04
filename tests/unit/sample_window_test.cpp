@@ -1,0 +1,138 @@
+// dictate::SampleWindow as an unlimited recording under a reader-stall cap (audio::window_cap_samples, the 60 s the
+// iOS host passes): compaction behind the stream offset, saturation at the cap, and sanitized ingress.
+#include "core/sample_window.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <vector>
+
+namespace {
+int failures = 0;
+
+void check(bool ok, const char *what) {
+    if (ok)
+        return;
+    std::fprintf(stderr, "FAIL: %s\n", what);
+    ++failures;
+}
+
+// The sample at absolute index i of the simulated recording, exactly representable and inside [-1, 1].
+float sample_at(size_t i) { return float(i % 2001) / 1000.f - 1.f; }
+
+std::vector<float> chunk_at(size_t start, size_t n) {
+    std::vector<float> chunk(n);
+    for (size_t i = 0; i < n; ++i)
+        chunk[i] = sample_at(start + i);
+    return chunk;
+}
+} // namespace
+
+int main() {
+    using dictate::SampleWindow;
+    using dictate::sample_rate;
+    constexpr size_t kCapacity = dictate::audio::window_cap_samples;
+    constexpr size_t kCapacitySeconds = kCapacity / sample_rate;
+
+    {
+        SampleWindow w;
+        w.reset(true, kCapacity);
+        check(w.base() == 0 && w.end() == 0 && w.snapshot(0).empty() && w.snapshot(123).empty(), "empty window");
+        size_t kept = 7;
+        w.append_sanitized(nullptr, 0, kept);
+        check(kept == 0 && w.end() == 0, "appending nothing keeps nothing");
+        w.discard_before(0);
+        w.discard_before(1000);
+        check(w.base() == 0, "compacting an empty window leaves the base alone");
+    }
+
+    // 20 minutes in 100 ms callbacks with the stream committing 3 s behind the live edge: four times the old 5 minute
+    // cap, every window bit-identical to the recording, the buffer never past its bound.
+    {
+        SampleWindow w;
+        w.reset(true, kCapacity);
+        const size_t chunk = sample_rate / 10, total = 20 * 60 * sample_rate, lag = 3 * sample_rate;
+        size_t recorded = 0, max_held = 0, compactions = 0;
+        bool all_kept = true, windows_match = true, base_monotone = true;
+        while (recorded < total) {
+            const auto in = chunk_at(recorded, chunk);
+            size_t kept = 0;
+            const float *stored = w.append_sanitized(in.data(), in.size(), kept);
+            all_kept = all_kept && kept == chunk && stored[0] == in[0] && stored[kept - 1] == in[kept - 1];
+            recorded += kept;
+
+            const size_t offset = recorded > lag ? recorded - lag : 0;
+            const size_t base_before = w.base();
+            w.discard_before(offset);
+            compactions += w.base() != base_before;
+            base_monotone = base_monotone && w.base() >= base_before && w.base() <= offset;
+            max_held = std::max(max_held, w.end() - w.base());
+
+            const auto window = w.snapshot(offset);
+            windows_match = windows_match && window.size() == recorded - offset && w.end() == recorded;
+            for (size_t i = 0; i < window.size() && windows_match; i += 997)
+                windows_match = window[i] == sample_at(offset + i);
+            windows_match = windows_match && (window.empty() || window.back() == sample_at(recorded - 1));
+        }
+        check(all_kept, "no sample is dropped while the stream keeps up");
+        check(recorded == total, "20 minutes are recorded");
+        check(windows_match, "every window equals the recording from the stream offset");
+        check(base_monotone, "the base only advances and never passes the stream offset");
+        check(compactions > 100, "the committed prefix is compacted repeatedly");
+        check(max_held <= SampleWindow::discard_step + lag + chunk, "held audio stays within prefix + live window");
+        check(max_held < kCapacity, "held audio stays below capacity");
+    }
+
+    // A committed prefix strictly below discard_step stays; reaching discard_step releases it.
+    {
+        SampleWindow w;
+        w.reset(true, kCapacity);
+        const auto in = chunk_at(0, 10 * sample_rate);
+        size_t kept = 0;
+        w.append_sanitized(in.data(), in.size(), kept);
+        w.discard_before(SampleWindow::discard_step - 1);
+        check(w.base() == 0, "prefix below discard_step is kept");
+        w.discard_before(SampleWindow::discard_step);
+        check(w.base() == SampleWindow::discard_step, "prefix reaching discard_step is dropped");
+        check(w.snapshot(0).size() == w.end() - w.base(), "an offset before the base clamps to the base");
+        check(w.snapshot(w.end() + 5).empty(), "an offset past the end yields an empty window");
+        w.discard_before(w.end() + 10 * sample_rate);
+        check(w.base() == w.end() && w.snapshot(w.end()).empty(), "an offset past the end drops no more than is held");
+    }
+
+    // Saturation: with no commits the buffer fills to capacity, drops the newest samples, and recovers after a commit.
+    {
+        SampleWindow w;
+        w.reset(true, kCapacity);
+        const auto in = chunk_at(0, sample_rate);
+        size_t kept = 0, recorded = 0;
+        for (size_t s = 0; s < kCapacitySeconds + 30; ++s) { // one second at a time, 30 s past the cap
+            w.append_sanitized(in.data(), in.size(), kept);
+            recorded += kept;
+        }
+        check(recorded == kCapacity && w.end() == kCapacity, "saturates at capacity");
+        w.append_sanitized(in.data(), in.size(), kept);
+        check(kept == 0, "a full window keeps nothing");
+        w.discard_before(w.end() - sample_rate);
+        w.append_sanitized(in.data(), in.size(), kept);
+        check(kept == in.size() && w.end() == kCapacity + sample_rate, "recording resumes after a commit");
+    }
+
+    // Non-finite capture samples are sanitized on the way in.
+    {
+        SampleWindow w;
+        w.reset(true, kCapacity);
+        const float bad[4] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity(), 0.25f};
+        size_t kept = 0;
+        const float *stored = w.append_sanitized(bad, 4, kept);
+        check(kept == 4 && stored[0] == 0.f && stored[1] == 1.f && stored[2] == -1.f && stored[3] == 0.25f,
+              "NaN becomes 0 and Inf clamps to +-1");
+    }
+
+    if (failures == 0)
+        std::puts("sample_window_test: all checks passed");
+    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

@@ -25,7 +25,7 @@ from ane_weights.policy import (
     discover_encoder_layer_indices,
     encoder_layer_prefix,
 )
-from ane_weights.types import NORM_EPS, OUTPUTS, VOCAB, BalanceMode, TransformStepReport
+from ane_weights.types import HEAD_DIM, NORM_EPS, OUTPUTS, VOCAB, BalanceMode, TransformStepReport
 
 
 def copy_weights(weights: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -1216,6 +1216,662 @@ def balance_pre_ln_columns(
     )
 
 
+def _has_rope_keys(weights: dict[str, Any]) -> bool:
+    """Returns True when checkpoint keys indicate rotary positional embeddings (RoPE)."""
+    return any("rotary" in k.lower() or "rope" in k.lower() for k in weights)
+
+
+def zero_attention_key_bias(
+    weights: dict[str, np.ndarray],
+) -> tuple[dict[str, np.ndarray], TransformStepReport]:
+    """Zeros key and relative-position key biases via softmax translation invariance.
+
+    In dot-product attention, adding a constant key bias b_K shifts every score row ell_{t, :} by
+    (q_t^T b_K) / sqrt(d), which is independent of key position s; likewise b_pos shifts rel-pos logits
+    identically across all relative offsets. Since softmax_s(ell_{ts} + c_t) == softmax_s(ell_{ts}),
+    setting linear_k.bias / k_proj.bias (when no RoPE keys are present, as RoPE rotates b_K per position)
+    and linear_pos.bias to 0.0 is an exact algebraic invariant.
+    """
+    out = copy_weights(weights)
+    has_rope = _has_rope_keys(out)
+    candidates: list[str] = []
+    max_abs_zeroed = 0.0
+
+    for key in sorted(out):
+        is_k_bias = key == "k_proj.bias" or key.endswith((".k_proj.bias", ".self_attn.linear_k.bias"))
+        is_pos_bias = key == "self_attn.linear_pos.bias" or key.endswith(".self_attn.linear_pos.bias")
+        if not (is_pos_bias or (is_k_bias and not has_rope)):
+            continue
+        arr = out[key]
+        if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)):
+            continue
+        peak = float(np.max(np.abs(arr.astype(np.float64))))
+        if peak > 0.0:
+            max_abs_zeroed = max(max_abs_zeroed, peak)
+            out[key] = np.zeros_like(arr)
+            candidates.append(key)
+
+    changed = collect_changed_keys(weights, out, candidates)
+    return out, TransformStepReport(
+        name="zero_attention_key_bias",
+        changed_tensors=changed,
+        rel_l2_weight_delta=rel_l2_weight_delta(weights, out, changed),
+        metrics={
+            "biases_zeroed": len(changed),
+            "max_abs_zeroed": max_abs_zeroed,
+            "skipped_rope_k_bias": has_rope,
+        },
+    )
+
+
+def _discover_vo_bias_triples(weights: dict[str, np.ndarray]) -> list[tuple[str, str, str]]:
+    """Finds (v_bias, out_weight, out_bias) key triples for FastConformer and generic MHA blocks."""
+    triples: list[tuple[str, str, str]] = []
+    for key in sorted(weights):
+        if key == "self_attn.linear_v.bias" or key.endswith(".self_attn.linear_v.bias"):
+            stem = key[: -len("linear_v.bias")]
+            triples.append((key, stem + "linear_out.weight", stem + "linear_out.bias"))
+        elif key == "v_proj.bias" or key.endswith(".v_proj.bias"):
+            stem = key[: -len("v_proj.bias")]
+            out_prefix = "out_proj" if (stem + "out_proj.weight") in weights else "o_proj"
+            triples.append((key, stem + f"{out_prefix}.weight", stem + f"{out_prefix}.bias"))
+    return triples
+
+
+def fold_attention_value_bias(
+    weights: dict[str, np.ndarray],
+) -> tuple[dict[str, np.ndarray], TransformStepReport]:
+    """Folds value projection bias into attention output bias via the softmax convex-combination identity.
+
+    Because attention weights sum to 1 (sum_s a_{ts} = 1), sum_s a_{ts} (W_V x_s + b_V) equals
+    (sum_s a_{ts} W_V x_s) + b_V. Pushing b_V through W_O gives b_O <- b_O + W_O b_V and b_V <- 0
+    whenever both b_V and an explicit finite b_O exist. Blocks missing b_O or containing non-finite
+    entries are skipped cleanly.
+    """
+    out = copy_weights(weights)
+    candidates: list[str] = []
+    layers_folded = 0
+    max_bv_l2 = 0.0
+
+    for vb_key, ow_key, ob_key in _discover_vo_bias_triples(out):
+        if vb_key not in out or ow_key not in out or ob_key not in out:
+            continue
+        vb, ow, ob = out[vb_key], out[ow_key], out[ob_key]
+        if ow.ndim != 2 or vb.ndim != 1 or ob.ndim != 1:
+            continue
+        if vb.shape[0] != ow.shape[1] or ob.shape[0] != ow.shape[0]:
+            continue
+        if not (np.all(np.isfinite(ow)) and np.all(np.isfinite(vb)) and np.all(np.isfinite(ob))):
+            continue
+        vb64 = vb.astype(np.float64)
+        if not np.any(vb64 != 0.0):
+            continue
+        bo_new64 = ob.astype(np.float64) + ow.astype(np.float64) @ vb64
+        if not np.all(np.isfinite(bo_new64)):
+            continue
+        max_bv_l2 = max(max_bv_l2, float(np.linalg.norm(vb64)))
+        out[ob_key] = bo_new64.astype(ob.dtype)
+        out[vb_key] = np.zeros_like(vb)
+        candidates.extend((ob_key, vb_key))
+        layers_folded += 1
+
+    changed = collect_changed_keys(weights, out, candidates)
+    return out, TransformStepReport(
+        name="fold_attention_value_bias",
+        changed_tensors=changed,
+        rel_l2_weight_delta=rel_l2_weight_delta(weights, out, changed),
+        metrics={
+            "layers_folded": layers_folded,
+            "max_v_bias_l2": max_bv_l2,
+        },
+    )
+
+
+def _walsh_hadamard(dim: int) -> np.ndarray:
+    """Normalized symmetric involutory Walsh-Hadamard matrix H_dim / sqrt(dim) for power-of-2 dim."""
+    if dim < 1 or (dim & (dim - 1)) != 0:
+        raise ValueError(f"Walsh-Hadamard dimension must be a positive power of 2, got {dim}")
+    h = np.array([[1.0]], dtype=np.float64)
+    while h.shape[0] < dim:
+        h = np.block([[h, h], [h, -h]])
+    return h / math.sqrt(float(dim))
+
+
+def _infer_head_dim(
+    weights: dict[str, np.ndarray],
+    d_inner: int,
+    u_key: str | None,
+    pv_key: str | None,
+    explicit_head_dim: int | None,
+) -> int | None:
+    """Resolves a power-of-2 per-head rotation block size dividing `d_inner`."""
+    if explicit_head_dim is not None:
+        return explicit_head_dim if d_inner % explicit_head_dim == 0 else None
+    for pos_key in (u_key, pv_key):
+        if pos_key and pos_key in weights and weights[pos_key].ndim == 2:
+            hd = int(weights[pos_key].shape[1])
+            if hd >= 1 and (hd & (hd - 1)) == 0 and d_inner % hd == 0:
+                return hd
+    for cand in (HEAD_DIM, 64, 32, 16, 8, 4, 2):
+        if cand <= d_inner and d_inner % cand == 0:
+            return cand
+    return None
+
+
+def _discover_mha_blocks(weights: dict[str, np.ndarray]) -> list[dict[str, str | None]]:
+    """Discovers FastConformer (`self_attn.linear_*`) and generic MHA (`*_proj`) attention blocks."""
+    blocks: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    for key in sorted(weights):
+        if key == "self_attn.linear_q.weight" or key.endswith(".self_attn.linear_q.weight"):
+            p = key[: -len("linear_q.weight")]
+            if p in seen:
+                continue
+            seen.add(p)
+            blocks.append(
+                {
+                    "q_w": p + "linear_q.weight",
+                    "q_b": p + "linear_q.bias",
+                    "k_w": p + "linear_k.weight",
+                    "k_b": p + "linear_k.bias",
+                    "v_w": p + "linear_v.weight",
+                    "v_b": p + "linear_v.bias",
+                    "o_w": p + "linear_out.weight",
+                    "pos_w": p + "linear_pos.weight",
+                    "pos_b": p + "linear_pos.bias",
+                    "u": p + "pos_bias_u",
+                    "pv": p + "pos_bias_v",
+                }
+            )
+        elif key == "q_proj.weight" or key.endswith(".q_proj.weight"):
+            p = key[: -len("q_proj.weight")]
+            if p in seen:
+                continue
+            seen.add(p)
+            out_name = "out_proj" if (p + "out_proj.weight") in weights else "o_proj"
+            blocks.append(
+                {
+                    "q_w": p + "q_proj.weight",
+                    "q_b": p + "q_proj.bias",
+                    "k_w": p + "k_proj.weight",
+                    "k_b": p + "k_proj.bias",
+                    "v_w": p + "v_proj.weight",
+                    "v_b": p + "v_proj.bias",
+                    "o_w": p + f"{out_name}.weight",
+                    "pos_w": None,
+                    "pos_b": None,
+                    "u": None,
+                    "pv": None,
+                }
+            )
+    return blocks
+
+
+def _rotate_pos_bias(arr: np.ndarray, r_mat: np.ndarray, head_idx: int, sl: slice) -> np.ndarray:
+    """Rotates head `head_idx` of a 2D (heads, head_dim) or 1D (d_model,) positional bias."""
+    if arr.ndim == 2:
+        out_arr = arr.copy()
+        out_arr[head_idx] = (r_mat @ arr[head_idx].astype(np.float64)).astype(arr.dtype)
+        return out_arr
+    out_arr = arr.copy()
+    out_arr[sl] = (r_mat @ arr[sl].astype(np.float64)).astype(arr.dtype)
+    return out_arr
+
+
+def _worst_q8_rel(mats: Sequence[np.ndarray]) -> float:
+    return max((float(np.max(_rows_q8_rel_l2_max(m))) for m in mats if m.size > 0), default=0.0)
+
+
+def rotate_mha_head_gauge(
+    weights: dict[str, np.ndarray],
+    *,
+    head_dim: int | None = None,
+) -> tuple[dict[str, np.ndarray], TransformStepReport]:
+    """Applies exact per-head Walsh-Hadamard orthogonal rotations R = H_d / sqrt(d) when INT8 improves.
+
+    Because R = R^T and R^2 = I for power-of-2 d = head_dim:
+      * Value/Output pair: W_V[h] <- R W_V[h] (and b_V[h] <- R b_V[h] if present),
+        W_O[:, h] <- W_O[:, h] R^T leaves W_O (probs @ V) exact (softmax mixes time, not head channels).
+      * Query/Key pair (non-RoPE models only; skipped if any key contains 'rotary' or 'rope'):
+        W_Q[h], b_Q[h], W_K[h], b_K[h], W_pos[h], b_pos[h], pos_bias_u[h], pos_bias_v[h] are all
+        left-multiplied by R, preserving every inner product (q + u)^T k and (q + v)^T p identically.
+
+    Each head/pair is rotated strictly only when doing so strictly reduces the worst per-row Q8
+    rel-L2 error (`_rows_q8_rel_l2_max`) across the affected matrices, so INT8 quality never degrades.
+    """
+    if head_dim is not None and (head_dim < 1 or (head_dim & (head_dim - 1)) != 0):
+        raise ValueError(f"head_dim must be a positive power of 2, got {head_dim}")
+
+    out = copy_weights(weights)
+    has_rope = _has_rope_keys(out)
+    hadamard_cache: dict[int, np.ndarray] = {}
+
+    def get_r(hd: int) -> np.ndarray:
+        if hd not in hadamard_cache:
+            hadamard_cache[hd] = _walsh_hadamard(hd)
+        return hadamard_cache[hd]
+
+    candidates: list[str] = []
+    vo_heads_rotated = 0
+    qk_heads_rotated = 0
+    worst_before_all = 0.0
+    worst_after_all = 0.0
+
+    for blk in _discover_mha_blocks(out):
+        # 1. Value / Output pair (always exact, even with RoPE)
+        vw_k, vb_k, ow_k = blk["v_w"], blk["v_b"], blk["o_w"]
+        if vw_k in out and ow_k in out:
+            wv = out[vw_k]
+            wo = out[ow_k]
+            bv = out[vb_k] if (vb_k is not None and vb_k in out) else None
+            if (
+                wv.ndim == 2
+                and wo.ndim == 2
+                and wv.shape[0] == wo.shape[1]
+                and (bv is None or (bv.ndim == 1 and bv.shape[0] == wv.shape[0]))
+                and np.all(np.isfinite(wv))
+                and np.all(np.isfinite(wo))
+                and (bv is None or np.all(np.isfinite(bv)))
+            ):
+                hd = _infer_head_dim(out, wv.shape[0], blk["u"], blk["pv"], head_dim)
+                if hd is not None:
+                    r_mat = get_r(hd)
+                    n_heads = wv.shape[0] // hd
+                    wv_cur = wv.copy()
+                    wo_cur = wo.copy()
+                    bv_cur = bv.copy() if bv is not None else None
+                    worst_before_all = max(worst_before_all, _worst_q8_rel((wv, wo)))
+                    rotated_heads: set[int] = set()
+                    for h in range(n_heads):
+                        sl = slice(h * hd, (h + 1) * hd)
+                        before_s = _worst_q8_rel((wv_cur[sl], wo_cur))
+                        wv_h = (r_mat @ wv_cur[sl].astype(np.float64)).astype(wv_cur.dtype)
+                        wo_cand = wo_cur.copy()
+                        wo_cand[:, sl] = (wo_cur[:, sl].astype(np.float64) @ r_mat.T).astype(wo_cur.dtype)
+                        bv_h = (
+                            (r_mat @ bv_cur[sl].astype(np.float64)).astype(bv_cur.dtype)
+                            if bv_cur is not None
+                            else None
+                        )
+                        if not (
+                            np.all(np.isfinite(wv_h))
+                            and np.all(np.isfinite(wo_cand[:, sl]))
+                            and (bv_h is None or np.all(np.isfinite(bv_h)))
+                        ):
+                            continue
+                        after_s = _worst_q8_rel((wv_h, wo_cand))
+                        if after_s < before_s:
+                            wv_cur[sl] = wv_h
+                            wo_cur = wo_cand
+                            if bv_cur is not None and bv_h is not None:
+                                bv_cur[sl] = bv_h
+                            rotated_heads.add(h)
+                            vo_heads_rotated += 1
+
+                    # If multiple heads in W_O jointly caused the worst row, test rotating all remaining heads.
+                    remaining = [h for h in range(n_heads) if h not in rotated_heads]
+                    if len(remaining) > 1:
+                        cur_score = _worst_q8_rel((wv_cur, wo_cur))
+                        wv_pair = wv_cur.copy()
+                        wo_pair = wo_cur.copy()
+                        bv_pair = bv_cur.copy() if bv_cur is not None else None
+                        all_fin = True
+                        for h in remaining:
+                            sl = slice(h * hd, (h + 1) * hd)
+                            wv_pair[sl] = (r_mat @ wv_pair[sl].astype(np.float64)).astype(wv_pair.dtype)
+                            wo_pair[:, sl] = (wo_pair[:, sl].astype(np.float64) @ r_mat.T).astype(wo_pair.dtype)
+                            if bv_pair is not None:
+                                bv_pair[sl] = (r_mat @ bv_pair[sl].astype(np.float64)).astype(bv_pair.dtype)
+                            if not (
+                                np.all(np.isfinite(wv_pair[sl]))
+                                and np.all(np.isfinite(wo_pair[:, sl]))
+                                and (bv_pair is None or np.all(np.isfinite(bv_pair[sl])))
+                            ):
+                                all_fin = False
+                                break
+                        if all_fin and _worst_q8_rel((wv_pair, wo_pair)) < cur_score:
+                            wv_cur, wo_cur, bv_cur = wv_pair, wo_pair, bv_pair
+                            vo_heads_rotated += len(remaining)
+                            rotated_heads.update(remaining)
+
+                    if rotated_heads:
+                        out[vw_k] = wv_cur
+                        out[ow_k] = wo_cur
+                        candidates.extend((vw_k, ow_k))
+                        if bv_cur is not None and vb_k is not None:
+                            out[vb_k] = bv_cur
+                            candidates.append(vb_k)
+                    worst_after_all = max(worst_after_all, _worst_q8_rel((out[vw_k], out[ow_k])))
+
+        # 2. Query / Key pair (non-RoPE only)
+        if has_rope:
+            continue
+        qw_k, kw_k = blk["q_w"], blk["k_w"]
+        if qw_k not in out or kw_k not in out:
+            continue
+        wq, wk = out[qw_k], out[kw_k]
+        if wq.ndim != 2 or wk.ndim != 2 or wq.shape[0] != wk.shape[0]:
+            continue
+        d_qk = wq.shape[0]
+        hd = _infer_head_dim(out, d_qk, blk["u"], blk["pv"], head_dim)
+        if hd is None:
+            continue
+        opt_keys = {
+            slot: (blk[slot] if (blk[slot] is not None and blk[slot] in out) else None)
+            for slot in ("q_b", "k_b", "pos_w", "pos_b", "u", "pv")
+        }
+        # Validate shapes and finiteness of every tensor in the QK tuple before touching any head.
+        valid_qk = np.all(np.isfinite(wq)) and np.all(np.isfinite(wk))
+        if opt_keys["pos_w"] is not None:
+            wp_arr = out[opt_keys["pos_w"]]
+            valid_qk = valid_qk and wp_arr.ndim == 2 and wp_arr.shape[0] == d_qk and np.all(np.isfinite(wp_arr))
+        for bslot in ("q_b", "k_b", "pos_b"):
+            if opt_keys[bslot] is not None:
+                barr = out[opt_keys[bslot]]
+                valid_qk = valid_qk and barr.ndim == 1 and barr.shape[0] == d_qk and np.all(np.isfinite(barr))
+        for uslot in ("u", "pv"):
+            if opt_keys[uslot] is not None:
+                uarr = out[opt_keys[uslot]]
+                valid_qk = (
+                    valid_qk
+                    and np.all(np.isfinite(uarr))
+                    and (
+                        (uarr.ndim == 2 and uarr.shape == (d_qk // hd, hd))
+                        or (uarr.ndim == 1 and uarr.shape == (d_qk,))
+                    )
+                )
+        if not valid_qk:
+            continue
+
+        r_mat = get_r(hd)
+        n_heads_qk = d_qk // hd
+        wq_cur, wk_cur = wq.copy(), wk.copy()
+        wp_cur = out[opt_keys["pos_w"]].copy() if opt_keys["pos_w"] is not None else None
+        bq_cur = out[opt_keys["q_b"]].copy() if opt_keys["q_b"] is not None else None
+        bk_cur = out[opt_keys["k_b"]].copy() if opt_keys["k_b"] is not None else None
+        bp_cur = out[opt_keys["pos_b"]].copy() if opt_keys["pos_b"] is not None else None
+        u_cur = out[opt_keys["u"]].copy() if opt_keys["u"] is not None else None
+        pv_cur = out[opt_keys["pv"]].copy() if opt_keys["pv"] is not None else None
+
+        mats_orig = [wq, wk] + ([wp_cur] if wp_cur is not None else [])
+        worst_before_all = max(worst_before_all, _worst_q8_rel(mats_orig))
+        rotated_qk = False
+        for h in range(n_heads_qk):
+            sl = slice(h * hd, (h + 1) * hd)
+            cur_slices = [wq_cur[sl], wk_cur[sl]] + ([wp_cur[sl]] if wp_cur is not None else [])
+            before_s = _worst_q8_rel(cur_slices)
+            wq_h = (r_mat @ wq_cur[sl].astype(np.float64)).astype(wq_cur.dtype)
+            wk_h = (r_mat @ wk_cur[sl].astype(np.float64)).astype(wk_cur.dtype)
+            wp_h = (r_mat @ wp_cur[sl].astype(np.float64)).astype(wp_cur.dtype) if wp_cur is not None else None
+            bq_h = (r_mat @ bq_cur[sl].astype(np.float64)).astype(bq_cur.dtype) if bq_cur is not None else None
+            bk_h = (r_mat @ bk_cur[sl].astype(np.float64)).astype(bk_cur.dtype) if bk_cur is not None else None
+            bp_h = (r_mat @ bp_cur[sl].astype(np.float64)).astype(bp_cur.dtype) if bp_cur is not None else None
+            if not (
+                np.all(np.isfinite(wq_h))
+                and np.all(np.isfinite(wk_h))
+                and (wp_h is None or np.all(np.isfinite(wp_h)))
+                and (bq_h is None or np.all(np.isfinite(bq_h)))
+                and (bk_h is None or np.all(np.isfinite(bk_h)))
+                and (bp_h is None or np.all(np.isfinite(bp_h)))
+            ):
+                continue
+            cand_slices = [wq_h, wk_h] + ([wp_h] if wp_h is not None else [])
+            if _worst_q8_rel(cand_slices) < before_s:
+                wq_cur[sl] = wq_h
+                wk_cur[sl] = wk_h
+                if wp_cur is not None and wp_h is not None:
+                    wp_cur[sl] = wp_h
+                if bq_cur is not None and bq_h is not None:
+                    bq_cur[sl] = bq_h
+                if bk_cur is not None and bk_h is not None:
+                    bk_cur[sl] = bk_h
+                if bp_cur is not None and bp_h is not None:
+                    bp_cur[sl] = bp_h
+                if u_cur is not None:
+                    u_cur = _rotate_pos_bias(u_cur, r_mat, h, sl)
+                if pv_cur is not None:
+                    pv_cur = _rotate_pos_bias(pv_cur, r_mat, h, sl)
+                qk_heads_rotated += 1
+                rotated_qk = True
+
+        if rotated_qk:
+            out[qw_k] = wq_cur
+            out[kw_k] = wk_cur
+            candidates.extend((qw_k, kw_k))
+            for slot, arr in (
+                ("pos_w", wp_cur),
+                ("q_b", bq_cur),
+                ("k_b", bk_cur),
+                ("pos_b", bp_cur),
+                ("u", u_cur),
+                ("pv", pv_cur),
+            ):
+                if opt_keys[slot] is not None and arr is not None:
+                    out[opt_keys[slot]] = arr
+                    candidates.append(opt_keys[slot])
+        mats_after = [out[qw_k], out[kw_k]] + ([out[opt_keys["pos_w"]]] if opt_keys["pos_w"] is not None else [])
+        worst_after_all = max(worst_after_all, _worst_q8_rel(mats_after))
+
+    changed = collect_changed_keys(weights, out, candidates)
+    return out, TransformStepReport(
+        name="rotate_mha_head_gauge",
+        changed_tensors=changed,
+        rel_l2_weight_delta=rel_l2_weight_delta(weights, out, changed),
+        metrics={
+            "vo_heads_rotated": vo_heads_rotated,
+            "qk_heads_rotated": qk_heads_rotated,
+            "skipped_rope_qk": has_rope,
+            "worst_q8_rel_l2_before": worst_before_all,
+            "worst_q8_rel_l2_after": worst_after_all,
+        },
+    )
+
+
+def _discover_ffn_pairs(weights: dict[str, np.ndarray]) -> list[tuple[str, str, str]]:
+    """Discovers (w1, b1, w2) FFN hidden-unit weight pairs for FastConformer and generic Transformers."""
+    pairs: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for idx in discover_encoder_layer_indices(weights):
+        p = encoder_layer_prefix(idx)
+        for ff in ("feed_forward1", "feed_forward2"):
+            w1 = f"{p}{ff}.linear1.weight"
+            b1 = f"{p}{ff}.linear1.bias"
+            w2 = f"{p}{ff}.linear2.weight"
+            if w1 in weights and w2 in weights and w1 not in seen:
+                seen.add(w1)
+                pairs.append((w1, b1, w2))
+    for key in sorted(weights):
+        if key == "fc1.weight" or key.endswith(".fc1.weight"):
+            stem = key[: -len("fc1.weight")]
+            w1, b1, w2 = key, stem + "fc1.bias", stem + "fc2.weight"
+            if w2 in weights and w1 not in seen:
+                seen.add(w1)
+                pairs.append((w1, b1, w2))
+    return pairs
+
+
+def _mean_group_norm_std(norms: np.ndarray, group_size: int) -> float:
+    n_groups = norms.size // group_size
+    if n_groups == 0:
+        return 0.0
+    grouped = norms[: n_groups * group_size].reshape(n_groups, group_size)
+    return float(np.mean(np.std(grouped, axis=1)))
+
+
+def sort_q4_group_permutations(
+    weights: dict[str, np.ndarray],
+    group_size: int = 32,
+) -> tuple[dict[str, np.ndarray], TransformStepReport]:
+    """Permutes FFN hidden units by row L2 norm (P W_1, W_2 P^T) to reduce 32-row Q4 group variance.
+
+    Any element-wise nonlinearity sigma (SiLU, ReLU, GELU) commutes with coordinate permutations P, so
+    (W_2 P^T) sigma(P (W_1 x + b_1)) + b_2 == W_2 sigma(W_1 x + b_1) + b_2 bit-for-bit identically.
+    Sorting rows of W_1 by L2 norm groups similarly scaled channels into contiguous `group_size`-row
+    Q4 palettization blocks.
+    """
+    if group_size < 1:
+        raise ValueError(f"group_size must be >= 1, got {group_size}")
+    out = copy_weights(weights)
+    candidates: list[str] = []
+    pairs_permuted = 0
+    std_before_vals: list[float] = []
+    std_after_vals: list[float] = []
+
+    for w1_key, b1_key, w2_key in _discover_ffn_pairs(out):
+        w1, w2 = out[w1_key], out[w2_key]
+        if w1.ndim != 2 or w2.ndim != 2 or w1.shape[0] != w2.shape[1] or w1.shape[0] < 2:
+            continue
+        has_b1 = b1_key in out
+        if has_b1 and (out[b1_key].ndim != 1 or out[b1_key].shape[0] != w1.shape[0]):
+            continue
+        if not (np.all(np.isfinite(w1)) and np.all(np.isfinite(w2))):
+            continue
+        if has_b1 and not np.all(np.isfinite(out[b1_key])):
+            continue
+
+        row_norms = np.linalg.norm(w1.astype(np.float64), axis=1)
+        perm = np.argsort(row_norms, kind="mergesort")
+        std_before_vals.append(_mean_group_norm_std(row_norms, group_size))
+        std_after_vals.append(_mean_group_norm_std(row_norms[perm], group_size))
+        if np.array_equal(perm, np.arange(w1.shape[0])):
+            continue
+
+        out[w1_key] = np.ascontiguousarray(w1[perm])
+        out[w2_key] = np.ascontiguousarray(w2[:, perm])
+        candidates.extend((w1_key, w2_key))
+        if has_b1:
+            out[b1_key] = np.ascontiguousarray(out[b1_key][perm])
+            candidates.append(b1_key)
+        pairs_permuted += 1
+
+    changed = collect_changed_keys(weights, out, candidates)
+    return out, TransformStepReport(
+        name="sort_q4_group_permutations",
+        changed_tensors=changed,
+        rel_l2_weight_delta=rel_l2_weight_delta(weights, out, changed),
+        metrics={
+            "group_size": group_size,
+            "pairs_permuted": pairs_permuted,
+            "mean_group_norm_std_before": float(np.mean(std_before_vals)) if std_before_vals else 0.0,
+            "mean_group_norm_std_after": float(np.mean(std_after_vals)) if std_after_vals else 0.0,
+        },
+    )
+
+
+def _discover_post_ln_linears(weights: dict[str, np.ndarray]) -> list[tuple[str, str, str]]:
+    """Discovers (ln_prefix, weight_key, bias_key) triples for post-LN linear layers."""
+    pairs: list[tuple[str, str, str]] = []
+    seen_w: set[str] = set()
+    layer_indices = discover_encoder_layer_indices(weights)
+    for idx in layer_indices:
+        p = encoder_layer_prefix(idx)
+        for ln_name, mod in (
+            ("norm_feed_forward1", "feed_forward1.linear1"),
+            ("norm_self_att", "self_attn.linear_q"),
+            ("norm_self_att", "self_attn.linear_k"),
+            ("norm_self_att", "self_attn.linear_v"),
+            ("norm_conv", "conv.pointwise_conv1"),
+            ("norm_feed_forward2", "feed_forward2.linear1"),
+        ):
+            w_key = f"{p}{mod}.weight"
+            if w_key in weights and w_key not in seen_w:
+                seen_w.add(w_key)
+                pairs.append((f"{p}{ln_name}", w_key, f"{p}{mod}.bias"))
+    if layer_indices and "joint.enc.weight" in weights:
+        ln_p = encoder_layer_prefix(layer_indices[-1]) + "norm_out"
+        seen_w.add("joint.enc.weight")
+        pairs.append((ln_p, "joint.enc.weight", "joint.enc.bias"))
+
+    ln_att_suffixes = ("ln_1.weight", "input_layernorm.weight", "self_attn_layer_norm.weight")
+    ln_ffn_suffixes = ("ln_2.weight", "post_attention_layernorm.weight", "final_layer_norm.weight")
+    for key in sorted(weights):
+        for suf in ln_att_suffixes:
+            if key == suf or key.endswith("." + suf):
+                ln_p = key[: -len(".weight")]
+                stem = key[: -len(suf)]
+                for mod in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "q_proj", "k_proj", "v_proj"):
+                    w_key = f"{stem}{mod}.weight"
+                    if w_key in weights and w_key not in seen_w:
+                        seen_w.add(w_key)
+                        pairs.append((ln_p, w_key, f"{stem}{mod}.bias"))
+        for suf in ln_ffn_suffixes:
+            if key == suf or key.endswith("." + suf):
+                ln_p = key[: -len(".weight")]
+                stem = key[: -len(suf)]
+                for mod in ("fc1", "gate_proj", "up_proj", "mlp.fc1", "mlp.gate_proj", "mlp.up_proj", "mlp.c_fc"):
+                    w_key = f"{stem}{mod}.weight"
+                    if w_key in weights and w_key not in seen_w:
+                        seen_w.add(w_key)
+                        pairs.append((ln_p, w_key, f"{stem}{mod}.bias"))
+    return pairs
+
+
+def static_accumulator_certificate(weights: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Closed-form post-LN M2 ANE accumulator bound ||w * gamma||_2 * sqrt(D) + |w . beta| + |b|.
+
+    For any standardized LayerNorm vector z ((x - mu) / sqrt(var + eps)), ||z||_2 <= sqrt(D), so every
+    output of a post-LN linear layer is bounded analytically without running data. Ops whose worst-row
+    bound is strictly below ANE_M2_ACC_LIMIT (32,768.0) cannot overflow the final dot-product sum and are
+    certified safe; ops at or above the limit (or non-finite) require runtime M2 audit.
+    """
+    certified_safe_ops: list[str] = []
+    audit_required_ops: list[str] = []
+    details: dict[str, dict[str, Any]] = {}
+    worst_bound = 0.0
+
+    for ln_prefix, w_key, b_key in _discover_post_ln_linears(weights):
+        g_key, beta_key = ln_prefix + ".weight", ln_prefix + ".bias"
+        if g_key not in weights or beta_key not in weights or w_key not in weights:
+            continue
+        w_raw = weights[w_key]
+        if w_raw.ndim < 2 or w_raw.shape[0] == 0:
+            continue
+        w = w_raw.reshape(w_raw.shape[0], -1).astype(np.float64)
+        gamma = weights[g_key].reshape(-1).astype(np.float64)
+        beta = weights[beta_key].reshape(-1).astype(np.float64)
+        b = weights[b_key].reshape(-1).astype(np.float64) if b_key in weights else None
+        d_in = w.shape[1]
+        if gamma.shape != (d_in,) or beta.shape != (d_in,) or (b is not None and b.shape != (w.shape[0],)):
+            continue
+
+        if not (
+            np.all(np.isfinite(w))
+            and np.all(np.isfinite(gamma))
+            and np.all(np.isfinite(beta))
+            and (b is None or np.all(np.isfinite(b)))
+        ):
+            op_bound = float("inf")
+            safe = False
+        else:
+            u = w * gamma[None, :]
+            row_bounds = np.linalg.norm(u, axis=1) * math.sqrt(float(d_in)) + np.abs(w @ beta)
+            if b is not None:
+                row_bounds = row_bounds + np.abs(b)
+            op_bound = float(np.max(row_bounds, initial=0.0))
+            safe = math.isfinite(op_bound) and op_bound < ANE_M2_ACC_LIMIT
+
+        worst_bound = max(worst_bound, op_bound)
+        if safe:
+            certified_safe_ops.append(w_key)
+        else:
+            audit_required_ops.append(w_key)
+        details[w_key] = {
+            "ln_prefix": ln_prefix,
+            "dim": d_in,
+            "bound": op_bound,
+            "certified_safe": safe,
+            "headroom_ratio": float(ANE_M2_ACC_LIMIT / max(op_bound, 1e-12)) if math.isfinite(op_bound) else 0.0,
+        }
+
+    return {
+        "acc_limit": ANE_M2_ACC_LIMIT,
+        "certified_safe_ops": certified_safe_ops,
+        "audit_required_ops": audit_required_ops,
+        "worst_bound": worst_bound,
+        "details": details,
+    }
+
+
 __all__ = [
     "apply_residual_scale_gauge",
     "augmented_rows",
@@ -1228,10 +1884,15 @@ __all__ = [
     "center_residual_nullspace",
     "collect_changed_keys",
     "copy_weights",
+    "fold_attention_value_bias",
     "gauge_balanceable",
     "ln_variance_alpha_floor",
     "norm_imbalance_ratio",
     "rel_l2_weight_delta",
     "residual_stream_alphas",
+    "rotate_mha_head_gauge",
+    "sort_q4_group_permutations",
+    "static_accumulator_certificate",
     "vector_norm_along",
+    "zero_attention_key_bias",
 ]

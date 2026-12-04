@@ -15,7 +15,6 @@ import math
 import shutil
 import subprocess
 import time
-import wave
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
@@ -29,10 +28,14 @@ from scipy.signal import butter, fftconvolve, sosfilt
 
 from ane_weights.audio import (
     QUIET_SPEECH_RMS_DBFS,
+    SAY_BIN,
     build_stress_audio_clips,
     compute_mel,
+    pink_noise,
     quiet_speech_copy,
     read_wav_f32,
+    synthesize_say,
+    write_wav_f32,
 )
 from ane_weights.gauges import apply_residual_scale_gauge, residual_stream_alphas
 from ane_weights.geometry import checkpoint_health_stats
@@ -97,7 +100,7 @@ from ane_weights.types import (
     MagMode,
 )
 
-# 96 disjoint unlabeled self-distillation sentences (zero overlap with eval_quality.py, bench.py,
+# 96 disjoint unlabeled self-distillation sentences (zero overlap with eval/quality.py, bench/latency.py,
 # LibriSpeech human test clips, or gptq.CALIBRATION_PROMPTS).
 DISTILL_PROMPTS: tuple[str, ...] = (
     "A gentle breeze rustled the cedar branches above the stone courtyard before dawn.",
@@ -200,7 +203,7 @@ DISTILL_PROMPTS: tuple[str, ...] = (
 
 
 def _installed_say_voices() -> list[str]:
-    proc = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True, text=True, check=False)
+    proc = subprocess.run([SAY_BIN, "-v", "?"], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         return []
     voices: list[str] = []
@@ -430,28 +433,19 @@ def ste_q4_kmeans(w: mx.array, cents: mx.array, group_size: int = 32) -> mx.arra
     return mx.stop_gradient(wq_all) + (w - mx.stop_gradient(w))
 
 
-def _pink_noise(rng: np.random.Generator, n: int) -> np.ndarray:
-    white = rng.standard_normal(n)
-    freqs = np.fft.rfftfreq(n, 1.0 / RATE)
-    scale = 1.0 / np.maximum(freqs, 20.0) ** 0.5
-    pink = np.fft.irfft(np.fft.rfft(white) * scale, n=n)
-    pink /= np.sqrt(np.mean(pink**2) + 1e-12)
-    return pink.astype(np.float32)
-
-
 def _apply_disturbance(rng: np.random.Generator, x: np.ndarray, idx: int) -> np.ndarray:
     mode = idx % 5
     if mode == 0:
-        pad = 0.002 * _pink_noise(rng, int(0.35 * RATE))
+        pad = 0.002 * pink_noise(rng, int(0.35 * RATE))
         return np.concatenate([pad, x, pad]).astype(np.float32)
     if mode == 1:
         # +12 dB SNR pink noise + 60 Hz hum + trailing pause
         sig_rms = float(np.sqrt(np.mean(x**2) + 1e-12))
         t = np.arange(len(x), dtype=np.float32) / RATE
-        noise = 0.85 * _pink_noise(rng, len(x)) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t).astype(np.float32)
+        noise = 0.85 * pink_noise(rng, len(x)) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t).astype(np.float32)
         n_rms = float(np.sqrt(np.mean(noise**2) + 1e-12))
         y = x + noise * ((sig_rms / (10.0 ** (12.0 / 20.0))) / n_rms)
-        tail = 0.004 * _pink_noise(rng, int(0.50 * RATE))
+        tail = 0.004 * pink_noise(rng, int(0.50 * RATE))
         return np.clip(np.concatenate([y, tail]), -0.98, 0.98).astype(np.float32)
     if mode == 2:
         # 450 ms reverb
@@ -473,12 +467,12 @@ def _apply_disturbance(rng: np.random.Generator, x: np.ndarray, idx: int) -> np.
         mid = len(x) // 2
         ramp = np.ones(len(x), dtype=np.float32)
         ramp[mid:] = 0.16
-        pad = 0.0015 * _pink_noise(rng, int(0.45 * RATE))
+        pad = 0.0015 * pink_noise(rng, int(0.45 * RATE))
         return np.concatenate([x * ramp, pad]).astype(np.float32)
     # Bandlimited / rate-varied clean with trailing silence
     sos = butter(2, [160.0, 6200.0], btype="bandpass", fs=RATE, output="sos")
     y = sosfilt(sos, x).astype(np.float32)
-    pad = 0.002 * _pink_noise(rng, int(0.40 * RATE))
+    pad = 0.002 * pink_noise(rng, int(0.40 * RATE))
     return np.clip(np.concatenate([pad, y * 0.7, pad]), -0.98, 0.98).astype(np.float32)
 
 
@@ -505,7 +499,7 @@ def generate_distill_corpus(
     num_clips: int | None = 96,
     seed: int = 20261205,
 ) -> list[np.ndarray]:
-    """Loads manifest/WAV corpus from `corpus_dir` if present, else synthesizes via `say` + `afconvert`."""
+    """Loads manifest/WAV corpus from `corpus_dir` if present, else synthesizes via `say`."""
     corpus_path = Path(corpus_dir)
     # Raises for a missing manifest/WAV file path, so a mistyped manifest can never fall through to synthesis.
     loaded = load_distill_corpus(corpus_path, num_clips=num_clips)
@@ -525,23 +519,11 @@ def generate_distill_corpus(
         if wav_path.is_file():
             clips.append(read_wav_f32(wav_path))
             continue
-        aiff_path = wav_path.with_suffix(".aiff")
         voice = voices[(idx + (idx // len(DISTILL_PROMPTS))) % len(voices)]
         rate = rates[(idx + (idx // len(DISTILL_PROMPTS))) % len(rates)]
-        subprocess.run(["/usr/bin/say", "-v", voice, "-r", str(rate), "-o", str(aiff_path), text], check=True)
-        subprocess.run(
-            ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff_path), str(wav_path)],
-            check=True,
-        )
-        aiff_path.unlink(missing_ok=True)
-        raw = read_wav_f32(wav_path)
+        raw = synthesize_say(text, wav_path, voice, rate_wpm=rate)
         disturbed = _apply_disturbance(rng, raw, idx)
-        clipped = np.clip(np.round(disturbed * 32768.0), -32768, 32767).astype("<i2")
-        with wave.open(str(wav_path), "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(RATE)
-            w.writeframes(clipped.tobytes())
+        write_wav_f32(wav_path, disturbed)
         clips.append(disturbed)
 
     return clips
@@ -1566,7 +1548,7 @@ def distill_parakeet_ane_q4(
     `precision` selects the student's weight quantizer: "q4" (group-32 LUT, protected layers INT8) or "q8"
     (per-row INT8 everywhere except the FP16-kept outliers). `min_alpha_l0` clamps the residual gauge of
     layer 0 from below; layer 0 then trains and must be exported with its LayerNorm peak guard
-    (`export_coreml.py --guard-l0-only`), all other layers unguarded. None gauges all 24 layers for
+    (`parakeet_coreml.py --guard-l0-only`), all other layers unguarded. None gauges all 24 layers for
     `--unguarded-ln`. `optimizer_name` selects "adamw" (default) or "muon" (2D Newton-Schulz + 1D AdamW).
     """
     if precision not in ("q4", "q8"):
@@ -1933,7 +1915,7 @@ CLI_DESCRIPTION = "End-to-end MLX ANE-STE self-distillation for Parakeet Q4"
 
 
 def add_distill_arguments(ap: argparse.ArgumentParser) -> None:
-    """Arguments of `python -m ane_weights.distill_ane` and of `ane-weights distill-ane`."""
+    """Arguments of `ane-weights distill-ane`."""
     ap.add_argument("--src", required=True, help="Source Parakeet checkpoint directory")
     ap.add_argument("--out", required=True, help="Output distilled checkpoint directory")
     ap.add_argument(
@@ -2001,12 +1983,6 @@ def run_distill_args(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=CLI_DESCRIPTION)
-    add_distill_arguments(ap)
-    return run_distill_args(ap.parse_args(argv))
-
-
 __all__ = [
     "CLI_DESCRIPTION",
     "DISTILL_PROMPTS",
@@ -2035,7 +2011,3 @@ __all__ = [
     "ste_q4_kmeans",
     "ste_q8_per_row",
 ]
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

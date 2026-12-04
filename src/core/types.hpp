@@ -1,4 +1,6 @@
 #pragma once
+#include "core/audio_constants.hpp"
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -29,7 +31,7 @@ enum class Language : uint8_t { en, de, fr, es, it, nl, pl, detect };
 
 inline constexpr std::array<std::string_view, 7> language_codes{"en", "de", "fr", "es", "it", "nl", "pl"};
 
-inline constexpr size_t sample_rate = 16000;
+inline constexpr size_t sample_rate = audio::sample_rate;
 // The longest recording between the socket commands START and STOP. Live dictation has no such bound.
 inline constexpr size_t max_record_samples = 5 * 60 * sample_rate;
 // Every backend transcribes at most this much audio in one pass (backends with tighter buckets may chunk earlier).

@@ -437,7 +437,7 @@ CLI_DESCRIPTION = "CMA-ES refinement of the Parakeet TDT decoder head"
 
 
 def add_cma_es_arguments(ap: argparse.ArgumentParser) -> None:
-    """Arguments of `python -m ane_weights.cma_es` and of `ane-weights cma-es`."""
+    """Arguments of `ane-weights cma-es`."""
     ap.add_argument("--model", required=True, help="Source checkpoint directory (read-only)")
     ap.add_argument("--out", required=True, help="Output checkpoint directory")
     ap.add_argument("--manifest", required=True, help='Labelled clip manifest {"clips": [{"wav", "text"}]}')
@@ -547,13 +547,6 @@ def run_cma_es_args(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI: refine the decoder head of a checkpoint with CMA-ES on a labelled clip manifest."""
-    ap = argparse.ArgumentParser(description=CLI_DESCRIPTION)
-    add_cma_es_arguments(ap)
-    return run_cma_es_args(ap.parse_args(argv))
-
-
 __all__ = [
     "CLI_DESCRIPTION",
     "DEFAULT_MAX_ABS_BLANK",
@@ -567,12 +560,7 @@ __all__ = [
     "HeadRefinement",
     "add_cma_es_arguments",
     "head_objective",
-    "main",
     "minimize",
     "refine_head",
     "run_cma_es_args",
 ]
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

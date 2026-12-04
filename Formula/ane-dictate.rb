@@ -44,7 +44,7 @@ class AneDictate < Formula
         ane-dictate download
 
       Or export the smaller Whistle ANE model (about 220 MB, needs uv) for --backend whistle:
-        uv run --script #{opt_pkgshare}/scripts/export.py --download \\
+        uv run --script #{opt_pkgshare}/export/whistle/export.py --download \\
           --out "$HOME/Library/Application Support/ane-dictate/model"
 
       Start the warm daemon and verify setup:

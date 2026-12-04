@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ane-weights"
-version = "0.8.1"
+version = "0.9.0"
 description = "Weight-space inspection, acoustic probing, Jacobian Lens, and M2 ANE numerics for Parakeet TDT and Whisper."
 requires-python = ">=3.11,<3.14"
 dependencies = [
@@ -32,7 +32,7 @@ packages = ["python/ane_weights"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
-pythonpath = ["python"]
+pythonpath = ["python", "export"]
 
 [tool.ruff]
 line-length = 120

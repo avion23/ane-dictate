@@ -21,6 +21,7 @@ from ane_weights.ane_oracle import (
     parakeet_ane_q8_plan,
 )
 from ane_weights.audio import build_stress_audio_clips, compute_mel
+from ane_weights.gauges import static_accumulator_certificate
 from ane_weights.parakeet_ref import (
     ParakeetMLX,
     _dw_conv1d,
@@ -353,7 +354,7 @@ def audit_ane_weights(
 ) -> dict[str, Any]:
     """The M2 ANE accumulator audit of an in-memory checkpoint on `clips` ({"id", "category", "audio"} each).
 
-    `ln_guard` is the LayerNorm guard policy of the graph being audited (`export_coreml.py --unguarded-ln` /
+    `ln_guard` is the LayerNorm guard policy of the graph being audited (`parakeet_coreml.py --unguarded-ln` /
     `--guard-l0-only`): it decides which LayerNorm arithmetic the activations are propagated with and which
     sticky-Inf count `emitted_ln_sticky_inf_instances` reports. The `raw_*` and `peak_norm_*` columns are
     recorded for every layer regardless.
@@ -563,6 +564,7 @@ def audit_ane_weights(
         "emitted_ln_sticky_inf_instances": sum(p["emitted_ln_sticky_inf_instances"] for p in per_layer_max),
         "q8_promoted_to_fp16_matrices": q8_table,
         "layer_22_bn_max_abs_scale": plans[22]["bn_max_abs_scale"],
+        "static_certificate": static_accumulator_certificate(weights),
         "per_layer_max": per_layer_max,
         "category_summaries": cat_summary,
         "clips": clip_reports,

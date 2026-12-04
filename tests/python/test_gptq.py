@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import json
-import sys
 import wave
 from pathlib import Path
 from typing import Any
@@ -40,13 +39,18 @@ from ane_weights.distill_ane import (
 from ane_weights.gptq import (
     CALIBRATION_PROMPTS,
     _gram_from_activations,
+    activation_moments,
     apply_gptq_ops_to_weights,
+    centered_covariance,
     cholesky_hessian_inv_upper,
     compute_parakeet_outlier_sets,
     expected_parakeet_linear_ops,
     forced_fp16_linear_ops,
+    gptq_bias_correction,
+    gptq_quantize_linear,
     gptq_quantize_matrix,
     load_calibration_clips,
+    run_sequential_parakeet_gptq,
     weighted_kmeans_1d_fp16,
 )
 from ane_weights.types import (
@@ -67,8 +71,8 @@ from ane_weights.types import (
 
 
 def _load_export_coreml_namespace(*names: str) -> dict[str, Any]:
-    """Executes selected pure-NumPy helpers from scripts/export_coreml.py without requiring coremltools."""
-    path = Path(__file__).resolve().parents[2] / "scripts" / "export_coreml.py"
+    """Executes selected pure-NumPy helpers from export/parakeet_coreml.py without requiring coremltools."""
+    path = Path(__file__).resolve().parents[2] / "export" / "parakeet_coreml.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     wanted = set(names)
     body = [
@@ -268,14 +272,10 @@ def test_gptq_q4_exact_lut_roundtrip_and_export_coreml_helper() -> None:
 
 def test_coreml_palettize_weights_exact_lut_reconstruction() -> None:
     ct = pytest.importorskip("coremltools")
+    import parakeet_coreml
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
     from coremltools.optimize.coreml._quantization_passes import optimize_utils
-
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
 
     rng = np.random.default_rng(2026)
     out_c, in_c = 64, 128
@@ -317,8 +317,8 @@ def test_coreml_palettize_weights_exact_lut_reconstruction() -> None:
             dec = optimize_utils.lut_to_dense(op.indices.val, op.lut.val, None)
             assert np.allclose(dec.astype(np.float32), w_q4_f16.astype(np.float32), atol=0.0, rtol=0.0)
 
-    # 2. export_coreml.compress_model exact custom-LUT fast path
-    m_comp = export_coreml.compress_model(
+    # 2. parakeet_coreml.compress_model exact custom-LUT fast path
+    m_comp = parakeet_coreml.compress_model(
         mlmodel,
         "q4",
         {"conv0": w_q4},
@@ -684,8 +684,8 @@ def test_apply_residual_scale_gauge_scales_expected_tensors() -> None:
 
 def test_prompts_disjoint_from_eval_and_bench() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    eval_text = (repo_root / "benchmarks" / "eval_quality.py").read_text(encoding="utf-8").lower()
-    bench_text = (repo_root / "benchmarks" / "bench.py").read_text(encoding="utf-8").lower()
+    eval_text = (repo_root / "python" / "ane_weights" / "eval" / "quality.py").read_text(encoding="utf-8").lower()
+    bench_text = (repo_root / "bench" / "latency.py").read_text(encoding="utf-8").lower()
 
     calib_texts = [t.lower() for _, _, t in CALIBRATION_PROMPTS]
     distill_texts = [t.lower() for t in DISTILL_PROMPTS]
@@ -846,20 +846,17 @@ def test_outlier_sets_follow_canonical_policy() -> None:
 
 def test_export_outlier_sets_and_constants_match_canonical_policy() -> None:
     pytest.importorskip("coremltools")
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
+    import parakeet_coreml
 
     for name in ("Q8_OUTLIER_REL_L2", "Q4_OUTLIER_UNI_REL", "DW_CONV_L1_PRESCALE_THRESHOLD", "DW_CONV_PRESCALE"):
-        assert getattr(export_coreml, name) == getattr(policy, name)
-    assert export_coreml.is_ane_forced_fp16_linear is policy.is_ane_forced_fp16_linear
-    assert float(export_coreml.LN_EPS_F16) == policy.LN_EPS_FP16
+        assert getattr(parakeet_coreml, name) == getattr(policy, name)
+    assert parakeet_coreml.is_ane_forced_fp16_linear is policy.is_ane_forced_fp16_linear
+    assert float(parakeet_coreml.LN_EPS_F16) == policy.LN_EPS_FP16
     weights = _weights_with_q8_outlier_op()
     q8_set, q4_set = compute_parakeet_outlier_sets(weights, "q4")
-    assert export_coreml.compute_outlier_sets(weights, "q4") == (q8_set, q4_set)
-    assert export_coreml.compute_outlier_sets(weights, "q8") == (q8_set, set())
-    assert export_coreml.compute_outlier_sets(weights, "fp16") == (set(), set())
+    assert parakeet_coreml.compute_outlier_sets(weights, "q4") == (q8_set, q4_set)
+    assert parakeet_coreml.compute_outlier_sets(weights, "q8") == (q8_set, set())
+    assert parakeet_coreml.compute_outlier_sets(weights, "fp16") == (set(), set())
 
 
 def test_distill_and_gptq_only_reference_existing_mlx_numpy_attributes() -> None:
@@ -918,13 +915,9 @@ def test_ane_student_forward_layer_norm_uses_hardware_fp16_epsilon() -> None:
 
 def test_export_q4_leaves_fp16_only_outlier_ops_unpalettized() -> None:
     ct = pytest.importorskip("coremltools")
+    import parakeet_coreml
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
-
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
 
     rng = np.random.default_rng(21)
     mats = {name: rng.normal(0.0, 0.1, size=(64, 64)).astype(np.float32) for name in ("keep_fp16", "to_q8", "to_q4")}
@@ -936,9 +929,9 @@ def test_export_q4_leaves_fp16_only_outlier_ops_unpalettized() -> None:
             x = mb.conv(x=x, weight=w16, pad_type="valid", strides=[1, 1], dilations=[1, 1], groups=1, name=name)
         return x
 
-    mlmodel = export_coreml.convert_fp16_program(prog, ct.target.iOS18)
+    mlmodel = parakeet_coreml.convert_fp16_program(prog, ct.target.iOS18)
     # `keep_fp16` is a q8 outlier that is not also a q4 outlier (e.g. l1_pw2 / l2_pw2 on the real model).
-    out = export_coreml.compress_model(mlmodel, "q4", mats, [], {"keep_fp16"}, {"to_q8"}, weight_threshold=1)
+    out = parakeet_coreml.compress_model(mlmodel, "q4", mats, [], {"keep_fp16"}, {"to_q8"}, weight_threshold=1)
     producers = {op.name: op.weight.op for op in out._mil_program.functions["main"].operations if op.name in mats}
     assert producers["to_q4"].op_type == "constexpr_lut_to_dense"
     assert producers["to_q8"].op_type == "constexpr_blockwise_shift_scale"
@@ -949,10 +942,7 @@ def test_export_q4_leaves_fp16_only_outlier_ops_unpalettized() -> None:
 
 def test_export_keeps_depthwise_prescale_out_of_conv_and_fp16_under_compression() -> None:
     ct = pytest.importorskip("coremltools")
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
+    import parakeet_coreml
 
     weights = _make_synthetic_parakeet_weights(seed=9, scale=0.02)
     rng = np.random.default_rng(10)
@@ -965,7 +955,7 @@ def test_export_keeps_depthwise_prescale_out_of_conv_and_fp16_under_compression(
     hot_l1 = float(np.abs(weights[hot_key][7]).sum()) / np.sqrt(1.0 + 1e-5)
     assert hot_l1 > policy.DW_CONV_L1_PRESCALE_THRESHOLD
 
-    mlmodel, linear_ops, dw_names = export_coreml.build_encoder_model(weights, 2, ct.target.iOS17)
+    mlmodel, linear_ops, dw_names = parakeet_coreml.build_encoder_model(weights, 2, ct.target.iOS17)
     ops = {op.name: op for op in mlmodel._mil_program.functions["main"].operations}
     # coremltools' default fuse_conv_scale folded the x8 restore back into the conv and renamed it `l3_dw_sc`.
     assert ops["l3_dw"].op_type == "conv" and ops["l3_dw_sc"].op_type == "mul"
@@ -975,7 +965,7 @@ def test_export_keeps_depthwise_prescale_out_of_conv_and_fp16_under_compression(
     assert float(ops["l3_dw_sc"].y.val.reshape(-1)[7]) == 1.0 / policy.DW_CONV_PRESCALE
 
     # Depthwise convs are excluded from compression by name, so the name must still resolve after conversion.
-    q8_model = export_coreml.compress_model(mlmodel, "q8", linear_ops, dw_names, set(), set())
+    q8_model = parakeet_coreml.compress_model(mlmodel, "q8", linear_ops, dw_names, set(), set())
     q8_ops = {op.name: op for op in q8_model._mil_program.functions["main"].operations}
     assert all(q8_ops[name].weight.op.op_type == "const" for name in dw_names)
     assert q8_ops["l3_ff1_up"].weight.op.op_type == "constexpr_affine_dequantize"
@@ -1031,3 +1021,73 @@ def test_export_student_params_preserves_mlx_pointwise_conv_shape() -> None:
         assert exported[p + "pointwise_conv2.weight"].shape == (D_MODEL, 1, D_MODEL)
         assert np.allclose(exported[p + "pointwise_conv1.weight"], weights[p + "pointwise_conv1.weight"], atol=1e-6)
         assert np.allclose(exported[p + "pointwise_conv2.weight"], weights[p + "pointwise_conv2.weight"], atol=1e-6)
+
+
+@pytest.mark.parametrize("mode", ["q4", "q8"])
+def test_gptq_centered_covariance_and_bias_correction_reduces_mse_for_nonzero_mean(mode: str) -> None:
+    rng = np.random.default_rng(404)
+    out_c, in_c = 64, 128
+    # Strong non-zero activation mean alongside correlated non-isotropic zero-mean fluctuations.
+    mu_true = np.linspace(3.0, 12.0, in_c)
+    z = rng.normal(0.0, 0.4, size=(512, in_c)) * np.geomspace(2.0, 0.2, in_c)
+    z[:, :16] += 0.7 * z[:, 16:32]
+    x = z + mu_true[None, :]
+    w = rng.normal(0.0, 0.15, size=(out_c, in_c)).astype(np.float32)
+    b = rng.normal(0.0, 0.2, size=(out_c,)).astype(np.float32)
+
+    s_mat, mu_hat, n_tok = activation_moments([x[:200], x[200:]])
+    assert n_tok == 512 and np.allclose(mu_hat, x.mean(axis=0), atol=1e-12)
+    cov = centered_covariance(s_mat, mu_hat)
+    assert np.all(np.linalg.eigvalsh(cov) >= -1e-12)
+
+    # Uncentered GPTQ without bias correction vs centered covariance + closed-form LS bias correction.
+    w_uncentered = gptq_quantize_matrix(w, 2.0 * s_mat, mode, damp_frac=0.01, blocksize=32, group_size=32)
+    w_centered, b_hat = gptq_quantize_linear(
+        w, [x[:200], x[200:]], mode, bias=b, damp_frac=0.01, blocksize=32, group_size=32
+    )
+    assert b_hat is not None
+
+    y_ref = x @ w.astype(np.float64).T + b.astype(np.float64)
+    y_unc = x @ w_uncentered.astype(np.float64).T + b.astype(np.float64)
+    y_cen = x @ w_centered.astype(np.float64).T + b_hat.astype(np.float64)
+    mse_unc = float(np.mean((y_ref - y_unc) ** 2))
+    mse_cen = float(np.mean((y_ref - y_cen) ** 2))
+    assert mse_cen < mse_unc, f"{mode}: centered+bias MSE {mse_cen} not < uncentered MSE {mse_unc}"
+    # Closed-form bias correction cancels output mean shift exactly (up to FP32 bias cast).
+    assert float(np.max(np.abs(np.mean(y_ref - y_cen, axis=0)))) < 1e-4
+
+    # Verify Macaron scale=0.5 in gptq_bias_correction keeps 0.5*(W_q x + b_hat) unbiased.
+    b_mac = gptq_bias_correction(0.5 * w, 0.5 * w_centered, b, mu_hat, weight_scale=0.5)
+    y_mac_ref = 0.5 * (x @ w.astype(np.float64).T + b.astype(np.float64))
+    y_mac_hat = x @ (0.5 * w_centered.astype(np.float64)).T + 0.5 * b_mac.astype(np.float64)
+    assert float(np.max(np.abs(np.mean(y_mac_ref - y_mac_hat, axis=0)))) < 1e-4
+
+
+def test_run_sequential_parakeet_gptq_bias_updates_and_stacked_qkv_slices() -> None:
+    weights = _make_synthetic_parakeet_weights(seed=51, scale=0.04)
+    # Give layer 0's stacked QKV biases only on Q and V (not K), plus non-zero joint.enc.bias.
+    weights["encoder.layers.0.self_attn.linear_q.bias"] = np.full((D_MODEL,), 0.1, dtype=np.float32)
+    weights["encoder.layers.0.self_attn.linear_v.bias"] = np.full((D_MODEL,), -0.2, dtype=np.float32)
+    weights["joint.enc.bias"] = np.full((JOINT_DIM,), 0.3, dtype=np.float32)
+
+    t = np.arange(8000, dtype=np.float32) / 16000.0
+    clips = [(0.15 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)]
+    q8_out, q4_out = compute_parakeet_outlier_sets(weights, "q8")
+    q_ops, bias_updates = run_sequential_parakeet_gptq(
+        weights,
+        clips,
+        "q8",
+        q8_outliers=q8_out,
+        q4_outliers=q4_out,
+        progress=False,
+        return_biases=True,
+    )
+    assert set(q_ops) == set(expected_parakeet_linear_ops())
+    assert set(bias_updates) == {
+        "encoder.layers.0.self_attn.linear_q.bias",
+        "encoder.layers.0.self_attn.linear_v.bias",
+        "joint.enc.bias",
+    }
+    applied = apply_gptq_ops_to_weights(weights, q_ops, bias_updates=bias_updates)
+    for k, v in bias_updates.items():
+        assert np.array_equal(applied[k], v) and np.all(np.isfinite(v))

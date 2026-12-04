@@ -545,7 +545,7 @@ CLI_DESCRIPTION = "Raw-weights programming of the Parakeet TDT head"
 
 
 def add_raw_weights_arguments(ap: argparse.ArgumentParser) -> None:
-    """Arguments of `python -m ane_weights.raw_weights` and of `ane-weights raw-weights`."""
+    """Arguments of `ane-weights raw-weights`."""
     ap.add_argument("--model", required=True, help="Source checkpoint directory (read-only)")
     ap.add_argument("--manifest", required=True, help='Labelled clip manifest {"clips": [{"wav", "text"}]}')
     ap.add_argument("--out", default=None, help="Output checkpoint directory (required to apply a patch)")
@@ -655,13 +655,6 @@ def run_raw_weights_args(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI: inspect a checkpoint, obtain a patch (from the model or a JSON file) and apply what verifies."""
-    ap = argparse.ArgumentParser(description=CLI_DESCRIPTION)
-    add_raw_weights_arguments(ap)
-    return run_raw_weights_args(ap.parse_args(argv))
-
-
 __all__ = [
     "CLI_DESCRIPTION",
     "DEFAULT_CONTROL_PIECES",
@@ -684,13 +677,8 @@ __all__ = [
     "fable_command",
     "inspect_control_manifolds",
     "invoke_fable",
-    "main",
     "op_touches_encoder",
     "parse_and_validate_patch",
     "resolve_piece_ids",
     "run_raw_weights_args",
 ]
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

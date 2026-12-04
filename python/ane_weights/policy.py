@@ -92,6 +92,13 @@ def default_cache_dir() -> Path:
     return Path(os.environ.get("ANE_DICTATE_CACHE_DIR", Path.home() / ".cache/ane-dictate"))
 
 
+def default_model_dir(name: str = "parakeet") -> Path:
+    """Default model asset directory under ~/Library/Application Support/ane-dictate/<name>."""
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise ValueError(f"Model directory name must be a single path segment, got {name!r}")
+    return Path.home() / "Library/Application Support/ane-dictate" / name
+
+
 def conformer_bn_scale(gamma: np.ndarray, var: np.ndarray, eps: float = NORM_EPS) -> np.ndarray:
     """Per-channel FP32 BatchNorm scale gamma / sqrt(var + eps), the arithmetic of load_ane (parakeet_ane.cpp).
 
@@ -239,6 +246,7 @@ __all__ = [
     "ane_q8_blob_matrix",
     "conformer_bn_scale",
     "default_cache_dir",
+    "default_model_dir",
     "discover_encoder_layer_indices",
     "encoder_layer_prefix",
     "fold_conformer_bn",

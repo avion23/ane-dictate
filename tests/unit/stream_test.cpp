@@ -1072,6 +1072,31 @@ int main() {
         expect(passes, 0, "stop in a word pause: without a model pass");
     }
 
+    {
+        // Unified dictate::audio::* constants, tick scheduler, and stream rebase.
+        static_assert(audio::sample_rate == sample_rate && audio::sample_rate == stream_rate);
+        static_assert(audio::live_tick_ms == LiveStream::live_tick_ms);
+        static_assert(audio::live_tick_samples == audio::sample_rate * audio::live_tick_ms / 1000);
+        static_assert(audio::capture_buffer_samples == audio::sample_rate * audio::capture_buffer_ms / 1000);
+        static_assert(audio::speech_gate_rms > 0.0 && audio::speech_gate_rms < audio::ambient_ceiling_rms);
+        static_assert(audio::window_cap_samples > window_limit);
+
+        expect(LiveStream::next_tick_sample(audio::live_tick_samples, audio::live_tick_samples),
+               2 * audio::live_tick_samples, "next_tick_sample: on-time tick advances by one tick");
+        expect(LiveStream::next_tick_sample(audio::live_tick_samples, audio::live_tick_samples + 400),
+               2 * audio::live_tick_samples, "next_tick_sample: slightly ahead keeps regular cadence");
+        expect(LiveStream::next_tick_sample(audio::live_tick_samples, audio::live_tick_samples + audio::live_tick_samples / 2),
+               2 * audio::live_tick_samples, "next_tick_sample: half-tick boundary matches regular cadence");
+        expect(LiveStream::next_tick_sample(audio::live_tick_samples, 5000),
+               5000 + audio::live_tick_samples / 2, "next_tick_sample: lagging model schedules half tick ahead");
+
+        LiveStream rebased;
+        rebased.rebase(128000);
+        expect(rebased.offset(), 128000, "rebase advances listening offset");
+        rebased.rebase(64000);
+        expect(rebased.offset(), 128000, "rebase never moves backward");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

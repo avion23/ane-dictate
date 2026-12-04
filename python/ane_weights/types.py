@@ -137,6 +137,19 @@ class Command(StrEnum):
     RAW_WEIGHTS = "raw-weights"
     CMA_ES = "cma-es"
     PIPELINE = "pipeline"
+    PRIOR_AUDIT = "prior-audit"
+    VOCAB = "vocab"
+    EVAL = "eval"
+    BENCH = "bench"
+    TTS_CORPUS = "tts-corpus"
+
+
+class EvalCommand(StrEnum):
+    """Suites of the `eval` subcommand."""
+
+    QUALITY = "quality"
+    CLOSED_LOOP = "closed-loop"
+    MULTILINGUAL = "multilingual"
 
 
 @dataclass(frozen=True)
@@ -245,6 +258,7 @@ __all__ = [
     "Arch",
     "BalanceMode",
     "Command",
+    "EvalCommand",
     "MagMode",
     "PatchManifest",
     "PatchOpKind",

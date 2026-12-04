@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from test_symmetries import _forward_synthetic_fastconformer, _make_synthetic_fastconformer
+from test_symmetries import _add_biases, _forward_synthetic_fastconformer, _make_synthetic_fastconformer
 
 from ane_weights import cli, cma_es, pipeline
 from ane_weights.audio import QUIET_SPEECH_RMS_DBFS, quiet_speech_copy, write_wav_f32
@@ -43,8 +43,8 @@ from ane_weights.pipeline import (
     decide,
     run_finetune_pipeline,
 )
-from ane_weights.policy import LN_UNGUARDED_TARGET_SUM_X2, LnGuard, default_cache_dir
-from ane_weights.safetensors_io import load_safetensors_numpy, save_safetensors_numpy, sha256_file
+from ane_weights.policy import LN_UNGUARDED_TARGET_SUM_X2, LnGuard, default_cache_dir, default_model_dir
+from ane_weights.safetensors_io import COMPANION_FILES, load_safetensors_numpy, save_safetensors_numpy, sha256_file
 from ane_weights.transforms import (
     ALGEBRAIC_GAUGE_ORDER,
     DEFAULT_SPEECH_VARIANCE,
@@ -380,8 +380,20 @@ def test_algebraic_gauges_run_in_the_documented_order_and_preserve_the_function(
     gauged, steps = apply_algebraic_gauges(orig)
     assert tuple(s.name for s in steps) == ALGEBRAIC_GAUGE_ORDER
     assert all(np.array_equal(orig[k], v) for k, v in snapshot.items())  # the input is never mutated
-    assert all(s.rel_l2_weight_delta > 0.0 for s in steps)  # the fixture is skewed in every gauge
+    # On bias-free checkpoints, key-zero and value-fold are exact no-ops; all remaining gauges move weights.
+    for s in steps:
+        if s.name in ("zero_attention_key_bias", "fold_attention_value_bias"):
+            assert s.rel_l2_weight_delta == 0.0
+        else:
+            assert s.rel_l2_weight_delta > 0.0, s.name
     assert _max_log_prob_diff(orig, gauged) < 2e-4
+
+    # With optional encoder biases present, every gauge in ALGEBRAIC_GAUGE_ORDER acts and preserves logits.
+    biased = _mini_checkpoint(seed=213)
+    _add_biases(biased)
+    biased_gauged, biased_steps = apply_algebraic_gauges(biased)
+    assert all(s.rel_l2_weight_delta > 0.0 for s in biased_steps)
+    assert _max_log_prob_diff(biased, biased_gauged) < 2e-4
 
     # After one pass the joint ReLU gauge is exactly balanced and the head exactly centered, and stays so: the
     # second pass moves both by orders of magnitude less (what it moves is the row/column interplay of the MHA
@@ -440,7 +452,11 @@ def test_canonicalize_pre_distill_preset_is_lossless_and_keeps_canonicalize_ane(
     assert [s["name"] for s in both["steps"]] == [*ALGEBRAIC_GAUGE_ORDER, "optimize_q8_row_clipping"]
 
 
-def _consistent_ln_stats(orig: dict[str, np.ndarray], sums: tuple[float, ...]):
+def _consistent_ln_stats(
+    orig: dict[str, np.ndarray],
+    sums: tuple[float, ...],
+    min_var: tuple[float, ...] = (0.0, 50.0, 50.0),
+):
     """A residual "measurement" that scales exactly as the real one does under the residual gauge.
 
     Layer l's sum(x^2) is taken proportional to the squared norm of the tensor that writes its stream base
@@ -456,7 +472,7 @@ def _consistent_ln_stats(orig: dict[str, np.ndarray], sums: tuple[float, ...]):
     scale = [s / base(gauged, i) for i, s in enumerate(sums)]
 
     def measure(w: dict[str, np.ndarray]) -> tuple[list[float], list[float]]:
-        return [scale[i] * base(w, i) for i in range(len(sums))], [0.0, 50.0, 50.0]
+        return [scale[i] * base(w, i) for i in range(len(sums))], list(min_var)
 
     return measure
 
@@ -644,7 +660,7 @@ class _Harness:
         self.calls.append(("export", precision, guard, sha256_file(model_dir / "model.safetensors")))
         cpu = self.options.get("cpu_ops", {}).get(precision, 0)
         if self.options.get("export_raises") == precision:
-            raise RuntimeError(f"export_coreml.py --precision {precision} failed: boom")
+            raise RuntimeError(f"parakeet_coreml.py --precision {precision} failed: boom")
         stats = {"total_ops": 900, "ane_ops": 900 - cpu, "cpu_ops": cpu, "gpu_ops": 0}
         return {"encoder_t32": stats, "encoder_t112": dict(stats), "fast_ane": True, "ln_guard": guard.value}
 
@@ -971,7 +987,7 @@ def test_pipeline_refuses_a_modified_source(tmp_path: Path) -> None:
     with pytest.raises(DirtySourceError, match=r"patch_manifest\.json.*model\.stock\.safetensors.*--allow-dirty-src"):
         run_finetune_pipeline(config, harness.ops())
     assert harness.calls == [] and not (tmp_path / "out").exists()  # refused before anything ran or was written
-    assert pipeline.main(["--src", str(src), "--out", str(tmp_path / "out"), "--skip-distill"]) == 2
+    assert cli.main(["pipeline", "--src", str(src), "--out", str(tmp_path / "out"), "--skip-distill"]) == 2
     # The stock file itself is clean: the manifest describes another file.
     assert pipeline.inspect_source(src / "model.stock.safetensors", weights).recommended is None
     (src / "patch_manifest.json").write_text(json.dumps({"output_sha256": "0" * 64, "steps": []}))
@@ -990,7 +1006,7 @@ def test_pipeline_refuses_a_modified_source(tmp_path: Path) -> None:
 
 
 def test_export_helpers_and_plan_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    script = Path("scripts/export_coreml.py")
+    script = Path("export/parakeet_coreml.py")
     monkeypatch.setattr(pipeline.shutil, "which", lambda name: None)
     assert pipeline.export_interpreter(script) == [sys.executable, str(script)]
     monkeypatch.setattr(pipeline.shutil, "which", lambda name: f"/opt/bin/{name}")
@@ -1084,8 +1100,8 @@ def test_pipeline_cli_shares_one_argument_definition(monkeypatch: pytest.MonkeyP
 
     seen: list[argparse.Namespace] = []
     monkeypatch.setattr(pipeline, "run_pipeline_args", lambda args: seen.append(args) or 5)
-    assert cli.main(["pipeline", *argv]) == 5 and pipeline.main(argv) == 5
-    assert [{k: v for k, v in vars(a).items() if k != "command"} for a in seen] == [expected, expected]
+    assert cli.main(["pipeline", *argv]) == 5
+    assert [{k: v for k, v in vars(a).items() if k != "command"} for a in seen] == [expected]
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["pipeline"])
     exported = pipeline.__all__
@@ -1134,3 +1150,51 @@ def test_real_stock_checkpoint_fitness_and_bundle_determinism() -> None:
     unguarded = pipeline.ane_accumulator_health(load_safetensors_numpy(STOCK_CHECKPOINT), bundle, LnGuard.L0_ONLY)
     assert unguarded["sticky_inf_count"] > 0 and unguarded["max_ln_sum_x2"] > 32768.0
     assert dataclasses.replace(fit, **unguarded).fitness < 0.1
+
+
+def test_pipeline_skips_l0_guard_when_variance_limited_layers_recommend_all(tmp_path: Path) -> None:
+    """When variance_limited_layers yields recommended_ln_guard == 'all', Stage 1/3 skip L0_ONLY evaluation."""
+    weights = _mini_checkpoint(seed=241)
+    src = tmp_path / "src"
+    save_safetensors_numpy(src / "model.safetensors", weights)
+    (src / "tokenizer.vocab").write_text("x\n")
+
+    fits = [
+        _fit(nonspeech_tokens=1),  # 0 baseline (ALL)
+        _fit(nonspeech_tokens=1),  # 1 algebraic_gauges_only (ALL) - L0_ONLY is skipped!
+        _fit(nonspeech_tokens=1, live_norm_wer_pct=2.2),  # 2 distill_as_trained
+        _fit(nonspeech_tokens=1, live_norm_wer_pct=1.8),  # 3 all_layer_guard (ALL) - L0_ONLY skipped!
+    ]
+    harness = _Harness(weights, fits, breath_changes=False, head_committed=False)
+    # Layer 1 has huge sum(x^2) and tiny min_var=1.0 -> variance_limited_layers == [1], recommended_ln_guard == 'all'.
+    target = LN_UNGUARDED_TARGET_SUM_X2
+    harness.measure = _consistent_ln_stats(
+        weights, (1e9, 1e4 * target, 3e3), min_var=(0.0, 1.0, 50.0)
+    )
+    config = PipelineConfig(
+        src=src, out=tmp_path / "out", corpus_dir=tmp_path / "corpus", expected_blank_bias=None
+    )
+    report = run_finetune_pipeline(config, harness.ops())
+    assert _rows(report)[:5] == [
+        ("stock_baseline", "measure", "BASELINE"),
+        ("algebraic_pre_canonicalize", "gauges_and_residual_scale", "SKIPPED"),
+        ("algebraic_pre_canonicalize", "algebraic_gauges_only", "KEPT"),
+        ("ane_ste_distill", "distill_as_trained", "MEASURED"),
+        ("post_distill_recanonicalize", "gauges_and_residual_scale", "SKIPPED"),
+    ]
+    assert report.results[5].step == "all_layer_guard" and report.results[5].decision is Decision.KEPT
+    assert "variance_limited_layers" in report.results[1].reason
+    assert "variance_limited_layers" in report.results[4].reason
+    assert report.final_ln_guard is LnGuard.ALL
+    # Stage 1 and Stage 3 never evaluated L0_ONLY (only distill_as_trained evaluated L0_ONLY).
+    eval_guards = [c[1] for c in harness.calls if c[0] == "evaluate"]
+    assert eval_guards == [LnGuard.ALL, LnGuard.ALL, LnGuard.L0_ONLY, LnGuard.ALL]
+
+
+def test_default_model_dir_and_companion_files_policy() -> None:
+    assert "vocab.txt" not in COMPANION_FILES
+    assert COMPANION_FILES == ("config.json", "tokenizer.vocab", "tokenizer.model")
+    assert default_model_dir() == Path.home() / "Library/Application Support/ane-dictate/parakeet"
+    assert default_model_dir("model") == Path.home() / "Library/Application Support/ane-dictate/model"
+    with pytest.raises(ValueError):
+        default_model_dir("../bad")

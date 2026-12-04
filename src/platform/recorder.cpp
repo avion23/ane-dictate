@@ -1,6 +1,7 @@
 #include "platform/recorder.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -10,7 +11,7 @@ namespace dictate {
 namespace {
 // 8 x 20 ms. The device hands audio over in bursts of its own size (64 ms on a MacBook microphone); what does not
 // fill a buffer waits for the next burst, so a smaller buffer keeps less audio from the live tick. 160 ms in all.
-constexpr size_t buffers = 8, buffer_samples = sample_rate / 50;
+constexpr size_t buffers = audio::capture_buffer_count, buffer_samples = audio::capture_buffer_samples;
 
 void check(OSStatus status, const char *what) {
     if (status != noErr)
@@ -29,22 +30,30 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     auto &r = *static_cast<Recorder *>(self);
     const auto *pcm = static_cast<const int16_t *>(buffer->mAudioData);
     const size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
+    constexpr size_t chunk_cap = 512;
+    std::array<float, chunk_cap> filtered{};
     double sum_sq = 0.0;
     float buf_peak = 0.f;
     bool wake = false;
-    {
-        const std::lock_guard lock(r.mutex_);
-        const size_t keep = r.samples_.accept(n);
-        for (size_t i = 0; i < keep; ++i) {
-            const float s = r.filter_.process(double(pcm[i]) / 32768.0);
-            r.samples_.push(s);
+    for (size_t off = 0; off < n; off += chunk_cap) {
+        const size_t chunk = std::min(n - off, chunk_cap);
+        for (size_t i = 0; i < chunk; ++i) {
+            const float s = r.filter_.process(double(pcm[off + i]) / 32768.0);
+            filtered[i] = s;
             sum_sq += double(s) * s;
             buf_peak = std::max(buf_peak, std::fabs(s));
         }
+        const std::lock_guard lock(r.mutex_);
+        const size_t keep = r.samples_.accept(chunk);
+        for (size_t i = 0; i < keep; ++i)
+            r.samples_.push(filtered[i]);
         // Only a waiter whose sample has arrived is woken: one notify per tick, not one per 20 ms buffer.
-        wake = r.samples_.end() >= r.wake_at_;
-        if (wake)
+        if (r.samples_.end() >= r.wake_at_) {
+            wake = true;
             r.wake_at_ = no_waiter;
+        }
+        if (keep < chunk)
+            break;
     }
     if (wake)
         r.audio_.notify_all();
@@ -64,7 +73,7 @@ void Recorder::start(bool unlimited) {
         const std::lock_guard lock(mutex_);
         // Reserved here so the callback does not reallocate: an exact reserve per buffer there copied everything
         // recorded so far every 20 ms.
-        samples_.reset(unlimited);
+        samples_.reset(unlimited, audio::window_cap_samples);
     }
     filter_.reset();
     peak_.store(0.f, std::memory_order_relaxed);
@@ -135,6 +144,11 @@ std::vector<float> Recorder::stop_from(size_t from) {
 std::vector<float> Recorder::snapshot(size_t from) const {
     const std::lock_guard lock(mutex_);
     return samples_.snapshot(from);
+}
+
+Recorder::AudioSlice Recorder::slice_from(size_t from) const {
+    const std::lock_guard lock(mutex_);
+    return {samples_.snapshot(from), std::max(from, samples_.base()), samples_.end()};
 }
 
 void Recorder::discard_before(size_t abs_sample) {
