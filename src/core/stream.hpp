@@ -1,6 +1,7 @@
 #pragma once
 #include "core/types.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -22,7 +23,7 @@
 // trailing_silence() while there is speech in the window to compare with, and by is_silent() against the noise floor
 // measured in that pause afterwards, so the stationary noise of a room (a fan at -50 dBFS) is a pause like silence is.
 namespace dictate {
-inline constexpr size_t stream_rate = 16000;
+inline constexpr size_t stream_rate = audio::sample_rate;
 // A window longer than this is cut, so every tick stays one encoder pass of at most 30 s.
 inline constexpr size_t window_limit = 22 * stream_rate;
 
@@ -107,7 +108,10 @@ class LiveStream {
     // A word the model gives at least fast_confidence, followed by another such word, needs only this much.
     static constexpr size_t fast_horizon = stream_rate * 20 / 100; // 200 ms
     static constexpr float fast_confidence = 0.9f;
-    static constexpr size_t live_tick_ms = 100;     // between two ticks, in the daemon and in eval-stream
+    static constexpr size_t live_tick_ms = audio::live_tick_ms; // between two ticks, in the daemon and in eval-stream
+    static constexpr size_t next_tick_sample(size_t scheduled, size_t total_samples) {
+        return std::max(scheduled + audio::live_tick_samples, total_samples + audio::live_tick_samples / 2);
+    }
     static constexpr size_t active_agreement = 3;   // transcripts that must agree on a word during active speech
     static constexpr size_t active_hold = 1;        // last words never typed during active speech
 
@@ -158,6 +162,9 @@ class LiveStream {
     std::string hud_pending() const;
     // The last `max_committed` typed words and the pending words, for the HUD.
     HudSnapshot hud_snapshot(size_t max_committed = 10) const;
+
+    // Advances an unstarted (listening) stream's origin when leading silent audio was discarded by the recorder.
+    void rebase(size_t new_offset);
 
     // Copies `window[0..window_len)` with a 15 ms left fade-in (when offset_ > 0), a 25 ms half-cosine right taper,
     // and a 240 ms zero-silence landing pad so reflect-padding never fabricates mid-syllable edge hallucinations.

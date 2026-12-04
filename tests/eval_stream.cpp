@@ -194,7 +194,7 @@ EvalResult run_batch(Transcriber &t, const std::vector<float> &samples, Language
 
 // The session the daemon runs, tick by tick: LiveStream::step() on every live_tick_ms of the clip, then finish_with().
 EvalResult run_live(Transcriber &t, const std::vector<float> &samples, Language lang) {
-    constexpr size_t tick_samples = sample_rate * LiveStream::live_tick_ms / 1000;
+    constexpr size_t tick_samples = audio::live_tick_samples;
 
     EvalResult r{};
     LiveStream stream;
@@ -207,7 +207,7 @@ EvalResult run_live(Transcriber &t, const std::vector<float> &samples, Language 
     std::vector<Word> cache;
     size_t cache_origin = 0;
 
-    for (size_t pos = tick_samples; pos <= samples.size(); pos += tick_samples) {
+    for (size_t pos = tick_samples; pos <= samples.size(); pos = LiveStream::next_tick_sample(pos, pos)) {
         ++r.tick_count;
         const size_t off = std::min(stream.offset(), pos);
         const auto step = stream.step(samples.data() + off, pos - off, transcribe);

@@ -472,7 +472,10 @@ CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Preci
                                load_error = error;
                                dispatch_semaphore_signal(sem);
                            }];
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
+                throw std::runtime_error("parakeet-coreml: MLComputePlan timed out after 60 s for " +
+                                         mlmodelc.string());
+            }
 
             if (!loaded_plan) {
                 throw std::runtime_error("parakeet-coreml: MLComputePlan failed for " + mlmodelc.string() +

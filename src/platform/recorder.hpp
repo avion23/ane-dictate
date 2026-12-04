@@ -55,6 +55,12 @@ class Recorder {
     std::vector<float> stop_from(size_t from);
     // Copies the samples recorded so far from absolute index `from` on (empty if fewer) while recording continues.
     std::vector<float> snapshot(size_t from) const;
+    struct AudioSlice {
+        std::vector<float> samples;
+        size_t start = 0; // max(from, base()): absolute index of samples[0]
+        size_t end = 0;   // total samples recorded since start()
+    };
+    AudioSlice slice_from(size_t from) const;
     // Unlimited recordings only: releases the samples before absolute index `abs_sample` (in steps of 8 s).
     void discard_before(size_t abs_sample);
     // Stops and discards the recording.

@@ -253,7 +253,7 @@ void clear_words(Agreement &state) {
     state.open_tail = false;
 }
 
-constexpr size_t gate_span = stream_rate * 15 / 100; // 150 ms: the least audio silence is judged on
+constexpr size_t gate_span = audio::min_speech_span; // 150 ms: the least audio silence is judged on
 constexpr double floor_headroom = 1.5;               // how far the noise floor of a pause may rise while it lasts
 constexpr size_t left_fade = stream_rate * 15 / 1000;  // 15 ms (240 samples)
 constexpr size_t right_fade = stream_rate * 25 / 1000; // 25 ms (400 samples)
@@ -541,6 +541,14 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
     return {Action::run_words, active_speech_ ? active_hold : 0, 0, active_speech_};
 }
 
+void LiveStream::rebase(size_t new_offset) {
+    if (new_offset <= offset_)
+        return;
+    offset_ = new_offset;
+    seen_len_ = 0;
+    last_eval_end_ = new_offset;
+}
+
 std::vector<float> LiveStream::conditioned_window(const float *window, size_t window_len) const {
     constexpr size_t pad_sil = stream_rate * 240 / 1000; // 240 ms (3840 samples)
 
@@ -722,9 +730,8 @@ bool LiveStream::needs_finish_asr(const float *tail, size_t tail_len) const {
     if (phase_ == Phase::listening) {
         // The gate never opened, so no tick ran the model. It gets the last word on anything audible; `tail` is at
         // most the 4 s the closed gate keeps.
-        constexpr float audible = 0.002f;
-        return tail_len >= stream_rate / 5 &&
-               std::any_of(tail, tail + tail_len, [](float x) { return std::fabs(x) >= audible; });
+        return tail_len >= audio::sample_rate / 5 &&
+               std::any_of(tail, tail + tail_len, [](float x) { return std::fabs(x) >= audio::finish_audible_peak; });
     }
     if (tail_len < gate_span || is_silent(tail, tail_len))
         return false;
