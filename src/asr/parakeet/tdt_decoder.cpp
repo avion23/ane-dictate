@@ -3,6 +3,7 @@
 
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <optional>
@@ -282,8 +283,8 @@ void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int t) {
     }
 }
 
-// Whether `word` is a vocalized hesitation rather than something said; `confidence` and `margin` are the word's.
-bool is_hesitation(std::string_view word, float confidence, float margin, Language language) {
+// Whether `word` is a vocalized hesitation rather than something said; `after_digit` keeps SI units like "5 mm".
+bool is_hesitation(std::string_view word, float confidence, float margin, Language language, bool after_digit) {
     constexpr std::string_view outer = ".,!?;:";
     const size_t first = word.find_first_not_of(outer);
     if (first == std::string_view::npos)
@@ -302,6 +303,8 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
     if (capitals)
         return false; // "ER", "MM": an abbreviation
     const std::string_view stem(lower.data(), word.size());
+    if (after_digit && stem == "mm")
+        return false; // "5 mm": millimeter unit following a number
     // Written so that a NaN confidence or margin counts as unsure.
     if (stem == "yeah")
         return !(confidence >= 0.78f && margin >= 0.45f);
@@ -365,7 +368,9 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
         if (cur.empty())
             return;
         const float conf = std::clamp(cur_n ? float(std::exp(cur_logp / double(cur_n))) : 1.f, 0.f, 1.f);
-        if (!is_hesitation(cur, conf, cur_margin, language))
+        const bool after_digit =
+            !words.empty() && !words.back().text.empty() && std::isdigit(static_cast<unsigned char>(words.back().text.back()));
+        if (!is_hesitation(cur, conf, cur_margin, language, after_digit))
             words.push_back({well_formed_utf8(cur), cur_start, cur_end, conf, cur_margin});
         cur.clear();
         cur_start = 0;

@@ -544,7 +544,7 @@ void test_detokenize_hesitations() {
     const std::vector<std::string> vocabulary = {
         "uh",   "Uh,",  "uhh",    "um",     "Um...", "umm",      "hm",   "Hmm.",  "hmm?",    "mm",       "Mm-hmm.",
         "er",   "Erm,", "yeah",   "Yeah.",  "year",  "years",    "yes",  "yet",   "umbrella", "uh-huh",  "ER",
-        "MM",   "I",    "think",  "so",     "hmmm",  "human",    "her",  "mmm",   "...",     "summer",   "yeah-yeah",
+        "MM",   "5",    "I",    "think",  "so",     "hmmm",  "human",    "her",  "mmm",   "...",     "summer",   "yeah-yeah",
     };
     std::vector<std::string> pieces;
     for (const auto &word : vocabulary)
@@ -594,6 +594,7 @@ void test_detokenize_hesitations() {
                                   prob)) == "hmmm human her mmm... summer yeah-yeah",
               "near misses are preserved");
         check(pk::join_words(said({"ER", "MM"}, Language::en, prob, prob)) == "ER MM", "abbreviations are preserved");
+        check(pk::join_words(said({"5", "mm"}, Language::en, prob, prob)) == "5 mm", "5 mm unit is preserved");
     }
 
     // "um" and "er" are words in German and Dutch; the other hesitations are not.
