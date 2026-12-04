@@ -587,7 +587,7 @@ def max_folded_dw_l1(weights: Weights) -> float:
 
 
 def ane_accumulator_health(weights: Weights, bundle: EvalBundle, ln_guard: LnGuard) -> dict[str, Any]:
-    """Accumulator health of the graph `export_coreml.py` would emit for `ln_guard`, in two parts.
+    """Accumulator health of the graph `parakeet_coreml.py` would emit for `ln_guard`, in two parts.
 
     The exact M2 fixed-point audit runs on the stress clips and the audit speech: latched accumulators of the
     emitted LayerNorms, of the 1x1 convolutions after the loader's FP16 promotion, of the depthwise convolutions
@@ -867,7 +867,7 @@ class PipelineOps:
 
 
 def export_guard_flags(ln_guard: LnGuard) -> list[str]:
-    """The `export_coreml.py` LayerNorm flags of a guard policy."""
+    """The `parakeet_coreml.py` LayerNorm flags of a guard policy."""
     match LnGuard(ln_guard):
         case LnGuard.ALL:
             return []
@@ -890,11 +890,11 @@ def check_plan_report(plan: dict[str, Any]) -> list[str]:
 
 
 def _repo_export_script() -> Path:
-    return Path(__file__).resolve().parents[2] / "scripts" / "export_coreml.py"
+    return Path(__file__).resolve().parents[2] / "export" / "parakeet_coreml.py"
 
 
 def export_interpreter(script: Path) -> list[str]:
-    """How to start `export_coreml.py`: it is a uv script that declares its own Python and coremltools.
+    """How to start `parakeet_coreml.py`: it is a uv script that declares its own Python and coremltools.
 
     With uv on PATH that declaration is honoured (the documented invocation); without it the script runs in the
     current interpreter, which then has to provide coremltools itself.
@@ -978,7 +978,7 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
             cmd += ["--calib-dir", str(config.corpus_dir)]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
-            raise RuntimeError(f"export_coreml.py --precision {precision} failed: {proc.stderr.strip()[-2000:]}")
+            raise RuntimeError(f"parakeet_coreml.py --precision {precision} failed: {proc.stderr.strip()[-2000:]}")
         return json.loads((out_dir / "plan_report.json").read_text(encoding="utf-8"))
 
     def evaluate_exported(model_dir: Path, precision: str, weight_health: StageFitness) -> StageFitness | None:
@@ -1401,7 +1401,7 @@ CLI_DESCRIPTION = "Stage-gated Parakeet fine-tuning pipeline with a per-stage fi
 
 
 def add_pipeline_arguments(ap: argparse.ArgumentParser) -> None:
-    """Arguments of `python -m ane_weights.pipeline` and of `ane-weights pipeline`."""
+    """Arguments of `ane-weights pipeline`."""
     ap.add_argument("--src", required=True, help="Stock checkpoint directory or .safetensors file (read-only)")
     ap.add_argument("--out", required=True, help="Output directory: final/, pipeline_report.json, CoreML bundles")
     ap.add_argument("--corpus-dir", default=None, help="Distillation corpus (required unless --skip-distill)")
@@ -1483,12 +1483,6 @@ def run_pipeline_args(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=CLI_DESCRIPTION)
-    add_pipeline_arguments(ap)
-    return run_pipeline_args(ap.parse_args(argv))
-
-
 __all__ = [
     "CLI_DESCRIPTION",
     "EXPORT_PRECISIONS",
@@ -1531,7 +1525,6 @@ __all__ = [
     "format_summary_table",
     "inspect_source",
     "json_safe",
-    "main",
     "max_folded_dw_l1",
     "real_pipeline_ops",
     "relative_l0_floor",
@@ -1540,7 +1533,3 @@ __all__ = [
     "score_bundle_transcripts",
     "write_bundle_wavs",
 ]
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -25,7 +25,7 @@ Application (CoreML / Private _ANEClient)
 ```
 
 * **`aned` isolation:** Only `aned` communicates directly with the ANE kernel driver (`H11ANE` / `H1xANE`). Under CoreML, `aned` caches compiled E5 artifacts on disk and maps constant weights in the daemon process rather than the caller's RSS.
-* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries, memory tiles, and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 112}` ([`common.hpp`](../src/asr/parakeet/common.hpp), [`export_coreml.py`](../scripts/export_coreml.py)).
+* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries, memory tiles, and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 112}` ([`common.hpp`](../src/asr/parakeet/common.hpp), [`parakeet_coreml.py`](../export/parakeet_coreml.py)).
 
 ### 1.2 Compute Tiles, Planar Engine & On-Chip SRAM Scratchpad
 
@@ -202,7 +202,7 @@ Because Conformer residual streams regularly carry channel activations from `100
 
 #### Solution: Scale-Invariant `0.25`-Peak Guarded LayerNorm
 
-Implemented in `MilFunc::layer_norm` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `peak_guarded_ln` ([`export_coreml.py`](../scripts/export_coreml.py)):
+Implemented in `MilFunc::layer_norm` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `peak_guarded_ln` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)):
 
 $$
 \text{scale} = \max\Big(0.25 \cdot \max_c \lvert x_c \rvert,\; \operatorname{fp16}(1.0)\Big), \qquad x_{\text{safe}} = \frac{x}{\text{scale}}, \qquad \varepsilon = \operatorname{fp16}(6.10352 \times 10^{-5}) = 2^{-14}
@@ -241,12 +241,12 @@ Because both probes produce identical scaled products `w * x` yet only `s = 0.01
 
 #### Solution: Selective FP16 Promotion by Layer Hazard & Outlier Relative-L2 Error
 
-Both `load_ane` / `add_linear` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `compress_model` ([`export_coreml.py`](../scripts/export_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
+Both `load_ane` / `add_linear` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `compress_model` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
 
 1. **Mandatory FP16 promotion (`force_fp16` in `parakeet_ane.cpp`):** `L0.att_out`, `L0.pw2`, `L1.pw2`, and `L2.pw2`.
 2. **Row-wise relative-L2 outlier guard (`Q8_OUTLIER_REL_L2 = 0.04`):** Any linear/pointwise matrix whose worst output-row INT8 quantization error $\max_r \frac{\lVert W_r - \hat{W}_r \rVert_2}{\lVert W_r \rVert_2 + \epsilon} > 4\%$ stays in FP16. On Parakeet TDT 0.6B v3 (`model.safetensors`), this promotes exactly **20 matrices**:
    `L0.ff1_up`, `L0.ff1_down`, `L0.pw2`, `L0.ff2_up`, `L0.ff2_down`, `L1.ff1_down`, `L6.ff2_up`, `L8.ff2_up`, `L9.ff2_up`, `L11.pw2`, `L12.ff1_down`, `L13.ff1_down`, `L13.pw1`, `L15.ff1_down`, `L20.ff2_down`, `L21.ff1_down`, `L22.ff1_down`, `L22.ff2_up`, `L22.ff2_down`, `L23.ff1_down`.
-3. **CoreML `q4` safeguards (`export_coreml.py`):** Per-grouped-channel k-means `uint4` (`group_size = 32`) excludes sensitive edge/projection blocks (`l0_*`, `l22_*`, `l23_*`, `enc` kept in `q8`/`fp16`) and promotes heavy-tailed matrices with `Q4_OUTLIER_UNI_REL > 2.0` (`max(rel_l2 / uniform_rel_l2)`) to `q8`/`fp16`.
+3. **CoreML `q4` safeguards (`parakeet_coreml.py`):** Per-grouped-channel k-means `uint4` (`group_size = 32`) excludes sensitive edge/projection blocks (`l0_*`, `l22_*`, `l23_*`, `enc` kept in `q8`/`fp16`) and promotes heavy-tailed matrices with `Q4_OUTLIER_UNI_REL > 2.0` (`max(rel_l2 / uniform_rel_l2)`) to `q8`/`fp16`.
 * **Measured post-fix result:** Across all remaining Q8 layers, the worst-case Stage 2 partial sum drops to **`11,925.9 << 32,768`** (`L23`), yielding **`0` sticky-`Inf` events** across all clips.
 
 ### 3.4 Cliff 4 — Hardware Activation LUT Drift + Folded-BatchNorm `dw_conv` Gain
@@ -307,7 +307,7 @@ Live `_ANECompiler` probes on M4 Max established exact accept/reject boundaries 
 
 ### 4.3 Graph Layout & Planner Legalization Rules
 
-To achieve **100% ANE placement** (`2,093 / 2,093` ops on ANE for `q8` and `q4`, `1,969 / 1,969` for `fp16` in `MLComputePlan` — [`export_coreml.py`](../scripts/export_coreml.py)) without CPU fallback islands:
+To achieve **100% ANE placement** (`2,093 / 2,093` ops on ANE for `q8` and `q4`, `1,969 / 1,969` for `fp16` in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
 
 * **Channel-major 4D `[1, C, 1, T]` layout:** Express linear projections as `1×1` `conv` over `[1, C, 1, T]` rather than trailing-axis `linear` / `matmul` operations, keeping the `C` axis aligned with the ANE compute core channel dimension and eliminating inter-layer transposes.
 * **Zero-transpose `[1, H, D, T]` RelPos MHA:** Both query/key/value projections (`[1, 8, 128, T]`) and constant-folded relative-position projections (`linear_pos` pre-folded into `[1, 8, 128, 2T-1]`) operate in `[1, H, D, T]` layout so multi-head attention runs end-to-end without shape permutations around every `matmul`.
@@ -376,7 +376,7 @@ uv run ane-weights audit-ane \
 Exports `T ∈ {32, 112}` CoreML encoder bundles (`fp16`, `q8`, or `q4`), runs `coremlcompiler`, and verifies `100%` ANE placement via `MLComputePlan`:
 
 ```sh
-uv run --python 3.12 --script scripts/export_coreml.py \
+uv run --python 3.12 --script export/parakeet_coreml.py \
   --model <path/to/parakeet-tdt-0.6b-v3> \
   --precision q8
 ```
@@ -394,7 +394,7 @@ The hardware arithmetic model and fixed-point safeguard rules in this repository
   * [`python/ane_weights/ane_oracle.py`](../python/ane_weights/ane_oracle.py) — M2+ fixed-point oracle & LayerNorm/Q8/`dw_conv` auditors
   * [`python/ane_weights/audit_ane.py`](../python/ane_weights/audit_ane.py) — End-to-end utterance & stress-clip ANE audit driver
   * [`tests/python/test_ane_oracle.py`](../tests/python/test_ane_oracle.py) — Bit-exact M2 oracle & Q8 cliff unit tests
-  * [`scripts/export_coreml.py`](../scripts/export_coreml.py) — Guarded CoreML (`fp16` / `q8` / `q4`) exporter & `MLComputePlan` verifier
+  * [`export/parakeet_coreml.py`](../export/parakeet_coreml.py) — Guarded CoreML (`fp16` / `q8` / `q4`) exporter & `MLComputePlan` verifier
   * [`src/asr/parakeet/parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp) — Direct `MILBlob v2` builder, MIL safeguards & `_ANEClient` encoder
   * [`src/asr/parakeet/parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm) — Public `CoreML.framework` ANE runtime
   * [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) — P-core L2 NEON `vdotq_s32` TDT LSTM & joint decoder

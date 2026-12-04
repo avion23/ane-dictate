@@ -12,7 +12,6 @@ import json
 import re
 import subprocess
 import tempfile
-import wave
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from typing import Any
 import numpy as np
 
 from ane_weights import asr_metrics
+from ane_weights.audio import SAY_BIN, synthesize_say, write_wav_f32
 from ane_weights.policy import default_cache_dir, default_model_dir
 from ane_weights.types import RATE
 from ane_weights.vocab_learn import atomic_write_vocab_json, heuristic_extract_vocab
@@ -209,7 +209,7 @@ def select_voices_by_language(
 
 def probe_say_voices(languages: Sequence[str] = TARGET_LANGUAGES) -> dict[str, str | None]:
     """Probes ``/usr/bin/say -v '?'`` and returns ``{lang: voice_or_None}``."""
-    say_bin = Path("/usr/bin/say")
+    say_bin = Path(SAY_BIN)
     if not say_bin.is_file():
         return {lang: None for lang in languages}
     proc = subprocess.run([str(say_bin), "-v", "?"], capture_output=True, text=True, check=False)
@@ -218,42 +218,10 @@ def probe_say_voices(languages: Sequence[str] = TARGET_LANGUAGES) -> dict[str, s
     return select_voices_by_language(parse_say_voice_table(proc.stdout), languages=languages)
 
 
-def _read_wav_pcm16(path: Path) -> tuple[np.ndarray, int]:
-    with wave.open(str(path), "rb") as w:
-        if w.getnchannels() != 1 or w.getsampwidth() != 2:
-            raise ValueError(f"{path}: expected mono PCM16 WAV")
-        sr = w.getframerate()
-        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
-        return pcm.astype(np.float32) / 32768.0, sr
-
-
-def _write_wav_pcm16(path: Path, samples: np.ndarray, *, sr: int = RATE) -> None:
-    arr = np.asarray(samples, dtype=np.float32)
-    if arr.ndim != 1 or not np.all(np.isfinite(arr)):
-        raise ValueError("WAV samples must be a finite 1D array")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    pcm = np.clip(np.round(arr * 32768.0), -32768, 32767).astype("<i2")
-    with wave.open(str(path), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        w.writeframes(pcm.tobytes())
-
-
 def synthesize_say_16k(text: str, voice: str) -> np.ndarray:
-    """Synthesizes ``text`` with macOS ``say`` + ``afconvert`` into mono 16 kHz float32 samples."""
+    """Synthesizes ``text`` with macOS ``say`` into mono 16 kHz float32 samples, keeping no file."""
     with tempfile.TemporaryDirectory() as tmp:
-        aiff = Path(tmp) / "clip.aiff"
-        wav_p = Path(tmp) / "clip.wav"
-        subprocess.run(["/usr/bin/say", "-v", voice, "-o", str(aiff), text], check=True)
-        subprocess.run(
-            ["/usr/bin/afconvert", "-f", "WAVE", "-d", f"LEI16@{RATE}", "-c", "1", str(aiff), str(wav_p)],
-            check=True,
-        )
-        samples, sr = _read_wav_pcm16(wav_p)
-    if sr != RATE:
-        raise RuntimeError(f"Expected {RATE} Hz from afconvert, got {sr}")
-    return samples
+        return synthesize_say(text, Path(tmp) / "clip.wav", voice)
 
 
 def build_default_jargon_vocab(*, default_boost: float = 2.5) -> dict[str, Any]:
@@ -398,7 +366,7 @@ def build_multilingual_manifest(
         for idx, text in enumerate(prompts):
             wav_p = (clips_dir / f"lang_{lang}_{idx:02d}.wav").resolve()
             samples = synth_fn(text, voice)
-            _write_wav_pcm16(wav_p, samples, sr=RATE)
+            write_wav_f32(wav_p, samples)
             clips.append(
                 {
                     "id": f"lang_{lang}_{idx:02d}",
@@ -429,7 +397,7 @@ def build_multilingual_manifest(
             combined = np.concatenate(parts).astype(np.float32)
             full_ref = " ".join(seg_text for _, seg_text in segments)
             wav_p = (clips_dir / f"codeswitch_de_en_{idx:02d}.wav").resolve()
-            _write_wav_pcm16(wav_p, combined, sr=RATE)
+            write_wav_f32(wav_p, combined)
             clips.append(
                 {
                     "id": f"codeswitch_de_en_{idx:02d}",
@@ -460,7 +428,7 @@ def build_multilingual_manifest(
         for idx, text in enumerate(JARGON_PROMPTS):
             wav_p = (clips_dir / f"jargon_{idx:02d}.wav").resolve()
             samples = synth_fn(text, en_voice)
-            _write_wav_pcm16(wav_p, samples, sr=RATE)
+            write_wav_f32(wav_p, samples)
             clips.append(
                 {
                     "id": f"jargon_{idx:02d}",
@@ -477,7 +445,7 @@ def build_multilingual_manifest(
         for idx, text in enumerate(CLEAN_CONTROL_PROMPTS):
             wav_p = (clips_dir / f"clean_{idx:02d}.wav").resolve()
             samples = synth_fn(text, en_voice)
-            _write_wav_pcm16(wav_p, samples, sr=RATE)
+            write_wav_f32(wav_p, samples)
             clips.append(
                 {
                     "id": f"clean_{idx:02d}",
@@ -494,7 +462,7 @@ def build_multilingual_manifest(
 
     silence_samples = np.zeros(int(round(SILENCE_DURATION_S * RATE)), dtype=np.float32)
     silence_wav = (clips_dir / "silence_2s.wav").resolve()
-    _write_wav_pcm16(silence_wav, silence_samples, sr=RATE)
+    write_wav_f32(silence_wav, silence_samples)
     clips.append(
         {
             "id": "silence_2s",

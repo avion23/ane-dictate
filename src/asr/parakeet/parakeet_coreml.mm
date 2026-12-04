@@ -79,7 +79,7 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
                                      ? (cand / "encoder_t32.mlmodelc")
                                      : (cand / "encoder_t112.mlmodelc");
         throw std::runtime_error("parakeet-coreml: missing " + missing.string() +
-                                 "; export CoreML models with: uv run scripts/export_coreml.py --precision " + tag +
+                                 "; export CoreML models with: uv run --script export/parakeet_coreml.py --precision " + tag +
                                  " --model \"" + model_dir + "\"");
     }
 
@@ -94,7 +94,7 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
     }
     if (weights_path.empty()) {
         throw std::runtime_error("parakeet-coreml: missing " + (bundle_dir / "cpu_head.safetensors").string() +
-                                 " (or model.safetensors); run: uv run scripts/export_coreml.py --precision " + tag +
+                                 " (or model.safetensors); run: uv run --script export/parakeet_coreml.py --precision " + tag +
                                  " --model \"" + model_dir + "\"");
     }
 

@@ -296,7 +296,7 @@ void doctor(const Args &a) {
         }
     }
     std::printf("coreml:        %s (%s)\n",
-                coreml_ready.empty() ? "not exported (optional — run 'scripts/export_coreml.py')"
+                coreml_ready.empty() ? "not exported (optional — run 'export/parakeet_coreml.py')"
                                      : ("ready [" + coreml_ready + "]").c_str(),
                 parakeet_dir.c_str());
     const fs::path whistle_dir = default_model_dir("model");

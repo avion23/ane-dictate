@@ -3,6 +3,7 @@ build-*/
 __pycache__/
 .DS_Store
 .venv/
+uv.lock
 *.pyc
 .pytest_cache/
 .ruff_cache/

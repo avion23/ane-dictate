@@ -4,12 +4,18 @@
 Generates deterministic 16 kHz mono WAVs using macOS `say` + `afconvert` (zero binary assets needed in git),
 launches a headless `ane-dictate serve --no-hotkey` daemon, verifies transcript sanity and silence rejection,
 and prints a Markdown table of load time, warm median latency, RTF, peak memory footprint, and max RSS.
+--json FILE records the run; --baseline FILE fails it (exit 1) when a clip's median total latency is more than
+--max-regression-pct percent slower than in that recorded run.
+
+Standard library only, so it runs without the ane_weights package; `ane-weights bench` takes the same arguments.
 
 Usage:
-  python3 benchmarks/bench.py [--binary PATH] [--backend parakeet-ane|parakeet-coreml|parakeet-mlx|whistle]
-                              [--precision q8|fp16|q4] [--runs 10]
+  python3 bench/latency.py [--binary PATH] [--backend parakeet-ane|parakeet-coreml|parakeet-mlx|whistle]
+                           [--precision q8|fp16|q4] [--runs 10] [--json FILE]
+                           [--baseline FILE [--max-regression-pct PCT]]
 """
 import argparse
+import json
 import os
 import random
 import re
@@ -36,6 +42,7 @@ TIMING = re.compile(
 STARTUP_TIMEOUT_S = 60.0
 REPLY_TIMEOUT_S = 600.0
 SHUTDOWN_TIMEOUT_S = 30.0
+DEFAULT_MAX_REGRESSION_PCT = 10.0
 
 
 def chip_name():
@@ -157,8 +164,37 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs):
     }
 
 
-def main():
-    ap = argparse.ArgumentParser(description="End-to-end benchmark for ane-dictate")
+def find_regressions(current, baseline, max_regression_pct):
+    """Why `current` fails the gate against `baseline` (two --json reports): one line per reason, none if it passes.
+
+    A clip regresses when its median total latency exceeds the baseline's by more than `max_regression_pct` percent.
+    Reports of another backend or precision are not comparable, and a clip the baseline lacks cannot be judged:
+    both fail the gate instead of passing unmeasured.
+    """
+    reasons = []
+    for key in ("backend", "precision"):
+        if current[key] != baseline[key]:
+            reasons.append(f"baseline {key} is {baseline[key]!r}, this run is {current[key]!r}")
+    if reasons:
+        return reasons
+    for name, clip in current["clips"].items():
+        base = baseline["clips"].get(name)
+        if base is None:
+            reasons.append(f"{name}: not in the baseline")
+            continue
+        if not base["total_ms"] > 0.0:
+            reasons.append(f"{name}: baseline total of {base['total_ms']} ms is not positive")
+            continue
+        change_pct = 100.0 * (clip["total_ms"] - base["total_ms"]) / base["total_ms"]
+        if change_pct > max_regression_pct:
+            reasons.append(
+                f"{name}: {clip['total_ms']:.2f} ms is {change_pct:+.1f}% against the baseline's "
+                f"{base['total_ms']:.2f} ms (limit +{max_regression_pct:g}%)"
+            )
+    return reasons
+
+
+def add_bench_arguments(ap):
     ap.add_argument("--binary", default=shutil.which("ane-dictate") or "./build/ane-dictate")
     ap.add_argument(
         "--backend", choices=["parakeet-ane", "parakeet-coreml", "parakeet-mlx", "whistle"], default="parakeet-ane"
@@ -167,18 +203,45 @@ def main():
     ap.add_argument("--model", default=None)
     ap.add_argument("--warmups", type=int, default=2)
     ap.add_argument("--runs", type=int, default=10)
-    args = ap.parse_args()
+    ap.add_argument("--json", metavar="FILE", default=None, help="Write the measurements to FILE as JSON")
+    ap.add_argument("--baseline", metavar="FILE", default=None, help="A --json report of an earlier run to gate on")
+    ap.add_argument(
+        "--max-regression-pct",
+        metavar="PCT",
+        type=float,
+        default=None,
+        help=f"Largest tolerated slowdown of a clip's median total, percent (default: {DEFAULT_MAX_REGRESSION_PCT:g})",
+    )
+
+
+def run_bench_args(args):
+    """Runs the benchmark described by parsed `add_bench_arguments` arguments: 0, 1 on a regression, 2 on misuse."""
     if args.runs < 1 or args.warmups < 0:
-        ap.error("--runs expects at least 1 and --warmups at least 0")
-
+        print("--runs expects at least 1 and --warmups at least 0", file=sys.stderr)
+        return 2
+    if args.max_regression_pct is not None and args.baseline is None:
+        print("--max-regression-pct needs --baseline", file=sys.stderr)
+        return 2
+    max_regression_pct = DEFAULT_MAX_REGRESSION_PCT if args.max_regression_pct is None else args.max_regression_pct
+    if not max_regression_pct >= 0.0:
+        print(f"--max-regression-pct expects at least 0, got {args.max_regression_pct}", file=sys.stderr)
+        return 2
     if not os.path.exists(args.binary):
-        sys.exit(f"binary not found: {args.binary}")
+        print(f"binary not found: {args.binary}", file=sys.stderr)
+        return 2
+    baseline = None
+    if args.baseline is not None:  # read before measuring: a mistyped path fails in a second, not after the run
+        with open(args.baseline, encoding="utf-8") as f:
+            baseline = json.load(f)
 
-    label = f"{args.backend} ({args.precision})" if args.backend != "whistle" else args.backend
-    print(f"Hardware: {chip_name()} | Backend: {label} | Median of {args.runs} warm runs\n")
+    precision = args.precision if args.backend != "whistle" else None
+    label = f"{args.backend} ({precision})" if precision else args.backend
+    hardware = chip_name()
+    print(f"Hardware: {hardware} | Backend: {label} | Median of {args.runs} warm runs\n")
     print("| Clip | Audio | Frontend | Encoder | Decoder | Total | RTF | Load | Peak MB | RSS MB |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
+    clips = {}
     with tempfile.TemporaryDirectory() as tmp:
         for name, phrase in CLIPS:
             wav = os.path.join(tmp, f"{name}.wav")
@@ -193,6 +256,18 @@ def main():
                   f"{r['encoder']:.2f} ms ({r['device']}) | {r['decoder']:.2f} ms | "
                   f"**{r['total']:.2f} ms** | {rtf:.4f}× | {r['load_ms']:.0f} ms | "
                   f"{r['peak_mb']:.0f} | {r['rss_mb']:.0f} |", flush=True)
+            clips[name] = {
+                "audio_s": r["audio_s"],
+                "device": r["device"],
+                "frontend_ms": r["frontend"],
+                "encoder_ms": r["encoder"],
+                "decoder_ms": r["decoder"],
+                "total_ms": r["total"],
+                "rtf": rtf,
+                "load_ms": r["load_ms"],
+                "peak_mb": r["peak_mb"],
+                "rss_mb": r["rss_mb"],
+            }
 
         noise = os.path.join(tmp, "room_noise.wav")
         write_noise_wav(noise, seconds=2.0, rms=0.005)
@@ -201,6 +276,36 @@ def main():
             sys.exit(f"room noise hallucinated: {r['text']!r}")
         print("\nRoom-noise check (-46 dBFS): PASS (empty output, zero hallucinations)")
 
+    report = {
+        "hardware": hardware,
+        "backend": args.backend,
+        "precision": precision,
+        "warmups": args.warmups,
+        "runs": args.runs,
+        "clips": clips,
+    }
+    if args.json is not None:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, allow_nan=False)
+            f.write("\n")
+        print(f"Wrote JSON -> {args.json}")
+    if baseline is None:
+        return 0
+    reasons = find_regressions(report, baseline, max_regression_pct)
+    if reasons:
+        print(f"\nRegression gate against {args.baseline}: FAIL", file=sys.stderr)
+        for reason in reasons:
+            print(f"  {reason}", file=sys.stderr)
+        return 1
+    print(f"\nRegression gate against {args.baseline}: PASS (no clip more than {max_regression_pct:g}% slower)")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="End-to-end benchmark for ane-dictate")
+    add_bench_arguments(ap)
+    return run_bench_args(ap.parse_args(argv))
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

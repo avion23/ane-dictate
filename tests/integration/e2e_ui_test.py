@@ -81,7 +81,10 @@ def main() -> int:
         print(f"failed: 'quilter' not found in lowercase transcript: {transcript!r}", file=sys.stderr)
         return 1
 
-    print(f"hud: ok (300.0 x 38.0, ticks={summary['ticks']}, word_commits={summary['word_commits']}, text={transcript!r})")
+    print(
+        f"hud: ok (300.0 x 38.0, ticks={summary['ticks']}, word_commits={summary['word_commits']}, "
+        f"text={transcript!r})"
+    )
 
     ax_proc = subprocess.run([str(harness), "--accessibility"], capture_output=True, text=True)
     if ax_proc.returncode == SKIPPED:

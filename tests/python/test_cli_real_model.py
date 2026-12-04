@@ -4,20 +4,17 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
-from ane_weights.cli import main
+from ane_weights.cli import build_parser, main
 from ane_weights.safetensors_io import sha256_file
 from ane_weights.transforms import apply_fix_pipeline
 
 MODEL_DIR = Path.home() / "Library/Application Support/ane-dictate/parakeet"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LS_WAV = Path(os.environ.get("ANE_DICTATE_TEST_WAV", str(REPO_ROOT / "tests/fixtures/sample_en.wav")))
-WRAPPER_SCRIPT = REPO_ROOT / "scripts/weight_space.py"
 
 
 @pytest.mark.skipif(not MODEL_DIR.exists(), reason="Real Parakeet model directory not present locally")
@@ -180,12 +177,21 @@ def test_apply_fix_pipeline_refuses_writing_inside_live_dir() -> None:
         apply_fix_pipeline(live_dir, live_dir)
 
 
-def test_weight_space_wrapper_help() -> None:
-    proc = subprocess.run(
-        [sys.executable, str(WRAPPER_SCRIPT), "--help"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0
-    assert "fix" in proc.stdout and "diff" in proc.stdout and "verify" in proc.stdout
+def test_cli_help_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
+    from ane_weights.types import Command, EvalCommand
+
+    for argv, names in (
+        (["--help"], [c.value for c in Command]),
+        (["eval", "--help"], [c.value for c in EvalCommand]),
+        (["vocab", "--help"], ["learn"]),
+        (["bench", "--help"], ["--json", "--baseline", "--max-regression-pct"]),
+        (["tts-corpus", "--help"], ["--tts-backend", "--num-clips"]),
+        (["prior-audit", "--help"], ["--skip-interventions"]),
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            main(argv)
+        assert exit_info.value.code == 0
+        out = capsys.readouterr().out
+        assert all(name in out for name in names), (argv, out)
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["eval"])  # a suite is required

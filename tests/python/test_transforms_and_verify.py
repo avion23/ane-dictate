@@ -247,7 +247,7 @@ def test_cli_parser_subcommands() -> None:
 def test_cli_module_subcommands_share_one_argument_definition(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """`ane-weights <cmd>` and `python -m ane_weights.<module>` parse the same argv into the same namespace."""
+    """`ane-weights <cmd>` parses argv with the module's own argument definition and runs its one run function."""
     import argparse
 
     from ane_weights import cli, cma_es, distill_ane, raw_weights
@@ -270,7 +270,7 @@ def test_cli_module_subcommands_share_one_argument_definition(
         via_cli = vars(build_parser().parse_args([cmd.value, *argv]))
         assert via_cli.pop("command") == cmd.value and via_cli == expected
 
-        # Both entrypoints hand the parsed namespace to the module's one run function and return its exit code.
+        # The CLI hands the parsed namespace to the module's one run function and returns its exit code.
         seen: list[dict] = []
 
         def fake_run(args: argparse.Namespace, _seen: list[dict] = seen) -> int:
@@ -278,16 +278,17 @@ def test_cli_module_subcommands_share_one_argument_definition(
             return 7
 
         monkeypatch.setattr(module, run_name, fake_run)
-        assert cli.main([cmd.value, *argv]) == 7 and module.main(argv) == 7
-        assert seen == [expected, expected]
+        assert cli.main([cmd.value, *argv]) == 7
+        assert seen == [expected]
         with pytest.raises(SystemExit):
-            build_parser().parse_args([cmd.value])  # required arguments are required through either door
+            build_parser().parse_args([cmd.value])  # required arguments stay required through the CLI
 
     args_cma = build_parser().parse_args(["cma-es", "--model", "/m", "--out", "/o", "--manifest", "/x.json"])
     assert (args_cma.max_abs_blank, args_cma.max_abs_duration, args_cma.max_abs_token) == (0.15, 0.35, 0.75)
     monkeypatch.undo()
     # A patch-applying raw-weights run without --out is a usage error before any file is read.
-    assert raw_weights.main(["--model", "/nonexistent", "--manifest", "/x.json", "--patch-json", "/p.json"]) == 2
+    argv = ["raw-weights", "--model", "/nonexistent", "--manifest", "/x.json", "--patch-json", "/p.json"]
+    assert cli.main(argv) == 2
     assert "--out is required" in capsys.readouterr().err
 
 
@@ -583,10 +584,10 @@ def test_optimize_q8_row_clipping_whole_matrix_guard() -> None:
 
 
 def _load_export_coreml_functions(*names: str) -> dict[str, object]:
-    """Executes selected pure-NumPy definitions of scripts/export_coreml.py (the script itself needs coremltools)."""
+    """Executes selected pure-NumPy definitions of export/parakeet_coreml.py (the script itself needs coremltools)."""
     from ane_weights import policy
 
-    path = Path(__file__).resolve().parents[2] / "scripts" / "export_coreml.py"
+    path = Path(__file__).resolve().parents[2] / "export" / "parakeet_coreml.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     wanted = set(names)
     body = [

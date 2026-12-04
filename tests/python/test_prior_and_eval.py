@@ -1,6 +1,7 @@
 """Tests for WER alignment, canonical ITN normalization, prior-audit and probing statistics, and export tooling.
 
-``benchmarks/eval_quality.py`` and the ``scripts/`` modules are standalone scripts, so they are loaded by path.
+The Whistle exporter modules (``export/whistle/``) and ``scripts/keymap.py`` are standalone scripts, so they are
+loaded by path.
 """
 
 from __future__ import annotations
@@ -21,7 +22,9 @@ from scipy.stats import spearmanr
 from ane_weights import asr_metrics as am
 from ane_weights import prior_audit as pa
 from ane_weights import probing
-from ane_weights.types import BLANK_ID, JOINT_DIM, MELS, OUTPUTS, PRED_DIM, VOCAB
+from ane_weights.audio import read_wav_f32, write_wav_f32
+from ane_weights.eval import quality as eq
+from ane_weights.types import BLANK_ID, JOINT_DIM, MELS, OUTPUTS, PRED_DIM, RATE, VOCAB
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_DIR = Path.home() / "Library/Application Support/ane-dictate/parakeet"
@@ -37,10 +40,9 @@ def _load_script(relative: str) -> ModuleType:
     return module
 
 
-eq = _load_script("benchmarks/eval_quality.py")
-ir = _load_script("scripts/ir.py")
+ir = _load_script("export/whistle/ir.py")
 keymap = _load_script("scripts/keymap.py")
-reference = _load_script("scripts/reference.py")
+reference = _load_script("export/whistle/reference.py")
 
 
 def _levenshtein(ref: list[str], hyp: list[str]) -> int:
@@ -69,7 +71,6 @@ def _levenshtein(ref: list[str], hyp: list[str]) -> int:
 )
 def test_edit_ops_known_alignments(ref: str, hyp: str, expected: tuple[int, int, int]) -> None:
     assert am.edit_ops(ref.split(), hyp.split()) == expected
-    assert eq.edit_ops is am.edit_ops
 
 
 def test_edit_ops_is_optimal_and_conserves_lengths() -> None:
@@ -79,7 +80,7 @@ def test_edit_ops_is_optimal_and_conserves_lengths() -> None:
         hyp = [str(t) for t in rng.integers(0, 4, rng.integers(0, 9))]
         s, d, i = am.edit_ops(ref, hyp)
         distance = _levenshtein(ref, hyp)
-        assert s + d + i == distance == pa._edit_distance(ref, hyp)
+        assert s + d + i == distance
         assert i - d == len(hyp) - len(ref)
         assert min(s, d, i) >= 0 and s + d <= len(ref) and s + i <= len(hyp)
         assert s == _min_substitutions(ref, hyp, distance)
@@ -367,11 +368,11 @@ for wav in wavs:
 
 
 def _fake_synth(calls: list[str]):
-    def synth(path: str, voice: str, text: str) -> np.ndarray:
+    def synth(text: str, out_wav: Path, voice: str) -> np.ndarray:
         calls.append(text)
         n = 400 * len(text)
-        audio = (0.2 * np.sin(2 * np.pi * 180.0 * np.arange(n) / eq.SR)).astype(np.float32)
-        eq.write_wav(path, audio)  # as `say` does: the raw rendering lands next to the clips
+        audio = (0.2 * np.sin(2 * np.pi * 180.0 * np.arange(n) / RATE)).astype(np.float32)
+        write_wav_f32(out_wav, audio)  # as `say` does: the raw rendering lands next to the clips
         return audio
 
     return synth
@@ -379,7 +380,7 @@ def _fake_synth(calls: list[str]):
 
 def test_eval_quality_suite_is_cached_by_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
-    monkeypatch.setattr(eq, "synth_say", _fake_synth(calls))
+    monkeypatch.setattr(eq, "synthesize_say", _fake_synth(calls))
     cache = tmp_path / "cache"
 
     items = eq.cached_suite(cache, None)
@@ -406,19 +407,19 @@ def test_eval_quality_suite_is_cached_by_fingerprint(tmp_path: Path, monkeypatch
     # The human clips are part of the key: a suite with them does not reuse the one without.
     human = tmp_path / "human"
     human.mkdir()
-    eq.write_wav(str(human / "h0.wav"), (0.1 * np.sin(np.arange(eq.SR) / 9.0)).astype(np.float32))
+    write_wav_f32(human / "h0.wav", (0.1 * np.sin(np.arange(RATE) / 9.0)).astype(np.float32))
     (human / "manifest.json").write_text(json.dumps([{"id": "h0", "wav": "h0.wav", "ref": "hello there world"}]))
     assert eq.suite_fingerprint(human) != eq.suite_fingerprint(None)
     with_human = eq.cached_suite(cache, human)
     assert len(with_human) > len(items) and with_human[0]["category"] == "clean_human"
-    eq.write_wav(str(human / "h0.wav"), (0.1 * np.sin(np.arange(eq.SR) / 7.0)).astype(np.float32))
+    write_wav_f32(human / "h0.wav", (0.1 * np.sin(np.arange(RATE) / 7.0)).astype(np.float32))
     assert eq.suite_fingerprint(human) not in {p.name for p in cache.iterdir()}  # other audio, other suite
 
 
 def test_eval_quality_runs_both_modes_in_one_eval_stream_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(eq, "synth_say", _fake_synth([]))
+    monkeypatch.setattr(eq, "synthesize_say", _fake_synth([]))
     items = eq.cached_suite(tmp_path / "cache", None)
     binary = tmp_path / "eval-stream"
     binary.write_text(_FAKE_EVAL_STREAM)
@@ -653,20 +654,20 @@ def test_count_mid_breaks_ignores_title_periods() -> None:
 def test_wav_io_validates_format_and_finiteness(tmp_path: Path) -> None:
     path = str(tmp_path / "x.wav")
     samples = np.array([0.0, 0.5, -1.0, 2.0], dtype=np.float32)
-    eq.write_wav(path, samples)
-    np.testing.assert_allclose(eq.read_wav(path), [0.0, 0.5, -1.0, 32767 / 32768])
+    write_wav_f32(path, samples)
+    np.testing.assert_allclose(read_wav_f32(path), [0.0, 0.5, -1.0, 32767 / 32768])
     with pytest.raises(ValueError, match="non-finite"):
-        eq.write_wav(path, np.array([0.0, np.nan], dtype=np.float32))
+        write_wav_f32(path, np.array([0.0, np.nan], dtype=np.float32))
     stereo = tmp_path / "stereo.wav"
     import wave
 
     with wave.open(str(stereo), "wb") as w:
         w.setnchannels(2)
         w.setsampwidth(2)
-        w.setframerate(eq.SR)
+        w.setframerate(RATE)
         w.writeframes(b"\0" * 8)
     with pytest.raises(ValueError, match="expected mono"):
-        eq.read_wav(str(stereo))
+        read_wav_f32(stereo)
     with pytest.raises(ValueError, match="expected mono"):
         reference.read_wav(stereo)
     garbage = tmp_path / "garbage.wav"
@@ -743,12 +744,6 @@ def test_margin_median_and_wer_guards() -> None:
     assert pa._wer_pct(3, 2) == 150.0
     assert pa._wer_pct(3, 0) is None
     assert pa._wer_pct(0, 0) is None
-
-
-def test_prior_audit_normalize_words() -> None:
-    assert pa._normalize_words("Mr. Smith’s OK!", canonical=True) == ["mister", "smith's", "okay"]
-    assert pa._normalize_words("Mr. Smith’s OK!") == ["mr", "smith's", "ok"]
-    assert pa._normalize_words("") == []
 
 
 def _synthetic_joint_weights(seed: int = 0) -> dict[str, np.ndarray]:

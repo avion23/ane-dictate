@@ -6,7 +6,6 @@ import dataclasses
 import json
 import math
 import stat
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -938,17 +937,13 @@ def test_residual_gauge_equivalence_and_bound_on_parakeet_mlx() -> None:
 
 def test_export_ln_guard_policy_emits_guard_ops_only_where_asked() -> None:
     ct = pytest.importorskip("coremltools")
+    import parakeet_coreml
     from test_gptq import _make_synthetic_parakeet_weights
-
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
 
     weights = _make_synthetic_parakeet_weights(seed=71, scale=0.02)
     counts: dict[LnGuard, dict[str, int]] = {}
     for guard in (LnGuard.L0_ONLY, LnGuard.NONE):
-        mlmodel, _, _ = export_coreml.build_encoder_model(weights, 2, ct.target.iOS17, ln_guard=guard)
+        mlmodel, _, _ = parakeet_coreml.build_encoder_model(weights, 2, ct.target.iOS17, ln_guard=guard)
         ops = [op.op_type for op in mlmodel._mil_program.functions["main"].operations]
         counts[guard] = {name: ops.count(name) for name in ("layer_norm", "reduce_max", "real_div")}
         counts[guard]["total"] = len(ops)

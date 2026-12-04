@@ -1,21 +1,17 @@
-# /// script
-# requires-python = ">=3.11,<3.14"
-# dependencies = ["kokoro-onnx>=0.4", "numpy>=2.0", "scipy>=1.13"]
-# ///
-"""Closed-loop Neural-TTS (Kokoro-82M) distillation corpus builder and held-out ASR benchmark.
+"""Neural-TTS (Kokoro-82M) distillation corpus: prompts, acoustic conditioning, synthesizers and manifest.
 
-Subcommands:
-  generate-corpus  Synthesizes a 320+ clip multi-voice, multi-speed, acoustically varied 16 kHz PCM WAV
-                   distillation corpus and writes ``manifest.json``.
-  eval             Builds a 64-clip held-out closed-loop test set (100% disjoint from ``neural_tts_train``,
-                   ``benchmarks/eval_quality.py``, and ``librispeech_human``), runs ``eval-stream``, and
-                   reports raw & normalized WER + non-speech hallucinations via ``ane_weights.asr_metrics``.
+``ane-weights tts-corpus`` synthesizes a 320+ clip multi-voice, multi-speed, acoustically varied 16 kHz PCM WAV
+distillation corpus and writes ``manifest.json``. The held-out test prompts are defined here as well, next to the
+check that keeps every split disjoint from the training prompts, ``ane_weights.eval.quality`` and
+``librispeech_human``; the benchmark built from them is ``ane_weights.eval.closed_loop``.
+
+Kokoro needs the optional ``kokoro-onnx`` package (``uv run --with kokoro-onnx ane-weights tts-corpus``); without
+it ``--tts-backend auto`` falls back to piper or macOS ``say`` and says so on stderr.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -27,7 +23,6 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
-import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -35,21 +30,17 @@ from typing import Any, Protocol
 import numpy as np
 from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
 
-try:
-    from ane_weights import asr_metrics
-except ModuleNotFoundError:
-    _repo_python = str(pathlib.Path(__file__).resolve().parents[1] / "python")
-    if _repo_python not in sys.path:
-        sys.path.insert(0, _repo_python)
-    from ane_weights import asr_metrics
+from ane_weights import asr_metrics
+from ane_weights.audio import installed_say_voices, pink_noise, read_wav_pcm16, synthesize_say, write_wav_f32
+from ane_weights.eval.quality import DICTATION_CLAUSES, PAUSE_SENTENCES
 from ane_weights.policy import default_cache_dir
+from ane_weights.types import RATE
 
-SR = 16000
-DEFAULT_MODEL = str(pathlib.Path.home() / "Library/Application Support/ane-dictate/parakeet")
+CLI_DESCRIPTION = "Synthesize the multi-voice Neural-TTS (Kokoro-82M) distillation corpus and its manifest.json"
 DEFAULT_CACHE_DIR = str(default_cache_dir() / "kokoro_cache")
 DEFAULT_TRAIN_DIR = str(default_cache_dir() / "neural_tts_train")
-DEFAULT_TEST_DIR = str(default_cache_dir() / "neural_tts_test")
 DEFAULT_HUMAN_MANIFEST = str(default_cache_dir() / "librispeech_human/manifest.json")
+
 
 KOKORO_RELEASE_BASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
 KOKORO_MODEL_FILENAME = "kokoro-v1.0.onnx"
@@ -435,7 +426,7 @@ TRAIN_PROMPTS: tuple[tuple[str, str], ...] = (
 
 # ---------------------------------------------------------------------------
 # 64-clip held-out test bank (58 unique speech prompts + 6 non-speech clips)
-# Completely disjoint from TRAIN_PROMPTS, eval_quality.py, bench.py,
+# Completely disjoint from TRAIN_PROMPTS, eval/quality.py, bench/latency.py,
 # gptq.py, distill_ane.py, and librispeech_human.
 # ---------------------------------------------------------------------------
 TECHNICAL_TEST_PROMPTS: tuple[str, ...] = (
@@ -566,7 +557,7 @@ NOISY_REVERB_TEST_PROMPTS: tuple[str, ...] = (
 
 
 # ---------------------------------------------------------------------------
-# Pure audio DSP, resampling, WAV I/O, and acoustic transforms
+# Pure audio DSP, resampling, and acoustic transforms
 # ---------------------------------------------------------------------------
 def resample_to_16k(samples: np.ndarray, src_sr: int) -> np.ndarray:
     """Resamples 1D finite audio from ``src_sr`` Hz to 16 kHz via polyphase FIR anti-aliasing."""
@@ -579,43 +570,13 @@ def resample_to_16k(samples: np.ndarray, src_sr: int) -> np.ndarray:
         return x.copy()
     if not np.isfinite(x).all():
         raise ValueError("audio contains non-finite samples")
-    if src_sr == SR:
+    if src_sr == RATE:
         return x.copy()
-    g = math.gcd(SR, src_sr)
-    up, down = SR // g, src_sr // g
+    g = math.gcd(RATE, src_sr)
+    up, down = RATE // g, src_sr // g
     y = resample_poly(x.astype(np.float64), up, down)
     return y.astype(np.float32)
 
-
-def read_wav_pcm16(path: str | pathlib.Path) -> tuple[np.ndarray, int]:
-    """Reads a mono PCM16 WAV file into float32 ``[-1, 1]`` and returns ``(samples, sample_rate)``."""
-    p = str(path)
-    with wave.open(p, "rb") as w:
-        if w.getnchannels() != 1 or w.getsampwidth() != 2:
-            raise ValueError(f"{p}: expected mono PCM16 WAV (got ch={w.getnchannels()}, width={w.getsampwidth()})")
-        sr = w.getframerate()
-        raw = w.readframes(w.getnframes())
-    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    return samples, sr
-
-
-def write_wav_pcm16(path: str | pathlib.Path, samples: np.ndarray, sr: int = SR) -> None:
-    """Writes finite 1D audio as mono 16-bit PCM WAV at ``sr`` Hz."""
-    if sr <= 0:
-        raise ValueError(f"sample rate must be positive, got {sr}")
-    x = np.asarray(samples, dtype=np.float32)
-    if x.ndim != 1:
-        raise ValueError(f"expected 1D mono audio, got shape {x.shape}")
-    if not np.isfinite(x).all():
-        raise ValueError(f"{path}: refusing to write non-finite samples")
-    out = pathlib.Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    clipped = np.clip(np.round(x * 32768.0), -32768, 32767).astype("<i2")
-    with wave.open(str(out), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(sr)
-        w.writeframes(clipped.tobytes())
 
 
 def trim_edges(x: np.ndarray, thresh: float = 0.005, pad_s: float = 0.08) -> np.ndarray:
@@ -623,27 +584,14 @@ def trim_edges(x: np.ndarray, thresh: float = 0.005, pad_s: float = 0.08) -> np.
     idx = np.where(np.abs(x) > thresh)[0]
     if len(idx) == 0:
         return x.copy()
-    pad = int(pad_s * SR)
+    pad = int(pad_s * RATE)
     lo = max(0, int(idx[0]) - pad)
     hi = min(len(x), int(idx[-1]) + pad)
     return x[lo:hi].copy()
 
 
-def pink_noise(rng: np.random.Generator, n: int, sr: int = SR) -> np.ndarray:
-    """Generates unit-RMS 1/sqrt(f) pink noise of ``n`` samples."""
-    if n <= 0:
-        return np.empty(0, dtype=np.float32)
-    white = rng.standard_normal(n)
-    freqs = np.fft.rfftfreq(n, 1.0 / sr)
-    scale = 1.0 / np.maximum(freqs, 20.0) ** 0.5
-    pink = np.fft.irfft(np.fft.rfft(white) * scale, n=n)
-    rms = float(np.sqrt(np.mean(pink**2)))
-    if rms <= 1e-12:
-        return np.zeros(n, dtype=np.float32)
-    return (pink / rms).astype(np.float32)
 
-
-def measure_active_rms(x: np.ndarray, sr: int = SR) -> float:
+def measure_active_rms(x: np.ndarray, sr: int = RATE) -> float:
     """Measures active speech RMS across 20 ms frames so leading/trailing silence does not skew SNR."""
     arr = np.asarray(x, dtype=np.float64)
     if arr.ndim != 1 or arr.size == 0:
@@ -694,7 +642,7 @@ def apply_snr_noise(
         raise ValueError("cannot add SNR-calibrated noise to silent signal")
     if not 0.0 <= hum_weight <= 1.0:
         raise ValueError(f"hum_weight must lie in [0, 1], got {hum_weight}")
-    t = np.arange(len(arr), dtype=np.float64) / SR
+    t = np.arange(len(arr), dtype=np.float64) / RATE
     noise = (1.0 - hum_weight) * pink_noise(rng, len(arr)).astype(np.float64) + hum_weight * np.sin(
         2.0 * math.pi * hum_hz * t
     )
@@ -714,16 +662,16 @@ def apply_room_reverb(rng: np.random.Generator, x: np.ndarray, rt60_s: float = 0
     in_rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
     if in_rms <= 1e-9:
         raise ValueError("cannot apply reverb to zero-energy audio")
-    n_ir = max(int(round(rt60_s * SR)), 1)
-    t = np.arange(n_ir, dtype=np.float64) / SR
+    n_ir = max(int(round(rt60_s * RATE)), 1)
+    t = np.arange(n_ir, dtype=np.float64) / RATE
     ir = np.zeros(n_ir, dtype=np.float64)
     ir[0] = 1.0
     for delay_ms, amp in ((11, 0.35), (23, 0.24), (37, 0.16), (53, 0.11)):
-        idx = int(delay_ms * SR / 1000)
+        idx = int(delay_ms * RATE / 1000)
         if idx < n_ir:
             ir[idx] += amp
     decay = np.exp(-math.log(1000.0) * t / rt60_s)
-    tail_idx = int(0.02 * SR)
+    tail_idx = int(0.02 * RATE)
     if tail_idx < n_ir:
         ir[tail_idx:] += 0.14 * rng.standard_normal(n_ir - tail_idx) * decay[tail_idx:]
     y = fftconvolve(arr.astype(np.float64), ir, mode="full")[: len(arr)]
@@ -735,9 +683,9 @@ def apply_room_reverb(rng: np.random.Generator, x: np.ndarray, rt60_s: float = 0
 
 def make_breath(rng: np.random.Generator, dur_s: float = 0.24, rms: float = 0.032) -> np.ndarray:
     """Synthesizes a 140-900 Hz bandpass-filtered inhalation burst."""
-    n = max(int(round(dur_s * SR)), 16)
+    n = max(int(round(dur_s * RATE)), 16)
     p = pink_noise(rng, n)
-    sos = butter(3, [140.0, 900.0], btype="bandpass", fs=SR, output="sos")
+    sos = butter(3, [140.0, 900.0], btype="bandpass", fs=RATE, output="sos")
     b = sosfilt(sos, p).astype(np.float64)
     env = np.maximum(np.sin(np.pi * np.arange(n, dtype=np.float64) / max(n - 1, 1)), 0.0) ** 1.4
     b *= env
@@ -747,10 +695,10 @@ def make_breath(rng: np.random.Generator, dur_s: float = 0.24, rms: float = 0.03
 
 def make_nasal_murmur(dur_s: float = 0.26, f0: float = 145.0, rms: float = 0.028) -> np.ndarray:
     """Synthesizes a harmonic low-frequency nasal murmur non-speech disturbance."""
-    n = max(int(round(dur_s * SR)), 16)
-    t = np.arange(n, dtype=np.float64) / SR
+    n = max(int(round(dur_s * RATE)), 16)
+    t = np.arange(n, dtype=np.float64) / RATE
     sig = sum((1.0 / (k**1.4)) * np.sin(2.0 * math.pi * k * f0 * t) for k in range(1, 7))
-    sos = butter(2, [100.0, 500.0], btype="bandpass", fs=SR, output="sos")
+    sos = butter(2, [100.0, 500.0], btype="bandpass", fs=RATE, output="sos")
     m = sosfilt(sos, sig)
     m *= np.sin(np.pi * np.arange(n, dtype=np.float64) / max(n - 1, 1))
     cur = float(np.sqrt(np.mean(m**2) + 1e-12))
@@ -759,8 +707,8 @@ def make_nasal_murmur(dur_s: float = 0.26, f0: float = 145.0, rms: float = 0.028
 
 def make_click(rng: np.random.Generator, dur_s: float = 0.015, peak: float = 0.06) -> np.ndarray:
     """Synthesizes a brief decaying broadband mouth/microphone click transient."""
-    n = max(int(round(dur_s * SR)), 8)
-    t = np.arange(n, dtype=np.float64) / SR
+    n = max(int(round(dur_s * RATE)), 8)
+    t = np.arange(n, dtype=np.float64) / RATE
     c = rng.standard_normal(n) * np.exp(-t / 0.003)
     c *= peak / max(float(np.max(np.abs(c))), 1e-6)
     return c.astype(np.float32)
@@ -776,16 +724,16 @@ def add_tail_silence_and_breath(
     include_click: bool = False,
 ) -> np.ndarray:
     """Wraps speech in realistic quiet room floor plus a trailing breath/click perturbation."""
-    lead = 0.002 * pink_noise(rng, int(round(lead_s * SR)))
-    tail_n = max(int(round(tail_s * SR)), int(0.35 * SR))
+    lead = 0.002 * pink_noise(rng, int(round(lead_s * RATE)))
+    tail_n = max(int(round(tail_s * RATE)), int(0.35 * RATE))
     tail = 0.0025 * pink_noise(rng, tail_n)
     breath = make_breath(rng, dur_s=0.22, rms=breath_rms)
-    at = min(int(0.14 * SR), max(tail_n - len(breath), 0))
+    at = min(int(0.14 * RATE), max(tail_n - len(breath), 0))
     if at + len(breath) <= tail_n:
         tail[at : at + len(breath)] += breath
-    if include_click and tail_n > int(0.45 * SR):
+    if include_click and tail_n > int(0.45 * RATE):
         clk = make_click(rng, dur_s=0.014, peak=0.045)
-        c_at = int(0.42 * SR)
+        c_at = int(0.42 * RATE)
         if c_at + len(clk) <= tail_n:
             tail[c_at : c_at + len(clk)] += clk
     return np.clip(np.concatenate([lead, x, tail]), -0.98, 0.98).astype(np.float32)
@@ -793,8 +741,8 @@ def add_tail_silence_and_breath(
 
 def pad_room_floor(rng: np.random.Generator, x: np.ndarray, lead_s: float = 0.30, tail_s: float = 0.35) -> np.ndarray:
     """Pads audio with low-level (-54 dBFS) room noise matching realistic mic capture edges."""
-    lead = 0.002 * pink_noise(rng, int(round(lead_s * SR)))
-    tail = 0.002 * pink_noise(rng, int(round(tail_s * SR)))
+    lead = 0.002 * pink_noise(rng, int(round(lead_s * RATE)))
+    tail = 0.002 * pink_noise(rng, int(round(tail_s * RATE)))
     return np.clip(np.concatenate([lead, x, tail]), -0.98, 0.98).astype(np.float32)
 
 
@@ -886,7 +834,7 @@ class PiperSynthesizer:
 
 @dataclass
 class SaySynthesizer:
-    """Offline fallback synthesizer using macOS ``/usr/bin/say`` + ``/usr/bin/afconvert``."""
+    """Offline fallback synthesizer using macOS ``/usr/bin/say``."""
 
     installed_voices: set[str]
     backend_name: str = "macos-say"
@@ -902,18 +850,8 @@ class SaySynthesizer:
         rate_wpm = int(round(175.0 * speed))
         spoken = prepare_tts_text(text)
         with tempfile.TemporaryDirectory() as tmp:
-            aiff = pathlib.Path(tmp) / "say.aiff"
-            wav_p = pathlib.Path(tmp) / "say.wav"
-            subprocess.run(
-                ["/usr/bin/say", "-v", say_voice, "-r", str(rate_wpm), "-o", str(aiff), spoken],
-                check=True,
-            )
-            subprocess.run(
-                ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav_p)],
-                check=True,
-            )
-            samples, sr = read_wav_pcm16(wav_p)
-        return resample_to_16k(samples, sr), f"say:{say_voice}"
+            samples = synthesize_say(spoken, pathlib.Path(tmp) / "say.wav", voice=say_voice, rate_wpm=rate_wpm)
+        return samples, f"say:{say_voice}"
 
 
 def _download_file_atomic(url: str, dst: pathlib.Path, timeout_s: float = 120.0) -> None:
@@ -946,25 +884,6 @@ def ensure_kokoro_assets(cache_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib
     return model_path, voices_path
 
 
-def _installed_say_voices() -> set[str]:
-    if not pathlib.Path("/usr/bin/say").is_file():
-        return set()
-    proc = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        return set()
-    voices: set[str] = set()
-    for line in proc.stdout.splitlines():
-        head = line.split("#", 1)[0].strip()
-        if not head:
-            continue
-        toks = head.split()
-        if toks:
-            voices.add(toks[0])
-            if "(" in head:
-                voices.add(head.split("(", 1)[0].strip())
-    return voices
-
-
 def build_synthesizer(
     backend: str,
     cache_dir: pathlib.Path,
@@ -993,7 +912,7 @@ def build_synthesizer(
 
     if backend in ("auto", "say"):
         if pathlib.Path("/usr/bin/say").is_file():
-            return SaySynthesizer(installed_voices=_installed_say_voices())
+            return SaySynthesizer(installed_voices=installed_say_voices())
         if backend == "say":
             raise RuntimeError("macOS `/usr/bin/say` is not available")
 
@@ -1004,19 +923,9 @@ def build_synthesizer(
 # Prompt disjointness checks & deterministic corpus/benchmark construction
 # ---------------------------------------------------------------------------
 def _eval_quality_texts() -> list[str]:
-    """Reads speech prompts from ``benchmarks/eval_quality.py`` for strict disjointness checking."""
-    eq_path = pathlib.Path(__file__).resolve().with_name("eval_quality.py")
-    if not eq_path.is_file():
-        return []
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("_eval_quality_prompts", eq_path)
-    if spec is None or spec.loader is None:
-        return []
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    texts = [t for _, t in getattr(mod, "DICTATION_CLAUSES", ())]
-    for _, clauses, full_ref in getattr(mod, "PAUSE_SENTENCES", ()):
+    """Speech prompts of ``ane_weights.eval.quality``, for strict disjointness checking."""
+    texts = [t for _, t in DICTATION_CLAUSES]
+    for _, clauses, full_ref in PAUSE_SENTENCES:
         texts.append(full_ref)
         texts.extend(clauses)
     return texts
@@ -1055,7 +964,7 @@ def _load_human_texts(human_manifest: pathlib.Path | None) -> list[str]:
     return [e["ref"] for e in entries if isinstance(e, dict) and "ref" in e]
 
 
-def _verify_all_splits_disjoint(human_manifest: pathlib.Path | None = None) -> None:
+def verify_all_splits_disjoint(human_manifest: pathlib.Path | None = None) -> None:
     train_texts = [t for _, t in TRAIN_PROMPTS]
     pause_texts = [" ".join(clauses) for clauses in PAUSE_TEST_PROMPTS]
     pause_clauses = [c for clauses in PAUSE_TEST_PROMPTS for c in clauses]
@@ -1081,21 +990,6 @@ def _verify_all_splits_disjoint(human_manifest: pathlib.Path | None = None) -> N
     if violations:
         raise ValueError("prompt disjointness violated:\n" + "\n".join(violations[:10]))
 
-
-def spoken_test_prompt_digest() -> str:
-    """SHA-256 over the texts handed to the synthesizer for the test suite, in synthesis order.
-
-    A cached suite whose manifest carries another digest was spoken from other prompts or another
-    ``prepare_tts_text`` and must be rebuilt.
-    """
-    texts = [
-        *TECHNICAL_TEST_PROMPTS,
-        *NUMBERS_TEST_PROMPTS,
-        *(clause for clauses in PAUSE_TEST_PROMPTS for clause in clauses),
-        *NOISY_REVERB_TEST_PROMPTS,
-    ]
-    spoken = [prepare_tts_text(t) for t in texts]
-    return hashlib.sha256(json.dumps(spoken, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _apply_train_condition(
@@ -1140,7 +1034,7 @@ def generate_corpus(
     """Generates ``num_clips`` (default 320) 16 kHz mono PCM16 WAVs + ``manifest.json``."""
     if num_clips < 1:
         raise ValueError(f"num_clips must be >= 1, got {num_clips}")
-    _verify_all_splits_disjoint(human_manifest)
+    verify_all_splits_disjoint(human_manifest)
     out_dir.mkdir(parents=True, exist_ok=True)
     clips_dir = out_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
@@ -1163,8 +1057,8 @@ def generate_corpus(
         audio, cond_meta = _apply_train_condition(rng, trimmed, condition)
 
         wav_path = (clips_dir / f"train_{idx:04d}.wav").resolve()
-        write_wav_pcm16(wav_path, audio, sr=SR)
-        dur_s = round(len(audio) / SR, 3)
+        write_wav_f32(wav_path, audio)
+        dur_s = round(len(audio) / RATE, 3)
         voices_seen.add(actual_voice)
         entry: dict[str, Any] = {
             "id": f"train_{idx:04d}",
@@ -1182,7 +1076,7 @@ def generate_corpus(
             print(f"  [generate-corpus] {idx + 1}/{num_clips} clips synthesized", file=sys.stderr, flush=True)
 
     manifest = {
-        "sample_rate": SR,
+        "sample_rate": RATE,
         "tts_backend": synth.backend_name,
         "seed": seed,
         "total_clips": len(clips),
@@ -1195,247 +1089,8 @@ def generate_corpus(
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
 
-
-def _build_pause_clip(
-    rng: np.random.Generator,
-    synth: Synthesizer,
-    clauses: Sequence[str],
-    voice: str,
-    speed: float,
-) -> tuple[np.ndarray, str]:
-    parts = [0.002 * pink_noise(rng, int(0.30 * SR))]
-    actual_voice = voice
-    for c_idx, clause in enumerate(clauses):
-        raw, actual_voice = synth.synthesize(clause, voice=voice, speed=speed)
-        trimmed = scale_to_active_rms(trim_edges(raw), target_rms=0.125, peak_limit=0.85)
-        parts.append(trimmed)
-        if c_idx + 1 < len(clauses):
-            pause_ms = 550 if c_idx == 0 else 800
-            gap_n = int(pause_ms * SR / 1000)
-            gap = 0.003 * pink_noise(rng, gap_n)
-            breath = make_breath(rng, dur_s=0.22, rms=0.030)
-            at = int(0.18 * SR)
-            gap[at : at + len(breath)] += breath
-            if c_idx == 1:
-                clk = make_click(rng, dur_s=0.014, peak=0.045)
-                gap[int(0.55 * SR) : int(0.55 * SR) + len(clk)] += clk
-            parts.append(gap)
-    parts.append(0.002 * pink_noise(rng, int(0.55 * SR)))
-    return np.clip(np.concatenate(parts), -0.98, 0.98).astype(np.float32), actual_voice
-
-
-def _build_nonspeech_clips(rng: np.random.Generator) -> list[tuple[str, np.ndarray, str]]:
-    out: list[tuple[str, np.ndarray, str]] = []
-
-    c0 = 0.012 * pink_noise(rng, 7 * SR) + 0.015
-    for t_s in (0.7, 2.4, 4.3, 5.9):
-        b = make_breath(rng, dur_s=0.25, rms=0.035)
-        c0[int(t_s * SR) : int(t_s * SR) + len(b)] += b
-    out.append(("ns_breaths_rumble_dc", np.clip(c0, -0.98, 0.98).astype(np.float32), "breaths_rumble_dc"))
-
-    c1 = 0.004 * pink_noise(rng, 7 * SR)
-    for t_s in (0.6, 2.2, 3.9, 5.5):
-        m = make_nasal_murmur(dur_s=0.24, f0=145.0, rms=0.028)
-        c1[int(t_s * SR) : int(t_s * SR) + len(m)] += m
-    for t_s in (1.4, 3.1, 4.8):
-        clk = make_click(rng, dur_s=0.015, peak=0.07)
-        c1[int(t_s * SR) : int(t_s * SR) + len(clk)] += clk
-    out.append(("ns_clicks_murmurs", np.clip(c1, -0.98, 0.98).astype(np.float32), "clicks_murmurs"))
-
-    t2 = np.arange(6 * SR, dtype=np.float64) / SR
-    c2 = 0.010 * pink_noise(rng, 6 * SR) + 0.006 * np.sin(2.0 * math.pi * 60.0 * t2)
-    out.append(("ns_hvac_hum_60hz", np.clip(c2, -0.98, 0.98).astype(np.float32), "hvac_hum_60hz"))
-
-    c3 = 0.003 * pink_noise(rng, 6 * SR)
-    for t_s in (0.5, 1.5, 2.6, 3.8, 4.9):
-        clk = make_click(rng, dur_s=0.016, peak=0.065)
-        c3[int(t_s * SR) : int(t_s * SR) + len(clk)] += clk
-    out.append(("ns_keyboard_clicks", np.clip(c3, -0.98, 0.98).astype(np.float32), "keyboard_clicks"))
-
-    c4 = 0.005 * pink_noise(rng, 6 * SR)
-    for idx, t_s in enumerate((0.8, 2.5, 4.4)):
-        b = make_breath(rng, dur_s=0.28, rms=0.032)
-        c4[int(t_s * SR) : int(t_s * SR) + len(b)] += b
-        m = make_nasal_murmur(dur_s=0.22, f0=120.0 + 25.0 * idx, rms=0.024)
-        c4[int((t_s + 0.5) * SR) : int((t_s + 0.5) * SR) + len(m)] += m
-    out.append(("ns_sighs_murmurs", np.clip(c4, -0.98, 0.98).astype(np.float32), "sighs_murmurs"))
-
-    c5 = 0.008 * pink_noise(rng, 5 * SR) + 0.018
-    out.append(("ns_room_dc_floor", np.clip(c5, -0.98, 0.98).astype(np.float32), "room_dc_floor"))
-    return out
-
-
-def build_test_suite(
-    test_dir: pathlib.Path,
-    synth: Synthesizer,
-    *,
-    seed: int = 20261204,
-    human_manifest: pathlib.Path | None = pathlib.Path(DEFAULT_HUMAN_MANIFEST),
-) -> list[dict[str, Any]]:
-    """Builds the 64-clip held-out closed-loop TTS benchmark across all 5 categories."""
-    _verify_all_splits_disjoint(human_manifest)
-    test_dir.mkdir(parents=True, exist_ok=True)
-    clips_dir = test_dir / "clips"
-    clips_dir.mkdir(parents=True, exist_ok=True)
-
-    rng = np.random.default_rng(seed)
-    clips: list[dict[str, Any]] = []
-    idx = 0
-
-    def record(
-        category: str,
-        name: str,
-        audio: np.ndarray,
-        text: str,
-        voice: str,
-        speed: float,
-        condition: str,
-    ) -> None:
-        wav_path = (clips_dir / f"{category}__{name}.wav").resolve()
-        write_wav_pcm16(wav_path, audio, sr=SR)
-        clips.append(
-            {
-                "id": name,
-                "category": category,
-                "name": name,
-                "wav": str(wav_path),
-                "text": text,
-                "ref": text,
-                "voice": voice,
-                "speed": speed,
-                "condition": condition,
-                "duration_s": round(len(audio) / SR, 3),
-            }
-        )
-
-    # 1. technical_dictation (16)
-    for i, text in enumerate(TECHNICAL_TEST_PROMPTS):
-        voice = KOKORO_VOICES[idx % len(KOKORO_VOICES)]
-        speed = SPEED_LEVELS[(idx * 3) % len(SPEED_LEVELS)]
-        raw, actual_voice = synth.synthesize(text, voice=voice, speed=speed)
-        clean = scale_to_active_rms(trim_edges(raw), target_rms=0.125, peak_limit=0.85)
-        record("technical_dictation", f"tech_{i:02d}", pad_room_floor(rng, clean), text, actual_voice, speed, "clean")
-        idx += 1
-
-    # 2. numbers_dates_currency (14)
-    for i, text in enumerate(NUMBERS_TEST_PROMPTS):
-        voice = KOKORO_VOICES[idx % len(KOKORO_VOICES)]
-        speed = SPEED_LEVELS[(idx * 3 + 1) % len(SPEED_LEVELS)]
-        raw, actual_voice = synth.synthesize(text, voice=voice, speed=speed)
-        clean = scale_to_active_rms(trim_edges(raw), target_rms=0.125, peak_limit=0.85)
-        record("numbers_dates_currency", f"num_{i:02d}", pad_room_floor(rng, clean), text, actual_voice, speed, "clean")
-        idx += 1
-
-    # 3. conversational_pauses (14)
-    for i, clauses in enumerate(PAUSE_TEST_PROMPTS):
-        voice = KOKORO_VOICES[idx % len(KOKORO_VOICES)]
-        speed = SPEED_LEVELS[(idx * 3 + 2) % len(SPEED_LEVELS)]
-        audio, actual_voice = _build_pause_clip(rng, synth, clauses, voice, speed)
-        record(
-            "conversational_pauses",
-            f"pause_{i:02d}",
-            audio,
-            " ".join(clauses),
-            actual_voice,
-            speed,
-            "clause_pauses_breaths",
-        )
-        idx += 1
-
-    # 4. noisy_reverberant_tts (14)
-    for i, text in enumerate(NOISY_REVERB_TEST_PROMPTS):
-        voice = KOKORO_VOICES[idx % len(KOKORO_VOICES)]
-        speed = SPEED_LEVELS[(idx * 5) % len(SPEED_LEVELS)]
-        raw, actual_voice = synth.synthesize(text, voice=voice, speed=speed)
-        clean = scale_to_active_rms(trim_edges(raw), target_rms=0.125, peak_limit=0.85)
-        rt60_s = round(float(rng.uniform(0.35, 0.50)), 3)
-        snr_db = round(float(rng.uniform(12.0, 18.0)), 2)
-        if i % 3 == 0:
-            rev = apply_room_reverb(rng, clean, rt60_s=rt60_s)
-            degraded = apply_snr_noise(rng, pad_room_floor(rng, rev), snr_db=snr_db, dc_offset=0.010)
-            cond = f"reverb_{int(rt60_s * 1000)}ms_snr_{snr_db:.1f}db"
-        elif i % 3 == 1:
-            degraded = apply_snr_noise(rng, pad_room_floor(rng, clean), snr_db=snr_db, dc_offset=0.012)
-            cond = f"noise_snr_{snr_db:.1f}db"
-        else:
-            degraded = pad_room_floor(rng, apply_room_reverb(rng, clean, rt60_s=rt60_s))
-            cond = f"reverb_{int(rt60_s * 1000)}ms"
-        record("noisy_reverberant_tts", f"noisy_{i:02d}", degraded, text, actual_voice, speed, cond)
-        idx += 1
-
-    # 5. nonspeech_disturbances (6)
-    for name, audio, cond in _build_nonspeech_clips(rng):
-        record("nonspeech_disturbances", name, audio, "", "none", 1.0, cond)
-
-    manifest = {
-        "sample_rate": SR,
-        "tts_backend": synth.backend_name,
-        "seed": seed,
-        "prompt_digest": spoken_test_prompt_digest(),
-        "total_clips": len(clips),
-        "total_duration_s": round(sum(c["duration_s"] for c in clips), 2),
-        "clips": [{k: v for k, v in c.items() if k not in ("name", "ref")} for c in clips],
-    }
-    (test_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return clips
-
-
-def _load_existing_test_items(test_dir: pathlib.Path, *, seed: int) -> list[dict[str, Any]] | None:
-    manifest_path = test_dir / "manifest.json"
-    if not manifest_path.is_file():
-        return None
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if data.get("seed") != seed or data.get("prompt_digest") != spoken_test_prompt_digest():
-        return None
-    clips = data.get("clips")
-    if not isinstance(clips, list) or len(clips) != 64:
-        return None
-    items: list[dict[str, Any]] = []
-    for c in clips:
-        wav_path = pathlib.Path(c["wav"])
-        if not wav_path.is_file():
-            return None
-        items.append({**c, "name": c["id"], "ref": c["text"]})
-    return items
-
-
-def run_eval_stream(
-    binary: str,
-    model: str,
-    backend: str,
-    precision: str,
-    modes: Sequence[str],
-    items: Sequence[dict[str, Any]],
-) -> dict[str, list[dict[str, Any]]]:
-    """Executes ``eval-stream`` once for all ``modes`` of one model and scores the rows of each via ``asr_metrics``."""
-    wavs = [it["wav"] for it in items]
-    mode_arg = asr_metrics.mode_argument(modes)
-    cmd = [binary, "--backend", backend, "--precision", precision, "--model", model, "--mode", mode_arg, *wavs]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr}")
-    parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    rows = asr_metrics.split_rows_by_mode(parsed, modes)
-    return {
-        mode: asr_metrics.score_rows(items, rows[mode], mid_break_categories=("conversational_pauses",))
-        for mode in modes
-    }
-
-
-def score_and_summarize(
-    items: Sequence[dict[str, Any]],
-    rows: Sequence[dict[str, Any]],
-) -> dict[str, Any]:
-    """Pure offline scoring helper pairing ``items`` with raw ``eval-stream`` row dicts."""
-    scored = asr_metrics.score_rows(items, rows, mid_break_categories=("conversational_pauses",))
-    return asr_metrics.summarize(
-        scored,
-        mid_break_category="conversational_pauses",
-        nonspeech_category="nonspeech_disturbances",
-    )
-
-
-def _add_tts_args(parser: argparse.ArgumentParser) -> None:
+def add_tts_arguments(parser: argparse.ArgumentParser) -> None:
+    """Synthesizer selection and disjointness-manifest arguments shared by every command that speaks prompts."""
     parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Kokoro ONNX model & voices cache directory")
     parser.add_argument(
         "--tts-backend",
@@ -1451,91 +1106,36 @@ def _add_tts_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Kokoro-82M closed-loop Neural-TTS corpus & ASR benchmark")
-    sub = ap.add_subparsers(dest="command", required=True)
-
-    p_gen = sub.add_parser("generate-corpus", help="Synthesize a 320+ clip Neural-TTS distillation corpus")
-    p_gen.add_argument("--out-dir", default=DEFAULT_TRAIN_DIR)
-    p_gen.add_argument("--num-clips", type=int, default=320)
-    p_gen.add_argument("--seed", type=int, default=20261203)
-    _add_tts_args(p_gen)
-
-    p_eval = sub.add_parser("eval", help="Build & evaluate the 64-clip held-out Neural-TTS closed-loop benchmark")
-    p_eval.add_argument("--test-dir", default=DEFAULT_TEST_DIR)
-    p_eval.add_argument("--binary", default="./build/eval-stream")
-    p_eval.add_argument("--model", default=DEFAULT_MODEL)
-    p_eval.add_argument(
-        "--configs",
-        nargs="+",
-        default=["parakeet-coreml:q8:batch", "parakeet-coreml:q8:live"],
-    )
-    p_eval.add_argument("--seed", type=int, default=20261204)
-    p_eval.add_argument("--rebuild", action="store_true", help="Regenerate the 64 test WAVs even if cached")
-    p_eval.add_argument("--json", default=None, help="Optional output path for structured JSON evaluation results")
-    _add_tts_args(p_eval)
-
-    args = ap.parse_args(argv)
-    human_manifest = pathlib.Path(args.human_manifest) if args.human_manifest else None
+def synthesizer_from_args(args: argparse.Namespace) -> Synthesizer:
+    """The synthesizer selected by parsed `add_tts_arguments` arguments."""
     piper_model = pathlib.Path(args.piper_model) if args.piper_model else None
+    return build_synthesizer(args.tts_backend, pathlib.Path(args.cache_dir), piper_model=piper_model)
 
-    if args.command == "generate-corpus":
-        synth = build_synthesizer(args.tts_backend, pathlib.Path(args.cache_dir), piper_model=piper_model)
-        manifest = generate_corpus(
-            pathlib.Path(args.out_dir),
-            synth,
-            num_clips=args.num_clips,
-            seed=args.seed,
-            human_manifest=human_manifest,
-        )
-        print(
-            f"Generated {manifest['total_clips']} clips ({manifest['total_duration_s']:.1f} s) "
-            f"using {manifest['tts_backend']} -> {args.out_dir}/manifest.json"
-        )
-        return 0
 
-    try:
-        configs = [(cfg, *asr_metrics.parse_config(cfg)) for cfg in args.configs]
-    except ValueError as err:
-        ap.error(str(err))
-    if not os.path.exists(args.binary):
-        sys.exit(f"binary not found: {args.binary}")
+def human_manifest_from_args(args: argparse.Namespace) -> pathlib.Path | None:
+    """The LibriSpeech manifest named by parsed `add_tts_arguments` arguments, None when disabled with ''."""
+    return pathlib.Path(args.human_manifest) if args.human_manifest else None
 
-    test_dir = pathlib.Path(args.test_dir)
-    items = None if args.rebuild else _load_existing_test_items(test_dir, seed=args.seed)
-    if items is None:
-        synth = build_synthesizer(args.tts_backend, pathlib.Path(args.cache_dir), piper_model=piper_model)
-        items = build_test_suite(test_dir, synth, seed=args.seed, human_manifest=human_manifest)
-    else:
-        _verify_all_splits_disjoint(human_manifest)
 
-    results: dict[str, Any] = {}
-    runs = {(backend, precision): modes for backend, precision, modes in asr_metrics.plan_runs(c[1:] for c in configs)}
-    scored: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    for cfg, backend, precision, mode in configs:
-        if (backend, precision, mode) not in scored:  # the first config of a model runs all of its modes
-            by_mode = run_eval_stream(args.binary, args.model, backend, precision, runs[backend, precision], items)
-            scored.update({(backend, precision, m): rows for m, rows in by_mode.items()})
-        rows = scored[backend, precision, mode]
-        summary = asr_metrics.summarize(
-            rows,
-            mid_break_category="conversational_pauses",
-            nonspeech_category="nonspeech_disturbances",
-        )
-        results[cfg] = summary
-        print(asr_metrics.format_wer_table(cfg, summary))
-        if summary["nonspeech_hallucinated_words"] > 0:
-            for r in rows:
-                if r["category"] == "nonspeech_disturbances" and r["hyp"]:
-                    print(f"  [NonSpeech {r['name']}]: {r['hyp']!r}")
+def add_tts_corpus_arguments(parser: argparse.ArgumentParser) -> None:
+    """Arguments of `ane-weights tts-corpus`."""
+    parser.add_argument("--out-dir", default=DEFAULT_TRAIN_DIR, help="Corpus directory (clips/ and manifest.json)")
+    parser.add_argument("--num-clips", type=int, default=320, help="Number of clips to synthesize")
+    parser.add_argument("--seed", type=int, default=20261203, help="Seed of the acoustic conditions")
+    add_tts_arguments(parser)
 
-    if args.json:
-        out_json = pathlib.Path(args.json)
-        out_json.parent.mkdir(parents=True, exist_ok=True)
-        out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
-        print(f"\nSaved full JSON results to {args.json}")
+
+def run_tts_corpus_args(args: argparse.Namespace) -> int:
+    """Synthesizes the corpus described by parsed `add_tts_corpus_arguments` arguments."""
+    manifest = generate_corpus(
+        pathlib.Path(args.out_dir),
+        synthesizer_from_args(args),
+        num_clips=args.num_clips,
+        seed=args.seed,
+        human_manifest=human_manifest_from_args(args),
+    )
+    print(
+        f"Generated {manifest['total_clips']} clips ({manifest['total_duration_s']:.1f} s) "
+        f"using {manifest['tts_backend']} -> {args.out_dir}/manifest.json"
+    )
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -1,4 +1,7 @@
-"""Evaluation suites for multilingual, code-switching, and custom-vocabulary ASR."""
+"""Evaluation suites scored against ``eval-stream``: ``quality``, ``closed_loop`` and ``multilingual``.
+
+The names of the multilingual, code-switching and custom-vocabulary suite are re-exported here.
+"""
 
 from __future__ import annotations
 

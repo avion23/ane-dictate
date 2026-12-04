@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import tempfile
 import time
 from pathlib import Path
@@ -14,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 from scipy.stats import rankdata
 
+from ane_weights.asr_metrics import edit_ops, normalize_asr_words, normalize_words
 from ane_weights.audio import (
     build_acoustic_trigger_bank,
     compute_mel,
@@ -22,6 +22,7 @@ from ane_weights.audio import (
     synthesize_say,
 )
 from ane_weights.parakeet_ref import ParakeetMLX, _lstm_pred_step
+from ane_weights.policy import default_model_dir
 from ane_weights.safetensors_io import (
     detokenize_words,
     find_filler_tokens,
@@ -44,15 +45,6 @@ from ane_weights.types import (
     MagMode,
 )
 
-_NORM_TITLES: dict[str, str] = {
-    "mr": "mister",
-    "mrs": "missus",
-    "dr": "doctor",
-    "prof": "professor",
-    "st": "saint",
-}
-_NORM_TITLE_RE = re.compile(r"\b(mr|mrs|dr|prof|st)\.('s)?(?=\s|$|[^\w])")
-_SPELLING_EQUIV: dict[str, str] = {"ok": "okay", "recognising": "recognizing"}
 _CONV_TARGET_WORDS: tuple[str, ...] = ("yeah", "okay", "oh", "thank", "mister")
 
 
@@ -205,42 +197,6 @@ def _softmax_vocab_plus_blank(logits_2d: np.ndarray) -> np.ndarray:
     shifted = lv - np.max(lv, axis=-1, keepdims=True)
     ex = np.exp(shifted)
     return ex / np.sum(ex, axis=-1, keepdims=True)
-
-
-def _normalize_words(text: str, *, canonical: bool = False) -> list[str]:
-    """Tokenizes text into raw lowercase words or canonical ITN-expanded English words."""
-    t = text.lower().replace("\u2019", "'").replace("\u2018", "'")
-    if canonical:
-        t = _NORM_TITLE_RE.sub(lambda m: _NORM_TITLES[m.group(1)] + (m.group(2) or " "), t)
-    t = re.sub(r"[^\w\s']", " ", t)
-    out: list[str] = []
-    for raw in t.split():
-        tok = raw.strip("'") if canonical else raw
-        if not tok:
-            continue
-        if canonical and tok in _NORM_TITLES:
-            out.append(_NORM_TITLES[tok])
-        elif canonical:
-            out.append(_SPELLING_EQUIV.get(tok, tok))
-        else:
-            out.append(tok)
-    return out
-
-
-def _edit_distance(ref: list[str], hyp: list[str]) -> int:
-    """Word-level Levenshtein distance for WER calculation."""
-    n, m = len(ref), len(hyp)
-    prev = list(range(m + 1))
-    for i in range(1, n + 1):
-        curr = [i] + [0] * m
-        ri = ref[i - 1]
-        for j in range(1, m + 1):
-            if ri == hyp[j - 1]:
-                curr[j] = prev[j - 1]
-            else:
-                curr[j] = 1 + min(prev[j], curr[j - 1], prev[j - 1])
-        prev = curr
-    return prev[m]
 
 
 def inspect_joint_and_embed_priors(
@@ -618,19 +574,19 @@ def evaluate_prior_interventions(
                 exact_matches += 1
             else:
                 diffs.append({"id": cid, "baseline": baseline_texts[cid], "hyp": hyp})
-            if _normalize_words(hyp, canonical=False) == _normalize_words(baseline_texts[cid], canonical=False):
+            rw, hw = normalize_words(ref), normalize_words(hyp)
+            nrw, nhw = normalize_asr_words(ref), normalize_asr_words(hyp)
+            if hw == normalize_words(baseline_texts[cid]):
                 word_matches += 1
             punct_chars += sum(1 for ch in hyp if ch in ".,!?;:")
 
-            rw, hw = _normalize_words(ref, canonical=False), _normalize_words(hyp, canonical=False)
-            nrw, nhw = _normalize_words(ref, canonical=True), _normalize_words(hyp, canonical=True)
             if subset == "conversational":
                 for tw in _CONV_TARGET_WORDS:
                     r_cnt = nrw.count(tw)
                     conv_target_ref += r_cnt
                     conv_target_hits += min(r_cnt, nhw.count(tw))
-            re_cnt = _edit_distance(rw, hw)
-            ne_cnt = _edit_distance(nrw, nhw)
+            re_cnt = sum(edit_ops(rw, hw))
+            ne_cnt = sum(edit_ops(nrw, nhw))
             raw_err += re_cnt
             raw_ref += len(rw)
             norm_err += ne_cnt
@@ -724,19 +680,19 @@ def run_prior_audit(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for running the Parakeet prior-bias and trigger audit."""
-    parser = argparse.ArgumentParser(description="Audit Parakeet joint priors, blank alignment, and filler drift.")
-    parser.add_argument(
-        "--model",
-        default=str(Path.home() / "Library/Application Support/ane-dictate/parakeet"),
-        help="Parakeet model directory.",
-    )
+CLI_DESCRIPTION = "Audit Parakeet joint priors, blank alignment, and filler drift"
+
+
+def add_prior_audit_arguments(parser: argparse.ArgumentParser) -> None:
+    """Arguments of `ane-weights prior-audit`."""
+    parser.add_argument("--model", default=str(default_model_dir()), help="Parakeet model directory.")
     parser.add_argument("--human-dir", default=None, help="Optional LibriSpeech manifest directory.")
     parser.add_argument("--skip-interventions", action="store_true", help="Skip intervention sweep.")
     parser.add_argument("--json", help="Optional JSON output path.")
-    args = parser.parse_args(argv)
 
+
+def run_prior_audit_args(args: argparse.Namespace) -> int:
+    """Runs the audit described by parsed `add_prior_audit_arguments` arguments and prints its summary."""
     report = run_prior_audit(
         args.model,
         human_dir=args.human_dir,
@@ -760,15 +716,13 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 __all__ = [
+    "CLI_DESCRIPTION",
+    "add_prior_audit_arguments",
     "evaluate_prior_interventions",
     "evaluate_trigger_prior_distribution",
     "evaluate_zero_encoder_blank_state",
     "inspect_joint_and_embed_priors",
-    "main",
     "run_prior_audit",
+    "run_prior_audit_args",
 ]

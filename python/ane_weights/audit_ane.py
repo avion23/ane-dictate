@@ -354,7 +354,7 @@ def audit_ane_weights(
 ) -> dict[str, Any]:
     """The M2 ANE accumulator audit of an in-memory checkpoint on `clips` ({"id", "category", "audio"} each).
 
-    `ln_guard` is the LayerNorm guard policy of the graph being audited (`export_coreml.py --unguarded-ln` /
+    `ln_guard` is the LayerNorm guard policy of the graph being audited (`parakeet_coreml.py --unguarded-ln` /
     `--guard-l0-only`): it decides which LayerNorm arithmetic the activations are propagated with and which
     sticky-Inf count `emitted_ln_sticky_inf_instances` reports. The `raw_*` and `peak_norm_*` columns are
     recorded for every layer regardless.

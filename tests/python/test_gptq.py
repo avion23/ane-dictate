@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import json
-import sys
 import wave
 from pathlib import Path
 from typing import Any
@@ -72,8 +71,8 @@ from ane_weights.types import (
 
 
 def _load_export_coreml_namespace(*names: str) -> dict[str, Any]:
-    """Executes selected pure-NumPy helpers from scripts/export_coreml.py without requiring coremltools."""
-    path = Path(__file__).resolve().parents[2] / "scripts" / "export_coreml.py"
+    """Executes selected pure-NumPy helpers from export/parakeet_coreml.py without requiring coremltools."""
+    path = Path(__file__).resolve().parents[2] / "export" / "parakeet_coreml.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     wanted = set(names)
     body = [
@@ -273,14 +272,10 @@ def test_gptq_q4_exact_lut_roundtrip_and_export_coreml_helper() -> None:
 
 def test_coreml_palettize_weights_exact_lut_reconstruction() -> None:
     ct = pytest.importorskip("coremltools")
+    import parakeet_coreml
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
     from coremltools.optimize.coreml._quantization_passes import optimize_utils
-
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
 
     rng = np.random.default_rng(2026)
     out_c, in_c = 64, 128
@@ -322,8 +317,8 @@ def test_coreml_palettize_weights_exact_lut_reconstruction() -> None:
             dec = optimize_utils.lut_to_dense(op.indices.val, op.lut.val, None)
             assert np.allclose(dec.astype(np.float32), w_q4_f16.astype(np.float32), atol=0.0, rtol=0.0)
 
-    # 2. export_coreml.compress_model exact custom-LUT fast path
-    m_comp = export_coreml.compress_model(
+    # 2. parakeet_coreml.compress_model exact custom-LUT fast path
+    m_comp = parakeet_coreml.compress_model(
         mlmodel,
         "q4",
         {"conv0": w_q4},
@@ -689,8 +684,8 @@ def test_apply_residual_scale_gauge_scales_expected_tensors() -> None:
 
 def test_prompts_disjoint_from_eval_and_bench() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    eval_text = (repo_root / "benchmarks" / "eval_quality.py").read_text(encoding="utf-8").lower()
-    bench_text = (repo_root / "benchmarks" / "bench.py").read_text(encoding="utf-8").lower()
+    eval_text = (repo_root / "python" / "ane_weights" / "eval" / "quality.py").read_text(encoding="utf-8").lower()
+    bench_text = (repo_root / "bench" / "latency.py").read_text(encoding="utf-8").lower()
 
     calib_texts = [t.lower() for _, _, t in CALIBRATION_PROMPTS]
     distill_texts = [t.lower() for t in DISTILL_PROMPTS]
@@ -851,20 +846,17 @@ def test_outlier_sets_follow_canonical_policy() -> None:
 
 def test_export_outlier_sets_and_constants_match_canonical_policy() -> None:
     pytest.importorskip("coremltools")
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
+    import parakeet_coreml
 
     for name in ("Q8_OUTLIER_REL_L2", "Q4_OUTLIER_UNI_REL", "DW_CONV_L1_PRESCALE_THRESHOLD", "DW_CONV_PRESCALE"):
-        assert getattr(export_coreml, name) == getattr(policy, name)
-    assert export_coreml.is_ane_forced_fp16_linear is policy.is_ane_forced_fp16_linear
-    assert float(export_coreml.LN_EPS_F16) == policy.LN_EPS_FP16
+        assert getattr(parakeet_coreml, name) == getattr(policy, name)
+    assert parakeet_coreml.is_ane_forced_fp16_linear is policy.is_ane_forced_fp16_linear
+    assert float(parakeet_coreml.LN_EPS_F16) == policy.LN_EPS_FP16
     weights = _weights_with_q8_outlier_op()
     q8_set, q4_set = compute_parakeet_outlier_sets(weights, "q4")
-    assert export_coreml.compute_outlier_sets(weights, "q4") == (q8_set, q4_set)
-    assert export_coreml.compute_outlier_sets(weights, "q8") == (q8_set, set())
-    assert export_coreml.compute_outlier_sets(weights, "fp16") == (set(), set())
+    assert parakeet_coreml.compute_outlier_sets(weights, "q4") == (q8_set, q4_set)
+    assert parakeet_coreml.compute_outlier_sets(weights, "q8") == (q8_set, set())
+    assert parakeet_coreml.compute_outlier_sets(weights, "fp16") == (set(), set())
 
 
 def test_distill_and_gptq_only_reference_existing_mlx_numpy_attributes() -> None:
@@ -923,13 +915,9 @@ def test_ane_student_forward_layer_norm_uses_hardware_fp16_epsilon() -> None:
 
 def test_export_q4_leaves_fp16_only_outlier_ops_unpalettized() -> None:
     ct = pytest.importorskip("coremltools")
+    import parakeet_coreml
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
-
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
 
     rng = np.random.default_rng(21)
     mats = {name: rng.normal(0.0, 0.1, size=(64, 64)).astype(np.float32) for name in ("keep_fp16", "to_q8", "to_q4")}
@@ -941,9 +929,9 @@ def test_export_q4_leaves_fp16_only_outlier_ops_unpalettized() -> None:
             x = mb.conv(x=x, weight=w16, pad_type="valid", strides=[1, 1], dilations=[1, 1], groups=1, name=name)
         return x
 
-    mlmodel = export_coreml.convert_fp16_program(prog, ct.target.iOS18)
+    mlmodel = parakeet_coreml.convert_fp16_program(prog, ct.target.iOS18)
     # `keep_fp16` is a q8 outlier that is not also a q4 outlier (e.g. l1_pw2 / l2_pw2 on the real model).
-    out = export_coreml.compress_model(mlmodel, "q4", mats, [], {"keep_fp16"}, {"to_q8"}, weight_threshold=1)
+    out = parakeet_coreml.compress_model(mlmodel, "q4", mats, [], {"keep_fp16"}, {"to_q8"}, weight_threshold=1)
     producers = {op.name: op.weight.op for op in out._mil_program.functions["main"].operations if op.name in mats}
     assert producers["to_q4"].op_type == "constexpr_lut_to_dense"
     assert producers["to_q8"].op_type == "constexpr_blockwise_shift_scale"
@@ -954,10 +942,7 @@ def test_export_q4_leaves_fp16_only_outlier_ops_unpalettized() -> None:
 
 def test_export_keeps_depthwise_prescale_out_of_conv_and_fp16_under_compression() -> None:
     ct = pytest.importorskip("coremltools")
-    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import export_coreml
+    import parakeet_coreml
 
     weights = _make_synthetic_parakeet_weights(seed=9, scale=0.02)
     rng = np.random.default_rng(10)
@@ -970,7 +955,7 @@ def test_export_keeps_depthwise_prescale_out_of_conv_and_fp16_under_compression(
     hot_l1 = float(np.abs(weights[hot_key][7]).sum()) / np.sqrt(1.0 + 1e-5)
     assert hot_l1 > policy.DW_CONV_L1_PRESCALE_THRESHOLD
 
-    mlmodel, linear_ops, dw_names = export_coreml.build_encoder_model(weights, 2, ct.target.iOS17)
+    mlmodel, linear_ops, dw_names = parakeet_coreml.build_encoder_model(weights, 2, ct.target.iOS17)
     ops = {op.name: op for op in mlmodel._mil_program.functions["main"].operations}
     # coremltools' default fuse_conv_scale folded the x8 restore back into the conv and renamed it `l3_dw_sc`.
     assert ops["l3_dw"].op_type == "conv" and ops["l3_dw_sc"].op_type == "mul"
@@ -980,7 +965,7 @@ def test_export_keeps_depthwise_prescale_out_of_conv_and_fp16_under_compression(
     assert float(ops["l3_dw_sc"].y.val.reshape(-1)[7]) == 1.0 / policy.DW_CONV_PRESCALE
 
     # Depthwise convs are excluded from compression by name, so the name must still resolve after conversion.
-    q8_model = export_coreml.compress_model(mlmodel, "q8", linear_ops, dw_names, set(), set())
+    q8_model = parakeet_coreml.compress_model(mlmodel, "q8", linear_ops, dw_names, set(), set())
     q8_ops = {op.name: op for op in q8_model._mil_program.functions["main"].operations}
     assert all(q8_ops[name].weight.op.op_type == "const" for name in dw_names)
     assert q8_ops["l3_ff1_up"].weight.op.op_type == "constexpr_affine_dequantize"

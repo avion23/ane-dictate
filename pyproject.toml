@@ -32,7 +32,7 @@ packages = ["python/ane_weights"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
-pythonpath = ["python"]
+pythonpath = ["python", "export"]
 
 [tool.ruff]
 line-length = 120

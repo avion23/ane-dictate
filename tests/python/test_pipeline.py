@@ -660,7 +660,7 @@ class _Harness:
         self.calls.append(("export", precision, guard, sha256_file(model_dir / "model.safetensors")))
         cpu = self.options.get("cpu_ops", {}).get(precision, 0)
         if self.options.get("export_raises") == precision:
-            raise RuntimeError(f"export_coreml.py --precision {precision} failed: boom")
+            raise RuntimeError(f"parakeet_coreml.py --precision {precision} failed: boom")
         stats = {"total_ops": 900, "ane_ops": 900 - cpu, "cpu_ops": cpu, "gpu_ops": 0}
         return {"encoder_t32": stats, "encoder_t112": dict(stats), "fast_ane": True, "ln_guard": guard.value}
 
@@ -987,7 +987,7 @@ def test_pipeline_refuses_a_modified_source(tmp_path: Path) -> None:
     with pytest.raises(DirtySourceError, match=r"patch_manifest\.json.*model\.stock\.safetensors.*--allow-dirty-src"):
         run_finetune_pipeline(config, harness.ops())
     assert harness.calls == [] and not (tmp_path / "out").exists()  # refused before anything ran or was written
-    assert pipeline.main(["--src", str(src), "--out", str(tmp_path / "out"), "--skip-distill"]) == 2
+    assert cli.main(["pipeline", "--src", str(src), "--out", str(tmp_path / "out"), "--skip-distill"]) == 2
     # The stock file itself is clean: the manifest describes another file.
     assert pipeline.inspect_source(src / "model.stock.safetensors", weights).recommended is None
     (src / "patch_manifest.json").write_text(json.dumps({"output_sha256": "0" * 64, "steps": []}))
@@ -1006,7 +1006,7 @@ def test_pipeline_refuses_a_modified_source(tmp_path: Path) -> None:
 
 
 def test_export_helpers_and_plan_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    script = Path("scripts/export_coreml.py")
+    script = Path("export/parakeet_coreml.py")
     monkeypatch.setattr(pipeline.shutil, "which", lambda name: None)
     assert pipeline.export_interpreter(script) == [sys.executable, str(script)]
     monkeypatch.setattr(pipeline.shutil, "which", lambda name: f"/opt/bin/{name}")
@@ -1100,8 +1100,8 @@ def test_pipeline_cli_shares_one_argument_definition(monkeypatch: pytest.MonkeyP
 
     seen: list[argparse.Namespace] = []
     monkeypatch.setattr(pipeline, "run_pipeline_args", lambda args: seen.append(args) or 5)
-    assert cli.main(["pipeline", *argv]) == 5 and pipeline.main(argv) == 5
-    assert [{k: v for k, v in vars(a).items() if k != "command"} for a in seen] == [expected, expected]
+    assert cli.main(["pipeline", *argv]) == 5
+    assert [{k: v for k, v in vars(a).items() if k != "command"} for a in seen] == [expected]
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["pipeline"])
     exported = pipeline.__all__

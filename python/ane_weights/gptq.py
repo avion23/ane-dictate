@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import subprocess
 import tempfile
 from collections.abc import Sequence
 from functools import partial
@@ -17,7 +16,7 @@ from scipy.io import wavfile as scipy_wavfile
 from scipy.linalg import solve_triangular
 from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
 
-from ane_weights.audio import compute_mel, read_wav_f32
+from ane_weights.audio import compute_mel, installed_say_voices, pink_noise, read_wav_f32, synthesize_say
 from ane_weights.geometry import ane_q8_row_rel_l2
 from ane_weights.parakeet_ref import (
     ParakeetMLX,
@@ -60,7 +59,7 @@ _LINEAR_OP_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 # Layers whose linears never go below Q8 in q4 mode: the first block and the last two before joint.enc.
 _Q4_PROTECTED_LAYERS = frozenset({0, LAYERS - 2, LAYERS - 1})
 
-# Disjoint calibration prompts (zero overlap with benchmarks/eval_quality.py, benchmarks/bench.py, or LibriSpeech).
+# Disjoint calibration prompts (zero overlap with eval/quality.py, bench/latency.py, or LibriSpeech).
 CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
     (
         "Samantha",
@@ -165,60 +164,16 @@ CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
 )
 
 
-def _installed_say_voices() -> set[str]:
-    proc = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        return set()
-    voices: set[str] = set()
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            continue
-        # Voice names may include locale in parens, e.g. "Daniel (English (UK))".
-        head = line.split("#", 1)[0].strip()
-        if not head:
-            continue
-        tokens = head.split()
-        if tokens:
-            voices.add(tokens[0])
-            if "(" in head:
-                voices.add(head.split("(", 1)[0].strip())
-    return voices
-
-
-def _synth_say_wav(path: Path, text: str, voice: str | None, rate: int) -> np.ndarray:
-    aiff = path.with_suffix(".aiff")
-    cmd = ["/usr/bin/say", "-r", str(rate), "-o", str(aiff)]
-    if voice:
-        cmd.extend(["-v", voice])
-    cmd.append(text)
-    subprocess.run(cmd, check=True)
-    subprocess.run(
-        ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(path)],
-        check=True,
-    )
-    aiff.unlink(missing_ok=True)
-    return read_wav_f32(path)
-
-
-def _pink_noise(rng: np.random.Generator, n: int) -> np.ndarray:
-    white = rng.standard_normal(n)
-    freqs = np.fft.rfftfreq(n, 1.0 / RATE)
-    scale = 1.0 / np.maximum(freqs, 20.0) ** 0.5
-    pink = np.fft.irfft(np.fft.rfft(white) * scale, n=n)
-    pink /= np.sqrt(np.mean(pink**2) + 1e-12)
-    return pink.astype(np.float32)
-
-
 def _disturb_clip(rng: np.random.Generator, x: np.ndarray, idx: int) -> np.ndarray:
     """Applies diverse acoustic conditions (clean, SNR 14dB noise, light reverb, quiet scaling)."""
     mode = idx % 4
     if mode == 0:
-        pad = 0.002 * _pink_noise(rng, int(0.25 * RATE))
+        pad = 0.002 * pink_noise(rng, int(0.25 * RATE))
         return np.concatenate([pad, x, pad]).astype(np.float32)
     if mode == 1:
         sig_rms = float(np.sqrt(np.mean(x**2) + 1e-12))
         t = np.arange(len(x), dtype=np.float32) / RATE
-        noise = 0.85 * _pink_noise(rng, len(x)) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t).astype(np.float32)
+        noise = 0.85 * pink_noise(rng, len(x)) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t).astype(np.float32)
         n_rms = float(np.sqrt(np.mean(noise**2) + 1e-12))
         target_n_rms = sig_rms / (10.0 ** (14.0 / 20.0))
         return np.clip(x + noise * (target_n_rms / n_rms), -0.98, 0.98).astype(np.float32)
@@ -247,9 +202,9 @@ def generate_calibration_clips(
     num_clips: int = 20,
     seed: int = 20261204,
 ) -> list[np.ndarray]:
-    """Synthesizes disjoint 16 kHz mono speech + disturbed calibration clips via macOS `say` + `afconvert`."""
+    """Synthesizes disjoint 16 kHz mono speech + disturbed calibration clips via macOS `say`."""
     rng = np.random.default_rng(seed)
-    installed = _installed_say_voices()
+    installed = installed_say_voices()
     clips: list[np.ndarray] = []
 
     def _run(work_dir: Path) -> None:
@@ -257,7 +212,7 @@ def generate_calibration_clips(
         for idx, (voice, rate, text) in enumerate(prompts):
             wav_path = work_dir / f"calib_{idx:02d}.wav"
             chosen_voice = voice if (not installed or voice in installed) else None
-            raw = _synth_say_wav(wav_path, text, chosen_voice, rate)
+            raw = synthesize_say(text, wav_path, chosen_voice, rate_wpm=rate)
             clips.append(_disturb_clip(rng, raw, idx))
 
     if calib_dir is not None:
@@ -914,7 +869,7 @@ def run_sequential_parakeet_gptq(
     """Runs sequential layer-by-layer GPTQ over Parakeet's 24 FastConformer layers + joint.enc.
 
     Returns a mapping from CoreML linear op name (`l0_ff1_up`, ..., `enc`) to quantized FP32 weights
-    ready for `export_coreml.build_encoder_model` + `compress_model`. When `return_biases=True`, also
+    ready for `parakeet_coreml.build_encoder_model` + `compress_model`. When `return_biases=True`, also
     returns a mapping of bias tensor keys (`joint.enc.bias` and any present encoder linear biases) to
     their closed-form LS-corrected FP32 biases.
 
