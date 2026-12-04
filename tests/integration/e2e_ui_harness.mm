@@ -314,7 +314,7 @@ int run_accessibility_test() {
 
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         [app finishLaunching];
 
         NSRunningApplication *prev_app = [[NSWorkspace sharedWorkspace] frontmostApplication];
@@ -335,6 +335,8 @@ int run_accessibility_test() {
         text_view.automaticSpellingCorrectionEnabled = NO;
         window.contentView = text_view;
 
+        [window makeKeyAndOrderFront:nil];
+        [window makeFirstResponder:text_view];
         if (@available(macOS 14.0, *)) {
             [app activate];
         } else {
@@ -343,12 +345,19 @@ int run_accessibility_test() {
             [app activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
         }
-        [window makeKeyAndOrderFront:nil];
-        [window makeFirstResponder:text_view];
 
-        pump_appkit(0.25, ^BOOL {
+        pump_appkit(0.5, ^BOOL {
             return app.isActive && window.isKeyWindow;
         });
+
+        if (!(app.isActive && window.isKeyWindow)) {
+            [window orderOut:nil];
+            [window close];
+            if (prev_app && ![prev_app isEqual:[NSRunningApplication currentApplication]])
+                [prev_app activateWithOptions:0];
+            std::puts("e2e-ui-harness: skipped (--accessibility): test window could not acquire key focus");
+            return kSkippedReturnCode;
+        }
 
         const std::string payload = "Hello, Parakeet — Café 🚀 line1\nline2";
         type_text(payload);
