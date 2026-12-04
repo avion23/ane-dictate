@@ -186,7 +186,7 @@ EvalResult run_batch(Transcriber &t, const std::vector<float> &samples, Language
 }
 
 EvalResult run_live(Transcriber &t, const std::vector<float> &samples, Language lang) {
-    constexpr size_t tick_samples = sample_rate / 5; // 200 ms
+    constexpr size_t tick_samples = sample_rate * LiveStream::live_tick_ms / 1000;
 
     EvalResult r{};
     LiveStream stream;

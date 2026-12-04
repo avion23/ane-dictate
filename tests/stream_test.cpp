@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -186,7 +187,7 @@ int main() {
     }
 
     {
-        // LiveStream: 0 evals on silence, conditioned_window taper+pad, 450 ms right-horizon holdback, and
+        // LiveStream: 0 evals on silence, conditioned_window taper+pad, 350 ms right-horizon holdback, and
         // pause settling without wiping context.
         LiveStream ls;
         std::vector<float> silence(stream_rate * 2, 0.f);
@@ -210,7 +211,9 @@ int main() {
             {"speculative", 42000, 47000, 0.4f},
         };
         expect(ls.apply_words(audio.data(), stream_rate * 3, w1, plan.hold_words), "", "first tick holds pending");
-        // Second active tick at 3.2 s: 'speculative' is inside 450 ms horizon so it stays held back.
+        expect(ls.apply_words(audio.data(), stream_rate * 3 + stream_rate / 10, w1, plan.hold_words), "",
+               "active speech: two transcripts do not agree yet");
+        // Third active tick at 3.2 s: 'speculative' is inside 350 ms horizon so it stays held back.
         std::vector<Word> w2 = w1;
         w2[3].end_sample = stream_rate * 3 + 2000;
         w2.push_back({"tail", stream_rate * 3 + 2000, stream_rate * 3 + 3000, 0.5f});
@@ -239,6 +242,7 @@ int main() {
             {"e", 34000, 38000, 0.9f}, {"f", 38000, 42000, 0.9f}, {"g", 42000, 46000, 0.9f},
         };
         expect(ls.apply_words(audio.data(), stream_rate * 3, good, plan.hold_words), "", "anchor-loss: first tick");
+        expect(ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2), "", "anchor-loss: second tick");
         expect(ls.apply_words(audio.data(), stream_rate * 3 + 3200, good, 2), "a b c d e", "anchor-loss: agreed prefix");
         // 650 ms of silence, so the retry 200 ms later (850 ms) still comes before the 900 ms utterance pause.
         const size_t clause_len = stream_rate * 3 + stream_rate * 65 / 100;
@@ -271,6 +275,7 @@ int main() {
             {"e", 34000, 38000, 0.9f}, {"f", 38000, 42000, 0.9f}, {"g", 42000, 46000, 0.9f},
         };
         ls.apply_words(audio.data(), stream_rate * 3, good, 2);
+        ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2);
         ls.apply_words(audio.data(), stream_rate * 3 + 3200, good, 2);
         ls.apply_words(audio.data(), audio.size(), {}, 1);
         expect(ls.finish(), " f g", "anchor-loss: cached finish types the held words after an empty hypothesis");
@@ -287,6 +292,7 @@ int main() {
         std::vector<Word> words;
         for (size_t k = 0; k < 8; ++k)
             words.push_back({"w" + std::to_string(k), k * 2 * stream_rate, k * 2 * stream_rate + stream_rate * 5 / 2, 0.9f});
+        ls.apply_words(audio.data(), audio.size(), words, 2);
         ls.apply_words(audio.data(), audio.size(), words, 2);
         expect(ls.apply_words(audio.data(), audio.size(), words, 2), "w0 w1 w2 w3 w4 w5", "long cut: six committed");
         expect(ls.offset(), 0, "long cut: no timestamp trim happened");
@@ -416,6 +422,7 @@ int main() {
             {"e", 34000, 38000, 0.9f}, {"f", 38000, 42000, 0.9f}, {"g", 42000, 46000, 0.9f},
         };
         ls.apply_words(audio.data(), stream_rate * 3, good, 2);
+        ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2);
         expect(ls.apply_words(audio.data(), audio.size(), good, 2), "a b c d e", "empty final: agreed prefix");
         expect(ls.needs_finish_asr(audio.data(), audio.size()) ? "yes" : "no", "yes", "empty final: stop mid-speech");
         expect(ls.finish(final_text), " f g", "empty final: an empty or unanchored final transcript keeps the held words");
@@ -445,6 +452,7 @@ int main() {
         expect(snap.settling_tail && snap.words.front().pending ? "pending" : "other", "pending", "hud: settling");
         expect(near(snap.decidedness, std::pow(0.9 * 0.9 * 0.9 * 0.9 * 0.9 * 0.7 * 0.3, 1.0 / 7.0)) ? "mean" : "other",
                "mean", "hud: decidedness is the geometric mean of all seven pending confidences");
+        expect(ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2), "", "hud: two transcripts type nothing");
         expect(ls.apply_words(audio.data(), stream_rate * 3 + 3200, good, 2), "a b c d e", "hud: agreed prefix is typed");
         snap = ls.hud_snapshot();
         expect(snap.words.size(), 7, "hud: typed and pending words");
@@ -556,6 +564,7 @@ int main() {
         auto plan = ls.plan_tick(audio.data(), stream_rate * 3, settled);
         const std::vector<Word> words{{"a", 4000, 12000, 0.9f}, {"b", 12000, 20000, 0.9f}, {"c", 20000, 28000, 0.9f}};
         ls.apply_words(audio.data(), stream_rate * 3, words, plan.hold_words);
+        ls.apply_words(audio.data(), stream_rate * 3 + 1600, words, 2);
         expect(ls.apply_words(audio.data(), stream_rate * 3 + 3200, words, 2), "a", "compaction: agreed prefix");
         plan = ls.plan_tick(audio.data(), stream_rate * 5, settled);
         expect(settled, " b c", "compaction: the pause settles the tail");
@@ -581,10 +590,123 @@ int main() {
         fill(stream_rate * 18, audio.size());
         const size_t resumed = stream_rate * 18 + 3200;
         plan = ls.plan_tick(audio.data() + ls.offset(), resumed - ls.offset(), settled);
-        expect(plan.action == LiveStream::Action::run_words && plan.hold_words == 2 ? "run" : "skip", "run",
-               "compaction: speech resumes on its first tick");
+        expect(plan.action == LiveStream::Action::run_words && plan.hold_words == LiveStream::active_hold ? "run" : "skip",
+               "run", "compaction: speech resumes on its first tick");
         expect(ls.needs_finish_asr(audio.data() + ls.offset(), resumed - ls.offset()) ? "yes" : "no", "yes",
                "compaction: a stop in resumed speech runs the final ASR");
+    }
+
+    {
+        // Agreement::pending_runs: with min_runs 3 a word is typed once three transcripts in a row had it, and a
+        // changed word restarts the count for itself and every word after it.
+        const auto timed = [](std::initializer_list<const char *> texts) {
+            std::vector<Word> words;
+            for (const char *t : texts)
+                words.push_back({t, words.size() * 8000, (words.size() + 1) * 8000, 0.9f});
+            return words;
+        };
+        const auto runs = [](const Agreement &s) {
+            std::string out;
+            for (const uint32_t r : s.pending_runs)
+                out += std::to_string(r);
+            return out;
+        };
+        Agreement s;
+        expect(commit(s, timed({"a", "b", "c"}), 1, 3), "", "runs: first transcript");
+        expect(runs(s), "111", "runs: every pending word was seen once");
+        expect(commit(s, timed({"a", "b", "c", "d"}), 1, 3), "", "runs: two transcripts are not three");
+        expect(runs(s), "2221", "runs: repeated words count up, a new word starts at 1");
+        expect(commit(s, timed({"a", "b", "x", "d", "e"}), 1, 3), "a b", "runs: three transcripts type the agreed prefix");
+        expect(s.pending.size() == 3 && s.pending[0] == "x" ? runs(s) : "other", "111",
+               "runs: a changed word restarts itself and the words after it");
+        expect(commit(s, timed({"a", "b", "x", "d", "e"}), 1, 3), "", "runs: the changed words need three again");
+        expect(runs(s), "222", "runs: the changed words count up");
+        expect(commit(s, timed({"a", "b", "x", "d", "e", "f"}), 1, 3), " x d e", "runs: typed on their third transcript");
+        expect(runs(s), "1", "runs: only the new word is pending");
+
+        // A word kept back by the hold keeps its run and is typed as soon as the hold lets go of it.
+        Agreement held;
+        commit(held, timed({"p", "q"}), 1, 3);
+        commit(held, timed({"p", "q"}), 1, 3);
+        expect(commit(held, timed({"p", "q"}), 1, 3), "p", "runs: the held last word is not typed");
+        expect(runs(held), "3", "runs: the held word keeps its run");
+        expect(commit(held, timed({"p", "q", "r"}), 1, 3), " q", "runs: the held word is typed once another follows");
+        expect(commit(held, timed({"p", "q", "r"}), 0, 2), " r", "runs: two transcripts are enough with min_runs 2");
+        expect(runs(held), "", "runs: nothing pending, no runs");
+
+        Agreement two;
+        commit(two, timed({"a", "b"}), 1);
+        expect(commit(two, timed({"a", "b"}), 1), "a", "runs: min_runs defaults to LocalAgreement-2");
+        flush(two, "a b");
+        expect(two.pending_runs.size(), 0, "runs: flush clears them");
+    }
+
+    {
+        // Active speech: the tick is 100 ms, a word needs three agreeing transcripts and must end 350 ms before the
+        // window's end, or 200 ms when the model gives it and the word after it at least 0.9.
+        expect(LiveStream::live_tick_ms, 100, "live tick is 100 ms");
+        expect(LiveStream::right_horizon, stream_rate * 35 / 100, "right horizon is 350 ms");
+        expect(LiveStream::fast_horizon, stream_rate * 20 / 100, "fast horizon is 200 ms");
+        expect(LiveStream::active_agreement, 3, "active speech needs three transcripts");
+        const size_t len = stream_rate * 3; // horizon from 42400, fast horizon from 44800
+        std::vector<float> audio(len + stream_rate, 0.f);
+        for (size_t i = 0; i < len; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+        // The text typed by the third of three identical active ticks; c, d and e end inside the right horizon.
+        const auto third_tick = [&](float c_conf, float d_conf, float e_conf, size_t d_end) {
+            const std::vector<Word> words{{"a", 4000, 12000, 0.95f},   {"b", 12000, 20000, 0.95f},
+                                          {"c", 36000, 43000, c_conf}, {"d", 43000, d_end, d_conf},
+                                          {"e", d_end, 47000, e_conf}};
+            LiveStream ls;
+            std::string settled;
+            const auto plan = ls.plan_tick(audio.data(), len, settled);
+            expect(plan.active_speech && plan.hold_words == LiveStream::active_hold ? "active" : "other", "active",
+                   "horizon: speech up to the window's end is active");
+            expect(ls.apply_words(audio.data(), len, words, plan.hold_words), "", "horizon: first transcript");
+            expect(ls.apply_words(audio.data(), len, words, plan.hold_words), "", "horizon: second transcript");
+            return ls.apply_words(audio.data(), len, words, plan.hold_words);
+        };
+        expect(third_tick(0.95f, 0.95f, 0.95f, 44000), "a b c d", "fast commit: confident words 200 ms back are typed");
+        expect(third_tick(0.95f, 0.95f, 0.95f, 45000), "a b c", "fast commit: a word inside the fast horizon is held");
+        expect(third_tick(0.95f, 0.95f, 0.5f, 44000), "a b c", "fast commit: a word before an unsure one is held");
+        expect(third_tick(0.95f, 0.5f, 0.95f, 44000), "a b", "fast commit: an unsure word holds itself and the one before");
+        expect(third_tick(0.5f, 0.95f, 0.95f, 44000), "a b", "fast commit: nothing is typed past a held word");
+        expect(third_tick(0.89f, 0.95f, 0.95f, 44000), "a b", "fast commit: 0.89 is not confident");
+
+        // A clause pause is not active speech: two transcripts agree, and only the last word is held.
+        const std::vector<Word> words{{"a", 4000, 12000, 0.5f}, {"b", 12000, 20000, 0.5f}, {"c", 36000, 43000, 0.5f},
+                                      {"d", 43000, 44000, 0.5f}, {"e", 44000, 47000, 0.5f}};
+        LiveStream ls;
+        std::string settled;
+        auto plan = ls.plan_tick(audio.data(), len, settled);
+        expect(ls.apply_words(audio.data(), len, words, plan.hold_words), "", "clause: first transcript");
+        const size_t clause_len = len + stream_rate * 65 / 100;
+        plan = ls.plan_tick(audio.data(), clause_len, settled);
+        expect(!plan.active_speech && plan.hold_words == 1 ? "clause" : "other", "clause", "clause: 650 ms of silence");
+        expect(ls.apply_words(audio.data(), clause_len, words, plan.hold_words), "a b c d",
+               "clause: the second transcript types all but the last word");
+    }
+
+    {
+        // A transcript that drops untyped words leaves nothing pending, yet the speech was heard: the stop must run
+        // the final pass instead of taking the session for settled.
+        LiveStream ls;
+        std::vector<float> audio(stream_rate * 3);
+        for (size_t i = 0; i < audio.size(); ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+        std::string settled;
+        ls.plan_tick(audio.data(), audio.size(), settled);
+        std::vector<Word> words{{"a", 4000, 12000, 0.9f},  {"b", 12000, 20000, 0.9f}, {"c", 20000, 28000, 0.9f},
+                                {"d", 28000, 34000, 0.9f}, {"e", 34000, 38000, 0.9f}, {"f", 38000, 42000, 0.9f},
+                                {"g", 42000, 46000, 0.9f}};
+        ls.apply_words(audio.data(), audio.size(), words, 2);
+        ls.apply_words(audio.data(), audio.size(), words, 2);
+        expect(ls.apply_words(audio.data(), audio.size(), words, 2), "a b c d e", "dropped tail: agreed prefix");
+        words.resize(5);
+        expect(ls.apply_words(audio.data(), audio.size(), words, 2), "", "dropped tail: the shorter transcript types nothing");
+        expect(ls.hud_pending(), "", "dropped tail: nothing is pending");
+        expect(ls.needs_finish_asr(audio.data(), audio.size()) ? "yes" : "no", "yes",
+               "dropped tail: the final pass still runs");
     }
 
     if (failures)

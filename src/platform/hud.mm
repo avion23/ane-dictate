@@ -55,7 +55,7 @@ constexpr CGFloat bar_min = 4.0, bar_span = 18.0;                 // bar heights
 constexpr float speech_gate_rms = 0.0010f;                       // the gate of is_silent() (-60.0 dBFS)
 constexpr float clip_rms = 0.70f;
 constexpr float decided_high = 0.85f, decided_low = 0.55f;       // shared by the bars and the pending words
-constexpr uint64_t level_interval_ns = 30ULL * 1000ULL * 1000ULL; // 33 Hz (> 25 Hz AudioQueue, zero beat-aliasing)
+constexpr uint64_t level_interval_ns = 30ULL * 1000ULL * 1000ULL; // at most 33 Hz of the AudioQueue's 50 Hz
 
 uint64_t steady_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(

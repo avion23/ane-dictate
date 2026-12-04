@@ -39,7 +39,7 @@ using ipc::system_error;
 using ipc::write_all;
 
 constexpr int signals[] = {SIGINT, SIGTERM};
-constexpr auto live_tick = std::chrono::milliseconds(200), audio_stall = std::chrono::milliseconds(3000);
+constexpr auto live_tick = std::chrono::milliseconds(LiveStream::live_tick_ms), audio_stall = std::chrono::milliseconds(3000);
 static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
 // Splits "WORD rest" at the first space.

@@ -8,7 +8,9 @@
 
 namespace dictate {
 namespace {
-constexpr size_t buffers = 4, buffer_samples = sample_rate / 25; // 40 ms each
+// 8 x 20 ms. The device hands audio over in bursts of its own size (64 ms on a MacBook microphone); what does not
+// fill a buffer waits for the next burst, so a smaller buffer keeps less audio from the live tick. 160 ms in all.
+constexpr size_t buffers = 8, buffer_samples = sample_rate / 50;
 constexpr size_t fade_in_samples = sample_rate / 50;             // 20 ms ADC/Bluetooth start-pop ramp
 
 // 2nd-order 80 Hz Butterworth high-pass filter @ 16 kHz (Q = 1/sqrt(2)): removes DC offset, 60 Hz hum, and breath puffs.
@@ -81,7 +83,7 @@ void Recorder::start(bool unlimited) {
     {
         const std::lock_guard lock(mutex_);
         // Reserved here so the callback does not reallocate: an exact reserve per buffer there copied everything
-        // recorded so far every 40 ms.
+        // recorded so far every 20 ms.
         samples_.reset(unlimited);
     }
     hpf_z1_ = 0.0;

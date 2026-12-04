@@ -15,6 +15,7 @@ constexpr size_t anchor = 4, slack = 8; // words matched to locate a prefix; how
 // How far the end timestamp of one word moves between two transcripts of the same audio (measured: up to 400 ms at the
 // right edge of a growing window). A word ending further than this past the committed audio holds untyped speech.
 constexpr size_t frontier_slack = stream_rate / 2;
+static_assert(LiveStream::fast_horizon < LiveStream::right_horizon);
 
 std::string_view stem(std::string_view word) {
     while (!word.empty() && std::ispunct(static_cast<unsigned char>(word.front())))
@@ -145,9 +146,11 @@ template <class Transcript> std::string emit(Agreement &state, const Transcript 
     return text;
 }
 
-// The text typed for `words`, or nullopt (state untouched) when nothing places them after the committed words.
+// The text typed for `words`, or nullopt (state untouched) when nothing places them after the committed words. A
+// word is typed once `min_runs` consecutive transcripts, this one included, had it at its place after the committed
+// words, and every word before it is typed.
 template <class Transcript>
-std::optional<std::string> commit_impl(Agreement &state, const Transcript &words, size_t hold) {
+std::optional<std::string> commit_impl(Agreement &state, const Transcript &words, size_t hold, size_t min_runs) {
     // If an established anchor completely vanishes in a transient hypothesis, wait for the next tick rather than
     // blindly skipping `committed.size()` words into the middle of new speech.
     const auto resume = resume_point(state, words);
@@ -155,13 +158,24 @@ std::optional<std::string> commit_impl(Agreement &state, const Transcript &words
         return std::nullopt;
     const size_t from = *resume;
     const size_t avail = words.size() > from + hold ? words.size() - from - hold : 0;
-    const size_t n = std::min(state.pending.size(), avail);
+    const size_t rest = words.size() - std::min(from, words.size());
+    // The pending words this transcript repeats, and how many transcripts in a row then had word i.
+    const size_t n = std::min(state.pending.size(), rest);
+    size_t matched = 0;
+    while (matched < n && same_word(state.pending[matched], words.text(from + matched)))
+        ++matched;
+    const auto run = [&](size_t i) { return (i < state.pending_runs.size() ? state.pending_runs[i] : 1u) + 1u; };
     size_t agreed = 0;
-    while (agreed < n && same_word(state.pending[agreed], words.text(from + agreed)))
+    while (agreed < std::min(matched, avail) && run(agreed) >= min_runs)
         ++agreed;
     auto text = emit(state, words, from, from + agreed);
-    // Assigned word by word, so the strings already held keep their storage.
     const size_t first = from + agreed;
+    // A repeated word that stays pending keeps its run; one that is new or follows a changed word starts at 1.
+    std::vector<uint32_t> runs(words.size() - std::min(first, words.size()), 1u);
+    for (size_t i = agreed; i < matched; ++i)
+        runs[i - agreed] = run(i);
+    state.pending_runs = std::move(runs);
+    // Assigned word by word, so the strings already held keep their storage.
     state.pending.resize(words.size() - first);
     for (size_t i = first; i < words.size(); ++i)
         state.pending[i - first] = words.text(i);
@@ -220,12 +234,12 @@ bool same_word(std::string_view a, std::string_view b) {
            });
 }
 
-std::string commit(Agreement &state, const std::vector<Word> &words, size_t hold_words) {
-    return commit_impl(state, TimedWords{words}, hold_words).value_or(std::string());
+std::string commit(Agreement &state, const std::vector<Word> &words, size_t hold_words, size_t min_runs) {
+    return commit_impl(state, TimedWords{words}, hold_words, min_runs).value_or(std::string());
 }
 
 std::string commit(Agreement &state, const Words &words, const std::vector<size_t> &ends, bool settled) {
-    return commit_impl(state, PlainWords{words, &ends}, settled ? 0 : 1).value_or(std::string());
+    return commit_impl(state, PlainWords{words, &ends}, settled ? 0 : 1, 2).value_or(std::string());
 }
 
 std::string commit(Agreement &state, std::string_view hypothesis, bool settled) {
@@ -261,6 +275,7 @@ std::string flush(Agreement &state, std::string_view final_text) {
     state.committed_starts.clear();
     state.committed_ends.clear();
     state.pending.clear();
+    state.pending_runs.clear();
     return text;
 }
 
@@ -281,6 +296,7 @@ std::string advance(Agreement &state, std::string_view head) {
     else
         state.committed_ends.clear();
     state.pending.clear();
+    state.pending_runs.clear();
     return {};
 }
 
@@ -351,7 +367,6 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
     seen_len_ = window_len;
 
     const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
-    const size_t delta_len = window_len - eval_rel;
 
     if (!speech_started_) {
         if (is_silent(window, window_len)) {
@@ -365,9 +380,11 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
         speech_started_ = true;
     }
 
-    // Once speech has started, gate purely silent new audio so pauses cost 0% ANE after settling.
-    const bool delta_silent =
-        delta_len >= (stream_rate * 15 / 100) && is_silent(window + eval_rel, delta_len);
+    // Once speech has started, gate purely silent new audio so pauses cost 0% ANE after settling. A tick adds less
+    // audio than silence can be judged on, so the span judged is the new audio or the last 150 ms, whichever is longer.
+    constexpr size_t gate = stream_rate * 15 / 100;
+    const size_t span_from = std::min(eval_rel, window_len > gate ? window_len - gate : 0);
+    const bool delta_silent = window_len - span_from >= gate && is_silent(window + span_from, window_len - span_from);
     const bool pause_600 = trailing_silence(window, window_len, clause_pause);
     const bool pause_utterance = trailing_silence(window, window_len, utterance_pause);
 
@@ -386,6 +403,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
             agreement_.committed_starts.clear();
             agreement_.committed_ends.clear();
             agreement_.pending.clear();
+            agreement_.pending_runs.clear();
             last_words_.clear();
             decidedness_ = 1.f;
             // Compacting a long pause is not a new session: speech_started_ stays, so speech resumes on its first
@@ -408,8 +426,8 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
         return {Action::run_long_cut, 2, cut, true};
     }
 
-    const size_t hold = pause_600 ? 1 : 2;
-    return {Action::run_words, hold, 0, !pause_600};
+    active_speech_ = !pause_600;
+    return {Action::run_words, active_speech_ ? active_hold : 1, 0, active_speech_};
 }
 
 std::vector<float> LiveStream::conditioned_window(const float *window, size_t window_len) const {
@@ -434,20 +452,24 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         w.end_sample = std::min(w.end_sample, window_len);
     }
 
+    // During active speech the words ending inside the right horizon are held back too: the model still revises them
+    // as audio arrives. A word ending before the fast horizon is the exception when the model is confident of it and
+    // of the word after it, as long as no held word precedes it.
     size_t effective_hold = hold_words;
-    if (hold_words >= 2 && window_len > right_horizon) {
-        const size_t cutoff = window_len - right_horizon;
+    if (active_speech_ && window_len > right_horizon) {
+        const size_t cutoff = window_len - right_horizon, fast_cutoff = window_len - fast_horizon;
         size_t tail_words = 0;
-        for (auto it = timed.rbegin(); it != timed.rend(); ++it) {
-            if (it->end_sample > cutoff)
-                ++tail_words;
-            else
-                break;
+        for (size_t i = timed.size(); i-- > 0 && timed[i].end_sample > cutoff;) {
+            const bool sure = timed[i].end_sample <= fast_cutoff && timed[i].confidence >= fast_confidence &&
+                              i + 1 < timed.size() && timed[i + 1].confidence >= fast_confidence;
+            if (!sure)
+                tail_words = timed.size() - i;
         }
         effective_hold = std::max(hold_words, tail_words);
     }
 
-    auto aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold);
+    const size_t untyped_before = agreement_.pending.size(), committed_before = agreement_.committed.size();
+    auto aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, active_speech_ ? active_agreement : 2);
     if (!aligned) {
         // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
         // the settle cache and leave the pause gates open: the next tick retries instead of settling on this one.
@@ -463,8 +485,14 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         log_conf += std::log(double(timed[i].confidence >= 1e-6f ? std::min(timed[i].confidence, 1.f) : 1e-6f));
     decidedness_ = pending ? float(std::exp(log_conf / double(pending))) : 1.f;
     last_words_ = std::move(timed);
-    clause_settled_ = (hold_words <= 1);
-    utterance_settled_ = (hold_words == 0);
+    // A transcript with fewer untyped words than the one before it dropped speech that was heard: the final pass
+    // decides about it, until a later transcript holds untyped words again.
+    if (agreement_.pending.size() + (agreement_.committed.size() - committed_before) < untyped_before)
+        tail_dropped_ = true;
+    else if (!agreement_.pending.empty())
+        tail_dropped_ = false;
+    clause_settled_ = !active_speech_;
+    utterance_settled_ = !active_speech_ && hold_words == 0;
     append_hud_committed(typed);
 
     trim_if_needed(window, window_len);
@@ -539,7 +567,7 @@ bool LiveStream::needs_finish_asr(const float *tail, size_t tail_len) const {
     const size_t delta_len = tail_len - eval_rel;
     if (utterance_settled_ && (delta_len < stream_rate * 15 / 100 || is_silent(tail + eval_rel, delta_len)))
         return false;
-    if (eval_rel > 0 && agreement_.pending.empty() &&
+    if (eval_rel > 0 && agreement_.pending.empty() && !tail_dropped_ &&
         (delta_len < stream_rate * 15 / 100 || is_silent(tail + eval_rel, delta_len)))
         return false;
     return true;
@@ -563,6 +591,7 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text) {
         agreement_.committed_starts.clear();
         agreement_.committed_ends.clear();
         agreement_.pending.clear();
+        agreement_.pending_runs.clear();
     }
     append_hud_committed(typed);
     last_words_.clear();

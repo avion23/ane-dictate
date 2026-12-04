@@ -16,7 +16,7 @@
 
   <!-- Header -->
   <text x="20" y="30" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, sans-serif" font-size="14" font-weight="600">Live Dictation Data Flow</text>
-  <text x="20" y="46" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">200 ms streaming ticks · monotone LocalAgreement-2 · zero clipboard touch</text>
+  <text x="20" y="46" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">100 ms streaming ticks · monotone LocalAgreement-3 · zero clipboard touch</text>
 
   <!-- Legend -->
   <rect x="524" y="21" width="9" height="9" rx="2" fill="#30D158"/>
@@ -34,7 +34,7 @@
 
   <!-- Arrow 1 -> 2 (gap 36px: 128..164) -->
   <line x1="128" y1="101" x2="162" y2="101" stroke="#8B949E" stroke-width="1.4" marker-end="url(#arr)"/>
-  <text x="145" y="92" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">200 ms</text>
+  <text x="145" y="92" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">100 ms</text>
 
   <!-- 2. Speech Gate (x=164..264, w=100) -->
   <rect x="164" y="72" width="100" height="58" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>

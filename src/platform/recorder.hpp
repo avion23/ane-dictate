@@ -39,7 +39,7 @@ class Recorder {
     Recorder &operator=(const Recorder &) = delete;
     ~Recorder() { close(); }
 
-    // Optional real-time RMS callback (invoked on the AudioQueue thread every ~40 ms); set before start().
+    // Optional real-time RMS callback (invoked on the AudioQueue thread every ~20 ms); set before start().
     void set_level_callback(std::function<void(float)> cb) { on_level_ = std::move(cb); }
     // Peak |sample| observed since the most recent start().
     float peak() const { return peak_.load(std::memory_order_relaxed); }
