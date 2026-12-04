@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -85,7 +86,7 @@ void append_sanitized(std::vector<float> &dst, const float *src, size_t n) {
         dst[at + i] = src[i] >= 1.f ? 1.f : src[i] <= -1.f ? -1.f : src[i] == src[i] ? src[i] : 0.f;
 }
 
-bool is_silent(const float *samples, size_t n) {
+bool is_silent(const float *samples, size_t n, double floor_rms) {
     constexpr size_t min_samples = sample_rate * 15 / 100; // 150 ms
     if (!samples || n < min_samples)
         return true;
@@ -114,8 +115,10 @@ bool is_silent(const float *samples, size_t n) {
     }
 
     // Real audio: look for sustained speech-band energy on a 10 ms grid. A cell is loud when its variance (its energy
-    // about its own mean) reaches -60 dBFS RMS. A 20 ms frame (two cells, 10 ms hop) is active when both of its cells
-    // are loud and its first-difference energy is >= 0.035^2 of its energy about the frame mean. For a sinusoid that
+    // about its own mean) reaches -60 dBFS RMS, and onset_ratio times the ambient noise floor when one is given: the
+    // cell energy of stationary noise stays near its mean, so what is that much louder is an onset, not the noise. A
+    // 20 ms frame (two cells, 10 ms hop) is active when both of its cells are loud and its first-difference energy is
+    // >= 0.035^2 of its energy about the frame mean. For a sinusoid that
     // ratio is 4 sin^2(pi f / 16000), i.e. a ~90 Hz crossover independent of amplitude: 50 and 60 Hz mains hum (0.020
     // and 0.024, at most 1.14x that over a partial cycle) never passes, voiced speech from 120 Hz up (>= 0.047) does.
     // Speech is >= 3 active frames among 6 consecutive ones (70 ms). Every statistic is local to its cell or frame, so
@@ -123,7 +126,9 @@ bool is_silent(const float *samples, size_t n) {
     // touches at most ceil(L / 160) + 1 cells and makes at most ceil(L / 160) frames active: a click, pop or thump of
     // up to 20 ms activates at most 2 and is never speech, while sound sustained for 50 ms always fills 3.
     constexpr size_t cell = sample_rate / 100; // 10 ms (160 samples)
-    constexpr double min_cell_sq = 0.0010 * 0.0010 * double(cell);
+    constexpr double gate_rms = 0.0010, onset_ratio = 1.8;
+    const double min_cell_rms = std::max(gate_rms, onset_ratio * floor_rms);
+    const double min_cell_sq = min_cell_rms * min_cell_rms * double(cell);
     constexpr double min_diff_ratio = 0.035 * 0.035;
 
     int active_run = 0;
@@ -163,51 +168,77 @@ bool is_silent(const float *samples, size_t n) {
 
 bool is_silent(const std::vector<float> &samples) { return is_silent(samples.data(), samples.size()); }
 
-bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
-    if (!samples || n < tail_samples || tail_samples == 0)
-        return false;
-    const size_t split = n - tail_samples;
+namespace {
+struct Ambient {
+    double rms;  // AC RMS (the raw RMS of a span that is all DC)
+    bool silent; // is_silent(): the level alone makes it a pause
+};
+
+// What ambient_level() tells of samples[0, n), and whether the span is silent outright.
+std::optional<Ambient> ambient(const float *samples, size_t n) {
+    if (!samples || n == 0)
+        return std::nullopt;
     double mean = 0.0;
-    for (size_t i = split; i < n; ++i)
+    for (size_t i = 0; i < n; ++i)
         mean += double(samples[i]);
-    mean /= double(tail_samples);
+    mean /= double(n);
     if (!std::isfinite(mean))
-        return false;
-    // Besides the level of the tail, how steady it is: the energy of its consecutive 20 ms frames.
+        return std::nullopt;
+    // Besides the level of the span, how steady it is: the energy of its consecutive 20 ms frames.
     constexpr size_t frame = sample_rate / 50;
     double raw_sq = 0.0, ac_sq = 0.0, frame_sq = 0.0, sum_e = 0.0, sum_e2 = 0.0;
     size_t frames = 0;
-    for (size_t i = split; i < n; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         const double raw = double(samples[i]);
         const double ac = raw - mean;
         raw_sq += raw * raw;
         ac_sq += ac * ac;
         frame_sq += ac * ac;
-        if ((i - split + 1) % frame == 0) {
+        if ((i + 1) % frame == 0) {
             sum_e += frame_sq;
             sum_e2 += frame_sq * frame_sq;
             frame_sq = 0.0;
             ++frames;
         }
     }
-    const double raw_rms = std::sqrt(raw_sq / double(tail_samples));
-    const double ac_rms = std::sqrt(ac_sq / double(tail_samples));
+    const double raw_rms = std::sqrt(raw_sq / double(n));
+    const double ac_rms = std::sqrt(ac_sq / double(n));
     const double eff_rms = ac_rms > 1e-6 ? ac_rms : raw_rms;
     if (eff_rms >= 7e-3)
-        return false;
-    if (is_silent(samples + split, tail_samples))
-        return true;
-    // The tail holds sound between the -60 dBFS speech gate and -43 dBFS: quiet speech or ambient noise. Level cannot
+        return std::nullopt;
+    if (is_silent(samples, n))
+        return Ambient{eff_rms, true};
+    // The span holds sound between the -60 dBFS speech gate and -43 dBFS: quiet speech or ambient noise. Level cannot
     // tell them apart (a fan at -47 dBFS is louder than speech at -55 dBFS), steadiness can: the frame energy of
     // stationary noise varies little (coefficient of variation ~sqrt(2 / degrees of freedom), under 0.3 for anything
-    // broadband), that of speech swings with its syllables (~1). Only steady noise well below (< 0.18x) the audio
-    // before it is a pause.
-    if (split < sample_rate / 5 || frames < 4)
-        return false;
+    // broadband), that of speech swings with its syllables (~1).
+    if (frames < 4)
+        return std::nullopt;
     const double mean_e = sum_e / double(frames);
     const double var_e = sum_e2 / double(frames) - mean_e * mean_e;
     constexpr double max_cv = 0.5;
     if (!(var_e < max_cv * max_cv * mean_e * mean_e))
+        return std::nullopt;
+    return Ambient{eff_rms, false};
+}
+} // namespace
+
+std::optional<double> ambient_level(const float *samples, size_t n) {
+    const auto level = ambient(samples, n);
+    return level ? std::optional<double>(level->rms) : std::nullopt;
+}
+
+bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
+    if (!samples || n < tail_samples || tail_samples == 0)
+        return false;
+    const size_t split = n - tail_samples;
+    const auto tail = ambient(samples + split, tail_samples);
+    if (!tail)
+        return false;
+    if (tail->silent)
+        return true;
+    // Steady noise is a pause only well below (< 0.18x) the audio before it.
+    if (split < sample_rate / 5)
         return false;
     double head_mean = 0.0;
     for (size_t i = 0; i < split; ++i)
@@ -221,10 +252,37 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
         head_sq += ac * ac;
     }
     const double head_ac_rms = std::sqrt(head_sq / double(split));
-    return eff_rms < 0.18 * head_ac_rms;
+    return tail->rms < 0.18 * head_ac_rms;
 }
 
 bool trailing_silence(const std::vector<float> &samples, size_t tail_samples) {
     return trailing_silence(samples.data(), samples.size(), tail_samples);
+}
+
+namespace {
+// 2nd-order Butterworth high-pass (Q = 1/sqrt(2)) at 80 Hz for 16 kHz audio, transposed direct form II.
+struct Biquad {
+    double b0, b1, b2, a1, a2;
+};
+const Biquad hpf_80hz = [] {
+    constexpr double pi = 3.14159265358979323846;
+    const double w0 = 2.0 * pi * 80.0 / double(sample_rate);
+    const double cos_w0 = std::cos(w0);
+    const double alpha = std::sin(w0) / std::sqrt(2.0);
+    const double inv_a0 = 1.0 / (1.0 + alpha);
+    const double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
+    return Biquad{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
+}();
+} // namespace
+
+float HighPassFilter::process(double x) {
+    const Biquad &c = hpf_80hz;
+    const double y = c.b0 * x + z1_;
+    z1_ = c.b1 * x - c.a1 * y + z2_;
+    z2_ = c.b2 * x - c.a2 * y;
+    const double gain = seen_ < fade_in_samples ? double(seen_) / double(fade_in_samples) : 1.0;
+    if (seen_ < fade_in_samples)
+        ++seen_;
+    return float(std::clamp(y * gain, -1.0, 1.0));
 }
 } // namespace dictate

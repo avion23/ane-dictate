@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace dictate {
 namespace {
@@ -131,14 +132,39 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
     return held ? std::min(from, *held) : from;
 }
 
-// Types words[from, to) and appends them (with their start/end timestamps) to the committed words.
-template <class Transcript> std::string emit(Agreement &state, const Transcript &words, size_t from, size_t to) {
+// The sentence punctuation a word ends with ("." of "while.", "?!" of "what?!"); none for a word that is nothing else.
+std::string_view trailing_punct(std::string_view word) {
+    size_t n = word.size();
+    while (n > 0 && std::string_view(".,;:!?").find(word[n - 1]) != std::string_view::npos)
+        --n;
+    return n == 0 ? std::string_view() : word.substr(n);
+}
+
+// What becomes of the punctuation after the last word of a transcript: typed with the word, held back when the word is
+// typed at a word pause (Agreement::open_tail), or typed now because the utterance has ended.
+enum class Tail : uint8_t { keep, open, close };
+
+// Types words[from, to) and appends them (with their start/end timestamps) to the committed words. Punctuation held
+// back before is typed first, as words[from - 1] has it now, when a word follows it or `tail` closes it.
+template <class Transcript>
+std::string emit(Agreement &state, const Transcript &words, size_t from, size_t to, Tail tail = Tail::keep) {
     std::string text;
+    if (state.open_tail && (to > from || tail == Tail::close)) {
+        if (from > 0 && from <= words.size() && !state.committed.empty() &&
+            same_word(words.text(from - 1), state.committed.back()))
+            text += trailing_punct(words.text(from - 1));
+        state.open_tail = false;
+    }
     for (size_t i = from; i < to; ++i) {
         if (state.typed || !text.empty())
             text += ' ';
-        text += words.text(i);
-        state.committed.push_back(words.text(i));
+        std::string_view word = words.text(i);
+        if (tail == Tail::open && i + 1 == words.size()) {
+            word.remove_suffix(trailing_punct(word).size());
+            state.open_tail = true;
+        }
+        text += word;
+        state.committed.emplace_back(word);
         state.committed_starts.push_back(words.start(i));
         state.committed_ends.push_back(words.end(i));
     }
@@ -150,7 +176,8 @@ template <class Transcript> std::string emit(Agreement &state, const Transcript 
 // word is typed once `min_runs` consecutive transcripts, this one included, had it at its place after the committed
 // words, and every word before it is typed.
 template <class Transcript>
-std::optional<std::string> commit_impl(Agreement &state, const Transcript &words, size_t hold, size_t min_runs) {
+std::optional<std::string> commit_impl(Agreement &state, const Transcript &words, size_t hold, size_t min_runs,
+                                       Tail tail = Tail::keep) {
     // If an established anchor completely vanishes in a transient hypothesis, wait for the next tick rather than
     // blindly skipping `committed.size()` words into the middle of new speech.
     const auto resume = resume_point(state, words);
@@ -168,7 +195,7 @@ std::optional<std::string> commit_impl(Agreement &state, const Transcript &words
     size_t agreed = 0;
     while (agreed < std::min(matched, avail) && run(agreed) >= min_runs)
         ++agreed;
-    auto text = emit(state, words, from, from + agreed);
+    auto text = emit(state, words, from, from + agreed, tail);
     const size_t first = from + agreed;
     // A repeated word that stays pending keeps its run; one that is new or follows a changed word starts at 1.
     std::vector<uint32_t> runs(words.size() - std::min(first, words.size()), 1u);
@@ -207,6 +234,26 @@ template <size_t N> void apply_fade(float *x, size_t n, const std::array<float, 
         x[i] *= fade_gain(i, n, sign);
 }
 
+std::string join_words(const std::vector<Word> &words) {
+    std::string text;
+    for (const auto &w : words) {
+        if (!text.empty())
+            text += ' ';
+        text += w.text;
+    }
+    return text;
+}
+
+void clear_words(Agreement &state) {
+    state.committed.clear();
+    state.committed_starts.clear();
+    state.committed_ends.clear();
+    state.pending.clear();
+    state.pending_runs.clear();
+    state.open_tail = false;
+}
+
+constexpr size_t gate_span = stream_rate * 15 / 100; // 150 ms: the least audio silence is judged on
 constexpr size_t left_fade = stream_rate * 15 / 1000;  // 15 ms (240 samples)
 constexpr size_t right_fade = stream_rate * 25 / 1000; // 25 ms (400 samples)
 const std::array<float, left_fade> fade_in = fade_table<left_fade>(-1.f);
@@ -263,6 +310,8 @@ size_t trim_committed(Agreement &state, size_t cut_sample) {
         start = start > cut_sample ? start - cut_sample : 0;
     for (size_t &end : state.committed_ends)
         end = end > cut_sample ? end - cut_sample : 0;
+    if (state.committed.empty())
+        state.open_tail = false;
     return drop;
 }
 
@@ -270,12 +319,8 @@ std::string flush(Agreement &state, std::string_view final_text) {
     const auto words = split_words(final_text);
     const PlainWords plain{words};
     const size_t from = resume_point(state, plain).value_or(std::min(state.committed.size(), words.size()));
-    auto text = emit(state, plain, from, words.size());
-    state.committed.clear();
-    state.committed_starts.clear();
-    state.committed_ends.clear();
-    state.pending.clear();
-    state.pending_runs.clear();
+    auto text = emit(state, plain, from, words.size(), Tail::close);
+    clear_words(state);
     return text;
 }
 
@@ -297,6 +342,8 @@ std::string advance(Agreement &state, std::string_view head) {
         state.committed_ends.clear();
     state.pending.clear();
     state.pending_runs.clear();
+    if (state.committed.empty())
+        state.open_tail = false;
     return {};
 }
 
@@ -354,10 +401,74 @@ HudSnapshot LiveStream::hud_snapshot(size_t max_committed) const {
 }
 
 void LiveStream::append_hud_committed(const std::string &newly_typed) {
-    for (auto &w : split_words(newly_typed))
-        hud_committed_.push_back(std::move(w));
+    // Text that does not start with a space continues the last typed word: the punctuation held back at a word pause.
+    bool glue = !newly_typed.empty() && newly_typed.front() != ' ' && !hud_committed_.empty();
+    for (auto &w : split_words(newly_typed)) {
+        if (std::exchange(glue, false))
+            hud_committed_.back() += w;
+        else
+            hud_committed_.push_back(std::move(w));
+    }
     if (hud_committed_.size() > 32)
         hud_committed_.erase(hud_committed_.begin(), hud_committed_.begin() + std::ptrdiff_t(hud_committed_.size() - 32));
+}
+
+bool LiveStream::rest_quiet(const float *window, size_t window_len) const {
+    // What the last tick judged is judged again only as far as an onset can hide in it: sound sustained for 50 ms is
+    // an onset wherever it lies, so 80 ms of overlap (and never less than the 150 ms silence is judged on) lose none.
+    constexpr size_t overlap = stream_rate * 8 / 100;
+    const size_t judged = judged_end_ > offset_ ? std::min(window_len, judged_end_ - offset_) : 0;
+    const size_t from = std::min(judged > overlap ? judged - overlap : 0, window_len > gate_span ? window_len - gate_span : 0);
+    return is_silent(window + from, window_len - from, floor_rms_);
+}
+
+bool LiveStream::unheard_quiet(const float *window, size_t window_len) const {
+    if (phase_ == Phase::settled || phase_ == Phase::idle)
+        return rest_quiet(window, window_len);
+    const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
+    const size_t unheard = window_len - eval_rel;
+    return unheard < gate_span || is_silent(window + eval_rel, unheard) || trailing_silence(window, window_len, unheard);
+}
+
+void LiveStream::settle(const float *window, size_t window_len, std::string &settled_text) {
+    if (!last_words_.empty()) {
+        settled_text = commit_impl(agreement_, TimedWords{last_words_}, 0, 2, Tail::close).value_or(std::string());
+        append_hud_committed(settled_text);
+    }
+    decidedness_ = 1.f;
+    phase_ = Phase::settled;
+    const size_t tail = std::min(window_len, utterance_pause);
+    judged_end_ = offset_ + window_len;
+    rest_since_ = judged_end_ - tail;
+    floor_rms_ = ambient_level(window + (window_len - tail), tail).value_or(0.0);
+}
+
+void LiveStream::rest(const float *window, size_t window_len) {
+    judged_end_ = offset_ + window_len;
+    // The floor follows the room: a quarter of the way to the level of the last 200 ms, when those are ambient.
+    constexpr size_t span = stream_rate / 5;
+    if (window_len >= span)
+        if (const auto level = ambient_level(window + (window_len - span), span))
+            floor_rms_ += 0.25 * (*level - floor_rms_);
+    // Past compact_pause the utterance is no context for what is said next, only a long silent head that makes the
+    // model revise it: the window starts over. Dropped words wait for the final pass as long as the window is small.
+    if (phase_ == Phase::settled && judged_end_ - rest_since_ >= compact_pause && agreement_.pending.empty() &&
+        (!tail_dropped_ || window_len > timed_window_limit)) {
+        clear_words(agreement_);
+        last_words_.clear();
+        decidedness_ = 1.f;
+        tail_dropped_ = false;
+        phase_ = Phase::idle;
+    }
+    if (phase_ != Phase::idle)
+        return;
+    // Compacting a long pause is not a new session: the gate stays open, and speech resumes on its first audible
+    // tick with the pre-roll in front of it, in an empty window.
+    if (window_len > pre_roll) {
+        offset_ += window_len - pre_roll;
+        seen_len_ = pre_roll;
+    }
+    last_eval_end_ = offset_;
 }
 
 LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_len, std::string &settled_text) {
@@ -366,9 +477,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
         return {};
     seen_len_ = window_len;
 
-    const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
-
-    if (!speech_started_) {
+    if (phase_ == Phase::listening) {
         if (is_silent(window, window_len)) {
             if (window_len > 4 * stream_rate) {
                 const size_t keep = 2 * stream_rate; // pre-roll: the onset of speech the gate has yet to confirm
@@ -377,57 +486,54 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
             }
             return {};
         }
-        speech_started_ = true;
+        phase_ = Phase::speech;
     }
 
-    // Once speech has started, gate purely silent new audio so pauses cost 0% ANE after settling. A tick adds less
-    // audio than silence can be judged on, so the span judged is the new audio or the last 150 ms, whichever is longer.
-    constexpr size_t gate = stream_rate * 15 / 100;
-    const size_t span_from = std::min(eval_rel, window_len > gate ? window_len - gate : 0);
-    const bool delta_silent = window_len - span_from >= gate && is_silent(window + span_from, window_len - span_from);
-    const bool pause_600 = trailing_silence(window, window_len, clause_pause);
-    const bool pause_utterance = trailing_silence(window, window_len, utterance_pause);
-
-    if (delta_silent && pause_utterance) {
-        if (!utterance_settled_ && !last_words_.empty()) {
-            settled_text = commit(agreement_, last_words_, 0);
-            append_hud_committed(settled_text);
-            decidedness_ = 1.f;
-            utterance_settled_ = true;
+    if (phase_ == Phase::settled || phase_ == Phase::idle) {
+        // A settled pause costs no model pass while the new audio holds nothing above the floor of the pause.
+        if (rest_quiet(window, window_len)) {
+            rest(window, window_len);
+            return {};
         }
-        if (window_len > 16 * stream_rate && is_silent(window + (window_len - 4 * stream_rate), 4 * stream_rate)) {
-            // What is kept is itself an utterance pause, so the next tick is gated whatever its length.
-            const size_t keep = utterance_pause;
-            offset_ += window_len - keep;
-            agreement_.committed.clear();
-            agreement_.committed_starts.clear();
-            agreement_.committed_ends.clear();
-            agreement_.pending.clear();
-            agreement_.pending_runs.clear();
-            last_words_.clear();
-            decidedness_ = 1.f;
-            // Compacting a long pause is not a new session: speech_started_ stays, so speech resumes on its first
-            // audible tick instead of waiting for the startup gate again. Nothing is left to settle, and with both
-            // marks set the pause gates above keep the silence that follows at 0 evals.
-            clause_settled_ = true;
-            utterance_settled_ = true;
-            seen_len_ = keep;
-            last_eval_end_ = offset_;
+        // An onset is speech until a transcript and the pause after it say otherwise.
+        phase_ = Phase::speech;
+        active_speech_ = true;
+    } else {
+        // A pause counts from the last transcript on: audio no transcript has seen is a pause only as a whole.
+        const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
+        const size_t unheard = window_len - eval_rel;
+        // A window of nothing but the steady noise of the room, in which the model has found no word, is a pause that
+        // began before it: the noise that opened the gate, or a step in its level that looked like an onset. It has
+        // no speech to tell the pause by, so its own level is the floor.
+        if (eval_rel > 0 && window_len >= utterance_pause && !tail_dropped_ && last_words_.empty() &&
+            agreement_.committed.empty() && agreement_.pending.empty()) {
+            if (const auto level = ambient_level(window, window_len)) {
+                phase_ = Phase::idle;
+                floor_rms_ = *level;
+                rest_since_ = offset_;
+                rest(window, window_len);
+                return {};
+            }
         }
-        return {};
+        const auto paused_for = [&](size_t pause) { return trailing_silence(window, window_len, std::max(pause, unheard)); };
+        if (paused_for(utterance_pause)) {
+            settle(window, window_len, settled_text);
+            return {};
+        }
+        if (phase_ == Phase::paused) {
+            if (paused_for(word_pause))
+                return {};
+            phase_ = Phase::speech;
+        }
+        active_speech_ = !trailing_silence(window, window_len, word_pause);
     }
-
-    if (delta_silent && pause_600 && clause_settled_)
-        return {};
 
     if (window_len > window_limit) {
         const size_t cut = window_cut(window, window_len, agreement_.committed.size(),
                                       agreement_.committed.size() + agreement_.pending.size());
         return {Action::run_long_cut, 2, cut, true};
     }
-
-    active_speech_ = !pause_600;
-    return {Action::run_words, active_speech_ ? active_hold : 1, 0, active_speech_};
+    return {Action::run_words, active_speech_ ? active_hold : 0, 0, active_speech_};
 }
 
 std::vector<float> LiveStream::conditioned_window(const float *window, size_t window_len) const {
@@ -469,13 +575,24 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
     }
 
     const size_t untyped_before = agreement_.pending.size(), committed_before = agreement_.committed.size();
-    auto aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, active_speech_ ? active_agreement : 2);
+    // At a word pause the transcript is typed to its last word, whose punctuation waits for the utterance to end.
+    auto aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, active_speech_ ? active_agreement : 2,
+                               active_speech_ ? Tail::keep : Tail::open);
     if (!aligned) {
         // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
         // the settle cache and leave the pause gates open: the next tick retries instead of settling on this one.
-        trim_if_needed(window, window_len);
-        return {};
+        phase_ = Phase::speech;
+        // A transcript without any word (the model returns none for some windows of clear speech) rewrites nothing.
+        const bool lost = !timed.empty() && ++unaligned_ticks_ >= anchor_patience;
+        if (lost && recover_anchor(window, window_len, timed))
+            aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, active_speech_ ? active_agreement : 2);
+        if (!aligned) {
+            if (!lost)
+                trim_if_needed(window, window_len);
+            return {};
+        }
     }
+    unaligned_ticks_ = 0;
     std::string typed = std::move(*aligned);
     // The pending words are the last words of `timed`. Their geometric mean confidence, in log space; written so that
     // a NaN confidence takes the floor.
@@ -491,12 +608,51 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         tail_dropped_ = true;
     else if (!agreement_.pending.empty())
         tail_dropped_ = false;
-    clause_settled_ = !active_speech_;
-    utterance_settled_ = !active_speech_ && hold_words == 0;
+    // A word pause is over for the model once its transcript is typed; one that still holds words is transcribed again.
+    phase_ = !active_speech_ && agreement_.pending.empty() ? Phase::paused : Phase::speech;
     append_hud_committed(typed);
 
     trim_if_needed(window, window_len);
     return typed;
+}
+
+bool LiveStream::recover_anchor(const float *window, size_t window_len, const std::vector<Word> &timed) {
+    unaligned_ticks_ = 0;
+    const size_t frontier = agreement_.committed_ends.empty() ? 0 : agreement_.committed_ends.back();
+    // The words of the transcript that lie in the typed audio: those whose middle does (timestamps this far from the
+    // right edge are steady to a frame or two), or as many words as were typed when no timestamp tells. The held
+    // words are untyped wherever they lie.
+    size_t covered = 0;
+    if (frontier > 0)
+        while (covered < timed.size() && (timed[covered].start_sample + timed[covered].end_sample) / 2 <= frontier)
+            ++covered;
+    else
+        covered = std::min(agreement_.committed.size(), timed.size());
+    if (const auto held = locate_held(agreement_.pending, TimedWords{timed}, covered))
+        covered = std::min(covered, *held);
+    if (covered > 0 || frontier == 0) {
+        // They are what the model calls the typed speech now: they take the place of the committed words, typing
+        // nothing, and the words after them are untyped. The end of the typed audio stays where it is.
+        clear_words(agreement_);
+        for (size_t i = 0; i < covered; ++i) {
+            agreement_.committed.push_back(timed[i].text);
+            agreement_.committed_starts.push_back(std::min(timed[i].start_sample, frontier));
+            agreement_.committed_ends.push_back(std::min(timed[i].end_sample, frontier));
+        }
+        return true;
+    }
+    // The transcript holds none of the typed speech. With no word left to place it by, a later transcript that holds
+    // it again would have it typed again, so the window is cut behind it: at the quietest point before the first
+    // word, no further ahead of it than the pre-roll and not inside the typed audio.
+    const size_t hi = std::clamp(timed.front().start_sample, frontier, window_len);
+    const size_t cut = quietest_point(window, std::max(frontier, hi - std::min(hi, pre_roll)), hi);
+    clear_words(agreement_);
+    last_words_.clear();
+    decidedness_ = 1.f;
+    offset_ += cut;
+    seen_len_ = window_len - cut;
+    last_eval_end_ = offset_;
+    return false;
 }
 
 void LiveStream::trim_if_needed(const float *window, size_t window_len) {
@@ -548,54 +704,93 @@ std::string LiveStream::apply_long_cut(std::string_view head_text, size_t cut_at
     offset_ += cut_at;
     seen_len_ = 0;
     last_eval_end_ = offset_;
-    clause_settled_ = false;
-    utterance_settled_ = false;
+    phase_ = Phase::speech;
     return typed;
 }
 
 bool LiveStream::needs_finish_asr(const float *tail, size_t tail_len) const {
-    if (!speech_started_) {
+    if (phase_ == Phase::listening) {
         // The gate never opened, so no tick ran the model. It gets the last word on anything audible; `tail` is at
         // most the 4 s the closed gate keeps.
         constexpr float audible = 0.002f;
         return tail_len >= stream_rate / 5 &&
                std::any_of(tail, tail + tail_len, [](float x) { return std::fabs(x) >= audible; });
     }
-    if (tail_len < stream_rate * 15 / 100 || is_silent(tail, tail_len))
+    if (tail_len < gate_span || is_silent(tail, tail_len))
         return false;
+    if (phase_ == Phase::settled || phase_ == Phase::idle)
+        return !rest_quiet(tail, tail_len);
     const size_t eval_rel = last_eval_end_ > offset_ ? std::min(tail_len, last_eval_end_ - offset_) : 0;
-    const size_t delta_len = tail_len - eval_rel;
-    if (utterance_settled_ && (delta_len < stream_rate * 15 / 100 || is_silent(tail + eval_rel, delta_len)))
-        return false;
-    if (eval_rel > 0 && agreement_.pending.empty() && !tail_dropped_ &&
-        (delta_len < stream_rate * 15 / 100 || is_silent(tail + eval_rel, delta_len)))
-        return false;
-    return true;
+    return !(eval_rel > 0 && agreement_.pending.empty() && !tail_dropped_ && unheard_quiet(tail, tail_len));
 }
 
-std::string LiveStream::finish(std::optional<std::string_view> final_text) {
+std::string LiveStream::finish(std::optional<std::string_view> final_text, bool new_speech) {
     std::string typed;
     const bool held = !agreement_.pending.empty() && !last_words_.empty();
-    // A final transcript that is empty or that nothing places after the committed words says nothing about the held
-    // words (the model returns no words at all for some windows of clear speech), so it must not discard them: they
-    // settle from the last aligned hypothesis instead.
-    const auto unplaced = [&](std::string_view text) {
+    // A final transcript says nothing about the held words, and must not discard them, when it is empty or nothing
+    // places it after the committed words (the model returns no words at all for some windows of clear speech), or
+    // when it ends inside the held words without having heard more than the transcript that held them (the model
+    // omits a last word the window stops right behind). The held words then settle from that transcript instead.
+    const auto says_nothing = [&](std::string_view text) {
         const auto words = split_words(text);
-        return words.empty() || !resume_point(agreement_, PlainWords{words});
+        const auto resume = words.empty() ? std::nullopt : resume_point(agreement_, PlainWords{words});
+        if (!resume)
+            return true;
+        const size_t rest = words.size() - std::min(*resume, words.size());
+        if (new_speech || rest >= agreement_.pending.size())
+            return false;
+        for (size_t i = 0; i < rest; ++i)
+            if (!same_word(words[*resume + i], agreement_.pending[i]))
+                return false; // it replaces a held word: a revision, not an omission
+        return true;
     };
-    if (final_text.has_value() && !(held && unplaced(*final_text))) {
+    if (final_text.has_value() && !(held && says_nothing(*final_text))) {
         typed = flush(agreement_, *final_text);
-    } else if (held) {
-        typed = commit(agreement_, last_words_, 0);
-        agreement_.committed.clear();
-        agreement_.committed_starts.clear();
-        agreement_.committed_ends.clear();
-        agreement_.pending.clear();
-        agreement_.pending_runs.clear();
+    } else if (!last_words_.empty() && (held || agreement_.open_tail)) {
+        typed = commit_impl(agreement_, TimedWords{last_words_}, 0, 2, Tail::close).value_or(std::string());
+        clear_words(agreement_);
     }
     append_hud_committed(typed);
     last_words_.clear();
     decidedness_ = 1.f;
     return typed;
+}
+
+LiveStream::Step LiveStream::step(const float *window, size_t window_len, const Transcribe &transcribe) {
+    Step out;
+    out.origin = offset_;
+    const TickPlan plan = plan_tick(window, window_len, out.settled);
+    out.action = plan.action;
+    switch (plan.action) {
+    case Action::skip:
+        break;
+    case Action::run_words:
+        out.words = transcribe(conditioned_window(window, window_len), Pass::tick);
+        out.typed = apply_words(window, window_len, out.words, plan.hold_words);
+        break;
+    case Action::run_long_cut: {
+        const std::vector<float> head(window, window + plan.cut_at);
+        // The model turns a silent head into a hallucinated phrase.
+        if (!is_silent(head))
+            out.words = transcribe(head, Pass::long_cut);
+        out.typed = apply_long_cut(join_words(out.words), plan.cut_at);
+        break;
+    }
+    }
+    return out;
+}
+
+LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, const Transcribe &transcribe) {
+    Step out;
+    out.origin = offset_;
+    if (!needs_finish_asr(tail, tail_len)) {
+        out.typed = finish();
+        return out;
+    }
+    const bool new_speech = phase_ == Phase::listening || !unheard_quiet(tail, tail_len);
+    out.action = Action::run_words;
+    out.words = transcribe(conditioned_window(tail, tail_len), Pass::finish);
+    out.typed = finish(join_words(out.words), new_speech);
+    return out;
 }
 } // namespace dictate

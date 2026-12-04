@@ -88,6 +88,7 @@ std::vector<Mode> parse_modes(std::string_view arg) {
 struct TypedWord {
     std::optional<float> confidence;
     std::optional<double> lag_ms;
+    std::optional<double> commit_ms; // how much of the clip had been recorded when the word was typed; live only
 };
 
 struct EvalResult {
@@ -134,8 +135,8 @@ std::optional<size_t> locate_typed(const std::vector<std::string> &typed, const 
     if (n == 0 || n > hyp.size())
         return std::nullopt;
     const auto at = [&](size_t from) {
-        for (size_t k = 0; k < n; ++k)
-            if (hyp[from + k].text != typed[k])
+        for (size_t k = 0; k < n; ++k) // up to the punctuation a word typed at a word pause is typed without
+            if (!same_word(hyp[from + k].text, typed[k]))
                 return false;
         return true;
     };
@@ -151,10 +152,16 @@ std::optional<size_t> locate_typed(const std::vector<std::string> &typed, const 
 // confidence and end time they have in the first of `sources` that holds them.
 void trace_typed(EvalResult &r, const std::string &typed, std::initializer_list<Hypothesis> sources, size_t held,
                  size_t commit_at) {
+    // Text that does not start with a space completes the word typed before it (the punctuation held back at a word
+    // pause): it is no word of its own.
+    const bool completes = !r.text.empty() && !typed.empty() && typed.front() != ' ';
     r.text += typed;
-    const auto words = split_words(typed);
+    auto words = split_words(typed);
+    if (completes && !words.empty())
+        words.erase(words.begin());
     if (words.empty())
         return;
+    const double commit_ms = 1000.0 * double(commit_at) / double(sample_rate);
     for (const auto &src : sources) {
         const auto from = locate_typed(words, *src.words, held);
         if (!from)
@@ -162,15 +169,15 @@ void trace_typed(EvalResult &r, const std::string &typed, std::initializer_list<
         for (size_t k = 0; k < words.size(); ++k) {
             const Word &w = (*src.words)[*from + k];
             if (w.end_sample == 0) { // no timestamp: the confidence is a placeholder too
-                r.words.push_back({});
+                r.words.push_back({std::nullopt, std::nullopt, commit_ms});
                 continue;
             }
             const size_t end = std::min(src.origin + w.end_sample, commit_at);
-            r.words.push_back({w.confidence, 1000.0 * double(commit_at - end) / double(sample_rate)});
+            r.words.push_back({w.confidence, 1000.0 * double(commit_at - end) / double(sample_rate), commit_ms});
         }
         return;
     }
-    r.words.resize(r.words.size() + words.size());
+    r.words.resize(r.words.size() + words.size(), {std::nullopt, std::nullopt, commit_ms});
 }
 
 EvalResult run_batch(Transcriber &t, const std::vector<float> &samples, Language lang) {
@@ -180,16 +187,22 @@ EvalResult run_batch(Transcriber &t, const std::vector<float> &samples, Language
         add_timing(r, t.timing());
         r.text = join_text(words);
         for (const auto &w : words)
-            r.words.push_back({w.end_sample ? std::optional<float>(w.confidence) : std::nullopt, std::nullopt});
+            r.words.push_back({w.end_sample ? std::optional<float>(w.confidence) : std::nullopt, std::nullopt, std::nullopt});
     }
     return r;
 }
 
+// The session the daemon runs, tick by tick: LiveStream::step() on every live_tick_ms of the clip, then finish_with().
 EvalResult run_live(Transcriber &t, const std::vector<float> &samples, Language lang) {
     constexpr size_t tick_samples = sample_rate * LiveStream::live_tick_ms / 1000;
 
     EvalResult r{};
     LiveStream stream;
+    const LiveStream::Transcribe transcribe = [&](const std::vector<float> &audio, LiveStream::Pass) {
+        auto words = t.words(audio, lang);
+        add_timing(r, t.timing());
+        return words;
+    };
     // The transcript LiveStream settles held words from, kept in step with it; `cache_origin` is its window start.
     std::vector<Word> cache;
     size_t cache_origin = 0;
@@ -197,46 +210,30 @@ EvalResult run_live(Transcriber &t, const std::vector<float> &samples, Language 
     for (size_t pos = tick_samples; pos <= samples.size(); pos += tick_samples) {
         ++r.tick_count;
         const size_t off = std::min(stream.offset(), pos);
-        const float *win = samples.data() + off;
-        const size_t win_len = pos - off;
-        std::string settled;
-        const auto plan = stream.plan_tick(win, win_len, settled);
-        trace_typed(r, settled, {{&cache, cache_origin}}, stream.agreement().pending.size(), pos);
-
-        if (plan.action == LiveStream::Action::run_words) {
-            const auto buf = stream.conditioned_window(win, win_len);
-            const auto timed = t.words(buf, lang);
-            add_timing(r, t.timing());
-            const std::string typed = stream.apply_words(win, win_len, timed, plan.hold_words);
-            trace_typed(r, typed, {{&timed, off}}, stream.agreement().pending.size(), pos);
+        const auto step = stream.step(samples.data() + off, pos - off, transcribe);
+        const size_t held = stream.agreement().pending.size();
+        trace_typed(r, step.settled, {{&cache, cache_origin}}, held, pos);
+        switch (step.action) {
+        case LiveStream::Action::run_words:
+            trace_typed(r, step.typed, {{&step.words, step.origin}}, held, pos);
             cache = stream.last_hypothesis();
             cache_origin = stream.offset();
-        } else if (plan.action == LiveStream::Action::run_long_cut) {
-            const std::vector<float> first(win, win + plan.cut_at);
-            std::vector<Word> head;
-            if (!is_silent(first)) {
-                head = t.words(first, lang);
-                add_timing(r, t.timing());
-            }
-            trace_typed(r, stream.apply_long_cut(join_text(head), plan.cut_at), {{&head, off}}, 0, pos);
+            break;
+        case LiveStream::Action::run_long_cut:
+            trace_typed(r, step.typed, {{&step.words, step.origin}}, 0, pos);
             cache.clear();
-        } else if (stream.last_hypothesis().empty()) {
-            cache.clear(); // plan_tick started a new utterance
+            break;
+        case LiveStream::Action::skip:
+            if (stream.last_hypothesis().empty())
+                cache.clear(); // a long pause started a new window
+            break;
         }
     }
 
     const size_t off = std::min(stream.offset(), samples.size());
-    const float *tail = samples.data() + off;
-    const size_t tail_len = samples.size() - off;
-    if (stream.needs_finish_asr(tail, tail_len)) {
-        const std::vector<float> buf(tail, tail + tail_len);
-        const auto rest = t.words(buf, lang);
-        add_timing(r, t.timing());
-        // finish() settles from the cached transcript instead when `rest` does not continue the typed words.
-        trace_typed(r, stream.finish(join_text(rest)), {{&rest, off}, {&cache, cache_origin}}, 0, samples.size());
-    } else {
-        trace_typed(r, stream.finish(), {{&cache, cache_origin}}, 0, samples.size());
-    }
+    const auto last = stream.finish_with(samples.data() + off, samples.size() - off, transcribe);
+    // finish() settles from the cached transcript instead when the final one does not continue the typed words.
+    trace_typed(r, last.typed, {{&last.words, last.origin}, {&cache, cache_origin}}, 0, samples.size());
     return r;
 }
 
@@ -289,21 +286,24 @@ void print_row(const std::string &wav, Mode mode, size_t n_samples, const EvalRe
     const double audio_ms = 1000.0 * double(n_samples) / double(sample_rate);
     const double duty_pct = audio_ms > 0.0 ? 100.0 * r.encoder_ms / audio_ms : 0.0;
     const LagStats lag = lag_stats(r.words);
-    std::string confs = "[", lags = "[";
+    std::string confs = "[", lags = "[", commits = "[";
     for (size_t i = 0; i < r.words.size(); ++i) {
         const char *sep = i ? "," : "";
         const auto &w = r.words[i];
         confs += sep + json_number(w.confidence ? std::optional<double>(*w.confidence) : std::nullopt, "%.4f");
         lags += sep + json_number(w.lag_ms, "%.1f");
+        commits += sep + json_number(w.commit_ms, "%.1f");
     }
+    // The commit lag of the clip's last word: how long the end of an utterance waits for its last word.
+    const auto last_lag = r.words.empty() ? std::nullopt : r.words.back().lag_ms;
     std::printf("{\"wav\":%s,\"mode\":\"%s\",\"audio_s\":%.3f,\"eval_count\":%zu,\"tick_count\":%zu,"
                 "\"frontend_ms\":%.2f,\"encoder_ms\":%.2f,\"decoder_ms\":%.2f,\"total_ms\":%.2f,\"wall_ms\":%.2f,"
                 "\"duty_pct\":%.2f,\"mean_commit_lag_ms\":%s,\"p90_commit_lag_ms\":%s,\"word_confs\":%s],"
-                "\"word_lags_ms\":%s],\"text\":%s}\n",
+                "\"word_lags_ms\":%s],\"last_word_lag_ms\":%s,\"word_commit_ms\":%s],\"text\":%s}\n",
                 json_escape(wav).c_str(), mode_name(mode), audio_ms / 1000.0, r.eval_count, r.tick_count,
                 r.frontend_ms, r.encoder_ms, r.decoder_ms, r.total_ms, r.wall_ms, duty_pct,
                 json_number(lag.mean_ms, "%.1f").c_str(), json_number(lag.p90_ms, "%.1f").c_str(), confs.c_str(),
-                lags.c_str(), json_escape(r.text).c_str());
+                lags.c_str(), json_number(last_lag, "%.1f").c_str(), commits.c_str(), json_escape(r.text).c_str());
 }
 } // namespace
 

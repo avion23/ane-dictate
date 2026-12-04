@@ -440,6 +440,84 @@ int main() {
               "append_sanitized stops at max_record_samples");
     }
 
+    {
+        // The noise floor of a pause: ambient_level() measures it, and is_silent() given that floor hears nothing in
+        // the same noise but still hears whatever is 5 dB above it.
+        uint32_t seed = 4321;
+        const auto noise = [&seed](size_t len, float rms) {
+            std::vector<float> v(len);
+            for (auto &x : v) {
+                seed = seed * 1664525u + 1013904223u;
+                x = rms * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            }
+            return v;
+        };
+        const float fan_rms = 0.00316f; // -50 dBFS
+        const auto fan = noise(sample_rate, fan_rms);
+        check(!is_silent(fan), "-50 dBFS fan noise is above the -60 dBFS gate");
+        const auto level = ambient_level(fan.data(), fan.size());
+        check(level && std::fabs(*level - fan_rms) < 0.05 * fan_rms, "ambient_level measures the fan");
+        check(is_silent(fan.data(), fan.size(), *level), "the fan is silent against its own floor");
+        check(is_silent(noise(sample_rate, 1.5f * fan_rms).data(), sample_rate, *level), "3.5 dB above the floor is still the room");
+        check(!is_silent(noise(sample_rate, 2.f * fan_rms).data(), sample_rate, *level), "6 dB above the floor is an onset");
+        auto onset = fan;
+        for (size_t i = sample_rate / 2; i < sample_rate / 2 + sample_rate / 10; ++i)
+            onset[i] += 0.02f * std::sin(2.f * 3.1415926f * 300.f * float(i) / float(sample_rate));
+        check(!is_silent(onset.data(), onset.size(), *level), "100 ms of -37 dBFS voice in the fan is an onset");
+        check(!ambient_level(onset.data(), onset.size()), "a span with an onset is not ambient");
+        auto click = fan;
+        for (size_t i = sample_rate / 2; i < sample_rate / 2 + 160; ++i)
+            click[i] += 0.2f;
+        check(is_silent(click.data(), click.size(), *level), "a 10 ms click in the fan is no onset");
+        const std::vector<float> zeros(sample_rate, 0.f);
+        const auto none = ambient_level(zeros.data(), zeros.size());
+        check(none && *none == 0.0, "digital silence is ambient at level 0");
+        check(is_silent(zeros.data(), zeros.size(), 0.0) && !is_silent(fan.data(), fan.size(), 0.0),
+              "a floor of 0 leaves the -60 dBFS gate");
+        check(!ambient_level(noise(sample_rate, 0.01f).data(), sample_rate), "-40 dBFS is too loud to be ambient");
+        check(!ambient_level(nullptr, 0), "no samples are not ambient");
+    }
+
+    {
+        // HighPassFilter: the microphone conditioning of every front end. DC is removed, speech passes, the first
+        // 20 ms fade in, and reset() starts over.
+        HighPassFilter hpf;
+        check(hpf.process(1.0) == 0.f, "HighPassFilter starts at gain 0");
+        float peak = 0.f;
+        for (size_t i = 1; i < sample_rate; ++i) {
+            const float y = hpf.process(0.5);
+            if (i >= sample_rate / 2)
+                peak = std::max(peak, std::fabs(y));
+        }
+        check(peak < 1e-4f, "HighPassFilter removes a DC offset");
+        const auto gain_at = [](double hz) {
+            HighPassFilter f;
+            double in = 0.0, out = 0.0;
+            for (size_t i = 0; i < sample_rate; ++i) {
+                const double x = 0.5 * std::sin(2.0 * 3.14159265358979 * hz * double(i) / double(sample_rate));
+                const double y = double(f.process(x));
+                if (i >= sample_rate / 2) {
+                    in += x * x;
+                    out += y * y;
+                }
+            }
+            return std::sqrt(out / in);
+        };
+        check(std::fabs(gain_at(80.0) - std::sqrt(0.5)) < 0.01, "HighPassFilter is 3 dB down at 80 Hz");
+        check(gain_at(50.0) < 0.4 && gain_at(20.0) < 0.07, "HighPassFilter cuts mains hum and rumble");
+        check(std::fabs(gain_at(300.0) - 1.0) < 0.01 && std::fabs(gain_at(3000.0) - 1.0) < 0.001, "HighPassFilter passes speech");
+        HighPassFilter ramp;
+        std::vector<float> first;
+        for (size_t i = 0; i < 2 * HighPassFilter::fade_in_samples; ++i)
+            first.push_back(ramp.process(i % 2 ? 0.5 : -0.5)); // 8 kHz: passes unchanged, so the output is the gain
+        check(first[0] == 0.f && std::fabs(std::fabs(first[HighPassFilter::fade_in_samples / 2]) - 0.25f) < 0.01f &&
+                  std::fabs(std::fabs(first[HighPassFilter::fade_in_samples]) - 0.5f) < 0.01f,
+              "HighPassFilter fades in linearly over 20 ms");
+        check(ramp.process(1e9) == 1.f && ramp.process(-1e9) == -1.f, "HighPassFilter clamps to [-1, 1]");
+        ramp.reset();
+        check(ramp.process(1.0) == 0.f, "HighPassFilter::reset starts over");
+    }
+
     std::filesystem::remove_all(dir);
     if (failures)
         return EXIT_FAILURE;

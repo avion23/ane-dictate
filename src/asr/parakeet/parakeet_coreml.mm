@@ -449,11 +449,15 @@ std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string 
     return std::make_unique<ParakeetCoreML>(model_dir, precision);
 }
 
-CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision) {
+CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision,
+                                             const std::string &bucket) {
+    if (bucket != "encoder_t32" && bucket != "encoder_t112")
+        throw std::invalid_argument("parakeet-coreml: unknown bucket '" + bucket + "' (encoder_t32 or encoder_t112)");
     if (@available(macOS 14.4, iOS 17.4, *)) {
         @autoreleasepool {
             const auto paths = resolve_coreml_paths(model_dir, precision);
-            NSString *ns_path = [NSString stringWithUTF8String:paths.t112_mlmodelc.c_str()];
+            const fs::path &mlmodelc = bucket == "encoder_t32" ? paths.t32_mlmodelc : paths.t112_mlmodelc;
+            NSString *ns_path = [NSString stringWithUTF8String:mlmodelc.c_str()];
             NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
             MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
             cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
@@ -471,7 +475,7 @@ CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Preci
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
 
             if (!loaded_plan) {
-                throw std::runtime_error("parakeet-coreml: MLComputePlan failed for " + paths.t112_mlmodelc.string() +
+                throw std::runtime_error("parakeet-coreml: MLComputePlan failed for " + mlmodelc.string() +
                                          ": " + ns_error_str(load_error));
             }
             MLComputePlan *plan = loaded_plan;

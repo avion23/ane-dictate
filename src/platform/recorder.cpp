@@ -11,24 +11,6 @@ namespace {
 // 8 x 20 ms. The device hands audio over in bursts of its own size (64 ms on a MacBook microphone); what does not
 // fill a buffer waits for the next burst, so a smaller buffer keeps less audio from the live tick. 160 ms in all.
 constexpr size_t buffers = 8, buffer_samples = sample_rate / 50;
-constexpr size_t fade_in_samples = sample_rate / 50;             // 20 ms ADC/Bluetooth start-pop ramp
-
-// 2nd-order 80 Hz Butterworth high-pass filter @ 16 kHz (Q = 1/sqrt(2)): removes DC offset, 60 Hz hum, and breath puffs.
-struct HpfCoeffs {
-    double b0, b1, b2, a1, a2;
-};
-
-const HpfCoeffs &hpf_80hz() {
-    static const HpfCoeffs c = [] {
-        const double w0 = 2.0 * M_PI * 80.0 / double(sample_rate);
-        const double cos_w0 = std::cos(w0);
-        const double alpha = std::sin(w0) / std::sqrt(2.0);
-        const double inv_a0 = 1.0 / (1.0 + alpha);
-        const double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
-        return HpfCoeffs{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
-    }();
-    return c;
-}
 
 void check(OSStatus status, const char *what) {
     if (status != noErr)
@@ -47,27 +29,25 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     auto &r = *static_cast<Recorder *>(self);
     const auto *pcm = static_cast<const int16_t *>(buffer->mAudioData);
     const size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
-    const auto &c = hpf_80hz();
     double sum_sq = 0.0;
     float buf_peak = 0.f;
+    bool wake = false;
     {
         const std::lock_guard lock(r.mutex_);
         const size_t keep = r.samples_.accept(n);
         for (size_t i = 0; i < keep; ++i) {
-            const double x = double(pcm[i]) / 32768.0;
-            const double y = c.b0 * x + r.hpf_z1_;
-            r.hpf_z1_ = c.b1 * x - c.a1 * y + r.hpf_z2_;
-            r.hpf_z2_ = c.b2 * x - c.a2 * y;
-            const double gain = r.captured_ < fade_in_samples
-                                    ? double(r.captured_) / double(fade_in_samples)
-                                    : 1.0;
-            ++r.captured_;
-            const float s = float(std::clamp(y * gain, -1.0, 1.0));
+            const float s = r.filter_.process(double(pcm[i]) / 32768.0);
             r.samples_.push(s);
             sum_sq += double(s) * s;
             buf_peak = std::max(buf_peak, std::fabs(s));
         }
+        // Only a waiter whose sample has arrived is woken: one notify per tick, not one per 20 ms buffer.
+        wake = r.samples_.end() >= r.wake_at_;
+        if (wake)
+            r.wake_at_ = no_waiter;
     }
+    if (wake)
+        r.audio_.notify_all();
     float cur = r.peak_.load(std::memory_order_relaxed);
     while (buf_peak > cur && !r.peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
     }
@@ -86,9 +66,7 @@ void Recorder::start(bool unlimited) {
         // recorded so far every 20 ms.
         samples_.reset(unlimited);
     }
-    hpf_z1_ = 0.0;
-    hpf_z2_ = 0.0;
-    captured_ = 0;
+    filter_.reset();
     peak_.store(0.f, std::memory_order_relaxed);
     AudioStreamBasicDescription format{};
     format.mSampleRate = sample_rate;
@@ -118,6 +96,32 @@ void Recorder::start(bool unlimited) {
 void Recorder::close() {
     recording_ = false;
     queue_.reset();
+    interrupt(); // a waiter learns that no more audio comes
+}
+
+void Recorder::interrupt() {
+    // Taking the mutex orders this after the predicate check of a waiter about to sleep, so the notify is not lost.
+    { const std::lock_guard lock(mutex_); }
+    audio_.notify_all();
+}
+
+Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock::time_point deadline,
+                                  const std::function<bool()> &interrupted) {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        if (interrupted())
+            return Wake::interrupted;
+        if (!recording_)
+            return Wake::stopped;
+        if (samples_.end() >= until_sample)
+            return Wake::audio;
+        wake_at_ = until_sample;
+        const bool timed_out = audio_.wait_until(lock, deadline) == std::cv_status::timeout;
+        wake_at_ = no_waiter;
+        if (timed_out)
+            return interrupted() ? Wake::interrupted : !recording_ ? Wake::stopped :
+                   samples_.end() >= until_sample ? Wake::audio : Wake::timeout;
+    }
 }
 
 std::vector<float> Recorder::stop_from(size_t from) {

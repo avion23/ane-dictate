@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -10,6 +11,16 @@
 
 // Live dictation re-transcribes a bounded speech window every tick and types only what consecutive transcripts
 // agree on (LocalAgreement: three transcripts during active speech, two otherwise). Typed text is never taken back.
+//
+// A session is a finite-state machine over what the microphone holds (LiveStream::Phase):
+//
+//   listening --speech--> speech --450 ms pause, transcript aligned and typed--> paused --900 ms--> settled
+//   settled --1.6 s of pause--> idle;  paused, settled, idle --speech onset--> speech
+//   speech --a window of nothing but steady room noise in which the model finds no word--> idle
+//
+// The model runs on every tick of `speech` and never in the other phases. A pause is told from speech by
+// trailing_silence() while there is speech in the window to compare with, and by is_silent() against the noise floor
+// measured in that pause afterwards, so the stationary noise of a room (a fan at -50 dBFS) is a pause like silence is.
 namespace dictate {
 inline constexpr size_t stream_rate = 16000;
 // A window longer than this is cut, so every tick stays one encoder pass of at most 30 s.
@@ -23,6 +34,10 @@ struct Agreement {
     std::vector<size_t> committed_starts; // parallel to `committed`; 0 when unavailable
     std::vector<size_t> committed_ends;   // parallel to `committed`; 0 when unavailable
     bool typed = false;                   // anything typed this session, so the next text needs a leading space
+    // The last committed word was typed at a word pause without its sentence punctuation ("while" of "while."): a
+    // pause that short does not tell the end of a sentence from a breath. The punctuation the newest transcript gives
+    // that word is typed in front of the next word, or alone once the utterance has ended.
+    bool open_tail = false;
 };
 
 std::vector<std::string> split_words(std::string_view text);
@@ -81,8 +96,11 @@ inline bool operator==(const HudSnapshot &a, const HudSnapshot &b) {
 class LiveStream {
   public:
     static constexpr size_t min_window = stream_rate * 32 / 100;       // 320 ms before the first tick is planned
-    static constexpr size_t clause_pause = stream_rate * 60 / 100;     // 600 ms -> hold 1 word (avoid premature '.')
-    static constexpr size_t utterance_pause = stream_rate * 90 / 100;  // 900 ms -> settle final word, keep context
+    static constexpr size_t word_pause = stream_rate * 45 / 100;       // 450 ms -> type the last word, hold its '.'
+    static constexpr size_t utterance_pause = stream_rate * 90 / 100;  // 900 ms -> type the '.', keep context
+    static constexpr size_t compact_pause = stream_rate * 16 / 10;     // 1.6 s -> drop the settled utterance
+    static constexpr size_t pre_roll = stream_rate / 2;                // 500 ms kept in front of resumed speech
+    static constexpr size_t anchor_patience = 3; // ticks in a row without the typed words before the window is cut
     static constexpr size_t timed_window_limit = stream_rate * 70 / 10; // 7.0 s (+240 ms pad <= 8.8 s ANE bucket)
     static constexpr size_t timed_context = stream_rate * 28 / 10;      // 2.8 s spoken anchor context
     static constexpr size_t right_horizon = stream_rate * 35 / 100;     // 350 ms active-speech right context
@@ -94,6 +112,18 @@ class LiveStream {
     static constexpr size_t active_hold = 1;        // last words never typed during active speech
 
     enum class Action : uint8_t { skip, run_words, run_long_cut };
+    enum class Phase : uint8_t {
+        listening, // nothing heard yet: the gate is closed and up to 4 s of pre-roll are kept
+        speech,    // the model runs every tick
+        paused,    // a word pause whose transcript is typed, but for the punctuation of its last word
+        settled,   // an utterance pause: everything is typed, the window still holds the utterance as context
+        idle,      // a long pause: the window is the pre-roll alone and slides with the audio
+    };
+    // What the model is asked for: the transcript of a tick's window, of the head of a window cut for its length, or
+    // of everything left when the session stops.
+    enum class Pass : uint8_t { tick, long_cut, finish };
+    // The model: the words of `samples` with timestamps counting from their start.
+    using Transcribe = std::function<std::vector<Word>(const std::vector<float> &samples, Pass pass)>;
 
     struct TickPlan {
         Action action = Action::skip;
@@ -102,7 +132,26 @@ class LiveStream {
         bool active_speech = false;
     };
 
+    // What one step did: the text to type is `settled` followed by `typed`.
+    struct Step {
+        Action action = Action::skip; // run_words and run_long_cut ran the model
+        std::string settled;          // typed from the cached transcript when a pause settled
+        std::string typed;            // typed from `words`
+        std::vector<Word> words;      // the transcript of the model pass; its timestamps count from `origin`
+        size_t origin = 0;            // absolute sample index
+        std::string text() const { return settled + typed; }
+    };
+
+    // One live tick over `window` (the recorded samples from offset() on): plans it, runs the model if the plan asks
+    // for it (on conditioned_window(), or on the head of a window cut for its length unless that is silent) and
+    // applies the transcript. The daemon, eval-stream and any other front end drive a session through this alone.
+    Step step(const float *window, size_t window_len, const Transcribe &transcribe);
+    // The end of the session over `tail` (the recorded samples from offset() on): runs the model on
+    // conditioned_window(tail) if needs_finish_asr() and types what is left. `action` tells whether the model ran.
+    Step finish_with(const float *tail, size_t tail_len, const Transcribe &transcribe);
+
     size_t offset() const { return offset_; }
+    Phase phase() const { return phase_; }
     const Agreement &agreement() const { return agreement_; }
     // The transcript held words settle from, in window samples; empty until one aligns and after a long cut.
     const std::vector<Word> &last_hypothesis() const { return last_words_; }
@@ -115,30 +164,43 @@ class LiveStream {
     std::vector<float> conditioned_window(const float *window, size_t window_len) const;
 
     // Inspects `window` (= recorded samples from `offset()` up to current sample count `offset_ + window_len`).
-    // May advance `offset()` when discarding pure leading/excess silence or settle cached words at utterance_pause.
+    // May advance `offset()` when discarding leading silence or a settled pause, and types what the cached transcript
+    // still holds once the pause is an utterance_pause (`settled_text`).
     TickPlan plan_tick(const float *window, size_t window_len, std::string &settled_text);
 
     // Applies fresh word-timed transcription for the window, as the last plan_tick() planned it (active speech until
     // the first plan); returns newly committed text to type and trims window cleanly at an inter-word quietest point
     // when > timed_window_limit. A transcription that does not contain the committed anchor types nothing and
-    // replaces neither the pending words nor the hypothesis cached for settling.
+    // replaces neither the pending words nor the hypothesis cached for settling. After anchor_patience of them in a
+    // row the model has rewritten the typed words for good: the words it now has in the typed audio (by their
+    // timestamps) take their place and typing goes on behind them, or, when it has none there, the window is cut
+    // behind the typed audio. Either way no typed word is typed again and none is waited for.
     std::string apply_words(const float *window, size_t window_len, std::vector<Word> timed, size_t hold_words);
 
     // Applies fallback long-window cut transcription for [0, cut_at) and advances offset by cut_at; committed words
     // carried past the cut get their timestamps moved to the new window origin.
     std::string apply_long_cut(std::string_view head_text, size_t cut_at);
 
-    // True if `tail` contains new un-evaluated speech beyond what `plan_tick`/`apply_words` already processed. A
+    // True if `tail` holds speech no transcript has covered, or words a transcript held back or dropped. A
     // session in which the gate never opened is double-checked by the model when its last >= 200 ms hold any sample
     // of at least 0.002, so a soft or short utterance is not dropped unheard.
     bool needs_finish_asr(const float *tail, size_t tail_len) const;
     // Emits remaining uncommitted words (either from `final_text` when `needs_finish_asr` was true, or from cache).
-    // A `final_text` that is empty or holds neither the committed anchor nor the pending words settles from cache too.
-    std::string finish(std::optional<std::string_view> final_text = std::nullopt);
+    // A `final_text` that is empty or holds neither the committed anchor nor the pending words settles from cache too,
+    // and so does one that merely stops short of the held words when it had no `new_speech` to judge them by: the
+    // final pass heard the same audio as the transcript that held them, so its silence about them drops nothing.
+    std::string finish(std::optional<std::string_view> final_text = std::nullopt, bool new_speech = true);
 
   private:
     void trim_if_needed(const float *window, size_t window_len);
     void append_hud_committed(const std::string &newly_typed);
+    void settle(const float *window, size_t window_len, std::string &settled_text);
+    void rest(const float *window, size_t window_len);
+    // Makes `timed`, a transcript without the committed words, place them again. True if it does now; false if the
+    // window was cut instead and `timed` no longer applies.
+    bool recover_anchor(const float *window, size_t window_len, const std::vector<Word> &timed);
+    bool rest_quiet(const float *window, size_t window_len) const;
+    bool unheard_quiet(const float *window, size_t window_len) const;
 
     Agreement agreement_{};
     std::vector<Word> last_words_; // the hypothesis `agreement_.pending` is the tail of
@@ -147,10 +209,14 @@ class LiveStream {
     size_t offset_ = 0;
     size_t seen_len_ = 0;
     size_t last_eval_end_ = 0; // absolute sample index of the end of the last ASR pass
-    bool speech_started_ = false;
-    bool active_speech_ = true; // the last planned tick was not in a clause pause
+    // settled and idle: the absolute sample index the pause is judged up to and the one it began at, and the AC RMS
+    // of its ambient noise.
+    size_t judged_end_ = 0;
+    size_t rest_since_ = 0;
+    double floor_rms_ = 0.0;
+    size_t unaligned_ticks_ = 0; // transcripts in a row without the committed anchor
+    Phase phase_ = Phase::listening;
+    bool active_speech_ = true; // the last planned tick was not in a word pause
     bool tail_dropped_ = false; // the last transcripts lost untyped words: the final pass must run
-    bool clause_settled_ = false;
-    bool utterance_settled_ = false;
 };
 } // namespace dictate

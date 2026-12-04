@@ -186,6 +186,12 @@ target_compile_options(audio-test PRIVATE ${strict_flags})
 target_link_libraries(audio-test PRIVATE dictate_core)
 add_test(NAME audio COMMAND audio-test)
 
+# The event that drives a live session. The registered test needs no audio device; "recorder-test --device" records.
+add_executable(recorder-test tests/recorder_test.cpp)
+target_compile_options(recorder-test PRIVATE ${strict_flags})
+target_link_libraries(recorder-test PRIVATE dictate_platform)
+add_test(NAME recorder COMMAND recorder-test)
+
 add_executable(config-test tests/config_test.cpp)
 target_compile_options(config-test PRIVATE ${strict_flags})
 target_link_libraries(config-test PRIVATE dictate_core)
@@ -228,6 +234,10 @@ if(Python3_Interpreter_FOUND)
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/eval_stream_modes_test.py modes
             $<TARGET_FILE:eval-stream> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sample_en.wav)
   set_tests_properties(eval_stream_modes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # Real speech (synthesized with say) across pauses and abrupt stops through the real model; skipped without one.
+  add_test(NAME e2e_stream
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_stream_test.py --eval-stream $<TARGET_FILE:eval-stream>)
+  set_tests_properties(e2e_stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

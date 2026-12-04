@@ -2,6 +2,7 @@
 #include "core/types.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,11 +16,31 @@ void append_sanitized(std::vector<float> &dst, const float *src, size_t n);
 
 // True for a recording that cannot hold speech: shorter than 0.15 s or without 3 active 20 ms frames within 70 ms
 // (>= -60 dBFS AC RMS above ~90 Hz). Clicks of up to 20 ms, 50/60 Hz hum and a DC offset of any level are silent.
-bool is_silent(const float *samples, size_t n);
+// Given `floor_rms`, the level of the stationary noise of the room (see ambient_level), a frame must also be 1.8x
+// (5 dB) louder than that noise: the recording then is silent when it holds nothing but the noise, at any level.
+bool is_silent(const float *samples, size_t n, double floor_rms = 0.0);
 bool is_silent(const std::vector<float> &samples);
+
+// The AC RMS of samples[0, n) if they are ambient: below -43 dBFS and either silent or steady (the energy of their
+// 20 ms frames varies by less than half its mean, which holds for stationary noise and not for speech). nullopt for
+// anything louder or syllable-modulated, and for a non-silent span of under 80 ms.
+std::optional<double> ambient_level(const float *samples, size_t n);
 
 // True when `samples` ends with `tail_samples` of pause: below -43 dBFS and either silent or steady ambient noise
 // more than 5.5x quieter than the audio before it. Quiet speech (>= -60 dBFS, syllable-modulated) is not a pause.
 bool trailing_silence(const float *samples, size_t n, size_t tail_samples);
 bool trailing_silence(const std::vector<float> &samples, size_t tail_samples);
+
+// What a microphone delivers before it is speech input: a 2nd-order 80 Hz Butterworth high-pass (no DC offset, mains
+// hum or breath puffs) whose first 20 ms fade in linearly (the start pop of an ADC or a Bluetooth link). One sample
+// in, one out, clamped to [-1, 1]; O(1) state.
+class HighPassFilter {
+    double z1_ = 0.0, z2_ = 0.0;
+    size_t seen_ = 0; // samples faded in so far, up to fade_in_samples
+
+  public:
+    static constexpr size_t fade_in_samples = sample_rate / 50;
+    float process(double x);
+    void reset() { *this = {}; }
+};
 } // namespace dictate

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
 #include <initializer_list>
 #include <string>
@@ -30,6 +31,70 @@ std::string session(const std::vector<const char *> &ticks, const char *final_te
     for (const char *h : ticks)
         typed += commit(state, h);
     return typed + flush(state, final_text);
+}
+
+constexpr size_t tick = stream_rate * LiveStream::live_tick_ms / 1000;
+
+// A recording of `n` samples: a 700 Hz tone wherever a word of `spoken` (absolute samples) is, over a room that is
+// digital silence or, given `noise_rms`, stationary white noise of that level.
+std::vector<float> record(const std::vector<Word> &spoken, size_t n, float noise_rms = 0.f) {
+    std::vector<float> audio(n, 0.f);
+    uint32_t seed = 12345;
+    for (size_t i = 0; i < n; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        // Uniform in [-a, a] has an RMS of a / sqrt(3).
+        audio[i] = noise_rms * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+    }
+    for (const auto &w : spoken)
+        for (size_t i = w.start_sample; i < std::min(w.end_sample, n); ++i)
+            audio[i] += 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+    return audio;
+}
+
+// A model that hears every word of `spoken` lying wholly in the window [off, end) of the recording.
+std::vector<Word> heard(const std::vector<Word> &spoken, size_t off, size_t end) {
+    std::vector<Word> words;
+    for (Word w : spoken) {
+        if (w.start_sample < off || w.end_sample > end)
+            continue;
+        w.start_sample -= off;
+        w.end_sample -= off;
+        words.push_back(std::move(w));
+    }
+    return words;
+}
+
+// What a stretch of a session did: the text typed, the model passes run, and when (samples recorded) text was typed.
+struct Driven {
+    std::string typed;
+    size_t evals = 0;
+    std::vector<std::pair<size_t, std::string>> at;
+};
+
+// Drives `ls` over audio[0, end) for every live tick in (from, to], as the daemon and eval-stream do, with
+// `model(off, end)` as the transcript of the window [off, end).
+template <class Model>
+Driven drive(LiveStream &ls, const std::vector<float> &audio, size_t from, size_t to, Model &&model) {
+    Driven out;
+    for (size_t end = from + tick; end <= to; end += tick) {
+        const size_t off = std::min(ls.offset(), end);
+        const auto step = ls.step(audio.data() + off, end - off, [&](const std::vector<float> &, LiveStream::Pass) {
+            ++out.evals;
+            return model(off, end);
+        });
+        if (!step.text().empty())
+            out.at.emplace_back(end, step.text());
+        out.typed += step.text();
+    }
+    return out;
+}
+
+// When (samples recorded) `text` was typed as a whole, or 0.
+size_t typed_at(const Driven &d, const std::string &text) {
+    for (const auto &[end, typed] : d.at)
+        if (typed == text)
+            return end;
+    return 0;
 }
 } // namespace
 
@@ -244,11 +309,11 @@ int main() {
         expect(ls.apply_words(audio.data(), stream_rate * 3, good, plan.hold_words), "", "anchor-loss: first tick");
         expect(ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2), "", "anchor-loss: second tick");
         expect(ls.apply_words(audio.data(), stream_rate * 3 + 3200, good, 2), "a b c d e", "anchor-loss: agreed prefix");
-        // 650 ms of silence, so the retry 200 ms later (850 ms) still comes before the 900 ms utterance pause.
+        // 650 ms of silence is a word pause; the retry 200 ms later (850 ms) still comes before the utterance pause.
         const size_t clause_len = stream_rate * 3 + stream_rate * 65 / 100;
         plan = ls.plan_tick(audio.data(), clause_len, settled);
-        expect(plan.action == LiveStream::Action::run_words && plan.hold_words == 1 ? "clause" : "other", "clause",
-               "anchor-loss: clause pause runs with hold 1");
+        expect(plan.action == LiveStream::Action::run_words && plan.hold_words == 0 && !plan.active_speech ? "pause" : "other",
+               "pause", "anchor-loss: a word pause runs the model and holds no word");
         const std::vector<Word> glitch{{"unrelated", 4000, 12000, 0.2f}, {"glitch", 12000, 20000, 0.2f}};
         expect(ls.apply_words(audio.data(), clause_len, glitch, plan.hold_words), "", "anchor-loss: glitch types nothing");
         expect(ls.hud_pending(), "f g", "anchor-loss: pending survives the glitch");
@@ -431,9 +496,9 @@ int main() {
 
     {
         // The HUD snapshot: typed words, pending words with their confidences, and the decidedness of the pending
-        // tail. The utterance pause is 900 ms; the clause pause stays at 600 ms.
+        // tail. The utterance pause is 900 ms, the word pause 450 ms.
         expect(LiveStream::utterance_pause, stream_rate * 9 / 10, "utterance pause is 900 ms");
-        expect(LiveStream::clause_pause, stream_rate * 6 / 10, "clause pause is 600 ms");
+        expect(LiveStream::word_pause, stream_rate * 45 / 100, "word pause is 450 ms");
         LiveStream ls;
         std::vector<float> audio(stream_rate * 5, 0.f);
         for (size_t i = 0; i < stream_rate * 3; ++i)
@@ -474,10 +539,10 @@ int main() {
         ls.apply_words(audio.data(), stream_rate * 3 + 3200, glitch, 2);
         expect(ls.hud_snapshot() == snap ? "kept" : "other", "kept", "hud: an unaligned hypothesis changes nothing shown");
 
-        // 850 ms of silence is a clause pause, not yet an utterance pause.
+        // 850 ms of silence is a word pause, not yet an utterance pause.
         const auto plan = ls.plan_tick(audio.data(), stream_rate * 3 + stream_rate * 85 / 100, settled);
-        expect(plan.action == LiveStream::Action::run_words && plan.hold_words == 1 && settled.empty() ? "clause" : "other",
-               "clause", "hud: 850 ms of silence does not settle the utterance");
+        expect(plan.action == LiveStream::Action::run_words && plan.hold_words == 0 && settled.empty() ? "pause" : "other",
+               "pause", "hud: 850 ms of silence does not settle the utterance");
 
         // 900 ms settles: everything is typed, nothing is pending, and nothing is undecided.
         ls.plan_tick(audio.data(), stream_rate * 3 + stream_rate * 9 / 10, settled);
@@ -551,8 +616,11 @@ int main() {
     }
 
     {
-        // A long pause is compacted without closing the gate again: the silence after it costs no evals, and speech
-        // resumes on its first tick. 3 s of speech, 14 s of silence, then speech.
+        // A long pause is compacted without closing the gate again: 1.6 s into it the window is the 500 ms pre-roll
+        // alone, the silence after it costs no evals, and speech resumes on its first tick. 3 s of speech, 14 s of
+        // silence, then speech.
+        expect(LiveStream::compact_pause, stream_rate * 16 / 10, "compaction: after 1.6 s of pause");
+        expect(LiveStream::pre_roll, stream_rate / 2, "compaction: the pre-roll is 500 ms");
         LiveStream ls;
         std::vector<float> audio(stream_rate * 19, 0.f);
         const auto fill = [&](size_t from, size_t to) {
@@ -566,24 +634,28 @@ int main() {
         ls.apply_words(audio.data(), stream_rate * 3, words, plan.hold_words);
         ls.apply_words(audio.data(), stream_rate * 3 + 1600, words, 2);
         expect(ls.apply_words(audio.data(), stream_rate * 3 + 3200, words, 2), "a", "compaction: agreed prefix");
-        plan = ls.plan_tick(audio.data(), stream_rate * 5, settled);
+        plan = ls.plan_tick(audio.data(), stream_rate * 4, settled);
         expect(settled, " b c", "compaction: the pause settles the tail");
-        plan = ls.plan_tick(audio.data(), stream_rate * 16, settled);
-        expect(ls.offset(), 0, "compaction: a 16 s window is kept");
-        const size_t at = stream_rate * 16 + 3200;
+        expect(ls.phase() == LiveStream::Phase::settled ? "settled" : "other", "settled", "compaction: an utterance pause");
+        plan = ls.plan_tick(audio.data(), stream_rate * 4 + stream_rate * 6 / 10, settled);
+        expect(ls.offset(), 0, "compaction: 1.5 s into the pause the utterance is still the context");
+        expect(ls.agreement().committed.size(), 3, "compaction: its words are still the anchor");
+        const size_t at = stream_rate * 4 + stream_rate * 7 / 10;
         plan = ls.plan_tick(audio.data(), at, settled);
-        expect(ls.offset(), at - LiveStream::utterance_pause, "compaction: past 16 s the window shrinks to its last 900 ms");
+        expect(ls.offset(), at - LiveStream::pre_roll, "compaction: 1.6 s into the pause the window is the pre-roll");
         expect(plan.action == LiveStream::Action::skip && settled.empty() && ls.agreement().committed.empty() &&
-                       ls.last_hypothesis().empty()
+                       ls.last_hypothesis().empty() && ls.agreement().typed && ls.phase() == LiveStream::Phase::idle
                    ? "compacted"
                    : "other",
-               "compacted", "compaction: the window starts empty and nothing is typed");
-        // Silence goes on: every tick is skipped, however little audio it adds.
+               "compacted", "compaction: the window starts empty, nothing is typed, and the session stays typed");
+        // Silence goes on: every tick is skipped, however little audio it adds, and the window slides with it.
         size_t runs = 0;
         runs += ls.plan_tick(audio.data() + ls.offset(), at + 160 - ls.offset(), settled).action != LiveStream::Action::skip;
-        for (size_t end = at + 3200; end <= stream_rate * 18; end += 3200)
+        size_t last = at + 160;
+        for (size_t end = at + 3200; end <= stream_rate * 18; last = end, end += 3200)
             runs += ls.plan_tick(audio.data() + ls.offset(), end - ls.offset(), settled).action != LiveStream::Action::skip;
         expect(runs, 0, "compaction: silence after it costs no evals");
+        expect(ls.offset(), last - LiveStream::pre_roll, "compaction: the pre-roll slides with the silence");
         expect(ls.needs_finish_asr(audio.data() + ls.offset(), stream_rate * 18 - ls.offset()) ? "yes" : "no", "no",
                "compaction: a stop in the silence needs no ASR");
         // Speech resumes at 18 s: the first tick holding 200 ms of it runs the model.
@@ -592,6 +664,7 @@ int main() {
         plan = ls.plan_tick(audio.data() + ls.offset(), resumed - ls.offset(), settled);
         expect(plan.action == LiveStream::Action::run_words && plan.hold_words == LiveStream::active_hold ? "run" : "skip",
                "run", "compaction: speech resumes on its first tick");
+        expect(ls.offset(), last - LiveStream::pre_roll, "compaction: resumed speech starts behind the pre-roll");
         expect(ls.needs_finish_asr(audio.data() + ls.offset(), resumed - ls.offset()) ? "yes" : "no", "yes",
                "compaction: a stop in resumed speech runs the final ASR");
     }
@@ -673,18 +746,28 @@ int main() {
         expect(third_tick(0.5f, 0.95f, 0.95f, 44000), "a b", "fast commit: nothing is typed past a held word");
         expect(third_tick(0.89f, 0.95f, 0.95f, 44000), "a b", "fast commit: 0.89 is not confident");
 
-        // A clause pause is not active speech: two transcripts agree, and only the last word is held.
+        // A word pause is not active speech: two transcripts agree and every word is typed, the last one without its
+        // punctuation, which follows when the pause has become an utterance pause.
         const std::vector<Word> words{{"a", 4000, 12000, 0.5f}, {"b", 12000, 20000, 0.5f}, {"c", 36000, 43000, 0.5f},
-                                      {"d", 43000, 44000, 0.5f}, {"e", 44000, 47000, 0.5f}};
+                                      {"d", 43000, 44000, 0.5f}, {"e.", 44000, 47000, 0.5f}};
         LiveStream ls;
         std::string settled;
         auto plan = ls.plan_tick(audio.data(), len, settled);
         expect(ls.apply_words(audio.data(), len, words, plan.hold_words), "", "clause: first transcript");
         const size_t clause_len = len + stream_rate * 65 / 100;
         plan = ls.plan_tick(audio.data(), clause_len, settled);
-        expect(!plan.active_speech && plan.hold_words == 1 ? "clause" : "other", "clause", "clause: 650 ms of silence");
-        expect(ls.apply_words(audio.data(), clause_len, words, plan.hold_words), "a b c d",
-               "clause: the second transcript types all but the last word");
+        expect(!plan.active_speech && plan.hold_words == 0 ? "pause" : "other", "pause", "word pause: 650 ms of silence");
+        expect(ls.apply_words(audio.data(), clause_len, words, plan.hold_words), "a b c d e",
+               "word pause: the second transcript types every word, the last without its period");
+        expect(ls.phase() == LiveStream::Phase::paused && ls.agreement().open_tail ? "open" : "other", "open",
+               "word pause: the period is held back");
+        plan = ls.plan_tick(audio.data(), clause_len + 1600, settled);
+        expect(plan.action == LiveStream::Action::skip && settled.empty() ? "skip" : "run", "skip",
+               "word pause: the pause is not transcribed again");
+        plan = ls.plan_tick(audio.data(), len + stream_rate * 9 / 10, settled);
+        expect(settled, ".", "word pause: the utterance pause types the period");
+        expect(ls.hud_snapshot().words.back().text, "e.", "word pause: the HUD shows the period on its word");
+        expect(ls.finish(), "", "word pause: nothing is left for the stop");
     }
 
     {
@@ -707,6 +790,275 @@ int main() {
         expect(ls.hud_pending(), "", "dropped tail: nothing is pending");
         expect(ls.needs_finish_asr(audio.data(), audio.size()) ? "yes" : "no", "yes",
                "dropped tail: the final pass still runs");
+    }
+
+    // The cases below run whole sessions tick by tick through step() and finish_with(), the path of the daemon and of
+    // eval-stream, against a model that hears every word lying wholly in its window.
+    for (const float noise : {0.f, 0.00316f}) {     // digital silence and -50 dBFS stationary room noise
+        for (const size_t pause_s : {size_t(3), size_t(6)}) {
+            // A short utterance (three words: too few for the timestamp trim), a pause of 3 s or 6 s, resumed speech.
+            // Every word is typed once, the last word of each utterance within 600 ms of its end and its period when
+            // the pause has become an utterance pause; the pause costs no model pass once it has settled; and speech
+            // resumes in an empty window behind the pre-roll, small enough for the 2.56 s encoder bucket.
+            const std::string name = std::string(noise > 0.f ? "fan noise" : "silence") + ", " + std::to_string(pause_s) + " s pause: ";
+            const auto what = [&](const char *text) { return name + text; };
+            const size_t sr = stream_rate, first_end = sr * 13 / 10, second = first_end + pause_s * sr;
+            const std::vector<Word> spoken{
+                {"Open", sr * 3 / 10, sr * 6 / 10, 0.95f},
+                {"the", sr * 6 / 10, sr * 8 / 10, 0.95f},
+                {"window.", sr * 8 / 10, first_end, 0.95f},
+                {"Then", second, second + sr * 3 / 10, 0.95f},
+                {"we", second + sr * 3 / 10, second + sr * 5 / 10, 0.95f},
+                {"walked.", second + sr * 5 / 10, second + sr * 11 / 10, 0.95f},
+            };
+            const size_t second_end = second + sr * 11 / 10, total = second_end + 2 * sr;
+            const auto audio = record(spoken, total, noise);
+            const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+            LiveStream ls;
+            const auto first = drive(ls, audio, 0, first_end + sr, model);
+            expect(first.typed, "Open the window.", what("the first utterance is typed").c_str());
+            const size_t word_at = typed_at(first, " window"), period_at = typed_at(first, ".");
+            expect(word_at > 0 && word_at <= first_end + sr * 6 / 10 ? "prompt" : "late", "prompt",
+                   what("the last word is typed within 600 ms of its end").c_str());
+            expect(period_at >= first_end + LiveStream::utterance_pause && period_at <= first_end + sr ? "settled" : "other",
+                   "settled", what("its period follows at the utterance pause").c_str());
+            expect(ls.phase() == LiveStream::Phase::settled ? "settled" : "other", "settled", what("the pause settles").c_str());
+            const auto rest = drive(ls, audio, first_end + sr, second, model);
+            expect(rest.typed, "", what("the pause types nothing").c_str());
+            expect(rest.evals, 0, what("a settled pause costs no model pass").c_str());
+            expect(ls.phase() == LiveStream::Phase::idle && ls.agreement().committed.empty() && ls.agreement().typed &&
+                           second - ls.offset() == LiveStream::pre_roll
+                       ? "compacted"
+                       : "other",
+                   "compacted", what("the pause is compacted to the pre-roll").c_str());
+            size_t longest = 0;
+            const auto resumed = drive(ls, audio, second, total, [&](size_t off, size_t end) {
+                longest = std::max(longest, end - off);
+                return heard(spoken, off, end);
+            });
+            expect(resumed.typed, " Then we walked.", what("resumed speech is typed once").c_str());
+            expect(longest <= sr * 232 / 100 ? "small" : "large", "small",
+                   what("resumed speech is transcribed in windows of at most 2.32 s").c_str());
+            const size_t resumed_at = typed_at(resumed, " walked");
+            expect(resumed_at > 0 && resumed_at <= second_end + sr * 6 / 10 ? "prompt" : "late", "prompt",
+                   what("the last resumed word is typed within 600 ms of its end").c_str());
+            size_t passes = 0;
+            const auto last = ls.finish_with(audio.data() + ls.offset(), total - ls.offset(),
+                                             [&](const std::vector<float> &, LiveStream::Pass) {
+                                                 ++passes;
+                                                 return std::vector<Word>();
+                                             });
+            expect(last.typed.empty() && passes == 0 ? "done" : "other", "done", what("the stop has nothing left to type").c_str());
+        }
+    }
+
+    {
+        // A noisy room before the first word: the noise opens the gate, the model finds no word in it, and after
+        // 900 ms of it the session idles on the pre-roll until speech stands out of the noise.
+        const size_t sr = stream_rate, start = 5 * sr;
+        const std::vector<Word> spoken{{"Hello", start, start + sr * 4 / 10, 0.95f}, {"there.", start + sr * 4 / 10, start + sr, 0.95f}};
+        const auto audio = record(spoken, start + 3 * sr, 0.00316f);
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+        LiveStream ls;
+        const auto noise = drive(ls, audio, 0, start, model);
+        expect(noise.typed, "", "noisy start: noise types nothing");
+        expect(noise.evals > 0 && noise.evals <= 6 ? "few" : "many", "few", "noisy start: the model hears 900 ms of the noise");
+        expect(ls.phase() == LiveStream::Phase::idle && start - ls.offset() == LiveStream::pre_roll ? "idle" : "other", "idle",
+               "noisy start: then the session idles on the pre-roll");
+        expect(drive(ls, audio, start, audio.size(), model).typed, "Hello there.", "noisy start: speech is typed");
+    }
+
+    {
+        // A pause too short to end the utterance: the last word is typed at the word pause without its period, and
+        // what the model makes of it once speech has resumed decides the punctuation.
+        const size_t sr = stream_rate, first_end = sr * 13 / 10, second = first_end + sr * 7 / 10;
+        const auto session = [&](const char *before, const char *after) {
+            // The model hears "while." as long as the audio ends in the pause, and `before` once "and" has followed.
+            const std::vector<Word> spoken{
+                {"for", sr * 3 / 10, sr * 6 / 10, 0.95f}, {"a", sr * 6 / 10, sr * 8 / 10, 0.95f},
+                {"while.", sr * 8 / 10, first_end, 0.95f}, {after, second, second + sr * 3 / 10, 0.95f},
+                {"I", second + sr * 3 / 10, second + sr * 5 / 10, 0.95f}, {"think.", second + sr * 5 / 10, second + sr, 0.95f},
+            };
+            const auto audio = record(spoken, second + 3 * sr);
+            LiveStream ls;
+            const auto d = drive(ls, audio, 0, audio.size(), [&](size_t off, size_t end) {
+                auto words = heard(spoken, off, end);
+                if (words.size() > 3)
+                    words[2].text = before;
+                return words;
+            });
+            expect(typed_at(d, " while") > 0 && typed_at(d, " while") <= first_end + sr * 6 / 10 ? "prompt" : "late", "prompt",
+                   "open tail: the word before a short pause is typed at the word pause");
+            return d.typed;
+        };
+        expect(session("while", "and"), "for a while and I think.", "open tail: a breath does not end the sentence");
+        expect(session("while,", "and"), "for a while, and I think.", "open tail: the newest punctuation is typed");
+        expect(session("while.", "And"), "for a while. And I think.", "open tail: a sentence end the model keeps is typed");
+    }
+
+    {
+        // Anchor loss. Five words are typed, two held. A transcript that has lost the typed words types nothing and
+        // changes nothing for up to two ticks; from the third on the session recovers instead of waiting for ever.
+        const size_t len = stream_rate * 3;
+        std::vector<float> audio(len + stream_rate * 2);
+        for (size_t i = 0; i < audio.size(); ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+        const std::vector<Word> good{
+            {"a", 4000, 12000, 0.9f},  {"b", 12000, 20000, 0.9f}, {"c", 20000, 28000, 0.9f}, {"d", 28000, 34000, 0.9f},
+            {"e", 34000, 38000, 0.9f}, {"f", 38000, 42000, 0.9f}, {"g", 42000, 46000, 0.9f},
+        };
+        const auto typed_five = [&](LiveStream &ls) {
+            std::string settled;
+            ls.plan_tick(audio.data(), len, settled);
+            ls.apply_words(audio.data(), len, good, 2);
+            ls.apply_words(audio.data(), len, good, 2);
+            expect(ls.apply_words(audio.data(), len, good, 2), "a b c d e", "anchor recovery: agreed prefix");
+        };
+        std::vector<Word> more = good;
+        more.push_back({"h", 46000, 50000, 0.9f});
+        more.push_back({"i", 50000, 54000, 0.9f});
+        more.push_back({"j", 54000, 58000, 0.9f});
+        {
+            // A prefix dropped for two ticks comes back: typing goes on where it was, nothing is typed twice.
+            LiveStream ls;
+            typed_five(ls);
+            const std::vector<Word> dropped(good.begin() + 5, good.end());
+            expect(ls.apply_words(audio.data(), len, dropped, 2), "", "anchor recovery: a dropped prefix types nothing");
+            expect(ls.apply_words(audio.data(), len, dropped, 2), "", "anchor recovery: nor does a second one");
+            expect(ls.hud_pending(), "f g", "anchor recovery: the held words survive two glitches");
+            expect(ls.offset(), 0, "anchor recovery: and so does the window");
+            expect(ls.apply_words(audio.data(), len + stream_rate, more, 2), " f g", "anchor recovery: the prefix is back");
+            expect(ls.finish("a b c d e f g h i j."), " h i j.", "anchor recovery: nothing was typed twice");
+        }
+        {
+            // The model has rewritten the typed words for good (and the held ones with them): after three ticks the
+            // words it now has in the typed audio stand for the typed ones, and typing goes on behind them.
+            LiveStream ls;
+            typed_five(ls);
+            std::vector<Word> rewritten = more;
+            for (size_t i = 0; i < 7; ++i)
+                rewritten[i].text = "r" + std::to_string(i);
+            const size_t end = len + stream_rate;
+            expect(ls.apply_words(audio.data(), end, rewritten, 2), "", "anchor recovery: a rewrite types nothing");
+            expect(ls.apply_words(audio.data(), end, rewritten, 2), "", "anchor recovery: nor the second time");
+            expect(ls.apply_words(audio.data(), end, rewritten, 2), "", "anchor recovery: the third one is realigned");
+            expect(ls.agreement().committed.size(), 5, "anchor recovery: five words lie in the typed audio");
+            expect(ls.agreement().committed.back(), "r4", "anchor recovery: they are the anchor now");
+            expect(ls.hud_pending(), "r5 r6 h i j", "anchor recovery: the words behind them are untyped");
+            expect(ls.offset(), 0, "anchor recovery: the window is kept");
+            ls.apply_words(audio.data(), end, rewritten, 2);
+            expect(ls.apply_words(audio.data(), end, rewritten, 2), " r5 r6 h", "anchor recovery: typing goes on");
+            expect(ls.finish("r0 r1 r2 r3 r4 r5 r6 h i j."), " i j.", "anchor recovery: no typed word is typed again");
+        }
+        {
+            // The model has dropped the typed speech for good: no word places the rest, so the window is cut behind
+            // the typed audio. What is left is typed once, and the typed words cannot come back.
+            LiveStream ls;
+            typed_five(ls);
+            const std::vector<Word> dropped(more.begin() + 5, more.end());
+            const size_t end = len + stream_rate;
+            ls.apply_words(audio.data(), end, dropped, 2);
+            ls.apply_words(audio.data(), end, dropped, 2);
+            expect(ls.apply_words(audio.data(), end, dropped, 2), "", "anchor recovery: the cut types nothing");
+            expect(ls.offset(), 38000, "anchor recovery: the window starts behind the typed audio");
+            expect(ls.agreement().committed.size() + ls.agreement().pending.size(), 0, "anchor recovery: and starts empty");
+            expect(ls.needs_finish_asr(audio.data() + ls.offset(), end - ls.offset()) ? "yes" : "no", "yes",
+                   "anchor recovery: a stop right after the cut transcribes what is left");
+            std::vector<Word> left = dropped;
+            for (auto &w : left) {
+                w.start_sample -= 38000;
+                w.end_sample -= 38000;
+            }
+            std::string typed;
+            for (int i = 0; i < 3; ++i)
+                typed += ls.apply_words(audio.data() + ls.offset(), end - ls.offset(), left, 2);
+            expect(typed, " f g h", "anchor recovery: untyped speech is typed once after the cut");
+            expect(ls.finish("f g h i j."), " i j.", "anchor recovery: the stop types the rest");
+        }
+        {
+            // A transcript without any word is no rewrite: it never counts towards a recovery.
+            LiveStream ls;
+            typed_five(ls);
+            for (int i = 0; i < 10; ++i)
+                expect(ls.apply_words(audio.data(), len, {}, 2), "", "anchor recovery: an empty transcript types nothing");
+            expect(ls.offset(), 0, "anchor recovery: empty transcripts cut nothing");
+            expect(ls.agreement().committed.size(), 5, "anchor recovery: and keep the anchor");
+            expect(ls.hud_pending(), "f g", "anchor recovery: and the held words");
+        }
+    }
+
+    {
+        // Stop right after the last word. The final pass runs on the conditioned tail (240 ms of zeros behind it); a
+        // final transcript that stops short of the held words without having heard more than the transcript that
+        // held them swallows nothing.
+        const size_t len = stream_rate * 3;
+        std::vector<float> audio(len + stream_rate / 2);
+        for (size_t i = 0; i < audio.size(); ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+        const std::vector<Word> good{
+            {"a", 4000, 12000, 0.9f},  {"b", 12000, 20000, 0.9f}, {"c", 20000, 28000, 0.9f}, {"d", 28000, 34000, 0.9f},
+            {"e", 34000, 38000, 0.9f}, {"f", 38000, 42000, 0.9f}, {"g.", 42000, 46000, 0.9f},
+        };
+        // What the stop types when `tail_len` samples are recorded and the final pass returns the first `n` words
+        // of `final_words`.
+        const auto stop = [&](size_t tail_len, std::vector<Word> final_words, size_t n) {
+            LiveStream ls;
+            std::string settled;
+            ls.plan_tick(audio.data(), len, settled);
+            ls.apply_words(audio.data(), len, good, 2);
+            ls.apply_words(audio.data(), len, good, 2);
+            expect(ls.apply_words(audio.data(), len, good, 2), "a b c d e", "stop: agreed prefix");
+            final_words.resize(n);
+            size_t passes = 0;
+            const auto last = ls.finish_with(audio.data(), tail_len, [&](const std::vector<float> &samples, LiveStream::Pass pass) {
+                ++passes;
+                expect(pass == LiveStream::Pass::finish ? "finish" : "other", "finish", "stop: the pass is the final one");
+                expect(samples.size(), tail_len + stream_rate * 240 / 1000, "stop: the final pass gets the landing pad");
+                expect(samples.back() == 0.f && std::fabs(samples[tail_len - 1]) < 1e-4f &&
+                               samples[tail_len / 2] == audio[tail_len / 2]
+                           ? "faded"
+                           : "raw",
+                       "faded", "stop: the final pass gets the tail faded out");
+                return final_words;
+            });
+            expect(passes, 1, "stop: held words get a final pass");
+            expect(last.action == LiveStream::Action::run_words ? "ran" : "skipped", "ran", "stop: the step tells so");
+            expect(ls.hud_pending(), "", "stop: nothing stays pending");
+            return last.typed;
+        };
+        expect(stop(len, good, 7), " f g.", "stop: a final transcript with the held words types them");
+        expect(stop(len, good, 6), " f g.", "stop: a final transcript without the last word does not swallow it");
+        expect(stop(len, good, 5), " f g.", "stop: nor does one that ends with the typed words");
+        expect(stop(len, good, 0), " f g.", "stop: nor an empty one");
+        expect(stop(len + 1600, good, 6), " f g.", "stop: 100 ms more audio is no new speech");
+        std::vector<Word> revised = good;
+        revised[5].text = "eff";
+        expect(stop(len, revised, 6), " eff", "stop: a final transcript that replaces a held word is a revision");
+        revised[6].text = "gee";
+        expect(stop(len, revised, 7), " eff gee", "stop: and so is one of the same length");
+        expect(stop(len + stream_rate / 2, good, 6), " f", "stop: a final transcript that heard 500 ms more is believed");
+        std::vector<Word> longer = good;
+        longer.push_back({"h", 46000, 50000, 0.9f});
+        expect(stop(len + stream_rate / 2, longer, 8), " f g. h", "stop: new speech is typed");
+    }
+
+    {
+        // Stop in a word pause: the last word is typed already, the stop types its period without a model pass.
+        const size_t sr = stream_rate;
+        const std::vector<Word> spoken{{"Hello", sr * 3 / 10, sr * 7 / 10, 0.95f}, {"world.", sr * 7 / 10, sr * 12 / 10, 0.95f}};
+        const auto audio = record(spoken, 3 * sr);
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+        LiveStream ls;
+        const size_t stop_at = sr * 12 / 10 + sr * 6 / 10;
+        expect(drive(ls, audio, 0, stop_at, model).typed, "Hello world", "stop in a word pause: the word is typed");
+        expect(ls.phase() == LiveStream::Phase::paused ? "paused" : "other", "paused", "stop in a word pause: paused");
+        size_t passes = 0;
+        const auto last = ls.finish_with(audio.data(), stop_at, [&](const std::vector<float> &, LiveStream::Pass) {
+            ++passes;
+            return std::vector<Word>();
+        });
+        expect(last.typed, ".", "stop in a word pause: the stop types the period");
+        expect(passes, 0, "stop in a word pause: without a model pass");
     }
 
     if (failures)

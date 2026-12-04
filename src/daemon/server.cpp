@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -39,7 +40,8 @@ using ipc::system_error;
 using ipc::write_all;
 
 constexpr int signals[] = {SIGINT, SIGTERM};
-constexpr auto live_tick = std::chrono::milliseconds(LiveStream::live_tick_ms), audio_stall = std::chrono::milliseconds(3000);
+constexpr size_t tick_samples = sample_rate * LiveStream::live_tick_ms / 1000;
+constexpr auto audio_stall = std::chrono::milliseconds(3000);
 static_assert(stream_rate == sample_rate && window_limit < max_piece_samples);
 
 // Splits "WORD rest" at the first space.
@@ -69,19 +71,41 @@ struct Engine {
     std::mutex mutex; // guards all of the above and `owner`
     Owner owner = Owner::none;
 
+    void log_pass(const char *source, size_t samples, Clock::time_point start) const {
+        const auto &timing = transcriber.timing();
+        std::fprintf(stderr, "ane-dictate: %s %.2f s in %zu chunk(s): %.1f ms (frontend %.1f, %s %.1f, decoder %.1f)\n",
+                     source, double(samples) / sample_rate, timing.chunks, ms_since(start), timing.frontend_ms,
+                     transcriber.encoder_device(), timing.encoder_ms, timing.decoder_ms);
+    }
+
     std::string transcribe(const std::vector<float> &samples, Language lang, const char *source) {
         const auto t = Clock::now();
         auto text = transcriber(samples, lang);
-        const auto &timing = transcriber.timing();
-        std::fprintf(stderr, "ane-dictate: %s %.2f s in %zu chunk(s): %.1f ms (frontend %.1f, %s %.1f, decoder %.1f)\n",
-                     source, double(samples.size()) / sample_rate, timing.chunks, ms_since(t), timing.frontend_ms,
-                     transcriber.encoder_device(), timing.encoder_ms, timing.decoder_ms);
+        log_pass(source, samples.size(), t);
         return text;
+    }
+
+    // One model pass of live dictation; a tick, one of ten a second, is not logged.
+    std::vector<Word> live_words(const std::vector<float> &samples, LiveStream::Pass pass) {
+        const auto t = Clock::now();
+        auto words = transcriber.words(samples, language);
+        switch (pass) {
+        case LiveStream::Pass::tick:
+            break;
+        case LiveStream::Pass::long_cut:
+            log_pass("live window", samples.size(), t);
+            break;
+        case LiveStream::Pass::finish:
+            log_pass("live dictation", samples.size(), t);
+            break;
+        }
+        return words;
     }
 };
 
-// Live dictation on its own thread: a toggle starts recording, every tick types the words two consecutive transcripts
-// of the window agree on, the next toggle types the rest; cancel discards the rest.
+// Live dictation on its own thread: a toggle starts recording, every tick types the words consecutive transcripts of
+// the window agree on, the next toggle types the rest; cancel discards the rest. The thread sleeps in the recorder
+// until the microphone has delivered the next tick of audio or a hotkey posts a request: nothing polls.
 class Live {
     enum class Request : uint8_t { none, toggle, cancel, quit }; // by priority
 
@@ -101,17 +125,25 @@ class Live {
             request_ = std::max(request_, request);
         }
         wake_.notify_one();
+        engine_.recorder.interrupt(); // a session sleeps in the recorder, not on wake_
     }
 
-    // The pending request, waiting for one until `deadline` or, without one, indefinitely; quit stays pending.
-    Request take(std::optional<Clock::time_point> deadline) {
+    // The pending request, waiting for one; quit stays pending.
+    Request take() {
         std::unique_lock lock(mutex_);
-        const auto pending = [this] { return request_ != Request::none; };
-        if (deadline)
-            wake_.wait_until(lock, *deadline, pending);
-        else
-            wake_.wait(lock, pending);
+        wake_.wait(lock, [this] { return request_ != Request::none; });
         return request_ == Request::quit ? request_ : std::exchange(request_, Request::none);
+    }
+
+    // The pending request, without waiting; quit stays pending.
+    Request take_pending() {
+        const std::lock_guard lock(mutex_);
+        return request_ == Request::quit ? request_ : std::exchange(request_, Request::none);
+    }
+
+    bool requested() {
+        const std::lock_guard lock(mutex_);
+        return request_ != Request::none;
     }
 
     bool cancelled() {
@@ -140,9 +172,15 @@ class Live {
         return false;
     }
 
+    // The words in `text`; text that does not start with a space only completes the word typed before it.
+    static size_t count_words(const std::string &text) {
+        const size_t words = split_words(text).size();
+        return words - (words > 0 && text.front() != ' ' && !std::isalnum(static_cast<unsigned char>(text.front())) ? 1 : 0);
+    }
+
     void run() {
         for (;;) {
-            switch (take(std::nullopt)) {
+            switch (take()) {
             case Request::quit:
                 return;
             case Request::toggle:
@@ -186,13 +224,20 @@ class Live {
         }
         std::fputs("ane-dictate: live dictation started\n", stderr);
         LiveStream stream;
-        size_t recorded = 0, typed_words = 0;
+        size_t typed_words = 0;
         untrusted_logged_ = false;
         bool zero_mic_logged = false;
         std::optional<HudSnapshot> shown;
-        auto last_audio = Clock::now();
-        for (auto next = Clock::now() + live_tick;; next = std::max(next + live_tick, Clock::now())) {
-            switch (take(next)) {
+        const LiveStream::Transcribe transcribe = [this](const std::vector<float> &samples, LiveStream::Pass pass) {
+            return engine_.live_words(samples, pass);
+        };
+        // The sample count the next tick waits for: one tick past the last, so ticks come live_tick_ms apart on
+        // average whatever the size of the bursts the device delivers in, and half a tick past the audio already
+        // transcribed when the model fell behind.
+        for (size_t wake_at = tick_samples;;) {
+            // The timeout is the watchdog of a microphone that stopped delivering, nothing else.
+            const auto wake = engine_.recorder.wait_for(wake_at, Clock::now() + audio_stall, [this] { return requested(); });
+            switch (take_pending()) {
             case Request::quit:
             case Request::cancel:
                 return cancel();
@@ -223,31 +268,14 @@ class Live {
                     post(Request::toggle);
                     continue;
                 }
-                if (total_samples == recorded) {
-                    stalled = Clock::now() - last_audio >= audio_stall;
-                } else {
-                    recorded = total_samples;
-                    last_audio = Clock::now();
-                }
+                wake_at = std::max(wake_at + tick_samples, total_samples + tick_samples / 2);
+                // Stopped while this session owns the recorder cannot happen; it must not spin if it does.
+                stalled = wake == Recorder::Wake::timeout || wake == Recorder::Wake::stopped;
                 zero_mic = !stalled && total_samples >= sample_rate * 3 / 2 && engine_.recorder.peak() == 0.f;
                 if (stalled) {
                     std::fputs("ane-dictate: live dictation cancelled: microphone stopped producing audio\n", stderr);
                 } else if (!zero_mic) {
-                    std::string settled;
-                    const auto plan = stream.plan_tick(window.data(), window.size(), settled);
-                    text = std::move(settled);
-                    if (plan.action == LiveStream::Action::run_words) {
-                        const auto cond = stream.conditioned_window(window.data(), window.size());
-                        auto timed = engine_.transcriber.words(cond, engine_.language);
-                        text += stream.apply_words(window.data(), window.size(), std::move(timed), plan.hold_words);
-                    } else if (plan.action == LiveStream::Action::run_long_cut) {
-                        const std::vector<float> first(window.begin(), window.begin() + std::ptrdiff_t(plan.cut_at));
-                        // The model turns a silent head into a hallucinated phrase.
-                        const std::string head_text =
-                            is_silent(first) ? std::string()
-                                             : engine_.transcribe(first, engine_.language, "live window");
-                        text += stream.apply_long_cut(head_text, plan.cut_at);
-                    }
+                    text = stream.step(window.data(), window.size(), transcribe).text();
                     // Everything before the window is transcribed and typed; this is what keeps an unlimited
                     // session's memory at the size of its window.
                     engine_.recorder.discard_before(stream.offset());
@@ -273,7 +301,7 @@ class Live {
                 shown.reset(); // the error is on show; draw the words again once there is something new
                 continue;
             }
-            typed_words += split_words(text).size();
+            typed_words += count_words(text);
             if (hud_ && !cancelled()) {
                 auto snapshot = stream.hud_snapshot();
                 if (!shown || !(*shown == snapshot)) {
@@ -326,23 +354,16 @@ class Live {
             peak = engine_.recorder.peak();
             engine_.owner = Owner::none;
         }
-        const bool need_asr = stream.needs_finish_asr(tail.data(), tail.size());
-        if (hud_ && need_asr)
-            hud_->set(HudState::finalizing);
-        std::string emitted;
-        if (need_asr) {
-            std::string rest;
-            {
-                const std::lock_guard lock(engine_.mutex);
-                rest = engine_.transcribe(tail, engine_.language, "live dictation");
-            }
-            emitted = stream.finish(rest);
-        } else {
-            emitted = stream.finish();
-        }
+        const std::string emitted =
+            stream.finish_with(tail.data(), tail.size(), [this](const std::vector<float> &samples, LiveStream::Pass pass) {
+                      if (hud_)
+                          hud_->set(HudState::finalizing);
+                      const std::lock_guard lock(engine_.mutex);
+                      return engine_.live_words(samples, pass);
+                  }).typed;
         const bool typed = type(emitted);
         if (typed)
-            typed_words += split_words(emitted).size();
+            typed_words += count_words(emitted);
         if (hud_) {
             if (typed) // otherwise the Accessibility error stays on show
                 hud_->set(HudState::committing);

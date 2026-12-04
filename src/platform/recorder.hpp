@@ -4,6 +4,8 @@
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -14,6 +16,7 @@ namespace dictate {
 // Records the default input device as 16 kHz mono PCM16 into float samples in [-1, 1), addressed by their absolute
 // index since start(). A bounded recording drops audio beyond max_record_samples; an unlimited one drops none and
 // relies on discard_before() to stay small (see SampleWindow). Not movable: the AudioQueue callback holds `this`.
+// A reader sleeps in wait_for() until the callback has delivered the sample it asks for: no polling, no extra thread.
 class Recorder {
     struct Close {
         void operator()(AudioQueueRef queue) const;
@@ -23,10 +26,10 @@ class Recorder {
     mutable std::mutex mutex_;
     SampleWindow samples_; // guarded by mutex_
     std::function<void(float)> on_level_;
-    // 2nd-order 80 Hz Butterworth high-pass state + fade-in sample counter (AudioQueue callback thread only).
-    double hpf_z1_ = 0.0;
-    double hpf_z2_ = 0.0;
-    size_t captured_ = 0;
+    HighPassFilter filter_; // AudioQueue callback thread only
+    static constexpr size_t no_waiter = ~size_t(0);
+    size_t wake_at_ = no_waiter; // guarded by mutex_: the sample count the waiter in wait_for() sleeps for
+    std::condition_variable audio_;
     std::atomic<float> peak_{0.f};
 
     static void on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,
@@ -56,5 +59,15 @@ class Recorder {
     void discard_before(size_t abs_sample);
     // Stops and discards the recording.
     void abort();
+
+    enum class Wake : uint8_t { audio, interrupted, stopped, timeout };
+    // Sleeps until `until_sample` samples have been recorded since start() (audio), `interrupted` returns true
+    // (checked first, on entry and after every interrupt()), the recording is stopped or aborted (stopped; also when
+    // it never started), or `deadline` passes (timeout). `interrupted` runs with the recorder's lock held and must
+    // not call back into the recorder. One waiter at a time.
+    Wake wait_for(size_t until_sample, std::chrono::steady_clock::time_point deadline,
+                  const std::function<bool()> &interrupted);
+    // Makes a wait_for() in progress check `interrupted` again. Call it after changing what `interrupted` reads.
+    void interrupt();
 };
 } // namespace dictate
