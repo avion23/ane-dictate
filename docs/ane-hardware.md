@@ -118,6 +118,7 @@ While Bryngelson (2026) documents M1 (`H13`) RTL behavior with a narrow floating
 | **Catastrophic Cancellation Probe** | `[B, -B, 1] * 16 = 4.0` for $B \ge 4096$ (`4096` shifts `1.0` beyond 12-bit alignment in lanes); `4096 + 1024 * 1 = 5116` | `[B, -B, 1] * 16 = 16.0` at $B = 4096$ (exact fixed-point representation at $2^{-16}$ LSB); `4096 + 1024 * 1 = 5120` |
 | **Sticky Running Overflow** | FP16 saturation / standard float range | **Sticky latch at $\lvert\text{acc}\rvert \ge 2^{31}\text{ ticks} = 32{,}768.0$** ($2^{15}$), **half of FP16 max `65,504`** |
 | **Output FP16 Rounding** | IEEE round-half-to-even | **Round-half-away-from-zero** (`2048 + 1 -> 2050`, `2052 + 1 -> 2054`) |
+| **`NaN` & `Inf` Propagation** | Any `NaN` -> `+Inf` | `NaN` preserves its own sign (`+NaN -> +Inf`, `-NaN -> -Inf`); **`-NaN + Inf -> +0`** |
 
 ### 2.3 Cross-Generation Hardware Replay: Apple M4 Max (`h16g`) vs. M2 (`h14g`)
 
@@ -137,9 +138,8 @@ Replaying every stored input vector from [`123-code/Apple-Neural-Engine`](https:
 
 * **What stayed identical (`h14g` == `h16g`):** All `230,779` MAC/bias/scale outputs—including `K=16384` random matmuls, denormal exponent `-14` retention, `Ea + Eb < -16` product drops, ties-away-from-zero rounding, signed `±NaN -> ±Inf`, and sticky `±32,768` overflow—plus **all `917,504` outputs** of `relu`, `sigmoid`, `tanh`, `exp`, `gelu`, `silu`, and `erf` match bit-for-bit (`0` mismatches, `100%` deterministic across repeats).
 * **The one `h16g` difference (`softplus`):** Across the contiguous positive range **`0x4900` (`10.0`) through `0x4FFF` (`31.984375`)** inclusive (`1,792` inputs standalone + `1,792` fused = `3,584` outputs), M2 (`h14g`) returns the exact identity `x_bits`, whereas M4 Max (`h16g`) returns **`x_bits + 1` (`+1 ULP`)**, snapping back to `x` at `0x5000` (`32.0`). Fused `softplus` still matches standalone `softplus[mac]` on **65,536 / 65,536** inputs on M4 Max.
-| **`NaN` & `Inf` Propagation** | Any `NaN` -> `+Inf` | `NaN` preserves its own sign (`+NaN -> +Inf`, `-NaN -> -Inf`); **`-NaN + Inf -> +0`** |
 
-### 2.3 Exact Mathematical Specification of M2+ MAC Accumulation
+### 2.4 Exact Mathematical Specification of M2+ MAC Accumulation
 
 Implemented verbatim in [`round_f64_to_f16_ties_away`](../python/ane_weights/ane_oracle.py) and [`m2_ane_dot_exact`](../python/ane_weights/ane_oracle.py) (`ANE_M2_TICK_SCALE = 65536.0`, `ANE_M2_LIMIT_TICKS = 1 << 31`, `ANE_M2_ACC_LIMIT = 32768.0` in [`types.py`](../python/ane_weights/types.py)):
 
@@ -307,7 +307,7 @@ Live `_ANECompiler` probes on M4 Max established exact accept/reject boundaries 
 
 ### 4.3 Graph Layout & Planner Legalization Rules
 
-To achieve **100% ANE placement** (`2,093 / 2,093` ops on ANE for `q8` and `q4`, `1,969 / 1,969` for `fp16` in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
+To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0–5 `--fast-ane` `ln_guard=all`, `2,093 / 2,093` standard `tanh` ops for `q8`/`q4`, and `1,969 / 1,969` for `fp16` in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
 
 * **Channel-major 4D `[1, C, 1, T]` layout:** Express linear projections as `1×1` `conv` over `[1, C, 1, T]` rather than trailing-axis `linear` / `matmul` operations, keeping the `C` axis aligned with the ANE compute core channel dimension and eliminating inter-layer transposes.
 * **Zero-transpose `[1, H, D, T]` RelPos MHA:** Both query/key/value projections (`[1, 8, 128, T]`) and constant-folded relative-position projections (`linear_pos` pre-folded into `[1, 8, 128, 2T-1]`) operate in `[1, H, D, T]` layout so multi-head attention runs end-to-end without shape permutations around every `matmul`.
@@ -325,16 +325,24 @@ To achieve **100% ANE placement** (`2,093 / 2,093` ops on ANE for `q8` and `q4`,
 | Metric / Property | `parakeet-coreml` (`q8` / `q4` / `fp16`) | `parakeet-ane` (`_ANEClient` / `_ANEInMemoryModel`) |
 | :--- | :--- | :--- |
 | **Framework & API** | Public `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`) | Private `AppleNeuralEngine.framework` (`_ANEClient`) |
-| **`MLComputePlan` ANE Placement** | **`2,093 / 2,093` (`100%` ANE)** (`q8`, `q4`); **`1,969 / 1,969` (`100%` ANE)** (`fp16`) | Native MIL compiled directly to ANE |
+| **`MLComputePlan` ANE Placement** | **`1,729 / 1,729`** (`--fast-ane` `ln_guard=all`) / **`2,093 / 2,093`** (`q8`, `q4`); **`1,969 / 1,969`** (`fp16`) | Native MIL compiled directly to ANE |
 | **Warm Load Latency** | **`166–177 ms`** typical (`152–299 ms` across runs; first-ever CoreML compile `14.5–31.7 s` cached on disk) | **`~10.5–21.8 s`** per process start (`11.95–21.13 s` / `14.98–16.71 s`; no persistent cross-process cache for in-memory MIL) |
 | **Encoder Forward (`q8`, M4 Max)** | **`20.90 ms`** (`5.6 s` clip), **`64.10 ms`** (`17.9 s` clip) | Comparable silicon execution once compiled |
 | **Host Process RSS** | **`131–188 MB`** (`q8`: `131–178 MB` peak / `188 MB` RSS; `q4`: `132–177 MB` peak / `187 MB` RSS; weights reside in `aned`) | **`1.42–2.38 GB`** (in-memory MIL + weight staging in caller address space) |
 | **Concurrency / Multi-Process Lock** | Managed transparently by `aned` | `.ane-native.lock` (`O_EXLOCK \| O_NONBLOCK`) per program hash under `_CS_DARWIN_USER_TEMP_DIR` |
 | **App Store & iOS Status** | **App-Store-legal**; works on macOS and iOS host apps | **Blocked** by App Store Guideline 2.5.1 (private APIs) & missing iOS `aned` sandbox entitlements |
 
-### 5.2 iOS / iPadOS Memory Limits & Extension Architecture
+### 5.2 iOS / iPadOS Memory Limits, Extension Architecture & Physical A16 Telemetry
 
-Although CoreML `q4`/`q8` keeps host-app RSS around `131–188 MB` via `aned` weight sharing, iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process. The proprietary App Store host app lives in the separate private companion repository `ane-dictate-ios`, which consumes this repository as a git submodule.
+Although CoreML `q4`/`q8` keeps host-app RSS around `131–188 MB` via `aned` weight sharing (`141–151 MB` measured peak on iPhone 14 Pro Max), iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process. The proprietary App Store host app lives in `ane-dictate-ios`, which consumes this repository as a git submodule.
+
+Measured on **iPhone 14 Pro Max (`A16 ANE`, `16` cores, `Q8` `1,729`-op Stage 0–5 bundle):**
+
+| Benchmark Mode | Workload | Latency / Throughput | ANE Plan / Memory / Thermal |
+| :--- | :--- | :--- | :--- |
+| **Streaming E2E** (`--mode stream`) | `clean_sample_en` (`5.855 s`, `100 ms` ticks) | Enc `p50 16.8 ms` / `p95 17.6 ms`, `stop_ms / last_word_lag_ms 30.5 ms`, `RTFx 4.21` | `1,729/1,729` (`100%` ANE), `151 MB` peak RSS, `nominal -> nominal` |
+| **Streaming Pause-Resume** (`--mode stream`) | `pause_resume_en` (`14.21 s`, `+2.5 s` silence) | Enc `p50 17.0 ms` / `p95 17.7 ms`, `32.0 ms` stop lag, `112/143` active ticks, `RTFx 4.91` | Clean pause-resume recovery (`0` silence wakes) |
+| **Thermal Endurance** (`--mode endurance`, `30 s`) | `896` measured runs on `5.855 s` clip (`0` failures) | Wall `p50 33.8 ms` / `p95 35.7 ms` / `max 38.7 ms`, **`RTFx 174.83×`**, drift `1.053` | Warm reload `124.3 ms`, `141 MB` peak RSS, `nominal -> fair`, `WER 0.0%` |
 
 ### 5.3 ANE Sharing Etiquette & QoS Scheduling
 

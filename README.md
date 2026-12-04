@@ -82,13 +82,24 @@ After every `brew upgrade ane-dictate`, re-run the script without `--init` and r
 </picture>
 </div>
 
-**Apple M4 Max — Post-edit ANE backends** ([`bench/latency.py`](bench/latency.py) median of warm runs on `short_en` `5.6 s` / `long_en` `17.9 s`, and [`ane-weights eval quality`](python/ane_weights/eval/quality.py) disturbed speech WER; `parakeet-coreml` schedules `2093/2093` ops on ANE via `MLComputePlan`):
+**Apple M4 Max — Post-edit ANE backends** ([`bench/latency.py`](bench/latency.py) median of warm runs on `short_en` `5.6 s` / `long_en` `17.9 s`, and [`ane-weights eval quality`](python/ane_weights/eval/quality.py) live/batch disturbed speech WER; `parakeet-coreml` schedules `1,729/1,729` ANE ops with Stage 0–5 `--fast-ane` `ln_guard=all`, or `2,093/2,093` standard `tanh` ops via `MLComputePlan`):
 
-| Backend | `short_en` (5.6 s) | `long_en` (17.9 s) | Boot | RSS | Disturbed WER (`eval quality`) | GPU |
-|---|---:|---:|---:|---:|---:|---|
-| **`parakeet-coreml` `q8`** | 🟢 **20.9 ms** | 🟢 **64.1 ms** | 🟢 **170–177 ms** *(warm)* | 🟢 **188 MB** | 🟢 **1.86%** batch / **2.17%** live | 🟢 **0%** |
-| `parakeet-coreml` `q4` *(4-bit LUT)* | 🟢 22.0 ms | 65.0 ms | 🟢 **166–169 ms** *(warm)* | 🟢 **187 MB** | 2.94% | 🟢 **0%** |
-| **`parakeet-ane` `q8`** *(default)* | 🟢 **21.4 ms** | **64.2 ms** | 🟡 12.0 s | 1.43 GB | 2.01% batch / 2.32% live | 🟢 **0%** |
+| Backend | `short_en` (5.6 s) | `long_en` (17.9 s) | Boot | RSS | Live WER (Overall / Norm) | Live Lag (mean / p90) | NonSpeech | GPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`parakeet-coreml` `q8`** | 🟢 **20.9 ms** | 🟢 **64.1 ms** | 🟢 **170–177 ms** *(warm)* | 🟢 **188 MB** | 🟢 **1.86% / 1.24%** | **457 / 700 ms** | `0` | 🟢 **0%** |
+| `parakeet-coreml` `q4` *(4-bit LUT)* | 🟢 22.0 ms | 65.0 ms | 🟢 **166–169 ms** *(warm)* | 🟢 **187 MB** | 2.94% *(batch)* | — | — | 🟢 **0%** |
+| **`parakeet-ane` `q8`** *(default)* | 🟢 **21.4 ms** | **64.2 ms** | 🟡 12.0 s | 1.43 GB | 🟢 **2.01% / 1.39%** | **467 / 700 ms** | `0` | 🟢 **0%** |
+
+*(Both `parakeet-coreml:q8:live` and `parakeet-ane:q8:live` score `100.00%` technical-term recall (`TechRec`) and `61.3` / `60.5` `PunctF1` across disturbed speech.)*
+
+**Physical iPhone & Multilingual / Custom-Vocab Benchmarks** ([`iphone_bench_rpc.py`](https://github.com/avion23/ane-dictate-ios/blob/main/scripts/iphone_bench_rpc.py), [`ane-weights eval multilingual`](python/ane_weights/eval/multilingual.py)):
+
+- **iPhone 14 Pro Max (`A16 ANE`, Q8 CoreML `1,729 / 1,729` `100%` ANE on 16 cores):**
+  - **Self-test (`sample_en.wav`, `5.855 s`):** `757.1 ms` total (`724.4 ms` encoder, `15.1 ms` decoder, `17.6 ms` frontend, `RTF 0.129`), `matches_reference = true`.
+  - **Streaming E2E (`100 ms` ticks):** `clean_sample_en` encoder `p50 16.8 ms` / `p95 17.6 ms`, `stop_ms / last_word_lag_ms 30.5 ms`, `151 MB` peak RSS, `RTFx 4.21`; `pause_resume_en` (`+2.5 s` silence + repeat) encoder `p50 17.0 ms` / `p95 17.7 ms`, `32.0 ms` stop lag, `RTFx 4.91` (`112` active of `143` ticks), clean pause-resume recovery.
+  - **Sustained Thermal Endurance (`30 s` loop):** **`896` consecutive runs**, **`0` failures**, **`174.83× RTFx`**, wall `p50 33.8 ms` / `p95 35.7 ms` / `max 38.7 ms` (`encoder p50 17.7 ms` / `p95 18.8 ms`), `1.053` latency drift (`last5 / first5`), warm reload `124.3 ms`, `141 MB` peak footprint, thermal `nominal (440) -> fair (456)`.
+- **Multilingual `eval multilingual` live WER% (`parakeet-ane:q8`):** `en` **`0.0%`**, `fr` **`5.26%`**, `es` **`5.26%`**, `nl` **`6.25%`**, `it` **`11.76%`**, `de` **`31.03%`**, `de_en_codeswitch` **`38.89%`**.
+- **Domain jargon shallow fusion (`--vocab`):** raises domain jargon recall from `25.0%` (`4/16`) → **`62.5%` (`10/16`) batch** (`norm_wer 52.38% -> 26.19%`) and `25.0%` → **`56.25%` (`9/16`) live** (`norm_wer 59.52% -> 42.86%`), with `0.0%` clean WER regression and `0` false jargon/silence insertions.
 
 **Cross-backend `bench/latency.py` baseline** (median of 10 warm runs on `1.3 s` / `7.4 s` / `20.9 s` clips, **100% token parity** with `parakeet-mlx`; Python `parakeet-mlx` takes 🔴 `99.1 ms` on `7.4 s`; `eval quality` WER not measured on these baseline rows):
 
@@ -167,14 +178,16 @@ Each row is one CMake static library and may include only the rows below it (`an
 
 `python/ane_weights/` (weight analysis, corpora and evaluation suites, installed as `ane-weights`), `export/` (self-contained `uv run --script` exporters: `export/whistle/` and `export/parakeet_coreml.py`), `bench/latency.py` (standard-library daemon benchmark, also `ane-weights bench`), `tools/eval_stream.cpp` (the `eval-stream` binary the evaluation suites score) and `scripts/` (`keymap.py`, `sign_local.sh`) are offline tooling and never run inside the daemon. `tests/unit/*.cpp` each link only the library under test (CTest label `unit`); `tests/integration/` drives the built binaries (`integration`, plus `model` where a downloaded model is needed); `tests/python/` covers the tooling (`python`), with real-audio cases reading `tests/fixtures/sample_en.wav`.
 
-`ane-dictate-ios` compiles `src/core/{audio_io,stream}.cpp`, `src/asr/int8_gemv.cpp`, `src/asr/transcriber.cpp` and the `parakeet/{safetensors,frontend,tdt_decoder,common,parakeet_coreml}` sources with `ANE_DICTATE_COREML_ONLY=1`, which compiles the private-ANE, MLX and Whistle backends out of `transcriber.cpp`. Those files must stay free of macOS-only APIs.
+`ane-dictate-ios` compiles `src/core/{audio_io,stream}.cpp`, `src/asr/int8_gemv.cpp`, `src/asr/transcriber.cpp` and the `parakeet/{safetensors,frontend,tdt_decoder,hotwords,common,parakeet_coreml}` sources with `ANE_DICTATE_COREML_ONLY=1`, which compiles the private-ANE, MLX and Whistle backends out of `transcriber.cpp`. Those files must stay free of macOS-only APIs.
 
 ## Design & Trade-offs
 
 - **Raw MIL ANE default (`parakeet-ane`) vs MLX GPU (`parakeet-mlx`):** Compiles all 24 FastConformer layers + `joint.enc` directly from `model.safetensors` (`pread`, zero 2.5 GB mmap RSS) into one MILBlob v2 W8A16/FP16 (`constexpr_blockwise_shift_scale` with outlier FP16 promotion) session with pre-folded `linear_pos`, folded BatchNorm/Macaron scales, and transpose-free `[1, H, D, T]` attention. Pays `~9–12 s` once at daemon boot so inference runs at **0% GPU**; pass `--backend parakeet-mlx` for `0.3 s` cold one-shot CLI runs.
-- **`parakeet-coreml` (`CoreML.framework`):** Compiles the same 24-layer FastConformer + `joint.enc` graph (`100%` ANE ops, `2093/2093` via `MLComputePlan`) with App-Store-safe public APIs (`MLComputeUnitsCPUAndNeuralEngine`), cutting memory footprint to `~188 MB` RSS (`170–177 ms` warm boot for `q8`, `187 MB` / `166–169 ms` with `q4` 4-bit palettized weights) and sharing the C++ frontend, NEON INT8 TDT decoder, and streaming core with the `parakeet-ane` backend and with the private `ane-dictate-ios` host app.
+- **`parakeet-coreml` (`CoreML.framework`):** Compiles the same 24-layer FastConformer + `joint.enc` graph (`100%` ANE ops: `1,729/1,729` with Stage 0–5 `--fast-ane` `ln_guard=all`, or `2,093/2,093` standard `tanh` via `MLComputePlan`) with App-Store-safe public APIs (`MLComputeUnitsCPUAndNeuralEngine`), cutting memory footprint to `~188 MB` RSS (`170–177 ms` warm boot for `q8`, `187 MB` / `166–169 ms` with `q4` 4-bit palettized weights) and sharing the C++ frontend, NEON INT8 TDT decoder, custom vocabulary engine, and streaming core with `parakeet-ane` and `ane-dictate-ios`.
 - **Two ANE buckets (`T=32`, `T=112`) + `8.8 s` chunking:** Shares one weight blob (`6.5 ms` / `12.8 ms`), covers the bounded `7.0 s` live window in one pass, and avoids the `T=264` ANE throughput cliff.
 - **M2/M4 ANE Hardware Numerics Hardening ([`docs/ane-hardware.md`](docs/ane-hardware.md)):** Protects both `parakeet-ane` and `parakeet-coreml` from the ANE `±32,768` fixed-point accumulator & Q8 pre-scale sticky-`Inf` cliff via peak-guarded `layer_norm`, FP16 promotion of `L0.att_out`, `L0..L2.pw2`, and `>4%` outlier matrices, algebraic `1/8` `dw_conv` scaling (`×8` post-conv on `L1 > 128` BatchNorm-folded channels), and `0.5·tanh(0.5·x)+0.5` (replacing native MIL SiLU/sigmoid whose `~0.015` error amplifies `~200×` through BatchNorm-folded depthwise convs).
+- **Custom Vocabulary Shallow Fusion & Offline Learner ([`src/asr/parakeet/hotwords.hpp`](src/asr/parakeet/hotwords.hpp), [`vocab_learn.py`](python/ane_weights/vocab_learn.py)):** Compiles user `vocab.{json,txt}` hotwords into a zero-allocation flat Aho-Corasick BPE trie in C++ (`-6.0` / `-8.0` logit blank acoustic-plausibility gates so non-speech/clean audio never hallucinates forced jargon) plus canonical `spoken -> replacement` post-normalization (`RELOAD_VOCAB` / `ane-dictate reload-vocab` for live reload without restarting the daemon). `ane-weights vocab learn` mines candidate hotwords and corrections offline from transcripts (`heuristic` / `claude` / `ollama` / `auto`).
+- **Unified Audio Constants ([`src/core/audio_constants.hpp`](src/core/audio_constants.hpp)) & Event-Driven Runtime:** Single source of truth for `16 kHz`, `100 ms` tick (`LiveStream::next_tick_sample`), `-60 dBFS` `speech_gate_rms`, and `60 s` `window_cap_samples` shared by macOS and iOS; event-driven `CFRunLoopRun()` + distributed AX notifications for hotkeys (no 250 ms polling).
 - **CPU P-core L2 INT8 decoders ([`src/asr/int8_gemv.cpp`](src/asr/int8_gemv.cpp)):** Autoregressive decoding is tiny GEMVs where GPU sync dominates; per-row symmetric INT8 (`12–18 MB` in P-core L2) via NEON SDOT (`vdotq_s32`) + GCD cuts decode **3.6×** (Parakeet) and **1.8×** (Whistle).
 - **Context-preserving `LiveStream` + fixed `300×38` Liquid Glass HUD:** Never sends synthetic Backspaces (safe in terminals/Vim) and never touches the clipboard. A `-60 dBFS` speech-band VAD (`~90 Hz` crossover, 3 active 20 ms frames in 70 ms), raised to 5 dB above the measured noise floor of a pause, drops silence/pause ANE duty cycle to `0%` in quiet and noisy rooms alike; the last word before a pause is typed after `450 ms`, its period after `900 ms`, and a pause of `1.6 s` starts an empty window so resumed speech never waits on a stale one. The live thread sleeps until the microphone has delivered the next `100 ms` (no polling), while cosine right-taper + `350 ms` time-horizon holdback (`200 ms` for words the model is confident of) and inter-word quiet-point trimming prevent cut-syllable hallucinations. Committed + pending words scroll smoothly inside a zero-layout-shift `300×38` HUD capsule.
 - **`ane_weights` Python toolkit ([`pyproject.toml`](pyproject.toml), [`python/ane_weights/`](python/ane_weights/__init__.py), [`docs/weight-optimization.md`](docs/weight-optimization.md)):** Weight-space inspection, acoustic probing, Jacobian Lens, M2 ANE fixed-point simulation, and the Stage 0–5 optimization pipeline via `uv run ane-weights` (`inspect`, `stats`, `audit-ane`, `prior-audit`, `probe-sounds`, `jlens`, `fix`, `diff`, `verify`, `pipeline`, `vocab learn`, `tts-corpus`, `eval quality` / `closed-loop` / `multilingual`, `bench`). `ane-weights stats --model DIR [--no-svd] [--json OUT]` reports per-matrix bias, kurtosis, Gini, row/column norm spread, sparsity and effective rank plus joint softmax-head health; `fix --balance-pre-ln` / `--center-softmax` apply the function-preserving Pre-LN column and joint softmax-nullspace gauges.
@@ -187,14 +200,15 @@ Optional `~/.config/ane-dictate/config` (precedence: CLI > `ANE_DICTATE_*` env >
 backend   = parakeet-ane   # parakeet-ane (default) | parakeet-coreml | parakeet-mlx | whistle
 precision = q8             # q8 (default) | fp16 | q4 (parakeet-coreml & parakeet-mlx)
 lang      = auto           # auto | en | de | fr | es | it | nl | pl
+vocab     = ~/.config/ane-dictate/vocab.json   # auto-discovered in $XDG_CONFIG_HOME or ~/.config/ane-dictate/vocab.{json,txt}
 hotkey    = true           # true | false
 max_minutes = 0            # live dictation stops itself after this many minutes; 0 (default) = never
 ```
 
 ```sh
-ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--no-hotkey]
-ane-dictate download [--stock] [--model DIR] | doctor [--socket PATH] | start | stop [--lang LANG] | abort | status | --version
-ane-dictate transcribe [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] CLIP.wav
+ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey]
+ane-dictate download [--stock] [--model DIR] | doctor [--socket PATH] | start | stop [--lang LANG] | abort | status | reload-vocab [--socket PATH] [--vocab PATH] | --version
+ane-dictate transcribe [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] CLIP.wav
 ```
 
 Logs: `$(brew --prefix)/var/log/ane-dictate.log`.
@@ -202,14 +216,14 @@ Logs: `$(brew --prefix)/var/log/ane-dictate.log`.
 <details>
 <summary><strong>Unix Socket Protocol</strong></summary>
 
-Line protocol on `$TMPDIR/ane-dictate.sock` (`0600`, same-UID via `getpeereid`), replying `OK [text]` or `ERR message`: `START`, `STOP [lang]`, `ABORT`, `STATUS`, `TRANSCRIBE /abs/path.wav [lang]`.
+Line protocol on `$TMPDIR/ane-dictate.sock` (`0600`, same-UID via `getpeereid`), replying `OK [text]` or `ERR message`: `START`, `STOP [lang]`, `ABORT`, `STATUS`, `RELOAD_VOCAB [path]`, `TRANSCRIBE /abs/path.wav [lang]`.
 
 </details>
 
 <details>
 <summary><strong>Optional CoreML ANE Export (<code>parakeet-coreml</code>)</strong></summary>
 
-Exports `encoder_t32.mlmodelc`, `encoder_t112.mlmodelc`, `cpu_head.safetensors`, and `plan_report.json` (`2,093/2,093` standard ANE ops or `1,154/1,154` ANE ops with `--fast-ane --ln-guard l0` verified via `MLComputePlan`) into `~/Library/Application Support/ane-dictate/parakeet/coreml_<precision>` using [`export/parakeet_coreml.py`](export/parakeet_coreml.py) (pre-exported `coreml_q4` and `coreml_q8` `1,154`-op bundles are also hosted at [`avion23/parakeet-tdt-0.6b-v3-ane`](https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane)):
+Exports `encoder_t32.mlmodelc`, `encoder_t112.mlmodelc`, `cpu_head.safetensors`, and `plan_report.json` (`1,729/1,729` ANE ops with Stage 0–5 `--fast-ane`, `ln_guard=all`, or `2,093/2,093` standard ANE ops without `--fast-ane`, verified via `MLComputePlan`) into `~/Library/Application Support/ane-dictate/parakeet/coreml_<precision>` using [`export/parakeet_coreml.py`](export/parakeet_coreml.py) (pre-exported `coreml_q4` and `coreml_q8` `1,729`-op Stage 0–5 bundles are also hosted at [`avion23/parakeet-tdt-0.6b-v3-ane`](https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane)):
 
 ```sh
 ane-dictate download
