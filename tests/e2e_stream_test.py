@@ -24,7 +24,6 @@ import random
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import wave
 
@@ -52,7 +51,9 @@ def say(tmp: pathlib.Path, voice: str, text: str) -> list[float]:
     """The speech of 'text' at 16 kHz, cut to 20 ms around its first and last audible sample."""
     aiff, wav = tmp / "_say.aiff", tmp / "_say.wav"
     subprocess.run(["/usr/bin/say", "-v", voice, "-o", str(aiff), text], check=True)
-    subprocess.run(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav)], check=True)
+    subprocess.run(
+        ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav)], check=True
+    )
     with wave.open(str(wav), "rb") as w:
         pcm = array.array("h", w.readframes(w.getnframes()))
     x = [s / 32768.0 for s in pcm]
@@ -112,10 +113,12 @@ def build_clips(tmp: pathlib.Path) -> list[dict]:
         if room == "noise":
             if len(samples) > len(noise):
                 raise RuntimeError(f"{name}: longer than the noise buffer")
-            samples = [s + n for s, n in zip(samples, noise)]
+            samples = [s + n for s, n in zip(samples, noise, strict=False)]
         path = tmp / f"{kind}__{name}.wav"
         write_wav(path, samples)
-        clips.append({"kind": kind, "name": name, "wav": str(path), "phrases": phrases, "room": room, "ends_ms": ends_ms})
+        clips.append(
+            {"kind": kind, "name": name, "wav": str(path), "phrases": phrases, "room": room, "ends_ms": ends_ms}
+        )
 
     def gap(seconds: float) -> list[float]:
         return [0.0] * int(seconds * SR)
@@ -156,7 +159,7 @@ def pause_lags(clip: dict, live: dict) -> list[float | None]:
     """How long after the end of each phrase's audio its last word was typed, in ms; None for a phrase not recovered."""
     commits = live.get("word_commit_ms") or []
     lags: list[float | None] = []
-    for end, end_ms in zip(phrase_ends(norm(live["text"]), clip["phrases"]), clip["ends_ms"]):
+    for end, end_ms in zip(phrase_ends(norm(live["text"]), clip["phrases"]), clip["ends_ms"], strict=True):
         known = end is not None and len(commits) == len(live["text"].split()) and commits[end] is not None
         lags.append(commits[end] - end_ms if known else None)
     return lags
@@ -175,10 +178,12 @@ def check_clip(clip: dict, batch: dict, live: dict, max_lag_ms: float) -> list[s
         if not words or words[-1] != expected[-1]:
             failures.append(f"swallowed final word {expected[-1]!r}: {live['text']!r}")
         if words != expected and words != norm(batch["text"]):
-            failures.append(f"abrupt stop transcript {live['text']!r} is neither the phrase nor batch {batch['text']!r}")
+            failures.append(
+                f"abrupt stop transcript {live['text']!r} is neither the phrase nor batch {batch['text']!r}"
+            )
         return failures
     ends = phrase_ends(words, clip["phrases"])
-    for phrase, end, lag in zip(clip["phrases"], ends, pause_lags(clip, live)):
+    for phrase, end, lag in zip(clip["phrases"], ends, pause_lags(clip, live), strict=True):
         if end is None:
             failures.append(f"stall: phrase {phrase!r} not recovered: {live['text']!r}")
         elif lag is None:
