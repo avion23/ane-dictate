@@ -93,6 +93,7 @@ target_link_libraries(dictate_whistle PUBLIC dictate_core PRIVATE dictate_int8 a
 add_library(dictate_parakeet_core STATIC
   src/asr/parakeet/safetensors.cpp
   src/asr/parakeet/frontend.cpp
+  src/asr/parakeet/hotwords.cpp
   src/asr/parakeet/tdt_decoder.cpp
   src/asr/parakeet/common.cpp)
 target_include_directories(dictate_parakeet_core PUBLIC src)

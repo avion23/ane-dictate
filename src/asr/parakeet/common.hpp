@@ -1,5 +1,6 @@
 #pragma once
 #include "asr/parakeet/frontend.hpp"
+#include "asr/parakeet/hotwords.hpp"
 #include "asr/parakeet/safetensors.hpp"
 #include "asr/parakeet/tdt_decoder.hpp"
 #include "asr/transcriber.hpp"
@@ -31,6 +32,9 @@ bool transpose_planar_f32_to_row_checked(const float *src, size_t src_stride, si
 
 // What the Parakeet backends share: the CPU TDT decoder and detokenizer behind an encoder that differs per backend.
 class ParakeetBackend : public Transcriber {
+  public:
+    void set_vocab(const std::string &vocab_path) final;
+
   protected:
     ParakeetBackend(TdtDecoder decoder, std::vector<std::string> pieces);
 
@@ -46,6 +50,7 @@ class ParakeetBackend : public Transcriber {
 
     TdtDecoder decoder_;
     std::vector<std::string> pieces_;
+    HotwordTrie hotwords_;
     size_t lanes_; // P-cores the decoder's large matrix products are split across
 };
 

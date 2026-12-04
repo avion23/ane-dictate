@@ -24,6 +24,8 @@ class Transcriber {
     // The same pieces as words with end timestamps (samples from the start of `samples`) and softmax confidences.
     std::vector<Word> words(const std::vector<float> &samples, Language language);
     const Timing &timing() const { return timing_; }
+    // Loads custom vocabulary hotwords and replacement rules from `vocab_path` (empty clears them).
+    virtual void set_vocab(const std::string &vocab_path) { (void)vocab_path; }
     // Where the encoder runs: "ANE" or "GPU".
     virtual const char *encoder_device() const = 0;
 
