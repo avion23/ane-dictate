@@ -25,7 +25,7 @@ from ane_weights.types import (
     Arch,
 )
 
-COMPANION_FILES: tuple[str, ...] = ("config.json", "tokenizer.vocab", "tokenizer.model", "vocab.txt")
+COMPANION_FILES: tuple[str, ...] = ("config.json", "tokenizer.vocab", "tokenizer.model")
 
 
 def sha256_file(path: str | Path, chunk_size: int = 1 << 20) -> str:

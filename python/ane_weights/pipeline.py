@@ -95,6 +95,7 @@ from ane_weights.policy import (
     LN_UNGUARDED_TARGET_SUM_X2,
     LnGuard,
     default_cache_dir,
+    default_model_dir,
     discover_encoder_layer_indices,
     encoder_layer_prefix,
     fold_conformer_bn,
@@ -833,7 +834,7 @@ class PipelineConfig:
         src = Path(self.src).resolve()
         if out == src or out == src.parent or out in src.parents:
             raise ValueError("out must not be, or contain, the source checkpoint")
-        live = (Path.home() / "Library/Application Support/ane-dictate").resolve()
+        live = default_model_dir().parent.resolve()
         if out == live or live in out.parents:
             raise ValueError(f"Refusing to write pipeline output inside {live}")
 
@@ -1166,15 +1167,32 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
         min_alpha_l0=relative_l0_floor(config.min_alpha_l0, state.alpha_l0),
     )
     gauge = _gauge_summary(residual_gauge_report(steps))
-    state, measured = gated(
-        pre, "gauges_and_residual_scale", GATE_PRE_CANONICALIZE, candidate, LnGuard.L0_ONLY,
-        state.alpha_l0 * gauge["alphas"][0], t0, {"steps": _steps_summary(steps), "residual": gauge},
-    )  # fmt: skip
-    if state.ln_guard is LnGuard.ALL and measured is not None and measured.sticky_inf_count > 0:
+    rec_guard = LnGuard(gauge["recommended_ln_guard"])
+    if rec_guard is LnGuard.ALL:
+        v_layers = gauge["variance_limited_layers"]
+        record(
+            pre,
+            "gauges_and_residual_scale",
+            Decision.SKIPPED,
+            None,
+            f"blocked by variance_limited_layers={v_layers} (recommended_ln_guard={rec_guard.value})",
+            t0,
+            {"steps": _steps_summary(steps), "residual": gauge},
+        )
         t0 = time.perf_counter()
         candidate, steps = apply_algebraic_gauges(state.weights)
         state, _ = gated(pre, "algebraic_gauges_only", GATE_PRE_CANONICALIZE, candidate, LnGuard.ALL,
                          state.alpha_l0, t0, {"steps": _steps_summary(steps)})  # fmt: skip
+    else:
+        state, measured = gated(
+            pre, "gauges_and_residual_scale", GATE_PRE_CANONICALIZE, candidate, rec_guard,
+            state.alpha_l0 * gauge["alphas"][0], t0, {"steps": _steps_summary(steps), "residual": gauge},
+        )  # fmt: skip
+        if state.ln_guard is LnGuard.ALL and measured is not None and measured.sticky_inf_count > 0:
+            t0 = time.perf_counter()
+            candidate, steps = apply_algebraic_gauges(state.weights)
+            state, _ = gated(pre, "algebraic_gauges_only", GATE_PRE_CANONICALIZE, candidate, LnGuard.ALL,
+                             state.alpha_l0, t0, {"steps": _steps_summary(steps)})  # fmt: skip
     del candidate
 
     # Stages 2 and 3: distill from the accepted checkpoint, measure it as trained, re-normalize, then decide.
@@ -1320,15 +1338,31 @@ def _distill_stages(
         min_alpha_l0=relative_l0_floor(config.min_alpha_l0, raw_alpha_l0),
     )
     gauge = _gauge_summary(residual_gauge_report(steps))
+    rec_guard = LnGuard(gauge["recommended_ln_guard"])
     alpha_l0 = raw_alpha_l0 * gauge["alphas"][0]
     details = {"steps": _steps_summary(steps), "residual": gauge, "raw_distill_fitness": raw_fitness.fitness}
-    after, measured = gated(
-        post, "gauges_and_residual_scale", GATE_POST_DISTILL, candidate, LnGuard.L0_ONLY, alpha_l0, t0, details
-    )
-    if after is state and measured is not None and measured.sticky_inf_count > 0:
+    if rec_guard is LnGuard.ALL:
+        v_layers = gauge["variance_limited_layers"]
+        record(
+            post,
+            "gauges_and_residual_scale",
+            Decision.SKIPPED,
+            None,
+            f"blocked by variance_limited_layers={v_layers} (recommended_ln_guard={rec_guard.value})",
+            t0,
+            details,
+        )
         after, _ = gated(
             post, "all_layer_guard", GATE_POST_DISTILL, candidate, LnGuard.ALL, alpha_l0, time.perf_counter(), {}
         )
+    else:
+        after, measured = gated(
+            post, "gauges_and_residual_scale", GATE_POST_DISTILL, candidate, rec_guard, alpha_l0, t0, details
+        )
+        if after is state and measured is not None and measured.sticky_inf_count > 0:
+            after, _ = gated(
+                post, "all_layer_guard", GATE_POST_DISTILL, candidate, LnGuard.ALL, alpha_l0, time.perf_counter(), {}
+            )
     return after
 
 
