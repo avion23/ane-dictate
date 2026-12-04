@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ from ane_weights.audio import (
     build_stress_audio_clips,
     compute_mel,
     embed_in_cold_window,
+    read_wav_f32,
     synthesize_say,
 )
 from ane_weights.fourier import analyze_and_regularize_fourier_symmetry
@@ -44,6 +45,7 @@ from ane_weights.policy import (
     LnGuard,
     ane_linear_mul_scale,
     ane_q8_blob_matrix,
+    default_cache_dir,
     is_ane_forced_fp16_weight,
     is_fastconformer_linear_weight,
 )
@@ -67,6 +69,13 @@ from ane_weights.types import (
 )
 
 _CLIP_ALPHAS = np.linspace(0.70, 0.99, 59, dtype=np.float64)
+# Share of the speech activations' energy the protected speech subspace of `suppress_breath_subspace` must hold.
+# With a few hundred frames of three synthetic clips 98 % was a handful of directions; on thousands of frames of
+# real and multi-voice speech the last 2 % still carries phonetic detail, so the default keeps 99.2 %.
+DEFAULT_SPEECH_VARIANCE: float = 0.992
+# Kokoro training conditions whose every frame is speech: `tail_breath` and `noise_hvac` clips contain exactly
+# the non-speech frames the speech subspace must not protect.
+_SPEECH_ONLY_CONDITIONS: frozenset[str] = frozenset({"clean", "reverb"})
 
 
 def _joint_gauge_norms(
@@ -315,8 +324,20 @@ def optimize_q8_row_clipping(
     return out, report
 
 
-def _orthonormal_speech_basis(h_speech: np.ndarray, rank: int, ambient_dim: int) -> tuple[np.ndarray, float]:
-    """Builds orthonormal basis V_s capturing >=98% speech energy, capped below ambient_dim."""
+def _orthonormal_speech_basis(
+    h_speech: np.ndarray,
+    rank: int,
+    ambient_dim: int,
+    variance_threshold: float = DEFAULT_SPEECH_VARIANCE,
+) -> tuple[np.ndarray, float]:
+    """Builds orthonormal basis V_s capturing >= `variance_threshold` of the speech energy, capped below ambient_dim.
+
+    The basis is the top right-singular vectors of the uncentered activations (Eckart-Young: the best rank-k
+    subspace for their energy). It is capped at ambient_dim - rank so that `rank` directions remain for the
+    noise; when the cap binds, the returned captured share is below the threshold and says so.
+    """
+    if not 0.0 < variance_threshold <= 1.0:
+        raise ValueError(f"variance_threshold must be in (0, 1], got {variance_threshold}")
     _, s_sp, vt_sp = np.linalg.svd(h_speech, full_matrices=False)
     energy = s_sp**2
     total = float(np.sum(energy))
@@ -324,7 +345,7 @@ def _orthonormal_speech_basis(h_speech: np.ndarray, rank: int, ambient_dim: int)
         return np.zeros((ambient_dim, 0), dtype=np.float64), 0.0
 
     cum_energy = np.cumsum(energy) / total
-    k_var = int(np.searchsorted(cum_energy, 0.98, side="left")) + 1
+    k_var = int(np.searchsorted(cum_energy, variance_threshold, side="left")) + 1
     cap = max(0, ambient_dim - max(rank, 1)) if ambient_dim > max(rank, 1) else max(0, ambient_dim - 1)
     k_s = min(k_var, cap, vt_sp.shape[0])
     if k_s <= 0:
@@ -376,8 +397,12 @@ def suppress_breath_subspace(
     h23_speech: np.ndarray,
     rank: int = 2,
     attenuate: float = 0.0,
+    speech_variance: float = DEFAULT_SPEECH_VARIANCE,
 ) -> tuple[dict[str, np.ndarray], TransformStepReport]:
-    """Projects joint.enc.weight orthogonal to speech subspace to attenuate non-speech noise."""
+    """Projects joint.enc.weight orthogonal to speech subspace to attenuate non-speech noise.
+
+    `speech_variance` is the share of the speech activations' energy whose subspace is left untouched.
+    """
     if rank < 0:
         raise ValueError(f"rank must be >= 0, got {rank}")
     if not 0.0 <= attenuate <= 1.0:
@@ -398,7 +423,9 @@ def suppress_breath_subspace(
         for a in (raw_sp, raw_ns)
     )
 
-    v_s, speech_var = _orthonormal_speech_basis(h_sp, rank=rank, ambient_dim=d_enc)
+    v_s, speech_var = _orthonormal_speech_basis(
+        h_sp, rank=rank, ambient_dim=d_enc, variance_threshold=speech_variance
+    )
     u_perp = _extract_orthogonal_noise_dirs(h_ns, v_s, rank=rank, data_eps=data_eps)
 
     orth_err = float(np.max(np.abs(u_perp.T @ v_s))) if (u_perp.shape[1] > 0 and v_s.shape[1] > 0) else 0.0
@@ -424,6 +451,9 @@ def suppress_breath_subspace(
         metrics={
             "speech_rank": int(v_s.shape[1]),
             "speech_variance_captured": speech_var,
+            "speech_variance_threshold": float(speech_variance),
+            "speech_frames": int(h_sp.shape[0]),
+            "noise_frames": int(h_ns.shape[0]),
             "directions_suppressed": int(u_perp.shape[1]),
             "orthogonality_max_abs": orth_err,
             "attenuate": float(attenuate),
@@ -481,21 +511,75 @@ def calibrate_filler_margins(
     return out, report
 
 
-def _collect_h23_activations(weights: dict[str, np.ndarray], pieces: list[str]) -> tuple[np.ndarray, np.ndarray]:
-    """Collects h_23 encoder hidden states on synthetic speech and non-speech trigger windows."""
+def cached_speech_wavs(
+    cache_dir: str | Path | None = None,
+    *,
+    max_human: int = 12,
+    max_kokoro: int = 48,
+) -> list[Path]:
+    """Cached real and multi-voice speech for the speech subspace: LibriSpeech first, then Kokoro training clips.
+
+    `<cache>/librispeech_human/*.wav` (human talkers) and an evenly spaced selection of the clean and reverberant
+    clips of `<cache>/neural_tts_train` (eight Kokoro voices; without a manifest every clip counts as speech).
+    Both lists are sorted, so the selection is a function of the cache contents alone. Empty when neither
+    directory exists.
+    """
+    root = Path(cache_dir) if cache_dir is not None else default_cache_dir()
+    human = sorted((root / "librispeech_human").glob("*.wav"))[: max(max_human, 0)]
+    kokoro_dir = root / "neural_tts_train"
+    kokoro = sorted((kokoro_dir / "clips").glob("*.wav"))
+    manifest = kokoro_dir / "manifest.json"
+    if manifest.is_file():
+        speech_names = {
+            Path(entry["wav"]).name
+            for entry in json.loads(manifest.read_text(encoding="utf-8"))["clips"]
+            if entry.get("condition", "clean") in _SPEECH_ONLY_CONDITIONS
+        }
+        kokoro = [p for p in kokoro if p.name in speech_names]
+    if max_kokoro <= 0:
+        kokoro = []
+    elif len(kokoro) > max_kokoro:
+        picks = np.linspace(0, len(kokoro) - 1, max_kokoro).round().astype(int)
+        kokoro = [kokoro[i] for i in picks]
+    return human + kokoro
+
+
+def _collect_h23_activations(
+    weights: dict[str, np.ndarray],
+    pieces: list[str],
+    speech_wavs: Sequence[str | Path] | None = None,
+    *,
+    ane_ln: LnGuard | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Collects h_23 encoder hidden states on speech and on non-speech trigger windows: (noise, speech).
+
+    Speech is `speech_wavs` (16 kHz mono WAVs) or, when None, `cached_speech_wavs()`: real LibriSpeech talkers
+    and eight Kokoro voices span far more of the speech manifold than one synthetic voice, and every speech
+    direction missing from the basis is a direction the projection may remove. Only when no cached speech
+    exists does it fall back to three macOS `say` sentences. `ane_ln` selects the exported graph's LayerNorm
+    (a residual-gauged checkpoint is deployed with it); None is the FP32 reference.
+    """
     import mlx.core as mx
 
     model = ParakeetMLX.from_weights(weights, pieces, dtype=mx.float32)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        speech_clips = [
-            synthesize_say("The quick brown fox jumps over the lazy dog.", tmp / "s1.wav"),
-            synthesize_say(
-                "Weight space programming reveals Jacobian structure across conformer layers.",
-                tmp / "s2.wav",
-            ),
-            synthesize_say("Please verify that speech recognition remains accurate after editing.", tmp / "s3.wav"),
-        ]
+    if ane_ln is not None:
+        model.use_ane_layer_norm(ane_ln)
+    wav_paths = [Path(p) for p in speech_wavs] if speech_wavs is not None else cached_speech_wavs()
+    if wav_paths:
+        speech_clips = [read_wav_f32(p) for p in wav_paths]
+    else:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            speech_clips = [
+                synthesize_say("The quick brown fox jumps over the lazy dog.", tmp / "s1.wav"),
+                synthesize_say(
+                    "Weight space programming reveals Jacobian structure across conformer layers.",
+                    tmp / "s2.wav",
+                ),
+                synthesize_say(
+                    "Please verify that speech recognition remains accurate after editing.", tmp / "s3.wav"
+                ),
+            ]
     bank = build_acoustic_trigger_bank(seed=42)
     rng = np.random.default_rng(123)
     noise_clips = [
@@ -517,29 +601,29 @@ def _collect_h23_activations(weights: dict[str, np.ndarray], pieces: list[str]) 
     return run_clips(noise_clips), run_clips(speech_clips)
 
 
-def measure_residual_ln_stats(
+def residual_ln_stats_per_clip(
     weights: dict[str, np.ndarray],
     clips: Sequence[np.ndarray],
     *,
     ane_ln: LnGuard | None = None,
-) -> tuple[list[float], list[float]]:
-    """Per encoder layer: (max sum(x^2), min centered variance) over all frames and the five LayerNorm inputs.
+) -> list[tuple[list[float], list[float]]]:
+    """Per clip and encoder layer: (max sum(x^2), min centered variance) over frames and the five LayerNorm inputs.
 
     MLX forward over 16 kHz mono `clips` with the FP32 reference LayerNorm, or with the exported graph's
-    (FP16 eps, guard policy `ane_ln`). The first list is the `layer_sum_x2` input of
-    `balance_residual_stream_gauge`, the second its `layer_min_var`.
+    (FP16 eps, guard policy `ane_ln`). The sums are those of the raw LayerNorm inputs: for a layer that keeps
+    its peak guard they are what the guard receives, not what the accumulator sees.
+    O(total frames) through the encoder, one model build for all clips.
     """
     import mlx.core as mx
 
-    if not clips:
-        raise ValueError("measure_residual_ln_stats needs at least one clip")
     model = ParakeetMLX.from_weights(weights, [], dtype=mx.float32)
     if ane_ln is not None:
         model.use_ane_layer_norm(ane_ln)
     n_layers = len(model.layers)
-    max_sx2 = [0.0] * n_layers
-    min_var = [math.inf] * n_layers
+    per_clip: list[tuple[list[float], list[float]]] = []
     for clip in clips:
+        max_sx2 = [0.0] * n_layers
+        min_var = [math.inf] * n_layers
         mel_np, _ = compute_mel(clip, mag_mode=MagMode.L2)
         x = model.subsampling(mx.array(mel_np, dtype=mx.float32))
         pos = relative_positions_mlx(int(x.shape[1]), mx.float32)
@@ -552,12 +636,160 @@ def measure_residual_ln_stats(
             peaks = [mx.max(mx.sum(z * z, axis=-1)) for z in ln_inputs]
             floors = [mx.min(mx.var(z, axis=-1)) for z in ln_inputs]
             mx.eval(h_out, peaks, floors)
-            max_sx2[l_idx] = max(max_sx2[l_idx], *(float(v) for v in peaks))
-            min_var[l_idx] = min(min_var[l_idx], *(float(v) for v in floors))
+            max_sx2[l_idx] = max(float(v) for v in peaks)
+            min_var[l_idx] = min(float(v) for v in floors)
             x = h_out
-    if not all(math.isfinite(v) for v in max_sx2):
-        raise FloatingPointError("non-finite residual stream while measuring LayerNorm inputs")
-    return max_sx2, min_var
+        if not all(math.isfinite(v) for v in max_sx2):
+            raise FloatingPointError("non-finite residual stream while measuring LayerNorm inputs")
+        per_clip.append((max_sx2, min_var))
+    return per_clip
+
+
+def measure_residual_ln_stats(
+    weights: dict[str, np.ndarray],
+    clips: Sequence[np.ndarray],
+    *,
+    ane_ln: LnGuard | None = None,
+) -> tuple[list[float], list[float]]:
+    """Per encoder layer: (max sum(x^2), min centered variance) over all clips, frames and LayerNorm inputs.
+
+    The worst case over `residual_ln_stats_per_clip`. The first list is the `layer_sum_x2` input of
+    `balance_residual_stream_gauge`, the second its `layer_min_var`.
+    """
+    if not clips:
+        raise ValueError("measure_residual_ln_stats needs at least one clip")
+    per_clip = residual_ln_stats_per_clip(weights, clips, ane_ln=ane_ln)
+    sums = [max(layer) for layer in zip(*(s for s, _ in per_clip), strict=True)]
+    variances = [min(layer) for layer in zip(*(v for _, v in per_clip), strict=True)]
+    return sums, variances
+
+
+ALGEBRAIC_GAUGE_ORDER: tuple[str, ...] = (
+    "center_residual_nullspace",
+    "balance_conv_bn_gauge",
+    "balance_mha_gauges",
+    "balance_pre_ln_columns",
+    "center_joint_softmax_nullspace",
+    "balance_joint_relu_gauge",
+)
+# `recanonicalize_and_regauge`: the same gauges with the residual-stream scale after the two that shape the stream.
+REGAUGE_ORDER: tuple[str, ...] = (
+    "center_residual_nullspace",
+    "balance_conv_bn_gauge",
+    "balance_residual_stream_gauge",
+    "balance_mha_gauges",
+    "balance_pre_ln_columns",
+    "center_joint_softmax_nullspace",
+    "balance_joint_relu_gauge",
+)
+
+
+def _stream_gauges(weights: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], list[TransformStepReport]]:
+    """Steps 1-2 of `apply_algebraic_gauges`: the gauges that decide what the residual stream carries."""
+    out, rep_center = center_residual_nullspace(weights)
+    out, rep_conv = balance_conv_bn_gauge(out)
+    return out, [rep_center, rep_conv]
+
+
+def _branch_and_head_gauges(
+    weights: dict[str, np.ndarray], *, balance_pre_ln: bool
+) -> tuple[dict[str, np.ndarray], list[TransformStepReport]]:
+    """Steps 3-6 of `apply_algebraic_gauges`: gauges inside the attention branch, the Pre-LN blocks and the head.
+
+    None of them changes a residual-stream value, so they may run after the residual scale gauge without
+    invalidating the statistics it was derived from.
+    """
+    steps: list[TransformStepReport] = []
+    out, rep = balance_mha_gauges(weights, mode=BalanceMode.L2)
+    steps.append(rep)
+    if balance_pre_ln:
+        out, rep = balance_pre_ln_columns(out)
+        steps.append(rep)
+    out, rep = center_joint_softmax_nullspace(out)
+    steps.append(rep)
+    out, rep = balance_joint_relu_gauge(out, mode=BalanceMode.L2)
+    steps.append(rep)
+    return out, steps
+
+
+def apply_algebraic_gauges(
+    weights: dict[str, np.ndarray],
+    *,
+    balance_pre_ln: bool = True,
+) -> tuple[dict[str, np.ndarray], list[TransformStepReport]]:
+    """The function-preserving canonical form of a checkpoint, in `ALGEBRAIC_GAUGE_ORDER`.
+
+    Every step is exact up to FP32 rounding and needs no activations; nothing here clips, quantizes or
+    measures. The order is the dependency order of the tensors they read:
+
+      1. center_residual_nullspace     removes the constant vector every LayerNorm ignores, so the norms the
+                                       later steps balance are norms of what the network actually uses;
+      2. balance_conv_bn_gauge         pw1 value rows against the folded depthwise kernels;
+      3. balance_mha_gauges (L2)       V rows against out columns, Q/pos_bias against K/pos;
+      4. balance_pre_ln_columns        LayerNorm affines against the input columns of the matrices of steps 2-3
+                                       and of joint.enc, hence after them (`balance_pre_ln=False` skips it);
+      5. center_joint_softmax_nullspace removes the per-column mean over the token rows of joint_net.2 and so
+                                       changes the column norms of that matrix (by 49 % in relative L2 on
+                                       the stock checkpoint);
+      6. balance_joint_relu_gauge (L2) joint.enc / joint.pred rows against those column norms, therefore after
+                                       step 5: scaling a zero-mean column keeps its mean zero, so the two
+                                       together are a fixed point. In the opposite order the centering undoes
+                                       the balance it follows (in/out norm ratio 3.0 on the stock checkpoint).
+
+    One pass is a fixed point of steps 1, 2, 5 and 6. Steps 3 and 4 share the Q/K/V matrices (rows against
+    columns) and step 4 clips each scale to [1/4, 4], so a second pass still moves those by a few percent of
+    the first and a third by ~1e-5: near-canonical, and exactly function preserving at every pass.
+    """
+    out, steps = _stream_gauges(weights)
+    out, more = _branch_and_head_gauges(out, balance_pre_ln=balance_pre_ln)
+    return out, steps + more
+
+
+def recanonicalize_and_regauge(
+    weights: dict[str, np.ndarray],
+    measure: Callable[[dict[str, np.ndarray]], tuple[Sequence[float], Sequence[float]]],
+    *,
+    target_sum_x2: float = LN_UNGUARDED_TARGET_SUM_X2,
+    min_alpha_l0: float | None = 0.05,
+    max_ln_eps_ratio: float = LN_MAX_EPS_OVER_MIN_VAR,
+    balance_pre_ln: bool = True,
+) -> tuple[dict[str, np.ndarray], list[TransformStepReport]]:
+    """The algebraic gauges with a residual-stream gauge from freshly measured statistics, in `REGAUGE_ORDER`.
+
+    `measure(weights)` returns per-layer (max sum(x^2), min centered variance) at the LayerNorm inputs, e.g.
+    `lambda w: measure_residual_ln_stats(w, clips)`. It is called once, on the weights the residual gauge then
+    scales:
+
+      * after center_residual_nullspace and balance_conv_bn_gauge, because centering lowers every sum
+        (sum x^2 = sum (x - mean)^2 + n * mean^2): statistics taken before it, or before the last weight
+        update of a training run, describe another residual stream;
+      * before the attention, Pre-LN and head gauges, because the residual gauge multiplies linear_out by
+        alpha_l and so unbalances V against out by 1 / alpha_l (up to 35x on the stock checkpoint). Those
+        gauges do not change any residual-stream value, so the bound just established holds for their output.
+
+    `min_alpha_l0` clamps this call's layer-0 scale, relative to `weights`. The clamp does not compose: layer
+    0 stays over the target when clamped, so every further gauge scales it again. A caller that gauges an
+    already gauged checkpoint passes min(1, floor / alpha_0 applied so far) to keep one absolute floor.
+    """
+    out, steps = _stream_gauges(weights)
+    layer_sum_x2, layer_min_var = measure(out)
+    out, rep = balance_residual_stream_gauge(
+        out,
+        layer_sum_x2=layer_sum_x2,
+        target_sum_x2=target_sum_x2,
+        min_alpha_l0=min_alpha_l0,
+        layer_min_var=layer_min_var,
+        max_ln_eps_ratio=max_ln_eps_ratio,
+    )
+    steps.append(rep)
+    out, more = _branch_and_head_gauges(out, balance_pre_ln=balance_pre_ln)
+    return out, steps + more
+
+
+def residual_gauge_report(steps: Sequence[TransformStepReport]) -> TransformStepReport:
+    """The `balance_residual_stream_gauge` report among the steps of `recanonicalize_and_regauge`."""
+    (report,) = (s for s in steps if s.name == "balance_residual_stream_gauge")
+    return report
 
 
 def apply_fix_pipeline(
@@ -578,6 +810,7 @@ def apply_fix_pipeline(
     center_softmax: bool = False,
     fourier_symmetrize: bool = False,
     canonicalize_ane: bool = False,
+    canonicalize_pre_distill: bool = False,
     balance_residual: bool = False,
     residual_layer_sum_x2: Sequence[float] | None = None,
     residual_layer_min_var: Sequence[float] | None = None,
@@ -592,6 +825,13 @@ def apply_fix_pipeline(
     `canonicalize_ane` is the preset center_residual + balance_conv_bn + balance_mha=L2 + balance_joint with
     balance_mode=L2 + optimize_q8_clip (whole blob matrices only); it overrides `balance_mode` and `balance_mha`.
 
+    `canonicalize_pre_distill` is the lossless preset for a checkpoint that is about to be trained:
+    center_residual + balance_conv_bn + balance_mha=L2 + balance_pre_ln + center_softmax + balance_joint with
+    balance_mode=L2, i.e. `ALGEBRAIC_GAUGE_ORDER`, and no Q8 row clipping. Clipping before training throws away
+    weight mass the optimizer then has to work around and decides INT8 eligibility on rows that training is
+    about to change; it belongs after the last weight update. Both presets together run the gauges of this one
+    and then the clipping of `canonicalize_ane`.
+
     `balance_residual` applies the residual-stream scale gauge. It is the one gauge that needs activations:
     `residual_layer_sum_x2` (24 worst-frame sums, e.g. from an `audit-ane` report of the source checkpoint) or,
     when None, a measurement on the 0 dBFS stress clips taken on the weights as they are at that step. Sums
@@ -602,8 +842,9 @@ def apply_fix_pipeline(
     centering does not change a centered variance, so audit values stay exact there.
 
     Order: breath suppression (it measures activations of the source weights), then the function-preserving
-    gauges (residual nullspace, Conv-BN, MHA, joint ReLU, residual scale), then the lossy steps: Fourier
-    symmetrization and,
+    gauges (residual nullspace, Conv-BN, residual scale, MHA, Pre-LN columns, softmax nullspace, joint ReLU;
+    see `apply_algebraic_gauges` and `recanonicalize_and_regauge` for why in this order), then the lossy
+    steps: Fourier symmetrization and,
     after everything else that touches a quantized matrix, Q8 row clipping, whose keep-or-discard decision
     must be taken on the rows the loader will see. Bias margins come last.
     """
@@ -614,6 +855,14 @@ def apply_fix_pipeline(
         balance_joint = True
         balance_mode = BalanceMode.L2
         optimize_q8_clip = True
+    if canonicalize_pre_distill:
+        center_residual = True
+        balance_conv_bn = True
+        balance_mha = BalanceMode.L2
+        balance_pre_ln = True
+        balance_joint = True
+        balance_mode = BalanceMode.L2
+        center_softmax = True
     src_path = Path(model_dir)
     out_path = Path(out_dir)
     forbidden = (Path.home() / "Library/Application Support/ane-dictate").resolve()
@@ -644,22 +893,6 @@ def apply_fix_pipeline(
         weights, rep = balance_conv_bn_gauge(weights)
         steps.append(rep)
 
-    if balance_mha is not None:
-        weights, rep = balance_mha_gauges(weights, mode=BalanceMode(balance_mha))
-        steps.append(rep)
-
-    if balance_joint:
-        weights, rep = balance_joint_relu_gauge(weights, mode=BalanceMode(balance_mode))
-        steps.append(rep)
-
-    if balance_pre_ln:
-        weights, rep = balance_pre_ln_columns(weights)
-        steps.append(rep)
-
-    if center_softmax:
-        weights, rep = center_joint_softmax_nullspace(weights)
-        steps.append(rep)
-
     if balance_residual:
         layer_min_var = residual_layer_min_var
         layer_sum_x2 = residual_layer_sum_x2
@@ -674,6 +907,22 @@ def apply_fix_pipeline(
             layer_min_var=layer_min_var,
             max_ln_eps_ratio=residual_max_ln_eps_ratio,
         )
+        steps.append(rep)
+
+    if balance_mha is not None:
+        weights, rep = balance_mha_gauges(weights, mode=BalanceMode(balance_mha))
+        steps.append(rep)
+
+    if balance_pre_ln:
+        weights, rep = balance_pre_ln_columns(weights)
+        steps.append(rep)
+
+    if center_softmax:
+        weights, rep = center_joint_softmax_nullspace(weights)
+        steps.append(rep)
+
+    if balance_joint:
+        weights, rep = balance_joint_relu_gauge(weights, mode=BalanceMode(balance_mode))
         steps.append(rep)
 
     if fourier_symmetrize:
@@ -717,14 +966,22 @@ def apply_fix_pipeline(
 
 
 __all__ = [
+    "ALGEBRAIC_GAUGE_ORDER",
+    "DEFAULT_SPEECH_VARIANCE",
+    "REGAUGE_ORDER",
     "ane_linear_mul_scale",
     "ane_q8_blob_matrix",
+    "apply_algebraic_gauges",
     "apply_fix_pipeline",
     "balance_joint_relu_gauge",
+    "cached_speech_wavs",
     "calibrate_filler_margins",
     "is_ane_forced_fp16_weight",
     "is_fastconformer_linear_weight",
     "measure_residual_ln_stats",
     "optimize_q8_row_clipping",
+    "recanonicalize_and_regauge",
+    "residual_ln_stats_per_clip",
+    "residual_gauge_report",
     "suppress_breath_subspace",
 ]

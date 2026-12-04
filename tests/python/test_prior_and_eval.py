@@ -773,7 +773,7 @@ def test_weight_space_priors_on_synthetic_checkpoint() -> None:
     weights = _synthetic_joint_weights()
     weights["joint.joint_net.2.weight"][3] = 0.0  # zero row: cosine to <blank> must stay finite
     pieces = [f"p{i}" for i in range(VOCAB)]
-    pieces[11], pieces[12] = "▁Yeah", "▁Okay"
+    pieces[11], pieces[12] = "▁uh", "▁Oh"
 
     priors = pa.inspect_joint_and_embed_priors(weights, pieces, top_k=5, bottom_k=3)
     json.dumps(priors, allow_nan=False)
@@ -782,7 +782,7 @@ def test_weight_space_priors_on_synthetic_checkpoint() -> None:
     assert [r["rank"] for r in top] == [1, 2, 3, 4, 5]
     assert top[0]["id"] == int(np.argmax(bias[:VOCAB])) and top[0]["b_v"] == bias[:VOCAB].max()
     assert priors["unconditional_bias_ranking"]["bottom"][0]["id"] == int(np.argmin(bias[:VOCAB]))
-    assert {r["piece"] for r in priors["filler_candidates"]} == {"▁Yeah", "▁Okay"}
+    assert {r["piece"] for r in priors["filler_candidates"]} == {"▁uh", "▁Oh"}
     assert [d["id"] for d in priors["duration_outputs"]] == list(range(BLANK_ID + 1, OUTPUTS))
     cos = pa._cos_to_blank(weights["joint.joint_net.2.weight"].astype(np.float64))[0]
     assert cos[3] == 0.0 and np.all(np.abs(cos) <= 1.0 + 1e-12)

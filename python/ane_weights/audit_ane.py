@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -343,34 +344,29 @@ def _update_per_layer_max(plm: dict[str, Any], l_rec: dict[str, Any], guarded: b
         plm["matmul_sticky_inf"] += mvals["sticky_inf_count"]
 
 
-def run_audit_ane(
-    model_dir: str | Path,
-    human_dir: str | Path | None = None,
-    max_clips: int | None = None,
+def audit_ane_weights(
+    weights: dict[str, np.ndarray],
+    clips: Sequence[dict[str, Any]],
+    *,
     per_layer_detail: bool = False,
     ln_guard: LnGuard = LnGuard.ALL,
 ) -> dict[str, Any]:
-    """Simulates exact M2 ANE fixed-point running sums & sticky-Inf cliff across all 24 layers.
+    """The M2 ANE accumulator audit of an in-memory checkpoint on `clips` ({"id", "category", "audio"} each).
 
     `ln_guard` is the LayerNorm guard policy of the graph being audited (`export_coreml.py --unguarded-ln` /
     `--guard-l0-only`): it decides which LayerNorm arithmetic the activations are propagated with and which
     sticky-Inf count `emitted_ln_sticky_inf_instances` reports. The `raw_*` and `peak_norm_*` columns are
     recorded for every layer regardless.
     """
+    if not clips:
+        raise ValueError("audit_ane_weights needs at least one clip")
     guard = LnGuard(ln_guard)
     t0 = time.perf_counter()
-    st_path = resolve_safetensors_path(Path(model_dir))
-    weights = load_safetensors_numpy(st_path)
     model = ParakeetMLX.from_weights(weights, [], dtype=mx.float32)
 
     plans = [_build_encoder_layer_plan(weights, i) for i in range(LAYERS)]
     joint_enc_plan = parakeet_ane_q8_plan(weights["joint.enc.weight"], 1.0)
     joint_enc_b_f16 = weights["joint.enc.bias"].astype(np.float16)
-
-    human_path = Path(human_dir) if human_dir is not None else None
-    clips = build_stress_audio_clips(human_path)
-    if max_clips is not None:
-        clips = clips[:max_clips]
 
     cat_summary: dict[str, Any] = {}
     per_layer_max: list[dict[str, Any]] = [
@@ -563,7 +559,6 @@ def run_audit_ane(
             "denormal_exponent_override": ANE_M2_DENORM_EXP,
             "rounding": "nearest_ties_away_from_zero",
         },
-        "model_path": str(st_path),
         "ln_guard": guard.value,
         "emitted_ln_sticky_inf_instances": sum(p["emitted_ln_sticky_inf_instances"] for p in per_layer_max),
         "q8_promoted_to_fp16_matrices": q8_table,
@@ -573,3 +568,25 @@ def run_audit_ane(
         "clips": clip_reports,
         "elapsed_s": round(time.perf_counter() - t0, 3),
     }
+
+
+def run_audit_ane(
+    model_dir: str | Path,
+    human_dir: str | Path | None = None,
+    max_clips: int | None = None,
+    per_layer_detail: bool = False,
+    ln_guard: LnGuard = LnGuard.ALL,
+) -> dict[str, Any]:
+    """Simulates exact M2 ANE fixed-point running sums & sticky-Inf cliff across all 24 layers.
+
+    Loads the checkpoint and the stress clips (plus the LibriSpeech clips of `human_dir`), then runs
+    `audit_ane_weights`; `elapsed_s` covers both.
+    """
+    t0 = time.perf_counter()
+    st_path = resolve_safetensors_path(Path(model_dir))
+    weights = load_safetensors_numpy(st_path)
+    clips = build_stress_audio_clips(Path(human_dir) if human_dir is not None else None)
+    if max_clips is not None:
+        clips = clips[:max_clips]
+    report = audit_ane_weights(weights, clips, per_layer_detail=per_layer_detail, ln_guard=ln_guard)
+    return {**report, "model_path": str(st_path), "elapsed_s": round(time.perf_counter() - t0, 3)}

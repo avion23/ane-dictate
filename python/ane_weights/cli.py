@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ane_weights import cma_es, distill_ane, raw_weights
+from ane_weights import cma_es, distill_ane, pipeline, raw_weights
 from ane_weights.audit_ane import run_audit_ane
 from ane_weights.fourier import DEFAULT_FOURIER_SYM_THRESHOLD
 from ane_weights.geometry import analyze_checkpoint_stats
@@ -117,6 +117,14 @@ def _add_fix_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Preset: --center-residual --balance-conv-bn --balance-mha l2 --balance-joint --balance-mode l2 "
             "--optimize-q8-clip (overrides --balance-mode and --balance-mha)."
+        ),
+    )
+    parser.add_argument(
+        "--canonicalize-pre-distill",
+        action="store_true",
+        help=(
+            "Lossless preset for a checkpoint about to be trained: --center-residual --balance-conv-bn "
+            "--balance-mha l2 --balance-pre-ln --center-softmax --balance-joint --balance-mode l2, no Q8 clipping."
         ),
     )
     parser.add_argument(
@@ -265,6 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
     distill_ane.add_distill_arguments(sub.add_parser(Command.DISTILL_ANE.value, help=distill_ane.CLI_DESCRIPTION))
     raw_weights.add_raw_weights_arguments(sub.add_parser(Command.RAW_WEIGHTS.value, help=raw_weights.CLI_DESCRIPTION))
     cma_es.add_cma_es_arguments(sub.add_parser(Command.CMA_ES.value, help=cma_es.CLI_DESCRIPTION))
+    pipeline.add_pipeline_arguments(sub.add_parser(Command.PIPELINE.value, help=pipeline.CLI_DESCRIPTION))
     return parser
 
 
@@ -383,7 +392,7 @@ def _print_audit_ane(res: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint dispatching across inspect, probe-sounds, jlens, fix/edit, diff, verify, audit-ane, and
-    the distill-ane / raw-weights / cma-es entrypoints of their modules (which write their own reports)."""
+    the distill-ane / raw-weights / cma-es / pipeline entrypoints of their modules (which write their own reports)."""
     args = build_parser().parse_args(argv)
     cmd = Command(args.command)
     exit_code = 0
@@ -395,6 +404,8 @@ def main(argv: list[str] | None = None) -> int:
             return raw_weights.run_raw_weights_args(args)
         case Command.CMA_ES:
             return cma_es.run_cma_es_args(args)
+        case Command.PIPELINE:
+            return pipeline.run_pipeline_args(args)
         case Command.INSPECT:
             payload = run_inspect(args.model, arch=Arch(args.arch))
             _print_inspect(payload)
@@ -427,6 +438,7 @@ def main(argv: list[str] | None = None) -> int:
                 center_softmax=args.center_softmax,
                 fourier_symmetrize=args.fourier_symmetrize,
                 canonicalize_ane=args.canonicalize_ane,
+                canonicalize_pre_distill=args.canonicalize_pre_distill,
                 balance_residual=args.balance_residual,
                 residual_layer_sum_x2=residual_sum_x2,
                 residual_layer_min_var=residual_min_var,

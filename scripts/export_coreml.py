@@ -185,6 +185,7 @@ def write_cpu_head(safetensors_path: Path, out_path: Path) -> int:
                     raise ValueError(f"{k}: non-finite CPU head tensor")
                 cpu_tensors[k] = arr
     save_file(cpu_tensors, str(out_path))
+    os.chmod(out_path, 0o644)
     return len(cpu_tensors)
 
 

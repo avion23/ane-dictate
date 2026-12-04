@@ -462,11 +462,11 @@ def test_cma_es_refines_mock_head_and_reverts_without_validation_gain() -> None:
 
 def test_head_param_space_default_box_bounds_every_coordinate() -> None:
     space = HeadParamSpace(token_ids=(_WORD_TOKENS[0], _WORD_TOKENS[1]))
-    assert (space.max_abs_blank, space.max_abs_duration, space.max_abs_token) == (0.40, 0.35, 0.75)
+    assert (space.max_abs_blank, space.max_abs_duration, space.max_abs_token) == (0.15, 0.35, 0.75)
     assert (cma_es.DEFAULT_MAX_ABS_BLANK, cma_es.DEFAULT_MAX_ABS_DURATION, cma_es.DEFAULT_MAX_ABS_TOKEN) == (
-        0.40, 0.35, 0.75,
+        0.15, 0.35, 0.75,
     )  # fmt: skip
-    assert space.upper.tolist() == [0.25, 0.25, 0.40, 0.35, 0.35, 0.35, 0.35, 0.35, 0.75, 0.75]
+    assert space.upper.tolist() == [0.25, 0.25, 0.15, 0.35, 0.35, 0.35, 0.35, 0.35, 0.75, 0.75]
     assert space.upper.shape == (space.dim,) == space.sigma_scale.shape
     # One sigma is the same fraction of every coordinate's bound, so the search box is a cube in z = x / scale.
     assert np.allclose(space.upper / space.sigma_scale, 0.75) and space.sigma_scale.max() == 1.0
@@ -478,7 +478,7 @@ def test_head_param_space_default_box_bounds_every_coordinate() -> None:
                 HeadParamSpace(**{field: bad})
 
     # A head whose <blank> sits 4 logits above every token: the best the default box allows is a token logit of
-    # 5 * e^0.25 + 0.75 = 7.17 against a blank of 9 - 0.40 = 8.6. CMA-ES cannot leave the box, so every point it
+    # 5 * e^0.25 + 0.75 = 7.17 against a blank of 9 - 0.15 = 8.85. CMA-ES cannot leave the box, so every point it
     # evaluates and the one it returns are inside it, validation does not improve, and nothing is committed.
     head = TdtHead.from_weights(_toy_weights(9.0))
     fit = _toy_calib([[0, 1, 2], [3, 4, 0], [1, 1, 3]])
@@ -497,12 +497,12 @@ def test_head_param_space_default_box_bounds_every_coordinate() -> None:
         boxed = refine_head(space, head, _PIECES, fit, val, max_evals=300, sigma0=0.5, seed=11)
     evaluated = np.concatenate(seen, axis=0)
     assert evaluated.shape[0] >= 300 and np.all(np.abs(evaluated) <= space.upper + 1e-12)
-    assert np.max(np.abs(evaluated[:, 2])) == pytest.approx(0.40)  # the search did press against the blank bound
+    assert np.max(np.abs(evaluated[:, 2])) == pytest.approx(0.15)  # the search did press against the blank bound
     assert np.all(np.abs(boxed.cma.x_best * space.sigma_scale) <= space.upper + 1e-12)
     assert not boxed.committed and np.array_equal(boxed.x, np.zeros(space.dim))
     assert boxed.val_after.deletions == boxed.val_before.deletions == 6
     report = boxed.to_dict(space, _PIECES)
-    assert report["max_abs_x"]["blank"] == 0.40 and report["max_abs_x"]["duration:0"] == 0.35
+    assert report["max_abs_x"]["blank"] == 0.15 and report["max_abs_x"]["duration:0"] == 0.35
     assert report["max_abs_x"]["log_s_enc"] == 0.25 and max(report["max_abs_x"].values()) == 0.75
     assert report["val_after"]["norm_wer_pct"] == 100.0
 

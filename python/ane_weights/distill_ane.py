@@ -27,8 +27,15 @@ import numpy as np
 from mlx.utils import tree_map
 from scipy.signal import butter, fftconvolve, sosfilt
 
-from ane_weights.audio import compute_mel, read_wav_f32
+from ane_weights.audio import (
+    QUIET_SPEECH_RMS_DBFS,
+    build_stress_audio_clips,
+    compute_mel,
+    quiet_speech_copy,
+    read_wav_f32,
+)
 from ane_weights.gauges import apply_residual_scale_gauge, residual_stream_alphas
+from ane_weights.geometry import checkpoint_health_stats
 from ane_weights.gptq import (
     compute_parakeet_outlier_sets,
     discover_wav_paths,
@@ -68,7 +75,12 @@ from ane_weights.safetensors_io import (
     resolve_safetensors_path,
     save_safetensors_numpy,
 )
-from ane_weights.transforms import apply_fix_pipeline, measure_residual_ln_stats
+from ane_weights.transforms import (
+    apply_fix_pipeline,
+    measure_residual_ln_stats,
+    recanonicalize_and_regauge,
+    residual_gauge_report,
+)
 from ane_weights.types import (
     BLANK_ID,
     D_MODEL,
@@ -1437,6 +1449,75 @@ class MuonHybridOptimizer:
         params.update(new_params)
 
 
+# Quiet (-52 dBFS) augmentation: every QUIET_TRAIN_STRIDE-th corpus clip is trained on a second time at that
+# level, and the first QUIET_PROBE_CLIPS clips are measured at it when the residual scales are derived.
+QUIET_TRAIN_STRIDE = 4
+QUIET_PROBE_CLIPS = 4
+# sum(x^2) the residual gauge of the student aims for at every unguarded LayerNorm input: 16x under the
+# accumulator limit, so the LayerNorm barrier of the loss (10,000) starts inactive.
+DISTILL_TARGET_SUM_X2 = 2000.0
+
+
+def _recanonicalize_trained(
+    trained_unscaled: dict[str, np.ndarray],
+    as_trained: dict[str, np.ndarray],
+    stale_alphas: Sequence[float],
+    probe_clips: Sequence[np.ndarray],
+    *,
+    min_alpha_l0: float | None,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Post-distillation normalization: algebraic gauges on the trained weights, then freshly measured alphas.
+
+    Returns the final weights and the `post_distill` report. The residual statistics are measured on the
+    unscaled weights with the reference LayerNorm, as trained (what the stale alphas scale) and after the
+    centering (what the fresh alphas scale); the scale gauge multiplies each layer's sum(x^2) by alpha^2
+    exactly, so the sums either set of alphas leaves are those measurements times alpha^2. The Pre-LN column gauge is
+    left out: it rescales input columns of matrices the student was just trained to quantize row by row.
+    """
+    stale_sums, _ = measure_residual_ln_stats(trained_unscaled, probe_clips)
+    final_weights, steps = recanonicalize_and_regauge(
+        trained_unscaled,
+        lambda w: measure_residual_ln_stats(w, probe_clips),
+        target_sum_x2=DISTILL_TARGET_SUM_X2,
+        min_alpha_l0=min_alpha_l0,
+        balance_pre_ln=False,
+    )
+    gauge = residual_gauge_report(steps).metrics
+    fresh_alphas = [float(a) for a in gauge["alphas"]]
+    per_layer = [
+        {
+            "layer": int(rec["layer"]),
+            "alpha_stale": float(a_old),
+            "alpha_fresh": float(rec["alpha"]),
+            "sum_x2_stale_alpha": float(s_old) * float(a_old) ** 2,
+            "sum_x2_fresh_alpha": float(rec["sum_x2_after"]),
+        }
+        for rec, a_old, s_old in zip(gauge["per_layer"], stale_alphas, stale_sums, strict=True)
+    ]
+    # Layer 0 keeps its peak guard when its scale is clamped, so the bound that matters is over the others.
+    unguarded = per_layer[1:] if min_alpha_l0 is not None else per_layer
+    report = {
+        "probe_clips": len(probe_clips),
+        "target_sum_x2": DISTILL_TARGET_SUM_X2,
+        "alphas_stale": [round(float(a), 6) for a in stale_alphas],
+        "alphas_fresh": [round(a, 6) for a in fresh_alphas],
+        "max_abs_log_alpha_ratio": max(
+            abs(math.log(r["alpha_fresh"] / r["alpha_stale"])) for r in per_layer
+        ),
+        "max_unguarded_sum_x2_stale_alpha": max(r["sum_x2_stale_alpha"] for r in unguarded),
+        "max_unguarded_sum_x2_fresh_alpha": max(r["sum_x2_fresh_alpha"] for r in unguarded),
+        "layers_needing_ln_guard": gauge["layers_needing_ln_guard"],
+        "per_layer": per_layer,
+        "gauge_steps": [
+            {"name": s.name, "rel_l2_weight_delta": s.rel_l2_weight_delta, "changed_tensors": len(s.changed_tensors)}
+            for s in steps
+        ],
+        "stats_as_trained": checkpoint_health_stats(as_trained),
+        "stats_final": checkpoint_health_stats(final_weights),
+    }
+    return final_weights, report
+
+
 def distill_parakeet_ane_q4(
     src_model_dir: Path,
     out_model_dir: Path,
@@ -1462,8 +1543,25 @@ def distill_parakeet_ane_q4(
     precision: str = "q4",
     min_alpha_l0: float | None = None,
     optimizer_name: str = "adamw",
+    post_canonicalize: bool = True,
 ) -> dict[str, Any]:
     """Runs end-to-end MLX ANE-STE self-distillation and saves the conditioned checkpoint.
+
+    Order of operations, each on the output of the one before:
+
+      1. lossless canonical form of the source (`apply_fix_pipeline(canonicalize_pre_distill=True)`): every
+         algebraic gauge, no weight clipping before training;
+      2. corpus, plus -52 dBFS copies of every fourth clip, so the student is also matched to the teacher on
+         soft-spoken input, and quiet copies among the norm probes, so the LayerNorm-epsilon floor of the
+         residual gauge sees the variances quiet speech produces;
+      3. residual-stream scales alpha measured on the canonical weights; training runs with them folded in;
+      4. STE training;
+      5. with `post_canonicalize` (default): the algebraic gauges again on the trained unscaled weights, then
+         alpha measured afresh on the 0 dBFS stress clips and the norm probes. Gradient updates move the
+         residual stream, so the pre-training alpha no longer puts sum(x^2) where it was asked to; the report's
+         `post_distill` holds both sets of scales, the sums they leave and the checkpoint statistics before and
+         after. `post_canonicalize=False` saves the weights exactly as trained (pre-training alpha applied),
+         for a caller that measures them first and re-canonicalizes itself.
 
     `precision` selects the student's weight quantizer: "q4" (group-32 LUT, protected layers INT8) or "q8"
     (per-row INT8 everywhere except the FP16-kept outliers). `min_alpha_l0` clamps the residual gauge of
@@ -1483,16 +1581,19 @@ def distill_parakeet_ane_q4(
         raise ValueError("Refusing to overwrite source model directory")
     out_path.mkdir(parents=True, exist_ok=True)
 
-    # 1. Start from canonicalized gauge checkpoint (zero-mean residual, balanced conv-BN & MHA, Q8-clipped)
+    # 1. Start from the lossless canonical form of the source. Always rebuilt: a directory left by an interrupted
+    #    run belongs to whatever source and preset that run had.
     canon_dir = out_path / "_canon_init"
-    if not (canon_dir / "model.safetensors").is_file():
-        apply_fix_pipeline(src_path, canon_dir, canonicalize_ane=True)
+    if canon_dir.exists():
+        shutil.rmtree(canon_dir)
+    apply_fix_pipeline(src_path, canon_dir, canonicalize_pre_distill=True)
 
     # 2. Load/generate unlabeled distillation corpus + multi-sentence pairs for T=32..112 coverage
     clips = generate_distill_corpus(corpus_dir, num_clips=num_clips, seed=seed)
     if not clips:
         raise ValueError(f"No clips loaded or synthesized from {corpus_dir}")
-    train_clips = list(clips)
+    quiet_train = [quiet_speech_copy(c) for c in clips[::QUIET_TRAIN_STRIDE]]
+    train_clips = list(clips) + quiet_train
     max_pair_samples = int(24.0 * RATE)
     pair_limit = min(64 if len(clips) >= 200 else 32, len(clips) - 1)
     for j in range(0, pair_limit, 2):
@@ -1507,12 +1608,13 @@ def distill_parakeet_ane_q4(
     stress_clip_b[int(1.2 * RATE) : int(1.2 * RATE) + 32] = -1.0
     stress_clip_b += 0.01 * rng.standard_normal(len(stress_clip_b)).astype(np.float32)
     stress_clip_b = np.clip(stress_clip_b, -1.0, 1.0).astype(np.float32)
-    norm_probe_clips = clips[:12] + [stress_clip_a, stress_clip_b]
+    quiet_probes = [quiet_speech_copy(c) for c in clips[:QUIET_PROBE_CLIPS]]
+    norm_probe_clips = clips[:12] + quiet_probes + [stress_clip_a, stress_clip_b]
 
-    # 3. Algebraic residual-stream scaling gauge so sum(x^2) starts well below 10,000 everywhere
+    # 3. Residual-stream scaling gauge so sum(x^2) starts well below 10,000 everywhere
     init_weights = load_safetensors_numpy(resolve_safetensors_path(canon_dir))
     alphas = compute_residual_scale_alphas(
-        init_weights, norm_probe_clips, target_sum_x2=2000.0, min_alpha_l0=min_alpha_l0
+        init_weights, norm_probe_clips, target_sum_x2=DISTILL_TARGET_SUM_X2, min_alpha_l0=min_alpha_l0
     )
     cond_weights = apply_residual_scale_gauge(init_weights, alphas)
 
@@ -1770,9 +1872,30 @@ def distill_parakeet_ane_q4(
 
     student_train_s = round(time.perf_counter() - t_train0, 2)
 
-    # Export trained unscaled params and apply the exact residual alphas so saved checkpoint matches student_forward!
+    # The trained function is the unscaled parameters under the pre-training alphas: that is what student_forward
+    # evaluated. It is saved as is only on request; by default the gauges are re-established on what training
+    # produced.
     trained_unscaled = _export_student_params(init_weights, params)
-    final_weights = apply_residual_scale_gauge(trained_unscaled, alphas)
+    cap_mlx_cache(clear=True)
+    as_trained = apply_residual_scale_gauge(trained_unscaled, alphas)
+    post_distill: dict[str, Any] | None = None
+    if post_canonicalize:
+        probes = [clip["audio"] for clip in build_stress_audio_clips(None)] + norm_probe_clips
+        final_weights, post_distill = _recanonicalize_trained(
+            trained_unscaled, as_trained, alphas, probes, min_alpha_l0=min_alpha_l0
+        )
+    else:
+        final_weights = as_trained
+    del trained_unscaled, as_trained
+    final_q8, final_q4 = compute_parakeet_outlier_sets(final_weights, precision)
+    if precision == "q8":
+        final_q4 = set(expected_parakeet_linear_ops()) - final_q8
+    outlier_drift = {
+        "fp16_kept_ops_trained_with": len(q8_set),
+        "fp16_kept_ops_final": len(final_q8),
+        "fp16_kept_ops_changed": sorted(q8_set ^ final_q8),
+        "promoted_ops_changed": sorted(q4_set ^ final_q4),
+    }
     if canon_dir.exists():
         shutil.rmtree(canon_dir)
     save_safetensors_numpy(out_path / "model.safetensors", final_weights)
@@ -1795,6 +1918,12 @@ def distill_parakeet_ane_q4(
         "optimizer": optimizer_name,
         "min_alpha_l0": min_alpha_l0,
         "ln_guard": ln_guard.value,
+        "quiet_rms_dbfs": QUIET_SPEECH_RMS_DBFS,
+        "num_quiet_train_clips": len(quiet_train),
+        "num_norm_probe_clips": len(norm_probe_clips),
+        "post_canonicalize": post_canonicalize,
+        "post_distill": post_distill,
+        "outlier_set_drift": outlier_drift,
         "history": history,
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }

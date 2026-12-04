@@ -168,8 +168,10 @@ def test_optimize_q8_row_clipping_reduces_outlier_rel_l2() -> None:
 
 def test_calibrate_filler_margins_adjusts_only_blank_and_fillers() -> None:
     pieces = [f"tok_{i}" for i in range(VOCAB)]
-    pieces[10] = "\u2581Yeah"
-    pieces[20] = "\u2581um"
+    pieces[10] = "\u2581uh"
+    pieces[20] = "\u2581Oh"
+    pieces[30] = "\u2581um"  # first piece of "umbrella": not a filler candidate, must not move
+    pieces[40] = "\u2581ye"  # first piece of "year"
     bias = np.zeros(VOCAB + 6, dtype=np.float32)
     weights = {"joint.joint_net.2.bias": bias.copy()}
 
@@ -180,9 +182,9 @@ def test_calibrate_filler_margins_adjusts_only_blank_and_fillers() -> None:
     assert out_b[BLANK_ID] == pytest.approx(1.25)
     assert out_b[10] == pytest.approx(-0.5)
     assert out_b[20] == pytest.approx(-0.5)
-    assert out_b[30] == pytest.approx(0.0)
+    assert out_b[30] == 0.0 and out_b[40] == 0.0 and out_b[50] == 0.0
     assert out_b[BLANK_ID + 1] == pytest.approx(0.0)
-    assert set(report.metrics["filler_tokens_adjusted"]) == {"\u2581Yeah", "\u2581um"}
+    assert set(report.metrics["filler_tokens_adjusted"]) == {"\u2581uh", "\u2581Oh"}
 
 
 def test_diff_checkpoints_synthetic_safetensors(tmp_path: Path) -> None:
@@ -282,7 +284,7 @@ def test_cli_module_subcommands_share_one_argument_definition(
             build_parser().parse_args([cmd.value])  # required arguments are required through either door
 
     args_cma = build_parser().parse_args(["cma-es", "--model", "/m", "--out", "/o", "--manifest", "/x.json"])
-    assert (args_cma.max_abs_blank, args_cma.max_abs_duration, args_cma.max_abs_token) == (0.40, 0.35, 0.75)
+    assert (args_cma.max_abs_blank, args_cma.max_abs_duration, args_cma.max_abs_token) == (0.15, 0.35, 0.75)
     monkeypatch.undo()
     # A patch-applying raw-weights run without --out is a usage error before any file is read.
     assert raw_weights.main(["--model", "/nonexistent", "--manifest", "/x.json", "--patch-json", "/p.json"]) == 2

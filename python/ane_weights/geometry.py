@@ -420,8 +420,29 @@ def analyze_checkpoint_stats(
     }
 
 
+HEALTH_STAT_KEYS: tuple[str, ...] = ("q8_outlier_matrices", "median_abs_mean", "median_kurtosis", "median_gini")
+HEALTH_SOFTMAX_KEYS: tuple[str, ...] = ("tok_weight_mean", "blank_bias")
+
+
+def checkpoint_health_stats(weights: dict[str, np.ndarray]) -> dict[str, Any]:
+    """The scalars of `analyze_checkpoint_stats(compute_svd=False)` a pipeline stage is compared on.
+
+    `tok_weight_mean` and `blank_bias` are None for a checkpoint whose joint output layer does not have the
+    Parakeet layout (no `softmax_health`).
+    """
+    stats = analyze_checkpoint_stats(weights, compute_svd=False)
+    softmax = stats["softmax_health"]
+    return {
+        **{key: stats[key] for key in HEALTH_STAT_KEYS},
+        **{key: softmax.get(key) for key in HEALTH_SOFTMAX_KEYS},
+    }
+
+
 __all__ = [
+    "HEALTH_SOFTMAX_KEYS",
+    "HEALTH_STAT_KEYS",
     "analyze_checkpoint_stats",
+    "checkpoint_health_stats",
     "ane_q8_quantize_rows",
     "ane_q8_row_rel_l2",
     "cosine_sim",
