@@ -11,6 +11,8 @@
 
 namespace dictate::parakeet {
 
+class HotwordTrie;
+
 // Prediction, joint, and TDT decoding geometry of parakeet-tdt-0.6b-v3.
 inline constexpr int pred_dim = 640, joint_dim = 640, vocab = 8192, blank = vocab, lstm_layers = 2;
 inline constexpr std::array<int, 5> durations{0, 1, 2, 3, 4};
@@ -40,8 +42,9 @@ struct Token {
 };
 
 // Greedy TDT decoding over enc [t][joint_dim], recording frame end (at most t), the winning token's softmax
-// probability, and its margin over the runner-up.
-std::vector<Token> decode_greedy(const TdtDecoder &decoder, const float *enc, int t, size_t lanes);
+// probability, and its margin over the runner-up. Optionally applies hotword shallow fusion when `hotwords` is non-empty.
+std::vector<Token> decode_greedy(const TdtDecoder &decoder, const float *enc, int t, size_t lanes,
+                                 const HotwordTrie *hotwords = nullptr);
 
 // Reads the 8192 SentencePiece pieces from tokenizer.vocab.
 std::vector<std::string> read_pieces(const std::string &path);

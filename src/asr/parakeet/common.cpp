@@ -85,13 +85,22 @@ CpuHead load_cpu_head(const std::string &path) {
 ParakeetBackend::ParakeetBackend(TdtDecoder decoder, std::vector<std::string> pieces)
     : decoder_(std::move(decoder)), pieces_(std::move(pieces)), lanes_(simd::perf_lanes()) {}
 
+void ParakeetBackend::set_vocab(const std::string &vocab_path) {
+    if (vocab_path.empty()) {
+        hotwords_ = HotwordTrie{};
+        return;
+    }
+    hotwords_.compile(pieces_, load_vocab_config(vocab_path));
+}
+
 std::vector<Word> ParakeetBackend::transcribe_words(const float *samples, size_t n, Language language) {
     const float *enc = nullptr;
     const int valid_t = encode_piece(samples, n, enc);
     if (valid_t <= 0)
         return {};
     const auto start = Clock::now();
-    auto words = detokenize_words(pieces_, decode_greedy(decoder_, enc, valid_t, lanes_), language);
+    auto words = detokenize_words(pieces_, decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_), language);
+    hotwords_.apply_replacements(words);
     timing_.decoder_ms += ms_since(start);
     return words;
 }

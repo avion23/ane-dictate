@@ -38,6 +38,7 @@ int main() try {
             "lang = 'de'\n"
             "model = \"~/Library/Application Support/ane-dictate/model#1\"\n"
             "socket = ~/run/dictate.sock\n"
+            "vocab = ~/vocab.json\n"
             "hotkey = false\r\n");
         const auto c = dictate::parse_config(in, "cfg", "/Users/alice");
         check(c.loaded && c.path == "cfg", "loaded metadata");
@@ -46,6 +47,7 @@ int main() try {
         check(c.lang && *c.lang == "de", "lang single-quoted");
         check(c.model && *c.model == "/Users/alice/Library/Application Support/ane-dictate/model#1", "model ~ expand");
         check(c.socket && *c.socket == "/Users/alice/run/dictate.sock", "socket ~ expand");
+        check(c.vocab && *c.vocab == "/Users/alice/vocab.json", "vocab ~ expand");
         check(c.hotkey && !*c.hotkey, "hotkey false");
     }
     check_throws("badline\n", "test.conf:1: expected 'key = value'");
@@ -63,6 +65,7 @@ int main() try {
     check_throws(" = q8\n", "test.conf:1: empty key or value");
     // Without a home directory "~/" cannot be expanded and must not become a directory literally named "~".
     check_throws("socket = ~/run/dictate.sock\n", "test.conf:1: cannot expand '~' without HOME", "");
+    check_throws("vocab = ~/vocab.txt\n", "test.conf:1: cannot expand '~' without HOME", "");
     check_throws("model = ~\n", "test.conf:1: cannot expand '~' without HOME", "");
     {
         std::istringstream in("model = /Users/bob's models/it's # trailing comment\n"
@@ -126,6 +129,37 @@ int main() try {
     }
     for (const char *bad : {"-1", "-0", "+5", "1.5", "5m", "0x10", "1e3", " ", "4294967296", "99999999999999999999"})
         check_throws(std::string("max_minutes = '") + bad + "'\n", "max_minutes expects a whole number");
+
+    // default_vocab_path auto-discovers vocab.json then vocab.txt under XDG_CONFIG_HOME or HOME/.config.
+    {
+        const auto xdg_root = std::filesystem::temp_directory_path() / "ane-dictate-xdg-vocab-test";
+        std::filesystem::remove_all(xdg_root);
+        const auto app_dir = xdg_root / "ane-dictate";
+        std::filesystem::create_directories(app_dir);
+
+        const char *prev_xdg = std::getenv("XDG_CONFIG_HOME");
+        const std::string saved_xdg = prev_xdg ? prev_xdg : "";
+        setenv("XDG_CONFIG_HOME", xdg_root.c_str(), 1);
+        check(dictate::default_vocab_path().empty(), "empty when no vocab file exists");
+
+        {
+            std::ofstream out(app_dir / "vocab.txt");
+            out << "Kubernetes\n";
+        }
+        check(dictate::default_vocab_path() == (app_dir / "vocab.txt").string(), "discovers vocab.txt");
+
+        {
+            std::ofstream out(app_dir / "vocab.json");
+            out << "{}\n";
+        }
+        check(dictate::default_vocab_path() == (app_dir / "vocab.json").string(), "prefers vocab.json over vocab.txt");
+
+        if (prev_xdg)
+            setenv("XDG_CONFIG_HOME", saved_xdg.c_str(), 1);
+        else
+            unsetenv("XDG_CONFIG_HOME");
+        std::filesystem::remove_all(xdg_root);
+    }
 
     // Backend, precision, and language enum parsers.
     check(dictate::parse_backend("parakeet-ane") == dictate::Backend::parakeet_ane, "parse parakeet-ane");

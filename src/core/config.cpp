@@ -63,7 +63,7 @@ Config parse_config(std::istream &in, const std::string &origin, const std::stri
         std::string val;
         try {
             val = parse_value(trim(stripped.substr(eq + 1)));
-            if (key == "model" || key == "socket")
+            if (key == "model" || key == "socket" || key == "vocab")
                 val = expand_home(std::move(val), home);
         } catch (const std::runtime_error &e) {
             throw bad_line(origin, line, e.what());
@@ -80,6 +80,8 @@ Config parse_config(std::istream &in, const std::string &origin, const std::stri
             c.model = val;
         else if (key == "socket")
             c.socket = val;
+        else if (key == "vocab")
+            c.vocab = val;
         else if (key == "hotkey") {
             if (val == "true" || val == "1" || val == "yes")
                 c.hotkey = true;
@@ -126,5 +128,24 @@ Config load_config() {
     if (!file || !std::filesystem::is_regular_file(path, ec))
         throw std::runtime_error(path + ": cannot open config file");
     return parse_config(file, path, home);
+}
+
+std::string default_vocab_path() {
+    const std::string xdg = env_str("XDG_CONFIG_HOME");
+    const std::string home = env_str("HOME");
+    std::string dir;
+    if (!xdg.empty())
+        dir = xdg + "/ane-dictate";
+    else if (!home.empty())
+        dir = home + "/.config/ane-dictate";
+    else
+        return {};
+    std::error_code ec;
+    for (const char *name : {"/vocab.json", "/vocab.txt"}) {
+        const std::string candidate = dir + name;
+        if (std::filesystem::is_regular_file(candidate, ec))
+            return candidate;
+    }
+    return {};
 }
 } // namespace dictate

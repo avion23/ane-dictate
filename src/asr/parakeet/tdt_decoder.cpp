@@ -1,5 +1,6 @@
 #include "asr/parakeet/tdt_decoder.hpp"
 #include "asr/parakeet/frontend.hpp"
+#include "asr/parakeet/hotwords.hpp"
 
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
@@ -189,7 +190,7 @@ struct Hypothesis {
     std::array<float, pred_dim> embed_row{}; // the start symbol embeds to zeros
     std::array<float, joint_dim> pred{};
     std::vector<Token> tokens;
-    int step = 0, symbols = 0;
+    int step = 0, symbols = 0, trie_state = 0;
     bool stale = true; // pred is behind the last emitted token
 };
 
@@ -210,7 +211,8 @@ struct Scratch {
 
 // Runs the joint network for `hyp` at its frame. The softmax over 8193 logits is only paid for when a token wins,
 // the case whose probability is used.
-Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes) {
+Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes,
+                 const HotwordTrie *hotwords) {
     if (hyp.stale)
         predict_step(d, hyp.embed_row.data(), hyp.h.data(), hyp.c.data(), hyp.pred.data(), lanes);
     hyp.stale = false;
@@ -223,6 +225,8 @@ Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch
                 s.hidden.data(), 1, 0.f, s.dur_logits.data(), 1);
     for (size_t di = 0; di < durations.size(); ++di)
         s.dur_logits[di] += d.dur_b[di];
+    if (hotwords && !hotwords->empty())
+        hotwords->apply_logits(hyp.trie_state, s.logits.data(), vocab + 1);
     float best = 0;
     vDSP_Length id_at = 0;
     vDSP_maxvi(s.logits.data(), 1, &best, &id_at, vocab + 1);
@@ -265,11 +269,13 @@ Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch
 }
 
 // Moves `hyp` on by emission `e` in a clip of `t` frames.
-void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int t) {
+void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int t, const HotwordTrie *hotwords) {
     if (e.id != blank) {
         hyp.tokens.push_back({e.id, hyp.step, std::min(hyp.step + std::max(e.skip, 1), t), e.prob, e.margin});
         f16_to_f32(d.embed.data() + size_t(e.id) * pred_dim, hyp.embed_row.data(), pred_dim);
         hyp.stale = true;
+        if (hotwords && !hotwords->empty())
+            hyp.trie_state = hotwords->advance(hyp.trie_state, e.id);
     }
     // A blank with duration 0 changes no state, so re-evaluating the frame would only repeat it max_symbols
     // times; advance one frame at once (as NeMo's greedy TDT does).
@@ -329,7 +335,8 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
 }
 } // namespace
 
-std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, size_t lanes) {
+std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, size_t lanes,
+                                 const HotwordTrie *hotwords) {
     if (!valid_decoder(d))
         throw std::invalid_argument("parakeet: invalid TDT decoder weights");
     if (t < 0 || (t > 0 && !enc))
@@ -339,7 +346,7 @@ std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, s
     Hypothesis hyp;
     Scratch scratch;
     while (hyp.step < t)
-        take(d, hyp, emit_at(d, enc, hyp, scratch, lanes), t);
+        take(d, hyp, emit_at(d, enc, hyp, scratch, lanes, hotwords), t, hotwords);
     return std::move(hyp.tokens);
 }
 

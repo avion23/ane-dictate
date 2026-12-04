@@ -3,6 +3,7 @@
 #define ACCELERATE_NEW_LAPACK
 #endif
 #include "asr/parakeet/common.hpp"
+#include "asr/parakeet/hotwords.hpp"
 #include "asr/parakeet/mil_blob.hpp"
 #include "asr/parakeet/mil_ir.hpp"
 #include "asr/whistle/frontend.cpp"
@@ -20,6 +21,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1407,6 +1409,273 @@ void test_backend() {
     check(throws<std::invalid_argument>([&] { (void)backend.words(clip, dictate::Language::en); }),
           "non-finite frames are refused");
 }
+
+void test_vocab_config() {
+    // 1. Plain-text parser: comments, blank lines, default/explicit boost, literal '+', replacements.
+    {
+        std::istringstream in(
+            "# User custom vocabulary\n"
+            "\n"
+            "  Kubernetes  \n"
+            "Anthropic +3.5\n"
+            "C++\n"
+            "kuber netes => Kubernetes\n"
+            "see sharp => C# +4.25\n");
+        const auto cfg = pk::parse_vocab_config(in, "vocab.txt");
+        check(cfg.default_boost == 2.5f, "default boost is 2.5");
+        check(cfg.hotwords.size() == 5, "5 hotwords including replacement targets");
+        check(cfg.hotwords[0].phrase == "Kubernetes" && cfg.hotwords[0].boost == 2.5f, "default boost applied");
+        check(cfg.hotwords[1].phrase == "Anthropic" && cfg.hotwords[1].boost == 3.5f, "explicit boost parsed");
+        check(cfg.hotwords[2].phrase == "C++" && cfg.hotwords[2].boost == 2.5f, "C++ without space stays literal");
+        check(cfg.hotwords[3].phrase == "Kubernetes" && cfg.hotwords[3].boost == 2.5f, "replacement auto-registers");
+        check(cfg.hotwords[4].phrase == "C#" && cfg.hotwords[4].boost == 4.25f, "replacement with boost");
+        check(cfg.replacements.size() == 2 && cfg.replacements[0].first == "kuber netes" &&
+                  cfg.replacements[0].second == "Kubernetes",
+              "replacement pair stored");
+    }
+    for (const char *bad : {"=> Right\n", "wrong =>\n", "foo +\n", "foo +abc\n", "foo +-1\n", "foo +nan\n",
+                            "a => b => c\n"}) {
+        std::istringstream in(bad);
+        check(throws<std::runtime_error>([&] { (void)pk::parse_vocab_config(in, "bad.txt"); }),
+              "malformed plain-text vocab throws");
+    }
+
+    // 2. JSON parser: unordered keys, string/object hotwords, escapes, replacements, strict errors.
+    {
+        std::istringstream in(R"({
+            "hotwords": [
+                "macOS",
+                {"phrase": "Kubernetes", "boost": 5.0},
+                {"phrase": "caf\u00e9"}
+            ],
+            "replacements": {
+                "kube ctl": "kubectl",
+                "an thropic": "Anthropic"
+            },
+            "boost": 3.25
+        })");
+        const auto cfg = pk::parse_vocab_config(in, "vocab.json");
+        check(cfg.default_boost == 3.25f, "JSON boost applied regardless of key order");
+        check(cfg.hotwords.size() == 5, "3 hotwords + 2 replacement targets");
+        check(cfg.hotwords[0].phrase == "macOS" && cfg.hotwords[0].boost == 3.25f, "string hotword uses root boost");
+        check(cfg.hotwords[1].phrase == "Kubernetes" && cfg.hotwords[1].boost == 5.0f, "object hotword boost");
+        check(cfg.hotwords[2].phrase == "caf\xC3\xA9" && cfg.hotwords[2].boost == 3.25f, "JSON \\uXXXX escape");
+        check(cfg.replacements.size() == 2 && cfg.replacements[0].first == "kube ctl" &&
+                  cfg.replacements[0].second == "kubectl",
+              "JSON replacement");
+    }
+    for (const char *bad_json : {
+             R"([1, 2])",
+             R"({"boost": -1})",
+             R"({"boost": "2.5"})",
+             R"({"boost": 2.5, "boost": 3.0})",
+             R"({"unknown": 1})",
+             R"({"hotwords": [123]})",
+             R"({"hotwords": [""]})",
+             R"({"hotwords": [{"boost": 2.0}]})",
+             R"({"hotwords": ["ok",]})",
+             R"({"replacements": {"a": ""}})",
+             R"({"hotwords": ["\uD800"]})",
+             R"({"boost": 1.0} trailing)",
+         }) {
+        std::istringstream in(bad_json);
+        check(throws<std::runtime_error>([&] { (void)pk::parse_vocab_config(in, "bad.json", true); }),
+              "malformed JSON vocab throws");
+    }
+
+    // 3. load_vocab_config file I/O.
+    const auto tmp_json = std::filesystem::temp_directory_path() / "ane-dictate-vocab-cfg-test.json";
+    {
+        std::ofstream out(tmp_json);
+        out << R"({"boost": 2.0, "hotwords": ["FastConformer"]})";
+    }
+    const auto loaded = pk::load_vocab_config(tmp_json.string());
+    check(loaded.default_boost == 2.0f && loaded.hotwords.size() == 1 && loaded.hotwords[0].phrase == "FastConformer",
+          "load_vocab_config reads JSON file");
+    std::filesystem::remove(tmp_json);
+    check(throws<std::runtime_error>([&] { (void)pk::load_vocab_config(tmp_json.string()); }),
+          "missing vocab file throws");
+}
+
+void test_bpe_and_hotword_trie() {
+    // 1. BPE merge order: piece index determines merge priority.
+    {
+        // Pieces: 0..2 control, 3..4 merges (lower index = higher priority), 5..8 single chars + ▁.
+        const std::vector<std::string> pieces = {
+            "<unk>", "<pad>", "<|nospeech|>",
+            "ab",               // 3 (merged first!)
+            "\xE2\x96\x81" "a", // 4
+            "\xE2\x96\x81",     // 5
+            "a",                // 6
+            "b",                // 7
+            "c",                // 8
+        };
+        // For "abc": initial [▁, a, b, c]. Pair ("a","b") -> 3 beats ("▁","a") -> 4! Result: [▁, ab, c] = [5, 3, 8].
+        const auto ids = pk::encode_bpe_phrase(pieces, "abc");
+        check((ids == std::vector<int>{5, 3, 8}), "BPE merge uses lowest piece index priority");
+        check(pk::encode_bpe_phrase(pieces, "a+b").empty(), "unencodable character returns empty");
+        check(pk::encode_bpe_phrase(pieces, "   ").empty(), "whitespace-only returns empty");
+    }
+
+    // 2. Synthetic multi-char vocab fallback (when single characters are absent).
+    {
+        const std::vector<std::string> pieces = {"\xE2\x96\x81Kube", "rnetes", "\xE2\x96\x81Ist", "io"};
+        const auto ids = pk::encode_bpe_phrase(pieces, "Kubernetes Istio");
+        check((ids == std::vector<int>{0, 1, 2, 3}), "longest-match fallback encodes multi-word phrase");
+    }
+
+    // 3. If the real Parakeet tokenizer.vocab is installed on this host, verify exact SentencePiece BPE parity.
+    if (const char *home = std::getenv("HOME")) {
+        const auto real_vocab =
+            std::filesystem::path(home) / "Library/Application Support/ane-dictate/parakeet/tokenizer.vocab";
+        if (std::filesystem::is_regular_file(real_vocab)) {
+            const auto real_pieces = pk::read_pieces(real_vocab.string());
+            check((pk::encode_bpe_phrase(real_pieces, "Kubernetes") == std::vector<int>{3363, 748, 1999, 283}),
+                  "real tokenizer.vocab Kubernetes BPE");
+            check((pk::encode_bpe_phrase(real_pieces, "San Francisco") == std::vector<int>{5767, 2914, 2018, 923}),
+                  "real tokenizer.vocab San Francisco BPE");
+            check(pk::encode_bpe_phrase(real_pieces, "C++").empty(), "real tokenizer.vocab C++ unencodable");
+        }
+    }
+
+    // 4. Aho-Corasick failure links, boost clamping, and acoustic plausibility gate.
+    {
+        const std::vector<std::string> phrase_pieces = {
+            "\xE2\x96\x81" "alpha", // 0
+            "\xE2\x96\x81" "beta",  // 1
+            "\xE2\x96\x81" "gamma", // 2
+            "\xE2\x96\x81" "delta", // 3
+        };
+        pk::VocabConfig cfg;
+        cfg.hotwords = {{"alpha beta delta", 10.0f}, {"beta gamma", 3.0f}};
+        pk::HotwordTrie trie(phrase_pieces, cfg);
+        check(!trie.empty(), "trie compiled");
+
+        std::array<float, 16> logits{};
+        logits.fill(-20.f);
+        const int blank_idx = 15;
+        logits[blank_idx] = 0.f;
+
+        // At state 0: outgoing edges are 0 ("▁alpha") and 1 ("▁beta").
+        // Token 0 is at -6.0 (just plausible at root), token 1 is at -6.1 (just implausible at root).
+        logits[0] = -6.0f;
+        logits[1] = -6.1f;
+        check(trie.apply_logits(0, logits.data(), 16), "plausible root edge boosted");
+        check(near(logits[0], 0.0f, 1e-5), "boost clamped to 6.0 (-6.0 + 6.0 = 0.0)");
+        check(near(logits[1], -6.1f, 1e-5), "implausible root edge (< blank - 6) untouched");
+
+        // Step 0 -> "▁alpha" -> "▁beta": now at node("▁alpha ▁beta") whose outgoing edge is 3 ("▁delta"), fail is node("▁beta").
+        int s = trie.advance(0, 0);
+        check(s > 0, "entered alpha prefix");
+        s = trie.advance(s, 1);
+        check(s > 0, "entered alpha beta prefix");
+
+        // At state > 0: acoustic plausibility gate is blank - 8.0.
+        logits.fill(-20.f);
+        logits[blank_idx] = 0.f;
+        logits[3] = -7.5f;
+        check(trie.apply_logits(s, logits.data(), 16), "mid-phrase edge >= blank - 8.0 is boosted");
+        check(near(logits[3], -1.5f, 1e-5), "mid-phrase boost applied");
+
+        logits[3] = -8.5f;
+        check(!trie.apply_logits(s, logits.data(), 16), "edge < blank - 8.0 is NOT boosted");
+        check(near(logits[3], -8.5f, 1e-5), "implausible mid-phrase logit untouched");
+
+        // Failure link transition: from node("▁alpha ▁beta"), emitting "▁gamma" (2) follows fail->node("▁beta")->edge 2!
+        // Since "▁beta ▁gamma" is a leaf, it collapses back to root 0.
+        check(trie.advance(s, 2) == 0, "failure link transitions through beta->gamma and resets at leaf");
+    }
+
+    // 5. Decoder integration: hotword promotion vs zero hallucination under blank dominance.
+    {
+        const auto d = feature_decoder();
+        std::vector<std::string> pieces(size_t(pk::vocab), "x");
+        pieces[7] = "\xE2\x96\x81" "ku";
+        pieces[9] = "be";
+        pieces[11] = "\xE2\x96\x81" "other";
+
+        pk::VocabConfig cfg;
+        cfg.hotwords = {{"kube", 4.0f}};
+        const pk::HotwordTrie trie(pieces, cfg);
+        check(!trie.empty(), "kube trie compiled");
+
+        // Without hotwords: frame 0 has blank winning by 2.0 over token 7; frame 1 has blank winning by 2.0 over token 9.
+        std::vector<float> enc(2 * pk::joint_dim, 0.f);
+        set_frame(enc, 0, pk::blank, {{7, 2.0f}});
+        set_frame(enc, 1, pk::blank, {{9, 2.0f}});
+        check(pk::decode_greedy(d, enc.data(), 2, 1).empty(), "without hotword, blank wins both frames");
+
+        // With hotwords: +4.0 boost turns -2.0 gap into +2.0 lead -> emits [7, 9] -> "kube"!
+        const auto promoted = pk::decode_greedy(d, enc.data(), 2, 1, &trie);
+        check(promoted.size() == 2 && promoted[0].id == 7 && promoted[1].id == 9,
+              "hotword trie promotes plausible subword sequence [7, 9]");
+
+        // When blank dominates by > 8 logits (gap = 9.0), ZERO hallucination even with boost 4.0 (or max 6.0).
+        std::vector<float> silent_enc(2 * pk::joint_dim, 0.f);
+        set_frame(silent_enc, 0, pk::blank, {{7, 9.0f}});
+        set_frame(silent_enc, 1, pk::blank, {{9, 9.0f}});
+        check(pk::decode_greedy(d, silent_enc.data(), 2, 1, &trie).empty(),
+              "zero hallucination when blank dominates by > 8 logits");
+    }
+
+    // 6. Post-detokenization replacements and CannedBackend::set_vocab integration.
+    {
+        pk::VocabConfig cfg;
+        cfg.replacements = {
+            {"kube", "Kube"},
+            {"kube ctl", "kubectl"},
+            {"kuber netes", "Kubernetes"},
+            {"see plus plus", "C++"},
+        };
+        const pk::HotwordTrie trie({}, cfg); // empty BPE trie, non-empty replacements
+
+        std::vector<dictate::Word> words = {
+            {"Kube", 100, 200, 0.9f, 0.5f},
+            {"ctl,", 200, 350, 0.8f, 0.2f},
+            {"kuber", 400, 500, 0.7f, 0.4f},
+            {"netes!?", 500, 650, 0.6f, 0.3f},
+            {"kuber,", 700, 800, 0.9f, 0.8f},
+            {"netes", 800, 900, 0.9f, 0.8f},
+            {"SEE", 1000, 1100, 0.9f, 0.7f},
+            {"Plus", 1100, 1200, 0.9f, 0.6f},
+            {"plus.", 1200, 1300, 0.9f, 0.5f},
+        };
+        trie.apply_replacements(words);
+        check(words.size() == 5, "multi-word replacements collapsed");
+        check(words[0].text == "kubectl," && words[0].start_sample == 100 && words[0].end_sample == 350 &&
+                  words[0].margin == 0.2f && near(words[0].confidence, std::sqrt(0.9 * 0.8), 1e-5),
+              "longest match 'kube ctl' preserves comma, span, confidence, margin");
+        check(words[1].text == "Kubernetes!?" && words[1].start_sample == 400 && words[1].end_sample == 650,
+              "multi-word replacement preserves trailing !?");
+        check(words[2].text == "kuber," && words[3].text == "netes",
+              "comma between words blocks multi-word replacement");
+        check(words[4].text == "C++." && words[4].start_sample == 1000 && words[4].end_sample == 1300,
+              "case-insensitive 3-word replacement works even for unencodable C++");
+
+        // End-to-end through ParakeetBackend::set_vocab.
+        std::vector<std::string> pieces(size_t(pk::vocab), "\xE2\x96\x81x");
+        pieces[7] = "\xE2\x96\x81" "ku";
+        pieces[9] = "be";
+        CannedBackend backend(feature_decoder(), pieces);
+        backend.enc.assign(2 * pk::joint_dim, 0.f);
+        set_frame(backend.enc, 0, pk::blank, {{7, 2.0f}});
+        set_frame(backend.enc, 1, pk::blank, {{9, 2.0f}});
+        backend.valid_t = 2;
+        const std::vector<float> clip(dictate::sample_rate, 0.f);
+        check(backend(clip, dictate::Language::en).empty(), "without vocab, blank wins");
+
+        const auto tmp_vocab = std::filesystem::temp_directory_path() / "ane-dictate-backend-vocab.txt";
+        {
+            std::ofstream out(tmp_vocab);
+            out << "kube +4.0\nkube => KubeEngine\n";
+        }
+        backend.set_vocab(tmp_vocab.string());
+        check(backend(clip, dictate::Language::en) == "KubeEngine", "set_vocab applies trie boost and replacement");
+        backend.set_vocab("");
+        check(backend(clip, dictate::Language::en).empty(), "empty set_vocab clears hotwords");
+        std::filesystem::remove(tmp_vocab);
+    }
+}
 } // namespace
 
 // Runs every test, or only the one named by the first argument.
@@ -1435,6 +1704,8 @@ int main(int argc, char **argv) {
         {"mil_ir", test_mil_ir},
         {"transpose_planar", test_transpose_planar},
         {"backend", test_backend},
+        {"vocab_config", test_vocab_config},
+        {"bpe_and_hotword_trie", test_bpe_and_hotword_trie},
     };
     int failed = 0;
     for (const auto &[name, test] : tests) {
