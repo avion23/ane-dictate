@@ -514,6 +514,24 @@ def load_nonspeech_clips(manifest_path: str | Path | None) -> list[np.ndarray]:
     return [item["audio"] for item in load_manifest_clips(manifest_path)]
 
 
+def resolve_manifest_wav(manifest_dir: Path, wav: str | Path) -> Path:
+    """Path of a manifest's WAV entry: relative entries are relative to the manifest.
+
+    A manifest copied into the cache keeps the absolute paths of the directory it was generated in. When such a
+    path no longer exists, the file of the same name next to the manifest, or in its `clips/` directory, is the
+    clip; an entry found in none of these places is returned as written, so reading it names the missing file.
+    """
+    given = Path(wav)
+    if not given.is_absolute():
+        return manifest_dir / given
+    if given.is_file():
+        return given
+    for candidate in (manifest_dir / given.name, manifest_dir / "clips" / given.name):
+        if candidate.is_file():
+            return candidate
+    return given
+
+
 def load_manifest_clips(
     manifest_path: str | Path, *, start: int = 0, count: int | None = None, step: int = 1
 ) -> list[dict[str, Any]]:
@@ -531,9 +549,7 @@ def load_manifest_clips(
     window = entries[start::step][:count]
     out: list[dict[str, Any]] = []
     for entry in window:
-        wav = Path(entry["wav"])
-        if not wav.is_absolute():
-            wav = path.parent / wav
+        wav = resolve_manifest_wav(path.parent, entry["wav"])
         out.append({"id": entry["id"], "text": entry["text"], "audio": read_audio_16k_f32(wav)})
     return out
 
@@ -570,6 +586,7 @@ __all__ = [
     "encode_clips",
     "load_manifest_clips",
     "load_nonspeech_clips",
+    "resolve_manifest_wav",
     "score_head",
     "score_head_variants",
     "score_transcripts",

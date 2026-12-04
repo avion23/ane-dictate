@@ -102,6 +102,7 @@ def save_safetensors_numpy(
         for k, v in tensors.items()
     }
     save_file(contiguous, str(out_path), metadata=metadata)
+    os.chmod(out_path, 0o644)
     return sha256_file(out_path)
 
 

@@ -183,6 +183,16 @@ def _scale_to_rms_dbfs(y: np.ndarray, rms_dbfs: float) -> np.ndarray:
     return (y * (target_rms / cur_rms)).astype(np.float32)
 
 
+# RMS level of the quiet-speech copies used for training augmentation and evaluation: 0.0025 full scale, a
+# soft-spoken talker on a laptop microphone.
+QUIET_SPEECH_RMS_DBFS: float = -52.0
+
+
+def quiet_speech_copy(audio: np.ndarray, rms_dbfs: float = QUIET_SPEECH_RMS_DBFS) -> np.ndarray:
+    """A copy of `audio` scaled to `rms_dbfs` RMS (float32); digital silence stays silence."""
+    return _scale_to_rms_dbfs(np.asarray(audio, dtype=np.float32), rms_dbfs)
+
+
 def _bandpass_noise(rng: np.random.Generator, n: int, lo_hz: float, hi_hz: float, rms_dbfs: float) -> np.ndarray:
     noise = rng.standard_normal(n).astype(np.float64)
     sos = signal.butter(4, [lo_hz, hi_hz], btype="bandpass", fs=RATE, output="sos")
@@ -409,6 +419,7 @@ def build_stress_audio_clips(human_dir: str | Path | None = None) -> list[dict[s
 
 
 __all__ = [
+    "QUIET_SPEECH_RMS_DBFS",
     "_bandpass_noise",
     "_formant_resonator",
     "_glottal_click",
@@ -421,6 +432,7 @@ __all__ = [
     "compute_mel",
     "embed_in_cold_window",
     "hann_window",
+    "quiet_speech_copy",
     "read_wav_f32",
     "slaney_center_freqs",
     "slaney_filterbank",

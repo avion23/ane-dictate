@@ -40,8 +40,9 @@ NONSPEECH_TOKEN_PENALTY = 10.0
 _MAX_CONDITION = 1e14
 # Default box of the head-refinement offsets on joint_net.2.bias, in logits. An unbounded search moved <blank>
 # by +1.27, which delayed streaming commits by 63 ms and dropped number tokens: the head may be nudged, not
-# re-biased.
-DEFAULT_MAX_ABS_BLANK = 0.40
+# re-biased. <blank> gets the tightest bound: 0.15 logits is at most exp(0.15) = 1.16x in blank-vs-token odds, so
+# a refinement cannot buy silence on non-speech with a slower or missed onset on quiet speech (0.40 allowed 1.49x).
+DEFAULT_MAX_ABS_BLANK = 0.15
 DEFAULT_MAX_ABS_DURATION = 0.35
 DEFAULT_MAX_ABS_TOKEN = 0.75
 

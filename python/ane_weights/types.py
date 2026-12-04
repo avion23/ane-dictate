@@ -51,37 +51,32 @@ DURATIONS = (0, 1, 2, 3, 4)
 OUTPUTS = VOCAB + 1 + len(DURATIONS)
 MAX_SYMBOLS = 10
 
-# Common conversational filler words and their constituent BPE pieces in parakeet-tdt-0.6b-v3.
+# Standalone hesitation pieces of parakeet-tdt-0.6b-v3, audited against its 8,192-piece SentencePiece model.
+# A candidate must (a) exist in tokenizer.vocab and (b) not be a piece ordinary English words start with or are
+# built from: a bias moved on such a piece moves every word that contains it. Encoding /usr/share/dict/words
+# (lower case and capitalized) with the real tokenizer.model gives the number of words that use each piece:
+#   kept      ▁uh 5 (uhlan, uhm), ▁hm 2 (hmm, hmmm), ▁ah 32 and ▁Ah 25 (ahem, Ahmed), ▁oh 8 and ▁Oh 8 (Ohio,
+#             ohm: the known collisions of this list)
+#   rejected  ▁er 454 and ▁Er 248 (error = ▁er + ror, erase, Eric), ▁um 107 and ▁Um 106 (umbrella = ▁um + br +
+#             ella), ▁ye 50 and ▁Ye 49 (year = ▁ye + ar), ▁Th 1172 (Thank = ▁Th + ank), ▁M 6556, ▁m 2137,
+#             ▁you (the word itself), ▁Okay and ▁ok (words, not hesitations), and the word-internal pieces
+#             ah 287, m 9187, mm 45, hm 303, kay 8, ank 341
+#   absent    ▁Yeah, ▁yeah, ▁Uh, ▁Mm, ▁hmm, ▁okay, ▁Thank and ▁thank are not pieces of this vocabulary
 FILLER_CANDIDATES: tuple[str, ...] = (
     "<unk>",
     "<|nospeech|>",
-    "\u2581Yeah",
-    "\u2581yeah",
-    "\u2581Ye",
-    "\u2581ye",
-    "ah",
-    "\u2581Mm",
-    "\u2581M",
-    "\u2581m",
-    "m",
-    "mm",
-    "\u2581hm",
-    "hm",
-    "\u2581Okay",
-    "\u2581okay",
-    "\u2581ok",
-    "kay",
     "\u2581uh",
-    "\u2581um",
-    "\u2581Um",
-    "\u2581Thank",
-    "\u2581thank",
-    "\u2581Th",
-    "ank",
-    "\u2581you",
+    "\u2581hm",
     "\u2581ah",
+    "\u2581Ah",
     "\u2581oh",
     "\u2581Oh",
+)
+
+# Hesitation words as they appear in a transcript (lower case, punctuation stripped): what the pipeline's
+# filler counter looks for. Counted per clip only beyond the number of times the reference contains the word.
+FILLER_WORDS: frozenset[str] = frozenset(
+    {"uh", "uhm", "um", "hm", "hmm", "mm", "mhm", "ah", "er", "erm", "eh", "oh"}
 )
 
 
@@ -141,6 +136,7 @@ class Command(StrEnum):
     DISTILL_ANE = "distill-ane"
     RAW_WEIGHTS = "raw-weights"
     CMA_ES = "cma-es"
+    PIPELINE = "pipeline"
 
 
 @dataclass(frozen=True)
@@ -216,6 +212,7 @@ __all__ = [
     "D_MODEL",
     "FF_DIM",
     "FILLER_CANDIDATES",
+    "FILLER_WORDS",
     "FP16_MAX",
     "FP16_MIN_NORMAL",
     "FP16_MIN_SUBNORMAL",

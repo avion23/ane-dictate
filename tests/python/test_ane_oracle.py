@@ -314,7 +314,7 @@ def test_core_types_io_audio_and_geometry_roundtrip(tmp_path: Path) -> None:
     (src_dir / "config.json").write_text('{"ok": true}\n', encoding="utf-8")
     vocab_lines = [f"tok{i}\t-1.0" for i in range(VOCAB)]
     vocab_lines[0] = "\u2581hello\t-1.0"
-    vocab_lines[1] = "\u2581Okay\t-1.0"
+    vocab_lines[1] = "\u2581uh\t-1.0"
     (src_dir / "tokenizer.vocab").write_text("\n".join(vocab_lines) + "\n", encoding="utf-8")
     linked = link_companion_files(src_dir, out_dir)
     assert linked == ["config.json", "tokenizer.vocab"]
@@ -322,7 +322,7 @@ def test_core_types_io_audio_and_geometry_roundtrip(tmp_path: Path) -> None:
     assert not (out_dir / "tokenizer.vocab").is_symlink()
     pieces = load_vocab(out_dir)
     assert token_label(pieces, BLANK_ID) == "<blank>"
-    assert "\u2581Okay" in find_filler_tokens(pieces)
+    assert "\u2581uh" in find_filler_tokens(pieces)
     words = detokenize_words(pieces, [{"id": 0, "end_frame": 1, "prob": 0.9}])
     assert join_words(words) == "hello"
 

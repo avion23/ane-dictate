@@ -995,7 +995,11 @@ def test_residual_scale_gauge_preserves_logits_on_real_model() -> None:
     if not wav_path.is_file():
         pytest.skip("sample_en.wav not present")
 
-    weights = load_safetensors_numpy(resolve_safetensors_path(model_dir))
+    # The gauge is exact only up to eps / (alpha^2 * variance), so the statement is about a checkpoint whose
+    # stream was not scaled before: the unpatched backup when the live directory holds an already gauged model
+    # (scaling that one by another 0.1 moves its logits by 10.6).
+    stock = model_dir / "model.stock.safetensors"
+    weights = load_safetensors_numpy(stock if stock.is_file() else resolve_safetensors_path(model_dir))
     pieces = load_vocab(model_dir)
     samples = read_wav_f32(wav_path)
 
