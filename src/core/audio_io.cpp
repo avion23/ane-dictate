@@ -87,8 +87,7 @@ void append_sanitized(std::vector<float> &dst, const float *src, size_t n) {
 }
 
 bool is_silent(const float *samples, size_t n, double floor_rms) {
-    constexpr size_t min_samples = sample_rate * 15 / 100; // 150 ms
-    if (!samples || n < min_samples)
+    if (!samples || n < audio::min_speech_span)
         return true;
 
     double sum = 0.0;
@@ -125,9 +124,8 @@ bool is_silent(const float *samples, size_t n, double floor_rms) {
     // no DC offset and no event elsewhere in the buffer changes it. A burst of L samples of any shape therefore
     // touches at most ceil(L / 160) + 1 cells and makes at most ceil(L / 160) frames active: a click, pop or thump of
     // up to 20 ms activates at most 2 and is never speech, while sound sustained for 50 ms always fills 3.
-    constexpr size_t cell = sample_rate / 100; // 10 ms (160 samples)
-    constexpr double gate_rms = 0.0010, onset_ratio = 1.8;
-    const double min_cell_rms = std::max(gate_rms, onset_ratio * floor_rms);
+    constexpr size_t cell = audio::sample_rate / 100; // 10 ms (160 samples)
+    const double min_cell_rms = std::max(audio::speech_gate_rms, audio::onset_ratio * floor_rms);
     const double min_cell_sq = min_cell_rms * min_cell_rms * double(cell);
     constexpr double min_diff_ratio = 0.035 * 0.035;
 
@@ -204,7 +202,7 @@ std::optional<Ambient> ambient(const float *samples, size_t n) {
     const double raw_rms = std::sqrt(raw_sq / double(n));
     const double ac_rms = std::sqrt(ac_sq / double(n));
     const double eff_rms = ac_rms > 1e-6 ? ac_rms : raw_rms;
-    if (eff_rms >= 7e-3)
+    if (eff_rms >= audio::ambient_ceiling_rms)
         return std::nullopt;
     if (is_silent(samples, n))
         return Ambient{eff_rms, true};
@@ -216,8 +214,7 @@ std::optional<Ambient> ambient(const float *samples, size_t n) {
         return std::nullopt;
     const double mean_e = sum_e / double(frames);
     const double var_e = sum_e2 / double(frames) - mean_e * mean_e;
-    constexpr double max_cv = 0.5;
-    if (!(var_e < max_cv * max_cv * mean_e * mean_e))
+    if (!(var_e < audio::ambient_max_cv * audio::ambient_max_cv * mean_e * mean_e))
         return std::nullopt;
     return Ambient{eff_rms, false};
 }
@@ -252,7 +249,7 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
         head_sq += ac * ac;
     }
     const double head_ac_rms = std::sqrt(head_sq / double(split));
-    return tail->rms < 0.18 * head_ac_rms;
+    return tail->rms < audio::ambient_tail_ratio * head_ac_rms;
 }
 
 bool trailing_silence(const std::vector<float> &samples, size_t tail_samples) {

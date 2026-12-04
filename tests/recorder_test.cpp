@@ -38,6 +38,45 @@ int main(int argc, char **argv) {
         check(r.wait_for(1600, t + milliseconds(2000), [] { return true; }) == Recorder::Wake::interrupted,
               "an interruption is reported first");
         check(ms_from(t) < 500.0, "and neither waits");
+        const auto empty_slice = r.slice_from(0);
+        check(empty_slice.samples.empty() && empty_slice.start == 0 && empty_slice.end == 0,
+              "slice_from on idle recorder is empty");
+    }
+    {
+        // Unlimited window cap (used by Recorder::start(true)) and zero-mic bounded sliding discard.
+        static_assert(audio::capture_buffer_count == 8);
+        static_assert(audio::capture_buffer_samples == audio::sample_rate / 50);
+        static_assert(audio::window_cap_samples == 60 * audio::sample_rate);
+
+        SampleWindow win;
+        win.reset(true, audio::window_cap_samples);
+        check(win.capacity() >= audio::window_cap_samples, "unlimited recorder reserves window_cap_samples");
+
+        // Saturates at window_cap_samples if reader stalls.
+        const size_t first_accept = win.accept(audio::window_cap_samples + 1000);
+        check(first_accept == audio::window_cap_samples, "capped unlimited window stops at window_cap_samples");
+        for (size_t i = 0; i < first_accept; ++i)
+            win.push(0.f);
+        check(win.accept(100) == 0 && win.held() == audio::window_cap_samples, "stalled reader cannot grow past cap");
+
+        // Sliding discard_before (as in zero-mic Live::session) keeps held samples bounded <= discard_step + 1 s
+        // while preserving monotonic absolute end().
+        win.reset(true, audio::window_cap_samples);
+        constexpr size_t total = 20 * audio::sample_rate;
+        size_t max_held = 0;
+        for (size_t fed = 0; fed < total; fed += audio::live_tick_samples) {
+            const size_t keep = win.accept(audio::live_tick_samples);
+            check(keep == audio::live_tick_samples, "sliding discard keeps room for incoming ticks");
+            for (size_t i = 0; i < keep; ++i)
+                win.push(0.f);
+            const size_t abs_end = win.end();
+            win.discard_before(abs_end > audio::sample_rate ? abs_end - audio::sample_rate : 0);
+            max_held = std::max(max_held, win.held());
+        }
+        check(win.end() == total, "sliding discard preserves monotonic total sample count");
+        check(max_held <= SampleWindow::discard_step + audio::sample_rate,
+              "sliding discard bounds held samples to <= discard_step + 1 s");
+        check(win.base() >= SampleWindow::discard_step, "sliding discard compacted base_");
     }
     if (!device) {
         if (failures)
