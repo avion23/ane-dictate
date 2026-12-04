@@ -69,7 +69,10 @@ template <bool HasBias> void run_lane(void *ctx, size_t lane) {
 float quantize_vec(const float *x, int8_t *q, size_t n) {
     float peak = 0;
     vDSP_maxmgv(x, 1, &peak, n);
-    if (peak == 0.f) {
+    // Below this 127 / peak nears overflow: the codes would saturate (the negative peak to -128) and lose their
+    // ratios. Such a vector contributes nothing at float32 resolution, so it quantizes as zero. NaN is not below.
+    constexpr float min_peak = 0x1p-100f;
+    if (peak < min_peak) {
         std::memset(q, 0, n);
         return 0.f;
     }
@@ -100,6 +103,12 @@ Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t c
     return m;
 }
 
+// Waking GCD workers costs tens of microseconds, more than a whole GEMV below this many weights takes on the calling
+// core (the 2560 x 640 LSTM gate matrices take about 20 us inline). Past 4 lanes the wake-ups outweigh the shorter
+// shares even for the 8193 x 640 vocabulary head.
+constexpr size_t parallel_min_weights = size_t(2) << 20;
+constexpr size_t max_lanes = 4;
+
 void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t lanes) {
     if (x_scale == 0.f) {
         if (!m.bias.empty())
@@ -108,7 +117,7 @@ void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t la
             std::fill_n(y, m.rows, 0.f);
         return;
     }
-    lanes = std::max<size_t>(1, lanes);
+    lanes = m.rows * m.cols >= parallel_min_weights ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
     Job job{&m, x, x_scale, y, (m.rows + lanes - 1) / lanes};
     const auto fn = m.bias.empty() ? &run_lane<false> : &run_lane<true>;
     if (lanes == 1)

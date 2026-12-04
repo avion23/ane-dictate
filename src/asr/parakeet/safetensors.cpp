@@ -1,0 +1,410 @@
+#include "asr/parakeet/safetensors.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+
+namespace dictate::parakeet {
+namespace {
+
+constexpr size_t max_header_bytes = 16ULL << 20;
+
+// Minimal strict JSON reader tailored to safetensors headers (objects, strings, unsigned integers, arrays).
+class JsonParser {
+    std::string_view s_;
+    size_t pos_ = 0;
+
+    void skip_ws() {
+        while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r'))
+            ++pos_;
+    }
+
+    char peek() {
+        skip_ws();
+        if (pos_ >= s_.size())
+            throw std::runtime_error("safetensors: unexpected end of JSON header");
+        return s_[pos_];
+    }
+
+    void expect(char c) {
+        if (peek() != c)
+            throw std::runtime_error(std::string("safetensors: expected '") + c + "' in header");
+        ++pos_;
+    }
+
+  public:
+    explicit JsonParser(std::string_view s) : s_(s) {}
+
+    bool try_consume(char c) {
+        skip_ws();
+        if (pos_ < s_.size() && s_[pos_] == c) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+
+    void expect_char(char c) { expect(c); }
+
+    std::string read_string() {
+        expect('"');
+        std::string out;
+        while (pos_ < s_.size()) {
+            const char c = s_[pos_++];
+            if (c == '"')
+                return out;
+            if (c == '\\') {
+                if (pos_ >= s_.size())
+                    throw std::runtime_error("safetensors: truncated string escape");
+                const char e = s_[pos_++];
+                switch (e) {
+                case '"':
+                case '\\':
+                case '/':
+                    out += e;
+                    break;
+                case 'b':
+                    out += '\b';
+                    break;
+                case 'f':
+                    out += '\f';
+                    break;
+                case 'n':
+                    out += '\n';
+                    break;
+                case 'r':
+                    out += '\r';
+                    break;
+                case 't':
+                    out += '\t';
+                    break;
+                case 'u': {
+                    if (pos_ + 4 > s_.size())
+                        throw std::runtime_error("safetensors: truncated \\u escape");
+                    uint32_t cp = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const char h = s_[pos_++];
+                        cp <<= 4;
+                        if (h >= '0' && h <= '9')
+                            cp |= uint32_t(h - '0');
+                        else if (h >= 'a' && h <= 'f')
+                            cp |= uint32_t(10 + h - 'a');
+                        else if (h >= 'A' && h <= 'F')
+                            cp |= uint32_t(10 + h - 'A');
+                        else
+                            throw std::runtime_error("safetensors: invalid \\u hex escape");
+                    }
+                    if (cp < 0x80) {
+                        out += char(cp);
+                    } else if (cp < 0x800) {
+                        out += char(0xC0 | (cp >> 6));
+                        out += char(0x80 | (cp & 0x3F));
+                    } else {
+                        out += char(0xE0 | (cp >> 12));
+                        out += char(0x80 | ((cp >> 6) & 0x3F));
+                        out += char(0x80 | (cp & 0x3F));
+                    }
+                    break;
+                }
+                default:
+                    throw std::runtime_error("safetensors: invalid string escape");
+                }
+            } else {
+                out += c;
+            }
+        }
+        throw std::runtime_error("safetensors: unterminated string");
+    }
+
+    uint64_t read_u64() {
+        skip_ws();
+        if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9')
+            throw std::runtime_error("safetensors: expected unsigned integer");
+        uint64_t v = 0;
+        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
+            const uint64_t d = uint64_t(s_[pos_++] - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10)
+                throw std::runtime_error("safetensors: integer overflow in header");
+            v = v * 10 + d;
+        }
+        return v;
+    }
+
+    void skip_value(int depth = 0) {
+        if (depth > 32)
+            throw std::runtime_error("safetensors: JSON nesting too deep");
+        const char c = peek();
+        if (c == '"') {
+            (void)read_string();
+        } else if (c == '{') {
+            ++pos_;
+            if (try_consume('}'))
+                return;
+            for (;;) {
+                (void)read_string();
+                expect(':');
+                skip_value(depth + 1);
+                if (try_consume('}'))
+                    return;
+                expect(',');
+            }
+        } else if (c == '[') {
+            ++pos_;
+            if (try_consume(']'))
+                return;
+            for (;;) {
+                skip_value(depth + 1);
+                if (try_consume(']'))
+                    return;
+                expect(',');
+            }
+        } else if (c == '-' || (c >= '0' && c <= '9')) {
+            if (c == '-') {
+                ++pos_;
+                if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9')
+                    throw std::runtime_error("safetensors: invalid JSON number");
+            }
+            while (pos_ < s_.size() &&
+                   ((s_[pos_] >= '0' && s_[pos_] <= '9') || s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E' ||
+                    s_[pos_] == '+' || s_[pos_] == '-'))
+                ++pos_;
+        } else if (s_.compare(pos_, 4, "true") == 0) {
+            pos_ += 4;
+        } else if (s_.compare(pos_, 5, "false") == 0) {
+            pos_ += 5;
+        } else if (s_.compare(pos_, 4, "null") == 0) {
+            pos_ += 4;
+        } else {
+            throw std::runtime_error("safetensors: invalid JSON value");
+        }
+    }
+
+    void expect_eof() {
+        skip_ws();
+        if (pos_ != s_.size())
+            throw std::runtime_error("safetensors: trailing bytes in JSON header");
+    }
+};
+
+void pread_exact(int fd, void *dst, size_t bytes, size_t offset, const char *what) {
+    auto *p = static_cast<uint8_t *>(dst);
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t got = ::pread(fd, p + done, bytes - done, off_t(offset + done));
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            throw std::runtime_error(std::string(what) + ": " + std::strerror(errno));
+        }
+        if (got == 0)
+            throw std::runtime_error(std::string(what) + ": unexpected EOF");
+        done += size_t(got);
+    }
+}
+
+size_t shape_element_count(const std::vector<int64_t> &shape, const std::string &path, const std::string &name) {
+    size_t elems = 1;
+    for (const int64_t d : shape) {
+        if (d < 0 || (d > 0 && elems > std::numeric_limits<size_t>::max() / size_t(d)))
+            throw std::runtime_error(path + ": invalid shape for " + name);
+        elems *= size_t(d);
+    }
+    return elems;
+}
+
+} // namespace
+
+bool all_finite(const float *x, size_t n) {
+    if (n == 0)
+        return true;
+    constexpr uint32_t exponent = 0x7f800000u;
+    uint32_t worst = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, x + i, sizeof bits);
+        worst = std::max(worst, bits & exponent);
+    }
+    return worst != exponent;
+}
+
+bool to_f16(const float *src, float16_t *dst, size_t n) {
+    const uint16x4_t exponent = vdup_n_u16(0x7c00);
+    uint16x4_t non_finite = vdup_n_u16(0);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float16x4_t h = vcvt_f16_f32(vld1q_f32(src + i));
+        vst1_f16(dst + i, h);
+        non_finite = vorr_u16(non_finite, vceq_u16(vand_u16(vreinterpret_u16_f16(h), exponent), exponent));
+    }
+    bool finite = vmaxv_u16(non_finite) == 0;
+    for (; i < n; ++i) {
+        dst[i] = float16_t(src[i]);
+        uint16_t bits;
+        std::memcpy(&bits, dst + i, sizeof bits);
+        finite = finite && ((bits & 0x7c00u) != 0x7c00u);
+    }
+    return finite;
+}
+
+void f16_to_f32(const float16_t *src, float *dst, size_t n) {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float16x8_t a = vld1q_f16(src + i), b = vld1q_f16(src + i + 8);
+        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(a)));
+        vst1q_f32(dst + i + 4, vcvt_high_f32_f16(a));
+        vst1q_f32(dst + i + 8, vcvt_f32_f16(vget_low_f16(b)));
+        vst1q_f32(dst + i + 12, vcvt_high_f32_f16(b));
+    }
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(dst + i, vcvt_f32_f16(vld1_f16(src + i)));
+    for (; i < n; ++i)
+        dst[i] = float(src[i]);
+}
+
+SafetensorsFile::SafetensorsFile(const std::string &path) : path_(path) {
+    fd_ = ::open(path.c_str(), O_RDONLY);
+    if (fd_ < 0)
+        throw std::runtime_error(path + ": " + std::strerror(errno));
+    try {
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0)
+            throw std::runtime_error(path + ": " + std::strerror(errno));
+        if (!S_ISREG(st.st_mode) || st.st_size < 8)
+            throw std::runtime_error(path + ": not a valid safetensors file");
+        file_size_ = size_t(st.st_size);
+
+        uint64_t header_len = 0;
+        pread_exact(fd_, &header_len, sizeof(header_len), 0, path.c_str());
+        if (header_len == 0 || header_len > max_header_bytes || header_len > file_size_ - 8)
+            throw std::runtime_error(path + ": invalid safetensors header length");
+        data_offset_ = 8 + size_t(header_len);
+        const size_t data_bytes = file_size_ - data_offset_;
+
+        std::string header(size_t(header_len), '\0');
+        pread_exact(fd_, header.data(), size_t(header_len), 8, path.c_str());
+
+        JsonParser jp(header);
+        jp.expect_char('{');
+        if (!jp.try_consume('}')) {
+            for (;;) {
+                const std::string key = jp.read_string();
+                jp.expect_char(':');
+                if (key == "__metadata__") {
+                    jp.skip_value();
+                } else {
+                    Entry e{};
+                    bool has_dtype = false, has_shape = false, has_offsets = false;
+                    jp.expect_char('{');
+                    if (!jp.try_consume('}')) {
+                        for (;;) {
+                            const std::string field = jp.read_string();
+                            jp.expect_char(':');
+                            if (field == "dtype") {
+                                e.dtype = jp.read_string();
+                                has_dtype = true;
+                            } else if (field == "shape") {
+                                jp.expect_char('[');
+                                if (!jp.try_consume(']')) {
+                                    for (;;) {
+                                        const uint64_t dim = jp.read_u64();
+                                        if (dim > uint64_t(std::numeric_limits<int64_t>::max()))
+                                            throw std::runtime_error(path + ": shape dimension overflow");
+                                        e.shape.push_back(int64_t(dim));
+                                        if (jp.try_consume(']'))
+                                            break;
+                                        jp.expect_char(',');
+                                    }
+                                }
+                                has_shape = true;
+                            } else if (field == "data_offsets") {
+                                jp.expect_char('[');
+                                const uint64_t b = jp.read_u64();
+                                jp.expect_char(',');
+                                const uint64_t end = jp.read_u64();
+                                jp.expect_char(']');
+                                if (b > end || end > data_bytes)
+                                    throw std::runtime_error(path + ": tensor " + key + " offsets out of range");
+                                e.begin = size_t(b);
+                                e.end = size_t(end);
+                                has_offsets = true;
+                            } else {
+                                jp.skip_value();
+                            }
+                            if (jp.try_consume('}'))
+                                break;
+                            jp.expect_char(',');
+                        }
+                    }
+                    if (!has_dtype || !has_shape || !has_offsets)
+                        throw std::runtime_error(path + ": incomplete metadata for " + key);
+                    if (!entries_.emplace(key, std::move(e)).second)
+                        throw std::runtime_error(path + ": duplicate tensor " + key);
+                }
+                if (jp.try_consume('}'))
+                    break;
+                jp.expect_char(',');
+            }
+        }
+        jp.expect_eof();
+    } catch (...) {
+        ::close(fd_);
+        fd_ = -1;
+        file_size_ = 0;
+        throw;
+    }
+}
+
+SafetensorsFile::SafetensorsFile(SafetensorsFile &&o) noexcept
+    : path_(std::move(o.path_)), fd_(std::exchange(o.fd_, -1)), file_size_(std::exchange(o.file_size_, 0)),
+      data_offset_(std::exchange(o.data_offset_, 0)), entries_(std::move(o.entries_)) {}
+
+SafetensorsFile &SafetensorsFile::operator=(SafetensorsFile &&o) noexcept {
+    if (this != &o) {
+        if (fd_ >= 0)
+            ::close(fd_);
+        path_ = std::move(o.path_);
+        fd_ = std::exchange(o.fd_, -1);
+        file_size_ = std::exchange(o.file_size_, 0);
+        data_offset_ = std::exchange(o.data_offset_, 0);
+        entries_ = std::move(o.entries_);
+    }
+    return *this;
+}
+
+SafetensorsFile::~SafetensorsFile() {
+    if (fd_ >= 0)
+        ::close(fd_);
+}
+
+std::vector<float> SafetensorsFile::take_f32(const std::string &name, const std::vector<int64_t> &shape) {
+    const auto it = entries_.find(name);
+    if (it == entries_.end())
+        throw std::runtime_error(path_ + ": missing " + name);
+    const Entry &e = it->second;
+    if (e.dtype != "F32" || e.shape != shape)
+        throw std::runtime_error(path_ + ": " + name + " is not float32 of the expected shape");
+    const size_t elems = shape_element_count(shape, path_, name);
+    if (elems > std::numeric_limits<size_t>::max() / sizeof(float) || (e.end - e.begin) != elems * sizeof(float))
+        throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+    std::vector<float> out(elems);
+    if (elems)
+        pread_exact(fd_, out.data(), elems * sizeof(float), data_offset_ + e.begin, name.c_str());
+    if (!all_finite(out.data(), out.size()))
+        throw std::runtime_error(path_ + ": non-finite values in " + name);
+    entries_.erase(it);
+    return out;
+}
+
+void SafetensorsFile::check_consumed() const {
+    if (!entries_.empty())
+        throw std::runtime_error(path_ + ": unexpected tensor " + entries_.begin()->first);
+}
+
+} // namespace dictate::parakeet

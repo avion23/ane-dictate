@@ -3,6 +3,7 @@
 #include "asr/whistle/decoder.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace whistle {
@@ -53,6 +54,12 @@ size_t Encoder::operator()(const float *mel, size_t valid, float *out) {
     session_.evaluate();
     session_.read(b.output, planar_.data(), dim * b.capacity);
     vDSP_mtrans(planar_.data(), 1, out, 1, b.capacity, dim);
-    return subsample(valid);
+    // FP16 overflow on the ANE would otherwise decode into arbitrary text.
+    const size_t result = subsample(valid);
+    float finite_check = 0;
+    vDSP_sve(out, 1, &finite_check, result * dim);
+    if (!std::isfinite(finite_check))
+        throw std::runtime_error("non-finite Whistle encoder output");
+    return result;
 }
 } // namespace whistle

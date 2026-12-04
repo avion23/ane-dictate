@@ -54,13 +54,43 @@ void verify_shape(size_t rows, size_t cols, bool with_bias, size_t lanes) {
     for (size_t r = 0; r < rows; ++r)
         check(y[r] == (with_bias ? m.bias[r] : 0.f), "zero input output");
 }
+
+// A peak so small that 127 / peak overflows used to saturate every non-zero element to +-127 and the negative peak
+// to -128, outside the symmetric range; such a vector is zero at float32 resolution of any product it enters.
+void verify_tiny_peak() {
+    constexpr size_t n = 32;
+    std::vector<float> x(n, 0.5e-39f);
+    x[1] = -1e-39f;
+    std::vector<int8_t> q(n, 99);
+    const float s = dictate::simd::quantize_vec(x.data(), q.data(), n);
+    check(s == 0.f, "tiny peak quantizes as zero");
+    for (const int8_t v : q)
+        check(v == 0, "tiny peak leaves no saturated codes");
+
+    // The smallest peaks that still quantize keep the symmetric range and the element ratios.
+    for (const float peak : {0x1p-100f, 1e-20f, 1.f, 1e20f}) {
+        std::vector<float> y(n, 0.5f * peak);
+        y[1] = -peak;
+        const float ys = dictate::simd::quantize_vec(y.data(), q.data(), n);
+        check(std::fabs(ys * 127.f - peak) <= 1e-6f * peak, "scale is peak / 127");
+        check(q[0] == 64 && q[1] == -127, "codes stay in [-127, 127] and keep ratios");
+    }
+}
 } // namespace
 
 int main() {
     check(dictate::simd::perf_lanes() >= 1 && dictate::simd::perf_lanes() <= 6, "perf_lanes bounds");
     verify_shape(13, 16, false, 1);  // tail cols < 64, non-multiple-of-4 rows
     verify_shape(17, 64, true, 1);   // exact 64-col fast path, bias
-    verify_shape(35, 80, false, 4);  // 64 + 16 tail, multi-lane GCD
-    verify_shape(129, 128, true, 6); // larger multi-lane GCD with bias
+    verify_shape(35, 80, false, 4);  // 64 + 16 tail
+    verify_shape(129, 128, true, 6); // 4-row blocks with bias
+    verify_shape(3, 16, true, 6);    // more lanes than rows
+    // Below 2^21 weights gemv8 stays on the calling thread whatever `lanes` says (the shapes above); from there on it
+    // splits the rows across at most 4 lanes, with a last lane shorter than the others.
+    verify_shape(4095, 512, true, 6);  // 2^21 - 512 weights: inline
+    verify_shape(4099, 512, true, 6);  // parallel, bias, rows not a multiple of the lanes or of 4
+    verify_shape(4099, 512, false, 3); // parallel without bias
+    verify_shape(4096, 512, true, 0);  // exactly 2^21 weights; lanes == 0 means one
+    verify_tiny_peak();
     return 0;
 }

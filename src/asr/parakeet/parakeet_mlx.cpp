@@ -5,7 +5,6 @@
 
 #include <mlx/mlx.h>
 
-#include <Accelerate/Accelerate.h>
 #include <arm_neon.h>
 #include <cmath>
 #include <cstdint>
@@ -156,6 +155,10 @@ struct Model {
     Linear sub_out;
     std::vector<Layer> layers;
     Linear joint_enc;
+};
+
+struct Loaded {
+    Model model;
     TdtDecoder decoder;
     std::vector<std::string> pieces;
 };
@@ -167,7 +170,7 @@ mx::array build_positions(int t) {
     return table;
 }
 
-Model load(const std::string &dir, Precision precision) {
+Loaded load(const std::string &dir, Precision precision) {
     // Keep the buffer cache at 0 while loading so temporary FP32 source tensors are freed after each layer.
     mx::set_cache_limit(0);
     const int bits = bits_of(precision);
@@ -253,36 +256,54 @@ Model load(const std::string &dir, Precision precision) {
     decoder.embed = halves(w.take("decoder.prediction.embed.weight", {vocab + 1, pred_dim}));
     for (int i = 0; i < lstm_layers; ++i) {
         const auto p = "decoder.prediction.dec_rnn.lstm." + std::to_string(i) + ".";
-        const auto wx = w.take(p + "Wx", {4 * pred_dim, pred_dim}), wh = w.take(p + "Wh", {4 * pred_dim, pred_dim});
-        decoder.lstm[size_t(i)] = quantize_rows(mx::concatenate({wx, wh}, 1), w.take(p + "bias", {4 * pred_dim}));
+        decoder.wx[size_t(i)] = quantize_rows(w.take(p + "Wx", {4 * pred_dim, pred_dim}),
+                                              w.take(p + "bias", {4 * pred_dim}));
+        decoder.wh[size_t(i)] = quantize_rows(w.take(p + "Wh", {4 * pred_dim, pred_dim}),
+                                              mx::zeros({4 * pred_dim}, mx::float32));
+        decoder.wh[size_t(i)].bias.clear();
     }
     auto joint_enc = linear("joint.enc", joint_dim, d_model, true, bits);
     batch.clear();
     joint_enc.collect(batch);
     mx::eval(batch);
-    decoder.pred = quantize_rows(w.take("joint.pred.weight", {joint_dim, pred_dim}),
-                                 w.take("joint.pred.bias", {joint_dim}));
-    decoder.out = quantize_rows(w.take("joint.joint_net.2.weight", {outputs, joint_dim}),
-                                w.take("joint.joint_net.2.bias", {outputs}));
+    {
+        auto pw = mx::contiguous(w.take("joint.pred.weight", {joint_dim, pred_dim}));
+        auto pb = mx::contiguous(w.take("joint.pred.bias", {joint_dim}));
+        mx::eval({pw, pb});
+        decoder.pred_w.assign(pw.data<float>(), pw.data<float>() + pw.size());
+        decoder.pred_b.assign(pb.data<float>(), pb.data<float>() + pb.size());
+    }
+    {
+        auto ow = w.take("joint.joint_net.2.weight", {outputs, joint_dim});
+        auto ob = w.take("joint.joint_net.2.bias", {outputs});
+        auto vw = mx::slice(ow, {0, 0}, {vocab + 1, joint_dim});
+        auto vb = mx::slice(ob, {0}, {vocab + 1});
+        decoder.out = quantize_rows(vw, vb);
+        auto dw = mx::contiguous(mx::slice(ow, {vocab + 1, 0}, {outputs, joint_dim}));
+        auto db = mx::contiguous(mx::slice(ob, {vocab + 1}, {outputs}));
+        mx::eval({dw, db});
+        decoder.dur_w.assign(dw.data<float>(), dw.data<float>() + dw.size());
+        std::copy_n(db.data<float>(), durations.size(), decoder.dur_b.data());
+    }
     w.check_consumed();
     mx::set_cache_limit(cache_limit);
     const auto bank = slaney_filterbank();
     const auto win = hann_window();
-    return Model{mx::array(bank.data(), {mels, bins}, mx::float32),
-                 mx::array(win.data(), {n_fft}, mx::float32),
-                 build_positions(max_pos_t),
-                 std::move(sub_weight),
-                 std::move(sub_bias),
-                 std::move(sub_out),
-                 std::move(layers_list),
-                 std::move(joint_enc),
-                 std::move(decoder),
-                 read_pieces(dir + "/tokenizer.vocab")};
+    return Loaded{Model{mx::array(bank.data(), {mels, bins}, mx::float32),
+                        mx::array(win.data(), {n_fft}, mx::float32),
+                        build_positions(max_pos_t),
+                        std::move(sub_weight),
+                        std::move(sub_bias),
+                        std::move(sub_out),
+                        std::move(layers_list),
+                        std::move(joint_enc)},
+                  std::move(decoder),
+                  read_pieces(dir + "/tokenizer.vocab")};
 }
 
-class ParakeetMlx final : public Transcriber {
+class ParakeetMlx final : public ParakeetBackend {
     Model m_;
-    size_t lanes_;
+    std::optional<mx::array> enc_; // the last piece's encoder output, which encode_piece() hands out a pointer into
     using Compiled = std::function<std::vector<mx::array>(const std::vector<mx::array> &)>;
     Compiled silu_fn_, glu_fn_, dw_act_fn_, q_uv_fn_, sub_relu_fn_, mel_norm_fn_;
 
@@ -322,7 +343,7 @@ class ParakeetMlx final : public Transcriber {
     static Compiled make_mel_norm() {
         return mx::compile(
             [](const std::vector<mx::array> &in) -> std::vector<mx::array> {
-                const auto mag = mx::square(mx::abs(mx::real(in[0])) + mx::abs(mx::imag(in[0])));
+                const auto mag = mx::square(mx::real(in[0])) + mx::square(mx::imag(in[0]));
                 const auto mel = mx::log(mx::matmul(in[1], mx::transpose(mag)) + mx::array(log_guard));
                 const auto mean = mx::mean(mel, 1, true), deviation = mx::std(mel, 1, true);
                 return {mx::expand_dims(mx::transpose((mel - mean) / (deviation + mx::array(norm_eps))), 0)};
@@ -401,40 +422,12 @@ class ParakeetMlx final : public Transcriber {
         return x;
     }
 
-  protected:
-    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
-        // Reflect padding needs more than n_fft / 2 samples; 32 ms holds no word.
-        if (n < size_t(n_fft))
-            return {};
-        const auto t0 = Clock::now();
-        const auto mel = features(samples, int(n));
-        const auto t1 = Clock::now();
-        // mel and joint.enc ride in the encoder's graph, so the GPU runs one continuous stream with a single sync.
-        // frontend_ms reflects CPU pre-emphasis/padding; GPU FFT + mel norm are included in encoder_ms.
-        const auto enc = mx::astype(m_.joint_enc(mx::reshape(encode(mel), {-1, d_model})), mx::float32);
-        mx::eval(enc);
-        float finite_check = 0;
-        vDSP_sve(enc.data<float>(), 1, &finite_check, size_t(enc.size()));
-        if (!std::isfinite(finite_check))
-            throw std::runtime_error("non-finite encoder output");
-        const auto t2 = Clock::now();
-        auto words = detokenize_words(m_.pieces, decode_greedy(m_.decoder, enc.data<float>(), enc.shape(0), lanes_));
-        timing_.frontend_ms += ms_between(t0, t1);
-        timing_.encoder_ms += ms_between(t1, t2);
-        timing_.decoder_ms += ms_between(t2, Clock::now());
-        return words;
-    }
-
-    std::string transcribe(const float *samples, size_t n, Language language) override {
-        return join_words(transcribe_words(samples, n, language));
-    }
-
-  public:
-    // Pre-compiles Metal shaders on a short and medium zero clip so the very first dictation runs warm (~20 ms).
-    ParakeetMlx(const std::string &dir, Precision precision)
-        : m_(load(dir, precision)), lanes_(simd::perf_lanes()), silu_fn_(make_silu()), glu_fn_(make_glu()),
-          dw_act_fn_(make_dw_act()), q_uv_fn_(make_q_uv()), sub_relu_fn_(make_sub_relu()),
-          mel_norm_fn_(make_mel_norm()) {
+    // The warm-up runs before any piece does. Pre-compiles Metal shaders on a short and medium zero clip so the very
+    // first dictation runs warm (~20 ms).
+    explicit ParakeetMlx(Loaded &&loaded)
+        : ParakeetBackend(std::move(loaded.decoder), std::move(loaded.pieces)), m_(std::move(loaded.model)),
+          silu_fn_(make_silu()), glu_fn_(make_glu()), dw_act_fn_(make_dw_act()), q_uv_fn_(make_q_uv()),
+          sub_relu_fn_(make_sub_relu()), mel_norm_fn_(make_mel_norm()) {
         for (const int warmup_samples : {16000, 16 * 16000}) {
             const std::vector<float> zeros(size_t(warmup_samples), 0.f);
             const auto enc = mx::astype(m_.joint_enc(mx::reshape(encode(features(zeros.data(), warmup_samples)),
@@ -444,6 +437,29 @@ class ParakeetMlx final : public Transcriber {
         }
         mx::clear_cache();
     }
+
+  protected:
+    int encode_piece(const float *samples, size_t n, const float *&enc_out) override {
+        // Reflect padding needs more than n_fft / 2 samples; 32 ms holds no word.
+        if (n < size_t(n_fft))
+            return 0;
+        const auto t0 = Clock::now();
+        const auto mel = features(samples, int(n));
+        const auto t1 = Clock::now();
+        // mel and joint.enc ride in the encoder's graph, so the GPU runs one continuous stream with a single sync.
+        // frontend_ms reflects CPU pre-emphasis/padding; GPU FFT + mel norm are included in encoder_ms.
+        enc_.emplace(mx::astype(m_.joint_enc(mx::reshape(encode(mel), {-1, d_model})), mx::float32));
+        mx::eval(*enc_);
+        if (!all_finite(enc_->data<float>(), size_t(enc_->size())))
+            throw std::runtime_error("non-finite encoder output");
+        timing_.frontend_ms += ms_between(t0, t1);
+        timing_.encoder_ms += ms_since(t1);
+        enc_out = enc_->data<float>();
+        return int(enc_->shape(0));
+    }
+
+  public:
+    ParakeetMlx(const std::string &dir, Precision precision) : ParakeetMlx(load(dir, precision)) {}
 
     const char *encoder_device() const override { return "GPU"; }
 };

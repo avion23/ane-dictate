@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <iosfwd>
 #include <optional>
 #include <string>
@@ -12,10 +13,12 @@ struct Config {
     bool loaded = false;
     std::optional<std::string> backend, precision, lang, model, socket;
     std::optional<bool> hotkey;
+    std::optional<uint32_t> max_minutes; // live dictation stops itself after this long; 0 or unset: never
 };
 
-// Pure parser for key = value lines (# full-line comments, optional quotes, ~/ expansion on path keys).
-// Throws std::runtime_error with origin:line on syntax errors or unknown keys.
+// Pure parser for key = value lines. '#' starts a comment, except inside a value that begins with ' or ": such a value
+// runs verbatim to the matching quote. On the path keys (model, socket) a leading ~ or ~/ becomes `home`.
+// Throws std::runtime_error with origin:line on syntax errors, unknown keys, or a ~ path while `home` is empty.
 Config parse_config(std::istream &in, const std::string &origin, const std::string &home);
 
 // Resolves config path and loads it; returns an empty Config (loaded = false) if the default path does not exist,

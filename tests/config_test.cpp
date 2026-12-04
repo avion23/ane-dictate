@@ -1,6 +1,7 @@
 #include "core/config.hpp"
 #include "core/types.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,10 +15,10 @@ void check(bool ok, const char *what) {
         throw std::runtime_error(std::string("failed: ") + what);
 }
 
-void check_throws(const std::string &text, const char *needle) {
+void check_throws(const std::string &text, const char *needle, const std::string &home = "/Users/alice") {
     std::istringstream in(text);
     try {
-        (void)dictate::parse_config(in, "test.conf", "/Users/alice");
+        (void)dictate::parse_config(in, "test.conf", home);
     } catch (const std::runtime_error &e) {
         if (std::string(e.what()).find(needle) == std::string::npos)
             throw std::runtime_error(std::string("unexpected error: ") + e.what());
@@ -27,7 +28,7 @@ void check_throws(const std::string &text, const char *needle) {
 }
 } // namespace
 
-int main() {
+int main() try {
     {
         std::istringstream in(
             "# comment line\n"
@@ -52,6 +53,31 @@ int main() {
     check_throws("\nunknown = 1\n", "test.conf:2: unknown key 'unknown'");
     check_throws("hotkey = maybe\n", "test.conf:1: hotkey expects true or false");
 
+    // A quoted value ends at its closing quote; only a comment may follow. Quote characters inside a bare value
+    // are literal and do not hide a comment.
+    check_throws("model = \"/a/b\n", "test.conf:1: unterminated quote");
+    check_throws("model = '/a/b\"\n", "test.conf:1: unterminated quote");
+    check_throws("model = \"/a\" /b\n", "test.conf:1: unexpected text after the closing quote");
+    check_throws("model = \"\"\n", "test.conf:1: empty key or value");
+    check_throws("model = # nothing\n", "test.conf:1: empty key or value");
+    check_throws(" = q8\n", "test.conf:1: empty key or value");
+    // Without a home directory "~/" cannot be expanded and must not become a directory literally named "~".
+    check_throws("socket = ~/run/dictate.sock\n", "test.conf:1: cannot expand '~' without HOME", "");
+    check_throws("model = ~\n", "test.conf:1: cannot expand '~' without HOME", "");
+    {
+        std::istringstream in("model = /Users/bob's models/it's # trailing comment\n"
+                              "socket = \" spaced # not a comment \"   # comment\n"
+                              "lang = \"it's\"\n"
+                              "backend = ~whistle\n"
+                              "hotkey = yes");
+        const auto c = dictate::parse_config(in, "cfg", "");
+        check(c.model && *c.model == "/Users/bob's models/it's", "apostrophes in a bare value are literal");
+        check(c.socket && *c.socket == " spaced # not a comment ", "quoted value keeps spaces and '#'");
+        check(c.lang && *c.lang == "it's", "other quote character inside a quoted value");
+        check(c.backend && *c.backend == "~whistle", "only ~ and ~/ are home-relative");
+        check(c.hotkey && *c.hotkey, "last line without a newline");
+    }
+
     // Explicit ANE_DICTATE_CONFIG pointing to a real file vs missing file.
     const auto tmp = std::filesystem::temp_directory_path() / "ane-dictate-config-test.conf";
     {
@@ -72,11 +98,39 @@ int main() {
         threw = true;
     }
     check(threw, "missing explicit ANE_DICTATE_CONFIG throws");
+
+    // A directory opens for reading but yields no lines; it must not pass for an empty, loaded config.
+    const auto dir = std::filesystem::temp_directory_path() / "ane-dictate-config-test.d";
+    std::filesystem::create_directory(dir);
+    setenv("ANE_DICTATE_CONFIG", dir.c_str(), 1);
+    threw = false;
+    try {
+        (void)dictate::load_config();
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    std::filesystem::remove(dir);
+    check(threw, "ANE_DICTATE_CONFIG naming a directory throws");
     unsetenv("ANE_DICTATE_CONFIG");
+
+    // max_minutes: a whole number of minutes, 0 meaning unlimited; unset when absent.
+    {
+        std::istringstream none("backend = whistle\n");
+        check(!dictate::parse_config(none, "t", "").max_minutes.has_value(), "max_minutes unset by default");
+        std::istringstream zero("max_minutes = 0\n");
+        check(dictate::parse_config(zero, "t", "").max_minutes == 0u, "max_minutes 0");
+        std::istringstream ninety("max_minutes = \"90\"  # quoted\n");
+        check(dictate::parse_config(ninety, "t", "").max_minutes == 90u, "max_minutes 90");
+        std::istringstream largest("max_minutes = 4294967295\n");
+        check(dictate::parse_config(largest, "t", "").max_minutes == 4294967295u, "max_minutes UINT32_MAX");
+    }
+    for (const char *bad : {"-1", "-0", "+5", "1.5", "5m", "0x10", "1e3", " ", "4294967296", "99999999999999999999"})
+        check_throws(std::string("max_minutes = '") + bad + "'\n", "max_minutes expects a whole number");
 
     // Backend, precision, and language enum parsers.
     check(dictate::parse_backend("parakeet-ane") == dictate::Backend::parakeet_ane, "parse parakeet-ane");
     check(dictate::parse_backend("parakeet") == dictate::Backend::parakeet_ane, "parse parakeet alias");
+    check(dictate::parse_backend("parakeet-coreml") == dictate::Backend::parakeet_coreml, "parse parakeet-coreml");
     check(dictate::parse_backend("parakeet-mlx") == dictate::Backend::parakeet_mlx, "parse parakeet-mlx");
     check(dictate::parse_backend("whistle") == dictate::Backend::whistle, "parse whistle");
     check(!dictate::parse_backend("unknown").has_value(), "reject unknown backend");
@@ -88,4 +142,7 @@ int main() {
     check(dictate::parse_language("de") == dictate::Language::de, "parse de");
     check(!dictate::parse_language("xx").has_value(), "reject unknown lang");
     return 0;
+} catch (const std::exception &e) {
+    std::fprintf(stderr, "config-test: %s\n", e.what());
+    return 1;
 }

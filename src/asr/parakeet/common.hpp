@@ -1,101 +1,59 @@
 #pragma once
-#include "asr/int8_gemv.hpp"
-#include "core/types.hpp"
+#include "asr/parakeet/frontend.hpp"
+#include "asr/parakeet/safetensors.hpp"
+#include "asr/parakeet/tdt_decoder.hpp"
+#include "asr/transcriber.hpp"
 
 #include <arm_neon.h>
-#include <array>
 #include <cstddef>
-#include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace dictate::parakeet {
 
-// Preprocessor, encoder, and decoder geometry of parakeet-tdt-0.6b-v3 (config.json).
-inline constexpr int mels = 128, n_fft = 512, window = 400, hop = 160, bins = n_fft / 2 + 1;
-inline constexpr float preemphasis = 0.97f, log_guard = 1e-5f, norm_eps = 1e-5f;
-inline constexpr int d_model = 1024, heads = 8, head_dim = d_model / heads, layers = 24, ff_dim = 4 * d_model,
-                     kernel = 9;
-inline constexpr int sub_channels = 256, sub_freq = mels / 8, max_pos_t = 400;
-static_assert(((max_piece_samples + n_fft - window + hop) / hop + 7) / 8 <= max_pos_t,
-              "max_pos_t must cover max_piece_samples after 8x subsampling");
-inline constexpr int pred_dim = 640, joint_dim = 640, vocab = 8192, blank = vocab, lstm_layers = 2;
-inline constexpr std::array<int, 5> durations{0, 1, 2, 3, 4};
-inline constexpr int outputs = vocab + 1 + int(durations.size());
-// Greedy TDT moves on one frame after this many symbols without advancing (decoding.greedy.max_symbols).
-inline constexpr int max_symbols = 10;
+struct CpuHead {
+    Subsampling sub;
+    TdtDecoder decoder;
+};
 
-// Read-only safetensors reader with strict JSON header validation and alignment-safe F32 pread() reads.
-class SafetensorsFile {
-    struct Entry {
-        std::string dtype;
-        std::vector<int64_t> shape;
-        size_t begin = 0, end = 0;
-    };
+// Loads CPU subsampling + TDT decoder from `cpu_head.safetensors` (verifying all tensors consumed) or falls back
+// to full `model.safetensors` without consuming encoder weights.
+CpuHead load_cpu_head(const std::string &path);
 
-    int fd_ = -1;
-    size_t file_size_ = 0;
-    size_t data_offset_ = 0;
-    std::unordered_map<std::string, Entry> entries_;
+// Planar src [channels][src_stride] (row c starts at src + c * src_stride, src_stride >= valid_t) to row-major
+// dst [valid_t][channels], in 4x4 NEON register blocks so every store extends one of four contiguous output rows.
+// Returns false when any of the channels * valid_t values read is NaN or +-Inf; columns at or past valid_t are
+// neither read nor checked. The FP16 form widens exactly.
+bool transpose_planar_f16_to_row_checked(const float16_t *src, size_t src_stride, size_t channels, size_t valid_t,
+                                         float *dst);
+bool transpose_planar_f32_to_row_checked(const float *src, size_t src_stride, size_t channels, size_t valid_t,
+                                         float *dst);
 
+// What the Parakeet backends share: the CPU TDT decoder and detokenizer behind an encoder that differs per backend.
+class ParakeetBackend : public Transcriber {
   public:
-    explicit SafetensorsFile(const std::string &path);
-    SafetensorsFile(const SafetensorsFile &) = delete;
-    SafetensorsFile &operator=(const SafetensorsFile &) = delete;
-    SafetensorsFile(SafetensorsFile &&o) noexcept;
-    SafetensorsFile &operator=(SafetensorsFile &&o) noexcept;
-    ~SafetensorsFile();
+    // How many final encoder frames (80 ms each) the tail beam of transcribe_alternatives() covers.
+    static constexpr int tail_frames = 12;
 
-    // Reads the named float32 tensor into a contiguous vector and marks it consumed.
-    std::vector<float> take_f32(const std::string &name, const std::vector<int64_t> &shape);
-    void check_consumed() const;
+  protected:
+    ParakeetBackend(TdtDecoder decoder, std::vector<std::string> pieces);
+
+    // Encodes one piece: sets `enc_out` to row-major finite [valid_t][joint_dim] floats owned by the subclass (valid
+    // until its next call) and returns valid_t, or 0 for a piece too short to hold a word. Adds to
+    // timing_.frontend_ms and timing_.encoder_ms.
+    virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;
+
+    std::string transcribe(const float *samples, size_t n, Language language) final;
+    std::vector<Word> transcribe_words(const float *samples, size_t n, Language language) final;
+    WordsWithAlternatives transcribe_alternatives(const float *samples, size_t n, Language language) final;
+
+    TdtDecoder decoder_;
+    std::vector<std::string> pieces_;
+    size_t lanes_; // P-cores the decoder's large matrix products are split across
+
+  private:
+    // decode(enc, valid_t) on the encoded piece, timed as the decoder stage; an empty result for a piece too short.
+    template <class Decode> auto decode_piece(const float *samples, size_t n, Decode &&decode);
 };
-
-// librosa's Slaney mel filter bank [mels][bins] matching parakeet-mlx.
-std::vector<float> slaney_filterbank();
-
-// Periodic Hann window of `window` samples, zero-padded to `n_fft`.
-std::vector<float> hann_window();
-
-// Pre-emphasized samples, reflect-padded by n_fft / 2 on both sides and zero-extended so each of the `frames` hops
-// holds n_fft samples. Reflection needs n > n_fft / 2; throws std::invalid_argument otherwise.
-std::vector<float> padded_signal(const float *samples, int n, int &frames);
-
-// Normalized log-mel [frames][mels] in float32 via Accelerate vDSP/BLAS, matching parakeet-mlx (n > n_fft / 2).
-std::vector<float> compute_mel(const float *samples, int n, const std::vector<float> &filterbank,
-                               const std::vector<float> &hann, int &out_frames);
-
-// Relative positions T-1 .. -(T-1) as sinusoids [2T-1][d_model] in float32, pre-scaled by 1/sqrt(head_dim).
-std::vector<float> relative_positions(int t);
-
-// Converts float32 values to IEEE FP16 via NEON into caller-provided `dst`.
-void to_f16(const float *src, float16_t *dst, size_t n);
-
-// The prediction and joint networks on the CPU (~12 MB INT8 weights, NEON SDOT).
-struct TdtDecoder {
-    std::vector<float16_t> embed; // [vocab + 1][pred_dim]
-    std::array<simd::Matrix8, lstm_layers> lstm;
-    simd::Matrix8 pred, out; // joint.pred [joint_dim][pred_dim], joint.joint_net.2 [outputs][joint_dim]
-};
-
-TdtDecoder load_tdt_decoder(SafetensorsFile &st);
-
-struct Token {
-    int id = 0;
-    int end_frame = 0;
-    float prob = 1.f;
-};
-
-// Greedy TDT decoding over enc [t][joint_dim], recording frame end (at most t) and winning token softmax probability.
-std::vector<Token> decode_greedy(const TdtDecoder &decoder, const float *enc, int t, size_t lanes);
-
-// Reads the 8192 SentencePiece pieces from tokenizer.vocab.
-std::vector<std::string> read_pieces(const std::string &path);
-
-// Groups SentencePiece tokens into words with end timestamps (80 ms/frame = 1280 samples) and geometric-mean prob.
-std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const std::vector<Token> &tokens);
-
-std::string join_words(const std::vector<Word> &words);
 
 } // namespace dictate::parakeet

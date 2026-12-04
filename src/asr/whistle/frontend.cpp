@@ -75,6 +75,9 @@ size_t Frontend::operator()(const float *samples, size_t n, float *mel) {
         mean *= scale;
         for (size_t t = 0; t < valid; ++t)
             var += (row[t] - mean) * (row[t] - mean);
+        // A NaN/Inf sample, or one whose power overflows float32, leaves a non-finite log-mel and hence variance.
+        if (!std::isfinite(var))
+            throw std::invalid_argument("audio samples must be finite and within float32 power range");
         const double inv = 1 / (std::sqrt(var * dof) + 1e-5);
         for (size_t t = 0; t < valid; ++t)
             row[t] = float((row[t] - mean) * inv);

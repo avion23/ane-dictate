@@ -1,7 +1,10 @@
 #include "asr/transcriber.hpp"
 
+#include "asr/parakeet/parakeet_coreml.hpp"
+#if !defined(ANE_DICTATE_COREML_ONLY)
 #include "asr/parakeet/parakeet_ane.hpp"
 #include "asr/whistle/backend.hpp"
+#endif
 #include "core/stream.hpp"
 #if ANE_DICTATE_MLX
 #include "asr/parakeet/parakeet_mlx.hpp"
@@ -40,8 +43,23 @@ template <class Fn> size_t for_each_piece(const std::vector<float> &samples, siz
 std::vector<Word> Transcriber::transcribe_words(const float *samples, size_t n, Language language) {
     std::vector<Word> out;
     for (auto &word : split_words(transcribe(samples, n, language)))
-        out.push_back({std::move(word), 0, 1.f});
+        out.push_back({std::move(word), 0, 0, 1.f});
     return out;
+}
+
+WordsWithAlternatives Transcriber::transcribe_alternatives(const float *samples, size_t n, Language language) {
+    return {transcribe_words(samples, n, language), {}, 1.f};
+}
+
+// Appends the words of the piece at sample `at` to `out` with their timestamps moved to the clip's origin.
+static void append_piece(std::vector<Word> &out, std::vector<Word> piece, size_t at) {
+    for (auto &word : piece) {
+        if (word.end_sample) {
+            word.start_sample += at;
+            word.end_sample += at;
+        }
+        out.push_back(std::move(word));
+    }
 }
 
 std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language language) {
@@ -50,11 +68,24 @@ std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language
     if (samples.size() < sample_rate / 100)
         return out;
     timing_.chunks = for_each_piece(samples, chunk_limit(), [&](size_t at, size_t size) {
-        for (auto &word : transcribe_words(samples.data() + at, size, language)) {
-            if (word.end_sample)
-                word.end_sample += at;
-            out.push_back(std::move(word));
-        }
+        append_piece(out, transcribe_words(samples.data() + at, size, language), at);
+    });
+    return out;
+}
+
+WordsWithAlternatives Transcriber::words_with_alternatives(const std::vector<float> &samples, Language language) {
+    timing_ = {};
+    WordsWithAlternatives out;
+    if (samples.size() < sample_rate / 100)
+        return out;
+    timing_.chunks = for_each_piece(samples, chunk_limit(), [&](size_t at, size_t size) {
+        // Only the last piece ends where the clip ends, so only it needs the tail beam.
+        if (at + size < samples.size())
+            return append_piece(out.words, transcribe_words(samples.data() + at, size, language), at);
+        auto last = transcribe_alternatives(samples.data() + at, size, language);
+        append_piece(out.words, std::move(last.words), at);
+        out.tail_alternatives = std::move(last.tail_alternatives);
+        out.decidedness = last.decidedness;
     });
     return out;
 }
@@ -79,6 +110,9 @@ std::string Transcriber::operator()(const std::vector<float> &samples, Language 
 
 std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string &model_dir, Precision precision) {
     switch (backend) {
+    case Backend::parakeet_coreml:
+        return make_parakeet_coreml_transcriber(model_dir, precision);
+#if !defined(ANE_DICTATE_COREML_ONLY)
     case Backend::parakeet_ane:
         return make_parakeet_ane_transcriber(model_dir, precision);
     case Backend::parakeet_mlx:
@@ -92,6 +126,12 @@ std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string
         if (precision != Precision::fp16)
             throw std::invalid_argument("the whistle backend runs only in fp16");
         return make_whistle_transcriber(model_dir);
+#else
+    case Backend::parakeet_ane:
+    case Backend::parakeet_mlx:
+    case Backend::whistle:
+        throw std::runtime_error("only parakeet-coreml is enabled in CoreML-only builds");
+#endif
     }
     throw std::invalid_argument("unknown backend");
 }

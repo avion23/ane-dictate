@@ -1,13 +1,20 @@
 #include "core/stream.hpp"
 
+#include "core/audio_io.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <limits>
 
 namespace dictate {
 namespace {
 using Words = std::vector<std::string>;
 constexpr size_t anchor = 4, slack = 8; // words matched to locate a prefix; how far it may have shifted
+// How far the end timestamp of one word moves between two transcripts of the same audio (measured: up to 400 ms at the
+// right edge of a growing window). A word ending further than this past the committed audio holds untyped speech.
+constexpr size_t frontier_slack = stream_rate / 2;
 
 std::string_view stem(std::string_view word) {
     while (!word.empty() && std::ispunct(static_cast<unsigned char>(word.front())))
@@ -19,14 +26,37 @@ std::string_view stem(std::string_view word) {
 
 struct Match {
     size_t end, score, rank;
+    bool tail; // the last prefix word itself is words[end - 1]
+};
+
+// A transcript as the agreement logic reads it, in place: the text of word i and, where known, its start and end
+// sample (0 otherwise). `timed()` tells whether every word has an end sample.
+struct PlainWords {
+    const Words &words;
+    const std::vector<size_t> *ends = nullptr; // per word, or null; one of another length is used where it reaches
+
+    size_t size() const { return words.size(); }
+    const std::string &text(size_t i) const { return words[i]; }
+    size_t start(size_t) const { return 0; }
+    size_t end(size_t i) const { return ends && i < ends->size() ? (*ends)[i] : 0; }
+    bool timed() const { return ends && ends->size() == words.size(); }
+};
+struct TimedWords {
+    const std::vector<Word> &words;
+
+    size_t size() const { return words.size(); }
+    const std::string &text(size_t i) const { return words[i].text; }
+    size_t start(size_t i) const { return words[i].start_sample; }
+    size_t end(size_t i) const { return words[i].end_sample; }
+    bool timed() const { return true; }
 };
 
 // Where `prefix`, transcribed separately, ends in `words`: the position after the best match of its last `anchor`
 // words within `slack` of prefix.size(). Strict contiguous suffix matches rank highest, while positional matches
 // across the anchor window still anchor alignment if the final committed word was revised; nearest wins ties.
-Match locate(const Words &prefix, const Words &words) {
+template <class Transcript> Match locate(const Words &prefix, const Transcript &words) {
     const size_t m = prefix.size();
-    Match best{std::min(m, words.size()), 0, 0};
+    Match best{std::min(m, words.size()), 0, 0, false};
     const size_t last = std::min(words.size(), m + slack);
     if (m == 0 || last == 0)
         return best;
@@ -36,7 +66,7 @@ Match locate(const Words &prefix, const Words &words) {
         size_t suffix = 0, matches = 0;
         bool unbroken = true;
         for (size_t k = 0; k < len; ++k) {
-            if (same_word(prefix[m - 1 - k], words[end - 1 - k])) {
+            if (same_word(prefix[m - 1 - k], words.text(end - 1 - k))) {
                 ++matches;
                 if (unbroken)
                     ++suffix;
@@ -47,24 +77,126 @@ Match locate(const Words &prefix, const Words &words) {
         const size_t rank = suffix * (anchor + 1) + matches;
         const auto distance = [m](size_t e) { return e > m ? e - m : m - e; };
         if (rank > best.rank || (rank && rank == best.rank && distance(end) < distance(best.end)))
-            best = {end, matches, rank};
+            best = {end, matches, rank, suffix > 0};
     }
     return best;
 }
 
-// Types words[from, to) and appends them (and optional end timestamps) to the committed words.
-std::string emit(Agreement &state, const Words &words, const std::vector<size_t> *ends, size_t from, size_t to) {
+// Where the held words start in `words`: the index nearest `hint`, within `slack`, at which `words` continue with the
+// first two of them (the first one if it is the only one held or the last of `words`).
+template <class Transcript>
+std::optional<size_t> locate_held(const Words &pending, const Transcript &words, size_t hint) {
+    if (pending.empty())
+        return std::nullopt;
+    const auto starts_at = [&](size_t j) {
+        return j < words.size() && same_word(words.text(j), pending[0]) &&
+               (pending.size() < 2 || j + 1 == words.size() || same_word(words.text(j + 1), pending[1]));
+    };
+    for (size_t d = 0; d <= slack; ++d) {
+        if (starts_at(hint + d))
+            return hint + d;
+        if (d && d <= hint && starts_at(hint - d))
+            return hint - d;
+    }
+    return std::nullopt;
+}
+
+// Where typing resumes in `words`, the newest transcript of the window: after the committed words. nullopt when `words` hold neither an established (>= 2 words) committed anchor nor the held
+// words, so nothing places them.
+//
+// The last committed word itself is the only exact anchor. Without it, locate() merely counts words and takes
+// words[end - 1] for a rewrite of that word, which fails whenever the model rewrote a span into another number of
+// words: "twenty eight dollars seventy five cents" becomes "$28.75" after "twenty" was typed, "two day" becomes
+// "two-day". Counting then resumes past speech that was never typed. Two bounds keep it from doing so: typing
+// resumes no later than the first word ending clearly past the committed audio, and no later than the held words,
+// which are untyped by definition.
+template <class Transcript> std::optional<size_t> resume_point(const Agreement &state, const Transcript &words) {
+    const Match loc = locate(state.committed, words);
+    if (loc.tail || state.committed.empty())
+        return loc.end;
+    const auto held = locate_held(state.pending, words, loc.end);
+    // Held words at the very start mean the transcript dropped the committed speech altogether: a glitch, and its
+    // first word is cased as a sentence start.
+    if (loc.score == 0 && state.committed.size() >= 2)
+        return held && *held > 0 ? held : std::nullopt;
+    size_t from = loc.end;
+    const size_t frontier = state.committed_ends.empty() ? 0 : state.committed_ends.back();
+    if (words.timed() && frontier > 0) {
+        size_t covered = 0;
+        while (covered < from && words.end(covered) <= frontier + frontier_slack)
+            ++covered;
+        from = covered;
+    }
+    return held ? std::min(from, *held) : from;
+}
+
+// Types words[from, to) and appends them (with their start/end timestamps) to the committed words.
+template <class Transcript> std::string emit(Agreement &state, const Transcript &words, size_t from, size_t to) {
     std::string text;
     for (size_t i = from; i < to; ++i) {
         if (state.typed || !text.empty())
             text += ' ';
-        text += words[i];
-        state.committed.push_back(words[i]);
-        state.committed_ends.push_back(ends && i < ends->size() ? (*ends)[i] : 0);
+        text += words.text(i);
+        state.committed.push_back(words.text(i));
+        state.committed_starts.push_back(words.start(i));
+        state.committed_ends.push_back(words.end(i));
     }
     state.typed = state.typed || !text.empty();
     return text;
 }
+
+// The text typed for `words`, or nullopt (state untouched) when nothing places them after the committed words.
+template <class Transcript>
+std::optional<std::string> commit_impl(Agreement &state, const Transcript &words, size_t hold) {
+    // If an established anchor completely vanishes in a transient hypothesis, wait for the next tick rather than
+    // blindly skipping `committed.size()` words into the middle of new speech.
+    const auto resume = resume_point(state, words);
+    if (!resume)
+        return std::nullopt;
+    const size_t from = *resume;
+    const size_t avail = words.size() > from + hold ? words.size() - from - hold : 0;
+    const size_t n = std::min(state.pending.size(), avail);
+    size_t agreed = 0;
+    while (agreed < n && same_word(state.pending[agreed], words.text(from + agreed)))
+        ++agreed;
+    auto text = emit(state, words, from, from + agreed);
+    // Assigned word by word, so the strings already held keep their storage.
+    const size_t first = from + agreed;
+    state.pending.resize(words.size() - first);
+    for (size_t i = first; i < words.size(); ++i)
+        state.pending[i - first] = words.text(i);
+    return text;
+}
+
+// Raised-cosine gain i of an n-sample fade: rising from 0 (`sign` -1) or falling from 1 (`sign` +1).
+float fade_gain(size_t i, size_t n, float sign) {
+    constexpr float pi = 3.14159265358979323846f;
+    return 0.5f * (1.f + sign * std::cos(pi * float(i) / float(n)));
+}
+
+template <size_t N> std::array<float, N> fade_table(float sign) {
+    std::array<float, N> gains;
+    for (size_t i = 0; i < N; ++i)
+        gains[i] = fade_gain(i, N, sign);
+    return gains;
+}
+
+// Multiplies x[0, n) by an n-sample fade: from the table when it is the full-length one, computed for a window
+// shorter than the fade.
+template <size_t N> void apply_fade(float *x, size_t n, const std::array<float, N> &full, float sign) {
+    if (n == N) {
+        for (size_t i = 0; i < N; ++i)
+            x[i] *= full[i];
+        return;
+    }
+    for (size_t i = 0; i < n; ++i)
+        x[i] *= fade_gain(i, n, sign);
+}
+
+constexpr size_t left_fade = stream_rate * 15 / 1000;  // 15 ms (240 samples)
+constexpr size_t right_fade = stream_rate * 25 / 1000; // 25 ms (400 samples)
+const std::array<float, left_fade> fade_in = fade_table<left_fade>(-1.f);
+const std::array<float, right_fade> fade_out = fade_table<right_fade>(1.f);
 } // namespace
 
 std::vector<std::string> split_words(std::string_view text) {
@@ -88,17 +220,12 @@ bool same_word(std::string_view a, std::string_view b) {
            });
 }
 
+std::string commit(Agreement &state, const std::vector<Word> &words, size_t hold_words) {
+    return commit_impl(state, TimedWords{words}, hold_words).value_or(std::string());
+}
+
 std::string commit(Agreement &state, const Words &words, const std::vector<size_t> &ends, bool settled) {
-    const size_t from = locate(state.committed, words).end;
-    const size_t hold = settled ? 0 : 1;
-    const size_t avail = words.size() > from + hold ? words.size() - from - hold : 0;
-    const size_t n = std::min(state.pending.size(), avail);
-    size_t agreed = 0;
-    while (agreed < n && same_word(state.pending[agreed], words[from + agreed]))
-        ++agreed;
-    auto text = emit(state, words, &ends, from, from + agreed);
-    state.pending.assign(words.begin() + std::ptrdiff_t(from + agreed), words.end());
-    return text;
+    return commit_impl(state, PlainWords{words, &ends}, settled ? 0 : 1).value_or(std::string());
 }
 
 std::string commit(Agreement &state, std::string_view hypothesis, bool settled) {
@@ -112,7 +239,14 @@ size_t trim_committed(Agreement &state, size_t cut_sample) {
            state.committed_ends[drop] <= cut_sample)
         ++drop;
     state.committed.erase(state.committed.begin(), state.committed.begin() + std::ptrdiff_t(drop));
+    if (drop <= state.committed_starts.size())
+        state.committed_starts.erase(state.committed_starts.begin(),
+                                     state.committed_starts.begin() + std::ptrdiff_t(drop));
+    else
+        state.committed_starts.clear();
     state.committed_ends.erase(state.committed_ends.begin(), state.committed_ends.begin() + std::ptrdiff_t(drop));
+    for (size_t &start : state.committed_starts)
+        start = start > cut_sample ? start - cut_sample : 0;
     for (size_t &end : state.committed_ends)
         end = end > cut_sample ? end - cut_sample : 0;
     return drop;
@@ -120,8 +254,11 @@ size_t trim_committed(Agreement &state, size_t cut_sample) {
 
 std::string flush(Agreement &state, std::string_view final_text) {
     const auto words = split_words(final_text);
-    auto text = emit(state, words, nullptr, locate(state.committed, words).end, words.size());
+    const PlainWords plain{words};
+    const size_t from = resume_point(state, plain).value_or(std::min(state.committed.size(), words.size()));
+    auto text = emit(state, plain, from, words.size());
     state.committed.clear();
+    state.committed_starts.clear();
     state.committed_ends.clear();
     state.pending.clear();
     return text;
@@ -129,10 +266,15 @@ std::string flush(Agreement &state, std::string_view final_text) {
 
 std::string advance(Agreement &state, std::string_view head) {
     const auto words = split_words(head);
-    const auto inside = locate(words, state.committed);
+    const auto inside = locate(words, PlainWords{state.committed});
     if (inside.score < std::min<size_t>(2, words.size()))
         return flush(state, head);
     state.committed.erase(state.committed.begin(), state.committed.begin() + std::ptrdiff_t(inside.end));
+    if (inside.end <= state.committed_starts.size())
+        state.committed_starts.erase(state.committed_starts.begin(),
+                                     state.committed_starts.begin() + std::ptrdiff_t(inside.end));
+    else
+        state.committed_starts.clear();
     if (inside.end <= state.committed_ends.size())
         state.committed_ends.erase(state.committed_ends.begin(),
                                    state.committed_ends.begin() + std::ptrdiff_t(inside.end));
@@ -144,6 +286,8 @@ std::string advance(Agreement &state, std::string_view head) {
 
 size_t quietest_point(const float *samples, size_t lo, size_t hi) {
     constexpr size_t span = stream_rate / 10;
+    if (hi <= lo || hi - lo < span)
+        return hi;
     size_t best = hi;
     double least = std::numeric_limits<double>::infinity();
     for (size_t at = lo; at + span <= hi; at += span / 2) {
@@ -163,5 +307,282 @@ size_t window_cut(const float *samples, size_t n, size_t committed, size_t words
     const size_t estimate = words ? size_t(double(n) * double(committed) / double(words)) : 0;
     const size_t hi = std::clamp(estimate, range, n - 2 * stream_rate);
     return quietest_point(samples, hi - range, hi);
+}
+
+std::string LiveStream::hud_pending() const {
+    std::string out;
+    for (const auto &w : agreement_.pending) {
+        if (!out.empty())
+            out += ' ';
+        out += w;
+    }
+    return out;
+}
+
+HudSnapshot LiveStream::hud_snapshot(size_t max_committed) const {
+    HudSnapshot snap;
+    const size_t first = hud_committed_.size() > max_committed ? hud_committed_.size() - max_committed : 0;
+    const auto &pending = agreement_.pending;
+    snap.words.reserve(hud_committed_.size() - first + pending.size());
+    for (size_t i = first; i < hud_committed_.size(); ++i)
+        snap.words.push_back({hud_committed_[i], 1.f, false});
+    // The pending words are the last words of last_words_, which carry the confidences.
+    const bool timed = pending.size() <= last_words_.size();
+    const size_t tail = timed ? last_words_.size() - pending.size() : 0;
+    for (size_t i = 0; i < pending.size(); ++i)
+        snap.words.push_back({pending[i], timed ? std::clamp(last_words_[tail + i].confidence, 0.f, 1.f) : 1.f, true});
+    snap.settling_tail = !pending.empty();
+    if (snap.settling_tail) {
+        snap.tail_alternatives = tail_alternatives_;
+        snap.decidedness = decidedness_;
+    }
+    return snap;
+}
+
+void LiveStream::clear_tail() {
+    tail_alternatives_.clear();
+    decidedness_ = 1.f;
+}
+
+void LiveStream::append_hud_committed(const std::string &newly_typed) {
+    for (auto &w : split_words(newly_typed))
+        hud_committed_.push_back(std::move(w));
+    if (hud_committed_.size() > 32)
+        hud_committed_.erase(hud_committed_.begin(), hud_committed_.begin() + std::ptrdiff_t(hud_committed_.size() - 32));
+}
+
+LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_len, std::string &settled_text) {
+    settled_text.clear();
+    if (window_len == seen_len_ || window_len < min_window)
+        return {};
+    seen_len_ = window_len;
+
+    const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
+    const size_t delta_len = window_len - eval_rel;
+
+    if (!speech_started_) {
+        if (is_silent(window, window_len)) {
+            if (window_len > 4 * stream_rate) {
+                const size_t keep = stream_rate / 2;
+                offset_ += window_len - keep;
+                seen_len_ = keep;
+            }
+            return {};
+        }
+        speech_started_ = true;
+    }
+
+    // Once speech has started, gate purely silent new audio so pauses cost 0% ANE after settling.
+    const bool delta_silent =
+        delta_len >= (stream_rate * 15 / 100) && is_silent(window + eval_rel, delta_len);
+    const bool pause_600 = trailing_silence(window, window_len, clause_pause);
+    const bool pause_utterance = trailing_silence(window, window_len, utterance_pause);
+
+    if (delta_silent && pause_utterance) {
+        if (!utterance_settled_ && !last_words_.empty()) {
+            settled_text = commit(agreement_, last_words_, 0);
+            append_hud_committed(settled_text);
+            pending_conf_ = -1.f;
+            clear_tail();
+            utterance_settled_ = true;
+        }
+        if (window_len > 16 * stream_rate && is_silent(window + (window_len - 4 * stream_rate), 4 * stream_rate)) {
+            const size_t keep = stream_rate / 2;
+            offset_ += window_len - keep;
+            agreement_.committed.clear();
+            agreement_.committed_starts.clear();
+            agreement_.committed_ends.clear();
+            agreement_.pending.clear();
+            last_words_.clear();
+            clear_tail();
+            speech_started_ = false;
+            clause_settled_ = false;
+            utterance_settled_ = false;
+            seen_len_ = keep;
+            last_eval_end_ = offset_;
+        }
+        return {};
+    }
+
+    if (delta_silent && pause_600 && clause_settled_)
+        return {};
+
+    if (window_len > window_limit) {
+        const size_t cut = window_cut(window, window_len, agreement_.committed.size(),
+                                      agreement_.committed.size() + agreement_.pending.size());
+        return {Action::run_long_cut, 2, cut, true};
+    }
+
+    const size_t hold = pause_600 ? 1 : 2;
+    return {Action::run_words, hold, 0, !pause_600};
+}
+
+std::vector<float> LiveStream::conditioned_window(const float *window, size_t window_len) const {
+    constexpr size_t pad_sil = stream_rate * 240 / 1000; // 240 ms (3840 samples)
+
+    std::vector<float> out;
+    out.reserve(window_len + pad_sil);
+    out.assign(window, window + window_len);
+    if (offset_ > 0)
+        apply_fade(out.data(), std::min(window_len, left_fade), fade_in, -1.f);
+    const size_t n_out = std::min(window_len, right_fade);
+    apply_fade(out.data() + (window_len - n_out), n_out, fade_out, 1.f);
+    out.resize(window_len + pad_sil, 0.f);
+    return out;
+}
+
+std::string LiveStream::apply_words(const float *window, size_t window_len, std::vector<Word> timed,
+                                    size_t hold_words) {
+    return apply_words_with_alts(window, window_len, {std::move(timed), {}, 1.f}, hold_words);
+}
+
+std::string LiveStream::apply_words_with_alts(const float *window, size_t window_len, WordsWithAlternatives result,
+                                              size_t hold_words) {
+    auto &timed = result.words;
+    last_eval_end_ = offset_ + window_len;
+    for (auto &w : timed) {
+        w.start_sample = std::min(w.start_sample, window_len);
+        w.end_sample = std::min(w.end_sample, window_len);
+    }
+
+    size_t effective_hold = hold_words;
+    if (hold_words >= 2 && window_len > right_horizon) {
+        const size_t cutoff = window_len - right_horizon;
+        size_t tail_words = 0;
+        for (auto it = timed.rbegin(); it != timed.rend(); ++it) {
+            if (it->end_sample > cutoff)
+                ++tail_words;
+            else
+                break;
+        }
+        effective_hold = std::max(hold_words, tail_words);
+    }
+
+    auto aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold);
+    if (!aligned) {
+        // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
+        // the settle cache and leave the pause gates open: the next tick retries instead of settling on this one.
+        trim_if_needed(window, window_len);
+        return {};
+    }
+    std::string typed = std::move(*aligned);
+    last_words_ = timed;
+    // The alternatives describe the end of this transcript, which is on show only while its last words are pending.
+    if (agreement_.pending.empty()) {
+        clear_tail();
+    } else {
+        tail_alternatives_ = std::move(result.tail_alternatives);
+        // Written so that NaN counts as undecided.
+        decidedness_ = result.decidedness >= 0.f ? std::min(result.decidedness, 1.f) : 0.f;
+    }
+    clause_settled_ = (hold_words <= 1);
+    utterance_settled_ = (hold_words == 0);
+    append_hud_committed(typed);
+
+    if (!agreement_.pending.empty() && agreement_.pending.size() <= timed.size()) {
+        float sum = 0.f;
+        const size_t start = timed.size() - agreement_.pending.size();
+        for (size_t i = start; i < timed.size(); ++i)
+            sum += timed[i].confidence;
+        pending_conf_ = sum / float(agreement_.pending.size());
+    } else {
+        pending_conf_ = -1.f;
+    }
+
+    trim_if_needed(window, window_len);
+    return typed;
+}
+
+void LiveStream::trim_if_needed(const float *window, size_t window_len) {
+    if (window_len <= timed_window_limit || agreement_.committed.size() < 5)
+        return;
+
+    // Pick the latest inter-word boundary leaving >= 4 committed anchor words AND >= 2.2 s of audio context.
+    for (size_t i = agreement_.committed.size() - 5;; --i) {
+        const size_t end_i = i < agreement_.committed_ends.size() ? agreement_.committed_ends[i] : 0;
+        const size_t start_next = (i + 1) < agreement_.committed_starts.size() ? agreement_.committed_starts[i + 1] : 0;
+        if (end_i > 0 && start_next >= end_i && window_len >= start_next + timed_context) {
+            const size_t cut = quietest_point(window, end_i, start_next);
+            if (cut >= stream_rate) {
+                trim_committed(agreement_, cut);
+                offset_ += cut;
+                seen_len_ = window_len - cut;
+                // Keep last_words_ aligned with the trimmed window so pause-settling cache stays valid: the words
+                // ending after the cut move to the front, in place.
+                size_t kept = 0;
+                for (size_t at = 0; at < last_words_.size(); ++at) {
+                    Word &w = last_words_[at];
+                    if (w.end_sample <= cut)
+                        continue;
+                    w.start_sample = w.start_sample > cut ? w.start_sample - cut : 0;
+                    w.end_sample -= cut;
+                    if (kept != at)
+                        last_words_[kept] = std::move(w);
+                    ++kept;
+                }
+                last_words_.resize(kept);
+                return;
+            }
+        }
+        if (i == 0)
+            break;
+    }
+}
+
+std::string LiveStream::apply_long_cut(std::string_view head_text, size_t cut_at) {
+    std::string typed = advance(agreement_, head_text);
+    // Committed words carried past the cut keep their place in the audio: move them to the new window origin.
+    for (size_t &start : agreement_.committed_starts)
+        start = start > cut_at ? start - cut_at : 0;
+    for (size_t &end : agreement_.committed_ends)
+        end = end > cut_at ? end - cut_at : 0;
+    append_hud_committed(typed);
+    last_words_.clear();
+    clear_tail();
+    offset_ += cut_at;
+    seen_len_ = 0;
+    last_eval_end_ = offset_;
+    clause_settled_ = false;
+    utterance_settled_ = false;
+    return typed;
+}
+
+bool LiveStream::needs_finish_asr(const float *tail, size_t tail_len) const {
+    if (!speech_started_ || tail_len < stream_rate * 15 / 100 || is_silent(tail, tail_len))
+        return false;
+    const size_t eval_rel = last_eval_end_ > offset_ ? std::min(tail_len, last_eval_end_ - offset_) : 0;
+    const size_t delta_len = tail_len - eval_rel;
+    if (utterance_settled_ && (delta_len < stream_rate * 15 / 100 || is_silent(tail + eval_rel, delta_len)))
+        return false;
+    if (eval_rel > 0 && agreement_.pending.empty() &&
+        (delta_len < stream_rate * 15 / 100 || is_silent(tail + eval_rel, delta_len)))
+        return false;
+    return true;
+}
+
+std::string LiveStream::finish(std::optional<std::string_view> final_text) {
+    std::string typed;
+    const bool held = !agreement_.pending.empty() && !last_words_.empty();
+    // A final transcript that is empty or that nothing places after the committed words says nothing about the held
+    // words (the model returns no words at all for some windows of clear speech), so it must not discard them: they
+    // settle from the last aligned hypothesis instead.
+    const auto unplaced = [&](std::string_view text) {
+        const auto words = split_words(text);
+        return words.empty() || !resume_point(agreement_, PlainWords{words});
+    };
+    if (final_text.has_value() && !(held && unplaced(*final_text))) {
+        typed = flush(agreement_, *final_text);
+    } else if (held) {
+        typed = commit(agreement_, last_words_, 0);
+        agreement_.committed.clear();
+        agreement_.committed_starts.clear();
+        agreement_.committed_ends.clear();
+        agreement_.pending.clear();
+    }
+    append_hud_committed(typed);
+    last_words_.clear();
+    clear_tail();
+    pending_conf_ = -1.f;
+    return typed;
 }
 } // namespace dictate

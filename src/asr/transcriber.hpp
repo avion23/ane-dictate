@@ -22,6 +22,10 @@ class Transcriber {
     std::string operator()(const std::vector<float> &samples, Language language);
     // The same pieces as words with end timestamps (samples from the start of `samples`) and softmax confidences.
     std::vector<Word> words(const std::vector<float> &samples, Language language);
+    // words() plus what else the end of the clip could have been and how decided the model was about it (both of the
+    // last piece). `words` equals what words() returns. Backends that cannot tell report no alternatives and
+    // decidedness 1.
+    virtual WordsWithAlternatives words_with_alternatives(const std::vector<float> &samples, Language language);
     const Timing &timing() const { return timing_; }
     // Where the encoder runs: "ANE" or "GPU".
     virtual const char *encoder_device() const = 0;
@@ -32,6 +36,8 @@ class Transcriber {
     // One piece of 1 to max_piece_samples samples; adds its stages to timing_.
     virtual std::string transcribe(const float *samples, size_t n, Language language) = 0;
     virtual std::vector<Word> transcribe_words(const float *samples, size_t n, Language language);
+    // One piece for words_with_alternatives(); by default transcribe_words() without alternatives.
+    virtual WordsWithAlternatives transcribe_alternatives(const float *samples, size_t n, Language language);
     Timing timing_{};
 
   private:

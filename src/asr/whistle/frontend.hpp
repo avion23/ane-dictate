@@ -14,7 +14,8 @@ class Frontend {
 
   public:
     Frontend();
-    // Normalized log-mel [mels][frames], zero beyond the valid frames; returns n / hop.
+    // Normalized log-mel [mels][frames], finite and zero beyond the valid frames; returns n / hop. Throws
+    // std::invalid_argument for a length outside 160 .. 480000 or samples that are non-finite or overflow float32 power.
     size_t operator()(const float *samples, size_t n, float *mel);
 };
 } // namespace whistle

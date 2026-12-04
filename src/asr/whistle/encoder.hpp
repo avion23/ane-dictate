@@ -25,7 +25,7 @@ class Encoder {
     explicit Encoder(const std::string &dir);
     size_t capacity() const { return buckets_.back().capacity; }
     // mel [mels][frames] from Frontend, run in the smallest bucket that holds `valid` frames; writes [result][dim]
-    // time-major into out, which needs capacity() rows.
+    // time-major into out, which needs capacity() rows. Throws std::runtime_error if a valid row is not finite.
     size_t operator()(const float *mel, size_t valid, float *out);
 };
 } // namespace whistle

@@ -1,0 +1,537 @@
+#include "asr/parakeet/tdt_decoder.hpp"
+#include "asr/parakeet/frontend.hpp"
+
+#include <Accelerate/Accelerate.h>
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+
+namespace dictate::parakeet {
+namespace {
+
+static_assert(pred_dim % 16 == 0 && joint_dim % 16 == 0, "INT8 GEMV requires dimensions divisible by 16");
+static_assert(!durations.empty(), "TDT requires at least one duration bin");
+
+bool valid_matrix8(const simd::Matrix8 &m, size_t rows, size_t cols) {
+    return m.rows == rows && m.cols == cols && m.w.size() == rows * cols && m.scale.size() == rows &&
+           (m.bias.empty() || m.bias.size() == rows);
+}
+
+bool valid_decoder(const TdtDecoder &d) {
+    if (d.embed.size() != size_t(vocab + 1) * size_t(pred_dim))
+        return false;
+    for (size_t i = 0; i < d.wx.size(); ++i) {
+        if (!valid_matrix8(d.wx[i], 4 * size_t(pred_dim), size_t(pred_dim)) ||
+            !valid_matrix8(d.wh[i], 4 * size_t(pred_dim), size_t(pred_dim)))
+            return false;
+    }
+    return d.pred_w.size() == size_t(joint_dim) * size_t(pred_dim) && d.pred_b.size() == size_t(joint_dim) &&
+           valid_matrix8(d.out, size_t(vocab + 1), size_t(joint_dim)) &&
+           d.dur_w.size() == durations.size() * size_t(joint_dim);
+}
+
+// Replaces every maximal ill-formed UTF-8 subsequence with U+FFFD (Unicode 3.9, table 3-7), as Python's
+// bytes.decode("utf-8", errors="replace") does.
+std::string well_formed_utf8(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const auto lead = uint8_t(s[i]);
+        if (lead < 0x80) {
+            out += s[i++];
+            continue;
+        }
+        size_t need = 0;              // continuation bytes; 0 for a byte that cannot start a sequence
+        uint8_t lo = 0x80, hi = 0xBF; // range of the first continuation byte
+        if (lead >= 0xC2 && lead <= 0xDF) {
+            need = 1;
+        } else if (lead >= 0xE0 && lead <= 0xEF) {
+            need = 2;
+            if (lead == 0xE0)
+                lo = 0xA0; // no overlong forms
+            if (lead == 0xED)
+                hi = 0x9F; // no UTF-16 surrogates
+        } else if (lead >= 0xF0 && lead <= 0xF4) {
+            need = 3;
+            if (lead == 0xF0)
+                lo = 0x90;
+            if (lead == 0xF4)
+                hi = 0x8F; // at most U+10FFFF
+        }
+        size_t got = 0;
+        for (; got < need && i + 1 + got < s.size(); ++got) {
+            const auto b = uint8_t(s[i + 1 + got]);
+            if (b < lo || b > hi)
+                break;
+            lo = 0x80;
+            hi = 0xBF;
+        }
+        if (need && got == need)
+            out.append(s, i, need + 1);
+        else
+            out += "\xEF\xBF\xBD";
+        i += 1 + got;
+    }
+    return out;
+}
+
+int hex_digit(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return 10 + (c - 'A');
+    if (c >= 'a' && c <= 'f')
+        return 10 + (c - 'a');
+    return -1;
+}
+
+bool is_ascii_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+// Decodes one SentencePiece token into raw bytes; returns nullopt for special/control tokens to ignore.
+std::optional<std::string> decode_piece(const std::string &raw) {
+    if (raw == "<unk>" || raw == "<pad>" ||
+        (raw.size() >= 4 && raw.rfind("<|", 0) == 0 && raw.compare(raw.size() - 2, 2, "|>") == 0))
+        return std::nullopt;
+    if (raw.size() == 6 && raw.rfind("<0x", 0) == 0 && raw[5] == '>') {
+        const int hi = hex_digit(raw[3]), lo = hex_digit(raw[4]);
+        if (hi >= 0 && lo >= 0)
+            return std::string(1, static_cast<char>((hi << 4) | lo));
+    }
+    std::string piece;
+    for (size_t at = 0; at < raw.size();) {
+        if (raw.compare(at, 3, "\xE2\x96\x81") == 0) {
+            piece += ' ';
+            at += 3;
+        } else {
+            piece += raw[at++];
+        }
+    }
+    std::string cleaned;
+    cleaned.reserve(piece.size());
+    for (size_t i = 0; i < piece.size(); ++i) {
+        if (is_ascii_space(piece[i]) && i + 1 < piece.size() &&
+            (piece[i + 1] == '.' || piece[i + 1] == '!' || piece[i + 1] == '?'))
+            continue;
+        cleaned += piece[i];
+    }
+    return cleaned;
+}
+
+// Feeds one token embedding through the 2-layer prediction LSTM and joint.pred; h and c are [layer][pred_dim].
+// sigmoid(x) = (1 + tanh(x / 2)) / 2, so one vectorized tanh covers all four gates.
+void predict_step(const TdtDecoder &d, const float *input, float *h, float *c, float *pred, size_t lanes) {
+    constexpr float half = 0.5f;
+    constexpr int n = pred_dim;
+    std::array<int8_t, n> qx, qh;
+    std::array<float, 4 * n> gates, gates_h;
+    std::array<float, n> squashed;
+    for (size_t layer = 0; layer < d.wx.size(); ++layer, h += n, c += n) {
+        const float xs = simd::quantize_vec(input, qx.data(), n);
+        const float hs = simd::quantize_vec(h, qh.data(), n);
+        simd::gemv8(d.wx[layer], qx.data(), xs, gates.data(), lanes);
+        simd::gemv8(d.wh[layer], qh.data(), hs, gates_h.data(), lanes);
+        vDSP_vadd(gates.data(), 1, gates_h.data(), 1, gates.data(), 1, 4 * n);
+        vDSP_vsmul(gates.data(), 1, &half, gates.data(), 1, 2 * n);
+        vDSP_vsmul(gates.data() + 3 * n, 1, &half, gates.data() + 3 * n, 1, n);
+        const int count = 4 * n;
+        vvtanhf(gates.data(), gates.data(), &count);
+        for (int j = 0; j < n; ++j) {
+            const float in = half * gates[size_t(j)] + half, forget = half * gates[size_t(n + j)] + half;
+            c[j] = forget * c[j] + in * gates[size_t(2 * n + j)];
+        }
+        vvtanhf(squashed.data(), c, &n);
+        for (int j = 0; j < n; ++j)
+            h[j] = (half * gates[size_t(3 * n + j)] + half) * squashed[size_t(j)];
+        input = h;
+    }
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, joint_dim, n, 1.f, d.pred_w.data(), n, input, 1, 0.f, pred, 1);
+    vDSP_vadd(pred, 1, d.pred_b.data(), 1, pred, 1, joint_dim);
+}
+
+} // namespace
+
+TdtDecoder load_tdt_decoder(SafetensorsFile &st) {
+    TdtDecoder d{};
+    const auto embed_f32 = st.take_f32("decoder.prediction.embed.weight", {vocab + 1, pred_dim});
+    d.embed.resize(embed_f32.size());
+    if (!to_f16(embed_f32.data(), d.embed.data(), embed_f32.size()))
+        throw std::runtime_error("parakeet: decoder.prediction.embed.weight exceeds the FP16 range");
+    for (int i = 0; i < lstm_layers; ++i) {
+        const auto p = "decoder.prediction.dec_rnn.lstm." + std::to_string(i) + ".";
+        const auto wx = st.take_f32(p + "Wx", {4 * pred_dim, pred_dim});
+        const auto wh = st.take_f32(p + "Wh", {4 * pred_dim, pred_dim});
+        const auto bias = st.take_f32(p + "bias", {4 * pred_dim});
+        d.wx[size_t(i)] = simd::quantize_matrix(wx.data(), bias.data(), size_t(4 * pred_dim), size_t(pred_dim));
+        d.wh[size_t(i)] = simd::quantize_matrix(wh.data(), nullptr, size_t(4 * pred_dim), size_t(pred_dim));
+    }
+    d.pred_w = st.take_f32("joint.pred.weight", {joint_dim, pred_dim});
+    d.pred_b = st.take_f32("joint.pred.bias", {joint_dim});
+
+    const auto out_w = st.take_f32("joint.joint_net.2.weight", {outputs, joint_dim});
+    const auto out_b = st.take_f32("joint.joint_net.2.bias", {outputs});
+    d.out = simd::quantize_matrix(out_w.data(), out_b.data(), vocab + 1, joint_dim);
+    const size_t dur_off = size_t(vocab + 1) * size_t(joint_dim);
+    d.dur_w.assign(out_w.begin() + std::ptrdiff_t(dur_off), out_w.end());
+    std::copy_n(out_b.data() + vocab + 1, durations.size(), d.dur_b.data());
+    return d;
+}
+
+namespace {
+// One decoding hypothesis: the prediction network's state after its tokens, and its place in the clip.
+struct Hypothesis {
+    std::array<float, lstm_layers * pred_dim> h{}, c{};
+    std::array<float, pred_dim> embed_row{}; // the start symbol embeds to zeros
+    std::array<float, joint_dim> pred{};
+    std::vector<Token> tokens;
+    double log_prob = 0.0;
+    int step = 0, symbols = 0;
+    bool stale = true; // pred is behind the last emitted token
+};
+
+struct Rival {
+    int id = -1;
+    float prob = 0.f;
+};
+
+// What the joint network says at a hypothesis's frame.
+struct Emission {
+    int id = blank;
+    int skip = 0;
+    float prob = 1.f;            // softmax probability of `id`; exact when scored, else unset
+    std::array<Rival, 2> rivals; // the next most probable outputs, best first; id -1 if none is within e^-12
+};
+
+struct Scratch {
+    std::array<float, joint_dim> hidden;
+    std::array<int8_t, joint_dim> qhidden;
+    std::array<float, vocab + 1> logits;
+    std::array<float, durations.size()> dur_logits;
+};
+
+// Runs the joint network for `hyp` at its frame. The softmax over 8193 logits is only paid for when `score` is set or
+// a token wins, the cases whose probabilities are used.
+Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes, bool score) {
+    if (hyp.stale)
+        predict_step(d, hyp.embed_row.data(), hyp.h.data(), hyp.c.data(), hyp.pred.data(), lanes);
+    hyp.stale = false;
+    constexpr float zero = 0;
+    vDSP_vadd(enc + size_t(hyp.step) * joint_dim, 1, hyp.pred.data(), 1, s.hidden.data(), 1, joint_dim);
+    vDSP_vthres(s.hidden.data(), 1, &zero, s.hidden.data(), 1, joint_dim);
+    const float hs = simd::quantize_vec(s.hidden.data(), s.qhidden.data(), joint_dim);
+    simd::gemv8(d.out, s.qhidden.data(), hs, s.logits.data(), lanes);
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, int(durations.size()), joint_dim, 1.f, d.dur_w.data(), joint_dim,
+                s.hidden.data(), 1, 0.f, s.dur_logits.data(), 1);
+    for (size_t di = 0; di < durations.size(); ++di)
+        s.dur_logits[di] += d.dur_b[di];
+    float best = 0;
+    vDSP_Length id_at = 0;
+    vDSP_maxvi(s.logits.data(), 1, &best, &id_at, vocab + 1);
+    Emission e;
+    e.id = int(id_at);
+    e.skip = durations[size_t(std::max_element(s.dur_logits.begin(), s.dur_logits.end()) - s.dur_logits.begin())];
+    if (e.id == blank && !score)
+        return e;
+    // Exact softmax probability of the winner (logits > 12 below best contribute < 6e-6), and in the same pass the
+    // two best of the others. Sixteen logits at a time are screened by one NEON compare; surviving blocks are summed
+    // in index order so results match the scalar scan bit-for-bit.
+    float sum_exp = 0.f;
+    const float cutoff = best - 12.f;
+    const float32x4_t vcut = vdupq_n_f32(cutoff);
+    std::array<float, 2> rival_logit{cutoff, cutoff};
+    const auto visit = [&](int i) {
+        const float v = s.logits[size_t(i)];
+        if (v <= cutoff)
+            return;
+        sum_exp += std::exp(v - best);
+        if (i == e.id || v <= rival_logit[1])
+            return;
+        if (v > rival_logit[0]) {
+            rival_logit[1] = rival_logit[0];
+            e.rivals[1] = e.rivals[0];
+            rival_logit[0] = v;
+            e.rivals[0].id = i;
+        } else {
+            rival_logit[1] = v;
+            e.rivals[1].id = i;
+        }
+    };
+    int i = 0;
+    for (; i + 16 <= vocab + 1; i += 16) {
+        const uint32x4_t near01 = vorrq_u32(vcgtq_f32(vld1q_f32(s.logits.data() + i), vcut),
+                                            vcgtq_f32(vld1q_f32(s.logits.data() + i + 4), vcut));
+        const uint32x4_t near23 = vorrq_u32(vcgtq_f32(vld1q_f32(s.logits.data() + i + 8), vcut),
+                                            vcgtq_f32(vld1q_f32(s.logits.data() + i + 12), vcut));
+        if (vmaxvq_u32(vorrq_u32(near01, near23)) == 0)
+            continue;
+        for (int j = i; j < i + 16; ++j)
+            visit(j);
+    }
+    for (; i <= vocab; ++i)
+        visit(i);
+    e.prob = 1.f / std::max(sum_exp, 1.f);
+    for (size_t k = 0; k < e.rivals.size(); ++k)
+        if (e.rivals[k].id >= 0)
+            e.rivals[k].prob = std::exp(rival_logit[k] - best) * e.prob;
+    return e;
+}
+
+// Moves `hyp` on by output `id` (probability `prob`, `margin` over its runner-up) of emission `e` in a clip of `t`
+// frames.
+void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int id, float prob, float margin, int t) {
+    if (id != blank) {
+        hyp.tokens.push_back({id, hyp.step, std::min(hyp.step + std::max(e.skip, 1), t), prob, margin});
+        f16_to_f32(d.embed.data() + size_t(id) * pred_dim, hyp.embed_row.data(), pred_dim);
+        hyp.stale = true;
+    }
+    // A blank with duration 0 changes no state, so re-evaluating the frame would only repeat it max_symbols
+    // times; advance one frame at once (as NeMo's greedy TDT does).
+    const int advance = id == blank && e.skip == 0 ? 1 : e.skip;
+    hyp.step += advance;
+    if (advance != 0)
+        hyp.symbols = 0;
+    else if (++hyp.symbols >= max_symbols) {
+        ++hyp.step;
+        hyp.symbols = 0;
+    }
+}
+
+float margin_of(const Emission &e) { return e.prob - e.rivals[0].prob; }
+
+// Greedy decoding of `hyp` until it reaches frame `stop`.
+void run_greedy(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes, int stop, int t) {
+    while (hyp.step < stop) {
+        const Emission e = emit_at(d, enc, hyp, s, lanes, false);
+        take(d, hyp, e, e.id, e.prob, margin_of(e), t);
+    }
+}
+
+void check_decode_input(const TdtDecoder &d, const float *enc, int t) {
+    if (!valid_decoder(d))
+        throw std::invalid_argument("parakeet: invalid TDT decoder weights");
+    if (t < 0 || (t > 0 && !enc))
+        throw std::invalid_argument("parakeet: invalid encoder frame buffer");
+    if (t > 0 && !all_finite(enc, size_t(t) * size_t(joint_dim)))
+        throw std::invalid_argument("parakeet: encoder output must be finite");
+}
+
+bool same_ids(const std::vector<Token> &a, const std::vector<Token> &b) {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), [](const Token &x, const Token &y) { return x.id == y.id; });
+}
+
+double log_add(double a, double b) { return std::max(a, b) + std::log1p(std::exp(-std::fabs(a - b))); }
+} // namespace
+
+std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, size_t lanes) {
+    check_decode_input(d, enc, t);
+    Hypothesis hyp;
+    Scratch scratch;
+    run_greedy(d, enc, hyp, scratch, lanes, t, t);
+    return std::move(hyp.tokens);
+}
+
+TailDecode decode_with_alternatives(const TdtDecoder &d, const float *enc, int t, size_t lanes, int tail_frames) {
+    check_decode_input(d, enc, t);
+    if (tail_frames < 0)
+        throw std::invalid_argument("parakeet: negative tail length");
+    // An output this unlikely is not worth a hypothesis: it would only displace a real alternative.
+    constexpr float min_branch_prob = 0.02f;
+
+    // beams[0] is the greedy hypothesis throughout; a branch copies 16 KB of state.
+    std::vector<Hypothesis> beams(1);
+    beams.reserve(size_t(beam_width) + 2);
+    Scratch scratch;
+    run_greedy(d, enc, beams[0], scratch, lanes, std::max(0, t - tail_frames), t);
+    const size_t head_tokens = beams[0].tokens.size();
+    double tail_log_prob = 0.0;
+
+    for (;;) {
+        // Hypotheses advance by their own durations, so the one furthest behind goes next: all stay within one
+        // duration of each other and their scores cover about the same audio when compared.
+        size_t at = beams.size();
+        for (size_t i = 0; i < beams.size(); ++i)
+            if (beams[i].step < t && (at == beams.size() || beams[i].step < beams[at].step))
+                at = i;
+        if (at == beams.size())
+            break;
+        const Emission e = emit_at(d, enc, beams[at], scratch, lanes, true);
+        if (e.prob < decided_prob) {
+            for (const Rival &rival : e.rivals) {
+                if (rival.id < 0 || rival.prob < min_branch_prob)
+                    continue;
+                beams.push_back(beams[at]);
+                Hypothesis &branch = beams.back();
+                take(d, branch, e, rival.id, rival.prob, rival.prob - e.prob, t);
+                branch.log_prob += std::log(double(rival.prob));
+            }
+        }
+        take(d, beams[at], e, e.id, e.prob, margin_of(e), t);
+        beams[at].log_prob += std::log(double(e.prob));
+
+        // Two hypotheses with the same tokens at the same frame have the same network state and the same future (they
+        // differ only in when they emitted those tokens), and two finished ones are the same transcript: the less
+        // likely one (never the greedy one) is folded into the other. Before they meet at a frame their scores cover
+        // different audio and must not be added.
+        const auto met = [t](const Hypothesis &a, const Hypothesis &b) {
+            return (a.step == b.step || (a.step >= t && b.step >= t)) && same_ids(a.tokens, b.tokens);
+        };
+        for (size_t i = 1; i < beams.size();) {
+            size_t twin = beams.size();
+            for (size_t j = 0; j < beams.size() && twin == beams.size(); ++j)
+                if (j != i && met(beams[i], beams[j]))
+                    twin = j;
+            if (twin == beams.size()) {
+                ++i;
+                continue;
+            }
+            const size_t keep = twin == 0 || beams[twin].log_prob >= beams[i].log_prob ? twin : i;
+            const size_t drop = keep == i ? twin : i;
+            beams[keep].log_prob = log_add(beams[keep].log_prob, beams[drop].log_prob);
+            beams.erase(beams.begin() + std::ptrdiff_t(drop));
+            i = 1;
+        }
+        while (beams.size() > size_t(beam_width)) {
+            size_t worst = 1;
+            for (size_t i = 2; i < beams.size(); ++i)
+                if (beams[i].log_prob < beams[worst].log_prob)
+                    worst = i;
+            beams.erase(beams.begin() + std::ptrdiff_t(worst));
+        }
+    }
+
+    TailDecode out;
+    int tail_tokens = 0;
+    for (size_t i = head_tokens; i < beams[0].tokens.size(); ++i, ++tail_tokens)
+        tail_log_prob += std::log(double(std::clamp(beams[0].tokens[i].prob, 1e-6f, 1.f)));
+    out.decidedness = tail_tokens ? float(std::exp(tail_log_prob / double(tail_tokens))) : 1.f;
+
+    double total = beams[0].log_prob;
+    for (size_t i = 1; i < beams.size(); ++i)
+        total = log_add(total, beams[i].log_prob);
+    out.primary_probability = float(std::exp(beams[0].log_prob - total));
+    std::sort(beams.begin() + 1, beams.end(),
+              [](const Hypothesis &a, const Hypothesis &b) { return a.log_prob > b.log_prob; });
+    for (size_t i = 1; i < beams.size(); ++i)
+        out.alternatives.push_back({std::move(beams[i].tokens), float(std::exp(beams[i].log_prob - total))});
+    out.primary = std::move(beams[0].tokens);
+    return out;
+}
+
+std::vector<std::string> read_pieces(const std::string &path) {
+    std::ifstream file(path);
+    if (!file)
+        throw std::runtime_error(path + ": cannot open");
+    std::vector<std::string> pieces;
+    for (std::string line; std::getline(file, line);)
+        pieces.push_back(line.substr(0, line.find('\t')));
+    if (pieces.size() != size_t(vocab))
+        throw std::runtime_error(path + ": expected " + std::to_string(vocab) + " pieces");
+    return pieces;
+}
+
+std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const std::vector<Token> &tokens) {
+    constexpr size_t frame_samples = size_t(hop) * 8; // 1280 samples (80 ms) per encoder frame
+    std::vector<Word> words;
+    std::string cur;
+    size_t cur_start = 0, cur_end = 0;
+    double cur_logp = 0.0;
+    float cur_margin = 1.f;
+    int cur_n = 0;
+    const auto flush_word = [&] {
+        if (cur.empty())
+            return;
+        const float conf = cur_n ? float(std::exp(cur_logp / double(cur_n))) : 1.f;
+        words.push_back({well_formed_utf8(cur), cur_start, cur_end, std::clamp(conf, 0.f, 1.f), cur_margin});
+        cur.clear();
+        cur_start = 0;
+        cur_end = 0;
+        cur_logp = 0.0;
+        cur_margin = 1.f;
+        cur_n = 0;
+    };
+    for (const auto &tok : tokens) {
+        if (tok.id < 0 || size_t(tok.id) >= pieces.size() || tok.start_frame < 0 || tok.end_frame < tok.start_frame)
+            throw std::out_of_range("parakeet: token outside the vocabulary or clip");
+        const auto cleaned = decode_piece(pieces[size_t(tok.id)]);
+        if (!cleaned)
+            continue;
+        const size_t start_sample = size_t(tok.start_frame) * frame_samples;
+        const size_t end_sample = size_t(tok.end_frame) * frame_samples;
+        // Written so that a NaN probability takes the floor as well.
+        const double logp = std::log(double(tok.prob >= 1e-6f ? std::min(tok.prob, 1.f) : 1e-6f));
+        // NaN takes the floor here too. A margin is negative for a token the beam chose over a more likely one.
+        const float margin = tok.margin >= -1.f ? std::min(tok.margin, 1.f) : -1.f;
+        bool counted = false;
+        for (const char c : *cleaned) {
+            if (is_ascii_space(c)) {
+                flush_word();
+                counted = false;
+            } else {
+                if (cur.empty())
+                    cur_start = start_sample;
+                cur += c;
+                cur_end = end_sample;
+                if (!counted) {
+                    cur_logp += logp;
+                    cur_margin = std::min(cur_margin, margin);
+                    ++cur_n;
+                    counted = true;
+                }
+            }
+        }
+    }
+    flush_word();
+    return words;
+}
+
+WordsWithAlternatives detokenize_with_alternatives(const std::vector<std::string> &pieces, const TailDecode &decode) {
+    WordsWithAlternatives out;
+    out.words = detokenize_words(pieces, decode.primary);
+    out.decidedness = std::clamp(decode.decidedness >= 0.f ? decode.decidedness : 0.f, 0.f, 1.f);
+    for (const auto &alt : decode.alternatives) {
+        const auto words = detokenize_words(pieces, alt.tokens);
+        size_t differ = 0;
+        while (differ < words.size() && differ < out.words.size() && words[differ].text == out.words[differ].text)
+            ++differ;
+        if (differ == words.size() && differ == out.words.size())
+            continue; // other tokens, same words
+        if (words.empty())
+            continue; // "nothing was said" has no text to show
+        // An alternative that only stops earlier is shown by the word it stops at.
+        std::string text;
+        for (size_t i = std::min(differ, words.size() - 1); i < words.size(); ++i) {
+            if (!text.empty())
+                text += ' ';
+            text += words[i].text;
+        }
+        const auto same = std::find_if(out.tail_alternatives.begin(), out.tail_alternatives.end(),
+                                       [&](const LogitCandidate &c) { return c.text == text; });
+        if (same != out.tail_alternatives.end())
+            same->probability += alt.probability;
+        else
+            out.tail_alternatives.push_back({std::move(text), alt.probability});
+    }
+    std::stable_sort(out.tail_alternatives.begin(), out.tail_alternatives.end(),
+                     [](const LogitCandidate &a, const LogitCandidate &b) { return a.probability > b.probability; });
+    // A hypothesis can survive the beam and still end up with next to no share; that is not an alternative.
+    constexpr float min_share = 0.01f;
+    while (!out.tail_alternatives.empty() && !(out.tail_alternatives.back().probability >= min_share))
+        out.tail_alternatives.pop_back();
+    return out;
+}
+
+std::string join_words(const std::vector<Word> &words) {
+    std::string text;
+    for (const auto &w : words) {
+        if (!text.empty())
+            text += ' ';
+        text += w.text;
+    }
+    return text;
+}
+
+} // namespace dictate::parakeet
