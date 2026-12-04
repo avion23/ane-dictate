@@ -241,6 +241,18 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(e2e_stream PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
+add_executable(e2e-ui-harness tests/integration/e2e_ui_harness.mm)
+set_source_files_properties(tests/integration/e2e_ui_harness.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_compile_options(e2e-ui-harness PRIVATE ${strict_flags})
+target_link_libraries(e2e-ui-harness PRIVATE dictate_daemon "-framework AppKit")
+if(Python3_Interpreter_FOUND)
+  add_test(NAME e2e_ui
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/e2e_ui_test.py
+            --harness $<TARGET_FILE:e2e-ui-harness>
+            --wav ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sample_en.wav)
+  set_tests_properties(e2e_ui PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
+
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES scripts/export.py scripts/export_coreml.py scripts/ir.py scripts/reference.py scripts/keymap.py scripts/weight_space.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/scripts)
