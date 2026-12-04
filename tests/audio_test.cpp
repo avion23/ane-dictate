@@ -128,6 +128,29 @@ int main() {
         for (size_t i = sample_rate; i < dropoff.size(); ++i)
             dropoff[i] = 0.030f * std::sin(2.f * 3.1415926f * 750.f * float(i) / float(sample_rate));
         check(!trailing_silence(dropoff, sample_rate / 2), "quiet -33 dBFS speech after loud speech is not silence");
+
+        auto tone = [](size_t len, float amp, float hz) {
+            std::vector<float> v(len);
+            for (size_t i = 0; i < len; ++i)
+                v[i] = amp * std::sin(2.f * 3.1415926f * hz * float(i) / float(sample_rate));
+            return v;
+        };
+        check(!is_silent(tone(sample_rate * 2, 0.006f, 500.f)), "-47 dBFS 500 Hz vowel is detected as speech");
+        check(!is_silent(tone(sample_rate * 2, 0.006f, 130.f)), "-47 dBFS 130 Hz fundamental is detected as speech");
+        check(is_silent(tone(sample_rate * 2, 0.010f, 50.f)), "-43 dBFS 50 Hz mains hum counts as silent");
+        check(is_silent(tone(sample_rate * 2, 0.010f, 60.f)), "-43 dBFS 60 Hz mains hum counts as silent");
+
+        // Steady -47 dBFS ambient fan noise for 1.2 s after 2.0 s of -26 dBFS speech triggers trailing_silence.
+        std::vector<float> fan_pause(sample_rate * 32 / 10, 0.f);
+        for (size_t i = 0; i < fan_pause.size(); ++i) {
+            const float fan = 0.0040f * std::sin(2.f * 3.1415926f * 240.f * float(i) / float(sample_rate)) +
+                              0.0045f * std::sin(2.f * 3.1415926f * 520.f * float(i) / float(sample_rate));
+            const float voice =
+                i < sample_rate * 2 ? 0.07f * std::sin(2.f * 3.1415926f * 400.f * float(i) / float(sample_rate)) : 0.f;
+            fan_pause[i] = fan + voice;
+        }
+        check(trailing_silence(fan_pause, sample_rate * 12 / 10),
+              "steady -47 dBFS ambient noise after louder speech triggers trailing_silence");
     }
 
     {

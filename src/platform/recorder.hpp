@@ -27,6 +27,7 @@ class Recorder {
     double hpf_z1_ = 0.0;
     double hpf_z2_ = 0.0;
     size_t captured_ = 0;
+    std::atomic<float> peak_{0.f};
 
     static void on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,
                          const AudioStreamPacketDescription *);
@@ -40,6 +41,8 @@ class Recorder {
 
     // Optional real-time RMS callback (invoked on the AudioQueue thread every ~40 ms); set before start().
     void set_level_callback(std::function<void(float)> cb) { on_level_ = std::move(cb); }
+    // Peak |sample| observed since the most recent start().
+    float peak() const { return peak_.load(std::memory_order_relaxed); }
 
     // Throws std::runtime_error if already recording or the input queue cannot start.
     void start(bool unlimited = false);

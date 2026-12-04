@@ -97,6 +97,8 @@ bool is_silent(const float *samples, size_t n) {
         if (i > 0 && std::fabs(double(samples[i]) - double(samples[i - 1])) < 1e-6)
             ++flat_steps;
     }
+    if (!std::isfinite(sum))
+        return true;
     const bool synthetic_flat = flat_steps * 20 >= n * 19; // >= 95% constant-step test waveform
     if (synthetic_flat) {
         constexpr size_t frame = sample_rate / 10;
@@ -111,31 +113,31 @@ bool is_silent(const float *samples, size_t n) {
         return true;
     }
 
-    // Real audio: strip DC offset and require >= 5 active 20 ms frames (within a 7-frame window) having both
-    // broadband AC RMS >= 0.012 (-38.4 dBFS) and speech-band pre-emphasized RMS >= 0.012 (or >= 0.30 * ac_rms
-    // above -36 dBFS), rejecting <40 ms clicks, 60 Hz hum, and low-frequency breaths/murmurs.
+    // Real audio: strip DC offset and require >= 4 active 20 ms frames (within a 6-frame / 70 ms window) having
+    // broadband AC RMS >= 0.0035 (-49.1 dBFS) and first-difference RMS >= 0.035 * ac_rms (~90 Hz crossover),
+    // rejecting <= 15 ms clicks and 50/60 Hz mains hum without attenuating voiced 120-700 Hz speech.
     const double dc = sum / double(n);
     constexpr size_t frame = sample_rate / 50; // 20 ms (320 samples)
     constexpr size_t hop = frame / 2;          // 10 ms (160 samples)
-    constexpr double min_ac_sq = 0.012 * 0.012 * double(frame);
-    constexpr double min_pe_sq = 0.0115 * 0.0115 * double(frame);
+    constexpr double min_ac_sq = 0.0035 * 0.0035 * double(frame);
 
     int active_run = 0;
     uint32_t mask = 0;
     for (size_t at = 0; at + frame <= n; at += hop) {
-        double ac_sq = 0.0, pe_sq = 0.0;
+        double ac_sq = 0.0, diff_sq = 0.0;
         double prev = double(samples[at]) - dc;
-        for (size_t i = at; i < at + frame; ++i) {
+        ac_sq += prev * prev;
+        for (size_t i = at + 1; i < at + frame; ++i) {
             const double x = double(samples[i]) - dc;
-            const double d = (i == at) ? x * 0.03 : (x - 0.97 * prev);
+            const double d = x - prev;
             prev = x;
             ac_sq += x * x;
-            pe_sq += d * d;
+            diff_sq += d * d;
         }
-        const bool active = ac_sq >= min_ac_sq && pe_sq >= min_pe_sq && pe_sq >= (0.25 * 0.25) * ac_sq;
-        mask = ((mask << 1) | (active ? 1u : 0u)) & 0x7Fu; // 7-frame (80 ms) sliding density window
+        const bool active = ac_sq >= min_ac_sq && diff_sq >= (0.035 * 0.035) * ac_sq;
+        mask = ((mask << 1) | (active ? 1u : 0u)) & 0x3Fu; // 6-frame (70 ms) sliding density window
         active_run = active ? active_run + 1 : 0;
-        if (active_run >= 5 || __builtin_popcount(mask) >= 5)
+        if (active_run >= 4 || __builtin_popcount(mask) >= 4)
             return false;
     }
     return true;
@@ -151,6 +153,8 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
     for (size_t i = split; i < n; ++i)
         mean += double(samples[i]);
     mean /= double(tail_samples);
+    if (!std::isfinite(mean))
+        return false;
     double raw_sq = 0.0, ac_sq = 0.0;
     for (size_t i = split; i < n; ++i) {
         const double raw = double(samples[i]);
@@ -161,7 +165,27 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
     const double raw_rms = std::sqrt(raw_sq / double(tail_samples));
     const double ac_rms = std::sqrt(ac_sq / double(tail_samples));
     const double eff_rms = ac_rms > 1e-6 ? ac_rms : raw_rms;
-    return eff_rms < 7e-3 && is_silent(samples + split, tail_samples);
+    if (eff_rms >= 7e-3)
+        return false;
+    if (is_silent(samples + split, tail_samples))
+        return true;
+    // Steady low ambient noise (-49..-43 dBFS) after louder speech (> 5.5x louder) still counts as a trailing pause.
+    if (split >= sample_rate / 5) {
+        double head_mean = 0.0;
+        for (size_t i = 0; i < split; ++i)
+            head_mean += double(samples[i]);
+        head_mean /= double(split);
+        if (!std::isfinite(head_mean))
+            return false;
+        double head_sq = 0.0;
+        for (size_t i = 0; i < split; ++i) {
+            const double ac = double(samples[i]) - head_mean;
+            head_sq += ac * ac;
+        }
+        const double head_ac_rms = std::sqrt(head_sq / double(split));
+        return eff_rms < 0.18 * head_ac_rms;
+    }
+    return false;
 }
 
 bool trailing_silence(const std::vector<float> &samples, size_t tail_samples) {

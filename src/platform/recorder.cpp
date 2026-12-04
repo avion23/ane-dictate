@@ -47,6 +47,7 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     const size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
     const auto &c = hpf_80hz();
     double sum_sq = 0.0;
+    float buf_peak = 0.f;
     {
         const std::lock_guard lock(r.mutex_);
         const size_t keep = r.samples_.accept(n);
@@ -62,7 +63,11 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
             const float s = float(std::clamp(y * gain, -1.0, 1.0));
             r.samples_.push(s);
             sum_sq += double(s) * s;
+            buf_peak = std::max(buf_peak, std::fabs(s));
         }
+    }
+    float cur = r.peak_.load(std::memory_order_relaxed);
+    while (buf_peak > cur && !r.peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
     }
     if (r.on_level_ && n > 0)
         r.on_level_(float(std::sqrt(sum_sq / double(n))));
@@ -82,6 +87,7 @@ void Recorder::start(bool unlimited) {
     hpf_z1_ = 0.0;
     hpf_z2_ = 0.0;
     captured_ = 0;
+    peak_.store(0.f, std::memory_order_relaxed);
     AudioStreamBasicDescription format{};
     format.mSampleRate = sample_rate;
     format.mFormatID = kAudioFormatLinearPCM;

@@ -363,7 +363,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
     if (!speech_started_) {
         if (is_silent(window, window_len)) {
             if (window_len > 4 * stream_rate) {
-                const size_t keep = stream_rate / 2;
+                const size_t keep = stream_rate;
                 offset_ += window_len - keep;
                 seen_len_ = keep;
             }

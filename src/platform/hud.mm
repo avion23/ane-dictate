@@ -57,7 +57,7 @@ constexpr CGFloat percent_width = 34.0; // "100%" in 11 pt tabular digits
 constexpr CGFloat alt_gap = 8.0;
 constexpr size_t bar_count = 5;
 constexpr CGFloat bar_min = 4.0, bar_span = 24.0;                 // bar heights 4 .. 28 pt
-constexpr float speech_gate_rms = 0.012f;                        // matches speech VAD floor (~-38.4 dBFS)
+constexpr float speech_gate_rms = 0.0035f;                       // matches speech VAD floor (~-49.1 dBFS)
 constexpr float clip_rms = 0.70f;
 constexpr float decided_high = 0.85f, decided_low = 0.55f;       // shared by the bars and the pending words
 constexpr uint64_t level_interval_ns = 30ULL * 1000ULL * 1000ULL; // 33 Hz (> 25 Hz AudioQueue, zero beat-aliasing)
@@ -217,7 +217,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
 
         std::array<CGFloat, bar_count> heights{};
         if (active) {
-            const float u = std::pow(std::clamp((db + 38.4f) / 30.f, 0.f, 1.f), 0.78f);
+            const float u = std::pow(std::clamp((db + 49.1f) / 38.f, 0.f, 1.f), 0.78f);
             env = (u > env) ? (0.68f * u + 0.32f * env) : (0.28f * u + 0.72f * env);
             hist = {env, hist[0], hist[1]};
             heights = {

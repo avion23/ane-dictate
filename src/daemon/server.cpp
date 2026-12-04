@@ -186,8 +186,9 @@ class Live {
         }
         std::fputs("ane-dictate: live dictation started\n", stderr);
         LiveStream stream;
-        size_t recorded = 0;
+        size_t recorded = 0, typed_words = 0;
         untrusted_logged_ = false;
+        bool zero_mic_logged = false;
         std::optional<HudSnapshot> shown;
         auto last_audio = Clock::now();
         for (auto next = Clock::now() + live_tick;; next = std::max(next + live_tick, Clock::now())) {
@@ -196,12 +197,13 @@ class Live {
             case Request::cancel:
                 return cancel();
             case Request::toggle:
-                return finish(stream);
+                return finish(stream, typed_words);
             case Request::none:
                 break;
             }
             std::string text;
             bool stalled = false;
+            bool zero_mic = false;
             {
                 const std::lock_guard lock(engine_.mutex);
                 if (engine_.owner != Owner::live) {
@@ -227,9 +229,10 @@ class Live {
                     recorded = total_samples;
                     last_audio = Clock::now();
                 }
+                zero_mic = !stalled && total_samples >= sample_rate * 3 / 2 && engine_.recorder.peak() == 0.f;
                 if (stalled) {
                     std::fputs("ane-dictate: live dictation cancelled: microphone stopped producing audio\n", stderr);
-                } else {
+                } else if (!zero_mic) {
                     std::string settled;
                     const auto plan = stream.plan_tick(window.data(), window.size(), settled);
                     text = std::move(settled);
@@ -253,10 +256,25 @@ class Live {
             }
             if (stalled)
                 return cancel("Microphone stopped");
+            if (zero_mic) {
+                if (!zero_mic_logged) {
+                    zero_mic_logged = true;
+                    std::fprintf(stderr,
+                                 "ane-dictate: microphone produced all-zero audio; allow %s in System Settings -> "
+                                 "Privacy & Security -> Microphone\n",
+                                 executable_path().c_str());
+                }
+                if (hud_) {
+                    hud_->set(HudState::error, {{}, "Allow Microphone in Settings"});
+                    shown.reset();
+                }
+                continue;
+            }
             if (!type(text)) {
                 shown.reset(); // the error is on show; draw the words again once there is something new
                 continue;
             }
+            typed_words += split_words(text).size();
             if (hud_ && !cancelled()) {
                 auto snapshot = stream.hud_snapshot();
                 if (!shown || !(*shown == snapshot)) {
@@ -290,8 +308,10 @@ class Live {
         }
     }
 
-    void finish(LiveStream &stream) {
+    void finish(LiveStream &stream, size_t typed_words) {
         std::vector<float> tail;
+        size_t total_samples = 0;
+        float peak = 0.f;
         {
             const std::lock_guard lock(engine_.mutex);
             if (engine_.owner != Owner::live) {
@@ -303,6 +323,8 @@ class Live {
                 return;
             }
             tail = engine_.recorder.stop_from(stream.offset());
+            total_samples = stream.offset() + tail.size();
+            peak = engine_.recorder.peak();
             engine_.owner = Owner::none;
         }
         const bool need_asr = stream.needs_finish_asr(tail.data(), tail.size());
@@ -320,13 +342,16 @@ class Live {
             emitted = stream.finish();
         }
         const bool typed = type(emitted);
+        if (typed)
+            typed_words += split_words(emitted).size();
         if (hud_) {
             if (typed) // otherwise the Accessibility error stays on show
                 hud_->set(HudState::committing);
             hud_->set_session_active(false);
         }
         active_ = false;
-        std::fputs("ane-dictate: live dictation stopped\n", stderr);
+        std::fprintf(stderr, "ane-dictate: live dictation stopped (%.2f s, peak %.4f, %zu word(s))\n",
+                     double(total_samples) / sample_rate, double(peak), typed_words);
     }
 
   public:
