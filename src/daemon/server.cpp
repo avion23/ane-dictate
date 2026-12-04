@@ -67,10 +67,12 @@ struct Engine {
     Transcriber &transcriber;
     Recorder &recorder;
     const Language language;
+    std::string vocab_path;
     std::mutex mutex; // guards all of the above and writes to `owner`
     std::atomic<Owner> owner{Owner::none};
 
-    Engine(Transcriber &t, Recorder &r, Language lang) : transcriber(t), recorder(r), language(lang) {}
+    Engine(Transcriber &t, Recorder &r, Language lang, std::string vocab = {})
+        : transcriber(t), recorder(r), language(lang), vocab_path(std::move(vocab)) {}
 
     void log_pass(const char *source, size_t samples, Clock::time_point start) const {
         const auto &timing = transcriber.timing();
@@ -469,6 +471,12 @@ struct Daemon {
                 hud->set(HudState::hidden);
             return "OK";
         }
+        if (command == "RELOAD_VOCAB") {
+            const std::string target = rest.empty() ? engine.vocab_path : std::string(rest);
+            engine.transcriber.set_vocab(target);
+            engine.vocab_path = target;
+            return target.empty() ? "OK cleared" : "OK " + target;
+        }
         throw std::runtime_error("unknown command '" + std::string(command) + "'");
     }
 
@@ -519,6 +527,8 @@ void serve(const ServeOptions &options) {
     const Fd lock = ipc::claim(options.socket);
     const auto t = Clock::now();
     const auto transcriber = make_transcriber(options.backend, options.model, options.precision);
+    if (!options.vocab.empty())
+        transcriber->set_vocab(options.vocab);
     std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), ms_since(t));
     Recorder recorder;
     Listener listener(options.socket);
@@ -529,7 +539,7 @@ void serve(const ServeOptions &options) {
             throw system_error("kevent");
     }
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
-    Engine engine{*transcriber, recorder, options.language};
+    Engine engine{*transcriber, recorder, options.language, options.vocab};
     Daemon daemon{engine};
     const auto serve_loop = [&] {
         for (;;) {

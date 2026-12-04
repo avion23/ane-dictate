@@ -311,7 +311,7 @@ int main(int argc, char **argv) {
     try {
         Backend backend = Backend::parakeet_ane;
         Precision precision = Precision::q8;
-        std::string model_dir;
+        std::string model_dir, vocab_path;
         std::vector<Mode> modes{Mode::live};
         Language lang = Language::detect;
         std::vector<std::string> wavs;
@@ -337,6 +337,8 @@ int main(int argc, char **argv) {
                 if (!l)
                     throw std::invalid_argument("unknown language");
                 lang = *l;
+            } else if (arg == "--vocab" && i + 1 < argc) {
+                vocab_path = argv[++i];
             } else if (!arg.empty() && arg[0] != '-') {
                 wavs.push_back(arg);
             } else {
@@ -345,13 +347,15 @@ int main(int argc, char **argv) {
         }
         if (model_dir.empty() || wavs.empty()) {
             std::fprintf(stderr, "usage: eval-stream --model DIR [--backend B] [--precision P] "
-                                 "[--mode batch|live|both|batch,live] WAV...\n");
+                                 "[--mode batch|live|both|batch,live] [--vocab PATH] WAV...\n");
             return 2;
         }
 
         using Clock = std::chrono::steady_clock;
         const auto load_start = Clock::now();
         const auto transcriber = make_transcriber(backend, model_dir, precision);
+        if (!vocab_path.empty())
+            transcriber->set_vocab(vocab_path);
         const double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - load_start).count();
 
         // One row per clip and mode, clip by clip: each WAV is read once and the model is loaded once for all modes.

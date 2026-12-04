@@ -31,6 +31,7 @@ constexpr char usage[] =
     "       ane-dictate doctor [--socket PATH]\n"
     "       ane-dictate start|abort|status [--socket PATH]\n"
     "       ane-dictate stop [--socket PATH] [--lang LANG]\n"
+    "       ane-dictate reload-vocab [--socket PATH] [--vocab PATH]\n"
     "       ane-dictate transcribe [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] CLIP.wav\n"
     "       ane-dictate --version\n"
     "  Local live dictation on Apple silicon. 'serve' keeps the speech model warm and records the microphone\n"
@@ -55,7 +56,7 @@ struct Usage : std::runtime_error {
     explicit Usage(const std::string &message, bool help = false) : std::runtime_error(message), help(help) {}
 };
 
-enum class Command { serve, download, doctor, start, stop, abort, status, transcribe, version };
+enum class Command { serve, download, doctor, start, stop, abort, status, reload_vocab, transcribe, version };
 enum Option : unsigned { model = 1, socket = 2, lang = 4, no_hotkey = 8, backend = 16, precision = 32, stock = 64, vocab = 128 };
 
 struct Args {
@@ -80,6 +81,7 @@ constexpr Spec specs[] = {
     {"stop", Command::stop, socket | lang},
     {"abort", Command::abort, socket},
     {"status", Command::status, socket},
+    {"reload-vocab", Command::reload_vocab, socket | vocab},
     {"transcribe", Command::transcribe, model | socket | lang | backend | precision | vocab},
 };
 
@@ -216,8 +218,10 @@ Args parse(int argc, char **argv) {
     }
     if (a.socket.empty())
         a.socket = env_or("ANE_DICTATE_SOCKET", a.config.socket.value_or(dictate::ipc::default_socket()));
-    if (a.vocab.empty() && (spec->options & vocab))
+    if (a.vocab.empty() && (spec->options & vocab) && a.command != Command::reload_vocab)
         a.vocab = env_or("ANE_DICTATE_VOCAB", a.config.vocab.value_or(dictate::default_vocab_path()));
+    else if (a.vocab.empty() && a.command == Command::reload_vocab)
+        a.vocab = env_or("ANE_DICTATE_VOCAB", a.config.vocab.value_or(""));
     return a;
 }
 
@@ -350,10 +354,9 @@ int main(int argc, char **argv) try {
         doctor(a);
         return 0;
     case Command::serve:
-        (void)a.vocab; // TODO(wt-integrate): pass a.vocab to ServeOptions
         dictate::serve({a.backend, a.precision, a.model, a.socket,
                         *dictate::parse_language(a.lang.empty() ? "auto" : a.lang), a.hotkeys,
-                        a.config.max_minutes.value_or(0)});
+                        a.config.max_minutes.value_or(0), a.vocab});
         return 0;
     case Command::start:
         call(a, "START");
@@ -366,6 +369,9 @@ int main(int argc, char **argv) try {
         return 0;
     case Command::status:
         print(*call(a, "STATUS"));
+        return 0;
+    case Command::reload_vocab:
+        print(*call(a, a.vocab.empty() ? "RELOAD_VOCAB" : "RELOAD_VOCAB " + a.vocab));
         return 0;
     case Command::transcribe:
         transcribe(a);
