@@ -1,0 +1,907 @@
+"""Pure ASR text normalization, canonical ITN expansion, optimal Levenshtein alignment, and metric aggregation.
+
+Word and character error rates, technical-term recall, punctuation F1, confidence calibration and streaming commit
+lag. Zero I/O: every function operates purely on strings, token lists, and in-memory utterance dictionaries.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from collections import Counter, deque
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+MODES: tuple[str, ...] = ("batch", "live")
+CALIBRATION_BINS = 10
+
+_CHAR_FOLD = str.maketrans(
+    {
+        "\u2019": "'",
+        "\u2018": "'",
+        "\u02bc": "'",
+        "`": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+    }
+)
+_NON_WORD_RE = re.compile(r"[^\w\s']|_")
+
+_UNCONDITIONAL_TITLES: dict[str, str] = {
+    "mr": "mister",
+    "mrs": "missus",
+    "dr": "doctor",
+    "prof": "professor",
+    "st": "saint",
+}
+_DOTTED_TITLES: dict[str, str] = {
+    **_UNCONDITIONAL_TITLES,
+    "capt": "captain",
+    "lt": "lieutenant",
+    "sgt": "sergeant",
+    "rev": "reverend",
+    "jr": "junior",
+    "sr": "senior",
+}
+_CONTRACTIONS: dict[str, str] = {
+    "can't": "can not",
+    "cannot": "can not",
+    "won't": "will not",
+    "shan't": "shall not",
+    "let's": "let us",
+    "don't": "do not",
+    "doesn't": "does not",
+    "didn't": "did not",
+    "isn't": "is not",
+    "aren't": "are not",
+    "wasn't": "was not",
+    "weren't": "were not",
+    "haven't": "have not",
+    "hasn't": "has not",
+    "hadn't": "had not",
+    "wouldn't": "would not",
+    "couldn't": "could not",
+    "shouldn't": "should not",
+    "i'm": "i am",
+    "you're": "you are",
+    "we're": "we are",
+    "they're": "they are",
+    "i've": "i have",
+    "you've": "you have",
+    "we've": "we have",
+    "they've": "they have",
+    "i'll": "i will",
+    "you'll": "you will",
+    "he'll": "he will",
+    "she'll": "she will",
+    "it'll": "it will",
+    "we'll": "we will",
+    "they'll": "they will",
+}
+_SPELLING_EQUIV: dict[str, str] = {
+    "ok": "okay",
+    "recognising": "recognizing",
+    "recognise": "recognize",
+    "colour": "color",
+    "behaviour": "behavior",
+    "favour": "favor",
+    "honour": "honor",
+    "humour": "humor",
+    "labour": "labor",
+    "neighbour": "neighbor",
+    "centre": "center",
+    "theatre": "theater",
+    "defence": "defense",
+    "offence": "offense",
+    "travelled": "traveled",
+    "travelling": "traveling",
+    "cancelled": "canceled",
+    "cancelling": "canceling",
+    # Unit symbols an ITN writes for the spoken unit (``200 Hz`` is "two hundred hertz").
+    "hz": "hertz",
+    "khz": "kilohertz",
+    "mhz": "megahertz",
+}
+_DOTTED_TITLE_RE = re.compile(r"\b(" + "|".join(_DOTTED_TITLES) + r")\.('s)?(?!\w)")
+_TITLE_DOT_RE = re.compile(r"\b(" + "|".join(_DOTTED_TITLES) + r")\.", re.IGNORECASE)
+
+_ONES = (
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+    "seventeen eighteen nineteen"
+).split()
+_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_SCALES = ((10**9, "billion"), (10**6, "million"), (10**3, "thousand"))
+_CARDINAL_LIMIT = 10**12
+_IRREGULAR_ORDINALS = {
+    "one": "first",
+    "two": "second",
+    "three": "third",
+    "five": "fifth",
+    "eight": "eighth",
+    "nine": "ninth",
+    "twelve": "twelfth",
+}
+# [$]integer[.fraction][ordinal suffix | %], where the integer is plain digits or 3-digit comma groups. A number
+# glued to letters (``5kg``, ``1990s``) is left as written.
+_NUMBER_RE = re.compile(r"(?<!\w)(\$)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(st|nd|rd|th|%)?(?!\w)")
+_DOLLAR_SCALE_RE = re.compile(
+    r"\$(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s+(thousand|million|billion|trillion)\b", re.IGNORECASE
+)
+# ``a.m.`` / ``p.m.`` are the same word as ``AM`` / ``PM``; a unit glued to its number (``8am``, ``16kHz``) is split.
+_MERIDIEM_RE = re.compile(r"(?<![^\W\d_])(?<!\.)([ap])\.m\.?(?!\w)")
+_GLUED_UNIT_RE = re.compile(r"(?<=\d)(?=(?:[ap]m|[km]?hz)(?!\w))")
+
+# A reference token whose exact spelling carries the meaning: it holds a digit, an underscore or slash, an inner
+# hyphen or (in text that is not all capitals) an acronym of two capitals in a row, or it is one of TECHNICAL_TERMS.
+_TECH_SHAPE_RE = re.compile(r"\d|[_/]|(?<=\w)-(?=\w)")
+_ACRONYM_RE = re.compile(r"[A-Z]{2}")
+_EDGE_PUNCT = ".,;:!?\"'()[]{}"
+TECHNICAL_TERMS: frozenset[str] = frozenset(
+    """
+    acoustic aliasing allocation allocations assembly async bitrate boolean buffer buffers cache callback callbacks
+    calibration checkpoint checksum checksums codec compiler convolution covariance decoder dequantization
+    deterministic embedding encoder finiteness firmware gradient heap inference kernel kilohertz latency logits
+    manifest mutex neural normalization pipeline polyphase preprocessing quantization quantized queue queues resampling
+    runtime safetensors sampler softmax spectrogram subsampling tensor tensors throughput token tokenizer tokens
+    transducer transformer vocoder waveform
+    """.split()
+)
+# Sentence-boundary and clause marks. A mark counts where it ends a token: the points of ``3.5`` and ``1,987`` do not.
+# eval-stream reports one confidence per word between these separators (split_words in core/stream.cpp).
+_TYPED_SPLIT_RE = re.compile(r"[ \t\r\n]+")
+_PUNCT_RE = re.compile(r"[.,?](?=[\"')\]]*(?:\s|$))")
+
+_ONES_VALUE = {w: v for v, w in enumerate(_ONES) if 1 <= v <= 9}
+_TEEN_VALUE = {w: v for v, w in enumerate(_ONES) if v >= 10}
+_TENS_VALUE = {w: 10 * v for v, w in enumerate(_TENS) if w}
+_SCALE_VALUE = {w: v for v, w in _SCALES}
+_NUMBER_START = _ONES_VALUE.keys() | _TEEN_VALUE.keys() | _TENS_VALUE.keys()
+_SPOKEN_ZERO = ("oh", "zero")
+
+
+def normalize_words(text: str) -> list[str]:
+    """Raw lowercase words: punctuation dropped, typographic apostrophes folded so ``don\u2019t`` stays one word."""
+    return _NON_WORD_RE.sub(" ", text.lower().translate(_CHAR_FOLD)).split()
+
+
+def cardinal_words(n: int) -> list[str]:
+    """English cardinal for 0 <= n < 10**12, without "and" (``121`` -> one hundred twenty one)."""
+    if not 0 <= n < _CARDINAL_LIMIT:
+        raise ValueError(f"cardinal out of range: {n}")
+    if n < 20:
+        return [_ONES[n]]
+    if n < 100:
+        return [_TENS[n // 10]] + ([_ONES[n % 10]] if n % 10 else [])
+    if n < 1000:
+        return [_ONES[n // 100], "hundred"] + (cardinal_words(n % 100) if n % 100 else [])
+    scale, name = next((s, w) for s, w in _SCALES if n >= s)
+    return cardinal_words(n // scale) + [name] + (cardinal_words(n % scale) if n % scale else [])
+
+
+def _ordinal_word(word: str) -> str:
+    if word in _IRREGULAR_ORDINALS:
+        return _IRREGULAR_ORDINALS[word]
+    return word[:-1] + "ieth" if word.endswith("y") else word + "th"
+
+
+def spoken_currency_scale(text: str) -> str:
+    """Moves the unit of a scaled dollar amount to where it is spoken: ``$3.5 million`` -> ``3.5 million dollars``."""
+    return _DOLLAR_SCALE_RE.sub(lambda m: f"{m.group(1)}{m.group(2) or ''} {m.group(3)} dollars", text)
+
+
+def _spell_number(m: re.Match[str]) -> str:
+    """One spoken reading of a written number; `_fold_spoken_numbers` maps every reading to the canonical one."""
+    dollar, whole, frac, suffix = m.groups()
+    digits = whole.replace(",", "")
+    n = int(digits)
+    if (len(digits) > 1 and digits[0] == "0") or n >= _CARDINAL_LIMIT:
+        words = [_ONES[int(d)] for d in digits]  # identifiers / codes are read digit by digit
+    else:
+        words = cardinal_words(n)
+    if dollar and frac and len(frac) == 2:
+        cents = int(frac)
+        words.append("dollar" if n == 1 else "dollars")
+        if cents:  # $19.00 is spoken "nineteen dollars"
+            words += [*cardinal_words(cents), "cent" if cents == 1 else "cents"]
+    else:
+        if frac:
+            words += ["point"] + [_ONES[int(d)] for d in frac]
+        if dollar:
+            words.append("dollar" if n == 1 and not frac else "dollars")
+    if suffix == "%":
+        words.append("percent")
+    elif suffix:
+        words[-1] = _ordinal_word(words[-1])
+    return " " + " ".join(words) + " "
+
+
+def _two_digit(t: Sequence[str], i: int) -> tuple[int, int] | None:
+    """Parses a spoken 10..99 at ``t[i]``; returns (value, next index)."""
+    if i >= len(t):
+        return None
+    if t[i] in _TEEN_VALUE:
+        return _TEEN_VALUE[t[i]], i + 1
+    if t[i] in _TENS_VALUE:
+        if i + 1 < len(t) and t[i + 1] in _ONES_VALUE:
+            return _TENS_VALUE[t[i]] + _ONES_VALUE[t[i + 1]], i + 2
+        return _TENS_VALUE[t[i]], i + 1
+    return None
+
+
+def _small(t: Sequence[str], i: int) -> tuple[int, int] | None:
+    """Parses a spoken 1..99 at ``t[i]``."""
+    if i < len(t) and t[i] in _ONES_VALUE:
+        return _ONES_VALUE[t[i]], i + 1
+    return _two_digit(t, i)
+
+
+def _pair_low(t: Sequence[str], i: int) -> tuple[int, int] | None:
+    """Parses the low half of a pair reading at ``t[i]``: "eighty seven" in 1987 or "oh five" in 1905."""
+    if i + 1 < len(t) and t[i] in _SPOKEN_ZERO and t[i + 1] in _ONES_VALUE:
+        return _ONES_VALUE[t[i + 1]], i + 2
+    return _two_digit(t, i)
+
+
+def _opens_number(t: Sequence[str], value: int, k: int, scale_cap: int) -> bool:
+    """Whether the 1..99 ``value`` ending before ``t[k]`` starts a number of its own instead of ending one.
+
+    It does before "hundred", before a scale word the running number has already passed
+    (``nineteen hundred and one thousand``), and as the head of a pair reading (``... and nineteen oh five``).
+    """
+    if k >= len(t):
+        return False
+    if t[k] == "hundred" or _SCALE_VALUE.get(t[k], 0) >= scale_cap:
+        return True
+    return value >= 10 and _pair_low(t, k) is not None
+
+
+def _tail(t: Sequence[str], i: int, scale_cap: int) -> tuple[int, int]:
+    """Parses the optional ``[and] <1..99>`` that completes "... hundred" or "... thousand"; (0, i) if absent."""
+    small = _small(t, i + 1 if i < len(t) and t[i] == "and" else i)
+    if small is None or _opens_number(t, small[0], small[1], scale_cap):
+        return 0, i
+    return small
+
+
+def _cardinal(t: Sequence[str], i: int) -> tuple[int, int] | None:
+    """Parses ``[<1..999> billion] [<1..999> million] [<1..999> thousand] [<1..999>]`` with British "and"."""
+    total, cap, k = 0, _CARDINAL_LIMIT, i
+    while True:
+        if k + 1 < len(t) and t[k] in _ONES_VALUE and t[k + 1] == "hundred":
+            tail, j = _tail(t, k + 2, cap)
+            group = 100 * _ONES_VALUE[t[k]] + tail
+        else:
+            small = _small(t, k)
+            if small is None:
+                break
+            group, j = small
+        scale = _SCALE_VALUE.get(t[j]) if j < len(t) else None
+        if scale is None:
+            return total + group, j
+        if scale >= cap:  # a scale that does not descend starts the next number ("one thousand two thousand")
+            break
+        total, cap, k = total + group * scale, scale, j + 1
+        if k < len(t) and t[k] == "and":  # "two thousand and four" ends the number
+            tail, j = _tail(t, k, cap)
+            return total + tail, j
+    return (total, k) if k > i else None
+
+
+def _number_at(t: Sequence[str], i: int) -> tuple[int, int] | None:
+    """Parses the spoken number starting at ``t[i]``: a pair / hundreds reading or a plain cardinal."""
+    head = _two_digit(t, i)
+    if head is not None:
+        hi, j = head
+        if j < len(t) and t[j] == "hundred":  # nineteen hundred [and] eighty seven
+            tail, k = _tail(t, j + 1, 1)  # no scale word may follow: every one opens the next number
+            return 100 * hi + tail, k
+        lo = _pair_low(t, j)
+        if lo is not None:  # nineteen eighty seven, nineteen oh five, twelve thirty
+            return 100 * hi + lo[0], lo[1]
+    return _cardinal(t, i)
+
+
+def _canonical_number_words(n: int) -> list[str]:
+    """The one reading every spoken form of ``n`` maps to: 1001..1999 in pairs (years, times), else the cardinal."""
+    if not 1000 < n < 2000:
+        return cardinal_words(n)
+    hi, lo = divmod(n, 100)
+    tail = ["hundred"] if lo == 0 else (["oh", _ONES[lo]] if lo < 10 else cardinal_words(lo))
+    return cardinal_words(hi) + tail
+
+
+def _fold_spoken_numbers(tokens: Sequence[str]) -> list[str]:
+    """Rewrites every spoken number to its canonical reading, so that readings of one value compare equal.
+
+    A written number has several readings (``1987``: nineteen eighty seven, nineteen hundred [and] eighty
+    seven, one thousand nine hundred [and] eighty seven), so the canonical form is a function of the value,
+    not of the digits: each maximal number phrase is parsed to an integer and spelled once.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        parsed = _number_at(tokens, i) if tokens[i] in _NUMBER_START else None
+        if parsed is None:
+            out.append(tokens[i])
+            i += 1
+        else:
+            value, i = parsed
+            out.extend(_canonical_number_words(value))
+    return out
+
+
+def normalize_asr_words(text: str) -> list[str]:
+    """Canonical English ASR text normalizer for fair ITN/punctuation comparison.
+
+    Expands standard title abbreviations (``Mr.``/``Mr`` -> ``mister``, ``Mrs.``/``Mrs`` -> ``missus``,
+    ``St.``/``Dr.``/``Prof.``, plus dotted titles), normalizes Unicode quotes/apostrophes and edge
+    apostrophes, expands unambiguous contractions, and maps standard UK->US spellings without masking
+    possessive/verb distinctions (``Foster's`` vs ``fosters``) or real lexical errors. Written numbers are
+    spelled out (``3.5``, ``21st``, ``50%``, ``$5``, ``$2 million``) and every spoken reading of a number is
+    folded onto one canonical reading of its value, so ``1987``, ``1,987``, "nineteen eighty seven" and
+    "nineteen hundred and eighty seven" compare equal, as do ``8:45 a.m.`` / ``8:45 AM`` and ``Hz`` / "hertz".
+    Texts that are pronounced the same normalize the same, so ``19 87`` also equals ``1987``. Unicode is
+    NFKC-folded first so composed/decomposed and full-width forms of the same text agree.
+    """
+    t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower()
+    t = _GLUED_UNIT_RE.sub(" ", _MERIDIEM_RE.sub(r"\1m", t))
+    t = _NUMBER_RE.sub(_spell_number, spoken_currency_scale(t))
+    t = _DOTTED_TITLE_RE.sub(lambda m: _DOTTED_TITLES[m.group(1)] + (m.group(2) or " "), t)
+    t = _NON_WORD_RE.sub(" ", t)
+    out: list[str] = []
+    for raw in t.split():
+        tok = raw.strip("'")
+        if not tok:
+            continue
+        if tok in _UNCONDITIONAL_TITLES:
+            out.append(_UNCONDITIONAL_TITLES[tok])
+        elif tok.endswith("'s") and tok[:-2] in _UNCONDITIONAL_TITLES:
+            out.append(_UNCONDITIONAL_TITLES[tok[:-2]] + "'s")
+        elif tok in _CONTRACTIONS:
+            out.extend(_CONTRACTIONS[tok].split())
+        else:
+            out.append(_SPELLING_EQUIV.get(tok, tok))
+    return _fold_spoken_numbers(out)
+
+
+def _alignment_rows(ref: Sequence[str], hyp: Sequence[str]) -> Iterable[list[tuple[int, int, int, int]]]:
+    """Rows of the Wagner-Fischer table of the canonical optimal alignment: row i aligns ref[:i] with hyp[:j].
+
+    Each cell is (cost, subs, dels, ins); tuple order is the lexicographic objective, and it is additive along a
+    path, so the usual prefix-optimality argument of the recurrence holds for it.
+    """
+    prev = [(j, 0, 0, j) for j in range(len(hyp) + 1)]
+    yield prev
+    for i, ref_word in enumerate(ref, 1):
+        curr = [(i, 0, i, 0)]
+        for j, hyp_word in enumerate(hyp, 1):
+            cost, subs, dels, ins = prev[j - 1]
+            diag = (cost, subs, dels, ins) if ref_word == hyp_word else (cost + 1, subs + 1, dels, ins)
+            cost, subs, dels, ins = prev[j]
+            delete = (cost + 1, subs, dels + 1, ins)
+            cost, subs, dels, ins = curr[j - 1]
+            insert = (cost + 1, subs, dels, ins + 1)
+            curr.append(min(diag, delete, insert))
+        yield curr
+        prev = curr
+
+
+def edit_ops(ref: Sequence[str], hyp: Sequence[str]) -> tuple[int, int, int]:
+    """Returns (substitutions, deletions, insertions) of the canonical optimal Levenshtein alignment.
+
+    S + D + I is the edit distance and I - D == len(hyp) - len(ref), so an empty reference yields only
+    insertions and an empty hypothesis only deletions. Optimal alignments can split the same distance
+    differently (3 S or 1 S + 1 D + 1 I); the one with the fewest substitutions is returned, which is the one
+    with the most matched words (hits = len(ref) - S - D and S + 2 D is fixed by the distance) and is unique.
+    Only the newest row is kept: O(len(hyp)) memory.
+    """
+    (last,) = deque(_alignment_rows(ref, hyp), maxlen=1)
+    _, subs, dels, ins = last[-1]
+    return subs, dels, ins
+
+
+def hyp_word_hits(ref: Sequence[str], hyp: Sequence[str]) -> list[bool]:
+    """Which hypothesis words an alignment with the counts of `edit_ops` matches to an equal reference word.
+
+    There are len(ref) - S - D of them. Where several alignments share those counts, the one traced back from
+    the end of both texts with the diagonal step preferred is taken.
+    """
+    table = list(_alignment_rows(ref, hyp))
+    hits = [False] * len(hyp)
+    i, j = len(ref), len(hyp)
+    while i > 0 and j > 0:
+        cost, subs, dels, ins = table[i][j]
+        same = ref[i - 1] == hyp[j - 1]
+        if table[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
+            hits[j - 1] = same
+            i, j = i - 1, j - 1
+        elif table[i - 1][j] == (cost - 1, subs, dels - 1, ins):
+            i -= 1
+        else:
+            j -= 1
+    return hits
+
+
+def char_distance(ref: str, hyp: str) -> int:
+    """Exact Levenshtein distance between two strings, in characters.
+
+    Myers' bit-vector algorithm in Hyyro's formulation: the column of the dynamic-programming table is held as
+    the vertical +1 / -1 deltas in two integers, so one character of `hyp` costs a constant number of big-integer
+    operations instead of len(ref) cell updates: O(len(hyp) * ceil(len(ref) / w)) for word size w.
+    """
+    if not ref or not hyp:
+        return len(ref) + len(hyp)
+    positions: dict[str, int] = {}
+    for i, ch in enumerate(ref):
+        positions[ch] = positions.get(ch, 0) | (1 << i)
+    mask = (1 << len(ref)) - 1
+    last = 1 << (len(ref) - 1)
+    plus, minus, distance = mask, 0, len(ref)
+    for ch in hyp:
+        eq = positions.get(ch, 0)
+        diag_zero = (((eq & plus) + plus) ^ plus) | eq | minus
+        horiz_plus = (minus | ~(diag_zero | plus)) & mask
+        horiz_minus = plus & diag_zero
+        if horiz_plus & last:
+            distance += 1
+        elif horiz_minus & last:
+            distance -= 1
+        horiz_plus = ((horiz_plus << 1) | 1) & mask
+        horiz_minus = (horiz_minus << 1) & mask
+        plus = (horiz_minus | ~(diag_zero | horiz_plus)) & mask
+        minus = horiz_plus & diag_zero
+    return distance
+
+
+def technical_tokens(text: str) -> list[str]:
+    """Case-folded tokens of `text` whose exact spelling matters: numbers, acronyms, identifiers, technical terms.
+
+    A token is technical when it holds a digit, an underscore or slash, an inner hyphen or two capitals in a
+    row, or when it is one of `TECHNICAL_TERMS`. Capitals mark an acronym only in text that also has lowercase
+    letters: in an all-capitals transcript (LibriSpeech) they say nothing. Punctuation around a token is dropped
+    (``FP16,`` is ``fp16``).
+    """
+    cased = any(ch.islower() for ch in text)
+    out: list[str] = []
+    for raw in text.translate(_CHAR_FOLD).split():
+        tok = raw.strip(_EDGE_PUNCT)
+        shaped = _TECH_SHAPE_RE.search(tok) or (cased and _ACRONYM_RE.search(tok))
+        if tok and (shaped or tok.casefold() in TECHNICAL_TERMS):
+            out.append(tok.casefold())
+    return out
+
+
+def tech_recall_counts(ref_text: str, hyp_text: str) -> tuple[int, int]:
+    """(found, total) technical reference tokens the hypothesis reproduces exactly, ignoring case and order.
+
+    Each hypothesis token answers for at most one reference token, so a term spoken twice must be written twice.
+    """
+    wanted = Counter(technical_tokens(ref_text))
+    written = Counter(raw.strip(_EDGE_PUNCT).casefold() for raw in hyp_text.translate(_CHAR_FOLD).split())
+    return sum(min(n, written[tok]) for tok, n in wanted.items()), sum(wanted.values())
+
+
+def punct_marks(text: str) -> Counter[str]:
+    """How often each of ``.``, ``,`` and ``?`` ends a token; title and ``a.m.`` / ``p.m.`` periods are not marks."""
+    folded = _MERIDIEM_RE.sub(r"\1m", _TITLE_DOT_RE.sub(r"\1", text.translate(_CHAR_FOLD)).lower())
+    return Counter(_PUNCT_RE.findall(folded))
+
+
+def punct_f1_counts(ref_text: str, hyp_text: str) -> tuple[int, int, int]:
+    """(matched, reference, hypothesis) punctuation marks, matched per mark by count: 2 TP / (ref + hyp) is the F1.
+
+    It compares how densely each mark is used, not where: a transcript with the right number of commas scores
+    full marks even if one sits a word early.
+    """
+    ref, hyp = punct_marks(ref_text), punct_marks(hyp_text)
+    return sum(min(n, hyp[mark]) for mark, n in ref.items()), sum(ref.values()), sum(hyp.values())
+
+
+def nearest_rank(values: Sequence[float], percent: int) -> float:
+    """The smallest value with at least `percent` % of `values` at or below it (1 <= percent <= 100)."""
+    if not values or not 1 <= percent <= 100:
+        raise ValueError("nearest_rank needs values and a percentage in [1, 100]")
+    return sorted(values)[(percent * len(values) + 99) // 100 - 1]
+
+
+def calibration_bins(confidences: Sequence[float | None], correct: Sequence[bool]) -> list[list[float]]:
+    """Per equal-width confidence bin: [words, sum of confidences, correct words]; ``None`` confidences are skipped.
+
+    The bins are the sufficient statistic of the expected calibration error and add up across clips.
+    """
+    if len(confidences) != len(correct):
+        raise ValueError(f"{len(confidences)} confidences for {len(correct)} words")
+    bins = [[0, 0.0, 0] for _ in range(CALIBRATION_BINS)]
+    for conf, ok in zip(confidences, correct, strict=True):
+        if conf is None:
+            continue
+        if not (math.isfinite(conf) and 0.0 <= conf <= 1.0):
+            raise ValueError(f"confidence outside [0, 1]: {conf!r}")
+        cell = bins[min(int(conf * CALIBRATION_BINS), CALIBRATION_BINS - 1)]
+        cell[0] += 1
+        cell[1] += conf
+        cell[2] += bool(ok)
+    return bins
+
+
+def expected_calibration_error(bins: Sequence[Sequence[float]]) -> float | None:
+    """ECE = sum over bins of (n_bin / n) * |accuracy_bin - mean confidence_bin|; None without any word."""
+    total = sum(cell[0] for cell in bins)
+    if not total:
+        return None
+    return sum(abs(cell[2] - cell[1]) for cell in bins) / total
+
+
+def word_correctness(ref_text: str, hyp_text: str) -> list[bool | None]:
+    """Per hypothesis word, split as eval-stream splits: whether the raw-word alignment matches all of it.
+
+    A word can normalize to several tokens (``$28.75`` is ``28 75``), all of which must match; one without any
+    token (a lone dash) is ``None``. Correctness is judged on raw words, so a written-out number counts as wrong.
+    """
+    words = [normalize_words(word) for word in _TYPED_SPLIT_RE.split(hyp_text) if word]
+    hits = iter(hyp_word_hits(normalize_words(ref_text), [tok for word in words for tok in word]))
+    out: list[bool | None] = []
+    for word in words:
+        matched = [next(hits) for _ in word]
+        out.append(all(matched) if matched else None)
+    return out
+
+
+def count_mid_breaks(text: str) -> int:
+    """Counts spurious sentence boundaries (``. Capital``) inside a single sentence, ignoring title periods."""
+    return len(re.findall(r"[.!?]\s+[A-Z]", _TITLE_DOT_RE.sub(r"\1", text.strip())))
+
+
+def parse_config(cfg: str) -> tuple[str, str, str]:
+    """Splits ``backend:precision:mode``; the mode must be one eval-stream implements."""
+    parts = cfg.split(":")
+    if len(parts) != 3 or not all(parts) or parts[2] not in MODES:
+        raise ValueError(f"config {cfg!r}: expected backend:precision:mode with mode in {MODES}")
+    return parts[0], parts[1], parts[2]
+
+
+def plan_runs(configs: Iterable[tuple[str, str, str]]) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Groups (backend, precision, mode) configs into one eval-stream run per model.
+
+    Loading the model dominates a short run, so every mode asked of one (backend, precision) shares a single
+    load. Runs come in order of first appearance, their modes in the order of `MODES`.
+    """
+    modes: dict[tuple[str, str], set[str]] = {}
+    for backend, precision, mode in configs:
+        if mode not in MODES:
+            raise ValueError(f"unknown mode {mode!r}: expected one of {MODES}")
+        modes.setdefault((backend, precision), set()).add(mode)
+    return [(*model, tuple(m for m in MODES if m in asked)) for model, asked in modes.items()]
+
+
+def mode_argument(modes: Sequence[str]) -> str:
+    """The eval-stream ``--mode`` value for a run of `modes`: the mode itself, or ``both`` for batch and live."""
+    if len(modes) == 1 and modes[0] in MODES:
+        return modes[0]
+    if tuple(modes) == MODES:
+        return "both"
+    raise ValueError(f"modes {tuple(modes)!r}: expected one of {MODES} or both in that order")
+
+
+def split_rows_by_mode(rows: Iterable[dict[str, Any]], modes: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+    """Separates the rows of one eval-stream run by their ``mode``, keeping clip order within each mode."""
+    by_mode: dict[str, list[dict[str, Any]]] = {mode: [] for mode in modes}
+    for row in rows:
+        if row.get("mode") not in by_mode:
+            raise RuntimeError(f"result row with mode {row.get('mode')!r} in a run of {tuple(modes)}")
+        by_mode[row["mode"]].append(row)
+    return by_mode
+
+
+def pair_rows(items: Sequence[dict[str, Any]], rows: Sequence[dict[str, Any]]) -> None:
+    """Checks that eval-stream answered every clip, in order.
+
+    Scoring a row against another clip's reference would produce a plausible but meaningless WER.
+    """
+    if len(rows) != len(items):
+        raise RuntimeError(f"expected {len(items)} result rows, got {len(rows)}")
+    for item, row in zip(items, rows, strict=True):
+        if row["wav"] != item["wav"]:
+            raise RuntimeError(f"result row for {row['wav']!r} where {item['wav']!r} was expected")
+
+
+def _commit_lags(row: dict[str, Any]) -> tuple[list[float] | None, float | None, float | None]:
+    """(word lags, mean, 90th percentile) of the commit lag eval-stream reports for a live clip, None when absent.
+
+    Word-level lags (``word_lags_ms``, null for a word without a timestamp) give the statistics themselves; a row
+    with only ``mean_commit_lag_ms`` / ``p90_commit_lag_ms`` keeps those.
+    """
+    if row.get("word_lags_ms") is not None:
+        lags = [float(lag) for lag in row["word_lags_ms"] if lag is not None]
+        if not lags:
+            return [], None, None
+        return lags, round(sum(lags) / len(lags), 1), nearest_rank(lags, 90)
+    return None, row.get("mean_commit_lag_ms"), row.get("p90_commit_lag_ms")
+
+
+def score_row(
+    item: dict[str, Any],
+    row: dict[str, Any],
+    *,
+    mid_break_categories: Iterable[str] = ("clause_pauses_breaths",),
+) -> dict[str, Any]:
+    """Scores one transcribed clip against its ground-truth item.
+
+    Word and character error counts on raw and canonical ITN text, technical-token recall and punctuation counts
+    come from the two texts alone. Streaming metadata of the row is optional: ``word_confs`` (one confidence or
+    null per whitespace-separated word of the text) yields the calibration bins, ``word_lags_ms`` or the
+    per-clip ``mean_commit_lag_ms`` / ``p90_commit_lag_ms`` the commit lag, and ``wall_ms`` the real-time factor.
+    """
+    ref_text = item["ref"]
+    hyp_text = row["text"]
+    ref_w = normalize_words(ref_text)
+    hyp_w = normalize_words(hyp_text)
+    s, d, ins = edit_ops(ref_w, hyp_w)
+    norm_ref_w = normalize_asr_words(ref_text)
+    norm_hyp_w = normalize_asr_words(hyp_text)
+    ns, nd, nins = edit_ops(norm_ref_w, norm_hyp_w)
+    ref_chars, norm_ref_chars = " ".join(ref_w), " ".join(norm_ref_w)
+    char_errors = char_distance(ref_chars, " ".join(hyp_w))
+    norm_char_errors = char_distance(norm_ref_chars, " ".join(norm_hyp_w))
+    tech_hit, tech_ref = tech_recall_counts(ref_text, hyp_text)
+    punct_tp, punct_ref, punct_hyp = punct_f1_counts(ref_text, hyp_text)
+    bins = None
+    if row.get("word_confs") is not None:
+        correct = word_correctness(ref_text, hyp_text)
+        if len(row["word_confs"]) != len(correct):
+            raise ValueError(f"{row.get('wav')!r}: {len(row['word_confs'])} word_confs for {len(correct)} words")
+        scored = [(conf, ok) for conf, ok in zip(row["word_confs"], correct, strict=True) if ok is not None]
+        bins = calibration_bins([conf for conf, _ in scored], [bool(ok) for _, ok in scored])
+    lags, lag_mean, lag_p90 = _commit_lags(row)
+    break_cats = set(mid_break_categories)
+    return {
+        **item,
+        "hyp": hyp_text,
+        "ref_words": len(ref_w),
+        "hyp_words": len(hyp_w),
+        "sub": s,
+        "del": d,
+        "ins": ins,
+        "norm_ref_words": len(norm_ref_w),
+        "norm_hyp_words": len(norm_hyp_w),
+        "norm_sub": ns,
+        "norm_del": nd,
+        "norm_ins": nins,
+        "ref_chars": len(ref_chars),
+        "char_errors": char_errors,
+        "cer_pct": _ratio_pct(char_errors, len(ref_chars)),
+        "norm_ref_chars": len(norm_ref_chars),
+        "norm_char_errors": norm_char_errors,
+        "norm_cer_pct": _ratio_pct(norm_char_errors, len(norm_ref_chars)),
+        "tech_ref": tech_ref,
+        "tech_hit": tech_hit,
+        "tech_recall_pct": _ratio_pct(tech_hit, tech_ref),
+        "punct_ref": punct_ref,
+        "punct_hyp": punct_hyp,
+        "punct_tp": punct_tp,
+        "punct_f1_pct": _ratio_pct(2 * punct_tp, punct_ref + punct_hyp),
+        "calibration_bins": bins,
+        "ece": _rounded(expected_calibration_error(bins) if bins is not None else None, 4),
+        "commit_lags_ms": lags,
+        "mean_commit_lag_ms": lag_mean,
+        "p90_commit_lag_ms": lag_p90,
+        "mid_breaks": count_mid_breaks(hyp_text) if item["category"] in break_cats else 0,
+        "eval_count": row["eval_count"],
+        "encoder_ms": row["encoder_ms"],
+        "total_ms": row["total_ms"],
+        "wall_ms": row.get("wall_ms"),
+        "audio_s": row["audio_s"],
+        "duty_pct": row["duty_pct"],
+    }
+
+
+def score_rows(
+    items: Sequence[dict[str, Any]],
+    rows: Sequence[dict[str, Any]],
+    *,
+    mid_break_categories: Iterable[str] = ("clause_pauses_breaths",),
+) -> list[dict[str, Any]]:
+    """Pairs and scores all clips of one mode from one eval-stream invocation."""
+    pair_rows(items, rows)
+    break_cats = frozenset(mid_break_categories)
+    return [score_row(item, row, mid_break_categories=break_cats) for item, row in zip(items, rows, strict=True)]
+
+
+def _ratio_pct(numerator: float, denominator: float) -> float | None:
+    """100 * numerator / denominator, or None (undefined, never 0 %) without a denominator."""
+    return round(100.0 * numerator / denominator, 2) if denominator else None
+
+
+def _rounded(value: float | None, digits: int) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+# Counts that add up across clips; every rate of a category or of the suite is a ratio of these sums.
+_COUNT_KEYS: tuple[str, ...] = (
+    "ref_words",
+    "hyp_words",
+    "sub",
+    "del",
+    "ins",
+    "norm_ref_words",
+    "norm_hyp_words",
+    "norm_sub",
+    "norm_del",
+    "norm_ins",
+    "ref_chars",
+    "char_errors",
+    "norm_ref_chars",
+    "norm_char_errors",
+    "tech_ref",
+    "tech_hit",
+    "punct_ref",
+    "punct_hyp",
+    "punct_tp",
+    "mid_breaks",
+    "audio_s",
+    "encoder_ms",
+    "eval_count",
+)
+
+
+def _pooled_ece(rows: Iterable[dict[str, Any]]) -> float | None:
+    """ECE over the words of all rows that carry confidences; None when none does."""
+    pooled = [[0, 0.0, 0] for _ in range(CALIBRATION_BINS)]
+    for r in rows:
+        for cell, add in zip(pooled, r.get("calibration_bins") or (), strict=False):
+            for k in range(3):
+                cell[k] += add[k]
+    return _rounded(expected_calibration_error(pooled), 4)
+
+
+def _pooled_lag(rows: Sequence[dict[str, Any]]) -> tuple[float | None, float | None]:
+    """(mean, 90th percentile) commit lag in ms over the rows that report one.
+
+    Over all their words when every such row carries word-level lags; otherwise over clips (the mean of the clip
+    means and the nearest-rank 90th percentile of the clip percentiles), which is all per-clip statistics allow.
+    """
+    timed = [r for r in rows if r.get("mean_commit_lag_ms") is not None]
+    if not timed:
+        return None, None
+    if all(r.get("commit_lags_ms") for r in timed):
+        lags = [lag for r in timed for lag in r["commit_lags_ms"]]
+        return round(sum(lags) / len(lags), 1), nearest_rank(lags, 90)
+    p90s = [r["p90_commit_lag_ms"] for r in timed if r.get("p90_commit_lag_ms") is not None]
+    mean = round(sum(r["mean_commit_lag_ms"] for r in timed) / len(timed), 1)
+    return mean, nearest_rank(p90s, 90) if p90s else None
+
+
+def _rates(counts: dict[str, Any], rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """The rates of a set of rows with the summed `counts`."""
+    lag_mean, lag_p90 = _pooled_lag(rows)
+    return {
+        "cer_pct": _ratio_pct(counts["char_errors"], counts["ref_chars"]),
+        "norm_cer_pct": _ratio_pct(counts["norm_char_errors"], counts["norm_ref_chars"]),
+        "tech_recall_pct": _ratio_pct(counts["tech_hit"], counts["tech_ref"]),
+        "punct_f1_pct": _ratio_pct(2 * counts["punct_tp"], counts["punct_ref"] + counts["punct_hyp"]),
+        "mean_commit_lag_ms": lag_mean,
+        "p90_commit_lag_ms": lag_p90,
+        "ece": _pooled_ece(rows),
+    }
+
+
+def summarize(
+    rows: Sequence[dict[str, Any]],
+    *,
+    mid_break_category: str = "clause_pauses_breaths",
+    nonspeech_category: str = "nonspeech_disturbances",
+) -> dict[str, Any]:
+    """Aggregates scored rows per category and overall speech/non-speech summary metrics.
+
+    Error rates are sums of errors over sums of reference units, so a category without reference words has no WER
+    or CER (None, never 0 %). Calibration, commit lag and the real-time factor ``rtfx`` (audio seconds per
+    wall-clock second) are None unless the rows carry the eval-stream metadata they are computed from.
+    """
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_cat.setdefault(r["category"], []).append(r)
+    cats: dict[str, dict[str, Any]] = {}
+    for name, members in by_cat.items():
+        c: dict[str, Any] = {"clips": len(members), **{key: sum(r[key] for r in members) for key in _COUNT_KEYS}}
+        c["wer_pct"] = _ratio_pct(c["sub"] + c["del"] + c["ins"], c["ref_words"])
+        c["norm_wer_pct"] = _ratio_pct(c["norm_sub"] + c["norm_del"] + c["norm_ins"], c["norm_ref_words"])
+        c.update(_rates(c, members))
+        c["duty_pct"] = round(100.0 * c["encoder_ms"] / (c["audio_s"] * 1000.0), 2) if c["audio_s"] else 0.0
+        cats[name] = c
+
+    total = {key: sum(c[key] for c in cats.values()) for key in _COUNT_KEYS}
+
+    def speech(errors: Sequence[str], reference: str) -> float | None:
+        """The error rate over the categories that have a reference; words heard in the others are hallucinations."""
+        spoken = [c for c in cats.values() if c[reference] > 0]
+        return _ratio_pct(sum(c[key] for c in spoken for key in errors), sum(c[reference] for c in spoken))
+
+    walls = [r.get("wall_ms") for r in rows]
+    wall_ms = round(sum(walls), 2) if walls and all(w is not None for w in walls) else None
+    return {
+        "overall_speech_wer_pct": speech(("sub", "del", "ins"), "ref_words"),
+        "normalized_speech_wer_pct": speech(("norm_sub", "norm_del", "norm_ins"), "norm_ref_words"),
+        "overall_speech_cer_pct": speech(("char_errors",), "ref_chars"),
+        "normalized_speech_cer_pct": speech(("norm_char_errors",), "norm_ref_chars"),
+        **{k: v for k, v in _rates(total, rows).items() if k not in ("cer_pct", "norm_cer_pct")},
+        "audio_s": round(total["audio_s"], 3),
+        "wall_ms": wall_ms,
+        "rtfx": round(total["audio_s"] * 1000.0 / wall_ms, 2) if wall_ms else None,
+        "nonspeech_hallucinated_words": cats.get(nonspeech_category, {}).get("hyp_words", 0),
+        "clause_mid_breaks": cats.get(mid_break_category, {}).get("mid_breaks", 0),
+        "categories": cats,
+        "items": list(rows),
+    }
+
+
+def format_pct(value: float | None, undefined: str = "n/a") -> str:
+    """Formats a percentage or returns ``undefined`` when the denominator is zero."""
+    return undefined if value is None else f"{value:.2f}%"
+
+
+def _format_number(value: float | None, digits: int, undefined: str = "n/a") -> str:
+    return undefined if value is None else f"{value:.{digits}f}"
+
+
+def format_wer_table(cfg: str, summary: dict[str, Any]) -> str:
+    """Renders a compact Markdown table of the per-category and overall quality, latency and calibration metrics."""
+    lines = [
+        f"\n=== {cfg} | Overall WER: {format_pct(summary['overall_speech_wer_pct'])} | "
+        f"Norm WER: {format_pct(summary['normalized_speech_wer_pct'])} | "
+        f"CER: {format_pct(summary['overall_speech_cer_pct'])} | "
+        f"TechRec: {format_pct(summary['tech_recall_pct'])} | "
+        f"PunctF1: {_format_number(summary['punct_f1_pct'], 1)} | "
+        f"Lag ms: {_format_number(summary['mean_commit_lag_ms'], 0)} "
+        f"(p90 {_format_number(summary['p90_commit_lag_ms'], 0)}) | "
+        f"ECE: {_format_number(summary['ece'], 3)} | "
+        f"RTFx: {_format_number(summary['rtfx'], 1)} | "
+        f"NonSpeech Words: {summary['nonspeech_hallucinated_words']} | "
+        f"Clause Breaks: {summary['clause_mid_breaks']} ===",
+        "| Category | RefW | WER % | Norm WER % | CER % | TechRec % | PunctF1 | Lag ms | ECE | Enc Duty % |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for cat, v in summary["categories"].items():
+        wer_s = format_pct(v["wer_pct"], f"({v['hyp_words']} words)")
+        nwer_s = format_pct(v["norm_wer_pct"], f"({v['norm_hyp_words']} words)")
+        lines.append(
+            f"| `{cat}` | {v['ref_words']} | {wer_s} | {nwer_s} | {format_pct(v['cer_pct'])} | "
+            f"{format_pct(v['tech_recall_pct'])} | {_format_number(v['punct_f1_pct'], 1)} | "
+            f"{_format_number(v['mean_commit_lag_ms'], 0)} | {_format_number(v['ece'], 3)} | {v['duty_pct']:.2f}% |"
+        )
+    return "\n".join(lines)
+
+
+__all__ = [
+    "CALIBRATION_BINS",
+    "MODES",
+    "TECHNICAL_TERMS",
+    "calibration_bins",
+    "cardinal_words",
+    "char_distance",
+    "count_mid_breaks",
+    "edit_ops",
+    "expected_calibration_error",
+    "format_pct",
+    "format_wer_table",
+    "hyp_word_hits",
+    "mode_argument",
+    "nearest_rank",
+    "normalize_asr_words",
+    "normalize_words",
+    "pair_rows",
+    "parse_config",
+    "plan_runs",
+    "punct_f1_counts",
+    "punct_marks",
+    "score_row",
+    "score_rows",
+    "split_rows_by_mode",
+    "spoken_currency_scale",
+    "summarize",
+    "tech_recall_counts",
+    "technical_tokens",
+    "word_correctness",
+]

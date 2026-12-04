@@ -8,16 +8,16 @@ weight file, verified in NumPy, the decoder as folded FP16 matrices, float32 vec
 
 import argparse
 import hashlib
+import itertools
 import math
 import struct
 import sys
 from pathlib import Path
 from urllib.request import urlopen
 
-import numpy as np
-
-import reference as R
 import ir
+import numpy as np
+import reference as R
 
 FRAMES = R.MAX_SAMPLES // R.HOP + 1
 # Mel frames per encoder function; a clip runs in the smallest one that holds it. On an M4 Max every function adds
@@ -30,22 +30,34 @@ VOCAB = ("https://huggingface.co/Cactus-Compute/needle3/resolve/c95d25b4efa1e960
          "tokenizer/tokenizer.vocab", "7c87aa0da9f19b5d5a97824ec94555d6e73766f2a60e51e7ebe0b7c61ded3b33")
 ASSETS = Path.home() / "Library/Caches/ane-dictate"
 DECODER_MAGIC, DECODER_VERSION = b"WHSTLDEC", 2
+PROBES = ("stem", *(f"layer{i}" for i in range(R.LAYERS)))
 
 
-def download(url, sha256):
-    path = ASSETS / url.rsplit("/", 1)[1]
-    if not path.exists():
-        ASSETS.mkdir(parents=True, exist_ok=True)
-        part = path.with_suffix(".part")
-        with urlopen(url, timeout=60) as response, open(part, "wb") as f:
-            while chunk := response.read(1 << 20):
-                f.write(chunk)
-        part.rename(path)
+def file_sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as f:
         while chunk := f.read(1 << 24):
             digest.update(chunk)
-    if digest.hexdigest() != sha256:
+    return digest.hexdigest()
+
+
+def download(url, sha256):
+    """The pinned asset in the cache, fetched if absent. A download is verified before it takes the cached
+    name, so a truncated or tampered transfer is discarded instead of failing every later run."""
+    path = ASSETS / url.rsplit("/", 1)[1]
+    if not path.exists():
+        ASSETS.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + ".part")
+        try:
+            with urlopen(url, timeout=60) as response, open(part, "wb") as f:
+                while chunk := response.read(1 << 20):
+                    f.write(chunk)
+            if file_sha256(part) != sha256:
+                raise ValueError(f"checksum mismatch downloading {url}")
+            part.rename(path)
+        finally:
+            part.unlink(missing_ok=True)
+    if file_sha256(path) != sha256:
         raise ValueError(f"checksum mismatch: {path}")
     return path
 
@@ -97,7 +109,9 @@ def frames(valid):
 
 def build(p, name, mel_frames, weights, probes=()):
     g, named, T = ir.Graph(name, weights), {}, frames(mel_frames)
-    L = lambda name, layer: p[f"encoder/layers/block/{name}"][layer].astype(np.float64)
+
+    def L(name, layer):
+        return p[f"encoder/layers/block/{name}"][layer].astype(np.float64)
 
     def dense(x, kernel, bias=None):
         return g.conv(x, np.asarray(kernel).T[:, :, None, None], bias)
@@ -132,7 +146,7 @@ def build(p, name, mel_frames, weights, probes=()):
         kernels = [L(f"self_attn/{n}_proj/kernel", layer) for n in ("q", "k", "v", "gate")]
         proj = dense(x, (1 + L("ZCRMSNorm_0/scale", layer))[:, None] * np.concatenate(kernels, 1))
         edges = np.cumsum([0] + [k.shape[1] for k in kernels])
-        q, k, v, gate = (g.slice(proj, 1, a, b) for a, b in zip(edges, edges[1:]))
+        q, k, v, gate = (g.slice(proj, 1, a, b) for a, b in itertools.pairwise(edges))
         q = g.reshape(q, (1, R.HEADS, R.QK, T))
         k = g.reshape(k, (1, R.KV_HEADS, R.QK, T))
         v = g.reshape(v, (1, R.KV_HEADS, R.V, T))
@@ -182,7 +196,10 @@ def build(p, name, mel_frames, weights, probes=()):
     masks = [g.slice(valid, 3, 0, mel_frames, 2)]
     for _ in range(2):
         masks.append(g.slice(masks[-1], 3, 0, masks[-1].shape[3], 2))
-    hwio = lambda w: np.transpose(w[:, :, 0, :], (2, 1, 0))[:, None]
+
+    def hwio(w):
+        return np.transpose(w[:, :, 0, :], (2, 1, 0))[:, None]
+
     x = g.mul(g.conv(mel, hwio(p["stem/w"]), stride=(2, 2), pad=(1, 1, 1, 1)), masks[0])
     for i in (1, 2):
         x = g.conv(silu(x), hwio(p[f"stem/dw_{i}"]), stride=(2, 2), pad=(1, 1, 1, 1), groups=R.STEM)
@@ -191,7 +208,7 @@ def build(p, name, mel_frames, weights, probes=()):
     x = named["stem"] = g.conv(silu(x), out, name="stem")
     valid = masks[2]
     kbias = g.reshape(g.mul(g.sub(valid, 1.0), 1e4), (1, 1, T, 1))
-    cos, sin = (g.const(t.T[None, None], n) for t, n in zip(R.rope_tables(T), ("cos", "sin")))
+    cos, sin = (g.const(t.T[None, None], n) for t, n in zip(R.rope_tables(T), ("cos", "sin"), strict=True))
 
     stream = g.concat([x] * R.LANES, 1)
     for layer in range(R.LAYERS):
@@ -224,38 +241,44 @@ def write_decoder(path, p, max_tokens):
     """decoder.bin: a 72-byte header with the geometry, a float32 section of vectors and Kronecker factors, then a
     16-bit section of FP16 matrices ([out][in] for matrix-vector products) and the two uint16 HadamardMLP
     permutations, each section in the order samples/whistle/decoder.cpp reads it."""
-    L = lambda name, layer: p[f"stack/layers/block/{name}"][layer].astype(np.float64)
+    def L(name, layer):
+        return p[f"stack/layers/block/{name}"][layer].astype(np.float64)
+
     f32, f16 = [], []
     a, b = (p[f"stack/layers/block/hadamard_mlp/w1{f}"].shape[1] for f in "ab")
     f32.append(1 + p["stack/final_norm/scale"].astype(np.float64))
     f16 += [p["embedding/embedding"], R.sigmoid(p["pe_gate"]) * R.sinusoids(frames(FRAMES)),
-            np.concatenate([L(f"cross_attn/{n}_proj/kernel", l) for l in range(R.LAYERS) for n in "kv"], 1)]
-    for l in range(R.LAYERS):
-        kernel, bias = fold_mhc(p, "stack", l)
-        h = lambda name: L(f"hadamard_mlp/{name}", l)
-        s = 1 + L("pre_hada_norm/scale", l)
-        f32 += [bias, np.concatenate([L(f"self_attn/{n}_taps", l) for n in "qkv"], 1),
-                (1 + L("self_attn/q_norm/scale", l)) / math.sqrt(R.QK), 1 + L("self_attn/k_norm/scale", l),
-                (1 + L("post_attn_norm/scale", l)) * R.sigmoid(L("attn_gate", l)),
-                (1 + L("cross_attn/q_norm/scale", l)) / math.sqrt(R.QK), 1 + L("cross_attn/k_norm/scale", l),
-                (1 + L("post_cross_norm/scale", l)) * R.sigmoid(L("cross_gate", l)),
+            np.concatenate([L(f"cross_attn/{n}_proj/kernel", i) for i in range(R.LAYERS) for n in "kv"], 1)]
+    for i in range(R.LAYERS):
+        kernel, bias = fold_mhc(p, "stack", i)
+
+        def h(name, i=i):
+            return L(f"hadamard_mlp/{name}", i)
+
+        s = 1 + L("pre_hada_norm/scale", i)
+        f32 += [bias, np.concatenate([L(f"self_attn/{n}_taps", i) for n in "qkv"], 1),
+                (1 + L("self_attn/q_norm/scale", i)) / math.sqrt(R.QK), 1 + L("self_attn/k_norm/scale", i),
+                (1 + L("post_attn_norm/scale", i)) * R.sigmoid(L("attn_gate", i)),
+                (1 + L("cross_attn/q_norm/scale", i)) / math.sqrt(R.QK), 1 + L("cross_attn/k_norm/scale", i),
+                (1 + L("post_cross_norm/scale", i)) * R.sigmoid(L("cross_gate", i)),
                 s[:, None] * h("cond_v"), h("cond_u") * h("d2"), h("d2"), h("b2"), s * h("d1"),
                 h("w1a"), h("w1b"), h("w2a"), h("w2b"), h("d3"), h("w3a"), h("w3b"), h("d4")]
         f16 += [kernel.T,
-                ((1 + L("ZCRMSNorm_0/scale", l))[:, None] *
-                 np.concatenate([L(f"self_attn/{n}_proj/kernel", l) for n in ("q", "k", "v", "gate")], 1)).T,
-                L("self_attn/out_proj/kernel", l).T,
-                ((1 + L("cross_norm/scale", l))[:, None] *
-                 np.concatenate([L(f"cross_attn/{n}_proj/kernel", l) for n in ("q", "gate")], 1)).T,
-                L("cross_attn/out_proj/kernel", l).T]
+                ((1 + L("ZCRMSNorm_0/scale", i))[:, None] *
+                 np.concatenate([L(f"self_attn/{n}_proj/kernel", i) for n in ("q", "k", "v", "gate")], 1)).T,
+                L("self_attn/out_proj/kernel", i).T,
+                ((1 + L("cross_norm/scale", i))[:, None] *
+                 np.concatenate([L(f"cross_attn/{n}_proj/kernel", i) for n in ("q", "gate")], 1)).T,
+                L("cross_attn/out_proj/kernel", i).T]
     for site in range(len(R.SITES)):
         e = f"engrams_{site}/"
         f32.append(p[e + "taps"])
         f16 += [p[e + "embedding"], np.concatenate([p[e + "key_proj/kernel"], p[e + "value_proj/kernel"]], 1).T]
-    f32 = [np.ascontiguousarray(x, "<f4") for x in f32]
-    f16 = [np.ascontiguousarray(x, "<f2") for x in f16] + [np.asarray(R.hada_perms(), "<u2")]
+    with np.errstate(over="ignore"):  # an overflow becomes inf, which the check below reports
+        f32 = [np.ascontiguousarray(x, "<f4") for x in f32]
+        f16 = [np.ascontiguousarray(x, "<f2") for x in f16] + [np.asarray(R.hada_perms(), "<u2")]
     if not all(np.isfinite(x).all() for x in f32 + f16[:-1]):
-        raise ValueError("decoder weights overflow float16")
+        raise ValueError("decoder weights are non-finite or overflow float32/float16")
     n32, n16 = sum(x.size for x in f32), sum(x.size for x in f16)
     with open(path, "wb") as f:
         f.write(struct.pack("<8s16I", DECODER_MAGIC, DECODER_VERSION, R.VOCAB, R.TEXT, R.LAYERS, R.LANES, R.DIM,
@@ -289,9 +312,11 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--synthetic", type=int, metavar="SEED", help="deterministic random weights of the real shapes")
     source.add_argument("--checkpoint", type=Path, metavar="PATH", help="Cactus-Compute/whistle safetensors file")
-    source.add_argument("--download", action="store_true", help="fetch the pinned checkpoint into ~/Library/Caches/ane-dictate")
+    source.add_argument("--download", action="store_true",
+                        help="fetch the pinned checkpoint into ~/Library/Caches/ane-dictate")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--audio", type=Path, nargs="*", default=[], help="mono 16 kHz PCM16 WAVs to verify and write references for")
+    parser.add_argument("--audio", type=Path, nargs="*", default=[],
+                        help="mono 16 kHz PCM16 WAVs to verify and write references for")
     parser.add_argument("--cases", action="store_true", help="also generate synthetic edge-length clips into OUT")
     parser.add_argument("--probe", default="", help="comma-separated extra outputs: stem, layer0..layer7")
     parser.add_argument("--lang", choices=R.LANGUAGES + ("auto",), default="auto", help="reference decode language")
@@ -300,6 +325,9 @@ def main():
     args = parser.parse_args()
     if not 3 <= args.max_tokens <= R.MAX_TOKENS:
         parser.error(f"--max-tokens expects 3 to {R.MAX_TOKENS}")
+    probes = [s for s in args.probe.split(",") if s]
+    if len(set(probes)) != len(probes) or not set(probes) <= set(PROBES):
+        parser.error(f"--probe expects distinct names from {', '.join(PROBES)}")
 
     if args.synthetic is not None:
         params, vocab = R.synthetic(args.synthetic), pieces(None)
@@ -316,7 +344,6 @@ def main():
         for n in CASES + (R.MAX_SAMPLES + 1,):
             R.write_wav(args.out / f"case_{n}.wav", synthetic_clip(args.synthetic or 0, n))
             clips.append((f"case_{n}", R.read_wav(args.out / f"case_{n}.wav")))
-    probes = [s for s in args.probe.split(",") if s]
     weights = ir.Weights()
     graphs = [build(params, name, n, weights, probes) for name, n in BUCKETS.items()]
     (args.out / "encoder.mil").write_text(ir.mil(graphs))

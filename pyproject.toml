@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ane-weights"
+version = "0.8.1"
+description = "Weight-space inspection, acoustic probing, Jacobian Lens, and M2 ANE numerics for Parakeet TDT and Whisper."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.13",
+    "safetensors>=0.4",
+    "mlx>=0.30",
+]
+
+[project.optional-dependencies]
+coreml = [
+    "coremltools>=9.0",
+    "scikit-learn>=1.3",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.9",
+]
+
+[project.scripts]
+ane-weights = "ane_weights.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/ane_weights"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+pythonpath = ["python"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["python"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

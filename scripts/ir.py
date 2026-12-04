@@ -26,6 +26,12 @@ def _fp16(v):
     return f"fp16({float(np.float16(v))!r})"
 
 
+def _fp16_finite(a):
+    """True when every value is finite and stays finite once rounded to FP16 (|x| < 65520)."""
+    with np.errstate(over="ignore"):
+        return bool(np.isfinite(np.asarray(a, np.float32).astype(np.float16)).all())
+
+
 class Weights:
     """The constants of a program's functions; equal arrays share one MILBlob record."""
 
@@ -65,6 +71,8 @@ class Graph:
     def const(self, array, name="w"):
         a = np.ascontiguousarray(array, np.float32)
         v = Var(self._name(name), a.shape)
+        if not _fp16_finite(a):
+            raise ValueError(f"{self.name}: constant {v.name} is non-finite or overflows float16")
         self.nodes.append(("const", v, {"index": self.weights.add(a)}))
         return v
 
@@ -79,6 +87,8 @@ class Graph:
 
     def _binary(self, kind, x, y, name):
         if not isinstance(y, Var):
+            if not _fp16_finite(y):
+                raise ValueError(f"{self.name}: {kind} scalar {y!r} is non-finite or overflows float16")
             return self.op(kind, x.shape, name, x=x, y=float(y))
         return self.op(kind, _broadcast(x.shape, y.shape), name, x=x, y=y)
 
@@ -104,6 +114,8 @@ class Graph:
         return self.op("softmax", x.shape, name, x=x, axis=axis)
 
     def slice(self, x, axis, begin, end, stride=1, name=None):
+        if len(x.shape) != 4 or not (0 <= axis < 4 and 0 <= begin < end <= x.shape[axis] and stride >= 1):
+            raise ValueError(f"{self.name}: slice [{begin}:{end}:{stride}] on axis {axis} is outside shape {x.shape}")
         b, e, s = [0] * 4, list(x.shape), [1] * 4
         b[axis], e[axis], s[axis] = begin, end, stride
         shape = list(x.shape)
@@ -111,30 +123,41 @@ class Graph:
         return self.op("slice_by_index", shape, name, x=x, begin=b, end=e, stride=s)
 
     def reshape(self, x, shape, name=None):
-        assert np.prod(shape) == np.prod(x.shape)
+        if any(d < 1 for d in shape) or np.prod(shape) != np.prod(x.shape):
+            raise ValueError(f"{self.name}: cannot reshape {x.shape} to {tuple(shape)}")
         return self.op("reshape", shape, name, x=x, shape=tuple(shape))
 
     def concat(self, values, axis, name=None):
         shape = list(values[0].shape)
+        rest = shape[:axis] + shape[axis + 1:]
+        if not 0 <= axis < len(shape) or any(list(v.shape[:axis] + v.shape[axis + 1:]) != rest for v in values):
+            raise ValueError(f"{self.name}: cannot concat {[v.shape for v in values]} on axis {axis}")
         shape[axis] = sum(v.shape[axis] for v in values)
         return self.op("concat", shape, name, values=tuple(values), axis=axis)
 
     def matmul(self, x, y, transpose_x=False, name=None):
-        m = x.shape[-1] if transpose_x else x.shape[-2]
+        m, inner = (x.shape[-1], x.shape[-2]) if transpose_x else (x.shape[-2], x.shape[-1])
+        if inner != y.shape[-2]:
+            raise ValueError(f"{self.name}: matmul of {x.shape} (transpose_x={transpose_x}) and {y.shape}")
         shape = _broadcast(x.shape[:-2], y.shape[:-2]) + (m, y.shape[-1])
         return self.op("matmul", shape, name, x=x, y=y, transpose_x=transpose_x, transpose_y=False)
 
     def conv(self, x, weight, bias=None, stride=(1, 1), pad=(0, 0, 0, 0), groups=1, name=None):
         w = self.const(weight, (name or "conv") + "_w")
         b = None if bias is None else self.const(bias, (name or "conv") + "_b")
-        o, _, kh, kw = w.shape
+        o, ig, kh, kw = w.shape
         h = (x.shape[2] + pad[0] + pad[1] - kh) // stride[0] + 1
         wd = (x.shape[3] + pad[2] + pad[3] - kw) // stride[1] + 1
+        if x.shape[:2] != (1, ig * groups) or o % groups or min(h, wd) < 1 or (b and b.shape != (o,)):
+            raise ValueError(f"{self.name}: conv of {x.shape} with weight {w.shape}, groups {groups}, "
+                             f"bias {b and b.shape}, stride {stride}, pad {pad}")
         return self.op("conv", (1, o, h, wd), name, x=x, weight=w, bias=b, strides=tuple(stride),
                        pad=tuple(pad), groups=groups)
 
     def function(self):
-        t = lambda v: f"tensor<fp16, {_ints(v.shape)}>"
+        def t(v):
+            return f"tensor<fp16, {_ints(v.shape)}>"
+
         lines, offsets = [], blob_offsets(self.blobs)
         sig = ", ".join(f"{t(v)} {v.name}" for v in self.inputs)
         lines.append(f"    func {self.name}<ios18>({sig}) {{")
@@ -183,9 +206,12 @@ class Graph:
         env = {v.name: q(np.asarray(feeds[v.name], np.float32).reshape(v.shape)) for v in self.inputs}
         with np.errstate(all="ignore"):
             for kind, v, a in self.nodes:
-                val = lambda k: env[a[k].name]
+                def val(k, a=a):
+                    return env[a[k].name]
+
                 if kind == "const":
-                    r = self.blobs[a["index"]]
+                    # Equal bytes share one blob whatever their shape; the shape is the variable's.
+                    r = self.blobs[a["index"]].reshape(v.shape)
                 elif kind in _BIN:
                     y = a["y"]
                     r = _BIN[kind](val("x"), env[y.name] if isinstance(y, Var) else q(np.float32(y)))
@@ -219,7 +245,7 @@ def blob_offsets(blobs):
 
 def milblob(blobs):
     out = bytearray(struct.pack("<II", len(blobs), 2).ljust(64, b"\0"))
-    for a, m in zip(blobs, blob_offsets(blobs)):
+    for a, m in zip(blobs, blob_offsets(blobs), strict=True):
         out += b"\0" * (m - len(out))
         data = a.astype(np.float16).tobytes()
         out += struct.pack("<IIQQ", 0xDEADBEEF, 1, len(data), m + 64).ljust(64, b"\0") + data
@@ -272,7 +298,7 @@ _OPS = {
     "reduce_sum": lambda val, a, env: val("x").sum(a["axes"], keepdims=True),
     "reduce_max": lambda val, a, env: val("x").max(a["axes"], keepdims=True),
     "slice_by_index": lambda val, a, env: val("x")[tuple(slice(b, e, s) for b, e, s in
-                                                          zip(a["begin"], a["end"], a["stride"]))],
+                                                          zip(a["begin"], a["end"], a["stride"], strict=True))],
     "reshape": lambda val, a, env: val("x").reshape(a["shape"]),
     "concat": lambda val, a, env: np.concatenate([env[v.name] for v in a["values"]], a["axis"]),
     "matmul": _matmul,

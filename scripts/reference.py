@@ -62,17 +62,36 @@ for _s in range(len(SITES)):
 
 
 def load(path):
+    """The checkpoint's tensors as read-only FP32 views of the safetensors file, after checking each one's
+    dtype, shape, byte range and finiteness against the architecture."""
     with open(path, "rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
-        header = json.loads(f.read(n))
-    data = np.memmap(path, np.uint8, "r", offset=8 + n)
+        size = f.seek(0, 2)
+        f.seek(0)
+        prefix = f.read(8)
+        n = struct.unpack("<Q", prefix)[0] if len(prefix) == 8 else size
+        if n > size - 8:
+            raise ValueError(f"{path}: not a safetensors file (header length {n} in a {size}-byte file)")
+        try:
+            header = json.loads(f.read(n))
+        except ValueError as error:
+            raise ValueError(f"{path}: not a safetensors file ({error})") from error
+    if not isinstance(header, dict):
+        raise ValueError(f"{path}: not a safetensors file (header is not an object)")
+    data = np.memmap(path, np.uint8, "r", offset=8 + n) if size > 8 + n else np.empty(0, np.uint8)
     params = {}
     for name, shape in (SHAPES | DECODER_SHAPES).items():
         e = header.get(name)
-        if e is None or e["dtype"] != "F32" or tuple(e["shape"]) != shape:
+        if not isinstance(e, dict) or e.get("dtype") != "F32" or tuple(e.get("shape", (None,))) != shape:
             raise ValueError(f"{path}: missing or unexpected tensor {name}")
-        a, b = e["data_offsets"]
-        params[name] = np.frombuffer(data[a:b], np.float32).reshape(shape)
+        offsets = e.get("data_offsets")
+        if not (isinstance(offsets, list) and len(offsets) == 2 and all(type(o) is int for o in offsets)):
+            raise ValueError(f"{path}: tensor {name} has no byte range")
+        a, b = offsets
+        if not 0 <= a <= b <= len(data) or b - a != 4 * int(np.prod(shape, dtype=np.int64)):
+            raise ValueError(f"{path}: tensor {name} byte range {a}:{b} does not hold shape {shape}")
+        params[name] = np.frombuffer(data[a:b], "<f4").reshape(shape)
+        if not np.isfinite(params[name]).all():
+            raise ValueError(f"{path}: tensor {name} contains non-finite values")
     return params
 
 
@@ -93,11 +112,15 @@ def synthetic(seed):
     params["encoder/mhc_a_res"] = rng.uniform(0.01, 0.1, LAYERS).astype(np.float32)
     params["encoder/mhc_b_pre"] = (4 * rng.standard_normal((LAYERS, LANES))).astype(np.float32)
     params["encoder/mhc_b_post"] = (4 * rng.standard_normal((LAYERS, LANES))).astype(np.float32)
-    params["encoder/mhc_b_res"] = (4 * np.eye(LANES) + 3 * rng.standard_normal((LAYERS, LANES, LANES))).astype(np.float32)
+    params["encoder/mhc_b_res"] = (
+        4 * np.eye(LANES) + 3 * rng.standard_normal((LAYERS, LANES, LANES))
+    ).astype(np.float32)
     rng = np.random.default_rng([seed, 1])
-    rules = {"embedding/embedding": (0, 0.004), "value_proj/kernel": (0, 0.2), "/embedding": (0, 1), "kernel": (0, 0.06), "scale": (0, 0.25),
+    rules = {"embedding/embedding": (0, 0.004), "value_proj/kernel": (0, 0.2), "/embedding": (0, 1),
+             "kernel": (0, 0.06), "scale": (0, 0.25),
              "gate": (0, 1), "taps": (0, 0.3), "d4": (0, 0.4), "b2": (0, 0.6), "cond_v": (0, 0.2), "cond_u": (0, 0.8),
-             "a": (0, 0.25), "b": (0, 0.18), "d1": (1, 0.4), "d2": (1, 0.4), "d3": (1, 0.4), "mhc_phi_pre": (0, 2.9), "mhc_phi_post": (0, 2.5),
+             "a": (0, 0.25), "b": (0, 0.18), "d1": (1, 0.4), "d2": (1, 0.4), "d3": (1, 0.4),
+             "mhc_phi_pre": (0, 2.9), "mhc_phi_post": (0, 2.5),
              "mhc_phi_res": (0, 1.0)}
     for name, shape in DECODER_SHAPES.items():
         if name.startswith("stack/mhc_") and not name.startswith("stack/mhc_phi"):
@@ -111,13 +134,18 @@ def synthetic(seed):
 
 
 def read_wav(path):
-    with wave.open(str(path), "rb") as w:
-        if w.getnchannels() != 1 or w.getframerate() != RATE or w.getsampwidth() != 2:
-            raise ValueError(f"{path}: expected mono 16 kHz PCM16")
-        return np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
+    try:
+        with wave.open(str(path), "rb") as w:
+            if w.getnchannels() != 1 or w.getframerate() != RATE or w.getsampwidth() != 2:
+                raise ValueError(f"{path}: expected mono 16 kHz PCM16")
+            return np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
+    except (wave.Error, EOFError) as error:
+        raise ValueError(f"{path}: not a readable WAV file ({error})") from error
 
 
 def write_wav(path, samples):
+    if not np.isfinite(samples).all():
+        raise ValueError(f"{path}: refusing to write non-finite samples")
     pcm = np.clip(np.round(np.asarray(samples) * 32768), -32768, 32767).astype("<i2")
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE)
@@ -233,7 +261,8 @@ def attention(x, w, mask, rope):
     t = len(x)
     q, k, v = (x @ w[f"self_attn/{n}_proj/kernel"] for n in "qkv")
     if "self_attn/q_taps" in w:
-        q, k, v = (sum(w[f"self_attn/{n}_taps"][j] * shift(z, j) for j in range(TAPS)) for n, z in zip("qkv", (q, k, v)))
+        q, k, v = (sum(w[f"self_attn/{n}_taps"][j] * shift(z, j) for j in range(TAPS))
+                   for n, z in zip("qkv", (q, k, v), strict=True))
     q = q.reshape(t, HEADS, QK).transpose(1, 0, 2)
     k = k.reshape(t, KV_HEADS, QK).transpose(1, 0, 2)
     v = v.reshape(t, KV_HEADS, V).transpose(1, 0, 2)

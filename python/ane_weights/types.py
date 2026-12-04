@@ -1,0 +1,258 @@
+"""Architectural constants, enums, and structured report types for ane-weights."""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from ane_weights.policy import (
+    ANE_M2_ACC_LIMIT,
+    ANE_M2_LIMIT_TICKS,
+    ANE_M2_TICK_SCALE,
+    DW_CONV_L1_PRESCALE_THRESHOLD,
+    DW_CONV_PRESCALE,
+    FP16_MAX,
+    FP16_MIN_NORMAL,
+    FP16_MIN_SUBNORMAL,
+    LINEAR2_PRE_SCALE,
+    LN_EPS_FP16,
+    LN_PEAK_GUARD_FLOOR,
+    LN_PEAK_GUARD_SCALE,
+    NORM_EPS,
+    Q4_OUTLIER_UNI_REL,
+    Q8_FP16_SCALE_FLOOR,
+    Q8_OUTLIER_REL_L2,
+)
+
+# Parakeet-TDT-0.6B-v3 architectural constants (matches src/asr/parakeet/common.hpp).
+RATE = 16000
+MELS = 128
+N_FFT = 512
+WINDOW = 400
+HOP = 160
+BINS = N_FFT // 2 + 1
+PREEMPHASIS = 0.97
+LOG_GUARD = 1e-5
+D_MODEL = 1024
+HEADS = 8
+HEAD_DIM = D_MODEL // HEADS
+LAYERS = 24
+FF_DIM = 4 * D_MODEL
+KERNEL = 9
+SUB_CHANNELS = 256
+SUB_FREQ = MELS // 8
+PRED_DIM = 640
+JOINT_DIM = 640
+VOCAB = 8192
+BLANK_ID = VOCAB
+DURATIONS = (0, 1, 2, 3, 4)
+OUTPUTS = VOCAB + 1 + len(DURATIONS)
+MAX_SYMBOLS = 10
+
+# Common conversational filler words and their constituent BPE pieces in parakeet-tdt-0.6b-v3.
+FILLER_CANDIDATES: tuple[str, ...] = (
+    "<unk>",
+    "<|nospeech|>",
+    "\u2581Yeah",
+    "\u2581yeah",
+    "\u2581Ye",
+    "\u2581ye",
+    "ah",
+    "\u2581Mm",
+    "\u2581M",
+    "\u2581m",
+    "m",
+    "mm",
+    "\u2581hm",
+    "hm",
+    "\u2581Okay",
+    "\u2581okay",
+    "\u2581ok",
+    "kay",
+    "\u2581uh",
+    "\u2581um",
+    "\u2581Um",
+    "\u2581Thank",
+    "\u2581thank",
+    "\u2581Th",
+    "ank",
+    "\u2581you",
+    "\u2581ah",
+    "\u2581oh",
+    "\u2581Oh",
+)
+
+
+class Arch(StrEnum):
+    """Supported model architectures."""
+
+    AUTO = "auto"
+    PARAKEET = "parakeet"
+    WHISPER = "whisper"
+
+
+class BalanceMode(StrEnum):
+    """Joint ReLU gauge balancing norms."""
+
+    INF = "inf"
+    L2 = "l2"
+
+
+class MagMode(StrEnum):
+    """Power-spectrum magnitude accumulation modes."""
+
+    L2 = "l2"
+    L1 = "l1"
+
+
+class StopReason(StrEnum):
+    """Why a CMA-ES run ended."""
+
+    MAX_EVALS = "max_evals"
+    F_TARGET = "f_target"
+    TOL_FUN = "tol_fun"
+    TOL_X = "tol_x"
+    CONDITION = "condition"
+
+
+class PatchOpKind(StrEnum):
+    """Edit operations a raw-weights patch may contain."""
+
+    ADD_BIAS = "add_bias"
+    SCALE_ROW = "scale_row"
+    SCALE_POS_BIAS_U = "scale_pos_bias_u"
+    SCALE_POS_BIAS_V = "scale_pos_bias_v"
+
+
+class Command(StrEnum):
+    """CLI subcommands."""
+
+    INSPECT = "inspect"
+    STATS = "stats"
+    PROBE_SOUNDS = "probe-sounds"
+    JLENS = "jlens"
+    FIX = "fix"
+    EDIT = "edit"
+    DIFF = "diff"
+    VERIFY = "verify"
+    AUDIT_ANE = "audit-ane"
+    DISTILL_ANE = "distill-ane"
+    RAW_WEIGHTS = "raw-weights"
+    CMA_ES = "cma-es"
+
+
+@dataclass(frozen=True)
+class TransformStepReport:
+    """Audit summary for a single weight-space transform step."""
+
+    name: str
+    changed_tensors: tuple[str, ...]
+    rel_l2_weight_delta: float
+    metrics: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
+class PatchManifest:
+    """Provenance and verification manifest emitted for a patched model directory."""
+
+    source_dir: str
+    source_sha256: str
+    output_dir: str
+    output_sha256: str
+    created_utc: str
+    steps: tuple[TransformStepReport, ...]
+    verification: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
+class TensorDiff:
+    """Per-tensor comparison metrics between two safetensors checkpoints."""
+
+    name: str
+    shape: tuple[int, ...]
+    max_abs_diff: float
+    rel_l2_diff: float
+    q8_rel_l2_before: float | None = None
+    q8_rel_l2_after: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclass(frozen=True)
+class VerificationReport:
+    """End-to-end speech preservation and hallucination suppression verification summary."""
+
+    passed: bool
+    speech_exact_match_rate: float
+    encoder_mean_cos_sim: float
+    max_abs_logit_diff: float
+    nonspeech_hallucinations_before: int
+    nonspeech_hallucinations_after: int
+    blank_margin_delta: float
+    clips: tuple[dict[str, Any], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+__all__ = [
+    "ANE_M2_ACC_LIMIT",
+    "ANE_M2_LIMIT_TICKS",
+    "ANE_M2_TICK_SCALE",
+    "BINS",
+    "BLANK_ID",
+    "DURATIONS",
+    "DW_CONV_L1_PRESCALE_THRESHOLD",
+    "DW_CONV_PRESCALE",
+    "D_MODEL",
+    "FF_DIM",
+    "FILLER_CANDIDATES",
+    "FP16_MAX",
+    "FP16_MIN_NORMAL",
+    "FP16_MIN_SUBNORMAL",
+    "HEADS",
+    "HEAD_DIM",
+    "HOP",
+    "JOINT_DIM",
+    "KERNEL",
+    "LAYERS",
+    "LINEAR2_PRE_SCALE",
+    "LN_EPS_FP16",
+    "LN_PEAK_GUARD_FLOOR",
+    "LN_PEAK_GUARD_SCALE",
+    "LOG_GUARD",
+    "MAX_SYMBOLS",
+    "MELS",
+    "NORM_EPS",
+    "N_FFT",
+    "OUTPUTS",
+    "PRED_DIM",
+    "PREEMPHASIS",
+    "Q4_OUTLIER_UNI_REL",
+    "Q8_FP16_SCALE_FLOOR",
+    "Q8_OUTLIER_REL_L2",
+    "RATE",
+    "SUB_CHANNELS",
+    "SUB_FREQ",
+    "VOCAB",
+    "WINDOW",
+    "Arch",
+    "BalanceMode",
+    "Command",
+    "MagMode",
+    "PatchManifest",
+    "PatchOpKind",
+    "TensorDiff",
+    "StopReason",
+    "TransformStepReport",
+    "VerificationReport",
+]

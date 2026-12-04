@@ -1,0 +1,1912 @@
+"""End-to-end MLX ANE-STE self-distillation for `parakeet-tdt-0.6b-v3-ane-q4`.
+
+Simulates exact M4 Max 65,536-entry FP16 hardware LUTs (`sigmoid` / `silu`) and group-32 4-bit
+quantization via Straight-Through Estimators (STE), while enforcing residual-stream norm
+conditioning (`sum(x^2) < 10,000 << 32,768`) so unguarded 1-op `mb.layer_norm` runs with
+zero sticky-Inf events even under 0 dBFS speech + impulse stress inputs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import shutil
+import subprocess
+import time
+import wave
+from collections.abc import Callable, Sequence
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import mlx.optimizers as optim
+import numpy as np
+from mlx.utils import tree_map
+from scipy.signal import butter, fftconvolve, sosfilt
+
+from ane_weights.audio import compute_mel, read_wav_f32
+from ane_weights.gauges import apply_residual_scale_gauge, residual_stream_alphas
+from ane_weights.gptq import (
+    compute_parakeet_outlier_sets,
+    discover_wav_paths,
+    expected_parakeet_linear_ops,
+    read_audio_16k_f32,
+)
+from ane_weights.parakeet_ref import (
+    ParakeetMLX,
+    _dw_conv1d,
+    _guarded_layer_norm,
+    _layer_norm,
+    _lstm_pred_step,
+    _rel_shift,
+    _silu,
+    cap_mlx_cache,
+    relative_positions_mlx,
+)
+from ane_weights.policy import (
+    ANE_M2_ACC_LIMIT,
+    FP16_MAX,
+    LINEAR2_PRE_SCALE,
+    LN_EPS_FP16,
+    LN_MAX_EPS_OVER_MIN_VAR,
+    Q8_FP16_SCALE_FLOOR,
+    Q8_INT8_MAX,
+    LnGuard,
+    conformer_bn_scale,
+    default_cache_dir,
+    encoder_layer_prefix,
+    fold_conformer_bn,
+    ln_is_guarded,
+)
+from ane_weights.safetensors_io import (
+    link_companion_files,
+    load_safetensors_numpy,
+    load_vocab,
+    resolve_safetensors_path,
+    save_safetensors_numpy,
+)
+from ane_weights.transforms import apply_fix_pipeline, measure_residual_ln_stats
+from ane_weights.types import (
+    BLANK_ID,
+    D_MODEL,
+    DURATIONS,
+    HEAD_DIM,
+    HEADS,
+    LAYERS,
+    MAX_SYMBOLS,
+    PRED_DIM,
+    RATE,
+    SUB_CHANNELS,
+    SUB_FREQ,
+    VOCAB,
+    MagMode,
+)
+
+# 96 disjoint unlabeled self-distillation sentences (zero overlap with eval_quality.py, bench.py,
+# LibriSpeech human test clips, or gptq.CALIBRATION_PROMPTS).
+DISTILL_PROMPTS: tuple[str, ...] = (
+    "A gentle breeze rustled the cedar branches above the stone courtyard before dawn.",
+    "Database migrations should always run inside explicit transactions with rollback verification.",
+    "Fourteen volunteers planted maple saplings along the eastern ridge throughout Saturday morning.",
+    "Remember to check tire pressure before driving across high mountain passes in January.",
+    "Acoustic echo cancellation depends on accurate impulse response estimation during double talk.",
+    "Fresh basil, toasted pine nuts, and aged pecorino blend smoothly into vibrant green pesto.",
+    "The telemetry satellite transmitted forty eight megabytes of atmospheric temperature profiles.",
+    "Engineers replaced the worn brass bearings with ceramic races to reduce rotational friction.",
+    "Every morning at six thirty, bakeries along the harbor unload warm sourdough loaves.",
+    "Linear programming relaxations often reveal tight lower bounds for combinatorial scheduling.",
+    "Wildflowers bloomed early across the coastal bluffs after weeks of steady spring rain.",
+    "Please double check the shipping manifest before sealing the refrigerated container.",
+    "Violinists tuned their strings carefully while the conductor reviewed the opening tempo.",
+    "Solar microgrids kept critical clinic equipment online throughout the regional blackout.",
+    "High precision calipers measured the machined aluminum housing within five micrometers.",
+    "Autumn fog drifted slowly through the redwood canyon as hikers reached the summit.",
+    "Distributed consensus protocols tolerate delayed packets without violating safety invariants.",
+    "Caramelized onions add deep savory sweetness to traditional French buckwheat galettes.",
+    "Seismographs detected minor tremors twenty kilometers offshore shortly after midnight.",
+    "Always label sample vials with both collection timestamp and solvent concentration.",
+    "Cardinals and blue jays gathered around the backyard feeder following the snowstorm.",
+    "Compiler vectorization passes fused three consecutive elementwise loops into a single kernel.",
+    "Museum conservators cleaned centuries of soot from the Renaissance fresco using soft brushes.",
+    "Reserve two conference rooms on Wednesday afternoon for the quarterly architecture review.",
+    "Tidal currents surge rapidly through narrow rocky channels between the outer islands.",
+    "Roasted beets pair nicely with whipped goat cheese, walnuts, and citrus vinaigrette.",
+    "Checksums verified that every archived disk image survived migration without bit flips.",
+    "Geologists mapped ancient basalt flows exposed along the vertical river gorge walls.",
+    "Clear documentation helps new contributors understand subtle invariants in legacy modules.",
+    "Cyclists climbed twelve switchbacks before descending into the sunlit valley below.",
+    "Refrigerant compressors require periodic leak inspection to maintain peak thermal efficiency.",
+    "Cellists practiced sustained bow strokes to achieve a warmer tone in the lower register.",
+    "Automated nightly builds flagged a minor regression in floating point rounding behavior.",
+    "Sea otters floated effortlessly among giant kelp fronds near the sheltered cove.",
+    "Simmer vegetable broth slowly with bay leaves, peppercorns, and charred ginger slices.",
+    "Observatories scheduled deep sky exposures during the darkest phase of the lunar cycle.",
+    "Compact heat exchangers transfer waste warmth from exhaust ducts into incoming fresh air.",
+    "Librarians digitized fragile nineteenth century maritime charts onto archival storage.",
+    "Keep emergency flashlights and spare alkaline batteries inside an accessible kitchen drawer.",
+    "Hummingbirds hovered briefly beside crimson salvias before darting toward the pine trees.",
+    "Matrix factorization uncovered latent seasonal patterns across regional electricity demand.",
+    "Bronze bells chimed across the cobblestone plaza just as evening lanterns flickered on.",
+    "Verify that every sensor channel reports finite readings after cold boot initialization.",
+    "Mountain goats navigated steep granite ledges effortlessly above the glacial moraine.",
+    "Whisk egg yolks steadily over gentle steam until the custard coats the wooden spoon.",
+    "Packet captures confirmed that congestion control stabilized throughput within two seconds.",
+    "Pelicans glided inches above breaking surf along the empty morning shoreline.",
+    "Store roasted coffee beans inside opaque airtight canisters away from direct sunlight.",
+    "Spectrometers resolved faint sodium emission lines from the distant exoplanet atmosphere.",
+    "Carpenters scribed curved oak molding to match the uneven plaster hallway wall.",
+    "Benchmark workloads should isolate cold startup overhead from steady state execution latency.",
+    "Dragonflies skimmed over calm pond reeds while frogs called from muddy banks.",
+    "Blend steamed cauliflower with roasted garlic, olive oil, and lemon zest until silky.",
+    "Meteorologists tracked rapidly falling barometric pressure ahead of the advancing front.",
+    "Calibration weights must be handled with lint free gloves to avoid surface contamination.",
+    "Swallows nested beneath wooden rafters inside the quiet agricultural barn.",
+    "Cache line alignment eliminated false sharing across worker threads on multi core chips.",
+    "Glaciers carved broad U shaped valleys across the northern peninsula millennia ago.",
+    "Measure dry ingredients by weight rather than volume whenever baking delicate pastries.",
+    "Submersible cameras filmed bioluminescent jellyfish drifting across the abyssal plain.",
+    "Ensure that watchdog timers reset cleanly when background worker queues drain completely.",
+    "Herons stood motionless beside shallow marsh pools waiting for silver minnows.",
+    "Toasted sesame oil and rice vinegar brighten crisp cucumber salads within minutes.",
+    "Laser interferometers measure sub nanometer mirror displacements inside vacuum chambers.",
+    "Bookbinders stitched linen signatures tightly before gluing the marbled paper cover.",
+    "Floating point accumulators overflow silently when partial sums cross hardware thresholds.",
+    "Foxes trotted quietly across frosted meadows beneath a pale crescent moon.",
+    "Steep loose leaf oolong tea for ninety seconds in water cooled below boiling.",
+    "Traffic engineers synchronized downtown intersections to reduce idling emissions at rush hour.",
+    "Sailboats tacked briskly against gusty afternoon winds across the wide bay.",
+    "Profile memory bandwidth saturation before rewriting inner loops in assembly.",
+    "Cranberries ripen across flooded sandy bogs throughout late October in New England.",
+    "Polish cast iron skillets lightly with neutral oil while still warm from cooking.",
+    "Satellite altimeters detect subtle millimeter variations in global sea surface height.",
+    "Draft horses pulled heavy timber sleds along packed snow trails in quiet forests.",
+    "Precompute constant projections at load time instead of repeating matrix multiplies per frame.",
+    "Almonds, figs, and dark chocolate squares make practical trail rations for long hikes.",
+    "Optical encoders report shaft angles with twelve bit resolution at ten kilohertz.",
+    "Monsoon clouds gathered over distant limestone peaks during the humid afternoon.",
+    "Keep shared state immutable whenever possible to simplify concurrent reasoning.",
+    "Bakers scored rustic rye loaves deeply so steam could escape evenly in the oven.",
+    "Magnetometers recorded brief geomagnetic disturbances following the solar flare.",
+    "Inspect rubber hoses annually for hairline cracks near metal hose clamps.",
+    "Kingfishers perched on willow branches overhanging clear gravel riffles.",
+    "Reduce maple syrup gently until thick bubbles form across the copper pan.",
+    "Unit tests should exercise boundary exponents, subnormals, and negative zero inputs.",
+    "Barnacles encrusted weathered pilings exposed during the unusually low spring tide.",
+    "Sort calibration logs chronologically before computing rolling percentile summaries.",
+    "Maple leaves turned brilliant amber and scarlet along the quiet country lane.",
+    "Verify checksum signatures immediately after downloading firmware bundles over cellular links.",
+    "Sparrows chirped noisily inside ivy hedges as afternoon rain began tapering off.",
+    "Simmering chickpeas with cumin, smoked paprika, and tomatoes yields a hearty stew.",
+    "Acoustic arrays localize sound sources using microsecond time difference of arrival.",
+    "Always detach debugging probes before measuring production power consumption.",
+    "Canoes slipped silently across mirror smooth lake water at sunrise.",
+    "Numerical stability improves dramatically when orthogonal projections remove constant offsets.",
+)
+
+
+def _installed_say_voices() -> list[str]:
+    proc = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return []
+    voices: list[str] = []
+    for line in proc.stdout.splitlines():
+        if "en_" not in line:
+            continue
+        head = line.split("#", 1)[0].strip()
+        if not head:
+            continue
+        name = head.split("(", 1)[0].strip().split()[0]
+        if name not in voices:
+            voices.append(name)
+    # Filter out novelty voices that distort speech unnaturally
+    novelty = {"Albert", "Bad", "Bahh", "Bells", "Boing", "Bubbles", "Cellos", "Good", "Jester", "Organ", "Superstar",
+               "Trinoids", "Whisper", "Wobble", "Zarvox"}
+    clean = [v for v in voices if v not in novelty]
+    return clean or ["Samantha", "Daniel"]
+
+
+def _extract_lut_u16(npz_obj: Any, key: str) -> np.ndarray:
+    arr = np.asarray(npz_obj[key], dtype=np.uint16).reshape(-1)
+    if arr.shape != (65536,):
+        raise ValueError(f"Expected 65536-entry LUT for {key!r}, got {arr.shape}")
+    if "x" in npz_obj:
+        x_idx = np.asarray(npz_obj["x"], dtype=np.uint16).reshape(-1)
+        if x_idx.shape != (65536,):
+            raise ValueError(f"Expected 65536-entry x index for {key!r}, got {x_idx.shape}")
+        if not np.array_equal(x_idx, np.arange(65536, dtype=np.uint16)):
+            reordered = np.empty(65536, dtype=np.uint16)
+            reordered[x_idx] = arr
+            return reordered
+    return arr
+
+
+def _read_lut_dir(lut_dir: Path) -> tuple[np.ndarray, np.ndarray, str] | None:
+    """(sig_u16, silu_u16, source_tag) from ane_m4_luts.npz or act_sigmoid/act_silu.npz in `lut_dir`, else None."""
+    bundle = lut_dir / "ane_m4_luts.npz"
+    if bundle.is_file():
+        with np.load(bundle) as z:
+            return _extract_lut_u16(z, "sigmoid"), _extract_lut_u16(z, "silu"), str(bundle)
+    sig_p = lut_dir / "act_sigmoid.npz"
+    silu_p = lut_dir / "act_silu.npz"
+    if sig_p.is_file() and silu_p.is_file():
+        with np.load(sig_p) as zs, np.load(silu_p) as zl:
+            return _extract_lut_u16(zs, "standalone"), _extract_lut_u16(zl, "standalone"), str(lut_dir)
+    return None
+
+
+def _load_luts_with_source(lut_dir: Path | None = None) -> tuple[np.ndarray, np.ndarray, str]:
+    """Loads 65,536-entry sigmoid/silu LUTs and returns (sig_u16, silu_u16, source_tag).
+
+    Without `lut_dir` the silicon vectors under `default_cache_dir() / "ane_silicon_vectors"` are used when
+    present, else the analytical FP16 tables.
+    """
+    if lut_dir is not None:
+        found = _read_lut_dir(Path(lut_dir))
+        if found is None:
+            raise FileNotFoundError(f"Missing ane_m4_luts.npz or act_sigmoid/silu.npz in {lut_dir}")
+        return found
+    found = _read_lut_dir(default_cache_dir() / "ane_silicon_vectors")
+    if found is not None:
+        return found
+
+    # Analytical FP16 fallback (only used if M4 hardware vector files are unavailable)
+    x_u16 = np.arange(65536, dtype=np.uint16)
+    x_f16 = x_u16.view(np.float16)
+    finite_mask = np.isfinite(x_f16)
+    x_f32 = np.zeros(65536, dtype=np.float32)
+    x_f32[finite_mask] = x_f16[finite_mask].astype(np.float32)
+    sig_f32 = 1.0 / (1.0 + np.exp(-np.clip(x_f32, -40.0, 40.0)))
+    silu_f32 = x_f32 * sig_f32
+    sig_f16 = np.where(finite_mask, sig_f32, np.where(x_f16 > 0, np.inf, 0.0)).astype(np.float16)
+    silu_f16 = np.where(finite_mask, silu_f32, np.where(x_f16 > 0, np.inf, 0.0)).astype(np.float16)
+    sig_u16 = np.where(np.isnan(x_f16), np.uint16(0x7E00), sig_f16.view(np.uint16))
+    silu_u16 = np.where(np.isnan(x_f16), np.uint16(0x7E00), silu_f16.view(np.uint16))
+    return sig_u16, silu_u16, "analytical_fp16"
+
+
+def load_ane_activation_luts(lut_dir: Path | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Loads the exact 65,536-entry uint16->uint16 M4 Max hardware LUTs for sigmoid and silu.
+
+    Falls back to IEEE FP16 mathematical tables if hardware LUT vector files are absent (e.g. CI),
+    unless `lut_dir` is explicitly given and missing the LUT files.
+    """
+    sig_u16, silu_u16, _ = _load_luts_with_source(lut_dir)
+    return sig_u16, silu_u16
+
+
+def probe_ane_luts(lut_dir: Path | None = None) -> dict[str, Any]:
+    """Verifies the 65,536-entry M4 Max sigmoid/silu LUTs across all finite FP16 inputs."""
+    sig_u16, silu_u16, source = _load_luts_with_source(lut_dir)
+    x_f16 = np.arange(65536, dtype=np.uint16).view(np.float16)
+    finite_domain = np.isfinite(x_f16)
+    sig_fin = sig_u16[finite_domain].view(np.float16).astype(np.float32)
+    silu_fin = silu_u16[finite_domain].view(np.float16).astype(np.float32)
+    if not np.all(np.isfinite(sig_fin)):
+        raise ValueError("Sigmoid LUT contains non-finite values on finite FP16 domain")
+    if not np.all(np.isfinite(silu_fin)):
+        raise ValueError("SiLU LUT contains non-finite values on finite FP16 domain")
+
+    x_fin_f32 = x_f16[finite_domain].astype(np.float32)
+    mid_mask = np.abs(x_fin_f32) < 16.0
+    ref_sig = 1.0 / (1.0 + np.exp(-x_fin_f32[mid_mask]))
+    ref_silu = x_fin_f32[mid_mask] * ref_sig
+    idx_zero = int(np.float16(0.0).view(np.uint16))
+    return {
+        "source": source,
+        "is_hardware_silicon": source != "analytical_fp16",
+        "entries": int(sig_u16.size),
+        "finite_domain_entries": int(np.sum(finite_domain)),
+        "sigmoid_at_0": float(sig_u16[idx_zero : idx_zero + 1].view(np.float16)[0]),
+        "silu_at_0": float(silu_u16[idx_zero : idx_zero + 1].view(np.float16)[0]),
+        "sigmoid_max_err_lt16": float(np.max(np.abs(sig_fin[mid_mask] - ref_sig))),
+        "silu_max_err_lt16": float(np.max(np.abs(silu_fin[mid_mask] - ref_silu))),
+    }
+
+
+def lut_u16_to_mx_f32(lut_u16: np.ndarray) -> mx.array:
+    """Converts a 65,536-entry uint16 FP16 bit-table to an MLX float32 lookup array."""
+    arr_f16 = np.asarray(lut_u16, dtype=np.uint16).view(np.float16)
+    # Replace non-finite outputs (from Inf/NaN input indices) with 0 so table indexing never injects NaN gradients.
+    arr_f32 = np.where(np.isfinite(arr_f16), arr_f16.astype(np.float32), np.float32(0.0))
+    return mx.array(arr_f32, dtype=mx.float32)
+
+
+def ane_lut_ste(
+    x: mx.array,
+    lut_f32: mx.array,
+    exact_fn: Callable[[mx.array], mx.array],
+) -> mx.array:
+    """Exact forward M4 Max ANE hardware LUT evaluation with smooth Straight-Through Estimator gradient."""
+    x_clamped = mx.clip(x, -FP16_MAX, FP16_MAX)
+    idx = x_clamped.astype(mx.float16).view(mx.uint16).astype(mx.int32)
+    y_lut = lut_f32[idx].astype(x.dtype)
+    y_exact = exact_fn(x)
+    return mx.stop_gradient(y_lut) + (y_exact - mx.stop_gradient(y_exact))
+
+
+def ste_q4_group32(w: mx.array, group_size: int = 32, clip_sigma: float = 4.5) -> mx.array:
+    """Straight-Through Estimator for 4-bit (`group_size=32` along out_c) quantization."""
+    out_c, in_c = w.shape
+    if out_c % group_size != 0:
+        return w
+    ng = out_c // group_size
+    wg = w.reshape(ng, group_size, in_c)
+    lo = mx.min(wg, axis=(1, 2), keepdims=True)
+    hi = mx.max(wg, axis=(1, 2), keepdims=True)
+    if clip_sigma > 0.0:
+        mean = mx.mean(wg, axis=(1, 2), keepdims=True)
+        std = mx.sqrt(mx.mean((wg - mean) ** 2, axis=(1, 2), keepdims=True) + 1e-12)
+        lo = mx.maximum(lo, mean - clip_sigma * std)
+        hi = mx.minimum(hi, mean + clip_sigma * std)
+    step = mx.maximum((hi - lo) / 15.0, 1e-8)
+    wq = mx.clip(mx.round((wg - lo) / step), 0.0, 15.0) * step + lo
+    wq = wq.reshape(out_c, in_c)
+    return mx.stop_gradient(wq) + (w - mx.stop_gradient(w))
+
+
+def ste_q8_per_row(w: mx.array) -> mx.array:
+    """Straight-Through Estimator for per-row symmetric INT8 quantization."""
+    peak = mx.max(mx.abs(w), axis=1, keepdims=True)
+    scale = mx.maximum(peak / Q8_INT8_MAX, Q8_FP16_SCALE_FLOOR)
+    wq = mx.clip(mx.round(w / scale), -Q8_INT8_MAX, Q8_INT8_MAX) * scale
+    return mx.stop_gradient(wq) + (w - mx.stop_gradient(w))
+
+
+def fast_mlx_kmeans_group32(w_mx: mx.array, group_size: int = 32, n_iter: int = 8) -> mx.array:
+    """Computes 16-centroid FP16 k-means LUTs per group_size output rows via sorted prefix-sum binary search."""
+    out_c, in_c = w_mx.shape
+    if out_c % group_size != 0:
+        raise ValueError(f"out_c={out_c} must be divisible by group_size={group_size}")
+    ng = out_c // group_size
+    n_elems = group_size * in_c
+    wg = w_mx.reshape(ng, n_elems).astype(mx.float32)
+    s = mx.sort(wg, axis=1)
+    p_sum = mx.concatenate([mx.zeros((ng, 1), dtype=mx.float32), mx.cumsum(s, axis=1)], axis=1)
+    idx_init = np.clip(((0.5 + np.arange(16)) / 16.0 * n_elems).astype(np.int32), 0, n_elems - 1)
+    c = s[:, mx.array(idx_init)]
+    steps = max(int(math.ceil(math.log2(n_elems + 1))), 1)
+    zeros_b = mx.zeros((ng, 1), dtype=mx.int32)
+    full_b = mx.full((ng, 1), n_elems, dtype=mx.int32)
+    for _ in range(n_iter):
+        m = 0.5 * (c[:, :-1] + c[:, 1:])
+        lo = mx.zeros((ng, 15), dtype=mx.int32)
+        hi = mx.full((ng, 15), n_elems, dtype=mx.int32)
+        for _ in range(steps):
+            mid = (lo + hi) >> 1
+            val = mx.take_along_axis(s, mx.minimum(mid, n_elems - 1), axis=1)
+            go_r = val <= m
+            lo = mx.where(go_r, mid + 1, lo)
+            hi = mx.where(go_r, hi, mid)
+        bounds = mx.concatenate([zeros_b, lo, full_b], axis=1)
+        pref = mx.take_along_axis(p_sum, bounds, axis=1)
+        sums = pref[:, 1:] - pref[:, :-1]
+        cnts = (bounds[:, 1:] - bounds[:, :-1]).astype(mx.float32)
+        c = mx.sort(mx.where(cnts > 0.0, sums / mx.maximum(cnts, 1.0), c), axis=1)
+    return mx.clip(c, -FP16_MAX, FP16_MAX).astype(mx.float16).astype(mx.float32)
+
+
+@mx.compile
+def _snap_q4_compiled(w: mx.array, cents: mx.array, group_size: int = 32) -> mx.array:
+    """Snaps each group_size-row block to its nearest sorted centroid via midpoint thresholds."""
+    out_c, in_c = w.shape
+    ng = out_c // group_size
+    wg = w.reshape(ng, group_size, in_c)
+    c_sorted = mx.sort(cents, axis=1)
+    mids = 0.5 * (c_sorted[:, :-1] + c_sorted[:, 1:])
+    parts: list[mx.array] = []
+    for c0 in range(0, in_c, 1024):
+        c1 = min(c0 + 1024, in_c)
+        sub = wg[:, :, c0:c1]
+        idx = mx.sum(sub[..., None] > mids[:, None, None, :], axis=-1).astype(mx.int32)
+        wq = mx.take_along_axis(c_sorted[:, None, :], idx.reshape(ng, -1)[..., None], axis=-1).reshape(
+            ng, group_size, c1 - c0
+        )
+        parts.append(wq)
+    wq_all = mx.concatenate(parts, axis=2) if len(parts) > 1 else parts[0]
+    return wq_all.reshape(out_c, in_c)
+
+
+def ste_q4_kmeans(w: mx.array, cents: mx.array, group_size: int = 32) -> mx.array:
+    """Straight-Through Estimator snapping each 32-row group to its 16 FP16 k-means centroids."""
+    out_c, _ = w.shape
+    if out_c % group_size != 0:
+        return w
+    wq_all = _snap_q4_compiled(w, cents, group_size)
+    return mx.stop_gradient(wq_all) + (w - mx.stop_gradient(w))
+
+
+def _pink_noise(rng: np.random.Generator, n: int) -> np.ndarray:
+    white = rng.standard_normal(n)
+    freqs = np.fft.rfftfreq(n, 1.0 / RATE)
+    scale = 1.0 / np.maximum(freqs, 20.0) ** 0.5
+    pink = np.fft.irfft(np.fft.rfft(white) * scale, n=n)
+    pink /= np.sqrt(np.mean(pink**2) + 1e-12)
+    return pink.astype(np.float32)
+
+
+def _apply_disturbance(rng: np.random.Generator, x: np.ndarray, idx: int) -> np.ndarray:
+    mode = idx % 5
+    if mode == 0:
+        pad = 0.002 * _pink_noise(rng, int(0.35 * RATE))
+        return np.concatenate([pad, x, pad]).astype(np.float32)
+    if mode == 1:
+        # +12 dB SNR pink noise + 60 Hz hum + trailing pause
+        sig_rms = float(np.sqrt(np.mean(x**2) + 1e-12))
+        t = np.arange(len(x), dtype=np.float32) / RATE
+        noise = 0.85 * _pink_noise(rng, len(x)) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t).astype(np.float32)
+        n_rms = float(np.sqrt(np.mean(noise**2) + 1e-12))
+        y = x + noise * ((sig_rms / (10.0 ** (12.0 / 20.0))) / n_rms)
+        tail = 0.004 * _pink_noise(rng, int(0.50 * RATE))
+        return np.clip(np.concatenate([y, tail]), -0.98, 0.98).astype(np.float32)
+    if mode == 2:
+        # 450 ms reverb
+        n_ir = int(0.45 * RATE)
+        t = np.arange(n_ir, dtype=np.float32) / RATE
+        ir = np.zeros(n_ir, dtype=np.float32)
+        ir[0] = 1.0
+        for d_ms, amp in ((11, 0.35), (23, 0.24), (37, 0.16), (53, 0.11)):
+            ir[int(d_ms * RATE / 1000)] += amp
+        tail_idx = int(0.02 * RATE)
+        ir[tail_idx:] += 0.14 * rng.standard_normal(n_ir - tail_idx).astype(np.float32) * np.exp(
+            -6.9078 * t[tail_idx:] / 0.45
+        )
+        y = fftconvolve(x, ir, mode="full")[: len(x)].astype(np.float32)
+        y *= float(np.sqrt(np.mean(x**2) + 1e-12) / np.sqrt(np.mean(y**2) + 1e-12))
+        return np.clip(y, -0.98, 0.98).astype(np.float32)
+    if mode == 3:
+        # Quiet dropoff + silence tail
+        mid = len(x) // 2
+        ramp = np.ones(len(x), dtype=np.float32)
+        ramp[mid:] = 0.16
+        pad = 0.0015 * _pink_noise(rng, int(0.45 * RATE))
+        return np.concatenate([x * ramp, pad]).astype(np.float32)
+    # Bandlimited / rate-varied clean with trailing silence
+    sos = butter(2, [160.0, 6200.0], btype="bandpass", fs=RATE, output="sos")
+    y = sosfilt(sos, x).astype(np.float32)
+    pad = 0.002 * _pink_noise(rng, int(0.40 * RATE))
+    return np.clip(np.concatenate([pad, y * 0.7, pad]), -0.98, 0.98).astype(np.float32)
+
+
+def load_distill_corpus(
+    corpus_dir: Path,
+    *,
+    num_clips: int | None = None,
+) -> list[np.ndarray]:
+    """Loads clips from an external generator corpus (manifest.json + WAVs or recursive .wav tree)."""
+    src = Path(corpus_dir)
+    wavs = discover_wav_paths(src)
+    if not wavs:
+        return []
+    if num_clips is not None:
+        if num_clips < 1:
+            raise ValueError(f"num_clips must be >= 1, got {num_clips}")
+        wavs = wavs[:num_clips]
+    return [read_audio_16k_f32(p) for p in wavs]
+
+
+def generate_distill_corpus(
+    corpus_dir: Path,
+    *,
+    num_clips: int | None = 96,
+    seed: int = 20261205,
+) -> list[np.ndarray]:
+    """Loads manifest/WAV corpus from `corpus_dir` if present, else synthesizes via `say` + `afconvert`."""
+    corpus_path = Path(corpus_dir)
+    # Raises for a missing manifest/WAV file path, so a mistyped manifest can never fall through to synthesis.
+    loaded = load_distill_corpus(corpus_path, num_clips=num_clips)
+    if loaded:
+        return loaded
+
+    n_target = 96 if num_clips is None else int(num_clips)
+    corpus_path.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    voices = _installed_say_voices()
+    rates = (150, 165, 180, 195, 210)
+    clips: list[np.ndarray] = []
+
+    for idx in range(n_target):
+        text = DISTILL_PROMPTS[idx % len(DISTILL_PROMPTS)]
+        wav_path = corpus_path / f"distill_{idx:03d}.wav"
+        if wav_path.is_file():
+            clips.append(read_wav_f32(wav_path))
+            continue
+        aiff_path = wav_path.with_suffix(".aiff")
+        voice = voices[(idx + (idx // len(DISTILL_PROMPTS))) % len(voices)]
+        rate = rates[(idx + (idx // len(DISTILL_PROMPTS))) % len(rates)]
+        subprocess.run(["/usr/bin/say", "-v", voice, "-r", str(rate), "-o", str(aiff_path), text], check=True)
+        subprocess.run(
+            ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff_path), str(wav_path)],
+            check=True,
+        )
+        aiff_path.unlink(missing_ok=True)
+        raw = read_wav_f32(wav_path)
+        disturbed = _apply_disturbance(rng, raw, idx)
+        clipped = np.clip(np.round(disturbed * 32768.0), -32768, 32767).astype("<i2")
+        with wave.open(str(wav_path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(clipped.tobytes())
+        clips.append(disturbed)
+
+    return clips
+
+
+def compute_residual_scale_alphas(
+    weights: dict[str, np.ndarray],
+    clips: Sequence[np.ndarray],
+    *,
+    target_sum_x2: float = 2000.0,
+    min_alpha_l0: float | None = None,
+    max_ln_eps_ratio: float = LN_MAX_EPS_OVER_MIN_VAR,
+) -> list[float]:
+    """Measures peak sum(x^2) and min variance at each layer's 5 LayerNorm sites and derives the scales alpha_l.
+
+    The measured variances floor alpha_l of L1..L23 (`gauges.residual_stream_alphas`), so a layer whose worst
+    frame is far above its quietest one starts above `target_sum_x2` instead of with LN_EPS_FP16 comparable to
+    its variance and FP16-subnormal weights; the LayerNorm barrier of the distillation loss then has to bring
+    that layer under the accumulator limit.
+    """
+    max_sx2, min_var = measure_residual_ln_stats(weights, clips)
+    return residual_stream_alphas(
+        max_sx2,
+        target_sum_x2=target_sum_x2,
+        min_alpha_l0=min_alpha_l0,
+        layer_min_var=min_var,
+        max_ln_eps_ratio=max_ln_eps_ratio,
+    )
+
+
+def _compute_subsampling_feat(teacher: ParakeetMLX, mel_mx: mx.array) -> mx.array:
+    """Computes frozen Conv2d subsampling output [1, T, SUB_CHANNELS * SUB_FREQ] before pre_encode.out."""
+    x_c = mx.expand_dims(mel_mx, -1)
+    x_c = mx.maximum(mx.conv2d(x_c, teacher.sub_conv_w[0], (2, 2), (1, 1)) + teacher.sub_conv_b[0], 0.0)
+    x_c = mx.conv2d(x_c, teacher.sub_conv_w[1], (2, 2), (1, 1), (1, 1), SUB_CHANNELS) + teacher.sub_conv_b[1]
+    x_c = mx.maximum(mx.conv2d(x_c, teacher.sub_conv_w[2]) + teacher.sub_conv_b[2], 0.0)
+    x_c = mx.conv2d(x_c, teacher.sub_conv_w[3], (2, 2), (1, 1), (1, 1), SUB_CHANNELS) + teacher.sub_conv_b[3]
+    x_c = mx.maximum(mx.conv2d(x_c, teacher.sub_conv_w[4]) + teacher.sub_conv_b[4], 0.0)
+    b_sz, t_len, _, _ = x_c.shape
+    return mx.reshape(mx.transpose(x_c, (0, 1, 3, 2)), (b_sz, t_len, SUB_CHANNELS * SUB_FREQ))
+
+
+def _pack_topk_teacher_logits(logits_2d: np.ndarray, top_k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Packs [S, OUTPUTS] teacher logits into compact (tok_idx uint16, tok_logits fp16, dur_logits fp16)."""
+    if top_k < 1 or top_k > VOCAB + 1:
+        raise ValueError(f"top_k must be in [1, {VOCAB + 1}], got {top_k}")
+    tok_logits = logits_2d[:, : VOCAB + 1]
+    dur_logits = np.clip(logits_2d[:, VOCAB + 1 :], -FP16_MAX, FP16_MAX).astype(np.float16)
+    k_eff = min(top_k, VOCAB + 1)
+    top_idx = np.argpartition(tok_logits, -k_eff, axis=1)[:, -k_eff:]
+    top_vals = np.take_along_axis(tok_logits, top_idx, axis=1)
+    order = np.argsort(-top_vals, axis=1)
+    top_idx = np.take_along_axis(top_idx, order, axis=1)
+    top_vals = np.take_along_axis(top_vals, order, axis=1)
+    # Guarantee BLANK_ID is present in every step's support so blank/non-blank boundary is always calibrated.
+    has_blank = np.any(top_idx == BLANK_ID, axis=1)
+    for r in np.flatnonzero(~has_blank):
+        top_idx[r, -1] = BLANK_ID
+        top_vals[r, -1] = tok_logits[r, BLANK_ID]
+    return (
+        top_idx.astype(np.uint16),
+        np.clip(top_vals, -FP16_MAX, FP16_MAX).astype(np.float16),
+        dur_logits,
+    )
+
+
+def _corpus_fingerprint(
+    clips: Sequence[np.ndarray],
+    alphas: Sequence[float],
+    top_k: int | None,
+    teacher_weights: dict[str, np.ndarray],
+) -> str:
+    """Content digest of everything cached teacher targets are a function of: teacher weights and every sample."""
+    h = hashlib.sha256()
+    h.update(f"v2;n={len(clips)};top_k={top_k};".encode())
+    for a in alphas:
+        h.update(f"{float(a):.7g},".encode())
+    for c in clips:
+        arr = np.ascontiguousarray(c, dtype=np.float32)
+        h.update(arr.size.to_bytes(8, "little"))
+        h.update(arr.data)
+    for key in sorted(teacher_weights):
+        arr = np.ascontiguousarray(teacher_weights[key])
+        h.update(f"{key}:{arr.dtype.str}:{arr.shape};".encode())
+        h.update(arr.data)
+    return h.hexdigest()[:16]
+
+
+def save_teacher_targets_cache(
+    cache_path: Path,
+    targets: Sequence[dict[str, Any]],
+    *,
+    meta: dict[str, Any],
+) -> None:
+    """Persists compact FP16 precomputed teacher targets to a packed, pickle-free .npz archive."""
+    if not targets:
+        raise ValueError("Cannot save empty teacher targets cache")
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    t_lens = np.array([int(it["t_len"]) for it in targets], dtype=np.int32)
+    s_lens = np.array([int(it["step_t"].shape[0]) for it in targets], dtype=np.int32)
+    payload: dict[str, Any] = {
+        "meta_json": np.array(json.dumps(meta, sort_keys=True)),
+        "t_lens": t_lens,
+        "s_lens": s_lens,
+        "sub_feat_cat": np.concatenate([np.asarray(it["sub_feat"], dtype=np.float16) for it in targets], axis=0),
+        "h23_cat": np.concatenate([np.asarray(it["teacher_h23"], dtype=np.float16) for it in targets], axis=0),
+        "step_t_cat": np.concatenate([np.asarray(it["step_t"], dtype=np.int32) for it in targets], axis=0),
+        "pred_vecs_cat": np.concatenate([np.asarray(it["pred_vecs"], dtype=np.float16) for it in targets], axis=0),
+    }
+    if "teacher_logits" in targets[0]:
+        payload["logits_cat"] = np.concatenate(
+            [np.asarray(it["teacher_logits"], dtype=np.float16) for it in targets], axis=0
+        )
+    else:
+        payload["tok_topk_idx_cat"] = np.concatenate(
+            [np.asarray(it["tok_topk_idx"], dtype=np.uint16) for it in targets], axis=0
+        )
+        payload["tok_topk_logits_cat"] = np.concatenate(
+            [np.asarray(it["tok_topk_logits"], dtype=np.float16) for it in targets], axis=0
+        )
+        payload["dur_logits_cat"] = np.concatenate(
+            [np.asarray(it["dur_logits"], dtype=np.float16) for it in targets], axis=0
+        )
+    tmp_path = cache_path.with_name(f".{cache_path.name}.tmp.npz")
+    np.savez(str(tmp_path), **payload)
+    tmp_path.replace(cache_path)
+
+
+def load_teacher_targets_cache(
+    cache_path: Path,
+    *,
+    expected_meta: dict[str, Any] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Loads packed compact FP16 teacher targets from disk if present and matching `expected_meta`."""
+    if not cache_path.is_file():
+        return None
+    with np.load(str(cache_path), allow_pickle=False) as z:
+        stored_meta = json.loads(str(z["meta_json"].item()))
+        if expected_meta is not None:
+            for k, v in expected_meta.items():
+                if stored_meta.get(k) != v:
+                    return None
+        t_lens = z["t_lens"]
+        s_lens = z["s_lens"]
+        sub_cat = z["sub_feat_cat"]
+        h23_cat = z["h23_cat"]
+        step_t_cat = z["step_t_cat"]
+        pred_cat = z["pred_vecs_cat"]
+        has_full = "logits_cat" in z
+        logits_cat = z["logits_cat"] if has_full else None
+        idx_cat = z["tok_topk_idx_cat"] if not has_full else None
+        val_cat = z["tok_topk_logits_cat"] if not has_full else None
+        dur_cat = z["dur_logits_cat"] if not has_full else None
+
+    items: list[dict[str, Any]] = []
+    t_off = 0
+    s_off = 0
+    for t_len_np, s_len_np in zip(t_lens, s_lens, strict=True):
+        t_l = int(t_len_np)
+        s_l = int(s_len_np)
+        rec: dict[str, Any] = {
+            "sub_feat": np.ascontiguousarray(sub_cat[t_off : t_off + t_l], dtype=np.float16),
+            "t_len": t_l,
+            "teacher_h23": np.ascontiguousarray(h23_cat[t_off : t_off + t_l], dtype=np.float16),
+            "step_t": np.ascontiguousarray(step_t_cat[s_off : s_off + s_l], dtype=np.int32),
+            "pred_vecs": np.ascontiguousarray(pred_cat[s_off : s_off + s_l], dtype=np.float16),
+        }
+        if has_full:
+            assert logits_cat is not None
+            rec["teacher_logits"] = np.ascontiguousarray(logits_cat[s_off : s_off + s_l], dtype=np.float16)
+        else:
+            assert idx_cat is not None and val_cat is not None and dur_cat is not None
+            rec["tok_topk_idx"] = np.ascontiguousarray(idx_cat[s_off : s_off + s_l], dtype=np.uint16)
+            rec["tok_topk_logits"] = np.ascontiguousarray(val_cat[s_off : s_off + s_l], dtype=np.float16)
+            rec["dur_logits"] = np.ascontiguousarray(dur_cat[s_off : s_off + s_l], dtype=np.float16)
+        items.append(rec)
+        t_off += t_l
+        s_off += s_l
+    return items
+
+
+def extract_teacher_targets(
+    teacher: ParakeetMLX,
+    student_ref: ParakeetMLX,
+    clips: Sequence[np.ndarray],
+    *,
+    top_k: int | None = None,
+    compact_fp16: bool = True,
+    cache_path: Path | None = None,
+    cache_meta: dict[str, Any] | None = None,
+    progress: bool = False,
+) -> list[dict[str, Any]]:
+    """Precomputes compact teacher h_23, TDT logits/top-k, and gauge-aligned student_ref pred_vecs."""
+    if cache_path is not None:
+        cached = load_teacher_targets_cache(cache_path, expected_meta=cache_meta)
+        if cached is not None:
+            return cached
+
+    embed_np = np.array(teacher.embed_w, dtype=np.float32)
+    out_w = np.array(teacher.joint_out_w, dtype=np.float32)
+    out_b = np.array(teacher.joint_out_b, dtype=np.float32)
+    wx_list = [np.array(m, dtype=np.float32) for m in teacher.lstm_wx]
+    wh_list = [np.array(m, dtype=np.float32) for m in teacher.lstm_wh]
+    b_list = [np.array(m, dtype=np.float32) for m in teacher.lstm_b]
+    pred_w = np.array(teacher.joint_pred_w, dtype=np.float32)
+    pred_b = np.array(teacher.joint_pred_b, dtype=np.float32)
+
+    s_wx_list = [np.array(m, dtype=np.float32) for m in student_ref.lstm_wx]
+    s_wh_list = [np.array(m, dtype=np.float32) for m in student_ref.lstm_wh]
+    s_b_list = [np.array(m, dtype=np.float32) for m in student_ref.lstm_b]
+    s_pred_w = np.array(student_ref.joint_pred_w, dtype=np.float32)
+    s_pred_b = np.array(student_ref.joint_pred_b, dtype=np.float32)
+
+    target_dtype = np.float16 if compact_fp16 else np.float32
+    items: list[dict[str, Any]] = []
+    for c_idx, clip in enumerate(clips):
+        mel_np, _ = compute_mel(clip, mag_mode=MagMode.L2)
+        mel_mx = mx.array(mel_np, dtype=mx.float32)
+        sub_feat = _compute_subsampling_feat(teacher, mel_mx)
+        enc_proj, t_states = teacher.encode_all(mel_mx, return_hidden=True)
+        assert t_states is not None
+        t_h23 = t_states[-1][0]
+        mx.eval(sub_feat, enc_proj, t_h23)
+
+        t_len = int(sub_feat.shape[1])
+        enc_np = np.array(enc_proj[0], dtype=np.float32)
+        h_s = np.zeros((2, PRED_DIM), dtype=np.float32)
+        c_s = np.zeros((2, PRED_DIM), dtype=np.float32)
+        sh_s = np.zeros((2, PRED_DIM), dtype=np.float32)
+        sc_s = np.zeros((2, PRED_DIM), dtype=np.float32)
+        embed_row = np.zeros(PRED_DIM, dtype=np.float32)
+        pred_vec, h_s, c_s = _lstm_pred_step(embed_row, h_s, c_s, wx_list, wh_list, b_list, pred_w, pred_b)
+        s_pred_vec, sh_s, sc_s = _lstm_pred_step(
+            embed_row, sh_s, sc_s, s_wx_list, s_wh_list, s_b_list, s_pred_w, s_pred_b
+        )
+        stale = False
+
+        t_steps: list[int] = []
+        pred_vecs: list[np.ndarray] = []
+        t_logits: list[np.ndarray] = []
+        step = 0
+        symbols = 0
+        while step < t_len:
+            if stale:
+                pred_vec, h_s, c_s = _lstm_pred_step(embed_row, h_s, c_s, wx_list, wh_list, b_list, pred_w, pred_b)
+                s_pred_vec, sh_s, sc_s = _lstm_pred_step(
+                    embed_row, sh_s, sc_s, s_wx_list, s_wh_list, s_b_list, s_pred_w, s_pred_b
+                )
+                stale = False
+            hidden = np.maximum(enc_np[step] + pred_vec, 0.0)
+            logits = out_w @ hidden + out_b
+            t_steps.append(step)
+            pred_vecs.append(s_pred_vec.copy())
+            t_logits.append(logits.astype(np.float32))
+            tok_id = int(np.argmax(logits[: VOCAB + 1]))
+            dur_idx = int(np.argmax(logits[VOCAB + 1 :]))
+            skip = DURATIONS[dur_idx]
+            if tok_id != BLANK_ID:
+                embed_row = embed_np[tok_id]
+                stale = True
+            advance = 1 if (tok_id == BLANK_ID and skip == 0) else skip
+            step += advance
+            if advance != 0:
+                symbols = 0
+            else:
+                symbols += 1
+                if symbols >= MAX_SYMBOLS:
+                    step += 1
+                    symbols = 0
+
+        sub_np = np.array(sub_feat[0], dtype=np.float32)
+        h23_np = np.array(t_h23, dtype=np.float32)
+        pv_np = np.stack(pred_vecs).astype(np.float32)
+        lg_np = np.stack(t_logits).astype(np.float32)
+        if compact_fp16:
+            sub_np = np.clip(sub_np, -FP16_MAX, FP16_MAX).astype(target_dtype)
+            h23_np = np.clip(h23_np, -FP16_MAX, FP16_MAX).astype(target_dtype)
+            pv_np = np.clip(pv_np, -FP16_MAX, FP16_MAX).astype(target_dtype)
+
+        rec: dict[str, Any] = {
+            "sub_feat": np.ascontiguousarray(sub_np),
+            "t_len": t_len,
+            "teacher_h23": np.ascontiguousarray(h23_np),
+            "step_t": np.asarray(t_steps, dtype=np.int32),
+            "pred_vecs": np.ascontiguousarray(pv_np),
+        }
+        if top_k is not None:
+            tok_idx, tok_vals, dur_vals = _pack_topk_teacher_logits(lg_np, top_k)
+            rec["tok_topk_idx"] = tok_idx
+            rec["tok_topk_logits"] = tok_vals
+            rec["dur_logits"] = dur_vals
+        else:
+            if compact_fp16:
+                lg_np = np.clip(lg_np, -FP16_MAX, FP16_MAX).astype(np.float16)
+            rec["teacher_logits"] = np.ascontiguousarray(lg_np)
+        items.append(rec)
+
+        if progress and (c_idx + 1) % 64 == 0:
+            print(f"  [teacher] cached {c_idx + 1}/{len(clips)} clips ...", flush=True)
+
+    if cache_path is not None:
+        save_teacher_targets_cache(cache_path, items, meta=cache_meta or {"num_clips": len(items)})
+    return items
+
+
+def _build_student_params(weights: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Packs trainable encoder + joint.enc parameters into an MLX pytree."""
+    layers_p: list[dict[str, mx.array]] = []
+    macaron = np.float32(LINEAR2_PRE_SCALE)
+    for i in range(LAYERS):
+        p = encoder_layer_prefix(i)
+        dw_w, dw_b = fold_conformer_bn(
+            weights[p + "conv.batch_norm.weight"],
+            weights[p + "conv.batch_norm.bias"],
+            weights[p + "conv.batch_norm.running_mean"],
+            weights[p + "conv.batch_norm.running_var"],
+            weights[p + "conv.depthwise_conv.weight"],
+        )
+        qkv_w = np.concatenate(
+            [
+                weights[p + "self_attn.linear_q.weight"],
+                weights[p + "self_attn.linear_k.weight"],
+                weights[p + "self_attn.linear_v.weight"],
+            ],
+            axis=0,
+        ).astype(np.float32)
+        layers_p.append(
+            {
+                "ff1_nw": mx.array(weights[p + "norm_feed_forward1.weight"].astype(np.float32)),
+                "ff1_nb": mx.array(weights[p + "norm_feed_forward1.bias"].astype(np.float32)),
+                "ff1_w1": mx.array(weights[p + "feed_forward1.linear1.weight"].astype(np.float32)),
+                "ff1_w2": mx.array(weights[p + "feed_forward1.linear2.weight"].astype(np.float32) * macaron),
+                "att_nw": mx.array(weights[p + "norm_self_att.weight"].astype(np.float32)),
+                "att_nb": mx.array(weights[p + "norm_self_att.bias"].astype(np.float32)),
+                "qkv_w": mx.array(qkv_w),
+                "att_out_w": mx.array(weights[p + "self_attn.linear_out.weight"].astype(np.float32)),
+                "pos_w": mx.array(weights[p + "self_attn.linear_pos.weight"].astype(np.float32)),
+                "pos_u": mx.array(weights[p + "self_attn.pos_bias_u"].astype(np.float32)),
+                "pos_v": mx.array(weights[p + "self_attn.pos_bias_v"].astype(np.float32)),
+                "conv_nw": mx.array(weights[p + "norm_conv.weight"].astype(np.float32)),
+                "conv_nb": mx.array(weights[p + "norm_conv.bias"].astype(np.float32)),
+                "pw1_w": mx.array(
+                    weights[p + "conv.pointwise_conv1.weight"].astype(np.float32).reshape(2 * D_MODEL, D_MODEL)
+                ),
+                "dw_w": mx.array(dw_w),
+                "dw_b": mx.array(dw_b),
+                "pw2_w": mx.array(
+                    weights[p + "conv.pointwise_conv2.weight"].astype(np.float32).reshape(D_MODEL, D_MODEL)
+                ),
+                "ff2_nw": mx.array(weights[p + "norm_feed_forward2.weight"].astype(np.float32)),
+                "ff2_nb": mx.array(weights[p + "norm_feed_forward2.bias"].astype(np.float32)),
+                "ff2_w1": mx.array(weights[p + "feed_forward2.linear1.weight"].astype(np.float32)),
+                "ff2_w2": mx.array(weights[p + "feed_forward2.linear2.weight"].astype(np.float32) * macaron),
+                "out_nw": mx.array(weights[p + "norm_out.weight"].astype(np.float32)),
+                "out_nb": mx.array(weights[p + "norm_out.bias"].astype(np.float32)),
+            }
+        )
+    return {
+        "sub_out_w": mx.array(weights["encoder.pre_encode.out.weight"].astype(np.float32)),
+        "sub_out_b": mx.array(weights["encoder.pre_encode.out.bias"].astype(np.float32)),
+        "layers": layers_p,
+        "joint_enc_w": mx.array(weights["joint.enc.weight"].astype(np.float32)),
+        "joint_enc_b": mx.array(weights["joint.enc.bias"].astype(np.float32)),
+    }
+
+
+def _export_student_params(base_weights: dict[str, np.ndarray], params: dict[str, Any]) -> dict[str, np.ndarray]:
+    """Writes trained MLX parameters back into a Parakeet safetensors-compatible dict."""
+    out = {k: np.array(v, copy=True) for k, v in base_weights.items()}
+    out["encoder.pre_encode.out.weight"] = np.array(params["sub_out_w"], dtype=np.float32)
+    out["encoder.pre_encode.out.bias"] = np.array(params["sub_out_b"], dtype=np.float32)
+    out["joint.enc.weight"] = np.array(params["joint_enc_w"], dtype=np.float32)
+    out["joint.enc.bias"] = np.array(params["joint_enc_b"], dtype=np.float32)
+
+    unfold_macaron = np.float32(1.0 / LINEAR2_PRE_SCALE)
+    for i in range(LAYERS):
+        p = encoder_layer_prefix(i)
+        lp = params["layers"][i]
+        out[p + "norm_feed_forward1.weight"] = np.array(lp["ff1_nw"], dtype=np.float32)
+        out[p + "norm_feed_forward1.bias"] = np.array(lp["ff1_nb"], dtype=np.float32)
+        out[p + "feed_forward1.linear1.weight"] = np.array(lp["ff1_w1"], dtype=np.float32)
+        out[p + "feed_forward1.linear2.weight"] = np.array(lp["ff1_w2"], dtype=np.float32) * unfold_macaron
+        out[p + "norm_self_att.weight"] = np.array(lp["att_nw"], dtype=np.float32)
+        out[p + "norm_self_att.bias"] = np.array(lp["att_nb"], dtype=np.float32)
+        qkv = np.array(lp["qkv_w"], dtype=np.float32)
+        out[p + "self_attn.linear_q.weight"] = qkv[0:D_MODEL]
+        out[p + "self_attn.linear_k.weight"] = qkv[D_MODEL : 2 * D_MODEL]
+        out[p + "self_attn.linear_v.weight"] = qkv[2 * D_MODEL : 3 * D_MODEL]
+        out[p + "self_attn.linear_out.weight"] = np.array(lp["att_out_w"], dtype=np.float32)
+        out[p + "self_attn.linear_pos.weight"] = np.array(lp["pos_w"], dtype=np.float32)
+        out[p + "self_attn.pos_bias_u"] = np.array(lp["pos_u"], dtype=np.float32)
+        out[p + "self_attn.pos_bias_v"] = np.array(lp["pos_v"], dtype=np.float32)
+        out[p + "norm_conv.weight"] = np.array(lp["conv_nw"], dtype=np.float32)
+        out[p + "norm_conv.bias"] = np.array(lp["conv_nb"], dtype=np.float32)
+        pw1_key = p + "conv.pointwise_conv1.weight"
+        pw2_key = p + "conv.pointwise_conv2.weight"
+        pw1_shape = out[pw1_key].shape if pw1_key in out else (2 * D_MODEL, 1, D_MODEL)
+        pw2_shape = out[pw2_key].shape if pw2_key in out else (D_MODEL, 1, D_MODEL)
+        out[pw1_key] = np.array(lp["pw1_w"], dtype=np.float32).reshape(pw1_shape)
+        out[pw2_key] = np.array(lp["pw2_w"], dtype=np.float32).reshape(pw2_shape)
+        mean = out[p + "conv.batch_norm.running_mean"].astype(np.float32)
+        sc = conformer_bn_scale(out[p + "conv.batch_norm.weight"], out[p + "conv.batch_norm.running_var"])
+        dw_w_folded = np.array(lp["dw_w"], dtype=np.float32)
+        dw_b_folded = np.array(lp["dw_b"], dtype=np.float32)
+        out[p + "conv.depthwise_conv.weight"] = dw_w_folded / np.where(np.abs(sc) > 1e-12, sc, 1.0)[:, None, None]
+        out[p + "conv.batch_norm.bias"] = dw_b_folded + mean * sc
+        out[p + "norm_feed_forward2.weight"] = np.array(lp["ff2_nw"], dtype=np.float32)
+        out[p + "norm_feed_forward2.bias"] = np.array(lp["ff2_nb"], dtype=np.float32)
+        out[p + "feed_forward2.linear1.weight"] = np.array(lp["ff2_w1"], dtype=np.float32)
+        out[p + "feed_forward2.linear2.weight"] = np.array(lp["ff2_w2"], dtype=np.float32) * unfold_macaron
+        out[p + "norm_out.weight"] = np.array(lp["out_nw"], dtype=np.float32)
+        out[p + "norm_out.bias"] = np.array(lp["out_nb"], dtype=np.float32)
+    return out
+
+
+def _kl_div_logits(
+    teacher_logits: mx.array,
+    student_logits: mx.array,
+    temp: float = 1.0,
+    mask: mx.array | None = None,
+) -> mx.array:
+    """KL(P_teacher || P_student) over last axis using log_softmax for numerical stability."""
+    t_scaled = teacher_logits.astype(mx.float32) / temp
+    s_scaled = student_logits.astype(mx.float32) / temp
+    t_logp = t_scaled - mx.logsumexp(t_scaled, axis=-1, keepdims=True)
+    s_logp = s_scaled - mx.logsumexp(s_scaled, axis=-1, keepdims=True)
+    t_p = mx.exp(t_logp)
+    kl_elem = mx.sum(t_p * (t_logp - s_logp), axis=-1) * (temp * temp)
+    if mask is not None:
+        m = mask.astype(mx.float32)
+        return mx.sum(kl_elem * m) / mx.maximum(mx.sum(m), 1.0)
+    return mx.mean(kl_elem)
+
+
+def _kl_div_topk_logits(
+    tok_topk_idx: mx.array,
+    tok_topk_logits: mx.array,
+    student_tok_logits: mx.array,
+    temp: float = 1.0,
+    mask: mx.array | None = None,
+) -> mx.array:
+    """KL(P_teacher_topk || P_student_full) using exact full-vocab student log_softmax partition."""
+    t_scaled = tok_topk_logits.astype(mx.float32) / temp
+    t_logp = t_scaled - mx.logsumexp(t_scaled, axis=-1, keepdims=True)
+    t_p = mx.exp(t_logp)
+    s_scaled = student_tok_logits.astype(mx.float32) / temp
+    s_lse = mx.logsumexp(s_scaled, axis=-1, keepdims=True)
+    s_gathered = mx.take_along_axis(s_scaled, tok_topk_idx.astype(mx.int32), axis=-1) - s_lse
+    kl_elem = mx.sum(t_p * (t_logp - s_gathered), axis=-1) * (temp * temp)
+    if mask is not None:
+        m = mask.astype(mx.float32)
+        return mx.sum(kl_elem * m) / mx.maximum(mx.sum(m), 1.0)
+    return mx.mean(kl_elem)
+
+
+def build_warmup_cosine_schedule(
+    lr: float,
+    total_steps: int,
+    *,
+    warmup_steps: int | None = None,
+    warmup_frac: float = 0.08,
+    min_lr_ratio: float = 0.1,
+) -> Callable[[mx.array], mx.array]:
+    """Builds a linear-warmup + cosine-decay LR schedule with explicit step bounds."""
+    n_steps = max(int(total_steps), 1)
+    if warmup_steps is None:
+        w_steps = max(1, min(int(round(n_steps * warmup_frac)), n_steps - 1)) if n_steps > 1 else 0
+    else:
+        w_steps = max(0, min(int(warmup_steps), max(n_steps - 1, 0)))
+    if w_steps <= 0 or n_steps <= 1:
+        return optim.cosine_decay(lr, n_steps, end=lr * min_lr_ratio)
+    warmup = optim.linear_schedule(lr * 0.05, lr, w_steps)
+    cosine = optim.cosine_decay(lr, n_steps - w_steps, end=lr * min_lr_ratio)
+    return optim.join_schedules([warmup, cosine], [w_steps])
+
+
+def residual_ln_cliff_penalty(
+    z_in: mx.array,
+    *,
+    ln_barrier_limit: float = 10000.0,
+    headroom_abs_limit: float = 64.0,
+    valid_mask: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Computes residual LayerNorm sum(x^2) cliff barrier, abs headroom penalty, peak sum(x^2), and peak |x|."""
+    sx2 = mx.sum(z_in * z_in, axis=-1)
+    abs_frame = mx.max(mx.abs(z_in), axis=-1)
+    if valid_mask is not None:
+        vm = valid_mask.astype(mx.float32)
+        sx2 = sx2 * vm
+        abs_frame = abs_frame * vm
+    mx_sx2 = mx.max(sx2)
+    mx_abs = mx.max(abs_frame)
+    ln_pen = mx.sum(mx.maximum(sx2 - ln_barrier_limit, 0.0) ** 2)
+    abs_excess = mx.maximum(mx.abs(z_in) - headroom_abs_limit, 0.0) ** 2
+    if valid_mask is not None:
+        abs_excess = abs_excess * valid_mask.astype(mx.float32)[..., None]
+    hr_pen = mx.sum(abs_excess)
+    return ln_pen, hr_pen, mx_sx2, mx_abs
+
+
+def _quant_ste_op(
+    op_name: str,
+    w: mx.array,
+    snaps: dict[str, mx.array],
+    q8_set: set[str],
+    q4_set: set[str],
+) -> mx.array:
+    if op_name in q8_set:
+        return w
+    if op_name in q4_set:
+        return ste_q8_per_row(w)
+    if op_name in snaps:
+        return snaps[op_name] + (w - mx.stop_gradient(w))
+    return ste_q4_group32(w, group_size=32)
+
+
+def ane_student_forward(
+    p_tree: dict[str, Any],
+    sub_feat: mx.array,
+    pos: mx.array,
+    snaps: dict[str, mx.array],
+    *,
+    sig_lut_mx: mx.array,
+    silu_lut_mx: mx.array,
+    alpha_mx: Sequence[mx.array],
+    q8_set: set[str],
+    q4_set: set[str],
+    valid_mask: mx.array | None = None,
+    attn_mask: mx.array | None = None,
+    ln_barrier_limit: float = 10000.0,
+    headroom_abs_limit: float = 64.0,
+    ln_guard: LnGuard = LnGuard.NONE,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Differentiable batched ANE-STE student encoder forward pass across residual blocks and LUTs.
+
+    Layers that keep the peak guard under `ln_guard` normalize x / max(0.25 * peak, 1) like the exported
+    graph and are exempt from the sum(x^2) barrier and headroom penalties, which exist for unguarded LayerNorms.
+    """
+    x = (mx.matmul(sub_feat.astype(mx.float32), p_tree["sub_out_w"].T) + p_tree["sub_out_b"]) * alpha_mx[0]
+    ln_pen = mx.array(0.0, dtype=mx.float32)
+    headroom_pen = mx.array(0.0, dtype=mx.float32)
+    max_sx2_obs = mx.array(0.0, dtype=mx.float32)
+    max_abs_obs = mx.array(0.0, dtype=mx.float32)
+    n_layers = len(p_tree["layers"])
+    vm3 = valid_mask.astype(mx.float32)[..., None] if valid_mask is not None else None
+    # ANE/CoreML LayerNorm adds LN_EPS_FP16 (1e-5 is FP16-subnormal); after the residual gauge shrinks the
+    # stream, that epsilon is no longer negligible against per-frame variance, so the student must train on it.
+    guarded = False
+
+    def layer_norm(z_in: mx.array, weight: mx.array, bias: mx.array) -> mx.array:
+        return (_guarded_layer_norm if guarded else _layer_norm)(z_in, weight, bias, LN_EPS_FP16)
+
+    def record_ln_input(z_in: mx.array) -> None:
+        nonlocal ln_pen, headroom_pen, max_sx2_obs, max_abs_obs
+        if guarded:
+            return
+        lp_i, hp_i, sx2_i, abs_i = residual_ln_cliff_penalty(
+            z_in,
+            ln_barrier_limit=ln_barrier_limit,
+            headroom_abs_limit=headroom_abs_limit,
+            valid_mask=valid_mask,
+        )
+        ln_pen = ln_pen + lp_i
+        headroom_pen = headroom_pen + hp_i
+        max_sx2_obs = mx.maximum(max_sx2_obs, sx2_i)
+        max_abs_obs = mx.maximum(max_abs_obs, abs_i)
+
+    for i in range(n_layers):
+        lp = p_tree["layers"][i]
+        a_i = alpha_mx[i]
+        a_next = alpha_mx[i + 1] if i + 1 < n_layers else mx.array(1.0, dtype=mx.float32)
+        guarded = ln_is_guarded(ln_guard, i)
+        b_sz, t_len, _ = x.shape
+
+        # 1. FF1
+        record_ln_input(x)
+        h1 = layer_norm(x, lp["ff1_nw"], lp["ff1_nb"])
+        ff1_up = mx.matmul(h1, _quant_ste_op(f"l{i}_ff1_up", lp["ff1_w1"], snaps, q8_set, q4_set).T)
+        ff1_act = ane_lut_ste(ff1_up, silu_lut_mx, _silu)
+        x1 = x + mx.matmul(ff1_act, _quant_ste_op(f"l{i}_ff1_down", lp["ff1_w2"] * a_i, snaps, q8_set, q4_set).T)
+
+        # 2. RelPos MHA
+        record_ln_input(x1)
+        ha = layer_norm(x1, lp["att_nw"], lp["att_nb"])
+        qkv = mx.matmul(ha, _quant_ste_op(f"l{i}_qkv", lp["qkv_w"], snaps, q8_set, q4_set).T)
+        q_r, k_r, v_r = mx.split(qkv, 3, axis=-1)
+        q_r = q_r.reshape(b_sz, t_len, HEADS, HEAD_DIM)
+        k = k_r.reshape(b_sz, t_len, HEADS, HEAD_DIM).transpose(0, 2, 1, 3)
+        v = v_r.reshape(b_sz, t_len, HEADS, HEAD_DIM).transpose(0, 2, 1, 3)
+        p_proj = mx.matmul(pos, lp["pos_w"].T).reshape(1, 2 * t_len - 1, HEADS, HEAD_DIM).transpose(0, 2, 1, 3)
+        ac = mx.matmul((q_r + lp["pos_u"]).transpose(0, 2, 1, 3), k.swapaxes(-2, -1)) * (1.0 / math.sqrt(HEAD_DIM))
+        bd = _rel_shift(mx.matmul((q_r + lp["pos_v"]).transpose(0, 2, 1, 3), p_proj.swapaxes(-2, -1)), t_len)
+        scores = ac + bd if attn_mask is None else (ac + bd + attn_mask)
+        o = mx.matmul(mx.softmax(scores, axis=-1), v).transpose(0, 2, 1, 3).reshape(b_sz, t_len, D_MODEL)
+        x2 = x1 + mx.matmul(o, _quant_ste_op(f"l{i}_att_out", lp["att_out_w"] * a_i, snaps, q8_set, q4_set).T)
+
+        # 3. Conv module (mask padding before depthwise conv so padded frames cannot leak across kernel=9)
+        record_ln_input(x2)
+        hc = layer_norm(x2, lp["conv_nw"], lp["conv_nb"])
+        pa, pb = mx.split(mx.matmul(hc, _quant_ste_op(f"l{i}_pw1", lp["pw1_w"], snaps, q8_set, q4_set).T), 2, axis=-1)
+        g = pa * ane_lut_ste(pb, sig_lut_mx, mx.sigmoid)
+        if vm3 is not None:
+            g = g * vm3
+        z = _dw_conv1d(g, lp["dw_w"], lp["dw_b"])
+        z_act = ane_lut_ste(z, silu_lut_mx, _silu)
+        x3 = x2 + mx.matmul(z_act, _quant_ste_op(f"l{i}_pw2", lp["pw2_w"] * a_i, snaps, q8_set, q4_set).T)
+
+        # 4. FF2
+        record_ln_input(x3)
+        h2 = layer_norm(x3, lp["ff2_nw"], lp["ff2_nb"])
+        ff2_up = mx.matmul(h2, _quant_ste_op(f"l{i}_ff2_up", lp["ff2_w1"], snaps, q8_set, q4_set).T)
+        ff2_act = ane_lut_ste(ff2_up, silu_lut_mx, _silu)
+        x4 = x3 + mx.matmul(ff2_act, _quant_ste_op(f"l{i}_ff2_down", lp["ff2_w2"] * a_i, snaps, q8_set, q4_set).T)
+
+        # 5. Out norm (scaled by alpha_{i+1} for layer i+1, or unscaled at final layer)
+        record_ln_input(x4)
+        x = layer_norm(x4, lp["out_nw"] * a_next, lp["out_nb"] * a_next)
+
+    enc = mx.matmul(x, _quant_ste_op("enc", p_tree["joint_enc_w"], snaps, q8_set, q4_set).T) + p_tree["joint_enc_b"]
+    return enc, x, ln_pen, headroom_pen, max_sx2_obs, max_abs_obs
+
+
+def _bucket_size(n: int, step: int = 16) -> int:
+    return max(step, ((n + step - 1) // step) * step)
+
+
+def _collate_target_batch(
+    items: Sequence[dict[str, Any]],
+    *,
+    bucket_step: int = 16,
+) -> dict[str, Any]:
+    """Pads a mini-batch of compact teacher targets to discrete (T_bucket, S_bucket) shapes."""
+    b_sz = len(items)
+    max_t = max(int(it["t_len"]) for it in items)
+    max_s = max(int(it["step_t"].shape[0]) for it in items)
+    t_b = _bucket_size(max_t, bucket_step)
+    s_b = _bucket_size(max_s, bucket_step)
+
+    sub_dim = int(items[0]["sub_feat"].shape[-1])
+    h_dim = int(items[0]["teacher_h23"].shape[-1])
+    p_dim = int(items[0]["pred_vecs"].shape[-1])
+
+    sub_pad = np.zeros((b_sz, t_b, sub_dim), dtype=np.float16)
+    h23_pad = np.zeros((b_sz, t_b, h_dim), dtype=np.float16)
+    valid_mask = np.zeros((b_sz, t_b), dtype=np.float32)
+    attn_mask = np.full((b_sz, 1, 1, t_b), -1e4, dtype=np.float32)
+    step_t_pad = np.zeros((b_sz, s_b), dtype=np.int32)
+    step_mask = np.zeros((b_sz, s_b), dtype=np.float32)
+    pred_pad = np.zeros((b_sz, s_b, p_dim), dtype=np.float16)
+
+    has_full = "teacher_logits" in items[0]
+    if has_full:
+        out_dim = int(items[0]["teacher_logits"].shape[-1])
+        logits_pad = np.zeros((b_sz, s_b, out_dim), dtype=np.float16)
+    else:
+        k_dim = int(items[0]["tok_topk_idx"].shape[-1])
+        topk_idx_pad = np.zeros((b_sz, s_b, k_dim), dtype=np.uint16)
+        topk_val_pad = np.zeros((b_sz, s_b, k_dim), dtype=np.float16)
+        dur_pad = np.zeros((b_sz, s_b, len(DURATIONS)), dtype=np.float16)
+
+    for b, it in enumerate(items):
+        tl = int(it["t_len"])
+        sl = int(it["step_t"].shape[0])
+        sub_arr = np.asarray(it["sub_feat"], dtype=np.float16)
+        if sub_arr.ndim == 3:
+            sub_arr = sub_arr[0]
+        sub_pad[b, :tl] = sub_arr
+        h23_pad[b, :tl] = np.asarray(it["teacher_h23"], dtype=np.float16)
+        valid_mask[b, :tl] = 1.0
+        attn_mask[b, 0, 0, :tl] = 0.0
+        step_t_pad[b, :sl] = np.asarray(it["step_t"], dtype=np.int32)
+        step_mask[b, :sl] = 1.0
+        pred_pad[b, :sl] = np.asarray(it["pred_vecs"], dtype=np.float16)
+        if has_full:
+            logits_pad[b, :sl] = np.asarray(it["teacher_logits"], dtype=np.float16)
+        else:
+            topk_idx_pad[b, :sl] = np.asarray(it["tok_topk_idx"], dtype=np.uint16)
+            topk_val_pad[b, :sl] = np.asarray(it["tok_topk_logits"], dtype=np.float16)
+            dur_pad[b, :sl] = np.asarray(it["dur_logits"], dtype=np.float16)
+
+    batch: dict[str, Any] = {
+        "t_bucket": t_b,
+        "s_bucket": s_b,
+        "sub_feat": mx.array(sub_pad),
+        "pos": relative_positions_mlx(t_b, mx.float32),
+        "valid_mask": mx.array(valid_mask),
+        "attn_mask": mx.array(attn_mask),
+        "teacher_h23": mx.array(h23_pad),
+        "step_t": mx.array(step_t_pad),
+        "step_mask": mx.array(step_mask),
+        "pred_vecs": mx.array(pred_pad),
+        "has_full": has_full,
+    }
+    if has_full:
+        batch["teacher_logits"] = mx.array(logits_pad)
+    else:
+        batch["tok_topk_idx"] = mx.array(topk_idx_pad)
+        batch["tok_topk_logits"] = mx.array(topk_val_pad)
+        batch["dur_logits"] = mx.array(dur_pad)
+    return batch
+
+
+def _make_epoch_batches(
+    targets: Sequence[dict[str, Any]],
+    batch_size: int,
+    rng: np.random.Generator,
+    *,
+    bucket_step: int = 16,
+) -> list[dict[str, Any]]:
+    """Groups clips by similar length (with mild jitter) into padded mini-batches and shuffles batch order."""
+    n = len(targets)
+    if batch_size <= 1:
+        order = rng.permutation(n)
+        return [_collate_target_batch([targets[int(i)]], bucket_step=1) for i in order]
+    lengths = np.array([int(it["t_len"]) for it in targets], dtype=np.float64)
+    jitter = rng.uniform(-4.0, 4.0, size=n)
+    sorted_idx = np.argsort(lengths + jitter)
+    chunks = [sorted_idx[k : k + batch_size] for k in range(0, n, batch_size)]
+    batch_perm = rng.permutation(len(chunks))
+    return [
+        _collate_target_batch([targets[int(i)] for i in chunks[int(b)]], bucket_step=bucket_step)
+        for b in batch_perm
+    ]
+
+
+def distill_loss_from_targets(
+    p_tree: dict[str, Any],
+    batch: dict[str, Any],
+    snaps: dict[str, mx.array],
+    *,
+    joint_out_w: mx.array,
+    joint_out_b: mx.array,
+    sig_lut_mx: mx.array,
+    silu_lut_mx: mx.array,
+    alpha_mx: Sequence[mx.array],
+    q8_set: set[str],
+    q4_set: set[str],
+    ln_barrier_limit: float = 10000.0,
+    ln_barrier_weight: float = 1e-4,
+    headroom_abs_limit: float = 64.0,
+    headroom_weight: float = 1e-3,
+    kl_temp: float = 1.5,
+    ln_guard: LnGuard = LnGuard.NONE,
+) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array]]:
+    """Computes masked multi-clip distillation loss + LayerNorm barrier + headroom telemetry."""
+    vm = batch["valid_mask"]
+    sm = batch["step_mask"]
+    enc_s, h23_s, ln_pen, hr_pen, max_sx2, max_abs = ane_student_forward(
+        p_tree,
+        batch["sub_feat"],
+        batch["pos"],
+        snaps,
+        sig_lut_mx=sig_lut_mx,
+        silu_lut_mx=silu_lut_mx,
+        alpha_mx=alpha_mx,
+        q8_set=q8_set,
+        q4_set=q4_set,
+        valid_mask=vm,
+        attn_mask=batch["attn_mask"],
+        ln_barrier_limit=ln_barrier_limit,
+        headroom_abs_limit=headroom_abs_limit,
+        ln_guard=ln_guard,
+    )
+    h23_t = batch["teacher_h23"].astype(mx.float32)
+    vm_sum = mx.maximum(mx.sum(vm), 1.0)
+    mse = mx.sum(mx.mean((h23_s - h23_t) ** 2, axis=-1) * vm) / vm_sum
+    dot = mx.sum(h23_s * h23_t, axis=-1)
+    nrm = mx.sqrt(mx.sum(h23_s * h23_s, axis=-1) * mx.sum(h23_t * h23_t, axis=-1) + 1e-12)
+    cos_loss = mx.sum((1.0 - dot / nrm) * vm) / vm_sum
+
+    s_frames = mx.take_along_axis(enc_s, batch["step_t"][..., None], axis=1)
+    j_hidden = mx.maximum(s_frames + batch["pred_vecs"].astype(mx.float32), 0.0)
+    s_logits = mx.matmul(j_hidden, joint_out_w.T) + joint_out_b
+
+    if batch["has_full"]:
+        t_logits = batch["teacher_logits"].astype(mx.float32)
+        tok_kl = _kl_div_logits(t_logits[..., : VOCAB + 1], s_logits[..., : VOCAB + 1], temp=kl_temp, mask=sm)
+        dur_kl = _kl_div_logits(t_logits[..., VOCAB + 1 :], s_logits[..., VOCAB + 1 :], temp=kl_temp, mask=sm)
+    else:
+        tok_kl = _kl_div_topk_logits(
+            batch["tok_topk_idx"],
+            batch["tok_topk_logits"],
+            s_logits[..., : VOCAB + 1],
+            temp=kl_temp,
+            mask=sm,
+        )
+        dur_kl = _kl_div_logits(batch["dur_logits"], s_logits[..., VOCAB + 1 :], temp=kl_temp, mask=sm)
+
+    b_scale = float(max(int(batch["sub_feat"].shape[0]), 1))
+    total = (
+        1.0 * tok_kl
+        + 0.5 * dur_kl
+        + 2.0 * mse
+        + 1.0 * cos_loss
+        + ln_barrier_weight * (ln_pen / b_scale)
+        + headroom_weight * (hr_pen / b_scale)
+    )
+    return total, (tok_kl, max_sx2, max_abs)
+
+
+def newton_schulz_orthogonalize(grad: mx.array, steps: int = 5) -> mx.array:
+    """Quintic Newton-Schulz orthogonalization of a 2D gradient (Jordan et al., Muon).
+
+    Returns approximately U @ V.T of grad's SVD in float32: with these coefficients the singular
+    values land in roughly [0.7, 1.2] after the default 5 steps rather than exactly at 1. A zero
+    gradient returns zeros.
+    """
+    a, b, c = 3.4445, -4.7750, 2.0315
+    rows, cols = grad.shape
+    transposed = rows > cols
+    x = grad.T if transposed else grad
+    x = x.astype(mx.float32)
+    norm = mx.sqrt(mx.sum(x * x)) + 1e-7
+    x = x / norm
+    for _ in range(steps):
+        gram = x @ x.T
+        poly = b * gram + c * (gram @ gram)
+        x = a * x + poly @ x
+    if transposed:
+        x = x.T
+    return x
+
+
+class MuonHybridOptimizer:
+    """Muon orthogonalized momentum for 2D weight matrices (>=16x16) paired with AdamW for 1D/small tensors.
+
+    Only exactly-2D leaves with both sides >= 16 take the Muon step (Nesterov momentum `beta`,
+    Newton-Schulz orthogonalization, step lr * 0.2 * sqrt(max(rows, cols)), decoupled weight decay);
+    every other leaf, including 3D pointwise-conv kernels, takes AdamW at the unscaled schedule.
+
+    Mirrors the two mlx.optimizers.Optimizer members the distillation loop uses: `state` (pass it to
+    mx.compile inputs/outputs) and `update(params, grads)`, which rewrites the `params` dict in
+    place. `params` must be a tree of dicts and lists with mx.array leaves.
+    """
+
+    def __init__(
+        self,
+        learning_rate: Callable[[mx.array], mx.array],
+        *,
+        weight_decay: float = 1e-5,
+        beta: float = 0.95,
+        ns_steps: int = 5,
+    ) -> None:
+        self._schedule = learning_rate
+        self._weight_decay = float(weight_decay)
+        self._beta = float(beta)
+        self._ns_steps = int(ns_steps)
+        self._adamw = optim.AdamW(learning_rate=learning_rate, weight_decay=weight_decay)
+        self.state: dict[str, Any] = {"step": mx.array(0), "adamw": self._adamw.state, "muon_m": {}}
+
+    @staticmethod
+    def _is_muon_matrix(arr: mx.array) -> bool:
+        return arr.ndim == 2 and min(arr.shape) >= 16
+
+    def init(self, params: dict[str, Any]) -> None:
+        adam_params = tree_map(lambda p: mx.zeros((1,), dtype=p.dtype) if self._is_muon_matrix(p) else p, params)
+        self._adamw.init(adam_params)
+        self.state["adamw"] = self._adamw.state
+        self.state["muon_m"] = tree_map(lambda p: mx.zeros_like(p) if self._is_muon_matrix(p) else None, params)
+        self.state["step"] = mx.array(0)
+
+    def update(self, params: dict[str, Any], grads: dict[str, Any]) -> None:
+        if not self.state["muon_m"]:
+            self.init(params)
+        step = self.state["step"]
+        lr_val = self._schedule(step)
+        self.state["step"] = step + 1
+
+        adam_p = tree_map(lambda p: mx.zeros((1,), dtype=p.dtype) if self._is_muon_matrix(p) else p, params)
+        adam_g = tree_map(lambda p, g: mx.zeros((1,), dtype=p.dtype) if self._is_muon_matrix(p) else g, params, grads)
+        self._adamw.state = self.state["adamw"]
+        self._adamw.update(adam_p, adam_g)
+        self.state["adamw"] = self._adamw.state
+
+        def _update_leaf(p: mx.array, g: mx.array, m_buf: mx.array | None, ap: mx.array) -> tuple[mx.array, Any]:
+            if not self._is_muon_matrix(p):
+                return ap, None
+            m_prev = m_buf if m_buf is not None else mx.zeros_like(p)
+            m_next = self._beta * m_prev + g
+            g_nesterov = g + self._beta * m_next
+            orth = newton_schulz_orthogonalize(g_nesterov, steps=self._ns_steps)
+            rows, cols = p.shape
+            rms_scale = 0.2 * math.sqrt(max(rows, cols))
+            step_lr = lr_val * rms_scale
+            p_next = p * (1.0 - step_lr * self._weight_decay) - step_lr * orth
+            return p_next, m_next
+
+        def _walk_update(p_node: Any, g_node: Any, m_node: Any, a_node: Any) -> tuple[Any, Any]:
+            if isinstance(p_node, dict):
+                pn_out, mn_out = {}, {}
+                for k in p_node:
+                    pn_out[k], mn_out[k] = _walk_update(p_node[k], g_node[k], m_node[k], a_node[k])
+                return pn_out, mn_out
+            if isinstance(p_node, list):
+                pairs = [
+                    _walk_update(p_i, g_i, m_i, a_i)
+                    for p_i, g_i, m_i, a_i in zip(p_node, g_node, m_node, a_node, strict=True)
+                ]
+                return [x for x, _ in pairs], [y for _, y in pairs]
+            return _update_leaf(p_node, g_node, m_node, a_node)
+
+        new_params, new_muon_m = _walk_update(params, grads, self.state["muon_m"], adam_p)
+        self.state["muon_m"] = new_muon_m
+        params.clear()
+        params.update(new_params)
+
+
+def distill_parakeet_ane_q4(
+    src_model_dir: Path,
+    out_model_dir: Path,
+    *,
+    corpus_dir: Path,
+    num_clips: int | None = None,
+    epochs: int = 4,
+    batch_size: int = 4,
+    lr: float = 2e-5,
+    warmup_frac: float = 0.08,
+    warmup_steps: int | None = None,
+    max_grad_norm: float = 1.0,
+    ln_barrier_limit: float = 10000.0,
+    ln_barrier_weight: float = 1e-4,
+    headroom_abs_limit: float = 64.0,
+    headroom_weight: float = 1e-3,
+    lut_dir: Path | None = None,
+    teacher_cache_dir: Path | None = None,
+    teacher_top_k: int | None = None,
+    q8_outliers: set[str] | None = None,
+    q4_outliers: set[str] | None = None,
+    seed: int = 20261205,
+    precision: str = "q4",
+    min_alpha_l0: float | None = None,
+    optimizer_name: str = "adamw",
+) -> dict[str, Any]:
+    """Runs end-to-end MLX ANE-STE self-distillation and saves the conditioned checkpoint.
+
+    `precision` selects the student's weight quantizer: "q4" (group-32 LUT, protected layers INT8) or "q8"
+    (per-row INT8 everywhere except the FP16-kept outliers). `min_alpha_l0` clamps the residual gauge of
+    layer 0 from below; layer 0 then trains and must be exported with its LayerNorm peak guard
+    (`export_coreml.py --guard-l0-only`), all other layers unguarded. None gauges all 24 layers for
+    `--unguarded-ln`. `optimizer_name` selects "adamw" (default) or "muon" (2D Newton-Schulz + 1D AdamW).
+    """
+    if precision not in ("q4", "q8"):
+        raise ValueError(f"precision must be 'q4' or 'q8', got {precision!r}")
+    if optimizer_name not in ("adamw", "muon"):
+        raise ValueError(f"optimizer_name must be 'adamw' or 'muon', got {optimizer_name!r}")
+    ln_guard = LnGuard.NONE if min_alpha_l0 is None else LnGuard.L0_ONLY
+    t0 = time.perf_counter()
+    src_path = Path(src_model_dir)
+    out_path = Path(out_model_dir)
+    if out_path.resolve() == src_path.resolve():
+        raise ValueError("Refusing to overwrite source model directory")
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    # 1. Start from canonicalized gauge checkpoint (zero-mean residual, balanced conv-BN & MHA, Q8-clipped)
+    canon_dir = out_path / "_canon_init"
+    if not (canon_dir / "model.safetensors").is_file():
+        apply_fix_pipeline(src_path, canon_dir, canonicalize_ane=True)
+
+    # 2. Load/generate unlabeled distillation corpus + multi-sentence pairs for T=32..112 coverage
+    clips = generate_distill_corpus(corpus_dir, num_clips=num_clips, seed=seed)
+    if not clips:
+        raise ValueError(f"No clips loaded or synthesized from {corpus_dir}")
+    train_clips = list(clips)
+    max_pair_samples = int(24.0 * RATE)
+    pair_limit = min(64 if len(clips) >= 200 else 32, len(clips) - 1)
+    for j in range(0, pair_limit, 2):
+        paired = np.concatenate([clips[j], clips[j + 1]])
+        if paired.size <= max_pair_samples:
+            train_clips.append(paired)
+
+    rng = np.random.default_rng(seed + 1)
+    stress_clip_a = np.clip(clips[0] / max(float(np.max(np.abs(clips[0]))), 1e-6), -1.0, 1.0).astype(np.float32)
+    stress_clip_b = np.zeros(int(2.0 * RATE), dtype=np.float32)
+    stress_clip_b[int(0.5 * RATE) : int(0.5 * RATE) + 32] = 1.0
+    stress_clip_b[int(1.2 * RATE) : int(1.2 * RATE) + 32] = -1.0
+    stress_clip_b += 0.01 * rng.standard_normal(len(stress_clip_b)).astype(np.float32)
+    stress_clip_b = np.clip(stress_clip_b, -1.0, 1.0).astype(np.float32)
+    norm_probe_clips = clips[:12] + [stress_clip_a, stress_clip_b]
+
+    # 3. Algebraic residual-stream scaling gauge so sum(x^2) starts well below 10,000 everywhere
+    init_weights = load_safetensors_numpy(resolve_safetensors_path(canon_dir))
+    alphas = compute_residual_scale_alphas(
+        init_weights, norm_probe_clips, target_sum_x2=2000.0, min_alpha_l0=min_alpha_l0
+    )
+    cond_weights = apply_residual_scale_gauge(init_weights, alphas)
+
+    if q8_outliers is None or q4_outliers is None:
+        auto_q8, auto_q4 = compute_parakeet_outlier_sets(cond_weights, precision)
+        if precision == "q8":
+            # Everything that is not kept in FP16 is per-row INT8: the "promoted to Q8" set of _quant_ste_op.
+            auto_q4 = set(expected_parakeet_linear_ops()) - auto_q8
+        q8_set = auto_q8 if q8_outliers is None else q8_outliers
+        q4_set = auto_q4 if q4_outliers is None else q4_outliers
+    else:
+        q8_set = q8_outliers
+        q4_set = q4_outliers
+
+    # 4. Precompute/load compact FP16 teacher targets, then release frozen teacher weights from memory
+    t_teacher0 = time.perf_counter()
+    cache_path: Path | None = None
+    cache_meta: dict[str, Any] | None = None
+    teacher_weights = load_safetensors_numpy(resolve_safetensors_path(src_path))
+    if teacher_cache_dir is not None:
+        cache_dir = Path(teacher_cache_dir)
+        fp = _corpus_fingerprint(train_clips, alphas, teacher_top_k, teacher_weights)
+        cache_path = cache_dir / f"teacher_targets_{fp}.npz"
+        cache_meta = {"fingerprint": fp, "num_clips": len(train_clips), "top_k": teacher_top_k}
+
+    student_ref = ParakeetMLX.from_weights(cond_weights, load_vocab(src_path), dtype=mx.float32)
+    joint_out_w = student_ref.joint_out_w
+    joint_out_b = student_ref.joint_out_b
+    mx.eval(joint_out_w, joint_out_b)
+
+    targets = load_teacher_targets_cache(cache_path, expected_meta=cache_meta) if cache_path is not None else None
+    cache_hit = targets is not None
+    teacher = ParakeetMLX.from_weights(teacher_weights, load_vocab(src_path), dtype=mx.float32)
+    if targets is None:
+        targets = extract_teacher_targets(
+            teacher,
+            student_ref,
+            train_clips,
+            top_k=teacher_top_k,
+            compact_fp16=True,
+            cache_path=cache_path,
+            cache_meta=cache_meta,
+            progress=len(train_clips) >= 64,
+        )
+    stress_targets = extract_teacher_targets(
+        teacher, student_ref, [stress_clip_a, stress_clip_b], compact_fp16=True
+    )
+    del teacher, teacher_weights, student_ref
+    cap_mlx_cache(clear=True)
+    teacher_extract_s = round(time.perf_counter() - t_teacher0, 2)
+
+    lut_probe = probe_ane_luts(lut_dir)
+    sig_u16, silu_u16 = load_ane_activation_luts(lut_dir)
+    sig_lut_mx = lut_u16_to_mx_f32(sig_u16)
+    silu_lut_mx = lut_u16_to_mx_f32(silu_u16)
+    mx.eval(sig_lut_mx, silu_lut_mx)
+
+    params = _build_student_params(init_weights)
+    alpha_mx = [mx.array(float(a), dtype=mx.float32) for a in alphas]
+
+    q4_layer_keys: list[tuple[str, int, str]] = []
+    for i in range(LAYERS):
+        for suffix, pkey in (
+            ("ff1_up", "ff1_w1"),
+            ("ff1_down", "ff1_w2"),
+            ("qkv", "qkv_w"),
+            ("att_out", "att_out_w"),
+            ("pw1", "pw1_w"),
+            ("pw2", "pw2_w"),
+            ("ff2_up", "ff2_w1"),
+            ("ff2_down", "ff2_w2"),
+        ):
+            op_name = f"l{i}_{suffix}"
+            if op_name not in q8_set and op_name not in q4_set:
+                q4_layer_keys.append((op_name, i, pkey))
+
+    def refresh_kmeans_luts(p_tree: dict[str, Any]) -> dict[str, mx.array]:
+        cents: dict[str, mx.array] = {}
+        for op_name, l_idx, pkey in q4_layer_keys:
+            w_eff = p_tree["layers"][l_idx][pkey]
+            if pkey in ("ff1_w2", "att_out_w", "pw2_w", "ff2_w2"):
+                w_eff = w_eff * alpha_mx[l_idx]
+            cents[op_name] = fast_mlx_kmeans_group32(w_eff, group_size=32, n_iter=8)
+        mx.eval(list(cents.values()))
+        return cents
+
+    def snap_q4_weights(p_tree: dict[str, Any], cents: dict[str, mx.array]) -> dict[str, mx.array]:
+        snapped: dict[str, mx.array] = {}
+        for op_name, l_idx, pkey in q4_layer_keys:
+            w_eff = p_tree["layers"][l_idx][pkey]
+            if pkey in ("ff1_w2", "att_out_w", "pw2_w", "ff2_w2"):
+                w_eff = w_eff * alpha_mx[l_idx]
+            snapped[op_name] = mx.stop_gradient(ste_q4_kmeans(w_eff, cents[op_name], group_size=32))
+        mx.eval(list(snapped.values()))
+        return snapped
+
+    kmeans_cents = refresh_kmeans_luts(params)
+    q4_snaps = snap_q4_weights(params, kmeans_cents)
+
+    def _batch_loss(p_tree: dict[str, Any], batch: dict[str, Any], snaps: dict[str, mx.array]) -> tuple[mx.array, Any]:
+        return distill_loss_from_targets(
+            p_tree,
+            batch,
+            snaps,
+            joint_out_w=joint_out_w,
+            joint_out_b=joint_out_b,
+            sig_lut_mx=sig_lut_mx,
+            silu_lut_mx=silu_lut_mx,
+            alpha_mx=alpha_mx,
+            q8_set=q8_set,
+            q4_set=q4_set,
+            ln_barrier_limit=ln_barrier_limit,
+            ln_barrier_weight=ln_barrier_weight,
+            headroom_abs_limit=headroom_abs_limit,
+            headroom_weight=headroom_weight,
+            ln_guard=ln_guard,
+        )
+
+    def _stress_loss(
+        p_tree: dict[str, Any],
+        stress_batch: dict[str, Any],
+        snaps: dict[str, mx.array],
+    ) -> tuple[mx.array, Any]:
+        _, _, ln_pen, hr_pen, max_sx2, max_abs = ane_student_forward(
+            p_tree,
+            stress_batch["sub_feat"],
+            stress_batch["pos"],
+            snaps,
+            sig_lut_mx=sig_lut_mx,
+            silu_lut_mx=silu_lut_mx,
+            alpha_mx=alpha_mx,
+            q8_set=q8_set,
+            q4_set=q4_set,
+            valid_mask=stress_batch["valid_mask"],
+            attn_mask=stress_batch["attn_mask"],
+            ln_barrier_limit=ln_barrier_limit,
+            headroom_abs_limit=headroom_abs_limit,
+            ln_guard=ln_guard,
+        )
+        b_scale = float(max(int(stress_batch["sub_feat"].shape[0]), 1))
+        pen = ln_barrier_weight * (ln_pen / b_scale) + headroom_weight * (hr_pen / b_scale)
+        return pen, (max_sx2, max_abs)
+
+    eff_bs = max(int(batch_size), 1)
+    n_batches_per_epoch = max((len(targets) + eff_bs - 1) // eff_bs, 1)
+    total_steps = max(epochs * n_batches_per_epoch, 1)
+    schedule = build_warmup_cosine_schedule(
+        lr,
+        total_steps,
+        warmup_steps=warmup_steps,
+        warmup_frac=warmup_frac,
+        min_lr_ratio=0.1,
+    )
+    if optimizer_name == "muon":
+        optimizer: Any = MuonHybridOptimizer(learning_rate=schedule, weight_decay=1e-5)
+        optimizer.init(params)
+    else:
+        optimizer = optim.AdamW(learning_rate=schedule, weight_decay=1e-5)
+
+    vg_raw = mx.value_and_grad(_batch_loss)
+    vg_stress_raw = mx.value_and_grad(_stress_loss)
+    stress_batch = _collate_target_batch(stress_targets, bucket_step=16)
+
+    @partial(mx.compile, inputs=[params, optimizer.state], outputs=[params, optimizer.state])
+    def compiled_opt_step(grads_in: dict[str, Any]) -> mx.array:
+        clipped, g_norm = optim.clip_grad_norm(grads_in, max_norm=max_grad_norm)
+        optimizer.update(params, clipped)
+        return g_norm
+
+    compiled_vg_cache: dict[tuple[int, int, int], Any] = {}
+    compiled_stress_vg = mx.compile(vg_stress_raw)
+
+    def _get_compiled_vg(b_sz: int, t_b: int, s_b: int) -> Any:
+        key = (b_sz, t_b, s_b)
+        fn = compiled_vg_cache.get(key)
+        if fn is None:
+            fn = mx.compile(vg_raw)
+            compiled_vg_cache[key] = fn
+        return fn
+
+    snap_interval = max(1, 20 // eff_bs)
+    stress_interval = max(1, 8 // eff_bs)
+
+    t_train0 = time.perf_counter()
+    history: list[dict[str, float]] = []
+    step_idx = 0
+    for ep in range(epochs):
+        if ep > 0:
+            kmeans_cents = refresh_kmeans_luts(params)
+            q4_snaps = snap_q4_weights(params, kmeans_cents)
+        batches = _make_epoch_batches(targets, eff_bs, rng, bucket_step=16)
+        ep_losses: list[float] = []
+        ep_kls: list[float] = []
+        ep_grad_norms: list[float] = []
+        ep_max_sx2 = 0.0
+        ep_max_abs = 0.0
+        ep_ln_violations = 0
+        for b_pos, batch in enumerate(batches):
+            if step_idx > 0 and step_idx % snap_interval == 0:
+                q4_snaps = snap_q4_weights(params, kmeans_cents)
+            b_cur = int(batch["sub_feat"].shape[0])
+            vg_fn = _get_compiled_vg(b_cur, int(batch["t_bucket"]), int(batch["s_bucket"]))
+            (loss_val, (kl_val, max_sx2, max_abs)), grads = vg_fn(params, batch, q4_snaps)
+            if step_idx % stress_interval == 0:
+                (s_pen, (s_sx2, s_abs)), s_grads = compiled_stress_vg(params, stress_batch, q4_snaps)
+                loss_val = loss_val + s_pen
+                max_sx2 = mx.maximum(max_sx2, s_sx2)
+                max_abs = mx.maximum(max_abs, s_abs)
+                grads = tree_map(lambda a, b: a + b, grads, s_grads)
+
+            grad_norm = compiled_opt_step(grads)
+            mx.eval(params, optimizer.state, loss_val, kl_val, max_sx2, max_abs, grad_norm)
+            gn_f = float(grad_norm)
+            if not math.isfinite(gn_f):
+                raise FloatingPointError(f"Non-finite gradient norm at epoch {ep + 1} step {b_pos + 1}")
+            sx2_f = float(max_sx2)
+            abs_f = float(max_abs)
+            if sx2_f >= ln_barrier_limit:
+                ep_ln_violations += 1
+            ep_losses.append(float(loss_val))
+            ep_kls.append(float(kl_val))
+            ep_grad_norms.append(gn_f)
+            ep_max_sx2 = max(ep_max_sx2, sx2_f)
+            ep_max_abs = max(ep_max_abs, abs_f)
+            step_idx += 1
+            if (b_pos + 1) % max(1, len(batches) // 4) == 0:
+                print(
+                    f"  [distill] ep {ep + 1} step {b_pos + 1}/{len(batches)}: "
+                    f"loss={float(loss_val):.4f} kl={float(kl_val):.4f} gnorm={gn_f:.3f}",
+                    flush=True,
+                )
+
+        cur_lr = float(schedule(mx.array(max(step_idx - 1, 0))))
+        rec = {
+            "epoch": ep + 1,
+            "mean_loss": float(np.mean(ep_losses)),
+            "mean_tok_kl": float(np.mean(ep_kls)),
+            "mean_grad_norm": float(np.mean(ep_grad_norms)),
+            "max_grad_norm": float(np.max(ep_grad_norms)),
+            "max_ln_sum_x2": ep_max_sx2,
+            "min_ln_acc_headroom": float(ANE_M2_ACC_LIMIT - ep_max_sx2),
+            "ln_acc_headroom_ratio": float(ANE_M2_ACC_LIMIT / max(ep_max_sx2, 1e-6)),
+            "max_abs_residual": ep_max_abs,
+            "ln_barrier_violations": int(ep_ln_violations),
+            "lr": cur_lr,
+        }
+        history.append(rec)
+        cap_mlx_cache(clear=True)
+        print(
+            f"[distill] epoch {ep + 1}/{epochs}: loss={rec['mean_loss']:.4f} "
+            f"tok_kl={rec['mean_tok_kl']:.4f} max_ln_sum_x2={rec['max_ln_sum_x2']:.1f} "
+            f"(headroom={rec['min_ln_acc_headroom']:.1f}) lr={cur_lr:.2e}",
+            flush=True,
+        )
+
+    student_train_s = round(time.perf_counter() - t_train0, 2)
+
+    # Export trained unscaled params and apply the exact residual alphas so saved checkpoint matches student_forward!
+    trained_unscaled = _export_student_params(init_weights, params)
+    final_weights = apply_residual_scale_gauge(trained_unscaled, alphas)
+    if canon_dir.exists():
+        shutil.rmtree(canon_dir)
+    save_safetensors_numpy(out_path / "model.safetensors", final_weights)
+    link_companion_files(src_path, out_path)
+
+    return {
+        "src_model_dir": str(src_path),
+        "out_model_dir": str(out_path),
+        "num_clips": len(clips),
+        "num_train_items": len(targets),
+        "batch_size": eff_bs,
+        "epochs": epochs,
+        "teacher_top_k": teacher_top_k,
+        "teacher_cache_hit": cache_hit,
+        "teacher_extract_s": teacher_extract_s,
+        "student_train_s": student_train_s,
+        "lut_probe": lut_probe,
+        "alphas": [round(float(a), 6) for a in alphas],
+        "precision": precision,
+        "optimizer": optimizer_name,
+        "min_alpha_l0": min_alpha_l0,
+        "ln_guard": ln_guard.value,
+        "history": history,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }
+
+
+CLI_DESCRIPTION = "End-to-end MLX ANE-STE self-distillation for Parakeet Q4"
+
+
+def add_distill_arguments(ap: argparse.ArgumentParser) -> None:
+    """Arguments of `python -m ane_weights.distill_ane` and of `ane-weights distill-ane`."""
+    ap.add_argument("--src", required=True, help="Source Parakeet checkpoint directory")
+    ap.add_argument("--out", required=True, help="Output distilled checkpoint directory")
+    ap.add_argument(
+        "--corpus-dir",
+        required=True,
+        help="Corpus directory (manifest.json + WAVs or .wav tree) or target dir to synthesize clips",
+    )
+    ap.add_argument(
+        "--num-clips",
+        type=int,
+        default=None,
+        help="Optional cap on corpus clips (default: all or 96 synth)",
+    )
+    ap.add_argument("--epochs", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--warmup-frac", type=float, default=0.08)
+    ap.add_argument("--warmup-steps", type=int, default=None)
+    ap.add_argument("--max-grad-norm", type=float, default=1.0)
+    ap.add_argument("--teacher-cache", default=None, help="Directory for compact FP16 teacher target cache")
+    ap.add_argument("--top-k", type=int, default=None, help="Optional top-K token logits for compact teacher targets")
+    ap.add_argument("--lut-dir", default=None, help="Directory containing 65,536-entry M4 hardware LUT .npz files")
+    ap.add_argument("--seed", type=int, default=20261205)
+    ap.add_argument("--precision", choices=("q4", "q8"), default="q4", help="Student weight quantizer")
+    ap.add_argument(
+        "--optimizer",
+        choices=("adamw", "muon"),
+        default="adamw",
+        help="Optimizer for student distillation (adamw or 2D Newton-Schulz muon)",
+    )
+    ap.add_argument(
+        "--min-alpha-l0",
+        type=float,
+        default=None,
+        help="Lower clamp of the layer-0 residual gauge; layer 0 then keeps its LayerNorm peak guard",
+    )
+    ap.add_argument("--json", default=None, help="Optional JSON report path")
+
+
+def run_distill_args(args: argparse.Namespace) -> int:
+    """Runs the distillation described by parsed `add_distill_arguments` arguments; returns the exit code."""
+    report = distill_parakeet_ane_q4(
+        Path(args.src).expanduser().resolve(),
+        Path(args.out).expanduser().resolve(),
+        corpus_dir=Path(args.corpus_dir).expanduser().resolve(),
+        num_clips=args.num_clips,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        warmup_frac=args.warmup_frac,
+        warmup_steps=args.warmup_steps,
+        max_grad_norm=args.max_grad_norm,
+        lut_dir=Path(args.lut_dir).expanduser().resolve() if args.lut_dir else None,
+        teacher_cache_dir=Path(args.teacher_cache).expanduser().resolve() if args.teacher_cache else None,
+        teacher_top_k=args.top_k,
+        seed=args.seed,
+        precision=args.precision,
+        min_alpha_l0=args.min_alpha_l0,
+        optimizer_name=args.optimizer,
+    )
+    if args.json:
+        jp = Path(args.json).expanduser().resolve()
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=CLI_DESCRIPTION)
+    add_distill_arguments(ap)
+    return run_distill_args(ap.parse_args(argv))
+
+
+__all__ = [
+    "CLI_DESCRIPTION",
+    "DISTILL_PROMPTS",
+    "MuonHybridOptimizer",
+    "add_distill_arguments",
+    "ane_lut_ste",
+    "ane_student_forward",
+    "apply_residual_scale_gauge",
+    "build_warmup_cosine_schedule",
+    "compute_residual_scale_alphas",
+    "distill_loss_from_targets",
+    "distill_parakeet_ane_q4",
+    "extract_teacher_targets",
+    "fast_mlx_kmeans_group32",
+    "generate_distill_corpus",
+    "load_ane_activation_luts",
+    "load_distill_corpus",
+    "load_teacher_targets_cache",
+    "lut_u16_to_mx_f32",
+    "newton_schulz_orthogonalize",
+    "probe_ane_luts",
+    "residual_ln_cliff_penalty",
+    "run_distill_args",
+    "save_teacher_targets_cache",
+    "ste_q4_group32",
+    "ste_q4_kmeans",
+    "ste_q8_per_row",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
