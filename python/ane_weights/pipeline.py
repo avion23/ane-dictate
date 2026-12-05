@@ -55,7 +55,10 @@ import argparse
 import dataclasses
 import json
 import math
+import mmap
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -67,6 +70,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from safetensors import safe_open
 
 from ane_weights import asr_metrics
 from ane_weights.audio import (
@@ -90,9 +94,14 @@ from ane_weights.calibration import (
 )
 from ane_weights.cma_es import DEFAULT_MAX_ABS_BLANK, MAX_HEAD_DIM, HeadParamSpace, refine_head
 from ane_weights.geometry import checkpoint_health_stats
+from ane_weights.parakeet_ref import relative_positions_mlx
 from ane_weights.policy import (
     ANE_M2_ACC_LIMIT,
+    DW_CONV_L1_PRESCALE_THRESHOLD,
+    LINEAR2_PRE_SCALE,
+    LN_EPS_FP16,
     LN_UNGUARDED_TARGET_SUM_X2,
+    NORM_EPS,
     LnGuard,
     default_cache_dir,
     default_model_dir,
@@ -120,7 +129,7 @@ from ane_weights.transforms import (
     residual_ln_stats_per_clip,
     suppress_breath_subspace,
 )
-from ane_weights.types import BLANK_ID, FILLER_WORDS, TransformStepReport
+from ane_weights.types import BLANK_ID, D_MODEL, FILLER_WORDS, HEAD_DIM, HEADS, KERNEL, LAYERS, TransformStepReport
 
 Weights = dict[str, np.ndarray]
 
@@ -682,21 +691,474 @@ def write_bundle_wavs(bundle: EvalBundle, wav_dir: Path) -> list[Path]:
     return paths
 
 
+_MIL_STMT_RE = re.compile(
+    r"^\s*(?:tensor<[^>]+>|\w+)\s+(?P<var>\w+)\s*=\s*(?P<op>\w+)\((?P<args>.*)\)\[(?P<attrs>.*)\];\s*$"
+)
+_MIL_NAME_RE = re.compile(r'name\s*=\s*(?:tensor<string,\s*\[\]>|string)\("([^"]+)"\)')
+_MIL_BLOB_RE = re.compile(
+    r"(?P<key>\w+)\s*=\s*tensor<(?P<dtype>\w+),\s*\[(?P<shape>[^\]]*)\]>"
+    r"\(BLOBFILE\(.*?\boffset\s*=\s*(?:tensor<uint64,\s*\[\]>|uint64)\((?P<offset>\d+)\)\)\)"
+)
+_MIL_SCALAR_RE = re.compile(r"\bval\s*=\s*(?:tensor<(?P<tdtype>\w+),\s*\[\]>|(?P<sdtype>\w+))\((?P<val>[^)]+)\)")
+_MIL_KV_RE = re.compile(r"\b(\w+)\s*=\s*(\w+)\b")
+
+_COREML_LINEAR_OP_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("ff1_up", ("feed_forward1.linear1",)),
+    ("ff1_down", ("feed_forward1.linear2",)),
+    ("qkv", ("self_attn.linear_q", "self_attn.linear_k", "self_attn.linear_v")),
+    ("att_out", ("self_attn.linear_out",)),
+    ("pw1", ("conv.pointwise_conv1",)),
+    ("pw2", ("conv.pointwise_conv2",)),
+    ("ff2_up", ("feed_forward2.linear1",)),
+    ("ff2_down", ("feed_forward2.linear2",)),
+)
+_COREML_LN_SITES: tuple[tuple[str, str], ...] = (
+    ("ff1_ln", "norm_feed_forward1"),
+    ("att_ln", "norm_self_att"),
+    ("conv_ln", "norm_conv"),
+    ("ff2_ln", "norm_feed_forward2"),
+    ("out_ln", "norm_out"),
+)
+_COREML_ALLOWED_LINEAR_PRODUCERS = frozenset(
+    {"const", "constexpr_affine_dequantize", "constexpr_blockwise_shift_scale", "constexpr_lut_to_dense"}
+)
+
+
+def _parse_mil_float(token: str) -> float:
+    s = token.strip()
+    return float.fromhex(s) if s.startswith(("0x", "+0x", "-0x")) else float(s)
+
+
+def _index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int, int, int]]:
+    """Parses MILBlob v2 descriptors (matching mil_blob.cpp) and checks all FP16/FP32 records are finite."""
+    size = len(mm)
+    if size < 64:
+        raise ValueError(f"{blob_path}: file smaller than 64-byte MILBlob header ({size} bytes)")
+    count, version = struct.unpack_from("<II", mm, 0)
+    if version != 2:
+        raise ValueError(f"{blob_path}: expected MILBlob v2, got version {version}")
+    if count < 1:
+        raise ValueError(f"{blob_path}: empty MILBlob (count={count})")
+    records: dict[int, tuple[int, int, int, int]] = {}
+    off = 64
+    for idx in range(count):
+        if off + 64 > size:
+            raise ValueError(f"{blob_path}: truncated record {idx} metadata at offset {off}")
+        sentinel, dtype, payload_bytes, data_start, padding_bits = struct.unpack_from("<IIQQQ", mm, off)
+        if sentinel != 0xDEADBEEF:
+            raise ValueError(f"{blob_path}: bad MILBlob sentinel {sentinel:#x} at offset {off}")
+        if data_start != off + 64 or payload_bytes == 0 or data_start + payload_bytes > size:
+            raise ValueError(
+                f"{blob_path}: invalid MILBlob extent at offset {off} "
+                f"(data_start={data_start}, payload_bytes={payload_bytes}, file_size={size})"
+            )
+        if dtype == 1:
+            if payload_bytes % 2 != 0:
+                raise ValueError(f"{blob_path}: misaligned FP16 record at offset {off}")
+            arr = np.frombuffer(mm, dtype="<f2", count=payload_bytes // 2, offset=data_start)
+            all_finite = bool(np.all(np.isfinite(arr)))
+            del arr
+            if not all_finite:
+                raise ValueError(f"{blob_path}: non-finite FP16 weight record at offset {off}")
+        elif dtype == 2:
+            if payload_bytes % 4 != 0:
+                raise ValueError(f"{blob_path}: misaligned FP32 record at offset {off}")
+            arr = np.frombuffer(mm, dtype="<f4", count=payload_bytes // 4, offset=data_start)
+            all_finite = bool(np.all(np.isfinite(arr)))
+            del arr
+            if not all_finite:
+                raise ValueError(f"{blob_path}: non-finite FP32 weight record at offset {off}")
+        elif dtype in (8, 11):
+            if padding_bits >= 8 or padding_bits % 4 != 0 or payload_bytes * 8 <= padding_bits:
+                raise ValueError(f"{blob_path}: invalid 4-bit padding_bits={padding_bits} at offset {off}")
+        elif dtype not in (3, 4):
+            raise ValueError(f"{blob_path}: unsupported MILBlob dtype {dtype} at offset {off}")
+        records[off] = (dtype, payload_bytes, data_start, padding_bits)
+        off = (data_start + payload_bytes + 63) & ~63
+    if off != size:
+        raise ValueError(f"{blob_path}: trailing bytes after MILBlob records ({off} != {size})")
+    return records
+
+
+def _decode_milblob_tensor(
+    mm: mmap.mmap,
+    records: dict[int, tuple[int, int, int, int]],
+    offset: int,
+    shape: tuple[int, ...],
+) -> np.ndarray:
+    if offset not in records:
+        raise ValueError(f"MILBlob offset {offset} not found in weight.bin")
+    dtype, payload_bytes, data_start, padding_bits = records[offset]
+    numel = math.prod(shape) if shape else 1
+    if dtype == 1:
+        arr = np.frombuffer(mm, dtype="<f2", count=payload_bytes // 2, offset=data_start).astype(np.float32)
+    elif dtype == 2:
+        arr = np.frombuffer(mm, dtype="<f4", count=payload_bytes // 4, offset=data_start).astype(np.float32)
+    elif dtype == 4:
+        arr = np.array(np.frombuffer(mm, dtype=np.int8, count=payload_bytes, offset=data_start), copy=True)
+    elif dtype == 3:
+        arr = np.array(np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start), copy=True)
+    elif dtype == 11:
+        raw = np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start)
+        unpacked = np.empty(raw.size * 2, dtype=np.uint8)
+        unpacked[0::2] = raw & 0x0F
+        unpacked[1::2] = (raw >> 4) & 0x0F
+        del raw
+        n_elems = (payload_bytes * 8 - padding_bits) // 4
+        arr = unpacked[:n_elems]
+    else:
+        raise ValueError(f"Unsupported MILBlob dtype {dtype} at offset {offset}")
+    if arr.size != numel:
+        raise ValueError(f"MILBlob offset {offset}: decoded {arr.size} elements, expected {numel} for shape {shape}")
+    return arr.reshape(shape)
+
+
+def _parse_mil_program(mil_path: Path) -> tuple[dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]]]:
+    ops_by_name: dict[str, tuple[str, str, str, str]] = {}
+    vars_by_name: dict[str, tuple[str, str, str, str]] = {}
+    for line in mil_path.read_text(encoding="utf-8").splitlines():
+        m = _MIL_STMT_RE.match(line)
+        if m is None:
+            continue
+        var, op, args, attrs = m.group("var", "op", "args", "attrs")
+        nm = _MIL_NAME_RE.search(attrs)
+        op_name = nm.group(1) if nm is not None else var
+        ops_by_name[op_name] = (op, var, args, attrs)
+        vars_by_name[var] = (op, op_name, args, attrs)
+    return ops_by_name, vars_by_name
+
+
+def _mil_blob_args(text: str) -> dict[str, tuple[str, tuple[int, ...], int]]:
+    out: dict[str, tuple[str, tuple[int, ...], int]] = {}
+    for m in _MIL_BLOB_RE.finditer(text):
+        shape_txt = m.group("shape").strip()
+        shape = tuple(int(s.strip()) for s in shape_txt.split(",") if s.strip()) if shape_txt else ()
+        out[m.group("key")] = (m.group("dtype"), shape, int(m.group("offset")))
+    return out
+
+
+def _mil_arg_vars(args: str) -> dict[str, str]:
+    return dict(_MIL_KV_RE.findall(args))
+
+
+def _dequantize_mil_linear(
+    producer_var: str,
+    vars_by_name: dict[str, tuple[str, str, str, str]],
+    mm: mmap.mmap,
+    records: dict[int, tuple[int, int, int, int]],
+    op_name: str,
+) -> tuple[str, np.ndarray]:
+    if producer_var not in vars_by_name:
+        raise ValueError(f"{op_name}: unknown weight producer variable {producer_var!r}")
+    op_type, _, args, attrs = vars_by_name[producer_var]
+    if op_type not in _COREML_ALLOWED_LINEAR_PRODUCERS:
+        raise ValueError(f"{op_name}: unexpected weight producer op {op_type!r}")
+    if op_type == "const":
+        blobs = _mil_blob_args(attrs)
+        if "val" not in blobs:
+            raise ValueError(f"{op_name}: const weight producer missing BLOBFILE val")
+        _, shape, off = blobs["val"]
+        w = _decode_milblob_tensor(mm, records, off, shape).reshape(shape[0], -1).astype(np.float32)
+    else:
+        blobs = _mil_blob_args(args + ", " + attrs)
+        if op_type == "constexpr_affine_dequantize":
+            _, q_shape, q_off = blobs["quantized_data"]
+            _, s_shape, s_off = blobs["scale"]
+            _, zp_shape, zp_off = blobs["zero_point"]
+            q = _decode_milblob_tensor(mm, records, q_off, q_shape).reshape(q_shape[0], -1).astype(np.float32)
+            s = _decode_milblob_tensor(mm, records, s_off, s_shape).reshape(-1, 1).astype(np.float32)
+            zp = _decode_milblob_tensor(mm, records, zp_off, zp_shape).reshape(-1, 1).astype(np.float32)
+            w = (q - zp) * s
+        elif op_type == "constexpr_blockwise_shift_scale":
+            _, d_shape, d_off = blobs["data"]
+            _, s_shape, s_off = blobs["scale"]
+            q = _decode_milblob_tensor(mm, records, d_off, d_shape).astype(np.float32)
+            s = _decode_milblob_tensor(mm, records, s_off, s_shape).astype(np.float32)
+            if "offset" in blobs:
+                _, o_shape, o_off = blobs["offset"]
+                zp = _decode_milblob_tensor(mm, records, o_off, o_shape).astype(np.float32)
+                w = (q - zp) * s
+            else:
+                w = q * s
+            w = w.reshape(d_shape[0], -1).astype(np.float32)
+        else:  # constexpr_lut_to_dense
+            _, i_shape, i_off = blobs["indices"]
+            _, l_shape, l_off = blobs["lut"]
+            idx = _decode_milblob_tensor(mm, records, i_off, i_shape)
+            lut = _decode_milblob_tensor(mm, records, l_off, l_shape).astype(np.float32)
+            n_groups = l_shape[0]
+            lut_2d = lut.reshape(n_groups, 16)
+            idx_2d = idx.reshape(n_groups, -1)
+            w = np.take_along_axis(lut_2d, idx_2d, axis=1).reshape(i_shape[0], -1).astype(np.float32)
+    if not np.all(np.isfinite(w)):
+        raise ValueError(f"{op_name}: dequantized weight matrix contains non-finite values")
+    return op_type, w
+
+
+def _audit_single_mlmodelc(
+    enc_dir: Path,
+    cpu_head_weights: Weights,
+) -> tuple[dict[str, Any], Weights]:
+    """Audits one compiled `.mlmodelc` directory and returns (audit_meta, reconstructed_fp32_weights)."""
+    mil_path = enc_dir / "model.mil"
+    blob_path = enc_dir / "weights" / "weight.bin"
+    if not mil_path.is_file():
+        raise FileNotFoundError(f"Missing {mil_path}")
+    if not blob_path.is_file():
+        raise FileNotFoundError(f"Missing {blob_path}")
+
+    ops_by_name, vars_by_name = _parse_mil_program(mil_path)
+    weights: Weights = {k: np.array(v, copy=True) for k, v in cpu_head_weights.items()}
+    compression_counts: dict[str, int] = {}
+    dw_prescale_layers: list[int] = []
+    max_folded_dw = 0.0
+    guarded_layers: list[bool] = []
+    pos_planar_pinv: np.ndarray | None = None
+
+    with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        records = _index_milblob_v2(mm, blob_path)
+
+        def read_const_blob(var_name: str, what: str) -> np.ndarray:
+            if var_name not in vars_by_name:
+                raise ValueError(f"{enc_dir.name}: {what} references unknown var {var_name!r}")
+            op_t, _, _, attrs = vars_by_name[var_name]
+            if op_t != "const":
+                raise ValueError(f"{enc_dir.name}: {what} expected const producer, got {op_t!r}")
+            blobs = _mil_blob_args(attrs)
+            if "val" not in blobs:
+                raise ValueError(f"{enc_dir.name}: {what} const missing BLOBFILE val")
+            _, shape, off = blobs["val"]
+            return _decode_milblob_tensor(mm, records, off, shape)
+
+        for i in range(LAYERS):
+            p = encoder_layer_prefix(i)
+            layer_guards: list[bool] = []
+            for site, ln_key in _COREML_LN_SITES:
+                ln_name = f"l{i}_{site}"
+                if ln_name not in ops_by_name or ops_by_name[ln_name][0] != "layer_norm":
+                    raise ValueError(f"{enc_dir.name}: missing layer_norm op {ln_name}")
+                ln_args = _mil_arg_vars(ops_by_name[ln_name][2])
+                eps_var = ln_args.get("epsilon")
+                if eps_var not in vars_by_name:
+                    raise ValueError(f"{enc_dir.name}: {ln_name} missing epsilon const")
+                eps_m = _MIL_SCALAR_RE.search(vars_by_name[eps_var][3])
+                if eps_m is None:
+                    raise ValueError(f"{enc_dir.name}: {ln_name} epsilon has unparseable const")
+                eps_val = _parse_mil_float(eps_m.group("val"))
+                if abs(eps_val - LN_EPS_FP16) > 1e-7:
+                    raise ValueError(f"{enc_dir.name}: {ln_name} epsilon={eps_val:g}, expected {LN_EPS_FP16:g}")
+                pdiv_name = f"{ln_name}_pdiv"
+                has_pdiv = pdiv_name in ops_by_name and ops_by_name[pdiv_name][0] == "real_div"
+                if has_pdiv and ln_args.get("x") != ops_by_name[pdiv_name][1]:
+                    raise ValueError(f"{enc_dir.name}: {ln_name} does not consume {pdiv_name}")
+                layer_guards.append(has_pdiv)
+                weights[f"{p}{ln_key}.weight"] = read_const_blob(ln_args["gamma"], f"{ln_name}.gamma").reshape(D_MODEL)
+                weights[f"{p}{ln_key}.bias"] = read_const_blob(ln_args["beta"], f"{ln_name}.beta").reshape(D_MODEL)
+
+            if len(set(layer_guards)) != 1:
+                raise ValueError(f"{enc_dir.name}: layer {i} has inconsistent LayerNorm peak guards {layer_guards}")
+            guarded_layers.append(layer_guards[0])
+
+            for suffix, modules in _COREML_LINEAR_OP_MODULES:
+                op_name = f"l{i}_{suffix}"
+                if op_name not in ops_by_name or ops_by_name[op_name][0] != "conv":
+                    raise ValueError(f"{enc_dir.name}: missing linear conv op {op_name}")
+                w_var = _mil_arg_vars(ops_by_name[op_name][2])["weight"]
+                prod_op, w_mat = _dequantize_mil_linear(w_var, vars_by_name, mm, records, op_name)
+                compression_counts[prod_op] = compression_counts.get(prod_op, 0) + 1
+                if suffix in ("ff1_down", "ff2_down"):
+                    w_mat = w_mat * np.float32(1.0 / LINEAR2_PRE_SCALE)
+                if len(modules) == 1:
+                    mod = modules[0]
+                    if mod.startswith("conv.pointwise_conv"):
+                        weights[f"{p}{mod}.weight"] = w_mat.reshape(w_mat.shape[0], 1, D_MODEL).astype(np.float32)
+                    else:
+                        weights[f"{p}{mod}.weight"] = w_mat
+                else:
+                    row_sz = w_mat.shape[0] // len(modules)
+                    for idx_m, mod in enumerate(modules):
+                        weights[f"{p}{mod}.weight"] = w_mat[idx_m * row_sz : (idx_m + 1) * row_sz]
+
+            dw_name = f"l{i}_dw"
+            if dw_name not in ops_by_name or ops_by_name[dw_name][0] != "conv":
+                raise ValueError(f"{enc_dir.name}: missing depthwise conv op {dw_name}")
+            dw_args = _mil_arg_vars(ops_by_name[dw_name][2])
+            dw_w = read_const_blob(dw_args["weight"], f"{dw_name}.weight").reshape(D_MODEL, KERNEL)
+            dw_b = (
+                read_const_blob(dw_args["bias"], f"{dw_name}.bias").reshape(D_MODEL)
+                if "bias" in dw_args
+                else np.zeros((D_MODEL,), dtype=np.float32)
+            )
+            emitted_l1 = float(np.max(np.sum(np.abs(dw_w.astype(np.float64)), axis=1), initial=0.0))
+            if emitted_l1 > DW_CONV_L1_PRESCALE_THRESHOLD:
+                raise ValueError(
+                    f"{enc_dir.name}: {dw_name} emitted L1 {emitted_l1:.2f} exceeds {DW_CONV_L1_PRESCALE_THRESHOLD}"
+                )
+            sc_name = f"{dw_name}_sc"
+            if sc_name in ops_by_name:
+                if ops_by_name[sc_name][0] != "mul":
+                    raise ValueError(f"{enc_dir.name}: {sc_name} expected mul op, got {ops_by_name[sc_name][0]!r}")
+                sc_args = _mil_arg_vars(ops_by_name[sc_name][2])
+                dw_var = ops_by_name[dw_name][1]
+                sc_var = sc_args["y"] if sc_args.get("x") == dw_var else sc_args["x"]
+                sc_vec = read_const_blob(sc_var, f"{sc_name}.scale").reshape(D_MODEL)
+                if not np.all(np.isfinite(sc_vec)) or np.any(sc_vec == 0.0):
+                    raise ValueError(f"{enc_dir.name}: {sc_name} has invalid scale entries")
+                dw_prescale_layers.append(i)
+                dw_w_folded = (dw_w / sc_vec[:, None]).astype(np.float32)
+                dw_b_folded = (dw_b / sc_vec).astype(np.float32)
+            else:
+                dw_w_folded = dw_w.astype(np.float32)
+                dw_b_folded = dw_b.astype(np.float32)
+
+            folded_l1 = float(np.max(np.sum(np.abs(dw_w_folded.astype(np.float64)), axis=1), initial=0.0))
+            max_folded_dw = max(max_folded_dw, folded_l1)
+            weights[f"{p}conv.depthwise_conv.weight"] = dw_w_folded.reshape(D_MODEL, KERNEL, 1)
+            weights[f"{p}conv.batch_norm.weight"] = np.ones((D_MODEL,), dtype=np.float32)
+            weights[f"{p}conv.batch_norm.bias"] = dw_b_folded
+            weights[f"{p}conv.batch_norm.running_mean"] = np.zeros((D_MODEL,), dtype=np.float32)
+            weights[f"{p}conv.batch_norm.running_var"] = np.full((D_MODEL,), 1.0 - NORM_EPS, dtype=np.float32)
+
+            qu_args = _mil_arg_vars(ops_by_name[f"l{i}_qu"][2])
+            qv_args = _mil_arg_vars(ops_by_name[f"l{i}_qv"][2])
+            q_var = ops_by_name[f"l{i}_q"][1]
+            bu_var = qu_args["y"] if qu_args.get("x") == q_var else qu_args["x"]
+            bv_var = qv_args["y"] if qv_args.get("x") == q_var else qv_args["x"]
+            weights[f"{p}self_attn.pos_bias_u"] = read_const_blob(bu_var, f"l{i}_qu").reshape(HEADS, HEAD_DIM)
+            weights[f"{p}self_attn.pos_bias_v"] = read_const_blob(bv_var, f"l{i}_qv").reshape(HEADS, HEAD_DIM)
+
+            pos_n_name = f"l{i}_pos_n"
+            if pos_n_name in ops_by_name:
+                pos_var = _mil_arg_vars(ops_by_name[pos_n_name][2])["x"]
+            else:
+                bd_mm_args = _mil_arg_vars(ops_by_name[f"l{i}_bd_mm"][2])
+                pos_var = bd_mm_args["y"]
+            pos_proj = read_const_blob(pos_var, f"l{i}_pos_proj").reshape(D_MODEL, -1)
+            if pos_planar_pinv is None:
+                t_pos = (pos_proj.shape[1] + 1) // 2
+                pos_planar = np.array(relative_positions_mlx(t_pos)[0], dtype=np.float32).T
+                pos_planar_pinv = np.linalg.pinv(pos_planar).astype(np.float32)
+            weights[f"{p}self_attn.linear_pos.weight"] = (pos_proj @ pos_planar_pinv).astype(np.float32)
+
+        if "enc" not in ops_by_name or ops_by_name["enc"][0] != "conv":
+            raise ValueError(f"{enc_dir.name}: missing enc conv op")
+        enc_args = _mil_arg_vars(ops_by_name["enc"][2])
+        enc_prod, enc_w = _dequantize_mil_linear(enc_args["weight"], vars_by_name, mm, records, "enc")
+        compression_counts[enc_prod] = compression_counts.get(enc_prod, 0) + 1
+        weights["joint.enc.weight"] = enc_w
+        if "bias" in enc_args:
+            weights["joint.enc.bias"] = read_const_blob(enc_args["bias"], "enc.bias").reshape(-1)
+        elif "joint.enc.bias" not in weights:
+            raise ValueError(f"{enc_dir.name}: missing enc.bias")
+
+    if all(guarded_layers):
+        ln_guard = LnGuard.ALL
+    elif guarded_layers[0] and not any(guarded_layers[1:]):
+        ln_guard = LnGuard.L0_ONLY
+    elif not any(guarded_layers):
+        ln_guard = LnGuard.NONE
+    else:
+        raise ValueError(f"{enc_dir.name}: unsupported LayerNorm guard pattern {guarded_layers}")
+
+    meta = {
+        "encoder_path": str(enc_dir),
+        "ln_guard": ln_guard,
+        "compression_op_counts": compression_counts,
+        "dw_prescale_layers": dw_prescale_layers,
+        "blob_records": len(records),
+        "max_folded_dw_l1": max_folded_dw,
+    }
+    return meta, weights
+
+
+def audit_exported_coreml_bundle(
+    bundle_dir: Path,
+    *,
+    eval_bundle: EvalBundle | None = None,
+) -> dict[str, Any]:
+    """Audits a compiled CoreML bundle (`encoder.mlmodelc` or `encoder_t{32,112}.mlmodelc` + `cpu_head.safetensors`).
+
+    Parses `model.mil` and MILBlob v2 records in `weights/weight.bin` (matching `mil_blob.cpp`), verifies all
+    weights are finite, inspects compression ops, LayerNorm peak guards + `epsilon=0x1p-14`, and depthwise
+    prescales, then runs weight-health and M2 accumulator checks on the dequantized bundle weights.
+    """
+    bundle_path = Path(bundle_dir)
+    cpu_head_path = bundle_path / "cpu_head.safetensors"
+    if not cpu_head_path.is_file():
+        raise FileNotFoundError(f"Missing {cpu_head_path}")
+    cpu_head_weights: Weights = {}
+    with safe_open(str(cpu_head_path), framework="numpy") as f:
+        for k in f.keys():
+            arr = np.asarray(f.get_tensor(k))
+            if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+                raise ValueError(f"{cpu_head_path}: non-finite tensor {k}")
+            cpu_head_weights[k] = arr
+
+    shared_enc = bundle_path / "encoder.mlmodelc"
+    t112_enc = bundle_path / "encoder_t112.mlmodelc"
+    t32_enc = bundle_path / "encoder_t32.mlmodelc"
+    if shared_enc.is_dir():
+        encoders = [shared_enc]
+    elif t112_enc.is_dir():
+        encoders = [t112_enc]
+        if t32_enc.is_dir():
+            encoders.append(t32_enc)
+    else:
+        raise FileNotFoundError(f"{bundle_path}: missing encoder.mlmodelc or encoder_t112.mlmodelc")
+
+    primary_meta, dequant_weights = _audit_single_mlmodelc(encoders[0], cpu_head_weights)
+    for extra_enc in encoders[1:]:
+        extra_meta, _ = _audit_single_mlmodelc(extra_enc, cpu_head_weights)
+        if extra_meta["ln_guard"] is not primary_meta["ln_guard"]:
+            raise ValueError(
+                f"{extra_enc.name}: ln_guard {extra_meta['ln_guard'].value} != "
+                f"{encoders[0].name} {primary_meta['ln_guard'].value}"
+            )
+        if extra_meta["compression_op_counts"] != primary_meta["compression_op_counts"]:
+            raise ValueError(
+                f"{extra_enc.name}: compression op mismatch against {encoders[0].name}"
+            )
+
+    ln_guard = primary_meta["ln_guard"]
+    stats = checkpoint_health_stats(dequant_weights)
+    if eval_bundle is not None:
+        health = ane_accumulator_health(dequant_weights, eval_bundle, ln_guard)
+    else:
+        stress = [{"id": f"stress_{i}", "category": "stress", "audio": np.asarray(c["audio"], dtype=np.float32)}
+                  for i, c in enumerate(build_stress_audio_clips(None))]
+        audit = audit_ane_weights(dequant_weights, stress, ln_guard=ln_guard)
+        layers = audit["per_layer_max"]
+        sticky = audit["emitted_ln_sticky_inf_instances"] + sum(
+            p["conv1x1_q8_after_fix_sticky_inf"] + p["dw_conv_after_fix_sticky_inf"] + p["matmul_sticky_inf"]
+            for p in layers
+        )
+        emitted = [p["peak_norm_025_ln_max_sum_x2"] if p["ln_guarded"] else p["raw_ln_max_sum_x2"] for p in layers]
+        health = {"sticky_inf_count": int(sticky), "max_ln_sum_x2": float(max(emitted))}
+
+    return {
+        "bundle_dir": str(bundle_path),
+        **primary_meta,
+        **health,
+        **stats,
+    }
+
+
 def evaluate_exported_fitness(
     eval_stream_bin: str | Path,
     model_dir: str | Path,
     precision: str,
     bundle: EvalBundle,
     wav_dir: Path,
-    weight_health: StageFitness,
+    weight_health: StageFitness | None = None,
 ) -> StageFitness:
-    """On-device fitness of an exported bundle: one `eval-stream --mode both` run on the bundle's clips.
+    """On-device fitness of an exported bundle: one `eval-stream --mode both` run plus bundle audit.
 
     Batch and live WER come from their own passes; quiet WER, non-speech words, filler words and the commit lag
-    from the live pass (what the user dictates with), punctuation F1 from the batch pass. The accumulator and
-    weight statistics are those of `weight_health`, the MLX fitness of the checkpoint that was exported: the
-    binary reports transcripts, not accumulators.
+    from the live pass (what the user dictates with), punctuation F1 from the batch pass. Accumulator and
+    weight statistics come from `audit_exported_coreml_bundle` on the exported bundle on disk rather than
+    pre-export FP32 `weight_health`.
     """
+    del weight_health
     wavs = write_bundle_wavs(bundle, wav_dir)
     cmd = [str(eval_stream_bin), "--backend", "parakeet-coreml", "--precision", precision, "--model", str(model_dir)]
     cmd += ["--mode", asr_metrics.mode_argument(asr_metrics.MODES), *(str(w) for w in wavs)]
@@ -714,9 +1176,13 @@ def evaluate_exported_fitness(
         scored[mode] = score_bundle_transcripts(bundle.clips, hyps, units)
     batch, live = scored["batch"], scored["live"]
     lags = [float(lag) for row in by_mode["live"] for lag in (row.get("word_lags_ms") or []) if lag is not None]
-    return dataclasses.replace(
-        weight_health,
+    root = Path(model_dir)
+    sub = root / f"coreml_{precision}"
+    bundle_dir = sub if sub.is_dir() else root
+    audit = audit_exported_coreml_bundle(bundle_dir, eval_bundle=bundle)
+    return StageFitness(
         backend=EvalBackend.EVAL_STREAM,
+        ln_guard=audit["ln_guard"],
         live_norm_wer_pct=live["norm_wer_pct"],
         batch_norm_wer_pct=batch["norm_wer_pct"],
         quiet_norm_wer_pct=live["quiet_norm_wer_pct"],
@@ -724,6 +1190,18 @@ def evaluate_exported_fitness(
         nonspeech_tokens=live["nonspeech_tokens"],
         filler_words=live["filler_words"],
         mean_lag_s=sum(lags) / len(lags) / 1000.0 if lags else None,
+        sticky_inf_count=audit["sticky_inf_count"],
+        max_ln_sum_x2=audit["max_ln_sum_x2"],
+        max_folded_dw_l1=audit["max_folded_dw_l1"],
+        q8_outlier_matrices=audit["q8_outlier_matrices"],
+        median_abs_mean=audit["median_abs_mean"],
+        median_kurtosis=audit["median_kurtosis"],
+        median_gini=audit["median_gini"],
+        tok_weight_mean=audit["tok_weight_mean"],
+        blank_bias=audit["blank_bias"],
+        speech_clips=live["speech_clips"],
+        quiet_clips=live["quiet_clips"],
+        nonspeech_clips=live["nonspeech_clips"],
     )
 
 
@@ -1308,6 +1786,9 @@ def _stock_on_device_baseline(
     stock_dir = _save_checkpoint(state.weights, companions, out_dir / "_stock_baseline")
     try:
         plan = ops.export(stock_dir, precision, state.ln_guard)
+        problems = check_plan_report(plan)
+        if problems:
+            raise RuntimeError("not fully on the ANE: " + "; ".join(problems))
         on_device = ops.evaluate_exported(stock_dir, precision, state.fitness)
     except _STEP_ERRORS as error:
         record(Stage.STOCK_BASELINE, step, Decision.FAILED, None, str(error), t0)
@@ -1346,7 +1827,7 @@ def _distill_stages(
         shutil.rmtree(init_dir, ignore_errors=True)
         shutil.rmtree(raw_dir, ignore_errors=True)
     raw_alpha_l0 = state.alpha_l0 * float(distill_report["alphas"][0])
-    details = {k: v for k, v in distill_report.items() if k != "lut_probe"}
+    details = dict(distill_report)
     try:
         raw_fitness = ops.evaluate(raw, LnGuard.L0_ONLY)
     except FloatingPointError as error:
@@ -1564,6 +2045,7 @@ __all__ = [
     "StageResult",
     "add_pipeline_arguments",
     "ane_accumulator_health",
+    "audit_exported_coreml_bundle",
     "build_eval_bundle",
     "build_gauge_clips",
     "check_plan_report",

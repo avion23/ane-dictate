@@ -11,7 +11,7 @@ Standard library only, so it runs without the ane_weights package; `ane-weights 
 
 Usage:
   python3 bench/latency.py [--binary PATH] [--backend parakeet-ane|parakeet-coreml|parakeet-mlx|whistle]
-                           [--precision q8|q4] [--runs 10] [--json FILE]
+                           [--precision q8|q4] [--runs 10] [--multilingual] [--json FILE]
                            [--baseline FILE [--max-regression-pct PCT]]
 """
 import argparse
@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 CLIPS = [
     ("short_en", "The quick brown fox jumps over the lazy dog. Speech recognition on Apple silicon is fast."),
@@ -36,9 +37,21 @@ CLIPS = [
      "Today we are testing a longer recording to measure how the encoder and transducer decoder scale across "
      "continuous speech. The weather is nice, the coffee is warm, and the train leaves at half past nine."),
 ]
+MULTILINGUAL_CLIPS = [
+    ("say_en", "en", "The quick brown fox jumps over the lazy dog. Speech recognition on Apple silicon is fast."),
+    ("say_de", "de", "Heute testen wir die Spracherkennung auf Apple Silicon. Der Kaffee ist warm und der Zug fährt pünktlich um neun Uhr ab."),
+    ("say_fr", "fr", "Aujourd'hui nous testons la reconnaissance vocale sur Apple Silicon. Le temps est agréable et le train part à neuf heures."),
+]
+MAX_BENCH_WER = 0.15
 TIMING = re.compile(
-    r"file ([\d.]+) s in \d+ chunk\(s\): ([\d.]+) ms \(frontend ([\d.]+), ([\w ()-]+?) ([\d.]+), decoder ([\d.]+)\)"
+    r"file ([\d.]+) s in \d+ chunk\(s\): ([\d.]+|nan|inf) ms \(frontend ([\d.]+|nan|inf), ([\w ()-]+?) ([\d.]+|nan|inf), decoder ([\d.]+|nan|inf)\)"
 )
+_SAY_VOICE_RE = re.compile(r"^(?P<voice>.+?)\s+(?P<locale>[a-z]{2}_[A-Z]{2})\s+#")
+_PREFERRED_VOICES = {
+    "en": ("Samantha", "Eddy (English (US))", "Daniel"),
+    "de": ("Anna", "Anna (German (Germany))", "Eddy (German (Germany))"),
+    "fr": ("Thomas", "Amélie", "Eddy (French (France))"),
+}
 STARTUP_TIMEOUT_S = 60.0
 REPLY_TIMEOUT_S = 600.0
 SHUTDOWN_TIMEOUT_S = 30.0
@@ -50,9 +63,60 @@ def chip_name():
     return out.stdout.strip() or "Apple silicon"
 
 
-def synth_wav(path, text):
+def normalize_words(text):
+    """Lowercases text, strips punctuation, and splits into normalized word tokens."""
+    cleaned = []
+    for ch in unicodedata.normalize("NFKC", text).lower():
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N"):
+            cleaned.append(ch)
+        else:
+            cleaned.append(" ")
+    return "".join(cleaned).split()
+
+
+def word_error_rate(ref, hyp):
+    """Normalized word error rate between reference and hypothesis strings."""
+    r = normalize_words(ref)
+    h = normalize_words(hyp)
+    if not r:
+        return 0.0 if not h else 1.0
+    prev = list(range(len(h) + 1))
+    for i, rw in enumerate(r, start=1):
+        cur = [i]
+        for j, hw in enumerate(h, start=1):
+            cost = 0 if rw == hw else 1
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost))
+        prev = cur
+    return prev[-1] / len(r)
+
+
+def find_say_voices():
+    """Returns installed macOS `say` voices keyed by two-letter language code."""
+    proc = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True, text=True, check=True)
+    by_lang = {}
+    for line in proc.stdout.splitlines():
+        m = _SAY_VOICE_RE.match(line)
+        if m is None:
+            continue
+        voice = m.group("voice").strip()
+        lang = m.group("locale").split("_", 1)[0].lower()
+        by_lang.setdefault(lang, []).append(voice)
+    chosen = {}
+    for lang, voices in by_lang.items():
+        preferred = _PREFERRED_VOICES.get(lang, ())
+        pick = next((v for p in preferred for v in voices if v == p), voices[0])
+        chosen[lang] = pick
+    return chosen
+
+
+def synth_wav(path, text, voice=None):
     aiff = path + ".aiff"
-    subprocess.run(["/usr/bin/say", "-o", aiff, text], check=True)
+    cmd = ["/usr/bin/say"]
+    if voice:
+        cmd += ["-v", voice]
+    cmd += ["-o", aiff, text]
+    subprocess.run(cmd, check=True)
     subprocess.run(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, path], check=True)
     os.remove(aiff)
 
@@ -119,7 +183,7 @@ def stop_daemon(proc):
         proc.wait()
 
 
-def bench_one(binary, backend, precision, model, wav, warmups, runs):
+def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"):
     with tempfile.TemporaryDirectory() as tmp:
         sock, log_path = os.path.join(tmp, "s.sock"), os.path.join(tmp, "log")
         cmd = ["/usr/bin/time", "-l", binary, "serve", "--no-hotkey", "--backend", backend, "--socket", sock]
@@ -138,7 +202,7 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs):
                 if time.monotonic() > deadline:
                     raise RuntimeError(f"daemon did not create its socket within {STARTUP_TIMEOUT_S:.0f} s")
                 time.sleep(0.05)
-            outputs = [ask(sock, f"TRANSCRIBE {wav} auto") for _ in range(warmups + runs)]
+            outputs = [ask(sock, f"TRANSCRIBE {wav} {lang}") for _ in range(warmups + runs)]
         finally:
             stop_daemon(proc)
         with open(log_path) as f:
@@ -203,6 +267,7 @@ def add_bench_arguments(ap):
     ap.add_argument("--model", default=None)
     ap.add_argument("--warmups", type=int, default=2)
     ap.add_argument("--runs", type=int, default=10)
+    ap.add_argument("--multilingual", action="store_true", help="Also benchmark EN/DE/FR phrases and check WER")
     ap.add_argument("--json", metavar="FILE", default=None, help="Write the measurements to FILE as JSON")
     ap.add_argument("--baseline", metavar="FILE", default=None, help="A --json report of an earlier run to gate on")
     ap.add_argument(
@@ -237,24 +302,41 @@ def run_bench_args(args):
     precision = args.precision if args.backend != "whistle" else None
     label = f"{args.backend} ({precision})" if precision else args.backend
     hardware = chip_name()
+
+    bench_items = [(name, "auto", None, phrase) for name, phrase in CLIPS]
+    if args.multilingual:
+        voices = find_say_voices()
+        missing = [lang for _, lang, _ in MULTILINGUAL_CLIPS if lang not in voices]
+        if missing:
+            print(
+                f"--multilingual: missing macOS 'say' voice(s) for language(s): {', '.join(missing)}",
+                file=sys.stderr,
+            )
+            return 2
+        bench_items += [(name, lang, voices[lang], phrase) for name, lang, phrase in MULTILINGUAL_CLIPS]
+
     print(f"Hardware: {hardware} | Backend: {label} | Median of {args.runs} warm runs\n")
-    print("| Clip | Audio | Frontend | Encoder | Decoder | Total | RTF | Load | Peak MB | RSS MB |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Clip | Audio | Frontend | Encoder | Decoder | Total | RTF | WER | Load | Peak MB | RSS MB |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
     clips = {}
     with tempfile.TemporaryDirectory() as tmp:
-        for name, phrase in CLIPS:
+        for name, lang, voice, phrase in bench_items:
             wav = os.path.join(tmp, f"{name}.wav")
-            synth_wav(wav, phrase)
-            r = bench_one(args.binary, args.backend, args.precision, args.model, wav, args.warmups, args.runs)
-            if not (r["text"].startswith("OK ") and len(r["text"]) > 20):
+            synth_wav(wav, phrase, voice=voice)
+            r = bench_one(args.binary, args.backend, args.precision, args.model, wav, args.warmups, args.runs, lang=lang)
+            if not (r["text"] == "OK" or r["text"].startswith("OK ")):
                 sys.exit(f"{name}: bad output: {r['text']!r}")
+            hyp = r["text"][3:].strip() if r["text"].startswith("OK ") else ""
+            wer = word_error_rate(phrase, hyp)
+            if wer > MAX_BENCH_WER:
+                sys.exit(f"{name}: WER {wer:.3f} exceeds {MAX_BENCH_WER:.2f} (ref={phrase!r}, hyp={hyp!r})")
             if not r["audio_s"] > 0.0:
                 sys.exit(f"{name}: daemon reported a {r['audio_s']} s clip")
             rtf = (r["total"] / 1000.0) / r["audio_s"]
             print(f"| `{name}` | {r['audio_s']:.2f} s | {r['frontend']:.2f} ms | "
                   f"{r['encoder']:.2f} ms ({r['device']}) | {r['decoder']:.2f} ms | "
-                  f"**{r['total']:.2f} ms** | {rtf:.4f}× | {r['load_ms']:.0f} ms | "
+                  f"**{r['total']:.2f} ms** | {rtf:.4f}× | {100.0 * wer:.1f}% | {r['load_ms']:.0f} ms | "
                   f"{r['peak_mb']:.0f} | {r['rss_mb']:.0f} |", flush=True)
             clips[name] = {
                 "audio_s": r["audio_s"],
@@ -264,6 +346,7 @@ def run_bench_args(args):
                 "decoder_ms": r["decoder"],
                 "total_ms": r["total"],
                 "rtf": rtf,
+                "wer": round(wer, 4),
                 "load_ms": r["load_ms"],
                 "peak_mb": r["peak_mb"],
                 "rss_mb": r["rss_mb"],

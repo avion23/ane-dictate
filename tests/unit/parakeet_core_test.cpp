@@ -1912,6 +1912,27 @@ void test_coreml_bundle_resolution() {
     fs::remove_all(bundle / "encoder_t112.mlmodelc");
     check(has(load_error(CoreMLBuckets::large_only), "failed to load " + (bundle / "encoder.mlmodelc").string()),
           "large bucket: the shared model without a fixed-shape one");
+
+    const auto plan_error = [&](const std::string &bucket) -> std::string {
+        try {
+            (void)dictate::inspect_parakeet_coreml_plan(root.string(), dictate::Precision::q8, bucket);
+        } catch (const std::invalid_argument &e) {
+            return std::string("invalid_argument: ") + e.what();
+        } catch (const std::runtime_error &e) {
+            return e.what();
+        }
+        return "inspected";
+    };
+    check(has(plan_error("bogus"), "invalid_argument: parakeet-coreml: unknown bucket 'bogus'"),
+          "inspect_parakeet_coreml_plan rejects unknown bucket");
+    check(has(plan_error("encoder"), (bundle / "encoder.mlmodelc").string()),
+          "inspect_parakeet_coreml_plan accepts shared 'encoder' bucket");
+
+    fs::remove_all(bundle / "encoder.mlmodelc");
+    fs::create_directories(bundle / "encoder_t32.mlmodelc");
+    fs::create_directories(bundle / "encoder_t112.mlmodelc");
+    check(has(plan_error("encoder"), "no encoder.mlmodelc"),
+          "inspect_parakeet_coreml_plan reports missing encoder.mlmodelc on separate bundle");
     fs::remove_all(root);
 }
 } // namespace

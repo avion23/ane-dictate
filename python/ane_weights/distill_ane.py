@@ -1524,6 +1524,7 @@ def distill_parakeet_ane_q4(
     seed: int = 20261205,
     precision: str = "q4",
     min_alpha_l0: float | None = None,
+    ln_guard: LnGuard | None = None,
     optimizer_name: str = "adamw",
     post_canonicalize: bool = True,
 ) -> dict[str, Any]:
@@ -1555,7 +1556,10 @@ def distill_parakeet_ane_q4(
         raise ValueError(f"precision must be 'q4' or 'q8', got {precision!r}")
     if optimizer_name not in ("adamw", "muon"):
         raise ValueError(f"optimizer_name must be 'adamw' or 'muon', got {optimizer_name!r}")
-    ln_guard = LnGuard.NONE if min_alpha_l0 is None else LnGuard.L0_ONLY
+    resolved_guard = LnGuard(ln_guard) if ln_guard is not None else (
+        LnGuard.NONE if min_alpha_l0 is None else LnGuard.L0_ONLY
+    )
+    ln_guard = resolved_guard
     t0 = time.perf_counter()
     src_path = Path(src_model_dir)
     out_path = Path(out_model_dir)
@@ -1595,9 +1599,12 @@ def distill_parakeet_ane_q4(
 
     # 3. Residual-stream scaling gauge so sum(x^2) starts well below 10,000 everywhere
     init_weights = load_safetensors_numpy(resolve_safetensors_path(canon_dir))
-    alphas = compute_residual_scale_alphas(
-        init_weights, norm_probe_clips, target_sum_x2=DISTILL_TARGET_SUM_X2, min_alpha_l0=min_alpha_l0
-    )
+    if ln_guard is LnGuard.ALL:
+        alphas = [1.0] * LAYERS
+    else:
+        alphas = compute_residual_scale_alphas(
+            init_weights, norm_probe_clips, target_sum_x2=DISTILL_TARGET_SUM_X2, min_alpha_l0=min_alpha_l0
+        )
     cond_weights = apply_residual_scale_gauge(init_weights, alphas)
 
     if q8_outliers is None or q4_outliers is None:
@@ -1952,6 +1959,12 @@ def add_distill_arguments(ap: argparse.ArgumentParser) -> None:
         default=None,
         help="Lower clamp of the layer-0 residual gauge; layer 0 then keeps its LayerNorm peak guard",
     )
+    ap.add_argument(
+        "--ln-guard",
+        choices=tuple(g.value for g in LnGuard),
+        default=None,
+        help="LayerNorm peak-guard policy during distillation (default: none if --min-alpha-l0 is omitted, else l0)",
+    )
     ap.add_argument("--json", default=None, help="Optional JSON report path")
 
 
@@ -1974,6 +1987,7 @@ def run_distill_args(args: argparse.Namespace) -> int:
         seed=args.seed,
         precision=args.precision,
         min_alpha_l0=args.min_alpha_l0,
+        ln_guard=LnGuard(args.ln_guard) if args.ln_guard is not None else None,
         optimizer_name=args.optimizer,
     )
     if args.json:

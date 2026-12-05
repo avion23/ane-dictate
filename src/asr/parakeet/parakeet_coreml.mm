@@ -509,15 +509,31 @@ std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string 
 
 CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision,
                                              const std::string &bucket) {
-    if (bucket != "encoder_t32" && bucket != "encoder_t112")
-        throw std::invalid_argument("parakeet-coreml: unknown bucket '" + bucket + "' (encoder_t32 or encoder_t112)");
+    if (bucket != "encoder" && bucket != "encoder_t32" && bucket != "encoder_t112")
+        throw std::invalid_argument("parakeet-coreml: unknown bucket '" + bucket +
+                                    "' (encoder, encoder_t32, or encoder_t112)");
     if (@available(macOS 14.4, iOS 17.4, *)) {
         @autoreleasepool {
-            const EncoderFiles encoder = resolve_coreml_paths(model_dir, precision, default_coreml_buckets).encoder;
-            if (bucket == "encoder_t32" && !encoder.t32_mlmodelc)
-                throw std::runtime_error("parakeet-coreml: no encoder_t32.mlmodelc beside " +
-                                         encoder.t112_mlmodelc.string());
-            const fs::path &mlmodelc = bucket == "encoder_t32" ? *encoder.t32_mlmodelc : encoder.t112_mlmodelc;
+            const CoreMLBuckets lookup = bucket == "encoder" ? CoreMLBuckets::both : default_coreml_buckets;
+            const EncoderFiles encoder = resolve_coreml_paths(model_dir, precision, lookup).encoder;
+            fs::path mlmodelc;
+            if (bucket == "encoder") {
+                if (encoder.layout != Layout::shared)
+                    throw std::runtime_error("parakeet-coreml: no encoder.mlmodelc beside " +
+                                             encoder.t112_mlmodelc.string());
+                mlmodelc = encoder.t112_mlmodelc;
+            } else if (bucket == "encoder_t32") {
+                if (!encoder.t32_mlmodelc)
+                    throw std::runtime_error("parakeet-coreml: no encoder_t32.mlmodelc beside " +
+                                             encoder.t112_mlmodelc.string());
+                mlmodelc = *encoder.t32_mlmodelc;
+            } else {
+                mlmodelc = encoder.t112_mlmodelc;
+            }
+            if (!fs::is_regular_file(mlmodelc / "coremldata.bin")) {
+                throw std::runtime_error("parakeet-coreml: failed to load " + mlmodelc.string() +
+                                         " (missing coremldata.bin)");
+            }
             NSString *ns_path = [NSString stringWithUTF8String:mlmodelc.c_str()];
             NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
             MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];

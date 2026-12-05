@@ -1,6 +1,6 @@
 """Disturbed & live-streaming speech evaluation suite for ane-dictate (``ane-weights eval quality``).
 
-Measures offline (`batch`) vs 200 ms simulated streaming (`live`) transcription quality across:
+Measures offline (`batch`) vs 100 ms simulated streaming (`live`) transcription quality across:
   1. Real human speech (`clean_human`, LibriSpeech validation subset when provided)
   2. Multi-voice dictation speech (`clean_dictation`)
   3. Mid-sentence clause pauses with realistic breath inhalations & clicks (`clause_pauses_breaths`)

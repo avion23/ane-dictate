@@ -73,7 +73,7 @@ Every ANE dispatch incurs a fixed software/firmware round-trip floor of **`~0.19
 | Cold idle wake (`> 5 s` idle power-gating) | **`~260 ms`** |
 
 **Architecture implication in `ane-dictate`:**
-* **Fused Encoder on ANE:** All `24` FastConformer encoder blocks (`31`-tap depthwise convolution + RelPos MHA + twin SwiGLU FFNs + LayerNorms) plus the encoder projection **`joint.enc`** (`Linear(1024 -> 640)`) are fused into a **single monolithic ANE dispatch** per audio window (`T = 32` for short commands `<= 2.56 s`, `T = 112` for chunks `<= 8.8 s`). One dispatch pays the `~0.19 ms` overhead once instead of per-layer (`24 × ~0.19 ms` would add `~4.6 ms` of empty firmware overhead before touching a single MAC).
+* **Fused Encoder on ANE:** All `24` FastConformer encoder blocks (`9`-tap depthwise convolution, `KERNEL = 9` + RelPos MHA + twin SwiGLU FFNs + LayerNorms) plus the encoder projection **`joint.enc`** (`Linear(1024 -> 640)`) are fused into a **single monolithic ANE dispatch** per audio window (`T = 32` for short commands `<= 2.56 s`, `T = 112` for chunks `<= 8.8 s`). One dispatch pays the `~0.19 ms` overhead once instead of per-layer (`24 × ~0.19 ms` would add `~4.6 ms` of empty firmware overhead before touching a single MAC).
 * **Autoregressive Decoder on P-Core L2 NEON (`int8_gemv.cpp`):** The 2-layer TDT LSTM predictor (`pred_dim = 640`), joint summation, and output vocabulary classifier (`joint_dim = 640`, `vocab = 8,192`) run step-by-step at `batch = 1`. CoreML cannot execute `LSTM` / `GRU` ops on ANE without inserting CPU graph splits (paying host synchronization + `~0.19 ms` ANE re-entry per token), and an `M = 1` autoregressive GEMV is DRAM/cache-latency bound rather than compute-bound. Instead, [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) executes quantized `int8` GEMV with ARM NEON `vdotq_s32` (`SDOT`) across `1..6` P-core threads (`hw.perflevel0.physicalcpu`), keeping the decoder resident in P-core L2 cache with sub-millisecond per-step latency.
 
 ---
@@ -256,7 +256,7 @@ Both `load_ane` / `add_linear` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakee
    * `sigmoid(x)` flattens prematurely below `x = -9.93`
    * `exp(x)` overflows to `Inf` above `x = 11.09`
    * Native `sigmoid` / `SiLU` peak approximation error reaches **`~0.0146` – `0.015`**
-2. **BatchNorm folding gain inside `31`-tap depthwise convs:** Each Conformer convolution module folds BatchNorm (`gamma / sqrt(var + eps)`) into the preceding 31-tap `dw_conv` kernel `w'`, multiplying specific channels by massive gain factors:
+2. **BatchNorm folding gain inside `9`-tap depthwise convs (`KERNEL = 9`):** Each Conformer convolution module folds BatchNorm (`gamma / sqrt(var + eps)`) into the preceding 9-tap `dw_conv` kernel `w'`, multiplying specific channels by massive gain factors:
    * **Layer 22, `ch = 1023`:** `660.30×` BN scale -> folded `L1(w') = 625.17`, worst-case Cauchy-Schwarz accumulator bound **`40,178.0 > 32,768`**.
    * **Layer 1, `ch = 421`:** `283.27×` BN scale -> folded `L1(w') = 903.47`, worst-case Cauchy-Schwarz accumulator bound **`51,322.8 > 32,768`**.
    * **Layer 2, `ch = 471`:** `93.46×` BN scale -> folded `L1(w') = 273.23`.
@@ -307,11 +307,11 @@ Live `_ANECompiler` probes on M4 Max established exact accept/reject boundaries 
 
 ### 4.3 Graph Layout & Planner Legalization Rules
 
-To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0–5 `--fast-ane` `ln_guard=all`, `2,093 / 2,093` standard `tanh` ops for `q8`/`q4` in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
+To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0 + Stage 1 (`algebraic_gauges_only`) + Stage 4 + Stage 5 (`ane_ste_distill` Stage 2 rolled back in Stage 3), `--fast-ane` `ln_guard=all`, or `2,093 / 2,093` standard `tanh` ops for `q8`/`q4` in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
 
 * **Channel-major 4D `[1, C, 1, T]` layout:** Express linear projections as `1×1` `conv` over `[1, C, 1, T]` rather than trailing-axis `linear` / `matmul` operations, keeping the `C` axis aligned with the ANE compute core channel dimension and eliminating inter-layer transposes.
 * **Zero-transpose `[1, H, D, T]` RelPos MHA:** Both query/key/value projections (`[1, 8, 128, T]`) and constant-folded relative-position projections (`linear_pos` pre-folded into `[1, 8, 128, 2T-1]`) operate in `[1, H, D, T]` layout so multi-head attention runs end-to-end without shape permutations around every `matmul`.
-* **Tensor rank & extent bounds:** Activation tensors stay `<= 5D` (6D is accepted specifically for the `constexpr_lut_to_dense` LUT constant), single-axis extent stays `<= 16,384` (M1 hardware limit). Note that while M1 hardware documentation lists a general FP16 convolution kernel width limit `<= 13`, CoreML / M4 Max `_ANECompiler` compiles Parakeet's 31-tap `dw_conv` natively with 100% ANE residency in `MLComputePlan`.
+* **Tensor rank & extent bounds:** Activation tensors stay `<= 5D` (6D is accepted specifically for the `constexpr_lut_to_dense` LUT constant), single-axis extent stays `<= 16,384` (M1 hardware limit), and the 9-tap `dw_conv` (`KERNEL = 9`) sits well within the `<= 13` hardware convolution kernel width limit with 100% ANE residency in `MLComputePlan`.
 * **Banned ANE ops (must remain outside encoder graph):** `LSTM` / `GRU`, `scatter`, `mod`, `one_hot`, `non_zero`, and bitwise/logical `and` / `or` / `xor` trigger CPU graph splits or compile failures and are kept in the CPU/NEON decoder stage (`int8_gemv.cpp`).
 
 ---
@@ -336,7 +336,7 @@ To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0–5 `--fast-
 
 Although CoreML `q4`/`q8` keeps host-app RSS around `131–188 MB` via `aned` weight sharing (`141–151 MB` measured peak on iPhone 14 Pro Max), iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process. The proprietary App Store host app lives in `ane-dictate-ios`, which consumes this repository as a git submodule.
 
-Measured on **iPhone 14 Pro Max (`A16 ANE`, `16` cores, `Q8` `1,729`-op Stage 0–5 bundle):**
+Measured on **iPhone 14 Pro Max (`A16 ANE`, `16` cores, `Q8` `1,729`-op Stage 0/1/4/5 bundle):**
 
 | Benchmark Mode | Workload | Latency / Throughput | ANE Plan / Memory / Thermal |
 | :--- | :--- | :--- | :--- |

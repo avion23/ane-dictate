@@ -374,3 +374,20 @@ def test_bench_arguments_and_usage_errors(tmp_path: Path, capsys: pytest.Capture
         assert message in capsys.readouterr().err
     with pytest.raises(FileNotFoundError):
         bench.main(["--binary", "/bin/sh", "--baseline", str(tmp_path / "missing.json")])
+
+
+def test_bench_wer_and_multilingual_voice_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert bench.normalize_words("Hello, Apple-Silicon! 2026.") == ["hello", "apple", "silicon", "2026"]
+    assert bench.word_error_rate("The quick brown fox.", "the quick brown fox") == 0.0
+    assert bench.word_error_rate("one two three four", "one two X four") == pytest.approx(0.25)
+
+    ap = argparse.ArgumentParser()
+    bench.add_bench_arguments(ap)
+    assert ap.parse_args(["--multilingual"]).multilingual is True
+
+    fake_bin = tmp_path / "ane-dictate"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(bench, "find_say_voices", lambda: {"en": "Samantha", "fr": "Thomas"})
+    assert bench.main(["--binary", str(fake_bin), "--multilingual"]) == 2
+    assert "missing macOS 'say' voice(s) for language(s): de" in capsys.readouterr().err

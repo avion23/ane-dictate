@@ -36,10 +36,9 @@ inline constexpr CoreMLBuckets default_coreml_buckets = CoreMLBuckets::both;
 // the large bucket alone: encoder_t112.mlmodelc, which needs no encoder_t32 beside it, or else encoder.mlmodelc.
 std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string &model_dir, Precision precision,
                                                               CoreMLBuckets buckets = default_coreml_buckets);
-// Where Core ML would run the operations of one encoder bucket of the model the default buckets load,
-// "encoder_t32" or "encoder_t112"; a shared encoder.mlmodelc is one program, planned at its default length, for
-// both names. Throws std::invalid_argument for any other bucket, and std::runtime_error for encoder_t32 where the
-// bundle has no model for it.
+// Where Core ML would run the operations of one encoder bucket of the model, "encoder", "encoder_t32", or
+// "encoder_t112"; a shared encoder.mlmodelc is one program, planned at its default length, for all three names.
+// Throws std::invalid_argument for any other bucket, and std::runtime_error when the requested model is absent.
 CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision,
                                              const std::string &bucket = "encoder_t112");
 } // namespace dictate
