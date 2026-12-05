@@ -221,11 +221,7 @@ def main() -> int:
     tmp = pathlib.Path(args.keep) if args.keep else pathlib.Path(tempfile.mkdtemp(prefix="e2e_stream_"))
     tmp.mkdir(parents=True, exist_ok=True)
     try:
-        try:
-            clips = build_clips(tmp)
-        except subprocess.CalledProcessError as error:
-            print(f"skipped: speech synthesis failed: {error}")
-            return SKIPPED
+        clips = build_clips(tmp)
         cmd = [args.eval_stream, "--backend", backend, "--precision", "q8", "--model", str(model), "--mode", "both"]
         proc = subprocess.run(cmd + [c["wav"] for c in clips], capture_output=True, text=True)
         if proc.returncode != 0:

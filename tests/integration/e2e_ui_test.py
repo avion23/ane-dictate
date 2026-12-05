@@ -3,9 +3,9 @@
 
 Runs e2e-ui-harness on tests/fixtures/sample_en.wav against the local Parakeet
 ANE model, verifies the real AppKit AneHudPanel (300.0 x 38.0 pt) and transcript,
-and runs --accessibility as a sub-check (skipped on exit 77 without permission).
+and runs --accessibility (returning 77 if Accessibility permission is not granted).
 
-Exits 77 (skipped) when the Parakeet ANE model is absent. Standard library only.
+Exits 77 (skipped) when the Parakeet ANE model or Accessibility permission is absent. Standard library only.
 """
 
 import argparse
@@ -90,6 +90,7 @@ def main() -> int:
     if ax_proc.returncode == SKIPPED:
         msg = ax_proc.stdout.strip() or "skipped: Accessibility permission not granted"
         print(f"accessibility: {msg}")
+        return SKIPPED
     elif ax_proc.returncode != 0:
         print(f"failed: e2e-ui-harness --accessibility exited {ax_proc.returncode}:\n{ax_proc.stdout}{ax_proc.stderr}",
               file=sys.stderr)

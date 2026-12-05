@@ -355,8 +355,11 @@ int run_accessibility_test() {
             [window close];
             if (prev_app && ![prev_app isEqual:[NSRunningApplication currentApplication]])
                 [prev_app activateWithOptions:0];
-            std::puts("e2e-ui-harness: skipped (--accessibility): test window could not acquire key focus");
-            return kSkippedReturnCode;
+            std::fprintf(stderr,
+                         "e2e-ui-harness: failed (--accessibility): test window could not acquire key focus "
+                         "(active=%d key=%d)\n",
+                         int(app.isActive), int(window.isKeyWindow));
+            return 1;
         }
 
         const std::string payload = "Hello, Parakeet — Café 🚀 line1\nline2";
