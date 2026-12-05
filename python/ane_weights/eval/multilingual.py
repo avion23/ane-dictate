@@ -617,6 +617,10 @@ def evaluate_multilingual(
         if sil_ins_base > 0 or sil_ins_vocab > 0:
             silence_guard_passed = False
 
+        # A boost that only re-cases a word ("the Apostle") or swaps it for a homophone inserts no jargon term and
+        # may not move the normalized WER; any difference from the transcript without the vocabulary shows it.
+        clean_changed = sum(1 for b, v in zip(b_clean, v_clean, strict=True) if b["hyp"] != v["hyp"])
+
         jargon_recall_before = compute_jargon_recall([r["ref"] for r in b_jargon], [r["hyp"] for r in b_jargon])
         jargon_recall_after = compute_jargon_recall([r["ref"] for r in v_jargon], [r["hyp"] for r in v_jargon])
 
@@ -637,6 +641,7 @@ def evaluate_multilingual(
                     "jargon_recall": jargon_recall_after,
                     "clean_wer_pct": _wer_pct_from_rows(v_clean, normalized=False),
                     "clean_false_jargon_insertions": count_clean_jargon_false_insertions([r["hyp"] for r in v_clean]),
+                    "clean_transcripts_changed": clean_changed,
                     "silence_false_insertions": sil_ins_vocab,
                 },
             },
@@ -718,6 +723,7 @@ def _print_summary(report: dict[str, Any]) -> None:
             f"WER {b['wer_pct']} -> {v['wer_pct']} | "
             f"NormWER {b['norm_wer_pct']} -> {v['norm_wer_pct']} | "
             f"JargonRecall {b['jargon_recall']['recall_pct']}% -> {v['jargon_recall']['recall_pct']}% | "
+            f"CleanChanged {v['clean_transcripts_changed']} | "
             f"SilenceIns {b['silence_false_insertions']} / {v['silence_false_insertions']}"
         )
 

@@ -147,6 +147,7 @@ FITNESS_FORMULA = (
 STOCK_BLANK_BIAS = 1.7406954765319824
 _BLANK_BIAS_TOL = 1e-4
 EXPORT_PRECISIONS: tuple[str, ...] = ("q8", "q4")
+STOCK_BASELINE_PRECISION = "q8"  # the precision the source is exported at for stage 0's on-device row
 PIPELINE_REPORT = "pipeline_report.json"
 
 
@@ -1153,6 +1154,8 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
     t0 = time.perf_counter()
     state = _Accepted(source_weights, ops.evaluate(source_weights, LnGuard.ALL), LnGuard.ALL, 1.0)
     record(Stage.STOCK_BASELINE, "measure", Decision.BASELINE, state.fitness, "reference", t0, inspection.to_dict())
+    if config.eval_stream_bin is not None:
+        _stock_on_device_baseline(ops, state, companions, out_dir, record)
 
     # Stage 1: the gauges with the residual scale measured on the centered weights (FP32 LayerNorm: the stream
     # is still unscaled), deployed with the guard on layer 0 only. If that graph overflows an accumulator, the
@@ -1288,6 +1291,36 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
     return report
 
 
+def _stock_on_device_baseline(
+    ops: PipelineOps, state: _Accepted, companions: Path, out_dir: Path, record: Callable[..., None]
+) -> None:
+    """Stage 0's on-device row: the source through the export and the eval-stream run of the stage 5 exports.
+
+    The MLX fitness decodes every clip without LiveStream's voice activity gate and without the hesitation
+    filter, so the non-speech tokens and filler words that dominate it have no counterpart in an eval-stream
+    score, and the two scales differ several-fold on the same checkpoint. The stage 5 scores are therefore
+    compared with this row (the same backend, flags and clips) and never with the MLX baseline. The exported
+    copy of the source is removed again.
+    """
+    precision = STOCK_BASELINE_PRECISION
+    step = f"export_{precision}"
+    t0 = time.perf_counter()
+    stock_dir = _save_checkpoint(state.weights, companions, out_dir / "_stock_baseline")
+    try:
+        plan = ops.export(stock_dir, precision, state.ln_guard)
+        on_device = ops.evaluate_exported(stock_dir, precision, state.fitness)
+    except _STEP_ERRORS as error:
+        record(Stage.STOCK_BASELINE, step, Decision.FAILED, None, str(error), t0)
+        return
+    finally:
+        shutil.rmtree(stock_dir, ignore_errors=True)
+    if on_device is None:
+        record(Stage.STOCK_BASELINE, step, Decision.FAILED, None, "the on-device evaluation returned no score", t0)
+        return
+    details = {"plan_report": plan, "flags": ["--fast-ane", "--gptq", *export_guard_flags(state.ln_guard)]}
+    record(Stage.STOCK_BASELINE, step, Decision.BASELINE, on_device, "on-device reference for stage 5", t0, details)
+
+
 def _distill_stages(
     config: PipelineConfig,
     ops: PipelineOps,
@@ -1394,7 +1427,24 @@ def format_summary_table(report: PipelineReport) -> str:
         f"accepted fitness {accepted[0]:.3f} -> {accepted[-1]:.3f} (MLX); final checkpoint {report.final_checkpoint} "
         f"(LN guard {report.final_ln_guard.value}, layer-0 scale {report.final_alpha_l0:.4g}); ok={report.ok}"
     )
+    on_device = on_device_fitness(report)
+    if on_device:
+        lines.append("on-device fitness (eval-stream): " + ", ".join(f"{k} {v:.3f}" for k, v in on_device.items()))
     return "\n".join(lines)
+
+
+def on_device_fitness(report: PipelineReport) -> dict[str, float]:
+    """The eval-stream fitness of every exported bundle of the run, "stock export_q8" first when it was measured.
+
+    These are the only scores of a report that may be compared with each other across stage 0 and stage 5: one
+    backend, one set of clips. The MLX fitness of the other rows is on another scale.
+    """
+    labels = {Stage.STOCK_BASELINE: "stock", Stage.QUANTIZE_AND_EXPORT_COREML: "final"}
+    return {
+        f"{labels[r.stage]} {r.step}": r.fitness.fitness
+        for r in report.results
+        if r.stage in labels and r.fitness is not None and r.fitness.backend is EvalBackend.EVAL_STREAM
+    }
 
 
 CLI_DESCRIPTION = "Stage-gated Parakeet fine-tuning pipeline with a per-stage fitness score"
@@ -1421,7 +1471,10 @@ def add_pipeline_arguments(ap: argparse.ArgumentParser) -> None:
     )  # fmt: skip
     ap.add_argument("--skip-distill", action="store_true", help="Skip stages 2 and 3")
     ap.add_argument("--export-coreml", action="store_true", help="Run stage 5: Q8 row clipping, q8 and q4 exports")
-    ap.add_argument("--eval-stream-bin", default=None, help="eval-stream binary to score the exported bundles with")
+    ap.add_argument(
+        "--eval-stream-bin", default=None,
+        help="eval-stream binary: scores the exported bundles and, for comparison, a q8 export of the source",
+    )  # fmt: skip
     ap.add_argument(
         "--allow-dirty-src", action="store_true",
         help="Accept a source that was already patched, gauged or re-biased as the baseline",
@@ -1526,6 +1579,7 @@ __all__ = [
     "inspect_source",
     "json_safe",
     "max_folded_dw_l1",
+    "on_device_fitness",
     "real_pipeline_ops",
     "relative_l0_floor",
     "run_finetune_pipeline",

@@ -137,6 +137,8 @@ def test_evaluate_multilingual_and_cli_with_dummy_eval_stream(tmp_path: Path) ->
         "            'Parakeet uses FastConformer with LayerNorm and GPTQ on CoreML'\n"
         "            if has_vocab else 'paracade uses fast conformer'\n"
         "        )\n"
+        "    elif stem == 'clean_00':\n"
+        "        text = 'Hello world' if has_vocab else 'hello world'\n"
         "    elif stem.startswith('lang_de_'):\n"
         "        text = 'Er sagte wir treffen uns um acht Uhr am Bahnhof'\n"
         "    else:\n"
@@ -165,6 +167,10 @@ def test_evaluate_multilingual_and_cli_with_dummy_eval_stream(tmp_path: Path) ->
     assert live["jargon_comparison"]["baseline"]["jargon_recall"]["recall_pct"] == 0.0
     assert live["jargon_comparison"]["with_vocab"]["jargon_recall"]["recall_pct"] > 0.0
     assert live["jargon_comparison"]["with_vocab"]["silence_false_insertions"] == 0
+    # The vocabulary re-cased one clean transcript: no jargon insertion, the same WER, but a changed transcript.
+    with_vocab, baseline = live["jargon_comparison"]["with_vocab"], live["jargon_comparison"]["baseline"]
+    assert with_vocab["clean_false_jargon_insertions"] == 0 and with_vocab["clean_wer_pct"] == baseline["clean_wer_pct"]
+    assert with_vocab["clean_transcripts_changed"] == 1 and "clean_transcripts_changed" not in baseline
 
     # Verify silence hallucination fails the silence guard and returns exit code 1 via CLI.
     bad_binary = tmp_path / "eval-stream-halluc"

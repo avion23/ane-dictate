@@ -802,6 +802,56 @@ def test_pipeline_runs_stages_in_order_and_keeps_improvements(
     assert "[pipeline] 0 stock_baseline/measure: BASELINE" in capsys.readouterr().out
 
 
+def test_pipeline_measures_the_stock_source_on_device_when_eval_stream_is_given(tmp_path: Path) -> None:
+    fits = [_fit(nonspeech_tokens=2), _fit(nonspeech_tokens=2), _fit(nonspeech_tokens=0)]
+    report, harness, _ = _mini_run(
+        tmp_path, fits, skip_distill=True, export_coreml=True, on_device=True, eval_stream_bin=tmp_path / "eval-stream"
+    )
+    rows = _rows(report)
+    assert rows[:2] == [("stock_baseline", "measure", "BASELINE"), ("stock_baseline", "export_q8", "BASELINE")]
+    mlx_row, device_row = report.results[:2]
+    assert mlx_row.fitness.backend is EvalBackend.MLX and device_row.fitness.backend is EvalBackend.EVAL_STREAM
+    # The baseline measures and never decides: the accepted state is still the source's MLX fitness.
+    assert device_row.accepted_fitness == mlx_row.accepted_fitness == mlx_row.fitness.fitness
+    assert device_row.details["flags"] == ["--fast-ane", "--gptq"]
+    assert "encoder_t32" in device_row.details["plan_report"]
+
+    # The source is exported first, under the all-layer guard, from a copy that is removed again; the stage 5
+    # exports read the final checkpoint.
+    exports = [c for c in harness.calls if c[0] == "export"]
+    assert [c[1:3] for c in exports][0] == ("q8", LnGuard.ALL) and len(exports) == 3
+    final_sha = sha256_file(Path(report.final_checkpoint) / "model.safetensors")
+    assert exports[0][3] != final_sha and {c[3] for c in exports[1:]} == {final_sha}
+    assert harness.calls.index(exports[0]) < [c[0] for c in harness.calls].index("measure_ln")
+    assert not (tmp_path / "out" / "_stock_baseline").exists()
+
+    on_device = pipeline.on_device_fitness(report)
+    assert list(on_device) == ["stock export_q8", "final export_q8", "final export_q4"]
+    assert on_device["stock export_q8"] == device_row.fitness.fitness
+    table = pipeline.format_summary_table(report)
+    assert "| 0 | stock_baseline | export_q8 | BASELINE |" in table
+    assert table.splitlines()[-1].startswith("on-device fitness (eval-stream): stock export_q8 ")
+
+
+def test_pipeline_without_eval_stream_has_no_on_device_baseline_and_a_failed_one_fails_the_run(tmp_path: Path) -> None:
+    fits = [_fit(nonspeech_tokens=2)]
+    report, harness, _ = _mini_run(tmp_path / "plain", fits, skip_distill=True, export_coreml=True)
+    assert [r.step for r in report.results if r.stage is pipeline.Stage.STOCK_BASELINE] == ["measure"]
+    assert pipeline.on_device_fitness(report) == {}
+    assert "on-device fitness" not in pipeline.format_summary_table(report)
+
+    report, harness, _ = _mini_run(
+        tmp_path / "failing", fits, skip_distill=True, export_coreml=True, on_device=True, export_raises="q8",
+        eval_stream_bin=tmp_path / "eval-stream",
+    )  # fmt: skip
+    assert _rows(report)[1] == ("stock_baseline", "export_q8", "FAILED")
+    assert "--precision q8 failed" in report.results[1].reason and not report.ok
+    assert not (tmp_path / "failing" / "out" / "_stock_baseline").exists()
+    # The run goes on: the q4 export of the final checkpoint is still measured.
+    assert ("quantize_and_export_coreml", "export_q4", "MEASURED") in _rows(report)
+    assert list(pipeline.on_device_fitness(report)) == ["final export_q4"]
+
+
 def test_pipeline_rolls_distillation_back_to_the_stage_1_checkpoint(tmp_path: Path) -> None:
     fits = [
         _fit(),  # 0
