@@ -98,22 +98,22 @@ inline bool operator==(const HudSnapshot &a, const HudSnapshot &b) {
 class LiveStream {
   public:
     static constexpr size_t min_window = stream_rate * 32 / 100;       // 320 ms before the first tick is planned
-    static constexpr size_t word_pause = stream_rate * 45 / 100;       // 450 ms -> type the last word, hold its '.'
+    static constexpr size_t word_pause = stream_rate * 30 / 100;       // 300 ms -> type the last word, hold its '.'
     static constexpr size_t utterance_pause = stream_rate * 90 / 100;  // 900 ms -> type the '.', keep context
     static constexpr size_t compact_pause = stream_rate * 16 / 10;     // 1.6 s -> drop the settled utterance
     static constexpr size_t pre_roll = stream_rate / 2;                // 500 ms kept in front of resumed speech
     static constexpr size_t anchor_patience = 3; // ticks in a row without the typed words before the window is cut
     static constexpr size_t timed_window_limit = stream_rate * 70 / 10; // 7.0 s (+240 ms pad <= 8.8 s ANE bucket)
     static constexpr size_t timed_context = stream_rate * 28 / 10;      // 2.8 s spoken anchor context
-    static constexpr size_t right_horizon = stream_rate * 35 / 100;     // 350 ms active-speech right context
+    static constexpr size_t right_horizon = stream_rate * 24 / 100;     // 240 ms active-speech right context
     // A word the model gives at least fast_confidence, followed by another such word, needs only this much.
-    static constexpr size_t fast_horizon = stream_rate * 20 / 100; // 200 ms
-    static constexpr float fast_confidence = 0.9f;
+    static constexpr size_t fast_horizon = stream_rate * 12 / 100; // 120 ms
+    static constexpr float fast_confidence = 0.85f;
     static constexpr size_t live_tick_ms = audio::live_tick_ms; // between two ticks, in the daemon and in eval-stream
     static constexpr size_t next_tick_sample(size_t scheduled, size_t total_samples) {
         return std::max(scheduled + audio::live_tick_samples, total_samples + audio::live_tick_samples / 2);
     }
-    static constexpr size_t active_agreement = 3;   // transcripts that must agree on a word during active speech
+    static constexpr size_t active_agreement = 2;   // transcripts that must agree on a word during active speech
     static constexpr size_t fast_agreement = 2;     // the same for a word of fast_confidence followed by another one
     static constexpr size_t active_hold = 1;        // last words never typed during active speech
 
