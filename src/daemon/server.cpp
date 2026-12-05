@@ -4,6 +4,7 @@
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
 #include "daemon/ipc.hpp"
+#include "daemon/session_fsm.hpp"
 #include "platform/hud.hpp"
 #include "platform/macos.hpp"
 #include "platform/recorder.hpp"
@@ -60,19 +61,37 @@ Language language_or(std::string_view code, Language fallback) {
     return *language;
 }
 
-enum class Owner : uint8_t { none, socket, live };
-
 // The model and the microphone, shared by the socket loop and the live dictation worker.
 struct Engine {
     Transcriber &transcriber;
     Recorder &recorder;
     const Language language;
     std::string vocab_path;
-    std::mutex mutex; // guards all of the above and writes to `owner`
-    std::atomic<Owner> owner{Owner::none};
+    std::mutex mutex; // guards all of the above and fsm_ transitions
 
+  private:
+    DaemonSessionFSM fsm_; // single source of truth; guarded by mutex
+    // Lock-free snapshot updated on every fsm_ transition under mutex for non-blocking hotkey/STATUS checks.
+    std::atomic<SessionState> state_mirror_{SessionState::idle};
+
+  public:
     Engine(Transcriber &t, Recorder &r, Language lang, std::string vocab = {})
         : transcriber(t), recorder(r), language(lang), vocab_path(std::move(vocab)) {}
+
+    SessionEffects transition(SessionEvent event) {
+        const auto fx = fsm_.transition(event);
+        state_mirror_.store(fsm_.state(), std::memory_order_release);
+        return fx;
+    }
+
+    SessionState session_state() const { return fsm_.state(); }
+
+    bool is_recording() const { return state_mirror_.load(std::memory_order_acquire) != SessionState::idle; }
+
+    bool is_live() const {
+        const SessionState s = state_mirror_.load(std::memory_order_acquire);
+        return s == SessionState::live_active || s == SessionState::live_finalizing;
+    }
 
     void log_pass(const char *source, size_t samples, Clock::time_point start) const {
         const auto &timing = transcriber.timing();
@@ -119,7 +138,6 @@ class Live {
     std::mutex mutex_;
     std::condition_variable wake_;
     Request request_ = Request::none; // guarded by mutex_
-    std::atomic<bool> active_{false};
     std::thread thread_;
 
     void post(Request request) {
@@ -205,26 +223,29 @@ class Live {
     void session() {
         {
             const std::lock_guard lock(engine_.mutex);
-            if (engine_.owner.load(std::memory_order_acquire) != Owner::none) {
-                if (hud_)
-                    hud_->set(HudState::error, {{}, "Recorder busy"});
+            const auto fx = engine_.transition(SessionEvent::live_start);
+            if (!fx.accepted) {
+                if (fx.hud_set && hud_)
+                    hud_->set(*fx.hud_set, {{}, fx.error});
                 std::fputs("ane-dictate: live dictation not started: recording for a socket client\n", stderr);
                 return;
             }
             try {
-                engine_.recorder.start(true);
+                if (fx.start_live)
+                    engine_.recorder.start(SampleWindow::Mode::sliding_window);
             } catch (const std::exception &e) {
+                (void)engine_.transition(SessionEvent::abort);
                 if (hud_)
                     hud_->set(HudState::error, {{}, "Microphone unavailable"});
                 std::fprintf(stderr, "ane-dictate: live dictation not started: %s\n", e.what());
                 return;
             }
-            engine_.owner.store(Owner::live, std::memory_order_release);
-        }
-        active_ = true;
-        if (hud_) {
-            hud_->set_session_active(true);
-            hud_->set(HudState::listening);
+            if (hud_) {
+                if (fx.hud_session_active)
+                    hud_->set_session_active(*fx.hud_session_active);
+                if (fx.hud_set)
+                    hud_->set(*fx.hud_set);
+            }
         }
         std::fputs("ane-dictate: live dictation started\n", stderr);
         LiveStream stream;
@@ -255,12 +276,7 @@ class Live {
             bool zero_mic = false;
             {
                 const std::lock_guard lock(engine_.mutex);
-                if (engine_.owner.load(std::memory_order_acquire) != Owner::live) {
-                    active_ = false;
-                    if (hud_) {
-                        hud_->set(HudState::hidden);
-                        hud_->set_session_active(false);
-                    }
+                if (engine_.session_state() != SessionState::live_active) {
                     std::fputs("ane-dictate: live dictation aborted by a socket client\n", stderr);
                     return;
                 }
@@ -324,60 +340,71 @@ class Live {
     }
 
     void cancel(std::string_view error_msg = {}) {
+        SessionEffects fx{};
         {
             const std::lock_guard lock(engine_.mutex);
-            if (engine_.owner.load(std::memory_order_acquire) == Owner::live) {
+            fx = engine_.transition(SessionEvent::live_cancel);
+            if (!fx.accepted)
+                return;
+            if (fx.abort_all)
                 engine_.recorder.abort();
-                engine_.owner.store(Owner::none, std::memory_order_release);
-            }
         }
-        if (active_.exchange(false)) {
-            if (hud_) {
-                if (error_msg.empty())
-                    hud_->set(HudState::cancelled);
-                else
-                    hud_->set(HudState::error, {{}, error_msg});
-                hud_->set_session_active(false);
-            }
-            std::fputs("ane-dictate: live dictation cancelled\n", stderr);
+        if (hud_) {
+            if (!error_msg.empty())
+                hud_->set(HudState::error, {{}, error_msg});
+            else if (fx.hud_set)
+                hud_->set(*fx.hud_set);
+            if (fx.hud_session_active)
+                hud_->set_session_active(*fx.hud_session_active);
         }
+        std::fputs("ane-dictate: live dictation cancelled\n", stderr);
     }
 
     void finish(LiveStream &stream, size_t typed_words) {
         std::vector<float> tail;
         size_t total_samples = 0;
         float peak = 0.f;
+        SessionEffects begin_fx{};
         {
             const std::lock_guard lock(engine_.mutex);
-            if (engine_.owner.load(std::memory_order_acquire) != Owner::live) {
-                active_ = false;
-                if (hud_) {
-                    hud_->set(HudState::hidden);
-                    hud_->set_session_active(false);
-                }
+            begin_fx = engine_.transition(SessionEvent::live_begin_finalize);
+            if (!begin_fx.accepted)
                 return;
+            if (begin_fx.stop_live) {
+                tail = engine_.recorder.stop_from(stream.offset());
+                total_samples = stream.offset() + tail.size();
+                peak = engine_.recorder.peak();
             }
-            tail = engine_.recorder.stop_from(stream.offset());
-            total_samples = stream.offset() + tail.size();
-            peak = engine_.recorder.peak();
-            engine_.owner.store(Owner::none, std::memory_order_release);
         }
         const std::string emitted =
-            stream.finish_with(tail.data(), tail.size(), [this](const std::vector<float> &samples, LiveStream::Pass pass) {
-                      if (hud_)
-                          hud_->set(HudState::finalizing);
-                      const std::lock_guard lock(engine_.mutex);
-                      return engine_.live_words(samples, pass);
-                  }).typed;
+            stream.finish_with(tail.data(), tail.size(),
+                               [this, &begin_fx](const std::vector<float> &samples, LiveStream::Pass pass) {
+                                   if (hud_ && begin_fx.hud_set)
+                                       hud_->set(*begin_fx.hud_set);
+                                   const std::lock_guard lock(engine_.mutex);
+                                   if (engine_.session_state() != SessionState::live_finalizing)
+                                       return std::vector<Word>{};
+                                   return engine_.live_words(samples, pass);
+                               })
+                .typed;
+        if (!engine_.is_live())
+            return;
         const bool typed = type(emitted);
         if (typed)
             typed_words += count_words(emitted, typed_words);
-        if (hud_) {
-            if (typed) // otherwise the Accessibility error stays on show
-                hud_->set(HudState::committing);
-            hud_->set_session_active(false);
+        SessionEffects end_fx{};
+        {
+            const std::lock_guard lock(engine_.mutex);
+            end_fx = engine_.transition(SessionEvent::live_finish_complete);
         }
-        active_ = false;
+        if (!end_fx.accepted)
+            return;
+        if (hud_) {
+            if (typed && end_fx.hud_set) // otherwise the Accessibility error stays on show
+                hud_->set(*end_fx.hud_set);
+            if (end_fx.hud_session_active)
+                hud_->set_session_active(*end_fx.hud_session_active);
+        }
         std::fprintf(stderr, "ane-dictate: live dictation stopped (%.2f s, peak %.4f, %zu word(s))\n",
                      double(total_samples) / sample_rate, double(peak), typed_words);
     }
@@ -399,7 +426,7 @@ class Live {
             post(Request::toggle);
             return true;
         case Hotkey::cancel:
-            if (!active_)
+            if (!engine_.is_live())
                 return false;
             post(Request::cancel);
             return true;
@@ -416,8 +443,7 @@ struct Daemon {
     std::string handle(std::string_view line) {
         const auto [command, rest] = head(trim(line));
         if (command == "STATUS") {
-            std::string status =
-                engine.owner.load(std::memory_order_acquire) != Owner::none ? "OK recording" : "OK idle";
+            std::string status = engine.is_recording() ? "OK recording" : "OK idle";
             // Without the permission the hotkeys do not attach and typed text is dropped.
             if ((hotkeys && !hotkeys->attached()) || !accessibility_trusted())
                 status += " (waiting for Accessibility)";
@@ -442,20 +468,24 @@ struct Daemon {
         }
         const std::lock_guard lock(engine.mutex);
         if (command == "START") {
-            if (engine.owner.load(std::memory_order_acquire) != Owner::none)
-                throw std::runtime_error("already recording");
-            engine.recorder.start();
-            engine.owner.store(Owner::socket, std::memory_order_release);
+            const auto fx = engine.transition(SessionEvent::socket_start);
+            if (!fx.accepted)
+                throw std::runtime_error(std::string(fx.error));
+            try {
+                if (fx.start_socket)
+                    engine.recorder.start(SampleWindow::Mode::unbounded);
+            } catch (...) {
+                (void)engine.transition(SessionEvent::abort);
+                throw;
+            }
             return "OK";
         }
         if (command == "STOP") {
             const auto lang = language_or(rest, engine.language);
-            if (engine.owner.load(std::memory_order_acquire) == Owner::live)
-                throw std::runtime_error("live dictation is running; stop it with the hotkey");
-            if (engine.owner.load(std::memory_order_acquire) != Owner::socket)
-                throw std::runtime_error("not recording");
-            const auto samples = engine.recorder.stop();
-            engine.owner.store(Owner::none, std::memory_order_release);
+            const auto fx = engine.transition(SessionEvent::socket_stop);
+            if (!fx.accepted)
+                throw std::runtime_error(std::string(fx.error));
+            const auto samples = fx.stop_socket ? engine.recorder.stop() : std::vector<float>{};
             if (is_silent(samples)) {
                 std::fprintf(stderr, "ane-dictate: dictation %.2f s: no speech\n",
                              double(samples.size()) / sample_rate);
@@ -464,11 +494,15 @@ struct Daemon {
             return "OK " + engine.transcribe(samples, lang, "dictation");
         }
         if (command == "ABORT") {
-            const bool was_live = engine.owner.load(std::memory_order_acquire) == Owner::live;
-            engine.recorder.abort();
-            engine.owner.store(Owner::none, std::memory_order_release);
-            if (was_live && hud)
-                hud->set(HudState::hidden);
+            const auto fx = engine.transition(SessionEvent::abort);
+            if (fx.abort_all)
+                engine.recorder.abort();
+            if (hud) {
+                if (fx.hud_set)
+                    hud->set(*fx.hud_set);
+                if (fx.hud_session_active)
+                    hud->set_session_active(*fx.hud_session_active);
+            }
             return "OK";
         }
         if (command == "RELOAD_VOCAB") {

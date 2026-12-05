@@ -29,11 +29,10 @@ enum class Backend : uint8_t { parakeet_ane, parakeet_coreml, parakeet_mlx, whis
 enum class Precision : uint8_t { q8, q4 };
 enum class Language : uint8_t { en, de, fr, es, it, nl, pl, detect };
 
+// Parakeet TDT v3 supports 25 European languages; the CLI exposes these 7 until users request more.
 inline constexpr std::array<std::string_view, 7> language_codes{"en", "de", "fr", "es", "it", "nl", "pl"};
 
 inline constexpr size_t sample_rate = audio::sample_rate;
-// The longest recording between the socket commands START and STOP. Live dictation has no such bound.
-inline constexpr size_t max_record_samples = 5 * 60 * sample_rate;
 // Every backend transcribes at most this much audio in one pass (backends with tighter buckets may chunk earlier).
 inline constexpr size_t max_piece_samples = 30 * sample_rate;
 

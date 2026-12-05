@@ -8,15 +8,19 @@
 #include <vector>
 
 namespace dictate {
-// The samples of one recording, addressed by their absolute index since reset(). A bounded window keeps all of them
-// and accepts at most max_record_samples. An unlimited one accepts everything (or, given a cap, everything its reader
-// has not let pile up past it); its reader releases the samples it is done with through discard_before(), so memory
-// follows what is still unread instead of the recording's length.
+// The samples of one recording, addressed by their absolute index since reset(). An unbounded window keeps every
+// sample without cap and ignores discard_before(). A sliding_window accepts everything its reader has not let pile
+// up past max_unread; its reader releases processed samples through discard_before(), so memory follows what is still
+// unread instead of the recording's length.
 class SampleWindow {
+  public:
+    enum class Mode : uint8_t { unbounded, sliding_window };
+
+  private:
     std::vector<float> samples_; // samples_[i] is absolute sample base_ + i
     size_t base_ = 0;
-    size_t limit_ = max_record_samples; // the most samples held at once; 0: no limit
-    bool unlimited_ = false;
+    size_t limit_ = 0; // the most samples held at once in sliding_window mode; 0: no limit
+    Mode mode_ = Mode::unbounded;
 
     size_t rel(size_t abs_sample) const { return abs_sample > base_ ? abs_sample - base_ : 0; }
 
@@ -27,14 +31,14 @@ class SampleWindow {
     static constexpr size_t discard_step = 8 * sample_rate;
 
     // Empties the window and reserves it up front (untouched pages cost nothing), so appending does not reallocate.
-    // `max_unread` > 0 caps how many samples an unlimited window holds at once (a platform that must bound memory
-    // when its reader stalls); 0 leaves it to grow. A bounded window always holds at most max_record_samples.
-    void reset(bool unlimited, size_t max_unread = 0) {
+    // `max_unread` > 0 caps how many samples a sliding_window holds at once (bounds memory when its reader stalls);
+    // 0 leaves it to grow. An unbounded window ignores `max_unread` and holds every sample until stopped.
+    void reset(Mode mode = Mode::unbounded, size_t max_unread = 0) {
         samples_.clear();
         base_ = 0;
-        unlimited_ = unlimited;
-        limit_ = unlimited ? max_unread : max_record_samples;
-        samples_.reserve(!unlimited ? max_record_samples : limit_ ? std::min(limit_, unlimited_reserve) : unlimited_reserve);
+        mode_ = mode;
+        limit_ = mode == Mode::sliding_window ? max_unread : 0;
+        samples_.reserve(limit_ ? std::min(limit_, unlimited_reserve) : unlimited_reserve);
     }
 
     // How many of `n` incoming samples the window takes, with room made for them: what is left of its limit, or all
@@ -83,10 +87,10 @@ class SampleWindow {
         return all;
     }
 
-    // Unlimited windows only: releases the samples before absolute index `abs_sample` once at least discard_step of
+    // Sliding windows only: releases the samples before absolute index `abs_sample` once at least discard_step of
     // them have accumulated, so the window is compacted about every 8 s rather than on every call. Keeps the capacity.
     void discard_before(size_t abs_sample) {
-        if (!unlimited_ || abs_sample < base_ + discard_step)
+        if (mode_ != Mode::sliding_window || abs_sample < base_ + discard_step)
             return;
         const size_t drop = std::min(abs_sample - base_, samples_.size());
         samples_.erase(samples_.begin(), samples_.begin() + std::ptrdiff_t(drop));

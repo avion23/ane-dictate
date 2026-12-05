@@ -243,13 +243,18 @@ target_link_libraries(parakeet-core-test PRIVATE
   dictate_asr $<COMPILE_ONLY:dictate_parakeet_core> $<COMPILE_ONLY:ane::ane_native>)
 add_test(NAME parakeet_core COMMAND parakeet-core-test)
 
+add_executable(session-fsm-test tests/unit/session_fsm_test.cpp)
+target_include_directories(session-fsm-test PRIVATE src)
+target_compile_options(session-fsm-test PRIVATE ${strict_flags})
+add_test(NAME session_fsm COMMAND session-fsm-test)
+
 # transcribe_long() with a model that hears tone bursts: two hours of audio that is never held whole.
 add_executable(long-audio-test tests/unit/long_audio_test.cpp)
 target_compile_options(long-audio-test PRIVATE ${strict_flags})
 target_link_libraries(long-audio-test PRIVATE dictate_asr)
 add_test(NAME long_audio COMMAND long-audio-test)
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv parakeet_core
-  long_audio PROPERTIES LABELS "unit")
+  session_fsm long_audio PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)

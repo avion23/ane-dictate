@@ -43,25 +43,25 @@ int main(int argc, char **argv) {
               "slice_from on idle recorder is empty");
     }
     {
-        // Unlimited window cap (used by Recorder::start(true)) and zero-mic bounded sliding discard.
+        // Sliding window cap (used by Recorder::start(Mode::sliding_window)) and zero-mic bounded sliding discard.
         static_assert(audio::capture_buffer_count == 8);
         static_assert(audio::capture_buffer_samples == audio::sample_rate / 50);
         static_assert(audio::window_cap_samples == 60 * audio::sample_rate);
 
         SampleWindow win;
-        win.reset(true, audio::window_cap_samples);
-        check(win.capacity() >= audio::window_cap_samples, "unlimited recorder reserves window_cap_samples");
+        win.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
+        check(win.capacity() >= audio::window_cap_samples, "sliding recorder reserves window_cap_samples");
 
         // Saturates at window_cap_samples if reader stalls.
         const size_t first_accept = win.accept(audio::window_cap_samples + 1000);
-        check(first_accept == audio::window_cap_samples, "capped unlimited window stops at window_cap_samples");
+        check(first_accept == audio::window_cap_samples, "capped sliding window stops at window_cap_samples");
         for (size_t i = 0; i < first_accept; ++i)
             win.push(0.f);
         check(win.accept(100) == 0 && win.held() == audio::window_cap_samples, "stalled reader cannot grow past cap");
 
         // Sliding discard_before (as in zero-mic Live::session) keeps held samples bounded <= discard_step + 1 s
         // while preserving monotonic absolute end().
-        win.reset(true, audio::window_cap_samples);
+        win.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
         constexpr size_t total = 20 * audio::sample_rate;
         size_t max_held = 0;
         for (size_t fed = 0; fed < total; fed += audio::live_tick_samples) {
@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
 
     Recorder r;
     try {
-        r.start(true);
+        r.start(SampleWindow::Mode::sliding_window);
     } catch (const std::exception &e) {
         std::printf("recorder-test: skipped, no input device: %s\n", e.what());
         return 77;

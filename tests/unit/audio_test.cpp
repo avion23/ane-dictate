@@ -335,23 +335,24 @@ int main() {
         };
         constexpr size_t tick = sample_rate / 5, block = sample_rate / 25;
 
-        // Bounded (socket START/STOP): everything is kept up to max_record_samples, nothing is ever discarded.
-        SampleWindow bounded;
-        bounded.reset(false);
-        check(feed(bounded, max_record_samples - 10) == max_record_samples - 10, "bounded window accepts up to the limit");
-        check(feed(bounded, 100) == 10 && feed(bounded, 100) == 0, "bounded window drops audio past the limit");
-        bounded.discard_before(max_record_samples);
-        check(bounded.held() == max_record_samples, "bounded window ignores discard_before");
-        const auto all = bounded.take_from(0);
-        check(all.size() == max_record_samples && all[12345] == value(12345) && bounded.held() == 0,
-              "bounded window returns the whole recording");
+        // Unbounded (socket START/STOP): everything past 5 minutes is kept, nothing is ever discarded.
+        constexpr size_t over_five_minutes = 5 * 60 * sample_rate + sample_rate;
+        SampleWindow unbounded;
+        unbounded.reset(SampleWindow::Mode::unbounded);
+        check(feed(unbounded, over_five_minutes) == over_five_minutes, "unbounded window accepts >5 minutes");
+        unbounded.discard_before(over_five_minutes);
+        check(unbounded.held() == over_five_minutes && unbounded.base() == 0,
+              "unbounded window ignores discard_before");
+        const auto all = unbounded.take_from(0);
+        check(all.size() == over_five_minutes && all[12345] == value(12345) && all.back() == value(over_five_minutes - 1) &&
+                  unbounded.held() == 0,
+              "unbounded window returns the whole recording");
 
-        // Unlimited (live dictation): 20 minutes through a reader that keeps a 22 s window, well past the old
-        // 5 minute stop, with memory staying at the 64 s reserve.
+        // Sliding window (live dictation): 20 minutes through a reader that keeps a 22 s window, with memory staying at
+        // the 64 s reserve.
         SampleWindow live;
-        live.reset(true);
-        check(live.capacity() >= SampleWindow::unlimited_reserve && live.capacity() < max_record_samples / 2,
-              "unlimited window reserves 64 s, not 5 minutes");
+        live.reset(SampleWindow::Mode::sliding_window);
+        check(live.capacity() == SampleWindow::unlimited_reserve, "sliding window reserves 64 s");
         const size_t reserved = live.capacity();
         constexpr size_t total = 20 * 60 * sample_rate, window = 22 * sample_rate;
         size_t offset = 0, worst_held = 0;
@@ -366,10 +367,10 @@ int main() {
             live.discard_before(offset);
             worst_held = std::max(worst_held, live.held());
         }
-        check(exact, "unlimited window addresses samples by absolute index across discards");
-        check(live.end() == total, "unlimited window never drops audio");
-        check(worst_held <= window + SampleWindow::discard_step + tick, "unlimited window holds window + one step");
-        check(live.capacity() == reserved, "unlimited window never reallocates while its reader keeps up");
+        check(exact, "sliding window addresses samples by absolute index across discards");
+        check(live.end() == total, "sliding window never drops audio");
+        check(worst_held <= window + SampleWindow::discard_step + tick, "sliding window holds window + one step");
+        check(live.capacity() == reserved, "sliding window never reallocates while its reader keeps up");
 
         // Below one step nothing moves; an index before the oldest held sample clamps to it.
         const size_t before = live.held();
@@ -384,20 +385,20 @@ int main() {
 
         // A reader that stalls: the window grows instead of losing audio, and discarding past the end empties it.
         SampleWindow stalled;
-        stalled.reset(true);
+        stalled.reset(SampleWindow::Mode::sliding_window);
         check(feed(stalled, 100 * sample_rate) == 100 * sample_rate && stalled.held() == 100 * sample_rate,
-              "unlimited window grows past its reserve rather than drop audio");
+              "sliding window grows past its reserve rather than drop audio");
         stalled.discard_before(stalled.end() + 1000);
         check(stalled.held() == 0 && stalled.end() == 100 * sample_rate, "discard_before past the end");
         check(feed(stalled, 3) == 3 && stalled.snapshot(100 * sample_rate).front() == value(100 * sample_rate),
               "window continues at the right index after a full discard");
-        check(stalled.base() == 100 * sample_rate && bounded.base() == 0, "base is the oldest absolute index held");
+        check(stalled.base() == 100 * sample_rate && unbounded.base() == 0, "base is the oldest absolute index held");
 
-        // Unlimited with a cap on what is unread: the reserve is the cap when that is smaller, a stalled reader makes
+        // Sliding window with a cap on what is unread: the reserve is the cap when that is smaller, a stalled reader makes
         // it saturate instead of grow, and what the reader releases is room again.
         constexpr size_t cap = 10 * sample_rate;
         SampleWindow capped;
-        capped.reset(true, cap);
+        capped.reset(SampleWindow::Mode::sliding_window, cap);
         check(capped.capacity() >= cap && capped.capacity() < SampleWindow::unlimited_reserve,
               "capped window reserves its cap, not 64 s");
         const size_t cap_reserved = capped.capacity();
@@ -418,22 +419,22 @@ int main() {
         // A cap above the 64 s reserve: the window grows up to it, exactly, and no further.
         constexpr size_t wide = 70 * sample_rate;
         SampleWindow growing;
-        growing.reset(true, wide);
+        growing.reset(SampleWindow::Mode::sliding_window, wide);
         check(growing.capacity() >= SampleWindow::unlimited_reserve && growing.capacity() < wide,
               "a cap above the reserve starts at the reserve");
         check(feed(growing, wide + 5) == wide && growing.held() == wide && growing.capacity() == wide &&
                   feed(growing, 1) == 0,
               "growth stops at max_unread");
 
-        // The cap belongs to unlimited windows: a bounded one keeps its own limit, and 0 means no cap.
+        // The cap belongs to sliding windows: an unbounded one ignores max_unread, and 0 leaves a sliding window uncapped.
         SampleWindow plain;
-        plain.reset(false, 100);
-        check(feed(plain, 1000) == 1000, "max_unread does not bound a bounded window");
-        plain.reset(true, 0);
+        plain.reset(SampleWindow::Mode::unbounded, 100);
+        check(feed(plain, 1000) == 1000, "max_unread does not bound an unbounded window");
+        plain.reset(SampleWindow::Mode::sliding_window, 0);
         check(plain.held() == 0 && plain.base() == 0 && feed(plain, 70 * sample_rate) == 70 * sample_rate,
-              "max_unread 0 leaves an unlimited window unbounded");
+              "max_unread 0 leaves a sliding window uncapped");
 
-        // append_sanitized: accept() and the sanitizing append in one step, for all three kinds of window.
+        // append_sanitized: accept() and the sanitizing append in one step, for all window modes.
         const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
         const float raw[] = {0.25f, nan, 2.f, -3.f, inf, -inf, -0.5f};
         constexpr size_t raw_n = sizeof raw / sizeof raw[0];
@@ -441,9 +442,9 @@ int main() {
             const float want[] = {0.25f, 0.f, 1.f, -1.f, 1.f, -1.f, -0.5f};
             return std::equal(p, p + n, want);
         };
-        for (const bool unlimited : {false, true}) {
+        for (const auto mode : {SampleWindow::Mode::unbounded, SampleWindow::Mode::sliding_window}) {
             SampleWindow w;
-            w.reset(unlimited);
+            w.reset(mode);
             size_t kept = 99;
             const float *first = w.append_sanitized(raw, raw_n, kept);
             check(kept == raw_n && w.held() == raw_n && sanitized(first, kept), "append_sanitized appends clean samples");
@@ -455,7 +456,7 @@ int main() {
             check(kept == 0 && w.held() == raw_n + 3, "append_sanitized of nothing");
         }
         SampleWindow tight;
-        tight.reset(true, raw_n + 2);
+        tight.reset(SampleWindow::Mode::sliding_window, raw_n + 2);
         size_t kept = 0;
         (void)tight.append_sanitized(raw, raw_n, kept);
         const float *clipped = tight.append_sanitized(raw, raw_n, kept);
@@ -463,12 +464,6 @@ int main() {
               "append_sanitized keeps what the cap leaves room for");
         (void)tight.append_sanitized(raw, raw_n, kept);
         check(kept == 0 && tight.held() == raw_n + 2, "append_sanitized on a full window appends nothing");
-        SampleWindow full;
-        full.reset(false);
-        check(feed(full, max_record_samples - 4) == max_record_samples - 4, "bounded window filled to 4 short");
-        const float *last = full.append_sanitized(raw, raw_n, kept);
-        check(kept == 4 && full.held() == max_record_samples && sanitized(last, kept),
-              "append_sanitized stops at max_record_samples");
     }
 
     {

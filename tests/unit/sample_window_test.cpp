@@ -1,5 +1,5 @@
-// dictate::SampleWindow as an unlimited recording under a reader-stall cap (audio::window_cap_samples, the 60 s the
-// iOS host passes): compaction behind the stream offset, saturation at the cap, and sanitized ingress.
+// dictate::SampleWindow in sliding_window (under a reader-stall cap audio::window_cap_samples) and unbounded modes:
+// compaction behind the stream offset, saturation at the cap, sanitized ingress, and >5 minute unbounded capture.
 #include "core/sample_window.hpp"
 
 #include <algorithm>
@@ -38,7 +38,7 @@ int main() {
 
     {
         SampleWindow w;
-        w.reset(true, kCapacity);
+        w.reset(SampleWindow::Mode::sliding_window, kCapacity);
         check(w.base() == 0 && w.end() == 0 && w.snapshot(0).empty() && w.snapshot(123).empty(), "empty window");
         size_t kept = 7;
         w.append_sanitized(nullptr, 0, kept);
@@ -52,7 +52,7 @@ int main() {
     // cap, every window bit-identical to the recording, the buffer never past its bound.
     {
         SampleWindow w;
-        w.reset(true, kCapacity);
+        w.reset(SampleWindow::Mode::sliding_window, kCapacity);
         const size_t chunk = sample_rate / 10, total = 20 * 60 * sample_rate, lag = 3 * sample_rate;
         size_t recorded = 0, max_held = 0, compactions = 0;
         bool all_kept = true, windows_match = true, base_monotone = true;
@@ -88,7 +88,7 @@ int main() {
     // A committed prefix strictly below discard_step stays; reaching discard_step releases it.
     {
         SampleWindow w;
-        w.reset(true, kCapacity);
+        w.reset(SampleWindow::Mode::sliding_window, kCapacity);
         const auto in = chunk_at(0, 10 * sample_rate);
         size_t kept = 0;
         w.append_sanitized(in.data(), in.size(), kept);
@@ -102,10 +102,33 @@ int main() {
         check(w.base() == w.end() && w.snapshot(w.end()).empty(), "an offset past the end drops no more than is held");
     }
 
+    // Unbounded (socket START/STOP): records > 5 minutes (> 4,800,000 samples) without truncation, ignores
+    // discard_before(), and returns every sample intact from take_from(0).
+    {
+        SampleWindow w;
+        w.reset(SampleWindow::Mode::unbounded);
+        constexpr size_t over_five_min = 5 * 60 * sample_rate + sample_rate; // 4,816,000 samples
+        constexpr size_t step = sample_rate;
+        size_t kept_total = 0;
+        for (size_t offset = 0; offset < over_five_min; offset += step) {
+            const auto in = chunk_at(offset, step);
+            size_t kept = 0;
+            w.append_sanitized(in.data(), in.size(), kept);
+            kept_total += kept;
+        }
+        w.discard_before(over_five_min);
+        check(kept_total == over_five_min && w.held() == over_five_min && w.base() == 0,
+              "unbounded window keeps >5 minutes without truncation and ignores discard_before");
+        const auto all = w.take_from(0);
+        check(all.size() == over_five_min && all.front() == sample_at(0) && all.back() == sample_at(over_five_min - 1) &&
+                  w.held() == 0,
+              "unbounded take_from(0) returns all >5 minutes of audio intact");
+    }
+
     // Saturation: with no commits the buffer fills to capacity, drops the newest samples, and recovers after a commit.
     {
         SampleWindow w;
-        w.reset(true, kCapacity);
+        w.reset(SampleWindow::Mode::sliding_window, kCapacity);
         const auto in = chunk_at(0, sample_rate);
         size_t kept = 0, recorded = 0;
         for (size_t s = 0; s < kCapacitySeconds + 30; ++s) { // one second at a time, 30 s past the cap
@@ -123,7 +146,7 @@ int main() {
     // Non-finite capture samples are sanitized on the way in.
     {
         SampleWindow w;
-        w.reset(true, kCapacity);
+        w.reset(SampleWindow::Mode::sliding_window, kCapacity);
         const float bad[4] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
                               -std::numeric_limits<float>::infinity(), 0.25f};
         size_t kept = 0;

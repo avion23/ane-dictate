@@ -357,16 +357,16 @@ void doctor(const Args &a) {
 }
 
 // The transcript of `input` from the warm daemon, if one is running and takes the file: it reads mono 16 kHz WAV
-// of up to max_record_samples, whole into its memory and with dictation waiting meanwhile. nullopt for anything else.
+// up to daemon_inline_wav_max_bytes whole into its memory and with dictation waiting meanwhile. nullopt for anything else.
 std::optional<std::string> daemon_transcript(const Args &a, const std::string &input, const std::string &lang) {
     std::error_code ec;
     const fs::path file(input);
     std::string ext = file.extension().string();
     for (char &c : ext)
         c = char(std::tolower(static_cast<unsigned char>(c)));
-    // 16-bit and float samples alike fit under this; a larger file is transcribed here, in constant memory.
-    constexpr uintmax_t most_bytes = dictate::max_record_samples * sizeof(float) + 4096;
-    if (ext != ".wav" || !fs::is_regular_file(file, ec) || fs::file_size(file, ec) > most_bytes)
+    // Larger files fall back to local streaming transcription in constant memory.
+    constexpr uintmax_t daemon_inline_wav_max_bytes = 64ULL * 1024 * 1024;
+    if (ext != ".wav" || !fs::is_regular_file(file, ec) || fs::file_size(file, ec) > daemon_inline_wav_max_bytes)
         return std::nullopt;
     char resolved[PATH_MAX];
     if (!realpath(input.c_str(), resolved))

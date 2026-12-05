@@ -66,14 +66,14 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
         AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
 }
 
-void Recorder::start(bool unlimited) {
+void Recorder::start(SampleWindow::Mode mode) {
     if (recording_)
         throw std::runtime_error("already recording");
     {
         const std::lock_guard lock(mutex_);
         // Reserved here so the callback does not reallocate: an exact reserve per buffer there copied everything
         // recorded so far every 20 ms.
-        samples_.reset(unlimited, audio::window_cap_samples);
+        samples_.reset(mode, mode == SampleWindow::Mode::sliding_window ? audio::window_cap_samples : 0);
     }
     filter_.reset();
     peak_.store(0.f, std::memory_order_relaxed);

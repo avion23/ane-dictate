@@ -14,9 +14,10 @@
 
 namespace dictate {
 // Records the default input device as 16 kHz mono PCM16 into float samples in [-1, 1), addressed by their absolute
-// index since start(). A bounded recording drops audio beyond max_record_samples; an unlimited one drops none and
-// relies on discard_before() to stay small (see SampleWindow). Not movable: the AudioQueue callback holds `this`.
-// A reader sleeps in wait_for() until the callback has delivered the sample it asks for: no polling, no extra thread.
+// index since start(). An unbounded recording keeps every sample without cap; a sliding_window drops none while its
+// reader keeps up and relies on discard_before() to stay small (see SampleWindow). Not movable: the AudioQueue callback
+// holds `this`. A reader sleeps in wait_for() until the callback has delivered the sample it asks for: no polling, no
+// extra thread.
 class Recorder {
     struct Close {
         void operator()(AudioQueueRef queue) const;
@@ -48,7 +49,7 @@ class Recorder {
     float peak() const { return peak_.load(std::memory_order_relaxed); }
 
     // Throws std::runtime_error if already recording or the input queue cannot start.
-    void start(bool unlimited = false);
+    void start(SampleWindow::Mode mode = SampleWindow::Mode::unbounded);
     // Stops and returns every sample still held; empty if not recording.
     std::vector<float> stop() { return stop_from(0); }
     // Stops and returns the samples from absolute index `from` on; empty if not recording or fewer were recorded.
