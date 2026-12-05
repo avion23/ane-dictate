@@ -6,6 +6,7 @@
 #include "asr/parakeet/hotwords.hpp"
 #include "asr/parakeet/mil_blob.hpp"
 #include "asr/parakeet/mil_ir.hpp"
+#include "asr/parakeet/parakeet_coreml.hpp"
 #include "asr/whistle/frontend.cpp"
 
 #include <ane/ane.h>
@@ -1864,6 +1865,55 @@ void test_bpe_and_hotword_trie() {
         std::filesystem::remove(tmp_vocab);
     }
 }
+
+// Which encoder models a CoreML bundle needs depends on the buckets asked for. The models here are empty directories:
+// Core ML refuses them, and the error names the one the backend chose to load.
+void test_coreml_bundle_resolution() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "ane-dictate-coreml-bundle-test";
+    const fs::path bundle = root / "coreml_q8";
+    fs::remove_all(root);
+    fs::create_directories(bundle);
+    std::ofstream(bundle / "cpu_head.safetensors") << "not a safetensors file";
+    const auto load_error = [&](dictate::CoreMLBuckets buckets) -> std::string {
+        try {
+            (void)dictate::make_parakeet_coreml_transcriber(root.string(), dictate::Precision::q8, buckets);
+        } catch (const std::runtime_error &e) {
+            return e.what();
+        }
+        return "loaded";
+    };
+    const auto has = [](const std::string &text, const std::string &part) {
+        return text.find(part) != std::string::npos;
+    };
+    using dictate::CoreMLBuckets;
+
+    // The small bucket's model alone serves neither set.
+    fs::create_directories(bundle / "encoder_t32.mlmodelc");
+    check(has(load_error(CoreMLBuckets::both), "missing " + (bundle / "encoder_t112.mlmodelc").string()),
+          "both buckets: encoder_t112 reported missing");
+    check(has(load_error(CoreMLBuckets::large_only), "missing " + (bundle / "encoder_t112.mlmodelc").string()),
+          "large bucket: encoder_t112 reported missing");
+    fs::remove_all(bundle / "encoder_t32.mlmodelc");
+
+    // The large bucket's model alone is a whole bundle for the large bucket only.
+    fs::create_directories(bundle / "encoder_t112.mlmodelc");
+    check(has(load_error(CoreMLBuckets::both), "missing " + (bundle / "encoder_t32.mlmodelc").string()),
+          "both buckets: encoder_t32 reported missing");
+    check(has(load_error(CoreMLBuckets::large_only), "failed to load " + (bundle / "encoder_t112.mlmodelc").string()),
+          "large bucket: encoder_t112 loads without encoder_t32");
+
+    // Beside a shared model, both buckets take the shared one and the large bucket alone its fixed-shape model.
+    fs::create_directories(bundle / "encoder.mlmodelc");
+    check(has(load_error(CoreMLBuckets::both), "failed to load " + (bundle / "encoder.mlmodelc").string()),
+          "both buckets: the shared model before the pair");
+    check(has(load_error(CoreMLBuckets::large_only), "failed to load " + (bundle / "encoder_t112.mlmodelc").string()),
+          "large bucket: the fixed-shape model before the shared one");
+    fs::remove_all(bundle / "encoder_t112.mlmodelc");
+    check(has(load_error(CoreMLBuckets::large_only), "failed to load " + (bundle / "encoder.mlmodelc").string()),
+          "large bucket: the shared model without a fixed-shape one");
+    fs::remove_all(root);
+}
 } // namespace
 
 // Runs every test, or only the one named by the first argument.
@@ -1895,6 +1945,7 @@ int main(int argc, char **argv) {
         {"backend", test_backend},
         {"vocab_config", test_vocab_config},
         {"bpe_and_hotword_trie", test_bpe_and_hotword_trie},
+        {"coreml_bundle_resolution", test_coreml_bundle_resolution},
     };
     int failed = 0;
     for (const auto &[name, test] : tests) {

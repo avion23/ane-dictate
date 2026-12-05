@@ -17,6 +17,7 @@
 #include <exception>
 #include <filesystem>
 #include <mach/vm_page_size.h>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -48,45 +49,60 @@ std::string ns_error_str(NSError *error) {
 // in one input, the weights on disk once), or the two fixed-shape models of earlier exports.
 enum class Layout : uint8_t { shared, separate };
 
-struct ResolvedPaths {
-    fs::path bundle_dir;
+struct EncoderFiles {
     Layout layout;
-    fs::path t32_mlmodelc; // both name encoder.mlmodelc in a shared bundle
+    std::optional<fs::path> t32_mlmodelc; // encoder.mlmodelc, as t112_mlmodelc, in a shared bundle
     fs::path t112_mlmodelc;
+};
+
+struct ResolvedPaths {
+    EncoderFiles encoder;
     fs::path weights_path;
     fs::path vocab_path;
 };
 
-bool has_shared_encoder(const fs::path &dir) {
+// The models in `dir` that serve `buckets`, if it holds them. For both buckets the shared model before the pair:
+// the weights on disk once, and the same first load. For the large bucket alone its fixed-shape model first, which
+// is one compilation where the shared model is two.
+std::optional<EncoderFiles> find_encoder(const fs::path &dir, CoreMLBuckets buckets) {
     std::error_code ec;
-    return fs::is_directory(dir / "encoder.mlmodelc", ec);
+    const fs::path shared = dir / "encoder.mlmodelc", t32 = dir / "encoder_t32.mlmodelc",
+                   t112 = dir / "encoder_t112.mlmodelc";
+    const bool has_shared = fs::is_directory(shared, ec), has_t32 = fs::is_directory(t32, ec),
+               has_t112 = fs::is_directory(t112, ec);
+    const auto separate = [&] {
+        return EncoderFiles{Layout::separate, has_t32 ? std::optional<fs::path>(t32) : std::nullopt, t112};
+    };
+    switch (buckets) {
+    case CoreMLBuckets::both:
+        if (has_shared)
+            return EncoderFiles{Layout::shared, shared, shared};
+        if (has_t32 && has_t112)
+            return separate();
+        return std::nullopt;
+    case CoreMLBuckets::large_only:
+        if (has_t112)
+            return separate();
+        if (has_shared)
+            return EncoderFiles{Layout::shared, shared, shared};
+        return std::nullopt;
+    }
+    throw std::invalid_argument("unknown bucket set");
 }
 
-bool has_both_encoders(const fs::path &dir) {
-    std::error_code ec;
-    return fs::is_directory(dir / "encoder_t32.mlmodelc", ec) &&
-           fs::is_directory(dir / "encoder_t112.mlmodelc", ec);
-}
-
-ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision precision) {
+ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
     const std::string tag = precision_tag(precision);
     const fs::path root(model_dir);
     const fs::path sub = root / ("coreml_" + tag);
 
-    // The precision's own directory before the model directory itself, and in each the shared model before the pair.
-    fs::path bundle_dir;
-    Layout layout = Layout::shared;
-    if (has_shared_encoder(sub)) {
-        bundle_dir = sub;
-    } else if (has_both_encoders(sub)) {
-        bundle_dir = sub;
-        layout = Layout::separate;
-    } else if (has_shared_encoder(root)) {
+    // The precision's own directory before the model directory itself.
+    fs::path bundle_dir = sub;
+    std::optional<EncoderFiles> encoder = find_encoder(sub, buckets);
+    if (!encoder) {
         bundle_dir = root;
-    } else if (has_both_encoders(root)) {
-        bundle_dir = root;
-        layout = Layout::separate;
-    } else {
+        encoder = find_encoder(root, buckets);
+    }
+    if (!encoder) {
         // Half of a pair names the model that is missing; otherwise the model a fresh export writes.
         std::error_code ec;
         fs::path missing = sub / "encoder.mlmodelc";
@@ -122,15 +138,7 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
     if (!fs::is_regular_file(vocab_path, ec) && fs::is_regular_file(root / "tokenizer.vocab", ec))
         vocab_path = root / "tokenizer.vocab";
 
-    const bool shared = layout == Layout::shared;
-    return {
-        bundle_dir,
-        layout,
-        bundle_dir / (shared ? "encoder.mlmodelc" : "encoder_t32.mlmodelc"),
-        bundle_dir / (shared ? "encoder.mlmodelc" : "encoder_t112.mlmodelc"),
-        weights_path,
-        vocab_path,
-    };
+    return {std::move(*encoder), weights_path, vocab_path};
 }
 
 MLMultiArray *make_fp16_array(int channels, int cap) {
@@ -353,23 +361,27 @@ void read_output_enc(MLMultiArray *arr, int valid_t, std::vector<float> &enc_row
 struct LoadedCoreML {
     MelFrontend mel;
     CpuHead head;
-    std::array<CoreMLBucket, 2> buckets;
+    std::optional<CoreMLBucket> small; // absent: the large bucket takes every window
+    CoreMLBucket large;
     std::vector<std::string> pieces;
 };
 
-LoadedCoreML load_coreml(const std::string &model_dir, Precision precision) {
+LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
     @autoreleasepool {
-        const ResolvedPaths paths = resolve_coreml_paths(model_dir, precision);
-        // The CPU head (87 MB read and quantized) and the two CoreML models load independently, so they load side by
-        // side: two on GCD workers, the large bucket here. A block must not leak a C++ exception into GCD, and this
-        // frame must outlive the blocks that write into it, so every task records its failure and the group is
-        // always waited for. A failed load then releases whatever the other tasks loaded as the locals go out of scope.
+        const ResolvedPaths paths = resolve_coreml_paths(model_dir, precision, buckets);
+        // The CPU head (87 MB read and quantized) and the CoreML models load independently, so they load side by
+        // side: the head and the small bucket, where there is one, on GCD workers, the large bucket here. Side by
+        // side saves no compilation, which the system does one model at a time, only the 60 ms of a cached load. A
+        // block must not leak a C++ exception into GCD, and this frame must outlive the blocks that write into it,
+        // so every task records its failure and the group is always waited for. A failed load then releases whatever
+        // the other tasks loaded as the locals go out of scope. Of several failures the encoder's is reported.
         CpuHead head;
-        std::array<CoreMLBucket, 2> buckets;
-        std::array<std::exception_ptr, 3> errors;
+        std::optional<CoreMLBucket> small;
+        CoreMLBucket large;
+        std::array<std::exception_ptr, 3> errors; // large bucket, small bucket, head
         const ResolvedPaths *const p = &paths;
         CpuHead *const head_out = &head;
-        CoreMLBucket *const bucket_out = buckets.data();
+        std::optional<CoreMLBucket> *const small_out = &small;
         std::exception_ptr *const error_out = errors.data();
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
@@ -377,22 +389,29 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision) {
             try {
                 *head_out = load_cpu_head(p->weights_path.string());
             } catch (...) {
-                error_out[0] = std::current_exception();
+                error_out[2] = std::current_exception();
             }
         });
-        dispatch_group_async(group, queue, ^{
-            @autoreleasepool {
-                try {
-                    bucket_out[0] = make_bucket(p->t32_mlmodelc, bucket_small, p->layout);
-                } catch (...) {
-                    error_out[1] = std::current_exception();
+        switch (buckets) {
+        case CoreMLBuckets::both:
+            dispatch_group_async(group, queue, ^{
+                @autoreleasepool {
+                    try {
+                        // find_encoder() returns no pair without its encoder_t32.
+                        *small_out = make_bucket(p->encoder.t32_mlmodelc.value(), bucket_small, p->encoder.layout);
+                    } catch (...) {
+                        error_out[1] = std::current_exception();
+                    }
                 }
-            }
-        });
+            });
+            break;
+        case CoreMLBuckets::large_only:
+            break;
+        }
         try {
-            buckets[1] = make_bucket(paths.t112_mlmodelc, bucket_large, paths.layout);
+            large = make_bucket(paths.encoder.t112_mlmodelc, bucket_large, paths.encoder.layout);
         } catch (...) {
-            errors[2] = std::current_exception();
+            errors[0] = std::current_exception();
         }
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
         for (const auto &error : errors)
@@ -401,7 +420,8 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision) {
         return LoadedCoreML{
             MelFrontend{},
             std::move(head),
-            std::move(buckets),
+            std::move(small),
+            std::move(large),
             read_pieces(paths.vocab_path.string()),
         };
     }
@@ -410,14 +430,15 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision) {
 class ParakeetCoreML final : public ParakeetBackend {
     MelFrontend mel_;
     Subsampling sub_;
-    std::array<CoreMLBucket, 2> buckets_;
+    std::optional<CoreMLBucket> small_;
+    CoreMLBucket large_;
     MelScratch mel_scratch_;
     Subsampling::Scratch sub_scratch_;
     std::vector<float> enc_row_;
 
     explicit ParakeetCoreML(LoadedCoreML &&loaded)
         : ParakeetBackend(std::move(loaded.head.decoder), std::move(loaded.pieces)), mel_(std::move(loaded.mel)),
-          sub_(std::move(loaded.head.sub)), buckets_(std::move(loaded.buckets)),
+          sub_(std::move(loaded.head.sub)), small_(std::move(loaded.small)), large_(std::move(loaded.large)),
           enc_row_(size_t(bucket_large) * size_t(joint_dim), 0.f) {}
 
   protected:
@@ -437,7 +458,7 @@ class ParakeetCoreML final : public ParakeetBackend {
         if (valid_t > bucket_large)
             throw std::runtime_error("parakeet-coreml: chunk exceeded bucket capacity");
 
-        CoreMLBucket &b = valid_t <= bucket_small ? buckets_[0] : buckets_[1];
+        CoreMLBucket &b = small_ && valid_t <= bucket_small ? *small_ : large_;
 
         @autoreleasepool {
             // A failed write leaves columns up to the larger extent in an unknown state, so that is what is recorded
@@ -473,16 +494,17 @@ class ParakeetCoreML final : public ParakeetBackend {
     }
 
   public:
-    ParakeetCoreML(const std::string &model_dir, Precision precision)
-        : ParakeetCoreML(load_coreml(model_dir, precision)) {}
+    ParakeetCoreML(const std::string &model_dir, Precision precision, CoreMLBuckets buckets)
+        : ParakeetCoreML(load_coreml(model_dir, precision, buckets)) {}
 
     const char *encoder_device() const override { return "ANE (CoreML)"; }
 };
 
 } // namespace
 
-std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string &model_dir, Precision precision) {
-    return std::make_unique<ParakeetCoreML>(model_dir, precision);
+std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string &model_dir, Precision precision,
+                                                              CoreMLBuckets buckets) {
+    return std::make_unique<ParakeetCoreML>(model_dir, precision, buckets);
 }
 
 CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision,
@@ -491,8 +513,11 @@ CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Preci
         throw std::invalid_argument("parakeet-coreml: unknown bucket '" + bucket + "' (encoder_t32 or encoder_t112)");
     if (@available(macOS 14.4, iOS 17.4, *)) {
         @autoreleasepool {
-            const auto paths = resolve_coreml_paths(model_dir, precision);
-            const fs::path &mlmodelc = bucket == "encoder_t32" ? paths.t32_mlmodelc : paths.t112_mlmodelc;
+            const EncoderFiles encoder = resolve_coreml_paths(model_dir, precision, default_coreml_buckets).encoder;
+            if (bucket == "encoder_t32" && !encoder.t32_mlmodelc)
+                throw std::runtime_error("parakeet-coreml: no encoder_t32.mlmodelc beside " +
+                                         encoder.t112_mlmodelc.string());
+            const fs::path &mlmodelc = bucket == "encoder_t32" ? *encoder.t32_mlmodelc : encoder.t112_mlmodelc;
             NSString *ns_path = [NSString stringWithUTF8String:mlmodelc.c_str()];
             NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
             MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
