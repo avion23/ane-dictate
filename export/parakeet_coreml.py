@@ -197,7 +197,7 @@ def compute_outlier_sets(weights: dict[str, np.ndarray], precision: str) -> tupl
     their thresholds and forced-FP16 predicate from `ane_weights.policy`.
     """
     if precision not in ("q8", "q4"):
-        return set(), set()
+        raise ValueError(f"unsupported precision: {precision}")
     linear_ops_f32: dict[str, np.ndarray] = {}
     q8_outliers: set[str] = set()
     for i in range(LAYERS):
@@ -598,8 +598,6 @@ def compress_model(
     *,
     weight_threshold: int = 2048,
 ) -> ct.models.MLModel:
-    if precision == "fp16":
-        return mlmodel
     compressed = _compress_weights(
         mlmodel, precision, linear_ops_f32, dw_op_names, q8_outliers, q4_outliers, weight_threshold
     )
@@ -751,7 +749,7 @@ def main() -> None:
         default=None,
         help="Output directory (default: <model>/coreml_<precision>)",
     )
-    ap.add_argument("--precision", choices=["fp16", "q8", "q4"], default="q8")
+    ap.add_argument("--precision", choices=["q8", "q4"], default="q8")
     ap.add_argument(
         "--fast-ane",
         action="store_true",
