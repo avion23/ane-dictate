@@ -270,7 +270,7 @@ endif()
 find_program(UV_EXECUTABLE uv)
 if(UV_EXECUTABLE)
   add_test(NAME pytest
-    COMMAND ${UV_EXECUTABLE} run --extra dev pytest -q tests/python
+    COMMAND ${UV_EXECUTABLE} run pytest -q tests/python
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(pytest PROPERTIES LABELS "python" TIMEOUT 1800)
 else()

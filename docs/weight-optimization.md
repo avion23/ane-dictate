@@ -26,7 +26,7 @@ $$
 \end{aligned}
 $$
 
-The lag penalty applies only when `eval-stream` measures commit lag (`mean_lag_s` is `None` in MLX evaluation, where `live_norm_wer_pct` repeats `batch_norm_wer_pct`). Fitness values are only compared within the same backend (`mlx` vs. `eval-stream`).
+The lag penalty applies only when `eval-stream` measures commit lag (`mean_lag_s` is `None` in MLX evaluation, where `live_norm_wer_pct` repeats `batch_norm_wer_pct`). Fitness values are only compared within the same backend (`mlx` vs. `eval-stream`): the MLX evaluation decodes every clip without `LiveStream`'s voice-activity gate and without `is_hesitation`, so the non-speech tokens and filler words that dominate its loss (`57` and `20` on the stock checkpoint) have no counterpart in an `eval-stream` score. With `--eval-stream-bin`, Stage 0 therefore records a second `BASELINE` row, `stock_baseline / export_q8` (`_stock_on_device_baseline`): the source exported with the Stage 5 flags and scored by the same `eval-stream` run, the only row the Stage 5 exports may be compared with. `format_summary_table` prints those scores on their own line (`on_device_fitness`).
 
 | Gate | Stage | Fitness Tolerance | Max Loss Increase | Hard Invariants (`decide`) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -58,6 +58,22 @@ Recorded on `model.stock.safetensors` (`epochs=2`, `lr=2e-5`, `batch_size=4`, `n
 
 *(Stages 0–5a measure MLX greedy decoding without C++ `LiveStream` VAD or `is_hesitation`; Stage 5 exports measure end-to-end `parakeet-coreml` execution via `eval-stream`, with `punct_f1 = 75.0%`, `mean_lag_s = 0.839 s` on `q8`, and `0.788 s` on `q4`.)*
 
+#### Same-Backend Comparison (`eval-stream`, the Bundle's `90` Clips)
+
+The recorded run above predates Stage 0's on-device row, so its `0.2980` (MLX) and `7.38` (`eval-stream`) are on different scales. Measured afterwards with one `eval-stream` build (2026-12-05), stock against the published checkpoint on each backend; the first row is `_stock_on_device_baseline` itself (the source exported with `--fast-ane --gptq`, `1,733 / 1,733` ANE ops, `857 s`):
+
+| Backend | Weights | Fitness | Loss | Live / Batch / Quiet WER% | Non-speech words (live / batch) | Fillers (live) | Mean lag |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `parakeet-coreml:q8` | stock (Stage 0 `export_q8`) | `2.493` | `39.110` | `3.72 / 2.17 / 3.50` | `4` / – | `2` | `0.456 s` |
+| `parakeet-coreml:q8` | published | **`8.044`** | `11.432` | `3.25 / 2.17 / 1.40` | `0 / 8` | `0` | `0.519 s` |
+| `parakeet-coreml:q4` | published | `6.810` | `13.685` | `3.41 / 2.17 / 2.80` | `0 / 5` | `0` | `0.475 s` |
+| `parakeet-ane:q8` | stock | `2.109` | `46.42` | `4.03 / 2.17 / 3.50` | `5 / 5` | `3` | `0.457 s` |
+| `parakeet-ane:q8` | published | `3.777` | `25.47` | `2.94 / 2.17 / 1.40` | `2 / 6` | `2` | `0.524 s` |
+| `parakeet-mlx:q8` | stock | `2.495` | `39.08` | `3.41 / 2.01 / 3.50` | `4 / 5` | `3` | `0.448 s` |
+| `parakeet-mlx:q8` | published | `9.320` | `9.73` | `3.10 / 2.01 / 1.40` | `0 / 6` | `0` | `0.520 s` |
+
+The stock checkpoint scores `2.1` to `2.5` on-device, not `0.30`: the pipeline's on-device gain is `2.49 -> 8.04` on `parakeet-coreml:q8` (non-speech words `4 -> 0`, fillers `2 -> 0`, quiet WER `3.50% -> 1.40%`), a factor of `3.2`, not `25`. One non-speech word costs `5` loss units, so a fitness near `8` falls to `3.8` on two words (`parakeet-ane`); `eval-stream` is deterministic (a repeated run reproduces `8.0436`). `q4` does not beat `q8` here: both have `0` live non-speech words and fillers, and `q4` loses on quiet WER (`2.80%` against `1.40%`) and one live word. In the recorded run `q4`'s `7.52` against `7.38` came from one live word (`2.79%` against `2.94%`) and `51 ms` less commit lag, not from fewer false triggers.
+
 ---
 
 ## 2. Stage-by-Stage ML, Algebraic & Numerical Techniques
@@ -79,6 +95,8 @@ All exact gauges in `apply_algebraic_gauges` (`ALGEBRAIC_GAUGE_ORDER`) and `reca
 9. **`balance_joint_relu_gauge` (`BalanceMode.L2`):** Uses ReLU positive homogeneity ($\operatorname{ReLU}(z/\alpha) \cdot \alpha = \operatorname{ReLU}(z)$) to balance augmented input rows $[W_{\text{enc}} \mid b_{\text{enc}} \mid W_{\text{pred}} \mid b_{\text{pred}}]$ against `joint.joint_net.2.weight` columns. Executed *after* step 8 because scaling zero-mean columns preserves zero mean.
 
 Additional universal model-agnostic exact gauges & static verification in [`gauges.py`](../python/ane_weights/gauges.py):
+
+Neither of the next two gauges is in `ALGEBRAIC_GAUGE_ORDER` or `REGAUGE_ORDER`; both are exact (`enc_proj` changes by `8.7e-6` / `5.0e-6` relative on real clips) and both were measured on the published `model.safetensors` and left out because they change nothing that is deployed (see [§5](#5-audited-alternatives-measured-not-adopted)).
 
 * **`rotate_mha_head_gauge`:** Applies per-head symmetric involutory Walsh-Hadamard rotations $R = H_{d_{\text{head}}} / \sqrt{d_{\text{head}}}$ ($R = R^T$, $R^2 = I$) to V/O pairs ($W_V[h] \leftarrow R W_V[h]$, $b_V[h] \leftarrow R b_V[h]$, $W_O[:, h] \leftarrow W_O[:, h] R^T$) and non-RoPE Q/K pairs ($W_Q[h], b_Q[h], W_K[h], b_K[h], W_{\text{pos}}[h], b_{\text{pos}}[h], u_{\text{pos}}[h], v_{\text{pos}}[h]$), gated per head/pair **strictly** to cases where worst per-row Q8 `rel_l2` (`_rows_q8_rel_l2_max`) improves.
 * **`sort_q4_group_permutations`:** Permutes FFN hidden channels ($P W_1, W_2 P^T$, and $P b_1$ if present) across `feed_forward[12].linear1/linear2` and `fc1/fc2` by row $L_2$ norm to minimize scale variance inside contiguous `32`-row Q4 palettization groups while preserving element-wise activations bit-for-bit.
@@ -135,7 +153,7 @@ which, dividing by channel width $D = 1{,}024$, bounds the per-channel variance 
 2. **Sequential $\Sigma_X$-GPTQ & Closed-Form Bias Correction (`run_sequential_parakeet_gptq`, `gptq_quantize_linear`):** Propagates quantized outputs layer-by-layer (`ane_ln = LnGuard.ALL`), accumulating sample mean $\mu = \frac{1}{N} \sum x$ and uncentered second moment $S = \frac{1}{N} \sum x^T x$. For bias-free ops, GPTQ optimizes against uncentered $H = 2S$; for any op/slice with a bias tensor `b` (including `joint.enc.bias` and per-slice biases of stacked QKV/up ops), it forms the PSD-clamped centered covariance $\Sigma_X = S - \mu\mu^T$ ($H = 2\Sigma_X$, damped by `damp_frac = 0.01` via reversed-permutation Cholesky) and applies the exact least-squares bias update $\hat{b} = b + (W - \hat{W})\mu$ (retaining `return_biases=True` + `apply_gptq_ops_to_weights` so corrected biases flow to safetensors and `parakeet_coreml.py`'s `joint.enc.bias` input). Runs blocked (`blocksize = 32`) column error compensation:
    * **`q8`:** Quantizes rows to symmetric INT8 (`scales` floored at `2^-14` and rounded to FP16) while pinning each row's peak element to its quantized code so `coremltools` re-derives the identical scale and INT8 codes.
    * **`q4`:** Computes Hessian-diagonal-weighted 1D FP16 k-means (`weighted_kmeans_1d_fp16`, `<= 16` centroids per `group_size = 32` rows), snaps via GPTQ, and extracts exact zero-loss LUTs in `parakeet_coreml.py` (`_exact_q4_lut_fn`); protects layers `{0, 22, 23}`, `joint.enc`, and `Q4_OUTLIER_UNI_REL > 2.0` ops in `q8`/`fp16`.
-3. **CoreML MLProgram Export & `eval-stream` Verification:** Both `q8` and `q4` bundles (`encoder_t32.mlmodelc`, `encoder_t112.mlmodelc`, `cpu_head.safetensors`) are compiled with `--fast-ane --gptq` (`ln_guard = "all"`), removing `common::fuse_conv_scale` so `DW_CONV_PRESCALE = 0.125` + `_sc` restore stays intact. `MLComputePlan` confirms **`1,729 / 1,729` ANE ops** (`0` CPU, `0` GPU) on both buckets (`657.7 MB` / `665.6 MB` for `q8`; `426.5 MB` / `434.4 MB` for `q4`), lifting end-to-end `eval-stream` fitness from the `0.30` (`0.2980`) baseline to **`7.38`** (`7.3799`) on `q8` and **`7.52`** (`7.5228`) on `q4` with `0` non-speech tokens, `0` filler words, and `0` sticky-`Inf` events.
+3. **CoreML MLProgram Export & `eval-stream` Verification:** Both `q8` and `q4` bundles (`encoder_t32.mlmodelc`, `encoder_t112.mlmodelc`, `cpu_head.safetensors`) are compiled with `--fast-ane --gptq` (`ln_guard = "all"`), removing `common::fuse_conv_scale` so `DW_CONV_PRESCALE = 0.125` + `_sc` restore stays intact. `MLComputePlan` confirms **`1,729 / 1,729` ANE ops** (`0` CPU, `0` GPU) on both buckets (`657.7 MB` / `665.6 MB` for `q8`; `426.5 MB` / `434.4 MB` for `q4`), with an end-to-end `eval-stream` fitness of **`7.38`** (`7.3799`) on `q8` and **`7.52`** (`7.5228`) on `q4`, `0` non-speech tokens, `0` filler words, and `0` sticky-`Inf` events. Those scores are not comparable with the `0.2980` MLX baseline of Stage 0; the stock checkpoint through the same export and `eval-stream` scores `2.49` (see the same-backend comparison in §1).
 
 ---
 
@@ -159,6 +177,81 @@ Inspected directly on `parakeet/tokenizer.vocab` and [`src/asr/parakeet/tdt_deco
 
 Domain terms, proper nouns, and hyphenated/cased identifiers are supported without modifying encoder weights via [`src/asr/parakeet/hotwords.{hpp,cpp}`](../src/asr/parakeet/hotwords.cpp) and [`python/ane_weights/vocab_learn.py`](../python/ane_weights/vocab_learn.py):
 
-* **Zero-allocation BPE trie (`HotwordTrie`):** User `hotwords` (`vocab.json` or plain-text `vocab.txt`) are BPE-encoded against `tokenizer.vocab` (exact, lowercase, title-case, and capitalized-words variants) and compiled into a flat array-backed Aho-Corasick trie (`Node`/`Edge`) with failure links and clamped token boosts (`[0, 6]`). At decode time (`tdt_decoder.cpp`), boosts only fire when `<blank>` logit symmetry confirms acoustic plausibility (`-6.0` / `-8.0` logit gates), preventing forced hallucinations on silence or clean speech.
+* **Zero-allocation BPE trie (`HotwordTrie`):** User `hotwords` (`vocab.json` or plain-text `vocab.txt`) are BPE-encoded against `tokenizer.vocab` (as written, lowercase, title-case, and capitalized-words variants) and compiled into a flat array-backed Aho-Corasick trie (`Node`/`Edge`) with failure links. At decode time (`tdt_decoder.cpp` → `HotwordTrie::apply_logits`):
+  * **Evidence-scaled boost.** The edge that follows `depth` matched tokens of a hotword with boost `b` (default `2.5`, clamped to `6`) adds `min(b · (1 + 0.75 · depth), 6)`. At `depth = 0` it adds `b` if the token is the whole hotword, `0.25 · b` for the first piece of the hotword as written, and `0` for the first piece of a derived case variant, which is then boosted from its second token on. First pieces are mostly one or two letters (`▁C` of `CoreML`, `▁A` of `Ane-dictate`, `▁La` of `LayerNorm`): a flat `2.5` on them re-cased and replaced ordinary words on every word start.
+  * **Failure-arc traversal.** Boosts are applied for the state and for every node on its failure chain down to the root (each suffix of the emitted tokens that is a hotword prefix); a token present on several of them is boosted once, by the longest match. A word that only shares its first token with some hotword therefore no longer switches off the hotword that follows it, and overlapping phrases continue through their common suffix, as `advance` already did for the state itself.
+  * **Acoustic gate.** A boost applies only where `logit[token] >= logit[<blank>] - 6` (root edges) or `- 8` (inside a hotword), so silence and confident speech are untouched.
 * **Canonical replacements & live reload:** Multi-word case-insensitive `spoken -> replacement` rules normalize output forms (e.g., `"ane dictate" -> "ane-dictate"`). macOS auto-discovers `$XDG_CONFIG_HOME/ane-dictate/vocab.{json,txt}` or `~/.config/ane-dictate/vocab.{json,txt}` and hot-reloads via `ane-dictate reload-vocab` / `RELOAD_VOCAB`; iOS persists rules to `Documents/vocab.json` via `VocabEditorSheet`.
-* **Offline learner (`ane-weights vocab learn`) & eval:** Supports `heuristic`, `claude`, `ollama`, and `auto` backends over transcript logs, evaluated alongside multilingual regression testing (`ane-weights eval multilingual`). Applying `--vocab` raised domain jargon recall from `25.0%` (`4/16`) to **`62.5%` (`10/16`) batch** (`norm_wer 52.38% -> 26.19%`) and **`56.25%` (`9/16`) live** (`norm_wer 59.52% -> 42.86%`), with `0.0%` clean WER and `0` false jargon/silence insertions.
+* **Offline learner (`ane-weights vocab learn`) & eval:** Supports `heuristic`, `claude`, `ollama`, and `auto` backends over transcript logs, evaluated alongside multilingual regression testing (`ane-weights eval multilingual`). Applying `--vocab` raises domain jargon recall from `25.0%` (`4/16`) to **`81.25%` (`13/16`) batch** (`norm_wer 52.38% -> 19.05%`) and **`75.0%` (`12/16`) live** (`norm_wer 59.52% -> 30.95%`) on both `parakeet-coreml:q8` and `parakeet-ane:q8`, with `0.0%` clean WER, `0` clean transcripts changed (`clean_transcripts_changed`: any difference from the transcript without the vocabulary, which also catches a re-cased word that neither WER nor the jargon count sees) and `0` silence insertions.
+
+Measured before and after the evidence-scaled boost (`parakeet-coreml:q8`, batch / live; "flat" is a `2.5` boost on every edge of the state alone):
+
+| Suite | Metric | No vocab | Flat boost | Evidence-scaled + failure arcs |
+| :--- | :--- | ---: | ---: | ---: |
+| `eval multilingual` jargon (`16` terms, `4` clips) | recall | `4 / 4` | `10 / 9` | **`13 / 12`** |
+| | `norm_wer` | `52.38% / 59.52%` | `26.19% / 42.86%` | **`19.05% / 30.95%`** |
+| Second term set (`12` other terms, `2` voices, `50` occurrences) | recall | `33 / 27` | `40 / 36` | **`45 / 40`** |
+| | `norm_wer` | `21.32% / 31.62%` | `11.76% / 16.91%` | **`4.41% / 11.76%`** |
+| Hotword right after a word that is a hotword's first token (`36` occurrences) | recall | `17 / 16` | `23 / 20` | **`24 / 21`** |
+| `eval quality` clean speech (`34` clips, `646` words) with the jargon vocabulary loaded | normalized word errors | `10 / 8` | `17 / 19` | **`11 / 9`** |
+| `eval quality` clean speech with the second vocabulary loaded | normalized word errors | `10 / 8` | `13 / 17` | **`10 / 8`** |
+
+The constants `0.25` and `0.75` are the knee of a sweep over these suites (entry scale `0 / 0.25 / 0.5 / 1`, depth gain `0 / 0.5 / 0.75 / 1`): a larger entry scale buys `+1` to `+3` hits for `+3` clean-speech errors, and gain `1.0` starts completing hotwords in clean control sentences (`0 -> 3` live errors). The flat boost's "`0.0%` clean WER" held on the two clean control clips only: on the `34`-clip quality suite it added `7 / 11` word errors (`apostle -> Apostle`, `middle classes -> Middle Classes`, `first principles -> Fuls`, `Leighton's -> Layton's`). The remaining `+1 / +1` is `Leighton's -> Layton's` (`▁La` is the first piece of `LayerNorm` as written) and, live, `Waky -> Walkie` (`▁W al` of `Walduk`). The failure arcs alone change nothing on the first four suites once derived variants carry no entry boost; on `12` clips with overlapping phrases (`"Grafana Tailscale dashboard"` + `"Tailscale Waldukat"`, audio `"Grafana Tailscale Waldukat"`) they lower live `norm_wer` from `34.72%` to `31.94%` at equal recall (`9/12` batch, `7/12` live).
+
+---
+
+## 5. Audited Alternatives (Measured, Not Adopted)
+
+Each of these was measured on the published checkpoints (`model.stock.safetensors`, `model.safetensors`) and real clips before being left out. "Bundle" is `build_eval_bundle` (`36` speech, `8` quiet, `46` non-speech clips); MLX numbers use the exported graph's LayerNorm (`LnGuard.ALL`), `eval-stream` numbers are `batch / live`.
+
+* **"The LayerNorm overflow of layers `[0, 1, 2, 23]` comes from 2–5 massive-activation sink channels."** True for layer `23` only. At the `norm_out` input over `45` clips (clean, `-52 dBFS`, `0 dBFS`, stress, non-speech; identical on stock and tuned weights):
+
+  | Layer | Top-1 / top-5 share of $\sum x^2$ per clip (median) | Top-5 share at the peak frame | Participation ratio | Same top-5 channels across clips (mean Jaccard) | Top channel constant in time ($\bar{x}^2 / \overline{x^2}$) | $\max \sum x^2$: speech / all clips |
+  | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `0` | `4.5% / 11.8%` | `20.8%` | `186` | `0.54` | `0.00` | `1.54e9 / 1.54e9` |
+  | `1` | `4.8% / 13.3%` | `15.7%` | `154` | `0.55` | `0.04` | `2.35e5 / 2.53e7` (HVAC noise) |
+  | `2` | `4.6% / 13.7%` | `19.1%` | `146` | `0.51` | `0.04` | `3.97e5 / 8.34e7` (glottal click) |
+  | `23` | `27.9% / 85.2%` | `96.8%` | `5` | `0.74` | `0.97` | `1.24e7 / 1.24e7` |
+
+  Layer `0` carries the subsampling output itself (the layer input holds `1.07x` of the peak-frame sum, spread over `~190` channels). Layers `1` and `2` sit at `2e5` to `4e5` on any speech (dynamic range `4 dB` over the quietest frame) and reach `100x` to `200x` that on HVAC noise and clicks, with the convolution branch holding up to `0.75` of the peak frame: a transient of the depthwise convolution, `24` to `27 dB` over the quiet-frame floor, not a few channels (removing the top five leaves `89%` to `95%`). Layer `23` does have four constant channels (`314`, `529`, `918`, `981`, in the top five of all `45` clips); without its top five channels its sum is still `2.98e5`, nine times the accumulator limit. Clamping "sink channels" would not remove the guard on any of the four layers; the per-frame peak guard handles both cases.
+* **`rotate_mha_head_gauge`.** `134` V/O and `141` Q/K heads rotated (`168` tensors, relative weight change `0.383`), worst attention row `ane_q8_row_rel_l2` `0.0335 -> 0.0280`, mean `0.00835 -> 0.00825`. No attention matrix is over the `0.04` threshold before or after, so `q8_outlier_matrices` stays `19` and outlier rows stay `138`: the same ops are INT8 and FP16 as before.
+* **`sort_q4_group_permutations`.** Group row-norm spread `2.944 -> 0.049`; plain 16-centroid k-means error of the `42` Q4 `linear1` matrices `0.1145 -> 0.1091` (`-4.7%`); `linear2` is only column-permuted and unchanged. Under GPTQ (real activations of layers `2, 8, 14, 20`), the output error of `linear1` is unchanged (`0.991x`) and that of `linear2` rises `1.20x` (up to `1.65x`): the permutation orders its columns by ascending activation energy, the worst order for column-wise error compensation. End to end (sequential Q4 GPTQ on the `320` calibration clips, bundle): `enc_proj` relative error on speech `0.1776 -> 0.1800`, WER `2.01% -> 2.17%`.
+* **Descending-`diag(H)` column order inside GPTQ.** Per op, held-out output error `0.88x` to `0.96x` for the LayerNorm-fed ops but `1.05x` to `1.08x` for `linear2`; end to end `enc_proj` speech error `0.1776 -> 0.1733` on Q4 and `0.0195 -> 0.0233` on Q8, WER unchanged (`2.01%`). Not a win on both precisions.
+* **Sensitivity-ranked Q4/Q8 selector.** The two reorderings above move the end-to-end Q4 encoder error by `-2.4%` and `+1.3%` while the bundle WER moves by at most one word and the MLX non-speech count swings between `23` and `39` tokens from quantization noise alone. No per-op ranking can be validated against a metric that noisy; the static protection (layers `{0, 22, 23}`, `joint.enc`, `Q4_OUTLIER_UNI_REL`) stays.
+* **Ledoit-Wolf shrinkage and LEACE for the breath projection (Stage 4a, on the Stage 1 weights, MLX, bundle; baseline `57` non-speech tokens, `20` fillers):**
+
+  | Variant | Non-speech tokens | Fillers | WER / quiet WER | `joint.enc` relative change | Multilingual word errors (`de fr es it nl pl`, code-switch; `151` words) |
+  | :--- | ---: | ---: | ---: | ---: | ---: |
+  | none | `57` | `20` | `2.01% / 2.10%` | – | `12` |
+  | `suppress_breath_subspace`, rank `1 / 2 / 4 / 8` | `57 / 54 / 60 / 60` | `20 / 19 / 21 / 21` | `2.01% / 2.10%` (rank 1: `1.40%`) | `0.0012` to `0.0035` | `12` |
+  | LW-shrunk generalized eigenvectors, rank `1 / 2 / 4 / 8` | `54 / 55 / 53 / 49` | `20 / 20 / 22 / 20` | `2.01% / 2.10%` | `0.027` to `0.076` | `12` |
+  | LEACE, empirical $\Sigma_{xx}$ | `29` | `13` | `2.01% / 2.10%` | `0.563` | `12` |
+  | LEACE, LW-shrunk $\Sigma_{xx}$ | `38` | `16` | `2.01% / 2.10%` | `0.103` | `12` |
+
+  No variant changes a word on any language. LEACE looks far better in MLX (on the final checkpoint: `37 -> 17` tokens, `18 -> 10` fillers); the empirical form does it with a `joint.enc` whose largest entry grows from `6.4` to `60.6` and `48` rows over the Q8 threshold, the shrunk form keeps the matrix INT8-clean (worst row `0.021`). Through `eval-stream`, though, where the voice-activity gate and the hesitation filter already remove what the projection targets, LW-LEACE on the final checkpoint does not help: `parakeet-ane:q8` non-speech words `6 / 2 -> 2 / 2`, live WER `2.94% -> 3.10%`, commit lag `0.524 -> 0.563 s`, fitness `3.777 -> 3.766`; `parakeet-mlx:q8` non-speech `6 / 0 -> 4 / 2`, quiet live WER `1.40% -> 2.10%`, fitness `9.32 -> 3.90`. The MLX gain does not transfer, so the rank-2 projection (which is fragile in rank, but gated) stays.
+* **ILME on the TDT joint** (`logits - λ · log_softmax(joint(0, g_u))`, `parakeet-coreml:q8`, bundle fitness / bundle live WER / `eval quality` normalized live WER / jargon recall with `--vocab` batch, live):
+
+  | $\lambda$ | Non-blank tokens only | Non-blank, token mass preserved | All outputs incl. `<blank>` |
+  | ---: | ---: | ---: | ---: |
+  | `0` | `8.04` / `3.25%` / `1.24%` / `10, 9` | | |
+  | `0.1` | `3.60` / `3.87%` / `1.55%` / `9, 8` | `7.52` / `3.41%` / `1.55%` / `9, 8` | `2.20` / `4.18%` / `2.48%` / `9, 7` |
+  | `0.2` | `2.08` / `4.80%` / `2.01%` / `9, 7` | `6.52` / `4.02%` / `1.86%` / `9, 8` | `0.45` / `4.95%` / `2.94%` / `9, 7` |
+  | `0.35` | `0.86` / `5.88%` / `2.63%` / `8, 7` | `3.03` / `6.50%` / `2.48%` / `8, 7` | `0.13` / `8.67%` / `4.33%` / `7, 7` |
+  | `0.5` | `0.30` / `10.37%` / `6.97%` / `8, 6` | `2.40` / `11.77%` / `7.12%` / `8, 6` | `0.05` / `23.07%` / `10.99%` / `4, 3` |
+
+  Bundle non-speech words (live) go `0 -> 2 / 5 / 18 / 59` in the first form and `0 -> 5 / 39 / 148 / 424` in the third; quiet live WER `1.40% -> 2.10% ... 7.69%`. The only gains are single words on two-clip language sets (`nl` `6.25% -> 0%`, `es` `5.26% -> 0%`, code-switch `38.89% -> 27.78%` from $\lambda = 0.2$) at the price of every aggregate metric. There is no $\lambda > 0$ without a regression, so no ILME knob exists in `tdt_decoder.cpp`. (The sweep ran with the earlier flat hotword boost, hence `10, 9` at $\lambda = 0$.)
+* **Clamping the standard deviation or replacing `per_feature` normalization in `frontend.cpp`** (MLX, final checkpoint, bundle; `wer@L` is the WER of `12` bundle speech clips rescaled to `L` dBFS RMS):
+
+  | Normalization | WER | Quiet (`-52 dBFS`) | Non-speech tokens | `wer@-58` | `wer@-64` | `wer@-70` |
+  | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `per_feature` (as shipped) | `2.17%` | `1.40%` | `37` | `2.91%` | `2.91%` | `2.43%` |
+  | std floor `0.1` | `2.17%` | `1.40%` | `29` | `2.43%` | `14.08%` | `63.59%` |
+  | std floor `0.25` | `2.01%` | `1.40%` | `23` | `2.43%` | `43.20%` | `90.78%` |
+  | std floor `0.5` | `2.01%` | `1.40%` | `17` | `12.14%` | `87.38%` | `97.09%` |
+  | std floor `1.0` / `2.0` | `2.01%` | `18.88%` / `79.72%` | `20` | | | |
+  | per-clip mean, global std | `1.86%` | `79.02%` | `32` | | | |
+  | global mean and std | `2.63%` | `100%` | `58` | | | |
+  | one mean and std over all bins | `2.94%` | `3.50%` | `30` | | | |
+
+  Because of the `log(mel + 1e-5)` guard the per-bin standard deviation follows the input level (median `2.37` on speech, `0.385` at `-52 dBFS`, `0.181` at `-58`, `0.067` at `-64`, `0.020` at `-70`), and `per_feature` normalization is what makes the frozen encoder level-invariant down to `-70 dBFS`. A floor on it is a level gate in disguise: it removes hallucinations on quiet noise exactly as far as it removes quiet speech. The voice-activity gate of `LiveStream` does that job with a threshold that is stated and tested (`0` live non-speech words on the bundle), so the frontend stays as it is.
+* **Out of scope for a frozen checkpoint or for the ANE.** Zipformer, nGPT, PCEN, a stateless predictor and TCPGen all change the function the published weights were trained for and need the original training data and a cluster-scale training run; nothing in this pipeline (`2` epochs of distillation on `76` items, a `19`-parameter head search) can stand in for that, and the one learned-frontend property PCEN would add, level invariance, is already measured above. $E_8$ lattice vector quantization has no carrier in the deployed formats: CoreML MILBlob v2 and the raw MIL blobs hold weights as FP16, per-row-scaled INT8 or a per-group lookup table of at most 16 scalars (`constexpr_lut_to_dense`); an 8-dimensional codebook would have to be decoded on the CPU into FP16 before the ANE sees it, which gives the on-device size and speed of FP16. A layer-6 early exit needs a data-dependent branch, and the ANE executes one static, fully planned graph per bucket (`1,729 / 1,729` ops planned at compile time); an exit would be a second compiled model plus a CPU-side decision per window, for an encoder that already runs a `5.6 s` clip in `21 ms`.

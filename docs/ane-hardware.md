@@ -362,7 +362,7 @@ Unit tests and CLI entrypoints below were verified in this workspace via `uv run
 Runs deterministic verification of Rules 1–5 (cancellation, ties-away-from-zero rounding, sticky `32,768` latch, denormal exponent retention / `Ea + Eb < -16` drop, and the `K=1024, s=0.01, x=100` Q8 overflow probe):
 
 ```sh
-uv run --extra dev pytest tests/python/test_ane_oracle.py
+uv run pytest tests/python/test_ane_oracle.py
 ```
 
 ### 6.2 Full-Model Numerics & Cliff Audit (`ane-weights audit-ane`)

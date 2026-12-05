@@ -99,7 +99,7 @@ After every `brew upgrade ane-dictate`, re-run the script without `--init` and r
   - **Streaming E2E (`100 ms` ticks):** `clean_sample_en` encoder `p50 16.8 ms` / `p95 17.6 ms`, `stop_ms / last_word_lag_ms 30.5 ms`, `151 MB` peak RSS, `RTFx 4.21`; `pause_resume_en` (`+2.5 s` silence + repeat) encoder `p50 17.0 ms` / `p95 17.7 ms`, `32.0 ms` stop lag, `RTFx 4.91` (`112` active of `143` ticks), clean pause-resume recovery.
   - **Sustained Thermal Endurance (`30 s` loop):** **`896` consecutive runs**, **`0` failures**, **`174.83× RTFx`**, wall `p50 33.8 ms` / `p95 35.7 ms` / `max 38.7 ms` (`encoder p50 17.7 ms` / `p95 18.8 ms`), `1.053` latency drift (`last5 / first5`), warm reload `124.3 ms`, `141 MB` peak footprint, thermal `nominal (440) -> fair (456)`.
 - **Multilingual `eval multilingual` live WER% (`parakeet-ane:q8`):** `en` **`0.0%`**, `fr` **`5.26%`**, `es` **`5.26%`**, `nl` **`6.25%`**, `it` **`11.76%`**, `de` **`31.03%`**, `de_en_codeswitch` **`38.89%`**.
-- **Domain jargon shallow fusion (`--vocab`):** raises domain jargon recall from `25.0%` (`4/16`) → **`62.5%` (`10/16`) batch** (`norm_wer 52.38% -> 26.19%`) and `25.0%` → **`56.25%` (`9/16`) live** (`norm_wer 59.52% -> 42.86%`), with `0.0%` clean WER regression and `0` false jargon/silence insertions.
+- **Domain jargon shallow fusion (`--vocab`):** raises domain jargon recall from `25.0%` (`4/16`) → **`81.25%` (`13/16`) batch** (`norm_wer 52.38% -> 19.05%`) and `25.0%` → **`75.0%` (`12/16`) live** (`norm_wer 59.52% -> 30.95%`), with `0` clean control transcripts changed and `0` silence insertions; on the `34`-clip `eval quality` suite the loaded vocabulary costs `+1` normalized word error in each mode (`10 -> 11` batch, `8 -> 9` live of `646` words). See [Weight Optimization §4](docs/weight-optimization.md#4-runtime-hotword-shallow-fusion--offline-vocabulary-learning).
 
 **Cross-backend `bench/latency.py` baseline** (median of 10 warm runs on `1.3 s` / `7.4 s` / `20.9 s` clips, **100% token parity** with `parakeet-mlx`; Python `parakeet-mlx` takes 🔴 `99.1 ms` on `7.4 s`; `eval quality` WER not measured on these baseline rows):
 
@@ -260,7 +260,7 @@ cmake --preset tsan && cmake --build --preset tsan -j   # ThreadSanitizer build 
 ctest --preset tsan -L unit --output-on-failure
 ```
 
-`ctest -L python` runs `uv run --extra dev pytest tests/python`; `uv run --extra dev ruff check python tests bench export tools` lints the tooling.
+`ctest -L python` runs `uv run pytest tests/python`; `uv run ruff check python tests bench export tools` lints the tooling.
 
 Pins upstream [paoloanzn/ane-native](https://github.com/paoloanzn/ane-native) at `v0.2.0` (`dccd647`), the same release the Homebrew formula stages. Pass `-DANE_NATIVE_SOURCE_DIR=/path/to/ane-native` for offline builds.
 
