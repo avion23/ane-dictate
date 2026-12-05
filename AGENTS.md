@@ -1,0 +1,34 @@
+# AGENTS.md
+
+Engineering and operational guidelines for `ane-dictate`.
+
+## First-Principles Implementation Discipline
+
+Work through complex design, algorithm, or systems changes in five explicit steps:
+
+1. **Existence & logical constraints:** Confirm the problem actually exists in this codebase and define the exact invariants and failure modes before writing code.
+2. **Mathematical foundations:** State and verify the algebraic, numerical, or signal-processing invariants (e.g., LayerNorm variance bounds, gauge invariances, GPTQ Hessian positive-definiteness) before editing transforms or runtime code.
+3. **Space-time optimality:** Reason about memory residency, zero-allocation hot paths, ANE tensor shapes, and asymptotic bounds before optimizing.
+4. **Data-oriented design & small regular interfaces:** Model state with compact, regular types and explicit ownership rather than ad-hoc flags and scattered locks.
+5. **Verified implementation:** Prove every change with real builds, real inputs, and failing-before / passing-after tests.
+
+## C++20 & Systems Standards
+
+- **Defensive programming & minimal scope:** Validate boundaries explicitly, keep helper functions concise and single-purpose, prefer early returns, and leave unrelated code untouched.
+- **Zero mutable globals & single ownership:** Never introduce mutable global state. Every resource (audio queues, sockets, CoreML/ANE plans, threads, session state) has a single clear owner with deterministic RAII lifetime.
+- **Value semantics & zero unnecessary copies:** Pass small PODs (`<= 64` bytes) by value. Use `std::span`, `std::string_view`, and move semantics (`std::move` / `std::exchange`) instead of copying buffers or vectors.
+- **Explicit FSMs with exhaustive switches:** Model stateful lifecycles (streaming, daemon sessions, HUD states) as pure explicit state machines with exhaustive `switch` statements over `enum class` states and events (zero `-Wswitch` catch-alls). Keep state transitions inside a single guarded owner without unlocked shadow booleans.
+
+## Failure Discipline & Test Integrity
+
+- **Zero silent fallbacks:** Missing hardware LUTs, missing dataset manifests, invalid quantization group divisibility, non-finite (`NaN`/`Inf`) numeric metrics, missing binaries, or broken OS dependencies must fail loudly unless an explicit opt-in flag is provided by the caller.
+- **Never weaken tests without user approval:** Never relax assertions, widen tolerances, catch errors into fake skips (`exit 77`), or turn a skipped check into `exit 0` to make a test suite appear green.
+
+## CoreML / ANE Weight Pipeline Rules
+
+- **Supported precisions:** CoreML export and weight optimization support `q4` (4-bit LUT) and `q8` (INT8) precisions only. Do not reintroduce unsupported precision tiers.
+- **Calibration & auditing parity:** Ensure GPTQ calibration matches the deployed `LnGuard` policy and threads `override_biases` (`joint.enc.bias`) cleanly into exported CoreML graphs; verify exported bundles directly from `model.mil` and `weights/weight.bin` descriptors rather than copying pre-export FP32 statistics.
+
+## Documentation & Benchmark Synchronization
+
+- Keep `README.md`, `docs/ane-hardware.md`, and `docs/weight-optimization.md` synchronized with actual CLI flags, runtime architecture, checkpoint provenance, and freshly measured benchmark runs (`bench/latency.py` and `ane-dictate`). Never cite unmeasured or stale numbers.
