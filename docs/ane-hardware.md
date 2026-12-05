@@ -326,15 +326,15 @@ To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0 + Stage 1 (`
 | :--- | :--- | :--- |
 | **Framework & API** | Public `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`) | Private `AppleNeuralEngine.framework` (`_ANEClient`) |
 | **`MLComputePlan` ANE Placement** | **`1,729 / 1,729`** (`--fast-ane` `ln_guard=all`) / **`2,093 / 2,093`** (`q8`, `q4`) | Native MIL compiled directly to ANE |
-| **Warm Load Latency** | **`166–177 ms`** typical (`152–299 ms` across runs; first-ever CoreML compile `14.5–31.7 s` cached on disk) | **`~10.5–21.8 s`** per process start (`11.95–21.13 s` / `14.98–16.71 s`; no persistent cross-process cache for in-memory MIL) |
-| **Encoder Forward (`q8`, M4 Max)** | **`20.90 ms`** (`5.6 s` clip), **`64.10 ms`** (`17.9 s` clip) | Comparable silicon execution once compiled |
-| **Host Process RSS** | **`131–188 MB`** (`q8`: `131–178 MB` peak / `188 MB` RSS; `q4`: `132–177 MB` peak / `187 MB` RSS; weights reside in `aned`) | **`1.42–2.38 GB`** (in-memory MIL + weight staging in caller address space) |
+| **Warm Load Latency** | **`84–107 ms`** warm on M4 Max (`88–107 ms` `q8`, `84–102 ms` `q4`; cold CoreML compile cached on disk, `6.3 s` measured on `q4` recompile) | **`~12.1–12.3 s`** per process start (`12,089–12,301 ms` on M4 Max; no persistent cross-process cache for in-memory MIL) |
+| **Encoder Forward (`q8`, M4 Max)** | **`12.50 ms`** (`5.63 s` clip; `15.60 ms` total), **`36.90 ms`** (`17.93 s` clip; `53.70 ms` total) | **`13.45 ms`** (`5.63 s` clip; `16.50 ms` total), **`40.45 ms`** (`17.93 s` clip; `57.10 ms` total) |
+| **Host Process RSS** | **`141–145 MB`** RSS (`132–135 MB` peak on M4 Max; `q8`: `141–144 MB`, `q4`: `143–145 MB`; weights reside in `aned`) | **`~1.42 GB`** (`1,409–1,412 MB` peak / `1,418–1,420 MB` RSS; in-memory MIL + weight staging in caller address space) |
 | **Concurrency / Multi-Process Lock** | Managed transparently by `aned` | `.ane-native.lock` (`O_EXLOCK \| O_NONBLOCK`) per program hash under `_CS_DARWIN_USER_TEMP_DIR` |
 | **App Store & iOS Status** | **App-Store-legal**; works on macOS and iOS host apps | **Blocked** by App Store Guideline 2.5.1 (private APIs) & missing iOS `aned` sandbox entitlements |
 
 ### 5.2 iOS / iPadOS Memory Limits, Extension Architecture & Physical A16 Telemetry
 
-Although CoreML `q4`/`q8` keeps host-app RSS around `131–188 MB` via `aned` weight sharing (`141–151 MB` measured peak on iPhone 14 Pro Max), iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process. The proprietary App Store host app lives in `ane-dictate-ios`, which consumes this repository as a git submodule.
+Although CoreML `q4`/`q8` keeps host-app RSS around `141–145 MB` via `aned` weight sharing (`141–151 MB` measured peak on iPhone 14 Pro Max), iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process. The proprietary App Store host app lives in `ane-dictate-ios`, which consumes this repository as a git submodule.
 
 Measured on **iPhone 14 Pro Max (`A16 ANE`, `16` cores, `Q8` `1,729`-op Stage 0/1/4/5 bundle):**
 
