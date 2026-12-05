@@ -172,11 +172,11 @@ std::string emit(Agreement &state, const Transcript &words, size_t from, size_t 
     return text;
 }
 
-// The text typed for `words`, or nullopt (state untouched) when nothing places them after the committed words. A
-// word is typed once `min_runs` consecutive transcripts, this one included, had it at its place after the committed
+// The text typed for `words`, or nullopt (state untouched) when nothing places them after the committed words. Word
+// i is typed once `min_runs(i)` consecutive transcripts, this one included, had it at its place after the committed
 // words, and every word before it is typed.
-template <class Transcript>
-std::optional<std::string> commit_impl(Agreement &state, const Transcript &words, size_t hold, size_t min_runs,
+template <class Transcript, class MinRuns>
+std::optional<std::string> commit_each(Agreement &state, const Transcript &words, size_t hold, const MinRuns &min_runs,
                                        Tail tail = Tail::keep) {
     // If an established anchor completely vanishes in a transient hypothesis, wait for the next tick rather than
     // blindly skipping `committed.size()` words into the middle of new speech.
@@ -193,7 +193,7 @@ std::optional<std::string> commit_impl(Agreement &state, const Transcript &words
         ++matched;
     const auto run = [&](size_t i) { return (i < state.pending_runs.size() ? state.pending_runs[i] : 1u) + 1u; };
     size_t agreed = 0;
-    while (agreed < std::min(matched, avail) && run(agreed) >= min_runs)
+    while (agreed < std::min(matched, avail) && run(agreed) >= min_runs(from + agreed))
         ++agreed;
     auto text = emit(state, words, from, from + agreed, tail);
     const size_t first = from + agreed;
@@ -207,6 +207,13 @@ std::optional<std::string> commit_impl(Agreement &state, const Transcript &words
     for (size_t i = first; i < words.size(); ++i)
         state.pending[i - first] = words.text(i);
     return text;
+}
+
+// The same with one `min_runs` for every word.
+template <class Transcript>
+std::optional<std::string> commit_impl(Agreement &state, const Transcript &words, size_t hold, size_t min_runs,
+                                       Tail tail = Tail::keep) {
+    return commit_each(state, words, hold, [min_runs](size_t) { return min_runs; }, tail);
 }
 
 // Raised-cosine gain i of an n-sample fade: rising from 0 (`sign` -1) or falling from 1 (`sign` +1).
@@ -571,27 +578,35 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         w.end_sample = std::min(w.end_sample, window_len);
     }
 
+    // A word the model is confident of, and of the word after it. Written so that a NaN confidence is not.
+    const auto sure = [&timed](size_t i) {
+        return timed[i].confidence >= fast_confidence && i + 1 < timed.size() &&
+               timed[i + 1].confidence >= fast_confidence;
+    };
     // During active speech the words ending inside the right horizon are held back too: the model still revises them
-    // as audio arrives. A word ending before the fast horizon is the exception when the model is confident of it and
-    // of the word after it, as long as no held word precedes it.
+    // as audio arrives. A sure word ending before the fast horizon is the exception, as long as no held word
+    // precedes it.
     size_t effective_hold = hold_words;
     if (active_speech_ && window_len > right_horizon) {
         const size_t cutoff = window_len - right_horizon, fast_cutoff = window_len - fast_horizon;
         size_t tail_words = 0;
-        for (size_t i = timed.size(); i-- > 0 && timed[i].end_sample > cutoff;) {
-            const bool sure = timed[i].end_sample <= fast_cutoff && timed[i].confidence >= fast_confidence &&
-                              i + 1 < timed.size() && timed[i + 1].confidence >= fast_confidence;
-            if (!sure)
+        for (size_t i = timed.size(); i-- > 0 && timed[i].end_sample > cutoff;)
+            if (!(timed[i].end_sample <= fast_cutoff && sure(i)))
                 tail_words = timed.size() - i;
-        }
         effective_hold = std::max(hold_words, tail_words);
     }
 
     const size_t untyped_before = agreement_.pending.size(), committed_before = agreement_.committed.size();
-    // At a word pause the transcript is typed to its last word, whose punctuation waits for the utterance to end.
-    const size_t min_runs = active_speech_ ? active_agreement : 2;
+    // During active speech a sure word is typed on its second transcript and any other on its third. At a word pause
+    // the transcript is typed to its last word, whose punctuation waits for the utterance to end.
+    const bool active = active_speech_;
+    const auto min_runs = [&sure, active](size_t i) -> size_t {
+        if (!active)
+            return 2;
+        return sure(i) ? fast_agreement : active_agreement;
+    };
     const Tail tail = active_speech_ ? Tail::keep : Tail::open;
-    auto aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, min_runs, tail);
+    auto aligned = commit_each(agreement_, TimedWords{timed}, effective_hold, min_runs, tail);
     if (!aligned) {
         // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
         // the settle cache and leave the pause gates open: the next tick retries instead of settling on this one.
@@ -599,7 +614,7 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         // A transcript without any word (the model returns none for some windows of clear speech) rewrites nothing.
         const bool lost = !timed.empty() && ++unaligned_ticks_ >= anchor_patience;
         if (lost && recover_anchor(window, window_len, timed))
-            aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, min_runs, tail);
+            aligned = commit_each(agreement_, TimedWords{timed}, effective_hold, min_runs, tail);
         if (!aligned) {
             if (!lost)
                 trim_if_needed(window, window_len);
