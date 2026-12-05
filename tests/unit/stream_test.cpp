@@ -1108,6 +1108,124 @@ int main() {
         expect(rebased.offset(), 128000, "rebase never moves backward");
     }
 
+    {
+        // Speech is taken up again after a long pause, whatever the room did in it.
+        uint32_t seed = 2026;
+        const auto uniform = [&seed] { // in [-sqrt(3), sqrt(3)): unit RMS
+            seed = seed * 1664525u + 1013904223u;
+            return 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+        };
+        // Words as a microphone at arm's length hears them: a 300 Hz voice in 4 Hz syllables that peaks at `peak`.
+        const auto speak = [](std::vector<float> &audio, const std::vector<Word> &words, float peak) {
+            for (const auto &w : words)
+                for (size_t i = w.start_sample; i < w.end_sample; ++i) {
+                    const float time = float(i - w.start_sample) / float(stream_rate);
+                    audio[i] += peak * std::sin(2.f * 3.1415926f * 300.f * time) *
+                                (0.5f - 0.5f * std::cos(2.f * 3.1415926f * 4.f * time));
+                }
+        };
+        const auto words_at = [](size_t from, std::initializer_list<const char *> texts) {
+            std::vector<Word> words;
+            for (const char *text : texts) {
+                words.push_back({text, from, from + stream_rate / 2, 0.95f});
+                from += stream_rate * 3 / 4;
+            }
+            return words;
+        };
+        const size_t pause_from = stream_rate * 3, resume = stream_rate * 15, n = stream_rate * 20;
+        auto spoken = words_at(stream_rate / 2, {"a", "b", "c"});
+        const auto later = words_at(resume, {"d", "e", "f"});
+        spoken.insert(spoken.end(), later.begin(), later.end());
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+
+        {
+            // Speech 12 dB above a -50 dBFS fan that grows 3 dB louder during the 12 s pause. The pause is one
+            // although the speech is not 15 dB above the fan: it ends the utterance, costs no model pass, and the
+            // words after it are typed as they are spoken.
+            std::vector<float> audio(n);
+            for (size_t i = 0; i < n; ++i) {
+                const float drift = i < pause_from ? 0.f : std::min(1.f, float(i - pause_from) / float(resume - pause_from));
+                audio[i] = 0.00316f * std::pow(10.f, 3.f * drift / 20.f) * uniform();
+            }
+            speak(audio, spoken, 0.03f); // -38 dBFS RMS
+            LiveStream ls;
+            const auto first = drive(ls, audio, 0, pause_from + stream_rate * 2, model);
+            expect(first.typed, "a b c", "near noise: the pause types the utterance");
+            expect(ls.phase() == LiveStream::Phase::idle ? "idle" : "other", "idle", "near noise: a pause 12 dB under the speech is one");
+            const auto pause = drive(ls, audio, pause_from + stream_rate * 2, resume, model);
+            expect(pause.evals, 0, "near noise: the pause costs no model pass, drifting fan or not");
+            const auto second = drive(ls, audio, resume, n, model);
+            expect(second.typed, " d e f", "near noise: the words after the pause are typed");
+            expect(typed_at(second, " d") != 0 && typed_at(second, " d") <= resume + stream_rate * 3 / 2 ? "prompt" : "late",
+                   "prompt", "near noise: speech is taken up again within its second word");
+        }
+
+        {
+            // The floor of a pause taken from a sound that ends: a -46 dBFS fan runs for the first 4 s of the pause,
+            // then the room is left with -56 dBFS noise that is not steady (it swells five times a second). The floor
+            // comes down with the room, so quiet speech (-45 dBFS, under the fan) opens the gate again.
+            std::vector<float> audio(n);
+            const size_t fan_until = stream_rate * 7;
+            for (size_t i = 0; i < n; ++i) {
+                const float swell = 1.f - 0.8f * std::cos(2.f * 3.1415926f * 5.f * float(i) / float(stream_rate));
+                audio[i] = (i < pause_from ? 0.0004f : i < fan_until ? 0.005f : 0.0016f / 1.149f * swell) * uniform();
+            }
+            const auto loud = words_at(stream_rate / 2, {"a", "b", "c"});
+            for (const auto &w : loud)
+                for (size_t i = w.start_sample; i < w.end_sample; ++i)
+                    audio[i] += 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+            speak(audio, later, 0.011f);
+            LiveStream ls;
+            const auto first = drive(ls, audio, 0, fan_until, model);
+            expect(first.typed, "a b c", "falling floor: the pause under the fan types the utterance");
+            expect(ls.phase() == LiveStream::Phase::idle ? "idle" : "other", "idle", "falling floor: the fan is a pause");
+            const auto pause = drive(ls, audio, fan_until, resume, model);
+            expect(pause.evals, 0, "falling floor: the room after the fan costs no model pass");
+            const auto second = drive(ls, audio, resume, n, model);
+            expect(second.evals > 0 ? "heard" : "deaf", "heard", "falling floor: quiet speech opens the gate after the fan");
+            // A room that is not steady is no pause to tell the last word by: it is typed when the session stops.
+            const auto last = ls.finish_with(audio.data() + ls.offset(), n - ls.offset(),
+                                             [&](const std::vector<float> &, LiveStream::Pass) { return model(ls.offset(), n); });
+            expect(second.typed + last.text(), " d e f", "falling floor: the words after the pause are typed");
+            expect(typed_at(second, " d") != 0 && typed_at(second, " d") <= resume + stream_rate * 3 / 2 ? "prompt" : "late",
+                   "prompt", "falling floor: speech is taken up again within its second word");
+        }
+    }
+
+    {
+        // The floor of a pause does not rise with the speech that ends it. After loud words and 10 s of a -50 dBFS
+        // fan, a word begins with 400 ms of breath 4 dB above the fan (steady, and under the onset ratio) and goes on
+        // 7.6 dB above it. A floor that followed the breath at once would be above the voice when it comes.
+        uint32_t seed = 77;
+        const size_t resume = stream_rate * 13, n = stream_rate * 17;
+        std::vector<float> audio(n);
+        for (size_t i = 0; i < n; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            const float unit = 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            const bool breath = i >= resume && i < resume + stream_rate * 4 / 10;
+            audio[i] = (breath ? 1.6f : 1.f) * 0.00316f * unit;
+        }
+        const std::vector<Word> spoken{{"a", 8000, 16000, 0.95f},   {"b", 20000, 28000, 0.95f},
+                                       {"c", 32000, 40000, 0.95f},  {"d", resume + 6400, resume + 12800, 0.95f},
+                                       {"e", resume + 16000, resume + 24000, 0.95f}};
+        for (size_t w = 0; w < spoken.size(); ++w)
+            for (size_t i = spoken[w].start_sample; i < spoken[w].end_sample; ++i) {
+                const float time = float(i - spoken[w].start_sample) / float(stream_rate);
+                const float voice = std::sin(2.f * 3.1415926f * 300.f * time);
+                audio[i] += w < 3 ? 0.15f * voice : 0.0101f * voice * (0.6f - 0.4f * std::cos(2.f * 3.1415926f * 4.f * time));
+            }
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+        LiveStream ls;
+        const auto first = drive(ls, audio, 0, resume, model);
+        expect(first.typed, "a b c", "onset: the pause types the utterance");
+        expect(ls.phase() == LiveStream::Phase::idle ? "idle" : "other", "idle", "onset: the fan is a pause");
+        const auto second = drive(ls, audio, resume, n, model);
+        expect(second.evals > 0 ? "heard" : "deaf", "heard", "onset: a breath before the voice does not raise the floor over it");
+        const auto last = ls.finish_with(audio.data() + ls.offset(), n - ls.offset(),
+                                         [&](const std::vector<float> &, LiveStream::Pass) { return model(ls.offset(), n); });
+        expect(second.typed + last.text(), " d e", "onset: the words after the pause are typed");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -225,6 +226,39 @@ std::optional<double> ambient_level(const float *samples, size_t n) {
     return level ? std::optional<double>(level->rms) : std::nullopt;
 }
 
+namespace {
+// The RMS of samples[0, n) on is_silent()'s 10 ms grid, each cell about its own mean: of the whole span, and of
+// its quietest 60 ms (6 cells in a row; 0 for a shorter span).
+struct CellLevels {
+    double mean_rms, min_rms;
+};
+CellLevels cell_levels(const float *samples, size_t n) {
+    constexpr size_t cell = audio::sample_rate / 100, run = 6;
+    double ring[run] = {};
+    double run_sum = 0.0, total = 0.0, least = std::numeric_limits<double>::infinity();
+    size_t cells = 0;
+    for (size_t at = 0; samples && at + cell <= n; at += cell, ++cells) {
+        double sum = 0.0, sq = 0.0;
+        for (size_t i = at; i < at + cell; ++i) {
+            sum += double(samples[i]);
+            sq += double(samples[i]) * samples[i];
+        }
+        const double var = std::max(0.0, sq - sum * sum / double(cell)) / double(cell);
+        total += var;
+        run_sum += var - ring[cells % run];
+        ring[cells % run] = var;
+        if (cells + 1 >= run)
+            least = std::min(least, run_sum);
+    }
+    if (cells == 0 || !std::isfinite(total))
+        return {0.0, 0.0};
+    return {std::sqrt(total / double(cells)), cells < run ? 0.0 : std::sqrt(std::max(0.0, least) / double(run))};
+}
+} // namespace
+
+double noise_floor(const float *samples, size_t n) { return cell_levels(samples, n).min_rms; }
+double ac_level(const float *samples, size_t n) { return cell_levels(samples, n).mean_rms; }
+
 bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
     if (!samples || n < tail_samples || tail_samples == 0)
         return false;
@@ -234,7 +268,7 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
         return false;
     if (tail->silent)
         return true;
-    // Steady noise is a pause only well below (< 0.18x) the audio before it.
+    // Steady noise is a pause well below (< 0.18x) the audio before it.
     if (split < sample_rate / 5)
         return false;
     double head_mean = 0.0;
@@ -249,7 +283,12 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
         head_sq += ac * ac;
     }
     const double head_ac_rms = std::sqrt(head_sq / double(split));
-    return tail->rms < audio::ambient_tail_ratio * head_ac_rms;
+    if (tail->rms < audio::ambient_tail_ratio * head_ac_rms)
+        return true;
+    // Or no louder than the room was in the gaps of that audio. Speech that is less than 15 dB above the noise of
+    // its room (a phone at arm's length) ends in a pause all the same, and the level of the speech cannot tell it:
+    // the level the speech itself fell back to between its words can.
+    return cell_levels(samples + split, tail_samples).mean_rms <= audio::floor_headroom * noise_floor(samples, split);
 }
 
 bool trailing_silence(const std::vector<float> &samples, size_t tail_samples) {

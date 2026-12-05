@@ -261,7 +261,7 @@ void clear_words(Agreement &state) {
 }
 
 constexpr size_t gate_span = audio::min_speech_span; // 150 ms: the least audio silence is judged on
-constexpr double floor_headroom = 1.5;               // how far the noise floor of a pause may rise while it lasts
+constexpr double floor_rise = 0.1; // +0.8 dB: how much of itself the noise floor of a pause may rise in a second
 constexpr size_t left_fade = stream_rate * 15 / 1000;  // 15 ms (240 samples)
 constexpr size_t right_fade = stream_rate * 25 / 1000; // 25 ms (400 samples)
 const std::array<float, left_fade> fade_in = fade_table<left_fade>(-1.f);
@@ -449,18 +449,35 @@ void LiveStream::settle(const float *window, size_t window_len, std::string &set
     judged_end_ = offset_ + window_len;
     rest_since_ = judged_end_ - tail;
     floor_rms_ = ambient_level(window + (window_len - tail), tail).value_or(0.0);
-    floor_cap_ = floor_headroom * floor_rms_;
+    floor_cap_ = audio::floor_headroom * floor_rms_;
 }
 
 void LiveStream::rest(const float *window, size_t window_len) {
-    judged_end_ = offset_ + window_len;
+    const size_t judged_before = std::exchange(judged_end_, offset_ + window_len);
     // The floor follows the room: a quarter of the way to the level of the last 200 ms, when those are ambient. It
     // rises no further than floor_headroom above the level the pause began at, so a sound that swells slowly cannot
     // carry it along: past that it is an onset, and a window of nothing but louder noise idles on a floor of its own.
+    // Up it goes by no more than floor_rise a second: a room grows louder over seconds, speech within a syllable,
+    // and 200 ms of speech close to the noise are as steady as the noise. A floor that took those in at once would
+    // have risen above the speech before the onset was heard. A room that grows louder faster than that opens the
+    // gate, and idles on a floor of its own once the model has found no word in it.
+    // Down it follows any room, steady or not: a floor is no higher than the level the room has just had. One
+    // taken from a sound that has ended since (a breath, a passing car, the noise that opened the gate) would
+    // otherwise stay above a room whose noise is not steady, and keep the gate shut to speech below it.
     constexpr size_t span = stream_rate / 5;
-    if (window_len >= span)
-        if (const auto level = ambient_level(window + (window_len - span), span))
-            floor_rms_ = std::min(floor_rms_ + 0.25 * (*level - floor_rms_), floor_cap_);
+    if (window_len >= span) {
+        const float *const last = window + (window_len - span);
+        const auto ambient = ambient_level(last, span);
+        const double level = ambient ? *ambient : ac_level(last, span);
+        if (level < floor_rms_) {
+            floor_rms_ += 0.25 * (level - floor_rms_);
+        } else if (ambient) {
+            const size_t elapsed = std::min(judged_end_ - std::min(judged_before, judged_end_), stream_rate);
+            const double rise = floor_rise * std::max(floor_rms_, audio::speech_gate_rms / audio::onset_ratio) *
+                                double(elapsed) / double(stream_rate);
+            floor_rms_ = std::min({floor_rms_ + 0.25 * (level - floor_rms_), floor_rms_ + rise, floor_cap_});
+        }
+    }
     // Past compact_pause the utterance is no context for what is said next, only a long silent head that makes the
     // model revise it: the window starts over. Dropped words wait for the final pass as long as the window is small.
     if (phase_ == Phase::settled && judged_end_ - rest_since_ >= compact_pause && agreement_.pending.empty() &&
@@ -521,7 +538,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
             if (const auto level = ambient_level(window, window_len)) {
                 phase_ = Phase::idle;
                 floor_rms_ = *level;
-                floor_cap_ = floor_headroom * floor_rms_;
+                floor_cap_ = audio::floor_headroom * floor_rms_;
                 rest_since_ = offset_;
                 rest(window, window_len);
                 return {};

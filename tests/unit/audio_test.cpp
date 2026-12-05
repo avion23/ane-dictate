@@ -262,8 +262,39 @@ int main() {
             check(trailing_silence(after_loud(noise(sample_rate * 12 / 10, 0.00056f)), pause),
                   "-65 dBFS noise after speech is a pause");
         }
-        check(!trailing_silence(noise(sample_rate * 3, 0.0045f), sample_rate * 9 / 10),
-              "a fan with no louder speech before it is not a pause");
+        // The level the audio fell back to in its gaps tells a pause too, with no 15 dB of speech above the room: a
+        // fan that goes on as it was is one, and so is the room after speech only 9 dB above it. Speech that goes on
+        // softly there is not, and neither is a fan that has become 6 dB louder than the room was.
+        check(trailing_silence(noise(sample_rate * 3, 0.0045f), sample_rate * 9 / 10),
+              "a fan that goes on at the level it had is a pause");
+        const float room = 0.00316f; // -50 dBFS
+        auto near_speech = noise(sample_rate * 4, room);
+        for (size_t i = sample_rate / 2; i < sample_rate * 2; ++i) { // -41 dBFS RMS in 4 Hz syllables
+            const float time = float(i) / float(sample_rate);
+            near_speech[i] += 0.029f * std::sin(2.f * 3.1415926f * 300.f * time) *
+                              (0.5f - 0.5f * std::cos(2.f * 3.1415926f * 4.f * time));
+        }
+        const double floor = noise_floor(near_speech.data(), sample_rate * 2);
+        check(floor > 0.8 * room && floor < 1.05 * room, "noise_floor finds the room under speech");
+        check(std::fabs(ac_level(near_speech.data() + sample_rate * 2, sample_rate) - room) < 0.03 * room,
+              "ac_level measures the room");
+        check(noise_floor(near_speech.data(), sample_rate / 20) == 0.0 && noise_floor(nullptr, 0) == 0.0 &&
+                      ac_level(nullptr, 0) == 0.0,
+              "under 60 ms there is no noise floor");
+        for (const size_t pause : {size_t(sample_rate * 45 / 100), size_t(sample_rate * 9 / 10)})
+            check(trailing_silence(near_speech, pause), "the room after speech 9 dB above it is a pause");
+        check(!trailing_silence(near_speech.data(), sample_rate * 2, sample_rate * 45 / 100),
+              "speech 9 dB above the room is not a pause");
+        auto soft_on = near_speech;
+        const auto soft_tail = soft_speech(sample_rate * 2);
+        for (size_t i = 0; i < soft_tail.size(); ++i)
+            soft_on[sample_rate * 2 + i] += 2.f * soft_tail[i]; // -49 dBFS: as loud as the room, in syllables
+        check(!trailing_silence(soft_on, sample_rate * 9 / 10), "soft speech going on in the room is not a pause");
+        auto louder = near_speech;
+        const auto swell = noise(sample_rate * 2, 1.73f * room); // the room and this: 2x the room
+        for (size_t i = 0; i < swell.size(); ++i)
+            louder[sample_rate * 2 + i] += swell[i];
+        check(!trailing_silence(louder, sample_rate * 9 / 10), "a fan 6 dB louder than the room was is not a pause");
     }
 
     {

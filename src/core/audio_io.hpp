@@ -26,8 +26,17 @@ bool is_silent(const std::vector<float> &samples);
 // anything louder or syllable-modulated, and for a non-silent span of under 80 ms.
 std::optional<double> ambient_level(const float *samples, size_t n);
 
+// The level of the stationary noise under samples[0, n): the RMS of their quietest 60 ms (minimum statistics on
+// is_silent()'s 10 ms grid, each cell about its own mean, so a DC offset adds nothing). Speech falls back to the
+// noise of its room between words and in stop closures; a span without such a gap gives its quietest sound
+// instead, which is at least the noise. 0 for a span under 60 ms.
+double noise_floor(const float *samples, size_t n);
+// The RMS of samples[0, n) on the same grid: their level whatever they hold, without a DC offset. 0 under 10 ms.
+double ac_level(const float *samples, size_t n);
+
 // True when `samples` ends with `tail_samples` of pause: below -43 dBFS and either silent or steady ambient noise
-// more than 5.5x quieter than the audio before it. Quiet speech (>= -60 dBFS, syllable-modulated) is not a pause.
+// that is more than 5.5x quieter than the audio before it or within 1.5x (3.5 dB) of that audio's noise_floor().
+// Quiet speech (>= -60 dBFS, syllable-modulated) is not a pause.
 bool trailing_silence(const float *samples, size_t n, size_t tail_samples);
 bool trailing_silence(const std::vector<float> &samples, size_t tail_samples);
 

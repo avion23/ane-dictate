@@ -15,6 +15,7 @@ inline constexpr double ambient_ceiling_rms = 7e-3;  // -43 dBFS
 inline constexpr double onset_ratio = 1.8;
 inline constexpr double ambient_tail_ratio = 0.18;
 inline constexpr double ambient_max_cv = 0.5;
+inline constexpr double floor_headroom = 1.5; // +3.5 dB: how far above a noise floor a level still is that noise
 inline constexpr size_t min_speech_span = sample_rate * 15 / 100;
 inline constexpr float finish_audible_peak = 0.002f;
 inline constexpr size_t window_cap_samples = 60 * sample_rate;
