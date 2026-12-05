@@ -65,9 +65,22 @@ class HotwordTrie {
     size_t edge_count() const noexcept { return edges_.size(); }
     size_t replacement_count() const noexcept { return replacements_.size(); }
 
-    // Applies outgoing boosts for `state` to `logits[0 .. vocab_plus_blank - 1]`, gated by acoustic plausibility
-    // against `blank_logit = logits[vocab_plus_blank - 1]`. Adds std::clamp(edge.boost, 0.f, 6.f) only when
-    // logits[edge.token_id] >= blank_logit - (state == 0 ? 6.0f : 8.0f). Returns true if any logit was modified.
+    // Adds the boost of every token that continues a hotword to `logits[0 .. vocab_plus_blank - 1]`; true if any
+    // logit changed.
+    //
+    // The hotwords `state` is inside are the node itself and its failure chain: each suffix of the emitted tokens
+    // that is a hotword prefix, the longest first, the root (a hotword may start) last. A token on several of them
+    // is boosted once, by the longest. Without the chain, a word that merely shares its first token with some
+    // hotword would switch off the boost of the hotword that follows it.
+    //
+    // An edge's boost grows with the evidence behind it (a hotword of boost b, `depth` tokens already matched):
+    //   depth == 0: b if the token is the whole hotword; else 0.25 * b for the hotword as the user wrote it and 0
+    //               for the case variants derived from it. The first piece of a longer hotword is often one
+    //               letter ("▁C" of CoreML, "▁A" of Ane-dictate); at full boost it re-cases and replaces ordinary
+    //               words that start with it.
+    //   depth >= 1: min(b * (1 + 0.75 * depth), 6).
+    // A boost only applies where the acoustics allow the token: logits[token] >= blank_logit - 6 from the root,
+    // blank_logit - 8 inside a hotword, with blank_logit = logits[vocab_plus_blank - 1].
     bool apply_logits(int state, float *logits, int vocab_plus_blank) const noexcept;
 
     // Steps the Aho-Corasick state on an emitted non-blank `token_id` with zero allocations.
@@ -84,6 +97,8 @@ class HotwordTrie {
     };
 
     int find_edge(int node, int token_id) const noexcept;
+    // Whether a node on the failure chain from `from` up to, not including, `until` has an edge for `token_id`.
+    bool continues_longer_match(int from, int until, int token_id) const noexcept;
 
     std::vector<Node> nodes_;
     std::vector<Edge> edges_;

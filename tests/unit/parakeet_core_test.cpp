@@ -1538,7 +1538,7 @@ void test_bpe_and_hotword_trie() {
         }
     }
 
-    // 4. Aho-Corasick failure links, boost clamping, and acoustic plausibility gate.
+    // 4. Aho-Corasick failure links, evidence-scaled boosts, and acoustic plausibility gate.
     {
         const std::vector<std::string> phrase_pieces = {
             "\xE2\x96\x81" "alpha", // 0
@@ -1561,7 +1561,7 @@ void test_bpe_and_hotword_trie() {
         logits[0] = -6.0f;
         logits[1] = -6.1f;
         check(trie.apply_logits(0, logits.data(), 16), "plausible root edge boosted");
-        check(near(logits[0], 0.0f, 1e-5), "boost clamped to 6.0 (-6.0 + 6.0 = 0.0)");
+        check(near(logits[0], -4.5f, 1e-5), "first token of a longer hotword gets 0.25 * min(10, 6) = 1.5");
         check(near(logits[1], -6.1f, 1e-5), "implausible root edge (< blank - 6) untouched");
 
         // Step 0 -> "▁alpha" -> "▁beta": now at node("▁alpha ▁beta") whose outgoing edge is 3 ("▁delta"), fail is node("▁beta").
@@ -1575,15 +1575,95 @@ void test_bpe_and_hotword_trie() {
         logits[blank_idx] = 0.f;
         logits[3] = -7.5f;
         check(trie.apply_logits(s, logits.data(), 16), "mid-phrase edge >= blank - 8.0 is boosted");
-        check(near(logits[3], -1.5f, 1e-5), "mid-phrase boost applied");
+        check(near(logits[3], -1.5f, 1e-5), "boost after two matched tokens is clamped to 6.0");
 
         logits[3] = -8.5f;
         check(!trie.apply_logits(s, logits.data(), 16), "edge < blank - 8.0 is NOT boosted");
         check(near(logits[3], -8.5f, 1e-5), "implausible mid-phrase logit untouched");
 
+        // The failure chain of node("▁alpha ▁beta") is node("▁beta") and the root: "▁gamma" continues the suffix
+        // "▁beta" (3.0 * (1 + 0.75) = 5.25, gate blank - 8), and "▁alpha" may start a new hotword (gate blank - 6).
+        logits.fill(-20.f);
+        logits[blank_idx] = 0.f;
+        logits[2] = -7.0f;
+        logits[0] = -5.0f;
+        logits[1] = -6.5f;
+        check(trie.apply_logits(s, logits.data(), 16), "suffix and root edges are boosted from inside a hotword");
+        check(near(logits[2], -1.75f, 1e-5), "the suffix match continues with its own depth-1 boost");
+        check(near(logits[0], -3.5f, 1e-5), "a new hotword can start while another one is open");
+        check(near(logits[1], -6.5f, 1e-5), "root edges keep the root gate on the failure chain");
+
         // Failure link transition: from node("▁alpha ▁beta"), emitting "▁gamma" (2) follows fail->node("▁beta")->edge 2!
         // Since "▁beta ▁gamma" is a leaf, it collapses back to root 0.
         check(trie.advance(s, 2) == 0, "failure link transitions through beta->gamma and resets at leaf");
+    }
+
+    // 4b. A token on several nodes of the failure chain is boosted once, by the longest match; a token that is a
+    // whole hotword gets its full boost at the root.
+    {
+        const std::vector<std::string> phrase_pieces = {
+            "\xE2\x96\x81" "alpha", // 0
+            "\xE2\x96\x81" "beta",  // 1
+            "\xE2\x96\x81" "gamma", // 2
+            "\xE2\x96\x81" "delta", // 3
+        };
+        pk::VocabConfig cfg;
+        cfg.hotwords = {{"alpha beta gamma", 2.0f}, {"beta gamma", 4.0f}, {"delta", 3.0f}};
+        const pk::HotwordTrie trie(phrase_pieces, cfg);
+        const int blank_idx = 15;
+        const auto fresh = [&] {
+            std::array<float, 16> logits{};
+            logits.fill(-1.f);
+            logits[blank_idx] = 0.f;
+            return logits;
+        };
+
+        auto logits = fresh();
+        check(trie.apply_logits(0, logits.data(), 16), "root edges boosted");
+        check(near(logits[0], -0.5f, 1e-5) && near(logits[1], 0.0f, 1e-5), "entry boosts are 0.25 * 2.0 and 0.25 * 4.0");
+        check(near(logits[3], 2.0f, 1e-5), "a single-token hotword gets its full boost");
+        check(near(logits[2], -1.0f, 1e-5), "a token that starts no hotword is untouched");
+
+        const int alpha = trie.advance(0, 0);
+        logits = fresh();
+        check(trie.apply_logits(alpha, logits.data(), 16), "edges after alpha boosted");
+        check(near(logits[1], 2.5f, 1e-5), "beta continues alpha (2.0 * 1.75), not also the root's beta edge");
+        check(near(logits[0], -0.5f, 1e-5) && near(logits[3], 2.0f, 1e-5), "other root edges still apply");
+
+        const int alpha_beta = trie.advance(alpha, 1);
+        logits = fresh();
+        check(trie.apply_logits(alpha_beta, logits.data(), 16), "edges after alpha beta boosted");
+        check(near(logits[2], 4.0f, 1e-5), "gamma gets the longest match's 2.0 * 2.5, not the suffix's 6.0 on top");
+        check(near(logits[1], 0.0f, 1e-5), "beta restarts from the root with its entry boost");
+    }
+
+    // 4c. Only the spelling the user wrote may start a hotword with a boost; a derived case variant has to be
+    // heard first and is boosted from its second token on.
+    {
+        const std::vector<std::string> phrase_pieces = {
+            "\xE2\x96\x81" "kube", // 0
+            "\xE2\x96\x81" "Kube", // 1
+            "ctl",                 // 2
+        };
+        pk::VocabConfig cfg;
+        cfg.hotwords = {{"kubectl", 4.0f}};
+        const pk::HotwordTrie trie(phrase_pieces, cfg);
+        check(trie.node_count() == 5 && trie.edge_count() == 4, "kubectl and Kubectl are both in the trie");
+        const int blank_idx = 15;
+        std::array<float, 16> logits{};
+        logits.fill(-1.f);
+        logits[blank_idx] = 0.f;
+        check(trie.apply_logits(0, logits.data(), 16), "the written spelling's first piece is boosted");
+        check(near(logits[0], 0.0f, 1e-5), "written 'kube' gets the entry boost 0.25 * 4.0");
+        check(near(logits[1], -1.0f, 1e-5), "derived 'Kube' gets no entry boost");
+
+        const int capitalized = trie.advance(0, 1);
+        check(capitalized > 0, "a heard 'Kube' still enters the trie");
+        logits.fill(-1.f);
+        logits[blank_idx] = 0.f;
+        check(trie.apply_logits(capitalized, logits.data(), 16), "the variant's continuation is boosted");
+        check(near(logits[2], 5.0f, 1e-5), "'ctl' after 'Kube' gets min(4.0 * 1.75, 6.0)");
+        check(near(logits[1], -1.0f, 1e-5), "and 'Kube' itself stays unboosted on the failure chain");
     }
 
     // 5. Decoder integration: hotword promotion vs zero hallucination under blank dominance.
@@ -1599,16 +1679,24 @@ void test_bpe_and_hotword_trie() {
         const pk::HotwordTrie trie(pieces, cfg);
         check(!trie.empty(), "kube trie compiled");
 
-        // Without hotwords: frame 0 has blank winning by 2.0 over token 7; frame 1 has blank winning by 2.0 over token 9.
+        // Without hotwords: frame 0 has blank winning by 0.5 over token 7; frame 1 has blank winning by 2.0 over token 9.
         std::vector<float> enc(2 * pk::joint_dim, 0.f);
-        set_frame(enc, 0, pk::blank, {{7, 2.0f}});
+        set_frame(enc, 0, pk::blank, {{7, 0.5f}});
         set_frame(enc, 1, pk::blank, {{9, 2.0f}});
         check(pk::decode_greedy(d, enc.data(), 2, 1).empty(), "without hotword, blank wins both frames");
 
-        // With hotwords: +4.0 boost turns -2.0 gap into +2.0 lead -> emits [7, 9] -> "kube"!
+        // With hotwords: the entry boost 0.25 * 4.0 turns the -0.5 gap into a +0.5 lead, and once "▁ku" is matched
+        // the boost min(4.0 * 1.75, 6.0) turns the -2.0 gap into a +4.0 lead -> emits [7, 9] -> "kube".
         const auto promoted = pk::decode_greedy(d, enc.data(), 2, 1, &trie);
         check(promoted.size() == 2 && promoted[0].id == 7 && promoted[1].id == 9,
               "hotword trie promotes plausible subword sequence [7, 9]");
+
+        // The first piece alone is weak evidence: its entry boost does not overturn a 2.0 blank lead.
+        std::vector<float> weak_enc(2 * pk::joint_dim, 0.f);
+        set_frame(weak_enc, 0, pk::blank, {{7, 2.0f}});
+        set_frame(weak_enc, 1, pk::blank, {{9, 2.0f}});
+        check(pk::decode_greedy(d, weak_enc.data(), 2, 1, &trie).empty(),
+              "an unmatched hotword's first piece is not forced over a 2.0 blank lead");
 
         // When blank dominates by > 8 logits (gap = 9.0), ZERO hallucination even with boost 4.0 (or max 6.0).
         std::vector<float> silent_enc(2 * pk::joint_dim, 0.f);
@@ -1658,7 +1746,7 @@ void test_bpe_and_hotword_trie() {
         pieces[9] = "be";
         CannedBackend backend(feature_decoder(), pieces);
         backend.enc.assign(2 * pk::joint_dim, 0.f);
-        set_frame(backend.enc, 0, pk::blank, {{7, 2.0f}});
+        set_frame(backend.enc, 0, pk::blank, {{7, 0.5f}});
         set_frame(backend.enc, 1, pk::blank, {{9, 2.0f}});
         backend.valid_t = 2;
         const std::vector<float> clip(dictate::sample_rate, 0.f);

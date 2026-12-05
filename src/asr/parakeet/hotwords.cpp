@@ -673,6 +673,21 @@ class PieceEncoder {
     size_t max_piece_len_ = 0;
 };
 
+// Bounds and shape of a hotword's logit boost; HotwordTrie::apply_logits documents the rule.
+constexpr float max_boost = 6.f;
+constexpr float entry_scale = 0.25f;
+constexpr float depth_gain = 0.75f;
+
+// The boost of the edge that follows `depth` matched tokens of a hotword with boost `boost`. `as_written` tells
+// the user's spelling from the case variants derived from it.
+float edge_boost(float boost, size_t depth, bool completes_hotword, bool as_written) {
+    if (depth > 0)
+        return std::min(boost * (1.f + depth_gain * float(depth)), max_boost);
+    if (completes_hotword)
+        return boost;
+    return as_written ? boost * entry_scale : 0.f;
+}
+
 std::vector<std::string> phrase_variants(std::string_view phrase) {
     const auto words = split_ws(phrase);
     if (words.empty())
@@ -767,27 +782,26 @@ void HotwordTrie::compile(const std::vector<std::string> &pieces, const VocabCon
     for (const auto &entry : vocab.hotwords) {
         if (!std::isfinite(entry.boost) || entry.boost <= 0.f)
             continue;
-        const float boost = std::clamp(entry.boost, 0.f, 6.f);
-        for (const auto &variant : phrase_variants(entry.phrase)) {
-            const auto ids = encoder.encode(variant);
-            if (ids.empty())
+        const float boost = std::min(entry.boost, max_boost);
+        const auto variants = phrase_variants(entry.phrase); // the phrase as written first
+        for (size_t v = 0; v < variants.size(); ++v) {
+            const auto ids = encoder.encode(variants[v]);
+            if (std::any_of(ids.begin(), ids.end(), [&](int tok) { return tok < 0 || size_t(tok) >= pieces.size(); }))
                 continue;
             int32_t cur = 0;
-            for (const int tok : ids) {
-                if (tok < 0 || size_t(tok) >= pieces.size()) {
-                    cur = -1;
-                    break;
-                }
+            for (size_t depth = 0; depth < ids.size(); ++depth) {
+                const int32_t tok = ids[depth];
+                const float edge = edge_boost(boost, depth, depth + 1 == ids.size(), v == 0);
                 auto &children = adj[size_t(cur)];
                 auto it = std::find_if(children.begin(), children.end(),
                                        [tok](const BuildEdge &e) { return e.token_id == tok; });
                 if (it == children.end()) {
                     const int32_t next = int32_t(adj.size());
-                    children.push_back({int32_t(tok), next, boost});
+                    children.push_back({tok, next, edge});
                     adj.emplace_back();
                     cur = next;
                 } else {
-                    it->boost = std::max(it->boost, boost);
+                    it->boost = std::max(it->boost, edge);
                     cur = it->next_node;
                 }
             }
@@ -860,6 +874,13 @@ int HotwordTrie::find_edge(int node, int token_id) const noexcept {
     return (it != end && it->token_id == token_id) ? it->next_node : -1;
 }
 
+bool HotwordTrie::continues_longer_match(int from, int until, int token_id) const noexcept {
+    for (int s = from; s != until; s = nodes_[size_t(s)].fail)
+        if (find_edge(s, token_id) >= 0)
+            return true;
+    return false;
+}
+
 bool HotwordTrie::apply_logits(int state, float *logits, int vocab_plus_blank) const noexcept {
     if (empty() || !logits || vocab_plus_blank <= 1 || state < 0 || size_t(state) >= nodes_.size())
         return false;
@@ -867,17 +888,17 @@ bool HotwordTrie::apply_logits(int state, float *logits, int vocab_plus_blank) c
     const float blank_logit = logits[blank_id];
     if (!std::isfinite(blank_logit))
         return false;
-    const float gate = blank_logit - (state == 0 ? 6.0f : 8.0f);
-    const auto &n = nodes_[size_t(state)];
     bool modified = false;
-    for (uint32_t i = n.edge_begin; i < n.edge_end; ++i) {
-        const Edge &e = edges_[i];
-        if (e.token_id >= 0 && e.token_id < blank_id && e.boost > 0.f) {
-            float &v = logits[e.token_id];
-            if (v >= gate) {
-                v += std::clamp(e.boost, 0.f, 6.f);
-                modified = true;
-            }
+    for (int s = state; s >= 0; s = nodes_[size_t(s)].fail) {
+        const Node &n = nodes_[size_t(s)];
+        const float gate = blank_logit - (s == 0 ? 6.0f : 8.0f);
+        for (uint32_t i = n.edge_begin; i < n.edge_end; ++i) {
+            const Edge &e = edges_[i];
+            if (e.token_id < 0 || e.token_id >= blank_id || e.boost <= 0.f || logits[e.token_id] < gate ||
+                continues_longer_match(state, s, e.token_id))
+                continue;
+            logits[e.token_id] += e.boost;
+            modified = true;
         }
     }
     return modified;
