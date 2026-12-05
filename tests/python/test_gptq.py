@@ -1092,3 +1092,57 @@ def test_run_sequential_parakeet_gptq_bias_updates_and_stacked_qkv_slices() -> N
     applied = apply_gptq_ops_to_weights(weights, q_ops, bias_updates=bias_updates)
     for k, v in bias_updates.items():
         assert np.array_equal(applied[k], v) and np.all(np.isfinite(v))
+
+
+def test_run_sequential_parakeet_gptq_ane_ln_all_returns_joint_enc_bias() -> None:
+    weights = _make_synthetic_parakeet_weights(seed=52, scale=0.04)
+    weights["joint.enc.bias"] = np.linspace(-0.2, 0.2, JOINT_DIM, dtype=np.float32)
+
+    t = np.arange(8000, dtype=np.float32) / 16000.0
+    clips = [(0.15 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)]
+    q8_out, q4_out = compute_parakeet_outlier_sets(weights, "q8")
+    q_ops, bias_updates = run_sequential_parakeet_gptq(
+        weights,
+        clips,
+        "q8",
+        q8_outliers=q8_out,
+        q4_outliers=q4_out,
+        ane_ln=policy.LnGuard.ALL,
+        progress=False,
+        return_biases=True,
+    )
+    assert set(q_ops) == set(expected_parakeet_linear_ops())
+    assert set(bias_updates) == {"joint.enc.bias"}
+    enc_b = bias_updates["joint.enc.bias"]
+    assert enc_b.shape == (JOINT_DIM,) and np.all(np.isfinite(enc_b))
+    assert not np.array_equal(enc_b, weights["joint.enc.bias"])
+
+
+def test_build_encoder_model_threads_override_biases() -> None:
+    ct = pytest.importorskip("coremltools")
+    import parakeet_coreml
+
+    weights = _make_synthetic_parakeet_weights(seed=53, scale=0.02)
+    override_bias = np.linspace(-0.35, 0.45, JOINT_DIM, dtype=np.float32)
+    override_biases = {"joint.enc.bias": override_bias}
+
+    for enumerated in (None, (2, 4)):
+        t = 4 if enumerated is not None else 2
+        mlmodel, _, _ = parakeet_coreml.build_encoder_model(
+            weights,
+            t,
+            ct.target.iOS17,
+            ln_guard=policy.LnGuard.ALL,
+            override_biases=override_biases,
+            enumerated=enumerated,
+        )
+        ops = {op.name: op for op in mlmodel._mil_program.functions["main"].operations}
+        assert np.array_equal(ops["enc"].bias.val, override_bias.astype(np.float16))
+
+    with pytest.raises(ValueError, match="unsupported bias key"):
+        parakeet_coreml.build_encoder_model(
+            weights,
+            2,
+            ct.target.iOS17,
+            override_biases={"encoder.layers.0.self_attn.linear_q.bias": np.zeros(D_MODEL, dtype=np.float32)},
+        )

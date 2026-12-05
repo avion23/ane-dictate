@@ -321,6 +321,7 @@ def build_encoder_model(
     fast_ane: bool = False,
     ln_guard: LnGuard = LnGuard.ALL,
     override_linear_ops: dict[str, np.ndarray] | None = None,
+    override_biases: dict[str, np.ndarray] | None = None,
     enumerated: tuple[int, ...] | None = None,
 ) -> tuple[ct.models.MLModel, dict[str, np.ndarray], list[str]]:
     """Builds the 24-layer FastConformer + joint.enc CoreML MLModel and tracks linear & depthwise ops.
@@ -601,10 +602,15 @@ def build_encoder_model(
             # 5. Out norm
             x = layer_norm(x, p + "norm_out", f"l{i}_out_ln", guarded)
 
+        enc_bias = (
+            override_biases["joint.enc.bias"]
+            if override_biases is not None and "joint.enc.bias" in override_biases
+            else weights["joint.enc.bias"]
+        )
         enc = conv1x1(
             x,
             np.asarray(weights["joint.enc.weight"], dtype=np.float32),
-            np.asarray(weights["joint.enc.bias"], dtype=np.float32),
+            np.asarray(enc_bias, dtype=np.float32),
             "enc",
         )
         return enc
@@ -638,6 +644,10 @@ def build_encoder_model(
         unknown = sorted(set(override_linear_ops) - set(linear_ops_f32))
         if unknown:
             raise ValueError(f"override_linear_ops contains unknown op(s): {unknown}")
+    if override_biases is not None:
+        unknown_biases = sorted(set(override_biases) - {"joint.enc.bias"})
+        if unknown_biases:
+            raise ValueError(f"override_biases contains unsupported bias key(s): {unknown_biases}")
 
     mlmodel = convert_fp16_program(prog, target, enumerated=enumerated)
     expected = dict.fromkeys(dw_op_names, "conv") | dict.fromkeys(dw_restore_op_names, "mul")
@@ -691,6 +701,22 @@ def compress_model(
     if after != before:
         raise RuntimeError(f"compression rewrote prescaled depthwise ops: expected {before}, got {after}")
     return compressed
+
+
+def _reset_palettize_pool() -> None:
+    """Clears coremltools 9.0's closed _compress_pool between multi-bucket palettization runs."""
+    try:
+        from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw_pass
+    except ImportError as err:
+        print(f"warning: could not import coremltools palettize_weights to reset _compress_pool: {err}", file=sys.stderr)
+        return
+    if not hasattr(_pw_pass, "_compress_pool"):
+        print("warning: coremltools palettize_weights has no _compress_pool attribute", file=sys.stderr)
+        return
+    pool = _pw_pass._compress_pool
+    if pool is not None:
+        pool.close()
+    _pw_pass._compress_pool = None
 
 
 def _compress_weights(
@@ -752,19 +778,11 @@ def _compress_weights(
             op_name_configs=op_pal_configs,
         )
         # coremltools 9.0 closes _compress_pool at end of pass without resetting to None, breaking multi-bucket export.
+        _reset_palettize_pool()
         try:
-            from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw_pass
-
-            _pw_pass._compress_pool = None
-        except Exception:
-            pass
-        palettized = apply_weight_compression(mlmodel, "compression::palettize_weights", pal_cfg)
-        try:
-            from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw_pass
-
-            _pw_pass._compress_pool = None
-        except Exception:
-            pass
+            palettized = apply_weight_compression(mlmodel, "compression::palettize_weights", pal_cfg)
+        finally:
+            _reset_palettize_pool()
         # Promote q4-outlier layers to q8 (or fp16 if also a q8 outlier) rather than leaving large fp16 blobs.
         q8_promote = {
             op_name: ct.optimize.coreml.OpLinearQuantizerConfig(
@@ -941,6 +959,7 @@ def main() -> None:
         print(f"q8 outlier protection: {len(q8_outliers)} / 193 ops kept in fp16")
 
     override_linear_ops: dict[str, np.ndarray] | None = None
+    override_biases: dict[str, np.ndarray] | None = None
     if args.gptq:
         from ane_weights.gptq import load_calibration_clips, run_sequential_parakeet_gptq
         from ane_weights.safetensors_io import load_safetensors_numpy
@@ -948,14 +967,14 @@ def main() -> None:
         clips = load_calibration_clips(calib_dir=calib_dir, calib_clips=calib_clips)
         print(f"Loaded {len(clips)} calibration clips for sequential GPTQ ({args.precision}) ...")
         full_weights = load_safetensors_numpy(safetensors_path)
-        override_linear_ops = run_sequential_parakeet_gptq(
+        override_linear_ops, override_biases = run_sequential_parakeet_gptq(
             full_weights,
             clips,
             args.precision,
             q8_outliers=q8_outliers,
             q4_outliers=q4_outliers,
-            # A reduced guard means a residual-gauged checkpoint: calibrate on the LayerNorm it is exported with.
-            ane_ln=None if ln_guard is LnGuard.ALL else ln_guard,
+            ane_ln=ln_guard,
+            return_biases=True,
         )
 
     plan_report: dict[str, object] = {}
@@ -979,6 +998,7 @@ def main() -> None:
             fast_ane=args.fast_ane,
             ln_guard=ln_guard,
             override_linear_ops=override_linear_ops,
+            override_biases=override_biases,
             enumerated=enumerated,
         )
 
