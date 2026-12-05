@@ -65,7 +65,7 @@ void download_parakeet(const std::string &dir_str, bool stock) {
                       "05e01c7f396c298cf7d23f61da7b504adeab698f0aaeafd9c82d198625464592"}
               : Asset{"model.safetensors",
                       "https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane/resolve/main/model.safetensors",
-                      "9b397e9a94e5aa0e878456b4f1e6d8aeb9117f4549a66f28faf72a7aa7399c92"};
+                      "0d5ef0e1a89fc67682db7a7b8cca4e014537d4d4fe9af35c37b2fb17c02ec256"};
     const Asset assets[] = {
         model_asset,
         {"tokenizer.vocab",
