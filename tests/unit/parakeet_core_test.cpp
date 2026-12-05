@@ -528,6 +528,10 @@ void test_decode_predictor_cache() {
         ids.insert(tok.id);
     check(plain_a.size() >= 30 && ids.size() >= 2, "the token history decides contested frames");
 
+    // The lanes only share out the matrix products: the same tokens, bit for bit, on one core and on several.
+    for (const size_t lanes : {2u, 3u, 4u, 6u})
+        check(same_tokens(pk::decode_greedy(d, a.data(), t, lanes), plain_a), "lanes do not change the tokens");
+
     pk::PredictorCache cache;
     check(same_tokens(pk::decode_greedy(d, a.data(), t, 1, nullptr, &cache), plain_a), "cold cache");
     check(cache.ids.size() == plain_a.size() && cache.states.size() >= plain_a.size(), "the decode is remembered");

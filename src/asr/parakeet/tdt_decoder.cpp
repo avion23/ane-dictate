@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <dispatch/dispatch.h>
 #include <fstream>
 #include <optional>
 #include <stdexcept>
@@ -124,20 +125,53 @@ std::optional<std::string> decode_piece(const std::string &raw) {
     return cleaned;
 }
 
+// One gate product of predict_step: y = m * x.
+struct GateProduct {
+    const simd::Matrix8 *m;
+    const int8_t *x;
+    float x_scale;
+    float *y;
+};
+
+void gate_product(void *ctx, size_t i) {
+    const GateProduct &p = static_cast<const GateProduct *>(ctx)[i];
+    simd::gemv8(*p.m, p.x, p.x_scale, p.y);
+}
+
+// The gate products of a step that depend on nothing computed in it: Wx of the first layer and Wh of every layer
+// (each layer's h is the one of the step before). From this many P-cores on they run side by side, one whole product
+// per core, and only Wx of the layers above the first is left for after the layer below. With fewer cores (an
+// iPhone has two) a product would be queued behind another or land on an efficiency core, so they run in line.
+constexpr size_t early_products = lstm_layers + 1;
+
 // Feeds one token embedding through the 2-layer prediction LSTM and joint.pred; h and c are [layer][pred_dim].
 // sigmoid(x) = (1 + tanh(x / 2)) / 2, so one vectorized tanh covers all four gates.
 void predict_step(const TdtDecoder &d, const float *input, float *h, float *c, float *pred, size_t lanes) {
     constexpr float half = 0.5f;
     constexpr int n = pred_dim;
-    std::array<int8_t, n> qx, qh;
-    std::array<float, 4 * n> gates, gates_h;
+    std::array<int8_t, n> qx;
+    std::array<std::array<int8_t, n>, lstm_layers> qh;
+    std::array<float, 4 * n> gates;
+    std::array<std::array<float, 4 * n>, lstm_layers> gates_h;
     std::array<float, n> squashed;
+    std::array<GateProduct, early_products> early;
+    for (size_t layer = 0; layer < d.wh.size(); ++layer) {
+        const float hs = simd::quantize_vec(h + layer * n, qh[layer].data(), n);
+        early[layer] = {&d.wh[layer], qh[layer].data(), hs, gates_h[layer].data()};
+    }
+    early[lstm_layers] = {&d.wx[0], qx.data(), simd::quantize_vec(input, qx.data(), n), gates.data()};
+    if (lanes >= early_products)
+        dispatch_apply_f(early_products, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), early.data(),
+                         gate_product);
+    else
+        for (size_t i = 0; i < early_products; ++i)
+            gate_product(early.data(), i);
     for (size_t layer = 0; layer < d.wx.size(); ++layer, h += n, c += n) {
-        const float xs = simd::quantize_vec(input, qx.data(), n);
-        const float hs = simd::quantize_vec(h, qh.data(), n);
-        simd::gemv8(d.wx[layer], qx.data(), xs, gates.data(), lanes);
-        simd::gemv8(d.wh[layer], qh.data(), hs, gates_h.data(), lanes);
-        vDSP_vadd(gates.data(), 1, gates_h.data(), 1, gates.data(), 1, 4 * n);
+        if (layer > 0) {
+            const float xs = simd::quantize_vec(input, qx.data(), n);
+            simd::gemv8(d.wx[layer], qx.data(), xs, gates.data());
+        }
+        vDSP_vadd(gates.data(), 1, gates_h[layer].data(), 1, gates.data(), 1, 4 * n);
         vDSP_vsmul(gates.data(), 1, &half, gates.data(), 1, 2 * n);
         vDSP_vsmul(gates.data() + 3 * n, 1, &half, gates.data() + 3 * n, 1, n);
         const int count = 4 * n;
