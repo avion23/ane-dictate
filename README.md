@@ -46,7 +46,7 @@ Native C++ macOS live-dictation daemon (`~640 KB`) running **Parakeet TDT 0.6B v
 ```sh
 brew tap avion23/ane-dictate https://github.com/avion23/ane-dictate
 brew install avion23/ane-dictate/ane-dictate
-ane-dictate download                     # fetches & SHA-256-verifies ANE-tuned Parakeet TDT 0.6B v3 (avion23/parakeet-tdt-0.6b-v3-ane; pass --stock for upstream)
+ane-dictate download                     # fetches the ANE-tuned Parakeet TDT 0.6B v3 (avion23/parakeet-tdt-0.6b-v3-ane; pass --stock for upstream)
 brew services start ane-dictate
 ane-dictate doctor
 ```
@@ -106,9 +106,7 @@ After every `brew upgrade ane-dictate`, re-run the script without `--init` and r
 | Backend | `1.3 s` | `7.4 s` | `20.9 s` | Boot | Peak RAM | GPU |
 |---|---:|---:|---:|---:|---:|---|
 | **`parakeet-ane` `q8`** *(default)* | 🟢 **8.9 ms** | 🔵 **20.5 ms** | 🟡 **61.4 ms** | 🟡 9.1 s | 1.26 GB | 🟢 **0%** |
-| `parakeet-ane` `fp16` | 🟢 12.9 ms | 🔵 20.7 ms | 🟡 62.7 ms | 🟡 10.7 s | 2.37 GB | 🟢 **0%** |
 | `parakeet-mlx` `q8` | 🟢 9.7 ms | 🔵 20.3 ms | 🟡 53.4 ms | 🟢 0.29 s | 1.26 GB | Metal |
-| `parakeet-mlx` `fp16` | 🟢 14.6 ms | 🔵 24.3 ms | 🟡 54.8 ms | 🟢 0.22 s | 1.87 GB | Metal |
 | `whistle` *(7 langs)* | 🟢 6.8 ms | 🟢 17.1 ms | 🟡 58.5 ms | 🔴 17.8 s | 245 MB | 🟢 **0%** |
 
 <details>
@@ -135,9 +133,7 @@ Baseline `bench/latency.py` per-language breakdown:
 | Backend | `say_en` (7.4 s) | `say_de` (5.2 s) | `say_fr` (4.7 s) | Noise (-46 dBFS) |
 |---|---:|---:|---:|---|
 | **`parakeet-ane` `q8`** | **20.5 ms** (`12.8` ANE + `7.6` CPU) | **18.0 ms** (`12.8` ANE + `5.4` CPU) | **18.1 ms** (`12.8` ANE + `5.3` CPU) | Empty |
-| `parakeet-ane` `fp16` | 20.7 ms (`13.3` ANE + `7.6` CPU) | 18.6 ms (`13.2` ANE + `5.4` CPU) | 18.6 ms (`13.3` ANE + `5.3` CPU) | Empty |
 | `parakeet-mlx` `q8` | 20.3 ms (`16.8` GPU + `3.4` CPU) | 18.5 ms (`16.1` GPU + `2.4` CPU) | 15.9 ms (`12.8` GPU + `3.0` CPU) | Empty |
-| `parakeet-mlx` `fp16` | 24.3 ms (`20.5` GPU + `3.5` CPU) | 22.8 ms (`19.9` GPU + `2.8` CPU) | 18.8 ms (`15.9` GPU + `2.9` CPU) | Empty |
 | `whistle` | 17.1 ms (`3.0` ANE + `14.1` CPU) | 19.1 ms (`3.0` ANE + `16.1` CPU) | 16.7 ms (`3.0` ANE + `13.6` CPU) | `"Thank you."` |
 
 </details>
@@ -198,7 +194,7 @@ Optional `~/.config/ane-dictate/config` (precedence: CLI > `ANE_DICTATE_*` env >
 
 ```ini
 backend   = parakeet-ane   # parakeet-ane (default) | parakeet-coreml | parakeet-mlx | whistle
-precision = q8             # q8 (default) | fp16 | q4 (parakeet-coreml & parakeet-mlx)
+precision = q8             # q8 (default) | q4 (parakeet-coreml & parakeet-mlx)
 lang      = auto           # auto | en | de | fr | es | it | nl | pl
 vocab     = ~/.config/ane-dictate/vocab.json   # auto-discovered in $XDG_CONFIG_HOME or ~/.config/ane-dictate/vocab.{json,txt}
 hotkey    = true           # true | false
@@ -227,7 +223,7 @@ Exports `encoder_t32.mlmodelc`, `encoder_t112.mlmodelc`, `cpu_head.safetensors`,
 
 ```sh
 ane-dictate download
-uv run --python 3.12 --script export/parakeet_coreml.py --precision q8  # or q4 / fp16
+uv run --python 3.12 --script export/parakeet_coreml.py --precision q8  # or q4
 ane-dictate serve --backend parakeet-coreml --precision q8             # or --precision q4
 ```
 

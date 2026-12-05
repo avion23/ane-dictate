@@ -149,8 +149,7 @@ std::string build_conformer_func(const std::string &func_name, int t, const Prog
     return ir.finish(func_name, params, enc);
 }
 
-LayerRefs pack_layer(SafetensorsFile &st, MilBlob &blob, int layer_idx, bool quantize,
-                     const std::vector<float> &pos_small, const std::vector<float> &pos_large,
+LayerRefs pack_layer(SafetensorsFile &st, MilBlob &blob, int layer_idx, const std::vector<float> &pos_small, const std::vector<float> &pos_large,
                      std::vector<float> &proj_scratch) {
     const std::string p = "encoder.layers." + std::to_string(layer_idx) + ".";
     LayerRefs L{};
@@ -169,11 +168,11 @@ LayerRefs pack_layer(SafetensorsFile &st, MilBlob &blob, int layer_idx, bool qua
 
     {
         const auto w = st.take_f32(p + "feed_forward1.linear1.weight", {ff_dim, d_model});
-        L.ff1_up = blob.add_linear(w.data(), ff_dim, d_model, quantize);
+        L.ff1_up = blob.add_linear(w.data(), ff_dim, d_model, true);
     }
     {
         const auto w = st.take_f32(p + "feed_forward1.linear2.weight", {d_model, ff_dim});
-        L.ff1_down = blob.add_linear(w.data(), d_model, ff_dim, quantize, 0.5f);
+        L.ff1_down = blob.add_linear(w.data(), d_model, ff_dim, true, 0.5f);
     }
     {
         auto q = st.take_f32(p + "self_attn.linear_q.weight", {d_model, d_model});
@@ -182,13 +181,13 @@ LayerRefs pack_layer(SafetensorsFile &st, MilBlob &blob, int layer_idx, bool qua
         q.reserve(3 * size_t(d_model) * size_t(d_model));
         q.insert(q.end(), k.begin(), k.end());
         q.insert(q.end(), v.begin(), v.end());
-        L.qkv = blob.add_linear(q.data(), 3 * d_model, d_model, quantize);
+        L.qkv = blob.add_linear(q.data(), 3 * d_model, d_model, true);
     }
     {
         const auto w = st.take_f32(p + "self_attn.linear_out.weight", {d_model, d_model});
         // Keep L0.att_out in FP16 so un-normed attention outputs on 0 dBFS impulses cannot hit the M2
         // pre-scale INT8 accumulator cliff (q*x up to 42,740 >= 32,768 before *s).
-        L.att_out = blob.add_linear(w.data(), d_model, d_model, quantize && layer_idx != 0);
+        L.att_out = blob.add_linear(w.data(), d_model, d_model, layer_idx != 0);
     }
     {
         // The positions are constants, so their projection is too: fold it here in FP32 rather than run a
@@ -212,13 +211,13 @@ LayerRefs pack_layer(SafetensorsFile &st, MilBlob &blob, int layer_idx, bool qua
     }
     {
         const auto w = st.take_f32(p + "conv.pointwise_conv1.weight", {2 * d_model, 1, d_model});
-        L.pw1 = blob.add_linear(w.data(), 2 * d_model, d_model, quantize);
+        L.pw1 = blob.add_linear(w.data(), 2 * d_model, d_model, true);
     }
     {
         const auto w = st.take_f32(p + "conv.pointwise_conv2.weight", {d_model, 1, d_model});
         // Keep early pw2 (L0..L2) in FP16 so SiLU(dw_conv) spikes cannot approach the M2 Q8 pre-scale cliff
         // (L1=20.8k, L2=30.7k vs FP16 <= 1.5k).
-        L.pw2 = blob.add_linear(w.data(), d_model, d_model, quantize && layer_idx > 2);
+        L.pw2 = blob.add_linear(w.data(), d_model, d_model, layer_idx > 2);
     }
     {
         // Fold BatchNorm (eps 1e-5) into depthwise conv: w' = w * scale, b' = beta - mean * scale.
@@ -255,11 +254,11 @@ LayerRefs pack_layer(SafetensorsFile &st, MilBlob &blob, int layer_idx, bool qua
     }
     {
         const auto w = st.take_f32(p + "feed_forward2.linear1.weight", {ff_dim, d_model});
-        L.ff2_up = blob.add_linear(w.data(), ff_dim, d_model, quantize);
+        L.ff2_up = blob.add_linear(w.data(), ff_dim, d_model, true);
     }
     {
         const auto w = st.take_f32(p + "feed_forward2.linear2.weight", {d_model, ff_dim});
-        L.ff2_down = blob.add_linear(w.data(), d_model, ff_dim, quantize, 0.5f);
+        L.ff2_down = blob.add_linear(w.data(), d_model, ff_dim, true, 0.5f);
     }
     return L;
 }
@@ -303,27 +302,26 @@ Bucket inspect_bucket(ane::session &s, const char *name, int expected_t) {
 }
 
 LoadedAne load_ane(const std::string &dir, Precision precision) {
-    if (precision == Precision::q4)
-        throw std::invalid_argument("the parakeet-ane backend supports q8 (default) or fp16 precision");
-    const bool quantize = (precision == Precision::q8);
+    if (precision != Precision::q8)
+        throw std::invalid_argument("the parakeet-ane backend supports only q8 precision");
 
     SafetensorsFile st(dir + "/model.safetensors");
     Subsampling sub = load_subsampling(st);
 
-    // Reserve MILBlob size upfront (~620 MiB for mixed q8/outlier-fp16, ~1158 MiB for fp16) to avoid reallocs.
-    MilBlob blob(quantize ? (660ULL << 20) : (1200ULL << 20));
+    // Reserve MILBlob size upfront (~620 MiB for mixed q8/outlier-fp16) to avoid reallocs.
+    MilBlob blob(660ULL << 20);
     ProgramRefs refs{};
     refs.layers.resize(size_t(layers));
     const auto pos_small = planar_positions(bucket_small), pos_large = planar_positions(bucket_large);
     std::vector<float> proj_scratch;
 
     for (int i = 0; i < layers; ++i)
-        refs.layers[size_t(i)] = pack_layer(st, blob, i, quantize, pos_small, pos_large, proj_scratch);
+        refs.layers[size_t(i)] = pack_layer(st, blob, i, pos_small, pos_large, proj_scratch);
 
     {
         const auto w = st.take_f32("joint.enc.weight", {joint_dim, d_model});
         const auto b = st.take_f32("joint.enc.bias", {joint_dim});
-        refs.joint_enc_w = blob.add_linear(w.data(), joint_dim, d_model, quantize);
+        refs.joint_enc_w = blob.add_linear(w.data(), joint_dim, d_model, true);
         refs.joint_enc_b = blob.add_f16(b.data(), b.size());
     }
 

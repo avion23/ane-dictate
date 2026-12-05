@@ -319,15 +319,15 @@ def test_streaming_metadata_gives_lag_ece_and_rtfx() -> None:
 def test_plan_runs_shares_one_load_per_model() -> None:
     configs = [
         ("parakeet-ane", "q8", "live"),
-        ("parakeet-ane", "fp16", "batch"),
+        ("parakeet-coreml", "q4", "batch"),
         ("parakeet-ane", "q8", "batch"),
-        ("parakeet-mlx", "fp16", "batch"),
+        ("parakeet-mlx", "q4", "batch"),
         ("parakeet-ane", "q8", "live"),
     ]
     assert am.plan_runs(configs) == [
         ("parakeet-ane", "q8", ("batch", "live")),
-        ("parakeet-ane", "fp16", ("batch",)),
-        ("parakeet-mlx", "fp16", ("batch",)),
+        ("parakeet-coreml", "q4", ("batch",)),
+        ("parakeet-mlx", "q4", ("batch",)),
     ]
     assert am.plan_runs([]) == []
     with pytest.raises(ValueError, match="unknown mode"):
@@ -425,14 +425,14 @@ def test_eval_quality_runs_both_modes_in_one_eval_stream_load(
     binary.write_text(_FAKE_EVAL_STREAM)
     binary.chmod(0o755)
 
-    names = ["parakeet-ane:q8:batch", "parakeet-ane:q8:live", "parakeet-mlx:fp16:batch", "parakeet-ane:fp16:live"]
+    names = ["parakeet-ane:q8:batch", "parakeet-ane:q8:live", "parakeet-mlx:q4:batch", "parakeet-coreml:q4:live"]
     configs = [(cfg, *am.parse_config(cfg)) for cfg in names]
     results = eq.evaluate(str(binary), "/model", configs, items)
     calls = [json.loads(line) for line in Path(f"{binary}.calls").read_text().splitlines()]
     assert calls == [
         {"mode": "both", "backend": "parakeet-ane", "wavs": len(items)},  # q8 batch + live: one model load
         {"mode": "batch", "backend": "parakeet-mlx", "wavs": len(items)},
-        {"mode": "live", "backend": "parakeet-ane", "wavs": len(items)},
+        {"mode": "live", "backend": "parakeet-coreml", "wavs": len(items)},
     ]
     assert list(results) == names
     assert results["parakeet-ane:q8:live"]["mean_commit_lag_ms"] == 600.0

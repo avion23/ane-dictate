@@ -668,7 +668,7 @@ def add_multilingual_arguments(parser: argparse.ArgumentParser) -> None:
         choices=("parakeet-ane", "parakeet-coreml", "parakeet-mlx", "whistle"),
         help="ASR backend passed to eval-stream.",
     )
-    parser.add_argument("--precision", default="q8", choices=("fp16", "q8", "q4"), help="Quantization precision.")
+    parser.add_argument("--precision", default="q8", choices=("q8", "q4"), help="Quantization precision.")
     parser.add_argument(
         "--mode",
         default="both",

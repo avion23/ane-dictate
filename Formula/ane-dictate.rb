@@ -40,7 +40,7 @@ class AneDictate < Formula
 
   def caveats
     <<~EOS
-      Download and SHA-256-verify the Parakeet TDT 0.6B v3 model once (2.5 GB, 25 languages):
+      Download the Parakeet TDT 0.6B v3 model once (2.5 GB, 25 languages):
         ane-dictate download
 
       Or export the smaller Whistle ANE model (about 220 MB, needs uv) for --backend whistle:

@@ -41,6 +41,7 @@ class Transcriber {
     size_t chunk_limit() const { return std::min(max_chunk_samples(), max_piece_samples); }
 };
 
-// Throws if the backend is not built in or DIR does not hold its model.
+// Throws if the backend is not built in or DIR does not hold its model. The Whistle backend has one model and
+// ignores `precision`.
 std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string &model_dir, Precision precision);
 } // namespace dictate

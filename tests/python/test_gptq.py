@@ -856,7 +856,8 @@ def test_export_outlier_sets_and_constants_match_canonical_policy() -> None:
     q8_set, q4_set = compute_parakeet_outlier_sets(weights, "q4")
     assert parakeet_coreml.compute_outlier_sets(weights, "q4") == (q8_set, q4_set)
     assert parakeet_coreml.compute_outlier_sets(weights, "q8") == (q8_set, set())
-    assert parakeet_coreml.compute_outlier_sets(weights, "fp16") == (set(), set())
+    with pytest.raises(ValueError, match="unsupported precision"):
+        parakeet_coreml.compute_outlier_sets(weights, "fp16")
 
 
 def test_distill_and_gptq_only_reference_existing_mlx_numpy_attributes() -> None:

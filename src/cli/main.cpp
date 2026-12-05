@@ -36,13 +36,13 @@ constexpr char usage[] =
     "       ane-dictate --version\n"
     "  Local live dictation on Apple silicon. 'serve' keeps the speech model warm and records the microphone\n"
     "  between 'start' and 'stop'. Unless --no-hotkey, F18 or Ctrl+Cmd+D toggles live dictation typed at the\n"
-    "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches and SHA-256-verifies ANE-tuned\n"
-    "  Parakeet TDT 0.6B v3 weights (pass --stock for upstream). 'doctor' checks models, daemon, and Accessibility.\n"
+    "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches the ANE-tuned Parakeet\n"
+    "  TDT 0.6B v3 weights (pass --stock for upstream). 'doctor' checks models, daemon, and Accessibility.\n"
     "  B: parakeet-ane (Parakeet TDT 0.6B v3 on ANE + CPU INT8, 0% GPU, default; alias: parakeet),\n"
     "     parakeet-coreml (Parakeet TDT 0.6B v3 via CoreML ANE + CPU INT8),\n"
     "     parakeet-mlx (Parakeet TDT 0.6B v3 on GPU via MLX + CPU INT8), or whistle (Whistle on ANE);\n"
     "     defaults to $ANE_DICTATE_BACKEND.\n"
-    "  P: q8 (default), fp16, or q4 (parakeet-coreml and parakeet-mlx); defaults to $ANE_DICTATE_PRECISION.\n"
+    "  P: q8 (default) or q4 (parakeet-coreml and parakeet-mlx); defaults to $ANE_DICTATE_PRECISION.\n"
     "  LANG: auto (default), en, de, fr, es, it, nl, pl. Parakeet detects 25 European languages itself and\n"
     "  ignores a fixed LANG.\n"
     "  --model defaults to $ANE_DICTATE_MODEL, config, or ~/Library/Application Support/ane-dictate/{parakeet|model}.\n"
@@ -174,7 +174,7 @@ Args parse(int argc, char **argv) {
     if (a.config.backend && !dictate::parse_backend(*a.config.backend))
         throw std::runtime_error(a.config.path + ": backend expects parakeet-ane, parakeet-coreml, parakeet-mlx or whistle");
     if (a.config.precision && !dictate::parse_precision(*a.config.precision))
-        throw std::runtime_error(a.config.path + ": precision expects fp16, q8 or q4");
+        throw std::runtime_error(a.config.path + ": precision expects q8 or q4");
     if (a.config.lang && !dictate::parse_language(*a.config.lang))
         throw std::runtime_error(a.config.path + ": lang expects auto, en, de, fr, es, it, nl or pl");
     if (!a.explicit_no_hotkey && a.config.hotkey)
@@ -193,7 +193,6 @@ Args parse(int argc, char **argv) {
         if (a.backend == dictate::Backend::whistle) {
             if (!a.precision_name.empty())
                 throw Usage("--precision applies only to Parakeet backends");
-            a.precision = dictate::Precision::fp16;
         } else {
             // Do not inherit a config precision (e.g. q4 for parakeet-mlx) when CLI --backend switched backends.
             const bool same_config_backend =
@@ -204,7 +203,7 @@ Args parse(int argc, char **argv) {
             const auto precision_choice = dictate::parse_precision(
                 a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", precision_fallback) : a.precision_name);
             if (!precision_choice)
-                throw Usage("--precision expects fp16, q8 or q4");
+                throw Usage("--precision expects q8 or q4");
             if (a.backend == dictate::Backend::parakeet_ane && *precision_choice == dictate::Precision::q4)
                 throw Usage("precision 'q4' is supported only with --backend parakeet-coreml or parakeet-mlx");
             a.precision = *precision_choice;
@@ -287,7 +286,7 @@ void doctor(const Args &a) {
                 has_parakeet ? model_origin(parakeet_dir) : "missing — run 'ane-dictate download'",
                 parakeet_dir.c_str());
     std::string coreml_ready;
-    for (const char *p : {"q8", "q4", "fp16"}) {
+    for (const char *p : {"q8", "q4"}) {
         const fs::path cdir = parakeet_dir / (std::string("coreml_") + p);
         if (fs::exists(cdir / "encoder_t32.mlmodelc") && fs::exists(cdir / "encoder_t112.mlmodelc")) {
             if (!coreml_ready.empty())

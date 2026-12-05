@@ -85,11 +85,11 @@ int main() try {
     const auto tmp = std::filesystem::temp_directory_path() / "ane-dictate-config-test.conf";
     {
         std::ofstream out(tmp);
-        out << "backend = parakeet\nprecision = fp16\nhotkey = true\n";
+        out << "backend = parakeet\nprecision = q4\nhotkey = true\n";
     }
     setenv("ANE_DICTATE_CONFIG", tmp.c_str(), 1);
     const auto loaded = dictate::load_config();
-    check(loaded.loaded && loaded.backend == "parakeet" && loaded.precision == "fp16" && loaded.hotkey == true,
+    check(loaded.loaded && loaded.backend == "parakeet" && loaded.precision == "q4" && loaded.hotkey == true,
           "load_config explicit file");
     std::filesystem::remove(tmp);
 
@@ -169,7 +169,7 @@ int main() try {
     check(dictate::parse_backend("whistle") == dictate::Backend::whistle, "parse whistle");
     check(!dictate::parse_backend("unknown").has_value(), "reject unknown backend");
     check(dictate::parse_precision("q8") == dictate::Precision::q8, "parse q8");
-    check(dictate::parse_precision("fp16") == dictate::Precision::fp16, "parse fp16");
+    check(!dictate::parse_precision("fp16").has_value(), "fp16 is not a precision to choose");
     check(dictate::parse_precision("q4") == dictate::Precision::q4, "parse q4");
     check(!dictate::parse_precision("int8").has_value(), "reject unknown precision");
     check(dictate::parse_language("auto") == dictate::Language::detect, "parse auto");

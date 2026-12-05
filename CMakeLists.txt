@@ -211,6 +211,12 @@ target_include_directories(ipc-test PRIVATE src)
 target_compile_options(ipc-test PRIVATE ${strict_flags})
 add_test(NAME ipc COMMAND ipc-test)
 
+# download.cpp alone: what counts as a whole downloaded file, without the network.
+add_executable(download-test tests/unit/download_test.cpp src/cli/download.cpp)
+target_include_directories(download-test PRIVATE src)
+target_compile_options(download-test PRIVATE ${strict_flags})
+add_test(NAME download COMMAND download-test)
+
 add_executable(int8-gemv-test tests/unit/int8_gemv_test.cpp)
 target_compile_options(int8-gemv-test PRIVATE ${strict_flags})
 target_link_libraries(int8-gemv-test PRIVATE dictate_int8)
@@ -228,7 +234,8 @@ target_compile_definitions(parakeet-core-test PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(parakeet-core-test PRIVATE
   dictate_asr $<COMPILE_ONLY:dictate_parakeet_core> $<COMPILE_ONLY:ane::ane_native>)
 add_test(NAME parakeet_core COMMAND parakeet-core-test)
-set_tests_properties(stream audio sample_window recorder config ipc int8_gemv parakeet_core PROPERTIES LABELS "unit")
+set_tests_properties(stream audio sample_window recorder config ipc download int8_gemv parakeet_core
+  PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)

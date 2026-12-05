@@ -38,8 +38,6 @@ using Weights = std::unordered_map<std::string, mx::array>;
 
 int bits_of(Precision precision) {
     switch (precision) {
-    case Precision::fp16:
-        return 0;
     case Precision::q8:
         return 8;
     case Precision::q4:
@@ -70,7 +68,7 @@ class Loader {
     }
 };
 
-// y = x W^T + b with W [out][in] dense in the compute dtype or affine-quantized along `in`.
+// y = x W^T + b with W [out][in] affine-quantized along `in` to `bits` bits.
 class Linear {
     mx::array w_;
     std::optional<mx::array> scales_, biases_, bias_;
@@ -78,12 +76,10 @@ class Linear {
 
   public:
     Linear(mx::array w, std::optional<mx::array> bias, int bits) : w_(mx::astype(std::move(w), compute)), bits_(bits) {
-        if (bits_) {
-            auto q = mx::quantize(w_, group_size, bits_);
-            w_ = q[0];
-            scales_ = q[1];
-            biases_ = q[2];
-        }
+        auto q = mx::quantize(w_, group_size, bits_);
+        w_ = q[0];
+        scales_ = q[1];
+        biases_ = q[2];
         if (bias)
             bias_ = mx::astype(*bias, compute);
     }
@@ -94,8 +90,7 @@ class Linear {
                 out.push_back(**a);
     }
     mx::array operator()(const mx::array &x) const {
-        auto y = bits_ ? mx::quantized_matmul(x, w_, *scales_, biases_, true, group_size, bits_)
-                       : mx::matmul(x, mx::transpose(w_));
+        auto y = mx::quantized_matmul(x, w_, *scales_, biases_, true, group_size, bits_);
         return bias_ ? y + *bias_ : y;
     }
 };
@@ -201,7 +196,7 @@ Loaded load(const std::string &dir, Precision precision) {
     }
     // At 4 bits this first projection alone turns "tombe dehors" in say_fr.wav into "tombe d'or" (as parakeet-mlx
     // quantized to 4 bits does), so it keeps 8.
-    auto sub_out = linear("encoder.pre_encode.out", d_model, sub_channels * sub_freq, true, bits ? 8 : 0);
+    auto sub_out = linear("encoder.pre_encode.out", d_model, sub_channels * sub_freq, true, 8);
     batch.insert(batch.end(), sub_weight.begin(), sub_weight.end());
     batch.insert(batch.end(), sub_bias.begin(), sub_bias.end());
     sub_out.collect(batch);

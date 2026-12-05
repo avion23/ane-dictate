@@ -26,7 +26,7 @@ inline std::string_view trim(std::string_view s) {
     return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
 }
 enum class Backend : uint8_t { parakeet_ane, parakeet_coreml, parakeet_mlx, whistle };
-enum class Precision : uint8_t { fp16, q8, q4 };
+enum class Precision : uint8_t { q8, q4 };
 enum class Language : uint8_t { en, de, fr, es, it, nl, pl, detect };
 
 inline constexpr std::array<std::string_view, 7> language_codes{"en", "de", "fr", "es", "it", "nl", "pl"};
@@ -61,8 +61,6 @@ inline std::optional<Backend> parse_backend(std::string_view name) {
 }
 
 inline std::optional<Precision> parse_precision(std::string_view name) {
-    if (name == "fp16")
-        return Precision::fp16;
     if (name == "q8")
         return Precision::q8;
     if (name == "q4")

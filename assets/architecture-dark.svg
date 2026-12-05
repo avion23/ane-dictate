@@ -15,7 +15,7 @@
   <!-- Tier 1: CLI -> Daemon -> Platform (y=64..106) -->
   <rect x="20" y="64" width="210" height="42" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
   <text x="125" y="82" text-anchor="middle" fill="#F0F6FC" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">ane-dictate (cli)</text>
-  <text x="125" y="97" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">main · SHA-256 download</text>
+  <text x="125" y="97" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">main · model download</text>
 
   <line x1="230" y1="85" x2="262" y2="85" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
 

@@ -11,7 +11,7 @@ Standard library only, so it runs without the ane_weights package; `ane-weights 
 
 Usage:
   python3 bench/latency.py [--binary PATH] [--backend parakeet-ane|parakeet-coreml|parakeet-mlx|whistle]
-                           [--precision q8|fp16|q4] [--runs 10] [--json FILE]
+                           [--precision q8|q4] [--runs 10] [--json FILE]
                            [--baseline FILE [--max-regression-pct PCT]]
 """
 import argparse
@@ -199,7 +199,7 @@ def add_bench_arguments(ap):
     ap.add_argument(
         "--backend", choices=["parakeet-ane", "parakeet-coreml", "parakeet-mlx", "whistle"], default="parakeet-ane"
     )
-    ap.add_argument("--precision", choices=["q8", "fp16", "q4"], default="q8")
+    ap.add_argument("--precision", choices=["q8", "q4"], default="q8")
     ap.add_argument("--model", default=None)
     ap.add_argument("--warmups", type=int, default=2)
     ap.add_argument("--runs", type=int, default=10)

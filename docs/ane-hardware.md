@@ -307,7 +307,7 @@ Live `_ANECompiler` probes on M4 Max established exact accept/reject boundaries 
 
 ### 4.3 Graph Layout & Planner Legalization Rules
 
-To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0–5 `--fast-ane` `ln_guard=all`, `2,093 / 2,093` standard `tanh` ops for `q8`/`q4`, and `1,969 / 1,969` for `fp16` in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
+To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0–5 `--fast-ane` `ln_guard=all`, `2,093 / 2,093` standard `tanh` ops for `q8`/`q4` in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
 
 * **Channel-major 4D `[1, C, 1, T]` layout:** Express linear projections as `1×1` `conv` over `[1, C, 1, T]` rather than trailing-axis `linear` / `matmul` operations, keeping the `C` axis aligned with the ANE compute core channel dimension and eliminating inter-layer transposes.
 * **Zero-transpose `[1, H, D, T]` RelPos MHA:** Both query/key/value projections (`[1, 8, 128, T]`) and constant-folded relative-position projections (`linear_pos` pre-folded into `[1, 8, 128, 2T-1]`) operate in `[1, H, D, T]` layout so multi-head attention runs end-to-end without shape permutations around every `matmul`.
@@ -322,10 +322,10 @@ To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0–5 `--fast-
 
 `ane-dictate` includes both a public App-Store-legal CoreML backend ([`parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm)) and a direct private-framework `_ANEClient` backend ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) sharing identical MIL numerics safeguards:
 
-| Metric / Property | `parakeet-coreml` (`q8` / `q4` / `fp16`) | `parakeet-ane` (`_ANEClient` / `_ANEInMemoryModel`) |
+| Metric / Property | `parakeet-coreml` (`q8` / `q4`) | `parakeet-ane` (`_ANEClient` / `_ANEInMemoryModel`) |
 | :--- | :--- | :--- |
 | **Framework & API** | Public `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`) | Private `AppleNeuralEngine.framework` (`_ANEClient`) |
-| **`MLComputePlan` ANE Placement** | **`1,729 / 1,729`** (`--fast-ane` `ln_guard=all`) / **`2,093 / 2,093`** (`q8`, `q4`); **`1,969 / 1,969`** (`fp16`) | Native MIL compiled directly to ANE |
+| **`MLComputePlan` ANE Placement** | **`1,729 / 1,729`** (`--fast-ane` `ln_guard=all`) / **`2,093 / 2,093`** (`q8`, `q4`) | Native MIL compiled directly to ANE |
 | **Warm Load Latency** | **`166–177 ms`** typical (`152–299 ms` across runs; first-ever CoreML compile `14.5–31.7 s` cached on disk) | **`~10.5–21.8 s`** per process start (`11.95–21.13 s` / `14.98–16.71 s`; no persistent cross-process cache for in-memory MIL) |
 | **Encoder Forward (`q8`, M4 Max)** | **`20.90 ms`** (`5.6 s` clip), **`64.10 ms`** (`17.9 s` clip) | Comparable silicon execution once compiled |
 | **Host Process RSS** | **`131–188 MB`** (`q8`: `131–178 MB` peak / `188 MB` RSS; `q4`: `132–177 MB` peak / `187 MB` RSS; weights reside in `aned`) | **`1.42–2.38 GB`** (in-memory MIL + weight staging in caller address space) |
@@ -381,7 +381,7 @@ uv run ane-weights audit-ane \
 
 ### 6.3 CoreML ANE Bundle Export & `MLComputePlan` Inspection
 
-Exports `T ∈ {32, 112}` CoreML encoder bundles (`fp16`, `q8`, or `q4`), runs `coremlcompiler`, and verifies `100%` ANE placement via `MLComputePlan`:
+Exports `T ∈ {32, 112}` CoreML encoder bundles (`q8` or `q4`), runs `coremlcompiler`, and verifies `100%` ANE placement via `MLComputePlan`:
 
 ```sh
 uv run --python 3.12 --script export/parakeet_coreml.py \
@@ -389,7 +389,7 @@ uv run --python 3.12 --script export/parakeet_coreml.py \
   --precision q8
 ```
 
-*(Supports `--precision {fp16,q8,q4}`, `--out`, and `--no-compile`.)*
+*(Supports `--precision {q8,q4}`, `--out`, and `--no-compile`.)*
 
 ### 6.4 Acknowledgments, References & Source Map
 
@@ -402,7 +402,7 @@ The hardware arithmetic model and fixed-point safeguard rules in this repository
   * [`python/ane_weights/ane_oracle.py`](../python/ane_weights/ane_oracle.py) — M2+ fixed-point oracle & LayerNorm/Q8/`dw_conv` auditors
   * [`python/ane_weights/audit_ane.py`](../python/ane_weights/audit_ane.py) — End-to-end utterance & stress-clip ANE audit driver
   * [`tests/python/test_ane_oracle.py`](../tests/python/test_ane_oracle.py) — Bit-exact M2 oracle & Q8 cliff unit tests
-  * [`export/parakeet_coreml.py`](../export/parakeet_coreml.py) — Guarded CoreML (`fp16` / `q8` / `q4`) exporter & `MLComputePlan` verifier
+  * [`export/parakeet_coreml.py`](../export/parakeet_coreml.py) — Guarded CoreML (`q8` / `q4`) exporter & `MLComputePlan` verifier
   * [`src/asr/parakeet/parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp) — Direct `MILBlob v2` builder, MIL safeguards & `_ANEClient` encoder
   * [`src/asr/parakeet/parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm) — Public `CoreML.framework` ANE runtime
   * [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) — P-core L2 NEON `vdotq_s32` TDT LSTM & joint decoder

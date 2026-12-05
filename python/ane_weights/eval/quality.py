@@ -50,9 +50,7 @@ DEFAULT_HUMAN = str(default_cache_dir() / "librispeech_human")
 DEFAULT_CONFIGS: tuple[str, ...] = (
     "parakeet-ane:q8:batch",
     "parakeet-ane:q8:live",
-    "parakeet-ane:fp16:batch",
-    "parakeet-ane:fp16:live",
-    "parakeet-mlx:fp16:batch",
+    "parakeet-mlx:q8:batch",
 )
 
 DICTATION_CLAUSES = [

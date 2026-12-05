@@ -101,9 +101,7 @@ std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string
         throw std::runtime_error(
             "this build has no MLX backend (configure with -DANE_DICTATE_MLX=ON and MLX, or use --backend parakeet-ane)");
 #endif
-    case Backend::whistle:
-        if (precision != Precision::fp16)
-            throw std::invalid_argument("the whistle backend runs only in fp16");
+    case Backend::whistle: // one model, no precision to choose
         return make_whistle_transcriber(model_dir);
 #else
     case Backend::parakeet_ane:

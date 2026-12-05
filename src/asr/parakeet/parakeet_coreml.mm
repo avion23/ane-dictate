@@ -29,8 +29,6 @@ using namespace parakeet;
 
 const char *precision_tag(Precision precision) {
     switch (precision) {
-    case Precision::fp16:
-        return "fp16";
     case Precision::q8:
         return "q8";
     case Precision::q4:
