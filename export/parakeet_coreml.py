@@ -3,7 +3,12 @@
 # requires-python = ">=3.12,<3.13"
 # dependencies = ["coremltools>=9.0", "mlx>=0.30", "numpy>=2.0", "safetensors>=0.4", "scikit-learn>=1.3", "scipy>=1.13"]
 # ///
-"""Export NVIDIA Parakeet TDT 0.6B v3 encoder buckets (T=32, T=112) to CoreML for Apple Neural Engine."""
+"""Export the NVIDIA Parakeet TDT 0.6B v3 encoder to CoreML for the Apple Neural Engine.
+
+One `encoder.mlmodelc` serves both buckets (T=32 and T=112 as ct.EnumeratedShapes of its one input), so the
+weights are on disk once. `--buckets separate` writes the two fixed-shape models `encoder_t32` and
+`encoder_t112` of earlier releases instead, each with its own copy of the weights.
+"""
 
 from __future__ import annotations
 
@@ -21,7 +26,7 @@ import coremltools as ct
 import numpy as np
 from coremltools.converters.mil import Builder as mb
 from coremltools.converters.mil.converter import mil_convert
-from coremltools.converters.mil.mil import types
+from coremltools.converters.mil.mil import get_new_symbol, types
 from coremltools.converters.mil.mil.passes.graph_pass import PassOption
 from coremltools.converters.mil.mil.passes.pass_registry import PASS_REGISTRY
 from coremltools.models.utils import _apply_graph_pass
@@ -66,6 +71,7 @@ FF_DIM = 4 * D_MODEL  # 4096
 KERNEL = 9
 JOINT_DIM = 640
 BUCKETS = (32, 112)
+SHARED_STEM = "encoder"  # the one model of --buckets shared
 
 INV_SQRT_D_F16 = np.float16(1.0 / math.sqrt(HEAD_DIM))
 LN_EPS_F16 = np.float16(LN_EPS_FP16)
@@ -105,6 +111,16 @@ def planar_positions(t: int) -> np.ndarray:
     out[:, 0::2] = np.sin(angles) * inv_sqrt_d
     out[:, 1::2] = np.cos(angles) * inv_sqrt_d
     return out.T
+
+
+def planar_positions_nested(short: int, long: int) -> bool:
+    """True when the table of `short` is, bit for bit, the middle 2 * short - 1 columns of the table of `long`.
+
+    Position p of a table of length t sits in column t - 1 - p, so the columns of `short` are those of `long`
+    from long - short on. The shared model relies on it to cut every bucket's table out of the longest one.
+    """
+    lo = long - short
+    return bool(np.array_equal(planar_positions(long)[:, lo : lo + 2 * short - 1], planar_positions(short)))
 
 
 def q8_worst_row_rel_l2(w_f32: np.ndarray) -> float:
@@ -190,6 +206,11 @@ def write_cpu_head(safetensors_path: Path, out_path: Path) -> int:
     return len(cpu_tensors)
 
 
+# Op types whose constants stay FP16 at every precision: the projected position tables. A fixed-shape encoder feeds
+# its table to a matmul; the shared one cuts the table to the input length first, so there a slice holds it.
+FP16_CONST_OP_TYPES: dict[str, None] = {"matmul": None, "slice_by_size": None}
+
+
 def compute_outlier_sets(weights: dict[str, np.ndarray], precision: str) -> tuple[set[str], set[str]]:
     """Computes q8 and q4 outlier-promoted CoreML op names from FP32 encoder weights.
 
@@ -235,15 +256,32 @@ def _unfused_pass_pipeline() -> ct.PassPipeline:
     return pipeline
 
 
-def convert_fp16_program(prog, target: ct.target) -> ct.models.MLModel:
-    """Converts a MIL program to an FP16 MLModel while keeping every `conv -> mul(const)` pair unfused."""
-    return ct.convert(
+def convert_fp16_program(prog, target: ct.target, *, enumerated: tuple[int, ...] | None = None) -> ct.models.MLModel:
+    """Converts a MIL program to an FP16 MLModel while keeping every `conv -> mul(const)` pair unfused.
+
+    `enumerated` declares the lengths a program with a symbolic last input dimension takes, the longest by default.
+    """
+    mlmodel = ct.convert(
         prog,
         source="milinternal",
         minimum_deployment_target=target,
         compute_precision=ct.precision.FLOAT16,
         skip_model_load=True,
         pass_pipeline=_unfused_pass_pipeline(),
+    )
+    if enumerated is None:
+        return mlmodel
+    spec = mlmodel.get_spec()
+    for feature in spec.description.input:
+        array = feature.type.multiArrayType
+        head = list(array.shape)[:-1]
+        del array.shape[:]
+        array.shape.extend([*head, max(enumerated)])
+        array.ClearField("ShapeFlexibility")
+        for length in sorted(enumerated, reverse=True):
+            array.enumeratedShapes.shapes.add().shape.extend([*head, length])
+    return ct.models.MLModel(
+        spec, weights_dir=mlmodel.weights_dir, mil_program=mlmodel._mil_program, skip_model_load=True
     )
 
 
@@ -283,8 +321,13 @@ def build_encoder_model(
     fast_ane: bool = False,
     ln_guard: LnGuard = LnGuard.ALL,
     override_linear_ops: dict[str, np.ndarray] | None = None,
+    enumerated: tuple[int, ...] | None = None,
 ) -> tuple[ct.models.MLModel, dict[str, np.ndarray], list[str]]:
     """Builds the 24-layer FastConformer + joint.enc CoreML MLModel and tracks linear & depthwise ops.
+
+    Given `enumerated`, the model takes any of those lengths (ct.EnumeratedShapes) instead of `t` alone, which
+    is then the longest of them: one program and one copy of the weights for every bucket. The relative
+    position table of a shorter bucket is the middle of the longest one's, cut out by the input length.
 
     `ln_guard` picks the layers whose five LayerNorms keep the x / max(0.25 * peak, 1) wrapper; the others
     emit the bare 1-op layer_norm and rely on the checkpoint's residual-stream gauge to stay under the
@@ -293,8 +336,23 @@ def build_encoder_model(
     ln_guard = LnGuard(ln_guard)
     if t < 1:
         raise ValueError(f"Bucket length t must be >= 1, got {t}")
+    if enumerated is not None and (not enumerated or max(enumerated) != t or min(enumerated) < 1):
+        raise ValueError(f"enumerated lengths {enumerated} must be >= 1 and have t = {t} as their longest")
+    flexible = enumerated is not None
+    in_t = get_new_symbol() if flexible else t
     pos_planar = planar_positions(t)
     zero_col = np.zeros((1, HEADS, t, 1), dtype=np.float16)
+    last_axis_open = [False, False, False, True]
+    i32 = lambda *values: np.array(values, dtype=np.int32)  # noqa: E731
+
+    def channels(x, lo: int, hi: int, name: str):
+        """Channels [lo, hi) of x at every time step."""
+        if flexible:
+            return mb.slice_by_index(x=x, begin=[0, lo, 0, 0], end=[1, hi, 1, 1], end_mask=last_axis_open, name=name)
+        return mb.slice_by_index(x=x, begin=[0, lo, 0, 0], end=[1, hi, 1, t], name=name)
+
+    def heads(x, name: str):
+        return mb.reshape(x=x, shape=[1, HEADS, HEAD_DIM, -1 if flexible else t], name=name)
     axes_1 = np.array([1], dtype=np.int32)
     half = np.float16(0.5)
 
@@ -364,15 +422,18 @@ def build_encoder_model(
             return mb.silu(x=x, name=name)
         return mb.mul(x=x, y=sigmoid_op(x, f"{name}_sig"), name=name)
 
-    @mb.program(
-        input_specs=[
-            mb.TensorSpec(shape=(1, D_MODEL, 1, t), dtype=types.fp16),
-            mb.TensorSpec(shape=(1, 1, 1, t), dtype=types.fp16),
-            mb.TensorSpec(shape=(1, 1, 1, t), dtype=types.fp16),
-        ],
-        opset_version=target,
-    )
-    def prog(x, attn_mask, valid_mask):
+    def encoder(x, attn_mask, valid_mask):
+        if flexible:
+            # The shapes of the relative shift, from the input length n: the n-long middle of the position table
+            # ([t - n, t + n - 1)) and the reshapes [2n, n] and [n, 2n - 1].
+            n = mb.slice_by_index(x=mb.shape(x=attn_mask, name="in_shape"), begin=[3], end=[4], name="n")
+            n2 = mb.mul(x=n, y=np.int32(2), name="n2")
+            n2m1 = mb.sub(x=n2, y=np.int32(1), name="n2m1")
+            pos_begin = mb.concat(values=[i32(0, 0, 0), mb.sub(x=i32(t), y=n, name="pos_lo")], axis=0, name="pos_begin")
+            pos_size = mb.concat(values=[i32(1, HEADS, HEAD_DIM), n2m1], axis=0, name="pos_size")
+            shape_r1 = mb.concat(values=[i32(1, HEADS), n2, n], axis=0, name="bd_shape_r1")
+            shape_r2 = mb.concat(values=[i32(1, HEADS), n, n2m1], axis=0, name="bd_shape_r2")
+            bd_size = mb.concat(values=[i32(1, HEADS), n, n], axis=0, name="bd_size")
         for i in range(LAYERS):
             p = encoder_layer_prefix(i)
             guarded = ln_is_guarded(ln_guard, i)
@@ -405,21 +466,9 @@ def build_encoder_model(
                 axis=0,
             )
             qkv = conv1x1(h, qkv_w, None, f"l{i}_qkv")
-            q = mb.reshape(
-                x=mb.slice_by_index(x=qkv, begin=[0, 0, 0, 0], end=[1, D_MODEL, 1, t], name=f"l{i}_q_sl"),
-                shape=[1, HEADS, HEAD_DIM, t],
-                name=f"l{i}_q",
-            )
-            k = mb.reshape(
-                x=mb.slice_by_index(x=qkv, begin=[0, D_MODEL, 0, 0], end=[1, 2 * D_MODEL, 1, t], name=f"l{i}_k_sl"),
-                shape=[1, HEADS, HEAD_DIM, t],
-                name=f"l{i}_k",
-            )
-            v = mb.reshape(
-                x=mb.slice_by_index(x=qkv, begin=[0, 2 * D_MODEL, 0, 0], end=[1, 3 * D_MODEL, 1, t], name=f"l{i}_v_sl"),
-                shape=[1, HEADS, HEAD_DIM, t],
-                name=f"l{i}_v",
-            )
+            q = heads(channels(qkv, 0, D_MODEL, f"l{i}_q_sl"), f"l{i}_q")
+            k = heads(channels(qkv, D_MODEL, 2 * D_MODEL, f"l{i}_k_sl"), f"l{i}_k")
+            v = heads(channels(qkv, 2 * D_MODEL, 3 * D_MODEL, f"l{i}_v_sl"), f"l{i}_v")
 
             bu = to_fp16_checked(
                 np.asarray(weights[p + "self_attn.pos_bias_u"], dtype=np.float32).reshape(1, HEADS, HEAD_DIM, 1),
@@ -440,18 +489,29 @@ def build_encoder_model(
                 (pos_w_f32 @ pos_planar).reshape(1, HEADS, HEAD_DIM, 2 * t - 1),
                 f"l{i}_pos_proj",
             )
-            bd_full = mb.matmul(x=q_v, y=pos_proj, transpose_x=True, transpose_y=False, name=f"l{i}_bd_mm")
-
-            bd_pad = mb.concat(values=[zero_col, bd_full], axis=3, name=f"l{i}_bd_pad")
-            bd_r1 = mb.reshape(x=bd_pad, shape=[1, HEADS, 2 * t, t], name=f"l{i}_bd_r1")
-            bd_s1 = mb.slice_by_index(x=bd_r1, begin=[0, 0, 1, 0], end=[1, HEADS, 2 * t, t], name=f"l{i}_bd_s1")
-            bd_r2 = mb.reshape(x=bd_s1, shape=[1, HEADS, t, 2 * t - 1], name=f"l{i}_bd_r2")
-            bd = mb.slice_by_index(x=bd_r2, begin=[0, 0, 0, 0], end=[1, HEADS, t, t], name=f"l{i}_bd")
+            if flexible:
+                pos_n = mb.slice_by_size(x=pos_proj, begin=pos_begin, size=pos_size, name=f"l{i}_pos_n")
+                bd_full = mb.matmul(x=q_v, y=pos_n, transpose_x=True, transpose_y=False, name=f"l{i}_bd_mm")
+                bd_pad = mb.pad(x=bd_full, pad=[1, 0], mode="constant", constant_val=np.float16(0), name=f"l{i}_bd_pad")
+                bd_r1 = mb.reshape(x=bd_pad, shape=shape_r1, name=f"l{i}_bd_r1")
+                bd_s1 = mb.slice_by_index(
+                    x=bd_r1, begin=[0, 0, 1, 0], end=[1, HEADS, 1, 1], end_mask=[False, False, True, True],
+                    name=f"l{i}_bd_s1",
+                )  # fmt: skip
+                bd_r2 = mb.reshape(x=bd_s1, shape=shape_r2, name=f"l{i}_bd_r2")
+                bd = mb.slice_by_size(x=bd_r2, begin=[0, 0, 0, 0], size=bd_size, name=f"l{i}_bd")
+            else:
+                bd_full = mb.matmul(x=q_v, y=pos_proj, transpose_x=True, transpose_y=False, name=f"l{i}_bd_mm")
+                bd_pad = mb.concat(values=[zero_col, bd_full], axis=3, name=f"l{i}_bd_pad")
+                bd_r1 = mb.reshape(x=bd_pad, shape=[1, HEADS, 2 * t, t], name=f"l{i}_bd_r1")
+                bd_s1 = mb.slice_by_index(x=bd_r1, begin=[0, 0, 1, 0], end=[1, HEADS, 2 * t, t], name=f"l{i}_bd_s1")
+                bd_r2 = mb.reshape(x=bd_s1, shape=[1, HEADS, t, 2 * t - 1], name=f"l{i}_bd_r2")
+                bd = mb.slice_by_index(x=bd_r2, begin=[0, 0, 0, 0], end=[1, HEADS, t, t], name=f"l{i}_bd")
 
             scores = mb.add(x=mb.add(x=ac, y=bd, name=f"l{i}_acbd"), y=attn_mask, name=f"l{i}_scores")
             probs = mb.softmax(x=scores, axis=3, name=f"l{i}_sm")
             o = mb.matmul(x=v, y=probs, transpose_x=False, transpose_y=True, name=f"l{i}_o")
-            o_flat = mb.reshape(x=o, shape=[1, D_MODEL, 1, t], name=f"l{i}_o_flat")
+            o_flat = mb.reshape(x=o, shape=[1, D_MODEL, 1, -1 if flexible else t], name=f"l{i}_o_flat")
             att_out = conv1x1(
                 o_flat,
                 np.asarray(weights[p + "self_attn.linear_out.weight"], dtype=np.float32),
@@ -468,8 +528,8 @@ def build_encoder_model(
                 None,
                 f"l{i}_pw1",
             )
-            a = mb.slice_by_index(x=pw1, begin=[0, 0, 0, 0], end=[1, D_MODEL, 1, t], name=f"l{i}_glu_a")
-            b = mb.slice_by_index(x=pw1, begin=[0, D_MODEL, 0, 0], end=[1, 2 * D_MODEL, 1, t], name=f"l{i}_glu_b")
+            a = channels(pw1, 0, D_MODEL, f"l{i}_glu_a")
+            b = channels(pw1, D_MODEL, 2 * D_MODEL, f"l{i}_glu_b")
             g = mb.mul(x=a, y=sigmoid_op(b, f"l{i}_glu_sig"), name=f"l{i}_glu")
             g_masked = mb.mul(x=g, y=valid_mask, name=f"l{i}_vmask")
 
@@ -549,12 +609,37 @@ def build_encoder_model(
         )
         return enc
 
+    if flexible:
+        # Core ML lets one input of a model enumerate its shapes, so the two masks ride along with the features
+        # as channels d_model (attn_mask) and d_model + 1 (valid_mask) of the one input.
+        @mb.program(
+            input_specs=[mb.TensorSpec(shape=(1, D_MODEL + 2, 1, in_t), dtype=types.fp16)], opset_version=target
+        )
+        def prog(packed):
+            return encoder(
+                channels(packed, 0, D_MODEL, "x"),
+                channels(packed, D_MODEL, D_MODEL + 1, "attn_mask"),
+                channels(packed, D_MODEL + 1, D_MODEL + 2, "valid_mask"),
+            )
+    else:
+
+        @mb.program(
+            input_specs=[
+                mb.TensorSpec(shape=(1, D_MODEL, 1, t), dtype=types.fp16),
+                mb.TensorSpec(shape=(1, 1, 1, t), dtype=types.fp16),
+                mb.TensorSpec(shape=(1, 1, 1, t), dtype=types.fp16),
+            ],
+            opset_version=target,
+        )
+        def prog(x, attn_mask, valid_mask):
+            return encoder(x, attn_mask, valid_mask)
+
     if override_linear_ops is not None:
         unknown = sorted(set(override_linear_ops) - set(linear_ops_f32))
         if unknown:
             raise ValueError(f"override_linear_ops contains unknown op(s): {unknown}")
 
-    mlmodel = convert_fp16_program(prog, target)
+    mlmodel = convert_fp16_program(prog, target, enumerated=enumerated)
     expected = dict.fromkeys(dw_op_names, "conv") | dict.fromkeys(dw_restore_op_names, "mul")
     converted = depthwise_prescale_ops(mlmodel, dw_op_names)
     if converted != expected:
@@ -630,7 +715,7 @@ def _compress_weights(
                 granularity="per_channel",
                 weight_threshold=weight_threshold,
             ),
-            op_type_configs={"matmul": None},
+            op_type_configs=FP16_CONST_OP_TYPES,
             op_name_configs=op_name_configs,
         )
         return apply_weight_compression(mlmodel, "compression::linear_quantize_weights", cfg)
@@ -663,7 +748,7 @@ def _compress_weights(
                 num_kmeans_workers=workers,
                 weight_threshold=weight_threshold,
             ),
-            op_type_configs={"matmul": None},
+            op_type_configs=FP16_CONST_OP_TYPES,
             op_name_configs=op_pal_configs,
         )
         # coremltools 9.0 closes _compress_pool at end of pass without resetting to None, breaking multi-bucket export.
@@ -793,6 +878,15 @@ def main() -> None:
         action="store_true",
         help="Write .mlpackage only; skip coremlcompiler & MLComputePlan",
     )
+    ap.add_argument(
+        "--buckets",
+        choices=["shared", "separate"],
+        default="shared",
+        help=(
+            "shared: one encoder.mlmodelc taking T=32 or T=112 (EnumeratedShapes), the weights on disk once; "
+            "separate: encoder_t32 and encoder_t112 with a copy of the weights each, as earlier releases load"
+        ),
+    )
     args = ap.parse_args()
 
     if args.gptq and args.precision not in ("q4", "q8"):
@@ -866,8 +960,14 @@ def main() -> None:
 
     plan_report: dict[str, object] = {}
 
-    for t in BUCKETS:
-        stem = f"encoder_t{t}"
+    # (file stem, longest length, the lengths one model takes or None for that length alone)
+    separate: list[tuple[str, int, tuple[int, ...] | None]] = [(f"encoder_t{t}", t, None) for t in BUCKETS]
+    shared: list[tuple[str, int, tuple[int, ...] | None]] = [(SHARED_STEM, max(BUCKETS), BUCKETS)]
+    models, unused = (shared, separate) if args.buckets == "shared" else (separate, shared)
+    if args.buckets == "shared" and not all(planar_positions_nested(t, max(BUCKETS)) for t in BUCKETS):
+        raise AssertionError(f"the position tables of {BUCKETS} are not nested in the longest one")
+
+    for stem, t, enumerated in models:
         print(
             f"Building MIL program {stem} (target={target.name}, precision={args.precision}, "
             f"fast_ane={args.fast_ane}, ln_guard={ln_guard.value}, gptq={args.gptq}) ..."
@@ -879,6 +979,7 @@ def main() -> None:
             fast_ane=args.fast_ane,
             ln_guard=ln_guard,
             override_linear_ops=override_linear_ops,
+            enumerated=enumerated,
         )
 
         mlmodel = compress_model(mlmodel, args.precision, linear_ops_f32, dw_op_names, q8_outliers, q4_outliers)
@@ -908,6 +1009,11 @@ def main() -> None:
                 f"MLComputePlan: {stats['ane_ops']}/{stats['total_ops']} ANE, "
                 f"{stats['cpu_ops']} CPU, {stats['gpu_ops']} GPU"
             )
+
+    stale = [f"{stem}{ext}" for stem, _, _ in unused for ext in (".mlpackage", ".mlmodelc")]
+    stale = [name for name in stale if (out_dir / name).exists()]
+    if stale:
+        print(f"note: {out_dir} also holds {', '.join(stale)} of an earlier export; delete what you do not load")
 
     if plan_report:
         plan_report["fast_ane"] = bool(args.fast_ane)

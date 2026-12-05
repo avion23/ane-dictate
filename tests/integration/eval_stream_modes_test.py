@@ -84,7 +84,7 @@ def check_schema(row: dict) -> None:
 
 
 def test_modes(binary: str, speech_wav: str, model_dir: pathlib.Path) -> int:
-    if (model_dir / "coreml_q8" / "encoder_t112.mlmodelc").is_dir():
+    if any((model_dir / "coreml_q8" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
         backend = "parakeet-coreml"
     elif (model_dir / "model.safetensors").is_file():
         backend = "parakeet-ane"

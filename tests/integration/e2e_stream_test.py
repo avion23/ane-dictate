@@ -204,7 +204,7 @@ def main() -> int:
     args = ap.parse_args()
 
     model = pathlib.Path(args.model)
-    if (model / "coreml_q8" / "encoder_t112.mlmodelc").is_dir():
+    if any((model / "coreml_q8" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
         backend = "parakeet-coreml"
     elif (model / "model.safetensors").is_file():
         backend = "parakeet-ane"

@@ -331,7 +331,8 @@ void doctor(const Args &a) {
     std::string coreml_ready;
     for (const char *p : {"q8", "q4"}) {
         const fs::path cdir = parakeet_dir / (std::string("coreml_") + p);
-        if (fs::exists(cdir / "encoder_t32.mlmodelc") && fs::exists(cdir / "encoder_t112.mlmodelc")) {
+        if (fs::exists(cdir / "encoder.mlmodelc") ||
+            (fs::exists(cdir / "encoder_t32.mlmodelc") && fs::exists(cdir / "encoder_t112.mlmodelc"))) {
             if (!coreml_ready.empty())
                 coreml_ready += ", ";
             coreml_ready += p;

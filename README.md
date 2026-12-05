@@ -229,7 +229,7 @@ Line protocol on `$TMPDIR/ane-dictate.sock` (`0600`, same-UID via `getpeereid`),
 <details>
 <summary><strong>Optional CoreML ANE Export (<code>parakeet-coreml</code>)</strong></summary>
 
-Exports `encoder_t32.mlmodelc`, `encoder_t112.mlmodelc`, `cpu_head.safetensors`, and `plan_report.json` (`1,729/1,729` ANE ops with Stage 0–5 `--fast-ane`, `ln_guard=all`, or `2,093/2,093` standard ANE ops without `--fast-ane`, verified via `MLComputePlan`) into `~/Library/Application Support/ane-dictate/parakeet/coreml_<precision>` using [`export/parakeet_coreml.py`](export/parakeet_coreml.py) (pre-exported `coreml_q4` and `coreml_q8` `1,729`-op Stage 0–5 bundles are also hosted at [`avion23/parakeet-tdt-0.6b-v3-ane`](https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane)):
+Exports `encoder.mlmodelc`, `cpu_head.safetensors`, and `plan_report.json` (`1,766/1,766` ANE ops with Stage 0–5 `--fast-ane`, `ln_guard=all`, verified via `MLComputePlan`). The one encoder takes both window lengths (`T = 32` and `T = 112` as enumerated shapes of its single input), so the weights are on disk once: `666 MB` for `q8` instead of the `658 MB + 666 MB` of the fixed-shape pair `encoder_t32.mlmodelc` / `encoder_t112.mlmodelc`, which `--buckets separate` still writes (`1,729/1,729` ANE ops each) and the backend still loads. Bundles go into `~/Library/Application Support/ane-dictate/parakeet/coreml_<precision>` using [`export/parakeet_coreml.py`](export/parakeet_coreml.py) (pre-exported `coreml_q4` and `coreml_q8` `1,729`-op Stage 0–5 bundles are also hosted at [`avion23/parakeet-tdt-0.6b-v3-ane`](https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane)):
 
 ```sh
 ane-dictate download

@@ -381,7 +381,7 @@ uv run ane-weights audit-ane \
 
 ### 6.3 CoreML ANE Bundle Export & `MLComputePlan` Inspection
 
-Exports `T ∈ {32, 112}` CoreML encoder bundles (`q8` or `q4`), runs `coremlcompiler`, and verifies `100%` ANE placement via `MLComputePlan`:
+Exports one CoreML encoder (`q8` or `q4`) that takes `T ∈ {32, 112}` as enumerated shapes, runs `coremlcompiler`, and verifies `100%` ANE placement via `MLComputePlan`. An ML Program allows enumerated shapes on one input only, so the features and the two masks travel as the channels of a single `packed` input `[1, 1026, 1, T]`; the `T = 32` relative-position table is the middle of the `T = 112` one and is cut out by the input length. The backend loads the model once per length: one instance switched between lengths recompiles on every switch (`~35 ms` on M4 Max against a `13 ms` pass). `--buckets separate` writes the fixed-shape pair `encoder_t32` / `encoder_t112` instead.
 
 ```sh
 uv run --python 3.12 --script export/parakeet_coreml.py \
@@ -389,7 +389,7 @@ uv run --python 3.12 --script export/parakeet_coreml.py \
   --precision q8
 ```
 
-*(Supports `--precision {q8,q4}`, `--out`, and `--no-compile`.)*
+*(Supports `--precision {q8,q4}`, `--buckets {shared,separate}`, `--out`, and `--no-compile`.)*
 
 ### 6.4 Acknowledgments, References & Source Map
 

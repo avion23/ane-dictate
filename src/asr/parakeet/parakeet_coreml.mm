@@ -44,13 +44,23 @@ std::string ns_error_str(NSError *error) {
     return desc ? std::string(desc) : "unknown error";
 }
 
+// How a bundle holds the encoder: one model that takes either bucket length (EnumeratedShapes; features and masks
+// in one input, the weights on disk once), or the two fixed-shape models of earlier exports.
+enum class Layout : uint8_t { shared, separate };
+
 struct ResolvedPaths {
     fs::path bundle_dir;
-    fs::path t32_mlmodelc;
+    Layout layout;
+    fs::path t32_mlmodelc; // both name encoder.mlmodelc in a shared bundle
     fs::path t112_mlmodelc;
     fs::path weights_path;
     fs::path vocab_path;
 };
+
+bool has_shared_encoder(const fs::path &dir) {
+    std::error_code ec;
+    return fs::is_directory(dir / "encoder.mlmodelc", ec);
+}
 
 bool has_both_encoders(const fs::path &dir) {
     std::error_code ec;
@@ -63,19 +73,31 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
     const fs::path root(model_dir);
     const fs::path sub = root / ("coreml_" + tag);
 
+    // The precision's own directory before the model directory itself, and in each the shared model before the pair.
     fs::path bundle_dir;
-    if (has_both_encoders(sub)) {
+    Layout layout = Layout::shared;
+    if (has_shared_encoder(sub)) {
         bundle_dir = sub;
+    } else if (has_both_encoders(sub)) {
+        bundle_dir = sub;
+        layout = Layout::separate;
+    } else if (has_shared_encoder(root)) {
+        bundle_dir = root;
     } else if (has_both_encoders(root)) {
         bundle_dir = root;
+        layout = Layout::separate;
     } else {
+        // Half of a pair names the model that is missing; otherwise the model a fresh export writes.
         std::error_code ec;
-        const bool any_in_root = fs::exists(root / "encoder_t32.mlmodelc", ec) ||
-                                 fs::exists(root / "encoder_t112.mlmodelc", ec);
-        const fs::path &cand = any_in_root ? root : sub;
-        const fs::path missing = !fs::is_directory(cand / "encoder_t32.mlmodelc", ec)
-                                     ? (cand / "encoder_t32.mlmodelc")
-                                     : (cand / "encoder_t112.mlmodelc");
+        fs::path missing = sub / "encoder.mlmodelc";
+        for (const fs::path &cand : {sub, root}) {
+            const bool t32 = fs::is_directory(cand / "encoder_t32.mlmodelc", ec);
+            const bool t112 = fs::is_directory(cand / "encoder_t112.mlmodelc", ec);
+            if (t32 != t112) {
+                missing = cand / (t32 ? "encoder_t112.mlmodelc" : "encoder_t32.mlmodelc");
+                break;
+            }
+        }
         throw std::runtime_error("parakeet-coreml: missing " + missing.string() +
                                  "; export CoreML models with: uv run --script export/parakeet_coreml.py --precision " + tag +
                                  " --model \"" + model_dir + "\"");
@@ -100,10 +122,12 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
     if (!fs::is_regular_file(vocab_path, ec) && fs::is_regular_file(root / "tokenizer.vocab", ec))
         vocab_path = root / "tokenizer.vocab";
 
+    const bool shared = layout == Layout::shared;
     return {
         bundle_dir,
-        bundle_dir / "encoder_t32.mlmodelc",
-        bundle_dir / "encoder_t112.mlmodelc",
+        layout,
+        bundle_dir / (shared ? "encoder.mlmodelc" : "encoder_t32.mlmodelc"),
+        bundle_dir / (shared ? "encoder.mlmodelc" : "encoder_t112.mlmodelc"),
         weights_path,
         vocab_path,
     };
@@ -147,12 +171,19 @@ MLModel *load_coreml_model(const fs::path &mlmodelc_path) {
     return model;
 }
 
+// One bucket length of the encoder with its own model instance and buffers. A shared bundle is loaded once per
+// bucket all the same: an instance asked for the other length recompiles for it (35 ms per switch measured on an M4
+// Max, where the pass itself takes 13 ms), an instance kept at one length never does, and both map the same weight
+// file.
 struct CoreMLBucket {
     int cap = 0;
     MLModel *model = nil;
+    // The features [d_model][cap] and the two masks [1][cap]: three arrays for a fixed-shape model, or the channels
+    // [0, d_model), d_model and d_model + 1 of the one input a shared model takes (in_attn and in_valid are in_x).
     MLMultiArray *in_x = nil;
     MLMultiArray *in_attn = nil;
     MLMultiArray *in_valid = nil;
+    int attn_channel = 0, valid_channel = 0;
     MLMultiArray *out_enc = nil;
     MLDictionaryFeatureProvider *inputs = nil;
     MLPredictionOptions *options = nil;
@@ -161,21 +192,26 @@ struct CoreMLBucket {
     int last_x_valid_t = 0; // columns [last_x_valid_t, cap) of in_x are zero
 };
 
-CoreMLBucket make_bucket(const fs::path &mlmodelc_path, int cap) {
+CoreMLBucket make_bucket(const fs::path &mlmodelc_path, int cap, Layout layout) {
     CoreMLBucket b{};
     b.cap = cap;
     b.model = load_coreml_model(mlmodelc_path);
-    b.in_x = make_fp16_array(d_model, cap);
-    b.in_attn = make_fp16_array(1, cap);
-    b.in_valid = make_fp16_array(1, cap);
+    const bool shared = layout == Layout::shared;
+    // The file name chose the layout; the model has to agree, or its inputs would be fed the wrong arrays.
+    if ((b.model.modelDescription.inputDescriptionsByName[@"packed"] != nil) != shared)
+        throw std::runtime_error("parakeet-coreml: " + mlmodelc_path.string() +
+                                 (shared ? " is not a shared-bucket encoder (no 'packed' input)"
+                                         : " is a shared-bucket encoder; name it encoder.mlmodelc"));
+    b.in_x = make_fp16_array(shared ? d_model + 2 : d_model, cap);
+    b.in_attn = shared ? b.in_x : make_fp16_array(1, cap);
+    b.in_valid = shared ? b.in_x : make_fp16_array(1, cap);
+    b.attn_channel = shared ? d_model : 0;
+    b.valid_channel = shared ? d_model + 1 : 0;
     b.out_enc = make_fp16_array(joint_dim, cap);
     NSError *error = nil;
-    b.inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
-        @"x" : b.in_x,
-        @"attn_mask" : b.in_attn,
-        @"valid_mask" : b.in_valid,
-    }
-                                                                 error:&error];
+    NSDictionary<NSString *, id> *features =
+        shared ? @{@"packed" : b.in_x} : @{@"x" : b.in_x, @"attn_mask" : b.in_attn, @"valid_mask" : b.in_valid};
+    b.inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:features error:&error];
     if (!b.inputs)
         throw std::runtime_error("parakeet-coreml: failed to create feature provider: " + ns_error_str(error));
     b.options = [[MLPredictionOptions alloc] init];
@@ -235,7 +271,8 @@ void write_input_x(MLMultiArray *arr, const float *planar_x, int valid_t, int di
         throw std::runtime_error(failure);
 }
 
-void write_mask(MLMultiArray *arr, float16_t active_val, float16_t pad_val, int valid_t, int cap) {
+// Writes channel `channel` of `arr`: active_val in columns [0, valid_t), pad_val in [valid_t, cap).
+void write_mask(MLMultiArray *arr, int channel, float16_t active_val, float16_t pad_val, int valid_t, int cap) {
     if (arr.dataType != MLMultiArrayDataTypeFloat16)
         throw std::runtime_error("parakeet-coreml: unexpected mask MLMultiArray dtype");
     __block const char *failure = nullptr;
@@ -245,12 +282,13 @@ void write_mask(MLMultiArray *arr, float16_t active_val, float16_t pad_val, int 
             return;
         }
         const size_t w_stride = size_t(strides[3].integerValue);
-        const size_t needed = (size_t(cap - 1) * w_stride + 1) * sizeof(float16_t);
+        const size_t row = size_t(channel) * size_t(strides[1].integerValue);
+        const size_t needed = (row + size_t(cap - 1) * w_stride + 1) * sizeof(float16_t);
         if (size < 0 || size_t(size) < needed) {
             failure = "parakeet-coreml: mask backing buffer too small";
             return;
         }
-        auto *dst = static_cast<float16_t *>(mutableBytes);
+        auto *dst = static_cast<float16_t *>(mutableBytes) + row;
         if (w_stride == 1) {
             std::fill_n(dst, valid_t, active_val);
             std::fill_n(dst + valid_t, cap - valid_t, pad_val);
@@ -345,14 +383,14 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision) {
         dispatch_group_async(group, queue, ^{
             @autoreleasepool {
                 try {
-                    bucket_out[0] = make_bucket(p->t32_mlmodelc, bucket_small);
+                    bucket_out[0] = make_bucket(p->t32_mlmodelc, bucket_small, p->layout);
                 } catch (...) {
                     error_out[1] = std::current_exception();
                 }
             }
         });
         try {
-            buckets[1] = make_bucket(paths.t112_mlmodelc, bucket_large);
+            buckets[1] = make_bucket(paths.t112_mlmodelc, bucket_large, paths.layout);
         } catch (...) {
             errors[2] = std::current_exception();
         }
@@ -410,8 +448,8 @@ class ParakeetCoreML final : public ParakeetBackend {
             b.last_x_valid_t = valid_t;
             if (valid_t != b.last_mask_t) {
                 b.last_mask_t = -1;
-                write_mask(b.in_attn, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
-                write_mask(b.in_valid, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
+                write_mask(b.in_attn, b.attn_channel, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
+                write_mask(b.in_valid, b.valid_channel, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
                 b.last_mask_t = valid_t;
             }
 
