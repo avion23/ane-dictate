@@ -51,6 +51,7 @@ class ParakeetBackend : public Transcriber {
     TdtDecoder decoder_;
     std::vector<std::string> pieces_;
     HotwordTrie hotwords_;
+    PredictorCache predictor_cache_; // of decoder_, kept from one piece to the next
     size_t lanes_; // P-cores the decoder's large matrix products are split across
 };
 

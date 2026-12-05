@@ -72,7 +72,7 @@ struct Subsampling {
     // and writes the other.
     struct Scratch {
         std::vector<float> a, b;
-        std::vector<float> block;  // conv 0 output of one channel block, then one FP32 tile of out_w
+        std::vector<float> block;  // conv 0 output of one channel block per lane
         std::vector<float> planar; // the result, [d_model][out_t]
     };
 
@@ -84,7 +84,7 @@ struct Subsampling {
     std::vector<float> c3_w, c3_b;   // [256, 256] pointwise, [256]
     std::vector<float> c5_w, c5_b;   // [256, 3, 3, 1] depthwise, [256]
     std::vector<float> c6_w, c6_b;   // [256, 256] pointwise, [256]
-    std::vector<float16_t> out_w;    // [1024, 4096] in FP16 (8.4 MB), widened a tile of rows at a time in run()
+    std::vector<float> out_w;        // [1024, 4096] (16.8 MB); load_subsampling() rounds every weight to FP16
     std::vector<float> out_b;        // [1024]
 
     // mel: [frames][128]. Writes planar [d_model][out_t] into sc.planar with zero per-call reallocations.

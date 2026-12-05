@@ -1,10 +1,13 @@
 #include "asr/parakeet/frontend.hpp"
 
+#include "asr/int8_gemv.hpp"
+
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <arm_neon.h>
 #include <array>
 #include <cmath>
+#include <dispatch/dispatch.h>
 #include <stdexcept>
 
 namespace dictate::parakeet {
@@ -33,9 +36,9 @@ constexpr int feat_dim = sub_channels * sub_freq; // 4096 inputs of pre_encode.o
 // Channels of conv 0 computed per sgemm: 16 x h1 x 64 floats are 1.8 MB for the longest ANE chunk.
 constexpr int conv0_block = 16;
 constexpr int conv0_taps = 10; // 3x3 kernel + bias
-// Rows of out_w widened per sgemm: 64 x 4096 floats are 1 MB.
-constexpr size_t out_tile = 64;
-static_assert(sub_channels % conv0_block == 0 && size_t(d_model) % out_tile == 0);
+// Past 4 lanes waking the workers costs more than the shorter shares save (see int8_gemv.cpp).
+constexpr size_t max_stem_lanes = 4;
+static_assert(sub_channels % conv0_block == 0);
 static_assert(mels == 128 && sub_freq == 16, "the stem halves 128 mel bins three times");
 
 // One output of depthwise_3x3_s2, with the zero padding handled per tap.
@@ -164,6 +167,26 @@ void pack_conv0(const float *w, const float *b, float *wb) {
     for (int c = 0; c < sub_channels; ++c) {
         std::copy_n(w + size_t(c) * 9, 9, wb + size_t(c) * conv0_taps);
         wb[size_t(c) * conv0_taps + 9] = b[size_t(c)];
+    }
+}
+
+// Conv 0 + conv 2 of run() for the channel blocks of one lane: block b of the 16 belongs to lane b % lanes, which has
+// its own conv 0 buffer x1. The lanes write disjoint channels of x2 and share everything else read-only.
+struct StemJob {
+    const float *w0, *col, *c2_w, *c2_b;
+    float *x1, *x2;
+    int h1, w1, hw1, hw2;
+    size_t lanes;
+};
+
+void stem_lane(void *ctx, size_t lane) {
+    const auto &j = *static_cast<const StemJob *>(ctx);
+    float *x1 = j.x1 + lane * size_t(conv0_block) * size_t(j.hw1);
+    for (int c = int(lane) * conv0_block; c < sub_channels; c += int(j.lanes) * conv0_block) {
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, j.hw1, conv0_taps, 1.f,
+                    j.w0 + size_t(c) * conv0_taps, conv0_taps, j.col, j.hw1, 0.f, x1, j.hw1);
+        depthwise_3x3_s2<true>(x1, conv0_block, j.h1, j.w1, j.c2_w + size_t(c) * 9, j.c2_b + c,
+                               j.x2 + size_t(c) * size_t(j.hw2));
     }
 }
 
@@ -346,7 +369,8 @@ const std::vector<float> &Subsampling::run(const float *mel, int frames, Scratch
     // Conv 0 (1 -> 256, 3x3 stride 2 pad 1 + ReLU) via im2col + sgemm, fused with conv 2 (depthwise 3x3 stride 2):
     // the [256][h1][64] activation between them is the largest of the stem (29 MB for 8.8 s), so it is produced a
     // block of channels at a time and consumed while still in the L2 cache instead of being stored whole. A tenth
-    // im2col row of ones carries the bias through the sgemm, and conv 2 applies the ReLU as it reads.
+    // im2col row of ones carries the bias through the sgemm, and conv 2 applies the ReLU as it reads. The blocks are
+    // independent, so they are shared out among the P-cores.
     const int h1 = (frames + 1) / 2, w1 = mels / 2; // 64
     const int h2 = (h1 + 1) / 2, w2 = w1 / 2;
     const int hw1 = h1 * w1, hw2 = h2 * w2;
@@ -386,13 +410,13 @@ const std::vector<float> &Subsampling::run(const float *mel, int frames, Scratch
         }
     }
     float *x2 = reserve(sc.a, size_t(sub_channels) * size_t(hw2));
-    float *x1 = reserve(sc.block, std::max(size_t(conv0_block) * size_t(hw1), out_tile * size_t(feat_dim)));
-    for (int c = 0; c < sub_channels; c += conv0_block) {
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, hw1, conv0_taps, 1.f,
-                    w0 + size_t(c) * conv0_taps, conv0_taps, col, hw1, 0.f, x1, hw1);
-        depthwise_3x3_s2<true>(x1, conv0_block, h1, w1, c2_w.data() + size_t(c) * 9, c2_b.data() + c,
-                               x2 + size_t(c) * size_t(hw2));
-    }
+    static const size_t stem_lanes = std::min<size_t>(simd::perf_lanes(), max_stem_lanes);
+    float *x1 = reserve(sc.block, stem_lanes * size_t(conv0_block) * size_t(hw1));
+    StemJob job{w0, col, c2_w.data(), c2_b.data(), x1, x2, h1, w1, hw1, hw2, stem_lanes};
+    if (stem_lanes == 1)
+        stem_lane(&job, 0);
+    else
+        dispatch_apply_f(stem_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, stem_lane);
 
     // Conv 3 (pointwise 1x1 + ReLU) -> conv 5 (depthwise 3x3 s2, no ReLU) -> conv 6 (pointwise 1x1 + ReLU)
     float *x3 = sc.b.data(); // [256][hw2]: the im2col columns are spent
@@ -410,14 +434,10 @@ const std::vector<float> &Subsampling::run(const float *mel, int frames, Scratch
     for (int c = 0; c < sub_channels; ++c)
         vDSP_mtrans(x6 + size_t(c) * t * size_t(w3), 1, feat + size_t(c * w3) * t, 1, size_t(w3), t);
 
-    // planar = out_w * feat + out_b, widening out_w from FP16 a tile of rows at a time.
+    // planar = out_w * feat + out_b
     sc.planar.resize(size_t(d_model) * t);
-    float *tile = sc.block.data();
-    for (size_t r = 0; r < size_t(d_model); r += out_tile) {
-        f16_to_f32(out_w.data() + r * size_t(feat_dim), tile, out_tile * size_t(feat_dim));
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, int(out_tile), out_t, feat_dim, 1.f, tile, feat_dim,
-                    feat, out_t, 0.f, sc.planar.data() + r * t, out_t);
-    }
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, d_model, out_t, feat_dim, 1.f, out_w.data(), feat_dim, feat,
+                out_t, 0.f, sc.planar.data(), out_t);
     for (int c = 0; c < d_model; ++c) {
         float *row = sc.planar.data() + size_t(c) * t;
         vDSP_vsadd(row, 1, out_b.data() + c, row, 1, t);
@@ -441,10 +461,16 @@ Subsampling load_subsampling(SafetensorsFile &st) {
     sub.c5_b = st.take_f32("encoder.pre_encode.conv.5.bias", {sub_channels});
     sub.c6_w = st.take_f32("encoder.pre_encode.conv.6.weight", {sub_channels, 1, 1, sub_channels});
     sub.c6_b = st.take_f32("encoder.pre_encode.conv.6.bias", {sub_channels});
-    const auto out_w = st.take_f32("encoder.pre_encode.out.weight", {d_model, sub_channels * sub_freq});
-    sub.out_w.resize(out_w.size());
-    if (!to_f16(out_w.data(), sub.out_w.data(), out_w.size()))
-        throw std::runtime_error("parakeet: encoder.pre_encode.out.weight exceeds the FP16 range");
+    // Rounded to FP16 values, as the stem has always used them, and kept as float32: widening 8 MB of FP16 on every
+    // call cost run() half of its output layer.
+    sub.out_w = st.take_f32("encoder.pre_encode.out.weight", {d_model, sub_channels * sub_freq});
+    std::vector<float16_t> half(size_t{feat_dim});
+    for (size_t r = 0; r < size_t(d_model); ++r) {
+        float *row = sub.out_w.data() + r * size_t(feat_dim);
+        if (!to_f16(row, half.data(), half.size()))
+            throw std::runtime_error("parakeet: encoder.pre_encode.out.weight exceeds the FP16 range");
+        f16_to_f32(half.data(), row, half.size());
+    }
     sub.out_b = st.take_f32("encoder.pre_encode.out.bias", {d_model});
     return sub;
 }

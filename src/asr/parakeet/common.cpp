@@ -99,7 +99,7 @@ std::vector<Word> ParakeetBackend::transcribe_words(const float *samples, size_t
     if (valid_t <= 0)
         return {};
     const auto start = Clock::now();
-    auto words = detokenize_words(pieces_, decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_), language);
+    auto words = detokenize_words(pieces_, decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_, &predictor_cache_), language);
     hotwords_.apply_replacements(words);
     timing_.decoder_ms += ms_since(start);
     return words;

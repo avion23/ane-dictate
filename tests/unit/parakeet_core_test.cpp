@@ -21,6 +21,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -304,9 +305,10 @@ std::vector<double> reference_subsampling(const pk::Subsampling &s, const std::v
     return planar;
 }
 
-// Subsampling::run keeps out_w in FP16 and widens it a tile at a time. Against the definition evaluated with the same
-// FP16 weights only float32 rounding remains; against the FP32 weights the FP16 rounding of out_w adds less than 1e-3
-// of the largest output. Odd frame counts exercise the padded last row of every stride-2 layer.
+// Subsampling::run multiplies by out_w rounded to FP16 values (the weights of the FP16 encoder export). Against the
+// definition evaluated with the same weights only float32 rounding remains; against the FP32 weights the FP16 rounding
+// of out_w adds less than 1e-3 of the largest output. Odd frame counts exercise the padded last row of every stride-2
+// layer.
 void test_subsampling_fp16() {
     uint32_t state = 12345;
     const auto uniform = [&state](float scale) { // xorshift32 in (-scale, scale)
@@ -335,11 +337,11 @@ void test_subsampling_fp16() {
     sub.c6_b = filled(ch, 0.2f);
     sub.out_b = filled(pk::d_model, 0.2f);
     const auto out_w32 = filled(size_t(pk::d_model) * feat, 0.03f);
-    sub.out_w.resize(out_w32.size());
-    check(pk::to_f16(out_w32.data(), sub.out_w.data(), out_w32.size()), "out_w fits FP16");
+    std::vector<float16_t> half(out_w32.size());
+    check(pk::to_f16(out_w32.data(), half.data(), out_w32.size()), "out_w fits FP16");
     std::vector<float> out_w16(out_w32.size());
-    pk::f16_to_f32(sub.out_w.data(), out_w16.data(), out_w16.size());
-    check(sub.out_w.size() * sizeof(sub.out_w[0]) == size_t(pk::d_model) * feat * 2, "out_w is stored in 2 bytes");
+    pk::f16_to_f32(half.data(), out_w16.data(), out_w16.size());
+    sub.out_w = out_w16;
 
     pk::Subsampling::Scratch scratch;
     std::vector<std::vector<float>> results;
@@ -471,6 +473,100 @@ void set_frame(std::vector<float> &enc, int frame, int winner, std::vector<std::
         for (size_t k = 0; k < feature_outputs.size(); ++k)
             if (feature_outputs[k] == output)
                 enc[size_t(frame) * pk::joint_dim + k] = feature_peak - gap;
+}
+
+// A feature decoder whose prediction network is not silent: pseudo-random embeddings, LSTM and joint.pred weights, and
+// output rows that read the whole joint activation, so that the tokens chosen depend on the tokens before them.
+pk::TdtDecoder history_decoder() {
+    pk::TdtDecoder d = feature_decoder();
+    uint32_t seed = 12345;
+    const auto next = [&seed] { return seed = seed * 1664525u + 1013904223u; };
+    const auto unit = [&next] { return float(next() >> 8) * (1.f / 8388608.f) - 1.f; }; // [-1, 1)
+    for (auto &v : d.embed)
+        v = float16_t(unit());
+    for (auto *m : {&d.wx[0], &d.wx[1], &d.wh[0], &d.wh[1]}) {
+        for (auto &v : m->w)
+            v = int8_t(int(next() >> 24) - 128);
+        std::fill(m->scale.begin(), m->scale.end(), 1.f / 2048.f);
+    }
+    for (auto &v : d.pred_w)
+        v = unit() * 0.5f;
+    for (const int output : feature_outputs)
+        for (size_t c = feature_outputs.size(); c < size_t(pk::joint_dim); ++c)
+            d.out.w[size_t(output) * pk::joint_dim + c] = int8_t(int(next() >> 24) - 128);
+    return d;
+}
+
+bool same_tokens(const std::vector<pk::Token> &a, const std::vector<pk::Token> &b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const pk::Token &x, const pk::Token &y) {
+               return x.id == y.id && x.start_frame == y.start_frame && x.end_frame == y.end_frame &&
+                      x.prob == y.prob && x.margin == y.margin;
+           });
+}
+
+// Decoding with a PredictorCache gives the tokens of decoding without one, bit for bit, whatever was decoded before.
+void test_decode_predictor_cache() {
+    constexpr int t = 48;
+    const auto d = history_decoder();
+    // Contested frames: which of 7, 9 and 11 wins them is up to the prediction network, i.e. to the tokens so far.
+    const auto clip = [&](int frames, int change_from) {
+        std::vector<float> enc(size_t(frames) * pk::joint_dim, 0.f);
+        for (int f = 0; f < frames; ++f) {
+            if (f % 4 == 3)
+                set_frame(enc, f, pk::blank);
+            else if (f < change_from)
+                set_frame(enc, f, 7, {{9, 0.25f}, {11, 0.5f}});
+            else
+                set_frame(enc, f, f % 2 ? 9 : 7); // decided: the floor of -20 is out of the prediction network's reach
+        }
+        return enc;
+    };
+    const auto a = clip(t, t), longer = clip(t + 16, t + 16), diverging = clip(t, 20), shorter = clip(12, 12);
+    const auto plain_a = pk::decode_greedy(d, a.data(), t, 1);
+    std::set<int> ids;
+    for (const auto &tok : plain_a)
+        ids.insert(tok.id);
+    check(plain_a.size() >= 30 && ids.size() >= 2, "the token history decides contested frames");
+
+    pk::PredictorCache cache;
+    check(same_tokens(pk::decode_greedy(d, a.data(), t, 1, nullptr, &cache), plain_a), "cold cache");
+    check(cache.ids.size() == plain_a.size() && cache.states.size() >= plain_a.size(), "the decode is remembered");
+    check(same_tokens(pk::decode_greedy(d, a.data(), t, 1, nullptr, &cache), plain_a), "the same clip again");
+    check(same_tokens(pk::decode_greedy(d, longer.data(), t + 16, 1, nullptr, &cache),
+                      pk::decode_greedy(d, longer.data(), t + 16, 1)),
+          "a clip that goes on");
+    const auto plain_div = pk::decode_greedy(d, diverging.data(), t, 1);
+    size_t shared = 0;
+    while (shared < plain_div.size() && plain_div[shared].id == plain_a[shared].id)
+        ++shared;
+    check(shared >= 4 && shared + 4 <= plain_div.size(), "the diverging clip shares some first tokens only");
+    check(same_tokens(pk::decode_greedy(d, diverging.data(), t, 1, nullptr, &cache), plain_div), "a shared prefix only");
+    {
+        // What the cache holds now is what a cold decode of that clip leaves behind.
+        pk::PredictorCache fresh;
+        (void)pk::decode_greedy(d, diverging.data(), t, 1, nullptr, &fresh);
+        check(cache.ids == fresh.ids && cache.states.size() == fresh.states.size(), "the cache follows the new tokens");
+        for (size_t k = 0; k < fresh.states.size(); ++k)
+            check(std::memcmp(&cache.states[k], &fresh.states[k], sizeof fresh.states[k]) == 0, "cached state");
+    }
+    check(same_tokens(pk::decode_greedy(d, shorter.data(), 12, 1, nullptr, &cache),
+                      pk::decode_greedy(d, shorter.data(), 12, 1)),
+          "a shorter clip");
+    check(same_tokens(pk::decode_greedy(d, a.data(), t, 1, nullptr, &cache), plain_a), "back to the first clip");
+    check(pk::decode_greedy(d, a.data(), 0, 1, nullptr, &cache).empty(), "no frames");
+
+    // Past max_states tokens the cache stops growing and decoding goes on through the LSTM.
+    const int long_t = int(pk::PredictorCache::max_states) * 2;
+    std::vector<float> long_enc(size_t(long_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < long_t; ++f)
+        set_frame(long_enc, f, f % 3 ? 7 : 9, {{11, 0.25f}});
+    const auto plain_long = pk::decode_greedy(d, long_enc.data(), long_t, 1);
+    check(plain_long.size() > pk::PredictorCache::max_states, "more tokens than the cache holds");
+    for (int pass = 0; pass < 2; ++pass)
+        check(same_tokens(pk::decode_greedy(d, long_enc.data(), long_t, 1, nullptr, &cache), plain_long),
+              "beyond the cache capacity");
+    check(cache.ids.size() <= pk::PredictorCache::max_states && cache.states.size() <= pk::PredictorCache::max_states,
+          "the cache is bounded");
 }
 
 // Token 7 on every even frame and blank on every odd one, all decided.
@@ -719,8 +815,8 @@ void test_subsampling_and_cpu_head() {
         const auto head = pk::load_cpu_head(cpu_path.string());
         check(std::fabs(head.sub.out_b[0] - 0.75f) < 1e-6f, "load_cpu_head subsampling bias");
         check(head.sub.out_w.size() == size_t(pk::d_model) * pk::sub_channels * pk::sub_freq &&
-                  float(head.sub.out_w[5]) == float(float16_t(0.3f)) && float(head.sub.out_w[6]) == 0.f,
-              "load_cpu_head stores out_w in FP16");
+                  head.sub.out_w[5] == float(float16_t(0.3f)) && head.sub.out_w[6] == 0.f,
+              "load_cpu_head rounds out_w to FP16");
     }
 
     // An out weight that FP16 cannot hold would load as Inf and poison every frame: the loader refuses it.
@@ -1775,6 +1871,7 @@ int main(int argc, char **argv) {
         {"subsampling_fp16", test_subsampling_fp16},
         {"decode", test_decode},
         {"decode_margin", test_decode_margin},
+        {"decode_predictor_cache", test_decode_predictor_cache},
         {"detokenize", test_detokenize},
         {"detokenize_hesitations", test_detokenize_hesitations},
         {"subsampling_and_cpu_head", test_subsampling_and_cpu_head},

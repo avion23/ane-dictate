@@ -41,10 +41,25 @@ struct Token {
     float margin = 1.f; // prob minus the softmax probability of the runner-up (another token or blank)
 };
 
+// The prediction network along the tokens of the last decode. Its state after a token is a function of the tokens up
+// to it alone, so a decode that starts with the same tokens (live dictation transcribes its growing window again on
+// every tick) takes those states from here instead of running the LSTM, bit for bit the same. One cache belongs to
+// one decoder; it holds at most max_states states of 12.8 kB.
+struct PredictorCache {
+    struct State {
+        std::array<float, lstm_layers * pred_dim> h{}, c{};
+        std::array<float, joint_dim> pred{}; // joint.pred of the top layer's h
+    };
+    static constexpr size_t max_states = 256;
+    std::vector<int> ids;      // the tokens of the cached sequence
+    std::vector<State> states; // states[k]: after ids[0, k); at most ids.size() + 1 of them
+};
+
 // Greedy TDT decoding over enc [t][joint_dim], recording frame end (at most t), the winning token's softmax
-// probability, and its margin over the runner-up. Optionally applies hotword shallow fusion when `hotwords` is non-empty.
+// probability, and its margin over the runner-up. Optionally applies hotword shallow fusion when `hotwords` is
+// non-empty, and reads and refills `cache` (of this decoder) when one is given; the tokens are the same without it.
 std::vector<Token> decode_greedy(const TdtDecoder &decoder, const float *enc, int t, size_t lanes,
-                                 const HotwordTrie *hotwords = nullptr);
+                                 const HotwordTrie *hotwords = nullptr, PredictorCache *cache = nullptr);
 
 // Reads the 8192 SentencePiece pieces from tokenizer.vocab.
 std::vector<std::string> read_pieces(const std::string &path);

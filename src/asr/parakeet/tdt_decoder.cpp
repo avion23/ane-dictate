@@ -186,13 +186,26 @@ TdtDecoder load_tdt_decoder(SafetensorsFile &st) {
 namespace {
 // The greedy hypothesis: the prediction network's state after its tokens, and its place in the clip.
 struct Hypothesis {
-    std::array<float, lstm_layers * pred_dim> h{}, c{};
+    PredictorCache::State net;
     std::array<float, pred_dim> embed_row{}; // the start symbol embeds to zeros
-    std::array<float, joint_dim> pred{};
     std::vector<Token> tokens;
     int step = 0, symbols = 0, trie_state = 0;
-    bool stale = true; // pred is behind the last emitted token
+    bool stale = true; // net is behind the last emitted token
 };
+
+// Brings hyp.net up to the tokens of `hyp`: from `cache` when it holds the state after exactly these tokens (take()
+// keeps it to the ones this hypothesis shares), else through the LSTM, which the cache then remembers.
+void refresh(const TdtDecoder &d, Hypothesis &hyp, size_t lanes, PredictorCache *cache) {
+    const size_t k = hyp.tokens.size();
+    if (cache && k < cache->states.size()) {
+        hyp.net = cache->states[k];
+    } else {
+        predict_step(d, hyp.embed_row.data(), hyp.net.h.data(), hyp.net.c.data(), hyp.net.pred.data(), lanes);
+        if (cache && k == cache->states.size() && k < PredictorCache::max_states)
+            cache->states.push_back(hyp.net);
+    }
+    hyp.stale = false;
+}
 
 // What the joint network says at the hypothesis's frame.
 struct Emission {
@@ -212,12 +225,11 @@ struct Scratch {
 // Runs the joint network for `hyp` at its frame. The softmax over 8193 logits is only paid for when a token wins,
 // the case whose probability is used.
 Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes,
-                 const HotwordTrie *hotwords) {
+                 const HotwordTrie *hotwords, PredictorCache *cache) {
     if (hyp.stale)
-        predict_step(d, hyp.embed_row.data(), hyp.h.data(), hyp.c.data(), hyp.pred.data(), lanes);
-    hyp.stale = false;
+        refresh(d, hyp, lanes, cache);
     constexpr float zero = 0;
-    vDSP_vadd(enc + size_t(hyp.step) * joint_dim, 1, hyp.pred.data(), 1, s.hidden.data(), 1, joint_dim);
+    vDSP_vadd(enc + size_t(hyp.step) * joint_dim, 1, hyp.net.pred.data(), 1, s.hidden.data(), 1, joint_dim);
     vDSP_vthres(s.hidden.data(), 1, &zero, s.hidden.data(), 1, joint_dim);
     const float hs = simd::quantize_vec(s.hidden.data(), s.qhidden.data(), joint_dim);
     simd::gemv8(d.out, s.qhidden.data(), hs, s.logits.data(), lanes);
@@ -269,8 +281,17 @@ Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch
 }
 
 // Moves `hyp` on by emission `e` in a clip of `t` frames.
-void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int t, const HotwordTrie *hotwords) {
+void take(const TdtDecoder &d, Hypothesis &hyp, const Emission &e, int t, const HotwordTrie *hotwords,
+          PredictorCache *cache) {
     if (e.id != blank) {
+        // Where this hypothesis leaves the cached sequence, the cache follows it: the states after the cached
+        // tokens from here on are not its states.
+        if (const size_t k = hyp.tokens.size(); cache && !(k < cache->ids.size() && cache->ids[k] == e.id)) {
+            cache->ids.resize(std::min(k, cache->ids.size()));
+            cache->states.resize(std::min(k + 1, cache->states.size()));
+            if (k == cache->ids.size() && k < PredictorCache::max_states)
+                cache->ids.push_back(e.id);
+        }
         hyp.tokens.push_back({e.id, hyp.step, std::min(hyp.step + std::max(e.skip, 1), t), e.prob, e.margin});
         f16_to_f32(d.embed.data() + size_t(e.id) * pred_dim, hyp.embed_row.data(), pred_dim);
         hyp.stale = true;
@@ -336,7 +357,7 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
 } // namespace
 
 std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, size_t lanes,
-                                 const HotwordTrie *hotwords) {
+                                 const HotwordTrie *hotwords, PredictorCache *cache) {
     if (!valid_decoder(d))
         throw std::invalid_argument("parakeet: invalid TDT decoder weights");
     if (t < 0 || (t > 0 && !enc))
@@ -346,7 +367,7 @@ std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, s
     Hypothesis hyp;
     Scratch scratch;
     while (hyp.step < t)
-        take(d, hyp, emit_at(d, enc, hyp, scratch, lanes, hotwords), t, hotwords);
+        take(d, hyp, emit_at(d, enc, hyp, scratch, lanes, hotwords, cache), t, hotwords, cache);
     return std::move(hyp.tokens);
 }
 
