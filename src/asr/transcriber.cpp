@@ -18,7 +18,7 @@
 namespace dictate {
 namespace {
 // A clip over `limit` is cut at the quietest 100 ms window within the last `search` samples, leaving at least `min_tail`.
-constexpr size_t max_search = 8 * sample_rate, min_tail = 2 * sample_rate;
+constexpr size_t max_search = 8 * sample_rate, min_tail = Transcriber::piece_lookahead;
 static_assert(max_piece_samples == 30 * sample_rate);
 
 // The length of the first piece of a clip of n > limit samples.
@@ -28,17 +28,23 @@ size_t split_point(const float *samples, size_t n, size_t limit) {
     return quietest_point(samples, hi - search, hi);
 }
 
+// The length of the first piece of n samples: all of them up to `limit`.
+size_t piece_size(const float *samples, size_t n, size_t limit) {
+    return n <= limit ? n : split_point(samples, n, limit);
+}
+
 // Calls piece(offset, size) for each consecutive piece of at most `limit` samples and returns how many there were.
 template <class Fn> size_t for_each_piece(const std::vector<float> &samples, size_t limit, Fn &&piece) {
     size_t count = 0;
     for (size_t at = 0, size = 0; at < samples.size(); at += size, ++count) {
-        const size_t left = samples.size() - at;
-        size = left <= limit ? left : split_point(samples.data() + at, left, limit);
+        size = piece_size(samples.data() + at, samples.size() - at, limit);
         piece(at, size);
     }
     return count;
 }
 } // namespace
+
+size_t Transcriber::first_piece(const float *samples, size_t n) const { return piece_size(samples, n, chunk_limit()); }
 
 std::vector<Word> Transcriber::transcribe_words(const float *samples, size_t n, Language language) {
     std::vector<Word> out;

@@ -1,12 +1,15 @@
 #include "asr/transcriber.hpp"
+#include "cli/batch.hpp"
 #include "cli/download.hpp"
 #include "core/audio_io.hpp"
 #include "core/config.hpp"
+#include "core/transcript.hpp"
 #include "core/types.hpp"
 #include "daemon/ipc.hpp"
 #include "daemon/server.hpp"
 #include "platform/macos.hpp"
 
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <csignal>
@@ -19,6 +22,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <vector>
 
 namespace {
 namespace fs = std::filesystem;
@@ -32,12 +37,20 @@ constexpr char usage[] =
     "       ane-dictate start|abort|status [--socket PATH]\n"
     "       ane-dictate stop [--socket PATH] [--lang LANG]\n"
     "       ane-dictate reload-vocab [--socket PATH] [--vocab PATH]\n"
-    "       ane-dictate transcribe [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] CLIP.wav\n"
+    "       ane-dictate transcribe [--format txt|srt|vtt|json|md] [--output FILE | --output-dir DIR] [-r] [--quiet]\n"
+    "                              [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG]\n"
+    "                              [--vocab PATH] FILE-OR-DIR...\n"
     "       ane-dictate --version\n"
     "  Local live dictation on Apple silicon. 'serve' keeps the speech model warm and records the microphone\n"
     "  between 'start' and 'stop'. Unless --no-hotkey, F18 or Ctrl+Cmd+D toggles live dictation typed at the\n"
-    "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches the ANE-tuned Parakeet\n"
-    "  TDT 0.6B v3 weights (pass --stock for upstream). 'doctor' checks models, daemon, and Accessibility.\n"
+    "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches the ANE-tuned\n"
+    "  Parakeet TDT 0.6B v3 weights (pass --stock for upstream). 'doctor' checks models, daemon, and Accessibility.\n"
+    "  'transcribe' writes the transcript of every recording it is given: WAV, M4A, MP3, FLAC, CAF, AIFF and whatever\n"
+    "  else Core Audio decodes, of any length (hours of audio take the memory of seconds), and every audio file of\n"
+    "  a directory (-r, --recursive: and of the directories below it). --format: txt (default; a paragraph a line),\n"
+    "  srt and vtt (subtitles), json (segments and words with timestamps) or md. The transcript goes to standard\n"
+    "  output, to --output FILE (-o; one recording) or to --output-dir DIR as NAME.txt|srt|vtt|json|md; progress\n"
+    "  goes to standard error (--quiet, -q: none). One file without --format prints its text on one line.\n"
     "  B: parakeet-ane (Parakeet TDT 0.6B v3 on ANE + CPU INT8, 0% GPU, default; alias: parakeet),\n"
     "     parakeet-coreml (Parakeet TDT 0.6B v3 via CoreML ANE + CPU INT8),\n"
     "     parakeet-mlx (Parakeet TDT 0.6B v3 on GPU via MLX + CPU INT8), or whistle (Whistle on ANE);\n"
@@ -57,11 +70,25 @@ struct Usage : std::runtime_error {
 };
 
 enum class Command { serve, download, doctor, start, stop, abort, status, reload_vocab, transcribe, version };
-enum Option : unsigned { model = 1, socket = 2, lang = 4, no_hotkey = 8, backend = 16, precision = 32, stock = 64, vocab = 128 };
+enum Option : unsigned {
+    model = 1,
+    socket = 2,
+    lang = 4,
+    no_hotkey = 8,
+    backend = 16,
+    precision = 32,
+    stock = 64,
+    vocab = 128,
+    batch = 256, // what to transcribe and where the transcripts go
+};
 
 struct Args {
     Command command;
-    std::string model, socket, lang, clip, backend_name, precision_name, vocab;
+    std::string model, socket, lang, backend_name, precision_name, vocab;
+    std::vector<std::string> inputs; // transcribe: recordings and directories of them
+    std::string output, output_dir;
+    bool recursive = false, quiet = false;
+    std::optional<dictate::TranscriptFormat> format; // of --format; unset: txt, or the one line of a single file
     bool hotkeys = true, explicit_model = false, explicit_no_hotkey = false, stock = false, explicit_vocab = false;
     dictate::Backend backend = dictate::Backend::parakeet_ane;
     dictate::Precision precision = dictate::Precision::q8;
@@ -82,7 +109,7 @@ constexpr Spec specs[] = {
     {"abort", Command::abort, socket},
     {"status", Command::status, socket},
     {"reload-vocab", Command::reload_vocab, socket | vocab},
-    {"transcribe", Command::transcribe, model | socket | lang | backend | precision | vocab},
+    {"transcribe", Command::transcribe, model | socket | lang | backend | precision | vocab | batch},
 };
 
 std::string env_or(const char *name, std::string fallback) {
@@ -161,15 +188,31 @@ Args parse(int argc, char **argv) {
         } else if (arg == "--stock") {
             allow(stock);
             a.stock = true;
+        } else if (arg == "--format") {
+            a.format = dictate::parse_transcript_format(value(batch));
+            if (!a.format)
+                throw Usage("--format expects txt, srt, vtt, json or md");
+        } else if (arg == "--output" || arg == "-o")
+            a.output = value(batch);
+        else if (arg == "--output-dir")
+            a.output_dir = value(batch);
+        else if (arg == "--recursive" || arg == "-r") {
+            allow(batch);
+            a.recursive = true;
+        } else if (arg == "--quiet" || arg == "-q") {
+            allow(batch);
+            a.quiet = true;
         } else if (arg == "--help" || arg == "-h")
             throw Usage(usage, true);
-        else if (arg.rfind("-", 0) == 0 || a.command != Command::transcribe || !a.clip.empty())
+        else if (arg.rfind("-", 0) == 0 || a.command != Command::transcribe)
             throw Usage("unexpected argument '" + arg + "'");
         else
-            a.clip = arg;
+            a.inputs.push_back(arg);
     }
-    if (a.command == Command::transcribe && a.clip.empty())
-        throw Usage("transcribe needs a WAV file");
+    if (a.command == Command::transcribe && a.inputs.empty())
+        throw Usage("transcribe needs an audio file or a directory of them");
+    if (!a.output.empty() && !a.output_dir.empty())
+        throw Usage("--output and --output-dir exclude each other");
     a.config = dictate::load_config();
     if (a.config.backend && !dictate::parse_backend(*a.config.backend))
         throw std::runtime_error(a.config.path + ": backend expects parakeet-ane, parakeet-coreml, parakeet-mlx or whistle");
@@ -312,30 +355,67 @@ void doctor(const Args &a) {
                     : "not trusted — allow binary in System Settings -> Privacy & Security -> Accessibility");
 }
 
-void transcribe(const Args &a) {
+// The transcript of `input` from the warm daemon, if one is running and takes the file: it reads mono 16 kHz WAV
+// of up to max_record_samples, whole into its memory and with dictation waiting meanwhile. nullopt for anything else.
+std::optional<std::string> daemon_transcript(const Args &a, const std::string &input, const std::string &lang) {
+    std::error_code ec;
+    const fs::path file(input);
+    std::string ext = file.extension().string();
+    for (char &c : ext)
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    // 16-bit and float samples alike fit under this; a larger file is transcribed here, in constant memory.
+    constexpr uintmax_t most_bytes = dictate::max_record_samples * sizeof(float) + 4096;
+    if (ext != ".wav" || !fs::is_regular_file(file, ec) || fs::file_size(file, ec) > most_bytes)
+        return std::nullopt;
     char resolved[PATH_MAX];
-    if (!realpath(a.clip.c_str(), resolved))
-        throw std::runtime_error(a.clip + ": " + std::strerror(errno));
+    if (!realpath(input.c_str(), resolved))
+        return std::nullopt;
     const std::string path = resolved;
-    if (path.find_first_of("\r\n") != std::string::npos)
-        throw std::runtime_error(a.clip + ": path contains a line break");
+    if (path.find_first_of("\r\n") != std::string::npos) // the socket protocol is one line
+        return std::nullopt;
+    const auto reply = dictate::ipc::request(a.socket, "TRANSCRIBE " + path + " " + lang);
+    if (!reply)
+        return std::nullopt;
+    if (*reply == "OK")
+        return std::string();
+    if (reply->rfind("OK ", 0) == 0)
+        return reply->substr(3);
+    return std::nullopt; // a WAV the daemon refuses (stereo, 44.1 kHz) is decoded here
+}
+
+int transcribe(const Args &a) {
     const std::string lang = a.lang.empty() ? "auto" : a.lang;
-    // Only reuse the warm daemon when the caller did not override backend, precision, or model via CLI or env.
+    std::error_code ec;
+    // One file, nothing said about format or destination: its text on one line, as this command has always printed
+    // it, and from the warm daemon when the caller did not override backend, precision, model or vocabulary.
+    const bool plain = a.inputs.size() == 1 && !a.format && a.output.empty() && a.output_dir.empty() && !a.recursive &&
+                       !fs::is_directory(a.inputs.front(), ec);
     const bool env_override = !env_or("ANE_DICTATE_BACKEND", "").empty() ||
                               !env_or("ANE_DICTATE_PRECISION", "").empty() ||
                               !env_or("ANE_DICTATE_MODEL", "").empty() ||
                               !env_or("ANE_DICTATE_VOCAB", "").empty();
-    const bool use_daemon = !env_override && a.backend_name.empty() && a.precision_name.empty() && !a.explicit_model &&
-                            !a.explicit_vocab;
+    const bool use_daemon = plain && !env_override && a.backend_name.empty() && a.precision_name.empty() &&
+                            !a.explicit_model && !a.explicit_vocab;
     if (use_daemon) {
-        if (const auto text = call(a, "TRANSCRIBE " + path + " " + lang, false))
-            return print(*text);
+        if (const auto text = daemon_transcript(a, a.inputs.front(), lang)) {
+            print(*text);
+            return 0;
+        }
     }
-    const auto samples = dictate::read_wav(path);
+    dictate::BatchOptions options;
+    options.inputs = a.inputs;
+    options.recursive = a.recursive;
+    options.format = plain ? dictate::TranscriptFormat::line : a.format.value_or(dictate::TranscriptFormat::txt);
+    options.output = a.output;
+    options.output_dir = a.output_dir;
+    options.quiet = a.quiet;
+    options.language = *dictate::parse_language(lang);
+    // Before the model is loaded: a mistyped path fails at once.
+    const auto jobs = dictate::plan_batch(options);
     const auto transcriber = dictate::make_transcriber(a.backend, a.model, a.precision);
     if (!a.vocab.empty())
         transcriber->set_vocab(a.vocab);
-    print((*transcriber)(samples, *dictate::parse_language(lang)));
+    return dictate::run_batch(options, jobs, *transcriber);
 }
 } // namespace
 
@@ -373,8 +453,7 @@ int main(int argc, char **argv) try {
         print(*call(a, a.vocab.empty() ? "RELOAD_VOCAB" : "RELOAD_VOCAB " + a.vocab));
         return 0;
     case Command::transcribe:
-        transcribe(a);
-        return 0;
+        return transcribe(a);
     }
     return 1;
 } catch (const Usage &error) {

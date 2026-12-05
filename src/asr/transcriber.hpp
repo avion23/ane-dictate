@@ -24,6 +24,14 @@ class Transcriber {
     // The same pieces as words with end timestamps (samples from the start of `samples`) and softmax confidences.
     std::vector<Word> words(const std::vector<float> &samples, Language language);
     const Timing &timing() const { return timing_; }
+    // The most samples of one piece.
+    size_t chunk_limit() const { return std::min(max_chunk_samples(), max_piece_samples); }
+    // The length of the first piece operator() and words() cut from samples[0, n): all of them up to chunk_limit(),
+    // else up to the middle of the quietest 100 ms near the end of that limit. It reads no more than chunk_limit() +
+    // piece_lookahead samples, so a caller that streams a recording cuts the same pieces as one that holds it whole
+    // as long as it offers that many, or all that are left.
+    size_t first_piece(const float *samples, size_t n) const;
+    static constexpr size_t piece_lookahead = 2 * sample_rate;
     // Loads custom vocabulary hotwords and replacement rules from `vocab_path` (empty clears them).
     virtual void set_vocab(const std::string &vocab_path) { (void)vocab_path; }
     // Where the encoder runs: "ANE" or "GPU".
@@ -36,9 +44,6 @@ class Transcriber {
     virtual std::string transcribe(const float *samples, size_t n, Language language) = 0;
     virtual std::vector<Word> transcribe_words(const float *samples, size_t n, Language language);
     Timing timing_{};
-
-  private:
-    size_t chunk_limit() const { return std::min(max_chunk_samples(), max_piece_samples); }
 };
 
 // Throws if the backend is not built in or DIR does not hold its model. The Whistle backend has one model and

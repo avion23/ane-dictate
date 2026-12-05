@@ -67,7 +67,8 @@ endif()
 add_library(dictate_core STATIC
   src/core/audio_io.cpp
   src/core/config.cpp
-  src/core/stream.cpp)
+  src/core/stream.cpp
+  src/core/transcript.cpp)
 target_include_directories(dictate_core PUBLIC src)
 target_compile_options(dictate_core PRIVATE ${strict_flags})
 
@@ -130,8 +131,8 @@ if(ANE_DICTATE_MLX AND MLX_FOUND)
   target_link_libraries(dictate_parakeet_mlx PUBLIC dictate_core PRIVATE dictate_parakeet_core mlx "-framework Accelerate")
 endif()
 
-# 3. ASR facade: quiet-point chunking and backend factory.
-add_library(dictate_asr STATIC src/asr/transcriber.cpp)
+# 3. ASR facade: quiet-point chunking, recordings of any length in constant memory, and backend factory.
+add_library(dictate_asr STATIC src/asr/transcriber.cpp src/asr/long_audio.cpp)
 target_include_directories(dictate_asr PUBLIC src)
 target_compile_options(dictate_asr PRIVATE ${strict_flags})
 target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle dictate_parakeet_ane dictate_parakeet_coreml)
@@ -143,6 +144,7 @@ endif()
 # 4. macOS platform adapters: CoreAudio recorder, CGEventTap hotkeys/typing, AppKit floating HUD. Zero ML deps.
 add_library(dictate_platform STATIC
   src/platform/recorder.cpp
+  src/platform/audio_file.cpp
   src/platform/macos.cpp
   src/platform/hud.mm)
 set_source_files_properties(src/platform/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
@@ -163,6 +165,7 @@ target_link_libraries(dictate_daemon PUBLIC dictate_core dictate_asr dictate_pla
 # 6. CLI composition root & model provisioning.
 add_executable(ane-dictate
   src/cli/main.cpp
+  src/cli/batch.cpp
   src/cli/download.cpp)
 target_compile_options(ane-dictate PRIVATE ${strict_flags})
 target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_VERSION="${PROJECT_VERSION}")
@@ -211,6 +214,11 @@ target_include_directories(ipc-test PRIVATE src)
 target_compile_options(ipc-test PRIVATE ${strict_flags})
 add_test(NAME ipc COMMAND ipc-test)
 
+add_executable(transcript-test tests/unit/transcript_test.cpp)
+target_compile_options(transcript-test PRIVATE ${strict_flags})
+target_link_libraries(transcript-test PRIVATE dictate_core)
+add_test(NAME transcript COMMAND transcript-test)
+
 # download.cpp alone: what counts as a whole downloaded file, without the network.
 add_executable(download-test tests/unit/download_test.cpp src/cli/download.cpp)
 target_include_directories(download-test PRIVATE src)
@@ -234,8 +242,14 @@ target_compile_definitions(parakeet-core-test PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(parakeet-core-test PRIVATE
   dictate_asr $<COMPILE_ONLY:dictate_parakeet_core> $<COMPILE_ONLY:ane::ane_native>)
 add_test(NAME parakeet_core COMMAND parakeet-core-test)
-set_tests_properties(stream audio sample_window recorder config ipc download int8_gemv parakeet_core
-  PROPERTIES LABELS "unit")
+
+# transcribe_long() with a model that hears tone bursts: two hours of audio that is never held whole.
+add_executable(long-audio-test tests/unit/long_audio_test.cpp)
+target_compile_options(long-audio-test PRIVATE ${strict_flags})
+target_link_libraries(long-audio-test PRIVATE dictate_asr)
+add_test(NAME long_audio COMMAND long-audio-test)
+set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv parakeet_core
+  long_audio PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)
@@ -258,6 +272,14 @@ if(Python3_Interpreter_FOUND)
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/e2e_stream_test.py
             --eval-stream $<TARGET_FILE:eval-stream>)
   set_tests_properties(e2e_stream PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+
+if(Python3_Interpreter_FOUND)
+  # 'ane-dictate transcribe' on real speech in seven containers, five formats and a 45-minute recording.
+  add_test(NAME transcribe_cli
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/transcribe_cli_test.py
+            --ane-dictate $<TARGET_FILE:ane-dictate>)
+  set_tests_properties(transcribe_cli PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 add_executable(e2e-ui-harness tests/integration/e2e_ui_harness.mm)

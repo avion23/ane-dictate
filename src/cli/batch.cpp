@@ -1,0 +1,236 @@
+#include "cli/batch.hpp"
+
+#include "asr/long_audio.hpp"
+#include "platform/audio_file.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string_view>
+#include <unistd.h>
+
+namespace dictate {
+namespace {
+namespace fs = std::filesystem;
+
+// What a directory is searched for; a file named on the command line is tried whatever it is called.
+constexpr std::string_view audio_extensions[] = {"wav", "wave", "aif", "aiff", "aifc", "caf", "m4a", "m4b",
+                                                 "mp4", "aac",  "mp3", "flac", "amr",  "3gp", "au"};
+
+bool is_audio_name(const fs::path &path) {
+    std::string ext = path.extension().string();
+    if (ext.size() < 2)
+        return false;
+    ext.erase(0, 1);
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    return std::find(std::begin(audio_extensions), std::end(audio_extensions), ext) != std::end(audio_extensions);
+}
+
+// The audio files of `dir`, with everything below it if `recursive`, sorted by path. Hidden entries are skipped.
+std::vector<fs::path> audio_files(const fs::path &dir, bool recursive) {
+    std::vector<fs::path> found;
+    const auto take = [&](const fs::directory_entry &entry) {
+        if (entry.is_regular_file() && is_audio_name(entry.path()) && entry.path().filename().string().front() != '.')
+            found.push_back(entry.path());
+    };
+    const auto options = fs::directory_options::skip_permission_denied;
+    if (recursive) {
+        for (auto it = fs::recursive_directory_iterator(dir, options); it != fs::recursive_directory_iterator(); ++it) {
+            if (it->is_directory() && it->path().filename().string().front() == '.')
+                it.disable_recursion_pending();
+            else
+                take(*it);
+        }
+    } else {
+        for (const auto &entry : fs::directory_iterator(dir, options))
+            take(entry);
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
+std::string clock_time(double seconds) {
+    const size_t s = size_t(seconds);
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%02zu:%02zu:%02zu", s / 3600, s / 60 % 60, s % 60);
+    return buf;
+}
+
+// The status line of the recording being transcribed, on a terminal; nothing anywhere else.
+class Progress {
+    bool live_;
+    Clock::time_point drawn_{};
+
+  public:
+    explicit Progress(bool enabled) : live_(enabled && isatty(STDERR_FILENO)) {}
+
+    void draw(size_t index, size_t count, const std::string &title, size_t done, size_t total, double elapsed_ms) {
+        if (!live_ || (drawn_ != Clock::time_point{} && ms_since(drawn_) < 100.0))
+            return;
+        drawn_ = Clock::now();
+        const double audio_s = double(done) / double(sample_rate);
+        const double speed = elapsed_ms > 0.0 ? audio_s * 1000.0 / elapsed_ms : 0.0;
+        std::string line = "\r[" + std::to_string(index + 1) + "/" + std::to_string(count) + "] " + title + "  ";
+        if (total > 0) {
+            constexpr size_t width = 24;
+            const double share = std::min(1.0, double(done) / double(total));
+            const size_t filled = size_t(share * double(width));
+            line += "[" + std::string(filled, '#') + std::string(width - filled, '-') + "] ";
+            char pct[16];
+            std::snprintf(pct, sizeof pct, "%3.0f%%  ", 100.0 * share);
+            line += pct + clock_time(audio_s) + " / " + clock_time(double(total) / double(sample_rate));
+        } else {
+            line += clock_time(audio_s);
+        }
+        char tail[32];
+        std::snprintf(tail, sizeof tail, "  %.0fx\x1b[K", speed);
+        std::fputs((line + tail).c_str(), stderr);
+        std::fflush(stderr);
+    }
+    // Clears the status line so that an ordinary line can be printed.
+    void clear() {
+        if (live_)
+            std::fputs("\r\x1b[K", stderr);
+        drawn_ = {};
+    }
+};
+
+std::string with_extension(fs::path path, TranscriptFormat format) {
+    return path.replace_extension(transcript_extension(format)).string();
+}
+} // namespace
+
+std::vector<BatchJob> plan_batch(const BatchOptions &options) {
+    if (!options.output.empty() && !options.output_dir.empty())
+        throw std::runtime_error("--output and --output-dir exclude each other");
+    std::vector<BatchJob> jobs;
+    for (const auto &input : options.inputs) {
+        const fs::path path(input);
+        std::error_code ec;
+        const auto status = fs::status(path, ec);
+        if (fs::is_directory(status)) {
+            const auto files = audio_files(path, options.recursive);
+            for (const auto &file : files) {
+                // A recording keeps its place under the directory it was found in.
+                const fs::path rel = file.lexically_relative(path);
+                jobs.push_back({file.string(), options.output_dir.empty() ? "" : with_extension(fs::path(options.output_dir) / rel, options.format),
+                                file.filename().string()});
+            }
+        } else if (fs::is_regular_file(status)) {
+            jobs.push_back({input, options.output_dir.empty() ? "" : with_extension(fs::path(options.output_dir) / path.filename(), options.format),
+                            path.filename().string()});
+        } else if (fs::exists(status)) {
+            throw std::runtime_error(input + ": neither a file nor a directory");
+        } else {
+            throw std::runtime_error(input + ": no such file or directory");
+        }
+    }
+    if (jobs.empty())
+        throw std::runtime_error(std::string("no audio files found") +
+                                 (options.recursive ? "" : " (pass --recursive to search below the directories)"));
+    if (!options.output.empty()) {
+        if (jobs.size() != 1)
+            throw std::runtime_error("--output takes one recording, got " + std::to_string(jobs.size()) +
+                                     "; use --output-dir for several");
+        jobs.front().output = options.output;
+    }
+    const bool one_document_only = options.format == TranscriptFormat::srt || options.format == TranscriptFormat::vtt ||
+                                   options.format == TranscriptFormat::json || options.format == TranscriptFormat::line;
+    if (jobs.size() > 1 && jobs.front().output.empty() && one_document_only)
+        throw std::runtime_error(std::string("standard output takes one ") + transcript_extension(options.format) +
+                                 " document, got " + std::to_string(jobs.size()) + " recordings; use --output-dir");
+    // No transcript replaces a recording, and no two recordings share one transcript.
+    std::map<std::string, std::string> written;
+    const auto canonical = [](const std::string &p) {
+        std::error_code ec;
+        return fs::weakly_canonical(p, ec).string();
+    };
+    for (const auto &job : jobs)
+        written.emplace(canonical(job.input), "");
+    for (const auto &job : jobs) {
+        if (job.output.empty())
+            continue;
+        const auto [at, fresh] = written.emplace(canonical(job.output), job.input);
+        if (fresh)
+            continue;
+        if (at->second.empty())
+            throw std::runtime_error(job.output + ": the transcript of " + job.input + " would replace a recording");
+        throw std::runtime_error(job.output + ": both " + at->second + " and " + job.input +
+                                 " would be written there; transcribe them into separate directories");
+    }
+    return jobs;
+}
+
+int run_batch(const BatchOptions &options, const std::vector<BatchJob> &jobs, Transcriber &transcriber) {
+    Progress progress(!options.quiet);
+    size_t failed = 0, total_samples = 0;
+    const auto batch_start = Clock::now();
+    for (size_t index = 0; index < jobs.size(); ++index) {
+        const BatchJob &job = jobs[index];
+        const std::string part = job.output.empty() ? "" : job.output + ".part";
+        try {
+            AudioFile audio(job.input);
+            std::ofstream file;
+            if (!job.output.empty()) {
+                const fs::path parent = fs::path(job.output).parent_path();
+                if (!parent.empty())
+                    fs::create_directories(parent);
+                file.open(part, std::ios::binary | std::ios::trunc);
+                if (!file)
+                    throw std::runtime_error("cannot write " + part);
+            }
+            std::ostream &out = job.output.empty() ? std::cout : file;
+            // Several documents on standard output: each under the name of its recording.
+            if (job.output.empty() && jobs.size() > 1 && options.format == TranscriptFormat::txt)
+                out << (index ? "\n" : "") << "==> " << job.input << " <==\n";
+            else if (job.output.empty() && index)
+                out << '\n';
+            TranscriptWriter writer(out, options.format, job.title);
+            const auto start = Clock::now();
+            const size_t estimate = audio.estimated_samples();
+            const auto result = transcribe_long(
+                transcriber, [&](float *dst, size_t max) { return audio.read(dst, max); }, options.language,
+                [&](std::vector<Word> &&words, size_t end_sample) {
+                    writer.add(words);
+                    progress.draw(index, jobs.size(), job.title, end_sample, std::max(estimate, end_sample), ms_since(start));
+                });
+            writer.finish(result.samples);
+            if (!out)
+                throw std::runtime_error("cannot write " + (job.output.empty() ? std::string("standard output") : part));
+            if (!job.output.empty()) {
+                file.close();
+                fs::rename(part, job.output);
+            }
+            total_samples += result.samples;
+            progress.clear();
+            if (!options.quiet) {
+                const double seconds = ms_since(start) / 1000.0, audio_s = double(result.samples) / double(sample_rate);
+                std::fprintf(stderr, "%s: %s in %.2f s (%.0fx realtime)%s%s\n", job.input.c_str(),
+                             clock_time(audio_s).c_str(), seconds, seconds > 0.0 ? audio_s / seconds : 0.0,
+                             job.output.empty() ? "" : " -> ", job.output.c_str());
+            }
+        } catch (const std::exception &error) {
+            progress.clear();
+            std::error_code ec;
+            if (!part.empty())
+                fs::remove(part, ec);
+            // AudioFile names the path itself.
+            const std::string what = error.what();
+            std::fprintf(stderr, "ane-dictate: %s%s\n", what.rfind(job.input, 0) == 0 ? "" : (job.input + ": ").c_str(),
+                         what.c_str());
+            ++failed;
+        }
+    }
+    if (!options.quiet && jobs.size() > 1) {
+        const double seconds = ms_since(batch_start) / 1000.0, audio_s = double(total_samples) / double(sample_rate);
+        std::fprintf(stderr, "%zu of %zu recordings, %s of audio in %.1f s (%.0fx realtime)\n", jobs.size() - failed,
+                     jobs.size(), clock_time(audio_s).c_str(), seconds, seconds > 0.0 ? audio_s / seconds : 0.0);
+    }
+    return failed ? 1 : 0;
+}
+} // namespace dictate

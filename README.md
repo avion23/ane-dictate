@@ -204,7 +204,17 @@ max_minutes = 0            # live dictation stops itself after this many minutes
 ```sh
 ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey]
 ane-dictate download [--stock] [--model DIR] | doctor [--socket PATH] | start | stop [--lang LANG] | abort | status | reload-vocab [--socket PATH] [--vocab PATH] | --version
-ane-dictate transcribe [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] CLIP.wav
+ane-dictate transcribe [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH]
+                       [--format txt|srt|vtt|json|md] [--output FILE | --output-dir DIR] [--recursive] [--quiet] FILE-OR-DIR...
+```
+
+`transcribe` reads WAV, M4A, MP3, FLAC, CAF and AIFF through Core Audio (no ffmpeg), of any length: a recording is decoded and transcribed piece by piece, so 45 minutes take the memory of 3. A directory stands for the audio files in it, with `--recursive` for those below it too. The transcript goes to standard output, progress to standard error; `--output-dir` writes one document per recording, mirroring directories.
+
+```sh
+ane-dictate transcribe memo.m4a                                   # the text, on one line
+ane-dictate transcribe --format srt -o talk.srt talk.mp3          # subtitles
+ane-dictate transcribe --format json interview.flac | jq .text    # words with timestamps and confidence
+ane-dictate transcribe -r --format md --output-dir notes/ ~/Recordings
 ```
 
 Logs: `$(brew --prefix)/var/log/ane-dictate.log`.
