@@ -964,7 +964,11 @@ def main() -> None:
         from ane_weights.gptq import load_calibration_clips, run_sequential_parakeet_gptq
         from ane_weights.safetensors_io import load_safetensors_numpy
 
-        clips = load_calibration_clips(calib_dir=calib_dir, calib_clips=calib_clips)
+        clips = load_calibration_clips(
+            calib_dir=calib_dir,
+            calib_clips=calib_clips,
+            allow_tts_synthesis=(calib_dir is None and calib_clips is None),
+        )
         print(f"Loaded {len(clips)} calibration clips for sequential GPTQ ({args.precision}) ...")
         full_weights = load_safetensors_numpy(safetensors_path)
         override_linear_ops, override_biases = run_sequential_parakeet_gptq(

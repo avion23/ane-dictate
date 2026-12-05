@@ -175,19 +175,23 @@ def test_cholesky_hessian_singular_and_indefinite_fallback() -> None:
 
     # 2. Rank-1 singular Hessian with damp_frac=0.0 must preserve off-diagonal structure via escalation
     h_rank1 = np.ones((8, 8), dtype=np.float64)
-    u_r1 = cholesky_hessian_inv_upper(h_rank1, damp_frac=0.0)
+    diag_r1: dict[str, Any] = {}
+    with pytest.warns(RuntimeWarning, match="escalated damping"):
+        u_r1 = cholesky_hessian_inv_upper(h_rank1, damp_frac=0.0, diagnostics=diag_r1)
+    assert diag_r1["fallback_used"] is True and diag_r1["method"] == "cholesky_escalated" and diag_r1["damp_attempts"] > 1
     assert np.all(np.isfinite(u_r1))
     assert np.allclose(np.tril(u_r1, -1), 0.0)
     assert np.all(np.linalg.eigvalsh(u_r1.T @ u_r1) > 0.0)
     # Off-diagonal structure preserved (diagonal fallback would have zeroed off-diagonals)
     assert float(np.max(np.abs(np.triu(u_r1, 1)))) > 1e-3
 
-    # 3. Heavily indefinite Hessian exceeds damping ladder and falls back to spectral PSD + QR
-    rng = np.random.default_rng(13)
-    q, _ = np.linalg.qr(rng.normal(size=(8, 8)))
-    eigs = np.array([10.0, 4.0, 1.0, 0.5, 0.2, 0.1, 0.0, -50.0])
-    h_indef = (q * eigs) @ q.T
-    u_indef = cholesky_hessian_inv_upper(h_indef, damp_frac=0.01)
+    # 3. Heavily indefinite Hessian (positive diagonal so dead-channel guard does not decouple it) exceeds damping ladder
+    h_indef = np.diag([10.0, 4.0, 1.0, 0.5, 0.2, 0.1, 1.0, 1.0])
+    h_indef[6, 7] = h_indef[7, 6] = 5000.0
+    diag_indef: dict[str, Any] = {}
+    with pytest.warns(RuntimeWarning, match="eigh\\+QR"):
+        u_indef = cholesky_hessian_inv_upper(h_indef, damp_frac=0.01, diagnostics=diag_indef)
+    assert diag_indef["fallback_used"] is True and diag_indef["method"] == "eigh_qr"
     assert np.all(np.isfinite(u_indef))
     assert np.allclose(np.tril(u_indef, -1), 0.0)
     assert np.all(np.diag(u_indef) > 0.0)
@@ -442,8 +446,11 @@ def test_weighted_kmeans_1d_fp16_respects_high_weight_cluster() -> None:
     assert np.all(np.isfinite(cents))
 
 
-def test_ane_lut_ste_forward_matches_lut_and_backward_is_smooth(tmp_path: Path) -> None:
-    probe = probe_ane_luts()
+def test_ane_lut_ste_forward_matches_lut_and_backward_is_smooth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANE_DICTATE_CACHE_DIR", str(tmp_path / "empty_cache"))
+    with pytest.raises(FileNotFoundError, match="hardware silicon LUTs"):
+        load_ane_activation_luts()
+    probe = probe_ane_luts(allow_analytical_fallback=True)
     assert probe["entries"] == 65536
     assert probe["finite_domain_entries"] == 63488
     assert probe["sigmoid_at_0"] == pytest.approx(0.5)
@@ -452,7 +459,7 @@ def test_ane_lut_ste_forward_matches_lut_and_backward_is_smooth(tmp_path: Path) 
     with pytest.raises(FileNotFoundError):
         load_ane_activation_luts(tmp_path / "missing_luts")
 
-    sig_u16, silu_u16 = load_ane_activation_luts()
+    sig_u16, silu_u16 = load_ane_activation_luts(allow_analytical_fallback=True)
     assert sig_u16.shape == (65536,) and silu_u16.shape == (65536,)
     silu_lut = lut_u16_to_mx_f32(silu_u16)
 
@@ -480,7 +487,7 @@ def test_ane_student_forward_all_24_residual_blocks_lut_ste_nonzero_grads() -> N
 
     weights = _make_synthetic_parakeet_weights(seed=21, scale=0.03)
     params = _build_student_params(weights)
-    sig_u16, silu_u16 = load_ane_activation_luts()
+    sig_u16, silu_u16 = load_ane_activation_luts(allow_analytical_fallback=True)
     sig_lut = lut_u16_to_mx_f32(sig_u16)
     silu_lut = lut_u16_to_mx_f32(silu_u16)
     alphas = [mx.array(0.25, dtype=mx.float32) for _ in range(LAYERS)]
@@ -597,7 +604,7 @@ def test_cached_teacher_targets_disk_roundtrip_and_live_parity(tmp_path: Path) -
 
     # Loss + gradient parity between live FP32 targets and disk-cached FP16 compact targets
     params = _build_student_params(weights)
-    sig_u16, silu_u16 = load_ane_activation_luts()
+    sig_u16, silu_u16 = load_ane_activation_luts(allow_analytical_fallback=True)
     sig_lut = lut_u16_to_mx_f32(sig_u16)
     silu_lut = lut_u16_to_mx_f32(silu_u16)
     alpha_mx = [mx.array(a, dtype=mx.float32) for a in alphas]
@@ -654,6 +661,12 @@ def test_ste_q4_group32_and_q8_per_row_ste() -> None:
     assert np.allclose(np.array(grad_km), np.ones_like(w_np))
     assert np.allclose(np.array(grad_q4), np.ones_like(w_np))
     assert np.allclose(np.array(grad_q8), np.ones_like(w_np))
+
+    bad_w = mx.zeros((33, 32), dtype=mx.float32)
+    with pytest.raises(ValueError, match="divisible by group_size"):
+        ste_q4_group32(bad_w, group_size=32)
+    with pytest.raises(ValueError, match="divisible by group_size"):
+        ste_q4_kmeans(bad_w, cents, group_size=32)
 
 
 def test_apply_residual_scale_gauge_scales_expected_tensors() -> None:
@@ -785,6 +798,12 @@ def test_missing_manifest_path_raises_instead_of_empty_or_synthesized_corpus(tmp
         load_calibration_clips(calib_dir=missing_manifest)
     with pytest.raises(FileNotFoundError, match="manifest.json"):
         generate_distill_corpus(missing_manifest, num_clips=1)
+    empty_dir = tmp_path / "empty_corpus"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="allow_tts_synthesis=True"):
+        load_calibration_clips(calib_dir=empty_dir)
+    with pytest.raises(FileNotFoundError, match="allow_tts_synthesis=True"):
+        generate_distill_corpus(empty_dir, num_clips=1)
     assert not missing_manifest.exists()
 
     # Absolute manifest paths (the Kokoro corpus layout: {"clips": [{"wav": "/abs/clips/x.wav"}]}) resolve as-is.
@@ -897,7 +916,7 @@ def test_ane_student_forward_layer_norm_uses_hardware_fp16_epsilon() -> None:
     frame -= frame.mean(axis=-1, keepdims=True)
     in_var = policy.LN_EPS_FP16  # variance equal to the hardware epsilon halves the output variance
     frame *= np.sqrt(in_var / frame.var(axis=-1, keepdims=True))
-    sig_u16, silu_u16 = load_ane_activation_luts()
+    sig_u16, silu_u16 = load_ane_activation_luts(allow_analytical_fallback=True)
     _, h_out, *_ = ane_student_forward(
         p_tree,
         mx.array(frame.astype(np.float32)),

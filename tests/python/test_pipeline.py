@@ -559,7 +559,8 @@ def test_speech_basis_threshold_and_cached_speech_selection(tmp_path: Path) -> N
         with pytest.raises(ValueError):
             _orthonormal_speech_basis(h, rank=2, ambient_dim=16, variance_threshold=bad)
 
-    assert cached_speech_wavs(tmp_path / "empty") == []
+    with pytest.raises(FileNotFoundError, match="manifest.json"):
+        cached_speech_wavs(tmp_path / "empty")
     tone = (0.1 * np.sin(np.arange(1600) / 5.0)).astype(np.float32)
     for name in ("ls_01.wav", "ls_00.wav"):
         write_wav_f32(tmp_path / "librispeech_human" / name, tone)
@@ -569,15 +570,19 @@ def test_speech_basis_threshold_and_cached_speech_selection(tmp_path: Path) -> N
     for i in range(12):
         write_wav_f32(clips / f"train_{i:04d}.wav", tone)
         entries.append({"id": f"t{i}", "wav": f"/gone/train_{i:04d}.wav", "text": "x", "condition": conditions[i % 4]})
-    picked = cached_speech_wavs(tmp_path)  # no manifest: every Kokoro clip counts
-    assert [p.name for p in picked[:2]] == ["ls_00.wav", "ls_01.wav"] and len(picked) == 2 + 12
+    with pytest.raises(FileNotFoundError, match="manifest.json"):
+        cached_speech_wavs(tmp_path)
     (tmp_path / "neural_tts_train" / "manifest.json").write_text(json.dumps({"clips": entries}))
     picked = cached_speech_wavs(tmp_path)
+    assert [p.name for p in picked[:2]] == ["ls_00.wav", "ls_01.wav"]
     assert [p.name for p in picked[2:]] == [f"train_{i:04d}.wav" for i in (0, 2, 4, 6, 8, 10)]  # clean and reverb only
     assert [p.name for p in cached_speech_wavs(tmp_path, max_human=1, max_kokoro=3)] == [
         "ls_00.wav", "train_0000.wav", "train_0004.wav", "train_0010.wav",
     ]  # fmt: skip
     assert cached_speech_wavs(tmp_path, max_human=0, max_kokoro=0) == []
+
+    with pytest.raises(FileNotFoundError, match="No speech WAVs"):
+        pipeline._collect_h23_activations(_mini_checkpoint(seed=99), [], speech_wavs=[])
 
     # A manifest that kept the absolute paths of the machine it was generated on still finds its clips.
     assert resolve_manifest_wav(tmp_path / "neural_tts_train", "/gone/train_0003.wav") == clips / "train_0003.wav"
@@ -1366,8 +1371,17 @@ def test_pipeline_cli_shares_one_argument_definition(monkeypatch: pytest.MonkeyP
     assert (defaults.optimizer, defaults.distill_precision, defaults.min_alpha_l0, defaults.max_abs_blank) == (
         "muon", "q4", 0.05, 0.15,
     )  # fmt: skip
+    assert (defaults.max_human, defaults.max_tts, defaults.max_quiet, defaults.max_nonspeech,
+            defaults.audit_speech_clips, defaults.cma_clips, defaults.cma_max_evals) == (12, 24, 8, 16, 2, 24, 600)
     assert defaults.corpus_dir is None and not defaults.export_coreml and not defaults.allow_dirty_src
     json.dumps(defaults.to_dict(), allow_nan=False)
+
+    with pytest.raises(ValueError, match="Non-finite float"):
+        pipeline.json_safe({"metric": math.nan})
+    with pytest.raises(ValueError, match="Non-finite float"):
+        pipeline.json_safe([1.0, math.inf])
+    with pytest.raises(ValueError, match="max_human"):
+        PipelineConfig(src=Path("/s/model"), out=Path("/o"), skip_distill=True, max_human=-1)
 
     seen: list[argparse.Namespace] = []
     monkeypatch.setattr(pipeline, "run_pipeline_args", lambda args: seen.append(args) or 5)

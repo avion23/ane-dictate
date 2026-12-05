@@ -252,22 +252,32 @@ def _read_lut_dir(lut_dir: Path) -> tuple[np.ndarray, np.ndarray, str] | None:
     return None
 
 
-def _load_luts_with_source(lut_dir: Path | None = None) -> tuple[np.ndarray, np.ndarray, str]:
+def _load_luts_with_source(
+    lut_dir: Path | None = None,
+    *,
+    allow_analytical_fallback: bool = False,
+) -> tuple[np.ndarray, np.ndarray, str]:
     """Loads 65,536-entry sigmoid/silu LUTs and returns (sig_u16, silu_u16, source_tag).
 
-    Without `lut_dir` the silicon vectors under `default_cache_dir() / "ane_silicon_vectors"` are used when
-    present, else the analytical FP16 tables.
+    Without `lut_dir` the silicon vectors under `default_cache_dir() / "ane_silicon_vectors"` are required;
+    missing hardware LUTs raise FileNotFoundError unless `allow_analytical_fallback=True` is explicitly passed.
     """
     if lut_dir is not None:
         found = _read_lut_dir(Path(lut_dir))
         if found is None:
             raise FileNotFoundError(f"Missing ane_m4_luts.npz or act_sigmoid/silu.npz in {lut_dir}")
         return found
-    found = _read_lut_dir(default_cache_dir() / "ane_silicon_vectors")
+    silicon_dir = default_cache_dir() / "ane_silicon_vectors"
+    found = _read_lut_dir(silicon_dir)
     if found is not None:
         return found
+    if not allow_analytical_fallback:
+        raise FileNotFoundError(
+            f"Missing hardware silicon LUTs under {silicon_dir} "
+            "(pass --lut-dir or allow_analytical_fallback=True for analytical FP16 tables)"
+        )
 
-    # Analytical FP16 fallback (only used if M4 hardware vector files are unavailable)
+    # Analytical FP16 fallback (only used when explicitly opted in via allow_analytical_fallback=True)
     x_u16 = np.arange(65536, dtype=np.uint16)
     x_f16 = x_u16.view(np.float16)
     finite_mask = np.isfinite(x_f16)
@@ -282,19 +292,27 @@ def _load_luts_with_source(lut_dir: Path | None = None) -> tuple[np.ndarray, np.
     return sig_u16, silu_u16, "analytical_fp16"
 
 
-def load_ane_activation_luts(lut_dir: Path | None = None) -> tuple[np.ndarray, np.ndarray]:
-    """Loads the exact 65,536-entry uint16->uint16 M4 Max hardware LUTs for sigmoid and silu.
-
-    Falls back to IEEE FP16 mathematical tables if hardware LUT vector files are absent (e.g. CI),
-    unless `lut_dir` is explicitly given and missing the LUT files.
-    """
-    sig_u16, silu_u16, _ = _load_luts_with_source(lut_dir)
+def load_ane_activation_luts(
+    lut_dir: Path | None = None,
+    *,
+    allow_analytical_fallback: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Loads the exact 65,536-entry uint16->uint16 M4 Max hardware LUTs for sigmoid and silu."""
+    sig_u16, silu_u16, _ = _load_luts_with_source(
+        lut_dir, allow_analytical_fallback=allow_analytical_fallback
+    )
     return sig_u16, silu_u16
 
 
-def probe_ane_luts(lut_dir: Path | None = None) -> dict[str, Any]:
+def probe_ane_luts(
+    lut_dir: Path | None = None,
+    *,
+    allow_analytical_fallback: bool = False,
+) -> dict[str, Any]:
     """Verifies the 65,536-entry M4 Max sigmoid/silu LUTs across all finite FP16 inputs."""
-    sig_u16, silu_u16, source = _load_luts_with_source(lut_dir)
+    sig_u16, silu_u16, source = _load_luts_with_source(
+        lut_dir, allow_analytical_fallback=allow_analytical_fallback
+    )
     x_f16 = np.arange(65536, dtype=np.uint16).view(np.float16)
     finite_domain = np.isfinite(x_f16)
     sig_fin = sig_u16[finite_domain].view(np.float16).astype(np.float32)
@@ -345,8 +363,8 @@ def ane_lut_ste(
 def ste_q4_group32(w: mx.array, group_size: int = 32, clip_sigma: float = 4.5) -> mx.array:
     """Straight-Through Estimator for 4-bit (`group_size=32` along out_c) quantization."""
     out_c, in_c = w.shape
-    if out_c % group_size != 0:
-        return w
+    if group_size < 1 or out_c % group_size != 0:
+        raise ValueError(f"out_c={out_c} must be divisible by group_size={group_size}")
     ng = out_c // group_size
     wg = w.reshape(ng, group_size, in_c)
     lo = mx.min(wg, axis=(1, 2), keepdims=True)
@@ -427,8 +445,8 @@ def _snap_q4_compiled(w: mx.array, cents: mx.array, group_size: int = 32) -> mx.
 def ste_q4_kmeans(w: mx.array, cents: mx.array, group_size: int = 32) -> mx.array:
     """Straight-Through Estimator snapping each 32-row group to its 16 FP16 k-means centroids."""
     out_c, _ = w.shape
-    if out_c % group_size != 0:
-        return w
+    if group_size < 1 or out_c % group_size != 0:
+        raise ValueError(f"out_c={out_c} must be divisible by group_size={group_size}")
     wq_all = _snap_q4_compiled(w, cents, group_size)
     return mx.stop_gradient(wq_all) + (w - mx.stop_gradient(w))
 
@@ -498,13 +516,19 @@ def generate_distill_corpus(
     *,
     num_clips: int | None = 96,
     seed: int = 20261205,
+    allow_tts_synthesis: bool = False,
 ) -> list[np.ndarray]:
-    """Loads manifest/WAV corpus from `corpus_dir` if present, else synthesizes via `say`."""
+    """Loads manifest/WAV corpus from `corpus_dir`, or synthesizes via `say` when `allow_tts_synthesis=True`."""
     corpus_path = Path(corpus_dir)
     # Raises for a missing manifest/WAV file path, so a mistyped manifest can never fall through to synthesis.
     loaded = load_distill_corpus(corpus_path, num_clips=num_clips)
     if loaded:
         return loaded
+    if not allow_tts_synthesis:
+        raise FileNotFoundError(
+            f"Distillation corpus missing or empty at {corpus_path} "
+            "(pass allow_tts_synthesis=True to synthesize via macOS say)"
+        )
 
     n_target = 96 if num_clips is None else int(num_clips)
     corpus_path.mkdir(parents=True, exist_ok=True)
@@ -1527,6 +1551,8 @@ def distill_parakeet_ane_q4(
     ln_guard: LnGuard | None = None,
     optimizer_name: str = "adamw",
     post_canonicalize: bool = True,
+    allow_tts_synthesis: bool = False,
+    allow_analytical_lut_fallback: bool = False,
 ) -> dict[str, Any]:
     """Runs end-to-end MLX ANE-STE self-distillation and saves the conditioned checkpoint.
 
@@ -1575,7 +1601,9 @@ def distill_parakeet_ane_q4(
     apply_fix_pipeline(src_path, canon_dir, canonicalize_pre_distill=True)
 
     # 2. Load/generate unlabeled distillation corpus + multi-sentence pairs for T=32..112 coverage
-    clips = generate_distill_corpus(corpus_dir, num_clips=num_clips, seed=seed)
+    clips = generate_distill_corpus(
+        corpus_dir, num_clips=num_clips, seed=seed, allow_tts_synthesis=allow_tts_synthesis
+    )
     if not clips:
         raise ValueError(f"No clips loaded or synthesized from {corpus_dir}")
     quiet_train = [quiet_speech_copy(c) for c in clips[::QUIET_TRAIN_STRIDE]]
@@ -1655,8 +1683,8 @@ def distill_parakeet_ane_q4(
     cap_mlx_cache(clear=True)
     teacher_extract_s = round(time.perf_counter() - t_teacher0, 2)
 
-    lut_probe = probe_ane_luts(lut_dir)
-    sig_u16, silu_u16 = load_ane_activation_luts(lut_dir)
+    lut_probe = probe_ane_luts(lut_dir, allow_analytical_fallback=allow_analytical_lut_fallback)
+    sig_u16, silu_u16 = load_ane_activation_luts(lut_dir, allow_analytical_fallback=allow_analytical_lut_fallback)
     sig_lut_mx = lut_u16_to_mx_f32(sig_u16)
     silu_lut_mx = lut_u16_to_mx_f32(silu_u16)
     mx.eval(sig_lut_mx, silu_lut_mx)

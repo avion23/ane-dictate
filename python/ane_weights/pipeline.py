@@ -1292,9 +1292,14 @@ class PipelineConfig:
     allow_dirty_src: bool = False
     expected_blank_bias: float | None = STOCK_BLANK_BIAS
     max_abs_blank: float = DEFAULT_MAX_ABS_BLANK
+    max_human: int = 12
+    max_tts: int = 24
+    max_quiet: int = 8
+    max_nonspeech: int = 16
+    audit_speech_clips: int = 2
     cma_clips: int = 24
     cma_max_evals: int = 600
-    eval_tts_clips: int = 24
+    eval_tts_clips: int | None = None
 
     def __post_init__(self) -> None:
         if self.distill_precision not in EXPORT_PRECISIONS:
@@ -1309,6 +1314,9 @@ class PipelineConfig:
             raise ValueError("corpus_dir is required unless skip_distill is set")
         if self.eval_stream_bin is not None and not self.export_coreml:
             raise ValueError("eval_stream_bin evaluates exported bundles: it needs export_coreml")
+        for cap_name in ("max_human", "max_tts", "max_quiet", "max_nonspeech", "audit_speech_clips", "cma_clips", "cma_max_evals"):
+            if getattr(self, cap_name) < 0:
+                raise ValueError(f"{cap_name} must be >= 0, got {getattr(self, cap_name)}")
         out = Path(self.out).resolve()
         src = Path(self.src).resolve()
         if out == src or out == src.parent or out in src.parents:
@@ -1392,7 +1400,14 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
     src_dir = resolve_safetensors_path(Path(config.src)).parent
     pieces = load_vocab(src_dir)
     cache_root = Path(config.cache_dir) if config.cache_dir is not None else default_cache_dir()
-    bundle = build_eval_bundle(cache_root, max_tts=config.eval_tts_clips)
+    bundle = build_eval_bundle(
+        cache_root,
+        max_human=config.max_human,
+        max_tts=config.max_tts if config.eval_tts_clips is None else config.eval_tts_clips,
+        max_quiet=config.max_quiet,
+        max_nonspeech=config.max_nonspeech,
+        audit_speech_clips=config.audit_speech_clips,
+    )
     gauge_clips = build_gauge_clips(cache_root, bundle.stress)
 
     def evaluate(weights: Weights, guard: LnGuard) -> StageFitness:
@@ -1510,9 +1525,11 @@ def relative_l0_floor(absolute_floor: float, alpha_l0_so_far: float) -> float:
 
 
 def json_safe(value: Any) -> Any:
-    """`value` with every non-finite float replaced by None, so that the report is strict JSON."""
+    """Validates that every float in `value` is finite and returns strict JSON-serializable Python types."""
     if isinstance(value, float):
-        return value if math.isfinite(value) else None
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float in JSON payload: {value!r}")
+        return value
     if isinstance(value, dict):
         return {str(k): json_safe(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
@@ -1538,7 +1555,11 @@ def _gauge_summary(gauge: TransformStepReport) -> dict[str, Any]:
         "layers_needing_ln_guard": m["layers_needing_ln_guard"],
         "recommended_ln_guard": m["recommended_ln_guard"],
         "variance_limited_layers": m["variance_limited_layers"],
-        "max_eps_over_min_var_after": m["max_eps_over_min_var_after"],
+        "max_eps_over_min_var_after": (
+            None
+            if m["max_eps_over_min_var_after"] == math.inf
+            else m["max_eps_over_min_var_after"]
+        ),
         "fp16_subnormal_entries_after": m["fp16_subnormal_entries_after"],
     }
 
@@ -1966,7 +1987,11 @@ def add_pipeline_arguments(ap: argparse.ArgumentParser) -> None:
     )  # fmt: skip
     ap.add_argument("--cma-clips", type=int, default=24, help="Clips in each of the fit and validation sets")
     ap.add_argument("--cma-evals", type=int, default=600, help="CMA-ES objective evaluations")
+    ap.add_argument("--eval-human-clips", type=int, default=12, help="LibriSpeech human clips in the evaluation bundle")
     ap.add_argument("--eval-tts-clips", type=int, default=24, help="Kokoro test clips in the evaluation bundle")
+    ap.add_argument("--eval-quiet-clips", type=int, default=8, help="Quiet -52 dBFS clips in the evaluation bundle")
+    ap.add_argument("--eval-nonspeech-clips", type=int, default=16, help="Non-speech clips in the evaluation bundle")
+    ap.add_argument("--audit-speech-clips", type=int, default=2, help="Audit speech clips in the evaluation bundle")
     ap.add_argument("--json", default=None, help="Also write the report to this path")
 
 
@@ -1995,9 +2020,13 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         eval_stream_bin=_optional_path(args.eval_stream_bin),
         allow_dirty_src=args.allow_dirty_src,
         max_abs_blank=args.max_abs_blank,
+        max_human=args.eval_human_clips,
+        max_tts=args.eval_tts_clips,
+        max_quiet=args.eval_quiet_clips,
+        max_nonspeech=args.eval_nonspeech_clips,
+        audit_speech_clips=args.audit_speech_clips,
         cma_clips=args.cma_clips,
         cma_max_evals=args.cma_evals,
-        eval_tts_clips=args.eval_tts_clips,
     )
 
 

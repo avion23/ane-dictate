@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+import warnings
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -337,22 +338,41 @@ def load_calibration_clips(
     calib_clips: Sequence[Path] | None = None,
     *,
     num_clips: int = 20,
+    allow_tts_synthesis: bool = False,
 ) -> list[np.ndarray]:
-    """Loads WAV calibration clips from explicit paths, manifest.json, or a .wav tree, synthesizing if empty."""
+    """Loads WAV calibration clips from explicit paths, manifest.json, or a .wav tree.
+
+    Raises FileNotFoundError if the directory/manifest is missing or empty unless `allow_tts_synthesis=True`.
+    """
     if calib_clips:
         return [read_audio_16k_f32(p) for p in calib_clips]
     if calib_dir is not None:
         wavs = discover_wav_paths(calib_dir)
         if wavs:
             return [read_audio_16k_f32(p) for p in wavs]
+        if not allow_tts_synthesis:
+            raise FileNotFoundError(
+                f"Calibration corpus missing or empty at {calib_dir} "
+                "(pass allow_tts_synthesis=True to synthesize via macOS say)"
+            )
+    elif not allow_tts_synthesis:
+        raise FileNotFoundError(
+            "No calibration clips or directory provided (pass allow_tts_synthesis=True to synthesize via macOS say)"
+        )
     return generate_calibration_clips(calib_dir=calib_dir, num_clips=num_clips)
 
 
-def cholesky_hessian_inv_upper(hessian: np.ndarray, damp_frac: float = 0.01) -> np.ndarray:
+def cholesky_hessian_inv_upper(
+    hessian: np.ndarray,
+    damp_frac: float = 0.01,
+    *,
+    diagnostics: dict[str, Any] | None = None,
+) -> np.ndarray:
     """Computes upper Cholesky factor U of regularized H^{-1} (so H^{-1} = U.T @ U).
 
     Uses reversed-permutation Cholesky (H_rev = L_rev @ L_rev.T -> U = J @ L_rev^{-1} @ J) to obtain
     U directly in sqrt(cond(H)) conditioning without squaring through explicit H^{-1} formation.
+    Warns and populates `diagnostics` whenever damping escalation, eigendecomposition, or diagonal fallback occurs.
     """
     h = np.array(hessian, dtype=np.float64, copy=True)
     if h.ndim != 2 or h.shape[0] != h.shape[1]:
@@ -361,6 +381,10 @@ def cholesky_hessian_inv_upper(hessian: np.ndarray, damp_frac: float = 0.01) -> 
         raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac}")
     dim = h.shape[0]
     if dim == 0:
+        if diagnostics is not None:
+            diagnostics.update(
+                {"method": "cholesky", "damp_attempts": 0, "damp_used": 0.0, "dead_diagonal_count": 0, "fallback_used": False}
+            )
         return np.zeros((0, 0), dtype=np.float64)
     if not np.all(np.isfinite(h)):
         raise ValueError("Hessian contains non-finite entries")
@@ -372,7 +396,8 @@ def cholesky_hessian_inv_upper(hessian: np.ndarray, damp_frac: float = 0.01) -> 
     if not math.isfinite(mean_diag) or mean_diag <= 0.0:
         mean_diag = 1.0
     dead = diag <= 0.0
-    if np.any(dead):
+    dead_count = int(np.sum(dead))
+    if dead_count > 0:
         # Decouple dead/corrupted channels from live off-diagonals so Cholesky cannot hit negative Schur complements.
         h[dead, :] = 0.0
         h[:, dead] = 0.0
@@ -385,7 +410,7 @@ def cholesky_hessian_inv_upper(hessian: np.ndarray, damp_frac: float = 0.01) -> 
     else:
         damps = [0.0] + [1e-6 * m * mean_diag for m in (1.0, 10.0, 100.0, 1000.0, 1e4, 1e5)]
 
-    for damp in damps:
+    for attempt, damp in enumerate(damps):
         try:
             h_reg = h.copy()
             h_reg[diag_idx] += damp
@@ -394,6 +419,23 @@ def cholesky_hessian_inv_upper(hessian: np.ndarray, damp_frac: float = 0.01) -> 
             l_rev_inv = solve_triangular(l_rev, eye, lower=True, check_finite=False)
             u_inv = np.triu(l_rev_inv[::-1, ::-1])
             if np.all(np.isfinite(u_inv)) and np.all(np.diag(u_inv) > 0.0):
+                escalated = attempt > 0
+                if escalated:
+                    warnings.warn(
+                        f"cholesky_hessian_inv_upper escalated damping to {damp:.3e} (attempt {attempt + 1}/{len(damps)})",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                if diagnostics is not None:
+                    diagnostics.update(
+                        {
+                            "method": "cholesky_escalated" if escalated else "cholesky",
+                            "damp_attempts": attempt + 1,
+                            "damp_used": float(damp),
+                            "dead_diagonal_count": dead_count,
+                            "fallback_used": escalated,
+                        }
+                    )
                 return u_inv
         except np.linalg.LinAlgError:
             continue
@@ -409,10 +451,40 @@ def cholesky_hessian_inv_upper(hessian: np.ndarray, damp_frac: float = 0.01) -> 
         signs = np.where(np.diag(r) < 0.0, -1.0, 1.0)
         u_inv = np.triu(signs[:, None] * r)
         if np.all(np.isfinite(u_inv)) and np.all(np.diag(u_inv) > 0.0):
+            warnings.warn(
+                f"cholesky_hessian_inv_upper fell back to eigh+QR PSD projection (floor={floor:.3e})",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            if diagnostics is not None:
+                diagnostics.update(
+                    {
+                        "method": "eigh_qr",
+                        "damp_attempts": len(damps),
+                        "damp_used": float(floor),
+                        "dead_diagonal_count": dead_count,
+                        "fallback_used": True,
+                    }
+                )
             return u_inv
     except np.linalg.LinAlgError:
         pass
 
+    warnings.warn(
+        f"cholesky_hessian_inv_upper fell back to diagonal inverse (floor={floor:.3e})",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    if diagnostics is not None:
+        diagnostics.update(
+            {
+                "method": "diagonal",
+                "damp_attempts": len(damps),
+                "damp_used": float(floor),
+                "dead_diagonal_count": dead_count,
+                "fallback_used": True,
+            }
+        )
     inv_diag = 1.0 / np.maximum(np.diag(h) + floor, 1e-12)
     return np.diag(np.sqrt(inv_diag))
 

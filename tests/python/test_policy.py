@@ -36,9 +36,11 @@ def test_cli_and_lut_defaults_follow_the_cache_dir(monkeypatch: pytest.MonkeyPat
     args = build_parser().parse_args(["audit-ane"])
     assert Path(args.human_dir) == tmp_path / "librispeech_human"
 
-    # No silicon vectors under the cache dir: the analytical tables. With them: that directory is the source.
-    sig_ref, silu_ref, source = distill_ane._load_luts_with_source()
-    assert not source.startswith(str(tmp_path))
+    # Missing silicon vectors under the cache dir fails loudly unless allow_analytical_fallback=True is opted into.
+    with pytest.raises(FileNotFoundError, match="hardware silicon LUTs"):
+        distill_ane._load_luts_with_source()
+    sig_ref, silu_ref, source = distill_ane._load_luts_with_source(allow_analytical_fallback=True)
+    assert source == "analytical_fp16" and not source.startswith(str(tmp_path))
     vec = tmp_path / "ane_silicon_vectors"
     vec.mkdir()
     np.savez(vec / "ane_m4_luts.npz", sigmoid=sig_ref, silu=silu_ref)

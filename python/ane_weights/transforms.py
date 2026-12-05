@@ -526,25 +526,24 @@ def cached_speech_wavs(
     """Cached real and multi-voice speech for the speech subspace: LibriSpeech first, then Kokoro training clips.
 
     `<cache>/librispeech_human/*.wav` (human talkers) and an evenly spaced selection of the clean and reverberant
-    clips of `<cache>/neural_tts_train` (eight Kokoro voices; without a manifest every clip counts as speech).
-    Both lists are sorted, so the selection is a function of the cache contents alone. Empty when neither
-    directory exists.
+    clips of `<cache>/neural_tts_train` listed in `neural_tts_train/manifest.json`. Raises FileNotFoundError when
+    Kokoro clips are requested (`max_kokoro > 0`) and `neural_tts_train/manifest.json` is missing.
     """
     root = Path(cache_dir) if cache_dir is not None else default_cache_dir()
     human = sorted((root / "librispeech_human").glob("*.wav"))[: max(max_human, 0)]
-    kokoro_dir = root / "neural_tts_train"
-    kokoro = sorted((kokoro_dir / "clips").glob("*.wav"))
-    manifest = kokoro_dir / "manifest.json"
-    if manifest.is_file():
-        speech_names = {
-            Path(entry["wav"]).name
-            for entry in json.loads(manifest.read_text(encoding="utf-8"))["clips"]
-            if entry.get("condition", "clean") in _SPEECH_ONLY_CONDITIONS
-        }
-        kokoro = [p for p in kokoro if p.name in speech_names]
     if max_kokoro <= 0:
-        kokoro = []
-    elif len(kokoro) > max_kokoro:
+        return human
+    kokoro_dir = root / "neural_tts_train"
+    manifest = kokoro_dir / "manifest.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"Missing Kokoro speech manifest: {manifest}")
+    speech_names = {
+        Path(entry["wav"]).name
+        for entry in json.loads(manifest.read_text(encoding="utf-8"))["clips"]
+        if entry.get("condition", "clean") in _SPEECH_ONLY_CONDITIONS
+    }
+    kokoro = [p for p in sorted((kokoro_dir / "clips").glob("*.wav")) if p.name in speech_names]
+    if len(kokoro) > max_kokoro:
         picks = np.linspace(0, len(kokoro) - 1, max_kokoro).round().astype(int)
         kokoro = [kokoro[i] for i in picks]
     return human + kokoro
@@ -561,31 +560,22 @@ def _collect_h23_activations(
 
     Speech is `speech_wavs` (16 kHz mono WAVs) or, when None, `cached_speech_wavs()`: real LibriSpeech talkers
     and eight Kokoro voices span far more of the speech manifold than one synthetic voice, and every speech
-    direction missing from the basis is a direction the projection may remove. Only when no cached speech
-    exists does it fall back to three macOS `say` sentences. `ane_ln` selects the exported graph's LayerNorm
-    (a residual-gauged checkpoint is deployed with it); None is the FP32 reference.
+    direction missing from the basis is a direction the projection may remove. Raises FileNotFoundError when
+    no speech WAVs are available. `ane_ln` selects the exported graph's LayerNorm (a residual-gauged checkpoint
+    is deployed with it); None is the FP32 reference.
     """
     import mlx.core as mx
 
+    wav_paths = [Path(p) for p in speech_wavs] if speech_wavs is not None else cached_speech_wavs()
+    if not wav_paths:
+        raise FileNotFoundError(
+            "No speech WAVs available for h_23 activation collection "
+            "(pass explicit speech_wavs or populate cached_speech_wavs)"
+        )
     model = ParakeetMLX.from_weights(weights, pieces, dtype=mx.float32)
     if ane_ln is not None:
         model.use_ane_layer_norm(ane_ln)
-    wav_paths = [Path(p) for p in speech_wavs] if speech_wavs is not None else cached_speech_wavs()
-    if wav_paths:
-        speech_clips = [read_wav_f32(p) for p in wav_paths]
-    else:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            speech_clips = [
-                synthesize_say("The quick brown fox jumps over the lazy dog.", tmp / "s1.wav"),
-                synthesize_say(
-                    "Weight space programming reveals Jacobian structure across conformer layers.",
-                    tmp / "s2.wav",
-                ),
-                synthesize_say(
-                    "Please verify that speech recognition remains accurate after editing.", tmp / "s3.wav"
-                ),
-            ]
+    speech_clips = [read_wav_f32(p) for p in wav_paths]
     bank = build_acoustic_trigger_bank(seed=42)
     rng = np.random.default_rng(123)
     noise_clips = [
