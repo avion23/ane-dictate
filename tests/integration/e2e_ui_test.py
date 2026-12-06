@@ -88,7 +88,7 @@ def main() -> int:
 
     ax_proc = subprocess.run([str(harness), "--accessibility"], capture_output=True, text=True)
     if ax_proc.returncode == SKIPPED:
-        msg = ax_proc.stdout.strip() or "skipped: Accessibility permission not granted"
+        msg = ax_proc.stdout.strip() or ax_proc.stderr.strip() or "skipped: Accessibility permission not granted"
         print(f"accessibility: {msg}")
         return SKIPPED
     elif ax_proc.returncode != 0:

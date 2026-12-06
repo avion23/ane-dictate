@@ -110,6 +110,13 @@ int main() {
         check(c2.accepted && c2.abort_all && c2.hud_set == HudState::cancelled && c2.hud_session_active == false &&
                   fsm.state() == SessionState::idle,
               "live_finalizing + live_cancel -> idle with cancelled HUD and session inactive");
+        check_rejected(fsm, SessionState::idle, SessionEvent::live_finish_complete,
+                       "live_finish_complete rejected after live_finalizing cancel (no Done HUD)");
+        const auto restart = fsm.transition(SessionEvent::live_start);
+        check(restart.accepted && restart.hud_set == HudState::listening && restart.hud_session_active == true &&
+                  fsm.state() == SessionState::live_active,
+              "live_start succeeds after live_finalizing cancel");
+        (void)fsm.transition(SessionEvent::live_cancel);
     }
 
     // 4. ABORT from every state ALWAYS clears HUD session active and hides HUD

@@ -1933,6 +1933,11 @@ void test_coreml_bundle_resolution() {
     fs::create_directories(bundle / "encoder_t112.mlmodelc");
     check(has(plan_error("encoder"), "no encoder.mlmodelc"),
           "inspect_parakeet_coreml_plan reports missing encoder.mlmodelc on separate bundle");
+    fs::remove_all(bundle / "encoder_t32.mlmodelc");
+    check(has(plan_error("encoder_t112"), "failed to load " + (bundle / "encoder_t112.mlmodelc").string()),
+          "inspect_parakeet_coreml_plan accepts encoder_t112 on large_only bundle without encoder_t32");
+    check(has(plan_error("encoder_t32"), "missing " + (bundle / "encoder_t32.mlmodelc").string()),
+          "inspect_parakeet_coreml_plan rejects encoder_t32 on large_only bundle without encoder_t32");
     fs::remove_all(root);
 }
 } // namespace

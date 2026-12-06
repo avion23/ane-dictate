@@ -514,7 +514,7 @@ CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Preci
                                     "' (encoder, encoder_t32, or encoder_t112)");
     if (@available(macOS 14.4, iOS 17.4, *)) {
         @autoreleasepool {
-            const CoreMLBuckets lookup = bucket == "encoder" ? CoreMLBuckets::both : default_coreml_buckets;
+            const CoreMLBuckets lookup = bucket == "encoder_t112" ? CoreMLBuckets::large_only : CoreMLBuckets::both;
             const EncoderFiles encoder = resolve_coreml_paths(model_dir, precision, lookup).encoder;
             fs::path mlmodelc;
             if (bucket == "encoder") {

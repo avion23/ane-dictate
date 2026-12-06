@@ -11,8 +11,7 @@
 #include <vector>
 
 // Live dictation re-transcribes a bounded speech window every tick and types only what consecutive transcripts
-// agree on (LocalAgreement: three transcripts during active speech, two for a word the model is sure of and in a
-// pause). Typed text is never taken back.
+// agree on (LocalAgreement-2: two consecutive transcripts). Typed text is never taken back.
 //
 // A session is a finite-state machine over what the microphone holds (LiveStream::Phase):
 //
@@ -113,8 +112,8 @@ class LiveStream {
     static constexpr size_t next_tick_sample(size_t scheduled, size_t total_samples) {
         return std::max(scheduled + audio::live_tick_samples, total_samples + audio::live_tick_samples / 2);
     }
-    static constexpr size_t active_agreement = 2;   // transcripts that must agree on a word during active speech
-    static constexpr size_t fast_agreement = 2;     // the same for a word of fast_confidence followed by another one
+    static constexpr size_t active_agreement = 2;   // consecutive transcripts that must agree on a word
+    static constexpr size_t fast_agreement = 2;     // consecutive transcripts for a word at fast_horizon (fast_confidence)
     static constexpr size_t active_hold = 1;        // last words never typed during active speech
 
     enum class Action : uint8_t { skip, run_words, run_long_cut };

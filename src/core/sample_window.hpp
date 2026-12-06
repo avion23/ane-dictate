@@ -25,8 +25,8 @@ class SampleWindow {
     size_t rel(size_t abs_sample) const { return abs_sample > base_ ? abs_sample - base_ : 0; }
 
   public:
-    // An unlimited recording holds the live window (at most 22 s) plus the step discard_before() lets accumulate, so
-    // 64 s (4 MB) is not outgrown while its reader keeps up.
+    // A sliding_window holds the live window (at most 22 s) plus the step discard_before() lets accumulate, so
+    // 64 s (4 MB) is not outgrown while its reader keeps up. Unbounded recordings grow geometrically as needed.
     static constexpr size_t unlimited_reserve = 64 * sample_rate;
     static constexpr size_t discard_step = 8 * sample_rate;
 

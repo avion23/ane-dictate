@@ -365,10 +365,10 @@ int run_accessibility_test() {
             [window close];
             if (prev_app && ![prev_app isEqual:[NSRunningApplication currentApplication]])
                 [prev_app activateWithOptions:0];
-            std::fprintf(stderr,
-                         "e2e-ui-harness: skipped (--accessibility): background process denied key focus "
-                         "(active=%d key=%d)\n",
-                         int(app.isActive), int(window.isKeyWindow));
+            std::printf("e2e-ui-harness: skipped (--accessibility): background process denied key focus "
+                        "(active=%d key=%d)\n",
+                        int(app.isActive), int(window.isKeyWindow));
+            std::fflush(stdout);
             return kSkippedReturnCode;
         }
 

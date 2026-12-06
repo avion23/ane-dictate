@@ -134,11 +134,17 @@ Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock
 }
 
 std::vector<float> Recorder::stop_from(size_t from) {
+    return stop_slice_from(from).samples;
+}
+
+Recorder::AudioSlice Recorder::stop_slice_from(size_t from) {
     if (!recording_)
         return {};
     close();
     const std::lock_guard lock(mutex_);
-    return samples_.take_from(from);
+    const size_t start = std::max(from, samples_.base());
+    const size_t end = samples_.end();
+    return {samples_.take_from(from), start, end};
 }
 
 std::vector<float> Recorder::snapshot(size_t from) const {

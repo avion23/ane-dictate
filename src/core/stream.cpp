@@ -614,16 +614,10 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
     }
 
     const size_t untyped_before = agreement_.pending.size(), committed_before = agreement_.committed.size();
-    // During active speech a sure word is typed on its second transcript and any other on its third. At a word pause
-    // the transcript is typed to its last word, whose punctuation waits for the utterance to end.
-    const bool active = active_speech_;
-    const auto min_runs = [&sure, active](size_t i) -> size_t {
-        if (!active)
-            return 2;
-        return sure(i) ? fast_agreement : active_agreement;
-    };
+    // Words are typed once two consecutive transcripts agree (LocalAgreement-2). At a word pause the transcript is
+    // typed to its last word, whose punctuation waits for the utterance to end.
     const Tail tail = active_speech_ ? Tail::keep : Tail::open;
-    auto aligned = commit_each(agreement_, TimedWords{timed}, effective_hold, min_runs, tail);
+    auto aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, active_agreement, tail);
     if (!aligned) {
         // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
         // the settle cache and leave the pause gates open: the next tick retries instead of settling on this one.
@@ -631,7 +625,7 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         // A transcript without any word (the model returns none for some windows of clear speech) rewrites nothing.
         const bool lost = !timed.empty() && ++unaligned_ticks_ >= anchor_patience;
         if (lost && recover_anchor(window, window_len, timed))
-            aligned = commit_each(agreement_, TimedWords{timed}, effective_hold, min_runs, tail);
+            aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, active_agreement, tail);
         if (!aligned) {
             if (!lost)
                 trim_if_needed(window, window_len);

@@ -175,14 +175,17 @@ class Live {
     // Types `text` at the cursor. False if macOS would have dropped it for want of Accessibility permission: the HUD
     // says so instead, and the log once per session.
     bool type(const std::string &text) {
-        if (text.empty() || cancelled())
+        if (text.empty() || cancelled() || !engine_.is_live())
             return true;
         if (accessibility_trusted()) {
             type_text(text);
             return true;
         }
-        if (hud_)
-            hud_->set(HudState::error, {{}, "Allow Accessibility in Settings"});
+        if (hud_) {
+            const std::lock_guard lock(engine_.mutex);
+            if (engine_.is_live())
+                hud_->set(HudState::error, {{}, "Allow Accessibility in Settings"});
+        }
         if (!std::exchange(untrusted_logged_, true)) {
             prompt_accessibility();
             std::fprintf(stderr,
@@ -316,8 +319,11 @@ class Live {
                                  executable_path().c_str());
                 }
                 if (hud_) {
-                    hud_->set(HudState::error, {{}, "Allow Microphone in Settings"});
-                    shown.reset();
+                    const std::lock_guard lock(engine_.mutex);
+                    if (engine_.session_state() == SessionState::live_active) {
+                        hud_->set(HudState::error, {{}, "Allow Microphone in Settings"});
+                        shown.reset();
+                    }
                 }
                 continue;
             }
@@ -329,38 +335,44 @@ class Live {
             if (hud_ && !cancelled()) {
                 auto snapshot = stream.hud_snapshot();
                 if (!shown || !(*shown == snapshot)) {
-                    HudUpdate update;
-                    update.live = &snapshot;
-                    hud_->set_decidedness(snapshot.decidedness);
-                    hud_->set(HudState::listening, update);
-                    shown = std::move(snapshot);
+                    const std::lock_guard lock(engine_.mutex);
+                    if (engine_.session_state() == SessionState::live_active) {
+                        HudUpdate update;
+                        update.live = &snapshot;
+                        hud_->set_decidedness(snapshot.decidedness);
+                        hud_->set(HudState::listening, update);
+                        shown = std::move(snapshot);
+                    }
                 }
             }
         }
     }
 
     void cancel(std::string_view error_msg = {}) {
-        SessionEffects fx{};
         {
             const std::lock_guard lock(engine_.mutex);
-            fx = engine_.transition(SessionEvent::live_cancel);
+            const SessionEffects fx = engine_.transition(SessionEvent::live_cancel);
             if (!fx.accepted)
                 return;
             if (fx.abort_all)
                 engine_.recorder.abort();
-        }
-        if (hud_) {
-            if (!error_msg.empty())
-                hud_->set(HudState::error, {{}, error_msg});
-            else if (fx.hud_set)
-                hud_->set(*fx.hud_set);
-            if (fx.hud_session_active)
-                hud_->set_session_active(*fx.hud_session_active);
+            if (hud_) {
+                if (!error_msg.empty())
+                    hud_->set(HudState::error, {{}, error_msg});
+                else if (fx.hud_set)
+                    hud_->set(*fx.hud_set);
+                if (fx.hud_session_active)
+                    hud_->set_session_active(*fx.hud_session_active);
+            }
         }
         std::fputs("ane-dictate: live dictation cancelled\n", stderr);
     }
 
     void finish(LiveStream &stream, size_t typed_words) {
+        if (cancelled()) {
+            (void)take_pending();
+            return cancel();
+        }
         std::vector<float> tail;
         size_t total_samples = 0;
         float peak = 0.f;
@@ -371,39 +383,53 @@ class Live {
             if (!begin_fx.accepted)
                 return;
             if (begin_fx.stop_live) {
-                tail = engine_.recorder.stop_from(stream.offset());
-                total_samples = stream.offset() + tail.size();
+                auto slice = engine_.recorder.stop_slice_from(stream.offset());
+                if (slice.start > stream.offset())
+                    stream.rebase(slice.start);
+                tail = std::move(slice.samples);
+                total_samples = slice.end;
                 peak = engine_.recorder.peak();
             }
+        }
+        if (cancelled()) {
+            (void)take_pending();
+            return cancel();
         }
         const std::string emitted =
             stream.finish_with(tail.data(), tail.size(),
                                [this, &begin_fx](const std::vector<float> &samples, LiveStream::Pass pass) {
-                                   if (hud_ && begin_fx.hud_set)
-                                       hud_->set(*begin_fx.hud_set);
                                    const std::lock_guard lock(engine_.mutex);
                                    if (engine_.session_state() != SessionState::live_finalizing)
                                        return std::vector<Word>{};
+                                   if (hud_ && begin_fx.hud_set)
+                                       hud_->set(*begin_fx.hud_set);
                                    return engine_.live_words(samples, pass);
                                })
                 .typed;
+        if (cancelled()) {
+            (void)take_pending();
+            return cancel();
+        }
         if (!engine_.is_live())
             return;
         const bool typed = type(emitted);
+        if (cancelled()) {
+            (void)take_pending();
+            return cancel();
+        }
         if (typed)
             typed_words += count_words(emitted, typed_words);
-        SessionEffects end_fx{};
         {
             const std::lock_guard lock(engine_.mutex);
-            end_fx = engine_.transition(SessionEvent::live_finish_complete);
-        }
-        if (!end_fx.accepted)
-            return;
-        if (hud_) {
-            if (typed && end_fx.hud_set) // otherwise the Accessibility error stays on show
-                hud_->set(*end_fx.hud_set);
-            if (end_fx.hud_session_active)
-                hud_->set_session_active(*end_fx.hud_session_active);
+            const SessionEffects end_fx = engine_.transition(SessionEvent::live_finish_complete);
+            if (!end_fx.accepted)
+                return;
+            if (hud_) {
+                if (typed && end_fx.hud_set) // otherwise the Accessibility error stays on show
+                    hud_->set(*end_fx.hud_set);
+                if (end_fx.hud_session_active)
+                    hud_->set_session_active(*end_fx.hud_session_active);
+            }
         }
         std::fprintf(stderr, "ane-dictate: live dictation stopped (%.2f s, peak %.4f, %zu word(s))\n",
                      double(total_samples) / sample_rate, double(peak), typed_words);

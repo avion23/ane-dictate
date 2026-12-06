@@ -62,7 +62,9 @@ class Recorder {
         size_t end = 0;   // total samples recorded since start()
     };
     AudioSlice slice_from(size_t from) const;
-    // Unlimited recordings only: releases the samples before absolute index `abs_sample` (in steps of 8 s).
+    // Stops and returns the samples from absolute index `from` on along with [start, end) sample indices.
+    AudioSlice stop_slice_from(size_t from);
+    // Sliding-window recordings only: releases the samples before absolute index `abs_sample` (in steps of 8 s).
     void discard_before(size_t abs_sample);
     // Stops and discards the recording.
     void abort();
