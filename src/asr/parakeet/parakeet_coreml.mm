@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -314,39 +315,32 @@ void write_mask(MLMultiArray *arr, int channel, float16_t active_val, float16_t 
 // Copies the first valid_t frames of the planar [joint_dim][cap] output into row-major enc_row [valid_t][joint_dim]
 // and throws unless all of them are finite.
 void read_output_enc(MLMultiArray *arr, int valid_t, std::vector<float> &enc_row) {
-    const MLMultiArrayDataType dtype = arr.dataType;
-    if (dtype != MLMultiArrayDataTypeFloat16 && dtype != MLMultiArrayDataTypeFloat32)
-        throw std::runtime_error("parakeet-coreml: unexpected enc output dtype");
+    if (arr.dataType != MLMultiArrayDataTypeFloat16)
+        throw std::runtime_error("parakeet-coreml: expected Float16 enc output dtype");
     NSArray<NSNumber *> *strides = arr.strides;
     if (strides.count != 4)
         throw std::runtime_error("parakeet-coreml: unexpected enc output strides rank");
     const size_t c_stride = size_t(strides[1].integerValue);
     const size_t w_stride = size_t(strides[3].integerValue);
-    const bool fp16 = dtype == MLMultiArrayDataTypeFloat16;
     enc_row.resize(size_t(valid_t) * size_t(joint_dim));
     float *const dst = enc_row.data();
 
     __block const char *failure = nullptr;
     [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
-        const size_t needed = (size_t(joint_dim - 1) * c_stride + size_t(valid_t - 1) * w_stride + 1) *
-                              (fp16 ? sizeof(float16_t) : sizeof(float));
+        const size_t needed = (size_t(joint_dim - 1) * c_stride + size_t(valid_t - 1) * w_stride + 1) * sizeof(float16_t);
         if (size < 0 || size_t(size) < needed) {
             failure = "parakeet-coreml: enc output buffer too small";
             return;
         }
+        const auto *src = static_cast<const float16_t *>(bytes);
         bool finite = false;
         if (w_stride == 1) {
-            finite = fp16 ? transpose_planar_f16_to_row_checked(static_cast<const float16_t *>(bytes), c_stride,
-                                                                size_t(joint_dim), size_t(valid_t), dst)
-                          : transpose_planar_f32_to_row_checked(static_cast<const float *>(bytes), c_stride,
-                                                                size_t(joint_dim), size_t(valid_t), dst);
+            finite = transpose_planar_f16_to_row_checked(src, c_stride, size_t(joint_dim), size_t(valid_t), dst);
         } else {
             for (int c = 0; c < joint_dim; ++c) {
                 const size_t row = size_t(c) * c_stride;
                 for (int t = 0; t < valid_t; ++t) {
-                    const size_t at = row + size_t(t) * w_stride;
-                    dst[size_t(t) * size_t(joint_dim) + size_t(c)] =
-                        fp16 ? float(static_cast<const float16_t *>(bytes)[at]) : static_cast<const float *>(bytes)[at];
+                    dst[size_t(t) * size_t(joint_dim) + size_t(c)] = float(src[row + size_t(t) * w_stride]);
                 }
             }
             finite = all_finite(dst, size_t(valid_t) * size_t(joint_dim));
@@ -507,8 +501,9 @@ std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string 
     return std::make_unique<ParakeetCoreML>(model_dir, precision, buckets);
 }
 
-CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision,
-                                             const std::string &bucket) {
+void inspect_parakeet_coreml_plan_async(
+    const std::string &model_dir, Precision precision, const std::string &bucket,
+    std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion) {
     if (bucket != "encoder" && bucket != "encoder_t32" && bucket != "encoder_t112")
         throw std::invalid_argument("parakeet-coreml: unknown bucket '" + bucket +
                                     "' (encoder, encoder_t32, or encoder_t112)");
@@ -534,66 +529,96 @@ CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Preci
                 throw std::runtime_error("parakeet-coreml: failed to load " + mlmodelc.string() +
                                          " (missing coremldata.bin)");
             }
-            NSString *ns_path = [NSString stringWithUTF8String:mlmodelc.c_str()];
+            const std::string path_label = mlmodelc.string();
+            NSString *ns_path = [NSString stringWithUTF8String:path_label.c_str()];
             NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
             MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
             cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
 
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block MLComputePlan *loaded_plan = nil;
-            __block NSError *load_error = nil;
+            auto cb = std::make_shared<std::function<void(std::optional<CoreMLPlanStats>, std::string)>>(
+                std::move(completion));
             [MLComputePlan loadContentsOfURL:url
                                configuration:cfg
-                           completionHandler:^(MLComputePlan *_Nullable computePlan, NSError *_Nullable error) {
-                               loaded_plan = computePlan;
-                               load_error = error;
-                               dispatch_semaphore_signal(sem);
+                           completionHandler:^(MLComputePlan *_Nullable plan, NSError *_Nullable error) {
+                               if (!plan) {
+                                   (*cb)(std::nullopt, "parakeet-coreml: MLComputePlan failed for " + path_label +
+                                                           ": " + ns_error_str(error));
+                                   return;
+                               }
+                               MLModelStructureProgram *program = plan.modelStructure.program;
+                               if (!program) {
+                                   (*cb)(std::nullopt, "parakeet-coreml: expected MLProgram model structure");
+                                   return;
+                               }
+                               MLModelStructureProgramFunction *main_fn = program.functions[@"main"];
+                               if (!main_fn) {
+                                   (*cb)(std::nullopt, "parakeet-coreml: missing main function in MLProgram");
+                                   return;
+                               }
+                               CoreMLPlanStats stats{};
+                               auto walk_block = [&](auto &self, MLModelStructureProgramBlock *block) -> void {
+                                   for (MLModelStructureProgramOperation *op in block.operations) {
+                                       MLComputePlanDeviceUsage *usage =
+                                           [plan computeDeviceUsageForMLProgramOperation:op];
+                                       if (usage) {
+                                           ++stats.total_ops;
+                                           id<MLComputeDeviceProtocol> dev = usage.preferredComputeDevice;
+                                           if ([dev isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
+                                               ++stats.ane_ops;
+                                               MLNeuralEngineComputeDevice *ane_dev =
+                                                   (MLNeuralEngineComputeDevice *)dev;
+                                               if (ane_dev.totalCoreCount > 0 &&
+                                                   size_t(ane_dev.totalCoreCount) > stats.ane_cores)
+                                                   stats.ane_cores = size_t(ane_dev.totalCoreCount);
+                                           } else if ([dev isKindOfClass:[MLCPUComputeDevice class]])
+                                               ++stats.cpu_ops;
+                                           else if ([dev isKindOfClass:[MLGPUComputeDevice class]])
+                                               ++stats.gpu_ops;
+                                       }
+                                       for (MLModelStructureProgramBlock *sub in op.blocks)
+                                           self(self, sub);
+                                   }
+                               };
+                               walk_block(walk_block, main_fn.block);
+                               (*cb)(stats, {});
                            }];
-            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
-                throw std::runtime_error("parakeet-coreml: MLComputePlan timed out after 60 s for " +
-                                         mlmodelc.string());
-            }
-
-            if (!loaded_plan) {
-                throw std::runtime_error("parakeet-coreml: MLComputePlan failed for " + mlmodelc.string() +
-                                         ": " + ns_error_str(load_error));
-            }
-            MLComputePlan *plan = loaded_plan;
-
-            MLModelStructureProgram *program = plan.modelStructure.program;
-            if (!program)
-                throw std::runtime_error("parakeet-coreml: expected MLProgram model structure");
-            MLModelStructureProgramFunction *main_fn = program.functions[@"main"];
-            if (!main_fn)
-                throw std::runtime_error("parakeet-coreml: missing main function in MLProgram");
-
-            CoreMLPlanStats stats{};
-            auto walk_block = [&](auto &self, MLModelStructureProgramBlock *block) -> void {
-                for (MLModelStructureProgramOperation *op in block.operations) {
-                    MLComputePlanDeviceUsage *usage = [plan computeDeviceUsageForMLProgramOperation:op];
-                    if (usage) {
-                        ++stats.total_ops;
-                        id<MLComputeDeviceProtocol> dev = usage.preferredComputeDevice;
-                        if ([dev isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
-                            ++stats.ane_ops;
-                            MLNeuralEngineComputeDevice *ane_dev = (MLNeuralEngineComputeDevice *)dev;
-                            if (ane_dev.totalCoreCount > 0 && size_t(ane_dev.totalCoreCount) > stats.ane_cores)
-                                stats.ane_cores = size_t(ane_dev.totalCoreCount);
-                        } else if ([dev isKindOfClass:[MLCPUComputeDevice class]])
-                            ++stats.cpu_ops;
-                        else if ([dev isKindOfClass:[MLGPUComputeDevice class]])
-                            ++stats.gpu_ops;
-                    }
-                    for (MLModelStructureProgramBlock *sub in op.blocks)
-                        self(self, sub);
-                }
-            };
-            walk_block(walk_block, main_fn.block);
-            return stats;
         }
     } else {
         throw std::runtime_error("parakeet-coreml: MLComputePlan requires macOS 14.4+ or iOS 17.4+");
     }
+}
+
+CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision,
+                                             const std::string &bucket) {
+    struct Outcome {
+        std::atomic<bool> claimed{false};
+        std::optional<CoreMLPlanStats> stats;
+        std::string error;
+    };
+    auto box = std::make_shared<Outcome>();
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_enter(group);
+    try {
+        inspect_parakeet_coreml_plan_async(
+            model_dir, precision, bucket,
+            [box, group](std::optional<CoreMLPlanStats> stats, std::string err) {
+                if (!box->claimed.exchange(true, std::memory_order_acq_rel)) {
+                    box->stats = stats;
+                    box->error = std::move(err);
+                }
+                dispatch_group_leave(group);
+            });
+    } catch (...) {
+        dispatch_group_leave(group);
+        throw;
+    }
+    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0 ||
+        box->claimed.exchange(true, std::memory_order_acq_rel) == false) {
+        throw std::runtime_error("parakeet-coreml: MLComputePlan timed out after 60 s for " + bucket);
+    }
+    if (!box->stats)
+        throw std::runtime_error(box->error);
+    return *box->stats;
 }
 
 } // namespace dictate

@@ -1,12 +1,12 @@
 #pragma once
-#include "asr/parakeet/mil_blob.hpp"
+#include "ane/mil_blob.hpp"
 
 #include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
 
-namespace dictate::parakeet {
+namespace dictate::ane_io {
 
 // Reads the ANE_DICTATE_FAST_ANE=1 environment opt-in for native (approximate) ANE sigmoid/silu ops.
 bool fast_ane_enabled();
@@ -17,7 +17,6 @@ enum class LnGuard : uint8_t { All, L0Only, None };
 // Reads ANE_DICTATE_UNGUARDED_LN: "1" drops the guard in all layers, "l0" keeps it on layer 0 only; anything
 // else (and unset) keeps it everywhere. Only for checkpoints whose residual-stream gauge bounds sum(x^2).
 LnGuard ln_guard_from_env();
-// True when ANE_DICTATE_UNGUARDED_LN=1 opts every LayerNorm out of the peak guard.
 bool unguarded_ln_enabled();
 constexpr bool ln_is_guarded(LnGuard guard, int layer) {
     switch (guard) {
@@ -52,9 +51,8 @@ class MilFunc {
     std::string const_f16(const std::string &shape, uint64_t off, const char *stem = "c");
     std::string linear_weight(int out_c, int in_c, const MilBlob::WeightRef &ref, const char *stem = "w");
 
-    // Scales channels with |x| > max_abs down to <= max_abs before an accumulation-bounded op and returns the scale.
-    std::string peak_scale_down(const std::string &x, int c, int t, const char *inv_max_abs, std::string &safe_peak_out);
-    // guarded = false emits the bare 1-op layer_norm: the caller vouches that sum(x^2) stays below 32,768.
+    std::string peak_scale_down(const std::string &x, int c, int t, const char *inv_max_abs,
+                                std::string &safe_peak_out);
     std::string layer_norm(const std::string &x, int c, int t, uint64_t g_off, uint64_t b_off, bool guarded = true);
 
     std::string conv1x1(const std::string &x, int out_c, int in_c, int t, const MilBlob::WeightRef &w_ref,
@@ -68,7 +66,6 @@ class MilFunc {
     std::string mul_scalar(const std::string &sh, const std::string &a, const char *lit);
     std::string tanh_op(const std::string &sh, const std::string &a);
 
-    // Overflow-proof, high-accuracy sigmoid on ANE: 0.5 * tanh(0.5 * x) + 0.5.
     std::string accurate_sigmoid(const std::string &sh, const std::string &x);
     std::string accurate_silu(const std::string &sh, const std::string &x);
     std::string native_sigmoid(const std::string &sh, const std::string &x);
@@ -84,4 +81,13 @@ class MilFunc {
     std::string finish(std::string_view func_name, std::string_view params, std::string_view ret_var) const;
 };
 
+} // namespace dictate::ane_io
+
+namespace dictate::parakeet {
+using ane_io::fast_ane_enabled;
+using ane_io::ln_guard_from_env;
+using ane_io::ln_is_guarded;
+using ane_io::LnGuard;
+using ane_io::MilFunc;
+using ane_io::unguarded_ln_enabled;
 } // namespace dictate::parakeet

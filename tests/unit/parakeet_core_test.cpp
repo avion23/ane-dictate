@@ -2,10 +2,11 @@
 #ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK
 #endif
+#include "ane/fp16.hpp"
+#include "ane/mil_blob.hpp"
+#include "ane/mil_ir.hpp"
 #include "asr/parakeet/common.hpp"
 #include "asr/parakeet/hotwords.hpp"
-#include "asr/parakeet/mil_blob.hpp"
-#include "asr/parakeet/mil_ir.hpp"
 #include "asr/parakeet/parakeet_coreml.hpp"
 #include "asr/whistle/frontend.cpp"
 
@@ -1429,9 +1430,6 @@ template <class T> std::vector<float> reference_transpose(const std::vector<T> &
 bool transpose_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t, float *dst) {
     return pk::transpose_planar_f16_to_row_checked(src, stride, channels, valid_t, dst);
 }
-bool transpose_checked(const float *src, size_t stride, size_t channels, size_t valid_t, float *dst) {
-    return pk::transpose_planar_f32_to_row_checked(src, stride, channels, valid_t, dst);
-}
 
 // One geometry: `slack` columns past valid_t in every row hold NaN and Inf, which must be neither copied nor reported.
 // Without slack the source ends at its last valid value, so ASan sees any read past it.
@@ -1483,11 +1481,23 @@ void test_transpose_planar() {
         for (const size_t valid_t : {size_t(0), size_t(1), size_t(3), size_t(4), size_t(5), size_t(17), size_t(32)})
             for (const size_t slack : {size_t(0), size_t(3)}) {
                 check_transpose<float16_t>(channels, valid_t, slack);
-                check_transpose<float>(channels, valid_t, slack);
             }
     // The geometry of the large encoder bucket: [joint_dim][bucket_large] read at an odd valid_t.
     check_transpose<float16_t>(size_t(pk::joint_dim), 111, 1);
-    check_transpose<float>(size_t(pk::joint_dim), 111, 1);
+
+    // Verify 8-wide NEON to_f16_bits + all_finite_f16 ingress guard across aligned and tail lengths.
+    for (const size_t len : {size_t(0), size_t(1), size_t(7), size_t(8), size_t(15), size_t(19)}) {
+        std::vector<float> src(len, 1.5f);
+        std::vector<uint16_t> dst(len, 0u);
+        check(pk::to_f16_bits(src.data(), dst.data(), len), "finite values convert cleanly to binary16");
+        check(pk::all_finite_f16(reinterpret_cast<const float16_t *>(dst.data()), len), "binary16 output is finite");
+        if (len > 0) {
+            src[len - 1] = 70000.f;
+            check(!pk::to_f16_bits(src.data(), dst.data(), len), "FP16 overflow (>= 65520) is rejected at ingress");
+            check(!pk::all_finite_f16(reinterpret_cast<const float16_t *>(dst.data()), len),
+                  "all_finite_f16 detects overflowed Inf");
+        }
+    }
 }
 
 // A backend whose encoder hands out canned frames, so what ParakeetBackend adds to an encoder shows on its own.

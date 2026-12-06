@@ -1,8 +1,9 @@
 #include "asr/parakeet/parakeet_ane.hpp"
 
+#include "ane/fp16.hpp"
+#include "ane/mil_blob.hpp"
+#include "ane/mil_ir.hpp"
 #include "asr/parakeet/common.hpp"
-#include "asr/parakeet/mil_blob.hpp"
-#include "asr/parakeet/mil_ir.hpp"
 
 #include <Accelerate/Accelerate.h>
 #include <ane/ane.hpp>
@@ -269,9 +270,9 @@ struct Bucket {
     size_t proc = 0;
     size_t in_x = 0, in_attn = 0, in_valid = 0, out_enc = 0;
     int t = 0;
-    std::vector<float> x;   // staging for in_x: planar [d_model][t], zero from column last_x_valid_t on
+    std::vector<uint16_t> x_f16; // staging for in_x: planar IEEE binary16 [d_model][t], zero from last_x_valid_t on
     int last_x_valid_t = 0;
-    int last_mask_t = -1;   // valid_t both mask inputs are written for; -1: not written yet
+    int last_mask_t = -1; // valid_t both mask inputs are written for; -1: not written yet
 };
 
 struct LoadedAne {
@@ -293,12 +294,15 @@ Bucket inspect_bucket(ane::session &s, const char *name, int expected_t) {
         throw std::runtime_error("parakeet-ane: expected 1 output tensor");
     const size_t out_enc = 0;
     const auto &tx = s.info(ANE_INPUT, in_x);
+    const auto &ta = s.info(ANE_INPUT, in_attn);
+    const auto &tv = s.info(ANE_INPUT, in_valid);
     const auto &to = s.info(ANE_OUTPUT, out_enc);
-    if (tx.channels != size_t(d_model) || tx.height != 1 || tx.width != size_t(expected_t) ||
+    if (tx.dtype != ANE_FP16 || ta.dtype != ANE_FP16 || tv.dtype != ANE_FP16 || to.dtype != ANE_FP16 ||
+        tx.channels != size_t(d_model) || tx.height != 1 || tx.width != size_t(expected_t) ||
         to.channels != size_t(joint_dim) || to.height != 1 || to.width != size_t(expected_t))
         throw std::runtime_error("parakeet-ane: unexpected compiled IOSurface layout");
     return {proc, in_x, in_attn, in_valid, out_enc, expected_t,
-            std::vector<float>(size_t(d_model) * size_t(expected_t), 0.f), 0, -1};
+            std::vector<uint16_t>(size_t(d_model) * size_t(expected_t), 0u), 0, -1};
 }
 
 LoadedAne load_ane(const std::string &dir, Precision precision) {
@@ -368,14 +372,14 @@ class ParakeetAne final : public ParakeetBackend {
     // Reusable staging buffers sized to bucket_large so encode_piece() does zero large allocations in the hot path.
     MelScratch mel_scratch_;
     Subsampling::Scratch sub_scratch_;
-    std::vector<float> mask_buf_;
-    std::vector<float> enc_planar_;
+    std::vector<uint16_t> mask_f16_;
+    std::vector<uint16_t> enc_planar_f16_;
     std::vector<float> enc_row_;
 
     explicit ParakeetAne(LoadedAne &&loaded)
         : ParakeetBackend(std::move(loaded.decoder), std::move(loaded.pieces)), mel_(std::move(loaded.mel)),
           sub_(std::move(loaded.sub)), session_(std::move(loaded.session)), buckets_(std::move(loaded.buckets)),
-          mask_buf_(size_t(bucket_large), 0.f), enc_planar_(size_t(joint_dim) * size_t(bucket_large), 0.f),
+          mask_f16_(size_t(bucket_large), 0u), enc_planar_f16_(size_t(joint_dim) * size_t(bucket_large), 0u),
           enc_row_(size_t(bucket_large) * size_t(joint_dim), 0.f) {}
 
   protected:
@@ -398,34 +402,39 @@ class ParakeetAne final : public ParakeetBackend {
         Bucket &b = valid_t <= bucket_small ? buckets_[0] : buckets_[1];
         const size_t cap = size_t(b.t), valid = size_t(valid_t);
 
-        // Pack planar [d_model][valid_t] into zero-padded [d_model][cap]: only the columns the previous piece of this
-        // bucket filled and this one does not need zeroing again.
+        // Pack planar [d_model][valid_t] into zero-padded binary16 [d_model][cap] via NEON before IOSurfaceLock,
+        // rejecting any non-finite or FP16-overflowing subsampling output at ingress.
         const size_t stale = size_t(std::max(valid_t, b.last_x_valid_t)) - valid;
         for (size_t c = 0; c < size_t(d_model); ++c) {
-            float *row = b.x.data() + c * cap;
-            std::memcpy(row, planar_x.data() + c * valid, sizeof(float) * valid);
-            std::fill_n(row + valid, stale, 0.f);
+            uint16_t *row = b.x_f16.data() + c * cap;
+            if (!to_f16_bits(planar_x.data() + c * valid, row, valid))
+                throw std::runtime_error("parakeet-ane: subsampling output exceeded FP16 range");
+            std::fill_n(row + valid, stale, uint16_t(0));
         }
         b.last_x_valid_t = valid_t;
 
         session_.select_procedure(b.proc);
-        session_.write(b.in_x, b.x.data(), size_t(d_model) * cap);
+        session_.write_f16(b.in_x, b.x_f16.data(), size_t(d_model) * cap);
         if (valid_t != b.last_mask_t) {
-            b.last_mask_t = -1; // one mask written and the other not is no state to keep
-            mask_buf_.assign(cap, -1e4f);
-            std::fill_n(mask_buf_.begin(), valid, 0.f);
-            session_.write(b.in_attn, mask_buf_.data(), cap);
-            mask_buf_.assign(cap, 0.f);
-            std::fill_n(mask_buf_.begin(), valid, 1.f);
-            session_.write(b.in_valid, mask_buf_.data(), cap);
+            constexpr uint16_t f16_zero = 0x0000u;
+            constexpr uint16_t f16_one = 0x3C00u;      // +1.0 in IEEE binary16
+            constexpr uint16_t f16_neg_1e4 = 0xE0E2u;  // -10000.0 in IEEE binary16
+            b.last_mask_t = -1;
+            mask_f16_.assign(cap, f16_neg_1e4);
+            std::fill_n(mask_f16_.begin(), valid, f16_zero);
+            session_.write_f16(b.in_attn, mask_f16_.data(), cap);
+            mask_f16_.assign(cap, f16_zero);
+            std::fill_n(mask_f16_.begin(), valid, f16_one);
+            session_.write_f16(b.in_valid, mask_f16_.data(), cap);
             b.last_mask_t = valid_t;
         }
         session_.evaluate();
-        session_.read(b.out_enc, enc_planar_.data(), size_t(joint_dim) * cap);
+        session_.read_f16(b.out_enc, enc_planar_f16_.data(), size_t(joint_dim) * cap);
 
-        // Extract valid_t frames and transpose [joint_dim][cap] -> [valid_t][joint_dim].
+        // Extract valid_t frames, widen binary16 -> float32, and transpose [joint_dim][cap] -> [valid_t][joint_dim].
         enc_row_.resize(valid * size_t(joint_dim));
-        if (!transpose_planar_f32_to_row_checked(enc_planar_.data(), cap, size_t(joint_dim), valid, enc_row_.data()))
+        if (!transpose_planar_f16_bits_to_row_checked(enc_planar_f16_.data(), cap, size_t(joint_dim), valid,
+                                                      enc_row_.data()))
             throw std::runtime_error("non-finite ANE encoder output");
 
         timing_.frontend_ms += ms_between(t0, t1);

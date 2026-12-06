@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Engineering and operational guidelines for `ane-dictate`.
+Engineering and operational guidelines for `ane-dictate`. See [`CODING_RULES.md`](CODING_RULES.md) for the mechanically enforced module-DAG, lock-free, and precision rules (`tests/python/test_coding_rules.py`).
 
 ## First-Principles Implementation Discipline
 
@@ -27,7 +27,7 @@ Work through complex design, algorithm, or systems changes in five explicit step
 
 ## CoreML / ANE Weight Pipeline Rules
 
-- **Supported precisions:** CoreML export and weight optimization support `q4` (4-bit LUT) and `q8` (INT8) precisions only. Do not reintroduce unsupported precision tiers.
+- **Supported precisions & binary16 surfaces:** CoreML export and weight optimization support `q4` (4-bit LUT) and `q8` (INT8) encoder precisions only, `cpu_head.safetensors` is exported strictly in validated `F16` (`43.61 MB`), and all ANE IOSurfaces (`parakeet-ane`, `whistle`, `parakeet-coreml`) execute and transfer in planar IEEE binary16 (`write_f16` / `read_f16`). Do not reintroduce `FP32` `cpu_head` exports or `FP32` ANE surface copies.
 - **Calibration & auditing parity:** Ensure GPTQ calibration matches the deployed `LnGuard` policy and threads `override_biases` (`joint.enc.bias`) cleanly into exported CoreML graphs; verify exported bundles directly from `model.mil` and `weights/weight.bin` descriptors rather than copying pre-export FP32 statistics.
 
 ## Documentation & Benchmark Synchronization

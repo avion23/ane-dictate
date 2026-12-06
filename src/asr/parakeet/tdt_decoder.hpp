@@ -1,6 +1,6 @@
 #pragma once
 #include "asr/int8_gemv.hpp"
-#include "asr/parakeet/safetensors.hpp"
+#include "ane/safetensors.hpp"
 #include "core/types.hpp"
 
 #include <arm_neon.h>

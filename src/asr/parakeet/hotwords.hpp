@@ -1,37 +1,14 @@
 #pragma once
+#include "asr/parakeet/vocab_config.hpp"
 #include "core/types.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <istream>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace dictate::parakeet {
-
-struct HotwordEntry {
-    std::string phrase;
-    float boost = 2.5f;
-};
-
-struct VocabConfig {
-    float default_boost = 2.5f;
-    std::vector<HotwordEntry> hotwords;
-    std::vector<std::pair<std::string, std::string>> replacements;
-};
-
-// Parses plain-text or JSON vocabulary rules from `in`, throwing std::runtime_error with `origin:line: reason` on
-// malformed input.
-// - Plain text: '#' comment lines, blank lines skipped, 'phrase' (uses default_boost), 'phrase +3.5' (explicit boost),
-//   'wrong => Right' (replacement pair + auto-registers 'Right' as a hotword).
-// - JSON (first non-whitespace byte '{', or `force_json`): {"boost": <float>, "hotwords": ["...", {"phrase": "...",
-//   "boost": ...}], "replacements": {"wrong": "Right"}}.
-VocabConfig parse_vocab_config(std::istream &in, const std::string &origin, bool force_json = false);
-
-// Reads and parses a plain-text (.txt) or JSON (.json) vocabulary file from `path`.
-VocabConfig load_vocab_config(const std::string &path);
 
 // Encodes `phrase` into Parakeet SentencePiece token IDs using `pieces` (0..8191).
 // Splits on whitespace, prepends U+2581 ('\xE2\x96\x81') to each word, and applies SentencePiece BPE merges ordered
@@ -67,20 +44,6 @@ class HotwordTrie {
 
     // Adds the boost of every token that continues a hotword to `logits[0 .. vocab_plus_blank - 1]`; true if any
     // logit changed.
-    //
-    // The hotwords `state` is inside are the node itself and its failure chain: each suffix of the emitted tokens
-    // that is a hotword prefix, the longest first, the root (a hotword may start) last. A token on several of them
-    // is boosted once, by the longest. Without the chain, a word that merely shares its first token with some
-    // hotword would switch off the boost of the hotword that follows it.
-    //
-    // An edge's boost grows with the evidence behind it (a hotword of boost b, `depth` tokens already matched):
-    //   depth == 0: b if the token is the whole hotword; else 0.25 * b for the hotword as the user wrote it and 0
-    //               for the case variants derived from it. The first piece of a longer hotword is often one
-    //               letter ("▁C" of CoreML, "▁A" of Ane-dictate); at full boost it re-cases and replaces ordinary
-    //               words that start with it.
-    //   depth >= 1: min(b * (1 + 0.75 * depth), 6).
-    // A boost only applies where the acoustics allow the token: logits[token] >= blank_logit - 6 from the root,
-    // blank_logit - 8 inside a hotword, with blank_logit = logits[vocab_plus_blank - 1].
     bool apply_logits(int state, float *logits, int vocab_plus_blank) const noexcept;
 
     // Steps the Aho-Corasick state on an emitted non-blank `token_id` with zero allocations.
@@ -97,7 +60,6 @@ class HotwordTrie {
     };
 
     int find_edge(int node, int token_id) const noexcept;
-    // Whether a node on the failure chain from `from` up to, not including, `until` has an edge for `token_id`.
     bool continues_longer_match(int from, int until, int token_id) const noexcept;
 
     std::vector<Node> nodes_;

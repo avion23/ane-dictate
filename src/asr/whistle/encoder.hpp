@@ -2,6 +2,7 @@
 #include "asr/whistle/frontend.hpp"
 
 #include <ane/ane.hpp>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -18,7 +19,8 @@ class Encoder {
   private:
     ane::session session_;
     std::vector<Bucket> buckets_; // by ascending frames; the last one is the whole 30 s
-    std::vector<float> mask_, packed_, planar_;
+    std::vector<float> packed_;
+    std::vector<uint16_t> mask_f16_, packed_f16_, planar_f16_;
 
   public:
     // Compiles DIR/encoder.mil with DIR/weight.bin as written by export.py.

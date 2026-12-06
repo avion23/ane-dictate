@@ -1,15 +1,19 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
-namespace dictate::parakeet {
+namespace dictate::ane_io {
 
 inline constexpr uint32_t blob_dtype_fp16 = 1;
 inline constexpr uint32_t blob_dtype_int8 = 4;
 
-// Canonical little-endian MILBlob v2 writer (64-byte header + 64-byte aligned metadata/payload records) with
-// per-output-channel symmetric Q8 quantization, FP16 outlier promotion, and optional linear weight pre-scaling.
+// macOS `aned` verifyBundleAtPath hashes MILBlob files using a 32-bit length and rejects files >= 4 GiB - 1 byte.
+inline constexpr size_t max_milblob_bytes = std::numeric_limits<uint32_t>::max();
+
+// Canonical little-endian MILBlob v2 writer (64-byte header + 64-byte aligned 0xdeadbeef metadata/payload records)
+// with per-output-channel symmetric Q8 quantization, FP16 outlier promotion, and 4 GiB - 1 byte `aned` cap enforcement.
 class MilBlob {
     std::vector<uint8_t> buf_;
     uint32_t count_ = 0;
@@ -39,4 +43,11 @@ class MilBlob {
     uint32_t count() const { return count_; }
 };
 
+} // namespace dictate::ane_io
+
+namespace dictate::parakeet {
+using ane_io::blob_dtype_fp16;
+using ane_io::blob_dtype_int8;
+using ane_io::max_milblob_bytes;
+using ane_io::MilBlob;
 } // namespace dictate::parakeet

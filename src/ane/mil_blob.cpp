@@ -1,5 +1,5 @@
-#include "asr/parakeet/mil_blob.hpp"
-#include "asr/parakeet/safetensors.hpp"
+#include "ane/mil_blob.hpp"
+#include "ane/fp16.hpp"
 
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
@@ -8,7 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace dictate::parakeet {
+namespace dictate::ane_io {
 namespace {
 
 MilBlob::WeightRef add_scaled_f16(MilBlob &blob, const float *w, size_t n, float mul_scale) {
@@ -32,8 +32,12 @@ void MilBlob::write_u32(size_t off, uint32_t v) { std::memcpy(buf_.data() + off,
 void MilBlob::write_u64(size_t off, uint64_t v) { std::memcpy(buf_.data() + off, &v, sizeof(v)); }
 
 uint64_t MilBlob::reserve_record(uint32_t dtype, size_t payload_bytes, size_t &data_start) {
+    if (buf_.size() > max_milblob_bytes - 127)
+        throw std::runtime_error("mil_blob: packed weights exceed 4 GiB - 1 byte aned limit");
     const size_t meta = (buf_.size() + 63) & ~size_t(63);
     data_start = meta + 64;
+    if (data_start > max_milblob_bytes || payload_bytes > max_milblob_bytes - data_start)
+        throw std::runtime_error("mil_blob: packed weights exceed 4 GiB - 1 byte aned limit");
     buf_.resize(data_start + payload_bytes, 0);
     ++count_;
     write_u32(0, count_);
@@ -47,25 +51,25 @@ uint64_t MilBlob::reserve_record(uint32_t dtype, size_t payload_bytes, size_t &d
 
 uint64_t MilBlob::add_f16(const float *data, size_t n) {
     if (n > 0 && !data)
-        throw std::invalid_argument("parakeet-ane: null FP16 weight pointer");
+        throw std::invalid_argument("mil_blob: null FP16 weight pointer");
+    if (n > max_milblob_bytes / sizeof(float16_t))
+        throw std::runtime_error("mil_blob: FP16 weight count exceeds 4 GiB - 1 byte aned limit");
     const size_t prev_size = buf_.size();
     const uint32_t prev_count = count_;
     size_t data_start = 0;
     const uint64_t meta = reserve_record(blob_dtype_fp16, n * sizeof(float16_t), data_start);
-    // ANE computes in FP16: an Inf/NaN constant (also one produced by BatchNorm folding or a quantization scale)
-    // would poison every evaluation, so refuse the model at load and roll back the header cleanly.
     if (!to_f16(data, reinterpret_cast<float16_t *>(buf_.data() + data_start), n)) {
         buf_.resize(prev_size);
         count_ = prev_count;
         write_u32(0, count_);
-        throw std::runtime_error("parakeet-ane: model weights exceed the FP16 range");
+        throw std::runtime_error("mil_blob: model weights exceed the FP16 range");
     }
     return meta;
 }
 
 uint64_t MilBlob::add_i8(const int8_t *data, size_t n) {
     if (n > 0 && !data)
-        throw std::invalid_argument("parakeet-ane: null INT8 weight pointer");
+        throw std::invalid_argument("mil_blob: null INT8 weight pointer");
     size_t data_start = 0;
     const uint64_t meta = reserve_record(blob_dtype_int8, n, data_start);
     if (n > 0)
@@ -75,10 +79,10 @@ uint64_t MilBlob::add_i8(const int8_t *data, size_t n) {
 
 MilBlob::WeightRef MilBlob::add_linear(const float *w, int out_c, int in_c, bool quantize, float mul_scale) {
     if (out_c <= 0 || in_c <= 0 || !w)
-        throw std::invalid_argument("parakeet-ane: invalid linear matrix shape or null pointer");
+        throw std::invalid_argument("mil_blob: invalid linear matrix shape or null pointer");
     const size_t n = size_t(out_c) * size_t(in_c);
     if (!std::isfinite(mul_scale) || !all_finite(w, n))
-        throw std::runtime_error("parakeet-ane: model weights exceed the FP16 range");
+        throw std::runtime_error("mil_blob: model weights exceed the FP16 range");
     if (!quantize)
         return add_scaled_f16(*this, w, n, mul_scale);
 
@@ -90,9 +94,6 @@ MilBlob::WeightRef MilBlob::add_linear(const float *w, int out_c, int in_c, bool
         int8_t *dst = q.data() + size_t(o) * size_t(in_c);
         float peak = 0.f;
         vDSP_maxmgv(row, 1, &peak, size_t(in_c));
-        // The scale is stored as FP16. Flooring it at the smallest normal FP16 keeps tiny and all-zero rows from
-        // a subnormal or zero scale (and a division by zero); quantizing against the FP16-rounded value makes
-        // ANE's dequantized weights the ones chosen here.
         const float s = float(float16_t(std::max(peak * std::fabs(mul_scale) / 127.f, fp16_min_normal)));
         if (!std::isfinite(s))
             return add_scaled_f16(*this, w, n, mul_scale);
@@ -115,4 +116,4 @@ MilBlob::WeightRef MilBlob::add_linear(const float *w, int out_c, int in_c, bool
     return {q_off, s_off, true};
 }
 
-} // namespace dictate::parakeet
+} // namespace dictate::ane_io

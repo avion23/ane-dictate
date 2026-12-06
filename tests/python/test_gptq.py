@@ -1213,19 +1213,14 @@ def test_write_cpu_head_tensors_and_override_bias_validation(tmp_path: Path) -> 
     head_path = tmp_path / "cpu_head.safetensors"
     n_written = parakeet_coreml.write_cpu_head_tensors(weights, head_path)
     assert n_written > 0 and head_path.is_file()
-
-    head_f16_path = tmp_path / "cpu_head_f16.safetensors"
-    n_written_f16 = parakeet_coreml.write_cpu_head_tensors(weights, head_f16_path, dtype="f16")
-    assert n_written_f16 == n_written
-    assert head_f16_path.stat().st_size < head_path.stat().st_size * 0.6
-    with safe_open(str(head_f16_path), framework="numpy") as f:
+    with safe_open(str(head_path), framework="numpy") as f:
         for k in f.keys():
             assert f.get_tensor(k).dtype == np.float16
 
     overflow = dict(weights)
     overflow["joint.joint_net.2.weight"] = np.full(weights["joint.joint_net.2.weight"].shape, 70000.0, dtype=np.float32)
     with pytest.raises(ValueError, match="exceeds FP16_MAX"):
-        parakeet_coreml.write_cpu_head_tensors(overflow, tmp_path / "overflow_head.safetensors", dtype="f16")
+        parakeet_coreml.write_cpu_head_tensors(overflow, tmp_path / "overflow_head.safetensors")
 
     bad = dict(weights)
     bad["joint.joint_net.2.bias"] = np.array([np.nan], dtype=np.float32)

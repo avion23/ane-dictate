@@ -1,9 +1,9 @@
-#include "asr/parakeet/mil_ir.hpp"
+#include "ane/mil_ir.hpp"
 
 #include <cstdlib>
 #include <stdexcept>
 
-namespace dictate::parakeet {
+namespace dictate::ane_io {
 
 bool fast_ane_enabled() {
     const char *fast_env = std::getenv("ANE_DICTATE_FAST_ANE");
@@ -88,15 +88,11 @@ std::string MilFunc::peak_scale_down(const std::string &x, int c, int t, const c
 std::string MilFunc::layer_norm(const std::string &x, int c, int t, uint64_t g_off, uint64_t b_off, bool guarded) {
     if (c <= 0 || t <= 0)
         throw std::invalid_argument("mil_ir: layer_norm dimensions must be positive");
-    // Bound |x_norm_in| <= 4.0 so sum_{c=0}^{1023} x_norm_in^2 <= 16,384 < 32,768 (M2 ANE sticky-Inf cliff),
-    // while preserving exact behavior when peak <= 4.0 and keeping 16x larger variance than scaling to 1.0
-    // relative to the fixed epsilon=2^-14. Unguarded, the residual-stream gauge of the checkpoint is the bound.
     std::string unused_peak;
     const std::string x_norm_in = guarded ? peak_scale_down(x, c, t, "0.25", unused_peak) : x;
     const std::string g = const_f16("[" + std::to_string(c) + "]", g_off, "lng");
     const std::string b = const_f16("[" + std::to_string(c) + "]", b_off, "lnb");
     const std::string v = fresh("ln");
-    // Use smallest normal FP16 (2^-14) so zero-padded frames cannot divide 0/0 if FP16 subnormals flush.
     line("tensor<fp16, " + shape4(1, c, 1, t) + "> " + v + " = layer_norm(x=" + x_norm_in +
          ", axes=tensor<int32, [1]>([1]), gamma=" + g + ", beta=" + b +
          ", epsilon=fp16(6.10352e-5))[name=string(\"" + v + "\")];");
@@ -167,7 +163,6 @@ std::string MilFunc::tanh_op(const std::string &sh, const std::string &a) {
     return v;
 }
 
-// Avoids native ANE sigmoid/silu approximation drift (up to 0.0146, amplified ~200x by BN-folded dw conv).
 std::string MilFunc::accurate_sigmoid(const std::string &sh, const std::string &x) {
     const std::string half_x = mul_scalar(sh, x, "0.5");
     const std::string th = tanh_op(sh, half_x);
@@ -252,4 +247,4 @@ std::string MilFunc::finish(std::string_view func_name, std::string_view params,
     return fn;
 }
 
-} // namespace dictate::parakeet
+} // namespace dictate::ane_io

@@ -1,5 +1,5 @@
 #pragma once
-#include "asr/parakeet/safetensors.hpp"
+#include "ane/safetensors.hpp"
 #include "core/types.hpp"
 
 #include <arm_neon.h>

@@ -1,6 +1,5 @@
-#include "asr/parakeet/safetensors.hpp"
+#include "ane/safetensors.hpp"
 
-#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -11,7 +10,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace dictate::parakeet {
+namespace dictate::ane_io {
 namespace {
 
 constexpr size_t max_header_bytes = 16ULL << 20;
@@ -221,63 +220,6 @@ size_t shape_element_count(const std::vector<int64_t> &shape, const std::string 
 
 } // namespace
 
-bool all_finite(const float *x, size_t n) {
-    if (n == 0)
-        return true;
-    constexpr uint32_t exponent = 0x7f800000u;
-    uint32_t worst = 0;
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t bits;
-        std::memcpy(&bits, x + i, sizeof bits);
-        worst = std::max(worst, bits & exponent);
-    }
-    return worst != exponent;
-}
-
-bool all_finite_f16(const float16_t *x, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        uint16_t bits;
-        std::memcpy(&bits, x + i, sizeof bits);
-        if ((bits & 0x7c00u) == 0x7c00u)
-            return false;
-    }
-    return true;
-}
-
-bool to_f16(const float *src, float16_t *dst, size_t n) {
-    const uint16x4_t exponent = vdup_n_u16(0x7c00);
-    uint16x4_t non_finite = vdup_n_u16(0);
-    size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        const float16x4_t h = vcvt_f16_f32(vld1q_f32(src + i));
-        vst1_f16(dst + i, h);
-        non_finite = vorr_u16(non_finite, vceq_u16(vand_u16(vreinterpret_u16_f16(h), exponent), exponent));
-    }
-    bool finite = vmaxv_u16(non_finite) == 0;
-    for (; i < n; ++i) {
-        dst[i] = float16_t(src[i]);
-        uint16_t bits;
-        std::memcpy(&bits, dst + i, sizeof bits);
-        finite = finite && ((bits & 0x7c00u) != 0x7c00u);
-    }
-    return finite;
-}
-
-void f16_to_f32(const float16_t *src, float *dst, size_t n) {
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        const float16x8_t a = vld1q_f16(src + i), b = vld1q_f16(src + i + 8);
-        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(a)));
-        vst1q_f32(dst + i + 4, vcvt_high_f32_f16(a));
-        vst1q_f32(dst + i + 8, vcvt_f32_f16(vget_low_f16(b)));
-        vst1q_f32(dst + i + 12, vcvt_high_f32_f16(b));
-    }
-    for (; i + 4 <= n; i += 4)
-        vst1q_f32(dst + i, vcvt_f32_f16(vld1_f16(src + i)));
-    for (; i < n; ++i)
-        dst[i] = float(src[i]);
-}
-
 SafetensorsFile::SafetensorsFile(const std::string &path) : path_(path) {
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0)
@@ -402,14 +344,7 @@ std::vector<float> SafetensorsFile::take_f32(const std::string &name, const std:
         throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
     const size_t elems = shape_element_count(shape, path_, name);
     std::vector<float> out(elems);
-    if (e.dtype == "F32") {
-        if (elems > std::numeric_limits<size_t>::max() / sizeof(float) || (e.end - e.begin) != elems * sizeof(float))
-            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
-        if (elems)
-            pread_exact(fd_, out.data(), elems * sizeof(float), data_offset_ + e.begin, name.c_str());
-        if (!all_finite(out.data(), out.size()))
-            throw std::runtime_error(path_ + ": non-finite values in " + name);
-    } else if (e.dtype == "F16") {
+    if (e.dtype == "F16") {
         if (elems > std::numeric_limits<size_t>::max() / sizeof(float16_t) ||
             (e.end - e.begin) != elems * sizeof(float16_t))
             throw std::runtime_error(path_ + ": byte size mismatch for " + name);
@@ -419,8 +354,15 @@ std::vector<float> SafetensorsFile::take_f32(const std::string &name, const std:
         if (!all_finite_f16(raw.data(), raw.size()))
             throw std::runtime_error(path_ + ": non-finite values in " + name);
         f16_to_f32(raw.data(), out.data(), elems);
+    } else if (e.dtype == "F32") {
+        if (elems > std::numeric_limits<size_t>::max() / sizeof(float) || (e.end - e.begin) != elems * sizeof(float))
+            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+        if (elems)
+            pread_exact(fd_, out.data(), elems * sizeof(float), data_offset_ + e.begin, name.c_str());
+        if (!all_finite(out.data(), out.size()))
+            throw std::runtime_error(path_ + ": non-finite values in " + name);
     } else {
-        throw std::runtime_error(path_ + ": " + name + " is not F32 or F16 (got " + e.dtype + ")");
+        throw std::runtime_error(path_ + ": " + name + " is not F16 or F32 (got " + e.dtype + ")");
     }
     entries_.erase(it);
     return out;
@@ -431,4 +373,4 @@ void SafetensorsFile::check_consumed() const {
         throw std::runtime_error(path_ + ": unexpected tensor " + entries_.begin()->first);
 }
 
-} // namespace dictate::parakeet
+} // namespace dictate::ane_io

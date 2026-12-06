@@ -180,7 +180,9 @@ Each row is one CMake static library and may include only the rows below it (`an
 
 | Component | Guide |
 |---|---|
+| Systems & Data-Oriented Coding Rules | [`CODING_RULES.md`](CODING_RULES.md) |
 | Core Streaming & Audio Primitives | [`src/core/README.md`](src/core/README.md) |
+| ANE Binary16, `SafetensorsFile`, `MILBlob v2` & MIL 1.3 IR | [`src/ane/README.md`](src/ane/README.md) |
 | ASR Backends & NEON INT8 Decoder | [`src/asr/README.md`](src/asr/README.md) |
 | Daemon, `DaemonSessionFSM` & Unix Socket IPC | [`src/daemon/README.md`](src/daemon/README.md) |
 | Weight Optimization, GPTQ & CoreML Export | [`python/ane_weights/README.md`](python/ane_weights/README.md) · [`docs/weight-optimization.md`](docs/weight-optimization.md) · [`docs/ane-hardware.md`](docs/ane-hardware.md) |

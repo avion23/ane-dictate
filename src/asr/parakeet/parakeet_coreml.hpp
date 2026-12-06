@@ -4,7 +4,9 @@
 #include <TargetConditionals.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace dictate {
@@ -41,4 +43,9 @@ std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string 
 // Throws std::invalid_argument for any other bucket, and std::runtime_error when the requested model is absent.
 CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision,
                                              const std::string &bucket = "encoder_t112");
+// Non-blocking async variant for UI/actor callers: invokes `completion(stats, {})` on success or
+// `completion(std::nullopt, error_message)` on failure without blocking any thread.
+void inspect_parakeet_coreml_plan_async(
+    const std::string &model_dir, Precision precision, const std::string &bucket,
+    std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion);
 } // namespace dictate

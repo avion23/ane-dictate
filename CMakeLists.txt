@@ -21,7 +21,7 @@ if(ANE_NATIVE_SOURCE_DIR)
 endif()
 FetchContent_Declare(ane_native
   GIT_REPOSITORY https://github.com/paoloanzn/ane-native.git
-  GIT_TAG dccd647bd25dc89ea210bf0813f2461113b2fc97
+  GIT_TAG 68e7e97bb40931991853ea6e5422ca3f8bc36a57
   EXCLUDE_FROM_ALL)
 FetchContent_MakeAvailable(ane_native)
 # Upstream v0.2.0 lacks two fixes this project depends on (all MILBlob v2 record types; reclaiming the stage directory
@@ -72,14 +72,31 @@ add_library(dictate_core STATIC
 target_include_directories(dictate_core PUBLIC src)
 target_compile_options(dictate_core PRIVATE ${strict_flags})
 
-# 2. Shared NEON SDOT INT8 linear-algebra primitive (used by both Whistle and Parakeet CPU decoders).
+# 2a. Portable ANE tensor & safetensors primitives (NEON FP16 conversions, 4x4 block transpose, SafetensorsFile).
+# Zero private ANE or macOS-only dependencies; shared by Whistle, Parakeet, and ane-dictate-ios.
+add_library(dictate_ane_io STATIC
+  src/ane/fp16.cpp
+  src/ane/safetensors.cpp)
+target_include_directories(dictate_ane_io PUBLIC src)
+target_compile_options(dictate_ane_io PRIVATE ${strict_flags})
+
+# 2b. macOS direct ANE MIL 1.3 IR & canonical MILBlob v2 packer (0xdeadbeef 64B-aligned records, < 4 GiB - 1 cap).
+add_library(dictate_ane_ir STATIC
+  src/ane/mil_blob.cpp
+  src/ane/mil_ir.cpp)
+target_include_directories(dictate_ane_ir PUBLIC src)
+target_compile_options(dictate_ane_ir PRIVATE ${strict_flags})
+target_compile_definitions(dictate_ane_ir PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_ane_ir PUBLIC dictate_ane_io PRIVATE "-framework Accelerate")
+
+# 2c. Shared NEON SDOT INT8 linear-algebra primitive (used by both Whistle and Parakeet CPU decoders).
 add_library(dictate_int8 STATIC src/asr/int8_gemv.cpp)
 target_include_directories(dictate_int8 PUBLIC src)
 target_compile_options(dictate_int8 PRIVATE ${strict_flags})
 target_compile_definitions(dictate_int8 PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_int8 PRIVATE "-framework Accelerate")
 
-# 3a. Whistle ANE speech backend (MIL 1.3 / ane-native encoder + CPU INT8 decoder).
+# 3a. Whistle ANE speech backend (MIL 1.3 / ane-native FP16 encoder + CPU INT8 decoder).
 add_library(dictate_whistle STATIC
   src/asr/whistle/frontend.cpp
   src/asr/whistle/encoder.cpp
@@ -88,29 +105,27 @@ add_library(dictate_whistle STATIC
 target_include_directories(dictate_whistle PUBLIC src)
 target_compile_options(dictate_whistle PRIVATE ${strict_flags})
 target_compile_definitions(dictate_whistle PRIVATE ACCELERATE_NEW_LAPACK)
-target_link_libraries(dictate_whistle PUBLIC dictate_core PRIVATE dictate_int8 ane::ane_native "-framework Accelerate")
+target_link_libraries(dictate_whistle PUBLIC dictate_core PRIVATE dictate_ane_io dictate_int8 ane::ane_native "-framework Accelerate")
 
-# 3b. Shared Parakeet core: safetensors reader, Accelerate mel, CPU INT8 TDT decoder, SentencePiece detokenizer.
+# 3b. Shared Parakeet core: Accelerate mel, vocab parser, Aho-Corasick hotwords, CPU INT8 TDT decoder, SentencePiece.
 add_library(dictate_parakeet_core STATIC
-  src/asr/parakeet/safetensors.cpp
   src/asr/parakeet/frontend.cpp
+  src/asr/parakeet/vocab_config.cpp
   src/asr/parakeet/hotwords.cpp
   src/asr/parakeet/tdt_decoder.cpp
   src/asr/parakeet/common.cpp)
 target_include_directories(dictate_parakeet_core PUBLIC src)
 target_compile_options(dictate_parakeet_core PRIVATE ${strict_flags})
 target_compile_definitions(dictate_parakeet_core PRIVATE ACCELERATE_NEW_LAPACK)
-target_link_libraries(dictate_parakeet_core PUBLIC dictate_core dictate_int8 PRIVATE "-framework Accelerate")
+target_link_libraries(dictate_parakeet_core PUBLIC dictate_core dictate_ane_io dictate_int8 PRIVATE "-framework Accelerate")
 
 # 3c. Parakeet TDT 0.6B v3 ANE backend (default; 0% GPU, MIL 1.3 W8A16/FP16 FastConformer on ANE + CPU INT8 decoder).
 add_library(dictate_parakeet_ane STATIC
-  src/asr/parakeet/mil_blob.cpp
-  src/asr/parakeet/mil_ir.cpp
   src/asr/parakeet/parakeet_ane.cpp)
 target_include_directories(dictate_parakeet_ane PUBLIC src)
 target_compile_options(dictate_parakeet_ane PRIVATE ${strict_flags})
 target_compile_definitions(dictate_parakeet_ane PRIVATE ACCELERATE_NEW_LAPACK)
-target_link_libraries(dictate_parakeet_ane PUBLIC dictate_core PRIVATE dictate_parakeet_core ane::ane_native "-framework Accelerate")
+target_link_libraries(dictate_parakeet_ane PUBLIC dictate_core PRIVATE dictate_parakeet_core dictate_ane_ir ane::ane_native "-framework Accelerate")
 
 # 3c2. Parakeet TDT 0.6B v3 CoreML ANE backend (CoreML ANE encoder + CPU INT8 decoder).
 add_library(dictate_parakeet_coreml STATIC src/asr/parakeet/parakeet_coreml.mm)
@@ -231,16 +246,11 @@ target_link_libraries(int8-gemv-test PRIVATE dictate_int8)
 add_test(NAME int8_gemv COMMAND int8-gemv-test)
 
 add_executable(parakeet-core-test
-  tests/unit/parakeet_core_test.cpp
-  src/asr/parakeet/mil_blob.cpp
-  src/asr/parakeet/mil_ir.cpp)
+  tests/unit/parakeet_core_test.cpp)
 target_compile_options(parakeet-core-test PRIVATE ${strict_flags})
 target_compile_definitions(parakeet-core-test PRIVATE ACCELERATE_NEW_LAPACK)
-# ane_native only for ane_preflight, its offline weight validator: the test proves the patched runtime accepts MilBlob's output.
-# The Transcriber base class under ParakeetBackend is defined in transcriber.cpp next to the backend factory, so the test
-# links dictate_asr, which brings the two libraries the test uses directly: naming them again would link them twice.
 target_link_libraries(parakeet-core-test PRIVATE
-  dictate_asr $<COMPILE_ONLY:dictate_parakeet_core> $<COMPILE_ONLY:ane::ane_native>)
+  dictate_asr $<COMPILE_ONLY:dictate_ane_ir> $<COMPILE_ONLY:dictate_parakeet_core> $<COMPILE_ONLY:ane::ane_native>)
 add_test(NAME parakeet_core COMMAND parakeet-core-test)
 
 add_executable(session-fsm-test tests/unit/session_fsm_test.cpp)
