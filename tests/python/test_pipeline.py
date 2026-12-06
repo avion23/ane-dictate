@@ -1357,6 +1357,14 @@ def test_audit_exported_coreml_bundle_checks_guards_prescale_and_finiteness(tmp_
     _write_synthetic_coreml_bundle(b_all, ln_guard=LnGuard.ALL, shared=False)
     assert pipeline.audit_exported_coreml_bundle(b_all, eval_bundle=short_bundle)["ln_guard"] is LnGuard.ALL
 
+    # Verify audit_exported_coreml_bundle also accepts F16-encoded cpu_head.safetensors and rejects non-finite F16.
+    from safetensors import safe_open
+
+    with safe_open(str(b_all / "cpu_head.safetensors"), framework="numpy") as f:
+        head_f16 = {k: np.asarray(f.get_tensor(k), dtype=np.float16) for k in f.keys()}
+    save_safetensors_numpy(b_all / "cpu_head.safetensors", head_f16)
+    assert pipeline.audit_exported_coreml_bundle(b_all, eval_bundle=short_bundle)["ln_guard"] is LnGuard.ALL
+
     # Separate buckets pass reconstruct_weights=False for extra buckets.
     calls: list[bool] = []
     orig_audit = pipeline._audit_single_mlmodelc

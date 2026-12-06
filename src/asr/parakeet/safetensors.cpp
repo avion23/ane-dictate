@@ -234,6 +234,16 @@ bool all_finite(const float *x, size_t n) {
     return worst != exponent;
 }
 
+bool all_finite_f16(const float16_t *x, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t bits;
+        std::memcpy(&bits, x + i, sizeof bits);
+        if ((bits & 0x7c00u) == 0x7c00u)
+            return false;
+    }
+    return true;
+}
+
 bool to_f16(const float *src, float16_t *dst, size_t n) {
     const uint16x4_t exponent = vdup_n_u16(0x7c00);
     uint16x4_t non_finite = vdup_n_u16(0);
@@ -388,16 +398,30 @@ std::vector<float> SafetensorsFile::take_f32(const std::string &name, const std:
     if (it == entries_.end())
         throw std::runtime_error(path_ + ": missing " + name);
     const Entry &e = it->second;
-    if (e.dtype != "F32" || e.shape != shape)
-        throw std::runtime_error(path_ + ": " + name + " is not float32 of the expected shape");
+    if (e.shape != shape)
+        throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
     const size_t elems = shape_element_count(shape, path_, name);
-    if (elems > std::numeric_limits<size_t>::max() / sizeof(float) || (e.end - e.begin) != elems * sizeof(float))
-        throw std::runtime_error(path_ + ": byte size mismatch for " + name);
     std::vector<float> out(elems);
-    if (elems)
-        pread_exact(fd_, out.data(), elems * sizeof(float), data_offset_ + e.begin, name.c_str());
-    if (!all_finite(out.data(), out.size()))
-        throw std::runtime_error(path_ + ": non-finite values in " + name);
+    if (e.dtype == "F32") {
+        if (elems > std::numeric_limits<size_t>::max() / sizeof(float) || (e.end - e.begin) != elems * sizeof(float))
+            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+        if (elems)
+            pread_exact(fd_, out.data(), elems * sizeof(float), data_offset_ + e.begin, name.c_str());
+        if (!all_finite(out.data(), out.size()))
+            throw std::runtime_error(path_ + ": non-finite values in " + name);
+    } else if (e.dtype == "F16") {
+        if (elems > std::numeric_limits<size_t>::max() / sizeof(float16_t) ||
+            (e.end - e.begin) != elems * sizeof(float16_t))
+            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+        std::vector<float16_t> raw(elems);
+        if (elems)
+            pread_exact(fd_, raw.data(), elems * sizeof(float16_t), data_offset_ + e.begin, name.c_str());
+        if (!all_finite_f16(raw.data(), raw.size()))
+            throw std::runtime_error(path_ + ": non-finite values in " + name);
+        f16_to_f32(raw.data(), out.data(), elems);
+    } else {
+        throw std::runtime_error(path_ + ": " + name + " is not F32 or F16 (got " + e.dtype + ")");
+    }
     entries_.erase(it);
     return out;
 }

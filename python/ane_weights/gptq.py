@@ -944,6 +944,7 @@ def run_sequential_parakeet_gptq(
     progress: bool = True,
     ane_ln: LnGuard | None = None,
     return_biases: bool = False,
+    quiet_calib_stride: int = 0,
 ) -> dict[str, np.ndarray] | tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Runs sequential layer-by-layer GPTQ over Parakeet's 24 FastConformer layers + joint.enc.
 
@@ -957,12 +958,19 @@ def run_sequential_parakeet_gptq(
     """
     if not clips:
         raise ValueError("run_sequential_parakeet_gptq requires at least one calibration clip")
+    if quiet_calib_stride < 0:
+        raise ValueError(f"quiet_calib_stride must be >= 0, got {quiet_calib_stride}")
+
+    eff_clips: list[np.ndarray] = [np.asarray(c, dtype=np.float32) for c in clips]
+    if quiet_calib_stride > 0:
+        from ane_weights.audio import QUIET_SPEECH_RMS_DBFS, quiet_speech_copy
+
+        eff_clips.extend(quiet_speech_copy(c, rms_dbfs=QUIET_SPEECH_RMS_DBFS) for c in eff_clips[::quiet_calib_stride])
 
     ref = ParakeetMLX.from_weights(weights, [], dtype=mx.float32)
     hidden_states: list[mx.array] = []
     pos_tables: list[mx.array] = []
-    for c_idx, clip in enumerate(clips):
-        clip_arr = np.asarray(clip, dtype=np.float32)
+    for c_idx, clip_arr in enumerate(eff_clips):
         if clip_arr.ndim != 1 or clip_arr.size == 0 or not np.all(np.isfinite(clip_arr)):
             raise ValueError(f"Calibration clip {c_idx} must be finite non-empty 1D audio")
         mel_np, _ = compute_mel(clip_arr, mag_mode=MagMode.L2)

@@ -1121,7 +1121,7 @@ def audit_exported_coreml_bundle(
             arr = np.asarray(f.get_tensor(k))
             if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
                 raise ValueError(f"{cpu_head_path}: non-finite tensor {k}")
-            cpu_head_weights[k] = arr
+            cpu_head_weights[k] = arr.astype(np.float32, copy=False)
 
     shared_enc = bundle_path / "encoder.mlmodelc"
     t112_enc = bundle_path / "encoder_t112.mlmodelc"

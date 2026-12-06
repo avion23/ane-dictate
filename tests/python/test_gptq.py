@@ -1174,12 +1174,26 @@ def test_distill_quiet_stride_validation(tmp_path: Path) -> None:
 
 def test_write_cpu_head_tensors_and_override_bias_validation(tmp_path: Path) -> None:
     ct = pytest.importorskip("coremltools")
+    from safetensors import safe_open
     import parakeet_coreml
 
     weights = _make_synthetic_parakeet_weights(seed=54, scale=0.02)
     head_path = tmp_path / "cpu_head.safetensors"
     n_written = parakeet_coreml.write_cpu_head_tensors(weights, head_path)
     assert n_written > 0 and head_path.is_file()
+
+    head_f16_path = tmp_path / "cpu_head_f16.safetensors"
+    n_written_f16 = parakeet_coreml.write_cpu_head_tensors(weights, head_f16_path, dtype="f16")
+    assert n_written_f16 == n_written
+    assert head_f16_path.stat().st_size < head_path.stat().st_size * 0.6
+    with safe_open(str(head_f16_path), framework="numpy") as f:
+        for k in f.keys():
+            assert f.get_tensor(k).dtype == np.float16
+
+    overflow = dict(weights)
+    overflow["joint.joint_net.2.weight"] = np.full(weights["joint.joint_net.2.weight"].shape, 70000.0, dtype=np.float32)
+    with pytest.raises(ValueError, match="exceeds FP16_MAX"):
+        parakeet_coreml.write_cpu_head_tensors(overflow, tmp_path / "overflow_head.safetensors", dtype="f16")
 
     bad = dict(weights)
     bad["joint.joint_net.2.bias"] = np.array([np.nan], dtype=np.float32)
@@ -1193,6 +1207,42 @@ def test_write_cpu_head_tensors_and_override_bias_validation(tmp_path: Path) -> 
             ct.target.iOS17,
             override_biases={"encoder.layers.0.self_attn.linear_q.bias": np.zeros(D_MODEL, dtype=np.float32)},
         )
+
+
+def test_run_sequential_parakeet_gptq_quiet_calib_stride_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ane_weights.gptq as gptq_mod
+
+    weights = _make_synthetic_parakeet_weights(seed=55, scale=0.02)
+    clip = (0.05 * np.sin(np.linspace(0.0, 20.0, 4800, dtype=np.float32))).astype(np.float32)
+    with pytest.raises(ValueError, match="quiet_calib_stride"):
+        run_sequential_parakeet_gptq(
+            weights,
+            [clip],
+            "q4",
+            q8_outliers=set(),
+            q4_outliers=set(),
+            quiet_calib_stride=-1,
+        )
+
+    calls: list[int] = []
+    orig = gptq_mod.activation_moments
+
+    def spy_moments(acts_np):
+        calls.append(len(acts_np))
+        return orig(acts_np)
+
+    monkeypatch.setattr(gptq_mod, "activation_moments", spy_moments)
+    run_sequential_parakeet_gptq(
+        weights,
+        [clip, clip, clip, clip],
+        "q4",
+        q8_outliers=set(),
+        q4_outliers=set(),
+        quiet_calib_stride=2,
+        progress=False,
+    )
+    # 4 normal clips + 2 (-52 dBFS) copies = 6 activation tensors per quantized linear op.
+    assert calls and all(c == 6 for c in calls)
 
 
 def test_calibrate_head_for_quantized_encoder_resolves_imports_and_fails_loudly_without_manifest(

@@ -192,23 +192,34 @@ def load_encoder_weights(safetensors_path: Path) -> dict[str, np.ndarray]:
     return weights
 
 
-def write_cpu_head_tensors(weights: dict[str, np.ndarray], out_path: Path) -> int:
+def write_cpu_head_tensors(weights: dict[str, np.ndarray], out_path: Path, *, dtype: str = "f32") -> int:
+    if dtype not in ("f32", "f16"):
+        raise ValueError(f"cpu_head dtype must be 'f32' or 'f16', got {dtype!r}")
     cpu_tensors: dict[str, np.ndarray] = {}
     for k in sorted(weights):
         if k.startswith(CPU_HEAD_PREFIXES):
             arr = np.asarray(weights[k], dtype=np.float32)
             if not np.all(np.isfinite(arr)):
                 raise ValueError(f"{k}: non-finite CPU head tensor")
-            cpu_tensors[k] = arr
+            if dtype == "f16":
+                max_abs = float(np.max(np.abs(arr))) if arr.size else 0.0
+                if max_abs > float(FP16_MAX):
+                    raise ValueError(f"{k}: CPU head tensor max_abs={max_abs:.1f} exceeds FP16_MAX={FP16_MAX}")
+                arr_f16 = arr.astype(np.float16)
+                if not np.all(np.isfinite(arr_f16)):
+                    raise ValueError(f"{k}: CPU head tensor became non-finite in FP16")
+                cpu_tensors[k] = arr_f16
+            else:
+                cpu_tensors[k] = arr
     save_file(cpu_tensors, str(out_path))
     os.chmod(out_path, 0o644)
     return len(cpu_tensors)
 
 
-def write_cpu_head(safetensors_path: Path, out_path: Path) -> int:
+def write_cpu_head(safetensors_path: Path, out_path: Path, *, dtype: str = "f32") -> int:
     with safe_open(str(safetensors_path), framework="numpy") as f:
         weights = {k: f.get_tensor(k) for k in f.keys() if k.startswith(CPU_HEAD_PREFIXES)}
-    return write_cpu_head_tensors(weights, out_path)
+    return write_cpu_head_tensors(weights, out_path, dtype=dtype)
 
 
 # Op types whose constants stay FP16 at every precision: the projected position tables. A fixed-shape encoder feeds
@@ -927,6 +938,18 @@ def main() -> None:
         help="Write .mlpackage only; skip coremlcompiler & MLComputePlan",
     )
     ap.add_argument(
+        "--gptq-quiet-stride",
+        type=int,
+        default=0,
+        help="Append -52 dBFS quiet copies of every Nth GPTQ calibration clip (0 disables)",
+    )
+    ap.add_argument(
+        "--cpu-head-dtype",
+        choices=["f32", "f16"],
+        default="f32",
+        help="Storage dtype for cpu_head.safetensors (f32 or f16; default: f32)",
+    )
+    ap.add_argument(
         "--buckets",
         choices=["shared", "separate"],
         default="shared",
@@ -939,6 +962,8 @@ def main() -> None:
 
     if args.gptq and args.precision not in ("q4", "q8"):
         sys.exit("--gptq requires --precision q4 or q8")
+    if args.gptq_quiet_stride < 0:
+        sys.exit("--gptq-quiet-stride must be >= 0")
     if args.calibrate_head and not args.gptq:
         sys.exit("--calibrate-head requires --gptq")
     if args.unguarded_ln:
@@ -1013,6 +1038,7 @@ def main() -> None:
             q4_outliers=q4_outliers,
             ane_ln=ln_guard,
             return_biases=True,
+            quiet_calib_stride=args.gptq_quiet_stride,
         )
         if args.calibrate_head:
             pieces = load_vocab(model_dir)
@@ -1034,18 +1060,25 @@ def main() -> None:
                     seed=args.calib_seed,
                 )
             )
-            n_cpu = write_cpu_head_tensors(cal_weights, cpu_head_path)
+            n_cpu = write_cpu_head_tensors(cal_weights, cpu_head_path, dtype=args.cpu_head_dtype)
             print(
-                f"Wrote calibrated {cpu_head_path} ({n_cpu} F32 tensors, "
+                f"Wrote calibrated {cpu_head_path} ({n_cpu} {args.cpu_head_dtype.upper()} tensors, "
+                f"{cpu_head_path.stat().st_size / 1e6:.1f} MB, "
                 f"breath_committed={head_calib_report['breath_committed']}, "
                 f"head_cma_committed={head_calib_report['head_cma_committed']})"
             )
         else:
-            n_cpu = write_cpu_head(safetensors_path, cpu_head_path)
-            print(f"Wrote {cpu_head_path} ({n_cpu} F32 tensors, {cpu_head_path.stat().st_size / 1e6:.1f} MB)")
+            n_cpu = write_cpu_head(safetensors_path, cpu_head_path, dtype=args.cpu_head_dtype)
+            print(
+                f"Wrote {cpu_head_path} ({n_cpu} {args.cpu_head_dtype.upper()} tensors, "
+                f"{cpu_head_path.stat().st_size / 1e6:.1f} MB)"
+            )
     else:
-        n_cpu = write_cpu_head(safetensors_path, cpu_head_path)
-        print(f"Wrote {cpu_head_path} ({n_cpu} F32 tensors, {cpu_head_path.stat().st_size / 1e6:.1f} MB)")
+        n_cpu = write_cpu_head(safetensors_path, cpu_head_path, dtype=args.cpu_head_dtype)
+        print(
+            f"Wrote {cpu_head_path} ({n_cpu} {args.cpu_head_dtype.upper()} tensors, "
+            f"{cpu_head_path.stat().st_size / 1e6:.1f} MB)"
+        )
 
     plan_report: dict[str, object] = {}
     if head_calib_report is not None:

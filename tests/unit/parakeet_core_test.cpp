@@ -707,6 +707,37 @@ void test_detokenize_hesitations() {
         check(text({"er", "um", "I"}, language) == "I", "um and er are hesitations elsewhere and by default");
 }
 
+void write_named_safetensors_f16(const std::filesystem::path &path,
+                                 const std::vector<std::pair<std::string, std::vector<int64_t>>> &specs,
+                                 const std::vector<std::vector<float>> &payloads) {
+    std::string hdr = "{";
+    size_t offset = 0;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (i)
+            hdr += ",";
+        const size_t bytes = payloads[i].size() * sizeof(float16_t);
+        hdr += "\"" + specs[i].first + "\":{\"dtype\":\"F16\",\"shape\":[";
+        for (size_t d = 0; d < specs[i].second.size(); ++d) {
+            if (d)
+                hdr += ",";
+            hdr += std::to_string(specs[i].second[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + bytes) + "]}";
+        offset += bytes;
+    }
+    hdr += "}";
+    std::ofstream out(path, std::ios::binary);
+    const uint64_t len = uint64_t(hdr.size());
+    out.write(reinterpret_cast<const char *>(&len), sizeof(len));
+    out.write(hdr.data(), std::streamsize(hdr.size()));
+    for (const auto &buf : payloads) {
+        std::vector<float16_t> h(buf.size());
+        for (size_t j = 0; j < buf.size(); ++j)
+            h[j] = float16_t(buf[j]);
+        out.write(reinterpret_cast<const char *>(h.data()), std::streamsize(h.size() * sizeof(float16_t)));
+    }
+}
+
 void write_named_safetensors(const std::filesystem::path &path,
                              const std::vector<std::pair<std::string, std::vector<int64_t>>> &specs,
                              const std::vector<std::vector<float>> &payloads) {
@@ -851,6 +882,24 @@ void test_subsampling_and_cpu_head() {
         const auto head = pk::load_cpu_head(full_path.string());
         check(std::fabs(head.sub.out_b[0] - 0.75f) < 1e-6f, "load_cpu_head model.safetensors fallback");
     }
+
+    // Verify F16 cpu_head.safetensors loads accurately and rejects non-finite F16 values.
+    specs.pop_back();
+    payloads.pop_back();
+    const auto cpu_f16_path = std::filesystem::temp_directory_path() / "ane-dictate-cpu-head-f16-test.safetensors";
+    write_named_safetensors_f16(cpu_f16_path, specs, payloads);
+    {
+        const auto head = pk::load_cpu_head(cpu_f16_path.string());
+        check(std::fabs(head.sub.out_b[0] - 0.75f) < 1e-3f, "load_cpu_head F16 subsampling bias");
+        check(head.sub.out_w.size() == size_t(pk::d_model) * pk::sub_channels * pk::sub_freq &&
+                  head.sub.out_w[5] == float(float16_t(0.3f)) && head.sub.out_w[6] == 0.f,
+              "load_cpu_head F16 out_w parity");
+    }
+    payloads[11][0] = std::numeric_limits<float>::infinity();
+    write_named_safetensors_f16(cpu_f16_path, specs, payloads);
+    check(throws<std::runtime_error>([&] { (void)pk::load_cpu_head(cpu_f16_path.string()); }),
+          "F16 cpu_head with Inf throws");
+    std::filesystem::remove(cpu_f16_path);
 
     std::filesystem::remove(cpu_path);
     std::filesystem::remove(full_path);
@@ -1023,8 +1072,8 @@ void test_safetensors_boundaries() {
     write_raw_safetensors(tmp, hdr_incomplete.size(), hdr_incomplete, {1.f});
     check(throws<std::runtime_error>([&] { pk::SafetensorsFile st(tmp.string()); }), "incomplete metadata throws");
 
-    const std::string hdr_f16 = R"({"a":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}})";
-    write_raw_safetensors(tmp, hdr_f16.size(), hdr_f16, {1.f});
+    const std::string hdr_i32 = R"({"a":{"dtype":"I32","shape":[2],"data_offsets":[0,8]}})";
+    write_raw_safetensors(tmp, hdr_i32.size(), hdr_i32, {1.f, 2.f});
     {
         pk::SafetensorsFile st(tmp.string());
         check(st.contains("a"), "contains tensor before failed take");
