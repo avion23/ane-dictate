@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import tempfile
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +17,6 @@ from ane_weights.audio import (
     compute_mel,
     embed_in_cold_window,
     read_wav_f32,
-    synthesize_say,
 )
 from ane_weights.fourier import analyze_and_regularize_fourier_symmetry
 from ane_weights.gauges import (

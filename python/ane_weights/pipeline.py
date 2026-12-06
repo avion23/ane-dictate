@@ -741,6 +741,7 @@ def _index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, in
         raise ValueError(f"{blob_path}: empty MILBlob (count={count})")
     records: dict[int, tuple[int, int, int, int]] = {}
     off = 64
+    last_end = 64
     for idx in range(count):
         if off + 64 > size:
             raise ValueError(f"{blob_path}: truncated record {idx} metadata at offset {off}")
@@ -774,10 +775,16 @@ def _index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, in
         elif dtype not in (3, 4):
             raise ValueError(f"{blob_path}: unsupported MILBlob dtype {dtype} at offset {off}")
         records[off] = (dtype, payload_bytes, data_start, padding_bits)
-        off = (data_start + payload_bytes + 63) & ~63
-    if off != size:
-        raise ValueError(f"{blob_path}: trailing bytes after MILBlob records ({off} != {size})")
-    return records
+        last_end = data_start + payload_bytes
+        off = (last_end + 63) & ~63
+    aligned_end = off
+    if size == last_end:
+        return records
+    if size == aligned_end:
+        if mm[last_end:aligned_end] != b"\x00" * (aligned_end - last_end):
+            raise ValueError(f"{blob_path}: non-zero trailing padding after MILBlob records")
+        return records
+    raise ValueError(f"{blob_path}: trailing bytes after MILBlob records ({last_end}/{aligned_end} != {size})")
 
 
 def _decode_milblob_tensor(
@@ -798,7 +805,7 @@ def _decode_milblob_tensor(
         arr = np.array(np.frombuffer(mm, dtype=np.int8, count=payload_bytes, offset=data_start), copy=True)
     elif dtype == 3:
         arr = np.array(np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start), copy=True)
-    elif dtype == 11:
+    elif dtype in (8, 11):
         raw = np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start)
         unpacked = np.empty(raw.size * 2, dtype=np.uint8)
         unpacked[0::2] = raw & 0x0F
@@ -806,6 +813,8 @@ def _decode_milblob_tensor(
         del raw
         n_elems = (payload_bytes * 8 - padding_bits) // 4
         arr = unpacked[:n_elems]
+        if dtype == 8:
+            arr = ((arr.astype(np.int8) ^ np.int8(8)) - np.int8(8)).astype(np.int8)
     else:
         raise ValueError(f"Unsupported MILBlob dtype {dtype} at offset {offset}")
     if arr.size != numel:
@@ -813,7 +822,9 @@ def _decode_milblob_tensor(
     return arr.reshape(shape)
 
 
-def _parse_mil_program(mil_path: Path) -> tuple[dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]]]:
+def _parse_mil_program(
+    mil_path: Path,
+) -> tuple[dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]]]:
     ops_by_name: dict[str, tuple[str, str, str, str]] = {}
     vars_by_name: dict[str, tuple[str, str, str, str]] = {}
     for line in mil_path.read_text(encoding="utf-8").splitlines():
@@ -898,8 +909,10 @@ def _dequantize_mil_linear(
 def _audit_single_mlmodelc(
     enc_dir: Path,
     cpu_head_weights: Weights,
+    *,
+    reconstruct_weights: bool = True,
 ) -> tuple[dict[str, Any], Weights]:
-    """Audits one compiled `.mlmodelc` directory and returns (audit_meta, reconstructed_fp32_weights)."""
+    """Audits one compiled `.mlmodelc` directory and returns `(audit_meta, reconstructed_fp32_weights)`."""
     mil_path = enc_dir / "model.mil"
     blob_path = enc_dir / "weights" / "weight.bin"
     if not mil_path.is_file():
@@ -908,7 +921,7 @@ def _audit_single_mlmodelc(
         raise FileNotFoundError(f"Missing {blob_path}")
 
     ops_by_name, vars_by_name = _parse_mil_program(mil_path)
-    weights: Weights = {k: np.array(v, copy=True) for k, v in cpu_head_weights.items()}
+    weights: Weights = {k: np.array(v, copy=True) for k, v in cpu_head_weights.items()} if reconstruct_weights else {}
     compression_counts: dict[str, int] = {}
     dw_prescale_layers: list[int] = []
     max_folded_dw = 0.0
@@ -952,8 +965,11 @@ def _audit_single_mlmodelc(
                 if has_pdiv and ln_args.get("x") != ops_by_name[pdiv_name][1]:
                     raise ValueError(f"{enc_dir.name}: {ln_name} does not consume {pdiv_name}")
                 layer_guards.append(has_pdiv)
-                weights[f"{p}{ln_key}.weight"] = read_const_blob(ln_args["gamma"], f"{ln_name}.gamma").reshape(D_MODEL)
-                weights[f"{p}{ln_key}.bias"] = read_const_blob(ln_args["beta"], f"{ln_name}.beta").reshape(D_MODEL)
+                gamma = read_const_blob(ln_args["gamma"], f"{ln_name}.gamma").reshape(D_MODEL)
+                beta = read_const_blob(ln_args["beta"], f"{ln_name}.beta").reshape(D_MODEL)
+                if reconstruct_weights:
+                    weights[f"{p}{ln_key}.weight"] = gamma
+                    weights[f"{p}{ln_key}.bias"] = beta
 
             if len(set(layer_guards)) != 1:
                 raise ValueError(f"{enc_dir.name}: layer {i} has inconsistent LayerNorm peak guards {layer_guards}")
@@ -966,6 +982,8 @@ def _audit_single_mlmodelc(
                 w_var = _mil_arg_vars(ops_by_name[op_name][2])["weight"]
                 prod_op, w_mat = _dequantize_mil_linear(w_var, vars_by_name, mm, records, op_name)
                 compression_counts[prod_op] = compression_counts.get(prod_op, 0) + 1
+                if not reconstruct_weights:
+                    continue
                 if suffix in ("ff1_down", "ff2_down"):
                     w_mat = w_mat * np.float32(1.0 / LINEAR2_PRE_SCALE)
                 if len(modules) == 1:
@@ -1005,27 +1023,28 @@ def _audit_single_mlmodelc(
                 if not np.all(np.isfinite(sc_vec)) or np.any(sc_vec == 0.0):
                     raise ValueError(f"{enc_dir.name}: {sc_name} has invalid scale entries")
                 dw_prescale_layers.append(i)
-                dw_w_folded = (dw_w / sc_vec[:, None]).astype(np.float32)
-                dw_b_folded = (dw_b / sc_vec).astype(np.float32)
+                dw_w_folded = (dw_w * sc_vec[:, None]).astype(np.float32)
+                dw_b_folded = (dw_b * sc_vec).astype(np.float32)
             else:
                 dw_w_folded = dw_w.astype(np.float32)
                 dw_b_folded = dw_b.astype(np.float32)
 
             folded_l1 = float(np.max(np.sum(np.abs(dw_w_folded.astype(np.float64)), axis=1), initial=0.0))
             max_folded_dw = max(max_folded_dw, folded_l1)
-            weights[f"{p}conv.depthwise_conv.weight"] = dw_w_folded.reshape(D_MODEL, KERNEL, 1)
-            weights[f"{p}conv.batch_norm.weight"] = np.ones((D_MODEL,), dtype=np.float32)
-            weights[f"{p}conv.batch_norm.bias"] = dw_b_folded
-            weights[f"{p}conv.batch_norm.running_mean"] = np.zeros((D_MODEL,), dtype=np.float32)
-            weights[f"{p}conv.batch_norm.running_var"] = np.full((D_MODEL,), 1.0 - NORM_EPS, dtype=np.float32)
+            if reconstruct_weights:
+                weights[f"{p}conv.depthwise_conv.weight"] = dw_w_folded.reshape(D_MODEL, KERNEL, 1)
+                weights[f"{p}conv.batch_norm.weight"] = np.ones((D_MODEL,), dtype=np.float32)
+                weights[f"{p}conv.batch_norm.bias"] = dw_b_folded
+                weights[f"{p}conv.batch_norm.running_mean"] = np.zeros((D_MODEL,), dtype=np.float32)
+                weights[f"{p}conv.batch_norm.running_var"] = np.full((D_MODEL,), 1.0 - NORM_EPS, dtype=np.float32)
 
             qu_args = _mil_arg_vars(ops_by_name[f"l{i}_qu"][2])
             qv_args = _mil_arg_vars(ops_by_name[f"l{i}_qv"][2])
             q_var = ops_by_name[f"l{i}_q"][1]
             bu_var = qu_args["y"] if qu_args.get("x") == q_var else qu_args["x"]
             bv_var = qv_args["y"] if qv_args.get("x") == q_var else qv_args["x"]
-            weights[f"{p}self_attn.pos_bias_u"] = read_const_blob(bu_var, f"l{i}_qu").reshape(HEADS, HEAD_DIM)
-            weights[f"{p}self_attn.pos_bias_v"] = read_const_blob(bv_var, f"l{i}_qv").reshape(HEADS, HEAD_DIM)
+            pos_u = read_const_blob(bu_var, f"l{i}_qu").reshape(HEADS, HEAD_DIM)
+            pos_v = read_const_blob(bv_var, f"l{i}_qv").reshape(HEADS, HEAD_DIM)
 
             pos_n_name = f"l{i}_pos_n"
             if pos_n_name in ops_by_name:
@@ -1034,21 +1053,31 @@ def _audit_single_mlmodelc(
                 bd_mm_args = _mil_arg_vars(ops_by_name[f"l{i}_bd_mm"][2])
                 pos_var = bd_mm_args["y"]
             pos_proj = read_const_blob(pos_var, f"l{i}_pos_proj").reshape(D_MODEL, -1)
-            if pos_planar_pinv is None:
-                t_pos = (pos_proj.shape[1] + 1) // 2
-                pos_planar = np.array(relative_positions_mlx(t_pos)[0], dtype=np.float32).T
-                pos_planar_pinv = np.linalg.pinv(pos_planar).astype(np.float32)
-            weights[f"{p}self_attn.linear_pos.weight"] = (pos_proj @ pos_planar_pinv).astype(np.float32)
+            if reconstruct_weights:
+                weights[f"{p}self_attn.pos_bias_u"] = pos_u
+                weights[f"{p}self_attn.pos_bias_v"] = pos_v
+                if pos_planar_pinv is None:
+                    t_pos = (pos_proj.shape[1] + 1) // 2
+                    pos_planar = np.array(relative_positions_mlx(t_pos)[0], dtype=np.float64).T
+                    pos_planar_pinv = np.linalg.pinv(pos_planar, rcond=1e-3)
+                weights[f"{p}self_attn.linear_pos.weight"] = (
+                    pos_proj.astype(np.float64) @ pos_planar_pinv
+                ).astype(np.float32)
 
         if "enc" not in ops_by_name or ops_by_name["enc"][0] != "conv":
             raise ValueError(f"{enc_dir.name}: missing enc conv op")
         enc_args = _mil_arg_vars(ops_by_name["enc"][2])
         enc_prod, enc_w = _dequantize_mil_linear(enc_args["weight"], vars_by_name, mm, records, "enc")
         compression_counts[enc_prod] = compression_counts.get(enc_prod, 0) + 1
-        weights["joint.enc.weight"] = enc_w
-        if "bias" in enc_args:
-            weights["joint.enc.bias"] = read_const_blob(enc_args["bias"], "enc.bias").reshape(-1)
-        elif "joint.enc.bias" not in weights:
+        if reconstruct_weights:
+            weights["joint.enc.weight"] = enc_w
+            if "bias" in enc_args:
+                weights["joint.enc.bias"] = read_const_blob(enc_args["bias"], "enc.bias").reshape(-1)
+            elif "joint.enc.bias" not in weights:
+                raise ValueError(f"{enc_dir.name}: missing enc.bias")
+        elif "bias" in enc_args:
+            _ = read_const_blob(enc_args["bias"], "enc.bias").reshape(-1)
+        elif "joint.enc.bias" not in cpu_head_weights:
             raise ValueError(f"{enc_dir.name}: missing enc.bias")
 
     if all(guarded_layers):
@@ -1108,7 +1137,7 @@ def audit_exported_coreml_bundle(
 
     primary_meta, dequant_weights = _audit_single_mlmodelc(encoders[0], cpu_head_weights)
     for extra_enc in encoders[1:]:
-        extra_meta, _ = _audit_single_mlmodelc(extra_enc, cpu_head_weights)
+        extra_meta, _ = _audit_single_mlmodelc(extra_enc, cpu_head_weights, reconstruct_weights=False)
         if extra_meta["ln_guard"] is not primary_meta["ln_guard"]:
             raise ValueError(
                 f"{extra_enc.name}: ln_guard {extra_meta['ln_guard'].value} != "
@@ -1149,16 +1178,13 @@ def evaluate_exported_fitness(
     precision: str,
     bundle: EvalBundle,
     wav_dir: Path,
-    weight_health: StageFitness | None = None,
 ) -> StageFitness:
     """On-device fitness of an exported bundle: one `eval-stream --mode both` run plus bundle audit.
 
     Batch and live WER come from their own passes; quiet WER, non-speech words, filler words and the commit lag
     from the live pass (what the user dictates with), punctuation F1 from the batch pass. Accumulator and
-    weight statistics come from `audit_exported_coreml_bundle` on the exported bundle on disk rather than
-    pre-export FP32 `weight_health`.
+    weight statistics come from `audit_exported_coreml_bundle` on the exported bundle on disk.
     """
-    del weight_health
     wavs = write_bundle_wavs(bundle, wav_dir)
     cmd = [str(eval_stream_bin), "--backend", "parakeet-coreml", "--precision", precision, "--model", str(model_dir)]
     cmd += ["--mode", asr_metrics.mode_argument(asr_metrics.MODES), *(str(w) for w in wavs)]
@@ -1299,7 +1325,6 @@ class PipelineConfig:
     audit_speech_clips: int = 2
     cma_clips: int = 24
     cma_max_evals: int = 600
-    eval_tts_clips: int | None = None
 
     def __post_init__(self) -> None:
         if self.distill_precision not in EXPORT_PRECISIONS:
@@ -1314,7 +1339,15 @@ class PipelineConfig:
             raise ValueError("corpus_dir is required unless skip_distill is set")
         if self.eval_stream_bin is not None and not self.export_coreml:
             raise ValueError("eval_stream_bin evaluates exported bundles: it needs export_coreml")
-        for cap_name in ("max_human", "max_tts", "max_quiet", "max_nonspeech", "audit_speech_clips", "cma_clips", "cma_max_evals"):
+        for cap_name in (
+            "max_human",
+            "max_tts",
+            "max_quiet",
+            "max_nonspeech",
+            "audit_speech_clips",
+            "cma_clips",
+            "cma_max_evals",
+        ):
             if getattr(self, cap_name) < 0:
                 raise ValueError(f"{cap_name} must be >= 0, got {getattr(self, cap_name)}")
         out = Path(self.out).resolve()
@@ -1341,16 +1374,16 @@ class PipelineOps:
     evaluate: Callable[[Weights, LnGuard], StageFitness]
     # (weights, LayerNorm policy or None for the FP32 reference) -> per-layer (max sum(x^2), min variance).
     measure_ln: Callable[[Weights, LnGuard | None], tuple[Sequence[float], Sequence[float]]]
-    # (source dir, output dir, layer-0 alpha floor) -> report with "alphas"; writes <output dir>/model.safetensors.
-    distill: Callable[[Path, Path, float], dict[str, Any]]
+    # (source dir, output dir, layer-0 alpha floor, LayerNorm policy) -> report with "alphas".
+    distill: Callable[[Path, Path, float, LnGuard], dict[str, Any]]
     # (weights, LayerNorm policy) -> (weights, report of suppress_breath_subspace).
     suppress_breath: Callable[[Weights, LnGuard], tuple[Weights, TransformStepReport]]
     # (weights, LayerNorm policy) -> (weights, report with "committed").
     refine_head: Callable[[Weights, LnGuard], tuple[Weights, dict[str, Any]]]
     # (checkpoint dir, precision, LayerNorm policy) -> plan_report.json of the compiled bundle.
     export: Callable[[Path, str, LnGuard], dict[str, Any]]
-    # (checkpoint dir, precision, MLX fitness of that checkpoint) -> on-device fitness, None without eval-stream.
-    evaluate_exported: Callable[[Path, str, StageFitness], StageFitness | None]
+    # (checkpoint dir, precision) -> on-device fitness, None without eval-stream.
+    evaluate_exported: Callable[[Path, str], StageFitness | None]
 
 
 def export_guard_flags(ln_guard: LnGuard) -> list[str]:
@@ -1403,7 +1436,7 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
     bundle = build_eval_bundle(
         cache_root,
         max_human=config.max_human,
-        max_tts=config.max_tts if config.eval_tts_clips is None else config.eval_tts_clips,
+        max_tts=config.max_tts,
         max_quiet=config.max_quiet,
         max_nonspeech=config.max_nonspeech,
         audit_speech_clips=config.audit_speech_clips,
@@ -1416,7 +1449,7 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
     def measure_ln(weights: Weights, ane_ln: LnGuard | None) -> tuple[Sequence[float], Sequence[float]]:
         return measure_residual_ln_stats(weights, gauge_clips, ane_ln=ane_ln)
 
-    def distill(src: Path, out: Path, min_alpha_l0: float) -> dict[str, Any]:
+    def distill(src: Path, out: Path, min_alpha_l0: float, guard: LnGuard) -> dict[str, Any]:
         assert config.corpus_dir is not None  # PipelineConfig: required unless skip_distill
         return distill_parakeet_ane_q4(
             src,
@@ -1431,6 +1464,7 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
             seed=config.seed,
             precision=config.distill_precision,
             min_alpha_l0=min_alpha_l0,
+            ln_guard=guard,
             optimizer_name=config.optimizer,
             post_canonicalize=False,
         )
@@ -1475,11 +1509,11 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
             raise RuntimeError(f"parakeet_coreml.py --precision {precision} failed: {proc.stderr.strip()[-2000:]}")
         return json.loads((out_dir / "plan_report.json").read_text(encoding="utf-8"))
 
-    def evaluate_exported(model_dir: Path, precision: str, weight_health: StageFitness) -> StageFitness | None:
+    def evaluate_exported(model_dir: Path, precision: str) -> StageFitness | None:
         if config.eval_stream_bin is None:
             return None
         return evaluate_exported_fitness(
-            config.eval_stream_bin, model_dir, precision, bundle, Path(config.out) / "eval_wavs", weight_health
+            config.eval_stream_bin, model_dir, precision, bundle, Path(config.out) / "eval_wavs"
         )
 
     return PipelineOps(
@@ -1766,7 +1800,7 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
                 continue
             exported = {"plan_report": plan, "flags": ["--fast-ane", "--gptq", *export_guard_flags(state.ln_guard)]}
             try:
-                on_device = ops.evaluate_exported(final_dir, precision, state.fitness)
+                on_device = ops.evaluate_exported(final_dir, precision)
             except _STEP_ERRORS as error:
                 # The bundle exists and passed the plan check; what is missing is its on-device score.
                 reason = f"all ops on the ANE, but the on-device evaluation failed: {error}"
@@ -1810,7 +1844,7 @@ def _stock_on_device_baseline(
         problems = check_plan_report(plan)
         if problems:
             raise RuntimeError("not fully on the ANE: " + "; ".join(problems))
-        on_device = ops.evaluate_exported(stock_dir, precision, state.fitness)
+        on_device = ops.evaluate_exported(stock_dir, precision)
     except _STEP_ERRORS as error:
         record(Stage.STOCK_BASELINE, step, Decision.FAILED, None, str(error), t0)
         return
@@ -1837,7 +1871,9 @@ def _distill_stages(
     init_dir = _save_checkpoint(state.weights, companions, out_dir / "_distill_init")
     raw_dir = out_dir / "_distill_raw"
     try:
-        distill_report = ops.distill(init_dir, raw_dir, relative_l0_floor(config.min_alpha_l0, state.alpha_l0))
+        distill_report = ops.distill(
+            init_dir, raw_dir, relative_l0_floor(config.min_alpha_l0, state.alpha_l0), state.ln_guard
+        )
         raw = load_safetensors_numpy(raw_dir / "model.safetensors")
     except _STEP_ERRORS as error:
         record(Stage.ANE_STE_DISTILL, "distill_as_trained", Decision.FAILED, None, str(error), t0)
@@ -1850,7 +1886,7 @@ def _distill_stages(
     raw_alpha_l0 = state.alpha_l0 * float(distill_report["alphas"][0])
     details = dict(distill_report)
     try:
-        raw_fitness = ops.evaluate(raw, LnGuard.L0_ONLY)
+        raw_fitness = ops.evaluate(raw, state.ln_guard)
     except FloatingPointError as error:
         reason = f"not evaluable: {error}"
         record(Stage.ANE_STE_DISTILL, "distill_as_trained", Decision.FAILED, None, reason, t0, details)

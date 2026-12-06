@@ -79,6 +79,7 @@ from ane_weights.safetensors_io import (
     save_safetensors_numpy,
 )
 from ane_weights.transforms import (
+    apply_algebraic_gauges,
     apply_fix_pipeline,
     measure_residual_ln_stats,
     recanonicalize_and_regauge,
@@ -1676,8 +1677,10 @@ def distill_parakeet_ane_q4(
             cache_meta=cache_meta,
             progress=len(train_clips) >= 64,
         )
-    stress_targets = extract_teacher_targets(
-        teacher, student_ref, [stress_clip_a, stress_clip_b], compact_fp16=True
+    stress_targets = (
+        None
+        if ln_guard is LnGuard.ALL
+        else extract_teacher_targets(teacher, student_ref, [stress_clip_a, stress_clip_b], compact_fp16=True)
     )
     del teacher, teacher_weights, student_ref
     cap_mlx_cache(clear=True)
@@ -1792,8 +1795,13 @@ def distill_parakeet_ane_q4(
         optimizer = optim.AdamW(learning_rate=schedule, weight_decay=1e-5)
 
     vg_raw = mx.value_and_grad(_batch_loss)
-    vg_stress_raw = mx.value_and_grad(_stress_loss)
-    stress_batch = _collate_target_batch(stress_targets, bucket_step=16)
+    if stress_targets is not None:
+        vg_stress_raw = mx.value_and_grad(_stress_loss)
+        stress_batch = _collate_target_batch(stress_targets, bucket_step=16)
+        compiled_stress_vg: Any = mx.compile(vg_stress_raw)
+    else:
+        stress_batch = None
+        compiled_stress_vg = None
 
     @partial(mx.compile, inputs=[params, optimizer.state], outputs=[params, optimizer.state])
     def compiled_opt_step(grads_in: dict[str, Any]) -> mx.array:
@@ -1802,7 +1810,6 @@ def distill_parakeet_ane_q4(
         return g_norm
 
     compiled_vg_cache: dict[tuple[int, int, int], Any] = {}
-    compiled_stress_vg = mx.compile(vg_stress_raw)
 
     def _get_compiled_vg(b_sz: int, t_b: int, s_b: int) -> Any:
         key = (b_sz, t_b, s_b)
@@ -1835,7 +1842,7 @@ def distill_parakeet_ane_q4(
             b_cur = int(batch["sub_feat"].shape[0])
             vg_fn = _get_compiled_vg(b_cur, int(batch["t_bucket"]), int(batch["s_bucket"]))
             (loss_val, (kl_val, max_sx2, max_abs)), grads = vg_fn(params, batch, q4_snaps)
-            if step_idx % stress_interval == 0:
+            if compiled_stress_vg is not None and step_idx % stress_interval == 0:
                 (s_pen, (s_sx2, s_abs)), s_grads = compiled_stress_vg(params, stress_batch, q4_snaps)
                 loss_val = loss_val + s_pen
                 max_sx2 = mx.maximum(max_sx2, s_sx2)
@@ -1897,10 +1904,26 @@ def distill_parakeet_ane_q4(
     as_trained = apply_residual_scale_gauge(trained_unscaled, alphas)
     post_distill: dict[str, Any] | None = None
     if post_canonicalize:
-        probes = [clip["audio"] for clip in build_stress_audio_clips(None)] + norm_probe_clips
-        final_weights, post_distill = _recanonicalize_trained(
-            trained_unscaled, as_trained, alphas, probes, min_alpha_l0=min_alpha_l0
-        )
+        if ln_guard is LnGuard.ALL:
+            final_weights, gauge_steps = apply_algebraic_gauges(trained_unscaled, balance_pre_ln=False)
+            post_distill = {
+                "ln_guard": ln_guard.value,
+                "gauge_steps": [
+                    {
+                        "name": s.name,
+                        "rel_l2_weight_delta": s.rel_l2_weight_delta,
+                        "changed_tensors": len(s.changed_tensors),
+                    }
+                    for s in gauge_steps
+                ],
+                "stats_as_trained": checkpoint_health_stats(as_trained),
+                "stats_final": checkpoint_health_stats(final_weights),
+            }
+        else:
+            probes = [clip["audio"] for clip in build_stress_audio_clips(None)] + norm_probe_clips
+            final_weights, post_distill = _recanonicalize_trained(
+                trained_unscaled, as_trained, alphas, probes, min_alpha_l0=min_alpha_l0
+            )
     else:
         final_weights = as_trained
     del trained_unscaled, as_trained

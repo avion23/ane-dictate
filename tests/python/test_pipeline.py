@@ -7,6 +7,7 @@ import dataclasses
 import importlib.util
 import json
 import math
+import mmap
 import shutil
 import struct
 import sys
@@ -27,6 +28,7 @@ from ane_weights.gauges import (
     center_joint_softmax_nullspace,
     center_residual_nullspace,
 )
+from ane_weights.parakeet_ref import relative_positions_mlx
 from ane_weights.pipeline import (
     GATE_CALIBRATION,
     GATE_POST_DISTILL,
@@ -620,6 +622,7 @@ class _Harness:
         self.options = options
         self.calls: list[tuple[Any, ...]] = []
         self.evaluated: list[dict[str, np.ndarray]] = []
+        self.last_fitness: StageFitness | None = None
         self.breath_input: dict[str, np.ndarray] | None = None
         self.measure = _consistent_ln_stats(src_weights, (1e9, 4.0 * LN_UNGUARDED_TARGET_SUM_X2, 3e3))
 
@@ -629,14 +632,16 @@ class _Harness:
         fit = self.fits[min(len(self.evaluated) - 1, len(self.fits) - 1)]
         if fit is None:
             raise FloatingPointError("encoder produced non-finite enc_proj")
-        return dataclasses.replace(fit, ln_guard=guard)
+        out = dataclasses.replace(fit, ln_guard=guard)
+        self.last_fitness = out
+        return out
 
     def measure_ln(self, weights: dict[str, np.ndarray], ane_ln: LnGuard | None):
         self.calls.append(("measure_ln", ane_ln))
         return self.measure(weights)
 
-    def distill(self, src: Path, out: Path, min_alpha_l0: float) -> dict[str, Any]:
-        self.calls.append(("distill", min_alpha_l0))
+    def distill(self, src: Path, out: Path, min_alpha_l0: float, guard: LnGuard) -> dict[str, Any]:
+        self.calls.append(("distill", min_alpha_l0, guard))
         if self.options.get("distill_raises", False):
             raise FloatingPointError("Non-finite gradient norm at epoch 1 step 3")
         weights = load_safetensors_numpy(src / "model.safetensors")
@@ -677,7 +682,7 @@ class _Harness:
         stats = {"total_ops": 900, "ane_ops": 900 - cpu, "cpu_ops": cpu, "gpu_ops": 0}
         return {"encoder_t32": stats, "encoder_t112": dict(stats), "fast_ane": True, "ln_guard": guard.value}
 
-    def evaluate_exported(self, model_dir: Path, precision: str, weight_health: StageFitness):
+    def evaluate_exported(self, model_dir: Path, precision: str):
         self.calls.append(("evaluate_exported", precision))
         if self.options.get("on_device_raises") == precision:
             raise RuntimeError(
@@ -685,8 +690,9 @@ class _Harness:
             )
         if not self.options.get("on_device", False):
             return None
+        base = self.last_fitness or self.fits[0]
         return dataclasses.replace(
-            weight_health, backend=EvalBackend.EVAL_STREAM, live_norm_wer_pct=2.5, mean_lag_s=0.7
+            base, backend=EvalBackend.EVAL_STREAM, live_norm_wer_pct=2.5, mean_lag_s=0.7
         )
 
     def ops(self) -> PipelineOps:
@@ -784,7 +790,7 @@ def test_pipeline_runs_stages_in_order_and_keeps_improvements(
     assert stage1["residual"]["recommended_ln_guard"] == "l0"
     # One absolute layer-0 floor for the whole run: the distillation is told not to scale layer 0 again, and
     # stage 3 does not either. Without that the three gauges would leave 0.05^3.
-    assert ("distill", 1.0) in harness.calls
+    assert ("distill", 1.0, LnGuard.L0_ONLY) in harness.calls
     assert report.final_alpha_l0 == pytest.approx(0.05) and report.final_ln_guard is LnGuard.L0_ONLY
     stage3 = report.results[3].details
     assert stage3["residual"]["alphas"][0] == 1.0
@@ -1161,9 +1167,9 @@ def _write_synthetic_coreml_bundle(
     if hot_dw_without_prescale:
         dw_w[0] = np.float16(20.0)  # L1 = 180 > 128 without l0_dw_sc
     elif with_dw_prescale:
-        dw_w[0] = np.float16(10.0)  # L1 = 90 <= 128 emitted, 90 / 0.125 = 720 folded
+        dw_w[0] = np.float16(10.0)  # L1 = 90 <= 128 emitted, 90 * 8.0 = 720 folded
     dw_sc = np.ones((1, D_MODEL, 1, 1), dtype=np.float16)
-    dw_sc[0, 0, 0, 0] = np.float16(0.125)
+    dw_sc[0, 0, 0, 0] = np.float16(8.0)
     f16_ones_1024 = np.ones((D_MODEL,), dtype=np.float16)
     if corrupt_fp16_blob:
         f16_ones_1024[0] = np.float16(np.inf)
@@ -1187,10 +1193,11 @@ def _write_synthetic_coreml_bundle(
         (1, np.ones((JOINT_DIM,), dtype=np.float16).tobytes(), 0),                # 15: scale [640]
     ]
     blob_bytes, offs = _build_milblob_v2(records)
-    enc_dir = bundle_dir / ("encoder.mlmodelc" if shared else "encoder_t112.mlmodelc")
-    (enc_dir / "weights").mkdir(parents=True, exist_ok=True)
-    (enc_dir / "weights" / "weight.bin").write_bytes(blob_bytes)
-
+    enc_dirs = [bundle_dir / "encoder.mlmodelc"] if shared else [
+        bundle_dir / "encoder_t112.mlmodelc",
+        bundle_dir / "encoder_t32.mlmodelc",
+    ]
+    bfile = "@model_path/weights/weight.bin"
     eps_lit = "0x1p-10" if bad_ln_eps else "0x1p-14"
     lines = [
         "program(1.3)",
@@ -1212,40 +1219,109 @@ def _write_synthetic_coreml_bundle(
             ln = f"l{i}_{site}"
             x_in = "x"
             if ln_is_guarded(ln_guard, i):
-                lines.append(f'        tensor<fp16, [1, 1024, 1, 2]> {ln}_pdiv = real_div(x = x, y = x)[name = string("{ln}_pdiv")];')
+                lines.append(
+                    f'        tensor<fp16, [1, 1024, 1, 2]> {ln}_pdiv = real_div(x = x, y = x)[name = string("{ln}_pdiv")];'  # noqa: E501
+                )
                 x_in = f"{ln}_pdiv"
-            lines.append(f'        tensor<fp16, [1024]> {ln}_gamma = const()[name = string("{ln}_gamma"), val = tensor<fp16, [1024]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[0]})))];')
-            lines.append(f'        tensor<fp16, [1024]> {ln}_beta = const()[name = string("{ln}_beta"), val = tensor<fp16, [1024]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[1]})))];')
+            lines.append(
+                f'        tensor<fp16, [1024]> {ln}_gamma = const()[name = string("{ln}_gamma"), '
+                f'val = tensor<fp16, [1024]>(BLOBFILE(path = string("{bfile}"), offset = uint64({offs[0]})))];'
+            )
+            lines.append(
+                f'        tensor<fp16, [1024]> {ln}_beta = const()[name = string("{ln}_beta"), '
+                f'val = tensor<fp16, [1024]>(BLOBFILE(path = string("{bfile}"), offset = uint64({offs[1]})))];'
+            )
             lines.append(f'        fp16 {ln}_eps = const()[name = string("{ln}_eps"), val = fp16({eps_lit})];')
-            lines.append(f'        tensor<fp16, [1, 1024, 1, 2]> {ln} = layer_norm(beta = {ln}_beta, epsilon = {ln}_eps, gamma = {ln}_gamma, x = {x_in})[name = string("{ln}")];')
+            lines.append(
+                f'        tensor<fp16, [1, 1024, 1, 2]> {ln} = layer_norm('
+                f'beta = {ln}_beta, epsilon = {ln}_eps, gamma = {ln}_gamma, x = {x_in})[name = string("{ln}")];'
+            )
         for suffix, (out_c, in_c, d_off, s_off) in shape_map.items():
             op = f"l{i}_{suffix}"
             if suffix == "ff1_up":
                 ng = out_c // 32
-                lines.append(f'        tensor<fp16, [{out_c}, {in_c}, 1, 1]> {op}_w = constexpr_lut_to_dense(indices = tensor<uint4, [{out_c}, {in_c}, 1, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[7]}))), lut = tensor<fp16, [{ng}, 1, 1, 1, 16, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[8]}))))[name = string("{op}_w")];')
+                lines.append(
+                    f'        tensor<fp16, [{out_c}, {in_c}, 1, 1]> {op}_w = constexpr_lut_to_dense('
+                    f'indices = tensor<uint4, [{out_c}, {in_c}, 1, 1]>(BLOBFILE(path = string("{bfile}"), '
+                    f'offset = uint64({offs[7]}))), lut = tensor<fp16, [{ng}, 1, 1, 1, 16, 1]>('
+                    f'BLOBFILE(path = string("{bfile}"), offset = uint64({offs[8]}))))[name = string("{op}_w")];'
+                )
             elif suffix == "pw1":
-                lines.append(f'        tensor<fp16, [{out_c}, {in_c}, 1, 1]> {op}_w = const()[name = string("{op}_w"), val = tensor<fp16, [{out_c}, {in_c}, 1, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({d_off})))];')
+                lines.append(
+                    f'        tensor<fp16, [{out_c}, {in_c}, 1, 1]> {op}_w = const()[name = string("{op}_w"), '
+                    f'val = tensor<fp16, [{out_c}, {in_c}, 1, 1]>(BLOBFILE(path = string("{bfile}"), '
+                    f'offset = uint64({d_off})))];'
+                )
             else:
-                lines.append(f'        tensor<fp16, [{out_c}, {in_c}, 1, 1]> {op}_w = constexpr_blockwise_shift_scale(data = tensor<int8, [{out_c}, {in_c}, 1, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({d_off}))), scale = tensor<fp16, [{out_c}, 1, 1, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({s_off}))))[name = string("{op}_w")];')
-            lines.append(f'        tensor<fp16, [1, {out_c}, 1, 2]> {op} = conv(weight = {op}_w, x = x)[name = string("{op}")];')
-        lines.append(f'        tensor<fp16, [1024, 1, 1, 9]> l{i}_dw_w = const()[name = string("l{i}_dw_w"), val = tensor<fp16, [1024, 1, 1, 9]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[3]})))];')
-        lines.append(f'        tensor<fp16, [1024]> l{i}_dw_b = const()[name = string("l{i}_dw_b"), val = tensor<fp16, [1024]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[1]})))];')
-        lines.append(f'        tensor<fp16, [1, 1024, 1, 2]> l{i}_dw = conv(bias = l{i}_dw_b, weight = l{i}_dw_w, x = x)[name = string("l{i}_dw")];')
+                lines.append(
+                    f'        tensor<fp16, [{out_c}, {in_c}, 1, 1]> {op}_w = constexpr_blockwise_shift_scale('
+                    f'data = tensor<int8, [{out_c}, {in_c}, 1, 1]>(BLOBFILE(path = string("{bfile}"), '
+                    f'offset = uint64({d_off}))), scale = tensor<fp16, [{out_c}, 1, 1, 1]>('
+                    f'BLOBFILE(path = string("{bfile}"), offset = uint64({s_off}))))[name = string("{op}_w")];'
+                )
+            lines.append(
+                f'        tensor<fp16, [1, {out_c}, 1, 2]> {op} = conv(weight = {op}_w, x = x)[name = string("{op}")];'
+            )
+        lines.append(
+            f'        tensor<fp16, [1024, 1, 1, 9]> l{i}_dw_w = const()[name = string("l{i}_dw_w"), '
+            f'val = tensor<fp16, [1024, 1, 1, 9]>(BLOBFILE(path = string("{bfile}"), offset = uint64({offs[3]})))];'
+        )
+        lines.append(
+            f'        tensor<fp16, [1024]> l{i}_dw_b = const()[name = string("l{i}_dw_b"), '
+            f'val = tensor<fp16, [1024]>(BLOBFILE(path = string("{bfile}"), offset = uint64({offs[1]})))];'
+        )
+        lines.append(
+            f'        tensor<fp16, [1, 1024, 1, 2]> l{i}_dw = '
+            f'conv(bias = l{i}_dw_b, weight = l{i}_dw_w, x = x)[name = string("l{i}_dw")];'
+        )
         if with_dw_prescale and i == 0:
-            lines.append(f'        tensor<fp16, [1, 1024, 1, 1]> l{i}_dw_sc_y = const()[name = string("l{i}_dw_sc_y"), val = tensor<fp16, [1, 1024, 1, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[4]})))];')
-            lines.append(f'        tensor<fp16, [1, 1024, 1, 2]> l{i}_dw_sc = mul(x = l{i}_dw, y = l{i}_dw_sc_y)[name = string("l{i}_dw_sc")];')
+            lines.append(
+                f'        tensor<fp16, [1, 1024, 1, 1]> l{i}_dw_sc_y = const()[name = string("l{i}_dw_sc_y"), '
+                f'val = tensor<fp16, [1, 1024, 1, 1]>(BLOBFILE(path = string("{bfile}"), offset = uint64({offs[4]})))];'
+            )
+            lines.append(
+                f'        tensor<fp16, [1, 1024, 1, 2]> l{i}_dw_sc = '
+                f'mul(x = l{i}_dw, y = l{i}_dw_sc_y)[name = string("l{i}_dw_sc")];'
+            )
         lines.append(f'        tensor<fp16, [1, 8, 128, 2]> l{i}_q = reshape(x = x)[name = string("l{i}_q")];')
-        lines.append(f'        tensor<fp16, [1, 8, 128, 1]> l{i}_bu = const()[name = string("l{i}_bu"), val = tensor<fp16, [1, 8, 128, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[1]})))];')
-        lines.append(f'        tensor<fp16, [1, 8, 128, 2]> l{i}_qu = add(x = l{i}_q, y = l{i}_bu)[name = string("l{i}_qu")];')
-        lines.append(f'        tensor<fp16, [1, 8, 128, 2]> l{i}_qv = add(x = l{i}_q, y = l{i}_bu)[name = string("l{i}_qv")];')
-        lines.append(f'        tensor<fp16, [1, 8, 128, 3]> l{i}_pos = const()[name = string("l{i}_pos"), val = tensor<fp16, [1, 8, 128, 3]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[2]})))];')
-        lines.append(f'        tensor<fp16, [1, 8, 2, 3]> l{i}_bd_mm = matmul(x = l{i}_qv, y = l{i}_pos)[name = string("l{i}_bd_mm")];')
-    lines.append(f'        tensor<fp16, [{JOINT_DIM}, {D_MODEL}, 1, 1]> enc_w = constexpr_blockwise_shift_scale(data = tensor<int8, [{JOINT_DIM}, {D_MODEL}, 1, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[14]}))), scale = tensor<fp16, [{JOINT_DIM}, 1, 1, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[15]}))))[name = string("enc_w")];')
-    lines.append(f'        tensor<fp16, [{JOINT_DIM}]> enc_b = const()[name = string("enc_b"), val = tensor<fp16, [{JOINT_DIM}]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64({offs[10]})))];')
-    lines.append(f'        tensor<fp16, [1, {JOINT_DIM}, 1, 2]> enc = conv(bias = enc_b, weight = enc_w, x = x)[name = string("enc")];')
+        lines.append(
+            f'        tensor<fp16, [1, 8, 128, 1]> l{i}_bu = const()[name = string("l{i}_bu"), '
+            f'val = tensor<fp16, [1, 8, 128, 1]>(BLOBFILE(path = string("{bfile}"), offset = uint64({offs[1]})))];'
+        )
+        lines.append(
+            f'        tensor<fp16, [1, 8, 128, 2]> l{i}_qu = add(x = l{i}_q, y = l{i}_bu)[name = string("l{i}_qu")];'
+        )
+        lines.append(
+            f'        tensor<fp16, [1, 8, 128, 2]> l{i}_qv = add(x = l{i}_q, y = l{i}_bu)[name = string("l{i}_qv")];'
+        )
+        lines.append(
+            f'        tensor<fp16, [1, 8, 128, 3]> l{i}_pos = const()[name = string("l{i}_pos"), '
+            f'val = tensor<fp16, [1, 8, 128, 3]>(BLOBFILE(path = string("{bfile}"), offset = uint64({offs[2]})))];'
+        )
+        lines.append(
+            f'        tensor<fp16, [1, 8, 2, 3]> l{i}_bd_mm = '
+            f'matmul(x = l{i}_qv, y = l{i}_pos)[name = string("l{i}_bd_mm")];'
+        )
+    lines.append(
+        f'        tensor<fp16, [{JOINT_DIM}, {D_MODEL}, 1, 1]> enc_w = constexpr_blockwise_shift_scale('
+        f'data = tensor<int8, [{JOINT_DIM}, {D_MODEL}, 1, 1]>(BLOBFILE(path = string("{bfile}"), '
+        f'offset = uint64({offs[14]}))), scale = tensor<fp16, [{JOINT_DIM}, 1, 1, 1]>('
+        f'BLOBFILE(path = string("{bfile}"), offset = uint64({offs[15]}))))[name = string("enc_w")];'
+    )
+    lines.append(
+        f'        tensor<fp16, [{JOINT_DIM}]> enc_b = const()[name = string("enc_b"), '
+        f'val = tensor<fp16, [{JOINT_DIM}]>(BLOBFILE(path = string("{bfile}"), offset = uint64({offs[10]})))];'
+    )
+    lines.append(
+        f'        tensor<fp16, [1, {JOINT_DIM}, 1, 2]> enc = conv(bias = enc_b, weight = enc_w, x = x)[name = string("enc")];'  # noqa: E501
+    )
     lines.append("    } -> (enc);")
     lines.append("}")
-    (enc_dir / "model.mil").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    mil_text = "\n".join(lines) + "\n"
+    for enc_dir in enc_dirs:
+        (enc_dir / "weights").mkdir(parents=True, exist_ok=True)
+        (enc_dir / "weights" / "weight.bin").write_bytes(blob_bytes)
+        (enc_dir / "model.mil").write_text(mil_text, encoding="utf-8")
 
 
 def test_audit_exported_coreml_bundle_checks_guards_prescale_and_finiteness(tmp_path: Path) -> None:
@@ -1264,6 +1340,12 @@ def test_audit_exported_coreml_bundle_checks_guards_prescale_and_finiteness(tmp_
     assert res["ln_guard"] is LnGuard.L0_ONLY
     assert res["dw_prescale_layers"] == [0]
     assert res["max_folded_dw_l1"] == pytest.approx(720.0, rel=1e-3)
+    # Verify reconstructed depthwise folded weight matches ground truth: 10.0 * 8.0 = 80.0 per tap.
+    cpu_head = {"joint.joint_net.2.bias": np.zeros((OUTPUTS,), dtype=np.float32)}
+    _, rec_weights = pipeline._audit_single_mlmodelc(b_l0 / "encoder.mlmodelc", cpu_head)
+    assert float(np.max(np.abs(rec_weights["encoder.layers.0.conv.depthwise_conv.weight"][0]))) == pytest.approx(
+        80.0, rel=1e-3
+    )
     assert res["compression_op_counts"] == {
         "constexpr_lut_to_dense": LAYERS,
         "const": LAYERS,
@@ -1274,6 +1356,22 @@ def test_audit_exported_coreml_bundle_checks_guards_prescale_and_finiteness(tmp_
     b_all = tmp_path / "b_all"
     _write_synthetic_coreml_bundle(b_all, ln_guard=LnGuard.ALL, shared=False)
     assert pipeline.audit_exported_coreml_bundle(b_all, eval_bundle=short_bundle)["ln_guard"] is LnGuard.ALL
+
+    # Separate buckets pass reconstruct_weights=False for extra buckets.
+    calls: list[bool] = []
+    orig_audit = pipeline._audit_single_mlmodelc
+
+    def _spy_audit(enc_dir: Path, head: dict[str, np.ndarray], *, reconstruct_weights: bool = True):
+        calls.append(reconstruct_weights)
+        return orig_audit(enc_dir, head, reconstruct_weights=reconstruct_weights)
+
+    orig_fn = pipeline._audit_single_mlmodelc
+    pipeline._audit_single_mlmodelc = _spy_audit  # type: ignore[assignment]
+    try:
+        pipeline.audit_exported_coreml_bundle(b_all, eval_bundle=short_bundle)
+    finally:
+        pipeline._audit_single_mlmodelc = orig_fn  # type: ignore[assignment]
+    assert calls == [True, False]
 
     b_none = tmp_path / "b_none"
     _write_synthetic_coreml_bundle(b_none, ln_guard=LnGuard.NONE)
@@ -1293,6 +1391,100 @@ def test_audit_exported_coreml_bundle_checks_guards_prescale_and_finiteness(tmp_
     _write_synthetic_coreml_bundle(b_dw, hot_dw_without_prescale=True)
     with pytest.raises(ValueError, match="emitted L1"):
         pipeline.audit_exported_coreml_bundle(b_dw)
+
+
+def test_milblob_v2_unaligned_eof_and_int4_decoding(tmp_path: Path) -> None:
+    # Final record payload of 6 bytes (not 64-byte aligned): valid unpadded and zero-padded, rejected if dirty.
+    fp16_tail = np.array([1.5, -2.25, 3.0], dtype=np.float16)
+    int4_vals = np.array([-8, -1, 0, 5, 7], dtype=np.int8)
+    packed_bytes = bytearray()
+    nibbles = [int(v) & 0x0F for v in int4_vals]
+    for i in range(0, len(nibbles), 2):
+        lo = nibbles[i]
+        hi = nibbles[i + 1] if i + 1 < len(nibbles) else 0
+        packed_bytes.append(lo | (hi << 4))
+    records = [
+        (8, bytes(packed_bytes), 4),
+        (1, fp16_tail.tobytes(), 0),
+    ]
+    raw_blob, offs = _build_milblob_v2(records)
+    assert len(raw_blob) % 64 != 0
+
+    unaligned = tmp_path / "unaligned.bin"
+    unaligned.write_bytes(raw_blob)
+    with unaligned.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        idx = pipeline._index_milblob_v2(mm, unaligned)
+        decoded_i4 = pipeline._decode_milblob_tensor(mm, idx, offs[0], (5,))
+        decoded_f16 = pipeline._decode_milblob_tensor(mm, idx, offs[1], (3,))
+    assert decoded_i4.dtype == np.int8 and np.array_equal(decoded_i4, int4_vals)
+    assert np.allclose(decoded_f16, fp16_tail.astype(np.float32))
+
+    # 64-byte zero-padded EOF is also accepted; non-zero trailing padding is rejected.
+    pad_len = ((len(raw_blob) + 63) & ~63) - len(raw_blob)
+    padded = tmp_path / "padded.bin"
+    padded.write_bytes(raw_blob + b"\x00" * pad_len)
+    with padded.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        assert len(pipeline._index_milblob_v2(mm, padded)) == 2
+
+    dirty = tmp_path / "dirty.bin"
+    dirty.write_bytes(raw_blob + b"\x00" * (pad_len - 1) + b"\x01")
+    with dirty.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        with pytest.raises(ValueError, match="non-zero trailing padding"):
+            pipeline._index_milblob_v2(mm, dirty)
+
+
+def test_audit_reconstructs_linear_pos_without_pinv_blowup(tmp_path: Path) -> None:
+    t_pos = 112
+    rng = np.random.default_rng(7)
+    true_pos_w = (0.02 * rng.standard_normal((D_MODEL, D_MODEL))).astype(np.float32)
+    pos_planar = np.array(relative_positions_mlx(t_pos)[0], dtype=np.float32).T
+    pos_proj_f16 = (true_pos_w @ pos_planar).astype(np.float16)
+
+    bundle_dir = tmp_path / "pos_bundle"
+    _write_synthetic_coreml_bundle(bundle_dir, ln_guard=LnGuard.L0_ONLY)
+    enc_dir = bundle_dir / "encoder.mlmodelc"
+    # Replace the pos blob and MIL shape with t_pos=112 (223 columns).
+    mil_text = (enc_dir / "model.mil").read_text(encoding="utf-8")
+    mil_text = mil_text.replace("tensor<fp16, [1, 8, 128, 3]>", f"tensor<fp16, [1, 8, 128, {2 * t_pos - 1}]>")
+    mil_text = mil_text.replace("tensor<fp16, [1, 8, 2, 3]>", f"tensor<fp16, [1, 8, 2, {2 * t_pos - 1}]>")
+    (enc_dir / "model.mil").write_text(mil_text, encoding="utf-8")
+
+    # Rebuild weight.bin replacing record 2 (pos_proj) with pos_proj_f16 and patching its offset/size in model.mil.
+    f16_ones_1024 = np.ones((D_MODEL,), dtype=np.float16)
+    records: list[tuple[int, bytes, int]] = [
+        (1, f16_ones_1024.tobytes(), 0),
+        (1, np.zeros((D_MODEL,), dtype=np.float16).tobytes(), 0),
+        (1, pos_proj_f16.tobytes(), 0),
+        (1, np.full((D_MODEL, 1, 1, KERNEL), 0.25, dtype=np.float16).tobytes(), 0),
+        (1, np.ones((1, D_MODEL, 1, 1), dtype=np.float16).tobytes(), 0),
+        (4, np.zeros((4 * D_MODEL, D_MODEL), dtype=np.int8).tobytes(), 0),
+        (1, np.ones((4 * D_MODEL,), dtype=np.float16).tobytes(), 0),
+        (11, np.zeros((4 * D_MODEL * D_MODEL) // 2, dtype=np.uint8).tobytes(), 0),
+        (1, np.zeros((4 * D_MODEL // 32, 16), dtype=np.float16).tobytes(), 0),
+        (1, np.zeros((2 * D_MODEL, D_MODEL), dtype=np.float16).tobytes(), 0),
+        (1, np.zeros((JOINT_DIM,), dtype=np.float16).tobytes(), 0),
+        (4, np.zeros((3 * D_MODEL, D_MODEL), dtype=np.int8).tobytes(), 0),
+        (1, np.ones((3 * D_MODEL,), dtype=np.float16).tobytes(), 0),
+        (4, np.zeros((D_MODEL, D_MODEL), dtype=np.int8).tobytes(), 0),
+        (4, np.zeros((JOINT_DIM, D_MODEL), dtype=np.int8).tobytes(), 0),
+        (1, np.ones((JOINT_DIM,), dtype=np.float16).tobytes(), 0),
+    ]
+    _, old_offs = _build_milblob_v2(
+        [(1, np.zeros((D_MODEL, 3), dtype=np.float16).tobytes(), 0) if i == 2 else r for i, r in enumerate(records)]
+    )
+    new_blob, new_offs = _build_milblob_v2(records)
+    for old_o, new_o in zip(reversed(old_offs), reversed(new_offs), strict=True):
+        if old_o != new_o:
+            mil_text = mil_text.replace(f"uint64({old_o})", f"uint64({new_o})")
+    (enc_dir / "model.mil").write_text(mil_text, encoding="utf-8")
+    (enc_dir / "weights" / "weight.bin").write_bytes(new_blob)
+
+    cpu_head = {"joint.joint_net.2.bias": np.zeros((OUTPUTS,), dtype=np.float32)}
+    _, weights = pipeline._audit_single_mlmodelc(enc_dir, cpu_head)
+    rec_pos_w = weights["encoder.layers.0.self_attn.linear_pos.weight"]
+    assert float(np.max(np.abs(rec_pos_w))) < 2.0
+    rec_proj = rec_pos_w @ pos_planar
+    assert np.allclose(rec_proj, pos_proj_f16.astype(np.float32), atol=5e-3)
 
 
 def test_stock_baseline_checks_plan_report(tmp_path: Path) -> None:
@@ -1327,15 +1519,14 @@ def test_evaluate_exported_fitness_reads_batch_and_live_runs(tmp_path: Path) -> 
     }
     Path(f"{binary}.texts").write_text(json.dumps(texts))
     _write_synthetic_coreml_bundle(tmp_path / "model" / "coreml_q4", ln_guard=LnGuard.L0_ONLY)
-    health = _fit(ln_guard=LnGuard.ALL, max_ln_sum_x2=99999.0, max_folded_dw_l1=999.0)
-    fit = pipeline.evaluate_exported_fitness(binary, tmp_path / "model", "q4", bundle, tmp_path / "wavs", health)
+    fit = pipeline.evaluate_exported_fitness(binary, tmp_path / "model", "q4", bundle, tmp_path / "wavs")
     assert fit.backend is EvalBackend.EVAL_STREAM and fit.ln_guard is LnGuard.L0_ONLY
     assert fit.batch_norm_wer_pct == 0.0 and fit.live_norm_wer_pct == pytest.approx(100.0 / 8)
     assert fit.quiet_norm_wer_pct == 50.0 and fit.punct_f1 == 100.0  # punctuation from the batch pass
     assert fit.nonspeech_tokens == 2 and fit.filler_words == 1  # words of the live pass; "uh" is the hesitation
     assert fit.mean_lag_s == pytest.approx(0.9)
-    # Weight health comes from auditing the exported bundle, never copied from pre-export `health`.
-    assert fit.max_ln_sum_x2 != 99999.0 and fit.max_folded_dw_l1 == pytest.approx(2.25)
+    # Weight health comes from auditing the exported bundle directly.
+    assert fit.max_folded_dw_l1 == pytest.approx(2.25)
     assert fit.sticky_inf_count == 0
     expected = 1.0 * 12.5 + 0.5 * 0.0 + 1.5 * 50.0 + 5.0 * 2 + 2.0 * 1 + 2.0 * (0.9 - 0.65)
     assert fit.composite_loss == pytest.approx(expected)
@@ -1349,7 +1540,7 @@ def test_evaluate_exported_fitness_reads_batch_and_live_runs(tmp_path: Path) -> 
     failing.write_text("#!/bin/sh\necho no bundle >&2\nexit 4\n")
     failing.chmod(0o755)
     with pytest.raises(RuntimeError, match=r"failed \(4\): no bundle"):
-        pipeline.evaluate_exported_fitness(failing, tmp_path / "model", "q8", bundle, tmp_path / "wavs", health)
+        pipeline.evaluate_exported_fitness(failing, tmp_path / "model", "q8", bundle, tmp_path / "wavs")
 
 
 def test_pipeline_cli_shares_one_argument_definition(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1471,9 +1662,10 @@ def test_pipeline_skips_l0_guard_when_variance_limited_layers_recommend_all(tmp_
     assert "variance_limited_layers" in report.results[1].reason
     assert "variance_limited_layers" in report.results[4].reason
     assert report.final_ln_guard is LnGuard.ALL
-    # Stage 1 and Stage 3 never evaluated L0_ONLY (only distill_as_trained evaluated L0_ONLY).
+    # Stage 1 kept LnGuard.ALL, so Stage 2 distill and eval also receive LnGuard.ALL (no L0_ONLY evaluation).
     eval_guards = [c[1] for c in harness.calls if c[0] == "evaluate"]
-    assert eval_guards == [LnGuard.ALL, LnGuard.ALL, LnGuard.L0_ONLY, LnGuard.ALL]
+    assert eval_guards == [LnGuard.ALL, LnGuard.ALL, LnGuard.ALL, LnGuard.ALL]
+    assert [c[2] for c in harness.calls if c[0] == "distill"] == [LnGuard.ALL]
 
 
 def test_default_model_dir_and_companion_files_policy() -> None:

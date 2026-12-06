@@ -178,14 +178,18 @@ def test_cholesky_hessian_singular_and_indefinite_fallback() -> None:
     diag_r1: dict[str, Any] = {}
     with pytest.warns(RuntimeWarning, match="escalated damping"):
         u_r1 = cholesky_hessian_inv_upper(h_rank1, damp_frac=0.0, diagnostics=diag_r1)
-    assert diag_r1["fallback_used"] is True and diag_r1["method"] == "cholesky_escalated" and diag_r1["damp_attempts"] > 1
+    assert (
+        diag_r1["fallback_used"] is True
+        and diag_r1["method"] == "cholesky_escalated"
+        and diag_r1["damp_attempts"] > 1
+    )
     assert np.all(np.isfinite(u_r1))
     assert np.allclose(np.tril(u_r1, -1), 0.0)
     assert np.all(np.linalg.eigvalsh(u_r1.T @ u_r1) > 0.0)
     # Off-diagonal structure preserved (diagonal fallback would have zeroed off-diagonals)
     assert float(np.max(np.abs(np.triu(u_r1, 1)))) > 1e-3
 
-    # 3. Heavily indefinite Hessian (positive diagonal so dead-channel guard does not decouple it) exceeds damping ladder
+    # 3. Heavily indefinite Hessian (positive diagonal so dead-channel guard keeps it) exceeds damping ladder
     h_indef = np.diag([10.0, 4.0, 1.0, 0.5, 0.2, 0.1, 1.0, 1.0])
     h_indef[6, 7] = h_indef[7, 6] = 5000.0
     diag_indef: dict[str, Any] = {}
@@ -446,7 +450,9 @@ def test_weighted_kmeans_1d_fp16_respects_high_weight_cluster() -> None:
     assert np.all(np.isfinite(cents))
 
 
-def test_ane_lut_ste_forward_matches_lut_and_backward_is_smooth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ane_lut_ste_forward_matches_lut_and_backward_is_smooth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("ANE_DICTATE_CACHE_DIR", str(tmp_path / "empty_cache"))
     with pytest.raises(FileNotFoundError, match="hardware silicon LUTs"):
         load_ane_activation_luts()

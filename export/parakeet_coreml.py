@@ -708,7 +708,10 @@ def _reset_palettize_pool() -> None:
     try:
         from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw_pass
     except ImportError as err:
-        print(f"warning: could not import coremltools palettize_weights to reset _compress_pool: {err}", file=sys.stderr)
+        print(
+            f"warning: could not import coremltools palettize_weights to reset _compress_pool: {err}",
+            file=sys.stderr,
+        )
         return
     if not hasattr(_pw_pass, "_compress_pool"):
         print("warning: coremltools palettize_weights has no _compress_pool attribute", file=sys.stderr)

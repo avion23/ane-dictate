@@ -16,6 +16,7 @@ Usage:
 """
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -39,12 +40,23 @@ CLIPS = [
 ]
 MULTILINGUAL_CLIPS = [
     ("say_en", "en", "The quick brown fox jumps over the lazy dog. Speech recognition on Apple silicon is fast."),
-    ("say_de", "de", "Heute testen wir die Spracherkennung auf Apple Silicon. Der Kaffee ist warm und der Zug fährt pünktlich um neun Uhr ab."),
-    ("say_fr", "fr", "Aujourd'hui nous testons la reconnaissance vocale sur Apple Silicon. Le temps est agréable et le train part à neuf heures."),
+    (
+        "say_de",
+        "de",
+        "Heute testen wir die Spracherkennung auf Apple Silicon. "
+        "Der Kaffee ist warm und der Zug fährt pünktlich um neun Uhr ab.",
+    ),
+    (
+        "say_fr",
+        "fr",
+        "Aujourd'hui nous testons la reconnaissance vocale sur Apple Silicon. "
+        "Le temps est agréable et le train part à neuf heures.",
+    ),
 ]
 MAX_BENCH_WER = 0.15
 TIMING = re.compile(
-    r"file ([\d.]+) s in \d+ chunk\(s\): ([\d.]+|nan|inf) ms \(frontend ([\d.]+|nan|inf), ([\w ()-]+?) ([\d.]+|nan|inf), decoder ([\d.]+|nan|inf)\)"
+    r"file ([\d.]+) s in \d+ chunk\(s\): ([\d.]+|nan|inf) ms "
+    r"\(frontend ([\d.]+|nan|inf), ([\w ()-]+?) ([\d.]+|nan|inf), decoder ([\d.]+|nan|inf)\)"
 )
 _SAY_VOICE_RE = re.compile(r"^(?P<voice>.+?)\s+(?P<locale>[a-z]{2}_[A-Z]{2})\s+#")
 _PREFERRED_VOICES = {
@@ -214,6 +226,22 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"
     fronts = [float(m[2]) for m in matches]
     encs = [float(m[4]) for m in matches]
     decs = [float(m[5]) for m in matches]
+    load_ms = log_number(r"loaded in (\d+) ms", log)
+    peak_mb = log_number(r"(\d+)\s+peak memory footprint", log) / 2**20
+    rss_mb = log_number(r"(\d+)\s+maximum resident set size", log) / 2**20
+    if not (math.isfinite(audio_s) and audio_s > 0.0):
+        raise RuntimeError(f"daemon reported non-finite or non-positive audio duration {audio_s!r}")
+    for metric_name, values in (
+        ("total", totals),
+        ("frontend", fronts),
+        ("encoder", encs),
+        ("decoder", decs),
+        ("load_ms", [load_ms]),
+        ("peak_mb", [peak_mb]),
+        ("rss_mb", [rss_mb]),
+    ):
+        if not all(math.isfinite(v) for v in values):
+            raise RuntimeError(f"daemon reported non-finite {metric_name} timing: {values!r}")
     return {
         "audio_s": audio_s,
         "device": device,
@@ -221,9 +249,9 @@ def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"
         "encoder": statistics.median(encs),
         "decoder": statistics.median(decs),
         "total": statistics.median(totals),
-        "load_ms": log_number(r"loaded in (\d+) ms", log),
-        "peak_mb": log_number(r"(\d+)\s+peak memory footprint", log) / 2**20,
-        "rss_mb": log_number(r"(\d+)\s+maximum resident set size", log) / 2**20,
+        "load_ms": load_ms,
+        "peak_mb": peak_mb,
+        "rss_mb": rss_mb,
         "text": outputs[-1],
     }
 
@@ -246,14 +274,22 @@ def find_regressions(current, baseline, max_regression_pct):
         if base is None:
             reasons.append(f"{name}: not in the baseline")
             continue
-        if not base["total_ms"] > 0.0:
-            reasons.append(f"{name}: baseline total of {base['total_ms']} ms is not positive")
+        base_total = base["total_ms"]
+        if not math.isfinite(base_total):
+            reasons.append(f"{name}: baseline total of {base_total} ms is not finite")
             continue
-        change_pct = 100.0 * (clip["total_ms"] - base["total_ms"]) / base["total_ms"]
+        if not base_total > 0.0:
+            reasons.append(f"{name}: baseline total of {base_total} ms is not positive")
+            continue
+        cur_total = clip["total_ms"]
+        if not (math.isfinite(cur_total) and cur_total > 0.0):
+            reasons.append(f"{name}: current total of {cur_total} ms is not finite/positive")
+            continue
+        change_pct = 100.0 * (cur_total - base_total) / base_total
         if change_pct > max_regression_pct:
             reasons.append(
-                f"{name}: {clip['total_ms']:.2f} ms is {change_pct:+.1f}% against the baseline's "
-                f"{base['total_ms']:.2f} ms (limit +{max_regression_pct:g}%)"
+                f"{name}: {cur_total:.2f} ms is {change_pct:+.1f}% against the baseline's "
+                f"{base_total:.2f} ms (limit +{max_regression_pct:g}%)"
             )
     return reasons
 
@@ -288,8 +324,8 @@ def run_bench_args(args):
         print("--max-regression-pct needs --baseline", file=sys.stderr)
         return 2
     max_regression_pct = DEFAULT_MAX_REGRESSION_PCT if args.max_regression_pct is None else args.max_regression_pct
-    if not max_regression_pct >= 0.0:
-        print(f"--max-regression-pct expects at least 0, got {args.max_regression_pct}", file=sys.stderr)
+    if not (math.isfinite(max_regression_pct) and max_regression_pct >= 0.0):
+        print(f"--max-regression-pct expects at least 0 (finite), got {args.max_regression_pct}", file=sys.stderr)
         return 2
     if not os.path.exists(args.binary):
         print(f"binary not found: {args.binary}", file=sys.stderr)
@@ -324,15 +360,20 @@ def run_bench_args(args):
         for name, lang, voice, phrase in bench_items:
             wav = os.path.join(tmp, f"{name}.wav")
             synth_wav(wav, phrase, voice=voice)
-            r = bench_one(args.binary, args.backend, args.precision, args.model, wav, args.warmups, args.runs, lang=lang)
+            r = bench_one(
+                args.binary, args.backend, args.precision, args.model, wav, args.warmups, args.runs, lang=lang
+            )
             if not (r["text"] == "OK" or r["text"].startswith("OK ")):
                 sys.exit(f"{name}: bad output: {r['text']!r}")
             hyp = r["text"][3:].strip() if r["text"].startswith("OK ") else ""
             wer = word_error_rate(phrase, hyp)
             if wer > MAX_BENCH_WER:
                 sys.exit(f"{name}: WER {wer:.3f} exceeds {MAX_BENCH_WER:.2f} (ref={phrase!r}, hyp={hyp!r})")
-            if not r["audio_s"] > 0.0:
+            if not (math.isfinite(r["audio_s"]) and r["audio_s"] > 0.0):
                 sys.exit(f"{name}: daemon reported a {r['audio_s']} s clip")
+            for metric_name in ("frontend", "encoder", "decoder", "total", "load_ms", "peak_mb", "rss_mb"):
+                if not math.isfinite(r[metric_name]):
+                    sys.exit(f"{name}: non-finite {metric_name}: {r[metric_name]}")
             rtf = (r["total"] / 1000.0) / r["audio_s"]
             print(f"| `{name}` | {r['audio_s']:.2f} s | {r['frontend']:.2f} ms | "
                   f"{r['encoder']:.2f} ms ({r['device']}) | {r['decoder']:.2f} ms | "

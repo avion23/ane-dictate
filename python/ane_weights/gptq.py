@@ -383,7 +383,13 @@ def cholesky_hessian_inv_upper(
     if dim == 0:
         if diagnostics is not None:
             diagnostics.update(
-                {"method": "cholesky", "damp_attempts": 0, "damp_used": 0.0, "dead_diagonal_count": 0, "fallback_used": False}
+                {
+                    "method": "cholesky",
+                    "damp_attempts": 0,
+                    "damp_used": 0.0,
+                    "dead_diagonal_count": 0,
+                    "fallback_used": False,
+                }
             )
         return np.zeros((0, 0), dtype=np.float64)
     if not np.all(np.isfinite(h)):
@@ -422,7 +428,8 @@ def cholesky_hessian_inv_upper(
                 escalated = attempt > 0
                 if escalated:
                     warnings.warn(
-                        f"cholesky_hessian_inv_upper escalated damping to {damp:.3e} (attempt {attempt + 1}/{len(damps)})",
+                        f"cholesky_hessian_inv_upper escalated damping to {damp:.3e} "
+                        f"(attempt {attempt + 1}/{len(damps)})",
                         RuntimeWarning,
                         stacklevel=2,
                     )

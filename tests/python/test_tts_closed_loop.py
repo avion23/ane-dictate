@@ -350,6 +350,61 @@ def test_bench_regression_gate() -> None:
     partial = {**base, "clips": {"short_en": {"total_ms": 20.0}}}
     assert bench.find_regressions(_bench_report(20.0, 60.0), partial, 10.0) == ["long_en: not in the baseline"]
     assert "not positive" in bench.find_regressions(_bench_report(20.0, 60.0), _bench_report(0.0, 60.0), 10.0)[0]
+    assert "not finite" in bench.find_regressions(_bench_report(float("nan"), 60.0), base, 10.0)[0]
+    assert "not finite" in bench.find_regressions(_bench_report(20.0, float("inf")), base, 10.0)[0]
+    assert "not finite" in bench.find_regressions(_bench_report(20.0, 60.0), _bench_report(float("nan"), 60.0), 10.0)[0]
+
+
+def test_bench_rejects_nan_timings_standalone(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    fake_bin = tmp_path / "ane-dictate"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(bench, "synth_wav", lambda path, text, voice=None: Path(path).write_bytes(b""))
+    monkeypatch.setattr(
+        bench,
+        "bench_one",
+        lambda *a, **kw: {
+            "audio_s": 1.0,
+            "device": "ANE",
+            "frontend": 1.0,
+            "encoder": float("nan"),
+            "decoder": 1.0,
+            "total": float("nan"),
+            "load_ms": 10.0,
+            "peak_mb": 100.0,
+            "rss_mb": 100.0,
+            "text": "OK The quick brown fox jumps over the lazy dog. Speech recognition on Apple silicon is fast.",
+        },
+    )
+    with pytest.raises(SystemExit, match="non-finite"):
+        bench.main(["--binary", str(fake_bin)])
+
+    # parse_timings -> bench_one also rejects nan/inf directly from daemon log output.
+    monkeypatch.undo()
+    nan_log = (
+        "loaded in 50 ms\n"
+        "file 1.00 s in 1 chunk(s): nan ms (frontend 1.0, ANE nan, decoder 1.0)\n"
+        "1048576 peak memory footprint\n"
+        "1048576 maximum resident set size\n"
+    )
+    class _FakeProc:
+        pid = 999999
+        returncode = 0
+        def poll(self): return None
+        def wait(self, timeout=None): return 0
+    monkeypatch.setattr(bench.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(bench.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(bench, "ask", lambda sock, line: "OK hello")
+    monkeypatch.setattr(bench, "stop_daemon", lambda proc: None)
+    orig_open = open
+    def _fake_open(path, mode="r", *a, **kw):
+        if str(path).endswith("log") and "r" in mode and "w" not in mode:
+            import io
+            return io.StringIO(nan_log)
+        return orig_open(path, mode, *a, **kw)
+    monkeypatch.setattr("builtins.open", _fake_open)
+    with pytest.raises(RuntimeError, match="non-finite"):
+        bench.bench_one(str(fake_bin), "parakeet-ane", "q8", None, "/tmp/x.wav", 0, 1)
 
 
 def test_bench_arguments_and_usage_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -376,7 +431,9 @@ def test_bench_arguments_and_usage_errors(tmp_path: Path, capsys: pytest.Capture
         bench.main(["--binary", "/bin/sh", "--baseline", str(tmp_path / "missing.json")])
 
 
-def test_bench_wer_and_multilingual_voice_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_bench_wer_and_multilingual_voice_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert bench.normalize_words("Hello, Apple-Silicon! 2026.") == ["hello", "apple", "silicon", "2026"]
     assert bench.word_error_rate("The quick brown fox.", "the quick brown fox") == 0.0
     assert bench.word_error_rate("one two three four", "one two X four") == pytest.approx(0.25)
