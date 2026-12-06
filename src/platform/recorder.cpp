@@ -43,38 +43,35 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
             sum_sq += double(s) * s;
             buf_peak = std::max(buf_peak, std::fabs(s));
         }
-        const std::lock_guard lock(r.mutex_);
-        const size_t keep = r.samples_.accept(chunk);
-        for (size_t i = 0; i < keep; ++i)
-            r.samples_.push(filtered[i]);
-        // Only a waiter whose sample has arrived is woken: one notify per tick, not one per 20 ms buffer.
-        if (r.samples_.end() >= r.wake_at_) {
+        const size_t kept = r.ring_.push(filtered.data(), chunk);
+        const size_t total = r.produced_.fetch_add(kept, std::memory_order_seq_cst) + kept;
+        // Only a waiter whose sample has arrived is woken: one signal per tick, not one per 20 ms buffer.
+        if (total >= r.wake_at_.load(std::memory_order_seq_cst) &&
+            r.wake_at_.exchange(no_waiter, std::memory_order_acq_rel) != no_waiter) {
             wake = true;
-            r.wake_at_ = no_waiter;
         }
-        if (keep < chunk)
+        if (kept < chunk)
             break;
     }
-    if (wake)
-        r.audio_.notify_all();
+    if (wake && r.wake_)
+        r.wake_->signal();
     float cur = r.peak_.load(std::memory_order_relaxed);
     while (buf_peak > cur && !r.peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
     }
     if (r.on_level_ && n > 0)
         r.on_level_(float(std::sqrt(sum_sq / double(n))));
-    if (r.recording_)
+    if (r.recording_.load(std::memory_order_acquire))
         AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
 }
 
 void Recorder::start(SampleWindow::Mode mode) {
-    if (recording_)
+    if (recording_.load(std::memory_order_acquire))
         throw std::runtime_error("already recording");
-    {
-        const std::lock_guard lock(mutex_);
-        // Reserved here so the callback does not reallocate: an exact reserve per buffer there copied everything
-        // recorded so far every 20 ms.
-        samples_.reset(mode, mode == SampleWindow::Mode::sliding_window ? audio::window_cap_samples : 0);
-    }
+    ring_.discard_all();
+    // Reserved here so consumer drains do not reallocate on small ticks.
+    samples_.reset(mode, mode == SampleWindow::Mode::sliding_window ? audio::window_cap_samples : 0);
+    produced_.store(0, std::memory_order_release);
+    wake_at_.store(no_waiter, std::memory_order_release);
     filter_.reset();
     peak_.store(0.f, std::memory_order_relaxed);
     AudioStreamBasicDescription format{};
@@ -94,7 +91,7 @@ void Recorder::start(SampleWindow::Mode mode) {
             check(AudioQueueAllocateBuffer(queue, buffer_samples * sizeof(int16_t), &buffer), "AudioQueueAllocateBuffer");
             check(AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr), "AudioQueueEnqueueBuffer");
         }
-        recording_ = true;
+        recording_.store(true, std::memory_order_seq_cst);
         check(AudioQueueStart(queue, nullptr), "AudioQueueStart");
     } catch (...) {
         close();
@@ -103,33 +100,50 @@ void Recorder::start(SampleWindow::Mode mode) {
 }
 
 void Recorder::close() {
-    recording_ = false;
+    recording_.store(false, std::memory_order_seq_cst);
+    if (wake_)
+        wake_->signal(); // a waiter learns that no more audio comes
     queue_.reset();
-    interrupt(); // a waiter learns that no more audio comes
 }
 
 void Recorder::interrupt() {
-    // Taking the mutex orders this after the predicate check of a waiter about to sleep, so the notify is not lost.
-    { const std::lock_guard lock(mutex_); }
-    audio_.notify_all();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (wake_)
+        wake_->signal();
 }
 
 Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock::time_point deadline,
                                   const std::function<bool()> &interrupted) {
-    std::unique_lock lock(mutex_);
     for (;;) {
         if (interrupted())
             return Wake::interrupted;
-        if (!recording_)
+        if (!recording_.load(std::memory_order_seq_cst))
             return Wake::stopped;
-        if (samples_.end() >= until_sample)
+        if (produced_.load(std::memory_order_seq_cst) >= until_sample)
             return Wake::audio;
-        wake_at_ = until_sample;
-        const bool timed_out = audio_.wait_until(lock, deadline) == std::cv_status::timeout;
-        wake_at_ = no_waiter;
-        if (timed_out)
-            return interrupted() ? Wake::interrupted : !recording_ ? Wake::stopped :
-                   samples_.end() >= until_sample ? Wake::audio : Wake::timeout;
+
+        wake_at_.store(until_sample, std::memory_order_seq_cst);
+        if (interrupted()) {
+            wake_at_.store(no_waiter, std::memory_order_relaxed);
+            return Wake::interrupted;
+        }
+        if (!recording_.load(std::memory_order_seq_cst)) {
+            wake_at_.store(no_waiter, std::memory_order_relaxed);
+            return Wake::stopped;
+        }
+        if (produced_.load(std::memory_order_seq_cst) >= until_sample) {
+            wake_at_.store(no_waiter, std::memory_order_relaxed);
+            return Wake::audio;
+        }
+
+        const bool signalled = wake_ ? wake_->wait_until(deadline) : false;
+        wake_at_.store(no_waiter, std::memory_order_relaxed);
+        if (!signalled) {
+            return interrupted()                                  ? Wake::interrupted
+                   : !recording_.load(std::memory_order_seq_cst) ? Wake::stopped
+                   : produced_.load(std::memory_order_seq_cst) >= until_sample ? Wake::audio
+                                                                               : Wake::timeout;
+        }
     }
 }
 
@@ -138,33 +152,33 @@ std::vector<float> Recorder::stop_from(size_t from) {
 }
 
 Recorder::AudioSlice Recorder::stop_slice_from(size_t from) {
-    if (!recording_)
+    if (!recording_.load(std::memory_order_acquire))
         return {};
     close();
-    const std::lock_guard lock(mutex_);
+    drain_ring();
     const size_t start = std::max(from, samples_.base());
     const size_t end = samples_.end();
     return {samples_.take_from(from), start, end};
 }
 
 std::vector<float> Recorder::snapshot(size_t from) const {
-    const std::lock_guard lock(mutex_);
+    drain_ring();
     return samples_.snapshot(from);
 }
 
 Recorder::AudioSlice Recorder::slice_from(size_t from) const {
-    const std::lock_guard lock(mutex_);
+    drain_ring();
     return {samples_.snapshot(from), std::max(from, samples_.base()), samples_.end()};
 }
 
 void Recorder::discard_before(size_t abs_sample) {
-    const std::lock_guard lock(mutex_);
+    drain_ring();
     samples_.discard_before(abs_sample);
 }
 
 void Recorder::abort() {
     close();
-    const std::lock_guard lock(mutex_);
+    ring_.discard_all();
     (void)samples_.take_from(0);
 }
 } // namespace dictate

@@ -131,15 +131,15 @@ void type_text(std::string_view utf8) {
 }
 
 struct Hotkeys::FallbackState {
-    std::mutex mutex; // guards every member below; the Carbon refs are also touched only on the main thread
-    bool alive = true;
-    std::function<bool(Hotkey)> on_key;
+    std::atomic<bool> alive{true};
+    const std::shared_ptr<std::function<bool(Hotkey)>> on_key; // immutable after construction
+    // Carbon refs and self_holder are touched strictly on the main queue.
     EventHandlerRef handler = nullptr;
     EventHotKeyRef hk_f18 = nullptr;
     EventHotKeyRef hk_ctrl_cmd_d = nullptr;
     std::shared_ptr<FallbackState> *self_holder = nullptr;
 
-    explicit FallbackState(std::function<bool(Hotkey)> cb) : on_key(std::move(cb)) {}
+    explicit FallbackState(std::shared_ptr<std::function<bool(Hotkey)>> cb) : on_key(std::move(cb)) {}
 
     static OSStatus on_carbon_hotkey(EventHandlerCallRef, EventRef event, void *refcon) {
         auto *holder = static_cast<std::shared_ptr<FallbackState> *>(refcon);
@@ -151,12 +151,10 @@ struct Hotkeys::FallbackState {
             hk_id.signature != carbon_sig) {
             return eventNotHandledErr;
         }
-        // Held across the callback, so disarm_fallback() returns only once no fallback callback is in flight and
-        // ~Hotkeys may run on any thread without on_key outliving what it captured.
-        const std::lock_guard lock((*holder)->mutex);
-        if (!(*holder)->alive || !(*holder)->on_key)
+        auto state = *holder;
+        if (!state->alive.load(std::memory_order_acquire) || !state->on_key || !(*state->on_key))
             return eventNotHandledErr;
-        (*holder)->on_key(Hotkey::toggle);
+        (*state->on_key)(Hotkey::toggle);
         return noErr;
     }
 
@@ -179,13 +177,15 @@ struct Hotkeys::FallbackState {
 };
 
 struct Hotkeys::AccessObserver {
-    std::mutex mutex;
-    bool alive = true;
-    std::mutex *stop_mutex = nullptr;
-    std::condition_variable *stop_cv = nullptr;
-    bool *ax_notified = nullptr;
+    std::atomic<bool> alive{true};
+    const std::shared_ptr<WakeSignal> wake;
+    const std::shared_ptr<std::atomic<bool>> ax_notified;
+    // Registered state is touched strictly on the main queue.
     bool registered = false;
     std::shared_ptr<AccessObserver> *self_holder = nullptr;
+
+    AccessObserver(std::shared_ptr<WakeSignal> w, std::shared_ptr<std::atomic<bool>> ax)
+        : wake(std::move(w)), ax_notified(std::move(ax)) {}
 
     static void on_accessibility(CFNotificationCenterRef, void *observer, CFNotificationName, const void *,
                                  CFDictionaryRef) {
@@ -193,14 +193,10 @@ struct Hotkeys::AccessObserver {
         if (!holder || !*holder)
             return;
         auto obs = *holder;
-        const std::lock_guard lock(obs->mutex);
-        if (!obs->alive || !obs->stop_mutex || !obs->stop_cv || !obs->ax_notified)
+        if (!obs->alive.load(std::memory_order_acquire))
             return;
-        {
-            const std::lock_guard stop_lock(*obs->stop_mutex);
-            *obs->ax_notified = true;
-        }
-        obs->stop_cv->notify_one();
+        obs->ax_notified->store(true, std::memory_order_seq_cst);
+        obs->wake->signal();
     }
 
     void arm_on_main(const std::shared_ptr<AccessObserver> &self) {
@@ -209,8 +205,7 @@ struct Hotkeys::AccessObserver {
             std::unique_ptr<std::shared_ptr<AccessObserver>> owned(
                 static_cast<std::shared_ptr<AccessObserver> *>(raw));
             auto obs = *owned;
-            const std::lock_guard lock(obs->mutex);
-            if (!obs->alive || obs->registered)
+            if (!obs->alive.load(std::memory_order_acquire) || obs->registered)
                 return;
             auto *holder = new std::shared_ptr<AccessObserver>(obs);
             CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), holder,
@@ -222,19 +217,12 @@ struct Hotkeys::AccessObserver {
     }
 
     void disarm(const std::shared_ptr<AccessObserver> &self) {
-        {
-            const std::lock_guard lock(mutex);
-            alive = false;
-            stop_mutex = nullptr;
-            stop_cv = nullptr;
-            ax_notified = nullptr;
-        }
+        alive.store(false, std::memory_order_release);
         auto *ctx = new std::shared_ptr<AccessObserver>(self);
         dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
             std::unique_ptr<std::shared_ptr<AccessObserver>> owned(
                 static_cast<std::shared_ptr<AccessObserver> *>(raw));
             auto obs = *owned;
-            const std::lock_guard lock(obs->mutex);
             if (obs->registered) {
                 CFNotificationCenterRemoveObserver(CFNotificationCenterGetDistributedCenter(), obs->self_holder,
                                                    CFSTR("com.apple.accessibility.api"), nullptr);
@@ -247,18 +235,15 @@ struct Hotkeys::AccessObserver {
 };
 
 Hotkeys::Hotkeys(std::function<bool(Hotkey)> on_key)
-    : on_key_(std::move(on_key)), fallback_(std::make_shared<FallbackState>(on_key_)), thread_([this] { run(); }) {}
+    : on_key_(std::make_shared<std::function<bool(Hotkey)>>(std::move(on_key))),
+      fallback_(std::make_shared<FallbackState>(on_key_)),
+      thread_([this] { run(); }) {}
 
 Hotkeys::~Hotkeys() {
     disarm_fallback();
-    CFRunLoopRef loop = nullptr;
-    {
-        const std::lock_guard lock(stop_mutex_);
-        stop_.store(true, std::memory_order_release);
-        loop = loop_.load(std::memory_order_relaxed);
-    }
-    stop_cv_.notify_one();
-    if (loop)
+    stop_.store(true, std::memory_order_seq_cst);
+    wake_->signal();
+    if (const auto loop = loop_.load(std::memory_order_acquire))
         CFRunLoopStop(loop);
     if (thread_.joinable())
         thread_.join();
@@ -271,8 +256,7 @@ void Hotkeys::arm_fallback() {
     dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
         std::unique_ptr<std::shared_ptr<FallbackState>> owned(static_cast<std::shared_ptr<FallbackState> *>(raw));
         auto state = *owned;
-        const std::lock_guard lock(state->mutex);
-        if (!state->alive || state->handler)
+        if (!state->alive.load(std::memory_order_acquire) || state->handler)
             return;
         auto *holder = new std::shared_ptr<FallbackState>(state);
         EventTypeSpec spec{kEventClassKeyboard, kEventHotKeyPressed};
@@ -301,20 +285,14 @@ void Hotkeys::arm_fallback() {
 
 void Hotkeys::disarm_fallback() {
     auto state = fallback_;
-    {
-        const std::lock_guard lock(state->mutex);
-        state->alive = false;
-        state->on_key = nullptr;
-    }
+    state->alive.store(false, std::memory_order_release);
     if (pthread_main_np() != 0) {
-        const std::lock_guard lock(state->mutex);
         state->teardown_on_main();
         return;
     }
     auto *ctx = new std::shared_ptr<FallbackState>(state);
     dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
         std::unique_ptr<std::shared_ptr<FallbackState>> owned(static_cast<std::shared_ptr<FallbackState> *>(raw));
-        const std::lock_guard lock((*owned)->mutex);
         (*owned)->teardown_on_main();
     });
 }
@@ -326,10 +304,7 @@ void Hotkeys::run() {
     };
     if (!prompt_accessibility()) {
         arm_fallback();
-        auto access_obs = std::make_shared<AccessObserver>();
-        access_obs->stop_mutex = &stop_mutex_;
-        access_obs->stop_cv = &stop_cv_;
-        access_obs->ax_notified = &ax_notified_;
+        auto access_obs = std::make_shared<AccessObserver>(wake_, ax_notified_);
         access_obs->arm_on_main(access_obs);
         struct DisarmAccess {
             std::shared_ptr<AccessObserver> obs;
@@ -340,36 +315,24 @@ void Hotkeys::run() {
                      "Privacy & Security -> Accessibility (dictation keys still record via Carbon; grant Accessibility "
                      "to enable typing at the cursor, or sign persistently with sign_local.sh)\n",
                      executable().c_str());
-        std::unique_lock lock(stop_mutex_);
-        while (!stop_.load(std::memory_order_relaxed)) {
-            lock.unlock();
-            if (AXIsProcessTrusted() || (tap_ = try_tap())) {
-                lock.lock();
+        while (!stop_.load(std::memory_order_seq_cst)) {
+            if (AXIsProcessTrusted() || (tap_ = try_tap()))
                 break;
-            }
-            lock.lock();
-            if (stop_.load(std::memory_order_relaxed))
-                break;
-            if (!ax_notified_)
-                stop_cv_.wait_for(lock, std::chrono::seconds(10),
-                                  [this] { return stop_.load(std::memory_order_relaxed) || ax_notified_; });
-            ax_notified_ = false;
+            if (!ax_notified_->exchange(false, std::memory_order_seq_cst))
+                (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(10));
         }
-        lock.unlock();
-        if (stop_.load(std::memory_order_relaxed))
+        if (stop_.load(std::memory_order_seq_cst))
             return;
         disarm_fallback();
     }
     // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
-    for (int attempt = 0; !stop_.load(std::memory_order_relaxed) && !tap_; ++attempt) {
+    for (int attempt = 0; !stop_.load(std::memory_order_seq_cst) && !tap_; ++attempt) {
         tap_ = try_tap();
         if (tap_)
             break;
         if (attempt == 0)
             std::fputs("ane-dictate: waiting for keyboard event tap...\n", stderr);
-        std::unique_lock lock(stop_mutex_);
-        stop_cv_.wait_for(lock, std::chrono::seconds(2),
-                          [this] { return stop_.load(std::memory_order_relaxed); });
+        (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(2));
     }
     if (!tap_)
         return;
@@ -389,18 +352,13 @@ void Hotkeys::run() {
     CGEventTapEnable(tap_, true);
     attached_.store(true, std::memory_order_relaxed);
     std::fputs("ane-dictate: hotkeys F18 / Ctrl+Cmd+D toggle live dictation, Escape cancels\n", stderr);
-    bool should_run = false;
-    {
-        const std::lock_guard lock(stop_mutex_);
-        if (!stop_.load(std::memory_order_relaxed)) {
-            // Retained so the destructor may stop it even while this thread exits.
-            CFRetain(rl);
-            loop_.store(rl, std::memory_order_relaxed);
-            should_run = true;
-        }
+    if (!stop_.load(std::memory_order_seq_cst)) {
+        // Retained so the destructor may stop it even while this thread exits.
+        CFRetain(rl);
+        loop_.store(rl, std::memory_order_release);
+        if (!stop_.load(std::memory_order_seq_cst))
+            CFRunLoopRun();
     }
-    if (should_run)
-        CFRunLoopRun();
     // An enabled tap that nobody services stalls every key press until macOS times it out.
     CGEventTapEnable(tap_, false);
     CFRunLoopRemoveObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
@@ -444,8 +402,8 @@ CGEventRef Hotkeys::handle(CGEventType type, CGEventRef event) {
                         (key == key_d && flags == (kCGEventFlagMaskControl | kCGEventFlagMaskCommand));
     const bool cancel = key == key_escape && flags == 0;
     if (toggle)
-        on_key_(Hotkey::toggle);
-    else if (!cancel || !on_key_(Hotkey::cancel))
+        (*on_key_)(Hotkey::toggle);
+    else if (!cancel || !(*on_key_)(Hotkey::cancel))
         return event;
     swallow_up_ = key;
     return nullptr;

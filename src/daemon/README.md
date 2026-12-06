@@ -9,7 +9,10 @@ Compiling an ANE neural encoder takes ~100 ms (`parakeet-coreml`) to ~12 s (`par
 ## How
 - **Explicit `DaemonSessionFSM` ([`session_fsm.hpp`](session_fsm.hpp)):**
   - Unifies `idle`, `socket_recording`, `live_active`, and `live_finalizing` under exhaustive `switch` transitions returning stack-only POD `SessionEffects` (`<= 64 B`).
-  - Eliminates `Live::active_` unlocked boolean shadow races (updating atomic `state_mirror_` strictly under `Engine::mutex`) and guarantees `ABORT` always emits both `hud->set_session_active(false)` and `hud->set(HudState::hidden)`.
+  - Owned exclusively on `EngineActor`'s thread (updating atomic `state_mirror_` on every transition for lock-free `STATUS` and hotkey cancel checks) and guarantees `ABORT` always emits both `hud->set_session_active(false)` and `hud->set(HudState::hidden)`.
+- **Lock-free single-owner actor & small non-blocking queues ([`server.cpp`](server.cpp), [`../core/spsc_queue.hpp`](../core/spsc_queue.hpp), [`../platform/wake_signal.hpp`](../platform/wake_signal.hpp)):**
+  - Zero mutexes and zero condition variables across the daemon and platform audio/hotkey subsystems.
+  - Hotkeys post to an atomic priority-coalescing `HotkeyMailbox` (`none < toggle < cancel < quit`), socket commands enqueue non-blockingly into a size-3 `SpscRing<SocketCall *, 3>`, CoreAudio RT callbacks write into a wait-free `SpscSampleRing`, and wakeups travel through a single coalescing `kqueue` `EVFILT_USER` `WakeSignal`.
 - **`kqueue` reactor + single-line IPC ([`ipc.cpp`](ipc.cpp), [`server.cpp`](server.cpp)):**
   - Binds `$DARWIN_USER_TEMP_DIR/ane-dictate.sock` with exclusive `O_EXLOCK | O_NONBLOCK | O_NOFOLLOW` lock (`<sock>.lock`), `umask(0177)` (`0600` file mode), `SO_NOSIGPIPE`, and `getpeereid` same-UID verification.
   - Multiplexes `SIGINT`/`SIGTERM` and listener `EVFILT_READ` via `kqueue`; bounded `max_request = 4096 B`, `max_reply = 1 MiB`, `io_timeout = 2 s`, `reply_timeout = 300 s`.
@@ -20,5 +23,5 @@ Compiling an ANE neural encoder takes ~100 ms (`parakeet-coreml`) to ~12 s (`par
 
 ## Constraints & Invariants
 - **Unbounded `START`/`STOP` duration:** Removed the 5-minute `max_record_samples` cap; socket recordings use `SampleWindow::Mode::unbounded`, while live dictation bounds unread memory via `sliding_window` (`60 s`).
-- **RAII resource lifetimes:** File descriptors (`ipc::Fd`), `Listener` socket/lock cleanup, and hotkey/recorder scopes tie cleanup directly to destructors.
-- **No silent hotkey/recorder races:** All `SessionState` transitions pass through `Engine::transition` under `Engine::mutex`.
+- **RAII resource lifetimes:** File descriptors (`ipc::Fd`, `WakeSignal`), `Listener` socket/lock cleanup, and hotkey/recorder scopes tie cleanup directly to destructors.
+- **No silent hotkey/recorder races:** All `SessionState` transitions execute on the single `EngineActor` thread through `Engine::transition` with zero locks.

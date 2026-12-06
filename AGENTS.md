@@ -16,8 +16,9 @@ Work through complex design, algorithm, or systems changes in five explicit step
 
 - **Defensive programming & minimal scope:** Validate boundaries explicitly, keep helper functions concise and single-purpose, prefer early returns, and leave unrelated code untouched.
 - **Zero mutable globals & single ownership:** Never introduce mutable global state. Every resource (audio queues, sockets, CoreML/ANE plans, threads, session state) has a single clear owner with deterministic RAII lifetime.
+- **Lock-free queue-first concurrency:** Avoid mutexes, locks, and condition variables (`std::mutex`, `lock_guard`, `unique_lock`, `condition_variable`). Disentangle threads with single-owner actors/event loops communicating through small bounded non-blocking queues (typically capacity 3–4 for control/command mailboxes, fixed wait-free SPSC ring buffers for real-time audio) with explicit non-blocking overflow policies (coalesce, latest-wins, or drop with counter — never blocking backpressure, which reproduces lock contention and priority inversion).
 - **Value semantics & zero unnecessary copies:** Pass small PODs (`<= 64` bytes) by value. Use `std::span`, `std::string_view`, and move semantics (`std::move` / `std::exchange`) instead of copying buffers or vectors.
-- **Explicit FSMs with exhaustive switches:** Model stateful lifecycles (streaming, daemon sessions, HUD states) as pure explicit state machines with exhaustive `switch` statements over `enum class` states and events (zero `-Wswitch` catch-alls). Keep state transitions inside a single guarded owner without unlocked shadow booleans.
+- **Explicit FSMs with exhaustive switches:** Model stateful lifecycles (streaming, daemon sessions, HUD states) as pure explicit state machines with exhaustive `switch` statements over `enum class` states and events (zero `-Wswitch` catch-alls). Keep state transitions inside a single owner thread without unlocked shadow booleans.
 
 ## Failure Discipline & Test Integrity
 

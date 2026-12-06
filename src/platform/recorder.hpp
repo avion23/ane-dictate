@@ -1,47 +1,52 @@
 #pragma once
 #include "core/sample_window.hpp"
+#include "core/spsc_queue.hpp"
 #include "core/types.hpp"
+#include "platform/wake_signal.hpp"
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace dictate {
 // Records the default input device as 16 kHz mono PCM16 into float samples in [-1, 1), addressed by their absolute
 // index since start(). An unbounded recording keeps every sample without cap; a sliding_window drops none while its
 // reader keeps up and relies on discard_before() to stay small (see SampleWindow). Not movable: the AudioQueue callback
-// holds `this`. A reader sleeps in wait_for() until the callback has delivered the sample it asks for: no polling, no
-// extra thread.
+// holds `this`. Producer (AudioQueue RT callback) writes lock-free into an SpscSampleRing and wakes the single
+// consumer thread sleeping in wait_for() via WakeSignal: zero mutexes, zero condition variables, zero polling.
 class Recorder {
     struct Close {
         void operator()(AudioQueueRef queue) const;
     };
     std::unique_ptr<OpaqueAudioQueue, Close> queue_;
     std::atomic<bool> recording_{false};
-    mutable std::mutex mutex_;
-    SampleWindow samples_; // guarded by mutex_
+    mutable SpscSampleRing ring_;
+    mutable SampleWindow samples_; // consumer thread only
+    std::shared_ptr<WakeSignal> wake_;
     std::function<void(float)> on_level_;
     HighPassFilter filter_; // AudioQueue callback thread only
     static constexpr size_t no_waiter = ~size_t(0);
-    size_t wake_at_ = no_waiter; // guarded by mutex_: the sample count the waiter in wait_for() sleeps for
-    std::condition_variable audio_;
+    std::atomic<size_t> produced_{0};
+    std::atomic<size_t> wake_at_{no_waiter};
     std::atomic<float> peak_{0.f};
 
     static void on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,
                          const AudioStreamPacketDescription *);
     void close();
+    void drain_ring() const { (void)ring_.drain(samples_); }
 
   public:
-    Recorder() = default;
+    explicit Recorder(std::shared_ptr<WakeSignal> wake = std::make_shared<WakeSignal>())
+        : wake_(std::move(wake)) {}
     Recorder(const Recorder &) = delete;
     Recorder &operator=(const Recorder &) = delete;
     ~Recorder() { close(); }
+
+    const std::shared_ptr<WakeSignal> &wake_signal() const { return wake_; }
 
     // Optional real-time RMS callback (invoked on the AudioQueue thread every ~20 ms); set before start().
     void set_level_callback(std::function<void(float)> cb) { on_level_ = std::move(cb); }
@@ -72,8 +77,7 @@ class Recorder {
     enum class Wake : uint8_t { audio, interrupted, stopped, timeout };
     // Sleeps until `until_sample` samples have been recorded since start() (audio), `interrupted` returns true
     // (checked first, on entry and after every interrupt()), the recording is stopped or aborted (stopped; also when
-    // it never started), or `deadline` passes (timeout). `interrupted` runs with the recorder's lock held and must
-    // not call back into the recorder. One waiter at a time.
+    // it never started), or `deadline` passes (timeout). One waiter at a time.
     Wake wait_for(size_t until_sample, std::chrono::steady_clock::time_point deadline,
                   const std::function<bool()> &interrupted);
     // Makes a wait_for() in progress check `interrupted` again. Call it after changing what `interrupted` reads.

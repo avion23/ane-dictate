@@ -248,13 +248,18 @@ target_include_directories(session-fsm-test PRIVATE src)
 target_compile_options(session-fsm-test PRIVATE ${strict_flags})
 add_test(NAME session_fsm COMMAND session-fsm-test)
 
+add_executable(spsc-queue-test tests/unit/spsc_queue_test.cpp)
+target_compile_options(spsc-queue-test PRIVATE ${strict_flags})
+target_link_libraries(spsc-queue-test PRIVATE dictate_core)
+add_test(NAME spsc_queue COMMAND spsc-queue-test)
+
 # transcribe_long() with a model that hears tone bursts: two hours of audio that is never held whole.
 add_executable(long-audio-test tests/unit/long_audio_test.cpp)
 target_compile_options(long-audio-test PRIVATE ${strict_flags})
 target_link_libraries(long-audio-test PRIVATE dictate_asr)
 add_test(NAME long_audio COMMAND long-audio-test)
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv parakeet_core
-  session_fsm long_audio PROPERTIES LABELS "unit")
+  session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)

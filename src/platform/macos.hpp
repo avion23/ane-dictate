@@ -1,11 +1,11 @@
 #pragma once
+#include "platform/wake_signal.hpp"
+
 #include <ApplicationServices/ApplicationServices.h>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -30,13 +30,12 @@ enum class Hotkey : uint8_t { toggle, cancel };
 class Hotkeys {
     struct FallbackState;
     struct AccessObserver;
-    std::function<bool(Hotkey)> on_key_;
+    std::shared_ptr<std::function<bool(Hotkey)>> on_key_;
     CFMachPortRef tap_ = nullptr; // owned exclusively by the tap thread
     std::shared_ptr<FallbackState> fallback_;
-    std::mutex stop_mutex_;
-    std::condition_variable stop_cv_;
+    std::shared_ptr<WakeSignal> wake_ = std::make_shared<WakeSignal>();
+    std::shared_ptr<std::atomic<bool>> ax_notified_ = std::make_shared<std::atomic<bool>>(false);
     std::atomic<bool> stop_{false};
-    bool ax_notified_ = false; // guarded by stop_mutex_
     std::atomic<bool> attached_{false};
     std::atomic<CFRunLoopRef> loop_{nullptr};
     int64_t swallow_up_ = -1; // keycode whose next keyUp belongs to a swallowed keyDown (tap thread only)

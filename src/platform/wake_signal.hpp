@@ -1,0 +1,97 @@
+#pragma once
+
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <sys/event.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+namespace dictate {
+// RAII wake primitive backed by a macOS kqueue EVFILT_USER (EV_ADD | EV_CLEAR).
+// Multiple signal() calls coalesce in-kernel cleanly, pre-wait signals are never lost, and wait_until() handles
+// EINTR without requiring any userspace mutex or condition_variable.
+class WakeSignal {
+    static constexpr uintptr_t kIdent = 1;
+    int kq_ = -1;
+
+  public:
+    WakeSignal() : kq_(kqueue()) {
+        if (kq_ < 0)
+            throw std::system_error(errno, std::generic_category(), "kqueue");
+        struct kevent ev {};
+        EV_SET(&ev, kIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+        if (kevent(kq_, &ev, 1, nullptr, 0, nullptr) != 0) {
+            const int err = errno;
+            ::close(kq_);
+            kq_ = -1;
+            throw std::system_error(err, std::generic_category(), "kevent(EV_ADD EVFILT_USER)");
+        }
+    }
+
+    WakeSignal(const WakeSignal &) = delete;
+    WakeSignal &operator=(const WakeSignal &) = delete;
+
+    WakeSignal(WakeSignal &&other) noexcept : kq_(std::exchange(other.kq_, -1)) {}
+
+    WakeSignal &operator=(WakeSignal &&other) noexcept {
+        if (this != &other) {
+            if (kq_ >= 0)
+                ::close(kq_);
+            kq_ = std::exchange(other.kq_, -1);
+        }
+        return *this;
+    }
+
+    ~WakeSignal() {
+        if (kq_ >= 0)
+            ::close(kq_);
+    }
+
+    void signal() noexcept {
+        if (kq_ < 0)
+            return;
+        struct kevent ev {};
+        EV_SET(&ev, kIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        while (kevent(kq_, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {
+        }
+    }
+
+    bool wait_until(std::chrono::steady_clock::time_point deadline) noexcept {
+        if (kq_ < 0)
+            return false;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            struct timespec ts {};
+            if (deadline > now) {
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+                ts.tv_sec = static_cast<decltype(ts.tv_sec)>(ns / 1000000000LL);
+                ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(ns % 1000000000LL);
+            }
+            struct kevent out {};
+            const int n = kevent(kq_, nullptr, 0, &out, 1, &ts);
+            if (n > 0)
+                return true;
+            if (n == 0)
+                return false;
+            if (errno != EINTR)
+                return false;
+        }
+    }
+
+    void wait() noexcept {
+        if (kq_ < 0)
+            return;
+        for (;;) {
+            struct kevent out {};
+            const int n = kevent(kq_, nullptr, 0, &out, 1, nullptr);
+            if (n > 0)
+                return;
+            if (n < 0 && errno == EINTR)
+                continue;
+            return;
+        }
+    }
+};
+} // namespace dictate
