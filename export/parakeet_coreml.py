@@ -49,12 +49,15 @@ from ane_weights.policy import (  # noqa: E402
     LN_EPS_FP16,
     LN_PEAK_GUARD_FLOOR,
     LN_PEAK_GUARD_SCALE,
+    Q4_HYBRID_MACARON_SUFFIXES,
+    Q4_HYBRID_PROTECTED_LAYERS,
     Q4_OUTLIER_UNI_REL,
     Q8_FP16_SCALE_FLOOR,
     Q8_INT8_MAX,
     Q8_OUTLIER_REL_L2,
     Q8_ROW_ENERGY_FLOOR,
     LnGuard,
+    Q4Policy,
     ane_linear_mul_scale,
     default_model_dir,
     encoder_layer_prefix,
@@ -227,7 +230,12 @@ def write_cpu_head(safetensors_path: Path, out_path: Path, *, dtype: str = "f32"
 FP16_CONST_OP_TYPES: dict[str, None] = {"matmul": None, "slice_by_size": None}
 
 
-def compute_outlier_sets(weights: dict[str, np.ndarray], precision: str) -> tuple[set[str], set[str]]:
+def compute_outlier_sets(
+    weights: dict[str, np.ndarray],
+    precision: str,
+    *,
+    q4_policy: str | Q4Policy = Q4Policy.LEGACY,
+) -> tuple[set[str], set[str]]:
     """Computes q8 and q4 outlier-promoted CoreML op names from FP32 encoder weights.
 
     Standalone twin of `ane_weights.gptq.compute_parakeet_outlier_sets` (which needs MLX); both read
@@ -254,8 +262,17 @@ def compute_outlier_sets(weights: dict[str, np.ndarray], precision: str) -> tupl
     q8_outliers.update(name for name, w in linear_ops_f32.items() if q8_worst_row_rel_l2(w) > Q8_OUTLIER_REL_L2)
     if precision == "q8":
         return q8_outliers, set()
-    q4_outliers = {f"l{i}_{suffix}" for i in Q4_PROTECTED_LAYERS for suffix, _ in LINEAR_OP_MODULES} | {"enc"}
-    q4_outliers.update(name for name, w in linear_ops_f32.items() if q4_group_uni_rel(w) > Q4_OUTLIER_UNI_REL)
+    policy = Q4Policy(q4_policy)
+    if policy == Q4Policy.LEGACY:
+        protected = {f"l{i}_{suffix}" for i in Q4_PROTECTED_LAYERS for suffix, _ in LINEAR_OP_MODULES} | {"enc"}
+    else:
+        protected = {
+            f"l{i}_{suffix}"
+            for i in range(LAYERS)
+            for suffix, _ in LINEAR_OP_MODULES
+            if i in Q4_HYBRID_PROTECTED_LAYERS or suffix not in Q4_HYBRID_MACARON_SUFFIXES
+        } | {"enc"}
+    q4_outliers = protected | {name for name, w in linear_ops_f32.items() if q4_group_uni_rel(w) > Q4_OUTLIER_UNI_REL}
     return q8_outliers, q4_outliers
 
 
@@ -873,6 +890,15 @@ def main() -> None:
     )
     ap.add_argument("--precision", choices=["q8", "q4"], default="q8")
     ap.add_argument(
+        "--q4-policy",
+        choices=[p.value for p in Q4Policy],
+        default=Q4Policy.LEGACY.value,
+        help=(
+            "q4 promotion policy (--precision q4 only): legacy keeps L{0,22,23}+enc in Q8/FP16; "
+            "hybrid also protects L{1,2} and all attention/conv projections, keeping 4-bit LUTs on L3..L21 ff1/ff2"
+        ),
+    )
+    ap.add_argument(
         "--fast-ane",
         action="store_true",
         help="Use native 1-op ANE hardware LUTs (mb.sigmoid / mb.silu) instead of tanh-based accurate subgraphs",
@@ -962,6 +988,8 @@ def main() -> None:
 
     if args.gptq and args.precision not in ("q4", "q8"):
         sys.exit("--gptq requires --precision q4 or q8")
+    if args.q4_policy != Q4Policy.LEGACY.value and args.precision != "q4":
+        sys.exit("--q4-policy requires --precision q4")
     if args.gptq_quiet_stride < 0:
         sys.exit("--gptq-quiet-stride must be >= 0")
     if args.calibrate_head and not args.gptq:
@@ -1003,10 +1031,10 @@ def main() -> None:
         shutil.copy2(vocab_path, dst_vocab)
 
     # Precompute outlier sets once from the original FP32 weights.
-    q8_outliers, q4_outliers = compute_outlier_sets(weights, args.precision)
+    q8_outliers, q4_outliers = compute_outlier_sets(weights, args.precision, q4_policy=args.q4_policy)
     if args.precision == "q4":
         print(
-            f"q4 outlier protection: {len(q4_outliers)} ops promoted "
+            f"q4 outlier protection ({args.q4_policy}): {len(q4_outliers)} ops promoted "
             f"({len(q4_outliers - q8_outliers)} q8, {len(q4_outliers & q8_outliers)} fp16)"
         )
     elif args.precision == "q8":
@@ -1144,6 +1172,8 @@ def main() -> None:
         plan_report["fast_ane"] = bool(args.fast_ane)
         plan_report["ln_guard"] = ln_guard.value
         plan_report["gptq"] = bool(args.gptq)
+        if args.precision == "q4":
+            plan_report["q4_policy"] = args.q4_policy
         report_path = out_dir / "plan_report.json"
         report_path.write_text(json.dumps(plan_report, indent=2) + "\n")
         print(f"Wrote {report_path}")

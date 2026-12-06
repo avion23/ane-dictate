@@ -884,6 +884,38 @@ def test_export_outlier_sets_and_constants_match_canonical_policy() -> None:
     with pytest.raises(ValueError, match="unsupported precision"):
         parakeet_coreml.compute_outlier_sets(weights, "fp16")
 
+    # Hybrid Q4 protects L{0,1,2,22,23}, joint.enc, and all attention/conv projections in L3..L21;
+    # only the 19 * 4 = 76 middle Macaron FFN ops stay 4-bit (minus any Q8 outlier ops).
+    q8_hyb, q4_hyb = compute_parakeet_outlier_sets(weights, "q4", q4_policy="hybrid")
+    assert parakeet_coreml.compute_outlier_sets(weights, "q4", q4_policy="hybrid") == (q8_hyb, q4_hyb)
+    assert q8_hyb == q8_set
+    assert {
+        "enc",
+        "l1_qkv",
+        "l2_att_out",
+        "l10_qkv",
+        "l10_att_out",
+        "l10_pw1",
+        "l10_pw2",
+        f"l{LAYERS - 1}_ff2_down",
+    } <= q4_hyb
+    all_ops = {f"l{i}_{suffix}" for i in range(LAYERS) for suffix in (
+        "ff1_up", "ff1_down", "qkv", "att_out", "pw1", "pw2", "ff2_up", "ff2_down"
+    )} | {"enc"}
+    q4_kept = all_ops - q4_hyb - q8_hyb
+    expected_macaron = {
+        f"l{i}_{suffix}"
+        for i in range(3, LAYERS - 2)
+        for suffix in ("ff1_up", "ff1_down", "ff2_up", "ff2_down")
+    } - q8_hyb
+    assert q4_kept == expected_macaron
+    assert len(q4_kept) == 19 * 4 - len(q8_hyb & {
+        f"l{i}_{suffix}" for i in range(3, LAYERS - 2) for suffix in ("ff1_up", "ff1_down", "ff2_up", "ff2_down")
+    })
+    clean_weights = _make_synthetic_parakeet_weights(seed=31, scale=0.02)
+    clean_q8, clean_q4 = compute_parakeet_outlier_sets(clean_weights, "q4", q4_policy="hybrid")
+    assert len(all_ops - clean_q4 - clean_q8) == 19 * 4
+
 
 def test_distill_and_gptq_only_reference_existing_mlx_numpy_attributes() -> None:
     # distill_parakeet_ane_q4 died on its first optimizer step with `mx.tree_map` (it lives in mlx.utils);

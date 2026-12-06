@@ -32,11 +32,14 @@ from ane_weights.policy import (
     FP16_MAX,
     LINEAR2_PRE_SCALE,
     LN_EPS_FP16,
+    Q4_HYBRID_MACARON_SUFFIXES,
+    Q4_HYBRID_PROTECTED_LAYERS,
     Q4_OUTLIER_UNI_REL,
     Q8_FP16_SCALE_FLOOR,
     Q8_INT8_MAX,
     Q8_OUTLIER_REL_L2,
     LnGuard,
+    Q4Policy,
     ane_linear_mul_scale,
     encoder_layer_prefix,
     is_ane_forced_fp16_linear,
@@ -902,6 +905,8 @@ def q4_group_uni_rel(w_f32: np.ndarray, group_size: int = 32) -> float:
 def compute_parakeet_outlier_sets(
     weights: dict[str, np.ndarray],
     mode: Literal["q4", "q8"],
+    *,
+    q4_policy: str | Q4Policy = Q4Policy.LEGACY,
 ) -> tuple[set[str], set[str]]:
     """Returns (ops kept in FP16, ops promoted from q4 to Q8) under the canonical ANE policy thresholds."""
     ops = parakeet_linear_ops_f32(weights)
@@ -911,7 +916,16 @@ def compute_parakeet_outlier_sets(
         return q8_outliers, set()
     if mode != "q4":
         raise ValueError(f"unsupported GPTQ mode: {mode}")
-    protected = {f"l{i}_{suffix}" for i in _Q4_PROTECTED_LAYERS for suffix, _ in _LINEAR_OP_MODULES} | {"enc"}
+    policy = Q4Policy(q4_policy)
+    if policy == Q4Policy.LEGACY:
+        protected = {f"l{i}_{suffix}" for i in _Q4_PROTECTED_LAYERS for suffix, _ in _LINEAR_OP_MODULES} | {"enc"}
+    else:
+        protected = {
+            f"l{i}_{suffix}"
+            for i in range(LAYERS)
+            for suffix, _ in _LINEAR_OP_MODULES
+            if i in Q4_HYBRID_PROTECTED_LAYERS or suffix not in Q4_HYBRID_MACARON_SUFFIXES
+        } | {"enc"}
     q4_outliers = protected | {name for name, w in ops.items() if q4_group_uni_rel(w) > Q4_OUTLIER_UNI_REL}
     return q8_outliers, q4_outliers
 

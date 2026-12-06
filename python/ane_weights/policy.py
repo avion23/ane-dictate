@@ -29,6 +29,18 @@ Q8_INT8_MAX: float = 127.0
 Q4_OUTLIER_UNI_REL: float = 2.0
 LINEAR2_PRE_SCALE: float = 0.5
 
+# Hybrid Q4 policy: keep early/late layers {0, 1, 2, 22, 23}, joint.enc, and all attention/conv projections
+# in Q8/FP16; quantize only middle-layer (L3..L21) Macaron FFN blocks (ff1/ff2) to 4-bit LUTs.
+Q4_HYBRID_PROTECTED_LAYERS: frozenset[int] = frozenset({0, 1, 2, 22, 23})
+Q4_HYBRID_MACARON_SUFFIXES: frozenset[str] = frozenset({"ff1_up", "ff1_down", "ff2_up", "ff2_down"})
+
+
+class Q4Policy(StrEnum):
+    """Which Parakeet linear ops stay Q8/FP16 vs. 4-bit LUT when exporting `--precision q4`."""
+
+    LEGACY = "legacy"
+    HYBRID = "hybrid"
+
 # LayerNorm & BatchNorm-folded depthwise conv guards.
 LN_PEAK_GUARD_SCALE: float = 0.25
 LN_PEAK_GUARD_FLOOR: float = 1.0
@@ -235,6 +247,8 @@ __all__ = [
     "LN_PEAK_GUARD_SCALE",
     "LN_UNGUARDED_TARGET_SUM_X2",
     "NORM_EPS",
+    "Q4_HYBRID_MACARON_SUFFIXES",
+    "Q4_HYBRID_PROTECTED_LAYERS",
     "Q4_OUTLIER_UNI_REL",
     "Q8_FP16_SCALE_FLOOR",
     "Q8_INT8_MAX",
@@ -242,6 +256,7 @@ __all__ = [
     "Q8_ROW_ENERGY_FLOOR",
     "RESIDUAL_BRANCH_WEIGHT_SUFFIXES",
     "LnGuard",
+    "Q4Policy",
     "ane_linear_mul_scale",
     "ane_q8_blob_matrix",
     "conformer_bn_scale",
