@@ -1233,10 +1233,151 @@ def apply_gptq_ops_to_weights(
     return out
 
 
+def calibrate_head_for_quantized_encoder(
+    base_weights: dict[str, np.ndarray],
+    quantized_ops: dict[str, np.ndarray],
+    bias_updates: dict[str, np.ndarray],
+    clips: Sequence[np.ndarray],
+    pieces: list[str],
+    mode: Literal["q4", "q8"],
+    *,
+    q8_outliers: set[str],
+    q4_outliers: set[str],
+    cache_dir: Path | None = None,
+    ane_ln: LnGuard = LnGuard.ALL,
+    cma_clips: int = 24,
+    max_evals: int = 600,
+    max_abs_blank: float = 0.15,
+    seed: int = 20261205,
+    damp_frac: float = 0.01,
+    blocksize: int = 32,
+    group_size: int = 32,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], dict[str, Any]]:
+    """Recalibrates the TDT joint head (joint.enc, joint.pred, joint_net.2) against quantized encoder outputs.
+
+    Stages 4a/4b in `pipeline.py` calibrate on FP32 encoder activations before GPTQ introduces ~17.8% Q4
+    encoder projection error. Running breath-subspace suppression + strictly-gated CMA-ES head refinement on the
+    post-GPTQ encoder activations adapts the TDT head specifically to that quantized representation, then
+    re-quantizes only `joint.enc` in its deployed precision (`q8`/`fp16`) against the quantized encoder states.
+    """
+    from ane_weights.calibration import (
+        TdtHead,
+        build_calibration_set,
+        default_nonspeech_clips,
+        load_manifest_clips,
+        score_head_variants,
+        strictly_better,
+    )
+    from ane_weights.cma_es import MAX_HEAD_DIM, HeadParamSpace, refine_head
+    from ane_weights.policy import default_cache_dir
+    from ane_weights.raw_weights import DEFAULT_CONTROL_PIECES, resolve_piece_ids
+    from ane_weights.transforms import (
+        _collect_h23_activations,
+        cached_speech_wavs,
+        suppress_breath_subspace,
+    )
+
+    root = Path(cache_dir) if cache_dir is not None else default_cache_dir()
+    manifest = root / "neural_tts_train" / "manifest.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"Post-GPTQ head calibration requires {manifest}")
+
+    q_weights = apply_gptq_ops_to_weights(base_weights, quantized_ops, bias_updates=bias_updates)
+    ops_out = dict(quantized_ops)
+    biases_out = dict(bias_updates)
+
+    nonspeech = default_nonspeech_clips()
+    wide = root / "calib_nonspeech_wide" / "manifest.json"
+    if wide.is_file():
+        nonspeech += [c["audio"] for c in load_manifest_clips(wide, count=8, step=12)]
+
+    fit_clips = load_manifest_clips(manifest, start=0, count=cma_clips, step=2)
+    val_clips = load_manifest_clips(manifest, start=1, count=cma_clips, step=2)
+    fit_set = build_calibration_set(q_weights, fit_clips, nonspeech, ane_ln=ane_ln)
+    val_set = build_calibration_set(q_weights, val_clips, nonspeech, ane_ln=ane_ln)
+
+    # 1. Optional breath-subspace projection on Q4-quantized h_23, accepted only if val doesn't regress.
+    breath_committed = False
+    breath_metrics: dict[str, Any] = {}
+    speech_wavs = cached_speech_wavs(root)
+    noise_h23, speech_h23 = _collect_h23_activations(q_weights, pieces, speech_wavs or None, ane_ln=ane_ln)
+    cand_breath, breath_rep = suppress_breath_subspace(q_weights, noise_h23, speech_h23)
+    breath_metrics = dict(breath_rep.metrics)
+    if breath_rep.changed_tensors:
+        # joint.enc changed: re-encode against cand_breath? No — fit/val enc_proj is enc(h_23), so encode once more.
+        cand_fit = build_calibration_set(cand_breath, fit_clips, nonspeech, ane_ln=ane_ln)
+        cand_val = build_calibration_set(cand_breath, val_clips, nonspeech, ane_ln=ane_ln)
+        head_before = TdtHead.from_weights(q_weights)
+        head_after = TdtHead.from_weights(cand_breath)
+        v_before = score_head_variants(head_before, pieces, val_set)[0]
+        v_after = score_head_variants(head_after, pieces, cand_val)[0]
+        if (
+            strictly_better(v_after, v_before)
+            and v_after.nonspeech_tokens <= v_before.nonspeech_tokens
+            and v_after.norm_wer_pct <= v_before.norm_wer_pct
+        ):
+            q_weights = cand_breath
+            fit_set = cand_fit
+            val_set = cand_val
+            breath_committed = True
+
+    # 2. Bounded CMA-ES head refinement strictly gated on fit + val.
+    token_ids = tuple(resolve_piece_ids(pieces, DEFAULT_CONTROL_PIECES).values())[: MAX_HEAD_DIM - 8]
+    space = HeadParamSpace(token_ids=token_ids, max_abs_blank=max_abs_blank)
+    outcome = refine_head(
+        space,
+        TdtHead.from_weights(q_weights),
+        pieces,
+        fit_set,
+        val_set,
+        max_evals=max_evals,
+        seed=seed,
+    )
+    if outcome.committed:
+        q_weights = space.apply(q_weights, outcome.x)
+
+    # 3. Re-quantize only joint.enc against the quantized encoder layers 0..23 hidden states.
+    if breath_committed or outcome.committed:
+        ref = ParakeetMLX.from_weights(q_weights, [], dtype=mx.float32)
+        ref.use_ane_layer_norm(ane_ln)
+        h23_list: list[np.ndarray] = []
+        for clip in clips:
+            mel_np, _ = compute_mel(np.asarray(clip, dtype=np.float32), mag_mode=MagMode.L2)
+            _, states = ref.encode_all(mx.array(mel_np, dtype=mx.float32), return_hidden=True)
+            assert states is not None
+            mx.eval(states[-1])
+            h23_list.append(np.array(states[-1][0], dtype=np.float32))
+        second_moment, mu, _ = activation_moments([h.reshape(-1, h.shape[-1]).astype(np.float64) for h in h23_list])
+        cov = centered_covariance(second_moment, mu)
+        w_enc = np.asarray(q_weights["joint.enc.weight"], dtype=np.float32)
+        b_enc = np.asarray(q_weights["joint.enc.bias"], dtype=np.float32)
+        enc_prec = _layer_precisions("enc", mode, q8_outliers, q4_outliers)
+        if enc_prec == "fp16":
+            w_enc_q = np.clip(w_enc, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float32)
+        else:
+            w_enc_q = gptq_quantize_matrix(
+                w_enc, 2.0 * cov, enc_prec, damp_frac=damp_frac, blocksize=blocksize, group_size=group_size
+            )
+        b_enc_q = gptq_bias_correction(w_enc, w_enc_q, b_enc, mu, weight_scale=1.0)
+        q_weights["joint.enc.weight"] = w_enc_q
+        q_weights["joint.enc.bias"] = b_enc_q
+        ops_out["enc"] = w_enc_q
+        biases_out["joint.enc.bias"] = b_enc_q
+
+    report = {
+        "breath_committed": breath_committed,
+        "breath_metrics": breath_metrics,
+        "head_cma_committed": bool(outcome.committed),
+        "head_cma": outcome.to_dict(space, pieces),
+    }
+    return q_weights, ops_out, biases_out, report
+
+
 __all__ = [
     "CALIBRATION_PROMPTS",
     "activation_moments",
     "apply_gptq_ops_to_weights",
+    "calibrate_head_for_quantized_encoder",
     "centered_covariance",
     "cholesky_hessian_inv_upper",
     "compute_parakeet_outlier_sets",

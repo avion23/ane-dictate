@@ -1548,6 +1548,7 @@ def distill_parakeet_ane_q4(
     q4_outliers: set[str] | None = None,
     seed: int = 20261205,
     precision: str = "q4",
+    quiet_train_stride: int | None = None,
     min_alpha_l0: float | None = None,
     ln_guard: LnGuard | None = None,
     optimizer_name: str = "adamw",
@@ -1583,6 +1584,13 @@ def distill_parakeet_ane_q4(
         raise ValueError(f"precision must be 'q4' or 'q8', got {precision!r}")
     if optimizer_name not in ("adamw", "muon"):
         raise ValueError(f"optimizer_name must be 'adamw' or 'muon', got {optimizer_name!r}")
+    eff_quiet_stride = (
+        int(quiet_train_stride)
+        if quiet_train_stride is not None
+        else (2 if precision == "q4" else QUIET_TRAIN_STRIDE)
+    )
+    if eff_quiet_stride < 1:
+        raise ValueError(f"quiet_train_stride must be >= 1, got {eff_quiet_stride}")
     resolved_guard = LnGuard(ln_guard) if ln_guard is not None else (
         LnGuard.NONE if min_alpha_l0 is None else LnGuard.L0_ONLY
     )
@@ -1607,7 +1615,7 @@ def distill_parakeet_ane_q4(
     )
     if not clips:
         raise ValueError(f"No clips loaded or synthesized from {corpus_dir}")
-    quiet_train = [quiet_speech_copy(c) for c in clips[::QUIET_TRAIN_STRIDE]]
+    quiet_train = [quiet_speech_copy(c) for c in clips[::eff_quiet_stride]]
     train_clips = list(clips) + quiet_train
     max_pair_samples = int(24.0 * RATE)
     pair_limit = min(64 if len(clips) >= 200 else 32, len(clips) - 1)
@@ -1959,6 +1967,7 @@ def distill_parakeet_ane_q4(
         "min_alpha_l0": min_alpha_l0,
         "ln_guard": ln_guard.value,
         "quiet_rms_dbfs": QUIET_SPEECH_RMS_DBFS,
+        "quiet_train_stride": eff_quiet_stride,
         "num_quiet_train_clips": len(quiet_train),
         "num_norm_probe_clips": len(norm_probe_clips),
         "post_canonicalize": post_canonicalize,
@@ -1997,6 +2006,12 @@ def add_distill_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--top-k", type=int, default=None, help="Optional top-K token logits for compact teacher targets")
     ap.add_argument("--lut-dir", default=None, help="Directory containing 65,536-entry M4 hardware LUT .npz files")
     ap.add_argument("--seed", type=int, default=20261205)
+    ap.add_argument(
+        "--quiet-train-stride",
+        type=int,
+        default=None,
+        help="Include every Nth clip as a -52 dBFS quiet training copy (default: 2 for q4, 4 for q8)",
+    )
     ap.add_argument("--precision", choices=("q4", "q8"), default="q4", help="Student weight quantizer")
     ap.add_argument(
         "--optimizer",
@@ -2037,6 +2052,7 @@ def run_distill_args(args: argparse.Namespace) -> int:
         teacher_top_k=args.top_k,
         seed=args.seed,
         precision=args.precision,
+        quiet_train_stride=args.quiet_train_stride,
         min_alpha_l0=args.min_alpha_l0,
         ln_guard=LnGuard(args.ln_guard) if args.ln_guard is not None else None,
         optimizer_name=args.optimizer,

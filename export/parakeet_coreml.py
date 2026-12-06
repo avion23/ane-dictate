@@ -192,18 +192,23 @@ def load_encoder_weights(safetensors_path: Path) -> dict[str, np.ndarray]:
     return weights
 
 
-def write_cpu_head(safetensors_path: Path, out_path: Path) -> int:
+def write_cpu_head_tensors(weights: dict[str, np.ndarray], out_path: Path) -> int:
     cpu_tensors: dict[str, np.ndarray] = {}
-    with safe_open(str(safetensors_path), framework="numpy") as f:
-        for k in sorted(f.keys()):
-            if k.startswith(CPU_HEAD_PREFIXES):
-                arr = np.asarray(f.get_tensor(k), dtype=np.float32)
-                if not np.all(np.isfinite(arr)):
-                    raise ValueError(f"{k}: non-finite CPU head tensor")
-                cpu_tensors[k] = arr
+    for k in sorted(weights):
+        if k.startswith(CPU_HEAD_PREFIXES):
+            arr = np.asarray(weights[k], dtype=np.float32)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"{k}: non-finite CPU head tensor")
+            cpu_tensors[k] = arr
     save_file(cpu_tensors, str(out_path))
     os.chmod(out_path, 0o644)
     return len(cpu_tensors)
+
+
+def write_cpu_head(safetensors_path: Path, out_path: Path) -> int:
+    with safe_open(str(safetensors_path), framework="numpy") as f:
+        weights = {k: f.get_tensor(k) for k in f.keys() if k.startswith(CPU_HEAD_PREFIXES)}
+    return write_cpu_head_tensors(weights, out_path)
 
 
 # Op types whose constants stay FP16 at every precision: the projected position tables. A fixed-shape encoder feeds
@@ -884,6 +889,22 @@ def main() -> None:
         help="Run activation-covariance (Sigma_X) sequential GPTQ before CoreML compression (q4/q8)",
     )
     ap.add_argument(
+        "--calibrate-head",
+        action="store_true",
+        help="After --gptq, run bounded CMA-ES + breath-subspace head recalibration against quantized encoder outputs",
+    )
+    ap.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Cache directory holding neural_tts_train/ for --calibrate-head (default: platform ane-dictate cache)",
+    )
+    ap.add_argument(
+        "--calib-seed",
+        type=int,
+        default=20261205,
+        help="Random seed for --calibrate-head",
+    )
+    ap.add_argument(
         "--calib-dir",
         default=None,
         help="Directory with manifest.json / .wav tree, path to manifest.json, or target dir to synthesize clips",
@@ -912,6 +933,8 @@ def main() -> None:
 
     if args.gptq and args.precision not in ("q4", "q8"):
         sys.exit("--gptq requires --precision q4 or q8")
+    if args.calibrate_head and not args.gptq:
+        sys.exit("--calibrate-head requires --gptq")
     if args.unguarded_ln:
         ln_guard = LnGuard.NONE
     elif args.guard_l0_only:
@@ -944,9 +967,6 @@ def main() -> None:
     weights = load_encoder_weights(safetensors_path)
 
     cpu_head_path = out_dir / "cpu_head.safetensors"
-    n_cpu = write_cpu_head(safetensors_path, cpu_head_path)
-    print(f"Wrote {cpu_head_path} ({n_cpu} F32 tensors, {cpu_head_path.stat().st_size / 1e6:.1f} MB)")
-
     dst_vocab = out_dir / "tokenizer.vocab"
     if dst_vocab.resolve() != vocab_path.resolve():
         shutil.copy2(vocab_path, dst_vocab)
@@ -963,9 +983,14 @@ def main() -> None:
 
     override_linear_ops: dict[str, np.ndarray] | None = None
     override_biases: dict[str, np.ndarray] | None = None
+    head_calib_report: dict[str, object] | None = None
     if args.gptq:
-        from ane_weights.gptq import load_calibration_clips, run_sequential_parakeet_gptq
-        from ane_weights.safetensors_io import load_safetensors_numpy
+        from ane_weights.gptq import (
+            calibrate_head_for_quantized_encoder,
+            load_calibration_clips,
+            run_sequential_parakeet_gptq,
+        )
+        from ane_weights.safetensors_io import load_safetensors_numpy, load_vocab
 
         clips = load_calibration_clips(
             calib_dir=calib_dir,
@@ -983,8 +1008,41 @@ def main() -> None:
             ane_ln=ln_guard,
             return_biases=True,
         )
+        if args.calibrate_head:
+            pieces = load_vocab(model_dir)
+            cache_dir = Path(os.path.expanduser(args.cache_dir)).resolve() if args.cache_dir else None
+            print(f"Recalibrating TDT head against {args.precision}-GPTQ encoder activations ...")
+            cal_weights, override_linear_ops, override_biases, head_calib_report = (
+                calibrate_head_for_quantized_encoder(
+                    full_weights,
+                    override_linear_ops,
+                    override_biases,
+                    clips,
+                    pieces,
+                    args.precision,
+                    q8_outliers=q8_outliers,
+                    q4_outliers=q4_outliers,
+                    cache_dir=cache_dir,
+                    ane_ln=ln_guard,
+                    seed=args.calib_seed,
+                )
+            )
+            n_cpu = write_cpu_head_tensors(cal_weights, cpu_head_path)
+            print(
+                f"Wrote calibrated {cpu_head_path} ({n_cpu} F32 tensors, "
+                f"breath_committed={head_calib_report['breath_committed']}, "
+                f"head_cma_committed={head_calib_report['head_cma_committed']})"
+            )
+        else:
+            n_cpu = write_cpu_head(safetensors_path, cpu_head_path)
+            print(f"Wrote {cpu_head_path} ({n_cpu} F32 tensors, {cpu_head_path.stat().st_size / 1e6:.1f} MB)")
+    else:
+        n_cpu = write_cpu_head(safetensors_path, cpu_head_path)
+        print(f"Wrote {cpu_head_path} ({n_cpu} F32 tensors, {cpu_head_path.stat().st_size / 1e6:.1f} MB)")
 
     plan_report: dict[str, object] = {}
+    if head_calib_report is not None:
+        plan_report["head_calibration"] = head_calib_report
 
     # (file stem, longest length, the lengths one model takes or None for that length alone)
     separate: list[tuple[str, int, tuple[int, ...] | None]] = [(f"encoder_t{t}", t, None) for t in BUCKETS]

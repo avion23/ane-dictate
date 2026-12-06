@@ -1164,10 +1164,53 @@ def test_build_encoder_model_threads_override_biases() -> None:
         ops = {op.name: op for op in mlmodel._mil_program.functions["main"].operations}
         assert np.array_equal(ops["enc"].bias.val, override_bias.astype(np.float16))
 
+
+def test_distill_quiet_stride_validation(tmp_path: Path) -> None:
+    from ane_weights.distill_ane import distill_parakeet_ane_q4
+
+    with pytest.raises(ValueError, match="quiet_train_stride"):
+        distill_parakeet_ane_q4(tmp_path, tmp_path / "out", corpus_dir=tmp_path, quiet_train_stride=0)
+
+
+def test_write_cpu_head_tensors_and_override_bias_validation(tmp_path: Path) -> None:
+    ct = pytest.importorskip("coremltools")
+    import parakeet_coreml
+
+    weights = _make_synthetic_parakeet_weights(seed=54, scale=0.02)
+    head_path = tmp_path / "cpu_head.safetensors"
+    n_written = parakeet_coreml.write_cpu_head_tensors(weights, head_path)
+    assert n_written > 0 and head_path.is_file()
+
+    bad = dict(weights)
+    bad["joint.joint_net.2.bias"] = np.array([np.nan], dtype=np.float32)
+    with pytest.raises(ValueError, match="non-finite CPU head tensor"):
+        parakeet_coreml.write_cpu_head_tensors(bad, tmp_path / "bad_head.safetensors")
+
     with pytest.raises(ValueError, match="unsupported bias key"):
         parakeet_coreml.build_encoder_model(
             weights,
             2,
             ct.target.iOS17,
             override_biases={"encoder.layers.0.self_attn.linear_q.bias": np.zeros(D_MODEL, dtype=np.float32)},
+        )
+
+
+def test_calibrate_head_for_quantized_encoder_resolves_imports_and_fails_loudly_without_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ane_weights.policy as policy
+    from ane_weights.gptq import calibrate_head_for_quantized_encoder
+
+    monkeypatch.setattr(policy, "default_cache_dir", lambda: tmp_path / "missing_cache")
+    with pytest.raises(FileNotFoundError, match="Post-GPTQ head calibration requires"):
+        calibrate_head_for_quantized_encoder(
+            base_weights={},
+            quantized_ops={},
+            bias_updates={},
+            clips=[],
+            pieces=["<blk>"],
+            mode="q4",
+            q8_outliers=set(),
+            q4_outliers=set(),
+            cache_dir=None,
         )
