@@ -905,6 +905,12 @@ def main() -> None:
         help="Random seed for --calibrate-head",
     )
     ap.add_argument(
+        "--head-calib-mode",
+        choices=["global", "full"],
+        default="global",
+        help="global: 8 global head DOFs (enc/pred scale + blank + 5 durations); full: + control pieces (default: global)",
+    )
+    ap.add_argument(
         "--calib-dir",
         default=None,
         help="Directory with manifest.json / .wav tree, path to manifest.json, or target dir to synthesize clips",
@@ -1024,6 +1030,7 @@ def main() -> None:
                     q4_outliers=q4_outliers,
                     cache_dir=cache_dir,
                     ane_ln=ln_guard,
+                    head_mode=args.head_calib_mode,
                     seed=args.calib_seed,
                 )
             )

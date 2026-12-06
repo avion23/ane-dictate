@@ -1202,6 +1202,18 @@ def test_calibrate_head_for_quantized_encoder_resolves_imports_and_fails_loudly_
     from ane_weights.gptq import calibrate_head_for_quantized_encoder
 
     monkeypatch.setattr(policy, "default_cache_dir", lambda: tmp_path / "missing_cache")
+    with pytest.raises(ValueError, match="head_mode must be"):
+        calibrate_head_for_quantized_encoder(
+            base_weights={},
+            quantized_ops={},
+            bias_updates={},
+            clips=[],
+            pieces=["<blk>"],
+            mode="q4",
+            q8_outliers=set(),
+            q4_outliers=set(),
+            head_mode="invalid",  # type: ignore[arg-type]
+        )
     with pytest.raises(FileNotFoundError, match="Post-GPTQ head calibration requires"):
         calibrate_head_for_quantized_encoder(
             base_weights={},

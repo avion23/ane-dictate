@@ -1245,7 +1245,9 @@ def calibrate_head_for_quantized_encoder(
     q4_outliers: set[str],
     cache_dir: Path | None = None,
     ane_ln: LnGuard = LnGuard.ALL,
-    cma_clips: int = 24,
+    head_mode: Literal["global", "full"] = "global",
+    cma_clips: int = 64,
+    quiet_stride: int = 4,
     max_evals: int = 600,
     max_abs_blank: float = 0.15,
     seed: int = 20261205,
@@ -1260,6 +1262,7 @@ def calibrate_head_for_quantized_encoder(
     post-GPTQ encoder activations adapts the TDT head specifically to that quantized representation, then
     re-quantizes only `joint.enc` in its deployed precision (`q8`/`fp16`) against the quantized encoder states.
     """
+    from ane_weights.audio import QUIET_SPEECH_RMS_DBFS, quiet_speech_copy
     from ane_weights.calibration import (
         TdtHead,
         build_calibration_set,
@@ -1277,6 +1280,9 @@ def calibrate_head_for_quantized_encoder(
         suppress_breath_subspace,
     )
 
+    if head_mode not in ("global", "full"):
+        raise ValueError(f"head_mode must be 'global' or 'full', got {head_mode!r}")
+
     root = Path(cache_dir) if cache_dir is not None else default_cache_dir()
     manifest = root / "neural_tts_train" / "manifest.json"
     if not manifest.is_file():
@@ -1289,10 +1295,20 @@ def calibrate_head_for_quantized_encoder(
     nonspeech = default_nonspeech_clips()
     wide = root / "calib_nonspeech_wide" / "manifest.json"
     if wide.is_file():
-        nonspeech += [c["audio"] for c in load_manifest_clips(wide, count=8, step=12)]
+        nonspeech += [c["audio"] for c in load_manifest_clips(wide, count=16, step=6)]
 
-    fit_clips = load_manifest_clips(manifest, start=0, count=cma_clips, step=2)
-    val_clips = load_manifest_clips(manifest, start=1, count=cma_clips, step=2)
+    def _with_quiet_copies(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if quiet_stride <= 0:
+            return items
+        quiet = [
+            {**item, "audio": quiet_speech_copy(item["audio"], rms_dbfs=QUIET_SPEECH_RMS_DBFS)}
+            for idx, item in enumerate(items)
+            if idx % quiet_stride == 0
+        ]
+        return items + quiet
+
+    fit_clips = _with_quiet_copies(load_manifest_clips(manifest, start=0, count=cma_clips, step=2))
+    val_clips = _with_quiet_copies(load_manifest_clips(manifest, start=1, count=cma_clips, step=2))
     fit_set = build_calibration_set(q_weights, fit_clips, nonspeech, ane_ln=ane_ln)
     val_set = build_calibration_set(q_weights, val_clips, nonspeech, ane_ln=ane_ln)
 
@@ -1322,7 +1338,11 @@ def calibrate_head_for_quantized_encoder(
             breath_committed = True
 
     # 2. Bounded CMA-ES head refinement strictly gated on fit + val.
-    token_ids = tuple(resolve_piece_ids(pieces, DEFAULT_CONTROL_PIECES).values())[: MAX_HEAD_DIM - 8]
+    token_ids = (
+        ()
+        if head_mode == "global"
+        else tuple(resolve_piece_ids(pieces, DEFAULT_CONTROL_PIECES).values())[: MAX_HEAD_DIM - 8]
+    )
     space = HeadParamSpace(token_ids=token_ids, max_abs_blank=max_abs_blank)
     outcome = refine_head(
         space,
