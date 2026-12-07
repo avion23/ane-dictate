@@ -118,6 +118,33 @@ def test_zero_silent_or_true_in_shell_scripts() -> None:
     assert not violations, "Silent fallback '|| true' found in scripts:\n" + "\n".join(violations)
 
 
+def test_markdown_relative_links_and_assets_exist() -> None:
+    md_link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)|src(?:set)?=\"([^\"]+)\"")
+    violations: list[str] = []
+    for md_path in sorted(REPO_ROOT.rglob("*.md")):
+        rel_parts = md_path.relative_to(REPO_ROOT).parts
+        if any(part.startswith((".", "build", "_deps")) for part in rel_parts):
+            continue
+        in_fence = False
+        for lineno, line in enumerate(md_path.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for m in md_link_re.finditer(line):
+                raw_target = (m.group(1) or m.group(2) or "").strip()
+                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                    continue
+                target_path = raw_target.split("#", 1)[0].split(" ", 1)[0]
+                if not target_path:
+                    continue
+                resolved = (md_path.parent / target_path).resolve()
+                if not resolved.exists():
+                    violations.append(f"{md_path.relative_to(REPO_ROOT)}:{lineno}: broken relative path '{raw_target}'")
+    assert not violations, "Broken relative Markdown/asset links:\n" + "\n".join(violations)
+
+
 def main() -> int:
     checks = [
         test_coding_rules_doc_exists,
@@ -126,6 +153,7 @@ def main() -> int:
         test_ios_shared_ane_layer_has_zero_private_ane_symbols,
         test_zero_fp32_ane_surface_calls_or_dead_f32_transpose,
         test_zero_silent_or_true_in_shell_scripts,
+        test_markdown_relative_links_and_assets_exist,
     ]
     for fn in checks:
         try:
@@ -133,7 +161,10 @@ def main() -> int:
         except AssertionError as exc:
             print(f"CODING_RULE FAILURE in {fn.__name__}: {exc}", file=sys.stderr)
             return 1
-    print("PASS CODING_RULES static verification (0 locks/mutexes/semaphores, DAG clean, binary16 surfaces, 0 '|| true')")
+    print(
+        "PASS CODING_RULES static verification "
+        "(0 locks/mutexes/semaphores, DAG clean, binary16 surfaces, 0 '|| true', valid links)"
+    )
     return 0
 
 

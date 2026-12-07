@@ -963,7 +963,10 @@ def main() -> None:
         "--head-calib-mode",
         choices=["global", "full"],
         default="global",
-        help="global: 8 global head DOFs (enc/pred scale + blank + 5 durations); full: + control pieces (default: global)",
+        help=(
+            "global: 8 global head DOFs (enc/pred scale + blank + 5 durations); "
+            "full: + control pieces (default: global)"
+        ),
     )
     ap.add_argument(
         "--calib-dir",

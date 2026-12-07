@@ -1,97 +1,84 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 274" width="760" height="274" fill="none" role="img" aria-label="ane-dictate live dictation data flow">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 284" width="760" height="284" fill="none" role="img" aria-label="Silence-gated 100 ms live dictation pipeline">
   <defs>
-    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8B949E"/>
+    <marker id="dfArr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#828E9E"/>
     </marker>
-    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#30D158"/>
+    <marker id="dfGreen" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2AD068"/>
     </marker>
-    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#58A6FF"/>
+    <marker id="dfBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2F8CFF"/>
     </marker>
   </defs>
 
-  <!-- Card -->
-  <rect x="0.5" y="0.5" width="759" height="273" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <rect x="0.5" y="0.5" width="759" height="283" rx="14" fill="#0B0E14" stroke="#242C3A" stroke-width="1"/>
+  <text x="24" y="31" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700">Silence-Gated Streaming Pipeline (LiveStream FSM)</text>
+  <text x="24" y="48" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5">100 ms event-driven hops · 5-phase VAD freezes ANE to 0% on pauses · monotone LocalAgreement-2</text>
 
-  <!-- Header -->
-  <text x="20" y="30" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, sans-serif" font-size="14" font-weight="600">Live Dictation Data Flow</text>
-  <text x="20" y="46" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">100 ms streaming ticks · monotone LocalAgreement-3 · zero clipboard touch</text>
+  <rect x="492" y="21" width="9" height="9" rx="2.5" fill="#2AD068"/>
+  <text x="505" y="29" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500">ANE (0% GPU)</text>
+  <rect x="590" y="21" width="9" height="9" rx="2.5" fill="#847BFF"/>
+  <text x="603" y="29" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500">NEON SDOT</text>
+  <rect x="680" y="21" width="9" height="9" rx="2.5" fill="#2F8CFF"/>
+  <text x="693" y="29" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500">UI / Cursor</text>
 
-  <!-- Legend -->
-  <rect x="524" y="21" width="9" height="9" rx="2" fill="#30D158"/>
-  <text x="537" y="29" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">ANE (0% GPU)</text>
-  <rect x="619" y="21" width="9" height="9" rx="2" fill="#7C7AFF"/>
-  <text x="632" y="29" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">CPU INT8</text>
-  <rect x="692" y="21" width="9" height="9" rx="2" fill="#0A84FF"/>
-  <text x="705" y="29" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">UI / OS</text>
+  <!-- Stage 1: 16 kHz Audio + SPSC -->
+  <rect x="20" y="74" width="114" height="60" rx="9" fill="#131924" stroke="#2A3446" stroke-width="1.2"/>
+  <text x="77" y="98" text-anchor="middle" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="650">16 kHz Capture</text>
+  <text x="77" y="114" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">80 Hz HPF · SPSC</text>
+  <text x="77" y="126" text-anchor="middle" fill="#596575" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">0 locks</text>
 
-  <!-- Row 1: Main streaming spine (y=72..130, center y=101) -->
-  <!-- 1. AudioQueue (x=20..128, w=108) -->
-  <rect x="20" y="72" width="108" height="58" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
-  <text x="74" y="96" text-anchor="middle" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">AudioQueue</text>
-  <text x="74" y="114" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">16 kHz · 40 ms</text>
+  <line x1="134" y1="104" x2="156" y2="104" stroke="#828E9E" stroke-width="1.4" marker-end="url(#dfArr)"/>
 
-  <!-- Arrow 1 -> 2 (gap 36px: 128..164) -->
-  <line x1="128" y1="101" x2="162" y2="101" stroke="#8B949E" stroke-width="1.4" marker-end="url(#arr)"/>
-  <text x="145" y="92" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">100 ms</text>
+  <!-- Stage 2: 5-Phase Silence Gate -->
+  <rect x="158" y="74" width="128" height="60" rx="9" fill="#131924" stroke="#2A3446" stroke-width="1.2"/>
+  <text x="222" y="96" text-anchor="middle" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="650">5-Phase Gate</text>
+  <text x="222" y="112" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">-60 dBFS · 90 Hz VAD</text>
+  <text x="222" y="125" text-anchor="middle" fill="#596575" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">adaptive floor</text>
 
-  <!-- 2. Speech Gate (x=164..264, w=100) -->
-  <rect x="164" y="72" width="100" height="58" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
-  <text x="214" y="96" text-anchor="middle" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">Speech Gate</text>
-  <text x="214" y="114" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">-40 dBFS RMS</text>
+  <line x1="286" y1="104" x2="310" y2="104" stroke="#2AD068" stroke-width="1.5" marker-end="url(#dfGreen)"/>
 
-  <!-- Arrow 2 -> 3 (gap 38px: 264..302) -->
-  <line x1="264" y1="101" x2="300" y2="101" stroke="#30D158" stroke-width="1.5" marker-end="url(#arr-green)"/>
-  <text x="282" y="92" text-anchor="middle" fill="#30D158" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">speech</text>
+  <!-- Stage 3: FastConformer ANE -->
+  <rect x="312" y="74" width="136" height="60" rx="9" fill="#0E2219" stroke="#2AD068" stroke-width="1.5"/>
+  <text x="380" y="96" text-anchor="middle" fill="#58E68C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="700">FastConformer ANE</text>
+  <text x="380" y="112" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">24 layers · T=32 / 112</text>
+  <text x="380" y="125" text-anchor="middle" fill="#58E68C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">binary16 IOSurface</text>
 
-  <!-- 3. Encoder (x=302..436, w=134) -->
-  <rect x="302" y="72" width="134" height="58" rx="8" fill="#102117" stroke="#30D158" stroke-width="1.5"/>
-  <text x="369" y="96" text-anchor="middle" fill="#30D158" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">Encoder (ANE)</text>
-  <text x="369" y="114" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">q8 · 6–13 ms · or MLX</text>
+  <line x1="448" y1="104" x2="468" y2="104" stroke="#828E9E" stroke-width="1.4" marker-end="url(#dfArr)"/>
 
-  <!-- Arrow 3 -> 4 (gap 22px: 436..458) -->
-  <line x1="436" y1="101" x2="456" y2="101" stroke="#8B949E" stroke-width="1.4" marker-end="url(#arr)"/>
+  <!-- Stage 4: TDT + BOS-Shield + Hotwords -->
+  <rect x="470" y="74" width="130" height="60" rx="9" fill="#19172B" stroke="#847BFF" stroke-width="1.5"/>
+  <text x="535" y="96" text-anchor="middle" fill="#B6B0FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="700">INT8 TDT Decoder</text>
+  <text x="535" y="112" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">BOS-shield · BPE trie</text>
+  <text x="535" y="125" text-anchor="middle" fill="#B6B0FF" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">1–2.5 ms P-core L2</text>
 
-  <!-- 4. TDT Decoder (x=458..582, w=124) -->
-  <rect x="458" y="72" width="124" height="58" rx="8" fill="#1A1829" stroke="#7C7AFF" stroke-width="1.5"/>
-  <text x="520" y="96" text-anchor="middle" fill="#B5B3FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">TDT Decoder</text>
-  <text x="520" y="114" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">CPU INT8 · 1–3 ms</text>
+  <line x1="600" y1="104" x2="620" y2="104" stroke="#828E9E" stroke-width="1.4" marker-end="url(#dfArr)"/>
 
-  <!-- Arrow 4 -> 5 (gap 22px: 582..604) -->
-  <line x1="582" y1="101" x2="602" y2="101" stroke="#8B949E" stroke-width="1.4" marker-end="url(#arr)"/>
+  <!-- Stage 5: LocalAgreement-2 -->
+  <rect x="622" y="74" width="118" height="60" rx="9" fill="#131924" stroke="#2A3446" stroke-width="1.2"/>
+  <text x="681" y="96" text-anchor="middle" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="650">Agreement-2</text>
+  <text x="681" y="112" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">240 ms right-horizon</text>
+  <text x="681" y="125" text-anchor="middle" fill="#596575" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">7.0 s trim window</text>
 
-  <!-- 5. LocalAgreement-2 (x=604..740, w=136) -->
-  <rect x="604" y="72" width="136" height="58" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
-  <text x="672" y="96" text-anchor="middle" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12" font-weight="600">LocalAgreement-2</text>
-  <text x="672" y="114" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">2-tick · 6 s window</text>
+  <!-- Bottom Row: HUD & Cursor Output -->
+  <rect x="130" y="198" width="308" height="60" rx="9" fill="#0F1D30" stroke="#2F8CFF" stroke-width="1.4"/>
+  <text x="284" y="222" text-anchor="middle" fill="#6BB0FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12" font-weight="700">300×38 Liquid Glass HUD / iOS Strip</text>
+  <text x="284" y="240" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5">20 Hz waveform · Inferno token confidence · zero layout shift</text>
 
-  <!-- Row 2: Outputs (y=190..248, height=58) -->
-  <!-- HUD box (x=136..446, w=310) -->
-  <rect x="136" y="190" width="310" height="58" rx="8" fill="#0F1C2E" stroke="#0A84FF" stroke-width="1.5"/>
-  <text x="291" y="214" text-anchor="middle" fill="#58A6FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12.5" font-weight="600">Liquid Glass HUD (NSPanel)</text>
-  <text x="291" y="232" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">5-bar waveform · preview · confidence · latency · ANE/MLX</text>
+  <rect x="468" y="198" width="272" height="60" rx="9" fill="#0E2219" stroke="#2AD068" stroke-width="1.4"/>
+  <text x="604" y="222" text-anchor="middle" fill="#58E68C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12" font-weight="700">Monotone Cursor Stream</text>
+  <text x="604" y="240" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5">300 ms word · 900 ms period · zero clipboard / backspace</text>
 
-  <!-- CGEvent Typing box (x=482..740, w=258) -->
-  <rect x="482" y="190" width="258" height="58" rx="8" fill="#102117" stroke="#30D158" stroke-width="1.5"/>
-  <text x="611" y="214" text-anchor="middle" fill="#30D158" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="12.5" font-weight="600">CGEvent Unicode Typing</text>
-  <text x="611" y="232" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10.5">Committed UTF-8 at cursor · zero clipboard</text>
+  <!-- Connectors -->
+  <path d="M 77 134 L 77 228 L 128 228" stroke="#2F8CFF" stroke-width="1.4" marker-end="url(#dfBlue)"/>
+  <text x="70" y="182" text-anchor="end" fill="#6BB0FF" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9.5">20 Hz RMS</text>
 
-  <!-- Connectors to Row 2 -->
-  <!-- AudioQueue -> HUD (20 Hz RMS) -->
-  <path d="M 74 130 L 74 219 L 134 219" stroke="#58A6FF" stroke-width="1.4" marker-end="url(#arr-blue)"/>
-  <text x="67" y="176" text-anchor="end" fill="#58A6FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">20 Hz</text>
-  <text x="67" y="189" text-anchor="end" fill="#58A6FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">RMS</text>
+  <line x1="222" y1="134" x2="222" y2="196" stroke="#596575" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#dfArr)"/>
+  <text x="230" y="168" fill="#828E9E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9.5">paused/settled: 0 ANE ops</text>
 
-  <!-- Speech Gate -> HUD (quiet, dashed) -->
-  <line x1="214" y1="130" x2="214" y2="188" stroke="#6E7681" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr)"/>
-  <text x="221" y="164" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">quiet (skip ASR)</text>
+  <path d="M 652 134 L 652 166 L 368 166 L 368 196" stroke="#2F8CFF" stroke-width="1.4" marker-end="url(#dfBlue)"/>
+  <text x="510" y="159" text-anchor="middle" fill="#6BB0FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">pending words + geometric decidedness</text>
 
-  <!-- LocalAgreement-2 -> HUD (pending tail + conf) -->
-  <path d="M 642 130 L 642 158 L 382 158 L 382 188" stroke="#58A6FF" stroke-width="1.4" marker-end="url(#arr-blue)"/>
-  <text x="512" y="152" text-anchor="middle" fill="#58A6FF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">pending tail + confidence</text>
-
-  <!-- LocalAgreement-2 -> CGEvent Typing (committed words) -->
-  <line x1="696" y1="130" x2="696" y2="188" stroke="#30D158" stroke-width="1.6" marker-end="url(#arr-green)"/>
-  <text x="688" y="176" text-anchor="end" fill="#30D158" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10" font-weight="500">committed words</text>
+  <line x1="704" y1="134" x2="704" y2="196" stroke="#2AD068" stroke-width="1.6" marker-end="url(#dfGreen)"/>
+  <text x="696" y="178" text-anchor="end" fill="#58E68C" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="600">committed UTF-8</text>
 </svg>

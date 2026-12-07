@@ -1206,8 +1206,8 @@ def test_distill_quiet_stride_validation(tmp_path: Path) -> None:
 
 def test_write_cpu_head_tensors_and_override_bias_validation(tmp_path: Path) -> None:
     ct = pytest.importorskip("coremltools")
-    from safetensors import safe_open
     import parakeet_coreml
+    from safetensors import safe_open
 
     weights = _make_synthetic_parakeet_weights(seed=54, scale=0.02)
     head_path = tmp_path / "cpu_head.safetensors"

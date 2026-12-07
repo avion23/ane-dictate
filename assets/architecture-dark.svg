@@ -1,101 +1,91 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 390" width="760" height="390" fill="none" role="img" aria-label="ane-dictate CMake static library dependency DAG">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 404" width="760" height="404" fill="none" role="img" aria-label="Enforced physical-border downward CMake module DAG">
   <defs>
-    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8B949E"/>
+    <marker id="dagArr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#828E9E"/>
     </marker>
   </defs>
 
-  <!-- Card -->
-  <rect x="0.5" y="0.5" width="759" height="389" rx="12" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <rect x="0.5" y="0.5" width="759" height="403" rx="14" fill="#0B0E14" stroke="#242C3A" stroke-width="1"/>
+  <text x="24" y="31" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="14.5" font-weight="700">Physical-Border Downward Module DAG</text>
+  <text x="24" y="48" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5">Mechanically enforced by test_coding_rules.py · 0 mutexes/locks · shared across macOS daemon and iOS Silba</text>
 
-  <!-- Header -->
-  <text x="20" y="30" fill="#F0F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, sans-serif" font-size="14" font-weight="600">Enforced CMake Module DAG</text>
-  <text x="20" y="46" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">10 static libraries · strictly acyclic · zero MLX dependency in default build</text>
+  <!-- Tier 1: CLI -> Daemon -> Platform -->
+  <rect x="24" y="66" width="204" height="44" rx="8" fill="#131924" stroke="#2A3446" stroke-width="1.2"/>
+  <text x="126" y="84" text-anchor="middle" fill="#F3F6FC" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">src/cli (ane-dictate)</text>
+  <text x="126" y="100" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">CLI composition root · download</text>
 
-  <!-- Tier 1: CLI -> Daemon -> Platform (y=64..106) -->
-  <rect x="20" y="64" width="210" height="42" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
-  <text x="125" y="82" text-anchor="middle" fill="#F0F6FC" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">ane-dictate (cli)</text>
-  <text x="125" y="97" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">main · model download</text>
+  <line x1="228" y1="88" x2="262" y2="88" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
 
-  <line x1="230" y1="85" x2="262" y2="85" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
+  <rect x="264" y="66" width="232" height="44" rx="8" fill="#131924" stroke="#2A3446" stroke-width="1.2"/>
+  <text x="380" y="84" text-anchor="middle" fill="#F3F6FC" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">dictate_daemon</text>
+  <text x="380" y="100" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">kqueue reactor · AF_UNIX · SessionFsm</text>
 
-  <rect x="264" y="64" width="232" height="42" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
-  <text x="380" y="82" text-anchor="middle" fill="#F0F6FC" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">dictate_daemon</text>
-  <text x="380" y="97" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">AF_UNIX IPC · kqueue · live FSM</text>
+  <line x1="496" y1="88" x2="530" y2="88" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
 
-  <line x1="496" y1="85" x2="528" y2="85" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
+  <rect x="532" y="66" width="204" height="44" rx="8" fill="#0F1D30" stroke="#2F8CFF" stroke-width="1.3"/>
+  <text x="634" y="84" text-anchor="middle" fill="#6BB0FF" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">dictate_platform</text>
+  <text x="634" y="100" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">CoreAudio · CGEventTap · HUD</text>
 
-  <rect x="530" y="64" width="210" height="42" rx="8" fill="#0F1C2E" stroke="#0A84FF" stroke-width="1.3"/>
-  <text x="635" y="82" text-anchor="middle" fill="#58A6FF" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">dictate_platform</text>
-  <text x="635" y="97" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">AudioQueue · CGEvent · HUD</text>
+  <line x1="380" y1="110" x2="380" y2="128" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
 
-  <!-- Arrow Daemon -> ASR -->
-  <line x1="380" y1="106" x2="380" y2="124" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
+  <!-- Tier 2: dictate_asr -->
+  <rect x="236" y="130" width="288" height="40" rx="8" fill="#131924" stroke="#2A3446" stroke-width="1.2"/>
+  <text x="380" y="147" text-anchor="middle" fill="#F3F6FC" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">dictate_asr</text>
+  <text x="380" y="162" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">Transcriber facade · quiet-point long-audio chunker</text>
 
-  <!-- Tier 2: ASR Facade (y=126..166) -->
-  <rect x="240" y="126" width="280" height="40" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
-  <text x="380" y="143" text-anchor="middle" fill="#F0F6FC" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="600">dictate_asr</text>
-  <text x="380" y="158" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">Transcriber facade · quiet-point chunking</text>
+  <path d="M 380 170 L 380 180 M 108 180 L 652 180" stroke="#828E9E" stroke-width="1.3"/>
+  <line x1="108" y1="180" x2="108" y2="190" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
+  <line x1="289" y1="180" x2="289" y2="190" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
+  <line x1="471" y1="180" x2="471" y2="190" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
+  <line x1="652" y1="180" x2="652" y2="190" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
 
-  <!-- Bus ASR -> 4 Backends -->
-  <path d="M 380 166 L 380 176" stroke="#8B949E" stroke-width="1.3"/>
-  <path d="M 105.5 176 L 654.5 176" stroke="#8B949E" stroke-width="1.3"/>
-  <line x1="105.5" y1="176" x2="105.5" y2="186" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
-  <line x1="288.5" y1="176" x2="288.5" y2="186" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
-  <line x1="471.5" y1="176" x2="471.5" y2="186" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
-  <line x1="654.5" y1="176" x2="654.5" y2="186" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
+  <!-- Tier 3: 4 Backends -->
+  <rect x="24" y="192" width="168" height="52" rx="8" fill="#0E2219" stroke="#2AD068" stroke-width="1.5"/>
+  <text x="108" y="210" text-anchor="middle" fill="#58E68C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">parakeet_ane</text>
+  <text x="108" y="225" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5">MIL 1.3 · MILBlob v2</text>
+  <text x="108" y="237" text-anchor="middle" fill="#58E68C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">macOS default · 0% GPU</text>
 
-  <!-- Tier 3: 4 Backends (y=188..242) -->
-  <rect x="20" y="188" width="171" height="54" rx="8" fill="#102117" stroke="#30D158" stroke-width="1.5"/>
-  <text x="105.5" y="205" text-anchor="middle" fill="#30D158" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" font-weight="600">parakeet_ane (default)</text>
-  <text x="105.5" y="220" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">MIL 1.3 · _ANEClient</text>
-  <text x="105.5" y="233" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">Accelerate · 0% GPU</text>
+  <rect x="205" y="192" width="168" height="52" rx="8" fill="#0E2219" stroke="#19B888" stroke-width="1.5"/>
+  <text x="289" y="210" text-anchor="middle" fill="#58E68C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">parakeet_coreml</text>
+  <text x="289" y="225" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5">Hybrid Q4/Q8 .mlmodelc</text>
+  <text x="289" y="237" text-anchor="middle" fill="#58E68C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">macOS + iOS App Store</text>
 
-  <rect x="203" y="188" width="171" height="54" rx="8" fill="#102117" stroke="#2EA043" stroke-width="1.4"/>
-  <text x="288.5" y="205" text-anchor="middle" fill="#56D364" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" font-weight="600">parakeet_coreml</text>
-  <text x="288.5" y="220" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">CoreML ANE · .mlmodelc</text>
-  <text x="288.5" y="233" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">CoreML.framework</text>
+  <rect x="387" y="192" width="168" height="52" rx="8" fill="#0F1D30" stroke="#2F8CFF" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <text x="471" y="210" text-anchor="middle" fill="#6BB0FF" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">parakeet_mlx</text>
+  <text x="471" y="225" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5">Metal GPU · C++20</text>
+  <text x="471" y="237" text-anchor="middle" fill="#828E9E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">optional 0.3 s CLI boot</text>
 
-  <rect x="386" y="188" width="171" height="54" rx="8" fill="#0F1C2E" stroke="#0A84FF" stroke-width="1.3" stroke-dasharray="4 3"/>
-  <text x="471.5" y="205" text-anchor="middle" fill="#58A6FF" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" font-weight="600">parakeet_mlx (optional)</text>
-  <text x="471.5" y="220" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">Metal GPU · MLX C++20</text>
-  <text x="471.5" y="233" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">optional C++20 module</text>
+  <rect x="568" y="192" width="168" height="52" rx="8" fill="#0E2219" stroke="#2AD068" stroke-width="1.2"/>
+  <text x="652" y="210" text-anchor="middle" fill="#58E68C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">dictate_whistle</text>
+  <text x="652" y="225" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5">80M Conformer · MIL 1.3</text>
+  <text x="652" y="237" text-anchor="middle" fill="#828E9E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="9">245 MB · 7 languages</text>
 
-  <rect x="569" y="188" width="171" height="54" rx="8" fill="#102117" stroke="#238636" stroke-width="1.3"/>
-  <text x="654.5" y="205" text-anchor="middle" fill="#56D364" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" font-weight="600">dictate_whistle</text>
-  <text x="654.5" y="220" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">MIL 1.3 · _ANEClient</text>
-  <text x="654.5" y="233" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">80M params · 7 langs</text>
+  <!-- Tier 4: Shared ASR + ANE + INT8 -->
+  <line x1="108" y1="244" x2="108" y2="266" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
+  <line x1="289" y1="244" x2="289" y2="266" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
+  <line x1="471" y1="244" x2="471" y2="266" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
+  <line x1="652" y1="244" x2="652" y2="266" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
 
-  <!-- Arrows Tier 3 -> Tier 4 -->
-  <line x1="105.5" y1="242" x2="105.5" y2="266" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
-  <path d="M 288.5 242 L 288.5 250 L 165 250 L 165 266" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
-  <path d="M 471.5 242 L 471.5 255 L 220 255 L 220 266" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
-  <path d="M 654.5 242 L 654.5 260 L 450 260 L 450 266" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
+  <rect x="24" y="268" width="228" height="44" rx="8" fill="#131924" stroke="#2A3446" stroke-width="1.2"/>
+  <text x="138" y="286" text-anchor="middle" fill="#F3F6FC" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11" font-weight="700">dictate_parakeet_core</text>
+  <text x="138" y="302" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5">mel STFT · TDT · Aho-Corasick hotwords</text>
 
-  <!-- Tier 4: Shared Primitives (y=268..310) -->
-  <rect x="20" y="268" width="230" height="42" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.2"/>
-  <text x="135" y="286" text-anchor="middle" fill="#F0F6FC" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="600">dictate_parakeet_core</text>
-  <text x="135" y="301" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">safetensors · mel · TDT decoder</text>
+  <rect x="266" y="268" width="228" height="44" rx="8" fill="#19172B" stroke="#847BFF" stroke-width="1.4"/>
+  <text x="380" y="286" text-anchor="middle" fill="#B6B0FF" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11" font-weight="700">dictate_int8 + dictate_ane</text>
+  <text x="380" y="302" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5">NEON vdotq_s32 · binary16 · safetensors</text>
 
-  <line x1="250" y1="289" x2="263" y2="289" stroke="#8B949E" stroke-width="1.3" marker-end="url(#a)"/>
+  <rect x="508" y="268" width="228" height="44" rx="8" fill="#0E2219" stroke="#19B888" stroke-width="1.3" stroke-dasharray="3.5 2.5"/>
+  <text x="622" y="286" text-anchor="middle" fill="#58E68C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11" font-weight="700">Silba (ane-dictate-ios)</text>
+  <text x="622" y="302" text-anchor="middle" fill="#C4CDD9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5">iOS App + Keyboard · ANE_DICTATE_COREML_ONLY</text>
 
-  <rect x="265" y="268" width="230" height="42" rx="8" fill="#1A1829" stroke="#7C7AFF" stroke-width="1.4"/>
-  <text x="380" y="286" text-anchor="middle" fill="#B5B3FF" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="600">dictate_int8</text>
-  <text x="380" y="301" text-anchor="middle" fill="#C9D1D9" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">NEON SDOT (vdotq_s32) · GCD</text>
+  <!-- Tier 5: Foundation Core -->
+  <line x1="138" y1="312" x2="138" y2="332" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
+  <line x1="380" y1="312" x2="380" y2="332" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
+  <line x1="622" y1="312" x2="622" y2="332" stroke="#828E9E" stroke-width="1.3" marker-end="url(#dagArr)"/>
 
-  <rect x="510" y="268" width="230" height="42" rx="8" fill="#161B22" stroke="#6E7681" stroke-width="1.3"/>
-  <text x="625" y="286" text-anchor="middle" fill="#F0F6FC" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="600">dictate_core (stdlib only)</text>
-  <text x="625" y="301" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">types · WAV/VAD · agreement · config</text>
+  <rect x="24" y="334" width="712" height="42" rx="8" fill="#131924" stroke="#828E9E" stroke-width="1.3"/>
+  <text x="380" y="352" text-anchor="middle" fill="#F3F6FC" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">dictate_core (C++17 standard library only · 0 Apple framework headers)</text>
+  <text x="380" y="368" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">LiveStream 5-phase silence-gating FSM · LocalAgreement-2 · wait-free SpscQueue · SampleWindow · 90 Hz VAD</text>
 
-  <!-- Companion tooling & private iOS companion repo (y=324..360) -->
-  <rect x="20" y="324" width="352" height="36" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.1" stroke-dasharray="3 3"/>
-  <text x="196" y="339" text-anchor="middle" fill="#C9D1D9" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" font-weight="600">python/ane_weights</text>
-  <text x="196" y="353" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">CoreML / MIL export · M2 ANE oracle · weight space</text>
-
-  <rect x="388" y="324" width="352" height="36" rx="8" fill="#161B22" stroke="#30363D" stroke-width="1.1" stroke-dasharray="3 3"/>
-  <text x="564" y="339" text-anchor="middle" fill="#C9D1D9" font-family="'SF Mono', ui-monospace, Menlo, monospace" font-size="10.5" font-weight="600">ane-dictate-ios (private repo)</text>
-  <text x="564" y="353" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="9.5">App Store iOS host app · src/ via git submodule</text>
-
-  <!-- Footer note -->
-  <text x="380" y="379" text-anchor="middle" fill="#6E7681" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="10">All upper modules depend on dictate_core · 6 CTest targets each link only the library under test</text>
+  <text x="380" y="393" text-anchor="middle" fill="#596575" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10">14 unit &amp; static coding-rule suites + python/ane_weights weight-space, GPTQ, BOS-shield &amp; M2+ ANE oracle suite</text>
 </svg>

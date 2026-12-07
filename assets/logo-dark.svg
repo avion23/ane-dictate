@@ -1,40 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 84" width="400" height="84" fill="none" role="img" aria-label="ane-dictate">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 430 88" width="430" height="88" fill="none" role="img" aria-label="ane-dictate">
   <defs>
-    <linearGradient id="iconBg" x1="32" y1="8" x2="32" y2="76" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#26282E"/>
-      <stop offset="100%" stop-color="#131418"/>
+    <linearGradient id="emblemBg" x1="12" y1="10" x2="76" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2430"/>
+      <stop offset="100%" stop-color="#0E1118"/>
     </linearGradient>
-    <linearGradient id="iconRim" x1="32" y1="8" x2="32" y2="76" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
-      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    <linearGradient id="aneWave" x1="0" y1="22" x2="0" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58E68C"/>
+      <stop offset="55%" stop-color="#19B888"/>
+      <stop offset="100%" stop-color="#2F8CFF"/>
     </linearGradient>
-    <linearGradient id="barFill" x1="0" y1="22" x2="0" y2="62" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#D4D8E2"/>
-    </linearGradient>
-    <filter id="softShadow" x="-16%" y="-12%" width="132%" height="140%">
-      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000000" flood-opacity="0.45"/>
+    <filter id="logoShadow" x="-16%" y="-16%" width="132%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000000" flood-opacity="0.48"/>
     </filter>
   </defs>
-
-  <!-- Squircle emblem -->
-  <g filter="url(#softShadow)">
-    <rect x="10" y="10" width="64" height="64" rx="16" fill="url(#iconBg)"/>
-    <rect x="10.5" y="10.5" width="63" height="63" rx="15.5" stroke="url(#iconRim)" stroke-width="1"/>
+  <g filter="url(#logoShadow)">
+    <rect x="12" y="12" width="64" height="64" rx="16" fill="url(#emblemBg)"/>
+    <rect x="12.5" y="12.5" width="63" height="63" rx="15.5" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1"/>
   </g>
-
-  <!-- Live red recording indicator -->
-  <circle cx="24" cy="42" r="3.4" fill="#FF453A"/>
-
-  <!-- 5-bar symmetric RMS waveform -->
-  <rect x="33.5" y="36" width="3.6" height="12" rx="1.8" fill="url(#barFill)" opacity="0.72"/>
-  <rect x="40.5" y="29" width="3.6" height="26" rx="1.8" fill="url(#barFill)" opacity="0.90"/>
-  <rect x="47.5" y="23" width="3.6" height="38" rx="1.8" fill="url(#barFill)"/>
-  <rect x="54.5" y="29" width="3.6" height="26" rx="1.8" fill="url(#barFill)" opacity="0.90"/>
-  <rect x="61.5" y="36" width="3.6" height="12" rx="1.8" fill="url(#barFill)" opacity="0.72"/>
-
-  <!-- Wordmark -->
-  <text x="92" y="45" fill="#F5F7FA" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="34" font-weight="650" letter-spacing="-1.1">ane-dictate</text>
-  <text x="93" y="64" fill="#8E96A4" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" letter-spacing="0.4">Native local live dictation for Apple silicon</text>
+  <circle cx="25.5" cy="44" r="3.3" fill="#FF4D42"/>
+  <rect x="34.5" y="37" width="3.6" height="14" rx="1.8" fill="url(#aneWave)" opacity="0.78"/>
+  <rect x="41.5" y="29" width="3.6" height="30" rx="1.8" fill="url(#aneWave)" opacity="0.92"/>
+  <rect x="48.5" y="23" width="3.6" height="42" rx="1.8" fill="url(#aneWave)"/>
+  <rect x="55.5" y="31" width="3.6" height="26" rx="1.8" fill="url(#aneWave)" opacity="0.92"/>
+  <rect x="62.5" y="38" width="3.6" height="12" rx="1.8" fill="url(#aneWave)" opacity="0.78"/>
+  <text x="94" y="46" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="33" font-weight="700" letter-spacing="-0.9">ane-dictate</text>
+  <text x="95" y="66" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12.5" font-weight="500" letter-spacing="0.2">Neural Engine speech recognition for Apple silicon · 0% GPU</text>
 </svg>

@@ -1210,6 +1210,40 @@ int main() {
         expect(second.typed + last.text(), " d e", "onset: the words after the pause are typed");
     }
 
+    {
+        // Pre-word-pause silence freezing: once held words already have LocalAgreement-2 confirmation, silent hops in
+        // [150 ms, 300 ms) skip redundant ANE ticks, then run at the 300 ms word_pause boundary and freeze again.
+        LiveStream ls;
+        std::vector<float> audio(stream_rate * 4, 0.f);
+        for (size_t i = 0; i < stream_rate * 3; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+        std::string settled;
+        const std::vector<Word> good{
+            {"alpha", 4000, 14000, 0.9f},
+            {"beta", 16000, 30000, 0.9f},
+            {"gamma", 32000, 47000, 0.9f},
+        };
+        auto plan = ls.plan_tick(audio.data(), stream_rate * 3, settled);
+        expect(plan.action == LiveStream::Action::run_words ? "run" : "skip", "run", "pre-pause: speech end runs");
+        ls.apply_words(audio.data(), stream_rate * 3, good, plan.hold_words);
+        // 100 ms silence (< 150 ms gate_span): confirms run=2 on held word 'gamma'.
+        plan = ls.plan_tick(audio.data(), stream_rate * 3 + 1600, settled);
+        expect(plan.action == LiveStream::Action::run_words ? "run" : "skip", "run", "pre-pause: 100 ms confirms run=2");
+        expect(ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, plan.hold_words), "alpha beta",
+               "pre-pause: agreed prefix committed");
+        // 200 ms silence (>= 150 ms gate_span, < 300 ms word_pause, pending_runs == [2]): frozen!
+        plan = ls.plan_tick(audio.data(), stream_rate * 3 + 3200, settled);
+        expect(plan.action == LiveStream::Action::skip ? "skip" : "run", "skip",
+               "pre-pause: 200 ms silent hop with agreed pending freezes ANE");
+        // 300 ms silence (== word_pause): runs hold_words=0 to commit 'gamma' and enter Phase::paused.
+        plan = ls.plan_tick(audio.data(), stream_rate * 3 + 4800, settled);
+        expect(plan.action == LiveStream::Action::run_words && plan.hold_words == 0 ? "pause_run" : "other",
+               "pause_run", "pre-pause: 300 ms word_pause flushes held word");
+        expect(ls.apply_words(audio.data(), stream_rate * 3 + 4800, good, plan.hold_words), " gamma",
+               "pre-pause: word_pause types held word");
+        expect(ls.phase() == LiveStream::Phase::paused ? "paused" : "other", "paused", "pre-pause: enters Phase::paused");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

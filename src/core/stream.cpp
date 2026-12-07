@@ -560,6 +560,14 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
             phase_ = Phase::speech;
         }
         active_speech_ = !trailing_silence(window, window_len, word_pause);
+        // Freeze redundant pre-word-pause ANE ticks (`150..299 ms` silence) once every held word already has
+        // LocalAgreement-2 confirmation and zero speech arrived since `last_eval_end_`.
+        if (active_speech_ && eval_rel > 0 && unaligned_ticks_ == 0 && !tail_dropped_ &&
+            std::all_of(agreement_.pending_runs.begin(), agreement_.pending_runs.end(),
+                        [](uint32_t runs) { return runs >= active_agreement; }) &&
+            trailing_silence(window, window_len, std::max(gate_span, unheard))) {
+            return {};
+        }
     }
 
     if (window_len > window_limit) {

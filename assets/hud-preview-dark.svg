@@ -1,40 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 116" width="680" height="116" fill="none" role="img" aria-label="ane-dictate floating Liquid Glass HUD preview">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 122" width="680" height="122" fill="none" role="img" aria-label="ane-dictate floating 300x38 Liquid Glass HUD">
   <defs>
-    <linearGradient id="pillBgD" x1="340" y1="18" x2="340" y2="56" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2A2D35" stop-opacity="0.94"/>
-      <stop offset="100%" stop-color="#191B20" stop-opacity="0.96"/>
+    <linearGradient id="hudBg" x1="340" y1="18" x2="340" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#232834" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#141820" stop-opacity="0.98"/>
     </linearGradient>
-    <linearGradient id="pillRimD" x1="340" y1="18" x2="340" y2="56" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
-      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    <linearGradient id="hudRim" x1="340" y1="18" x2="340" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
     </linearGradient>
-    <filter id="pillShadowD" x="-10%" y="-40%" width="120%" height="240%">
-      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.55"/>
+    <filter id="hudShadow" x="-12%" y="-40%" width="124%" height="240%">
+      <feDropShadow dx="0" dy="10" stdDeviation="11" flood-color="#000000" flood-opacity="0.48"/>
     </filter>
   </defs>
-
-  <!-- Floating Liquid Glass HUD capsule: one row, 300x38 at x=190, y=18 -->
-  <g filter="url(#pillShadowD)">
-    <rect x="190" y="18" width="300" height="38" rx="19" fill="url(#pillBgD)"/>
-    <rect x="190.5" y="18.5" width="299" height="37" rx="18.5" stroke="url(#pillRimD)" stroke-width="1"/>
+  <g filter="url(#hudShadow)">
+    <rect x="190" y="18" width="300" height="38" rx="19" fill="url(#hudBg)"/>
+    <rect x="190.5" y="18.5" width="299" height="37" rx="18.5" stroke="url(#hudRim)" stroke-width="1"/>
   </g>
-
-  <!-- Zone 1: 5-bar level, 4..22 pt tall around x=220.5; the tint is the model's decidedness (green: decided) -->
-  <rect x="207" y="33.0" width="3" height="8" rx="1.5" fill="#30D158" opacity="0.95"/>
-  <rect x="213" y="30.0" width="3" height="14" rx="1.5" fill="#30D158" opacity="0.95"/>
-  <rect x="219" y="27.0" width="3" height="20" rx="1.5" fill="#30D158" opacity="0.95"/>
-  <rect x="225" y="30.0" width="3" height="14" rx="1.5" fill="#30D158" opacity="0.95"/>
-  <rect x="231" y="33.0" width="3" height="8" rx="1.5" fill="#30D158" opacity="0.95"/>
-
-  <!-- Zone 2: fixed 228 pt text viewport (x=246..474): typed words muted, pending words toned by confidence, the
-       word still settling underlined -->
-  <text xml:space="preserve" x="246" y="41.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="500"><tspan fill="#F5F7FA" fill-opacity="0.58">recognition on </tspan><tspan fill="#F5F7FA">Apple </tspan><tspan fill="#FFC747" text-decoration="underline">silicon</tspan><tspan fill="#0A84FF"> ·</tspan></text>
-
-  <!-- Two engineering callouts underneath -->
-  <line x1="220.5" y1="66" x2="220.5" y2="81" stroke="#6E7681" stroke-width="1" stroke-dasharray="2 2"/>
-  <text x="220.5" y="96" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">Level · decidedness tint</text>
-
-  <line x1="420" y1="66" x2="420" y2="81" stroke="#6E7681" stroke-width="1" stroke-dasharray="2 2"/>
-  <text x="420" y="96" text-anchor="middle" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, sans-serif" font-size="11">Fixed 300×38 capsule · confidence-toned words</text>
+  <rect x="207" y="33" width="3" height="8" rx="1.5" fill="#2AD068"/>
+  <rect x="213" y="29.5" width="3" height="15" rx="1.5" fill="#2AD068"/>
+  <rect x="219" y="26" width="3" height="22" rx="1.5" fill="#2AD068"/>
+  <rect x="225" y="29.5" width="3" height="15" rx="1.5" fill="#2AD068"/>
+  <rect x="231" y="33" width="3" height="8" rx="1.5" fill="#2AD068"/>
+  <text xml:space="preserve" x="245" y="41.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="13" font-weight="500"><tspan fill="#F3F6FC" fill-opacity="0.56">streaming live on </tspan><tspan fill="#F3F6FC">Neural </tspan><tspan fill="#F5B73B" text-decoration="underline">Engine</tspan><tspan fill="#2F8CFF"> ·</tspan></text>
+  <line x1="219" y1="64" x2="219" y2="82" stroke="#596575" stroke-width="1" stroke-dasharray="2.5 2.5"/>
+  <text x="219" y="97" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="500">20 Hz RMS · decidedness tint</text>
+  <line x1="406" y1="64" x2="406" y2="82" stroke="#596575" stroke-width="1" stroke-dasharray="2.5 2.5"/>
+  <text x="406" y="97" text-anchor="middle" fill="#828E9E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="500">Fixed 300×38 capsule · committed vs. confidence-toned pending tail</text>
 </svg>
