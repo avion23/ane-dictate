@@ -32,7 +32,7 @@ constexpr char default_backend[] = "parakeet-ane";
 
 constexpr char usage[] =
     "usage: ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey]\n"
-    "       ane-dictate download [--stock] [--allow-metered] [--model DIR]\n"
+    "       ane-dictate download [--backend B] [--precision P] [--stock] [--allow-metered] [--model DIR]\n"
     "       ane-dictate doctor [--socket PATH]\n"
     "       ane-dictate start|abort|status [--socket PATH]\n"
     "       ane-dictate stop [--socket PATH] [--lang LANG]\n"
@@ -44,8 +44,8 @@ constexpr char usage[] =
     "  Local live dictation on Apple silicon. 'serve' keeps the speech model warm and records the microphone\n"
     "  between 'start' and 'stop'. Unless --no-hotkey, F18 or Ctrl+Cmd+D toggles live dictation typed at the\n"
     "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches the ANE-tuned\n"
-    "  Parakeet TDT 0.6B v3 weights over unmetered Wi-Fi (pass --stock for upstream, --allow-metered for Hotspot/cellular).\n"
-    "  'doctor' checks models, daemon, and Accessibility.\n"
+    "  Parakeet TDT 0.6B v3 CoreML Q4 bundle over unmetered Wi-Fi (pass --backend parakeet-ane for raw safetensors,\n"
+    "  --stock for upstream, --allow-metered for Hotspot/cellular). 'doctor' checks models, daemon, and Accessibility.\n"
     "  'transcribe' writes the transcript of every recording it is given: WAV, M4A, MP3, FLAC, CAF, AIFF and whatever\n"
     "  else Core Audio decodes, of any length (hours of audio take the memory of seconds), and every audio file of\n"
     "  a directory (-r, --recursive: and of the directories below it). --format: txt (default; a paragraph a line),\n"
@@ -105,7 +105,7 @@ struct Spec {
 };
 constexpr Spec specs[] = {
     {"serve", Command::serve, model | socket | lang | no_hotkey | backend | precision | vocab},
-    {"download", Command::download, model | stock | allow_metered},
+    {"download", Command::download, model | backend | precision | stock | allow_metered},
     {"doctor", Command::doctor, socket},
     {"start", Command::start, socket},
     {"stop", Command::stop, socket | lang},
@@ -250,13 +250,22 @@ Args parse(int argc, char **argv) {
             }
         }
         const bool q4_installed = !probe_parakeet_dir.empty() && has_coreml_bundle(probe_parakeet_dir, "q4");
-        const std::string auto_backend = q4_installed ? "parakeet-coreml" : default_backend;
-        const std::string backend_fallback = a.config.backend.value_or(auto_backend);
+        const std::string auto_backend =
+            (a.command == Command::download) ? (a.stock ? "parakeet-ane" : "parakeet-coreml")
+                                             : (q4_installed ? "parakeet-coreml" : default_backend);
+        const std::string backend_fallback =
+            (a.command == Command::download && a.stock) ? auto_backend : a.config.backend.value_or(auto_backend);
         const auto backend_choice = dictate::parse_backend(
             a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
         if (!backend_choice)
             throw Usage("--backend expects parakeet-ane, parakeet-coreml, parakeet-mlx or whistle");
         a.backend = *backend_choice;
+        if (a.command == Command::download) {
+            if (a.backend == dictate::Backend::whistle)
+                throw Usage("whistle weights are exported with export/whistle/export.py, not 'ane-dictate download'");
+            if (a.stock && a.backend == dictate::Backend::parakeet_coreml)
+                throw Usage("--stock applies only to raw safetensors (--backend parakeet-ane or parakeet-mlx)");
+        }
         if (a.backend == dictate::Backend::whistle) {
             if (!a.precision_name.empty())
                 throw Usage("--precision applies only to Parakeet backends");
@@ -340,34 +349,39 @@ void doctor(const Args &a) {
     std::printf("binary:        %s\n", dictate::executable_path().c_str());
     std::printf("config:        %s (%s)\n", a.config.path.empty() ? "(none)" : a.config.path.c_str(),
                 a.config.loaded ? "loaded" : "not set, using defaults");
-#ifdef ANE_DICTATE_MLX
-    std::printf(
-        "backends:      parakeet-ane (ANE + CPU INT8, 0%% GPU, default), parakeet-coreml (CoreML ANE + CPU INT8), "
-        "parakeet-mlx (MLX GPU + CPU INT8), whistle (ANE + CPU INT8)\n");
-#else
-    std::printf(
-        "backends:      parakeet-ane (ANE + CPU INT8, 0%% GPU, default), parakeet-coreml (CoreML ANE + CPU INT8), "
-        "whistle (ANE + CPU INT8; built without MLX)\n");
-#endif
     const fs::path parakeet_dir = default_model_dir("parakeet");
-    const bool has_parakeet =
-        fs::exists(parakeet_dir / "model.safetensors") && fs::exists(parakeet_dir / "tokenizer.vocab");
-    std::printf("parakeet:      %s (%s)\n",
-                has_parakeet ? model_origin(parakeet_dir) : "missing — run 'ane-dictate download'",
-                parakeet_dir.c_str());
     std::string coreml_ready;
-    for (const char *p : {"q8", "q4"}) {
+    bool has_q4 = false;
+    for (const char *p : {"q4", "q8"}) {
         const fs::path cdir = parakeet_dir / (std::string("coreml_") + p);
-        if (fs::exists(cdir / "encoder.mlmodelc") ||
-            (fs::exists(cdir / "encoder_t32.mlmodelc") && fs::exists(cdir / "encoder_t112.mlmodelc"))) {
+        if (fs::exists(cdir / "encoder.mlmodelc") || fs::exists(cdir / "encoder_t112.mlmodelc")) {
             if (!coreml_ready.empty())
                 coreml_ready += ", ";
             coreml_ready += p;
+            if (std::strcmp(p, "q4") == 0)
+                has_q4 = true;
         }
     }
+#ifdef ANE_DICTATE_MLX
+    std::printf("backends:      parakeet-coreml (CoreML ANE + CPU INT8, 0%% GPU%s), "
+                "parakeet-ane (raw MIL ANE + CPU INT8, 0%% GPU%s), "
+                "parakeet-mlx (MLX GPU + CPU INT8), whistle (ANE + CPU INT8)\n",
+                has_q4 ? ", default" : "", has_q4 ? "" : ", default");
+#else
+    std::printf("backends:      parakeet-coreml (CoreML ANE + CPU INT8, 0%% GPU%s), "
+                "parakeet-ane (raw MIL ANE + CPU INT8, 0%% GPU%s), "
+                "whistle (ANE + CPU INT8; built without MLX)\n",
+                has_q4 ? ", default" : "", has_q4 ? "" : ", default");
+#endif
     std::printf("coreml:        %s (%s)\n",
-                coreml_ready.empty() ? "not exported (optional — run 'export/parakeet_coreml.py')"
-                                     : ("ready [" + coreml_ready + "]").c_str(),
+                coreml_ready.empty() ? "missing — run 'ane-dictate download'" : ("ready [" + coreml_ready + "]").c_str(),
+                parakeet_dir.c_str());
+    const bool has_parakeet =
+        fs::exists(parakeet_dir / "model.safetensors") && fs::exists(parakeet_dir / "tokenizer.vocab");
+    std::printf("parakeet:      %s (%s)\n",
+                has_parakeet ? model_origin(parakeet_dir)
+                             : (coreml_ready.empty() ? "missing — run 'ane-dictate download --backend parakeet-ane'"
+                                                     : "optional (for parakeet-ane / parakeet-mlx)"),
                 parakeet_dir.c_str());
     const fs::path whistle_dir = default_model_dir("model");
     const bool has_whistle =
@@ -455,7 +469,10 @@ int main(int argc, char **argv) try {
         std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
         return 0;
     case Command::download:
-        dictate::download_parakeet(a.model, a.stock, a.allow_metered);
+        if (a.backend == dictate::Backend::parakeet_coreml)
+            dictate::download_parakeet_coreml(a.model, a.precision, a.allow_metered);
+        else
+            dictate::download_parakeet(a.model, a.stock, a.allow_metered);
         return 0;
     case Command::doctor:
         doctor(a);

@@ -98,6 +98,34 @@ int main() {
           "stock URL pins immutable commit revision");
     check(exclude_from_backup(sha_abc), "sets NSURLIsExcludedFromBackupKey on downloaded file");
 
+    // Pinned CoreML Q4 / Q8 bundle manifests & structural completeness checks.
+    const auto &q4_assets = coreml_bundle_assets(Precision::q4);
+    const auto &q8_assets = coreml_bundle_assets(Precision::q8);
+    check(q4_assets.size() == 13 && q8_assets.size() == 13, "CoreML Q4 and Q8 manifests each pin 13 files");
+    check(q4_assets[0].expected_bytes == 43606316ULL, "CoreML Q4 pins F16 BOS-shield cpu_head.safetensors (43.6 MB)");
+    for (const auto &asset : q4_assets) {
+        check(asset.expected_bytes > 0 && std::string(asset.expected_sha256).size() == 64,
+              "every CoreML Q4 asset has non-zero byte length and 64-hex SHA-256");
+    }
+    const auto mil_path = (dir / "test.mil").string();
+    write_file(mil_path, "program(1.3) { func main<ios18>() {} }\n");
+    check(mil_complete(mil_path), "valid MIL 1.3 program passes mil_complete");
+    write_file(mil_path, "<!DOCTYPE html>error");
+    check(!mil_complete(mil_path), "HTML error response fails mil_complete");
+
+    const auto mock_bundle = dir / "coreml_q4";
+    check(!coreml_bundle_complete(mock_bundle.string(), Precision::q4), "missing CoreML bundle is not complete");
+    std::filesystem::create_directories(mock_bundle / "encoder.mlmodelc" / "weights");
+    write_file(mock_bundle / "cpu_head.safetensors", safetensors(header, 20));
+    write_file(mock_bundle / "tokenizer.vocab", "<unk>\t0\n\xe2\x96\x81the\t-3.2\n");
+    write_file(mock_bundle / "encoder.mlmodelc" / "model.mil", "program(1.3) { func main<ios18>() {} }\n");
+    write_file(mock_bundle / "encoder.mlmodelc" / "weights" / "weight.bin", "weights");
+    check(coreml_bundle_complete(mock_bundle.string(), Precision::q4),
+          "shared encoder.mlmodelc bundle passes structural completeness");
+    write_file(mock_bundle / "encoder.mlmodelc" / "weights" / "weight.bin", "");
+    check(!coreml_bundle_complete(mock_bundle.string(), Precision::q4),
+          "empty weight.bin fails structural completeness");
+
     std::filesystem::remove_all(dir);
     if (failures)
         return EXIT_FAILURE;

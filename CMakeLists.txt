@@ -42,7 +42,7 @@ else()
     WORKING_DIRECTORY "${ane_native_SOURCE_DIR}" RESULT_VARIABLE ane_native_apply_result ERROR_VARIABLE ane_native_apply_error)
   if(NOT ane_native_apply_result EQUAL 0)
     message(FATAL_ERROR "ane-native: patches/ane-native-v0.2.0.patch neither applies to ${ane_native_SOURCE_DIR} nor is "
-      "already applied there (expected upstream v0.2.0, dccd647):\n${ane_native_apply_error}")
+      "already applied there (expected upstream paoloanzn/ane-native 68e7e97 or v0.2.0):\n${ane_native_apply_error}")
   endif()
   message(STATUS "ane-native: applied patches/ane-native-v0.2.0.patch")
 endif()

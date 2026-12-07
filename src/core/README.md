@@ -1,7 +1,7 @@
 # Core Streaming & Audio Primitives (`src/core/`)
 
 ## What
-Platform-free C++20 core compiled into every target (macOS daemon/CLI and `ane-dictate-ios` via `submodules/ane-dictate`): unified audio constants ([`audio_constants.hpp`](audio_constants.hpp)), WAV I/O + VAD ([`audio_io.hpp`](audio_io.hpp)), rolling sample buffer ([`sample_window.hpp`](sample_window.hpp)), live stabilization FSM ([`stream.hpp`](stream.hpp)), config ([`config.hpp`](config.hpp)), transcript formatters ([`transcript.hpp`](transcript.hpp)), and domain types ([`types.hpp`](types.hpp)).
+Platform-free C++17 core compiled into every target (macOS daemon/CLI and `ane-dictate-ios` via `submodules/ane-dictate`): unified audio constants ([`audio_constants.hpp`](audio_constants.hpp)), WAV I/O + VAD ([`audio_io.hpp`](audio_io.hpp)), rolling sample buffer ([`sample_window.hpp`](sample_window.hpp)), live stabilization FSM ([`stream.hpp`](stream.hpp)), config ([`config.hpp`](config.hpp)), transcript formatters ([`transcript.hpp`](transcript.hpp)), and domain types ([`types.hpp`](types.hpp)).
 
 ## Why
 Keeping the streaming state machine, pause gating, and sample window math pure C++ (no AppKit/AudioToolbox/CoreML dependencies) lets the daemon, `eval-stream`, and iOS app execute identical logic and run fast unit verification under TSan/Release.

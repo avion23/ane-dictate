@@ -389,7 +389,7 @@ uv run --python 3.12 --script export/parakeet_coreml.py \
   --precision q8
 ```
 
-*(Supports `--precision {q8,q4}`, `--buckets {shared,separate}`, `--out`, and `--no-compile`.)*
+*(Supports `--precision {q8,q4}`, `--q4-policy {legacy,hybrid}`, `--buckets {shared,separate}`, `--gptq`, `--calibrate-head`, `--fast-ane`, `--ln-guard {all,l0,none}`, `--out`, and `--no-compile`.)*
 
 ### 6.4 Acknowledgments, References & Source Map
 
@@ -397,7 +397,7 @@ The hardware arithmetic model and fixed-point safeguard rules in this repository
 
 * **José Ignacio Naranjo** — [*Rebuilding the M2 Neural Engine's Arithmetic on a $25 FPGA*](https://joseignacio.vercel.app/m2-neural-engine-fpga) and [`123-code/Apple-Neural-Engine`](https://github.com/123-code/Apple-Neural-Engine) (`docs/numerics.md`, `oracle/m2_mac.py`), which established the M2 `2^-16` fixed-point product grid, `32`-bit accumulator, sticky `±32,768` saturation latch, ties-away-from-zero rounding, and activation LUT characterizations.
 * **Spencer H. Bryngelson** — [*Apple Neural Engine: Architecture, Programming, and Performance* (`arXiv:2606.22283`)](https://arxiv.org/abs/2606.22283), which documented the ANE compute/planar/DMA architecture, Mach-O `0xbeefface` dispatch stack, M1 Radix-4 datapath, SRAM footprint behavior, and CoreML cost-planner constraints.
-* **Paolo Anzini** — [`paoloanzn/ane-native`](https://github.com/paoloanzn/ane-native), the upstream C++ `_ANEInMemoryModel` / `_ANEClient` wrapper pinned at `v0.2.0` (`dccd647`).
+* **Paolo Anzini** — [`paoloanzn/ane-native`](https://github.com/paoloanzn/ane-native), the upstream C++ `_ANEInMemoryModel` / `_ANEClient` wrapper pinned at `68e7e97` with [`patches/ane-native-v0.2.0.patch`](../patches/ane-native-v0.2.0.patch).
 * **Repository Implementations:**
   * [`python/ane_weights/ane_oracle.py`](../python/ane_weights/ane_oracle.py) — M2+ fixed-point oracle & LayerNorm/Q8/`dw_conv` auditors
   * [`python/ane_weights/audit_ane.py`](../python/ane_weights/audit_ane.py) — End-to-end utterance & stress-clip ANE audit driver
@@ -406,5 +406,5 @@ The hardware arithmetic model and fixed-point safeguard rules in this repository
   * [`src/asr/parakeet/parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp) — Direct `MILBlob v2` builder, MIL safeguards & `_ANEClient` encoder
   * [`src/asr/parakeet/parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm) — Public `CoreML.framework` ANE runtime
   * [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) — P-core L2 NEON `vdotq_s32` TDT LSTM & joint decoder
-  * [`src/core/stream.cpp`](../src/core/stream.cpp) & [`src/platform/hud.mm`](../src/platform/hud.mm) — `80 Hz` HPF / VAD gating & session QoS
+  * [`src/core/stream.cpp`](../src/core/stream.cpp) & [`src/platform/hud.mm`](../src/platform/hud.mm) — `~90 Hz` speech-band VAD gating & session QoS
   * `Bridge/AneDictateBridge.mm` in the private `ane-dictate-ios` companion repository — Host-app iOS CoreML execution bridge

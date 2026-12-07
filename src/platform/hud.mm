@@ -385,7 +385,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                 reduce_motion ? cur_frame : NSOffsetRect(cur_frame, 0.0, 4.0);
             auto self = shared_from_this();
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                ctx.duration = 0.14;
+                ctx.duration = reduce_motion ? 0.0 : 0.14;
                 ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.4f :0.0f :1.0f :1.0f];
                 self->panel.animator.alphaValue = 0.0;
                 if (!reduce_motion)
@@ -445,7 +445,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
             }
 
             [CATransaction begin];
-            [CATransaction setAnimationDuration:0.10];
+            [CATransaction setAnimationDuration:(reduce_motion ? 0.0 : 0.10)];
             if (next == HudState::listening) {
                 for (size_t i = 0; i < bar_count; ++i)
                     bars[i].opacity = 1.0f;
@@ -509,7 +509,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
             [panel orderFrontRegardless];
             [panel invalidateShadow];
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                ctx.duration = 0.16;
+                ctx.duration = reduce_motion ? 0.0 : 0.16;
                 ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
                 panel.animator.alphaValue = 1.0;
                 if (!reduce_motion)
@@ -517,6 +517,19 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
             }];
         } else {
             [panel orderFrontRegardless];
+        }
+
+        if (state_changed) {
+            NSString *ax_val = live ? label.stringValue : status;
+            [panel setAccessibilityValue:(ax_val ? ax_val : @"")];
+            if (next == HudState::error && status.length > 0) {
+                NSDictionary *info = @{
+                    NSAccessibilityAnnouncementKey : status,
+                    NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh),
+                };
+                NSAccessibilityPostNotificationWithUserInfo(NSApp, NSAccessibilityAnnouncementRequestedNotification,
+                                                            info);
+            }
         }
 
         if (next == HudState::listening)
@@ -546,6 +559,9 @@ Hud::Hud() : state_(std::make_shared<State>()) {
         panel.ignoresMouseEvents = YES;
         panel.hidesOnDeactivate = NO;
         panel.releasedWhenClosed = NO;
+        [panel setAccessibilityRole:NSAccessibilityGroupRole];
+        [panel setAccessibilitySubrole:NSAccessibilityFloatingWindowSubrole];
+        [panel setAccessibilityLabel:@"ane-dictate Live Dictation"];
 
         AneHudContentView *content = [[AneHudContentView alloc] initWithFrame:frame];
         content.wantsLayer = YES;

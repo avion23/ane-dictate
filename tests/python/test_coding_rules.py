@@ -118,9 +118,44 @@ def test_zero_silent_or_true_in_shell_scripts() -> None:
     assert not violations, "Silent fallback '|| true' found in scripts:\n" + "\n".join(violations)
 
 
+def _github_heading_slugs(markdown_text: str) -> set[str]:
+    """Compute GitHub-compatible heading anchor slugs for a Markdown file."""
+    slugs: set[str] = set()
+    counts: dict[str, int] = {}
+    in_fence = False
+    for line in markdown_text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", line)
+        if not m:
+            continue
+        heading = m.group(1)
+        heading = re.sub(r"`([^`]*)`", r"\1", heading)
+        heading = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading)
+        heading = re.sub(r"<[^>]+>", "", heading)
+        heading = heading.strip().lower()
+        slug = re.sub(r"[^\w\- ]", "", heading, flags=re.UNICODE).replace(" ", "-")
+        if not slug:
+            continue
+        seen = counts.get(slug, 0)
+        counts[slug] = seen + 1
+        slugs.add(slug if seen == 0 else f"{slug}-{seen}")
+    return slugs
+
+
 def test_markdown_relative_links_and_assets_exist() -> None:
-    md_link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)|src(?:set)?=\"([^\"]+)\"")
+    md_link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)|(?:src(?:set)?|href)=\"([^\"]+)\"")
     violations: list[str] = []
+    slug_cache: dict[Path, set[str]] = {}
+
+    def slugs_for(path: Path) -> set[str]:
+        if path not in slug_cache:
+            slug_cache[path] = _github_heading_slugs(path.read_text(encoding="utf-8"))
+        return slug_cache[path]
+
     for md_path in sorted(REPO_ROOT.rglob("*.md")):
         rel_parts = md_path.relative_to(REPO_ROOT).parts
         if any(part.startswith((".", "build", "_deps")) for part in rel_parts):
@@ -134,15 +169,29 @@ def test_markdown_relative_links_and_assets_exist() -> None:
                 continue
             for m in md_link_re.finditer(line):
                 raw_target = (m.group(1) or m.group(2) or "").strip()
-                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:")):
                     continue
-                target_path = raw_target.split("#", 1)[0].split(" ", 1)[0]
+                if raw_target.startswith("#"):
+                    anchor = raw_target[1:]
+                    if anchor and anchor not in slugs_for(md_path):
+                        violations.append(
+                            f"{md_path.relative_to(REPO_ROOT)}:{lineno}: missing local heading anchor '{raw_target}'"
+                        )
+                    continue
+                parts = raw_target.split(" ", 1)[0].split("#", 1)
+                target_path = parts[0]
+                anchor = parts[1] if len(parts) > 1 else ""
                 if not target_path:
                     continue
                 resolved = (md_path.parent / target_path).resolve()
                 if not resolved.exists():
                     violations.append(f"{md_path.relative_to(REPO_ROOT)}:{lineno}: broken relative path '{raw_target}'")
-    assert not violations, "Broken relative Markdown/asset links:\n" + "\n".join(violations)
+                elif anchor and resolved.is_file() and resolved.suffix.lower() == ".md":
+                    if anchor not in slugs_for(resolved):
+                        violations.append(
+                            f"{md_path.relative_to(REPO_ROOT)}:{lineno}: missing anchor '#{anchor}' in '{target_path}'"
+                        )
+    assert not violations, "Broken relative Markdown/asset/anchor links:\n" + "\n".join(violations)
 
 
 def main() -> int:

@@ -12,7 +12,7 @@ Work through complex design, algorithm, or systems changes in five explicit step
 4. **Data-oriented design & small regular interfaces:** Model state with compact, regular types and explicit ownership rather than ad-hoc flags and scattered locks.
 5. **Verified implementation:** Prove every change with real builds, real inputs, and failing-before / passing-after tests.
 
-## C++20 & Systems Standards
+## C++17 & Systems Standards
 
 - **Defensive programming & minimal scope:** Validate boundaries explicitly, keep helper functions concise and single-purpose, prefer early returns, and leave unrelated code untouched.
 - **Zero mutable globals & single ownership:** Never introduce mutable global state. Every resource (audio queues, sockets, CoreML/ANE plans, threads, session state) has a single clear owner with deterministic RAII lifetime.

@@ -228,6 +228,27 @@ int main() {
         check(model.finite && model.calls > 0 && heard.result.samples == 20 * sample_rate, "sanitized: no NaN, nothing past 1");
     }
 
+    {
+        // Abrupt zero-lead-in recording starting right at sample 0: gets 80 ms silent pre-roll without overflowing
+        // `limit` and shifts returned timestamps back to [0, burst_len].
+        const size_t total = limit + 2 * sample_rate;
+        size_t pos = 0;
+        BurstModel model(limit, true);
+        const auto heard = hear(model, [&](float *dst, size_t max) {
+            const size_t n = std::min(max, total - pos);
+            for (size_t i = 0; i < n; ++i, ++pos) {
+                dst[i] = (pos < burst_len)
+                             ? 0.2f * std::sin(2.f * 3.1415926f * 440.f * float(pos) / float(sample_rate))
+                             : 0.f;
+            }
+            return n;
+        });
+        check(model.longest <= limit, "abrupt onset: padded first piece stays within encoder window limit");
+        check(heard.words.size() == 1 && heard.words[0].start_sample < 16 &&
+                  heard.words[0].end_sample <= burst_len && heard.words[0].end_sample + 16 > burst_len,
+              "abrupt onset: word timestamp shifted back accurately to sample 0");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("long-audio-test: all passed");

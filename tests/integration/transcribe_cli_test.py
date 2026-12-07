@@ -104,15 +104,18 @@ def main() -> int:
     ap.add_argument("--keep", default=None, help="Keep the audio and the transcripts in this directory")
     args = ap.parse_args()
     model = pathlib.Path(args.model)
-    if not (model / "model.safetensors").is_file() or not (model / "tokenizer.vocab").is_file():
+    coreml_q4 = any((model / "coreml_q4" / n).is_dir() for n in ("encoder.mlmodelc", "encoder_t112.mlmodelc"))
+    coreml_q8 = any((model / "coreml_q8" / n).is_dir() for n in ("encoder.mlmodelc", "encoder_t112.mlmodelc"))
+    raw_safetensors = (model / "model.safetensors").is_file() and (model / "tokenizer.vocab").is_file()
+    if not (coreml_q4 or coreml_q8 or raw_safetensors):
         print(f"skipped: no Parakeet model in {model}")
         return SKIPPED
     if not all(pathlib.Path(p).exists() for p in ("/usr/bin/say", "/usr/bin/afconvert")):
         print("skipped: needs /usr/bin/say and /usr/bin/afconvert")
         return SKIPPED
-    coreml = any((model / "coreml_q8" / n).is_dir() for n in ("encoder.mlmodelc", "encoder_t112.mlmodelc"))
-    backend = "parakeet-coreml" if coreml else "parakeet-ane"
-    base = [args.ane_dictate, "transcribe", "--backend", backend, "--precision", "q8", "--model", str(model)]
+    backend = "parakeet-coreml" if (coreml_q4 or coreml_q8) else "parakeet-ane"
+    precision = "q4" if coreml_q4 else "q8"
+    base = [args.ane_dictate, "transcribe", "--backend", backend, "--precision", precision, "--model", str(model)]
 
     def run(*extra: str, time_it: bool = False) -> subprocess.CompletedProcess:
         cmd = (["/usr/bin/time", "-l"] if time_it else []) + base + [str(e) for e in extra]
