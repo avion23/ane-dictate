@@ -142,7 +142,12 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
     return {std::move(*encoder), weights_path, vocab_path};
 }
 
-MLMultiArray *make_fp16_array(int channels, int cap) {
+struct Fp16Backing {
+    MLMultiArray *array = nil;
+    float16_t *ptr = nullptr;
+};
+
+Fp16Backing make_fp16_array(int channels, int cap) {
     NSArray<NSNumber *> *shape = @[@1, @(channels), @1, @(cap)];
     NSArray<NSNumber *> *strides = @[@(channels * cap), @(cap), @(cap), @1];
     const size_t raw_bytes = size_t(channels) * size_t(cap) * sizeof(float16_t);
@@ -163,7 +168,7 @@ MLMultiArray *make_fp16_array(int channels, int cap) {
         std::free(ptr);
         throw std::runtime_error("parakeet-coreml: failed to create MLMultiArray: " + ns_error_str(error));
     }
-    return arr;
+    return {arr, static_cast<float16_t *>(ptr)};
 }
 
 MLModel *load_coreml_model(const fs::path &mlmodelc_path) {
@@ -192,8 +197,12 @@ struct CoreMLBucket {
     MLMultiArray *in_x = nil;
     MLMultiArray *in_attn = nil;
     MLMultiArray *in_valid = nil;
+    float16_t *in_x_ptr = nullptr;
+    float16_t *in_attn_ptr = nullptr;
+    float16_t *in_valid_ptr = nullptr;
     int attn_channel = 0, valid_channel = 0;
     MLMultiArray *out_enc = nil;
+    float16_t *out_enc_ptr = nullptr;
     MLDictionaryFeatureProvider *inputs = nil;
     MLPredictionOptions *options = nil;
     // What the input buffers hold, so a call rewrites only what changed. The buffers start zeroed.
@@ -211,12 +220,27 @@ CoreMLBucket make_bucket(const fs::path &mlmodelc_path, int cap, Layout layout) 
         throw std::runtime_error("parakeet-coreml: " + mlmodelc_path.string() +
                                  (shared ? " is not a shared-bucket encoder (no 'packed' input)"
                                          : " is a shared-bucket encoder; name it encoder.mlmodelc"));
-    b.in_x = make_fp16_array(shared ? d_model + 2 : d_model, cap);
-    b.in_attn = shared ? b.in_x : make_fp16_array(1, cap);
-    b.in_valid = shared ? b.in_x : make_fp16_array(1, cap);
+    const Fp16Backing x_back = make_fp16_array(shared ? d_model + 2 : d_model, cap);
+    b.in_x = x_back.array;
+    b.in_x_ptr = x_back.ptr;
+    if (shared) {
+        b.in_attn = b.in_x;
+        b.in_valid = b.in_x;
+        b.in_attn_ptr = b.in_x_ptr;
+        b.in_valid_ptr = b.in_x_ptr;
+    } else {
+        const Fp16Backing attn_back = make_fp16_array(1, cap);
+        const Fp16Backing valid_back = make_fp16_array(1, cap);
+        b.in_attn = attn_back.array;
+        b.in_attn_ptr = attn_back.ptr;
+        b.in_valid = valid_back.array;
+        b.in_valid_ptr = valid_back.ptr;
+    }
     b.attn_channel = shared ? d_model : 0;
     b.valid_channel = shared ? d_model + 1 : 0;
-    b.out_enc = make_fp16_array(joint_dim, cap);
+    const Fp16Backing out_back = make_fp16_array(joint_dim, cap);
+    b.out_enc = out_back.array;
+    b.out_enc_ptr = out_back.ptr;
     NSError *error = nil;
     NSDictionary<NSString *, id> *features =
         shared ? @{@"packed" : b.in_x} : @{@"x" : b.in_x, @"attn_mask" : b.in_attn, @"valid_mask" : b.in_valid};
@@ -228,88 +252,22 @@ CoreMLBucket make_bucket(const fs::path &mlmodelc_path, int cap, Layout layout) 
     return b;
 }
 
-// Writes planar_x [d_model][valid_t] into columns [0, valid_t) and zeroes columns [valid_t, dirty_t): the caller
-// guarantees columns from max(valid_t, dirty_t) on are zero already.
-void write_input_x(MLMultiArray *arr, const float *planar_x, int valid_t, int dirty_t, int cap) {
-    if (arr.dataType != MLMultiArrayDataTypeFloat16)
-        throw std::runtime_error("parakeet-coreml: unexpected x MLMultiArray dtype");
-    // The handlers run inside CoreML, which holds the buffer for their duration: a C++ exception must not unwind
-    // through its frames, so a failure is recorded here and thrown after the call returns.
-    __block const char *failure = nullptr;
-    [arr getMutableBytesWithHandler:^(void *mutableBytes, NSInteger size, NSArray<NSNumber *> *strides) {
-        if (strides.count != 4) {
-            failure = "parakeet-coreml: unexpected x strides rank";
-            return;
-        }
-        const size_t c_stride = size_t(strides[1].integerValue);
-        const size_t w_stride = size_t(strides[3].integerValue);
-        const size_t needed = (size_t(d_model - 1) * c_stride + size_t(cap - 1) * w_stride + 1) * sizeof(float16_t);
-        if (size < 0 || size_t(size) < needed) {
-            failure = "parakeet-coreml: x backing buffer too small";
-            return;
-        }
-        auto *dst = static_cast<float16_t *>(mutableBytes);
-        if (w_stride == 1) {
-            for (int c = 0; c < d_model; ++c) {
-                float16_t *row = dst + size_t(c) * c_stride;
-                if (!to_f16(planar_x + size_t(c) * size_t(valid_t), row, size_t(valid_t))) {
-                    failure = "parakeet-coreml: stem activation overflows FP16";
-                    return;
-                }
-                if (valid_t < dirty_t)
-                    std::memset(row + valid_t, 0, sizeof(float16_t) * size_t(dirty_t - valid_t));
-            }
-        } else {
-            for (int c = 0; c < d_model; ++c) {
-                const float *src = planar_x + size_t(c) * size_t(valid_t);
-                float16_t *row = dst + size_t(c) * c_stride;
-                for (int t = 0; t < valid_t; ++t) {
-                    const float16_t v = float16_t(src[t]);
-                    if (!std::isfinite(float(v))) {
-                        failure = "parakeet-coreml: stem activation overflows FP16";
-                        return;
-                    }
-                    row[size_t(t) * w_stride] = v;
-                }
-                for (int t = valid_t; t < dirty_t; ++t)
-                    row[size_t(t) * w_stride] = float16_t(0.f);
-            }
-        }
-    }];
-    if (failure)
-        throw std::runtime_error(failure);
+// Writes planar_x [d_model][valid_t] directly into contiguous page-aligned [d_model][cap] backing memory.
+void write_input_x_fast(float16_t *dst, const float *planar_x, int valid_t, int dirty_t, int cap) {
+    const size_t c_stride = size_t(cap);
+    for (int c = 0; c < d_model; ++c) {
+        float16_t *row = dst + size_t(c) * c_stride;
+        if (!to_f16(planar_x + size_t(c) * size_t(valid_t), row, size_t(valid_t)))
+            throw std::runtime_error("parakeet-coreml: stem activation overflows FP16");
+        if (valid_t < dirty_t)
+            std::memset(row + valid_t, 0, sizeof(float16_t) * size_t(dirty_t - valid_t));
+    }
 }
 
-// Writes channel `channel` of `arr`: active_val in columns [0, valid_t), pad_val in [valid_t, cap).
-void write_mask(MLMultiArray *arr, int channel, float16_t active_val, float16_t pad_val, int valid_t, int cap) {
-    if (arr.dataType != MLMultiArrayDataTypeFloat16)
-        throw std::runtime_error("parakeet-coreml: unexpected mask MLMultiArray dtype");
-    __block const char *failure = nullptr;
-    [arr getMutableBytesWithHandler:^(void *mutableBytes, NSInteger size, NSArray<NSNumber *> *strides) {
-        if (strides.count != 4) {
-            failure = "parakeet-coreml: unexpected mask strides rank";
-            return;
-        }
-        const size_t w_stride = size_t(strides[3].integerValue);
-        const size_t row = size_t(channel) * size_t(strides[1].integerValue);
-        const size_t needed = (row + size_t(cap - 1) * w_stride + 1) * sizeof(float16_t);
-        if (size < 0 || size_t(size) < needed) {
-            failure = "parakeet-coreml: mask backing buffer too small";
-            return;
-        }
-        auto *dst = static_cast<float16_t *>(mutableBytes) + row;
-        if (w_stride == 1) {
-            std::fill_n(dst, valid_t, active_val);
-            std::fill_n(dst + valid_t, cap - valid_t, pad_val);
-        } else {
-            for (int t = 0; t < valid_t; ++t)
-                dst[size_t(t) * w_stride] = active_val;
-            for (int t = valid_t; t < cap; ++t)
-                dst[size_t(t) * w_stride] = pad_val;
-        }
-    }];
-    if (failure)
-        throw std::runtime_error(failure);
+void write_mask_fast(float16_t *base, int channel, float16_t active_val, float16_t pad_val, int valid_t, int cap) {
+    float16_t *dst = base + size_t(channel) * size_t(cap);
+    std::fill_n(dst, valid_t, active_val);
+    std::fill_n(dst + valid_t, cap - valid_t, pad_val);
 }
 
 // Copies the first valid_t frames of the planar [joint_dim][cap] output into row-major enc_row [valid_t][joint_dim]
@@ -459,12 +417,12 @@ class ParakeetCoreML final : public ParakeetBackend {
             // until the write has succeeded.
             const int dirty_t = std::max(valid_t, b.last_x_valid_t);
             b.last_x_valid_t = dirty_t;
-            write_input_x(b.in_x, planar_x.data(), valid_t, dirty_t, b.cap);
+            write_input_x_fast(b.in_x_ptr, planar_x.data(), valid_t, dirty_t, b.cap);
             b.last_x_valid_t = valid_t;
             if (valid_t != b.last_mask_t) {
                 b.last_mask_t = -1;
-                write_mask(b.in_attn, b.attn_channel, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
-                write_mask(b.in_valid, b.valid_channel, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
+                write_mask_fast(b.in_attn_ptr, b.attn_channel, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
+                write_mask_fast(b.in_valid_ptr, b.valid_channel, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
                 b.last_mask_t = valid_t;
             }
 
@@ -478,7 +436,14 @@ class ParakeetCoreML final : public ParakeetBackend {
             MLMultiArray *out_arr = [out_provider featureValueForName:@"enc"].multiArrayValue;
             if (!out_arr)
                 throw std::runtime_error("parakeet-coreml: missing 'enc' output feature");
-            read_output_enc(out_arr, valid_t, enc_row_);
+            if (out_arr == b.out_enc && b.out_enc_ptr != nullptr) {
+                enc_row_.resize(size_t(valid_t) * size_t(joint_dim));
+                if (!transpose_planar_f16_to_row_checked(b.out_enc_ptr, size_t(b.cap), size_t(joint_dim),
+                                                         size_t(valid_t), enc_row_.data()))
+                    throw std::runtime_error("non-finite CoreML ANE encoder output");
+            } else {
+                read_output_enc(out_arr, valid_t, enc_row_);
+            }
         }
 
         timing_.frontend_ms += ms_between(t0, t1);

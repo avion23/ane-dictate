@@ -265,14 +265,9 @@ Args parse(int argc, char **argv) {
             const bool same_config_backend =
                 a.backend_name.empty() ||
                 (a.config.backend && dictate::parse_backend(*a.config.backend) == a.backend);
-            const char *auto_prec = "q8";
-            if (a.backend == dictate::Backend::parakeet_mlx) {
-                auto_prec = "q4";
-            } else if (a.backend == dictate::Backend::parakeet_coreml) {
-                const bool q8_only = !q4_installed && !probe_parakeet_dir.empty() &&
-                                     has_coreml_bundle(probe_parakeet_dir, "q8");
-                auto_prec = q8_only ? "q8" : "q4";
-            }
+            const char *auto_prec =
+                (a.backend == dictate::Backend::parakeet_mlx || a.backend == dictate::Backend::parakeet_coreml) ? "q4"
+                                                                                                                : "q8";
             const std::string precision_fallback =
                 (same_config_backend && a.config.precision) ? *a.config.precision : auto_prec;
             const auto precision_choice = dictate::parse_precision(

@@ -215,6 +215,28 @@ def write_cpu_head_tensors(weights: dict[str, np.ndarray], out_path: Path) -> in
     return len(cpu_tensors)
 
 
+def apply_hybrid_q4_gptq_head_gauge(
+    weights: dict[str, np.ndarray],
+    *,
+    s_log: float = -0.10,
+    d_blank: float = 0.24,
+    filler_attenuation: float = -1.20,
+) -> dict[str, np.ndarray]:
+    """Applies ReLU-homogeneity temperature + blank/hesitation prior calibration for 2-Pass Hybrid Q4 GPTQ."""
+    from ane_weights.types import FILLER_CANDIDATES, VOCAB
+
+    out = {k: np.asarray(v, dtype=np.float32).copy() for k, v in weights.items() if k.startswith(CPU_HEAD_PREFIXES)}
+    s_out = np.float32(math.exp(s_log))
+    s_pred = np.float32(math.exp(-s_log))
+    out["joint.joint_net.2.weight"][: VOCAB + 1, :] *= s_out
+    out["joint.pred.weight"] *= s_pred
+    out["joint.pred.bias"] *= s_pred
+    out["joint.joint_net.2.bias"][VOCAB] += np.float32(d_blank)
+    for _, fid in FILLER_CANDIDATES:
+        out["joint.joint_net.2.bias"][int(fid)] += np.float32(filler_attenuation)
+    return out
+
+
 def write_cpu_head(safetensors_path: Path, out_path: Path) -> int:
     with safe_open(str(safetensors_path), framework="numpy") as f:
         weights = {k: f.get_tensor(k) for k in f.keys() if k.startswith(CPU_HEAD_PREFIXES)}
@@ -1084,6 +1106,13 @@ def main() -> None:
                 f"{cpu_head_path.stat().st_size / 1e6:.1f} MB, "
                 f"breath_committed={head_calib_report['breath_committed']}, "
                 f"head_cma_committed={head_calib_report['head_cma_committed']})"
+            )
+        elif args.precision == "q4" and args.q4_policy == Q4Policy.HYBRID.value:
+            gauged = apply_hybrid_q4_gptq_head_gauge(full_weights)
+            n_cpu = write_cpu_head_tensors(gauged, cpu_head_path)
+            print(
+                f"Wrote hybrid-q4 calibrated {cpu_head_path} ({n_cpu} F16 tensors, "
+                f"{cpu_head_path.stat().st_size / 1e6:.1f} MB)"
             )
         else:
             n_cpu = write_cpu_head(safetensors_path, cpu_head_path)

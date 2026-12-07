@@ -258,24 +258,45 @@ const std::vector<float> &compute_mel(const float *samples, int n, const std::ve
     // Matches NeMo AudioToMelSpectrogramPreprocessor: power = re^2 + im^2.
     constexpr int half = n_fft / 2;
     float *power = reserve(sc.power, count * size_t(bins));
-    std::array<float, half> real_buf{}, imag_buf{};
-    DSPSplitComplex split{real_buf.data(), imag_buf.data()};
     const FFTSetup setup = fft512_setup();
-    for (size_t f = 0; f < count; ++f) {
-        // Windowing straight into the split-complex layout: even samples are the real parts, odd the imaginary.
-        const float *x = sc.padded.data() + f * size_t(hop);
-        vDSP_vmul(x, 2, hann.data(), 2, real_buf.data(), 1, half);
-        vDSP_vmul(x + 1, 2, hann.data() + 1, 2, imag_buf.data(), 1, half);
-        vDSP_fft_zrip(setup, &split, 1, 9, kFFTDirection_Forward);
-        // vDSP_fft_zrip scales by 2.0, so (0.5 * re)^2 + (0.5 * im)^2 = 0.25 * (re^2 + im^2). It packs the real DC
-        // term into real[0] and the real Nyquist term into imag[0].
-        const float dc = 0.5f * real_buf[0], nyquist = 0.5f * imag_buf[0];
-        float *row = power + f * size_t(bins);
+    static const size_t stft_lanes = std::min<size_t>(simd::perf_lanes(), max_stem_lanes);
+
+    struct StftJob {
+        const float *padded;
+        const float *hann;
+        float *power;
+        FFTSetup setup;
+        size_t count;
+        size_t share;
+    };
+    const auto run_stft_range = [](void *ctx, size_t lane) {
+        const auto &j = *static_cast<const StftJob *>(ctx);
+        const size_t begin = lane * j.share;
+        const size_t end = std::min(j.count, begin + j.share);
+        if (begin >= end)
+            return;
+        std::array<float, half> real_buf{}, imag_buf{};
+        DSPSplitComplex split{real_buf.data(), imag_buf.data()};
         constexpr float quarter = 0.25f;
-        vDSP_zvmags(&split, 1, row, 1, half);
-        vDSP_vsmul(row, 1, &quarter, row, 1, half);
-        row[0] = dc * dc;
-        row[half] = nyquist * nyquist;
+        for (size_t f = begin; f < end; ++f) {
+            const float *x = j.padded + f * size_t(hop);
+            vDSP_vmul(x, 2, j.hann, 2, real_buf.data(), 1, half);
+            vDSP_vmul(x + 1, 2, j.hann + 1, 2, imag_buf.data(), 1, half);
+            vDSP_fft_zrip(j.setup, &split, 1, 9, kFFTDirection_Forward);
+            const float dc = 0.5f * real_buf[0], nyquist = 0.5f * imag_buf[0];
+            float *row = j.power + f * size_t(bins);
+            vDSP_zvmags(&split, 1, row, 1, half);
+            vDSP_vsmul(row, 1, &quarter, row, 1, half);
+            row[0] = dc * dc;
+            row[half] = nyquist * nyquist;
+        }
+    };
+    if (stft_lanes > 1 && count >= 640) {
+        StftJob job{sc.padded.data(), hann.data(), power, setup, count, (count + stft_lanes - 1) / stft_lanes};
+        dispatch_apply_f(stft_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, run_stft_range);
+    } else {
+        StftJob job{sc.padded.data(), hann.data(), power, setup, count, count};
+        run_stft_range(&job, 0);
     }
 
     // mel_mf [mels][frames] = filterbank [mels][bins] * power^T [bins][frames]
@@ -375,7 +396,6 @@ const std::vector<float> &Subsampling::run(const float *mel, int frames, Scratch
     const int h2 = (h1 + 1) / 2, w2 = w1 / 2;
     const int hw1 = h1 * w1, hw2 = h2 * w2;
     float *col = reserve(sc.b, std::max(size_t(conv0_taps) * size_t(hw1), size_t(sub_channels) * size_t(hw2)));
-    std::fill_n(col, 9 * size_t(hw1), 0.f);
     std::fill_n(col + 9 * size_t(hw1), size_t(hw1), 1.f);
     std::array<float, size_t(sub_channels) * conv0_taps> packed; // [256][9 taps + bias], used for the plain form only
     const float *w0 = c0_wb.data();
@@ -388,13 +408,17 @@ const std::vector<float> &Subsampling::run(const float *mel, int frames, Scratch
         const int row_base = oh * w1;
         for (int kh = 0; kh < 3; ++kh) {
             const int ih = ih_base + kh;
-            if (ih < 0 || ih >= frames)
-                continue;
-            const float *mrow = mel + size_t(ih) * mels;
             float *c0 = col + size_t(kh * 3 + 0) * size_t(hw1) + size_t(row_base);
             float *c1 = col + size_t(kh * 3 + 1) * size_t(hw1) + size_t(row_base);
             float *c2 = col + size_t(kh * 3 + 2) * size_t(hw1) + size_t(row_base);
-            // ow = 0: kw=0 out of bounds (already 0)
+            if (ih < 0 || ih >= frames) {
+                std::fill_n(c0, w1, 0.f);
+                std::fill_n(c1, w1, 0.f);
+                std::fill_n(c2, w1, 0.f);
+                continue;
+            }
+            const float *mrow = mel + size_t(ih) * mels;
+            c0[0] = 0.f;
             c1[0] = mrow[0];
             c2[0] = mrow[1];
             for (int ow = 1; ow < w1 - 1; ++ow) {

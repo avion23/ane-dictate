@@ -57,6 +57,9 @@ template <bool HasBias> void run_lane(void *ctx, size_t lane) {
     size_t r = lane * p.share;
     const size_t end = std::min(m.rows, r + p.share);
     const float *bias = HasBias ? m.bias.data() : nullptr;
+    for (; r + 8 <= end; r += 8)
+        dot_rows8<8, HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, p.x, p.x_scale,
+                              m.cols, p.y + r);
     for (; r + 4 <= end; r += 4)
         dot_rows8<4, HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, p.x, p.x_scale,
                               m.cols, p.y + r);
@@ -104,8 +107,8 @@ Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t c
 }
 
 // Waking GCD workers costs tens of microseconds, more than a whole GEMV below this many weights takes on the calling
-// core (the 2560 x 640 LSTM gate matrices take about 20 us inline). Past 4 lanes the wake-ups outweigh the shorter
-// shares even for the 8193 x 640 vocabulary head.
+// core (the 2560 x 640 LSTM gate matrices take about 20 us inline). Past 4 lanes (one P-cluster) inter-cluster
+// wake-ups outweigh the shorter shares even for the 8193 x 640 vocabulary head.
 constexpr size_t parallel_min_weights = size_t(2) << 20;
 constexpr size_t max_lanes = 4;
 

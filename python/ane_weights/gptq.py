@@ -639,7 +639,8 @@ def gptq_quantize_matrix(
         raise ValueError("Weight matrix contains non-finite entries")
     if w_raw.ndim == 0:
         raise ValueError("Expected weight matrix with ndim >= 1")
-    w = np.array(w_raw, dtype=np.float64, copy=True).reshape(orig_shape[0], -1)
+    w_orig = np.array(w_raw, dtype=np.float64, copy=True).reshape(orig_shape[0], -1)
+    w = w_orig.copy()
     out_c, in_c = w.shape
     if out_c == 0 or in_c == 0:
         return np.asarray(w_f32, dtype=np.float32).copy()
@@ -648,6 +649,34 @@ def gptq_quantize_matrix(
 
     u_inv = cholesky_hessian_inv_upper(hessian, damp_frac=damp_frac)
     q_out = np.empty_like(w)
+
+    def _run_q4_even_pass(w_in: np.ndarray, c_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        w_work = w_in.copy()
+        q_res = np.empty_like(w_work)
+        u_targs = np.empty_like(w_work)
+        for b1 in range(0, in_c, blocksize):
+            b2 = min(b1 + blocksize, in_c)
+            cnt = b2 - b1
+            wb = w_work[:, b1:b2].copy()
+            qb = np.empty_like(wb)
+            eb = np.empty_like(wb)
+            ub = u_inv[b1:b2, b1:b2]
+            for kk in range(cnt):
+                col_v = wb[:, kk]
+                u_targs[:, b1 + kk] = col_v
+                dk = max(float(ub[kk, kk]), 1e-12)
+                col_grp = col_v.reshape(-1, group_size)
+                idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_matrix[:, None, :]), axis=2)
+                qc = np.take_along_axis(c_matrix, idx_c, axis=1).reshape(out_c)
+                qb[:, kk] = qc
+                ek = (col_v - qc) / dk
+                eb[:, kk] = ek
+                if kk + 1 < cnt:
+                    wb[:, kk + 1 :] -= np.outer(ek, ub[kk, kk + 1 :])
+            q_res[:, b1:b2] = qb
+            if b2 < in_c:
+                w_work[:, b2:] -= eb @ u_inv[b1:b2, b2:]
+        return q_res, u_targs
 
     if mode == "q8":
         peak_cols = np.argmax(np.abs(w), axis=1)
@@ -678,6 +707,30 @@ def gptq_quantize_matrix(
                     c_mat[g_idx] = cents[:n_centroids]
             else:
                 groups.append((r0, r1, cents))
+        if even_groups and c_mat is not None:
+            q_pass1, u_targets = _run_q4_even_pass(w_orig, c_mat)
+            # Pass 2: alternating Lloyd-Max refit on Cholesky-compensated targets weighted by 1 / d_k^2,
+            # accepted per 32-row group strictly when exact Hessian distortion tr((W - Q) H (W - Q)^T) drops.
+            inv_d2 = 1.0 / (np.maximum(np.diag(u_inv), 1e-6) ** 2)
+            inv_d2 = inv_d2 / max(float(np.mean(inv_d2)), 1e-12)
+            c_mat2 = np.empty_like(c_mat)
+            for g_idx, r0 in enumerate(range(0, out_c, group_size)):
+                r1 = r0 + group_size
+                cents2 = weighted_kmeans_1d_fp16(u_targets[r0:r1, :], inv_d2, n_centroids=n_centroids)
+                if cents2.size < n_centroids:
+                    pad_val = cents2[-1] if cents2.size > 0 else 0.0
+                    c_mat2[g_idx] = np.pad(cents2, (0, n_centroids - cents2.size), constant_values=pad_val)
+                else:
+                    c_mat2[g_idx] = cents2[:n_centroids]
+            q_pass2, _ = _run_q4_even_pass(w_orig, c_mat2)
+            diff1 = w_orig - np.clip(q_pass1, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
+            diff2 = w_orig - np.clip(q_pass2, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
+            loss1 = np.sum((diff1 @ hessian) * diff1, axis=1).reshape(-1, group_size).sum(axis=1)
+            loss2 = np.sum((diff2 @ hessian) * diff2, axis=1).reshape(-1, group_size).sum(axis=1)
+            use2 = (loss2 < loss1)[:, None, None]
+            q_best = np.where(use2, q_pass2.reshape(-1, group_size, in_c), q_pass1.reshape(-1, group_size, in_c))
+            out_f16 = np.clip(q_best.reshape(out_c, in_c), -FP16_MAX, FP16_MAX).astype(np.float16)
+            return out_f16.astype(np.float32).reshape(orig_shape)
     else:
         raise ValueError(f"unsupported GPTQ mode: {mode}")
 
