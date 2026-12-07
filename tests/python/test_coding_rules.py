@@ -1,25 +1,45 @@
-"""Mechanical enforcement of CODING_RULES.md invariants across src/ and export/."""
+#!/usr/bin/env python3
+"""Mechanical enforcement of CODING_RULES.md invariants across src/, tools/, tests/, and scripts/."""
 
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
+TOOLS_ROOT = REPO_ROOT / "tools"
+TESTS_ROOT = REPO_ROOT / "tests"
+SCRIPTS_ROOT = REPO_ROOT / "scripts"
 
 FORBIDDEN_SYNC_PATTERN = re.compile(
     r"\b("
     r"std::mutex|std::recursive_mutex|std::shared_mutex|std::timed_mutex|"
     r"std::lock_guard|std::unique_lock|std::scoped_lock|std::condition_variable|"
-    r"pthread_mutex_t|pthread_cond_t|os_unfair_lock|dispatch_semaphore_create"
-    r")\b"
+    r"pthread_mutex_t|pthread_mutex_lock|pthread_cond_t|"
+    r"os_unfair_lock|OSAllocatedUnfairLock|"
+    r"NSLock|NSRecursiveLock|NSCondition|"
+    r"DispatchSemaphore|dispatch_semaphore_t|dispatch_semaphore_create|dispatch_semaphore_wait"
+    r")\b|@synchronized\b"
 )
 
 INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+OR_TRUE_PATTERN = re.compile(r"\|\|\s*true\b")
+
+
+def _strip_cpp_comments(source: str) -> str:
+    no_block = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    lines: list[str] = []
+    for line in no_block.splitlines():
+        idx = line.find("//")
+        lines.append(line[:idx] if idx >= 0 else line)
+    return "\n".join(lines)
 
 
 def _iter_cpp_files(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
     return sorted(
         p for p in root.rglob("*") if p.is_file() and p.suffix in {".hpp", ".h", ".cpp", ".mm"}
     )
@@ -30,13 +50,16 @@ def test_coding_rules_doc_exists() -> None:
     assert rules.is_file() and rules.stat().st_size > 500
 
 
-def test_zero_mutexes_or_blocking_primitives_in_src() -> None:
+def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
     violations: list[str] = []
-    for path in _iter_cpp_files(SRC_ROOT):
-        text = path.read_text(encoding="utf-8")
-        for match in FORBIDDEN_SYNC_PATTERN.finditer(text):
-            line = text.count("\n", 0, match.start()) + 1
-            violations.append(f"{path.relative_to(REPO_ROOT)}:{line}: forbidden primitive '{match.group(0)}'")
+    for root in (SRC_ROOT, TOOLS_ROOT, TESTS_ROOT):
+        for path in _iter_cpp_files(root):
+            code = _strip_cpp_comments(path.read_text(encoding="utf-8"))
+            for match in FORBIDDEN_SYNC_PATTERN.finditer(code):
+                line = code.count("\n", 0, match.start()) + 1
+                violations.append(
+                    f"{path.relative_to(REPO_ROOT)}:{line}: forbidden lock/blocking primitive '{match.group(0)}'"
+                )
     assert not violations, "Lock-free rule violated:\n" + "\n".join(violations)
 
 
@@ -60,7 +83,9 @@ def test_physical_module_dag_has_zero_upward_includes() -> None:
         for inc in INCLUDE_PATTERN.findall(text):
             target_layer = inc.split("/", 1)[0]
             if target_layer in banned:
-                violations.append(f"src/{rel} includes '{inc}' (forbidden upward dependency {layer} -> {target_layer})")
+                violations.append(
+                    f"src/{rel} includes '{inc}' (forbidden upward dependency {layer} -> {target_layer})"
+                )
     assert not violations, "Module DAG violated:\n" + "\n".join(violations)
 
 
@@ -80,3 +105,37 @@ def test_zero_fp32_ane_surface_calls_or_dead_f32_transpose() -> None:
         )
     for path in _iter_cpp_files(SRC_ROOT):
         assert "transpose_planar_f32_to_row_checked" not in path.read_text(encoding="utf-8")
+
+
+def test_zero_silent_or_true_in_shell_scripts() -> None:
+    violations: list[str] = []
+    if SCRIPTS_ROOT.is_dir():
+        for path in sorted(SCRIPTS_ROOT.rglob("*.sh")):
+            for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                stripped = raw.split("#", 1)[0]
+                if OR_TRUE_PATTERN.search(stripped):
+                    violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: forbidden silent '|| true'")
+    assert not violations, "Silent fallback '|| true' found in scripts:\n" + "\n".join(violations)
+
+
+def main() -> int:
+    checks = [
+        test_coding_rules_doc_exists,
+        test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests,
+        test_physical_module_dag_has_zero_upward_includes,
+        test_ios_shared_ane_layer_has_zero_private_ane_symbols,
+        test_zero_fp32_ane_surface_calls_or_dead_f32_transpose,
+        test_zero_silent_or_true_in_shell_scripts,
+    ]
+    for fn in checks:
+        try:
+            fn()
+        except AssertionError as exc:
+            print(f"CODING_RULE FAILURE in {fn.__name__}: {exc}", file=sys.stderr)
+            return 1
+    print("PASS CODING_RULES static verification (0 locks/mutexes/semaphores, DAG clean, binary16 surfaces, 0 '|| true')")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

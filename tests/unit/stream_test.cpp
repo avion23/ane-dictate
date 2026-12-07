@@ -730,7 +730,7 @@ int main() {
                    "horizon: speech up to the window's end is active");
             expect(ls.apply_words(audio.data(), len, words, plan.hold_words), "", "horizon: first transcript");
             std::string typed;
-            for (size_t tick = 1; tick < ticks; ++tick)
+            for (size_t step = 1; step < ticks; ++step)
                 typed += ls.apply_words(audio.data(), len, words, plan.hold_words);
             return typed;
         };

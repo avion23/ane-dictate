@@ -351,7 +351,6 @@ int main(int argc, char **argv) {
             return 2;
         }
 
-        using Clock = std::chrono::steady_clock;
         const auto load_start = Clock::now();
         const auto transcriber = make_transcriber(backend, model_dir, precision);
         if (!vocab_path.empty())

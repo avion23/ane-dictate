@@ -311,18 +311,18 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         }
     }
 
-    NSAttributedString *primary_line(HudState state, const Content &content) {
+    NSAttributedString *primary_line(HudState state, const Content &payload) {
         NSFont *font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
         if (state == HudState::finalizing)
             return styled(@"Finishing…", font, [NSColor secondaryLabelColor]);
         NSMutableAttributedString *line = [[NSMutableAttributedString alloc] init];
-        size_t last_pending = content.words.size();
-        if (content.settling_tail)
-            for (size_t i = 0; i < content.words.size(); ++i)
-                if (content.words[i].pending && !content.words[i].text.empty())
+        size_t last_pending = payload.words.size();
+        if (payload.settling_tail)
+            for (size_t i = 0; i < payload.words.size(); ++i)
+                if (payload.words[i].pending && !payload.words[i].text.empty())
                     last_pending = i;
-        for (size_t i = 0; i < content.words.size(); ++i) {
-            const HudWord &word = content.words[i];
+        for (size_t i = 0; i < payload.words.size(); ++i) {
+            const HudWord &word = payload.words[i];
             NSString *text = utf8_string(word.text);
             if (!text)
                 continue;
@@ -353,7 +353,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         }
         if (!line.length)
             return styled(@"Listening", font, [NSColor secondaryLabelColor]);
-        if (last_pending < content.words.size())
+        if (last_pending < payload.words.size())
             [line appendAttributedString:styled(@" ·", font, [NSColor controlAccentColor])];
         return line;
     }
@@ -368,7 +368,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         [spinner startAnimation:nil];
     }
 
-    void apply(HudState next, uint64_t gen, const Content &content) {
+    void apply(HudState next, uint64_t gen, const Content &payload) {
         if (closed.load() || !panel)
             return;
         const BOOL reduce_motion = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
@@ -423,14 +423,14 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         } else if (next == HudState::committing) {
             status = @"Done";
         } else if (next == HudState::error) {
-            NSString *message = utf8_string(content.message);
+            NSString *message = utf8_string(payload.message);
             status = message ? message : @"Error";
         }
 
         [panel.effectiveAppearance performAsCurrentDrawingAppearance:^{
             update_rim(is_dark_appearance(panel.effectiveAppearance));
             if (live) {
-                update_primary(primary_line(next, content));
+                update_primary(primary_line(next, payload));
             } else {
                 status_label.attributedStringValue = truncating_tail(
                     styled(status, [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium], status_color));

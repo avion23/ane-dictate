@@ -1,4 +1,4 @@
-// Checks what `ane-dictate download` takes for a whole file; no network.
+// Checks what `ane-dictate download` takes for a whole file, SHA-256 verification, backup exclusion, and pinned URLs.
 #include "cli/download.hpp"
 
 #include <cstdint>
@@ -72,6 +72,31 @@ int main() {
     write_file(vocab, std::string("\x00\x01\n\x00", 4));
     check(!vocab_complete(vocab), "binary data is no vocabulary");
     check(!vocab_complete((dir / "missing").string()), "a missing vocabulary is not");
+
+    // FIPS 180-4 SHA-256 test vectors ("", "abc", multi-block >64B).
+    const auto sha_empty = (dir / "empty.bin").string();
+    write_file(sha_empty, "");
+    check(sha256_file(sha_empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "SHA-256 of empty file");
+    const auto sha_abc = (dir / "abc.bin").string();
+    write_file(sha_abc, "abc");
+    check(sha256_file(sha_abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "SHA-256 of 'abc'");
+    const auto sha_multi = (dir / "multi.bin").string();
+    write_file(sha_multi, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    check(sha256_file(sha_multi) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+          "SHA-256 of 448-bit multi-block vector");
+
+    // Immutable Hugging Face revision pinning & backup exclusion.
+    const std::string tuned_url = parakeet_base_url(false);
+    const std::string stock_url = parakeet_base_url(true);
+    check(tuned_url.find("/resolve/main/") == std::string::npos &&
+              tuned_url.find(parakeet_tuned_revision) != std::string::npos,
+          "tuned URL pins immutable commit revision");
+    check(stock_url.find("/resolve/main/") == std::string::npos &&
+              stock_url.find(parakeet_stock_revision) != std::string::npos,
+          "stock URL pins immutable commit revision");
+    check(exclude_from_backup(sha_abc), "sets NSURLIsExcludedFromBackupKey on downloaded file");
 
     std::filesystem::remove_all(dir);
     if (failures)

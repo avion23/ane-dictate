@@ -33,9 +33,9 @@ class HotwordTrie {
     };
 
     HotwordTrie() = default;
-    HotwordTrie(const std::vector<std::string> &pieces, const VocabConfig &vocab) { compile(pieces, vocab); }
+    HotwordTrie(const std::vector<std::string> &pieces, const VocabConfig &vocab_cfg) { compile(pieces, vocab_cfg); }
 
-    void compile(const std::vector<std::string> &pieces, const VocabConfig &vocab);
+    void compile(const std::vector<std::string> &pieces, const VocabConfig &vocab_cfg);
 
     bool empty() const noexcept { return nodes_.empty(); }
     size_t node_count() const noexcept { return nodes_.size(); }

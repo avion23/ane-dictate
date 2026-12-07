@@ -11,7 +11,6 @@
 #include <vector>
 
 using namespace dictate;
-using Clock = std::chrono::steady_clock;
 
 namespace {
 int failures = 0;

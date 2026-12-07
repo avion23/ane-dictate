@@ -49,7 +49,7 @@ endif()
 # Homebrew configures with CMAKE_BUILD_TYPE=None, which carries no optimization flags; the decoders are several times
 # slower unoptimized.
 set(release_flags $<$<OR:$<CONFIG:None>,$<CONFIG:>>:-O3 -DNDEBUG>)
-set(strict_flags -Wall -Wextra -Wpedantic ${release_flags})
+set(strict_flags -Wall -Wextra -Wpedantic -Wshadow -Werror ${release_flags})
 target_compile_options(ane_native PRIVATE ${release_flags})
 
 option(ANE_DICTATE_MLX "Enable optional MLX GPU Parakeet backend" ON)
@@ -181,10 +181,11 @@ target_link_libraries(dictate_daemon PUBLIC dictate_core dictate_asr dictate_pla
 add_executable(ane-dictate
   src/cli/main.cpp
   src/cli/batch.cpp
-  src/cli/download.cpp)
+  src/cli/download.mm)
+set_source_files_properties(src/cli/download.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_options(ane-dictate PRIVATE ${strict_flags})
 target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(ane-dictate PRIVATE dictate_daemon)
+target_link_libraries(ane-dictate PRIVATE dictate_daemon "-framework Foundation" "-framework Network")
 if(TARGET dictate_parakeet_mlx)
   # libmlx.dylib loads mlx.metallib from its own directory; the installed binary finds both there.
   set_target_properties(ane-dictate PROPERTIES INSTALL_RPATH "${MLX_LIBRARY_DIRS}")
@@ -234,10 +235,12 @@ target_compile_options(transcript-test PRIVATE ${strict_flags})
 target_link_libraries(transcript-test PRIVATE dictate_core)
 add_test(NAME transcript COMMAND transcript-test)
 
-# download.cpp alone: what counts as a whole downloaded file, without the network.
-add_executable(download-test tests/unit/download_test.cpp src/cli/download.cpp)
+# download.mm alone: what counts as a whole downloaded file, SHA-256, backup exclusion, and pinned URLs.
+add_executable(download-test tests/unit/download_test.cpp src/cli/download.mm)
+set_source_files_properties(src/cli/download.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_include_directories(download-test PRIVATE src)
 target_compile_options(download-test PRIVATE ${strict_flags})
+target_link_libraries(download-test PRIVATE "-framework Foundation" "-framework CoreFoundation" "-framework Network")
 add_test(NAME download COMMAND download-test)
 
 add_executable(int8-gemv-test tests/unit/int8_gemv_test.cpp)
@@ -279,6 +282,9 @@ target_link_libraries(eval-stream PRIVATE dictate_asr)
 # skipped (exit 77) without one.
 find_package(Python3 3.11 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME coding_rules
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coding_rules.py)
+  set_tests_properties(coding_rules PROPERTIES LABELS "unit")
   add_test(NAME eval_stream_cli
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/eval_stream_modes_test.py cli
             $<TARGET_FILE:eval-stream>)

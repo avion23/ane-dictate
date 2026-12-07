@@ -11,7 +11,6 @@
 #include <thread>
 
 using namespace dictate;
-using Clock = std::chrono::steady_clock;
 using std::chrono::milliseconds;
 
 namespace {

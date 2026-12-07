@@ -68,8 +68,7 @@ done
 
 if [[ -z "${TARGET}" ]]; then
     if command -v brew >/dev/null 2>&1; then
-        PREFIX="$(brew --prefix ane-dictate 2>/dev/null || true)"
-        if [[ -n "${PREFIX}" && -x "${PREFIX}/bin/ane-dictate" ]]; then
+        if PREFIX="$(brew --prefix ane-dictate 2>/dev/null)" && [[ -n "${PREFIX}" && -x "${PREFIX}/bin/ane-dictate" ]]; then
             TARGET="${PREFIX}/bin/ane-dictate"
         fi
     fi
