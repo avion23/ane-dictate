@@ -151,8 +151,13 @@ std::string emit(Agreement &state, const Transcript &words, size_t from, size_t 
     std::string text;
     if (state.open_tail && (to > from || tail == Tail::close)) {
         if (from > 0 && from <= words.size() && !state.committed.empty() &&
-            same_word(words.text(from - 1), state.committed.back()))
-            text += trailing_punct(words.text(from - 1));
+            same_word(words.text(from - 1), state.committed.back())) {
+            const auto punct = trailing_punct(words.text(from - 1));
+            if (!punct.empty()) {
+                text += punct;
+                state.committed.back().append(punct);
+            }
+        }
         state.open_tail = false;
     }
     for (size_t i = from; i < to; ++i) {
@@ -704,11 +709,17 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
         return;
 
     // Pick the latest inter-word boundary leaving >= 4 committed anchor words AND >= 2.2 s of audio context.
+    // Adjacent TDT words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
+    constexpr size_t boundary_slack = stream_rate * 8 / 100;
     for (size_t i = agreement_.committed.size() - 5;; --i) {
         const size_t end_i = i < agreement_.committed_ends.size() ? agreement_.committed_ends[i] : 0;
         const size_t start_next = (i + 1) < agreement_.committed_starts.size() ? agreement_.committed_starts[i + 1] : 0;
-        if (end_i > 0 && start_next >= end_i && window_len >= start_next + timed_context) {
-            const size_t cut = quietest_point(window, end_i, start_next);
+        const size_t hi_edge = std::max(end_i, start_next);
+        if (end_i > 0 && start_next > 0 && start_next + boundary_slack >= end_i &&
+            window_len >= hi_edge + timed_context) {
+            const size_t lo_search = std::min(end_i, start_next);
+            const size_t hi_search = std::min(window_len, hi_edge + boundary_slack);
+            const size_t cut = quietest_point(window, lo_search, hi_search);
             if (cut >= stream_rate) {
                 trim_committed(agreement_, cut);
                 offset_ += cut;
@@ -764,6 +775,11 @@ bool LiveStream::needs_finish_asr(const float *tail, size_t tail_len) const {
     if (phase_ == Phase::settled || phase_ == Phase::idle) // tail_dropped_: rest() kept the window for this pass
         return tail_dropped_ || !rest_quiet(tail, tail_len);
     const size_t eval_rel = last_eval_end_ > offset_ ? std::min(tail_len, last_eval_end_ - offset_) : 0;
+    const bool owed_open_punct = agreement_.open_tail &&
+                                 (last_words_.empty() || trailing_punct(last_words_.back().text).empty()) &&
+                                 tail_len >= eval_rel + stream_rate / 10;
+    if (owed_open_punct)
+        return true;
     return !(eval_rel > 0 && agreement_.pending.empty() && !tail_dropped_ && unheard_quiet(tail, tail_len));
 }
 
@@ -833,6 +849,31 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
     const bool new_speech = phase_ == Phase::listening || !unheard_quiet(tail, tail_len);
     out.action = Action::run_words;
     out.words = transcribe(conditioned_window(tail, tail_len), Pass::finish);
+    if (!out.words.empty()) {
+        const TimedWords timed{out.words};
+        const bool held = !agreement_.pending.empty() && !last_words_.empty();
+        const auto says_nothing = [&] {
+            const auto resume = resume_point(agreement_, timed);
+            if (!resume)
+                return true;
+            const size_t rest = timed.size() - std::min(*resume, timed.size());
+            if (new_speech || rest >= agreement_.pending.size())
+                return false;
+            for (size_t i = 0; i < rest; ++i)
+                if (!same_word(timed.text(*resume + i), agreement_.pending[i]))
+                    return false;
+            return true;
+        };
+        if (!(held && says_nothing())) {
+            const size_t from = resume_point(agreement_, timed).value_or(std::min(agreement_.committed.size(), timed.size()));
+            out.typed = emit(agreement_, timed, from, timed.size(), Tail::close);
+            clear_words(agreement_);
+            append_hud_committed(out.typed);
+            last_words_.clear();
+            decidedness_ = 1.f;
+            return out;
+        }
+    }
     out.typed = finish(join_words(out.words), new_speech);
     return out;
 }

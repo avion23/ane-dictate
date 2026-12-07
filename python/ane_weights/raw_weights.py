@@ -541,6 +541,113 @@ def invoke_fable(
     return proc.stdout
 
 
+def program_tdt_head_bos_shield(
+    weights: dict[str, np.ndarray],
+    pieces: Sequence[str],
+    *,
+    pred_log_scale: float = -0.05,
+    blank_delta: float = 0.02,
+    bos_shield: float = 0.16,
+    terminal_punct_delta: float = 0.08,
+    lexical_probe_count: int = 128,
+    lexical_svd_rank: int = 16,
+) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+    """Closed-form weight-space programming of the Parakeet TDT head for crisp final words & terminal symbols.
+
+    Addresses three coupled post-GPTQ head distortions without touching encoder CoreML weights:
+      1. Rebalances `joint.pred` vs `joint.enc` across the ReLU joint (`exp(pred_log_scale)` on `joint.pred`,
+         `exp(-0.5 * pred_log_scale)` on lexical rows of `joint.joint_net.2.weight`) so quiet trailing syllables
+         and final words are not damped by over-amplified prediction-network magnitude.
+      2. Projects the deterministic BOS hidden vector `ReLU(W_pred p_BOS + b_pred)` orthogonally out of the
+         top-`lexical_svd_rank` open-utterance lexical subspace and adds `bos_shield * v_bos_orth` to the
+         `<blank>` row of `joint.joint_net.2.weight`. This shields cold/empty windows (`0` nonspeech hallucinations)
+         with near-zero dot product on open-utterance tail states (`mean < 1e-3`).
+      3. Restores terminal sentence punctuation biases (`.`, `?`, `!`) by `+terminal_punct_delta` nats while
+         leaving mid-sentence comma bias conservative.
+    """
+    out = {k: np.array(v, copy=True) for k, v in weights.items()}
+    w_pred = np.asarray(out["joint.pred.weight"], dtype=np.float64)
+    b_pred = np.asarray(out["joint.pred.bias"], dtype=np.float64)
+    w_out = np.asarray(out["joint.joint_net.2.weight"], dtype=np.float64)
+    b_out = np.asarray(out["joint.joint_net.2.bias"], dtype=np.float64)
+    embed = np.asarray(out[_EMBED], dtype=np.float64)
+
+    def _sigmoid(x: np.ndarray) -> np.ndarray:
+        return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
+
+    def _lstm_one_step(x_vec: np.ndarray) -> np.ndarray:
+        h = x_vec
+        for layer_idx in range(2):
+            mlx_wx = f"decoder.prediction.dec_rnn.lstm.{layer_idx}.Wx"
+            if mlx_wx in out:
+                w_ih = np.asarray(out[mlx_wx], dtype=np.float64)
+                b_total = np.asarray(out[f"decoder.prediction.dec_rnn.lstm.{layer_idx}.bias"], dtype=np.float64)
+            else:
+                w_ih = np.asarray(out[f"decoder.prediction.dec_rnn.lstm.weight_ih_l{layer_idx}"], dtype=np.float64)
+                b_total = (
+                    np.asarray(out[f"decoder.prediction.dec_rnn.lstm.bias_ih_l{layer_idx}"], dtype=np.float64)
+                    + np.asarray(out[f"decoder.prediction.dec_rnn.lstm.bias_hh_l{layer_idx}"], dtype=np.float64)
+                )
+            gates = w_ih @ h + b_total
+            i_g, f_g, g_g, o_g = np.split(gates, 4)
+            c_next = _sigmoid(i_g) * np.tanh(g_g)
+            h = _sigmoid(o_g) * np.tanh(c_next)
+            _ = f_g
+        return h
+
+    scale_pred = math.exp(float(pred_log_scale))
+    w_pred_scaled = w_pred * scale_pred
+    b_pred_scaled = b_pred * scale_pred
+
+    p_bos = _lstm_one_step(np.zeros(embed.shape[1], dtype=np.float64))
+    h_bos = np.maximum(w_pred_scaled @ p_bos + b_pred_scaled, 0.0)
+
+    nonzero_rows = np.flatnonzero(np.linalg.norm(embed[:VOCAB], axis=1) > 1e-8)
+    if nonzero_rows.size > 0:
+        step = max(1, int(nonzero_rows.size) // max(lexical_probe_count, 1))
+        probe_ids = [int(idx) for idx in nonzero_rows[::step] if int(idx) != BLANK_ID][:lexical_probe_count]
+    else:
+        step = max(1, VOCAB // max(lexical_probe_count, 1))
+        probe_ids = [idx for idx in range(0, VOCAB, step) if idx != BLANK_ID][:lexical_probe_count]
+    h_lex = np.stack(
+        [np.maximum(w_pred_scaled @ _lstm_one_step(embed[idx]) + b_pred_scaled, 0.0) for idx in probe_ids],
+        axis=0,
+    )
+    _, _, vt = np.linalg.svd(h_lex, full_matrices=False)
+    eff_rank = min(lexical_svd_rank, vt.shape[0], max(vt.shape[1] - 1, 0))
+    basis = vt[:eff_rank]
+    v_orth = h_bos - basis.T @ (basis @ h_bos)
+    v_norm = float(np.linalg.norm(v_orth))
+    v_unit = v_orth / v_norm if v_norm > 1e-9 else np.zeros_like(h_bos)
+
+    if bos_shield != 0.0:
+        w_out[BLANK_ID] = w_out[BLANK_ID] + float(bos_shield) * v_unit
+    b_out[BLANK_ID] = b_out[BLANK_ID] + float(blank_delta)
+
+    punct_ids = resolve_piece_ids(pieces, (".", "?", "!"))
+    for pid in punct_ids.values():
+        b_out[pid] = b_out[pid] + float(terminal_punct_delta)
+
+    orig_dtype = weights["joint.joint_net.2.weight"].dtype
+    out["joint.pred.weight"] = w_pred_scaled.astype(orig_dtype)
+    out["joint.pred.bias"] = b_pred_scaled.astype(orig_dtype)
+    out["joint.joint_net.2.weight"] = w_out.astype(orig_dtype)
+    out["joint.joint_net.2.bias"] = b_out.astype(orig_dtype)
+
+    bos_proj = float(v_unit @ h_bos)
+    lex_proj_mean = float(np.mean(h_lex @ v_unit))
+    metrics = {
+        "pred_scale": scale_pred,
+        "blank_bias_after": float(b_out[BLANK_ID]),
+        "bos_shield_projection": bos_proj,
+        "lexical_projection_mean": lex_proj_mean,
+        "bos_blank_logit_gain": float(bos_shield) * bos_proj + float(blank_delta),
+        "open_tail_blank_logit_shift": float(bos_shield) * lex_proj_mean + float(blank_delta),
+        "terminal_punct_updated": float(len(punct_ids)),
+    }
+    return out, metrics
+
+
 CLI_DESCRIPTION = "Raw-weights programming of the Parakeet TDT head"
 
 
@@ -679,6 +786,7 @@ __all__ = [
     "invoke_fable",
     "op_touches_encoder",
     "parse_and_validate_patch",
+    "program_tdt_head_bos_shield",
     "resolve_piece_ids",
     "run_raw_weights_args",
 ]

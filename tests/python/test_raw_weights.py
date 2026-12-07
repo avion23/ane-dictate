@@ -459,6 +459,41 @@ def test_cma_es_refines_mock_head_and_reverts_without_validation_gain() -> None:
     assert not kept.committed and np.array_equal(kept.x, np.zeros(space.dim))
 
 
+def test_program_tdt_head_bos_shield_orthogonality() -> None:
+    weights = _toy_weights(1.32)
+    h_dim = weights["joint.pred.weight"].shape[0]
+    e_dim = weights["decoder.prediction.embed.weight"].shape[1]
+    rng = np.random.default_rng(7)
+    weights["decoder.prediction.embed.weight"][:64] = rng.normal(0.0, 1.0, (64, e_dim)).astype(np.float32)
+    weights["joint.pred.weight"] = np.eye(h_dim, dtype=np.float32)
+    weights["joint.pred.bias"] = np.full(h_dim, 0.5, dtype=np.float32)
+    for layer_idx in range(2):
+        in_d = e_dim if layer_idx == 0 else h_dim
+        weights[f"decoder.prediction.dec_rnn.lstm.{layer_idx}.Wx"] = rng.normal(0.0, 0.35, (4 * h_dim, in_d)).astype(
+            np.float32
+        )
+        weights[f"decoder.prediction.dec_rnn.lstm.{layer_idx}.Wh"] = rng.normal(0.0, 0.15, (4 * h_dim, h_dim)).astype(
+            np.float32
+        )
+        weights[f"decoder.prediction.dec_rnn.lstm.{layer_idx}.bias"] = rng.normal(0.3, 0.25, (4 * h_dim,)).astype(
+            np.float32
+        )
+    out, metrics = raw_weights.program_tdt_head_bos_shield(
+        weights,
+        _PIECES,
+        pred_log_scale=-0.05,
+        blank_delta=0.02,
+        bos_shield=0.18,
+        terminal_punct_delta=0.09,
+        lexical_probe_count=32,
+        lexical_svd_rank=2,
+    )
+    assert out["joint.joint_net.2.weight"].shape == weights["joint.joint_net.2.weight"].shape
+    assert metrics["bos_blank_logit_gain"] > metrics["open_tail_blank_logit_shift"]
+    assert abs(metrics["lexical_projection_mean"]) < 0.25
+
+
+
 def test_head_param_space_default_box_bounds_every_coordinate() -> None:
     space = HeadParamSpace(token_ids=(_WORD_TOKENS[0], _WORD_TOKENS[1]))
     assert (space.max_abs_blank, space.max_abs_duration, space.max_abs_token) == (0.15, 0.35, 0.75)

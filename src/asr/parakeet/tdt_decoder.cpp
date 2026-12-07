@@ -417,10 +417,62 @@ std::vector<std::string> read_pieces(const std::string &path) {
     return pieces;
 }
 
+bool has_german_or_dutch_markers(const std::vector<std::string> &raw_words) {
+    constexpr std::string_view outer = ".,!?;:\"'()[]{}";
+    for (std::string_view w : raw_words) {
+        // Any Latin-1 umlaut / Eszett UTF-8 sequence (ä, ö, ü, ß, Ä, Ö, Ü) inside the utterance
+        for (size_t i = 0; i + 1 < w.size(); ++i) {
+            if (static_cast<unsigned char>(w[i]) == 0xC3) {
+                const auto b = static_cast<unsigned char>(w[i + 1]);
+                if (b == 0xA4 || b == 0xB6 || b == 0xBC || b == 0x9F || b == 0x84 || b == 0x96 || b == 0x9C)
+                    return true;
+            }
+        }
+        const size_t first = w.find_first_not_of(outer);
+        if (first == std::string_view::npos)
+            continue;
+        w = w.substr(first, w.find_last_not_of(outer) - first + 1);
+        if (w.empty() || w.size() > 12)
+            continue;
+        std::array<char, 12> low{};
+        bool ascii_alpha = true;
+        for (size_t i = 0; i < w.size(); ++i) {
+            const char c = w[i];
+            if (c >= 'A' && c <= 'Z')
+                low[i] = char(c - 'A' + 'a');
+            else if (c >= 'a' && c <= 'z')
+                low[i] = c;
+            else {
+                ascii_alpha = false;
+                break;
+            }
+        }
+        if (!ascii_alpha)
+            continue;
+        const std::string_view stem(low.data(), w.size());
+        for (const std::string_view kw :
+             {"der",    "die",         "das",     "und",    "wir",   "ich",     "nicht",  "uhr",   "mit",
+              "von",    "auf",         "dem",     "den",    "ein",   "eine",    "morgen", "heute", "bitte",
+              "bitten", "sagte",       "treffen", "bevor",  "neue",  "bahnhof", "het",    "een",   "van",
+              "voor",   "naar",        "maar",    "niet",   "kantoor", "vergadering", "goedemorgen"}) {
+            if (stem == kw)
+                return true;
+        }
+    }
+    return false;
+}
+
 std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const std::vector<Token> &tokens,
                                    Language language) {
     constexpr size_t frame_samples = size_t(hop) * 8; // 1280 samples (80 ms) per encoder frame
-    std::vector<Word> words;
+    struct RawWord {
+        std::string text;
+        size_t start_sample = 0;
+        size_t end_sample = 0;
+        float conf = 1.f;
+        float margin = 1.f;
+    };
+    std::vector<RawWord> raw_words;
     std::string cur;
     size_t cur_start = 0, cur_end = 0;
     double cur_logp = 0.0;
@@ -430,10 +482,7 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
         if (cur.empty())
             return;
         const float conf = std::clamp(cur_n ? float(std::exp(cur_logp / double(cur_n))) : 1.f, 0.f, 1.f);
-        const bool after_digit =
-            !words.empty() && !words.back().text.empty() && std::isdigit(static_cast<unsigned char>(words.back().text.back()));
-        if (!is_hesitation(cur, conf, cur_margin, language, after_digit))
-            words.push_back({well_formed_utf8(cur), cur_start, cur_end, conf, cur_margin});
+        raw_words.push_back({well_formed_utf8(cur), cur_start, cur_end, conf, cur_margin});
         cur.clear();
         cur_start = 0;
         cur_end = 0;
@@ -473,6 +522,25 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
         }
     }
     flush_word();
+
+    Language eff_lang = language;
+    if (eff_lang == Language::detect && !raw_words.empty()) {
+        std::vector<std::string> texts;
+        texts.reserve(raw_words.size());
+        for (const auto &rw : raw_words)
+            texts.push_back(rw.text);
+        if (has_german_or_dutch_markers(texts))
+            eff_lang = Language::de;
+    }
+
+    std::vector<Word> words;
+    words.reserve(raw_words.size());
+    for (auto &rw : raw_words) {
+        const bool after_digit = !words.empty() && !words.back().text.empty() &&
+                                 std::isdigit(static_cast<unsigned char>(words.back().text.back()));
+        if (!is_hesitation(rw.text, rw.conf, rw.margin, eff_lang, after_digit))
+            words.push_back({std::move(rw.text), rw.start_sample, rw.end_sample, rw.conf, rw.margin});
+    }
     return words;
 }
 
