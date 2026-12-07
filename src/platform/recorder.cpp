@@ -9,8 +9,8 @@
 
 namespace dictate {
 namespace {
-// 8 x 20 ms. The device hands audio over in bursts of its own size (64 ms on a MacBook microphone); what does not
-// fill a buffer waits for the next burst, so a smaller buffer keeps less audio from the live tick. 160 ms in all.
+// 10 x 16 ms (256 samples). MacBook Pro CoreAudio DMA bursts arrive in 64 ms (1,024-sample = 4 x 256) quanta and
+// FastConformer frames span 80 ms (1,280 = 5 x 256), so 256-sample buffers flush every burst with zero remainder.
 constexpr size_t buffers = audio::capture_buffer_count, buffer_samples = audio::capture_buffer_samples;
 
 void check(OSStatus status, const char *what) {
@@ -28,6 +28,8 @@ void Recorder::Close::operator()(AudioQueueRef queue) const {
 void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,
                         const AudioStreamPacketDescription *) {
     auto &r = *static_cast<Recorder *>(self);
+    if (!r.recording_.load(std::memory_order_acquire))
+        return;
     const auto *pcm = static_cast<const int16_t *>(buffer->mAudioData);
     const size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
     constexpr size_t chunk_cap = 512;
@@ -151,14 +153,27 @@ std::vector<float> Recorder::stop_from(size_t from) {
     return stop_slice_from(from).samples;
 }
 
-Recorder::AudioSlice Recorder::stop_slice_from(size_t from) {
-    if (!recording_.load(std::memory_order_acquire))
+Recorder::AudioSlice Recorder::freeze_slice_from(size_t from) {
+    if (!recording_.exchange(false, std::memory_order_seq_cst))
         return {};
-    close();
+    if (wake_)
+        wake_->signal();
     drain_ring();
     const size_t start = std::max(from, samples_.base());
     const size_t end = samples_.end();
     return {samples_.take_from(from), start, end};
+}
+
+void Recorder::finish_stop() {
+    close();
+    ring_.discard_all();
+    (void)samples_.take_from(0);
+}
+
+Recorder::AudioSlice Recorder::stop_slice_from(size_t from) {
+    auto slice = freeze_slice_from(from);
+    finish_stop();
+    return slice;
 }
 
 std::vector<float> Recorder::snapshot(size_t from) const {

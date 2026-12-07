@@ -21,6 +21,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <pthread/qos.h>
 #include <stdexcept>
 #include <sys/event.h>
 #include <sys/socket.h>
@@ -41,7 +42,6 @@ using ipc::system_error;
 using ipc::write_all;
 
 constexpr int signals[] = {SIGINT, SIGTERM};
-constexpr size_t tick_samples = audio::live_tick_samples;
 constexpr auto audio_stall = std::chrono::milliseconds(3000);
 static_assert(stream_rate == audio::sample_rate && window_limit < max_piece_samples);
 
@@ -304,8 +304,16 @@ class EngineActor {
         const SessionEffects begin_fx = engine_.transition(SessionEvent::live_begin_finalize);
         if (!begin_fx.accepted)
             return;
+        struct DeferredAudioClose {
+            Recorder &r;
+            bool active = false;
+            ~DeferredAudioClose() {
+                if (active)
+                    r.finish_stop();
+            }
+        } deferred_close{engine_.recorder, begin_fx.stop_live};
         if (begin_fx.stop_live) {
-            auto slice = engine_.recorder.stop_slice_from(stream.offset());
+            auto slice = engine_.recorder.freeze_slice_from(stream.offset());
             if (slice.start > stream.offset())
                 stream.rebase(slice.start);
             tail = std::move(slice.samples);
@@ -360,21 +368,23 @@ class EngineActor {
             std::fputs("ane-dictate: live dictation not started: recording for a socket client\n", stderr);
             return;
         }
-        try {
-            if (fx.start_live)
-                engine_.recorder.start(SampleWindow::Mode::sliding_window);
-        } catch (const std::exception &e) {
-            (void)engine_.transition(SessionEvent::abort);
-            if (hud_)
-                hud_->set(HudState::error, {{}, "Microphone unavailable"});
-            std::fprintf(stderr, "ane-dictate: live dictation not started: %s\n", e.what());
-            return;
-        }
         if (hud_) {
             if (fx.hud_session_active)
                 hud_->set_session_active(*fx.hud_session_active);
             if (fx.hud_set)
                 hud_->set(*fx.hud_set);
+        }
+        try {
+            if (fx.start_live)
+                engine_.recorder.start(SampleWindow::Mode::sliding_window);
+        } catch (const std::exception &e) {
+            (void)engine_.transition(SessionEvent::abort);
+            if (hud_) {
+                hud_->set_session_active(false);
+                hud_->set(HudState::error, {{}, "Microphone unavailable"});
+            }
+            std::fprintf(stderr, "ane-dictate: live dictation not started: %s\n", e.what());
+            return;
         }
         std::fputs("ane-dictate: live dictation started\n", stderr);
         LiveStream stream;
@@ -385,7 +395,7 @@ class EngineActor {
         const LiveStream::Transcribe transcribe = [this](const std::vector<float> &samples, LiveStream::Pass pass) {
             return engine_.live_words(samples, pass);
         };
-        for (size_t wake_at = tick_samples;;) {
+        for (size_t wake_at = LiveStream::min_window;;) {
             const auto wake = engine_.recorder.wait_for(
                 wake_at, Clock::now() + audio_stall,
                 [this] { return mailbox_->requested() || !socket_queue_.empty(); });
@@ -457,6 +467,7 @@ class EngineActor {
     }
 
     void run() {
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         for (;;) {
             drain_socket_calls();
             switch (mailbox_->take_pending()) {

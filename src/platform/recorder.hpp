@@ -67,6 +67,10 @@ class Recorder {
         size_t end = 0;   // total samples recorded since start()
     };
     AudioSlice slice_from(size_t from) const;
+    // Freezes capture atomically and returns samples from `from` on without waiting for CoreAudio teardown;
+    // pair with finish_stop() once final transcription/typing completes so AudioQueueDispose never delays text output.
+    AudioSlice freeze_slice_from(size_t from);
+    void finish_stop();
     // Stops and returns the samples from absolute index `from` on along with [start, end) sample indices.
     AudioSlice stop_slice_from(size_t from);
     // Sliding-window recordings only: releases the samples before absolute index `abs_sample` (in steps of 8 s).

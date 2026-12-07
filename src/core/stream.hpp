@@ -102,8 +102,10 @@ class LiveStream {
     static constexpr size_t compact_pause = stream_rate * 16 / 10;     // 1.6 s -> drop the settled utterance
     static constexpr size_t pre_roll = stream_rate / 2;                // 500 ms kept in front of resumed speech
     static constexpr size_t anchor_patience = 3; // ticks in a row without the typed words before the window is cut
-    static constexpr size_t timed_window_limit = stream_rate * 70 / 10; // 7.0 s (+240 ms pad <= 8.8 s ANE bucket)
-    static constexpr size_t timed_context = stream_rate * 28 / 10;      // 2.8 s spoken anchor context
+    static constexpr size_t timed_window_limit = stream_rate * 70 / 10;  // 7.0 s (+240 ms pad <= 8.8 s ANE bucket)
+    static constexpr size_t single_bucket_limit = stream_rate * 84 / 10; // 8.4 s (+240 ms pad <= 8.96 s encoder_t112)
+    static constexpr size_t timed_context = stream_rate * 28 / 10;       // 2.8 s spoken anchor context
+    static constexpr size_t min_bucket_context = stream_rate * 18 / 10;  // 1.8 s fallback anchor context > 8.4 s
     static constexpr size_t right_horizon = stream_rate * 24 / 100;     // 240 ms active-speech right context
     // A word the model gives at least fast_confidence, followed by another such word, needs only this much.
     static constexpr size_t fast_horizon = stream_rate * 12 / 100; // 120 ms
@@ -200,6 +202,7 @@ class LiveStream {
     std::string finish(std::optional<std::string_view> final_text = std::nullopt, bool new_speech = true);
 
   private:
+    void apply_trim_cut(size_t cut, size_t window_len);
     void trim_if_needed(const float *window, size_t window_len);
     void append_hud_committed(const std::string &newly_typed);
     void settle(const float *window, size_t window_len, std::string &settled_text);

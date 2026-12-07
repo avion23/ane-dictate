@@ -43,8 +43,9 @@ int main(int argc, char **argv) {
     }
     {
         // Sliding window cap (used by Recorder::start(Mode::sliding_window)) and zero-mic bounded sliding discard.
-        static_assert(audio::capture_buffer_count == 8);
-        static_assert(audio::capture_buffer_samples == audio::sample_rate / 50);
+        static_assert(audio::capture_buffer_count == 10);
+        static_assert(audio::capture_buffer_samples == 256);
+        static_assert(1024 % audio::capture_buffer_samples == 0, "16 ms buffers divide 64 ms MacBook bursts evenly");
         static_assert(audio::window_cap_samples == 60 * audio::sample_rate);
 
         SampleWindow win;

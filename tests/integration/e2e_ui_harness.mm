@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -169,7 +170,16 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
     if (samples.empty())
         throw std::runtime_error("WAV file has zero samples: " + wav_path);
 
-    const auto transcriber = make_transcriber(Backend::parakeet_ane, model_dir, Precision::q8);
+    namespace fs = std::filesystem;
+    const fs::path root(model_dir);
+    std::error_code ec;
+    const bool has_q4 = fs::is_directory(root / "coreml_q4" / "encoder.mlmodelc", ec) ||
+                        fs::is_directory(root / "coreml_q4" / "encoder_t112.mlmodelc", ec);
+    const bool has_q8 = fs::is_directory(root / "coreml_q8" / "encoder.mlmodelc", ec) ||
+                        fs::is_directory(root / "coreml_q8" / "encoder_t112.mlmodelc", ec);
+    const auto transcriber = has_q4   ? make_transcriber(Backend::parakeet_coreml, model_dir, Precision::q4)
+                             : has_q8 ? make_transcriber(Backend::parakeet_coreml, model_dir, Precision::q8)
+                                      : make_transcriber(Backend::parakeet_ane, model_dir, Precision::q8);
     if (!vocab_path.empty())
         transcriber->set_vocab(vocab_path);
 

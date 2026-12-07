@@ -204,10 +204,12 @@ def main() -> int:
     args = ap.parse_args()
 
     model = pathlib.Path(args.model)
-    if any((model / "coreml_q8" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
-        backend = "parakeet-coreml"
+    if any((model / "coreml_q4" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
+        backend, precision = "parakeet-coreml", "q4"
+    elif any((model / "coreml_q8" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
+        backend, precision = "parakeet-coreml", "q8"
     elif (model / "model.safetensors").is_file():
-        backend = "parakeet-ane"
+        backend, precision = "parakeet-ane", "q8"
     else:
         print(f"skipped: no Parakeet model in {model}")
         return SKIPPED
@@ -222,7 +224,7 @@ def main() -> int:
     tmp.mkdir(parents=True, exist_ok=True)
     try:
         clips = build_clips(tmp)
-        cmd = [args.eval_stream, "--backend", backend, "--precision", "q8", "--model", str(model), "--mode", "both"]
+        cmd = [args.eval_stream, "--backend", backend, "--precision", precision, "--model", str(model), "--mode", "both"]
         proc = subprocess.run(cmd + [c["wav"] for c in clips], capture_output=True, text=True)
         if proc.returncode != 0:
             print(f"failed: eval-stream exited {proc.returncode}: {proc.stderr}")

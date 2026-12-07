@@ -33,8 +33,13 @@ def main() -> int:
         return 1
 
     model = pathlib.Path(args.model)
-    if not (model / "model.safetensors").is_file():
-        print(f"skipped: no Parakeet ANE model in {model}")
+    has_coreml = any(
+        (model / sub / name).is_dir()
+        for sub in ("coreml_q4", "coreml_q8")
+        for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")
+    )
+    if not (has_coreml or (model / "model.safetensors").is_file()):
+        print(f"skipped: no Parakeet ANE/CoreML model in {model}")
         return SKIPPED
 
     wav = pathlib.Path(args.wav)

@@ -55,14 +55,8 @@ constexpr size_t bar_count = 5;
 constexpr CGFloat bar_min = 4.0, bar_span = 18.0;                 // bar heights 4 .. 22 pt -> 8 pt above and below
 constexpr float speech_gate_rms = float(audio::speech_gate_rms); // the gate of is_silent() (-60.0 dBFS)
 constexpr float clip_rms = 0.70f;
-constexpr float decided_high = 0.85f, decided_low = 0.55f;       // shared by the bars and the pending words
-constexpr uint64_t level_interval_ns = uint64_t(audio::level_emit_interval_ms) * 1000ULL * 1000ULL; // at most 33 Hz of the AudioQueue's 50 Hz
-
-uint64_t steady_ns() {
-    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch())
-                        .count());
-}
+constexpr float decided_high = 0.85f, decided_low = 0.55f; // shared by the bars and the pending words
+constexpr uint64_t meter_frame_ns = 16ULL * 1000ULL * 1000ULL; // 60 Hz main-queue waveform refresh while listening
 
 BOOL is_dark_appearance(NSAppearance *appearance) {
     if (!appearance)
@@ -132,6 +126,8 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     NSTextField *status_label = nil; // the one centered line of the closing states
     NSScreen *locked_screen = nil;
     id<NSObject> activity = nil;
+    dispatch_source_t meter_timer = nil;
+    bool meter_running = false; // main thread only
 
     HudState current_state = HudState::hidden;
     float env = 0.f;
@@ -144,9 +140,18 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     std::atomic<bool> visible{false};
     std::atomic<uint64_t> generation{0};
     std::atomic<float> latest_rms{0.f};
+    std::atomic<float> peak_rms_since_draw{0.f};
     std::atomic<float> decidedness{1.f};
-    std::atomic<uint64_t> next_level_ns{0};
-    std::atomic<bool> level_pending{false};
+
+    void set_meter_running(bool want) {
+        if (!meter_timer || meter_running == want)
+            return;
+        if (want)
+            dispatch_resume(meter_timer);
+        else
+            dispatch_suspend(meter_timer);
+        meter_running = want;
+    }
 
     void update_rim(BOOL dark) {
         if (using_glass || !rim_gradient || !rim_mask)
@@ -211,7 +216,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         std::array<CGFloat, bar_count> heights{};
         if (active) {
             const float u = std::pow(std::clamp((db + 60.0f) / 48.0f, 0.f, 1.f), 0.78f); // -60 .. -12 dBFS
-            env = (u > env) ? (0.68f * u + 0.32f * env) : (0.28f * u + 0.72f * env);
+            env = (u > env) ? (0.52f * u + 0.48f * env) : (0.18f * u + 0.82f * env);
             hist = {env, hist[0], hist[1]};
             heights = {
                 bar_min + bar_span * (0.46 * (0.45 * hist[1] + 0.55 * hist[2])),
@@ -221,9 +226,9 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                 bar_min + bar_span * (0.46 * (0.45 * hist[1] + 0.55 * hist[2])),
             };
         } else {
-            env *= 0.72f;
+            env *= 0.84f;
             hist = {env, hist[0], hist[1]};
-            idle_phase += 0.14f;
+            idle_phase += 0.06f;
             if (idle_phase > float(2.0 * M_PI))
                 idle_phase -= float(2.0 * M_PI);
             if (reduce_motion) {
@@ -239,9 +244,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
 
         [panel.effectiveAppearance performAsCurrentDrawingAppearance:^{
             [CATransaction begin];
-            [CATransaction setAnimationDuration:(reduce_motion ? 0.0 : 0.08)];
-            [CATransaction setAnimationTimingFunction:
-                               [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
+            [CATransaction setDisableActions:YES];
             // Height is the microphone level; the tint of speech is how decided the model is about what it hears.
             NSColor *decided = nil;
             switch (certainty(decidedness.load(std::memory_order_relaxed))) {
@@ -378,14 +381,15 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                 return;
             visible.store(false, std::memory_order_relaxed);
             current_state = HudState::hidden;
+            set_meter_running(false);
             [spinner stopAnimation:nil];
             spinner.hidden = YES;
             const NSRect cur_frame = panel.frame;
             const NSRect exit_frame =
-                reduce_motion ? cur_frame : NSOffsetRect(cur_frame, 0.0, 4.0);
+                reduce_motion ? cur_frame : NSOffsetRect(cur_frame, 0.0, 2.0);
             auto self = shared_from_this();
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                ctx.duration = reduce_motion ? 0.0 : 0.14;
+                ctx.duration = reduce_motion ? 0.0 : 0.09;
                 ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.4f :0.0f :1.0f :1.0f];
                 self->panel.animator.alphaValue = 0.0;
                 if (!reduce_motion)
@@ -407,11 +411,13 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
             // Fresh session entrance: clear residual RMS/screen cache so position & bars start clean.
             locked_screen = nil;
             latest_rms.store(0.f, std::memory_order_relaxed);
+            peak_rms_since_draw.store(0.f, std::memory_order_relaxed);
             decidedness.store(1.f, std::memory_order_relaxed);
             reset_bars();
         }
         current_state = next;
         visible.store(true, std::memory_order_relaxed);
+        set_meter_running(next == HudState::listening);
 
         // Listening and finalizing show the live words; the closing states say one thing in the same place.
         const bool live = next == HudState::listening || next == HudState::finalizing;
@@ -500,16 +506,16 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
             const NSPoint origin = origin_for_pill();
             const NSRect target_frame = NSMakeRect(origin.x, origin.y, pill_width, pill_height);
             const NSRect start_frame =
-                reduce_motion ? target_frame : NSOffsetRect(target_frame, 0.0, 4.0);
+                reduce_motion ? target_frame : NSOffsetRect(target_frame, 0.0, 2.0);
             const BOOL interrupting_hide = panel.isVisible && panel.alphaValue > 0.02;
             if (!interrupting_hide) {
                 [panel setFrame:start_frame display:YES];
-                panel.alphaValue = 0.0;
+                panel.alphaValue = reduce_motion ? 1.0 : 0.55;
             }
             [panel orderFrontRegardless];
             [panel invalidateShadow];
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                ctx.duration = reduce_motion ? 0.0 : 0.16;
+                ctx.duration = reduce_motion ? 0.0 : 0.07;
                 ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
                 panel.animator.alphaValue = 1.0;
                 if (!reduce_motion)
@@ -685,6 +691,21 @@ Hud::Hud() : state_(std::make_shared<State>()) {
         state_->fade_mask = fade_mask;
         state_->label = label;
         state_->status_label = status_label;
+
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (timer) {
+            dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, meter_frame_ns, 2ULL * 1000ULL * 1000ULL);
+            dispatch_source_set_event_handler(timer, ^{
+                @autoreleasepool {
+                    if (auto s = weak_state.lock()) {
+                        const float cur = s->latest_rms.load(std::memory_order_relaxed);
+                        const float burst_peak = s->peak_rms_since_draw.exchange(cur, std::memory_order_relaxed);
+                        s->apply_level(std::max(cur, burst_peak));
+                    }
+                }
+            });
+            state_->meter_timer = timer;
+        }
     }
 }
 
@@ -692,6 +713,14 @@ Hud::~Hud() {
     state_->closed = true;
     state_->visible = false;
     @autoreleasepool {
+        if (state_->meter_timer) {
+            dispatch_source_cancel(state_->meter_timer);
+            if (!state_->meter_running) {
+                dispatch_resume(state_->meter_timer);
+                state_->meter_running = true;
+            }
+            state_->meter_timer = nil;
+        }
         if (state_->panel) {
             [state_->spinner stopAnimation:nil];
             [state_->panel orderOut:nil];
@@ -741,9 +770,9 @@ void Hud::set(HudState next, const HudUpdate &update) {
     uint16_t hide_ms = update.auto_hide_ms;
     if (!hide_ms) {
         if (next == HudState::committing)
-            hide_ms = 450;
+            hide_ms = 320;
         else if (next == HudState::cancelled)
-            hide_ms = 750;
+            hide_ms = 600;
         else if (next == HudState::error)
             hide_ms = 1500;
     }
@@ -761,22 +790,10 @@ void Hud::set_level(float rms) {
     if (!state_->visible.load(std::memory_order_relaxed))
         return;
     state_->latest_rms.store(rms, std::memory_order_relaxed);
-    const uint64_t now = steady_ns();
-    uint64_t next_allowed = state_->next_level_ns.load(std::memory_order_relaxed);
-    if (now < next_allowed)
-        return;
-    if (!state_->next_level_ns.compare_exchange_strong(next_allowed, now + level_interval_ns,
-                                                       std::memory_order_relaxed))
-        return;
-    if (state_->level_pending.exchange(true, std::memory_order_acq_rel))
-        return;
-    auto s = state_;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        s->level_pending.store(false, std::memory_order_release);
-        @autoreleasepool {
-            s->apply_level(s->latest_rms.load(std::memory_order_relaxed));
-        }
-    });
+    float cur = state_->peak_rms_since_draw.load(std::memory_order_relaxed);
+    while (rms > cur &&
+           !state_->peak_rms_since_draw.compare_exchange_weak(cur, rms, std::memory_order_relaxed)) {
+    }
 }
 
 void Hud::set_decidedness(float decidedness) {

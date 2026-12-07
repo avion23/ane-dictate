@@ -712,45 +712,77 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
     return false;
 }
 
+void LiveStream::apply_trim_cut(size_t cut, size_t window_len) {
+    trim_committed(agreement_, cut);
+    offset_ += cut;
+    seen_len_ = window_len - cut;
+    // Keep last_words_ aligned with the trimmed window so pause-settling cache stays valid: the words
+    // ending after the cut move to the front, in place.
+    size_t kept = 0;
+    for (size_t at = 0; at < last_words_.size(); ++at) {
+        Word &w = last_words_[at];
+        if (w.end_sample <= cut)
+            continue;
+        w.start_sample = w.start_sample > cut ? w.start_sample - cut : 0;
+        w.end_sample -= cut;
+        if (kept != at)
+            last_words_[kept] = std::move(w);
+        ++kept;
+    }
+    last_words_.resize(kept);
+}
+
 void LiveStream::trim_if_needed(const float *window, size_t window_len) {
-    if (window_len <= timed_window_limit || agreement_.committed.size() < 5)
+    if (window_len <= timed_window_limit)
         return;
 
-    // Pick the latest inter-word boundary leaving >= 4 committed anchor words AND >= 2.2 s of audio context.
-    // Adjacent TDT words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
+    //Adjacent TDT words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
     constexpr size_t boundary_slack = stream_rate * 8 / 100;
-    for (size_t i = agreement_.committed.size() - 5;; --i) {
-        const size_t end_i = i < agreement_.committed_ends.size() ? agreement_.committed_ends[i] : 0;
-        const size_t start_next = (i + 1) < agreement_.committed_starts.size() ? agreement_.committed_starts[i + 1] : 0;
-        const size_t hi_edge = std::max(end_i, start_next);
-        if (end_i > 0 && start_next > 0 && start_next + boundary_slack >= end_i &&
-            window_len >= hi_edge + timed_context) {
-            const size_t lo_search = std::min(end_i, start_next);
-            const size_t hi_search = std::min(window_len, hi_edge + boundary_slack);
-            const size_t cut = quietest_point(window, lo_search, hi_search);
-            if (cut >= stream_rate) {
-                trim_committed(agreement_, cut);
-                offset_ += cut;
-                seen_len_ = window_len - cut;
-                // Keep last_words_ aligned with the trimmed window so pause-settling cache stays valid: the words
-                // ending after the cut move to the front, in place.
-                size_t kept = 0;
-                for (size_t at = 0; at < last_words_.size(); ++at) {
-                    Word &w = last_words_[at];
-                    if (w.end_sample <= cut)
-                        continue;
-                    w.start_sample = w.start_sample > cut ? w.start_sample - cut : 0;
-                    w.end_sample -= cut;
-                    if (kept != at)
-                        last_words_[kept] = std::move(w);
-                    ++kept;
+    const auto try_inter_word_cut = [&](size_t min_anchor, size_t min_context) {
+        if (agreement_.committed.size() < min_anchor + 1)
+            return false;
+        for (size_t i = agreement_.committed.size() - (min_anchor + 1);; --i) {
+            const size_t end_i = i < agreement_.committed_ends.size() ? agreement_.committed_ends[i] : 0;
+            const size_t start_next =
+                (i + 1) < agreement_.committed_starts.size() ? agreement_.committed_starts[i + 1] : 0;
+            const size_t hi_edge = std::max(end_i, start_next);
+            if (end_i > 0 && start_next > 0 && start_next + boundary_slack >= end_i &&
+                window_len >= hi_edge + min_context) {
+                const size_t lo_search = std::min(end_i, start_next);
+                const size_t hi_search = std::min(window_len, hi_edge + boundary_slack);
+                const size_t cut = quietest_point(window, lo_search, hi_search);
+                if (cut >= stream_rate) {
+                    apply_trim_cut(cut, window_len);
+                    return true;
                 }
-                last_words_.resize(kept);
-                return;
             }
+            if (i == 0)
+                break;
         }
-        if (i == 0)
-            break;
+        return false;
+    };
+
+    // Primary trim past 7.0 s: keep >= 4 committed anchor words and >= 2.8 s of audio context.
+    if (try_inter_word_cut(4, timed_context))
+        return;
+
+    // Single-bucket guard past 8.4 s (before 8.72 s + 0.24 s pad spills out of encoder_t112 into 2 ANE passes/tick):
+    // allow >= 1 committed anchor word with >= 1.8 s context, or trim >= 1.0 s of dead pre-speech air before word 0.
+    if (window_len <= single_bucket_limit)
+        return;
+    if (try_inter_word_cut(1, min_bucket_context))
+        return;
+
+    size_t first_start = 0;
+    if (!agreement_.committed_starts.empty() && agreement_.committed_starts.front() > 0)
+        first_start = agreement_.committed_starts.front();
+    else if (!last_words_.empty())
+        first_start = last_words_.front().start_sample;
+    const size_t min_cut = std::max(stream_rate, window_len - single_bucket_limit);
+    if (first_start >= min_cut + pre_roll && window_len + pre_roll >= first_start + min_bucket_context) {
+        const size_t cut = quietest_point(window, min_cut, first_start - pre_roll);
+        if (cut >= min_cut && window_len - cut <= single_bucket_limit)
+            apply_trim_cut(cut, window_len);
     }
 }
 

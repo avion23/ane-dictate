@@ -6,9 +6,9 @@ namespace dictate::audio {
 inline constexpr size_t sample_rate = 16000;
 inline constexpr size_t live_tick_ms = 100;
 inline constexpr size_t live_tick_samples = sample_rate * live_tick_ms / 1000;
-inline constexpr size_t capture_buffer_ms = 20;
+inline constexpr size_t capture_buffer_ms = 16;
 inline constexpr size_t capture_buffer_samples = sample_rate * capture_buffer_ms / 1000;
-inline constexpr size_t capture_buffer_count = 8;
+inline constexpr size_t capture_buffer_count = 10;
 inline constexpr uint32_t level_emit_interval_ms = 30;
 inline constexpr double speech_gate_rms = 0.0010;    // -60 dBFS
 inline constexpr double ambient_ceiling_rms = 7e-3;  // -43 dBFS

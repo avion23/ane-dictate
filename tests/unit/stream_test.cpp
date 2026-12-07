@@ -1244,6 +1244,58 @@ int main() {
         expect(ls.phase() == LiveStream::Phase::paused ? "paused" : "other", "paused", "pre-pause: enters Phase::paused");
     }
 
+    {
+        // Single-bucket window guard (> 8.4 s with < 5 committed words, or >= 1.5 s dead pre-speech air): trims the
+        // live window back under single_bucket_limit (8.4 s) so ticks never spill out of encoder_t112 (8.96 s) into
+        // two ANE passes per tick.
+        {
+            LiveStream ls;
+            std::vector<float> audio(stream_rate * 9, 0.f);
+            for (size_t i = 0; i < audio.size(); ++i)
+                audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
+            // Silent inter-word pause around 2.8 s between w1 and w2.
+            for (size_t i = stream_rate * 27 / 10; i < stream_rate * 30 / 10; ++i)
+                audio[i] = 0.f;
+            std::string settled;
+            ls.plan_tick(audio.data(), audio.size(), settled);
+            const std::vector<Word> sparse{
+                {"w0", stream_rate * 5 / 10, stream_rate * 14 / 10, 0.9f},
+                {"w1", stream_rate * 16 / 10, stream_rate * 27 / 10, 0.9f},
+                {"w2", stream_rate * 30 / 10, stream_rate * 55 / 10, 0.9f},
+                {"w3", stream_rate * 60 / 10, stream_rate * 86 / 10, 0.9f},
+            };
+            ls.apply_words(audio.data(), audio.size(), sparse, 1);
+            expect(ls.apply_words(audio.data(), audio.size(), sparse, 1), "w0 w1 w2",
+                   "single-bucket guard: 3 committed words (< 5)");
+            expect(ls.offset() >= stream_rate * 27 / 10 && audio.size() - ls.offset() <= LiveStream::single_bucket_limit
+                       ? "trimmed"
+                       : "spilled",
+                   "trimmed", "single-bucket guard: 9 s sparse window trims below 8.4 s single_bucket_limit");
+            expect(ls.agreement().committed.size(), 1, "single-bucket guard: keeps >= 1 anchor word");
+            expect(ls.agreement().committed.front(), "w2", "single-bucket guard: anchor word is w2");
+        }
+        {
+            LiveStream ls;
+            std::vector<float> audio(stream_rate * 9, 0.f);
+            for (size_t i = 0; i < audio.size(); ++i)
+                audio[i] = 0.04f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(stream_rate));
+            for (size_t i = stream_rate * 2; i < stream_rate * 23 / 10; ++i)
+                audio[i] = 0.f;
+            std::string settled;
+            ls.plan_tick(audio.data(), audio.size(), settled);
+            const std::vector<Word> late_onset{
+                {"hello", stream_rate * 50 / 10, stream_rate * 62 / 10, 0.9f},
+                {"world", stream_rate * 64 / 10, stream_rate * 85 / 10, 0.9f},
+            };
+            ls.apply_words(audio.data() + ls.offset(), audio.size() - ls.offset(), late_onset, 1);
+            expect(ls.offset() >= stream_rate * 2 && audio.size() - ls.offset() <= LiveStream::single_bucket_limit
+                       ? "trimmed"
+                       : "spilled",
+                   "trimmed", "single-bucket guard: dead pre-speech head trims below 8.4 s with 0 committed words");
+            expect(ls.hud_pending(), "hello world", "single-bucket guard: pending words survive pre-speech trim");
+        }
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

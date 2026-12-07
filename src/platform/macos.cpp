@@ -26,15 +26,17 @@ struct Release {
 };
 template <typename T> using Owned = std::unique_ptr<std::remove_pointer_t<T>, Release>;
 
-// keyDown and keyUp, with no modifiers so a held Ctrl or Cmd does not turn text into shortcuts.
-void post_key(CGKeyCode key, const UniChar *units, size_t count) {
+// keyDown and keyUp from an isolated private event source, with no modifiers so a held Ctrl or Cmd does not turn text
+// into shortcuts, tagged with carbon_sig so our own Hotkeys CGEventTap passes synthetic events through in O(1).
+void post_key(CGEventSourceRef source, CGKeyCode key, const UniChar *units, size_t count) {
     for (const bool down : {true, false}) {
-        const Owned<CGEventRef> event(CGEventCreateKeyboardEvent(nullptr, key, down));
+        const Owned<CGEventRef> event(CGEventCreateKeyboardEvent(source, key, down));
         if (!event) {
             std::fputs("ane-dictate: cannot create a keyboard event\n", stderr);
             return;
         }
         CGEventSetFlags(event.get(), 0);
+        CGEventSetIntegerValueField(event.get(), kCGEventSourceUserData, int64_t(carbon_sig));
         if (count)
             CGEventKeyboardSetUnicodeString(event.get(), UniCharCount(count), units);
         CGEventPost(kCGHIDEventTap, event.get());
@@ -106,11 +108,12 @@ void type_text(std::string_view utf8) {
         std::fputs("ane-dictate: cannot decode the text to type\n", stderr);
         return;
     }
+    const Owned<CGEventSourceRef> source(CGEventSourceCreate(kCGEventSourceStatePrivate));
     std::vector<UniChar> units(size_t(CFStringGetLength(string.get())));
     CFStringGetCharacters(string.get(), CFRangeMake(0, CFIndex(units.size())), units.data());
     for (size_t at = 0; at < units.size();) {
         if (units[at] == u'\n') {
-            post_key(key_return, nullptr, 0);
+            post_key(source.get(), key_return, nullptr, 0);
             ++at;
             continue;
         }
@@ -125,7 +128,7 @@ void type_text(std::string_view utf8) {
             else if (start <= at && CFStringIsSurrogateHighCharacter(units[end - 1]) && end - at > 1)
                 --end;
         }
-        post_key(0, units.data() + at, end - at);
+        post_key(source.get(), 0, units.data() + at, end - at);
         at = end;
     }
 }
@@ -381,12 +384,16 @@ CGEventRef Hotkeys::handle(CGEventType type, CGEventRef event) {
         CGEventTapEnable(tap_, true);
         return event;
     case kCGEventKeyUp: {
+        if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == int64_t(carbon_sig))
+            return event;
         if (CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) != swallow_up_)
             return event;
         swallow_up_ = -1;
         return nullptr;
     }
     case kCGEventKeyDown:
+        if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == int64_t(carbon_sig))
+            return event;
         break;
     default:
         return event;
