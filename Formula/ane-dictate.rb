@@ -40,7 +40,7 @@ class AneDictate < Formula
 
   def caveats
     <<~EOS
-      Download the Parakeet TDT 0.6B v3 model once (2.5 GB, 25 languages):
+      Download the Parakeet TDT 0.6B v3 CoreML Q4 ANE bundle once (1.1 GB, 25 languages, SHA-256 verified):
         ane-dictate download
 
       Or export the smaller Whistle ANE model (about 220 MB, needs uv) for --backend whistle:
