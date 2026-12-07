@@ -86,18 +86,16 @@ After every `brew upgrade ane-dictate`, re-run the script without `--init` and r
 
 | Backend | `short_en` (5.6 s) | `long_en` (17.9 s) | Boot | RSS | Live WER (Overall / Norm) | Live Lag (mean / p90) | NonSpeech | GPU |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`parakeet-coreml` `q8`** | 🟢 **15.60 ms** | 🟢 **53.70 ms** | 🟢 **88–107 ms** *(warm)* | 🟢 **141–144 MB** | 🟢 **1.86% / 1.24%** | **447 / 680 ms** | `0` | 🟢 **0%** |
-| `parakeet-coreml` `q4` *(4-bit LUT)* | 🟢 **15.80 ms** | **54.80 ms** | 🟢 **84–102 ms** *(warm)* | 🟢 **143–145 MB** | 2.32% / 1.55% | — | `0` | 🟢 **0%** |
-| **`parakeet-ane` `q8`** *(default)* | 🟢 **16.50 ms** | **57.10 ms** | 🟡 12.1–12.3 s | 1.42 GB | 🟢 **2.01% / 1.39%** | **467 / 700 ms** | `0` | 🟢 **0%** |
+| **`parakeet-coreml` `q4`** *(2-Pass Hybrid Q4 + F16 Head, default)* | 🟢 **17.40 ms** | 🟢 **59.50 ms** | 🟢 **82–106 ms** *(warm)* | 🟢 **152–161 MB** | 🟢 **3.25% / 2.32%** *(batch **2.17% / 1.55%**)* | **423 / 700 ms** | `0` | 🟢 **0%** |
+| **`parakeet-ane` `q8`** *(direct MIL)* | 🟢 **16.50 ms** | **57.10 ms** | 🟡 12.1–12.3 s | 1.42 GB | 🟢 **2.01% / 1.39%** | **467 / 700 ms** | `0` | 🟢 **0%** |
 
-*(Both `parakeet-coreml:q8:live` and `parakeet-ane:q8:live` score `100.00%` technical-term recall (`TechRec`) and `61.3` / `60.5` `PunctF1` across disturbed speech. `short_en` decoder benefits from the predictor LSTM prefix state cache on repeated clips; `long_en` reflects cold decoder gains.)*
+*(`parakeet-coreml:q4` uses 2-Pass Alternating Centroid-GPTQ Non-STE Hybrid Q4 + ReLU-homogeneity head gauge + 8-row NEON SDOT + contiguous `Fp16Backing`, achieving `6.6191` 90-clip `eval-stream` fitness vs. `5.6958` on Q8, `100.00%` batch / `92.31%` live `TechRec`, `64.6` live `PunctF1`, and `0.00%` `quiet_dropoff` WER with zero silent Q8 fallback.)*
 
 **Physical iPhone & Multilingual / Custom-Vocab Benchmarks** ([`iphone_bench_rpc.py`](https://github.com/avion23/ane-dictate-ios/blob/main/scripts/iphone_bench_rpc.py), [`ane-weights eval multilingual`](python/ane_weights/eval/multilingual.py)):
 
-- **iPhone 14 Pro Max (`A16 ANE`, Q8 CoreML `1,729 / 1,729` `100%` ANE on 16 cores):**
-  - **Batch (`clean_sample_en`, `5.855 s`):** wall `p50 30.1 ms` / `p90 31.6 ms` (`8.1 ms` frontend, `18.5 ms` encoder, `2.9 ms` decoder), **`191.34× RTFx`**, `0.0%` WER, `134 MB` peak footprint.
-  - **Streaming E2E (`100 ms` ticks):** `clean_sample_en` tick `p50 25.9 ms` / `p90 28.0 ms`, encoder `p50 17.0 ms` / `p95 17.5 ms`, decoder `2.35 ms`, `stop_ms / last_word_lag_ms 28.6 ms`, `156 MB` peak RSS, `RTFx 4.30`; `pause_resume_en` (`+2.5 s` silence + repeat) tick `p50 26.3 ms`, decoder `2.44 ms`, `30.6 ms` stop lag, `RTFx 4.92` (`143` ticks), clean pause-resume recovery.
-  - **Sustained Thermal Endurance (`30 s` loop):** **`896` consecutive runs**, **`0` failures**, **`174.83× RTFx`**, wall `p50 33.8 ms` / `p95 35.7 ms` / `max 38.7 ms` (`encoder p50 17.7 ms` / `p95 18.8 ms`), `1.053` latency drift (`last5 / first5`), warm reload `124.3 ms`, `141 MB` peak footprint, thermal `nominal (440) -> fair (456)`.
+- **iPhone 14 Pro Max (`A16 ANE`, Hybrid Q4 CoreML `2,089 / 2,089` `100%` ANE on 16 cores):**
+  - **Batch (`clean_sample_en`, `5.855 s`):** wall `p50 26.3 ms` / `p90 27.5 ms` (`4.5 ms` frontend, `18.6 ms` encoder, `2.5 ms` decoder), **`220.59× RTFx`** (`235.57×` at `-50 dBFS` quiet, `234.44×` at `12 dB` SNR, `237.09×` at `-1 dBFS` loud), `0.0%` normalized WER across all 4 conditions, `0/0` non-speech insertions, `151 MB` loaded / `172 MB` peak footprint.
+  - **Streaming E2E (`100 ms` ticks):** `clean_sample_en` tick `p50 24.0 ms` / `p90 28.3 ms`, encoder `p50 18.0 ms` / `p95 24.2 ms`, decoder `2.18 ms`, **`stop_ms / last_word_lag_ms 24.8 ms`**, `159 ms` cold load / `111 ms` warm reload, `172 MB` peak RSS, `RTFx 4.32`; `pause_resume_en` (`14.21 s`, `+2.5 s` silence + repeat) encoder `p50 18.0 ms` / `p95 18.4 ms`, decoder `2.13 ms`, **`0.16 ms` stop lag**, `RTFx 5.36` (`143` ticks), `0.0%` normalized WER.
 - **Multilingual `eval multilingual` live WER% (`parakeet-ane:q8`):** `en` **`0.0%`**, `fr` **`5.26%`**, `es` **`5.26%`**, `nl` **`6.25%`**, `it` **`11.76%`**, `de` **`31.03%`**, `de_en_codeswitch` **`38.89%`**.
 - **Domain jargon shallow fusion (`--vocab`):** raises domain jargon recall from `25.0%` (`4/16`) → **`81.25%` (`13/16`) batch** (`norm_wer 52.38% -> 19.05%`) and `25.0%` → **`75.0%` (`12/16`) live** (`norm_wer 59.52% -> 30.95%`), with `0` clean control transcripts changed and `0` silence insertions; on the `34`-clip `eval quality` suite the loaded vocabulary costs `+1` normalized word error in each mode (`10 -> 11` batch, `8 -> 9` live of `646` words). See [Weight Optimization §4](docs/weight-optimization.md#4-runtime-hotword-shallow-fusion--offline-vocabulary-learning).
 

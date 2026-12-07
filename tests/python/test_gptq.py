@@ -1259,6 +1259,8 @@ def test_run_sequential_parakeet_gptq_quiet_calib_stride_validation(monkeypatch:
         return orig(acts_np)
 
     monkeypatch.setattr(gptq_mod, "activation_moments", spy_moments)
+    # Skip inner 168-matrix k-means quantization after activation_moments records the 4 + 2 quiet clips.
+    monkeypatch.setattr(gptq_mod, "gptq_quantize_matrix", lambda w, *a, **kw: w)
     run_sequential_parakeet_gptq(
         weights,
         [clip, clip, clip, clip],
