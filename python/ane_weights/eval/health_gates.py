@@ -68,6 +68,15 @@ GATE_MULTILINGUAL_SENTENCES: dict[str, tuple[str, ...]] = {
     ),
 }
 
+GATE_INTERROGATIVE_SENTENCES: dict[str, str] = {
+    "en": "Did the archive verification finish without any checksum mismatch?",
+    "de": "Kommt der Regionalzug heute pünktlich auf Gleis vier an?",
+    "fr": "Est-ce que la sauvegarde quotidienne fonctionne correctement ce soir?",
+    "es": "¿Llegó el paquete certificado a la recepción esta mañana?",
+    "it": "Hai già inviato la conferma scritta al responsabile tecnico?",
+    "nl": "Werkt de nieuwe verbinding stabiel tijdens het videogesprek?",
+}
+
 
 @dataclass(frozen=True)
 class GateThresholds:
@@ -81,6 +90,7 @@ class GateThresholds:
     max_nonspeech_words: int = 0
     max_batch_rtf: float = 0.020
     max_sticky_inf_events: int = 0
+    min_question_recall_pct: float = 75.0
 
 
 @dataclass(frozen=True)
@@ -105,6 +115,7 @@ def evaluate_gate_metrics(
     nonspeech_words: int,
     batch_rtf: float,
     sticky_inf_events: int = 0,
+    question_recall_pct: float | None = None,
     thresholds: GateThresholds = GateThresholds(),
 ) -> dict[str, Any]:
     """Pure deterministic evaluator mapping measured metrics across all 5 gates to pass/fail verdicts."""
@@ -182,6 +193,21 @@ def evaluate_gate_metrics(
         )
     )
 
+    if question_recall_pct is not None:
+        g6_ok = bool(np.isfinite(question_recall_pct) and question_recall_pct >= thresholds.min_question_recall_pct)
+        gates.append(
+            GateVerdict(
+                name="6_interrogative_question_recall",
+                passed=g6_ok,
+                metrics={"question_recall_pct": round(float(question_recall_pct), 2)},
+                reason=(
+                    ""
+                    if g6_ok
+                    else f"question_recall={question_recall_pct:.2f}% < {thresholds.min_question_recall_pct:.2f}%"
+                ),
+            )
+        )
+
     all_passed = all(g.passed for g in gates)
     return {
         "passed": all_passed,
@@ -191,12 +217,12 @@ def evaluate_gate_metrics(
 
 
 def _word_error_pct(refs: Sequence[str], hyps: Sequence[str], *, lang: str = "en") -> float:
-    norm = asr_metrics.normalize_asr_words if lang == "en" else asr_metrics.normalize_words
+    norm_lang = lang if lang in asr_metrics.SUPPORTED_NORM_LANGUAGES else "detect"
     total_ref = 0
     total_err = 0
     for ref, hyp in zip(refs, hyps, strict=True):
-        rw = norm(ref)
-        hw = norm(hyp)
+        rw = asr_metrics.normalize_asr_words(ref, lang=norm_lang)
+        hw = asr_metrics.normalize_asr_words(hyp, lang=norm_lang)
         sub, dele, ins = asr_metrics.edit_ops(rw, hw)
         total_ref += len(rw)
         total_err += sub + dele + ins
@@ -391,6 +417,27 @@ def run_live_health_gates(
             audit_res = audit_ane_weights(str(model_dir), ln_guard=LnGuard.ALL)
             sticky_inf = int(audit_res.get("emitted_ln_sticky_inf_instances", 0))
 
+        # 6. Live spoken question-mark recall across installed European voices (with 1.0 s settle tail)
+        q_wavs: list[Path] = []
+        q_langs: list[str] = []
+        for lang, q_text in GATE_INTERROGATIVE_SENTENCES.items():
+            voice = picked_voices.get(lang)
+            if voice is None:
+                continue
+            wp = tmp / f"question_{lang}.wav"
+            arr = synthesize_say(q_text, wp, voice, rate_wpm=175)
+            lead_q = np.zeros(int(0.20 * RATE), dtype=np.float32)
+            tail_q = np.zeros(int(1.05 * RATE), dtype=np.float32)
+            write_wav_f32(wp, np.concatenate([lead_q, arr, tail_q]))
+            q_wavs.append(wp)
+            q_langs.append(lang)
+
+        q_recall: float | None = None
+        if q_wavs:
+            q_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, "live", q_wavs)
+            q_hits = sum(1 for r in q_rows if "?" in str(r.get("text", "")))
+            q_recall = 100.0 * q_hits / float(len(q_wavs))
+
         verdict = evaluate_gate_metrics(
             clean_wer_by_lang=clean_wer_by_lang,
             cafe_live_wer_pct=cafe_live_wer,
@@ -399,6 +446,7 @@ def run_live_health_gates(
             nonspeech_words=nonspeech_words,
             batch_rtf=batch_rtf,
             sticky_inf_events=sticky_inf,
+            question_recall_pct=q_recall,
             thresholds=thresholds,
         )
         verdict["backend"] = backend
@@ -409,7 +457,8 @@ def run_live_health_gates(
 
 def add_health_gates_arguments(ap: argparse.ArgumentParser) -> None:
     """Arguments of `ane-weights eval health-gates`."""
-    ap.add_argument("--eval-stream", required=True, help="Path to built eval-stream binary")
+    default_bin = Path(__file__).resolve().parents[3] / "build" / "eval-stream"
+    ap.add_argument("--eval-stream", default=str(default_bin), help="Path to built eval-stream binary")
     ap.add_argument("--ane-dictate", default=None, help="Optional path to built ane-dictate CLI binary")
     ap.add_argument("--model", default=str(default_model_dir()), help="Model directory")
     ap.add_argument("--backend", default="parakeet-coreml", choices=("parakeet-coreml", "parakeet-ane", "parakeet-mlx"))

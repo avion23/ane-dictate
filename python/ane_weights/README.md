@@ -14,6 +14,13 @@ Naive FP16/Q8/Q4 export triggers ANE fixed-point `±32,768` accumulator overflow
 - **GPTQ CoreML export ([`export/parakeet_coreml.py`](../../export/parakeet_coreml.py), [`gptq.py`](gptq.py)):**
   - Calibrates with `ane_ln=ln_guard` (including `LnGuard.ALL` guarded FP16-eps LayerNorm) and threads `return_biases=True` (`bias_updates["joint.enc.bias"]`) directly into `build_encoder_model(..., override_biases=...)`.
   - Produces shared `encoder.mlmodelc` (`ct.EnumeratedShapes`, `T=32,112`) or separate buckets (`--buckets separate`) at `q8` / `q4` only.
+- **Multilingual canonical ITN & word-aligned punctuation ([`asr_metrics.py`](asr_metrics.py)):**
+  - Canonicalizes spoken vs. written numbers, compounds (`zweihundertfünfzig`, `vierentwintig`), clitics (`l'`, `qu'`, `'t`), clock times (`14:30 Uhr`, `16h30`), European decimal commas, currencies, and abbreviations across `en`, `de`, `fr`, `es`, `it`, `nl`, `de+en`, and `detect`, alongside word-aligned positional punctuation F1 (`.`, `,`, `?`, `!`, `question_f1_pct`).
+- **Non-parametric statistical comparison, calibration & corpus auditing ([`statistics.py`](statistics.py), [`eval/compare.py`](eval/compare.py), [`corpus_audit.py`](corpus_audit.py)):**
+  - `ane-weights eval compare`: Utterance-clustered ratio-of-sums WER bootstrap (Percentile + Efron BCa 95% CIs + jackknife outlier diagnostics), exact meet-in-the-middle / Phipson-Smyth paired sign-flip test, NIST MAPSSWE Wilcoxon/sign, exact/mid-$p$ McNemar, paired mean & `p90` lag bootstrap, confidence calibration (`ECE`, `Brier`, `NLL`, `AURC`, Clopper-Pearson optimal `fast_confidence` $\tau^*$), BH-FDR/Holm multi-slice correction, TOST non-inferiority gate, and intra-utterance MDE sample-size calculator.
+  - `ane-weights corpus-audit`: 3-layer split leakage audit (WAV SHA-256, canonical transcript, 4-gram Jaccard), language/punctuation/interrogative/digit stratification, and waveform health (`digital_clipping`, `dc_offset`, `unexpected_silence`, `non_finite`), plus 6-gate `eval health-gates` (`6_interrogative_question_recall`).
+- **Clean-teacher & right-edge causal frontier distillation ([`acoustics.py`](acoustics.py), [`distill_ane.py`](distill_ane.py)):**
+  - Pairs noisy multi-condition crops (`apply_condition_pair`) and C++-exact truncated streaming prefixes (`conditioned_live_window` / `live_frontier_condition_pair` with `--live-frontier-stride`, `--frontier-loss-boost`, and `--joint-norm-anchor`) against full-context dry clean teacher targets across declarative + 6-language `MULTILINGUAL_INTERROGATIVE_PROMPTS`.
 
 ## Constraints & Invariants
 - **Zero silent fallbacks:**

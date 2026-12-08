@@ -1564,6 +1564,39 @@ int main() {
                "trim: words sharing an 80 ms frame are cut inside that frame");
     }
 
+    {
+        // Loud-to-quiet dropoff across a >= 300 ms word pause: first clause at -16 dBFS (0.16 RMS), 420 ms quiet
+        // pause (-66 dBFS = 0.0005 RMS) entering Phase::paused, then resumed quiet speech at -34 dBFS (0.020 RMS,
+        // below 0.45 * speech_rms_ = 0.072 but 40x above the pause floor). Phase::paused must wake immediately and
+        // commit the quiet clause live instead of freezing under 0.45 * speech_rms_.
+        const size_t sr = stream_rate;
+        uint32_t seed = 202612u;
+        std::vector<float> audio(6 * sr, 0.f);
+        for (float &x : audio) {
+            seed = seed * 1664525u + 1013904223u;
+            x = 0.0005f * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+        }
+        const std::vector<Word> spoken{
+            {"Loud", sr * 3 / 10, sr * 8 / 10, 0.96f},
+            {"opening", sr * 9 / 10, sr * 15 / 10, 0.96f},
+            {"quiet", sr * 195 / 100, sr * 245 / 100, 0.94f},
+            {"followup.", sr * 255 / 100, sr * 315 / 100, 0.95f},
+        };
+        for (size_t i = sr * 3 / 10; i < sr * 15 / 10; ++i)
+            audio[i] += 0.226f * std::sin(2.0f * 3.1415926f * 310.0f * float(i) / float(sr));
+        for (size_t i = sr * 195 / 100; i < sr * 315 / 100; ++i)
+            audio[i] += 0.028f * std::sin(2.0f * 3.1415926f * 310.0f * float(i) / float(sr));
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+        LiveStream ls;
+        const auto first = drive(ls, audio, 0, sr * 19 / 10, model);
+        expect(first.typed, "Loud opening", "quiet dropoff: loud opening clause commits at word pause");
+        expect(ls.phase() == LiveStream::Phase::paused ? "paused" : "other", "paused",
+               "quiet dropoff: enters Phase::paused in the 450 ms pause");
+        const auto second = drive(ls, audio, sr * 19 / 10, sr * 44 / 10, model);
+        expect(second.typed, " quiet followup.",
+               "quiet dropoff: -34 dBFS speech wakes Phase::paused and settles cleanly");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

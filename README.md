@@ -103,8 +103,12 @@ python3 bench/latency.py --backend parakeet-coreml --precision q4
 python3 bench/latency.py --backend parakeet-ane --precision q8
 python3 bench/latency.py --json baseline.json && python3 bench/latency.py --baseline baseline.json --max-regression-pct 10
 
-uv run ane-weights eval quality \
+uv run ane-weights eval quality --json /tmp/eval_q4.json \
   --configs parakeet-coreml:q4:batch parakeet-coreml:q4:live parakeet-ane:q8:batch parakeet-ane:q8:live
+uv run ane-weights eval compare --a /tmp/eval_q4.json --b /tmp/eval_q4.json \
+  --config-a parakeet-coreml:q4:batch --config-b parakeet-coreml:q4:live
+uv run ane-weights eval health-gates --backend parakeet-coreml --precision q4
+uv run ane-weights corpus-audit --builtin --strict
 
 # SNR sweep (25 / 10 / 5 / 0 / -5 dB) saved as a baseline, then a later run compared against it:
 # paired-bootstrap 95% CI and sign test per config and normalizer (raw, norm, open_asr)

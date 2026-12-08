@@ -139,6 +139,7 @@ class Command(StrEnum):
     PIPELINE = "pipeline"
     PRIOR_AUDIT = "prior-audit"
     VOCAB = "vocab"
+    CORPUS_AUDIT = "corpus-audit"
     EVAL = "eval"
     BENCH = "bench"
     TTS_CORPUS = "tts-corpus"
@@ -152,6 +153,7 @@ class EvalCommand(StrEnum):
     MULTILINGUAL = "multilingual"
     CORPUS = "corpus"
     HEALTH_GATES = "health-gates"
+    COMPARE = "compare"
 
 
 @dataclass(frozen=True)

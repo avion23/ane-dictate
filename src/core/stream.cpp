@@ -583,9 +583,17 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
                 // has just resumed is trimmed from a 900 ms span like a clink (up to 130 ms of it are dropped
                 // outright), so the last word_pause is judged on its own as well: 100 ms of speech show there.
                 const size_t recent = std::min(span, word_pause);
+                const double recent_level = trimmed_ac_level(window + (window_len - recent), recent);
+                if (window_len - word_end >= word_pause) {
+                    const double pause_floor = std::min(trimmed_ac_level(window + word_end, gate_span),
+                                                        trimmed_ac_level(window + word_end, word_pause));
+                    const double wake_cap = std::max(audio::speech_gate_rms, audio::floor_headroom * pause_floor);
+                    if (recent_level > wake_cap)
+                        return false;
+                }
                 return trimmed_ac_level(window + word_end, window_len - word_end) <= cap &&
                        trimmed_ac_level(window + (window_len - span), span) <= cap &&
-                       trimmed_ac_level(window + (window_len - recent), recent) <= cap &&
+                       recent_level <= cap &&
                        (unheard == 0 || trimmed_ac_level(window + eval_rel, unheard) <= cap);
             };
             if (eval_rel > 0 && !last_words_.empty() && window_len >= last_words_.back().end_sample + utterance_pause &&
@@ -693,9 +701,17 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         // Trimmed levels, and the last word_pause on its own, as in plan_tick(): a clink is no speech, and speech
         // that resumed 100 ms ago is no part of a 900 ms pause.
         const size_t recent = std::min(span, word_pause);
+        const double recent_level = trimmed_ac_level(window + (window_len - recent), recent);
+        if (trailing_wordless >= word_pause) {
+            const double pause_floor = std::min(trimmed_ac_level(window + last_word_end, gate_span),
+                                                trimmed_ac_level(window + last_word_end, word_pause));
+            const double wake_cap = std::max(audio::speech_gate_rms, audio::floor_headroom * pause_floor);
+            if (recent_level > wake_cap)
+                return false;
+        }
         return trimmed_ac_level(window + last_word_end, trailing_wordless) <= cap &&
                trimmed_ac_level(span_ptr, span) <= cap &&
-               trimmed_ac_level(window + (window_len - recent), recent) <= cap;
+               recent_level <= cap;
     };
     const bool model_utterance_paused = tail_dropped_below_speech(utterance_pause);
     const bool model_word_paused = model_utterance_paused || tail_dropped_below_speech(word_pause);

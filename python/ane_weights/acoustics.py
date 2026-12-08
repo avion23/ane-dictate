@@ -486,6 +486,86 @@ def multi_condition_copies(
     return [student for student, _ in multi_condition_pairs(rng, clips, stride=stride, fs=fs)]
 
 
+LIVE_LEFT_FADE_MS = 15.0
+LIVE_RIGHT_FADE_MS = 25.0
+LIVE_PAD_SIL_MS = 240.0
+
+
+def conditioned_live_window(
+    x: np.ndarray,
+    *,
+    offset_nonzero: bool = False,
+    fs: int = RATE,
+) -> np.ndarray:
+    """Exact Python replica of C++ LiveStream::conditioned_window (left/right cosine taper + 240 ms zero pad)."""
+    arr = _mono(x, "conditioned_live_window").copy()
+    if fs <= 0:
+        raise ValueError(f"fs must be > 0, got {fs}")
+    n = arr.size
+    if offset_nonzero:
+        n_in = min(n, int(round(LIVE_LEFT_FADE_MS * fs / 1000.0)))
+        if n_in > 0:
+            idx = np.arange(n_in, dtype=np.float32)
+            fade_in = 0.5 * (1.0 - np.cos(np.pi * (idx + 0.5) / float(n_in)))
+            arr[:n_in] *= fade_in.astype(np.float32)
+    n_out = min(n, int(round(LIVE_RIGHT_FADE_MS * fs / 1000.0)))
+    if n_out > 0:
+        idx = np.arange(n_out, dtype=np.float32)
+        fade_out = 0.5 * (1.0 + np.cos(np.pi * (idx + 0.5) / float(n_out)))
+        arr[n - n_out :] *= fade_out.astype(np.float32)
+    pad_sil = int(round(LIVE_PAD_SIL_MS * fs / 1000.0))
+    return np.concatenate([arr, np.zeros(pad_sil, dtype=np.float32)]).astype(np.float32)
+
+
+def live_frontier_condition_pair(
+    rng: np.random.Generator,
+    x: np.ndarray,
+    babble_pool: Sequence[np.ndarray] = (),
+    *,
+    fs: int = RATE,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """(student_live_window, full_clean_teacher, valid_prefix_samples) for causal lookahead distillation.
+
+    Truncates `x` at a random active-speech frontier L (at least 0.64 s = 8 FastConformer frames), applies
+    optional cafe babble and exact LiveStream::conditioned_window (25 ms cosine fade-out + 240 ms silence pad)
+    for the student, while keeping the full un-truncated clean utterance `x` for the teacher so prefix frames
+    [0 .. floor(L / 1280)) learn to anticipate missing right-hand future context.
+    """
+    clip = _mono(x, "live_frontier_condition_pair")
+    min_crop = min(clip.size, max(int(0.64 * fs), 1280))
+    first, last = active_span(clip, fs)
+    lo = max(min_crop, min(clip.size, first + max((last - first) // 3, 1)))
+    hi = max(lo, min(clip.size, last))
+    crop_len = int(rng.integers(lo, hi + 1)) if hi > lo else lo
+    prefix = clip[:crop_len].copy()
+    if len(babble_pool) > 0 and bool(rng.integers(2)):
+        prefix = cafe_babble_mix(
+            rng, prefix, babble_pool, snr_db=float(rng.uniform(*CAFE_SNR_DB_RANGE)), fs=fs
+        )
+    student = np.clip(conditioned_live_window(prefix, fs=fs), -_PEAK_CEILING, _PEAK_CEILING).astype(np.float32)
+    teacher = np.clip(clip, -_PEAK_CEILING, _PEAK_CEILING).astype(np.float32)
+    return student, teacher, crop_len
+
+
+def live_frontier_pairs(
+    rng: np.random.Generator,
+    clips: Sequence[np.ndarray],
+    *,
+    stride: int = 2,
+    fs: int = RATE,
+) -> list[tuple[np.ndarray, np.ndarray, int]]:
+    """Generates (student_live_window, full_clean_teacher, valid_samples) for every stride-th clip."""
+    if stride < 1:
+        raise ValueError(f"stride must be >= 1, got {stride}")
+    if not clips:
+        return []
+    pairs: list[tuple[np.ndarray, np.ndarray, int]] = []
+    for idx in range(0, len(clips), stride):
+        pool = [clip for j, clip in enumerate(clips) if j != idx] if len(clips) >= 2 else []
+        pairs.append(live_frontier_condition_pair(rng, clips[idx], pool, fs=fs))
+    return pairs
+
+
 __all__ = [
     "CAFE_SNR_DB_RANGE",
     "CONDITION_CYCLE",
@@ -501,7 +581,13 @@ __all__ = [
     "convolve_reverb",
     "direct_path_sample",
     "dish_clink_burst",
+    "LIVE_LEFT_FADE_MS",
+    "LIVE_PAD_SIL_MS",
+    "LIVE_RIGHT_FADE_MS",
+    "conditioned_live_window",
     "eyring_reflection",
+    "live_frontier_condition_pair",
+    "live_frontier_pairs",
     "measure_rt60",
     "multi_condition_copies",
     "multi_condition_pairs",

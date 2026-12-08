@@ -11,9 +11,9 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from ane_weights import cma_es, distill_ane, pipeline, prior_audit, raw_weights, tts_corpus, vocab_learn
+from ane_weights import cma_es, corpus_audit, distill_ane, pipeline, prior_audit, raw_weights, tts_corpus, vocab_learn
 from ane_weights.audit_ane import run_audit_ane
-from ane_weights.eval import closed_loop, corpus, health_gates, multilingual, quality
+from ane_weights.eval import closed_loop, compare, corpus, health_gates, multilingual, quality
 from ane_weights.fourier import DEFAULT_FOURIER_SYM_THRESHOLD
 from ane_weights.geometry import analyze_checkpoint_stats
 from ane_weights.jlens import run_jlens
@@ -297,6 +297,9 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_parser(Command.VOCAB.value, help="Learn custom hotwords and replacements from correction logs.")
     )
     tts_corpus.add_tts_corpus_arguments(sub.add_parser(Command.TTS_CORPUS.value, help=tts_corpus.CLI_DESCRIPTION))
+    corpus_audit.add_corpus_audit_arguments(
+        sub.add_parser(Command.CORPUS_AUDIT.value, help=corpus_audit.CLI_DESCRIPTION)
+    )
 
     p_eval = sub.add_parser(
         Command.EVAL.value, help="Score eval-stream transcripts on a synthesized suite or a public corpus."
@@ -316,6 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     health_gates.add_health_gates_arguments(
         eval_sub.add_parser(EvalCommand.HEALTH_GATES.value, help=health_gates.CLI_DESCRIPTION)
     )
+    compare.add_compare_arguments(eval_sub.add_parser(EvalCommand.COMPARE.value, help=compare.CLI_DESCRIPTION))
 
     p_bench = sub.add_parser(
         Command.BENCH.value, help="End-to-end daemon latency benchmark with an optional regression gate."
@@ -463,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
             return vocab_learn.run_vocab_command(args)
         case Command.TTS_CORPUS:
             return tts_corpus.run_tts_corpus_args(args)
+        case Command.CORPUS_AUDIT:
+            return corpus_audit.run_corpus_audit_args(args)
         case Command.EVAL:
             match EvalCommand(args.eval_command):
                 case EvalCommand.QUALITY:
@@ -475,6 +481,8 @@ def main(argv: list[str] | None = None) -> int:
                     return corpus.run_corpus_args(args)
                 case EvalCommand.HEALTH_GATES:
                     return health_gates.run_health_gates_args(args)
+                case EvalCommand.COMPARE:
+                    return compare.run_compare_args(args)
         case Command.BENCH:
             if not BENCH_LATENCY_SCRIPT.is_file():
                 print(f"[bench] {BENCH_LATENCY_SCRIPT} not found: run from a source checkout", file=sys.stderr)
