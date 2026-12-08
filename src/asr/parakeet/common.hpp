@@ -41,6 +41,7 @@ class ParakeetBackend : public Transcriber {
     std::vector<std::string> pieces_;
     HotwordTrie hotwords_;
     PredictorCache predictor_cache_; // of decoder_, kept from one piece to the next
+    std::vector<float> padded_piece_; // [lead_in_samples zeros | piece | <= tail_out_samples zeros]
     size_t lanes_;                   // P-cores the decoder's large matrix products are split across
 };
 

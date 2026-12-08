@@ -525,10 +525,14 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
                 flush_word();
                 counted = false;
             } else {
+                // Punctuation has no sound of its own: TDT often emits '.' or '?' at the end of a trailing pause
+                // seconds after the word finished, while the spoken word ends at its last non-punctuation token.
+                const bool mark = c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':';
                 if (cur.empty())
                     cur_start = start_sample;
+                if (cur.empty() || !mark)
+                    cur_end = end_sample;
                 cur += c;
-                cur_end = end_sample;
                 if (!counted) {
                     cur_logp += logp;
                     cur_margin = std::min(cur_margin, margin);

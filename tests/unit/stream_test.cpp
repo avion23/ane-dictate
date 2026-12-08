@@ -1,4 +1,5 @@
 // Checks the LocalAgreement-2 committer and the window cut; exits non-zero on the first failure.
+#include "core/audio_io.hpp"
 #include "core/stream.hpp"
 
 #include <cmath>
@@ -1430,6 +1431,44 @@ int main() {
         // Resumed speech at 5.5 s wakes the gate and commits 'Again!' promptly before Stop.
         const auto resumed = drive(ls, audio, sr * 52 / 10, audio.size(), model);
         expect(resumed.typed, " Again!", "noisy tail: resumed speech and its final word commit live");
+    }
+
+    {
+        // Cafe-noise regression: when TDT emits trailing sentence punctuation '.' at the very end of the growing
+        // noisy window while the spoken letters of "gospel" ended at 1.6 s, detokenize_words keeps end_sample at 1.6 s
+        // so LiveStream still detects the >= 300 ms word pause and >= 900 ms utterance pause in -35 dBFS unsteady
+        // babble without letting the window grow past single_bucket_limit.
+        const size_t sr = stream_rate;
+        uint32_t seed = 918273u;
+        const auto uniform = [&] {
+            seed = seed * 1664525u + 1013904223u;
+            return 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+        };
+        std::vector<float> audio(4 * sr, 0.f);
+        for (size_t i = 0; i < audio.size(); ++i)
+            audio[i] = 0.018f * uniform();
+        for (size_t b = sr * 17 / 10; b < sr * 35 / 10; b += sr * 25 / 100)
+            for (size_t i = b; i < std::min(audio.size(), b + sr * 20 / 1000); ++i)
+                audio[i] += 0.12f * std::sin(2.0f * 3.1415926f * 510.0f * float(i) / float(sr));
+        for (size_t i = sr * 4 / 10; i < sr * 16 / 10; ++i)
+            audio[i] += 0.22f * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+
+        expect(trailing_silence(audio.data(), sr * 30 / 10, LiveStream::word_pause) ? "quiet" : "noisy", "noisy",
+               "cafe babble + clinks keep acoustic trailing_silence false");
+        const std::vector<Word> spoken{
+            {"welcome", sr * 4 / 10, sr * 9 / 10, 0.96f},
+            {"gospel.", sr * 10 / 10, sr * 16 / 10, 0.95f},
+        };
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+        LiveStream ls;
+        const auto wp = drive(ls, audio, 0, sr * 22 / 10, model);
+        expect(wp.typed, "welcome gospel", "cafe babble: word commits at word pause via spoken end_sample");
+        const auto up = drive(ls, audio, sr * 22 / 10, sr * 30 / 10, model);
+        expect(up.typed, ".", "cafe babble: period settles cleanly at utterance pause despite unsteady bursts");
+        const auto compacted = drive(ls, audio, sr * 30 / 10, audio.size(), model);
+        expect(ls.offset() > 0 ? "compacted" : "uncompacted", "compacted",
+               "cafe babble: pause compacts window before single_bucket_limit trim");
+        expect(compacted.typed, "", "cafe babble: post-settle babble emits no duplicate words");
     }
 
     if (failures)

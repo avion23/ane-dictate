@@ -249,6 +249,40 @@ int main() {
               "abrupt onset: word timestamp shifted back accurately to sample 0");
     }
 
+    {
+        // Dense multi-piece speech with tight 40 ms inter-word gaps across >2.5x the 8.8 s ANE window: every cut
+        // lands <= 20 ms from adjacent speech, and every burst including the final piece survives in exact order.
+        constexpr size_t gap_40ms = sample_rate * 40 / 1000;
+        constexpr size_t stride = burst_len + gap_40ms;
+        constexpr size_t n_bursts = 42; // 42 * 0.54 s = 22.68 s -> 3 ANE pieces
+        const size_t total = n_bursts * stride;
+        size_t pos = 0;
+        BurstModel streamed_model(limit, true), whole_model(limit, true);
+        std::vector<float> all_samples(total, 0.f);
+        for (size_t b = 0; b < n_bursts; ++b)
+            for (size_t i = 0; i < burst_len; ++i)
+                all_samples[b * stride + i] =
+                    0.2f * std::sin(2.f * 3.1415926f * 440.f * float(i) / float(sample_rate));
+        const auto heard = hear(streamed_model, [&](float *dst, size_t max) {
+            const size_t n = std::min(max, total - pos);
+            std::copy_n(all_samples.data() + pos, n, dst);
+            pos += n;
+            return n;
+        });
+        const auto whole_words = whole_model.words(all_samples, Language::detect);
+        check(heard.result.pieces >= 3 && heard.words.size() == n_bursts && whole_words.size() == n_bursts,
+              "tight 40 ms multi-piece: all 42 bursts survive across 3 ANE pieces");
+        bool exact = heard.words.size() == n_bursts;
+        for (size_t b = 0; exact && b < n_bursts; ++b) {
+            const size_t want_s = b * stride, want_e = want_s + burst_len;
+            exact = heard.words[b].start_sample >= want_s && heard.words[b].start_sample < want_s + 16 &&
+                    heard.words[b].end_sample <= want_e && heard.words[b].end_sample + 16 > want_e &&
+                    whole_words[b].start_sample == heard.words[b].start_sample &&
+                    whole_words[b].end_sample == heard.words[b].end_sample;
+        }
+        check(exact, "tight 40 ms multi-piece: timestamps match streamed and whole-clip paths");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("long-audio-test: all passed");

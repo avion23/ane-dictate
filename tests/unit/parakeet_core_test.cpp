@@ -652,9 +652,25 @@ void test_detokenize() {
     check(words.size() == 2, "two words (control token skipped)");
     check(words[0].text == "Hello" && words[0].start_sample == 1 * 1280 && words[0].end_sample == 2 * 1280,
           "first word + start/end timestamp");
-    check(words[1].text == "world!?" && words[1].start_sample == 2 * 1280 && words[1].end_sample == 7 * 1280,
-          "second word + punct merge + byte fallback");
+    check(words[1].text == "world!?" && words[1].start_sample == 2 * 1280 && words[1].end_sample == 5 * 1280,
+          "second word + punct merge + byte fallback keeps spoken letter end_sample");
     check(pk::join_words(words) == "Hello world!?", "join_words");
+
+    // Standalone punctuation still records a non-empty [start_sample, end_sample] span.
+    const std::vector<pk::Token> lone_punct = {{3, 4, 6, 0.9f}};
+    const auto punct_words = pk::detokenize_words(pieces, lone_punct, dictate::Language::en);
+    check(punct_words.size() == 1 && punct_words[0].text == "!" && punct_words[0].start_sample == 4 * 1280 &&
+              punct_words[0].end_sample == 6 * 1280,
+          "standalone punctuation retains its own timestamp");
+
+    // Delayed sentence period emitted seconds later at the growing window's right edge must not inflate the spoken
+    // word's end_sample (which LiveStream uses to detect pauses in cafe babble).
+    const std::vector<std::string> cafe_pieces = {"\xE2\x96\x81welcome", "\xE2\x96\x81gospel", "."};
+    const std::vector<pk::Token> cafe_tokens = {{0, 3, 7, 0.96f}, {1, 8, 13, 0.96f}, {2, 55, 56, 0.92f}};
+    const auto cafe_words = pk::detokenize_words(cafe_pieces, cafe_tokens, dictate::Language::en);
+    check(cafe_words.size() == 2 && cafe_words[1].text == "gospel." && cafe_words[1].start_sample == 8 * 1280 &&
+              cafe_words[1].end_sample == 13 * 1280,
+          "delayed window-edge period keeps word end_sample at spoken letters");
 }
 
 // Vocalized hesitations are left out of the words; everything that merely looks like one stays.
@@ -1531,6 +1547,8 @@ void test_transpose_planar() {
 class CannedBackend final : public pk::ParakeetBackend {
   public:
     std::vector<float> enc;
+    std::vector<float> last_encoded_samples;
+    size_t max_chunk = dictate::max_piece_samples;
     int valid_t = 0, encoded = 0;
 
     CannedBackend(pk::TdtDecoder decoder, std::vector<std::string> pieces)
@@ -1538,8 +1556,11 @@ class CannedBackend final : public pk::ParakeetBackend {
     const char *encoder_device() const override { return "test"; }
 
   protected:
-    int encode_piece(const float *, size_t, const float *&enc_out) override {
+    size_t max_chunk_samples() const override { return max_chunk; }
+
+    int encode_piece(const float *samples, size_t n, const float *&enc_out) override {
         ++encoded;
+        last_encoded_samples.assign(samples, samples + n);
         if (valid_t == 0)
             return 0;
         timing_.frontend_ms += 1.0;
@@ -1555,18 +1576,50 @@ void test_backend() {
     pieces[7] = "\xE2\x96\x81hi";
     const auto decoder = constant_decoder(7, 4);
     CannedBackend backend(decoder, pieces);
-    const std::vector<float> clip(dictate::sample_rate, 0.f);
+    std::vector<float> clip(dictate::sample_rate, 0.25f);
 
     // A piece the encoder finds too short yields nothing from any entry point and never reaches the decoder.
     check(backend.words(clip, dictate::Language::en).empty() && backend(clip, dictate::Language::en).empty(),
           "no frames, no words");
     check(backend.encoded == 2 && backend.timing().decoder_ms == 0.0 && backend.timing().chunks == 1,
           "an empty piece costs no decoder time");
+    check(backend.last_encoded_samples.size() == clip.size() + pk::lead_in_samples + pk::tail_out_samples &&
+              std::all_of(backend.last_encoded_samples.begin(),
+                          backend.last_encoded_samples.begin() + std::ptrdiff_t(pk::lead_in_samples),
+                          [](float v) { return v == 0.f; }) &&
+              std::all_of(backend.last_encoded_samples.end() - std::ptrdiff_t(pk::tail_out_samples),
+                          backend.last_encoded_samples.end(),
+                          [](float v) { return v == 0.f; }),
+          "backend frames non-zero piece with 80 ms lead-in and 240 ms tail-out digital silence");
 
-    backend.enc.assign(size_t(t) * pk::joint_dim, 0.f);
-    backend.valid_t = t;
-    const auto want =
-        pk::detokenize_words(pieces, pk::decode_greedy(decoder, backend.enc.data(), t, 1), dictate::Language::en);
+    // Pre-padded input (like LiveStream::conditioned_window ending in 240 ms zeros) is not double-padded at the tail.
+    std::vector<float> pre_padded(dictate::sample_rate, 0.25f);
+    pre_padded.resize(dictate::sample_rate + pk::tail_out_samples, 0.f);
+    (void)backend.words(pre_padded, dictate::Language::en);
+    check(backend.last_encoded_samples.size() == pre_padded.size() + pk::lead_in_samples,
+          "pre-padded tail zeros are not duplicated");
+
+    // A full 8.80 s ANE chunk caps its padded length at ane_padded_max_samples (8.95 s -> 112 subsampled frames).
+    backend.max_chunk = pk::ane_max_chunk_samples;
+    std::vector<float> full_chunk(pk::ane_max_chunk_samples, 0.25f);
+    (void)backend.words(full_chunk, dictate::Language::en);
+    check(backend.last_encoded_samples.size() == pk::ane_padded_max_samples,
+          "full 8.80 s ANE chunk caps padded piece at bucket_large capacity");
+    backend.max_chunk = dictate::max_piece_samples;
+
+    // Encode t + 1 frames (1 lead-in frame + t body frames) and verify timestamps shift back by 1 frame and clamp <= n.
+    backend.enc.assign(size_t(t + 1) * pk::joint_dim, 0.f);
+    backend.valid_t = t + 1;
+    auto raw_tokens = pk::decode_greedy(decoder, backend.enc.data(), t + 1, 1);
+    for (auto &tok : raw_tokens) {
+        tok.start_frame = std::max(tok.start_frame - 1, 0);
+        tok.end_frame = std::max(tok.end_frame - 1, tok.start_frame + 1);
+    }
+    auto want = pk::detokenize_words(pieces, raw_tokens, dictate::Language::en);
+    for (auto &w : want) {
+        w.end_sample = std::min(w.end_sample, clip.size());
+        w.start_sample = std::min(w.start_sample, w.end_sample);
+    }
     check(want.size() == 2 && want[0].text == "hi", "reference transcript");
     const auto same = [](const std::vector<dictate::Word> &a, const std::vector<dictate::Word> &b) {
         return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto &x, const auto &y) {

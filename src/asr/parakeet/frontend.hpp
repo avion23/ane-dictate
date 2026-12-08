@@ -14,13 +14,21 @@ inline constexpr float preemphasis = 0.97f, log_guard = 1e-5f, norm_eps = 1e-5f;
 inline constexpr int d_model = 1024, heads = 8, head_dim = d_model / heads, layers = 24, ff_dim = 4 * d_model,
                      kernel = 9;
 inline constexpr int sub_channels = 256, sub_freq = mels / 8, max_pos_t = 400;
-static_assert(((max_piece_samples + n_fft - window + hop) / hop + 7) / 8 <= max_pos_t,
-              "max_pos_t must cover max_piece_samples after 8x subsampling");
-// Fixed encoder frame buckets for ANE/CoreML (t32 = 2.56 s, t64 = 5.12 s, t112 = 8.96 s; 8.8 s -> 881 mel -> 111 frames <= 112).
+// Digital silence framed around every piece: one 8x-subsampled encoder frame (80 ms) in front so speech at sample 0
+// never locks the cold-BOS greedy TDT start state onto blank, and up to three frames (240 ms) behind so a cut right
+// before a word still closes the preceding phrase inside the bidirectional FastConformer window.
+inline constexpr size_t lead_in_samples = size_t(hop) * 8, tail_out_samples = size_t(hop) * 24;
+static_assert(((max_piece_samples + lead_in_samples + tail_out_samples + n_fft - window + hop) / hop + 7) / 8 <=
+                  max_pos_t,
+              "max_pos_t must cover padded max_piece_samples after 8x subsampling");
+// Fixed encoder frame buckets for ANE/CoreML (t32 = 2.56 s, t64 = 5.12 s, t112 = 8.96 s; 8.95 s -> 896 mel -> 112 frames <= 112).
 inline constexpr int bucket_small = 32, bucket_medium = 64, bucket_large = 112;
 inline constexpr size_t ane_max_chunk_samples = 8800 * sample_rate / 1000;
-static_assert(((ane_max_chunk_samples + n_fft - window + hop) / hop + 7) / 8 <= bucket_large,
-              "bucket_large must cover ane_max_chunk_samples after 8x subsampling");
+inline constexpr size_t ane_padded_max_samples = 8950 * sample_rate / 1000;
+static_assert(ane_padded_max_samples >= ane_max_chunk_samples + lead_in_samples,
+              "ane_padded_max_samples must fit lead_in_samples + ane_max_chunk_samples");
+static_assert(((ane_padded_max_samples + n_fft - window + hop) / hop + 7) / 8 <= bucket_large,
+              "bucket_large must cover ane_padded_max_samples after 8x subsampling");
 
 // librosa's Slaney mel filter bank [mels][bins] matching parakeet-mlx.
 std::vector<float> slaney_filterbank();

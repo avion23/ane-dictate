@@ -155,6 +155,19 @@ def main() -> int:
             print("note: neither lame nor ffmpeg is installed, so no MP3 is made to decode")
         (clip / "notes.txt").write_text("not audio\n")
 
+        # Continuous >9.5 s multi-piece utterance with tight 40 ms inter-clause joins (no 0.6 s gaps), verifying
+        # interior ANE 8.8 s piece splits never drop the trailing piece when speech begins immediately after the cut.
+        tight_gap = b"\0\0" * int(0.04 * SR)
+        continuous = tmp / "continuous_multipiece.wav"
+        cont_s = write_wav(continuous, [p for s in speech for p in (s, tight_gap)])
+        cont_r = run("--format", "txt", "--quiet", continuous)
+        cont_words = norm(cont_r.stdout)
+        check(
+            cont_r.returncode == 0 and cont_s > 9.5 and all(k in cont_words for k in KEYWORDS),
+            "continuous >9.5s multi-piece: every clause including the final piece survives tight cuts",
+            (cont_s, cont_r.stdout, cont_r.stderr),
+        )
+
         # One file and nothing else: its text on one line, as the command has always printed it.
         plain = run(mono)
         check(
