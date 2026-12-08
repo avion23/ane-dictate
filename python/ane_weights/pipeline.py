@@ -15,12 +15,24 @@ Fitness. All terms are non-negative, so the loss is bounded below by 0 and the f
                    + 5.0  * nonspeech_tokens
                    + 2.0  * filler_words
                    + 1000 * sticky_inf_count
-                   + 2.0  * max(0, mean_lag_s - 0.65)        (only when eval-stream measured a commit lag)
+                   + 0.35 * deletion_rate_pct
+                   + 0.75 * max(0, mean_lag_s - 0.24)        (only when eval-stream measured a commit lag)
+                   + 2.0  * max(0, mean_lag_s - 0.65)        (the same condition)
+                   + 1.5  * max(0, p90_lag_s - 0.85)         (only when a 90th-percentile lag was measured)
+                   + 0.75 * multilingual_norm_wer_pct        (only when non-English clips were scored)
+                   + 0.50 * severe_noise_norm_wer_pct        (only when severe-noise clips were scored)
+                   + 2.0  * max(0, ece - 0.05)               (only when word confidences were scored)
     fitness        = 100 / (1 + composite_loss)
 
 x -> 100 / (1 + x) is strictly decreasing on x >= 0, so ranking by fitness is ranking by loss and every term
-that gets worse lowers the fitness. One sticky-Inf accumulator event costs 1000, more than every other term can
-add up to on a working model: a checkpoint that overflows the ANE accumulator has fitness < 0.1.
+that gets worse lowers the fitness. The optional terms close the blind spots a scalar invites a search to exploit
+(Goodhart): the lag term is continuous from 240 ms (three 80 ms encoder frames, below which a later commit is not
+perceived) with a second slope above the 650 ms budget, so a drift of 384 -> 649 ms costs 0.2 instead of nothing;
+the deletion rate makes "say less" (a blank bias that trades insertions for dropped words) cost more than the WER
+alone charges; multilingual and severe-noise WER keep a gain on clean English from being paid for elsewhere; and
+the calibration error protects the word confidences that tap-to-repair and the hesitation filter read. One
+sticky-Inf accumulator event costs 1000, more than every other term can add up to on a working model: a checkpoint
+that overflows the ANE accumulator has fitness < 0.1.
 
 Stage order, and why it is this one:
 
@@ -141,15 +153,30 @@ LOSS_W_PUNCT = 0.20
 LOSS_W_NONSPEECH_TOKEN = 5.0
 LOSS_W_FILLER_WORD = 2.0
 LOSS_W_STICKY_INF = 1000.0
-LOSS_W_LAG = 2.0
+LOSS_W_DELETION_RATE = 0.35
+# Commit lag: no penalty up to the perceptual floor, a gentle slope from there, a steep one above the budget.
+LAG_PERCEPTUAL_FLOOR_S = 0.24  # 240 ms: three 80 ms FastConformer frames
+LOSS_W_LAG_SLOPE = 0.75
 LAG_BUDGET_S = 0.65
+LOSS_W_LAG = 2.0  # added to LOSS_W_LAG_SLOPE above the budget
+LAG_P90_BUDGET_S = 0.85
+LOSS_W_P90_LAG = 1.5
+LOSS_W_MULTILINGUAL_WER = 0.75
+LOSS_W_SEVERE_NOISE_WER = 0.50  # the 0 dB and -5 dB end of arXiv:2509.14128v2 Table 6
+LOSS_W_ECE = 2.0
+ECE_BUDGET = 0.05
 
 FITNESS_FORMULA = (
     f"composite_loss = {LOSS_W_LIVE_WER} * live_norm_wer_pct + {LOSS_W_BATCH_WER} * batch_norm_wer_pct + "
     f"{LOSS_W_QUIET_WER} * quiet_norm_wer_pct + {LOSS_W_PUNCT} * max(0, 100 - punct_f1) + "
     f"{LOSS_W_NONSPEECH_TOKEN} * nonspeech_tokens + {LOSS_W_FILLER_WORD} * filler_words + "
-    f"{LOSS_W_STICKY_INF} * sticky_inf_count [+ {LOSS_W_LAG} * max(0, mean_lag_s - {LAG_BUDGET_S}) when a lag is "
-    "measured]; fitness = 100 / (1 + composite_loss)"
+    f"{LOSS_W_STICKY_INF} * sticky_inf_count + {LOSS_W_DELETION_RATE} * deletion_rate_pct "
+    f"[+ {LOSS_W_LAG_SLOPE} * max(0, mean_lag_s - {LAG_PERCEPTUAL_FLOOR_S}) + "
+    f"{LOSS_W_LAG} * max(0, mean_lag_s - {LAG_BUDGET_S}) when a lag is measured] "
+    f"[+ {LOSS_W_P90_LAG} * max(0, p90_lag_s - {LAG_P90_BUDGET_S}) when a p90 lag is measured] "
+    f"[+ {LOSS_W_MULTILINGUAL_WER} * multilingual_norm_wer_pct when measured] "
+    f"[+ {LOSS_W_SEVERE_NOISE_WER} * severe_noise_norm_wer_pct when measured] "
+    f"[+ {LOSS_W_ECE} * max(0, ece - {ECE_BUDGET}) when measured]; fitness = 100 / (1 + composite_loss)"
 )
 
 # joint.joint_net.2.bias[<blank>] of the published parakeet-tdt-0.6b-v3 checkpoint.
@@ -225,6 +252,15 @@ class StageFitness:
     speech_clips: int = 0
     quiet_clips: int = 0
     nonspeech_clips: int = 0
+    # Optional axes: None (or the neutral default) when the evaluation did not measure them.
+    p90_lag_s: float | None = None  # 90th-percentile live commit lag
+    deletion_rate_pct: float = 0.0  # deleted reference words per 100, over the speech and quiet clips
+    multilingual_norm_wer_pct: float | None = None  # WER of the non-English clips, in their own orthography
+    severe_noise_norm_wer_pct: float | None = None  # WER at 0 dB SNR and below
+    ece: float | None = None  # expected calibration error of the word confidences, in [0, 1]
+    padding_waste_pct: float | None = None  # telemetry, not part of the loss: bucket frames that held padding
+    speech_ref_words: int = 0  # denominator of the batch and live WER
+    quiet_ref_words: int = 0  # denominator of the quiet WER
 
     def __post_init__(self) -> None:
         for name in ("live_norm_wer_pct", "batch_norm_wer_pct", "quiet_norm_wer_pct"):
@@ -236,8 +272,32 @@ class StageFitness:
         for name in ("nonspeech_tokens", "filler_words", "sticky_inf_count"):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be >= 0, got {getattr(self, name)}")
-        if self.mean_lag_s is not None and not (math.isfinite(self.mean_lag_s) and self.mean_lag_s >= 0.0):
-            raise ValueError(f"mean_lag_s must be finite and >= 0 or None, got {self.mean_lag_s}")
+        for name in ("mean_lag_s", "p90_lag_s", "multilingual_norm_wer_pct", "severe_noise_norm_wer_pct"):
+            value = getattr(self, name)
+            if value is not None and not (math.isfinite(value) and value >= 0.0):
+                raise ValueError(f"{name} must be finite and >= 0 or None, got {value}")
+        if not (math.isfinite(self.deletion_rate_pct) and self.deletion_rate_pct >= 0.0):
+            raise ValueError(f"deletion_rate_pct must be finite and >= 0, got {self.deletion_rate_pct}")
+        if self.ece is not None and not (math.isfinite(self.ece) and 0.0 <= self.ece <= 1.0):
+            raise ValueError(f"ece must be in [0, 1] or None, got {self.ece}")
+        if self.padding_waste_pct is not None and not (
+            math.isfinite(self.padding_waste_pct) and 0.0 <= self.padding_waste_pct <= 100.0
+        ):
+            raise ValueError(f"padding_waste_pct must be in [0, 100] or None, got {self.padding_waste_pct}")
+        for name in ("speech_ref_words", "quiet_ref_words"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0, got {getattr(self, name)}")
+
+    @property
+    def lag_loss(self) -> float:
+        """Commit-lag terms: continuous and non-decreasing in both lags, zero when neither was measured."""
+        loss = 0.0
+        if self.mean_lag_s is not None:
+            loss += LOSS_W_LAG_SLOPE * max(0.0, self.mean_lag_s - LAG_PERCEPTUAL_FLOOR_S)
+            loss += LOSS_W_LAG * max(0.0, self.mean_lag_s - LAG_BUDGET_S)
+        if self.p90_lag_s is not None:
+            loss += LOSS_W_P90_LAG * max(0.0, self.p90_lag_s - LAG_P90_BUDGET_S)
+        return loss
 
     @property
     def composite_loss(self) -> float:
@@ -249,9 +309,15 @@ class StageFitness:
             + LOSS_W_NONSPEECH_TOKEN * self.nonspeech_tokens
             + LOSS_W_FILLER_WORD * self.filler_words
             + LOSS_W_STICKY_INF * self.sticky_inf_count
+            + LOSS_W_DELETION_RATE * self.deletion_rate_pct
+            + self.lag_loss
         )
-        if self.mean_lag_s is not None:
-            loss += LOSS_W_LAG * max(0.0, self.mean_lag_s - LAG_BUDGET_S)
+        if self.multilingual_norm_wer_pct is not None:
+            loss += LOSS_W_MULTILINGUAL_WER * self.multilingual_norm_wer_pct
+        if self.severe_noise_norm_wer_pct is not None:
+            loss += LOSS_W_SEVERE_NOISE_WER * self.severe_noise_norm_wer_pct
+        if self.ece is not None:
+            loss += LOSS_W_ECE * max(0.0, self.ece - ECE_BUDGET)
         return loss
 
     @property
@@ -264,6 +330,9 @@ class StageFitness:
         out["ln_guard"] = self.ln_guard.value
         out["composite_loss"] = self.composite_loss
         out["fitness"] = self.fitness
+        # The smallest WER step each denominator can show: a difference below it is not a measurement.
+        out["one_word_quantum_pct"] = 100.0 / self.speech_ref_words if self.speech_ref_words else None
+        out["quiet_one_word_quantum_pct"] = 100.0 / self.quiet_ref_words if self.quiet_ref_words else None
         return out
 
 
@@ -275,12 +344,16 @@ class Gate:
     reference instead. The two flags add the conditions of the calibration steps: no more non-speech tokens
     than the accepted checkpoint decodes (so none at all once it is silent; a checkpoint that is not silent yet
     may be repaired step by step, as with `calibration.strictly_better`) and no higher WER on quiet speech.
+    The multilingual and severe-noise flags roll a candidate back when both it and the reference measured that
+    WER and the candidate's is higher; an axis only one side measured decides nothing.
     """
 
     tolerance: float = 0.0
     strict: bool = False
     forbid_nonspeech_regression: bool = False
     forbid_quiet_regression: bool = False
+    forbid_multilingual_regression: bool = False
+    forbid_severe_noise_regression: bool = False
     # Largest increase of the composite loss a tolerance may admit. A fitness tolerance alone is not a quality
     # bound: d fitness = -100 d loss / (1 + loss)^2, so 0.05 fitness points are 0.02 loss units at loss 5 but 56
     # (eleven hallucinated tokens) at the loss of 334 the stock checkpoint has on the evaluation bundle.
@@ -292,7 +365,13 @@ class Gate:
 LOSSY_STEP_MAX_LOSS_INCREASE = 1.0
 GATE_PRE_CANONICALIZE = Gate(tolerance=1e-6)
 GATE_POST_DISTILL = Gate(tolerance=0.05, max_loss_increase=LOSSY_STEP_MAX_LOSS_INCREASE)
-GATE_CALIBRATION = Gate(strict=True, forbid_nonspeech_regression=True, forbid_quiet_regression=True)
+GATE_CALIBRATION = Gate(
+    strict=True,
+    forbid_nonspeech_regression=True,
+    forbid_quiet_regression=True,
+    forbid_multilingual_regression=True,
+    forbid_severe_noise_regression=True,
+)
 GATE_Q8_CLIP = Gate(tolerance=0.05, max_loss_increase=LOSSY_STEP_MAX_LOSS_INCREASE)
 
 
@@ -308,6 +387,14 @@ def decide(gate: Gate, candidate: StageFitness, reference: StageFitness) -> tupl
         return Decision.ROLLED_BACK, (
             f"quiet WER {reference.quiet_norm_wer_pct:.3f}% -> {candidate.quiet_norm_wer_pct:.3f}%"
         )
+    guarded = (
+        (gate.forbid_multilingual_regression, "multilingual", "multilingual_norm_wer_pct"),
+        (gate.forbid_severe_noise_regression, "severe-noise", "severe_noise_norm_wer_pct"),
+    )
+    for forbidden, label, field in guarded:
+        before, after = getattr(reference, field), getattr(candidate, field)
+        if forbidden and before is not None and after is not None and after > before:
+            return Decision.ROLLED_BACK, f"{label} WER {before:.3f}% -> {after:.3f}%"
     delta = f"fitness {reference.fitness:.4f} -> {candidate.fitness:.4f}"
     if gate.strict:
         if candidate.fitness > reference.fitness:
@@ -393,6 +480,7 @@ class EvalClip:
     subset: EvalSubset
     audio: np.ndarray
     ref: str  # "" for NONSPEECH
+    language: str = "en"  # normalization and hesitation rules the clip is scored with
 
 
 @dataclass(frozen=True)
@@ -494,22 +582,57 @@ def build_eval_bundle(
 # --- scoring --------------------------------------------------------------------------------------------------
 
 
-def count_filler_words(ref: str, hyp: str) -> int:
-    """Hesitation words (`FILLER_WORDS`) the hypothesis has beyond the reference's own count of each."""
-    ref_counts = Counter(w for w in asr_metrics.normalize_words(ref) if w in FILLER_WORDS)
-    hyp_counts = Counter(w for w in asr_metrics.normalize_words(hyp) if w in FILLER_WORDS)
-    return sum(max(0, n - ref_counts[word]) for word, n in hyp_counts.items())
+# Words whose reading depends on the language ("um f\u00fcnf Uhr", "er is") or on a preceding number ("5 mm").
+_CONTEXT_FILLERS = frozenset({"um", "er", "mm"})
 
 
-def _norm_wer_pct(pairs: Sequence[tuple[str, str]], what: str) -> float:
-    errors = ref_words = 0
-    for ref, hyp in pairs:
-        ref_w = asr_metrics.normalize_asr_words(ref)
-        errors += sum(asr_metrics.edit_ops(ref_w, asr_metrics.normalize_asr_words(hyp)))
+def _filler_counts(text: str, language: str) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    previous = ""
+    for word in asr_metrics.normalize_words(text):
+        after_digit = previous[-1:].isascii() and previous[-1:].isdigit()
+        if asr_metrics.is_hesitation_token(word, language=language, after_digit=after_digit) or (
+            word in FILLER_WORDS and word not in _CONTEXT_FILLERS
+        ):
+            counts[word] += 1
+        previous = word
+    return counts
+
+
+def count_filler_words(ref: str, hyp: str, *, language: str = "en") -> int:
+    """Hesitation words the hypothesis has beyond the reference's own count of each.
+
+    A hesitation is one of `FILLER_WORDS` or a word `asr_metrics.is_hesitation_token` names for `language`:
+    ``um`` and ``er`` are words in German and Dutch and fillers elsewhere, and ``mm`` after a number is a unit.
+    """
+    ref_counts = _filler_counts(ref, language)
+    return sum(max(0, n - ref_counts[word]) for word, n in _filler_counts(hyp, language).items())
+
+
+@dataclass(frozen=True)
+class _WordErrors:
+    """Normalized word error counts of a set of (reference, hypothesis, language) triples."""
+
+    errors: int
+    deletions: int
+    ref_words: int
+
+    @property
+    def wer_pct(self) -> float:
+        return 100.0 * self.errors / self.ref_words
+
+
+def _norm_word_errors(triples: Sequence[tuple[str, str, str]], what: str) -> _WordErrors:
+    errors = deletions = ref_words = 0
+    for ref, hyp, language in triples:
+        ref_w = asr_metrics.normalize_asr_words(ref, language=language)
+        subs, dels, ins = asr_metrics.edit_ops(ref_w, asr_metrics.normalize_asr_words(hyp, language=language))
+        errors += subs + dels + ins
+        deletions += dels
         ref_words += len(ref_w)
     if ref_words == 0:
         raise ValueError(f"no reference words in the {what} clips: the WER is undefined")
-    return 100.0 * errors / ref_words
+    return _WordErrors(errors, deletions, ref_words)
 
 
 def score_bundle_transcripts(
@@ -519,28 +642,41 @@ def score_bundle_transcripts(
 
     `nonspeech_units` holds, per NONSPEECH clip in order, what the backend decoded there (tokens or words).
     Punctuation F1 is pooled over the clips whose reference is punctuated: an unpunctuated reference
-    (LibriSpeech) says nothing about where marks belong.
+    (LibriSpeech) says nothing about where marks belong. Every clip is normalized and searched for hesitations
+    by the rules of its own `language`. ``deletion_rate_pct`` is the deleted share of the reference words of the
+    speech and quiet clips; ``multilingual_norm_wer_pct`` is the WER of the non-English ones among them, None
+    when the bundle has none.
     """
     if len(clips) != len(hyps):
         raise ValueError(f"{len(clips)} clips but {len(hyps)} hypotheses")
-    pairs: dict[EvalSubset, list[tuple[str, str]]] = {subset: [] for subset in EvalSubset}
+    pairs: dict[EvalSubset, list[tuple[str, str, str]]] = {subset: [] for subset in EvalSubset}
     for clip, hyp in zip(clips, hyps, strict=True):
-        pairs[clip.subset].append((clip.ref, hyp))
+        pairs[clip.subset].append((clip.ref, hyp, clip.language))
     if len(nonspeech_units) != len(pairs[EvalSubset.NONSPEECH]):
         raise ValueError(f"{len(pairs[EvalSubset.NONSPEECH])} NONSPEECH clips but {len(nonspeech_units)} counts")
     loud = pairs[EvalSubset.HUMAN] + pairs[EvalSubset.TTS]
     quiet = pairs[EvalSubset.QUIET]
     tp = n_ref = n_hyp = 0
-    for ref, hyp in loud + quiet:
+    for ref, hyp, _ in loud + quiet:
         matched, ref_marks, hyp_marks = asr_metrics.punct_f1_counts(ref, hyp)
         if ref_marks:
             tp, n_ref, n_hyp = tp + matched, n_ref + ref_marks, n_hyp + hyp_marks
+    loud_errors = _norm_word_errors(loud, "HUMAN and TTS")
+    quiet_errors = _norm_word_errors(quiet, "QUIET")
+    foreign = [t for t in loud + quiet if not asr_metrics.is_english_language(t[2])]
+    every = [t for pairs_ in pairs.values() for t in pairs_]
     return {
-        "norm_wer_pct": _norm_wer_pct(loud, "HUMAN and TTS"),
-        "quiet_norm_wer_pct": _norm_wer_pct(quiet, "QUIET"),
+        "norm_wer_pct": loud_errors.wer_pct,
+        "quiet_norm_wer_pct": quiet_errors.wer_pct,
         "punct_f1": 100.0 * 2 * tp / (n_ref + n_hyp) if n_ref else 100.0,
         "nonspeech_tokens": int(sum(nonspeech_units)),
-        "filler_words": sum(count_filler_words(ref, hyp) for pairs_ in pairs.values() for ref, hyp in pairs_),
+        "filler_words": sum(count_filler_words(ref, hyp, language=language) for ref, hyp, language in every),
+        "deletion_rate_pct": 100.0
+        * (loud_errors.deletions + quiet_errors.deletions)
+        / (loud_errors.ref_words + quiet_errors.ref_words),
+        "multilingual_norm_wer_pct": _norm_word_errors(foreign, "non-English").wer_pct if foreign else None,
+        "speech_ref_words": loud_errors.ref_words,
+        "quiet_ref_words": quiet_errors.ref_words,
         "speech_clips": len(loud),
         "quiet_clips": len(quiet),
         "nonspeech_clips": len(pairs[EvalSubset.NONSPEECH]),
@@ -669,6 +805,10 @@ def evaluate_stage_fitness(
         speech_clips=asr["speech_clips"],
         quiet_clips=asr["quiet_clips"],
         nonspeech_clips=asr["nonspeech_clips"],
+        deletion_rate_pct=asr["deletion_rate_pct"],
+        multilingual_norm_wer_pct=asr["multilingual_norm_wer_pct"],
+        speech_ref_words=asr["speech_ref_words"],
+        quiet_ref_words=asr["quiet_ref_words"],
         **stats,
     )
 
@@ -1172,6 +1312,30 @@ def audit_exported_coreml_bundle(
     }
 
 
+def _live_ece(clips: Sequence[EvalClip], rows: Sequence[dict[str, Any]]) -> float | None:
+    """Expected calibration error of the word confidences of the live rows; None when eval-stream reports none.
+
+    Pooled over every word with a confidence, on speech and non-speech clips alike (a hallucinated word is a
+    wrong word). Rows must all carry ``word_confs`` or none: a partial report is a broken run, not a measurement.
+    """
+    reported = [row.get("word_confs") is not None for row in rows]
+    if not any(reported):
+        return None
+    if not all(reported):
+        raise RuntimeError(f"{sum(reported)} of {len(rows)} live rows carry word_confs: expected all or none")
+    pooled = [[0, 0.0, 0] for _ in range(asr_metrics.CALIBRATION_BINS)]
+    for clip, row in zip(clips, rows, strict=True):
+        correct = asr_metrics.word_correctness(clip.ref, row["text"])
+        if len(row["word_confs"]) != len(correct):
+            raise RuntimeError(f"{clip.clip_id}: {len(row['word_confs'])} word_confs for {len(correct)} words")
+        scored = [(conf, ok) for conf, ok in zip(row["word_confs"], correct, strict=True) if ok is not None]
+        bins = asr_metrics.calibration_bins([conf for conf, _ in scored], [bool(ok) for _, ok in scored])
+        for cell, add in zip(pooled, bins, strict=True):
+            for k in range(3):
+                cell[k] += add[k]
+    return asr_metrics.expected_calibration_error(pooled)
+
+
 def evaluate_exported_fitness(
     eval_stream_bin: str | Path,
     model_dir: str | Path,
@@ -1181,8 +1345,9 @@ def evaluate_exported_fitness(
 ) -> StageFitness:
     """On-device fitness of an exported bundle: one `eval-stream --mode both` run plus bundle audit.
 
-    Batch and live WER come from their own passes; quiet WER, non-speech words, filler words and the commit lag
-    from the live pass (what the user dictates with), punctuation F1 from the batch pass. Accumulator and
+    Batch and live WER come from their own passes; quiet WER, non-speech words, filler words, the deletion rate,
+    the mean and 90th-percentile commit lag, the confidence calibration error and the bucket padding from the
+    live pass (what the user dictates with), punctuation F1 from the batch pass. Accumulator and
     weight statistics come from `audit_exported_coreml_bundle` on the exported bundle on disk.
     """
     wavs = write_bundle_wavs(bundle, wav_dir)
@@ -1216,6 +1381,13 @@ def evaluate_exported_fitness(
         nonspeech_tokens=live["nonspeech_tokens"],
         filler_words=live["filler_words"],
         mean_lag_s=sum(lags) / len(lags) / 1000.0 if lags else None,
+        p90_lag_s=asr_metrics.nearest_rank(lags, 90) / 1000.0 if lags else None,
+        deletion_rate_pct=live["deletion_rate_pct"],
+        multilingual_norm_wer_pct=live["multilingual_norm_wer_pct"],
+        ece=_live_ece(bundle.clips, by_mode["live"]),
+        padding_waste_pct=asr_metrics.padding_waste(by_mode["live"]).get("padding_waste_pct"),
+        speech_ref_words=live["speech_ref_words"],
+        quiet_ref_words=live["quiet_ref_words"],
         sticky_inf_count=audit["sticky_inf_count"],
         max_ln_sum_x2=audit["max_ln_sum_x2"],
         max_folded_dw_l1=audit["max_folded_dw_l1"],

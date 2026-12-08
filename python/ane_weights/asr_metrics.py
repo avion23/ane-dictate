@@ -1,7 +1,10 @@
 """Pure ASR text normalization, canonical ITN expansion, optimal Levenshtein alignment, and metric aggregation.
 
-Word and character error rates, technical-term recall, punctuation F1, confidence calibration and streaming commit
-lag. Zero I/O: every function operates purely on strings, token lists, and in-memory utterance dictionaries.
+Word and character error rates (raw, canonical per language, and the Hugging Face OpenASR leaderboard form),
+technical-term recall, punctuation F1, confidence calibration, streaming commit lag, language-aware hesitation
+counts, and the statistics that say whether a WER difference is real: Wilson intervals, the one-word quantum of a
+denominator, and a paired utterance-level bootstrap with an exact sign test. Zero I/O: every function operates
+purely on strings, token lists, and in-memory utterance dictionaries.
 """
 
 from __future__ import annotations
@@ -12,6 +15,8 @@ import unicodedata
 from collections import Counter, deque
 from collections.abc import Iterable, Sequence
 from typing import Any
+
+import numpy as np
 
 MODES: tuple[str, ...] = ("batch", "live")
 CALIBRATION_BINS = 10
@@ -160,6 +165,46 @@ _TENS_VALUE = {w: 10 * v for v, w in enumerate(_TENS) if w}
 _SCALE_VALUE = {w: v for v, w in _SCALES}
 _NUMBER_START = _ONES_VALUE.keys() | _TEEN_VALUE.keys() | _TENS_VALUE.keys()
 _SPOKEN_ZERO = ("oh", "zero")
+
+# Language codes scored with the English normalizer; every other code keeps its own orthography.
+_ENGLISH_LANGUAGES: frozenset[str | None] = frozenset({None, "en", "auto"})
+# str.lower() maps "I" to "i" and dotted "İ" to "i" + U+0307; Turkish and Azerbaijani pair I/ı and İ/i instead.
+_TURKIC_LANGUAGES: frozenset[str] = frozenset({"tr", "az"})
+_TURKIC_CASE = str.maketrans({"I": "\u0131", "\u0130": "i"})
+# Letters NFKD does not decompose, mapped to the base forms the HF OpenASR multilingual normalizer writes.
+_OPEN_ASR_FOLD = str.maketrans(
+    {
+        "\u00df": "ss",
+        "\u0153": "oe",
+        "\u00e6": "ae",
+        "\u00f8": "o",
+        "\u0142": "l",
+        "\u0111": "d",
+        "\u00f0": "d",
+        "\u00fe": "th",
+        "\u0131": "i",
+    }
+)
+
+# src/asr/parakeet/tdt_decoder.cpp::is_hesitation: punctuation stripped around a word, and its vocabulary.
+_HESITATION_OUTER = ".,!?;:"
+_HESITATION_MAX_BYTES = 8  # longer than "mm-hmm" or UTF-8 "\u00e4hm" is a word
+_UNIVERSAL_HESITATIONS: frozenset[str] = frozenset(
+    {"uh", "uhh", "uhm", "umm", "hm", "hmm", "mm", "mm-hmm", "erm", "\u00e4h", "\u00e4hm", "\u00f6hm", "euh", "ehm"}
+)
+_UM_ER = ("um", "er")
+_UM_ER_WORD_LANGUAGES: frozenset[str] = frozenset({"de", "nl"})  # "um f\u00fcnf Uhr", "er is": words
+_LANGUAGE_HESITATIONS: dict[str, frozenset[str]] = {"de": frozenset({"\u00f6h"}), "fr": frozenset({"heu"})}
+
+WILSON_Z95 = 1.959963984540054  # the 97.5 % quantile of the standard normal distribution
+MDE_REFERENCE_WER = 0.03
+_BOOTSTRAP_CHUNK = 256  # replicates drawn at once: bounds the index matrix at 256 x utterances
+# metric of `paired_wer_bootstrap` -> (substitutions, deletions, insertions, reference words) keys of a scored row
+_WER_METRIC_KEYS: dict[str, tuple[str, str, str, str]] = {
+    "raw": ("sub", "del", "ins", "ref_words"),
+    "norm": ("norm_sub", "norm_del", "norm_ins", "norm_ref_words"),
+    "open_asr": ("open_asr_sub", "open_asr_del", "open_asr_ins", "open_asr_ref_words"),
+}
 
 
 def normalize_words(text: str) -> list[str]:
@@ -333,8 +378,45 @@ def _fold_spoken_numbers(tokens: Sequence[str]) -> list[str]:
     return out
 
 
-def normalize_asr_words(text: str) -> list[str]:
-    """Canonical English ASR text normalizer for fair ITN/punctuation comparison.
+def _language_code(language: str | None) -> str | None:
+    """Lower-case primary subtag of a language code (``de_DE`` and ``de-AT`` are ``de``); None stays None."""
+    if language is None:
+        return None
+    code = re.split(r"[-_]", language.strip().lower(), maxsplit=1)[0]
+    if not code:
+        raise ValueError(f"empty language code: {language!r}")
+    return code
+
+
+def is_english_language(language: str | None) -> bool:
+    """Whether `language` selects the English normalizer: ``None``, ``en`` (any region) or ``auto``."""
+    return _language_code(language) in _ENGLISH_LANGUAGES
+
+
+def _lower(text: str, code: str | None) -> str:
+    return (text.translate(_TURKIC_CASE) if code in _TURKIC_LANGUAGES else text).lower()
+
+
+def _orthographic_words(text: str, code: str | None) -> list[str]:
+    """Lower-case words of non-English text with its diacritics and word-internal apostrophes kept.
+
+    NFC composes the letters (so ``e`` + U+0301 equals ``é``), typographic quotes and dashes are folded,
+    punctuation becomes a space and apostrophes at the edge of a word are quotation marks. Nothing else is
+    rewritten: no English title, contraction, spelling or number rule applies to another language.
+    """
+    composed = unicodedata.normalize("NFC", text.translate(_CHAR_FOLD))
+    lowered = unicodedata.normalize("NFC", _lower(composed, code))
+    return [tok for raw in _NON_WORD_RE.sub(" ", lowered).split() if (tok := raw.strip("'"))]
+
+
+def normalize_asr_words(text: str, *, language: str | None = "en") -> list[str]:
+    """Canonical ASR text normalizer for fair ITN/punctuation comparison; the rules below are the English ones.
+
+    For any other `language` (``de``, ``fr``, ``es``, ``it``, ``nl``, ``pl``, ``tr``, ...) none of them apply
+    (``St`` is not "saint" in "St. Gallen", "die" is no English number word): the text is NFC-composed, lower-cased
+    and stripped of punctuation, keeping diacritics (``ä ö ü ß é è ê à ç ñ ı ğ ş``) and word-internal apostrophes
+    (``l'école``, ``d'accord``), so a dropped accent is a word error. ``None``, ``en`` and ``auto`` select English.
+
 
     Expands standard title abbreviations (``Mr.``/``Mr`` -> ``mister``, ``Mrs.``/``Mrs`` -> ``missus``,
     ``St.``/``Dr.``/``Prof.``, plus dotted titles), normalizes Unicode quotes/apostrophes and edge
@@ -346,6 +428,9 @@ def normalize_asr_words(text: str) -> list[str]:
     Texts that are pronounced the same normalize the same, so ``19 87`` also equals ``1987``. Unicode is
     NFKC-folded first so composed/decomposed and full-width forms of the same text agree.
     """
+    code = _language_code(language)
+    if code not in _ENGLISH_LANGUAGES:
+        return _orthographic_words(text, code)
     t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower()
     t = _GLUED_UNIT_RE.sub(" ", _MERIDIEM_RE.sub(r"\1m", t))
     t = _NUMBER_RE.sub(_spell_number, spoken_currency_scale(t))
@@ -365,6 +450,258 @@ def normalize_asr_words(text: str) -> list[str]:
         else:
             out.append(_SPELLING_EQUIV.get(tok, tok))
     return _fold_spoken_numbers(out)
+
+
+def normalize_open_asr_words(text: str, *, language: str | None = "en") -> list[str]:
+    """Words as the Hugging Face OpenASR leaderboard normalizers of arXiv:2509.14128v2 section 6.1 compare them.
+
+    English (``None``, ``en``, ``auto``) is `normalize_asr_words`: numbers, abbreviations and currencies folded.
+    Every other language gets the multilingual rule of that section, "replacing symbols and punctuation-like
+    markers with spaces and mapping or stripping diacritics to their base forms": lower case, the letters NFKD
+    cannot decompose folded (``ß`` -> ss, ``œ`` -> oe, ``æ`` -> ae, ``ø`` -> o, ``ł`` -> l, ``đ`` -> d, ``ı`` -> i),
+    NFKD, combining marks dropped, and every mark, symbol or punctuation character (apostrophes and hyphens
+    included) turned into a space. It forgives accents, so it is the number to hold against Tables 11-13 of the
+    paper; `normalize_words` and `normalize_asr_words(language=...)` keep them and catch a diacritic regression.
+    """
+    code = _language_code(language)
+    if code in _ENGLISH_LANGUAGES:
+        return normalize_asr_words(text, language="en")
+    folded = _lower(text.translate(_CHAR_FOLD), code).translate(_OPEN_ASR_FOLD)
+    chars: list[str] = []
+    for ch in unicodedata.normalize("NFKD", folded):
+        if unicodedata.combining(ch):
+            continue
+        chars.append(" " if unicodedata.category(ch)[0] in "MSP" else ch)
+    return "".join(chars).split()
+
+
+def is_hesitation_token(
+    token: str, *, language: str | None = "en", after_digit: bool = False, cased_text: bool = True
+) -> bool:
+    """Whether `token` is a vocalized hesitation, by the text rules of ``tdt_decoder.cpp::is_hesitation``.
+
+    Punctuation around the token is ignored. The universal fillers are ``uh uhh uhm umm hm hmm mm mm-hmm erm äh
+    ähm öhm euh ehm``; ``um`` and ``er`` are fillers except in German and Dutch, where they are words. ``mm``
+    after a number is the unit (``5 mm``), and a token of two or more capitals (``ER``, ``MM``) is an abbreviation
+    unless the whole text is capitals (`cased_text` False: a LibriSpeech reference), where case says nothing.
+    The scorer additionally knows ``öh`` (German) and ``heu`` (French). The decoder's confidence-gated "yeah" has
+    no text-only counterpart and is never a hesitation here.
+    """
+    word = token.translate(_CHAR_FOLD).strip(_HESITATION_OUTER)
+    if not word or len(word.encode("utf-8")) > _HESITATION_MAX_BYTES:
+        return False
+    if cased_text and len(word) >= 2 and all("A" <= ch <= "Z" for ch in word):
+        return False
+    stem = word.lower()
+    if after_digit and stem == "mm":
+        return False
+    code = _language_code(language)
+    if stem in _UM_ER:
+        return code not in _UM_ER_WORD_LANGUAGES
+    return stem in _UNIVERSAL_HESITATIONS or stem in _LANGUAGE_HESITATIONS.get(code or "", frozenset())
+
+
+def _hesitation_counts(text: str, language: str | None) -> Counter[str]:
+    """How often each hesitation occurs in `text`, split on whitespace as the decoder's words are."""
+    cased = any(ch.islower() for ch in text)
+    counts: Counter[str] = Counter()
+    kept = ""  # the last word the decoder would have kept: a dropped filler does not shield "mm" from a number
+    for raw in text.split():
+        after_digit = kept[-1:].isascii() and kept[-1:].isdigit()
+        if is_hesitation_token(raw, language=language, after_digit=after_digit, cased_text=cased):
+            counts[raw.translate(_CHAR_FOLD).strip(_HESITATION_OUTER).lower()] += 1
+        else:
+            kept = raw
+    return counts
+
+
+def count_leaked_fillers(ref_text: str, hyp_text: str, *, language: str | None = "en") -> int:
+    """Hesitations the hypothesis has beyond the reference's own count of each: the fillers that leaked through.
+
+    Asymmetric on purpose. A filler the speaker did not say (by the reference) is a leak; one the reference has
+    and the hypothesis lacks is not credited here, and it stays a deletion in every WER, because hypotheses are
+    never stripped of fillers before scoring: a model cannot lower its WER by emitting them.
+    """
+    ref = _hesitation_counts(ref_text, language)
+    return sum(max(0, n - ref[word]) for word, n in _hesitation_counts(hyp_text, language).items())
+
+
+def wilson_interval_pct(k: int, n: int, *, z: float = WILSON_Z95) -> tuple[float, float] | None:
+    """Wilson score interval, in percent, of a proportion with `k` events in `n` trials; None without trials.
+
+    (p + z^2/2n -+ z sqrt(p(1-p)/n + z^2/4n^2)) / (1 + z^2/n) with p = k/n: unlike the normal approximation
+    it stays inside [0, 100] and has a positive width at k = 0, where "0 errors in 17 words" still allows 18 %.
+    The default z gives the 95 % interval.
+    """
+    if n <= 0:
+        return None
+    if not 0 <= k <= n:
+        raise ValueError(f"wilson_interval_pct needs 0 <= k <= n, got k={k}, n={n}")
+    if not (math.isfinite(z) and z > 0.0):
+        raise ValueError(f"wilson_interval_pct needs a finite z > 0, got {z}")
+    p = k / n
+    z2n = z * z / n
+    centre = p + z2n / 2.0
+    half = z * math.sqrt(p * (1.0 - p) / n + z2n / (4.0 * n))
+    scale = 100.0 / (1.0 + z2n)
+    # At k = 0 and k = n the bounds are 0 and 100 exactly; the closed form only reaches them up to rounding.
+    low = 0.0 if k == 0 else max(0.0, scale * (centre - half))
+    high = 100.0 if k == n else min(100.0, scale * (centre + half))
+    return low, high
+
+
+def min_detectable_wer_delta_pct(ref_words: int) -> dict[str, float] | None:
+    """How small a WER change `ref_words` reference words can show at all; None without words.
+
+    ``one_word_quantum_pct`` is the step of the WER itself: one word error more or less moves it by 100 / N, so no
+    smaller difference exists on this denominator. ``mde95_at_3pct_wer`` is the 95 % half-width of the difference
+    of two WERs near 3 % if words erred independently, z sqrt(2 p (1 - p) / N) in points: differences below it are
+    within sampling noise of two unpaired runs. `paired_wer_bootstrap` gives the sharper, paired answer.
+    """
+    if ref_words <= 0:
+        return None
+    p = MDE_REFERENCE_WER
+    return {
+        "one_word_quantum_pct": 100.0 / ref_words,
+        "mde95_at_3pct_wer": 100.0 * WILSON_Z95 * math.sqrt(2.0 * p * (1.0 - p) / ref_words),
+    }
+
+
+def _pair_key(row: dict[str, Any]) -> str:
+    """What identifies the utterance of a scored row across two runs: category and name, else the WAV path."""
+    if row.get("name") is not None:
+        return f"{row.get('category', '')}/{row['name']}"
+    if row.get("wav") is None:
+        raise ValueError("a row to pair needs a 'name' or a 'wav'")
+    return str(row["wav"])
+
+
+def _keyed(rows: Sequence[dict[str, Any]], what: str) -> dict[str, dict[str, Any]]:
+    keyed: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = _pair_key(row)
+        if key in keyed:
+            raise ValueError(f"{what} rows contain {key!r} twice")
+        keyed[key] = row
+    return keyed
+
+
+def sign_test_p_value(wins: int, losses: int) -> float:
+    """Exact two-sided binomial sign test of wins against losses under p = 1/2 (ties left out); 1.0 without either."""
+    if wins < 0 or losses < 0:
+        raise ValueError(f"sign test needs non-negative counts, got {wins} and {losses}")
+    n = wins + losses
+    tail = sum(math.comb(n, i) for i in range(min(wins, losses) + 1))
+    return min(1.0, 2.0 * tail / 2**n)
+
+
+def paired_wer_bootstrap(
+    baseline_rows: Sequence[dict[str, Any]],
+    candidate_rows: Sequence[dict[str, Any]],
+    *,
+    metric: str = "norm",
+    n_boot: int = 2000,
+    seed: int = 20261208,
+) -> dict[str, Any]:
+    """Whether the candidate's WER differs from the baseline's on the same utterances, with its uncertainty.
+
+    Rows (of `score_row`) are paired by category and name, else by WAV path; both runs must hold the same
+    utterances with the same reference length. Utterances without reference words are left out (no WER is
+    defined on them) and counted in ``excluded_empty_reference``. ``delta_wer_pct`` = candidate - baseline of the
+    pooled WER (errors summed over reference words summed), so negative is an improvement.
+
+    The interval is the percentile bootstrap over utterances (Bisani & Ney 2004): `n_boot` resamples of the
+    utterance set with replacement, each giving the pooled delta of its draw; words within an utterance err
+    together, so resampling words would understate the variance. It is deterministic in `seed`.
+    ``prob_improved`` is the share of resamples with a negative delta, ``statistically_significant_95`` whether the
+    95 % interval excludes zero. ``wins`` / ``losses`` / ``ties`` count utterances with fewer / more / as many
+    errors, and ``sign_test_p_value`` is the exact two-sided binomial test of wins against losses.
+    O(n_boot * utterances) time, at most 256 resamples in memory at once.
+    """
+    if metric not in _WER_METRIC_KEYS:
+        raise ValueError(f"unknown metric {metric!r}: expected one of {tuple(_WER_METRIC_KEYS)}")
+    if n_boot < 1:
+        raise ValueError(f"n_boot must be >= 1, got {n_boot}")
+    sub_key, del_key, ins_key, ref_key = _WER_METRIC_KEYS[metric]
+    base, cand = _keyed(baseline_rows, "baseline"), _keyed(candidate_rows, "candidate")
+    if base.keys() != cand.keys():
+        only = sorted(base.keys() ^ cand.keys())
+        raise ValueError(f"baseline and candidate hold different utterances ({len(only)} unpaired, e.g. {only[:3]})")
+    base_err: list[int] = []
+    cand_err: list[int] = []
+    refs: list[int] = []
+    excluded = 0
+    for key, b in base.items():
+        c = cand[key]
+        if b[ref_key] != c[ref_key]:
+            raise ValueError(f"{key!r}: {b[ref_key]} reference words in the baseline, {c[ref_key]} in the candidate")
+        if b[ref_key] == 0:
+            excluded += 1
+            continue
+        refs.append(int(b[ref_key]))
+        base_err.append(int(b[sub_key] + b[del_key] + b[ins_key]))
+        cand_err.append(int(c[sub_key] + c[del_key] + c[ins_key]))
+    if not refs:
+        raise ValueError("no paired utterance has reference words: the WER is undefined")
+    ref_arr = np.asarray(refs, dtype=np.int64)
+    diff_arr = np.asarray(cand_err, dtype=np.int64) - np.asarray(base_err, dtype=np.int64)
+    total_ref = int(ref_arr.sum())
+    rng = np.random.default_rng(seed)
+    deltas = np.empty(n_boot, dtype=np.float64)
+    n = len(refs)
+    for start in range(0, n_boot, _BOOTSTRAP_CHUNK):
+        draw = rng.integers(0, n, size=(min(_BOOTSTRAP_CHUNK, n_boot - start), n))
+        deltas[start : start + len(draw)] = 100.0 * diff_arr[draw].sum(axis=1) / ref_arr[draw].sum(axis=1)
+    low, high = (float(q) for q in np.percentile(deltas, [2.5, 97.5]))
+    wins = int(np.sum(diff_arr < 0))
+    losses = int(np.sum(diff_arr > 0))
+    return {
+        "metric": metric,
+        "utterances": n,
+        "excluded_empty_reference": excluded,
+        "ref_words": total_ref,
+        "baseline_wer_pct": 100.0 * sum(base_err) / total_ref,
+        "candidate_wer_pct": 100.0 * sum(cand_err) / total_ref,
+        "delta_wer_pct": 100.0 * int(diff_arr.sum()) / total_ref,
+        "ci95_low_pct": low,
+        "ci95_high_pct": high,
+        "prob_improved": float(np.mean(deltas < 0.0)),
+        "statistically_significant_95": bool(high < 0.0 or low > 0.0),
+        "wins": wins,
+        "losses": losses,
+        "ties": n - wins - losses,
+        "sign_test_p_value": sign_test_p_value(wins, losses),
+        "one_word_quantum_pct": 100.0 / total_ref,
+        "n_boot": n_boot,
+        "seed": seed,
+    }
+
+
+def wer_counts(ref_text: str, hyp_text: str, *, language: str | None = "en") -> dict[str, int]:
+    """Word error counts of one utterance under the three normalizers, keyed as `score_row` keys them.
+
+    ``ref_words``, ``hyp_words``, ``sub``, ``del``, ``ins`` on raw words; the same with the prefix ``norm_`` on the
+    canonical words of `language` and with ``open_asr_`` on the OpenASR leaderboard words. A function of the two
+    texts alone, so two saved reports can be rescored with one normalizer version before they are compared.
+    """
+    out: dict[str, int] = {}
+    for prefix, normalize in (
+        ("", normalize_words),
+        ("norm_", lambda text: normalize_asr_words(text, language=language)),
+        ("open_asr_", lambda text: normalize_open_asr_words(text, language=language)),
+    ):
+        ref_w, hyp_w = normalize(ref_text), normalize(hyp_text)
+        subs, dels, ins = edit_ops(ref_w, hyp_w)
+        out.update(
+            {
+                f"{prefix}ref_words": len(ref_w),
+                f"{prefix}hyp_words": len(hyp_w),
+                f"{prefix}sub": subs,
+                f"{prefix}del": dels,
+                f"{prefix}ins": ins,
+            }
+        )
+    return out
 
 
 def _alignment_rows(ref: Sequence[str], hyp: Sequence[str]) -> Iterable[list[tuple[int, int, int, int]]]:
@@ -627,22 +964,29 @@ def score_row(
     row: dict[str, Any],
     *,
     mid_break_categories: Iterable[str] = ("clause_pauses_breaths",),
+    language: str | None = None,
 ) -> dict[str, Any]:
     """Scores one transcribed clip against its ground-truth item.
 
     Word and character error counts on raw and canonical ITN text, technical-token recall and punctuation counts
-    come from the two texts alone. Streaming metadata of the row is optional: ``word_confs`` (one confidence or
-    null per whitespace-separated word of the text) yields the calibration bins, ``word_lags_ms`` or the
-    per-clip ``mean_commit_lag_ms`` / ``p90_commit_lag_ms`` the commit lag, and ``wall_ms`` the real-time factor.
+    come from the two texts alone. Three word error counts are kept side by side: raw (``sub`` ...), canonical in
+    the clip's language (``norm_*``, diacritics kept outside English) and the HF OpenASR leaderboard form
+    (``open_asr_*``, diacritics folded). The language is `language`, else the item's ``language``, else English.
+    ``leaked_fillers`` counts hesitations the hypothesis has beyond the reference; the hypothesis is scored as
+    written, fillers included. ``valid_frames`` / ``bucket_frames`` (encoder frames of the clip and of the bucket
+    it ran in) are passed through when eval-stream reports them. Streaming metadata of the row is optional:
+    ``word_confs`` (one confidence or null per whitespace-separated word of the text) yields the calibration bins,
+    ``word_lags_ms`` or the per-clip ``mean_commit_lag_ms`` / ``p90_commit_lag_ms`` the commit lag, and ``wall_ms``
+    the real-time factor.
     """
     ref_text = item["ref"]
     hyp_text = row["text"]
     ref_w = normalize_words(ref_text)
     hyp_w = normalize_words(hyp_text)
-    s, d, ins = edit_ops(ref_w, hyp_w)
-    norm_ref_w = normalize_asr_words(ref_text)
-    norm_hyp_w = normalize_asr_words(hyp_text)
-    ns, nd, nins = edit_ops(norm_ref_w, norm_hyp_w)
+    lang = language if language is not None else (item.get("language") or "en")
+    norm_ref_w = normalize_asr_words(ref_text, language=lang)
+    norm_hyp_w = normalize_asr_words(hyp_text, language=lang)
+    counts = wer_counts(ref_text, hyp_text, language=lang)
     ref_chars, norm_ref_chars = " ".join(ref_w), " ".join(norm_ref_w)
     char_errors = char_distance(ref_chars, " ".join(hyp_w))
     norm_char_errors = char_distance(norm_ref_chars, " ".join(norm_hyp_w))
@@ -659,17 +1003,15 @@ def score_row(
     break_cats = set(mid_break_categories)
     return {
         **item,
+        "language": lang,
         "hyp": hyp_text,
-        "ref_words": len(ref_w),
-        "hyp_words": len(hyp_w),
-        "sub": s,
-        "del": d,
-        "ins": ins,
-        "norm_ref_words": len(norm_ref_w),
-        "norm_hyp_words": len(norm_hyp_w),
-        "norm_sub": ns,
-        "norm_del": nd,
-        "norm_ins": nins,
+        **counts,
+        "open_asr_wer_pct": _ratio_pct(
+            counts["open_asr_sub"] + counts["open_asr_del"] + counts["open_asr_ins"], counts["open_asr_ref_words"]
+        ),
+        "leaked_fillers": count_leaked_fillers(ref_text, hyp_text, language=lang),
+        "valid_frames": row.get("valid_frames"),
+        "bucket_frames": row.get("bucket_frames"),
         "ref_chars": len(ref_chars),
         "char_errors": char_errors,
         "cer_pct": _ratio_pct(char_errors, len(ref_chars)),
@@ -731,6 +1073,12 @@ _COUNT_KEYS: tuple[str, ...] = (
     "norm_sub",
     "norm_del",
     "norm_ins",
+    "open_asr_ref_words",
+    "open_asr_hyp_words",
+    "open_asr_sub",
+    "open_asr_del",
+    "open_asr_ins",
+    "leaked_fillers",
     "ref_chars",
     "char_errors",
     "norm_ref_chars",
@@ -774,6 +1122,30 @@ def _pooled_lag(rows: Sequence[dict[str, Any]]) -> tuple[float | None, float | N
     return mean, nearest_rank(p90s, 90) if p90s else None
 
 
+def padding_waste(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Encoder frames spent on padding by the rows that report their bucket; empty when none does.
+
+    ``padding_waste_pct`` = 100 * (1 - valid_frames / bucket_frames) over the summed frames: the share of the
+    fixed-shape ANE bucket (T = 32, 64 or 112) that held zero padding instead of audio.
+    """
+    valid = bucket = 0
+    for r in rows:
+        if r.get("bucket_frames") is None:
+            continue
+        v, b = r.get("valid_frames"), r["bucket_frames"]
+        if v is None or not 0 <= v <= b or b <= 0:
+            raise ValueError(f"{r.get('wav')!r}: valid_frames={v!r} with bucket_frames={b!r}")
+        valid, bucket = valid + v, bucket + b
+    if not bucket:
+        return {}
+    return {"valid_frames": valid, "bucket_frames": bucket, "padding_waste_pct": round(100.0 * (1 - valid / bucket), 2)}
+
+
+def _one_word_quantum_pct(ref_words: int) -> float | None:
+    quantum = min_detectable_wer_delta_pct(ref_words)
+    return None if quantum is None else round(quantum["one_word_quantum_pct"], 4)
+
+
 def _rates(counts: dict[str, Any], rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """The rates of a set of rows with the summed `counts`."""
     lag_mean, lag_p90 = _pooled_lag(rows)
@@ -799,6 +1171,9 @@ def summarize(
     Error rates are sums of errors over sums of reference units, so a category without reference words has no WER
     or CER (None, never 0 %). Calibration, commit lag and the real-time factor ``rtfx`` (audio seconds per
     wall-clock second) are None unless the rows carry the eval-stream metadata they are computed from.
+    ``one_word_quantum_pct`` (100 / normalized reference words, per category and over the speech categories) is the
+    smallest WER change the denominator can show; ``valid_frames``, ``bucket_frames`` and ``padding_waste_pct``
+    appear, per category and overall, where rows carry ``bucket_frames``.
     """
     by_cat: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
@@ -808,6 +1183,10 @@ def summarize(
         c: dict[str, Any] = {"clips": len(members), **{key: sum(r[key] for r in members) for key in _COUNT_KEYS}}
         c["wer_pct"] = _ratio_pct(c["sub"] + c["del"] + c["ins"], c["ref_words"])
         c["norm_wer_pct"] = _ratio_pct(c["norm_sub"] + c["norm_del"] + c["norm_ins"], c["norm_ref_words"])
+        open_errors = c["open_asr_sub"] + c["open_asr_del"] + c["open_asr_ins"]
+        c["open_asr_wer_pct"] = _ratio_pct(open_errors, c["open_asr_ref_words"])
+        c["one_word_quantum_pct"] = _one_word_quantum_pct(c["norm_ref_words"])
+        c.update(padding_waste(members))
         c.update(_rates(c, members))
         c["duty_pct"] = round(100.0 * c["encoder_ms"] / (c["audio_s"] * 1000.0), 2) if c["audio_s"] else 0.0
         cats[name] = c
@@ -819,11 +1198,19 @@ def summarize(
         spoken = [c for c in cats.values() if c[reference] > 0]
         return _ratio_pct(sum(c[key] for c in spoken for key in errors), sum(c[reference] for c in spoken))
 
+    speech_norm_ref_words = sum(c["norm_ref_words"] for c in cats.values())
+    mde = min_detectable_wer_delta_pct(speech_norm_ref_words)
     walls = [r.get("wall_ms") for r in rows]
     wall_ms = round(sum(walls), 2) if walls and all(w is not None for w in walls) else None
     return {
         "overall_speech_wer_pct": speech(("sub", "del", "ins"), "ref_words"),
         "normalized_speech_wer_pct": speech(("norm_sub", "norm_del", "norm_ins"), "norm_ref_words"),
+        "open_asr_speech_wer_pct": speech(("open_asr_sub", "open_asr_del", "open_asr_ins"), "open_asr_ref_words"),
+        "speech_norm_ref_words": speech_norm_ref_words,
+        "one_word_quantum_pct": _one_word_quantum_pct(speech_norm_ref_words),
+        "mde95_at_3pct_wer": None if mde is None else round(mde["mde95_at_3pct_wer"], 4),
+        "leaked_fillers": total["leaked_fillers"],
+        **padding_waste(rows),
         "overall_speech_cer_pct": speech(("char_errors",), "ref_chars"),
         "normalized_speech_cer_pct": speech(("norm_char_errors",), "norm_ref_chars"),
         **{k: v for k, v in _rates(total, rows).items() if k not in ("cer_pct", "norm_cer_pct")},
@@ -859,7 +1246,11 @@ def format_wer_table(cfg: str, summary: dict[str, Any]) -> str:
         f"ECE: {_format_number(summary['ece'], 3)} | "
         f"RTFx: {_format_number(summary['rtfx'], 1)} | "
         f"NonSpeech Words: {summary['nonspeech_hallucinated_words']} | "
-        f"Clause Breaks: {summary['clause_mid_breaks']} ===",
+        f"Clause Breaks: {summary['clause_mid_breaks']} | "
+        f"OpenASR WER: {format_pct(summary['open_asr_speech_wer_pct'])} | "
+        f"1-word quantum: {format_pct(summary['one_word_quantum_pct'])}"
+        + (f" | Pad waste: {format_pct(summary['padding_waste_pct'])}" if "padding_waste_pct" in summary else "")
+        + " ===",
         "| Category | RefW | WER % | Norm WER % | CER % | TechRec % | PunctF1 | Lag ms | ECE | Enc Duty % |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -878,30 +1269,41 @@ __all__ = [
     "CALIBRATION_BINS",
     "MODES",
     "TECHNICAL_TERMS",
+    "WILSON_Z95",
     "calibration_bins",
     "cardinal_words",
     "char_distance",
+    "count_leaked_fillers",
     "count_mid_breaks",
     "edit_ops",
     "expected_calibration_error",
     "format_pct",
     "format_wer_table",
     "hyp_word_hits",
+    "is_english_language",
+    "is_hesitation_token",
+    "min_detectable_wer_delta_pct",
     "mode_argument",
     "nearest_rank",
     "normalize_asr_words",
+    "normalize_open_asr_words",
     "normalize_words",
+    "padding_waste",
     "pair_rows",
+    "paired_wer_bootstrap",
     "parse_config",
     "plan_runs",
     "punct_f1_counts",
     "punct_marks",
     "score_row",
     "score_rows",
+    "sign_test_p_value",
     "split_rows_by_mode",
     "spoken_currency_scale",
     "summarize",
     "tech_recall_counts",
     "technical_tokens",
+    "wer_counts",
+    "wilson_interval_pct",
     "word_correctness",
 ]
