@@ -382,7 +382,8 @@ size_t window_cut(const float *samples, size_t n, size_t committed, size_t words
     constexpr size_t range = 6 * stream_rate;
     const size_t estimate = words ? size_t(double(n) * double(committed) / double(words)) : 0;
     const size_t hi = std::clamp(estimate, range, n - 2 * stream_rate);
-    return quietest_point(samples, hi - range, hi);
+    const size_t lo = std::max(stream_rate, hi - range);
+    return quietest_point(samples, lo, hi);
 }
 
 std::string LiveStream::hud_pending() const {
@@ -535,16 +536,17 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
         // A pause counts from the last transcript on: audio no transcript has seen is a pause only as a whole.
         const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
         const size_t unheard = window_len - eval_rel;
-        // A window of nothing but the steady noise of the room, in which the model has found no word, is a pause that
-        // began before it: the noise that opened the gate, or a step in its level that looked like an onset. It has
-        // no speech to tell the pause by, so its own level is the floor.
-        if (eval_rel > 0 && window_len >= utterance_pause && !tail_dropped_ && last_words_.empty() &&
+        // When the model already verified window[0..eval_rel) holds zero words and the trailing >= utterance_pause
+        // (covering all unheard audio) is stationary room noise or silence, any opening transient is over: idle on
+        // that trailing floor and compact down to pre_roll instead of letting the early transient block ambient_level.
+        const size_t idle_tail = std::max(utterance_pause, unheard);
+        if (eval_rel > 0 && window_len >= idle_tail && !tail_dropped_ && last_words_.empty() &&
             agreement_.committed.empty() && agreement_.pending.empty()) {
-            if (const auto level = ambient_level(window, window_len)) {
+            if (const auto level = ambient_level(window + (window_len - idle_tail), idle_tail)) {
                 phase_ = Phase::idle;
                 floor_rms_ = *level;
                 floor_cap_ = audio::floor_headroom * floor_rms_;
-                rest_since_ = offset_;
+                rest_since_ = offset_ + (window_len - idle_tail);
                 rest(window, window_len);
                 return {};
             }
@@ -733,6 +735,18 @@ void LiveStream::apply_trim_cut(size_t cut, size_t window_len) {
 }
 
 void LiveStream::trim_if_needed(const float *window, size_t window_len) {
+    // Unsteady wordless room/desk noise (CV >= 0.5 so ambient_level never idles, while ASR finds 0 words):
+    // compact at a quietest point once window_len > timed_context (2.8 s), keeping >= min_bucket_context (1.8 s)
+    // inside single-pass small encoder buckets instead of drifting to 22 s run_long_cut passes.
+    if (window_len > timed_context && !tail_dropped_ && last_words_.empty() && agreement_.committed.empty() &&
+        agreement_.pending.empty()) {
+        const size_t lo = std::max(stream_rate, window_len - timed_context);
+        const size_t cut = quietest_point(window, lo, window_len - min_bucket_context);
+        if (cut >= stream_rate && window_len - cut >= min_bucket_context)
+            apply_trim_cut(cut, window_len);
+        return;
+    }
+
     if (window_len <= timed_window_limit)
         return;
 

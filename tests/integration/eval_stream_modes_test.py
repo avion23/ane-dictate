@@ -84,10 +84,12 @@ def check_schema(row: dict) -> None:
 
 
 def test_modes(binary: str, speech_wav: str, model_dir: pathlib.Path) -> int:
-    if any((model_dir / "coreml_q8" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
-        backend = "parakeet-coreml"
+    if any((model_dir / "coreml_q4" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
+        backend, precision = "parakeet-coreml", "q4"
+    elif any((model_dir / "coreml_q8" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
+        backend, precision = "parakeet-coreml", "q8"
     elif (model_dir / "model.safetensors").is_file():
-        backend = "parakeet-ane"
+        backend, precision = "parakeet-ane", "q8"
     else:
         print(f"skipped: no Parakeet model in {model_dir}")
         return SKIPPED
@@ -95,7 +97,7 @@ def test_modes(binary: str, speech_wav: str, model_dir: pathlib.Path) -> int:
         noise = pathlib.Path(tmp) / "noise.wav"
         write_noise(noise, 2.0, 0.002)
         wavs = [speech_wav, str(noise)]
-        base = [binary, "--backend", backend, "--precision", "q8", "--model", str(model_dir)]
+        base = [binary, "--backend", backend, "--precision", precision, "--model", str(model_dir)]
         by_mode = {mode: rows_of(run(*base, "--mode", mode, *wavs)) for mode in ("batch", "live")}
         both = rows_of(run(*base, "--mode", "both", *wavs))
         swapped = rows_of(run(*base, "--mode", "live,batch", *wavs))

@@ -1296,6 +1296,84 @@ int main() {
         }
     }
 
+    {
+        // Long open-mic ambient regressions (reproducing the 293.62 s session where an opening F18/desk transient
+        // followed by room fan or unsteady wordless desk noise pinned LiveStream out of Phase::idle until 22 s
+        // run_long_cut thrashing):
+        // (1) 60 ms ADC warmup + 60 ms peak-0.35 hotkey thump + 25 s of -46 dBFS steady fan -> idles after 900 ms
+        //     with 0 long cuts and <= 12 tick evals, then types speech at 25 s.
+        {
+            const size_t sr = stream_rate, speech_at = 25 * sr;
+            const std::vector<Word> spoken{
+                {"Two", speech_at, speech_at + sr * 4 / 10, 0.95f},
+                {"words.", speech_at + sr * 45 / 100, speech_at + sr, 0.95f},
+            };
+            auto audio = record(spoken, speech_at + 3 * sr, 0.005f);
+            std::fill(audio.begin(), audio.begin() + sr * 6 / 100, 0.f); // 60 ms CoreAudio startup mute
+            for (size_t i = sr * 6 / 100; i < sr * 26 / 100; ++i)
+                audio[i] += 0.03f * std::sin(2.0f * 3.1415926f * 420.0f * float(i) / float(sr));
+            LiveStream ls;
+            size_t tick_evals = 0, long_cuts = 0;
+            for (size_t end = tick; end <= speech_at; end += tick) {
+                const size_t off = std::min(ls.offset(), end);
+                const auto st = ls.step(audio.data() + off, end - off, [&](const std::vector<float> &, LiveStream::Pass p) {
+                    if (p == LiveStream::Pass::long_cut)
+                        ++long_cuts;
+                    else
+                        ++tick_evals;
+                    return heard(spoken, off, end);
+                });
+                expect(st.text(), "", "open-mic transient+fan: noise types nothing");
+            }
+            expect(long_cuts, 0, "open-mic transient+fan: zero 22 s long cuts");
+            expect(tick_evals > 0 && tick_evals <= 12 ? "idled" : std::to_string(tick_evals), "idled",
+                   "open-mic transient+fan: idles right after 900 ms trailing fan");
+            expect(ls.phase() == LiveStream::Phase::idle && speech_at - ls.offset() == LiveStream::pre_roll ? "compacted"
+                                                                                                            : "drifted",
+                   "compacted", "open-mic transient+fan: compacted to 500 ms pre-roll");
+            const auto tail = drive(ls, audio, speech_at, audio.size(), [&](size_t off, size_t end) {
+                return heard(spoken, off, end);
+            });
+            expect(tail.typed, "Two words.", "open-mic transient+fan: speech after 25 s fan is typed");
+        }
+        // (2) 30 s of unsteady wordless desk/keyboard clacking (70 ms 0.25-peak bursts every 350 ms over -48 dBFS
+        //     room noise, CV >= 0.5 continuously, 0 ASR words): trim_if_needed caps the wordless window at
+        //     <= timed_context (never spilling past single_bucket_limit or hitting 22 s run_long_cut).
+        {
+            const size_t sr = stream_rate, speech_at = 30 * sr;
+            const std::vector<Word> spoken{
+                {"Two", speech_at + sr / 2, speech_at + sr * 9 / 10, 0.95f},
+                {"words.", speech_at + sr, speech_at + sr * 15 / 10, 0.95f},
+            };
+            auto audio = record(spoken, speech_at + 4 * sr, 0.004f);
+            for (size_t burst = sr / 5; burst + sr * 7 / 100 < speech_at; burst += sr * 35 / 100)
+                for (size_t i = burst; i < burst + sr * 7 / 100; ++i)
+                    audio[i] += 0.25f * std::sin(2.0f * 3.1415926f * 520.0f * float(i) / float(sr));
+            LiveStream ls;
+            size_t long_cuts = 0, max_unpadded_win = 0;
+            constexpr size_t pad_sil = sr * 240 / 1000;
+            for (size_t end = tick; end <= speech_at; end += tick) {
+                const size_t off = std::min(ls.offset(), end);
+                ls.step(audio.data() + off, end - off, [&](const std::vector<float> &cond, LiveStream::Pass p) {
+                    if (p == LiveStream::Pass::long_cut)
+                        ++long_cuts;
+                    if (cond.size() > pad_sil)
+                        max_unpadded_win = std::max(max_unpadded_win, cond.size() - pad_sil);
+                    return heard(spoken, off, end);
+                });
+            }
+            expect(long_cuts, 0, "open-mic unsteady clacking: zero 22 s long cuts");
+            expect(max_unpadded_win <= LiveStream::timed_context + LiveStream::utterance_pause
+                       ? "bounded"
+                       : std::to_string(max_unpadded_win),
+                   "bounded", "open-mic unsteady clacking: wordless window stays <= 3.7 s single-bucket");
+            const auto tail = drive(ls, audio, speech_at, audio.size(), [&](size_t off, size_t end) {
+                return heard(spoken, off, end);
+            });
+            expect(tail.typed, "Two words.", "open-mic unsteady clacking: speech after 30 s clacking is typed");
+        }
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");
