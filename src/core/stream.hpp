@@ -102,15 +102,15 @@ class LiveStream {
     static constexpr size_t compact_pause = stream_rate * 16 / 10;     // 1.6 s -> drop the settled utterance
     static constexpr size_t pre_roll = stream_rate / 2;                // 500 ms kept in front of resumed speech
     static constexpr size_t anchor_patience = 3; // ticks in a row without the typed words before the window is cut
-    static constexpr size_t timed_window_limit = stream_rate * 70 / 10;  // 7.0 s (+240 ms pad <= 8.8 s ANE bucket)
+    static constexpr size_t timed_window_limit = stream_rate * 78 / 10;  // 7.8 s (+80 ms tick + 240 ms pad < 8.8 s ANE)
     static constexpr size_t single_bucket_limit = stream_rate * 84 / 10; // 8.4 s (+240 ms pad <= 8.96 s encoder_t112)
-    static constexpr size_t timed_context = stream_rate * 28 / 10;       // 2.8 s spoken anchor context
+    static constexpr size_t timed_context = stream_rate * 22 / 10;       // 2.2 s spoken anchor context
     static constexpr size_t min_bucket_context = stream_rate * 18 / 10;  // 1.8 s fallback anchor context > 8.4 s
     static constexpr size_t right_horizon = stream_rate * 24 / 100;     // 240 ms active-speech right context
-    // A word the model gives at least fast_confidence, followed by another such word, needs only this much.
+    // A word the model gives at least fast_confidence, and the word after it too, needs only fast_horizon.
     static constexpr size_t fast_horizon = stream_rate * 12 / 100; // 120 ms
     static constexpr float fast_confidence = 0.85f;
-    static constexpr size_t live_tick_ms = audio::live_tick_ms; // between two ticks, in the daemon and in eval-stream
+    static constexpr size_t live_tick_ms = audio::live_tick_ms; // 80 ms = 1 FastConformer 8x frame
     static constexpr size_t next_tick_sample(size_t scheduled, size_t total_samples) {
         return std::max(scheduled + audio::live_tick_samples, total_samples + audio::live_tick_samples / 2);
     }

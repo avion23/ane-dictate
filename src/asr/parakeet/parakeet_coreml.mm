@@ -310,10 +310,23 @@ void read_output_enc(MLMultiArray *arr, int valid_t, std::vector<float> &enc_row
         throw std::runtime_error(failure);
 }
 
+bool supports_shared_cap(MLModel *model, int cap) {
+    MLFeatureDescription *desc = model.modelDescription.inputDescriptionsByName[@"packed"];
+    MLMultiArrayShapeConstraint *sc = desc.multiArrayConstraint.shapeConstraint;
+    if (!sc || sc.type != MLMultiArrayShapeConstraintTypeEnumerated)
+        return false;
+    for (NSArray<NSNumber *> *shape in sc.enumeratedShapes) {
+        if (shape.count == 4 && shape[3].intValue == cap)
+            return true;
+    }
+    return false;
+}
+
 struct LoadedCoreML {
     MelFrontend mel;
     CpuHead head;
-    std::optional<CoreMLBucket> small; // absent: the large bucket takes every window
+    std::optional<CoreMLBucket> small;  // absent: larger bucket takes short windows
+    std::optional<CoreMLBucket> medium; // present for 3-bucket shared encoder.mlmodelc (T=64)
     CoreMLBucket large;
     std::vector<std::string> pieces;
 };
@@ -322,18 +335,20 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, Core
     @autoreleasepool {
         const ResolvedPaths paths = resolve_coreml_paths(model_dir, precision, buckets);
         // The CPU head (87 MB read and quantized) and the CoreML models load independently, so they load side by
-        // side: the head and the small bucket, where there is one, on GCD workers, the large bucket here. Side by
+        // side: the head and the smaller buckets, where present, on GCD workers, the large bucket here. Side by
         // side saves no compilation, which the system does one model at a time, only the 60 ms of a cached load. A
         // block must not leak a C++ exception into GCD, and this frame must outlive the blocks that write into it,
         // so every task records its failure and the group is always waited for. A failed load then releases whatever
         // the other tasks loaded as the locals go out of scope. Of several failures the encoder's is reported.
         CpuHead head;
         std::optional<CoreMLBucket> small;
+        std::optional<CoreMLBucket> medium;
         CoreMLBucket large;
-        std::array<std::exception_ptr, 3> errors; // large bucket, small bucket, head
+        std::array<std::exception_ptr, 4> errors; // large, small, medium, head
         const ResolvedPaths *const p = &paths;
         CpuHead *const head_out = &head;
         std::optional<CoreMLBucket> *const small_out = &small;
+        std::optional<CoreMLBucket> *const medium_out = &medium;
         std::exception_ptr *const error_out = errors.data();
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
@@ -341,7 +356,7 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, Core
             try {
                 *head_out = load_cpu_head(p->weights_path.string());
             } catch (...) {
-                error_out[2] = std::current_exception();
+                error_out[3] = std::current_exception();
             }
         });
         switch (buckets) {
@@ -356,6 +371,19 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, Core
                     }
                 }
             });
+            if (paths.encoder.layout == Layout::shared) {
+                dispatch_group_async(group, queue, ^{
+                    @autoreleasepool {
+                        try {
+                            CoreMLBucket cand = make_bucket(p->encoder.t112_mlmodelc, bucket_medium, Layout::shared);
+                            if (supports_shared_cap(cand.model, bucket_medium))
+                                *medium_out = std::move(cand);
+                        } catch (...) {
+                            error_out[2] = std::current_exception();
+                        }
+                    }
+                });
+            }
             break;
         case CoreMLBuckets::large_only:
             break;
@@ -373,6 +401,7 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, Core
             MelFrontend{},
             std::move(head),
             std::move(small),
+            std::move(medium),
             std::move(large),
             read_pieces(paths.vocab_path.string()),
         };
@@ -383,6 +412,7 @@ class ParakeetCoreML final : public ParakeetBackend {
     MelFrontend mel_;
     Subsampling sub_;
     std::optional<CoreMLBucket> small_;
+    std::optional<CoreMLBucket> medium_;
     CoreMLBucket large_;
     MelScratch mel_scratch_;
     Subsampling::Scratch sub_scratch_;
@@ -390,7 +420,8 @@ class ParakeetCoreML final : public ParakeetBackend {
 
     explicit ParakeetCoreML(LoadedCoreML &&loaded)
         : ParakeetBackend(std::move(loaded.head.decoder), std::move(loaded.pieces)), mel_(std::move(loaded.mel)),
-          sub_(std::move(loaded.head.sub)), small_(std::move(loaded.small)), large_(std::move(loaded.large)),
+          sub_(std::move(loaded.head.sub)), small_(std::move(loaded.small)), medium_(std::move(loaded.medium)),
+          large_(std::move(loaded.large)),
           enc_row_(size_t(bucket_large) * size_t(joint_dim), 0.f) {}
 
   protected:
@@ -410,7 +441,9 @@ class ParakeetCoreML final : public ParakeetBackend {
         if (valid_t > bucket_large)
             throw std::runtime_error("parakeet-coreml: chunk exceeded bucket capacity");
 
-        CoreMLBucket &b = small_ && valid_t <= bucket_small ? *small_ : large_;
+        CoreMLBucket &b = (small_ && valid_t <= bucket_small)     ? *small_
+                          : (medium_ && valid_t <= bucket_medium) ? *medium_
+                                                                  : large_;
 
         @autoreleasepool {
             // A failed write leaves columns up to the larger extent in an unknown state, so that is what is recorded

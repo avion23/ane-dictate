@@ -249,41 +249,66 @@ const std::vector<float> &compute_mel(const float *samples, int n, const std::ve
                                       const std::vector<float> &hann, int &out_frames, MelScratch &sc) {
     if (filterbank.size() != size_t(mels) * size_t(bins) || hann.size() != size_t(n_fft))
         throw std::invalid_argument("parakeet: invalid mel filterbank or Hann window size");
+    constexpr int pad = n_fft / 2;
+    if (!samples || n <= pad)
+        throw std::invalid_argument("parakeet: clip too short for reflect padding");
+
+    // Incremental STFT reuse: any frame f whose 512-sample support lies strictly inside the bit-identical input
+    // prefix (same > pad and f * hop + 2 * pad <= pad + same) has bit-identical power[f].
+    size_t same = 0;
+    if (sc.prev_len > pad && sc.cached_frames > 0 && sc.prev_samples.size() >= size_t(sc.prev_len)) {
+        const size_t lim = std::min(size_t(n), size_t(sc.prev_len));
+        const auto *cur_bits = reinterpret_cast<const uint32_t *>(samples);
+        const auto *prev_bits = reinterpret_cast<const uint32_t *>(sc.prev_samples.data());
+        while (same < lim && cur_bits[same] == prev_bits[same])
+            ++same;
+    }
+
     int frames = 0;
     pad_signal(samples, n, frames, sc.padded);
     out_frames = frames;
     const size_t count = size_t(frames);
+    const size_t reusable = (same == size_t(n) && n == sc.prev_len)
+                                ? std::min(count, size_t(sc.cached_frames))
+                                : (same > size_t(pad) ? std::min({count, size_t(sc.cached_frames),
+                                                                  (same - size_t(pad)) / size_t(hop) + 1})
+                                                      : 0);
+    // Invalidate cache metadata before mutating `power` so a throwing call never leaves stale state.
+    sc.cached_frames = 0;
+    sc.prev_len = 0;
 
-    // One FFT per frame via vDSP_fft_zrip, its power spectrum written to the frame's own row of power [frames][bins].
+    // One FFT per uncached frame via vDSP_fft_zrip, writing to power [frames][bins].
     // Matches NeMo AudioToMelSpectrogramPreprocessor: power = re^2 + im^2.
     constexpr int half = n_fft / 2;
     float *power = reserve(sc.power, count * size_t(bins));
     const FFTSetup setup = fft512_setup();
     static const size_t stft_lanes = std::min<size_t>(simd::perf_lanes(), max_stem_lanes);
+    const size_t dirty = count - reusable;
 
     struct StftJob {
         const float *padded;
         const float *hann;
         float *power;
         FFTSetup setup;
+        size_t base;
         size_t count;
         size_t share;
     };
     const auto run_stft_range = [](void *ctx, size_t lane) {
         const auto &j = *static_cast<const StftJob *>(ctx);
-        const size_t begin = lane * j.share;
+        const size_t begin = j.base + lane * j.share;
         const size_t end = std::min(j.count, begin + j.share);
         if (begin >= end)
             return;
-        std::array<float, half> real_buf{}, imag_buf{};
-        DSPSplitComplex split{real_buf.data(), imag_buf.data()};
+        alignas(64) std::array<float, n_fft + 4> split_buf{};
+        DSPSplitComplex split{split_buf.data(), split_buf.data() + half + 4};
         constexpr float quarter = 0.25f;
         for (size_t f = begin; f < end; ++f) {
             const float *x = j.padded + f * size_t(hop);
-            vDSP_vmul(x, 2, j.hann, 2, real_buf.data(), 1, half);
-            vDSP_vmul(x + 1, 2, j.hann + 1, 2, imag_buf.data(), 1, half);
+            vDSP_vmul(x, 2, j.hann, 2, split.realp, 1, half);
+            vDSP_vmul(x + 1, 2, j.hann + 1, 2, split.imagp, 1, half);
             vDSP_fft_zrip(j.setup, &split, 1, 9, kFFTDirection_Forward);
-            const float dc = 0.5f * real_buf[0], nyquist = 0.5f * imag_buf[0];
+            const float dc = 0.5f * split.realp[0], nyquist = 0.5f * split.imagp[0];
             float *row = j.power + f * size_t(bins);
             vDSP_zvmags(&split, 1, row, 1, half);
             vDSP_vsmul(row, 1, &quarter, row, 1, half);
@@ -291,12 +316,15 @@ const std::vector<float> &compute_mel(const float *samples, int n, const std::ve
             row[half] = nyquist * nyquist;
         }
     };
-    if (stft_lanes > 1 && count >= 640) {
-        StftJob job{sc.padded.data(), hann.data(), power, setup, count, (count + stft_lanes - 1) / stft_lanes};
-        dispatch_apply_f(stft_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, run_stft_range);
-    } else {
-        StftJob job{sc.padded.data(), hann.data(), power, setup, count, count};
-        run_stft_range(&job, 0);
+    if (dirty > 0) {
+        if (stft_lanes > 1 && dirty >= 640) {
+            StftJob job{sc.padded.data(), hann.data(), power, setup, reusable, count,
+                        (dirty + stft_lanes - 1) / stft_lanes};
+            dispatch_apply_f(stft_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, run_stft_range);
+        } else {
+            StftJob job{sc.padded.data(), hann.data(), power, setup, reusable, count, dirty};
+            run_stft_range(&job, 0);
+        }
     }
 
     // mel_mf [mels][frames] = filterbank [mels][bins] * power^T [bins][frames]
@@ -326,6 +354,12 @@ const std::vector<float> &compute_mel(const float *samples, int n, const std::ve
     // A NaN/Inf sample, or one whose power overflows float32, makes whole mel bins non-finite.
     if (!all_finite(sc.mel.data(), sc.mel.size()))
         throw std::invalid_argument("parakeet: audio samples must be finite and within float32 power range");
+
+    float *prev_dst = reserve(sc.prev_samples, size_t(n));
+    if (same < size_t(n))
+        std::copy_n(samples + same, size_t(n) - same, prev_dst + same);
+    sc.prev_len = n;
+    sc.cached_frames = frames;
     return sc.mel;
 }
 

@@ -83,15 +83,15 @@ Re-run `sign_local.sh` (without `--init`) and `brew services restart ane-dictate
 
 | Backend | `short_en` (5.6 s) | `long_en` (17.9 s) | Boot | RSS | Live WER (Raw / Norm) | Live Lag (mean / p90) | NonSpeech | GPU |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`parakeet-coreml` `q4`** *(default, Hybrid Q4 + BOS-Shield F16 Head)* | **17.40 ms** | **59.50 ms** | **82–106 ms** *(warm)* | **152–161 MB** | **2.79% / 2.17%** *(batch 2.17% / 1.55%)* | **443 / 760 ms** | `0` | **0%** |
+| **`parakeet-coreml` `q4`** *(default, 3-Bucket Hybrid Q4 + WSP F16 Head)* | **16.60–18.20 ms** | **52.10 ms** | **87–114 ms** *(warm)* | **164–174 MB** | **3.10% / 2.32%** *(batch **1.86% / 1.24%**)* | **384 / 620 ms** | `0` | **0%** |
 | **`parakeet-ane` `q8`** *(direct MIL)* | **16.50 ms** | **57.10 ms** | 12.1–12.3 s *(cold)* | 1.42 GB | **2.01% / 1.39%** | **467 / 700 ms** | `0` | **0%** |
 | `parakeet-mlx` `q8` *(Metal GPU)* | 15.9–20.3 ms | 53.4 ms | 0.29 s | 1.26 GB | — | — | `0` | Metal |
 | `whistle` *(80M ANE, 7 langs)* | 17.1 ms | 58.5 ms | 17.8 s | 245 MB | — | — | `"Thank you."` | **0%** |
 
-- **Physical iPhone 14 Pro Max (`A16 ANE`, `parakeet-coreml:q4`, `2,089/2,089` `100%` ANE ops):**
-  - **Batch (`clean_sample_en`, `5.855 s`):** `27.5 ms` p50 / `28.0 ms` p90 (`211.08× RTFx`; `216.18×` at `-50 dBFS`, `227.89×` at `12 dB` SNR, `231.79×` at `-1 dBFS`), `0.0%` normalized WER across all 4 conditions, `0/0` non-speech insertions.
-  - **Streaming (`100 ms` ticks):** `22.1 ms` tick p50 (`23.7 ms` last-word lag, `108.6 ms` warm reload, `165.4 MB` peak); `pause_resume_en` (`14.21 s`) `23.5 ms` tick p50, `0.15 ms` stop lag, `0` silence hallucinations.
-- **Multilingual live WER (`parakeet-coreml:q4`):** `en` **`0.0%`**, `fr` **`5.26%`**, `es` **`5.26%`**, `de` **`10.34%`** (`6/6` German `"um"`/`"er"` stem retention), `it` **`11.76%`**, `nl` **`12.50%`** (`6.25%` batch), `de_en_codeswitch` **`27.78%`**.
+- **Physical iPhone 14 Pro Max (`A16 ANE`, 3-bucket `parakeet-coreml:q4`, `2,126/2,126` `100%` ANE ops on 16 cores):**
+  - **Streaming (`80 ms` 1-frame ticks, `T in {32, 64, 112}`):** `clean_sample_en` **`18.1 ms` tick p50** / `24.2 ms` p90 (**`12.7 ms` encoder p50**, down `-26%` from `17.2 ms` single-bucket `T=112`; `2.1 ms` decoder, `4.78×` RTFx); `pause_resume_en` (`14.21 s`) **`18.6 ms` tick p50** / `26.3 ms` p90 (**`13.0 ms` encoder p50**, `1.9 ms` decoder, `5.49×` RTFx), `nominal` thermal state.
+  - **Batch & Footprint:** `79.1 MB` loaded / `164.4 MB` steady inference `phys_footprint` (`190.5 MB` peak incl. `MLComputePlan`), `27.4–37.8 ms` p50 on `5.855 s` speech (`153.7–216.1×` RTFx), `17.7 ms` p50 on `1.5 s` `T=32` stress clip, `0.0%` normalized speech WER, `0/0` non-speech insertions.
+- **Multilingual WER (`parakeet-coreml:q4`, batch / live):** `en` **`0.0% / 0.0%`**, `de` **`10.34% / 10.34%`** (`6/6` German `"um"`/`"er"` stem retention), `fr` **`10.53% / 10.53%`**, `es` **`5.26% / 10.53%`**, `it` **`17.65% / 11.76%`**, `nl` **`6.25% / 12.50%`**, `de_en_codeswitch` **`27.78% / 38.89%`**; spoken question-mark (`?`) recall **`16/16` (`100%`)** across WH, Yes/No, declarative, tag, DE, and ES questions in both batch and live.
 - **Custom vocabulary (`--vocab`):** raises domain jargon recall from `25.0%` → **`81.25%` batch** / **`75.0%` live** with `0` silence insertions (`+1/646` words on general speech; see [Weight Optimization §4](docs/weight-optimization.md#4-runtime-hotword-shallow-fusion--offline-vocabulary-learning)).
 
 <details>
@@ -114,7 +114,7 @@ uv run ane-weights eval quality \
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/dataflow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/dataflow-light.svg">
-  <img alt="Live dictation 100 ms streaming data flow" src="assets/dataflow-light.svg" width="760">
+  <img alt="Live dictation 80 ms streaming data flow" src="assets/dataflow-light.svg" width="760">
 </picture>
 </div>
 
@@ -155,11 +155,11 @@ Each static library may depend only on rows below it (`tests/python/test_coding_
 
 ## Design & Trade-offs
 
-- **CoreML ANE default (`parakeet-coreml:q4`) vs Raw MIL ANE (`parakeet-ane:q8`) vs MLX (`parakeet-mlx`):** `parakeet-coreml:q4` combines 2-Pass Alternating Centroid-GPTQ Hybrid Q4 (`2,089/2,089` ANE ops via public `CoreML.framework`), orthogonal BOS-shield F16 head weights (`+0.874` nats cold-BOS blank margin vs `+0.020` nats on open tails), and contiguous planar binary16 `Fp16Backing` (`82–106 ms` warm boot, `152–161 MB` RSS, `0%` GPU). `parakeet-ane:q8` compiles `model.safetensors` directly via `_ANEInMemoryModel` (`~12.2 s` boot, `1.42 GB` RSS); `parakeet-mlx` boots in `0.29 s` on Metal for one-shot CLI runs.
-- **Dual ANE buckets (`T=32`, `T=112`) + `8.8 s` chunking:** Covers short utterances in `~6 ms` and the `7.0 s` live window in `~13 ms` while avoiding the `T=264` ANE SRAM cliff.
+- **CoreML ANE default (`parakeet-coreml:q4`) vs Raw MIL ANE (`parakeet-ane:q8`) vs MLX (`parakeet-mlx`):** `parakeet-coreml:q4` combines 2-Pass Alternating Centroid-GPTQ Hybrid Q4 in a single weight-shared 3-bucket `encoder.mlmodelc` (`T in {32, 64, 112}`, `522.74 MB`, `-49.6%` disk vs separate `t32`+`t112`, `2,126/2,126` `100%` ANE ops via public `CoreML.framework`), Weight-Space Programmed FP16 `cpu_head.safetensors` (`43.61 MB`, restoring acoustic-vs-predictor joint energy balance + terminal `?` row/bias calibration), incremental bit-exact STFT `MelScratch` prefix caching, and contiguous planar binary16 `Fp16Backing` (`87–99 ms` warm boot, `165–178 MB` RSS, `0%` GPU). `parakeet-ane:q8` compiles `model.safetensors` directly via `_ANEInMemoryModel` (`~12.2 s` boot, `1.42 GB` RSS); `parakeet-mlx` boots in `0.29 s` on Metal for one-shot CLI runs.
+- **Three weight-shared ANE buckets (`T=32`, `T=64`, `T=112`) + `80 ms` 1-frame live ticks + `8.8 s` chunking:** Aligns the streaming tick cadence (`80 ms` = `5 × 16 ms` capture buffers = 1 FastConformer `8×` frame), covers `<= 2.56 s`, `<= 5.12 s`, and `<= 8.96 s` windows from one weight blob without `T=112` zero-padding waste on medium utterances (`-11.9%` `long_en` latency), and avoids the `T=264` ANE SRAM cliff.
 - **M2/M4 ANE Fixed-Point Hardening ([`docs/ane-hardware.md`](docs/ane-hardware.md)):** Prevents `±32,768` fixed-point accumulator saturation and sticky-`Inf` faults via peak-guarded `layer_norm`, FP16 outlier promotion, algebraic `1/8` `dw_conv` scaling (`×8` post-conv), and `0.5·tanh(0.5·x)+0.5` gates.
 - **P-Core L2 NEON SDOT Decoder & Zero-Alloc Hotword Trie:** Per-row symmetric INT8 (`vdotq_s32`) cuts TDT LSTM/joint decode `3.6×`, paired with a flat Aho-Corasick BPE hotword trie (`-6.0`/`-8.0` blank plausibility gates) and live `reload-vocab`.
-- **Append-Only `LiveStream` & `300×38` Liquid Glass HUD:** Never emits synthetic Backspaces or touches the clipboard. `-60 dBFS` speech-band VAD (`~90 Hz`) + adaptive noise floor drops pause ANE duty cycle to `0%`, committing pre-pause words at `300 ms`, sentence punctuation at `900 ms`, and window compaction at `1.6 s` with full Reduce Motion and VoiceOver error announcements.
+- **Append-Only `LiveStream` & `300×38` Liquid Glass HUD:** Never emits synthetic Backspaces or touches the clipboard. `-60 dBFS` speech-band VAD (`~90 Hz`) + adaptive noise floor drops pause ANE duty cycle to `0%`, freezing redundant `150..299 ms` pre-pause ANE ticks once the frontier word agrees, committing pre-pause words at `300 ms`, resolving open-tail sentence punctuation (`.?!`) before settling at `900 ms`, and compacting windows at `1.6 s` with full Reduce Motion and VoiceOver error announcements.
 
 ## Configuration
 

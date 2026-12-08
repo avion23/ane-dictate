@@ -707,9 +707,9 @@ int main() {
     }
 
     {
-        // Active speech: the tick is 100 ms, a word needs two agreeing transcripts and must end 240 ms before the
-        // window's end, or 120 ms when the model gives it and the word after it at least 0.85.
-        expect(LiveStream::live_tick_ms, 100, "live tick is 100 ms");
+        // Active speech: the tick is 80 ms (one 8x encoder frame), a word needs two agreeing transcripts by default
+        // and must end 240 ms before the window's end, or 120 ms when sure.
+        expect(LiveStream::live_tick_ms, 80, "live tick is 80 ms");
         expect(LiveStream::right_horizon, stream_rate * 24 / 100, "right horizon is 240 ms");
         expect(LiveStream::fast_horizon, stream_rate * 12 / 100, "fast horizon is 120 ms");
         expect(LiveStream::active_agreement, 2, "active speech needs two transcripts");
@@ -835,8 +835,9 @@ int main() {
             const auto rest = drive(ls, audio, first_end + sr, second, model);
             expect(rest.typed, "", what("the pause types nothing").c_str());
             expect(rest.evals, 0, what("a settled pause costs no model pass").c_str());
+            const size_t rest_end = (first_end + sr) + ((second - (first_end + sr)) / tick) * tick;
             expect(ls.phase() == LiveStream::Phase::idle && ls.agreement().committed.empty() && ls.agreement().typed &&
-                           second - ls.offset() == LiveStream::pre_roll
+                           rest_end - ls.offset() == LiveStream::pre_roll
                        ? "compacted"
                        : "other",
                    "compacted", what("the pause is compacted to the pre-roll").c_str());
@@ -872,7 +873,8 @@ int main() {
         const auto noise = drive(ls, audio, 0, start, model);
         expect(noise.typed, "", "noisy start: noise types nothing");
         expect(noise.evals > 0 && noise.evals <= 6 ? "few" : "many", "few", "noisy start: the model hears 900 ms of the noise");
-        expect(ls.phase() == LiveStream::Phase::idle && start - ls.offset() == LiveStream::pre_roll ? "idle" : "other", "idle",
+        const size_t noise_end = (start / tick) * tick;
+        expect(ls.phase() == LiveStream::Phase::idle && noise_end - ls.offset() == LiveStream::pre_roll ? "idle" : "other", "idle",
                "noisy start: then the session idles on the pre-roll");
         expect(drive(ls, audio, start, audio.size(), model).typed, "Hello there.", "noisy start: speech is typed");
     }
@@ -1328,8 +1330,9 @@ int main() {
             expect(long_cuts, 0, "open-mic transient+fan: zero 22 s long cuts");
             expect(tick_evals > 0 && tick_evals <= 12 ? "idled" : std::to_string(tick_evals), "idled",
                    "open-mic transient+fan: idles right after 900 ms trailing fan");
-            expect(ls.phase() == LiveStream::Phase::idle && speech_at - ls.offset() == LiveStream::pre_roll ? "compacted"
-                                                                                                            : "drifted",
+            const size_t fan_end = (speech_at / tick) * tick;
+            expect(ls.phase() == LiveStream::Phase::idle && fan_end - ls.offset() == LiveStream::pre_roll ? "compacted"
+                                                                                                          : "drifted",
                    "compacted", "open-mic transient+fan: compacted to 500 ms pre-roll");
             const auto tail = drive(ls, audio, speech_at, audio.size(), [&](size_t off, size_t end) {
                 return heard(spoken, off, end);

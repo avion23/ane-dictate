@@ -16,8 +16,8 @@ inline constexpr int d_model = 1024, heads = 8, head_dim = d_model / heads, laye
 inline constexpr int sub_channels = 256, sub_freq = mels / 8, max_pos_t = 400;
 static_assert(((max_piece_samples + n_fft - window + hop) / hop + 7) / 8 <= max_pos_t,
               "max_pos_t must cover max_piece_samples after 8x subsampling");
-// Fixed encoder frame buckets for ANE/CoreML (t32 = 2.56 s, t112 = 8.96 s; 8.8 s -> 881 mel -> 111 frames <= 112).
-inline constexpr int bucket_small = 32, bucket_large = 112;
+// Fixed encoder frame buckets for ANE/CoreML (t32 = 2.56 s, t64 = 5.12 s, t112 = 8.96 s; 8.8 s -> 881 mel -> 111 frames <= 112).
+inline constexpr int bucket_small = 32, bucket_medium = 64, bucket_large = 112;
 inline constexpr size_t ane_max_chunk_samples = 8800 * sample_rate / 1000;
 static_assert(((ane_max_chunk_samples + n_fft - window + hop) / hop + 7) / 8 <= bucket_large,
               "bucket_large must cover ane_max_chunk_samples after 8x subsampling");
@@ -35,10 +35,13 @@ std::vector<float> padded_signal(const float *samples, int n, int &frames);
 // Working buffers of compute_mel. They grow to the longest clip seen and are never shrunk, so a call for a clip no
 // longer than an earlier one allocates nothing.
 struct MelScratch {
-    std::vector<float> padded; // pre-emphasized, reflect-padded signal
-    std::vector<float> power;  // [frames][bins], one contiguous row per FFT
-    std::vector<float> mel_mf; // [mels][frames], one contiguous row per normalized mel bin
-    std::vector<float> mel;    // the result, [frames][mels]
+    std::vector<float> padded;       // pre-emphasized, reflect-padded signal
+    std::vector<float> power;        // [frames][bins], one contiguous row per FFT
+    std::vector<float> mel_mf;       // [mels][frames], one contiguous row per normalized mel bin
+    std::vector<float> mel;          // the result, [frames][mels]
+    std::vector<float> prev_samples; // last finite input prefix for incremental STFT power reuse
+    int prev_len = 0;
+    int cached_frames = 0;
 };
 
 // Normalized log-mel [frames][mels] in float32 via Accelerate vDSP/BLAS, matching parakeet-mlx (n > n_fft / 2),

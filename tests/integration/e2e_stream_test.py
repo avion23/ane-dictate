@@ -224,7 +224,9 @@ def main() -> int:
     tmp.mkdir(parents=True, exist_ok=True)
     try:
         clips = build_clips(tmp)
-        cmd = [args.eval_stream, "--backend", backend, "--precision", precision, "--model", str(model), "--mode", "both"]
+        cmd = [
+            args.eval_stream, "--backend", backend, "--precision", precision, "--model", str(model), "--mode", "both",
+        ]
         proc = subprocess.run(cmd + [c["wav"] for c in clips], capture_output=True, text=True)
         if proc.returncode != 0:
             print(f"failed: eval-stream exited {proc.returncode}: {proc.stderr}")

@@ -4,7 +4,7 @@
 
 namespace dictate::audio {
 inline constexpr size_t sample_rate = 16000;
-inline constexpr size_t live_tick_ms = 100;
+inline constexpr size_t live_tick_ms = 80;
 inline constexpr size_t live_tick_samples = sample_rate * live_tick_ms / 1000;
 inline constexpr size_t capture_buffer_ms = 16;
 inline constexpr size_t capture_buffer_samples = sample_rate * capture_buffer_ms / 1000;

@@ -531,6 +531,7 @@ def invoke_fable(
             fable_command(prompt, model=model, claude_bin=claude_bin),
             cwd=cwd,
             env={**os.environ, **FABLE_ENV},
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout_s,

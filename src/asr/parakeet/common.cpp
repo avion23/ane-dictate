@@ -17,7 +17,10 @@ CpuHead load_cpu_head(const std::string &path) {
 }
 
 ParakeetBackend::ParakeetBackend(TdtDecoder decoder, std::vector<std::string> pieces)
-    : decoder_(std::move(decoder)), pieces_(std::move(pieces)), lanes_(simd::perf_lanes()) {}
+    : decoder_(std::move(decoder)), pieces_(std::move(pieces)), lanes_(simd::perf_lanes()) {
+    predictor_cache_.ids.reserve(PredictorCache::max_states);
+    predictor_cache_.states.reserve(PredictorCache::max_states);
+}
 
 void ParakeetBackend::set_vocab(const std::string &vocab_path) {
     if (vocab_path.empty()) {

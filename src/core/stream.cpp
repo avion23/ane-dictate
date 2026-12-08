@@ -537,10 +537,11 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
         // A pause counts from the last transcript on: audio no transcript has seen is a pause only as a whole.
         const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
         const size_t unheard = window_len - eval_rel;
-        // When the model already verified window[0..eval_rel) holds zero words and the trailing >= utterance_pause
+        // When the model already verified window[0..eval_rel) holds zero words and the trailing >= ambient_idle_span
         // (covering all unheard audio) is stationary room noise or silence, any opening transient is over: idle on
         // that trailing floor and compact down to pre_roll instead of letting the early transient block ambient_level.
-        const size_t idle_tail = std::max(utterance_pause, unheard);
+        const size_t ambient_idle_span = floor_rms_ == 0.0 ? stream_rate * 72 / 100 : utterance_pause;
+        const size_t idle_tail = std::max(ambient_idle_span, unheard);
         if (eval_rel > 0 && window_len >= idle_tail && !tail_dropped_ && last_words_.empty() &&
             agreement_.committed.empty() && agreement_.pending.empty()) {
             if (const auto level = ambient_level(window + (window_len - idle_tail), idle_tail)) {
@@ -552,25 +553,40 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
                 return {};
             }
         }
+        // If a word pause opened the tail before terminal punctuation (.?!) resolved, run one final pass on the
+        // full utterance pause before settling so trailing '?' or '.' is never lost.
+        const bool need_punct_pass =
+            agreement_.open_tail &&
+            (last_words_.empty() || trailing_punct(last_words_.back().text).empty()) &&
+            window_len >= eval_rel + stream_rate / 5;
         const auto paused_for = [&](size_t pause) { return trailing_silence(window, window_len, std::max(pause, unheard)); };
         if (paused_for(utterance_pause)) {
-            settle(window, window_len, settled_text);
-            return {};
+            if (!need_punct_pass) {
+                settle(window, window_len, settled_text);
+                return {};
+            }
+            active_speech_ = false;
+            return {Action::run_words, 0, 0, false};
         }
         if (phase_ == Phase::paused) {
             if (eval_rel > 0 && !last_words_.empty() && window_len >= last_words_.back().end_sample + utterance_pause &&
                 unheard_quiet(window, window_len)) {
-                settle(window, window_len, settled_text);
-                return {};
+                if (!need_punct_pass) {
+                    settle(window, window_len, settled_text);
+                    return {};
+                }
+                active_speech_ = false;
+                return {Action::run_words, 0, 0, false};
             }
             if (paused_for(word_pause))
                 return {};
             phase_ = Phase::speech;
         }
         active_speech_ = !trailing_silence(window, window_len, word_pause);
-        // Freeze redundant pre-word-pause ANE ticks (`150..299 ms` silence) once every held word already has
-        // LocalAgreement-2 confirmation and zero speech arrived since `last_eval_end_`.
+        // Freeze redundant pre-word-pause ANE ticks (`150..299 ms` silence) once at most active_hold words remain
+        // pending, every held word already has LocalAgreement-2 confirmation, and zero speech arrived since `last_eval_end_`.
         if (active_speech_ && eval_rel > 0 && unaligned_ticks_ == 0 && !tail_dropped_ &&
+            agreement_.pending.size() <= active_hold &&
             std::all_of(agreement_.pending_runs.begin(), agreement_.pending_runs.end(),
                         [](uint32_t runs) { return runs >= active_agreement; }) &&
             trailing_silence(window, window_len, std::max(gate_span, unheard))) {
@@ -616,10 +632,17 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         w.end_sample = std::min(w.end_sample, window_len);
     }
 
-    // A word the model is confident of, and of the word after it. Written so that a NaN confidence is not.
+    // A word the model is confident of, and of the word after it. Written so that a NaN confidence or margin is not.
     const auto sure = [&timed](size_t i) {
-        return timed[i].confidence >= fast_confidence && i + 1 < timed.size() &&
-               timed[i + 1].confidence >= fast_confidence;
+        if (!(timed[i].confidence >= fast_confidence && i + 1 < timed.size() &&
+              timed[i + 1].confidence >= fast_confidence))
+            return false;
+        const bool tiny_pair =
+            stem(timed[i].text).size() <= 2 && stem(timed[i + 1].text).size() <= 2 &&
+            timed[i + 1].end_sample <= timed[i].start_sample + stream_rate * 24 / 100 &&
+            (timed[i].end_sample <= timed[i].start_sample + stream_rate * 16 / 100) &&
+            (timed[i + 1].end_sample <= timed[i + 1].start_sample + stream_rate * 8 / 100);
+        return !tiny_pair;
     };
     // Even when steady room/street noise (>= -43.1 dBFS) or unsteady transients (CV >= 0.5) keep trailing_silence()
     // false, Parakeet TDT's word-end timestamps combined with a real acoustic drop (>= ~7 dB below the spoken words'
@@ -655,12 +678,13 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
     // drops to 0 so the final word is never trapped pending in noisy environments.
     size_t effective_hold = model_word_paused ? 0 : hold_words;
     if (active_speech_ && !model_word_paused && window_len > right_horizon) {
-        const size_t cutoff = window_len - right_horizon, fast_cutoff = window_len - fast_horizon;
+        const size_t cutoff = window_len - right_horizon;
+        const size_t fast_cutoff = window_len - fast_horizon;
         size_t tail_words = 0;
         for (size_t i = timed.size(); i-- > 0 && timed[i].end_sample > cutoff;)
             if (!(timed[i].end_sample <= fast_cutoff && sure(i)))
                 tail_words = timed.size() - i;
-        effective_hold = std::max(hold_words, tail_words);
+        effective_hold = std::max(effective_hold, tail_words);
     }
 
     const size_t untyped_before = agreement_.pending.size(), committed_before = agreement_.committed.size();
@@ -787,9 +811,10 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
     // Unsteady wordless room/desk noise (CV >= 0.5 so ambient_level never idles, while ASR finds 0 words):
     // compact at a quietest point once window_len > timed_context (2.8 s), keeping >= min_bucket_context (1.8 s)
     // inside single-pass small encoder buckets instead of drifting to 22 s run_long_cut passes.
-    if (window_len > timed_context && !tail_dropped_ && last_words_.empty() && agreement_.committed.empty() &&
+    const size_t wordless_cap = std::max(timed_context, stream_rate + min_bucket_context);
+    if (window_len > wordless_cap && !tail_dropped_ && last_words_.empty() && agreement_.committed.empty() &&
         agreement_.pending.empty()) {
-        const size_t lo = std::max(stream_rate, window_len - timed_context);
+        const size_t lo = std::max(stream_rate, window_len - wordless_cap);
         const size_t cut = quietest_point(window, lo, window_len - min_bucket_context);
         if (cut >= stream_rate && window_len - cut >= min_bucket_context)
             apply_trim_cut(cut, window_len);
@@ -799,7 +824,7 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
     if (window_len <= timed_window_limit)
         return;
 
-    //Adjacent TDT words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
+    // Adjacent TDT words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
     constexpr size_t boundary_slack = stream_rate * 8 / 100;
     const auto try_inter_word_cut = [&](size_t min_anchor, size_t min_context) {
         if (agreement_.committed.size() < min_anchor + 1)
@@ -880,7 +905,7 @@ bool LiveStream::needs_finish_asr(const float *tail, size_t tail_len) const {
     const size_t eval_rel = last_eval_end_ > offset_ ? std::min(tail_len, last_eval_end_ - offset_) : 0;
     const bool owed_open_punct = agreement_.open_tail &&
                                  (last_words_.empty() || trailing_punct(last_words_.back().text).empty()) &&
-                                 tail_len >= eval_rel + stream_rate / 10;
+                                 tail_len > eval_rel;
     if (owed_open_punct)
         return true;
     return !(eval_rel > 0 && agreement_.pending.empty() && !tail_dropped_ && unheard_quiet(tail, tail_len));
@@ -920,8 +945,12 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text, bool 
 
 LiveStream::Step LiveStream::step(const float *window, size_t window_len, const Transcribe &transcribe) {
     Step out;
-    out.origin = offset_;
+    const size_t before_offset = offset_;
     const TickPlan plan = plan_tick(window, window_len, out.settled);
+    const size_t shift = offset_ > before_offset ? std::min(window_len, offset_ - before_offset) : 0;
+    window += shift;
+    window_len -= shift;
+    out.origin = offset_;
     out.action = plan.action;
     switch (plan.action) {
     case Action::skip:

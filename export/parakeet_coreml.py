@@ -5,7 +5,7 @@
 # ///
 """Export the NVIDIA Parakeet TDT 0.6B v3 encoder to CoreML for the Apple Neural Engine.
 
-One `encoder.mlmodelc` serves both buckets (T=32 and T=112 as ct.EnumeratedShapes of its one input), so the
+One `encoder.mlmodelc` serves all three buckets (T=32, T=64, and T=112 as ct.EnumeratedShapes of its one input), so the
 weights are on disk once. `--buckets separate` writes the two fixed-shape models `encoder_t32` and
 `encoder_t112` of earlier releases instead, each with its own copy of the weights.
 """
@@ -73,7 +73,7 @@ LAYERS = 24
 FF_DIM = 4 * D_MODEL  # 4096
 KERNEL = 9
 JOINT_DIM = 640
-BUCKETS = (32, 112)
+BUCKETS = (32, 64, 112)
 SHARED_STEM = "encoder"  # the one model of --buckets shared
 
 INV_SQRT_D_F16 = np.float16(1.0 / math.sqrt(HEAD_DIM))
@@ -218,22 +218,29 @@ def write_cpu_head_tensors(weights: dict[str, np.ndarray], out_path: Path) -> in
 def apply_hybrid_q4_gptq_head_gauge(
     weights: dict[str, np.ndarray],
     *,
-    s_log: float = -0.10,
-    d_blank: float = 0.24,
-    filler_attenuation: float = -1.20,
+    pred_log_scale: float = -0.06,
+    d_blank: float = 0.03,
+    d_dot: float = -0.15,
+    d_comma: float = -0.24,
+    d_question: float = 0.20,
+    question_row_scale: float = 1.08,
+    d_exclam: float = 0.10,
 ) -> dict[str, np.ndarray]:
-    """Applies ReLU-homogeneity temperature + blank/hesitation prior calibration for 2-Pass Hybrid Q4 GPTQ."""
-    from ane_weights.types import FILLER_CANDIDATES, VOCAB
+    """Applies verified Weight-Space Programmed head balance & punctuation calibration for 2-Pass Hybrid Q4 GPTQ."""
+    from ane_weights.types import VOCAB
 
     out = {k: np.asarray(v, dtype=np.float32).copy() for k, v in weights.items() if k.startswith(CPU_HEAD_PREFIXES)}
-    s_out = np.float32(math.exp(s_log))
-    s_pred = np.float32(math.exp(-s_log))
-    out["joint.joint_net.2.weight"][: VOCAB + 1, :] *= s_out
+    s_pred = np.float32(math.exp(pred_log_scale))
     out["joint.pred.weight"] *= s_pred
     out["joint.pred.bias"] *= s_pred
     out["joint.joint_net.2.bias"][VOCAB] += np.float32(d_blank)
-    for _, fid in FILLER_CANDIDATES:
-        out["joint.joint_net.2.bias"][int(fid)] += np.float32(filler_attenuation)
+    # Token IDs in Parakeet-TDT-0.6B-v3 SentencePiece vocabulary: '.'=7883, ','=7877, '?'=7956, '!'=7955
+    if out["joint.joint_net.2.bias"].shape[0] > 7956:
+        out["joint.joint_net.2.bias"][7883] += np.float32(d_dot)
+        out["joint.joint_net.2.bias"][7877] += np.float32(d_comma)
+        out["joint.joint_net.2.bias"][7956] += np.float32(d_question)
+        out["joint.joint_net.2.weight"][7956, :] *= np.float32(question_row_scale)
+        out["joint.joint_net.2.bias"][7955] += np.float32(d_exclam)
     return out
 
 
