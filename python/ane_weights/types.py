@@ -150,6 +150,7 @@ class EvalCommand(StrEnum):
     QUALITY = "quality"
     CLOSED_LOOP = "closed-loop"
     MULTILINGUAL = "multilingual"
+    HEALTH_GATES = "health-gates"
 
 
 @dataclass(frozen=True)

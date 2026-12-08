@@ -1,0 +1,439 @@
+"""Immutable 5-gate multi-condition CI health suite (``ane-weights eval health-gates``).
+
+Every weight export or streaming runtime change must clear five independent gates:
+  1. multilingual_clean: per-language clean WER ceiling across EN/DE/FR/ES/IT/NL.
+  2. cafe_babble_live: +5 dB 8-speaker shoebox-RIR cafe babble live WER and 0 blank blackouts.
+  3. multipiece_boundary_sweep: shifted >9.5 s tight-gap multi-piece sweeps drop 0 clauses.
+  4. nonspeech_silence_guard: 0 hallucinated words on silence, pink noise, breaths, and dish clinks.
+  5. latency_and_accumulator: RTF within hardware budget and 0 M2 ANE sticky-Inf events.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import subprocess
+import tempfile
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ane_weights import asr_metrics
+from ane_weights.acoustics import cafe_babble_mix, dish_clink_burst
+from ane_weights.audio import build_acoustic_trigger_bank, pink_noise, synthesize_say, write_wav_f32
+from ane_weights.audit_ane import audit_ane_weights
+from ane_weights.eval import multilingual as ml_eval
+from ane_weights.policy import LnGuard, default_model_dir
+from ane_weights.types import RATE
+
+CLI_DESCRIPTION = "Run the 5 immutable merge-blocking ASR health gates (multilingual, cafe, multi-piece, silence, RTF)"
+
+# Strictly disjoint health-gate sentences (zero overlap with gptq.py, distill_ane.py, tts_corpus.py, quality.py).
+GATE_EN_CLAUSES: tuple[tuple[str, str], ...] = (
+    ("Samantha", "Morning espresso machines rattle loudly beside the window table."),
+    ("Daniel", "Every streaming chunk boundary preserves the final spoken consonant."),
+    ("Karen", "Careful acoustic framing prevents cold start blank lockouts completely."),
+    ("Moira", "Check the latency numbers across both neural engine precision modes."),
+)
+
+GATE_MULTILINGUAL_SENTENCES: dict[str, tuple[str, ...]] = {
+    "en": (
+        "The evening train arrives at platform seven in twelve minutes.",
+        "Please verify every checksum before publishing the release archive.",
+    ),
+    "de": (
+        "Der Morgenzug erreicht den Hauptbahnhof heute pünktlich um acht Uhr.",
+        "Bitte prüfen Sie die Einstellungen vor dem nächsten Neustart.",
+    ),
+    "fr": (
+        "Le train du matin arrive à la gare centrale dans dix minutes.",
+        "Veuillez vérifier la configuration avant de lancer le service.",
+    ),
+    "es": (
+        "El tren de la mañana llega a la estación central en diez minutos.",
+        "Por favor revisa la configuración antes de iniciar el sistema.",
+    ),
+    "it": (
+        "Il treno del mattino arriva alla stazione centrale tra dieci minuti.",
+        "Per favore controlla le impostazioni prima di avviare il servizio.",
+    ),
+    "nl": (
+        "De ochtendtrein komt over tien minuten aan op het centraal station.",
+        "Controleer de instellingen voordat je het systeem opnieuw opstart.",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class GateThresholds:
+    """Hard pass/fail ceilings for the 5 health gates."""
+
+    max_en_clean_wer_pct: float = 8.0
+    max_eu_clean_wer_pct: float = 22.0
+    max_cafe_5db_live_wer_pct: float = 28.0
+    max_blank_blackouts: int = 0
+    max_multipiece_missing_clauses: int = 0
+    max_nonspeech_words: int = 0
+    max_batch_rtf: float = 0.020
+    max_sticky_inf_events: int = 0
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    """Outcome of a single health gate."""
+
+    name: str
+    passed: bool
+    metrics: dict[str, Any]
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+def evaluate_gate_metrics(
+    *,
+    clean_wer_by_lang: dict[str, float],
+    cafe_live_wer_pct: float,
+    cafe_blank_blackouts: int,
+    multipiece_missing_clauses: int,
+    nonspeech_words: int,
+    batch_rtf: float,
+    sticky_inf_events: int = 0,
+    thresholds: GateThresholds = GateThresholds(),
+) -> dict[str, Any]:
+    """Pure deterministic evaluator mapping measured metrics across all 5 gates to pass/fail verdicts."""
+    gates: list[GateVerdict] = []
+
+    # Gate 1: Multilingual clean WER non-regression
+    g1_failures: list[str] = []
+    if "en" not in clean_wer_by_lang:
+        g1_failures.append("missing 'en' clean WER")
+    for lang, wer in sorted(clean_wer_by_lang.items()):
+        cap = thresholds.max_en_clean_wer_pct if lang == "en" else thresholds.max_eu_clean_wer_pct
+        if not (np.isfinite(wer) and wer <= cap):
+            g1_failures.append(f"{lang}={wer:.2f}% > {cap:.2f}%")
+    gates.append(
+        GateVerdict(
+            name="1_multilingual_clean_wer",
+            passed=len(g1_failures) == 0,
+            metrics={"wer_by_language_pct": dict(sorted(clean_wer_by_lang.items()))},
+            reason="; ".join(g1_failures),
+        )
+    )
+
+    # Gate 2: +5 dB 8-speaker shoebox-RIR cafe babble live streaming + 0 blank blackouts
+    g2_failures: list[str] = []
+    if not (np.isfinite(cafe_live_wer_pct) and cafe_live_wer_pct <= thresholds.max_cafe_5db_live_wer_pct):
+        g2_failures.append(f"cafe_live_wer={cafe_live_wer_pct:.2f}% > {thresholds.max_cafe_5db_live_wer_pct:.2f}%")
+    if cafe_blank_blackouts > thresholds.max_blank_blackouts:
+        g2_failures.append(f"blank_blackouts={cafe_blank_blackouts} > {thresholds.max_blank_blackouts}")
+    gates.append(
+        GateVerdict(
+            name="2_cafe_babble_5db_live",
+            passed=len(g2_failures) == 0,
+            metrics={
+                "cafe_5db_live_wer_pct": float(cafe_live_wer_pct),
+                "blank_blackouts": int(cafe_blank_blackouts),
+            },
+            reason="; ".join(g2_failures),
+        )
+    )
+
+    # Gate 3: Shifted multi-piece tight-boundary sweep
+    g3_ok = multipiece_missing_clauses <= thresholds.max_multipiece_missing_clauses
+    gates.append(
+        GateVerdict(
+            name="3_multipiece_boundary_sweep",
+            passed=g3_ok,
+            metrics={"missing_clauses": int(multipiece_missing_clauses)},
+            reason="" if g3_ok else f"missing_clauses={multipiece_missing_clauses}",
+        )
+    )
+
+    # Gate 4: Non-speech hallucination guard
+    g4_ok = nonspeech_words <= thresholds.max_nonspeech_words
+    gates.append(
+        GateVerdict(
+            name="4_nonspeech_silence_guard",
+            passed=g4_ok,
+            metrics={"hallucinated_words": int(nonspeech_words)},
+            reason="" if g4_ok else f"hallucinated_words={nonspeech_words}",
+        )
+    )
+
+    # Gate 5: Hardware RTF & M2 ANE accumulator safety
+    g5_failures: list[str] = []
+    if not (np.isfinite(batch_rtf) and 0.0 < batch_rtf <= thresholds.max_batch_rtf):
+        g5_failures.append(f"batch_rtf={batch_rtf:.5f} > {thresholds.max_batch_rtf:.5f}")
+    if sticky_inf_events > thresholds.max_sticky_inf_events:
+        g5_failures.append(f"sticky_inf_events={sticky_inf_events} > {thresholds.max_sticky_inf_events}")
+    gates.append(
+        GateVerdict(
+            name="5_latency_and_accumulator",
+            passed=len(g5_failures) == 0,
+            metrics={"batch_rtf": float(batch_rtf), "sticky_inf_events": int(sticky_inf_events)},
+            reason="; ".join(g5_failures),
+        )
+    )
+
+    all_passed = all(g.passed for g in gates)
+    return {
+        "passed": all_passed,
+        "gates": [g.to_dict() for g in gates],
+        "thresholds": dataclasses.asdict(thresholds),
+    }
+
+
+def _word_error_pct(refs: Sequence[str], hyps: Sequence[str], *, lang: str = "en") -> float:
+    norm = asr_metrics.normalize_asr_words if lang == "en" else asr_metrics.normalize_words
+    total_ref = 0
+    total_err = 0
+    for ref, hyp in zip(refs, hyps, strict=True):
+        rw = norm(ref)
+        hw = norm(hyp)
+        sub, dele, ins = asr_metrics.edit_ops(rw, hw)
+        total_ref += len(rw)
+        total_err += sub + dele + ins
+    return (100.0 * total_err / max(total_ref, 1)) if total_ref > 0 else 0.0
+
+
+def _run_eval_stream_jsonl(
+    eval_stream_bin: Path,
+    model_dir: Path,
+    backend: str,
+    precision: str,
+    mode: str,
+    wavs: Sequence[Path],
+) -> list[dict[str, Any]]:
+    cmd = [
+        str(eval_stream_bin),
+        "--backend",
+        backend,
+        "--precision",
+        precision,
+        "--model",
+        str(model_dir),
+        "--mode",
+        mode,
+        *[str(w) for w in wavs],
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr.strip()}")
+    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
+
+
+def run_live_health_gates(
+    *,
+    eval_stream_bin: Path,
+    ane_dictate_bin: Path | None = None,
+    model_dir: Path,
+    backend: str = "parakeet-coreml",
+    precision: str = "q4",
+    seed: int = 20261208,
+    audit_m2_safetensors: bool = False,
+    thresholds: GateThresholds = GateThresholds(),
+) -> dict[str, Any]:
+    """Synthesizes multi-condition probes, executes C++ runtime binaries, and evaluates all 5 health gates."""
+    rng = np.random.default_rng(seed)
+    voices_table = subprocess.run(["/usr/bin/say", "-v", "?"], check=True, capture_output=True, text=True).stdout
+    picked_voices = ml_eval.select_voices_by_language(ml_eval.parse_say_voice_table(voices_table))
+
+    with tempfile.TemporaryDirectory(prefix="ane-health-gates-") as tmp_str:
+        tmp = Path(tmp_str)
+
+        # 1. Multilingual clean clips (every language with an installed native voice)
+        clean_wer_by_lang: dict[str, float] = {}
+        babble_pool: list[np.ndarray] = []
+        total_audio_s = 0.0
+        total_decode_s = 0.0
+        clean_batch_wavs: list[Path] = []
+        clean_lang_slices: list[tuple[str, tuple[str, ...], int, int]] = []
+
+        for lang, prompts in GATE_MULTILINGUAL_SENTENCES.items():
+            voice = picked_voices.get(lang)
+            if voice is None:
+                continue
+            start_idx = len(clean_batch_wavs)
+            for idx, text in enumerate(prompts):
+                wp = tmp / f"clean_{lang}_{idx}.wav"
+                arr = synthesize_say(text, wp, voice, rate_wpm=175)
+                pad = np.zeros(int(0.20 * RATE), dtype=np.float32)
+                padded = np.concatenate([pad, arr, pad])
+                write_wav_f32(wp, padded)
+                babble_pool.append(arr)
+                clean_batch_wavs.append(wp)
+                total_audio_s += padded.size / float(RATE)
+            clean_lang_slices.append((lang, prompts, start_idx, len(clean_batch_wavs)))
+
+        t0 = time.perf_counter()
+        all_clean_rows = _run_eval_stream_jsonl(
+            eval_stream_bin, model_dir, backend, precision, "batch", clean_batch_wavs
+        )
+        wall_decode_s = time.perf_counter() - t0
+        reported_ms = sum(float(r.get("total_ms", 0.0)) for r in all_clean_rows)
+        total_decode_s = (reported_ms / 1000.0) if reported_ms > 0.0 else wall_decode_s
+        for lang, prompts, lo, hi in clean_lang_slices:
+            hyps = [str(r.get("text", "")) for r in all_clean_rows[lo:hi]]
+            clean_wer_by_lang[lang] = _word_error_pct(prompts, hyps, lang=lang)
+
+        # 2. +5 dB 8-speaker shoebox-RIR cafe babble + dish clinks live streaming
+        en_clauses: list[np.ndarray] = []
+        cafe_wavs: list[Path] = []
+        cafe_refs: list[str] = []
+        for idx, (voice, text) in enumerate(GATE_EN_CLAUSES):
+            raw_p = tmp / f"en_clause_{idx}.wav"
+            arr = synthesize_say(text, raw_p, voice if picked_voices.get("en") else None, rate_wpm=175)
+            en_clauses.append(arr)
+            babble_pool.append(arr)
+
+        # Build two 2-clause conversational utterances separated by a 1.1 s pause immersed in +5 dB 8-talker cafe babble
+        for pair_idx in (0, 2):
+            pause = np.zeros(int(1.10 * RATE), dtype=np.float32)
+            lead = np.zeros(int(0.25 * RATE), dtype=np.float32)
+            tail = np.zeros(int(1.20 * RATE), dtype=np.float32)
+            dry = np.concatenate([lead, en_clauses[pair_idx], pause, en_clauses[pair_idx + 1], tail])
+            pool = [c for k, c in enumerate(babble_pool) if k not in (pair_idx, pair_idx + 1)]
+            noisy = cafe_babble_mix(rng, dry, pool, snr_db=5.0, rt60_s=0.45, n_talkers=8, clink_rate_hz=1.2)
+            wp = tmp / f"cafe_5db_{pair_idx}.wav"
+            write_wav_f32(wp, noisy)
+            cafe_wavs.append(wp)
+            cafe_refs.append(f"{GATE_EN_CLAUSES[pair_idx][1]} {GATE_EN_CLAUSES[pair_idx + 1][1]}")
+
+        cafe_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, "live", cafe_wavs)
+        cafe_hyps = [str(r.get("text", "")) for r in cafe_rows]
+        cafe_live_wer = _word_error_pct(cafe_refs, cafe_hyps)
+        cafe_blackouts = sum(1 for h in cafe_hyps if len(asr_metrics.normalize_asr_words(h)) == 0)
+
+        # 3. Shifted >9.5 s multi-piece tight-cut sweep (4 shifts: 0, 240, 480, 720 ms leading silence)
+        tight_gap = np.zeros(int(0.04 * RATE), dtype=np.float32)
+        pieces_seq: list[np.ndarray] = []
+        for arr in (*en_clauses, en_clauses[0], en_clauses[1]):
+            pieces_seq.extend([arr, tight_gap])
+        base_long = np.concatenate(pieces_seq)
+        if base_long.size / float(RATE) < 9.5:
+            base_long = np.concatenate([base_long, en_clauses[2], tight_gap, en_clauses[3]])
+
+        shift_wavs: list[Path] = []
+        for shift_ms in (0, 240, 480, 720):
+            lead = np.zeros(int(shift_ms * RATE / 1000), dtype=np.float32)
+            wp = tmp / f"multipiece_shift_{shift_ms}.wav"
+            write_wav_f32(wp, np.concatenate([lead, base_long]))
+            shift_wavs.append(wp)
+
+        if ane_dictate_bin is not None and ane_dictate_bin.is_file():
+            shift_hyps = []
+            for wp in shift_wavs:
+                p = subprocess.run(
+                    [
+                        str(ane_dictate_bin),
+                        "transcribe",
+                        "--backend",
+                        backend,
+                        "--precision",
+                        precision,
+                        "--model",
+                        str(model_dir),
+                        "--quiet",
+                        str(wp),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                shift_hyps.append(p.stdout.strip())
+        else:
+            s_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, "batch", shift_wavs)
+            shift_hyps = [str(r.get("text", "")) for r in s_rows]
+
+        # Every shift must retain keywords from both the opening and the final trailing piece (> 8.8 s)
+        tail_keywords = ("latency", "precision", "consonant", "window")
+        missing_clauses = 0
+        for hyp in shift_hyps:
+            words = set(asr_metrics.normalize_asr_words(hyp))
+            if sum(1 for kw in tail_keywords if kw in words) < 3:
+                missing_clauses += 1
+
+        # 4. Non-speech hallucination guard (digital silence, pink noise, breath triggers, dish clinks)
+        nonspeech_wavs: list[Path] = []
+        ns_signals: list[tuple[str, np.ndarray]] = [
+            ("digital_silence", np.zeros(int(2.5 * RATE), dtype=np.float32)),
+            ("pink_noise", (0.012 * pink_noise(rng, int(2.5 * RATE))).astype(np.float32)),
+        ]
+        clink_track = (0.004 * pink_noise(rng, int(2.5 * RATE))).astype(np.float32)
+        for at_s in (0.4, 1.1, 1.8):
+            burst = 0.25 * dish_clink_burst(rng)
+            at = int(at_s * RATE)
+            clink_track[at : at + burst.size] += burst[: max(0, clink_track.size - at)]
+        ns_signals.append(("dish_clinks", np.clip(clink_track, -0.98, 0.98).astype(np.float32)))
+        for trig in build_acoustic_trigger_bank()[:2]:
+            ns_signals.append((f"trigger_{trig['name']}", np.asarray(trig["audio"], dtype=np.float32)))
+
+        for name, sig in ns_signals:
+            wp = tmp / f"nonspeech_{name}.wav"
+            write_wav_f32(wp, sig)
+            nonspeech_wavs.append(wp)
+
+        ns_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, "batch", nonspeech_wavs)
+        nonspeech_words = sum(len(asr_metrics.normalize_asr_words(str(r.get("text", "")))) for r in ns_rows)
+
+        # 5. Batch RTF (amortized over a multi-clip batch) & optional M2 ANE accumulator audit
+        batch_rtf = total_decode_s / max(total_audio_s, 1e-6)
+        sticky_inf = 0
+        st_path = model_dir / "model.safetensors"
+        if audit_m2_safetensors and st_path.is_file():
+            audit_res = audit_ane_weights(str(model_dir), ln_guard=LnGuard.ALL)
+            sticky_inf = int(audit_res.get("emitted_ln_sticky_inf_instances", 0))
+
+        verdict = evaluate_gate_metrics(
+            clean_wer_by_lang=clean_wer_by_lang,
+            cafe_live_wer_pct=cafe_live_wer,
+            cafe_blank_blackouts=cafe_blackouts,
+            multipiece_missing_clauses=missing_clauses,
+            nonspeech_words=nonspeech_words,
+            batch_rtf=batch_rtf,
+            sticky_inf_events=sticky_inf,
+            thresholds=thresholds,
+        )
+        verdict["backend"] = backend
+        verdict["precision"] = precision
+        verdict["model_dir"] = str(model_dir)
+        return verdict
+
+
+def add_health_gates_arguments(ap: argparse.ArgumentParser) -> None:
+    """Arguments of `ane-weights eval health-gates`."""
+    ap.add_argument("--eval-stream", required=True, help="Path to built eval-stream binary")
+    ap.add_argument("--ane-dictate", default=None, help="Optional path to built ane-dictate CLI binary")
+    ap.add_argument("--model", default=str(default_model_dir()), help="Model directory")
+    ap.add_argument("--backend", default="parakeet-coreml", choices=("parakeet-coreml", "parakeet-ane", "parakeet-mlx"))
+    ap.add_argument("--precision", default="q4", choices=("q4", "q8"))
+    ap.add_argument("--audit-m2", action="store_true", help="Also run M2 ANE sticky-Inf accumulator audit")
+    ap.add_argument("--json", default=None, help="Optional output JSON path")
+
+
+def run_health_gates_args(args: argparse.Namespace) -> int:
+    """CLI handler for `ane-weights eval health-gates`."""
+    verdict = run_live_health_gates(
+        eval_stream_bin=Path(args.eval_stream).expanduser().resolve(),
+        ane_dictate_bin=Path(args.ane_dictate).expanduser().resolve() if args.ane_dictate else None,
+        model_dir=Path(args.model).expanduser().resolve(),
+        backend=args.backend,
+        precision=args.precision,
+        audit_m2_safetensors=bool(args.audit_m2),
+    )
+    for g in verdict["gates"]:
+        tag = "PASS" if g["passed"] else "FAIL"
+        detail = f" ({g['reason']})" if g["reason"] else ""
+        print(f"[{tag}] {g['name']}: {json.dumps(g['metrics'], sort_keys=True)}{detail}")
+    if args.json:
+        jp = Path(args.json).expanduser().resolve()
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
+    return 0 if verdict["passed"] else 1

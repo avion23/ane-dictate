@@ -26,6 +26,7 @@ import numpy as np
 from mlx.utils import tree_map
 from scipy.signal import butter, fftconvolve, sosfilt
 
+from ane_weights.acoustics import multi_condition_copies
 from ane_weights.audio import (
     QUIET_SPEECH_RMS_DBFS,
     SAY_BIN,
@@ -1549,6 +1550,7 @@ def distill_parakeet_ane_q4(
     seed: int = 20261205,
     precision: str = "q4",
     quiet_train_stride: int | None = None,
+    multi_condition_stride: int | None = 2,
     min_alpha_l0: float | None = None,
     ln_guard: LnGuard | None = None,
     optimizer_name: str = "adamw",
@@ -1591,6 +1593,8 @@ def distill_parakeet_ane_q4(
     )
     if eff_quiet_stride < 1:
         raise ValueError(f"quiet_train_stride must be >= 1, got {eff_quiet_stride}")
+    if multi_condition_stride is not None and multi_condition_stride < 0:
+        raise ValueError(f"multi_condition_stride must be >= 0 or None, got {multi_condition_stride}")
     resolved_guard = LnGuard(ln_guard) if ln_guard is not None else (
         LnGuard.NONE if min_alpha_l0 is None else LnGuard.L0_ONLY
     )
@@ -1616,7 +1620,14 @@ def distill_parakeet_ane_q4(
     if not clips:
         raise ValueError(f"No clips loaded or synthesized from {corpus_dir}")
     quiet_train = [quiet_speech_copy(c) for c in clips[::eff_quiet_stride]]
-    train_clips = list(clips) + quiet_train
+    mc_train = (
+        multi_condition_copies(
+            np.random.default_rng(seed + 17), clips, stride=int(multi_condition_stride)
+        )
+        if (multi_condition_stride and len(clips) >= 2)
+        else []
+    )
+    train_clips = list(clips) + quiet_train + mc_train
     max_pair_samples = int(24.0 * RATE)
     pair_limit = min(64 if len(clips) >= 200 else 32, len(clips) - 1)
     for j in range(0, pair_limit, 2):
@@ -2012,6 +2023,12 @@ def add_distill_arguments(ap: argparse.ArgumentParser) -> None:
         default=None,
         help="Include every Nth clip as a -52 dBFS quiet training copy (default: 2 for q4, 4 for q8)",
     )
+    ap.add_argument(
+        "--multi-condition-stride",
+        type=int,
+        default=2,
+        help="Include every Nth clip under shoebox-RIR / 8-talker cafe babble / boundary-crop conditions (0 disables)",
+    )
     ap.add_argument("--precision", choices=("q4", "q8"), default="q4", help="Student weight quantizer")
     ap.add_argument(
         "--optimizer",
@@ -2053,6 +2070,7 @@ def run_distill_args(args: argparse.Namespace) -> int:
         seed=args.seed,
         precision=args.precision,
         quiet_train_stride=args.quiet_train_stride,
+        multi_condition_stride=args.multi_condition_stride,
         min_alpha_l0=args.min_alpha_l0,
         ln_guard=LnGuard(args.ln_guard) if args.ln_guard is not None else None,
         optimizer_name=args.optimizer,

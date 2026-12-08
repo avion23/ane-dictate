@@ -6,7 +6,7 @@ import json
 import math
 import tempfile
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -15,9 +15,10 @@ import mlx.core as mx
 import numpy as np
 from scipy.io import wavfile as scipy_wavfile
 from scipy.linalg import solve_triangular
-from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
+from scipy.signal import resample_poly
 
-from ane_weights.audio import compute_mel, installed_say_voices, pink_noise, read_wav_f32, synthesize_say
+from ane_weights.acoustics import AcousticCondition, apply_condition, condition_for_index
+from ane_weights.audio import compute_mel, installed_say_voices, read_wav_f32, synthesize_say
 from ane_weights.geometry import ane_q8_row_rel_l2
 from ane_weights.parakeet_ref import (
     ParakeetMLX,
@@ -168,56 +169,133 @@ CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
 )
 
 
-def _disturb_clip(rng: np.random.Generator, x: np.ndarray, idx: int) -> np.ndarray:
-    """Applies diverse acoustic conditions (clean, SNR 14dB noise, light reverb, quiet scaling)."""
-    mode = idx % 4
-    if mode == 0:
-        pad = 0.002 * pink_noise(rng, int(0.25 * RATE))
-        return np.concatenate([pad, x, pad]).astype(np.float32)
-    if mode == 1:
-        sig_rms = float(np.sqrt(np.mean(x**2) + 1e-12))
-        t = np.arange(len(x), dtype=np.float32) / RATE
-        noise = 0.85 * pink_noise(rng, len(x)) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t).astype(np.float32)
-        n_rms = float(np.sqrt(np.mean(noise**2) + 1e-12))
-        target_n_rms = sig_rms / (10.0 ** (14.0 / 20.0))
-        return np.clip(x + noise * (target_n_rms / n_rms), -0.98, 0.98).astype(np.float32)
-    if mode == 2:
-        n_ir = int(0.35 * RATE)
-        t = np.arange(n_ir, dtype=np.float32) / RATE
-        ir = np.zeros(n_ir, dtype=np.float32)
-        ir[0] = 1.0
-        for d_ms, amp in ((13, 0.30), (27, 0.20), (41, 0.12)):
-            ir[int(d_ms * RATE / 1000)] += amp
-        ir[int(0.02 * RATE) :] += 0.10 * rng.standard_normal(n_ir - int(0.02 * RATE)).astype(np.float32) * np.exp(
-            -6.9078 * t[int(0.02 * RATE) :] / 0.35
-        )
-        y = fftconvolve(x, ir, mode="full")[: len(x)].astype(np.float32)
-        y *= float(np.sqrt(np.mean(x**2) + 1e-12) / np.sqrt(np.mean(y**2) + 1e-12))
-        return np.clip(y, -0.98, 0.98).astype(np.float32)
-    # Quiet / bandlimited phone-like speaker
-    sos = butter(2, [180.0, 5500.0], btype="bandpass", fs=RATE, output="sos")
-    y = sosfilt(sos, x).astype(np.float32)
-    return (y * 0.35).astype(np.float32)
+# Calibration prompts in the six languages the health gates hold a WER ceiling for, three each. Disjoint from
+# CALIBRATION_PROMPTS, distill_ane.DISTILL_PROMPTS, tts_corpus, bench/latency.py and every evaluation set
+# (eval/quality.py, eval/multilingual.py, eval/health_gates.py): (language, words per minute, text).
+MULTILINGUAL_CALIBRATION_PROMPTS: tuple[tuple[str, int, str], ...] = (
+    ("en", 175, "The lighthouse keeper logged seventeen passing freighters before the fog rolled in."),
+    ("de", 170, "Die Fähre nach Helgoland legt bei starkem Wind eine halbe Stunde später ab."),
+    ("fr", 175, "Le boulanger prépare chaque matin des croissants dorés pour tout le quartier."),
+    ("es", 175, "El panadero del barrio hornea pan de centeno todas las madrugadas."),
+    ("it", 170, "Il fornaio del paese prepara focacce calde ogni mattina all'alba."),
+    ("nl", 170, "De bakker op de hoek bakt elke ochtend vers roggebrood voor de hele buurt."),
+    ("en", 190, "Could you forward the revised blueprint to the surveyor by Wednesday evening?"),
+    ("de", 185, "Bitte überprüfen Sie die Messwerte, bevor Sie den Bericht an die Werkstatt schicken."),
+    ("fr", 160, "Pourriez-vous envoyer le dossier complet au notaire avant jeudi soir ?"),
+    ("es", 190, "¿Podrías enviar la factura corregida al contable antes del viernes?"),
+    ("it", 185, "Potresti spedire il contratto firmato al notaio entro giovedì sera?"),
+    ("nl", 185, "Kun je het ondertekende contract voor donderdagavond naar de notaris sturen?"),
+    ("en", 160, "Glaciologists drilled ice cores nearly two kilometers deep last summer."),
+    ("de", 160, "Im Herbst sammeln die Kinder Kastanien und bunte Blätter im Stadtpark."),
+    ("fr", 185, "Les vignerons récoltent le raisin à la main sur les coteaux ensoleillés."),
+    ("es", 165, "Los pescadores regresan al puerto cuando empieza a soplar el viento del norte."),
+    ("it", 160, "I pescatori rientrano in porto quando il vento comincia a soffiare da nord."),
+    ("nl", 160, "De vissers keren terug naar de haven zodra de wind uit het noorden opsteekt."),
+)
+CALIBRATION_LANGUAGES: tuple[str, ...] = ("en", "de", "fr", "es", "it", "nl")
+
+# macOS `say` voices of each language by the name `installed_say_voices` lists them under, best first. Names shared
+# by several locales (Eddy, Flo, Reed, ...) are left out: `say -v Eddy` picks a locale of its own choosing.
+CALIBRATION_LOCALE_VOICES: dict[str, tuple[str, ...]] = {
+    "en": ("Samantha", "Daniel", "Karen", "Moira", "Rishi", "Tessa"),
+    "de": ("Anna", "Petra", "Markus", "Viktor", "Helena"),
+    "fr": ("Thomas", "Jacques", "Amélie", "Audrey"),
+    "es": ("Mónica", "Paulina", "Jorge", "Marisol"),
+    "it": ("Alice", "Luca", "Federica", "Paola"),
+    "nl": ("Xander", "Ellen", "Claire"),
+}
+
+
+def calibration_locale_voice(lang: str, installed: set[str], pick: int = 0) -> str | None:
+    """The `pick`-th installed `say` voice of `lang` (cycling), or None when none of that language is installed.
+
+    None makes `say` use the system default voice. That voice reads the prompt with the phonemes of its own
+    language, so the caller warns: the clip still calibrates, but not the formants of `lang`.
+    """
+    if lang not in CALIBRATION_LOCALE_VOICES:
+        raise ValueError(f"no calibration voices listed for language {lang!r}")
+    voices = [v for v in CALIBRATION_LOCALE_VOICES[lang] if v in installed]
+    return voices[pick % len(voices)] if voices else None
+
+
+def calibration_prompt_schedule(num_clips: int | None = None) -> list[tuple[str, str | None, int, str]]:
+    """The first `num_clips` calibration prompts (all 38 for None) as (language, voice or None, rate, text).
+
+    CALIBRATION_PROMPTS (English, each with its own voice) and MULTILINGUAL_CALIBRATION_PROMPTS (voice chosen
+    per language at synthesis) alternate, so any 12 clips or more cover all six languages; what is left of the
+    longer list follows.
+    """
+    if num_clips is not None and num_clips < 1:
+        raise ValueError(f"num_clips must be >= 1, got {num_clips}")
+    english = [("en", voice, rate, text) for voice, rate, text in CALIBRATION_PROMPTS]
+    multilingual = [(lang, None, rate, text) for lang, rate, text in MULTILINGUAL_CALIBRATION_PROMPTS]
+    schedule: list[tuple[str, str | None, int, str]] = []
+    for i in range(max(len(english), len(multilingual))):
+        schedule.extend(group[i] for group in (english, multilingual) if i < len(group))
+    return schedule if num_clips is None else schedule[:num_clips]
+
+
+def _disturb_clip(
+    rng: np.random.Generator,
+    x: np.ndarray,
+    idx: int,
+    babble_pool: Sequence[np.ndarray] = (),
+) -> np.ndarray:
+    """Puts clip `idx` under its acoustic condition: `acoustics.condition_for_index(idx)`.
+
+    Clean, +5..+14 dB 8-talker cafe babble with dish clinks in a shoebox room, shoebox reverberation alone,
+    quiet band-limited speech, and tight boundary crops (half of them in the cafe), in turn. The Hessians of
+    Sigma_X-GPTQ are sums over these clips, so the directions a noisy room and a cut-off syllable excite in the
+    residual stream are among those the quantizer preserves. `babble_pool` holds the other voices of the cafe; a
+    condition that needs them raises without.
+    """
+    condition = condition_for_index(idx)
+    if condition is AcousticCondition.CAFE_BABBLE and len(babble_pool) == 0:
+        raise ValueError(f"calibration clip {idx} is a cafe clip and needs a babble pool of other clips")
+    return apply_condition(rng, x, condition, babble_pool)
 
 
 def generate_calibration_clips(
     calib_dir: Path | None = None,
     *,
-    num_clips: int = 20,
+    num_clips: int | None = None,
     seed: int = 20261204,
+    synthesizer: Callable[[str, Path, str | None, int], np.ndarray] | None = None,
 ) -> list[np.ndarray]:
-    """Synthesizes disjoint 16 kHz mono speech + disturbed calibration clips via macOS `say`."""
+    """Synthesizes disjoint multilingual, multi-condition 16 kHz mono calibration clips via macOS `say`.
+
+    The prompts are `calibration_prompt_schedule(num_clips)` (all 38 by default): English and EN/DE/FR/ES/IT/NL
+    prompts in turn, each multilingual one in an installed voice of its language. A language with no installed voice is
+    spoken by the system default voice, with a RuntimeWarning that names it. Every clip is then put under its
+    condition by `_disturb_clip`, the dry clips of the other prompts being the voices of its cafe.
+
+    `synthesizer(text, wav_path, voice, rate_wpm)` replaces `say` (tests, other TTS engines).
+    """
     rng = np.random.default_rng(seed)
-    installed = installed_say_voices()
-    clips: list[np.ndarray] = []
+    schedule = calibration_prompt_schedule(num_clips)
+    synth = synthesizer if synthesizer is not None else synthesize_say
+    installed = installed_say_voices() if synthesizer is None else set()
+    raw: list[np.ndarray] = []
 
     def _run(work_dir: Path) -> None:
-        prompts = CALIBRATION_PROMPTS[:num_clips]
-        for idx, (voice, rate, text) in enumerate(prompts):
+        picks: dict[str, int] = {}
+        for idx, (lang, voice, rate, text) in enumerate(schedule):
             wav_path = work_dir / f"calib_{idx:02d}.wav"
-            chosen_voice = voice if (not installed or voice in installed) else None
-            raw = synthesize_say(text, wav_path, chosen_voice, rate_wpm=rate)
-            clips.append(_disturb_clip(rng, raw, idx))
+            if synthesizer is None:
+                wanted = (voice,) if voice is not None else CALIBRATION_LOCALE_VOICES[lang]
+                if voice is None:
+                    voice = calibration_locale_voice(lang, installed, picks.get(lang, 0))
+                    picks[lang] = picks.get(lang, 0) + 1
+                elif voice not in installed:
+                    voice = None
+                if voice is None:
+                    warnings.warn(
+                        f"no macOS say voice for {lang!r} is installed (wanted one of {', '.join(wanted)}): "
+                        f"calibration clip {idx} is spoken by the system default voice",
+                        RuntimeWarning,
+                        stacklevel=3,
+                    )
+            raw.append(np.asarray(synth(text, wav_path, voice, rate), dtype=np.float32))
 
     if calib_dir is not None:
         calib_dir.mkdir(parents=True, exist_ok=True)
@@ -225,7 +303,10 @@ def generate_calibration_clips(
     else:
         with tempfile.TemporaryDirectory() as tmp:
             _run(Path(tmp))
-    return clips
+    return [
+        _disturb_clip(rng, clip, idx, [other for j, other in enumerate(raw) if j != idx])
+        for idx, clip in enumerate(raw)
+    ]
 
 
 def read_audio_16k_f32(path: str | Path) -> np.ndarray:
@@ -340,10 +421,13 @@ def load_calibration_clips(
     calib_dir: Path | None = None,
     calib_clips: Sequence[Path] | None = None,
     *,
-    num_clips: int = 20,
+    num_clips: int | None = None,
     allow_tts_synthesis: bool = False,
 ) -> list[np.ndarray]:
     """Loads WAV calibration clips from explicit paths, manifest.json, or a .wav tree.
+
+    With `allow_tts_synthesis` and no corpus, `generate_calibration_clips` synthesizes `num_clips` multilingual
+    multi-condition clips (all 38 for None).
 
     Raises FileNotFoundError if the directory/manifest is missing or empty unless `allow_tts_synthesis=True`.
     """
@@ -1469,10 +1553,15 @@ def calibrate_head_for_quantized_encoder(
 
 
 __all__ = [
+    "CALIBRATION_LANGUAGES",
+    "CALIBRATION_LOCALE_VOICES",
     "CALIBRATION_PROMPTS",
+    "MULTILINGUAL_CALIBRATION_PROMPTS",
     "activation_moments",
     "apply_gptq_ops_to_weights",
     "calibrate_head_for_quantized_encoder",
+    "calibration_locale_voice",
+    "calibration_prompt_schedule",
     "centered_covariance",
     "cholesky_hessian_inv_upper",
     "compute_parakeet_outlier_sets",
