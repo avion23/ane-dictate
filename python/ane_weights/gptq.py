@@ -6,6 +6,7 @@ import json
 import math
 import tempfile
 import warnings
+import wave
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
@@ -316,7 +317,7 @@ def read_audio_16k_f32(path: str | Path) -> np.ndarray:
         raise FileNotFoundError(f"Missing audio file: {p}")
     try:
         samples = read_wav_f32(p)
-    except (ValueError, EOFError):
+    except (ValueError, EOFError, wave.Error):
         sr, data = scipy_wavfile.read(str(p))
         arr = np.asarray(data)
         if np.issubdtype(arr.dtype, np.integer):
