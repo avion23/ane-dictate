@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from ane_weights import asr_metrics
 from ane_weights.eval import multilingual as ml
 
 _SAMPLE_SAY_TABLE = """
@@ -229,3 +230,166 @@ def test_cli_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: py
     assert payload["dry_run"] is True
     assert payload["languages"]["de"]["status"] == "skipped_no_voice"
     assert Path(payload["vocab_path"]).is_file()
+
+
+_DIACRITICS = {"de": "äöüß", "fr": "éèêàçôùû", "es": "áéíóúñ¿", "it": "àèéìòù", "nl": "ëéïö"}
+
+
+def test_language_prompts_are_rich_and_keep_function_words_that_are_fillers_elsewhere() -> None:
+    assert set(ml.LANGUAGE_PROMPTS) == set(ml.TARGET_LANGUAGES) == {"en", "de", "fr", "es", "it", "nl"}
+    for lang, prompts in ml.LANGUAGE_PROMPTS.items():
+        assert len(prompts) >= 4 and len(set(prompts)) == len(prompts), lang
+        words = [w for p in prompts for w in asr_metrics.normalize_asr_words(p, language=lang)]
+        assert len(words) >= 30, lang  # one word is at most 3.3 % of the set
+        assert all(len(p.split()) >= 6 for p in prompts), lang
+        if lang != "en":
+            assert sum(ch in _DIACRITICS[lang] for p in prompts for ch in p) >= 5, lang
+            # The strict normalizer keeps what the OpenASR one folds away.
+            assert words != [w for p in prompts for w in asr_metrics.normalize_open_asr_words(p, language=lang)]
+    assert "Er ligt nog een belangrijk bericht voor je op tafel." in ml.LANGUAGE_PROMPTS["nl"]
+    assert "l'école" in asr_metrics.normalize_asr_words(" ".join(ml.LANGUAGE_PROMPTS["fr"]), language="fr")
+    assert "collega's" in asr_metrics.normalize_asr_words(" ".join(ml.LANGUAGE_PROMPTS["nl"]), language="nl")
+
+    assert ml.RETENTION_TOKENS == {"de": ("um", "er"), "nl": ("er",)}
+    assert ml.RETENTION_KEYS == {"de": "german_um_er_retention", "nl": "dutch_er_retention"}
+    for lang, tokens in ml.RETENTION_TOKENS.items():
+        prompts = ml.LANGUAGE_PROMPTS[lang]
+        kept = ml.compute_token_retention(prompts, prompts, target_tokens=tokens)
+        assert kept["retention_pct"] == 100.0 and all(v["expected"] >= 3 for v in kept["per_token"].values()), lang
+        for prompt in prompts:
+            # Words there, hesitations in English: what a filter keyed on the wrong language would strip.
+            assert asr_metrics.count_leaked_fillers("", prompt, language=lang) == 0, prompt
+        as_english = sum(asr_metrics.count_leaked_fillers("", p, language="en") for p in prompts)
+        assert as_english == kept["expected"], lang
+
+
+def _scored(lang: str, ref: str, hyp: str) -> dict:
+    item = {"category": f"lang_{lang}", "wav": "/t/x.wav", "ref": ref, "language": lang}
+    row = {"wav": "/t/x.wav", "text": hyp, "eval_count": 1, "encoder_ms": 1.0, "total_ms": 2.0, "audio_s": 1.0}
+    return asr_metrics.score_row(item, {**row, "duty_pct": 0.5}, mid_break_categories=())
+
+
+def test_language_wer_report_gives_three_wers_and_the_small_sample_bounds() -> None:
+    rows = [
+        _scored("de", "Die Straße ist schön.", "Die Strasse ist schon."),
+        _scored("de", "Er prüft um acht die Tür.", "Er prüft um acht die Tür."),
+    ]
+    report = ml.language_wer_report(rows)
+    assert report["wer_pct"] == report["norm_wer_pct"] == 20.0  # two flattened words of ten
+    assert report["open_asr_wer_pct"] == 0.0  # the leaderboard normalizer folds ß and ö
+    assert report["ref_words"] == 10 and report["one_word_quantum_pct"] == 10.0
+    low, high = asr_metrics.wilson_interval_pct(2, 10)
+    assert report["wilson_95_ci"] == [round(low, 2), round(high, 2)] == [5.67, 50.98]
+    clean = ml.language_wer_report(rows[1:])
+    assert clean["norm_wer_pct"] == 0.0 and clean["wilson_95_ci"][0] == 0.0 and clean["wilson_95_ci"][1] > 30.0
+    # Insertions can push a WER past 100 %; the interval is that of a proportion and stops there.
+    flooded = ml.language_wer_report([_scored("nl", "Er is", "ja er is nog wel iets")])
+    assert flooded["norm_wer_pct"] == 200.0 and flooded["wilson_95_ci"][1] == 100.0
+    assert ml.language_wer_report([]) == {
+        "wer_pct": None, "norm_wer_pct": None, "open_asr_wer_pct": None, "ref_words": 0,
+        "one_word_quantum_pct": None, "wilson_95_ci": None,
+    }  # fmt: skip
+
+
+def test_manifest_tags_languages_and_is_rebuilt_when_the_prompts_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    voices = {"en": "Samantha", "de": "Anna", "fr": None, "es": None, "it": None, "nl": "Xander"}
+    calls: list[str] = []
+
+    def synth(text: str, voice: str) -> np.ndarray:
+        calls.append(text)
+        return _dummy_synth(text, voice)
+
+    manifest = ml.build_multilingual_manifest(tmp_path, voices_by_lang=voices, synthesizer=synth)
+    assert manifest["prompts_fingerprint"] == ml.prompts_fingerprint()
+    by_cat = {c["category"]: c["language"] for c in manifest["clips"]}
+    assert by_cat == {
+        "lang_en": "en", "lang_de": "de", "lang_nl": "nl", "codeswitch_de_en": "de", "domain_jargon": "en",
+        "clean_control": "en", "silence_control": "en",
+    }  # fmt: skip
+    for lang in ("en", "de", "nl"):
+        assert manifest["languages"][lang]["clips"] == len(ml.LANGUAGE_PROMPTS[lang]) >= 4
+        refs = [c["ref"] for c in manifest["clips"] if c["category"] == f"lang_{lang}"]
+        assert refs == list(ml.LANGUAGE_PROMPTS[lang])
+    synthesized = len(calls)
+    assert ml.build_multilingual_manifest(tmp_path, voices_by_lang=voices, synthesizer=synth) == manifest
+    assert len(calls) == synthesized  # read from the cache
+
+    # A manifest synthesized from other prompts (or one written before prompts were fingerprinted) is stale.
+    longer = {**ml.LANGUAGE_PROMPTS, "nl": (*ml.LANGUAGE_PROMPTS["nl"], "Er staat een fiets voor de deur.")}
+    monkeypatch.setattr(ml, "LANGUAGE_PROMPTS", longer)
+    assert ml.prompts_fingerprint() != manifest["prompts_fingerprint"]
+    rebuilt = ml.build_multilingual_manifest(tmp_path, voices_by_lang=voices, synthesizer=synth)
+    assert len(calls) > synthesized and rebuilt["languages"]["nl"]["clips"] == len(longer["nl"])
+    legacy = {k: v for k, v in rebuilt.items() if k != "prompts_fingerprint"}
+    (tmp_path / "manifest.json").write_text(json.dumps(legacy), encoding="utf-8")
+    synthesized = len(calls)
+    assert ml.build_multilingual_manifest(tmp_path, voices_by_lang=voices, synthesizer=synth) == rebuilt
+    assert len(calls) > synthesized
+
+
+_ECHO_EVAL_STREAM = """#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+texts = json.load(open(__file__ + ".texts"))
+for wav in (a for a in args if a.endswith(".wav")):
+    row = {"wav": wav, "mode": "live", "text": texts[pathlib.Path(wav).stem], "eval_count": 1,
+           "encoder_ms": 1.0, "total_ms": 2.0, "audio_s": 1.0, "duty_pct": 0.5}
+    print(json.dumps(row))
+"""
+
+
+def test_evaluate_multilingual_scores_each_language_by_its_own_rules(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    voices = {"en": "Samantha", "de": "Anna", "fr": None, "es": None, "it": None, "nl": "Xander"}
+    manifest = ml.build_multilingual_manifest(tmp_path / "suite", voices_by_lang=voices, synthesizer=_dummy_synth)
+    flatten = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "ß": "ss", "Ä": "A", "Ö": "O", "Ü": "U"})
+    texts = {}
+    for clip in manifest["clips"]:
+        if clip["category"] == "lang_de":  # every umlaut flattened, every word kept
+            texts[clip["id"]] = clip["ref"].translate(flatten)
+        elif clip["category"] == "lang_nl":  # "er" filtered out as if it were the English hesitation
+            texts[clip["id"]] = " ".join(w for w in clip["ref"].split() if w.lower() != "er")
+        else:
+            texts[clip["id"]] = clip["ref"]
+    binary = tmp_path / "eval-stream"
+    binary.write_text(_ECHO_EVAL_STREAM, encoding="utf-8")
+    binary.chmod(0o755)
+    Path(f"{binary}.texts").write_text(json.dumps(texts), encoding="utf-8")
+    vocab_path = tmp_path / "vocab.json"
+    vocab_path.write_text(json.dumps(ml.build_default_jargon_vocab()), encoding="utf-8")
+
+    report = ml.evaluate_multilingual(manifest, binary=binary, model=tmp_path / "m", mode="live", vocab_path=vocab_path)
+    langs = report["results"]["live"]["languages"]
+    for lang in ("en", "de", "nl", "de_en_codeswitch"):
+        metrics = {"wer_pct", "norm_wer_pct", "open_asr_wer_pct", "ref_words", "one_word_quantum_pct", "wilson_95_ci"}
+        assert metrics <= set(langs[lang]), lang
+        assert langs[lang]["one_word_quantum_pct"] == round(100.0 / langs[lang]["ref_words"], 2)
+        low, high = langs[lang]["wilson_95_ci"]
+        assert 0.0 <= low <= min(langs[lang]["norm_wer_pct"], 100.0) <= high <= 100.0
+    assert langs["en"]["norm_wer_pct"] == 0.0 and langs["en"]["wilson_95_ci"][0] == 0.0
+    # German: the diacritic-preserving WERs see the flattened umlauts, the leaderboard normalizer forgives them.
+    de = langs["de"]
+    flattened = sum(w != w.translate(flatten) for p in ml.LANGUAGE_PROMPTS["de"] for w in p.split())
+    assert flattened >= 6 and de["open_asr_wer_pct"] == 0.0
+    assert de["wer_pct"] == de["norm_wer_pct"] == round(100.0 * flattened / de["ref_words"], 2)
+    assert de["german_um_er_retention"]["retention_pct"] == 100.0 and "dutch_er_retention" not in de
+    # Dutch: every "er" was dropped, which is a deletion in all three WERs and zero retention.
+    nl = langs["nl"]
+    assert nl["dutch_er_retention"]["per_token"] == {"er": {"expected": 3, "retained": 0, "retention_pct": 0.0}}
+    assert nl["wer_pct"] == nl["norm_wer_pct"] == round(100.0 * 3 / nl["ref_words"], 2)
+    open_words = sum(len(asr_metrics.normalize_open_asr_words(p, language="nl")) for p in ml.LANGUAGE_PROMPTS["nl"])
+    assert open_words == nl["ref_words"] + 1  # "collega's" is two words once the apostrophe is a space
+    assert nl["open_asr_wer_pct"] == round(100.0 * 3 / open_words, 2)
+    assert "german_um_er_retention" not in nl and "german_um_er_retention" not in langs["en"]
+    skipped = langs["fr"]
+    assert skipped["status"] == "skipped_no_voice" and skipped["open_asr_wer_pct"] is None
+    assert skipped["wilson_95_ci"] is None and skipped["ref_words"] == 0
+    json.dumps(report, allow_nan=False)
+
+    ml._print_summary(report)
+    out = capsys.readouterr().out
+    assert "um/er_ret=" in out and "er_ret=0/3" in out and "OpenASR=0.0" in out and "CI95=[" in out
+    assert f"1word={nl['one_word_quantum_pct']}% of {nl['ref_words']}w" in out

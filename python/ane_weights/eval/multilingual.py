@@ -2,12 +2,19 @@
 
 Probes macOS ``say -v '?'`` for European language voices (``en``, ``de``, ``fr``, ``es``, ``it``, ``nl``),
 synthesizes 16 kHz mono PCM16 WAVs alongside a 2.0 s silence control clip, and evaluates ``eval-stream``
-across European languages (tracking German ``um``/``er`` retention) and domain jargon baseline vs ``--vocab``.
+across European languages and domain jargon baseline vs ``--vocab``.
+
+Every language is scored by its own rules and reported under three normalizers: raw words (``wer_pct``), the
+diacritic-preserving canonical words (``norm_wer_pct``) and the Hugging Face OpenASR leaderboard words
+(``open_asr_wer_pct``, comparable to Tables 11-13 of arXiv:2509.14128v2). A language set is a few dozen words,
+so each result carries its ``one_word_quantum_pct`` and the Wilson 95 % interval of its normalized WER. German
+``um``/``er`` and Dutch ``er`` are words the hesitation filter must keep; their retention is tracked.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -74,33 +81,55 @@ _PREFERRED_LOCALES: dict[str, tuple[str, ...]] = {
     "nl": ("nl_NL", "nl_BE"),
 }
 
+# Everyday sentences, at least four per language, with the diacritics and elisions of each orthography. The
+# German set says "um" and "er" and the Dutch set "er" as words: a hesitation filter that drops them fails here.
 LANGUAGE_PROMPTS: dict[str, tuple[str, ...]] = {
     "en": (
         "The morning train arrived on time at the central station.",
         "Please verify the audio buffer before starting the recording.",
+        "She asked whether the delivery could arrive before noon on Thursday.",
+        "We walked along the river and talked about the long weekend ahead.",
     ),
     "de": (
         "Er sagte, wir treffen uns um acht Uhr am Bahnhof.",
         "Wir bitten um kurze Rückmeldung, bevor er morgen abreist.",
         "Um neun Uhr erklärt er das neue Protokoll im Büro.",
+        "Könnten Sie mir später die geänderten Unterlagen für die Prüfung schicken?",
+        "Die Straße vor unserem Haus wird nächste Woche wegen Bauarbeiten gesperrt.",
     ),
     "fr": (
         "Bonjour, la réunion commence à dix heures dans la grande salle.",
         "Merci de vérifier le rapport avant demain matin.",
+        "L'école du quartier sera fermée pendant les vacances d'été.",
+        "Où est-ce que tu as garé la voiture hier soir après le dîner ?",
+        "Ça m'étonnerait qu'il reçoive le colis avant la fin du mois.",
     ),
     "es": (
         "Buenos días, la reunión comienza a las diez en la oficina.",
         "Por favor revisa el documento antes de enviarlo.",
+        "¿Dónde está la estación de tren más cercana?",
+        "Mañana por la mañana el niño irá al colegio con su compañero.",
+        "Me gustaría reservar una habitación tranquila para el próximo miércoles.",
     ),
     "it": (
         "Buongiorno, la riunione inizia alle dieci nel nostro ufficio.",
         "Per favore controlla il documento prima di partire.",
+        "Perché non andiamo al mercato più tardi, così compriamo la frutta?",
+        "La città è bellissima di sera, soprattutto vicino al fiume.",
+        "Ho già prenotato un tavolo per giovedì, però arriverò un po' più tardi.",
     ),
     "nl": (
         "Goedemorgen, de vergadering begint om tien uur op kantoor.",
         "Controleer het rapport voordat je het verstuurt.",
+        "Er ligt nog een belangrijk bericht voor je op tafel.",
+        "Ik denk dat er morgen geen trein naar België rijdt.",
+        "Zij heeft er vorige week met haar collega's over gesproken.",
+        "De coördinator is geïnteresseerd in onze financiële ideeën.",
     ),
 }
+# Words of a language that are hesitations in others: the tokens whose retention is reported for it.
+RETENTION_TOKENS: dict[str, tuple[str, ...]] = {"de": ("um", "er"), "nl": ("er",)}
+RETENTION_KEYS: dict[str, str] = {"de": "german_um_er_retention", "nl": "dutch_er_retention"}
 
 CODESWITCH_PROMPTS: tuple[tuple[tuple[str, str], ...], ...] = (
     (("de", "Wir starten das"), ("en", "CoreML deployment"), ("de", "morgen um zehn Uhr.")),
@@ -316,6 +345,12 @@ def compute_token_retention(
     }
 
 
+def prompts_fingerprint() -> str:
+    """Hash of every text the suite synthesizes: a cached manifest built from other prompts is stale."""
+    payload = [LANGUAGE_PROMPTS, CODESWITCH_PROMPTS, JARGON_PROMPTS, CLEAN_CONTROL_PROMPTS, SILENCE_DURATION_S]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
 def count_false_insertions_on_silence(rows: Sequence[dict[str, Any]]) -> int:
     """Counts hallucinated words across silence control clips (must be 0)."""
     return sum(len(asr_metrics.normalize_words(str(row.get("text", "")))) for row in rows)
@@ -346,7 +381,7 @@ def build_multilingual_manifest(
     if not rebuild and manifest_path.is_file():
         cached = json.loads(manifest_path.read_text(encoding="utf-8"))
         clips_ok = all(Path(c["wav"]).is_file() for c in cached.get("clips", ()))
-        if cached.get("voices") == voices and clips_ok:
+        if cached.get("voices") == voices and cached.get("prompts_fingerprint") == prompts_fingerprint() and clips_ok:
             return cached
 
     synth_fn = synthesizer or synthesize_say_16k
@@ -373,6 +408,7 @@ def build_multilingual_manifest(
                     "suite": "multilingual",
                     "category": f"lang_{lang}",
                     "lang": lang,
+                    "language": lang,
                     "voice": voice,
                     "wav": str(wav_p),
                     "text": text,
@@ -404,6 +440,7 @@ def build_multilingual_manifest(
                     "suite": "multilingual",
                     "category": "codeswitch_de_en",
                     "lang": "de+en",
+                    "language": "de",  # the matrix language: German rules keep "um" and the umlauts
                     "voice": f"{de_voice}+{en_voice}",
                     "wav": str(wav_p),
                     "text": full_ref,
@@ -435,6 +472,7 @@ def build_multilingual_manifest(
                     "suite": "jargon_eval",
                     "category": "domain_jargon",
                     "lang": "en",
+                    "language": "en",
                     "voice": en_voice,
                     "wav": str(wav_p),
                     "text": text,
@@ -452,6 +490,7 @@ def build_multilingual_manifest(
                     "suite": "jargon_eval",
                     "category": "clean_control",
                     "lang": "en",
+                    "language": "en",
                     "voice": en_voice,
                     "wav": str(wav_p),
                     "text": text,
@@ -469,6 +508,7 @@ def build_multilingual_manifest(
             "suite": "jargon_eval",
             "category": "silence_control",
             "lang": "none",
+            "language": "en",
             "voice": "none",
             "wav": str(silence_wav),
             "text": "",
@@ -479,6 +519,7 @@ def build_multilingual_manifest(
 
     manifest = {
         "sample_rate": RATE,
+        "prompts_fingerprint": prompts_fingerprint(),
         "voices": voices,
         "languages": languages_status,
         "clips": clips,
@@ -497,7 +538,7 @@ def run_eval_stream(
     *,
     vocab_path: str | Path | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Runs ``eval-stream`` for ``items`` and returns mode-keyed scored rows."""
+    """Runs ``eval-stream`` for ``items`` and returns mode-keyed scored rows, each scored in its ``language``."""
     if not items:
         return {m: [] for m in modes}
     mode_arg = asr_metrics.mode_argument(modes)
@@ -521,10 +562,14 @@ def run_eval_stream(
         raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr.strip()}")
     parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     by_mode = asr_metrics.split_rows_by_mode(parsed, modes)
-    return {
-        mode: asr_metrics.score_rows(items, by_mode[mode], mid_break_categories=())
-        for mode in modes
-    }
+    scored: dict[str, list[dict[str, Any]]] = {}
+    for mode in modes:
+        asr_metrics.pair_rows(items, by_mode[mode])
+        scored[mode] = [
+            asr_metrics.score_row(item, row, mid_break_categories=(), language=item["language"])
+            for item, row in zip(items, by_mode[mode], strict=True)
+        ]
+    return scored
 
 
 def _modes_from_arg(mode: str) -> tuple[str, ...]:
@@ -545,6 +590,29 @@ def _wer_pct_from_rows(rows: Sequence[dict[str, Any]], *, normalized: bool = Fal
         ref_w = sum(r["ref_words"] for r in rows)
         err = sum(r["sub"] + r["del"] + r["ins"] for r in rows)
     return round(100.0 * err / ref_w, 2) if ref_w else None
+
+
+def language_wer_report(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """The three WERs of one language's scored rows with the uncertainty of its small denominator.
+
+    ``wilson_95_ci`` is the Wilson interval of the normalized WER read as a proportion of reference words (errors
+    capped at the word count: insertions can push a WER, but not a proportion, past 100 %). With
+    ``one_word_quantum_pct`` it says how far two runs must differ on this set before the difference means anything.
+    """
+    ref_words = sum(r["norm_ref_words"] for r in rows)
+    errors = sum(r["norm_sub"] + r["norm_del"] + r["norm_ins"] for r in rows)
+    open_ref = sum(r["open_asr_ref_words"] for r in rows)
+    open_err = sum(r["open_asr_sub"] + r["open_asr_del"] + r["open_asr_ins"] for r in rows)
+    interval = asr_metrics.wilson_interval_pct(min(errors, ref_words), ref_words)
+    quantum = asr_metrics.min_detectable_wer_delta_pct(ref_words)
+    return {
+        "wer_pct": _wer_pct_from_rows(rows, normalized=False),
+        "norm_wer_pct": _wer_pct_from_rows(rows, normalized=True),
+        "open_asr_wer_pct": round(100.0 * open_err / open_ref, 2) if open_ref else None,
+        "ref_words": ref_words,
+        "one_word_quantum_pct": None if quantum is None else round(quantum["one_word_quantum_pct"], 2),
+        "wilson_95_ci": None if interval is None else [round(interval[0], 2), round(interval[1], 2)],
+    }
 
 
 def evaluate_multilingual(
@@ -583,7 +651,7 @@ def evaluate_multilingual(
         lang_results: dict[str, Any] = {}
         for lang, meta in manifest["languages"].items():
             if meta["status"] == "skipped_no_voice":
-                lang_results[lang] = {**meta, "wer_pct": None, "norm_wer_pct": None}
+                lang_results[lang] = {**meta, **language_wer_report([])}
                 continue
             cat = "codeswitch_de_en" if lang == "de_en_codeswitch" else f"lang_{lang}"
             rows = [r for r in m_rows if r["category"] == cat]
@@ -591,14 +659,13 @@ def evaluate_multilingual(
                 "voice": meta["voice"],
                 "status": "evaluated",
                 "clips": len(rows),
-                "wer_pct": _wer_pct_from_rows(rows, normalized=False),
-                "norm_wer_pct": _wer_pct_from_rows(rows, normalized=True),
+                **language_wer_report(rows),
             }
-            if lang == "de":
-                entry["german_um_er_retention"] = compute_token_retention(
+            if lang in RETENTION_TOKENS:
+                entry[RETENTION_KEYS[lang]] = compute_token_retention(
                     [r["ref"] for r in rows],
                     [r["hyp"] for r in rows],
-                    target_tokens=("um", "er"),
+                    target_tokens=RETENTION_TOKENS[lang],
                 )
             lang_results[lang] = entry
 
@@ -712,10 +779,15 @@ def _print_summary(report: dict[str, Any]) -> None:
                 print(f"    {lang}: skipped_no_voice")
             else:
                 extra = ""
-                if "german_um_er_retention" in st:
-                    ret = st["german_um_er_retention"]
-                    extra = f" um/er_ret={ret['retained']}/{ret['expected']}"
-                print(f"    {lang} ({st['voice']}): WER={st['wer_pct']} NormWER={st['norm_wer_pct']}{extra}")
+                for key in RETENTION_KEYS.values():
+                    if key in st:
+                        tokens = "/".join(st[key]["per_token"])
+                        extra += f" {tokens}_ret={st[key]['retained']}/{st[key]['expected']}"
+                print(
+                    f"    {lang} ({st['voice']}): WER={st['wer_pct']} NormWER={st['norm_wer_pct']} "
+                    f"OpenASR={st['open_asr_wer_pct']} CI95={st['wilson_95_ci']} "
+                    f"1word={st['one_word_quantum_pct']}% of {st['ref_words']}w{extra}"
+                )
         jc = data["jargon_comparison"]
         b, v = jc["baseline"], jc["with_vocab"]
         print(
@@ -789,6 +861,8 @@ __all__ = [
     "JARGON_PROMPTS",
     "JARGON_TERMS",
     "LANGUAGE_PROMPTS",
+    "RETENTION_KEYS",
+    "RETENTION_TOKENS",
     "SILENCE_DURATION_S",
     "TARGET_LANGUAGES",
     "SayVoice",
@@ -800,8 +874,10 @@ __all__ = [
     "count_clean_jargon_false_insertions",
     "count_false_insertions_on_silence",
     "evaluate_multilingual",
+    "language_wer_report",
     "parse_say_voice_table",
     "probe_say_voices",
+    "prompts_fingerprint",
     "run_eval_stream",
     "run_multilingual",
     "select_voices_by_language",

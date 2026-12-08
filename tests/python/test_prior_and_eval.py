@@ -6,6 +6,7 @@ loaded by path.
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import itertools
 import json
@@ -578,6 +579,507 @@ def test_normalize_asr_words_keeps_distinct_numbers_apart() -> None:
     assert norm("8 AM") != norm("8 PM")
     assert norm("1987") != norm("1978") and norm("2 million") != norm("2 billion")
     assert norm("I am a.") == ["i", "am", "a"]  # not a meridiem
+
+
+# --- language-aware normalization, the OpenASR dual normalizer and hesitations -----------------------------
+
+
+def test_normalize_asr_words_default_is_the_english_normalizer() -> None:
+    text = "Mr. Smith isn't here; St. Mary's colour cost $5 in 1987."
+    assert am.normalize_asr_words(text) == am.normalize_asr_words(text, language="en")
+    assert am.normalize_asr_words(text, language=None) == am.normalize_asr_words(text, language="auto")
+    assert am.normalize_asr_words(text, language="en_GB") == am.normalize_asr_words(text)
+    assert am.normalize_asr_words(text)[:5] == ["mister", "smith", "is", "not", "here"]
+    assert am.is_english_language(None) and am.is_english_language("en-US") and am.is_english_language("auto")
+    assert not am.is_english_language("de") and not am.is_english_language("tr")
+    with pytest.raises(ValueError, match="empty language code"):
+        am.normalize_asr_words("a", language=" ")
+
+
+@pytest.mark.parametrize("language", ["de", "fr", "es", "it", "nl", "pl", "tr", "de_DE", "fr-CA"])
+def test_normalize_asr_words_applies_no_english_rule_to_other_languages(language: str) -> None:
+    norm = am.normalize_asr_words
+    # No title ("St. Gallen"), contraction, UK->US spelling or number rule of English.
+    assert norm("St. Gallen isn't colour", language=language) == ["st", "gallen", "isn't", "colour"]
+    assert norm("Um 5 Uhr, der 21st, 50%", language=language) == ["um", "5", "uhr", "der", "21st", "50"]
+    assert norm("die nineteen eighty seven", language=language) == ["die", "nineteen", "eighty", "seven"]
+    assert norm("Dr. Mr ok", language=language) == ["dr", "mr", "ok"]
+
+
+def test_normalize_asr_words_keeps_diacritics_and_inner_apostrophes() -> None:
+    norm = am.normalize_asr_words
+    assert norm("Die Straße ist schön – über Köln!", language="de") == ["die", "straße", "ist", "schön", "über", "köln"]
+    assert norm("L’école, d'accord ! Ça va ?", language="fr") == ["l'école", "d'accord", "ça", "va"]
+    assert norm("«Où est-ce ?» 'été'", language="fr") == ["où", "est", "ce", "été"]  # edge quotes are not letters
+    assert norm("¿Dónde está el niño?", language="es") == ["dónde", "está", "el", "niño"]
+    assert norm("Perché è così", language="it") == ["perché", "è", "così"]
+    assert norm("Eén collega's", language="nl") == ["eén", "collega's"]
+    # A dropped accent is a different word; composed and decomposed forms of one letter are the same word.
+    assert norm("prüft", language="de") != norm("pruft", language="de")
+    assert norm("école", language="fr") == norm("école", language="fr") == ["école"]
+    # Turkish pairs I/ı and İ/i; str.lower() alone would write "i" and "i" + U+0307.
+    assert norm("IŞIK İstanbul ağaç", language="tr") == ["ışık", "istanbul", "ağaç"]
+    assert norm("ILIK", language="tr") != norm("ILIK", language="de")
+
+
+def test_normalize_open_asr_words_folds_diacritics_outside_english() -> None:
+    open_asr = am.normalize_open_asr_words
+    english = "Mr. Smith isn't here in 1987."
+    for language in (None, "en", "auto"):
+        assert open_asr(english, language=language) == am.normalize_asr_words(english, language="en")
+    assert open_asr(english) == am.normalize_asr_words(english)
+    german = "Die Straße ist schön – über Köln!"
+    assert open_asr(german, language="de") == ["die", "strasse", "ist", "schon", "uber", "koln"]
+    ligatures = "Œuvre CÆSAR Søren Łódź Đak ısı"
+    assert open_asr(ligatures, language="pl") == ["oeuvre", "caesar", "soren", "lodz", "dak", "isi"]
+    french = "L’école, d'accord – est-ce prêt ?"
+    assert open_asr(french, language="fr") == ["l", "ecole", "d", "accord", "est", "ce", "pret"]
+    assert open_asr("niño façade 50 % €", language="es") == ["nino", "facade", "50"]
+    assert open_asr("IŞIK İstanbul", language="tr") == ["isik", "istanbul"]
+    assert open_asr("école", language="fr") == open_asr("école", language="fr") == ["ecole"]
+    # English rules stay out of it here too.
+    assert open_asr("St. Gallen isn't", language="de") == ["st", "gallen", "isn", "t"]
+    # The two normalizers disagree exactly on diacritics: the strict one catches a flattened umlaut.
+    ref, hyp = "Er prüft die Tür.", "Er pruft die Tur."
+    assert open_asr(ref, language="de") == open_asr(hyp, language="de")
+    assert am.normalize_asr_words(ref, language="de") != am.normalize_asr_words(hyp, language="de")
+
+
+def test_score_row_reports_three_wers_in_the_clips_language() -> None:
+    meta = {"eval_count": 1, "encoder_ms": 20.0, "total_ms": 25.0, "audio_s": 2.0, "duty_pct": 1.0}
+    item = {"category": "lang_de", "wav": "/t/de.wav", "ref": "Er prüft die Tür um acht.", "language": "de"}
+    row = am.score_row(item, {"wav": "/t/de.wav", "text": "Er pruft die Tur um acht.", **meta})
+    assert row["language"] == "de"
+    assert (row["sub"], row["ref_words"]) == (2, 6) and (row["norm_sub"], row["norm_ref_words"]) == (2, 6)
+    assert (row["open_asr_sub"], row["open_asr_del"], row["open_asr_ins"]) == (0, 0, 0)
+    assert (row["open_asr_ref_words"], row["open_asr_hyp_words"], row["open_asr_wer_pct"]) == (6, 6, 0.0)
+    assert row["leaked_fillers"] == 0  # "um" and "er" are German words
+    assert row["valid_frames"] is None and row["bucket_frames"] is None
+    # The same texts scored as English: "um" and "er" are in the reference too, so nothing leaked either way.
+    assert am.score_row(item, {"wav": "/t/de.wav", "text": "Er prüft die Tür um acht.", **meta}, language="en")[
+        "language"
+    ] == "en"
+    # Without a language the clip is English, and its OpenASR counts are the canonical ones.
+    english = _row("speech", "Mr. Smith isn't here", "mister smith is not there uh")
+    assert english["language"] == "en" and english["leaked_fillers"] == 1
+    for key in ("ref_words", "hyp_words", "sub", "del", "ins"):
+        assert english[f"open_asr_{key}"] == english[f"norm_{key}"], key
+    assert english["open_asr_wer_pct"] == 40.0  # here/there and the kept "uh": hypotheses are scored as written
+    assert am.wer_counts("Mr. Smith isn't here", "mister smith is not there uh") == {
+        key: english[key] for key in am.wer_counts("", "")
+    }
+
+    summary = am.summarize([row, english, _row("nonspeech_disturbances", "", "yeah")])
+    assert summary["categories"]["lang_de"]["open_asr_wer_pct"] == 0.0
+    assert summary["categories"]["lang_de"]["norm_wer_pct"] == pytest.approx(33.33)
+    assert summary["categories"]["lang_de"]["one_word_quantum_pct"] == pytest.approx(100 / 6, abs=1e-4)
+    assert summary["categories"]["nonspeech_disturbances"]["open_asr_wer_pct"] is None
+    assert summary["categories"]["nonspeech_disturbances"]["one_word_quantum_pct"] is None
+    assert summary["open_asr_speech_wer_pct"] == pytest.approx(100.0 * 2 / 11, abs=0.01)
+    assert summary["normalized_speech_wer_pct"] == pytest.approx(100.0 * 4 / 11, abs=0.01)
+    assert summary["speech_norm_ref_words"] == 11
+    assert summary["one_word_quantum_pct"] == pytest.approx(100 / 11, abs=1e-4)
+    mde = am.min_detectable_wer_delta_pct(11)["mde95_at_3pct_wer"]
+    assert summary["mde95_at_3pct_wer"] == pytest.approx(mde, abs=1e-4)
+    assert summary["leaked_fillers"] == 1
+    assert "padding_waste_pct" not in summary and "bucket_frames" not in summary["categories"]["lang_de"]
+    table = am.format_wer_table("cfg", summary)
+    assert "OpenASR WER: 18.18%" in table and "1-word quantum: 9.09%" in table and "Pad waste" not in table
+    json.dumps(summary, allow_nan=False)
+    empty = am.summarize([_row("nonspeech_disturbances", "", "")])
+    assert empty["one_word_quantum_pct"] is None and empty["mde95_at_3pct_wer"] is None
+
+
+def test_summarize_aggregates_bucket_padding_when_reported() -> None:
+    short = _row("speech", "a b", "a b", valid_frames=24, bucket_frames=32)
+    longer = _row("speech", "c d", "c d", valid_frames=50, bucket_frames=64)
+    untimed = _row("other", "e f", "e f")
+    assert (short["valid_frames"], short["bucket_frames"]) == (24, 32)
+    summary = am.summarize([short, longer, untimed])
+    assert (summary["valid_frames"], summary["bucket_frames"]) == (74, 96)
+    assert summary["padding_waste_pct"] == pytest.approx(100.0 * (1 - 74 / 96), abs=0.01)
+    speech = summary["categories"]["speech"]
+    assert (speech["valid_frames"], speech["bucket_frames"], speech["padding_waste_pct"]) == (74, 96, 22.92)
+    assert "padding_waste_pct" not in summary["categories"]["other"]
+    assert "Pad waste: 22.92%" in am.format_wer_table("cfg", summary)
+    assert am.padding_waste([untimed]) == {}
+    assert am.padding_waste([_row("speech", "a", "a", valid_frames=32, bucket_frames=32)])["padding_waste_pct"] == 0.0
+    for valid, bucket in ((None, 32), (40, 32), (-1, 32), (0, 0)):
+        with pytest.raises(ValueError, match="bucket_frames"):
+            am.summarize([_row("speech", "a", "a", valid_frames=valid, bucket_frames=bucket)])
+
+
+def test_is_hesitation_token_mirrors_the_decoder_rules() -> None:
+    hes = am.is_hesitation_token
+    universal = ("uh", "uhh", "uhm", "umm", "hm", "hmm", "mm", "mm-hmm", "erm", "äh", "ähm", "öhm", "euh", "ehm")
+    for language in ("en", "de", "fr", "es", "it", "nl", "pl", "tr", None, "auto"):
+        for word in universal:
+            assert hes(word, language=language), (word, language)
+            assert hes(word.capitalize() + ",", language=language), (word, language)
+        for word in ("yeah", "the", "umbrella", "error", "ohm", "", "...", "hmmmmmmmm"):
+            assert not hes(word, language=language), (word, language)
+    # "um" and "er" are words in German and Dutch, fillers everywhere else.
+    for word in ("um", "er", "Um", "Er.", "um,"):
+        assert not hes(word, language="de") and not hes(word, language="nl") and not hes(word, language="de_AT")
+        for language in ("en", "fr", "es", "it", "pl", "tr", None, "auto"):
+            assert hes(word, language=language), (word, language)
+    # Fillers of one language only.
+    assert hes("öh", language="de") and not hes("öh", language="en") and not hes("öh", language="nl")
+    assert hes("Heu,", language="fr") and not hes("heu", language="de") and not hes("heu", language="en")
+    # "mm" after a number is the unit.
+    assert hes("mm") and not hes("mm", after_digit=True) and not hes("mm.", after_digit=True)
+    assert hes("hmm", after_digit=True)
+    # Two or more capitals are an abbreviation, unless the whole text is capitals.
+    for word in ("ER", "MM", "UH", "HM"):
+        assert not hes(word) and hes(word, cased_text=False)
+    assert hes("Er") and hes("Mm") and hes("ÄH")  # not ASCII capitals throughout: the decoder lowers it
+    assert hes("’uh’".strip("’")) and hes("uh?!") and hes("...uh...")
+
+
+def test_count_leaked_fillers_is_asymmetric_and_language_aware() -> None:
+    leaked = am.count_leaked_fillers
+    assert leaked("the year", "Uh, the year, um... hmm.") == 3
+    assert leaked("the year", "Uh, the year, um... hmm.", language="de") == 2  # "um" is a German word
+    assert leaked("Er kommt um acht", "Er kommt um acht", language="en") == 0  # the reference says them too
+    assert leaked("kommt acht", "Er kommt um acht", language="nl") == 0
+    assert leaked("kommt acht", "Er kommt um acht", language="fr") == 2
+    assert leaked("Uh, I see. Uh.", "Uh uh uh, I see.") == 1  # beyond the reference's own two
+    assert leaked("a gap", "a 5 mm gap") == 0 and leaked("a gap", "a mm gap") == 1
+    assert leaked("a gap", "a 5 uh mm gap") == 1  # the dropped "uh" does not separate the unit from its number
+    assert leaked("The ER was full", "The ER was full, er, MM.") == 1  # capitals are abbreviations in cased text
+    assert leaked("THE WARD", "UH THE ER WARD") == 2  # an all-capitals transcript: case says nothing
+    assert leaked("la réunion", "Euh, la réunion, heu.", language="fr") == 2
+    assert leaked("la réunion", "Euh, la réunion, heu.", language="es") == 1
+    # Asymmetric: a filler the hypothesis lacks is not credited here, and it remains a deletion in the WER,
+    # because hypotheses are never stripped of fillers before scoring.
+    assert leaked("uh I see", "I see") == 0
+    counts = am.wer_counts("uh I see", "I see")
+    assert (counts["del"], counts["norm_del"], counts["open_asr_del"]) == (1, 1, 1)
+    kept = am.wer_counts("I see", "uh I see")
+    assert (kept["ins"], kept["norm_ins"], kept["open_asr_ins"]) == (1, 1, 1)
+
+
+# --- statistical inference: Wilson interval, one-word quantum, paired bootstrap ----------------------------
+
+
+def test_wilson_interval_pct_known_values_and_bounds() -> None:
+    z = am.WILSON_Z95
+    assert z == 1.959963984540054
+    assert am.wilson_interval_pct(0, 0) is None and am.wilson_interval_pct(0, -3) is None
+    low, high = am.wilson_interval_pct(5, 10)
+    assert (low, high) == (pytest.approx(23.659, abs=1e-3), pytest.approx(76.341, abs=1e-3))
+    # No error in 17 words still allows 18 %: the upper bound at k = 0 is z^2 / (n + z^2).
+    low, high = am.wilson_interval_pct(0, 17)
+    assert low == 0.0 and high == pytest.approx(100.0 * z * z / (17 + z * z))
+    low, high = am.wilson_interval_pct(17, 17)
+    assert high == 100.0 and low == pytest.approx(100.0 * 17 / (17 + z * z))
+    for n in (1, 7, 16, 143, 646):
+        for k in range(n + 1):
+            low, high = am.wilson_interval_pct(k, n)
+            assert 0.0 <= low <= 100.0 * k / n <= high <= 100.0 and high - low > 0.0
+            mirrored = am.wilson_interval_pct(n - k, n)
+            assert mirrored == (pytest.approx(100.0 - high, abs=1e-9), pytest.approx(100.0 - low, abs=1e-9))
+    assert am.wilson_interval_pct(3, 100)[1] - am.wilson_interval_pct(3, 100)[0] > (
+        am.wilson_interval_pct(30, 1000)[1] - am.wilson_interval_pct(30, 1000)[0]
+    )
+    narrow = am.wilson_interval_pct(5, 10, z=1.0)
+    assert narrow[0] > 23.659 and narrow[1] < 76.341
+    for k, n in ((-1, 10), (11, 10)):
+        with pytest.raises(ValueError, match="0 <= k <= n"):
+            am.wilson_interval_pct(k, n)
+    for bad_z in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite z"):
+            am.wilson_interval_pct(1, 10, z=bad_z)
+
+
+def test_min_detectable_wer_delta_pct() -> None:
+    assert am.min_detectable_wer_delta_pct(0) is None and am.min_detectable_wer_delta_pct(-5) is None
+    small = am.min_detectable_wer_delta_pct(16)
+    assert set(small) == {"one_word_quantum_pct", "mde95_at_3pct_wer"}
+    assert small["one_word_quantum_pct"] == 6.25  # one Dutch word of sixteen
+    expected = 100.0 * am.WILSON_Z95 * (2 * 0.03 * 0.97 / 16) ** 0.5
+    assert small["mde95_at_3pct_wer"] == pytest.approx(expected) == pytest.approx(11.82, abs=0.01)
+    large = am.min_detectable_wer_delta_pct(646)
+    assert large["one_word_quantum_pct"] == pytest.approx(0.1548, abs=1e-4)
+    assert large["mde95_at_3pct_wer"] == pytest.approx(1.86, abs=0.01)
+    # Four times the words halve the detectable difference and quarter the quantum.
+    assert am.min_detectable_wer_delta_pct(64)["mde95_at_3pct_wer"] == pytest.approx(small["mde95_at_3pct_wer"] / 2)
+    assert am.min_detectable_wer_delta_pct(64)["one_word_quantum_pct"] == small["one_word_quantum_pct"] / 4
+
+
+def _paired(errors: list[int], *, words: int = 10, prefix: str = "u") -> list[dict]:
+    """Scored rows of utterances with words reference words, of which the first errors[i] are wrong."""
+    rows = []
+    for i, n_err in enumerate(errors):
+        ref = [f"w{j}" for j in range(words)]
+        hyp = ["x"] * n_err + ref[n_err:]
+        rows.append({"category": "speech", "name": f"{prefix}{i}", **am.wer_counts(" ".join(ref), " ".join(hyp))})
+    return rows
+
+
+def test_sign_test_p_value_is_the_exact_binomial() -> None:
+    assert am.sign_test_p_value(0, 0) == 1.0 and am.sign_test_p_value(3, 3) == 1.0
+    assert am.sign_test_p_value(8, 2) == am.sign_test_p_value(2, 8) == 2 * (1 + 10 + 45) / 1024
+    assert am.sign_test_p_value(5, 0) == 2 / 32 and am.sign_test_p_value(6, 0) == 2 / 64
+    assert am.sign_test_p_value(40, 0) == 2.0**-39
+    for n in range(1, 12):
+        for wins in range(n + 1):
+            tail = sum(itertools.islice((_binomial(n, i) for i in range(n + 1)), min(wins, n - wins) + 1))
+            assert am.sign_test_p_value(wins, n - wins) == min(1.0, 2 * tail / 2**n)
+    with pytest.raises(ValueError, match="non-negative"):
+        am.sign_test_p_value(-1, 2)
+
+
+def _binomial(n: int, k: int) -> int:
+    out = 1
+    for i in range(k):
+        out = out * (n - i) // (i + 1)
+    return out
+
+
+def test_paired_wer_bootstrap_pooled_delta_interval_and_sign_test() -> None:
+    # Every utterance improves by one word in ten: the delta is -10 points in every resample.
+    base, cand = _paired([1] * 40), _paired([0] * 40)
+    out = am.paired_wer_bootstrap(base, cand)
+    assert (out["metric"], out["utterances"], out["ref_words"], out["excluded_empty_reference"]) == ("norm", 40, 400, 0)
+    assert (out["baseline_wer_pct"], out["candidate_wer_pct"], out["delta_wer_pct"]) == (10.0, 0.0, -10.0)
+    assert out["ci95_low_pct"] == pytest.approx(-10.0) and out["ci95_high_pct"] == pytest.approx(-10.0)
+    assert out["prob_improved"] == 1.0 and out["statistically_significant_95"] is True
+    assert (out["wins"], out["losses"], out["ties"]) == (40, 0, 0) and out["sign_test_p_value"] == 2.0**-39
+    assert out["one_word_quantum_pct"] == 0.25 and (out["n_boot"], out["seed"]) == (2000, 20261208)
+    json.dumps(out, allow_nan=False)
+    # The mirror image is a regression of the same size.
+    worse = am.paired_wer_bootstrap(cand, base)
+    assert worse["delta_wer_pct"] == 10.0 and worse["prob_improved"] == 0.0 and worse["statistically_significant_95"]
+    assert (worse["wins"], worse["losses"]) == (0, 40)
+    # Identical runs: nothing to detect.
+    same = am.paired_wer_bootstrap(base, _paired([1] * 40))
+    assert same["delta_wer_pct"] == 0.0 and (same["ci95_low_pct"], same["ci95_high_pct"]) == (0.0, 0.0)
+    assert same["ties"] == 40 and same["sign_test_p_value"] == 1.0 and same["statistically_significant_95"] is False
+    assert same["prob_improved"] == 0.0
+
+    # A mixed outcome: the pooled delta is exact, the interval brackets it and is reproducible in the seed.
+    base_err = [0, 1, 2, 0, 3, 1, 0, 2, 1, 0, 4, 1]
+    cand_err = [0, 0, 2, 1, 1, 1, 0, 3, 0, 0, 2, 1]
+    base, cand = _paired(base_err), _paired(cand_err)
+    out = am.paired_wer_bootstrap(base, cand, n_boot=1000, seed=7)
+    assert out["baseline_wer_pct"] == pytest.approx(100.0 * 15 / 120)
+    assert out["candidate_wer_pct"] == pytest.approx(100.0 * 11 / 120)
+    assert out["delta_wer_pct"] == pytest.approx(100.0 * -4 / 120)
+    assert (out["wins"], out["losses"], out["ties"]) == (4, 2, 6)
+    assert out["sign_test_p_value"] == am.sign_test_p_value(4, 2) == 2 * (1 + 6 + 15) / 64
+    assert out["ci95_low_pct"] < out["delta_wer_pct"] < out["ci95_high_pct"]
+    assert out["ci95_low_pct"] < 0.0 < out["ci95_high_pct"] and out["statistically_significant_95"] is False
+    assert 0.5 < out["prob_improved"] < 1.0
+    assert am.paired_wer_bootstrap(base, cand, n_boot=1000, seed=7) == out
+    # Pairing is by utterance, not by position.
+    assert am.paired_wer_bootstrap(base, cand[::-1], n_boot=1000, seed=7) == out
+    reseeded = am.paired_wer_bootstrap(base, cand, n_boot=1000, seed=8)
+    assert reseeded["delta_wer_pct"] == out["delta_wer_pct"] and reseeded["ci95_low_pct"] != out["ci95_low_pct"]
+    # The percentile interval is the one of the resampled deltas (same generator, same draws).
+    rng = np.random.default_rng(7)
+    diff = np.array(cand_err) - np.array(base_err)
+    deltas = []
+    for start in range(0, 1000, 256):
+        draw = rng.integers(0, 12, size=(min(256, 1000 - start), 12))
+        deltas.extend(100.0 * diff[draw].sum(axis=1) / (10 * 12))
+    expected_low, expected_high = np.percentile(deltas, [2.5, 97.5])
+    assert (out["ci95_low_pct"], out["ci95_high_pct"]) == (pytest.approx(expected_low), pytest.approx(expected_high))
+    # More resamples than one chunk, fewer than one chunk, exactly one: all run.
+    for n_boot in (1, 256, 257):
+        assert am.paired_wer_bootstrap(base, cand, n_boot=n_boot)["n_boot"] == n_boot
+
+    # The metric selects the normalizer: a flattened umlaut is an error for raw and norm, none for open_asr.
+    refs = {"de0": "Er prüft die Tür", "de1": "Wir bitten um Antwort"}
+    flat = {"de0": "Er pruft die Tur", "de1": "Wir bitten um Antwort"}
+    german = [
+        [{"name": name, **am.wer_counts(ref, hyps[name], language="de")} for name, ref in refs.items()]
+        for hyps in (refs, flat)
+    ]
+    assert am.paired_wer_bootstrap(*german, metric="norm")["delta_wer_pct"] == 25.0
+    assert am.paired_wer_bootstrap(*german, metric="raw")["delta_wer_pct"] == 25.0
+    assert am.paired_wer_bootstrap(*german, metric="open_asr")["delta_wer_pct"] == 0.0
+
+
+def test_paired_wer_bootstrap_rejects_unpairable_runs() -> None:
+    base, cand = _paired([1, 0, 2]), _paired([0, 0, 1])
+    with pytest.raises(ValueError, match="unknown metric"):
+        am.paired_wer_bootstrap(base, cand, metric="cer")
+    with pytest.raises(ValueError, match="n_boot"):
+        am.paired_wer_bootstrap(base, cand, n_boot=0)
+    with pytest.raises(ValueError, match="different utterances"):
+        am.paired_wer_bootstrap(base, cand[:2])
+    with pytest.raises(ValueError, match="different utterances"):
+        am.paired_wer_bootstrap(base, _paired([0, 0, 1], prefix="v"))
+    with pytest.raises(ValueError, match="twice"):
+        am.paired_wer_bootstrap([*base, base[0]], cand)
+    with pytest.raises(ValueError, match="reference words in the baseline"):
+        am.paired_wer_bootstrap(base, _paired([0, 0, 1], words=9))
+    with pytest.raises(ValueError, match="'name' or a 'wav'"):
+        am.paired_wer_bootstrap([{"category": "speech", **am.wer_counts("a", "a")}], cand)
+    # Clips without a reference have no WER: they are left out and counted; nothing but them is an error.
+    silent = {"category": "nonspeech", "name": "s", **am.wer_counts("", "yeah")}
+    out = am.paired_wer_bootstrap([*base, silent], [*cand, {**silent}])
+    assert out["excluded_empty_reference"] == 1 and out["utterances"] == 3
+    with pytest.raises(ValueError, match="no paired utterance has reference words"):
+        am.paired_wer_bootstrap([silent], [{**silent}])
+    # Rows without a name pair by WAV path; the same name in two categories is two utterances.
+    by_wav = [[{"wav": f"/s/{i}.wav", **am.wer_counts("a b", hyp)} for i, hyp in enumerate(hyps)]
+              for hyps in (("a x", "a b"), ("a b", "a b"))]  # fmt: skip
+    assert am.paired_wer_bootstrap(*by_wav)["wins"] == 1
+    twice = [[{"category": cat, "name": "dict_0", **am.wer_counts("a b", hyp)} for cat in ("clean", "noisy")]
+             for hyp in ("a x", "a b")]  # fmt: skip
+    assert am.paired_wer_bootstrap(*twice)["utterances"] == 2
+
+
+# --- eval quality: SNR sweep and --compare -----------------------------------------------------------------
+
+
+def test_snr_sweep_levels_and_exact_mixing() -> None:
+    assert eq.SNRS_TABLE6 == (25.0, 10.0, 5.0, 0.0, -5.0)
+    assert [eq.snr_category(s) for s in eq.SNRS_TABLE6] == ["snr_25db", "snr_10db", "snr_5db", "snr_0db", "snr_m5db"]
+    for bad in (2.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="whole decibels"):
+            eq.snr_category(bad)
+    speech = (0.05 * np.sin(2 * np.pi * 220.0 * np.arange(RATE) / RATE)).astype(np.float32)
+    pad = int(eq.SNR_PAD_S * RATE)
+    for snr_db in eq.SNRS_TABLE6:
+        mixed = eq.mix_at_snr(np.random.default_rng(3), speech, snr_db)
+        assert mixed.dtype == np.float32 and len(mixed) == len(speech) + 2 * pad
+        assert float(np.max(np.abs(mixed))) < 0.98  # this level needs no rescaling, so the noise is mixed - speech
+        noise = mixed.astype(np.float64)
+        noise[pad : pad + len(speech)] -= speech
+        measured = 20 * np.log10(np.sqrt(np.mean(speech.astype(np.float64) ** 2)) / np.sqrt(np.mean(noise**2)))
+        assert measured == pytest.approx(snr_db, abs=1e-3)
+    # A mix that would clip is scaled as a whole: the peak is 0.98 and the ratio is kept.
+    loud = (0.7 * np.sin(2 * np.pi * 220.0 * np.arange(RATE) / RATE)).astype(np.float32)
+    clipped = eq.mix_at_snr(np.random.default_rng(3), loud, -5.0)
+    quiet_twin = eq.mix_at_snr(np.random.default_rng(3), (loud / 14).astype(np.float32), -5.0)
+    assert float(np.max(np.abs(clipped))) == pytest.approx(0.98, abs=1e-6)
+    assert np.allclose(clipped / np.max(np.abs(clipped)), quiet_twin / np.max(np.abs(quiet_twin)), atol=1e-5)
+    with pytest.raises(ValueError, match="positive finite RMS"):
+        eq.mix_at_snr(np.random.default_rng(3), np.zeros(100, dtype=np.float32), 0.0)
+    with pytest.raises(ValueError, match="positive finite RMS"):
+        eq.mix_at_snr(np.random.default_rng(3), np.zeros(0, dtype=np.float32), 0.0)
+
+    clips = eq.build_snr_sweep_clips(np.random.default_rng(1), [("a", speech, "ref a"), ("b", speech, "ref b")])
+    assert [(cat, name, ref) for cat, name, _, ref in clips] == [
+        (eq.snr_category(s), name, f"ref {name}") for s in eq.SNRS_TABLE6 for name in ("a", "b")
+    ]
+    rms = [float(np.sqrt(np.mean(audio[:pad].astype(np.float64) ** 2))) for _, name, audio, _ in clips if name == "a"]
+    assert rms == sorted(rms)  # the noise floor rises as the SNR falls
+
+
+def test_eval_quality_snr_sweep_suite_and_severe_noise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(eq, "synthesize_say", _fake_synth([]))
+    cache = tmp_path / "cache"
+    plain = eq.cached_suite(cache, None)
+    swept = eq.cached_suite(cache, None, snr_sweep=True)
+    assert eq.suite_fingerprint(None, snr_sweep=True) != eq.suite_fingerprint(None)
+    assert len({p.name for p in cache.iterdir()}) == 2  # the sweep is its own cache entry
+    sweep_cats = [eq.snr_category(s) for s in eq.SNRS_TABLE6]
+    extra = [it for it in swept if it["category"] in sweep_cats]
+    assert len(swept) == len(plain) + len(extra) and len(extra) == 5 * 3
+    assert not any(it["category"] in sweep_cats for it in plain)
+    assert [it["category"] for it in extra] == [cat for cat in sweep_cats for _ in range(3)]
+    noisy_refs = {it["name"]: it["ref"] for it in plain if it["category"] == "noisy_snr12_dc"}
+    assert {it["name"]: it["ref"] for it in extra[:3]} == noisy_refs
+    # The seven standing categories are the same audio with and without the sweep.
+    for a, b in zip(plain, swept, strict=False):
+        assert (a["category"], a["name"]) == (b["category"], b["name"])
+        assert Path(a["wav"]).read_bytes() == Path(b["wav"]).read_bytes()
+
+    binary = tmp_path / "eval-stream"
+    binary.write_text(_FAKE_EVAL_STREAM)
+    binary.chmod(0o755)
+    cfg = "parakeet-coreml:q4:batch"
+    results = eq.evaluate(str(binary), "/model", [(cfg, *am.parse_config(cfg))], swept)
+    summary = results[cfg]
+    assert set(sweep_cats) <= set(summary["categories"])
+    severe = [summary["categories"][c] for c in ("snr_0db", "snr_m5db")]
+    pooled = 100.0 * sum(c["norm_sub"] + c["norm_del"] + c["norm_ins"] for c in severe)
+    assert summary["severe_noise_norm_wer_pct"] == round(pooled / sum(c["norm_ref_words"] for c in severe), 2)
+    assert eq.severe_noise_norm_wer_pct(summary) == summary["severe_noise_norm_wer_pct"]
+    plain_results = eq.evaluate(str(binary), "/model", [(cfg, *am.parse_config(cfg))], plain)
+    assert "severe_noise_norm_wer_pct" not in plain_results[cfg]
+    assert eq.severe_noise_norm_wer_pct(plain_results[cfg]) is None
+
+
+def test_eval_quality_compare_runs_the_paired_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(eq, "synthesize_say", _fake_synth([]))
+    binary = tmp_path / "eval-stream"
+    binary.write_text(_FAKE_EVAL_STREAM)
+    binary.chmod(0o755)
+    parser = argparse.ArgumentParser()
+    eq.add_quality_arguments(parser)
+    cfgs = ["parakeet-coreml:q4:batch", "parakeet-coreml:q4:live"]
+    common = ["--binary", str(binary), "--model", "/model", "--human-dir", str(tmp_path / "none"),
+              "--cache-dir", str(tmp_path / "cache"), "--configs", *cfgs]  # fmt: skip
+    defaults = parser.parse_args(common)
+    assert defaults.compare is None and defaults.snr_sweep is False
+    baseline_json = tmp_path / "baseline.json"
+    assert eq.run_quality_args(parser.parse_args([*common, "--json", str(baseline_json)])) == 0
+    saved = json.loads(baseline_json.read_text())
+    assert list(saved) == cfgs
+    capsys.readouterr()
+
+    # The same model against itself: every utterance ties.
+    report_json = tmp_path / "report.json"
+    args = parser.parse_args([*common, "--compare", str(baseline_json), "--json", str(report_json)])
+    assert eq.run_quality_args(args) == 0
+    out = capsys.readouterr().out
+    assert "=== Paired bootstrap vs baseline.json (delta = this run - baseline; negative is better) ===" in out
+    assert "| Config | Metric | Utts | RefW | Base % | This % | Delta (95% CI) | P(better) | W/L/T | Sign p |" in out
+    report = json.loads(report_json.read_text())
+    assert report[eq.COMPARE_KEY]["baseline"] == str(baseline_json)
+    compared = report[eq.COMPARE_KEY]["configs"]
+    assert list(compared) == cfgs and list(compared[cfgs[0]]) == list(eq.COMPARE_METRICS) == ["raw", "norm", "open_asr"]
+    speech_clips = sum(1 for it in saved[cfgs[0]]["items"] if it["ref"])
+    for cfg in cfgs:
+        for metric in eq.COMPARE_METRICS:
+            c = compared[cfg][metric]
+            assert (c["delta_wer_pct"], c["wins"], c["losses"], c["ties"]) == (0.0, 0, 0, speech_clips)
+            assert c["sign_test_p_value"] == 1.0 and c["statistically_significant_95"] is False
+            assert c["excluded_empty_reference"] == 2  # the two non-speech clips
+        assert f"| {chr(96)}{cfg}{chr(96)} | norm | {speech_clips} |" in out
+    assert out.count("+0.00 [+0.00, +0.00]") == 6 and out.count("| no |") == 6
+    # A report that already holds a comparison is itself a valid baseline.
+    assert set(eq.load_baseline(report_json, cfgs)) == set(cfgs)
+
+    # A baseline that transcribed every clip perfectly: this run loses on every utterance, significantly.
+    perfect = json.loads(baseline_json.read_text())
+    for cfg in cfgs:
+        for item in perfect[cfg]["items"]:
+            item["hyp"] = item["ref"]
+            item["norm_sub"] = 99  # stale counts are ignored: both runs are rescored from their texts
+    perfect_json = tmp_path / "perfect.json"
+    perfect_json.write_text(json.dumps(perfect))
+    assert eq.run_quality_args(parser.parse_args([*common, "--compare", str(perfect_json)])) == 0
+    out = capsys.readouterr().out
+    assert out.count("| yes |") == 6 and f"| 0/{speech_clips}/0 |" in out
+    comparison = eq.compare_to_baseline(eq.load_baseline(perfect_json, cfgs[:1]), saved)
+    worse = comparison[cfgs[0]]["norm"]
+    assert worse["baseline_wer_pct"] == 0.0 and worse["delta_wer_pct"] == worse["candidate_wer_pct"] > 0.0
+    assert worse["ci95_low_pct"] > 0.0 and worse["prob_improved"] == 0.0
+    assert worse["sign_test_p_value"] == am.sign_test_p_value(0, speech_clips)
+    table = eq.format_compare_table(comparison, "perfect.json")
+    assert table.splitlines()[1].startswith("=== Paired bootstrap vs perfect.json") and len(table.splitlines()) == 4 + 3
+
+    # Usage errors are reported before any model is loaded: exit 2 and no eval-stream call.
+    calls = Path(f"{binary}.calls")
+    n_calls = len(calls.read_text().splitlines())
+    assert eq.run_quality_args(parser.parse_args([*common, "--compare", str(tmp_path / "missing.json")])) == 2
+    other = parser.parse_args([*common[:-2], "parakeet-ane:q8:batch", "--compare", str(baseline_json)])
+    assert eq.run_quality_args(other) == 2
+    err = capsys.readouterr().err
+    assert "--compare" in err and "has no results for parakeet-ane:q8:batch" in err
+    assert len(calls.read_text().splitlines()) == n_calls
+    # A baseline of another suite cannot be paired.
+    sweep = parser.parse_args([*common, "--snr-sweep", "--compare", str(baseline_json)])
+    assert eq.run_quality_args(sweep) == 2
+    assert "different utterances" in capsys.readouterr().err
 
 
 def test_real_kokoro_closed_loop_transcripts_score_clean() -> None:

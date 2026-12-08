@@ -8,6 +8,8 @@ Measures offline (`batch`) vs 100 ms simulated streaming (`live`) transcription 
   5. Synthetic room impulse response RT60 = 0.45 s (`reverb_rt60_450ms`)
   6. Loud-to-quiet speaker dropoff (`quiet_dropoff`, -16 dBFS -> -34 dBFS)
   7. Pure non-speech disturbances (`nonspeech_disturbances`, ground truth = "")
+  8. With ``--snr-sweep``: the same speech at 25, 10, 5, 0 and -5 dB SNR (`snr_25db` ... `snr_m5db`), the levels of
+     arXiv:2509.14128v2 Table 6 from 25 dB down, in pink noise with 60 Hz hum
 
 Reports exact word-level WER and character-level CER (raw and canonical ITN), technical-token recall, punctuation
 F1, streaming commit lag, confidence calibration (ECE), spurious mid-sentence period+capital breaks, non-speech
@@ -16,6 +18,10 @@ hallucinated words, real-time factor, and active encoder duty cycle (%).
 The synthesized suite is cached under ``~/.cache/ane-dictate/eval_quality_v1/<hash>`` (``--no-cache`` builds it in
 a temporary directory, ``--rebuild`` replaces the cached copy). When both modes of one backend and precision are
 asked for, they share the model load of a single ``eval-stream --mode both`` run.
+
+``--compare BASELINE.json`` pairs this run with a report saved by ``--json`` utterance by utterance and prints,
+per config and normalizer, the WER difference with its paired-bootstrap 95 % interval and exact sign test
+(`asr_metrics.paired_wer_bootstrap`). Both runs are rescored from their saved texts with the current normalizers.
 """
 
 from __future__ import annotations
@@ -52,6 +58,12 @@ DEFAULT_CONFIGS: tuple[str, ...] = (
     "parakeet-ane:q8:live",
     "parakeet-mlx:q8:batch",
 )
+# The SNR levels of arXiv:2509.14128v2 section 6.1.3, Table 6, below its clean 100 dB and 50 dB columns.
+SNRS_TABLE6: tuple[float, ...] = (25.0, 10.0, 5.0, 0.0, -5.0)
+SEVERE_NOISE_MAX_SNR_DB = 0.0  # 0 dB and below: where Table 6 leaves the 2 % plateau (4.82 % and 12.21 %)
+SNR_PAD_S = 0.35
+COMPARE_METRICS: tuple[str, ...] = ("raw", "norm", "open_asr")
+COMPARE_KEY = "compare"
 
 DICTATION_CLAUSES = [
     (
@@ -171,6 +183,55 @@ def apply_reverb(rng: np.random.Generator, x: np.ndarray, rt60: float = 0.45) ->
     return np.clip(y, -0.98, 0.98).astype(np.float32)
 
 
+def snr_category(snr_db: float) -> str:
+    """Category of a sweep level: ``snr_25db``, ``snr_0db``, ``snr_m5db`` (m for minus)."""
+    if not (math.isfinite(snr_db) and float(snr_db).is_integer()):
+        raise ValueError(f"sweep levels are whole decibels, got {snr_db}")
+    return f"snr_{'m' if snr_db < 0 else ''}{abs(int(snr_db))}db"
+
+
+def mix_at_snr(rng: np.random.Generator, speech: np.ndarray, snr_db: float, *, pad_s: float = SNR_PAD_S) -> np.ndarray:
+    """`speech` in stationary noise (pink plus 15 % 60 Hz hum) at exactly `snr_db`, with `pad_s` of noise around it.
+
+    The ratio is RMS of the speech samples over RMS of the noise, 20 log10. A mix that would exceed 0.98 full
+    scale is scaled down as a whole, which keeps the ratio; clipping it would not.
+    """
+    speech_rms = float(np.sqrt(np.mean(np.square(speech, dtype=np.float64)))) if len(speech) else 0.0
+    if not (math.isfinite(speech_rms) and speech_rms > 0.0):
+        raise ValueError("mix_at_snr needs speech with a positive finite RMS")
+    pad = int(pad_s * RATE)
+    n = len(speech) + 2 * pad
+    t = np.arange(n, dtype=np.float64) / RATE
+    noise = 0.85 * pink_noise(rng, n).astype(np.float64) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t)
+    noise *= speech_rms / (10.0 ** (snr_db / 20.0)) / float(np.sqrt(np.mean(noise**2)))
+    noise[pad : pad + len(speech)] += speech
+    peak = float(np.max(np.abs(noise)))
+    return (noise * min(1.0, 0.98 / peak)).astype(np.float32)
+
+
+def build_snr_sweep_clips(
+    rng: np.random.Generator,
+    speech_clips: list[tuple[str, np.ndarray, str]],
+    snrs: tuple[float, ...] = SNRS_TABLE6,
+) -> list[tuple[str, str, np.ndarray, str]]:
+    """(category, name, audio, reference) of every (name, speech, reference) clip at every level of `snrs`."""
+    return [
+        (snr_category(snr_db), name, mix_at_snr(rng, speech, snr_db), ref)
+        for snr_db in snrs
+        for name, speech, ref in speech_clips
+    ]
+
+
+def severe_noise_norm_wer_pct(summary: dict) -> float | None:
+    """Normalized WER pooled over the sweep categories at 0 dB SNR and below; None when the suite has none."""
+    severe = [snr_category(snr_db) for snr_db in SNRS_TABLE6 if snr_db <= SEVERE_NOISE_MAX_SNR_DB]
+    cats = [summary["categories"][cat] for cat in severe if cat in summary["categories"]]
+    ref_words = sum(c["norm_ref_words"] for c in cats)
+    if not ref_words:
+        return None
+    return round(100.0 * sum(c["norm_sub"] + c["norm_del"] + c["norm_ins"] for c in cats) / ref_words, 2)
+
+
 def human_entries(human_dir: pathlib.Path | None) -> list[tuple[dict, pathlib.Path]]:
     """The LibriSpeech manifest entries the suite uses, each with the path of its WAV."""
     if not human_dir or not (human_dir / "manifest.json").exists():
@@ -184,16 +245,18 @@ def human_entries(human_dir: pathlib.Path | None) -> list[tuple[dict, pathlib.Pa
     return entries
 
 
-def suite_fingerprint(human_dir: pathlib.Path | None) -> str:
+def suite_fingerprint(human_dir: pathlib.Path | None, *, snr_sweep: bool = False) -> str:
     """Hash of everything the suite's WAVs are a function of.
 
     That is this module (prompts, seed and signal processing) and ``ane_weights.audio`` (``say``, WAV I/O and pink
-    noise), the human clips, and what renders the audio: the macOS release behind ``say`` and the NumPy / SciPy
-    versions behind the noise and filters.
+    noise), the human clips, whether the SNR sweep is part of it, and what renders the audio: the macOS release
+    behind ``say`` and the NumPy / SciPy versions behind the noise and filters.
     """
     h = hashlib.sha256()
     for part in (CACHE_VERSION, platform.mac_ver()[0], np.__version__, scipy.__version__):
         h.update(part.encode() + b"\0")
+    if snr_sweep:
+        h.update(b"snr_sweep\0")
     for source in (__file__, audio.__file__):
         h.update(pathlib.Path(source).read_bytes() + b"\0")
     for entry, wav_path in human_entries(human_dir):
@@ -211,13 +274,15 @@ def load_cached_suite(suite_dir: pathlib.Path) -> list[dict] | None:
     return items if all(pathlib.Path(item["wav"]).is_file() for item in items) else None
 
 
-def cached_suite(cache_root: pathlib.Path, human_dir: pathlib.Path | None, *, rebuild: bool = False) -> list[dict]:
+def cached_suite(
+    cache_root: pathlib.Path, human_dir: pathlib.Path | None, *, rebuild: bool = False, snr_sweep: bool = False
+) -> list[dict]:
     """Returns the suite cached under ``cache_root/<fingerprint>``, synthesizing it first if needed or asked.
 
     The suite is built in a sibling directory and renamed into place, so a reader never sees half of it and an
     interrupted build leaves no entry behind.
     """
-    suite_dir = cache_root / suite_fingerprint(human_dir)
+    suite_dir = cache_root / suite_fingerprint(human_dir, snr_sweep=snr_sweep)
     if not rebuild:
         items = load_cached_suite(suite_dir)
         if items is not None:
@@ -225,7 +290,7 @@ def cached_suite(cache_root: pathlib.Path, human_dir: pathlib.Path | None, *, re
     cache_root.mkdir(parents=True, exist_ok=True)
     staging = pathlib.Path(tempfile.mkdtemp(prefix=f".{suite_dir.name}.", dir=cache_root))
     try:
-        items = build_suite(staging, human_dir)
+        items = build_suite(staging, human_dir, snr_sweep=snr_sweep)
         for scratch in staging.glob("_*.wav"):  # the raw `say` renderings the clips were cut from
             scratch.unlink()
         named = [{**item, "wav": pathlib.Path(item["wav"]).name} for item in items]
@@ -245,7 +310,7 @@ def cached_suite(cache_root: pathlib.Path, human_dir: pathlib.Path | None, *, re
     return items
 
 
-def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None) -> list[dict]:
+def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sweep: bool = False) -> list[dict]:
     rng = np.random.default_rng(20261203)
     items: list[dict] = []
 
@@ -332,6 +397,12 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None) -> list[d
         ns2[int(t_s * RATE) : int(t_s * RATE) + len(clk)] += clk
     add("nonspeech_disturbances", "clicks_murmurs", np.clip(ns2, -0.98, 0.98), "")
 
+    # 8. SNR sweep (optional): the clips of category 4 at the Table 6 levels. Drawn from its own generator, after
+    #    everything else, so the seven categories above are the same audio with and without the sweep.
+    if snr_sweep:
+        for cat, name, mixed, ref in build_snr_sweep_clips(np.random.default_rng(20261208), base_pool):
+            add(cat, name, mixed, ref)
+
     return items
 
 
@@ -360,8 +431,18 @@ def evaluate(binary: str, model: str, configs: list[tuple[str, str, str, str]], 
             scored.update({(backend, precision, m): rows for m, rows in by_mode.items()})
         rows = scored[backend, precision, mode]
         s = asr_metrics.summarize(rows)
+        severe = severe_noise_norm_wer_pct(s)
+        if severe is not None:
+            s["severe_noise_norm_wer_pct"] = severe
         results[cfg] = s
         print(asr_metrics.format_wer_table(cfg, s))
+        if severe is not None:
+            curve = " | ".join(
+                f"{snr_db:g} dB: {asr_metrics.format_pct(s['categories'][snr_category(snr_db)]['norm_wer_pct'])}"
+                for snr_db in SNRS_TABLE6
+                if snr_category(snr_db) in s["categories"]
+            )
+            print(f"  [SNR sweep, Norm WER] {curve} | severe (<= 0 dB): {asr_metrics.format_pct(severe)}")
         if s["nonspeech_hallucinated_words"] > 0:
             for r in rows:
                 if r["category"] == "nonspeech_disturbances" and r["hyp"]:
@@ -370,6 +451,58 @@ def evaluate(binary: str, model: str, configs: list[tuple[str, str, str, str]], 
             if r["category"] == "clause_pauses_breaths":
                 print(f"  [Pause {r['name']}]: {r['hyp']!r}")
     return results
+
+
+def _rescored(items: list[dict]) -> list[dict]:
+    """The rows of a report reduced to what pairs and scores them, the word counts recomputed from the texts."""
+    return [
+        {
+            **{key: item[key] for key in ("category", "name", "wav") if key in item},
+            **asr_metrics.wer_counts(item["ref"], item["hyp"], language=item.get("language") or "en"),
+        }
+        for item in items
+    ]
+
+
+def load_baseline(path: pathlib.Path, cfgs: list[str]) -> dict[str, list[dict]]:
+    """The scored clips of every config in `cfgs` from a report saved by ``--json``; ValueError if one is missing."""
+    report = json.loads(path.read_text())
+    missing = [cfg for cfg in cfgs if not isinstance(report.get(cfg), dict) or "items" not in report[cfg]]
+    if missing:
+        have = sorted(key for key in report if key != COMPARE_KEY)
+        raise ValueError(f"{path} has no results for {', '.join(missing)} (it holds {', '.join(have) or 'nothing'})")
+    return {cfg: report[cfg]["items"] for cfg in cfgs}
+
+
+def compare_to_baseline(baseline: dict[str, list[dict]], results: dict[str, dict]) -> dict[str, dict[str, dict]]:
+    """`paired_wer_bootstrap` of every config of `baseline` against this run, for each of `COMPARE_METRICS`."""
+    return {
+        cfg: {
+            metric: asr_metrics.paired_wer_bootstrap(
+                _rescored(base_items), _rescored(results[cfg]["items"]), metric=metric
+            )
+            for metric in COMPARE_METRICS
+        }
+        for cfg, base_items in baseline.items()
+    }
+
+
+def format_compare_table(comparison: dict[str, dict[str, dict]], baseline_name: str) -> str:
+    """Markdown table of a `compare_to_baseline` result: one row per config and normalizer."""
+    lines = [
+        f"\n=== Paired bootstrap vs {baseline_name} (delta = this run - baseline; negative is better) ===",
+        "| Config | Metric | Utts | RefW | Base % | This % | Delta (95% CI) | P(better) | W/L/T | Sign p | Sig. |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for cfg, by_metric in comparison.items():
+        for metric, c in by_metric.items():
+            lines.append(
+                f"| `{cfg}` | {metric} | {c['utterances']} | {c['ref_words']} | {c['baseline_wer_pct']:.2f} | "
+                f"{c['candidate_wer_pct']:.2f} | {c['delta_wer_pct']:+.2f} [{c['ci95_low_pct']:+.2f}, "
+                f"{c['ci95_high_pct']:+.2f}] | {c['prob_improved']:.3f} | {c['wins']}/{c['losses']}/{c['ties']} | "
+                f"{c['sign_test_p_value']:.3f} | {'yes' if c['statistically_significant_95'] else 'no'} |"
+            )
+    return "\n".join(lines)
 
 
 def add_quality_arguments(parser: argparse.ArgumentParser) -> None:
@@ -381,6 +514,17 @@ def add_quality_arguments(parser: argparse.ArgumentParser) -> None:
         "--configs", nargs="+", default=list(DEFAULT_CONFIGS), help="backend:precision:mode triples to evaluate"
     )
     parser.add_argument("--json", default=None, help="Optional output path for structured JSON evaluation results")
+    parser.add_argument(
+        "--snr-sweep",
+        action="store_true",
+        help="Add the noisy clips at 25, 10, 5, 0 and -5 dB SNR (snr_25db ... snr_m5db; arXiv:2509.14128v2 Table 6)",
+    )
+    parser.add_argument(
+        "--compare",
+        default=None,
+        metavar="BASELINE.json",
+        help="Report saved by --json to compare with: paired-bootstrap 95%% CI and sign test of the WER difference",
+    )
     parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Where synthesized suites are cached by hash")
     cache = parser.add_mutually_exclusive_group()
     cache.add_argument("--no-cache", action="store_true", help="Synthesize the suite into a temporary directory")
@@ -399,14 +543,31 @@ def run_quality_args(args: argparse.Namespace) -> int:
     if not os.path.exists(args.binary):
         print(f"[eval quality] binary not found: {args.binary}", file=sys.stderr)
         return 2
+    baseline = None
+    if args.compare:
+        try:
+            baseline = load_baseline(pathlib.Path(args.compare), [cfg for cfg, *_ in configs])
+        except (OSError, ValueError) as error:
+            print(f"[eval quality] --compare: {error}", file=sys.stderr)
+            return 2
 
     human_dir = pathlib.Path(args.human_dir) if args.human_dir and os.path.exists(args.human_dir) else None
     if args.no_cache:
         with tempfile.TemporaryDirectory() as tmp:
-            results = evaluate(args.binary, args.model, configs, build_suite(pathlib.Path(tmp), human_dir))
+            items = build_suite(pathlib.Path(tmp), human_dir, snr_sweep=args.snr_sweep)
+            results = evaluate(args.binary, args.model, configs, items)
     else:
-        items = cached_suite(pathlib.Path(args.cache_dir), human_dir, rebuild=args.rebuild)
+        items = cached_suite(pathlib.Path(args.cache_dir), human_dir, rebuild=args.rebuild, snr_sweep=args.snr_sweep)
         results = evaluate(args.binary, args.model, configs, items)
+
+    if baseline is not None:
+        try:
+            comparison = compare_to_baseline(baseline, results)
+        except ValueError as error:
+            print(f"[eval quality] --compare: {error}", file=sys.stderr)
+            return 2
+        print(format_compare_table(comparison, pathlib.Path(args.compare).name))
+        results[COMPARE_KEY] = {"baseline": str(args.compare), "configs": comparison}
 
     if args.json:
         pathlib.Path(args.json).write_text(json.dumps(results, indent=2))

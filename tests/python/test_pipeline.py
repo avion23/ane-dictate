@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from test_symmetries import _add_biases, _forward_synthetic_fastconformer, _make_synthetic_fastconformer
 
-from ane_weights import cli, cma_es, pipeline
+from ane_weights import calibration, cli, cma_es, distill_ane, pipeline
 from ane_weights.audio import QUIET_SPEECH_RMS_DBFS, quiet_speech_copy, write_wav_f32
 from ane_weights.calibration import resolve_manifest_wav
 from ane_weights.gauges import (
@@ -117,10 +117,18 @@ def test_fitness_formula_is_the_documented_one() -> None:
     expected = 1.0 * 3.0 + 0.5 * 2.0 + 1.5 * 6.0 + 0.20 * 15.0 + 5.0 * 2 + 2.0 * 1
     assert f.composite_loss == pytest.approx(expected) == pytest.approx(28.0)
     assert f.fitness == pytest.approx(100.0 / 29.0)
-    # The lag term exists only when a lag was measured, and only above the 0.65 s budget.
-    assert dataclasses.replace(f, mean_lag_s=0.65).composite_loss == pytest.approx(expected)
-    assert dataclasses.replace(f, mean_lag_s=0.40).composite_loss == pytest.approx(expected)
-    assert dataclasses.replace(f, mean_lag_s=1.15).composite_loss == pytest.approx(expected + 2.0 * 0.5)
+    # The lag terms exist only when a lag was measured: nothing up to the 0.24 s perceptual floor, a slope of 0.75
+    # from there (no dead zone below the budget) and 2.0 more above the 0.65 s budget, continuous at both knees.
+    assert dataclasses.replace(f, mean_lag_s=0.24).composite_loss == pytest.approx(expected)
+    assert dataclasses.replace(f, mean_lag_s=0.40).composite_loss == pytest.approx(expected + 0.75 * 0.16)
+    assert dataclasses.replace(f, mean_lag_s=0.65).composite_loss == pytest.approx(expected + 0.75 * 0.41)
+    assert dataclasses.replace(f, mean_lag_s=1.15).composite_loss == pytest.approx(expected + 0.75 * 0.91 + 2.0 * 0.5)
+    # The regression the old [0, 0.65 s] dead zone scored as free: 384 ms -> 649 ms.
+    before, after = (dataclasses.replace(f, mean_lag_s=lag).composite_loss for lag in (0.384, 0.649))
+    assert after - before == pytest.approx(0.75 * 0.265) and after - before > 0.19
+    assert (pipeline.LAG_PERCEPTUAL_FLOOR_S, pipeline.LOSS_W_LAG_SLOPE, pipeline.LAG_BUDGET_S, pipeline.LOSS_W_LAG) == (
+        0.24, 0.75, 0.65, 2.0,
+    )  # fmt: skip
     payload = f.to_dict()
     assert payload["fitness"] == f.fitness and payload["composite_loss"] == f.composite_loss
     assert payload["backend"] == "mlx" and payload["ln_guard"] == "all"
@@ -129,6 +137,114 @@ def test_fitness_formula_is_the_documented_one() -> None:
         "100 / (1 + composite_loss)" in pipeline.FITNESS_FORMULA
         and "1000.0 * sticky_inf_count" in pipeline.FITNESS_FORMULA
     )
+    for term in (
+        "0.35 * deletion_rate_pct",
+        "0.75 * max(0, mean_lag_s - 0.24)",
+        "2.0 * max(0, mean_lag_s - 0.65)",
+        "1.5 * max(0, p90_lag_s - 0.85)",
+        "0.75 * multilingual_norm_wer_pct",
+        "0.5 * severe_noise_norm_wer_pct",
+        "2.0 * max(0, ece - 0.05)",
+    ):
+        assert term in pipeline.FITNESS_FORMULA, term
+
+
+def test_lag_loss_is_continuous_and_monotone_with_a_tail_knee() -> None:
+    base = _fit()
+    lags = np.linspace(0.0, 1.5, 301)
+    losses = [dataclasses.replace(base, mean_lag_s=float(lag)).lag_loss for lag in lags]
+    steps = np.diff(losses)
+    assert losses[0] == 0.0 and np.all(steps >= 0.0)
+    # No jump anywhere: a 5 ms step costs at most 5 ms times the steepest slope, 0.75 + 2.0.
+    assert float(steps.max()) <= 0.005 * (0.75 + 2.0) + 1e-12
+    assert np.all(steps[lags[1:] > 0.2401] > 0.0)  # strictly increasing above the floor: no zero-gradient zone
+    assert base.lag_loss == 0.0  # no lag measured (MLX): no term
+
+    # p90: only when measured, and only above its 0.85 s budget.
+    timed = dataclasses.replace(base, mean_lag_s=0.40)
+    assert dataclasses.replace(timed, p90_lag_s=0.85).composite_loss == pytest.approx(timed.composite_loss)
+    assert dataclasses.replace(timed, p90_lag_s=0.62).composite_loss == pytest.approx(timed.composite_loss)
+    tail = dataclasses.replace(timed, p90_lag_s=1.25)
+    assert tail.composite_loss == pytest.approx(timed.composite_loss + 1.5 * 0.40)
+    # A mean that holds while the tail degrades is no longer free.
+    assert tail.fitness < timed.fitness
+    assert (pipeline.LAG_P90_BUDGET_S, pipeline.LOSS_W_P90_LAG) == (0.85, 1.5)
+
+
+def test_optional_fitness_axes_cost_only_when_measured() -> None:
+    base = _fit()
+    loss = base.composite_loss
+    # Deletions cost more than the WER alone charges: "say less" is not a free way to trade insertions away.
+    assert dataclasses.replace(base, deletion_rate_pct=2.0).composite_loss == pytest.approx(loss + 0.35 * 2.0)
+    assert pipeline.LOSS_W_DELETION_RATE == 0.35
+    assert dataclasses.replace(base, multilingual_norm_wer_pct=8.0).composite_loss == pytest.approx(loss + 0.75 * 8.0)
+    assert dataclasses.replace(base, severe_noise_norm_wer_pct=12.0).composite_loss == pytest.approx(loss + 0.5 * 12.0)
+    assert (pipeline.LOSS_W_MULTILINGUAL_WER, pipeline.LOSS_W_SEVERE_NOISE_WER) == (0.75, 0.50)
+    # Calibration: free up to an ECE of 0.05, then 2.0 per unit.
+    assert dataclasses.replace(base, ece=0.05).composite_loss == pytest.approx(loss)
+    assert dataclasses.replace(base, ece=0.03).composite_loss == pytest.approx(loss)
+    assert dataclasses.replace(base, ece=0.30).composite_loss == pytest.approx(loss + 2.0 * 0.25)
+    # A measured axis at its best value costs nothing; an unmeasured one (None) is absent, not zero-filled.
+    measured = dataclasses.replace(base, multilingual_norm_wer_pct=0.0, severe_noise_norm_wer_pct=0.0, ece=0.0)
+    assert measured.composite_loss == pytest.approx(loss)
+    # Padding waste is telemetry: recorded, never scored.
+    padded = dataclasses.replace(base, padding_waste_pct=41.5)
+    assert padded.composite_loss == loss and padded.to_dict()["padding_waste_pct"] == 41.5
+    for field, worse in (
+        ("deletion_rate_pct", 1.0), ("multilingual_norm_wer_pct", 1.0), ("severe_noise_norm_wer_pct", 1.0),
+    ):  # fmt: skip
+        better = dataclasses.replace(base, **{field: 0.5})
+        assert dataclasses.replace(base, **{field: worse}).fitness < better.fitness, field
+
+    # Denominators are part of the record, with the WER step one word makes on each.
+    sized = dataclasses.replace(base, speech_ref_words=646, quiet_ref_words=143).to_dict()
+    assert sized["one_word_quantum_pct"] == pytest.approx(100.0 / 646)
+    assert sized["quiet_one_word_quantum_pct"] == pytest.approx(100.0 / 143)
+    unsized = base.to_dict()
+    assert unsized["one_word_quantum_pct"] is None and unsized["quiet_one_word_quantum_pct"] is None
+    assert unsized["p90_lag_s"] is None and unsized["ece"] is None and unsized["deletion_rate_pct"] == 0.0
+    json.dumps(sized, allow_nan=False)
+
+    for field, bad in (
+        ("p90_lag_s", -0.1), ("p90_lag_s", math.inf), ("deletion_rate_pct", -1.0), ("deletion_rate_pct", math.nan),
+        ("multilingual_norm_wer_pct", -0.5), ("multilingual_norm_wer_pct", math.nan),
+        ("severe_noise_norm_wer_pct", -2.0), ("severe_noise_norm_wer_pct", math.inf),
+        ("ece", -0.01), ("ece", 1.01), ("ece", math.nan),
+        ("padding_waste_pct", -1.0), ("padding_waste_pct", 100.5), ("padding_waste_pct", math.nan),
+        ("speech_ref_words", -1), ("quiet_ref_words", -3),
+    ):  # fmt: skip
+        with pytest.raises(ValueError, match=field):
+            _fit(**{field: bad})
+
+
+def test_calibration_gate_guards_multilingual_and_severe_noise() -> None:
+    assert GATE_CALIBRATION.forbid_multilingual_regression and GATE_CALIBRATION.forbid_severe_noise_regression
+    assert not GATE_POST_DISTILL.forbid_multilingual_regression and not pipeline.Gate().forbid_severe_noise_regression
+    ref = _fit(multilingual_norm_wer_pct=9.0, severe_noise_norm_wer_pct=12.0)
+    # English gets much better, German a little worse: a higher fitness, and still not a calibration to keep.
+    traded = dataclasses.replace(ref, live_norm_wer_pct=0.5, multilingual_norm_wer_pct=9.5)
+    assert traded.fitness > ref.fitness
+    assert decide(GATE_CALIBRATION, traded, ref) == (Decision.ROLLED_BACK, "multilingual WER 9.000% -> 9.500%")
+    noisy = dataclasses.replace(ref, live_norm_wer_pct=0.5, severe_noise_norm_wer_pct=12.4)
+    assert noisy.fitness > ref.fitness
+    assert decide(GATE_CALIBRATION, noisy, ref) == (Decision.ROLLED_BACK, "severe-noise WER 12.000% -> 12.400%")
+    # Equal or better on both axes passes on its fitness.
+    assert decide(GATE_CALIBRATION, dataclasses.replace(ref, live_norm_wer_pct=1.5), ref)[0] is Decision.KEPT
+    both = dataclasses.replace(ref, multilingual_norm_wer_pct=8.0, severe_noise_norm_wer_pct=11.0)
+    assert decide(GATE_CALIBRATION, both, ref)[0] is Decision.KEPT
+    # An axis only one side measured decides nothing: the guard needs both numbers.
+    unmeasured_ref = _fit()
+    assert decide(GATE_CALIBRATION, _fit(live_norm_wer_pct=0.1, multilingual_norm_wer_pct=1.0), unmeasured_ref)[0] is (
+        Decision.KEPT
+    )
+    assert decide(GATE_CALIBRATION, _fit(live_norm_wer_pct=1.5), ref)[0] is Decision.KEPT
+    # Gates without the flags judge such a candidate by fitness and loss alone.
+    assert decide(GATE_POST_DISTILL, traded, ref)[0] is Decision.KEPT
+    assert decide(pipeline.Gate(strict=True), traded, ref)[0] is Decision.KEPT
+    assert decide(pipeline.Gate(strict=True, forbid_multilingual_regression=True), traded, ref)[0] is (
+        Decision.ROLLED_BACK
+    )
+    assert decide(pipeline.Gate(strict=True, forbid_severe_noise_regression=True), traded, ref)[0] is Decision.KEPT
 
 
 def test_fitness_is_bounded_and_strictly_monotone_in_every_error_term() -> None:
@@ -224,6 +340,193 @@ def test_gates_accept_and_roll_back() -> None:
         decide(GATE_POST_DISTILL, dataclasses.replace(same, backend=EvalBackend.EVAL_STREAM), ref)
 
 
+# --- calibration score: language and deletion axis ------------------------------------------------------------
+
+
+def test_calib_score_reports_deletion_rate_and_scores_in_the_clips_language() -> None:
+    score = calibration.score_transcripts(["a b c d", "e f g h"], ["a b", "e f g h"], [0])
+    assert score.deletions == 2 and score.deletion_rate_pct == 25.0 and score.one_word_quantum_pct == 12.5
+    as_dict = score.to_dict()
+    assert (as_dict["deletion_rate_pct"], as_dict["one_word_quantum_pct"]) == (25.0, 12.5)
+    # "St." is "saint" in English and an abbreviation of its own in German.
+    refs, hyps = ["St. Gallen ist schön"], ["Saint Gallen ist schön"]
+    assert calibration.score_transcripts(refs, hyps, []).word_errors == 0
+    assert calibration.score_transcripts(refs, hyps, [], languages=["en"]).word_errors == 0
+    german = calibration.score_transcripts(refs, hyps, [], languages=["de"])
+    assert (german.substitutions, german.ref_words) == (1, 4)
+    assert calibration.score_transcripts(refs, ["St. Gallen ist schon"], [], languages=["de"]).substitutions == 1
+    with pytest.raises(ValueError, match="1 references but 2 languages"):
+        calibration.score_transcripts(refs, hyps, [], languages=["de", "en"])
+    empty = calibration.CalibScore(
+        clips=0, exact_clips=0, ref_words=0, substitutions=0, deletions=0, insertions=0, punct_ref=0, punct_hyp=0,
+        punct_abs_diff=0, nonspeech_clips=0, nonspeech_tokens=0,
+    )  # fmt: skip
+    assert empty.one_word_quantum_pct is None and empty.deletion_rate_pct == 0.0
+
+
+# --- distillation curriculum: temperature balancing and the cosine schedule -----------------------------------
+
+
+def test_hierarchical_temperature_weights_follow_the_paper_equations() -> None:
+    sizes = {"de": {"voxpopuli": 900.0, "mls": 100.0}, "lv": {"voxpopuli": 10.0}}
+    alpha, beta = 0.5, 0.5
+    weights = distill_ane.hierarchical_temperature_weights(sizes, alpha=alpha, beta=beta)
+    assert list(weights) == [("de", "voxpopuli"), ("de", "mls"), ("lv", "voxpopuli")]
+    # p_c = (n(c) / N_l)^alpha normalized within the language; p_l = (N_l / N_total)^beta normalized across.
+    w_vox, w_mls = (900 / 1000) ** alpha, (100 / 1000) ** alpha
+    w_de, w_lv = (1000 / 1010) ** beta, (10 / 1010) ** beta
+    p_de, p_lv = w_de / (w_de + w_lv), w_lv / (w_de + w_lv)
+    assert weights["de", "voxpopuli"] == pytest.approx(p_de * w_vox / (w_vox + w_mls))
+    assert weights["de", "mls"] == pytest.approx(p_de * w_mls / (w_vox + w_mls))
+    assert weights["lv", "voxpopuli"] == pytest.approx(p_lv)
+    assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
+    # The small language and the small corpus are upsampled against their share of the hours, not past the big ones.
+    assert 10 / 1010 < weights["lv", "voxpopuli"] < weights["de", "voxpopuli"]
+    assert 100 / 1010 < weights["de", "mls"] < weights["de", "voxpopuli"]
+
+    # Exponent 1 is sampling by size, exponent 0 uniform over languages and over the corpora of each.
+    by_size = distill_ane.hierarchical_temperature_weights(sizes, alpha=1.0, beta=1.0)
+    assert by_size == {key: pytest.approx(n / 1010) for key, n in (
+        (("de", "voxpopuli"), 900), (("de", "mls"), 100), (("lv", "voxpopuli"), 10))}  # fmt: skip
+    uniform = distill_ane.hierarchical_temperature_weights(sizes, alpha=0.0, beta=0.0)
+    assert uniform == {("de", "voxpopuli"): 0.25, ("de", "mls"): 0.25, ("lv", "voxpopuli"): 0.5}
+    # A lower temperature is monotonically closer to uniform.
+    shares = [distill_ane.hierarchical_temperature_weights(sizes, alpha=a, beta=0.5)["de", "mls"]
+              for a in (1.0, 0.5, 0.2, 0.0)]  # fmt: skip
+    assert shares == sorted(shares)
+    # The defaults are the fine-tuning temperatures of section 4.3.
+    assert (distill_ane.CURRICULUM_ALPHA, distill_ane.CURRICULUM_BETA) == (0.2, 0.5)
+    assert distill_ane.hierarchical_temperature_weights(sizes) == distill_ane.hierarchical_temperature_weights(
+        sizes, alpha=0.2, beta=0.5
+    )
+    # One group with two strata, as the distillation uses it: (n_c / N)^0.2, normalized.
+    strata = distill_ane.hierarchical_temperature_weights({"speech": {"clean": 64, "quiet": 24}})
+    w_clean, w_quiet = (64 / 88) ** 0.2, (24 / 88) ** 0.2
+    assert strata["speech", "quiet"] == pytest.approx(w_quiet / (w_clean + w_quiet))
+    assert 24 / 88 < strata["speech", "quiet"] < 0.5 < strata["speech", "clean"] < 64 / 88
+    # The result is scale-free: hours or clips give the same distribution.
+    scaled = {g: {c: 3600.0 * n for c, n in corpora.items()} for g, corpora in sizes.items()}
+    assert distill_ane.hierarchical_temperature_weights(scaled) == {
+        key: pytest.approx(p) for key, p in distill_ane.hierarchical_temperature_weights(sizes).items()
+    }
+
+    for kwargs in ({"alpha": -0.1}, {"alpha": 1.1}, {"beta": -0.01}, {"beta": 2.0}, {"alpha": math.nan}):
+        with pytest.raises(ValueError, match=next(iter(kwargs))):
+            distill_ane.hierarchical_temperature_weights(sizes, **kwargs)
+    with pytest.raises(ValueError, match="at least one group"):
+        distill_ane.hierarchical_temperature_weights({})
+    with pytest.raises(ValueError, match="no corpus"):
+        distill_ane.hierarchical_temperature_weights({"de": {}})
+    for bad in (0.0, -3.0, math.inf, math.nan):
+        with pytest.raises(ValueError, match="'de'/'mls' must be finite and > 0"):
+            distill_ane.hierarchical_temperature_weights({"de": {"voxpopuli": 1.0, "mls": bad}})
+
+
+def test_cosine_curriculum_weights_move_from_start_to_target() -> None:
+    cosine = distill_ane.cosine_curriculum_weights
+    start = [0.7, 0.2, 0.1]
+    assert np.allclose(cosine(start, 0, 100), start)
+    assert np.allclose(cosine(start, 100, 100), [1 / 3] * 3)  # the default target is uniform, 1 / K
+    assert np.allclose(cosine(start, 50, 100), (np.array(start) + 1 / 3) / 2)  # halfway at the midpoint
+    assert np.allclose(cosine(start, 250, 100), [1 / 3] * 3) and np.allclose(cosine(start, -5, 100), start)
+    # The factor is 0.5 * (1 + cos(pi * step / total)).
+    for step in (0, 1, 13, 25, 77, 99, 100):
+        factor = 0.5 * (1.0 + math.cos(math.pi * step / 100))
+        assert np.allclose(cosine(start, step, 100), 1 / 3 + (np.array(start) - 1 / 3) * factor, atol=1e-15)
+    path = np.array([cosine(start, step, 100) for step in range(101)])
+    assert np.allclose(path.sum(axis=1), 1.0) and np.all(path >= 0.0)
+    assert np.all(np.diff(path[:, 0]) <= 0.0) and np.all(np.diff(path[:, 2]) >= 0.0)  # monotone, no overshoot
+    steps = np.abs(np.diff(path[:, 0]))
+    assert steps[0] < steps[49] / 20 and steps[-1] < steps[49] / 20  # flat at both ends: no shock at step 0
+    # An explicit target, and unnormalized weights (counts) on either side.
+    target = [0.2, 0.3, 0.5]
+    assert np.allclose(cosine(start, 100, 100, target_weights=target), target)
+    assert np.allclose(cosine([70, 20, 10], 0, 10), start)
+    assert np.allclose(cosine(start, 10, 10, target_weights=[2, 3, 5]), target)
+    assert np.allclose(cosine(start, 0, 0), [1 / 3] * 3)  # a schedule of no steps is complete
+    assert np.allclose(cosine([1 / 3] * 3, 37, 100), [1 / 3] * 3)  # already balanced: nothing moves
+
+    with pytest.raises(ValueError, match="total_steps"):
+        cosine(start, 0, -1)
+    with pytest.raises(ValueError, match="3 start weights but 2 target weights"):
+        cosine(start, 0, 10, target_weights=[0.5, 0.5])
+    for bad in ([], [[0.5, 0.5]], [0.5, -0.1], [0.0, 0.0], [0.5, math.nan]):
+        with pytest.raises(ValueError, match="start_weights"):
+            cosine(bad, 0, 10)
+    with pytest.raises(ValueError, match="target_weights"):
+        cosine(start, 0, 10, target_weights=[0.0, 0.0, 0.0])
+
+
+def test_stratified_epoch_indices_meet_the_quotas() -> None:
+    ids = np.array([0] * 6 + [1] * 3)
+    rng = np.random.default_rng(5)
+    # In proportion to the strata, an epoch is every item exactly once.
+    natural = distill_ane.stratified_epoch_indices(ids, [6 / 9, 3 / 9], rng)
+    assert sorted(natural.tolist()) == list(range(9))
+    # Uniform over the strata: the quiet third fills half the epoch, repeating a clip only after all were used.
+    balanced = distill_ane.stratified_epoch_indices(ids, [0.5, 0.5], rng)
+    assert len(balanced) == 9
+    clean, quiet = balanced[ids[balanced] == 0], balanced[ids[balanced] == 1]
+    assert (len(clean), len(quiet)) == (5, 4)  # 4.5 each: the largest remainder goes to the first stratum
+    assert len(set(clean.tolist())) == 5 and set(quiet.tolist()) == {6, 7, 8}
+    heavy = distill_ane.stratified_epoch_indices(ids, [0.0, 1.0], rng)
+    assert np.all(ids[heavy] == 1) and np.all(np.bincount(heavy, minlength=9)[6:] == 3)
+    # Deterministic in the generator; quotas follow the cosine schedule from epoch to epoch.
+    a = distill_ane.stratified_epoch_indices(ids, [0.5, 0.5], np.random.default_rng(9))
+    b = distill_ane.stratified_epoch_indices(ids, [0.5, 0.5], np.random.default_rng(9))
+    assert np.array_equal(a, b)
+    big = np.array([0] * 64 + [1] * 24)
+    start = list(distill_ane.hierarchical_temperature_weights({"speech": {"clean": 64, "quiet": 24}}).values())
+    quiet_counts = []
+    for epoch in range(4):
+        weights = distill_ane.cosine_curriculum_weights(start, epoch, 3)
+        order = distill_ane.stratified_epoch_indices(big, weights, rng)
+        assert len(order) == 88
+        quiet_counts.append(int(np.sum(big[order] == 1)))
+    assert quiet_counts == sorted(quiet_counts) and quiet_counts[0] == round(88 * start[1]) and quiet_counts[-1] == 44
+
+    with pytest.raises(ValueError, match="no items"):
+        distill_ane.stratified_epoch_indices(np.zeros(4, dtype=int), [0.5, 0.5], rng)
+    with pytest.raises(ValueError, match=r"stratum ids must lie in \[0, 2\)"):
+        distill_ane.stratified_epoch_indices(np.array([0, 2]), [0.5, 0.5], rng)
+    with pytest.raises(ValueError, match="non-empty"):
+        distill_ane.stratified_epoch_indices(np.array([], dtype=int), [1.0], rng)
+
+    assert [c.value for c in distill_ane.Curriculum] == ["cosine", "none"]
+    with pytest.raises(ValueError, match="'linear' is not a valid Curriculum"):
+        distill_ane.distill_parakeet_ane_q4(Path("/nonexistent/src"), Path("/nonexistent/out"),
+                                            corpus_dir=Path("/nonexistent/corpus"), curriculum="linear")  # fmt: skip
+    parser = argparse.ArgumentParser()
+    distill_ane.add_distill_arguments(parser)
+    required = ["--src", "s", "--out", "o", "--corpus-dir", "c"]
+    assert parser.parse_args(required).curriculum == "cosine"
+    assert parser.parse_args([*required, "--curriculum", "none"]).curriculum == "none"
+
+
+def test_epoch_batches_follow_the_curriculum_order() -> None:
+    rng = np.random.default_rng(3)
+    targets = []
+    for t_len in (12, 20, 28, 36):
+        targets.append(
+            {
+                "t_len": t_len,
+                "sub_feat": np.full((t_len, 4), t_len, dtype=np.float16),
+                "teacher_h23": np.zeros((t_len, 4), dtype=np.float16),
+                "step_t": np.zeros(3, dtype=np.int32),
+                "pred_vecs": np.zeros((3, 2), dtype=np.float16),
+                "teacher_logits": np.zeros((3, 5), dtype=np.float16),
+            }
+        )
+
+    def lengths(batches: list[dict[str, Any]]) -> list[int]:
+        return sorted(int(v) for b in batches for v in np.array(b["valid_mask"]).sum(axis=1))
+
+    assert lengths(distill_ane._make_epoch_batches(targets, 2, rng)) == [12, 20, 28, 36]
+    order = np.array([3, 3, 0, 3])
+    assert lengths(distill_ane._make_epoch_batches(targets, 2, rng, order=order)) == [12, 36, 36, 36]
+    assert lengths(distill_ane._make_epoch_batches(targets, 1, rng, order=order)) == [12, 36, 36, 36]
+
+
 # --- filler vocabulary ----------------------------------------------------------------------------------------
 
 # Pieces the real parakeet-tdt-0.6b-v3 tokenizer.model produces for these words (recorded with sentencepiece).
@@ -309,6 +612,18 @@ def test_count_filler_words_counts_only_the_excess_over_the_reference() -> None:
     assert pipeline.count_filler_words("Oh, I see.", "Oh oh, I see. Uh.") == 2
     assert pipeline.count_filler_words("", "mm") == 1
     assert pipeline.count_filler_words("thank you", "yeah okay thank you") == 0  # words, not hesitations
+    # "um" and "er" are words in German and Dutch, fillers elsewhere; the universal fillers leak in any language.
+    german = "Er kommt um acht"
+    assert pipeline.count_filler_words("kommt acht", german, language="de") == 0
+    assert pipeline.count_filler_words("kommt acht", german, language="nl") == 0
+    assert pipeline.count_filler_words("kommt acht", german, language="en") == 2
+    assert pipeline.count_filler_words("kommt acht", german) == 2
+    assert pipeline.count_filler_words("Er kommt um acht", "Ähm, er kommt, äh, um acht, öh.", language="de") == 3
+    assert pipeline.count_filler_words("la réunion", "Euh, la réunion, heu.", language="fr") == 2
+    assert pipeline.count_filler_words("la réunion", "la réunion heu", language="es") == 0  # "heu" is French only
+    # "mm" after a number is the unit, not a hum.
+    assert pipeline.count_filler_words("a gap", "a 5 mm gap") == 0
+    assert pipeline.count_filler_words("a gap", "a mm gap") == 1
 
 
 def _clip(subset: EvalSubset, ref: str, seconds: float = 0.1) -> EvalClip:
@@ -331,6 +646,25 @@ def test_score_bundle_transcripts_splits_subsets_and_pools_punctuation() -> None
     assert out["punct_f1"] == pytest.approx(100.0 * 2 * 2 / (3 + 2))
     assert out["nonspeech_tokens"] == 2 and out["filler_words"] == 2  # "um" on speech, "uh" on non-speech
     assert (out["speech_clips"], out["quiet_clips"], out["nonspeech_clips"]) == (2, 1, 2)
+    assert (out["speech_ref_words"], out["quiet_ref_words"]) == (11, 3)
+    assert out["deletion_rate_pct"] == 0.0 and out["multilingual_norm_wer_pct"] is None  # an all-English bundle
+    # Dropping words is a deletion rate, over speech and quiet reference words together.
+    short = ["Mr. Quilter is", "Inspect the scale vector", "", "", ""]
+    dropped = pipeline.score_bundle_transcripts(clips, short, [0, 0])
+    assert dropped["deletion_rate_pct"] == pytest.approx(100.0 * (2 + 2 + 3) / 14)
+    # A German clip is scored by German rules: "um" and "er" are words, a dropped umlaut is an error, and its
+    # WER is reported on its own axis as well.
+    german = dataclasses.replace(_clip(EvalSubset.TTS, "Er prüft um acht die Tür."), language="de")
+    mixed = [*clips, german]
+    kept = pipeline.score_bundle_transcripts(mixed, [*hyps, "Er prüft um acht die Tür."], [0, 2])
+    assert kept["filler_words"] == 2 and kept["multilingual_norm_wer_pct"] == 0.0
+    flat = pipeline.score_bundle_transcripts(mixed, [*hyps, "Er pruft um acht die Tur."], [0, 2])
+    assert flat["multilingual_norm_wer_pct"] == pytest.approx(100.0 * 2 / 6)
+    assert flat["norm_wer_pct"] == pytest.approx(100.0 * 2 / 17) and flat["speech_ref_words"] == 17
+    untagged = [*clips, _clip(EvalSubset.TTS, german.ref)]
+    as_english = pipeline.score_bundle_transcripts(untagged, [*hyps, german.ref], [0, 2])
+    assert as_english["filler_words"] == 2 and as_english["multilingual_norm_wer_pct"] is None  # in ref and hyp alike
+    assert EvalClip("c", EvalSubset.TTS, np.zeros(16, dtype=np.float32), "ref").language == "en"
     unpunctuated = pipeline.score_bundle_transcripts(
         clips[:1] + [_clip(EvalSubset.QUIET, "hello")], ["x.", "hello"], []
     )
@@ -1536,8 +1870,33 @@ def test_evaluate_exported_fitness_reads_batch_and_live_runs(tmp_path: Path) -> 
     # Weight health comes from auditing the exported bundle directly.
     assert fit.max_folded_dw_l1 == pytest.approx(2.25)
     assert fit.sticky_inf_count == 0
-    expected = 1.0 * 12.5 + 0.5 * 0.0 + 1.5 * 50.0 + 5.0 * 2 + 2.0 * 1 + 2.0 * (0.9 - 0.65)
+    # The live pass dropped "four" and "ten": 2 deletions over 10 reference words. Every word lags 900 ms.
+    assert fit.deletion_rate_pct == pytest.approx(20.0) and fit.p90_lag_s == pytest.approx(0.9)
+    assert (fit.speech_ref_words, fit.quiet_ref_words) == (8, 2)
+    assert fit.ece is None and fit.padding_waste_pct is None and fit.multilingual_norm_wer_pct is None
+    expected = 1.0 * 12.5 + 0.5 * 0.0 + 1.5 * 50.0 + 5.0 * 2 + 2.0 * 1 + 0.35 * 20.0
+    expected += 0.75 * (0.9 - 0.24) + 2.0 * (0.9 - 0.65) + 1.5 * (0.9 - 0.85)
     assert fit.composite_loss == pytest.approx(expected)
+
+    # With word confidences and bucket telemetry in the rows, calibration is scored and padding recorded.
+    telemetry = tmp_path / "eval-stream-telemetry"
+    row = '{"wav": wav, "mode": mode, "text": text, "word_lags_ms": lags, "audio_s": 1.0'
+    assert row in _FAKE_EVAL_STREAM
+    extra = ', "word_confs": [0.9] * len(text.split()), "valid_frames": 24, "bucket_frames": 32'
+    telemetry.write_text(_FAKE_EVAL_STREAM.replace(row, row + extra))
+    telemetry.chmod(0o755)
+    Path(f"{telemetry}.texts").write_text(json.dumps(texts))
+    measured = pipeline.evaluate_exported_fitness(telemetry, tmp_path / "model", "q4", bundle, tmp_path / "wavs2")
+    # Live words: 8 correct on speech, "uh yeah" wrong on the non-speech clip, all at confidence 0.9.
+    assert measured.ece == pytest.approx(abs(8 - 0.9 * 10) / 10)
+    assert measured.padding_waste_pct == 25.0
+    assert measured.composite_loss == pytest.approx(expected + 2.0 * (0.1 - 0.05))
+    partial = tmp_path / "eval-stream-partial"
+    partial.write_text(_FAKE_EVAL_STREAM.replace(row, row + ', **({"word_confs": [0.9]} if kind == "quiet" else {})'))
+    partial.chmod(0o755)
+    Path(f"{partial}.texts").write_text(json.dumps(texts))
+    with pytest.raises(RuntimeError, match="live rows carry word_confs"):
+        pipeline.evaluate_exported_fitness(partial, tmp_path / "model", "q4", bundle, tmp_path / "wavs3")
     argv = json.loads(Path(f"{binary}.argv").read_text())
     assert argv[:8] == [
         "--backend", "parakeet-coreml", "--precision", "q4", "--model", str(tmp_path / "model"), "--mode", "both",

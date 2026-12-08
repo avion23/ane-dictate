@@ -287,6 +287,16 @@ class CalibScore:
         return 100.0 * self.norm_word_errors / max(self.norm_ref_words, 1)
 
     @property
+    def deletion_rate_pct(self) -> float:
+        """Deleted reference words in percent: the axis a blank-biased head games (`pipeline.StageFitness`)."""
+        return 100.0 * self.deletions / max(self.ref_words, 1)
+
+    @property
+    def one_word_quantum_pct(self) -> float | None:
+        """The WER step one word makes on this set, 100 / reference words; None without reference words."""
+        return 100.0 / self.ref_words if self.ref_words else None
+
+    @property
     def loss(self) -> float:
         """(word errors + PUNCT_ERROR_WEIGHT * punctuation-count mismatches) per reference word."""
         return (self.word_errors + PUNCT_ERROR_WEIGHT * self.punct_abs_diff) / max(self.ref_words, 1)
@@ -315,6 +325,8 @@ class CalibScore:
             "norm_word_errors": self.norm_word_errors,
             "norm_ref_words": self.norm_ref_words,
             "norm_wer_pct": round(self.norm_wer_pct, 3),
+            "deletion_rate_pct": round(self.deletion_rate_pct, 3),
+            "one_word_quantum_pct": self.one_word_quantum_pct,
             "punct_ref": self.punct_ref,
             "punct_hyp": self.punct_hyp,
             "punct_abs_diff": self.punct_abs_diff,
@@ -342,14 +354,27 @@ def _punct_counts(text: str) -> Counter[str]:
     return Counter(ch for ch in text if ch in PUNCTUATION_MARKS)
 
 
-def score_transcripts(refs: Sequence[str], hyps: Sequence[str], nonspeech_token_counts: Sequence[int]) -> CalibScore:
-    """Scores hypotheses against references with the ASR word normalization of `asr_metrics`."""
+def score_transcripts(
+    refs: Sequence[str],
+    hyps: Sequence[str],
+    nonspeech_token_counts: Sequence[int],
+    *,
+    languages: Sequence[str] | None = None,
+) -> CalibScore:
+    """Scores hypotheses against references with the ASR word normalization of `asr_metrics`.
+
+    `languages` gives the language of each reference (English when omitted): a non-English clip is compared in
+    its own orthography, without the English title, contraction, spelling and number rules.
+    """
     if len(refs) != len(hyps):
         raise ValueError(f"{len(refs)} references but {len(hyps)} hypotheses")
+    langs = ["en"] * len(refs) if languages is None else list(languages)
+    if len(langs) != len(refs):
+        raise ValueError(f"{len(refs)} references but {len(langs)} languages")
     subs = dels = ins = ref_words = exact = punct_ref = punct_hyp = punct_diff = 0
-    for ref, hyp in zip(refs, hyps, strict=True):
-        ref_w = normalize_asr_words(ref)
-        hyp_w = normalize_asr_words(hyp)
+    for ref, hyp, language in zip(refs, hyps, langs, strict=True):
+        ref_w = normalize_asr_words(ref, language=language)
+        hyp_w = normalize_asr_words(hyp, language=language)
         s, d, i = edit_ops(ref_w, hyp_w)
         subs += s
         dels += d

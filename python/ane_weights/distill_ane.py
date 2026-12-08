@@ -15,7 +15,8 @@ import math
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -1251,14 +1252,144 @@ def _collate_target_batch(
     return batch
 
 
+class Curriculum(StrEnum):
+    """How an epoch draws its clips from the acoustic strata (clean and quiet speech)."""
+
+    COSINE = "cosine"  # temperature-balanced start, cosine transition to uniform over the strata
+    NONE = "none"  # every training item exactly once per epoch
+
+
+# arXiv:2509.14128v2 section 4.3: the within-group corpus temperature and the language temperature of the
+# fine-tuning stage whose weights then move to uniform along a cosine.
+CURRICULUM_ALPHA = 0.2
+CURRICULUM_BETA = 0.5
+STRATUM_CLEAN = 0
+STRATUM_QUIET = 1
+
+
+def hierarchical_temperature_weights(
+    corpus_sizes_by_group: Mapping[str, Mapping[str, float]],
+    *,
+    alpha: float = CURRICULUM_ALPHA,
+    beta: float = CURRICULUM_BETA,
+) -> dict[tuple[str, str], float]:
+    """Two-tier temperature sampling of arXiv:2509.14128v2 section 3.3.1: p[(group, corpus)], summing to 1.
+
+    Within a group l (a language, or a language pair) of total size N_l, corpus c of size n(c) gets
+    w_c = (n(c) / N_l)^alpha and p_c = w_c / sum_c' w_c'. Across groups, w_l = (N_l / N_total)^beta and
+    p_l = w_l / sum_l' w_l'. An entry is sampled with p_{c,l} = p_l * p_c. An exponent of 1 samples in proportion
+    to size, 0 uniformly; values between upsample the small corpora (alpha) and the small languages (beta)
+    without letting them dominate. The paper pre-trains with alpha = beta = 0.5 and fine-tunes from
+    alpha = 0.2, beta = 0.5 (the defaults). Sizes are hours, clips or any other positive measure.
+    """
+    for name, value in (("alpha", alpha), ("beta", beta)):
+        if not (math.isfinite(value) and 0.0 <= value <= 1.0):
+            raise ValueError(f"{name} must be in [0, 1], got {value}")
+    if not corpus_sizes_by_group:
+        raise ValueError("hierarchical_temperature_weights needs at least one group")
+    group_totals: dict[str, float] = {}
+    for group, corpora in corpus_sizes_by_group.items():
+        if not corpora:
+            raise ValueError(f"group {group!r} has no corpus")
+        for corpus, size in corpora.items():
+            if not (math.isfinite(size) and size > 0.0):
+                raise ValueError(f"size of {group!r}/{corpus!r} must be finite and > 0, got {size}")
+        group_totals[group] = float(sum(corpora.values()))
+    total = sum(group_totals.values())
+    group_w = {group: (n_l / total) ** beta for group, n_l in group_totals.items()}
+    group_norm = sum(group_w.values())
+    weights: dict[tuple[str, str], float] = {}
+    for group, corpora in corpus_sizes_by_group.items():
+        corpus_w = {corpus: (size / group_totals[group]) ** alpha for corpus, size in corpora.items()}
+        corpus_norm = sum(corpus_w.values())
+        for corpus, w_c in corpus_w.items():
+            weights[group, corpus] = (group_w[group] / group_norm) * (w_c / corpus_norm)
+    norm = sum(weights.values())  # 1 up to rounding: sum_l p_l * sum_c p_c
+    return {key: value / norm for key, value in weights.items()}
+
+
+def _probabilities(weights: Sequence[float] | np.ndarray, what: str) -> np.ndarray:
+    w = np.asarray(weights, dtype=np.float64)
+    if w.ndim != 1 or w.size == 0:
+        raise ValueError(f"{what} must be a non-empty vector, got shape {w.shape}")
+    if not (np.all(np.isfinite(w)) and np.all(w >= 0.0) and float(w.sum()) > 0.0):
+        raise ValueError(f"{what} must be finite, non-negative and not all zero")
+    return w / w.sum()
+
+
+def cosine_curriculum_weights(
+    start_weights: Sequence[float] | np.ndarray,
+    step: int,
+    total_steps: int,
+    *,
+    target_weights: Sequence[float] | np.ndarray | None = None,
+) -> np.ndarray:
+    """Sampling weights at `step` of the data-balancing schedule of arXiv:2509.14128v2 section 4.3 (Figure 7).
+
+    target + (start - target) * 0.5 * (1 + cos(pi * s / total_steps)) with s = step clamped to
+    [0, total_steps]: the start weights at step 0, the target (uniform 1 / K when omitted) from `total_steps` on,
+    with zero slope at both ends, so the data distribution does not jump when fine-tuning begins. Both vectors
+    are normalized to sum to 1, and every point of the path is their convex combination, hence a distribution.
+    A schedule of zero steps is already complete.
+    """
+    if total_steps < 0:
+        raise ValueError(f"total_steps must be >= 0, got {total_steps}")
+    start = _probabilities(start_weights, "start_weights")
+    if target_weights is None:
+        target = np.full(start.size, 1.0 / start.size)
+    else:
+        target = _probabilities(target_weights, "target_weights")
+        if target.size != start.size:
+            raise ValueError(f"{start.size} start weights but {target.size} target weights")
+    if total_steps == 0:
+        return target
+    factor = 0.5 * (1.0 + math.cos(math.pi * min(max(step, 0), total_steps) / max(total_steps, 1)))
+    return target + (start - target) * factor
+
+
+def stratified_epoch_indices(
+    stratum_ids: Sequence[int] | np.ndarray, weights: Sequence[float] | np.ndarray, rng: np.random.Generator
+) -> np.ndarray:
+    """One epoch's items, len(stratum_ids) of them, with stratum k holding the share `weights[k]`.
+
+    The quotas are the largest-remainder apportionment of the epoch size, so they are exact up to one item and
+    carry no sampling noise. Within a stratum the items come from random permutations of its members, repeated
+    when the quota exceeds the stratum: an upsampled stratum shows every member before any member twice.
+    """
+    ids = np.asarray(stratum_ids, dtype=np.int64)
+    probs = _probabilities(weights, "weights")
+    if ids.ndim != 1 or ids.size == 0:
+        raise ValueError("stratum_ids must be a non-empty vector")
+    if ids.min() < 0 or ids.max() >= probs.size:
+        raise ValueError(f"stratum ids must lie in [0, {probs.size}), got [{ids.min()}, {ids.max()}]")
+    exact = probs * ids.size
+    quotas = np.floor(exact).astype(np.int64)
+    remainder = ids.size - int(quotas.sum())
+    quotas[np.argsort(-(exact - quotas), kind="stable")[:remainder]] += 1
+    picked: list[np.ndarray] = []
+    for k, quota in enumerate(quotas):
+        members = np.flatnonzero(ids == k)
+        if quota and members.size == 0:
+            raise ValueError(f"stratum {k} has weight {probs[k]:.4f} but no items")
+        rounds = [rng.permutation(members) for _ in range(-(-int(quota) // max(members.size, 1)))]
+        picked.append(np.concatenate(rounds)[:quota] if rounds else members[:0])
+    return np.concatenate(picked)
+
+
 def _make_epoch_batches(
     targets: Sequence[dict[str, Any]],
     batch_size: int,
     rng: np.random.Generator,
     *,
     bucket_step: int = 16,
+    order: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
-    """Groups clips by similar length (with mild jitter) into padded mini-batches and shuffles batch order."""
+    """Groups clips by similar length (with mild jitter) into padded mini-batches and shuffles batch order.
+
+    `order` lists the target indices of this epoch (`stratified_epoch_indices`); every target once when omitted.
+    """
+    if order is not None:
+        targets = [targets[int(i)] for i in order]
     n = len(targets)
     if batch_size <= 1:
         order = rng.permutation(n)
@@ -1555,8 +1686,15 @@ def distill_parakeet_ane_q4(
     post_canonicalize: bool = True,
     allow_tts_synthesis: bool = False,
     allow_analytical_lut_fallback: bool = False,
+    curriculum: str = "cosine",
 ) -> dict[str, Any]:
     """Runs end-to-end MLX ANE-STE self-distillation and saves the conditioned checkpoint.
+
+    `curriculum` sets how an epoch draws from the two acoustic strata, clean speech and its -52 dBFS quiet
+    copies. "cosine" follows arXiv:2509.14128v2 section 4.3: the first epoch samples the strata with the
+    temperature-balanced weights of `hierarchical_temperature_weights` (alpha = 0.2), and the weights move to
+    uniform along `cosine_curriculum_weights`, reaching it in the last epoch; an epoch keeps its size, the
+    upsampled stratum repeating clips. "none" uses every item exactly once per epoch.
 
     Order of operations, each on the output of the one before:
 
@@ -1591,6 +1729,7 @@ def distill_parakeet_ane_q4(
     )
     if eff_quiet_stride < 1:
         raise ValueError(f"quiet_train_stride must be >= 1, got {eff_quiet_stride}")
+    sampling = Curriculum(curriculum)
     resolved_guard = LnGuard(ln_guard) if ln_guard is not None else (
         LnGuard.NONE if min_alpha_l0 is None else LnGuard.L0_ONLY
     )
@@ -1623,6 +1762,11 @@ def distill_parakeet_ane_q4(
         paired = np.concatenate([clips[j], clips[j + 1]])
         if paired.size <= max_pair_samples:
             train_clips.append(paired)
+    # Acoustic stratum of every training item, in the order of `train_clips` (and so of the teacher targets).
+    stratum_ids = np.full(len(train_clips), STRATUM_CLEAN, dtype=np.int64)
+    stratum_ids[len(clips) : len(clips) + len(quiet_train)] = STRATUM_QUIET
+    stratum_sizes = {"clean": len(train_clips) - len(quiet_train), "quiet": len(quiet_train)}
+    start_weights = list(hierarchical_temperature_weights({"speech": stratum_sizes}).values())
 
     rng = np.random.default_rng(seed + 1)
     stress_clip_a = np.clip(clips[0] / max(float(np.max(np.abs(clips[0]))), 1e-6), -1.0, 1.0).astype(np.float32)
@@ -1831,13 +1975,21 @@ def distill_parakeet_ane_q4(
     stress_interval = max(1, 8 // eff_bs)
 
     t_train0 = time.perf_counter()
-    history: list[dict[str, float]] = []
+    history: list[dict[str, Any]] = []
     step_idx = 0
+    if len(targets) != len(stratum_ids):
+        raise ValueError(f"{len(targets)} teacher targets for {len(stratum_ids)} training clips")
     for ep in range(epochs):
         if ep > 0:
             kmeans_cents = refresh_kmeans_luts(params)
             q4_snaps = snap_q4_weights(params, kmeans_cents)
-        batches = _make_epoch_batches(targets, eff_bs, rng, bucket_step=16)
+        if sampling is Curriculum.COSINE:
+            stratum_weights = cosine_curriculum_weights(start_weights, ep, max(epochs - 1, 1))
+            order = stratified_epoch_indices(stratum_ids, stratum_weights, rng)
+        else:
+            stratum_weights = np.array(list(stratum_sizes.values()), dtype=np.float64) / len(stratum_ids)
+            order = None
+        batches = _make_epoch_batches(targets, eff_bs, rng, bucket_step=16, order=order)
         ep_losses: list[float] = []
         ep_kls: list[float] = []
         ep_grad_norms: list[float] = []
@@ -1892,6 +2044,7 @@ def distill_parakeet_ane_q4(
             "max_abs_residual": ep_max_abs,
             "ln_barrier_violations": int(ep_ln_violations),
             "lr": cur_lr,
+            "stratum_weights": dict(zip(stratum_sizes, (round(float(w), 6) for w in stratum_weights), strict=True)),
         }
         history.append(rec)
         cap_mlx_cache(clear=True)
@@ -1969,6 +2122,8 @@ def distill_parakeet_ane_q4(
         "quiet_rms_dbfs": QUIET_SPEECH_RMS_DBFS,
         "quiet_train_stride": eff_quiet_stride,
         "num_quiet_train_clips": len(quiet_train),
+        "curriculum": sampling.value,
+        "stratum_sizes": stratum_sizes,
         "num_norm_probe_clips": len(norm_probe_clips),
         "post_canonicalize": post_canonicalize,
         "post_distill": post_distill,
@@ -2011,6 +2166,12 @@ def add_distill_arguments(ap: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help="Include every Nth clip as a -52 dBFS quiet training copy (default: 2 for q4, 4 for q8)",
+    )
+    ap.add_argument(
+        "--curriculum",
+        choices=tuple(c.value for c in Curriculum),
+        default=Curriculum.COSINE.value,
+        help="Clean/quiet stratum sampling per epoch: cosine schedule to uniform (arXiv:2509.14128v2 4.3) or none",
     )
     ap.add_argument("--precision", choices=("q4", "q8"), default="q4", help="Student weight quantizer")
     ap.add_argument(
@@ -2056,6 +2217,7 @@ def run_distill_args(args: argparse.Namespace) -> int:
         min_alpha_l0=args.min_alpha_l0,
         ln_guard=LnGuard(args.ln_guard) if args.ln_guard is not None else None,
         optimizer_name=args.optimizer,
+        curriculum=args.curriculum,
     )
     if args.json:
         jp = Path(args.json).expanduser().resolve()
@@ -2067,6 +2229,7 @@ def run_distill_args(args: argparse.Namespace) -> int:
 __all__ = [
     "CLI_DESCRIPTION",
     "DISTILL_PROMPTS",
+    "Curriculum",
     "MuonHybridOptimizer",
     "add_distill_arguments",
     "ane_lut_ste",
@@ -2074,11 +2237,13 @@ __all__ = [
     "apply_residual_scale_gauge",
     "build_warmup_cosine_schedule",
     "compute_residual_scale_alphas",
+    "cosine_curriculum_weights",
     "distill_loss_from_targets",
     "distill_parakeet_ane_q4",
     "extract_teacher_targets",
     "fast_mlx_kmeans_group32",
     "generate_distill_corpus",
+    "hierarchical_temperature_weights",
     "load_ane_activation_luts",
     "load_distill_corpus",
     "load_teacher_targets_cache",
@@ -2089,6 +2254,7 @@ __all__ = [
     "run_distill_args",
     "save_teacher_targets_cache",
     "ste_q4_group32",
+    "stratified_epoch_indices",
     "ste_q4_kmeans",
     "ste_q8_per_row",
 ]
