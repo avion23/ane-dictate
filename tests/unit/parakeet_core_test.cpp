@@ -665,6 +665,7 @@ void test_detokenize_hesitations() {
         "er",   "Er",   "Erm,",   "äh",     "Äh,",    "ähm",   "Ähm.", "öhm",      "euh",  "Euh,",  "ehm",     "yeah",     "Yeah.",
         "year", "years","yes",    "yet",    "umbrella","uh-huh","ER",  "MM",       "5",    "kommt", "I",       "think",    "so",
         "hmmm", "human","her",    "mmm",    "...",    "summer","yeah-yeah",
+        "die",  "van",  "check",  "the",
     };
     std::vector<std::string> pieces;
     for (const auto &word : vocabulary)
@@ -728,6 +729,10 @@ void test_detokenize_hesitations() {
     check(text({"Um...", "5"}, Language::detect) == "5", "punctuated Um... before digit is still dropped as hesitation");
     check(text({"Er", "kommt", "ähm"}, Language::detect) == "Er kommt",
           "German verb marker preserves Er while dropping ähm");
+    check(text({"Um", "check", "the", "van"}, Language::detect) == "check the van",
+          "English 'van' does not misclassify utterance as Dutch and drop hesitation stripping");
+    check(text({"Um", "the", "die"}, Language::detect) == "the die",
+          "English 'die' does not misclassify utterance as German and drop hesitation stripping");
 }
 
 void write_named_safetensors_f16(const std::filesystem::path &path,

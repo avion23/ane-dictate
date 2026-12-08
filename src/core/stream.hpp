@@ -225,7 +225,8 @@ class LiveStream {
     size_t judged_end_ = 0;
     size_t rest_since_ = 0;
     double floor_rms_ = 0.0;
-    double floor_cap_ = 0.0; // the most floor_rms_ may rise to while the pause lasts
+    double floor_cap_ = 0.0;  // the most floor_rms_ may rise to while the pause lasts
+    double speech_rms_ = 0.0; // AC RMS of the last spoken words for noisy-room pause gating
     size_t unaligned_ticks_ = 0; // transcripts in a row without the committed anchor
     Phase phase_ = Phase::listening;
     bool active_speech_ = true; // the last planned tick was not in a word pause

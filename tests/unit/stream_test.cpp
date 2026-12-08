@@ -1413,9 +1413,13 @@ int main() {
         expect(ls.agreement().pending.empty() ? "empty" : "held", "empty", "noisy tail: zero held pending words");
         expect(ls.agreement().open_tail ? "open" : "closed", "open", "noisy tail: sentence period held until 900 ms");
 
-        // Drive past 2.8 s (>= 900 ms past 1.6 s): '.' closes and LiveStream settles on the -35 dBFS noise floor.
+        expect(ls.phase() == LiveStream::Phase::paused ? "paused" : "other", "paused",
+               "noisy tail: stays in Phase::paused during 300..899 ms noisy pause");
+
+        // Drive past 2.8 s (>= 900 ms past 1.6 s): '.' closes from cached hypothesis with ZERO extra ANE passes!
         const auto at_utt_pause = drive(ls, audio, sr * 22 / 10, sr * 30 / 10, model);
         expect(at_utt_pause.typed, ".", "noisy tail: period commits once >= 900 ms wordless audio passes");
+        expect(at_utt_pause.evals, 0, "noisy tail: 300..900 ms noisy pause + period settle costs zero ANE passes");
         expect(ls.phase() == LiveStream::Phase::settled || ls.phase() == LiveStream::Phase::idle ? "settled" : "speech",
                "settled", "noisy tail: enters Phase::settled/idle in -35 dBFS room");
 

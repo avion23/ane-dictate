@@ -463,13 +463,13 @@ bool has_german_or_dutch_markers(const std::vector<std::string> &raw_words) {
             continue;
         const std::string_view stem(low.data(), w.size());
         for (const std::string_view kw :
-             {"der",         "die",     "das",    "und",   "wir",   "ich",    "nicht",  "uhr",         "mit",
-              "von",         "auf",     "dem",    "den",   "ein",   "eine",   "morgen", "heute",       "bitte",
-              "bitten",      "sagte",   "treffen","bevor", "neue",  "bahnhof","ist",    "sind",        "hat",
-              "haben",       "wird",    "kann",   "muss",  "soll",  "kommt",  "geht",   "macht",       "sagt",
-              "gibt",        "dein",    "unser",  "aber",  "oder",  "wenn",   "weil",   "noch",        "schon",
-              "jetzt",       "auch",    "sehr",   "nein",  "danke", "hallo",  "zwei",   "drei",        "vier",
-              "sechs",       "sieben",  "acht",   "neun",  "zehn",  "halb",   "het",    "een",         "van",
+             {"der",         "das",     "und",    "wir",   "ich",   "nicht",  "uhr",    "mit",         "von",
+              "auf",         "dem",     "den",    "ein",   "eine",  "morgen", "heute",  "bitte",       "bitten",
+              "sagte",       "treffen", "bevor",  "neue",  "bahnhof","ist",   "sind",   "hat",         "haben",
+              "wird",        "kann",    "muss",   "soll",  "kommt", "geht",   "macht",  "sagt",        "gibt",
+              "dein",        "unser",   "aber",   "oder",  "wenn",  "weil",   "noch",   "schon",       "jetzt",
+              "auch",        "sehr",    "nein",   "danke", "hallo", "zwei",   "drei",   "vier",        "sechs",
+              "sieben",      "acht",    "neun",   "zehn",  "halb",  "het",    "een",
               "voor",        "naar",    "maar",   "niet",  "zijn",  "heeft",  "hebben", "moet",        "komt",
               "gaat",        "goed",    "kantoor","vergadering", "goedemorgen"}) {
             if (stem == kw)

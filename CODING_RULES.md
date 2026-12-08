@@ -1,33 +1,34 @@
-# CODING_RULES.md — Systems & Data-Oriented Design Charter
+# CODING_RULES.md — Systems & Data-Oriented Engineering Rules
 
-Shared engineering invariants across `ane-dictate` and `ane-dictate-ios`, enforced mechanically by CTest (`tests/python/test_coding_rules.py`) and `./scripts/test.sh`.
+Shared engineering rules across `ane-dictate` and `ane-dictate-ios`, mechanically enforced by `tests/python/test_coding_rules.py`.
 
-## 1. Existence & Deletion First
-- Every type, state field, abstraction layer, and CLI flag must justify its existence by a concrete invariant violation, wrong output, or missed deadline if deleted.
-- Delete superseded or dead paths immediately rather than retaining dormant branches (e.g., no `FP32` `cpu_head.safetensors` export, no `FP32` ANE IOSurface copies, no `FP16`-only CoreML encoder export).
+## 1. Minimal Scope & Zero Mutable Globals
+- Keep every type, function, and state variable at the narrowest lexical, class, or translation-unit scope required.
+- Mutable global and file-scope variables are forbidden; pass explicit state structs or single-owner context values.
+- Every symbol and state field must prevent a concrete wrong output, violated invariant, or missed real-time deadline; delete unused or superseded code outright.
 
-## 2. Physical-Border Module DAG
-Folders map 1-to-1 onto physical OS, hardware, and ABI boundaries. Dependencies flow strictly downward:
-1. `src/core/`: Pure C++17 domain types, PCM I/O, wait-free SPSC ring, sample window, `LiveStream` FSM, and transcript assembly (`0` Apple framework, GPU, or ANE headers).
-2. `src/ane/`: Portable NEON binary16 conversions & 4x4 block transpose (`fp16`), strict `SafetensorsFile` (`safetensors`), canonical `MILBlob v2` packer (`mil_blob`), and MIL 1.3 IR emitter (`mil_ir`). `fp16` and `safetensors` remain 100% iOS-safe (`0` `_ANE*` symbols).
-3. `src/asr/`: NEON SDOT INT8 GEMV (`int8_gemv`), quiet-point long-audio chunker (`long_audio`), Parakeet TDT (`parakeet/`), and Whistle (`whistle/`) behind `Transcriber` (`0` includes from `platform/`, `daemon/`, or `cli/`).
-4. `src/platform/` & `src/daemon/`: macOS CoreAudio, CGEventTap, AppKit HUD, Unix domain socket IPC, and `kqueue` reactor.
-5. `src/cli/`: Composition root (`ane-dictate` binary).
+## 2. Explicit Finite State Machines & Exhaustive `switch`
+- Model stateful lifecycles (`LiveStream`, `SessionFsm`) as explicit value-type finite state machines (`(State, Event) -> (NextState, Effect)`) using exhaustive `switch` statements over `enum class` states and events (zero `-Wswitch` catch-all masks, zero shadow booleans).
+- Inject monotonic timestamps/sample counts as data rather than reading ambient wall clocks inside state transitions.
 
-## 3. Data-Oriented Design & Small Regular Interfaces
-- Organize hot-path state as contiguous flat arrays (`std::vector<T>`, `std::array<T, N>`, pre-sized scratch structs `MelScratch`, `Subsampling::Scratch`, `PredictorCache`) owned by a single value/instance.
-- Zero heap allocations, file stats, or regex compilations inside real-time audio callbacks or per-frame encoder/decoder loops.
-- Pass small PODs (`<= 64` bytes) by value and non-owning slices via pointers/spans; keep public headers minimal (`<= 8` entry points per boundary) with cold-path config/JSON parsing split from hot-path execution (`vocab_config` vs. `hotwords`).
+## 3. Lean Regular Interfaces & Downward Module DAG
+- Keep public boundary headers small and regular (`<= 8` entry points per module boundary), separating cold-path parsing/configuration from hot-path execution.
+- Dependencies flow strictly downward across physical OS and hardware boundaries:
+  1. `src/core/`: Pure C++17 domain types, PCM I/O, wait-free SPSC ring, sample window, and `LiveStream` FSM (`0` Apple framework, GPU, or ANE headers).
+  2. `src/ane/`: Portable NEON binary16 conversions, strict `SafetensorsFile`, `MILBlob v2`, and MIL IR emitter (`fp16` and `safetensors` carry `0` private `_ANE*` symbols).
+  3. `src/asr/`: NEON SDOT INT8 GEMV, long-audio chunker, and ASR decoders behind `Transcriber` (`0` includes from `platform/`, `daemon/`, or `cli/`).
+  4. `src/platform/` & `src/daemon/`: macOS audio/event/HUD adapters, Unix socket IPC, and `kqueue` reactor.
+  5. `src/cli/`: Composition root.
 
-## 4. Explicit Finite State Machines & Clock Injection
-- Model stateful lifecycles (`LiveStream`, `SessionFsm`) as explicit value-type state machines with exhaustive `switch` statements over `enum class` states/events (zero `-Wswitch` catch-alls, zero shadow booleans).
-- Pass monotonic timestamps in as data rather than reading ambient clocks inside pure state transitions.
+## 4. Value Semantics vs. Explicit Ownership Transfer
+- Pass small plain data (`<= 64` bytes) and non-owning spans/views by value.
+- Transfer single ownership explicitly (`std::move`) for large buffers, models, and contiguous pre-sized scratch structs (`MelScratch`, `Subsampling::Scratch`, `PredictorCache`).
+- Zero heap allocations, file stats, or regex compilations inside real-time audio callbacks or per-frame loops.
 
-## 5. Lock-Free Queue-First Concurrency
-- **Zero locks or blocking primitives in `src/`:** `std::mutex`, `std::recursive_mutex`, `std::shared_mutex`, `std::lock_guard`, `std::unique_lock`, `std::condition_variable`, `pthread_mutex_t`, `os_unfair_lock`, and `dispatch_semaphore_t` are forbidden.
-- Use single-owner event loops (`kqueue` / serial dispatch queues), wait-free SPSC audio rings (`SpscQueue`), and explicit non-blocking overflow policies (latest-wins, priority-coalesce, or immediate `try_push() == false` load-shedding—never blocking backpressure).
+## 5. Small Bounded Queues Over Locks
+- **Zero locks or blocking primitives:** `std::mutex`, `std::recursive_mutex`, `std::shared_mutex`, `std::lock_guard`, `std::unique_lock`, `std::condition_variable`, `pthread_mutex_t`, `os_unfair_lock`, and `dispatch_semaphore_t` are forbidden.
+- Transfer data across threads via small bounded wait-free SPSC queues (`SpscQueue`) and single-owner event loops (`kqueue` / serial dispatch queues) with explicit non-blocking overflow policies (latest-wins, priority-coalesce, or immediate drop).
 
-## 6. Numerical Precision by Hardware Role
-- **Disk weights:** `Q8` (INT8), `Q4` (4-bit LUT), or `FP16` (`cpu_head.safetensors` is strictly `F16`; `MILBlob v2` enforces `< 2^32 - 1` bytes for `aned`).
-- **ANE IOSurfaces (`paoloanzn/ane-native` & CoreML):** Strictly planar `(1, C, 1, T)` IEEE binary16 (`ANE_FP16` / `MLMultiArrayDataTypeFloat16`). Convert `float <-> uint16_t` via NEON (`to_f16_bits`, `transpose_planar_f16_bits_to_row_checked`) outside `IOSurfaceLock` with explicit `Inf`/`NaN` ingress/egress rejection, then transfer raw binary16 via `write_f16` / `read_f16`.
-- **CPU reductions:** Keep `FP32` strictly in registers/scratch buffers where numerical conditioning requires it (STFT power, Welford `per_feature` variance, LayerNorm, softmax, LSTM/TDT joint accumulation).
+## 6. Numerical Precision & Mechanical Verification
+- Keep disk/ANE/CPU roles explicit: quantized or `F16` disk tensors, planar `(1, C, 1, T)` IEEE binary16 ANE IOSurfaces with NEON `Inf`/`NaN` boundary checks, and `FP32` CPU reductions where conditioning requires it (STFT power, Welford variance, LayerNorm, softmax, recurrent/joint accumulation).
+- Compile cleanly under warnings-as-errors and run shell scripts under `set -euo pipefail` with zero `|| true` silent fallbacks.

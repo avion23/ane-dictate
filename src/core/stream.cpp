@@ -450,6 +450,7 @@ void LiveStream::settle(const float *window, size_t window_len, std::string &set
         append_hud_committed(settled_text);
     }
     decidedness_ = 1.f;
+    speech_rms_ = 0.0;
     phase_ = Phase::settled;
     const size_t tail = std::min(window_len, utterance_pause);
     judged_end_ = offset_ + window_len;
@@ -492,6 +493,7 @@ void LiveStream::rest(const float *window, size_t window_len) {
         clear_words(agreement_);
         last_words_.clear();
         decidedness_ = 1.f;
+        speech_rms_ = 0.0;
         tail_dropped_ = false;
         phase_ = Phase::idle;
     }
@@ -569,8 +571,20 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
             return {Action::run_words, 0, 0, false};
         }
         if (phase_ == Phase::paused) {
+            const auto dropped_below_speech = [&](size_t span) {
+                if (speech_rms_ <= 0.0 || last_words_.empty())
+                    return false;
+                const size_t word_end = std::min(last_words_.back().end_sample, window_len);
+                if (window_len - word_end < span || window_len < span)
+                    return false;
+                constexpr double model_pause_drop_ratio = 0.45;
+                const double cap = model_pause_drop_ratio * speech_rms_;
+                return ac_level(window + word_end, window_len - word_end) <= cap &&
+                       ac_level(window + (window_len - span), span) <= cap &&
+                       (unheard == 0 || ac_level(window + eval_rel, unheard) <= cap);
+            };
             if (eval_rel > 0 && !last_words_.empty() && window_len >= last_words_.back().end_sample + utterance_pause &&
-                unheard_quiet(window, window_len)) {
+                (unheard_quiet(window, window_len) || dropped_below_speech(utterance_pause))) {
                 if (!need_punct_pass) {
                     settle(window, window_len, settled_text);
                     return {};
@@ -578,7 +592,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
                 active_speech_ = false;
                 return {Action::run_words, 0, 0, false};
             }
-            if (paused_for(word_pause))
+            if (paused_for(word_pause) || dropped_below_speech(word_pause))
                 return {};
             phase_ = Phase::speech;
         }
@@ -655,6 +669,10 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
             speech_rms = std::max(speech_rms,
                                   ac_level(window + timed[k].start_sample, timed[k].end_sample - timed[k].start_sample));
     }
+    if (speech_rms > 0.0)
+        speech_rms_ = speech_rms;
+    else if (timed.empty())
+        speech_rms_ = 0.0;
     const size_t last_word_end = !timed.empty() ? timed.back().end_sample : window_len;
     const size_t trailing_wordless = window_len - last_word_end;
     const auto tail_dropped_below_speech = [&](size_t span) {
@@ -728,6 +746,7 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
     // with all words and trailing punctuation committed enters Phase::settled so loud ambient rooms stop polling ANE.
     if (model_utterance_paused && agreement_.pending.empty() && !agreement_.open_tail && !tail_dropped_) {
         decidedness_ = 1.f;
+        speech_rms_ = 0.0;
         phase_ = Phase::settled;
         const size_t tail_span = std::min(window_len, utterance_pause);
         judged_end_ = offset_ + window_len;
