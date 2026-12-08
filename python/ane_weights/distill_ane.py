@@ -55,6 +55,7 @@ from ane_weights.parakeet_ref import (
     _lstm_pred_step,
     _rel_shift,
     _silu,
+    build_right_context_attn_mask,
     cap_mlx_cache,
     relative_positions_mlx,
 )
@@ -80,6 +81,7 @@ from ane_weights.safetensors_io import (
     resolve_safetensors_path,
     save_safetensors_numpy,
 )
+from ane_weights.tdt_loss import tdt_joint_utterance_loss
 from ane_weights.transforms import (
     apply_algebraic_gauges,
     apply_fix_pipeline,
@@ -873,6 +875,8 @@ def extract_teacher_targets(
         t_steps: list[int] = []
         pred_vecs: list[np.ndarray] = []
         t_logits: list[np.ndarray] = []
+        target_tokens: list[int] = []
+        lattice_pred_vecs: list[np.ndarray] = [s_pred_vec.copy()]
         step = 0
         symbols = 0
         while step < sup_t:
@@ -881,6 +885,7 @@ def extract_teacher_targets(
                 s_pred_vec, sh_s, sc_s = _lstm_pred_step(
                     embed_row, sh_s, sc_s, s_wx_list, s_wh_list, s_b_list, s_pred_w, s_pred_b
                 )
+                lattice_pred_vecs.append(s_pred_vec.copy())
                 stale = False
             hidden = np.maximum(enc_np[step] + pred_vec, 0.0)
             logits = out_w @ hidden + out_b
@@ -891,6 +896,7 @@ def extract_teacher_targets(
             dur_idx = int(np.argmax(logits[VOCAB + 1 :]))
             skip = DURATIONS[dur_idx]
             if tok_id != BLANK_ID:
+                target_tokens.append(tok_id)
                 embed_row = embed_np[tok_id]
                 stale = True
             advance = 1 if (tok_id == BLANK_ID and skip == 0) else skip
@@ -917,6 +923,15 @@ def extract_teacher_targets(
             h23_np = np.clip(h23_np, -FP16_MAX, FP16_MAX).astype(target_dtype)
             pv_np = np.clip(pv_np, -FP16_MAX, FP16_MAX).astype(target_dtype)
 
+        if stale:
+            _, _, _ = _lstm_pred_step(embed_row, h_s, c_s, wx_list, wh_list, b_list, pred_w, pred_b)
+            s_pred_vec, sh_s, sc_s = _lstm_pred_step(
+                embed_row, sh_s, sc_s, s_wx_list, s_wh_list, s_b_list, s_pred_w, s_pred_b
+            )
+            lattice_pred_vecs.append(s_pred_vec.copy())
+        lat_pv_np = np.stack(lattice_pred_vecs).astype(np.float32)
+        if compact_fp16:
+            lat_pv_np = np.clip(lat_pv_np, -FP16_MAX, FP16_MAX).astype(target_dtype)
         rec: dict[str, Any] = {
             "sub_feat": np.ascontiguousarray(sub_np),
             "t_len": t_len,
@@ -925,6 +940,8 @@ def extract_teacher_targets(
             "teacher_h23": np.ascontiguousarray(h23_np),
             "step_t": np.asarray(t_steps, dtype=np.int32),
             "pred_vecs": np.ascontiguousarray(pv_np),
+            "target_tokens": np.asarray(target_tokens, dtype=np.int32),
+            "lattice_pred_vecs": np.ascontiguousarray(lat_pv_np),
         }
         if top_k is not None:
             tok_idx, tok_vals, dur_vals = _pack_topk_teacher_logits(lg_np, top_k)
@@ -1169,6 +1186,7 @@ def ane_student_forward(
     q4_set: set[str],
     valid_mask: mx.array | None = None,
     attn_mask: mx.array | None = None,
+    right_context_frames: int | None = None,
     ln_barrier_limit: float = 10000.0,
     headroom_abs_limit: float = 64.0,
     ln_guard: LnGuard = LnGuard.NONE,
@@ -1232,7 +1250,11 @@ def ane_student_forward(
         p_proj = mx.matmul(pos, lp["pos_w"].T).reshape(1, 2 * t_len - 1, HEADS, HEAD_DIM).transpose(0, 2, 1, 3)
         ac = mx.matmul((q_r + lp["pos_u"]).transpose(0, 2, 1, 3), k.swapaxes(-2, -1)) * (1.0 / math.sqrt(HEAD_DIM))
         bd = _rel_shift(mx.matmul((q_r + lp["pos_v"]).transpose(0, 2, 1, 3), p_proj.swapaxes(-2, -1)), t_len)
-        scores = ac + bd if attn_mask is None else (ac + bd + attn_mask)
+        eff_mask = attn_mask
+        if right_context_frames is not None:
+            rc_mask = build_right_context_attn_mask(t_len, right_context_frames, ac.dtype)
+            eff_mask = rc_mask if eff_mask is None else (eff_mask + rc_mask)
+        scores = ac + bd if eff_mask is None else (ac + bd + eff_mask)
         o = mx.matmul(mx.softmax(scores, axis=-1), v).transpose(0, 2, 1, 3).reshape(b_sz, t_len, D_MODEL)
         x2 = x1 + mx.matmul(o, _quant_ste_op(f"l{i}_att_out", lp["att_out_w"] * a_i, snaps, q8_set, q4_set).T)
 
@@ -1243,7 +1265,7 @@ def ane_student_forward(
         g = pa * ane_lut_ste(pb, sig_lut_mx, mx.sigmoid)
         if vm3 is not None:
             g = g * vm3
-        z = _dw_conv1d(g, lp["dw_w"], lp["dw_b"])
+        z = _dw_conv1d(g, lp["dw_w"], lp["dw_b"], right_context_frames=right_context_frames)
         z_act = ane_lut_ste(z, silu_lut_mx, _silu)
         x3 = x2 + mx.matmul(z_act, _quant_ste_op(f"l{i}_pw2", lp["pw2_w"] * a_i, snaps, q8_set, q4_set).T)
 
@@ -1351,6 +1373,15 @@ def _collate_target_batch(
         batch["tok_topk_idx"] = mx.array(topk_idx_pad)
         batch["tok_topk_logits"] = mx.array(topk_val_pad)
         batch["dur_logits"] = mx.array(dur_pad)
+    if all("target_tokens" in it and "lattice_pred_vecs" in it for it in items):
+        batch["lattice_items"] = [
+            (
+                max(1, min(int(it["t_len"]), int(it.get("supervise_t", it["t_len"])))),
+                np.asarray(it["target_tokens"], dtype=np.int32),
+                mx.array(np.asarray(it["lattice_pred_vecs"], dtype=np.float32)),
+            )
+            for it in items
+        ]
     return batch
 
 
@@ -1359,6 +1390,42 @@ class Curriculum(StrEnum):
 
     COSINE = "cosine"  # temperature-balanced start, cosine transition to uniform over the strata
     NONE = "none"  # every training item exactly once per epoch
+
+
+class TrainScope(StrEnum):
+    """Trainable parameter scope to prevent 600M-parameter overfitting on compact corpora."""
+
+    FULL = "full"  # all 24 FastConformer blocks + pre_encode + joint.enc (for >= 500h corpora)
+    HEAD_AND_TOP4 = "head_and_top4"  # layers 20..23 + joint.enc
+    ATTENTION_CONV_HEAD = "attention_conv_head"  # self_attn + conv + norms across all layers + joint.enc (FFNs frozen)
+
+
+def mask_grads_for_train_scope(grads: dict[str, Any], scope: TrainScope) -> dict[str, Any]:
+    """Zeros gradients on frozen submodules according to `scope`."""
+    if scope is TrainScope.FULL:
+        return grads
+    out = dict(grads)
+    if scope is TrainScope.HEAD_AND_TOP4:
+        out["sub_out_w"] = mx.zeros_like(grads["sub_out_w"])
+        out["sub_out_b"] = mx.zeros_like(grads["sub_out_b"])
+        new_layers = []
+        for idx, lg in enumerate(grads["layers"]):
+            if idx < LAYERS - 4:
+                new_layers.append({k: mx.zeros_like(v) for k, v in lg.items()})
+            else:
+                new_layers.append(lg)
+        out["layers"] = new_layers
+        return out
+    if scope is TrainScope.ATTENTION_CONV_HEAD:
+        out["sub_out_w"] = mx.zeros_like(grads["sub_out_w"])
+        out["sub_out_b"] = mx.zeros_like(grads["sub_out_b"])
+        ffn_keys = {"ff1_w1", "ff1_w2", "ff2_w1", "ff2_w2"}
+        out["layers"] = [
+            {k: (mx.zeros_like(v) if k in ffn_keys else v) for k, v in lg.items()}
+            for lg in grads["layers"]
+        ]
+        return out
+    raise ValueError(f"Unsupported TrainScope: {scope}")
 
 
 # arXiv:2509.14128v2 section 4.3: the within-group corpus temperature and the language temperature of the
@@ -1533,6 +1600,8 @@ def distill_loss_from_targets(
     headroom_weight: float = 1e-3,
     kl_temp: float = 1.5,
     ln_guard: LnGuard = LnGuard.NONE,
+    right_context_frames: int | None = None,
+    tdt_lattice_weight: float = 0.0,
     joint_norm_anchor_weight: float = 0.0,
     target_joint_enc_norm: float | None = None,
 ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array]]:
@@ -1552,6 +1621,7 @@ def distill_loss_from_targets(
         q4_set=q4_set,
         valid_mask=vm,
         attn_mask=batch["attn_mask"],
+        right_context_frames=right_context_frames,
         ln_barrier_limit=ln_barrier_limit,
         headroom_abs_limit=headroom_abs_limit,
         ln_guard=ln_guard,
@@ -1590,6 +1660,19 @@ def distill_loss_from_targets(
         + ln_barrier_weight * (ln_pen / b_scale)
         + headroom_weight * (hr_pen / b_scale)
     )
+    if tdt_lattice_weight > 0.0 and "lattice_items" in batch:
+        lat_losses = [
+            tdt_joint_utterance_loss(
+                enc_s[b_i, :sup_t],
+                lat_pv,
+                joint_out_w,
+                joint_out_b,
+                y_toks,
+            )
+            for b_i, (sup_t, y_toks, lat_pv) in enumerate(batch["lattice_items"])
+        ]
+        if lat_losses:
+            total = total + float(tdt_lattice_weight) * (sum(lat_losses) / float(len(lat_losses)))
     if joint_norm_anchor_weight > 0.0 and target_joint_enc_norm is not None and target_joint_enc_norm > 0.0:
         enc_fro = mx.sqrt(mx.sum(p_tree["joint_enc_w"] * p_tree["joint_enc_w"]) + 1e-12)
         total = total + float(joint_norm_anchor_weight) * ((enc_fro / float(target_joint_enc_norm) - 1.0) ** 2)
@@ -1800,6 +1883,10 @@ def distill_parakeet_ane_q4(
     live_frontier_stride: int | None = 0,
     frontier_loss_boost: float = 2.0,
     joint_norm_anchor_weight: float = 0.0,
+    tdt_lattice_weight: float = 0.0,
+    right_context_frames: int | None = None,
+    causal_step_prob: float = 0.5,
+    train_scope: str = "full",
     min_alpha_l0: float | None = None,
     ln_guard: LnGuard | None = None,
     optimizer_name: str = "adamw",
@@ -1858,8 +1945,16 @@ def distill_parakeet_ane_q4(
         raise ValueError(f"frontier_loss_boost must be finite and >= 0, got {frontier_loss_boost}")
     if not (math.isfinite(joint_norm_anchor_weight) and joint_norm_anchor_weight >= 0.0):
         raise ValueError(f"joint_norm_anchor_weight must be finite and >= 0, got {joint_norm_anchor_weight}")
+    if not (math.isfinite(tdt_lattice_weight) and tdt_lattice_weight >= 0.0):
+        raise ValueError(f"tdt_lattice_weight must be finite and >= 0, got {tdt_lattice_weight}")
+    if right_context_frames is not None and right_context_frames < 0:
+        raise ValueError(f"right_context_frames must be >= 0 or None, got {right_context_frames}")
+    if not (math.isfinite(causal_step_prob) and 0.0 <= causal_step_prob <= 1.0):
+        raise ValueError(f"causal_step_prob must lie in [0, 1], got {causal_step_prob}")
+    scope_enum = TrainScope(train_scope)
+    # Default to LnGuard.ALL from step 0 so training matches deployed CoreML ANE LayerNorm peak guards.
     resolved_guard = LnGuard(ln_guard) if ln_guard is not None else (
-        LnGuard.NONE if min_alpha_l0 is None else LnGuard.L0_ONLY
+        LnGuard.ALL if min_alpha_l0 is None else LnGuard.L0_ONLY
     )
     ln_guard = resolved_guard
     t0 = time.perf_counter()
@@ -2045,26 +2140,33 @@ def distill_parakeet_ane_q4(
     kmeans_cents = refresh_kmeans_luts(params)
     q4_snaps = snap_q4_weights(params, kmeans_cents)
 
-    def _batch_loss(p_tree: dict[str, Any], batch: dict[str, Any], snaps: dict[str, mx.array]) -> tuple[mx.array, Any]:
-        return distill_loss_from_targets(
-            p_tree,
-            batch,
-            snaps,
-            joint_out_w=joint_out_w,
-            joint_out_b=joint_out_b,
-            sig_lut_mx=sig_lut_mx,
-            silu_lut_mx=silu_lut_mx,
-            alpha_mx=alpha_mx,
-            q8_set=q8_set,
-            q4_set=q4_set,
-            ln_barrier_limit=ln_barrier_limit,
-            ln_barrier_weight=ln_barrier_weight,
-            headroom_abs_limit=headroom_abs_limit,
-            headroom_weight=headroom_weight,
-            ln_guard=ln_guard,
-            joint_norm_anchor_weight=joint_norm_anchor_weight,
-            target_joint_enc_norm=init_joint_enc_fro,
-        )
+    def _make_batch_loss(rc_frames: int | None):
+        def _loss(p_tree: dict[str, Any], batch: dict[str, Any], snaps: dict[str, mx.array]) -> tuple[mx.array, Any]:
+            return distill_loss_from_targets(
+                p_tree,
+                batch,
+                snaps,
+                joint_out_w=joint_out_w,
+                joint_out_b=joint_out_b,
+                sig_lut_mx=sig_lut_mx,
+                silu_lut_mx=silu_lut_mx,
+                alpha_mx=alpha_mx,
+                q8_set=q8_set,
+                q4_set=q4_set,
+                ln_barrier_limit=ln_barrier_limit,
+                ln_barrier_weight=ln_barrier_weight,
+                headroom_abs_limit=headroom_abs_limit,
+                headroom_weight=headroom_weight,
+                ln_guard=ln_guard,
+                right_context_frames=rc_frames,
+                tdt_lattice_weight=tdt_lattice_weight,
+                joint_norm_anchor_weight=joint_norm_anchor_weight,
+                target_joint_enc_norm=init_joint_enc_fro,
+            )
+        return _loss
+
+    _batch_loss = _make_batch_loss(None)
+    _causal_batch_loss = _make_batch_loss(right_context_frames) if right_context_frames is not None else None
 
     def _stress_loss(
         p_tree: dict[str, Any],
@@ -2108,6 +2210,8 @@ def distill_parakeet_ane_q4(
         optimizer = optim.AdamW(learning_rate=schedule, weight_decay=1e-5)
 
     vg_raw = mx.value_and_grad(_batch_loss)
+    vg_causal_raw = mx.value_and_grad(_causal_batch_loss) if _causal_batch_loss is not None else None
+    use_compile_vg = tdt_lattice_weight <= 0.0
     if stress_targets is not None:
         vg_stress_raw = mx.value_and_grad(_stress_loss)
         stress_batch = _collate_target_batch(stress_targets, bucket_step=16)
@@ -2118,17 +2222,21 @@ def distill_parakeet_ane_q4(
 
     @partial(mx.compile, inputs=[params, optimizer.state], outputs=[params, optimizer.state])
     def compiled_opt_step(grads_in: dict[str, Any]) -> mx.array:
-        clipped, g_norm = optim.clip_grad_norm(grads_in, max_norm=max_grad_norm)
+        scoped = mask_grads_for_train_scope(grads_in, scope_enum)
+        clipped, g_norm = optim.clip_grad_norm(scoped, max_norm=max_grad_norm)
         optimizer.update(params, clipped)
         return g_norm
 
-    compiled_vg_cache: dict[tuple[int, int, int], Any] = {}
+    compiled_vg_cache: dict[tuple[int, int, int, bool], Any] = {}
 
-    def _get_compiled_vg(b_sz: int, t_b: int, s_b: int) -> Any:
-        key = (b_sz, t_b, s_b)
+    def _get_compiled_vg(b_sz: int, t_b: int, s_b: int, use_causal: bool = False) -> Any:
+        target_vg = vg_causal_raw if (use_causal and vg_causal_raw is not None) else vg_raw
+        if not use_compile_vg:
+            return target_vg
+        key = (b_sz, t_b, s_b, bool(use_causal and vg_causal_raw is not None))
         fn = compiled_vg_cache.get(key)
         if fn is None:
-            fn = mx.compile(vg_raw)
+            fn = mx.compile(target_vg)
             compiled_vg_cache[key] = fn
         return fn
 
@@ -2163,7 +2271,12 @@ def distill_parakeet_ane_q4(
             if step_idx > 0 and step_idx % snap_interval == 0:
                 q4_snaps = snap_q4_weights(params, kmeans_cents)
             b_cur = int(batch["sub_feat"].shape[0])
-            vg_fn = _get_compiled_vg(b_cur, int(batch["t_bucket"]), int(batch["s_bucket"]))
+            use_causal_step = bool(
+                right_context_frames is not None and float(rng.random()) < float(causal_step_prob)
+            )
+            vg_fn = _get_compiled_vg(
+                b_cur, int(batch["t_bucket"]), int(batch["s_bucket"]), use_causal=use_causal_step
+            )
             (loss_val, (kl_val, max_sx2, max_abs)), grads = vg_fn(params, batch, q4_snaps)
             if compiled_stress_vg is not None and step_idx % stress_interval == 0:
                 (s_pen, (s_sx2, s_abs)), s_grads = compiled_stress_vg(params, stress_batch, q4_snaps)
@@ -2290,6 +2403,10 @@ def distill_parakeet_ane_q4(
         "num_live_frontier_clips": len(frontier_pairs),
         "frontier_loss_boost": frontier_loss_boost,
         "joint_norm_anchor_weight": joint_norm_anchor_weight,
+        "tdt_lattice_weight": tdt_lattice_weight,
+        "right_context_frames": right_context_frames,
+        "causal_step_prob": causal_step_prob,
+        "train_scope": scope_enum.value,
         "num_norm_probe_clips": len(norm_probe_clips),
         "post_canonicalize": post_canonicalize,
         "post_distill": post_distill,
@@ -2358,6 +2475,30 @@ def add_distill_arguments(ap: argparse.ArgumentParser) -> None:
         help="Penalty anchoring ||joint.enc.weight||_F to canonical acoustic-to-LM energy ratio during retraining",
     )
     ap.add_argument(
+        "--tdt-lattice-weight",
+        type=float,
+        default=0.0,
+        help="Weight on exact TDT transducer forward-backward lattice marginal loss (0 disables)",
+    )
+    ap.add_argument(
+        "--right-context-frames",
+        type=int,
+        default=None,
+        help="Bounded future right-context lookahead in 80 ms frames for stochastic causal masking (e.g. 2)",
+    )
+    ap.add_argument(
+        "--causal-step-prob",
+        type=float,
+        default=0.5,
+        help="Fraction of training batches using bounded right-context masking when --right-context-frames is set",
+    )
+    ap.add_argument(
+        "--train-scope",
+        choices=tuple(s.value for s in TrainScope),
+        default=TrainScope.FULL.value,
+        help="Trainable submodule scope (full, head_and_top4, attention_conv_head)",
+    )
+    ap.add_argument(
         "--curriculum",
         choices=tuple(c.value for c in Curriculum),
         default=Curriculum.COSINE.value,
@@ -2408,6 +2549,10 @@ def run_distill_args(args: argparse.Namespace) -> int:
         live_frontier_stride=args.live_frontier_stride,
         frontier_loss_boost=args.frontier_loss_boost,
         joint_norm_anchor_weight=args.joint_norm_anchor,
+        tdt_lattice_weight=args.tdt_lattice_weight,
+        right_context_frames=args.right_context_frames,
+        causal_step_prob=args.causal_step_prob,
+        train_scope=args.train_scope,
         min_alpha_l0=args.min_alpha_l0,
         ln_guard=LnGuard(args.ln_guard) if args.ln_guard is not None else None,
         optimizer_name=args.optimizer,
@@ -2424,6 +2569,8 @@ __all__ = [
     "CLI_DESCRIPTION",
     "DISTILL_PROMPTS",
     "Curriculum",
+    "TrainScope",
+    "mask_grads_for_train_scope",
     "MULTILINGUAL_INTERROGATIVE_PROMPTS",
     "MuonHybridOptimizer",
     "add_distill_arguments",

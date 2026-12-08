@@ -491,6 +491,35 @@ LIVE_RIGHT_FADE_MS = 25.0
 LIVE_PAD_SIL_MS = 240.0
 
 
+def apply_mems_mic_profile(
+    rng: np.random.Generator,
+    x: np.ndarray,
+    *,
+    fs: int = RATE,
+) -> np.ndarray:
+    """Simulates MacBook / iPhone MEMS microphone frequency response (HPF roll-off + 4.5 kHz presence peak)."""
+    from scipy.signal import butter, iirpeak, sosfilt
+
+    arr = _mono(x, "apply_mems_mic_profile")
+    if fs <= 0:
+        raise ValueError(f"fs must be > 0, got {fs}")
+    hp_hz = float(rng.uniform(85.0, 135.0))
+    sos_hp = butter(2, hp_hz / (0.5 * fs), btype="highpass", output="sos")
+    y = sosfilt(sos_hp, arr).astype(np.float32)
+    peak_hz = min(float(rng.uniform(3600.0, 5200.0)), 0.44 * fs)
+    b_pk, a_pk = iirpeak(peak_hz / (0.5 * fs), Q=float(rng.uniform(1.8, 3.2)))
+    gain = float(rng.uniform(0.18, 0.42))
+    from scipy.signal import lfilter
+
+    resonant = lfilter(b_pk, a_pk, y).astype(np.float32)
+    mixed = y + gain * resonant
+    in_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+    out_rms = float(np.sqrt(np.mean(mixed * mixed) + 1e-12))
+    if out_rms > 1e-9:
+        mixed = mixed * (in_rms / out_rms)
+    return np.clip(mixed, -_PEAK_CEILING, _PEAK_CEILING).astype(np.float32)
+
+
 def conditioned_live_window(
     x: np.ndarray,
     *,
@@ -576,6 +605,7 @@ __all__ = [
     "active_span",
     "apply_condition",
     "apply_condition_pair",
+    "apply_mems_mic_profile",
     "cafe_babble_mix",
     "condition_for_index",
     "convolve_reverb",

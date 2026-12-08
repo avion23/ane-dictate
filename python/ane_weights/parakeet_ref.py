@@ -77,16 +77,43 @@ def _silu(x: mx.array) -> mx.array:
     return x * mx.sigmoid(x)
 
 
-def _dw_conv1d(g: mx.array, dw_w: mx.array, dw_b: mx.array) -> mx.array:
-    """JVP/VJP-differentiable 1D depthwise conv (kernel=9, stride=1, padding=4, groups=D_MODEL)."""
+def _dw_conv1d(
+    g: mx.array,
+    dw_w: mx.array,
+    dw_b: mx.array,
+    *,
+    right_context_frames: int | None = None,
+) -> mx.array:
+    """JVP/VJP-differentiable 1D depthwise conv (kernel=9, stride=1, padding=4, groups=D_MODEL).
+
+    When `right_context_frames` is set (causal/bounded-lookahead training), future taps `k > pad + R` are
+    omitted so conv blocks cannot rely on lookahead beyond `right_context_frames` (80 ms/frame).
+    """
     pad = (KERNEL - 1) // 2
     t = g.shape[1]
     gp = mx.pad(g, [(0, 0), (pad, pad), (0, 0)])
     wf = dw_w[:, :, 0]
+    max_k = KERNEL if right_context_frames is None else min(KERNEL, pad + 1 + max(0, int(right_context_frames)))
     acc = dw_b
-    for k in range(KERNEL):
+    for k in range(max_k):
         acc = acc + gp[:, k : k + t, :] * wf[:, k]
     return acc
+
+
+def build_right_context_attn_mask(
+    t_len: int,
+    right_context_frames: int,
+    dtype: mx.Dtype = mx.float32,
+) -> mx.array:
+    """Additive `(1, 1, T, T)` self-attention mask blocking future keys `j > i + right_context_frames`."""
+    if t_len < 1:
+        raise ValueError(f"t_len must be >= 1, got {t_len}")
+    if right_context_frames < 0:
+        raise ValueError(f"right_context_frames must be >= 0, got {right_context_frames}")
+    idx = np.arange(t_len, dtype=np.int32)
+    blocked = (idx[None, :] - idx[:, None]) > int(right_context_frames)
+    mask = np.where(blocked, np.float32(-1e4), np.float32(0.0))[None, None, :, :]
+    return mx.array(mask, dtype=dtype)
 
 
 def relative_positions_mlx(t: int, dtype: mx.Dtype = mx.float32) -> mx.array:

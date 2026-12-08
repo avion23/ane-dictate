@@ -387,6 +387,98 @@ def audit_corpora(
     }
 
 
+# Zero-WH-word declarative rising-intonation questions across 6 languages (prosody-only `?` disambiguation).
+RISING_DECLARATIVE_INTERROGATIVES: dict[str, tuple[str, ...]] = {
+    "en": (
+        "You already pushed the hotfix to main?",
+        "The backup finished before midnight?",
+        "We are shipping version one tomorrow morning?",
+    ),
+    "de": (
+        "Das Paket ist heute schon um 14:30 Uhr angekommen?",
+        "Ihr habt den Bericht schon an den Kunden geschickt?",
+    ),
+    "fr": (
+        "Vous avez déjà envoyé la mise à jour au serveur?",
+        "La réunion commence vraiment à 16h30?",
+    ),
+    "es": (
+        "¿Ya terminaron la migración de la base de datos?",
+        "¿El vuelo sale de la puerta diecinueve?",
+    ),
+    "it": (
+        "Avete già chiuso il rilascio di oggi?",
+        "Il treno parte davvero dal binario quattro?",
+    ),
+    "nl": (
+        "Je hebt het verslag al naar het team verstuurd?",
+        "De vergadering begint vandaag al om drie uur?",
+    ),
+}
+
+
+def plan_retraining_benchmark_quotas(
+    *,
+    target_mde_pp: float = 0.50,
+    design_effect: float = 2.40,
+    paired_utterance_wer_sd_pp: float = 8.80,
+    interrogative_share: float = 0.22,
+    codeswitch_share: float = 0.10,
+) -> dict[str, Any]:
+    """Computes statistically powered human evaluation & retraining manifest quotas across 6 languages.
+
+    Uses two-sided 80% power (`alpha = 0.05`, `(z_0.975 + z_0.80)^2 = 7.8489`) scaled by empirical
+    intra-utterance error clustering (`design_effect`) and maps quotas onto `eval/corpus.py` presets.
+    """
+    if target_mde_pp <= 0.0 or design_effect < 1.0 or paired_utterance_wer_sd_pp <= 0.0:
+        raise ValueError("target_mde_pp, design_effect >= 1, and paired_utterance_wer_sd_pp must be positive")
+    if not (0.0 < interrogative_share < 0.8) or not (0.0 <= codeswitch_share < 0.5):
+        raise ValueError("interrogative_share and codeswitch_share out of valid range")
+    # Paired utterance-level SD scaled by sqrt(design_effect / 2) calibrated to M4 Max SE=0.84..1.04pp @ N=32.
+    eff_sd = paired_utterance_wer_sd_pp * np.sqrt(design_effect / 2.0)
+    total_clips = max(60, int(np.ceil(7.84887 * (eff_sd / target_mde_pp) ** 2)))
+    cs_clips = int(np.ceil(total_clips * codeswitch_share))
+    mono_clips = max(total_clips - cs_clips, 6)
+    lang_weights = {"en": 0.24, "de": 0.16, "fr": 0.15, "es": 0.15, "it": 0.15, "nl": 0.15}
+    per_language: dict[str, dict[str, Any]] = {}
+    presets_map = {
+        "en": ("librispeech-clean", "librispeech-other", "fleurs-en", "voxpopuli-en"),
+        "de": ("mls-de", "fleurs-de", "voxpopuli-de"),
+        "fr": ("mls-fr", "fleurs-fr", "voxpopuli-fr"),
+        "es": ("mls-es", "fleurs-es", "voxpopuli-es"),
+        "it": ("mls-it", "fleurs-it", "voxpopuli-it"),
+        "nl": ("mls-nl", "fleurs-nl", "voxpopuli-nl"),
+    }
+    allocated = 0
+    langs = list(lang_weights.keys())
+    for idx, lang in enumerate(langs):
+        n_lang = (
+            (mono_clips - allocated)
+            if idx == len(langs) - 1
+            else max(1, int(round(mono_clips * lang_weights[lang])))
+        )
+        allocated += n_lang
+        n_q = max(1, int(round(n_lang * interrogative_share)))
+        n_decl_q = max(1, n_q // 2)
+        per_language[lang] = {
+            "total_clips": n_lang,
+            "interrogative_clips": n_q,
+            "rising_declarative_question_clips": n_decl_q,
+            "wh_or_inverted_question_clips": n_q - n_decl_q,
+            "corpus_presets": list(presets_map[lang]),
+        }
+    return {
+        "target_mde_pp": float(target_mde_pp),
+        "power": 0.80,
+        "alpha": 0.05,
+        "design_effect": float(design_effect),
+        "total_eval_clips": int(allocated + cs_clips),
+        "codeswitch_de_en_clips": int(cs_clips),
+        "total_interrogative_clips": int(sum(v["interrogative_clips"] for v in per_language.values())),
+        "per_language": per_language,
+    }
+
+
 def format_corpus_audit_markdown(report: dict[str, Any]) -> str:
     """Renders a concise Markdown summary of audit_corpora."""
     lk = report["leakage"]
@@ -443,6 +535,12 @@ def add_corpus_audit_arguments(parser: argparse.ArgumentParser) -> None:
         help="Jaccard similarity ceiling for near-duplicate leakage (default: 0.50).",
     )
     parser.add_argument("--no-audio-check", action="store_true", help="Skip WAV file reading and waveform checks.")
+    parser.add_argument(
+        "--plan-mde-pp",
+        type=float,
+        default=None,
+        help="Also compute human multilingual + interrogative eval benchmark quotas for +/-MDE percentage points.",
+    )
     parser.add_argument("--strict", action="store_true", help="Exit with status 1 on leakage or audio corruption.")
     parser.add_argument("--json", default=None, help="Optional JSON output path.")
 
@@ -472,7 +570,16 @@ def run_corpus_audit_args(args: argparse.Namespace) -> int:
         ngram_jaccard_limit=args.ngram_jaccard_limit,
         check_audio=not args.no_audio_check,
     )
+    if args.plan_mde_pp is not None:
+        report["benchmark_plan"] = plan_retraining_benchmark_quotas(target_mde_pp=float(args.plan_mde_pp))
     print(format_corpus_audit_markdown(report))
+    if "benchmark_plan" in report:
+        bp = report["benchmark_plan"]
+        print(
+            f"  [Benchmark Quota Plan (+/-{bp['target_mde_pp']:.2f} pp @ 80% power)] "
+            f"total={bp['total_eval_clips']} clips (interrogatives={bp['total_interrogative_clips']}, "
+            f"de+en_codeswitch={bp['codeswitch_de_en_clips']})"
+        )
     if args.json:
         out_p = Path(args.json).expanduser().resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -488,7 +595,9 @@ __all__ = [
     "audit_corpora",
     "collect_builtin_splits",
     "format_corpus_audit_markdown",
+    "RISING_DECLARATIVE_INTERROGATIVES",
     "load_manifest_entries",
+    "plan_retraining_benchmark_quotas",
     "run_corpus_audit_args",
     "summarize_split",
 ]
