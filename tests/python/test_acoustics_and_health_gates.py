@@ -11,6 +11,7 @@ from ane_weights import gptq
 from ane_weights.acoustics import (
     CONDITION_CYCLE,
     apply_condition,
+    apply_condition_pair,
     cafe_babble_mix,
     condition_for_index,
     convolve_reverb,
@@ -19,6 +20,7 @@ from ane_weights.acoustics import (
     eyring_reflection,
     measure_rt60,
     multi_condition_copies,
+    multi_condition_pairs,
     random_boundary_crop,
     shoebox_rir,
 )
@@ -114,10 +116,18 @@ def test_boundary_crops_and_multi_condition_copies() -> None:
     copies = multi_condition_copies(rng, clips, stride=1)
     assert len(copies) == len(clips)
     assert all(c.dtype == np.float32 and np.all(np.isfinite(c)) and float(np.max(np.abs(c))) <= 0.9801 for c in copies)
+    pairs = multi_condition_pairs(np.random.default_rng(1234), clips, stride=1)
+    assert len(pairs) == len(clips)
+    for student_c, teacher_c in pairs:
+        assert student_c.shape == teacher_c.shape
+        assert student_c.dtype == np.float32 and teacher_c.dtype == np.float32
+        assert np.all(np.isfinite(student_c)) and np.all(np.isfinite(teacher_c))
     for idx in range(len(CONDITION_CYCLE) * 2):
         cond = condition_for_index(idx)
-        out = apply_condition(rng, clips[0], cond, clips[1:])
-        assert out.dtype == np.float32 and out.size > 0
+        s_out, t_out = apply_condition_pair(np.random.default_rng(50 + idx), clips[0], cond, clips[1:])
+        single = apply_condition(np.random.default_rng(50 + idx), clips[0], cond, clips[1:])
+        assert np.array_equal(s_out, single)
+        assert s_out.dtype == np.float32 and s_out.size > 0 and s_out.shape == t_out.shape
 
 
 def test_multilingual_gptq_schedule_disjoint_and_covers_six_languages() -> None:

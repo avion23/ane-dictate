@@ -26,7 +26,7 @@ import numpy as np
 from mlx.utils import tree_map
 from scipy.signal import butter, fftconvolve, sosfilt
 
-from ane_weights.acoustics import multi_condition_copies
+from ane_weights.acoustics import multi_condition_pairs
 from ane_weights.audio import (
     QUIET_SPEECH_RMS_DBFS,
     SAY_BIN,
@@ -621,16 +621,23 @@ def _corpus_fingerprint(
     alphas: Sequence[float],
     top_k: int | None,
     teacher_weights: dict[str, np.ndarray],
+    teacher_clips: Sequence[np.ndarray] | None = None,
 ) -> str:
     """Content digest of everything cached teacher targets are a function of: teacher weights and every sample."""
     h = hashlib.sha256()
-    h.update(f"v2;n={len(clips)};top_k={top_k};".encode())
+    has_paired = teacher_clips is not None
+    h.update(f"v3;n={len(clips)};top_k={top_k};paired={int(has_paired)};".encode())
     for a in alphas:
         h.update(f"{float(a):.7g},".encode())
     for c in clips:
         arr = np.ascontiguousarray(c, dtype=np.float32)
         h.update(arr.size.to_bytes(8, "little"))
         h.update(arr.data)
+    if teacher_clips is not None:
+        for tc in teacher_clips:
+            arr = np.ascontiguousarray(tc, dtype=np.float32)
+            h.update(arr.size.to_bytes(8, "little"))
+            h.update(arr.data)
     for key in sorted(teacher_weights):
         arr = np.ascontiguousarray(teacher_weights[key])
         h.update(f"{key}:{arr.dtype.str}:{arr.shape};".encode())
@@ -736,13 +743,21 @@ def extract_teacher_targets(
     student_ref: ParakeetMLX,
     clips: Sequence[np.ndarray],
     *,
+    teacher_clips: Sequence[np.ndarray] | None = None,
     top_k: int | None = None,
     compact_fp16: bool = True,
     cache_path: Path | None = None,
     cache_meta: dict[str, Any] | None = None,
     progress: bool = False,
 ) -> list[dict[str, Any]]:
-    """Precomputes compact teacher h_23, TDT logits/top-k, and gauge-aligned student_ref pred_vecs."""
+    """Precomputes compact teacher h_23, TDT logits/top-k, and gauge-aligned student_ref pred_vecs.
+
+    When `teacher_clips` is supplied (clean-teacher / noisy-student denoising distillation), `sub_feat` is
+    computed from `clips[i]` (the disturbed student audio) while `teacher_h23`, `step_t`, `pred_vecs`, and
+    `teacher_logits` are computed from `teacher_clips[i]` (the sample-aligned clean reference audio).
+    """
+    if teacher_clips is not None and len(teacher_clips) != len(clips):
+        raise ValueError(f"teacher_clips length {len(teacher_clips)} != clips length {len(clips)}")
     if cache_path is not None:
         cached = load_teacher_targets_cache(cache_path, expected_meta=cache_meta)
         if cached is not None:
@@ -766,13 +781,27 @@ def extract_teacher_targets(
     target_dtype = np.float16 if compact_fp16 else np.float32
     items: list[dict[str, Any]] = []
     for c_idx, clip in enumerate(clips):
+        t_clip = teacher_clips[c_idx] if teacher_clips is not None else clip
+        if t_clip.size != clip.size:
+            raise ValueError(
+                f"teacher_clips[{c_idx}] length {t_clip.size} != student clips[{c_idx}] length {clip.size}"
+            )
         mel_np, _ = compute_mel(clip, mag_mode=MagMode.L2)
         mel_mx = mx.array(mel_np, dtype=mx.float32)
         sub_feat = _compute_subsampling_feat(teacher, mel_mx)
-        enc_proj, t_states = teacher.encode_all(mel_mx, return_hidden=True)
+        if t_clip is clip:
+            t_mel_mx = mel_mx
+        else:
+            t_mel_np, _ = compute_mel(t_clip, mag_mode=MagMode.L2)
+            t_mel_mx = mx.array(t_mel_np, dtype=mx.float32)
+        enc_proj, t_states = teacher.encode_all(t_mel_mx, return_hidden=True)
         assert t_states is not None
         t_h23 = t_states[-1][0]
         mx.eval(sub_feat, enc_proj, t_h23)
+        if int(sub_feat.shape[1]) != int(t_h23.shape[0]):
+            raise ValueError(
+                f"clip {c_idx}: student sub_feat frames {sub_feat.shape[1]} != teacher h23 frames {t_h23.shape[0]}"
+            )
 
         t_len = int(sub_feat.shape[1])
         enc_np = np.array(enc_proj[0], dtype=np.float32)
@@ -1619,21 +1648,24 @@ def distill_parakeet_ane_q4(
     )
     if not clips:
         raise ValueError(f"No clips loaded or synthesized from {corpus_dir}")
-    quiet_train = [quiet_speech_copy(c) for c in clips[::eff_quiet_stride]]
-    mc_train = (
-        multi_condition_copies(
+    quiet_pairs = [(quiet_speech_copy(c), c) for c in clips[::eff_quiet_stride]]
+    mc_pairs = (
+        multi_condition_pairs(
             np.random.default_rng(seed + 17), clips, stride=int(multi_condition_stride)
         )
         if (multi_condition_stride and len(clips) >= 2)
         else []
     )
-    train_clips = list(clips) + quiet_train + mc_train
+    train_clips = list(clips) + [s for s, _ in quiet_pairs] + [s for s, _ in mc_pairs]
+    train_teacher_clips = list(clips) + [t for _, t in quiet_pairs] + [t for _, t in mc_pairs]
+    quiet_train = [s for s, _ in quiet_pairs]
     max_pair_samples = int(24.0 * RATE)
     pair_limit = min(64 if len(clips) >= 200 else 32, len(clips) - 1)
     for j in range(0, pair_limit, 2):
         paired = np.concatenate([clips[j], clips[j + 1]])
         if paired.size <= max_pair_samples:
             train_clips.append(paired)
+            train_teacher_clips.append(paired)
 
     rng = np.random.default_rng(seed + 1)
     stress_clip_a = np.clip(clips[0] / max(float(np.max(np.abs(clips[0]))), 1e-6), -1.0, 1.0).astype(np.float32)
@@ -1673,7 +1705,9 @@ def distill_parakeet_ane_q4(
     teacher_weights = load_safetensors_numpy(resolve_safetensors_path(src_path))
     if teacher_cache_dir is not None:
         cache_dir = Path(teacher_cache_dir)
-        fp = _corpus_fingerprint(train_clips, alphas, teacher_top_k, teacher_weights)
+        fp = _corpus_fingerprint(
+            train_clips, alphas, teacher_top_k, teacher_weights, teacher_clips=train_teacher_clips
+        )
         cache_path = cache_dir / f"teacher_targets_{fp}.npz"
         cache_meta = {"fingerprint": fp, "num_clips": len(train_clips), "top_k": teacher_top_k}
 
@@ -1690,6 +1724,7 @@ def distill_parakeet_ane_q4(
             teacher,
             student_ref,
             train_clips,
+            teacher_clips=train_teacher_clips,
             top_k=teacher_top_k,
             compact_fp16=True,
             cache_path=cache_path,

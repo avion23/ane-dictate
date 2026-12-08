@@ -393,29 +393,28 @@ def condition_for_index(idx: int) -> AcousticCondition:
     return CONDITION_CYCLE[idx % len(CONDITION_CYCLE)]
 
 
-def apply_condition(
+def apply_condition_pair(
     rng: np.random.Generator,
     x: np.ndarray,
     condition: AcousticCondition,
     babble_pool: Sequence[np.ndarray] = (),
     fs: int = RATE,
-) -> np.ndarray:
-    """`x` under `condition`, as float32 within [-0.98, 0.98].
+) -> tuple[np.ndarray, np.ndarray]:
+    """(`disturbed_student`, `aligned_clean_teacher`) of identical length under `condition`.
 
-    - CLEAN: as recorded, between 250 ms of -54 dBFS room noise.
-    - CAFE_BABBLE: `cafe_babble_mix` at an SNR drawn from `CAFE_SNR_DB_RANGE` (+5 to +14 dB), 8 voices and
-      clinks; needs `babble_pool`.
-    - SHOEBOX_REVERB: through a `shoebox_rir` 0.5 to 2.5 m away with a reverberation time drawn from
-      `REVERB_RT60_S_RANGE`, at the level it had.
-    - QUIET_BANDLIMITED: 180 Hz to 5.5 kHz at 0.35x, a quiet talker on a phone-like microphone.
-    - BOUNDARY_CROP: `random_boundary_crop`, and for every other draw in the cafe after it (when there is a
-      `babble_pool`): tight cuts are hardest where the room is loud.
+    For denoising self-distillation, the student observes `disturbed_student` (cafe babble + dish clinks,
+    reverberation, quiet band-limited audio, or tight boundary crops in a cafe), while the teacher observes
+    `aligned_clean_teacher` at the exact same sample length and zero direct-path delay so the student learns
+    noise-invariant representations rather than mimicking babble-corrupted teacher hidden states.
     """
     clip = _mono(x, "apply_condition")
+    clean_ref = clip
     match AcousticCondition(condition):
         case AcousticCondition.CLEAN:
             pad = 0.002 * pink_noise(rng, int(0.25 * fs))
+            zeros = np.zeros_like(pad, dtype=np.float32)
             out = np.concatenate([pad, clip, pad])
+            clean_ref = np.concatenate([zeros, clip, zeros])
         case AcousticCondition.CAFE_BABBLE:
             out = cafe_babble_mix(rng, clip, babble_pool, snr_db=float(rng.uniform(*CAFE_SNR_DB_RANGE)), fs=fs)
         case AcousticCondition.SHOEBOX_REVERB:
@@ -432,11 +431,48 @@ def apply_condition(
             sos = butter(2, [180.0, 5500.0], btype="bandpass", fs=fs, output="sos")
             out = sosfilt(sos, clip.astype(np.float64)) * 0.35
         case AcousticCondition.BOUNDARY_CROP:
-            out = random_boundary_crop(rng, clip, fs=fs)
+            cropped = random_boundary_crop(rng, clip, fs=fs)
+            clean_ref = cropped
             in_cafe = bool(rng.integers(2))
             if in_cafe and len(babble_pool) > 0:
-                out = cafe_babble_mix(rng, out, babble_pool, snr_db=float(rng.uniform(*CAFE_SNR_DB_RANGE)), fs=fs)
-    return np.clip(out, -_PEAK_CEILING, _PEAK_CEILING).astype(np.float32)
+                out = cafe_babble_mix(rng, cropped, babble_pool, snr_db=float(rng.uniform(*CAFE_SNR_DB_RANGE)), fs=fs)
+            else:
+                out = cropped
+    student = np.clip(out, -_PEAK_CEILING, _PEAK_CEILING).astype(np.float32)
+    teacher = np.clip(clean_ref, -_PEAK_CEILING, _PEAK_CEILING).astype(np.float32)
+    return student, teacher
+
+
+def apply_condition(
+    rng: np.random.Generator,
+    x: np.ndarray,
+    condition: AcousticCondition,
+    babble_pool: Sequence[np.ndarray] = (),
+    fs: int = RATE,
+) -> np.ndarray:
+    """`x` under `condition`, as float32 within [-0.98, 0.98]."""
+    student, _ = apply_condition_pair(rng, x, condition, babble_pool, fs)
+    return student
+
+
+def multi_condition_pairs(
+    rng: np.random.Generator,
+    clips: Sequence[np.ndarray],
+    *,
+    stride: int = 1,
+    fs: int = RATE,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """(`disturbed_student`, `aligned_clean_teacher`) pair for every `stride`-th clip across non-clean conditions."""
+    if stride < 1:
+        raise ValueError(f"stride must be >= 1, got {stride}")
+    if len(clips) < 2:
+        raise ValueError(f"multi-condition copies need at least 2 clips for the babble pool, got {len(clips)}")
+    conditions = [c for c in CONDITION_CYCLE if c is not AcousticCondition.CLEAN]
+    pairs: list[tuple[np.ndarray, np.ndarray]] = []
+    for k, idx in enumerate(range(0, len(clips), stride)):
+        pool = [clip for j, clip in enumerate(clips) if j != idx]
+        pairs.append(apply_condition_pair(rng, clips[idx], conditions[k % len(conditions)], pool, fs))
+    return pairs
 
 
 def multi_condition_copies(
@@ -446,22 +482,8 @@ def multi_condition_copies(
     stride: int = 1,
     fs: int = RATE,
 ) -> list[np.ndarray]:
-    """One copy of every `stride`-th clip under a condition other than CLEAN, the other clips being its cafe.
-
-    The k-th copy takes condition k of the non-clean part of `CONDITION_CYCLE` in turn, so cafe babble, shoebox
-    reverberation, quiet band-limited speech and boundary crops are equally frequent. Needs two clips or more:
-    a clip is never its own babble.
-    """
-    if stride < 1:
-        raise ValueError(f"stride must be >= 1, got {stride}")
-    if len(clips) < 2:
-        raise ValueError(f"multi-condition copies need at least 2 clips for the babble pool, got {len(clips)}")
-    conditions = [c for c in CONDITION_CYCLE if c is not AcousticCondition.CLEAN]
-    copies: list[np.ndarray] = []
-    for k, idx in enumerate(range(0, len(clips), stride)):
-        pool = [clip for j, clip in enumerate(clips) if j != idx]
-        copies.append(apply_condition(rng, clips[idx], conditions[k % len(conditions)], pool, fs))
-    return copies
+    """One copy of every `stride`-th clip under a condition other than CLEAN, the other clips being its cafe."""
+    return [student for student, _ in multi_condition_pairs(rng, clips, stride=stride, fs=fs)]
 
 
 __all__ = [
@@ -473,6 +495,7 @@ __all__ = [
     "AcousticCondition",
     "active_span",
     "apply_condition",
+    "apply_condition_pair",
     "cafe_babble_mix",
     "condition_for_index",
     "convolve_reverb",
@@ -481,6 +504,7 @@ __all__ = [
     "eyring_reflection",
     "measure_rt60",
     "multi_condition_copies",
+    "multi_condition_pairs",
     "random_boundary_crop",
     "shoebox_rir",
 ]
