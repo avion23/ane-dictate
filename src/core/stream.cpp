@@ -454,7 +454,8 @@ void LiveStream::settle(const float *window, size_t window_len, std::string &set
     const size_t tail = std::min(window_len, utterance_pause);
     judged_end_ = offset_ + window_len;
     rest_since_ = judged_end_ - tail;
-    floor_rms_ = ambient_level(window + (window_len - tail), tail).value_or(0.0);
+    floor_rms_ = ambient_level(window + (window_len - tail), tail)
+                     .value_or(ac_level(window + (window_len - tail), tail));
     floor_cap_ = audio::floor_headroom * floor_rms_;
 }
 
@@ -557,6 +558,11 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
             return {};
         }
         if (phase_ == Phase::paused) {
+            if (eval_rel > 0 && !last_words_.empty() && window_len >= last_words_.back().end_sample + utterance_pause &&
+                unheard_quiet(window, window_len)) {
+                settle(window, window_len, settled_text);
+                return {};
+            }
             if (paused_for(word_pause))
                 return {};
             phase_ = Phase::speech;
@@ -615,11 +621,40 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         return timed[i].confidence >= fast_confidence && i + 1 < timed.size() &&
                timed[i + 1].confidence >= fast_confidence;
     };
+    // Even when steady room/street noise (>= -43.1 dBFS) or unsteady transients (CV >= 0.5) keep trailing_silence()
+    // false, Parakeet TDT's word-end timestamps combined with a real acoustic drop (>= ~7 dB below the spoken words'
+    // AC RMS, or silence) tell when speech has stopped for >= word_pause (300 ms) or >= utterance_pause (900 ms),
+    // without mistaking ongoing loud mid-word speech for a pause.
+    constexpr double model_pause_drop_ratio = 0.45;
+    double speech_rms = 0.0;
+    for (size_t k = timed.size(); k-- > 0 && timed.size() - k <= 2;) {
+        if (timed[k].end_sample > timed[k].start_sample + stream_rate / 25)
+            speech_rms = std::max(speech_rms,
+                                  ac_level(window + timed[k].start_sample, timed[k].end_sample - timed[k].start_sample));
+    }
+    const size_t last_word_end = !timed.empty() ? timed.back().end_sample : window_len;
+    const size_t trailing_wordless = window_len - last_word_end;
+    const auto tail_dropped_below_speech = [&](size_t span) {
+        if (phase_ != Phase::speech || hold_words > active_hold || timed.empty() || trailing_wordless < span ||
+            window_len < span)
+            return false;
+        const float *const span_ptr = window + (window_len - span);
+        if (is_silent(span_ptr, span))
+            return true;
+        if (speech_rms <= 0.0)
+            return false;
+        const double cap = model_pause_drop_ratio * speech_rms;
+        return ac_level(window + last_word_end, trailing_wordless) <= cap && ac_level(span_ptr, span) <= cap;
+    };
+    const bool model_utterance_paused = tail_dropped_below_speech(utterance_pause);
+    const bool model_word_paused = model_utterance_paused || tail_dropped_below_speech(word_pause);
+
     // During active speech the words ending inside the right horizon are held back too: the model still revises them
     // as audio arrives. A sure word ending before the fast horizon is the exception, as long as no held word
-    // precedes it.
-    size_t effective_hold = hold_words;
-    if (active_speech_ && window_len > right_horizon) {
+    // precedes it. Once the model itself confirms >= word_pause of wordless audio after the final word, hold_words
+    // drops to 0 so the final word is never trapped pending in noisy environments.
+    size_t effective_hold = model_word_paused ? 0 : hold_words;
+    if (active_speech_ && !model_word_paused && window_len > right_horizon) {
         const size_t cutoff = window_len - right_horizon, fast_cutoff = window_len - fast_horizon;
         size_t tail_words = 0;
         for (size_t i = timed.size(); i-- > 0 && timed[i].end_sample > cutoff;)
@@ -630,8 +665,10 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
 
     const size_t untyped_before = agreement_.pending.size(), committed_before = agreement_.committed.size();
     // Words are typed once two consecutive transcripts agree (LocalAgreement-2). At a word pause the transcript is
-    // typed to its last word, whose punctuation waits for the utterance to end.
-    const Tail tail = active_speech_ ? Tail::keep : Tail::open;
+    // typed to its last word, whose punctuation waits for the utterance to end (or closes once >= utterance_pause).
+    const Tail tail = model_utterance_paused
+                          ? Tail::close
+                          : ((!active_speech_ || model_word_paused) ? Tail::open : Tail::keep);
     auto aligned = commit_impl(agreement_, TimedWords{timed}, effective_hold, active_agreement, tail);
     if (!aligned) {
         // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
@@ -663,8 +700,20 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         tail_dropped_ = true;
     else if (!agreement_.pending.empty())
         tail_dropped_ = false;
-    // A word pause is over for the model once its transcript is typed; one that still holds words is transcribed again.
-    phase_ = !active_speech_ && agreement_.pending.empty() ? Phase::paused : Phase::speech;
+    // A word pause is over for the model once its transcript is typed; an utterance pause (>= 900 ms wordless tail)
+    // with all words and trailing punctuation committed enters Phase::settled so loud ambient rooms stop polling ANE.
+    if (model_utterance_paused && agreement_.pending.empty() && !agreement_.open_tail && !tail_dropped_) {
+        decidedness_ = 1.f;
+        phase_ = Phase::settled;
+        const size_t tail_span = std::min(window_len, utterance_pause);
+        judged_end_ = offset_ + window_len;
+        rest_since_ = judged_end_ - tail_span;
+        floor_rms_ = ambient_level(window + (window_len - tail_span), tail_span)
+                         .value_or(ac_level(window + (window_len - tail_span), tail_span));
+        floor_cap_ = audio::floor_headroom * floor_rms_;
+    } else {
+        phase_ = (!active_speech_ || model_word_paused) && agreement_.pending.empty() ? Phase::paused : Phase::speech;
+    }
     append_hud_committed(typed);
 
     trim_if_needed(window, window_len);

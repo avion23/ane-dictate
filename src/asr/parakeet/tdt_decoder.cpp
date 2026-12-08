@@ -351,15 +351,26 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
     if (first == std::string_view::npos)
         return false;
     word = word.substr(first, word.find_last_not_of(outer) - first + 1);
-    if (word.size() > 6) // longer than "mm-hmm"
+    if (word.size() > 8) // longer than "mm-hmm" or UTF-8 "ähm"
         return false;
-    std::array<char, 6> lower{};
+    std::array<char, 8> lower{};
     bool capitals = word.size() >= 2;
     for (size_t i = 0; i < word.size(); ++i) {
-        const char c = word[i];
-        const bool upper = c >= 'A' && c <= 'Z';
+        const auto lead = static_cast<unsigned char>(word[i]);
+        if (lead == 0xC3 && i + 1 < word.size()) {
+            const auto next = static_cast<unsigned char>(word[i + 1]);
+            capitals = false;
+            lower[i] = char(0xC3);
+            if (next == 0x84 || next == 0x96 || next == 0x9C)
+                lower[i + 1] = char(next + 0x20); // Ä -> ä, Ö -> ö, Ü -> ü
+            else
+                lower[i + 1] = word[i + 1];
+            ++i;
+            continue;
+        }
+        const bool upper = word[i] >= 'A' && word[i] <= 'Z';
         capitals = capitals && upper;
-        lower[i] = upper ? char(c - 'A' + 'a') : c;
+        lower[i] = upper ? char(word[i] - 'A' + 'a') : word[i];
     }
     if (capitals)
         return false; // "ER", "MM": an abbreviation
@@ -383,7 +394,8 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
             return true;
         }
     }
-    for (const std::string_view filler : {"uh", "uhh", "umm", "hm", "hmm", "mm", "mm-hmm", "erm"})
+    for (const std::string_view filler :
+         {"uh", "uhh", "uhm", "umm", "hm", "hmm", "mm", "mm-hmm", "erm", "äh", "ähm", "öhm", "euh", "ehm"})
         if (stem == filler)
             return true;
     return false;
@@ -451,10 +463,15 @@ bool has_german_or_dutch_markers(const std::vector<std::string> &raw_words) {
             continue;
         const std::string_view stem(low.data(), w.size());
         for (const std::string_view kw :
-             {"der",    "die",         "das",     "und",    "wir",   "ich",     "nicht",  "uhr",   "mit",
-              "von",    "auf",         "dem",     "den",    "ein",   "eine",    "morgen", "heute", "bitte",
-              "bitten", "sagte",       "treffen", "bevor",  "neue",  "bahnhof", "het",    "een",   "van",
-              "voor",   "naar",        "maar",    "niet",   "kantoor", "vergadering", "goedemorgen"}) {
+             {"der",         "die",     "das",    "und",   "wir",   "ich",    "nicht",  "uhr",         "mit",
+              "von",         "auf",     "dem",    "den",   "ein",   "eine",   "morgen", "heute",       "bitte",
+              "bitten",      "sagte",   "treffen","bevor", "neue",  "bahnhof","ist",    "sind",        "hat",
+              "haben",       "wird",    "kann",   "muss",  "soll",  "kommt",  "geht",   "macht",       "sagt",
+              "gibt",        "dein",    "unser",  "aber",  "oder",  "wenn",   "weil",   "noch",        "schon",
+              "jetzt",       "auch",    "sehr",   "nein",  "danke", "hallo",  "zwei",   "drei",        "vier",
+              "sechs",       "sieben",  "acht",   "neun",  "zehn",  "halb",   "het",    "een",         "van",
+              "voor",        "naar",    "maar",   "niet",  "zijn",  "heeft",  "hebben", "moet",        "komt",
+              "gaat",        "goed",    "kantoor","vergadering", "goedemorgen"}) {
             if (stem == kw)
                 return true;
         }
@@ -535,10 +552,16 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
 
     std::vector<Word> words;
     words.reserve(raw_words.size());
-    for (auto &rw : raw_words) {
+    for (size_t idx = 0; idx < raw_words.size(); ++idx) {
+        auto &rw = raw_words[idx];
         const bool after_digit = !words.empty() && !words.back().text.empty() &&
                                  std::isdigit(static_cast<unsigned char>(words.back().text.back()));
-        if (!is_hesitation(rw.text, rw.conf, rw.margin, eff_lang, after_digit))
+        // Protect German time preposition "Um 5" / "um 14:30" (no pause comma on "um") when auto-detecting short clips.
+        const bool bare_um_before_digit =
+            eff_lang == Language::detect && (rw.text == "um" || rw.text == "Um") && idx + 1 < raw_words.size() &&
+            !raw_words[idx + 1].text.empty() &&
+            std::isdigit(static_cast<unsigned char>(raw_words[idx + 1].text.front()));
+        if (bare_um_before_digit || !is_hesitation(rw.text, rw.conf, rw.margin, eff_lang, after_digit))
             words.push_back({std::move(rw.text), rw.start_sample, rw.end_sample, rw.conf, rw.margin});
     }
     return words;

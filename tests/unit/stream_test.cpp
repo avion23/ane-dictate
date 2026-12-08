@@ -1374,6 +1374,57 @@ int main() {
         }
     }
 
+    {
+        // Last-word commit in loud (-35 dBFS > -43.1 dBFS ambient_ceiling_rms) and unsteady (CV >= 0.5) background
+        // noise where trailing_silence() is permanently false: TDT word-end timestamps release the final word at
+        // >= 300 ms (Tail::open) and close its trailing punctuation + settle at >= 900 ms (Tail::close) without waiting
+        // for manual Stop, then freeze ANE ticks during continued loud steady noise until louder speech resumes.
+        const size_t sr = stream_rate;
+        uint32_t seed = 424242u;
+        const auto uniform = [&] {
+            seed = seed * 1664525u + 1013904223u;
+            return 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+        };
+        std::vector<float> audio(8 * sr, 0.f);
+        // -34.9 dBFS steady noise (0.018 RMS > 0.007 ambient_ceiling_rms) + periodic 18 ms clicks in [1.65 s, 2.45 s).
+        for (size_t i = 0; i < audio.size(); ++i)
+            audio[i] = 0.018f * uniform();
+        for (size_t b = sr * 165 / 100; b < sr * 245 / 100; b += sr * 22 / 100)
+            for (size_t i = b; i < std::min(audio.size(), b + sr * 18 / 1000); ++i)
+                audio[i] += 0.14f * std::sin(2.0f * 3.1415926f * 540.0f * float(i) / float(sr));
+        const std::vector<Word> spoken{
+            {"Hello", sr * 4 / 10, sr * 9 / 10, 0.95f},
+            {"world.", sr * 10 / 10, sr * 16 / 10, 0.95f},
+            {"Again!", sr * 55 / 10, sr * 62 / 10, 0.95f},
+        };
+        for (const auto &w : spoken)
+            for (size_t i = w.start_sample; i < w.end_sample; ++i)
+                audio[i] += 0.22f * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+        LiveStream ls;
+        // Drive up to 2.2 s (600 ms past 'world.' end at 1.6 s, < 900 ms utterance_pause): 'world' must already be
+        // typed WITHOUT trailing '.' while trailing_silence() is false!
+        const auto at_word_pause = drive(ls, audio, 0, sr * 22 / 10, model);
+        expect(at_word_pause.typed, "Hello world", "noisy tail: last word commits at >= 300 ms without manual Stop");
+        expect(ls.agreement().pending.empty() ? "empty" : "held", "empty", "noisy tail: zero held pending words");
+        expect(ls.agreement().open_tail ? "open" : "closed", "open", "noisy tail: sentence period held until 900 ms");
+
+        // Drive past 2.8 s (>= 900 ms past 1.6 s): '.' closes and LiveStream settles on the -35 dBFS noise floor.
+        const auto at_utt_pause = drive(ls, audio, sr * 22 / 10, sr * 30 / 10, model);
+        expect(at_utt_pause.typed, ".", "noisy tail: period commits once >= 900 ms wordless audio passes");
+        expect(ls.phase() == LiveStream::Phase::settled || ls.phase() == LiveStream::Phase::idle ? "settled" : "speech",
+               "settled", "noisy tail: enters Phase::settled/idle in -35 dBFS room");
+
+        // Continued -35 dBFS steady noise [3.0 s, 5.2 s) costs ZERO ANE passes!
+        const auto noisy_rest = drive(ls, audio, sr * 30 / 10, sr * 52 / 10, model);
+        expect(noisy_rest.evals, 0, "noisy tail: steady -35 dBFS room costs zero ANE passes once settled");
+
+        // Resumed speech at 5.5 s wakes the gate and commits 'Again!' promptly before Stop.
+        const auto resumed = drive(ls, audio, sr * 52 / 10, audio.size(), model);
+        expect(resumed.typed, " Again!", "noisy tail: resumed speech and its final word commit live");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

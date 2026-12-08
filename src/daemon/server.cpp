@@ -168,7 +168,7 @@ struct HotkeyMailbox {
 struct SocketCall {
     enum class Kind : uint8_t { start, stop, abort, transcribe, reload_vocab };
     Kind kind = Kind::abort;
-    Language lang = Language::en;
+    Language lang = Language::detect;
     std::string arg;
     std::vector<float> samples;
     std::string reply;
@@ -508,7 +508,7 @@ class EngineActor {
 
     const std::shared_ptr<HotkeyMailbox> &mailbox() const { return mailbox_; }
 
-    std::string call(SocketCall::Kind kind, Language lang = Language::en, std::string arg = {},
+    std::string call(SocketCall::Kind kind, Language lang = Language::detect, std::string arg = {},
                      std::vector<float> samples = {}) {
         SocketCall sc;
         sc.kind = kind;

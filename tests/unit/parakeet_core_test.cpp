@@ -646,9 +646,10 @@ void test_detokenize() {
 void test_detokenize_hesitations() {
     // One piece per word; a token's piece is looked up by the word's index in `vocabulary`.
     const std::vector<std::string> vocabulary = {
-        "uh",   "Uh,",  "uhh",    "um",     "Um...", "umm",      "hm",   "Hmm.",  "hmm?",    "mm",       "Mm-hmm.",
-        "er",   "Erm,", "yeah",   "Yeah.",  "year",  "years",    "yes",  "yet",   "umbrella", "uh-huh",  "ER",
-        "MM",   "5",    "I",    "think",  "so",     "hmmm",  "human",    "her",  "mmm",   "...",     "summer",   "yeah-yeah",
+        "uh",   "Uh,",  "uhh",    "uhm",    "um",     "Um...", "Um",   "umm",      "hm",   "Hmm.",  "hmm?",    "mm",       "Mm-hmm.",
+        "er",   "Er",   "Erm,",   "äh",     "Äh,",    "ähm",   "Ähm.", "öhm",      "euh",  "Euh,",  "ehm",     "yeah",     "Yeah.",
+        "year", "years","yes",    "yet",    "umbrella","uh-huh","ER",  "MM",       "5",    "kommt", "I",       "think",    "so",
+        "hmmm", "human","her",    "mmm",    "...",    "summer","yeah-yeah",
     };
     std::vector<std::string> pieces;
     for (const auto &word : vocabulary)
@@ -706,6 +707,12 @@ void test_detokenize_hesitations() {
         check(text({"er", "um", "uh", "Hmm.", "Erm,"}, language) == "er um", "um and er are kept as words in de and nl");
     for (const Language language : {Language::en, Language::fr, Language::es, Language::it, Language::pl, Language::detect})
         check(text({"er", "um", "I"}, language) == "I", "um and er are hesitations elsewhere and by default");
+    check(text({"uhm", "äh", "Äh,", "ähm", "Ähm.", "öhm", "euh", "Euh,", "ehm"}, Language::de).empty(),
+          "multilingual hesitations (äh/ähm/euh/uhm) are dropped across cases and punctuation even in de");
+    check(text({"Um", "5"}, Language::detect) == "Um 5", "bare Um before digit is preserved as German time preposition");
+    check(text({"Um...", "5"}, Language::detect) == "5", "punctuated Um... before digit is still dropped as hesitation");
+    check(text({"Er", "kommt", "ähm"}, Language::detect) == "Er kommt",
+          "German verb marker preserves Er while dropping ähm");
 }
 
 void write_named_safetensors_f16(const std::filesystem::path &path,
