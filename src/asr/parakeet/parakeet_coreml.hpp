@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace dictate {
 struct CoreMLPlanStats {
@@ -32,6 +33,11 @@ inline constexpr CoreMLBuckets default_coreml_buckets = CoreMLBuckets::large_onl
 #else
 inline constexpr CoreMLBuckets default_coreml_buckets = CoreMLBuckets::both;
 #endif
+
+// Whether loading gives the medium length (windows of up to 5.12 s) a model instance of its own: only with both
+// buckets, and only when `enumerated_t`, the lengths the encoder enumerates (none for a fixed-shape model), holds
+// it. An instance for a length the model does not take would be loaded for nothing.
+bool coreml_loads_medium_bucket(CoreMLBuckets buckets, const std::vector<int> &enumerated_t);
 
 // Loads `model_dir/coreml_<precision>` (or `model_dir` itself). With both buckets: encoder.mlmodelc, one model for
 // both lengths with the weights on disk once, or else the pair encoder_t32.mlmodelc and encoder_t112.mlmodelc. With

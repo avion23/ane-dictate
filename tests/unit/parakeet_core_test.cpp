@@ -2026,6 +2026,17 @@ void test_coreml_bundle_resolution() {
           "inspect_parakeet_coreml_plan rejects encoder_t32 on large_only bundle without encoder_t32");
     fs::remove_all(root);
 }
+
+// The medium bucket gets a model instance only where the loaded shared model enumerates T=64.
+void test_coreml_medium_bucket_plan() {
+    using dictate::coreml_loads_medium_bucket;
+    using dictate::CoreMLBuckets;
+    check(coreml_loads_medium_bucket(CoreMLBuckets::both, {112, 64, 32}), "3-bucket shared bundle loads medium");
+    check(!coreml_loads_medium_bucket(CoreMLBuckets::both, {112, 32}), "2-bucket shared bundle skips medium");
+    check(!coreml_loads_medium_bucket(CoreMLBuckets::both, {}), "fixed-shape pair has no medium bucket");
+    check(!coreml_loads_medium_bucket(CoreMLBuckets::large_only, {112, 64, 32}),
+          "large bucket alone loads no medium instance");
+}
 } // namespace
 
 // Runs every test, or only the one named by the first argument.
@@ -2058,6 +2069,7 @@ int main(int argc, char **argv) {
         {"vocab_config", test_vocab_config},
         {"bpe_and_hotword_trie", test_bpe_and_hotword_trie},
         {"coreml_bundle_resolution", test_coreml_bundle_resolution},
+        {"coreml_medium_bucket_plan", test_coreml_medium_bucket_plan},
     };
     int failed = 0;
     for (const auto &[name, test] : tests) {

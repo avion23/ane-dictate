@@ -310,16 +310,46 @@ void read_output_enc(MLMultiArray *arr, int valid_t, std::vector<float> &enc_row
         throw std::runtime_error(failure);
 }
 
-bool supports_shared_cap(MLModel *model, int cap) {
-    MLFeatureDescription *desc = model.modelDescription.inputDescriptionsByName[@"packed"];
-    MLMultiArrayShapeConstraint *sc = desc.multiArrayConstraint.shapeConstraint;
+// The lengths a model enumerates for its 'packed' input; none for a fixed-shape model.
+std::vector<int> enumerated_lengths(MLModelDescription *description) {
+    MLMultiArrayShapeConstraint *sc = description.inputDescriptionsByName[@"packed"].multiArrayConstraint.shapeConstraint;
+    std::vector<int> lengths;
     if (!sc || sc.type != MLMultiArrayShapeConstraintTypeEnumerated)
-        return false;
+        return lengths;
     for (NSArray<NSNumber *> *shape in sc.enumeratedShapes) {
-        if (shape.count == 4 && shape[3].intValue == cap)
-            return true;
+        if (shape.count == 4)
+            lengths.push_back(shape[3].intValue);
     }
-    return false;
+    return lengths;
+}
+
+// The same from the model on disk, without loading it: 3 ms where a cached load takes 140 ms (q4 on an M4 Max). No
+// value before macOS 15 and iOS 18, where only a loaded model has a description.
+std::optional<std::vector<int>> enumerated_lengths_on_disk(const fs::path &mlmodelc_path) {
+    if (@available(macOS 15.0, iOS 18.0, *)) {
+        NSString *ns_path = [NSString stringWithUTF8String:mlmodelc_path.c_str()];
+        NSError *asset_error = nil;
+        MLModelAsset *asset = [MLModelAsset modelAssetWithURL:[NSURL fileURLWithPath:ns_path isDirectory:YES]
+                                                        error:&asset_error];
+        if (!asset)
+            throw std::runtime_error("parakeet-coreml: failed to load " + mlmodelc_path.string() + ": " +
+                                     ns_error_str(asset_error));
+        __block MLModelDescription *description = nil;
+        __block NSError *description_error = nil;
+        dispatch_group_t described = dispatch_group_create();
+        dispatch_group_enter(described);
+        [asset modelDescriptionWithCompletionHandler:^(MLModelDescription *_Nullable d, NSError *_Nullable e) {
+            description = d;
+            description_error = e;
+            dispatch_group_leave(described);
+        }];
+        dispatch_group_wait(described, DISPATCH_TIME_FOREVER);
+        if (!description)
+            throw std::runtime_error("parakeet-coreml: failed to load " + mlmodelc_path.string() + ": " +
+                                     ns_error_str(description_error));
+        return enumerated_lengths(description);
+    }
+    return std::nullopt;
 }
 
 struct LoadedCoreML {
@@ -334,6 +364,13 @@ struct LoadedCoreML {
 LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
     @autoreleasepool {
         const ResolvedPaths paths = resolve_coreml_paths(model_dir, precision, buckets);
+        // A shared model gets an instance for the medium length only if it enumerates that length: an instance of
+        // a model of two lengths would be a third load, of a model that then never runs. The model on disk says so
+        // before anything is loaded, which keeps the medium load beside the others; where it cannot, the loaded
+        // large bucket says so and the medium load follows it. This throws before any task holds this frame.
+        const std::optional<std::vector<int>> lengths_on_disk =
+            paths.encoder.layout == Layout::shared ? enumerated_lengths_on_disk(paths.encoder.t112_mlmodelc)
+                                                   : std::optional<std::vector<int>>(std::vector<int>{});
         // The CPU head (87 MB read and quantized) and the CoreML models load independently, so they load side by
         // side: the head and the smaller buckets, where present, on GCD workers, the large bucket here. Side by
         // side saves no compilation, which the system does one model at a time, only the 60 ms of a cached load. A
@@ -371,13 +408,11 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, Core
                     }
                 }
             });
-            if (paths.encoder.layout == Layout::shared) {
+            if (lengths_on_disk && coreml_loads_medium_bucket(buckets, *lengths_on_disk)) {
                 dispatch_group_async(group, queue, ^{
                     @autoreleasepool {
                         try {
-                            CoreMLBucket cand = make_bucket(p->encoder.t112_mlmodelc, bucket_medium, Layout::shared);
-                            if (supports_shared_cap(cand.model, bucket_medium))
-                                *medium_out = std::move(cand);
+                            *medium_out = make_bucket(p->encoder.t112_mlmodelc, bucket_medium, Layout::shared);
                         } catch (...) {
                             error_out[2] = std::current_exception();
                         }
@@ -390,6 +425,9 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, Core
         }
         try {
             large = make_bucket(paths.encoder.t112_mlmodelc, bucket_large, paths.encoder.layout);
+            if (!lengths_on_disk &&
+                coreml_loads_medium_bucket(buckets, enumerated_lengths(large.model.modelDescription)))
+                medium = make_bucket(paths.encoder.t112_mlmodelc, bucket_medium, Layout::shared);
         } catch (...) {
             errors[0] = std::current_exception();
         }
@@ -493,6 +531,16 @@ class ParakeetCoreML final : public ParakeetBackend {
 };
 
 } // namespace
+
+bool coreml_loads_medium_bucket(CoreMLBuckets buckets, const std::vector<int> &enumerated_t) {
+    switch (buckets) {
+    case CoreMLBuckets::both:
+        return std::find(enumerated_t.begin(), enumerated_t.end(), bucket_medium) != enumerated_t.end();
+    case CoreMLBuckets::large_only:
+        return false;
+    }
+    throw std::invalid_argument("unknown bucket set");
+}
 
 std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string &model_dir, Precision precision,
                                                               CoreMLBuckets buckets) {
