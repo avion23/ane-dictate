@@ -31,6 +31,35 @@ std::string ascii_lower(std::string_view s) {
     return out;
 }
 
+bool is_ascii_letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+
+bool is_ascii_punct(char c) {
+    return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~');
+}
+
+// The Levenshtein distance of two lower-case words of at most HotwordTrie::snap_max_letters letters, or `limit` + 1
+// when it exceeds `limit`.
+size_t edit_distance(std::string_view a, std::string_view b, size_t limit) {
+    if ((a.size() > b.size() ? a.size() - b.size() : b.size() - a.size()) > limit)
+        return limit + 1;
+    std::array<uint8_t, HotwordTrie::snap_max_letters + 1> row;
+    for (size_t j = 0; j <= b.size(); ++j)
+        row[j] = uint8_t(j);
+    for (size_t i = 1; i <= a.size(); ++i) {
+        uint8_t diagonal = row[0], least = row[0] = uint8_t(i);
+        for (size_t j = 1; j <= b.size(); ++j) {
+            const uint8_t above = row[j];
+            row[j] = std::min<uint8_t>({uint8_t(above + 1), uint8_t(row[j - 1] + 1),
+                                        uint8_t(diagonal + (a[i - 1] != b[j - 1]))});
+            diagonal = above;
+            least = std::min(least, row[j]);
+        }
+        if (least > limit)
+            return limit + 1;
+    }
+    return std::min<size_t>(row[b.size()], limit + 1);
+}
+
 bool is_trailing_punct(char c) {
     return c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?';
 }
@@ -304,6 +333,17 @@ void HotwordTrie::compile(const std::vector<std::string> &pieces, const VocabCon
     nodes_.clear();
     edges_.clear();
     replacements_.clear();
+    snap_words_.clear();
+
+    for (const auto &entry : vocab.hotwords) {
+        const std::string_view phrase = entry.phrase;
+        if (!std::isfinite(entry.boost) || entry.boost <= 0.f || phrase.size() < snap_min_letters ||
+            phrase.size() > snap_max_letters || !std::all_of(phrase.begin(), phrase.end(), is_ascii_letter))
+            continue;
+        std::string lower = ascii_lower(phrase);
+        if (std::none_of(snap_words_.begin(), snap_words_.end(), [&](const SnapWord &w) { return w.lower == lower; }))
+            snap_words_.push_back({std::move(lower), std::string(phrase)});
+    }
 
     for (const auto &[wrong, right] : vocab.replacements) {
         auto pat_words = split_ws(wrong);
@@ -535,6 +575,50 @@ void HotwordTrie::apply_replacements(std::vector<Word> &words) const {
         i += k;
     }
     words = std::move(out);
+}
+
+void HotwordTrie::snap_uncertain_words(std::vector<Word> &words) const {
+    if (snap_words_.empty())
+        return;
+    for (Word &w : words) {
+        // Written so that a NaN margin or confidence is unsure.
+        if (w.margin >= snap_min_margin && w.confidence >= snap_min_confidence)
+            continue;
+        const std::string_view text = w.text;
+        size_t first = 0, last = text.size();
+        while (first < last && is_ascii_punct(text[first]))
+            ++first;
+        while (last > first && is_ascii_punct(text[last - 1]))
+            --last;
+        const std::string_view stem = text.substr(first, last - first);
+        if (stem.size() < snap_min_letters || stem.size() > snap_max_letters ||
+            !std::all_of(stem.begin(), stem.end(), is_ascii_letter))
+            continue;
+        std::array<char, snap_max_letters> lowered;
+        std::transform(stem.begin(), stem.end(), lowered.begin(), ascii_lower_char);
+        const std::string_view lower(lowered.data(), stem.size());
+        const size_t limit = stem.size() >= snap_long_letters ? 2 : 1;
+        // The one hotword nearest the stem; none when two are equally near.
+        const SnapWord *best = nullptr;
+        size_t best_distance = limit + 1;
+        for (const SnapWord &cand : snap_words_) {
+            if (cand.lower.front() != lower.front())
+                continue;
+            const size_t distance = edit_distance(lower, cand.lower, limit);
+            if (distance < best_distance) {
+                best = &cand;
+                best_distance = distance;
+            } else if (distance == best_distance) {
+                best = nullptr;
+            }
+        }
+        if (!best || stem == best->canonical)
+            continue;
+        std::string snapped;
+        snapped.reserve(first + best->canonical.size() + (text.size() - last));
+        snapped.append(text, 0, first).append(best->canonical).append(text, last);
+        w.text = std::move(snapped);
+    }
 }
 
 } // namespace dictate::parakeet

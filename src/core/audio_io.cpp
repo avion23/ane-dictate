@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace dictate {
 namespace {
@@ -232,18 +233,25 @@ namespace {
 struct CellLevels {
     double mean_rms, min_rms;
 };
+constexpr size_t level_cell = audio::sample_rate / 100; // 10 ms (160 samples)
+
+// The variance of the cell samples[0, level_cell): its mean square about its own mean.
+double cell_variance(const float *samples) {
+    double sum = 0.0, sq = 0.0;
+    for (size_t i = 0; i < level_cell; ++i) {
+        sum += double(samples[i]);
+        sq += double(samples[i]) * samples[i];
+    }
+    return std::max(0.0, sq - sum * sum / double(level_cell)) / double(level_cell);
+}
+
 CellLevels cell_levels(const float *samples, size_t n) {
-    constexpr size_t cell = audio::sample_rate / 100, run = 6;
+    constexpr size_t cell = level_cell, run = 6;
     double ring[run] = {};
     double run_sum = 0.0, total = 0.0, least = std::numeric_limits<double>::infinity();
     size_t cells = 0;
     for (size_t at = 0; samples && at + cell <= n; at += cell, ++cells) {
-        double sum = 0.0, sq = 0.0;
-        for (size_t i = at; i < at + cell; ++i) {
-            sum += double(samples[i]);
-            sq += double(samples[i]) * samples[i];
-        }
-        const double var = std::max(0.0, sq - sum * sum / double(cell)) / double(cell);
+        const double var = cell_variance(samples + at);
         total += var;
         run_sum += var - ring[cells % run];
         ring[cells % run] = var;
@@ -258,6 +266,22 @@ CellLevels cell_levels(const float *samples, size_t n) {
 
 double noise_floor(const float *samples, size_t n) { return cell_levels(samples, n).min_rms; }
 double ac_level(const float *samples, size_t n) { return cell_levels(samples, n).mean_rms; }
+
+double trimmed_ac_level(const float *samples, size_t n) {
+    constexpr size_t min_trimmed_cells = 7; // the fewest cells 15% of which is a whole cell
+    const size_t cells = samples ? n / level_cell : 0;
+    if (cells < min_trimmed_cells)
+        return ac_level(samples, n);
+    std::vector<double> vars(cells);
+    for (size_t c = 0; c < cells; ++c)
+        vars[c] = cell_variance(samples + c * level_cell);
+    const size_t kept = cells - cells * 3 / 20;
+    std::nth_element(vars.begin(), vars.begin() + std::ptrdiff_t(kept), vars.end());
+    double total = 0.0;
+    for (size_t c = 0; c < kept; ++c)
+        total += vars[c];
+    return std::sqrt(total / double(kept));
+}
 
 bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
     if (!samples || n < tail_samples || tail_samples == 0)

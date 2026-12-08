@@ -527,7 +527,9 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
             } else {
                 // Punctuation has no sound of its own: TDT often emits '.' or '?' at the end of a trailing pause
                 // seconds after the word finished, while the spoken word ends at its last non-punctuation token.
-                const bool mark = c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':';
+                // A closing quote or bracket attached to a word comes with that punctuation and is as silent.
+                const bool mark = c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':' ||
+                                  (!cur.empty() && (c == '"' || c == '\'' || c == ')' || c == ']'));
                 if (cur.empty())
                     cur_start = start_sample;
                 if (cur.empty() || !mark)

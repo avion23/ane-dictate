@@ -33,6 +33,14 @@ std::optional<double> ambient_level(const float *samples, size_t n);
 double noise_floor(const float *samples, size_t n);
 // The RMS of samples[0, n) on the same grid: their level whatever they hold, without a DC offset. 0 under 10 ms.
 double ac_level(const float *samples, size_t n);
+// ac_level() without the loudest 15% of the 10 ms cells (cells * 3 / 20 of them, from 7 cells on): the level of what
+// goes on in samples[0, n), whatever short transients it holds. A burst of L ms touches at most ceil(L / 10) + 1
+// cells, so one of up to 30 ms in 300 ms (4 cells dropped) or 120 ms in 900 ms (13 dropped), such as a cup set down
+// in a cafe, adds nothing at any offset to the cells, where it would dominate a mean square. Sound that goes on
+// keeps the cells that are not dropped: 100 ms of speech in 300 ms still read 0.48x its level (6 of 26 cells), 80 ms
+// read 0.39x. Under 70 ms nothing is dropped. 0 under 10 ms; a cell with a non-finite sample counts as silent, as in
+// ac_level() (cell_variance() clamps it to 0), which append_sanitized() keeps out of every capture path.
+double trimmed_ac_level(const float *samples, size_t n);
 
 // True when `samples` ends with `tail_samples` of pause: below -43 dBFS and either silent or steady ambient noise
 // that is more than 5.5x quieter than the audio before it or within 1.5x (3.5 dB) of that audio's noise_floor().

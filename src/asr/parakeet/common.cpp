@@ -61,6 +61,7 @@ std::vector<Word> ParakeetBackend::transcribe_words(const float *samples, size_t
     }
     auto words = detokenize_words(pieces_, tokens, language);
     hotwords_.apply_replacements(words);
+    hotwords_.snap_uncertain_words(words);
     for (auto &w : words) {
         w.end_sample = std::min(w.end_sample, n);
         w.start_sample = std::min(w.start_sample, w.end_sample);
