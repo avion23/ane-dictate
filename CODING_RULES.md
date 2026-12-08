@@ -32,3 +32,4 @@ Shared engineering rules across `ane-dictate` and `ane-dictate-ios`, mechanicall
 ## 6. Numerical Precision & Mechanical Verification
 - Keep disk/ANE/CPU roles explicit: quantized or `F16` disk tensors, planar `(1, C, 1, T)` IEEE binary16 ANE IOSurfaces with NEON `Inf`/`NaN` boundary checks, and `FP32` CPU reductions where conditioning requires it (STFT power, Welford variance, LayerNorm, softmax, recurrent/joint accumulation).
 - Compile cleanly under warnings-as-errors and run shell scripts under `set -euo pipefail` with zero `|| true` silent fallbacks.
+- **One release version:** `CMakeLists.txt` (`project(ane_dictate VERSION X.Y.Z ...)`), `pyproject.toml` (`[project] version`), and `python/ane_weights/__init__.py` (`__version__`) declare the exact same semantic version string; bump all three in one commit.

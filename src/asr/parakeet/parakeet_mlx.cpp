@@ -449,8 +449,12 @@ class ParakeetMlx final : public ParakeetBackend {
             throw std::runtime_error("non-finite encoder output");
         timing_.frontend_ms += ms_between(t0, t1);
         timing_.encoder_ms += ms_since(t1);
+        const int valid_t = int(enc_->shape(0));
+        // Unpadded: the encoder runs at the length of the piece.
+        timing_.valid_frames += size_t(valid_t);
+        timing_.bucket_frames += size_t(valid_t);
         enc_out = enc_->data<float>();
-        return int(enc_->shape(0));
+        return valid_t;
     }
 
   public:

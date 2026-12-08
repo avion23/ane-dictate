@@ -5,12 +5,15 @@
 #include "asr/parakeet/parakeet_ane.hpp"
 #include "asr/whistle/backend.hpp"
 #endif
+#include "core/audio_io.hpp"
 #include "core/stream.hpp"
 #if ANE_DICTATE_MLX
 #include "asr/parakeet/parakeet_mlx.hpp"
 #endif
 
 #include <algorithm>
+#include <cstdint>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -33,16 +36,156 @@ size_t piece_size(const float *samples, size_t n, size_t limit) {
     return n <= limit ? n : split_point(samples, n, limit);
 }
 
-// Calls piece(offset, size) for each consecutive piece of at most `limit` samples and returns how many there were.
-template <class Fn> size_t for_each_piece(const std::vector<float> &samples, size_t limit, Fn &&piece) {
-    size_t count = 0;
-    for (size_t at = 0, size = 0; at < samples.size(); at += size, ++count) {
-        size = piece_size(samples.data() + at, samples.size() - at, limit);
-        piece(at, size);
+struct Piece {
+    size_t at, size;
+    bool overlaps_next; // cut through speech: the next piece starts piece_overlap before this one ends
+};
+
+// The consecutive pieces of at most `limit` samples a clip is transcribed in.
+std::vector<Piece> plan_pieces(const std::vector<float> &samples, size_t limit) {
+    std::vector<Piece> plan;
+    for (size_t at = 0; at < samples.size();) {
+        const float *rest = samples.data() + at;
+        const size_t left = samples.size() - at;
+        const size_t size = piece_size(rest, left, limit);
+        const bool overlaps_next = cut_needs_overlap(rest, left, size, Transcriber::piece_overlap);
+        plan.push_back({at, size, overlaps_next});
+        at += overlaps_next ? size - Transcriber::piece_overlap : size;
     }
-    return count;
+    return plan;
+}
+
+// The words as one line of text.
+std::string join_words(const std::vector<Word> &words) {
+    std::string text;
+    for (const auto &w : words) {
+        if (!text.empty())
+            text += ' ';
+        text += w.text;
+    }
+    return text;
+}
+
+size_t midpoint(const Word &w) {
+    return w.end_sample > w.start_sample ? w.start_sample + (w.end_sample - w.start_sample) / 2 : w.start_sample;
 }
 } // namespace
+
+bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overlap) {
+    constexpr size_t half = audio::min_speech_span / 2;
+    static_assert(2 * half >= sample_rate / 10, "the window covers the 100 ms quietest_point() centers the cut in");
+    constexpr size_t quiet_half = sample_rate / 20;
+    if (cut >= n || cut <= 2 * overlap || cut < half)
+        return false;
+    // The 100 ms quietest_point() centered the cut in are below the level of speech: a pause, whatever is next to
+    // it. (is_silent() takes a span that is flat but for a few loud samples for a synthetic signal and not silent.)
+    if (ac_level(samples + cut - quiet_half, std::min(n, cut + quiet_half) - (cut - quiet_half)) < audio::speech_gate_rms)
+        return false;
+    return !is_silent(samples + cut - half, std::min(n, cut + half) - (cut - half));
+}
+
+void place_untimed(std::vector<Word> &words, size_t size) {
+    if (std::none_of(words.begin(), words.end(), [](const Word &w) { return w.end_sample == 0; }))
+        return;
+    size_t chars = 0;
+    for (const auto &w : words)
+        chars += w.text.size() + 1;
+    size_t seen = 0;
+    for (auto &w : words) {
+        w.start_sample = size * seen / chars;
+        seen += w.text.size() + 1;
+        w.end_sample = size * seen / chars;
+    }
+}
+
+void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &head_b, size_t overlap_start,
+                         size_t overlap_end) {
+    constexpr size_t max_drift = sample_rate * 64 / 100; // 640 ms
+    const size_t seam = overlap_start + (overlap_end - overlap_start) / 2;
+    const size_t m = tail_a.size(), n = head_b.size();
+    // The same word heard twice. A piece that starts inside speech places its first words late, by up to a few
+    // hundred ms, so the two hearings need not share samples; but two that share none and lie each on the side of
+    // its own piece's edge are two words, neither heard well.
+    const auto same = [&](size_t i, size_t j) {
+        const Word &a = tail_a[i], &b = head_b[j];
+        const size_t mid_a = midpoint(a), mid_b = midpoint(b);
+        const bool disjoint = a.start_sample >= b.end_sample || b.start_sample >= a.end_sample;
+        return (mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a) <= max_drift &&
+               !(disjoint && mid_a > seam && mid_b <= seam) && same_word(a.text, b.text);
+    };
+    // lcs[i * (n + 1) + j]: the most words tail_a[i, m) and head_b[j, n) have in common, in order.
+    std::vector<uint32_t> lcs((m + 1) * (n + 1), 0);
+    const auto at = [&](size_t i, size_t j) -> uint32_t & { return lcs[i * (n + 1) + j]; };
+    for (size_t i = m; i-- > 0;)
+        for (size_t j = n; j-- > 0;)
+            at(i, j) = std::max({at(i + 1, j), at(i, j + 1), same(i, j) ? at(i + 1, j + 1) + 1 : 0});
+
+    std::vector<Word> merged;
+    merged.reserve(m + n);
+    size_t i0 = 0, j0 = 0; // the words before these are merged
+    // Between two anchors each piece is believed on its side of the seam, and past it where the other piece heard
+    // nothing at all: after the last word of the earlier piece, before the first word of the later one.
+    const size_t a_heard_to = m ? tail_a[m - 1].end_sample : 0;
+    const size_t b_heard_from = n ? head_b[0].start_sample : SIZE_MAX;
+    const auto take_unmatched = [&](size_t i1, size_t j1) {
+        for (; i0 < i1; ++i0)
+            if (midpoint(tail_a[i0]) <= seam || tail_a[i0].end_sample <= b_heard_from)
+                merged.push_back(std::move(tail_a[i0]));
+        for (; j0 < j1; ++j0)
+            if (midpoint(head_b[j0]) > seam || head_b[j0].start_sample >= a_heard_to)
+                merged.push_back(head_b[j0]);
+    };
+    for (size_t i = 0, j = 0; i < m && j < n;) {
+        if (same(i, j) && at(i, j) == at(i + 1, j + 1) + 1) {
+            take_unmatched(i, j);
+            const float confidence = std::max(tail_a[i].confidence, head_b[j].confidence);
+            const float margin = std::max(tail_a[i].margin, head_b[j].margin);
+            merged.push_back(midpoint(tail_a[i]) <= seam ? std::move(tail_a[i]) : head_b[j]);
+            merged.back().confidence = confidence;
+            merged.back().margin = margin;
+            i0 = ++i;
+            j0 = ++j;
+        } else if (at(i + 1, j) >= at(i, j + 1)) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    take_unmatched(m, n);
+    for (size_t k = 0; k < merged.size(); ++k) {
+        if (k > 0)
+            merged[k].start_sample = std::max(merged[k].start_sample, merged[k - 1].start_sample);
+        merged[k].end_sample = std::max(merged[k].end_sample, merged[k].start_sample);
+    }
+    tail_a = std::move(merged);
+}
+
+bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next) {
+    bool merged = false;
+    if (seam.overlap_end != 0) {
+        if (!words.empty()) {
+            const auto head_end = std::find_if(words.begin(), words.end(),
+                                               [&](const Word &w) { return w.start_sample >= seam.overlap_end; });
+            const std::vector<Word> head(std::make_move_iterator(words.begin()), std::make_move_iterator(head_end));
+            words.erase(words.begin(), head_end);
+            merge_overlap_words(seam.pending, head, seam.overlap_end - Transcriber::piece_overlap, seam.overlap_end);
+            merged = true;
+        }
+        words.insert(words.begin(), std::make_move_iterator(seam.pending.begin()),
+                     std::make_move_iterator(seam.pending.end()));
+        seam.pending.clear();
+        seam.overlap_end = 0;
+    }
+    if (overlaps_next) {
+        const size_t overlap_start = piece_end - Transcriber::piece_overlap;
+        const auto tail = std::find_if(words.begin(), words.end(),
+                                       [&](const Word &w) { return w.end_sample > overlap_start; });
+        seam.pending.assign(std::make_move_iterator(tail), std::make_move_iterator(words.end()));
+        words.erase(tail, words.end());
+        seam.overlap_end = piece_end;
+    }
+    return merged;
+}
 
 size_t Transcriber::first_piece(const float *samples, size_t n) const { return piece_size(samples, n, chunk_limit()); }
 
@@ -53,25 +196,31 @@ std::vector<Word> Transcriber::transcribe_words(const float *samples, size_t n, 
     return out;
 }
 
-// Appends the words of the piece at sample `at` to `out` with their timestamps moved to the clip's origin.
-static void append_piece(std::vector<Word> &out, std::vector<Word> piece, size_t at) {
-    for (auto &word : piece) {
-        if (word.end_sample) {
-            word.start_sample += at;
-            word.end_sample += at;
-        }
-        out.push_back(std::move(word));
-    }
-}
 
 std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language language) {
     timing_ = {};
     std::vector<Word> out;
     if (samples.size() < sample_rate / 100)
         return out;
-    timing_.chunks = for_each_piece(samples, chunk_limit(), [&](size_t at, size_t size) {
-        append_piece(out, transcribe_words(samples.data() + at, size, language), at);
-    });
+    const auto plan = plan_pieces(samples, chunk_limit());
+    Seam seam;
+    for (const Piece &p : plan) {
+        auto piece = transcribe_words(samples.data() + p.at, p.size, language);
+        // A piece that shares samples with a neighbour is merged with it by the place of its words.
+        const bool seamed = p.overlaps_next || seam.overlap_end != 0;
+        if (seamed)
+            place_untimed(piece, p.size);
+        for (auto &word : piece) {
+            if (word.end_sample) {
+                word.start_sample += p.at;
+                word.end_sample += p.at;
+            }
+        }
+        if (seamed)
+            stitch_piece(seam, piece, p.at + p.size, p.overlaps_next);
+        out.insert(out.end(), std::make_move_iterator(piece.begin()), std::make_move_iterator(piece.end()));
+    }
+    timing_.chunks = plan.size();
     return out;
 }
 
@@ -80,15 +229,22 @@ std::string Transcriber::operator()(const std::vector<float> &samples, Language 
     std::string text;
     if (samples.size() < sample_rate / 100)
         return text;
-    timing_.chunks = for_each_piece(samples, chunk_limit(), [&](size_t at, size_t size) {
-        const auto piece = transcribe(samples.data() + at, size, language);
-        const auto trimmed = trim(piece);
-        if (trimmed.empty())
-            return;
-        if (!text.empty())
-            text += ' ';
-        text += trimmed;
-    });
+    const auto plan = plan_pieces(samples, chunk_limit());
+    if (std::any_of(plan.begin(), plan.end(), [](const Piece &p) { return p.overlaps_next; })) {
+        // Pieces that overlap are joined word by word.
+        text = join_words(words(samples, language));
+    } else {
+        for (const Piece &p : plan) {
+            const auto piece = transcribe(samples.data() + p.at, p.size, language);
+            const auto trimmed = trim(piece);
+            if (trimmed.empty())
+                continue;
+            if (!text.empty())
+                text += ' ';
+            text += trimmed;
+        }
+        timing_.chunks = plan.size();
+    }
     std::replace_if(text.begin(), text.end(), [](char c) { return c == '\n' || c == '\r'; }, ' ');
     return text;
 }

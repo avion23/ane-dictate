@@ -14,11 +14,17 @@ class Transcriber {
     struct Timing {
         double frontend_ms, encoder_ms, decoder_ms;
         size_t chunks;
+        // Encoder frames that held audio, and the frames of the shape buckets they ran in (the same number for a
+        // backend that runs unpadded): bucket_frames - valid_frames frames were padding.
+        size_t valid_frames = 0;
+        size_t bucket_frames = 0;
     };
 
     virtual ~Transcriber() = default;
     // Transcribes clips longer than max_chunk_samples() in pieces cut at the quietest point near the end of each
-    // window, joined by a space; the text is one line. Parakeet detects the language itself; it uses `language` only
+    // window, joined by a space; the text is one line. Where such a cut runs through speech the next piece starts
+    // piece_overlap earlier and the words both pieces heard are merged (merge_overlap_words): the text then is
+    // join_words(words()). Parakeet detects the language itself; it uses `language` only
     // to tell hesitation sounds from words ("um", "er" are words in de and nl).
     std::string operator()(const std::vector<float> &samples, Language language);
     // The same pieces as words with end timestamps (samples from the start of `samples`) and softmax confidences.
@@ -32,6 +38,9 @@ class Transcriber {
     // as long as it offers that many, or all that are left.
     size_t first_piece(const float *samples, size_t n) const;
     static constexpr size_t piece_lookahead = 2 * sample_rate;
+    // How much of a piece cut through speech the next piece hears again: 1 s, so that either side of the seam in its
+    // middle lies 500 ms inside one of the two pieces, past the encoder's +-320 ms of convolution context.
+    static constexpr size_t piece_overlap = sample_rate;
     // Loads custom vocabulary hotwords and replacement rules from `vocab_path` (empty clears them).
     virtual void set_vocab(const std::string &vocab_path) { (void)vocab_path; }
     // Where the encoder runs: "ANE" or "GPU".
@@ -45,6 +54,41 @@ class Transcriber {
     virtual std::vector<Word> transcribe_words(const float *samples, size_t n, Language language);
     Timing timing_{};
 };
+
+// Whether the piece samples[0, cut) of samples[0, n) ends inside speech, so that the next piece has to start
+// `overlap` samples before `cut`. False for the last piece (cut >= n), for a piece of no more than two overlaps, and
+// when the audio around the cut is silent: the 100 ms centered at the cut (the window of quietest_point()) are below
+// the level of speech (-60 dBFS), or is_silent() holds for the shortest span it judges, those 100 ms widened by
+// 25 ms on each side.
+bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overlap);
+
+// Gives the words of a piece of `size` samples that have no timestamp one by their share of its characters.
+void place_untimed(std::vector<Word> &words, size_t size);
+
+// Merges what two overlapping pieces heard in the samples [overlap_start, overlap_end) both hold: `tail_a`, the
+// words of the earlier piece that end after overlap_start, and `head_b`, the words of the later piece that start
+// before overlap_end, all with timestamps in the recording. `tail_a` becomes the merged words. A word both pieces
+// heard (an anchor of the longest common subsequence of the two lists; equal by same_word(), midpoints within 640 ms,
+// and not two hearings without a common sample that each lie on the side of their own piece's edge) is taken from the piece whose edge is farther away: the earlier piece up to the middle of
+// the overlap, the later piece past it, with the higher confidence and margin of the two. Words between anchors
+// are kept by the same rule, and beyond it where the other piece heard nothing: words of the earlier piece that end
+// before the first word of the later one, words of the later piece that start after the last word of the earlier
+// one (a piece that starts inside speech may hear nothing for a while). Start samples never decrease along the
+// merged words.
+void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &head_b, size_t overlap_start,
+                         size_t overlap_end);
+
+// The seam between a piece cut through speech and the piece after it.
+struct Seam {
+    std::vector<Word> pending; // the words of the earlier piece that end inside the overlap
+    size_t overlap_end = 0;    // where the earlier piece ends; 0: the piece before was cut in silence
+};
+
+// Passes the words of the piece that ends at `piece_end` (timestamps in the recording) through `seam`: merges the
+// pending words of the piece before into them, then, if this piece is cut through speech (`overlaps_next`), holds
+// back its words that end in its last Transcriber::piece_overlap samples. `words` is left with the words that are
+// final. A piece without any word leaves the pending words as they are. Returns whether two pieces were merged.
+bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next);
 
 // Throws if the backend is not built in or DIR does not hold its model. The Whistle backend has one model and
 // ignores `precision`.

@@ -673,6 +673,117 @@ void test_detokenize() {
           "delayed window-edge period keeps word end_sample at spoken letters");
 }
 
+// A decoder that reads the token and the duration of every frame off the encoder frame, and whose prediction network
+// remembers one thing: after "." (11) or "?" (13) the same mark cannot win again until another token was emitted.
+// Feature k of a frame is the logit of the k-th of span_outputs as in feature_decoder(); feature
+// span_outputs.size() + i, where set, makes duration i win. The LSTM forgets everything at each token (forget gate
+// closed, input and output gates open) and its cell j of both layers follows embedding column j, which is set for
+// the two marks alone; joint.pred turns that cell into a penalty on the mark's own feature.
+constexpr std::array<int, 7> span_outputs{7, 9, pk::blank, 11, 13, 15, 17};
+
+pk::TdtDecoder span_decoder() {
+    pk::TdtDecoder d = constant_decoder(0, 1);
+    std::fill(d.out.bias.begin(), d.out.bias.end(), -20.f);
+    d.dur_b.fill(0.f);
+    for (size_t k = 0; k < span_outputs.size(); ++k) {
+        d.out.w[size_t(span_outputs[k]) * pk::joint_dim + k] = 127;
+        d.out.scale[size_t(span_outputs[k])] = 1.f / 127.f;
+    }
+    for (size_t i = 0; i < pk::durations.size(); ++i)
+        d.dur_w[i * pk::joint_dim + span_outputs.size() + i] = 1.f;
+    const size_t n = size_t(pk::pred_dim);
+    const std::array<int, 2> marks{11, 13};
+    for (size_t j = 0; j < marks.size(); ++j) {
+        d.embed[size_t(marks[j]) * n + j] = float16_t(8.f);
+        const size_t feature = size_t(std::find(span_outputs.begin(), span_outputs.end(), marks[j]) - span_outputs.begin());
+        d.pred_w[feature * n + j] = -100.f;
+        for (auto &wx : d.wx) {
+            wx.w[(2 * n + j) * n + j] = 127; // the cell candidate of unit j reads input j
+            wx.scale[2 * n + j] = 10.f / 127.f;
+        }
+    }
+    for (auto &wx : d.wx) {
+        std::fill_n(wx.bias.begin(), n, 20.f);                           // input gate open
+        std::fill_n(wx.bias.begin() + std::ptrdiff_t(n), n, -20.f);      // forget gate closed
+        std::fill_n(wx.bias.begin() + std::ptrdiff_t(3 * n), n, 20.f);   // output gate open
+    }
+    return d;
+}
+
+// TDT (step, skip) to word spans: a token lasts from the frame it is emitted on to the frame its duration skips to,
+// a token of duration 0 one frame, and a word from the start of its first piece to the end of its last.
+void test_tdt_word_spans() {
+    constexpr int t = 16;
+    constexpr size_t frame = 1280; // samples: 80 ms
+    const auto d = span_decoder();
+    std::vector<float> enc(size_t(t) * pk::joint_dim, 0.f);
+    // Frame `f` emits `output` with `skip`; a mark of skip 0 leaves the frame to the blank behind it.
+    const auto set = [&](int f, int output, int skip) {
+        for (size_t k = 0; k < span_outputs.size(); ++k) {
+            if (span_outputs[k] == output)
+                enc[size_t(f) * pk::joint_dim + k] = feature_peak;
+            else if (span_outputs[k] == pk::blank)
+                enc[size_t(f) * pk::joint_dim + k] = feature_peak - 2.f;
+        }
+        enc[size_t(f) * pk::joint_dim + span_outputs.size() + size_t(skip)] = 8.f;
+    };
+    set(0, 7, 2);          // "▁hel"  frames [0, 2)
+    set(2, 9, 1);          // "lo"    [2, 3)
+    set(3, 11, 0);         // "."     skip 0: [3, 4), the decoder stays on frame 3
+    set(4, pk::blank, 1);  // a pause of one frame
+    set(5, 15, 4);         // "▁wor"  [5, 9)
+    set(9, 17, 3);         // "ld"    [9, 12)
+    set(12, 13, 0);        // "?"     skip 0: [12, 13)
+    set(13, 7, 4);         // "▁hel"  [13, 17) clamped to the clip: [13, 16)
+
+    const auto tokens = pk::decode_greedy(d, enc.data(), t, 1);
+    const std::array<std::array<int, 3>, 7> want{{{7, 0, 2}, {9, 2, 3}, {11, 3, 4}, {15, 5, 9}, {17, 9, 12}, {13, 12, 13}, {7, 13, 16}}};
+    check(tokens.size() == want.size(), "one token per emission: a mark of skip 0 is emitted once");
+    for (size_t i = 0; i < want.size(); ++i)
+        check(tokens[i].id == want[i][0] && tokens[i].start_frame == want[i][1] && tokens[i].end_frame == want[i][2],
+              "token span: from its frame to the frame its duration skips to");
+    check(same_tokens(pk::decode_greedy(d, enc.data(), t, 4), tokens), "lanes do not change the spans");
+
+    std::vector<std::string> pieces(size_t(pk::vocab), "x");
+    pieces[7] = "\xE2\x96\x81hel";
+    pieces[9] = "lo";
+    pieces[11] = ".";
+    pieces[13] = "?";
+    pieces[15] = "\xE2\x96\x81wor";
+    pieces[17] = "ld";
+    const auto words = pk::detokenize_words(pieces, tokens, dictate::Language::en);
+    check(words.size() == 3 && words[0].text == "hello." && words[1].text == "world?" && words[2].text == "hel",
+          "pieces and attached marks make words");
+    check(words[0].start_sample == 0 && words[0].end_sample == 3 * frame,
+          "a word spans its spoken pieces (skips 2 and 1), excluding trailing silent mark");
+    check(words[1].start_sample == 5 * frame && words[1].end_sample == 12 * frame,
+          "a word after a pause spans its spoken pieces (skips 4 and 3), excluding trailing mark");
+    check(words[2].start_sample == 13 * frame && words[2].end_sample == size_t(t) * frame,
+          "the last word ends with the clip");
+    for (size_t i = 0; i < words.size(); ++i)
+        check(words[i].start_sample < words[i].end_sample &&
+                  (i == 0 || (words[i - 1].start_sample <= words[i].start_sample &&
+                              words[i - 1].end_sample <= words[i].start_sample)),
+              "word intervals are not empty and do not go back or overlap");
+
+    // Every duration: a one-piece word of skip s lasts s frames (80 to 320 ms), and the next begins where it ends.
+    std::vector<float> steps(size_t(t) * pk::joint_dim, 0.f);
+    std::swap(enc, steps);
+    int at = 0;
+    for (const int skip : {1, 2, 3, 4}) {
+        set(at, 15, skip);
+        at += skip;
+    }
+    const auto step_words = pk::detokenize_words(pieces, pk::decode_greedy(d, enc.data(), at, 1), dictate::Language::en);
+    check(step_words.size() == 4, "one word per token");
+    size_t start = 0;
+    for (size_t i = 0; i < step_words.size(); ++i) {
+        check(step_words[i].start_sample == start && step_words[i].end_sample == start + (i + 1) * frame,
+              "a word of skip s lasts s frames");
+        start = step_words[i].end_sample;
+    }
+}
+
 // Vocalized hesitations are left out of the words; everything that merely looks like one stays.
 void test_detokenize_hesitations() {
     // One piece per word; a token's piece is looked up by the word's index in `vocabulary`.
@@ -2103,6 +2214,7 @@ int main(int argc, char **argv) {
         {"decode_margin", test_decode_margin},
         {"decode_predictor_cache", test_decode_predictor_cache},
         {"detokenize", test_detokenize},
+        {"tdt_word_spans", test_tdt_word_spans},
         {"detokenize_hesitations", test_detokenize_hesitations},
         {"subsampling_and_cpu_head", test_subsampling_and_cpu_head},
         {"safetensors_nonfinite", test_safetensors_nonfinite},

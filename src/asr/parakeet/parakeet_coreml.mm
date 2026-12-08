@@ -519,6 +519,8 @@ class ParakeetCoreML final : public ParakeetBackend {
 
         timing_.frontend_ms += ms_between(t0, t1);
         timing_.encoder_ms += ms_since(t1);
+        timing_.valid_frames += size_t(valid_t);
+        timing_.bucket_frames += size_t(b.cap);
         enc_out = enc_row_.data();
         return valid_t;
     }
