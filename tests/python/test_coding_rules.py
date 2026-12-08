@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -194,6 +195,35 @@ def test_markdown_relative_links_and_assets_exist() -> None:
     assert not violations, "Broken relative Markdown/asset/anchor links:\n" + "\n".join(violations)
 
 
+def _declared_versions() -> dict[str, str]:
+    """The semantic version each release manifest declares; a manifest without one fails loudly."""
+    cmake = re.search(
+        r"^project\(\s*ane_dictate\s+VERSION\s+(\d+\.\d+\.\d+)\b",
+        (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8"),
+        flags=re.MULTILINE,
+    )
+    assert cmake, "CMakeLists.txt: no project(ane_dictate VERSION X.Y.Z ...) declaration"
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    init = re.search(
+        r'^__version__\s*=\s*"(\d+\.\d+\.\d+)"\s*$',
+        (REPO_ROOT / "python" / "ane_weights" / "__init__.py").read_text(encoding="utf-8"),
+        flags=re.MULTILINE,
+    )
+    assert init, 'python/ane_weights/__init__.py: no __version__ = "X.Y.Z" declaration'
+    return {
+        "CMakeLists.txt": cmake.group(1),
+        "pyproject.toml": pyproject,
+        "python/ane_weights/__init__.py": init.group(1),
+    }
+
+
+def test_release_manifests_declare_one_version() -> None:
+    versions = _declared_versions()
+    assert len(set(versions.values())) == 1, "Version drift between release manifests: " + ", ".join(
+        f"{path} declares {version}" for path, version in versions.items()
+    )
+
+
 def main() -> int:
     checks = [
         test_coding_rules_doc_exists,
@@ -203,6 +233,7 @@ def main() -> int:
         test_zero_fp32_ane_surface_calls_or_dead_f32_transpose,
         test_zero_silent_or_true_in_shell_scripts,
         test_markdown_relative_links_and_assets_exist,
+        test_release_manifests_declare_one_version,
     ]
     for fn in checks:
         try:
@@ -212,7 +243,7 @@ def main() -> int:
             return 1
     print(
         "PASS CODING_RULES static verification "
-        "(0 locks/mutexes/semaphores, DAG clean, binary16 surfaces, 0 '|| true', valid links)"
+        "(0 locks/mutexes/semaphores, DAG clean, binary16 surfaces, 0 '|| true', valid links, one version)"
     )
     return 0
 

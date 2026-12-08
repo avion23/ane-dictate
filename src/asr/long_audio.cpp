@@ -37,20 +37,6 @@ bool has_abrupt_file_onset(const std::vector<float> &held, size_t limit) {
            ac_rms(held.data() + frame_20ms, frame_20ms) >= onset_ac_rms;
 }
 
-// Gives the words of a piece of `size` samples that have no timestamp one by their share of its characters.
-void place_untimed(std::vector<Word> &words, size_t size) {
-    if (std::none_of(words.begin(), words.end(), [](const Word &w) { return w.end_sample == 0; }))
-        return;
-    size_t chars = 0;
-    for (const auto &w : words)
-        chars += w.text.size() + 1;
-    size_t seen = 0;
-    for (auto &w : words) {
-        w.start_sample = size * seen / chars;
-        seen += w.text.size() + 1;
-        w.end_sample = size * seen / chars;
-    }
-}
 } // namespace
 
 LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &source, Language language,
@@ -63,6 +49,7 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
     piece.reserve(limit);
     size_t base = 0;
     bool ended = false;
+    Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
     for (;;) {
         while (!ended && held.size() < want) {
             const size_t at = held.size();
@@ -88,7 +75,10 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
         piece.insert(piece.end(), held.begin(), held.begin() + std::ptrdiff_t(size));
         std::vector<Word> words;
         // The model turns a piece without speech into a hallucinated phrase.
-        if (is_silent(piece)) {
+        const bool silent = is_silent(piece);
+        const bool overlaps_next =
+            !silent && cut_needs_overlap(held.data(), held.size(), size, Transcriber::piece_overlap);
+        if (silent) {
             ++result.silent_pieces;
         } else {
             words = transcriber.words(piece, language);
@@ -110,9 +100,12 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
                 w.start_sample = std::min(base + w.start_sample, w.end_sample);
             }
         }
+        if (stitch_piece(seam, words, base + size, overlaps_next))
+            ++result.overlap_merges;
         ++result.pieces;
-        held.erase(held.begin(), held.begin() + std::ptrdiff_t(size));
-        base += size;
+        const size_t step = overlaps_next ? size - Transcriber::piece_overlap : size;
+        held.erase(held.begin(), held.begin() + std::ptrdiff_t(step));
+        base += step;
         on_piece(std::move(words), base);
     }
     result.samples = base;

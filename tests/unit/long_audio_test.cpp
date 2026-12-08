@@ -102,13 +102,115 @@ struct Heard {
     LongAudioResult result;
 };
 
-Heard hear(BurstModel &model, const SampleSource &source) {
+Heard hear(Transcriber &model, const SampleSource &source) {
     Heard heard;
     heard.result = transcribe_long(model, source, Language::detect, [&](std::vector<Word> &&words, size_t end) {
         heard.words.insert(heard.words.end(), words.begin(), words.end());
         heard.ends.push_back(end);
     });
     return heard;
+}
+
+// Speech without a pause: a word every 350 ms, each a 1 kHz square wave at a level of its own, by which a model
+// that hears any stretch of the recording knows the word. The levels go up and down from word to word, so the
+// quietest 100 ms near the end of a window lie inside a word.
+constexpr size_t word_len = sample_rate * 35 / 100;
+constexpr size_t spoken = 100; // 35 s
+constexpr size_t edge_margin = sample_rate * 24 / 100;
+
+float spoken_sample(size_t i) {
+    const float level = 0.1f + 0.005f * float((i / word_len) * 37 % spoken);
+    return i % 16 < 8 ? level : -level;
+}
+
+size_t spoken_word(float sample) { // 73 * 37 = 1 (mod 100)
+    return size_t(std::lround((std::fabs(sample) - 0.1f) / 0.005f)) * 73 % spoken;
+}
+
+std::string word_name(size_t k) {
+    char name[8];
+    std::snprintf(name, sizeof(name), "w%03zu", k);
+    return name;
+}
+
+// A model that, like an encoder with a receptive field, hears a word cleanly only with 240 ms of the recording on
+// both sides of it inside the piece (the recording's own start and end are no cut). A word closer to an edge of the
+// piece comes out as "frag", a word the edge runs through as the part of its name on this side of the edge.
+class ContinuousSpeechBoundaryModel final : public Transcriber {
+    size_t limit_;
+
+  public:
+    size_t longest = 0;
+
+    explicit ContinuousSpeechBoundaryModel(size_t limit) : limit_(limit) {}
+    const char *encoder_device() const override { return "test"; }
+
+  protected:
+    size_t max_chunk_samples() const override { return limit_; }
+    std::string transcribe(const float *, size_t, Language) override { return {}; }
+    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
+        longest = std::max(longest, n);
+        std::vector<Word> words;
+        for (size_t a = 0; a < n;) {
+            if (samples[a] == 0.f) { // the lead-in transcribe_long() pads an abrupt start with
+                ++a;
+                continue;
+            }
+            const size_t k = spoken_word(samples[a]);
+            size_t b = a;
+            while (b < n && samples[b] != 0.f && spoken_word(samples[b]) == k)
+                ++b;
+            const bool whole = b - a == word_len;
+            const bool context = (k == 0 || a >= edge_margin) && (k + 1 == spoken || n - b >= edge_margin);
+            const std::string name = word_name(k);
+            words.push_back({!whole ? (b == n ? name.substr(0, 2) : name.substr(2)) : context ? name : "frag", a, b, 0.9f});
+            a = b;
+        }
+        return words;
+    }
+};
+
+// What is wrong with `words` as a transcript of the continuous speech: nothing when every word is there once, in
+// order and at its place.
+struct Damage {
+    size_t frags = 0, doubled = 0, missing = 0, misplaced = 0;
+    bool none() const { return frags + doubled + missing + misplaced == 0; }
+};
+
+Damage damage(const std::vector<Word> &words) {
+    Damage d;
+    std::vector<size_t> seen(spoken, 0);
+    for (size_t i = 0; i < words.size(); ++i) {
+        const Word &w = words[i];
+        size_t k = spoken;
+        for (size_t c = 0; c < spoken && k == spoken; ++c)
+            if (w.text == word_name(c))
+                k = c;
+        if (k == spoken) {
+            ++d.frags;
+            continue;
+        }
+        ++seen[k];
+        d.misplaced += (k != i || w.start_sample != k * word_len || w.end_sample != (k + 1) * word_len) ? 1 : 0;
+    }
+    for (const size_t count : seen) {
+        d.missing += count == 0 ? 1 : 0;
+        d.doubled += count > 1 ? count - 1 : 0;
+    }
+    return d;
+}
+
+std::string join_words(const std::vector<Word> &words) {
+    std::string text;
+    for (const auto &w : words)
+        text += (text.empty() ? "" : " ") + w.text;
+    return text;
+}
+
+bool same_words(const std::vector<Word> &a, const std::vector<Word> &b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const Word &x, const Word &y) {
+               return x.text == y.text && x.start_sample == y.start_sample && x.end_sample == y.end_sample;
+           });
 }
 } // namespace
 
@@ -247,6 +349,128 @@ int main() {
         check(heard.words.size() == 1 && heard.words[0].start_sample < 16 &&
                   heard.words[0].end_sample <= burst_len && heard.words[0].end_sample + 16 > burst_len,
               "abrupt onset: word timestamp shifted back accurately to sample 0");
+    }
+
+    {
+        // 35 s of speech without a pause, four encoder windows and more: every cut runs through a word, so the
+        // pieces overlap by a second and what both heard is merged. Every word once, in order, at its place.
+        std::vector<float> samples(spoken * word_len);
+        for (size_t i = 0; i < samples.size(); ++i)
+            samples[i] = spoken_sample(i);
+        std::string expected;
+        for (size_t k = 0; k < spoken; ++k)
+            expected += (k ? " " : "") + word_name(k);
+
+        ContinuousSpeechBoundaryModel whole(limit);
+        const auto reference = whole.words(samples, Language::detect);
+        const Damage in_words = damage(reference);
+        std::fprintf(stderr, "continuous words(): %zu words in %zu pieces, %zu frag, %zu doubled, %zu missing, %zu misplaced\n",
+                     reference.size(), whole.timing().chunks, in_words.frags, in_words.doubled, in_words.missing,
+                     in_words.misplaced);
+        check(whole.timing().chunks >= 4 && whole.longest <= limit, "continuous: four encoder windows or more");
+        check(in_words.frags == 0, "continuous words(): no word corrupted at a cut");
+        check(in_words.doubled == 0, "continuous words(): no word twice");
+        check(in_words.missing == 0 && in_words.misplaced == 0 && reference.size() == spoken,
+              "continuous words(): every word once, in order, at its place");
+        check(whole(samples, Language::detect) == expected, "continuous operator(): every word once, in order");
+        check(whole(samples, Language::detect) == join_words(whole.words(samples, Language::detect)),
+              "continuous: operator() is the words of words()");
+
+        for (const size_t most_read : {size_t(sample_rate), size_t(777)}) {
+            ContinuousSpeechBoundaryModel model(limit);
+            size_t at = 0;
+            const auto heard = hear(model, [&](float *dst, size_t max) {
+                const size_t n = std::min({max, most_read, samples.size() - at});
+                std::copy_n(samples.begin() + std::ptrdiff_t(at), n, dst);
+                at += n;
+                return n;
+            });
+            const Damage streamed = damage(heard.words);
+            std::fprintf(stderr, "continuous transcribe_long(%zu): %zu words in %zu pieces, %zu merges, %zu frag, %zu doubled, %zu missing\n",
+                         most_read, heard.words.size(), heard.result.pieces, heard.result.overlap_merges, streamed.frags,
+                         streamed.doubled, streamed.missing);
+            check(heard.result.samples == samples.size() && heard.ends.back() == samples.size(),
+                  "continuous streamed: the whole recording is read");
+            check(heard.result.overlap_merges >= 3 && heard.result.overlap_merges + 1 == heard.result.pieces,
+                  "continuous streamed: every seam is an overlap that was merged");
+            check(streamed.frags == 0 && streamed.doubled == 0, "continuous streamed: no word corrupted or twice");
+            check(streamed.none() && heard.words.size() == spoken, "continuous streamed: every word once, in order, at its place");
+            check(same_words(heard.words, reference), "continuous streamed: the words of words()");
+            check(heard.result.peak_buffered <= most_held && model.longest <= limit, "continuous streamed: bounded");
+            bool final_words = true; // no word is handed over before the sample it is final up to
+            for (size_t i = 0, w = 0; i < heard.ends.size(); ++i)
+                for (; w < heard.words.size() && heard.words[w].end_sample <= heard.ends[i]; ++w)
+                    final_words = final_words && (i == 0 || heard.words[w].end_sample > heard.ends[i - 1]);
+            check(final_words, "continuous streamed: words come with the piece that makes them final");
+        }
+
+        // Speech with pauses is cut in them: no overlap, no extra pass.
+        Recording pauses(2 * 3600 * sample_rate);
+        BurstModel bursts(limit, true);
+        const auto clean = hear(bursts, pauses.source());
+        check(clean.result.overlap_merges == 0 && clean.words.size() == pauses.starts().size(),
+              "pauses: a cut in silence needs no overlap");
+    }
+
+    {
+        // merge_overlap_words(): one second both pieces heard, the seam in its middle at sample 8000.
+        const auto texts = [](const std::vector<Word> &words) { return join_words(words); };
+        // The earlier piece mangles its last word, the later one its first; "the" is said twice within 640 ms.
+        std::vector<Word> a = {{"so", 0, 2000, 0.9f, 0.5f}, {"the", 2500, 4500, 0.6f, 0.9f}, {"cat,", 5000, 7600, 0.7f, 0.2f},
+                               {"the", 8400, 10000, 0.8f, 0.8f}, {"ma", 11000, 16000, 0.3f, 0.1f}};
+        const std::vector<Word> b = {{"oh", 0, 2200, 0.2f, 0.1f}, {"The", 2600, 4400, 0.9f, 0.3f}, {"cat", 5100, 7700, 0.9f, 0.9f},
+                                     {"the", 8500, 10100, 0.9f, 0.7f}, {"mat", 11000, 15000, 0.9f, 0.9f}, {"sat", 15500, 19000, 0.9f, 0.9f}};
+        merge_overlap_words(a, b, 0, 16000);
+        check(texts(a) == "so the cat, the mat sat", "merge: each side of the seam from the piece that heard it whole");
+        check(a.size() == 6 && a[1].confidence == 0.9f && a[1].margin == 0.9f && a[2].start_sample == 5000 &&
+                  a[3].start_sample == 8500 && a[3].confidence == 0.9f && a[3].margin == 0.8f,
+              "merge: an anchor has the place of its piece and the higher confidence and margin of the two");
+        // The same word a frame apart across the seam is one word, not none and not two.
+        std::vector<Word> jitter = {{"seam", 6900, 9000, 0.9f, 0.9f}};
+        merge_overlap_words(jitter, {{"seam", 7100, 9200, 0.9f, 0.9f}}, 0, 16000);
+        check(jitter.size() == 1 && jitter[0].start_sample == 6900, "merge: a word on the seam is kept once");
+        // A piece that starts inside speech places its first words late: the same words, once. (Timestamps of the
+        // ANE model on a seam of 22 s of synthesized speech.)
+        std::vector<Word> lagging = {{"bridge", 78080, 81920, 0.9f, 0.9f}, {"where", 83200, 85760, 0.9f, 0.9f}, {"seven", 85760, 88320, 0.9f, 0.9f}};
+        merge_overlap_words(lagging, {{"Where", 88907, 91467, 0.7f, 0.9f}, {"seven", 91467, 95307, 0.9f, 0.9f}, {"small", 95307, 100427, 0.9f, 0.9f}},
+                            78667, 94667);
+        check(texts(lagging) == "bridge where seven small", "merge: words the later piece places late are the same words");
+        // Two hearings apart from each other, each at the edge of its own piece, are no anchor and no word.
+        std::vector<Word> edges = {{"x", 1000, 3000, 0.9f, 0.9f}, {"frag", 9000, 12000, 0.9f, 0.9f}};
+        merge_overlap_words(edges, {{"frag", 2000, 6000, 0.9f, 0.9f}, {"y", 9000, 13000, 0.9f, 0.9f}}, 0, 16000);
+        check(texts(edges) == "x y", "merge: fragments at the two edges do not anchor each other");
+        // Words that do not match are no anchors: a repeated word more than 640 ms away stays two.
+        std::vector<Word> twice = {{"no", 1000, 3000, 0.9f, 0.9f}};
+        merge_overlap_words(twice, {{"no", 12000, 14000, 0.9f, 0.9f}}, 0, 16000);
+        check(texts(twice) == "no no", "merge: the same word said twice is kept twice");
+        // Whatever the pieces claim, the merged words do not go back in time.
+        std::vector<Word> crossed = {{"late", 7000, 9000, 0.9f, 0.9f}};
+        merge_overlap_words(crossed, {{"early", 3000, 14000, 0.9f, 0.9f}}, 0, 16000);
+        check(crossed.size() == 2 && crossed[1].start_sample == 7000 && crossed[1].end_sample == 14000,
+              "merge: start samples never decrease");
+        // Where one piece heard nothing, the other is believed past the seam as well.
+        std::vector<Word> alone = {{"left", 5000, 7000, 0.9f, 0.9f}, {"over", 9000, 12000, 0.9f, 0.9f}};
+        merge_overlap_words(alone, {}, 0, 16000);
+        check(texts(alone) == "left over", "merge: the later piece heard nothing, the earlier one keeps its words");
+        merge_overlap_words(alone, {{"words", 13000, 15000, 0.9f, 0.9f}}, 0, 16000);
+        check(texts(alone) == "left over words", "merge: a word before the first word of the later piece is kept");
+        std::vector<Word> mute;
+        merge_overlap_words(mute, {{"early", 1000, 3000, 0.9f, 0.9f}, {"on", 9000, 11000, 0.9f, 0.9f}}, 0, 16000);
+        check(texts(mute) == "early on", "merge: the earlier piece heard nothing, the later one keeps its words");
+        std::vector<Word> none;
+        merge_overlap_words(none, {}, 0, 16000);
+        check(none.empty(), "merge: nothing heard twice is nothing");
+
+        // cut_needs_overlap(): only a cut through speech, never the last piece or a short one.
+        std::vector<float> tone(6 * sample_rate);
+        for (size_t i = 0; i < tone.size(); ++i)
+            tone[i] = 0.2f * std::sin(2.f * 3.1415926f * 440.f * float(i) / float(sample_rate));
+        const size_t cut = 4 * sample_rate, overlap = Transcriber::piece_overlap;
+        check(cut_needs_overlap(tone.data(), tone.size(), cut, overlap), "overlap: a cut through speech");
+        check(!cut_needs_overlap(tone.data(), cut, cut, overlap), "overlap: not after the last piece");
+        check(!cut_needs_overlap(tone.data(), tone.size(), 2 * overlap, overlap), "overlap: not for a piece of two overlaps");
+        std::fill(tone.begin() + std::ptrdiff_t(cut - sample_rate / 20), tone.begin() + std::ptrdiff_t(cut + sample_rate / 20), 0.f);
+        check(!cut_needs_overlap(tone.data(), tone.size(), cut, overlap), "overlap: not in a pause of 100 ms");
     }
 
     if (failures)

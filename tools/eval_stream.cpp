@@ -83,13 +83,22 @@ std::vector<Mode> parse_modes(std::string_view arg) {
 }
 
 // One word of the output text. The softmax confidence is absent for a backend without word timestamps (its words
-// carry a placeholder 1.0); the commit lag is how much audio had been recorded past the end of the word when it was
-// typed, and is absent in batch mode as well.
+// carry a placeholder 1.0), and so are the start and end of the word in the clip; the commit lag is how much audio
+// had been recorded past the end of the word when it was typed, and is absent in batch mode as well.
 struct TypedWord {
     std::optional<float> confidence;
     std::optional<double> lag_ms;
     std::optional<double> commit_ms; // how much of the clip had been recorded when the word was typed; live only
+    std::optional<double> start_ms, end_ms;
 };
+
+// A word of a transcript whose timestamps count from sample `origin` of the clip.
+TypedWord typed_word(const Word &w, size_t origin, std::optional<double> lag_ms, std::optional<double> commit_ms) {
+    if (w.end_sample == 0) // no timestamp: the confidence is a placeholder too
+        return {std::nullopt, std::nullopt, commit_ms, std::nullopt, std::nullopt};
+    return {w.confidence, lag_ms, commit_ms, 1000.0 * double(origin + w.start_sample) / double(sample_rate),
+            1000.0 * double(origin + w.end_sample) / double(sample_rate)};
+}
 
 struct EvalResult {
     std::string text;
@@ -101,6 +110,8 @@ struct EvalResult {
     double decoder_ms = 0.0;
     double total_ms = 0.0;
     double wall_ms = 0.0;
+    size_t valid_frames = 0;  // encoder frames that held audio
+    size_t bucket_frames = 0; // frames of the shape buckets they ran in
 };
 
 void add_timing(EvalResult &r, const Transcriber::Timing &tm) {
@@ -108,6 +119,8 @@ void add_timing(EvalResult &r, const Transcriber::Timing &tm) {
     r.frontend_ms += tm.frontend_ms;
     r.encoder_ms += tm.encoder_ms;
     r.decoder_ms += tm.decoder_ms;
+    r.valid_frames += tm.valid_frames;
+    r.bucket_frames += tm.bucket_frames;
     r.total_ms += tm.frontend_ms + tm.encoder_ms + tm.decoder_ms;
 }
 
@@ -168,16 +181,13 @@ void trace_typed(EvalResult &r, const std::string &typed, std::initializer_list<
             continue;
         for (size_t k = 0; k < words.size(); ++k) {
             const Word &w = (*src.words)[*from + k];
-            if (w.end_sample == 0) { // no timestamp: the confidence is a placeholder too
-                r.words.push_back({std::nullopt, std::nullopt, commit_ms});
-                continue;
-            }
             const size_t end = std::min(src.origin + w.end_sample, commit_at);
-            r.words.push_back({w.confidence, 1000.0 * double(commit_at - end) / double(sample_rate), commit_ms});
+            r.words.push_back(
+                typed_word(w, src.origin, 1000.0 * double(commit_at - end) / double(sample_rate), commit_ms));
         }
         return;
     }
-    r.words.resize(r.words.size() + words.size(), {std::nullopt, std::nullopt, commit_ms});
+    r.words.resize(r.words.size() + words.size(), {std::nullopt, std::nullopt, commit_ms, std::nullopt, std::nullopt});
 }
 
 EvalResult run_batch(Transcriber &t, const std::vector<float> &samples, Language lang) {
@@ -187,7 +197,7 @@ EvalResult run_batch(Transcriber &t, const std::vector<float> &samples, Language
         add_timing(r, t.timing());
         r.text = join_text(words);
         for (const auto &w : words)
-            r.words.push_back({w.end_sample ? std::optional<float>(w.confidence) : std::nullopt, std::nullopt, std::nullopt});
+            r.words.push_back(typed_word(w, 0, std::nullopt, std::nullopt));
     }
     return r;
 }
@@ -286,24 +296,32 @@ void print_row(const std::string &wav, Mode mode, size_t n_samples, const EvalRe
     const double audio_ms = 1000.0 * double(n_samples) / double(sample_rate);
     const double duty_pct = audio_ms > 0.0 ? 100.0 * r.encoder_ms / audio_ms : 0.0;
     const LagStats lag = lag_stats(r.words);
-    std::string confs = "[", lags = "[", commits = "[";
+    // The share of the encoder's frames that were padding up to the shape bucket.
+    const double padding_waste_pct =
+        r.bucket_frames > 0 ? 100.0 * double(r.bucket_frames - r.valid_frames) / double(r.bucket_frames) : 0.0;
+    std::string confs = "[", lags = "[", commits = "[", starts = "[", ends = "[";
     for (size_t i = 0; i < r.words.size(); ++i) {
         const char *sep = i ? "," : "";
         const auto &w = r.words[i];
         confs += sep + json_number(w.confidence ? std::optional<double>(*w.confidence) : std::nullopt, "%.4f");
         lags += sep + json_number(w.lag_ms, "%.1f");
         commits += sep + json_number(w.commit_ms, "%.1f");
+        starts += sep + json_number(w.start_ms, "%.1f");
+        ends += sep + json_number(w.end_ms, "%.1f");
     }
     // The commit lag of the clip's last word: how long the end of an utterance waits for its last word.
     const auto last_lag = r.words.empty() ? std::nullopt : r.words.back().lag_ms;
     std::printf("{\"wav\":%s,\"mode\":\"%s\",\"audio_s\":%.3f,\"eval_count\":%zu,\"tick_count\":%zu,"
                 "\"frontend_ms\":%.2f,\"encoder_ms\":%.2f,\"decoder_ms\":%.2f,\"total_ms\":%.2f,\"wall_ms\":%.2f,"
                 "\"duty_pct\":%.2f,\"mean_commit_lag_ms\":%s,\"p90_commit_lag_ms\":%s,\"word_confs\":%s],"
-                "\"word_lags_ms\":%s],\"last_word_lag_ms\":%s,\"word_commit_ms\":%s],\"text\":%s}\n",
+                "\"word_lags_ms\":%s],\"last_word_lag_ms\":%s,\"word_commit_ms\":%s],\"valid_frames\":%zu,"
+                "\"bucket_frames\":%zu,\"padding_waste_pct\":%.2f,\"word_starts_ms\":%s],\"word_ends_ms\":%s],"
+                "\"text\":%s}\n",
                 json_escape(wav).c_str(), mode_name(mode), audio_ms / 1000.0, r.eval_count, r.tick_count,
                 r.frontend_ms, r.encoder_ms, r.decoder_ms, r.total_ms, r.wall_ms, duty_pct,
                 json_number(lag.mean_ms, "%.1f").c_str(), json_number(lag.p90_ms, "%.1f").c_str(), confs.c_str(),
-                lags.c_str(), json_number(last_lag, "%.1f").c_str(), commits.c_str(), json_escape(r.text).c_str());
+                lags.c_str(), json_number(last_lag, "%.1f").c_str(), commits.c_str(), r.valid_frames, r.bucket_frames,
+                padding_waste_pct, starts.c_str(), ends.c_str(), json_escape(r.text).c_str());
 }
 } // namespace
 
