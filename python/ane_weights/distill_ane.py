@@ -26,7 +26,7 @@ import numpy as np
 from mlx.utils import tree_map
 from scipy.signal import butter, fftconvolve, sosfilt
 
-from ane_weights.acoustics import multi_condition_pairs
+from ane_weights.acoustics import live_frontier_pairs, multi_condition_pairs
 from ane_weights.audio import (
     QUIET_SPEECH_RMS_DBFS,
     SAY_BIN,
@@ -201,6 +201,33 @@ DISTILL_PROMPTS: tuple[str, ...] = (
     "Always detach debugging probes before measuring production power consumption.",
     "Canoes slipped silently across mirror smooth lake water at sunrise.",
     "Numerical stability improves dramatically when orthogonal projections remove constant offsets.",
+)
+
+MULTILINGUAL_INTERROGATIVE_PROMPTS: tuple[tuple[str, str], ...] = (
+    ("en", "Did the backup server finish replicating forty two gigabytes before midnight?"),
+    ("en", "Why does the right edge horizon drop punctuation when background chatter rises?"),
+    ("en", "Could you confirm whether flight 418 leaves from gate twelve or nineteen?"),
+    ("en", "How many milliseconds of trailing silence separate a comma from a question mark?"),
+    ("en", "Should we rollback the deployment if calibration error crosses three percent?"),
+    ("en", "Wait, that single weight blob saved five hundred megabytes on disk!"),
+    ("de", "Können Sie prüfen, ob das Paket um 14:30 Uhr im Lager eingetroffen ist?"),
+    ("de", "Warum verliert das Modell am Satzende manchmal das Fragezeichen?"),
+    ("de", "Haben wir für die Besprechung am Freitag schon 250 Euro eingeplant?"),
+    ("de", "Achtung, die Temperatur im Prüfraum steigt über achtunddreißig Grad!"),
+    ("fr", "Pouvez-vous confirmer si la livraison arrivera avant 16h30 demain?"),
+    ("fr", "Pourquoi le décodeur hésite-t-il sur les deux dernières syllabes de la phrase?"),
+    ("fr", "Combien de paquets ont traversé la passerelle pendant l'essai de charge?"),
+    ("fr", "Formidable, la mémoire consommée reste sous quatre-vingts mégaoctets!"),
+    ("es", "¿Podrías revisar si el presupuesto de 350 euros cubre las licencias nuevas?"),
+    ("es", "¿Cuándo termina la sincronización automática de los archivos cifrados?"),
+    ("es", "¿Qué latencia máxima observamos durante la prueba con ruido de cafetería?"),
+    ("es", "¡Excelente, ninguna palabra fantasma apareció durante los silencios largos!"),
+    ("it", "Potresti controllare se l'aggiornamento parte automaticamente alle 18:15?"),
+    ("it", "Quanti campioni acustici servono per stabilizzare il confine dell'ultima parola?"),
+    ("it", "Perché il filtro vocale riduce il guadagno sotto quaranta decibel?"),
+    ("nl", "Kun je nakijken of het rapport vóór 15:45 uur naar de klant is verzonden?"),
+    ("nl", "Hoeveel geheugen gebruikt het gedeelde spraakmodel tijdens directe dictatie?"),
+    ("nl", "Waarom verschijnt het vraagteken pas na driehonderd milliseconden stilte?"),
 )
 
 
@@ -622,11 +649,16 @@ def _corpus_fingerprint(
     top_k: int | None,
     teacher_weights: dict[str, np.ndarray],
     teacher_clips: Sequence[np.ndarray] | None = None,
+    valid_samples: Sequence[int | None] | None = None,
 ) -> str:
     """Content digest of everything cached teacher targets are a function of: teacher weights and every sample."""
     h = hashlib.sha256()
     has_paired = teacher_clips is not None
-    h.update(f"v3;n={len(clips)};top_k={top_k};paired={int(has_paired)};".encode())
+    has_frontier = valid_samples is not None and any(v is not None for v in valid_samples)
+    v_tag = "v4" if has_frontier else "v3"
+    h.update(f"{v_tag};n={len(clips)};top_k={top_k};paired={int(has_paired)};".encode())
+    if has_frontier and valid_samples is not None:
+        h.update(",".join("" if v is None else str(int(v)) for v in valid_samples).encode() + b";")
     for a in alphas:
         h.update(f"{float(a):.7g},".encode())
     for c in clips:
@@ -656,10 +688,14 @@ def save_teacher_targets_cache(
         raise ValueError("Cannot save empty teacher targets cache")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     t_lens = np.array([int(it["t_len"]) for it in targets], dtype=np.int32)
+    sup_t_lens = np.array([int(it.get("supervise_t", it["t_len"])) for it in targets], dtype=np.int32)
+    frontier_flags = np.array([1 if it.get("is_live_frontier") else 0 for it in targets], dtype=np.uint8)
     s_lens = np.array([int(it["step_t"].shape[0]) for it in targets], dtype=np.int32)
     payload: dict[str, Any] = {
         "meta_json": np.array(json.dumps(meta, sort_keys=True)),
         "t_lens": t_lens,
+        "sup_t_lens": sup_t_lens,
+        "frontier_flags": frontier_flags,
         "s_lens": s_lens,
         "sub_feat_cat": np.concatenate([np.asarray(it["sub_feat"], dtype=np.float16) for it in targets], axis=0),
         "h23_cat": np.concatenate([np.asarray(it["teacher_h23"], dtype=np.float16) for it in targets], axis=0),
@@ -700,6 +736,8 @@ def load_teacher_targets_cache(
                 if stored_meta.get(k) != v:
                     return None
         t_lens = z["t_lens"]
+        sup_t_lens = z["sup_t_lens"] if "sup_t_lens" in z else t_lens
+        frontier_flags = z["frontier_flags"] if "frontier_flags" in z else np.zeros_like(t_lens, dtype=np.uint8)
         s_lens = z["s_lens"]
         sub_cat = z["sub_feat_cat"]
         h23_cat = z["h23_cat"]
@@ -714,12 +752,14 @@ def load_teacher_targets_cache(
     items: list[dict[str, Any]] = []
     t_off = 0
     s_off = 0
-    for t_len_np, s_len_np in zip(t_lens, s_lens, strict=True):
+    for t_len_np, sup_np, f_flag, s_len_np in zip(t_lens, sup_t_lens, frontier_flags, s_lens, strict=True):
         t_l = int(t_len_np)
         s_l = int(s_len_np)
         rec: dict[str, Any] = {
             "sub_feat": np.ascontiguousarray(sub_cat[t_off : t_off + t_l], dtype=np.float16),
             "t_len": t_l,
+            "supervise_t": int(sup_np),
+            "is_live_frontier": bool(int(f_flag)),
             "teacher_h23": np.ascontiguousarray(h23_cat[t_off : t_off + t_l], dtype=np.float16),
             "step_t": np.ascontiguousarray(step_t_cat[s_off : s_off + s_l], dtype=np.int32),
             "pred_vecs": np.ascontiguousarray(pred_cat[s_off : s_off + s_l], dtype=np.float16),
@@ -744,6 +784,7 @@ def extract_teacher_targets(
     clips: Sequence[np.ndarray],
     *,
     teacher_clips: Sequence[np.ndarray] | None = None,
+    valid_samples: Sequence[int | None] | None = None,
     top_k: int | None = None,
     compact_fp16: bool = True,
     cache_path: Path | None = None,
@@ -758,6 +799,8 @@ def extract_teacher_targets(
     """
     if teacher_clips is not None and len(teacher_clips) != len(clips):
         raise ValueError(f"teacher_clips length {len(teacher_clips)} != clips length {len(clips)}")
+    if valid_samples is not None and len(valid_samples) != len(clips):
+        raise ValueError(f"valid_samples length {len(valid_samples)} != clips length {len(clips)}")
     if cache_path is not None:
         cached = load_teacher_targets_cache(cache_path, expected_meta=cache_meta)
         if cached is not None:
@@ -782,9 +825,14 @@ def extract_teacher_targets(
     items: list[dict[str, Any]] = []
     for c_idx, clip in enumerate(clips):
         t_clip = teacher_clips[c_idx] if teacher_clips is not None else clip
-        if t_clip.size != clip.size:
+        v_samp = valid_samples[c_idx] if valid_samples is not None else None
+        if v_samp is None and t_clip.size != clip.size:
             raise ValueError(
                 f"teacher_clips[{c_idx}] length {t_clip.size} != student clips[{c_idx}] length {clip.size}"
+            )
+        if v_samp is not None and not (0 < int(v_samp) <= min(clip.size, t_clip.size)):
+            raise ValueError(
+                f"valid_samples[{c_idx}]={v_samp} out of range for student={clip.size}, teacher={t_clip.size}"
             )
         mel_np, _ = compute_mel(clip, mag_mode=MagMode.L2)
         mel_mx = mx.array(mel_np, dtype=mx.float32)
@@ -798,12 +846,17 @@ def extract_teacher_targets(
         assert t_states is not None
         t_h23 = t_states[-1][0]
         mx.eval(sub_feat, enc_proj, t_h23)
-        if int(sub_feat.shape[1]) != int(t_h23.shape[0]):
-            raise ValueError(
-                f"clip {c_idx}: student sub_feat frames {sub_feat.shape[1]} != teacher h23 frames {t_h23.shape[0]}"
-            )
-
         t_len = int(sub_feat.shape[1])
+        t_full_len = int(t_h23.shape[0])
+        if v_samp is None:
+            if t_len != t_full_len:
+                raise ValueError(
+                    f"clip {c_idx}: student sub_feat frames {t_len} != teacher h23 frames {t_full_len}"
+                )
+            sup_t = t_len
+        else:
+            # FastConformer stride is 8 * 160 = 1280 samples (80 ms); supervise active prefix frames before 240 ms pad.
+            sup_t = max(1, min(t_len, t_full_len, int(v_samp) // 1280))
         enc_np = np.array(enc_proj[0], dtype=np.float32)
         h_s = np.zeros((2, PRED_DIM), dtype=np.float32)
         c_s = np.zeros((2, PRED_DIM), dtype=np.float32)
@@ -821,7 +874,7 @@ def extract_teacher_targets(
         t_logits: list[np.ndarray] = []
         step = 0
         symbols = 0
-        while step < t_len:
+        while step < sup_t:
             if stale:
                 pred_vec, h_s, c_s = _lstm_pred_step(embed_row, h_s, c_s, wx_list, wh_list, b_list, pred_w, pred_b)
                 s_pred_vec, sh_s, sc_s = _lstm_pred_step(
@@ -850,7 +903,12 @@ def extract_teacher_targets(
                     symbols = 0
 
         sub_np = np.array(sub_feat[0], dtype=np.float32)
-        h23_np = np.array(t_h23, dtype=np.float32)
+        h23_raw = np.array(t_h23, dtype=np.float32)
+        if v_samp is None:
+            h23_np = h23_raw
+        else:
+            h23_np = np.zeros((t_len, h23_raw.shape[-1]), dtype=np.float32)
+            h23_np[:sup_t] = h23_raw[:sup_t]
         pv_np = np.stack(pred_vecs).astype(np.float32)
         lg_np = np.stack(t_logits).astype(np.float32)
         if compact_fp16:
@@ -861,6 +919,8 @@ def extract_teacher_targets(
         rec: dict[str, Any] = {
             "sub_feat": np.ascontiguousarray(sub_np),
             "t_len": t_len,
+            "supervise_t": sup_t,
+            "is_live_frontier": v_samp is not None,
             "teacher_h23": np.ascontiguousarray(h23_np),
             "step_t": np.asarray(t_steps, dtype=np.int32),
             "pred_vecs": np.ascontiguousarray(pv_np),
@@ -1209,6 +1269,7 @@ def _collate_target_batch(
     items: Sequence[dict[str, Any]],
     *,
     bucket_step: int = 16,
+    frontier_loss_boost: float = 2.0,
 ) -> dict[str, Any]:
     """Pads a mini-batch of compact teacher targets to discrete (T_bucket, S_bucket) shapes."""
     b_sz = len(items)
@@ -1224,6 +1285,7 @@ def _collate_target_batch(
     sub_pad = np.zeros((b_sz, t_b, sub_dim), dtype=np.float16)
     h23_pad = np.zeros((b_sz, t_b, h_dim), dtype=np.float16)
     valid_mask = np.zeros((b_sz, t_b), dtype=np.float32)
+    h23_mask = np.zeros((b_sz, t_b), dtype=np.float32)
     attn_mask = np.full((b_sz, 1, 1, t_b), -1e4, dtype=np.float32)
     step_t_pad = np.zeros((b_sz, s_b), dtype=np.int32)
     step_mask = np.zeros((b_sz, s_b), dtype=np.float32)
@@ -1241,6 +1303,8 @@ def _collate_target_batch(
 
     for b, it in enumerate(items):
         tl = int(it["t_len"])
+        sup_t = max(1, min(tl, int(it.get("supervise_t", tl))))
+        is_front = bool(it.get("is_live_frontier", False))
         sl = int(it["step_t"].shape[0])
         sub_arr = np.asarray(it["sub_feat"], dtype=np.float16)
         if sub_arr.ndim == 3:
@@ -1248,9 +1312,16 @@ def _collate_target_batch(
         sub_pad[b, :tl] = sub_arr
         h23_pad[b, :tl] = np.asarray(it["teacher_h23"], dtype=np.float16)
         valid_mask[b, :tl] = 1.0
+        h23_mask[b, :sup_t] = 1.0
         attn_mask[b, 0, 0, :tl] = 0.0
-        step_t_pad[b, :sl] = np.asarray(it["step_t"], dtype=np.int32)
+        st_arr = np.asarray(it["step_t"], dtype=np.int32)
+        step_t_pad[b, :sl] = st_arr
         step_mask[b, :sl] = 1.0
+        if is_front and frontier_loss_boost > 0.0:
+            # Rightmost 3 active frames (240 ms LiveStream::right_horizon) carry extra causal lookahead weight.
+            f_lo = max(0, sup_t - 3)
+            h23_mask[b, f_lo:sup_t] = 1.0 + float(frontier_loss_boost)
+            step_mask[b, :sl] = np.where(st_arr >= f_lo, 1.0 + float(frontier_loss_boost), 1.0)
         pred_pad[b, :sl] = np.asarray(it["pred_vecs"], dtype=np.float16)
         if has_full:
             logits_pad[b, :sl] = np.asarray(it["teacher_logits"], dtype=np.float16)
@@ -1265,6 +1336,7 @@ def _collate_target_batch(
         "sub_feat": mx.array(sub_pad),
         "pos": relative_positions_mlx(t_b, mx.float32),
         "valid_mask": mx.array(valid_mask),
+        "h23_mask": mx.array(h23_mask),
         "attn_mask": mx.array(attn_mask),
         "teacher_h23": mx.array(h23_pad),
         "step_t": mx.array(step_t_pad),
@@ -1287,19 +1359,27 @@ def _make_epoch_batches(
     rng: np.random.Generator,
     *,
     bucket_step: int = 16,
+    frontier_loss_boost: float = 2.0,
 ) -> list[dict[str, Any]]:
     """Groups clips by similar length (with mild jitter) into padded mini-batches and shuffles batch order."""
     n = len(targets)
     if batch_size <= 1:
         order = rng.permutation(n)
-        return [_collate_target_batch([targets[int(i)]], bucket_step=1) for i in order]
+        return [
+            _collate_target_batch([targets[int(i)]], bucket_step=1, frontier_loss_boost=frontier_loss_boost)
+            for i in order
+        ]
     lengths = np.array([int(it["t_len"]) for it in targets], dtype=np.float64)
     jitter = rng.uniform(-4.0, 4.0, size=n)
     sorted_idx = np.argsort(lengths + jitter)
     chunks = [sorted_idx[k : k + batch_size] for k in range(0, n, batch_size)]
     batch_perm = rng.permutation(len(chunks))
     return [
-        _collate_target_batch([targets[int(i)] for i in chunks[int(b)]], bucket_step=bucket_step)
+        _collate_target_batch(
+            [targets[int(i)] for i in chunks[int(b)]],
+            bucket_step=bucket_step,
+            frontier_loss_boost=frontier_loss_boost,
+        )
         for b in batch_perm
     ]
 
@@ -1322,9 +1402,12 @@ def distill_loss_from_targets(
     headroom_weight: float = 1e-3,
     kl_temp: float = 1.5,
     ln_guard: LnGuard = LnGuard.NONE,
+    joint_norm_anchor_weight: float = 0.0,
+    target_joint_enc_norm: float | None = None,
 ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array]]:
     """Computes masked multi-clip distillation loss + LayerNorm barrier + headroom telemetry."""
     vm = batch["valid_mask"]
+    hm = batch.get("h23_mask", vm)
     sm = batch["step_mask"]
     enc_s, h23_s, ln_pen, hr_pen, max_sx2, max_abs = ane_student_forward(
         p_tree,
@@ -1343,11 +1426,11 @@ def distill_loss_from_targets(
         ln_guard=ln_guard,
     )
     h23_t = batch["teacher_h23"].astype(mx.float32)
-    vm_sum = mx.maximum(mx.sum(vm), 1.0)
-    mse = mx.sum(mx.mean((h23_s - h23_t) ** 2, axis=-1) * vm) / vm_sum
+    hm_sum = mx.maximum(mx.sum(hm), 1.0)
+    mse = mx.sum(mx.mean((h23_s - h23_t) ** 2, axis=-1) * hm) / hm_sum
     dot = mx.sum(h23_s * h23_t, axis=-1)
     nrm = mx.sqrt(mx.sum(h23_s * h23_s, axis=-1) * mx.sum(h23_t * h23_t, axis=-1) + 1e-12)
-    cos_loss = mx.sum((1.0 - dot / nrm) * vm) / vm_sum
+    cos_loss = mx.sum((1.0 - dot / nrm) * hm) / hm_sum
 
     s_frames = mx.take_along_axis(enc_s, batch["step_t"][..., None], axis=1)
     j_hidden = mx.maximum(s_frames + batch["pred_vecs"].astype(mx.float32), 0.0)
@@ -1376,6 +1459,9 @@ def distill_loss_from_targets(
         + ln_barrier_weight * (ln_pen / b_scale)
         + headroom_weight * (hr_pen / b_scale)
     )
+    if joint_norm_anchor_weight > 0.0 and target_joint_enc_norm is not None and target_joint_enc_norm > 0.0:
+        enc_fro = mx.sqrt(mx.sum(p_tree["joint_enc_w"] * p_tree["joint_enc_w"]) + 1e-12)
+        total = total + float(joint_norm_anchor_weight) * ((enc_fro / float(target_joint_enc_norm) - 1.0) ** 2)
     return total, (tok_kl, max_sx2, max_abs)
 
 
@@ -1580,6 +1666,9 @@ def distill_parakeet_ane_q4(
     precision: str = "q4",
     quiet_train_stride: int | None = None,
     multi_condition_stride: int | None = 2,
+    live_frontier_stride: int | None = 0,
+    frontier_loss_boost: float = 2.0,
+    joint_norm_anchor_weight: float = 0.0,
     min_alpha_l0: float | None = None,
     ln_guard: LnGuard | None = None,
     optimizer_name: str = "adamw",
@@ -1624,6 +1713,12 @@ def distill_parakeet_ane_q4(
         raise ValueError(f"quiet_train_stride must be >= 1, got {eff_quiet_stride}")
     if multi_condition_stride is not None and multi_condition_stride < 0:
         raise ValueError(f"multi_condition_stride must be >= 0 or None, got {multi_condition_stride}")
+    if live_frontier_stride is not None and live_frontier_stride < 0:
+        raise ValueError(f"live_frontier_stride must be >= 0 or None, got {live_frontier_stride}")
+    if not (math.isfinite(frontier_loss_boost) and frontier_loss_boost >= 0.0):
+        raise ValueError(f"frontier_loss_boost must be finite and >= 0, got {frontier_loss_boost}")
+    if not (math.isfinite(joint_norm_anchor_weight) and joint_norm_anchor_weight >= 0.0):
+        raise ValueError(f"joint_norm_anchor_weight must be finite and >= 0, got {joint_norm_anchor_weight}")
     resolved_guard = LnGuard(ln_guard) if ln_guard is not None else (
         LnGuard.NONE if min_alpha_l0 is None else LnGuard.L0_ONLY
     )
@@ -1656,8 +1751,14 @@ def distill_parakeet_ane_q4(
         if (multi_condition_stride and len(clips) >= 2)
         else []
     )
+    frontier_pairs = (
+        live_frontier_pairs(np.random.default_rng(seed + 31), clips, stride=int(live_frontier_stride))
+        if (live_frontier_stride and live_frontier_stride > 0)
+        else []
+    )
     train_clips = list(clips) + [s for s, _ in quiet_pairs] + [s for s, _ in mc_pairs]
     train_teacher_clips = list(clips) + [t for _, t in quiet_pairs] + [t for _, t in mc_pairs]
+    train_valid_samples: list[int | None] = [None] * len(train_clips)
     quiet_train = [s for s, _ in quiet_pairs]
     max_pair_samples = int(24.0 * RATE)
     pair_limit = min(64 if len(clips) >= 200 else 32, len(clips) - 1)
@@ -1666,6 +1767,11 @@ def distill_parakeet_ane_q4(
         if paired.size <= max_pair_samples:
             train_clips.append(paired)
             train_teacher_clips.append(paired)
+            train_valid_samples.append(None)
+    for s_front, t_front, v_samp in frontier_pairs:
+        train_clips.append(s_front)
+        train_teacher_clips.append(t_front)
+        train_valid_samples.append(int(v_samp))
 
     rng = np.random.default_rng(seed + 1)
     stress_clip_a = np.clip(clips[0] / max(float(np.max(np.abs(clips[0]))), 1e-6), -1.0, 1.0).astype(np.float32)
@@ -1706,7 +1812,12 @@ def distill_parakeet_ane_q4(
     if teacher_cache_dir is not None:
         cache_dir = Path(teacher_cache_dir)
         fp = _corpus_fingerprint(
-            train_clips, alphas, teacher_top_k, teacher_weights, teacher_clips=train_teacher_clips
+            train_clips,
+            alphas,
+            teacher_top_k,
+            teacher_weights,
+            teacher_clips=train_teacher_clips,
+            valid_samples=train_valid_samples,
         )
         cache_path = cache_dir / f"teacher_targets_{fp}.npz"
         cache_meta = {"fingerprint": fp, "num_clips": len(train_clips), "top_k": teacher_top_k}
@@ -1725,6 +1836,7 @@ def distill_parakeet_ane_q4(
             student_ref,
             train_clips,
             teacher_clips=train_teacher_clips,
+            valid_samples=train_valid_samples,
             top_k=teacher_top_k,
             compact_fp16=True,
             cache_path=cache_path,
@@ -1747,6 +1859,7 @@ def distill_parakeet_ane_q4(
     mx.eval(sig_lut_mx, silu_lut_mx)
 
     params = _build_student_params(init_weights)
+    init_joint_enc_fro = float(np.linalg.norm(init_weights["joint.enc.weight"].astype(np.float64)))
     alpha_mx = [mx.array(float(a), dtype=mx.float32) for a in alphas]
 
     q4_layer_keys: list[tuple[str, int, str]] = []
@@ -1805,6 +1918,8 @@ def distill_parakeet_ane_q4(
             headroom_abs_limit=headroom_abs_limit,
             headroom_weight=headroom_weight,
             ln_guard=ln_guard,
+            joint_norm_anchor_weight=joint_norm_anchor_weight,
+            target_joint_enc_norm=init_joint_enc_fro,
         )
 
     def _stress_loss(
@@ -1883,7 +1998,7 @@ def distill_parakeet_ane_q4(
         if ep > 0:
             kmeans_cents = refresh_kmeans_luts(params)
             q4_snaps = snap_q4_weights(params, kmeans_cents)
-        batches = _make_epoch_batches(targets, eff_bs, rng, bucket_step=16)
+        batches = _make_epoch_batches(targets, eff_bs, rng, bucket_step=16, frontier_loss_boost=frontier_loss_boost)
         ep_losses: list[float] = []
         ep_kls: list[float] = []
         ep_grad_norms: list[float] = []
@@ -2015,6 +2130,9 @@ def distill_parakeet_ane_q4(
         "quiet_rms_dbfs": QUIET_SPEECH_RMS_DBFS,
         "quiet_train_stride": eff_quiet_stride,
         "num_quiet_train_clips": len(quiet_train),
+        "num_live_frontier_clips": len(frontier_pairs),
+        "frontier_loss_boost": frontier_loss_boost,
+        "joint_norm_anchor_weight": joint_norm_anchor_weight,
         "num_norm_probe_clips": len(norm_probe_clips),
         "post_canonicalize": post_canonicalize,
         "post_distill": post_distill,
@@ -2064,6 +2182,24 @@ def add_distill_arguments(ap: argparse.ArgumentParser) -> None:
         default=2,
         help="Include every Nth clip under shoebox-RIR / 8-talker cafe babble / boundary-crop conditions (0 disables)",
     )
+    ap.add_argument(
+        "--live-frontier-stride",
+        type=int,
+        default=0,
+        help="Include every Nth clip as a LiveStream right-edge prefix paired against the full-context teacher",
+    )
+    ap.add_argument(
+        "--frontier-loss-boost",
+        type=float,
+        default=2.0,
+        help="Extra supervision weight on the rightmost 240 ms live frontier frames (default: 2.0)",
+    )
+    ap.add_argument(
+        "--joint-norm-anchor",
+        type=float,
+        default=0.0,
+        help="Penalty anchoring ||joint.enc.weight||_F to canonical acoustic-to-LM energy ratio during retraining",
+    )
     ap.add_argument("--precision", choices=("q4", "q8"), default="q4", help="Student weight quantizer")
     ap.add_argument(
         "--optimizer",
@@ -2106,6 +2242,9 @@ def run_distill_args(args: argparse.Namespace) -> int:
         precision=args.precision,
         quiet_train_stride=args.quiet_train_stride,
         multi_condition_stride=args.multi_condition_stride,
+        live_frontier_stride=args.live_frontier_stride,
+        frontier_loss_boost=args.frontier_loss_boost,
+        joint_norm_anchor_weight=args.joint_norm_anchor,
         min_alpha_l0=args.min_alpha_l0,
         ln_guard=LnGuard(args.ln_guard) if args.ln_guard is not None else None,
         optimizer_name=args.optimizer,
@@ -2120,6 +2259,7 @@ def run_distill_args(args: argparse.Namespace) -> int:
 __all__ = [
     "CLI_DESCRIPTION",
     "DISTILL_PROMPTS",
+    "MULTILINGUAL_INTERROGATIVE_PROMPTS",
     "MuonHybridOptimizer",
     "add_distill_arguments",
     "ane_lut_ste",

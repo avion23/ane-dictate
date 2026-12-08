@@ -15,6 +15,10 @@ from typing import Any
 
 MODES: tuple[str, ...] = ("batch", "live")
 CALIBRATION_BINS = 10
+ALL_PUNCT_MARKS: tuple[str, ...] = (".", ",", "?", "!")
+SUPPORTED_NORM_LANGUAGES: frozenset[str] = frozenset(
+    {"en", "de", "fr", "es", "it", "nl", "de+en", "detect", "multi", "none"}
+)
 
 _CHAR_FOLD = str.maketrans(
     {
@@ -126,9 +130,9 @@ _IRREGULAR_ORDINALS = {
 }
 # [$]integer[.fraction][ordinal suffix | %], where the integer is plain digits or 3-digit comma groups. A number
 # glued to letters (``5kg``, ``1990s``) is left as written.
-_NUMBER_RE = re.compile(r"(?<!\w)(\$)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(st|nd|rd|th|%)?(?!\w)")
+_NUMBER_RE = re.compile(r"(?<!\w)([\$€£])?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(st|nd|rd|th|%)?(?!\w)")
 _DOLLAR_SCALE_RE = re.compile(
-    r"\$(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s+(thousand|million|billion|trillion)\b", re.IGNORECASE
+    r"([\$€£])(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s+(thousand|million|billion|trillion)\b", re.IGNORECASE
 )
 # ``a.m.`` / ``p.m.`` are the same word as ``AM`` / ``PM``; a unit glued to its number (``8am``, ``16kHz``) is split.
 _MERIDIEM_RE = re.compile(r"(?<![^\W\d_])(?<!\.)([ap])\.m\.?(?!\w)")
@@ -153,6 +157,11 @@ TECHNICAL_TERMS: frozenset[str] = frozenset(
 # eval-stream reports one confidence per word between these separators (split_words in core/stream.cpp).
 _TYPED_SPLIT_RE = re.compile(r"[ \t\r\n]+")
 _PUNCT_RE = re.compile(r"[.,?](?=[\"')\]]*(?:\s|$))")
+_ALL_PUNCT_SPLIT_RE = re.compile(r"([.,?!])(?=[\"')\]»”]*(?:\s|$))")
+_MULTI_TITLE_DOT_RE = re.compile(
+    r"\b(mr|mrs|ms|dr|dra|prof|st|capt|lt|sgt|rev|jr|sr|sra|hr|hrn|fr|nr|bzw|mme|mlle|sig|dott|dhr|mevr)\.",
+    re.IGNORECASE,
+)
 
 _ONES_VALUE = {w: v for v, w in enumerate(_ONES) if 1 <= v <= 9}
 _TEEN_VALUE = {w: v for v, w in enumerate(_ONES) if v >= 10}
@@ -187,30 +196,41 @@ def _ordinal_word(word: str) -> str:
     return word[:-1] + "ieth" if word.endswith("y") else word + "th"
 
 
+_EN_CURRENCIES: dict[str, tuple[str, str, str, str]] = {
+    "$": ("dollar", "dollars", "cent", "cents"),
+    "€": ("euro", "euros", "cent", "cents"),
+    "£": ("pound", "pounds", "penny", "pence"),
+}
+
+
 def spoken_currency_scale(text: str) -> str:
-    """Moves the unit of a scaled dollar amount to where it is spoken: ``$3.5 million`` -> ``3.5 million dollars``."""
-    return _DOLLAR_SCALE_RE.sub(lambda m: f"{m.group(1)}{m.group(2) or ''} {m.group(3)} dollars", text)
+    """Moves the unit of a scaled currency amount to where it is spoken: ``$3.5 million`` -> ``3.5 million dollars``."""
+    return _DOLLAR_SCALE_RE.sub(
+        lambda m: f"{m.group(2)}{m.group(3) or ''} {m.group(4)} {_EN_CURRENCIES[m.group(1)][1]}",
+        text,
+    )
 
 
 def _spell_number(m: re.Match[str]) -> str:
     """One spoken reading of a written number; `_fold_spoken_numbers` maps every reading to the canonical one."""
-    dollar, whole, frac, suffix = m.groups()
+    currency, whole, frac, suffix = m.groups()
     digits = whole.replace(",", "")
     n = int(digits)
     if (len(digits) > 1 and digits[0] == "0") or n >= _CARDINAL_LIMIT:
         words = [_ONES[int(d)] for d in digits]  # identifiers / codes are read digit by digit
     else:
         words = cardinal_words(n)
-    if dollar and frac and len(frac) == 2:
+    cur_names = _EN_CURRENCIES.get(currency) if currency else None
+    if cur_names and frac and len(frac) == 2:
         cents = int(frac)
-        words.append("dollar" if n == 1 else "dollars")
+        words.append(cur_names[0] if n == 1 else cur_names[1])
         if cents:  # $19.00 is spoken "nineteen dollars"
-            words += [*cardinal_words(cents), "cent" if cents == 1 else "cents"]
+            words += [*cardinal_words(cents), cur_names[2] if cents == 1 else cur_names[3]]
     else:
         if frac:
             words += ["point"] + [_ONES[int(d)] for d in frac]
-        if dollar:
-            words.append("dollar" if n == 1 and not frac else "dollars")
+        if cur_names:
+            words.append(cur_names[0] if n == 1 and not frac else cur_names[1])
     if suffix == "%":
         words.append("percent")
     elif suffix:
@@ -333,19 +353,398 @@ def _fold_spoken_numbers(tokens: Sequence[str]) -> list[str]:
     return out
 
 
-def normalize_asr_words(text: str) -> list[str]:
-    """Canonical English ASR text normalizer for fair ITN/punctuation comparison.
+_DE_ONES = (
+    "null eins zwei drei vier fünf sechs sieben acht neun zehn elf zwölf dreizehn vierzehn fünfzehn "
+    "sechzehn siebzehn achtzehn neunzehn"
+).split()
+_DE_TENS = ("", "", "zwanzig", "dreissig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig", "neunzig")
+_FR_ONES = (
+    "zéro un deux trois quatre cinq six sept huit neuf dix onze douze treize quatorze quinze seize "
+    "dix-sept dix-huit dix-neuf"
+).split()
+_FR_TENS = ("", "", "vingt", "trente", "quarante", "cinquante", "soixante")
+_ES_ONES = (
+    "cero uno dos tres cuatro cinco seis siete ocho nueve diez once doce trece catorce quince "
+    "dieciséis diecisiete dieciocho diecinueve"
+).split()
+_ES_TWENTIES = (
+    "veinte veintiuno veintidós veintitrés veinticuatro veinticinco veintiséis veintisiete veintiocho veintinueve"
+).split()
+_ES_TENS = ("", "", "veinte", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa")
+_ES_HUNDREDS = (
+    "", "ciento", "doscientos", "trescientos", "cuatroscientos", "quinientos",
+    "seiscientos", "setecientos", "ochocientos", "novecientos",
+)
+_IT_ONES = (
+    "zero uno due tre quattro cinque sei sette otto nove dieci undici dodici tredici quattordici "
+    "quindici sedici diciassette diciotto diciannove"
+).split()
+_IT_TENS = ("", "", "venti", "trenta", "quaranta", "cinquanta", "sessanta", "settanta", "ottanta", "novanta")
+_NL_ONES = (
+    "nul een twee drie vier vijf zes zeven acht negen tien elf twaalf dertien veertien vijftien "
+    "zestien zeventien achttien negentien"
+).split()
+_NL_TENS = ("", "", "twintig", "dertig", "veertig", "vijftig", "zestig", "zeventig", "tachtig", "negentig")
 
-    Expands standard title abbreviations (``Mr.``/``Mr`` -> ``mister``, ``Mrs.``/``Mrs`` -> ``missus``,
-    ``St.``/``Dr.``/``Prof.``, plus dotted titles), normalizes Unicode quotes/apostrophes and edge
-    apostrophes, expands unambiguous contractions, and maps standard UK->US spellings without masking
-    possessive/verb distinctions (``Foster's`` vs ``fosters``) or real lexical errors. Written numbers are
-    spelled out (``3.5``, ``21st``, ``50%``, ``$5``, ``$2 million``) and every spoken reading of a number is
-    folded onto one canonical reading of its value, so ``1987``, ``1,987``, "nineteen eighty seven" and
-    "nineteen hundred and eighty seven" compare equal, as do ``8:45 a.m.`` / ``8:45 AM`` and ``Hz`` / "hertz".
-    Texts that are pronounced the same normalize the same, so ``19 87`` also equals ``1987``. Unicode is
-    NFKC-folded first so composed/decomposed and full-width forms of the same text agree.
+
+def cardinal_words_lang(n: int, lang: str = "en") -> list[str]:
+    """Canonical cardinal word list for 0 <= n < 10**9 across en/de/fr/es/it/nl (10**12 for en)."""
+    if lang == "en":
+        return cardinal_words(n)
+    if not 0 <= n < 10**9:
+        raise ValueError(f"cardinal out of range for {lang!r}: {n}")
+    if lang == "de":
+        if n < 20:
+            return [_DE_ONES[n]]
+        if n < 100:
+            ten, u = _DE_TENS[n // 10], n % 10
+            if u == 0:
+                return [ten]
+            return [f"{'ein' if u == 1 else _DE_ONES[u]}und{ten}"]
+        if n < 1000:
+            hi, rem = divmod(n, 100)
+            head = ["hundert"] if hi == 1 else [_DE_ONES[hi], "hundert"]
+            return head + (cardinal_words_lang(rem, "de") if rem else [])
+        if n < 10**6:
+            hi, rem = divmod(n, 1000)
+            head = ["tausend"] if hi == 1 else [*cardinal_words_lang(hi, "de"), "tausend"]
+            return head + (cardinal_words_lang(rem, "de") if rem else [])
+        hi, rem = divmod(n, 10**6)
+        head = ["eine", "million"] if hi == 1 else [*cardinal_words_lang(hi, "de"), "millionen"]
+        return head + (cardinal_words_lang(rem, "de") if rem else [])
+    if lang == "fr":
+        if n < 20:
+            return _FR_ONES[n].split("-")
+        if n < 70:
+            ten, u = _FR_TENS[n // 10], n % 10
+            if u == 0:
+                return [ten]
+            return [ten, "et", "un"] if u == 1 else [ten, *cardinal_words_lang(u, "fr")]
+        if n < 80:
+            rem = n - 60
+            return ["soixante", "et", "onze"] if rem == 11 else ["soixante", *cardinal_words_lang(rem, "fr")]
+        if n < 100:
+            rem = n - 80
+            return ["quatre", "vingt"] if rem == 0 else ["quatre", "vingt", *cardinal_words_lang(rem, "fr")]
+        if n < 1000:
+            hi, rem = divmod(n, 100)
+            head = ["cent"] if hi == 1 else [*cardinal_words_lang(hi, "fr"), "cent"]
+            return head + (cardinal_words_lang(rem, "fr") if rem else [])
+        if n < 10**6:
+            hi, rem = divmod(n, 1000)
+            head = ["mille"] if hi == 1 else [*cardinal_words_lang(hi, "fr"), "mille"]
+            return head + (cardinal_words_lang(rem, "fr") if rem else [])
+        hi, rem = divmod(n, 10**6)
+        head = [*cardinal_words_lang(hi, "fr"), "million" if hi == 1 else "millions"]
+        return head + (cardinal_words_lang(rem, "fr") if rem else [])
+    if lang == "es":
+        if n < 20:
+            return [_ES_ONES[n]]
+        if n < 30:
+            return [_ES_TWENTIES[n - 20]]
+        if n < 100:
+            ten, u = _ES_TENS[n // 10], n % 10
+            return [ten] if u == 0 else [ten, "y", _ES_ONES[u]]
+        if n == 100:
+            return ["cien"]
+        if n < 1000:
+            hi, rem = divmod(n, 100)
+            return [_ES_HUNDREDS[hi]] + (cardinal_words_lang(rem, "es") if rem else [])
+        if n < 10**6:
+            hi, rem = divmod(n, 1000)
+            hi_words = ["mil"] if hi == 1 else [*cardinal_words_lang(hi, "es"), "mil"]
+            if len(hi_words) >= 2 and hi_words[-2] == "uno":
+                hi_words[-2] = "un"
+            elif len(hi_words) >= 2 and hi_words[-2] == "veintiuno":
+                hi_words[-2] = "veintiún"
+            return hi_words + (cardinal_words_lang(rem, "es") if rem else [])
+        hi, rem = divmod(n, 10**6)
+        head = ["un", "millón"] if hi == 1 else [*cardinal_words_lang(hi, "es"), "millones"]
+        return head + (cardinal_words_lang(rem, "es") if rem else [])
+    if lang == "it":
+        if n < 20:
+            return [_IT_ONES[n]]
+        if n < 100:
+            ten, u = _IT_TENS[n // 10], n % 10
+            if u == 0:
+                return [ten]
+            stem = ten[:-1] if u in (1, 8) else ten
+            return [stem + ("uno" if u == 1 else ("otto" if u == 8 else _IT_ONES[u]))]
+        if n < 1000:
+            hi, rem = divmod(n, 100)
+            head = ["cento"] if hi == 1 else [_IT_ONES[hi], "cento"]
+            return head + (cardinal_words_lang(rem, "it") if rem else [])
+        if n < 10**6:
+            hi, rem = divmod(n, 1000)
+            head = ["mille"] if hi == 1 else [*cardinal_words_lang(hi, "it"), "mila"]
+            return head + (cardinal_words_lang(rem, "it") if rem else [])
+        hi, rem = divmod(n, 10**6)
+        head = ["un", "milione"] if hi == 1 else [*cardinal_words_lang(hi, "it"), "milioni"]
+        return head + (cardinal_words_lang(rem, "it") if rem else [])
+    if lang == "nl":
+        if n < 20:
+            return [_NL_ONES[n]]
+        if n < 100:
+            ten, u = _NL_TENS[n // 10], n % 10
+            if u == 0:
+                return [ten]
+            return [f"{_NL_ONES[u]}en{ten}"]
+        if n < 1000:
+            hi, rem = divmod(n, 100)
+            head = ["honderd"] if hi == 1 else [_NL_ONES[hi], "honderd"]
+            return head + (cardinal_words_lang(rem, "nl") if rem else [])
+        if n < 10**6:
+            hi, rem = divmod(n, 1000)
+            head = ["duizend"] if hi == 1 else [*cardinal_words_lang(hi, "nl"), "duizend"]
+            return head + (cardinal_words_lang(rem, "nl") if rem else [])
+        hi, rem = divmod(n, 10**6)
+        head = [*cardinal_words_lang(hi, "nl"), "miljoen"]
+        return head + (cardinal_words_lang(rem, "nl") if rem else [])
+    raise ValueError(f"unsupported cardinal language: {lang!r}")
+
+
+_EU_DEC_WORD: dict[str, str] = {"de": "komma", "fr": "virgule", "es": "coma", "it": "virgola", "nl": "komma"}
+_EU_PCT_WORDS: dict[str, tuple[str, ...]] = {
+    "de": ("prozent",),
+    "fr": ("pourcent",),
+    "es": ("por", "ciento"),
+    "it": ("percento",),
+    "nl": ("procent",),
+}
+_EU_CURRENCIES: dict[str, dict[str, tuple[str, str]]] = {
+    "de": {"€": ("euro", "euro"), "$": ("dollar", "dollar"), "£": ("pfund", "pfund")},
+    "fr": {"€": ("euro", "euros"), "$": ("dollar", "dollars"), "£": ("livre", "livres")},
+    "es": {"€": ("euro", "euros"), "$": ("dólar", "dólares"), "£": ("libra", "libras")},
+    "it": {"€": ("euro", "euro"), "$": ("dollaro", "dollari"), "£": ("sterlina", "sterline")},
+    "nl": {"€": ("euro", "euro"), "$": ("dollar", "dollar"), "£": ("pond", "pond")},
+}
+_EU_TITLES: dict[str, dict[str, str]] = {
+    "de": {
+        "dr": "doktor",
+        "prof": "professor",
+        "hr": "herr",
+        "hrn": "herrn",
+        "fr": "frau",
+        "nr": "nummer",
+        "st": "sankt",
+        "bzw": "beziehungsweise",
+    },
+    "fr": {"m": "monsieur", "mr": "monsieur", "mme": "madame", "mlle": "mademoiselle", "dr": "docteur", "st": "saint"},
+    "es": {"sr": "señor", "sra": "señora", "dr": "doctor", "dra": "doctora"},
+    "it": {"sig": "signor", "dott": "dottore", "dr": "dottore", "prof": "professore"},
+    "nl": {"dhr": "de heer", "mevr": "mevrouw", "dr": "dokter", "prof": "professor"},
+}
+_EU_NUMBER_RE = re.compile(
+    r"(?<!\w)([\$€£])?\s*(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d+))?\s*(%|\$|€|£)?(?!\w)"
+)
+_DE_ZB_RE = re.compile(r"\bz\.\s*b\.", re.IGNORECASE)
+_DE_TIME_UHR_RE = re.compile(r"(?<!\w)(\d{1,2}):(\d{2})\s*uhr\b", re.IGNORECASE)
+_FR_TIME_H_RE = re.compile(r"(?<!\w)(\d{1,2})\s*h(?:\s*(\d{2}))?(?!\w)", re.IGNORECASE)
+_COLON_TIME_RE = re.compile(r"(?<!\w)(\d{1,2}):(\d{2})(?!\w)")
+_FR_CLITIC_RE = re.compile(r"\b(jusqu|lorsqu|puisqu|qu|[ldnscjmt])'", re.IGNORECASE)
+_IT_CLITIC_RE = re.compile(r"\b(dell|nell|all|dall|sull|un|[ldc])'", re.IGNORECASE)
+_NL_HET_RE = re.compile(r"(?<!\w)'t\b", re.IGNORECASE)
+_DE_SCALE_SPLIT_RE = re.compile(
+    r"^(ein|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|dreizehn|vierzehn|"
+    r"fünfzehn|sechzehn|siebzehn|achtzehn|neunzehn|[a-zäöü]+zig)(hundert|tausend)(.*)$"
+)
+_NL_SCALE_SPLIT_RE = re.compile(
+    r"^(een|twee|drie|vier|vijf|zes|zeven|acht|negen|tien|elf|twaalf|dertien|veertien|"
+    r"vijftien|zestien|zeventien|achttien|negentien|[a-z]+tig)(honderd|duizend)(.*)$"
+)
+_IT_CENTO_SPLIT_RE = re.compile(r"^(due|tre|quattro|cinque|sei|sette|otto|nove)cento(.*)$")
+_IT_MILA_SPLIT_RE = re.compile(r"^([a-zàèéìòù]+)mila$")
+
+_LANG_DETECT_MARKERS: dict[str, frozenset[str]] = {
+    "de": frozenset({"der", "die", "das", "und", "wir", "ich", "nicht", "uhr", "mit", "am", "im", "vor", "für"}),
+    "fr": frozenset({"le", "la", "les", "des", "dans", "pour", "avec", "est", "une", "sur", "avant", "merci"}),
+    "es": frozenset({"el", "los", "las", "una", "para", "con", "por", "está", "antes", "buenos", "días"}),
+    "it": frozenset({"il", "gli", "nel", "nella", "della", "sono", "prima", "buongiorno", "nostro", "alle"}),
+    "nl": frozenset({"het", "een", "van", "voor", "naar", "maar", "niet", "kantoor", "vergadering", "goedemorgen"}),
+}
+
+
+def detect_norm_language(text: str) -> str:
+    """Lightweight deterministic language detector over en/de/fr/es/it/nl for lang='detect'/'multi'."""
+    low = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower()
+    if "ß" in low or any(ch in low for ch in "äöü"):
+        return "de"
+    if "¿" in low or "¡" in low or "ñ" in low:
+        return "es"
+    toks = set(_NON_WORD_RE.sub(" ", low).split())
+    best_lang, best_hits = "en", 0
+    for cand, markers in _LANG_DETECT_MARKERS.items():
+        hits = len(toks & markers)
+        if hits > best_hits:
+            best_lang, best_hits = cand, hits
+    return best_lang
+
+
+def _decompose_compound_number_token(tok: str, lang: str) -> list[str]:
+    """Splits single-word German/Dutch/Italian scale compounds onto cardinal_words_lang canonical tokens."""
+    if lang == "de":
+        if tok in ("einhundert", "hundert"):
+            return ["hundert"]
+        if tok in ("eintausend", "tausend"):
+            return ["tausend"]
+        m = _DE_SCALE_SPLIT_RE.match(tok)
+        if m:
+            lead, scale, rest = m.groups()
+            head = [scale] if lead == "ein" else [lead, scale]
+            return head + (_decompose_compound_number_token(rest, "de") if rest else [])
+    elif lang == "nl":
+        tok_clean = tok.replace("ë", "e")
+        if tok_clean in ("eenhonderd", "honderd"):
+            return ["honderd"]
+        if tok_clean in ("eenduizend", "duizend"):
+            return ["duizend"]
+        m = _NL_SCALE_SPLIT_RE.match(tok_clean)
+        if m:
+            lead, scale, rest = m.groups()
+            head = [scale] if lead == "een" else [lead, scale]
+            return head + (_decompose_compound_number_token(rest, "nl") if rest else [])
+        return [tok_clean]
+    elif lang == "it":
+        m = _IT_CENTO_SPLIT_RE.match(tok)
+        if m:
+            lead, rest = m.groups()
+            return [lead, "cento"] + (_decompose_compound_number_token(rest, "it") if rest else [])
+        m2 = _IT_MILA_SPLIT_RE.match(tok)
+        if m2 and m2.group(1) in set(_IT_ONES[2:]):
+            return [m2.group(1), "mila"]
+    return [tok]
+
+
+def _normalize_eu_words(text: str, lang: str) -> list[str]:
+    """Canonical European (de, fr, es, it, nl) ASR normalizer."""
+    t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower()
+    if lang == "de":
+        t = t.replace("ß", "ss")
+        t = _DE_ZB_RE.sub(" zum beispiel ", t)
+        t = _DE_TIME_UHR_RE.sub(
+            lambda m: (
+                " "
+                + " ".join(cardinal_words_lang(int(m.group(1)), "de"))
+                + " uhr "
+                + (" ".join(cardinal_words_lang(int(m.group(2)), "de")) if int(m.group(2)) else "")
+                + " "
+            ),
+            t,
+        )
+    elif lang == "fr":
+        t = _FR_CLITIC_RE.sub(r"\1 ", t)
+        t = _FR_TIME_H_RE.sub(
+            lambda m: (
+                " "
+                + " ".join(cardinal_words_lang(int(m.group(1)), "fr"))
+                + (" heure " if int(m.group(1)) == 1 else " heures ")
+                + (" ".join(cardinal_words_lang(int(m.group(2)), "fr")) if m.group(2) and int(m.group(2)) else "")
+                + " "
+            ),
+            t,
+        )
+    elif lang == "es":
+        t = t.replace("¿", " ").replace("¡", " ")
+    elif lang == "it":
+        t = _IT_CLITIC_RE.sub(r"\1 ", t)
+    elif lang == "nl":
+        t = _NL_HET_RE.sub(" het ", t).replace("één", "een")
+
+    def _spell_clock(m: re.Match[str]) -> str:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        words = cardinal_words_lang(hh, lang)
+        if mm == 0:
+            return " " + " ".join(words) + " "
+        if mm < 10:
+            words += [*cardinal_words_lang(0, lang), *cardinal_words_lang(mm, lang)]
+        else:
+            words += cardinal_words_lang(mm, lang)
+        return " " + " ".join(words) + " "
+
+    t = _COLON_TIME_RE.sub(_spell_clock, t)
+    titles = _EU_TITLES[lang]
+    title_dot_re = re.compile(r"\b(" + "|".join(titles) + r")\.(?!\w)")
+    t = title_dot_re.sub(lambda m: " " + titles[m.group(1)] + " ", t)
+
+    def _spell_eu_num(m: re.Match[str]) -> str:
+        cur_lead, whole, frac, tail_sym = m.groups()
+        digits = whole.replace(".", "")
+        n = int(digits)
+        if (len(digits) > 1 and digits[0] == "0") or n >= 10**9:
+            words = [w for d in digits for w in cardinal_words_lang(int(d), lang)]
+        else:
+            words = cardinal_words_lang(n, lang)
+            if lang == "de" and n == 1 and (cur_lead or tail_sym in ("€", "$", "£")):
+                words = ["ein"]
+            elif lang == "es" and n == 1 and (cur_lead or tail_sym in ("€", "$", "£")):
+                words = ["un"]
+        if frac:
+            words.append(_EU_DEC_WORD[lang])
+            words.extend(w for d in frac for w in cardinal_words_lang(int(d), lang))
+        cur = cur_lead or (tail_sym if tail_sym in ("€", "$", "£") else None)
+        if cur:
+            sing, plur = _EU_CURRENCIES[lang][cur]
+            words.append(sing if n == 1 and not frac else plur)
+        if tail_sym == "%":
+            words.extend(_EU_PCT_WORDS[lang])
+        return " " + " ".join(words) + " "
+
+    t = _EU_NUMBER_RE.sub(_spell_eu_num, t)
+    t = _NON_WORD_RE.sub(" ", t)
+    out: list[str] = []
+    for raw in t.split():
+        tok = raw.strip("'")
+        if not tok:
+            continue
+        if lang == "fr":
+            if tok == "vingts":
+                tok = "vingt"
+            elif tok == "cents":
+                tok = "cent"
+        if lang == "es" and tok == "veintiun":
+            tok = "veintiún"
+        if tok in titles and tok not in ("m", "fr"):
+            out.extend(titles[tok].split())
+        else:
+            out.extend(_decompose_compound_number_token(tok, lang))
+    return out
+
+
+def _normalize_codeswitch_de_en(text: str) -> list[str]:
+    """Bilingual German/English code-switch normalizer folding ß -> ss, DE/EN titles, and spoken numbers."""
+    t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower().replace("ß", "ss")
+    if re.search(r"\buhr\b", t) or any(w in t.split() for w in ("wir", "er", "das", "die", "der", "morgen", "um")):
+        return _normalize_eu_words(text, "de")
+    return normalize_asr_words(t, lang="en")
+
+
+def normalize_asr_words(text: str, *, lang: str = "en") -> list[str]:
+    """Canonical multilingual ASR text normalizer for fair ITN/punctuation comparison (en/de/fr/es/it/nl).
+
+    For ``lang="en"`` (default), expands standard title abbreviations (``Mr.``/``Mr`` -> ``mister``,
+    ``Mrs.``/``Mrs`` -> ``missus``, ``St.``/``Dr.``/``Prof.``, plus dotted titles), normalizes Unicode
+    quotes/apostrophes and edge apostrophes, expands unambiguous contractions, maps standard UK->US spellings
+    without masking possessive/verb distinctions (``Foster's`` vs ``fosters``), spells written numbers and
+    currencies (``$``, ``€``, ``£``), and folds every spoken reading of a number onto one canonical value reading.
+
+    For ``de``, ``fr``, ``es``, ``it``, ``nl``, and ``de+en``/``detect``/``multi``, applies language-specific
+    cardinal/time/decimal-comma/currency/percent expansion, clitic & elision normalization, German ``ß -> ss``
+    and compound-number decomposition so orthographic/ITN formatting differences do not masquerade as word errors.
     """
+    lang_key = lang.lower().strip()
+    if lang_key not in SUPPORTED_NORM_LANGUAGES:
+        raise ValueError(
+            f"unsupported normalization language {lang!r}; expected one of {sorted(SUPPORTED_NORM_LANGUAGES)}"
+        )
+    if lang_key == "none":
+        return normalize_words(text)
+    if lang_key in ("detect", "multi"):
+        lang_key = detect_norm_language(text)
+    if lang_key == "de+en":
+        return _normalize_codeswitch_de_en(text)
+    if lang_key != "en":
+        return _normalize_eu_words(text, lang_key)
+
     t = unicodedata.normalize("NFKC", text.translate(_CHAR_FOLD)).lower()
     t = _GLUED_UNIT_RE.sub(" ", _MERIDIEM_RE.sub(r"\1m", t))
     t = _NUMBER_RE.sub(_spell_number, spoken_currency_scale(t))
@@ -500,6 +899,97 @@ def punct_f1_counts(ref_text: str, hyp_text: str) -> tuple[int, int, int]:
     return sum(min(n, hyp[mark]) for mark, n in ref.items()), sum(ref.values()), sum(hyp.values())
 
 
+def words_with_terminal_punct(text: str, *, lang: str = "en") -> list[tuple[str, str]]:
+    """Canonical words paired with any sentence/clause mark ('.', ',', '?', '!') terminating their span."""
+    lang_key = lang.lower().strip()
+    if lang_key in ("detect", "multi"):
+        lang_key = detect_norm_language(text)
+    folded = text.translate(_CHAR_FOLD).replace("¿", " ").replace("¡", " ")
+    folded = _MERIDIEM_RE.sub(r"\1m", _MULTI_TITLE_DOT_RE.sub(r"\1", folded))
+    folded = _DE_ZB_RE.sub(" zum beispiel ", folded)
+    if lang_key in ("de", "fr", "es", "it", "nl"):
+        folded = re.sub(r"(?<=\d)\.(?=\d{3}(?!\d))", "", folded)
+        folded = re.sub(r"(?<=\d),(?=\d)", f" {_EU_DEC_WORD[lang_key]} ", folded)
+    else:
+        folded = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", folded)
+        folded = re.sub(
+            r"([\$€£])(\d+)\.(\d{2})(?!\d)",
+            lambda m: (
+                f"{m.group(2)} {_EN_CURRENCIES[m.group(1)][0 if int(m.group(2)) == 1 else 1]}"
+                + (
+                    ""
+                    if int(m.group(3)) == 0
+                    else f" {int(m.group(3))} {_EN_CURRENCIES[m.group(1)][2 if int(m.group(3)) == 1 else 3]}"
+                )
+            ),
+            folded,
+        )
+        folded = re.sub(r"(?<=\d)\.(?=\d)", " point ", folded)
+
+    parts = _ALL_PUNCT_SPLIT_RE.split(folded)
+    out: list[tuple[str, str]] = []
+    idx = 0
+    while idx < len(parts):
+        chunk = parts[idx]
+        mark = parts[idx + 1] if (idx + 1 < len(parts) and parts[idx + 1] in ALL_PUNCT_MARKS) else ""
+        idx += 2 if mark else 1
+        words = normalize_asr_words(chunk, lang=lang_key)
+        if not words:
+            if mark and out and not out[-1][1]:
+                out[-1] = (out[-1][0], mark)
+            continue
+        for w in words[:-1]:
+            out.append((w, ""))
+        out.append((words[-1], mark))
+    return out
+
+
+def aligned_punct_counts(
+    ref_text: str,
+    hyp_text: str,
+    *,
+    lang: str = "en",
+) -> dict[str, tuple[int, int, int]]:
+    """Positionally word-aligned (tp, ref_count, hyp_count) for each mark in ('.', ',', '?', '!') and 'all'."""
+    ref_wp = words_with_terminal_punct(ref_text, lang=lang)
+    hyp_wp = words_with_terminal_punct(hyp_text, lang=lang)
+    ref_words = [w for w, _ in ref_wp]
+    hyp_words = [w for w, _ in hyp_wp]
+
+    table = list(_alignment_rows(ref_words, hyp_words))
+    i, j = len(ref_words), len(hyp_words)
+    aligned_pairs: list[tuple[int, int]] = []
+    while i > 0 and j > 0:
+        cost, subs, dels, ins = table[i][j]
+        same = ref_words[i - 1] == hyp_words[j - 1]
+        if table[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
+            aligned_pairs.append((i - 1, j - 1))
+            i -= 1
+            j -= 1
+        elif table[i - 1][j] == (cost - 1, subs, dels - 1, ins):
+            i -= 1
+        else:
+            j -= 1
+
+    tp_by_mark: Counter[str] = Counter()
+    for ri, hj in aligned_pairs:
+        rm, hm = ref_wp[ri][1], hyp_wp[hj][1]
+        if rm and rm == hm:
+            tp_by_mark[rm] += 1
+
+    ref_by_mark = Counter(m for _, m in ref_wp if m)
+    hyp_by_mark = Counter(m for _, m in hyp_wp if m)
+    out: dict[str, tuple[int, int, int]] = {}
+    for m in ALL_PUNCT_MARKS:
+        out[m] = (tp_by_mark[m], ref_by_mark[m], hyp_by_mark[m])
+    out["all"] = (
+        sum(tp_by_mark.values()),
+        sum(ref_by_mark.values()),
+        sum(hyp_by_mark.values()),
+    )
+    return out
+
+
 def nearest_rank(values: Sequence[float], percent: int) -> float:
     """The smallest value with at least `percent` % of `values` at or below it (1 <= percent <= 100)."""
     if not values or not 1 <= percent <= 100:
@@ -637,24 +1127,35 @@ def score_row(
     """
     ref_text = item["ref"]
     hyp_text = row["text"]
+    item_lang = str(item.get("lang", "en") or "en")
+    if item_lang not in SUPPORTED_NORM_LANGUAGES:
+        item_lang = "detect"
     ref_w = normalize_words(ref_text)
     hyp_w = normalize_words(hyp_text)
     s, d, ins = edit_ops(ref_w, hyp_w)
-    norm_ref_w = normalize_asr_words(ref_text)
-    norm_hyp_w = normalize_asr_words(hyp_text)
+    norm_ref_w = normalize_asr_words(ref_text, lang=item_lang)
+    norm_hyp_w = normalize_asr_words(hyp_text, lang=item_lang)
     ns, nd, nins = edit_ops(norm_ref_w, norm_hyp_w)
     ref_chars, norm_ref_chars = " ".join(ref_w), " ".join(norm_ref_w)
     char_errors = char_distance(ref_chars, " ".join(hyp_w))
     norm_char_errors = char_distance(norm_ref_chars, " ".join(norm_hyp_w))
     tech_hit, tech_ref = tech_recall_counts(ref_text, hyp_text)
     punct_tp, punct_ref, punct_hyp = punct_f1_counts(ref_text, hyp_text)
+    aligned_punct = aligned_punct_counts(ref_text, hyp_text, lang=item_lang)
+    ap_tp, ap_ref, ap_hyp = aligned_punct["all"]
+    q_tp, q_ref, q_hyp = aligned_punct["?"]
     bins = None
+    scored_confs: list[float] | None = None
+    scored_hits: list[bool] | None = None
     if row.get("word_confs") is not None:
         correct = word_correctness(ref_text, hyp_text)
         if len(row["word_confs"]) != len(correct):
             raise ValueError(f"{row.get('wav')!r}: {len(row['word_confs'])} word_confs for {len(correct)} words")
         scored = [(conf, ok) for conf, ok in zip(row["word_confs"], correct, strict=True) if ok is not None]
         bins = calibration_bins([conf for conf, _ in scored], [bool(ok) for _, ok in scored])
+        paired_cw = [(float(c), bool(ok)) for c, ok in scored if c is not None]
+        scored_confs = [round(c, 6) for c, _ in paired_cw]
+        scored_hits = [ok for _, ok in paired_cw]
     lags, lag_mean, lag_p90 = _commit_lags(row)
     break_cats = set(mid_break_categories)
     return {
@@ -683,7 +1184,22 @@ def score_row(
         "punct_hyp": punct_hyp,
         "punct_tp": punct_tp,
         "punct_f1_pct": _ratio_pct(2 * punct_tp, punct_ref + punct_hyp),
+        "aligned_punct_ref": ap_ref,
+        "aligned_punct_hyp": ap_hyp,
+        "aligned_punct_tp": ap_tp,
+        "aligned_punct_f1_pct": _ratio_pct(2 * ap_tp, ap_ref + ap_hyp),
+        "question_ref": q_ref,
+        "question_hyp": q_hyp,
+        "question_tp": q_tp,
+        "question_f1_pct": _ratio_pct(2 * q_tp, q_ref + q_hyp),
+        "punct_by_mark": {
+            m: {"tp": tp_m, "ref": r_m, "hyp": h_m, "f1_pct": _ratio_pct(2 * tp_m, r_m + h_m)}
+            for m, (tp_m, r_m, h_m) in aligned_punct.items()
+            if m != "all"
+        },
         "calibration_bins": bins,
+        "scored_word_confs": scored_confs,
+        "scored_word_hits": scored_hits,
         "ece": _rounded(expected_calibration_error(bins) if bins is not None else None, 4),
         "commit_lags_ms": lags,
         "mean_commit_lag_ms": lag_mean,
@@ -740,6 +1256,12 @@ _COUNT_KEYS: tuple[str, ...] = (
     "punct_ref",
     "punct_hyp",
     "punct_tp",
+    "aligned_punct_ref",
+    "aligned_punct_hyp",
+    "aligned_punct_tp",
+    "question_ref",
+    "question_hyp",
+    "question_tp",
     "mid_breaks",
     "audio_s",
     "encoder_ms",
@@ -782,6 +1304,10 @@ def _rates(counts: dict[str, Any], rows: Sequence[dict[str, Any]]) -> dict[str, 
         "norm_cer_pct": _ratio_pct(counts["norm_char_errors"], counts["norm_ref_chars"]),
         "tech_recall_pct": _ratio_pct(counts["tech_hit"], counts["tech_ref"]),
         "punct_f1_pct": _ratio_pct(2 * counts["punct_tp"], counts["punct_ref"] + counts["punct_hyp"]),
+        "aligned_punct_f1_pct": _ratio_pct(
+            2 * counts["aligned_punct_tp"], counts["aligned_punct_ref"] + counts["aligned_punct_hyp"]
+        ),
+        "question_f1_pct": _ratio_pct(2 * counts["question_tp"], counts["question_ref"] + counts["question_hyp"]),
         "mean_commit_lag_ms": lag_mean,
         "p90_commit_lag_ms": lag_p90,
         "ece": _pooled_ece(rows),
@@ -875,11 +1401,16 @@ def format_wer_table(cfg: str, summary: dict[str, Any]) -> str:
 
 
 __all__ = [
+    "ALL_PUNCT_MARKS",
     "CALIBRATION_BINS",
     "MODES",
+    "SUPPORTED_NORM_LANGUAGES",
     "TECHNICAL_TERMS",
+    "aligned_punct_counts",
     "calibration_bins",
     "cardinal_words",
+    "cardinal_words_lang",
+    "detect_norm_language",
     "char_distance",
     "count_mid_breaks",
     "edit_ops",
@@ -904,4 +1435,5 @@ __all__ = [
     "tech_recall_counts",
     "technical_tokens",
     "word_correctness",
+    "words_with_terminal_punct",
 ]

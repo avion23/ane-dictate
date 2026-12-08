@@ -626,6 +626,7 @@ def evaluate_multilingual(
 
         per_mode_report[m] = {
             "languages": lang_results,
+            "items": m_rows,
             "jargon_comparison": {
                 "baseline": {
                     "wer_pct": _wer_pct_from_rows(b_jargon, normalized=False),
