@@ -74,7 +74,7 @@ class BurstModel final : public Transcriber {
   protected:
     size_t max_chunk_samples() const override { return limit_; }
     std::string transcribe(const float *, size_t, Language) override { return {}; }
-    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
+    PieceWords transcribe_words(const float *samples, size_t n, Language, std::optional<size_t>) override {
         ++calls;
         longest = std::max(longest, n);
         timing_.encoder_ms += 1.0;
@@ -92,7 +92,7 @@ class BurstModel final : public Transcriber {
                 first = n;
             }
         }
-        return words;
+        return {std::move(words), std::nullopt};
     }
 };
 
@@ -148,7 +148,7 @@ class ContinuousSpeechBoundaryModel final : public Transcriber {
   protected:
     size_t max_chunk_samples() const override { return limit_; }
     std::string transcribe(const float *, size_t, Language) override { return {}; }
-    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
+    PieceWords transcribe_words(const float *samples, size_t n, Language, std::optional<size_t>) override {
         longest = std::max(longest, n);
         std::vector<Word> words;
         for (size_t a = 0; a < n;) {
@@ -166,7 +166,7 @@ class ContinuousSpeechBoundaryModel final : public Transcriber {
             words.push_back({!whole ? (b == n ? name.substr(0, 2) : name.substr(2)) : context ? name : "frag", a, b, 0.9f});
             a = b;
         }
-        return words;
+        return {std::move(words), std::nullopt};
     }
 };
 
@@ -505,6 +505,32 @@ int main() {
         check(!cut_needs_overlap(tone.data(), tone.size(), 2 * overlap, overlap), "overlap: not for a piece of two overlaps");
         std::fill(tone.begin() + std::ptrdiff_t(cut - sample_rate / 20), tone.begin() + std::ptrdiff_t(cut + sample_rate / 20), 0.f);
         check(!cut_needs_overlap(tone.data(), tone.size(), cut, overlap), "overlap: not in a pause of 100 ms");
+
+        // Steady -48 dBFS room hiss (> -60 dBFS speech_gate_rms, > 20 dB below -14 dBFS speech) is an ambient pause:
+        // trailing_silence() recognizes it relative to the preceding speech so cut_needs_overlap() skips overlap.
+        std::vector<float> room_speech(6 * sample_rate);
+        uint32_t lcg = 1234567u;
+        for (size_t i = 0; i < room_speech.size(); ++i) {
+            lcg = lcg * 1664525u + 1013904223u;
+            const float hiss = 0.004f * (float(int32_t(lcg >> 8) - 8388608) / 8388608.f);
+            const bool in_pause = i >= cut - sample_rate / 8 && i < cut + sample_rate / 8;
+            room_speech[i] = in_pause ? hiss : hiss + 0.2f * std::sin(2.f * 3.1415926f * 440.f * float(i) / float(sample_rate));
+        }
+        check(!cut_needs_overlap(room_speech.data(), room_speech.size(), cut, overlap),
+              "overlap: steady room-floor pause 20 dB below speech needs no overlap");
+
+        // join_resumed(): joins at the first shared word in the overlap, or at `from` when none match.
+        std::vector<Word> ra = {{"alpha", 1000, 3500, 0.9f}, {"beta,", 4000, 7000, 0.8f}, {"gamma", 7500, 11000, 0.7f}};
+        std::vector<Word> rb = {{"beta", 4200, 7100, 0.95f}, {"gamma", 7600, 11200, 0.95f}, {"delta", 12000, 15000, 0.95f}};
+        join_resumed(ra, rb, 4000, 16000);
+        ra.insert(ra.end(), rb.begin(), rb.end());
+        check(texts(ra) == "alpha beta gamma delta", "join_resumed: splices cleanly at first shared LCS anchor");
+
+        std::vector<Word> disjoint_a = {{"one", 1000, 3500, 0.9f}, {"stale", 6500, 9000, 0.5f}};
+        std::vector<Word> disjoint_b = {{"two", 6400, 9200, 0.95f}, {"three", 10000, 13000, 0.95f}};
+        join_resumed(disjoint_a, disjoint_b, 6000, 16000);
+        disjoint_a.insert(disjoint_a.end(), disjoint_b.begin(), disjoint_b.end());
+        check(texts(disjoint_a) == "one two three", "join_resumed: without shared anchor drops tail_a starting >= from");
     }
 
     if (failures)

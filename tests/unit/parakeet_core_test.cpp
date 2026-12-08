@@ -2191,6 +2191,140 @@ void test_coreml_bundle_resolution() {
     fs::remove_all(root);
 }
 
+void test_warm_seam_resume() {
+    const auto d = feature_decoder();
+    constexpr int t = 48;
+    std::vector<float> enc(size_t(t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < t; ++f) {
+        if (f % 3 == 2)
+            set_frame(enc, f, pk::blank);
+        else
+            set_frame(enc, f, 7, {{9, 0.25f}, {11, 0.5f}});
+    }
+    const auto full = pk::decode_greedy(d, enc.data(), t, 1);
+    check(full.size() >= 20, "warm_seam: full clip has >= 20 tokens");
+
+    // 1. Markovian predictor_state composition: two-hop state equals single-pass state bit-for-bit.
+    std::vector<int> ids;
+    ids.reserve(full.size());
+    for (const auto &tk : full)
+        ids.push_back(tk.id);
+    const size_t split_a = 5, split_b = 12;
+    const auto s_direct = pk::predictor_state(d, nullptr, ids.data(), split_b, 1);
+    const auto s_first = pk::predictor_state(d, nullptr, ids.data(), split_a, 1);
+    const auto s_chained = pk::predictor_state(d, &s_first, ids.data() + split_a, split_b - split_a, 1);
+    check(std::memcmp(s_direct.h.data(), s_chained.h.data(), sizeof(float) * s_direct.h.size()) == 0 &&
+              std::memcmp(s_direct.c.data(), s_chained.c.data(), sizeof(float) * s_direct.c.size()) == 0 &&
+              std::memcmp(s_direct.pred.data(), s_chained.pred.data(), sizeof(float) * s_direct.pred.size()) == 0,
+          "warm_seam: predictor_state composes Markovianly bit-for-bit");
+
+    // 2. Resuming decode_greedy from token split_b's start_frame with s_direct matches the exact suffix of full.
+    const pk::DecodeStart start{s_direct, full[split_b].start_frame};
+    pk::PredictorCache cache;
+    (void)pk::decode_greedy(d, enc.data(), t, 1, nullptr, &cache);
+    check(!cache.continued, "warm_seam: cold decode marks cache !continued");
+    const auto suffix = pk::decode_greedy(d, enc.data(), t, 1, nullptr, &cache, &start);
+    check(cache.continued, "warm_seam: resumed decode marks cache continued");
+    const std::vector<pk::Token> want_suffix(full.begin() + std::ptrdiff_t(split_b), full.end());
+    check(same_tokens(suffix, want_suffix), "warm_seam: resumed decode matches exact uninterrupted suffix");
+    check(same_tokens(pk::decode_greedy(d, enc.data(), t, 1, nullptr, &cache), full),
+          "warm_seam: switching cache back to cold start resets cleanly");
+
+    // 3. Delayed trailing period & CPU blank-lockout fallback in ParakeetBackend::piece_words.
+    constexpr size_t frame_samples = 1280; // 80 ms
+    std::vector<std::string> pieces(size_t(pk::vocab), "x");
+    pieces[7] = "\xE2\x96\x81word";
+    pieces[9] = "\xE2\x96\x81next";
+    pieces[11] = ".";
+    CannedBackend backend(span_decoder(), pieces);
+    const size_t piece_samples = 30 * frame_samples; // 2.40 s, overlap = 1.0 s -> resume_at = 17.5 frames (22400)
+    const std::vector<float> audio(piece_samples, 0.25f);
+    const size_t resume_at = piece_samples - dictate::Transcriber::piece_overlap; // 22400 (frame 17.5)
+
+    // Piece 1 (valid_t = 31 incl. 1 lead-in frame): spoken word at body frame 18 (padded frame 19, skip 1),
+    // followed by a delayed '.' emitted late at body frame 28 (padded frame 29).
+    const auto set_span = [&](std::vector<float> &buf, int f, int output, int skip) {
+        for (size_t k = 0; k < span_outputs.size(); ++k) {
+            if (span_outputs[k] == output)
+                buf[size_t(f) * pk::joint_dim + k] = feature_peak;
+            else if (span_outputs[k] == pk::blank)
+                buf[size_t(f) * pk::joint_dim + k] = feature_peak - 2.f;
+        }
+        buf[size_t(f) * pk::joint_dim + span_outputs.size() + size_t(skip)] = 8.f;
+    };
+    backend.valid_t = 31;
+    backend.enc.assign(size_t(backend.valid_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < backend.valid_t; ++f)
+        set_span(backend.enc, f, pk::blank, 1);
+    set_span(backend.enc, 19, 7, 1);  // body frame [18, 19) = 23040..24320
+    set_span(backend.enc, 29, 11, 1); // delayed '.' at body frame [28, 29)
+    const auto p1 = backend.piece_words(audio.data(), audio.size(), dictate::Language::en, std::nullopt);
+    check(p1.words.size() == 1 && p1.words[0].text == "word." && !p1.from.has_value(), "warm_seam: piece 1 word.");
+
+    // Piece 2: speech resumes right after spoken_end (body frame 19 of piece 1 -> offset 24320 - 22400 = 1920,
+    // piece 2 body frame 1 -> padded frame 2), well BEFORE piece 1's delayed period (frame 28 -> piece 2 frame 10)!
+    backend.enc.assign(size_t(backend.valid_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < backend.valid_t; ++f)
+        set_span(backend.enc, f, pk::blank, 1);
+    set_span(backend.enc, 3, 9, 2); // piece 2 body frame 2 (well before frame 10!)
+    const auto p2 = backend.piece_words(audio.data(), audio.size(), dictate::Language::en, resume_at);
+    check(p2.from.has_value() && *p2.from <= 2 * frame_samples && p2.words.size() == 1 && p2.words[0].text == "next",
+          "warm_seam: delayed period never skips opening words of piece 2");
+
+    // CPU lockout fallback: if warm state (after '.' = token 11, which penalizes token 11 by -100 in span_decoder)
+    // blanks out > 12 frames while cold-BOS recovers > 3 tokens on the same enc, piece_words falls back to cold-BOS.
+    backend.enc.assign(size_t(backend.valid_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < backend.valid_t; ++f)
+        set_span(backend.enc, f, pk::blank, 1);
+    set_span(backend.enc, 19, 7, 1);
+    set_span(backend.enc, 20, 11, 1); // piece 1 ends in state 'just emitted token 11'
+    (void)backend.piece_words(audio.data(), audio.size(), dictate::Language::en, std::nullopt);
+
+    // Now in piece 2, frames 4, 7, 10, 13, 16 carry token 11 with a +5 margin over blank: under warm state (which
+    // adds -100 to token 11 until another token emits), warm decode emits 0 tokens (blank lockout across 31 frames),
+    // while cold-BOS emits token 11 at frame 4 (and frames 7..16 stay blank, or let's alternate 11 and 13!).
+    backend.enc.assign(size_t(backend.valid_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < backend.valid_t; ++f)
+        set_span(backend.enc, f, pk::blank, 1);
+    // If frame 4 requires token 11 first before frames 6, 8, 10, 12 emit 13, 11, 13, 11:
+    // Instead, make warm resume start at frame 20 while frames 2..14 carry 5 cold tokens > start_frame:
+    // Wait: count_after counts tokens with end_frame > start_frame! With token 11 at frames 3, 6, 9, 12, 15 and
+    // token 13 only winning by +1 if NOT penalized, under warm state after 11, frame 3 (token 11) loses to blank;
+    // if frames 3..15 are ALL token 11? No, in cold-BOS after frame 3 emits 11, frame 6 also has -100 on 11!
+    // Unless we alternate 11, 13, 11, 13, 11 AND piece 1 ended with BOTH 11 and 13? No, span_decoder forgets previous
+    // tokens (`forget gate closed`). So if piece 1 ended with 11, warm state blocks 11 at frame 3; if frames 4..15
+    // are blank and only frames 3, 16, 17, 18... wait: let's build a 2-line lockout decoder where token 7 inhibits
+    // ALL tokens 9, 15, 17!
+    pk::TdtDecoder lock_dec = span_decoder();
+    const size_t n = size_t(pk::pred_dim);
+    lock_dec.embed[7 * n + 5] = float16_t(8.f);
+    for (auto &wx : lock_dec.wx) {
+        wx.w[(2 * n + 5) * n + 5] = 127;
+        wx.scale[2 * n + 5] = 10.f / 127.f;
+    }
+    for (size_t feat = 0; feat < span_outputs.size(); ++feat)
+        if (span_outputs[feat] != pk::blank)
+            lock_dec.pred_w[feat * n + 5] = -100.f; // after token 7, every non-blank token is locked out!
+    CannedBackend lock_backend(std::move(lock_dec), pieces);
+    lock_backend.valid_t = 31;
+    lock_backend.enc.assign(size_t(lock_backend.valid_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < lock_backend.valid_t; ++f)
+        set_span(lock_backend.enc, f, pk::blank, 1);
+    set_span(lock_backend.enc, 19, 7, 1); // piece 1 emits token 7 at body frame 18 -> warm state is locked!
+    (void)lock_backend.piece_words(audio.data(), audio.size(), dictate::Language::en, std::nullopt);
+
+    lock_backend.enc.assign(size_t(lock_backend.valid_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < lock_backend.valid_t; ++f)
+        set_span(lock_backend.enc, f, pk::blank, 1);
+    for (const int f : {4, 7, 10, 13, 16})
+        set_span(lock_backend.enc, f, 9, 1); // 5 tokens of 'next' after start_frame; warm emits 0, cold emits 5!
+    const int enc_calls_before = lock_backend.encoded;
+    const auto recovered = lock_backend.piece_words(audio.data(), audio.size(), dictate::Language::en, resume_at);
+    check(lock_backend.encoded == enc_calls_before + 1, "warm_seam: lockout fallback runs zero extra encoder passes");
+    check(!recovered.from.has_value() && recovered.words.size() == 5,
+          "warm_seam: blank-lockout guard falls back to cold-BOS and recovers all 5 words");
+}
+
 // The medium bucket gets a model instance only where the loaded shared model enumerates T=64.
 void test_coreml_medium_bucket_plan() {
     using dictate::coreml_loads_medium_bucket;
@@ -2234,6 +2368,7 @@ int main(int argc, char **argv) {
         {"vocab_config", test_vocab_config},
         {"bpe_and_hotword_trie", test_bpe_and_hotword_trie},
         {"coreml_bundle_resolution", test_coreml_bundle_resolution},
+        {"warm_seam_resume", test_warm_seam_resume},
         {"coreml_medium_bucket_plan", test_coreml_medium_bucket_plan},
     };
     int failed = 0;

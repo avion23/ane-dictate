@@ -7,6 +7,7 @@
 #include "asr/transcriber.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,12 +36,28 @@ class ParakeetBackend : public Transcriber {
     virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;
 
     std::string transcribe(const float *samples, size_t n, Language language) final;
-    std::vector<Word> transcribe_words(const float *samples, size_t n, Language language) final;
+    PieceWords transcribe_words(const float *samples, size_t n, Language language,
+                                std::optional<size_t> resume_at) final;
 
     TdtDecoder decoder_;
     std::vector<std::string> pieces_;
     HotwordTrie hotwords_;
     PredictorCache predictor_cache_; // of decoder_, kept from one piece to the next
+    // The decode of the piece before, which a piece that shares samples with it takes up (resume()): its tokens (in
+    // frames of that piece), its length, and the state its decode started from when it took up a piece itself.
+    struct Heard {
+        std::vector<Token> tokens;
+        size_t samples = 0;
+        std::optional<PredictorCache::State> start;
+    };
+    // Where the decode of a piece takes up the piece before: the sample of this piece the words it writes begin at,
+    // the frame (of the piece without its lead-in) that holds that sample, and the prediction network there.
+    struct Resumed {
+        PredictorCache::State state;
+        size_t from = 0;
+        int frame = 0;    };
+    Resumed resume(size_t resume_at) const;
+    Heard heard_;
     std::vector<float> padded_piece_; // [lead_in_samples zeros | piece | <= tail_out_samples zeros]
     size_t lanes_;                   // P-cores the decoder's large matrix products are split across
 };

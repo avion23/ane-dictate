@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <dispatch/dispatch.h>
 #include <fstream>
 #include <optional>
@@ -402,16 +403,61 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
 }
 } // namespace
 
+PredictorCache::State predictor_state(const TdtDecoder &d, const PredictorCache::State *start, const int *ids, size_t n,
+                                      size_t lanes) {
+    if (!valid_decoder(d))
+        throw std::invalid_argument("parakeet: invalid TDT decoder weights");
+    if (n > 0 && !ids)
+        throw std::invalid_argument("parakeet: invalid token buffer");
+    PredictorCache::State state;
+    std::array<float, pred_dim> embed_row{}; // the start symbol embeds to zeros
+    if (start)
+        state = *start;
+    else
+        predict_step(d, embed_row.data(), state.h.data(), state.c.data(), state.pred.data(), lanes);
+    for (size_t i = 0; i < n; ++i) {
+        if (ids[i] < 0 || ids[i] >= vocab)
+            throw std::out_of_range("parakeet: token outside the vocabulary");
+        f16_to_f32(d.embed.data() + size_t(ids[i]) * pred_dim, embed_row.data(), pred_dim);
+        predict_step(d, embed_row.data(), state.h.data(), state.c.data(), state.pred.data(), lanes);
+    }
+    return state;
+}
+
 std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, size_t lanes,
-                                 const HotwordTrie *hotwords, PredictorCache *cache) {
+                                 const HotwordTrie *hotwords, PredictorCache *cache, const DecodeStart *start) {
     if (!valid_decoder(d))
         throw std::invalid_argument("parakeet: invalid TDT decoder weights");
     if (t < 0 || (t > 0 && !enc))
         throw std::invalid_argument("parakeet: invalid encoder frame buffer");
     if (t > 0 && !all_finite(enc, size_t(t) * size_t(joint_dim)))
         throw std::invalid_argument("parakeet: encoder output must be finite");
+    if (start && (start->frame < 0 || start->frame > t))
+        throw std::invalid_argument("parakeet: decode start outside the clip");
     Hypothesis hyp;
     Scratch scratch;
+    if (cache) {
+        // states[0] is what this decode starts from, or the cache was filled by a decode that started elsewhere.
+        const auto same_state = [](const PredictorCache::State &a, const PredictorCache::State &b) {
+            return std::memcmp(a.h.data(), b.h.data(), sizeof(float) * a.h.size()) == 0 &&
+                   std::memcmp(a.c.data(), b.c.data(), sizeof(float) * a.c.size()) == 0;
+        };
+        const bool kept = start ? cache->continued && !cache->states.empty() &&
+                                      same_state(cache->states[0], start->state)
+                                : !cache->continued;
+        if (!kept) {
+            cache->ids.clear();
+            cache->states.clear();
+            if (start)
+                cache->states.push_back(start->state);
+            cache->continued = start != nullptr;
+        }
+    }
+    if (start) {
+        hyp.net = start->state;
+        hyp.stale = false;
+        hyp.step = start->frame;
+    }
     while (hyp.step < t)
         take(d, hyp, emit_at(d, enc, hyp, scratch, lanes, hotwords, cache), t, hotwords, cache);
     return std::move(hyp.tokens);

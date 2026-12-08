@@ -53,13 +53,34 @@ struct PredictorCache {
     static constexpr size_t max_states = 256;
     std::vector<int> ids;      // the tokens of the cached sequence
     std::vector<State> states; // states[k]: after ids[0, k); at most ids.size() + 1 of them
+    bool continued = false;    // states[0] is the start state of a decode that continued another, not the start symbol's
+};
+
+// The prediction network after the tokens ids[0, n), written from the state "start" on (null: from the start symbol):
+// the state a decode reads on from when its audio continues the audio those tokens were written for.
+PredictorCache::State predictor_state(const TdtDecoder &decoder, const PredictorCache::State *start, const int *ids,
+                                      size_t n, size_t lanes);
+
+// Where a decode takes up one that came before it: the first frame it reads (0 to t) and the prediction network's
+// state there.
+struct DecodeStart {
+    PredictorCache::State state;
+    int frame = 0;
 };
 
 // Greedy TDT decoding over enc [t][joint_dim], recording frame end (at most t), the winning token's softmax
 // probability, and its margin over the runner-up. Optionally applies hotword shallow fusion when `hotwords` is
 // non-empty, and reads and refills `cache` (of this decoder) when one is given; the tokens are the same without it.
+//
+// Without "start" the clip is an utterance: the prediction network starts from the start symbol at frame 0. The
+// joint network was only ever trained on pairs that agree, the state after the words said so far with the frame
+// behind them: with the start symbol, or the state after a full stop, at frames inside a sentence it writes blanks,
+// for seconds, up to the next pause or the end of the clip. A clip cut from a recording inside speech is therefore
+// decoded from DecodeStart on: from a frame behind a word the clip before it wrote, in the state after that word.
+// A cache filled from another start state is emptied first.
 std::vector<Token> decode_greedy(const TdtDecoder &decoder, const float *enc, int t, size_t lanes,
-                                 const HotwordTrie *hotwords = nullptr, PredictorCache *cache = nullptr);
+                                 const HotwordTrie *hotwords = nullptr, PredictorCache *cache = nullptr,
+                                 const DecodeStart *start = nullptr);
 
 // Reads the 8192 SentencePiece pieces from tokenizer.vocab.
 std::vector<std::string> read_pieces(const std::string &path);

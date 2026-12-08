@@ -38,11 +38,12 @@ SENTENCES = (
     "Seven yellow boats crossed the quiet harbor.",
 )
 KEYWORDS = ("fox", "silicon", "garden", "river", "meeting", "harbor")
+_UK_US = {"harbour": "harbor"}
 CUE_TIME = r"(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})"
 
 
 def norm(text: str) -> list[str]:
-    return [w for w in (re.sub(r"[^a-z0-9']", "", t.lower()) for t in text.split()) if w]
+    return [_UK_US.get(w, w) for w in (re.sub(r"[^a-z0-9']", "", t.lower()) for t in text.split()) if w]
 
 
 def say_pcm(tmp: pathlib.Path, text: str) -> bytes:

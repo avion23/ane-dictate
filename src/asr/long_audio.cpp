@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <utility>
 
 namespace dictate {
@@ -25,6 +26,7 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
     size_t base = 0;
     bool ended = false;
     Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
+    std::optional<size_t> resume_at; // set behind a piece that is cut through speech: where in it the next one starts
     for (;;) {
         while (!ended && held.size() < want) {
             const size_t at = held.size();
@@ -42,6 +44,7 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
         const size_t size = transcriber.first_piece(held.data(), held.size());
         piece.assign(held.begin(), held.begin() + std::ptrdiff_t(size));
         std::vector<Word> words;
+        std::optional<size_t> from; // where this piece took up the piece before (PieceWords::from), in the recording
         // The model turns a piece without speech into a hallucinated phrase.
         const bool silent = is_silent(piece);
         const bool overlaps_next =
@@ -49,7 +52,10 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
         if (silent) {
             ++result.silent_pieces;
         } else {
-            words = transcriber.words(piece, language);
+            auto heard = transcriber.piece_words(piece.data(), piece.size(), language, resume_at);
+            words = std::move(heard.words);
+            if (heard.from)
+                from = base + *heard.from;
             const auto &timing = transcriber.timing();
             result.frontend_ms += timing.frontend_ms;
             result.encoder_ms += timing.encoder_ms;
@@ -60,10 +66,11 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
                 w.start_sample = std::min(base + w.start_sample, w.end_sample);
             }
         }
-        if (stitch_piece(seam, words, base + size, overlaps_next))
+        if (stitch_piece(seam, words, base + size, overlaps_next, from))
             ++result.overlap_merges;
         ++result.pieces;
         const size_t step = overlaps_next ? size - Transcriber::piece_overlap : size;
+        resume_at = overlaps_next ? std::optional<size_t>(step) : std::nullopt;
         held.erase(held.begin(), held.begin() + std::ptrdiff_t(step));
         base += step;
         on_piece(std::move(words), base);
