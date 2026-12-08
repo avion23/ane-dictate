@@ -13,7 +13,7 @@ from typing import Any
 
 from ane_weights import cma_es, distill_ane, pipeline, prior_audit, raw_weights, tts_corpus, vocab_learn
 from ane_weights.audit_ane import run_audit_ane
-from ane_weights.eval import closed_loop, multilingual, quality
+from ane_weights.eval import closed_loop, corpus, multilingual, quality
 from ane_weights.fourier import DEFAULT_FOURIER_SYM_THRESHOLD
 from ane_weights.geometry import analyze_checkpoint_stats
 from ane_weights.jlens import run_jlens
@@ -298,7 +298,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tts_corpus.add_tts_corpus_arguments(sub.add_parser(Command.TTS_CORPUS.value, help=tts_corpus.CLI_DESCRIPTION))
 
-    p_eval = sub.add_parser(Command.EVAL.value, help="Score eval-stream transcripts on a synthesized suite.")
+    p_eval = sub.add_parser(
+        Command.EVAL.value, help="Score eval-stream transcripts on a synthesized suite or a public corpus."
+    )
     eval_sub = p_eval.add_subparsers(dest="eval_command", required=True)
     quality.add_quality_arguments(eval_sub.add_parser(EvalCommand.QUALITY.value, help=quality.CLI_DESCRIPTION))
     closed_loop.add_closed_loop_arguments(
@@ -310,6 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="Multilingual, DE/EN code-switching and custom-vocabulary jargon suite via eval-stream.",
         )
     )
+    corpus.add_corpus_arguments(eval_sub.add_parser(EvalCommand.CORPUS.value, help=corpus.CLI_DESCRIPTION))
 
     p_bench = sub.add_parser(
         Command.BENCH.value, help="End-to-end daemon latency benchmark with an optional regression gate."
@@ -465,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
                     return closed_loop.run_closed_loop_args(args)
                 case EvalCommand.MULTILINGUAL:
                     return multilingual.run_multilingual(args)
+                case EvalCommand.CORPUS:
+                    return corpus.run_corpus_args(args)
         case Command.BENCH:
             if not BENCH_LATENCY_SCRIPT.is_file():
                 print(f"[bench] {BENCH_LATENCY_SCRIPT} not found: run from a source checkout", file=sys.stderr)

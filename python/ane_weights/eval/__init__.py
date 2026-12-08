@@ -1,6 +1,7 @@
-"""Evaluation suites scored against ``eval-stream``: ``quality``, ``closed_loop`` and ``multilingual``.
+"""Evaluation suites scored against ``eval-stream``: ``quality``, ``closed_loop``, ``multilingual`` and ``corpus``.
 
-The names of the multilingual, code-switching and custom-vocabulary suite are re-exported here.
+The names of the multilingual, code-switching and custom-vocabulary suite are re-exported here; the public-corpus
+evaluator (``ane-weights eval corpus``) is the module ``ane_weights.eval.corpus``.
 """
 
 from __future__ import annotations

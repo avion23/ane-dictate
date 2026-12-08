@@ -19,12 +19,17 @@ coreml = [
     "coremltools>=9.0",
     "scikit-learn>=1.3",
 ]
+# `ane-weights eval corpus` reads Hugging Face Parquet shards.
+corpus = [
+    "pyarrow>=15.0",
+]
 
 # uv installs the `dev` group by default, so `uv run pytest` and `uv run ruff` need no flag.
 [dependency-groups]
 dev = [
     "pytest>=8.0",
     "ruff>=0.9",
+    "pyarrow>=15.0",
 ]
 
 [project.scripts]
