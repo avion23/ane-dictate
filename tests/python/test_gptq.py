@@ -1305,3 +1305,16 @@ def test_calibrate_head_for_quantized_encoder_resolves_imports_and_fails_loudly_
             q4_outliers=set(),
             cache_dir=None,
         )
+
+
+def test_read_audio_16k_f32_accepts_ieee_float32_wav(tmp_path: Path) -> None:
+    from scipy.io import wavfile
+
+    from ane_weights.gptq import read_audio_16k_f32
+
+    src = (0.25 * np.sin(2.0 * np.pi * 440.0 * np.arange(3200, dtype=np.float32) / 16000.0)).astype(np.float32)
+    f32_wav = tmp_path / "float32_clip.wav"
+    wavfile.write(str(f32_wav), 16000, src)
+    loaded = read_audio_16k_f32(f32_wav)
+    assert loaded.dtype == np.float32 and loaded.shape == src.shape
+    assert np.allclose(loaded, src, atol=1e-6)

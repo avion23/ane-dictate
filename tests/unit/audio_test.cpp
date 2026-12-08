@@ -283,6 +283,76 @@ int main() {
               "under 60 ms there is no noise floor");
         for (const size_t pause : {size_t(sample_rate * 45 / 100), size_t(sample_rate * 9 / 10)})
             check(trailing_silence(near_speech, pause), "the room after speech 9 dB above it is a pause");
+
+        // trimmed_ac_level: the level without the loudest 15% of the 10 ms cells. A cup set down in a cafe (a
+        // -6 dBFS burst of 30 ms in a 300 ms pause or 120 ms in 900 ms at any offset to the cell grid, 40 ms on the
+        // grid) leaves the level of the -35 dBFS room; speech that goes on for 100 ms stays above the 0.45x pause
+        // cap of LiveStream.
+        const float cafe = 0.018f;
+        const auto burst = [&](size_t n, size_t at, size_t len, float amp, float hz) {
+            auto x = noise(n, cafe);
+            for (size_t i = at; i < at + len; ++i)
+                x[i] += amp * std::sin(2.f * 3.1415926f * hz * float(i - at) / float(sample_rate));
+            return x;
+        };
+        const size_t ms = sample_rate / 1000, pause_300 = 300 * ms, pause_900 = 900 * ms;
+        const auto steady = noise(pause_300, cafe);
+        const double room_level = ac_level(steady.data(), pause_300);
+        check(std::fabs(room_level - cafe) < 0.05 * cafe, "ac_level of the cafe room is its RMS");
+        const double trimmed_room = trimmed_ac_level(steady.data(), pause_300);
+        check(trimmed_room <= room_level && trimmed_room > 0.9 * room_level,
+              "trimmed_ac_level of stationary noise is within 1 dB under its ac_level");
+        for (const size_t at : {100 * ms, 100 * ms + 53, 100 * ms + 80, 100 * ms + 159, pause_300 - 30 * ms}) {
+            const auto clink = burst(pause_300, at, 30 * ms, 0.5f, 3100.f);
+            check(ac_level(clink.data(), pause_300) > 5.0 * cafe, "a -6 dBFS clink dominates the mean square");
+            check(trimmed_ac_level(clink.data(), pause_300) < 1.05 * room_level,
+                  "trimmed_ac_level drops a clink of 30 ms in 300 ms at any offset to the cells");
+        }
+        const auto grid_clink = burst(pause_300, 100 * ms, 40 * ms, 0.5f, 3100.f);
+        check(trimmed_ac_level(grid_clink.data(), pause_300) < 1.05 * room_level,
+              "trimmed_ac_level drops a clink of 40 ms in 300 ms on the cell grid");
+        const auto wide_clink = burst(pause_300, 100 * ms + 80, 45 * ms, 0.5f, 3100.f);
+        check(trimmed_ac_level(wide_clink.data(), pause_300) > 2.0 * room_level,
+              "45 ms off the grid touch 5 cells: 1 more than the 4 dropped of 30");
+        const auto long_clink = burst(pause_900, 400 * ms + 77, 120 * ms, 0.5f, 3100.f);
+        check(trimmed_ac_level(long_clink.data(), pause_900) < 1.05 * room_level,
+              "trimmed_ac_level drops 120 ms of clinks in 900 ms at any offset to the cells");
+        const double speech_rms = 0.22 / std::sqrt(2.0), pause_cap = 0.45 * speech_rms;
+        for (const size_t at : {100 * ms, 100 * ms + 80, pause_300 - 100 * ms}) {
+            // 100 ms of speech at 0.156 RMS fill 10 cells (9 and two halves off the grid), of which 4 are dropped:
+            // sqrt(6 / 26) = 0.48x its level is left. 80 ms leave sqrt(4 / 26) = 0.39x.
+            const auto syllable = burst(pause_300, at, 100 * ms, 0.22f, 320.f);
+            const double level = trimmed_ac_level(syllable.data(), pause_300);
+            check(level > pause_cap && level <= ac_level(syllable.data(), pause_300),
+                  "100 ms of speech in 300 ms stay above the 0.45x pause cap");
+            const auto shorter = burst(pause_300, at, 80 * ms, 0.22f, 320.f);
+            const double short_level = trimmed_ac_level(shorter.data(), pause_300);
+            check(short_level > 0.37 * speech_rms && short_level < pause_cap,
+                  "80 ms of speech in 300 ms read 0.39x their level");
+        }
+        const auto speech_on = burst(pause_300, 0, pause_300, 0.22f, 320.f);
+        check(std::fabs(trimmed_ac_level(speech_on.data(), pause_300) - ac_level(speech_on.data(), pause_300)) <
+                  0.02 * ac_level(speech_on.data(), pause_300),
+              "trimmed_ac_level of steady speech is its ac_level");
+        // Under 7 cells nothing is dropped; 7 cells lose one. Empty and non-finite spans have no level, as ac_level.
+        const auto short_clink = burst(pause_300, 20 * ms, 10 * ms, 0.5f, 3100.f);
+        check(trimmed_ac_level(short_clink.data(), 60 * ms + 159) == ac_level(short_clink.data(), 60 * ms + 159),
+              "trimmed_ac_level of fewer than 7 cells is ac_level");
+        check(trimmed_ac_level(short_clink.data(), 70 * ms) < 0.2 * ac_level(short_clink.data(), 70 * ms),
+              "trimmed_ac_level of 7 cells drops the loudest one");
+        auto with_dc = steady;
+        for (float &x : with_dc)
+            x += 0.3f;
+        check(std::fabs(trimmed_ac_level(with_dc.data(), pause_300) - trimmed_room) < 0.01 * trimmed_room,
+              "trimmed_ac_level ignores a DC offset");
+        auto broken = steady;
+        broken[1000] = std::numeric_limits<float>::quiet_NaN();
+        check(trimmed_ac_level(nullptr, 0) == 0.0 && trimmed_ac_level(steady.data(), 159) == 0.0,
+              "trimmed_ac_level of an empty span or less than a cell is 0");
+        const double broken_level = trimmed_ac_level(broken.data(), pause_300);
+        check(std::isfinite(broken_level) && broken_level <= trimmed_room &&
+                      std::isfinite(ac_level(broken.data(), pause_300)),
+              "a cell with a NaN sample counts as silent, as in ac_level");
         check(!trailing_silence(near_speech.data(), sample_rate * 2, sample_rate * 45 / 100),
               "speech 9 dB above the room is not a pause");
         auto soft_on = near_speech;

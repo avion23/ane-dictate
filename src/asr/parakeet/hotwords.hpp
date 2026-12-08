@@ -53,6 +53,17 @@ class HotwordTrie {
     // canonical replacement text while preserving trailing punctuation (.,;:!?) and word timestamps/confidence.
     void apply_replacements(std::vector<Word> &words) const;
 
+    // Spells a word the decoder was unsure of (margin < 0.35 or confidence < 0.72; NaN counts as unsure) as the
+    // single-word hotword it almost is: its stem (the word without leading and trailing ASCII punctuation) must be
+    // snap_min_letters or more ASCII letters, start with the hotword's first letter (up to case) and lie within
+    // Levenshtein distance 1 of it (2 for a stem of snap_long_letters or more), and no second hotword may be as
+    // close. Only the stem changes: punctuation, timestamps, confidence and margin stay. A word the decoder was
+    // sure of is never touched, and neither are hotwords of several words or with anything but ASCII letters.
+    void snap_uncertain_words(std::vector<Word> &words) const;
+
+    static constexpr size_t snap_min_letters = 5, snap_long_letters = 8, snap_max_letters = 48;
+    static constexpr float snap_min_margin = 0.35f, snap_min_confidence = 0.72f;
+
   private:
     struct CompiledReplacement {
         std::vector<std::string> pattern_lower;
@@ -65,6 +76,11 @@ class HotwordTrie {
     std::vector<Node> nodes_;
     std::vector<Edge> edges_;
     std::vector<CompiledReplacement> replacements_;
+    // The single-word hotwords of snap_min_letters to snap_max_letters ASCII letters: lower case and as written.
+    struct SnapWord {
+        std::string lower, canonical;
+    };
+    std::vector<SnapWord> snap_words_;
 };
 
 } // namespace dictate::parakeet

@@ -1471,6 +1471,99 @@ int main() {
         expect(compacted.typed, "", "cafe babble: post-settle babble emits no duplicate words");
     }
 
+    {
+        // Espresso-cup clinks in a cafe pause: 30 ms at -6 dBFS peak (0.5) every 700 ms over -35 dBFS babble. Each
+        // one is 10x the energy of everything else in a 300 ms span, so an untrimmed mean-square level takes the
+        // pause for speech, and each one that wakes Phase::settled restarts the pause at "now - 900 ms". The 15%-
+        // trimmed level and a pause clock anchored at the spoken word end keep the three deadlines: the last word at
+        // 300 ms, its '.' at 900 ms, the compaction at 1.6 s.
+        const size_t sr = stream_rate;
+        uint32_t seed = 60606u;
+        std::vector<float> audio(8 * sr, 0.f);
+        for (float &x : audio) {
+            seed = seed * 1664525u + 1013904223u;
+            x = 0.018f * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+        }
+        const size_t word_end = sr * 16 / 10;
+        // The third one lies half a 10 ms cell off the grid: it fills 4 cells, 3 frames in a row, and so wakes the
+        // settled pause, which 30 ms on the grid (3 cells, 2 frames) do not.
+        for (const size_t at : {sr * 175 / 100, sr * 245 / 100, sr * 315 / 100 + 80})
+            for (size_t i = at; i < at + sr * 30 / 1000; ++i)
+                audio[i] += 0.5f * std::sin(2.0f * 3.1415926f * 3100.0f * float(i - at) / float(sr));
+        const std::vector<Word> spoken{
+            {"Hello", sr * 4 / 10, sr * 9 / 10, 0.95f},
+            {"world.", sr * 10 / 10, word_end, 0.95f},
+            {"Again!", sr * 55 / 10, sr * 62 / 10, 0.95f},
+        };
+        for (const auto &w : spoken)
+            for (size_t i = w.start_sample; i < w.end_sample; ++i)
+                audio[i] += 0.22f * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+        LiveStream ls;
+        const auto wp = drive(ls, audio, 0, sr * 20 / 10, model);
+        expect(wp.typed, "Hello world", "cafe clink: the last word commits with a -6 dBFS clink in its 300 ms pause");
+        expect(!wp.at.empty() && wp.at.back().first <= word_end + LiveStream::word_pause + 2 * tick ? "on time" : "late",
+               "on time", "cafe clink: the word commits within two ticks of the 300 ms word pause");
+        expect(ls.phase() == LiveStream::Phase::paused ? "paused" : "other", "paused", "cafe clink: the pause is a pause");
+        const auto up = drive(ls, audio, sr * 20 / 10, sr * 26 / 10, model);
+        expect(up.typed, ".", "cafe clink: the period settles at 900 ms with two clinks in the pause");
+        expect(up.evals, 0, "cafe clink: a clink in a typed pause costs no model pass");
+        expect(ls.phase() == LiveStream::Phase::settled ? "settled" : "other", "settled", "cafe clink: the pause settles");
+        const auto rest = drive(ls, audio, sr * 26 / 10, sr * 35 / 10, model);
+        expect(rest.typed, "", "cafe clink: a clink that wakes the settled pause types nothing");
+        expect(rest.evals > 0 ? "woke" : "slept", "woke", "cafe clink: the third clink wakes the settled pause");
+        expect(ls.phase() == LiveStream::Phase::idle && ls.offset() > 0 && ls.agreement().committed.empty()
+                   ? "compacted"
+                   : "kept",
+               "compacted", "cafe clink: a clink 1.55 s into the pause does not put off the 1.6 s compaction");
+        const auto resumed = drive(ls, audio, sr * 35 / 10, audio.size(), model);
+        expect(resumed.typed, " Again!", "cafe clink: speech after the compacted pause is typed");
+    }
+
+    {
+        // The inter-word trim cuts in the gap between two committed words, never in the word after it. That word may
+        // start with an unvoiced consonant (f, s, p, t, k, h) far quieter than the room in the gap: the quietest
+        // 100 ms of [end_i, start_next + 80 ms] then lie in the consonant, and a cut there takes it off the word.
+        const size_t sr = stream_rate, frame = sr * 8 / 100;
+        const auto trimmed_at = [&](size_t end_1, size_t start_2, const char *what) {
+            std::vector<float> audio(sr * 9);
+            uint32_t seed = 4711u;
+            for (size_t i = 0; i < audio.size(); ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(sr)) +
+                           0.01f * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            }
+            // The gap between w1 and w2 holds the room alone; the first 100 ms of w2 are a consonant 20 dB under it.
+            for (size_t i = std::min(end_1, start_2); i < start_2; ++i)
+                audio[i] -= 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(sr));
+            for (size_t i = start_2; i < start_2 + sr / 10; ++i)
+                audio[i] = 0.001f * std::sin(2.0f * 3.1415926f * 4000.0f * float(i) / float(sr));
+            LiveStream ls;
+            std::string settled;
+            ls.plan_tick(audio.data(), audio.size(), settled);
+            const std::vector<Word> sparse{
+                {"w0", sr * 5 / 10, sr * 14 / 10, 0.9f},
+                {"w1", sr * 16 / 10, end_1, 0.9f},
+                {"fine", start_2, sr * 55 / 10, 0.9f},
+                {"w3", sr * 60 / 10, sr * 86 / 10, 0.9f},
+            };
+            ls.apply_words(audio.data(), audio.size(), sparse, 1);
+            expect(ls.apply_words(audio.data(), audio.size(), sparse, 1), "w0 w1 fine", what);
+            expect(ls.agreement().committed.size(), 1, what);
+            expect(ls.offset() >= sr && ls.offset() <= std::max(end_1, start_2) ? "trimmed" : std::to_string(ls.offset()),
+                   "trimmed", what);
+            return ls.offset();
+        };
+        const size_t start_2 = 38 * frame;
+        const size_t gap_cut = trimmed_at(34 * frame, start_2, "trim: a 320 ms gap before a quiet consonant");
+        expect(gap_cut >= 34 * frame && gap_cut <= start_2 ? "in the gap" : std::to_string(gap_cut), "in the gap",
+               "trim: the cut lies in the gap, not in the consonant of the next word");
+        expect(trimmed_at(start_2, start_2, "trim: adjacent words"), start_2,
+               "trim: adjacent words are cut where they meet, not 80 ms into the next one");
+        expect(trimmed_at(start_2 + frame, start_2, "trim: words sharing a frame"), start_2 + frame,
+               "trim: words sharing an 80 ms frame are cut inside that frame");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

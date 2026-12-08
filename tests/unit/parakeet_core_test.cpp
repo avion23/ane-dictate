@@ -671,6 +671,29 @@ void test_detokenize() {
     check(cafe_words.size() == 2 && cafe_words[1].text == "gospel." && cafe_words[1].start_sample == 8 * 1280 &&
               cafe_words[1].end_sample == 13 * 1280,
           "delayed window-edge period keeps word end_sample at spoken letters");
+
+    // A closing quote or bracket attached to a word has no sound either: emitted with the delayed period, it must
+    // not move end_sample. An opening one starts its word, and a letter after an apostrophe still ends it.
+    const std::vector<std::string> quote_pieces = {"\xE2\x96\x81said", "\xE2\x96\x81\"", "yes", "\"", ".",
+                                                   "\xE2\x96\x81(",    "no",          ")",   "]", "'",
+                                                   "\xE2\x96\x81" "don", "t"};
+    const std::vector<pk::Token> quote_tokens = {{0, 1, 3, 0.9f},   {1, 4, 5, 0.9f},   {2, 5, 8, 0.9f},
+                                                 {3, 40, 41, 0.9f}, {4, 41, 42, 0.9f}, {5, 43, 44, 0.9f},
+                                                 {6, 44, 46, 0.9f}, {7, 70, 71, 0.9f}, {8, 71, 72, 0.9f},
+                                                 {9, 72, 73, 0.9f}, {10, 74, 76, 0.9f}, {9, 76, 77, 0.9f},
+                                                 {11, 77, 78, 0.9f}, {9, 90, 91, 0.9f}};
+    const auto quoted = pk::detokenize_words(quote_pieces, quote_tokens, dictate::Language::en);
+    check(quoted.size() == 4 && quoted[1].text == "\"yes\"." && quoted[1].start_sample == 4 * 1280 &&
+              quoted[1].end_sample == 8 * 1280,
+          "delayed closing quote + period keep end_sample at the spoken letters");
+    check(quoted.size() == 4 && quoted[2].text == "(no)]'" && quoted[2].start_sample == 43 * 1280 &&
+              quoted[2].end_sample == 46 * 1280,
+          "delayed closing bracket and quote keep end_sample at the spoken letters");
+    check(quoted.size() == 4 && quoted[3].text == "don't'" && quoted[3].end_sample == 78 * 1280,
+          "a letter after an apostrophe ends the word; a trailing quote does not");
+    const auto lone_quote = pk::detokenize_words(quote_pieces, {{1, 4, 6, 0.9f}}, dictate::Language::en);
+    check(lone_quote.size() == 1 && lone_quote[0].text == "\"" && lone_quote[0].end_sample == 6 * 1280,
+          "a standalone quote keeps its own timestamp");
 }
 
 // A decoder that reads the token and the duration of every frame off the encoder frame, and whose prediction network
@@ -2326,6 +2349,92 @@ void test_warm_seam_resume() {
 }
 
 // The medium bucket gets a model instance only where the loaded shared model enumerates T=64.
+// Words the decoder was unsure of are spelled as the single-word hotword they almost are; sure ones never.
+void test_hotword_snap() {
+    pk::VocabConfig cfg;
+    cfg.hotwords = {{"Parakeet", 3.f},  {"Walduk", 3.f},      {"CoreML", 3.f},    {"GPTQ", 3.f},
+                    {"ane-dictate", 3.f}, {"Fast Conformer", 3.f}, {"Kubernetes", 3.f}, {"Kubernetic", 3.f},
+                    {"Disabled", 0.f},  {"gr\xC3\xBC\xC3\x9F" "en", 3.f}, {"walduk", 3.f}, {"Marten", 3.f},
+                    {"Marcen", 3.f}};
+    const pk::HotwordTrie trie({}, cfg); // no BPE pieces: snapping needs the hotword texts alone
+    const auto snap = [&](std::string text, float confidence, float margin) {
+        std::vector<dictate::Word> words = {{std::move(text), 320, 6400, confidence, margin}};
+        trie.snap_uncertain_words(words);
+        check(words.size() == 1 && words[0].start_sample == 320 && words[0].end_sample == 6400 &&
+                  (words[0].confidence == confidence || confidence != confidence) &&
+                  (words[0].margin == margin || margin != margin),
+              "snap keeps timestamps, confidence and margin");
+        return words[0].text;
+    };
+    // Unsure by margin or by confidence: one edit for a stem of 5 to 7 letters, two from 8 on.
+    check(snap("Paraket", 0.9f, 0.2f) == "Parakeet", "low margin: one deletion snaps");
+    check(snap("Paraqueet", 0.5f, 0.9f) == "Parakeet", "low confidence: an 9-letter stem within two edits snaps");
+    check(snap("parrakeat", 0.5f, 0.1f) == "Parakeet", "two edits, lower case");
+    check(snap("Walduck", 0.6f, 0.5f) == "Walduk", "one insertion snaps");
+    check(snap("Waldak", 0.6f, 0.5f) == "Walduk", "one substitution snaps");
+    check(snap("Corml", 0.6f, 0.5f) == "CoreML", "a 5-letter stem within one edit snaps to the canonical case");
+    check(snap("coreml", 0.6f, 0.5f) == "CoreML", "distance 0 takes the canonical spelling");
+    check(snap("(\"Paraket!\")", 0.6f, 0.5f) == "(\"Parakeet!\")", "outer punctuation is kept");
+    check(snap("Paraket's", 0.6f, 0.5f) == "Paraket's", "a stem with inner punctuation is not letters alone");
+    check(snap("Paraket", std::numeric_limits<float>::quiet_NaN(), 0.9f) == "Parakeet", "NaN confidence is unsure");
+    check(snap("Paraket", 0.9f, std::numeric_limits<float>::quiet_NaN()) == "Parakeet", "NaN margin is unsure");
+    // Sure words are never touched, at the thresholds included.
+    check(snap("Paraket", 0.72f, 0.35f) == "Paraket", "margin 0.35 and confidence 0.72 are sure");
+    check(snap("Paraket", 0.99f, 0.9f) == "Paraket", "a confident word stays as decoded");
+    check(snap("Paraket", 0.72f, 0.3499f) == "Parakeet" && snap("Paraket", 0.7199f, 0.35f) == "Parakeet",
+          "just under either threshold is unsure");
+    // Too far, too short, another first letter, or not a single word of ASCII letters.
+    check(snap("Parrot", 0.5f, 0.1f) == "Parrot", "a 6-letter stem three edits away stays");
+    check(snap("Waldaks", 0.5f, 0.1f) == "Waldaks", "a 7-letter stem two edits away stays");
+    check(snap("Barakeet", 0.5f, 0.1f) == "Barakeet", "another first letter stays");
+    check(snap("Core", 0.5f, 0.1f) == "Core" && snap("GPTO", 0.5f, 0.1f) == "GPTO",
+          "stems and hotwords under 5 letters stay");
+    check(snap("ane-dictat", 0.5f, 0.1f) == "ane-dictat" && snap("Conformr", 0.5f, 0.1f) == "Conformr",
+          "hyphenated and multi-word hotwords do not snap");
+    check(snap("Disable", 0.5f, 0.1f) == "Disable", "a hotword without a boost does not snap");
+    check(snap("gr\xC3\xBC\xC3\x9F" "em", 0.5f, 0.1f) == "gr\xC3\xBC\xC3\x9F" "em", "non-ASCII words stay");
+    check(snap("...", 0.5f, 0.1f) == "..." && snap("", 0.5f, 0.1f).empty(), "punctuation alone stays");
+    // Two hotwords equally near: no snap. One strictly nearer: that one.
+    check(snap("Kubernetis", 0.5f, 0.1f) == "Kubernetis", "a tie between two hotwords does not snap");
+    check(snap("Kubernete", 0.5f, 0.1f) == "Kubernetes", "the strictly nearer hotword wins");
+    check(snap("Marken", 0.5f, 0.1f) == "Marken", "a tie at distance 1 does not snap");
+    check(snap("Martem", 0.5f, 0.1f) == "Marten", "one nearer than the other snaps");
+    check(snap("WALDUK", 0.5f, 0.1f) == "Walduk", "hotwords equal up to case are one: the first spelling");
+
+    // Without single-word hotwords nothing happens, and compile() starts over.
+    pk::HotwordTrie other({}, cfg);
+    other.compile({}, pk::VocabConfig{});
+    std::vector<dictate::Word> words = {{"Paraket", 0, 100, 0.5f, 0.1f}};
+    other.snap_uncertain_words(words);
+    check(words[0].text == "Paraket", "an empty vocabulary snaps nothing");
+
+    // Through ParakeetBackend::transcribe_words, after the replacements: "ku"+"be" decodes to an unsure "kube".
+    std::vector<std::string> pieces(size_t(pk::vocab), "\xE2\x96\x81x");
+    pieces[7] = "\xE2\x96\x81" "kuber";
+    pieces[9] = "netis";
+    CannedBackend backend(feature_decoder(), pieces);
+    backend.enc.assign(2 * pk::joint_dim, 0.f);
+    set_frame(backend.enc, 0, 7, {{11, 0.2f}});
+    set_frame(backend.enc, 1, 9, {{11, 0.2f}});
+    backend.valid_t = 2;
+    const std::vector<float> clip(dictate::sample_rate, 0.f);
+    const auto decoded = backend.words(clip, dictate::Language::en);
+    check(decoded.size() == 1 && decoded[0].text == "kubernetis", "canned backend decodes the misspelled word");
+    const auto tmp_vocab = std::filesystem::temp_directory_path() / "ane-dictate-snap-vocab.txt";
+    {
+        std::ofstream out(tmp_vocab);
+        out << "Kubernetes +3.0\n";
+    }
+    backend.set_vocab(tmp_vocab.string());
+    const auto snapped = backend.words(clip, dictate::Language::en);
+    std::filesystem::remove(tmp_vocab);
+    check(decoded.size() == 1 && !(decoded[0].margin >= 0.35f && decoded[0].confidence >= 0.72f),
+          "the canned word is unsure");
+    check(snapped.size() == 1 && snapped[0].text == "Kubernetes" && snapped[0].start_sample == decoded[0].start_sample &&
+              snapped[0].end_sample == decoded[0].end_sample,
+          "transcribe_words snaps an unsure near-hotword and keeps its timestamps");
+}
+
 void test_coreml_medium_bucket_plan() {
     using dictate::coreml_loads_medium_bucket;
     using dictate::CoreMLBuckets;
@@ -2367,6 +2476,7 @@ int main(int argc, char **argv) {
         {"backend", test_backend},
         {"vocab_config", test_vocab_config},
         {"bpe_and_hotword_trie", test_bpe_and_hotword_trie},
+        {"hotword_snap", test_hotword_snap},
         {"coreml_bundle_resolution", test_coreml_bundle_resolution},
         {"warm_seam_resume", test_warm_seam_resume},
         {"coreml_medium_bucket_plan", test_coreml_medium_bucket_plan},

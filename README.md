@@ -112,6 +112,11 @@ uv run ane-weights eval quality --snr-sweep --configs parakeet-coreml:q4:batch p
 uv run ane-weights eval quality --snr-sweep --configs parakeet-coreml:q4:batch parakeet-coreml:q4:live --compare baseline.json
 
 uv run ane-weights eval multilingual --backend parakeet-coreml --precision q4   # 3 WER normalizers, Wilson CIs, um/er retention
+
+# Public Hugging Face Parquet human corpora (HTTP Range streaming, zero auth, cached WAVs + paired --compare):
+uv run ane-weights eval corpus --list-presets
+uv run ane-weights eval corpus --preset librispeech-clean --max-clips 200 --backend parakeet-coreml --precision q4 --json ls_base.json
+uv run ane-weights eval corpus --preset mls-es --max-clips 100 --backend parakeet-coreml --precision q4
 ```
 
 </details>

@@ -579,9 +579,14 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
                     return false;
                 constexpr double model_pause_drop_ratio = 0.45;
                 const double cap = model_pause_drop_ratio * speech_rms_;
-                return ac_level(window + word_end, window_len - word_end) <= cap &&
-                       ac_level(window + (window_len - span), span) <= cap &&
-                       (unheard == 0 || ac_level(window + eval_rel, unheard) <= cap);
+                // Trimmed levels: a cup set down in a cafe (<= 30 ms in 300 ms) is no speech resuming. Speech that
+                // has just resumed is trimmed from a 900 ms span like a clink (up to 130 ms of it are dropped
+                // outright), so the last word_pause is judged on its own as well: 100 ms of speech show there.
+                const size_t recent = std::min(span, word_pause);
+                return trimmed_ac_level(window + word_end, window_len - word_end) <= cap &&
+                       trimmed_ac_level(window + (window_len - span), span) <= cap &&
+                       trimmed_ac_level(window + (window_len - recent), recent) <= cap &&
+                       (unheard == 0 || trimmed_ac_level(window + eval_rel, unheard) <= cap);
             };
             if (eval_rel > 0 && !last_words_.empty() && window_len >= last_words_.back().end_sample + utterance_pause &&
                 (unheard_quiet(window, window_len) || dropped_below_speech(utterance_pause))) {
@@ -685,7 +690,12 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         if (speech_rms <= 0.0)
             return false;
         const double cap = model_pause_drop_ratio * speech_rms;
-        return ac_level(window + last_word_end, trailing_wordless) <= cap && ac_level(span_ptr, span) <= cap;
+        // Trimmed levels, and the last word_pause on its own, as in plan_tick(): a clink is no speech, and speech
+        // that resumed 100 ms ago is no part of a 900 ms pause.
+        const size_t recent = std::min(span, word_pause);
+        return trimmed_ac_level(window + last_word_end, trailing_wordless) <= cap &&
+               trimmed_ac_level(span_ptr, span) <= cap &&
+               trimmed_ac_level(window + (window_len - recent), recent) <= cap;
     };
     const bool model_utterance_paused = tail_dropped_below_speech(utterance_pause);
     const bool model_word_paused = model_utterance_paused || tail_dropped_below_speech(word_pause);
@@ -750,7 +760,10 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         phase_ = Phase::settled;
         const size_t tail_span = std::min(window_len, utterance_pause);
         judged_end_ = offset_ + window_len;
-        rest_since_ = judged_end_ - tail_span;
+        // The pause began where the last word ended, however often a transient woke it since: a pause that began
+        // again 900 ms before every clink of a cafe would never reach compact_pause.
+        const size_t spoken_end = offset_ + last_word_end;
+        rest_since_ = std::min(judged_end_ - tail_span, spoken_end);
         floor_rms_ = ambient_level(window + (window_len - tail_span), tail_span)
                          .value_or(ac_level(window + (window_len - tail_span), tail_span));
         floor_cap_ = audio::floor_headroom * floor_rms_;
@@ -844,6 +857,9 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
         return;
 
     // Adjacent TDT words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
+    // The cut is searched between the two words and never behind the start of word i + 1, whose first sound may be
+    // an unvoiced consonant (f, s, p, t, k, h) quieter than the room: with a gap, in the gap; without one, in the
+    // last frame of word i; in a shared frame, in that frame.
     constexpr size_t boundary_slack = stream_rate * 8 / 100;
     const auto try_inter_word_cut = [&](size_t min_anchor, size_t min_context) {
         if (agreement_.committed.size() < min_anchor + 1)
@@ -855,8 +871,12 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
             const size_t hi_edge = std::max(end_i, start_next);
             if (end_i > 0 && start_next > 0 && start_next + boundary_slack >= end_i &&
                 window_len >= hi_edge + min_context) {
-                const size_t lo_search = std::min(end_i, start_next);
-                const size_t hi_search = std::min(window_len, hi_edge + boundary_slack);
+                size_t lo_search = end_i, hi_search = start_next;
+                if (end_i == start_next)
+                    lo_search = end_i > boundary_slack ? end_i - boundary_slack : 0;
+                else if (start_next < end_i)
+                    std::swap(lo_search, hi_search);
+                hi_search = std::min(window_len, hi_search);
                 const size_t cut = quietest_point(window, lo_search, hi_search);
                 if (cut >= stream_rate) {
                     apply_trim_cut(cut, window_len);

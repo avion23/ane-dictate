@@ -169,6 +169,7 @@ PieceWords ParakeetBackend::transcribe_words(const float *samples, size_t n, Lan
     out.words = detokenize_words(pieces_, tokens, language);
     heard_.tokens = std::move(tokens);
     hotwords_.apply_replacements(out.words);
+    hotwords_.snap_uncertain_words(out.words);
     for (auto &w : out.words) {
         w.end_sample = std::min(w.end_sample, n);
         w.start_sample = std::min(w.start_sample, w.end_sample);
