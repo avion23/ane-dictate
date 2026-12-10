@@ -8,6 +8,7 @@
 #include <arm_neon.h>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -198,6 +199,30 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.in_valid = make_fp16_array(1, cap);
     chain.in_attn = make_fp16_array(1, cap);
     chain.stages.resize(k_cnt);
+
+    // On cold first-time compilation of multi-stage (e.g. 3 x 16L 2.0B) encoders on iOS,
+    // pre-compile and immediately release one stage at a time whenever stage 0 took >1.5 s (cold e5bundlecache),
+    // so earlier compiled stages do not occupy wired RAM while ANECompilerService compiles later stages.
+    if (k_cnt > 1) {
+        bool stage0_was_cold = false;
+        @autoreleasepool {
+            const auto t0 = std::chrono::steady_clock::now();
+            MLModel *probe0 = load_coreml_model(stage_paths[0]);
+            const double ms0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            stage0_was_cold = (ms0 > 1500.0);
+            (void)probe0;
+        }
+        malloc_zone_pressure_relief(nullptr, 0);
+        if (stage0_was_cold) {
+            for (size_t j = 1; j < k_cnt; ++j) {
+                @autoreleasepool {
+                    MLModel *warm = load_coreml_model(stage_paths[j]);
+                    (void)warm;
+                }
+                malloc_zone_pressure_relief(nullptr, 0);
+            }
+        }
+    }
 
     // Load stages sequentially inside individual autoreleasepools so iOS ANECompilerService
     // never compiles more than one bounded stage in memory at a time.
