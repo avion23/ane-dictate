@@ -855,7 +855,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     std::vector<GenToken> generated;
     generated.reserve(size_t(max_gen));
 
-    const int align_layer = n_layers >= 3 ? (n_layers - 2) : (n_layers - 1);
+    const int align_layer = n_layers >= 2 ? (n_layers / 2) : 0;
     const int half_hd = hd / 2;
     std::vector<float> cos_tab(static_cast<size_t>(half_hd)), sin_tab(static_cast<size_t>(half_hd));
     std::vector<float> cur_x(static_cast<size_t>(d_dec)), norm_x(static_cast<size_t>(d_dec)),

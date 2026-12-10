@@ -349,11 +349,20 @@ def build_stage_mil_program(
     )
 
 
-def compress_cohere_encoder(mlmodel, cfg: CohereConfig, precision: str):
+def compress_cohere_encoder(
+    mlmodel,
+    cfg: CohereConfig,
+    precision: str,
+    *,
+    layer_start: int = 0,
+    layer_end: int | None = None,
+):
     """Applies W4 group-32 palettization to general body layers and Q8 per-channel quantization to boundary layers."""
     import coremltools as ct
 
-    dw_ops = {f"l{i}_dw": None for i in range(cfg.enc_layers)}
+    hi = cfg.enc_layers if layer_end is None else layer_end
+    stage_layers = set(range(layer_start, hi))
+    dw_ops = {f"l{i}_dw": None for i in sorted(stage_layers)}
     if precision == "q8":
         q_cfg = ct.optimize.coreml.OptimizationConfig(
             global_config=ct.optimize.coreml.OpLinearQuantizerConfig(
@@ -367,9 +376,9 @@ def compress_cohere_encoder(mlmodel, cfg: CohereConfig, precision: str):
         return ct.optimize.coreml.linear_quantize_weights(mlmodel, config=q_cfg)
 
     if precision == "q4":
-        boundary_layers = {0, max(0, cfg.enc_layers - 2), max(0, cfg.enc_layers - 1)}
+        boundary_layers = {0, max(0, cfg.enc_layers - 2), max(0, cfg.enc_layers - 1)} & stage_layers
         linear_suffixes = ("ff1_gu", "ff1_down", "qkv", "att_out", "pw1", "pw2", "ff2_gu", "ff2_down")
-        protected_ops = {f"l{i}_{s}" for i in boundary_layers for s in linear_suffixes}
+        protected_ops = {f"l{i}_{s}" for i in sorted(boundary_layers) for s in linear_suffixes}
         pal_exclusions: dict[str, object] = dict(dw_ops)
         for op_name in protected_ops:
             pal_exclusions[op_name] = None
@@ -408,6 +417,8 @@ def compress_cohere_encoder(mlmodel, cfg: CohereConfig, precision: str):
             )
             for op_name in protected_ops
         }
+        if not q8_promote:
+            return palettized
         q8_cfg = ct.optimize.coreml.OptimizationConfig(global_config=None, op_name_configs=q8_promote)
         return ct.optimize.coreml.linear_quantize_weights(palettized, config=q8_cfg)
 
@@ -586,60 +597,74 @@ def export_cohere_bundle(
     *,
     precision: str = "q4",
     buckets: tuple[int, ...] = (32, 112),
+    max_layers_per_stage: int = 24,
 ) -> dict[str, object]:
-    """Exports a complete Cohere Transcribe 2.0 Nano CoreML ANE bundle + CPU safetensors head."""
+    """Exports a complete Cohere Transcribe 2.0 (Nano 24L or Full 2.0B 48L) CoreML ANE bundle + CPU safetensors head.
+
+    Models with `enc_layers <= 24` compile into a single `encoder_t{cap}.mlmodelc`. Models with `enc_layers > 24`
+    (such as 48-layer 2.0B) split into `encoder_s{k}_t{cap}.mlmodelc` chunks (`<= 16` layers / `~334 MiB` per stage
+    by default for 48L) so each stage compiles well inside iOS's `ANECompilerService` XPC memory ceiling.
+    """
     st_path = resolve_stock_safetensors_path(model_dir)
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     weights, meta = load_raw_safetensors_f32(st_path)
     cfg = CohereConfig.from_hf_dict(cfg_raw, metadata=meta)
-    if cfg.enc_layers > 24:
-        raise ValueError("Single-stage encoder_t{32,112}.mlmodelc targets 24-layer Nano; use 2-stage for 48L 2B")
+
+    if cfg.enc_layers <= max_layers_per_stage:
+        stage_ranges = [(0, cfg.enc_layers)]
+    else:
+        step = 16 if cfg.enc_layers >= 48 else max_layers_per_stage
+        stage_ranges = [(s, min(cfg.enc_layers, s + step)) for s in range(0, cfg.enc_layers, step)]
 
     out_dir.mkdir(parents=True, exist_ok=True)
     export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir)
 
-    report: dict[str, object] = {"model_type": "cohere_asr_v2", "precision": precision, "buckets": {}}
+    report: dict[str, object] = {"model_type": "cohere_asr_v2", "enc_layers": cfg.enc_layers, "stages": len(stage_ranges), "precision": precision, "buckets": {}}
     for t_cap in buckets:
-        t0 = time.time()
-        print(f"[cohere_coreml] Building {cfg.enc_layers}L FastConformer MIL graph (T={t_cap})...", flush=True)
-        fp16_model = build_stage_mil_program(
-            weights,
-            cfg,
-            layer_start=0,
-            layer_end=cfg.enc_layers,
-            t_frames=t_cap,
-            include_final_norm=True,
-            include_attn_mask=True,
-            single_output=True,
-        )
-        print(f"[cohere_coreml] Compressing weights (precision={precision}, T={t_cap})...", flush=True)
-        compressed = compress_cohere_encoder(fp16_model, cfg, precision)
-        stem = f"encoder_t{t_cap}"
-        with tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_") as tmp_s:
-            pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
-            compressed.save(str(pkg_path))
-            dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
-            if dst_mlmodelc.exists():
-                shutil.rmtree(dst_mlmodelc)
-            t_comp = time.time()
-            subprocess.run(
-                ["xcrun", "coremlcompiler", "compile", str(pkg_path), str(out_dir)],
-                check=True,
-                capture_output=True,
-                text=True,
+        for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
+            t0 = time.time()
+            is_last = (s_idx + 1 == len(stage_ranges))
+            stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
+            print(f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} MIL graph (T={t_cap})...", flush=True)
+            fp16_model = build_stage_mil_program(
+                weights,
+                cfg,
+                layer_start=l_lo,
+                layer_end=l_hi,
+                t_frames=t_cap,
+                include_final_norm=is_last,
+                include_attn_mask=True,
+                single_output=True,
             )
-            compile_s = time.time() - t_comp
-            plan_stats = inspect_compute_plan(dst_mlmodelc)
-            size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
-            plan_stats["compile_s"] = round(compile_s, 3)
-            plan_stats["export_s"] = round(time.time() - t0, 3)
-            plan_stats["size_bytes"] = size_b
-            report["buckets"][stem] = plan_stats
-            print(
-                f"[cohere_coreml] {stem}.mlmodelc: {plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
-                f"{size_b / (1024 * 1024):.1f} MiB, compiled in {compile_s:.2f}s",
-                flush=True,
-            )
+            print(f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...", flush=True)
+            compressed = compress_cohere_encoder(fp16_model, cfg, precision, layer_start=l_lo, layer_end=l_hi)
+            with tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_") as tmp_s:
+                pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
+                compressed.save(str(pkg_path))
+                dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
+                if dst_mlmodelc.exists():
+                    shutil.rmtree(dst_mlmodelc)
+                t_comp = time.time()
+                subprocess.run(
+                    ["xcrun", "coremlcompiler", "compile", str(pkg_path), str(out_dir)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                compile_s = time.time() - t_comp
+                plan_stats = inspect_compute_plan(dst_mlmodelc)
+                size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
+                plan_stats["layer_start"] = l_lo
+                plan_stats["layer_end"] = l_hi
+                plan_stats["compile_s"] = round(compile_s, 3)
+                plan_stats["export_s"] = round(time.time() - t0, 3)
+                plan_stats["size_bytes"] = size_b
+                report["buckets"][stem] = plan_stats
+                print(
+                    f"[cohere_coreml] {stem}.mlmodelc: {plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
+                    f"{size_b / (1024 * 1024):.1f} MiB, compiled in {compile_s:.2f}s",
+                    flush=True,
+                )
 
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report

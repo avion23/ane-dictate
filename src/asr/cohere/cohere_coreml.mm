@@ -16,6 +16,7 @@
 #include <exception>
 #include <filesystem>
 #include <mach/vm_page_size.h>
+#include <malloc/malloc.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -45,11 +46,31 @@ std::string ns_error_str(NSError *err) {
 }
 
 struct CohereResolvedPaths {
-    std::optional<fs::path> t32_mlmodelc;
-    fs::path t112_mlmodelc;
+    std::vector<fs::path> t32_stages;
+    std::vector<fs::path> t112_stages;
     fs::path weights_path;
     fs::path vocab_path;
 };
+
+std::vector<fs::path> find_stage_dirs(const fs::path &dir, int cap) {
+    std::error_code ec;
+    const std::string suffix = "_t" + std::to_string(cap) + ".mlmodelc";
+    if (fs::is_directory(dir / ("encoder_s0" + suffix), ec)) {
+        std::vector<fs::path> stages;
+        for (int s = 0;; ++s) {
+            const fs::path cand = dir / ("encoder_s" + std::to_string(s) + suffix);
+            if (!fs::is_directory(cand, ec))
+                break;
+            stages.push_back(cand);
+        }
+        if (stages.size() >= 2)
+            return stages;
+    }
+    const fs::path single = dir / ("encoder_t" + std::to_string(cap) + ".mlmodelc");
+    if (fs::is_directory(single, ec))
+        return {single};
+    return {};
+}
 
 CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
     const std::string tag = precision_tag(precision);
@@ -58,20 +79,22 @@ CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision
     std::error_code ec;
 
     fs::path bundle_dir = sub;
-    if (!fs::is_directory(bundle_dir / "encoder_t112.mlmodelc", ec)) {
-        if (fs::is_directory(root / "encoder_t112.mlmodelc", ec)) {
+    std::vector<fs::path> t112 = find_stage_dirs(bundle_dir, bucket_large);
+    if (t112.empty()) {
+        t112 = find_stage_dirs(root, bucket_large);
+        if (!t112.empty()) {
             bundle_dir = root;
         } else {
             throw std::runtime_error(
                 "cohere-coreml: missing " + (sub / "encoder_t112.mlmodelc").string() +
-                "; export with: uv run --script export/cohere_coreml.py --precision " + tag +
-                " --buckets 32,112 --model \"" + model_dir + "\"");
+                " (or encoder_s0_t112.mlmodelc); export with: uv run --script export/cohere_coreml.py --precision " +
+                tag + " --buckets 112 --model \"" + model_dir + "\"");
         }
     }
 
-    std::optional<fs::path> t32;
-    if (buckets == CoreMLBuckets::both && fs::is_directory(bundle_dir / "encoder_t32.mlmodelc", ec)) {
-        t32 = bundle_dir / "encoder_t32.mlmodelc";
+    std::vector<fs::path> t32;
+    if (buckets == CoreMLBuckets::both) {
+        t32 = find_stage_dirs(bundle_dir, bucket_small);
     }
 
     fs::path weights_path;
@@ -96,7 +119,7 @@ CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision
         throw std::runtime_error("cohere-coreml: missing " + (bundle_dir / "cohere_vocab.json").string());
     }
 
-    return {std::move(t32), bundle_dir / "encoder_t112.mlmodelc", std::move(weights_path), std::move(vocab_path)};
+    return {std::move(t32), std::move(t112), std::move(weights_path), std::move(vocab_path)};
 }
 
 struct Fp16Backing {
@@ -141,61 +164,68 @@ MLModel *load_coreml_model(const fs::path &mlmodelc_path) {
     return model;
 }
 
-struct CohereBucket {
-    int cap = 0;
-    int enc_hidden = 768;
-    bool has_attn_mask = true;
+struct CohereStageUnit {
     MLModel *model = nil;
-    MLMultiArray *in_x = nil;
-    MLMultiArray *in_attn = nil;
-    MLMultiArray *in_valid = nil;
-    float16_t *in_x_ptr = nullptr;
-    float16_t *in_attn_ptr = nullptr;
-    float16_t *in_valid_ptr = nullptr;
-    MLMultiArray *out_enc = nil;
-    float16_t *out_enc_ptr = nullptr;
     MLDictionaryFeatureProvider *inputs = nil;
     MLPredictionOptions *options = nil;
+    MLMultiArray *expected_out = nil;
+    float16_t *expected_out_ptr = nullptr;
+    bool has_attn_mask = true;
+};
+
+struct CohereBucketChain {
+    int cap = 0;
+    int enc_hidden = 768;
+    bool any_attn_mask = false;
+    std::vector<Fp16Backing> io_bufs; // [K + 1] planar [1, enc_hidden, 1, cap] buffers
+    Fp16Backing in_attn{};
+    Fp16Backing in_valid{};
+    std::vector<CohereStageUnit> stages;
     int last_mask_t = -1;
     int last_x_valid_t = 0;
 };
 
-CohereBucket make_cohere_bucket(const fs::path &mlmodelc_path, int cap, int enc_hidden) {
-    CohereBucket b{};
-    b.cap = cap;
-    b.enc_hidden = enc_hidden;
-    b.model = load_coreml_model(mlmodelc_path);
-    b.has_attn_mask = (b.model.modelDescription.inputDescriptionsByName[@"attn_mask"] != nil);
+CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, int cap, int enc_hidden) {
+    if (stage_paths.empty())
+        throw std::invalid_argument("cohere-coreml: empty stage_paths");
+    CohereBucketChain chain{};
+    chain.cap = cap;
+    chain.enc_hidden = enc_hidden;
+    const size_t k_cnt = stage_paths.size();
+    chain.io_bufs.resize(k_cnt + 1);
+    for (size_t i = 0; i <= k_cnt; ++i)
+        chain.io_bufs[i] = make_fp16_array(enc_hidden, cap);
+    chain.in_valid = make_fp16_array(1, cap);
+    chain.in_attn = make_fp16_array(1, cap);
+    chain.stages.resize(k_cnt);
 
-    const Fp16Backing x_back = make_fp16_array(enc_hidden, cap);
-    b.in_x = x_back.array;
-    b.in_x_ptr = x_back.ptr;
-
-    const Fp16Backing valid_back = make_fp16_array(1, cap);
-    b.in_valid = valid_back.array;
-    b.in_valid_ptr = valid_back.ptr;
-
-    NSMutableDictionary<NSString *, id> *feat_dict = [NSMutableDictionary dictionaryWithCapacity:3];
-    feat_dict[@"x"] = b.in_x;
-    feat_dict[@"valid_mask"] = b.in_valid;
-    if (b.has_attn_mask) {
-        const Fp16Backing attn_back = make_fp16_array(1, cap);
-        b.in_attn = attn_back.array;
-        b.in_attn_ptr = attn_back.ptr;
-        feat_dict[@"attn_mask"] = b.in_attn;
+    // Load stages sequentially inside individual autoreleasepools so iOS ANECompilerService
+    // never compiles more than one bounded stage in memory at a time.
+    for (size_t k = 0; k < k_cnt; ++k) {
+        @autoreleasepool {
+            CohereStageUnit u{};
+            u.model = load_coreml_model(stage_paths[k]);
+            u.has_attn_mask = (u.model.modelDescription.inputDescriptionsByName[@"attn_mask"] != nil);
+            if (u.has_attn_mask)
+                chain.any_attn_mask = true;
+            NSMutableDictionary<NSString *, id> *feat_dict = [NSMutableDictionary dictionaryWithCapacity:3];
+            feat_dict[@"x"] = chain.io_bufs[k].array;
+            feat_dict[@"valid_mask"] = chain.in_valid.array;
+            if (u.has_attn_mask)
+                feat_dict[@"attn_mask"] = chain.in_attn.array;
+            NSError *err = nil;
+            u.inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feat_dict error:&err];
+            if (!u.inputs)
+                throw std::runtime_error("cohere-coreml: failed to create feature provider: " + ns_error_str(err));
+            u.expected_out = chain.io_bufs[k + 1].array;
+            u.expected_out_ptr = chain.io_bufs[k + 1].ptr;
+            u.options = [[MLPredictionOptions alloc] init];
+            u.options.outputBackings = @{@"enc_final" : u.expected_out};
+            chain.stages[k] = u;
+        }
+        malloc_zone_pressure_relief(nullptr, 0);
     }
-
-    const Fp16Backing out_back = make_fp16_array(enc_hidden, cap);
-    b.out_enc = out_back.array;
-    b.out_enc_ptr = out_back.ptr;
-
-    NSError *err = nil;
-    b.inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feat_dict error:&err];
-    if (!b.inputs)
-        throw std::runtime_error("cohere-coreml: failed to create feature provider: " + ns_error_str(err));
-    b.options = [[MLPredictionOptions alloc] init];
-    b.options.outputBackings = @{@"enc_final" : b.out_enc};
-    return b;
+    return chain;
 }
 
 void write_input_x(float16_t *dst, const float *planar_x, int enc_hidden, int valid_t, int dirty_t, int cap) {
@@ -212,6 +242,37 @@ void write_input_x(float16_t *dst, const float *planar_x, int enc_hidden, int va
 void write_mask(float16_t *dst, float16_t active_val, float16_t pad_val, int valid_t, int cap) {
     std::fill_n(dst, valid_t, active_val);
     std::fill_n(dst + valid_t, cap - valid_t, pad_val);
+}
+
+void copy_planar_f16_fallback(MLMultiArray *arr, int enc_hidden, int cap, float16_t *dst_planar) {
+    if (arr.dataType != MLMultiArrayDataTypeFloat16)
+        throw std::runtime_error("cohere-coreml: expected Float16 intermediate stage output");
+    NSArray<NSNumber *> *strides = arr.strides;
+    if (strides.count != 4)
+        throw std::runtime_error("cohere-coreml: unexpected intermediate stage strides rank");
+    const size_t c_stride = size_t(strides[1].integerValue);
+    const size_t w_stride = size_t(strides[3].integerValue);
+    __block const char *failure = nullptr;
+    [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
+        const size_t needed = (size_t(enc_hidden - 1) * c_stride + size_t(cap - 1) * w_stride + 1) * sizeof(float16_t);
+        if (size < 0 || size_t(size) < needed) {
+            failure = "cohere-coreml: intermediate stage output buffer too small";
+            return;
+        }
+        const auto *src = static_cast<const float16_t *>(bytes);
+        for (int c = 0; c < enc_hidden; ++c) {
+            const float16_t *srow = src + size_t(c) * c_stride;
+            float16_t *drow = dst_planar + size_t(c) * size_t(cap);
+            if (w_stride == 1) {
+                std::memcpy(drow, srow, size_t(cap) * sizeof(float16_t));
+            } else {
+                for (int t = 0; t < cap; ++t)
+                    drow[t] = srow[size_t(t) * w_stride];
+            }
+        }
+    }];
+    if (failure)
+        throw std::runtime_error(failure);
 }
 
 void read_output_enc(MLMultiArray *arr, int enc_hidden, int valid_t, std::vector<float> &enc_row) {
@@ -256,8 +317,8 @@ void read_output_enc(MLMultiArray *arr, int enc_hidden, int valid_t, std::vector
 
 struct LoadedCohereCoreML {
     CohereCpuHead head;
-    std::optional<CohereBucket> small;
-    CohereBucket large;
+    std::optional<CohereBucketChain> small;
+    CohereBucketChain large;
 };
 
 LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
@@ -266,14 +327,25 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         CohereVocab voc = load_cohere_vocab(paths.vocab_path.string());
         const int enc_hidden = voc.enc_hidden;
 
+        // Sequential load for multi-stage 2.0B bundles keeps peak compilation/mapping memory minimal on iOS.
+        if (paths.t112_stages.size() > 1) {
+            CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden);
+            std::optional<CohereBucketChain> small;
+            if (!paths.t32_stages.empty())
+                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden);
+            CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
+            malloc_zone_pressure_relief(nullptr, 0);
+            return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
+        }
+
         CohereCpuHead head;
-        std::optional<CohereBucket> small;
-        CohereBucket large;
+        std::optional<CohereBucketChain> small;
+        CohereBucketChain large;
         std::array<std::exception_ptr, 3> errors;
 
         const CohereResolvedPaths *const p = &paths;
         CohereCpuHead *const head_out = &head;
-        std::optional<CohereBucket> *const small_out = &small;
+        std::optional<CohereBucketChain> *const small_out = &small;
         std::exception_ptr *const err_out = errors.data();
         CohereVocab *const voc_ptr = &voc;
 
@@ -288,11 +360,11 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             }
         });
 
-        if (paths.t32_mlmodelc) {
+        if (!paths.t32_stages.empty()) {
             dispatch_group_async(group, queue, ^{
                 @autoreleasepool {
                     try {
-                        *small_out = make_cohere_bucket(*p->t32_mlmodelc, bucket_small, enc_hidden);
+                        *small_out = make_cohere_chain(p->t32_stages, bucket_small, enc_hidden);
                     } catch (...) {
                         err_out[1] = std::current_exception();
                     }
@@ -301,7 +373,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         }
 
         try {
-            large = make_cohere_bucket(paths.t112_mlmodelc, bucket_large, enc_hidden);
+            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden);
         } catch (...) {
             errors[0] = std::current_exception();
         }
@@ -316,8 +388,8 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
 }
 
 class CohereCoreML final : public CohereBackend {
-    std::optional<CohereBucket> small_;
-    CohereBucket large_;
+    std::optional<CohereBucketChain> small_;
+    CohereBucketChain large_;
     std::vector<float> enc_row_;
 
     explicit CohereCoreML(LoadedCohereCoreML &&loaded)
@@ -341,37 +413,51 @@ class CohereCoreML final : public CohereBackend {
         if (valid_t > bucket_large)
             throw std::runtime_error("cohere-coreml: chunk exceeded encoder_t112 capacity");
 
-        CohereBucket &b = (small_ && valid_t <= bucket_small) ? *small_ : large_;
+        CohereBucketChain &b = (small_ && valid_t <= bucket_small) ? *small_ : large_;
         const int d_enc = b.enc_hidden;
 
         @autoreleasepool {
             const int dirty_t = std::max(valid_t, b.last_x_valid_t);
             b.last_x_valid_t = dirty_t;
-            write_input_x(b.in_x_ptr, planar_x.data(), d_enc, valid_t, dirty_t, b.cap);
+            write_input_x(b.io_bufs[0].ptr, planar_x.data(), d_enc, valid_t, dirty_t, b.cap);
             b.last_x_valid_t = valid_t;
             if (valid_t != b.last_mask_t) {
                 b.last_mask_t = -1;
-                if (b.has_attn_mask && b.in_attn_ptr)
-                    write_mask(b.in_attn_ptr, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
-                write_mask(b.in_valid_ptr, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
+                if (b.any_attn_mask && b.in_attn.ptr)
+                    write_mask(b.in_attn.ptr, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
+                write_mask(b.in_valid.ptr, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
                 b.last_mask_t = valid_t;
             }
 
-            NSError *err = nil;
-            id<MLFeatureProvider> out_provider = [b.model predictionFromFeatures:b.inputs options:b.options error:&err];
-            if (!out_provider)
-                throw std::runtime_error("cohere-coreml: prediction failed: " + ns_error_str(err));
+            MLMultiArray *final_arr = nil;
+            const size_t k_cnt = b.stages.size();
+            for (size_t k = 0; k < k_cnt; ++k) {
+                CohereStageUnit &u = b.stages[k];
+                NSError *err = nil;
+                id<MLFeatureProvider> out_provider =
+                    [u.model predictionFromFeatures:u.inputs options:u.options error:&err];
+                if (!out_provider)
+                    throw std::runtime_error("cohere-coreml: prediction failed at stage " + std::to_string(k) + ": " +
+                                             ns_error_str(err));
+                MLMultiArray *out_arr = [out_provider featureValueForName:@"enc_final"].multiArrayValue;
+                if (!out_arr)
+                    throw std::runtime_error("cohere-coreml: missing 'enc_final' output feature");
+                if (k + 1 < k_cnt) {
+                    if (out_arr != u.expected_out)
+                        copy_planar_f16_fallback(out_arr, d_enc, b.cap, u.expected_out_ptr);
+                } else {
+                    final_arr = out_arr;
+                }
+            }
 
-            MLMultiArray *out_arr = [out_provider featureValueForName:@"enc_final"].multiArrayValue;
-            if (!out_arr)
-                throw std::runtime_error("cohere-coreml: missing 'enc_final' output feature");
-            if (out_arr == b.out_enc && b.out_enc_ptr != nullptr) {
+            CohereStageUnit &last_u = b.stages.back();
+            if (final_arr == last_u.expected_out && last_u.expected_out_ptr != nullptr) {
                 enc_row_.resize(size_t(valid_t) * size_t(d_enc));
-                if (!ane_io::transpose_planar_f16_to_row_checked(b.out_enc_ptr, size_t(b.cap), size_t(d_enc),
+                if (!ane_io::transpose_planar_f16_to_row_checked(last_u.expected_out_ptr, size_t(b.cap), size_t(d_enc),
                                                                  size_t(valid_t), enc_row_.data()))
                     throw std::runtime_error("cohere-coreml: non-finite CoreML ANE encoder output");
             } else {
-                read_output_enc(out_arr, d_enc, valid_t, enc_row_);
+                read_output_enc(final_arr, d_enc, valid_t, enc_row_);
             }
         }
 
@@ -390,93 +476,9 @@ class CohereCoreML final : public CohereBackend {
     const char *encoder_device() const override { return "ANE (CoreML)"; }
 };
 
-} // namespace
-
-std::unique_ptr<Transcriber> make_cohere_coreml_transcriber(const std::string &model_dir, Precision precision,
-                                                            CoreMLBuckets buckets) {
-    return std::make_unique<CohereCoreML>(model_dir, precision, buckets);
-}
-
-void inspect_cohere_coreml_plan_async(
-    const std::string &model_dir, Precision precision, const std::string &bucket,
-    std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion) {
-    if (bucket != "encoder_t32" && bucket != "encoder_t112" && bucket != "encoder")
-        throw std::invalid_argument("cohere-coreml: unknown bucket '" + bucket + "'");
-    if (@available(macOS 14.4, iOS 17.4, *)) {
-        @autoreleasepool {
-            const CoreMLBuckets lookup = bucket == "encoder_t32" ? CoreMLBuckets::both : CoreMLBuckets::large_only;
-            const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, lookup);
-            fs::path mlmodelc = paths.t112_mlmodelc;
-            if (bucket == "encoder_t32") {
-                if (!paths.t32_mlmodelc)
-                    throw std::runtime_error("cohere-coreml: no encoder_t32.mlmodelc beside " +
-                                             paths.t112_mlmodelc.string());
-                mlmodelc = *paths.t32_mlmodelc;
-            }
-            if (!fs::is_regular_file(mlmodelc / "coremldata.bin")) {
-                throw std::runtime_error("cohere-coreml: missing coremldata.bin in " + mlmodelc.string());
-            }
-            const std::string path_label = mlmodelc.string();
-            NSString *ns_path = [NSString stringWithUTF8String:path_label.c_str()];
-            NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
-            MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
-            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-
-            auto cb = std::make_shared<std::function<void(std::optional<CoreMLPlanStats>, std::string)>>(
-                std::move(completion));
-            [MLComputePlan loadContentsOfURL:url
-                               configuration:cfg
-                           completionHandler:^(MLComputePlan *_Nullable plan, NSError *_Nullable err) {
-                               if (!plan) {
-                                   (*cb)(std::nullopt, "cohere-coreml: MLComputePlan failed for " + path_label + ": " +
-                                                           ns_error_str(err));
-                                   return;
-                               }
-                               MLModelStructureProgram *program = plan.modelStructure.program;
-                               if (!program) {
-                                   (*cb)(std::nullopt, "cohere-coreml: expected MLProgram model structure");
-                                   return;
-                               }
-                               MLModelStructureProgramFunction *main_fn = program.functions[@"main"];
-                               if (!main_fn) {
-                                   (*cb)(std::nullopt, "cohere-coreml: missing main function in MLProgram");
-                                   return;
-                               }
-                               CoreMLPlanStats stats{};
-                               auto walk_block = [&](auto &self_fn, MLModelStructureProgramBlock *block) -> void {
-                                   for (MLModelStructureProgramOperation *op in block.operations) {
-                                       MLComputePlanDeviceUsage *usage =
-                                           [plan computeDeviceUsageForMLProgramOperation:op];
-                                       if (usage) {
-                                           ++stats.total_ops;
-                                           id<MLComputeDeviceProtocol> dev = usage.preferredComputeDevice;
-                                           if ([dev isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
-                                               ++stats.ane_ops;
-                                               MLNeuralEngineComputeDevice *ane_dev =
-                                                   (MLNeuralEngineComputeDevice *)dev;
-                                               if (ane_dev.totalCoreCount > 0 &&
-                                                   size_t(ane_dev.totalCoreCount) > stats.ane_cores)
-                                                   stats.ane_cores = size_t(ane_dev.totalCoreCount);
-                                           } else if ([dev isKindOfClass:[MLCPUComputeDevice class]])
-                                               ++stats.cpu_ops;
-                                           else if ([dev isKindOfClass:[MLGPUComputeDevice class]])
-                                               ++stats.gpu_ops;
-                                       }
-                                       for (MLModelStructureProgramBlock *sub in op.blocks)
-                                           self_fn(self_fn, sub);
-                                   }
-                               };
-                               walk_block(walk_block, main_fn.block);
-                               (*cb)(stats, {});
-                           }];
-        }
-    } else {
-        throw std::runtime_error("cohere-coreml: MLComputePlan requires macOS 14.4+ or iOS 17.4+");
-    }
-}
-
-CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precision precision,
-                                           const std::string &bucket) {
+CoreMLPlanStats inspect_single_mlmodelc_sync(const fs::path &mlmodelc) {
+    if (!fs::is_regular_file(mlmodelc / "coremldata.bin"))
+        throw std::runtime_error("cohere-coreml: missing coremldata.bin in " + mlmodelc.string());
     struct Outcome {
         std::atomic<bool> claimed{false};
         std::optional<CoreMLPlanStats> stats;
@@ -485,27 +487,111 @@ CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precisi
     auto box = std::make_shared<Outcome>();
     dispatch_group_t group = dispatch_group_create();
     dispatch_group_enter(group);
-    try {
-        inspect_cohere_coreml_plan_async(
-            model_dir, precision, bucket,
-            [box, group](std::optional<CoreMLPlanStats> stats, std::string err) {
-                if (!box->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    box->stats = stats;
-                    box->error = std::move(err);
-                }
-                dispatch_group_leave(group);
-            });
-    } catch (...) {
-        dispatch_group_leave(group);
-        throw;
-    }
-    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0 ||
-        box->claimed.exchange(true, std::memory_order_acq_rel) == false) {
-        throw std::runtime_error("cohere-coreml: MLComputePlan timed out after 60 s for " + bucket);
+    const std::string path_label = mlmodelc.string();
+    NSString *ns_path = [NSString stringWithUTF8String:path_label.c_str()];
+    NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
+    MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+    [MLComputePlan loadContentsOfURL:url
+                       configuration:cfg
+                   completionHandler:^(MLComputePlan *_Nullable plan, NSError *_Nullable err) {
+                       if (!plan) {
+                           if (!box->claimed.exchange(true, std::memory_order_acq_rel))
+                               box->error = "cohere-coreml: MLComputePlan failed for " + path_label + ": " +
+                                            ns_error_str(err);
+                           dispatch_group_leave(group);
+                           return;
+                       }
+                       MLModelStructureProgram *program = plan.modelStructure.program;
+                       MLModelStructureProgramFunction *main_fn = program ? program.functions[@"main"] : nil;
+                       if (!main_fn) {
+                           if (!box->claimed.exchange(true, std::memory_order_acq_rel))
+                               box->error = "cohere-coreml: missing main function in MLProgram";
+                           dispatch_group_leave(group);
+                           return;
+                       }
+                       CoreMLPlanStats stats{};
+                       auto walk_block = [&](auto &self_fn, MLModelStructureProgramBlock *block) -> void {
+                           for (MLModelStructureProgramOperation *op in block.operations) {
+                               MLComputePlanDeviceUsage *usage = [plan computeDeviceUsageForMLProgramOperation:op];
+                               if (usage) {
+                                   ++stats.total_ops;
+                                   id<MLComputeDeviceProtocol> dev = usage.preferredComputeDevice;
+                                   if ([dev isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
+                                       ++stats.ane_ops;
+                                       MLNeuralEngineComputeDevice *ane_dev = (MLNeuralEngineComputeDevice *)dev;
+                                       if (ane_dev.totalCoreCount > 0 &&
+                                           size_t(ane_dev.totalCoreCount) > stats.ane_cores)
+                                           stats.ane_cores = size_t(ane_dev.totalCoreCount);
+                                   } else if ([dev isKindOfClass:[MLCPUComputeDevice class]])
+                                       ++stats.cpu_ops;
+                                   else if ([dev isKindOfClass:[MLGPUComputeDevice class]])
+                                       ++stats.gpu_ops;
+                               }
+                               for (MLModelStructureProgramBlock *sub in op.blocks)
+                                   self_fn(self_fn, sub);
+                           }
+                       };
+                       walk_block(walk_block, main_fn.block);
+                       if (!box->claimed.exchange(true, std::memory_order_acq_rel))
+                           box->stats = stats;
+                       dispatch_group_leave(group);
+                   }];
+    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 120LL * NSEC_PER_SEC)) != 0 ||
+        !box->claimed.exchange(true, std::memory_order_acq_rel)) {
+        throw std::runtime_error("cohere-coreml: MLComputePlan timed out for " + path_label);
     }
     if (!box->stats)
         throw std::runtime_error(box->error);
     return *box->stats;
+}
+
+} // namespace
+
+std::unique_ptr<Transcriber> make_cohere_coreml_transcriber(const std::string &model_dir, Precision precision,
+                                                            CoreMLBuckets buckets) {
+    return std::make_unique<CohereCoreML>(model_dir, precision, buckets);
+}
+
+CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precision precision,
+                                           const std::string &bucket) {
+    if (bucket != "encoder_t32" && bucket != "encoder_t112" && bucket != "encoder")
+        throw std::invalid_argument("cohere-coreml: unknown bucket '" + bucket + "'");
+    if (@available(macOS 14.4, iOS 17.4, *)) {
+        const CoreMLBuckets lookup = bucket == "encoder_t32" ? CoreMLBuckets::both : CoreMLBuckets::large_only;
+        const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, lookup);
+        const std::vector<fs::path> &stages = (bucket == "encoder_t32") ? paths.t32_stages : paths.t112_stages;
+        if (stages.empty())
+            throw std::runtime_error("cohere-coreml: no compiled stages for " + bucket);
+        CoreMLPlanStats total{};
+        for (const fs::path &st : stages) {
+            @autoreleasepool {
+                const CoreMLPlanStats s = inspect_single_mlmodelc_sync(st);
+                total.total_ops += s.total_ops;
+                total.ane_ops += s.ane_ops;
+                total.cpu_ops += s.cpu_ops;
+                total.gpu_ops += s.gpu_ops;
+                total.ane_cores = std::max(total.ane_cores, s.ane_cores);
+            }
+            malloc_zone_pressure_relief(nullptr, 0);
+        }
+        return total;
+    }
+    throw std::runtime_error("cohere-coreml: MLComputePlan requires macOS 14.4+ or iOS 17.4+");
+}
+
+void inspect_cohere_coreml_plan_async(
+    const std::string &model_dir, Precision precision, const std::string &bucket,
+    std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion) {
+    auto cb = std::make_shared<std::function<void(std::optional<CoreMLPlanStats>, std::string)>>(std::move(completion));
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        try {
+            CoreMLPlanStats s = inspect_cohere_coreml_plan(model_dir, precision, bucket);
+            (*cb)(s, {});
+        } catch (const std::exception &e) {
+            (*cb)(std::nullopt, e.what());
+        }
+    });
 }
 
 } // namespace dictate
