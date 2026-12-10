@@ -106,7 +106,7 @@ struct Spec {
 constexpr Spec specs[] = {
     {"serve", Command::serve, model | socket | lang | no_hotkey | backend | precision | vocab},
     {"download", Command::download, model | backend | precision | stock | allow_metered},
-    {"doctor", Command::doctor, socket},
+    {"doctor", Command::doctor, model | socket | backend | precision},
     {"start", Command::start, socket},
     {"stop", Command::stop, socket | lang},
     {"abort", Command::abort, socket},
@@ -243,7 +243,15 @@ Args parse(int argc, char **argv) {
             return fs::is_directory(cdir / "encoder.mlmodelc", ec) ||
                    fs::is_directory(cdir / "encoder_t112.mlmodelc", ec);
         };
+        std::string probe_cohere_dir;
         std::string probe_parakeet_dir = a.model;
+        if (a.model.empty() && !a.config.model && env_or("ANE_DICTATE_MODEL", "").empty()) {
+            try {
+                probe_cohere_dir = default_model_dir("cohere-nano");
+            } catch (...) {
+                probe_cohere_dir.clear();
+            }
+        }
         if (probe_parakeet_dir.empty()) {
             try {
                 const std::string fallback_dir =
@@ -253,10 +261,14 @@ Args parse(int argc, char **argv) {
                 probe_parakeet_dir.clear();
             }
         }
+        const bool cohere_installed =
+            !probe_cohere_dir.empty() &&
+            (has_coreml_bundle(probe_cohere_dir, "q8") || has_coreml_bundle(probe_cohere_dir, "q4"));
         const bool q4_installed = !probe_parakeet_dir.empty() && has_coreml_bundle(probe_parakeet_dir, "q4");
         const std::string auto_backend =
-            (a.command == Command::download) ? (a.stock ? "parakeet-ane" : "parakeet-coreml")
-                                             : (q4_installed ? "parakeet-coreml" : default_backend);
+            (a.command == Command::download)
+                ? (a.stock ? "parakeet-ane" : "parakeet-coreml")
+                : (cohere_installed ? "cohere-coreml" : (q4_installed ? "parakeet-coreml" : default_backend));
         const std::string backend_fallback =
             (a.command == Command::download && a.stock) ? auto_backend : a.config.backend.value_or(auto_backend);
         const auto backend_choice = dictate::parse_backend(
@@ -272,17 +284,27 @@ Args parse(int argc, char **argv) {
         }
         if (a.backend == dictate::Backend::whistle) {
             if (!a.precision_name.empty())
-                throw Usage("--precision applies only to Parakeet backends");
+                throw Usage("--precision applies only to Parakeet and Cohere backends");
         } else {
             // Do not inherit a config precision (e.g. q4 for parakeet-mlx) when CLI --backend switched backends.
             const bool same_config_backend =
                 a.backend_name.empty() ||
                 (a.config.backend && dictate::parse_backend(*a.config.backend) == a.backend);
+            std::string cohere_probe = a.model;
+            if (cohere_probe.empty() && a.backend == dictate::Backend::cohere_coreml) {
+                try {
+                    cohere_probe = a.config.model ? *a.config.model : default_model_dir("cohere-nano");
+                } catch (...) {
+                    cohere_probe.clear();
+                }
+            }
+            const bool cohere_has_q8 = !cohere_probe.empty() && has_coreml_bundle(cohere_probe, "q8");
             const char *auto_prec =
-                (a.backend == dictate::Backend::parakeet_mlx || a.backend == dictate::Backend::parakeet_coreml ||
-                 a.backend == dictate::Backend::cohere_coreml)
-                    ? "q4"
-                    : "q8";
+                (a.backend == dictate::Backend::cohere_coreml)
+                    ? (cohere_has_q8 ? "q8" : "q4")
+                    : ((a.backend == dictate::Backend::parakeet_mlx || a.backend == dictate::Backend::parakeet_coreml)
+                           ? "q4"
+                           : "q8");
             const std::string precision_fallback =
                 (same_config_backend && a.config.precision) ? *a.config.precision : auto_prec;
             const auto precision_choice = dictate::parse_precision(
@@ -350,11 +372,46 @@ const char *model_origin(const fs::path &dir) {
     return first != std::string::npos && manifest[first] == '{' ? "ready (custom ANE-patched)" : "ready (stock)";
 }
 
+const char *backend_label(dictate::Backend b) {
+    switch (b) {
+    case dictate::Backend::parakeet_ane:
+        return "parakeet-ane";
+    case dictate::Backend::parakeet_coreml:
+        return "parakeet-coreml";
+    case dictate::Backend::parakeet_mlx:
+        return "parakeet-mlx";
+    case dictate::Backend::cohere_coreml:
+        return "cohere-coreml";
+    case dictate::Backend::whistle:
+        return "whistle";
+    }
+    return "unknown";
+}
+
 void doctor(const Args &a) {
     std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
     std::printf("binary:        %s\n", dictate::executable_path().c_str());
     std::printf("config:        %s (%s)\n", a.config.path.empty() ? "(none)" : a.config.path.c_str(),
                 a.config.loaded ? "loaded" : "not set, using defaults");
+    if (a.backend == dictate::Backend::whistle) {
+        std::printf("active:        %s (%s)\n", backend_label(a.backend), a.model.c_str());
+    } else {
+        std::printf("active:        %s [%s] (%s)\n", backend_label(a.backend),
+                    a.precision == dictate::Precision::q8 ? "q8" : "q4", a.model.c_str());
+    }
+    const fs::path cohere_dir = default_model_dir("cohere-nano");
+    std::string cohere_ready;
+    for (const char *p : {"q4", "q8"}) {
+        const fs::path cdir = cohere_dir / (std::string("coreml_") + p);
+        if (fs::exists(cdir / "encoder_t112.mlmodelc")) {
+            if (!cohere_ready.empty())
+                cohere_ready += ", ";
+            cohere_ready += p;
+        }
+    }
+    std::printf("cohere-nano:   %s (%s)\n",
+                cohere_ready.empty() ? "not exported (optional)" : ("ready [" + cohere_ready + "]").c_str(),
+                cohere_dir.c_str());
     const fs::path parakeet_dir = default_model_dir("parakeet");
     std::string coreml_ready;
     bool has_q4 = false;
