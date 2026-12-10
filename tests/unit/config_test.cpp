@@ -166,6 +166,8 @@ int main() try {
     check(dictate::parse_backend("parakeet") == dictate::Backend::parakeet_ane, "parse parakeet alias");
     check(dictate::parse_backend("parakeet-coreml") == dictate::Backend::parakeet_coreml, "parse parakeet-coreml");
     check(dictate::parse_backend("parakeet-mlx") == dictate::Backend::parakeet_mlx, "parse parakeet-mlx");
+    check(dictate::parse_backend("cohere-coreml") == dictate::Backend::cohere_coreml, "parse cohere-coreml");
+    check(dictate::parse_backend("cohere") == dictate::Backend::cohere_coreml, "parse cohere alias");
     check(dictate::parse_backend("whistle") == dictate::Backend::whistle, "parse whistle");
     check(!dictate::parse_backend("unknown").has_value(), "reject unknown backend");
     check(dictate::parse_precision("q8") == dictate::Precision::q8, "parse q8");

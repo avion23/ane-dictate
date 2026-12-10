@@ -92,13 +92,14 @@ def test_cli_fix_and_diff_real_model(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not MODEL_DIR.exists(), reason="Real Parakeet model directory not present locally")
 def test_balance_joint_exact_logit_equivalence_real_model(tmp_path: Path) -> None:
+    src_dir = _unpatched_model_dir(tmp_path)
     bal_dir = tmp_path / "balanced_only"
-    apply_fix_pipeline(MODEL_DIR, bal_dir, balance_joint=True)
+    apply_fix_pipeline(src_dir, bal_dir, balance_joint=True)
     ver_json = tmp_path / "verify.json"
     argv = [
         "verify",
         "--src",
-        str(MODEL_DIR),
+        str(src_dir),
         "--cand",
         str(bal_dir),
         "--max-logit-tol",
@@ -128,10 +129,11 @@ def test_cli_canonicalize_ane_real_model(tmp_path: Path) -> None:
     from ane_weights.audio import read_wav_f32
     from ane_weights.parakeet_ref import ParakeetMLX
 
-    src_sha = sha256_file(MODEL_DIR / "model.safetensors")
+    src_dir = _unpatched_model_dir(tmp_path)
+    src_sha = sha256_file(src_dir / "model.safetensors")
     canon_dir = tmp_path / "canonical"
     fix_json = tmp_path / "fix.json"
-    argv = ["fix", "--model", str(MODEL_DIR), "--out", str(canon_dir), "--canonicalize-ane", "--json", str(fix_json)]
+    argv = ["fix", "--model", str(src_dir), "--out", str(canon_dir), "--canonicalize-ane", "--json", str(fix_json)]
     assert main(argv) == 0
     manifest = json.loads(fix_json.read_text("utf-8"))
     assert [s["name"] for s in manifest["steps"]] == [
@@ -151,7 +153,7 @@ def test_cli_canonicalize_ane_real_model(tmp_path: Path) -> None:
 
     exact_dir = tmp_path / "gauges_only"
     apply_fix_pipeline(
-        MODEL_DIR,
+        src_dir,
         exact_dir,
         center_residual=True,
         balance_conv_bn=True,
@@ -159,10 +161,10 @@ def test_cli_canonicalize_ane_real_model(tmp_path: Path) -> None:
         balance_joint=True,
         balance_mode="l2",
     )
-    assert sha256_file(MODEL_DIR / "model.safetensors") == src_sha  # the cached model is never written
+    assert sha256_file(src_dir / "model.safetensors") == src_sha  # the cached model is never written
 
     samples = read_wav_f32(LS_WAV)
-    ref = ParakeetMLX.from_dir(MODEL_DIR).transcribe(samples)
+    ref = ParakeetMLX.from_dir(src_dir).transcribe(samples)
     exact = ParakeetMLX.from_dir(exact_dir).transcribe(samples)
     canon = ParakeetMLX.from_dir(canon_dir).transcribe(samples)
     assert ref["text"] and exact["text"] == ref["text"] and canon["text"] == ref["text"]

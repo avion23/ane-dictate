@@ -415,6 +415,11 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
         case Language::lv:
         case Language::lt:
         case Language::mt:
+        case Language::ar:
+        case Language::ja:
+        case Language::ko:
+        case Language::vi:
+        case Language::zh:
         case Language::detect:
             return true;
         }

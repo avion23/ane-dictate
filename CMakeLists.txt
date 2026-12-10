@@ -136,6 +136,21 @@ target_compile_definitions(dictate_parakeet_coreml PRIVATE ACCELERATE_NEW_LAPACK
 target_link_libraries(dictate_parakeet_coreml PUBLIC dictate_core
   PRIVATE dictate_parakeet_core "-framework CoreML" "-framework Foundation" "-framework Accelerate")
 
+# 3c3. Cohere Transcribe 2.0 Nano CoreML ANE backend (CoreML ANE encoder + CPU INT8 4L GQA/SwiGLU decoder, 0% GPU).
+add_library(dictate_cohere_core STATIC src/asr/cohere/cohere_cpu.cpp)
+target_include_directories(dictate_cohere_core PUBLIC src)
+target_compile_options(dictate_cohere_core PRIVATE ${strict_flags})
+target_compile_definitions(dictate_cohere_core PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_cohere_core PUBLIC dictate_core dictate_ane_io dictate_int8 PRIVATE "-framework Accelerate")
+
+add_library(dictate_cohere_coreml STATIC src/asr/cohere/cohere_coreml.mm)
+set_source_files_properties(src/asr/cohere/cohere_coreml.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_include_directories(dictate_cohere_coreml PUBLIC src)
+target_compile_options(dictate_cohere_coreml PRIVATE ${strict_flags})
+target_compile_definitions(dictate_cohere_coreml PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(dictate_cohere_coreml PUBLIC dictate_core
+  PRIVATE dictate_cohere_core "-framework CoreML" "-framework Foundation" "-framework Accelerate")
+
 # 3d. Parakeet TDT 0.6B v3 MLX GPU backend (optional C++20 module).
 if(ANE_DICTATE_MLX AND MLX_FOUND)
   add_library(dictate_parakeet_mlx STATIC src/asr/parakeet/parakeet_mlx.cpp)
@@ -150,7 +165,7 @@ endif()
 add_library(dictate_asr STATIC src/asr/transcriber.cpp src/asr/long_audio.cpp)
 target_include_directories(dictate_asr PUBLIC src)
 target_compile_options(dictate_asr PRIVATE ${strict_flags})
-target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle dictate_parakeet_ane dictate_parakeet_coreml)
+target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle dictate_parakeet_ane dictate_parakeet_coreml dictate_cohere_coreml)
 if(TARGET dictate_parakeet_mlx)
   target_link_libraries(dictate_asr PRIVATE dictate_parakeet_mlx)
   target_compile_definitions(dictate_asr PUBLIC ANE_DICTATE_MLX=1)
@@ -271,8 +286,15 @@ add_executable(long-audio-test tests/unit/long_audio_test.cpp)
 target_compile_options(long-audio-test PRIVATE ${strict_flags})
 target_link_libraries(long-audio-test PRIVATE dictate_asr)
 add_test(NAME long_audio COMMAND long-audio-test)
+
+add_executable(cohere-core-test tests/unit/cohere_core_test.cpp)
+target_compile_options(cohere-core-test PRIVATE ${strict_flags})
+target_compile_definitions(cohere-core-test PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(cohere-core-test PRIVATE dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
+add_test(NAME cohere_core COMMAND cohere-core-test)
+
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv parakeet_core
-  session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
+  cohere_core session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)
@@ -337,7 +359,7 @@ endif()
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES export/whistle/export.py export/whistle/ir.py export/whistle/reference.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/export/whistle)
-install(FILES export/parakeet_coreml.py
+install(FILES export/parakeet_coreml.py export/cohere_coreml.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/export)
 install(FILES bench/latency.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/bench)

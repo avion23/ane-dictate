@@ -1,0 +1,25 @@
+#pragma once
+#include "asr/coreml_types.hpp"
+#include "asr/transcriber.hpp"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace dictate {
+
+// Loads Cohere Transcribe 2.0 Nano CoreML ANE encoder(s) (encoder_t112.mlmodelc + optional encoder_t32.mlmodelc)
+// alongside cpu_head.safetensors and cohere_vocab.json. Runs 100% on CPU + ANE (0% Metal GPU).
+std::unique_ptr<Transcriber> make_cohere_coreml_transcriber(const std::string &model_dir, Precision precision,
+                                                            CoreMLBuckets buckets = default_coreml_buckets);
+
+// Device placement summary of one Cohere encoder bucket ("encoder_t32" or "encoder_t112").
+CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precision precision,
+                                           const std::string &bucket = "encoder_t112");
+
+void inspect_cohere_coreml_plan_async(
+    const std::string &model_dir, Precision precision, const std::string &bucket,
+    std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion);
+
+} // namespace dictate

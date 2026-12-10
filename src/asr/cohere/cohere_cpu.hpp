@@ -1,0 +1,173 @@
+#pragma once
+#include "ane/fp16.hpp"
+#include "ane/safetensors.hpp"
+#include "asr/int8_gemv.hpp"
+#include "asr/transcriber.hpp"
+#include "core/types.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace dictate::cohere {
+
+inline constexpr int mels = 128, n_fft = 512, win_length = 400, hop = 160, bins = n_fft / 2 + 1;
+inline constexpr float preemphasis = 0.97f, log_guard = 0x1p-24f, norm_eps = 1e-5f;
+inline constexpr int sub_channels = 256, sub_freq = mels / 8;
+inline constexpr int bucket_small = 32, bucket_large = 112;
+inline constexpr size_t frame_samples = size_t(hop) * 8; // 80 ms = 1,280 samples per 8x subsampled encoder frame
+inline constexpr size_t ane_max_chunk_samples = size_t(bucket_large) * frame_samples; // 143,360 samples = 8.96 s
+
+struct CohereVocab {
+    int enc_hidden = 768;
+    int enc_layers = 24;
+    int enc_heads = 8;
+    int dec_hidden = 1024;
+    int dec_layers = 4;
+    int dec_q_heads = 8;
+    int dec_kv_heads = 4;
+    int dec_head_dim = 128;
+    int dec_ffn = 3072;
+    int dec_vocab = 16384;
+    float rms_norm_eps = 2.44140625e-10f;
+    float rope_theta = 10000.0f;
+    int eos_id = 3;
+    int nospeech_id = 1;
+    int max_length = 512;
+
+    std::unordered_map<std::string, int> control_ids;
+    std::vector<uint8_t> is_special;        // [dec_vocab], 1 if special token
+    std::vector<std::string> raw_pieces;    // [dec_vocab], original piece string
+    std::vector<std::string> decoded_bytes; // [dec_vocab], UTF-8 bytes (<0xNN> -> raw byte, U+2581 -> ' ')
+
+    // Builds the deterministic 6-token CohereAsrV2Processor prompt prefix.
+    std::array<int, 6> build_prompt(Language language, bool clean = true, bool punctuate = true) const;
+};
+
+CohereVocab load_cohere_vocab(const std::string &json_path);
+
+struct CohereMelScratch {
+    std::vector<float> padded;
+    std::vector<float> power;
+    std::vector<float> mel_mf;
+    std::vector<float> mel;
+    std::vector<float> prev_samples;
+    int prev_len = 0;
+    int cached_frames = 0;
+};
+
+struct CohereMelFrontend {
+    std::vector<float> filterbank; // [128][257]
+    std::vector<float> hann512;    // [512], 400-sample Hann centered at [56..456)
+
+    CohereMelFrontend() = default;
+    CohereMelFrontend(std::vector<float> fb, const std::vector<float> &win400);
+
+    // Computes Bessel-standardized log-mel [frames][128] (frames = n / 160; 0 if n < 320).
+    const std::vector<float> &compute(const float *samples, int n, int &out_frames, CohereMelScratch &sc) const;
+};
+
+struct CohereSubsampling {
+    struct Scratch {
+        std::vector<float> a, b;
+        std::vector<float> block;
+        std::vector<float> planar; // [enc_hidden][out_t]
+    };
+
+    int enc_hidden = 768;
+    std::vector<float> c0_wb;        // [256][10] (9 taps + bias)
+    std::vector<float> dw1_w, dw1_b; // [256][9], [256]
+    std::vector<float> pw1_w, pw1_b; // [256][256], [256]
+    std::vector<float> dw2_w, dw2_b; // [256][9], [256]
+    std::vector<float> pw2_w, pw2_b; // [256][256], [256]
+    std::vector<float> out_w, out_b; // [enc_hidden][4096], [enc_hidden] (pre-scaled by 64x for lifted ANE gauge)
+
+    const std::vector<float> &run(const float *mel, int frames, Scratch &sc, int &out_t) const;
+};
+
+struct CohereDecoderLayer {
+    std::vector<float> self_norm; // [dec_hidden]
+    simd::Matrix8 self_qkv;       // [(q_heads + 2 * kv_heads) * head_dim, dec_hidden]
+    simd::Matrix8 self_o;         // [dec_hidden, q_heads * head_dim]
+    std::vector<float> self_qn;   // [head_dim]
+    std::vector<float> self_kn;   // [head_dim]
+
+    std::vector<float> cross_norm; // [dec_hidden]
+    simd::Matrix8 cross_q;         // [q_heads * head_dim, dec_hidden]
+    simd::Matrix8 cross_kv;        // [2 * q_heads * head_dim, enc_hidden] (absorbs encoder_bridge)
+    simd::Matrix8 cross_o;         // [dec_hidden, q_heads * head_dim]
+    std::vector<float> cross_qn;   // [head_dim]
+    std::vector<float> cross_kn;   // [head_dim]
+
+    std::vector<float> ffn_norm; // [dec_hidden]
+    simd::Matrix8 ffn_gu;        // [2 * dec_ffn, dec_hidden]
+    simd::Matrix8 ffn_down;      // [dec_hidden, dec_ffn]
+};
+
+class CohereDecoder {
+  public:
+    struct Scratch {
+        std::vector<float> cross_k; // [layers][q_heads][valid_t][head_dim]
+        std::vector<float> cross_v; // [layers][q_heads][valid_t][head_dim]
+        std::vector<float> self_k;  // [layers][kv_heads][max_pos][head_dim]
+        std::vector<float> self_v;  // [layers][kv_heads][max_pos][head_dim]
+        std::vector<float> logits;  // [dec_vocab]
+        std::vector<float> scores;
+        std::vector<float> gu_buf;
+        std::vector<float> ffn_mid;
+        std::vector<int8_t> q_buf;
+    };
+
+    CohereVocab vocab;
+    std::vector<uint16_t> embed_f16; // [dec_vocab * dec_hidden] IEEE binary16 bits for O(1) lookup
+    simd::Matrix8 lm_head;           // [dec_vocab, dec_hidden] tied INT8 output projection
+    std::vector<float> final_norm;   // [dec_hidden]
+    std::vector<CohereDecoderLayer> layers;
+    std::vector<float> rope_inv_freq; // [head_dim / 2]
+
+    // Greedy autoregressive decode over row-major enc_row [valid_t][enc_hidden], returning words with
+    // per-word confidence, top1-top2 margin, and monotonic L2 cross-attention acoustic [start_sample, end_sample].
+    std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
+                             bool clean_mode, size_t lanes, Scratch &sc) const;
+};
+
+struct CohereCpuHead {
+    CohereMelFrontend mel;
+    CohereSubsampling sub;
+    CohereDecoder decoder;
+};
+
+CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVocab vocab);
+
+class CohereBackend : public Transcriber {
+  public:
+    void set_active_languages(LanguageMask mask) final;
+    void set_clean_mode(bool clean) { clean_mode_ = clean; }
+
+  protected:
+    explicit CohereBackend(CohereCpuHead &&head);
+
+    // Encodes samples[0..n) -> row-major [valid_t][enc_hidden] owned by subclass; returns valid_t (0 if too short).
+    virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;
+
+    size_t max_chunk_samples() const override { return ane_max_chunk_samples; }
+    std::string transcribe(const float *samples, size_t n, Language language) final;
+    PieceWords transcribe_words(const float *samples, size_t n, Language language,
+                                std::optional<size_t> resume_at) final;
+
+    CohereMelFrontend mel_;
+    CohereSubsampling sub_;
+    CohereDecoder decoder_;
+    CohereMelScratch mel_scratch_;
+    CohereSubsampling::Scratch sub_scratch_;
+    CohereDecoder::Scratch dec_scratch_;
+    LanguageMask active_languages_ = LanguageMask::all_supported();
+    bool clean_mode_ = true;
+    size_t lanes_ = 1;
+};
+
+} // namespace dictate::cohere

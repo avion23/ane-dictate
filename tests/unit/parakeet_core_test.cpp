@@ -2448,7 +2448,8 @@ void test_coreml_medium_bucket_plan() {
 void test_active_language_script_mask() {
     using dictate::Language;
     using dictate::LanguageMask;
-    check(dictate::language_codes.size() == 25, "all 25 Parakeet European languages supported");
+    check(dictate::parakeet_language_count == 25 && dictate::language_codes.size() == 30,
+          "all 25 Parakeet European + 5 Cohere non-European languages supported");
     check(LanguageMask::parse("auto") == LanguageMask::all_supported(), "auto mask parses to all 25");
     check(!LanguageMask::parse("").has_value() && !LanguageMask::parse("en,zz").has_value(), "invalid masks rejected");
     const auto ru_pt_el = LanguageMask::parse("ru, pt_BR, el_GR");

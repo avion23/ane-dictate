@@ -25,19 +25,23 @@ inline std::string_view trim(std::string_view s) {
         return {};
     return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
 }
-enum class Backend : uint8_t { parakeet_ane, parakeet_coreml, parakeet_mlx, whistle };
+enum class Backend : uint8_t { parakeet_ane, parakeet_coreml, parakeet_mlx, cohere_coreml, whistle };
 enum class Precision : uint8_t { q8, q4 };
 enum class Language : uint8_t {
     en, de, fr, es, it, nl, pl,
     pt, ru, uk, bg, el, cs, sk, hu, ro, hr, sl, da, sv, fi, et, lv, lt, mt,
+    ar, ja, ko, vi, zh,
     detect
 };
 
-// All 25 European languages supported natively by Parakeet TDT 0.6B v3 (first 7 match Whistle's tag table).
+// First 7 match Whistle's tag table; first 25 are Parakeet TDT 0.6B v3's European languages; trailing 5 add
+// Cohere Transcribe 2.0's non-European languages (30 total, fitting inside LanguageMask's 32-bit bitset).
 inline constexpr size_t whistle_language_count = 7;
-inline constexpr std::array<std::string_view, 25> language_codes{
+inline constexpr size_t parakeet_language_count = 25;
+inline constexpr std::array<std::string_view, 30> language_codes{
     "en", "de", "fr", "es", "it", "nl", "pl",
-    "pt", "ru", "uk", "bg", "el", "cs", "sk", "hu", "ro", "hr", "sl", "da", "sv", "fi", "et", "lv", "lt", "mt"
+    "pt", "ru", "uk", "bg", "el", "cs", "sk", "hu", "ro", "hr", "sl", "da", "sv", "fi", "et", "lv", "lt", "mt",
+    "ar", "ja", "ko", "vi", "zh"
 };
 
 inline constexpr size_t sample_rate = audio::sample_rate;
@@ -62,6 +66,8 @@ inline std::optional<Backend> parse_backend(std::string_view name) {
         return Backend::parakeet_coreml;
     if (name == "parakeet-mlx")
         return Backend::parakeet_mlx;
+    if (name == "cohere-coreml" || name == "cohere")
+        return Backend::cohere_coreml;
     if (name == "whistle")
         return Backend::whistle;
     return std::nullopt;

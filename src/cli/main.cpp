@@ -133,6 +133,8 @@ const char *model_subdir(dictate::Backend backend) {
     case dictate::Backend::parakeet_coreml:
     case dictate::Backend::parakeet_mlx:
         return "parakeet";
+    case dictate::Backend::cohere_coreml:
+        return "cohere-nano";
     case dictate::Backend::whistle:
         return "model";
     }
@@ -221,7 +223,7 @@ Args parse(int argc, char **argv) {
         throw Usage("--output and --output-dir exclude each other");
     a.config = dictate::load_config();
     if (a.config.backend && !dictate::parse_backend(*a.config.backend))
-        throw std::runtime_error(a.config.path + ": backend expects parakeet-ane, parakeet-coreml, parakeet-mlx or whistle");
+        throw std::runtime_error(a.config.path + ": backend expects parakeet-ane, parakeet-coreml, parakeet-mlx, cohere-coreml or whistle");
     if (a.config.precision && !dictate::parse_precision(*a.config.precision))
         throw std::runtime_error(a.config.path + ": precision expects q8 or q4");
     if (a.config.lang && !dictate::LanguageMask::parse(*a.config.lang))
@@ -260,11 +262,11 @@ Args parse(int argc, char **argv) {
         const auto backend_choice = dictate::parse_backend(
             a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
         if (!backend_choice)
-            throw Usage("--backend expects parakeet-ane, parakeet-coreml, parakeet-mlx or whistle");
+            throw Usage("--backend expects parakeet-ane, parakeet-coreml, parakeet-mlx, cohere-coreml or whistle");
         a.backend = *backend_choice;
         if (a.command == Command::download) {
-            if (a.backend == dictate::Backend::whistle)
-                throw Usage("whistle weights are exported with export/whistle/export.py, not 'ane-dictate download'");
+            if (a.backend == dictate::Backend::whistle || a.backend == dictate::Backend::cohere_coreml)
+                throw Usage("whistle and cohere-coreml bundles are exported via export/, not 'ane-dictate download'");
             if (a.stock && a.backend == dictate::Backend::parakeet_coreml)
                 throw Usage("--stock applies only to raw safetensors (--backend parakeet-ane or parakeet-mlx)");
         }
@@ -277,8 +279,10 @@ Args parse(int argc, char **argv) {
                 a.backend_name.empty() ||
                 (a.config.backend && dictate::parse_backend(*a.config.backend) == a.backend);
             const char *auto_prec =
-                (a.backend == dictate::Backend::parakeet_mlx || a.backend == dictate::Backend::parakeet_coreml) ? "q4"
-                                                                                                                : "q8";
+                (a.backend == dictate::Backend::parakeet_mlx || a.backend == dictate::Backend::parakeet_coreml ||
+                 a.backend == dictate::Backend::cohere_coreml)
+                    ? "q4"
+                    : "q8";
             const std::string precision_fallback =
                 (same_config_backend && a.config.precision) ? *a.config.precision : auto_prec;
             const auto precision_choice = dictate::parse_precision(

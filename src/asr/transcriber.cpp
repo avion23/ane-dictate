@@ -1,5 +1,6 @@
 #include "asr/transcriber.hpp"
 
+#include "asr/cohere/cohere_coreml.hpp"
 #include "asr/parakeet/parakeet_coreml.hpp"
 #if !defined(ANE_DICTATE_COREML_ONLY)
 #include "asr/parakeet/parakeet_ane.hpp"
@@ -292,6 +293,8 @@ std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string
     switch (backend) {
     case Backend::parakeet_coreml:
         return make_parakeet_coreml_transcriber(model_dir, precision);
+    case Backend::cohere_coreml:
+        return make_cohere_coreml_transcriber(model_dir, precision);
 #if !defined(ANE_DICTATE_COREML_ONLY)
     case Backend::parakeet_ane:
         return make_parakeet_ane_transcriber(model_dir, precision);
@@ -308,7 +311,7 @@ std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string
     case Backend::parakeet_ane:
     case Backend::parakeet_mlx:
     case Backend::whistle:
-        throw std::runtime_error("only parakeet-coreml is enabled in CoreML-only builds");
+        throw std::runtime_error("only parakeet-coreml and cohere-coreml are enabled in CoreML-only builds");
 #endif
     }
     throw std::invalid_argument("unknown backend");
