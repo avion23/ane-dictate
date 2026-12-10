@@ -709,13 +709,13 @@ int main() {
 
     {
         // Active speech: the tick is 80 ms (one 8x encoder frame), a word needs two agreeing transcripts by default
-        // and must end 240 ms before the window's end, or 120 ms when sure.
+        // and must end 240 ms before the window's end, or 120 ms when sure (>= 0.85 confidence, >= 0.35 margin).
         expect(LiveStream::live_tick_ms, 80, "live tick is 80 ms");
         expect(LiveStream::right_horizon, stream_rate * 24 / 100, "right horizon is 240 ms");
         expect(LiveStream::fast_horizon, stream_rate * 12 / 100, "fast horizon is 120 ms");
         expect(LiveStream::active_agreement, 2, "active speech needs two transcripts");
         expect(LiveStream::fast_agreement, 2, "a sure word needs two transcripts");
-        const size_t len = stream_rate * 3; // horizon from 44160, fast horizon from 46080
+        const size_t len = stream_rate * 3; // right from 44160, fast from 46080
         std::vector<float> audio(len + stream_rate, 0.f);
         for (size_t i = 0; i < len; ++i)
             audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
@@ -723,7 +723,7 @@ int main() {
         const auto typed_by = [&](size_t ticks, float c_conf, float d_conf, float e_conf, size_t d_end) {
             const std::vector<Word> words{{"a", 4000, 12000, 0.95f},   {"b", 12000, 20000, 0.95f},
                                           {"c", 36000, 44500, c_conf}, {"d", 44500, d_end, d_conf},
-                                          {"e", d_end, 47500, e_conf}};
+                                          {"e", d_end, 47900, e_conf}};
             LiveStream ls;
             std::string settled;
             const auto plan = ls.plan_tick(audio.data(), len, settled);
@@ -745,6 +745,24 @@ int main() {
         expect(second_tick(0.90f, 0.5f, 0.90f, 45500), "a b", "fast commit: an unsure word holds itself and the one before");
         expect(second_tick(0.5f, 0.90f, 0.90f, 45500), "a b", "fast commit: nothing is typed past a held word");
         expect(second_tick(0.84f, 0.90f, 0.90f, 45500), "a b", "fast commit: 0.84 is not confident, holding inside right horizon");
+
+        // Regression: revising the last committed word when an identical function word ("an") appeared 6 words
+        // earlier (>640 ms before frontier) must align by timestamp rather than re-typing the 6-word phrase.
+        {
+            Agreement s;
+            const std::vector<Word> t1{
+                {"an", 4000, 8000, 0.95f},       {"idea", 8000, 14000, 0.95f},  {"if", 14000, 18000, 0.95f},
+                {"we", 18000, 22000, 0.95f},     {"have", 22000, 28000, 0.95f}, {"an", 28000, 34000, 0.90f},
+                {"unlimited", 34000, 42000, 0.9f}};
+            commit(s, t1, 1);
+            expect(commit(s, t1, 1), "an idea if we have an", "timestamp anchor: initial phrase committed");
+            const std::vector<Word> t2{
+                {"an", 4000, 8000, 0.95f},       {"idea", 8000, 14000, 0.95f},  {"if", 14000, 18000, 0.95f},
+                {"we", 18000, 22000, 0.95f},     {"have", 22000, 28000, 0.95f}, {"a", 28000, 34000, 0.90f},
+                {"unlimited", 34000, 42000, 0.95f}, {"concept", 42000, 47000, 0.95f}};
+            expect(commit(s, t2, 1), " unlimited", "timestamp anchor: revised tail word aligns by timestamp without back-jumping to earlier 'an'");
+            expect(commit(s, t2, 0), " concept", "timestamp anchor: continues cleanly with zero duplicate words");
+        }
 
         // A word pause is not active speech: two transcripts agree and every word is typed, the last one without its
         // punctuation, which follows when the pause has become an utterance pause.

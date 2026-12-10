@@ -34,6 +34,7 @@ struct Agreement {
     std::vector<uint32_t> pending_runs;   // parallel to `pending`: transcripts in a row with that word; 1 if missing
     std::vector<size_t> committed_starts; // parallel to `committed`; 0 when unavailable
     std::vector<size_t> committed_ends;   // parallel to `committed`; 0 when unavailable
+    size_t typed_end = 0;                 // high-water window sample already typed (preserved across anchor recovery)
     bool typed = false;                   // anything typed this session, so the next text needs a leading space
     // The last committed word was typed at a word pause without its sentence punctuation ("while" of "while."): a
     // pause that short does not tell the end of a sentence from a breath. The punctuation the newest transcript gives
@@ -107,10 +108,12 @@ class LiveStream {
     static constexpr size_t timed_context = stream_rate * 22 / 10;       // 2.2 s spoken anchor context
     static constexpr size_t min_bucket_context = stream_rate * 18 / 10;  // 1.8 s fallback anchor context > 8.4 s
     static constexpr size_t onset_speech_span = stream_rate * 32 / 100; // 320 ms (4 frames) voiced span before unsure word-0 freeze
-    static constexpr size_t right_horizon = stream_rate * 24 / 100;     // 240 ms active-speech right context
-    // A word the model gives at least fast_confidence, and the word after it too, needs only fast_horizon.
+    static constexpr size_t right_horizon = stream_rate * 24 / 100;     // 240 ms active-speech right context for unsure words
+    // A word with >= fast_confidence and >= fast_margin followed by a confident word needs only fast_horizon.
     static constexpr size_t fast_horizon = stream_rate * 12 / 100; // 120 ms
     static constexpr float fast_confidence = 0.85f;
+    static constexpr float fast_margin = 0.35f;
+    static constexpr float follower_confidence = 0.85f;
     static constexpr size_t live_tick_ms = audio::live_tick_ms; // 80 ms = 1 FastConformer 8x frame
     static constexpr size_t next_tick_sample(size_t scheduled, size_t total_samples) {
         return std::max(scheduled + audio::live_tick_samples, total_samples + audio::live_tick_samples / 2);

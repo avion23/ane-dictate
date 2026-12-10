@@ -444,6 +444,121 @@ def test_cli_end_to_end_json_report_and_compare(tmp_path: Path, capsys: pytest.C
     assert "has no results for parakeet-coreml:q8:batch" in capsys.readouterr().err
 
 
+def test_http_get_retries_429_honoring_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    import email.message
+    import urllib.error
+
+    attempts: list[int] = []
+    sleeps: list[float] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.headers = {"Content-Type": "application/json"}
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def fake_urlopen(req: object, timeout: float = 0.0) -> _FakeResp:
+        attempts.append(1)
+        if len(attempts) < 3:
+            hdrs = email.message.Message()
+            hdrs["Retry-After"] = "1.5"
+            raise urllib.error.HTTPError("https://hub.invalid/api", 429, "Too Many Requests", hdrs, None)
+        return _FakeResp(b'["https://hub.invalid/0.parquet"]')
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(corpus.time, "sleep", sleeps.append)
+    body, _ = corpus._http_get("https://hub.invalid/api")
+    assert body == b'["https://hub.invalid/0.parquet"]'
+    assert len(attempts) == 3 and sleeps == [1.5, 1.5]
+
+
+def test_locked_manifest_sha256_verification_and_multilingual_slices(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import hashlib
+
+    wav_dir = tmp_path / "bench" / "wav"
+    wav_dir.mkdir(parents=True)
+    clips_meta = []
+    hyps: dict[str, str] = {}
+    samples_spec = [
+        ("000000_en_q", "en", "You already pushed the hotfix?", True, "rising_declarative", "You already pushed the hotfix?"),
+        ("000001_it_q", "it", "Dove hai messo le chiavi?", True, "wh_or_inverted", "Dove hai messo le chiavi."),
+        ("000002_cs", "de+en", "Das Software Update läuft auf dem Server.", False, "none", "Das Software Update läuft auf dem Server."),
+    ]
+    for stem, lang, ref, is_q, subtype, hyp in samples_spec:
+        raw_wav = _wav_bytes(1.0)
+        p = wav_dir / f"{stem}.wav"
+        p.write_bytes(raw_wav)
+        clips_meta.append(
+            {
+                "id": stem,
+                "name": stem,
+                "wav": f"wav/{stem}.wav",
+                "wav_sha256": hashlib.sha256(raw_wav).hexdigest(),
+                "ref": ref,
+                "lang": lang,
+                "category": f"bench_{lang}",
+                "is_interrogative": is_q,
+                "question_subtype": subtype,
+                "source_dataset": "unit_human",
+            }
+        )
+        hyps[stem[:6]] = hyp
+
+    manifest_path = tmp_path / "bench" / "manifest.json"
+    manifest_path.write_text(
+        json.dumps({"name": "locked_unit", "split": "test", "complete": True, "clips": clips_meta}),
+        encoding="utf-8",
+    )
+    binary = _dummy_eval_stream(tmp_path, hyps)
+    out_json = tmp_path / "locked_out.json"
+    rc = main(
+        [
+            "eval",
+            "corpus",
+            "--manifest",
+            str(manifest_path),
+            "--mode",
+            "both",
+            "--binary",
+            str(binary),
+            "--model",
+            "unused",
+            "--json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    live = report["parakeet-coreml:q4:live"]
+    slices = live["slices"]
+    assert set(slices["by_language"]) == {"en", "it", "de+en"}
+    assert slices["overall_questions"]["question_ref"] == 2
+    assert slices["overall_questions"]["question_tp"] == 1
+    assert slices["overall_questions"]["question_recall_pct"] == 50.0
+    assert slices["rising_declarative_questions"]["question_recall_pct"] == 100.0
+    assert slices["wh_or_inverted_questions"]["question_recall_pct"] == 0.0
+    assert slices["codeswitch_de_en"]["norm_wer_pct"] == 0.0
+
+    # Tampering with a single WAV byte fails SHA-256 verification loudly unless --no-verify-sha256 is set.
+    tampered = wav_dir / "000000_en_q.wav"
+    tampered.write_bytes(_wav_bytes(0.9))
+    assert (
+        main(["eval", "corpus", "--manifest", str(manifest_path), "--binary", str(binary), "--model", "unused"]) == 2
+    )
+    assert "SHA-256 mismatch" in capsys.readouterr().err
+
+
 def test_cli_long_form_scores_ane_dictate_transcribe(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _write_shards(tmp_path)
     cli_binary = tmp_path / "ane-dictate"

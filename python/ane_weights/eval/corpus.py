@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import enum
+import hashlib
 import http.client
 import io
 import json
@@ -45,6 +46,7 @@ import urllib.parse
 import urllib.request
 import wave
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import gcd
 from typing import Any
@@ -60,7 +62,7 @@ from ane_weights.types import RATE
 
 CLI_DESCRIPTION = (
     "Public human-speech corpora (LibriSpeech, MLS, FLEURS, VoxPopuli, Earnings22, AMI) from Hugging Face Parquet "
-    "via eval-stream / ane-dictate transcribe: three WERs, Wilson 95% CI, lag, ECE, RTFx"
+    "via eval-stream / ane-dictate transcribe: three WERs, Wilson 95%% CI, lag, ECE, RTFx"
 )
 HF_PARQUET_API = "https://huggingface.co/api/datasets/{repo}/parquet/{config}/{split}"
 DEFAULT_CACHE_DIR = str(default_cache_dir() / "corpora")
@@ -81,7 +83,7 @@ ID_COLUMNS: tuple[tuple[str, ...], ...] = (("id",), ("audio_id",), ("file_id", "
 BATCH_ROWS = 8  # rows of a fetched row group converted to Python objects at once
 HTTP_MAX_REQUEST_BYTES = 32 << 20
 HTTP_TIMEOUT_S = 120.0
-HTTP_ATTEMPTS = 3
+HTTP_ATTEMPTS = 5
 MANIFEST_SAVE_EVERY = 25
 EVAL_CHUNK_CLIPS = 256  # clips per eval-stream process: bounds argv and gives a progress line per chunk
 # The alignment table behind per-word correctness is quadratic in memory; a reference longer than this (a whole
@@ -171,25 +173,39 @@ def _pyarrow_parquet() -> Any:
 # --- HTTP --------------------------------------------------------------------------------------------------------
 
 
+def _retry_delay_seconds(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after:
+        try:
+            parsed = float(retry_after.strip())
+            if parsed > 0.0:
+                return min(max(parsed, 0.5), 30.0)
+        except ValueError:
+            pass
+    return min(float(2 ** (attempt - 1)), 16.0)
+
+
 def _http_get(url: str, headers: dict[str, str] | None = None) -> tuple[bytes, Any]:
-    """Body and response headers of a GET. A dropped connection is tried `HTTP_ATTEMPTS` times; a 4xx is final."""
+    """Body and response headers of a GET. Retries transient network errors, 5xx, 408 and 429 (Retry-After)."""
     request = urllib.request.Request(url, headers=headers or {})
     for attempt in range(1, HTTP_ATTEMPTS + 1):
+        retry_after: str | None = None
         try:
             with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
                 return response.read(), response.headers
         except urllib.error.HTTPError as error:
-            if error.code < 500 or attempt == HTTP_ATTEMPTS:
+            retryable = error.code >= 500 or error.code in (408, 429)
+            if not retryable or attempt == HTTP_ATTEMPTS:
                 hint = (
                     " (a gated or private dataset: only un-gated ones are supported)"
                     if error.code in (401, 403)
                     else ""
                 )
                 raise RuntimeError(f"GET {url}: HTTP {error.code} {error.reason}{hint}") from error
+            retry_after = error.headers.get("Retry-After") if error.headers is not None else None
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as error:
             if attempt == HTTP_ATTEMPTS:
                 raise RuntimeError(f"GET {url}: {error}") from error
-        time.sleep(float(attempt))
+        time.sleep(_retry_delay_seconds(attempt, retry_after))
     raise AssertionError("unreachable: the last attempt returns or raises")
 
 
@@ -668,11 +684,82 @@ def prepare_corpus(
 # --- Transcription & scoring -------------------------------------------------------------------------------------
 
 
+def load_locked_manifest_items(
+    manifest_or_dir: pathlib.Path,
+    *,
+    max_clips: int | None = None,
+    verify_sha256: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Loads a locked multi-language human benchmark manifest.json and optionally verifies every WAV SHA-256."""
+    if max_clips is not None and max_clips < 0:
+        raise ValueError(f"--max-clips must be >= 0, got {max_clips}")
+    target = pathlib.Path(manifest_or_dir).expanduser().resolve()
+    if target.is_dir():
+        target = target / MANIFEST_NAME
+    if not target.is_file():
+        raise FileNotFoundError(f"manifest not found: {target}")
+    base_dir = target.parent
+    manifest = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("clips"), list):
+        raise ValueError(f"{target}: expected a JSON object with a 'clips' list")
+    want = max_clips or None
+    selected = manifest["clips"][:want]
+    if not selected:
+        raise RuntimeError(f"{target}: manifest holds no clips")
+
+    items: list[dict[str, Any]] = []
+    for idx, clip in enumerate(selected):
+        if not isinstance(clip, dict):
+            raise ValueError(f"{target}: clip {idx} is not a JSON object")
+        wav_rel = clip.get("wav")
+        if not wav_rel:
+            raise ValueError(f"{target}: clip {idx} is missing 'wav'")
+        wav_path = pathlib.Path(str(wav_rel))
+        if not wav_path.is_absolute():
+            wav_path = (base_dir / wav_path).resolve()
+        if not wav_path.is_file():
+            raise FileNotFoundError(f"{target}: missing WAV {wav_path}")
+        expected_sha = clip.get("wav_sha256") or clip.get("sha256")
+        if verify_sha256 and expected_sha:
+            actual_sha = hashlib.sha256(wav_path.read_bytes()).hexdigest()
+            if actual_sha != str(expected_sha).lower():
+                raise ValueError(
+                    f"{target}: SHA-256 mismatch for {wav_path.name}: expected {expected_sha}, got {actual_sha}"
+                )
+        raw_lang = str(clip.get("lang") or clip.get("language") or manifest.get("language") or "en")
+        scorer_lang = raw_lang if raw_lang in asr_metrics.SUPPORTED_NORM_LANGUAGES else "detect"
+        clip_id = str(clip.get("id") or clip.get("name") or f"clip_{idx:06d}")
+        name = str(clip.get("name") or clip_id)
+        ref = str(clip.get("ref") if clip.get("ref") is not None else clip.get("text", ""))
+        is_q = bool(clip.get("is_interrogative", ref.strip().rstrip("\"')»”]").endswith("?")))
+        q_sub = str(clip.get("question_subtype") or ("interrogative" if is_q else "none"))
+        cat = str(clip.get("category") or f"lang_{raw_lang}")
+        items.append(
+            {
+                "id": clip_id,
+                "category": cat,
+                "name": name,
+                "wav": str(wav_path),
+                "ref": ref,
+                "language": scorer_lang,
+                "lang": raw_lang,
+                "is_interrogative": is_q,
+                "question_subtype": q_sub,
+                "source_dataset": str(clip.get("source_dataset", "")),
+            }
+        )
+    return items, manifest
+
+
 def score_clip(item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
     """`asr_metrics.score_row` of one clip in its corpus language; see `CALIBRATION_MAX_REF_WORDS` for long ones."""
     if len(item["ref"].split()) > CALIBRATION_MAX_REF_WORDS:
         row = {key: value for key, value in row.items() if key != "word_confs"}
-    return asr_metrics.score_row(item, row, mid_break_categories=(), language=item["language"])
+    scored = asr_metrics.score_row(item, row, mid_break_categories=(), language=item["language"])
+    for extra_key in ("id", "lang", "is_interrogative", "question_subtype", "source_dataset"):
+        if extra_key in item:
+            scored[extra_key] = item[extra_key]
+    return scored
 
 
 def run_eval_stream(
@@ -684,23 +771,47 @@ def run_eval_stream(
     items: Sequence[dict[str, Any]],
     *,
     chunk_clips: int = EVAL_CHUNK_CLIPS,
+    jobs: int = 1,
     log: Callable[[str], None] = print,
 ) -> dict[str, list[dict[str, Any]]]:
     """Runs eval-stream over `items` in chunks of `chunk_clips` and returns the scored rows of each mode."""
+    if jobs < 1:
+        raise ValueError(f"jobs must be >= 1, got {jobs}")
     scored: dict[str, list[dict[str, Any]]] = {mode: [] for mode in modes}
     head = [binary, "--backend", backend, "--precision", precision, "--model", model]
     head += ["--mode", asr_metrics.mode_argument(modes)]
-    for at in range(0, len(items), chunk_clips):
-        chunk = items[at : at + chunk_clips]
+    chunks = [items[at : at + chunk_clips] for at in range(0, len(items), chunk_clips)]
+
+    def _run_chunk(chunk: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         proc = subprocess.run([*head, *(item["wav"] for item in chunk)], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"{binary} failed ({proc.returncode}): {proc.stderr.strip()}")
         parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         by_mode = asr_metrics.split_rows_by_mode(parsed, modes)
+        out: dict[str, list[dict[str, Any]]] = {}
         for mode in modes:
             asr_metrics.pair_rows(chunk, by_mode[mode])
-            scored[mode] += [score_clip(item, row) for item, row in zip(chunk, by_mode[mode], strict=True)]
-        log(f"[eval corpus] eval-stream {backend}:{precision} {'+'.join(modes)}: {at + len(chunk)}/{len(items)} clips")
+            out[mode] = [score_clip(item, row) for item, row in zip(chunk, by_mode[mode], strict=True)]
+        return out
+
+    done_clips = 0
+    if jobs == 1 or len(chunks) <= 1:
+        for chunk in chunks:
+            part = _run_chunk(chunk)
+            for mode in modes:
+                scored[mode] += part[mode]
+            done_clips += len(chunk)
+            log(f"[eval corpus] eval-stream {backend}:{precision} {'+'.join(modes)}: {done_clips}/{len(items)} clips")
+    else:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(chunks))) as pool:
+            for chunk, part in zip(chunks, pool.map(_run_chunk, chunks), strict=True):
+                for mode in modes:
+                    scored[mode] += part[mode]
+                done_clips += len(chunk)
+                log(
+                    f"[eval corpus] eval-stream {backend}:{precision} {'+'.join(modes)} (jobs={jobs}): "
+                    f"{done_clips}/{len(items)} clips"
+                )
     return scored
 
 
@@ -769,6 +880,49 @@ def stream_report(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return {key: summary.get(key) for key in STREAM_KEYS}
 
 
+def _slice_summary(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    base = wer_report(rows)
+    st_rep = stream_report(rows)
+    q_ref = sum(int(r.get("question_ref", 0)) for r in rows)
+    q_hyp = sum(int(r.get("question_hyp", 0)) for r in rows)
+    q_tp = sum(int(r.get("question_tp", 0)) for r in rows)
+    q_rec = round(100.0 * q_tp / q_ref, 2) if q_ref else None
+    q_prec = round(100.0 * q_tp / q_hyp, 2) if q_hyp else None
+    q_f1 = round(200.0 * q_tp / (q_ref + q_hyp), 2) if (q_ref + q_hyp) else None
+    return {
+        **base,
+        "mean_commit_lag_ms": st_rep.get("mean_commit_lag_ms"),
+        "p90_commit_lag_ms": st_rep.get("p90_commit_lag_ms"),
+        "ece": st_rep.get("ece"),
+        "question_ref": q_ref,
+        "question_hyp": q_hyp,
+        "question_tp": q_tp,
+        "question_recall_pct": q_rec,
+        "question_precision_pct": q_prec,
+        "question_f1_pct": q_f1,
+    }
+
+
+def manifest_slices_report(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Stratified slice summaries across languages, interrogative subtypes, and code-switching."""
+    langs = sorted({str(r.get("lang") or r.get("language") or "unknown") for r in rows})
+    by_lang = {
+        lg: _slice_summary([r for r in rows if str(r.get("lang") or r.get("language")) == lg])
+        for lg in langs
+    }
+    q_all = [r for r in rows if bool(r.get("is_interrogative")) or int(r.get("question_ref", 0)) > 0]
+    q_decl = [r for r in rows if r.get("question_subtype") == "rising_declarative"]
+    q_wh = [r for r in rows if r.get("question_subtype") == "wh_or_inverted"]
+    cs_rows = [r for r in rows if str(r.get("lang", "")) == "de+en"]
+    return {
+        "overall_questions": _slice_summary(q_all) if q_all else None,
+        "rising_declarative_questions": _slice_summary(q_decl) if q_decl else None,
+        "wh_or_inverted_questions": _slice_summary(q_wh) if q_wh else None,
+        "codeswitch_de_en": _slice_summary(cs_rows) if cs_rows else None,
+        "by_language": by_lang,
+    }
+
+
 def _cell(value: float | None, digits: int = 2) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
@@ -802,6 +956,8 @@ def evaluate_corpus(
     precision: str,
     modes: tuple[str, ...],
     cli_binary: str | None = None,
+    jobs: int = 1,
+    chunk_clips: int = EVAL_CHUNK_CLIPS,
     log: Callable[[str], None] = print,
 ) -> dict[str, dict[str, Any]]:
     """Summaries keyed ``backend:precision:mode``: the eval-stream `modes`, then ``transcribe`` if `cli_binary` is set.
@@ -811,10 +967,19 @@ def evaluate_corpus(
     """
     results: dict[str, dict[str, Any]] = {}
     if modes:
-        scored = run_eval_stream(binary, model, backend, precision, modes, items, log=log)
+        scored = run_eval_stream(
+            binary, model, backend, precision, modes, items, chunk_clips=chunk_clips, jobs=jobs, log=log
+        )
+        has_multi_slices = len({str(it.get("lang") or it.get("language")) for it in items}) > 1 or any(
+            it.get("is_interrogative") for it in items
+        )
         for mode in modes:
             rows = scored[mode]
-            results[f"{backend}:{precision}:{mode}"] = {**wer_report(rows), **stream_report(rows), "items": rows}
+            entry: dict[str, Any] = {**wer_report(rows), **stream_report(rows)}
+            if has_multi_slices:
+                entry["slices"] = manifest_slices_report(rows)
+            entry["items"] = rows
+            results[f"{backend}:{precision}:{mode}"] = entry
     if cli_binary is not None:
         rows, wall_ms = run_transcribe_cli(cli_binary, model, backend, precision, items)
         report = wer_report(rows)
@@ -837,6 +1002,17 @@ def add_corpus_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--preset", choices=tuple(CORPUS_PRESETS), help="Built-in public benchmark (--list-presets)")
     parser.add_argument("--list-presets", action="store_true", help="Print the built-in presets and exit")
     parser.add_argument("--hf-dataset", metavar="REPO", help="Custom un-gated Hugging Face dataset, e.g. org/name")
+    parser.add_argument(
+        "--manifest",
+        default=None,
+        metavar="PATH",
+        help="Locked local benchmark manifest.json (or directory) with SHA-256-verified WAVs and per-clip languages",
+    )
+    parser.add_argument(
+        "--no-verify-sha256",
+        action="store_true",
+        help="Skip per-WAV SHA-256 digest verification when loading --manifest",
+    )
     parser.add_argument("--hf-config", metavar="CFG", default="default", help="Its config (default: default)")
     parser.add_argument("--hf-split", metavar="SPLIT", default="test", help="Its split (default: test)")
     parser.add_argument("--lang", help="Language the custom dataset is scored in (en, de, fr, ...)")
@@ -861,6 +1037,9 @@ def add_corpus_arguments(parser: argparse.ArgumentParser) -> None:
         "--mode", default="batch", choices=EVAL_MODES, help="eval-stream modes; none needs --long-form (default: batch)"
     )
     parser.add_argument(
+        "--jobs", type=int, default=1, help="Parallel eval-stream chunk workers for deterministic scoring (default: 1)"
+    )
+    parser.add_argument(
         "--long-form",
         action="store_true",
         help="Also transcribe every clip with `ane-dictate transcribe` (--cli-binary): the streaming long-audio path",
@@ -877,8 +1056,12 @@ def add_corpus_arguments(parser: argparse.ArgumentParser) -> None:
 
 def spec_from_args(args: argparse.Namespace) -> CorpusSpec:
     """The corpus the arguments name; ValueError unless it is exactly one preset or one custom dataset with --lang."""
-    if (args.preset is None) == (args.hf_dataset is None):
-        raise ValueError("pass exactly one of --preset NAME (see --list-presets) and --hf-dataset REPO")
+    manifest_arg = getattr(args, "manifest", None)
+    chosen_sources = int(args.preset is not None) + int(args.hf_dataset is not None) + int(manifest_arg is not None)
+    if chosen_sources != 1:
+        raise ValueError(
+            "pass exactly one of --preset NAME (see --list-presets), --hf-dataset REPO, and --manifest PATH"
+        )
     if args.preset is not None:
         if args.lang is not None:
             raise ValueError(f"--lang belongs to --hf-dataset; preset {args.preset} is scored in its own language")
@@ -906,8 +1089,9 @@ def run_corpus_args(args: argparse.Namespace) -> int:
     if args.list_presets:
         print(format_presets())
         return 0
+    manifest_arg = getattr(args, "manifest", None)
+    spec: CorpusSpec | None = None
     try:
-        spec = spec_from_args(args)
         modes = _eval_modes(args.mode)
         if not modes and not args.long_form:
             raise ValueError("--mode none transcribes nothing without --long-form")
@@ -921,18 +1105,33 @@ def run_corpus_args(args: argparse.Namespace) -> int:
         cfgs = [f"{args.backend}:{args.precision}:{mode}" for mode in modes]
         cfgs += [f"{args.backend}:{args.precision}:{TRANSCRIBE_MODE}"] if args.long_form else []
         baseline = quality.load_baseline(pathlib.Path(args.compare), cfgs) if args.compare else None
-        items, manifest = prepare_corpus(
-            spec,
-            cache_root=pathlib.Path(args.cache_dir),
-            max_clips=args.max_clips,
-            keep_parquet=args.keep_parquet,
-            parquet=[pathlib.Path(path) for path in args.parquet],
-            text_column=args.text_column,
-        )
+        if manifest_arg is not None and args.preset is None and args.hf_dataset is None:
+            if args.lang is not None:
+                raise ValueError("--lang belongs to --hf-dataset; --manifest carries per-clip languages")
+            manifest_path = pathlib.Path(manifest_arg).expanduser().resolve()
+            items, manifest = load_locked_manifest_items(
+                manifest_path,
+                max_clips=args.max_clips,
+                verify_sha256=not getattr(args, "no_verify_sha256", False),
+            )
+            m_name = str(manifest.get("name") or (manifest_path.parent.name if manifest_path.is_file() else manifest_path.name))
+            spec = CorpusSpec(m_name, "local/manifest", "locked", str(manifest.get("split", "test")), "multi")
+        else:
+            spec = spec_from_args(args)
+            items, manifest = prepare_corpus(
+                spec,
+                cache_root=pathlib.Path(args.cache_dir),
+                max_clips=args.max_clips,
+                keep_parquet=args.keep_parquet,
+                parquet=[pathlib.Path(path) for path in args.parquet],
+                text_column=args.text_column,
+            )
     except (OSError, ValueError) as error:
         print(f"[eval corpus] {error}", file=sys.stderr)
         return 2
 
+    jobs = int(getattr(args, "jobs", 1))
+    chunk_sz = max(32, min(EVAL_CHUNK_CLIPS, -(-len(items) // max(jobs * 2, 1)))) if jobs > 1 else EVAL_CHUNK_CLIPS
     results: dict[str, Any] = evaluate_corpus(
         items,
         binary=args.binary,
@@ -941,6 +1140,8 @@ def run_corpus_args(args: argparse.Namespace) -> int:
         precision=args.precision,
         modes=modes,
         cli_binary=args.cli_binary if args.long_form else None,
+        jobs=jobs,
+        chunk_clips=chunk_sz,
     )
     print(format_corpus_table(f"{spec.name} ({spec.repo} {spec.config}/{spec.split}, {spec.language})", results))
 
@@ -959,12 +1160,19 @@ def run_corpus_args(args: argparse.Namespace) -> int:
         "config": spec.config,
         "split": spec.split,
         "language": spec.language,
-        "text_column": manifest["text_column"],
+        "text_column": manifest.get("text_column"),
         "clips": len(items),
-        "split_complete": bool(manifest["complete"]) and len(items) == len(manifest["clips"]),
+        "split_complete": bool(manifest.get("complete", True)) and len(items) == len(manifest["clips"]),
         "max_clips": args.max_clips,
-        "cache_dir": str(pathlib.Path(args.cache_dir) / spec.name),
+        "cache_dir": (
+            str(pathlib.Path(manifest_arg).expanduser().resolve())
+            if manifest_arg is not None
+            else str(pathlib.Path(args.cache_dir) / spec.name)
+        ),
+        "manifest_sha256": manifest.get("manifest_sha256"),
     }
+    if manifest_arg is None:
+        del results[CORPUS_KEY]["manifest_sha256"]
     if comparison is not None:
         results[quality.COMPARE_KEY] = {"baseline": str(args.compare), "configs": comparison}
     if args.json:
