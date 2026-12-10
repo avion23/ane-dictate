@@ -260,7 +260,8 @@ struct Scratch {
 // Runs the joint network for `hyp` at its frame. The softmax over 8193 logits is only paid for when a token wins,
 // the case whose probability is used.
 Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch &s, size_t lanes,
-                 const HotwordTrie *hotwords, PredictorCache *cache) {
+                 const HotwordTrie *hotwords, PredictorCache *cache,
+                 const std::vector<uint16_t> *disallowed_pieces) {
     if (hyp.stale)
         refresh(d, hyp, lanes, cache);
     constexpr float zero = 0;
@@ -274,6 +275,11 @@ Emission emit_at(const TdtDecoder &d, const float *enc, Hypothesis &hyp, Scratch
         s.dur_logits[di] += d.dur_b[di];
     if (hotwords && !hotwords->empty())
         hotwords->apply_logits(hyp.trie_state, s.logits.data(), vocab + 1);
+    if (disallowed_pieces) {
+        for (const uint16_t id : *disallowed_pieces)
+            if (id < vocab)
+                s.logits[id] = -1e30f;
+    }
     float best = 0;
     vDSP_Length id_at = 0;
     vDSP_maxvi(s.logits.data(), 1, &best, &id_at, vocab + 1);
@@ -385,12 +391,30 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
         switch (language) {
         case Language::de:
         case Language::nl:
-            return false; // "um fünf Uhr", "er is": words
+        case Language::pt: // Portuguese "um" (a/one)
+        case Language::da: // Danish "er" (is/are)
+        case Language::sv: // Swedish "er" (you/your)
+            return false;
         case Language::en:
         case Language::fr:
         case Language::es:
         case Language::it:
         case Language::pl:
+        case Language::ru:
+        case Language::uk:
+        case Language::bg:
+        case Language::el:
+        case Language::cs:
+        case Language::sk:
+        case Language::hu:
+        case Language::ro:
+        case Language::hr:
+        case Language::sl:
+        case Language::fi:
+        case Language::et:
+        case Language::lv:
+        case Language::lt:
+        case Language::mt:
         case Language::detect:
             return true;
         }
@@ -424,8 +448,217 @@ PredictorCache::State predictor_state(const TdtDecoder &d, const PredictorCache:
     return state;
 }
 
+namespace {
+bool is_control_or_byte_piece_allowed(std::string_view raw) {
+    if (raw == "<unk>" || raw == "<pad>" ||
+        (raw.size() >= 4 && raw.rfind("<|", 0) == 0 && raw.compare(raw.size() - 2, 2, "|>") == 0))
+        return true;
+    if (raw.size() == 6 && raw.rfind("<0x", 0) == 0 && raw[5] == '>')
+        return hex_digit(raw[3]) >= 0 && hex_digit(raw[4]) >= 0;
+    return false;
+}
+
+// Decodes one UTF-8 codepoint at `s[i..)`, advancing `i`; returns U+FFFD on malformed sequences.
+uint32_t next_utf8_cp(std::string_view s, size_t &i) {
+    const uint8_t b0 = static_cast<uint8_t>(s[i++]);
+    if (b0 < 0x80)
+        return b0;
+    if ((b0 & 0xE0) == 0xC0 && i < s.size()) {
+        const uint8_t b1 = static_cast<uint8_t>(s[i]);
+        if ((b1 & 0xC0) == 0x80) {
+            ++i;
+            const uint32_t cp = (uint32_t(b0 & 0x1F) << 6) | uint32_t(b1 & 0x3F);
+            return cp >= 0x80 ? cp : 0xFFFDu;
+        }
+        return 0xFFFDu;
+    }
+    if ((b0 & 0xF0) == 0xE0 && i + 1 < s.size()) {
+        const uint8_t b1 = static_cast<uint8_t>(s[i]);
+        const uint8_t b2 = static_cast<uint8_t>(s[i + 1]);
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+            i += 2;
+            const uint32_t cp = (uint32_t(b0 & 0x0F) << 12) | (uint32_t(b1 & 0x3F) << 6) | uint32_t(b2 & 0x3F);
+            return (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) ? cp : 0xFFFDu;
+        }
+        return 0xFFFDu;
+    }
+    if ((b0 & 0xF8) == 0xF0 && i + 2 < s.size()) {
+        const uint8_t b1 = static_cast<uint8_t>(s[i]);
+        const uint8_t b2 = static_cast<uint8_t>(s[i + 1]);
+        const uint8_t b3 = static_cast<uint8_t>(s[i + 2]);
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+            i += 3;
+            const uint32_t cp = (uint32_t(b0 & 0x07) << 18) | (uint32_t(b1 & 0x3F) << 12) |
+                                (uint32_t(b2 & 0x3F) << 6) | uint32_t(b3 & 0x3F);
+            return (cp >= 0x10000 && cp <= 0x10FFFF) ? cp : 0xFFFDu;
+        }
+        return 0xFFFDu;
+    }
+    return 0xFFFDu;
+}
+
+// Exact 25-language bitmask of every non-ASCII codepoint in Parakeet TDT v3's 8,192-piece vocabulary.
+// Under `LanguageMask::all_supported()` (`--lang auto`), all 25 European languages are permitted (0 valid pieces lost);
+// under any active subset (e.g. `en,de,es`), scripts and diacritics outside that subset are masked out in < 0.4 us.
+uint32_t non_ascii_cp_languages(uint32_t cp) {
+    constexpr auto bit = [](Language l) constexpr { return LanguageMask::from_language(l).bits; };
+    constexpr uint32_t DE = bit(Language::de), FR = bit(Language::fr), ES = bit(Language::es);
+    constexpr uint32_t IT = bit(Language::it), NL = bit(Language::nl), PL = bit(Language::pl);
+    constexpr uint32_t PT = bit(Language::pt), RU = bit(Language::ru), UK = bit(Language::uk);
+    constexpr uint32_t BG = bit(Language::bg), EL = bit(Language::el), CS = bit(Language::cs);
+    constexpr uint32_t SK = bit(Language::sk), HU = bit(Language::hu), RO = bit(Language::ro);
+    constexpr uint32_t HR = bit(Language::hr), SL = bit(Language::sl), DA = bit(Language::da);
+    constexpr uint32_t SV = bit(Language::sv), FI = bit(Language::fi), ET = bit(Language::et);
+    constexpr uint32_t LV = bit(Language::lv), LT = bit(Language::lt), MT = bit(Language::mt);
+
+    // Greek script block (U+0370..U+03FF)
+    if (cp >= 0x0370 && cp <= 0x03FF)
+        return EL;
+    // Cyrillic script block (U+0400..U+04FF): Ukrainian-specific letters vs shared RU/UK/BG Cyrillic
+    if (cp >= 0x0400 && cp <= 0x04FF) {
+        if (cp == 0x0404 || cp == 0x0454 || cp == 0x0406 || cp == 0x0456 ||
+            cp == 0x0407 || cp == 0x0457 || cp == 0x0490 || cp == 0x0491)
+            return UK;
+        if (cp == 0x042B || cp == 0x044B || cp == 0x042D || cp == 0x044D || cp == 0x0401 || cp == 0x0451)
+            return RU;
+        return RU | UK | BG;
+    }
+    switch (cp) {
+    case 0x2581: // SentencePiece word boundary
+    case 0x00A3: // £
+    case 0x20AC: // €
+    case 0x00AB: // «
+    case 0x00BB: // »
+    case 0x2013: // –
+    case 0x2014: // —
+    case 0x2018: // ‘
+    case 0x2019: // ’
+    case 0x201C: // “
+    case 0x201D: // ”
+    case 0x2026: // …
+        return LanguageMask::all_bits;
+    case 0x00A1: case 0x00BF: case 0x00D1: case 0x00F1: // ¡ ¿ Ñ ñ
+        return ES;
+    case 0x00DF: case 0x1E9E: // ß ẞ
+        return DE;
+    case 0x00C4: case 0x00E4: // Ä ä
+        return DE | NL | SK | SV | FI | ET;
+    case 0x00D6: case 0x00F6: // Ö ö
+        return DE | NL | HU | SV | FI | ET;
+    case 0x00DC: case 0x00FC: // Ü ü
+        return DE | FR | ES | NL | HU | ET;
+    case 0x00C0: case 0x00E0: // À à
+        return FR | IT | NL | PT | MT;
+    case 0x00C8: case 0x00E8: // È è
+        return FR | IT | NL | MT;
+    case 0x00C9: case 0x00E9: // É é
+        return DE | FR | ES | IT | NL | PT | CS | SK | HU;
+    case 0x00C1: case 0x00E1: // Á á
+        return ES | NL | PT | CS | SK | HU;
+    case 0x00CD: case 0x00ED: // Í í
+        return ES | IT | NL | PT | CS | SK | HU;
+    case 0x00DA: case 0x00FA: // Ú ú
+        return ES | IT | NL | PT | CS | SK | HU;
+    case 0x00D3: case 0x00F3: // Ó ó
+        return ES | IT | NL | PL | PT | CS | SK | HU;
+    case 0x00CC: case 0x00EC: case 0x00D2: case 0x00F2: // Ì ì Ò ò
+        return IT | MT;
+    case 0x00D9: case 0x00F9: // Ù ù
+        return FR | IT | MT;
+    case 0x00CE: case 0x00EE: // Î î
+        return FR | IT | NL | RO;
+    case 0x00CA: case 0x00EA: // Ê ê
+        return FR | NL | PT;
+    case 0x00D4: case 0x00F4: // Ô ô
+        return FR | NL | PT | SK;
+    case 0x00CB: case 0x00EB: case 0x00CF: case 0x00EF: case 0x00DB: case 0x00FB: // Ë ë Ï ï Û û
+        return FR | NL;
+    case 0x00C2: case 0x00E2: // Â â
+        return FR | PT | RO;
+    case 0x00C3: case 0x00E3: // Ã ã
+        return PT;
+    case 0x00D5: case 0x00F5: // Õ õ
+        return PT | ET;
+    case 0x00C5: case 0x00E5: // Å å
+        return DA | SV | FI;
+    case 0x00C6: case 0x00E6: // Æ æ
+        return FR | DA;
+    case 0x00D8: case 0x00F8: // Ø ø
+        return DA;
+    case 0x00C7: case 0x00E7: // Ç ç
+        return FR | PT;
+    case 0x00DD: case 0x00FD: // Ý ý
+        return CS | SK;
+    case 0x0152: case 0x0153: case 0x0178: case 0x00FF: // Œ œ Ÿ ÿ
+        return FR;
+    case 0x0104: case 0x0105: case 0x0118: case 0x0119: // Ą ą Ę ę
+        return PL | LT;
+    case 0x0106: case 0x0107: // Ć ć
+        return PL | HR;
+    case 0x0141: case 0x0142: case 0x0143: case 0x0144: case 0x015A: case 0x015B: case 0x0179: case 0x017A: // Ł ł Ń ń Ś ś Ź ź
+        return PL;
+    case 0x017B: case 0x017C: // Ż ż
+        return PL | MT;
+    case 0x010A: case 0x010B: case 0x0120: case 0x0121: case 0x0126: case 0x0127: // Ċ ċ Ġ ġ Ħ ħ
+        return MT;
+    case 0x0102: case 0x0103: case 0x0218: case 0x0219: case 0x021A: case 0x021B: // Ă ă Ș ș Ț ț
+        return RO;
+    case 0x0150: case 0x0151: case 0x0170: case 0x0171: // Ő ő Ű ű
+        return HU;
+    case 0x010C: case 0x010D: // Č č
+        return CS | SK | HR | SL | LV | LT;
+    case 0x0160: case 0x0161: case 0x017D: case 0x017E: // Š š Ž ž
+        return CS | SK | HR | SL | FI | ET | LV | LT;
+    case 0x010E: case 0x010F: case 0x0147: case 0x0148: case 0x0164: case 0x0165: // Ď ď Ň ň Ť ť
+        return CS | SK;
+    case 0x011A: case 0x011B: case 0x0158: case 0x0159: case 0x016E: case 0x016F: // Ě ě Ř ř Ů ů
+        return CS;
+    case 0x0139: case 0x013A: case 0x013D: case 0x013E: case 0x0154: case 0x0155: // Ĺ ĺ Ľ ľ Ŕ ŕ
+        return SK;
+    case 0x0110: case 0x0111: // Đ đ
+        return HR;
+    case 0x0100: case 0x0101: case 0x0112: case 0x0113: case 0x0122: case 0x0123: // Ā ā Ē ē Ģ ģ
+    case 0x012A: case 0x012B: case 0x0136: case 0x0137: case 0x013B: case 0x013C: // Ī ī Ķ ķ Ļ ļ
+    case 0x0145: case 0x0146: // Ņ ņ
+        return LV;
+    case 0x016A: case 0x016B: // Ū ū
+        return LV | LT;
+    case 0x0116: case 0x0117: case 0x012E: case 0x012F: case 0x0172: case 0x0173: // Ė ė Į į Ų ų
+        return LT;
+    default:
+        return 0;
+    }
+}
+} // namespace
+
+std::vector<uint16_t> build_disallowed_pieces(const std::vector<std::string> &pieces, LanguageMask mask) {
+    std::vector<uint16_t> disallowed;
+    if (mask.empty() || mask == LanguageMask::all_supported())
+        return disallowed;
+    const size_t limit = std::min(pieces.size(), size_t(vocab));
+    for (size_t id = 0; id < limit; ++id) {
+        const std::string_view p = pieces[id];
+        if (is_control_or_byte_piece_allowed(p))
+            continue;
+        bool ok = true;
+        for (size_t i = 0; i < p.size();) {
+            const uint32_t cp = next_utf8_cp(p, i);
+            if (cp < 0x80)
+                continue;
+            if ((non_ascii_cp_languages(cp) & mask.bits) == 0) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok)
+            disallowed.push_back(static_cast<uint16_t>(id));
+    }
+    return disallowed;
+}
+
 std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, size_t lanes,
-                                 const HotwordTrie *hotwords, PredictorCache *cache, const DecodeStart *start) {
+                                 const HotwordTrie *hotwords, PredictorCache *cache, const DecodeStart *start,
+                                 const std::vector<uint16_t> *disallowed_pieces) {
     if (!valid_decoder(d))
         throw std::invalid_argument("parakeet: invalid TDT decoder weights");
     if (t < 0 || (t > 0 && !enc))
@@ -459,7 +692,7 @@ std::vector<Token> decode_greedy(const TdtDecoder &d, const float *enc, int t, s
         hyp.step = start->frame;
     }
     while (hyp.step < t)
-        take(d, hyp, emit_at(d, enc, hyp, scratch, lanes, hotwords, cache), t, hotwords, cache);
+        take(d, hyp, emit_at(d, enc, hyp, scratch, lanes, hotwords, cache, disallowed_pieces), t, hotwords, cache);
     return std::move(hyp.tokens);
 }
 
@@ -526,7 +759,7 @@ bool has_german_or_dutch_markers(const std::vector<std::string> &raw_words) {
 }
 
 std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const std::vector<Token> &tokens,
-                                   Language language) {
+                                   Language language, LanguageMask active_mask) {
     constexpr size_t frame_samples = size_t(hop) * 8; // 1280 samples (80 ms) per encoder frame
     struct RawWord {
         std::string text;
@@ -593,13 +826,17 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
     flush_word();
 
     Language eff_lang = language;
-    if (eff_lang == Language::detect && !raw_words.empty()) {
-        std::vector<std::string> texts;
-        texts.reserve(raw_words.size());
-        for (const auto &rw : raw_words)
-            texts.push_back(rw.text);
-        if (has_german_or_dutch_markers(texts))
-            eff_lang = Language::de;
+    if (eff_lang == Language::detect) {
+        if (const auto single = active_mask.single_language()) {
+            eff_lang = *single;
+        } else if ((active_mask.contains(Language::de) || active_mask.contains(Language::nl)) && !raw_words.empty()) {
+            std::vector<std::string> texts;
+            texts.reserve(raw_words.size());
+            for (const auto &rw : raw_words)
+                texts.push_back(rw.text);
+            if (has_german_or_dutch_markers(texts))
+                eff_lang = active_mask.contains(Language::de) ? Language::de : Language::nl;
+        }
     }
 
     std::vector<Word> words;

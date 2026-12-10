@@ -123,9 +123,14 @@ from ane_weights.policy import (
     ln_is_guarded,
 )
 from ane_weights.safetensors_io import (
+    DERIVED_META_KEY,
+    STAGE_META_KEY,
+    STOCK_SAFETENSORS_NAME,
+    derived_safetensors_metadata,
     link_companion_files,
     load_safetensors_numpy,
     load_vocab,
+    read_safetensors_metadata,
     resolve_safetensors_path,
     save_safetensors_numpy,
     sha256_file,
@@ -364,7 +369,12 @@ class Gate:
 # tighter one below a loss of 43.7, the loss bound above.
 LOSSY_STEP_MAX_LOSS_INCREASE = 1.0
 GATE_PRE_CANONICALIZE = Gate(tolerance=1e-6)
-GATE_POST_DISTILL = Gate(tolerance=0.05, max_loss_increase=LOSSY_STEP_MAX_LOSS_INCREASE)
+MULTILINGUAL_EVAL_LANGS: tuple[str, ...] = ("de", "fr", "es", "it", "nl")
+GATE_POST_DISTILL = Gate(
+    tolerance=0.05,
+    forbid_multilingual_regression=True,
+    max_loss_increase=LOSSY_STEP_MAX_LOSS_INCREASE,
+)
 GATE_CALIBRATION = Gate(
     strict=True,
     forbid_nonspeech_regression=True,
@@ -524,6 +534,7 @@ def build_eval_bundle(
     max_quiet: int = 8,
     max_nonspeech: int = 16,
     audit_speech_clips: int = 2,
+    max_multilingual_per_lang: int = 0,
     trigger_seed: int = 4242,
 ) -> EvalBundle:
     """The deterministic held-out bundle from the cache: a function of the cache contents and the arguments.
@@ -571,9 +582,33 @@ def build_eval_bundle(
         window = embed_in_cold_window(np.asarray(item["audio"], dtype=np.float32), rng, window_s=0.80)[0]
         nonspeech.append(EvalClip(f"trigger_{i}:{item['category']}", EvalSubset.NONSPEECH, window, ""))
 
+    multilingual: list[EvalClip] = []
+    if max_multilingual_per_lang > 0:
+        corpora_root = root / "corpora"
+        for lang in MULTILINGUAL_EVAL_LANGS:
+            cdir = corpora_root / f"mls-{lang}"
+            cman = cdir / "manifest.json"
+            if not cman.is_file():
+                continue
+            raw_clips = json.loads(cman.read_text(encoding="utf-8")).get("clips", [])
+            picked = [
+                e for e in raw_clips
+                if str(e.get("ref", "")).strip() and resolve_manifest_wav(cdir, e["wav"]).is_file()
+            ][:max_multilingual_per_lang]
+            for e in picked:
+                multilingual.append(
+                    EvalClip(
+                        f"mls_{lang}:{e['id']}",
+                        EvalSubset.HUMAN,
+                        read_wav_f32(resolve_manifest_wav(cdir, e["wav"])),
+                        str(e["ref"]),
+                        language=lang,
+                    )
+                )
+
     stress = tuple(np.asarray(c["audio"], dtype=np.float32) for c in build_stress_audio_clips(None))
     return EvalBundle(
-        clips=tuple(human + tts + quiet + nonspeech),
+        clips=tuple(human + multilingual + tts + quiet + nonspeech),
         stress=stress,
         audit_speech=tuple(c.audio for c in human[: max(audit_speech_clips, 0)]),
     )
@@ -1407,7 +1442,7 @@ def evaluate_exported_fitness(
 
 
 class DirtySourceError(ValueError):
-    """The source checkpoint is not a stock one and `allow_dirty_src` was not given."""
+    """The source checkpoint was already modified or derived by an earlier transform/pipeline pass."""
 
 
 @dataclass(frozen=True)
@@ -1440,12 +1475,23 @@ def inspect_source(
     checkpoint = resolve_safetensors_path(Path(src))
     digest = sha256_file(checkpoint)
     reasons: list[str] = []
+    meta = read_safetensors_metadata(checkpoint)
+    if meta.get(DERIVED_META_KEY) == "1":
+        stage_label = meta.get(STAGE_META_KEY, "unknown")
+        reasons.append(f"safetensors metadata marks it as an ane_weights derived checkpoint (stage={stage_label})")
     manifest_path = checkpoint.parent / "patch_manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("output_sha256") == digest:
             steps = ", ".join(step["name"] for step in manifest.get("steps", []))
             reasons.append(f"{manifest_path.name} records it as the output of: {steps or 'no steps'}")
+    for report_rel in (checkpoint.parent / PIPELINE_REPORT, checkpoint.parent.parent / PIPELINE_REPORT):
+        if report_rel.is_file():
+            rep = json.loads(report_rel.read_text(encoding="utf-8"))
+            final_cp = rep.get("final_checkpoint")
+            if final_cp and Path(final_cp).resolve() == checkpoint.parent.resolve():
+                reasons.append(f"{report_rel.name} records it as a pipeline output")
+                break
     bias = weights.get("joint.joint_net.2.bias")
     if expected_blank_bias is not None and bias is not None and bias.ndim == 1 and bias.shape[0] > BLANK_ID:
         blank = float(bias[BLANK_ID])
@@ -1460,9 +1506,26 @@ def inspect_source(
         spread = float(np.std(w64))
         if spread > 0.0 and float(np.max(np.abs(np.mean(w64, axis=0)))) <= 1e-4 * spread:
             reasons.append("the residual-stream nullspace is already centered (a canonicalized checkpoint)")
-    stock = checkpoint.parent / "model.stock.safetensors"
+    stock = checkpoint.parent / STOCK_SAFETENSORS_NAME
     recommended = stock if stock.is_file() and stock.resolve() != checkpoint.resolve() else None
     return SourceInspection(checkpoint, digest, tuple(reasons), recommended)
+
+
+def require_stock_source(
+    src: str | Path,
+    weights: Weights,
+    *,
+    expected_blank_bias: float | None = STOCK_BLANK_BIAS,
+) -> SourceInspection:
+    """Verifies `src` is an unmodified stock checkpoint; raises DirtySourceError unconditionally if not."""
+    inspection = inspect_source(src, weights, expected_blank_bias=expected_blank_bias)
+    if inspection.dirty_reasons:
+        hint = f"; pass {inspection.recommended} instead" if inspection.recommended is not None else ""
+        raise DirtySourceError(
+            f"{inspection.checkpoint} is not a stock checkpoint ({'; '.join(inspection.dirty_reasons)}){hint} — "
+            "always run the full `ane-weights pipeline` from the immutable stock checkpoint"
+        )
+    return inspection
 
 
 # --- configuration and operations -----------------------------------------------------------------------------
@@ -1487,7 +1550,6 @@ class PipelineConfig:
     skip_distill: bool = False
     export_coreml: bool = False
     eval_stream_bin: Path | None = None
-    allow_dirty_src: bool = False
     expected_blank_bias: float | None = STOCK_BLANK_BIAS
     max_abs_blank: float = DEFAULT_MAX_ABS_BLANK
     max_human: int = 12
@@ -1495,6 +1557,7 @@ class PipelineConfig:
     max_quiet: int = 8
     max_nonspeech: int = 16
     audit_speech_clips: int = 2
+    max_multilingual_per_lang: int = 4
     cma_clips: int = 24
     cma_max_evals: int = 600
 
@@ -1517,6 +1580,7 @@ class PipelineConfig:
             "max_quiet",
             "max_nonspeech",
             "audit_speech_clips",
+            "max_multilingual_per_lang",
             "cma_clips",
             "cma_max_evals",
         ):
@@ -1612,6 +1676,7 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
         max_quiet=config.max_quiet,
         max_nonspeech=config.max_nonspeech,
         audit_speech_clips=config.audit_speech_clips,
+        max_multilingual_per_lang=config.max_multilingual_per_lang,
     )
     gauge_clips = build_gauge_clips(cache_root, bundle.stress)
 
@@ -1639,6 +1704,7 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
             ln_guard=guard,
             optimizer_name=config.optimizer,
             post_canonicalize=False,
+            _internal_pipeline_stage=True,
         )
 
     def suppress_breath(weights: Weights, guard: LnGuard) -> tuple[Weights, TransformStepReport]:
@@ -1672,10 +1738,21 @@ def real_pipeline_ops(config: PipelineConfig) -> PipelineOps:
         if not script.is_file():
             raise FileNotFoundError(f"CoreML export needs {script} (a source checkout)")
         out_dir = model_dir / f"coreml_{precision}"
-        cmd = [*export_interpreter(script), "--model", str(model_dir), "--out", str(out_dir)]
+        cmd = [
+            *export_interpreter(script),
+            "--model",
+            str(model_dir),
+            "--out",
+            str(out_dir),
+            "--allow-pipeline-stage",
+        ]
         cmd += ["--precision", precision, "--fast-ane", "--gptq", *export_guard_flags(guard)]
+        if precision == "q4":
+            cmd += ["--q4-policy", "hybrid"]
         if config.corpus_dir is not None:
             cmd += ["--calib-dir", str(config.corpus_dir)]
+        if (cache_root / "neural_tts_train" / "manifest.json").is_file():
+            cmd += ["--calibrate-head", "--cache-dir", str(cache_root)]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"parakeet_coreml.py --precision {precision} failed: {proc.stderr.strip()[-2000:]}")
@@ -1770,9 +1847,17 @@ def _gauge_summary(gauge: TransformStepReport) -> dict[str, Any]:
     }
 
 
-def _save_checkpoint(weights: Weights, companions_from: Path, out_dir: Path) -> Path:
+def _save_checkpoint(
+    weights: Weights,
+    companions_from: Path,
+    out_dir: Path,
+    *,
+    stage: str = "pipeline_final",
+    source_sha256: str | None = None,
+) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_safetensors_numpy(out_dir / "model.safetensors", weights)
+    meta = derived_safetensors_metadata(stage, source_sha256) if source_sha256 else None
+    save_safetensors_numpy(out_dir / "model.safetensors", weights, metadata=meta)
     link_companion_files(companions_from, out_dir)
     return out_dir
 
@@ -1782,20 +1867,14 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
 
     State machine: the state is the accepted (weights, fitness, LayerNorm policy, layer-0 scale). A step builds
     a candidate from the accepted weights, measures it and, through `decide`, either becomes the new state
-    (KEPT) or leaves it untouched (ROLLED_BACK); nothing else writes the state. Raises DirtySourceError for a
-    modified source unless `allow_dirty_src`.
+    (KEPT) or leaves it untouched (ROLLED_BACK); nothing else writes the state. Raises DirtySourceError
+    unconditionally for any modified or derived source checkpoint.
     """
     out_dir = Path(config.out).resolve()
     checkpoint = resolve_safetensors_path(Path(config.src))
     companions = checkpoint.parent
     source_weights = load_safetensors_numpy(checkpoint)
-    inspection = inspect_source(checkpoint, source_weights, expected_blank_bias=config.expected_blank_bias)
-    if inspection.dirty_reasons and not config.allow_dirty_src:
-        hint = f"; use {inspection.recommended}" if inspection.recommended is not None else ""
-        raise DirtySourceError(
-            f"{checkpoint} is not a stock checkpoint ({'; '.join(inspection.dirty_reasons)}){hint}, "
-            "or pass allow_dirty_src / --allow-dirty-src to measure it as the baseline anyway"
-        )
+    inspection = require_stock_source(checkpoint, source_weights, expected_blank_bias=config.expected_blank_bias)
     if ops is None:
         ops = real_pipeline_ops(config)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1946,7 +2025,7 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
     if not config.export_coreml:
         record(Stage.QUANTIZE_AND_EXPORT_COREML, "skipped", Decision.SKIPPED, None, "export_coreml not set",
                time.perf_counter())  # fmt: skip
-        _save_checkpoint(state.weights, companions, final_dir)
+        _save_checkpoint(state.weights, companions, final_dir, stage="pipeline_final", source_sha256=inspection.sha256)
     else:
         t0 = time.perf_counter()
         candidate, clip = optimize_q8_row_clipping(state.weights, whole_matrix_only=True)
@@ -1958,7 +2037,7 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
             state, _ = gated(Stage.QUANTIZE_AND_EXPORT_COREML, "optimize_q8_row_clipping", GATE_Q8_CLIP, candidate,
                           state.ln_guard, state.alpha_l0, t0, clip_details)  # fmt: skip
         del candidate
-        _save_checkpoint(state.weights, companions, final_dir)
+        _save_checkpoint(state.weights, companions, final_dir, stage="pipeline_final", source_sha256=inspection.sha256)
         for precision in EXPORT_PRECISIONS:
             t0 = time.perf_counter()
             step = f"export_{precision}"
@@ -2186,13 +2265,15 @@ def add_pipeline_arguments(ap: argparse.ArgumentParser) -> None:
         help="eval-stream binary: scores the exported bundles and, for comparison, a q8 export of the source",
     )  # fmt: skip
     ap.add_argument(
-        "--allow-dirty-src", action="store_true",
-        help="Accept a source that was already patched, gauged or re-biased as the baseline",
-    )  # fmt: skip
-    ap.add_argument(
         "--max-abs-blank", type=float, default=DEFAULT_MAX_ABS_BLANK,
         help=f"Bound of the head refinement's <blank> offset, at most {DEFAULT_MAX_ABS_BLANK}",
     )  # fmt: skip
+    ap.add_argument(
+        "--eval-multilingual-per-lang",
+        type=int,
+        default=4,
+        help="Cached MLS clips per language (de, fr, es, it, nl) included in the evaluation bundle (default: 4)",
+    )
     ap.add_argument("--cma-clips", type=int, default=24, help="Clips in each of the fit and validation sets")
     ap.add_argument("--cma-evals", type=int, default=600, help="CMA-ES objective evaluations")
     ap.add_argument("--eval-human-clips", type=int, default=12, help="LibriSpeech human clips in the evaluation bundle")
@@ -2226,13 +2307,13 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
         skip_distill=args.skip_distill,
         export_coreml=args.export_coreml,
         eval_stream_bin=_optional_path(args.eval_stream_bin),
-        allow_dirty_src=args.allow_dirty_src,
         max_abs_blank=args.max_abs_blank,
         max_human=args.eval_human_clips,
         max_tts=args.eval_tts_clips,
         max_quiet=args.eval_quiet_clips,
         max_nonspeech=args.eval_nonspeech_clips,
         audit_speech_clips=args.audit_speech_clips,
+        max_multilingual_per_lang=args.eval_multilingual_per_lang,
         cma_clips=args.cma_clips,
         cma_max_evals=args.cma_evals,
     )
@@ -2263,7 +2344,9 @@ __all__ = [
     "GATE_Q8_CLIP",
     "LOSSY_STEP_MAX_LOSS_INCREASE",
     "LAG_BUDGET_S",
+    "MULTILINGUAL_EVAL_LANGS",
     "PIPELINE_REPORT",
+    "require_stock_source",
     "STAGE_ORDER",
     "STOCK_BLANK_BIAS",
     "Decision",

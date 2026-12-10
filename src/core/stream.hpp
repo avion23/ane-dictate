@@ -106,6 +106,7 @@ class LiveStream {
     static constexpr size_t single_bucket_limit = stream_rate * 84 / 10; // 8.4 s (+240 ms pad <= 8.96 s encoder_t112)
     static constexpr size_t timed_context = stream_rate * 22 / 10;       // 2.2 s spoken anchor context
     static constexpr size_t min_bucket_context = stream_rate * 18 / 10;  // 1.8 s fallback anchor context > 8.4 s
+    static constexpr size_t onset_speech_span = stream_rate * 32 / 100; // 320 ms (4 frames) voiced span before unsure word-0 freeze
     static constexpr size_t right_horizon = stream_rate * 24 / 100;     // 240 ms active-speech right context
     // A word the model gives at least fast_confidence, and the word after it too, needs only fast_horizon.
     static constexpr size_t fast_horizon = stream_rate * 12 / 100; // 120 ms

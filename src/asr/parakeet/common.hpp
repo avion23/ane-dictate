@@ -26,6 +26,7 @@ CpuHead load_cpu_head(const std::string &path);
 class ParakeetBackend : public Transcriber {
   public:
     void set_vocab(const std::string &vocab_path) final;
+    void set_active_languages(LanguageMask mask) final;
 
   protected:
     ParakeetBackend(TdtDecoder decoder, std::vector<std::string> pieces);
@@ -42,6 +43,10 @@ class ParakeetBackend : public Transcriber {
     TdtDecoder decoder_;
     std::vector<std::string> pieces_;
     HotwordTrie hotwords_;
+    LanguageMask active_languages_ = LanguageMask::all_supported();
+    std::vector<uint16_t> disallowed_pieces_;
+    Language cached_single_lang_ = Language::detect;
+    std::vector<uint16_t> single_lang_disallowed_;
     PredictorCache predictor_cache_; // of decoder_, kept from one piece to the next
     // The decode of the piece before, which a piece that shares samples with it takes up (resume()): its tokens (in
     // frames of that piece), its length, and the state its decode started from when it took up a piece itself.

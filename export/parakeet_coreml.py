@@ -987,6 +987,16 @@ def main() -> None:
         help="Explicit list of WAV calibration clip paths for GPTQ",
     )
     ap.add_argument(
+        "--from-pipeline",
+        default=None,
+        help="Export the verified final/ checkpoint of an `ane-weights pipeline` output directory (checks ok=true)",
+    )
+    ap.add_argument(
+        "--allow-pipeline-stage",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    ap.add_argument(
         "--no-compile",
         action="store_true",
         help="Write .mlpackage only; skip coremlcompiler & MLComputePlan",
@@ -1023,10 +1033,48 @@ def main() -> None:
     else:
         ln_guard = LnGuard.ALL
 
-    model_dir = Path(os.path.expanduser(args.model)).resolve()
+    from ane_weights.pipeline import PIPELINE_REPORT, DirtySourceError, require_stock_source
+    from ane_weights.safetensors_io import (
+        DERIVED_META_KEY,
+        load_safetensors_numpy,
+        read_safetensors_metadata,
+        resolve_stock_safetensors_path,
+    )
+
+    pipeline_head_calibrated = False
+    if args.from_pipeline:
+        pipe_root = Path(os.path.expanduser(args.from_pipeline)).resolve()
+        rep_path = pipe_root / PIPELINE_REPORT
+        if not rep_path.is_file():
+            sys.exit(f"--from-pipeline missing {rep_path}")
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        if not rep.get("ok"):
+            sys.exit(f"--from-pipeline report {rep_path} has ok={rep.get('ok')!r}; refusing unverified export")
+        model_dir = Path(rep["final_checkpoint"]).resolve()
+        safetensors_path = model_dir / "model.safetensors"
+        pipeline_head_calibrated = any(
+            r.get("stage") == "disfluency_and_head_calibration" and r.get("decision") == "KEPT"
+            for r in rep.get("results", [])
+        )
+    else:
+        raw_model = Path(os.path.expanduser(args.model)).resolve()
+        safetensors_path = resolve_stock_safetensors_path(raw_model)
+        model_dir = raw_model if raw_model.is_dir() else safetensors_path.parent
+        if not args.allow_pipeline_stage:
+            meta = read_safetensors_metadata(safetensors_path)
+            if meta.get(DERIVED_META_KEY) == "1":
+                sys.exit(
+                    f"Refusing to export derived checkpoint {safetensors_path} directly; "
+                    "pass --from-pipeline <pipeline_out_dir> or point --model at clean model.stock.safetensors"
+                )
+            try:
+                require_stock_source(safetensors_path, load_safetensors_numpy(safetensors_path))
+            except DirtySourceError as err:
+                sys.exit(str(err))
+        else:
+            pipeline_head_calibrated = True
     out_dir = Path(os.path.expanduser(args.out)).resolve() if args.out else model_dir / f"coreml_{args.precision}"
 
-    safetensors_path = model_dir / "model.safetensors"
     vocab_path = model_dir / "tokenizer.vocab"
     if not safetensors_path.is_file():
         sys.exit(f"missing {safetensors_path}")
@@ -1117,7 +1165,7 @@ def main() -> None:
                 f"breath_committed={head_calib_report['breath_committed']}, "
                 f"head_cma_committed={head_calib_report['head_cma_committed']})"
             )
-        elif args.precision == "q4" and args.q4_policy == Q4Policy.HYBRID.value:
+        elif args.precision == "q4" and args.q4_policy == Q4Policy.HYBRID.value and not pipeline_head_calibrated:
             gauged = apply_hybrid_q4_gptq_head_gauge(full_weights)
             n_cpu = write_cpu_head_tensors(gauged, cpu_head_path)
             print(

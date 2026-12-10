@@ -78,9 +78,14 @@ struct DecodeStart {
 // for seconds, up to the next pause or the end of the clip. A clip cut from a recording inside speech is therefore
 // decoded from DecodeStart on: from a frame behind a word the clip before it wrote, in the state after that word.
 // A cache filled from another start state is emptied first.
+// Precomputes the sorted token IDs [0, pieces.size()) whose UTF-8 codepoints belong to scripts (Cyrillic, Greek)
+// or Latin diacritics outside the union of active languages in `mask`. Zero per-frame allocation.
+std::vector<uint16_t> build_disallowed_pieces(const std::vector<std::string> &pieces, LanguageMask mask);
+
 std::vector<Token> decode_greedy(const TdtDecoder &decoder, const float *enc, int t, size_t lanes,
                                  const HotwordTrie *hotwords = nullptr, PredictorCache *cache = nullptr,
-                                 const DecodeStart *start = nullptr);
+                                 const DecodeStart *start = nullptr,
+                                 const std::vector<uint16_t> *disallowed_pieces = nullptr);
 
 // Reads the 8192 SentencePiece pieces from tokenizer.vocab.
 std::vector<std::string> read_pieces(const std::string &path);
@@ -92,9 +97,10 @@ std::vector<std::string> read_pieces(const std::string &path);
 // Vocalized hesitations are left out: a word that, without its outer . , ! ? ; : and in ASCII lowercase, is one of
 // uh, uhh, um, umm, hm, hmm, mm, mm-hmm, er, erm, and "yeah" unless the model was sure of it (confidence >= 0.78 and
 // margin >= 0.45; the model also writes it for a breath or a hum). Kept as they are: a word in capitals throughout
-// ("ER", "MM": an abbreviation), and "um" and "er" when `language` is one in which they are words (de, nl).
+// ("ER", "MM": an abbreviation), and "um" and "er" when `language` (or `active_mask` under `Language::detect`)
+// permits de or nl.
 std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const std::vector<Token> &tokens,
-                                   Language language);
+                                   Language language, LanguageMask active_mask = LanguageMask::all_supported());
 
 std::string join_words(const std::vector<Word> &words);
 

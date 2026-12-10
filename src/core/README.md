@@ -9,7 +9,7 @@ Keeping the streaming state machine, pause gating, and sample window math pure C
 ## How
 - **Low-latency `LiveStream` stabilization ([`stream.hpp`](stream.hpp)):**
   - `Phase` FSM (`listening` → `speech` → `paused` → `settled` → `idle`) drops silence/pause ANE duty cycle to `0%` using `-60 dBFS` speech-band VAD and an adaptive noise floor (`10%/s` rise cap).
-  - Stabilizes typed text via LocalAgreement (`active_agreement = 2`, `fast_agreement = 2` at `fast_confidence = 0.85`, `right_horizon = 240 ms`, `fast_horizon = 120 ms`, `word_pause = 300 ms`, `utterance_pause = 900 ms`, `compact_pause = 1.6 s`).
+  - Stabilizes typed text via LocalAgreement (`active_agreement = 2`, `fast_agreement = 2` at `fast_confidence = 0.85`, `onset_speech_span = 320 ms` unsure-only cold-onset language-ID guard, `right_horizon = 240 ms`, `fast_horizon = 120 ms`, `word_pause = 300 ms`, `utterance_pause = 900 ms`, `compact_pause = 1.6 s`).
   - Window length capped at `window_limit = 22 s` (`timed_window_limit = 7.0 s` + anchor context) with inter-word quiet-point trimming.
 - **Explicit buffer ownership ([`sample_window.hpp`](sample_window.hpp)):**
   - `SampleWindow::Mode` (`unbounded` vs `sliding_window`): removes the artificial 5-minute `max_record_samples` cap for socket `START`/`STOP` recordings while keeping live dictation memory bounded by `sliding_window`.
@@ -18,4 +18,4 @@ Keeping the streaming state machine, pause gating, and sample window math pure C
 ## Constraints & Invariants
 - **Pure C++ standard library only:** `audio_io.cpp`, `stream.cpp`, and headers compiled by `ane-dictate-ios` must contain zero macOS-only APIs (`AppKit`, `AudioToolbox`).
 - **Typed text is append-only:** `Agreement` and `LiveStream` never emit synthetic Backspaces.
-- **CLI languages ([`types.hpp`](types.hpp)):** Keeps `en, de, fr, es, it, nl, pl` + `auto` (`detect`) while Parakeet TDT v3 supports 25 European languages; leave at these 7 until explicitly requested.
+- **Active-language bitmask ([`types.hpp`](types.hpp)):** `LanguageMask` (`32`-bit bitset over all `25` Parakeet European languages, supporting `auto`, BCP-47 tags, and comma-separated lists like `en,de,es,pt,ru`) keeps all 8,192 pieces under `auto` and restricts vocabulary decoding exclusively to active scripts/orthographies when a subset is selected.

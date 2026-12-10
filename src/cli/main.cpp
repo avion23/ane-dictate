@@ -224,14 +224,16 @@ Args parse(int argc, char **argv) {
         throw std::runtime_error(a.config.path + ": backend expects parakeet-ane, parakeet-coreml, parakeet-mlx or whistle");
     if (a.config.precision && !dictate::parse_precision(*a.config.precision))
         throw std::runtime_error(a.config.path + ": precision expects q8 or q4");
-    if (a.config.lang && !dictate::parse_language(*a.config.lang))
-        throw std::runtime_error(a.config.path + ": lang expects auto, en, de, fr, es, it, nl or pl");
+    if (a.config.lang && !dictate::LanguageMask::parse(*a.config.lang))
+        throw std::runtime_error(a.config.path + ": lang expects auto or comma-separated en,de,fr,es,it,nl,pl");
     if (!a.explicit_no_hotkey && a.config.hotkey)
         a.hotkeys = *a.config.hotkey;
     if (a.lang.empty() && a.command != Command::stop && a.config.lang)
         a.lang = *a.config.lang;
-    if (!a.lang.empty() && !dictate::parse_language(a.lang))
-        throw Usage("--lang expects auto, en, de, fr, es, it, nl or pl");
+    if (a.command == Command::stop && !a.lang.empty() && !dictate::parse_language(a.lang))
+        throw Usage("--lang for stop expects auto, en, de, fr, es, it, nl or pl");
+    if (!a.lang.empty() && !dictate::LanguageMask::parse(a.lang))
+        throw Usage("--lang expects auto or comma-separated en,de,fr,es,it,nl,pl");
     if (spec->options & backend) {
         const auto has_coreml_bundle = [](const fs::path &root, const char *prec) {
             const fs::path cdir = root / (std::string("coreml_") + prec);
@@ -436,8 +438,10 @@ int transcribe(const Args &a) {
                               !env_or("ANE_DICTATE_PRECISION", "").empty() ||
                               !env_or("ANE_DICTATE_MODEL", "").empty() ||
                               !env_or("ANE_DICTATE_VOCAB", "").empty();
-    const bool use_daemon = plain && !env_override && a.backend_name.empty() && a.precision_name.empty() &&
-                            !a.explicit_model && !a.explicit_vocab;
+    const auto mask = *dictate::LanguageMask::parse(lang);
+    const bool single_or_auto = lang.find(',') == std::string::npos;
+    const bool use_daemon = plain && single_or_auto && !env_override && a.backend_name.empty() &&
+                            a.precision_name.empty() && !a.explicit_model && !a.explicit_vocab;
     if (use_daemon) {
         if (const auto text = daemon_transcript(a, a.inputs.front(), lang)) {
             print(*text);
@@ -451,10 +455,12 @@ int transcribe(const Args &a) {
     options.output = a.output;
     options.output_dir = a.output_dir;
     options.quiet = a.quiet;
-    options.language = *dictate::parse_language(lang);
+    options.language = mask.primary_or_detect();
+    options.active_languages = mask;
     // Before the model is loaded: a mistyped path fails at once.
     const auto jobs = dictate::plan_batch(options);
     const auto transcriber = dictate::make_transcriber(a.backend, a.model, a.precision);
+    transcriber->set_active_languages(mask);
     if (!a.vocab.empty())
         transcriber->set_vocab(a.vocab);
     return dictate::run_batch(options, jobs, *transcriber);
@@ -477,11 +483,12 @@ int main(int argc, char **argv) try {
     case Command::doctor:
         doctor(a);
         return 0;
-    case Command::serve:
-        dictate::serve({a.backend, a.precision, a.model, a.socket,
-                        *dictate::parse_language(a.lang.empty() ? "auto" : a.lang), a.hotkeys,
-                        a.config.max_minutes.value_or(0), a.vocab});
+    case Command::serve: {
+        const auto mask = *dictate::LanguageMask::parse(a.lang.empty() ? "auto" : a.lang);
+        dictate::serve({a.backend, a.precision, a.model, a.socket, mask.primary_or_detect(), a.hotkeys,
+                        a.config.max_minutes.value_or(0), a.vocab, mask});
         return 0;
+    }
     case Command::start:
         call(a, "START");
         return 0;

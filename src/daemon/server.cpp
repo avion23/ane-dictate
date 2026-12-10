@@ -613,6 +613,7 @@ void serve(const ServeOptions &options) {
     const Fd lock = ipc::claim(options.socket);
     const auto t = Clock::now();
     const auto transcriber = make_transcriber(options.backend, options.model, options.precision);
+    transcriber->set_active_languages(options.active_languages);
     if (!options.vocab.empty())
         transcriber->set_vocab(options.vocab);
     std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), ms_since(t));

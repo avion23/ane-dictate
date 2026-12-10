@@ -721,6 +721,13 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
     // precedes it. Once the model itself confirms >= word_pause of wordless audio after the final word, hold_words
     // drops to 0 so the final word is never trapped pending in noisy environments.
     size_t effective_hold = model_word_paused ? 0 : hold_words;
+    // Cold-onset language-ID guard: when silent pre-roll triggered a tick before 320 ms (4 frames) of actual voiced
+    // speech from word 0's start has arrived and word 0+1 are not already high-confidence (`sure(0)`), keep word 0
+    // tentative on the HUD so 1-syllable cold-BOS ambiguities never freeze in the wrong language; 0 ms steady-state lag.
+    if (active_speech_ && !model_word_paused && agreement_.committed.empty() && !timed.empty() && !sure(0) &&
+        timed.front().end_sample > 0 && window_len < timed.front().start_sample + onset_speech_span) {
+        effective_hold = std::max(effective_hold, timed.size());
+    }
     if (active_speech_ && !model_word_paused && window_len > right_horizon) {
         const size_t cutoff = window_len - right_horizon;
         const size_t fast_cutoff = window_len - fast_horizon;

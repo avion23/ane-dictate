@@ -9,8 +9,8 @@
 
 namespace whistle {
 using dictate::Language;
-using dictate::language_codes;
-inline constexpr size_t text_vocab = 8192, vocab = text_vocab + language_codes.size();
+using dictate::whistle_language_count;
+inline constexpr size_t text_vocab = 8192, vocab = text_vocab + whistle_language_count;
 
 // Reads an entire binary file in one bulk read; throws std::runtime_error on I/O failure.
 std::string read_binary(const std::string &path);

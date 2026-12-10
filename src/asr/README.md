@@ -12,7 +12,7 @@ Separates encoder execution (raw private ANE MIL, public CoreML ANE, MLX GPU, or
   - `parakeet-ane`: macOS-only direct MILBlob v2 / `_ANEClient` runtime (`0%` GPU, `pread` from `model.safetensors`, `~1.4 GB` RSS, `~12 s` compile on boot).
   - `parakeet-mlx`: GPU Metal runtime (`0.3 s` cold boot for short one-shot CLI tasks).
 - **Precision contract:** `Precision` supports **`q8` and `q4` only** (FP16-only CoreML export removed).
-- **NEON SDOT INT8 decoder (`int8_gemv.cpp` + `parakeet/tdt_decoder.cpp`):** Per-row symmetric INT8 matrix-vector multiply stays in Apple Silicon P-core L2 (`12–18 MB`), cutting autoregressive decode latency **3.6×** over unquantized CPU/GPU dispatch.
+- **NEON SDOT INT8 decoder & active-script vocabulary mask (`int8_gemv.cpp` + `parakeet/tdt_decoder.cpp`):** Per-row symmetric INT8 matrix-vector multiply stays in Apple Silicon P-core L2 (`12–18 MB`), cutting autoregressive decode latency **3.6×**, while `build_disallowed_pieces(pieces, LanguageMask)` precomputes disallowed token IDs (`0` per-frame allocations) to mask Cyrillic, Greek, and inactive-language diacritics (`-1e30f`) before `vDSP_maxvi`.
 - **Hotwords (`parakeet/vocab_config.hpp` + `parakeet/hotwords.hpp`):** Cold-path plain-text/JSON vocabulary parsing (`vocab_config.cpp`) cleanly split from the zero-allocation flat Aho-Corasick BPE trie (`hotwords.cpp`) with `-6.0` / `-8.0` blank acoustic-plausibility gates + canonical `spoken -> replacement` post-normalization.
 
 ## Constraints & Invariants

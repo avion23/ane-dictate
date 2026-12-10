@@ -1597,6 +1597,43 @@ int main() {
                "quiet dropoff: -34 dBFS speech wakes Phase::paused and settles cleanly");
     }
 
+    {
+        // Cold-onset language-ID stability guard: when agreement_.committed is empty, a 2-syllable onset (< 480 ms
+        // of spoken span from word 0's start) stays tentative on the HUD rather than freezing a wrong-language word 0,
+        // then commits as soon as spoken span >= 480 ms (or immediately on a pause/stop).
+        LiveStream ls;
+        std::vector<float> audio(stream_rate * 2, 0.f);
+        for (size_t i = stream_rate / 2; i < stream_rate * 3 / 2; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 520.0f * float(i) / float(stream_rate));
+        std::string settled;
+        // 500 ms silent pre-roll + 160..240 ms unsure speech (window_len = 740 ms, spoken span = 240 ms < 320 ms):
+        const size_t w_early1 = stream_rate / 2 + stream_rate * 16 / 100;
+        const size_t w_early2 = stream_rate / 2 + stream_rate * 24 / 100;
+        const std::vector<Word> wrong_lang{
+            {"Who", stream_rate / 2, stream_rate / 2 + stream_rate * 10 / 100, 0.72f},
+            {"is", stream_rate / 2 + stream_rate * 10 / 100, stream_rate / 2 + stream_rate * 22 / 100, 0.70f},
+        };
+        auto plan = ls.plan_tick(audio.data(), w_early1, settled);
+        expect(ls.apply_words(audio.data(), w_early1, wrong_lang, plan.hold_words), "", "onset-guard: tick 1 pending");
+        plan = ls.plan_tick(audio.data(), w_early2, settled);
+        expect(ls.apply_words(audio.data(), w_early2, wrong_lang, plan.hold_words), "",
+               "onset-guard: 240 ms unsure spoken span stays tentative on HUD and does NOT freeze wrong-language word 0");
+        expect(ls.hud_pending(), "Who is", "onset-guard: tentative words remain live on HUD");
+        // At 560 ms spoken span (>= 320 ms), acoustic LID resolves French 'Où est-ce que' cleanly:
+        const size_t w_stabilized = stream_rate / 2 + stream_rate * 56 / 100;
+        const std::vector<Word> french{
+            {"O\xC3\xB9", stream_rate / 2, stream_rate / 2 + stream_rate * 18 / 100, 0.95f},
+            {"est-ce", stream_rate / 2 + stream_rate * 18 / 100, stream_rate / 2 + stream_rate * 38 / 100, 0.95f},
+            {"que", stream_rate / 2 + stream_rate * 38 / 100, w_stabilized, 0.90f},
+        };
+        plan = ls.plan_tick(audio.data(), w_stabilized, settled);
+        expect(ls.apply_words(audio.data(), w_stabilized, french, plan.hold_words), "", "onset-guard: French run 1");
+        const size_t w_commit = w_stabilized + stream_rate * 8 / 100;
+        plan = ls.plan_tick(audio.data(), w_commit, settled);
+        expect(ls.apply_words(audio.data(), w_commit, french, plan.hold_words), "O\xC3\xB9 est-ce",
+               "onset-guard: stabilized French prefix commits cleanly once >= 480 ms spoken");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

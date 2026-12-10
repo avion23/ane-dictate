@@ -488,11 +488,16 @@ def run_cma_es_args(args: argparse.Namespace) -> int:
     """Refines the decoder head as described by parsed `add_cma_es_arguments` arguments; returns the exit code."""
     from ane_weights.raw_weights import DEFAULT_CONTROL_PIECES, resolve_piece_ids
     from ane_weights.safetensors_io import (
+        DERIVED_META_KEY,
+        STAGE_META_KEY,
+        derived_safetensors_metadata,
         link_companion_files,
         load_safetensors_numpy,
         load_vocab,
-        resolve_safetensors_path,
+        read_safetensors_metadata,
+        resolve_stock_safetensors_path,
         save_safetensors_numpy,
+        sha256_file,
     )
 
     ane_ln = LnGuard(args.ane_ln) if args.ane_ln is not None else None
@@ -501,7 +506,17 @@ def run_cma_es_args(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).expanduser().resolve()
     if out_dir == src:
         raise ValueError("Refusing to overwrite the source checkpoint directory")
-    weights = load_safetensors_numpy(resolve_safetensors_path(src))
+    src_st = resolve_stock_safetensors_path(src)
+    src_meta = read_safetensors_metadata(src_st)
+    if src_meta.get(DERIVED_META_KEY) == "1":
+        from ane_weights.pipeline import DirtySourceError
+
+        raise DirtySourceError(
+            f"{src_st} was already derived by ane_weights (stage={src_meta.get(STAGE_META_KEY, 'unknown')}); "
+            "use `ane-weights pipeline` from the stock checkpoint instead"
+        )
+    src_sha256 = sha256_file(src_st)
+    weights = load_safetensors_numpy(src_st)
     pieces = load_vocab(src)
     token_ids = tuple(resolve_piece_ids(pieces, DEFAULT_CONTROL_PIECES).values())[: MAX_HEAD_DIM - 8]
     space = HeadParamSpace(
@@ -538,7 +553,11 @@ def run_cma_es_args(args: argparse.Namespace) -> int:
         f"val norm WER {outcome.val_before.norm_wer_pct:.3f}%->{outcome.val_after.norm_wer_pct:.3f}%"
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_safetensors_numpy(out_dir / "model.safetensors", space.apply(weights, outcome.x))
+    save_safetensors_numpy(
+        out_dir / "model.safetensors",
+        space.apply(weights, outcome.x),
+        metadata=derived_safetensors_metadata("cma_es_head", src_sha256),
+    )
     link_companion_files(src, out_dir)
     if args.json:
         jp = Path(args.json).expanduser().resolve()

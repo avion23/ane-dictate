@@ -27,10 +27,18 @@ inline std::string_view trim(std::string_view s) {
 }
 enum class Backend : uint8_t { parakeet_ane, parakeet_coreml, parakeet_mlx, whistle };
 enum class Precision : uint8_t { q8, q4 };
-enum class Language : uint8_t { en, de, fr, es, it, nl, pl, detect };
+enum class Language : uint8_t {
+    en, de, fr, es, it, nl, pl,
+    pt, ru, uk, bg, el, cs, sk, hu, ro, hr, sl, da, sv, fi, et, lv, lt, mt,
+    detect
+};
 
-// Parakeet TDT v3 supports 25 European languages; the CLI exposes these 7 until users request more.
-inline constexpr std::array<std::string_view, 7> language_codes{"en", "de", "fr", "es", "it", "nl", "pl"};
+// All 25 European languages supported natively by Parakeet TDT 0.6B v3 (first 7 match Whistle's tag table).
+inline constexpr size_t whistle_language_count = 7;
+inline constexpr std::array<std::string_view, 25> language_codes{
+    "en", "de", "fr", "es", "it", "nl", "pl",
+    "pt", "ru", "uk", "bg", "el", "cs", "sk", "hu", "ro", "hr", "sl", "da", "sv", "fi", "et", "lv", "lt", "mt"
+};
 
 inline constexpr size_t sample_rate = audio::sample_rate;
 // Every backend transcribes at most this much audio in one pass (backends with tighter buckets may chunk earlier).
@@ -68,11 +76,82 @@ inline std::optional<Precision> parse_precision(std::string_view name) {
 }
 
 inline std::optional<Language> parse_language(std::string_view code) {
+    code = trim(code);
     if (code == "auto")
         return Language::detect;
+    // Accept primary ISO 639-1 subtag of BCP-47 tags such as "de_DE" or "es-419".
+    if (const size_t sep = code.find_first_of("_- "); sep != std::string_view::npos)
+        code = code.substr(0, sep);
     for (size_t i = 0; i < language_codes.size(); ++i)
         if (code == language_codes[i])
             return Language(i);
     return std::nullopt;
 }
+
+// Compact 32-bit bitset over all 25 supported ISO 639-1 European languages.
+// Under `--lang auto` (`all_supported()`), all 25 languages and scripts (Latin, Cyrillic, Greek) are active;
+// when a user or keyboard specifies an active subset (e.g. `en,de,es`), all inactive scripts/diacritics are masked.
+struct LanguageMask {
+    uint32_t bits = all_bits;
+    static constexpr uint32_t all_bits = (uint32_t(1) << language_codes.size()) - 1u;
+
+    static constexpr LanguageMask all_supported() { return {all_bits}; }
+
+    static constexpr LanguageMask from_language(Language lang) {
+        if (lang == Language::detect || size_t(lang) >= language_codes.size())
+            return all_supported();
+        return {uint32_t(1) << uint32_t(lang)};
+    }
+
+    constexpr bool empty() const { return bits == 0; }
+
+    constexpr bool contains(Language lang) const {
+        if (lang == Language::detect)
+            return bits == all_bits;
+        if (size_t(lang) >= language_codes.size())
+            return false;
+        return (bits & (uint32_t(1) << uint32_t(lang))) != 0;
+    }
+
+    constexpr std::optional<Language> single_language() const {
+        if (bits == 0 || (bits & (bits - 1u)) != 0)
+            return std::nullopt;
+        for (size_t i = 0; i < language_codes.size(); ++i)
+            if (bits == (uint32_t(1) << i))
+                return Language(i);
+        return std::nullopt;
+    }
+
+    constexpr Language primary_or_detect() const {
+        const auto single = single_language();
+        return single ? *single : Language::detect;
+    }
+
+    constexpr bool operator==(LanguageMask other) const { return bits == other.bits; }
+    constexpr bool operator!=(LanguageMask other) const { return bits != other.bits; }
+
+    // Parses "auto" or a comma-separated list of supported codes ("de", "en,de,es,pt,ru", "de_DE,en_US").
+    static std::optional<LanguageMask> parse(std::string_view spec) {
+        spec = trim(spec);
+        if (spec.empty())
+            return std::nullopt;
+        if (spec == "auto")
+            return all_supported();
+        uint32_t acc = 0;
+        for (size_t at = 0; at <= spec.size();) {
+            const size_t comma = spec.find(',', at);
+            const std::string_view part = trim(spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at));
+            if (part.empty())
+                return std::nullopt;
+            const auto lang = parse_language(part);
+            if (!lang)
+                return std::nullopt;
+            acc |= from_language(*lang).bits;
+            if (comma == std::string_view::npos)
+                break;
+            at = comma + 1;
+        }
+        return acc ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
+    }
+};
 } // namespace dictate

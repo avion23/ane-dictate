@@ -2444,6 +2444,87 @@ void test_coreml_medium_bucket_plan() {
     check(!coreml_loads_medium_bucket(CoreMLBuckets::large_only, {112, 64, 32}),
           "large bucket alone loads no medium instance");
 }
+
+void test_active_language_script_mask() {
+    using dictate::Language;
+    using dictate::LanguageMask;
+    check(dictate::language_codes.size() == 25, "all 25 Parakeet European languages supported");
+    check(LanguageMask::parse("auto") == LanguageMask::all_supported(), "auto mask parses to all 25");
+    check(!LanguageMask::parse("").has_value() && !LanguageMask::parse("en,zz").has_value(), "invalid masks rejected");
+    const auto ru_pt_el = LanguageMask::parse("ru, pt_BR, el_GR");
+    check(ru_pt_el.has_value() && ru_pt_el->contains(Language::ru) && ru_pt_el->contains(Language::pt) &&
+              ru_pt_el->contains(Language::el) && !ru_pt_el->contains(Language::de),
+          "Russian, Portuguese, and Greek parse cleanly in 25-language mask");
+    const auto en_de = LanguageMask::parse("en_US, de_DE");
+    check(en_de.has_value() && en_de->contains(Language::en) && en_de->contains(Language::de) &&
+              !en_de->contains(Language::es) && !en_de->single_language().has_value(),
+          "BCP-47 comma list parses cleanly");
+    const auto only_es = LanguageMask::parse("es-419");
+    check(only_es.has_value() && only_es->single_language() == Language::es, "single BCP-47 tag resolves to Language::es");
+
+    std::vector<std::string> pieces(size_t(pk::vocab), "\xE2\x96\x81" "ok");
+    pieces[7] = "\xE2\x96\x81\xD0\xBC\xD0\xB8\xD1\x80"; // ▁мир (Cyrillic RU/BG)
+    pieces[9] = "\xE2\x96\x81\xCE\xBA\xCF\x8C\xCF\x83"; // ▁κόσ (Greek EL)
+    pieces[11] = "\xE2\x96\x81\xC5\x99\xC4\x9B";        // ▁řě (Czech CS)
+    pieces[13] = "\xE2\x96\x81" "gr\xC3\xBC\xC3\x9F";   // ▁grüß (German DE)
+    pieces[15] = "\xE2\x96\x81" "ni\xC3\xB1" "o";       // ▁niño (Spanish ES)
+    pieces[17] = "\xE2\x96\x81" "g\xC5\x82" "os";       // ▁głos (Polish PL)
+    pieces[19] = "\xE2\x96\x81" "hello";                // ▁hello (ASCII)
+
+    const auto has_id = [](const std::vector<uint16_t> &v, uint16_t id) {
+        return std::binary_search(v.begin(), v.end(), id);
+    };
+    const auto dis_all25 = pk::build_disallowed_pieces(pieces, LanguageMask::all_supported());
+    check(dis_all25.empty(), "all_supported (25 languages) masks 0 valid pieces");
+
+    const auto dis_ru = pk::build_disallowed_pieces(pieces, LanguageMask::from_language(Language::ru));
+    check(!has_id(dis_ru, 7) && has_id(dis_ru, 9) && has_id(dis_ru, 13) && !has_id(dis_ru, 19),
+          "Russian mask keeps Cyrillic + ASCII and bans Greek/German");
+
+    const auto dis_ios6 = pk::build_disallowed_pieces(pieces, *LanguageMask::parse("en,de,fr,es,it,nl"));
+    check(has_id(dis_ios6, 7) && has_id(dis_ios6, 9) && has_id(dis_ios6, 11) && has_id(dis_ios6, 17) &&
+              !has_id(dis_ios6, 13) && !has_id(dis_ios6, 15),
+          "6-language iOS mask bans Cyrillic, Greek, Czech, and Polish while keeping DE/ES");
+
+    const auto dis_en = pk::build_disallowed_pieces(pieces, LanguageMask::from_language(Language::en));
+    check(has_id(dis_en, 13) && has_id(dis_en, 15) && has_id(dis_en, 17) && !has_id(dis_en, 19),
+          "English-only mask bans all foreign diacritic pieces while keeping ASCII");
+
+    // End-to-end decoder masking using feature_decoder()'s active rows {7, 9, 11}:
+    // slot 7 = Cyrillic, slot 9 = German, slot 11 = ASCII English.
+    std::vector<std::string> dec_pieces(size_t(pk::vocab), "\xE2\x96\x81" "ok");
+    dec_pieces[7] = "\xE2\x96\x81\xD0\xBC\xD0\xB8\xD1\x80"; // ▁мир (Cyrillic)
+    dec_pieces[9] = "\xE2\x96\x81" "gr\xC3\xBC\xC3\x9F";   // ▁grüß (German)
+    dec_pieces[11] = "\xE2\x96\x81" "hello";               // ▁hello (ASCII)
+    CannedBackend backend(feature_decoder(), dec_pieces);
+    backend.enc.assign(1 * pk::joint_dim, 0.f);
+    set_frame(backend.enc, 0, 7, {{9, 2.0f}, {11, 4.0f}});
+    backend.valid_t = 1;
+    const std::vector<float> clip(dictate::sample_rate, 0.f);
+    backend.set_active_languages(*LanguageMask::parse("en,de"));
+    const auto w_de = backend.words(clip, Language::detect);
+    check(w_de.size() == 1 && w_de[0].text == "gr\xC3\xBC\xC3\x9F",
+          "decoder masks Cyrillic winner and emits German runner-up when en,de active");
+    backend.set_active_languages(LanguageMask::from_language(Language::en));
+    const auto w_en = backend.words(clip, Language::detect);
+    check(w_en.size() == 1 && w_en[0].text == "hello",
+          "decoder masks both Cyrillic and German pieces when only English is active");
+
+    // Real tokenizer.vocab audit when installed on developer machine.
+    const auto home = std::getenv("HOME");
+    if (home) {
+        const auto vocab_file = std::filesystem::path(home) /
+                                "Library/Application Support/ane-dictate/parakeet/tokenizer.vocab";
+        if (std::filesystem::is_regular_file(vocab_file)) {
+            const auto real_pieces = pk::read_pieces(vocab_file.string());
+            const auto real_all25 = pk::build_disallowed_pieces(real_pieces, LanguageMask::all_supported());
+            const auto real_ios6 = pk::build_disallowed_pieces(real_pieces, *LanguageMask::parse("en,de,fr,es,it,nl"));
+            const auto real_en = pk::build_disallowed_pieces(real_pieces, LanguageMask::from_language(Language::en));
+            check(real_all25.empty() && real_ios6.size() >= 1600 && real_en.size() > real_ios6.size(),
+                  "real 8192-piece vocab keeps all 8192 pieces under 25-lang auto and masks >1600 under 6-lang iOS");
+        }
+    }
+}
 } // namespace
 
 // Runs every test, or only the one named by the first argument.
@@ -2480,6 +2561,7 @@ int main(int argc, char **argv) {
         {"coreml_bundle_resolution", test_coreml_bundle_resolution},
         {"warm_seam_resume", test_warm_seam_resume},
         {"coreml_medium_bucket_plan", test_coreml_medium_bucket_plan},
+        {"active_language_script_mask", test_active_language_script_mask},
     };
     int failed = 0;
     for (const auto &[name, test] : tests) {

@@ -332,6 +332,7 @@ int main(int argc, char **argv) {
         std::string model_dir, vocab_path;
         std::vector<Mode> modes{Mode::live};
         Language lang = Language::detect;
+        LanguageMask lang_mask = LanguageMask::all_supported();
         std::vector<std::string> wavs;
 
         for (int i = 1; i < argc; ++i) {
@@ -351,10 +352,11 @@ int main(int argc, char **argv) {
             } else if (arg == "--mode" && i + 1 < argc) {
                 modes = parse_modes(argv[++i]);
             } else if (arg == "--lang" && i + 1 < argc) {
-                const auto l = parse_language(argv[++i]);
-                if (!l)
+                const auto m = LanguageMask::parse(argv[++i]);
+                if (!m)
                     throw std::invalid_argument("unknown language");
-                lang = *l;
+                lang_mask = *m;
+                lang = m->primary_or_detect();
             } else if (arg == "--vocab" && i + 1 < argc) {
                 vocab_path = argv[++i];
             } else if (!arg.empty() && arg[0] != '-') {
@@ -371,6 +373,7 @@ int main(int argc, char **argv) {
 
         const auto load_start = Clock::now();
         const auto transcriber = make_transcriber(backend, model_dir, precision);
+        transcriber->set_active_languages(lang_mask);
         if (!vocab_path.empty())
             transcriber->set_vocab(vocab_path);
         const double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - load_start).count();

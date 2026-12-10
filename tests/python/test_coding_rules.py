@@ -224,9 +224,28 @@ def test_release_manifests_declare_one_version() -> None:
     )
 
 
+def test_cohere_package_is_leaf_only_inverted_tree() -> None:
+    """Enforces Step 4.2/4.5 on python/ane_weights/cohere/: leaf-only files, pure re-export __init__.py, no utils."""
+    import ast
+
+    cohere_dir = REPO_ROOT / "python" / "ane_weights" / "cohere"
+    assert cohere_dir.is_dir(), "python/ane_weights/cohere/ module folder missing"
+    banned_names = {"utils.py", "helpers.py", "common.py", "misc.py"}
+    py_files = [p.name for p in cohere_dir.glob("*.py")]
+    assert not (set(py_files) & banned_names), f"Forbidden grab-bag file in cohere/: {set(py_files) & banned_names}"
+    init_tree = ast.parse((cohere_dir / "__init__.py").read_text(encoding="utf-8"))
+    for node in init_tree.body:
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        assert isinstance(node, (ast.ImportFrom, ast.Assign)), (
+            f"python/ane_weights/cohere/__init__.py must only declare and re-export, found {type(node).__name__}"
+        )
+
+
 def main() -> int:
     checks = [
         test_coding_rules_doc_exists,
+        test_cohere_package_is_leaf_only_inverted_tree,
         test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests,
         test_physical_module_dag_has_zero_upward_includes,
         test_ios_shared_ane_layer_has_zero_private_ane_symbols,

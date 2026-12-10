@@ -459,6 +459,8 @@ Transcript Decoder::decode(const float *embeddings, size_t frames, Language lang
         if (logits)
             std::copy_n(logits_, vocab, logits + pos * vocab);
         if (!pos) {
+            if (language != Language::detect && size_t(language) >= whistle_language_count)
+                throw std::invalid_argument("whistle supports only en, de, fr, es, it, nl, pl, or auto");
             const auto tag = language == Language::detect
                                  ? size_t(std::max_element(logits_ + text_vocab, logits_ + vocab) - logits_)
                                  : text_vocab + size_t(language);

@@ -219,7 +219,7 @@ def test_optional_fitness_axes_cost_only_when_measured() -> None:
 
 def test_calibration_gate_guards_multilingual_and_severe_noise() -> None:
     assert GATE_CALIBRATION.forbid_multilingual_regression and GATE_CALIBRATION.forbid_severe_noise_regression
-    assert not GATE_POST_DISTILL.forbid_multilingual_regression and not pipeline.Gate().forbid_severe_noise_regression
+    assert GATE_POST_DISTILL.forbid_multilingual_regression and not pipeline.Gate().forbid_severe_noise_regression
     ref = _fit(multilingual_norm_wer_pct=9.0, severe_noise_norm_wer_pct=12.0)
     # English gets much better, German a little worse: a higher fitness, and still not a calibration to keep.
     traded = dataclasses.replace(ref, live_norm_wer_pct=0.5, multilingual_norm_wer_pct=9.5)
@@ -239,7 +239,7 @@ def test_calibration_gate_guards_multilingual_and_severe_noise() -> None:
     )
     assert decide(GATE_CALIBRATION, _fit(live_norm_wer_pct=1.5), ref)[0] is Decision.KEPT
     # Gates without the flags judge such a candidate by fitness and loss alone.
-    assert decide(GATE_POST_DISTILL, traded, ref)[0] is Decision.KEPT
+    assert decide(GATE_POST_DISTILL, traded, ref) == (Decision.ROLLED_BACK, "multilingual WER 9.000% -> 9.500%")
     assert decide(pipeline.Gate(strict=True), traded, ref)[0] is Decision.KEPT
     assert decide(pipeline.Gate(strict=True, forbid_multilingual_regression=True), traded, ref)[0] is (
         Decision.ROLLED_BACK
@@ -1388,17 +1388,28 @@ def test_pipeline_refuses_a_modified_source(tmp_path: Path) -> None:
     assert patched.recommended == src / "model.stock.safetensors"
     config = PipelineConfig(src=src, out=tmp_path / "out", skip_distill=True)
     harness = _Harness(weights, [_fit()])
-    with pytest.raises(DirtySourceError, match=r"patch_manifest\.json.*model\.stock\.safetensors.*--allow-dirty-src"):
+    with pytest.raises(DirtySourceError, match=r"patch_manifest\.json.*model\.stock\.safetensors"):
         run_finetune_pipeline(config, harness.ops())
     assert harness.calls == [] and not (tmp_path / "out").exists()  # refused before anything ran or was written
     assert cli.main(["pipeline", "--src", str(src), "--out", str(tmp_path / "out"), "--skip-distill"]) == 2
-    # The stock file itself is clean: the manifest describes another file.
+    # The stock file itself is clean: the manifest describes another file, and resolve_stock_safetensors_path picks it.
+    from ane_weights.safetensors_io import read_safetensors_metadata, resolve_stock_safetensors_path
+
+    assert resolve_stock_safetensors_path(src) == src / "model.stock.safetensors"
     assert pipeline.inspect_source(src / "model.stock.safetensors", weights).recommended is None
     (src / "patch_manifest.json").write_text(json.dumps({"output_sha256": "0" * 64, "steps": []}))
     assert pipeline.inspect_source(src, weights).dirty_reasons == ()
-    (src / "patch_manifest.json").write_text(json.dumps({"output_sha256": digest, "steps": []}))
-    allowed = run_finetune_pipeline(dataclasses.replace(config, allow_dirty_src=True), harness.ops())
-    assert allowed.results[0].decision is Decision.BASELINE and allowed.results[0].details["dirty_reasons"]
+    # Chaining `apply_fix_pipeline` onto its own derived output is unconditionally rejected via safetensors metadata.
+    derived_dir = tmp_path / "derived_once"
+    apply_fix_pipeline(src / "model.stock.safetensors", derived_dir, balance_joint=True)
+    assert read_safetensors_metadata(derived_dir / "model.safetensors")["ane_weights_derived"] == "1"
+    with pytest.raises(DirtySourceError, match="ane_weights"):
+        apply_fix_pipeline(derived_dir, tmp_path / "derived_twice", balance_joint=True)
+    with pytest.raises(DirtySourceError, match="ane_weights"):
+        run_finetune_pipeline(
+            PipelineConfig(src=derived_dir, out=tmp_path / "out2", skip_distill=True),
+            harness.ops(),
+        )
 
     for bad in (
         {"out": src}, {"out": tmp_path}, {"skip_distill": False}, {"min_alpha_l0": 0.0}, {"optimizer": "sgd"},
@@ -1929,9 +1940,17 @@ def test_pipeline_cli_shares_one_argument_definition(monkeypatch: pytest.MonkeyP
     assert (defaults.optimizer, defaults.distill_precision, defaults.min_alpha_l0, defaults.max_abs_blank) == (
         "muon", "q4", 0.05, 0.15,
     )  # fmt: skip
-    assert (defaults.max_human, defaults.max_tts, defaults.max_quiet, defaults.max_nonspeech,
-            defaults.audit_speech_clips, defaults.cma_clips, defaults.cma_max_evals) == (12, 24, 8, 16, 2, 24, 600)
-    assert defaults.corpus_dir is None and not defaults.export_coreml and not defaults.allow_dirty_src
+    assert (
+        defaults.max_human,
+        defaults.max_tts,
+        defaults.max_quiet,
+        defaults.max_nonspeech,
+        defaults.audit_speech_clips,
+        defaults.max_multilingual_per_lang,
+        defaults.cma_clips,
+        defaults.cma_max_evals,
+    ) == (12, 24, 8, 16, 2, 4, 24, 600)
+    assert defaults.corpus_dir is None and not defaults.export_coreml
     json.dumps(defaults.to_dict(), allow_nan=False)
 
     with pytest.raises(ValueError, match="Non-finite float"):

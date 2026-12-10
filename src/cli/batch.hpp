@@ -16,6 +16,7 @@ struct BatchOptions {
     std::string output_dir; // or every transcript goes here, named after its recording; neither: standard output
     bool quiet = false;     // no progress and no summary on standard error
     Language language = Language::detect;
+    LanguageMask active_languages = LanguageMask::all_supported();
 };
 
 // One recording to transcribe.

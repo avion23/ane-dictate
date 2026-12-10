@@ -54,11 +54,15 @@ from ane_weights.policy import (
     is_fastconformer_linear_weight,
 )
 from ane_weights.safetensors_io import (
+    DERIVED_META_KEY,
+    STAGE_META_KEY,
+    derived_safetensors_metadata,
     find_filler_tokens,
     link_companion_files,
     load_safetensors_numpy,
     load_vocab,
-    resolve_safetensors_path,
+    read_safetensors_metadata,
+    resolve_stock_safetensors_path,
     save_safetensors_numpy,
     sha256_file,
 )
@@ -824,6 +828,7 @@ def apply_fix_pipeline(
     residual_min_alpha_l0: float | None = 0.05,
     verify: bool = False,
     max_logit_tol: float | None = None,
+    _internal_pipeline_stage: bool = False,
 ) -> dict[str, Any]:
     """Runs requested weight transforms in sequence, writes patched checkpoint + manifest, and optionally verifies.
 
@@ -877,9 +882,28 @@ def apply_fix_pipeline(
     if resolved_out == forbidden or forbidden in resolved_out.parents:
         raise ValueError(f"Refusing to write patched weights inside {forbidden}")
 
-    st_path = resolve_safetensors_path(src_path)
+    st_path = resolve_stock_safetensors_path(src_path)
     src_asset_dir = src_path if src_path.is_dir() else st_path.parent
     source_sha256 = sha256_file(st_path)
+    if not _internal_pipeline_stage:
+        meta = read_safetensors_metadata(st_path)
+        if meta.get(DERIVED_META_KEY) == "1":
+            from ane_weights.pipeline import DirtySourceError
+
+            raise DirtySourceError(
+                f"{st_path} was already derived by ane_weights (stage={meta.get(STAGE_META_KEY, 'unknown')}); "
+                "refusing to re-mangle a derived checkpoint — start from the immutable stock checkpoint"
+            )
+        pm_path = st_path.parent / "patch_manifest.json"
+        if (
+            pm_path.is_file()
+            and json.loads(pm_path.read_text(encoding="utf-8")).get("output_sha256") == source_sha256
+        ):
+            from ane_weights.pipeline import DirtySourceError
+
+            raise DirtySourceError(
+                f"{st_path} is the output of an earlier patch_manifest.json; start from the stock checkpoint"
+            )
     weights = load_safetensors_numpy(st_path)
 
     vocab_exists = (src_asset_dir / "tokenizer.vocab").is_file()
@@ -960,7 +984,11 @@ def apply_fix_pipeline(
 
     out_path.mkdir(parents=True, exist_ok=True)
     out_st = out_path / "model.safetensors"
-    output_sha256 = save_safetensors_numpy(out_st, weights)
+    output_sha256 = save_safetensors_numpy(
+        out_st,
+        weights,
+        metadata=derived_safetensors_metadata("fix_pipeline", source_sha256),
+    )
     link_companion_files(src_asset_dir, out_path)
 
     verification_dict: dict[str, Any] | None = None

@@ -26,6 +26,10 @@ from ane_weights.types import (
 )
 
 COMPANION_FILES: tuple[str, ...] = ("config.json", "tokenizer.vocab", "tokenizer.model")
+STOCK_SAFETENSORS_NAME = "model.stock.safetensors"
+DERIVED_META_KEY = "ane_weights_derived"
+STAGE_META_KEY = "ane_weights_stage"
+SOURCE_SHA_META_KEY = "source_sha256"
 
 
 def sha256_file(path: str | Path, chunk_size: int = 1 << 20) -> str:
@@ -45,10 +49,44 @@ def resolve_safetensors_path(model_path: str | Path) -> Path:
     st = p / "model.safetensors"
     if st.is_file():
         return st
+    stock = p / STOCK_SAFETENSORS_NAME
+    if stock.is_file():
+        return stock
     candidates = sorted(p.glob("*.safetensors"))
     if len(candidates) == 1:
         return candidates[0]
     raise FileNotFoundError(f"No model.safetensors found in {p}")
+
+
+def resolve_stock_safetensors_path(model_path: str | Path) -> Path:
+    """Resolves the immutable stock checkpoint (`model.stock.safetensors` when present in a directory)."""
+    p = Path(model_path)
+    if p.is_file():
+        return p
+    stock = p / STOCK_SAFETENSORS_NAME
+    if stock.is_file():
+        return stock
+    return resolve_safetensors_path(p)
+
+
+def derived_safetensors_metadata(stage: str, source_sha256: str) -> dict[str, str]:
+    """Canonical safetensors `__metadata__` stamping a checkpoint as derived from `source_sha256`."""
+    if not stage or not source_sha256:
+        raise ValueError("stage and source_sha256 must be non-empty")
+    return {
+        DERIVED_META_KEY: "1",
+        STAGE_META_KEY: stage,
+        SOURCE_SHA_META_KEY: source_sha256,
+    }
+
+
+def read_safetensors_metadata(path: str | Path) -> dict[str, str]:
+    """Reads string `__metadata__` entries from a safetensors header without touching tensor bytes."""
+    header, _ = read_safetensors_header(path)
+    raw = header.get("__metadata__")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()}
 
 
 def read_safetensors_header(path: str | Path) -> tuple[dict[str, Any], int]:
@@ -263,6 +301,11 @@ def link_companion_files(
 
 __all__ = [
     "COMPANION_FILES",
+    "DERIVED_META_KEY",
+    "SOURCE_SHA_META_KEY",
+    "STAGE_META_KEY",
+    "STOCK_SAFETENSORS_NAME",
+    "derived_safetensors_metadata",
     "detect_arch",
     "detokenize_words",
     "find_filler_tokens",
@@ -271,7 +314,9 @@ __all__ = [
     "load_safetensors_numpy",
     "load_vocab",
     "read_safetensors_header",
+    "read_safetensors_metadata",
     "resolve_safetensors_path",
+    "resolve_stock_safetensors_path",
     "save_safetensors_numpy",
     "sha256_file",
     "token_label",

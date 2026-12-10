@@ -20,9 +20,18 @@ CpuHead load_cpu_head(const std::string &path) {
 }
 
 ParakeetBackend::ParakeetBackend(TdtDecoder decoder, std::vector<std::string> pieces)
-    : decoder_(std::move(decoder)), pieces_(std::move(pieces)), lanes_(simd::perf_lanes()) {
+    : decoder_(std::move(decoder)), pieces_(std::move(pieces)),
+      disallowed_pieces_(build_disallowed_pieces(pieces_, active_languages_)), lanes_(simd::perf_lanes()) {
     predictor_cache_.ids.reserve(PredictorCache::max_states);
     predictor_cache_.states.reserve(PredictorCache::max_states);
+}
+
+void ParakeetBackend::set_active_languages(LanguageMask mask) {
+    const LanguageMask eff = mask.empty() ? LanguageMask::all_supported() : mask;
+    if (eff == active_languages_)
+        return;
+    active_languages_ = eff;
+    disallowed_pieces_ = build_disallowed_pieces(pieces_, active_languages_);
 }
 
 void ParakeetBackend::set_vocab(const std::string &vocab_path) {
@@ -127,13 +136,23 @@ PieceWords ParakeetBackend::transcribe_words(const float *samples, size_t n, Lan
     if (valid_t <= 0)
         return {};
     const auto decode_begin = Clock::now();
+    const LanguageMask eff_mask =
+        language != Language::detect ? LanguageMask::from_language(language) : active_languages_;
+    const std::vector<uint16_t> *disallowed = &disallowed_pieces_;
+    if (language != Language::detect && eff_mask != active_languages_) {
+        if (cached_single_lang_ != language) {
+            single_lang_disallowed_ = build_disallowed_pieces(pieces_, eff_mask);
+            cached_single_lang_ = language;
+        }
+        disallowed = &single_lang_disallowed_;
+    }
     PieceWords out;
     std::vector<Token> tokens;
     if (resumed) {
         // In the frames of the padded piece; a piece shorter than the samples it shares has nothing left to read.
         const int start_frame = std::min(resumed->frame + lead_frames, valid_t);
         const DecodeStart start{resumed->state, start_frame};
-        tokens = decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_, &predictor_cache_, &start);
+        tokens = decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_, &predictor_cache_, &start, disallowed);
         // Zero-ANE-cost CPU lockout guard: if warm predictor state mismatches the acoustic frame and blanks out
         // > 960 ms (12 frames) at onset or > 2.0 s (25 frames) on a >= 3 s body, check cold-BOS on the same `enc`.
         const bool suspect_lockout =
@@ -142,7 +161,7 @@ PieceWords ParakeetBackend::transcribe_words(const float *samples, size_t n, Lan
              (valid_t - start_frame >= 38 && tokens.back().end_frame + 25 < valid_t));
         bool used_warm = true;
         if (suspect_lockout) {
-            auto cold = decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_, nullptr);
+            auto cold = decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_, nullptr, nullptr, disallowed);
             const auto count_after = [&](const std::vector<Token> &toks) {
                 size_t c = 0;
                 for (const auto &tk : toks)
@@ -160,13 +179,13 @@ PieceWords ParakeetBackend::transcribe_words(const float *samples, size_t n, Lan
             out.from = std::min(resumed->from, n);
         }
     } else {
-        tokens = decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_, &predictor_cache_);
+        tokens = decode_greedy(decoder_, enc, valid_t, lanes_, &hotwords_, &predictor_cache_, nullptr, disallowed);
     }
     for (auto &token : tokens) { // back to the frames of samples[0..n)
         token.start_frame = std::max(token.start_frame - lead_frames, 0);
         token.end_frame = std::max(token.end_frame - lead_frames, token.start_frame + 1);
     }
-    out.words = detokenize_words(pieces_, tokens, language);
+    out.words = detokenize_words(pieces_, tokens, language, eff_mask);
     heard_.tokens = std::move(tokens);
     hotwords_.apply_replacements(out.words);
     hotwords_.snap_uncertain_words(out.words);

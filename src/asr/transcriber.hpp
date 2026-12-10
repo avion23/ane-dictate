@@ -56,6 +56,8 @@ class Transcriber {
     static constexpr size_t piece_overlap = sample_rate;
     // Loads custom vocabulary hotwords and replacement rules from `vocab_path` (empty clears them).
     virtual void set_vocab(const std::string &vocab_path) { (void)vocab_path; }
+    // Restricts subword decoding and hesitation rules to the active language set's scripts and orthography.
+    virtual void set_active_languages(LanguageMask mask) { (void)mask; }
     // Where the encoder runs: "ANE" or "GPU".
     virtual const char *encoder_device() const = 0;
 

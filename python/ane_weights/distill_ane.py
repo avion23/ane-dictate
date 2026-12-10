@@ -75,11 +75,17 @@ from ane_weights.policy import (
     ln_is_guarded,
 )
 from ane_weights.safetensors_io import (
+    DERIVED_META_KEY,
+    STAGE_META_KEY,
+    derived_safetensors_metadata,
     link_companion_files,
     load_safetensors_numpy,
     load_vocab,
+    read_safetensors_metadata,
     resolve_safetensors_path,
+    resolve_stock_safetensors_path,
     save_safetensors_numpy,
+    sha256_file,
 )
 from ane_weights.tdt_loss import tdt_joint_utterance_loss
 from ane_weights.transforms import (
@@ -1894,6 +1900,7 @@ def distill_parakeet_ane_q4(
     allow_tts_synthesis: bool = False,
     allow_analytical_lut_fallback: bool = False,
     curriculum: str = "cosine",
+    _internal_pipeline_stage: bool = False,
 ) -> dict[str, Any]:
     """Runs end-to-end MLX ANE-STE self-distillation and saves the conditioned checkpoint.
 
@@ -1966,10 +1973,26 @@ def distill_parakeet_ane_q4(
 
     # 1. Start from the lossless canonical form of the source. Always rebuilt: a directory left by an interrupted
     #    run belongs to whatever source and preset that run had.
+    src_st = resolve_stock_safetensors_path(src_path)
+    src_sha256 = sha256_file(src_st)
+    if not _internal_pipeline_stage:
+        meta = read_safetensors_metadata(src_st)
+        if meta.get(DERIVED_META_KEY) == "1":
+            from ane_weights.pipeline import DirtySourceError
+
+            raise DirtySourceError(
+                f"{src_st} was already derived by ane_weights (stage={meta.get(STAGE_META_KEY, 'unknown')}); "
+                "run `ane-weights pipeline` from the immutable stock checkpoint instead of re-distilling"
+            )
     canon_dir = out_path / "_canon_init"
     if canon_dir.exists():
         shutil.rmtree(canon_dir)
-    apply_fix_pipeline(src_path, canon_dir, canonicalize_pre_distill=True)
+    apply_fix_pipeline(
+        src_st,
+        canon_dir,
+        canonicalize_pre_distill=True,
+        _internal_pipeline_stage=_internal_pipeline_stage,
+    )
 
     # 2. Load/generate unlabeled distillation corpus + multi-sentence pairs for T=32..112 coverage
     clips = generate_distill_corpus(
@@ -2047,7 +2070,7 @@ def distill_parakeet_ane_q4(
     t_teacher0 = time.perf_counter()
     cache_path: Path | None = None
     cache_meta: dict[str, Any] | None = None
-    teacher_weights = load_safetensors_numpy(resolve_safetensors_path(src_path))
+    teacher_weights = load_safetensors_numpy(src_st)
     if teacher_cache_dir is not None:
         cache_dir = Path(teacher_cache_dir)
         fp = _corpus_fingerprint(
@@ -2375,7 +2398,11 @@ def distill_parakeet_ane_q4(
     }
     if canon_dir.exists():
         shutil.rmtree(canon_dir)
-    save_safetensors_numpy(out_path / "model.safetensors", final_weights)
+    save_safetensors_numpy(
+        out_path / "model.safetensors",
+        final_weights,
+        metadata=derived_safetensors_metadata("distill_ane", src_sha256),
+    )
     link_companion_files(src_path, out_path)
 
     return {
