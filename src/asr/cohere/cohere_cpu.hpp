@@ -146,7 +146,8 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
 class CohereBackend : public Transcriber {
   public:
     void set_active_languages(LanguageMask mask) final;
-    void set_clean_mode(bool clean) { clean_mode_ = clean; }
+    void set_clean_mode(bool clean) final { clean_mode_ = clean; }
+    bool has_native_clean_punctuation() const final { return true; }
 
   protected:
     explicit CohereBackend(CohereCpuHead &&head);

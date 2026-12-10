@@ -58,6 +58,10 @@ class Transcriber {
     virtual void set_vocab(const std::string &vocab_path) { (void)vocab_path; }
     // Restricts subword decoding and hesitation rules to the active language set's scripts and orthography.
     virtual void set_active_languages(LanguageMask mask) { (void)mask; }
+    // Toggles native decoder disfluency cleanup vs. verbatim mode on models with prompt-controlled modes (Cohere).
+    virtual void set_clean_mode(bool clean) { (void)clean; }
+    // True when the backend performs punctuation & filler stripping natively in-pass (<|clean|> + <|pnc|>).
+    virtual bool has_native_clean_punctuation() const { return false; }
     // Where the encoder runs: "ANE" or "GPU".
     virtual const char *encoder_device() const = 0;
 

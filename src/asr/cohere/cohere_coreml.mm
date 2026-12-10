@@ -65,7 +65,7 @@ CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision
             throw std::runtime_error(
                 "cohere-coreml: missing " + (sub / "encoder_t112.mlmodelc").string() +
                 "; export with: uv run --script export/cohere_coreml.py --precision " + tag +
-                " --buckets 32,112 --model "" + model_dir + """);
+                " --buckets 32,112 --model \"" + model_dir + "\"");
         }
     }
 
