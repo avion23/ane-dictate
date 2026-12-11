@@ -1,0 +1,674 @@
+"""Tests for `ane-weights cohere-pipeline verify`, ANE Q8 MAC law auditing, and RSS HWM logging."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+import pytest
+from safetensors.numpy import save_file
+
+from ane_weights.cli import main as cli_main
+from ane_weights.cohere.pipeline import (
+    _RssStageTracker,
+    current_rss_high_water_bytes,
+    run_cohere_pipeline,
+    verify_cohere_bundle,
+)
+from ane_weights.cohere.spec import (
+    COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
+    COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
+    COHERE_SUPPORTED_LANGUAGES,
+    CohereConfig,
+    PrecisionTier,
+    ane_rmsnorm_exponent_gauge,
+    cohere_ane_residual_scale,
+    resolve_encoder_op_fp8_scales,
+    validate_encoder_op_precision_tiers,
+)
+from ane_weights.safetensors_io import save_safetensors_numpy
+
+
+def _build_milblob_v2(entries: list[tuple[int, bytes, int]]) -> tuple[bytes, list[int]]:
+    """Builds a valid MILBlob v2 binary matching `mil_blob.cpp` and returns `(blob_bytes, record_offsets)`."""
+    buf = bytearray(64)
+    struct.pack_into("<II", buf, 0, len(entries), 2)
+    offsets: list[int] = []
+    for dtype, payload, padding_bits in entries:
+        off = len(buf)
+        offsets.append(off)
+        hdr = bytearray(64)
+        data_start = off + 64
+        struct.pack_into("<IIQQQ", hdr, 0, 0xDEADBEEF, dtype, len(payload), data_start, padding_bits)
+        buf.extend(hdr)
+        buf.extend(payload)
+        rem = len(buf) % 64
+        if rem:
+            buf.extend(b"\x00" * (64 - rem))
+    return bytes(buf), offsets
+
+
+def _quantize_matrix8(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.ascontiguousarray(w, dtype=np.float32)
+    peaks = np.max(np.abs(arr), axis=1)
+    scales = np.where(peaks > 0.0, peaks / np.float32(127.0), np.float32(0.0)).astype(np.float32)
+    inv = np.where(peaks > 0.0, np.float32(127.0) / np.maximum(peaks, np.float32(1e-30)), np.float32(0.0))
+    q = np.clip(np.rint(arr * inv[:, None]), -127.0, 127.0).astype(np.int8)
+    return np.ascontiguousarray(q), np.ascontiguousarray(scales)
+
+
+def _make_synthetic_cohere_bundle(
+    root: Path,
+    *,
+    precision: str = "q4",
+    buckets: tuple[int, ...] = (16,),
+    op_tier_overrides: dict[str, PrecisionTier] | None = None,
+    fp8_overrides: dict[str, float] | None = None,
+    extra_cpu_head_tensors: dict[str, np.ndarray] | None = None,
+    corrupt_special_override: bool = False,
+    collapse_control_token: str | None = None,
+    quantize_dw: bool = False,
+    drop_attn_mask: bool = False,
+    drop_final_mask: bool = False,
+    nan_in_weight_bin: bool = False,
+    use_disallowed_producer: str | None = None,
+    write_fp8_scales: bool = True,
+) -> Path:
+    """Creates a minimal, structurally authentic Cohere Nano-style `.mlmodelc` + `cpu_head_v2` bundle on disk."""
+    rng = np.random.default_rng(20261211)
+    cfg = CohereConfig(
+        enc_hidden=16,
+        enc_layers=2,
+        enc_heads=2,
+        enc_ffn=32,
+        conv_kernel=5,
+        subsampling_channels=16,
+        mel_bins=16,
+        dec_vocab=64,
+        dec_hidden=16,
+        dec_layers=1,
+        dec_q_heads=2,
+        dec_kv_heads=2,
+        dec_head_dim=8,
+        dec_ffn=32,
+        ctc_layer=1,
+        ctc_vocab=48,
+        wb_layer=1,
+        wb_hidden=16,
+        wb_kernel=3,
+    )
+    bundle_dir = root / f"coreml_{precision}"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Tokenizer vocab + control IDs + unused <|spltoken*|> tokens.
+    required_controls = [
+        "\u2581",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+    ]
+    pieces = [f"tok_{i}" for i in range(cfg.dec_vocab)]
+    control_ids: dict[str, int] = {}
+    for idx, tok in enumerate(required_controls):
+        pieces[idx] = tok
+        control_ids[tok] = idx
+    for i in range(48, 56):
+        pieces[i] = f"<|spltoken{i}|>"
+
+    vocab_payload = {
+        "model_type": "cohere_asr_v2",
+        "enc_hidden": cfg.enc_hidden,
+        "enc_layers": cfg.enc_layers,
+        "enc_heads": cfg.enc_heads,
+        "dec_hidden": cfg.dec_hidden,
+        "dec_layers": cfg.dec_layers,
+        "dec_q_heads": cfg.dec_q_heads,
+        "dec_kv_heads": cfg.dec_kv_heads,
+        "dec_head_dim": cfg.dec_head_dim,
+        "dec_ffn": cfg.dec_ffn,
+        "dec_vocab": cfg.dec_vocab,
+        "rms_norm_eps": cfg.rms_norm_eps,
+        "rope_theta": cfg.rope_theta,
+        "eos_id": control_ids["<|endoftext|>"],
+        "nospeech_id": control_ids["<|nospeech|>"],
+        "control_ids": control_ids,
+        "special_ids": sorted(control_ids.values()),
+        "pieces": pieces,
+    }
+    (bundle_dir / "cohere_vocab.json").write_text(json.dumps(vocab_payload), encoding="utf-8")
+
+    # 2. cpu_head.safetensors v2 (exact allowlist).
+    emb = rng.normal(0.0, 0.08, size=(cfg.dec_vocab, cfg.dec_hidden)).astype(np.float32)
+    unused_dir = np.ones((cfg.dec_hidden,), dtype=np.float32)
+    unused_dir /= np.linalg.norm(unused_dir)
+    # Orthogonalize trained controls slightly away from unused centroid, put spltokens on unused_dir.
+    for i in range(48, 56):
+        emb[i] = unused_dir * 0.04 + rng.normal(0.0, 0.002, size=(cfg.dec_hidden,)).astype(np.float32)
+    for tid in control_ids.values():
+        v = rng.normal(0.0, 0.1, size=(cfg.dec_hidden,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        v = v / np.linalg.norm(v) * 0.35
+        emb[tid] = v
+    if collapse_control_token is not None:
+        emb[control_ids[collapse_control_token]] *= 0.01
+
+    cpu_tensors: dict[str, np.ndarray] = {
+        "mel.filters": np.ones((16, 17), dtype=np.float32),
+        "mel.window": np.ones((32,), dtype=np.float32),
+        "sub.conv0.w": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "sub.conv0.b": np.zeros((16,), dtype=np.float32),
+        "sub.dw1.w": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "sub.dw1.b": np.zeros((16,), dtype=np.float32),
+        "sub.pw1.w": np.ones((16, 16), dtype=np.float16),
+        "sub.pw1.b": np.zeros((16,), dtype=np.float32),
+        "sub.dw2.w": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "sub.dw2.b": np.zeros((16,), dtype=np.float32),
+        "sub.pw2.w": np.ones((16, 16), dtype=np.float16),
+        "sub.pw2.b": np.zeros((16,), dtype=np.float32),
+        "sub.out.w": np.ones((16, 16), dtype=np.float16),
+        "sub.out.b": np.zeros((16,), dtype=np.float32),
+        "dec.final_norm": np.ones((16,), dtype=np.float32),
+    }
+
+    def put_m8(base: str, mat: np.ndarray) -> None:
+        q, sc = _quantize_matrix8(mat)
+        cpu_tensors[base + ".q"] = q
+        cpu_tensors[base + ".scale"] = sc
+
+    put_m8("dec.lm_head", emb)
+    override_ids = sorted({control_ids[tok] for tok in COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS})
+    override_vecs = emb[override_ids].astype(np.float32).copy()
+    if corrupt_special_override:
+        override_vecs[0] += 5.0
+    cpu_tensors["dec.embed_special.ids"] = np.ascontiguousarray(np.array(override_ids, dtype=np.uint16))
+    cpu_tensors["dec.embed_special.vecs"] = np.ascontiguousarray(override_vecs)
+
+    p = "dec.0."
+    cpu_tensors[p + "self_norm"] = np.ones((16,), dtype=np.float32)
+    put_m8(p + "self.qkv", rng.normal(0, 0.1, (48, 16)).astype(np.float32))
+    put_m8(p + "self.o", rng.normal(0, 0.1, (16, 16)).astype(np.float32))
+    cpu_tensors[p + "self.qn"] = np.ones((8,), dtype=np.float32)
+    cpu_tensors[p + "self.kn"] = np.ones((8,), dtype=np.float32)
+    cpu_tensors[p + "cross_norm"] = np.ones((16,), dtype=np.float32)
+    put_m8(p + "cross.q", rng.normal(0, 0.1, (16, 16)).astype(np.float32))
+    put_m8(p + "cross.kv", rng.normal(0, 0.1, (32, 16)).astype(np.float32))
+    put_m8(p + "cross.o", rng.normal(0, 0.1, (16, 16)).astype(np.float32))
+    cpu_tensors[p + "cross.qn"] = np.ones((8,), dtype=np.float32)
+    cpu_tensors[p + "cross.kn"] = np.ones((8,), dtype=np.float32)
+    cpu_tensors[p + "ffn_norm"] = np.ones((16,), dtype=np.float32)
+    put_m8(p + "ffn.gu", rng.normal(0, 0.1, (64, 16)).astype(np.float32))
+    put_m8(p + "ffn.down", rng.normal(0, 0.1, (16, 32)).astype(np.float32))
+    if extra_cpu_head_tensors:
+        cpu_tensors.update(extra_cpu_head_tensors)
+
+    res_scale = cohere_ane_residual_scale(cfg)
+    save_file(
+        cpu_tensors,
+        str(bundle_dir / "cpu_head.safetensors"),
+        metadata={
+            "model_family": "cohere_asr_v2",
+            "schema_version": "cohere_cpu_head_v2",
+            "quant_format": "matrix8_i8_f32",
+            "ane_residual_scale": str(res_scale),
+        },
+    )
+
+    # 3. fp8_scales.safetensors in parent directory.
+    if write_fp8_scales:
+        fp8_tensors: dict[str, np.ndarray] = {}
+        for l_idx in range(cfg.enc_layers):
+            for base in (
+                "feed_forward1.gate_proj",
+                "feed_forward1.up_proj",
+                "feed_forward1.down_proj",
+                "self_attn.qkv_proj",
+                "self_attn.o_proj",
+                "conv.pointwise_conv1",
+                "conv.pointwise_conv2",
+                "feed_forward2.gate_proj",
+                "feed_forward2.up_proj",
+                "feed_forward2.down_proj",
+            ):
+                k = f"{l_idx}.{base}"
+                val = 12.0 if fp8_overrides is None else fp8_overrides.get(k, 12.0)
+                fp8_tensors[k] = np.array([val], dtype=np.float32)
+        save_file(fp8_tensors, str(root / "fp8_scales.safetensors"))
+
+    # 4. Synthetic `.mlmodelc` per bucket with real MILBlob v2 + model.mil.
+    _, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, res_scale)
+    eps_hex = float(np.float16(max(lifted_eps, 9.536743e-7))).hex()
+    default_tier = PrecisionTier.W4_LUT if precision == "q4" else PrecisionTier.Q8_CHANNEL
+    overrides = op_tier_overrides or {}
+
+    for cap in buckets:
+        enc_dir = bundle_dir / f"encoder_t{cap}.mlmodelc"
+        (enc_dir / "weights").mkdir(parents=True, exist_ok=True)
+        (enc_dir / "coremldata.bin").write_bytes(b"coreml")
+        (enc_dir / "metadata.json").write_text("{}", encoding="utf-8")
+
+        gamma_f16 = np.ones((1, 16, 1, 1), dtype=np.float16)
+        if nan_in_weight_bin:
+            gamma_f16[0, 0, 0, 0] = np.float16(np.nan)
+        w_f16 = np.ones((16, 16, 1, 1), dtype=np.float16)
+        w_i8 = np.ones((16, 16, 1, 1), dtype=np.int8)
+        s_f16 = np.ones((16, 1, 1, 1), dtype=np.float16)
+        idx_u4 = np.zeros((16 * 16 // 2,), dtype=np.uint8)
+        lut_f16 = np.ones((1, 1, 1, 1, 16, 1), dtype=np.float16)
+        dw_f16 = np.ones((16, 1, 1, 5), dtype=np.float16)
+        blob_bytes, offs = _build_milblob_v2(
+            [
+                (1, gamma_f16.tobytes(), 0),  # 0: gamma fp16
+                (1, w_f16.tobytes(), 0),      # 1: linear fp16
+                (4, w_i8.tobytes(), 0),       # 2: linear int8
+                (1, s_f16.tobytes(), 0),      # 3: linear q8 scale fp16
+                (11, idx_u4.tobytes(), 0),    # 4: linear uint4 indices
+                (1, lut_f16.tobytes(), 0),    # 5: linear lut fp16
+                (1, dw_f16.tobytes(), 0),     # 6: dw fp16
+            ]
+        )
+        (enc_dir / "weights" / "weight.bin").write_bytes(blob_bytes)
+
+        bf = "@model_path/weights/weight.bin"
+        lines = [
+            "program(1.3)",
+            "{",
+            f"    func main<ios18>(tensor<fp16, [1, 1, 1, {cap}]> attn_mask, "
+            f"tensor<fp16, [1, 1, 1, {cap}]> valid_mask, tensor<fp16, [1, 16, 1, {cap}]> x) {{",
+        ]
+
+        def emit_rmsnorm(
+            prefix: str,
+            in_var: str,
+            *,
+            out_lines: list[str] = lines,
+            t_cap: int = cap,
+            blob_file: str = bf,
+            gamma_off: int = offs[0],
+        ) -> None:
+            out_lines.append(
+                f"        tensor<fp16, [1, 16, 1, {t_cap}]> {prefix}_x2 = "
+                f'mul(x = {in_var}, y = {in_var})[name = string("{prefix}_x2")];'
+            )
+            out_lines.append(
+                f'        fp16 {prefix}_eps_y = const()[name = string("{prefix}_eps_y"), val = fp16({eps_hex})];'
+            )
+            out_lines.append(
+                f"        tensor<fp16, [1, 1, 1, {t_cap}]> {prefix}_eps = "
+                f'add(x = {prefix}_x2, y = {prefix}_eps_y)[name = string("{prefix}_eps")];'
+            )
+            out_lines.append(
+                f'        tensor<fp16, [1, 16, 1, 1]> {prefix}_g = const()[name = string("{prefix}_g"), '
+                f'val = tensor<fp16, [1, 16, 1, 1]>(BLOBFILE(path = string("{blob_file}"), '
+                f"offset = uint64({gamma_off})))];"
+            )
+            out_lines.append(
+                f"        tensor<fp16, [1, 16, 1, {t_cap}]> {prefix}_out = "
+                f'mul(x = {in_var}, y = {prefix}_g)[name = string("{prefix}_out")];'
+            )
+
+        for l_idx in range(cfg.enc_layers):
+            for site in ("n1", "na", "nc", "n2"):
+                emit_rmsnorm(f"l{l_idx}_{site}", "x")
+            for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+                op_name = f"l{l_idx}_{suffix}"
+                tier = overrides.get(op_name, default_tier)
+                if use_disallowed_producer == op_name:
+                    lines.append(
+                        f"        tensor<fp16, [16, 16, 1, 1]> {op_name}_w = constexpr_affine_dequantize("
+                        f"quantized_data = tensor<int8, [16, 16, 1, 1]>"
+                        f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[2]}))), '
+                        f"scale = tensor<fp16, [16, 1, 1, 1]>"
+                        f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[3]}))))'
+                        f'[name = string("{op_name}_w")];'
+                    )
+                elif tier is PrecisionTier.FP16:
+                    lines.append(
+                        f'        tensor<fp16, [16, 16, 1, 1]> {op_name}_w = const()[name = string("{op_name}_w"), '
+                        f"val = tensor<fp16, [16, 16, 1, 1]>"
+                        f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[1]})))];'
+                    )
+                elif tier is PrecisionTier.Q8_CHANNEL:
+                    lines.append(
+                        f"        tensor<fp16, [16, 16, 1, 1]> {op_name}_w = constexpr_blockwise_shift_scale("
+                        f"data = tensor<int8, [16, 16, 1, 1]>"
+                        f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[2]}))), '
+                        f"scale = tensor<fp16, [16, 1, 1, 1]>"
+                        f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[3]}))))'
+                        f'[name = string("{op_name}_w")];'
+                    )
+                else:
+                    lines.append(
+                        f"        tensor<fp16, [16, 16, 1, 1]> {op_name}_w = constexpr_lut_to_dense("
+                        f"indices = tensor<uint4, [16, 16, 1, 1]>"
+                        f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[4]}))), '
+                        f"lut = tensor<fp16, [1, 1, 1, 1, 16, 1]>"
+                        f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[5]}))))'
+                        f'[name = string("{op_name}_w")];'
+                    )
+                lines.append(
+                    f"        tensor<fp16, [1, 16, 1, {cap}]> {op_name} = "
+                    f'conv(weight = {op_name}_w, x = x)[name = string("{op_name}")];'
+                )
+
+            if quantize_dw and l_idx == 0:
+                lines.append(
+                    f"        tensor<fp16, [16, 1, 1, 5]> l{l_idx}_dw_w = constexpr_blockwise_shift_scale("
+                    f"data = tensor<int8, [16, 16, 1, 1]>"
+                    f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[2]}))), '
+                    f"scale = tensor<fp16, [16, 1, 1, 1]>"
+                    f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[3]}))))'
+                    f'[name = string("l{l_idx}_dw_w")];'
+                )
+            else:
+                lines.append(
+                    f'        tensor<fp16, [16, 1, 1, 5]> l{l_idx}_dw_w = const()[name = string("l{l_idx}_dw_w"), '
+                    f'val = tensor<fp16, [16, 1, 1, 5]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[6]})))];'
+                )
+            lines.append(
+                f"        tensor<fp16, [1, 16, 1, {cap}]> l{l_idx}_dw = "
+                f'conv(weight = l{l_idx}_dw_w, x = x)[name = string("l{l_idx}_dw")];'
+            )
+
+            mask_var = "x" if (drop_attn_mask and l_idx == 0) else "attn_mask"
+            lines.append(
+                f"        tensor<fp16, [1, 2, {cap}, {cap}]> l{l_idx}_scores = "
+                f'add(x = x, y = {mask_var})[name = string("l{l_idx}_scores")];'
+            )
+            lines.append(
+                f"        tensor<fp16, [1, 2, {cap}, {cap}]> l{l_idx}_probs = "
+                f'softmax(x = l{l_idx}_scores)[name = string("l{l_idx}_probs")];'
+            )
+
+        emit_rmsnorm("enc_final_norm", "x")
+        if not drop_final_mask:
+            lines.append(
+                f"        tensor<fp16, [1, 16, 1, {cap}]> enc_final_masked = "
+                f'mul(x = enc_final_norm_out, y = valid_mask)[name = string("enc_final_masked")];'
+            )
+        lines.append(
+            f"        tensor<fp16, [1, 16, 1, {cap}]> enc_final = "
+            f'identity(x = enc_final_norm_out)[name = string("enc_final")];'
+        )
+        lines.append("    } -> (enc_final);")
+        lines.append("}")
+        (enc_dir / "model.mil").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 5. bundle_manifest.json with exact sha256s.
+    manifest_files: dict[str, dict[str, object]] = {}
+    for fp in sorted(p for p in bundle_dir.rglob("*") if p.is_file() and p.name != "bundle_manifest.json"):
+        rel = fp.relative_to(bundle_dir).as_posix()
+        manifest_files[rel] = {"bytes": fp.stat().st_size, "sha256": hashlib.sha256(fp.read_bytes()).hexdigest()}
+    manifest = {
+        "schema_version": 1,
+        "model_family": "cohere",
+        "model_type": "cohere_asr_v2",
+        "precision": precision,
+        "encoder_layout": "dual_bucket" if len(buckets) > 1 else "single_bucket",
+        "stages": 1,
+        "buckets": list(buckets),
+        "head_file": "cpu_head.safetensors",
+        "vocab_file": "cohere_vocab.json",
+        "files": manifest_files,
+    }
+    (bundle_dir / "bundle_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return bundle_dir
+
+
+def test_cohere_spec_fp8_resolution_and_mac_law_enforcement() -> None:
+    cfg = CohereConfig.cohere_nano()
+    op_fp8 = resolve_encoder_op_fp8_scales(
+        cfg,
+        {"5.feed_forward1.down_proj": 1500.0, "6.feed_forward2.down_proj": 250.0, "0.conv.pointwise_conv1": 12.0},
+    )
+    assert op_fp8 == {"l5_ff1_down": 1500.0, "l6_ff2_down": 250.0, "l0_pw1": 12.0}
+
+    # Valid Q4: fp8>=1000 in FP16, 150<=fp8<1000 in W4_LUT, fp8<150 in Q8_CHANNEL.
+    ok_q4 = validate_encoder_op_precision_tiers(
+        {"l5_ff1_down": PrecisionTier.FP16, "l6_ff2_down": PrecisionTier.W4_LUT, "l0_pw1": PrecisionTier.Q8_CHANNEL},
+        op_fp8,
+        precision="q4",
+    )
+    assert ok_q4["max_q8_fp8_scale"] == pytest.approx(12.0)
+
+    # Violation 1: Q8_CHANNEL on fp8 >= 150 fails loudly.
+    with pytest.raises(ValueError, match="ANE Q8 MAC law VIOLATED"):
+        validate_encoder_op_precision_tiers(
+            {
+                "l5_ff1_down": PrecisionTier.FP16,
+                "l6_ff2_down": PrecisionTier.Q8_CHANNEL,
+                "l0_pw1": PrecisionTier.W4_LUT,
+            },
+            op_fp8,
+            precision="q4",
+        )
+
+    # Violation 2: W4_LUT on fp8 >= 1000 fails loudly.
+    with pytest.raises(ValueError, match="ANE FP16 massive-activation law VIOLATED"):
+        validate_encoder_op_precision_tiers(
+            {
+                "l5_ff1_down": PrecisionTier.W4_LUT,
+                "l6_ff2_down": PrecisionTier.W4_LUT,
+                "l0_pw1": PrecisionTier.Q8_CHANNEL,
+            },
+            op_fp8,
+            precision="q4",
+        )
+
+    # Violation 3: q8 bundle with W4_LUT op fails loudly.
+    with pytest.raises(ValueError, match="W4_LUT"):
+        validate_encoder_op_precision_tiers(
+            {"l5_ff1_down": PrecisionTier.FP16, "l6_ff2_down": PrecisionTier.FP16, "l0_pw1": PrecisionTier.W4_LUT},
+            op_fp8,
+            precision="q8",
+        )
+
+
+def test_verify_cohere_bundle_pass_cli_and_rss_hwm(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bundle = _make_synthetic_cohere_bundle(
+        tmp_path,
+        precision="q4",
+        buckets=(16, 32),
+        fp8_overrides={"0.feed_forward1.down_proj": 1800.0, "1.feed_forward2.down_proj": 320.0},
+        op_tier_overrides={"l0_ff1_down": PrecisionTier.FP16, "l0_pw2": PrecisionTier.Q8_CHANNEL},
+    )
+    out_json = tmp_path / "verify_report.json"
+    rc = cli_main(["cohere-pipeline", "verify", "--bundle", str(bundle), "--verify-sha256", "--json", str(out_json)])
+    assert rc == 0
+    captured = capsys.readouterr().out
+    assert "[cohere-pipeline:verify][rss] stage=done" in captured
+    assert "[cohere-pipeline verify] PASS" in captured
+
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rep["schema"] == "cohere_bundle_verify_v1"
+    assert rep["passed"] is True
+    assert rep["precision"] == "q4"
+    assert rep["buckets"] == [16, 32]
+    assert rep["mac_law"]["tier_counts"] == {"w4_lut": 14, "q8_channel": 1, "fp16": 1}
+    assert rep["mac_law"]["max_q8_fp8_scale"] == pytest.approx(12.0)
+    assert rep["manifest"]["sha256_verified"] == rep["manifest"]["file_count"]
+    assert [s["stage"] for s in rep["rss_hwm"]["stages"]] == [
+        "start",
+        "cpu_head_v2_verified",
+        "mlmodelc_verified",
+        "done",
+    ]
+    assert rep["rss_hwm"]["peak_rss_bytes"] > 0
+
+    # Q8 bundle happy path (all fp8>=150 ops in FP16, rest in Q8).
+    b_q8 = _make_synthetic_cohere_bundle(
+        tmp_path / "q8_case",
+        precision="q8",
+        buckets=(16,),
+        fp8_overrides={"0.feed_forward1.down_proj": 200.0, "1.feed_forward2.down_proj": 2000.0},
+        op_tier_overrides={"l0_ff1_down": PrecisionTier.FP16, "l1_ff2_down": PrecisionTier.FP16},
+    )
+    rep_q8 = verify_cohere_bundle(b_q8, verify_sha256=True)
+    assert rep_q8["passed"] is True and rep_q8["mac_law"]["tier_counts"] == {"w4_lut": 0, "q8_channel": 14, "fp16": 2}
+
+
+def test_verify_cohere_bundle_catches_every_eternal_law_violation(tmp_path: Path) -> None:
+    # 1. ANE Q8 fp8 >= 150 MAC law violation in Q8 bundle.
+    b_mac = _make_synthetic_cohere_bundle(
+        tmp_path / "bad_q8_mac",
+        precision="q8",
+        fp8_overrides={"0.feed_forward1.down_proj": 250.0},
+    )
+    with pytest.raises(ValueError, match="ANE Q8 MAC law VIOLATED"):
+        verify_cohere_bundle(b_mac)
+
+    # 2. Missing fp8_scales.safetensors fails loudly unless explicitly opted out.
+    b_nofp8 = _make_synthetic_cohere_bundle(tmp_path / "no_fp8", precision="q4", write_fp8_scales=False)
+    with pytest.raises(FileNotFoundError, match="fp8_scales.safetensors"):
+        verify_cohere_bundle(b_nofp8)
+    assert verify_cohere_bundle(b_nofp8, allow_missing_fp8_scales=True)["passed"] is True
+
+    # 3. Dead/extra tensor in cpu_head.safetensors fails allowlist gate.
+    b_extra = _make_synthetic_cohere_bundle(
+        tmp_path / "bad_allowlist",
+        precision="q4",
+        extra_cpu_head_tensors={"aux_ctc.dead_weight": np.zeros((4,), dtype=np.float32)},
+    )
+    with pytest.raises(ValueError, match="cpu_head_v2 allowlist FAILED"):
+        verify_cohere_bundle(b_extra)
+
+    # 4. Collapsed control token fails vitality gate directly from cpu_head.safetensors.
+    b_vit = _make_synthetic_cohere_bundle(tmp_path / "bad_vitality", precision="q4", collapse_control_token="<|pnc|>")
+    with pytest.raises(ValueError, match="Untrained/collapsed"):
+        verify_cohere_bundle(b_vit)
+
+    # 5. Corrupted dec.embed_special.vecs fails Matrix8 consistency check.
+    b_sp = _make_synthetic_cohere_bundle(tmp_path / "bad_special", precision="q4", corrupt_special_override=True)
+    with pytest.raises(ValueError, match="dec.embed_special.vecs"):
+        verify_cohere_bundle(b_sp)
+
+    # 6. Disallowed weight producer (CPU fallback op) fails loudly.
+    b_prod = _make_synthetic_cohere_bundle(
+        tmp_path / "bad_prod", precision="q4", use_disallowed_producer="l0_ff1_gu"
+    )
+    with pytest.raises(ValueError, match="disallowed weight producer"):
+        verify_cohere_bundle(b_prod)
+
+    # 7. Quantized depthwise conv fails loudly.
+    b_dw = _make_synthetic_cohere_bundle(tmp_path / "bad_dw", precision="q4", quantize_dw=True)
+    with pytest.raises(ValueError, match="l0_dw weight must be FP16 const"):
+        verify_cohere_bundle(b_dw)
+
+    # 8. NaN inside weights/weight.bin fails MILBlob v2 finiteness check.
+    b_nan = _make_synthetic_cohere_bundle(tmp_path / "bad_nan", precision="q4", nan_in_weight_bin=True)
+    with pytest.raises(ValueError, match="non-finite FP16"):
+        verify_cohere_bundle(b_nan)
+
+    # 9. Missing attn_mask or final valid_mask fails loudly.
+    b_am = _make_synthetic_cohere_bundle(tmp_path / "bad_am", precision="q4", drop_attn_mask=True)
+    with pytest.raises(ValueError, match="does not add attn_mask"):
+        verify_cohere_bundle(b_am)
+    b_fm = _make_synthetic_cohere_bundle(tmp_path / "bad_fm", precision="q4", drop_final_mask=True)
+    with pytest.raises(ValueError, match="enc_final_masked"):
+        verify_cohere_bundle(b_fm)
+
+    # 10. Tampered file fails bundle_manifest.json SHA-256 verification.
+    b_sha = _make_synthetic_cohere_bundle(tmp_path / "bad_sha", precision="q4")
+    (b_sha / "encoder_t16.mlmodelc" / "metadata.json").write_text("  ", encoding="utf-8")
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        verify_cohere_bundle(b_sha, verify_sha256=True)
+
+
+def test_cohere_pipeline_dry_run_logs_rss_hwm_and_cli_requires_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert current_rss_high_water_bytes() > 0
+    tracker = _RssStageTracker(tag="test", log=False)
+    m1 = tracker.mark("s1")
+    m2 = tracker.mark("s2")
+    assert m2["ru_maxrss_bytes"] >= m1["ru_maxrss_bytes"] > 0
+
+    with pytest.raises(ValueError, match="--model is required"):
+        cli_main(["cohere-pipeline"])
+
+    # Minimal dry-run stock directory to prove `run_cohere_pipeline` logs RSS HWM per stage.
+    rng = np.random.default_rng(11)
+    model_dir = tmp_path / "stock_model"
+    model_dir.mkdir()
+    hf_cfg = {
+        "model_type": "cohere_asr_v2",
+        "encoder_config": {
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "intermediate_size": 32,
+            "conv_kernel_size": 5,
+            "subsampling_factor": 8,
+            "subsampling_conv_channels": 16,
+            "num_mel_bins": 16,
+            "rms_norm_eps": 2.44140625e-10,
+            "rope_parameters": {"rope_theta": 10000.0},
+        },
+        "decoder_config": {
+            "vocab_size": 64,
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+        },
+        "alignment_head_config": {
+            "word_timestamp_layer": 1,
+            "vocab_size": 48,
+            "word_boundary_layer": 1,
+            "hidden_size": 16,
+            "kernel_size": 3,
+            "word_boundary_dilations": [1, 2, 4, 8],
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(hf_cfg), encoding="utf-8")
+    required_controls = [
+        "\u2581",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+    ]
+    vocab = {f"tok_{i}": i for i in range(64)}
+    for idx, tok in enumerate(required_controls):
+        vocab.pop(f"tok_{idx}")
+        vocab[tok] = idx
+    for i in range(48, 56):
+        vocab.pop(f"tok_{i}")
+        vocab[f"<|spltoken{i}|>"] = i
+    (model_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": vocab}, "added_tokens": []}), encoding="utf-8"
+    )
+
+    emb = rng.normal(0.0, 0.08, size=(64, 16)).astype(np.float32)
+    unused_dir = np.ones((16,), dtype=np.float32) / 4.0
+    for i in range(48, 56):
+        emb[i] = unused_dir * 0.04
+    for idx in range(len(required_controls)):
+        v = rng.normal(0.0, 0.1, size=(16,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        emb[idx] = v / np.linalg.norm(v) * 0.35
+    weights = {"transf_decoder._decoder.embedding.token_embedding.weight": emb}
+    save_safetensors_numpy(model_dir / "model.stock.safetensors", weights, metadata={"residual_stream_scale": "64"})
+
+    rep = run_cohere_pipeline(model_dir, dry_run=True)
+    out = capsys.readouterr().out
+    assert rep["passed"] is True
+    assert [s["stage"] for s in rep["rss_hwm"]["stages"]] == ["start", "stock_verified", "weight_audit"]
+    assert "[cohere-pipeline][rss] stage=weight_audit" in out

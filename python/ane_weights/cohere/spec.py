@@ -40,6 +40,16 @@ COHERE_ENCODER_MIL_LINEAR_SUFFIXES: tuple[str, ...] = (
     "ff2_gu",
     "ff2_down",
 )
+COHERE_ENCODER_OP_FP8_KEYS: dict[str, tuple[str, ...]] = {
+    "ff1_gu": ("feed_forward1.gate_proj", "feed_forward1.up_proj"),
+    "ff1_down": ("feed_forward1.down_proj",),
+    "qkv": ("self_attn.qkv_proj",),
+    "att_out": ("self_attn.o_proj",),
+    "pw1": ("conv.pointwise_conv1",),
+    "pw2": ("conv.pointwise_conv2",),
+    "ff2_gu": ("feed_forward2.gate_proj", "feed_forward2.up_proj"),
+    "ff2_down": ("feed_forward2.down_proj",),
+}
 # Data-driven W4 -> Q8 / FP16 promotion thresholds derived from WSP kurtosis, fp8_scales, and ANE MAC audits.
 # On Apple Silicon ANE, Q8 INT8 linear_quantize_weights multiplies activations by 127 inside the +-32,768
 # fixed-point MAC accumulator before post-MAC scaling; ops with fp8_scale >= 150 must NEVER use Q8 on ANE
@@ -428,6 +438,115 @@ def expected_cpu_head_v2_keys(cfg: CohereConfig) -> frozenset[str]:
     return frozenset(keys)
 
 
+def resolve_encoder_op_fp8_scales(
+    cfg: CohereConfig,
+    fp8_scales: Mapping[str, float],
+    *,
+    layer_start: int = 0,
+    layer_end: int | None = None,
+) -> dict[str, float]:
+    """Maps each fused MIL encoder linear op `l{i}_{suffix}` to its peak scalar `fp8_scale`.
+
+    Raises ValueError if `fp8_scales` is non-empty yet matches zero ops in `[layer_start, layer_end)`.
+    """
+    hi = cfg.enc_layers if layer_end is None else layer_end
+    if not fp8_scales:
+        return {}
+    resolved: dict[str, float] = {}
+    matched_keys = 0
+    for l_idx in range(layer_start, hi):
+        p = f"encoder.layers.{l_idx}."
+        sp = f"{l_idx}."
+        for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+            bases = COHERE_ENCODER_OP_FP8_KEYS[suffix]
+            cand_keys = tuple(f"{prefix}{base}" for base in bases for prefix in (sp, p))
+            hits = [float(fp8_scales[k]) for k in cand_keys if k in fp8_scales]
+            if not hits:
+                continue
+            if not all(math.isfinite(v) and v >= 0.0 for v in hits):
+                raise ValueError(f"Non-finite or negative fp8_scale for l{l_idx}_{suffix}: {hits}")
+            matched_keys += len(hits)
+            resolved[f"l{l_idx}_{suffix}"] = max(hits)
+    if matched_keys == 0:
+        raise ValueError(
+            f"fp8_scales contained {len(fp8_scales)} keys but 0 matched layers {layer_start}..{hi - 1} "
+            f"(sample keys: {sorted(fp8_scales)[:3]})"
+        )
+    return resolved
+
+
+def validate_encoder_op_precision_tiers(
+    op_tiers: Mapping[str, PrecisionTier],
+    op_fp8_scales: Mapping[str, float],
+    *,
+    precision: str,
+    fp16_threshold: float = COHERE_FP16_ANE_MAC_THRESHOLD,
+    q8_max_safe_fp8: float = COHERE_Q8_MAX_SAFE_FP8_SCALE,
+) -> dict[str, Any]:
+    """Eternal Law: enforces ANE Q8 `fp8 < 150` MAC law & massive-activation `fp8 >= 1000` FP16 law on exported ops."""
+    if precision not in ("q4", "q8"):
+        raise ValueError(f"Unsupported Cohere precision {precision!r}; expected 'q4' or 'q8'")
+
+    tier_counts = {tier.value: 0 for tier in PrecisionTier}
+    for tier in op_tiers.values():
+        tier_counts[tier.value] += 1
+
+    violations: list[str] = []
+    if precision == "q8" and tier_counts[PrecisionTier.W4_LUT.value] > 0:
+        violations.append(
+            f"q8 bundle unexpectedly contains {tier_counts[PrecisionTier.W4_LUT.value]} W4_LUT ops"
+        )
+    if precision == "q4" and tier_counts[PrecisionTier.W4_LUT.value] == 0:
+        violations.append("q4 bundle contains 0 W4_LUT ops")
+
+    max_q8_fp8 = 0.0
+    max_q8_op: str | None = None
+    fp8_ge_150_ops = 0
+    fp8_ge_1000_ops = 0
+
+    for op_name, tier in sorted(op_tiers.items()):
+        fp8 = op_fp8_scales.get(op_name)
+        if fp8 is None:
+            continue
+        if fp8 >= q8_max_safe_fp8:
+            fp8_ge_150_ops += 1
+        if fp8 >= fp16_threshold:
+            fp8_ge_1000_ops += 1
+        if tier is PrecisionTier.Q8_CHANNEL:
+            if fp8 >= max_q8_fp8:
+                max_q8_fp8 = fp8
+                max_q8_op = op_name
+            if fp8 >= q8_max_safe_fp8:
+                violations.append(
+                    f"ANE Q8 MAC law VIOLATED on {op_name}: placed in Q8_CHANNEL with fp8_scale={fp8:.1f} "
+                    f">= {q8_max_safe_fp8:g}"
+                )
+        if fp8 >= fp16_threshold and tier is not PrecisionTier.FP16:
+            violations.append(
+                f"ANE FP16 massive-activation law VIOLATED on {op_name}: placed in {tier.value} "
+                f"with fp8_scale={fp8:.1f} >= {fp16_threshold:g}"
+            )
+        if precision == "q8" and fp8 >= q8_max_safe_fp8 and tier is not PrecisionTier.FP16:
+            violations.append(
+                f"ANE q8 protection law VIOLATED on {op_name}: placed in {tier.value} "
+                f"with fp8_scale={fp8:.1f} >= {q8_max_safe_fp8:g}"
+            )
+
+    if violations:
+        raise ValueError("; ".join(violations))
+
+    return {
+        "precision": precision,
+        "total_linear_ops": len(op_tiers),
+        "tier_counts": tier_counts,
+        "fp8_checked_ops": sum(1 for op in op_tiers if op in op_fp8_scales),
+        "fp8_ge_150_ops": fp8_ge_150_ops,
+        "fp8_ge_1000_ops": fp8_ge_1000_ops,
+        "max_q8_fp8_scale": round(max_q8_fp8, 3),
+        "max_q8_fp8_op": max_q8_op,
+    }
+
+
 def build_encoder_q4_protection_plan(
     cfg: CohereConfig,
     weights: Mapping[str, np.ndarray],
@@ -453,63 +572,25 @@ def build_encoder_q4_protection_plan(
         use `Q8_CHANNEL` when `fp8_scale < 150`, else `FP16`.
     """
     hi = cfg.enc_layers if layer_end is None else layer_end
-    scales = fp8_scales or {}
+    op_fp8 = resolve_encoder_op_fp8_scales(cfg, fp8_scales or {}, layer_start=layer_start, layer_end=hi)
     protected: dict[str, tuple[PrecisionTier, str]] = {}
-    matched_fp8_keys = 0
 
     for l_idx in range(layer_start, hi):
         p = f"encoder.layers.{l_idx}."
-        sp = f"{l_idx}."
-        op_tensors: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-            "ff1_gu": (
-                (p + "feed_forward1.gate_proj.weight", p + "feed_forward1.up_proj.weight"),
-                (
-                    sp + "feed_forward1.gate_proj",
-                    sp + "feed_forward1.up_proj",
-                    p + "feed_forward1.gate_proj",
-                    p + "feed_forward1.up_proj",
-                ),
-            ),
-            "ff1_down": (
-                (p + "feed_forward1.down_proj.weight",),
-                (sp + "feed_forward1.down_proj", p + "feed_forward1.down_proj"),
-            ),
-            "qkv": (
-                (p + "self_attn.linear_q.weight", p + "self_attn.linear_k.weight", p + "self_attn.linear_v.weight"),
-                (sp + "self_attn.qkv_proj", p + "self_attn.qkv_proj"),
-            ),
-            "att_out": (
-                (p + "self_attn.linear_out.weight",),
-                (sp + "self_attn.o_proj", p + "self_attn.o_proj"),
-            ),
-            "pw1": (
-                (p + "conv.pointwise_conv1.weight",),
-                (sp + "conv.pointwise_conv1", p + "conv.pointwise_conv1"),
-            ),
-            "pw2": (
-                (p + "conv.pointwise_conv2.weight",),
-                (sp + "conv.pointwise_conv2", p + "conv.pointwise_conv2"),
-            ),
-            "ff2_gu": (
-                (p + "feed_forward2.gate_proj.weight", p + "feed_forward2.up_proj.weight"),
-                (
-                    sp + "feed_forward2.gate_proj",
-                    sp + "feed_forward2.up_proj",
-                    p + "feed_forward2.gate_proj",
-                    p + "feed_forward2.up_proj",
-                ),
-            ),
-            "ff2_down": (
-                (p + "feed_forward2.down_proj.weight",),
-                (sp + "feed_forward2.down_proj", p + "feed_forward2.down_proj"),
-            ),
+        op_weight_keys: dict[str, tuple[str, ...]] = {
+            "ff1_gu": (p + "feed_forward1.gate_proj.weight", p + "feed_forward1.up_proj.weight"),
+            "ff1_down": (p + "feed_forward1.down_proj.weight",),
+            "qkv": (p + "self_attn.linear_q.weight", p + "self_attn.linear_k.weight", p + "self_attn.linear_v.weight"),
+            "att_out": (p + "self_attn.linear_out.weight",),
+            "pw1": (p + "conv.pointwise_conv1.weight",),
+            "pw2": (p + "conv.pointwise_conv2.weight",),
+            "ff2_gu": (p + "feed_forward2.gate_proj.weight", p + "feed_forward2.up_proj.weight"),
+            "ff2_down": (p + "feed_forward2.down_proj.weight",),
         }
-        for suffix, (w_keys, fp8_keys) in op_tensors.items():
+        for suffix, w_keys in op_weight_keys.items():
             op_name = f"l{l_idx}_{suffix}"
             reasons: list[str] = []
-            hits = [float(scales[k]) for k in fp8_keys if k in scales]
-            matched_fp8_keys += len(hits)
-            max_fp8 = max(hits, default=0.0)
+            max_fp8 = op_fp8.get(op_name, 0.0)
             if max_fp8 >= fp16_threshold:
                 reasons.append(f"fp8={max_fp8:.0f}")
             elif precision == "q8" and max_fp8 >= q8_max_safe_fp8:
@@ -532,11 +613,6 @@ def build_encoder_q4_protection_plan(
             # Never assign Q8 INT8 to an op whose activation peak * 127 threatens ANE's +-32,768 MAC limit.
             tier = PrecisionTier.FP16 if max_fp8 >= q8_max_safe_fp8 else PrecisionTier.Q8_CHANNEL
             protected[op_name] = (tier, ",".join(reasons))
-    if scales and matched_fp8_keys == 0:
-        raise ValueError(
-            f"fp8_scales contained {len(scales)} keys but 0 matched layers {layer_start}..{hi - 1} "
-            f"(sample keys: {sorted(scales)[:3]})"
-        )
     return protected
 
 

@@ -758,6 +758,11 @@ def test_fix_pipeline_canonicalize_ane_preset_and_cli_flags(tmp_path: Path) -> N
 
     assert main(["fix", "--model", str(src), "--out", str(tmp_path / "cli"), "--canonicalize-ane"]) == 0
     assert sha256_file(tmp_path / "cli" / "model.safetensors") == manifest["output_sha256"]
+    # Regression guard: multi-key `__metadata__` header canonicalization stays deterministic across repeated saves.
+    for run_idx in range(4):
+        rep_out = tmp_path / f"cli_rep_{run_idx}"
+        assert main(["fix", "--model", str(src), "--out", str(rep_out), "--canonicalize-ane"]) == 0
+        assert sha256_file(rep_out / "model.safetensors") == manifest["output_sha256"]
 
     # Individual flags, in pipeline order whatever the argv order; the lossy Fourier step comes after the gauges.
     argv = ["fix", "--model", str(src), "--out", str(tmp_path / "flags"), "--json", str(tmp_path / "flags.json")]
