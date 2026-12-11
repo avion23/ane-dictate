@@ -5,10 +5,12 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -306,8 +308,17 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
                                                                 std::move(voc));
             const size_t q_bytes = loaded.decoder.quantized_weight_bytes();
             const size_t tot_bytes = loaded.decoder.total_weight_bytes();
+            const size_t heap_dec = loaded.decoder.heap_weight_bytes();
+            const size_t heap_sub = loaded.sub.heap_weight_bytes();
             check(q_bytes > 0 && double(tot_bytes) <= 1.15 * double(q_bytes),
                   "loaded CohereDecoder weight bytes <= 1.15x quantized Matrix8 bytes (no duplicate FP16/FP32 copies)");
+            check(loaded.mapped_file != nullptr && loaded.decoder.lm_head.is_mapped_weights(),
+                  "v2 cpu_head.safetensors keeps INT8 weights zero-copy mmap'd");
+            check(heap_dec < 2u * 1024u * 1024u,
+                  "v2 CohereDecoder dirty heap weights stay < 2 MiB (zero-copy mmap)");
+            check(loaded.sub.out_w.empty() && loaded.sub.out_weights_f16() != nullptr &&
+                      heap_sub < 1024u * 1024u,
+                  "v2 CohereSubsampling keeps sub.out.w native FP16 (no 12-20 MiB dirty F32 copy)");
         }
     }
 }
@@ -588,13 +599,404 @@ void test_mel_frontend() {
     dictate::cohere::CohereMelFrontend mel(std::move(fb), win);
     dictate::cohere::CohereMelScratch sc;
 
-    std::vector<float> audio(16000, 0.f);
+    std::vector<float> audio(40000, 0.f); // 2.5 s -> 250 frames (exercises parallel STFT >= 160)
     for (size_t i = 0; i < audio.size(); ++i)
-        audio[i] = 0.2f * std::sin(float(i) * 0.1f);
+        audio[i] = 0.2f * std::sin(float(i) * 0.1f) + 0.05f * std::cos(float(i) * 0.037f);
     int frames = 0;
-    const auto &m = mel.compute(audio.data(), int(audio.size()), frames, sc);
+    const auto &m = mel.compute(audio.data(), 16000, frames, sc);
     check(frames == 100 && m.size() == 100 * 128, "1.0 s clip produces 100 x 128 Bessel-standardized mel frames");
     check(dictate::ane_io::all_finite(m.data(), m.size()), "mel features are finite");
+
+    // Verify incremental prefix caching + parallel STFT matches fresh non-cached compute closely.
+    const auto &m_inc = mel.compute(audio.data(), int(audio.size()), frames, sc);
+    check(frames == 250 && m_inc.size() == 250 * 128, "2.5 s clip produces 250 x 128 mel frames");
+    dictate::cohere::CohereMelScratch fresh_sc;
+    int fresh_frames = 0;
+    const auto &m_fresh = mel.compute(audio.data(), int(audio.size()), fresh_frames, fresh_sc);
+    check(fresh_frames == frames && m_fresh.size() == m_inc.size(), "incremental mel matches fresh frame count");
+    float max_diff = 0.f;
+    for (size_t i = 0; i < m_inc.size(); ++i)
+        max_diff = std::max(max_diff, std::fabs(m_inc[i] - m_fresh[i]));
+    check(max_diff < 1e-5f, "incremental cached mel matches fresh mel within 1e-5");
+}
+
+void test_fast_neon_silu_accuracy() {
+    constexpr size_t n = 20003; // non-multiple of 16 to test NEON 16-wide, 4-wide, and scalar tail
+    std::vector<float> xs(n);
+    for (size_t i = 0; i < n; ++i)
+        xs[i] = -100.f + 200.f * float(i) / float(n - 1);
+    std::vector<float> got = xs;
+    dictate::cohere::silu_fast_inplace(got.data(), got.size());
+    float max_abs = 0.f;
+    for (size_t i = 0; i < n; ++i) {
+        const double xd = double(xs[i]);
+        const float exact = float(xd / (1.0 + std::exp(-xd)));
+        max_abs = std::max(max_abs, std::fabs(got[i] - exact));
+    }
+    check(max_abs < 1e-5f, "fast NEON SiLU max abs error < 1e-5 across [-100, +100]");
+
+    std::vector<float> edge = {-1e38f, -88.f, -87.f, -20.f, 0.f, 20.f, 88.f, 1e38f,
+                               std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                               std::numeric_limits<float>::quiet_NaN()};
+    dictate::cohere::silu_fast_inplace(edge.data(), edge.size());
+    check(edge[0] == 0.f && edge[1] == 0.f, "fast NEON SiLU clamps extreme negative inputs cleanly to 0");
+    check(edge[4] == 0.f, "fast NEON SiLU(0) == 0");
+    check(std::fabs(edge[5] - 20.f) < 1e-5f && edge[7] == 1e38f, "fast NEON SiLU preserves large positive x");
+    check(std::isinf(edge[8]) && edge[8] > 0.f, "fast NEON SiLU(+Inf) == +Inf");
+    check(edge[9] == 0.f, "fast NEON SiLU(-Inf) == 0");
+    check(std::isnan(edge[10]), "fast NEON SiLU propagates NaN without silent fallback");
+}
+
+void test_subsampling_fused_neon_and_fp16_out_parity() {
+    using namespace dictate::cohere;
+    constexpr int enc_h = 32;
+    CohereSubsampling sub{};
+    sub.enc_hidden = enc_h;
+    sub.c0_wb.resize(size_t(sub_channels) * 10);
+    sub.dw1_w.resize(size_t(sub_channels) * 9);
+    sub.dw1_b.resize(size_t(sub_channels));
+    sub.pw1_w.resize(size_t(sub_channels) * size_t(sub_channels));
+    sub.pw1_b.resize(size_t(sub_channels));
+    sub.dw2_w.resize(size_t(sub_channels) * 9);
+    sub.dw2_b.resize(size_t(sub_channels));
+    sub.pw2_w.resize(size_t(sub_channels) * size_t(sub_channels));
+    sub.pw2_b.resize(size_t(sub_channels));
+    sub.out_b.resize(size_t(enc_h));
+
+    auto fill_sin = [](std::vector<float> &v, float scale, float phase) {
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = scale * std::sin(float(i + 1) * 0.031f + phase);
+    };
+    fill_sin(sub.c0_wb, 0.08f, 0.1f);
+    fill_sin(sub.dw1_w, 0.09f, 0.2f);
+    fill_sin(sub.dw1_b, 0.05f, 0.3f);
+    fill_sin(sub.pw1_w, 0.03f, 0.4f);
+    fill_sin(sub.pw1_b, 0.04f, 0.5f);
+    fill_sin(sub.dw2_w, 0.09f, 0.6f);
+    fill_sin(sub.dw2_b, 0.05f, 0.7f);
+    fill_sin(sub.pw2_w, 0.03f, 0.8f);
+    fill_sin(sub.pw2_b, 0.04f, 0.9f);
+    fill_sin(sub.out_b, 0.1f, 1.0f);
+
+    std::vector<float> out_w_f32(size_t(enc_h) * size_t(sub_channels * sub_freq));
+    fill_sin(out_w_f32, 0.02f, 1.1f);
+    sub.out_w_f16.resize(out_w_f32.size());
+    check(dictate::ane_io::to_f16(out_w_f32.data(), sub.out_w_f16.data(), out_w_f32.size()), "sub.out.w fits FP16");
+    // Round-trip reference out_w through FP16 so we compare exact arithmetic against the FP16 weights.
+    dictate::ane_io::f16_to_f32(sub.out_w_f16.data(), out_w_f32.data(), out_w_f32.size());
+
+    auto scalar_ref = [&](const std::vector<float> &mel, int frames, int &ref_t) {
+        const auto silu_d = [](double x) -> float { return float(x / (1.0 + std::exp(-x))); };
+        const int h1 = (frames + 1) / 2, w1 = mels / 2;
+        const int h2 = (h1 + 1) / 2, w2 = w1 / 2;
+        const int h3 = (h2 + 1) / 2, w3 = w2 / 2;
+        std::vector<float> x1(size_t(sub_channels) * size_t(h1) * size_t(w1), 0.f);
+        for (int c = 0; c < sub_channels; ++c) {
+            const float *k = sub.c0_wb.data() + size_t(c) * 10;
+            for (int oh = 0; oh < h1; ++oh) {
+                for (int ow = 0; ow < w1; ++ow) {
+                    double acc = double(k[9]);
+                    for (int kh = 0; kh < 3; ++kh) {
+                        const int ih = oh * 2 - 1 + kh;
+                        if (ih < 0 || ih >= frames)
+                            continue;
+                        for (int kw = 0; kw < 3; ++kw) {
+                            const int iw = ow * 2 - 1 + kw;
+                            if (iw >= 0 && iw < mels)
+                                acc += double(mel[size_t(ih) * size_t(mels) + size_t(iw)]) * double(k[kh * 3 + kw]);
+                        }
+                    }
+                    x1[(size_t(c) * size_t(h1) + size_t(oh)) * size_t(w1) + size_t(ow)] = silu_d(acc);
+                }
+            }
+        }
+        auto run_dw = [](const std::vector<float> &in, int hi, int wi, const std::vector<float> &w,
+                         const std::vector<float> &b) {
+            const int ho = (hi + 1) / 2, wo = (wi + 1) / 2;
+            std::vector<float> out(size_t(sub_channels) * size_t(ho) * size_t(wo), 0.f);
+            for (int c = 0; c < sub_channels; ++c) {
+                const float *k = w.data() + size_t(c) * 9;
+                for (int oh = 0; oh < ho; ++oh) {
+                    for (int ow = 0; ow < wo; ++ow) {
+                        double acc = double(b[size_t(c)]);
+                        for (int kh = 0; kh < 3; ++kh) {
+                            const int ih = oh * 2 - 1 + kh;
+                            if (ih < 0 || ih >= hi)
+                                continue;
+                            for (int kw = 0; kw < 3; ++kw) {
+                                const int iw = ow * 2 - 1 + kw;
+                                if (iw >= 0 && iw < wi)
+                                    acc += double(in[(size_t(c) * size_t(hi) + size_t(ih)) * size_t(wi) + size_t(iw)]) *
+                                           double(k[kh * 3 + kw]);
+                            }
+                        }
+                        out[(size_t(c) * size_t(ho) + size_t(oh)) * size_t(wo) + size_t(ow)] = float(acc);
+                    }
+                }
+            }
+            return out;
+        };
+        auto run_pw_silu = [&](const std::vector<float> &in, int sp, const std::vector<float> &w,
+                               const std::vector<float> &b) {
+            std::vector<float> out(size_t(sub_channels) * size_t(sp), 0.f);
+            for (int oc = 0; oc < sub_channels; ++oc) {
+                for (int s = 0; s < sp; ++s) {
+                    double acc = double(b[size_t(oc)]);
+                    for (int ic = 0; ic < sub_channels; ++ic)
+                        acc += double(w[size_t(oc) * size_t(sub_channels) + size_t(ic)]) *
+                               double(in[size_t(ic) * size_t(sp) + size_t(s)]);
+                    out[size_t(oc) * size_t(sp) + size_t(s)] = silu_d(acc);
+                }
+            }
+            return out;
+        };
+        const auto x2 = run_dw(x1, h1, w1, sub.dw1_w, sub.dw1_b);
+        const auto x3 = run_pw_silu(x2, h2 * w2, sub.pw1_w, sub.pw1_b);
+        const auto x5 = run_dw(x3, h2, w2, sub.dw2_w, sub.dw2_b);
+        const auto x6 = run_pw_silu(x5, h3 * w3, sub.pw2_w, sub.pw2_b);
+        ref_t = h3;
+        std::vector<float> planar(size_t(enc_h) * size_t(h3), 0.f);
+        for (int r = 0; r < enc_h; ++r) {
+            for (int t = 0; t < h3; ++t) {
+                double acc = double(sub.out_b[size_t(r)]);
+                for (int c = 0; c < sub_channels; ++c) {
+                    for (int f = 0; f < w3; ++f) {
+                        const float feat_v = x6[(size_t(c) * size_t(h3) + size_t(t)) * size_t(w3) + size_t(f)];
+                        acc += double(out_w_f32[size_t(r) * size_t(sub_channels * sub_freq) + size_t(c * w3 + f)]) *
+                               double(feat_v);
+                    }
+                }
+                planar[size_t(r) * size_t(h3) + size_t(t)] = float(acc);
+            }
+        }
+        return planar;
+    };
+
+    CohereSubsampling::Scratch sc{};
+    // Test edge small frames (1, 3, 17) AND multi-height-tile frame count (260 -> h2=65 > conv0_tile_h2=56!).
+    for (int frames : {1, 3, 17, 260}) {
+        std::vector<float> mel(size_t(frames) * size_t(mels));
+        for (size_t i = 0; i < mel.size(); ++i)
+            mel[i] = 0.6f * std::sin(float(i + 1) * 0.017f) - 0.2f * std::cos(float(i) * 0.043f);
+        int out_t = 0, ref_t = 0;
+        const auto &got = sub.run(mel.data(), frames, sc, out_t);
+        const auto ref = scalar_ref(mel, frames, ref_t);
+        check(out_t == ref_t && got.size() == ref.size(), "fused subsampler output shape matches scalar reference");
+        float max_err = 0.f;
+        for (size_t i = 0; i < got.size(); ++i)
+            max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
+        check(max_err < 1e-4f, "height-tiled + fused NEON SiLU + FP16 out_w subsampler matches scalar reference");
+    }
+}
+
+void test_mmap_v2_alignment_and_corruption() {
+    using namespace dictate::cohere;
+    struct TensorSpec {
+        std::string name;
+        std::string dtype;
+        std::vector<int64_t> shape;
+        std::vector<uint8_t> bytes;
+    };
+    auto write_safetensors = [](const fs::path &path, const std::vector<TensorSpec> &tensors, size_t extra_hdr_spaces) {
+        std::ostringstream hdr;
+        hdr << "{";
+        size_t off = 0;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            if (i > 0)
+                hdr << ",";
+            const auto &t = tensors[i];
+            hdr << "\"" << t.name << "\":{\"dtype\":\"" << t.dtype << "\",\"shape\":[";
+            for (size_t d = 0; d < t.shape.size(); ++d) {
+                if (d > 0)
+                    hdr << ",";
+                hdr << t.shape[d];
+            }
+            hdr << "],\"data_offsets\":[" << off << "," << (off + t.bytes.size()) << "]}";
+            off += t.bytes.size();
+        }
+        for (size_t s = 0; s < extra_hdr_spaces; ++s)
+            hdr << ' ';
+        hdr << "}";
+        const std::string hstr = hdr.str();
+        const uint64_t hlen = uint64_t(hstr.size());
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+        out.write(hstr.data(), std::streamsize(hstr.size()));
+        for (const auto &t : tensors)
+            out.write(reinterpret_cast<const char *>(t.bytes.data()), std::streamsize(t.bytes.size()));
+    };
+
+    auto make_f32_bytes = [](size_t n, float val) {
+        std::vector<float> v(n, val);
+        std::vector<uint8_t> b(n * sizeof(float));
+        std::memcpy(b.data(), v.data(), b.size());
+        return b;
+    };
+    auto make_f16_bytes = [](size_t n, float val) {
+        std::vector<float16_t> v(n, float16_t(val));
+        std::vector<uint8_t> b(n * sizeof(float16_t));
+        std::memcpy(b.data(), v.data(), b.size());
+        return b;
+    };
+    auto make_i8_bytes = [](size_t n, int8_t val) {
+        std::vector<uint8_t> b(n, uint8_t(val));
+        return b;
+    };
+    auto make_u16_bytes = [](const std::vector<uint16_t> &v) {
+        std::vector<uint8_t> b(v.size() * sizeof(uint16_t));
+        std::memcpy(b.data(), v.data(), b.size());
+        return b;
+    };
+
+    auto make_vocab = []() {
+        CohereVocab v{};
+        v.enc_hidden = 16;
+        v.enc_layers = 1;
+        v.enc_heads = 2;
+        v.dec_hidden = 16;
+        v.dec_layers = 1;
+        v.dec_q_heads = 2;
+        v.dec_kv_heads = 1;
+        v.dec_head_dim = 8;
+        v.dec_ffn = 16;
+        v.dec_vocab = 16;
+        v.eos_id = 3;
+        v.nospeech_id = 1;
+        v.max_length = 12;
+        v.control_ids = {
+            {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+            {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+            {"<|verbatim|>", 10}, {"<|en|>", 11},
+        };
+        v.is_special.assign(16, 0);
+        for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+            v.is_special[size_t(id)] = 1;
+        v.decoded_bytes.assign(16, "a");
+        v.decoded_bytes[0] = " ";
+        v.decoded_bytes[2] = " ok";
+        return v;
+    };
+
+    auto build_v2_tensors = [&](bool bad_scale, bool nan_out_w) {
+        std::vector<TensorSpec> ts;
+        auto add_f32 = [&](const std::string &name, std::vector<int64_t> sh, float val) {
+            size_t elems = 1;
+            for (auto d : sh)
+                elems *= size_t(d);
+            ts.push_back({name, "F32", std::move(sh), make_f32_bytes(elems, val)});
+        };
+        auto add_m8 = [&](const std::string &base, int rows, int cols, int8_t qv, float sv) {
+            ts.push_back({base + ".q", "I8", {rows, cols}, make_i8_bytes(size_t(rows) * size_t(cols), qv)});
+            ts.push_back({base + ".scale", "F32", {rows}, make_f32_bytes(size_t(rows), sv)});
+        };
+        add_f32("mel.filters", {mels, bins}, 0.01f);
+        add_f32("mel.window", {win_length}, 1.0f);
+        add_f32("sub.conv0.w", {sub_channels, 1, 3, 3}, 0.001f);
+        add_f32("sub.conv0.b", {sub_channels}, 0.f);
+        add_f32("sub.dw1.w", {sub_channels, 1, 3, 3}, 0.001f);
+        add_f32("sub.dw1.b", {sub_channels}, 0.f);
+        add_f32("sub.pw1.w", {sub_channels, sub_channels}, 0.001f);
+        add_f32("sub.pw1.b", {sub_channels}, 0.f);
+        add_f32("sub.dw2.w", {sub_channels, 1, 3, 3}, 0.001f);
+        add_f32("sub.dw2.b", {sub_channels}, 0.f);
+        add_f32("sub.pw2.w", {sub_channels, sub_channels}, 0.001f);
+        add_f32("sub.pw2.b", {sub_channels}, 0.f);
+        auto out_w_b = make_f16_bytes(size_t(16) * size_t(sub_channels * sub_freq), 0.001f);
+        if (nan_out_w) {
+            const uint16_t f16_nan = 0x7E00u;
+            std::memcpy(out_w_b.data(), &f16_nan, sizeof(f16_nan));
+        }
+        ts.push_back({"sub.out.w", "F16", {16, sub_channels * sub_freq}, std::move(out_w_b)});
+        add_f32("sub.out.b", {16}, 0.f);
+
+        // Put a strong positive row 3 (EOS) in lm_head so decode stops immediately after 1 step.
+        std::vector<uint8_t> lm_q(16 * 16, uint8_t(int8_t(1)));
+        for (size_t c = 0; c < 16; ++c)
+            lm_q[3 * 16 + c] = uint8_t(int8_t(100));
+        ts.push_back({"dec.lm_head.q", "I8", {16, 16}, std::move(lm_q)});
+        ts.push_back({"dec.lm_head.scale", "F32", {16}, make_f32_bytes(16, bad_scale ? -0.5f : 0.01f)});
+        ts.push_back({"dec.embed_special.ids", "U16", {2}, make_u16_bytes({3, 11})});
+        add_f32("dec.embed_special.vecs", {2, 16}, 0.1f);
+        add_f32("dec.final_norm", {16}, 1.0f);
+
+        add_f32("dec.0.self_norm", {16}, 1.0f);
+        add_m8("dec.0.self.qkv", 32, 16, 0, 0.01f);
+        add_m8("dec.0.self.o", 16, 16, 0, 0.01f);
+        add_f32("dec.0.self.qn", {8}, 1.0f);
+        add_f32("dec.0.self.kn", {8}, 1.0f);
+        add_f32("dec.0.cross_norm", {16}, 1.0f);
+        add_m8("dec.0.cross.q", 16, 16, 0, 0.01f);
+        add_m8("dec.0.cross.kv", 32, 16, 0, 0.01f);
+        add_m8("dec.0.cross.o", 16, 16, 0, 0.01f);
+        add_f32("dec.0.cross.qn", {8}, 1.0f);
+        add_f32("dec.0.cross.kn", {8}, 1.0f);
+        add_f32("dec.0.ffn_norm", {16}, 1.0f);
+        add_m8("dec.0.ffn.gu", 32, 16, 0, 0.01f);
+        add_m8("dec.0.ffn.down", 16, 16, 0, 0.01f);
+        return ts;
+    };
+
+    const fs::path tmp_st = fs::temp_directory_path() / "cohere_mmap_v2_test.safetensors";
+    const auto ts = build_v2_tensors(false, false);
+
+    // 1. Test ALL 4 header alignment residues (0, 1, 2, 3 mod 4) under ASan + UBSan!
+    bool saw_aligned = false, saw_unaligned = false;
+    for (size_t pad = 0; pad < 4; ++pad) {
+        write_safetensors(tmp_st, ts, pad);
+        auto head = load_cohere_cpu_head(tmp_st.string(), make_vocab());
+        check(head.mapped_file != nullptr && !head.mapped_file->empty(), "v2 load attaches MappedFile");
+        check(head.decoder.lm_head.is_mapped_weights(), "INT8 lm_head stays zero-copy mmap'd for all header alignments");
+        check(head.decoder.layers[0].ffn_gu.is_mapped_weights(), "INT8 layer weights stay zero-copy mmap'd");
+        check(head.sub.out_w.empty() && head.sub.out_weights_f16() != nullptr, "sub.out.w stays native FP16");
+        if (head.decoder.lm_head.scale_ptr != nullptr && head.decoder.lm_head.scale.empty())
+            saw_aligned = true;
+        else if (head.decoder.lm_head.scale_ptr == nullptr && !head.decoder.lm_head.scale.empty())
+            saw_unaligned = true;
+
+        // Run subsampling + decoder directly on mmap'd tensors (exercises NEON loads under ASan/UBSan).
+        CohereSubsampling::Scratch sub_sc{};
+        std::vector<float> mel_in(8 * size_t(mels), 0.1f);
+        int out_t = 0;
+        const auto &planar = head.sub.run(mel_in.data(), 8, sub_sc, out_t);
+        check(out_t == 1 && planar.size() == 16, "mmap subsampling run succeeds");
+
+        // Move decoder out and destroy CohereCpuHead to verify shared_ptr<const MappedFile> lifetime safety.
+        CohereDecoder moved_dec = std::move(head.decoder);
+        head = CohereCpuHead{};
+        std::vector<float> enc_row(4 * 16, 0.05f);
+        CohereDecoder::Scratch dec_sc{};
+        (void)moved_dec.decode(enc_row.data(), 4, 4 * frame_samples, dictate::Language::en, true, 2, dec_sc);
+        check(moved_dec.mapped_file != nullptr, "moved CohereDecoder keeps MappedFile alive");
+    }
+    check(saw_aligned && saw_unaligned, "tested both 4B-aligned zero-copy and unaligned-fallback F32 scale paths");
+
+    // 2. Corruption & unmappable file loud failures (zero silent fallbacks).
+    const auto expect_load_fail = [&](const fs::path &p, const char *what) {
+        bool threw = false;
+        try {
+            (void)load_cohere_cpu_head(p.string(), make_vocab());
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        check(threw, what);
+    };
+    expect_load_fail(fs::temp_directory_path() / "does_not_exist_cohere_mmap.safetensors",
+                     "missing file fails loudly");
+    {
+        std::ofstream empty_f(tmp_st, std::ios::binary | std::ios::trunc);
+    }
+    expect_load_fail(tmp_st, "0-byte empty file fails loudly");
+    {
+        write_safetensors(tmp_st, ts, 0);
+        const auto full_sz = fs::file_size(tmp_st);
+        fs::resize_file(tmp_st, full_sz - 16); // truncate payload
+    }
+    expect_load_fail(tmp_st, "truncated tensor payload fails loudly");
+    write_safetensors(tmp_st, build_v2_tensors(true, false), 0);
+    expect_load_fail(tmp_st, "negative Matrix8 scale fails loudly");
+    write_safetensors(tmp_st, build_v2_tensors(false, true), 0);
+    expect_load_fail(tmp_st, "NaN in FP16 sub.out.w fails loudly");
+    fs::remove(tmp_st);
 }
 
 void test_dynamic_row_stealing_gemv_parity() {
@@ -760,6 +1162,16 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
         for (size_t i = 0; i < n; ++i)
             out[i] = x[i] * inv * w[i];
     };
+    const auto ref_gemv = [](const dictate::cohere::CohereMatrix8 &m, const int8_t *xq, float xs, float *y) {
+        const int8_t *w = m.weights();
+        const float *sc = m.scales();
+        for (size_t r = 0; r < m.rows; ++r) {
+            int32_t acc = 0;
+            for (size_t c = 0; c < m.cols; ++c)
+                acc += int32_t(w[r * m.cols + c]) * int32_t(xq[c]);
+            y[r] = float(acc) * (sc[r] * xs);
+        }
+    };
     const auto &ref_ly = dec.layers[0];
     std::vector<float> ref_ck(size_t(q_heads) * size_t(valid_t) * size_t(hd), 0.f);
     std::vector<float> ref_cv(size_t(q_heads) * size_t(valid_t) * size_t(hd), 0.f);
@@ -767,7 +1179,7 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
     std::vector<float> kv_row(size_t(2 * d_dec), 0.f);
     for (int t = 0; t < valid_t; ++t) {
         const float es = dictate::simd::quantize_vec(enc_row.data() + size_t(t) * size_t(d_enc), eq.data(), size_t(d_enc));
-        dictate::simd::gemv8(ref_ly.cross_kv, eq.data(), es, kv_row.data(), 1);
+        ref_gemv(ref_ly.cross_kv, eq.data(), es, kv_row.data());
         for (int qh = 0; qh < q_heads; ++qh) {
             const size_t off = (size_t(qh) * size_t(valid_t) + size_t(t)) * size_t(hd);
             ref_rmsnorm(kv_row.data() + size_t(qh * hd), ref_ly.cross_kn.data(), size_t(hd), ref_ck.data() + off);
@@ -781,7 +1193,7 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
     dec.lookup_embedding(11, cur_x.data()); // prompt last token for Language::en
     ref_rmsnorm(cur_x.data(), ref_ly.cross_norm.data(), size_t(d_dec), norm_x.data());
     float qs = dictate::simd::quantize_vec(norm_x.data(), qbuf.data(), size_t(d_dec));
-    dictate::simd::gemv8(ref_ly.cross_q, qbuf.data(), qs, cq.data(), 1);
+    ref_gemv(ref_ly.cross_q, qbuf.data(), qs, cq.data());
     const float inv_sqrt_hd = 1.f / std::sqrt(float(hd));
     for (int qh = 0; qh < q_heads; ++qh) {
         ref_rmsnorm(cq.data() + size_t(qh * hd), ref_ly.cross_qn.data(), size_t(hd), cq.data() + size_t(qh * hd));
@@ -809,12 +1221,12 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
         }
     }
     qs = dictate::simd::quantize_vec(attn_out.data(), qbuf.data(), size_t(d_dec));
-    dictate::simd::gemv8(ref_ly.cross_o, qbuf.data(), qs, proj_out.data(), 1);
+    ref_gemv(ref_ly.cross_o, qbuf.data(), qs, proj_out.data());
     for (size_t i = 0; i < size_t(d_dec); ++i)
         cur_x[i] += proj_out[i];
     ref_rmsnorm(cur_x.data(), dec.final_norm.data(), size_t(d_dec), norm_x.data());
     qs = dictate::simd::quantize_vec(norm_x.data(), qbuf.data(), size_t(d_dec));
-    dictate::simd::gemv8(dec.lm_head, qbuf.data(), qs, ref_logits.data(), 1);
+    ref_gemv(dec.lm_head, qbuf.data(), qs, ref_logits.data());
 
     // Run CohereDecoder::decode with 1 lane and 6 lanes (FP16 cross-KV + parallel 8-head cross-attn).
     dictate::cohere::CohereDecoder::Scratch sc1{}, sc6{};
@@ -908,6 +1320,9 @@ int main() try {
     test_dynamic_row_stealing_gemv_parity();
     test_fp16_cross_kv_parity_and_persistent_team_reuse();
     test_mel_frontend();
+    test_fast_neon_silu_accuracy();
+    test_subsampling_fused_neon_and_fp16_out_parity();
+    test_mmap_v2_alignment_and_corruption();
     test_real_cohere_nano_if_installed();
     return 0;
 } catch (const std::exception &e) {
