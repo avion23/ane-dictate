@@ -433,6 +433,7 @@ def build_encoder_q4_protection_plan(
     weights: Mapping[str, np.ndarray],
     fp8_scales: Mapping[str, float] | None = None,
     *,
+    precision: str = "q4",
     layer_start: int = 0,
     layer_end: int | None = None,
     fp16_threshold: float = COHERE_FP16_ANE_MAC_THRESHOLD,
@@ -440,15 +441,16 @@ def build_encoder_q4_protection_plan(
     kurtosis_threshold: float = COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD,
     rank1_energy_threshold: float = COHERE_RANK1_ENERGY_THRESHOLD,
 ) -> dict[str, tuple[PrecisionTier, str]]:
-    """Data-driven W4 -> (Q8_CHANNEL | FP16) protection table for fused MIL encoder ops.
+    """Data-driven protection table (`W4 -> Q8 | FP16` for `q4`; `Q8 -> FP16` for `q8`) for fused MIL encoder ops.
 
     Hardware law (empirically verified on M4 ANE vs CPU):
       - `Q8_CHANNEL` (int8 linear_quantize_weights) amplifies activations by 127 inside the +-32,768 ANE
         fixed-point MAC accumulator; ops with `fp8_scale >= 150` MUST NOT be placed in Q8 on ANE.
-      - Massive-activation ops (`fp8_scale >= 1000`) are kept in `FP16` (zero x127 MAC amplification).
-      - Low-activation boundary layers (`L0, L_{N-2}, L_{N-1}`), heavy-tail ops (`kurt >= 20`, including
-        `pw2` which is absent from `fp8_scales.safetensors`), and isolated rank-1 spectral spikes
-        (`s_0^2 / ||W||_F^2 >= 0.12`, e.g. `2B L36.att_out`) use `Q8_CHANNEL` when `fp8_scale < 150`, else `FP16`.
+      - In `q8` mode, EVERY op with `fp8_scale >= 150` is promoted to `FP16` (zero x127 MAC amplification).
+      - In `q4` mode, massive-activation ops (`fp8_scale >= 1000`) use `FP16`; smooth body ops with
+        `150 <= fp8_scale < 1000` safely remain in FP16-centroid `W4_LUT`; boundary layers (`L0, L_{N-2}, L_{N-1}`),
+        heavy-tail ops (`kurt >= 20`, including `pw2`), and rank-1 spikes (`s_0^2 / ||W||_F^2 >= max(0.12, 3*MP)`)
+        use `Q8_CHANNEL` when `fp8_scale < 150`, else `FP16`.
     """
     hi = cfg.enc_layers if layer_end is None else layer_end
     scales = fp8_scales or {}
@@ -510,6 +512,8 @@ def build_encoder_q4_protection_plan(
             max_fp8 = max(hits, default=0.0)
             if max_fp8 >= fp16_threshold:
                 reasons.append(f"fp8={max_fp8:.0f}")
+            elif precision == "q8" and max_fp8 >= q8_max_safe_fp8:
+                reasons.append(f"fp8_q8_unsafe={max_fp8:.0f}")
             present_w = [weights[k] for k in w_keys if k in weights]
             if present_w:
                 max_kurt = max(_excess_kurtosis(w) for w in present_w)

@@ -462,6 +462,16 @@ def test_cohere_eternal_laws_vitality_tiering_qk_lift_and_jetsam_budget() -> Non
     assert "l5_ff1_down" in plan and plan["l5_ff1_down"][0] is PrecisionTier.FP16 and "fp8=" in plan["l5_ff1_down"][1]
     assert "l5_pw2" in plan and plan["l5_pw2"][0] is PrecisionTier.Q8_CHANNEL and "kurt=" in plan["l5_pw2"][1]
     assert "l0_ff2_gu" in plan and "l23_ff1_gu" in plan and "l5_ff1_gu" not in plan
+    # Regression test: precision="q8" MUST promote 150 <= fp8 < 1000 ops to FP16 (unsafe in ANE Q8 x127 MAC),
+    # while precision="q4" leaves them safely in FP16-centroid W4_LUT.
+    plan_q4_mid = build_encoder_q4_protection_plan(
+        cfg_nano, w_syn, {"5.feed_forward2.down_proj": 500.0}, precision="q4", layer_start=5, layer_end=6
+    )
+    plan_q8_mid = build_encoder_q4_protection_plan(
+        cfg_nano, w_syn, {"5.feed_forward2.down_proj": 500.0}, precision="q8", layer_start=5, layer_end=6
+    )
+    assert "l5_ff2_down" not in plan_q4_mid
+    assert "l5_ff2_down" in plan_q8_mid and plan_q8_mid["l5_ff2_down"][0] is PrecisionTier.FP16
     with pytest.raises(ValueError, match="0 matched"):
         build_encoder_q4_protection_plan(cfg_nano, w_syn, {"wrong.prefix.foo": 999.0}, layer_start=0, layer_end=24)
 

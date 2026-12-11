@@ -84,7 +84,7 @@ struct CohereSubsampling {
     std::vector<float> pw1_w, pw1_b; // [256][256], [256]
     std::vector<float> dw2_w, dw2_b; // [256][9], [256]
     std::vector<float> pw2_w, pw2_b; // [256][256], [256]
-    std::vector<float> out_w, out_b; // [enc_hidden][4096], [enc_hidden] (pre-scaled by 64x for lifted ANE gauge)
+    std::vector<float> out_w, out_b; // [enc_hidden][4096], [enc_hidden] (pre-scaled by cohere_ane_residual_scale)
 
     const std::vector<float> &run(const float *mel, int frames, Scratch &sc, int &out_t) const;
 };
@@ -125,7 +125,9 @@ class CohereDecoder {
         std::vector<float> gu_buf;
         std::vector<float> ffn_mid;
         std::vector<int8_t> q_buf;
-        std::vector<float> kv_tmp;      // [2 * q_heads * head_dim]
+        std::vector<int8_t> enc_q;      // [valid_t * enc_hidden] pre-quantized encoder frames for L2-hot cross_kv
+        std::vector<float> enc_s;       // [valid_t] per-frame quantization scales
+        std::vector<float> kv_tmp;      // [valid_t * 2 * q_heads * head_dim] parallel cross_kv scratch
         std::vector<float> cos_tab;     // [head_dim / 2]
         std::vector<float> sin_tab;     // [head_dim / 2]
         std::vector<float> cur_x;       // [dec_hidden]

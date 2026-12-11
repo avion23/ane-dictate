@@ -256,20 +256,34 @@ Args parse(int argc, char **argv) {
     if (!a.lang.empty() && !dictate::LanguageMask::parse(a.lang))
         throw Usage("--lang expects auto or comma-separated en,de,fr,es,it,nl,pl");
     if (spec->options & backend) {
+        const auto is_cohere_dir = [](const fs::path &dir) {
+            std::error_code ec;
+            return fs::is_regular_file(dir / "cohere_vocab.json", ec) ||
+                   fs::is_regular_file(dir / "coreml_q4" / "cohere_vocab.json", ec) ||
+                   fs::is_regular_file(dir / "coreml_q8" / "cohere_vocab.json", ec);
+        };
+        const std::string env_model = env_or("ANE_DICTATE_MODEL", "");
+        const std::string explicit_or_env = !a.model.empty() ? a.model : env_model;
         std::string probe_cohere_dir;
-        std::string probe_parakeet_dir = a.model;
-        if (a.model.empty() && !a.config.model && env_or("ANE_DICTATE_MODEL", "").empty()) {
+        std::string probe_parakeet_dir;
+        if (!explicit_or_env.empty()) {
+            if (is_cohere_dir(explicit_or_env))
+                probe_cohere_dir = explicit_or_env;
+            else
+                probe_parakeet_dir = explicit_or_env;
+        } else if (a.config.model) {
+            if (is_cohere_dir(*a.config.model))
+                probe_cohere_dir = *a.config.model;
+            else
+                probe_parakeet_dir = *a.config.model;
+        } else {
             try {
                 probe_cohere_dir = default_model_dir(preferred_cohere_subdir());
             } catch (...) {
                 probe_cohere_dir.clear();
             }
-        }
-        if (probe_parakeet_dir.empty()) {
             try {
-                const std::string fallback_dir =
-                    a.config.model ? *a.config.model : default_model_dir("parakeet");
-                probe_parakeet_dir = env_or("ANE_DICTATE_MODEL", fallback_dir);
+                probe_parakeet_dir = default_model_dir("parakeet");
             } catch (...) {
                 probe_parakeet_dir.clear();
             }
@@ -305,7 +319,7 @@ Args parse(int argc, char **argv) {
             const bool same_config_backend =
                 a.backend_name.empty() ||
                 (a.config.backend && dictate::parse_backend(*a.config.backend) == a.backend);
-            std::string cohere_probe = a.model;
+            std::string cohere_probe = !a.model.empty() ? a.model : env_model;
             if (cohere_probe.empty() && a.backend == dictate::Backend::cohere_coreml) {
                 try {
                     cohere_probe = a.config.model ? *a.config.model : default_model_dir(preferred_cohere_subdir());

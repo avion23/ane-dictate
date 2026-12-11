@@ -707,7 +707,9 @@ def export_cohere_bundle(
     _, vitality = export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir)
     cpu_head_bytes = (out_dir / "cpu_head.safetensors").stat().st_size
 
-    q4_plan = build_encoder_q4_protection_plan(cfg, weights, fp8_scales, layer_start=0, layer_end=cfg.enc_layers)
+    q4_plan = build_encoder_q4_protection_plan(
+        cfg, weights, fp8_scales, precision=precision, layer_start=0, layer_end=cfg.enc_layers
+    )
     n_fp16_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.FP16)
     n_q8_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.Q8_CHANNEL)
     print(

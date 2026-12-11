@@ -842,7 +842,9 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     sc.gu_buf.resize(size_t(2 * d_ffn));
     sc.ffn_mid.resize(size_t(d_ffn));
     sc.q_buf.resize(size_t(std::max({d_dec, d_enc, d_ffn})));
-    sc.kv_tmp.resize(size_t(2 * q_heads * hd));
+    sc.enc_q.resize(size_t(valid_t) * size_t(d_enc));
+    sc.enc_s.resize(size_t(valid_t));
+    sc.kv_tmp.resize(size_t(valid_t) * size_t(2 * q_heads * hd));
     sc.cos_tab.resize(size_t(half_hd));
     sc.sin_tab.resize(size_t(half_hd));
     sc.cur_x.resize(size_t(d_dec));
@@ -863,20 +865,48 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     sc.gen_margins.reserve(size_t(max_gen));
 
     // 1. Precompute fused cross-attention K (with cross.kn RMSNorm) & V across [0..<valid_t].
+    // Layer-outer + parallel frame-inner keeps each 2.62 MB cross_kv matrix hot in L2 cache instead of
+    // re-streaming 8 x 2.62 MB = 21 MB across all 112 frames single-threaded.
     for (int t = 0; t < valid_t; ++t) {
-        const float *enc_t = enc_row + size_t(t) * size_t(d_enc);
-        const float s_enc = simd::quantize_vec(enc_t, sc.q_buf.data(), size_t(d_enc));
-        for (int l = 0; l < n_layers; ++l) {
-            const auto &ly = layers[size_t(l)];
-            simd::gemv8(ly.cross_kv, sc.q_buf.data(), s_enc, sc.kv_tmp.data(), 1);
-            const float *k_src = sc.kv_tmp.data();
-            const float *v_src = sc.kv_tmp.data() + size_t(q_heads * hd);
-            for (int qh = 0; qh < q_heads; ++qh) {
-                const size_t dst_off =
-                    ((size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) + size_t(t)) * size_t(hd);
-                rmsnorm_vec(k_src + size_t(qh * hd), ly.cross_kn.data(), size_t(hd), eps, sc.cross_k.data() + dst_off);
-                std::copy_n(v_src + size_t(qh * hd), hd, sc.cross_v.data() + dst_off);
-            }
+        sc.enc_s[size_t(t)] = simd::quantize_vec(enc_row + size_t(t) * size_t(d_enc),
+                                                 sc.enc_q.data() + size_t(t) * size_t(d_enc), size_t(d_enc));
+    }
+    struct CrossKvJob {
+        const simd::Matrix8 *cross_kv;
+        const float *cross_kn;
+        const int8_t *enc_q;
+        const float *enc_s;
+        float *kv_all;
+        float *cross_k;
+        float *cross_v;
+        int l, valid_t, d_enc, q_heads, hd;
+        float eps;
+    };
+    const auto cross_kv_frame = [](void *ctx, size_t ti) {
+        const auto &j = *static_cast<const CrossKvJob *>(ctx);
+        const int t = int(ti);
+        const size_t kv_stride = size_t(2 * j.q_heads * j.hd);
+        float *kv_out = j.kv_all + size_t(t) * kv_stride;
+        simd::gemv8(*j.cross_kv, j.enc_q + size_t(t) * size_t(j.d_enc), j.enc_s[size_t(t)], kv_out, 1);
+        const float *k_src = kv_out;
+        const float *v_src = kv_out + size_t(j.q_heads * j.hd);
+        for (int qh = 0; qh < j.q_heads; ++qh) {
+            const size_t dst_off =
+                ((size_t(j.l) * size_t(j.q_heads) + size_t(qh)) * size_t(j.valid_t) + size_t(t)) * size_t(j.hd);
+            rmsnorm_vec(k_src + size_t(qh * j.hd), j.cross_kn, size_t(j.hd), j.eps, j.cross_k + dst_off);
+            std::copy_n(v_src + size_t(qh * j.hd), j.hd, j.cross_v + dst_off);
+        }
+    };
+    for (int l = 0; l < n_layers; ++l) {
+        const auto &ly = layers[size_t(l)];
+        CrossKvJob job{&ly.cross_kv, ly.cross_kn.data(), sc.enc_q.data(), sc.enc_s.data(), sc.kv_tmp.data(),
+                       sc.cross_k.data(), sc.cross_v.data(), l, valid_t, d_enc, q_heads, hd, eps};
+        if (lanes > 1 && valid_t >= 4) {
+            dispatch_apply_f(size_t(valid_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job,
+                             cross_kv_frame);
+        } else {
+            for (int t = 0; t < valid_t; ++t)
+                cross_kv_frame(&job, size_t(t));
         }
     }
 

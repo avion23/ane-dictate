@@ -83,8 +83,8 @@ Re-run `sign_local.sh` (without `--init`) and `brew services restart ane-dictate
 
 | Backend (`sample_en` / `short_en` ~5.8 s) | Batch Total (`ANE` + `CPU`) | `long_en` (17.9 s) | Warm Boot | Peak Footprint | 7-Stratum OpenASR WER *(70-clip MDE)* | Live Lag (mean / p90) | NonSpeech | GPU |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`cohere-coreml` `2.0B q4`** *(48L `3 × 16L` 3-tier `FP16/Q8/W4` ANE + 8L Matrix8)* | **118.6 ms** *(37.7 + 77.5 ms)* | **355.9 ms** | **372 ms** | **286 MB** | **5.07%** *(67-clip SNR sweep, 1,301 w)* | — | `0` | **0%** |
-| **`cohere-coreml` `2.0B q8`** *(48L `3 × 16L` ANE + 8L GQA INT8, default)* | **156.7 ms** *(80.6 + 71.3 ms)* | — | **~390 ms** | ~2.2 GB | **2.55% EU-6** *(stock floor)* | **285 / 400 ms** | `0` | **0%** |
+| **`cohere-coreml` `2.0B q8`** *(48L `3 × 16L` 2-tier `FP16/Q8` ANE + 8L Matrix8, Mac optimal)* | **99.7 ms** *(37.3 + 59.2 ms)* | **290.5 ms** | **192 ms** | **282 MB** | **4.46%** *(67-clip SNR sweep, 1,301 w)* | **285 / 400 ms** | `0` | **0%** |
+| **`cohere-coreml` `2.0B q4`** *(48L `3 × 16L` 3-tier `FP16/Q8/W4` ANE + 8L Matrix8, iOS optimal)* | **99.3 ms** *(37.5 + 58.4 ms)* | **295.2 ms** | **194 ms** | **287 MB** | **5.07%** *(67-clip SNR sweep, 1,301 w)* | — | `0` | **0%** |
 | **`cohere-coreml` `Nano q4`** *(24L 3-tier `FP16/Q8/W4` ANE + 4L Matrix8)* | **43.0 ms** *(7.8 + 32.2 ms)* | **132.4 ms** | **89 ms** | **178 MB** | **6.38%** *(67-clip SNR sweep, 1,301 w)* | — | `0` | **0%** |
 | **`cohere-coreml` `Nano q8`** *(24L ANE + 4L GQA INT8)* | **54.3 ms** *(17.6 + 32.1 ms)* | — | **237 ms** | ~520 MB | **5.00%** *(61/1,220; `?` F1 **94.1%**)* | **217 / 320 ms** | `0` | **0%** |
 | **`parakeet-coreml` `q4`** *(3-Bucket Hybrid Q4 + Stock-GPTQ Head)* | **16.6–18.2 ms** | **52.10 ms** | **87–114 ms** | **164–174 MB** | **7.38%** *(90/1,220; `?` F1 90.9%)* | **324 / 580 ms** | `0` | **0%** |

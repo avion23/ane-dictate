@@ -412,6 +412,7 @@ def run_cohere_pipeline(
             audit.config,
             weights,
             fp8_scales,
+            precision=precision,
             layer_start=0,
             layer_end=audit.config.enc_layers,
         )
@@ -439,8 +440,11 @@ def run_cohere_pipeline(
             return report
 
         fsm.dispatch(CoherePipelineEvent.AUDIT_OK)
+        # Release the 8 GB FP32 weight map before export_cohere_bundle loads its own copy.
+        del weights, emb_w
 
         # Step 3: Export into isolated staging directory (never mutates target_out_dir before gates pass).
+        resolved_out.parent.mkdir(parents=True, exist_ok=True)
         staging_parent = Path(tempfile.mkdtemp(prefix=f"cohere_pipe_{os.getpid()}_", dir=str(resolved_out.parent)))
         staging_bundle = staging_parent / f"coreml_{precision}"
         export_report = exporter.export_cohere_bundle(

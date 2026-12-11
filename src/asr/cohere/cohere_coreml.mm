@@ -96,6 +96,8 @@ CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision
     std::vector<fs::path> t32;
     if (buckets == CoreMLBuckets::both) {
         t32 = find_stage_dirs(bundle_dir, bucket_small);
+        if (t32.size() != t112.size())
+            t32.clear();
     }
 
     fs::path weights_path;
@@ -200,6 +202,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.in_attn = make_fp16_array(1, cap);
     chain.stages.resize(k_cnt);
 
+#if TARGET_OS_IPHONE
     // On cold first-time compilation (or partial-cache recovery after a mid-compile Jetsam kill) of multi-stage
     // (e.g. 3 x 16L 2.0B) encoders on iOS, probe-compile and immediately release every stage one at a time so
     // earlier compiled stages do not occupy wired RAM while ANECompilerService compiles a later stage.
@@ -212,6 +215,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
             malloc_zone_pressure_relief(nullptr, 0);
         }
     }
+#endif
 
     // Load stages sequentially inside individual autoreleasepools so iOS ANECompilerService
     // never compiles more than one bounded stage in memory at a time.
