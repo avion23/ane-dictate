@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from ane_weights import gptq
 from ane_weights.acoustics import (
@@ -25,6 +26,7 @@ from ane_weights.acoustics import (
     shoebox_rir,
 )
 from ane_weights.distill_ane import DISTILL_PROMPTS
+from ane_weights.eval import health_gates as hg_mod
 from ane_weights.eval.health_gates import (
     GATE_EN_CLAUSES,
     GATE_MULTILINGUAL_SENTENCES,
@@ -191,3 +193,45 @@ def test_health_gates_evaluator_catches_each_failure_mode() -> None:
         assert res["passed"] is False
         failed = [i for i, g in enumerate(res["gates"]) if not g["passed"]]
         assert failed == [expected_failed_idx]
+
+
+def test_audit_m2_sticky_inf_dispatches_cleanly_and_fails_loudly_when_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Missing CoreML bundle or safetensors raises FileNotFoundError loudly (never silent 0 or TypeError).
+    empty = tmp_path / "empty_model"
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError):
+        hg_mod._audit_m2_sticky_inf(empty, "parakeet-coreml", "q4")
+    with pytest.raises(FileNotFoundError):
+        hg_mod._audit_m2_sticky_inf(empty, "parakeet-ane", "q8")
+    with pytest.raises(ValueError, match="unsupported for backend"):
+        hg_mod._audit_m2_sticky_inf(empty, "whistle", "q4")
+
+    # CoreML backend dispatches to audit_exported_coreml_bundle on coreml_<precision>.
+    coreml_dir = empty / "coreml_q4"
+    coreml_dir.mkdir()
+    seen_bundle: list[Path] = []
+    monkeypatch.setattr(
+        hg_mod,
+        "audit_exported_coreml_bundle",
+        lambda bdir: seen_bundle.append(Path(bdir)) or {"sticky_inf_count": 3},
+    )
+    assert hg_mod._audit_m2_sticky_inf(empty, "parakeet-coreml", "q4") == 3
+    assert seen_bundle == [coreml_dir]
+
+    # Raw ANE/MLX backend dispatches to run_audit_ane and aggregates LN + conv/dw/matmul sticky-Inf counts.
+    seen_ane: list[tuple[Path, object]] = []
+    monkeypatch.setattr(
+        hg_mod,
+        "run_audit_ane",
+        lambda mdir, *, ln_guard: seen_ane.append((Path(mdir), ln_guard))
+        or {
+            "emitted_ln_sticky_inf_instances": 1,
+            "per_layer_max": [
+                {"conv1x1_q8_after_fix_sticky_inf": 2, "dw_conv_after_fix_sticky_inf": 1, "matmul_sticky_inf": 0}
+            ],
+        },
+    )
+    assert hg_mod._audit_m2_sticky_inf(empty, "parakeet-ane", "q8") == 4
+    assert seen_ane == [(empty, hg_mod.LnGuard.ALL)]

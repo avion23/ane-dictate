@@ -46,7 +46,7 @@ Native C++17/ObjC++ macOS live-dictation daemon (`~1.2 MB`, `v0.10.0`) running *
 ```sh
 brew tap avion23/ane-dictate https://github.com/avion23/ane-dictate
 brew install avion23/ane-dictate/ane-dictate
-ane-dictate download                     # fetches SHA-256-verified Parakeet CoreML Q4 (pass --backend parakeet-ane for raw safetensors)
+ane-dictate download                     # fetches SHA-256-verified Parakeet CoreML Q4 (or --model cohere|cohere-q4|cohere-nano)
 brew services start ane-dictate
 ane-dictate doctor
 ```
@@ -83,7 +83,7 @@ Re-run `sign_local.sh` (without `--init`) and `brew services restart ane-dictate
 
 | Backend (`sample_en` / `short_en` ~5.8 s) | Batch Total (`ANE` + `CPU`) | `long_en` (17.9 s) | Warm Boot | Peak Footprint | 7-Stratum OpenASR WER *(70-clip MDE)* | Live Lag (mean / p90) | NonSpeech | GPU |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`cohere-coreml` `2.0B q8`** *(48L `3 × 16L` 2-tier `FP16/Q8` ANE + 8L Matrix8, Mac optimal)* | **99.7 ms** *(37.3 + 59.2 ms)* | **290.5 ms** | **192 ms** | **282 MB** | **4.46%** *(67-clip SNR sweep, 1,301 w)* | **285 / 400 ms** | `0` | **0%** |
+| **`cohere-coreml` `2.0B q8`** *(48L `3 × 16L` 2-tier `FP16/Q8` ANE + 8L `2.4×` NEON Matrix8, Mac optimal)* | **64.85 ms** *(`2.4×` NEON dec)* | **290.5 ms** | **192 ms** | **282 MB** | **4.46%** batch / **6.07%** live *(`-7.23 pp`; 67-clip SNR sweep, 1,301 w)* | **285 / 400 ms** | `0` | **0%** |
 | **`cohere-coreml` `2.0B q4`** *(48L `3 × 16L` 3-tier `FP16/Q8/W4` ANE + 8L Matrix8, iOS optimal)* | **99.3 ms** *(37.5 + 58.4 ms)* | **295.2 ms** | **194 ms** | **287 MB** | **5.07%** *(67-clip SNR sweep, 1,301 w)* | — | `0` | **0%** |
 | **`cohere-coreml` `Nano q4`** *(24L 3-tier `FP16/Q8/W4` ANE + 4L Matrix8)* | **43.0 ms** *(7.8 + 32.2 ms)* | **132.4 ms** | **89 ms** | **178 MB** | **6.38%** *(67-clip SNR sweep, 1,301 w)* | — | `0` | **0%** |
 | **`cohere-coreml` `Nano q8`** *(24L ANE + 4L GQA INT8)* | **54.3 ms** *(17.6 + 32.1 ms)* | — | **237 ms** | ~520 MB | **5.00%** *(61/1,220; `?` F1 **94.1%**)* | **217 / 320 ms** | `0` | **0%** |
@@ -92,7 +92,7 @@ Re-run `sign_local.sh` (without `--init`) and `brew services restart ane-dictate
 | `parakeet-mlx` `q8` *(Metal GPU)* | 15.9–20.3 ms | 53.4 ms | 0.29 s | 1.26 GB | — | — | `0` | Metal |
 | `whistle` *(80M ANE, 7 langs)* | 17.1 ms | 58.5 ms | 17.8 s | 245 MB | — | — | `"Thank you."` | **0%** |
 
-- **Physical iPhone 14 Pro Max (`A16 ANE`, full 48-layer `Cohere Transcribe 2.0 2.0B Q4`, `1,275.6 MiB` `3 × 16L` zero-copy chained `encoder_s{0,1,2}_t112.mlmodelc` + `159.1 MiB` `cohere_cpu_head_v2` Matrix8, `5,439 / 5,439` `100%` ANE ops):** **`1.86 s` warm launch**, **`57.2 ms`** 48-layer ANE encoder pass, **`165.9 ms`** 8-layer Matrix8 decoder, **`235.2 ms`** warm batch total on `5.855 s` speech (**`24.9×` RTFx**, `0.0%` OpenASR WER), `0` Jetsam crashes across cold compile and warm relaunch (`0%` Metal GPU, sequential cold-compile stage release capping `ANECompilerService` well below iOS's XPC ceiling).
+- **Physical iPhone 14 Pro Max (`A16 ANE`, full 48-layer `Cohere Transcribe 2.0 2.0B Q4`, `1,275.6 MiB` `3 × 16L` zero-copy chained `encoder_s{0,1,2}_t112.mlmodelc` + `159.1 MiB` `cohere_cpu_head_v2` Matrix8, `5,439 / 5,439` `100%` ANE ops):** **`1.86 s` warm launch**, **`221.2 ms`** warm batch total on `5.855 s` speech (**`26.5×` RTFx**, `0.0%` OpenASR WER), `0` Jetsam crashes across cold compile and warm relaunch (`0%` Metal GPU, sequential cold-compile stage release capping `ANECompilerService` well below iOS's XPC ceiling).
 
 - **Physical iPhone 14 Pro Max (`A16 ANE`, 3-bucket `parakeet-coreml:q4`, `2,126/2,126` `100%` ANE ops on 16 cores):**
   - **Streaming (`80 ms` 1-frame ticks, `T in {32, 64, 112}`):** `clean_sample_en` **`18.1 ms` tick p50** / `24.2 ms` p90 (**`12.7 ms` encoder p50**, down `-26%` from `17.2 ms` single-bucket `T=112`; `2.1 ms` decoder, `4.78×` RTFx); `pause_resume_en` (`14.21 s`) **`18.6 ms` tick p50** / `26.3 ms` p90 (**`13.0 ms` encoder p50**, `1.9 ms` decoder, `5.49×` RTFx), `nominal` thermal state.
@@ -199,7 +199,7 @@ max_minutes = 0                                # auto-stop minutes; 0 = unlimite
 ```
 
 ```sh
-ane-dictate download [--backend B] [--precision P] [--stock] [--allow-metered] [--model DIR]
+ane-dictate download [--backend B] [--precision P] [--stock] [--allow-metered] [--model cohere|cohere-q4|cohere-nano|DIR]
 ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey]
 ane-dictate doctor [--socket PATH] | start | stop [--lang LANG] | abort | status | reload-vocab [--socket PATH] [--vocab PATH] | --version
 ane-dictate transcribe [--format txt|srt|vtt|json|md] [-o FILE | --output-dir DIR] [-r] [-q] FILE-OR-DIR...

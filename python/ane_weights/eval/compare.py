@@ -41,6 +41,7 @@ def _extract_scored_items(payload: Any, config_key: str | None = None) -> tuple[
             sub = res_map[config_key]
             if isinstance(sub, dict) and isinstance(sub.get("items"), list):
                 return config_key, list(sub["items"])
+            raise ValueError(f"Config {config_key!r} in results does not contain a scored 'items' list")
         for k, sub in res_map.items():
             if isinstance(sub, dict) and isinstance(sub.get("items"), list):
                 return str(k), list(sub["items"])
@@ -75,14 +76,16 @@ def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     """Ensures legacy scored rows carry multilingual norm counts and aligned/question punctuation fields."""
     ref_text = str(item.get("ref", ""))
     hyp_text = str(item.get("hyp", item.get("text", "")))
-    lang = str(item.get("lang") or item.get("language") or "en")
-    if lang not in am.SUPPORTED_NORM_LANGUAGES:
-        lang = "detect"
+    lang = str(item.get("lang") or item.get("language") or "en").strip() or "en"
     ref_w = am.normalize_words(ref_text)
     hyp_w = am.normalize_words(hyp_text)
     s, d, ins = am.edit_ops(ref_w, hyp_w)
-    norm_ref_w = am.normalize_asr_words(ref_text, lang=lang)
-    norm_hyp_w = am.normalize_asr_words(hyp_text, lang=lang)
+    if lang in am.SUPPORTED_NORM_LANGUAGES:
+        norm_ref_w = am.normalize_asr_words(ref_text, lang=lang)
+        norm_hyp_w = am.normalize_asr_words(hyp_text, lang=lang)
+    else:
+        norm_ref_w = am.normalize_asr_words(ref_text, language=lang)
+        norm_hyp_w = am.normalize_asr_words(hyp_text, language=lang)
     ns, nd, nins = am.edit_ops(norm_ref_w, norm_hyp_w)
     oasr_ref_w = am.normalize_open_asr_words(ref_text, language=lang)
     oasr_hyp_w = am.normalize_open_asr_words(hyp_text, language=lang)
@@ -158,6 +161,16 @@ def _calibration_from_items(items: list[dict[str, Any]]) -> dict[str, Any]:
     return st.calibration_diagnostics_from_bins(pooled) if any_bins else {"n_words": 0, "ece": None}
 
 
+def _keyed_items(items: list[dict[str, Any]], label: str) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for i, it in enumerate(items):
+        key = _clip_key(it, i)
+        if key in out:
+            raise ValueError(f"Duplicate clip key {key!r} in {label!r}")
+        out[key] = it
+    return out
+
+
 def compare_scored_items(
     items_a: list[dict[str, Any]],
     items_b: list[dict[str, Any]],
@@ -174,8 +187,8 @@ def compare_scored_items(
     """Runs the full paired statistical comparison suite across two lists of scored utterances."""
     refreshed_a = [_refresh_item_metrics(it) for it in items_a]
     refreshed_b = [_refresh_item_metrics(it) for it in items_b]
-    map_a = {_clip_key(it, i): it for i, it in enumerate(refreshed_a)}
-    map_b = {_clip_key(it, i): it for i, it in enumerate(refreshed_b)}
+    map_a = _keyed_items(refreshed_a, label_a)
+    map_b = _keyed_items(refreshed_b, label_b)
     keys_a, keys_b = set(map_a), set(map_b)
     if keys_a != keys_b and not allow_intersection:
         only_a = sorted(keys_a - keys_b)[:5]
@@ -190,6 +203,13 @@ def compare_scored_items(
 
     paired_a = [map_a[k] for k in shared_keys]
     paired_b = [map_b[k] for k in shared_keys]
+    for key, a, b in zip(shared_keys, paired_a, paired_b, strict=True):
+        for field in ("ref_words", "norm_ref_words", "open_asr_ref_words"):
+            if int(a[field]) != int(b[field]):
+                raise ValueError(
+                    f"Reference length mismatch for {key!r} ({field}): "
+                    f"{label_a!r} has {int(a[field])}, {label_b!r} has {int(b[field])}"
+                )
 
     speech_idx = [i for i, a in enumerate(paired_a) if int(a["ref_words"]) > 0 or int(a["norm_ref_words"]) > 0]
     nonspeech_idx = [i for i, a in enumerate(paired_a) if int(a["ref_words"]) == 0 and int(a["norm_ref_words"]) == 0]

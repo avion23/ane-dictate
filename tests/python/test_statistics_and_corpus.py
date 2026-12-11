@@ -234,6 +234,39 @@ def test_eval_compare_cli_and_gate(tmp_path: Path) -> None:
     assert rc_fail == 1
 
 
+def test_eval_compare_preserves_non_eu_languages_and_rejects_dupes_and_ref_mismatch() -> None:
+    from ane_weights.eval.compare import _refresh_item_metrics, compare_scored_items
+
+    # Non-EU languages (pt, pl, tr, ar, ja, zh) must NOT be rewritten to "detect" / English ITN.
+    tr_a = [{"id": "tr1", "category": "lang_tr", "language": "tr", "ref": "IŞIK İstanbul", "hyp": "ışık istanbul"}]
+    tr_b = [{"id": "tr1", "category": "lang_tr", "language": "tr", "ref": "IŞIK İstanbul", "hyp": "ışık istanbul"}]
+    cmp_tr = compare_scored_items(tr_a, tr_b, n_resamples=200)
+    assert cmp_tr["metrics"]["norm_wer_pct"]["estimate_a"] == 0.0
+    assert cmp_tr["metrics"]["open_asr_wer_pct"]["estimate_a"] == 0.0
+
+    # Portuguese/Polish/Arabic/Japanese/Chinese keep their own orthography (numbers are not expanded to English).
+    non_eu_a = [
+        {"id": "pt1", "category": "pt", "lang": "pt", "ref": "São Paulo 100", "hyp": "São Paulo 100"},
+        {"id": "pl1", "category": "pl", "lang": "pl", "ref": "Łódź 50", "hyp": "Łódź 50"},
+        {"id": "ar1", "category": "ar", "lang": "ar", "ref": "مرحبا بالعالم", "hyp": "مرحبا بالعالم"},
+        {"id": "ja1", "category": "ja", "lang": "ja", "ref": "東京 100", "hyp": "東京 100"},
+        {"id": "zh1", "category": "zh", "lang": "zh", "ref": "北京 100", "hyp": "北京 100"},
+    ]
+    cmp_non_eu = compare_scored_items(non_eu_a, non_eu_a, n_resamples=200)
+    assert cmp_non_eu["metrics"]["norm_wer_pct"]["estimate_a"] == 0.0
+    # English ITN would have turned "100" into 2 words ("one hundred"); orthographic normalization keeps 1 token.
+    assert sum(_refresh_item_metrics(it)["norm_ref_words"] for it in non_eu_a) == 11
+
+    # Duplicate clip keys fail loudly.
+    with pytest.raises(ValueError, match="Duplicate clip key"):
+        compare_scored_items([tr_a[0], tr_a[0]], tr_b, n_resamples=200)
+
+    # Ref-length mismatch on the same clip key fails loudly.
+    bad_ref_b = [{"id": "tr1", "category": "lang_tr", "language": "tr", "ref": "IŞIK", "hyp": "ışık"}]
+    with pytest.raises(ValueError, match="Reference length mismatch"):
+        compare_scored_items(tr_a, bad_ref_b, n_resamples=200)
+
+
 # --- 3. Corpus hygiene, question-mark health gate & live-frontier distillation ----------------------------
 
 

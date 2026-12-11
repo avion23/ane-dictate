@@ -160,6 +160,37 @@ def test_manifest_rejects_corruption_missing_traversal_and_symlinks(tmp_path: Pa
         build_cohere_bundle_manifest(q8_dir)
     part.unlink()
 
+    # Untracked extra file rejected during verification.
+    stray = q8_dir / "stray.bin"
+    stray.write_bytes(b"extra")
+    with pytest.raises(ValueError, match="untracked files"):
+        verify_cohere_bundle_manifest(q8_dir)
+    stray.unlink()
+
+    # Python bool is rejected for schema_version, stages, and buckets (True == 1 in Python).
+    bad_schema = json.loads(json.dumps(manifest))
+    bad_schema["schema_version"] = True
+    with pytest.raises(ValueError, match="schema_version"):
+        verify_cohere_bundle_manifest(q8_dir, bad_schema)
+
+    bad_stages = json.loads(json.dumps(manifest))
+    bad_stages["stages"] = True
+    with pytest.raises(ValueError, match="stages"):
+        verify_cohere_bundle_manifest(q8_dir, bad_stages)
+
+    bad_buckets = json.loads(json.dumps(manifest))
+    bad_buckets["buckets"] = [True]
+    with pytest.raises(ValueError, match="buckets"):
+        verify_cohere_bundle_manifest(q8_dir, bad_buckets)
+
+    # Duplicate JSON keys in bundle_manifest.json are rejected.
+    orig_manifest_text = (q8_dir / "bundle_manifest.json").read_text(encoding="utf-8")
+    dup_text = orig_manifest_text.replace('"schema_version": 1,', '"schema_version": 99,\n  "schema_version": 1,', 1)
+    (q8_dir / "bundle_manifest.json").write_text(dup_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        verify_cohere_bundle_manifest(q8_dir)
+    (q8_dir / "bundle_manifest.json").write_text(orig_manifest_text, encoding="utf-8")
+
 
 def test_prepare_hf_artifacts_and_apache2_model_card_cli(tmp_path: Path) -> None:
     q8_dir = _make_synthetic_staged_bundle(tmp_path / "cohere" / "coreml_q8", stages=3)
@@ -205,7 +236,11 @@ def test_prepare_hf_artifacts_and_apache2_model_card_cli(tmp_path: Path) -> None
     assert "`coreml_q4/`" in card
     assert "`nano/coreml_q4/`" in card
     assert "4.46%" in card and "5.07%" in card and "6.38%" in card
+    assert "64.85 ms" in card and "2.4x" in card
+    assert "221.2 ms" in card and "26.5x" in card
+    assert "6.07%" in card and "-7.23 pp" in card
     assert "ane-dictate download --model cohere" in card
+    assert "ane-dictate download --model cohere-q4" in card
     assert "ane-dictate download --model cohere-nano" in card
 
     # Direct API call matches rendered output.

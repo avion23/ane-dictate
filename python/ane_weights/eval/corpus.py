@@ -726,8 +726,8 @@ def load_locked_manifest_items(
                 raise ValueError(
                     f"{target}: SHA-256 mismatch for {wav_path.name}: expected {expected_sha}, got {actual_sha}"
                 )
-        raw_lang = str(clip.get("lang") or clip.get("language") or manifest.get("language") or "en")
-        scorer_lang = raw_lang if raw_lang in asr_metrics.SUPPORTED_NORM_LANGUAGES else "detect"
+        raw_lang = str(clip.get("lang") or clip.get("language") or manifest.get("language") or "en").strip() or "en"
+        scorer_lang = raw_lang
         clip_id = str(clip.get("id") or clip.get("name") or f"clip_{idx:06d}")
         name = str(clip.get("name") or clip_id)
         ref = str(clip.get("ref") if clip.get("ref") is not None else clip.get("text", ""))

@@ -718,9 +718,10 @@ def test_is_hesitation_token_mirrors_the_decoder_rules() -> None:
             assert hes(word.capitalize() + ",", language=language), (word, language)
         for word in ("yeah", "the", "umbrella", "error", "ohm", "", "...", "hmmmmmmmm"):
             assert not hes(word, language=language), (word, language)
-    # "um" and "er" are words in German and Dutch, fillers everywhere else.
+    # "um" and "er" are words in German, Dutch, Portuguese, Danish, and Swedish, fillers everywhere else.
     for word in ("um", "er", "Um", "Er.", "um,"):
-        assert not hes(word, language="de") and not hes(word, language="nl") and not hes(word, language="de_AT")
+        for keep_lang in ("de", "nl", "pt", "da", "sv", "de_AT", "pt-BR"):
+            assert not hes(word, language=keep_lang), (word, keep_lang)
         for language in ("en", "fr", "es", "it", "pl", "tr", None, "auto"):
             assert hes(word, language=language), (word, language)
     # Fillers of one language only.
@@ -742,6 +743,9 @@ def test_count_leaked_fillers_is_asymmetric_and_language_aware() -> None:
     assert leaked("the year", "Uh, the year, um... hmm.", language="de") == 2  # "um" is a German word
     assert leaked("Er kommt um acht", "Er kommt um acht", language="en") == 0  # the reference says them too
     assert leaked("kommt acht", "Er kommt um acht", language="nl") == 0
+    assert leaked("dia bom", "um dia bom", language="pt") == 0
+    assert leaked("det godt", "det er godt", language="da") == 0
+    assert leaked("det bra", "det er bra", language="sv") == 0
     assert leaked("kommt acht", "Er kommt um acht", language="fr") == 2
     assert leaked("Uh, I see. Uh.", "Uh uh uh, I see.") == 1  # beyond the reference's own two
     assert leaked("a gap", "a 5 mm gap") == 0 and leaked("a gap", "a mm gap") == 1
