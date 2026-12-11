@@ -1652,6 +1652,17 @@ int main() {
                "onset-guard: stabilized French prefix commits cleanly once >= 480 ms spoken");
     }
 
+    {
+        // Title abbreviation equivalence (Cohere 2.0B emits 'Mr.' on short windows and 'mister' on longer windows).
+        expect(same_word("Mr.", "mister") && same_word("MRS.", "missus") && same_word("Dr.", "Doctor") &&
+                       !same_word("Mr.", "Mrs.")
+                   ? "ok"
+                   : "bad",
+               "ok", "same_word folds unambiguous English title abbreviations");
+        expect(session({"Mr. Quilter", "Mr. Quilter is", "mister Quilter is the"}, "mister Quilter is the apostle."),
+               "Mr. Quilter is the apostle.", "Agreement preserves committed 'Mr.' without duplicating 'mister'");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

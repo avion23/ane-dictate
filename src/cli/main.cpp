@@ -52,14 +52,14 @@ constexpr char usage[] =
     "  srt and vtt (subtitles), json (segments and words with timestamps) or md. The transcript goes to standard\n"
     "  output, to --output FILE (-o; one recording) or to --output-dir DIR as NAME.txt|srt|vtt|json|md; progress\n"
     "  goes to standard error (--quiet, -q: none). One file without --format prints its text on one line.\n"
-    "  B: parakeet-coreml (Parakeet TDT 0.6B v3 via CoreML ANE + CPU INT8, default when coreml_q4 is exported),\n"
+    "  B: cohere-coreml (Cohere Transcribe 2.0 2.0B/Nano via CoreML ANE + CPU INT8 GQA, default when exported),\n"
+    "     parakeet-coreml (Parakeet TDT 0.6B v3 via CoreML ANE + CPU INT8),\n"
     "     parakeet-ane (Parakeet TDT 0.6B v3 on ANE + CPU INT8, 0% GPU, fallback default; alias: parakeet),\n"
     "     parakeet-mlx (Parakeet TDT 0.6B v3 on GPU via MLX + CPU INT8), or whistle (Whistle on ANE);\n"
     "     defaults to $ANE_DICTATE_BACKEND.\n"
-    "  P: q4 (default for parakeet-coreml when coreml_q4 is present, and parakeet-mlx) or q8; defaults to $ANE_DICTATE_PRECISION.\n"
-    "  LANG: auto (default), en, de, fr, es, it, nl, pl. Parakeet detects 25 European languages itself and\n"
-    "  ignores a fixed LANG.\n"
-    "  --model defaults to $ANE_DICTATE_MODEL, config, or ~/Library/Application Support/ane-dictate/{parakeet|model}.\n"
+    "  P: q8 (default for cohere-coreml when coreml_q8 exists, and parakeet-ane) or q4; defaults to $ANE_DICTATE_PRECISION.\n"
+    "  LANG: auto (default) or comma-separated active codes across 30 languages (25 European + ar,ja,ko,vi,zh).\n"
+    "  --model defaults to $ANE_DICTATE_MODEL, config, or ~/Library/Application Support/ane-dictate/{cohere|cohere-nano|parakeet|model}.\n"
     "  --socket defaults to $ANE_DICTATE_SOCKET, config, or $TMPDIR/ane-dictate.sock.\n"
     "  --vocab defaults to $ANE_DICTATE_VOCAB, config, or ~/.config/ane-dictate/vocab.{json,txt}.\n"
     "  Optional config file: $ANE_DICTATE_CONFIG or ~/.config/ane-dictate/config (key = value:\n"
@@ -127,6 +127,24 @@ std::string default_model_dir(const char *subdir) {
     return home + "/Library/Application Support/ane-dictate/" + subdir;
 }
 
+bool has_coreml_bundle(const fs::path &root, const char *prec) {
+    const fs::path cdir = root / (std::string("coreml_") + prec);
+    std::error_code ec;
+    return fs::is_directory(cdir / "encoder.mlmodelc", ec) ||
+           fs::is_directory(cdir / "encoder_t112.mlmodelc", ec) ||
+           fs::is_directory(cdir / "encoder_s0_t112.mlmodelc", ec);
+}
+
+const char *preferred_cohere_subdir() {
+    try {
+        const fs::path full_dir = default_model_dir("cohere");
+        if (has_coreml_bundle(full_dir, "q8") || has_coreml_bundle(full_dir, "q4"))
+            return "cohere";
+    } catch (...) {
+    }
+    return "cohere-nano";
+}
+
 const char *model_subdir(dictate::Backend backend) {
     switch (backend) {
     case dictate::Backend::parakeet_ane:
@@ -134,7 +152,7 @@ const char *model_subdir(dictate::Backend backend) {
     case dictate::Backend::parakeet_mlx:
         return "parakeet";
     case dictate::Backend::cohere_coreml:
-        return "cohere-nano";
+        return preferred_cohere_subdir();
     case dictate::Backend::whistle:
         return "model";
     }
@@ -237,17 +255,11 @@ Args parse(int argc, char **argv) {
     if (!a.lang.empty() && !dictate::LanguageMask::parse(a.lang))
         throw Usage("--lang expects auto or comma-separated en,de,fr,es,it,nl,pl");
     if (spec->options & backend) {
-        const auto has_coreml_bundle = [](const fs::path &root, const char *prec) {
-            const fs::path cdir = root / (std::string("coreml_") + prec);
-            std::error_code ec;
-            return fs::is_directory(cdir / "encoder.mlmodelc", ec) ||
-                   fs::is_directory(cdir / "encoder_t112.mlmodelc", ec);
-        };
         std::string probe_cohere_dir;
         std::string probe_parakeet_dir = a.model;
         if (a.model.empty() && !a.config.model && env_or("ANE_DICTATE_MODEL", "").empty()) {
             try {
-                probe_cohere_dir = default_model_dir("cohere-nano");
+                probe_cohere_dir = default_model_dir(preferred_cohere_subdir());
             } catch (...) {
                 probe_cohere_dir.clear();
             }
@@ -293,7 +305,7 @@ Args parse(int argc, char **argv) {
             std::string cohere_probe = a.model;
             if (cohere_probe.empty() && a.backend == dictate::Backend::cohere_coreml) {
                 try {
-                    cohere_probe = a.config.model ? *a.config.model : default_model_dir("cohere-nano");
+                    cohere_probe = a.config.model ? *a.config.model : default_model_dir(preferred_cohere_subdir());
                 } catch (...) {
                     cohere_probe.clear();
                 }
@@ -399,19 +411,19 @@ void doctor(const Args &a) {
         std::printf("active:        %s [%s] (%s)\n", backend_label(a.backend),
                     a.precision == dictate::Precision::q8 ? "q8" : "q4", a.model.c_str());
     }
-    const fs::path cohere_dir = default_model_dir("cohere-nano");
-    std::string cohere_ready;
-    for (const char *p : {"q4", "q8"}) {
-        const fs::path cdir = cohere_dir / (std::string("coreml_") + p);
-        if (fs::exists(cdir / "encoder_t112.mlmodelc")) {
-            if (!cohere_ready.empty())
-                cohere_ready += ", ";
-            cohere_ready += p;
+    for (const auto &[label, sub] : {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
+        const fs::path c_root = default_model_dir(sub);
+        std::string ready;
+        for (const char *p : {"q4", "q8"}) {
+            if (has_coreml_bundle(c_root, p)) {
+                if (!ready.empty())
+                    ready += ", ";
+                ready += p;
+            }
         }
+        std::printf("%s%s (%s)\n", label,
+                    ready.empty() ? "not exported (optional)" : ("ready [" + ready + "]").c_str(), c_root.c_str());
     }
-    std::printf("cohere-nano:   %s (%s)\n",
-                cohere_ready.empty() ? "not exported (optional)" : ("ready [" + cohere_ready + "]").c_str(),
-                cohere_dir.c_str());
     const fs::path parakeet_dir = default_model_dir("parakeet");
     std::string coreml_ready;
     bool has_q4 = false;
