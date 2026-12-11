@@ -13,6 +13,7 @@ from typing import Any
 
 from ane_weights import cma_es, corpus_audit, distill_ane, pipeline, prior_audit, raw_weights, tts_corpus, vocab_learn
 from ane_weights.audit_ane import run_audit_ane
+from ane_weights.cohere import pipeline as cohere_pipeline
 from ane_weights.eval import closed_loop, compare, corpus, health_gates, multilingual, quality
 from ane_weights.fourier import DEFAULT_FOURIER_SYM_THRESHOLD
 from ane_weights.geometry import analyze_checkpoint_stats
@@ -292,6 +293,9 @@ def build_parser() -> argparse.ArgumentParser:
     raw_weights.add_raw_weights_arguments(sub.add_parser(Command.RAW_WEIGHTS.value, help=raw_weights.CLI_DESCRIPTION))
     cma_es.add_cma_es_arguments(sub.add_parser(Command.CMA_ES.value, help=cma_es.CLI_DESCRIPTION))
     pipeline.add_pipeline_arguments(sub.add_parser(Command.PIPELINE.value, help=pipeline.CLI_DESCRIPTION))
+    cohere_pipeline.add_cohere_pipeline_arguments(
+        sub.add_parser(Command.COHERE_PIPELINE.value, help=cohere_pipeline.CLI_DESCRIPTION)
+    )
     prior_audit.add_prior_audit_arguments(sub.add_parser(Command.PRIOR_AUDIT.value, help=prior_audit.CLI_DESCRIPTION))
     vocab_learn.add_vocab_arguments(
         sub.add_parser(Command.VOCAB.value, help="Learn custom hotwords and replacements from correction logs.")
@@ -461,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
             return cma_es.run_cma_es_args(args)
         case Command.PIPELINE:
             return pipeline.run_pipeline_args(args)
+        case Command.COHERE_PIPELINE:
+            return cohere_pipeline.run_cohere_pipeline_args(args)
         case Command.PRIOR_AUDIT:
             return prior_audit.run_prior_audit_args(args)
         case Command.VOCAB:

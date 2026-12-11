@@ -13,6 +13,10 @@ from ane_weights.cohere import (
     COHERE_2B_REPO,
     COHERE_NANO_REPO,
     CohereConfig,
+    CoherePipelineEffect,
+    CoherePipelineEvent,
+    CoherePipelineFSM,
+    CoherePipelineState,
     HealingEffect,
     HealingEvent,
     HealingFSM,
@@ -26,8 +30,10 @@ from ane_weights.cohere import (
     build_encoder_q4_protection_plan,
     classify_tensor_role,
     cohere_ane_residual_scale,
+    cohere_pipeline_step,
     dilated_word_boundary_logits,
     estimate_bundle_footprint_bytes,
+    expected_cpu_head_v2_keys,
     fold_depthwise_bn,
     healing_step,
     inspect_cohere_checkpoint,
@@ -465,3 +471,84 @@ def test_cohere_eternal_laws_vitality_tiering_qk_lift_and_jetsam_budget() -> Non
     assert cmp["metrics"]["norm_wer_pct"]["estimate_a"] == pytest.approx(25.0)
     assert cmp["metrics"]["open_asr_wer_pct"]["estimate_a"] == pytest.approx(0.0)
     assert cmp["metrics"]["norm_wer_pct"]["estimate_b"] == pytest.approx(0.0)
+
+
+def test_cohere_mechanical_gates_spltoken_cos_rank1_allowlist_and_pipeline_fsm() -> None:
+    rng = np.random.default_rng(20261210)
+    # 1. Unused <|spltoken*|> centroid cosine gate catches untrained control tokens even at normal norm.
+    emb = rng.normal(0.0, 0.05, size=(64, 32)).astype(np.float32)
+    unused_dir = np.ones((32,), dtype=np.float32)
+    unused_dir /= np.linalg.norm(unused_dir)
+    pieces = [f"tok_{i}" for i in range(64)]
+    for i in range(50, 60):
+        pieces[i] = f"<|spltoken{i}|>"
+        emb[i] = unused_dir * 0.03 + rng.normal(0.0, 0.002, size=(32,)).astype(np.float32)
+    cids = {"<|startofcontext|>": 1, "<|startoftranscript|>": 2, "<|pnc|>": 3}
+    ok_vit = validate_control_token_vitality(emb, cids, pieces=pieces, required_tokens=tuple(cids))
+    assert ok_vit["unused_spltoken_count"] == 10 and float(ok_vit["max_unused_centroid_cos"]) < 0.5
+    emb_aligned = emb.copy()
+    emb_aligned[3] = unused_dir * float(np.median(np.linalg.norm(emb, axis=1)))
+    with pytest.raises(ValueError, match="spltoken"):
+        validate_control_token_vitality(emb_aligned, cids, pieces=pieces, required_tokens=tuple(cids))
+
+    # 2. Rank-1 spectral spike gate catches isolated rank-1 matrices (e.g. 2B L36.att_out) without kurtosis/fp8.
+    cfg_nano = CohereConfig.cohere_nano()
+    w_r1: dict[str, np.ndarray] = {}
+    u = rng.normal(size=(32, 1)).astype(np.float32)
+    v = rng.normal(size=(1, 32)).astype(np.float32)
+    # Low kurtosis (smooth dense outer product), high rank-1 energy (~0.60 >= max(0.12, 3*MP)).
+    spike = 0.5 * (u / np.linalg.norm(u)) @ (v / np.linalg.norm(v))
+    w_r1["encoder.layers.7.self_attn.linear_out.weight"] = spike + rng.normal(0.0, 0.01, size=(32, 32)).astype(
+        np.float32
+    )
+    plan_r1 = build_encoder_q4_protection_plan(cfg_nano, w_r1, None, layer_start=7, layer_end=8)
+    assert "l7_att_out" in plan_r1
+    assert plan_r1["l7_att_out"][0] is PrecisionTier.Q8_CHANNEL and "r1=" in plan_r1["l7_att_out"][1]
+
+    # 3. Exact cpu_head_v2 allowlist has zero dead aux_ctc/duplicate keys and exact layer count.
+    keys_nano = expected_cpu_head_v2_keys(cfg_nano)
+    assert "dec.lm_head.q" in keys_nano and "dec.embed_special.vecs" in keys_nano
+    assert "dec.embed" not in keys_nano and not any("aux_ctc" in k for k in keys_nano)
+    assert len(keys_nano) == 19 + 4 * 21
+
+    # 4. Tight 2.0B <= 1,280 MiB (1.25 GiB) Jetsam budget rejects 1,290 MiB and passes 1,275 MiB.
+    cfg_2b = CohereConfig.cohere_2b()
+    with pytest.raises(ValueError, match="Jetsam gate FAILED"):
+        validate_bundle_jetsam_budget(
+            cfg_2b,
+            precision="q4",
+            cpu_head_bytes=160 * 1024 * 1024,
+            stage_bytes_by_bucket={112: [410 * 1024 * 1024, 315 * 1024 * 1024, 405 * 1024 * 1024]},
+        )
+    ok_tight = validate_bundle_jetsam_budget(
+        cfg_2b,
+        precision="q4",
+        cpu_head_bytes=160 * 1024 * 1024,
+        stage_bytes_by_bucket={112: [410 * 1024 * 1024, 315 * 1024 * 1024, 390 * 1024 * 1024]},
+    )
+    assert ok_tight["max_single_bucket_bytes"] == 1275 * 1024 * 1024
+
+    # 5. CoherePipelineFSM exhaustiveness + deterministic promote & rollback replay.
+    for st in CoherePipelineState:
+        for ev in CoherePipelineEvent:
+            ns, eff = cohere_pipeline_step(st, ev)
+            assert isinstance(ns, CoherePipelineState) and isinstance(eff, CoherePipelineEffect)
+
+    fsm_ok = CoherePipelineFSM()
+    assert fsm_ok.dispatch(CoherePipelineEvent.START) is CoherePipelineEffect.INSPECT_STOCK
+    assert fsm_ok.dispatch(CoherePipelineEvent.STOCK_OK) is CoherePipelineEffect.RUN_VITALITY_AND_OUTLIER_AUDIT
+    assert fsm_ok.dispatch(CoherePipelineEvent.AUDIT_OK) is CoherePipelineEffect.RUN_COREML_EXPORT
+    assert fsm_ok.dispatch(CoherePipelineEvent.EXPORT_OK) is CoherePipelineEffect.RUN_EVAL_AND_BENCH_GATES
+    assert fsm_ok.dispatch(CoherePipelineEvent.GATES_PASSED) is CoherePipelineEffect.PROMOTE_STAGED_BUNDLE
+    assert fsm_ok.snapshot().state is CoherePipelineState.GATED_PASS
+
+    fsm_rb = CoherePipelineFSM()
+    for ev in (
+        CoherePipelineEvent.START,
+        CoherePipelineEvent.STOCK_OK,
+        CoherePipelineEvent.AUDIT_OK,
+        CoherePipelineEvent.EXPORT_OK,
+    ):
+        fsm_rb.dispatch(ev)
+    assert fsm_rb.dispatch(CoherePipelineEvent.GATES_FAILED) is CoherePipelineEffect.DISCARD_STAGED_BUNDLE
+    assert fsm_rb.snapshot().state is CoherePipelineState.ROLLED_BACK

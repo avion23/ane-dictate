@@ -1162,6 +1162,31 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     return words;
 }
 
+size_t CohereDecoder::quantized_weight_bytes() const {
+    const auto m8_bytes = [](const simd::Matrix8 &m) -> size_t {
+        return m.w.size() * sizeof(int8_t) + m.scale.size() * sizeof(float);
+    };
+    size_t total = m8_bytes(lm_head);
+    for (const auto &ly : layers) {
+        total += m8_bytes(ly.self_qkv) + m8_bytes(ly.self_o);
+        total += m8_bytes(ly.cross_q) + m8_bytes(ly.cross_kv) + m8_bytes(ly.cross_o);
+        total += m8_bytes(ly.ffn_gu) + m8_bytes(ly.ffn_down);
+    }
+    return total;
+}
+
+size_t CohereDecoder::total_weight_bytes() const {
+    size_t total = quantized_weight_bytes();
+    total += special_embeds.ids.size() * sizeof(uint16_t) + special_embeds.vecs.size() * sizeof(float);
+    total += final_norm.size() * sizeof(float) + rope_inv_freq.size() * sizeof(float);
+    for (const auto &ly : layers) {
+        total += (ly.self_norm.size() + ly.self_qn.size() + ly.self_kn.size() + ly.cross_norm.size() +
+                  ly.cross_qn.size() + ly.cross_kn.size() + ly.ffn_norm.size()) *
+                 sizeof(float);
+    }
+    return total;
+}
+
 CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVocab vocab) {
     ane_io::SafetensorsFile st(safetensors_path);
 

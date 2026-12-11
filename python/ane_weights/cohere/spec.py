@@ -44,9 +44,10 @@ COHERE_ENCODER_MIL_LINEAR_SUFFIXES: tuple[str, ...] = (
 # On Apple Silicon ANE, Q8 INT8 linear_quantize_weights multiplies activations by 127 inside the +-32,768
 # fixed-point MAC accumulator before post-MAC scaling; ops with fp8_scale >= 150 must NEVER use Q8 on ANE
 # (high-activation spikes use FP16 directly, moderate-activation body ops stay in FP16-centroid W4_LUT).
-COHERE_FP16_ANE_MAC_THRESHOLD: float = 800.0
+COHERE_FP16_ANE_MAC_THRESHOLD: float = 1000.0
 COHERE_Q8_MAX_SAFE_FP8_SCALE: float = 150.0
 COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD: float = 20.0
+COHERE_RANK1_ENERGY_THRESHOLD: float = 0.12
 COHERE_ANE_RESIDUAL_SCALE: float = 2.0
 COHERE_QK_MAX_LIFT: float = 16.0
 
@@ -342,6 +343,91 @@ def _excess_kurtosis(arr: np.ndarray) -> float:
     return m4 / (var * var) - 3.0
 
 
+def _top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 12) -> float:
+    """Fast deterministic power-iteration estimate of top-1 singular energy `s_0^2 / ||W||_F^2`."""
+    mat = np.asarray(arr, dtype=np.float32)
+    if mat.ndim < 2:
+        return 0.0
+    mat2 = mat.reshape(mat.shape[0], -1)
+    if min(mat2.shape) < 2:
+        return 0.0
+    frob2 = float(np.sum(mat2 * mat2, dtype=np.float64))
+    if not math.isfinite(frob2) or frob2 <= 1e-24:
+        return 0.0
+    v = np.ones(mat2.shape[1], dtype=np.float32)
+    v /= float(np.linalg.norm(v))
+    for _ in range(n_iters):
+        u = mat2 @ v
+        un = float(np.linalg.norm(u))
+        if un <= 1e-12:
+            return 0.0
+        u /= un
+        v = mat2.T @ u
+        vn = float(np.linalg.norm(v))
+        if vn <= 1e-12:
+            return 0.0
+        v /= vn
+    s0 = float(np.linalg.norm(mat2 @ v))
+    return float(min(1.0, (s0 * s0) / frob2))
+
+
+def expected_cpu_head_v2_keys(cfg: CohereConfig) -> frozenset[str]:
+    """Exact tensor allowlist consumed by `src/asr/cohere/cohere_cpu.cpp::load_cohere_cpu_head` (v2 Matrix8).
+
+    Eternal Law: any dead/unreferenced weight (e.g. `aux_ctc`, duplicate FP16 embeddings) or missing key fails
+    loudly before `cpu_head.safetensors` is written.
+    """
+    keys: set[str] = {
+        "mel.filters",
+        "mel.window",
+        "sub.conv0.w",
+        "sub.conv0.b",
+        "sub.dw1.w",
+        "sub.dw1.b",
+        "sub.pw1.w",
+        "sub.pw1.b",
+        "sub.dw2.w",
+        "sub.dw2.b",
+        "sub.pw2.w",
+        "sub.pw2.b",
+        "sub.out.w",
+        "sub.out.b",
+        "dec.lm_head.q",
+        "dec.lm_head.scale",
+        "dec.embed_special.ids",
+        "dec.embed_special.vecs",
+        "dec.final_norm",
+    }
+    for i in range(cfg.dec_layers):
+        p = f"dec.{i}."
+        keys.update(
+            {
+                p + "self_norm",
+                p + "self.qkv.q",
+                p + "self.qkv.scale",
+                p + "self.o.q",
+                p + "self.o.scale",
+                p + "self.qn",
+                p + "self.kn",
+                p + "cross_norm",
+                p + "cross.q.q",
+                p + "cross.q.scale",
+                p + "cross.kv.q",
+                p + "cross.kv.scale",
+                p + "cross.o.q",
+                p + "cross.o.scale",
+                p + "cross.qn",
+                p + "cross.kn",
+                p + "ffn_norm",
+                p + "ffn.gu.q",
+                p + "ffn.gu.scale",
+                p + "ffn.down.q",
+                p + "ffn.down.scale",
+            }
+        )
+    return frozenset(keys)
+
+
 def build_encoder_q4_protection_plan(
     cfg: CohereConfig,
     weights: Mapping[str, np.ndarray],
@@ -352,15 +438,17 @@ def build_encoder_q4_protection_plan(
     fp16_threshold: float = COHERE_FP16_ANE_MAC_THRESHOLD,
     q8_max_safe_fp8: float = COHERE_Q8_MAX_SAFE_FP8_SCALE,
     kurtosis_threshold: float = COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD,
+    rank1_energy_threshold: float = COHERE_RANK1_ENERGY_THRESHOLD,
 ) -> dict[str, tuple[PrecisionTier, str]]:
     """Data-driven W4 -> (Q8_CHANNEL | FP16) protection table for fused MIL encoder ops.
 
     Hardware law (empirically verified on M4 ANE vs CPU):
       - `Q8_CHANNEL` (int8 linear_quantize_weights) amplifies activations by 127 inside the +-32,768 ANE
         fixed-point MAC accumulator; ops with `fp8_scale >= 150` MUST NOT be placed in Q8 on ANE.
-      - Massive-activation ops (`fp8_scale >= 800`) are kept in `FP16` (zero x127 MAC amplification).
-      - Low-activation boundary layers (`L0, L_{N-2}, L_{N-1}`) and heavy-tail ops (`kurt >= 20`, including
-        `pw2` which is absent from `fp8_scales.safetensors`) use `Q8_CHANNEL` when `fp8_scale < 150`, else `FP16`.
+      - Massive-activation ops (`fp8_scale >= 1000`) are kept in `FP16` (zero x127 MAC amplification).
+      - Low-activation boundary layers (`L0, L_{N-2}, L_{N-1}`), heavy-tail ops (`kurt >= 20`, including
+        `pw2` which is absent from `fp8_scales.safetensors`), and isolated rank-1 spectral spikes
+        (`s_0^2 / ||W||_F^2 >= 0.12`, e.g. `2B L36.att_out`) use `Q8_CHANNEL` when `fp8_scale < 150`, else `FP16`.
     """
     hi = cfg.enc_layers if layer_end is None else layer_end
     scales = fp8_scales or {}
@@ -427,6 +515,12 @@ def build_encoder_q4_protection_plan(
                 max_kurt = max(_excess_kurtosis(w) for w in present_w)
                 if max_kurt >= kurtosis_threshold:
                     reasons.append(f"kurt={max_kurt:.1f}")
+                max_r1 = max(_top1_singular_energy_ratio(w) for w in present_w)
+                min_dim = min(min(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
+                max_dim = max(max(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
+                mp_edge = ((1.0 + math.sqrt(min_dim / max(max_dim, 1))) ** 2) / max(min_dim, 1)
+                if max_r1 >= max(rank1_energy_threshold, 3.0 * mp_edge):
+                    reasons.append(f"r1={max_r1:.3f}")
             if l_idx in (0, cfg.enc_layers - 2, cfg.enc_layers - 1):
                 reasons.append("boundary")
             if not reasons:
@@ -446,10 +540,13 @@ def validate_control_token_vitality(
     embed_weight: np.ndarray,
     control_ids: Mapping[str, int],
     *,
+    pieces: Sequence[str] | None = None,
     required_tokens: Sequence[str] = COHERE_TRAINED_CONTROL_TOKENS,
     min_norm_ratio: float = 0.50,
+    max_unused_centroid_cos: float = 0.50,
 ) -> dict[str, object]:
-    """Eternal Law: verifies every trained prompt/language control token sits above the untrained embedding floor.
+    """Eternal Law: verifies every trained prompt/language control token sits above the untrained embedding floor
+    AND stays geometrically separated from the unused `<|spltoken*|>` init centroid.
 
     `<|unklang|>` is intentionally omitted from `required_tokens` because Cohere's official auto-LID works via
     `dec.0.self_norm` RMSNorm direction even though its raw embedding norm is near the init floor.
@@ -462,8 +559,25 @@ def validate_control_token_vitality(
     if not (math.isfinite(median_norm) and median_norm > 0.0):
         raise ValueError(f"Non-finite or zero median embedding norm: {median_norm}")
     floor = min_norm_ratio * median_norm
+
+    unused_centroid: np.ndarray | None = None
+    unused_ids: list[int] = []
+    if pieces is not None:
+        unused_ids = [
+            idx
+            for idx, piece in enumerate(pieces)
+            if idx < emb.shape[0] and piece.startswith("<|spltoken") and piece.endswith("|>")
+        ]
+        if len(unused_ids) >= 4:
+            centroid = np.mean(emb[unused_ids].astype(np.float64), axis=0)
+            c_norm = float(np.linalg.norm(centroid))
+            if math.isfinite(c_norm) and c_norm > 1e-12:
+                unused_centroid = (centroid / c_norm).astype(np.float64)
+
     weak: dict[str, float] = {}
+    collapsed_cos: dict[str, float] = {}
     checked: dict[str, float] = {}
+    max_cos_seen = 0.0
     for tok in required_tokens:
         if tok not in control_ids:
             raise KeyError(f"Missing required control token {tok!r} in control_ids")
@@ -472,16 +586,28 @@ def validate_control_token_vitality(
         checked[tok] = round(n, 6)
         if not math.isfinite(n) or n < floor:
             weak[tok] = round(n, 6)
+        if unused_centroid is not None and math.isfinite(n) and n > 1e-12:
+            cos = float(np.dot(emb[tid].astype(np.float64), unused_centroid) / n)
+            max_cos_seen = max(max_cos_seen, cos)
+            if not math.isfinite(cos) or cos > max_unused_centroid_cos:
+                collapsed_cos[tok] = round(cos, 4)
     if weak:
         raise ValueError(
             f"Untrained/collapsed Cohere control token(s) below {min_norm_ratio:.2f}x median norm "
             f"({floor:.5f}): {weak}"
+        )
+    if collapsed_cos:
+        raise ValueError(
+            f"Untrained Cohere control token(s) aligned with unused <|spltoken*|> centroid "
+            f"(cos > {max_unused_centroid_cos:.2f}): {collapsed_cos}"
         )
     return {
         "median_vocab_norm": round(median_norm, 6),
         "floor_norm": round(floor, 6),
         "checked_count": len(checked),
         "min_checked_norm": min(checked.values()) if checked else 0.0,
+        "unused_spltoken_count": len(unused_ids),
+        "max_unused_centroid_cos": round(max_cos_seen, 4) if unused_centroid is not None else None,
     }
 
 
@@ -496,8 +622,8 @@ def validate_bundle_jetsam_budget(
     is_2b = cfg.enc_layers >= 48
     if precision == "q4":
         cpu_head_max = (185 if is_2b else 105) * 1024 * 1024
-        stage_max = (450 if is_2b else 240) * 1024 * 1024
-        single_bucket_max = (1350 if is_2b else 330) * 1024 * 1024
+        stage_max = (440 if is_2b else 240) * 1024 * 1024
+        single_bucket_max = (1280 if is_2b else 330) * 1024 * 1024
     else:
         cpu_head_max = (185 if is_2b else 105) * 1024 * 1024
         stage_max = (820 if is_2b else 420) * 1024 * 1024

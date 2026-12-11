@@ -137,6 +137,7 @@ class Command(StrEnum):
     RAW_WEIGHTS = "raw-weights"
     CMA_ES = "cma-es"
     PIPELINE = "pipeline"
+    COHERE_PIPELINE = "cohere-pipeline"
     PRIOR_AUDIT = "prior-audit"
     VOCAB = "vocab"
     CORPUS_AUDIT = "corpus-audit"

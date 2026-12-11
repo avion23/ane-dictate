@@ -155,6 +155,10 @@ class CohereDecoder {
     // Loads embedding vector for `tok_id` into dst[dec_hidden]: exact FP32 if in special_embeds, else NEON Q8 dequant.
     void lookup_embedding(int tok_id, float *dst) const;
 
+    // Exact resident weight accounting (used by memory-amplification Eternal Law tests).
+    size_t quantized_weight_bytes() const;
+    size_t total_weight_bytes() const;
+
     // Greedy autoregressive decode over row-major enc_row [valid_t][enc_hidden], returning words with
     // per-word confidence, top1-top2 margin, and monotonic L2 cross-attention acoustic [start_sample, end_sample].
     std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,

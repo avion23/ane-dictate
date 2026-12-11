@@ -43,6 +43,7 @@ from ane_weights.cohere.spec import (  # noqa: E402
     classify_tensor_role,
     cohere_ane_residual_scale,
     estimate_bundle_footprint_bytes,
+    expected_cpu_head_v2_keys,
     plan_runtime_ane_stages,
     qk_subnormal_lift_scale,
     validate_bundle_jetsam_budget,
@@ -556,7 +557,7 @@ def export_cpu_head_and_vocab(
 
     p_dec = "transf_decoder._decoder."
     emb_w = weights[p_dec + "embedding.token_embedding.weight"]
-    vitality = validate_control_token_vitality(emb_w, control_ids)
+    vitality = validate_control_token_vitality(emb_w, control_ids, pieces=pieces)
 
     res_scale, _ = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     cpu_tensors: dict[str, np.ndarray] = {}
@@ -572,7 +573,7 @@ def export_cpu_head_and_vocab(
     cpu_tensors["mel.filters"] = np.ascontiguousarray(fb)
     cpu_tensors["mel.window"] = np.ascontiguousarray(win)
 
-    # 3. 8x Conv2D subsampler (sub.out pre-scaled by safe ANE res_scale=8.0)
+    # 3. 8x Conv2D subsampler (sub.out pre-scaled by cohere_ane_residual_scale(cfg))
     p_sub = "encoder.pre_encode."
     cpu_tensors["sub.conv0.w"] = np.ascontiguousarray(weights[p_sub + "conv.0.weight"].astype(np.float32))
     cpu_tensors["sub.conv0.b"] = np.ascontiguousarray(weights[p_sub + "conv.0.bias"].astype(np.float32))
@@ -637,6 +638,15 @@ def export_cpu_head_and_vocab(
         gu = np.concatenate([weights[lp + "ffn.gate_proj.weight"], weights[lp + "ffn.up_proj.weight"]], axis=0)
         put_matrix8(op + "ffn.gu", gu)
         put_matrix8(op + "ffn.down", weights[lp + "ffn.down_proj.weight"])
+
+    expected_keys = expected_cpu_head_v2_keys(cfg)
+    actual_keys = frozenset(cpu_tensors.keys())
+    if actual_keys != expected_keys:
+        extra = sorted(actual_keys - expected_keys)
+        missing = sorted(expected_keys - actual_keys)
+        raise ValueError(
+            f"cpu_head_v2 dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
+        )
 
     head_path = out_dir / "cpu_head.safetensors"
     save_file(

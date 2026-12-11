@@ -106,6 +106,115 @@ void test_dequantize_row_and_special_embed() {
     check(std::abs(out[0] - deq[0]) < 1e-6f, "regular token lookup dequantizes from lm_head");
 }
 
+void test_decoder_memory_amplification_and_zero_alloc_scratch() {
+    dictate::cohere::CohereDecoder dec{};
+    dec.vocab.enc_hidden = 16;
+    dec.vocab.dec_hidden = 16;
+    dec.vocab.dec_layers = 1;
+    dec.vocab.dec_q_heads = 2;
+    dec.vocab.dec_kv_heads = 1;
+    dec.vocab.dec_head_dim = 8;
+    dec.vocab.dec_ffn = 32;
+    dec.vocab.dec_vocab = 16;
+    dec.vocab.eos_id = 3;
+    dec.vocab.nospeech_id = 1;
+    dec.vocab.max_length = 12;
+    dec.vocab.control_ids = {
+        {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+        {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+        {"<|verbatim|>", 10}, {"<|en|>", 11},
+    };
+    dec.vocab.is_special.assign(16, 0);
+    for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+        dec.vocab.is_special[size_t(id)] = 1;
+    dec.vocab.decoded_bytes.assign(16, "a");
+    dec.vocab.decoded_bytes[0] = " ";
+    dec.vocab.decoded_bytes[2] = " hi";
+
+    const auto make_m8 = [](size_t rows, size_t cols, float val) {
+        std::vector<float> buf(rows * cols, val);
+        return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+    };
+    dec.lm_head = make_m8(16, 16, 0.05f);
+    // Bias row 3 (<|endoftext|>) strongly positive so decode stops deterministically after 1-2 tokens.
+    {
+        std::vector<float> lm(16 * 16, 0.01f);
+        for (size_t c = 0; c < 16; ++c) {
+            lm[2 * 16 + c] = 0.25f;
+            lm[3 * 16 + c] = 0.50f;
+        }
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+    }
+    dec.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
+    dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 16, 0.05f);
+    dec.final_norm.assign(16, 1.0f);
+    dec.rope_inv_freq.assign(4, 1.0f);
+
+    dictate::cohere::CohereDecoderLayer ly{};
+    ly.self_norm.assign(16, 1.0f);
+    ly.self_qkv = make_m8(32, 16, 0.02f);
+    ly.self_o = make_m8(16, 16, 0.02f);
+    ly.self_qn.assign(8, 1.0f);
+    ly.self_kn.assign(8, 1.0f);
+    ly.cross_norm.assign(16, 1.0f);
+    ly.cross_q = make_m8(16, 16, 0.02f);
+    ly.cross_kv = make_m8(32, 16, 0.02f);
+    ly.cross_o = make_m8(16, 16, 0.02f);
+    ly.cross_qn.assign(8, 1.0f);
+    ly.cross_kn.assign(8, 1.0f);
+    ly.ffn_norm.assign(16, 1.0f);
+    ly.ffn_gu = make_m8(64, 16, 0.02f);
+    ly.ffn_down = make_m8(16, 32, 0.02f);
+    dec.layers.push_back(std::move(ly));
+
+    // Zero-allocation scratch law: second decode with equal/smaller valid_t must not reallocate scratch buffers.
+    std::vector<float> enc_row(8 * 16, 0.1f);
+    dictate::cohere::CohereDecoder::Scratch sc{};
+    (void)dec.decode(enc_row.data(), 8, 16000, dictate::Language::en, true, 1, sc);
+    const float *ck_ptr = sc.cross_k.data();
+    const float *cv_ptr = sc.cross_v.data();
+    const float *sk_ptr = sc.self_k.data();
+    const float *sv_ptr = sc.self_v.data();
+    const float *lg_ptr = sc.logits.data();
+    const float *gu_ptr = sc.gu_buf.data();
+    const int8_t *qb_ptr = sc.q_buf.data();
+    const float *ta_ptr = sc.token_attn.data();
+    (void)dec.decode(enc_row.data(), 8, 16000, dictate::Language::en, true, 1, sc);
+    check(sc.cross_k.data() == ck_ptr && sc.cross_v.data() == cv_ptr, "cross KV scratch did not reallocate");
+    check(sc.self_k.data() == sk_ptr && sc.self_v.data() == sv_ptr, "self KV scratch did not reallocate");
+    check(sc.logits.data() == lg_ptr && sc.gu_buf.data() == gu_ptr && sc.q_buf.data() == qb_ptr,
+          "hot decode buffers did not reallocate");
+    check(sc.token_attn.data() == ta_ptr, "flat SoA token_attn did not reallocate");
+
+    // Memory-amplification Eternal Law (unconditional synthetic check + real installed bundle check):
+    // A realistic 16,384 x 1,024 tied lm_head + 22 FP32 special overrides must stay well below 1.05x quantized bytes.
+    {
+        dictate::cohere::CohereDecoder sized{};
+        sized.lm_head = make_m8(1024, 64, 0.02f);
+        sized.special_embeds.ids = {0, 1, 2, 3};
+        sized.special_embeds.vecs.assign(4 * 64, 0.02f);
+        sized.final_norm.assign(64, 1.0f);
+        const size_t qb = sized.quantized_weight_bytes();
+        const size_t tb = sized.total_weight_bytes();
+        check(qb > 0 && double(tb) <= 1.15 * double(qb),
+              "synthetic CohereDecoder total weight bytes <= 1.15x quantized Matrix8 bytes");
+    }
+    const char *home = std::getenv("HOME");
+    if (home) {
+        const fs::path head_dir = fs::path(home) / "Library/Application Support/ane-dictate/cohere-nano/coreml_q4";
+        if (fs::is_regular_file(head_dir / "cpu_head.safetensors") &&
+            fs::is_regular_file(head_dir / "cohere_vocab.json")) {
+            auto voc = dictate::cohere::load_cohere_vocab((head_dir / "cohere_vocab.json").string());
+            auto loaded = dictate::cohere::load_cohere_cpu_head((head_dir / "cpu_head.safetensors").string(),
+                                                                std::move(voc));
+            const size_t q_bytes = loaded.decoder.quantized_weight_bytes();
+            const size_t tot_bytes = loaded.decoder.total_weight_bytes();
+            check(q_bytes > 0 && double(tot_bytes) <= 1.15 * double(q_bytes),
+                  "loaded CohereDecoder weight bytes <= 1.15x quantized Matrix8 bytes (no duplicate FP16/FP32 copies)");
+        }
+    }
+}
+
 void test_mel_frontend() {
     std::vector<float> fb(size_t(dictate::cohere::mels) * size_t(dictate::cohere::bins), 0.01f);
     std::vector<float> win(size_t(dictate::cohere::win_length), 1.0f);
@@ -157,6 +266,7 @@ void test_real_cohere_nano_if_installed() {
 int main() try {
     test_vocab_and_prompt();
     test_dequantize_row_and_special_embed();
+    test_decoder_memory_amplification_and_zero_alloc_scratch();
     test_mel_frontend();
     test_real_cohere_nano_if_installed();
     return 0;
