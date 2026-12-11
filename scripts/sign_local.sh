@@ -77,10 +77,11 @@ first_valid_apple_dev_identity() {
     listing="$(security find-identity -v -p codesigning "${KEYCHAIN}" 2>/dev/null)" || return 1
     python3 -c '
 import re, sys
+line_re = re.compile(r"^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+\"Apple Development:[^\"]+\"")
 for line in sys.stdin:
-    m = re.search(r"\"(Apple Development:[^\"]+)\"", line)
+    m = line_re.match(line)
     if m:
-        print(m.group(1))
+        print(m.group(1).upper())
         sys.exit(0)
 sys.exit(1)
 ' <<<"${listing}"

@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <pthread/qos.h>
@@ -484,8 +485,20 @@ class EngineActor {
                 break;
             case HotkeyRequest::none:
             case HotkeyRequest::cancel:
-                if (socket_queue_.empty() && !mailbox_->requested())
-                    wake_->wait();
+                if (socket_queue_.empty() && !mailbox_->requested()) {
+                    if (engine_.session_state() == SessionState::socket_recording) {
+                        const size_t drained = engine_.recorder.slice_from(std::numeric_limits<size_t>::max()).end;
+                        if (engine_.recorder.wait_for(
+                                drained + sample_rate, Clock::now() + audio_stall,
+                                [this] { return !socket_queue_.empty() || mailbox_->requested(); }) ==
+                            Recorder::Wake::stopped) {
+                            if (socket_queue_.empty() && !mailbox_->requested())
+                                wake_->wait();
+                        }
+                    } else {
+                        wake_->wait();
+                    }
+                }
                 break;
             }
         }

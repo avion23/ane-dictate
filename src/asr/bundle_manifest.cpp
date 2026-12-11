@@ -173,13 +173,31 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
     info.from_manifest = manifest_present;
 
     if (family == ModelFamily::cohere) {
-        if (cohere_vocab.empty() || scan_112.has_gap_or_orphan)
+        if (cohere_vocab.empty())
             return std::nullopt;
         info.vocab_path = cohere_vocab.string();
-        if (manifest_stages.has_value() && *manifest_stages >= 2) {
-            if (scan_112.contiguous != *manifest_stages)
+        if (manifest_stages.has_value()) {
+            if (*manifest_stages == 0)
                 return std::nullopt;
+            if (*manifest_stages == 1) {
+                if (!has_single_112)
+                    return std::nullopt;
+                info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
+                info.stage_count = 1;
+                info.has_t112_bucket = true;
+                info.has_t32_bucket = has_single_32;
+                return info;
+            }
+            if (scan_112.has_gap_or_orphan || scan_112.contiguous != *manifest_stages)
+                return std::nullopt;
+            info.layout = EncoderLayout::staged_chain;
+            info.stage_count = *manifest_stages;
+            info.has_t112_bucket = true;
+            info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == *manifest_stages);
+            return info;
         }
+        if (scan_112.has_gap_or_orphan)
+            return std::nullopt;
         if (scan_112.contiguous >= 2) {
             info.layout = EncoderLayout::staged_chain;
             info.stage_count = scan_112.contiguous;
@@ -189,8 +207,6 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
         }
         if (scan_112.contiguous == 1)
             return std::nullopt; // partial multi-stage bundle (s0 alone without s1)
-        if (manifest_stages.has_value() && *manifest_stages != 1)
-            return std::nullopt;
         if (has_single_112) {
             info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
             info.stage_count = 1;
@@ -203,6 +219,8 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
 
     // Parakeet family: requires tokenizer.vocab + shared encoder.mlmodelc or encoder_t112.mlmodelc.
     if (parakeet_vocab.empty())
+        return std::nullopt;
+    if (manifest_stages.has_value() && *manifest_stages != 1)
         return std::nullopt;
     info.vocab_path = parakeet_vocab.string();
     if (has_shared) {

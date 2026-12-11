@@ -379,6 +379,11 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
 
 Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock::time_point deadline,
                                   const std::function<bool()> &interrupted) {
+    const auto now_entry = std::chrono::steady_clock::now();
+    const bool unbounded_deadline = (deadline == std::chrono::steady_clock::time_point::max());
+    const auto budget = (!unbounded_deadline && deadline > now_entry)
+                            ? (deadline - now_entry)
+                            : std::chrono::steady_clock::duration::zero();
     for (;;) {
         if (interrupted())
             return Wake::interrupted;
@@ -387,6 +392,11 @@ Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock
         if (recovery_flags_.load(std::memory_order_acquire) != route_none) {
             if (const auto terminal = recover_route(deadline, interrupted))
                 return *terminal;
+            if (!unbounded_deadline && budget > std::chrono::steady_clock::duration::zero()) {
+                const auto now = std::chrono::steady_clock::now();
+                constexpr auto max_tp = std::chrono::steady_clock::time_point::max();
+                deadline = (now >= max_tp - budget) ? max_tp : (now + budget);
+            }
             continue;
         }
         if (produced_.load(std::memory_order_seq_cst) >= until_sample)
@@ -413,10 +423,15 @@ Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock
         const bool signalled = wake_ ? wake_->wait_until(deadline) : false;
         wake_at_.store(no_waiter, std::memory_order_relaxed);
         if (!signalled) {
-            return interrupted()                                                       ? Wake::interrupted
-                   : state_.load(std::memory_order_seq_cst) != CaptureState::running   ? Wake::stopped
-                   : produced_.load(std::memory_order_seq_cst) >= until_sample         ? Wake::audio
-                                                                                       : Wake::timeout;
+            if (interrupted())
+                return Wake::interrupted;
+            if (state_.load(std::memory_order_seq_cst) != CaptureState::running)
+                return Wake::stopped;
+            if (produced_.load(std::memory_order_seq_cst) >= until_sample)
+                return Wake::audio;
+            if (recovery_flags_.load(std::memory_order_acquire) != route_none)
+                continue;
+            return Wake::timeout;
         }
     }
 }

@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 @interface AneCliDownloadDelegate : NSObject <NSURLSessionDataDelegate>
@@ -345,6 +346,12 @@ void fetch_https_file(const std::string &url, const fs::path &part, bool resumab
         }
         [session finishTasksAndInvalidate];
 
+        if (delegate.httpStatus == 416) {
+            std::error_code rm_ec;
+            fs::remove(part, rm_ec);
+            throw std::runtime_error("download failed for " + url + ": HTTP 416 (removed corrupt partial file " +
+                                     part.string() + "; retry 'ane-dictate download')");
+        }
         if (delegate.failureMessage) {
             throw std::runtime_error("download failed for " + url + ": " +
                                      std::string(delegate.failureMessage.UTF8String));
@@ -423,6 +430,51 @@ std::string read_small_text_file(const fs::path &path, uint64_t max_bytes) {
     if (!f.read(out.data(), std::streamsize(sz)))
         throw std::runtime_error("I/O error reading " + path.string());
     return out;
+}
+
+// Removes any unlisted files, symlinks, or subdirectories left over in `stage_dir` from prior interrupted downloads
+// without following symlinks, leaving only `allowed_files` and their parent directories.
+void prune_unlisted_stage_entries(const fs::path &stage_dir, const std::unordered_set<std::string> &allowed_files) {
+    std::unordered_set<std::string> allowed_dirs;
+    for (const auto &rel : allowed_files) {
+        fs::path p = fs::path(rel).parent_path();
+        while (!p.empty() && p != ".") {
+            allowed_dirs.insert(p.generic_string());
+            p = p.parent_path();
+        }
+    }
+    std::vector<fs::path> files_to_remove;
+    std::vector<fs::path> dirs_to_remove;
+    std::error_code ec;
+    fs::recursive_directory_iterator it(stage_dir, fs::directory_options::none, ec);
+    fs::recursive_directory_iterator end;
+    while (!ec && it != end) {
+        const fs::path full = it->path();
+        std::error_code st_ec;
+        const fs::file_status st = fs::symlink_status(full, st_ec);
+        const std::string rel = full.lexically_relative(stage_dir).generic_string();
+        if (!st_ec) {
+            if (st.type() == fs::file_type::directory) {
+                if (allowed_dirs.find(rel) == allowed_dirs.end()) {
+                    dirs_to_remove.push_back(full);
+                    it.disable_recursion_pending();
+                }
+            } else if (allowed_files.find(rel) == allowed_files.end()) {
+                files_to_remove.push_back(full);
+            }
+        }
+        it.increment(ec);
+    }
+    for (const auto &p : files_to_remove) {
+        std::error_code rm_ec;
+        fs::remove(p, rm_ec);
+    }
+    std::sort(dirs_to_remove.begin(), dirs_to_remove.end(),
+              [](const fs::path &a, const fs::path &b) { return a.native().size() > b.native().size(); });
+    for (const auto &d : dirs_to_remove) {
+        std::error_code rm_ec;
+        fs::remove_all(d, rm_ec);
+    }
 }
 
 void verify_manifest_entries_impl(const std::string &bundle_dir, const BundleManifest &manifest,
@@ -841,6 +893,15 @@ void download_cohere_coreml(const std::string &dir_str, CohereBundleVariant vari
         (void)exclude_from_backup(dest.string());
     }
 
+    // Prune any unlisted leftover files/dirs (e.g. stale stages or .part files from an earlier manifest) before
+    // verifying bundle topology and promoting atomically.
+    std::unordered_set<std::string> allowed_files;
+    allowed_files.reserve(manifest.files.size() + 1);
+    allowed_files.insert("bundle_manifest.json");
+    for (const auto &entry : manifest.files)
+        allowed_files.insert(entry.rel_path);
+    prune_unlisted_stage_entries(stage_dir, allowed_files);
+
     // Final topology/size/symlink verification before atomic swap (every file's SHA-256 was verified above).
     verify_manifest_entries_impl(stage_dir.string(), manifest, precision, /*verify_sha256=*/false);
     promote_staged_bundle_dir(stage_dir.string(), final_dir.string());
@@ -903,6 +964,13 @@ void download_parakeet_coreml(const std::string &dir_str, Precision precision, b
         (void)exclude_from_backup(dest.string());
     }
 
+    std::unordered_set<std::string> allowed_files;
+    const auto &parakeet_assets = coreml_bundle_assets(precision);
+    allowed_files.reserve(parakeet_assets.size());
+    for (const auto &asset : parakeet_assets)
+        allowed_files.insert(asset.rel_path);
+    prune_unlisted_stage_entries(stage_dir, allowed_files);
+
     // Also mirror tokenizer.vocab at <root>/tokenizer.vocab so tools reading root vocab work seamlessly.
     std::error_code ec;
     const fs::path root_vocab = root / "tokenizer.vocab";
@@ -911,11 +979,7 @@ void download_parakeet_coreml(const std::string &dir_str, Precision precision, b
         (void)exclude_from_backup(root_vocab.string());
     }
 
-    if (fs::exists(final_dir, ec)) {
-        fs::remove_all(final_dir, ec);
-    }
-    fs::rename(stage_dir, final_dir);
-    (void)exclude_from_backup(final_dir.string());
+    promote_staged_bundle_dir(stage_dir.string(), final_dir.string());
     std::printf("ok  %s (13 files sha256 verified)\n", final_dir.c_str());
 }
 

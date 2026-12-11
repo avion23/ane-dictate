@@ -142,27 +142,40 @@ std::string env_or(const char *name, std::string fallback) {
     return value && *value ? value : std::move(fallback);
 }
 
-std::string default_model_dir(const char *subdir) {
+std::optional<fs::path> try_default_model_dir(const char *subdir) {
     const std::string home = env_or("HOME", "");
     if (home.empty())
-        throw std::runtime_error("HOME is unset; pass --model DIR or set ANE_DICTATE_MODEL");
-    return home + "/Library/Application Support/ane-dictate/" + subdir;
+        return std::nullopt;
+    return fs::path(home + "/Library/Application Support/ane-dictate/" + subdir);
 }
 
-bool has_coreml_bundle(const fs::path &root, dictate::Precision prec) {
-    return dictate::has_valid_coreml_bundle(root.string(), prec);
+std::string default_model_dir(const char *subdir) {
+    if (const auto dir = try_default_model_dir(subdir))
+        return dir->string();
+    throw std::runtime_error("HOME is unset; pass --model DIR or set ANE_DICTATE_MODEL");
 }
 
-bool has_coreml_bundle(const fs::path &root, const char *prec) {
-    return has_coreml_bundle(root, std::strcmp(prec, "q8") == 0 ? dictate::Precision::q8 : dictate::Precision::q4);
+bool has_coreml_bundle(const fs::path &root, dictate::Precision prec,
+                       std::optional<dictate::ModelFamily> expected_family = std::nullopt) {
+    if (root.empty())
+        return false;
+    const auto info = dictate::inspect_coreml_bundle(root.string(), prec);
+    if (!info.has_value())
+        return false;
+    if (expected_family.has_value() && info->family != *expected_family)
+        return false;
+    const char *other_sub = (prec == dictate::Precision::q8) ? "coreml_q4" : "coreml_q8";
+    if (fs::path(info->bundle_dir).filename() == other_sub)
+        return false;
+    return true;
 }
 
 const char *preferred_cohere_subdir() {
-    try {
-        const fs::path full_dir = default_model_dir("cohere");
-        if (has_coreml_bundle(full_dir, "q8") || has_coreml_bundle(full_dir, "q4"))
+    if (const auto full_dir = try_default_model_dir("cohere")) {
+        if (has_coreml_bundle(*full_dir, dictate::Precision::q8, dictate::ModelFamily::cohere) ||
+            has_coreml_bundle(*full_dir, dictate::Precision::q4, dictate::ModelFamily::cohere)) {
             return "cohere";
-    } catch (...) {
+        }
     }
     return "cohere-nano";
 }
@@ -311,44 +324,29 @@ Args parse(int argc, char **argv) {
         }
         a.model = default_model_dir(cohere_download_preset->default_subdir);
     } else if (spec->options & backend) {
-        const auto is_cohere_dir = [](const fs::path &dir) {
-            std::error_code ec;
-            return fs::is_regular_file(dir / "cohere_vocab.json", ec) ||
-                   fs::is_regular_file(dir / "coreml_q4" / "cohere_vocab.json", ec) ||
-                   fs::is_regular_file(dir / "coreml_q8" / "cohere_vocab.json", ec);
-        };
         const std::string env_model = env_or("ANE_DICTATE_MODEL", "");
         const std::string explicit_or_env = !a.model.empty() ? a.model : env_model;
-        std::string probe_cohere_dir;
-        std::string probe_parakeet_dir;
+        fs::path probe_cohere_dir;
+        fs::path probe_parakeet_dir;
         if (!explicit_or_env.empty()) {
-            if (is_cohere_dir(explicit_or_env))
-                probe_cohere_dir = explicit_or_env;
-            else
-                probe_parakeet_dir = explicit_or_env;
+            probe_cohere_dir = explicit_or_env;
+            probe_parakeet_dir = explicit_or_env;
         } else if (a.config.model) {
-            if (is_cohere_dir(*a.config.model))
-                probe_cohere_dir = *a.config.model;
-            else
-                probe_parakeet_dir = *a.config.model;
+            probe_cohere_dir = *a.config.model;
+            probe_parakeet_dir = *a.config.model;
         } else {
-            try {
-                probe_cohere_dir = default_model_dir(preferred_cohere_subdir());
-            } catch (...) {
-                probe_cohere_dir.clear();
-            }
-            try {
-                probe_parakeet_dir = default_model_dir("parakeet");
-            } catch (...) {
-                probe_parakeet_dir.clear();
-            }
+            if (const auto d = try_default_model_dir(preferred_cohere_subdir()))
+                probe_cohere_dir = *d;
+            if (const auto d = try_default_model_dir("parakeet"))
+                probe_parakeet_dir = *d;
         }
         const bool cohere_installed =
             !probe_cohere_dir.empty() &&
-            (has_coreml_bundle(probe_cohere_dir, dictate::Precision::q8) ||
-             has_coreml_bundle(probe_cohere_dir, dictate::Precision::q4));
+            (has_coreml_bundle(probe_cohere_dir, dictate::Precision::q8, dictate::ModelFamily::cohere) ||
+             has_coreml_bundle(probe_cohere_dir, dictate::Precision::q4, dictate::ModelFamily::cohere));
         const bool q4_installed =
-            !probe_parakeet_dir.empty() && has_coreml_bundle(probe_parakeet_dir, dictate::Precision::q4);
+            !probe_parakeet_dir.empty() &&
+            has_coreml_bundle(probe_parakeet_dir, dictate::Precision::q4, dictate::ModelFamily::parakeet);
         const std::string auto_backend =
             (a.command == Command::download)
                 ? (a.stock ? "parakeet-ane" : "parakeet-coreml")
@@ -375,16 +373,16 @@ Args parse(int argc, char **argv) {
             const bool same_config_backend =
                 a.backend_name.empty() ||
                 (a.config.backend && dictate::parse_backend(*a.config.backend) == a.backend);
-            std::string cohere_probe = !a.model.empty() ? a.model : env_model;
+            fs::path cohere_probe = !a.model.empty() ? fs::path(a.model) : fs::path(env_model);
             if (cohere_probe.empty() && a.backend == dictate::Backend::cohere_coreml) {
-                try {
-                    cohere_probe = a.config.model ? *a.config.model : default_model_dir(preferred_cohere_subdir());
-                } catch (...) {
-                    cohere_probe.clear();
-                }
+                if (a.config.model)
+                    cohere_probe = *a.config.model;
+                else if (const auto d = try_default_model_dir(preferred_cohere_subdir()))
+                    cohere_probe = *d;
             }
             const bool cohere_has_q8 =
-                !cohere_probe.empty() && has_coreml_bundle(cohere_probe, dictate::Precision::q8);
+                !cohere_probe.empty() &&
+                has_coreml_bundle(cohere_probe, dictate::Precision::q8, dictate::ModelFamily::cohere);
             const char *auto_prec =
                 (a.backend == dictate::Backend::cohere_coreml)
                     ? ((a.command == Command::download || cohere_has_q8) ? "q8" : "q4")
@@ -403,13 +401,21 @@ Args parse(int argc, char **argv) {
         }
     }
     if (a.model.empty() && (spec->options & model)) {
-        const char *subdir =
-            a.command == Command::download
-                ? (a.backend == dictate::Backend::cohere_coreml ? "cohere" : "parakeet")
-                : model_subdir(a.backend);
-        const std::string model_fallback =
-            (a.command != Command::download && a.config.model) ? *a.config.model : default_model_dir(subdir);
-        a.model = env_or("ANE_DICTATE_MODEL", model_fallback);
+        a.model = env_or("ANE_DICTATE_MODEL", "");
+        if (a.model.empty()) {
+            const char *subdir =
+                a.command == Command::download
+                    ? (a.backend == dictate::Backend::cohere_coreml ? "cohere" : "parakeet")
+                    : model_subdir(a.backend);
+            if (a.command != Command::download && a.config.model) {
+                a.model = *a.config.model;
+            } else if (a.command == Command::doctor) {
+                if (const auto d = try_default_model_dir(subdir))
+                    a.model = d->string();
+            } else {
+                a.model = default_model_dir(subdir);
+            }
+        }
     }
     if (a.socket.empty())
         a.socket = env_or("ANE_DICTATE_SOCKET", a.config.socket.value_or(dictate::ipc::default_socket()));
@@ -482,66 +488,97 @@ void doctor(const Args &a) {
     std::printf("binary:        %s\n", dictate::executable_path().c_str());
     std::printf("config:        %s (%s)\n", a.config.path.empty() ? "(none)" : a.config.path.c_str(),
                 a.config.loaded ? "loaded" : "not set, using defaults");
+    const char *active_model = a.model.empty() ? "HOME unset" : a.model.c_str();
     if (a.backend == dictate::Backend::whistle) {
-        std::printf("active:        %s (%s)\n", backend_label(a.backend), a.model.c_str());
+        std::printf("active:        %s (%s)\n", backend_label(a.backend), active_model);
     } else {
         std::printf("active:        %s [%s] (%s)\n", backend_label(a.backend),
-                    a.precision == dictate::Precision::q8 ? "q8" : "q4", a.model.c_str());
+                    a.precision == dictate::Precision::q8 ? "q8" : "q4", active_model);
     }
+    bool has_cohere = false;
     for (const auto &[label, sub] :
          {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
-        const fs::path c_root = default_model_dir(sub);
+        const auto c_root = try_default_model_dir(sub);
+        if (!c_root) {
+            std::printf("%sunknown (HOME is unset)\n", label);
+            continue;
+        }
         std::string ready;
-        for (const char *p : {"q4", "q8"}) {
-            if (has_coreml_bundle(c_root, p)) {
+        for (const auto &[tag, prec] :
+             {std::pair{"q4", dictate::Precision::q4}, std::pair{"q8", dictate::Precision::q8}}) {
+            if (has_coreml_bundle(*c_root, prec, dictate::ModelFamily::cohere)) {
                 if (!ready.empty())
                     ready += ", ";
-                ready += p;
+                ready += tag;
+                has_cohere = true;
             }
         }
         const std::string missing_hint =
             std::string("not installed — run 'ane-dictate download --model ") + sub + "'";
         std::printf("%s%s (%s)\n", label,
-                    ready.empty() ? missing_hint.c_str() : ("ready [" + ready + "]").c_str(), c_root.c_str());
+                    ready.empty() ? missing_hint.c_str() : ("ready [" + ready + "]").c_str(), c_root->c_str());
     }
-    const fs::path parakeet_dir = default_model_dir("parakeet");
+    const auto parakeet_dir = try_default_model_dir("parakeet");
     std::string coreml_ready;
     bool has_q4 = false;
-    for (const char *p : {"q4", "q8"}) {
-        if (has_coreml_bundle(parakeet_dir, p)) {
-            if (!coreml_ready.empty())
-                coreml_ready += ", ";
-            coreml_ready += p;
-            if (std::strcmp(p, "q4") == 0)
-                has_q4 = true;
+    if (parakeet_dir) {
+        for (const auto &[tag, prec] :
+             {std::pair{"q4", dictate::Precision::q4}, std::pair{"q8", dictate::Precision::q8}}) {
+            if (has_coreml_bundle(*parakeet_dir, prec, dictate::ModelFamily::parakeet)) {
+                if (!coreml_ready.empty())
+                    coreml_ready += ", ";
+                coreml_ready += tag;
+                if (prec == dictate::Precision::q4)
+                    has_q4 = true;
+            }
         }
     }
+    const bool cohere_default = has_cohere;
+    const bool parakeet_coreml_default = !has_cohere && has_q4;
+    const bool parakeet_ane_default = !has_cohere && !has_q4;
 #ifdef ANE_DICTATE_MLX
-    std::printf("backends:      parakeet-coreml (CoreML ANE + CPU INT8, 0%% GPU%s), "
+    std::printf("backends:      cohere-coreml (CoreML ANE + CPU INT8 GQA, 0%% GPU%s), "
+                "parakeet-coreml (CoreML ANE + CPU INT8, 0%% GPU%s), "
                 "parakeet-ane (raw MIL ANE + CPU INT8, 0%% GPU%s), "
                 "parakeet-mlx (MLX GPU + CPU INT8), whistle (ANE + CPU INT8)\n",
-                has_q4 ? ", default" : "", has_q4 ? "" : ", default");
+                cohere_default ? ", default" : "", parakeet_coreml_default ? ", default" : "",
+                parakeet_ane_default ? ", default" : "");
 #else
-    std::printf("backends:      parakeet-coreml (CoreML ANE + CPU INT8, 0%% GPU%s), "
+    std::printf("backends:      cohere-coreml (CoreML ANE + CPU INT8 GQA, 0%% GPU%s), "
+                "parakeet-coreml (CoreML ANE + CPU INT8, 0%% GPU%s), "
                 "parakeet-ane (raw MIL ANE + CPU INT8, 0%% GPU%s), "
                 "whistle (ANE + CPU INT8; built without MLX)\n",
-                has_q4 ? ", default" : "", has_q4 ? "" : ", default");
+                cohere_default ? ", default" : "", parakeet_coreml_default ? ", default" : "",
+                parakeet_ane_default ? ", default" : "");
 #endif
-    std::printf("coreml:        %s (%s)\n",
-                coreml_ready.empty() ? "missing — run 'ane-dictate download'" : ("ready [" + coreml_ready + "]").c_str(),
-                parakeet_dir.c_str());
-    const bool has_parakeet =
-        fs::exists(parakeet_dir / "model.safetensors") && fs::exists(parakeet_dir / "tokenizer.vocab");
-    std::printf("parakeet:      %s (%s)\n",
-                has_parakeet ? model_origin(parakeet_dir)
-                             : (coreml_ready.empty() ? "missing — run 'ane-dictate download --backend parakeet-ane'"
-                                                     : "optional (for parakeet-ane / parakeet-mlx)"),
-                parakeet_dir.c_str());
-    const fs::path whistle_dir = default_model_dir("model");
-    const bool has_whistle =
-        fs::exists(whistle_dir / "encoder.mil") && fs::exists(whistle_dir / "weight.bin") &&
-        fs::exists(whistle_dir / "decoder.bin") && fs::exists(whistle_dir / "vocab.bin");
-    std::printf("whistle:       %s (%s)\n", has_whistle ? "ready" : "not exported (optional)", whistle_dir.c_str());
+    if (!parakeet_dir) {
+        std::printf("coreml:        unknown (HOME is unset)\n");
+        std::printf("parakeet:      unknown (HOME is unset)\n");
+    } else {
+        std::printf("coreml:        %s (%s)\n",
+                    coreml_ready.empty() ? "missing — run 'ane-dictate download'"
+                                         : ("ready [" + coreml_ready + "]").c_str(),
+                    parakeet_dir->c_str());
+        std::error_code ec;
+        const bool has_parakeet =
+            fs::exists(*parakeet_dir / "model.safetensors", ec) && fs::exists(*parakeet_dir / "tokenizer.vocab", ec);
+        std::printf("parakeet:      %s (%s)\n",
+                    has_parakeet ? model_origin(*parakeet_dir)
+                                 : (coreml_ready.empty() ? "missing — run 'ane-dictate download --backend parakeet-ane'"
+                                                         : "optional (for parakeet-ane / parakeet-mlx)"),
+                    parakeet_dir->c_str());
+    }
+    const auto whistle_dir = try_default_model_dir("model");
+    if (!whistle_dir) {
+        std::printf("whistle:       unknown (HOME is unset)\n");
+    } else {
+        std::error_code ec;
+        const bool has_whistle =
+            fs::exists(*whistle_dir / "encoder.mil", ec) && fs::exists(*whistle_dir / "weight.bin", ec) &&
+            fs::exists(*whistle_dir / "decoder.bin", ec) && fs::exists(*whistle_dir / "vocab.bin", ec);
+        std::printf("whistle:       %s (%s)\n", has_whistle ? "ready" : "not exported (optional)",
+                    whistle_dir->c_str());
+    }
     const auto reply = dictate::ipc::request(a.socket, "STATUS");
     std::printf("daemon:        %s (%s)\n", reply ? reply->c_str() : "not running — run 'brew services start ane-dictate'",
                 a.socket.c_str());
