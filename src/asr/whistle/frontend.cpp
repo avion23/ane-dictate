@@ -1,5 +1,7 @@
 #include "asr/whistle/frontend.hpp"
 
+#include "ane/fp16.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -37,8 +39,10 @@ Frontend::Frontend()
 }
 
 size_t Frontend::operator()(const float *samples, size_t n, float *mel) {
-    if (n < hop || n > max_samples)
+    if (!samples || !mel || n < hop || n > max_samples)
         throw std::invalid_argument("expected 160 to 480000 samples (10 ms to 30 s)");
+    if (!dictate::ane_io::all_finite(samples, n))
+        throw std::invalid_argument("audio samples must be finite and within float32 power range");
     const size_t count = n / hop + 1, valid = n / hop;
     // vDSP_fft_zrip (macOS 27, M4) takes a path twice as slow and rounded differently when both halves are 64-byte
     // aligned, which malloc decides per launch; a fixed layout with im 16 bytes off keeps the features reproducible.
@@ -75,8 +79,9 @@ size_t Frontend::operator()(const float *samples, size_t n, float *mel) {
         mean *= scale;
         for (size_t t = 0; t < valid; ++t)
             var += (row[t] - mean) * (row[t] - mean);
-        // A NaN/Inf sample, or one whose power overflows float32, leaves a non-finite log-mel and hence variance.
-        if (!std::isfinite(var))
+        // A NaN/Inf sample, or one whose power overflows float32 (including in the trailing partial hop covered by
+        // frame `valid`), leaves a non-finite log-mel and must fail loudly.
+        if (!std::isfinite(var) || !std::isfinite(row[valid]))
             throw std::invalid_argument("audio samples must be finite and within float32 power range");
         const double inv = 1 / (std::sqrt(var * dof) + 1e-5);
         for (size_t t = 0; t < valid; ++t)

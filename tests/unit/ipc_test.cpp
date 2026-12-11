@@ -3,10 +3,14 @@
 // throughout: a peer that hangs up must surface as an error, not kill the process.
 #include "daemon/ipc.hpp"
 
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <initializer_list>
 #include <string>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -124,6 +128,56 @@ void socket_file_checks() {
             std::thread hangup([&] { const Fd dropped(accept(listener.fd(), nullptr, nullptr)); });
             check(throws([&] { request(path, "STATUS"); }), "request fails when the daemon closes without a reply");
             hangup.join();
+
+            // Non-blocking listener accept() never blocks on an empty queue, and clearing inherited O_NONBLOCK on the
+            // accepted socket keeps SO_RCVTIMEO blocking read_line() working when the client writes after a short pause.
+            const int lflags = fcntl(listener.fd(), F_GETFL, 0);
+            check(lflags >= 0 && fcntl(listener.fd(), F_SETFL, lflags | O_NONBLOCK) == 0,
+                  "set O_NONBLOCK on listener");
+            const int empty_accept = accept(listener.fd(), nullptr, nullptr);
+            check(empty_accept < 0 && (errno == EAGAIN || errno == EWOULDBLOCK),
+                  "non-blocking accept returns EAGAIN without blocking when no peer is queued");
+
+            std::thread delayed_client([&] {
+                const Fd c(raw_connect(path));
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                write_all(c.get(), "STATUS\n");
+            });
+            // Wait via kqueue for the connection, accept non-blocking, clear inherited O_NONBLOCK, then read_line().
+            const Fd kq(kqueue());
+            check(kq.get() >= 0, "kqueue created for listener + EVFILT_USER check");
+            constexpr uintptr_t kShutdownId = 1;
+            struct kevent reg[2]{};
+            EV_SET(&reg[0], listener.fd(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
+            EV_SET(&reg[1], kShutdownId, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+            check(kevent(kq.get(), reg, 2, nullptr, 0, nullptr) == 0, "register EVFILT_READ + EVFILT_USER");
+            struct kevent ev {};
+            check(kevent(kq.get(), nullptr, 0, &ev, 1, nullptr) == 1 && ev.filter == EVFILT_READ,
+                  "kqueue reports incoming client on non-blocking listener");
+            const Fd accepted(accept(listener.fd(), nullptr, nullptr));
+            check(accepted.get() >= 0, "non-blocking accept succeeds for pending peer");
+            const int cflags = fcntl(accepted.get(), F_GETFL, 0);
+            check(cflags >= 0 && fcntl(accepted.get(), F_SETFL, cflags & ~O_NONBLOCK) == 0,
+                  "clear inherited O_NONBLOCK on accepted client");
+            check(set_timeouts(accepted.get(), timeval{1, 0}, timeval{1, 0}), "set client timeouts");
+            const auto delayed_line = read_line(accepted.get(), max_request, Clock::now() + std::chrono::seconds(2));
+            check(delayed_line && *delayed_line == "STATUS",
+                  "read_line succeeds on delayed client after clearing inherited O_NONBLOCK");
+            delayed_client.join();
+
+            // EVFILT_USER wakes a blocked kqueue reactor thread immediately (e.g. macOS logout / NSApp exit).
+            bool woke_by_user = false;
+            std::thread reactor([&] {
+                struct kevent out {};
+                const int n = kevent(kq.get(), nullptr, 0, &out, 1, nullptr);
+                woke_by_user = (n == 1 && out.filter == EVFILT_USER && out.ident == kShutdownId);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            struct kevent trig {};
+            EV_SET(&trig, kShutdownId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+            check(kevent(kq.get(), &trig, 1, nullptr, 0, nullptr) == 0, "trigger EVFILT_USER shutdown wake");
+            reactor.join();
+            check(woke_by_user, "EVFILT_USER woke blocked kqueue reactor cleanly");
         }
         struct stat st {};
         check(lstat(path.c_str(), &st) != 0, "listener removes its socket file");

@@ -831,7 +831,8 @@ void test_detokenize_hesitations() {
     // One piece per word; a token's piece is looked up by the word's index in `vocabulary`.
     const std::vector<std::string> vocabulary = {
         "uh",   "Uh,",  "uhh",    "uhm",    "um",     "Um...", "Um",   "umm",      "hm",   "Hmm.",  "hmm?",    "mm",       "Mm-hmm.",
-        "er",   "Er",   "Erm,",   "äh",     "Äh,",    "ähm",   "Ähm.", "öhm",      "euh",  "Euh,",  "ehm",     "yeah",     "Yeah.",
+        "er",   "Er",   "Erm,",   "äh",     "Äh,",    "ähm",   "Ähm.", "öhm",      "öh",   "Öh,",   "heu",    "Heu,",
+        "euh",  "Euh,",  "ehm",     "yeah",     "Yeah.",
         "year", "years","yes",    "yet",    "umbrella","uh-huh","ER",  "MM",       "5",    "kommt", "I",       "think",    "so",
         "hmmm", "human","her",    "mmm",    "...",    "summer","yeah-yeah",
         "die",  "van",  "check",  "the",
@@ -887,13 +888,19 @@ void test_detokenize_hesitations() {
         check(pk::join_words(said({"5", "mm"}, Language::en, prob, prob)) == "5 mm", "5 mm unit is preserved");
     }
 
-    // "um" and "er" are words in German and Dutch; the other hesitations are not.
-    for (const Language language : {Language::de, Language::nl})
-        check(text({"er", "um", "uh", "Hmm.", "Erm,"}, language) == "er um", "um and er are kept as words in de and nl");
+    // "um" and "er" are words in German, Dutch, Portuguese, Danish, and Swedish; the other hesitations are not.
+    for (const Language language : {Language::de, Language::nl, Language::pt, Language::da, Language::sv})
+        check(text({"er", "um", "uh", "Hmm.", "Erm,"}, language) == "er um",
+              "um and er are kept as words in de, nl, pt, da, and sv");
     for (const Language language : {Language::en, Language::fr, Language::es, Language::it, Language::pl, Language::detect})
         check(text({"er", "um", "I"}, language) == "I", "um and er are hesitations elsewhere and by default");
-    check(text({"uhm", "äh", "Äh,", "ähm", "Ähm.", "öhm", "euh", "Euh,", "ehm"}, Language::de).empty(),
-          "multilingual hesitations (äh/ähm/euh/uhm) are dropped across cases and punctuation even in de");
+    check(text({"uhm", "äh", "Äh,", "ähm", "Ähm.", "öhm", "öh", "Öh,", "euh", "Euh,", "ehm"}, Language::de).empty(),
+          "multilingual hesitations including German öh/Öh are dropped in de");
+    check(text({"öh", "Öh,"}, Language::en) == "öh Öh,", "German-only öh is kept in en");
+    check(text({"öh"}, Language::nl) == "öh", "German-only öh is kept in nl");
+    check(text({"heu", "Heu,", "euh"}, Language::fr).empty(), "French heu/Heu is dropped in fr");
+    check(text({"heu", "Heu,"}, Language::de) == "heu Heu,", "French-only heu is kept in de (German Heu = hay)");
+    check(text({"heu"}, Language::en) == "heu", "French-only heu is kept in en");
     check(text({"Um", "5"}, Language::detect) == "Um 5", "bare Um before digit is preserved as German time preposition");
     check(text({"Um...", "5"}, Language::detect) == "5", "punctuated Um... before digit is still dropped as hesitation");
     check(text({"Er", "kommt", "ähm"}, Language::detect) == "Er kommt",
@@ -1206,12 +1213,30 @@ void test_whistle_frontend_nonfinite() {
     check(frontend(audio.data(), audio.size(), mel.data()) == audio.size() / whistle::hop, "whistle valid frames");
     for (const float v : mel)
         check(std::isfinite(v), "whistle mel finite");
-    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 1e30f}) {
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity(), 1e30f}) {
         auto clip = audio;
         clip[4000] = bad;
         check(throws<std::invalid_argument>([&] { (void)frontend(clip.data(), clip.size(), mel.data()); }),
               "whistle non-finite or overflowing sample throws");
+
+        // Trailing partial-hop samples past the last valid frame's Hann window (valid*hop + 40 .. n-1) must not be
+        // silently swallowed when non-finite or power-overflowing.
+        std::vector<float> trailing(8159, 0.05f);
+        trailing.back() = bad;
+        check(throws<std::invalid_argument>([&] { (void)frontend(trailing.data(), trailing.size(), mel.data()); }),
+              "whistle trailing non-finite or overflowing sample throws (n=8159)");
+
+        std::vector<float> short_trailing(250, 0.05f);
+        short_trailing.back() = bad;
+        check(throws<std::invalid_argument>(
+                  [&] { (void)frontend(short_trailing.data(), short_trailing.size(), mel.data()); }),
+              "whistle short trailing non-finite or overflowing sample throws (n=250)");
     }
+    check(throws<std::invalid_argument>([&] { (void)frontend(nullptr, 160, mel.data()); }),
+          "whistle null samples throws");
+    check(throws<std::invalid_argument>([&] { (void)frontend(audio.data(), audio.size(), nullptr); }),
+          "whistle null mel throws");
     const std::vector<float> silence(8000, 0.f);
     (void)frontend(silence.data(), silence.size(), mel.data());
     for (const float v : mel)

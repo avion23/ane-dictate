@@ -44,8 +44,8 @@ class SpscRing {
     static constexpr size_t kMask = kSlots - 1;
 
     std::array<T, kSlots> buf_{};
-    alignas(64) std::atomic<size_t> write_{0};
-    alignas(64) std::atomic<size_t> read_{0};
+    alignas(128) std::atomic<size_t> write_{0};
+    alignas(128) std::atomic<size_t> read_{0};
 
   public:
     static constexpr size_t capacity = Capacity;
@@ -93,9 +93,9 @@ class SpscSampleRing {
 
     std::unique_ptr<float[]> buf_;
     float *raw_ = nullptr;
-    alignas(64) std::atomic<size_t> write_{0};
-    alignas(64) std::atomic<size_t> read_{0};
-    alignas(64) std::atomic<size_t> dropped_{0};
+    alignas(128) std::atomic<size_t> write_{0};
+    alignas(128) std::atomic<size_t> read_{0};
+    alignas(128) std::atomic<size_t> dropped_{0};
 
     template <bool Sanitize>
     size_t push_impl(const float *src, size_t n) noexcept DICTATE_NONBLOCKING {

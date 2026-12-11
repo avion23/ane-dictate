@@ -424,6 +424,10 @@ bool is_hesitation(std::string_view word, float confidence, float margin, Langua
             return true;
         }
     }
+    if (language == Language::de && stem == "\xC3\xB6h")
+        return true;
+    if (language == Language::fr && stem == "heu")
+        return true;
     for (const std::string_view filler :
          {"uh", "uhh", "uhm", "umm", "hm", "hmm", "mm", "mm-hmm", "erm", "äh", "ähm", "öhm", "euh", "ehm"})
         if (stem == filler)

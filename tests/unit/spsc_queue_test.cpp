@@ -24,6 +24,12 @@ void check(bool cond, const char *what) {
 } // namespace
 
 int main() {
+    // 0. Apple Silicon 128 B cache-line isolation between producer and consumer indices.
+    static_assert(alignof(SpscRing<int, 3>) >= 128, "SpscRing must align indices to 128 B cache lines");
+    static_assert(sizeof(SpscRing<int, 3>) >= 256, "SpscRing write_ and read_ must not share a 128 B cache line");
+    static_assert(alignof(SpscSampleRing) >= 128, "SpscSampleRing must align indices to 128 B cache lines");
+    static_assert(sizeof(SpscSampleRing) >= 384, "SpscSampleRing write_/read_/dropped_ must occupy separate 128 B lines");
+
     {
         // 1. SpscRing<int, 3>: capacity 3, non-blocking 4th push fails, FIFO wraparound across 10k items.
         SpscRing<int, 3> q;

@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <fcntl.h>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -43,6 +44,7 @@ using ipc::system_error;
 using ipc::write_all;
 
 constexpr int signals[] = {SIGINT, SIGTERM};
+constexpr uintptr_t shutdown_event_ident = 1;
 constexpr auto audio_stall = std::chrono::milliseconds(3000);
 static_assert(stream_rate == audio::sample_rate && window_limit < max_piece_samples);
 
@@ -582,9 +584,16 @@ struct Daemon {
     void serve_client(int listener) {
         Fd client(accept(listener, nullptr, nullptr));
         if (client.get() < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED || errno == EINTR)
+                return;
             std::fprintf(stderr, "ane-dictate: accept: %s\n", std::strerror(errno));
             return;
         }
+        // macOS inherits O_NONBLOCK from the listening socket; restore blocking mode so SO_RCVTIMEO/SO_SNDTIMEO
+        // govern client I/O instead of causing immediate EAGAIN failures in read_line()/write_all().
+        const int cflags = fcntl(client.get(), F_GETFL, 0);
+        if (cflags < 0 || ((cflags & O_NONBLOCK) != 0 && fcntl(client.get(), F_SETFL, cflags & ~O_NONBLOCK) != 0))
+            return;
         uid_t uid = 0;
         gid_t gid = 0;
         // getpeereid fails only for a peer that already hung up.
@@ -623,6 +632,12 @@ void serve(const ServeOptions &options) {
         if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
             throw system_error("kevent");
     }
+    {
+        struct kevent change {};
+        EV_SET(&change, shutdown_event_ident, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+        if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
+            throw system_error("kevent");
+    }
     const Fd lock = ipc::claim(options.socket);
     const auto t = Clock::now();
     const auto transcriber = make_transcriber(options.backend, options.model, options.precision);
@@ -633,6 +648,11 @@ void serve(const ServeOptions &options) {
     auto wake = std::make_shared<WakeSignal>();
     Recorder recorder(wake);
     Listener listener(options.socket);
+    {
+        const int lflags = fcntl(listener.fd(), F_GETFL, 0);
+        if (lflags < 0 || fcntl(listener.fd(), F_SETFL, lflags | O_NONBLOCK) != 0)
+            throw system_error("fcntl(O_NONBLOCK)");
+    }
     {
         struct kevent change {};
         EV_SET(&change, listener.fd(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
@@ -653,7 +673,12 @@ void serve(const ServeOptions &options) {
                 std::fprintf(stderr, "ane-dictate: %s, shutting down\n", strsignal(int(event.ident)));
                 return;
             }
-            daemon.serve_client(listener.fd());
+            if (event.filter == EVFILT_USER && event.ident == shutdown_event_ident) {
+                std::fputs("ane-dictate: main loop exited, shutting down\n", stderr);
+                return;
+            }
+            if (event.filter == EVFILT_READ && int(event.ident) == listener.fd())
+                daemon.serve_client(listener.fd());
         }
     };
     if (!options.hotkeys) {
@@ -689,16 +714,30 @@ void serve(const ServeOptions &options) {
     });
     Daemon daemon{engine, actor, &hotkeys};
     std::exception_ptr loop_error;
-    std::thread server_thread([&] {
-        try {
-            run_server(daemon);
-        } catch (...) {
-            loop_error = std::current_exception();
-        }
-        hud.stop();
-    });
-    hud.run();
-    server_thread.join();
+    {
+        std::thread server_thread([&] {
+            try {
+                run_server(daemon);
+            } catch (...) {
+                loop_error = std::current_exception();
+            }
+            hud.stop();
+        });
+        // Wake kqueue via EVFILT_USER if NSApp exits directly (e.g. macOS logout/restart) without SIGTERM/SIGINT.
+        struct JoinServer {
+            int kq;
+            std::thread &thread;
+            ~JoinServer() {
+                struct kevent wake_ev {};
+                EV_SET(&wake_ev, shutdown_event_ident, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+                while (kevent(kq, &wake_ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {
+                }
+                if (thread.joinable())
+                    thread.join();
+            }
+        } join_server{events.get(), server_thread};
+        hud.run();
+    }
     if (loop_error)
         std::rethrow_exception(loop_error);
 }

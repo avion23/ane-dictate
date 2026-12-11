@@ -74,11 +74,23 @@ void test_recorder_rt_ingest_and_overflow() {
     check(ov.kept == SpscSampleRing::capacity, "overflow keeps exactly ring capacity samples");
     check(r.dropped_samples() == 1500, "overflow accounts for all 1500 dropped samples across remaining chunks");
 
-    // Idle freeze/abort are safe no-ops.
+    // Idle freeze/abort are safe no-ops; concurrent abort()/finish_stop() always leave CaptureState::stopped.
     const auto frozen_idle = r.freeze_slice_from(0);
     check(frozen_idle.samples.empty() && frozen_idle.end == 0, "freeze_slice_from on stopped recorder returns empty");
     r.abort();
     check(r.capture_state() == Recorder::CaptureState::stopped, "abort on stopped recorder remains stopped");
+    std::thread t1([&] {
+        for (int i = 0; i < 64; ++i)
+            r.abort();
+    });
+    std::thread t2([&] {
+        for (int i = 0; i < 64; ++i)
+            r.finish_stop();
+    });
+    t1.join();
+    t2.join();
+    check(r.capture_state() == Recorder::CaptureState::stopped,
+          "concurrent abort/finish_stop leave recorder in stopped state");
 }
 
 void test_hotkey_filter() {
