@@ -360,6 +360,81 @@ int main() {
         write_file(wpath, valid_weights + "0");
     }
 
+    // Exact manifest_stages enforcement in inspect_coreml_bundle().
+    {
+        const auto stages_root = dir / "manifest_stages_checks";
+        const auto make_cohere_bundle = [&](const std::string &name, int manifest_stages, int num_chain_stages,
+                                            bool with_single_112) {
+            const auto bdir = stages_root / name;
+            std::filesystem::create_directories(bdir);
+            write_file(bdir / "cpu_head.safetensors", valid_head);
+            write_file(bdir / "cohere_vocab.json", cohere_vocab_json);
+            write_file(bdir / "bundle_manifest.json",
+                       std::string("{\"model_family\":\"cohere\",\"stages\":") + std::to_string(manifest_stages) +
+                           "}\n");
+            for (int s = 0; s < num_chain_stages; ++s)
+                write_cohere_stage(bdir, s);
+            if (with_single_112) {
+                const auto single = bdir / "encoder_t112.mlmodelc";
+                std::filesystem::create_directories(single / "weights");
+                write_file(single / "model.mil", valid_mil);
+                write_file(single / "coremldata.bin", "coreml");
+                write_file(single / "weights" / "weight.bin", valid_weights);
+            }
+            return bdir;
+        };
+
+        // 1. manifest says stages=1, disk has only s0+s1 (no encoder_t112.mlmodelc) -> must reject.
+        const auto b_s1_only_chain = make_cohere_bundle("s1_only_chain", 1, 2, false);
+        check(!inspect_coreml_bundle(b_s1_only_chain.string()).has_value(),
+              "inspect_coreml_bundle rejects manifest stages=1 when only staged_chain exists");
+
+        // 2. manifest says stages=1, disk has encoder_t112.mlmodelc + leftover s0+s1 -> must resolve as single_bucket (stage_count=1).
+        const auto b_s1_with_leftover = make_cohere_bundle("s1_with_leftover", 1, 2, true);
+        const auto info_s1 = inspect_coreml_bundle(b_s1_with_leftover.string());
+        check(info_s1.has_value() && info_s1->layout == EncoderLayout::single_bucket && info_s1->stage_count == 1,
+              "inspect_coreml_bundle honors manifest stages=1 as single_bucket even with leftover staged dirs");
+
+        // 3. manifest says stages=0 -> must always reject (whether single or staged exists).
+        const auto b_s0_chain = make_cohere_bundle("s0_chain", 0, 2, false);
+        check(!inspect_coreml_bundle(b_s0_chain.string()).has_value(),
+              "inspect_coreml_bundle rejects manifest stages=0 with staged_chain");
+        const auto b_s0_single = make_cohere_bundle("s0_single", 0, 0, true);
+        check(!inspect_coreml_bundle(b_s0_single.string()).has_value(),
+              "inspect_coreml_bundle rejects manifest stages=0 with single_bucket");
+
+        // 4. manifest says stages=3, disk has 2 stages -> must reject.
+        const auto b_s3_have2 = make_cohere_bundle("s3_have2", 3, 2, false);
+        check(!inspect_coreml_bundle(b_s3_have2.string()).has_value(),
+              "inspect_coreml_bundle rejects manifest stages=3 when only 2 stages exist");
+
+        // 5. manifest says stages=2, disk has 3 stages -> must reject.
+        const auto b_s2_have3 = make_cohere_bundle("s2_have3", 2, 3, false);
+        check(!inspect_coreml_bundle(b_s2_have3.string()).has_value(),
+              "inspect_coreml_bundle rejects manifest stages=2 when 3 stages exist");
+
+        // 6. manifest says stages=3, disk has exact 3 stages -> must accept.
+        const auto b_s3_exact = make_cohere_bundle("s3_exact", 3, 3, false);
+        const auto info_s3 = inspect_coreml_bundle(b_s3_exact.string());
+        check(info_s3.has_value() && info_s3->layout == EncoderLayout::staged_chain && info_s3->stage_count == 3,
+              "inspect_coreml_bundle accepts exact 3-stage manifest match");
+
+        // 7. Parakeet manifest declaring stages != 1 -> must reject.
+        const auto p_bad = stages_root / "parakeet_stages2";
+        std::filesystem::create_directories(p_bad / "encoder.mlmodelc" / "weights");
+        write_file(p_bad / "cpu_head.safetensors", valid_head);
+        write_file(p_bad / "tokenizer.vocab", "<unk>\t0\n\xe2\x96\x81the\t-3.2\n");
+        write_file(p_bad / "encoder.mlmodelc" / "model.mil", valid_mil);
+        write_file(p_bad / "encoder.mlmodelc" / "weights" / "weight.bin", valid_weights);
+        write_file(p_bad / "bundle_manifest.json", "{\"model_family\":\"parakeet\",\"stages\":2}\n");
+        check(!inspect_coreml_bundle(p_bad.string()).has_value(),
+              "inspect_coreml_bundle rejects Parakeet manifest with stages != 1");
+        write_file(p_bad / "bundle_manifest.json", "{\"model_family\":\"parakeet\",\"stages\":1}\n");
+        const auto info_p = inspect_coreml_bundle(p_bad.string());
+        check(info_p.has_value() && info_p->family == ModelFamily::parakeet && info_p->stage_count == 1,
+              "inspect_coreml_bundle accepts Parakeet manifest with stages == 1");
+    }
+
     // Atomic stage promotion replaces existing final_dir cleanly without leaving .replacing_* behind.
     {
         const auto stage = dir / ".downloading_coreml_q8";

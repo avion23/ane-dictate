@@ -35,10 +35,13 @@ template <typename T> using Owned = std::unique_ptr<std::remove_pointer_t<T>, Re
 void wait_for_shortcut_modifiers_released() {
     constexpr auto max_wait = std::chrono::milliseconds(200);
     constexpr auto poll_step = std::chrono::milliseconds(5);
-    if ((CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & shortcut_modifiers) == 0)
+    const auto shortcut_held = [] {
+        return (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & shortcut_modifiers) != 0;
+    };
+    if (!shortcut_held())
         return;
     const auto deadline = std::chrono::steady_clock::now() + max_wait;
-    while ((CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & shortcut_modifiers) != 0) {
+    while (shortcut_held()) {
         if (std::chrono::steady_clock::now() >= deadline)
             return;
         std::this_thread::sleep_for(poll_step);
@@ -390,9 +393,11 @@ void Hotkeys::arm_fallback() {
 
 void Hotkeys::disarm_fallback(bool permanent) {
     auto state = fallback_;
-    state->armed.store(false, std::memory_order_release);
+    const bool was_armed = state->armed.exchange(false, std::memory_order_acq_rel);
     if (permanent)
         state->destroyed.store(true, std::memory_order_release);
+    if (!was_armed && !permanent)
+        return;
     if (pthread_main_np() != 0) {
         state->teardown_on_main();
         return;
@@ -415,6 +420,14 @@ void Hotkeys::run() {
     const auto try_tap = [&] {
         return CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
                                 CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), on_event, this);
+    };
+    const auto release_tap = [&] {
+        if (!tap_)
+            return;
+        CGEventTapEnable(tap_, false);
+        CFMachPortInvalidate(tap_);
+        CFRelease(tap_);
+        tap_ = nullptr;
     };
 
     bool prompted = false;
@@ -440,27 +453,48 @@ void Hotkeys::run() {
                 if (!ax_notified_->exchange(false, std::memory_order_seq_cst))
                     (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(10));
             }
-            if (stop_.load(std::memory_order_seq_cst))
+            if (stop_.load(std::memory_order_seq_cst)) {
+                release_tap();
                 return;
+            }
             disarm_fallback(false);
         }
 
         // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
+        bool fallback_rearmed = false;
         for (int attempt = 0; !stop_.load(std::memory_order_seq_cst) && !tap_; ++attempt) {
             tap_ = try_tap();
             if (tap_)
                 break;
-            if (attempt >= 5 && !AXIsProcessTrusted())
-                break; // Accessibility was revoked again; re-arm Carbon fallback in the outer loop
-            if (attempt == 0)
+            if (attempt >= 5) {
+                if (!AXIsProcessTrusted())
+                    break; // Accessibility was revoked again; re-arm Carbon fallback in the outer loop
+                if (!fallback_rearmed) {
+                    std::fputs("ane-dictate: keyboard event tap still unavailable; enabling Carbon hotkey fallback\n",
+                               stderr);
+                    arm_fallback();
+                    fallback_rearmed = true;
+                }
+            } else if (attempt == 0) {
                 std::fputs("ane-dictate: waiting for keyboard event tap...\n", stderr);
+            }
             (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        }
+        if (stop_.load(std::memory_order_seq_cst)) {
+            release_tap();
+            return;
         }
         if (!tap_)
             continue;
 
         const Owned<CFRunLoopSourceRef> source(CFMachPortCreateRunLoopSource(nullptr, tap_, 0));
-        CFRunLoopAddSource(rl, source.get(), kCFRunLoopCommonModes);
+        if (!source) {
+            std::fputs("ane-dictate: cannot create run loop source for keyboard event tap\n", stderr);
+            release_tap();
+            if (!stop_.load(std::memory_order_seq_cst))
+                (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
+            continue;
+        }
         CFRunLoopObserverContext observer_ctx{0, this, nullptr, nullptr, nullptr};
         const Owned<CFRunLoopObserverRef> entry_observer(CFRunLoopObserverCreate(
             nullptr, kCFRunLoopEntry, true, 0,
@@ -470,8 +504,28 @@ void Hotkeys::run() {
                     CFRunLoopStop(CFRunLoopGetCurrent());
             },
             &observer_ctx));
+        if (!entry_observer) {
+            std::fputs("ane-dictate: cannot create run loop observer for keyboard event tap\n", stderr);
+            release_tap();
+            if (!stop_.load(std::memory_order_seq_cst))
+                (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
+            continue;
+        }
+        CFRunLoopAddSource(rl, source.get(), kCFRunLoopCommonModes);
         CFRunLoopAddObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
         CGEventTapEnable(tap_, true);
+        if (!CGEventTapIsEnabled(tap_)) {
+            std::fputs("ane-dictate: keyboard event tap could not be enabled; enabling Carbon hotkey fallback\n",
+                       stderr);
+            CFRunLoopRemoveObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
+            CFRunLoopRemoveSource(rl, source.get(), kCFRunLoopCommonModes);
+            release_tap();
+            arm_fallback();
+            if (!stop_.load(std::memory_order_seq_cst))
+                (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
+            continue;
+        }
+        disarm_fallback(false);
         attached_.store(true, std::memory_order_relaxed);
         std::fputs("ane-dictate: hotkeys F18 / Ctrl+Cmd+D toggle live dictation, Escape cancels\n", stderr);
         if (!stop_.load(std::memory_order_seq_cst))
@@ -482,9 +536,7 @@ void Hotkeys::run() {
         CGEventTapEnable(tap_, false);
         CFRunLoopRemoveObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
         CFRunLoopRemoveSource(rl, source.get(), kCFRunLoopCommonModes);
-        CFMachPortInvalidate(tap_);
-        CFRelease(tap_);
-        tap_ = nullptr;
+        release_tap();
         filter_.reset_swallowed();
 
         if (!stop_.load(std::memory_order_seq_cst))
