@@ -89,9 +89,22 @@ void test_c11_and_realtime_primitives() {
           "speech ring sanitizes NaN/Inf/out-of-range values");
     dictate_speech_ring_destroy(ring);
 
+    dictate::SpscSampleRing spsc;
+    const float seg_samples[6] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f};
+    check(spsc.push_sanitized(seg_samples, 6) == 6 && spsc.available() == 6, "SpscSampleRing tracks 6 queued samples");
+    check(spsc.discard_at_most(4) == 4 && spsc.available() == 2,
+          "SpscSampleRing::discard_at_most drops pre-reset prefix while preserving post-reset tail");
+    dictate::SampleWindow tail_win;
+    tail_win.reset(dictate::SampleWindow::Mode::unbounded, 0);
+    check(spsc.drain(tail_win) == 2 && tail_win.snapshot(0).size() == 2 &&
+              std::fabs(tail_win.snapshot(0)[0] - 0.5f) < 1e-6f,
+          "preserved post-reset samples drain intact");
+
     dictate_engine_c *eng = dictate_engine_create();
-    check(eng != nullptr && !dictate_engine_is_model_loaded(eng) && !dictate_engine_is_streaming(eng),
+    check(eng != nullptr && !dictate_engine_is_model_loaded(eng) && !dictate_engine_is_streaming(eng) &&
+              dictate_engine_available_samples(eng) == 0,
           "fresh engine is unloaded and idle");
+    dictate_engine_reset_segment(eng, 128);
     char err[256]{};
     check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 10 && std::strlen(err) > 0,
           "starting stream without model returns error 10");

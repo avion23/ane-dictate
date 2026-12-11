@@ -148,6 +148,16 @@ class SpscSampleRing {
         read_.store(write_.load(std::memory_order_acquire), std::memory_order_release);
     }
 
+    // Consumer-only: discards up to `max_samples` queued samples in O(1) with zero heap allocations.
+    size_t discard_at_most(size_t max_samples) noexcept DICTATE_NONBLOCKING {
+        const size_t r = read_.load(std::memory_order_relaxed);
+        const size_t w = write_.load(std::memory_order_acquire);
+        const size_t avail = w - r;
+        const size_t drop = max_samples < avail ? max_samples : avail;
+        read_.store(r + drop, std::memory_order_release);
+        return drop;
+    }
+
     size_t available() const noexcept DICTATE_NONBLOCKING {
         const size_t w = write_.load(std::memory_order_acquire);
         const size_t r = read_.load(std::memory_order_acquire);

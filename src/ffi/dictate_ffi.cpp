@@ -391,6 +391,10 @@ bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOC
     return engine && engine->streaming.load(std::memory_order_acquire);
 }
 
+size_t dictate_engine_available_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
+    return engine ? engine->audio_ring.available() : 0;
+}
+
 size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
     return engine ? engine->audio_ring.dropped() : 0;
 }
@@ -685,6 +689,18 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
 void dictate_engine_abort_stream(dictate_engine_c *engine) {
     if (engine)
         engine->reset_session();
+}
+
+void dictate_engine_reset_segment(dictate_engine_c *engine, size_t discard_ring_samples) {
+    if (!engine || !engine->streaming.load(std::memory_order_acquire))
+        return;
+    if (discard_ring_samples > 0)
+        (void)engine->audio_ring.discard_at_most(discard_ring_samples);
+    engine->audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
+    engine->stream = LiveStream{};
+    engine->session_committed.clear();
+    engine->session_committed_confs.clear();
+    engine->latest_rms.store(0.f, std::memory_order_relaxed);
 }
 
 void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot) {
