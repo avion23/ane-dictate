@@ -9,3 +9,4 @@ uv.lock
 .ruff_cache/
 *.egg-info/
 dist/
+data/personal_voice/
