@@ -2365,6 +2365,25 @@ void test_warm_seam_resume() {
     check(lock_backend.encoded == enc_calls_before + 1, "warm_seam: lockout fallback runs zero extra encoder passes");
     check(!recovered.from.has_value() && recovered.words.size() == 5,
           "warm_seam: blank-lockout guard falls back to cold-BOS and recovers all 5 words");
+
+    // 4. P0 unsigned underflow regression: when resume_at is mid-frame (e.g. 22400 = 17.5 frames -> min_frame = 17)
+    //    and all spoken tokens in Piece 1 ended at or before min_frame, size_t(frame) * frame_samples < resume_at
+    //    must saturate resumed.from to 0 instead of underflowing to SIZE_MAX and dropping Piece 2.
+    backend.enc.assign(size_t(backend.valid_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < backend.valid_t; ++f)
+        set_span(backend.enc, f, pk::blank, 1);
+    set_span(backend.enc, 11, 7, 1); // body frame [10, 11) <= min_frame (17)
+    const auto early_p1 = backend.piece_words(audio.data(), audio.size(), dictate::Language::en, std::nullopt);
+    check(early_p1.words.size() == 1 && early_p1.words[0].text == "word", "warm_seam underflow: piece 1 early word");
+
+    backend.enc.assign(size_t(backend.valid_t) * pk::joint_dim, 0.f);
+    for (int f = 0; f < backend.valid_t; ++f)
+        set_span(backend.enc, f, pk::blank, 1);
+    set_span(backend.enc, 3, 9, 1); // piece 2 body frame 2
+    const auto underflow_p2 = backend.piece_words(audio.data(), audio.size(), dictate::Language::en, resume_at);
+    check(underflow_p2.from.has_value() && *underflow_p2.from == 0 && underflow_p2.words.size() == 1 &&
+              underflow_p2.words[0].text == "next",
+          "warm_seam underflow: saturates from=0 and never drops piece 2");
 }
 
 // The medium bucket gets a model instance only where the loaded shared model enumerates T=64.

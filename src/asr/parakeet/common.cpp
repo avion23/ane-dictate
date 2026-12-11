@@ -98,7 +98,8 @@ ParakeetBackend::Resumed ParakeetBackend::resume(size_t resume_at) const {
     Resumed resumed;
     // The frame of this piece that holds the boundary: a piece that starts between two frames of `heard` starts
     // reading a part of a frame early rather than late, so that it misses nothing of the word behind the boundary.
-    resumed.from = size_t(frame) * frame_samples - resume_at;
+    const size_t b = size_t(std::max(0, frame)) * frame_samples;
+    resumed.from = b > resume_at ? b - resume_at : 0;
     resumed.frame = int(resumed.from / frame_samples);
     std::vector<int> ids(count);
     for (size_t k = 0; k < count; ++k)

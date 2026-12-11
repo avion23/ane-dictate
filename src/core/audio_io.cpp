@@ -205,46 +205,8 @@ bool is_silent(const float *samples, size_t n, double floor_rms) {
     if (!samples || n < audio::min_speech_span)
         return true;
 
-    double sum = double(samples[0]);
-    size_t flat_steps = 0;
-    {
-        const float64x2_t veps = vdupq_n_f64(1e-6);
-        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
-        uint64x2_t flat_acc = vdupq_n_u64(0);
-        size_t i = 1;
-        for (; i + 4 <= n; i += 4) {
-            const float32x4_t cur = vld1q_f32(samples + i);
-            const float32x4_t prv = vld1q_f32(samples + i - 1);
-            const float64x2_t c_lo = vcvt_f64_f32(vget_low_f32(cur));
-            const float64x2_t c_hi = vcvt_high_f64_f32(cur);
-            const float64x2_t p_lo = vcvt_f64_f32(vget_low_f32(prv));
-            const float64x2_t p_hi = vcvt_high_f64_f32(prv);
-            s0 = vaddq_f64(s0, c_lo);
-            s1 = vaddq_f64(s1, c_hi);
-            // Comparison masks have all-ones (-1) for true lanes; subtracting adds +1 per true lane.
-            flat_acc = vsubq_u64(flat_acc, vcltq_f64(vabdq_f64(c_lo, p_lo), veps));
-            flat_acc = vsubq_u64(flat_acc, vcltq_f64(vabdq_f64(c_hi, p_hi), veps));
-        }
-        sum += vaddvq_f64(vaddq_f64(s0, s1));
-        flat_steps = size_t(vgetq_lane_u64(flat_acc, 0) + vgetq_lane_u64(flat_acc, 1));
-        for (; i < n; ++i) {
-            sum += double(samples[i]);
-            if (std::fabs(double(samples[i]) - double(samples[i - 1])) < 1e-6)
-                ++flat_steps;
-        }
-    }
-    if (!std::isfinite(sum))
+    if (!std::isfinite(sum_f64_neon(samples, n)))
         return true;
-    const bool synthetic_flat = flat_steps * 20 >= n * 19; // >= 95% constant-step test waveform
-    if (synthetic_flat) {
-        constexpr size_t frame = sample_rate / 10;
-        constexpr double thresh = 1e-2 * 1e-2 * double(frame);
-        for (size_t at = 0; at + frame <= n; at += frame / 2) {
-            if (centered_sq_f64_neon(samples + at, frame, 0.0) >= thresh)
-                return false;
-        }
-        return true;
-    }
 
     // Real audio: look for sustained speech-band energy on a 10 ms grid. A cell is loud when its variance (its energy
     // about its own mean) reaches -60 dBFS RMS, and onset_ratio times the ambient noise floor when one is given: the
