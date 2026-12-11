@@ -206,11 +206,12 @@ class LiveStream {
     std::string finish(std::optional<std::string_view> final_text = std::nullopt, bool new_speech = true);
 
   private:
-    void apply_trim_cut(size_t cut, size_t window_len);
+    void apply_trim_cut(size_t cut, size_t window_len, size_t drop_end = 0);
     void trim_if_needed(const float *window, size_t window_len);
     void append_hud_committed(const std::string &newly_typed);
     void settle(const float *window, size_t window_len, std::string &settled_text);
     void rest(const float *window, size_t window_len);
+    double update_env_floor(const float *window, size_t window_len);
     // Makes `timed`, a transcript without the committed words, place them again. True if it does now; false if the
     // window was cut instead and `timed` no longer applies.
     bool recover_anchor(const float *window, size_t window_len, const std::vector<Word> &timed);
@@ -231,6 +232,8 @@ class LiveStream {
     double floor_rms_ = 0.0;
     double floor_cap_ = 0.0;  // the most floor_rms_ may rise to while the pause lasts
     double speech_rms_ = 0.0; // AC RMS of the last spoken words for noisy-room pause gating
+    double env_floor_rms_ = -1.0; // running min-RMS ambient envelope across trims (< 0 until observed)
+    size_t env_floor_end_ = 0;    // absolute sample index of last env_floor_rms_ update
     size_t unaligned_ticks_ = 0; // transcripts in a row without the committed anchor
     Phase phase_ = Phase::listening;
     bool active_speech_ = true; // the last planned tick was not in a word pause

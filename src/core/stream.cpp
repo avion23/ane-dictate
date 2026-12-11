@@ -417,7 +417,9 @@ constexpr size_t gate_span = audio::min_speech_span; // 150 ms: the least audio 
 constexpr double floor_rise = 0.1; // +0.8 dB: how much of itself the noise floor of a pause may rise in a second
 constexpr size_t left_fade = stream_rate * 15 / 1000;  // 15 ms (240 samples)
 constexpr size_t right_fade = stream_rate * 25 / 1000; // 25 ms (400 samples)
-constexpr size_t uncertain_agreement = 4;              // extra stabilization ticks for low-confidence guesses
+constexpr size_t uncertain_agreement = 4; // extra stabilization ticks for fresh low-confidence guesses
+constexpr size_t uncertain_decay_start = LiveStream::right_horizon + anchor_time_slack; // 880 ms behind frontier -> 3
+constexpr size_t uncertain_decay_step = back_time_slack;                                // +320 ms per step (-> 2 at 1.2 s)
 constexpr float uncertain_confidence = 0.65f;
 constexpr float uncertain_margin_conf = 0.80f;
 constexpr float uncertain_margin = 0.15f;
@@ -502,44 +504,58 @@ void clamp_and_repair_timestamps(std::vector<Word> &timed, const float *window, 
     repair_collapsed_timestamps(timed, window, window_len);
 }
 
-// True when window[word_end, window_len) has dropped to the room's noise floor (<= onset_ratio above the window's
-// quietest 60 ms, skipping leading digital-zero ADC mute) and >= ~7 dB below the preceding spoken words for at least
-// `span` samples. Immune to short cafe clinks (via 15%-trimmed RMS) while never mistaking continuing quieter speech
-// (e.g. unstressed syllables or -16 -> -34 dBFS speaker dropoff) for a pause.
-bool model_pause_quiet(const float *window, size_t window_len, size_t word_end, size_t span, double speech_rms,
-                       size_t eval_rel = 0, bool check_unheard = false) {
+enum class PauseKind : uint8_t { none, excess, gated };
+
+// Classifies whether window[word_end, window_len) has dropped to the room's noise floor (<= onset_ratio above
+// room_floor) for at least `span` samples:
+// - `gated`: total RMS also fell <= 0.45x speech_rms (SNR >= +5.95 dB, or digital silence) -> safe to freeze ANE in
+//   Phase::paused/settled because resumed speech stands well above the 1.8x amplitude wake gate.
+// - `excess`: excess RMS above the bias-corrected noise floor fell <= 0.45x of spoken excess RMS (severe +5/0/-5 dB
+//   noise) -> safe to flush held words and close punctuation immediately, while staying in Phase::speech so an
+//   amplitude-only wake gate never goes deaf to quieter resumed syllables.
+// - `none`: ongoing speech or flat tone with no speech-over-floor separation.
+PauseKind model_pause_quiet(const float *window, size_t window_len, size_t word_end, size_t span, double speech_rms,
+                            double room_floor, size_t eval_rel = 0, bool check_unheard = false) {
     if (!window || word_end >= window_len || window_len - word_end < span || window_len < span)
-        return false;
+        return PauseKind::none;
     const size_t unheard = check_unheard && eval_rel <= window_len ? (window_len - eval_rel) : 0;
     const float *const span_ptr = window + (window_len - span);
     if (is_silent(span_ptr, span) && (!check_unheard || unheard == 0 || is_silent(window + eval_rel, unheard)))
-        return true;
+        return PauseKind::gated;
     if (speech_rms <= 0.0)
-        return false;
+        return PauseKind::none;
     constexpr double model_pause_drop_ratio = 0.45;
-    const double cap = model_pause_drop_ratio * speech_rms;
+    constexpr double min_speech_floor_ratio = 1.05; // +0.4 dB: flat tones with zero speech-over-floor excess never pause
+    constexpr double min_stat_bias = 1.10;          // +0.8 dB Martin minimum-statistics bias correction for 60 ms min RMS
+    if (speech_rms <= min_speech_floor_ratio * room_floor)
+        return PauseKind::none;
+    const double raw_cap = model_pause_drop_ratio * speech_rms;
+    const double n_hat = std::min(min_stat_bias * room_floor, room_floor + 0.5 * (speech_rms - room_floor));
+    const double cap = std::sqrt(n_hat * n_hat + model_pause_drop_ratio * model_pause_drop_ratio *
+                                                     (speech_rms * speech_rms - n_hat * n_hat));
     const size_t recent = std::min(span, LiveStream::word_pause);
     const double recent_level = trimmed_ac_level(window + (window_len - recent), recent);
-    const size_t lead = leading_mute_offset(window, window_len);
-    const double room_floor =
-        lead + stream_rate * 6 / 100 <= window_len ? noise_floor(window + lead, window_len - lead) : 0.0;
     const double floor_cap = audio::onset_ratio * std::max(audio::speech_gate_rms, room_floor);
     if (recent_level > floor_cap)
-        return false;
+        return PauseKind::none;
     const double span_level = trimmed_ac_level(span_ptr, span);
     if (span_level > floor_cap)
-        return false;
+        return PauseKind::none;
     if (window_len - word_end >= LiveStream::word_pause) {
         const double pause_floor = std::min({trimmed_ac_level(window + word_end, gate_span),
                                              trimmed_ac_level(window + word_end, LiveStream::word_pause),
                                              noise_floor(window + word_end, window_len - word_end)});
         const double wake_cap = audio::floor_headroom * std::max(audio::speech_gate_rms, pause_floor);
         if (recent_level > wake_cap)
-            return false;
+            return PauseKind::none;
     }
-    return trimmed_ac_level(window + word_end, window_len - word_end) <= cap && span_level <= cap &&
-           recent_level <= cap &&
-           (!check_unheard || unheard == 0 || trimmed_ac_level(window + eval_rel, unheard) <= cap);
+    const double full_level = trimmed_ac_level(window + word_end, window_len - word_end);
+    const double unheard_level =
+        (check_unheard && unheard > 0) ? trimmed_ac_level(window + eval_rel, unheard) : 0.0;
+    const double worst = std::max({full_level, span_level, recent_level, unheard_level});
+    if (worst > cap)
+        return PauseKind::none;
+    return worst <= raw_cap ? PauseKind::gated : PauseKind::excess;
 }
 } // namespace
 
@@ -750,6 +766,26 @@ void LiveStream::settle(const float *window, size_t window_len, std::string &set
     floor_rms_ = ambient_level(window + (window_len - tail), tail)
                      .value_or(trimmed_ac_level(window + (window_len - tail), tail));
     floor_cap_ = audio::floor_headroom * floor_rms_;
+    env_floor_rms_ = floor_rms_;
+    env_floor_end_ = judged_end_;
+}
+
+double LiveStream::update_env_floor(const float *window, size_t window_len) {
+    const size_t lead = leading_mute_offset(window, window_len);
+    if (!window || lead + stream_rate * 6 / 100 > window_len)
+        return env_floor_rms_ >= 0.0 ? env_floor_rms_ : 0.0;
+    const double w_floor = noise_floor(window + lead, window_len - lead);
+    const size_t now = offset_ + window_len;
+    if (env_floor_rms_ < 0.0 || w_floor <= env_floor_rms_) {
+        env_floor_rms_ = w_floor;
+    } else {
+        const size_t elapsed = std::min(now - std::min(env_floor_end_, now), stream_rate);
+        const double rise = floor_rise * std::max(env_floor_rms_, audio::speech_gate_rms / audio::onset_ratio) *
+                            double(elapsed) / double(stream_rate);
+        env_floor_rms_ = std::min(w_floor, env_floor_rms_ + rise);
+    }
+    env_floor_end_ = now;
+    return std::min(w_floor, env_floor_rms_);
 }
 
 void LiveStream::rest(const float *window, size_t window_len) {
@@ -777,6 +813,8 @@ void LiveStream::rest(const float *window, size_t window_len) {
                                 double(elapsed) / double(stream_rate);
             floor_rms_ = std::min({floor_rms_ + 0.25 * (level - floor_rms_), floor_rms_ + rise, floor_cap_});
         }
+        env_floor_rms_ = floor_rms_;
+        env_floor_end_ = judged_end_;
     }
     // Past compact_pause the utterance is no context for what is said next, only a long silent head that makes the
     // model revise it: the window starts over. Dropped words wait for the final pass as long as the window is small.
@@ -842,6 +880,8 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
                 phase_ = Phase::idle;
                 floor_rms_ = *level;
                 floor_cap_ = audio::floor_headroom * floor_rms_;
+                env_floor_rms_ = floor_rms_;
+                env_floor_end_ = offset_ + window_len;
                 rest_since_ = offset_ + (window_len - idle_tail);
                 rest(window, window_len);
                 return {};
@@ -863,11 +903,13 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
             return {Action::run_words, 0, 0, false};
         }
         if (phase_ == Phase::paused) {
+            const double room_floor = update_env_floor(window, window_len);
             const auto dropped_below_speech = [&](size_t span) {
                 if (last_words_.empty())
                     return false;
                 const size_t word_end = std::min(last_words_.back().end_sample, window_len);
-                return model_pause_quiet(window, window_len, word_end, span, speech_rms_, eval_rel, true);
+                return model_pause_quiet(window, window_len, word_end, span, speech_rms_, room_floor, eval_rel, true) ==
+                       PauseKind::gated;
             };
             if (eval_rel > 0 && !last_words_.empty() && window_len >= last_words_.back().end_sample + utterance_pause &&
                 (unheard_quiet(window, window_len) || dropped_below_speech(utterance_pause))) {
@@ -957,14 +999,18 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         speech_rms_ = speech_rms;
     else if (timed.empty())
         speech_rms_ = 0.0;
+    const double room_floor = update_env_floor(window, window_len);
     const size_t last_word_end = !timed.empty() ? timed.back().end_sample : window_len;
     const auto tail_dropped_below_speech = [&](size_t span) {
         if (phase_ != Phase::speech || hold_words > active_hold || timed.empty())
-            return false;
-        return model_pause_quiet(window, window_len, last_word_end, span, speech_rms);
+            return PauseKind::none;
+        return model_pause_quiet(window, window_len, last_word_end, span, speech_rms, room_floor);
     };
-    const bool model_utterance_paused = tail_dropped_below_speech(utterance_pause);
-    const bool model_word_paused = model_utterance_paused || tail_dropped_below_speech(word_pause);
+    const PauseKind utt_pause_kind = tail_dropped_below_speech(utterance_pause);
+    const PauseKind word_pause_kind =
+        utt_pause_kind != PauseKind::none ? utt_pause_kind : tail_dropped_below_speech(word_pause);
+    const bool model_utterance_paused = utt_pause_kind != PauseKind::none;
+    const bool model_word_paused = word_pause_kind != PauseKind::none;
 
     // During active speech the words ending inside the right horizon are held back too: the model still revises them
     // as audio arrives. A sure word ending before the fast horizon is the exception, as long as no held word
@@ -1004,7 +1050,16 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         const float c = timed[i].confidence;
         const float m = timed[i].margin;
         const bool uncertain = !(c >= uncertain_confidence) || (c < uncertain_margin_conf && !(m >= uncertain_margin));
-        return uncertain ? uncertain_agreement : active_agreement;
+        if (!uncertain)
+            return active_agreement;
+        // Decay extra agreement ticks once a word has aged past acoustic lookahead + drift slack so mature
+        // low-confidence words never HoL-block subsequent confident words or window trimming.
+        const size_t age =
+            (timed[i].end_sample > 0 && window_len > timed[i].end_sample) ? (window_len - timed[i].end_sample) : 0;
+        if (age < uncertain_decay_start)
+            return uncertain_agreement;
+        const size_t decay = 1 + (age - uncertain_decay_start) / uncertain_decay_step;
+        return uncertain_agreement > active_agreement + decay ? uncertain_agreement - decay : active_agreement;
     };
     auto aligned = commit_each(agreement_, TimedWords{timed}, effective_hold, word_min_runs, tail);
     if (!aligned) {
@@ -1039,7 +1094,10 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         tail_dropped_ = false;
     // A word pause is over for the model once its transcript is typed; an utterance pause (>= 900 ms wordless tail)
     // with all words and trailing punctuation committed enters Phase::settled so loud ambient rooms stop polling ANE.
-    if (model_utterance_paused && agreement_.pending.empty() && !agreement_.open_tail && !tail_dropped_) {
+    // Freeze ANE ticks in Phase::paused/settled only on a `gated` pause (SNR >= +5.95 dB or acoustic trailing_silence),
+    // where resumed speech safely clears the 1.8x amplitude wake gate. On an `excess`-only pause (+5/0/-5 dB noise),
+    // held words and terminal punctuation already committed above while Phase::speech stays awake for resumed speech.
+    if (utt_pause_kind == PauseKind::gated && agreement_.pending.empty() && !agreement_.open_tail && !tail_dropped_) {
         decidedness_ = 1.f;
         speech_rms_ = 0.0;
         phase_ = Phase::settled;
@@ -1052,8 +1110,12 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         floor_rms_ = ambient_level(window + (window_len - tail_span), tail_span)
                          .value_or(trimmed_ac_level(window + (window_len - tail_span), tail_span));
         floor_cap_ = audio::floor_headroom * floor_rms_;
+        env_floor_rms_ = floor_rms_;
+        env_floor_end_ = judged_end_;
     } else {
-        phase_ = (!active_speech_ || model_word_paused) && agreement_.pending.empty() ? Phase::paused : Phase::speech;
+        phase_ = ((!active_speech_ || word_pause_kind == PauseKind::gated) && agreement_.pending.empty())
+                     ? Phase::paused
+                     : Phase::speech;
     }
     append_hud_committed(typed);
 
@@ -1106,16 +1168,41 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
     return false;
 }
 
-void LiveStream::apply_trim_cut(size_t cut, size_t window_len) {
-    trim_committed(agreement_, cut);
+void LiveStream::apply_trim_cut(size_t cut, size_t window_len, size_t drop_end) {
+    const size_t retired_end = std::max(cut, drop_end);
+    size_t drop = 0;
+    while (drop < agreement_.committed.size() && drop < agreement_.committed_ends.size()) {
+        const size_t end = agreement_.committed_ends[drop];
+        const size_t start = drop < agreement_.committed_starts.size() ? agreement_.committed_starts[drop] : 0;
+        if (end <= cut || (start < cut && end <= retired_end))
+            ++drop;
+        else
+            break;
+    }
+    agreement_.committed.erase(agreement_.committed.begin(), agreement_.committed.begin() + std::ptrdiff_t(drop));
+    if (drop <= agreement_.committed_starts.size())
+        agreement_.committed_starts.erase(agreement_.committed_starts.begin(),
+                                          agreement_.committed_starts.begin() + std::ptrdiff_t(drop));
+    else
+        agreement_.committed_starts.clear();
+    agreement_.committed_ends.erase(agreement_.committed_ends.begin(),
+                                    agreement_.committed_ends.begin() + std::ptrdiff_t(drop));
+    for (size_t &start : agreement_.committed_starts)
+        start = start > cut ? start - cut : 0;
+    for (size_t &end : agreement_.committed_ends)
+        end = end > cut ? end - cut : 0;
+    agreement_.typed_end = agreement_.typed_end > cut ? agreement_.typed_end - cut : 0;
+    if (agreement_.committed.empty())
+        agreement_.open_tail = false;
+
     offset_ += cut;
     seen_len_ = window_len - cut;
     // Keep last_words_ aligned with the trimmed window so pause-settling cache stays valid: the words
-    // ending after the cut move to the front, in place.
+    // surviving the cut move to the front, in place.
     size_t kept = 0;
     for (size_t at = 0; at < last_words_.size(); ++at) {
         Word &w = last_words_[at];
-        if (w.end_sample <= cut)
+        if (w.end_sample <= cut || (w.start_sample < cut && w.end_sample <= retired_end))
             continue;
         w.start_sample = w.start_sample > cut ? w.start_sample - cut : 0;
         w.end_sample -= cut;
@@ -1147,9 +1234,9 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
         return;
 
     // Adjacent TDT words can share one 80 ms encoder boundary frame (`start_next` up to 1 frame before `end_i`).
-    // The cut is searched between the two words and never behind the start of word i + 1, whose first sound may be
-    // an unvoiced consonant (f, s, p, t, k, h) quieter than the room: with a gap, in the gap; without one, in the
-    // last frame of word i; in a shared frame, in that frame.
+    // Never search or cut past `start_next`: the next anchor word's onset may be an unvoiced consonant
+    // (f, s, p, t, k, h) quieter than the room, and because `boundary_slack` (80 ms) < `quietest_point`'s 100 ms
+    // window, searching up to `end_i > start_next` falls back to `end_i` and clips <= 80 ms off word i + 1.
     constexpr size_t boundary_slack = stream_rate * 8 / 100;
     const auto try_inter_word_cut = [&](size_t min_anchor, size_t min_context) {
         if (agreement_.committed.size() < min_anchor + 1)
@@ -1161,15 +1248,11 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
             const size_t hi_edge = std::max(end_i, start_next);
             if (end_i > 0 && start_next > 0 && start_next + boundary_slack >= end_i &&
                 window_len >= hi_edge + min_context) {
-                size_t lo_search = end_i, hi_search = start_next;
-                if (end_i == start_next)
-                    lo_search = end_i > boundary_slack ? end_i - boundary_slack : 0;
-                else if (start_next < end_i)
-                    std::swap(lo_search, hi_search);
-                hi_search = std::min(window_len, hi_search);
+                const size_t hi_search = std::min(window_len, start_next);
+                const size_t lo_search = std::min(end_i, hi_search);
                 const size_t cut = quietest_point(window, lo_search, hi_search);
                 if (cut >= stream_rate) {
-                    apply_trim_cut(cut, window_len);
+                    apply_trim_cut(cut, window_len, end_i);
                     return true;
                 }
             }
