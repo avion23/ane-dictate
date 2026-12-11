@@ -27,23 +27,25 @@ $$
 \end{aligned}
 $$
 
-| Axis (`StageFitness` field) | Weight | Measured by | Purpose |
-| :--- | :--- | :--- | :--- |
-| `deletion_rate_pct` | `0.35` | MLX and `eval-stream` | Prevents blank-biased heads from buying silence with dropped words |
-| `mean_lag_s` | `0.75` (`> 0.24 s`), `+ 2.0` (`> 0.65 s`) | `eval-stream` live pass | Penalizes commit latency above the 3-frame (`240 ms`) floor |
-| `p90_lag_s` | `1.5` (`> 0.85 s`) | `eval-stream` live pass | Bounds tail commit latency |
-| `multilingual_norm_wer_pct` | `0.75` | Non-English bundle clips | Guards `de/fr/es/it/nl` accuracy |
-| `severe_noise_norm_wer_pct` | `0.50` | `<= 0 dB` SNR sweep (`eval quality --snr-sweep`) | Guards `0` / `-5 dB` robustness |
-| `ece` | `2.0` (`> 0.05`) | `eval-stream` live `word_confs` | Prevents overconfident calibration drift |
+| Axis (`StageFitness` field) | Measured by | Purpose |
+| :--- | :--- | :--- |
+| `deletion_rate_pct` | MLX and `eval-stream` | Prevents blank-biased heads from buying silence with dropped words |
+| `mean_lag_s` | `eval-stream` live pass | Penalizes commit latency above the 3-frame (`240 ms`) floor |
+| `p90_lag_s` | `eval-stream` live pass | Bounds tail commit latency |
+| `multilingual_norm_wer_pct` | Non-English bundle clips | Guards `de/fr/es/it/nl` accuracy |
+| `severe_noise_norm_wer_pct` | `<= 0 dB` SNR sweep (`eval quality --snr-sweep`) | Guards `0` / `-5 dB` robustness |
+| `ece` | `eval-stream` live `word_confs` | Prevents overconfident calibration drift |
 
 **Normalizers & statistical gating ([`asr_metrics.py`](../python/ane_weights/asr_metrics.py)):** `score_row` emits raw (`wer_pct`), canonical ITN (`norm_wer_pct`, English ITN on `en` only, diacritics preserved elsewhere), and OpenASR-normalized (`open_asr_wer_pct`, comparable to `arXiv:2509.14128v2` §6.1). Better/worse claims use `ane-weights eval quality --compare` or `ane-weights eval compare` (utterance-clustered paired bootstrap 95% CI + exact binomial sign test).
 
-| Gate | Stage | Fitness Tolerance | Max Loss Increase | Hard Invariants (`decide`) |
+All four gates require `sticky_inf_count == 0` in `decide`:
+
+| Gate | Stage | Fitness Tolerance | Max Loss Increase | Additional Invariants |
 | :--- | :--- | :--- | :--- | :--- |
-| `GATE_PRE_CANONICALIZE` | Stage 1 | `1e-6` | `inf` | `sticky_inf_count == 0` |
-| `GATE_POST_DISTILL` | Stage 3 | `0.05` | `1.0` | `sticky_inf_count == 0`, no increase in `multilingual_norm_wer_pct` |
-| `GATE_CALIBRATION` | Stage 4 | `strict` (`>`) | — | `sticky_inf_count == 0`, no increase in `nonspeech_tokens`, `quiet_norm_wer_pct`, `multilingual_norm_wer_pct`, or `severe_noise_norm_wer_pct` |
-| `GATE_Q8_CLIP` | Stage 5 | `0.05` | `1.0` | `sticky_inf_count == 0` |
+| `GATE_PRE_CANONICALIZE` | Stage 1 | `1e-6` | `inf` | — |
+| `GATE_POST_DISTILL` | Stage 3 | `0.05` | `1.0` | No increase in `multilingual_norm_wer_pct` |
+| `GATE_CALIBRATION` | Stage 4 | `strict` (`>`) | — | No increase in `nonspeech_tokens`, `quiet_norm_wer_pct`, `multilingual_norm_wer_pct`, or `severe_noise_norm_wer_pct` |
+| `GATE_Q8_CLIP` | Stage 5 | `0.05` | `1.0` | — |
 
 Fitness values compare only within the same evaluator (`mlx` vs. `eval-stream`); with `--eval-stream-bin`, Stage 0 records `_stock_on_device_baseline` (`stock_baseline / export_q8`) on `eval-stream` so Stage 5 exports compare like-for-like.
 
@@ -51,7 +53,7 @@ Fitness values compare only within the same evaluator (`mlx` vs. `eval-stream`);
 
 ## 2. Stage-by-Stage ML, Algebraic & Numerical Techniques
 
-* **Stages 1 & 3 — Algebraic Gauge Canonicalization ([`gauges.py`](../python/ane_weights/gauges.py), [`transforms.py`](../python/ane_weights/transforms.py)):** `apply_algebraic_gauges` preserves the network function up to FP32 rounding via ordered exact transforms: `center_residual_nullspace` (projects channel means out of residual branch outputs and absorbs `L23.norm_out.bias` mean into `joint.enc.bias`), `balance_conv_bn_gauge` (scales Conformer GLU `pw1` vs. `dw_conv` to hold `max_folded_dw_l1 <= 16.0`), `zero_attention_key_bias`, `fold_attention_value_bias`, `balance_mha_gauges`, `balance_pre_ln_columns`, `center_joint_softmax_nullspace`, and `balance_joint_relu_gauge`. Because static residual scaling ($\alpha_l x_l$) has at most a `25.9 dB` dynamic-range budget before hitting `LN_EPS_FP16 = 2^-14` (`variance_limited_layers` `[1, 2, 23]`), the shipped pipeline retains `ln_guard = "all"` (`x / max(0.25 * peak(x), 1)`) via `algebraic_gauges_only` and rolls back Stage 2 (`ane_ste_distill`, `ln_guard = "l0"`) in Stage 3.
+* **Stages 1 & 3 — Algebraic Gauge Canonicalization ([`gauges.py`](../python/ane_weights/gauges.py), [`transforms.py`](../python/ane_weights/transforms.py)):** `apply_algebraic_gauges` applies exact scale/shift transforms (`center_residual_nullspace`, `balance_conv_bn_gauge` holding `max_folded_dw_l1 <= 16.0`, plus attention/norm/joint gauges) that preserve the network function up to FP32 rounding. Because static residual scaling ($\alpha_l x_l$) has at most a `25.9 dB` dynamic-range budget before hitting `LN_EPS_FP16 = 2^-14` (`variance_limited_layers` `[1, 2, 23]`), the shipped pipeline retains `ln_guard = "all"` via `algebraic_gauges_only` and rolls back Stage 2 (`ane_ste_distill`, `ln_guard = "l0"`) in Stage 3.
 * **Stage 2 — ANE-STE Distillation ([`distill_ane.py`](../python/ane_weights/distill_ane.py), [`acoustics.py`](../python/ane_weights/acoustics.py)):** Optional clean-teacher + streaming frontier distillation (`--live-frontier-stride`, M4 activation LUT STE, group-32 Q4 / per-row Q8 STE, `MuonHybridOptimizer`), kept available offline while the shipped Parakeet checkpoint uses Stage 0 + Stage 1 + Stage 4 + Stage 5.
 * **Stage 4 — Breath-Subspace Projection & Bounded CMA-ES ([`transforms.py`](../python/ane_weights/transforms.py), [`cma_es.py`](../python/ane_weights/cma_es.py)):** Collects `h_23` states on speech (`99.20%` variance basis $V_s$) and non-speech triggers, projects `joint.enc.weight` right-orthogonal to the rank-2 non-speech complement $U_\perp$, and refines bounded head DOFs (`|log_s_enc|, |log_s_pred| <= 0.25`, `|d_blank| <= 0.15`) via $(\mu/\mu_w, \lambda)$-CMA-ES gated on disjoint fit/val sets and `GATE_CALIBRATION`.
 * **Stage 5 — Q8 Clipping, 2-Pass Centroid-GPTQ Hybrid Q4 & 3-Bucket CoreML Export ([`gptq.py`](../python/ane_weights/gptq.py), [`parakeet_coreml.py`](../export/parakeet_coreml.py)):**
@@ -80,9 +82,7 @@ Domain terms and cased identifiers are boosted without touching encoder weights 
 ## 5. Final Measured Results & Audited Trade-offs
 
 * **Shipped `parakeet-coreml:q4` (3-bucket Hybrid Q4 + WSP `F16` head):** On `ane-weights eval quality`, lowers batch WER from `2.17% / 1.55%` to **`1.86% / 1.24%`**, cuts live commit lag on `80 ms` ticks from `443 / 760 ms` to **`384 ms` mean / `620 ms` p90**, cuts M4 Max `long_en` latency to **`52.1 ms`**, achieves **`16/16` (`100%`)** spoken `?` recall, and eliminates non-speech insertions (`0`).
-* **Sink-channel clamping rejected:** Only `L23` has constant sink channels (`4` channels); `L0` (`subsampling` output) and `L1..L2` (`depthwise_conv` transients `24–27 dB` above floor) spread energy broadly, so per-frame peak guarding is required across layers.
-* **`per_feature` std-floor clamping rejected:** Flooring per-bin mel std in `frontend.cpp` suppresses `-58..-70 dBFS` speech (`wer@-70`: `2.43% -> 97.09%` at floor `0.5`); `LiveStream`'s explicit `-60 dBFS` VAD handles silence gating cleanly instead.
-* **ILME & `F32` CPU head rejected:** Subtracting `λ · log_softmax(joint(0, g_u))` regresses every aggregate WER/non-speech metric for all `λ > 0`. Validated `F16` `cpu_head.safetensors` (`43.61 MB`) halves head footprint vs `F32` (`87.21 MB`) with bit-for-bit identical accuracy, whereas mixed `F16/F32` head serialization degraded non-speech stability.
+* **Rejected alternatives:** Static sink-channel clamping fails because `L0` and `L1..L2` (`depthwise_conv` transients `24–27 dB` above floor) spread energy broadly; `per_feature` std-floor clamping in `frontend.cpp` collapses quiet speech (`-70 dBFS`); ILME (`-λ log_softmax(joint(0, g_u))`) regresses all aggregate metrics; mixed `F16/F32` CPU heads degrade non-speech stability (`F16` `43.61 MB` matches `F32` bit-for-bit at half size).
 
 ---
 
@@ -94,16 +94,16 @@ Parakeet TDT 0.6B v3 is trained on `~660k h` across 25 European languages plus `
 
 ### 6.1 Long-Form Audio
 
-Because ANE buckets are fixed at `T ∈ {32, 64, 112}` (`<= 8.96 s`, avoiding the `T = 264` SRAM cliff in [`docs/ane-hardware.md`](ane-hardware.md#attention-map-sram-residency-t--112-vs-t--264)), [`Transcriber`](../src/asr/transcriber.cpp) and [`transcribe_long`](../src/asr/long_audio.cpp) cut audio at the quietest `100 ms` window near `8.8 s`. Only cuts landing inside speech (`>= 150 ms` non-silent) trigger a `1.0 s` overlap (`Transcriber::piece_overlap`). Overlapping seams either carry the `12.8 KB` 2-layer TDT LSTM predictor state forward across pieces (`ParakeetBackend::resume` + `join_resumed` in [`common.cpp`](../src/asr/parakeet/common.cpp)) or merge via timestamp-anchored word LCS (`merge_overlap_words`).
+Because ANE buckets are fixed at `T ∈ {32, 64, 112}` (`<= 8.96 s`, avoiding the `T = 264` SRAM cliff in [`docs/ane-hardware.md`](ane-hardware.md#attention-map-sram-residency-t--112-vs-t--264)), [`Transcriber`](../src/asr/transcriber.cpp) and [`transcribe_long`](../src/asr/long_audio.cpp) cut audio at the quietest `100 ms` window near `8.8 s`. Only cuts landing inside speech (`>= 150 ms` non-silent) trigger a `1.0 s` overlap (`Transcriber::piece_overlap`). Overlapping seams either carry the `12.8 KB` 2-layer TDT LSTM predictor state forward across pieces (`ParakeetBackend::resume` in [`common.cpp`](../src/asr/parakeet/common.cpp) + `join_resumed` in [`transcriber.cpp`](../src/asr/transcriber.cpp)) or merge via timestamp-anchored word LCS (`merge_overlap_words`).
 
-**Controlled public-corpus verification ([`eval/corpus.py`](../python/ane_weights/eval/corpus.py), `parakeet-coreml:q4`, `1.0 s` overlap + predictor handoff vs. zero-overlap `v0.9.1`):**
+**Controlled public-corpus verification ([`eval/corpus.py`](../python/ane_weights/eval/corpus.py), `parakeet-coreml:q4`, `1.0 s` overlap + predictor handoff vs. zero-overlap `v0.9.1`, `314–354×` RTFx):**
 
-| Corpus (`ane-weights eval corpus`) | Clips (`RefW`) | `v0.9.1` OpenASR WER | Upgraded OpenASR WER (`[Wilson 95%]`) | Paired $\Delta\text{WER}$ (`95% CI`) | `RTFx` |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `librispeech-clean` (`test`) | `200` (`4,564`) | `2.43%` | **`1.93%`** `[1.57, 2.37]` | `-0.50 pp` `[-1.25, +0.09]` | `314.3×` |
-| `librispeech-other` (`test`) | `200` (`4,119`) | `4.93%` | **`4.05%`** `[3.49, 4.70]` | `-0.87 pp` `[-2.10, +0.03]` | `320.8×` |
-| `mls-fr` French (`test`) | `100` (`3,825`) | `10.93%` | **`7.63%`** `[6.83, 8.52]` | **`-3.29 pp`** `[-6.34, -0.59]` | `330.4×` |
-| `mls-es` Spanish (`test`) | `100` (`3,259`) | `3.84%` | **`2.24%`** `[1.79, 2.81]` | **`-1.60 pp`** `[-3.16, -0.22]` | `350.4×` |
-| `mls-de` German (`test`) | `100` (`2,677`) | `6.99%` | **`6.24%`** `[5.38, 7.22]` | `-0.75 pp` `[-2.36, +0.23]` | `354.0×` |
-| `mls-nl` Dutch (`test`) | `100` (`3,511`) | `14.92%` | `14.98%` `[13.84, 16.20]` | `+0.06 pp` | `326.8×` |
-| `mls-it` Italian (`test`) | `100` (`3,485`) | `12.31%` | `12.80%` `[11.73, 13.95]` | `+0.49 pp` `[-0.35, +1.58]` | `336.9×` |
+| Corpus (`ane-weights eval corpus`) | Clips (`RefW`) | `v0.9.1` OpenASR WER | Upgraded OpenASR WER (`[Wilson 95%]`) | Paired $\Delta\text{WER}$ (`95% CI`) |
+| :--- | ---: | ---: | ---: | ---: |
+| `librispeech-clean` (`test`) | `200` (`4,564`) | `2.43%` | **`1.93%`** `[1.57, 2.37]` | `-0.50 pp` `[-1.25, +0.09]` |
+| `librispeech-other` (`test`) | `200` (`4,119`) | `4.93%` | **`4.05%`** `[3.49, 4.70]` | `-0.87 pp` `[-2.10, +0.03]` |
+| `mls-fr` French (`test`) | `100` (`3,825`) | `10.93%` | **`7.63%`** `[6.83, 8.52]` | **`-3.29 pp`** `[-6.34, -0.59]` |
+| `mls-es` Spanish (`test`) | `100` (`3,259`) | `3.84%` | **`2.24%`** `[1.79, 2.81]` | **`-1.60 pp`** `[-3.16, -0.22]` |
+| `mls-de` German (`test`) | `100` (`2,677`) | `6.99%` | **`6.24%`** `[5.38, 7.22]` | `-0.75 pp` `[-2.36, +0.23]` |
+
+Non-significant differences on `mls-nl` (`14.92% -> 14.98%`, `+0.06 pp`) and `mls-it` (`12.31% -> 12.80%`, `+0.49 pp`, `95% CI [-0.35, +1.58]`).

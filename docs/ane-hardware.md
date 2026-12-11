@@ -14,18 +14,10 @@ This manual documents the execution model, fixed-point / FP16 MAC datapath, quan
 
 The ANE executes static, pre-compiled compute graphs packaged inside Mach-O task descriptor binaries (`0xbeefface` header magic, static control-flow task descriptors in `__TEXT,__text`):
 
-```text
-Application (CoreML / Private _ANEClient)
-  └─ CoreML Cost Planner (regression-tree operator placement)
-       └─ e5rt (Espresso v5 Runtime)
-            └─ aned (System daemon: compiles MIL -> Mach-O, signs programs, maps weights)
-                 └─ Kernel Driver (DART IOMMU page tables, command ring, doorbell MMIO)
-                      └─ Embedded ARM RTOS Firmware (8 priority queues -> HW task descriptors)
-                           └─ ANE Silicon (MAC Compute Cores + Planar Engine + Fixed Epilogue + SRAM + DMA)
-```
+`Application (CoreML / _ANEClient) -> CoreML Cost Planner -> e5rt -> aned (compiles MIL -> Mach-O, signs, maps weights) -> Kernel Driver (DART IOMMU / doorbell MMIO) -> ARM RTOS Firmware (8 priority queues) -> ANE Silicon (MAC Cores + Planar Engine + Epilogue + SRAM + DMA)`
 
 * **`aned` isolation:** Only `aned` communicates directly with the ANE kernel driver (`H11ANE` / `H1xANE`). Under CoreML, `aned` caches compiled E5 artifacts on disk and maps constant weights in the daemon process rather than the caller's RSS.
-* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries, memory tiles, and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 64, 112}` ([`common.hpp`](../src/asr/parakeet/common.hpp), [`parakeet_coreml.py`](../export/parakeet_coreml.py)).
+* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 64, 112}` in `parakeet-coreml` ([`frontend.hpp`](../src/asr/parakeet/frontend.hpp), [`parakeet_coreml.py`](../export/parakeet_coreml.py)) and `T ∈ {32, 112}` in `parakeet-ane` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)).
 
 ### 1.2 Compute Tiles, Planar Engine & On-Chip SRAM Scratchpad
 
@@ -74,7 +66,7 @@ Every ANE dispatch incurs a fixed software/firmware round-trip floor of **`~0.19
 | Cold idle wake (`> 5 s` idle power-gating) | **`~260 ms`** |
 
 **Architecture implication in `ane-dictate`:**
-* **Fused Encoder on ANE:** All `24` FastConformer encoder blocks (`9`-tap depthwise convolution, `KERNEL = 9` + RelPos MHA + twin SwiGLU FFNs + LayerNorms) plus the encoder projection **`joint.enc`** (`Linear(1024 -> 640)`) are fused into a **single monolithic ANE dispatch** per audio window (`T ∈ {32, 64, 112}` covering `<= 2.56 s`, `<= 5.12 s`, and `<= 8.8 s` chunks). One dispatch pays the `~0.19 ms` overhead once instead of per-layer (`24 × ~0.19 ms` would add `~4.6 ms` of empty firmware overhead before touching a single MAC).
+* **Fused Encoder on ANE:** All `24` FastConformer encoder blocks (`9`-tap depthwise convolution, `KERNEL = 9` + RelPos MHA + Macaron SiLU FFNs + LayerNorms) plus the encoder projection **`joint.enc`** (`Linear(1024 -> 640)`) are fused into a **single monolithic ANE dispatch** per audio window (`T ∈ {32, 64, 112}` in `parakeet-coreml`, `{32, 112}` in `parakeet-ane`). One dispatch pays the `~0.19 ms` overhead once instead of per-layer (`24 × ~0.19 ms` would add `~4.6 ms` of empty firmware overhead before touching a single MAC).
 * **Autoregressive Decoder on P-Core L2 NEON (`int8_gemv.cpp`):** The 2-layer TDT LSTM predictor (`pred_dim = 640`), joint summation, and output vocabulary classifier (`joint_dim = 640`, `vocab = 8,192`) run step-by-step at `batch = 1`. CoreML cannot execute `LSTM` / `GRU` ops on ANE without inserting CPU graph splits (paying host synchronization + `~0.19 ms` ANE re-entry per token), and an `M = 1` autoregressive GEMV is DRAM/cache-latency bound rather than compute-bound. Instead, [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) executes quantized `int8` GEMV with ARM NEON `vdotq_s32` (`SDOT`) across `1..6` P-core threads (`hw.perflevel0.physicalcpu`), keeping the decoder resident in P-core L2 cache with sub-millisecond per-step latency.
 
 ---
@@ -83,32 +75,7 @@ Every ANE dispatch incurs a fixed software/firmware round-trip floor of **`~0.19
 
 While Bryngelson (2026) documents M1 (`H13`) RTL behavior with a narrow floating/Radix-4 alignment accumulator, Naranjo's FPGA reverse-engineering and 296,323-output silicon verification on M2 (`H14`, matching our M4 Max `H16G` oracle probes) revealed a **completely redesigned fixed-point accumulator** starting on M2+.
 
-### 2.1 Five-Stage Hardware MAC Datapath (M2+ Silicon Model)
-
-```text
-  [Stage 0: DMA Unpack]         [Stage 1: Product & Bias Grid]        [Stage 2: Fixed-Point Accumulator]
-  ┌─────────────────────┐      ┌──────────────────────────────┐      ┌──────────────────────────────────┐
-  │ Act a_k (fp16)      │      │ Exact p_k = a_k * w_k        │      │ 32-bit signed int (sign + 31b)   │
-  │   (denormals kept,  │─────▶│   If E_a + E_b < -16: p_k=0  │─────▶│ LSB = 2^-16 (= 1/65536)          │
-  │    E_a = max(e-15,  │      │   Else round(p_k) to 2^-16   │      │                                  │
-  │          -14))      │      │     (ties away from zero)    │      │ Running prefix sum (in order):   │
-  │                     │      │                              │      │   acc = bias_ticks + sum p_ticks │
-  │ Weight w_k (fp16 /  │      │ Preloaded bias b (fp16):     │      │   CRITICAL CLIFF:                │
-  │   int8 q_k / uint4  │      │   Rounded to 2^-16 grid      │      │   If |acc| >= 2^31 (32,768.0):   │
-  │   LUT)              │      │   (ties away) & loaded BEFORE│      │     LATCH STICKY +/-Inf FOREVER! │
-  └─────────────────────┘      │   products in channel order  │      └────────────────┬─────────────────┘
-                               └──────────────────────────────┘                       │
-                                                                                      ▼
-  [Stage 4: Post-Scale & Activation Epilogue]                 [Stage 3: Output FP16 Conversion]
-  ┌───────────────────────────────────────────────────┐      ┌──────────────────────────────────────────┐
-  │ 1. Multiply by per-channel scale * s_c (for q8):  │◀─────│ Convert fixed-point acc * 2^-16 -> fp16  │
-  │      Round(fp16_val * s_c) ties away from zero    │      │   (ties away from zero; denormals kept)  │
-  │      NOTE: * s_c happens AFTER Stage 2 sum!       │      │   e.g. 2048 + 1 -> 2050, 2052 + 1 -> 2054│
-  │ 2. ReLU or Hardware Activation LUT (planar/epi.)  │      │   Sticky overflow emits +/-Inf           │
-  └───────────────────────────────────────────────────┘      └──────────────────────────────────────────┘
-```
-
-### 2.2 Side-by-Side Comparison: M1 (H13 Paper) vs. M2+ Silicon (H14+)
+### 2.1 Side-by-Side Comparison: M1 (H13 Paper) vs. Measured M2+ Silicon (H14+)
 
 | Datapath Stage | M1 (`H13`, Bryngelson 2026 Paper) | Measured M2+ Silicon (`H14+`, `123-code/Apple-Neural-Engine` + `ane_oracle.py`) |
 | :--- | :--- | :--- |
@@ -132,15 +99,14 @@ Replaying every stored input vector from [`123-code/Apple-Neural-Engine`](https:
 | Matmuls `K=2..16384` + summation order | `12,805` | **`12,805 / 12,805`** | `12,805 / 12,805` | `0` |
 | Convolutions (`1x1`, `3x3 s1/s2`, `depthwise`) | `11,776` | **`11,776 / 11,776`** | `11,776 / 11,776` | `0` |
 | Epilogue (`epi_bias*`, `epi_scale*`, `open_questions`) | `9,576` | **`9,576 / 9,576`** | `9,576 / 9,576` | `0` |
-| **Subtotal — MAC, Matmul, Conv & Epilogue** | **`230,779`** | **`230,779 / 230,779` (100%)** | **`230,779 / 230,779`** | **`0`** |
+| **Subtotal — MAC, Matmul, Conv & Epilogue** | **`230,819`** | **`230,819 / 230,819` (100%)** | **`230,819 / 230,819`** | **`0`** |
 | 7 Activation LUTs (`relu`, `sigmoid`, `tanh`, `exp`, `gelu`, `silu`, `erf`, standalone + fused) | `917,504` | **`917,504 / 917,504` (100%)** | `917,504 / 917,504` | `0` |
 | `softplus` LUT (standalone + fused `65,536 × 2`) | `131,072` | `127,488 / 131,072` (`3,584` diff) | `127,488 / 131,072` | **`+1` ULP** |
 | **Grand Total** | **`1,279,395`** | **`1,275,811 / 1,279,395` (`99.72%`)** | `1,275,811 / 1,279,395` | `1` |
 
-* **What stayed identical (`h14g` == `h16g`):** All `230,779` MAC/bias/scale outputs—including `K=16384` random matmuls, denormal exponent `-14` retention, `Ea + Eb < -16` product drops, ties-away-from-zero rounding, signed `±NaN -> ±Inf`, and sticky `±32,768` overflow—plus **all `917,504` outputs** of `relu`, `sigmoid`, `tanh`, `exp`, `gelu`, `silu`, and `erf` match bit-for-bit (`0` mismatches, `100%` deterministic across repeats).
-* **The one `h16g` difference (`softplus`):** Across the contiguous positive range **`0x4900` (`10.0`) through `0x4FFF` (`31.984375`)** inclusive (`1,792` inputs standalone + `1,792` fused = `3,584` outputs), M2 (`h14g`) returns the exact identity `x_bits`, whereas M4 Max (`h16g`) returns **`x_bits + 1` (`+1 ULP`)**, snapping back to `x` at `0x5000` (`32.0`). Fused `softplus` still matches standalone `softplus[mac]` on **65,536 / 65,536** inputs on M4 Max.
+All `230,819` MAC/bias/scale outputs and all `917,504` outputs across the 7 activation LUTs match M2 (`h14g`) bit-for-bit on M4 Max (`h16g`). The lone difference is `softplus` over `0x4900` (`10.0`) through `0x4FFF` (`31.984375`) (`3,584` outputs), where M4 Max returns `x_bits + 1` (`+1` ULP) before snapping back to `x` at `0x5000` (`32.0`); fused `softplus[mac]` still matches standalone `softplus` on `65,536 / 65,536` inputs.
 
-### 2.4 Exact Mathematical Specification of M2+ MAC Accumulation
+### 2.3 Exact Mathematical Specification of M2+ MAC Accumulation
 
 Implemented verbatim in [`round_f64_to_f16_ties_away`](../python/ane_weights/ane_oracle.py) and [`m2_ane_dot_exact`](../python/ane_weights/ane_oracle.py) (`ANE_M2_TICK_SCALE = 65536.0`, `ANE_M2_LIMIT_TICKS = 1 << 31`, `ANE_M2_ACC_LIMIT = 32768.0` in [`types.py`](../python/ane_weights/types.py)):
 
@@ -174,19 +140,10 @@ $$
 
 Running stock Parakeet TDT 0.6B v3 FP16 / INT8 weights straight onto ANE triggers four severe, hardware-specific failure modes. All four have been reproduced on M4 Max hardware and audited across `12` LibriSpeech utterances (`ls_00`–`ls_11`, `1,639` encoder frames) plus `0 dBFS` speech and `0 dBFS` impulse/spike stress tests.
 
-### 3.1 Cliff 1 — Sticky `±32,768` (`2^15`) Running-Sum Overflow (Half of FP16 Max)
+### 3.1 Cliff 1 — Sticky `±32,768` (`2^15`) Running-Sum Overflow
 
-Because the 32-bit fixed-point accumulator encodes signed values with 1 sign bit + 31 magnitude bits at `2^-16` resolution:
-
-$$
-\text{Max finite accumulator magnitude} < 2^{31} \times 2^{-16} = 2^{15} = 32{,}768.0
-$$
-
-This is **half** of FP16's normal finite range (`65,504.0`). Crucially, because the overflow latch is sticky on the running prefix sum, a canceling pair whose final dot product is mathematically `0.0` still permanently outputs `±Inf` if its partial sum crosses `32,768`.
-
-**Direct M4 Max (`H16G`) FP16 `conv1x1` probe verification:**
-* Alternating positive/negative FP16 `conv` probes summing to `0`: partial sum reaching **`+40,960` then `-40,960`** returns **`inf`**.
-* Matching canceling probe peaking at **`+20,480` then `-20,480`**: returns **`0.0000`**.
+Because the 32-bit signed fixed-point accumulator saturates at $2^{31} \times 2^{-16} = 32{,}768.0$ (half of FP16 max `65,504.0`), canceling sums overflow permanently if any prefix crosses `32,768`:
+* M4 Max `conv1x1` canceling probe summing `+40,960` then `-40,960`: returns **`inf`**; `+20,480` then `-20,480`: returns **`0.0000`**.
 
 ### 3.2 Cliff 2 — `layer_norm` Internal `sum(x^2)` Cliff (`RMS >= 5.66` at `C = 1024`)
 
@@ -203,7 +160,7 @@ Because Conformer residual streams regularly carry channel activations from `100
 
 #### Solution: Scale-Invariant `0.25`-Peak Guarded LayerNorm
 
-Implemented in `MilFunc::layer_norm` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `layer_norm` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)):
+Implemented in `MilFunc::layer_norm` ([`mil_ir.cpp`](../src/ane/mil_ir.cpp)) and `layer_norm` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)):
 
 $$
 \text{scale} = \max\Big(0.25 \cdot \max_c \lvert x_c \rvert,\; \operatorname{fp16}(1.0)\Big), \qquad x_{\text{safe}} = \frac{x}{\text{scale}}, \qquad \varepsilon = \operatorname{fp16}(6.10352 \times 10^{-5}) = 2^{-14}
@@ -242,17 +199,16 @@ Because both probes produce identical scaled products `w * x` yet only `s = 0.01
 
 #### Solution: Selective FP16 Promotion by Layer Hazard & Outlier Relative-L2 Error
 
-Both `load_ane` / `add_linear` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `compress_model` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
+Both `MilBlob::add_linear` ([`mil_blob.cpp`](../src/ane/mil_blob.cpp)) and `compress_model` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
 
-1. **Mandatory FP16 promotion (`quantize=false` in `blob.add_linear`, `parakeet_ane.cpp`):** `L0.att_out`, `L0.pw2`, `L1.pw2`, and `L2.pw2`.
-2. **Row-wise relative-L2 outlier guard (`Q8_OUTLIER_REL_L2 = 0.04`):** Any linear/pointwise matrix whose worst output-row INT8 quantization error $\max_r \frac{\lVert W_r - \hat{W}_r \rVert_2}{\lVert W_r \rVert_2 + \epsilon} > 4\%$ stays in FP16. On the stock unclipped Parakeet TDT 0.6B v3 checkpoint (`model.safetensors`), this promotes **20 matrices** (after Stage 1 algebraic gauges and Stage 5 Q8 row clipping in [`docs/weight-optimization.md`](weight-optimization.md), `q8_outlier_matrices` drops from `21` to `19`):
-   `L0.ff1_up`, `L0.ff1_down`, `L0.pw2`, `L0.ff2_up`, `L0.ff2_down`, `L1.ff1_down`, `L6.ff2_up`, `L8.ff2_up`, `L9.ff2_up`, `L11.pw2`, `L12.ff1_down`, `L13.ff1_down`, `L13.pw1`, `L15.ff1_down`, `L20.ff2_down`, `L21.ff1_down`, `L22.ff1_down`, `L22.ff2_up`, `L22.ff2_down`, `L23.ff1_down`.
-3. **CoreML `q4` safeguards (`parakeet_coreml.py`):** Per-grouped-channel k-means `uint4` (`group_size = 32`) excludes sensitive edge/projection blocks (`l0_*`, `l22_*`, `l23_*`, `enc` kept in `q8`/`fp16`) and promotes heavy-tailed matrices with `Q4_OUTLIER_UNI_REL > 2.0` (`max(rel_l2 / uniform_rel_l2)`) to `q8`/`fp16`.
+1. **Mandatory FP16 promotion (`quantize=false` in `MilBlob::add_linear`, `mil_blob.cpp`):** `L0.att_out`, `L0.pw2`, `L1.pw2`, and `L2.pw2`.
+2. **Row-wise relative-L2 outlier guard (`Q8_OUTLIER_REL_L2 = 0.04`):** Any linear/pointwise matrix whose worst output-row INT8 quantization error $\max_r \frac{\lVert W_r - \hat{W}_r \rVert_2}{\lVert W_r \rVert_2 + \epsilon} > 4\%$ stays in FP16 (`20` matrices on stock `model.safetensors`, dropping from `21` to `19` after Stage 1 algebraic gauges and Stage 5 Q8 row clipping in [`docs/weight-optimization.md`](weight-optimization.md)).
+3. **CoreML `q4` safeguards ([`parakeet_coreml.py`](../export/parakeet_coreml.py), [`policy.py`](../python/ane_weights/policy.py)):** Per-grouped-channel k-means `uint4` (`group_size = 32`) protects `L{0,1,2,22,23}`, `enc`, and all non-Macaron attention/conv projections under `--q4-policy hybrid` (vs. `L{0,22,23}`, `enc` under `legacy`), plus matrices with `q4_group_uni_rel > 2.0` (`Q4_OUTLIER_UNI_REL`, worst-row grouped uniform-step error relative to row RMS).
 * **Measured post-fix result:** Across all remaining Q8 layers, the worst-case Stage 2 partial sum drops to **`11,925.9 << 32,768`** (`L23`), yielding **`0` sticky-`Inf` events** across all clips.
 
 ### 3.4 Cliff 4 — Hardware Activation LUT Drift + Folded-BatchNorm `dw_conv` Gain
 
-1. **Inaccurate hardware activation LUTs (`docs/numerics.md`, `parakeet_ane.cpp`):** Native ANE `sigmoid`, `gelu`, and `exp` execute via fixed coarse LUTs/piecewise approximations:
+1. **Inaccurate hardware activation LUTs (`docs/numerics.md`, [`mil_ir.cpp`](../src/ane/mil_ir.cpp)):** Native ANE `sigmoid`, `gelu`, and `exp` execute via fixed coarse LUTs/piecewise approximations:
    * `gelu(0) = -0.000754` (non-zero offset at the origin)
    * `sigmoid(x)` flattens prematurely below `x = -9.93`
    * `exp(x)` overflows to `Inf` above `x = 11.09`
@@ -287,12 +243,12 @@ $$
 
 ### 4.1 `MILBlob v2` Binary Container Layout
 
-Raw MIL graphs store weight payloads in `weights/weight.bin` using the `MILBlob v2` container format (implemented in [`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp) and `ane_native`):
+Raw MIL graphs store weight payloads in `weights/weight.bin` using the `MILBlob v2` container format (implemented in [`mil_blob.cpp`](../src/ane/mil_blob.cpp) and `ane-native`):
 
 * **File header (`64 bytes`):** `uint32_t count`, `uint32_t version = 2`, zero-padded to 64 bytes.
 * **Per-tensor entry (`64-byte aligned` metadata descriptor + payload):**
   * `64-byte` `blob_metadata`: `uint32_t sentinel = 0xdeadbeef`, `uint32_t dtype`, `uint64_t payload_bytes`, `uint64_t data_start = meta_offset + 64`, plus `padding_bits` metadata; payload starts immediately at `data_start`.
-* **`ane-native` validation & `aned` 4 GiB limit:** `ane-native` validates blob dtype IDs `1..17` and enforces total blob weight size `< UINT32_MAX` (`4 GiB - 1 B`) because `aned`'s `verifyBundleAtPath` suffers from a 32-bit length overflow above `4 GiB`.
+* **`ane-native` validation & `aned` 4 GiB limit:** `ane-native` validates blob dtype IDs `1..17` and enforces total blob weight size `<= UINT32_MAX` (`< 4 GiB`) because `aned`'s `verifyBundleAtPath` suffers from a 32-bit length overflow above `4 GiB`.
 
 ### 4.2 Verified M4 Max `_ANECompiler` Weight Encoding Rules
 
@@ -341,7 +297,7 @@ Although CoreML `q4` keeps host-app inference memory low via `aned` weight shari
 
 Because ANE firmware arbitrates requests across system-wide clients using 8 hardware priority queues and aggressively power-gates the engine after idle periods (`~260 ms` wake penalty after `> 5 s` idle):
 
-* **Zero-duty silence gating ([`stream.cpp`](../src/core/stream.cpp)):** Incoming 16 kHz audio passes through a speech-band RMS VAD (`is_silent`: 3 active 20 ms frames within 70 ms at `0.0010` AC RMS, **`-60 dBFS`**, above a `~90 Hz` first-difference crossover that rejects mains hum). Silent intervals and mic pauses trigger **`0%` ANE duty cycle**, avoiding needless background wakes and thermal throttling while sharing the engine cleanly with media/system workloads.
+* **Zero-duty silence gating ([`audio_io.cpp`](../src/core/audio_io.cpp), [`audio_constants.hpp`](../src/core/audio_constants.hpp)):** Incoming 16 kHz audio passes through a speech-band RMS VAD (`is_silent`: 3 active 20 ms frames within 70 ms at `0.0010` AC RMS, **`-60 dBFS`**, above a `~90 Hz` first-difference crossover that rejects mains hum). Silent intervals and mic pauses trigger **`0%` ANE duty cycle**, avoiding needless background wakes and thermal throttling while sharing the engine cleanly with media/system workloads.
 * **Session-scoped Latency-Critical QoS ([`hud.mm`](../src/platform/hud.mm)):** Active dictation windows hold a process activity assertion scoped strictly to the recording session using `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical` so ANE/P-core scheduling avoids efficiency-core throttling without blocking system sleep once dictation stops.
 
 ---
@@ -368,7 +324,7 @@ uv run ane-weights audit-ane \
   --json ane_m2_numerics_audit.json
 ```
 
-*(Supports `--model`, `--human-dir`, `--max-clips`, `--per-layer-detail`, and `--json`.)*
+*(Supports `--model`, `--human-dir`, `--max-clips`, `--ln-guard {all,l0,none}`, `--per-layer-detail`, and `--json`.)*
 
 ### 6.3 CoreML ANE Bundle Export & `MLComputePlan` Inspection
 
@@ -386,21 +342,6 @@ uv run --python 3.12 --script export/parakeet_coreml.py \
 
 For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization (`×127` pre-scale inside the same `±32,768` ANE MAC accumulator) overflows high-activation layers (`fp8_scale >= 150`, peaking at `22,644` on `2.0B L45.ff1.down`), whereas FP16-centroid `W4_LUT` and dense `FP16` do not. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce a 3-tier `FP16`/`Q8`/`W4_LUT` placement plus `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
 
-### 6.4 Acknowledgments, References & Source Map
+### 6.4 Upstream Pin
 
-The hardware arithmetic model and fixed-point safeguard rules in this repository build directly on the foundational reverse-engineering work of:
-
-* **José Ignacio Naranjo** — [*Rebuilding the M2 Neural Engine's Arithmetic on a $25 FPGA*](https://joseignacio.vercel.app/m2-neural-engine-fpga) and [`123-code/Apple-Neural-Engine`](https://github.com/123-code/Apple-Neural-Engine) (`docs/numerics.md`, `oracle/m2_mac.py`), which established the M2 `2^-16` fixed-point product grid, `32`-bit accumulator, sticky `±32,768` saturation latch, ties-away-from-zero rounding, and activation LUT characterizations.
-* **Spencer H. Bryngelson** — [*Apple Neural Engine: Architecture, Programming, and Performance* (`arXiv:2606.22283`)](https://arxiv.org/abs/2606.22283), which documented the ANE compute/planar/DMA architecture, Mach-O `0xbeefface` dispatch stack, M1 Radix-4 datapath, SRAM footprint behavior, and CoreML cost-planner constraints.
-* **Paolo Anzini** — [`paoloanzn/ane-native`](https://github.com/paoloanzn/ane-native), the upstream C++ `_ANEInMemoryModel` / `_ANEClient` wrapper pinned at `68e7e97` with [`patches/ane-native-v0.2.0.patch`](../patches/ane-native-v0.2.0.patch).
-* **Repository Implementations:**
-  * [`python/ane_weights/ane_oracle.py`](../python/ane_weights/ane_oracle.py) — M2+ fixed-point oracle & LayerNorm/Q8/`dw_conv` auditors
-  * [`python/ane_weights/audit_ane.py`](../python/ane_weights/audit_ane.py) — End-to-end utterance & stress-clip ANE audit driver
-  * [`tests/python/test_ane_oracle.py`](../tests/python/test_ane_oracle.py) — Bit-exact M2 oracle & Q8 cliff unit tests
-  * [`export/parakeet_coreml.py`](../export/parakeet_coreml.py) — Guarded Parakeet CoreML (`q8` / `q4`) exporter & `MLComputePlan` verifier
-  * [`export/cohere_coreml.py`](../export/cohere_coreml.py) & [`python/ane_weights/cohere/pipeline.py`](../python/ane_weights/cohere/pipeline.py) — Cohere 2.0 3-tier `FP16`/`Q8`/`W4_LUT` ANE exporter, `cohere_cpu_head_v2` Matrix8 packer & gated promotion pipeline
-  * [`src/asr/parakeet/parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp) — Direct `MILBlob v2` builder, MIL safeguards & `_ANEClient` encoder
-  * [`src/asr/parakeet/parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm) & [`src/asr/cohere/cohere_coreml.mm`](../src/asr/cohere/cohere_coreml.mm) — Public `CoreML.framework` ANE runtimes
-  * [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) — P-core L2 NEON `vdotq_s32` TDT LSTM & joint decoder
-  * [`src/core/stream.cpp`](../src/core/stream.cpp) & [`src/platform/hud.mm`](../src/platform/hud.mm) — `~90 Hz` speech-band VAD gating & session QoS
-  * [`src/ffi/dictate_ffi.h`](../src/ffi/dictate_ffi.h) — Pure C99/C11 CoreML-only FFI boundary for external macOS/iOS callers
+Pinned [`paoloanzn/ane-native`](https://github.com/paoloanzn/ane-native) at commit `68e7e97` with [`patches/ane-native-v0.2.0.patch`](../patches/ane-native-v0.2.0.patch) (all MILBlob v2 record types + crashed stage cleanup); see inline links in §1–§6 and [`src/ffi/dictate_ffi.h`](../src/ffi/dictate_ffi.h) for implementation files.
