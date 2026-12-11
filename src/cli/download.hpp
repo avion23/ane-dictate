@@ -21,9 +21,9 @@ inline constexpr char parakeet_vocab_sha256[] =
     "41130ff456706304a1adec782ccc9e003c4d417e8e324353d281be958cac4e17";
 
 // Hugging Face repository and pinnable revision for Cohere Transcribe 2.0 ANE bundles.
-// Pin `cohere_ane_revision` to the exact 40-hex commit SHA once published to Hugging Face.
+// Pinned to the exact 40-hex commit SHA published to Hugging Face (avion23/cohere-transcribe-2.0-ane).
 inline constexpr char cohere_ane_repo[] = "avion23/cohere-transcribe-2.0-ane";
-inline constexpr char cohere_ane_revision[] = "main";
+inline constexpr char cohere_ane_revision[] = "183fc8382c6f5264da9eeff085844a4160a9df42";
 
 enum class CohereBundleVariant : uint8_t { full_2b, nano };
 
