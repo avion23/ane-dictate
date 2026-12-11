@@ -601,3 +601,56 @@ def test_cohere_pipeline_manifest_records_pipeline_report(tmp_path: Path) -> Non
     updated = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert "cohere_pipeline_report.json" in updated["files"]
     assert updated["files"]["cohere_pipeline_report.json"]["bytes"] == rep.stat().st_size
+
+
+def test_healing_step_matches_fsm_exhaustively_and_validates_inputs() -> None:
+    """healing_step must be the single exhaustive transition table matching HealingFSM on every (state, event)."""
+    for st in HealingState:
+        for ev in HealingEvent:
+            fsm = HealingFSM(initial=st)
+            eff_fsm = fsm.dispatch(ev)
+            st_step, eff_step = healing_step(st, ev)
+            assert (fsm.snapshot().state, eff_fsm) == (st_step, eff_step), (
+                f"healing_step disagreed with HealingFSM on ({st}, {ev})"
+            )
+
+    # solve_block_gptq_w4 and teacher_student_kl_loss must reject empty / non-finite / mismatched inputs loudly.
+    rng = np.random.default_rng(5)
+    w = rng.normal(0.0, 0.1, (32, 16)).astype(np.float32)
+    x_bad = np.full((8, 16), np.nan, dtype=np.float32)
+    with pytest.raises(ValueError, match="finite"):
+        solve_block_gptq_w4(w, x_bad, group_rows=32)
+    with pytest.raises(ValueError, match="non-empty"):
+        solve_block_gptq_w4(w, np.zeros((0, 16), dtype=np.float32), group_rows=32)
+
+    t_log = rng.normal(size=(4, 16)).astype(np.float32)
+    s_nan = t_log.copy()
+    s_nan[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        teacher_student_kl_loss(t_log, s_nan)
+    with pytest.raises(ValueError, match="shape"):
+        teacher_student_kl_loss(t_log, rng.normal(size=(4, 12)).astype(np.float32))
+    with pytest.raises(ValueError, match="non-empty"):
+        teacher_student_kl_loss(np.zeros((0, 16), dtype=np.float32), np.zeros((0, 16), dtype=np.float32))
+
+
+def test_rank1_spike_detection_catches_zero_mean_right_singular_vector() -> None:
+    """Power iteration in build_encoder_q4_protection_plan must detect rank-1 spikes orthogonal to 1."""
+    from ane_weights.cohere.spec import _top1_singular_energy_ratio
+
+    u = np.arange(1, 33, dtype=np.float32)[:, None]
+    v = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(32)], dtype=np.float32)[None, :]
+    w_r1 = u @ v  # zero-mean rows -> W @ 1 == 0, yet true s_0^2 / ||W||_F^2 == 1.0
+    assert _top1_singular_energy_ratio(w_r1) == pytest.approx(1.0, abs=1e-5)
+
+    cfg_nano = CohereConfig.cohere_nano()
+    plan = build_encoder_q4_protection_plan(
+        cfg_nano,
+        {"encoder.layers.5.self_attn.linear_out.weight": w_r1},
+        None,
+        layer_start=5,
+        layer_end=6,
+    )
+    assert "l5_att_out" in plan and plan["l5_att_out"][0] is PrecisionTier.Q8_CHANNEL and "r1=" in plan["l5_att_out"][1]
+    with pytest.raises(ValueError, match="Unsupported Cohere precision"):
+        build_encoder_q4_protection_plan(cfg_nano, {}, None, precision="fp32")

@@ -449,7 +449,7 @@ def fast_mlx_kmeans_group32(w_mx: mx.array, group_size: int = 32, n_iter: int = 
             mid = (lo + hi) >> 1
             val = mx.take_along_axis(s, mx.minimum(mid, n_elems - 1), axis=1)
             go_r = val <= m
-            lo = mx.where(go_r, mid + 1, lo)
+            lo = mx.where(go_r, mx.minimum(mid + 1, hi), lo)
             hi = mx.where(go_r, hi, mid)
         bounds = mx.concatenate([zeros_b, lo, full_b], axis=1)
         pref = mx.take_along_axis(p_sum, bounds, axis=1)
@@ -711,6 +711,17 @@ def save_teacher_targets_cache(
         "step_t_cat": np.concatenate([np.asarray(it["step_t"], dtype=np.int32) for it in targets], axis=0),
         "pred_vecs_cat": np.concatenate([np.asarray(it["pred_vecs"], dtype=np.float16) for it in targets], axis=0),
     }
+    if all("target_tokens" in it and "lattice_pred_vecs" in it for it in targets):
+        payload["u_lens"] = np.array([int(np.asarray(it["target_tokens"]).shape[0]) for it in targets], dtype=np.int32)
+        payload["l_lens"] = np.array(
+            [int(np.asarray(it["lattice_pred_vecs"]).shape[0]) for it in targets], dtype=np.int32
+        )
+        payload["target_tokens_cat"] = np.concatenate(
+            [np.asarray(it["target_tokens"], dtype=np.int32).reshape(-1) for it in targets], axis=0
+        )
+        payload["lattice_pred_vecs_cat"] = np.concatenate(
+            [np.asarray(it["lattice_pred_vecs"], dtype=np.float16) for it in targets], axis=0
+        )
     if "teacher_logits" in targets[0]:
         payload["logits_cat"] = np.concatenate(
             [np.asarray(it["teacher_logits"], dtype=np.float16) for it in targets], axis=0
@@ -757,11 +768,20 @@ def load_teacher_targets_cache(
         idx_cat = z["tok_topk_idx_cat"] if not has_full else None
         val_cat = z["tok_topk_logits_cat"] if not has_full else None
         dur_cat = z["dur_logits_cat"] if not has_full else None
+        has_lattice = all(k in z for k in ("u_lens", "l_lens", "target_tokens_cat", "lattice_pred_vecs_cat"))
+        u_lens = z["u_lens"] if has_lattice else None
+        l_lens = z["l_lens"] if has_lattice else None
+        tok_cat = z["target_tokens_cat"] if has_lattice else None
+        lat_pv_cat = z["lattice_pred_vecs_cat"] if has_lattice else None
 
     items: list[dict[str, Any]] = []
     t_off = 0
     s_off = 0
-    for t_len_np, sup_np, f_flag, s_len_np in zip(t_lens, sup_t_lens, frontier_flags, s_lens, strict=True):
+    u_off = 0
+    l_off = 0
+    for idx_i, (t_len_np, sup_np, f_flag, s_len_np) in enumerate(
+        zip(t_lens, sup_t_lens, frontier_flags, s_lens, strict=True)
+    ):
         t_l = int(t_len_np)
         s_l = int(s_len_np)
         rec: dict[str, Any] = {
@@ -773,6 +793,14 @@ def load_teacher_targets_cache(
             "step_t": np.ascontiguousarray(step_t_cat[s_off : s_off + s_l], dtype=np.int32),
             "pred_vecs": np.ascontiguousarray(pred_cat[s_off : s_off + s_l], dtype=np.float16),
         }
+        if has_lattice:
+            assert u_lens is not None and l_lens is not None and tok_cat is not None and lat_pv_cat is not None
+            u_l = int(u_lens[idx_i])
+            l_l = int(l_lens[idx_i])
+            rec["target_tokens"] = np.ascontiguousarray(tok_cat[u_off : u_off + u_l], dtype=np.int32)
+            rec["lattice_pred_vecs"] = np.ascontiguousarray(lat_pv_cat[l_off : l_off + l_l], dtype=np.float16)
+            u_off += u_l
+            l_off += l_l
         if has_full:
             assert logits_cat is not None
             rec["teacher_logits"] = np.ascontiguousarray(logits_cat[s_off : s_off + s_l], dtype=np.float16)
@@ -1434,6 +1462,50 @@ def mask_grads_for_train_scope(grads: dict[str, Any], scope: TrainScope) -> dict
     raise ValueError(f"Unsupported TrainScope: {scope}")
 
 
+def restore_frozen_params_for_train_scope(
+    params: dict[str, Any],
+    prev_params: dict[str, Any],
+    scope: TrainScope,
+) -> None:
+    """Restores frozen parameter leaves in-place so decoupled weight decay cannot drift frozen weights."""
+    if scope is TrainScope.FULL:
+        return
+    if scope is TrainScope.HEAD_AND_TOP4:
+        params["sub_out_w"] = prev_params["sub_out_w"]
+        params["sub_out_b"] = prev_params["sub_out_b"]
+        for idx in range(min(LAYERS - 4, len(params["layers"]))):
+            params["layers"][idx] = prev_params["layers"][idx]
+        return
+    if scope is TrainScope.ATTENTION_CONV_HEAD:
+        params["sub_out_w"] = prev_params["sub_out_w"]
+        params["sub_out_b"] = prev_params["sub_out_b"]
+        ffn_keys = ("ff1_w1", "ff1_w2", "ff2_w1", "ff2_w2")
+        for cur_layer, prev_layer in zip(params["layers"], prev_params["layers"], strict=True):
+            for k in ffn_keys:
+                if k in cur_layer:
+                    cur_layer[k] = prev_layer[k]
+        return
+    raise ValueError(f"Unsupported TrainScope: {scope}")
+
+
+def step_scoped_optimizer(
+    optimizer: Any,
+    params: dict[str, Any],
+    grads_in: dict[str, Any],
+    *,
+    scope: TrainScope,
+    max_grad_norm: float,
+) -> mx.array:
+    """Masks gradients by `scope`, clips global norm, steps `optimizer`, and preserves frozen weights."""
+    scoped = mask_grads_for_train_scope(grads_in, scope)
+    clipped, g_norm = optim.clip_grad_norm(scoped, max_norm=max_grad_norm)
+    prev_params = tree_map(lambda x: x, params) if scope is not TrainScope.FULL else None
+    optimizer.update(params, clipped)
+    if prev_params is not None:
+        restore_frozen_params_for_train_scope(params, prev_params, scope)
+    return g_norm
+
+
 # arXiv:2509.14128v2 section 4.3: the within-group corpus temperature and the language temperature of the
 # fine-tuning stage whose weights then move to uniform along a cosine.
 CURRICULUM_ALPHA = 0.2
@@ -1612,6 +1684,11 @@ def distill_loss_from_targets(
     target_joint_enc_norm: float | None = None,
 ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array]]:
     """Computes masked multi-clip distillation loss + LayerNorm barrier + headroom telemetry."""
+    if tdt_lattice_weight > 0.0 and "lattice_items" not in batch:
+        raise ValueError(
+            "tdt_lattice_weight > 0 requires 'lattice_items' in batch "
+            "(ensure teacher targets include target_tokens and lattice_pred_vecs)"
+        )
     vm = batch["valid_mask"]
     hm = batch.get("h23_mask", vm)
     sm = batch["step_mask"]
@@ -1666,7 +1743,7 @@ def distill_loss_from_targets(
         + ln_barrier_weight * (ln_pen / b_scale)
         + headroom_weight * (hr_pen / b_scale)
     )
-    if tdt_lattice_weight > 0.0 and "lattice_items" in batch:
+    if tdt_lattice_weight > 0.0:
         lat_losses = [
             tdt_joint_utterance_loss(
                 enc_s[b_i, :sup_t],
@@ -2090,6 +2167,12 @@ def distill_parakeet_ane_q4(
     mx.eval(joint_out_w, joint_out_b)
 
     targets = load_teacher_targets_cache(cache_path, expected_meta=cache_meta) if cache_path is not None else None
+    if (
+        targets is not None
+        and tdt_lattice_weight > 0.0
+        and not all("target_tokens" in it and "lattice_pred_vecs" in it for it in targets)
+    ):
+        targets = None
     cache_hit = targets is not None
     teacher = ParakeetMLX.from_weights(teacher_weights, load_vocab(src_path), dtype=mx.float32)
     if targets is None:
@@ -2245,10 +2328,7 @@ def distill_parakeet_ane_q4(
 
     @partial(mx.compile, inputs=[params, optimizer.state], outputs=[params, optimizer.state])
     def compiled_opt_step(grads_in: dict[str, Any]) -> mx.array:
-        scoped = mask_grads_for_train_scope(grads_in, scope_enum)
-        clipped, g_norm = optim.clip_grad_norm(scoped, max_norm=max_grad_norm)
-        optimizer.update(params, clipped)
-        return g_norm
+        return step_scoped_optimizer(optimizer, params, grads_in, scope=scope_enum, max_grad_norm=max_grad_norm)
 
     compiled_vg_cache: dict[tuple[int, int, int, bool], Any] = {}
 
@@ -2598,6 +2678,8 @@ __all__ = [
     "Curriculum",
     "TrainScope",
     "mask_grads_for_train_scope",
+    "restore_frozen_params_for_train_scope",
+    "step_scoped_optimizer",
     "MULTILINGUAL_INTERROGATIVE_PROMPTS",
     "MuonHybridOptimizer",
     "add_distill_arguments",

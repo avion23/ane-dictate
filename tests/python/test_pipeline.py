@@ -2094,3 +2094,137 @@ def test_default_model_dir_and_companion_files_policy() -> None:
     assert default_model_dir("model") == Path.home() / "Library/Application Support/ane-dictate/model"
     with pytest.raises(ValueError):
         default_model_dir("../bad")
+
+
+def test_ane_accumulator_health_counts_joint_enc_sticky_inf(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ane_accumulator_health must include joint_enc sticky-Inf events, not only encoder layers 0..23."""
+    bundle = EvalBundle(
+        clips=(
+            EvalClip("h0", EvalSubset.HUMAN, np.zeros(1600, dtype=np.float32), "hello"),
+            EvalClip("q0", EvalSubset.QUIET, np.zeros(1600, dtype=np.float32), "hello"),
+        ),
+        stress=(np.zeros(1600, dtype=np.float32),),
+        audit_speech=(),
+    )
+    fake_audit = {
+        "emitted_ln_sticky_inf_instances": 0,
+        "per_layer_max": [
+            {
+                "ln_guarded": True,
+                "peak_norm_025_ln_max_sum_x2": 100.0,
+                "raw_ln_max_sum_x2": 100.0,
+                "conv1x1_q8_after_fix_sticky_inf": 0,
+                "dw_conv_after_fix_sticky_inf": 0,
+                "matmul_sticky_inf": 0,
+            }
+        ],
+        "clips": [{"joint_enc": {"q8_prescale": {"sticky_inf_count": 3}, "fp16": {"sticky_inf_count": 0}}}],
+    }
+    monkeypatch.setattr(pipeline, "audit_ane_weights", lambda *_a, **_kw: fake_audit)
+    health = pipeline.ane_accumulator_health({}, bundle, LnGuard.ALL)
+    assert health["sticky_inf_count"] == 3
+
+
+def test_pipeline_falls_back_to_all_layer_guard_on_floating_point_error(tmp_path: Path) -> None:
+    """FloatingPointError in an unguarded L0_ONLY evaluation must trigger the LnGuard.ALL fallback in Stages 1 and 3."""
+    # Stage 1: L0_ONLY raises FloatingPointError (None in fits) -> falls back to algebraic_gauges_only (LnGuard.ALL).
+    fits_s1 = [
+        _fit(nonspeech_tokens=1),  # 0 baseline (ALL)
+        None,  # 1 gauges_and_residual_scale (L0_ONLY) raises FloatingPointError
+        _fit(nonspeech_tokens=1),  # 1 algebraic_gauges_only (ALL) fallback -> KEPT
+    ]
+    rep_s1, harness_s1, _ = _mini_run(
+        tmp_path / "s1", fits_s1, skip_distill=True, corpus_dir=None, breath_changes=False, head_committed=False
+    )
+    assert _rows(rep_s1)[:3] == [
+        ("stock_baseline", "measure", "BASELINE"),
+        ("algebraic_pre_canonicalize", "gauges_and_residual_scale", "ROLLED_BACK"),
+        ("algebraic_pre_canonicalize", "algebraic_gauges_only", "KEPT"),
+    ]
+    assert rep_s1.final_ln_guard is LnGuard.ALL
+    assert [c[1] for c in harness_s1.calls if c[0] == "evaluate"] == [LnGuard.ALL, LnGuard.L0_ONLY, LnGuard.ALL]
+
+    # Stage 3: L0_ONLY raises FloatingPointError -> falls back to all_layer_guard (LnGuard.ALL).
+    fits_s3 = [
+        _fit(),  # 0 baseline (ALL)
+        _fit(),  # 1 gauges_and_residual_scale (L0_ONLY) -> KEPT
+        _fit(live_norm_wer_pct=2.0),  # 2 distill_as_trained
+        None,  # 3 gauges_and_residual_scale (L0_ONLY) raises FloatingPointError
+        _fit(live_norm_wer_pct=1.8),  # 3 all_layer_guard (ALL) fallback -> KEPT
+    ]
+    rep_s3, harness_s3, _ = _mini_run(tmp_path / "s3", fits_s3, breath_changes=False, head_committed=False)
+    assert _rows(rep_s3)[3:5] == [
+        ("post_distill_recanonicalize", "gauges_and_residual_scale", "ROLLED_BACK"),
+        ("post_distill_recanonicalize", "all_layer_guard", "KEPT"),
+    ]
+    assert rep_s3.final_ln_guard is LnGuard.ALL
+
+
+def test_gate_rejects_nan_or_negative_tolerances() -> None:
+    with pytest.raises(ValueError, match="tolerance"):
+        pipeline.Gate(tolerance=float("nan"))
+    with pytest.raises(ValueError, match="tolerance"):
+        pipeline.Gate(tolerance=-0.01)
+    with pytest.raises(ValueError, match="max_loss_increase"):
+        pipeline.Gate(max_loss_increase=float("nan"))
+    with pytest.raises(ValueError, match="max_loss_increase"):
+        pipeline.Gate(max_loss_increase=-1.0)
+
+
+def test_calibration_set_preserves_clip_languages_without_english_itn(tmp_path: Path) -> None:
+    """CalibrationSet / load_manifest_clips / score_head_variants must score non-English clips in their own language."""
+    from ane_weights.calibration import (
+        CalibrationSet,
+        TdtHead,
+        calibration_telemetry,
+        load_manifest_clips,
+        score_head_variants,
+    )
+    from ane_weights.types import JOINT_DIM, OUTPUTS, PRED_DIM, VOCAB
+
+    # German "Dr. Müller": English ITN turns "Dr." -> "doctor" (causing a false substitution against "dr"),
+    # while German normalization keeps "dr" identical to "dr"!
+    wav = tmp_path / "de.wav"
+    write_wav_f32(wav, np.zeros(1600, dtype=np.float32))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"clips": [{"id": "de0", "wav": "de.wav", "text": "Dr. Müller", "language": "de"}]}),
+        encoding="utf-8",
+    )
+    loaded = load_manifest_clips(manifest)
+    assert loaded[0]["language"] == "de"
+
+    # Build a tiny head that deterministically emits "doctor müller" on frames 0..1.
+    # English ITN expands "Dr." -> "doctor" (0 errors), while German keeps "dr" != "doctor" (1 substitution).
+    pieces = [f"tok_{i}" for i in range(VOCAB)]
+    pieces[10] = "\u2581doctor"
+    pieces[11] = "\u2581müller"
+    head = TdtHead(
+        embed=np.zeros((VOCAB + 1, PRED_DIM), dtype=np.float32),
+        lstm_wx=(np.zeros((4 * PRED_DIM, PRED_DIM), dtype=np.float32),) * 2,
+        lstm_wh=(np.zeros((4 * PRED_DIM, PRED_DIM), dtype=np.float32),) * 2,
+        lstm_b=(np.zeros((4 * PRED_DIM,), dtype=np.float32),) * 2,
+        pred_w=np.zeros((JOINT_DIM, PRED_DIM), dtype=np.float32),
+        pred_b=np.zeros((JOINT_DIM,), dtype=np.float32),
+        out_w=np.zeros((OUTPUTS, JOINT_DIM), dtype=np.float32),
+        out_b=np.full((OUTPUTS,), -10.0, dtype=np.float32),
+    )
+    head.out_w[10, 0] = 20.0  # frame 0 -> "doctor"
+    head.out_w[11, 1] = 20.0  # frame 1 -> "müller"
+    head.out_b[VOCAB + 2] = 5.0  # duration bin 1 (skip=1)
+    enc = np.zeros((2, JOINT_DIM), dtype=np.float32)
+    enc[0, 0] = 1.0
+    enc[1, 1] = 1.0
+
+    calib_de = CalibrationSet(
+        speech_enc=(enc,), speech_refs=("Dr. Müller",), nonspeech_enc=(), speech_languages=("de",)
+    )
+    calib_en = CalibrationSet(
+        speech_enc=(enc,), speech_refs=("Dr. Müller",), nonspeech_enc=(), speech_languages=("en",)
+    )
+    score_de = score_head_variants(head, pieces, calib_de)[0]
+    score_en = score_head_variants(head, pieces, calib_en)[0]
+    assert score_de.word_errors == 1 and score_en.word_errors == 0
+    tel_de = calibration_telemetry(head, pieces, calib_de)
+    assert tel_de["score"]["word_errors"] == 1
+    assert tel_de["confusions_ref_to_hyp"] == [{"ref": "dr", "hyp": "doctor", "count": 1}]

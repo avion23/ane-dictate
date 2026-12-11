@@ -51,7 +51,15 @@ class HealingIntrospection:
 def healing_step(state: HealingState, event: HealingEvent) -> tuple[HealingState, HealingEffect]:
     """Pure exhaustive `(State, Event) -> (NextState, Effect)` transition table; reads zero clocks, RNG, or I/O."""
     match (state, event):
-        case (_, HealingEvent.RESET):
+        case (
+            HealingState.IDLE
+            | HealingState.BASELINE_LOCKED
+            | HealingState.BODY_GPTQ
+            | HealingState.HEAD_DISTILL
+            | HealingState.GATED_PASS
+            | HealingState.ROLLED_BACK,
+            HealingEvent.RESET,
+        ):
             return HealingState.IDLE, HealingEffect.NONE
         case (HealingState.IDLE, HealingEvent.LOCK_STOCK_BASELINE):
             return HealingState.BODY_GPTQ, HealingEffect.RUN_SIGMA_X_GPTQ
@@ -66,13 +74,15 @@ def healing_step(state: HealingState, event: HealingEvent) -> tuple[HealingState
             return HealingState.IDLE, HealingEffect.NONE
         case (HealingState.BASELINE_LOCKED, HealingEvent.LOCK_STOCK_BASELINE):
             return HealingState.BODY_GPTQ, HealingEffect.RUN_SIGMA_X_GPTQ
+        case (HealingState.BASELINE_LOCKED, HealingEvent.GATE_PASSED):
+            return HealingState.GATED_PASS, HealingEffect.COMMIT_HEALED_BUNDLE
+        case (HealingState.BASELINE_LOCKED, HealingEvent.GATE_REGRESSED):
+            return HealingState.ROLLED_BACK, HealingEffect.RESTORE_STOCK_BASELINE
         case (
             HealingState.BASELINE_LOCKED,
             HealingEvent.GPTQ_COMPLETED
             | HealingEvent.GPTQ_NUMERICAL_FAULT
-            | HealingEvent.HEAD_DISTILL_COMPLETED
-            | HealingEvent.GATE_PASSED
-            | HealingEvent.GATE_REGRESSED,
+            | HealingEvent.HEAD_DISTILL_COMPLETED,
         ):
             return HealingState.BASELINE_LOCKED, HealingEffect.NONE
         case (HealingState.BODY_GPTQ, HealingEvent.GPTQ_COMPLETED):
@@ -93,11 +103,25 @@ def healing_step(state: HealingState, event: HealingEvent) -> tuple[HealingState
             HealingEvent.LOCK_STOCK_BASELINE | HealingEvent.GPTQ_COMPLETED | HealingEvent.GATE_PASSED,
         ):
             return HealingState.HEAD_DISTILL, HealingEffect.NONE
-        case (HealingState.BASELINE_LOCKED, _):
-            return HealingState.BASELINE_LOCKED, HealingEffect.NONE
-        case (HealingState.GATED_PASS, _):
+        case (
+            HealingState.GATED_PASS,
+            HealingEvent.LOCK_STOCK_BASELINE
+            | HealingEvent.GPTQ_COMPLETED
+            | HealingEvent.GPTQ_NUMERICAL_FAULT
+            | HealingEvent.HEAD_DISTILL_COMPLETED
+            | HealingEvent.GATE_PASSED
+            | HealingEvent.GATE_REGRESSED,
+        ):
             return HealingState.GATED_PASS, HealingEffect.NONE
-        case (HealingState.ROLLED_BACK, _):
+        case (
+            HealingState.ROLLED_BACK,
+            HealingEvent.LOCK_STOCK_BASELINE
+            | HealingEvent.GPTQ_COMPLETED
+            | HealingEvent.GPTQ_NUMERICAL_FAULT
+            | HealingEvent.HEAD_DISTILL_COMPLETED
+            | HealingEvent.GATE_PASSED
+            | HealingEvent.GATE_REGRESSED,
+        ):
             return HealingState.ROLLED_BACK, HealingEffect.NONE
     raise AssertionError(f"Unhandled transition: {(state, event)!r}")
 
@@ -111,12 +135,7 @@ class HealingFSM:
         self._last_event: HealingEvent | None = None
 
     def dispatch(self, event: HealingEvent) -> HealingEffect:
-        if self._state is HealingState.BASELINE_LOCKED and event is HealingEvent.GATE_PASSED:
-            next_state, effect = HealingState.GATED_PASS, HealingEffect.COMMIT_HEALED_BUNDLE
-        elif self._state is HealingState.BASELINE_LOCKED and event is HealingEvent.GATE_REGRESSED:
-            next_state, effect = HealingState.ROLLED_BACK, HealingEffect.RESTORE_STOCK_BASELINE
-        else:
-            next_state, effect = healing_step(self._state, event)
+        next_state, effect = healing_step(self._state, event)
         self._state = next_state
         self._transitions += 1
         self._last_event = event
@@ -159,19 +178,21 @@ def solve_block_gptq_w4(
     """
     w = np.asarray(weight, dtype=np.float64)
     x = np.asarray(activations, dtype=np.float64)
+    if w.ndim != 2 or w.shape[0] == 0 or w.shape[1] == 0:
+        raise ValueError(f"weight must be a non-empty 2D matrix, got shape {w.shape}")
     out_c, in_c = w.shape
-    if out_c % group_rows != 0:
+    if group_rows < 1 or out_c % group_rows != 0:
         raise ValueError(f"out_c={out_c} must be divisible by group_rows={group_rows}")
-    if x.ndim != 2 or x.shape[1] != in_c:
-        raise ValueError(f"activations shape {x.shape} incompatible with weight {w.shape}")
+    if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] != in_c:
+        raise ValueError(f"activations must be non-empty 2D [N, {in_c}], got shape {x.shape}")
+    if not (np.all(np.isfinite(w)) and np.all(np.isfinite(x))):
+        raise ValueError("weight and activations must be finite")
 
-    # Pre-fit 16-entry LUT centroids per 32-row group.
-    luts = np.empty((out_c // group_rows, n_centroids), dtype=np.float64)
+    # Pre-fit 16-entry LUT centroids per 32-row group for the naive RTN baseline.
     w_rtn = np.empty_like(w)
-    for g, r0 in enumerate(range(0, out_c, group_rows)):
+    for r0 in range(0, out_c, group_rows):
         grp = w[r0 : r0 + group_rows]
         cents = _lloyd_1d_centroids(grp, n_centroids=n_centroids)
-        luts[g] = cents
         nearest = np.argmin(np.abs(grp[..., None] - cents[None, None, :]), axis=-1)
         w_rtn[r0 : r0 + group_rows] = cents[nearest]
 
@@ -201,8 +222,16 @@ def teacher_student_kl_loss(
     """Temperature-scaled top-K KL divergence `T^2 * KL(P_teacher^(K) || P_student)` for head healing."""
     if not (math.isfinite(temperature) and temperature > 0.0):
         raise ValueError(f"temperature must be finite and > 0, got {temperature}")
-    t_arr = np.asarray(teacher_logits, dtype=np.float64).reshape(-1, teacher_logits.shape[-1]) / temperature
-    s_arr = np.asarray(student_logits, dtype=np.float64).reshape(-1, student_logits.shape[-1]) / temperature
+    t_raw = np.asarray(teacher_logits, dtype=np.float64)
+    s_raw = np.asarray(student_logits, dtype=np.float64)
+    if t_raw.shape != s_raw.shape:
+        raise ValueError(f"teacher_logits shape {t_raw.shape} != student_logits shape {s_raw.shape}")
+    if t_raw.ndim < 1 or t_raw.size == 0 or t_raw.shape[-1] == 0:
+        raise ValueError(f"logits must be non-empty, got shape {t_raw.shape}")
+    if not (np.all(np.isfinite(t_raw)) and np.all(np.isfinite(s_raw))):
+        raise ValueError("teacher_logits and student_logits must be finite")
+    t_arr = t_raw.reshape(-1, t_raw.shape[-1]) / temperature
+    s_arr = s_raw.reshape(-1, s_raw.shape[-1]) / temperature
     k = min(max(1, top_k), t_arr.shape[-1])
     top_idx = np.argpartition(t_arr, -k, axis=-1)[:, -k:]
     rows = np.arange(t_arr.shape[0])[:, None]

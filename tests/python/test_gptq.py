@@ -1318,3 +1318,173 @@ def test_read_audio_16k_f32_accepts_ieee_float32_wav(tmp_path: Path) -> None:
     loaded = read_audio_16k_f32(f32_wav)
     assert loaded.dtype == np.float32 and loaded.shape == src.shape
     assert np.allclose(loaded, src, atol=1e-6)
+
+
+def test_fast_mlx_kmeans_group32_bounded_binary_search_on_constant_and_tied_max() -> None:
+    """Binary search in fast_mlx_kmeans_group32 must never step lo past n_elems into OOB prefix-sum memory."""
+    from ane_weights.distill_ane import fast_mlx_kmeans_group32
+
+    w_const = mx.full((32, 4), 2.5, dtype=mx.float32)
+    c_const = fast_mlx_kmeans_group32(w_const, group_size=32, n_iter=8)
+    mx.eval(c_const)
+    np.testing.assert_allclose(np.array(c_const), 2.5, atol=0.0)
+
+    arr = np.linspace(-1.0, 1.0, 32 * 4, dtype=np.float32).reshape(32, 4)
+    arr[:, -2:] = 1.0  # repeated max values force midpoints == s[-1]
+    c_tied = fast_mlx_kmeans_group32(mx.array(arr), group_size=32, n_iter=8)
+    mx.eval(c_tied)
+    c_np = np.array(c_tied)
+    assert np.all(np.isfinite(c_np))
+    assert np.all(c_np >= -1.0 - 1e-3) and np.all(c_np <= 1.0 + 1e-3)
+    assert float(c_np[0, -1]) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_teacher_cache_preserves_tdt_lattice_targets_and_fails_loudly_when_missing(tmp_path: Path) -> None:
+    """Teacher target cache must round-trip TDT lattice fields and never silently drop tdt_lattice_weight."""
+    from ane_weights.distill_ane import (
+        _collate_target_batch,
+        distill_loss_from_targets,
+        load_teacher_targets_cache,
+        save_teacher_targets_cache,
+    )
+
+    rng = np.random.default_rng(314)
+    items = [
+        {
+            "sub_feat": rng.normal(0.0, 0.2, (8, 16)).astype(np.float16),
+            "t_len": 8,
+            "supervise_t": 8,
+            "is_live_frontier": False,
+            "teacher_h23": rng.normal(0.0, 0.2, (8, 16)).astype(np.float16),
+            "step_t": np.array([0, 2, 5], dtype=np.int32),
+            "pred_vecs": rng.normal(0.0, 0.2, (3, 16)).astype(np.float16),
+            "teacher_logits": rng.normal(0.0, 0.5, (3, 32)).astype(np.float16),
+            "target_tokens": np.array([3, 7], dtype=np.int32),
+            "lattice_pred_vecs": rng.normal(0.0, 0.2, (3, 16)).astype(np.float16),
+        },
+        {
+            "sub_feat": rng.normal(0.0, 0.2, (6, 16)).astype(np.float16),
+            "t_len": 6,
+            "supervise_t": 6,
+            "is_live_frontier": False,
+            "teacher_h23": rng.normal(0.0, 0.2, (6, 16)).astype(np.float16),
+            "step_t": np.array([0, 3], dtype=np.int32),
+            "pred_vecs": rng.normal(0.0, 0.2, (2, 16)).astype(np.float16),
+            "teacher_logits": rng.normal(0.0, 0.5, (2, 32)).astype(np.float16),
+            "target_tokens": np.array([], dtype=np.int32),
+            "lattice_pred_vecs": rng.normal(0.0, 0.2, (1, 16)).astype(np.float16),
+        },
+    ]
+    cache_path = tmp_path / "targets.npz"
+    meta = {"fingerprint": "abc", "num_clips": 2, "top_k": None}
+    save_teacher_targets_cache(cache_path, items, meta=meta)
+    loaded = load_teacher_targets_cache(cache_path, expected_meta=meta)
+    assert loaded is not None and len(loaded) == 2
+    for orig, rec in zip(items, loaded, strict=True):
+        assert "target_tokens" in rec and "lattice_pred_vecs" in rec
+        assert np.array_equal(rec["target_tokens"], orig["target_tokens"])
+        assert np.array_equal(rec["lattice_pred_vecs"], orig["lattice_pred_vecs"])
+
+    # Missing lattice_items when tdt_lattice_weight > 0 must raise loudly instead of silently skipping.
+    legacy_items = [{k: v for k, v in it.items() if k not in ("target_tokens", "lattice_pred_vecs")} for it in items]
+    legacy_batch = _collate_target_batch(legacy_items, bucket_step=1)
+    assert "lattice_items" not in legacy_batch
+    with pytest.raises(ValueError, match="lattice_items"):
+        distill_loss_from_targets(
+            {},
+            legacy_batch,
+            {},
+            joint_out_w=mx.zeros((32, 16)),
+            joint_out_b=mx.zeros((32,)),
+            sig_lut_mx=mx.zeros((65536,)),
+            silu_lut_mx=mx.zeros((65536,)),
+            alpha_mx=(),
+            q8_set=set(),
+            q4_set=set(),
+            tdt_lattice_weight=0.5,
+        )
+
+
+def test_train_scope_frozen_weights_do_not_decay_under_weight_decay() -> None:
+    """Frozen parameters under TrainScope must remain bit-identical even with decoupled weight decay."""
+    import mlx.optimizers as optim
+
+    from ane_weights.distill_ane import (
+        MuonHybridOptimizer,
+        TrainScope,
+        build_warmup_cosine_schedule,
+        step_scoped_optimizer,
+    )
+
+    def make_tree(val: float) -> dict[str, Any]:
+        return {
+            "sub_out_w": mx.full((16, 16), val, dtype=mx.float32),
+            "sub_out_b": mx.full((16,), val, dtype=mx.float32),
+            "joint_enc_w": mx.full((16, 16), val, dtype=mx.float32),
+            "joint_enc_b": mx.full((16,), val, dtype=mx.float32),
+            "layers": [
+                {
+                    "ff1_w1": mx.full((16, 16), val, dtype=mx.float32),
+                    "ff2_w2": mx.full((16, 16), val, dtype=mx.float32),
+                    "qkv_w": mx.full((16, 16), val, dtype=mx.float32),
+                }
+                for _ in range(LAYERS)
+            ],
+        }
+
+    for scope in (TrainScope.HEAD_AND_TOP4, TrainScope.ATTENTION_CONV_HEAD):
+        for opt_kind in ("muon", "adamw"):
+            params = make_tree(1.0)
+            grads = make_tree(0.5)
+            sched = build_warmup_cosine_schedule(1e-2, 10)
+            if opt_kind == "muon":
+                opt: Any = MuonHybridOptimizer(learning_rate=sched, weight_decay=0.1)
+                opt.init(params)
+            else:
+                opt = optim.AdamW(learning_rate=sched, weight_decay=0.1)
+            step_scoped_optimizer(opt, params, grads, scope=scope, max_grad_norm=1.0)
+            mx.eval(params)
+            # sub_out is frozen in both scopes; must stay bit-exact 1.0 (zero weight decay!).
+            assert float(mx.max(mx.abs(params["sub_out_w"] - 1.0))) == 0.0
+            assert float(mx.max(mx.abs(params["sub_out_b"] - 1.0))) == 0.0
+            # joint_enc is trainable in both scopes; must move.
+            assert float(mx.max(mx.abs(params["joint_enc_w"] - 1.0))) > 0.0
+            if scope is TrainScope.HEAD_AND_TOP4:
+                assert float(mx.max(mx.abs(params["layers"][0]["qkv_w"] - 1.0))) == 0.0
+                assert float(mx.max(mx.abs(params["layers"][LAYERS - 1]["qkv_w"] - 1.0))) > 0.0
+            else:
+                assert float(mx.max(mx.abs(params["layers"][0]["ff1_w1"] - 1.0))) == 0.0
+                assert float(mx.max(mx.abs(params["layers"][0]["qkv_w"] - 1.0))) > 0.0
+
+
+def test_gptq_hessian_positive_scale_invariance_and_small_scale_psd_projection() -> None:
+    """Scaling H -> c * H (c > 0) must preserve GPTQ outputs and centered_covariance must project small-scale PSD."""
+    from ane_weights.gptq import centered_covariance, gptq_quantize_matrix, weighted_kmeans_1d_fp16
+
+    rng = np.random.default_rng(20261211)
+    w = rng.normal(0.0, 0.25, size=(32, 32)).astype(np.float32)
+    latent = rng.normal(size=(96, 8))
+    mix = rng.normal(size=(8, 32)) * np.geomspace(1.0, 50.0, 32)[None, :]
+    x = latent @ mix + 0.05 * rng.normal(size=(96, 32))
+    h = (x.T @ x) / x.shape[0]
+
+    q4_ref = gptq_quantize_matrix(w, h, "q4")
+    for scale in (1e-14, 1e14):
+        q4_scaled = gptq_quantize_matrix(w, h * scale, "q4")
+        np.testing.assert_array_equal(q4_scaled, q4_ref)
+
+    q8_ref = gptq_quantize_matrix(w, h, "q8")
+    for scale in (1e-14, 1e26):
+        q8_scaled = gptq_quantize_matrix(w, h * scale, "q8")
+        np.testing.assert_array_equal(q8_scaled, q8_ref)
+
+    cw = np.geomspace(1.0, 100.0, 32)
+    c_ref = weighted_kmeans_1d_fp16(w, cw, n_centroids=16)
+    np.testing.assert_array_equal(weighted_kmeans_1d_fp16(w, cw * 1e-18, n_centroids=16), c_ref)
+
+    # Small-scale non-PSD covariance (mean_diag=1e-8, min_eig=-5e-10) must be projected to PSD, not masked.
+    q_orth, _ = np.linalg.qr(rng.normal(size=(8, 8)))
+    eigs = np.array([2e-8, 1.5e-8, 1.2e-8, 1e-8, 8e-9, 5e-9, 2e-9, -5e-10], dtype=np.float64)
+    s_bad = (q_orth * eigs) @ q_orth.T
+    cov_fixed = centered_covariance(s_bad, np.zeros(8, dtype=np.float64))
+    assert float(np.min(np.linalg.eigvalsh(cov_fixed))) >= -1e-20

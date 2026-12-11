@@ -580,7 +580,7 @@ def cholesky_hessian_inv_upper(
                 "fallback_used": True,
             }
         )
-    inv_diag = 1.0 / np.maximum(np.diag(h) + floor, 1e-12)
+    inv_diag = 1.0 / np.maximum(np.diag(h) + floor, max(floor, 1e-300))
     return np.diag(np.sqrt(inv_diag))
 
 
@@ -629,7 +629,11 @@ def weighted_kmeans_1d_fp16(
     cw_raw = np.asarray(col_weights, dtype=np.float64)
     if not np.all(np.isfinite(cw_raw)):
         raise ValueError("col_weights contains non-finite entries")
-    cw = np.maximum(cw_raw, 1e-12)
+    cw_max = float(np.max(cw_raw)) if cw_raw.size else 0.0
+    if cw_max > 0.0:
+        cw = np.maximum(cw_raw / cw_max, 1e-12)
+    else:
+        cw = np.ones_like(cw_raw, dtype=np.float64)
     wts = np.broadcast_to(cw[None, :], vals_arr.shape).ravel()
 
     vals_fp16_safe = np.clip(vals, -FP16_MAX, FP16_MAX)
@@ -733,6 +737,9 @@ def gptq_quantize_matrix(
         raise ValueError(f"Expected Hessian shape {(in_c, in_c)}, got {hessian.shape}")
 
     u_inv = cholesky_hessian_inv_upper(hessian, damp_frac=damp_frac)
+    u_diag = np.diag(u_inv)
+    u_diag_max = float(np.max(u_diag)) if u_diag.size else 0.0
+    dk_floor = max(u_diag_max * 1e-12, 1e-300)
     q_out = np.empty_like(w)
 
     def _run_q4_even_pass(w_in: np.ndarray, c_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -749,7 +756,7 @@ def gptq_quantize_matrix(
             for kk in range(cnt):
                 col_v = wb[:, kk]
                 u_targs[:, b1 + kk] = col_v
-                dk = max(float(ub[kk, kk]), 1e-12)
+                dk = max(float(ub[kk, kk]), dk_floor)
                 col_grp = col_v.reshape(-1, group_size)
                 idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_matrix[:, None, :]), axis=2)
                 qc = np.take_along_axis(c_matrix, idx_c, axis=1).reshape(out_c)
@@ -773,7 +780,9 @@ def gptq_quantize_matrix(
         pin_rows = np.argsort(peak_cols, kind="stable")
         pin_starts = np.searchsorted(peak_cols[pin_rows], np.arange(in_c + 1))
     elif mode == "q4":
-        col_importance = np.maximum(np.diag(hessian).astype(np.float64), 1e-12)
+        h_diag = np.diag(hessian).astype(np.float64)
+        h_diag_max = float(np.max(h_diag)) if h_diag.size else 0.0
+        col_importance = np.maximum(h_diag / h_diag_max, 1e-12) if h_diag_max > 0.0 else np.ones(in_c, dtype=np.float64)
         groups: list[tuple[int, int, np.ndarray]] = []
         even_groups = (out_c % group_size) == 0
         c_mat = np.empty((out_c // group_size, n_centroids), dtype=np.float64) if even_groups else None
@@ -796,7 +805,8 @@ def gptq_quantize_matrix(
             q_pass1, u_targets = _run_q4_even_pass(w_orig, c_mat)
             # Pass 2: alternating Lloyd-Max refit on Cholesky-compensated targets weighted by 1 / d_k^2,
             # accepted per 32-row group strictly when exact Hessian distortion tr((W - Q) H (W - Q)^T) drops.
-            inv_d2 = 1.0 / (np.maximum(np.diag(u_inv), 1e-6) ** 2)
+            u_norm = u_diag / max(u_diag_max, 1e-300)
+            inv_d2 = 1.0 / (np.maximum(u_norm, 1e-6) ** 2)
             inv_d2 = inv_d2 / max(float(np.mean(inv_d2)), 1e-12)
             c_mat2 = np.empty_like(c_mat)
             for g_idx, r0 in enumerate(range(0, out_c, group_size)):
@@ -829,15 +839,11 @@ def gptq_quantize_matrix(
 
         for k in range(count):
             col = w1[:, k]
-            d = max(float(u1[k, k]), 1e-12)
+            d = max(float(u1[k, k]), dk_floor)
             if mode == "q8":
                 q_col = np.clip(np.rint(col * inv_scales), -Q8_INT8_MAX, Q8_INT8_MAX) * scales
                 pinned = pin_rows[pin_starts[i1 + k] : pin_starts[i1 + k + 1]]
                 q_col[pinned] = peak_q[pinned]
-            elif even_groups and c_mat is not None:
-                col_g = col.reshape(-1, group_size)
-                c_idx = np.argmin(np.abs(col_g[:, :, None] - c_mat[:, None, :]), axis=2)
-                q_col = np.take_along_axis(c_mat, c_idx, axis=1).reshape(out_c)
             else:
                 q_col = np.empty_like(col)
                 for r0, r1, cents in groups:
@@ -903,7 +909,7 @@ def centered_covariance(second_moment: np.ndarray, mean: np.ndarray) -> np.ndarr
         np.fill_diagonal(cov, np.maximum(diag, 0.0))
 
     mean_diag = float(np.mean(np.diag(cov)))
-    jitter = max(mean_diag, 1.0) * 1e-12
+    jitter = (mean_diag * 1e-12) if mean_diag > 0.0 else 1e-12
     try:
         np.linalg.cholesky(cov + jitter * np.eye(cov.shape[0], dtype=np.float64))
     except np.linalg.LinAlgError:

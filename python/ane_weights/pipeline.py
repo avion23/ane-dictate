@@ -365,6 +365,12 @@ class Gate:
     # (eleven hallucinated tokens) at the loss of 334 the stock checkpoint has on the evaluation bundle.
     max_loss_increase: float = math.inf
 
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.tolerance) or self.tolerance < 0.0:
+            raise ValueError(f"Gate.tolerance must be finite and >= 0, got {self.tolerance}")
+        if math.isnan(self.max_loss_increase) or self.max_loss_increase < 0.0:
+            raise ValueError(f"Gate.max_loss_increase must be non-NaN and >= 0, got {self.max_loss_increase}")
+
 
 # 0.05 fitness points or one loss unit (one point of live WER), whichever is less: the fitness bound is the
 # tighter one below a loss of 43.7, the loss bound above.
@@ -804,12 +810,27 @@ def max_folded_dw_l1(weights: Weights) -> float:
     return worst
 
 
+def _audit_sticky_inf_count(audit: dict[str, Any]) -> int:
+    """Total sticky-Inf events from an `audit_ane_weights` report: layers 0..23 plus `joint_enc`."""
+    layers = audit["per_layer_max"]
+    layer_sticky = audit["emitted_ln_sticky_inf_instances"] + sum(
+        p["conv1x1_q8_after_fix_sticky_inf"] + p["dw_conv_after_fix_sticky_inf"] + p["matmul_sticky_inf"]
+        for p in layers
+    )
+    joint_enc_sticky = sum(
+        int(c["joint_enc"]["q8_prescale"]["sticky_inf_count"])
+        for c in audit.get("clips", ())
+        if isinstance(c, dict) and "joint_enc" in c
+    )
+    return int(layer_sticky) + joint_enc_sticky
+
+
 def ane_accumulator_health(weights: Weights, bundle: EvalBundle, ln_guard: LnGuard) -> dict[str, Any]:
     """Accumulator health of the graph `parakeet_coreml.py` would emit for `ln_guard`, in two parts.
 
     The exact M2 fixed-point audit runs on the stress clips and the audit speech: latched accumulators of the
     emitted LayerNorms, of the 1x1 convolutions after the loader's FP16 promotion, of the depthwise convolutions
-    after their prescale and of the attention matmuls.
+    after their prescale, of the attention matmuls, and of `joint.enc`.
 
     Those few clips do not bound an unguarded LayerNorm: the sum(x^2) entering it depends on the input, and on
     the stock checkpoint clicks, a DC floor or HVAC noise drive layer 2 to twelve times what 0 dBFS speech
@@ -823,10 +844,7 @@ def ane_accumulator_health(weights: Weights, bundle: EvalBundle, ln_guard: LnGua
     guard = LnGuard(ln_guard)
     audit = audit_ane_weights(weights, bundle.audit_clips(), ln_guard=guard)
     layers = audit["per_layer_max"]
-    audit_sticky = audit["emitted_ln_sticky_inf_instances"] + sum(
-        p["conv1x1_q8_after_fix_sticky_inf"] + p["dw_conv_after_fix_sticky_inf"] + p["matmul_sticky_inf"]
-        for p in layers
-    )
+    audit_sticky = _audit_sticky_inf_count(audit)
     emitted = [p["peak_norm_025_ln_max_sum_x2"] if p["ln_guarded"] else p["raw_ln_max_sum_x2"] for p in layers]
     worst = float(max(emitted))
     unguarded = [i for i in range(len(layers)) if not ln_is_guarded(guard, i)]
@@ -836,7 +854,7 @@ def ane_accumulator_health(weights: Weights, bundle: EvalBundle, ln_guard: LnGua
         clip_peaks = [max(sums[i] for i in unguarded) for sums, _ in per_clip]
         overflow_clips = sum(1 for peak in clip_peaks if peak >= ANE_M2_ACC_LIMIT)
         worst = max(worst, *clip_peaks)
-    return {"sticky_inf_count": int(audit_sticky) + overflow_clips, "max_ln_sum_x2": worst}
+    return {"sticky_inf_count": audit_sticky + overflow_clips, "max_ln_sum_x2": worst}
 
 
 def evaluate_stage_fitness(
@@ -1369,12 +1387,9 @@ def audit_exported_coreml_bundle(
                   for i, c in enumerate(build_stress_audio_clips(None))]
         audit = audit_ane_weights(dequant_weights, stress, ln_guard=ln_guard)
         layers = audit["per_layer_max"]
-        sticky = audit["emitted_ln_sticky_inf_instances"] + sum(
-            p["conv1x1_q8_after_fix_sticky_inf"] + p["dw_conv_after_fix_sticky_inf"] + p["matmul_sticky_inf"]
-            for p in layers
-        )
+        sticky = _audit_sticky_inf_count(audit)
         emitted = [p["peak_norm_025_ln_max_sum_x2"] if p["ln_guarded"] else p["raw_ln_max_sum_x2"] for p in layers]
-        health = {"sticky_inf_count": int(sticky), "max_ln_sum_x2": float(max(emitted))}
+        health = {"sticky_inf_count": sticky, "max_ln_sum_x2": float(max(emitted))}
 
     return {
         "bundle_dir": str(bundle_path),
@@ -2012,7 +2027,7 @@ def run_finetune_pipeline(config: PipelineConfig, ops: PipelineOps | None = None
             pre, "gauges_and_residual_scale", GATE_PRE_CANONICALIZE, candidate, rec_guard,
             state.alpha_l0 * gauge["alphas"][0], t0, {"steps": _steps_summary(steps), "residual": gauge},
         )  # fmt: skip
-        if state.ln_guard is LnGuard.ALL and measured is not None and measured.sticky_inf_count > 0:
+        if state.ln_guard is LnGuard.ALL and (measured is None or measured.sticky_inf_count > 0):
             t0 = time.perf_counter()
             candidate, steps = apply_algebraic_gauges(state.weights)
             state, _ = gated(pre, "algebraic_gauges_only", GATE_PRE_CANONICALIZE, candidate, LnGuard.ALL,
@@ -2218,7 +2233,7 @@ def _distill_stages(
         after, measured = gated(
             post, "gauges_and_residual_scale", GATE_POST_DISTILL, candidate, rec_guard, alpha_l0, t0, details
         )
-        if after is state and measured is not None and measured.sticky_inf_count > 0:
+        if after is state and (measured is None or measured.sticky_inf_count > 0):
             after, _ = gated(
                 post, "all_layer_guard", GATE_POST_DISTILL, candidate, LnGuard.ALL, alpha_l0, time.perf_counter(), {}
             )

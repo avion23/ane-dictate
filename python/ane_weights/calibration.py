@@ -235,12 +235,17 @@ class CalibrationSet:
     speech_enc: tuple[np.ndarray, ...]  # each [T, JOINT_DIM]
     speech_refs: tuple[str, ...]
     nonspeech_enc: tuple[np.ndarray, ...]
+    speech_languages: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if len(self.speech_enc) != len(self.speech_refs):
             raise ValueError(f"{len(self.speech_enc)} speech clips but {len(self.speech_refs)} references")
         if not self.speech_enc:
             raise ValueError("CalibrationSet needs at least one speech clip")
+        if self.speech_languages is not None and len(self.speech_languages) != len(self.speech_refs):
+            raise ValueError(
+                f"{len(self.speech_refs)} speech references but {len(self.speech_languages)} languages"
+            )
 
     @property
     def enc(self) -> tuple[np.ndarray, ...]:
@@ -431,7 +436,14 @@ def score_head_variants(
     for v in range(n_var):
         rows = decoded[v * n_clips : (v + 1) * n_clips]
         hyps = [tokens_to_text(pieces, row) for row in rows[:n_speech]]
-        scores.append(score_transcripts(calib.speech_refs, hyps, [len(row.token_ids) for row in rows[n_speech:]]))
+        scores.append(
+            score_transcripts(
+                calib.speech_refs,
+                hyps,
+                [len(row.token_ids) for row in rows[n_speech:]],
+                languages=calib.speech_languages,
+            )
+        )
     return scores
 
 
@@ -449,7 +461,12 @@ def calibration_telemetry(
     decoded = decode_rows(head, enc, np.arange(len(enc)))
     speech_rows = decoded[:n_speech]
     hyps = [tokens_to_text(pieces, row) for row in speech_rows]
-    score = score_transcripts(calib.speech_refs, hyps, [len(row.token_ids) for row in decoded[n_speech:]])
+    score = score_transcripts(
+        calib.speech_refs,
+        hyps,
+        [len(row.token_ids) for row in decoded[n_speech:]],
+        languages=calib.speech_languages,
+    )
 
     steps = sum(row.steps for row in speech_rows)
     frames = sum(int(e.shape[0]) for e in calib.speech_enc)
@@ -457,11 +474,12 @@ def calibration_telemetry(
     confusions: Counter[tuple[str, str]] = Counter()
     punct_ref: Counter[str] = Counter()
     punct_hyp: Counter[str] = Counter()
-    for ref, hyp in zip(calib.speech_refs, hyps, strict=True):
+    langs = calib.speech_languages if calib.speech_languages is not None else ("en",) * len(calib.speech_refs)
+    for ref, hyp, language in zip(calib.speech_refs, hyps, langs, strict=True):
         punct_ref.update(_punct_counts(ref))
         punct_hyp.update(_punct_counts(hyp))
-        ref_w = normalize_asr_words(ref)
-        hyp_w = normalize_asr_words(hyp)
+        ref_w = normalize_asr_words(ref, language=language)
+        hyp_w = normalize_asr_words(hyp, language=language)
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=ref_w, b=hyp_w, autojunk=False).get_opcodes():
             if tag != "equal":
                 confusions[(" ".join(ref_w[i1:i2]), " ".join(hyp_w[j1:j2]))] += 1
@@ -575,7 +593,11 @@ def load_manifest_clips(
     out: list[dict[str, Any]] = []
     for entry in window:
         wav = resolve_manifest_wav(path.parent, entry["wav"])
-        out.append({"id": entry["id"], "text": entry["text"], "audio": read_audio_16k_f32(wav)})
+        item: dict[str, Any] = {"id": entry["id"], "text": entry["text"], "audio": read_audio_16k_f32(wav)}
+        lang = entry.get("language") or entry.get("lang")
+        if lang is not None:
+            item["language"] = str(lang)
+        out.append(item)
     return out
 
 
@@ -589,10 +611,16 @@ def build_calibration_set(
     """Encodes labelled speech (`load_manifest_clips` entries) and non-speech audio with `weights`' encoder."""
     enc = encode_clips(weights, [item["audio"] for item in speech] + list(nonspeech), ane_ln=ane_ln)
     n_speech = len(speech)
+    speech_languages = (
+        tuple(str(item.get("language", "en")) for item in speech)
+        if any("language" in item for item in speech)
+        else None
+    )
     return CalibrationSet(
         speech_enc=enc[:n_speech],
         speech_refs=tuple(item["text"] for item in speech),
         nonspeech_enc=enc[n_speech:],
+        speech_languages=speech_languages,
     )
 
 
