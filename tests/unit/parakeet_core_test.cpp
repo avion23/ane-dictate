@@ -247,13 +247,13 @@ void test_mel_scratch() {
               size_t(frames - 1) * pk::hop + pk::n_fft,
           "padded_signal covers every frame");
 
-    // Incremental growing prefixes (as LiveStream::conditioned_window feeds on 80 ms ticks) must be bit-for-bit
-    // identical to fresh one-off compute_mel calls and allocate nothing once warmed.
+    // Incremental growing, single-frame (+160), repeated (dirty=0), shrinking, and regrowing prefixes must all be
+    // bit-for-bit identical to fresh one-off compute_mel calls and allocate nothing once warmed.
     pk::MelScratch stream_sc;
     (void)frontend.compute(long_clip.data(), int(long_clip.size()), frames, stream_sc);
     const float *prev_ptr = stream_sc.prev_samples.data();
     const size_t prev_cap = stream_sc.prev_samples.capacity();
-    for (int len : {1600, 2880, 4160, 5440, 6720, 8000}) {
+    for (int len : {1600, 1760, 1760, 2880, 3040, 1120, 2880, 4160, 5440, 6720, 8000}) {
         int f_inc = 0, f_ref = 0;
         const auto &inc = frontend.compute(long_clip.data(), len, f_inc, stream_sc);
         const auto fresh = frontend.compute(long_clip.data(), len, f_ref);
@@ -261,6 +261,25 @@ void test_mel_scratch() {
     }
     check(stream_sc.prev_samples.data() == prev_ptr && stream_sc.prev_samples.capacity() == prev_cap,
           "incremental mel prefix buffer does not reallocate");
+
+    // Switching filterbank on a warmed MelScratch invalidates the cached log-mel rows instead of returning stale output.
+    std::vector<float> scaled_fb = frontend.filterbank;
+    for (float &w : scaled_fb)
+        w *= 2.f;
+    int f_sw = 0, f_sw_ref = 0;
+    const auto &sw_cached = pk::compute_mel(long_clip.data(), 4000, scaled_fb, frontend.hann, f_sw, stream_sc);
+    const auto sw_fresh = pk::compute_mel(long_clip.data(), 4000, scaled_fb, frontend.hann, f_sw_ref);
+    check(f_sw == f_sw_ref && sw_cached == sw_fresh, "filterbank switch invalidates incremental mel cache");
+
+    // A failing non-finite call must invalidate cache metadata so a following valid call matches fresh compute_mel.
+    auto poisoned = long_clip;
+    poisoned[3000] = std::numeric_limits<float>::quiet_NaN();
+    check(throws<std::invalid_argument>([&] { (void)frontend.compute(poisoned.data(), 4000, frames, stream_sc); }),
+          "non-finite sample throws with warmed scratch");
+    int f_rec = 0, f_rec_ref = 0;
+    const auto &rec = frontend.compute(long_clip.data(), 4000, f_rec, stream_sc);
+    const auto rec_fresh = frontend.compute(long_clip.data(), 4000, f_rec_ref);
+    check(f_rec == f_rec_ref && rec == rec_fresh, "mel scratch recovers cleanly after non-finite throw");
 }
 
 // The 8x subsampling stem from its definition, in double precision: three stride-2 3x3 convolutions (the last two
@@ -362,7 +381,7 @@ void test_subsampling_fp16() {
 
     pk::Subsampling::Scratch scratch;
     std::vector<std::vector<float>> results;
-    const int frame_counts[] = {41, 19, 8, 41};
+    const int frame_counts[] = {41, 19, 8, 1, 41};
     for (const int frames : frame_counts) {
         const auto mel = filled(size_t(frames) * pk::mels, 2.f);
         int out_t = 0, ref_t = 0;

@@ -1,12 +1,13 @@
 #include "core/audio_io.hpp"
 
 #include <algorithm>
+#include <arm_neon.h>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -15,12 +16,81 @@
 
 namespace dictate {
 namespace {
-template <class T> T field(const std::vector<char> &b, size_t at) {
-    if (at + sizeof(T) > b.size())
-        throw std::runtime_error("truncated WAV");
+template <class T> T read_le(const char *p) {
     T v;
-    std::memcpy(&v, b.data() + at, sizeof v);
+    std::memcpy(&v, p, sizeof v);
     return v;
+}
+
+double sum_f64_neon(const float *samples, size_t n) {
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t v = vld1q_f32(samples + i);
+        s0 = vaddq_f64(s0, vcvt_f64_f32(vget_low_f32(v)));
+        s1 = vaddq_f64(s1, vcvt_high_f64_f32(v));
+    }
+    double sum = vaddvq_f64(vaddq_f64(s0, s1));
+    for (; i < n; ++i)
+        sum += double(samples[i]);
+    return sum;
+}
+
+double centered_sq_f64_neon(const float *samples, size_t n, double mean) {
+    const float64x2_t vm = vdupq_n_f64(mean);
+    float64x2_t q0 = vdupq_n_f64(0.0), q1 = vdupq_n_f64(0.0);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t v = vld1q_f32(samples + i);
+        const float64x2_t lo = vsubq_f64(vcvt_f64_f32(vget_low_f32(v)), vm);
+        const float64x2_t hi = vsubq_f64(vcvt_high_f64_f32(v), vm);
+        q0 = vfmaq_f64(q0, lo, lo);
+        q1 = vfmaq_f64(q1, hi, hi);
+    }
+    double sq = vaddvq_f64(vaddq_f64(q0, q1));
+    for (; i < n; ++i) {
+        const double d = double(samples[i]) - mean;
+        sq += d * d;
+    }
+    return sq;
+}
+
+bool valid_f32_samples(const float *samples, size_t n) {
+    const float32x4_t vlim = vdupq_n_f32(16.f);
+    uint32x4_t ok = vdupq_n_u32(0xFFFFFFFFu);
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        // vcleq_f32(|v|, 16.f) yields 0 for NaN, +-Inf, and |v| > 16.f.
+        ok = vandq_u32(ok, vcleq_f32(vabsq_f32(vld1q_f32(samples + i)), vlim));
+        ok = vandq_u32(ok, vcleq_f32(vabsq_f32(vld1q_f32(samples + i + 4)), vlim));
+        ok = vandq_u32(ok, vcleq_f32(vabsq_f32(vld1q_f32(samples + i + 8)), vlim));
+        ok = vandq_u32(ok, vcleq_f32(vabsq_f32(vld1q_f32(samples + i + 12)), vlim));
+    }
+    for (; i + 4 <= n; i += 4)
+        ok = vandq_u32(ok, vcleq_f32(vabsq_f32(vld1q_f32(samples + i)), vlim));
+    if (vminvq_u32(ok) == 0u)
+        return false;
+    for (; i < n; ++i) {
+        if (!std::isfinite(samples[i]) || std::fabs(samples[i]) > 16.f)
+            return false;
+    }
+    return true;
+}
+
+void pcm16_to_f32_neon(const int16_t *src, float *dst, size_t n) {
+    // 1/32768 == 2^-15 is exact in IEEE binary32, so multiplying matches float(x) / 32768.f bit-for-bit.
+    constexpr float scale = 1.f / 32768.f;
+    const float32x4_t vscale = vdupq_n_f32(scale);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const int16x8_t s = vld1q_s16(src + i);
+        const float32x4_t lo = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s))), vscale);
+        const float32x4_t hi = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(s)), vscale);
+        vst1q_f32(dst + i, lo);
+        vst1q_f32(dst + i + 4, hi);
+    }
+    for (; i < n; ++i)
+        dst[i] = float(src[i]) * scale;
 }
 } // namespace
 
@@ -30,74 +100,138 @@ std::vector<float> read_wav(const std::string &path) {
     const auto status = std::filesystem::status(path, ec);
     if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
         throw std::runtime_error(path + ": not a regular file");
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file)
         throw std::runtime_error(path + ": cannot open");
-    const std::vector<char> b{std::istreambuf_iterator<char>(file), {}};
-    if (b.size() < 12 || std::memcmp(b.data(), "RIFF", 4) || std::memcmp(b.data() + 8, "WAVE", 4))
+    const auto end_pos = file.tellg();
+    if (end_pos < 0)
+        throw std::runtime_error(path + ": cannot open");
+    const size_t file_size = size_t(end_pos);
+    file.seekg(0, std::ios::beg);
+
+    char riff[12];
+    if (file_size < sizeof riff || !file.read(riff, sizeof riff) || std::memcmp(riff, "RIFF", 4) ||
+        std::memcmp(riff + 8, "WAVE", 4))
         throw std::runtime_error(path + ": not a RIFF/WAVE file");
+
     uint16_t format = 0, channels = 0, bits = 0;
     uint32_t rate = 0;
-    for (size_t at = 12; at + 8 <= b.size();) {
-        const auto size = field<uint32_t>(b, at + 4);
-        const size_t body = at + 8;
-        if (size > b.size() - body)
+    for (size_t at = 12; at + 8 <= file_size;) {
+        char hdr[8];
+        if (!file.read(hdr, sizeof hdr))
             throw std::runtime_error(path + ": truncated chunk");
-        if (!std::memcmp(b.data() + at, "fmt ", 4)) {
+        const auto size = read_le<uint32_t>(hdr + 4);
+        const size_t body = at + 8;
+        if (size > file_size - body)
+            throw std::runtime_error(path + ": truncated chunk");
+        if (!std::memcmp(hdr, "fmt ", 4)) {
             if (size < 16)
                 throw std::runtime_error(path + ": malformed fmt chunk");
-            format = field<uint16_t>(b, body);
-            channels = field<uint16_t>(b, body + 2);
-            rate = field<uint32_t>(b, body + 4);
-            bits = field<uint16_t>(b, body + 14);
+            char fmt_buf[26];
+            const size_t want = std::min<size_t>(size, sizeof fmt_buf);
+            if (!file.read(fmt_buf, std::streamsize(want)))
+                throw std::runtime_error(path + ": truncated chunk");
+            format = read_le<uint16_t>(fmt_buf);
+            channels = read_le<uint16_t>(fmt_buf + 2);
+            rate = read_le<uint32_t>(fmt_buf + 4);
+            bits = read_le<uint16_t>(fmt_buf + 14);
             if (format == 0xfffe && size < 26)
                 throw std::runtime_error(path + ": malformed fmt chunk");
             if (format == 0xfffe)
-                format = field<uint16_t>(b, body + 24);
-        } else if (!std::memcmp(b.data() + at, "data", 4)) {
+                format = read_le<uint16_t>(fmt_buf + 24);
+        } else if (!std::memcmp(hdr, "data", 4)) {
             if (!channels)
                 throw std::runtime_error(path + ": data chunk before fmt chunk");
             if (channels != 1 || rate != sample_rate)
                 throw std::runtime_error(path + ": expected mono 16 kHz audio");
-            std::vector<float> samples;
             if (format == 1 && bits == 16) {
-                samples.resize(size / 2);
-                for (size_t i = 0; i < samples.size(); ++i)
-                    samples[i] = float(field<int16_t>(b, body + 2 * i)) / 32768.f;
-            } else if (format == 3 && bits == 32) {
-                samples.resize(size / 4);
-                std::memcpy(samples.data(), b.data() + body, samples.size() * 4);
-                if (!std::all_of(samples.begin(), samples.end(),
-                                 [](float x) { return std::isfinite(x) && std::fabs(x) <= 16.f; }))
-                    throw std::runtime_error(path + ": out-of-range or non-finite samples");
-            } else {
-                throw std::runtime_error(path + ": expected PCM16 or float32 samples");
+                const size_t total_samples = size / 2;
+                std::vector<float> samples(total_samples);
+                std::array<int16_t, 32768> buf;
+                size_t done = 0;
+                while (done < total_samples) {
+                    const size_t chunk = std::min(buf.size(), total_samples - done);
+                    if (!file.read(reinterpret_cast<char *>(buf.data()), std::streamsize(chunk * sizeof(int16_t))))
+                        throw std::runtime_error(path + ": truncated chunk");
+                    pcm16_to_f32_neon(buf.data(), samples.data() + done, chunk);
+                    done += chunk;
+                }
+                return samples;
             }
-            return samples;
+            if (format == 3 && bits == 32) {
+                const size_t total_samples = size / 4;
+                std::vector<float> samples(total_samples);
+                if (total_samples > 0 &&
+                    !file.read(reinterpret_cast<char *>(samples.data()), std::streamsize(total_samples * sizeof(float))))
+                    throw std::runtime_error(path + ": truncated chunk");
+                if (!valid_f32_samples(samples.data(), samples.size()))
+                    throw std::runtime_error(path + ": out-of-range or non-finite samples");
+                return samples;
+            }
+            throw std::runtime_error(path + ": expected PCM16 or float32 samples");
         }
         at = body + size + (size & 1);
+        if (at + 8 <= file_size)
+            file.seekg(std::streamoff(at), std::ios::beg);
     }
     throw std::runtime_error(path + ": no data chunk");
 }
 
 void append_sanitized(std::vector<float> &dst, const float *src, size_t n) {
+    if (n == 0)
+        return;
     const size_t at = dst.size();
     dst.resize(at + n);
-    // Written so that NaN fails both comparisons and lands on 0; +-Inf clamps to +-1.
-    for (size_t i = 0; i < n; ++i)
-        dst[at + i] = src[i] >= 1.f ? 1.f : src[i] <= -1.f ? -1.f : src[i] == src[i] ? src[i] : 0.f;
+    float *out = dst.data() + at;
+    const float32x4_t vneg1 = vdupq_n_f32(-1.f), vpos1 = vdupq_n_f32(1.f), vzero = vdupq_n_f32(0.f);
+    auto sanitize4 = [&](float32x4_t v) {
+        // NaN fails self-equality and selects 0; +-Inf clamps to +-1; finite values in [-1, 1] pass bit-exact.
+        const uint32x4_t valid = vceqq_f32(v, v);
+        const float32x4_t clamped = vminq_f32(vmaxq_f32(v, vneg1), vpos1);
+        return vbslq_f32(valid, clamped, vzero);
+    };
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        vst1q_f32(out + i, sanitize4(vld1q_f32(src + i)));
+        vst1q_f32(out + i + 4, sanitize4(vld1q_f32(src + i + 4)));
+    }
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(out + i, sanitize4(vld1q_f32(src + i)));
+    for (; i < n; ++i)
+        out[i] = src[i] >= 1.f ? 1.f : src[i] <= -1.f ? -1.f : src[i] == src[i] ? src[i] : 0.f;
 }
 
 bool is_silent(const float *samples, size_t n, double floor_rms) {
     if (!samples || n < audio::min_speech_span)
         return true;
 
-    double sum = 0.0;
+    double sum = double(samples[0]);
     size_t flat_steps = 0;
-    for (size_t i = 0; i < n; ++i) {
-        sum += double(samples[i]);
-        if (i > 0 && std::fabs(double(samples[i]) - double(samples[i - 1])) < 1e-6)
-            ++flat_steps;
+    {
+        const float64x2_t veps = vdupq_n_f64(1e-6);
+        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+        uint64x2_t flat_acc = vdupq_n_u64(0);
+        size_t i = 1;
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t cur = vld1q_f32(samples + i);
+            const float32x4_t prv = vld1q_f32(samples + i - 1);
+            const float64x2_t c_lo = vcvt_f64_f32(vget_low_f32(cur));
+            const float64x2_t c_hi = vcvt_high_f64_f32(cur);
+            const float64x2_t p_lo = vcvt_f64_f32(vget_low_f32(prv));
+            const float64x2_t p_hi = vcvt_high_f64_f32(prv);
+            s0 = vaddq_f64(s0, c_lo);
+            s1 = vaddq_f64(s1, c_hi);
+            // Comparison masks have all-ones (-1) for true lanes; subtracting adds +1 per true lane.
+            flat_acc = vsubq_u64(flat_acc, vcltq_f64(vabdq_f64(c_lo, p_lo), veps));
+            flat_acc = vsubq_u64(flat_acc, vcltq_f64(vabdq_f64(c_hi, p_hi), veps));
+        }
+        sum += vaddvq_f64(vaddq_f64(s0, s1));
+        flat_steps = size_t(vgetq_lane_u64(flat_acc, 0) + vgetq_lane_u64(flat_acc, 1));
+        for (; i < n; ++i) {
+            sum += double(samples[i]);
+            if (std::fabs(double(samples[i]) - double(samples[i - 1])) < 1e-6)
+                ++flat_steps;
+        }
     }
     if (!std::isfinite(sum))
         return true;
@@ -106,10 +240,7 @@ bool is_silent(const float *samples, size_t n, double floor_rms) {
         constexpr size_t frame = sample_rate / 10;
         constexpr double thresh = 1e-2 * 1e-2 * double(frame);
         for (size_t at = 0; at + frame <= n; at += frame / 2) {
-            double energy = 0.0;
-            for (size_t i = at; i < at + frame; ++i)
-                energy += double(samples[i]) * samples[i];
-            if (energy >= thresh)
+            if (centered_sq_f64_neon(samples + at, frame, 0.0) >= thresh)
                 return false;
         }
         return true;
@@ -127,6 +258,7 @@ bool is_silent(const float *samples, size_t n, double floor_rms) {
     // touches at most ceil(L / 160) + 1 cells and makes at most ceil(L / 160) frames active: a click, pop or thump of
     // up to 20 ms activates at most 2 and is never speech, while sound sustained for 50 ms always fills 3.
     constexpr size_t cell = audio::sample_rate / 100; // 10 ms (160 samples)
+    static_assert(cell % 4 == 0, "10 ms cell must be 4-sample aligned for NEON");
     const double min_cell_rms = std::max(audio::speech_gate_rms, audio::onset_ratio * floor_rms);
     const double min_cell_sq = min_cell_rms * min_cell_rms * double(cell);
     constexpr double min_diff_ratio = 0.035 * 0.035;
@@ -139,15 +271,35 @@ bool is_silent(const float *samples, size_t n, double floor_rms) {
     bool prev_loud = false;
     double prev = 0.0;
     for (size_t at = 0; at + cell <= n; at += cell) {
-        double cell_sum = 0.0, cell_sq = 0.0, inner = 0.0, lead = 0.0; // lead: the step from the previous cell into this one
-        for (size_t i = at; i < at + cell; ++i) {
-            const double x = double(samples[i]);
-            const double d = x - prev;
-            prev = x;
-            cell_sum += x;
-            cell_sq += x * x;
-            (i == at ? lead : inner) += d * d;
+        const float *cptr = samples + at;
+        const double lead_d = double(cptr[0]) - prev;
+        const double lead = lead_d * lead_d;
+        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+        float64x2_t q0 = vdupq_n_f64(0.0), q1 = vdupq_n_f64(0.0);
+        float64x2_t d0 = vdupq_n_f64(0.0), d1 = vdupq_n_f64(0.0);
+        // Prime lane 3 with cptr[0] so lane 0 of the first block computes cptr[0] - cptr[0] == 0 (all samples finite).
+        float32x4_t prv = vdupq_n_f32(cptr[0]);
+        for (size_t i = 0; i < cell; i += 4) {
+            const float32x4_t cur = vld1q_f32(cptr + i);
+            const float32x4_t shf = vextq_f32(prv, cur, 3);
+            prv = cur;
+            const float64x2_t x_lo = vcvt_f64_f32(vget_low_f32(cur));
+            const float64x2_t x_hi = vcvt_high_f64_f32(cur);
+            const float64x2_t p_lo = vcvt_f64_f32(vget_low_f32(shf));
+            const float64x2_t p_hi = vcvt_high_f64_f32(shf);
+            s0 = vaddq_f64(s0, x_lo);
+            s1 = vaddq_f64(s1, x_hi);
+            q0 = vfmaq_f64(q0, x_lo, x_lo);
+            q1 = vfmaq_f64(q1, x_hi, x_hi);
+            const float64x2_t df_lo = vsubq_f64(x_lo, p_lo);
+            const float64x2_t df_hi = vsubq_f64(x_hi, p_hi);
+            d0 = vfmaq_f64(d0, df_lo, df_lo);
+            d1 = vfmaq_f64(d1, df_hi, df_hi);
         }
+        prev = double(cptr[cell - 1]);
+        const double cell_sum = vaddvq_f64(vaddq_f64(s0, s1));
+        const double cell_sq = vaddvq_f64(vaddq_f64(q0, q1));
+        const double inner = vaddvq_f64(vaddq_f64(d0, d1));
         const bool loud = cell_sq - cell_sum * cell_sum / double(cell) >= min_cell_sq;
         if (at > 0) {
             const double frame_sum = prev_sum + cell_sum;
@@ -178,28 +330,41 @@ struct Ambient {
 std::optional<Ambient> ambient(const float *samples, size_t n) {
     if (!samples || n == 0)
         return std::nullopt;
-    double mean = 0.0;
-    for (size_t i = 0; i < n; ++i)
-        mean += double(samples[i]);
-    mean /= double(n);
+    const double mean = sum_f64_neon(samples, n) / double(n);
     if (!std::isfinite(mean))
         return std::nullopt;
     // Besides the level of the span, how steady it is: the energy of its consecutive 20 ms frames.
     constexpr size_t frame = sample_rate / 50;
-    double raw_sq = 0.0, ac_sq = 0.0, frame_sq = 0.0, sum_e = 0.0, sum_e2 = 0.0;
-    size_t frames = 0;
-    for (size_t i = 0; i < n; ++i) {
+    static_assert(frame % 4 == 0, "20 ms frame must be 4-sample aligned for NEON");
+    const size_t frames = n / frame;
+    const float64x2_t vm = vdupq_n_f64(mean);
+    double raw_sq = 0.0, ac_sq = 0.0, sum_e = 0.0, sum_e2 = 0.0;
+    for (size_t f = 0; f < frames; ++f) {
+        const float *fptr = samples + f * frame;
+        float64x2_t r0 = vdupq_n_f64(0.0), r1 = vdupq_n_f64(0.0);
+        float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+        for (size_t i = 0; i < frame; i += 4) {
+            const float32x4_t v = vld1q_f32(fptr + i);
+            const float64x2_t lo = vcvt_f64_f32(vget_low_f32(v));
+            const float64x2_t hi = vcvt_high_f64_f32(v);
+            r0 = vfmaq_f64(r0, lo, lo);
+            r1 = vfmaq_f64(r1, hi, hi);
+            const float64x2_t alo = vsubq_f64(lo, vm);
+            const float64x2_t ahi = vsubq_f64(hi, vm);
+            a0 = vfmaq_f64(a0, alo, alo);
+            a1 = vfmaq_f64(a1, ahi, ahi);
+        }
+        const double frame_sq = vaddvq_f64(vaddq_f64(a0, a1));
+        raw_sq += vaddvq_f64(vaddq_f64(r0, r1));
+        ac_sq += frame_sq;
+        sum_e += frame_sq;
+        sum_e2 += frame_sq * frame_sq;
+    }
+    for (size_t i = frames * frame; i < n; ++i) {
         const double raw = double(samples[i]);
         const double ac = raw - mean;
         raw_sq += raw * raw;
         ac_sq += ac * ac;
-        frame_sq += ac * ac;
-        if ((i + 1) % frame == 0) {
-            sum_e += frame_sq;
-            sum_e2 += frame_sq * frame_sq;
-            frame_sq = 0.0;
-            ++frames;
-        }
     }
     const double raw_rms = std::sqrt(raw_sq / double(n));
     const double ac_rms = std::sqrt(ac_sq / double(n));
@@ -234,14 +399,23 @@ struct CellLevels {
     double mean_rms, min_rms;
 };
 constexpr size_t level_cell = audio::sample_rate / 100; // 10 ms (160 samples)
+static_assert(level_cell % 4 == 0, "level_cell must be 4-sample aligned for NEON");
 
 // The variance of the cell samples[0, level_cell): its mean square about its own mean.
 double cell_variance(const float *samples) {
-    double sum = 0.0, sq = 0.0;
-    for (size_t i = 0; i < level_cell; ++i) {
-        sum += double(samples[i]);
-        sq += double(samples[i]) * samples[i];
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+    float64x2_t q0 = vdupq_n_f64(0.0), q1 = vdupq_n_f64(0.0);
+    for (size_t i = 0; i < level_cell; i += 4) {
+        const float32x4_t v = vld1q_f32(samples + i);
+        const float64x2_t lo = vcvt_f64_f32(vget_low_f32(v));
+        const float64x2_t hi = vcvt_high_f64_f32(v);
+        s0 = vaddq_f64(s0, lo);
+        s1 = vaddq_f64(s1, hi);
+        q0 = vfmaq_f64(q0, lo, lo);
+        q1 = vfmaq_f64(q1, hi, hi);
     }
+    const double sum = vaddvq_f64(vaddq_f64(s0, s1));
+    const double sq = vaddvq_f64(vaddq_f64(q0, q1));
     return std::max(0.0, sq - sum * sum / double(level_cell)) / double(level_cell);
 }
 
@@ -272,11 +446,18 @@ double trimmed_ac_level(const float *samples, size_t n) {
     const size_t cells = samples ? n / level_cell : 0;
     if (cells < min_trimmed_cells)
         return ac_level(samples, n);
-    std::vector<double> vars(cells);
+    // Avoid per-call heap allocations on all live pause windows (<= 2.56 s); spill to heap only for longer spans.
+    std::array<double, 256> stack_vars;
+    std::vector<double> heap_vars;
+    double *vars = stack_vars.data();
+    if (cells > stack_vars.size()) {
+        heap_vars.resize(cells);
+        vars = heap_vars.data();
+    }
     for (size_t c = 0; c < cells; ++c)
         vars[c] = cell_variance(samples + c * level_cell);
     const size_t kept = cells - cells * 3 / 20;
-    std::nth_element(vars.begin(), vars.begin() + std::ptrdiff_t(kept), vars.end());
+    std::nth_element(vars, vars + std::ptrdiff_t(kept), vars + std::ptrdiff_t(cells));
     double total = 0.0;
     for (size_t c = 0; c < kept; ++c)
         total += vars[c];
@@ -295,18 +476,10 @@ bool trailing_silence(const float *samples, size_t n, size_t tail_samples) {
     // Steady noise is a pause well below (< 0.18x) the audio before it.
     if (split < sample_rate / 5)
         return false;
-    double head_mean = 0.0;
-    for (size_t i = 0; i < split; ++i)
-        head_mean += double(samples[i]);
-    head_mean /= double(split);
+    const double head_mean = sum_f64_neon(samples, split) / double(split);
     if (!std::isfinite(head_mean))
         return false;
-    double head_sq = 0.0;
-    for (size_t i = 0; i < split; ++i) {
-        const double ac = double(samples[i]) - head_mean;
-        head_sq += ac * ac;
-    }
-    const double head_ac_rms = std::sqrt(head_sq / double(split));
+    const double head_ac_rms = std::sqrt(centered_sq_f64_neon(samples, split, head_mean) / double(split));
     if (tail->rms < audio::ambient_tail_ratio * head_ac_rms)
         return true;
     // Or no louder than the room was in the gaps of that audio. Speech that is less than 15 dB above the noise of
@@ -336,6 +509,10 @@ const Biquad hpf_80hz = [] {
 } // namespace
 
 float HighPassFilter::process(double x) noexcept DICTATE_NONBLOCKING {
+    // Sanitize non-finite input before touching filter state so a single NaN/Inf sample from a float capture path
+    // cannot poison z1_/z2_ permanently.
+    if (!std::isfinite(x))
+        x = std::isnan(x) ? 0.0 : (x > 0.0 ? 1.0 : -1.0);
     const Biquad &c = hpf_80hz;
     const double y = c.b0 * x + z1_;
     z1_ = c.b1 * x - c.a1 * y + z2_;

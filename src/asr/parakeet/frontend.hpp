@@ -45,9 +45,11 @@ std::vector<float> padded_signal(const float *samples, int n, int &frames);
 struct MelScratch {
     std::vector<float> padded;       // pre-emphasized, reflect-padded signal
     std::vector<float> power;        // [frames][bins], one contiguous row per FFT
-    std::vector<float> mel_mf;       // [mels][frames], one contiguous row per normalized mel bin
+    std::vector<float> mel_mf;       // [frames][mels], cached log-mel rows before per-bin normalization
     std::vector<float> mel;          // the result, [frames][mels]
-    std::vector<float> prev_samples; // last finite input prefix for incremental STFT power reuse
+    std::vector<float> prev_samples; // last finite input prefix for incremental STFT/log-mel reuse
+    const float *prev_fb = nullptr;
+    const float *prev_hann = nullptr;
     int prev_len = 0;
     int cached_frames = 0;
 };
@@ -83,7 +85,7 @@ struct Subsampling {
     // and writes the other.
     struct Scratch {
         std::vector<float> a, b;
-        std::vector<float> block;  // conv 0 output of one channel block per lane
+        std::vector<float> block;  // per-lane channel-block scratch reused across fused stem stages
         std::vector<float> planar; // the result, [d_model][out_t]
     };
 
