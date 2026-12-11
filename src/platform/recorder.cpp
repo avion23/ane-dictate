@@ -110,8 +110,8 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     const IngestResult res = r.ingest_pcm16(pcm, n);
     if (res.wake && r.wake_)
         r.wake_->signal();
-    if (const LevelCallback cb = r.on_level_.load(std::memory_order_acquire); cb && n > 0)
-        cb(r.on_level_ctx_.load(std::memory_order_relaxed), float(std::sqrt(res.sum_sq / double(n))));
+    if (n > 0)
+        r.dispatch_level(float(std::sqrt(res.sum_sq / double(n))));
     if (r.state_.load(std::memory_order_acquire) == CaptureState::running) {
         const OSStatus rc = AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
         if (rc != noErr && r.state_.load(std::memory_order_acquire) == CaptureState::running)

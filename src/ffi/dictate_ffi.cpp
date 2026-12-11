@@ -115,12 +115,21 @@ struct dictate_speech_ring_c {
 
     std::unique_ptr<float[]> buf;
     float *raw = nullptr;
-    alignas(64) std::atomic<size_t> write{0};
-    alignas(64) std::atomic<size_t> read{0};
-    alignas(64) std::atomic<float> latest_rms{0.f};
+    // Producer-written state on its own 128 B Apple Silicon cache line.
+    alignas(128) std::atomic<size_t> write{0};
+    std::atomic<float> latest_rms{0.f};
+    std::atomic<size_t> dropped{0};
+    // Consumer-written cursor isolated on a distinct 128 B cache line (zero false sharing).
+    alignas(128) std::atomic<size_t> read{0};
 
     dictate_speech_ring_c() : buf(std::make_unique<float[]>(kCap)), raw(buf.get()) {}
 };
+static_assert(alignof(dictate_speech_ring_c) >= 128,
+              "dictate_speech_ring_c must align to 128 B Apple Silicon cache lines");
+static_assert(offsetof(dictate_speech_ring_c, write) >= 128,
+              "dictate_speech_ring_c::write must not share a 128 B cache line with buf/raw");
+static_assert(offsetof(dictate_speech_ring_c, read) - offsetof(dictate_speech_ring_c, write) >= 128,
+              "dictate_speech_ring_c producer and consumer indices must occupy distinct 128 B cache lines");
 
 struct dictate_loaded_model_c {
     std::unique_ptr<Transcriber> transcriber;
@@ -330,6 +339,9 @@ size_t dictate_speech_ring_push(dictate_speech_ring_c *ring, const float *sample
     const size_t r = ring->read.load(std::memory_order_acquire);
     const size_t avail = dictate_speech_ring_c::kCap - (w - r);
     const size_t keep = count < avail ? count : avail;
+    if (keep < count) {
+        ring->dropped.fetch_add(count - keep, std::memory_order_relaxed);
+    }
     for (size_t i = 0; i < keep; ++i) {
         ring->raw[(w + i) & dictate_speech_ring_c::kMask] = dictate::detail::sanitize_unit_f32(samples[i]);
     }
@@ -355,6 +367,10 @@ size_t dictate_speech_ring_drain(dictate_speech_ring_c *ring, float *dst, size_t
     }
     ring->read.store(r + take, std::memory_order_release);
     return take;
+}
+
+size_t dictate_speech_ring_dropped(const dictate_speech_ring_c *ring) DICTATE_NONBLOCKING {
+    return ring ? ring->dropped.load(std::memory_order_relaxed) : 0;
 }
 
 void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING {

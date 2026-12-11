@@ -103,6 +103,7 @@ size_t dictate_speech_ring_push(dictate_speech_ring_c *ring, const float *sample
                                 float rms) DICTATE_NONBLOCKING;
 size_t dictate_speech_ring_drain(dictate_speech_ring_c *ring, float *dst, size_t max_samples,
                                  float *out_rms) DICTATE_NONBLOCKING;
+size_t dictate_speech_ring_dropped(const dictate_speech_ring_c *ring) DICTATE_NONBLOCKING;
 void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING;
 
 /* Single-owner streaming + batch ASR engine behind opaque C99 handle.

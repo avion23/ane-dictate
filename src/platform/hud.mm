@@ -144,13 +144,14 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     std::array<float, 3> hist{0.f, 0.f, 0.f};
     bool using_glass = false;
 
-    std::atomic<bool> closed{false};
+    alignas(128) std::atomic<bool> closed{false};
     std::atomic<bool> stopped{false};
     std::atomic<HudState> state_mirror_{HudState::hidden};
     std::atomic<uint64_t> generation{0};
-    std::atomic<float> latest_rms{0.f};
-    std::atomic<float> peak_rms_since_draw{0.f};
     std::atomic<float> decidedness{1.f};
+    // RT AudioQueue set_level() hot atomics isolated on a distinct 128 B Apple Silicon cache line.
+    alignas(128) std::atomic<float> latest_rms{0.f};
+    std::atomic<float> peak_rms_since_draw{0.f};
 
     void refresh_accessibility_options() {
         NSWorkspace *ws = [NSWorkspace sharedWorkspace];

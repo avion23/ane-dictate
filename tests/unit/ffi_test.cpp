@@ -80,6 +80,10 @@ void test_c11_and_realtime_primitives() {
     dictate_poll_gate_destroy(gate);
 
     dictate_speech_ring_c *ring = dictate_speech_ring_create();
+    check(ring != nullptr && (reinterpret_cast<uintptr_t>(ring) % 128u) == 0u,
+          "speech ring heap allocation is 128 B Apple Silicon cache-line aligned");
+    check(dictate_speech_ring_dropped(nullptr) == 0u && dictate_speech_ring_dropped(ring) == 0u,
+          "fresh speech ring has 0 dropped samples");
     const float dirty[5] = {0.5f, -2.5f, 3.0f, std::numeric_limits<float>::quiet_NaN(),
                             std::numeric_limits<float>::infinity()};
     check(dictate_speech_ring_push(ring, dirty, 5, 0.42f) == 5, "speech ring accepts 5 samples");
@@ -89,6 +93,14 @@ void test_c11_and_realtime_primitives() {
     check(out[0] == 0.5f && out[1] == -1.f && out[2] == 1.f && out[3] == 0.f && out[4] == 0.f &&
               std::fabs(out_rms - 0.42f) < 1e-6f,
           "speech ring sanitizes NaN/Inf/out-of-range values");
+    std::vector<float> big(65536 + 123, 0.25f);
+    check(dictate_speech_ring_push(ring, big.data(), big.size(), 0.25f) == 65536,
+          "speech ring caps push at 65536 capacity without blocking");
+    check(dictate_speech_ring_dropped(ring) == 123,
+          "speech ring counts all 123 overflowed samples");
+    dictate_speech_ring_reset(ring);
+    check(dictate_speech_ring_push(ring, dirty, 2, 0.1f) == 2 && dictate_speech_ring_dropped(ring) == 123,
+          "speech ring reusable after reset while preserving monotonic dropped count");
     dictate_speech_ring_destroy(ring);
 
     dictate::SpscSampleRing spsc;

@@ -49,18 +49,26 @@ class Recorder {
     struct Close {
         void operator()(AudioQueueRef queue) const;
     };
+    struct alignas(16) LevelSink {
+        LevelCallback cb = nullptr;
+        void *ctx = nullptr;
+    };
+    static_assert(std::atomic<LevelSink>::is_always_lock_free,
+                  "Recorder::LevelSink atomic must be lock-free on arm64");
+
     std::unique_ptr<OpaqueAudioQueue, Close> queue_;
     std::atomic<CaptureState> state_{CaptureState::stopped};
     mutable SpscSampleRing ring_;
     mutable SampleWindow samples_; // consumer thread only
     std::shared_ptr<WakeSignal> wake_;
-    std::atomic<LevelCallback> on_level_{nullptr};
-    std::atomic<void *> on_level_ctx_{nullptr};
-    HighPassFilter filter_; // AudioQueue callback thread while running; consumer thread while stopped/recovering
-    static constexpr size_t no_waiter = ~size_t(0);
+    std::atomic<LevelSink> level_sink_{LevelSink{}};
+    // RT AudioQueue producer-hot state isolated on its own 128 B Apple Silicon cache line.
+    alignas(128) HighPassFilter filter_; // AudioQueue callback thread while running; consumer thread while stopped/recovering
     std::atomic<size_t> produced_{0};
-    std::atomic<size_t> wake_at_{no_waiter};
     std::atomic<float> peak_{0.f};
+    // Consumer / route-recovery coordination isolated from producer-hot cache line.
+    static constexpr size_t no_waiter = ~size_t(0);
+    alignas(128) std::atomic<size_t> wake_at_{no_waiter};
     std::atomic<uint32_t> recovery_flags_{route_none};
     std::atomic<size_t> recovery_count_{0};
     AudioDeviceID watched_device_ = kAudioObjectUnknown; // consumer thread only
@@ -96,13 +104,17 @@ class Recorder {
     const std::shared_ptr<WakeSignal> &wake_signal() const { return wake_; }
 
     // Optional real-time RMS callback (invoked on the AudioQueue RT thread; statically verified nonblocking).
+    // Stored as a single 16-byte lock-free atomic pair so concurrent set/clear can never deliver a null or mismatched ctx.
     void set_level_callback(LevelCallback cb, void *ctx = nullptr) noexcept DICTATE_NONBLOCKING {
-        on_level_ctx_.store(ctx, std::memory_order_relaxed);
-        on_level_.store(cb, std::memory_order_release);
+        level_sink_.store(LevelSink{cb, ctx}, std::memory_order_release);
     }
     void clear_level_callback() noexcept DICTATE_NONBLOCKING {
-        on_level_.store(nullptr, std::memory_order_release);
-        on_level_ctx_.store(nullptr, std::memory_order_relaxed);
+        level_sink_.store(LevelSink{nullptr, nullptr}, std::memory_order_release);
+    }
+    void dispatch_level(float rms) const noexcept DICTATE_NONBLOCKING {
+        const LevelSink sink = level_sink_.load(std::memory_order_acquire);
+        if (sink.cb)
+            sink.cb(sink.ctx, rms);
     }
     // Peak |sample| observed since the most recent start().
     float peak() const noexcept DICTATE_NONBLOCKING { return peak_.load(std::memory_order_relaxed); }

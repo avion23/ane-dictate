@@ -93,6 +93,56 @@ void test_recorder_rt_ingest_and_overflow() {
           "concurrent abort/finish_stop leave recorder in stopped state");
 }
 
+void test_recorder_level_callback_atomicity() {
+    static_assert(alignof(Recorder) >= 128, "Recorder must align producer/consumer cache lines to 128 B");
+    Recorder r;
+    static std::atomic<int> tag_a{1};
+    static std::atomic<int> tag_b{2};
+    static std::atomic<size_t> torn_count{0};
+    static std::atomic<size_t> null_ctx_count{0};
+    static std::atomic<size_t> invocations{0};
+    torn_count.store(0, std::memory_order_relaxed);
+    null_ctx_count.store(0, std::memory_order_relaxed);
+    invocations.store(0, std::memory_order_relaxed);
+
+    const auto cb_a = +[](void *ctx, float) noexcept DICTATE_NONBLOCKING {
+        invocations.fetch_add(1, std::memory_order_relaxed);
+        if (!ctx)
+            null_ctx_count.fetch_add(1, std::memory_order_relaxed);
+        else if (ctx != static_cast<void *>(&tag_a))
+            torn_count.fetch_add(1, std::memory_order_relaxed);
+    };
+    const auto cb_b = +[](void *ctx, float) noexcept DICTATE_NONBLOCKING {
+        invocations.fetch_add(1, std::memory_order_relaxed);
+        if (!ctx)
+            null_ctx_count.fetch_add(1, std::memory_order_relaxed);
+        else if (ctx != static_cast<void *>(&tag_b))
+            torn_count.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+        while (!done.load(std::memory_order_acquire)) {
+            r.dispatch_level(0.5f);
+        }
+    });
+    for (int i = 0; i < 200000; ++i) {
+        r.set_level_callback(cb_a, &tag_a);
+        r.clear_level_callback();
+        r.set_level_callback(cb_b, &tag_b);
+        r.clear_level_callback();
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+    r.clear_level_callback();
+    if (null_ctx_count.load() > 0 || torn_count.load() > 0) {
+        std::fprintf(stderr, "level callback race observed: null_ctx=%zu torn=%zu invocations=%zu\n",
+                     null_ctx_count.load(), torn_count.load(), invocations.load());
+    }
+    check(null_ctx_count.load() == 0, "level callback never invoked with null ctx during concurrent clear");
+    check(torn_count.load() == 0, "level callback never invoked with mismatched ctx during concurrent swap");
+}
+
 void test_hotkey_filter() {
     using Kind = HotkeyFilter::EventKind;
     using Act = HotkeyFilter::Action;
@@ -220,6 +270,7 @@ int main(int argc, char **argv) {
     const bool device = argc == 2 && !std::strcmp(argv[1], "--device");
     test_wake_signal_max_deadline();
     test_recorder_rt_ingest_and_overflow();
+    test_recorder_level_callback_atomicity();
     test_hotkey_filter();
     test_accessibility_status_report();
     test_audio_file_errors_and_safety();
