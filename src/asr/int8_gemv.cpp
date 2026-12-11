@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <arm_neon.h>
+#include <chrono>
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <pthread/qos.h>
@@ -279,6 +280,20 @@ template <bool HasBias> void run_gemm_lane(void *ctx, size_t lane) {
 
 inline size_t align_up_32(size_t n) { return (n + 31) & ~size_t(31); }
 
+// 3-stage lock-free barrier backoff: hardware yield (~10-15 us quiet fast path) -> 64 scheduler yields -> 50 us sleep
+// so USER_INTERACTIVE waiters never spin-convoy and starve preempted peers under heavy host/iOS oversubscription.
+inline void backoff_wait(unsigned &spins) {
+    if (spins < 2048u) {
+        ++spins;
+        asm volatile("yield");
+    } else if (spins < 2112u) {
+        ++spins;
+        std::this_thread::yield();
+    } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+
 } // namespace
 
 float quantize_vec(const float *x, int8_t *q, size_t n) {
@@ -439,10 +454,7 @@ void LaneTeam::worker_loop(size_t lane_id) {
         while (cur == seen) {
             if (stop_.load(std::memory_order_acquire))
                 return;
-            if (++spins < 2048u)
-                asm volatile("yield");
-            else
-                std::this_thread::yield();
+            backoff_wait(spins);
             cur = gen_.load(std::memory_order_acquire);
         }
         seen = cur;
@@ -469,12 +481,8 @@ void LaneTeam::parallel_for(size_t active_lanes, void (*fn)(void *, size_t), voi
     fn(ctx, 0);
     const size_t wait_for = n_lanes_ - 1;
     unsigned spins = 0;
-    while (done_.load(std::memory_order_acquire) < wait_for) {
-        if (++spins < 2048u)
-            asm volatile("yield");
-        else
-            std::this_thread::yield();
-    }
+    while (done_.load(std::memory_order_acquire) < wait_for)
+        backoff_wait(spins);
 }
 
 void LaneTeam::gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y) {
