@@ -1,4 +1,5 @@
 #pragma once
+#include "core/realtime.hpp"
 #include "core/stream.hpp"
 
 #include <cstdint>
@@ -30,6 +31,7 @@ struct HudUpdate {
 class Hud {
     struct State;
     std::shared_ptr<State> state_;
+    State *raw_state_ = nullptr;
 
   public:
     Hud();
@@ -39,10 +41,10 @@ class Hud {
 
     void set(HudState state, const HudUpdate &update = {});
     // Real-time audio-thread safe (~33 Hz throttled); immediate no-op when hidden.
-    void set_level(float rms);
+    void set_level(float rms) noexcept DICTATE_NONBLOCKING;
     // How decided the model is about the pending words, in [0, 1]: tints the bars of the next level updates green
     // (>= 0.85), amber, or coral (< 0.55). Safe from any thread; costs one atomic store.
-    void set_decidedness(float decidedness);
+    void set_decidedness(float decidedness) noexcept DICTATE_NONBLOCKING;
     // Scopes macOS NSActivityLatencyCritical strictly to active dictation sessions (App Nap resumes when idle).
     void set_session_active(bool active);
     void run();

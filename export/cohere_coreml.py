@@ -16,6 +16,7 @@ are Q8 per-channel quantized and `RMSNorm` scales, BN-folded depthwise convs, an
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -809,6 +810,33 @@ def export_cohere_bundle(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
     )
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    manifest_files: dict[str, dict[str, object]] = {}
+    for fpath in sorted(p for p in out_dir.rglob("*") if p.is_file() and p.name != "bundle_manifest.json"):
+        rel = fpath.relative_to(out_dir).as_posix()
+        h = hashlib.sha256()
+        with fpath.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        manifest_files[rel] = {"bytes": fpath.stat().st_size, "sha256": h.hexdigest()}
+    if len(stage_ranges) > 1:
+        encoder_layout = "staged_chain"
+    elif len(buckets) > 1:
+        encoder_layout = "dual_bucket"
+    else:
+        encoder_layout = "single_bucket"
+    bundle_manifest = {
+        "schema_version": 1,
+        "model_family": "cohere",
+        "model_type": "cohere_asr_v2",
+        "precision": precision,
+        "encoder_layout": encoder_layout,
+        "stages": len(stage_ranges),
+        "buckets": list(buckets),
+        "head_file": "cpu_head.safetensors",
+        "vocab_file": "cohere_vocab.json",
+        "files": manifest_files,
+    }
+    (out_dir / "bundle_manifest.json").write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
     return report
 
 

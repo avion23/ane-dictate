@@ -39,7 +39,7 @@
 
 ---
 
-Native C++17/ObjC++ macOS live-dictation daemon (`~1.0 MB`) running **Parakeet TDT 0.6B v3** (25 European languages) at **0% Metal GPU** via **CoreML ANE** (`parakeet-coreml` `q4`, default: `100%` ANE scheduling, `82–106 ms` warm boot, `152–161 MB` RSS) or **raw MIL ANE** (`parakeet-ane` `q8`), plus optional **MLX GPU** (`parakeet-mlx`) and **Whistle 80M ANE** (`whistle`). The proprietary iOS app and 6-language Bayesian keyboard (**Silba**, `ane-dictate-ios`) consumes this repository as a git submodule.
+Native C++17/ObjC++ macOS live-dictation daemon (`~1.2 MB`, `v0.10.0`) running **Cohere Transcribe 2.0** (`2.0B` 48-layer `3 × 16L` zero-copy stage-chained CoreML ANE & `2.0-nano` 24-layer CoreML ANE, Apache-2.0, 14 languages with native `<|clean|>` / `<|pnc|>` / `<|unklang|>` prompt control) and **Parakeet TDT 0.6B v3** (all 25 European languages via 30-language `LanguageMask`) at **0% Metal GPU** via **CoreML ANE** (`cohere-coreml` / `parakeet-coreml`, `100%` ANE scheduling) or **raw MIL ANE** (`parakeet-ane`), plus optional **MLX GPU** (`parakeet-mlx`) and **Whistle 80M ANE** (`whistle`). The proprietary iOS app and 7-language Bayesian keyboard (**Silba**, `ane-dictate-ios`) consumes this repository as a git submodule.
 
 ## Quickstart
 
@@ -81,12 +81,16 @@ Re-run `sign_local.sh` (without `--init`) and `brew services restart ane-dictate
 
 **Apple M4 Max — ANE Backends** ([`bench/latency.py`](bench/latency.py) warm medians on `short_en` `5.6 s` / `long_en` `17.9 s`; [`ane-weights eval quality`](python/ane_weights/eval/quality.py) 34-clip disturbed & live-streaming speech WER):
 
-| Backend | `short_en` (5.6 s) | `long_en` (17.9 s) | Boot | RSS | Live WER (Raw / Norm) | Live Lag (mean / p90) | NonSpeech | GPU |
+| Backend (`sample_en` / `short_en` ~5.8 s) | Batch Total (`ANE` + `CPU`) | `long_en` (17.9 s) | Warm Boot | Peak Footprint | 7-Stratum OpenASR WER *(70-clip MDE)* | Live Lag (mean / p90) | NonSpeech | GPU |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`parakeet-coreml` `q4`** *(default, 3-Bucket Hybrid Q4 + WSP F16 Head)* | **16.60–18.20 ms** | **52.10 ms** | **87–114 ms** *(warm)* | **164–174 MB** | **3.10% / 2.32%** *(batch **1.86% / 1.24%**)* | **384 / 620 ms** | `0` | **0%** |
-| **`parakeet-ane` `q8`** *(direct MIL)* | **16.50 ms** | **57.10 ms** | 12.1–12.3 s *(cold)* | 1.42 GB | **2.01% / 1.39%** | **467 / 700 ms** | `0` | **0%** |
+| **`cohere-coreml` `2.0B q8`** *(48L `3 × 16L` ANE + 8L GQA INT8, default)* | **156.7 ms** *(80.6 + 71.3 ms)* | — | **~390 ms** | ~2.2 GB | **2.55% EU-6** *(stock floor)* | **285 / 400 ms** | `0` | **0%** |
+| **`cohere-coreml` `Nano q8`** *(24L ANE + 4L GQA INT8)* | **54.3 ms** *(17.6 + 32.1 ms)* | — | **237 ms** | ~520 MB | **5.00%** *(61/1,220; `?` F1 **94.1%**)* | **217 / 320 ms** | `0` | **0%** |
+| **`parakeet-coreml` `q4`** *(3-Bucket Hybrid Q4 + Stock-GPTQ Head)* | **16.6–18.2 ms** | **52.10 ms** | **87–114 ms** | **164–174 MB** | **7.38%** *(90/1,220; `?` F1 90.9%)* | **324 / 580 ms** | `0` | **0%** |
+| **`parakeet-ane` `q8`** *(direct MIL)* | **16.50 ms** | **57.10 ms** | 12.1–12.3 s *(cold)* | 1.42 GB | — | **467 / 700 ms** | `0` | **0%** |
 | `parakeet-mlx` `q8` *(Metal GPU)* | 15.9–20.3 ms | 53.4 ms | 0.29 s | 1.26 GB | — | — | `0` | Metal |
 | `whistle` *(80M ANE, 7 langs)* | 17.1 ms | 58.5 ms | 17.8 s | 245 MB | — | — | `"Thank you."` | **0%** |
+
+- **Physical iPhone 14 Pro Max (`A16 ANE`, full 48-layer `Cohere Transcribe 2.0 2.0B Q4`, `3 × 16L` zero-copy chained `encoder_s{0,1,2}_t112.mlmodelc`, `4,474 / 4,474` `100%` ANE ops):** **`389.5 ms` warm reload**, **`48.5 ms` best / `51.2 ms` p50** 48-layer ANE encoder pass, **`239.4 ms` best / `325.2 ms` p50** batch wall time (`24.45×` / `17.28×` RTFx, `0.0%` OpenASR WER), and **`353.6 MB` resident / `387.3 MB` peak `phys_footprint`** (`0%` Metal GPU, sequential cold-compile stage release capping `ANECompilerService` well below iOS's XPC ceiling).
 
 - **Physical iPhone 14 Pro Max (`A16 ANE`, 3-bucket `parakeet-coreml:q4`, `2,126/2,126` `100%` ANE ops on 16 cores):**
   - **Streaming (`80 ms` 1-frame ticks, `T in {32, 64, 112}`):** `clean_sample_en` **`18.1 ms` tick p50** / `24.2 ms` p90 (**`12.7 ms` encoder p50**, down `-26%` from `17.2 ms` single-bucket `T=112`; `2.1 ms` decoder, `4.78×` RTFx); `pause_resume_en` (`14.21 s`) **`18.6 ms` tick p50** / `26.3 ms` p90 (**`13.0 ms` encoder p50**, `1.9 ms` decoder, `5.49×` RTFx), `nominal` thermal state.
@@ -154,11 +158,11 @@ Each static library may depend only on rows below it (`tests/python/test_coding_
 | `src/cli/` | `ane-dictate` | CLI parser, SHA-256 model downloader, composition root | Foundation, Network |
 | `src/daemon/` | `dictate_daemon` | Unix socket protocol, `kqueue` reactor, `DaemonSessionFSM` | — |
 | `src/platform/` | `dictate_platform` | CoreAudio capture, `CGEventTap` hotkeys/typing, Liquid Glass HUD | AppKit, AudioToolbox; no ML |
-| `src/asr/` | `dictate_asr`, `dictate_parakeet_*`, `dictate_whistle`, `dictate_int8` | Transcriber factory, quiet-point chunking, FastConformer/Whistle runtimes, NEON SDOT INT8 GEMV | CoreML, `ane-native`, MLX, Accelerate |
+| `src/asr/` | `dictate_asr`, `dictate_cohere_*`, `dictate_parakeet_*`, `dictate_whistle`, `dictate_int8` | Transcriber factory, quiet-point chunking, Cohere 2.0 (`2.0B`/`Nano`), Parakeet TDT v3 & Whistle runtimes, NEON SDOT INT8 GEMV | CoreML, `ane-native`, MLX, Accelerate |
 | `src/ane/` | `dictate_ane_io`, `dictate_ane_ir` | Portable NEON binary16 & `SafetensorsFile` (`io`); macOS MIL 1.3 IR & `MILBlob v2` (`ir`) | Accelerate (`ir` only) |
 | `src/core/` | `dictate_core` | Domain types, WAV/VAD, config, wait-free `SpscQueue`, `LiveStream` FSM | C++17 standard library only |
 
-`ane-dictate-ios` (**Silba**) compiles `src/core/{audio_io,stream,transcript}.cpp`, `src/ane/{fp16,safetensors}.cpp`, `src/asr/{int8_gemv,long_audio,transcriber}.cpp`, and `src/asr/parakeet/{common,frontend,hotwords,parakeet_coreml,tdt_decoder,vocab_config}` with `ANE_DICTATE_COREML_ONLY=1` (`0` private `_ANE*` symbols), pairing this streaming engine with a `100%`-ANE neural touch scorer (`SilbaTouchHot.mlmodelc`, `1.13 ms` p50 ANE eval / `1.50 ms` p50 loopback IPC RTT on A16; `0.56 ms` p50 on M4 Max) and a `2.11 MB` 6-language Bayesian keyboard.
+`ane-dictate-ios` (**Silba**) compiles `src/core/{audio_io,stream,transcript}.cpp`, `src/ane/{fp16,safetensors}.cpp`, `src/asr/{int8_gemv,long_audio,transcriber}.cpp`, `src/asr/cohere/{cohere_cpu.cpp,cohere_coreml.mm}`, and `src/asr/parakeet/{common,frontend,hotwords,parakeet_coreml,tdt_decoder,vocab_config}` with `ANE_DICTATE_COREML_ONLY=1` (`0` private `_ANE*` symbols), pairing this streaming engine with a `100%`-ANE neural touch scorer (`SilbaTouchHot.mlmodelc`, `1.06 ms` p50 ANE eval / `1.37 ms` p50 loopback IPC RTT on A16) and a `2.1 MB` 7-language Bayesian keyboard.
 
 | Component | Guide |
 |---|---|
@@ -167,7 +171,7 @@ Each static library may depend only on rows below it (`tests/python/test_coding_
 | ANE Binary16, `SafetensorsFile`, `MILBlob v2` & MIL 1.3 IR | [`src/ane/README.md`](src/ane/README.md) |
 | ASR Backends & NEON INT8 Decoder | [`src/asr/README.md`](src/asr/README.md) |
 | Daemon, `DaemonSessionFSM` & Unix Socket IPC | [`src/daemon/README.md`](src/daemon/README.md) |
-| Weight Optimization, GPTQ & CoreML Export | [`python/ane_weights/README.md`](python/ane_weights/README.md) · [`docs/weight-optimization.md`](docs/weight-optimization.md) · [`docs/ane-hardware.md`](docs/ane-hardware.md) |
+| Weight Optimization, Cohere 2.0 & CoreML Export | [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md) · [`python/ane_weights/README.md`](python/ane_weights/README.md) · [`docs/weight-optimization.md`](docs/weight-optimization.md) · [`docs/ane-hardware.md`](docs/ane-hardware.md) |
 | Latency, WER & Memory Benchmarks | [`bench/README.md`](bench/README.md) |
 
 ## Design & Trade-offs
@@ -184,9 +188,9 @@ Each static library may depend only on rows below it (`tests/python/test_coding_
 Optional `~/.config/ane-dictate/config` (precedence: CLI > `ANE_DICTATE_*` env > config > defaults):
 
 ```ini
-backend     = parakeet-coreml                  # auto: parakeet-coreml (when coreml_q4 exists) | parakeet-ane | parakeet-mlx | whistle
-precision   = q4                               # auto: q4 (parakeet-coreml & parakeet-mlx) | q8 (parakeet-ane)
-lang        = auto                             # auto | en | de | fr | es | it | nl | pl
+backend     = cohere-coreml                    # auto: cohere-coreml (prefers 2.0B 'cohere', else 'cohere-nano') | parakeet-coreml | parakeet-ane | parakeet-mlx | whistle
+precision   = q8                               # auto: q8 (cohere-coreml when coreml_q8 exists, and parakeet-ane) | q4
+lang        = auto                             # auto | comma-separated subset across 30 ISO 639-1 languages
 vocab       = ~/.config/ane-dictate/vocab.json # auto-discovered vocab.{json,txt}
 hotkey      = true                             # true | false
 max_minutes = 0                                # auto-stop minutes; 0 = unlimited
@@ -227,4 +231,4 @@ Builds on the ANE reverse-engineering and runtime work of **José Ignacio Naranj
 
 ## License
 
-Apache-2.0. Model weights (`avion23/parakeet-tdt-0.6b-v3-ane`, derived under **CC-BY-4.0** from NVIDIA's [`nvidia/parakeet-tdt-0.6b-v3`](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) via `mlx-community/parakeet-tdt-0.6b-v3`; and `Cactus-Compute/whistle`) are downloaded separately under their respective licenses.
+Apache-2.0. Model weights (`CohereLabs/cohere-transcribe-2.0` and `CohereLabs/cohere-transcribe-2.0-nano` under **Apache-2.0**; `avion23/parakeet-tdt-0.6b-v3-ane` derived under **CC-BY-4.0** from NVIDIA's [`nvidia/parakeet-tdt-0.6b-v3`](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3); and `Cactus-Compute/whistle`) are downloaded/exported separately under their respective licenses.

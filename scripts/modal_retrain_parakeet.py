@@ -58,17 +58,17 @@ BINS = N_FFT // 2 + 1
 PREEMPHASIS = 0.97
 LOG_GUARD = 1e-5
 NORM_EPS = 1e-5
-LEAD_IN_SAMPLES = HOP * 8    # 1,280 samples (80 ms = 1 encoder frame)
+LEAD_IN_SAMPLES = HOP * 8  # 1,280 samples (80 ms = 1 encoder frame)
 TAIL_OUT_SAMPLES = HOP * 24  # 3,840 samples (240 ms = 3 encoder frames)
 
 D_MODEL = 1024
 HEADS = 8
 HEAD_DIM = D_MODEL // HEADS  # 128
 LAYERS = 24
-FF_DIM = 4 * D_MODEL         # 4096
+FF_DIM = 4 * D_MODEL  # 4096
 KERNEL = 9
 SUB_CHANNELS = 256
-SUB_FREQ = MELS // 8         # 16
+SUB_FREQ = MELS // 8  # 16
 PRED_DIM = 640
 JOINT_DIM = 640
 VOCAB = 8192
@@ -104,52 +104,417 @@ DEAD_SILENCE_RMS = 10.0 ** (-62.0 / 20.0)
 
 EN_CODESWITCH_TOKENS: frozenset[str] = frozenset(
     {
-        "account", "accounts", "airline", "airlines", "airport", "analytics", "android", "app", "apple", "apps",
-        "backstage", "backup", "backups", "bestseller", "bitcoin", "blockchain", "blog", "blogger", "blogs",
-        "bluetooth", "boarding", "brainstorming", "browser", "browsers", "bug", "bugs", "business", "callcenter",
-        "cash", "champions", "chat", "chats", "check-in", "checkin", "cloud", "coach", "coaching", "code", "coding",
-        "comeback", "community", "computer", "computern", "computers", "consulting", "container", "controller",
-        "cookie", "cookies", "cool", "coole", "coolen", "cooler", "cooles", "coworking", "crash", "crypto", "cup",
-        "cyber", "dashboard", "deadline", "deadlines", "deal", "deals", "design", "designer", "designs", "desktop",
-        "developer", "device", "devices", "digital", "display", "displays", "download", "downloads", "e-mail",
-        "e-mails", "email", "emails", "encryption", "entertainment", "event", "events", "facebook", "fashion",
-        "feature", "features", "feedback", "festival", "festivals", "firewall", "fitness", "flatrate", "follower",
-        "followers", "framework", "freelancer", "game", "gamer", "games", "gaming", "gate", "google", "hacker",
-        "hardware", "hashtag", "hashtags", "headset", "highlight", "highlights", "hip-hop", "holding", "homepage",
-        "hotline", "influencer", "interface", "internet", "internets", "interview", "interviews", "investment",
-        "investments", "investor", "ipad", "iphone", "job", "jobs", "keynote", "know-how", "laptop", "laptops",
-        "layout", "league", "level", "levels", "lifestyle", "link", "links", "linux", "live", "livestream", "lobby",
-        "lockdown", "login", "lounge", "macbook", "mainstream", "malware", "management", "manager", "managerin",
-        "managern", "managers", "marketing", "match", "media", "meeting", "meetings", "messenger", "microsoft",
-        "mindset", "monitoring", "netflix", "network", "networking", "news", "newsletter", "no-go", "notebook",
-        "notebooks", "offline", "okay", "online", "open-source", "opensource", "outsource", "outsourcing", "patch",
-        "patches", "performance", "phishing", "pipeline", "pitch", "player", "playlist", "podcast", "podcasts",
-        "pop", "portable", "power", "privacy", "provider", "public", "ranking", "release", "releases", "remake",
-        "remix", "research", "review", "reviews", "roadmap", "roaming", "router", "sale", "science", "score",
-        "screen", "screenshot", "security", "sequel", "server", "servern", "servers", "service", "services",
-        "setup", "shitstorm", "shop", "shopping", "shops", "show", "shows", "shuttle", "silicon", "single", "skill",
-        "skills", "smart", "smartphone", "smartphones", "smartwatch", "social", "software", "softwares", "sorry",
-        "sound", "soundtrack", "spam", "speaker", "spin-off", "spoiler", "spotify", "stand-up", "startup",
-        "start-up", "startups", "start-ups", "statement", "statements", "store", "stores", "story", "storytelling",
-        "stream", "streaming", "streams", "street", "styling", "support", "surfen", "switch", "tablet", "tablets",
-        "talk", "talkshow", "team", "teams", "teamwork", "tech", "thriller", "ticket", "tickets", "timeline",
-        "tool", "tools", "touchscreen", "tour", "track", "tracker", "tracking", "tracks", "trading", "trailer",
-        "trainer", "training", "trainings", "trend", "trends", "tutorial", "twitter", "underground", "update",
-        "updates", "upgrade", "upload", "usability", "user", "usern", "users", "valley", "video", "videos",
-        "viral", "virtual", "vlog", "web", "webinar", "website", "websites", "webseite", "webseiten", "whatsapp",
-        "wifi", "wikipedia", "windows", "workflow", "workout", "workshop", "workshops", "world", "wow", "york",
+        "account",
+        "accounts",
+        "airline",
+        "airlines",
+        "airport",
+        "analytics",
+        "android",
+        "app",
+        "apple",
+        "apps",
+        "backstage",
+        "backup",
+        "backups",
+        "bestseller",
+        "bitcoin",
+        "blockchain",
+        "blog",
+        "blogger",
+        "blogs",
+        "bluetooth",
+        "boarding",
+        "brainstorming",
+        "browser",
+        "browsers",
+        "bug",
+        "bugs",
+        "business",
+        "callcenter",
+        "cash",
+        "champions",
+        "chat",
+        "chats",
+        "check-in",
+        "checkin",
+        "cloud",
+        "coach",
+        "coaching",
+        "code",
+        "coding",
+        "comeback",
+        "community",
+        "computer",
+        "computern",
+        "computers",
+        "consulting",
+        "container",
+        "controller",
+        "cookie",
+        "cookies",
+        "cool",
+        "coole",
+        "coolen",
+        "cooler",
+        "cooles",
+        "coworking",
+        "crash",
+        "crypto",
+        "cup",
+        "cyber",
+        "dashboard",
+        "deadline",
+        "deadlines",
+        "deal",
+        "deals",
+        "design",
+        "designer",
+        "designs",
+        "desktop",
+        "developer",
+        "device",
+        "devices",
+        "digital",
+        "display",
+        "displays",
+        "download",
+        "downloads",
+        "e-mail",
+        "e-mails",
+        "email",
+        "emails",
+        "encryption",
+        "entertainment",
+        "event",
+        "events",
+        "facebook",
+        "fashion",
+        "feature",
+        "features",
+        "feedback",
+        "festival",
+        "festivals",
+        "firewall",
+        "fitness",
+        "flatrate",
+        "follower",
+        "followers",
+        "framework",
+        "freelancer",
+        "game",
+        "gamer",
+        "games",
+        "gaming",
+        "gate",
+        "google",
+        "hacker",
+        "hardware",
+        "hashtag",
+        "hashtags",
+        "headset",
+        "highlight",
+        "highlights",
+        "hip-hop",
+        "holding",
+        "homepage",
+        "hotline",
+        "influencer",
+        "interface",
+        "internet",
+        "internets",
+        "interview",
+        "interviews",
+        "investment",
+        "investments",
+        "investor",
+        "ipad",
+        "iphone",
+        "job",
+        "jobs",
+        "keynote",
+        "know-how",
+        "laptop",
+        "laptops",
+        "layout",
+        "league",
+        "level",
+        "levels",
+        "lifestyle",
+        "link",
+        "links",
+        "linux",
+        "live",
+        "livestream",
+        "lobby",
+        "lockdown",
+        "login",
+        "lounge",
+        "macbook",
+        "mainstream",
+        "malware",
+        "management",
+        "manager",
+        "managerin",
+        "managern",
+        "managers",
+        "marketing",
+        "match",
+        "media",
+        "meeting",
+        "meetings",
+        "messenger",
+        "microsoft",
+        "mindset",
+        "monitoring",
+        "netflix",
+        "network",
+        "networking",
+        "news",
+        "newsletter",
+        "no-go",
+        "notebook",
+        "notebooks",
+        "offline",
+        "okay",
+        "online",
+        "open-source",
+        "opensource",
+        "outsource",
+        "outsourcing",
+        "patch",
+        "patches",
+        "performance",
+        "phishing",
+        "pipeline",
+        "pitch",
+        "player",
+        "playlist",
+        "podcast",
+        "podcasts",
+        "pop",
+        "portable",
+        "power",
+        "privacy",
+        "provider",
+        "public",
+        "ranking",
+        "release",
+        "releases",
+        "remake",
+        "remix",
+        "research",
+        "review",
+        "reviews",
+        "roadmap",
+        "roaming",
+        "router",
+        "sale",
+        "science",
+        "score",
+        "screen",
+        "screenshot",
+        "security",
+        "sequel",
+        "server",
+        "servern",
+        "servers",
+        "service",
+        "services",
+        "setup",
+        "shitstorm",
+        "shop",
+        "shopping",
+        "shops",
+        "show",
+        "shows",
+        "shuttle",
+        "silicon",
+        "single",
+        "skill",
+        "skills",
+        "smart",
+        "smartphone",
+        "smartphones",
+        "smartwatch",
+        "social",
+        "software",
+        "softwares",
+        "sorry",
+        "sound",
+        "soundtrack",
+        "spam",
+        "speaker",
+        "spin-off",
+        "spoiler",
+        "spotify",
+        "stand-up",
+        "startup",
+        "start-up",
+        "startups",
+        "start-ups",
+        "statement",
+        "statements",
+        "store",
+        "stores",
+        "story",
+        "storytelling",
+        "stream",
+        "streaming",
+        "streams",
+        "street",
+        "styling",
+        "support",
+        "surfen",
+        "switch",
+        "tablet",
+        "tablets",
+        "talk",
+        "talkshow",
+        "team",
+        "teams",
+        "teamwork",
+        "tech",
+        "thriller",
+        "ticket",
+        "tickets",
+        "timeline",
+        "tool",
+        "tools",
+        "touchscreen",
+        "tour",
+        "track",
+        "tracker",
+        "tracking",
+        "tracks",
+        "trading",
+        "trailer",
+        "trainer",
+        "training",
+        "trainings",
+        "trend",
+        "trends",
+        "tutorial",
+        "twitter",
+        "underground",
+        "update",
+        "updates",
+        "upgrade",
+        "upload",
+        "usability",
+        "user",
+        "usern",
+        "users",
+        "valley",
+        "video",
+        "videos",
+        "viral",
+        "virtual",
+        "vlog",
+        "web",
+        "webinar",
+        "website",
+        "websites",
+        "webseite",
+        "webseiten",
+        "whatsapp",
+        "wifi",
+        "wikipedia",
+        "windows",
+        "workflow",
+        "workout",
+        "workshop",
+        "workshops",
+        "world",
+        "wow",
+        "york",
         "youtube",
     }
 )
 
 DE_STOPWORDS: frozenset[str] = frozenset(
     {
-        "der", "die", "das", "und", "in", "den", "von", "zu", "mit", "sich", "auf", "für", "ist", "im", "dem",
-        "nicht", "ein", "eine", "als", "auch", "es", "an", "werden", "aus", "er", "hat", "dass", "sie", "nach",
-        "wird", "bei", "einer", "um", "am", "sind", "noch", "wie", "einem", "über", "einen", "so", "zum", "war",
-        "haben", "nur", "oder", "aber", "vor", "zur", "bis", "mehr", "durch", "man", "sein", "wurde", "sei",
-        "ich", "du", "wir", "ihr", "uns", "mir", "mich", "dir", "dich", "mein", "meine", "dein", "deine", "sein",
-        "seine", "unser", "unsere", "kein", "keine", "wenn", "weil", "heute", "schon", "immer", "sehr", "kann",
+        "der",
+        "die",
+        "das",
+        "und",
+        "in",
+        "den",
+        "von",
+        "zu",
+        "mit",
+        "sich",
+        "auf",
+        "für",
+        "ist",
+        "im",
+        "dem",
+        "nicht",
+        "ein",
+        "eine",
+        "als",
+        "auch",
+        "es",
+        "an",
+        "werden",
+        "aus",
+        "er",
+        "hat",
+        "dass",
+        "sie",
+        "nach",
+        "wird",
+        "bei",
+        "einer",
+        "um",
+        "am",
+        "sind",
+        "noch",
+        "wie",
+        "einem",
+        "über",
+        "einen",
+        "so",
+        "zum",
+        "war",
+        "haben",
+        "nur",
+        "oder",
+        "aber",
+        "vor",
+        "zur",
+        "bis",
+        "mehr",
+        "durch",
+        "man",
+        "sein",
+        "wurde",
+        "sei",
+        "ich",
+        "du",
+        "wir",
+        "ihr",
+        "uns",
+        "mir",
+        "mich",
+        "dir",
+        "dich",
+        "mein",
+        "meine",
+        "dein",
+        "deine",
+        "seine",
+        "unser",
+        "unsere",
+        "kein",
+        "keine",
+        "wenn",
+        "weil",
+        "heute",
+        "schon",
+        "immer",
+        "sehr",
+        "kann",
     }
 )
 
@@ -512,7 +877,8 @@ extern "C" int32_t tdt_greedy_trajectory(
 
         out_step_t[n_steps] = step;
         out_step_tok[n_steps] = best_tok;
-        std::memcpy(out_pred_vecs + static_cast<size_t>(n_steps) * D, pred_vec.data(), static_cast<size_t>(D) * sizeof(float));
+        std::memcpy(out_pred_vecs + static_cast<size_t>(n_steps) * D,
+                    pred_vec.data(), static_cast<size_t>(D) * sizeof(float));
         ++n_steps;
 
         const int skip = DURATIONS[best_dur_idx];
@@ -577,15 +943,21 @@ def get_tdt_cpp_lib() -> ctypes.CDLL:
     lib.tdt_fb_single.restype = ctypes.c_double
     lib.tdt_greedy_trajectory.argtypes = [
         ctypes.c_void_p,  # enc
-        ctypes.c_int32,   # T
-        ctypes.c_int32,   # D
-        ctypes.c_int32,   # V1
+        ctypes.c_int32,  # T
+        ctypes.c_int32,  # D
+        ctypes.c_int32,  # V1
         ctypes.c_void_p,  # embed_w
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # wx0, wh0, b0
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # wx1, wh1, b1
-        ctypes.c_void_p, ctypes.c_void_p,                    # pred_w, pred_b
-        ctypes.c_void_p, ctypes.c_void_p,                    # out_w, out_b
-        ctypes.c_int32,   # max_steps
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,  # wx0, wh0, b0
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,  # wx1, wh1, b1
+        ctypes.c_void_p,
+        ctypes.c_void_p,  # pred_w, pred_b
+        ctypes.c_void_p,
+        ctypes.c_void_p,  # out_w, out_b
+        ctypes.c_int32,  # max_steps
         ctypes.c_void_p,  # out_step_t
         ctypes.c_void_p,  # out_step_tok
         ctypes.c_void_p,  # out_pred_vecs
@@ -768,14 +1140,61 @@ def _classify_question(text: str, lang: str) -> tuple[bool, str]:
 
     if lang == "en":
         en_wh = {
-            "who", "whom", "whose", "what", "which", "where", "when", "why", "how",
-            "what's", "who's", "where's", "when's", "why's", "how's", "how'd", "what're", "where'd",
+            "who",
+            "whom",
+            "whose",
+            "what",
+            "which",
+            "where",
+            "when",
+            "why",
+            "how",
+            "what's",
+            "who's",
+            "where's",
+            "when's",
+            "why's",
+            "how's",
+            "how'd",
+            "what're",
+            "where'd",
         }
         en_aux = {
-            "is", "are", "was", "were", "am", "do", "does", "did", "have", "has", "had",
-            "can", "could", "will", "would", "shall", "should", "may", "might", "must",
-            "isn't", "aren't", "wasn't", "weren't", "don't", "doesn't", "didn't",
-            "haven't", "hasn't", "hadn't", "can't", "couldn't", "won't", "wouldn't", "shouldn't",
+            "is",
+            "are",
+            "was",
+            "were",
+            "am",
+            "do",
+            "does",
+            "did",
+            "have",
+            "has",
+            "had",
+            "can",
+            "could",
+            "will",
+            "would",
+            "shall",
+            "should",
+            "may",
+            "might",
+            "must",
+            "isn't",
+            "aren't",
+            "wasn't",
+            "weren't",
+            "don't",
+            "doesn't",
+            "didn't",
+            "haven't",
+            "hasn't",
+            "hadn't",
+            "can't",
+            "couldn't",
+            "won't",
+            "wouldn't",
+            "shouldn't",
         }
         if w0 in en_wh or w0 in en_aux:
             return True, "wh_or_inverted"
@@ -783,17 +1202,90 @@ def _classify_question(text: str, lang: str) -> tuple[bool, str]:
 
     if lang in ("de", "de+en"):
         de_wh = {
-            "wer", "wen", "wem", "wessen", "was", "wann", "wo", "wohin", "woher", "warum", "weshalb",
-            "wieso", "wozu", "wie", "welche", "welcher", "welches", "welchen", "welchem", "wieviel",
-            "wieviele", "inwiefern", "worum", "worüber", "wofür", "womit", "woran", "worauf",
+            "wer",
+            "wen",
+            "wem",
+            "wessen",
+            "was",
+            "wann",
+            "wo",
+            "wohin",
+            "woher",
+            "warum",
+            "weshalb",
+            "wieso",
+            "wozu",
+            "wie",
+            "welche",
+            "welcher",
+            "welches",
+            "welchen",
+            "welchem",
+            "wieviel",
+            "wieviele",
+            "inwiefern",
+            "worum",
+            "worüber",
+            "wofür",
+            "womit",
+            "woran",
+            "worauf",
         }
         de_v1 = {
-            "ist", "sind", "war", "waren", "bist", "seid", "bin", "hat", "haben", "hatte", "hatten",
-            "hast", "habt", "wird", "werden", "wurde", "wurden", "wirst", "kann", "können", "konnte",
-            "konnten", "kannst", "könnt", "darf", "dürfen", "muss", "müssen", "musst", "soll", "sollen",
-            "sollte", "sollten", "will", "wollen", "wollte", "wollten", "mag", "möchte", "möchten",
-            "gibt", "geht", "kommt", "weißt", "wissen", "glaubst", "meinst", "siehst", "hörst", "kennst",
-            "brauchst", "machst", "findest", "stimmt",
+            "ist",
+            "sind",
+            "war",
+            "waren",
+            "bist",
+            "seid",
+            "bin",
+            "hat",
+            "haben",
+            "hatte",
+            "hatten",
+            "hast",
+            "habt",
+            "wird",
+            "werden",
+            "wurde",
+            "wurden",
+            "wirst",
+            "kann",
+            "können",
+            "konnte",
+            "konnten",
+            "kannst",
+            "könnt",
+            "darf",
+            "dürfen",
+            "muss",
+            "müssen",
+            "musst",
+            "soll",
+            "sollen",
+            "sollte",
+            "sollten",
+            "will",
+            "wollen",
+            "wollte",
+            "wollten",
+            "mag",
+            "möchte",
+            "möchten",
+            "gibt",
+            "geht",
+            "kommt",
+            "weißt",
+            "wissen",
+            "glaubst",
+            "meinst",
+            "siehst",
+            "hörst",
+            "kennst",
+            "brauchst",
+            "machst",
+            "findest",
+            "stimmt",
         }
         de_pron = {"du", "sie", "ihr", "wir", "er", "es", "man", "das", "dies", "der", "die", "ein", "eine", "jemand"}
         if w0 in de_wh or (w0 in de_v1 and w1 in de_pron):
@@ -802,8 +1294,22 @@ def _classify_question(text: str, lang: str) -> tuple[bool, str]:
 
     if lang == "fr":
         fr_wh = {
-            "qui", "que", "quoi", "quel", "quelle", "quels", "quelles", "où", "quand", "comment",
-            "pourquoi", "combien", "lequel", "laquelle", "lesquels", "lesquelles",
+            "qui",
+            "que",
+            "quoi",
+            "quel",
+            "quelle",
+            "quels",
+            "quelles",
+            "où",
+            "quand",
+            "comment",
+            "pourquoi",
+            "combien",
+            "lequel",
+            "laquelle",
+            "lesquels",
+            "lesquelles",
         }
         has_clitic_inv = any(
             suf in lower_raw
@@ -815,8 +1321,19 @@ def _classify_question(text: str, lang: str) -> tuple[bool, str]:
 
     if lang == "es":
         es_wh = {
-            "qué", "quién", "quiénes", "cuál", "cuáles", "cuándo", "cuánto", "cuánta",
-            "cuántos", "cuántas", "dónde", "adónde", "cómo",
+            "qué",
+            "quién",
+            "quiénes",
+            "cuál",
+            "cuáles",
+            "cuándo",
+            "cuánto",
+            "cuánta",
+            "cuántos",
+            "cuántas",
+            "dónde",
+            "adónde",
+            "cómo",
         }
         if any(w in es_wh for w in words[:4]):
             return True, "wh_or_inverted"
@@ -824,8 +1341,21 @@ def _classify_question(text: str, lang: str) -> tuple[bool, str]:
 
     if lang == "it":
         it_wh = {
-            "chi", "che", "cosa", "quale", "quali", "quando", "dove", "dov'è", "come",
-            "perché", "perche", "quanto", "quanta", "quanti", "quante",
+            "chi",
+            "che",
+            "cosa",
+            "quale",
+            "quali",
+            "quando",
+            "dove",
+            "dov'è",
+            "come",
+            "perché",
+            "perche",
+            "quanto",
+            "quanta",
+            "quanti",
+            "quante",
         }
         if w0 in it_wh or (w0 in {"di", "a", "da", "in", "con", "su", "per"} and w1 in it_wh):
             return True, "wh_or_inverted"
@@ -833,14 +1363,59 @@ def _classify_question(text: str, lang: str) -> tuple[bool, str]:
 
     if lang == "nl":
         nl_wh = {
-            "wie", "wat", "waar", "waarheen", "waarom", "waardoor", "waarvoor", "waarmee",
-            "wanneer", "hoe", "hoeveel", "welk", "welke",
+            "wie",
+            "wat",
+            "waar",
+            "waarheen",
+            "waarom",
+            "waardoor",
+            "waarvoor",
+            "waarmee",
+            "wanneer",
+            "hoe",
+            "hoeveel",
+            "welk",
+            "welke",
         }
         nl_v1 = {
-            "is", "zijn", "was", "waren", "ben", "bent", "heeft", "hebben", "heb", "hebt", "had", "hadden",
-            "kan", "kunnen", "kun", "kunt", "kon", "zal", "zullen", "zou", "zouden", "wil", "willen", "wilt",
-            "moet", "moeten", "mag", "mogen", "ga", "gaat", "gaan", "kom", "komt", "komen", "weet", "denk",
-            "vind", "zie",
+            "is",
+            "zijn",
+            "was",
+            "waren",
+            "ben",
+            "bent",
+            "heeft",
+            "hebben",
+            "heb",
+            "hebt",
+            "had",
+            "hadden",
+            "kan",
+            "kunnen",
+            "kun",
+            "kunt",
+            "kon",
+            "zal",
+            "zullen",
+            "zou",
+            "zouden",
+            "wil",
+            "willen",
+            "wilt",
+            "moet",
+            "moeten",
+            "mag",
+            "mogen",
+            "ga",
+            "gaat",
+            "gaan",
+            "kom",
+            "komt",
+            "komen",
+            "weet",
+            "denk",
+            "vind",
+            "zie",
         }
         nl_pron = {"je", "jij", "u", "hij", "zij", "ze", "het", "we", "wij", "jullie", "er", "dat", "dit", "de", "een"}
         if w0 in nl_wh or (w0 in nl_v1 and w1 in nl_pron):
@@ -1143,7 +1718,9 @@ def augment_speech_pair(
                 noise += seg / max(float(np.sqrt(np.mean(seg * seg))), 1e-6)
             p_rms = max(float(np.sqrt(np.mean(prefix * prefix))), 1e-6)
             n_rms = max(float(np.sqrt(np.mean(noise * noise))), 1e-6)
-            prefix = np.clip(prefix + noise.astype(np.float32) * (p_rms / (n_rms * (10.0 ** (snr_db / 20.0)))), -0.98, 0.98)
+            prefix = np.clip(
+                prefix + noise.astype(np.float32) * (p_rms / (n_rms * (10.0 ** (snr_db / 20.0)))), -0.98, 0.98
+            )
         if rng.random() < 0.35:
             prefix = apply_mems_mic_np(rng, prefix)
         cond_win = conditioned_live_window_np(prefix, offset_nonzero=bool(rng.integers(2)))
@@ -1261,7 +1838,11 @@ def q8_worst_row_rel_l2(w_f32: Any) -> float:
 
     w = np.asarray(w_f32, dtype=np.float32).reshape(w_f32.shape[0], -1)
     peaks = np.max(np.abs(w), axis=1)
-    scales = np.maximum(peaks / np.float32(Q8_INT8_MAX), np.float32(Q8_FP16_SCALE_FLOOR)).astype(np.float16).astype(np.float32)
+    scales = (
+        np.maximum(peaks / np.float32(Q8_INT8_MAX), np.float32(Q8_FP16_SCALE_FLOOR))
+        .astype(np.float16)
+        .astype(np.float32)
+    )
     q = np.clip(np.rint(w * (np.float32(1.0) / scales)[:, None]), -Q8_INT8_MAX, Q8_INT8_MAX).astype(np.float64)
     w64 = w.astype(np.float64)
     diff = w64 - q * scales.astype(np.float64)[:, None]
@@ -1336,7 +1917,9 @@ def apply_hybrid_q4_gptq_head_gauge_np(weights: dict[str, Any]) -> dict[str, Any
     return {k: v.astype(np.float16).astype(np.float32) for k, v in out.items()}
 
 
-def fold_conformer_bn_np(gamma: Any, beta: Any, mean: Any, var: Any, dw_w: Any, eps: float = NORM_EPS) -> tuple[Any, Any]:
+def fold_conformer_bn_np(
+    gamma: Any, beta: Any, mean: Any, var: Any, dw_w: Any, eps: float = NORM_EPS
+) -> tuple[Any, Any]:
     import numpy as np
 
     g = np.asarray(gamma, dtype=np.float32)
@@ -1568,7 +2151,9 @@ def build_torch_modules():
         def __init__(self, weights: dict[str, np.ndarray]) -> None:
             super().__init__()
             for k, idx in enumerate((0, 2, 3, 5, 6)):
-                w_np = np.transpose(np.asarray(weights[f"encoder.pre_encode.conv.{idx}.weight"], dtype=np.float32), (0, 3, 1, 2))
+                w_np = np.transpose(
+                    np.asarray(weights[f"encoder.pre_encode.conv.{idx}.weight"], dtype=np.float32), (0, 3, 1, 2)
+                )
                 b_np = np.asarray(weights[f"encoder.pre_encode.conv.{idx}.bias"], dtype=np.float32)
                 self.register_buffer(f"w{k}", torch.from_numpy(np.ascontiguousarray(w_np)))
                 self.register_buffer(f"b{k}", torch.from_numpy(np.ascontiguousarray(b_np)))
@@ -1588,12 +2173,24 @@ def build_torch_modules():
         def __init__(self, weights: dict[str, np.ndarray]) -> None:
             super().__init__()
             self.stem = SubsamplingStem(weights)
-            self.register_buffer("sub_out_w", torch.from_numpy(np.asarray(weights["encoder.pre_encode.out.weight"], dtype=np.float32)))
-            self.register_buffer("sub_out_b", torch.from_numpy(np.asarray(weights["encoder.pre_encode.out.bias"], dtype=np.float32)))
-            self.register_buffer("joint_enc_w", torch.from_numpy(np.asarray(weights["joint.enc.weight"], dtype=np.float32)))
-            self.register_buffer("joint_enc_b", torch.from_numpy(np.asarray(weights["joint.enc.bias"], dtype=np.float32)))
-            self.register_buffer("joint_out_w", torch.from_numpy(np.asarray(weights["joint.joint_net.2.weight"], dtype=np.float32)))
-            self.register_buffer("joint_out_b", torch.from_numpy(np.asarray(weights["joint.joint_net.2.bias"], dtype=np.float32)))
+            self.register_buffer(
+                "sub_out_w", torch.from_numpy(np.asarray(weights["encoder.pre_encode.out.weight"], dtype=np.float32))
+            )
+            self.register_buffer(
+                "sub_out_b", torch.from_numpy(np.asarray(weights["encoder.pre_encode.out.bias"], dtype=np.float32))
+            )
+            self.register_buffer(
+                "joint_enc_w", torch.from_numpy(np.asarray(weights["joint.enc.weight"], dtype=np.float32))
+            )
+            self.register_buffer(
+                "joint_enc_b", torch.from_numpy(np.asarray(weights["joint.enc.bias"], dtype=np.float32))
+            )
+            self.register_buffer(
+                "joint_out_w", torch.from_numpy(np.asarray(weights["joint.joint_net.2.weight"], dtype=np.float32))
+            )
+            self.register_buffer(
+                "joint_out_b", torch.from_numpy(np.asarray(weights["joint.joint_net.2.bias"], dtype=np.float32))
+            )
 
             for i in range(LAYERS):
                 p = f"encoder.layers.{i}."
@@ -1626,10 +2223,14 @@ def build_torch_modules():
                     "pos_v": np.asarray(weights[p + "self_attn.pos_bias_v"], dtype=np.float32).reshape(HEADS, HEAD_DIM),
                     "conv_nw": weights[p + "norm_conv.weight"],
                     "conv_nb": weights[p + "norm_conv.bias"],
-                    "pw1_w": np.asarray(weights[p + "conv.pointwise_conv1.weight"], dtype=np.float32).reshape(2 * D_MODEL, D_MODEL),
+                    "pw1_w": np.asarray(weights[p + "conv.pointwise_conv1.weight"], dtype=np.float32).reshape(
+                        2 * D_MODEL, D_MODEL
+                    ),
                     "dw_w": dw_w.reshape(D_MODEL, 1, KERNEL),
                     "dw_b": dw_b,
-                    "pw2_w": np.asarray(weights[p + "conv.pointwise_conv2.weight"], dtype=np.float32).reshape(D_MODEL, D_MODEL),
+                    "pw2_w": np.asarray(weights[p + "conv.pointwise_conv2.weight"], dtype=np.float32).reshape(
+                        D_MODEL, D_MODEL
+                    ),
                     "ff2_nw": weights[p + "norm_feed_forward2.weight"],
                     "ff2_nb": weights[p + "norm_feed_forward2.bias"],
                     "ff2_w1": weights[p + "feed_forward2.linear1.weight"],
@@ -1652,7 +2253,7 @@ def build_torch_modules():
             pos = relative_positions_torch(t_len, x.device, x.dtype)
             vm3 = valid_mask.unsqueeze(-1) if valid_mask is not None else None
             for i in range(LAYERS):
-                g = lambda name: getattr(self, f"l{i}_{name}")  # noqa: E731
+                g = lambda name, _i=i: getattr(self, f"l{_i}_{name}")  # noqa: E731
                 h1 = plain_layer_norm_torch(x, g("ff1_nw"), g("ff1_nb"))
                 x = x + F.linear(F.silu(F.linear(h1, g("ff1_w1"))), g("ff1_w2"))
 
@@ -1738,29 +2339,113 @@ def build_torch_modules():
                 ).astype(np.float32)
                 blk = nn.ParameterDict(
                     {
-                        "ff1_nw": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_feed_forward1.weight"], dtype=np.float32))),
-                        "ff1_nb": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_feed_forward1.bias"], dtype=np.float32))),
-                        "ff1_w1": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "feed_forward1.linear1.weight"], dtype=np.float32))),
-                        "ff1_w2": nn.Parameter(torch.from_numpy(np.ascontiguousarray(np.asarray(weights[p + "feed_forward1.linear2.weight"], dtype=np.float32) * 0.5))),
-                        "att_nw": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_self_att.weight"], dtype=np.float32))),
-                        "att_nb": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_self_att.bias"], dtype=np.float32))),
+                        "ff1_nw": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "norm_feed_forward1.weight"], dtype=np.float32)
+                            )
+                        ),
+                        "ff1_nb": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "norm_feed_forward1.bias"], dtype=np.float32)
+                            )
+                        ),
+                        "ff1_w1": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "feed_forward1.linear1.weight"], dtype=np.float32)
+                            )
+                        ),
+                        "ff1_w2": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(
+                                    np.asarray(weights[p + "feed_forward1.linear2.weight"], dtype=np.float32) * 0.5
+                                )
+                            )
+                        ),
+                        "att_nw": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "norm_self_att.weight"], dtype=np.float32)
+                            )
+                        ),
+                        "att_nb": nn.Parameter(
+                            torch.from_numpy(np.ascontiguousarray(weights[p + "norm_self_att.bias"], dtype=np.float32))
+                        ),
                         "qkv_w": nn.Parameter(torch.from_numpy(np.ascontiguousarray(qkv))),
-                        "att_out_w": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "self_attn.linear_out.weight"], dtype=np.float32))),
-                        "pos_w": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "self_attn.linear_pos.weight"], dtype=np.float32))),
-                        "pos_u": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "self_attn.pos_bias_u"], dtype=np.float32).reshape(HEADS, HEAD_DIM))),
-                        "pos_v": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "self_attn.pos_bias_v"], dtype=np.float32).reshape(HEADS, HEAD_DIM))),
-                        "conv_nw": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_conv.weight"], dtype=np.float32))),
-                        "conv_nb": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_conv.bias"], dtype=np.float32))),
-                        "pw1_w": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "conv.pointwise_conv1.weight"], dtype=np.float32).reshape(2 * D_MODEL, D_MODEL))),
-                        "dw_w": nn.Parameter(torch.from_numpy(np.ascontiguousarray(dw_w.reshape(D_MODEL, KERNEL), dtype=np.float32))),
+                        "att_out_w": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "self_attn.linear_out.weight"], dtype=np.float32)
+                            )
+                        ),
+                        "pos_w": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "self_attn.linear_pos.weight"], dtype=np.float32)
+                            )
+                        ),
+                        "pos_u": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "self_attn.pos_bias_u"], dtype=np.float32).reshape(
+                                    HEADS, HEAD_DIM
+                                )
+                            )
+                        ),
+                        "pos_v": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "self_attn.pos_bias_v"], dtype=np.float32).reshape(
+                                    HEADS, HEAD_DIM
+                                )
+                            )
+                        ),
+                        "conv_nw": nn.Parameter(
+                            torch.from_numpy(np.ascontiguousarray(weights[p + "norm_conv.weight"], dtype=np.float32))
+                        ),
+                        "conv_nb": nn.Parameter(
+                            torch.from_numpy(np.ascontiguousarray(weights[p + "norm_conv.bias"], dtype=np.float32))
+                        ),
+                        "pw1_w": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(
+                                    weights[p + "conv.pointwise_conv1.weight"], dtype=np.float32
+                                ).reshape(2 * D_MODEL, D_MODEL)
+                            )
+                        ),
+                        "dw_w": nn.Parameter(
+                            torch.from_numpy(np.ascontiguousarray(dw_w.reshape(D_MODEL, KERNEL), dtype=np.float32))
+                        ),
                         "dw_b": nn.Parameter(torch.from_numpy(np.ascontiguousarray(dw_b, dtype=np.float32))),
-                        "pw2_w": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "conv.pointwise_conv2.weight"], dtype=np.float32).reshape(D_MODEL, D_MODEL))),
-                        "ff2_nw": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_feed_forward2.weight"], dtype=np.float32))),
-                        "ff2_nb": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_feed_forward2.bias"], dtype=np.float32))),
-                        "ff2_w1": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "feed_forward2.linear1.weight"], dtype=np.float32))),
-                        "ff2_w2": nn.Parameter(torch.from_numpy(np.ascontiguousarray(np.asarray(weights[p + "feed_forward2.linear2.weight"], dtype=np.float32) * 0.5))),
-                        "out_nw": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_out.weight"], dtype=np.float32))),
-                        "out_nb": nn.Parameter(torch.from_numpy(np.ascontiguousarray(weights[p + "norm_out.bias"], dtype=np.float32))),
+                        "pw2_w": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(
+                                    weights[p + "conv.pointwise_conv2.weight"], dtype=np.float32
+                                ).reshape(D_MODEL, D_MODEL)
+                            )
+                        ),
+                        "ff2_nw": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "norm_feed_forward2.weight"], dtype=np.float32)
+                            )
+                        ),
+                        "ff2_nb": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "norm_feed_forward2.bias"], dtype=np.float32)
+                            )
+                        ),
+                        "ff2_w1": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(weights[p + "feed_forward2.linear1.weight"], dtype=np.float32)
+                            )
+                        ),
+                        "ff2_w2": nn.Parameter(
+                            torch.from_numpy(
+                                np.ascontiguousarray(
+                                    np.asarray(weights[p + "feed_forward2.linear2.weight"], dtype=np.float32) * 0.5
+                                )
+                            )
+                        ),
+                        "out_nw": nn.Parameter(
+                            torch.from_numpy(np.ascontiguousarray(weights[p + "norm_out.weight"], dtype=np.float32))
+                        ),
+                        "out_nb": nn.Parameter(
+                            torch.from_numpy(np.ascontiguousarray(weights[p + "norm_out.bias"], dtype=np.float32))
+                        ),
                     }
                 )
                 self.layers.append(blk)
@@ -1822,7 +2507,11 @@ def build_torch_modules():
                 eff_attn_mask = rc_mask if eff_attn_mask is None else (eff_attn_mask + rc_mask)
 
             pad_half = (KERNEL - 1) // 2
-            max_k = KERNEL if right_context_frames is None else min(KERNEL, pad_half + 1 + max(0, int(right_context_frames)))
+            max_k = (
+                KERNEL
+                if right_context_frames is None
+                else min(KERNEL, pad_half + 1 + max(0, int(right_context_frames)))
+            )
             if max_k < KERNEL:
                 tap_mask = torch.zeros((1, 1, KERNEL), device=x.device, dtype=x.dtype)
                 tap_mask[:, :, :max_k] = 1.0
@@ -1903,11 +2592,11 @@ def build_torch_modules():
                 out[p + "self_attn.linear_v.weight"] = qkv[2 * D_MODEL : 3 * D_MODEL].copy()
                 out[p + "self_attn.linear_out.weight"] = blk["att_out_w"].detach().cpu().float().numpy()
                 out[p + "self_attn.linear_pos.weight"] = blk["pos_w"].detach().cpu().float().numpy()
-                out[p + "self_attn.pos_bias_u"] = blk["pos_u"].detach().cpu().float().numpy().reshape(
-                    out[p + "self_attn.pos_bias_u"].shape
+                out[p + "self_attn.pos_bias_u"] = (
+                    blk["pos_u"].detach().cpu().float().numpy().reshape(out[p + "self_attn.pos_bias_u"].shape)
                 )
-                out[p + "self_attn.pos_bias_v"] = blk["pos_v"].detach().cpu().float().numpy().reshape(
-                    out[p + "self_attn.pos_bias_v"].shape
+                out[p + "self_attn.pos_bias_v"] = (
+                    blk["pos_v"].detach().cpu().float().numpy().reshape(out[p + "self_attn.pos_bias_v"].shape)
                 )
                 out[p + "norm_conv.weight"] = blk["conv_nw"].detach().cpu().float().numpy()
                 out[p + "norm_conv.bias"] = blk["conv_nb"].detach().cpu().float().numpy()
@@ -1980,9 +2669,18 @@ def build_predictor_runner(head_weights: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "embed_w": np.ascontiguousarray(head_weights["decoder.prediction.embed.weight"], dtype=np.float32),
-        "wx": [np.ascontiguousarray(head_weights[f"decoder.prediction.dec_rnn.lstm.{i}.Wx"], dtype=np.float32) for i in range(2)],
-        "wh": [np.ascontiguousarray(head_weights[f"decoder.prediction.dec_rnn.lstm.{i}.Wh"], dtype=np.float32) for i in range(2)],
-        "b": [np.ascontiguousarray(head_weights[f"decoder.prediction.dec_rnn.lstm.{i}.bias"], dtype=np.float32) for i in range(2)],
+        "wx": [
+            np.ascontiguousarray(head_weights[f"decoder.prediction.dec_rnn.lstm.{i}.Wx"], dtype=np.float32)
+            for i in range(2)
+        ],
+        "wh": [
+            np.ascontiguousarray(head_weights[f"decoder.prediction.dec_rnn.lstm.{i}.Wh"], dtype=np.float32)
+            for i in range(2)
+        ],
+        "b": [
+            np.ascontiguousarray(head_weights[f"decoder.prediction.dec_rnn.lstm.{i}.bias"], dtype=np.float32)
+            for i in range(2)
+        ],
         "pred_w": np.ascontiguousarray(head_weights["joint.pred.weight"], dtype=np.float32),
         "pred_b": np.ascontiguousarray(head_weights["joint.pred.bias"], dtype=np.float32),
         "out_w": np.ascontiguousarray(head_weights["joint.joint_net.2.weight"], dtype=np.float32),
@@ -2060,7 +2758,9 @@ def run_self_tests() -> None:
         m = np.max(x, axis=-1, keepdims=True)
         return m + np.log(np.sum(np.exp(x - m), axis=-1, keepdims=True))
 
-    def _ref_tdt_np(tok: np.ndarray, dur: np.ndarray, y: np.ndarray, blank_id: int) -> tuple[float, np.ndarray, np.ndarray]:
+    def _ref_tdt_np(
+        tok: np.ndarray, dur: np.ndarray, y: np.ndarray, blank_id: int
+    ) -> tuple[float, np.ndarray, np.ndarray]:
         tok64 = tok.astype(np.float64)
         dur64 = dur.astype(np.float64)
         t_l, u1, _ = tok64.shape
@@ -2100,12 +2800,18 @@ def run_self_tests() -> None:
         gl = np.zeros((t_l, u1, 5), dtype=np.float64)
         for t in range(t_l):
             if u_l > 0:
-                gl[t, :u_l, 0] = np.exp(np.minimum(alpha[t, :u_l] + log_p_y[t, :] + log_p_dur[t, :u_l, 0] + beta[t, 1:] - log_z, 0.0))
+                gl[t, :u_l, 0] = np.exp(
+                    np.minimum(alpha[t, :u_l] + log_p_y[t, :] + log_p_dur[t, :u_l, 0] + beta[t, 1:] - log_z, 0.0)
+                )
             for dp in range(1, 5):
                 tn = min(t_l, t + dp)
-                gb[t, :, dp - 1] = np.exp(np.minimum(alpha[t, :] + log_p_blank[t, :] + log_p_dur_pos[t, :, dp - 1] + beta[tn, :] - log_z, 0.0))
+                gb[t, :, dp - 1] = np.exp(
+                    np.minimum(alpha[t, :] + log_p_blank[t, :] + log_p_dur_pos[t, :, dp - 1] + beta[tn, :] - log_z, 0.0)
+                )
                 if u_l > 0:
-                    gl[t, :u_l, dp] = np.exp(np.minimum(alpha[t, :u_l] + log_p_y[t, :] + log_p_dur[t, :u_l, dp] + beta[tn, 1:] - log_z, 0.0))
+                    gl[t, :u_l, dp] = np.exp(
+                        np.minimum(alpha[t, :u_l] + log_p_y[t, :] + log_p_dur[t, :u_l, dp] + beta[tn, 1:] - log_z, 0.0)
+                    )
         occ_b = np.sum(gb, axis=-1)
         occ_l = np.sum(gl, axis=-1)
         gt = (occ_b + occ_l)[:, :, None] * p_tok
@@ -2116,7 +2822,10 @@ def run_self_tests() -> None:
         gd[:, :, 1:] += occ_b[:, :, None] * p_dur_pos - gb
         return -log_z, gt.astype(np.float32), gd.astype(np.float32)
 
-    for u_case, y_arr in (("U=5", np.array([3, 14, 7, 29, 41], dtype=np.int32)), ("U=0", np.empty((0,), dtype=np.int32))):
+    for u_case, y_arr in (
+        ("U=5", np.array([3, 14, 7, 29, 41], dtype=np.int32)),
+        ("U=0", np.empty((0,), dtype=np.int32)),
+    ):
         t_test = 13
         v1_test = 65
         blank_test = 64
@@ -2289,8 +2998,15 @@ if modal is not None:
         done_manifest = out_dir / "stratum_manifest.json"
         if done_manifest.is_file():
             cached = json.loads(done_manifest.read_text(encoding="utf-8"))
-            if len(cached.get("train_clips", [])) >= int(total_quota * 0.85) and len(cached.get("val_clips", [])) >= val_quota:
-                print(f"[train-worker:{lang}] Reusing cached stratum ({len(cached['train_clips'])} train, {len(cached['val_clips'])} val)", flush=True)
+            if (
+                len(cached.get("train_clips", [])) >= int(total_quota * 0.85)
+                and len(cached.get("val_clips", [])) >= val_quota
+            ):
+                print(
+                    f"[train-worker:{lang}] Reusing cached stratum "
+                    f"({len(cached['train_clips'])} train, {len(cached['val_clips'])} val)",
+                    flush=True,
+                )
                 return cached
 
         if out_dir.exists():
@@ -2342,7 +3058,22 @@ if modal is not None:
                     out_p = Path(td) / "out.wav"
                     in_p.write_bytes(audio_bytes)
                     proc = subprocess.run(
-                        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(in_p), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", str(out_p)],
+                        [
+                            "ffmpeg",
+                            "-nostdin",
+                            "-v",
+                            "error",
+                            "-y",
+                            "-i",
+                            str(in_p),
+                            "-ac",
+                            "1",
+                            "-ar",
+                            str(RATE),
+                            "-c:a",
+                            "pcm_s16le",
+                            str(out_p),
+                        ],
                         capture_output=True,
                         check=False,
                     )
@@ -2447,7 +3178,9 @@ if modal is not None:
                 names = set(pf.schema_arrow.names)
                 if tcol not in names or "audio" not in names:
                     continue
-                id_cols = [c for c in ("id", "audio_id", "client_id", "path", "file_id", "segment_id") if c in names][:2]
+                id_cols = [c for c in ("id", "audio_id", "client_id", "path", "file_id", "segment_id") if c in names][
+                    :2
+                ]
                 meta = pf.read(columns=[tcol, *id_cols])
                 texts = meta[tcol].to_pylist()
                 id_lists = [meta[c].to_pylist() for c in id_cols]
@@ -2683,7 +3416,7 @@ if modal is not None:
         with ThreadPoolExecutor(max_workers=64) as pool:
             loaded_wavs = list(pool.map(_read_pcm16, all_wav_paths))
         n_tr = len(train_candidates)
-        for (lg, rec, y_gt), audio in zip(train_candidates, loaded_wavs[:n_tr]):
+        for (lg, rec, y_gt), audio in zip(train_candidates, loaded_wavs[:n_tr], strict=True):
             idx = len(train_records)
             train_records.append(
                 {
@@ -2695,7 +3428,7 @@ if modal is not None:
                 }
             )
             by_lang_indices.setdefault(lg, []).append(idx)
-        for (lg, rec, y_gt), audio in zip(val_candidates, loaded_wavs[n_tr:]):
+        for (lg, rec, y_gt), audio in zip(val_candidates, loaded_wavs[n_tr:], strict=True):
             mel = compute_mel_np(frame_piece_samples(audio), fb_np, win_np)
             with torch.no_grad():
                 sub_cpu = teacher.stem(torch.from_numpy(mel[None, :, :]).to(device)).cpu()
@@ -2709,8 +3442,9 @@ if modal is not None:
                 }
             )
 
+        lang_counts = {k: len(v) for k, v in by_lang_indices.items()}
         print(
-            f"[h100] Loaded {len(train_records)} human train clips + {len(val_records)} val clips across { {k: len(v) for k, v in by_lang_indices.items()} }",
+            f"[h100] Loaded {len(train_records)} human train clips + {len(val_records)} val clips across {lang_counts}",
             flush=True,
         )
         babble_pool = [r["audio"] for r in train_records[::4]][:512]
@@ -2857,7 +3591,9 @@ if modal is not None:
         rng = np.random.default_rng(20261208)
         ema_decay = 0.996
         kl_temp = 1.5
-        must_toks_gpu = torch.tensor([BLANK_ID, TOK_QUESTION, TOK_DOT, TOK_COMMA, TOK_EXCLAM], device=device, dtype=torch.int64)
+        must_toks_gpu = torch.tensor(
+            [BLANK_ID, TOK_QUESTION, TOK_DOT, TOK_COMMA, TOK_EXCLAM], device=device, dtype=torch.int64
+        )
         top_k = 64
         top_k_rem = top_k - int(must_toks_gpu.numel())
         free_mask_gpu = torch.ones((VOCAB + 1,), device=device, dtype=torch.bool)
@@ -2987,7 +3723,7 @@ if modal is not None:
                     sw = np.where(st_arr >= f_lo, np.float32(3.0), np.float32(1.0))
                 else:
                     y_gt = y_gt_list[b_i]
-                    # Terminal-punctuation conflict masking: never let teacher KL fight ground-truth human '?' / '.' / '!'
+                    # Terminal-punctuation conflict masking: never fight ground-truth human '?' / '.' / '!'
                     gt_term = next((int(tk) for tk in reversed(y_gt.tolist()) if int(tk) in TERMINAL_PUNCT_TOKS), None)
                     if gt_term is not None:
                         for k_s in range(st_tok_i32.size):
@@ -3170,8 +3906,8 @@ if modal is not None:
             if step % 50 == 0:
                 dt = time.time() - t_loop
                 print(
-                    f"[h100] step {step:04d}/{total_steps} | loss={running_loss/50:.4f} "
-                    f"(kl={running_kl/50:.4f}, tdt={running_tdt/50:.4f}) | lr_mult={lr_mult:.3f} | {dt:.1f}s/50st",
+                    f"[h100] step {step:04d}/{total_steps} | loss={running_loss / 50:.4f} "
+                    f"(kl={running_kl / 50:.4f}, tdt={running_tdt / 50:.4f}) | lr_mult={lr_mult:.3f} | {dt:.1f}s/50st",
                     flush=True,
                 )
                 running_loss = 0.0
@@ -3195,7 +3931,10 @@ if modal is not None:
                         best_score = float(v_metrics["composite_score"])
                         best_step = step
                         best_state = {k: v.detach().cpu().clone() for k, v in ema_shadow.items()}
-                        print(f"[h100] *** New best EMA checkpoint at step {step} (score={best_score:.4f}) ***", flush=True)
+                        print(
+                            f"[h100] *** New best EMA checkpoint at step {step} (score={best_score:.4f}) ***",
+                            flush=True,
+                        )
                     for name, p in student.named_parameters():
                         p.copy_(live_backup[name])
                     student.refresh_q4_centroids()
@@ -3230,7 +3969,10 @@ if modal is not None:
         }
         (run_dir / "training_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         vol.commit()
-        print(f"[h100] Finished run_id={run_id} in {report['elapsed_s']}s -> best_step={best_step}, sha256={out_sha}", flush=True)
+        print(
+            f"[h100] Finished run_id={run_id} in {report['elapsed_s']}s -> best_step={best_step}, sha256={out_sha}",
+            flush=True,
+        )
         return report
 
 
@@ -3250,12 +3992,23 @@ def _build_train_worker_specs(scale: float = 1.0) -> list[dict[str, Any]]:
             {"repo": "google/fleurs", "config": fleurs_cfg[lang], "text_col": "raw_transcription", "max_shards": 8},
             {"repo": "fixie-ai/common_voice_17_0", "config": lang, "text_col": "sentence", "max_shards": 28},
             {"repo": "facebook/voxpopuli", "config": lang, "text_col": "raw_text", "max_shards": 14},
-            {"repo": "fixie-ai/common_voice_17_0", "config": lang, "text_col": "sentence", "max_shards": 65, "only_questions": True},
+            {
+                "repo": "fixie-ai/common_voice_17_0",
+                "config": lang,
+                "text_col": "sentence",
+                "max_shards": 65,
+                "only_questions": True,
+            },
         ]
         if lang == "en":
             sources.insert(
                 2,
-                {"repo": "distil-whisper/earnings22", "config": "chunked", "text_col": "transcription", "max_shards": 10},
+                {
+                    "repo": "distil-whisper/earnings22",
+                    "config": "chunked",
+                    "text_col": "transcription",
+                    "max_shards": 10,
+                },
             )
         specs.append(
             {
@@ -3357,7 +4110,10 @@ def _sync_base_model_to_volume() -> None:
         if fname in existing:
             print(f"[modal-sync] base_model/{fname} already present on {VOLUME_NAME}", flush=True)
             continue
-        print(f"[modal-sync] Uploading {src} ({src.stat().st_size / 1e6:.1f} MB) -> {VOLUME_NAME}:base_model/{fname} ...", flush=True)
+        print(
+            f"[modal-sync] Uploading {src} ({src.stat().st_size / 1e6:.1f} MB) -> {VOLUME_NAME}:base_model/{fname} ...",
+            flush=True,
+        )
         subprocess.run(
             ["uvx", "modal", "volume", "put", "--force", VOLUME_NAME, str(src), f"base_model/{fname}"],
             check=True,
@@ -3366,9 +4122,21 @@ def _sync_base_model_to_volume() -> None:
     if not lut_dir.is_dir():
         raise FileNotFoundError(f"Missing M4 Max silicon vectors directory: {lut_dir}")
     for lut_file in sorted(lut_dir.glob("*.npz")):
-        print(f"[modal-sync] Uploading silicon LUT {lut_file.name} -> {VOLUME_NAME}:base_model/luts/{lut_file.name}", flush=True)
+        print(
+            f"[modal-sync] Uploading silicon LUT {lut_file.name} -> {VOLUME_NAME}:base_model/luts/{lut_file.name}",
+            flush=True,
+        )
         subprocess.run(
-            ["uvx", "modal", "volume", "put", "--force", VOLUME_NAME, str(lut_file), f"base_model/luts/{lut_file.name}"],
+            [
+                "uvx",
+                "modal",
+                "volume",
+                "put",
+                "--force",
+                VOLUME_NAME,
+                str(lut_file),
+                f"base_model/luts/{lut_file.name}",
+            ],
             check=True,
         )
 
@@ -3402,7 +4170,10 @@ if modal is not None:
         strata_manifests = list(extract_train_stratum_worker.map(specs, kwargs={"disallow": disallow}))
         tot_tr = sum(len(s["train_clips"]) for s in strata_manifests)
         tot_val = sum(len(s["val_clips"]) for s in strata_manifests)
-        print(f"[modal-retrain] Corpus ready: {tot_tr} train clips + {tot_val} val clips. Launching H100 trainer ...", flush=True)
+        print(
+            f"[modal-retrain] Corpus ready: {tot_tr} train clips + {tot_val} val clips. Launching H100 trainer ...",
+            flush=True,
+        )
 
         report = train_parakeet_h100.remote(
             strata_manifests,
@@ -3425,7 +4196,17 @@ if modal is not None:
         dl_cmd = (
             [modal_bin, "volume", "get", "--force", VOLUME_NAME, report["model_remote_path"], str(dst_st)]
             if modal_bin
-            else [sys.executable, "-m", "modal", "volume", "get", "--force", VOLUME_NAME, report["model_remote_path"], str(dst_st)]
+            else [
+                sys.executable,
+                "-m",
+                "modal",
+                "volume",
+                "get",
+                "--force",
+                VOLUME_NAME,
+                report["model_remote_path"],
+                str(dst_st),
+            ]
         )
         subprocess.run(dl_cmd, check=True)
         dl_sha = hashlib.sha256(dst_st.read_bytes()).hexdigest()

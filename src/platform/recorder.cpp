@@ -61,7 +61,7 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     while (buf_peak > cur && !r.peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
     }
     if (r.on_level_ && n > 0)
-        r.on_level_(float(std::sqrt(sum_sq / double(n))));
+        r.on_level_(r.on_level_ctx_, float(std::sqrt(sum_sq / double(n))));
     if (r.recording_.load(std::memory_order_acquire))
         AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
 }

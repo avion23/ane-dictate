@@ -335,7 +335,7 @@ const Biquad hpf_80hz = [] {
 }();
 } // namespace
 
-float HighPassFilter::process(double x) {
+float HighPassFilter::process(double x) noexcept DICTATE_NONBLOCKING {
     const Biquad &c = hpf_80hz;
     const double y = c.b0 * x + z1_;
     z1_ = c.b1 * x - c.a1 * y + z2_;
@@ -343,6 +343,8 @@ float HighPassFilter::process(double x) {
     const double gain = seen_ < fade_in_samples ? double(seen_) / double(fade_in_samples) : 1.0;
     if (seen_ < fade_in_samples)
         ++seen_;
-    return float(std::clamp(y * gain, -1.0, 1.0));
+    const double scaled = y * gain;
+    const double clamped = scaled < -1.0 ? -1.0 : (scaled > 1.0 ? 1.0 : scaled);
+    return float(clamped);
 }
 } // namespace dictate

@@ -27,7 +27,11 @@ class Recorder {
     mutable SpscSampleRing ring_;
     mutable SampleWindow samples_; // consumer thread only
     std::shared_ptr<WakeSignal> wake_;
-    std::function<void(float)> on_level_;
+  public:
+    using LevelCallback = void (*)(void *ctx, float rms) noexcept DICTATE_NONBLOCKING;
+  private:
+    LevelCallback on_level_ = nullptr;
+    void *on_level_ctx_ = nullptr;
     HighPassFilter filter_; // AudioQueue callback thread only
     static constexpr size_t no_waiter = ~size_t(0);
     std::atomic<size_t> produced_{0};
@@ -48,10 +52,17 @@ class Recorder {
 
     const std::shared_ptr<WakeSignal> &wake_signal() const { return wake_; }
 
-    // Optional real-time RMS callback (invoked on the AudioQueue thread every ~20 ms); set before start().
-    void set_level_callback(std::function<void(float)> cb) { on_level_ = std::move(cb); }
+    // Optional real-time RMS callback (invoked on the AudioQueue RT thread; statically verified nonblocking).
+    void set_level_callback(LevelCallback cb, void *ctx = nullptr) noexcept DICTATE_NONBLOCKING {
+        on_level_ = cb;
+        on_level_ctx_ = ctx;
+    }
+    void clear_level_callback() noexcept DICTATE_NONBLOCKING {
+        on_level_ = nullptr;
+        on_level_ctx_ = nullptr;
+    }
     // Peak |sample| observed since the most recent start().
-    float peak() const { return peak_.load(std::memory_order_relaxed); }
+    float peak() const noexcept DICTATE_NONBLOCKING { return peak_.load(std::memory_order_relaxed); }
 
     // Throws std::runtime_error if already recording or the input queue cannot start.
     void start(SampleWindow::Mode mode = SampleWindow::Mode::unbounded);

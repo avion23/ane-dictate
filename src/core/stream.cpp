@@ -343,9 +343,21 @@ bool same_word(std::string_view a, std::string_view b) {
     const auto sa = stem(a), sb = stem(b);
     if (sa.empty() && sb.empty())
         return a == b;
-    return sa.size() == sb.size() && std::equal(sa.begin(), sa.end(), sb.begin(), [](char x, char y) {
-               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
-           });
+    const auto eq_ci = [](std::string_view x, std::string_view y) {
+        return x.size() == y.size() && std::equal(x.begin(), x.end(), y.begin(), [](char cx, char cy) {
+                   return std::tolower(static_cast<unsigned char>(cx)) == std::tolower(static_cast<unsigned char>(cy));
+               });
+    };
+    const auto fold_title = [&](std::string_view s) -> std::string_view {
+        if (eq_ci(s, "mr"))
+            return "mister";
+        if (eq_ci(s, "mrs"))
+            return "missus";
+        if (eq_ci(s, "dr"))
+            return "doctor";
+        return s;
+    };
+    return eq_ci(fold_title(sa), fold_title(sb));
 }
 
 std::string commit(Agreement &state, const std::vector<Word> &words, size_t hold_words, size_t min_runs) {

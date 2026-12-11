@@ -13,9 +13,9 @@ Keeping the streaming state machine, pause gating, and sample window math pure C
   - Window length capped at `window_limit = 22 s` (`timed_window_limit = 7.0 s` + anchor context) with inter-word quiet-point trimming.
 - **Explicit buffer ownership ([`sample_window.hpp`](sample_window.hpp)):**
   - `SampleWindow::Mode` (`unbounded` vs `sliding_window`): removes the artificial 5-minute `max_record_samples` cap for socket `START`/`STOP` recordings while keeping live dictation memory bounded by `sliding_window`.
-- **Single audio constant source ([`audio_constants.hpp`](audio_constants.hpp)):** Shares `16 kHz` `sample_rate`, `100 ms` `live_tick_ms`, `-60 dBFS` `speech_gate_rms`, and `60 s` `window_cap_samples` identically with iOS.
+- **Single audio constant source ([`audio_constants.hpp`](audio_constants.hpp)):** Shares `16 kHz` `sample_rate`, `80 ms` `live_tick_ms` (`1` FastConformer `8×` frame), `-60 dBFS` `speech_gate_rms`, and `60 s` `window_cap_samples` identically with iOS.
 
 ## Constraints & Invariants
 - **Pure C++ standard library only:** `audio_io.cpp`, `stream.cpp`, and headers compiled by `ane-dictate-ios` must contain zero macOS-only APIs (`AppKit`, `AudioToolbox`).
 - **Typed text is append-only:** `Agreement` and `LiveStream` never emit synthetic Backspaces.
-- **Active-language bitmask ([`types.hpp`](types.hpp)):** `LanguageMask` (`32`-bit bitset over all `25` Parakeet European languages, supporting `auto`, BCP-47 tags, and comma-separated lists like `en,de,es,pt,ru`) keeps all 8,192 pieces under `auto` and restricts vocabulary decoding exclusively to active scripts/orthographies when a subset is selected.
+- **Active-language bitmask ([`types.hpp`](types.hpp)):** `LanguageMask` (`32`-bit bitset over all `30` supported ISO 639-1 languages — `25` Parakeet European languages + `ar, ja, ko, vi, zh` for Cohere Transcribe 2.0) keeps all pieces active under `auto`, locks Cohere's 6-token prompt when a single language is selected (or uses `<|unklang|>` for code-switching), and masks inactive Parakeet scripts/diacritics when a subset is active.

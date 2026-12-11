@@ -1,6 +1,6 @@
 # Cohere Transcribe 2.0 (`cohere_asr_v2`) ANE Mixed-Precision & Quantization-Healing Architecture
 
-This document specifies the first-principles integration of **`CohereLabs/cohere-transcribe-2.0`** (`2.0B`, Apache-2.0) and **`cohere-transcribe-2.0-nano`** (`0.45B`, Apache-2.0) across [`python/ane_weights/cohere/`](../python/ane_weights/cohere/) and [`export/cohere_coreml.py`](../export/cohere_coreml.py).
+This document specifies the first-principles integration of **`CohereLabs/cohere-transcribe-2.0`** (`2.0B`, Apache-2.0) and **`cohere-transcribe-2.0-nano`** (`0.45B`, Apache-2.0) across [`src/asr/cohere/`](../src/asr/cohere/), [`python/ane_weights/cohere/`](../python/ane_weights/cohere/), and [`export/cohere_coreml.py`](../export/cohere_coreml.py).
 
 ---
 
@@ -12,7 +12,7 @@ This document specifies the first-principles integration of **`CohereLabs/cohere
 |---|---|---|---|---:|
 | `preprocessor.featurizer.*` + `encoder.pre_encode.*` | `FRONTEND_HEAD` | `FP16` (`FP32` acc) | CPU Accelerate (`16 kHz` -> `128`-Mel -> `8x` Conv2D) | `10.8 MB` / `6.6 MB` |
 | `encoder.layers.{0, N-2, N-1}` linears | `ENCODER_BOUNDARY` | `Q8_CHANNEL` | CoreML ANE (`encoder_s0` / `encoder_s1`) | `125.9 MB` / `45.3 MB` |
-| `encoder.layers.{1..N-3}` SwiGLU + QKVO + PW1/2 | `ENCODER_BODY` | **`W4_LUT`** (group-32, 16-entry FP16 LUT) | CoreML ANE (`2 x 24L` chained `.mlmodelc`) | **`944.1 MB`** / **`158.6 MB`** |
+| `encoder.layers.{1..N-3}` SwiGLU + QKVO + PW1/2 | `ENCODER_BODY` | **`W4_LUT`** (iOS) / **`Q8_CHANNEL`** (Mac) | CoreML ANE (`3 x 16L` zero-copy chained `.mlmodelc` for `2.0B`; `1 x 24L` for `Nano`) | **`944.1 MB`** / **`158.6 MB`** |
 | `RMSNorm`, `q_norm`/`k_norm`, BN-folded `depthwise_conv` | `ENCODER_NORM_CONV` | `FP16` | CoreML ANE (in-graph) | `1.4 MB` / `0.4 MB` |
 | `aux_ctc.heads.8` + `aux_ctc.boundary_head` + `encoder_bridge` | `ALIGNMENT_HEAD` / `BRIDGE_HEAD` | `Q8_CHANNEL` (CTC) + `FP16` (WB & bridge) | CPU / ANE epilogue (`10 ms` word timestamps) | `24.6 MB` / `15.5 MB` |
 | `transf_decoder._decoder.layers.{0..7}` GQA + SwiGLU | `DECODER_BODY` | `Q8_CHANNEL` (Mac) / `W4_LUT` (iOS) | CPU NEON `simd::gemv8` (`int8_gemv.cpp`) | `134.2 MB` / `67.1 MB` |

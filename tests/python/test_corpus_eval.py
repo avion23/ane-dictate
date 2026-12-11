@@ -490,9 +490,23 @@ def test_locked_manifest_sha256_verification_and_multilingual_slices(
     clips_meta = []
     hyps: dict[str, str] = {}
     samples_spec = [
-        ("000000_en_q", "en", "You already pushed the hotfix?", True, "rising_declarative", "You already pushed the hotfix?"),
+        (
+            "000000_en_q",
+            "en",
+            "You already pushed the hotfix?",
+            True,
+            "rising_declarative",
+            "You already pushed the hotfix?",
+        ),
         ("000001_it_q", "it", "Dove hai messo le chiavi?", True, "wh_or_inverted", "Dove hai messo le chiavi."),
-        ("000002_cs", "de+en", "Das Software Update läuft auf dem Server.", False, "none", "Das Software Update läuft auf dem Server."),
+        (
+            "000002_cs",
+            "de+en",
+            "Das Software Update läuft auf dem Server.",
+            False,
+            "none",
+            "Das Software Update läuft auf dem Server.",
+        ),
     ]
     for stem, lang, ref, is_q, subtype, hyp in samples_spec:
         raw_wav = _wav_bytes(1.0)

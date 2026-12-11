@@ -543,7 +543,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     }
 };
 
-Hud::Hud() : state_(std::make_shared<State>()) {
+Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -786,18 +786,20 @@ void Hud::set(HudState next, const HudUpdate &update) {
     }
 }
 
-void Hud::set_level(float rms) {
-    if (!state_->visible.load(std::memory_order_relaxed))
+void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
+    State *s = raw_state_;
+    if (!s || !s->visible.load(std::memory_order_relaxed))
         return;
-    state_->latest_rms.store(rms, std::memory_order_relaxed);
-    float cur = state_->peak_rms_since_draw.load(std::memory_order_relaxed);
+    s->latest_rms.store(rms, std::memory_order_relaxed);
+    float cur = s->peak_rms_since_draw.load(std::memory_order_relaxed);
     while (rms > cur &&
-           !state_->peak_rms_since_draw.compare_exchange_weak(cur, rms, std::memory_order_relaxed)) {
+           !s->peak_rms_since_draw.compare_exchange_weak(cur, rms, std::memory_order_relaxed)) {
     }
 }
 
-void Hud::set_decidedness(float decidedness) {
-    state_->decidedness.store(decidedness, std::memory_order_relaxed);
+void Hud::set_decidedness(float decidedness) noexcept DICTATE_NONBLOCKING {
+    if (raw_state_)
+        raw_state_->decidedness.store(decidedness, std::memory_order_relaxed);
 }
 
 void Hud::set_session_active(bool active) {
