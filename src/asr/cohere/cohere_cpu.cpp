@@ -45,7 +45,7 @@ constexpr int conv0_block = 16;
 constexpr int conv0_taps = 10; // 3x3 + bias
 constexpr size_t max_stem_lanes = 4;
 
-float *reserve_buf(std::vector<float> &v, size_t count) {
+template <typename T> T *reserve_buf(std::vector<T> &v, size_t count) {
     if (v.size() < count)
         v.resize(count);
     return v.data();
@@ -53,19 +53,31 @@ float *reserve_buf(std::vector<float> &v, size_t count) {
 
 void silu_inplace(float *buf, size_t len) {
     constexpr size_t chunk_cap = 4096;
-    std::array<float, chunk_cap> neg{};
+    std::array<float, chunk_cap> neg;
+    const float32x4_t vmin = vdupq_n_f32(-40.f);
+    const float32x4_t vmax = vdupq_n_f32(40.f);
+    const float32x4_t vone = vdupq_n_f32(1.f);
     for (size_t off = 0; off < len; off += chunk_cap) {
         const size_t cur = std::min(chunk_cap, len - off);
         float *p = buf + off;
-        for (size_t k = 0; k < cur; ++k) {
+        size_t k = 0;
+        for (; k + 4 <= cur; k += 4) {
+            const float32x4_t nx = vnegq_f32(vld1q_f32(p + k));
+            vst1q_f32(neg.data() + k, vminq_f32(vmaxq_f32(nx, vmin), vmax));
+        }
+        for (; k < cur; ++k) {
             const float x = p[k];
             neg[k] = x < -40.f ? 40.f : (x > 40.f ? -40.f : -x);
         }
         const int cur_i = int(cur);
         vvexpf(neg.data(), neg.data(), &cur_i);
-        for (size_t k = 0; k < cur; ++k) {
-            p[k] = p[k] / (1.f + neg[k]);
+        k = 0;
+        for (; k + 4 <= cur; k += 4) {
+            const float32x4_t d = vaddq_f32(vone, vld1q_f32(neg.data() + k));
+            vst1q_f32(p + k, vdivq_f32(vld1q_f32(p + k), d));
         }
+        for (; k < cur; ++k)
+            p[k] = p[k] / (1.f + neg[k]);
     }
 }
 
@@ -387,14 +399,44 @@ std::string decode_vocab_piece(const std::string &piece) {
     return out;
 }
 
-void rmsnorm_vec(const float *x, const float *w, size_t dim, float eps, float *out) {
-    double sum_sq = 0.0;
-    for (size_t i = 0; i < dim; ++i) {
-        const double v = double(x[i]);
-        sum_sq += v * v;
+double sum_sq_f64_neon(const float *x, size_t dim) {
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+    float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+    size_t i = 0;
+    for (; i + 8 <= dim; i += 8) {
+        const float32x4_t v0 = vld1q_f32(x + i);
+        const float32x4_t v1 = vld1q_f32(x + i + 4);
+        const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(v0));
+        const float64x2_t d1 = vcvt_high_f64_f32(v0);
+        const float64x2_t d2 = vcvt_f64_f32(vget_low_f32(v1));
+        const float64x2_t d3 = vcvt_high_f64_f32(v1);
+        s0 = vfmaq_f64(s0, d0, d0);
+        s1 = vfmaq_f64(s1, d1, d1);
+        s2 = vfmaq_f64(s2, d2, d2);
+        s3 = vfmaq_f64(s3, d3, d3);
     }
+    double sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+    for (; i < dim; ++i) {
+        const double v = double(x[i]);
+        sum += v * v;
+    }
+    return sum;
+}
+
+void rmsnorm_vec(const float *x, const float *w, size_t dim, float eps, float *out) {
+    const double sum_sq = sum_sq_f64_neon(x, dim);
     const float inv_rms = float(1.0 / std::sqrt(sum_sq / double(dim) + double(eps)));
-    for (size_t i = 0; i < dim; ++i)
+    const float32x4_t vinv = vdupq_n_f32(inv_rms);
+    size_t i = 0;
+    for (; i + 16 <= dim; i += 16) {
+        vst1q_f32(out + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i)));
+        vst1q_f32(out + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4)));
+        vst1q_f32(out + i + 8, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv), vld1q_f32(w + i + 8)));
+        vst1q_f32(out + i + 12, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv), vld1q_f32(w + i + 12)));
+    }
+    for (; i + 4 <= dim; i += 4)
+        vst1q_f32(out + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i)));
+    for (; i < dim; ++i)
         out[i] = x[i] * inv_rms * w[i];
 }
 
@@ -402,15 +444,122 @@ void rmsnorm_inplace(float *x, const float *w, size_t dim, float eps) {
     rmsnorm_vec(x, w, dim, eps, x);
 }
 
+float quantize_with_peak_neon(const float *x, int8_t *q, size_t n, float peak) {
+    constexpr float min_peak = 0x1p-100f;
+    if (peak < min_peak) {
+        std::memset(q, 0, n);
+        return 0.f;
+    }
+    const float inv = 127.f / peak;
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    for (size_t i = 0; i < n; i += 16) {
+        const int32x4_t a0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv));
+        const int32x4_t a1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv));
+        const int32x4_t a2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv));
+        const int32x4_t a3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv));
+        const int16x8_t b0 = vcombine_s16(vqmovn_s32(a0), vqmovn_s32(a1));
+        const int16x8_t b1 = vcombine_s16(vqmovn_s32(a2), vqmovn_s32(a3));
+        vst1q_s8(q + i, vcombine_s8(vqmovn_s16(b0), vqmovn_s16(b1)));
+    }
+    return peak / 127.f;
+}
+
+float rmsnorm_and_quantize(const float *x, const float *w, size_t dim, float eps, float *tmp, int8_t *q_out) {
+    const double sum_sq = sum_sq_f64_neon(x, dim);
+    const float inv_rms = float(1.0 / std::sqrt(sum_sq / double(dim) + double(eps)));
+    const float32x4_t vinv = vdupq_n_f32(inv_rms);
+    float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
+    float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
+    for (size_t i = 0; i < dim; i += 16) {
+        const float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
+        const float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4));
+        const float32x4_t y2 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv), vld1q_f32(w + i + 8));
+        const float32x4_t y3 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv), vld1q_f32(w + i + 12));
+        vst1q_f32(tmp + i, y0);
+        vst1q_f32(tmp + i + 4, y1);
+        vst1q_f32(tmp + i + 8, y2);
+        vst1q_f32(tmp + i + 12, y3);
+        m0 = vmaxq_f32(m0, vabsq_f32(y0));
+        m1 = vmaxq_f32(m1, vabsq_f32(y1));
+        m2 = vmaxq_f32(m2, vabsq_f32(y2));
+        m3 = vmaxq_f32(m3, vabsq_f32(y3));
+    }
+    const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    return quantize_with_peak_neon(tmp, q_out, dim, peak);
+}
+
+// Fuses silu(gate) * up + peak scan + symmetric INT8 quantization without intermediate copies or stack buffers.
+float swiglu_and_quantize(const float *gu, size_t d_ffn, float *tmp, int8_t *q_out) {
+    const float *gate = gu;
+    const float *up = gu + d_ffn;
+    const float32x4_t vmin = vdupq_n_f32(-40.f);
+    const float32x4_t vmax = vdupq_n_f32(40.f);
+    const float32x4_t vone = vdupq_n_f32(1.f);
+    for (size_t i = 0; i < d_ffn; i += 16) {
+        vst1q_f32(tmp + i, vminq_f32(vmaxq_f32(vnegq_f32(vld1q_f32(gate + i)), vmin), vmax));
+        vst1q_f32(tmp + i + 4, vminq_f32(vmaxq_f32(vnegq_f32(vld1q_f32(gate + i + 4)), vmin), vmax));
+        vst1q_f32(tmp + i + 8, vminq_f32(vmaxq_f32(vnegq_f32(vld1q_f32(gate + i + 8)), vmin), vmax));
+        vst1q_f32(tmp + i + 12, vminq_f32(vmaxq_f32(vnegq_f32(vld1q_f32(gate + i + 12)), vmin), vmax));
+    }
+    const int n_i = int(d_ffn);
+    vvexpf(tmp, tmp, &n_i);
+    float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
+    float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
+    for (size_t i = 0; i < d_ffn; i += 16) {
+        const float32x4_t y0 =
+            vmulq_f32(vdivq_f32(vld1q_f32(gate + i), vaddq_f32(vone, vld1q_f32(tmp + i))), vld1q_f32(up + i));
+        const float32x4_t y1 = vmulq_f32(
+            vdivq_f32(vld1q_f32(gate + i + 4), vaddq_f32(vone, vld1q_f32(tmp + i + 4))), vld1q_f32(up + i + 4));
+        const float32x4_t y2 = vmulq_f32(
+            vdivq_f32(vld1q_f32(gate + i + 8), vaddq_f32(vone, vld1q_f32(tmp + i + 8))), vld1q_f32(up + i + 8));
+        const float32x4_t y3 = vmulq_f32(
+            vdivq_f32(vld1q_f32(gate + i + 12), vaddq_f32(vone, vld1q_f32(tmp + i + 12))), vld1q_f32(up + i + 12));
+        vst1q_f32(tmp + i, y0);
+        vst1q_f32(tmp + i + 4, y1);
+        vst1q_f32(tmp + i + 8, y2);
+        vst1q_f32(tmp + i + 12, y3);
+        m0 = vmaxq_f32(m0, vabsq_f32(y0));
+        m1 = vmaxq_f32(m1, vabsq_f32(y1));
+        m2 = vmaxq_f32(m2, vabsq_f32(y2));
+        m3 = vmaxq_f32(m3, vabsq_f32(y3));
+    }
+    const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    return quantize_with_peak_neon(tmp, q_out, d_ffn, peak);
+}
+
+void add_inplace_neon(float *dst, const float *src, size_t n) {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+        vst1q_f32(dst + i + 4, vaddq_f32(vld1q_f32(dst + i + 4), vld1q_f32(src + i + 4)));
+        vst1q_f32(dst + i + 8, vaddq_f32(vld1q_f32(dst + i + 8), vld1q_f32(src + i + 8)));
+        vst1q_f32(dst + i + 12, vaddq_f32(vld1q_f32(dst + i + 12), vld1q_f32(src + i + 12)));
+    }
+    for (; i + 4 <= n; i += 4)
+        vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+    for (; i < n; ++i)
+        dst[i] += src[i];
+}
+
 void apply_rope_1d_vec(float *vec, const float *cos_tab, const float *sin_tab, int head_dim) {
     const int half = head_dim / 2;
-    for (int j = 0; j < half; ++j) {
+    float *hi = vec + half;
+    int j = 0;
+    for (; j + 4 <= half; j += 4) {
+        const float32x4_t x1 = vld1q_f32(vec + j);
+        const float32x4_t x2 = vld1q_f32(hi + j);
+        const float32x4_t c = vld1q_f32(cos_tab + j);
+        const float32x4_t s = vld1q_f32(sin_tab + j);
+        vst1q_f32(vec + j, vfmsq_f32(vmulq_f32(x1, c), x2, s));
+        vst1q_f32(hi + j, vfmaq_f32(vmulq_f32(x2, c), x1, s));
+    }
+    for (; j < half; ++j) {
         const float x1 = vec[j];
-        const float x2 = vec[half + j];
+        const float x2 = hi[j];
         const float c = cos_tab[j];
         const float s = sin_tab[j];
         vec[j] = x1 * c - x2 * s;
-        vec[half + j] = x2 * c + x1 * s;
+        hi[j] = x2 * c + x1 * s;
     }
 }
 
@@ -428,36 +577,370 @@ float dot_f32_neon(const float *a, const float *b, int dim) {
     return sum;
 }
 
-void softmax_inplace(float *scores, int len) {
-    float max_v = scores[0];
-    for (int i = 1; i < len; ++i)
-        max_v = std::max(max_v, scores[i]);
-    double sum = 0.0;
-    for (int i = 0; i < len; ++i) {
-        const float e = std::exp(scores[i] - max_v);
-        scores[i] = e;
-        sum += double(e);
+// 4-row tiled attention scores: loads q once per 4 K rows and stores 4 scaled scores via vpaddq_f32.
+void attn_scores_f32_neon(const float *q, const float *k_rows, int n_rows, int hd, float scale, float *scores) {
+    const float32x4_t vscale = vdupq_n_f32(scale);
+    int t = 0;
+    for (; t + 4 <= n_rows; t += 4) {
+        const float *k0 = k_rows + size_t(t) * size_t(hd);
+        const float *k1 = k0 + hd;
+        const float *k2 = k1 + hd;
+        const float *k3 = k2 + hd;
+        float32x4_t a0 = vdupq_n_f32(0.f), b0 = vdupq_n_f32(0.f);
+        float32x4_t a1 = vdupq_n_f32(0.f), b1 = vdupq_n_f32(0.f);
+        float32x4_t a2 = vdupq_n_f32(0.f), b2 = vdupq_n_f32(0.f);
+        float32x4_t a3 = vdupq_n_f32(0.f), b3 = vdupq_n_f32(0.f);
+        int j = 0;
+        for (; j + 8 <= hd; j += 8) {
+            const float32x4_t q0 = vld1q_f32(q + j);
+            const float32x4_t q1 = vld1q_f32(q + j + 4);
+            a0 = vfmaq_f32(a0, q0, vld1q_f32(k0 + j));
+            b0 = vfmaq_f32(b0, q1, vld1q_f32(k0 + j + 4));
+            a1 = vfmaq_f32(a1, q0, vld1q_f32(k1 + j));
+            b1 = vfmaq_f32(b1, q1, vld1q_f32(k1 + j + 4));
+            a2 = vfmaq_f32(a2, q0, vld1q_f32(k2 + j));
+            b2 = vfmaq_f32(b2, q1, vld1q_f32(k2 + j + 4));
+            a3 = vfmaq_f32(a3, q0, vld1q_f32(k3 + j));
+            b3 = vfmaq_f32(b3, q1, vld1q_f32(k3 + j + 4));
+        }
+        const float32x4_t s0 = vaddq_f32(a0, b0), s1 = vaddq_f32(a1, b1);
+        const float32x4_t s2 = vaddq_f32(a2, b2), s3 = vaddq_f32(a3, b3);
+        const float32x4_t sum4 = vpaddq_f32(vpaddq_f32(s0, s1), vpaddq_f32(s2, s3));
+        vst1q_f32(scores + t, vmulq_f32(sum4, vscale));
+        if (j < hd) {
+            for (int r = 0; r < 4; ++r) {
+                float tail = 0.f;
+                const float *kr = k_rows + size_t(t + r) * size_t(hd);
+                for (int jj = j; jj < hd; ++jj)
+                    tail += q[jj] * kr[jj];
+                scores[t + r] += tail * scale;
+            }
+        }
     }
+    for (; t < n_rows; ++t)
+        scores[t] = dot_f32_neon(q, k_rows + size_t(t) * size_t(hd), hd) * scale;
+}
+
+// Paired GQA-2 attention scores: computes both Q heads sharing a KV head in one pass over k_rows.
+void attn_scores_gqa2_f32_neon(const float *q0, const float *q1, const float *k_rows, int n_rows, int hd, float scale,
+                               float *scores0, float *scores1) {
+    const float32x4_t vscale = vdupq_n_f32(scale);
+    int t = 0;
+    for (; t + 4 <= n_rows; t += 4) {
+        const float *k0 = k_rows + size_t(t) * size_t(hd);
+        const float *k1 = k0 + hd;
+        const float *k2 = k1 + hd;
+        const float *k3 = k2 + hd;
+        float32x4_t p0 = vdupq_n_f32(0.f), p1 = vdupq_n_f32(0.f), p2 = vdupq_n_f32(0.f), p3 = vdupq_n_f32(0.f);
+        float32x4_t r0 = vdupq_n_f32(0.f), r1 = vdupq_n_f32(0.f), r2 = vdupq_n_f32(0.f), r3 = vdupq_n_f32(0.f);
+        int j = 0;
+        for (; j + 4 <= hd; j += 4) {
+            const float32x4_t vq0 = vld1q_f32(q0 + j);
+            const float32x4_t vq1 = vld1q_f32(q1 + j);
+            const float32x4_t vk0 = vld1q_f32(k0 + j);
+            const float32x4_t vk1 = vld1q_f32(k1 + j);
+            const float32x4_t vk2 = vld1q_f32(k2 + j);
+            const float32x4_t vk3 = vld1q_f32(k3 + j);
+            p0 = vfmaq_f32(p0, vq0, vk0);
+            r0 = vfmaq_f32(r0, vq1, vk0);
+            p1 = vfmaq_f32(p1, vq0, vk1);
+            r1 = vfmaq_f32(r1, vq1, vk1);
+            p2 = vfmaq_f32(p2, vq0, vk2);
+            r2 = vfmaq_f32(r2, vq1, vk2);
+            p3 = vfmaq_f32(p3, vq0, vk3);
+            r3 = vfmaq_f32(r3, vq1, vk3);
+        }
+        vst1q_f32(scores0 + t, vmulq_f32(vpaddq_f32(vpaddq_f32(p0, p1), vpaddq_f32(p2, p3)), vscale));
+        vst1q_f32(scores1 + t, vmulq_f32(vpaddq_f32(vpaddq_f32(r0, r1), vpaddq_f32(r2, r3)), vscale));
+        if (j < hd) {
+            for (int r = 0; r < 4; ++r) {
+                float t0 = 0.f, t1 = 0.f;
+                const float *kr = k_rows + size_t(t + r) * size_t(hd);
+                for (int jj = j; jj < hd; ++jj) {
+                    t0 += q0[jj] * kr[jj];
+                    t1 += q1[jj] * kr[jj];
+                }
+                scores0[t + r] += t0 * scale;
+                scores1[t + r] += t1 * scale;
+            }
+        }
+    }
+    for (; t < n_rows; ++t) {
+        const float *kr = k_rows + size_t(t) * size_t(hd);
+        scores0[t] = dot_f32_neon(q0, kr, hd) * scale;
+        scores1[t] = dot_f32_neon(q1, kr, hd) * scale;
+    }
+}
+
+void softmax_inplace(float *scores, int len) {
+    if (len <= 0)
+        return;
+    if (len == 1) {
+        scores[0] = 1.f;
+        return;
+    }
+    float max_v = scores[0];
+    int i = 0;
+    if (len >= 4) {
+        float32x4_t vmax = vld1q_f32(scores);
+        for (i = 4; i + 4 <= len; i += 4)
+            vmax = vmaxq_f32(vmax, vld1q_f32(scores + i));
+        max_v = vmaxvq_f32(vmax);
+    }
+    for (; i < len; ++i)
+        max_v = std::max(max_v, scores[i]);
+
+    const float32x4_t vmax_v = vdupq_n_f32(max_v);
+    i = 0;
+    for (; i + 4 <= len; i += 4)
+        vst1q_f32(scores + i, vsubq_f32(vld1q_f32(scores + i), vmax_v));
+    for (; i < len; ++i)
+        scores[i] -= max_v;
+
+    vvexpf(scores, scores, &len);
+
+    float64x2_t d0 = vdupq_n_f64(0.0), d1 = vdupq_n_f64(0.0);
+    i = 0;
+    for (; i + 4 <= len; i += 4) {
+        const float32x4_t v = vld1q_f32(scores + i);
+        d0 = vaddq_f64(d0, vcvt_f64_f32(vget_low_f32(v)));
+        d1 = vaddq_f64(d1, vcvt_high_f64_f32(v));
+    }
+    double sum = vaddvq_f64(vaddq_f64(d0, d1));
+    for (; i < len; ++i)
+        sum += double(scores[i]);
+
     const float inv = sum > 0.0 ? float(1.0 / sum) : (1.f / float(len));
-    for (int i = 0; i < len; ++i)
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    i = 0;
+    for (; i + 4 <= len; i += 4)
+        vst1q_f32(scores + i, vmulq_f32(vld1q_f32(scores + i), vinv));
+    for (; i < len; ++i)
         scores[i] *= inv;
 }
 
+// Register-tiled weighted sum over V rows: holds 64 floats (16 NEON regs) in registers across all t rows.
 void weighted_sum_rows(const float *probs, const float *rows, int n_rows, int head_dim, float *out) {
-    std::fill_n(out, head_dim, 0.f);
-    for (int t = 0; t < n_rows; ++t) {
-        const float p = probs[t];
-        if (p == 0.f)
-            continue;
-        const float *v_row = rows + size_t(t) * size_t(head_dim);
-        const float32x4_t vp = vdupq_n_f32(p);
-        int j = 0;
-        for (; j + 4 <= head_dim; j += 4) {
-            vst1q_f32(out + j, vfmaq_f32(vld1q_f32(out + j), vld1q_f32(v_row + j), vp));
+    int j = 0;
+    for (; j + 64 <= head_dim; j += 64) {
+        float32x4_t a0 = vdupq_n_f32(0.f), a1 = vdupq_n_f32(0.f), a2 = vdupq_n_f32(0.f), a3 = vdupq_n_f32(0.f);
+        float32x4_t a4 = vdupq_n_f32(0.f), a5 = vdupq_n_f32(0.f), a6 = vdupq_n_f32(0.f), a7 = vdupq_n_f32(0.f);
+        float32x4_t a8 = vdupq_n_f32(0.f), a9 = vdupq_n_f32(0.f), a10 = vdupq_n_f32(0.f), a11 = vdupq_n_f32(0.f);
+        float32x4_t a12 = vdupq_n_f32(0.f), a13 = vdupq_n_f32(0.f), a14 = vdupq_n_f32(0.f), a15 = vdupq_n_f32(0.f);
+        for (int t = 0; t < n_rows; ++t) {
+            const float p = probs[t];
+            if (p == 0.f)
+                continue;
+            const float *v = rows + size_t(t) * size_t(head_dim) + j;
+            const float32x4_t vp = vdupq_n_f32(p);
+            a0 = vfmaq_f32(a0, vld1q_f32(v), vp);
+            a1 = vfmaq_f32(a1, vld1q_f32(v + 4), vp);
+            a2 = vfmaq_f32(a2, vld1q_f32(v + 8), vp);
+            a3 = vfmaq_f32(a3, vld1q_f32(v + 12), vp);
+            a4 = vfmaq_f32(a4, vld1q_f32(v + 16), vp);
+            a5 = vfmaq_f32(a5, vld1q_f32(v + 20), vp);
+            a6 = vfmaq_f32(a6, vld1q_f32(v + 24), vp);
+            a7 = vfmaq_f32(a7, vld1q_f32(v + 28), vp);
+            a8 = vfmaq_f32(a8, vld1q_f32(v + 32), vp);
+            a9 = vfmaq_f32(a9, vld1q_f32(v + 36), vp);
+            a10 = vfmaq_f32(a10, vld1q_f32(v + 40), vp);
+            a11 = vfmaq_f32(a11, vld1q_f32(v + 44), vp);
+            a12 = vfmaq_f32(a12, vld1q_f32(v + 48), vp);
+            a13 = vfmaq_f32(a13, vld1q_f32(v + 52), vp);
+            a14 = vfmaq_f32(a14, vld1q_f32(v + 56), vp);
+            a15 = vfmaq_f32(a15, vld1q_f32(v + 60), vp);
         }
-        for (; j < head_dim; ++j)
-            out[j] += p * v_row[j];
+        vst1q_f32(out + j, a0);
+        vst1q_f32(out + j + 4, a1);
+        vst1q_f32(out + j + 8, a2);
+        vst1q_f32(out + j + 12, a3);
+        vst1q_f32(out + j + 16, a4);
+        vst1q_f32(out + j + 20, a5);
+        vst1q_f32(out + j + 24, a6);
+        vst1q_f32(out + j + 28, a7);
+        vst1q_f32(out + j + 32, a8);
+        vst1q_f32(out + j + 36, a9);
+        vst1q_f32(out + j + 40, a10);
+        vst1q_f32(out + j + 44, a11);
+        vst1q_f32(out + j + 48, a12);
+        vst1q_f32(out + j + 52, a13);
+        vst1q_f32(out + j + 56, a14);
+        vst1q_f32(out + j + 60, a15);
     }
+    if (j < head_dim) {
+        std::fill_n(out + j, size_t(head_dim - j), 0.f);
+        for (int t = 0; t < n_rows; ++t) {
+            const float p = probs[t];
+            if (p == 0.f)
+                continue;
+            const float *v_row = rows + size_t(t) * size_t(head_dim);
+            const float32x4_t vp = vdupq_n_f32(p);
+            int jj = j;
+            for (; jj + 4 <= head_dim; jj += 4)
+                vst1q_f32(out + jj, vfmaq_f32(vld1q_f32(out + jj), vld1q_f32(v_row + jj), vp));
+            for (; jj < head_dim; ++jj)
+                out[jj] += p * v_row[jj];
+        }
+    }
+}
+
+// Paired GQA-2 weighted sum: reads each V row once for both Q heads sharing a KV head.
+void weighted_sum_rows_gqa2(const float *probs0, const float *probs1, const float *rows, int n_rows, int head_dim,
+                            float *out0, float *out1) {
+    int j = 0;
+    for (; j + 32 <= head_dim; j += 32) {
+        float32x4_t a0 = vdupq_n_f32(0.f), a1 = vdupq_n_f32(0.f), a2 = vdupq_n_f32(0.f), a3 = vdupq_n_f32(0.f);
+        float32x4_t a4 = vdupq_n_f32(0.f), a5 = vdupq_n_f32(0.f), a6 = vdupq_n_f32(0.f), a7 = vdupq_n_f32(0.f);
+        float32x4_t b0 = vdupq_n_f32(0.f), b1 = vdupq_n_f32(0.f), b2 = vdupq_n_f32(0.f), b3 = vdupq_n_f32(0.f);
+        float32x4_t b4 = vdupq_n_f32(0.f), b5 = vdupq_n_f32(0.f), b6 = vdupq_n_f32(0.f), b7 = vdupq_n_f32(0.f);
+        for (int t = 0; t < n_rows; ++t) {
+            const float p0 = probs0[t], p1 = probs1[t];
+            if (p0 == 0.f && p1 == 0.f)
+                continue;
+            const float *v = rows + size_t(t) * size_t(head_dim) + j;
+            const float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
+            const float32x4_t v0 = vld1q_f32(v), v1 = vld1q_f32(v + 4);
+            const float32x4_t v2 = vld1q_f32(v + 8), v3 = vld1q_f32(v + 12);
+            const float32x4_t v4 = vld1q_f32(v + 16), v5 = vld1q_f32(v + 20);
+            const float32x4_t v6 = vld1q_f32(v + 24), v7 = vld1q_f32(v + 28);
+            a0 = vfmaq_f32(a0, v0, vp0);
+            b0 = vfmaq_f32(b0, v0, vp1);
+            a1 = vfmaq_f32(a1, v1, vp0);
+            b1 = vfmaq_f32(b1, v1, vp1);
+            a2 = vfmaq_f32(a2, v2, vp0);
+            b2 = vfmaq_f32(b2, v2, vp1);
+            a3 = vfmaq_f32(a3, v3, vp0);
+            b3 = vfmaq_f32(b3, v3, vp1);
+            a4 = vfmaq_f32(a4, v4, vp0);
+            b4 = vfmaq_f32(b4, v4, vp1);
+            a5 = vfmaq_f32(a5, v5, vp0);
+            b5 = vfmaq_f32(b5, v5, vp1);
+            a6 = vfmaq_f32(a6, v6, vp0);
+            b6 = vfmaq_f32(b6, v6, vp1);
+            a7 = vfmaq_f32(a7, v7, vp0);
+            b7 = vfmaq_f32(b7, v7, vp1);
+        }
+        vst1q_f32(out0 + j, a0);
+        vst1q_f32(out0 + j + 4, a1);
+        vst1q_f32(out0 + j + 8, a2);
+        vst1q_f32(out0 + j + 12, a3);
+        vst1q_f32(out0 + j + 16, a4);
+        vst1q_f32(out0 + j + 20, a5);
+        vst1q_f32(out0 + j + 24, a6);
+        vst1q_f32(out0 + j + 28, a7);
+        vst1q_f32(out1 + j, b0);
+        vst1q_f32(out1 + j + 4, b1);
+        vst1q_f32(out1 + j + 8, b2);
+        vst1q_f32(out1 + j + 12, b3);
+        vst1q_f32(out1 + j + 16, b4);
+        vst1q_f32(out1 + j + 20, b5);
+        vst1q_f32(out1 + j + 24, b6);
+        vst1q_f32(out1 + j + 28, b7);
+    }
+    if (j < head_dim) {
+        weighted_sum_rows(probs0, rows, n_rows, head_dim, out0);
+        weighted_sum_rows(probs1, rows, n_rows, head_dim, out1);
+    }
+}
+
+struct LogitSummary {
+    int best_id = 0;
+    float best_logit = -std::numeric_limits<float>::infinity();
+    float second_logit = -std::numeric_limits<float>::infinity();
+    double z_sum = 0.0;
+};
+
+// NEON 16-wide top-1/top-2 + tail-pruned partition sum (diff > -22.f), exact on ties and non-finite edge cases.
+LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
+    LogitSummary out{};
+    if (n_vocab <= 0)
+        return out;
+
+    float best_logit = logits[0];
+    int v = 0;
+    if (n_vocab >= 16) {
+        float32x4_t m0 = vld1q_f32(logits);
+        float32x4_t m1 = vld1q_f32(logits + 4);
+        float32x4_t m2 = vld1q_f32(logits + 8);
+        float32x4_t m3 = vld1q_f32(logits + 12);
+        for (v = 16; v + 16 <= n_vocab; v += 16) {
+            m0 = vmaxq_f32(m0, vld1q_f32(logits + v));
+            m1 = vmaxq_f32(m1, vld1q_f32(logits + v + 4));
+            m2 = vmaxq_f32(m2, vld1q_f32(logits + v + 8));
+            m3 = vmaxq_f32(m3, vld1q_f32(logits + v + 12));
+        }
+        best_logit = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    }
+    for (; v < n_vocab; ++v)
+        best_logit = std::max(best_logit, logits[v]);
+
+    if (!std::isfinite(best_logit)) {
+        out.best_id = 0;
+        out.best_logit = logits[0];
+        for (int i = 1; i < n_vocab; ++i) {
+            if (logits[i] > out.best_logit) {
+                out.second_logit = out.best_logit;
+                out.best_logit = logits[i];
+                out.best_id = i;
+            } else if (logits[i] > out.second_logit) {
+                out.second_logit = logits[i];
+            }
+        }
+        return out;
+    }
+
+    int best_id = -1;
+    float second_logit = -std::numeric_limits<float>::infinity();
+    double z_sum = 0.0;
+    const float thresh = best_logit - 22.f;
+    const float32x4_t vthresh = vdupq_n_f32(thresh);
+    float32x4_t s0 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+    float32x4_t s1 = s0, s2 = s0, s3 = s0;
+
+    v = 0;
+    for (; v + 16 <= n_vocab; v += 16) {
+        const float32x4_t a0 = vld1q_f32(logits + v);
+        const float32x4_t a1 = vld1q_f32(logits + v + 4);
+        const float32x4_t a2 = vld1q_f32(logits + v + 8);
+        const float32x4_t a3 = vld1q_f32(logits + v + 12);
+        const uint32x4_t mask = vorrq_u32(vorrq_u32(vcgtq_f32(a0, vthresh), vcgtq_f32(a1, vthresh)),
+                                          vorrq_u32(vcgtq_f32(a2, vthresh), vcgtq_f32(a3, vthresh)));
+        if (vmaxvq_u32(mask) == 0u) {
+            s0 = vmaxq_f32(s0, a0);
+            s1 = vmaxq_f32(s1, a1);
+            s2 = vmaxq_f32(s2, a2);
+            s3 = vmaxq_f32(s3, a3);
+            continue;
+        }
+        for (int k = 0; k < 16; ++k) {
+            const float lg = logits[v + k];
+            if (best_id < 0 && lg == best_logit) {
+                best_id = v + k;
+            } else if (lg > second_logit) {
+                second_logit = lg;
+            }
+            const float diff = lg - best_logit;
+            if (diff > -22.f)
+                z_sum += double(std::exp(diff));
+        }
+    }
+    for (; v < n_vocab; ++v) {
+        const float lg = logits[v];
+        if (best_id < 0 && lg == best_logit) {
+            best_id = v;
+        } else if (lg > second_logit) {
+            second_logit = lg;
+        }
+        const float diff = lg - best_logit;
+        if (diff > -22.f)
+            z_sum += double(std::exp(diff));
+    }
+    const float sec_vec = vmaxvq_f32(vmaxq_f32(vmaxq_f32(s0, s1), vmaxq_f32(s2, s3)));
+    out.best_id = best_id >= 0 ? best_id : 0;
+    out.best_logit = best_logit;
+    out.second_logit = std::max(second_logit, sec_vec);
+    out.z_sum = z_sum;
+    return out;
 }
 
 } // namespace
@@ -829,32 +1312,48 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     const float inv_sqrt_hd = 1.f / std::sqrt(float(hd));
 
     const auto prompt = vocab.build_prompt(language, clean_mode, true);
-    const int max_gen = std::min(vocab.max_length - int(prompt.size()), std::max(32, valid_t * 4));
-    const int max_pos = int(prompt.size()) + max_gen;
+    const int prompt_len = int(prompt.size());
+    const int max_gen = std::min(vocab.max_length - prompt_len, std::max(32, valid_t * 4));
+    if (max_gen <= 0)
+        return {};
+    const int max_pos = prompt_len + max_gen;
     const int half_hd = hd / 2;
+    const int qkv_dim = (q_heads + 2 * kv_heads) * hd;
+    const int cq_dim = q_heads * hd;
 
-    sc.cross_k.resize(size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
-    sc.cross_v.resize(size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
-    sc.self_k.resize(size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
-    sc.self_v.resize(size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
-    sc.logits.resize(size_t(n_vocab));
-    sc.scores.resize(size_t(std::max(max_pos, valid_t)));
-    sc.gu_buf.resize(size_t(2 * d_ffn));
-    sc.ffn_mid.resize(size_t(d_ffn));
-    sc.q_buf.resize(size_t(std::max({d_dec, d_enc, d_ffn})));
-    sc.enc_q.resize(size_t(valid_t) * size_t(d_enc));
-    sc.enc_s.resize(size_t(valid_t));
-    sc.kv_tmp.resize(size_t(valid_t) * size_t(2 * q_heads * hd));
-    sc.cos_tab.resize(size_t(half_hd));
-    sc.sin_tab.resize(size_t(half_hd));
-    sc.cur_x.resize(size_t(d_dec));
-    sc.norm_x.resize(size_t(d_dec));
-    sc.proj_out.resize(size_t(d_dec));
-    sc.attn_cat.resize(size_t(d_dec));
-    sc.qkv_buf.resize(size_t((q_heads + 2 * kv_heads) * hd));
-    sc.cq_buf.resize(size_t(q_heads * hd));
-    sc.align_attn.resize(size_t(valid_t));
-    sc.token_attn.resize(size_t(max_gen) * size_t(valid_t));
+    reserve_buf(sc.cross_k, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
+    reserve_buf(sc.cross_v, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
+    reserve_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
+    reserve_buf(sc.self_v, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
+    reserve_buf(sc.logits, size_t(n_vocab));
+    reserve_buf(sc.scores, size_t(std::max(max_pos, valid_t)));
+    reserve_buf(sc.scores2, size_t(std::max(max_pos, valid_t)));
+    reserve_buf(sc.gu_buf, size_t(2 * d_ffn));
+    reserve_buf(sc.ffn_mid, size_t(d_ffn));
+    reserve_buf(sc.q_buf, size_t(std::max({d_dec, d_enc, d_ffn})));
+    reserve_buf(sc.enc_q, size_t(valid_t) * size_t(d_enc));
+    reserve_buf(sc.enc_s, size_t(valid_t));
+    reserve_buf(sc.kv_tmp, size_t(valid_t) * size_t(2 * q_heads * hd));
+    reserve_buf(sc.cos_tab, size_t(half_hd));
+    reserve_buf(sc.sin_tab, size_t(half_hd));
+    reserve_buf(sc.cur_x, size_t(d_dec));
+    reserve_buf(sc.norm_x, size_t(d_dec));
+    reserve_buf(sc.proj_out, size_t(d_dec));
+    reserve_buf(sc.attn_cat, size_t(d_dec));
+    reserve_buf(sc.qkv_buf, size_t(qkv_dim));
+    reserve_buf(sc.cq_buf, size_t(cq_dim));
+    reserve_buf(sc.pf_x, size_t(prompt_len) * size_t(d_dec));
+    reserve_buf(sc.pf_norm, size_t(prompt_len) * size_t(d_dec));
+    reserve_buf(sc.pf_q, size_t(prompt_len) * size_t(std::max(d_dec, d_ffn)));
+    reserve_buf(sc.pf_s, size_t(prompt_len));
+    reserve_buf(sc.pf_qkv, size_t(prompt_len) * size_t(qkv_dim));
+    reserve_buf(sc.pf_cq, size_t(prompt_len) * size_t(cq_dim));
+    reserve_buf(sc.pf_attn, size_t(prompt_len) * size_t(d_dec));
+    reserve_buf(sc.pf_proj, size_t(prompt_len) * size_t(d_dec));
+    reserve_buf(sc.pf_gu, size_t(prompt_len) * size_t(2 * d_ffn));
+    reserve_buf(sc.pf_ffn, size_t(prompt_len) * size_t(d_ffn));
+    reserve_buf(sc.align_attn, size_t(valid_t));
+    reserve_buf(sc.token_attn, size_t(max_gen) * size_t(valid_t));
     sc.history.clear();
     sc.history.reserve(size_t(max_pos));
     sc.gen_ids.clear();
@@ -864,200 +1363,270 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     sc.gen_margins.clear();
     sc.gen_margins.reserve(size_t(max_gen));
 
-    // 1. Precompute fused cross-attention K (with cross.kn RMSNorm) & V across [0..<valid_t].
-    // Layer-outer + parallel frame-inner keeps each 2.62 MB cross_kv matrix hot in L2 cache instead of
-    // re-streaming 8 x 2.62 MB = 21 MB across all 112 frames single-threaded.
-    for (int t = 0; t < valid_t; ++t) {
-        sc.enc_s[size_t(t)] = simd::quantize_vec(enc_row + size_t(t) * size_t(d_enc),
-                                                 sc.enc_q.data() + size_t(t) * size_t(d_enc), size_t(d_enc));
-    }
-    struct CrossKvJob {
-        const simd::Matrix8 *cross_kv;
-        const float *cross_kn;
-        const int8_t *enc_q;
-        const float *enc_s;
-        float *kv_all;
-        float *cross_k;
-        float *cross_v;
-        int l, valid_t, d_enc, q_heads, hd;
-        float eps;
-    };
-    const auto cross_kv_frame = [](void *ctx, size_t ti) {
-        const auto &j = *static_cast<const CrossKvJob *>(ctx);
-        const int t = int(ti);
-        const size_t kv_stride = size_t(2 * j.q_heads * j.hd);
-        float *kv_out = j.kv_all + size_t(t) * kv_stride;
-        simd::gemv8(*j.cross_kv, j.enc_q + size_t(t) * size_t(j.d_enc), j.enc_s[size_t(t)], kv_out, 1);
-        const float *k_src = kv_out;
-        const float *v_src = kv_out + size_t(j.q_heads * j.hd);
-        for (int qh = 0; qh < j.q_heads; ++qh) {
-            const size_t dst_off =
-                ((size_t(j.l) * size_t(j.q_heads) + size_t(qh)) * size_t(j.valid_t) + size_t(t)) * size_t(j.hd);
-            rmsnorm_vec(k_src + size_t(qh * j.hd), j.cross_kn, size_t(j.hd), j.eps, j.cross_k + dst_off);
-            std::copy_n(v_src + size_t(qh * j.hd), j.hd, j.cross_v + dst_off);
-        }
-    };
-    for (int l = 0; l < n_layers; ++l) {
-        const auto &ly = layers[size_t(l)];
-        CrossKvJob job{&ly.cross_kv, ly.cross_kn.data(), sc.enc_q.data(), sc.enc_s.data(), sc.kv_tmp.data(),
-                       sc.cross_k.data(), sc.cross_v.data(), l, valid_t, d_enc, q_heads, hd, eps};
-        if (lanes > 1 && valid_t >= 4) {
-            dispatch_apply_f(size_t(valid_t), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job,
-                             cross_kv_frame);
+    const bool has_rope_table =
+        rope_cos.size() >= size_t(max_pos) * size_t(half_hd) && rope_sin.size() >= size_t(max_pos) * size_t(half_hd);
+    const auto rope_for = [&](int pos, const float *&c_ptr, const float *&s_ptr) {
+        if (has_rope_table) {
+            c_ptr = rope_cos.data() + size_t(pos) * size_t(half_hd);
+            s_ptr = rope_sin.data() + size_t(pos) * size_t(half_hd);
         } else {
-            for (int t = 0; t < valid_t; ++t)
-                cross_kv_frame(&job, size_t(t));
-        }
-    }
-
-    // 2. Autoregressive forward pass (6-token prompt + greedy decode).
-    const int align_layer = n_layers >= 2 ? (n_layers / 2) : 0;
-    for (int p_id : prompt)
-        sc.history.push_back(p_id);
-
-    for (int pos = 0; pos < max_pos; ++pos) {
-        const int tok_id = sc.history[size_t(pos)];
-        lookup_embedding(tok_id, sc.cur_x.data());
-
-        for (int j = 0; j < half_hd; ++j) {
-            const float angle = float(pos) * rope_inv_freq[size_t(j)];
-            sc.cos_tab[size_t(j)] = std::cos(angle);
-            sc.sin_tab[size_t(j)] = std::sin(angle);
-        }
-
-        const bool want_output = (pos + 1 >= int(prompt.size()));
-        if (want_output)
-            std::fill_n(sc.align_attn.data(), size_t(valid_t), 0.f);
-
-        for (int l = 0; l < n_layers; ++l) {
-            const auto &ly = layers[size_t(l)];
-
-            // a) Self-attention (GQA 8Q / 4KV + QK RMSNorm + 1D RoPE)
-            rmsnorm_vec(sc.cur_x.data(), ly.self_norm.data(), size_t(d_dec), eps, sc.norm_x.data());
-            const float s_self = simd::quantize_vec(sc.norm_x.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.self_qkv, sc.q_buf.data(), s_self, sc.qkv_buf.data(), 1);
-
-            float *q_ptr = sc.qkv_buf.data();
-            float *k_ptr = sc.qkv_buf.data() + size_t(q_heads * hd);
-            const float *v_ptr = k_ptr + size_t(kv_heads * hd);
-
-            for (int qh = 0; qh < q_heads; ++qh) {
-                float *qh_vec = q_ptr + size_t(qh * hd);
-                rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
-                apply_rope_1d_vec(qh_vec, sc.cos_tab.data(), sc.sin_tab.data(), hd);
+            for (int j = 0; j < half_hd; ++j) {
+                const float angle = float(pos) * rope_inv_freq[size_t(j)];
+                sc.cos_tab[size_t(j)] = std::cos(angle);
+                sc.sin_tab[size_t(j)] = std::sin(angle);
             }
+            c_ptr = sc.cos_tab.data();
+            s_ptr = sc.sin_tab.data();
+        }
+    };
+
+    const auto run_self_attn = [&](int l, int seq_len, const float *q_ptr, float *attn_out) {
+        if (gqa_group == 2) {
             for (int kh = 0; kh < kv_heads; ++kh) {
-                float *kh_vec = k_ptr + size_t(kh * hd);
-                rmsnorm_inplace(kh_vec, ly.self_kn.data(), size_t(hd), eps);
-                apply_rope_1d_vec(kh_vec, sc.cos_tab.data(), sc.sin_tab.data(), hd);
-                const size_t cache_off =
-                    ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(pos)) * size_t(hd);
-                std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
-                std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
-            }
-
-            const int seq_len = pos + 1;
-            for (int qh = 0; qh < q_heads; ++qh) {
-                const int kh = qh / gqa_group;
-                const float *qh_vec = q_ptr + size_t(qh * hd);
+                const int qh0 = 2 * kh;
                 const float *k_base =
                     sc.self_k.data() + (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
                 const float *v_base =
                     sc.self_v.data() + (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
-                for (int t = 0; t < seq_len; ++t)
-                    sc.scores[size_t(t)] = dot_f32_neon(qh_vec, k_base + size_t(t) * size_t(hd), hd) * inv_sqrt_hd;
+                attn_scores_gqa2_f32_neon(q_ptr + size_t(qh0 * hd), q_ptr + size_t((qh0 + 1) * hd), k_base, seq_len, hd,
+                                          inv_sqrt_hd, sc.scores.data(), sc.scores2.data());
                 softmax_inplace(sc.scores.data(), seq_len);
-                weighted_sum_rows(sc.scores.data(), v_base, seq_len, hd, sc.attn_cat.data() + size_t(qh * hd));
+                softmax_inplace(sc.scores2.data(), seq_len);
+                weighted_sum_rows_gqa2(sc.scores.data(), sc.scores2.data(), v_base, seq_len, hd,
+                                       attn_out + size_t(qh0 * hd), attn_out + size_t((qh0 + 1) * hd));
             }
+            return;
+        }
+        for (int qh = 0; qh < q_heads; ++qh) {
+            const int kh = qh / gqa_group;
+            const float *k_base =
+                sc.self_k.data() + (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
+            const float *v_base =
+                sc.self_v.data() + (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
+            attn_scores_f32_neon(q_ptr + size_t(qh * hd), k_base, seq_len, hd, inv_sqrt_hd, sc.scores.data());
+            softmax_inplace(sc.scores.data(), seq_len);
+            weighted_sum_rows(sc.scores.data(), v_base, seq_len, hd, attn_out + size_t(qh * hd));
+        }
+    };
 
-            const float s_ao = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.self_o, sc.q_buf.data(), s_ao, sc.proj_out.data(), 1);
-            vDSP_vadd(sc.cur_x.data(), 1, sc.proj_out.data(), 1, sc.cur_x.data(), 1, size_t(d_dec));
-
-            // b) Cross-attention (8Q / 8KV + QK RMSNorm, no RoPE)
-            rmsnorm_vec(sc.cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, sc.norm_x.data());
-            const float s_cq = simd::quantize_vec(sc.norm_x.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.cross_q, sc.q_buf.data(), s_cq, sc.cq_buf.data(), 1);
-
-            for (int qh = 0; qh < q_heads; ++qh) {
-                float *cq_vec = sc.cq_buf.data() + size_t(qh * hd);
-                rmsnorm_inplace(cq_vec, ly.cross_qn.data(), size_t(hd), eps);
-                const float *ck_base =
-                    sc.cross_k.data() + (size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) * size_t(hd);
-                const float *cv_base =
-                    sc.cross_v.data() + (size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) * size_t(hd);
+    const auto run_cross_attn = [&](int l, bool record_align, float *cq_ptr, const float *cross_qn, float *attn_out) {
+        const float inv_qh = 1.f / float(q_heads);
+        for (int qh = 0; qh < q_heads; ++qh) {
+            float *cq_vec = cq_ptr + size_t(qh * hd);
+            rmsnorm_inplace(cq_vec, cross_qn, size_t(hd), eps);
+            const float *ck_base =
+                sc.cross_k.data() + (size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) * size_t(hd);
+            const float *cv_base =
+                sc.cross_v.data() + (size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) * size_t(hd);
+            attn_scores_f32_neon(cq_vec, ck_base, valid_t, hd, inv_sqrt_hd, sc.scores.data());
+            softmax_inplace(sc.scores.data(), valid_t);
+            if (record_align) {
                 for (int t = 0; t < valid_t; ++t)
-                    sc.scores[size_t(t)] = dot_f32_neon(cq_vec, ck_base + size_t(t) * size_t(hd), hd) * inv_sqrt_hd;
-                softmax_inplace(sc.scores.data(), valid_t);
-                if (want_output && l == align_layer) {
-                    const float inv_qh = 1.f / float(q_heads);
-                    for (int t = 0; t < valid_t; ++t)
-                        sc.align_attn[size_t(t)] += sc.scores[size_t(t)] * inv_qh;
+                    sc.align_attn[size_t(t)] += sc.scores[size_t(t)] * inv_qh;
+            }
+            weighted_sum_rows(sc.scores.data(), cv_base, valid_t, hd, attn_out + size_t(qh * hd));
+        }
+    };
+
+    // 1. Precompute fused cross-attention K (with cross.kn RMSNorm) & V across [0..<valid_t] via cache-blocked gemm8.
+    // One RAII-scoped lock-free LaneTeam serves cross_kv, 6-token prefill, and all per-token projections without
+    // per-projection GCD fork-join barriers.
+    simd::LaneTeam team(lanes);
+    for (int t = 0; t < valid_t; ++t) {
+        sc.enc_s[size_t(t)] = simd::quantize_vec(enc_row + size_t(t) * size_t(d_enc),
+                                                 sc.enc_q.data() + size_t(t) * size_t(d_enc), size_t(d_enc));
+    }
+    const size_t kv_stride = size_t(2 * q_heads * hd);
+    for (int l = 0; l < n_layers; ++l) {
+        const auto &ly = layers[size_t(l)];
+        team.gemm8(ly.cross_kv, sc.enc_q.data(), sc.enc_s.data(), size_t(valid_t), sc.kv_tmp.data());
+        float *k_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * size_t(valid_t) * size_t(hd);
+        float *v_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * size_t(valid_t) * size_t(hd);
+        const size_t head_stride = size_t(valid_t) * size_t(hd);
+        for (int t = 0; t < valid_t; ++t) {
+            const float *row = sc.kv_tmp.data() + size_t(t) * kv_stride;
+            const float *v_src = row + size_t(q_heads * hd);
+            const size_t t_off = size_t(t) * size_t(hd);
+            for (int qh = 0; qh < q_heads; ++qh) {
+                rmsnorm_vec(row + size_t(qh * hd), ly.cross_kn.data(), size_t(hd), eps,
+                            k_layer + size_t(qh) * head_stride + t_off);
+                std::copy_n(v_src + size_t(qh * hd), hd, v_layer + size_t(qh) * head_stride + t_off);
+            }
+        }
+    }
+
+    // 2a. Batched 6-token prompt prefill: streams all decoder weights 1x instead of 6x (exact integer-identical dots).
+    const int align_layer = n_layers >= 2 ? (n_layers / 2) : 0;
+    for (int p = 0; p < prompt_len; ++p) {
+        sc.history.push_back(prompt[size_t(p)]);
+        lookup_embedding(prompt[size_t(p)], sc.pf_x.data() + size_t(p) * size_t(d_dec));
+    }
+    std::fill_n(sc.align_attn.data(), size_t(valid_t), 0.f);
+
+    for (int l = 0; l < n_layers; ++l) {
+        const auto &ly = layers[size_t(l)];
+
+        // a) Batched self-attention QKV + causal self-attention + O
+        for (int p = 0; p < prompt_len; ++p) {
+            sc.pf_s[size_t(p)] = rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), ly.self_norm.data(),
+                                                      size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
+                                                      sc.pf_q.data() + size_t(p) * size_t(d_dec));
+        }
+        team.gemm8(ly.self_qkv, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_qkv.data());
+        for (int p = 0; p < prompt_len; ++p) {
+            const float *c_tab = nullptr, *s_tab = nullptr;
+            rope_for(p, c_tab, s_tab);
+            float *q_ptr = sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim);
+            float *k_ptr = q_ptr + size_t(q_heads * hd);
+            const float *v_ptr = k_ptr + size_t(kv_heads * hd);
+            for (int qh = 0; qh < q_heads; ++qh) {
+                float *qh_vec = q_ptr + size_t(qh * hd);
+                rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
+                apply_rope_1d_vec(qh_vec, c_tab, s_tab, hd);
+            }
+            for (int kh = 0; kh < kv_heads; ++kh) {
+                float *kh_vec = k_ptr + size_t(kh * hd);
+                rmsnorm_inplace(kh_vec, ly.self_kn.data(), size_t(hd), eps);
+                apply_rope_1d_vec(kh_vec, c_tab, s_tab, hd);
+                const size_t cache_off =
+                    ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(p)) * size_t(hd);
+                std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
+                std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
+            }
+        }
+        for (int p = 0; p < prompt_len; ++p) {
+            const float *q_ptr = sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim);
+            float *attn_out = sc.pf_attn.data() + size_t(p) * size_t(d_dec);
+            run_self_attn(l, p + 1, q_ptr, attn_out);
+            sc.pf_s[size_t(p)] = simd::quantize_vec(attn_out, sc.pf_q.data() + size_t(p) * size_t(d_dec), size_t(d_dec));
+        }
+        team.gemm8(ly.self_o, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
+        add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
+
+        // b) Batched cross-attention Q + cross-attention + O
+        for (int p = 0; p < prompt_len; ++p) {
+            sc.pf_s[size_t(p)] = rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), ly.cross_norm.data(),
+                                                      size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
+                                                      sc.pf_q.data() + size_t(p) * size_t(d_dec));
+        }
+        team.gemm8(ly.cross_q, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_cq.data());
+        for (int p = 0; p < prompt_len; ++p) {
+            float *cq_ptr = sc.pf_cq.data() + size_t(p) * size_t(cq_dim);
+            float *attn_out = sc.pf_attn.data() + size_t(p) * size_t(d_dec);
+            run_cross_attn(l, (p == prompt_len - 1 && l == align_layer), cq_ptr, ly.cross_qn.data(), attn_out);
+            sc.pf_s[size_t(p)] = simd::quantize_vec(attn_out, sc.pf_q.data() + size_t(p) * size_t(d_dec), size_t(d_dec));
+        }
+        team.gemm8(ly.cross_o, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
+        add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
+
+        // c) Batched SwiGLU FFN
+        for (int p = 0; p < prompt_len; ++p) {
+            sc.pf_s[size_t(p)] = rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), ly.ffn_norm.data(),
+                                                      size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
+                                                      sc.pf_q.data() + size_t(p) * size_t(d_dec));
+        }
+        team.gemm8(ly.ffn_gu, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_gu.data());
+        for (int p = 0; p < prompt_len; ++p) {
+            sc.pf_s[size_t(p)] =
+                swiglu_and_quantize(sc.pf_gu.data() + size_t(p) * size_t(2 * d_ffn), size_t(d_ffn),
+                                    sc.pf_ffn.data() + size_t(p) * size_t(d_ffn),
+                                    sc.pf_q.data() + size_t(p) * size_t(d_ffn));
+        }
+        team.gemm8(ly.ffn_down, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
+        add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
+    }
+    std::copy_n(sc.pf_x.data() + size_t(prompt_len - 1) * size_t(d_dec), d_dec, sc.cur_x.data());
+
+    // 2b. Autoregressive greedy decode (pos = prompt_len - 1 emits the first generated token from prefill state).
+    for (int pos = prompt_len - 1; pos < max_pos; ++pos) {
+        if (pos >= prompt_len) {
+            const int tok_id = sc.history[size_t(pos)];
+            lookup_embedding(tok_id, sc.cur_x.data());
+
+            const float *c_tab = nullptr, *s_tab = nullptr;
+            rope_for(pos, c_tab, s_tab);
+            std::fill_n(sc.align_attn.data(), size_t(valid_t), 0.f);
+
+            for (int l = 0; l < n_layers; ++l) {
+                const auto &ly = layers[size_t(l)];
+
+                // a) Self-attention (GQA 8Q / 4KV + QK RMSNorm + 1D RoPE)
+                const float s_self =
+                    rmsnorm_and_quantize(sc.cur_x.data(), ly.self_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
+                                         sc.q_buf.data());
+                team.gemv8(ly.self_qkv, sc.q_buf.data(), s_self, sc.qkv_buf.data());
+
+                float *q_ptr = sc.qkv_buf.data();
+                float *k_ptr = sc.qkv_buf.data() + size_t(q_heads * hd);
+                const float *v_ptr = k_ptr + size_t(kv_heads * hd);
+
+                for (int qh = 0; qh < q_heads; ++qh) {
+                    float *qh_vec = q_ptr + size_t(qh * hd);
+                    rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
+                    apply_rope_1d_vec(qh_vec, c_tab, s_tab, hd);
                 }
-                weighted_sum_rows(sc.scores.data(), cv_base, valid_t, hd, sc.attn_cat.data() + size_t(qh * hd));
+                for (int kh = 0; kh < kv_heads; ++kh) {
+                    float *kh_vec = k_ptr + size_t(kh * hd);
+                    rmsnorm_inplace(kh_vec, ly.self_kn.data(), size_t(hd), eps);
+                    apply_rope_1d_vec(kh_vec, c_tab, s_tab, hd);
+                    const size_t cache_off =
+                        ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(pos)) * size_t(hd);
+                    std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
+                    std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
+                }
+
+                run_self_attn(l, pos + 1, q_ptr, sc.attn_cat.data());
+
+                const float s_ao = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
+                team.gemv8(ly.self_o, sc.q_buf.data(), s_ao, sc.proj_out.data());
+                add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+
+                // b) Cross-attention (8Q / 8KV + QK RMSNorm, no RoPE)
+                const float s_cq =
+                    rmsnorm_and_quantize(sc.cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
+                                         sc.q_buf.data());
+                team.gemv8(ly.cross_q, sc.q_buf.data(), s_cq, sc.cq_buf.data());
+
+                run_cross_attn(l, l == align_layer, sc.cq_buf.data(), ly.cross_qn.data(), sc.attn_cat.data());
+
+                const float s_co = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
+                team.gemv8(ly.cross_o, sc.q_buf.data(), s_co, sc.proj_out.data());
+                add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+
+                // c) SwiGLU FFN
+                const float s_ffn =
+                    rmsnorm_and_quantize(sc.cur_x.data(), ly.ffn_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
+                                         sc.q_buf.data());
+                team.gemv8(ly.ffn_gu, sc.q_buf.data(), s_ffn, sc.gu_buf.data());
+                const float s_mid =
+                    swiglu_and_quantize(sc.gu_buf.data(), size_t(d_ffn), sc.ffn_mid.data(), sc.q_buf.data());
+                team.gemv8(ly.ffn_down, sc.q_buf.data(), s_mid, sc.proj_out.data());
+                add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
             }
-
-            const float s_co = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.cross_o, sc.q_buf.data(), s_co, sc.proj_out.data(), 1);
-            vDSP_vadd(sc.cur_x.data(), 1, sc.proj_out.data(), 1, sc.cur_x.data(), 1, size_t(d_dec));
-
-            // c) SwiGLU FFN
-            rmsnorm_vec(sc.cur_x.data(), ly.ffn_norm.data(), size_t(d_dec), eps, sc.norm_x.data());
-            const float s_ffn = simd::quantize_vec(sc.norm_x.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.ffn_gu, sc.q_buf.data(), s_ffn, sc.gu_buf.data(), lanes);
-            std::copy_n(sc.gu_buf.data(), d_ffn, sc.ffn_mid.data());
-            silu_inplace(sc.ffn_mid.data(), size_t(d_ffn));
-            vDSP_vmul(sc.ffn_mid.data(), 1, sc.gu_buf.data() + d_ffn, 1, sc.ffn_mid.data(), 1, size_t(d_ffn));
-            const float s_mid = simd::quantize_vec(sc.ffn_mid.data(), sc.q_buf.data(), size_t(d_ffn));
-            simd::gemv8(ly.ffn_down, sc.q_buf.data(), s_mid, sc.proj_out.data(), lanes);
-            vDSP_vadd(sc.cur_x.data(), 1, sc.proj_out.data(), 1, sc.cur_x.data(), 1, size_t(d_dec));
         }
 
-        if (!want_output)
-            continue;
+        const float s_out =
+            rmsnorm_and_quantize(sc.cur_x.data(), final_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
+                                 sc.q_buf.data());
+        team.gemv8(lm_head, sc.q_buf.data(), s_out, sc.logits.data());
 
-        rmsnorm_vec(sc.cur_x.data(), final_norm.data(), size_t(d_dec), eps, sc.norm_x.data());
-        const float s_out = simd::quantize_vec(sc.norm_x.data(), sc.q_buf.data(), size_t(d_dec));
-        simd::gemv8(lm_head, sc.q_buf.data(), s_out, sc.logits.data(), lanes);
-
-        int best_id = 0;
-        float best_logit = sc.logits[0];
-        float second_logit = -std::numeric_limits<float>::infinity();
-        for (int v = 1; v < n_vocab; ++v) {
-            const float lg = sc.logits[size_t(v)];
-            if (lg > best_logit) {
-                second_logit = best_logit;
-                best_logit = lg;
-                best_id = v;
-            } else if (lg > second_logit) {
-                second_logit = lg;
-            }
-        }
-
-        if (best_id == vocab.eos_id || best_id == vocab.nospeech_id)
+        const LogitSummary ls = summarize_logits_neon(sc.logits.data(), n_vocab);
+        if (ls.best_id == vocab.eos_id || ls.best_id == vocab.nospeech_id)
             break;
 
-        // Exact tail-pruned partition sum: sum_{v: diff <= -22} exp(diff) < 16384 * exp(-22) = 4.57e-6,
-        // skipping >99.5% of scalar exp() calls with zero ECE/AURC distortion.
-        double z_sum = 0.0;
-        for (int v = 0; v < n_vocab; ++v) {
-            const float diff = sc.logits[size_t(v)] - best_logit;
-            if (diff > -22.f)
-                z_sum += double(std::exp(diff));
-        }
-        const float p1 = z_sum > 0.0 ? float(1.0 / z_sum) : 1.f;
-        const float p2 = z_sum > 0.0 ? float(double(std::exp(second_logit - best_logit)) / z_sum) : 0.f;
+        const float p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
+        const float p2 = ls.z_sum > 0.0 ? float(double(std::exp(ls.second_logit - ls.best_logit)) / ls.z_sum) : 0.f;
 
         const size_t step = sc.gen_ids.size();
         std::copy_n(sc.align_attn.data(), size_t(valid_t), sc.token_attn.data() + step * size_t(valid_t));
-        sc.gen_ids.push_back(best_id);
+        sc.gen_ids.push_back(ls.best_id);
         sc.gen_probs.push_back(std::clamp(p1, 0.f, 1.f));
         sc.gen_margins.push_back(std::clamp(p1 - p2, 0.f, 1.f));
-        sc.history.push_back(best_id);
+        sc.history.push_back(ls.best_id);
 
         // Guard against degenerate 4-gram repetition loops on unvoiced noise.
         const size_t h_sz = sc.history.size();
-        if (h_sz >= size_t(prompt.size()) + 16) {
+        if (h_sz >= size_t(prompt_len) + 16) {
             bool loop4 = true;
             for (size_t off = 0; off < 12; ++off) {
                 if (sc.history[h_sz - 1 - off] != sc.history[h_sz - 5 - off]) {
@@ -1209,6 +1778,7 @@ size_t CohereDecoder::total_weight_bytes() const {
     size_t total = quantized_weight_bytes();
     total += special_embeds.ids.size() * sizeof(uint16_t) + special_embeds.vecs.size() * sizeof(float);
     total += final_norm.size() * sizeof(float) + rope_inv_freq.size() * sizeof(float);
+    total += (rope_cos.size() + rope_sin.size()) * sizeof(float);
     for (const auto &ly : layers) {
         total += (ly.self_norm.size() + ly.self_qn.size() + ly.self_kn.size() + ly.cross_norm.size() +
                   ly.cross_qn.size() + ly.cross_kn.size() + ly.ffn_norm.size()) *
@@ -1335,9 +1905,22 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     }
     st.check_consumed();
 
-    dec.rope_inv_freq.resize(size_t(hd / 2));
-    for (int j = 0; j < hd / 2; ++j) {
+    const int half_hd = hd / 2;
+    dec.rope_inv_freq.resize(size_t(half_hd));
+    for (int j = 0; j < half_hd; ++j) {
         dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(double(vocab.rope_theta), double(2 * j) / double(hd)));
+    }
+    const int max_len = std::max(1, vocab.max_length);
+    dec.rope_cos.resize(size_t(max_len) * size_t(half_hd));
+    dec.rope_sin.resize(size_t(max_len) * size_t(half_hd));
+    for (int p = 0; p < max_len; ++p) {
+        float *c_row = dec.rope_cos.data() + size_t(p) * size_t(half_hd);
+        float *s_row = dec.rope_sin.data() + size_t(p) * size_t(half_hd);
+        for (int j = 0; j < half_hd; ++j) {
+            const float angle = float(p) * dec.rope_inv_freq[size_t(j)];
+            c_row[j] = std::cos(angle);
+            s_row[j] = std::sin(angle);
+        }
     }
     dec.vocab = std::move(vocab);
     return CohereCpuHead{std::move(mel), std::move(sub), std::move(dec)};

@@ -1,6 +1,9 @@
 #pragma once
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 namespace dictate::simd {
@@ -22,9 +25,49 @@ Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t c
 void dequantize_row(const Matrix8 &m, size_t row, float *out);
 
 // y[rows] = (bias[r] +) (scale[r] * x_scale) * (w[r] . x) via NEON SDOT (vdotq_s32). A matrix of at least 2^21
-// weights is split across min(lanes, 4) P-cores; a smaller one runs on the calling thread whatever `lanes` is.
+// weights is split across min(lanes, 6) P-cores; a smaller one runs on the calling thread whatever `lanes` is.
 void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t lanes = 1);
 
-// P-core lane count clamped to [1, 6] for interactive GCD dispatch.
+// Batched Y[b][r] = (bias[r] +) (scale[r] * x_scale[b]) * (w[r] . x[b]) for b in [0, batch), via cache-blocked
+// NEON SDOT tiles. x is row-major [batch][m.cols], y is row-major [batch][m.rows].
+void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes = 1);
+
+// P-core lane count clamped to [1, 6] for interactive dispatch.
 size_t perf_lanes();
+
+// RAII-scoped lock-free worker team (zero mutexes/locks/globals) eliminating per-projection GCD barrier latency
+// across autoregressive decode loops. Spawns (lanes - 1) P-core workers on construction and joins on destruction.
+class LaneTeam {
+  public:
+    static constexpr size_t max_team_lanes = 6;
+
+    explicit LaneTeam(size_t lanes);
+    ~LaneTeam();
+
+    LaneTeam(const LaneTeam &) = delete;
+    LaneTeam &operator=(const LaneTeam &) = delete;
+    LaneTeam(LaneTeam &&) = delete;
+    LaneTeam &operator=(LaneTeam &&) = delete;
+
+    size_t lanes() const { return n_lanes_; }
+    void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y);
+    void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y);
+
+  private:
+    struct alignas(128) Task {
+        void (*fn)(void *, size_t) = nullptr;
+        void *ctx = nullptr;
+        size_t active_lanes = 0;
+    };
+
+    void parallel_for(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
+    void worker_loop(size_t lane_id);
+
+    Task task_{};
+    alignas(128) std::atomic<uint64_t> gen_{0};
+    alignas(128) std::atomic<size_t> done_{0};
+    std::atomic<bool> stop_{false};
+    size_t n_lanes_ = 1;
+    std::array<std::thread, max_team_lanes - 1> workers_{};
+};
 } // namespace dictate::simd
