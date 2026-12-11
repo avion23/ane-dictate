@@ -314,10 +314,13 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
     rng = np.random.default_rng(20261203)
     items: list[dict] = []
 
-    def add(cat: str, name: str, audio: np.ndarray, ref: str) -> None:
+    def add(cat: str, name: str, audio: np.ndarray, ref: str, *, language: str | None = None) -> None:
         wav_path = tmp_dir / f"{cat}__{name}.wav"
         write_wav_f32(wav_path, audio)
-        items.append({"category": cat, "name": name, "wav": str(wav_path), "ref": ref})
+        entry = {"category": cat, "name": name, "wav": str(wav_path), "ref": ref}
+        if language:
+            entry["language"] = language
+        items.append(entry)
 
     # 1. Clean real human speech (LibriSpeech subset if available)
     human_clips = []
@@ -326,7 +329,8 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
         # Pad with 0.35 s quiet room floor on each side like real mic recordings
         room = 0.002 * pink_noise(rng, int(0.35 * RATE))
         padded = np.concatenate([room, x, room])
-        add("clean_human", entry["id"], padded, entry["ref"])
+        entry_lang = entry.get("language") or entry.get("lang")
+        add("clean_human", entry["id"], padded, entry["ref"], language=str(entry_lang) if entry_lang else None)
         human_clips.append((entry["id"], x, entry["ref"]))
 
     # 2. Clean multi-voice dictation speech
@@ -411,6 +415,33 @@ def default_model_dir_for_backend(backend: str) -> pathlib.Path:
     return default_model_dir("cohere-nano" if backend == "cohere-coreml" else "parakeet")
 
 
+_RESCORED_COUNT_KEYS: tuple[str, ...] = (
+    "ref_words",
+    "hyp_words",
+    "sub",
+    "del",
+    "ins",
+    "wer_pct",
+    "norm_ref_words",
+    "norm_hyp_words",
+    "norm_sub",
+    "norm_del",
+    "norm_ins",
+    "norm_wer_pct",
+    "open_asr_ref_words",
+    "open_asr_hyp_words",
+    "open_asr_sub",
+    "open_asr_del",
+    "open_asr_ins",
+    "open_asr_wer_pct",
+)
+
+
+def _item_language(item: dict) -> str:
+    """Canonical clip language tag (`language` preferred over legacy `lang`, defaulting to English)."""
+    return str(item.get("language") or item.get("lang") or "en").strip() or "en"
+
+
 def run_eval(
     binary: str,
     model: str,
@@ -436,7 +467,14 @@ def run_eval(
         raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr}")
     parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     rows = asr_metrics.split_rows_by_mode(parsed, modes)
-    return {mode: asr_metrics.score_rows(items, rows[mode]) for mode in modes}
+    scored_by_mode: dict[str, list[dict]] = {}
+    for mode in modes:
+        asr_metrics.pair_rows(items, rows[mode])
+        scored_by_mode[mode] = [
+            asr_metrics.score_row(item, row, language=_item_language(item))
+            for item, row in zip(items, rows[mode], strict=True)
+        ]
+    return scored_by_mode
 
 
 def evaluate(
@@ -490,14 +528,31 @@ def evaluate(
 
 
 def _rescored(items: list[dict]) -> list[dict]:
-    """The rows of a report reduced to what pairs and scores them, the word counts recomputed from the texts."""
-    return [
-        {
-            **{key: item[key] for key in ("category", "name", "wav") if key in item},
-            **asr_metrics.wer_counts(item["ref"], item["hyp"], language=item.get("language") or "en"),
-        }
-        for item in items
-    ]
+    """The rows of a report reduced to what pairs and scores them, rescored via `asr_metrics.score_row`."""
+    out: list[dict] = []
+    for item in items:
+        scored = asr_metrics.score_row(
+            {"category": item.get("category", ""), "wav": item.get("wav", ""), "ref": item["ref"]},
+            {
+                "wav": item.get("wav", ""),
+                "text": item["hyp"],
+                "eval_count": 0,
+                "encoder_ms": 0.0,
+                "total_ms": 0.0,
+                "audio_s": 0.0,
+                "duty_pct": 0.0,
+            },
+            mid_break_categories=(),
+            language=_item_language(item),
+        )
+        out.append(
+            {
+                **{key: item[key] for key in ("category", "name", "wav") if key in item},
+                "language": scored["language"],
+                **{key: scored[key] for key in _RESCORED_COUNT_KEYS},
+            }
+        )
+    return out
 
 
 def load_baseline(path: pathlib.Path, cfgs: list[str]) -> dict[str, list[dict]]:
