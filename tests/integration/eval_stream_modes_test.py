@@ -4,7 +4,7 @@
 usage: eval_stream_modes_test.py cli EVAL_STREAM
        eval_stream_modes_test.py modes EVAL_STREAM SPEECH_WAV [MODEL_DIR]
 
-``modes`` exits 77 (skipped) when MODEL_DIR holds no Parakeet model. It needs only the standard library.
+``modes`` exits 77 (skipped) when MODEL_DIR holds no Cohere CoreML model. It needs only the standard library.
 """
 
 import json
@@ -17,7 +17,7 @@ import tempfile
 import wave
 
 SKIPPED = 77
-DEFAULT_MODEL = pathlib.Path.home() / "Library/Application Support/ane-dictate/parakeet"
+DEFAULT_MODEL = pathlib.Path.home() / "Library/Application Support/ane-dictate/cohere"
 
 
 def run(binary: str, *args: str) -> subprocess.CompletedProcess:
@@ -84,14 +84,13 @@ def check_schema(row: dict) -> None:
 
 
 def test_modes(binary: str, speech_wav: str, model_dir: pathlib.Path) -> int:
-    if any((model_dir / "coreml_q4" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
-        backend, precision = "parakeet-coreml", "q4"
-    elif any((model_dir / "coreml_q8" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
-        backend, precision = "parakeet-coreml", "q8"
-    elif (model_dir / "model.safetensors").is_file():
-        backend, precision = "parakeet-ane", "q8"
+    enc_names = ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
+    if any((model_dir / "coreml_q8" / name).is_dir() for name in enc_names):
+        backend, precision = "cohere-coreml", "q8"
+    elif any((model_dir / "coreml_q4" / name).is_dir() for name in enc_names):
+        backend, precision = "cohere-coreml", "q4"
     else:
-        print(f"skipped: no Parakeet model in {model_dir}")
+        print(f"skipped: no Cohere CoreML model in {model_dir}")
         return SKIPPED
     with tempfile.TemporaryDirectory() as tmp:
         noise = pathlib.Path(tmp) / "noise.wav"

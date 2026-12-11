@@ -3,7 +3,7 @@
 
 Synthesizes speech with /usr/bin/say, builds clips of three phrases separated by 2 s, 4 s and 8 s pauses (in digital
 silence and in -50 dBFS stationary room noise) and clips that end right after their last word, runs them through
-eval-stream with the real Parakeet model, and checks that
+eval-stream with the real Cohere CoreML model, and checks that
 
   * no phrase after a pause is lost and none is typed twice (no pause-resume stall),
   * the last word of a clip that stops abruptly is typed (no swallowed final word),
@@ -12,7 +12,7 @@ eval-stream with the real Parakeet model, and checks that
 
 usage: e2e_stream_test.py --eval-stream PATH [--model DIR] [--max-last-word-lag-ms N] [--keep DIR]
 
-Exits 77 (skipped) without a Parakeet model in --model, or without say/afconvert. Standard library only.
+Exits 77 (skipped) without a Cohere CoreML model in --model, or without say/afconvert. Standard library only.
 """
 
 import argparse
@@ -29,7 +29,7 @@ import wave
 
 SKIPPED = 77
 SR = 16000
-DEFAULT_MODEL = pathlib.Path.home() / "Library/Application Support/ane-dictate/parakeet"
+DEFAULT_MODEL = pathlib.Path.home() / "Library/Application Support/ane-dictate/cohere"
 VOICES = ("Samantha", "Daniel")
 # Short first phrases (2-4 words): too few words for the timestamp trim, so the window survives only by compaction.
 PHRASE_SETS = (
@@ -204,14 +204,12 @@ def main() -> int:
     args = ap.parse_args()
 
     model = pathlib.Path(args.model)
-    if any((model / "coreml_q4" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
-        backend, precision = "parakeet-coreml", "q4"
-    elif any((model / "coreml_q8" / name).is_dir() for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")):
-        backend, precision = "parakeet-coreml", "q8"
-    elif (model / "model.safetensors").is_file():
-        backend, precision = "parakeet-ane", "q8"
+    if any((model / "coreml_q8" / name).is_dir() for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")):
+        backend, precision = "cohere-coreml", "q8"
+    elif any((model / "coreml_q4" / name).is_dir() for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")):
+        backend, precision = "cohere-coreml", "q4"
     else:
-        print(f"skipped: no Parakeet model in {model}")
+        print(f"skipped: no Cohere CoreML model in {model}")
         return SKIPPED
     if not all(pathlib.Path(tool).is_file() for tool in ("/usr/bin/say", "/usr/bin/afconvert")):
         print("skipped: /usr/bin/say and /usr/bin/afconvert are needed to synthesize speech")

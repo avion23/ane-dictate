@@ -1,0 +1,274 @@
+#include "ane/fp16.hpp"
+#include "ane/safetensors.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+namespace io = dictate::ane_io;
+
+void check(bool ok, const char *what) {
+    if (!ok)
+        throw std::runtime_error(std::string("failed: ") + what);
+}
+
+template <class Error, class Fn> bool throws(Fn &&fn) {
+    try {
+        fn();
+    } catch (const Error &) {
+        return true;
+    }
+    return false;
+}
+
+void write_safetensors(const std::filesystem::path &path, const std::string &header, const std::vector<float> &data) {
+    std::ofstream out(path, std::ios::binary);
+    const uint64_t len = uint64_t(header.size());
+    out.write(reinterpret_cast<const char *>(&len), sizeof(len));
+    out.write(header.data(), std::streamsize(header.size()));
+    out.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size() * sizeof(float)));
+}
+
+void write_raw_safetensors(const std::filesystem::path &path, uint64_t header_len, const std::string &header,
+                           const std::vector<float> &data) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(&header_len), sizeof(header_len));
+    out.write(header.data(), std::streamsize(header.size()));
+    out.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size() * sizeof(float)));
+}
+
+void test_safetensors() {
+    const auto tmp = std::filesystem::temp_directory_path() / "ane-dictate-st-test.safetensors";
+
+    // Intentionally odd header length to prove unaligned data_offset is handled safely under UBSan.
+    const std::string hdr =
+        R"({"__metadata__":{"fmt":"pt","nested":{"a":[1,2,3]}},"a":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]},"b":{"dtype":"F32","shape":[1],"data_offsets":[16,20]}})";
+    check((8 + hdr.size()) % 4 != 0, "unaligned data start");
+    write_safetensors(tmp, hdr, {1.5f, -2.25f, 3.0f, 4.75f, 9.5f});
+
+    {
+        io::SafetensorsFile st(tmp.string());
+        const auto a = st.take_f32("a", {2, 2});
+        check(a.size() == 4 && a[0] == 1.5f && a[1] == -2.25f && a[2] == 3.0f && a[3] == 4.75f, "tensor a values");
+        check(throws<std::runtime_error>([&] { st.check_consumed(); }), "unconsumed tensor throws");
+        const auto b = st.take_f32("b", {1});
+        check(b.size() == 1 && b[0] == 9.5f, "tensor b values");
+        st.check_consumed();
+    }
+
+    // Wrong shape throws.
+    {
+        io::SafetensorsFile st(tmp.string());
+        check(throws<std::runtime_error>([&] { (void)st.take_f32("a", {4}); }), "shape mismatch throws");
+    }
+
+    // Truncated file throws.
+    {
+        std::ofstream out(tmp, std::ios::binary);
+        const uint64_t len = 100;
+        out.write(reinterpret_cast<const char *>(&len), sizeof(len));
+        out.write("{}", 2);
+    }
+    check(throws<std::runtime_error>([&] { io::SafetensorsFile st(tmp.string()); }), "truncated header throws");
+
+    std::filesystem::remove(tmp);
+}
+
+// A NaN or Inf weight poisons every INT8 row scale and logit downstream, so the reader rejects it at ingress.
+void test_safetensors_nonfinite() {
+    const auto tmp = std::filesystem::temp_directory_path() / "ane-dictate-st-nonfinite-test.safetensors";
+    const std::string hdr = R"({"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})";
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()}) {
+        write_safetensors(tmp, hdr, {1.f, bad, 3.f, 4.f});
+        io::SafetensorsFile st(tmp.string());
+        check(throws<std::runtime_error>([&] { (void)st.take_f32("a", {4}); }), "non-finite tensor throws");
+    }
+    write_safetensors(tmp, hdr, {1.f, std::numeric_limits<float>::max(), -0.f, std::numeric_limits<float>::denorm_min()});
+    {
+        io::SafetensorsFile st(tmp.string());
+        check(st.take_f32("a", {4}).size() == 4, "extreme finite tensor loads");
+    }
+    std::filesystem::remove(tmp);
+}
+
+// FP16 holds |x| < 65520; to_f16 reports a value that became Inf/NaN so weight loaders can refuse it.
+void test_f16_bounds() {
+    std::array<float16_t, 6> half{};
+    const std::array<float, 6> ok{0.f, -1.5f, 65504.f, -65504.f, 0x1p-14f, 1e-9f};
+    check(io::to_f16(ok.data(), half.data(), ok.size()), "representable values convert");
+    check(float(half[2]) == 65504.f && float(half[3]) == -65504.f && float(half[1]) == -1.5f, "FP16 values");
+    for (const float bad : {65520.f, -1e6f, std::numeric_limits<float>::infinity(),
+                            std::numeric_limits<float>::quiet_NaN()})
+        for (size_t at = 0; at < ok.size(); ++at) { // both the 4-wide NEON body and the scalar tail
+            auto v = ok;
+            v[at] = bad;
+            check(!io::to_f16(v.data(), half.data(), v.size()), "FP16 overflow reported");
+        }
+}
+
+void test_safetensors_boundaries() {
+    check(io::all_finite(nullptr, 0), "empty slice is finite");
+    const std::array<float, 3> ok{0.f, -0.f, std::numeric_limits<float>::max()};
+    check(io::all_finite(ok.data(), ok.size()), "finite extremes pass");
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()}) {
+        const std::array<float, 2> arr{1.f, bad};
+        check(!io::all_finite(arr.data(), arr.size()), "non-finite rejected");
+    }
+
+    // f16_to_f32 round-trips exact FP16 values across 4-wide NEON and scalar tails.
+    for (const size_t n : {size_t(0), size_t(1), size_t(5), size_t(8)}) {
+        std::vector<float> src(n), dst(n, 0.f);
+        std::vector<float16_t> half(n);
+        for (size_t i = 0; i < n; ++i)
+            src[i] = float(int(i) - 3) * 0.5f;
+        check(io::to_f16(src.data(), half.data(), n), "to_f16 succeeds");
+        io::f16_to_f32(half.data(), dst.data(), n);
+        for (size_t i = 0; i < n; ++i)
+            check(dst[i] == src[i], "f16_to_f32 round-trip");
+    }
+
+    const auto tmp = std::filesystem::temp_directory_path() / "ane-dictate-st-bounds-test.safetensors";
+    write_raw_safetensors(tmp, 0, "{}", {});
+    check(throws<std::runtime_error>([&] { io::SafetensorsFile st(tmp.string()); }), "zero header_len throws");
+
+    const std::string hdr_inv = R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[8,4]}})";
+    write_raw_safetensors(tmp, hdr_inv.size(), hdr_inv, {1.f, 2.f});
+    check(throws<std::runtime_error>([&] { io::SafetensorsFile st(tmp.string()); }), "inverted data_offsets throws");
+
+    const std::string hdr_oob = R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,12]}})";
+    write_raw_safetensors(tmp, hdr_oob.size(), hdr_oob, {1.f});
+    check(throws<std::runtime_error>([&] { io::SafetensorsFile st(tmp.string()); }), "past-EOF data_offsets throws");
+
+    const std::string hdr_dup =
+        R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})";
+    write_raw_safetensors(tmp, hdr_dup.size(), hdr_dup, {1.f});
+    check(throws<std::runtime_error>([&] { io::SafetensorsFile st(tmp.string()); }), "duplicate tensor throws");
+
+    const std::string hdr_incomplete = R"({"a":{"dtype":"F32","shape":[1]}})";
+    write_raw_safetensors(tmp, hdr_incomplete.size(), hdr_incomplete, {1.f});
+    check(throws<std::runtime_error>([&] { io::SafetensorsFile st(tmp.string()); }), "incomplete metadata throws");
+
+    const std::string hdr_i32 = R"({"a":{"dtype":"I32","shape":[2],"data_offsets":[0,8]}})";
+    write_raw_safetensors(tmp, hdr_i32.size(), hdr_i32, {1.f, 2.f});
+    {
+        io::SafetensorsFile st(tmp.string());
+        check(st.contains("a"), "contains tensor before failed take");
+        check(throws<std::runtime_error>([&] { (void)st.take_f32("a", {2}); }), "wrong dtype throws");
+        check(st.contains("a"), "failed take preserves contains() state");
+    }
+
+    const std::string hdr_bad_bytes = R"({"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}})";
+    write_raw_safetensors(tmp, hdr_bad_bytes.size(), hdr_bad_bytes, {1.f});
+    {
+        io::SafetensorsFile st(tmp.string());
+        check(throws<std::runtime_error>([&] { (void)st.take_f32("a", {2}); }), "byte mismatch throws");
+    }
+    std::filesystem::remove(tmp);
+}
+
+// Naive planar [channels][stride] -> row-major [valid_t][channels], the definition the block transpose must match.
+std::vector<float> reference_transpose(const std::vector<float16_t> &src, size_t stride, size_t channels,
+                                       size_t valid_t) {
+    std::vector<float> out(valid_t * channels);
+    for (size_t c = 0; c < channels; ++c)
+        for (size_t t = 0; t < valid_t; ++t)
+            out[t * channels + c] = float(src[c * stride + t]);
+    return out;
+}
+
+// One geometry: `slack` columns past valid_t in every row hold NaN and Inf, which must be neither copied nor reported.
+// Without slack the source ends at its last valid value, so ASan sees any read past it.
+void check_transpose(size_t channels, size_t valid_t, size_t slack) {
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    const size_t stride = valid_t + slack;
+    std::vector<float16_t> src(valid_t == 0 ? 0 : (channels - 1) * stride + valid_t + slack);
+    for (size_t c = 0; c < channels; ++c) {
+        for (size_t t = 0; t < valid_t; ++t) // multiples of 1/8 below 1024: exact in FP16
+            src[c * stride + t] = float16_t(float(int((c * 131 + t * 17) % 16001) - 8000) * 0.125f);
+        for (size_t t = valid_t; t < stride && valid_t > 0; ++t)
+            src[c * stride + t] = float16_t((c + t) % 2 ? nan : (c % 3 ? inf : -inf));
+    }
+    if (valid_t > 0 && channels > 2) { // values the checker must not mistake for non-finite ones
+        src[0] = float16_t(-0.f);
+        src[stride] = float16_t(65504.f);       // largest FP16
+        src[2 * stride] = float16_t(0x1p-24f);  // denormal FP16
+    }
+    constexpr size_t guard = 8;
+    constexpr float sentinel = -12345.5f;
+    const size_t n = valid_t * channels;
+    const auto want = reference_transpose(src, stride, channels, valid_t);
+    std::vector<float> got(n + guard, sentinel);
+    check(io::transpose_planar_f16_to_row_checked(src.data(), stride, channels, valid_t, got.data()),
+          "finite planar input is accepted");
+    check(n == 0 || std::memcmp(got.data(), want.data(), n * sizeof(float)) == 0, "block transpose is bit-exact");
+    check(std::all_of(got.begin() + std::ptrdiff_t(n), got.end(), [&](float v) { return v == sentinel; }),
+          "block transpose writes nothing past [valid_t][channels]");
+    if (n == 0)
+        return;
+
+    // Every value of the last block row/column, the scalar tails and the corners, poisoned one at a time.
+    std::vector<std::pair<size_t, size_t>> at{{0, 0}, {channels - 1, 0}, {0, valid_t - 1}, {channels - 1, valid_t - 1},
+                                              {channels / 2, valid_t / 2}};
+    for (size_t c = channels >= 5 ? channels - 5 : 0; c < channels; ++c)
+        for (size_t t = valid_t >= 5 ? valid_t - 5 : 0; t < valid_t; ++t)
+            at.emplace_back(c, t);
+    for (const auto &[c, t] : at)
+        for (const float poison : {nan, inf, -inf}) {
+            const float16_t saved = std::exchange(src[c * stride + t], float16_t(poison));
+            check(!io::transpose_planar_f16_to_row_checked(src.data(), stride, channels, valid_t, got.data()),
+                  "NaN and +-Inf are reported wherever they sit");
+            src[c * stride + t] = saved;
+        }
+    check(io::transpose_planar_f16_to_row_checked(src.data(), stride, channels, valid_t, got.data()),
+          "restored input is finite again");
+}
+
+void test_transpose_planar() {
+    for (const size_t channels : {size_t(1), size_t(3), size_t(4), size_t(5), size_t(8), size_t(13), size_t(768)})
+        for (const size_t valid_t : {size_t(0), size_t(1), size_t(3), size_t(4), size_t(5), size_t(17), size_t(32)})
+            for (const size_t slack : {size_t(0), size_t(3)})
+                check_transpose(channels, valid_t, slack);
+    // Large Cohere encoder bucket geometry: [1024][112] read at odd valid_t = 111.
+    check_transpose(1024, 111, 1);
+
+    // Verify 8-wide NEON to_f16_bits + all_finite_f16 ingress guard across aligned and tail lengths.
+    for (const size_t len : {size_t(0), size_t(1), size_t(7), size_t(8), size_t(15), size_t(19)}) {
+        std::vector<float> src(len, 1.5f);
+        std::vector<uint16_t> dst(len, 0u);
+        check(io::to_f16_bits(src.data(), dst.data(), len), "finite values convert cleanly to binary16");
+        check(io::all_finite_f16(reinterpret_cast<const float16_t *>(dst.data()), len), "binary16 output is finite");
+        if (len > 0) {
+            src[len - 1] = 70000.f;
+            check(!io::to_f16_bits(src.data(), dst.data(), len), "FP16 overflow (>= 65520) is rejected at ingress");
+            check(!io::all_finite_f16(reinterpret_cast<const float16_t *>(dst.data()), len),
+                  "all_finite_f16 detects overflowed Inf");
+        }
+    }
+}
+} // namespace
+
+int main() try {
+    test_safetensors();
+    test_safetensors_nonfinite();
+    test_f16_bounds();
+    test_safetensors_boundaries();
+    test_transpose_planar();
+    std::puts("ane-io-test: all passed");
+    return 0;
+} catch (const std::exception &e) {
+    std::fprintf(stderr, "ane-io-test: %s\n", e.what());
+    return 1;
+}

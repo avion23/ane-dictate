@@ -2,7 +2,6 @@
 
 #include "asr/bundle_manifest.hpp"
 #include "asr/cohere/cohere_coreml.hpp"
-#include "asr/parakeet/parakeet_coreml.hpp"
 #include "asr/transcriber.hpp"
 #include "core/audio_io.hpp"
 #include "core/sample_window.hpp"
@@ -135,7 +134,7 @@ struct dictate_loaded_model_c {
     std::unique_ptr<Transcriber> transcriber;
     std::string loaded_dir;
     Precision loaded_precision{Precision::q8};
-    ModelFamily loaded_family{ModelFamily::parakeet};
+    ModelFamily loaded_family{ModelFamily::cohere};
     bool loaded_has_shared{false};
 };
 
@@ -448,14 +447,9 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
             return fail(2, msg);
         }
 
-        const bool use_both = allow_dual_buckets || inspected->has_shared_encoder;
-        const CoreMLBuckets buckets = use_both ? CoreMLBuckets::both : CoreMLBuckets::large_only;
+        const CoreMLBuckets buckets = allow_dual_buckets ? CoreMLBuckets::both : CoreMLBuckets::large_only;
         const auto load_start = Clock::now();
-        std::unique_ptr<Transcriber> tr =
-            (inspected->family == ModelFamily::cohere)
-                ? make_cohere_coreml_transcriber(inspected->bundle_dir, prec,
-                                                 allow_dual_buckets ? CoreMLBuckets::both : CoreMLBuckets::large_only)
-                : make_parakeet_coreml_transcriber(inspected->bundle_dir, prec, buckets);
+        std::unique_ptr<Transcriber> tr = make_cohere_coreml_transcriber(inspected->bundle_dir, prec, buckets);
         const double load_ms = ms_since(load_start);
         if (!tr)
             return fail(5, "Backend factory returned null Transcriber.");
@@ -801,10 +795,7 @@ int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *buck
         return 31;
     }
     try {
-        const CoreMLPlanStats stats =
-            (m->loaded_family == ModelFamily::cohere)
-                ? inspect_cohere_coreml_plan(m->loaded_dir, m->loaded_precision, bucket)
-                : inspect_parakeet_coreml_plan(m->loaded_dir, m->loaded_precision, bucket);
+        const CoreMLPlanStats stats = inspect_cohere_coreml_plan(m->loaded_dir, m->loaded_precision, bucket);
         if (out_stats) {
             out_stats->available = true;
             out_stats->total_ops = stats.total_ops;

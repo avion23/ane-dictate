@@ -102,13 +102,19 @@ def test_ios_shared_ane_layer_has_zero_private_ane_symbols() -> None:
 
 
 def test_zero_fp32_ane_surface_calls_or_dead_f32_transpose() -> None:
-    for rel in ("asr/parakeet/parakeet_ane.cpp", "asr/whistle/encoder.cpp"):
-        text = (SRC_ROOT / rel).read_text(encoding="utf-8")
-        assert "session_.write(" not in text and "session_.read(" not in text, (
-            f"src/{rel} must use write_f16/read_f16 on binary16 ANE surfaces"
-        )
     for path in _iter_cpp_files(SRC_ROOT):
-        assert "transpose_planar_f32_to_row_checked" not in path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(REPO_ROOT)
+        assert "AppleNeuralEngine" not in text and "_ANE" not in text and "<ane/ane" not in text, (
+            f"{rel} must not reference private ANE APIs"
+        )
+        assert "<mlx/" not in text, f"{rel} must not depend on MLX C++ headers"
+        assert "session_.write(" not in text and "session_.read(" not in text, (
+            f"{rel} must use binary16 ANE surfaces"
+        )
+        assert "transpose_planar_f32_to_row_checked" not in text, (
+            f"{rel} must not reintroduce dead FP32 planar transpose"
+        )
 
 
 def test_zero_silent_or_true_in_shell_scripts() -> None:

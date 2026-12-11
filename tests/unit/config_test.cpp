@@ -33,7 +33,7 @@ int main() try {
         std::istringstream in(
             "# comment line\n"
             "\n"
-            "  backend = whistle   # inline comment\n"
+            "  backend = cohere-coreml   # inline comment\n"
             "precision = \"q4\" # quoted + inline comment\n"
             "lang = 'de'\n"
             "model = \"~/Library/Application Support/ane-dictate/model#1\"\n"
@@ -42,7 +42,7 @@ int main() try {
             "hotkey = false\r\n");
         const auto c = dictate::parse_config(in, "cfg", "/Users/alice");
         check(c.loaded && c.path == "cfg", "loaded metadata");
-        check(c.backend && *c.backend == "whistle", "backend");
+        check(c.backend && *c.backend == "cohere-coreml", "backend");
         check(c.precision && *c.precision == "q4", "precision quoted");
         check(c.lang && *c.lang == "de", "lang single-quoted");
         check(c.model && *c.model == "/Users/alice/Library/Application Support/ane-dictate/model#1", "model ~ expand");
@@ -71,13 +71,13 @@ int main() try {
         std::istringstream in("model = /Users/bob's models/it's # trailing comment\n"
                               "socket = \" spaced # not a comment \"   # comment\n"
                               "lang = \"it's\"\n"
-                              "backend = ~whistle\n"
+                              "backend = ~cohere\n"
                               "hotkey = yes");
         const auto c = dictate::parse_config(in, "cfg", "");
         check(c.model && *c.model == "/Users/bob's models/it's", "apostrophes in a bare value are literal");
         check(c.socket && *c.socket == " spaced # not a comment ", "quoted value keeps spaces and '#'");
         check(c.lang && *c.lang == "it's", "other quote character inside a quoted value");
-        check(c.backend && *c.backend == "~whistle", "only ~ and ~/ are home-relative");
+        check(c.backend && *c.backend == "~cohere", "only ~ and ~/ are home-relative");
         check(c.hotkey && *c.hotkey, "last line without a newline");
     }
 
@@ -85,11 +85,11 @@ int main() try {
     const auto tmp = std::filesystem::temp_directory_path() / "ane-dictate-config-test.conf";
     {
         std::ofstream out(tmp);
-        out << "backend = parakeet\nprecision = q4\nhotkey = true\n";
+        out << "backend = cohere\nprecision = q4\nhotkey = true\n";
     }
     setenv("ANE_DICTATE_CONFIG", tmp.c_str(), 1);
     const auto loaded = dictate::load_config();
-    check(loaded.loaded && loaded.backend == "parakeet" && loaded.precision == "q4" && loaded.hotkey == true,
+    check(loaded.loaded && loaded.backend == "cohere" && loaded.precision == "q4" && loaded.hotkey == true,
           "load_config explicit file");
     std::filesystem::remove(tmp);
 
@@ -118,7 +118,7 @@ int main() try {
 
     // max_minutes: a whole number of minutes, 0 meaning unlimited; unset when absent.
     {
-        std::istringstream none("backend = whistle\n");
+        std::istringstream none("backend = cohere-coreml\n");
         check(!dictate::parse_config(none, "t", "").max_minutes.has_value(), "max_minutes unset by default");
         std::istringstream zero("max_minutes = 0\n");
         check(dictate::parse_config(zero, "t", "").max_minutes == 0u, "max_minutes 0");
@@ -162,14 +162,10 @@ int main() try {
     }
 
     // Backend, precision, and language enum parsers.
-    check(dictate::parse_backend("parakeet-ane") == dictate::Backend::parakeet_ane, "parse parakeet-ane");
-    check(dictate::parse_backend("parakeet") == dictate::Backend::parakeet_ane, "parse parakeet alias");
-    check(dictate::parse_backend("parakeet-coreml") == dictate::Backend::parakeet_coreml, "parse parakeet-coreml");
-    check(dictate::parse_backend("parakeet-mlx") == dictate::Backend::parakeet_mlx, "parse parakeet-mlx");
     check(dictate::parse_backend("cohere-coreml") == dictate::Backend::cohere_coreml, "parse cohere-coreml");
     check(dictate::parse_backend("cohere") == dictate::Backend::cohere_coreml, "parse cohere alias");
-    check(dictate::parse_backend("whistle") == dictate::Backend::whistle, "parse whistle");
-    check(!dictate::parse_backend("unknown").has_value(), "reject unknown backend");
+    for (const char *legacy : {"parakeet-ane", "parakeet", "parakeet-coreml", "parakeet-mlx", "whistle", "unknown"})
+        check(!dictate::parse_backend(legacy).has_value(), "reject removed/unknown backend");
     check(dictate::parse_precision("q8") == dictate::Precision::q8, "parse q8");
     check(!dictate::parse_precision("fp16").has_value(), "fp16 is not a precision to choose");
     check(dictate::parse_precision("q4") == dictate::Precision::q4, "parse q4");

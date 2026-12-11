@@ -173,13 +173,13 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
     namespace fs = std::filesystem;
     const fs::path root(model_dir);
     std::error_code ec;
-    const bool has_q4 = fs::is_directory(root / "coreml_q4" / "encoder.mlmodelc", ec) ||
-                        fs::is_directory(root / "coreml_q4" / "encoder_t112.mlmodelc", ec);
-    const bool has_q8 = fs::is_directory(root / "coreml_q8" / "encoder.mlmodelc", ec) ||
-                        fs::is_directory(root / "coreml_q8" / "encoder_t112.mlmodelc", ec);
-    const auto transcriber = has_q4   ? make_transcriber(Backend::parakeet_coreml, model_dir, Precision::q4)
-                             : has_q8 ? make_transcriber(Backend::parakeet_coreml, model_dir, Precision::q8)
-                                      : make_transcriber(Backend::parakeet_ane, model_dir, Precision::q8);
+    const auto has_cohere_prec = [&](const char *sub) {
+        return fs::is_directory(root / sub / "encoder_t112.mlmodelc", ec) ||
+               fs::is_directory(root / sub / "encoder_s0_t112.mlmodelc", ec);
+    };
+    const bool has_q8 = has_cohere_prec("coreml_q8");
+    const auto transcriber =
+        make_transcriber(Backend::cohere_coreml, model_dir, has_q8 ? Precision::q8 : Precision::q4);
     if (!vocab_path.empty())
         transcriber->set_vocab(vocab_path);
 
@@ -382,10 +382,10 @@ int run_accessibility_test() {
             return kSkippedReturnCode;
         }
 
-        const std::string payload = "Hello, Parakeet — Café 🚀 line1\nline2";
+        const std::string payload = "Hello, Cohere — Café 🚀 line1\nline2";
         type_text(payload);
 
-        NSString *expected = @"Hello, Parakeet — Café 🚀 line1\nline2";
+        NSString *expected = @"Hello, Cohere — Café 🚀 line1\nline2";
         pump_appkit(1.5, ^BOOL {
             return [text_view.string isEqualToString:expected];
         });
