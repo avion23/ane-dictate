@@ -1,8 +1,10 @@
 #pragma once
 #include "core/types.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dictate {
@@ -28,6 +30,37 @@ struct BundleInfo {
     size_t stage_count = 1;
     bool from_manifest = false;
 };
+
+struct ManifestFileEntry {
+    std::string rel_path;
+    uint64_t bytes = 0;
+    std::string sha256; // 64 lowercase FIPS 180-4 hex characters
+};
+
+struct BundleManifest {
+    uint32_t schema_version = 0;
+    ModelFamily family = ModelFamily::cohere;
+    std::string model_type;
+    Precision precision = Precision::q4;
+    std::string encoder_layout;
+    size_t stages = 1;
+    std::vector<int> buckets;
+    std::string head_file;
+    std::string vocab_file;
+    std::vector<ManifestFileEntry> files; // sorted by rel_path
+};
+
+// Returns true iff `rel` is a safe bundle-relative POSIX file path (no traversal, no absolute/backslash/control chars,
+// and not "bundle_manifest.json").
+bool is_safe_manifest_rel_path(std::string_view rel) noexcept;
+
+// Returns true iff `hex` is exactly 64 lowercase hexadecimal digits.
+bool is_valid_sha256_hex(std::string_view hex) noexcept;
+
+// Strictly parses and validates a downloadable `bundle_manifest.json` payload (schema v1, safe relative paths,
+// non-zero byte counts, lowercase 64-hex SHA-256 digests, and required head/vocab/encoder coverage).
+// Throws std::runtime_error with exact failure cause on malformed or incomplete manifests.
+BundleManifest parse_bundle_manifest(std::string_view json_text);
 
 // Inspects `directory/coreml_<precision>` (when `precision` is given) or `directory` itself (plus one child level
 // when `allow_nested_children` is true, matching iOS imported folders). Reads `bundle_manifest.json` when present

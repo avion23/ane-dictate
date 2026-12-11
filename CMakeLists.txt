@@ -262,8 +262,8 @@ target_compile_options(transcript-test PRIVATE ${strict_flags})
 target_link_libraries(transcript-test PRIVATE dictate_core)
 add_test(NAME transcript COMMAND transcript-test)
 
-# download.mm alone: what counts as a whole downloaded file, SHA-256, backup exclusion, and pinned URLs.
-add_executable(download-test tests/unit/download_test.cpp src/cli/download.mm)
+# download.mm + bundle_manifest.cpp: manifest parsing, SHA-256 verification, atomic staging, backup exclusion, and URLs.
+add_executable(download-test tests/unit/download_test.cpp src/cli/download.mm src/asr/bundle_manifest.cpp)
 set_source_files_properties(src/cli/download.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_include_directories(download-test PRIVATE src)
 target_compile_options(download-test PRIVATE ${strict_flags})

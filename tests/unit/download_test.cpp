@@ -126,6 +126,256 @@ int main() {
     check(!coreml_bundle_complete(mock_bundle.string(), Precision::q4),
           "empty weight.bin fails structural completeness");
 
+    // --- Cohere Transcribe 2.0 HF URLs, revision pinning & manifest verification ---
+    check(cohere_bundle_remote_subdir(CohereBundleVariant::full_2b, Precision::q8) == "coreml_q8",
+          "Cohere 2B q8 remote subdir");
+    check(cohere_bundle_remote_subdir(CohereBundleVariant::full_2b, Precision::q4) == "coreml_q4",
+          "Cohere 2B q4 remote subdir");
+    check(cohere_bundle_remote_subdir(CohereBundleVariant::nano, Precision::q4) == "nano/coreml_q4",
+          "Cohere Nano q4 remote subdir");
+    {
+        bool nano_q8_threw = false;
+        try {
+            (void)cohere_bundle_remote_subdir(CohereBundleVariant::nano, Precision::q8);
+        } catch (const std::invalid_argument &) {
+            nano_q8_threw = true;
+        }
+        check(nano_q8_threw, "Cohere Nano q8 fails loudly as unsupported");
+    }
+    check(cohere_base_url(CohereBundleVariant::full_2b, Precision::q8, "0123456789abcdef0123456789abcdef01234567") ==
+              "https://huggingface.co/avion23/cohere-transcribe-2.0-ane/resolve/"
+              "0123456789abcdef0123456789abcdef01234567/coreml_q8/",
+          "cohere_base_url pins explicit commit SHA");
+    check(cohere_base_url(CohereBundleVariant::nano, Precision::q4) ==
+              std::string("https://huggingface.co/") + cohere_ane_repo + "/resolve/" + cohere_ane_revision +
+              "/nano/coreml_q4/",
+          "cohere_base_url defaults to named cohere_ane_revision constant");
+    {
+        bool bad_rev_threw = false;
+        try {
+            (void)cohere_base_url(CohereBundleVariant::full_2b, Precision::q8, "../evil");
+        } catch (const std::invalid_argument &) {
+            bad_rev_threw = true;
+        }
+        check(bad_rev_threw, "cohere_base_url rejects unsafe revision string");
+    }
+
+    // Build a real synthetic 3-stage Cohere Q8 bundle on disk and verify manifest parsing + cryptographic checks.
+    const auto cohere_dir = dir / "cohere_q8_bundle";
+    const std::string cohere_vocab_json = R"({"model_type":"cohere_asr_v2","pieces":["\u2581","<|endoftext|>"]})";
+    const std::string valid_head = safetensors(header, 20);
+    const std::string valid_mil = "program(1.3) { func main<ios18>() {} }\n";
+    const std::string valid_weights = "cohere_stage_weights_payload_0123456789";
+
+    const auto write_cohere_stage = [&](const std::filesystem::path &root, int stage) {
+        const auto sdir = root / ("encoder_s" + std::to_string(stage) + "_t112.mlmodelc");
+        std::filesystem::create_directories(sdir / "weights");
+        write_file(sdir / "model.mil", valid_mil);
+        write_file(sdir / "coremldata.bin", "coreml");
+        write_file(sdir / "weights" / "weight.bin", valid_weights + std::to_string(stage));
+    };
+    std::filesystem::create_directories(cohere_dir);
+    write_file(cohere_dir / "cpu_head.safetensors", valid_head);
+    write_file(cohere_dir / "cohere_vocab.json", cohere_vocab_json);
+    write_cohere_stage(cohere_dir, 0);
+    write_cohere_stage(cohere_dir, 1);
+    write_cohere_stage(cohere_dir, 2);
+
+    check(cohere_vocab_complete((cohere_dir / "cohere_vocab.json").string()),
+          "valid cohere_vocab.json passes cohere_vocab_complete");
+
+    auto file_entry_json = [&](const std::string &rel) {
+        const auto p = cohere_dir / rel;
+        return "\"" + rel + "\": {\"bytes\": " + std::to_string(std::filesystem::file_size(p)) + ", \"sha256\": \"" +
+               sha256_file(p.string()) + "\"}";
+    };
+    const std::string valid_manifest_json =
+        "{\n"
+        "  \"schema_version\": 1,\n"
+        "  \"model_family\": \"cohere\",\n"
+        "  \"model_type\": \"cohere_asr_v2\",\n"
+        "  \"precision\": \"q8\",\n"
+        "  \"encoder_layout\": \"staged_chain\",\n"
+        "  \"stages\": 3,\n"
+        "  \"buckets\": [112],\n"
+        "  \"head_file\": \"cpu_head.safetensors\",\n"
+        "  \"vocab_file\": \"cohere_vocab.json\",\n"
+        "  \"files\": {\n"
+        "    " +
+        file_entry_json("cohere_vocab.json") + ",\n    " + file_entry_json("cpu_head.safetensors") + ",\n    " +
+        file_entry_json("encoder_s0_t112.mlmodelc/coremldata.bin") + ",\n    " +
+        file_entry_json("encoder_s0_t112.mlmodelc/model.mil") + ",\n    " +
+        file_entry_json("encoder_s0_t112.mlmodelc/weights/weight.bin") + ",\n    " +
+        file_entry_json("encoder_s1_t112.mlmodelc/coremldata.bin") + ",\n    " +
+        file_entry_json("encoder_s1_t112.mlmodelc/model.mil") + ",\n    " +
+        file_entry_json("encoder_s1_t112.mlmodelc/weights/weight.bin") + ",\n    " +
+        file_entry_json("encoder_s2_t112.mlmodelc/coremldata.bin") + ",\n    " +
+        file_entry_json("encoder_s2_t112.mlmodelc/model.mil") + ",\n    " +
+        file_entry_json("encoder_s2_t112.mlmodelc/weights/weight.bin") +
+        "\n  }\n}\n";
+    write_file(cohere_dir / "bundle_manifest.json", valid_manifest_json);
+
+    const BundleManifest parsed = parse_bundle_manifest(valid_manifest_json);
+    check(parsed.schema_version == 1 && parsed.family == ModelFamily::cohere && parsed.precision == Precision::q8 &&
+              parsed.stages == 3 && parsed.files.size() == 11,
+          "parse_bundle_manifest parses valid 3-stage Cohere Q8 manifest");
+    check(cohere_bundle_complete(cohere_dir.string(), Precision::q8),
+          "cohere_bundle_complete accepts valid manifest-backed Q8 bundle");
+    check(!cohere_bundle_complete(cohere_dir.string(), Precision::q4),
+          "cohere_bundle_complete rejects precision mismatch (q4 vs q8)");
+    {
+        bool ok = true;
+        try {
+            verify_bundle_against_manifest(cohere_dir.string(), parsed, Precision::q8);
+        } catch (const std::exception &) {
+            ok = false;
+        }
+        check(ok, "verify_bundle_against_manifest passes on intact 3-stage Cohere bundle");
+    }
+
+    const auto expect_parse_reject = [&](const std::string &json, const char *label) {
+        bool threw = false;
+        try {
+            (void)parse_bundle_manifest(json);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        check(threw, label);
+    };
+
+    // Path traversal, unsafe characters, bad digests, missing required files.
+    const std::string dummy_sha(64, 'a');
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","precision":"q4","stages":1,"head_file":"cpu_head.safetensors",)"
+        R"("vocab_file":"cohere_vocab.json","files":{"../escape.bin":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cpu_head.safetensors":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects '../' path traversal");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","precision":"q4","stages":1,"head_file":"cpu_head.safetensors",)"
+        R"("vocab_file":"cohere_vocab.json","files":{"\u002e\u002e/escape.bin":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cpu_head.safetensors":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects JSON-escaped \\u002e\\u002e path traversal");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","precision":"q4","stages":1,"head_file":"cpu_head.safetensors",)"
+        R"("vocab_file":"cohere_vocab.json","files":{"/abs/path.bin":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cpu_head.safetensors":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects absolute paths");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","precision":"q4","stages":1,"head_file":"cpu_head.safetensors",)"
+        R"("vocab_file":"cohere_vocab.json","files":{"bundle_manifest.json":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cpu_head.safetensors":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects self-referential bundle_manifest.json entry");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","precision":"q4","stages":1,"head_file":"cpu_head.safetensors",)"
+        R"("vocab_file":"cohere_vocab.json","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+            std::string(64, 'A') + R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects uppercase SHA-256 hex");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","precision":"q4","stages":1,"head_file":"cpu_head.safetensors",)"
+        R"("vocab_file":"cohere_vocab.json","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects missing vocab_file in files");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","precision":"q4","stages":1,"head_file":"cpu_head.safetensors",)"
+        R"("vocab_file":"cohere_vocab.json","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t32.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects single-stage Cohere manifest missing encoder_t112.mlmodelc");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","precision":"q8","stages":3,"head_file":"cpu_head.safetensors",)"
+        R"("vocab_file":"cohere_vocab.json","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_s0_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_s1_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects staged Cohere manifest missing stage 2");
+
+    // Checksum mismatch (exact same byte length, 1 byte flipped).
+    {
+        const auto wpath = cohere_dir / "encoder_s1_t112.mlmodelc" / "weights" / "weight.bin";
+        std::string corrupted = valid_weights + "1";
+        corrupted[0] = 'X';
+        write_file(wpath, corrupted);
+        bool sha_rejected = false;
+        try {
+            verify_bundle_against_manifest(cohere_dir.string(), parsed, Precision::q8);
+        } catch (const std::runtime_error &e) {
+            sha_rejected = std::string(e.what()).find("SHA-256 mismatch") != std::string::npos;
+        }
+        check(sha_rejected, "verify_bundle_against_manifest rejects 1-byte checksum mismatch");
+        write_file(wpath, valid_weights + "1");
+    }
+
+    // Size mismatch (truncated by 1 byte).
+    {
+        const auto wpath = cohere_dir / "encoder_s2_t112.mlmodelc" / "weights" / "weight.bin";
+        write_file(wpath, valid_weights);
+        bool size_rejected = false;
+        try {
+            verify_bundle_against_manifest(cohere_dir.string(), parsed, Precision::q8);
+        } catch (const std::runtime_error &e) {
+            size_rejected = std::string(e.what()).find("size mismatch") != std::string::npos;
+        }
+        check(size_rejected, "verify_bundle_against_manifest rejects byte-size mismatch");
+        write_file(wpath, valid_weights + "2");
+    }
+
+    // Missing required file.
+    {
+        const auto mpath = cohere_dir / "encoder_s0_t112.mlmodelc" / "model.mil";
+        std::filesystem::remove(mpath);
+        bool missing_rejected = false;
+        try {
+            verify_bundle_against_manifest(cohere_dir.string(), parsed, Precision::q8);
+        } catch (const std::runtime_error &e) {
+            missing_rejected = std::string(e.what()).find("missing required file") != std::string::npos;
+        }
+        check(missing_rejected, "verify_bundle_against_manifest rejects missing file");
+        write_file(mpath, valid_mil);
+    }
+
+    // Symlink smuggling inside bundle directory must be rejected.
+    {
+        const auto outside = dir / "outside_weight.bin";
+        write_file(outside, valid_weights + "0");
+        const auto wpath = cohere_dir / "encoder_s0_t112.mlmodelc" / "weights" / "weight.bin";
+        std::filesystem::remove(wpath);
+        std::filesystem::create_symlink(outside, wpath);
+        bool symlink_rejected = false;
+        try {
+            verify_bundle_against_manifest(cohere_dir.string(), parsed, Precision::q8);
+        } catch (const std::runtime_error &e) {
+            symlink_rejected = std::string(e.what()).find("symlink") != std::string::npos;
+        }
+        check(symlink_rejected, "verify_bundle_against_manifest rejects symlinked file inside bundle");
+        std::filesystem::remove(wpath);
+        write_file(wpath, valid_weights + "0");
+    }
+
+    // Atomic stage promotion replaces existing final_dir cleanly without leaving .replacing_* behind.
+    {
+        const auto stage = dir / ".downloading_coreml_q8";
+        const auto target = dir / "coreml_q8_promoted";
+        std::filesystem::create_directories(target);
+        write_file(target / "marker.txt", "old");
+        std::filesystem::create_directories(stage);
+        write_file(stage / "marker.txt", "new");
+        promote_staged_bundle_dir(stage.string(), target.string());
+        std::ifstream f(target / "marker.txt");
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        check(content == "new" && !std::filesystem::exists(stage) &&
+                  !std::filesystem::exists(dir / ".replacing_coreml_q8_promoted"),
+              "promote_staged_bundle_dir atomically replaces final dir and cleans backup");
+    }
+
     std::filesystem::remove_all(dir);
     if (failures)
         return EXIT_FAILURE;

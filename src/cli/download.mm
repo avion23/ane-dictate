@@ -352,6 +352,128 @@ void fetch_https_file(const std::string &url, const fs::path &part, bool resumab
     }
 }
 
+const char *precision_tag(Precision p) noexcept {
+    switch (p) {
+    case Precision::q8:
+        return "q8";
+    case Precision::q4:
+        return "q4";
+    }
+    return "q4";
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool is_safe_revision(std::string_view rev) noexcept {
+    if (rev.empty() || rev == "." || rev == "..")
+        return false;
+    for (const char ch : rev) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (u <= 0x20u || u >= 0x7fu || ch == '/' || ch == '\\' || ch == '?' || ch == '#')
+            return false;
+    }
+    return true;
+}
+
+// Rejects any symlink along `rel_path` strictly inside `root` (does not inspect ancestors above `root`, such as /var).
+bool has_symlink_under_root(const fs::path &root, std::string_view rel_path) {
+    fs::path cur = root;
+    size_t start = 0;
+    while (start < rel_path.size()) {
+        const size_t slash = rel_path.find('/', start);
+        const std::string_view seg =
+            rel_path.substr(start, slash == std::string_view::npos ? rel_path.size() - start : slash - start);
+        cur /= std::string(seg);
+        std::error_code ec;
+        const auto st = fs::symlink_status(cur, ec);
+        if (!ec && st.type() == fs::file_type::symlink)
+            return true;
+        if (slash == std::string_view::npos)
+            break;
+        start = slash + 1;
+    }
+    return false;
+}
+
+bool manifest_entry_complete(std::string_view rel_path, const std::string &full_path) {
+    if (ends_with(rel_path, ".safetensors"))
+        return safetensors_complete(full_path);
+    if (ends_with(rel_path, ".mil"))
+        return mil_complete(full_path);
+    if (rel_path == "cohere_vocab.json" || ends_with(rel_path, "/cohere_vocab.json"))
+        return cohere_vocab_complete(full_path);
+    if (rel_path == "tokenizer.vocab" || ends_with(rel_path, "/tokenizer.vocab"))
+        return vocab_complete(full_path);
+    return non_empty_file_complete(full_path);
+}
+
+std::string read_small_text_file(const fs::path &path, uint64_t max_bytes) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec))
+        throw std::runtime_error("cannot open file: " + path.string());
+    const uint64_t sz = fs::file_size(path, ec);
+    if (ec || sz == 0 || sz > max_bytes)
+        throw std::runtime_error("unexpected file size for " + path.string());
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        throw std::runtime_error("cannot read file: " + path.string());
+    std::string out(size_t(sz), '\0');
+    if (!f.read(out.data(), std::streamsize(sz)))
+        throw std::runtime_error("I/O error reading " + path.string());
+    return out;
+}
+
+void verify_manifest_entries_impl(const std::string &bundle_dir, const BundleManifest &manifest,
+                                  std::optional<Precision> expected_precision, bool verify_sha256) {
+    const fs::path root(bundle_dir);
+    std::error_code ec;
+    if (!fs::is_directory(root, ec))
+        throw std::runtime_error("bundle verification failed: missing directory " + bundle_dir);
+    if (expected_precision.has_value() && manifest.precision != *expected_precision) {
+        throw std::runtime_error(std::string("bundle verification failed: manifest precision '") +
+                                 precision_tag(manifest.precision) + "' does not match expected '" +
+                                 precision_tag(*expected_precision) + "'");
+    }
+    if (manifest.files.empty())
+        throw std::runtime_error("bundle verification failed: manifest contains no files");
+
+    for (const auto &entry : manifest.files) {
+        if (!is_safe_manifest_rel_path(entry.rel_path))
+            throw std::runtime_error("bundle verification failed: unsafe relative path '" + entry.rel_path + "'");
+        if (entry.bytes == 0 || !is_valid_sha256_hex(entry.sha256))
+            throw std::runtime_error("bundle verification failed: invalid metadata for '" + entry.rel_path + "'");
+        if (has_symlink_under_root(root, entry.rel_path))
+            throw std::runtime_error("bundle verification failed: symlink not permitted at '" + entry.rel_path + "'");
+        const fs::path p = root / entry.rel_path;
+        if (!fs::is_regular_file(p, ec))
+            throw std::runtime_error("bundle verification failed: missing required file '" + entry.rel_path + "'");
+        const uint64_t actual_bytes = fs::file_size(p, ec);
+        if (ec || actual_bytes != entry.bytes) {
+            throw std::runtime_error("bundle verification failed: size mismatch for '" + entry.rel_path +
+                                     "' (expected " + std::to_string(entry.bytes) + " bytes, got " +
+                                     std::to_string(actual_bytes) + ")");
+        }
+        if (!manifest_entry_complete(entry.rel_path, p.string())) {
+            throw std::runtime_error("bundle verification failed: structurally invalid file '" + entry.rel_path + "'");
+        }
+        if (verify_sha256) {
+            const std::string actual_sha = sha256_file(p.string());
+            if (actual_sha != entry.sha256) {
+                throw std::runtime_error("bundle verification failed: SHA-256 mismatch for '" + entry.rel_path +
+                                         "' (expected " + entry.sha256 + ", got " + actual_sha + ")");
+            }
+        }
+    }
+
+    const auto info = inspect_coreml_bundle(bundle_dir);
+    if (!info.has_value() || info->family != manifest.family || info->stage_count != manifest.stages) {
+        throw std::runtime_error("bundle verification failed: bundle topology under " + bundle_dir +
+                                 " does not match manifest");
+    }
+}
+
 } // namespace
 
 std::string parakeet_base_url(bool stock) {
@@ -361,6 +483,26 @@ std::string parakeet_base_url(bool stock) {
     }
     return std::string("https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane/resolve/") + parakeet_tuned_revision +
            "/";
+}
+
+std::string cohere_bundle_remote_subdir(CohereBundleVariant variant, Precision precision) {
+    switch (variant) {
+    case CohereBundleVariant::full_2b:
+        return std::string("coreml_") + precision_tag(precision);
+    case CohereBundleVariant::nano:
+        if (precision != Precision::q4) {
+            throw std::invalid_argument("Cohere Transcribe 2.0 Nano is hosted only as q4 (nano/coreml_q4)");
+        }
+        return "nano/coreml_q4";
+    }
+    throw std::invalid_argument("unknown Cohere bundle variant");
+}
+
+std::string cohere_base_url(CohereBundleVariant variant, Precision precision, std::string_view revision) {
+    if (!is_safe_revision(revision))
+        throw std::invalid_argument("invalid Hugging Face revision: '" + std::string(revision) + "'");
+    return std::string("https://huggingface.co/") + cohere_ane_repo + "/resolve/" + std::string(revision) + "/" +
+           cohere_bundle_remote_subdir(variant, precision) + "/";
 }
 
 std::string sha256_file(const std::string &path) {
@@ -443,6 +585,23 @@ bool vocab_complete(const std::string &path) {
         return false;
     const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     return text.find('\n') != std::string::npos && text.find('\0') == std::string::npos;
+}
+
+bool cohere_vocab_complete(const std::string &path) {
+    std::error_code ec;
+    const auto sz = fs::file_size(path, ec);
+    if (ec || sz < 16 || sz > (32u << 20))
+        return false;
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return false;
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (text.size() != sz || text.find('\0') != std::string::npos)
+        return false;
+    const std::string_view trimmed = trim(text);
+    if (trimmed.size() < 2 || trimmed.front() != '{' || trimmed.back() != '}')
+        return false;
+    return trimmed.find("\"pieces\"") != std::string_view::npos;
 }
 
 bool mil_complete(const std::string &path) {
@@ -540,6 +699,152 @@ bool coreml_bundle_complete(const std::string &bundle_dir, Precision precision) 
             return false;
     }
     return true;
+}
+
+void verify_bundle_against_manifest(const std::string &bundle_dir, const BundleManifest &manifest,
+                                    std::optional<Precision> expected_precision) {
+    verify_manifest_entries_impl(bundle_dir, manifest, expected_precision, /*verify_sha256=*/true);
+}
+
+bool cohere_bundle_complete(const std::string &bundle_dir, Precision precision) {
+    try {
+        const fs::path manifest_path = fs::path(bundle_dir) / "bundle_manifest.json";
+        if (has_symlink_under_root(fs::path(bundle_dir), "bundle_manifest.json"))
+            return false;
+        const std::string text = read_small_text_file(manifest_path, 4ULL << 20);
+        const BundleManifest manifest = parse_bundle_manifest(text);
+        if (manifest.family != ModelFamily::cohere || manifest.precision != precision)
+            return false;
+        verify_manifest_entries_impl(bundle_dir, manifest, precision, /*verify_sha256=*/false);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void promote_staged_bundle_dir(const std::string &stage_dir_str, const std::string &final_dir_str) {
+    const fs::path stage_dir(stage_dir_str);
+    const fs::path final_dir(final_dir_str);
+    std::error_code ec;
+    if (!fs::is_directory(stage_dir, ec))
+        throw std::runtime_error("promote_staged_bundle_dir: missing stage directory " + stage_dir_str);
+    const fs::path parent = final_dir.parent_path();
+    if (!parent.empty())
+        fs::create_directories(parent);
+
+    const fs::path backup_dir = parent / (".replacing_" + final_dir.filename().string());
+    if (fs::exists(backup_dir, ec))
+        fs::remove_all(backup_dir, ec);
+
+    bool moved_old = false;
+    if (fs::exists(final_dir, ec)) {
+        fs::rename(final_dir, backup_dir);
+        moved_old = true;
+    }
+    try {
+        fs::rename(stage_dir, final_dir);
+    } catch (...) {
+        if (moved_old) {
+            std::error_code restore_ec;
+            fs::rename(backup_dir, final_dir, restore_ec);
+        }
+        throw;
+    }
+    if (moved_old)
+        fs::remove_all(backup_dir, ec);
+    (void)exclude_from_backup(final_dir.string());
+}
+
+void download_cohere_coreml(const std::string &dir_str, CohereBundleVariant variant, Precision precision,
+                            bool allow_metered, std::string_view revision) {
+    const std::string remote_subdir = cohere_bundle_remote_subdir(variant, precision);
+    const std::string base = cohere_base_url(variant, precision, revision);
+    const std::string local_subdir = std::string("coreml_") + precision_tag(precision);
+    const fs::path root(dir_str);
+    const fs::path final_dir = root / local_subdir;
+    fs::create_directories(root);
+    (void)exclude_from_backup(root.string());
+
+    if (cohere_bundle_complete(final_dir.string(), precision)) {
+        (void)exclude_from_backup(final_dir.string());
+        std::printf("ok  %s (already there)\n", final_dir.c_str());
+        return;
+    }
+
+    const fs::path stage_dir = root / (".downloading_" + local_subdir);
+    fs::create_directories(stage_dir);
+    (void)exclude_from_backup(stage_dir.string());
+
+    // Fetch and strictly validate bundle_manifest.json before touching any payload files.
+    const fs::path manifest_part = stage_dir / "bundle_manifest.json.part";
+    const fs::path manifest_dest = stage_dir / "bundle_manifest.json";
+    std::printf("downloading %s/bundle_manifest.json -> %s\n", remote_subdir.c_str(), final_dir.c_str());
+    fetch_https_file(base + "bundle_manifest.json", manifest_part, /*resumable=*/false, allow_metered);
+    BundleManifest manifest{};
+    try {
+        const std::string manifest_text = read_small_text_file(manifest_part, 4ULL << 20);
+        manifest = parse_bundle_manifest(manifest_text);
+        if (manifest.family != ModelFamily::cohere)
+            throw std::runtime_error("bundle_manifest.json: expected model_family 'cohere'");
+        if (manifest.precision != precision) {
+            throw std::runtime_error(std::string("bundle_manifest.json: precision '") +
+                                     precision_tag(manifest.precision) + "' does not match requested '" +
+                                     precision_tag(precision) + "'");
+        }
+    } catch (...) {
+        std::error_code rm_ec;
+        fs::remove(manifest_part, rm_ec);
+        throw;
+    }
+    fs::rename(manifest_part, manifest_dest);
+    (void)exclude_from_backup(manifest_dest.string());
+
+    for (const auto &entry : manifest.files) {
+        const fs::path dest = stage_dir / entry.rel_path;
+        fs::create_directories(dest.parent_path());
+        const auto verified = [&](const fs::path &candidate) {
+            std::error_code ec;
+            if (fs::symlink_status(candidate, ec).type() == fs::file_type::symlink)
+                return false;
+            return fs::is_regular_file(candidate, ec) && fs::file_size(candidate, ec) == entry.bytes &&
+                   manifest_entry_complete(entry.rel_path, candidate.string()) &&
+                   sha256_file(candidate.string()) == entry.sha256;
+        };
+        if (verified(dest)) {
+            std::printf("ok  %s/%s (cached in stage)\n", remote_subdir.c_str(), entry.rel_path.c_str());
+            continue;
+        }
+        const fs::path part = fs::path(dest.string() + ".part");
+        if (!verified(part)) {
+            std::error_code ec;
+            if (fs::is_regular_file(part, ec) && fs::file_size(part, ec) >= entry.bytes)
+                fs::remove(part, ec);
+            const bool resumable = entry.bytes >= (1ULL << 20);
+            std::printf("downloading %s/%s -> %s\n", remote_subdir.c_str(), entry.rel_path.c_str(), final_dir.c_str());
+            fetch_https_file(base + entry.rel_path, part, resumable, allow_metered);
+            const uint64_t actual_bytes = fs::is_regular_file(part, ec) ? uint64_t(fs::file_size(part, ec)) : 0ULL;
+            if (ec || actual_bytes != entry.bytes || !manifest_entry_complete(entry.rel_path, part.string())) {
+                fs::remove(part, ec);
+                throw std::runtime_error(remote_subdir + "/" + entry.rel_path +
+                                         ": incomplete or size-mismatched download (expected " +
+                                         std::to_string(entry.bytes) + " bytes, got " + std::to_string(actual_bytes) +
+                                         "); retry 'ane-dictate download'");
+            }
+            const std::string actual_sha = sha256_file(part.string());
+            if (actual_sha != entry.sha256) {
+                fs::remove(part, ec);
+                throw std::runtime_error(remote_subdir + "/" + entry.rel_path + ": SHA-256 mismatch (expected " +
+                                         entry.sha256 + ", got " + actual_sha + ")");
+            }
+        }
+        fs::rename(part, dest);
+        (void)exclude_from_backup(dest.string());
+    }
+
+    // Final topology/size/symlink verification before atomic swap (every file's SHA-256 was verified above).
+    verify_manifest_entries_impl(stage_dir.string(), manifest, precision, /*verify_sha256=*/false);
+    promote_staged_bundle_dir(stage_dir.string(), final_dir.string());
+    std::printf("ok  %s (%zu files sha256 verified)\n", final_dir.c_str(), manifest.files.size());
 }
 
 void download_parakeet_coreml(const std::string &dir_str, Precision precision, bool allow_metered) {

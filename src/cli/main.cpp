@@ -33,7 +33,7 @@ constexpr char default_backend[] = "parakeet-ane";
 
 constexpr char usage[] =
     "usage: ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey]\n"
-    "       ane-dictate download [--backend B] [--precision P] [--stock] [--allow-metered] [--model DIR]\n"
+    "       ane-dictate download [--backend B] [--precision P] [--stock] [--allow-metered] [--model TARGET|DIR]\n"
     "       ane-dictate doctor [--socket PATH]\n"
     "       ane-dictate start|abort|status [--socket PATH]\n"
     "       ane-dictate stop [--socket PATH] [--lang LANG]\n"
@@ -44,9 +44,11 @@ constexpr char usage[] =
     "       ane-dictate --version\n"
     "  Local live dictation on Apple silicon. 'serve' keeps the speech model warm and records the microphone\n"
     "  between 'start' and 'stop'. Unless --no-hotkey, F18 or Ctrl+Cmd+D toggles live dictation typed at the\n"
-    "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches the ANE-tuned\n"
-    "  Parakeet TDT 0.6B v3 CoreML Q4 bundle over unmetered Wi-Fi (pass --backend parakeet-ane for raw safetensors,\n"
-    "  --stock for upstream, --allow-metered for Hotspot/cellular). 'doctor' checks models, daemon, and Accessibility.\n"
+    "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches SHA-256-verified ANE bundles\n"
+    "  over unmetered Wi-Fi: Parakeet CoreML Q4 by default, or Cohere Transcribe 2.0 via --model cohere\n"
+    "  (--precision q8|q4), cohere-q8, cohere-q4, cohere-nano, or --backend cohere-coreml (pass --backend\n"
+    "  parakeet-ane for raw safetensors, --stock for upstream, --allow-metered for Hotspot/cellular). 'doctor'\n"
+    "  checks models, daemon, and Accessibility.\n"
     "  'transcribe' writes the transcript of every recording it is given: WAV, M4A, MP3, FLAC, CAF, AIFF and whatever\n"
     "  else Core Audio decodes, of any length (hours of audio take the memory of seconds), and every audio file of\n"
     "  a directory (-r, --recursive: and of the directories below it). --format: txt (default; a paragraph a line),\n"
@@ -96,8 +98,27 @@ struct Args {
     bool allow_metered = false;
     dictate::Backend backend = dictate::Backend::parakeet_ane;
     dictate::Precision precision = dictate::Precision::q8;
+    dictate::CohereBundleVariant cohere_variant = dictate::CohereBundleVariant::full_2b;
     dictate::Config config{};
 };
+
+struct CohereDownloadPreset {
+    dictate::CohereBundleVariant variant;
+    std::optional<dictate::Precision> fixed_precision;
+    const char *default_subdir;
+};
+
+std::optional<CohereDownloadPreset> parse_cohere_download_preset(std::string_view value) {
+    if (value == "cohere")
+        return CohereDownloadPreset{dictate::CohereBundleVariant::full_2b, std::nullopt, "cohere"};
+    if (value == "cohere-q8")
+        return CohereDownloadPreset{dictate::CohereBundleVariant::full_2b, dictate::Precision::q8, "cohere"};
+    if (value == "cohere-q4")
+        return CohereDownloadPreset{dictate::CohereBundleVariant::full_2b, dictate::Precision::q4, "cohere"};
+    if (value == "cohere-nano" || value == "cohere-nano-q4")
+        return CohereDownloadPreset{dictate::CohereBundleVariant::nano, dictate::Precision::q4, "cohere-nano"};
+    return std::nullopt;
+}
 
 struct Spec {
     const char *name;
@@ -255,7 +276,41 @@ Args parse(int argc, char **argv) {
         throw Usage("--lang for stop expects auto, en, de, fr, es, it, nl or pl");
     if (!a.lang.empty() && !dictate::LanguageMask::parse(a.lang))
         throw Usage("--lang expects auto or comma-separated en,de,fr,es,it,nl,pl");
-    if (spec->options & backend) {
+    const auto cohere_download_preset =
+        (a.command == Command::download && a.explicit_model) ? parse_cohere_download_preset(a.model) : std::nullopt;
+    if (cohere_download_preset.has_value()) {
+        if (!a.backend_name.empty()) {
+            const auto explicit_backend = dictate::parse_backend(a.backend_name);
+            if (!explicit_backend)
+                throw Usage("--backend expects parakeet-ane, parakeet-coreml, parakeet-mlx, cohere-coreml or whistle");
+            if (*explicit_backend != dictate::Backend::cohere_coreml)
+                throw Usage("--model " + a.model + " conflicts with --backend " + a.backend_name);
+        }
+        if (a.stock)
+            throw Usage("--stock applies only to raw Parakeet safetensors (--backend parakeet-ane or parakeet-mlx)");
+        a.backend = dictate::Backend::cohere_coreml;
+        a.cohere_variant = cohere_download_preset->variant;
+        if (!a.precision_name.empty()) {
+            const auto parsed_prec = dictate::parse_precision(a.precision_name);
+            if (!parsed_prec)
+                throw Usage("--precision expects q8 or q4");
+            if (cohere_download_preset->fixed_precision.has_value() &&
+                *parsed_prec != *cohere_download_preset->fixed_precision) {
+                throw Usage("--model " + a.model + " requires --precision " +
+                            (*cohere_download_preset->fixed_precision == dictate::Precision::q8 ? "q8" : "q4"));
+            }
+            a.precision = *parsed_prec;
+        } else if (cohere_download_preset->fixed_precision.has_value()) {
+            a.precision = *cohere_download_preset->fixed_precision;
+        } else {
+            const std::string env_prec = env_or("ANE_DICTATE_PRECISION", "q8");
+            const auto parsed_prec = dictate::parse_precision(env_prec);
+            if (!parsed_prec)
+                throw Usage("--precision expects q8 or q4");
+            a.precision = *parsed_prec;
+        }
+        a.model = default_model_dir(cohere_download_preset->default_subdir);
+    } else if (spec->options & backend) {
         const auto is_cohere_dir = [](const fs::path &dir) {
             std::error_code ec;
             return fs::is_regular_file(dir / "cohere_vocab.json", ec) ||
@@ -306,10 +361,11 @@ Args parse(int argc, char **argv) {
             throw Usage("--backend expects parakeet-ane, parakeet-coreml, parakeet-mlx, cohere-coreml or whistle");
         a.backend = *backend_choice;
         if (a.command == Command::download) {
-            if (a.backend == dictate::Backend::whistle || a.backend == dictate::Backend::cohere_coreml)
-                throw Usage("whistle and cohere-coreml bundles are exported via export/, not 'ane-dictate download'");
-            if (a.stock && a.backend == dictate::Backend::parakeet_coreml)
-                throw Usage("--stock applies only to raw safetensors (--backend parakeet-ane or parakeet-mlx)");
+            if (a.backend == dictate::Backend::whistle)
+                throw Usage("whistle bundles are exported via export/, not 'ane-dictate download'");
+            if (a.stock && (a.backend == dictate::Backend::parakeet_coreml ||
+                            a.backend == dictate::Backend::cohere_coreml))
+                throw Usage("--stock applies only to raw Parakeet safetensors (--backend parakeet-ane or parakeet-mlx)");
         }
         if (a.backend == dictate::Backend::whistle) {
             if (!a.precision_name.empty())
@@ -331,7 +387,7 @@ Args parse(int argc, char **argv) {
                 !cohere_probe.empty() && has_coreml_bundle(cohere_probe, dictate::Precision::q8);
             const char *auto_prec =
                 (a.backend == dictate::Backend::cohere_coreml)
-                    ? (cohere_has_q8 ? "q8" : "q4")
+                    ? ((a.command == Command::download || cohere_has_q8) ? "q8" : "q4")
                     : ((a.backend == dictate::Backend::parakeet_mlx || a.backend == dictate::Backend::parakeet_coreml)
                            ? "q4"
                            : "q8");
@@ -347,7 +403,10 @@ Args parse(int argc, char **argv) {
         }
     }
     if (a.model.empty() && (spec->options & model)) {
-        const char *subdir = a.command == Command::download ? "parakeet" : model_subdir(a.backend);
+        const char *subdir =
+            a.command == Command::download
+                ? (a.backend == dictate::Backend::cohere_coreml ? "cohere" : "parakeet")
+                : model_subdir(a.backend);
         const std::string model_fallback =
             (a.command != Command::download && a.config.model) ? *a.config.model : default_model_dir(subdir);
         a.model = env_or("ANE_DICTATE_MODEL", model_fallback);
@@ -440,8 +499,10 @@ void doctor(const Args &a) {
                 ready += p;
             }
         }
+        const std::string missing_hint =
+            std::string("not installed — run 'ane-dictate download --model ") + sub + "'";
         std::printf("%s%s (%s)\n", label,
-                    ready.empty() ? "not exported (optional)" : ("ready [" + ready + "]").c_str(), c_root.c_str());
+                    ready.empty() ? missing_hint.c_str() : ("ready [" + ready + "]").c_str(), c_root.c_str());
     }
     const fs::path parakeet_dir = default_model_dir("parakeet");
     std::string coreml_ready;
@@ -566,7 +627,9 @@ int main(int argc, char **argv) try {
         std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
         return 0;
     case Command::download:
-        if (a.backend == dictate::Backend::parakeet_coreml)
+        if (a.backend == dictate::Backend::cohere_coreml)
+            dictate::download_cohere_coreml(a.model, a.cohere_variant, a.precision, a.allow_metered);
+        else if (a.backend == dictate::Backend::parakeet_coreml)
             dictate::download_parakeet_coreml(a.model, a.precision, a.allow_metered);
         else
             dictate::download_parakeet(a.model, a.stock, a.allow_metered);

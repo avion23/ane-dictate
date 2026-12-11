@@ -16,6 +16,17 @@ from ane_weights.cohere.healing import (
     solve_block_gptq_w4,
     teacher_student_kl_loss,
 )
+from ane_weights.cohere.hf_bundle import (
+    BUNDLE_MANIFEST_SCHEMA_VERSION,
+    COHERE_ANE_HF_REPO,
+    build_cohere_bundle_manifest,
+    is_safe_manifest_rel_path,
+    is_valid_sha256_hex,
+    prepare_cohere_hf_artifacts,
+    render_cohere_hf_model_card,
+    verify_cohere_bundle_manifest,
+    write_cohere_bundle_manifest,
+)
 from ane_weights.cohere.model import (
     apply_rope_1d,
     dilated_word_boundary_logits,
@@ -54,7 +65,9 @@ from ane_weights.cohere.spec import (
 )
 
 __all__ = [
+    "BUNDLE_MANIFEST_SCHEMA_VERSION",
     "COHERE_2B_REPO",
+    "COHERE_ANE_HF_REPO",
     "COHERE_NANO_REPO",
     "COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS",
     "COHERE_SUPPORTED_LANGUAGES",
@@ -77,6 +90,7 @@ __all__ = [
     "TranscriptMode",
     "ane_rmsnorm_exponent_gauge",
     "apply_rope_1d",
+    "build_cohere_bundle_manifest",
     "build_encoder_q4_protection_plan",
     "classify_tensor_role",
     "cohere_ane_residual_scale",
@@ -87,8 +101,12 @@ __all__ = [
     "fold_depthwise_bn",
     "healing_step",
     "inspect_cohere_checkpoint",
+    "is_safe_manifest_rel_path",
+    "is_valid_sha256_hex",
     "plan_runtime_ane_stages",
+    "prepare_cohere_hf_artifacts",
     "qk_subnormal_lift_scale",
+    "render_cohere_hf_model_card",
     "rmsnorm",
     "run_cohere_pipeline",
     "solve_block_gptq_w4",
@@ -96,4 +114,6 @@ __all__ = [
     "teacher_student_kl_loss",
     "validate_bundle_jetsam_budget",
     "validate_control_token_vitality",
+    "verify_cohere_bundle_manifest",
+    "write_cohere_bundle_manifest",
 ]

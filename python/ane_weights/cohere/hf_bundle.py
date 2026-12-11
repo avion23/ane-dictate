@@ -1,0 +1,551 @@
+"""Hugging Face release manifest (`bundle_manifest.json`) and Apache-2.0 model card generator for Cohere ANE bundles."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from ane_weights.cohere.baseline import COHERE_2B_REPO, COHERE_NANO_REPO
+from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES
+
+COHERE_ANE_HF_REPO = "avion23/cohere-transcribe-2.0-ane"
+BUNDLE_MANIFEST_SCHEMA_VERSION = 1
+
+_STAGED_ENCODER_RE = re.compile(r"^encoder_s(\d+)_t(\d+)\.mlmodelc$")
+_SINGLE_ENCODER_RE = re.compile(r"^encoder_t(\d+)\.mlmodelc$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_IGNORED_BUNDLE_FILES = frozenset({"bundle_manifest.json", ".DS_Store"})
+
+
+def is_safe_manifest_rel_path(rel_path: str) -> bool:
+    """Returns True iff `rel_path` matches C++ `is_safe_manifest_rel_path` (safe POSIX bundle-relative file path)."""
+    if not rel_path or rel_path == "bundle_manifest.json":
+        return False
+    if rel_path.startswith("/") or rel_path.endswith("/"):
+        return False
+    if "\\" in rel_path:
+        return False
+    for ch in rel_path:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            return False
+    for seg in rel_path.split("/"):
+        if not seg or seg in {".", ".."}:
+            return False
+    return True
+
+
+def is_valid_sha256_hex(digest: str) -> bool:
+    """Returns True iff `digest` is 64 lowercase hexadecimal characters."""
+    return bool(_SHA256_HEX_RE.match(digest))
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _infer_precision(bundle_dir: Path, precision: str | None) -> str:
+    if precision is not None:
+        if precision not in ("q4", "q8"):
+            raise ValueError(f"precision must be 'q4' or 'q8', got {precision!r}")
+        return precision
+    name = bundle_dir.name
+    if name == "coreml_q8":
+        return "q8"
+    if name == "coreml_q4":
+        return "q4"
+    plan_path = bundle_dir / "plan_report.json"
+    if plan_path.is_file():
+        report = json.loads(plan_path.read_text(encoding="utf-8"))
+        rep_prec = report.get("precision")
+        if rep_prec in ("q4", "q8"):
+            return str(rep_prec)
+    raise ValueError(
+        f"cannot infer precision from {bundle_dir}; pass precision='q4' or 'q8' explicitly"
+    )
+
+
+def _has_compiled_payload(mlmodelc_dir: Path) -> bool:
+    return (mlmodelc_dir / "model.mil").is_file() or (mlmodelc_dir / "coremldata.bin").is_file()
+
+
+def _detect_encoder_topology(bundle_dir: Path) -> tuple[str, int, list[int]]:
+    """Detects `(encoder_layout, stages, buckets)` from `.mlmodelc` subdirs; fails loudly on gaps/orphans."""
+    staged_by_bucket: dict[int, set[int]] = {}
+    single_buckets: set[int] = set()
+
+    for child in sorted(bundle_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        if child.is_symlink():
+            raise ValueError(f"symlinked directory not permitted in release bundle: {child.name}")
+        m_staged = _STAGED_ENCODER_RE.match(child.name)
+        if m_staged:
+            stage_idx = int(m_staged.group(1))
+            bucket = int(m_staged.group(2))
+            if not _has_compiled_payload(child):
+                raise ValueError(f"incomplete staged encoder bundle (missing model.mil/coremldata.bin): {child.name}")
+            staged_by_bucket.setdefault(bucket, set()).add(stage_idx)
+            continue
+        m_single = _SINGLE_ENCODER_RE.match(child.name)
+        if m_single:
+            bucket = int(m_single.group(1))
+            if not _has_compiled_payload(child):
+                raise ValueError(f"incomplete encoder bundle (missing model.mil/coremldata.bin): {child.name}")
+            single_buckets.add(bucket)
+
+    if staged_by_bucket and single_buckets:
+        raise ValueError(f"mixed staged and single-stage encoders in {bundle_dir}")
+
+    if staged_by_bucket:
+        if 112 not in staged_by_bucket:
+            raise ValueError(f"staged Cohere bundle in {bundle_dir} is missing required t112 stages")
+        expected_stages = set(range(len(staged_by_bucket[112])))
+        if len(expected_stages) < 2 or staged_by_bucket[112] != expected_stages:
+            raise ValueError(
+                f"staged Cohere bundle in {bundle_dir} has non-contiguous t112 stages: "
+                f"{sorted(staged_by_bucket[112])}"
+            )
+        for bucket, stages in staged_by_bucket.items():
+            if stages != expected_stages:
+                raise ValueError(
+                    f"staged Cohere bundle in {bundle_dir} has mismatched stages for t{bucket}: "
+                    f"{sorted(stages)} vs {sorted(expected_stages)}"
+                )
+        return "staged_chain", len(expected_stages), sorted(staged_by_bucket)
+
+    if 112 not in single_buckets:
+        raise ValueError(f"Cohere bundle in {bundle_dir} is missing required encoder_t112.mlmodelc")
+    layout = "dual_bucket" if len(single_buckets) > 1 else "single_bucket"
+    return layout, 1, sorted(single_buckets)
+
+
+def build_cohere_bundle_manifest(bundle_dir: Path, *, precision: str | None = None) -> dict[str, Any]:
+    """Builds a schema-v1 `bundle_manifest.json` dict for a compiled Cohere CoreML ANE bundle directory."""
+    root = Path(bundle_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"bundle directory does not exist: {root}")
+
+    resolved_prec = _infer_precision(root, precision)
+    head_file = "cpu_head.safetensors"
+    vocab_file = "cohere_vocab.json"
+    if not (root / head_file).is_file():
+        raise ValueError(f"missing required Cohere head file: {root / head_file}")
+    if not (root / vocab_file).is_file():
+        raise ValueError(f"missing required Cohere vocab file: {root / vocab_file}")
+
+    encoder_layout, stages, buckets = _detect_encoder_topology(root)
+
+    files: dict[str, dict[str, Any]] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur_dir = Path(dirpath)
+        for dname in dirnames:
+            dpath = cur_dir / dname
+            if dpath.is_symlink():
+                raise ValueError(f"symlink directory not permitted in bundle: {dpath.relative_to(root).as_posix()}")
+        for fname in filenames:
+            if fname in _IGNORED_BUNDLE_FILES:
+                continue
+            fpath = cur_dir / fname
+            rel = fpath.relative_to(root).as_posix()
+            if fpath.is_symlink():
+                raise ValueError(f"symlink file not permitted in bundle: {rel}")
+            if fname.endswith(".part") or fname.endswith(".tmp"):
+                raise ValueError(f"temporary staging file present in bundle: {rel}")
+            if not is_safe_manifest_rel_path(rel):
+                raise ValueError(f"unsafe relative path in bundle: {rel!r}")
+            size = fpath.stat().st_size
+            if size <= 0:
+                raise ValueError(f"empty file not permitted in bundle: {rel}")
+            files[rel] = {
+                "bytes": int(size),
+                "sha256": _sha256_file(fpath),
+            }
+
+    if not files:
+        raise ValueError(f"no files found in bundle directory: {root}")
+
+    return {
+        "schema_version": BUNDLE_MANIFEST_SCHEMA_VERSION,
+        "model_family": "cohere",
+        "model_type": "cohere_asr_v2",
+        "precision": resolved_prec,
+        "encoder_layout": encoder_layout,
+        "stages": stages,
+        "buckets": buckets,
+        "head_file": head_file,
+        "vocab_file": vocab_file,
+        "files": dict(sorted(files.items())),
+    }
+
+
+def write_cohere_bundle_manifest(bundle_dir: Path, *, precision: str | None = None) -> dict[str, Any]:
+    """Computes and atomically writes `bundle_manifest.json` inside `bundle_dir`."""
+    root = Path(bundle_dir)
+    manifest = build_cohere_bundle_manifest(root, precision=precision)
+    payload = json.dumps(manifest, indent=2) + "\n"
+    tmp_path = root / "bundle_manifest.json.tmp"
+    dest_path = root / "bundle_manifest.json"
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, dest_path)
+    return manifest
+
+
+def verify_cohere_bundle_manifest(
+    bundle_dir: Path,
+    manifest: Mapping[str, Any] | None = None,
+    *,
+    expected_precision: str | None = None,
+) -> dict[str, Any]:
+    """Verifies every entry in `bundle_manifest.json` (path safety, non-symlink, exact bytes, SHA-256, coverage)."""
+    root = Path(bundle_dir)
+    if manifest is None:
+        manifest_path = root / "bundle_manifest.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            raise ValueError(f"missing or invalid bundle_manifest.json in {root}")
+        data: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+    else:
+        data = dict(manifest)
+
+    if data.get("schema_version") != BUNDLE_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(f"unsupported schema_version: {data.get('schema_version')!r}")
+    if data.get("model_family") not in ("cohere", "cohere_asr_v2"):
+        raise ValueError(f"unexpected model_family: {data.get('model_family')!r}")
+    prec = data.get("precision")
+    if prec not in ("q4", "q8"):
+        raise ValueError(f"invalid precision: {prec!r}")
+    if expected_precision is not None and prec != expected_precision:
+        raise ValueError(f"precision mismatch: manifest has {prec!r}, expected {expected_precision!r}")
+
+    files = data.get("files")
+    if not isinstance(files, Mapping) or not files:
+        raise ValueError("bundle_manifest.json has missing or empty 'files' mapping")
+
+    head_file = data.get("head_file")
+    vocab_file = data.get("vocab_file")
+    if not isinstance(head_file, str) or head_file not in files:
+        raise ValueError("bundle_manifest.json missing head_file in 'files'")
+    if not isinstance(vocab_file, str) or vocab_file not in files:
+        raise ValueError("bundle_manifest.json missing vocab_file in 'files'")
+
+    stages = data.get("stages", 1)
+    if not isinstance(stages, int) or stages < 1 or stages > 32:
+        raise ValueError(f"invalid stages count: {stages!r}")
+    if stages >= 2:
+        for s in range(stages):
+            prefix = f"encoder_s{s}_t112.mlmodelc/"
+            if f"{prefix}model.mil" not in files and f"{prefix}coremldata.bin" not in files:
+                raise ValueError(f"missing staged encoder payload for stage {s}")
+    elif "encoder_t112.mlmodelc/model.mil" not in files and "encoder_t112.mlmodelc/coremldata.bin" not in files:
+        raise ValueError("missing single-stage encoder_t112.mlmodelc payload")
+
+    for rel_path, meta in files.items():
+        if not isinstance(rel_path, str) or not is_safe_manifest_rel_path(rel_path):
+            raise ValueError(f"unsafe relative path in manifest: {rel_path!r}")
+        if not isinstance(meta, Mapping):
+            raise ValueError(f"malformed entry metadata for {rel_path!r}")
+        expected_bytes = meta.get("bytes")
+        expected_sha = meta.get("sha256")
+        if not isinstance(expected_bytes, int) or isinstance(expected_bytes, bool) or expected_bytes <= 0:
+            raise ValueError(f"invalid byte length for {rel_path!r}: {expected_bytes!r}")
+        if not isinstance(expected_sha, str) or not is_valid_sha256_hex(expected_sha):
+            raise ValueError(f"invalid sha256 for {rel_path!r}: {expected_sha!r}")
+
+        cur = root
+        for seg in rel_path.split("/"):
+            cur = cur / seg
+            if cur.is_symlink():
+                raise ValueError(f"symlink not permitted in bundle: {rel_path}")
+        if not cur.is_file():
+            raise ValueError(f"missing file listed in manifest: {rel_path}")
+        actual_bytes = cur.stat().st_size
+        if actual_bytes != expected_bytes:
+            raise ValueError(f"size mismatch for {rel_path}: expected {expected_bytes}, got {actual_bytes}")
+        actual_sha = _sha256_file(cur)
+        if actual_sha != expected_sha:
+            raise ValueError(f"SHA-256 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}")
+
+    return data
+
+
+def _format_size(total_bytes: int) -> str:
+    mib = total_bytes / (1024 * 1024)
+    if mib >= 1024.0:
+        return f"{total_bytes / (1024 * 1024 * 1024):.2f} GiB ({mib:,.1f} MiB)"
+    return f"{mib:,.1f} MiB"
+
+
+def render_cohere_hf_model_card(
+    manifests: Mapping[str, Mapping[str, Any]],
+    *,
+    repo_id: str = COHERE_ANE_HF_REPO,
+    source_2b_revision: str | None = None,
+    source_nano_revision: str | None = None,
+) -> str:
+    """Renders an Apache-2.0 Hugging Face model card (`README.md`) citing upstream provenance and measured runs."""
+    if not manifests:
+        raise ValueError("render_cohere_hf_model_card requires at least one bundle manifest")
+
+    lang_yaml = "\n".join(f"  - {code}" for code in sorted(COHERE_SUPPORTED_LANGUAGES))
+    bundle_rows: list[str] = []
+    bundle_order = ("coreml_q8", "coreml_q4", "nano/coreml_q4")
+    ordered_keys = [k for k in bundle_order if k in manifests] + [
+        k for k in sorted(manifests) if k not in bundle_order
+    ]
+
+    cli_hint = {
+        "coreml_q8": "`ane-dictate download --model cohere` (or `--model cohere-q8`)",
+        "coreml_q4": "`ane-dictate download --model cohere-q4`",
+        "nano/coreml_q4": "`ane-dictate download --model cohere-nano`",
+    }
+    target_hint = {
+        "coreml_q8": "macOS (Apple silicon, optimal accuracy)",
+        "coreml_q4": "iOS (`>= 6 GB` RAM) & macOS",
+        "nano/coreml_q4": "iOS (fast / lower RAM) & macOS",
+    }
+
+    for subdir in ordered_keys:
+        m = manifests[subdir]
+        files = m["files"]
+        total_bytes = sum(int(entry["bytes"]) for entry in files.values())
+        stages = int(m.get("stages", 1))
+        buckets = ",".join(f"T={b}" for b in m.get("buckets", [112]))
+        layout = f"{m.get('encoder_layout', 'single_bucket')} (`{stages}x`, `{buckets}`)"
+        manifest_sha = hashlib.sha256((json.dumps(m, indent=2) + "\n").encode("utf-8")).hexdigest()[:12]
+        bundle_rows.append(
+            f"| `{subdir}/` | `{m['precision']}` | {layout} | {len(files)} | {_format_size(total_bytes)} | "
+            f"`{manifest_sha}` | {target_hint.get(subdir, 'Apple silicon')} | {cli_hint.get(subdir, '')} |"
+        )
+
+    rev_2b = f" (revision `{source_2b_revision}`)" if source_2b_revision else ""
+    rev_nano = f" (revision `{source_nano_revision}`)" if source_nano_revision else ""
+
+    bundle_table = "\n".join(bundle_rows)
+    return (
+        "---\n"
+        "license: apache-2.0\n"
+        "library_name: coreml\n"
+        "pipeline_tag: automatic-speech-recognition\n"
+        "base_model:\n"
+        f"  - {COHERE_2B_REPO}\n"
+        f"  - {COHERE_NANO_REPO}\n"
+        "language:\n"
+        f"{lang_yaml}\n"
+        "tags:\n"
+        "  - coreml\n"
+        "  - apple-neural-engine\n"
+        "  - ane\n"
+        "  - speech-recognition\n"
+        "  - asr\n"
+        "  - quantized\n"
+        "  - on-device\n"
+        "  - macos\n"
+        "  - ios\n"
+        "---\n\n"
+        "# Cohere Transcribe 2.0 — Apple Neural Engine (CoreML) Bundles\n\n"
+        "Pre-compiled, SHA-256-verified CoreML Apple Neural Engine (ANE) + CPU INT8 (`cohere_cpu_head_v2`) "
+        f"deployment bundles for [`{COHERE_2B_REPO}`](https://huggingface.co/{COHERE_2B_REPO}) (`2.0B`, 48-layer "
+        f"FastConformer encoder + 8-layer GQA decoder) and [`{COHERE_NANO_REPO}`]"
+        f"(https://huggingface.co/{COHERE_NANO_REPO}) (`0.45B`, 24-layer FastConformer encoder + 4-layer GQA "
+        "decoder), built for [**ane-dictate**](https://github.com/avion23/ane-dictate) on macOS and iOS "
+        "(`0%` Metal GPU).\n\n"
+        "## Provenance & License\n\n"
+        f"- **Upstream 2.0B weights:** [`{COHERE_2B_REPO}`]"
+        f"(https://huggingface.co/{COHERE_2B_REPO}){rev_2b} — Apache-2.0\n"
+        f"- **Upstream Nano weights:** [`{COHERE_NANO_REPO}`]"
+        f"(https://huggingface.co/{COHERE_NANO_REPO}){rev_nano} — Apache-2.0\n"
+        "- **Export & verification tooling:** [`avion23/ane-dictate`]"
+        "(https://github.com/avion23/ane-dictate) — Apache-2.0\n"
+        "- **License:** Released under the **Apache License 2.0**, matching the upstream Cohere "
+        "Transcribe 2.0 checkpoints.\n\n"
+        "## Hosted Bundles & Manifest Integrity\n\n"
+        "Every bundle directory contains a canonical `bundle_manifest.json` (schema v1) listing exact byte "
+        "sizes and FIPS 180-4 SHA-256 digests for every file. Both `ane-dictate` (macOS C++17) and iOS "
+        "verify every downloaded file against `bundle_manifest.json` in a staging directory before atomic "
+        "rename.\n\n"
+        "| Bundle Path | Precision | Encoder Layout | Files | Total Size | Manifest SHA-256 (prefix) "
+        "| Target | Download Command |\n"
+        "|---|---|---|---:|---:|---|---|---|\n"
+        f"{bundle_table}\n\n"
+        "## Quickstart (`ane-dictate`)\n\n"
+        "```sh\n"
+        "# macOS optimal (2.0B Q8, 3x16L staged ANE + 8L Matrix8 CPU decoder):\n"
+        "ane-dictate download --model cohere\n\n"
+        "# Compact 2.0B Q4 (3-tier FP16/Q8/W4_LUT ANE):\n"
+        "ane-dictate download --model cohere-q4\n\n"
+        "# Fast lightweight Nano Q4 (24L single-stage ANE + 4L Matrix8 CPU decoder):\n"
+        "ane-dictate download --model cohere-nano\n"
+        "```\n\n"
+        "## Measured Hardware Benchmarks (2026-12-10)\n\n"
+        "All numbers below were measured on real Apple silicon hardware via `ane-dictate` "
+        "(`bench/latency.py` warm medians on `short_en` `5.6 s` / `long_en` `17.9 s`, and "
+        "`ane-weights eval quality --snr-sweep` 67-clip SNR-sweep across `N = 1,301` reference words, "
+        "`0` non-speech insertions, `0%` GPU):\n\n"
+        "| Hardware & Bundle | ANE Ops Scheduled | Warm Load | `short_en` (`5.6 s`) | "
+        "`long_en` (`17.9 s`) | Peak Footprint | 67-Clip SNR-Sweep OpenASR WER (`N = 1,301`) |\n"
+        "|---|---:|---:|---:|---:|---:|---:|\n"
+        "| **M4 Max — `coreml_q8`** (`2.0B`, `3x16L`, `FP16=23`) | `5,439 / 5,439` (`100%`) | "
+        "`192 ms` | `99.7 ms` | `290.5 ms` | `282 MB` | **`4.46%`** *(95% BCa vs `q4`: `[-1.21, -0.18]`)* |\n"
+        "| **M4 Max — `coreml_q4`** (`2.0B`, `3x16L`, `FP16=15`) | `5,439 / 5,439` (`100%`) | "
+        "`194 ms` | `99.3 ms` | `295.2 ms` | `287 MB` | **`5.07%`** |\n"
+        "| **M4 Max — `nano/coreml_q4`** (`0.45B`, `24L`) | `2,240 / 2,240` (`100%`) | "
+        "`89 ms` | `43.0 ms` | `132.4 ms` | `178 MB` | **`6.38%`** |\n"
+        "| **iPhone 14 Pro Max (`A16`) — `coreml_q4`** (`2.0B`) | `5,439 / 5,439` (`100%`) | "
+        "`1.86 s` | `235.2 ms` *(5.855 s clip, `24.9x` RTFx)* | — | Jetsam-safe | "
+        "`0.0%` on `sample_en` (`0` crashes) |\n\n"
+        "## Architecture Highlights\n\n"
+        "- **100% ANE encoder scheduling (`enable_per_channel_scale=False`):** Zero CPU/GPU fallback ops "
+        "across all stages.\n"
+        "- **ANE Q8 `x127` MAC saturation guard:** Protected high-activation ops (`fp8_scale >= 150`) stay "
+        "in `FP16` so the ANE's `+/-32,768` fixed-point MAC accumulator never saturates.\n"
+        "- **`cohere_cpu_head_v2` Matrix8 decoder:** Pre-quantized per-row `I8` + `F32` scales with exact "
+        "`F32` overrides for the 22 control/language embeddings (`SpecialEmbedTable`), zero dead `aux_ctc` "
+        "tensors, and zero duplicate FP16 embedding tables.\n"
+        "- **Supported languages (14):** `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, "
+        "`pl`, `pt`, `vi`, `zh` (plus automatic detection via `<|unklang|>`).\n\n"
+        f"Repository: `https://huggingface.co/{repo_id}`\n"
+    )
+
+
+def prepare_cohere_hf_artifacts(
+    *,
+    q8_dir: Path | None = None,
+    q4_dir: Path | None = None,
+    nano_q4_dir: Path | None = None,
+    readme_out: Path | None = None,
+    write_manifests: bool = False,
+    repo_id: str = COHERE_ANE_HF_REPO,
+    source_2b_revision: str | None = None,
+    source_nano_revision: str | None = None,
+) -> dict[str, Any]:
+    """Generates/verifies `bundle_manifest.json` for each supplied Cohere bundle and renders the HF `README.md`."""
+    specs: list[tuple[str, Path, str]] = []
+    if q8_dir is not None:
+        specs.append(("coreml_q8", Path(q8_dir), "q8"))
+    if q4_dir is not None:
+        specs.append(("coreml_q4", Path(q4_dir), "q4"))
+    if nano_q4_dir is not None:
+        specs.append(("nano/coreml_q4", Path(nano_q4_dir), "q4"))
+    if not specs:
+        raise ValueError("at least one of q8_dir, q4_dir, or nano_q4_dir must be provided")
+
+    manifests: dict[str, dict[str, Any]] = {}
+    for remote_subdir, local_dir, prec in specs:
+        if write_manifests:
+            manifest = write_cohere_bundle_manifest(local_dir, precision=prec)
+        else:
+            manifest = build_cohere_bundle_manifest(local_dir, precision=prec)
+        verify_cohere_bundle_manifest(local_dir, manifest, expected_precision=prec)
+        manifests[remote_subdir] = manifest
+
+    model_card = render_cohere_hf_model_card(
+        manifests,
+        repo_id=repo_id,
+        source_2b_revision=source_2b_revision,
+        source_nano_revision=source_nano_revision,
+    )
+    if readme_out is not None:
+        out_path = Path(readme_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp_path.write_text(model_card, encoding="utf-8")
+        os.replace(tmp_path, out_path)
+
+    return {
+        "repo_id": repo_id,
+        "bundles": {
+            subdir: {
+                "precision": m["precision"],
+                "encoder_layout": m["encoder_layout"],
+                "stages": m["stages"],
+                "buckets": m["buckets"],
+                "file_count": len(m["files"]),
+                "total_bytes": sum(int(e["bytes"]) for e in m["files"].values()),
+            }
+            for subdir, m in manifests.items()
+        },
+        "manifests": manifests,
+        "readme": model_card,
+    }
+
+
+def _read_optional_revision_file(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").strip()
+    return text or None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Builds CLI argument parser for `python -m ane_weights.cohere.hf_bundle`."""
+    ap = argparse.ArgumentParser(
+        description=(
+            "Generate/verify SHA-256 bundle_manifest.json files and the Apache-2.0 Hugging Face "
+            "README.md model card for avion23/cohere-transcribe-2.0-ane (no upload performed)."
+        )
+    )
+    ap.add_argument("--q8-dir", type=Path, default=None, help="Path to 2.0B coreml_q8 bundle directory.")
+    ap.add_argument("--q4-dir", type=Path, default=None, help="Path to 2.0B coreml_q4 bundle directory.")
+    ap.add_argument("--nano-q4-dir", type=Path, default=None, help="Path to Nano coreml_q4 bundle directory.")
+    ap.add_argument("--write-manifests", action="store_true", help="Write bundle_manifest.json into each bundle dir.")
+    ap.add_argument("--readme", type=Path, default=None, help="Output path for generated Hugging Face README.md.")
+    ap.add_argument("--repo-id", default=COHERE_ANE_HF_REPO, help=f"Target HF repo id (default: {COHERE_ANE_HF_REPO}).")
+    ap.add_argument("--source-2b-rev", default=None, help="Optional upstream Cohere 2.0B HF commit SHA.")
+    ap.add_argument("--source-nano-rev", default=None, help="Optional upstream Cohere Nano HF commit SHA.")
+    ap.add_argument("--json", type=Path, default=None, help="Optional JSON summary output path.")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for generating Cohere HF release manifests and model card locally."""
+    args = build_parser().parse_args(argv)
+    rev_2b = args.source_2b_rev
+    if rev_2b is None:
+        for cand in (args.q8_dir, args.q4_dir):
+            if cand is not None:
+                rev_2b = _read_optional_revision_file(cand.parent / "hf_revision.txt")
+                if rev_2b:
+                    break
+    rev_nano = args.source_nano_rev
+    if rev_nano is None and args.nano_q4_dir is not None:
+        rev_nano = _read_optional_revision_file(args.nano_q4_dir.parent / "hf_revision.txt")
+
+    res = prepare_cohere_hf_artifacts(
+        q8_dir=args.q8_dir,
+        q4_dir=args.q4_dir,
+        nano_q4_dir=args.nano_q4_dir,
+        readme_out=args.readme,
+        write_manifests=args.write_manifests,
+        repo_id=args.repo_id,
+        source_2b_revision=rev_2b,
+        source_nano_revision=rev_nano,
+    )
+    for subdir, info in res["bundles"].items():
+        print(
+            f"[hf_bundle] {subdir}: precision={info['precision']} layout={info['encoder_layout']} "
+            f"stages={info['stages']} files={info['file_count']} size={_format_size(info['total_bytes'])}"
+        )
+    if args.readme is not None:
+        print(f"[hf_bundle] wrote model card -> {args.readme}")
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        summary = {"repo_id": res["repo_id"], "bundles": res["bundles"]}
+        args.json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(f"[hf_bundle] wrote summary -> {args.json}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
