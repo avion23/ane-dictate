@@ -1663,6 +1663,225 @@ int main() {
                "Mr. Quilter is the apostle.", "Agreement preserves committed 'Mr.' without duplicating 'mister'");
     }
 
+    {
+        // Multilingual UTF-8 punctuation stripping and Latin/Cyrillic case folding in same_word().
+        expect(same_word("\xC2\xBF" "D\xC3\xB3nde", "d\xC3\xB3nde?") ? "1" : "0", "1", "utf8: Spanish ¿Dónde == dónde?");
+        expect(same_word("\xC3\x9C" "ber", "\xC3\xBC" "ber,") ? "1" : "0", "1", "utf8: German Über == über,");
+        expect(same_word("\xC3\x87" "a", "\xC3\xA7" "a.") ? "1" : "0", "1", "utf8: French Ça == ça.");
+        expect(same_word("\xC3\x89" "coute", "\xC3\xA9" "coute") ? "1" : "0", "1", "utf8: French Écoute == écoute");
+        expect(same_word("\xC2\xAB" "Bonjour\xC2\xBB", "bonjour!") ? "1" : "0", "1", "utf8: guillemets stripped");
+        expect(same_word("\xE2\x80\x9C" "Hello\xE2\x80\x9D", "hello") ? "1" : "0", "1", "utf8: curly quotes stripped");
+        expect(same_word("\xC3\x89" "t\xC3\xA9", "\xC3\xA9" "t\xC3\xA9") ? "1" : "0", "1", "utf8: accented uppercase folds");
+        expect(same_word("\xC3\x89" "t\xC3\xA9", "ete") ? "1" : "0", "0", "utf8: distinct diacritics do not fold falsely");
+    }
+
+    {
+        // Cohere L2 frame-0 attention-sink timestamp collapse: on early partial windows, multiple prefix words share
+        // [0, 640] (0.00-0.04 s) before snapping to true timestamps on a later tick. Repairing collapsed prefixes
+        // keeps right-horizon protection active, prevents duplication on snap, and stops recover_anchor() from
+        // discarding words whose raw midpoint was 0.02 s <= committed frontier.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 3, 0.f);
+        for (size_t i = sr * 2 / 10; i < sr * 26 / 10; ++i)
+            audio[i] = 0.14f * std::sin(2.0f * 3.1415926f * 540.0f * float(i) / float(sr));
+
+        // 4-word frame-0 collapse across 3 ticks followed by snapped timestamps (replays snr_0db/dict_0).
+        LiveStream ls;
+        std::string typed, settled;
+        const std::vector<Word> collapsed{
+            {"I", 0, 640, 0.90f, 0.85f},
+            {"have", 0, 640, 0.90f, 0.85f},
+            {"been", 0, 640, 0.90f, 0.85f},
+            {"using", 0, 640, 0.90f, 0.85f},
+        };
+        for (const size_t len : {sr * 80 / 100, sr * 96 / 100, sr * 112 / 100}) {
+            auto plan = ls.plan_tick(audio.data(), len, settled);
+            typed += ls.apply_words(audio.data(), len, collapsed, plan.hold_words);
+        }
+        const std::vector<Word> snapped{
+            {"I", sr * 20 / 100, sr * 40 / 100, 0.95f, 0.90f},
+            {"have", sr * 40 / 100, sr * 64 / 100, 0.95f, 0.90f},
+            {"been", sr * 64 / 100, sr * 88 / 100, 0.95f, 0.90f},
+            {"using", sr * 88 / 100, sr * 120 / 100, 0.95f, 0.90f},
+            {"this", sr * 120 / 100, sr * 152 / 100, 0.95f, 0.90f},
+            {"model.", sr * 152 / 100, sr * 192 / 100, 0.95f, 0.90f},
+        };
+        for (const size_t len : {sr * 200 / 100, sr * 216 / 100}) {
+            auto plan = ls.plan_tick(audio.data(), len, settled);
+            typed += ls.apply_words(audio.data(), len, snapped, plan.hold_words);
+        }
+        typed += ls.finish("I have been using this model.");
+        expect(typed, "I have been using this model.", "frame-0 collapse: snapped timestamps never duplicate prefix");
+    }
+
+    {
+        // Cohere pause-spanning end_sample jump: while 'while.' is the final word, end_sample is its spoken end
+        // (2.80 s); when speech resumes after a 720 ms pause, Cohere stretches end_sample to next.start_sample
+        // (3.52 s, +720 ms > 640 ms anchor_time_slack) while start_sample stays pinned at 2.56 s. locate() must
+        // align on start_sample so 'while' is never emitted twice and open_tail closes punctuation cleanly.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 5, 0.f);
+        for (size_t i = sr * 18 / 10; i < sr * 28 / 10; ++i)
+            audio[i] = 0.14f * std::sin(2.0f * 3.1415926f * 500.0f * float(i) / float(sr));
+        for (size_t i = sr * 352 / 100; i < sr * 43 / 10; ++i)
+            audio[i] = 0.14f * std::sin(2.0f * 3.1415926f * 500.0f * float(i) / float(sr));
+        LiveStream ls;
+        std::string settled, typed;
+        const std::vector<Word> before_pause{
+            {"Wait", sr * 180 / 100, sr * 220 / 100, 0.95f, 0.90f},
+            {"a", sr * 220 / 100, sr * 256 / 100, 0.95f, 0.90f},
+            {"while.", sr * 256 / 100, sr * 280 / 100, 0.95f, 0.90f},
+        };
+        auto plan = ls.plan_tick(audio.data(), sr * 285 / 100, settled);
+        typed += ls.apply_words(audio.data(), sr * 285 / 100, before_pause, plan.hold_words);
+        // 400 ms word pause -> commits open tail "Wait a while" (holding '.').
+        plan = ls.plan_tick(audio.data(), sr * 320 / 100, settled);
+        typed += ls.apply_words(audio.data(), sr * 320 / 100, before_pause, plan.hold_words);
+        expect(typed, "Wait a while", "pause jump: commits open tail before pause");
+        // Speech resumes after 720 ms pause: 'while,' end_sample jumps from 2.80 s to 3.52 s (+720 ms > 640 ms).
+        const std::vector<Word> after_pause{
+            {"Wait", sr * 180 / 100, sr * 220 / 100, 0.95f, 0.90f},
+            {"a", sr * 220 / 100, sr * 256 / 100, 0.95f, 0.90f},
+            {"while,", sr * 256 / 100, sr * 352 / 100, 0.95f, 0.90f},
+            {"then", sr * 352 / 100, sr * 380 / 100, 0.95f, 0.90f},
+            {"start.", sr * 380 / 100, sr * 410 / 100, 0.95f, 0.90f},
+        };
+        plan = ls.plan_tick(audio.data(), sr * 415 / 100, settled);
+        typed += ls.apply_words(audio.data(), sr * 415 / 100, after_pause, plan.hold_words);
+        plan = ls.plan_tick(audio.data(), sr * 423 / 100, settled);
+        typed += ls.apply_words(audio.data(), sr * 423 / 100, after_pause, plan.hold_words);
+        typed += ls.finish("Wait a while, then start.");
+        expect(typed, "Wait a while, then start.", "pause jump: aligns via start_sample without duplicating 'while'");
+    }
+
+    {
+        // Continuing softer mid-sentence speech (replays ls_05 -15 dBFS -> -24 dBFS): when a stressed clause is
+        // followed immediately by quieter ongoing speech while the model's last word temporarily lags > 900 ms behind
+        // window_len, model_pause_quiet() must NOT confuse -24 dBFS speech (>> room floor) with an utterance pause.
+        const size_t sr = stream_rate;
+        uint32_t seed = 777111u;
+        std::vector<float> audio(sr * 5, 0.f);
+        for (float &x : audio) {
+            seed = seed * 1664525u + 1013904223u;
+            x = 0.0005f * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f); // -66 dBFS room floor
+        }
+        // [0.3 s, 1.5 s): loud speech (-15 dBFS, peak 0.25); [1.5 s, 3.6 s): softer continuing speech (-24 dBFS, peak 0.09).
+        for (size_t i = sr * 3 / 10; i < sr * 15 / 10; ++i)
+            audio[i] += 0.25f * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+        for (size_t i = sr * 15 / 10; i < sr * 36 / 10; ++i)
+            audio[i] += 0.09f * std::sin(2.0f * 3.1415926f * 340.0f * float(i) / float(sr));
+
+        LiveStream ls;
+        std::string settled, typed;
+        const std::vector<Word> loud_only{
+            {"Loud", sr * 3 / 10, sr * 8 / 10, 0.96f, 0.92f},
+            {"clause", sr * 8 / 10, sr * 14 / 10, 0.96f, 0.92f},
+        };
+        // Feed ticks up to 2.5 s (1.1 s past word_end at 1.4 s, while audio is actively -24 dBFS speech!).
+        for (size_t len = sr * 15 / 10; len <= sr * 25 / 10; len += sr * 16 / 100) {
+            auto plan = ls.plan_tick(audio.data(), len, settled);
+            expect(settled, "", "softer speech: never falsely settles mid-sentence");
+            expect(plan.action == LiveStream::Action::run_words ? "run" : "skip", "run",
+                   "softer speech: keeps running encoder during -24 dBFS speech");
+            expect(ls.phase() == LiveStream::Phase::speech ? "speech" : "other", "speech",
+                   "softer speech: stays in Phase::speech");
+            typed += ls.apply_words(audio.data(), len, loud_only, plan.hold_words);
+        }
+        const std::vector<Word> all_words{
+            {"Loud", sr * 3 / 10, sr * 8 / 10, 0.96f, 0.92f},
+            {"clause", sr * 8 / 10, sr * 14 / 10, 0.96f, 0.92f},
+            {"these", sr * 15 / 10, sr * 20 / 10, 0.95f, 0.90f},
+            {"criticisms", sr * 20 / 10, sr * 28 / 10, 0.95f, 0.90f},
+            {"are", sr * 28 / 10, sr * 32 / 10, 0.95f, 0.90f},
+            {"true.", sr * 32 / 10, sr * 36 / 10, 0.95f, 0.90f},
+        };
+        for (const size_t len : {sr * 36 / 10, sr * 376 / 100}) {
+            auto plan = ls.plan_tick(audio.data(), len, settled);
+            typed += ls.apply_words(audio.data(), len, all_words, plan.hold_words);
+        }
+        typed += ls.finish("Loud clause these criticisms are true.");
+        expect(typed, "Loud clause these criticisms are true.", "softer speech: zero words dropped");
+    }
+
+    {
+        // Cold-onset guard with start_sample == 0 (Cohere often anchors word 0 at frame 0 despite leading room floor)
+        // AND uncertainty-monotonic min_runs (low-confidence guess requires 4 agreeing ticks during active speech while
+        // confident word commits in 2).
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 3, 0.f);
+        // 500 ms digital silence followed by speech from 0.5 s to 2.5 s.
+        for (size_t i = sr / 2; i < sr * 25 / 10; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 480.0f * float(i) / float(sr));
+        LiveStream ls;
+        std::string settled;
+        // At 0.72 s, only 220 ms of actual speech have arrived (< 320 ms), even though timed[0].start_sample == 0.
+        const std::vector<Word> early_zero_start{
+            {"Um", 0, sr * 56 / 100, 0.70f, 0.40f},
+            {"well", sr * 56 / 100, sr * 68 / 100, 0.70f, 0.40f},
+        };
+        auto plan = ls.plan_tick(audio.data(), sr * 68 / 100, settled);
+        expect(ls.apply_words(audio.data(), sr * 68 / 100, early_zero_start, plan.hold_words), "",
+               "zero-start onset: tick 1 pending");
+        plan = ls.plan_tick(audio.data(), sr * 72 / 100, settled);
+        expect(ls.apply_words(audio.data(), sr * 72 / 100, early_zero_start, plan.hold_words), "",
+               "zero-start onset: holds tentative onset when actual voiced span < 320 ms despite start_sample == 0");
+
+        // Once speech reaches 1.6 s, a low-confidence word (c=0.40, m=0.06) needs 4 agreeing ticks during active speech
+        // instead of committing on tick 2.
+        const std::vector<Word> low_conf{
+            {"Under", sr * 50 / 100, sr * 90 / 100, 0.40f, 0.06f},
+            {"pressure", sr * 90 / 100, sr * 130 / 100, 0.95f, 0.90f},
+            {"now", sr * 130 / 100, sr * 155 / 100, 0.95f, 0.90f},
+        };
+        LiveStream ls_conf;
+        expect(ls_conf.apply_words(audio.data(), sr * 160 / 100, low_conf, 2), "", "low-conf: tick 1 held");
+        expect(ls_conf.apply_words(audio.data(), sr * 168 / 100, low_conf, 2), "", "low-conf: tick 2 still held");
+        expect(ls_conf.apply_words(audio.data(), sr * 176 / 100, low_conf, 2), "", "low-conf: tick 3 still held");
+        expect(ls_conf.apply_words(audio.data(), sr * 184 / 100, low_conf, 2), "Under",
+               "low-conf: commits once 4 consecutive ticks agree");
+    }
+
+    {
+        // finish_with() must clamp pad-overshoot timestamps to tail_len and repair collapsed frame-0 prefixes just like
+        // step()/apply_words(), so a Pass::finish collapse + prefix contraction ("I have" -> "I've") never loses the
+        // anchor and skips an untyped word ("new").
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 3, 0.f);
+        for (size_t i = sr * 2 / 10; i < sr * 26 / 10; ++i)
+            audio[i] = 0.14f * std::sin(2.0f * 3.1415926f * 520.0f * float(i) / float(sr));
+        LiveStream ls;
+        std::string settled, typed;
+        const std::vector<Word> committed_tick{
+            {"I", sr * 20 / 100, sr * 40 / 100, 0.95f, 0.90f},
+            {"have", sr * 40 / 100, sr * 64 / 100, 0.95f, 0.90f},
+            {"been", sr * 64 / 100, sr * 88 / 100, 0.95f, 0.90f},
+            {"using", sr * 88 / 100, sr * 120 / 100, 0.95f, 0.90f},
+            {"this", sr * 120 / 100, sr * 152 / 100, 0.95f, 0.90f},
+        };
+        // Commit all 5 words with a word pause at 1.90 s (leaving pending empty).
+        for (const size_t len : {sr * 156 / 100, sr * 190 / 100}) {
+            (void)ls.plan_tick(audio.data(), len, settled);
+            typed += ls.apply_words(audio.data(), len, committed_tick, 0);
+        }
+        expect(typed, "I have been using this", "finish_with collapse: prefix committed");
+        const size_t tail_len = sr * 240 / 100;
+        const auto fin = ls.finish_with(audio.data(), tail_len, [&](const std::vector<float> &, LiveStream::Pass) {
+            return std::vector<Word>{
+                {"I've", 0, 640, 0.95f, 0.90f},
+                {"been", 0, 640, 0.95f, 0.90f},
+                {"using", 0, 640, 0.95f, 0.90f},
+                {"this", 0, 640, 0.95f, 0.90f},
+                {"new", sr * 152 / 100, sr * 190 / 100, 0.95f, 0.90f},
+                {"model.", sr * 190 / 100, tail_len + sr * 16 / 100, 0.95f, 0.90f},
+            };
+        });
+        typed += fin.typed;
+        expect(typed, "I have been using this new model.",
+               "finish_with collapse: repairs collapsed prefix so 'new' is never dropped");
+        expect(fin.words.back().end_sample <= tail_len ? "clamped" : "overshoot", "clamped",
+               "finish_with collapse: clamps pad-overshoot end_sample to tail_len");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");
