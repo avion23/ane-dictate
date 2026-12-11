@@ -1,0 +1,424 @@
+#pragma once
+#include "asr/int8_gemv.hpp"
+
+#include <Accelerate/Accelerate.h>
+#include <algorithm>
+#include <arm_neon.h>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <dispatch/dispatch.h>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace dictate::dsp {
+
+inline constexpr int mel_n_fft = 512;
+inline constexpr int mel_half = mel_n_fft / 2;
+inline constexpr int mel_bins = mel_half + 1;
+inline constexpr int mel_bands = 128;
+inline constexpr int mel_hop = 160;
+inline constexpr int conv0_taps = 10; // 3x3 taps + bias
+inline constexpr size_t max_stem_lanes = 6;
+
+template <typename T> inline T *reserve_buf(std::vector<T> &v, size_t count) {
+    if (v.size() < count)
+        v.resize(count);
+    return v.data();
+}
+
+struct FftSetup512 {
+    FFTSetup setup = nullptr;
+    FftSetup512() : setup(vDSP_create_fftsetup(9, kFFTRadix2)) {
+        if (!setup)
+            throw std::runtime_error("vDSP_create_fftsetup failed");
+    }
+    ~FftSetup512() {
+        if (setup)
+            vDSP_destroy_fftsetup(setup);
+    }
+    FftSetup512(const FftSetup512 &) = delete;
+    FftSetup512 &operator=(const FftSetup512 &) = delete;
+};
+
+inline FFTSetup fft512_setup() {
+    static const FftSetup512 instance;
+    return instance.setup;
+}
+
+enum class PadMode : uint8_t { reflect, zero };
+
+struct MelSpec {
+    float preemphasis;
+    float log_guard;
+    float norm_eps;
+    PadMode pad_mode;
+    bool bessel_dof;
+    int min_prev_len;
+    const char *nonfinite_msg;
+};
+
+// Shared 512-point STFT + 128-band log-mel frontend with NEON bit-identical incremental prefix reuse,
+// multi-lane GCD STFT, AMX-parity sgemm projection, and FP64 NEON per-bin standardization.
+template <typename ScratchT>
+inline const std::vector<float> &compute_log_mel_512(const float *samples, int n, int frames, const float *filterbank,
+                                                     const float *hann, const MelSpec &spec, ScratchT &sc) {
+    constexpr int pad = mel_half;
+    const size_t count = size_t(frames);
+
+    size_t same = 0;
+    if (sc.prev_len >= spec.min_prev_len && sc.cached_frames > 0 && sc.prev_samples.size() >= size_t(sc.prev_len) &&
+        sc.prev_fb == filterbank && sc.prev_hann == hann) {
+        const size_t lim = std::min(size_t(n), size_t(sc.prev_len));
+        const auto *cur_bits = reinterpret_cast<const uint32_t *>(samples);
+        const auto *prev_bits = reinterpret_cast<const uint32_t *>(sc.prev_samples.data());
+        while (same + 4 <= lim) {
+            const uint32x4_t eq = vceqq_u32(vld1q_u32(cur_bits + same), vld1q_u32(prev_bits + same));
+            if (vminvq_u32(eq) == 0u)
+                break;
+            same += 4;
+        }
+        while (same < lim && cur_bits[same] == prev_bits[same])
+            ++same;
+    }
+
+    const size_t reusable =
+        (same == size_t(n) && n == sc.prev_len)
+            ? std::min(count, size_t(sc.cached_frames))
+            : (same > size_t(pad)
+                   ? std::min({count, size_t(sc.cached_frames), (same - size_t(pad)) / size_t(mel_hop) + 1})
+                   : 0);
+    // Invalidate cache metadata before mutating scratch buffers so a throwing call never leaves stale state.
+    sc.cached_frames = 0;
+    sc.prev_len = 0;
+    sc.prev_fb = nullptr;
+    sc.prev_hann = nullptr;
+
+    const size_t signal = size_t(n + 2 * pad);
+    const size_t total_pad = std::max(signal, size_t((frames - 1) * mel_hop + mel_n_fft));
+    float *padded_base = reserve_buf(sc.padded, total_pad);
+    float *x = padded_base + pad;
+    const float minus_preemphasis = -spec.preemphasis;
+    if (reusable == 0) {
+        x[0] = samples[0];
+        vDSP_vsma(samples, 1, &minus_preemphasis, samples + 1, 1, x + 1, 1, size_t(n - 1));
+        if (spec.pad_mode == PadMode::reflect) {
+            for (int i = 1; i <= pad; ++i)
+                x[-i] = x[i];
+        } else {
+            std::fill_n(padded_base, size_t(pad), 0.f);
+        }
+    } else if (same < size_t(n)) {
+        vDSP_vsma(samples + same - 1, 1, &minus_preemphasis, samples + same, 1, x + same, 1, size_t(n) - same);
+    }
+    if (reusable < count) {
+        if (spec.pad_mode == PadMode::reflect) {
+            for (int i = 1; i <= pad; ++i)
+                x[n - 1 + i] = x[n - 1 - i];
+            std::fill(padded_base + signal, padded_base + total_pad, 0.f);
+        } else {
+            std::fill(padded_base + size_t(pad + n), padded_base + total_pad, 0.f);
+        }
+    }
+
+    float *power = reserve_buf(sc.power, count * size_t(mel_bins));
+    const size_t total = count * size_t(mel_bands);
+    float *logmel = reserve_buf(sc.mel_mf, total);
+    const size_t dirty = count - reusable;
+
+    if (dirty > 0) {
+        const FFTSetup setup = fft512_setup();
+        static const size_t stft_lanes = std::min<size_t>(simd::perf_lanes(), max_stem_lanes);
+
+        struct StftJob {
+            const float *padded;
+            const float *hann;
+            float *power;
+            FFTSetup setup;
+            size_t base;
+            size_t count;
+            size_t share;
+        };
+        const auto run_stft_range = [](void *ctx, size_t lane) {
+            const auto &j = *static_cast<const StftJob *>(ctx);
+            const size_t begin = j.base + lane * j.share;
+            const size_t end = std::min(j.count, begin + j.share);
+            if (begin >= end)
+                return;
+            alignas(64) std::array<float, mel_n_fft + 4> split_buf{};
+            DSPSplitComplex split{split_buf.data(), split_buf.data() + mel_half + 4};
+            constexpr float quarter = 0.25f;
+            for (size_t f = begin; f < end; ++f) {
+                const float *xp = j.padded + f * size_t(mel_hop);
+                vDSP_vmul(xp, 2, j.hann, 2, split.realp, 1, mel_half);
+                vDSP_vmul(xp + 1, 2, j.hann + 1, 2, split.imagp, 1, mel_half);
+                vDSP_fft_zrip(j.setup, &split, 1, 9, kFFTDirection_Forward);
+                const float dc = 0.5f * split.realp[0], nyquist = 0.5f * split.imagp[0];
+                float *row = j.power + f * size_t(mel_bins);
+                vDSP_zvmags(&split, 1, row, 1, mel_half);
+                vDSP_vsmul(row, 1, &quarter, row, 1, mel_half);
+                row[0] = dc * dc;
+                row[mel_half] = nyquist * nyquist;
+            }
+        };
+        if (stft_lanes > 1 && dirty >= 160) {
+            StftJob job{padded_base, hann, power, setup, reusable, count, (dirty + stft_lanes - 1) / stft_lanes};
+            dispatch_apply_f(stft_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
+                             run_stft_range);
+        } else {
+            StftJob job{padded_base, hann, power, setup, reusable, count, dirty};
+            run_stft_range(&job, 0);
+        }
+
+        // Keep M >= 2 so Accelerate stays on the same AMX sgemm reduction kernel as full calls (M=1 dispatches to
+        // sgemv), preserving bit-exact incremental prefix reuse.
+        const size_t gemm_begin = (dirty == 1 && reusable > 0) ? reusable - 1 : reusable;
+        const size_t gemm_dirty = count - gemm_begin;
+        float *lm_dirty = logmel + gemm_begin * size_t(mel_bands);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, int(gemm_dirty), mel_bands, mel_bins, 1.f,
+                    power + gemm_begin * size_t(mel_bins), mel_bins, filterbank, mel_bins, 0.f, lm_dirty, mel_bands);
+        const size_t dirty_elems = gemm_dirty * size_t(mel_bands);
+        const float guard = spec.log_guard;
+        vDSP_vsadd(lm_dirty, 1, &guard, lm_dirty, 1, dirty_elems);
+        for (size_t off = 0; off < dirty_elems;) {
+            const int chunk = int(std::min<size_t>(dirty_elems - off, size_t(std::numeric_limits<int>::max())));
+            vvlogf(lm_dirty + off, lm_dirty + off, &chunk);
+            off += size_t(chunk);
+        }
+    }
+
+    // Per-mel-bin mean/std normalization directly on [frames][128] -> sc.mel with FP64 NEON accumulation.
+    alignas(64) double sum_d[mel_bands]{};
+    alignas(64) double sq_d[mel_bands]{};
+    for (size_t f = 0; f < count; ++f) {
+        const float *row = logmel + f * size_t(mel_bands);
+        for (int m = 0; m < mel_bands; m += 8) {
+            const float32x4_t v0 = vld1q_f32(row + m);
+            const float32x4_t v1 = vld1q_f32(row + m + 4);
+            vst1q_f64(sum_d + m, vaddq_f64(vld1q_f64(sum_d + m), vcvt_f64_f32(vget_low_f32(v0))));
+            vst1q_f64(sum_d + m + 2, vaddq_f64(vld1q_f64(sum_d + m + 2), vcvt_high_f64_f32(v0)));
+            vst1q_f64(sum_d + m + 4, vaddq_f64(vld1q_f64(sum_d + m + 4), vcvt_f64_f32(vget_low_f32(v1))));
+            vst1q_f64(sum_d + m + 6, vaddq_f64(vld1q_f64(sum_d + m + 6), vcvt_high_f64_f32(v1)));
+        }
+    }
+    alignas(64) float mean_f[mel_bands];
+    const double inv_n = 1.0 / double(frames);
+    for (int m = 0; m < mel_bands; ++m)
+        mean_f[m] = float(sum_d[m] * inv_n);
+
+    for (size_t f = 0; f < count; ++f) {
+        const float *row = logmel + f * size_t(mel_bands);
+        for (int m = 0; m < mel_bands; m += 8) {
+            const float32x4_t d0 = vsubq_f32(vld1q_f32(row + m), vld1q_f32(mean_f + m));
+            const float32x4_t d1 = vsubq_f32(vld1q_f32(row + m + 4), vld1q_f32(mean_f + m + 4));
+            const float64x2_t d0l = vcvt_f64_f32(vget_low_f32(d0)), d0h = vcvt_high_f64_f32(d0);
+            const float64x2_t d1l = vcvt_f64_f32(vget_low_f32(d1)), d1h = vcvt_high_f64_f32(d1);
+            vst1q_f64(sq_d + m, vfmaq_f64(vld1q_f64(sq_d + m), d0l, d0l));
+            vst1q_f64(sq_d + m + 2, vfmaq_f64(vld1q_f64(sq_d + m + 2), d0h, d0h));
+            vst1q_f64(sq_d + m + 4, vfmaq_f64(vld1q_f64(sq_d + m + 4), d1l, d1l));
+            vst1q_f64(sq_d + m + 6, vfmaq_f64(vld1q_f64(sq_d + m + 6), d1h, d1h));
+        }
+    }
+    alignas(64) float inv_std[mel_bands];
+    const double inv_var = spec.bessel_dof ? (1.0 / double(std::max(1, frames - 1))) : inv_n;
+    for (int m = 0; m < mel_bands; ++m)
+        inv_std[m] = float(1.0 / (std::sqrt(sq_d[m] * inv_var) + double(spec.norm_eps)));
+
+    sc.mel.resize(total);
+    float *out = sc.mel.data();
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t bad = vdupq_n_u32(0u);
+    for (size_t f = 0; f < count; ++f) {
+        const float *row = logmel + f * size_t(mel_bands);
+        float *dst = out + f * size_t(mel_bands);
+        for (int m = 0; m < mel_bands; m += 16) {
+            const float32x4_t y0 =
+                vmulq_f32(vsubq_f32(vld1q_f32(row + m), vld1q_f32(mean_f + m)), vld1q_f32(inv_std + m));
+            const float32x4_t y1 =
+                vmulq_f32(vsubq_f32(vld1q_f32(row + m + 4), vld1q_f32(mean_f + m + 4)), vld1q_f32(inv_std + m + 4));
+            const float32x4_t y2 =
+                vmulq_f32(vsubq_f32(vld1q_f32(row + m + 8), vld1q_f32(mean_f + m + 8)), vld1q_f32(inv_std + m + 8));
+            const float32x4_t y3 = vmulq_f32(vsubq_f32(vld1q_f32(row + m + 12), vld1q_f32(mean_f + m + 12)),
+                                             vld1q_f32(inv_std + m + 12));
+            vst1q_f32(dst + m, y0);
+            vst1q_f32(dst + m + 4, y1);
+            vst1q_f32(dst + m + 8, y2);
+            vst1q_f32(dst + m + 12, y3);
+            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y0), exp_mask), exp_mask));
+            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y1), exp_mask), exp_mask));
+            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y2), exp_mask), exp_mask));
+            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y3), exp_mask), exp_mask));
+        }
+    }
+    if (vmaxvq_u32(bad) != 0u)
+        throw std::invalid_argument(spec.nonfinite_msg);
+
+    float *prev_dst = reserve_buf(sc.prev_samples, size_t(n));
+    if (same < size_t(n))
+        std::copy_n(samples + same, size_t(n) - same, prev_dst + same);
+    sc.prev_len = n;
+    sc.cached_frames = frames;
+    sc.prev_fb = filterbank;
+    sc.prev_hann = hann;
+    return sc.mel;
+}
+
+// Packs conv0 [channels][9] + bias [channels] into [channels][10] for sgemm with an implicit 1.f row.
+inline void pack_conv0_weights(const float *w, const float *b, int channels, float *wb) {
+    for (int c = 0; c < channels; ++c) {
+        std::copy_n(w + size_t(c) * 9, 9, wb + size_t(c) * size_t(conv0_taps));
+        wb[size_t(c) * size_t(conv0_taps) + 9] = b[size_t(c)];
+    }
+}
+
+// NEON 3x3 stride-2 pad-1 im2col over [frames][mel_bands] for output rows [ih1_lo, ih1_lo + tile_h1), plus bias row 1.f.
+inline void im2col_3x3_s2_mel(const float *mel, int frames, int w1, int ih1_lo, int tile_h1, float *col) {
+    const int tile_hw1 = tile_h1 * w1;
+    std::fill_n(col + 9 * size_t(tile_hw1), size_t(tile_hw1), 1.f);
+    const float32x4_t vz = vdupq_n_f32(0.f);
+    for (int l1 = 0; l1 < tile_h1; ++l1) {
+        const int oh1 = ih1_lo + l1;
+        const int ih_base = oh1 * 2 - 1;
+        const int row_base = l1 * w1;
+        for (int kh = 0; kh < 3; ++kh) {
+            const int ih = ih_base + kh;
+            float *c0 = col + size_t(kh * 3 + 0) * size_t(tile_hw1) + size_t(row_base);
+            float *c1 = col + size_t(kh * 3 + 1) * size_t(tile_hw1) + size_t(row_base);
+            float *c2 = col + size_t(kh * 3 + 2) * size_t(tile_hw1) + size_t(row_base);
+            if (ih < 0 || ih >= frames) {
+                std::fill_n(c0, w1, 0.f);
+                std::fill_n(c1, w1, 0.f);
+                std::fill_n(c2, w1, 0.f);
+                continue;
+            }
+            const float *mrow = mel + size_t(ih) * size_t(mel_bands);
+            float32x4_t prev = vz;
+            for (int ow = 0; ow < w1; ow += 4) {
+                const auto v = vld2q_f32(mrow + size_t(ow) * 2);
+                vst1q_f32(c0 + ow, vextq_f32(prev, v.val[1], 3));
+                vst1q_f32(c1 + ow, v.val[0]);
+                vst1q_f32(c2 + ow, v.val[1]);
+                prev = v.val[1];
+            }
+        }
+    }
+}
+
+enum class DwInputAct : uint8_t { none, relu, bias_relu };
+
+template <DwInputAct Act> inline float apply_dw_in(float x, float bi) {
+    if constexpr (Act == DwInputAct::none)
+        return x;
+    if constexpr (Act == DwInputAct::relu)
+        return x > 0.f ? x : 0.f;
+    const float v = x + bi;
+    return v > 0.f ? v : 0.f;
+}
+
+template <DwInputAct Act> inline float32x4_t apply_dw_in_v(float32x4_t x, float32x4_t vbi, float32x4_t vz) {
+    if constexpr (Act == DwInputAct::none)
+        return x;
+    if constexpr (Act == DwInputAct::relu)
+        return vmaxq_f32(x, vz);
+    return vmaxq_f32(vaddq_f32(x, vbi), vz);
+}
+
+template <DwInputAct Act>
+inline float dw_pixel_tile(const float *src, int h_in_total, int ih_lo, int w_in, const float *k, float b_val, float bi,
+                           int oh, int ow) {
+    const int ih_base = oh * 2 - 1;
+    const int iw_base = ow * 2 - 1;
+    float acc = b_val;
+    for (int kh = 0; kh < 3; ++kh) {
+        const int ih = ih_base + kh;
+        if (ih < 0 || ih >= h_in_total)
+            continue;
+        const float *srow = src + size_t(ih - ih_lo) * size_t(w_in);
+        const float *krow = k + size_t(kh) * 3;
+        for (int kw = 0; kw < 3; ++kw) {
+            const int iw = iw_base + kw;
+            if (iw >= 0 && iw < w_in)
+                acc += apply_dw_in<Act>(srow[iw], bi) * krow[kw];
+        }
+    }
+    return acc;
+}
+
+// Vectorized depthwise 3x3 stride-2 pad-1 over a height tile [oh_begin, oh_begin + tile_h_out), with optional
+// fused input ReLU / bias+ReLU while reading from L2-resident channel blocks.
+template <DwInputAct Act>
+inline void depthwise_3x3_s2_tile(const float *in, int channels, int tile_h_in, int w_in, int h_in_total, int ih_lo,
+                                  int oh_begin, int tile_h_out, int h_out_total, const float *weight, const float *bias,
+                                  const float *bias_in, float *out) {
+    const int w_out = (w_in + 1) / 2;
+    const bool fast_w = (w_in >= 8 && (w_in % 8) == 0);
+    const float32x4_t vz = vdupq_n_f32(0.f);
+    for (int c = 0; c < channels; ++c) {
+        const float *src = in + size_t(c) * size_t(tile_h_in) * size_t(w_in);
+        const float *k = weight + size_t(c) * 9;
+        float *dst = out + size_t(c) * size_t(h_out_total) * size_t(w_out);
+        const float b_val = bias[c];
+        const float bi = (Act == DwInputAct::bias_relu) ? bias_in[c] : 0.f;
+        if (!fast_w) {
+            for (int l = 0; l < tile_h_out; ++l) {
+                const int oh = oh_begin + l;
+                for (int ow = 0; ow < w_out; ++ow)
+                    dst[size_t(oh) * size_t(w_out) + size_t(ow)] =
+                        dw_pixel_tile<Act>(src, h_in_total, ih_lo, w_in, k, b_val, bi, oh, ow);
+            }
+            continue;
+        }
+        const float32x4_t vb = vdupq_n_f32(b_val);
+        const float32x4_t vbi = vdupq_n_f32(bi);
+        const auto accum_row = [&](const float *r, size_t off, float32x4_t &prev, float ka, float kb, float kc,
+                                   float32x4_t &acc) {
+            auto v = vld2q_f32(r + off);
+            if constexpr (Act != DwInputAct::none) {
+                v.val[0] = apply_dw_in_v<Act>(v.val[0], vbi, vz);
+                v.val[1] = apply_dw_in_v<Act>(v.val[1], vbi, vz);
+            }
+            acc = vfmaq_n_f32(acc, vextq_f32(prev, v.val[1], 3), ka);
+            acc = vfmaq_n_f32(acc, v.val[0], kb);
+            acc = vfmaq_n_f32(acc, v.val[1], kc);
+            prev = v.val[1];
+        };
+        const float k0 = k[0], k1 = k[1], k2 = k[2];
+        const float k3 = k[3], k4 = k[4], k5 = k[5];
+        const float k6 = k[6], k7 = k[7], k8 = k[8];
+        for (int l = 0; l < tile_h_out; ++l) {
+            const int oh = oh_begin + l;
+            float *drow = dst + size_t(oh) * size_t(w_out);
+            const int ih0 = oh * 2 - 1, ih1 = oh * 2, ih2 = oh * 2 + 1;
+            const bool has0 = (ih0 >= 0), has2 = (ih2 < h_in_total);
+            const float *r0 = has0 ? src + size_t(ih0 - ih_lo) * size_t(w_in) : nullptr;
+            const float *r1 = src + size_t(ih1 - ih_lo) * size_t(w_in);
+            const float *r2 = has2 ? src + size_t(ih2 - ih_lo) * size_t(w_in) : nullptr;
+            float32x4_t prev0 = vz, prev1 = vz, prev2 = vz;
+            if (has0 && has2) {
+                for (int ow = 0; ow < w_out; ow += 4) {
+                    const size_t off = size_t(ow) * 2;
+                    float32x4_t acc = vb;
+                    accum_row(r0, off, prev0, k0, k1, k2, acc);
+                    accum_row(r1, off, prev1, k3, k4, k5, acc);
+                    accum_row(r2, off, prev2, k6, k7, k8, acc);
+                    vst1q_f32(drow + ow, acc);
+                }
+            } else {
+                for (int ow = 0; ow < w_out; ow += 4) {
+                    const size_t off = size_t(ow) * 2;
+                    float32x4_t acc = vb;
+                    if (has0)
+                        accum_row(r0, off, prev0, k0, k1, k2, acc);
+                    accum_row(r1, off, prev1, k3, k4, k5, acc);
+                    if (has2)
+                        accum_row(r2, off, prev2, k6, k7, k8, acc);
+                    vst1q_f32(drow + ow, acc);
+                }
+            }
+        }
+    }
+}
+
+} // namespace dictate::dsp

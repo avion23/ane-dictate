@@ -1,5 +1,6 @@
 #include "asr/parakeet/parakeet_coreml.hpp"
 
+#include "asr/coreml_runtime.hpp"
 #include "asr/int8_gemv.hpp"
 #include "asr/parakeet/common.hpp"
 
@@ -8,16 +9,11 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <array>
-#include <atomic>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <dispatch/dispatch.h>
 #include <exception>
 #include <filesystem>
-#include <mach/vm_page_size.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -29,22 +25,7 @@ namespace {
 namespace fs = std::filesystem;
 using namespace parakeet;
 
-const char *precision_tag(Precision precision) {
-    switch (precision) {
-    case Precision::q8:
-        return "q8";
-    case Precision::q4:
-        return "q4";
-    }
-    throw std::invalid_argument("unknown precision");
-}
-
-std::string ns_error_str(NSError *error) {
-    if (!error)
-        return "unknown error";
-    const char *desc = error.localizedDescription.UTF8String;
-    return desc ? std::string(desc) : "unknown error";
-}
+constexpr const char *kTag = "parakeet-coreml";
 
 // How a bundle holds the encoder: one model that takes either bucket length (EnumeratedShapes; features and masks
 // in one input, the weights on disk once), or the two fixed-shape models of earlier exports.
@@ -92,7 +73,7 @@ std::optional<EncoderFiles> find_encoder(const fs::path &dir, CoreMLBuckets buck
 }
 
 ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
-    const std::string tag = precision_tag(precision);
+    const std::string tag = coreml::precision_tag(precision);
     const fs::path root(model_dir);
     const fs::path sub = root / ("coreml_" + tag);
 
@@ -116,8 +97,8 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
             }
         }
         throw std::runtime_error("parakeet-coreml: missing " + missing.string() +
-                                 "; export CoreML models with: uv run --script export/parakeet_coreml.py --precision " + tag +
-                                 " --model \"" + model_dir + "\"");
+                                 "; export CoreML models with: uv run --script export/parakeet_coreml.py --precision " +
+                                 tag + " --model \"" + model_dir + "\"");
     }
 
     fs::path weights_path;
@@ -131,8 +112,8 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
     }
     if (weights_path.empty()) {
         throw std::runtime_error("parakeet-coreml: missing " + (bundle_dir / "cpu_head.safetensors").string() +
-                                 " (or model.safetensors); run: uv run --script export/parakeet_coreml.py --precision " + tag +
-                                 " --model \"" + model_dir + "\"");
+                                 " (or model.safetensors); run: uv run --script export/parakeet_coreml.py --precision " +
+                                 tag + " --model \"" + model_dir + "\"");
     }
 
     fs::path vocab_path = bundle_dir / "tokenizer.vocab";
@@ -140,49 +121,6 @@ ResolvedPaths resolve_coreml_paths(const std::string &model_dir, Precision preci
         vocab_path = root / "tokenizer.vocab";
 
     return {std::move(*encoder), weights_path, vocab_path};
-}
-
-struct Fp16Backing {
-    MLMultiArray *array = nil;
-    float16_t *ptr = nullptr;
-};
-
-Fp16Backing make_fp16_array(int channels, int cap) {
-    NSArray<NSNumber *> *shape = @[@1, @(channels), @1, @(cap)];
-    NSArray<NSNumber *> *strides = @[@(channels * cap), @(cap), @(cap), @1];
-    const size_t raw_bytes = size_t(channels) * size_t(cap) * sizeof(float16_t);
-    const size_t ps = size_t(vm_page_size);
-    const size_t alloc_bytes = (raw_bytes + ps - 1) & ~(ps - 1);
-    void *ptr = nullptr;
-    if (::posix_memalign(&ptr, ps, alloc_bytes) != 0 || !ptr)
-        throw std::runtime_error("parakeet-coreml: posix_memalign failed");
-    std::memset(ptr, 0, alloc_bytes);
-    NSError *error = nil;
-    MLMultiArray *arr = [[MLMultiArray alloc] initWithDataPointer:ptr
-                                                            shape:shape
-                                                         dataType:MLMultiArrayDataTypeFloat16
-                                                          strides:strides
-                                                      deallocator:^(void *bytes) { std::free(bytes); }
-                                                            error:&error];
-    if (!arr) {
-        std::free(ptr);
-        throw std::runtime_error("parakeet-coreml: failed to create MLMultiArray: " + ns_error_str(error));
-    }
-    return {arr, static_cast<float16_t *>(ptr)};
-}
-
-MLModel *load_coreml_model(const fs::path &mlmodelc_path) {
-    NSString *ns_path = [NSString stringWithUTF8String:mlmodelc_path.c_str()];
-    NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
-    MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
-    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-    NSError *error = nil;
-    MLModel *model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&error];
-    if (!model) {
-        throw std::runtime_error("parakeet-coreml: failed to load " + mlmodelc_path.string() + ": " +
-                                 ns_error_str(error));
-    }
-    return model;
 }
 
 // One bucket length of the encoder with its own model instance and buffers. A shared bundle is loaded once per
@@ -194,15 +132,11 @@ struct CoreMLBucket {
     MLModel *model = nil;
     // The features [d_model][cap] and the two masks [1][cap]: three arrays for a fixed-shape model, or the channels
     // [0, d_model), d_model and d_model + 1 of the one input a shared model takes (in_attn and in_valid are in_x).
-    MLMultiArray *in_x = nil;
-    MLMultiArray *in_attn = nil;
-    MLMultiArray *in_valid = nil;
-    float16_t *in_x_ptr = nullptr;
-    float16_t *in_attn_ptr = nullptr;
-    float16_t *in_valid_ptr = nullptr;
+    coreml::Fp16Backing in_x{};
+    coreml::Fp16Backing in_attn{};
+    coreml::Fp16Backing in_valid{};
     int attn_channel = 0, valid_channel = 0;
-    MLMultiArray *out_enc = nil;
-    float16_t *out_enc_ptr = nullptr;
+    coreml::Fp16Backing out_enc{};
     MLDictionaryFeatureProvider *inputs = nil;
     MLPredictionOptions *options = nil;
     // What the input buffers hold, so a call rewrites only what changed. The buffers start zeroed.
@@ -213,106 +147,40 @@ struct CoreMLBucket {
 CoreMLBucket make_bucket(const fs::path &mlmodelc_path, int cap, Layout layout) {
     CoreMLBucket b{};
     b.cap = cap;
-    b.model = load_coreml_model(mlmodelc_path);
+    b.model = coreml::load_model(mlmodelc_path, kTag);
     const bool shared = layout == Layout::shared;
     // The file name chose the layout; the model has to agree, or its inputs would be fed the wrong arrays.
     if ((b.model.modelDescription.inputDescriptionsByName[@"packed"] != nil) != shared)
         throw std::runtime_error("parakeet-coreml: " + mlmodelc_path.string() +
                                  (shared ? " is not a shared-bucket encoder (no 'packed' input)"
                                          : " is a shared-bucket encoder; name it encoder.mlmodelc"));
-    const Fp16Backing x_back = make_fp16_array(shared ? d_model + 2 : d_model, cap);
-    b.in_x = x_back.array;
-    b.in_x_ptr = x_back.ptr;
+    b.in_x = coreml::make_fp16_array(shared ? d_model + 2 : d_model, cap, kTag);
     if (shared) {
         b.in_attn = b.in_x;
         b.in_valid = b.in_x;
-        b.in_attn_ptr = b.in_x_ptr;
-        b.in_valid_ptr = b.in_x_ptr;
     } else {
-        const Fp16Backing attn_back = make_fp16_array(1, cap);
-        const Fp16Backing valid_back = make_fp16_array(1, cap);
-        b.in_attn = attn_back.array;
-        b.in_attn_ptr = attn_back.ptr;
-        b.in_valid = valid_back.array;
-        b.in_valid_ptr = valid_back.ptr;
+        b.in_attn = coreml::make_fp16_array(1, cap, kTag);
+        b.in_valid = coreml::make_fp16_array(1, cap, kTag);
     }
     b.attn_channel = shared ? d_model : 0;
     b.valid_channel = shared ? d_model + 1 : 0;
-    const Fp16Backing out_back = make_fp16_array(joint_dim, cap);
-    b.out_enc = out_back.array;
-    b.out_enc_ptr = out_back.ptr;
+    b.out_enc = coreml::make_fp16_array(joint_dim, cap, kTag);
     NSError *error = nil;
     NSDictionary<NSString *, id> *features =
-        shared ? @{@"packed" : b.in_x} : @{@"x" : b.in_x, @"attn_mask" : b.in_attn, @"valid_mask" : b.in_valid};
+        shared ? @{@"packed" : b.in_x.array}
+               : @{@"x" : b.in_x.array, @"attn_mask" : b.in_attn.array, @"valid_mask" : b.in_valid.array};
     b.inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:features error:&error];
     if (!b.inputs)
-        throw std::runtime_error("parakeet-coreml: failed to create feature provider: " + ns_error_str(error));
+        throw std::runtime_error("parakeet-coreml: failed to create feature provider: " + coreml::ns_error_str(error));
     b.options = [[MLPredictionOptions alloc] init];
-    b.options.outputBackings = @{@"enc" : b.out_enc};
+    b.options.outputBackings = @{@"enc" : b.out_enc.array};
     return b;
-}
-
-// Writes planar_x [d_model][valid_t] directly into contiguous page-aligned [d_model][cap] backing memory.
-void write_input_x_fast(float16_t *dst, const float *planar_x, int valid_t, int dirty_t, int cap) {
-    const size_t c_stride = size_t(cap);
-    for (int c = 0; c < d_model; ++c) {
-        float16_t *row = dst + size_t(c) * c_stride;
-        if (!to_f16(planar_x + size_t(c) * size_t(valid_t), row, size_t(valid_t)))
-            throw std::runtime_error("parakeet-coreml: stem activation overflows FP16");
-        if (valid_t < dirty_t)
-            std::memset(row + valid_t, 0, sizeof(float16_t) * size_t(dirty_t - valid_t));
-    }
-}
-
-void write_mask_fast(float16_t *base, int channel, float16_t active_val, float16_t pad_val, int valid_t, int cap) {
-    float16_t *dst = base + size_t(channel) * size_t(cap);
-    std::fill_n(dst, valid_t, active_val);
-    std::fill_n(dst + valid_t, cap - valid_t, pad_val);
-}
-
-// Copies the first valid_t frames of the planar [joint_dim][cap] output into row-major enc_row [valid_t][joint_dim]
-// and throws unless all of them are finite.
-void read_output_enc(MLMultiArray *arr, int valid_t, std::vector<float> &enc_row) {
-    if (arr.dataType != MLMultiArrayDataTypeFloat16)
-        throw std::runtime_error("parakeet-coreml: expected Float16 enc output dtype");
-    NSArray<NSNumber *> *strides = arr.strides;
-    if (strides.count != 4)
-        throw std::runtime_error("parakeet-coreml: unexpected enc output strides rank");
-    const size_t c_stride = size_t(strides[1].integerValue);
-    const size_t w_stride = size_t(strides[3].integerValue);
-    enc_row.resize(size_t(valid_t) * size_t(joint_dim));
-    float *const dst = enc_row.data();
-
-    __block const char *failure = nullptr;
-    [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
-        const size_t needed = (size_t(joint_dim - 1) * c_stride + size_t(valid_t - 1) * w_stride + 1) * sizeof(float16_t);
-        if (size < 0 || size_t(size) < needed) {
-            failure = "parakeet-coreml: enc output buffer too small";
-            return;
-        }
-        const auto *src = static_cast<const float16_t *>(bytes);
-        bool finite = false;
-        if (w_stride == 1) {
-            finite = transpose_planar_f16_to_row_checked(src, c_stride, size_t(joint_dim), size_t(valid_t), dst);
-        } else {
-            for (int c = 0; c < joint_dim; ++c) {
-                const size_t row = size_t(c) * c_stride;
-                for (int t = 0; t < valid_t; ++t) {
-                    dst[size_t(t) * size_t(joint_dim) + size_t(c)] = float(src[row + size_t(t) * w_stride]);
-                }
-            }
-            finite = all_finite(dst, size_t(valid_t) * size_t(joint_dim));
-        }
-        if (!finite)
-            failure = "non-finite CoreML ANE encoder output";
-    }];
-    if (failure)
-        throw std::runtime_error(failure);
 }
 
 // The lengths a model enumerates for its 'packed' input; none for a fixed-shape model.
 std::vector<int> enumerated_lengths(MLModelDescription *description) {
-    MLMultiArrayShapeConstraint *sc = description.inputDescriptionsByName[@"packed"].multiArrayConstraint.shapeConstraint;
+    MLMultiArrayShapeConstraint *sc =
+        description.inputDescriptionsByName[@"packed"].multiArrayConstraint.shapeConstraint;
     std::vector<int> lengths;
     if (!sc || sc.type != MLMultiArrayShapeConstraintTypeEnumerated)
         return lengths;
@@ -333,7 +201,7 @@ std::optional<std::vector<int>> enumerated_lengths_on_disk(const fs::path &mlmod
                                                         error:&asset_error];
         if (!asset)
             throw std::runtime_error("parakeet-coreml: failed to load " + mlmodelc_path.string() + ": " +
-                                     ns_error_str(asset_error));
+                                     coreml::ns_error_str(asset_error));
         __block MLModelDescription *description = nil;
         __block NSError *description_error = nil;
         dispatch_group_t described = dispatch_group_create();
@@ -346,7 +214,7 @@ std::optional<std::vector<int>> enumerated_lengths_on_disk(const fs::path &mlmod
         dispatch_group_wait(described, DISPATCH_TIME_FOREVER);
         if (!description)
             throw std::runtime_error("parakeet-coreml: failed to load " + mlmodelc_path.string() + ": " +
-                                     ns_error_str(description_error));
+                                     coreml::ns_error_str(description_error));
         return enumerated_lengths(description);
     }
     return std::nullopt;
@@ -364,19 +232,9 @@ struct LoadedCoreML {
 LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
     @autoreleasepool {
         const ResolvedPaths paths = resolve_coreml_paths(model_dir, precision, buckets);
-        // A shared model gets an instance for the medium length only if it enumerates that length: an instance of
-        // a model of two lengths would be a third load, of a model that then never runs. The model on disk says so
-        // before anything is loaded, which keeps the medium load beside the others; where it cannot, the loaded
-        // large bucket says so and the medium load follows it. This throws before any task holds this frame.
         const std::optional<std::vector<int>> lengths_on_disk =
             paths.encoder.layout == Layout::shared ? enumerated_lengths_on_disk(paths.encoder.t112_mlmodelc)
                                                    : std::optional<std::vector<int>>(std::vector<int>{});
-        // The CPU head (87 MB read and quantized) and the CoreML models load independently, so they load side by
-        // side: the head and the smaller buckets, where present, on GCD workers, the large bucket here. Side by
-        // side saves no compilation, which the system does one model at a time, only the 60 ms of a cached load. A
-        // block must not leak a C++ exception into GCD, and this frame must outlive the blocks that write into it,
-        // so every task records its failure and the group is always waited for. A failed load then releases whatever
-        // the other tasks loaded as the locals go out of scope. Of several failures the encoder's is reported.
         CpuHead head;
         std::optional<CoreMLBucket> small;
         std::optional<CoreMLBucket> medium;
@@ -401,7 +259,6 @@ LoadedCoreML load_coreml(const std::string &model_dir, Precision precision, Core
             dispatch_group_async(group, queue, ^{
                 @autoreleasepool {
                     try {
-                        // find_encoder() returns no pair without its encoder_t32.
                         *small_out = make_bucket(p->encoder.t32_mlmodelc.value(), bucket_small, p->encoder.layout);
                     } catch (...) {
                         error_out[1] = std::current_exception();
@@ -484,16 +341,15 @@ class ParakeetCoreML final : public ParakeetBackend {
                                                                   : large_;
 
         @autoreleasepool {
-            // A failed write leaves columns up to the larger extent in an unknown state, so that is what is recorded
-            // until the write has succeeded.
             const int dirty_t = std::max(valid_t, b.last_x_valid_t);
             b.last_x_valid_t = dirty_t;
-            write_input_x_fast(b.in_x_ptr, planar_x.data(), valid_t, dirty_t, b.cap);
+            coreml::write_planar_f16_input(b.in_x.ptr, planar_x.data(), d_model, valid_t, dirty_t, b.cap,
+                                           "parakeet-coreml: stem activation overflows FP16");
             b.last_x_valid_t = valid_t;
             if (valid_t != b.last_mask_t) {
                 b.last_mask_t = -1;
-                write_mask_fast(b.in_attn_ptr, b.attn_channel, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
-                write_mask_fast(b.in_valid_ptr, b.valid_channel, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
+                coreml::write_f16_mask(b.in_attn.ptr, b.attn_channel, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
+                coreml::write_f16_mask(b.in_valid.ptr, b.valid_channel, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
                 b.last_mask_t = valid_t;
             }
 
@@ -502,18 +358,18 @@ class ParakeetCoreML final : public ParakeetBackend {
                                                                          options:b.options
                                                                            error:&error];
             if (!out_provider)
-                throw std::runtime_error("parakeet-coreml: prediction failed: " + ns_error_str(error));
+                throw std::runtime_error("parakeet-coreml: prediction failed: " + coreml::ns_error_str(error));
 
             MLMultiArray *out_arr = [out_provider featureValueForName:@"enc"].multiArrayValue;
             if (!out_arr)
                 throw std::runtime_error("parakeet-coreml: missing 'enc' output feature");
-            if (out_arr == b.out_enc && b.out_enc_ptr != nullptr) {
+            if (out_arr == b.out_enc.array && b.out_enc.ptr != nullptr) {
                 enc_row_.resize(size_t(valid_t) * size_t(joint_dim));
-                if (!transpose_planar_f16_to_row_checked(b.out_enc_ptr, size_t(b.cap), size_t(joint_dim),
+                if (!transpose_planar_f16_to_row_checked(b.out_enc.ptr, size_t(b.cap), size_t(joint_dim),
                                                          size_t(valid_t), enc_row_.data()))
                     throw std::runtime_error("non-finite CoreML ANE encoder output");
             } else {
-                read_output_enc(out_arr, valid_t, enc_row_);
+                coreml::read_planar_f16_output(out_arr, joint_dim, valid_t, enc_row_, kTag, "enc");
             }
         }
 
@@ -531,6 +387,26 @@ class ParakeetCoreML final : public ParakeetBackend {
 
     const char *encoder_device() const override { return "ANE (CoreML)"; }
 };
+
+fs::path resolve_plan_mlmodelc(const std::string &model_dir, Precision precision, const std::string &bucket) {
+    if (bucket != "encoder" && bucket != "encoder_t32" && bucket != "encoder_t112")
+        throw std::invalid_argument("parakeet-coreml: unknown bucket '" + bucket +
+                                    "' (encoder, encoder_t32, or encoder_t112)");
+    const CoreMLBuckets lookup = bucket == "encoder_t112" ? CoreMLBuckets::large_only : CoreMLBuckets::both;
+    const EncoderFiles encoder = resolve_coreml_paths(model_dir, precision, lookup).encoder;
+    if (bucket == "encoder") {
+        if (encoder.layout != Layout::shared)
+            throw std::runtime_error("parakeet-coreml: no encoder.mlmodelc beside " + encoder.t112_mlmodelc.string());
+        return encoder.t112_mlmodelc;
+    }
+    if (bucket == "encoder_t32") {
+        if (!encoder.t32_mlmodelc)
+            throw std::runtime_error("parakeet-coreml: no encoder_t32.mlmodelc beside " +
+                                     encoder.t112_mlmodelc.string());
+        return *encoder.t32_mlmodelc;
+    }
+    return encoder.t112_mlmodelc;
+}
 
 } // namespace
 
@@ -552,121 +428,18 @@ std::unique_ptr<Transcriber> make_parakeet_coreml_transcriber(const std::string 
 void inspect_parakeet_coreml_plan_async(
     const std::string &model_dir, Precision precision, const std::string &bucket,
     std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion) {
-    if (bucket != "encoder" && bucket != "encoder_t32" && bucket != "encoder_t112")
-        throw std::invalid_argument("parakeet-coreml: unknown bucket '" + bucket +
-                                    "' (encoder, encoder_t32, or encoder_t112)");
-    if (@available(macOS 14.4, iOS 17.4, *)) {
-        @autoreleasepool {
-            const CoreMLBuckets lookup = bucket == "encoder_t112" ? CoreMLBuckets::large_only : CoreMLBuckets::both;
-            const EncoderFiles encoder = resolve_coreml_paths(model_dir, precision, lookup).encoder;
-            fs::path mlmodelc;
-            if (bucket == "encoder") {
-                if (encoder.layout != Layout::shared)
-                    throw std::runtime_error("parakeet-coreml: no encoder.mlmodelc beside " +
-                                             encoder.t112_mlmodelc.string());
-                mlmodelc = encoder.t112_mlmodelc;
-            } else if (bucket == "encoder_t32") {
-                if (!encoder.t32_mlmodelc)
-                    throw std::runtime_error("parakeet-coreml: no encoder_t32.mlmodelc beside " +
-                                             encoder.t112_mlmodelc.string());
-                mlmodelc = *encoder.t32_mlmodelc;
-            } else {
-                mlmodelc = encoder.t112_mlmodelc;
-            }
-            if (!fs::is_regular_file(mlmodelc / "coremldata.bin")) {
-                throw std::runtime_error("parakeet-coreml: failed to load " + mlmodelc.string() +
-                                         " (missing coremldata.bin)");
-            }
-            const std::string path_label = mlmodelc.string();
-            NSString *ns_path = [NSString stringWithUTF8String:path_label.c_str()];
-            NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
-            MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
-            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-
-            auto cb = std::make_shared<std::function<void(std::optional<CoreMLPlanStats>, std::string)>>(
-                std::move(completion));
-            [MLComputePlan loadContentsOfURL:url
-                               configuration:cfg
-                           completionHandler:^(MLComputePlan *_Nullable plan, NSError *_Nullable error) {
-                               if (!plan) {
-                                   (*cb)(std::nullopt, "parakeet-coreml: MLComputePlan failed for " + path_label +
-                                                           ": " + ns_error_str(error));
-                                   return;
-                               }
-                               MLModelStructureProgram *program = plan.modelStructure.program;
-                               if (!program) {
-                                   (*cb)(std::nullopt, "parakeet-coreml: expected MLProgram model structure");
-                                   return;
-                               }
-                               MLModelStructureProgramFunction *main_fn = program.functions[@"main"];
-                               if (!main_fn) {
-                                   (*cb)(std::nullopt, "parakeet-coreml: missing main function in MLProgram");
-                                   return;
-                               }
-                               CoreMLPlanStats stats{};
-                               auto walk_block = [&](auto &self, MLModelStructureProgramBlock *block) -> void {
-                                   for (MLModelStructureProgramOperation *op in block.operations) {
-                                       MLComputePlanDeviceUsage *usage =
-                                           [plan computeDeviceUsageForMLProgramOperation:op];
-                                       if (usage) {
-                                           ++stats.total_ops;
-                                           id<MLComputeDeviceProtocol> dev = usage.preferredComputeDevice;
-                                           if ([dev isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
-                                               ++stats.ane_ops;
-                                               MLNeuralEngineComputeDevice *ane_dev =
-                                                   (MLNeuralEngineComputeDevice *)dev;
-                                               if (ane_dev.totalCoreCount > 0 &&
-                                                   size_t(ane_dev.totalCoreCount) > stats.ane_cores)
-                                                   stats.ane_cores = size_t(ane_dev.totalCoreCount);
-                                           } else if ([dev isKindOfClass:[MLCPUComputeDevice class]])
-                                               ++stats.cpu_ops;
-                                           else if ([dev isKindOfClass:[MLGPUComputeDevice class]])
-                                               ++stats.gpu_ops;
-                                       }
-                                       for (MLModelStructureProgramBlock *sub in op.blocks)
-                                           self(self, sub);
-                                   }
-                               };
-                               walk_block(walk_block, main_fn.block);
-                               (*cb)(stats, {});
-                           }];
-        }
-    } else {
-        throw std::runtime_error("parakeet-coreml: MLComputePlan requires macOS 14.4+ or iOS 17.4+");
+    @autoreleasepool {
+        const fs::path mlmodelc = resolve_plan_mlmodelc(model_dir, precision, bucket);
+        coreml::inspect_mlmodelc_plan_async(mlmodelc, kTag, std::move(completion));
     }
 }
 
 CoreMLPlanStats inspect_parakeet_coreml_plan(const std::string &model_dir, Precision precision,
                                              const std::string &bucket) {
-    struct Outcome {
-        std::atomic<bool> claimed{false};
-        std::optional<CoreMLPlanStats> stats;
-        std::string error;
-    };
-    auto box = std::make_shared<Outcome>();
-    dispatch_group_t group = dispatch_group_create();
-    dispatch_group_enter(group);
-    try {
-        inspect_parakeet_coreml_plan_async(
-            model_dir, precision, bucket,
-            [box, group](std::optional<CoreMLPlanStats> stats, std::string err) {
-                if (!box->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    box->stats = stats;
-                    box->error = std::move(err);
-                }
-                dispatch_group_leave(group);
-            });
-    } catch (...) {
-        dispatch_group_leave(group);
-        throw;
+    @autoreleasepool {
+        const fs::path mlmodelc = resolve_plan_mlmodelc(model_dir, precision, bucket);
+        return coreml::inspect_mlmodelc_plan_sync(mlmodelc, kTag, 60, bucket);
     }
-    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0 ||
-        box->claimed.exchange(true, std::memory_order_acq_rel) == false) {
-        throw std::runtime_error("parakeet-coreml: MLComputePlan timed out after 60 s for " + bucket);
-    }
-    if (!box->stats)
-        throw std::runtime_error(box->error);
-    return *box->stats;
 }
 
 } // namespace dictate

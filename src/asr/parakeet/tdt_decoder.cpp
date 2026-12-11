@@ -1,6 +1,7 @@
 #include "asr/parakeet/tdt_decoder.hpp"
 #include "asr/parakeet/frontend.hpp"
 #include "asr/parakeet/hotwords.hpp"
+#include "core/transcript.hpp"
 
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
@@ -96,16 +97,24 @@ bool is_ascii_space(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
 
+bool is_control_piece(std::string_view raw) {
+    return raw == "<unk>" || raw == "<pad>" ||
+           (raw.size() >= 4 && raw.rfind("<|", 0) == 0 && raw.compare(raw.size() - 2, 2, "|>") == 0);
+}
+
+int parse_byte_piece(std::string_view raw) {
+    if (raw.size() != 6 || raw.rfind("<0x", 0) != 0 || raw[5] != '>')
+        return -1;
+    const int hi = hex_digit(raw[3]), lo = hex_digit(raw[4]);
+    return (hi >= 0 && lo >= 0) ? ((hi << 4) | lo) : -1;
+}
+
 // Decodes one SentencePiece token into raw bytes; returns nullopt for special/control tokens to ignore.
 std::optional<std::string> decode_piece(const std::string &raw) {
-    if (raw == "<unk>" || raw == "<pad>" ||
-        (raw.size() >= 4 && raw.rfind("<|", 0) == 0 && raw.compare(raw.size() - 2, 2, "|>") == 0))
+    if (is_control_piece(raw))
         return std::nullopt;
-    if (raw.size() == 6 && raw.rfind("<0x", 0) == 0 && raw[5] == '>') {
-        const int hi = hex_digit(raw[3]), lo = hex_digit(raw[4]);
-        if (hi >= 0 && lo >= 0)
-            return std::string(1, static_cast<char>((hi << 4) | lo));
-    }
+    if (const int byte_val = parse_byte_piece(raw); byte_val >= 0)
+        return std::string(1, static_cast<char>(byte_val));
     std::string piece;
     for (size_t at = 0; at < raw.size();) {
         if (raw.compare(at, 3, "\xE2\x96\x81") == 0) {
@@ -459,12 +468,7 @@ PredictorCache::State predictor_state(const TdtDecoder &d, const PredictorCache:
 
 namespace {
 bool is_control_or_byte_piece_allowed(std::string_view raw) {
-    if (raw == "<unk>" || raw == "<pad>" ||
-        (raw.size() >= 4 && raw.rfind("<|", 0) == 0 && raw.compare(raw.size() - 2, 2, "|>") == 0))
-        return true;
-    if (raw.size() == 6 && raw.rfind("<0x", 0) == 0 && raw[5] == '>')
-        return hex_digit(raw[3]) >= 0 && hex_digit(raw[4]) >= 0;
-    return false;
+    return is_control_piece(raw) || parse_byte_piece(raw) >= 0;
 }
 
 // Decodes one UTF-8 codepoint at `s[i..)`, advancing `i`; returns U+FFFD on malformed sequences.
@@ -717,6 +721,7 @@ std::vector<std::string> read_pieces(const std::string &path) {
     return pieces;
 }
 
+namespace {
 bool has_german_or_dutch_markers(const std::vector<std::string> &raw_words) {
     constexpr std::string_view outer = ".,!?;:\"'()[]{}";
     for (std::string_view w : raw_words) {
@@ -766,6 +771,7 @@ bool has_german_or_dutch_markers(const std::vector<std::string> &raw_words) {
     }
     return false;
 }
+} // namespace
 
 std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const std::vector<Token> &tokens,
                                    Language language, LanguageMask active_mask) {
@@ -865,14 +871,6 @@ std::vector<Word> detokenize_words(const std::vector<std::string> &pieces, const
     return words;
 }
 
-std::string join_words(const std::vector<Word> &words) {
-    std::string text;
-    for (const auto &w : words) {
-        if (!text.empty())
-            text += ' ';
-        text += w.text;
-    }
-    return text;
-}
+std::string join_words(const std::vector<Word> &words) { return dictate::join_words(words); }
 
 } // namespace dictate::parakeet

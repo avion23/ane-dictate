@@ -1,6 +1,8 @@
 #include "asr/cohere/cohere_cpu.hpp"
 
+#include "asr/dsp_frontend.hpp"
 #include "core/stream.hpp"
+#include "core/transcript.hpp"
 
 #include <Accelerate/Accelerate.h>
 #include <algorithm>
@@ -21,45 +23,20 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 
 namespace dictate::cohere {
 namespace {
 
-struct FftSetup512 {
-    FFTSetup setup = nullptr;
-    FftSetup512() : setup(vDSP_create_fftsetup(9, kFFTRadix2)) {
-        if (!setup)
-            throw std::runtime_error("cohere: vDSP_create_fftsetup failed");
-    }
-    ~FftSetup512() {
-        if (setup)
-            vDSP_destroy_fftsetup(setup);
-    }
-    FftSetup512(const FftSetup512 &) = delete;
-    FftSetup512 &operator=(const FftSetup512 &) = delete;
-};
-
-FFTSetup fft512_setup() {
-    static const FftSetup512 instance;
-    return instance.setup;
-}
-
 constexpr int feat_dim = sub_channels * sub_freq; // 4096
 constexpr int conv0_block = 16;
-constexpr int conv0_taps = 10; // 3x3 + bias
 constexpr int conv0_tile_h2 = 56;
-constexpr size_t max_stem_lanes = 6;
 constexpr size_t max_safetensors_header_bytes = 16ULL << 20;
+static_assert(mels == dsp::mel_bands && n_fft == dsp::mel_n_fft && hop == dsp::mel_hop && bins == dsp::mel_bins);
 
 inline size_t align_up_32(size_t n) noexcept { return (n + 31u) & ~size_t(31u); }
-
-template <typename T> T *reserve_buf(std::vector<T> &v, size_t count) {
-    if (v.size() < count)
-        v.resize(count);
-    return v.data();
-}
 
 // Vectorized NEON SiLU: x / (1 + exp(-x)) using range-reduced degree-5 Horner polynomial for exp(-x).
 // Max absolute error < 2e-6 across [-100, +100], exact 0 for x < -87, exact x for x > 20, preserves NaN.
@@ -112,116 +89,6 @@ void bias_silu_fast_inplace(float *buf, size_t len, float bias) {
         buf[i] = fast_silu_scalar(buf[i] + bias);
 }
 
-float dw_pixel_tile(const float *src, int h_in_total, int ih_lo, int w_in, const float *k, float b_val, int oh,
-                    int ow) {
-    const int ih_base = oh * 2 - 1;
-    const int iw_base = ow * 2 - 1;
-    float acc = b_val;
-    for (int kh = 0; kh < 3; ++kh) {
-        const int ih = ih_base + kh;
-        if (ih < 0 || ih >= h_in_total)
-            continue;
-        const float *srow = src + size_t(ih - ih_lo) * size_t(w_in);
-        const float *krow = k + size_t(kh) * 3;
-        for (int kw = 0; kw < 3; ++kw) {
-            const int iw = iw_base + kw;
-            if (iw >= 0 && iw < w_in)
-                acc += srow[iw] * krow[kw];
-        }
-    }
-    return acc;
-}
-
-// Vectorized depthwise 3x3 stride 2 pad 1 over a height tile [oh_begin, oh_begin + tile_h_out).
-// Input `in` holds [channels][tile_h_in][w_in] covering global rows [ih_lo, ih_lo + tile_h_in);
-// Output `out` holds [channels][h_out_total][w_out], updating rows [oh_begin, oh_begin + tile_h_out).
-void depthwise_3x3_s2_tile(const float *in, int channels, int tile_h_in, int w_in, int h_in_total, int ih_lo,
-                           int oh_begin, int tile_h_out, int h_out_total, const float *weight, const float *bias,
-                           float *out) {
-    const int w_out = (w_in + 1) / 2;
-    const bool fast_w = (w_in >= 8 && (w_in % 8) == 0);
-    const float32x4_t vz = vdupq_n_f32(0.f);
-    for (int c = 0; c < channels; ++c) {
-        const float *src = in + size_t(c) * size_t(tile_h_in) * size_t(w_in);
-        const float *k = weight + size_t(c) * 9;
-        float *dst = out + size_t(c) * size_t(h_out_total) * size_t(w_out);
-        const float b_val = bias[c];
-        if (!fast_w) {
-            for (int l = 0; l < tile_h_out; ++l) {
-                const int oh = oh_begin + l;
-                for (int ow = 0; ow < w_out; ++ow)
-                    dst[size_t(oh) * size_t(w_out) + size_t(ow)] =
-                        dw_pixel_tile(src, h_in_total, ih_lo, w_in, k, b_val, oh, ow);
-            }
-            continue;
-        }
-        const float32x4_t vb = vdupq_n_f32(b_val);
-        const float k0 = k[0], k1 = k[1], k2 = k[2];
-        const float k3 = k[3], k4 = k[4], k5 = k[5];
-        const float k6 = k[6], k7 = k[7], k8 = k[8];
-        for (int l = 0; l < tile_h_out; ++l) {
-            const int oh = oh_begin + l;
-            float *drow = dst + size_t(oh) * size_t(w_out);
-            const int ih0 = oh * 2 - 1, ih1 = oh * 2, ih2 = oh * 2 + 1;
-            const bool has0 = (ih0 >= 0), has2 = (ih2 < h_in_total);
-            const float *r0 = has0 ? src + size_t(ih0 - ih_lo) * size_t(w_in) : nullptr;
-            const float *r1 = src + size_t(ih1 - ih_lo) * size_t(w_in);
-            const float *r2 = has2 ? src + size_t(ih2 - ih_lo) * size_t(w_in) : nullptr;
-            float32x4_t prev0 = vz, prev1 = vz, prev2 = vz;
-            if (has0 && has2) {
-                for (int ow = 0; ow < w_out; ow += 4) {
-                    const size_t off = size_t(ow) * 2;
-                    const auto v0 = vld2q_f32(r0 + off);
-                    float32x4_t acc = vb;
-                    acc = vfmaq_n_f32(acc, vextq_f32(prev0, v0.val[1], 3), k0);
-                    acc = vfmaq_n_f32(acc, v0.val[0], k1);
-                    acc = vfmaq_n_f32(acc, v0.val[1], k2);
-                    prev0 = v0.val[1];
-
-                    const auto v1 = vld2q_f32(r1 + off);
-                    acc = vfmaq_n_f32(acc, vextq_f32(prev1, v1.val[1], 3), k3);
-                    acc = vfmaq_n_f32(acc, v1.val[0], k4);
-                    acc = vfmaq_n_f32(acc, v1.val[1], k5);
-                    prev1 = v1.val[1];
-
-                    const auto v2 = vld2q_f32(r2 + off);
-                    acc = vfmaq_n_f32(acc, vextq_f32(prev2, v2.val[1], 3), k6);
-                    acc = vfmaq_n_f32(acc, v2.val[0], k7);
-                    acc = vfmaq_n_f32(acc, v2.val[1], k8);
-                    prev2 = v2.val[1];
-
-                    vst1q_f32(drow + ow, acc);
-                }
-            } else {
-                for (int ow = 0; ow < w_out; ow += 4) {
-                    const size_t off = size_t(ow) * 2;
-                    float32x4_t acc = vb;
-                    if (has0) {
-                        const auto v0 = vld2q_f32(r0 + off);
-                        acc = vfmaq_n_f32(acc, vextq_f32(prev0, v0.val[1], 3), k0);
-                        acc = vfmaq_n_f32(acc, v0.val[0], k1);
-                        acc = vfmaq_n_f32(acc, v0.val[1], k2);
-                        prev0 = v0.val[1];
-                    }
-                    const auto v1 = vld2q_f32(r1 + off);
-                    acc = vfmaq_n_f32(acc, vextq_f32(prev1, v1.val[1], 3), k3);
-                    acc = vfmaq_n_f32(acc, v1.val[0], k4);
-                    acc = vfmaq_n_f32(acc, v1.val[1], k5);
-                    prev1 = v1.val[1];
-                    if (has2) {
-                        const auto v2 = vld2q_f32(r2 + off);
-                        acc = vfmaq_n_f32(acc, vextq_f32(prev2, v2.val[1], 3), k6);
-                        acc = vfmaq_n_f32(acc, v2.val[0], k7);
-                        acc = vfmaq_n_f32(acc, v2.val[1], k8);
-                        prev2 = v2.val[1];
-                    }
-                    vst1q_f32(drow + ow, acc);
-                }
-            }
-        }
-    }
-}
-
 struct StemTileJobCohere {
     const float *w0, *col, *dw1_w, *dw1_b;
     float *x1_lanes, *x2;
@@ -234,11 +101,12 @@ void stem_tile_lane_cohere(void *ctx, size_t lane) {
     const auto &j = *static_cast<const StemTileJobCohere *>(ctx);
     float *x1 = j.x1_lanes + lane * j.lane_stride;
     for (int c = int(lane) * conv0_block; c < sub_channels; c += int(j.lanes) * conv0_block) {
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, j.tile_hw1, conv0_taps, 1.f,
-                    j.w0 + size_t(c) * conv0_taps, conv0_taps, j.col, j.tile_hw1, 0.f, x1, j.tile_hw1);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, j.tile_hw1, dsp::conv0_taps, 1.f,
+                    j.w0 + size_t(c) * dsp::conv0_taps, dsp::conv0_taps, j.col, j.tile_hw1, 0.f, x1, j.tile_hw1);
         silu_fast_inplace(x1, size_t(conv0_block) * size_t(j.tile_hw1));
-        depthwise_3x3_s2_tile(x1, conv0_block, j.tile_h1, j.w1, j.h1_total, j.ih1_lo, j.h2_0, j.tile_h2, j.h2_total,
-                              j.dw1_w + size_t(c) * 9, j.dw1_b + c, j.x2 + size_t(c) * size_t(j.hw2));
+        dsp::depthwise_3x3_s2_tile<dsp::DwInputAct::none>(x1, conv0_block, j.tile_h1, j.w1, j.h1_total, j.ih1_lo,
+                                                          j.h2_0, j.tile_h2, j.h2_total, j.dw1_w + size_t(c) * 9,
+                                                          j.dw1_b + c, nullptr, j.x2 + size_t(c) * size_t(j.hw2));
     }
 }
 
@@ -258,8 +126,9 @@ void pw1_dw2_lane_cohere(void *ctx, size_t lane) {
                     j.pw1_w + size_t(c) * size_t(sub_channels), sub_channels, j.x2, j.hw2, 0.f, x3, j.hw2);
         for (int k = 0; k < conv0_block; ++k)
             bias_silu_fast_inplace(x3 + size_t(k) * size_t(j.hw2), size_t(j.hw2), j.pw1_b[c + k]);
-        depthwise_3x3_s2_tile(x3, conv0_block, j.h2, j.w2, j.h2, 0, 0, j.h3, j.h3, j.dw2_w + size_t(c) * 9,
-                              j.dw2_b + c, j.x5 + size_t(c) * size_t(j.hw3));
+        dsp::depthwise_3x3_s2_tile<dsp::DwInputAct::none>(x3, conv0_block, j.h2, j.w2, j.h2, 0, 0, j.h3, j.h3,
+                                                          j.dw2_w + size_t(c) * 9, j.dw2_b + c, nullptr,
+                                                          j.x5 + size_t(c) * size_t(j.hw3));
     }
 }
 
@@ -310,507 +179,48 @@ void out_proj_f16_lane_cohere(void *ctx, size_t lane) {
     }
 }
 
-// Delegate zero-copy CohereMatrix8 views directly to the optimized int8_gemv NEON SDOT kernels.
-inline void dequantize_row_cohere(const CohereMatrix8 &m, size_t row, float *out) {
-    simd::dequantize_row(m.view(), row, out);
+int hex_nibble(char ch) noexcept {
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F')
+        return 10 + (ch - 'A');
+    return -1;
 }
 
-inline void gemv8_cohere(simd::LaneTeam &team, const CohereMatrix8 &m, const int8_t *x, float x_scale, float *y) {
-    team.gemv8(m.view(), x, x_scale, y);
-}
-
-inline void gemm8_cohere(simd::LaneTeam &team, const CohereMatrix8 &m, const int8_t *x, const float *x_scale,
-                         size_t batch, float *y) {
-    team.gemm8(m.view(), x, x_scale, batch, y);
-}
-
-// Strict zero-copy safetensors reader over a read-only MappedFile.
-class MappedSafetensors {
-    struct Entry {
-        std::string dtype;
-        std::vector<int64_t> shape;
-        size_t begin = 0, end = 0;
-    };
-
-    class HeaderParser {
-        std::string_view s_;
-        size_t pos_ = 0;
-
-        void skip_ws() {
-            while (pos_ < s_.size() && (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' || s_[pos_] == '\r'))
-                ++pos_;
-        }
-
-        char peek() {
-            skip_ws();
-            if (pos_ >= s_.size())
-                throw std::runtime_error("safetensors: unexpected end of JSON header");
-            return s_[pos_];
-        }
-
-      public:
-        explicit HeaderParser(std::string_view s) : s_(s) {}
-
-        bool try_consume(char c) {
-            skip_ws();
-            if (pos_ < s_.size() && s_[pos_] == c) {
-                ++pos_;
-                return true;
-            }
-            return false;
-        }
-
-        void expect_char(char c) {
-            if (peek() != c)
-                throw std::runtime_error(std::string("safetensors: expected '") + c + "' in header");
-            ++pos_;
-        }
-
-        std::string read_string() {
-            expect_char('"');
-            std::string out;
-            while (pos_ < s_.size()) {
-                const char c = s_[pos_++];
-                if (c == '"')
-                    return out;
-                if (c == '\\') {
-                    if (pos_ >= s_.size())
-                        throw std::runtime_error("safetensors: truncated string escape");
-                    const char e = s_[pos_++];
-                    switch (e) {
-                    case '"':
-                    case '\\':
-                    case '/':
-                        out += e;
-                        break;
-                    case 'b':
-                        out += '\b';
-                        break;
-                    case 'f':
-                        out += '\f';
-                        break;
-                    case 'n':
-                        out += '\n';
-                        break;
-                    case 'r':
-                        out += '\r';
-                        break;
-                    case 't':
-                        out += '\t';
-                        break;
-                    case 'u': {
-                        if (pos_ + 4 > s_.size())
-                            throw std::runtime_error("safetensors: truncated \\u escape");
-                        uint32_t cp = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            const char h = s_[pos_++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9')
-                                cp |= uint32_t(h - '0');
-                            else if (h >= 'a' && h <= 'f')
-                                cp |= uint32_t(10 + h - 'a');
-                            else if (h >= 'A' && h <= 'F')
-                                cp |= uint32_t(10 + h - 'A');
-                            else
-                                throw std::runtime_error("safetensors: invalid \\u hex escape");
-                        }
-                        if (cp < 0x80) {
-                            out += char(cp);
-                        } else if (cp < 0x800) {
-                            out += char(0xC0 | (cp >> 6));
-                            out += char(0x80 | (cp & 0x3F));
-                        } else {
-                            out += char(0xE0 | (cp >> 12));
-                            out += char(0x80 | ((cp >> 6) & 0x3F));
-                            out += char(0x80 | (cp & 0x3F));
-                        }
-                        break;
-                    }
-                    default:
-                        throw std::runtime_error("safetensors: invalid string escape");
-                    }
-                } else {
-                    out += c;
-                }
-            }
-            throw std::runtime_error("safetensors: unterminated string");
-        }
-
-        uint64_t read_u64() {
-            skip_ws();
-            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9')
-                throw std::runtime_error("safetensors: expected unsigned integer");
-            uint64_t v = 0;
-            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
-                const uint64_t d = uint64_t(s_[pos_++] - '0');
-                if (v > (std::numeric_limits<uint64_t>::max() - d) / 10)
-                    throw std::runtime_error("safetensors: integer overflow in header");
-                v = v * 10 + d;
-            }
-            return v;
-        }
-
-        void skip_value(int depth = 0) {
-            if (depth > 32)
-                throw std::runtime_error("safetensors: JSON nesting too deep");
-            const char c = peek();
-            if (c == '"') {
-                (void)read_string();
-            } else if (c == '{') {
-                ++pos_;
-                if (try_consume('}'))
-                    return;
-                for (;;) {
-                    (void)read_string();
-                    expect_char(':');
-                    skip_value(depth + 1);
-                    if (try_consume('}'))
-                        return;
-                    expect_char(',');
-                }
-            } else if (c == '[') {
-                ++pos_;
-                if (try_consume(']'))
-                    return;
-                for (;;) {
-                    skip_value(depth + 1);
-                    if (try_consume(']'))
-                        return;
-                    expect_char(',');
-                }
-            } else if (c == '-' || (c >= '0' && c <= '9')) {
-                if (c == '-') {
-                    ++pos_;
-                    if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9')
-                        throw std::runtime_error("safetensors: invalid JSON number");
-                }
-                while (pos_ < s_.size() &&
-                       ((s_[pos_] >= '0' && s_[pos_] <= '9') || s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E' ||
-                        s_[pos_] == '+' || s_[pos_] == '-'))
-                    ++pos_;
-            } else if (s_.compare(pos_, 4, "true") == 0) {
-                pos_ += 4;
-            } else if (s_.compare(pos_, 5, "false") == 0) {
-                pos_ += 5;
-            } else if (s_.compare(pos_, 4, "null") == 0) {
-                pos_ += 4;
-            } else {
-                throw std::runtime_error("safetensors: invalid JSON value");
-            }
-        }
-
-        void expect_eof() {
-            skip_ws();
-            if (pos_ != s_.size())
-                throw std::runtime_error("safetensors: trailing bytes in JSON header");
-        }
-    };
-
-    static size_t checked_elems(const std::vector<int64_t> &shape, const std::string &path, const std::string &name) {
-        size_t elems = 1;
-        for (const int64_t d : shape) {
-            if (d < 0 || (d > 0 && elems > std::numeric_limits<size_t>::max() / size_t(d)))
-                throw std::runtime_error(path + ": invalid shape for " + name);
-            elems *= size_t(d);
-        }
-        return elems;
-    }
-
-    std::string path_;
-    std::shared_ptr<const MappedFile> file_;
-    size_t data_offset_ = 0;
-    std::unordered_map<std::string, Entry> entries_;
-
-  public:
-    MappedSafetensors(const std::string &path, std::shared_ptr<const MappedFile> file)
-        : path_(path), file_(std::move(file)) {
-        if (!file_ || file_->size() < 8)
-            throw std::runtime_error(path_ + ": not a valid safetensors file");
-        const uint8_t *base = file_->data();
-        const size_t fsize = file_->size();
-        uint64_t header_len = 0;
-        std::memcpy(&header_len, base, sizeof(header_len));
-        if (header_len == 0 || header_len > max_safetensors_header_bytes || header_len > fsize - 8)
-            throw std::runtime_error(path_ + ": invalid safetensors header length");
-        data_offset_ = 8 + size_t(header_len);
-        const size_t data_bytes = fsize - data_offset_;
-
-        const std::string_view hdr(reinterpret_cast<const char *>(base + 8), size_t(header_len));
-        HeaderParser jp(hdr);
-        jp.expect_char('{');
-        if (!jp.try_consume('}')) {
-            for (;;) {
-                const std::string key = jp.read_string();
-                jp.expect_char(':');
-                if (key == "__metadata__") {
-                    jp.skip_value();
-                } else {
-                    Entry e{};
-                    bool has_dtype = false, has_shape = false, has_offsets = false;
-                    jp.expect_char('{');
-                    if (!jp.try_consume('}')) {
-                        for (;;) {
-                            const std::string field = jp.read_string();
-                            jp.expect_char(':');
-                            if (field == "dtype") {
-                                e.dtype = jp.read_string();
-                                has_dtype = true;
-                            } else if (field == "shape") {
-                                jp.expect_char('[');
-                                if (!jp.try_consume(']')) {
-                                    for (;;) {
-                                        const uint64_t dim = jp.read_u64();
-                                        if (dim > uint64_t(std::numeric_limits<int64_t>::max()))
-                                            throw std::runtime_error(path_ + ": shape dimension overflow");
-                                        e.shape.push_back(int64_t(dim));
-                                        if (jp.try_consume(']'))
-                                            break;
-                                        jp.expect_char(',');
-                                    }
-                                }
-                                has_shape = true;
-                            } else if (field == "data_offsets") {
-                                jp.expect_char('[');
-                                const uint64_t b = jp.read_u64();
-                                jp.expect_char(',');
-                                const uint64_t end = jp.read_u64();
-                                jp.expect_char(']');
-                                if (b > end || end > data_bytes)
-                                    throw std::runtime_error(path_ + ": tensor " + key + " offsets out of range");
-                                e.begin = size_t(b);
-                                e.end = size_t(end);
-                                has_offsets = true;
-                            } else {
-                                jp.skip_value();
-                            }
-                            if (jp.try_consume('}'))
-                                break;
-                            jp.expect_char(',');
-                        }
-                    }
-                    if (!has_dtype || !has_shape || !has_offsets)
-                        throw std::runtime_error(path_ + ": incomplete metadata for " + key);
-                    if (!entries_.emplace(key, std::move(e)).second)
-                        throw std::runtime_error(path_ + ": duplicate tensor " + key);
-                }
-                if (jp.try_consume('}'))
-                    break;
-                jp.expect_char(',');
-            }
-        }
-        jp.expect_eof();
-    }
-
-    bool contains(const std::string &name) const { return entries_.find(name) != entries_.end(); }
-
-    const std::string &dtype_of(const std::string &name) const {
-        const auto it = entries_.find(name);
-        if (it == entries_.end())
-            throw std::runtime_error(path_ + ": missing " + name);
-        return it->second.dtype;
-    }
-
-    const std::vector<int64_t> &shape_of(const std::string &name) const {
-        const auto it = entries_.find(name);
-        if (it == entries_.end())
-            throw std::runtime_error(path_ + ": missing " + name);
-        return it->second.shape;
-    }
-
-    // Zero-copy INT8 view into mmap (int8_t has alignment 1 -> always alignment-safe).
-    const int8_t *take_i8_view(const std::string &name, const std::vector<int64_t> &shape) {
-        const auto it = entries_.find(name);
-        if (it == entries_.end())
-            throw std::runtime_error(path_ + ": missing " + name);
-        const Entry &e = it->second;
-        if (e.shape != shape)
-            throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
-        if (e.dtype != "I8")
-            throw std::runtime_error(path_ + ": " + name + " is not I8 (got " + e.dtype + ")");
-        const size_t elems = checked_elems(shape, path_, name);
-        if ((e.end - e.begin) != elems)
-            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
-        const int8_t *ptr = reinterpret_cast<const int8_t *>(file_->data() + data_offset_ + e.begin);
-        entries_.erase(it);
-        return ptr;
-    }
-
-    // Zero-copy 4B-aligned F32 view when `abs_off % 4 == 0`, else alignment-safe copy into `owned_fallback`.
-    // Validates every scale is finite and non-negative.
-    const float *take_f32_scale_view(const std::string &name, const std::vector<int64_t> &shape,
-                                     std::vector<float> &owned_fallback) {
-        const auto it = entries_.find(name);
-        if (it == entries_.end())
-            throw std::runtime_error(path_ + ": missing " + name);
-        const Entry &e = it->second;
-        if (e.shape != shape)
-            throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
-        if (e.dtype != "F32")
-            throw std::runtime_error(path_ + ": " + name + " is not F32 (got " + e.dtype + ")");
-        const size_t elems = checked_elems(shape, path_, name);
-        if (elems > std::numeric_limits<size_t>::max() / sizeof(float) || (e.end - e.begin) != elems * sizeof(float))
-            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
-        const size_t abs_off = data_offset_ + e.begin;
-        const uint8_t *raw = file_->data() + abs_off;
-        const float *check_ptr = nullptr;
-        const float *view_ptr = nullptr;
-        if ((reinterpret_cast<uintptr_t>(raw) % alignof(float)) == 0) {
-            owned_fallback.clear();
-            view_ptr = reinterpret_cast<const float *>(raw);
-            check_ptr = view_ptr;
-        } else {
-            owned_fallback.resize(elems);
-            if (elems)
-                std::memcpy(owned_fallback.data(), raw, elems * sizeof(float));
-            check_ptr = owned_fallback.data();
-        }
-        for (size_t i = 0; i < elems; ++i) {
-            if (!std::isfinite(check_ptr[i]) || check_ptr[i] < 0.f)
-                throw std::runtime_error(path_ + ": invalid Matrix8 scale in " + name);
-        }
-        entries_.erase(it);
-        return view_ptr;
-    }
-
-    // Zero-copy 2B-aligned F16 view when `abs_off % 2 == 0`, else alignment-safe copy into `owned_fallback`.
-    // Validates all values are finite IEEE binary16.
-    const float16_t *take_f16_view(const std::string &name, const std::vector<int64_t> &shape,
-                                   std::vector<float16_t> &owned_fallback) {
-        const auto it = entries_.find(name);
-        if (it == entries_.end())
-            throw std::runtime_error(path_ + ": missing " + name);
-        const Entry &e = it->second;
-        if (e.shape != shape)
-            throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
-        if (e.dtype != "F16")
-            throw std::runtime_error(path_ + ": " + name + " is not F16 (got " + e.dtype + ")");
-        const size_t elems = checked_elems(shape, path_, name);
-        if (elems > std::numeric_limits<size_t>::max() / sizeof(float16_t) ||
-            (e.end - e.begin) != elems * sizeof(float16_t))
-            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
-        const size_t abs_off = data_offset_ + e.begin;
-        const uint8_t *raw = file_->data() + abs_off;
-        const float16_t *check_ptr = nullptr;
-        const float16_t *view_ptr = nullptr;
-        if ((reinterpret_cast<uintptr_t>(raw) % alignof(float16_t)) == 0) {
-            owned_fallback.clear();
-            view_ptr = reinterpret_cast<const float16_t *>(raw);
-            check_ptr = view_ptr;
-        } else {
-            owned_fallback.resize(elems);
-            if (elems)
-                std::memcpy(owned_fallback.data(), raw, elems * sizeof(float16_t));
-            check_ptr = owned_fallback.data();
-        }
-        if (!ane_io::all_finite_f16(check_ptr, elems))
-            throw std::runtime_error(path_ + ": non-finite values in " + name);
-        entries_.erase(it);
-        return view_ptr;
-    }
-
-    std::vector<float> take_f32(const std::string &name, const std::vector<int64_t> &shape) {
-        const auto it = entries_.find(name);
-        if (it == entries_.end())
-            throw std::runtime_error(path_ + ": missing " + name);
-        const Entry &e = it->second;
-        if (e.shape != shape)
-            throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
-        const size_t elems = checked_elems(shape, path_, name);
-        const uint8_t *raw = file_->data() + data_offset_ + e.begin;
-        std::vector<float> out(elems);
-        if (e.dtype == "F16") {
-            if (elems > std::numeric_limits<size_t>::max() / sizeof(float16_t) ||
-                (e.end - e.begin) != elems * sizeof(float16_t))
-                throw std::runtime_error(path_ + ": byte size mismatch for " + name);
-            if ((reinterpret_cast<uintptr_t>(raw) % alignof(float16_t)) == 0) {
-                const auto *h = reinterpret_cast<const float16_t *>(raw);
-                if (!ane_io::all_finite_f16(h, elems))
-                    throw std::runtime_error(path_ + ": non-finite values in " + name);
-                ane_io::f16_to_f32(h, out.data(), elems);
-            } else {
-                std::array<float16_t, 4096> chunk{};
-                for (size_t off = 0; off < elems; off += chunk.size()) {
-                    const size_t n = std::min(chunk.size(), elems - off);
-                    std::memcpy(chunk.data(), raw + off * sizeof(float16_t), n * sizeof(float16_t));
-                    if (!ane_io::all_finite_f16(chunk.data(), n))
-                        throw std::runtime_error(path_ + ": non-finite values in " + name);
-                    ane_io::f16_to_f32(chunk.data(), out.data() + off, n);
-                }
-            }
-        } else if (e.dtype == "F32") {
-            if (elems > std::numeric_limits<size_t>::max() / sizeof(float) ||
-                (e.end - e.begin) != elems * sizeof(float))
-                throw std::runtime_error(path_ + ": byte size mismatch for " + name);
-            if (elems)
-                std::memcpy(out.data(), raw, elems * sizeof(float));
-            if (!ane_io::all_finite(out.data(), out.size()))
-                throw std::runtime_error(path_ + ": non-finite values in " + name);
-        } else {
-            throw std::runtime_error(path_ + ": " + name + " is not F16 or F32 (got " + e.dtype + ")");
-        }
-        entries_.erase(it);
-        return out;
-    }
-
-    std::vector<uint16_t> take_u16(const std::string &name, const std::vector<int64_t> &shape) {
-        const auto it = entries_.find(name);
-        if (it == entries_.end())
-            throw std::runtime_error(path_ + ": missing " + name);
-        const Entry &e = it->second;
-        if (e.shape != shape)
-            throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
-        if (e.dtype != "U16")
-            throw std::runtime_error(path_ + ": " + name + " is not U16 (got " + e.dtype + ")");
-        const size_t elems = checked_elems(shape, path_, name);
-        if (elems > std::numeric_limits<size_t>::max() / sizeof(uint16_t) ||
-            (e.end - e.begin) != elems * sizeof(uint16_t))
-            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
-        std::vector<uint16_t> out(elems);
-        if (elems)
-            std::memcpy(out.data(), file_->data() + data_offset_ + e.begin, elems * sizeof(uint16_t));
-        entries_.erase(it);
-        return out;
-    }
-
-    void check_consumed() const {
-        if (!entries_.empty())
-            throw std::runtime_error(path_ + ": unexpected tensor " + entries_.begin()->first);
-    }
-};
-
-// Strict zero-dependency JSON reader for cohere_vocab.json.
-class VocabJsonReader {
+// Strict zero-dependency JSON cursor shared by safetensors header parsing and cohere_vocab.json.
+class JsonCursor {
     std::string_view src_;
+    const char *origin_;
     size_t pos_ = 0;
+
+    [[noreturn]] void fail(const std::string &msg) const {
+        throw std::runtime_error(std::string(origin_) + ": " + msg);
+    }
 
     void skip_ws() {
         while (pos_ < src_.size() &&
-               (src_[pos_] == ' ' || src_[pos_] == char(9) || src_[pos_] == char(10) || src_[pos_] == char(13)))
+               (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\n' || src_[pos_] == '\r'))
             ++pos_;
     }
 
     char peek() {
         skip_ws();
         if (pos_ >= src_.size())
-            throw std::runtime_error("cohere_vocab.json: unexpected end of JSON");
+            fail("unexpected end of JSON");
         return src_[pos_];
     }
 
     uint32_t read_hex4() {
         if (pos_ + 4 > src_.size())
-            throw std::runtime_error("cohere_vocab.json: truncated unicode escape");
+            fail("truncated \\u escape");
         uint32_t cp = 0;
         for (int k = 0; k < 4; ++k) {
-            const char h = src_[pos_++];
-            cp <<= 4;
-            if (h >= '0' && h <= '9')
-                cp |= uint32_t(h - '0');
-            else if (h >= 'a' && h <= 'f')
-                cp |= uint32_t(10 + h - 'a');
-            else if (h >= 'A' && h <= 'F')
-                cp |= uint32_t(10 + h - 'A');
-            else
-                throw std::runtime_error("cohere_vocab.json: invalid hex digit");
+            const int nib = hex_nibble(src_[pos_++]);
+            if (nib < 0)
+                fail("invalid hex digit in \\u escape");
+            cp = (cp << 4) | uint32_t(nib);
         }
         return cp;
     }
@@ -834,7 +244,7 @@ class VocabJsonReader {
     }
 
   public:
-    explicit VocabJsonReader(std::string_view src) : src_(src) {}
+    JsonCursor(std::string_view src, const char *origin) : src_(src), origin_(origin) {}
 
     bool try_consume(char ch) {
         skip_ws();
@@ -847,7 +257,7 @@ class VocabJsonReader {
 
     void expect(char ch) {
         if (peek() != ch)
-            throw std::runtime_error(std::string("cohere_vocab.json: expected '") + ch + "'");
+            fail(std::string("expected '") + ch + "'");
         ++pos_;
     }
 
@@ -858,25 +268,34 @@ class VocabJsonReader {
             const char ch = src_[pos_++];
             if (ch == '"')
                 return out;
-            if (ch == char(92)) {
+            if (ch == '\\') {
                 if (pos_ >= src_.size())
-                    throw std::runtime_error("cohere_vocab.json: truncated escape");
+                    fail("truncated string escape");
                 const char esc = src_[pos_++];
-                if (esc == '"' || esc == char(92) || esc == '/') {
+                switch (esc) {
+                case '"':
+                case '\\':
+                case '/':
                     out += esc;
-                } else if (esc == 'b') {
-                    out += char(8);
-                } else if (esc == 'f') {
-                    out += char(12);
-                } else if (esc == 'n') {
-                    out += char(10);
-                } else if (esc == 'r') {
-                    out += char(13);
-                } else if (esc == 't') {
-                    out += char(9);
-                } else if (esc == 'u') {
+                    break;
+                case 'b':
+                    out += '\b';
+                    break;
+                case 'f':
+                    out += '\f';
+                    break;
+                case 'n':
+                    out += '\n';
+                    break;
+                case 'r':
+                    out += '\r';
+                    break;
+                case 't':
+                    out += '\t';
+                    break;
+                case 'u': {
                     uint32_t cp = read_hex4();
-                    if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= src_.size() && src_[pos_] == char(92) &&
+                    if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= src_.size() && src_[pos_] == '\\' &&
                         src_[pos_ + 1] == 'u') {
                         pos_ += 2;
                         const uint32_t lo = read_hex4();
@@ -884,14 +303,30 @@ class VocabJsonReader {
                             cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
                     }
                     append_utf8(out, cp);
-                } else {
-                    throw std::runtime_error("cohere_vocab.json: unknown escape");
+                    break;
+                }
+                default:
+                    fail("invalid string escape");
                 }
             } else {
                 out += ch;
             }
         }
-        throw std::runtime_error("cohere_vocab.json: unterminated string");
+        fail("unterminated string");
+    }
+
+    uint64_t read_u64() {
+        skip_ws();
+        if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9')
+            fail("expected unsigned integer");
+        uint64_t v = 0;
+        while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
+            const uint64_t d = uint64_t(src_[pos_++] - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10)
+                fail("integer overflow");
+            v = v * 10 + d;
+        }
+        return v;
     }
 
     double read_number() {
@@ -901,16 +336,15 @@ class VocabJsonReader {
             ++pos_;
         while (pos_ < src_.size() &&
                (std::isdigit(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '.' || src_[pos_] == 'e' ||
-                src_[pos_] == 'E' || src_[pos_] == '+' || src_[pos_] == '-')) {
+                src_[pos_] == 'E' || src_[pos_] == '+' || src_[pos_] == '-'))
             ++pos_;
-        }
         if (pos_ == start)
-            throw std::runtime_error("cohere_vocab.json: expected number");
+            fail("expected number");
         const std::string token(src_.substr(start, pos_ - start));
         char *end_ptr = nullptr;
         const double val = std::strtod(token.c_str(), &end_ptr);
-        if (!end_ptr || *end_ptr != char(0) || !std::isfinite(val))
-            throw std::runtime_error("cohere_vocab.json: invalid number");
+        if (!end_ptr || *end_ptr != '\0' || !std::isfinite(val))
+            fail("invalid number");
         return val;
     }
 
@@ -918,7 +352,7 @@ class VocabJsonReader {
 
     void skip_value(int depth = 0) {
         if (depth > 32)
-            throw std::runtime_error("cohere_vocab.json: nesting too deep");
+            fail("JSON nesting too deep");
         const char ch = peek();
         if (ch == '"') {
             (void)read_string();
@@ -944,41 +378,276 @@ class VocabJsonReader {
                     return;
                 expect(',');
             }
-        } else if (ch == 't') {
-            if (src_.substr(pos_, 4) != "true")
-                throw std::runtime_error("cohere_vocab.json: invalid literal");
+        } else if (src_.compare(pos_, 4, "true") == 0) {
             pos_ += 4;
-        } else if (ch == 'f') {
-            if (src_.substr(pos_, 5) != "false")
-                throw std::runtime_error("cohere_vocab.json: invalid literal");
+        } else if (src_.compare(pos_, 5, "false") == 0) {
             pos_ += 5;
-        } else if (ch == 'n') {
-            if (src_.substr(pos_, 4) != "null")
-                throw std::runtime_error("cohere_vocab.json: invalid literal");
+        } else if (src_.compare(pos_, 4, "null") == 0) {
             pos_ += 4;
-        } else {
+        } else if (ch == '-' || (ch >= '0' && ch <= '9')) {
             (void)read_number();
+        } else {
+            fail("invalid JSON value");
         }
+    }
+
+    void expect_eof() {
+        skip_ws();
+        if (pos_ != src_.size())
+            fail("trailing bytes after JSON");
+    }
+};
+
+// Strict zero-copy safetensors reader over a read-only MappedFile.
+class MappedSafetensors {
+    struct Entry {
+        std::string dtype;
+        std::vector<int64_t> shape;
+        size_t begin = 0, end = 0;
+    };
+
+    static size_t checked_elems(const std::vector<int64_t> &shape, const std::string &path, const std::string &name) {
+        size_t elems = 1;
+        for (const int64_t d : shape) {
+            if (d < 0 || (d > 0 && elems > std::numeric_limits<size_t>::max() / size_t(d)))
+                throw std::runtime_error(path + ": invalid shape for " + name);
+            elems *= size_t(d);
+        }
+        return elems;
+    }
+
+    std::unordered_map<std::string, Entry>::iterator find_checked(const std::string &name,
+                                                                  const std::vector<int64_t> &shape,
+                                                                  const char *expected_dtype, size_t elem_bytes,
+                                                                  size_t &elems_out) {
+        const auto it = entries_.find(name);
+        if (it == entries_.end())
+            throw std::runtime_error(path_ + ": missing " + name);
+        const Entry &e = it->second;
+        if (e.shape != shape)
+            throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
+        if (expected_dtype && e.dtype != expected_dtype)
+            throw std::runtime_error(path_ + ": " + name + " is not " + expected_dtype + " (got " + e.dtype + ")");
+        elems_out = checked_elems(shape, path_, name);
+        if (elem_bytes > 0 &&
+            (elems_out > std::numeric_limits<size_t>::max() / elem_bytes || (e.end - e.begin) != elems_out * elem_bytes))
+            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+        return it;
+    }
+
+    template <typename T>
+    const T *aligned_view_or_copy(const uint8_t *raw, size_t elems, std::vector<T> &owned_fallback,
+                                  const T *&check_ptr) const {
+        if ((reinterpret_cast<uintptr_t>(raw) % alignof(T)) == 0) {
+            owned_fallback.clear();
+            const T *view_ptr = reinterpret_cast<const T *>(raw);
+            check_ptr = view_ptr;
+            return view_ptr;
+        }
+        owned_fallback.resize(elems);
+        if (elems)
+            std::memcpy(owned_fallback.data(), raw, elems * sizeof(T));
+        check_ptr = owned_fallback.data();
+        return nullptr;
+    }
+
+    std::string path_;
+    std::shared_ptr<const MappedFile> file_;
+    size_t data_offset_ = 0;
+    std::unordered_map<std::string, Entry> entries_;
+
+  public:
+    MappedSafetensors(const std::string &path, std::shared_ptr<const MappedFile> file)
+        : path_(path), file_(std::move(file)) {
+        if (!file_ || file_->size() < 8)
+            throw std::runtime_error(path_ + ": not a valid safetensors file");
+        const uint8_t *base = file_->data();
+        const size_t fsize = file_->size();
+        uint64_t header_len = 0;
+        std::memcpy(&header_len, base, sizeof(header_len));
+        if (header_len == 0 || header_len > max_safetensors_header_bytes || header_len > fsize - 8)
+            throw std::runtime_error(path_ + ": invalid safetensors header length");
+        data_offset_ = 8 + size_t(header_len);
+        const size_t data_bytes = fsize - data_offset_;
+
+        const std::string_view hdr(reinterpret_cast<const char *>(base + 8), size_t(header_len));
+        JsonCursor jp(hdr, "safetensors");
+        jp.expect('{');
+        if (!jp.try_consume('}')) {
+            for (;;) {
+                const std::string key = jp.read_string();
+                jp.expect(':');
+                if (key == "__metadata__") {
+                    jp.skip_value();
+                } else {
+                    Entry e{};
+                    bool has_dtype = false, has_shape = false, has_offsets = false;
+                    jp.expect('{');
+                    if (!jp.try_consume('}')) {
+                        for (;;) {
+                            const std::string field = jp.read_string();
+                            jp.expect(':');
+                            if (field == "dtype") {
+                                e.dtype = jp.read_string();
+                                has_dtype = true;
+                            } else if (field == "shape") {
+                                jp.expect('[');
+                                if (!jp.try_consume(']')) {
+                                    for (;;) {
+                                        const uint64_t dim = jp.read_u64();
+                                        if (dim > uint64_t(std::numeric_limits<int64_t>::max()))
+                                            throw std::runtime_error(path_ + ": shape dimension overflow");
+                                        e.shape.push_back(int64_t(dim));
+                                        if (jp.try_consume(']'))
+                                            break;
+                                        jp.expect(',');
+                                    }
+                                }
+                                has_shape = true;
+                            } else if (field == "data_offsets") {
+                                jp.expect('[');
+                                const uint64_t b = jp.read_u64();
+                                jp.expect(',');
+                                const uint64_t end = jp.read_u64();
+                                jp.expect(']');
+                                if (b > end || end > data_bytes)
+                                    throw std::runtime_error(path_ + ": tensor " + key + " offsets out of range");
+                                e.begin = size_t(b);
+                                e.end = size_t(end);
+                                has_offsets = true;
+                            } else {
+                                jp.skip_value();
+                            }
+                            if (jp.try_consume('}'))
+                                break;
+                            jp.expect(',');
+                        }
+                    }
+                    if (!has_dtype || !has_shape || !has_offsets)
+                        throw std::runtime_error(path_ + ": incomplete metadata for " + key);
+                    if (!entries_.emplace(key, std::move(e)).second)
+                        throw std::runtime_error(path_ + ": duplicate tensor " + key);
+                }
+                if (jp.try_consume('}'))
+                    break;
+                jp.expect(',');
+            }
+        }
+        jp.expect_eof();
+    }
+
+    bool contains(const std::string &name) const { return entries_.find(name) != entries_.end(); }
+
+    const std::string &dtype_of(const std::string &name) const {
+        const auto it = entries_.find(name);
+        if (it == entries_.end())
+            throw std::runtime_error(path_ + ": missing " + name);
+        return it->second.dtype;
+    }
+
+    const std::vector<int64_t> &shape_of(const std::string &name) const {
+        const auto it = entries_.find(name);
+        if (it == entries_.end())
+            throw std::runtime_error(path_ + ": missing " + name);
+        return it->second.shape;
+    }
+
+    const int8_t *take_i8_view(const std::string &name, const std::vector<int64_t> &shape) {
+        size_t elems = 0;
+        const auto it = find_checked(name, shape, "I8", sizeof(int8_t), elems);
+        const int8_t *ptr = reinterpret_cast<const int8_t *>(file_->data() + data_offset_ + it->second.begin);
+        entries_.erase(it);
+        return ptr;
+    }
+
+    const float *take_f32_scale_view(const std::string &name, const std::vector<int64_t> &shape,
+                                     std::vector<float> &owned_fallback) {
+        size_t elems = 0;
+        const auto it = find_checked(name, shape, "F32", sizeof(float), elems);
+        const float *check_ptr = nullptr;
+        const float *view_ptr =
+            aligned_view_or_copy(file_->data() + data_offset_ + it->second.begin, elems, owned_fallback, check_ptr);
+        for (size_t i = 0; i < elems; ++i) {
+            if (!std::isfinite(check_ptr[i]) || check_ptr[i] < 0.f)
+                throw std::runtime_error(path_ + ": invalid Matrix8 scale in " + name);
+        }
+        entries_.erase(it);
+        return view_ptr;
+    }
+
+    const float16_t *take_f16_view(const std::string &name, const std::vector<int64_t> &shape,
+                                   std::vector<float16_t> &owned_fallback) {
+        size_t elems = 0;
+        const auto it = find_checked(name, shape, "F16", sizeof(float16_t), elems);
+        const float16_t *check_ptr = nullptr;
+        const float16_t *view_ptr =
+            aligned_view_or_copy(file_->data() + data_offset_ + it->second.begin, elems, owned_fallback, check_ptr);
+        if (!ane_io::all_finite_f16(check_ptr, elems))
+            throw std::runtime_error(path_ + ": non-finite values in " + name);
+        entries_.erase(it);
+        return view_ptr;
+    }
+
+    std::vector<float> take_f32(const std::string &name, const std::vector<int64_t> &shape) {
+        size_t elems = 0;
+        const auto it = find_checked(name, shape, nullptr, 0, elems);
+        const Entry &e = it->second;
+        const uint8_t *raw = file_->data() + data_offset_ + e.begin;
+        std::vector<float> out(elems);
+        if (e.dtype == "F16") {
+            if (elems > std::numeric_limits<size_t>::max() / sizeof(float16_t) ||
+                (e.end - e.begin) != elems * sizeof(float16_t))
+                throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+            if ((reinterpret_cast<uintptr_t>(raw) % alignof(float16_t)) == 0) {
+                const auto *h = reinterpret_cast<const float16_t *>(raw);
+                if (!ane_io::all_finite_f16(h, elems))
+                    throw std::runtime_error(path_ + ": non-finite values in " + name);
+                ane_io::f16_to_f32(h, out.data(), elems);
+            } else {
+                std::array<float16_t, 4096> chunk{};
+                for (size_t off = 0; off < elems; off += chunk.size()) {
+                    const size_t n = std::min(chunk.size(), elems - off);
+                    std::memcpy(chunk.data(), raw + off * sizeof(float16_t), n * sizeof(float16_t));
+                    if (!ane_io::all_finite_f16(chunk.data(), n))
+                        throw std::runtime_error(path_ + ": non-finite values in " + name);
+                    ane_io::f16_to_f32(chunk.data(), out.data() + off, n);
+                }
+            }
+        } else if (e.dtype == "F32") {
+            if (elems > std::numeric_limits<size_t>::max() / sizeof(float) || (e.end - e.begin) != elems * sizeof(float))
+                throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+            if (elems)
+                std::memcpy(out.data(), raw, elems * sizeof(float));
+            if (!ane_io::all_finite(out.data(), out.size()))
+                throw std::runtime_error(path_ + ": non-finite values in " + name);
+        } else {
+            throw std::runtime_error(path_ + ": " + name + " is not F16 or F32 (got " + e.dtype + ")");
+        }
+        entries_.erase(it);
+        return out;
+    }
+
+    std::vector<uint16_t> take_u16(const std::string &name, const std::vector<int64_t> &shape) {
+        size_t elems = 0;
+        const auto it = find_checked(name, shape, "U16", sizeof(uint16_t), elems);
+        std::vector<uint16_t> out(elems);
+        if (elems)
+            std::memcpy(out.data(), file_->data() + data_offset_ + it->second.begin, elems * sizeof(uint16_t));
+        entries_.erase(it);
+        return out;
+    }
+
+    void check_consumed() const {
+        if (!entries_.empty())
+            throw std::runtime_error(path_ + ": unexpected tensor " + entries_.begin()->first);
     }
 };
 
 int parse_hex_byte(std::string_view piece) {
     if (piece.size() != 6 || piece.substr(0, 3) != "<0x" || piece[5] != '>')
         return -1;
-    int val = 0;
-    for (int k = 3; k < 5; ++k) {
-        const char ch = piece[size_t(k)];
-        val <<= 4;
-        if (ch >= '0' && ch <= '9')
-            val |= (ch - '0');
-        else if (ch >= 'a' && ch <= 'f')
-            val |= 10 + (ch - 'a');
-        else if (ch >= 'A' && ch <= 'F')
-            val |= 10 + (ch - 'A');
-        else
-            return -1;
-    }
-    return val;
+    const int hi = hex_nibble(piece[3]), lo = hex_nibble(piece[4]);
+    return (hi >= 0 && lo >= 0) ? ((hi << 4) | lo) : -1;
 }
 
 std::string decode_vocab_piece(const std::string &piece) {
@@ -1177,29 +846,42 @@ void apply_rope_1d_vec(float *vec, const float *cos_tab, const float *sin_tab, i
     }
 }
 
-float dot_f32_neon(const float *a, const float *b, int dim) {
+template <typename T> inline void load_f32x8(const T *p, float32x4_t &lo, float32x4_t &hi) {
+    if constexpr (std::is_same_v<T, float16_t>) {
+        const float16x8_t h = vld1q_f16(p);
+        lo = vcvt_f32_f16(vget_low_f16(h));
+        hi = vcvt_high_f32_f16(h);
+    } else {
+        lo = vld1q_f32(p);
+        hi = vld1q_f32(p + 4);
+    }
+}
+
+template <typename T> float dot_neon(const float *a, const T *b, int dim) {
     float32x4_t acc0 = vdupq_n_f32(0.f);
     float32x4_t acc1 = vdupq_n_f32(0.f);
     int i = 0;
     for (; i + 8 <= dim; i += 8) {
-        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
-        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+        float32x4_t b0, b1;
+        load_f32x8(b + i, b0, b1);
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), b0);
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), b1);
     }
     float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
     for (; i < dim; ++i)
-        sum += a[i] * b[i];
+        sum += a[i] * float(b[i]);
     return sum;
 }
 
-// 4-row tiled attention scores: loads q once per 4 K rows and stores 4 scaled scores via vpaddq_f32.
-void attn_scores_f32_neon(const float *q, const float *k_rows, int n_rows, int hd, float scale, float *scores) {
+// 4-row tiled attention scores over FP32 or FP16 K rows widened into FP32 FMA accumulators.
+template <typename T> void attn_scores_neon(const float *q, const T *k_rows, int n_rows, int hd, float scale, float *scores) {
     const float32x4_t vscale = vdupq_n_f32(scale);
     int t = 0;
     for (; t + 4 <= n_rows; t += 4) {
-        const float *k0 = k_rows + size_t(t) * size_t(hd);
-        const float *k1 = k0 + hd;
-        const float *k2 = k1 + hd;
-        const float *k3 = k2 + hd;
+        const T *k0 = k_rows + size_t(t) * size_t(hd);
+        const T *k1 = k0 + hd;
+        const T *k2 = k1 + hd;
+        const T *k3 = k2 + hd;
         float32x4_t a0 = vdupq_n_f32(0.f), b0 = vdupq_n_f32(0.f);
         float32x4_t a1 = vdupq_n_f32(0.f), b1 = vdupq_n_f32(0.f);
         float32x4_t a2 = vdupq_n_f32(0.f), b2 = vdupq_n_f32(0.f);
@@ -1208,31 +890,35 @@ void attn_scores_f32_neon(const float *q, const float *k_rows, int n_rows, int h
         for (; j + 8 <= hd; j += 8) {
             const float32x4_t q0 = vld1q_f32(q + j);
             const float32x4_t q1 = vld1q_f32(q + j + 4);
-            a0 = vfmaq_f32(a0, q0, vld1q_f32(k0 + j));
-            b0 = vfmaq_f32(b0, q1, vld1q_f32(k0 + j + 4));
-            a1 = vfmaq_f32(a1, q0, vld1q_f32(k1 + j));
-            b1 = vfmaq_f32(b1, q1, vld1q_f32(k1 + j + 4));
-            a2 = vfmaq_f32(a2, q0, vld1q_f32(k2 + j));
-            b2 = vfmaq_f32(b2, q1, vld1q_f32(k2 + j + 4));
-            a3 = vfmaq_f32(a3, q0, vld1q_f32(k3 + j));
-            b3 = vfmaq_f32(b3, q1, vld1q_f32(k3 + j + 4));
+            float32x4_t l0, h0, l1, h1, l2, h2, l3, h3;
+            load_f32x8(k0 + j, l0, h0);
+            load_f32x8(k1 + j, l1, h1);
+            load_f32x8(k2 + j, l2, h2);
+            load_f32x8(k3 + j, l3, h3);
+            a0 = vfmaq_f32(a0, q0, l0);
+            b0 = vfmaq_f32(b0, q1, h0);
+            a1 = vfmaq_f32(a1, q0, l1);
+            b1 = vfmaq_f32(b1, q1, h1);
+            a2 = vfmaq_f32(a2, q0, l2);
+            b2 = vfmaq_f32(b2, q1, h2);
+            a3 = vfmaq_f32(a3, q0, l3);
+            b3 = vfmaq_f32(b3, q1, h3);
         }
         const float32x4_t s0 = vaddq_f32(a0, b0), s1 = vaddq_f32(a1, b1);
         const float32x4_t s2 = vaddq_f32(a2, b2), s3 = vaddq_f32(a3, b3);
-        const float32x4_t sum4 = vpaddq_f32(vpaddq_f32(s0, s1), vpaddq_f32(s2, s3));
-        vst1q_f32(scores + t, vmulq_f32(sum4, vscale));
+        vst1q_f32(scores + t, vmulq_f32(vpaddq_f32(vpaddq_f32(s0, s1), vpaddq_f32(s2, s3)), vscale));
         if (j < hd) {
             for (int r = 0; r < 4; ++r) {
                 float tail = 0.f;
-                const float *kr = k_rows + size_t(t + r) * size_t(hd);
+                const T *kr = k_rows + size_t(t + r) * size_t(hd);
                 for (int jj = j; jj < hd; ++jj)
-                    tail += q[jj] * kr[jj];
+                    tail += q[jj] * float(kr[jj]);
                 scores[t + r] += tail * scale;
             }
         }
     }
     for (; t < n_rows; ++t)
-        scores[t] = dot_f32_neon(q, k_rows + size_t(t) * size_t(hd), hd) * scale;
+        scores[t] = dot_neon(q, k_rows + size_t(t) * size_t(hd), hd) * scale;
 }
 
 // Paired GQA-2 attention scores: computes both Q heads sharing a KV head in one pass over k_rows.
@@ -1281,8 +967,8 @@ void attn_scores_gqa2_f32_neon(const float *q0, const float *q1, const float *k_
     }
     for (; t < n_rows; ++t) {
         const float *kr = k_rows + size_t(t) * size_t(hd);
-        scores0[t] = dot_f32_neon(q0, kr, hd) * scale;
-        scores1[t] = dot_f32_neon(q1, kr, hd) * scale;
+        scores0[t] = dot_neon(q0, kr, hd) * scale;
+        scores1[t] = dot_neon(q1, kr, hd) * scale;
     }
 }
 
@@ -1333,8 +1019,8 @@ void softmax_inplace(float *scores, int len) {
         scores[i] *= inv;
 }
 
-// Register-tiled weighted sum over V rows: holds 64 floats (16 NEON regs) in registers across all t rows.
-void weighted_sum_rows(const float *probs, const float *rows, int n_rows, int head_dim, float *out) {
+// Register-tiled weighted sum over FP32 or FP16 V rows: holds 64 floats (16 NEON regs) across all t rows.
+template <typename T> void weighted_sum_rows_neon(const float *probs, const T *rows, int n_rows, int head_dim, float *out) {
     int j = 0;
     for (; j + 64 <= head_dim; j += 64) {
         float32x4_t a0 = vdupq_n_f32(0.f), a1 = vdupq_n_f32(0.f), a2 = vdupq_n_f32(0.f), a3 = vdupq_n_f32(0.f);
@@ -1345,41 +1031,26 @@ void weighted_sum_rows(const float *probs, const float *rows, int n_rows, int he
             const float p = probs[t];
             if (p == 0.f)
                 continue;
-            const float *v = rows + size_t(t) * size_t(head_dim) + j;
+            const T *v = rows + size_t(t) * size_t(head_dim) + j;
             const float32x4_t vp = vdupq_n_f32(p);
-            a0 = vfmaq_f32(a0, vld1q_f32(v), vp);
-            a1 = vfmaq_f32(a1, vld1q_f32(v + 4), vp);
-            a2 = vfmaq_f32(a2, vld1q_f32(v + 8), vp);
-            a3 = vfmaq_f32(a3, vld1q_f32(v + 12), vp);
-            a4 = vfmaq_f32(a4, vld1q_f32(v + 16), vp);
-            a5 = vfmaq_f32(a5, vld1q_f32(v + 20), vp);
-            a6 = vfmaq_f32(a6, vld1q_f32(v + 24), vp);
-            a7 = vfmaq_f32(a7, vld1q_f32(v + 28), vp);
-            a8 = vfmaq_f32(a8, vld1q_f32(v + 32), vp);
-            a9 = vfmaq_f32(a9, vld1q_f32(v + 36), vp);
-            a10 = vfmaq_f32(a10, vld1q_f32(v + 40), vp);
-            a11 = vfmaq_f32(a11, vld1q_f32(v + 44), vp);
-            a12 = vfmaq_f32(a12, vld1q_f32(v + 48), vp);
-            a13 = vfmaq_f32(a13, vld1q_f32(v + 52), vp);
-            a14 = vfmaq_f32(a14, vld1q_f32(v + 56), vp);
-            a15 = vfmaq_f32(a15, vld1q_f32(v + 60), vp);
+            float32x4_t lo, hi;
+            load_f32x8(v, lo, hi);      a0 = vfmaq_f32(a0, lo, vp);   a1 = vfmaq_f32(a1, hi, vp);
+            load_f32x8(v + 8, lo, hi);  a2 = vfmaq_f32(a2, lo, vp);   a3 = vfmaq_f32(a3, hi, vp);
+            load_f32x8(v + 16, lo, hi); a4 = vfmaq_f32(a4, lo, vp);   a5 = vfmaq_f32(a5, hi, vp);
+            load_f32x8(v + 24, lo, hi); a6 = vfmaq_f32(a6, lo, vp);   a7 = vfmaq_f32(a7, hi, vp);
+            load_f32x8(v + 32, lo, hi); a8 = vfmaq_f32(a8, lo, vp);   a9 = vfmaq_f32(a9, hi, vp);
+            load_f32x8(v + 40, lo, hi); a10 = vfmaq_f32(a10, lo, vp); a11 = vfmaq_f32(a11, hi, vp);
+            load_f32x8(v + 48, lo, hi); a12 = vfmaq_f32(a12, lo, vp); a13 = vfmaq_f32(a13, hi, vp);
+            load_f32x8(v + 56, lo, hi); a14 = vfmaq_f32(a14, lo, vp); a15 = vfmaq_f32(a15, hi, vp);
         }
-        vst1q_f32(out + j, a0);
-        vst1q_f32(out + j + 4, a1);
-        vst1q_f32(out + j + 8, a2);
-        vst1q_f32(out + j + 12, a3);
-        vst1q_f32(out + j + 16, a4);
-        vst1q_f32(out + j + 20, a5);
-        vst1q_f32(out + j + 24, a6);
-        vst1q_f32(out + j + 28, a7);
-        vst1q_f32(out + j + 32, a8);
-        vst1q_f32(out + j + 36, a9);
-        vst1q_f32(out + j + 40, a10);
-        vst1q_f32(out + j + 44, a11);
-        vst1q_f32(out + j + 48, a12);
-        vst1q_f32(out + j + 52, a13);
-        vst1q_f32(out + j + 56, a14);
-        vst1q_f32(out + j + 60, a15);
+        vst1q_f32(out + j, a0);      vst1q_f32(out + j + 4, a1);
+        vst1q_f32(out + j + 8, a2);  vst1q_f32(out + j + 12, a3);
+        vst1q_f32(out + j + 16, a4); vst1q_f32(out + j + 20, a5);
+        vst1q_f32(out + j + 24, a6); vst1q_f32(out + j + 28, a7);
+        vst1q_f32(out + j + 32, a8); vst1q_f32(out + j + 36, a9);
+        vst1q_f32(out + j + 40, a10); vst1q_f32(out + j + 44, a11);
+        vst1q_f32(out + j + 48, a12); vst1q_f32(out + j + 52, a13);
+        vst1q_f32(out + j + 56, a14); vst1q_f32(out + j + 60, a15);
     }
     if (j < head_dim) {
         std::fill_n(out + j, size_t(head_dim - j), 0.f);
@@ -1387,13 +1058,19 @@ void weighted_sum_rows(const float *probs, const float *rows, int n_rows, int he
             const float p = probs[t];
             if (p == 0.f)
                 continue;
-            const float *v_row = rows + size_t(t) * size_t(head_dim);
+            const T *v_row = rows + size_t(t) * size_t(head_dim);
             const float32x4_t vp = vdupq_n_f32(p);
             int jj = j;
-            for (; jj + 4 <= head_dim; jj += 4)
-                vst1q_f32(out + jj, vfmaq_f32(vld1q_f32(out + jj), vld1q_f32(v_row + jj), vp));
+            for (; jj + 4 <= head_dim; jj += 4) {
+                float32x4_t vv;
+                if constexpr (std::is_same_v<T, float16_t>)
+                    vv = vcvt_f32_f16(vld1_f16(v_row + jj));
+                else
+                    vv = vld1q_f32(v_row + jj);
+                vst1q_f32(out + jj, vfmaq_f32(vld1q_f32(out + jj), vv, vp));
+            }
             for (; jj < head_dim; ++jj)
-                out[jj] += p * v_row[jj];
+                out[jj] += p * float(v_row[jj]);
         }
     }
 }
@@ -1417,179 +1094,52 @@ void weighted_sum_rows_gqa2(const float *probs0, const float *probs1, const floa
             const float32x4_t v2 = vld1q_f32(v + 8), v3 = vld1q_f32(v + 12);
             const float32x4_t v4 = vld1q_f32(v + 16), v5 = vld1q_f32(v + 20);
             const float32x4_t v6 = vld1q_f32(v + 24), v7 = vld1q_f32(v + 28);
-            a0 = vfmaq_f32(a0, v0, vp0);
-            b0 = vfmaq_f32(b0, v0, vp1);
-            a1 = vfmaq_f32(a1, v1, vp0);
-            b1 = vfmaq_f32(b1, v1, vp1);
-            a2 = vfmaq_f32(a2, v2, vp0);
-            b2 = vfmaq_f32(b2, v2, vp1);
-            a3 = vfmaq_f32(a3, v3, vp0);
-            b3 = vfmaq_f32(b3, v3, vp1);
-            a4 = vfmaq_f32(a4, v4, vp0);
-            b4 = vfmaq_f32(b4, v4, vp1);
-            a5 = vfmaq_f32(a5, v5, vp0);
-            b5 = vfmaq_f32(b5, v5, vp1);
-            a6 = vfmaq_f32(a6, v6, vp0);
-            b6 = vfmaq_f32(b6, v6, vp1);
-            a7 = vfmaq_f32(a7, v7, vp0);
-            b7 = vfmaq_f32(b7, v7, vp1);
+            a0 = vfmaq_f32(a0, v0, vp0); b0 = vfmaq_f32(b0, v0, vp1);
+            a1 = vfmaq_f32(a1, v1, vp0); b1 = vfmaq_f32(b1, v1, vp1);
+            a2 = vfmaq_f32(a2, v2, vp0); b2 = vfmaq_f32(b2, v2, vp1);
+            a3 = vfmaq_f32(a3, v3, vp0); b3 = vfmaq_f32(b3, v3, vp1);
+            a4 = vfmaq_f32(a4, v4, vp0); b4 = vfmaq_f32(b4, v4, vp1);
+            a5 = vfmaq_f32(a5, v5, vp0); b5 = vfmaq_f32(b5, v5, vp1);
+            a6 = vfmaq_f32(a6, v6, vp0); b6 = vfmaq_f32(b6, v6, vp1);
+            a7 = vfmaq_f32(a7, v7, vp0); b7 = vfmaq_f32(b7, v7, vp1);
         }
-        vst1q_f32(out0 + j, a0);
-        vst1q_f32(out0 + j + 4, a1);
-        vst1q_f32(out0 + j + 8, a2);
-        vst1q_f32(out0 + j + 12, a3);
-        vst1q_f32(out0 + j + 16, a4);
-        vst1q_f32(out0 + j + 20, a5);
-        vst1q_f32(out0 + j + 24, a6);
-        vst1q_f32(out0 + j + 28, a7);
-        vst1q_f32(out1 + j, b0);
-        vst1q_f32(out1 + j + 4, b1);
-        vst1q_f32(out1 + j + 8, b2);
-        vst1q_f32(out1 + j + 12, b3);
-        vst1q_f32(out1 + j + 16, b4);
-        vst1q_f32(out1 + j + 20, b5);
-        vst1q_f32(out1 + j + 24, b6);
-        vst1q_f32(out1 + j + 28, b7);
+        vst1q_f32(out0 + j, a0);      vst1q_f32(out0 + j + 4, a1);
+        vst1q_f32(out0 + j + 8, a2);  vst1q_f32(out0 + j + 12, a3);
+        vst1q_f32(out0 + j + 16, a4); vst1q_f32(out0 + j + 20, a5);
+        vst1q_f32(out0 + j + 24, a6); vst1q_f32(out0 + j + 28, a7);
+        vst1q_f32(out1 + j, b0);      vst1q_f32(out1 + j + 4, b1);
+        vst1q_f32(out1 + j + 8, b2);  vst1q_f32(out1 + j + 12, b3);
+        vst1q_f32(out1 + j + 16, b4); vst1q_f32(out1 + j + 20, b5);
+        vst1q_f32(out1 + j + 24, b6); vst1q_f32(out1 + j + 28, b7);
     }
     if (j < head_dim) {
-        weighted_sum_rows(probs0, rows, n_rows, head_dim, out0);
-        weighted_sum_rows(probs1, rows, n_rows, head_dim, out1);
+        weighted_sum_rows_neon(probs0, rows, n_rows, head_dim, out0);
+        weighted_sum_rows_neon(probs1, rows, n_rows, head_dim, out1);
     }
 }
 
-float dot_f32_f16_neon(const float *a, const float16_t *b, int dim) {
-    float32x4_t acc0 = vdupq_n_f32(0.f);
-    float32x4_t acc1 = vdupq_n_f32(0.f);
-    int i = 0;
-    for (; i + 8 <= dim; i += 8) {
-        const float16x8_t hb = vld1q_f16(b + i);
-        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vcvt_f32_f16(vget_low_f16(hb)));
-        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vcvt_high_f32_f16(hb));
-    }
-    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
-    for (; i < dim; ++i)
-        sum += a[i] * float(b[i]);
-    return sum;
-}
-
-// 4-row tiled attention scores over FP16 K rows widened into FP32 FMA accumulators (2x lower KV memory bandwidth).
-void attn_scores_f16_neon(const float *q, const float16_t *k_rows, int n_rows, int hd, float scale, float *scores) {
-    const float32x4_t vscale = vdupq_n_f32(scale);
-    int t = 0;
-    for (; t + 4 <= n_rows; t += 4) {
-        const float16_t *k0 = k_rows + size_t(t) * size_t(hd);
-        const float16_t *k1 = k0 + hd;
-        const float16_t *k2 = k1 + hd;
-        const float16_t *k3 = k2 + hd;
-        float32x4_t a0 = vdupq_n_f32(0.f), b0 = vdupq_n_f32(0.f);
-        float32x4_t a1 = vdupq_n_f32(0.f), b1 = vdupq_n_f32(0.f);
-        float32x4_t a2 = vdupq_n_f32(0.f), b2 = vdupq_n_f32(0.f);
-        float32x4_t a3 = vdupq_n_f32(0.f), b3 = vdupq_n_f32(0.f);
-        int j = 0;
-        for (; j + 8 <= hd; j += 8) {
-            const float32x4_t q0 = vld1q_f32(q + j);
-            const float32x4_t q1 = vld1q_f32(q + j + 4);
-            const float16x8_t hk0 = vld1q_f16(k0 + j);
-            const float16x8_t hk1 = vld1q_f16(k1 + j);
-            const float16x8_t hk2 = vld1q_f16(k2 + j);
-            const float16x8_t hk3 = vld1q_f16(k3 + j);
-            a0 = vfmaq_f32(a0, q0, vcvt_f32_f16(vget_low_f16(hk0)));
-            b0 = vfmaq_f32(b0, q1, vcvt_high_f32_f16(hk0));
-            a1 = vfmaq_f32(a1, q0, vcvt_f32_f16(vget_low_f16(hk1)));
-            b1 = vfmaq_f32(b1, q1, vcvt_high_f32_f16(hk1));
-            a2 = vfmaq_f32(a2, q0, vcvt_f32_f16(vget_low_f16(hk2)));
-            b2 = vfmaq_f32(b2, q1, vcvt_high_f32_f16(hk2));
-            a3 = vfmaq_f32(a3, q0, vcvt_f32_f16(vget_low_f16(hk3)));
-            b3 = vfmaq_f32(b3, q1, vcvt_high_f32_f16(hk3));
-        }
-        const float32x4_t s0 = vaddq_f32(a0, b0), s1 = vaddq_f32(a1, b1);
-        const float32x4_t s2 = vaddq_f32(a2, b2), s3 = vaddq_f32(a3, b3);
-        const float32x4_t sum4 = vpaddq_f32(vpaddq_f32(s0, s1), vpaddq_f32(s2, s3));
-        vst1q_f32(scores + t, vmulq_f32(sum4, vscale));
-        if (j < hd) {
-            for (int r = 0; r < 4; ++r) {
-                float tail = 0.f;
-                const float16_t *kr = k_rows + size_t(t + r) * size_t(hd);
-                for (int jj = j; jj < hd; ++jj)
-                    tail += q[jj] * float(kr[jj]);
-                scores[t + r] += tail * scale;
+template <typename Fn> void parallel_for_heads(simd::LaneTeam &team, int n_heads, bool enable_parallel, Fn &&fn) {
+    if (enable_parallel && team.lanes() > 1 && n_heads > 1) {
+        struct HeadJob {
+            Fn *func;
+            size_t count;
+            alignas(128) std::atomic<size_t> next{0};
+            HeadJob(Fn *f, size_t n) : func(f), count(n) {}
+        };
+        HeadJob job(&fn, size_t(n_heads));
+        const auto worker = [](void *ctx, size_t /*lane*/) {
+            auto &j = *static_cast<HeadJob *>(ctx);
+            for (;;) {
+                const size_t qh = j.next.fetch_add(1, std::memory_order_relaxed);
+                if (qh >= j.count)
+                    break;
+                (*j.func)(int(qh));
             }
-        }
-    }
-    for (; t < n_rows; ++t)
-        scores[t] = dot_f32_f16_neon(q, k_rows + size_t(t) * size_t(hd), hd) * scale;
-}
-
-// Register-tiled weighted sum over FP16 V rows widened into FP32 FMA accumulators (64 elements = 1 cache line / load).
-void weighted_sum_rows_f16(const float *probs, const float16_t *rows, int n_rows, int head_dim, float *out) {
-    int j = 0;
-    for (; j + 64 <= head_dim; j += 64) {
-        float32x4_t a0 = vdupq_n_f32(0.f), a1 = vdupq_n_f32(0.f), a2 = vdupq_n_f32(0.f), a3 = vdupq_n_f32(0.f);
-        float32x4_t a4 = vdupq_n_f32(0.f), a5 = vdupq_n_f32(0.f), a6 = vdupq_n_f32(0.f), a7 = vdupq_n_f32(0.f);
-        float32x4_t a8 = vdupq_n_f32(0.f), a9 = vdupq_n_f32(0.f), a10 = vdupq_n_f32(0.f), a11 = vdupq_n_f32(0.f);
-        float32x4_t a12 = vdupq_n_f32(0.f), a13 = vdupq_n_f32(0.f), a14 = vdupq_n_f32(0.f), a15 = vdupq_n_f32(0.f);
-        for (int t = 0; t < n_rows; ++t) {
-            const float p = probs[t];
-            if (p == 0.f)
-                continue;
-            const float16_t *v = rows + size_t(t) * size_t(head_dim) + j;
-            const float32x4_t vp = vdupq_n_f32(p);
-            const float16x8_t h0 = vld1q_f16(v);
-            const float16x8_t h1 = vld1q_f16(v + 8);
-            const float16x8_t h2 = vld1q_f16(v + 16);
-            const float16x8_t h3 = vld1q_f16(v + 24);
-            const float16x8_t h4 = vld1q_f16(v + 32);
-            const float16x8_t h5 = vld1q_f16(v + 40);
-            const float16x8_t h6 = vld1q_f16(v + 48);
-            const float16x8_t h7 = vld1q_f16(v + 56);
-            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(h0)), vp);
-            a1 = vfmaq_f32(a1, vcvt_high_f32_f16(h0), vp);
-            a2 = vfmaq_f32(a2, vcvt_f32_f16(vget_low_f16(h1)), vp);
-            a3 = vfmaq_f32(a3, vcvt_high_f32_f16(h1), vp);
-            a4 = vfmaq_f32(a4, vcvt_f32_f16(vget_low_f16(h2)), vp);
-            a5 = vfmaq_f32(a5, vcvt_high_f32_f16(h2), vp);
-            a6 = vfmaq_f32(a6, vcvt_f32_f16(vget_low_f16(h3)), vp);
-            a7 = vfmaq_f32(a7, vcvt_high_f32_f16(h3), vp);
-            a8 = vfmaq_f32(a8, vcvt_f32_f16(vget_low_f16(h4)), vp);
-            a9 = vfmaq_f32(a9, vcvt_high_f32_f16(h4), vp);
-            a10 = vfmaq_f32(a10, vcvt_f32_f16(vget_low_f16(h5)), vp);
-            a11 = vfmaq_f32(a11, vcvt_high_f32_f16(h5), vp);
-            a12 = vfmaq_f32(a12, vcvt_f32_f16(vget_low_f16(h6)), vp);
-            a13 = vfmaq_f32(a13, vcvt_high_f32_f16(h6), vp);
-            a14 = vfmaq_f32(a14, vcvt_f32_f16(vget_low_f16(h7)), vp);
-            a15 = vfmaq_f32(a15, vcvt_high_f32_f16(h7), vp);
-        }
-        vst1q_f32(out + j, a0);
-        vst1q_f32(out + j + 4, a1);
-        vst1q_f32(out + j + 8, a2);
-        vst1q_f32(out + j + 12, a3);
-        vst1q_f32(out + j + 16, a4);
-        vst1q_f32(out + j + 20, a5);
-        vst1q_f32(out + j + 24, a6);
-        vst1q_f32(out + j + 28, a7);
-        vst1q_f32(out + j + 32, a8);
-        vst1q_f32(out + j + 36, a9);
-        vst1q_f32(out + j + 40, a10);
-        vst1q_f32(out + j + 44, a11);
-        vst1q_f32(out + j + 48, a12);
-        vst1q_f32(out + j + 52, a13);
-        vst1q_f32(out + j + 56, a14);
-        vst1q_f32(out + j + 60, a15);
-    }
-    if (j < head_dim) {
-        std::fill_n(out + j, size_t(head_dim - j), 0.f);
-        for (int t = 0; t < n_rows; ++t) {
-            const float p = probs[t];
-            if (p == 0.f)
-                continue;
-            const float16_t *v_row = rows + size_t(t) * size_t(head_dim);
-            const float32x4_t vp = vdupq_n_f32(p);
-            int jj = j;
-            for (; jj + 4 <= head_dim; jj += 4)
-                vst1q_f32(out + jj, vfmaq_f32(vld1q_f32(out + jj), vcvt_f32_f16(vld1_f16(v_row + jj)), vp));
-            for (; jj < head_dim; ++jj)
-                out[jj] += p * float(v_row[jj]);
-        }
+        };
+        team.parallel_for(std::min(size_t(n_heads), team.lanes()), worker, &job);
+    } else {
+        for (int qh = 0; qh < n_heads; ++qh)
+            fn(qh);
     }
 }
 
@@ -1776,7 +1326,7 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
     if (!in)
         throw std::runtime_error("cohere: cannot open " + json_path);
     const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    VocabJsonReader r(raw);
+    JsonCursor r(raw, "cohere_vocab.json");
     CohereVocab voc{};
     std::vector<int> special_list;
 
@@ -1887,195 +1437,18 @@ const std::vector<float> &CohereMelFrontend::compute(const float *samples, int n
         sc.mel.clear();
         return sc.mel;
     }
-
-    constexpr int pad = n_fft / 2; // 256 zero-padding on both sides (torch.stft center=True, pad_mode='constant')
     const int frames = n / hop;
     out_frames = frames;
-    const size_t count = size_t(frames);
-
-    size_t same = 0;
-    if (sc.prev_len >= 2 * hop && sc.cached_frames > 0 && sc.prev_samples.size() >= size_t(sc.prev_len) &&
-        sc.prev_fb == filterbank.data() && sc.prev_hann == hann512.data()) {
-        const size_t lim = std::min(size_t(n), size_t(sc.prev_len));
-        const auto *cur_bits = reinterpret_cast<const uint32_t *>(samples);
-        const auto *prev_bits = reinterpret_cast<const uint32_t *>(sc.prev_samples.data());
-        while (same + 4 <= lim) {
-            const uint32x4_t eq = vceqq_u32(vld1q_u32(cur_bits + same), vld1q_u32(prev_bits + same));
-            if (vminvq_u32(eq) == 0u)
-                break;
-            same += 4;
-        }
-        while (same < lim && cur_bits[same] == prev_bits[same])
-            ++same;
-    }
-
-    const size_t reusable =
-        (same == size_t(n) && n == sc.prev_len)
-            ? std::min(count, size_t(sc.cached_frames))
-            : (same > size_t(pad) ? std::min({count, size_t(sc.cached_frames), (same - size_t(pad)) / size_t(hop) + 1})
-                                  : 0);
-    // Invalidate cache metadata before mutating scratch buffers so a throwing call never leaves stale state.
-    sc.cached_frames = 0;
-    sc.prev_len = 0;
-    sc.prev_fb = nullptr;
-    sc.prev_hann = nullptr;
-
-    const size_t signal_end = size_t(pad + n);
-    const size_t total_padded = std::max(size_t(n + 2 * pad), size_t((frames - 1) * hop + n_fft));
-    float *padded_base = reserve_buf(sc.padded, total_padded);
-    float *x = padded_base + pad;
-    constexpr float minus_preemph = -preemphasis;
-    if (reusable == 0) {
-        std::fill_n(padded_base, size_t(pad), 0.f);
-        x[0] = samples[0];
-        vDSP_vsma(samples, 1, &minus_preemph, samples + 1, 1, x + 1, 1, size_t(n - 1));
-    } else if (same < size_t(n)) {
-        vDSP_vsma(samples + same - 1, 1, &minus_preemph, samples + same, 1, x + same, 1, size_t(n) - same);
-    }
-    if (reusable < count)
-        std::fill(padded_base + signal_end, padded_base + total_padded, 0.f);
-
-    constexpr int half = n_fft / 2;
-    float *power = reserve_buf(sc.power, count * size_t(bins));
-    const size_t total = count * size_t(mels);
-    float *logmel = reserve_buf(sc.mel_mf, total);
-    const size_t dirty = count - reusable;
-
-    if (dirty > 0) {
-        const FFTSetup setup = fft512_setup();
-        static const size_t stft_lanes = std::min<size_t>(simd::perf_lanes(), max_stem_lanes);
-
-        struct StftJob {
-            const float *padded;
-            const float *hann;
-            float *power;
-            FFTSetup setup;
-            size_t base;
-            size_t count;
-            size_t share;
-        };
-        const auto run_stft = [](void *ctx, size_t lane) {
-            const auto &j = *static_cast<const StftJob *>(ctx);
-            const size_t begin = j.base + lane * j.share;
-            const size_t end = std::min(j.count, begin + j.share);
-            if (begin >= end)
-                return;
-            alignas(64) std::array<float, n_fft + 4> split_buf{};
-            DSPSplitComplex split{split_buf.data(), split_buf.data() + half + 4};
-            constexpr float quarter = 0.25f;
-            for (size_t f = begin; f < end; ++f) {
-                const float *frame_x = j.padded + f * size_t(hop);
-                vDSP_vmul(frame_x, 2, j.hann, 2, split.realp, 1, half);
-                vDSP_vmul(frame_x + 1, 2, j.hann + 1, 2, split.imagp, 1, half);
-                vDSP_fft_zrip(j.setup, &split, 1, 9, kFFTDirection_Forward);
-                const float dc = 0.5f * split.realp[0], nyquist = 0.5f * split.imagp[0];
-                float *row = j.power + f * size_t(bins);
-                vDSP_zvmags(&split, 1, row, 1, half);
-                vDSP_vsmul(row, 1, &quarter, row, 1, half);
-                row[0] = dc * dc;
-                row[half] = nyquist * nyquist;
-            }
-        };
-        if (stft_lanes > 1 && dirty >= 160) {
-            StftJob job{sc.padded.data(), hann512.data(), power, setup, reusable, count,
-                        (dirty + stft_lanes - 1) / stft_lanes};
-            dispatch_apply_f(stft_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, run_stft);
-        } else {
-            StftJob job{sc.padded.data(), hann512.data(), power, setup, reusable, count, dirty};
-            run_stft(&job, 0);
-        }
-
-        // Incremental log-mel projection [gemm_begin..count)[mels] = power * filterbank^T (keep M >= 2 for AMX parity).
-        const size_t gemm_begin = (dirty == 1 && reusable > 0) ? reusable - 1 : reusable;
-        const size_t gemm_dirty = count - gemm_begin;
-        float *lm_dirty = logmel + gemm_begin * size_t(mels);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, int(gemm_dirty), mels, bins, 1.f,
-                    power + gemm_begin * size_t(bins), bins, filterbank.data(), bins, 0.f, lm_dirty, mels);
-        const size_t dirty_elems = gemm_dirty * size_t(mels);
-        const float guard = log_guard;
-        vDSP_vsadd(lm_dirty, 1, &guard, lm_dirty, 1, dirty_elems);
-        for (size_t off = 0; off < dirty_elems;) {
-            const int chunk = int(std::min<size_t>(dirty_elems - off, size_t(std::numeric_limits<int>::max())));
-            vvlogf(lm_dirty + off, lm_dirty + off, &chunk);
-            off += size_t(chunk);
-        }
-    }
-
-    // Per-bin Bessel sample mean/std directly on [frames][mels] -> sc.mel [frames][mels] with FP64 NEON
-    // accumulation (zero transpose, fused non-finite check).
-    alignas(64) double sum_d[mels]{};
-    alignas(64) double sq_d[mels]{};
-    for (size_t f = 0; f < count; ++f) {
-        const float *row = logmel + f * size_t(mels);
-        for (int m = 0; m < mels; m += 8) {
-            const float32x4_t v0 = vld1q_f32(row + m);
-            const float32x4_t v1 = vld1q_f32(row + m + 4);
-            vst1q_f64(sum_d + m, vaddq_f64(vld1q_f64(sum_d + m), vcvt_f64_f32(vget_low_f32(v0))));
-            vst1q_f64(sum_d + m + 2, vaddq_f64(vld1q_f64(sum_d + m + 2), vcvt_high_f64_f32(v0)));
-            vst1q_f64(sum_d + m + 4, vaddq_f64(vld1q_f64(sum_d + m + 4), vcvt_f64_f32(vget_low_f32(v1))));
-            vst1q_f64(sum_d + m + 6, vaddq_f64(vld1q_f64(sum_d + m + 6), vcvt_high_f64_f32(v1)));
-        }
-    }
-    alignas(64) float mean_f[mels];
-    const double inv_n = 1.0 / double(frames);
-    for (int m = 0; m < mels; ++m)
-        mean_f[m] = float(sum_d[m] * inv_n);
-
-    for (size_t f = 0; f < count; ++f) {
-        const float *row = logmel + f * size_t(mels);
-        for (int m = 0; m < mels; m += 8) {
-            const float32x4_t d0 = vsubq_f32(vld1q_f32(row + m), vld1q_f32(mean_f + m));
-            const float32x4_t d1 = vsubq_f32(vld1q_f32(row + m + 4), vld1q_f32(mean_f + m + 4));
-            const float64x2_t d0l = vcvt_f64_f32(vget_low_f32(d0)), d0h = vcvt_high_f64_f32(d0);
-            const float64x2_t d1l = vcvt_f64_f32(vget_low_f32(d1)), d1h = vcvt_high_f64_f32(d1);
-            vst1q_f64(sq_d + m, vfmaq_f64(vld1q_f64(sq_d + m), d0l, d0l));
-            vst1q_f64(sq_d + m + 2, vfmaq_f64(vld1q_f64(sq_d + m + 2), d0h, d0h));
-            vst1q_f64(sq_d + m + 4, vfmaq_f64(vld1q_f64(sq_d + m + 4), d1l, d1l));
-            vst1q_f64(sq_d + m + 6, vfmaq_f64(vld1q_f64(sq_d + m + 6), d1h, d1h));
-        }
-    }
-    alignas(64) float inv_std[mels];
-    const double inv_dof = 1.0 / double(std::max(1, frames - 1));
-    for (int m = 0; m < mels; ++m)
-        inv_std[m] = float(1.0 / (std::sqrt(sq_d[m] * inv_dof) + double(norm_eps)));
-
-    sc.mel.resize(total);
-    float *out = sc.mel.data();
-    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
-    uint32x4_t bad = vdupq_n_u32(0u);
-    for (size_t f = 0; f < count; ++f) {
-        const float *row = logmel + f * size_t(mels);
-        float *dst = out + f * size_t(mels);
-        for (int m = 0; m < mels; m += 16) {
-            const float32x4_t y0 =
-                vmulq_f32(vsubq_f32(vld1q_f32(row + m), vld1q_f32(mean_f + m)), vld1q_f32(inv_std + m));
-            const float32x4_t y1 =
-                vmulq_f32(vsubq_f32(vld1q_f32(row + m + 4), vld1q_f32(mean_f + m + 4)), vld1q_f32(inv_std + m + 4));
-            const float32x4_t y2 =
-                vmulq_f32(vsubq_f32(vld1q_f32(row + m + 8), vld1q_f32(mean_f + m + 8)), vld1q_f32(inv_std + m + 8));
-            const float32x4_t y3 =
-                vmulq_f32(vsubq_f32(vld1q_f32(row + m + 12), vld1q_f32(mean_f + m + 12)), vld1q_f32(inv_std + m + 12));
-            vst1q_f32(dst + m, y0);
-            vst1q_f32(dst + m + 4, y1);
-            vst1q_f32(dst + m + 8, y2);
-            vst1q_f32(dst + m + 12, y3);
-            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y0), exp_mask), exp_mask));
-            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y1), exp_mask), exp_mask));
-            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y2), exp_mask), exp_mask));
-            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y3), exp_mask), exp_mask));
-        }
-    }
-    if (vmaxvq_u32(bad) != 0u)
-        throw std::invalid_argument("cohere: non-finite mel spectrogram");
-
-    float *prev_dst = reserve_buf(sc.prev_samples, size_t(n));
-    if (same < size_t(n))
-        std::copy_n(samples + same, size_t(n) - same, prev_dst + same);
-    sc.prev_len = n;
-    sc.cached_frames = frames;
-    sc.prev_fb = filterbank.data();
-    sc.prev_hann = hann512.data();
-    return sc.mel;
+    static constexpr dsp::MelSpec spec{
+        preemphasis,
+        log_guard,
+        norm_eps,
+        dsp::PadMode::zero,
+        true,
+        2 * hop,
+        "cohere: non-finite mel spectrogram",
+    };
+    return dsp::compute_log_mel_512(samples, n, frames, filterbank.data(), hann512.data(), spec, sc);
 }
 
 size_t CohereSubsampling::heap_weight_bytes() const noexcept {
@@ -2097,15 +1470,15 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     const int h3 = (h2 + 1) / 2, w3 = w2 / 2;       // 16
     const int hw2 = h2 * w2, hw3 = h3 * w3;
 
-    static const size_t stem_lanes = std::min<size_t>(simd::perf_lanes(), max_stem_lanes);
+    static const size_t stem_lanes = std::min<size_t>(simd::perf_lanes(), dsp::max_stem_lanes);
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
     // Pre-size sc.a [max(256*hw2, 4096*h3)] and sc.block once for all fused stages (zero mid-run reallocs).
-    float *x2 = reserve_buf(sc.a, std::max(size_t(sub_channels) * size_t(hw2), size_t(feat_dim) * size_t(h3)));
+    float *x2 = dsp::reserve_buf(sc.a, std::max(size_t(sub_channels) * size_t(hw2), size_t(feat_dim) * size_t(h3)));
 
     const int max_tile_h1 = std::min(h1, 2 * conv0_tile_h2 + 1);
     const size_t max_tile_hw1 = size_t(max_tile_h1) * size_t(w1);
-    const size_t conv0_col_floats = align_up_32(size_t(conv0_taps) * max_tile_hw1);
+    const size_t conv0_col_floats = align_up_32(size_t(dsp::conv0_taps) * max_tile_hw1);
     const size_t conv0_lane_stride = align_up_32(size_t(conv0_block) * max_tile_hw1);
     const size_t conv0_need = conv0_col_floats + stem_lanes * conv0_lane_stride;
 
@@ -2120,48 +1493,21 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     const size_t out_lane_stride = align_up_32(size_t(out_row_tile) * size_t(feat_dim));
     const size_t out_tile_need = stem_lanes * out_lane_stride;
 
-    float *blk = reserve_buf(sc.block, std::max({conv0_need, pw1_need, pw2_need, out_tile_need}));
+    float *blk = dsp::reserve_buf(sc.block, std::max({conv0_need, pw1_need, pw2_need, out_tile_need}));
 
     // 1. Height-tiled Conv0 (NEON im2col + sgemm + fast NEON SiLU) fused with DW1 into x2 [256][hw2].
-    const float32x4_t vz = vdupq_n_f32(0.f);
     for (int h2_0 = 0; h2_0 < h2; h2_0 += conv0_tile_h2) {
         const int h2_1 = std::min(h2, h2_0 + conv0_tile_h2);
         const int ih1_lo = std::max(0, 2 * h2_0 - 1);
         const int ih1_hi = std::min(h1, 2 * h2_1);
         const int tile_h1 = ih1_hi - ih1_lo;
         const int tile_hw1 = tile_h1 * w1;
-        const size_t col_floats = align_up_32(size_t(conv0_taps) * size_t(tile_hw1));
+        const size_t col_floats = align_up_32(size_t(dsp::conv0_taps) * size_t(tile_hw1));
         const size_t lane_stride = align_up_32(size_t(conv0_block) * size_t(tile_hw1));
         float *col = blk;
         float *x1_lanes = blk + col_floats;
 
-        std::fill_n(col + 9 * size_t(tile_hw1), size_t(tile_hw1), 1.f);
-        for (int l1 = 0; l1 < tile_h1; ++l1) {
-            const int oh1 = ih1_lo + l1;
-            const int ih_base = oh1 * 2 - 1;
-            const int row_base = l1 * w1;
-            for (int kh = 0; kh < 3; ++kh) {
-                const int ih = ih_base + kh;
-                float *c0 = col + size_t(kh * 3 + 0) * size_t(tile_hw1) + size_t(row_base);
-                float *c1 = col + size_t(kh * 3 + 1) * size_t(tile_hw1) + size_t(row_base);
-                float *c2 = col + size_t(kh * 3 + 2) * size_t(tile_hw1) + size_t(row_base);
-                if (ih < 0 || ih >= frames) {
-                    std::fill_n(c0, w1, 0.f);
-                    std::fill_n(c1, w1, 0.f);
-                    std::fill_n(c2, w1, 0.f);
-                    continue;
-                }
-                const float *mrow = mel + size_t(ih) * size_t(mels);
-                float32x4_t prev = vz;
-                for (int ow = 0; ow < w1; ow += 4) {
-                    const auto v = vld2q_f32(mrow + size_t(ow) * 2);
-                    vst1q_f32(c0 + ow, vextq_f32(prev, v.val[1], 3));
-                    vst1q_f32(c1 + ow, v.val[0]);
-                    vst1q_f32(c2 + ow, v.val[1]);
-                    prev = v.val[1];
-                }
-            }
-        }
+        dsp::im2col_3x3_s2_mel(mel, frames, w1, ih1_lo, tile_h1, col);
 
         StemTileJobCohere job{c0_wb.data(), col, dw1_w.data(), dw1_b.data(), x1_lanes, x2, lane_stride,
                               tile_h1, w1, tile_hw1, h1, ih1_lo, h2_0, h2_1 - h2_0, h2, hw2, stem_lanes};
@@ -2226,7 +1572,7 @@ void CohereDecoder::lookup_embedding(int tok_id, float *dst) const {
         std::copy_n(special_embeds.vecs.data() + idx * d_dec, d_dec, dst);
         return;
     }
-    dequantize_row_cohere(lm_head, size_t(tok_id), dst);
+    simd::dequantize_row(lm_head.view(), size_t(tok_id), dst);
 }
 
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
@@ -2256,41 +1602,41 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     const int qkv_dim = (q_heads + 2 * kv_heads) * hd;
     const int cq_dim = q_heads * hd;
 
-    const size_t cross_score_stride = (size_t(valid_t) + 31u) & ~size_t(31u);
-    reserve_buf(sc.cross_k, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
-    reserve_buf(sc.cross_v, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
-    reserve_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
-    reserve_buf(sc.self_v, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
-    reserve_buf(sc.logits, size_t(n_vocab));
-    reserve_buf(sc.scores, size_t(std::max(max_pos, valid_t)));
-    reserve_buf(sc.scores2, size_t(std::max(max_pos, valid_t)));
-    reserve_buf(sc.cross_scores, size_t(q_heads) * cross_score_stride);
-    reserve_buf(sc.gu_buf, size_t(2 * d_ffn));
-    reserve_buf(sc.ffn_mid, size_t(d_ffn));
-    reserve_buf(sc.q_buf, size_t(std::max({d_dec, d_enc, d_ffn})));
-    reserve_buf(sc.enc_q, size_t(valid_t) * size_t(d_enc));
-    reserve_buf(sc.enc_s, size_t(valid_t));
-    reserve_buf(sc.kv_tmp, size_t(valid_t) * size_t(2 * q_heads * hd));
-    reserve_buf(sc.cos_tab, size_t(half_hd));
-    reserve_buf(sc.sin_tab, size_t(half_hd));
-    reserve_buf(sc.cur_x, size_t(d_dec));
-    reserve_buf(sc.norm_x, size_t(d_dec));
-    reserve_buf(sc.proj_out, size_t(d_dec));
-    reserve_buf(sc.attn_cat, size_t(d_dec));
-    reserve_buf(sc.qkv_buf, size_t(qkv_dim));
-    reserve_buf(sc.cq_buf, size_t(cq_dim));
-    reserve_buf(sc.pf_x, size_t(prompt_len) * size_t(d_dec));
-    reserve_buf(sc.pf_norm, size_t(prompt_len) * size_t(d_dec));
-    reserve_buf(sc.pf_q, size_t(prompt_len) * size_t(std::max(d_dec, d_ffn)));
-    reserve_buf(sc.pf_s, size_t(prompt_len));
-    reserve_buf(sc.pf_qkv, size_t(prompt_len) * size_t(qkv_dim));
-    reserve_buf(sc.pf_cq, size_t(prompt_len) * size_t(cq_dim));
-    reserve_buf(sc.pf_attn, size_t(prompt_len) * size_t(d_dec));
-    reserve_buf(sc.pf_proj, size_t(prompt_len) * size_t(d_dec));
-    reserve_buf(sc.pf_gu, size_t(prompt_len) * size_t(2 * d_ffn));
-    reserve_buf(sc.pf_ffn, size_t(prompt_len) * size_t(d_ffn));
-    reserve_buf(sc.align_attn, size_t(valid_t));
-    reserve_buf(sc.token_attn, size_t(max_gen) * size_t(valid_t));
+    const size_t cross_score_stride = align_up_32(size_t(valid_t));
+    dsp::reserve_buf(sc.cross_k, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
+    dsp::reserve_buf(sc.cross_v, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
+    dsp::reserve_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
+    dsp::reserve_buf(sc.self_v, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
+    dsp::reserve_buf(sc.logits, size_t(n_vocab));
+    dsp::reserve_buf(sc.scores, size_t(std::max(max_pos, valid_t)));
+    dsp::reserve_buf(sc.scores2, size_t(std::max(max_pos, valid_t)));
+    dsp::reserve_buf(sc.cross_scores, size_t(q_heads) * cross_score_stride);
+    dsp::reserve_buf(sc.gu_buf, size_t(2 * d_ffn));
+    dsp::reserve_buf(sc.ffn_mid, size_t(d_ffn));
+    dsp::reserve_buf(sc.q_buf, size_t(std::max({d_dec, d_enc, d_ffn})));
+    dsp::reserve_buf(sc.enc_q, size_t(valid_t) * size_t(d_enc));
+    dsp::reserve_buf(sc.enc_s, size_t(valid_t));
+    dsp::reserve_buf(sc.kv_tmp, size_t(valid_t) * size_t(2 * q_heads * hd));
+    dsp::reserve_buf(sc.cos_tab, size_t(half_hd));
+    dsp::reserve_buf(sc.sin_tab, size_t(half_hd));
+    dsp::reserve_buf(sc.cur_x, size_t(d_dec));
+    dsp::reserve_buf(sc.norm_x, size_t(d_dec));
+    dsp::reserve_buf(sc.proj_out, size_t(d_dec));
+    dsp::reserve_buf(sc.attn_cat, size_t(d_dec));
+    dsp::reserve_buf(sc.qkv_buf, size_t(qkv_dim));
+    dsp::reserve_buf(sc.cq_buf, size_t(cq_dim));
+    dsp::reserve_buf(sc.pf_x, size_t(prompt_len) * size_t(d_dec));
+    dsp::reserve_buf(sc.pf_norm, size_t(prompt_len) * size_t(d_dec));
+    dsp::reserve_buf(sc.pf_q, size_t(prompt_len) * size_t(std::max(d_dec, d_ffn)));
+    dsp::reserve_buf(sc.pf_s, size_t(prompt_len));
+    dsp::reserve_buf(sc.pf_qkv, size_t(prompt_len) * size_t(qkv_dim));
+    dsp::reserve_buf(sc.pf_cq, size_t(prompt_len) * size_t(cq_dim));
+    dsp::reserve_buf(sc.pf_attn, size_t(prompt_len) * size_t(d_dec));
+    dsp::reserve_buf(sc.pf_proj, size_t(prompt_len) * size_t(d_dec));
+    dsp::reserve_buf(sc.pf_gu, size_t(prompt_len) * size_t(2 * d_ffn));
+    dsp::reserve_buf(sc.pf_ffn, size_t(prompt_len) * size_t(d_ffn));
+    dsp::reserve_buf(sc.align_attn, size_t(valid_t));
+    dsp::reserve_buf(sc.token_attn, size_t(max_gen) * size_t(valid_t));
     sc.history.clear();
     sc.history.reserve(size_t(max_pos));
     sc.gen_ids.clear();
@@ -2340,9 +1686,9 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                 sc.self_k.data() + (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
             const float *v_base =
                 sc.self_v.data() + (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
-            attn_scores_f32_neon(q_ptr + size_t(qh * hd), k_base, seq_len, hd, inv_sqrt_hd, sc.scores.data());
+            attn_scores_neon(q_ptr + size_t(qh * hd), k_base, seq_len, hd, inv_sqrt_hd, sc.scores.data());
             softmax_inplace(sc.scores.data(), seq_len);
-            weighted_sum_rows(sc.scores.data(), v_base, seq_len, hd, attn_out + size_t(qh * hd));
+            weighted_sum_rows_neon(sc.scores.data(), v_base, seq_len, hd, attn_out + size_t(qh * hd));
         }
     };
 
@@ -2357,38 +1703,15 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         const float16_t *ck_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
         const float16_t *cv_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
 
-        const auto run_head = [&](int qh) {
+        parallel_for_heads(team, q_heads, valid_t >= 8, [&](int qh) {
             float *cq_vec = cq_ptr + size_t(qh * hd);
             rmsnorm_inplace(cq_vec, cross_qn, size_t(hd), eps);
             float *h_scores = sc.cross_scores.data() + size_t(qh) * cross_score_stride;
-            attn_scores_f16_neon(cq_vec, ck_layer + size_t(qh) * head_stride, valid_t, hd, inv_sqrt_hd, h_scores);
+            attn_scores_neon(cq_vec, ck_layer + size_t(qh) * head_stride, valid_t, hd, inv_sqrt_hd, h_scores);
             softmax_inplace(h_scores, valid_t);
-            weighted_sum_rows_f16(h_scores, cv_layer + size_t(qh) * head_stride, valid_t, hd,
-                                  attn_out + size_t(qh * hd));
-        };
-
-        if (team.lanes() > 1 && q_heads > 1 && valid_t >= 8) {
-            struct CrossHeadJob {
-                decltype(run_head) *fn;
-                size_t n_heads;
-                alignas(128) std::atomic<size_t> next_head;
-                CrossHeadJob(decltype(run_head) *f, size_t n) : fn(f), n_heads(n), next_head(0) {}
-            };
-            CrossHeadJob job(&run_head, size_t(q_heads));
-            const auto worker = [](void *ctx, size_t /*lane*/) {
-                auto &j = *static_cast<CrossHeadJob *>(ctx);
-                for (;;) {
-                    const size_t qh = j.next_head.fetch_add(1, std::memory_order_relaxed);
-                    if (qh >= j.n_heads)
-                        break;
-                    (*j.fn)(int(qh));
-                }
-            };
-            team.parallel_for(std::min(size_t(q_heads), team.lanes()), worker, &job);
-        } else {
-            for (int qh = 0; qh < q_heads; ++qh)
-                run_head(qh);
-        }
+            weighted_sum_rows_neon(h_scores, cv_layer + size_t(qh) * head_stride, valid_t, hd,
+                                   attn_out + size_t(qh * hd));
+        });
 
         if (record_align) {
             const float inv_qh = 1.f / float(q_heads);
@@ -2409,12 +1732,12 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     const size_t kv_stride = size_t(2 * q_heads * hd);
     for (int l = 0; l < n_layers; ++l) {
         const auto &ly = layers[size_t(l)];
-        gemm8_cohere(team, ly.cross_kv, sc.enc_q.data(), sc.enc_s.data(), size_t(valid_t), sc.kv_tmp.data());
+        team.gemm8(ly.cross_kv.view(), sc.enc_q.data(), sc.enc_s.data(), size_t(valid_t), sc.kv_tmp.data());
         const size_t head_stride = size_t(valid_t) * size_t(hd);
         float16_t *k_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
         float16_t *v_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
         std::atomic<bool> kv_ok{true};
-        const auto pack_head = [&](int qh) {
+        parallel_for_heads(team, q_heads, valid_t >= 8, [&](int qh) {
             float16_t *k_head = k_layer + size_t(qh) * head_stride;
             float16_t *v_head = v_layer + size_t(qh) * head_stride;
             bool ok = true;
@@ -2429,38 +1752,66 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             }
             if (!ok)
                 kv_ok.store(false, std::memory_order_relaxed);
-        };
-        if (team.lanes() > 1 && q_heads > 1 && valid_t >= 8) {
-            struct PackHeadJob {
-                decltype(pack_head) *fn;
-                size_t n_heads;
-                alignas(128) std::atomic<size_t> next_head;
-                PackHeadJob(decltype(pack_head) *f, size_t n) : fn(f), n_heads(n), next_head(0) {}
-            };
-            PackHeadJob job(&pack_head, size_t(q_heads));
-            const auto worker = [](void *ctx, size_t /*lane*/) {
-                auto &j = *static_cast<PackHeadJob *>(ctx);
-                for (;;) {
-                    const size_t qh = j.next_head.fetch_add(1, std::memory_order_relaxed);
-                    if (qh >= j.n_heads)
-                        break;
-                    (*j.fn)(int(qh));
-                }
-            };
-            team.parallel_for(std::min(size_t(q_heads), team.lanes()), worker, &job);
-        } else {
-            for (int qh = 0; qh < q_heads; ++qh)
-                pack_head(qh);
-        }
+        });
         if (!kv_ok.load(std::memory_order_relaxed))
             throw std::runtime_error("cohere: non-finite or out-of-range cross-attention KV");
     }
 
+    const int align_layer = n_layers >= 2 ? (n_layers / 2) : 0;
+
+    // Shared Q/K RMSNorm + 1D RoPE + self-KV cache write for one position `pos` of layer `l`.
+    const auto apply_qk_rope_and_cache = [&](int l, int pos, float *q_ptr, bool norm_q, const float *c_tab,
+                                             const float *s_tab) {
+        const auto &ly = layers[size_t(l)];
+        float *k_ptr = q_ptr + size_t(q_heads * hd);
+        const float *v_ptr = k_ptr + size_t(kv_heads * hd);
+        if (norm_q) {
+            for (int qh = 0; qh < q_heads; ++qh) {
+                float *qh_vec = q_ptr + size_t(qh * hd);
+                rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
+                apply_rope_1d_vec(qh_vec, c_tab, s_tab, hd);
+            }
+        }
+        for (int kh = 0; kh < kv_heads; ++kh) {
+            float *kh_vec = k_ptr + size_t(kh * hd);
+            rmsnorm_inplace(kh_vec, ly.self_kn.data(), size_t(hd), eps);
+            apply_rope_1d_vec(kh_vec, c_tab, s_tab, hd);
+            const size_t cache_off =
+                ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(pos)) * size_t(hd);
+            std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
+            std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
+        }
+    };
+
+    // Shared single-token post-QKV layer body (self_attn + self_o + cross_attn + cross_o + SwiGLU FFN) on sc.cur_x.
+    const auto finish_token_layer = [&](int l, int seq_len, const float *q_ptr) {
+        const auto &ly = layers[size_t(l)];
+        run_self_attn(l, seq_len, q_ptr, sc.attn_cat.data());
+        const float s_ao = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
+        team.gemv8(ly.self_o.view(), sc.q_buf.data(), s_ao, sc.proj_out.data());
+        add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+
+        const float s_cq =
+            rmsnorm_and_quantize(sc.cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
+                                 sc.q_buf.data());
+        team.gemv8(ly.cross_q.view(), sc.q_buf.data(), s_cq, sc.cq_buf.data());
+        run_cross_attn(l, l == align_layer, sc.cq_buf.data(), ly.cross_qn.data(), sc.attn_cat.data());
+        const float s_co = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
+        team.gemv8(ly.cross_o.view(), sc.q_buf.data(), s_co, sc.proj_out.data());
+        add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+
+        const float s_ffn =
+            rmsnorm_and_quantize(sc.cur_x.data(), ly.ffn_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
+                                 sc.q_buf.data());
+        team.gemv8(ly.ffn_gu.view(), sc.q_buf.data(), s_ffn, sc.gu_buf.data());
+        const float s_mid = swiglu_and_quantize(sc.gu_buf.data(), size_t(d_ffn), sc.ffn_mid.data(), sc.q_buf.data());
+        team.gemv8(ly.ffn_down.view(), sc.q_buf.data(), s_mid, sc.proj_out.data());
+        add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+    };
+
     // 2a. Batched 6-token prompt prefill: streams all decoder weights 1x instead of 6x (exact integer-identical dots).
     // On the final decoder layer (l == n_layers - 1), self-KV is still populated for all prompt positions, while
-    // post-KV projections (self_attn/self_o/cross_attn/FFN) run only on the final prompt token (p == prompt_len - 1),
-    // because prefix hidden states p < prompt_len - 1 have no downstream consumers (0-ULP identical).
-    const int align_layer = n_layers >= 2 ? (n_layers / 2) : 0;
+    // post-KV projections run only on the final prompt token (p == prompt_len - 1), which alone feeds logits.
     for (int p = 0; p < prompt_len; ++p) {
         sc.history.push_back(prompt[size_t(p)]);
         lookup_embedding(prompt[size_t(p)], sc.pf_x.data() + size_t(p) * size_t(d_dec));
@@ -2477,55 +1828,16 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                                                       size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
                                                       sc.pf_q.data() + size_t(p) * size_t(d_dec));
         }
-        gemm8_cohere(team, ly.self_qkv, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_qkv.data());
+        team.gemm8(ly.self_qkv.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_qkv.data());
         for (int p = 0; p < prompt_len; ++p) {
             const float *c_tab = nullptr, *s_tab = nullptr;
             rope_for(p, c_tab, s_tab);
-            float *q_ptr = sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim);
-            float *k_ptr = q_ptr + size_t(q_heads * hd);
-            const float *v_ptr = k_ptr + size_t(kv_heads * hd);
-            if (!last_layer || p == prompt_len - 1) {
-                for (int qh = 0; qh < q_heads; ++qh) {
-                    float *qh_vec = q_ptr + size_t(qh * hd);
-                    rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
-                    apply_rope_1d_vec(qh_vec, c_tab, s_tab, hd);
-                }
-            }
-            for (int kh = 0; kh < kv_heads; ++kh) {
-                float *kh_vec = k_ptr + size_t(kh * hd);
-                rmsnorm_inplace(kh_vec, ly.self_kn.data(), size_t(hd), eps);
-                apply_rope_1d_vec(kh_vec, c_tab, s_tab, hd);
-                const size_t cache_off =
-                    ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(p)) * size_t(hd);
-                std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
-                std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
-            }
+            apply_qk_rope_and_cache(l, p, sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim),
+                                    !last_layer || p == prompt_len - 1, c_tab, s_tab);
         }
         if (last_layer) {
             std::copy_n(sc.pf_x.data() + size_t(prompt_len - 1) * size_t(d_dec), d_dec, sc.cur_x.data());
-            const float *last_q = sc.pf_qkv.data() + size_t(prompt_len - 1) * size_t(qkv_dim);
-            run_self_attn(l, prompt_len, last_q, sc.attn_cat.data());
-            const float s_ao = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
-            gemv8_cohere(team, ly.self_o, sc.q_buf.data(), s_ao, sc.proj_out.data());
-            add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
-
-            const float s_cq =
-                rmsnorm_and_quantize(sc.cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
-                                     sc.q_buf.data());
-            gemv8_cohere(team, ly.cross_q, sc.q_buf.data(), s_cq, sc.cq_buf.data());
-            run_cross_attn(l, l == align_layer, sc.cq_buf.data(), ly.cross_qn.data(), sc.attn_cat.data());
-            const float s_co = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
-            gemv8_cohere(team, ly.cross_o, sc.q_buf.data(), s_co, sc.proj_out.data());
-            add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
-
-            const float s_ffn =
-                rmsnorm_and_quantize(sc.cur_x.data(), ly.ffn_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
-                                     sc.q_buf.data());
-            gemv8_cohere(team, ly.ffn_gu, sc.q_buf.data(), s_ffn, sc.gu_buf.data());
-            const float s_mid =
-                swiglu_and_quantize(sc.gu_buf.data(), size_t(d_ffn), sc.ffn_mid.data(), sc.q_buf.data());
-            gemv8_cohere(team, ly.ffn_down, sc.q_buf.data(), s_mid, sc.proj_out.data());
-            add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+            finish_token_layer(l, prompt_len, sc.pf_qkv.data() + size_t(prompt_len - 1) * size_t(qkv_dim));
             break;
         }
         for (int p = 0; p < prompt_len; ++p) {
@@ -2534,7 +1846,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             run_self_attn(l, p + 1, q_ptr, attn_out);
             sc.pf_s[size_t(p)] = simd::quantize_vec(attn_out, sc.pf_q.data() + size_t(p) * size_t(d_dec), size_t(d_dec));
         }
-        gemm8_cohere(team, ly.self_o, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
+        team.gemm8(ly.self_o.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
         add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
 
         // b) Batched cross-attention Q + cross-attention + O
@@ -2543,14 +1855,14 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                                                       size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
                                                       sc.pf_q.data() + size_t(p) * size_t(d_dec));
         }
-        gemm8_cohere(team, ly.cross_q, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_cq.data());
+        team.gemm8(ly.cross_q.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_cq.data());
         for (int p = 0; p < prompt_len; ++p) {
             float *cq_ptr = sc.pf_cq.data() + size_t(p) * size_t(cq_dim);
             float *attn_out = sc.pf_attn.data() + size_t(p) * size_t(d_dec);
             run_cross_attn(l, (p == prompt_len - 1 && l == align_layer), cq_ptr, ly.cross_qn.data(), attn_out);
             sc.pf_s[size_t(p)] = simd::quantize_vec(attn_out, sc.pf_q.data() + size_t(p) * size_t(d_dec), size_t(d_dec));
         }
-        gemm8_cohere(team, ly.cross_o, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
+        team.gemm8(ly.cross_o.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
         add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
 
         // c) Batched SwiGLU FFN
@@ -2559,14 +1871,14 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                                                       size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
                                                       sc.pf_q.data() + size_t(p) * size_t(d_dec));
         }
-        gemm8_cohere(team, ly.ffn_gu, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_gu.data());
+        team.gemm8(ly.ffn_gu.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_gu.data());
         for (int p = 0; p < prompt_len; ++p) {
             sc.pf_s[size_t(p)] =
                 swiglu_and_quantize(sc.pf_gu.data() + size_t(p) * size_t(2 * d_ffn), size_t(d_ffn),
                                     sc.pf_ffn.data() + size_t(p) * size_t(d_ffn),
                                     sc.pf_q.data() + size_t(p) * size_t(d_ffn));
         }
-        gemm8_cohere(team, ly.ffn_down, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
+        team.gemm8(ly.ffn_down.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
         add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
     }
 
@@ -2583,66 +1895,19 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
 
             for (int l = 0; l < n_layers; ++l) {
                 const auto &ly = layers[size_t(l)];
-
-                // a) Self-attention (GQA 8Q / 4KV + QK RMSNorm + 1D RoPE)
                 const float s_self =
                     rmsnorm_and_quantize(sc.cur_x.data(), ly.self_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
                                          sc.q_buf.data());
-                gemv8_cohere(team, ly.self_qkv, sc.q_buf.data(), s_self, sc.qkv_buf.data());
-
-                float *q_ptr = sc.qkv_buf.data();
-                float *k_ptr = sc.qkv_buf.data() + size_t(q_heads * hd);
-                const float *v_ptr = k_ptr + size_t(kv_heads * hd);
-
-                for (int qh = 0; qh < q_heads; ++qh) {
-                    float *qh_vec = q_ptr + size_t(qh * hd);
-                    rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
-                    apply_rope_1d_vec(qh_vec, c_tab, s_tab, hd);
-                }
-                for (int kh = 0; kh < kv_heads; ++kh) {
-                    float *kh_vec = k_ptr + size_t(kh * hd);
-                    rmsnorm_inplace(kh_vec, ly.self_kn.data(), size_t(hd), eps);
-                    apply_rope_1d_vec(kh_vec, c_tab, s_tab, hd);
-                    const size_t cache_off =
-                        ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(pos)) * size_t(hd);
-                    std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
-                    std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
-                }
-
-                run_self_attn(l, pos + 1, q_ptr, sc.attn_cat.data());
-
-                const float s_ao = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
-                gemv8_cohere(team, ly.self_o, sc.q_buf.data(), s_ao, sc.proj_out.data());
-                add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
-
-                // b) Cross-attention (8Q / 8KV + QK RMSNorm, no RoPE)
-                const float s_cq =
-                    rmsnorm_and_quantize(sc.cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
-                                         sc.q_buf.data());
-                gemv8_cohere(team, ly.cross_q, sc.q_buf.data(), s_cq, sc.cq_buf.data());
-
-                run_cross_attn(l, l == align_layer, sc.cq_buf.data(), ly.cross_qn.data(), sc.attn_cat.data());
-
-                const float s_co = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
-                gemv8_cohere(team, ly.cross_o, sc.q_buf.data(), s_co, sc.proj_out.data());
-                add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
-
-                // c) SwiGLU FFN
-                const float s_ffn =
-                    rmsnorm_and_quantize(sc.cur_x.data(), ly.ffn_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
-                                         sc.q_buf.data());
-                gemv8_cohere(team, ly.ffn_gu, sc.q_buf.data(), s_ffn, sc.gu_buf.data());
-                const float s_mid =
-                    swiglu_and_quantize(sc.gu_buf.data(), size_t(d_ffn), sc.ffn_mid.data(), sc.q_buf.data());
-                gemv8_cohere(team, ly.ffn_down, sc.q_buf.data(), s_mid, sc.proj_out.data());
-                add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+                team.gemv8(ly.self_qkv.view(), sc.q_buf.data(), s_self, sc.qkv_buf.data());
+                apply_qk_rope_and_cache(l, pos, sc.qkv_buf.data(), true, c_tab, s_tab);
+                finish_token_layer(l, pos + 1, sc.qkv_buf.data());
             }
         }
 
         const float s_out =
             rmsnorm_and_quantize(sc.cur_x.data(), final_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
                                  sc.q_buf.data());
-        gemv8_cohere(team, lm_head, sc.q_buf.data(), s_out, sc.logits.data());
+        team.gemv8(lm_head.view(), sc.q_buf.data(), s_out, sc.logits.data());
 
         const LogitSummary ls = summarize_logits_neon(sc.logits.data(), n_vocab);
         if (!std::isfinite(ls.best_logit))
@@ -2820,54 +2085,43 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     return words;
 }
 
-size_t CohereDecoder::quantized_weight_bytes() const {
-    const auto m8_bytes = [](const CohereMatrix8 &m) -> size_t {
-        size_t bytes = 0;
-        if (m.weights())
-            bytes += m.rows * m.cols * sizeof(int8_t);
-        if (m.scales())
-            bytes += m.rows * sizeof(float);
-        return bytes;
-    };
-    size_t total = m8_bytes(lm_head);
-    for (const auto &ly : layers) {
-        total += m8_bytes(ly.self_qkv) + m8_bytes(ly.self_o);
-        total += m8_bytes(ly.cross_q) + m8_bytes(ly.cross_kv) + m8_bytes(ly.cross_o);
-        total += m8_bytes(ly.ffn_gu) + m8_bytes(ly.ffn_down);
+namespace {
+template <typename MatrixBytesFn> size_t sum_matrix_bytes(const CohereDecoder &dec, MatrixBytesFn &&fn) {
+    size_t total = fn(dec.lm_head);
+    for (const auto &ly : dec.layers) {
+        total += fn(ly.self_qkv) + fn(ly.self_o);
+        total += fn(ly.cross_q) + fn(ly.cross_kv) + fn(ly.cross_o);
+        total += fn(ly.ffn_gu) + fn(ly.ffn_down);
     }
     return total;
 }
 
-size_t CohereDecoder::total_weight_bytes() const {
-    size_t total = quantized_weight_bytes();
-    total += special_embeds.ids.size() * sizeof(uint16_t) + special_embeds.vecs.size() * sizeof(float);
-    total += final_norm.size() * sizeof(float) + rope_inv_freq.size() * sizeof(float);
-    total += (rope_cos.size() + rope_sin.size()) * sizeof(float);
-    for (const auto &ly : layers) {
+size_t unquantized_weight_bytes(const CohereDecoder &dec) {
+    size_t total = dec.special_embeds.ids.size() * sizeof(uint16_t) + dec.special_embeds.vecs.size() * sizeof(float);
+    total += (dec.final_norm.size() + dec.rope_inv_freq.size() + dec.rope_cos.size() + dec.rope_sin.size()) *
+             sizeof(float);
+    for (const auto &ly : dec.layers) {
         total += (ly.self_norm.size() + ly.self_qn.size() + ly.self_kn.size() + ly.cross_norm.size() +
                   ly.cross_qn.size() + ly.cross_kn.size() + ly.ffn_norm.size()) *
                  sizeof(float);
     }
     return total;
 }
+} // namespace
+
+size_t CohereDecoder::quantized_weight_bytes() const {
+    return sum_matrix_bytes(*this, [](const CohereMatrix8 &m) -> size_t {
+        return (m.weights() ? m.rows * m.cols * sizeof(int8_t) : 0) + (m.scales() ? m.rows * sizeof(float) : 0);
+    });
+}
+
+size_t CohereDecoder::total_weight_bytes() const { return quantized_weight_bytes() + unquantized_weight_bytes(*this); }
 
 size_t CohereDecoder::heap_weight_bytes() const {
-    const auto m8_heap = [](const CohereMatrix8 &m) -> size_t {
-        return m.owned_w.size() * sizeof(int8_t) + m.scale.size() * sizeof(float) + m.bias.size() * sizeof(float);
-    };
-    size_t total = m8_heap(lm_head);
-    for (const auto &ly : layers) {
-        total += m8_heap(ly.self_qkv) + m8_heap(ly.self_o);
-        total += m8_heap(ly.cross_q) + m8_heap(ly.cross_kv) + m8_heap(ly.cross_o);
-        total += m8_heap(ly.ffn_gu) + m8_heap(ly.ffn_down);
-        total += (ly.self_norm.size() + ly.self_qn.size() + ly.self_kn.size() + ly.cross_norm.size() +
-                  ly.cross_qn.size() + ly.cross_kn.size() + ly.ffn_norm.size()) *
-                 sizeof(float);
-    }
-    total += special_embeds.ids.size() * sizeof(uint16_t) + special_embeds.vecs.size() * sizeof(float);
-    total += final_norm.size() * sizeof(float) + rope_inv_freq.size() * sizeof(float);
-    total += (rope_cos.size() + rope_sin.size()) * sizeof(float);
-    return total;
+    return sum_matrix_bytes(*this, [](const CohereMatrix8 &m) -> size_t {
+               return m.owned_w.size() * sizeof(int8_t) + m.scale.size() * sizeof(float) + m.bias.size() * sizeof(float);
+           }) +
+           unquantized_weight_bytes(*this);
 }
 
 CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVocab vocab) {
@@ -2898,11 +2152,8 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     {
         const auto w0 = st.take_f32("sub.conv0.w", {sub_channels, 1, 3, 3});
         const auto b0 = st.take_f32("sub.conv0.b", {sub_channels});
-        sub.c0_wb.resize(size_t(sub_channels) * size_t(conv0_taps));
-        for (int c = 0; c < sub_channels; ++c) {
-            std::copy_n(w0.data() + size_t(c) * 9, 9, sub.c0_wb.data() + size_t(c) * size_t(conv0_taps));
-            sub.c0_wb[size_t(c) * size_t(conv0_taps) + 9] = b0[size_t(c)];
-        }
+        sub.c0_wb.resize(size_t(sub_channels) * size_t(dsp::conv0_taps));
+        dsp::pack_conv0_weights(w0.data(), b0.data(), sub_channels, sub.c0_wb.data());
     }
     sub.dw1_w = st.take_f32("sub.dw1.w", {sub_channels, 1, 3, 3});
     sub.dw1_b = st.take_f32("sub.dw1.b", {sub_channels});
@@ -3076,14 +2327,7 @@ PieceWords CohereBackend::transcribe_words(const float *samples, size_t n, Langu
 }
 
 std::string CohereBackend::transcribe(const float *samples, size_t n, Language language) {
-    const auto pw = transcribe_words(samples, n, language, std::nullopt);
-    std::string text;
-    for (const auto &w : pw.words) {
-        if (!text.empty())
-            text += ' ';
-        text += w.text;
-    }
-    return text;
+    return dictate::join_words(transcribe_words(samples, n, language, std::nullopt).words);
 }
 
 } // namespace dictate::cohere

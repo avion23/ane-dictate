@@ -87,4 +87,6 @@ std::string cue_time(size_t sample, char millis_sep);
 std::string cue_lines(std::string_view text, size_t width = 42);
 // `text` as a JSON string literal, quotes included; bytes that are not valid UTF-8 become U+FFFD.
 std::string json_string(std::string_view text);
+// Joins words with single ASCII spaces into one line of text.
+std::string join_words(const std::vector<Word> &words);
 } // namespace dictate

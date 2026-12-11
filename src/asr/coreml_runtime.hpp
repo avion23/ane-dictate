@@ -1,0 +1,244 @@
+#pragma once
+#include "ane/fp16.hpp"
+#include "asr/coreml_types.hpp"
+#include "core/types.hpp"
+
+#import <CoreML/CoreML.h>
+#import <Foundation/Foundation.h>
+#include <algorithm>
+#include <arm_neon.h>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <dispatch/dispatch.h>
+#include <filesystem>
+#include <functional>
+#include <mach/vm_page_size.h>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace dictate::coreml {
+
+inline const char *precision_tag(Precision precision) {
+    switch (precision) {
+    case Precision::q8:
+        return "q8";
+    case Precision::q4:
+        return "q4";
+    }
+    throw std::invalid_argument("unknown precision");
+}
+
+inline std::string ns_error_str(NSError *err) {
+    if (!err)
+        return "unknown error";
+    const char *desc = err.localizedDescription.UTF8String;
+    return desc ? std::string(desc) : "unknown error";
+}
+
+struct Fp16Backing {
+    MLMultiArray *array = nil;
+    float16_t *ptr = nullptr;
+};
+
+inline Fp16Backing make_fp16_array(int channels, int cap, const char *tag) {
+    NSArray<NSNumber *> *shape = @[@1, @(channels), @1, @(cap)];
+    NSArray<NSNumber *> *strides = @[@(channels * cap), @(cap), @(cap), @1];
+    const size_t raw_bytes = size_t(channels) * size_t(cap) * sizeof(float16_t);
+    const size_t ps = size_t(vm_page_size);
+    const size_t alloc_bytes = (raw_bytes + ps - 1) & ~(ps - 1);
+    void *ptr = nullptr;
+    if (::posix_memalign(&ptr, ps, alloc_bytes) != 0 || !ptr)
+        throw std::runtime_error(std::string(tag) + ": posix_memalign failed");
+    std::memset(ptr, 0, alloc_bytes);
+    NSError *err = nil;
+    MLMultiArray *arr = [[MLMultiArray alloc] initWithDataPointer:ptr
+                                                            shape:shape
+                                                         dataType:MLMultiArrayDataTypeFloat16
+                                                          strides:strides
+                                                      deallocator:^(void *bytes) { std::free(bytes); }
+                                                            error:&err];
+    if (!arr) {
+        std::free(ptr);
+        throw std::runtime_error(std::string(tag) + ": failed to create MLMultiArray: " + ns_error_str(err));
+    }
+    return {arr, static_cast<float16_t *>(ptr)};
+}
+
+inline MLModel *load_model(const std::filesystem::path &mlmodelc_path, const char *tag) {
+    NSString *ns_path = [NSString stringWithUTF8String:mlmodelc_path.c_str()];
+    NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
+    MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+    NSError *err = nil;
+    MLModel *model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
+    if (!model)
+        throw std::runtime_error(std::string(tag) + ": failed to load " + mlmodelc_path.string() + ": " +
+                                 ns_error_str(err));
+    return model;
+}
+
+// Writes planar_x [channels][valid_t] into contiguous page-aligned [channels][cap] backing memory, zeroing stale tail.
+inline void write_planar_f16_input(float16_t *dst, const float *planar_x, int channels, int valid_t, int dirty_t,
+                                   int cap, const char *overflow_msg) {
+    const size_t c_stride = size_t(cap);
+    for (int c = 0; c < channels; ++c) {
+        float16_t *row = dst + size_t(c) * c_stride;
+        if (!ane_io::to_f16(planar_x + size_t(c) * size_t(valid_t), row, size_t(valid_t)))
+            throw std::runtime_error(overflow_msg);
+        if (valid_t < dirty_t)
+            std::memset(row + valid_t, 0, sizeof(float16_t) * size_t(dirty_t - valid_t));
+    }
+}
+
+inline void write_f16_mask(float16_t *base, int channel, float16_t active_val, float16_t pad_val, int valid_t,
+                           int cap) {
+    float16_t *dst = base + size_t(channel) * size_t(cap);
+    std::fill_n(dst, valid_t, active_val);
+    std::fill_n(dst + valid_t, cap - valid_t, pad_val);
+}
+
+// Copies the first valid_t frames of planar [channels][cap] output into row-major enc_row [valid_t][channels],
+// throwing unless all output values are finite.
+inline void read_planar_f16_output(MLMultiArray *arr, int channels, int valid_t, std::vector<float> &enc_row,
+                                   const char *tag, const char *feat_name) {
+    if (arr.dataType != MLMultiArrayDataTypeFloat16)
+        throw std::runtime_error(std::string(tag) + ": expected Float16 " + feat_name + " output dtype");
+    NSArray<NSNumber *> *strides = arr.strides;
+    if (strides.count != 4)
+        throw std::runtime_error(std::string(tag) + ": unexpected " + feat_name + " output strides rank");
+    const size_t c_stride = size_t(strides[1].integerValue);
+    const size_t w_stride = size_t(strides[3].integerValue);
+    enc_row.resize(size_t(valid_t) * size_t(channels));
+    float *const dst = enc_row.data();
+
+    __block std::string failure;
+    [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
+        const size_t needed =
+            (size_t(channels - 1) * c_stride + size_t(valid_t - 1) * w_stride + 1) * sizeof(float16_t);
+        if (size < 0 || size_t(size) < needed) {
+            failure = std::string(tag) + ": " + feat_name + " output buffer too small";
+            return;
+        }
+        const auto *src = static_cast<const float16_t *>(bytes);
+        bool finite = false;
+        if (w_stride == 1) {
+            finite = ane_io::transpose_planar_f16_to_row_checked(src, c_stride, size_t(channels), size_t(valid_t), dst);
+        } else {
+            for (int c = 0; c < channels; ++c) {
+                const size_t row = size_t(c) * c_stride;
+                for (int t = 0; t < valid_t; ++t)
+                    dst[size_t(t) * size_t(channels) + size_t(c)] = float(src[row + size_t(t) * w_stride]);
+            }
+            finite = ane_io::all_finite(dst, size_t(valid_t) * size_t(channels));
+        }
+        if (!finite)
+            failure = std::string(tag) + ": non-finite CoreML ANE encoder output";
+    }];
+    if (!failure.empty())
+        throw std::runtime_error(failure);
+}
+
+inline void inspect_mlmodelc_plan_async(const std::filesystem::path &mlmodelc, const char *tag,
+                                        std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion) {
+    if (@available(macOS 14.4, iOS 17.4, *)) {
+        if (!std::filesystem::is_regular_file(mlmodelc / "coremldata.bin"))
+            throw std::runtime_error(std::string(tag) + ": failed to load " + mlmodelc.string() +
+                                     " (missing coremldata.bin)");
+        const std::string tag_str(tag);
+        const std::string path_label = mlmodelc.string();
+        NSString *ns_path = [NSString stringWithUTF8String:path_label.c_str()];
+        NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
+        MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
+        cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+        auto cb = std::make_shared<std::function<void(std::optional<CoreMLPlanStats>, std::string)>>(
+            std::move(completion));
+        [MLComputePlan loadContentsOfURL:url
+                           configuration:cfg
+                       completionHandler:^(MLComputePlan *_Nullable plan, NSError *_Nullable err) {
+                           if (!plan) {
+                               (*cb)(std::nullopt,
+                                     tag_str + ": MLComputePlan failed for " + path_label + ": " + ns_error_str(err));
+                               return;
+                           }
+                           MLModelStructureProgram *program = plan.modelStructure.program;
+                           if (!program) {
+                               (*cb)(std::nullopt, tag_str + ": expected MLProgram model structure");
+                               return;
+                           }
+                           MLModelStructureProgramFunction *main_fn = program.functions[@"main"];
+                           if (!main_fn) {
+                               (*cb)(std::nullopt, tag_str + ": missing main function in MLProgram");
+                               return;
+                           }
+                           CoreMLPlanStats stats{};
+                           auto walk_block = [&](auto &self_fn, MLModelStructureProgramBlock *block) -> void {
+                               for (MLModelStructureProgramOperation *op in block.operations) {
+                                   MLComputePlanDeviceUsage *usage = [plan computeDeviceUsageForMLProgramOperation:op];
+                                   if (usage) {
+                                       ++stats.total_ops;
+                                       id<MLComputeDeviceProtocol> dev = usage.preferredComputeDevice;
+                                       if ([dev isKindOfClass:[MLNeuralEngineComputeDevice class]]) {
+                                           ++stats.ane_ops;
+                                           MLNeuralEngineComputeDevice *ane_dev = (MLNeuralEngineComputeDevice *)dev;
+                                           if (ane_dev.totalCoreCount > 0 &&
+                                               size_t(ane_dev.totalCoreCount) > stats.ane_cores)
+                                               stats.ane_cores = size_t(ane_dev.totalCoreCount);
+                                       } else if ([dev isKindOfClass:[MLCPUComputeDevice class]]) {
+                                           ++stats.cpu_ops;
+                                       } else if ([dev isKindOfClass:[MLGPUComputeDevice class]]) {
+                                           ++stats.gpu_ops;
+                                       }
+                                   }
+                                   for (MLModelStructureProgramBlock *sub in op.blocks)
+                                       self_fn(self_fn, sub);
+                               }
+                           };
+                           walk_block(walk_block, main_fn.block);
+                           (*cb)(stats, {});
+                       }];
+    } else {
+        throw std::runtime_error(std::string(tag) + ": MLComputePlan requires macOS 14.4+ or iOS 17.4+");
+    }
+}
+
+inline CoreMLPlanStats inspect_mlmodelc_plan_sync(const std::filesystem::path &mlmodelc, const char *tag,
+                                                  int64_t timeout_sec, const std::string &timeout_label) {
+    struct Outcome {
+        std::atomic<bool> claimed{false};
+        std::optional<CoreMLPlanStats> stats;
+        std::string error;
+    };
+    auto box = std::make_shared<Outcome>();
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_enter(group);
+    try {
+        inspect_mlmodelc_plan_async(mlmodelc, tag,
+                                    [box, group](std::optional<CoreMLPlanStats> stats, std::string err) {
+                                        if (!box->claimed.exchange(true, std::memory_order_acq_rel)) {
+                                            box->stats = stats;
+                                            box->error = std::move(err);
+                                        }
+                                        dispatch_group_leave(group);
+                                    });
+    } catch (...) {
+        dispatch_group_leave(group);
+        throw;
+    }
+    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, timeout_sec * NSEC_PER_SEC)) != 0 ||
+        !box->claimed.exchange(true, std::memory_order_acq_rel)) {
+        throw std::runtime_error(std::string(tag) + ": MLComputePlan timed out after " + std::to_string(timeout_sec) +
+                                 " s for " + timeout_label);
+    }
+    if (!box->stats)
+        throw std::runtime_error(box->error);
+    return *box->stats;
+}
+
+} // namespace dictate::coreml
