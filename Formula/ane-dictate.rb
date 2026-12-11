@@ -1,10 +1,15 @@
 class AneDictate < Formula
-  desc "Local live dictation for Apple silicon (Parakeet TDT on ANE/MLX + Whistle)"
+  desc "Local Apple Silicon ANE dictation (Cohere Transcribe 2.0, Parakeet, Whistle)"
   homepage "https://github.com/avion23/ane-dictate"
   url "https://github.com/avion23/ane-dictate/archive/refs/tags/v0.10.0.tar.gz"
   sha256 "60b17740f48f6454ceb2b32401e3980640fb1cdf762da7df639764996652dc0b"
   license "Apache-2.0"
   head "https://github.com/avion23/ane-dictate.git", branch: "main"
+
+  livecheck do
+    url :stable
+    strategy :github_latest
+  end
 
   depends_on "cmake" => :build
   depends_on arch: :arm64
@@ -40,8 +45,11 @@ class AneDictate < Formula
 
   def caveats
     <<~EOS
-      Download the Parakeet TDT 0.6B v3 CoreML Q4 ANE bundle once (1.1 GB, 25 languages, SHA-256 verified):
-        ane-dictate download
+      Download a SHA-256-verified ANE model bundle once (over unmetered Wi-Fi):
+        ane-dictate download --model cohere        # Cohere Transcribe 2.0 2.0B Q8 ANE (default when installed)
+        ane-dictate download --model cohere-q4     # Cohere Transcribe 2.0 2.0B Q4 ANE
+        ane-dictate download --model cohere-nano   # Cohere Transcribe 2.0 Nano Q4 ANE
+        ane-dictate download                       # Parakeet TDT 0.6B v3 CoreML Q4 ANE (25 languages)
 
       Or export the smaller Whistle ANE model (about 220 MB, needs uv) for --backend whistle:
         uv run --script #{opt_pkgshare}/export/whistle/export.py --download \\
@@ -50,6 +58,10 @@ class AneDictate < Formula
       Start the warm daemon and verify setup:
         brew services start ane-dictate
         ane-dictate doctor
+
+      Homebrew 6.0+ Tap Trust: prefer fully qualified installs or per-formula trust:
+        brew install avion23/ane-dictate/ane-dictate
+        brew trust --formula avion23/ane-dictate/ane-dictate
 
       Live dictation: F18 or Ctrl+Cmd+D starts and stops it (with a floating non-activating HUD),
       Escape cancels; words are typed at the cursor as you speak, without touching the clipboard.
