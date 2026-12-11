@@ -96,7 +96,7 @@ const char *transcript_extension(TranscriptFormat format) {
     throw std::logic_error("unknown transcript format");
 }
 
-std::string Segment::text() const {
+std::string join_words(const std::vector<Word> &words) {
     std::string out;
     for (const auto &w : words) {
         if (!out.empty())
@@ -105,6 +105,8 @@ std::string Segment::text() const {
     }
     return out;
 }
+
+std::string Segment::text() const { return join_words(words); }
 
 void Segmenter::close(std::vector<Segment> &out) {
     if (open_.words.empty())
@@ -278,11 +280,8 @@ void TranscriptWriter::finish(size_t total_samples) {
     switch (format_) {
     case TranscriptFormat::line:
     case TranscriptFormat::txt:
-        if (count_) // a recording without a word is an empty document
-            out_ << '\n';
-        break;
     case TranscriptFormat::md:
-        if (count_)
+        if (count_) // a recording without a word is an empty document
             out_ << '\n';
         break;
     case TranscriptFormat::srt:

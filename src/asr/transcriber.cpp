@@ -8,6 +8,7 @@
 #endif
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
+#include "core/transcript.hpp"
 #if ANE_DICTATE_MLX
 #include "asr/parakeet/parakeet_mlx.hpp"
 #endif
@@ -57,19 +58,32 @@ std::vector<Piece> plan_pieces(const std::vector<float> &samples, size_t limit) 
     return plan;
 }
 
-// The words as one line of text.
-std::string join_words(const std::vector<Word> &words) {
-    std::string text;
-    for (const auto &w : words) {
-        if (!text.empty())
-            text += ' ';
-        text += w.text;
-    }
-    return text;
-}
-
 size_t midpoint(const Word &w) {
     return w.end_sample > w.start_sample ? w.start_sample + (w.end_sample - w.start_sample) / 2 : w.start_sample;
+}
+
+// Distributes timestamps across words[0..count) proportionally by character share over [0, span).
+void distribute_by_chars(std::vector<Word> &words, size_t count, size_t span) {
+    size_t chars = 0;
+    for (size_t i = 0; i < count; ++i)
+        chars += words[i].text.size() + 1;
+    size_t seen = 0;
+    for (size_t i = 0; i < count; ++i) {
+        words[i].start_sample = span * seen / chars;
+        seen += words[i].text.size() + 1;
+        words[i].end_sample = std::max(words[i].start_sample, span * seen / chars);
+    }
+}
+
+// Suffix LCS table of size (m + 1) * (n + 1): entry (i, j) is the longest common subsequence of a[i..m) and b[j..n).
+template <typename SameFn> std::vector<uint32_t> build_lcs_table(size_t m, size_t n, SameFn &&same) {
+    std::vector<uint32_t> lcs((m + 1) * (n + 1), 0);
+    for (size_t i = m; i-- > 0;)
+        for (size_t j = n; j-- > 0;)
+            lcs[i * (n + 1) + j] =
+                std::max({lcs[(i + 1) * (n + 1) + j], lcs[i * (n + 1) + j + 1],
+                          same(i, j) ? lcs[(i + 1) * (n + 1) + j + 1] + 1 : 0});
+    return lcs;
 }
 } // namespace
 
@@ -88,7 +102,7 @@ bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overla
     const size_t h_end = std::min(n, cut + half);
     const size_t h_len = h_end - (cut - half);
     // Require at least min_speech_span (150 ms) of steady room floor so brief 100 ms consonant closures inside
-        // rapid Italian/Romance phrases still overlap cleanly, while real >=150 ms inter-clause pauses skip overlap.
+    // rapid Italian/Romance phrases still overlap cleanly, while real >=150 ms inter-clause pauses skip overlap.
     if (trailing_silence(samples, h_end, h_len))
         return false;
     return !is_silent(samples + cut - half, h_len);
@@ -98,15 +112,7 @@ void place_untimed(std::vector<Word> &words, size_t size) {
     if (words.empty() || size == 0)
         return;
     if (std::any_of(words.begin(), words.end(), [](const Word &w) { return w.end_sample == 0; })) {
-        size_t chars = 0;
-        for (const auto &w : words)
-            chars += w.text.size() + 1;
-        size_t seen = 0;
-        for (auto &w : words) {
-            w.start_sample = size * seen / chars;
-            seen += w.text.size() + 1;
-            w.end_sample = size * seen / chars;
-        }
+        distribute_by_chars(words, words.size(), size);
         return;
     }
     // Repair collapsed frame-0 attention-sink prefixes (>= 2 leading words starting at sample 0) so overlap seams
@@ -116,17 +122,8 @@ void place_untimed(std::vector<Word> &words, size_t size) {
         while (p + 1 < words.size() && words[p + 1].start_sample == 0)
             ++p;
         const size_t hi = (p + 1 < words.size()) ? std::min(size, words[p + 1].start_sample) : size;
-        if (hi > 0) {
-            size_t chars = 0;
-            for (size_t i = 0; i <= p; ++i)
-                chars += words[i].text.size() + 1;
-            size_t seen = 0;
-            for (size_t i = 0; i <= p; ++i) {
-                words[i].start_sample = hi * seen / chars;
-                seen += words[i].text.size() + 1;
-                words[i].end_sample = std::max(words[i].start_sample, hi * seen / chars);
-            }
-        }
+        if (hi > 0)
+            distribute_by_chars(words, p + 1, hi);
     }
 }
 
@@ -149,12 +146,8 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
         const bool time_aligned = mid_diff <= max_drift || (!disjoint && start_diff <= max_drift);
         return time_aligned && !(disjoint && mid_a > seam && mid_b <= seam) && same_word(a.text, b.text);
     };
-    // lcs[i * (n + 1) + j]: the most words tail_a[i, m) and head_b[j, n) have in common, in order.
-    std::vector<uint32_t> lcs((m + 1) * (n + 1), 0);
-    const auto at = [&](size_t i, size_t j) -> uint32_t & { return lcs[i * (n + 1) + j]; };
-    for (size_t i = m; i-- > 0;)
-        for (size_t j = n; j-- > 0;)
-            at(i, j) = std::max({at(i + 1, j), at(i, j + 1), same(i, j) ? at(i + 1, j + 1) + 1 : 0});
+    const auto lcs = build_lcs_table(m, n, same);
+    const auto at = [&](size_t i, size_t j) -> uint32_t { return lcs[i * (n + 1) + j]; };
 
     std::vector<Word> merged;
     merged.reserve(m + n);
@@ -247,12 +240,8 @@ void join_resumed(std::vector<Word> &tail_a, std::vector<Word> &words_b, size_t 
             return false;
         return same_word(a.text, b.text);
     };
-    // lcs[i * (n + 1) + j]: the most words tail_a[i, m) and words_b[j, n) have in common, in order.
-    std::vector<uint32_t> lcs((m + 1) * (n + 1), 0);
-    const auto at = [&](size_t i, size_t j) -> uint32_t & { return lcs[i * (n + 1) + j]; };
-    for (size_t i = m; i-- > 0;)
-        for (size_t j = n; j-- > 0;)
-            at(i, j) = std::max({at(i + 1, j), at(i, j + 1), same(i, j) ? at(i + 1, j + 1) + 1 : 0});
+    const auto lcs = build_lcs_table(m, n, same);
+    const auto at = [&](size_t i, size_t j) -> uint32_t { return lcs[i * (n + 1) + j]; };
     for (size_t i = 0, j = 0; i < m && j < n;) {
         if (same(i, j) && at(i, j) == at(i + 1, j + 1) + 1) {
             // The first word both wrote: the earlier piece up to it, the later piece from it on.
