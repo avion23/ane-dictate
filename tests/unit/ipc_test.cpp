@@ -202,6 +202,161 @@ void socket_file_checks() {
     unlink((path + ".lock").c_str());
     rmdir(dir.c_str());
 }
+
+void reactor_checks() {
+    char dir_template[] = "/tmp/ane-dictate-reactor-test.XXXXXX";
+    const char *const made = mkdtemp(dir_template);
+    if (!made)
+        std::abort();
+    const std::string dir = made, path = dir + "/r.sock";
+    const Fd lock = claim(path);
+    const Listener listener(path);
+    const int lflags = fcntl(listener.fd(), F_GETFL, 0);
+    check(lflags >= 0 && fcntl(listener.fd(), F_SETFL, lflags | O_NONBLOCK) == 0, "reactor listener O_NONBLOCK");
+
+    const Fd kq(kqueue());
+    check(kq.get() >= 0, "reactor kqueue");
+    constexpr uintptr_t kShutdownId = 1;
+    struct kevent reg[2]{};
+    EV_SET(&reg[0], listener.fd(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
+    EV_SET(&reg[1], kShutdownId, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    check(kevent(kq.get(), reg, 2, nullptr, 0, nullptr) == 0, "reactor kevent register");
+
+    const std::string big_payload = "OK " + std::string(131072, 'B');
+    constexpr size_t kTestMaxLine = 64;
+    constexpr size_t kTestMaxReply = 200000;
+    constexpr auto kTestTimeout = std::chrono::milliseconds(150);
+
+    std::thread server([&] {
+        ClientReactor reactor(
+            kq.get(), listener.fd(),
+            [&](std::string_view line) -> std::string {
+                if (line == "STATUS")
+                    return "OK idle";
+                if (line == "BIG")
+                    return big_payload;
+                if (line == "TOO_BIG")
+                    return std::string(kTestMaxReply + 10, 'Z');
+                return "ERR unknown";
+            },
+            kTestTimeout, kTestMaxLine, kTestMaxReply);
+        struct kevent batch[16];
+        for (;;) {
+            struct timespec ts {};
+            const struct timespec *to = reactor.next_timeout(ts);
+            const int n = kevent(kq.get(), nullptr, 0, batch, 16, to);
+            if (n < 0 && errno == EINTR) {
+                reactor.expire_timed_out();
+                continue;
+            }
+            if (n < 0)
+                break;
+            bool stop = false;
+            for (int i = 0; i < n; ++i) {
+                if (batch[i].filter == EVFILT_USER && batch[i].ident == kShutdownId) {
+                    stop = true;
+                    break;
+                }
+            }
+            if (stop)
+                break;
+            bool listener_ready = false;
+            for (int i = 0; i < n; ++i) {
+                if (batch[i].filter == EVFILT_READ && int(batch[i].ident) == listener.fd())
+                    listener_ready = true;
+                else if (batch[i].filter == EVFILT_READ || batch[i].filter == EVFILT_WRITE)
+                    reactor.handle_event(int(batch[i].ident), batch[i].filter);
+            }
+            if (listener_ready)
+                reactor.accept_available();
+            reactor.expire_timed_out();
+        }
+    });
+
+    // 1. Stalled client does NOT block a healthy STATUS client.
+    {
+        const Fd stalled(raw_connect(path));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const auto t0 = Clock::now();
+        const auto reply = request(path, "STATUS");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        check(reply && *reply == "OK idle", "healthy client succeeds while stalled client is open");
+        check(ms < 100, "healthy client is not blocked by stalled client");
+        // Stalled client is eventually closed by reactor deadline expiry.
+        const auto eof = read_line(stalled.get(), 64, Clock::now() + std::chrono::milliseconds(500));
+        check(!eof.has_value(), "stalled client is closed cleanly on read timeout");
+    }
+
+    // 2. Partial multi-chunk read + oversized line rejection.
+    {
+        const Fd partial(raw_connect(path));
+        write_all(partial.get(), "STA");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // Concurrent request succeeds while partial client is mid-line.
+        const auto fast = request(path, "STATUS");
+        check(fast && *fast == "OK idle", "concurrent client succeeds during partial read");
+        write_all(partial.get(), "TUS\n");
+        const auto got = read_line(partial.get(), 64, Clock::now() + std::chrono::milliseconds(500));
+        check(got && *got == "OK idle", "partial split-chunk line completes cleanly");
+
+        // Oversized line split across two chunks (> kTestMaxLine bytes without newline) returns ERR.
+        const Fd over(raw_connect(path));
+        write_all(over.get(), std::string(kTestMaxLine / 2, 'x'));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        write_all(over.get(), std::string(kTestMaxLine / 2 + 10, 'y'));
+        const auto err = read_line(over.get(), 256, Clock::now() + std::chrono::milliseconds(500));
+        check(err && err->rfind("ERR line longer than", 0) == 0, "oversized split line is rejected cleanly");
+    }
+
+    // 3. Large reply (> Unix socket send buffer) succeeds for a normal reader, and a stalled reader on a large reply
+    //    neither blocks another client nor hangs past the write deadline.
+    {
+        const auto big = request(path, "BIG");
+        check(big && *big == big_payload, "large multi-write reply arrives whole via EVFILT_WRITE");
+
+        const auto too_big = request(path, "TOO_BIG");
+        check(too_big && too_big->rfind("ERR reply longer than", 0) == 0,
+              "oversized handler reply is bounded by max_out");
+
+        const Fd slow_reader(raw_connect(path));
+        write_all(slow_reader.get(), "BIG\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto t0 = Clock::now();
+        const auto fast = request(path, "STATUS");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        check(fast && *fast == "OK idle" && ms < 100,
+              "slow reader on large reply does not block healthy client");
+    }
+
+    // 4. Saturation at max_clients: 8 stalled clients pause listener without spinning; 9th client completes once
+    //    slots expire.
+    {
+        std::array<Fd, ClientReactor::max_clients> fillers{
+            Fd(raw_connect(path)), Fd(raw_connect(path)), Fd(raw_connect(path)), Fd(raw_connect(path)),
+            Fd(raw_connect(path)), Fd(raw_connect(path)), Fd(raw_connect(path)), Fd(raw_connect(path)),
+        };
+        (void)fillers;
+        const auto ninth = request(path, "STATUS");
+        check(ninth && *ninth == "OK idle", "9th client is served cleanly after max_clients stalled slots expire");
+    }
+
+    // 5. EVFILT_USER shutdown wakes reactor immediately even while a stalled client is connected.
+    {
+        const Fd stalled_at_exit(raw_connect(path));
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const auto t0 = Clock::now();
+        struct kevent trig {};
+        EV_SET(&trig, kShutdownId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        check(kevent(kq.get(), &trig, 1, nullptr, 0, nullptr) == 0, "trigger reactor shutdown");
+        server.join();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        check(ms < 100, "reactor exits promptly on EVFILT_USER despite stalled client");
+        (void)stalled_at_exit;
+    }
+
+    unlink((path + ".lock").c_str());
+    rmdir(dir.c_str());
+}
 } // namespace
 
 int main() {
@@ -229,7 +384,85 @@ int main() {
         }
         check(timed_out, "receive timeout ends a stalled line");
     }
+    {
+        // Trickle peer: SO_RCVTIMEO (600 ms) is much larger than the overall deadline (120 ms); sending 1 byte
+        // before the deadline must NOT extend the deadline by another full SO_RCVTIMEO.
+        int fds[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+            std::abort();
+        const Fd reader(fds[0]);
+        std::thread trickle([fd = fds[1]] {
+            const Fd writer(fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            try {
+                write_all(writer.get(), "S");
+            } catch (const std::runtime_error &) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        });
+        check(set_timeouts(reader.get(), timeval{0, 600000}, timeval{0, 600000}), "set_timeouts for trickle");
+        const auto start = Clock::now();
+        bool timed_out = false;
+        try {
+            (void)read_line(reader.get(), 4096, start + std::chrono::milliseconds(120));
+        } catch (const std::runtime_error &) {
+            timed_out = true;
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+        shutdown(reader.get(), SHUT_RDWR);
+        trickle.join();
+        check(timed_out && elapsed_ms < 300,
+              "read_line enforces overall deadline against trickle peer despite larger SO_RCVTIMEO");
+    }
+    {
+        // read_line enforces deadline even when SO_RCVTIMEO is unset.
+        int fds[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+            std::abort();
+        const Fd reader(fds[0]), writer(fds[1]);
+        write_all(writer.get(), "partial");
+        const auto start = Clock::now();
+        bool timed_out = false;
+        try {
+            (void)read_line(reader.get(), 4096, start + std::chrono::milliseconds(80));
+        } catch (const std::runtime_error &) {
+            timed_out = true;
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+        check(timed_out && elapsed_ms >= 60 && elapsed_ms < 300,
+              "read_line enforces overall deadline without SO_RCVTIMEO");
+    }
+    {
+        // write_all enforces overall deadline against a slow trickle reader even with larger SO_SNDTIMEO.
+        int fds[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+            std::abort();
+        const Fd reader(fds[0]), writer(fds[1]);
+        check(set_timeouts(writer.get(), timeval{0, 600000}, timeval{0, 600000}), "set_timeouts for write_all trickle");
+        const std::string payload(262144, 'w');
+        std::thread slow_reader([&] {
+            char b = 0;
+            for (int i = 0; i < 6; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (read(reader.get(), &b, 1) <= 0)
+                    break;
+            }
+        });
+        const auto start = Clock::now();
+        bool timed_out = false;
+        try {
+            write_all(writer.get(), payload, start + std::chrono::milliseconds(120));
+        } catch (const std::runtime_error &) {
+            timed_out = true;
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+        shutdown(writer.get(), SHUT_RDWR);
+        slow_reader.join();
+        check(timed_out && elapsed_ms < 300,
+              "write_all enforces overall deadline against slow trickle reader");
+    }
     socket_file_checks();
+    reactor_checks();
     if (failures)
         return EXIT_FAILURE;
     std::puts("ipc-test: all passed");

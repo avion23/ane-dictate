@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -41,6 +43,61 @@ Fd connect_to(const std::string &path, int &error) {
     error = connect(fd.get(), reinterpret_cast<const sockaddr *>(&a), sizeof a) == 0 ? 0 : errno;
     return error ? Fd(-1) : std::move(fd);
 }
+
+// Waits until `fd` is ready for `events`, enforcing both the overall `deadline` and any smaller socket
+// SO_RCVTIMEO/SO_SNDTIMEO so a trickle peer cannot stretch a deadline by resetting per-syscall timeouts.
+bool poll_wait(int fd, short events, Clock::time_point deadline, int sockopt_name) {
+    int64_t sock_ms = 0;
+    timeval tv{0, 0};
+    socklen_t len = sizeof tv;
+    if (getsockopt(fd, SOL_SOCKET, sockopt_name, &tv, &len) == 0 && (tv.tv_sec > 0 || tv.tv_usec > 0))
+        sock_ms = int64_t(tv.tv_sec) * 1000 + (int64_t(tv.tv_usec) + 999) / 1000;
+    for (;;) {
+        int wait_ms = sock_ms > 0 ? int(std::min<int64_t>(sock_ms, INT_MAX)) : -1;
+        if (deadline != Clock::time_point::max()) {
+            const auto now = Clock::now();
+            if (now >= deadline)
+                return false;
+            constexpr auto max_slice = std::chrono::hours(24);
+            const auto rem = (deadline - now > max_slice) ? max_slice : (deadline - now);
+            const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(rem).count();
+            const int64_t rem_ms = std::max<int64_t>(1, (rem_us + 999) / 1000);
+            const int clamped = int(std::min<int64_t>(rem_ms, INT_MAX));
+            wait_ms = (wait_ms < 0) ? clamped : std::min(wait_ms, clamped);
+        }
+        struct pollfd pfd {
+            fd, events, 0
+        };
+        const int rc = ::poll(&pfd, 1, wait_ms);
+        if (rc < 0 && errno == EINTR)
+            continue;
+        if (rc < 0)
+            throw system_error("poll");
+        return rc > 0;
+    }
+}
+
+struct ScopedNonBlock {
+    int fd = -1;
+    int saved_flags = -1;
+    bool active = false;
+
+    ScopedNonBlock(int f, bool enable) noexcept : fd(f) {
+        if (!enable || fd < 0)
+            return;
+        const int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0 && (fl & O_NONBLOCK) == 0 && fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0) {
+            saved_flags = fl;
+            active = true;
+        }
+    }
+    ScopedNonBlock(const ScopedNonBlock &) = delete;
+    ScopedNonBlock &operator=(const ScopedNonBlock &) = delete;
+    ~ScopedNonBlock() {
+        if (active)
+            (void)fcntl(fd, F_SETFL, saved_flags);
+    }
+};
 } // namespace
 
 std::runtime_error system_error(const std::string &what) {
@@ -58,10 +115,17 @@ std::string default_socket() {
     return path + "ane-dictate.sock";
 }
 
-void write_all(int fd, std::string_view s) {
+void write_all(int fd, std::string_view s, Clock::time_point deadline) {
+    // On macOS XNU AF_UNIX SOCK_STREAM, send(..., MSG_DONTWAIT) can still block on large writes;
+    // temporarily enabling O_NONBLOCK ensures write() never stalls past `deadline`.
+    const ScopedNonBlock nonblock(fd, deadline != Clock::time_point::max());
     while (!s.empty()) {
-        const auto n = write(fd, s.data(), s.size());
+        if (!poll_wait(fd, POLLOUT, deadline, SO_SNDTIMEO))
+            throw std::runtime_error("timed out writing to socket");
+        const ssize_t n = ::write(fd, s.data(), s.size());
         if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
             continue;
         if (n <= 0)
             throw system_error("write");
@@ -74,13 +138,13 @@ std::optional<std::string> read_line(int fd, size_t max_line, Clock::time_point 
     std::string line;
     char buffer[4096];
     while (line.size() < max_line) {
-        if (Clock::now() > deadline)
+        if (!poll_wait(fd, POLLIN, deadline, SO_RCVTIMEO))
             throw std::runtime_error("timed out waiting for a complete line");
         const auto n = read(fd, buffer, std::min(sizeof buffer, max_line - line.size()));
         if (n < 0 && errno == EINTR)
             continue;
-        if (n < 0 && errno == EAGAIN)
-            throw std::runtime_error("timed out waiting for a complete line");
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
         if (n < 0)
             throw system_error("read");
         if (n == 0 && line.empty())
@@ -155,10 +219,254 @@ std::optional<std::string> request(const std::string &socket, const std::string 
         throw std::runtime_error(socket + ": " + std::strerror(error));
     if (!set_timeouts(fd.get(), reply_timeout, io_timeout))
         throw system_error("setsockopt");
-    write_all(fd.get(), line + "\n");
+    const auto send_deadline =
+        Clock::now() + std::chrono::seconds(io_timeout.tv_sec) + std::chrono::microseconds(io_timeout.tv_usec);
+    write_all(fd.get(), line + "\n", send_deadline);
     auto reply = read_line(fd.get(), max_reply, Clock::now() + std::chrono::seconds(reply_timeout.tv_sec));
     if (!reply)
         throw std::runtime_error(socket + ": daemon closed the connection without a reply");
     return reply;
+}
+
+ClientReactor::ClientReactor(int kq_fd, int listener_fd, Handler handler, Clock::duration timeout, size_t max_line,
+                             size_t max_out)
+    : kq_fd_(kq_fd), listener_fd_(listener_fd), handler_(std::move(handler)), timeout_(timeout), max_line_(max_line),
+      max_out_(max_out) {}
+
+ClientReactor::~ClientReactor() {
+    for (Slot &slot : slots_) {
+        if (slot.phase != Phase::empty)
+            close_slot(slot);
+    }
+}
+
+ClientReactor::Slot *ClientReactor::find_slot(int fd) noexcept {
+    if (fd < 0)
+        return nullptr;
+    for (Slot &slot : slots_) {
+        if (slot.phase != Phase::empty && slot.fd.get() == fd)
+            return &slot;
+    }
+    return nullptr;
+}
+
+ClientReactor::Slot *ClientReactor::allocate_slot() noexcept {
+    for (Slot &slot : slots_) {
+        if (slot.phase == Phase::empty)
+            return &slot;
+    }
+    return nullptr;
+}
+
+void ClientReactor::set_listener_enabled(bool enable) noexcept {
+    if (kq_fd_ < 0 || listener_fd_ < 0)
+        return;
+    struct kevent ev {};
+    EV_SET(&ev, listener_fd_, EVFILT_READ, enable ? EV_ENABLE : EV_DISABLE, 0, 0, nullptr);
+    (void)kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr);
+    listener_paused_ = !enable;
+}
+
+void ClientReactor::arm_filter(int fd, int16_t filter, uint16_t flags) const noexcept {
+    if (kq_fd_ < 0 || fd < 0)
+        return;
+    struct kevent ev {};
+    EV_SET(&ev, fd, filter, flags, 0, 0, nullptr);
+    (void)kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr);
+}
+
+void ClientReactor::close_slot(Slot &slot) noexcept {
+    if (slot.phase == Phase::empty)
+        return;
+    slot.fd.reset();
+    slot.phase = Phase::empty;
+    slot.rx.clear();
+    std::string{}.swap(slot.tx);
+    slot.tx_off = 0;
+    slot.deadline = {};
+    if (active_count_ > 0)
+        --active_count_;
+    if (listener_paused_ && active_count_ < max_clients)
+        set_listener_enabled(true);
+}
+
+const struct timespec *ClientReactor::next_timeout(struct timespec &ts) const noexcept {
+    if (active_count_ == 0)
+        return nullptr;
+    Clock::time_point earliest = Clock::time_point::max();
+    for (const Slot &slot : slots_) {
+        if (slot.phase != Phase::empty && slot.deadline < earliest)
+            earliest = slot.deadline;
+    }
+    if (earliest == Clock::time_point::max())
+        return nullptr;
+    const auto now = Clock::now();
+    if (earliest <= now) {
+        ts.tv_sec = 0;
+        ts.tv_nsec = 0;
+        return &ts;
+    }
+    constexpr auto max_slice = std::chrono::hours(24);
+    const auto rem = (earliest - now > max_slice) ? max_slice : (earliest - now);
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(rem).count();
+    ts.tv_sec = static_cast<decltype(ts.tv_sec)>(ns / 1000000000LL);
+    ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(ns % 1000000000LL);
+    return &ts;
+}
+
+void ClientReactor::accept_available() {
+    while (active_count_ < max_clients) {
+        Fd client(accept(listener_fd_, nullptr, nullptr));
+        if (client.get() < 0) {
+            if (errno == EINTR || errno == ECONNABORTED)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            std::fprintf(stderr, "ane-dictate: accept: %s\n", std::strerror(errno));
+            break;
+        }
+        const int cflags = fcntl(client.get(), F_GETFL, 0);
+        if (cflags < 0 || ((cflags & O_NONBLOCK) == 0 && fcntl(client.get(), F_SETFL, cflags | O_NONBLOCK) != 0))
+            continue;
+        (void)fcntl(client.get(), F_SETFD, FD_CLOEXEC);
+        const int nosigpipe = 1;
+        (void)setsockopt(client.get(), SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof nosigpipe);
+
+        uid_t uid = 0;
+        gid_t gid = 0;
+        if (getpeereid(client.get(), &uid, &gid) != 0)
+            continue;
+
+        Slot *slot = allocate_slot();
+        if (!slot)
+            break;
+        slot->fd.reset(client.release());
+        ++active_count_;
+        if (uid != getuid()) {
+            begin_write(*slot, "ERR peer is not the daemon's user");
+            continue;
+        }
+        slot->phase = Phase::reading;
+        slot->rx.clear();
+        slot->tx.clear();
+        slot->tx_off = 0;
+        slot->deadline = Clock::now() + timeout_;
+        struct kevent ev {};
+        EV_SET(&ev, slot->fd.get(), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+        if (kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr) != 0) {
+            close_slot(*slot);
+            continue;
+        }
+    }
+    if (active_count_ >= max_clients && !listener_paused_)
+        set_listener_enabled(false);
+}
+
+void ClientReactor::begin_write(Slot &slot, std::string reply) {
+    std::replace(reply.begin(), reply.end(), '\n', ' ');
+    if (max_out_ > 0 && reply.size() >= max_out_)
+        reply = "ERR reply longer than " + std::to_string(max_out_) + " bytes";
+    reply.push_back('\n');
+    slot.phase = Phase::writing;
+    slot.tx = std::move(reply);
+    slot.tx_off = 0;
+    slot.deadline = Clock::now() + timeout_;
+    on_writable(slot);
+    if (slot.phase == Phase::writing) {
+        struct kevent ev {};
+        EV_SET(&ev, slot.fd.get(), EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+        if (kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr) != 0)
+            close_slot(slot);
+    }
+}
+
+void ClientReactor::on_readable(Slot &slot) {
+    if (slot.phase != Phase::reading)
+        return;
+    char buf[4096];
+    for (;;) {
+        const size_t space = max_line_ > slot.rx.size() ? max_line_ - slot.rx.size() : 0;
+        if (space == 0) {
+            arm_filter(slot.fd.get(), EVFILT_READ, EV_DELETE);
+            slot.rx.clear();
+            begin_write(slot, "ERR line longer than " + std::to_string(max_line_) + " bytes");
+            return;
+        }
+        const ssize_t n = ::read(slot.fd.get(), buf, std::min(sizeof buf, space));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (n <= 0) {
+            close_slot(slot);
+            return;
+        }
+        const char *const end = std::find(buf, buf + n, '\n');
+        slot.rx.append(buf, size_t(end - buf));
+        if (end != buf + n) {
+            arm_filter(slot.fd.get(), EVFILT_READ, EV_DELETE);
+            std::string reply;
+            try {
+                reply = handler_(slot.rx);
+            } catch (const std::exception &e) {
+                reply = std::string("ERR ") + e.what();
+            }
+            slot.rx.clear();
+            begin_write(slot, std::move(reply));
+            return;
+        }
+        if (slot.rx.size() >= max_line_) {
+            arm_filter(slot.fd.get(), EVFILT_READ, EV_DELETE);
+            slot.rx.clear();
+            begin_write(slot, "ERR line longer than " + std::to_string(max_line_) + " bytes");
+            return;
+        }
+    }
+}
+
+void ClientReactor::on_writable(Slot &slot) {
+    if (slot.phase != Phase::writing)
+        return;
+    while (slot.tx_off < slot.tx.size()) {
+        const ssize_t n = ::write(slot.fd.get(), slot.tx.data() + slot.tx_off, slot.tx.size() - slot.tx_off);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (n <= 0) {
+            std::fprintf(stderr, "ane-dictate: reply: write: %s\n", std::strerror(n < 0 ? errno : EPIPE));
+            close_slot(slot);
+            return;
+        }
+        slot.tx_off += size_t(n);
+    }
+    close_slot(slot);
+}
+
+void ClientReactor::handle_event(int fd, int16_t filter) {
+    Slot *slot = find_slot(fd);
+    if (!slot)
+        return;
+    switch (slot->phase) {
+    case Phase::empty:
+        return;
+    case Phase::reading:
+        if (filter == EVFILT_READ)
+            on_readable(*slot);
+        return;
+    case Phase::writing:
+        if (filter == EVFILT_WRITE)
+            on_writable(*slot);
+        return;
+    }
+}
+
+void ClientReactor::expire_timed_out(Clock::time_point now) {
+    if (active_count_ == 0)
+        return;
+    for (Slot &slot : slots_) {
+        if (slot.phase != Phase::empty && now >= slot.deadline)
+            close_slot(slot);
+    }
 }
 } // namespace dictate::ipc

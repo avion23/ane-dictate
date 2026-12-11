@@ -33,15 +33,11 @@
 
 namespace dictate {
 namespace {
+using ipc::ClientReactor;
 using ipc::Clock;
 using ipc::Fd;
 using ipc::Listener;
-using ipc::io_timeout;
-using ipc::max_request;
-using ipc::read_line;
-using ipc::set_timeouts;
 using ipc::system_error;
-using ipc::write_all;
 
 constexpr int signals[] = {SIGINT, SIGTERM};
 constexpr uintptr_t shutdown_event_ident = 1;
@@ -567,8 +563,8 @@ struct Daemon {
             if (path.empty() || path[0] != '/')
                 throw std::runtime_error("TRANSCRIBE needs an absolute WAV path");
             // Read the file on the socket thread so disk I/O never stalls live dictation.
-            const auto samples = read_wav(std::string(path));
-            return actor.call(SocketCall::Kind::transcribe, lang, {}, samples);
+            auto samples = read_wav(std::string(path));
+            return actor.call(SocketCall::Kind::transcribe, lang, {}, std::move(samples));
         }
         if (command == "START")
             return actor.call(SocketCall::Kind::start);
@@ -579,43 +575,6 @@ struct Daemon {
         if (command == "RELOAD_VOCAB")
             return actor.call(SocketCall::Kind::reload_vocab, engine.language, std::string(rest));
         throw std::runtime_error("unknown command '" + std::string(command) + "'");
-    }
-
-    void serve_client(int listener) {
-        Fd client(accept(listener, nullptr, nullptr));
-        if (client.get() < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED || errno == EINTR)
-                return;
-            std::fprintf(stderr, "ane-dictate: accept: %s\n", std::strerror(errno));
-            return;
-        }
-        // macOS inherits O_NONBLOCK from the listening socket; restore blocking mode so SO_RCVTIMEO/SO_SNDTIMEO
-        // govern client I/O instead of causing immediate EAGAIN failures in read_line()/write_all().
-        const int cflags = fcntl(client.get(), F_GETFL, 0);
-        if (cflags < 0 || ((cflags & O_NONBLOCK) != 0 && fcntl(client.get(), F_SETFL, cflags & ~O_NONBLOCK) != 0))
-            return;
-        uid_t uid = 0;
-        gid_t gid = 0;
-        // getpeereid fails only for a peer that already hung up.
-        if (getpeereid(client.get(), &uid, &gid) != 0 || !set_timeouts(client.get(), io_timeout, io_timeout))
-            return;
-        std::string reply;
-        try {
-            if (uid != getuid())
-                throw std::runtime_error("peer is not the daemon's user");
-            const auto line = read_line(client.get(), max_request, Clock::now() + std::chrono::seconds(io_timeout.tv_sec));
-            if (!line)
-                return;
-            reply = handle(*line);
-        } catch (const std::exception &e) {
-            reply = std::string("ERR ") + e.what();
-        }
-        std::replace(reply.begin(), reply.end(), '\n', ' ');
-        try {
-            write_all(client.get(), reply + "\n");
-        } catch (const std::exception &e) {
-            std::fprintf(stderr, "ane-dictate: reply: %s\n", e.what());
-        }
     }
 };
 } // namespace
@@ -662,23 +621,40 @@ void serve(const ServeOptions &options) {
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
     Engine engine{*transcriber, recorder, options.language, options.vocab};
     const auto run_server = [&](Daemon &daemon) {
+        ClientReactor reactor(events.get(), listener.fd(),
+                              [&](std::string_view line) { return daemon.handle(line); });
+        struct kevent batch[16];
         for (;;) {
-            struct kevent event {};
-            const int n = kevent(events.get(), nullptr, 0, &event, 1, nullptr);
-            if (n < 0 && errno == EINTR)
+            struct timespec ts {};
+            const struct timespec *timeout = reactor.next_timeout(ts);
+            const int n = kevent(events.get(), nullptr, 0, batch, 16, timeout);
+            if (n < 0 && errno == EINTR) {
+                reactor.expire_timed_out();
                 continue;
+            }
             if (n < 0)
                 throw system_error("kevent");
-            if (event.filter == EVFILT_SIGNAL) {
-                std::fprintf(stderr, "ane-dictate: %s, shutting down\n", strsignal(int(event.ident)));
-                return;
+            for (int i = 0; i < n; ++i) {
+                if (batch[i].filter == EVFILT_SIGNAL) {
+                    std::fprintf(stderr, "ane-dictate: %s, shutting down\n", strsignal(int(batch[i].ident)));
+                    return;
+                }
+                if (batch[i].filter == EVFILT_USER && batch[i].ident == shutdown_event_ident) {
+                    std::fputs("ane-dictate: main loop exited, shutting down\n", stderr);
+                    return;
+                }
             }
-            if (event.filter == EVFILT_USER && event.ident == shutdown_event_ident) {
-                std::fputs("ane-dictate: main loop exited, shutting down\n", stderr);
-                return;
+            bool listener_ready = false;
+            for (int i = 0; i < n; ++i) {
+                if (batch[i].filter == EVFILT_READ && int(batch[i].ident) == listener.fd()) {
+                    listener_ready = true;
+                } else if (batch[i].filter == EVFILT_READ || batch[i].filter == EVFILT_WRITE) {
+                    reactor.handle_event(int(batch[i].ident), batch[i].filter);
+                }
             }
-            if (event.filter == EVFILT_READ && int(event.ident) == listener.fd())
-                daemon.serve_client(listener.fd());
+            if (listener_ready)
+                reactor.accept_available();
+            reactor.expire_timed_out();
         }
     };
     if (!options.hotkeys) {
@@ -697,7 +673,11 @@ void serve(const ServeOptions &options) {
         }
     } clear_level{recorder};
     recorder.set_level_callback(
-        +[](void *ctx, float rms) noexcept DICTATE_NONBLOCKING { static_cast<Hud *>(ctx)->set_level(rms); }, &hud);
+        +[](void *ctx, float rms) noexcept DICTATE_NONBLOCKING {
+            if (ctx)
+                static_cast<Hud *>(ctx)->set_level(rms);
+        },
+        &hud);
     EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, wake);
     Hotkeys hotkeys([mailbox = actor.mailbox(), &engine](Hotkey key) {
         switch (key) {
