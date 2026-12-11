@@ -61,12 +61,17 @@ class LaneTeam {
         size_t active_lanes = 0;
     };
 
+    struct alignas(128) DoneSlot {
+        std::atomic<uint64_t> gen{0};
+    };
+
     void worker_loop(size_t lane_id);
 
     Task task_{};
     alignas(128) std::atomic<uint64_t> gen_{0};
-    alignas(128) std::atomic<size_t> done_{0};
     alignas(128) std::atomic<bool> stop_{false};
+    std::array<DoneSlot, max_team_lanes> done_{};
+    uint64_t next_gen_ = 0;
     size_t n_lanes_ = 1;
     uint64_t spin_ticks_ = 0;
     uint64_t idle_ramp_ticks_ = 0;

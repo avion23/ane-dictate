@@ -143,15 +143,36 @@ int main() {
     verify_shape(4099, 512, true, 6);  // parallel, bias, rows not a multiple of the lanes or of 4
     verify_shape(4099, 512, false, 3); // parallel without bias
     verify_shape(4096, 512, true, 0);  // exactly 2^21 weights; lanes == 0 means one
-    verify_shape(131, 1024, false, 6); // >= 1024 cols sequential-stream R1 path
+    verify_shape(131, 1024, false, 6); // >= 1024 cols 2-row NEON SDOT path + odd tail row
+    verify_shape(131, 1040, true, 6);  // >= 1024 cols with 16-col tail and bias
+    verify_shape(131, 1104, true, 1);  // >= 1024 cols with 64 + 16 tail, inline
+    verify_shape(2051, 1024, false, 6); // coarse stream_chunk_rows (> 2048 rows) + odd tail
     verify_tiny_peak();
 
     verify_gemm(13, 16, 1, false, 1);
     verify_gemm(17, 64, 2, true, 1);
     verify_gemm(35, 80, 4, false, 4);
-    verify_gemm(67, 128, 6, true, 6);    // 6-token prefill tile + row tail
-    verify_gemm(129, 1024, 7, false, 6); // 6 + 1 remainder with cols >= 1024 R1 path
-    verify_gemm(257, 256, 55, true, 6);  // > 48 batch_blk with parallel lanes + zero vector inside batch
-    verify_gemm(256, 256, 6, false, 0);  // lanes == 0 means one
+    verify_gemm(67, 128, 6, true, 6);     // 6-token prefill tile + row tail
+    verify_gemm(129, 1024, 7, false, 6);  // 6 + 1 remainder with cols >= 1024 path
+    verify_gemm(257, 256, 55, true, 6);   // > 48 batch_blk with parallel lanes + zero vector inside batch
+    verify_gemm(71, 768, 103, false, 6);  // cols=768 adaptive batch_blk=96 boundary + row_blk=32 + zero vector
+    verify_gemm(71, 768, 103, true, 1);   // single-threaded row_blk=32 + batch_blk=96 with bias
+    verify_gemm(67, 1280, 55, false, 6);  // Cohere 2.0B cross_kv cols=1280 (> batch_blk=48) + row tail
+    verify_gemm(256, 256, 6, false, 0);   // lanes == 0 means one
+
+    // Verify LaneTeam per-lane done generation tracking across varying active_lanes counts.
+    {
+        dictate::simd::LaneTeam team(6);
+        std::vector<int> hits(6, 0);
+        for (size_t active : {size_t(1), size_t(2), size_t(6), size_t(3), size_t(6)}) {
+            std::fill(hits.begin(), hits.end(), 0);
+            auto fn = [](void *ctx, size_t lane) {
+                (*static_cast<std::vector<int> *>(ctx))[lane] += 1;
+            };
+            team.parallel_for(active, fn, &hits);
+            for (size_t l = 0; l < 6; ++l)
+                check(hits[l] == (l < active ? 1 : 0), "LaneTeam active_lanes dispatch exactness");
+        }
+    }
     return 0;
 }
