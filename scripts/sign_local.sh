@@ -32,11 +32,11 @@ resolve_identity_hash() {
     local want="$1"
     local listing
     listing="$(security find-identity -p codesigning "${KEYCHAIN}" 2>/dev/null)" || return 1
-    python3 - "${want}" <<'PY' <<<"${listing}"
+    python3 -c '
 import re, sys
 
 want = sys.argv[1]
-line_re = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"(.*)$')
+line_re = re.compile(r"^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+\"([^\"]+)\"(.*)$")
 matches = []
 for line in sys.stdin:
     m = line_re.match(line)
@@ -66,10 +66,10 @@ if len(valid_only) == 1:
     sys.exit(0)
 
 hashes = ", ".join(sorted(unique.keys()))
-print(f"Ambiguous Code Signing identity '{want}' ({len(unique)} certificates: {hashes}). "
+print(f"Ambiguous Code Signing identity {want!r} ({len(unique)} certificates: {hashes}). "
       "Set ANE_DICTATE_SIGN_IDENTITY to the desired 40-hex SHA-1 hash.", file=sys.stderr)
 sys.exit(2)
-PY
+' "${want}" <<<"${listing}"
 }
 
 first_valid_apple_dev_identity() {
