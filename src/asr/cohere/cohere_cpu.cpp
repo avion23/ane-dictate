@@ -871,21 +871,13 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
         }
         best_logit = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
     }
-    for (; v < n_vocab; ++v)
-        best_logit = std::max(best_logit, logits[v]);
+    for (; v < n_vocab; ++v) {
+        if (std::isnan(logits[v]) || logits[v] > best_logit)
+            best_logit = logits[v];
+    }
 
     if (!std::isfinite(best_logit)) {
-        out.best_id = 0;
-        out.best_logit = logits[0];
-        for (int i = 1; i < n_vocab; ++i) {
-            if (logits[i] > out.best_logit) {
-                out.second_logit = out.best_logit;
-                out.best_logit = logits[i];
-                out.best_id = i;
-            } else if (logits[i] > out.second_logit) {
-                out.second_logit = logits[i];
-            }
-        }
+        out.best_logit = best_logit;
         return out;
     }
 
@@ -1537,8 +1529,9 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     }
     std::copy_n(sc.pf_x.data() + size_t(prompt_len - 1) * size_t(d_dec), d_dec, sc.cur_x.data());
 
-    // 2b. Autoregressive greedy decode (pos = prompt_len - 1 emits the first generated token from prefill state).
-    for (int pos = prompt_len - 1; pos < max_pos; ++pos) {
+    // 2b. Autoregressive greedy decode (pos = prompt_len - 1 emits the first generated token from prefill state;
+    // running up to max_pos - 2 yields at most max_gen steps so step < max_gen always holds for sc.token_attn).
+    for (int pos = prompt_len - 1; pos < max_pos - 1; ++pos) {
         if (pos >= prompt_len) {
             const int tok_id = sc.history[size_t(pos)];
             lookup_embedding(tok_id, sc.cur_x.data());
@@ -1611,6 +1604,8 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         team.gemv8(lm_head, sc.q_buf.data(), s_out, sc.logits.data());
 
         const LogitSummary ls = summarize_logits_neon(sc.logits.data(), n_vocab);
+        if (!std::isfinite(ls.best_logit))
+            throw std::runtime_error("cohere: non-finite decoder logits");
         if (ls.best_id == vocab.eos_id || ls.best_id == vocab.nospeech_id)
             break;
 
@@ -1624,33 +1619,43 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         sc.gen_margins.push_back(std::clamp(p1 - p2, 0.f, 1.f));
         sc.history.push_back(ls.best_id);
 
-        // Guard against degenerate 4-gram repetition loops on unvoiced noise.
-        const size_t h_sz = sc.history.size();
-        if (h_sz >= size_t(prompt_len) + 16) {
-            bool loop4 = true;
-            for (size_t off = 0; off < 12; ++off) {
-                if (sc.history[h_sz - 1 - off] != sc.history[h_sz - 5 - off]) {
-                    loop4 = false;
+        // Guard against degenerate periodic repetition loops (periods 1..8) within generated tokens.
+        const size_t g_sz = sc.gen_ids.size();
+        bool rep_loop = false;
+        for (size_t p = 1; p <= 8; ++p) {
+            const size_t reps = p <= 4 ? 4 : 3;
+            const size_t span = reps * p;
+            if (g_sz < span)
+                continue;
+            const size_t cmp = (reps - 1) * p;
+            bool match = true;
+            for (size_t off = 0; off < cmp; ++off) {
+                if (sc.gen_ids[g_sz - 1 - off] != sc.gen_ids[g_sz - 1 - p - off]) {
+                    match = false;
                     break;
                 }
             }
-            if (loop4) {
-                const size_t trimmed = sc.gen_ids.size() >= 12 ? sc.gen_ids.size() - 12 : 0;
+            if (match) {
+                const size_t trimmed = g_sz - cmp;
                 sc.gen_ids.resize(trimmed);
                 sc.gen_probs.resize(trimmed);
                 sc.gen_margins.resize(trimmed);
+                rep_loop = true;
                 break;
             }
         }
+        if (rep_loop)
+            break;
     }
 
-    // 3. Group decoded bytes into whitespace-delimited words, referencing onset cross-attention by step index.
+    // 3. Group decoded bytes into whitespace-delimited words, referencing onset/last cross-attention by step index.
     struct RawWord {
         std::string text;
         double log_prob_sum = 0.0;
         size_t n_toks = 0;
         float min_margin = 1.f;
         int onset_step = -1;
+        int last_step = -1;
     };
     std::vector<RawWord> raw_words;
     RawWord cur_word{};
@@ -1680,6 +1685,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                     in_word = true;
                     cur_word.onset_step = int(step);
                 }
+                cur_word.last_step = int(step);
                 cur_word.text += ch;
                 if (!tok_recorded) {
                     cur_word.log_prob_sum += std::log(double(std::max(gprob, 1e-6f)));
@@ -1703,7 +1709,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
 
     const auto onset_at = [&](size_t wi, int f) -> float {
         const int st_idx = raw_words[wi].onset_step;
-        if (st_idx < 0 || f < 0 || f >= valid_t)
+        if (st_idx < 0 || size_t(st_idx) >= sc.gen_ids.size() || f < 0 || f >= valid_t)
             return 0.f;
         return sc.token_attn[size_t(st_idx) * size_t(valid_t) + size_t(f)];
     };
@@ -1752,9 +1758,21 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             const size_t next_s = std::min(n_samples, size_t(std::max(sc.onset_f[wi], sc.onset_f[wi + 1])) * frame_samples);
             end_s = std::max(std::min(n_samples, start_s + frame_samples / 2), next_s);
         } else {
+            int peak_f = std::max(0, sc.onset_f[wi]);
+            if (rw.last_step >= 0 && size_t(rw.last_step) < sc.gen_ids.size() && peak_f < f_cap) {
+                const float *attn = sc.token_attn.data() + size_t(rw.last_step) * size_t(valid_t);
+                float best_a = attn[size_t(peak_f)];
+                for (int f = peak_f + 1; f < f_cap; ++f) {
+                    if (attn[size_t(f)] > best_a) {
+                        best_a = attn[size_t(f)];
+                        peak_f = f;
+                    }
+                }
+            }
+            const size_t peak_end = std::min(n_samples, size_t(peak_f + 2) * frame_samples);
             const size_t span_frames = std::max<size_t>(2, std::min<size_t>(6, rw.n_toks + 1));
-            end_s = std::min(n_samples, start_s + span_frames * frame_samples);
-            end_s = std::max(end_s, std::min(n_samples, start_s + frame_samples / 2));
+            const size_t fallback_end = std::min(n_samples, start_s + span_frames * frame_samples);
+            end_s = std::max({peak_end, fallback_end, std::min(n_samples, start_s + frame_samples / 2)});
         }
         words.push_back(Word{rw.text, start_s, end_s, std::clamp(conf, 0.f, 1.f), std::clamp(rw.min_margin, 0.f, 1.f)});
     }
@@ -1788,6 +1806,21 @@ size_t CohereDecoder::total_weight_bytes() const {
 }
 
 CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVocab vocab) {
+    const int d_dec = vocab.dec_hidden;
+    const int d_enc = vocab.enc_hidden;
+    const int qh = vocab.dec_q_heads;
+    const int kvh = vocab.dec_kv_heads;
+    const int hd = vocab.dec_head_dim;
+    const int ffn = vocab.dec_ffn;
+    const int n_voc = vocab.dec_vocab;
+
+    if (d_dec <= 0 || d_dec % 16 != 0 || d_enc <= 0 || d_enc % 16 != 0 || ffn <= 0 || ffn % 16 != 0)
+        throw std::runtime_error("cohere: dec_hidden, enc_hidden, and dec_ffn must be positive multiples of 16");
+    if (qh <= 0 || kvh <= 0 || hd <= 0 || hd % 2 != 0 || qh % kvh != 0 || int64_t(qh) * int64_t(hd) != int64_t(d_dec))
+        throw std::runtime_error("cohere: invalid decoder head geometry (require qh % kvh == 0, qh * hd == d_dec)");
+    if (vocab.dec_layers <= 0 || n_voc <= 0)
+        throw std::runtime_error("cohere: dec_layers and dec_vocab must be positive");
+
     ane_io::SafetensorsFile st(safetensors_path);
 
     auto fb = st.take_f32("mel.filters", {mels, bins});
@@ -1817,18 +1850,13 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     sub.out_b = st.take_f32("sub.out.b", {vocab.enc_hidden});
 
     CohereDecoder dec{};
-    const int d_dec = vocab.dec_hidden;
-    const int d_enc = vocab.enc_hidden;
-    const int qh = vocab.dec_q_heads;
-    const int kvh = vocab.dec_kv_heads;
-    const int hd = vocab.dec_head_dim;
-    const int ffn = vocab.dec_ffn;
-    const int n_voc = vocab.dec_vocab;
 
     // Supports both v2 pre-quantized Matrix8 (I8 + F32 scales + FP32 special override table, zero load-time widening)
     // and legacy v1 F16 bundles; both schemas enforce strict st.check_consumed().
     const bool is_v2 = st.contains("dec.lm_head.q");
     const auto take_matrix8 = [&](const std::string &base, int rows, int cols) -> simd::Matrix8 {
+        if (rows <= 0 || cols <= 0 || cols % 16 != 0)
+            throw std::runtime_error("cohere: invalid Matrix8 shape for " + base);
         if (is_v2) {
             simd::Matrix8 m{};
             m.rows = size_t(rows);
@@ -1836,8 +1864,8 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
             m.w = st.take_i8(base + ".q", {rows, cols});
             m.scale = st.take_f32(base + ".scale", {rows});
             for (float s : m.scale) {
-                if (s < 0.f)
-                    throw std::runtime_error("cohere: negative Matrix8 scale in " + base);
+                if (!std::isfinite(s) || s < 0.f)
+                    throw std::runtime_error("cohere: invalid Matrix8 scale in " + base);
             }
             return m;
         }

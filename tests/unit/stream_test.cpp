@@ -1057,7 +1057,21 @@ int main() {
         expect(stop(len, good, 6), " f g.", "stop: a final transcript without the last word does not swallow it");
         expect(stop(len, good, 5), " f g.", "stop: nor does one that ends with the typed words");
         expect(stop(len, good, 0), " f g.", "stop: nor an empty one");
-        expect(stop(len + 1600, good, 6), " f g.", "stop: 100 ms more audio is no new speech");
+        expect(stop(len + 1600, good, 6), " f", "stop: 100 ms of active speech is new speech and final transcript is believed");
+        {
+            // 100 ms of trailing silence after g. ended is no new speech: held word survives omission.
+            std::vector<float> quiet_after = audio;
+            std::fill(quiet_after.begin() + 46000, quiet_after.end(), 0.f);
+            LiveStream ls;
+            std::string settled;
+            ls.plan_tick(quiet_after.data(), len, settled);
+            ls.apply_words(quiet_after.data(), len, good, 2);
+            expect(ls.apply_words(quiet_after.data(), len, good, 2), "a b c d e", "stop quiet tail: agreed prefix");
+            std::vector<Word> short_final(good.begin(), good.begin() + 6);
+            const auto last = ls.finish_with(quiet_after.data(), len + 1600,
+                                             [&](const std::vector<float> &, LiveStream::Pass) { return short_final; });
+            expect(last.typed, " f g.", "stop: 100 ms of silent audio is no new speech");
+        }
         std::vector<Word> revised = good;
         revised[5].text = "eff";
         expect(stop(len, revised, 6), " eff", "stop: a final transcript that replaces a held word is a revision");
@@ -1880,6 +1894,37 @@ int main() {
                "finish_with collapse: repairs collapsed prefix so 'new' is never dropped");
         expect(fin.words.back().end_sample <= tail_len ? "clamped" : "overshoot", "clamped",
                "finish_with collapse: clamps pad-overshoot end_sample to tail_len");
+    }
+
+    {
+        // unheard_quiet(): a short (< 150 ms gate_span) speech onset after the last evaluated word pause must NOT be
+        // treated as quiet, while unheard == 0 or a short silent tail still skips redundant finish ASR.
+        const size_t sr = stream_rate;
+        // 1.0 s speech, 0.65 s pause (word_pause reached at 1.65 s), then 0.10 s (< 150 ms) new speech.
+        const size_t eval_end = sr * 165 / 100;
+        const size_t short_unheard = sr * 10 / 100; // 100 ms < 150 ms gate_span
+        std::vector<float> silent_tail(eval_end + short_unheard, 0.f);
+        for (size_t i = sr * 2 / 10; i < sr; ++i)
+            silent_tail[i] = 0.15f * std::sin(2.0f * 3.1415926f * 600.0f * float(i) / float(sr));
+        std::vector<float> speech_tail = silent_tail;
+        for (size_t i = eval_end; i < eval_end + short_unheard; ++i)
+            speech_tail[i] = 0.15f * std::sin(2.0f * 3.1415926f * 600.0f * float(i) / float(sr));
+
+        LiveStream ls;
+        std::string settled;
+        const std::vector<Word> w{{"hello.", sr * 2 / 10, sr, 0.95f, 0.90f}};
+        (void)ls.plan_tick(silent_tail.data(), sr, settled);
+        (void)ls.apply_words(silent_tail.data(), sr, w, 2);
+        const auto pause_plan = ls.plan_tick(silent_tail.data(), eval_end, settled);
+        expect(pause_plan.action == LiveStream::Action::run_words && pause_plan.hold_words == 0 ? "pause" : "other",
+               "pause", "unheard_quiet: word pause commits pending");
+        expect(ls.apply_words(silent_tail.data(), eval_end, w, 0), "hello", "unheard_quiet: pending cleared");
+        expect(ls.needs_finish_asr(silent_tail.data(), eval_end) ? "yes" : "no", "no",
+               "unheard_quiet: unheard == 0 skips finish ASR");
+        expect(ls.needs_finish_asr(silent_tail.data(), silent_tail.size()) ? "yes" : "no", "no",
+               "unheard_quiet: 100 ms silent tail skips finish ASR");
+        expect(ls.needs_finish_asr(speech_tail.data(), speech_tail.size()) ? "yes" : "no", "yes",
+               "unheard_quiet: 100 ms (< 150 ms gate_span) speech onset triggers finish ASR");
     }
 
     if (failures)

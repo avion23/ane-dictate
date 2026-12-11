@@ -727,7 +727,13 @@ bool LiveStream::unheard_quiet(const float *window, size_t window_len) const {
         return rest_quiet(window, window_len);
     const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
     const size_t unheard = window_len - eval_rel;
-    return unheard < gate_span || is_silent(window + eval_rel, unheard) || trailing_silence(window, window_len, unheard);
+    if (unheard == 0)
+        return true;
+    constexpr size_t overlap = stream_rate * 8 / 100;
+    const size_t from = std::min(eval_rel > overlap ? eval_rel - overlap : 0,
+                                 window_len > gate_span ? window_len - gate_span : 0);
+    const size_t span = window_len - from;
+    return is_silent(window + from, span) || trailing_silence(window, window_len, span);
 }
 
 void LiveStream::settle(const float *window, size_t window_len, std::string &settled_text) {

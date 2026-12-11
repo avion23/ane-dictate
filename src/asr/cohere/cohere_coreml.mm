@@ -53,6 +53,16 @@ struct CohereResolvedPaths {
     fs::path vocab_path;
 };
 
+size_t expected_stage_count(int enc_layers) {
+    if (enc_layers <= 0)
+        throw std::runtime_error("cohere-coreml: invalid enc_layers=" + std::to_string(enc_layers));
+    constexpr int max_layers_per_stage = 24;
+    if (enc_layers <= max_layers_per_stage)
+        return 1;
+    const int step = enc_layers >= 48 ? 16 : max_layers_per_stage;
+    return size_t((enc_layers + step - 1) / step);
+}
+
 std::vector<fs::path> find_stage_dirs(const fs::path &dir, int cap) {
     std::error_code ec;
     const std::string suffix = "_t" + std::to_string(cap) + ".mlmodelc";
@@ -64,13 +74,28 @@ std::vector<fs::path> find_stage_dirs(const fs::path &dir, int cap) {
                 break;
             stages.push_back(cand);
         }
-        if (stages.size() >= 2)
-            return stages;
+        return stages;
     }
     const fs::path single = dir / ("encoder_t" + std::to_string(cap) + ".mlmodelc");
     if (fs::is_directory(single, ec))
         return {single};
     return {};
+}
+
+void validate_stage_dirs(const std::vector<fs::path> &stages, int enc_layers, int cap) {
+    const size_t want = expected_stage_count(enc_layers);
+    if (stages.size() != want) {
+        throw std::runtime_error("cohere-coreml: expected " + std::to_string(want) + " encoder stage(s) for " +
+                                 std::to_string(enc_layers) + " layers (T=" + std::to_string(cap) + "), found " +
+                                 std::to_string(stages.size()));
+    }
+    if (want == 1) {
+        const std::string want_name = "encoder_t" + std::to_string(cap) + ".mlmodelc";
+        if (stages[0].filename().string() != want_name) {
+            throw std::runtime_error("cohere-coreml: expected single-stage " + want_name + " for " +
+                                     std::to_string(enc_layers) + " layers, found " + stages[0].filename().string());
+        }
+    }
 }
 
 CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
@@ -343,6 +368,9 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
     @autoreleasepool {
         const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, buckets);
         CohereVocab voc = load_cohere_vocab(paths.vocab_path.string());
+        validate_stage_dirs(paths.t112_stages, voc.enc_layers, bucket_large);
+        if (!paths.t32_stages.empty())
+            validate_stage_dirs(paths.t32_stages, voc.enc_layers, bucket_small);
         const int enc_hidden = voc.enc_hidden;
 
         // Sequential load for multi-stage 2.0B bundles keeps peak compilation/mapping memory minimal on iOS.
@@ -581,9 +609,11 @@ CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precisi
     if (@available(macOS 14.4, iOS 17.4, *)) {
         const CoreMLBuckets lookup = bucket == "encoder_t32" ? CoreMLBuckets::both : CoreMLBuckets::large_only;
         const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, lookup);
+        const CohereVocab voc = load_cohere_vocab(paths.vocab_path.string());
         const std::vector<fs::path> &stages = (bucket == "encoder_t32") ? paths.t32_stages : paths.t112_stages;
         if (stages.empty())
             throw std::runtime_error("cohere-coreml: no compiled stages for " + bucket);
+        validate_stage_dirs(stages, voc.enc_layers, bucket == "encoder_t32" ? bucket_small : bucket_large);
         CoreMLPlanStats total{};
         for (const fs::path &st : stages) {
             @autoreleasepool {

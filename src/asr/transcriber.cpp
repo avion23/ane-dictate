@@ -164,12 +164,29 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
     const size_t a_heard_to = m ? tail_a[m - 1].end_sample : 0;
     const size_t b_heard_from = n ? head_b[0].start_sample : SIZE_MAX;
     const auto take_unmatched = [&](size_t i1, size_t j1) {
+        const size_t i_start = i0, j_start = j0;
+        const size_t before = merged.size();
         for (; i0 < i1; ++i0)
             if (midpoint(tail_a[i0]) <= seam || tail_a[i0].end_sample <= b_heard_from)
                 merged.push_back(std::move(tail_a[i0]));
         for (; j0 < j1; ++j0)
             if (midpoint(head_b[j0]) > seam || head_b[j0].start_sample >= a_heard_to)
                 merged.push_back(head_b[j0]);
+        if (merged.size() == before && i_start < i1 && j_start < j1) {
+            const size_t a_lo = tail_a[i_start].start_sample, a_hi = tail_a[i1 - 1].end_sample;
+            const size_t b_lo = head_b[j_start].start_sample, b_hi = head_b[j1 - 1].end_sample;
+            const size_t mid_a = a_hi > a_lo ? a_lo + (a_hi - a_lo) / 2 : a_lo;
+            const size_t mid_b = b_hi > b_lo ? b_lo + (b_hi - b_lo) / 2 : b_lo;
+            const size_t dist_a = mid_a > seam ? mid_a - seam : seam - mid_a;
+            const size_t dist_b = mid_b > seam ? mid_b - seam : seam - mid_b;
+            if (dist_a <= dist_b) {
+                for (size_t k = i_start; k < i1; ++k)
+                    merged.push_back(std::move(tail_a[k]));
+            } else {
+                for (size_t k = j_start; k < j1; ++k)
+                    merged.push_back(head_b[k]);
+            }
+        }
     };
     const auto ends_sentence = [](std::string_view s) {
         return !s.empty() && (s.back() == '.' || s.back() == '!' || s.back() == '?');
@@ -220,9 +237,15 @@ void join_resumed(std::vector<Word> &tail_a, std::vector<Word> &words_b, size_t 
                                          [&](const Word &w) { return w.start_sample >= overlap_end; }) -
                             words_b.begin());
     const auto same = [&](size_t i, size_t j) {
-        const size_t mid_a = midpoint(tail_a[i]), mid_b = midpoint(words_b[j]);
-        return (mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a) <= max_drift &&
-               same_word(tail_a[i].text, words_b[j].text);
+        const Word &a = tail_a[i], &b = words_b[j];
+        const size_t mid_a = midpoint(a), mid_b = midpoint(b);
+        if ((mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a) > max_drift)
+            return false;
+        const bool disjoint = a.start_sample >= b.end_sample || b.start_sample >= a.end_sample;
+        const bool across_from = (mid_a < from) != (mid_b < from);
+        if (disjoint && across_from && (i + 1 < m || j > 0))
+            return false;
+        return same_word(a.text, b.text);
     };
     // lcs[i * (n + 1) + j]: the most words tail_a[i, m) and words_b[j, n) have in common, in order.
     std::vector<uint32_t> lcs((m + 1) * (n + 1), 0);
@@ -250,7 +273,7 @@ bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool o
                   std::optional<size_t> from) {
     bool merged = false;
     if (seam.overlap_end != 0) {
-        if (from) {
+        if (from && !words.empty()) {
             join_resumed(seam.pending, words, *from, seam.overlap_end);
             merged = true;
         } else if (!words.empty()) {

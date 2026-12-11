@@ -159,16 +159,24 @@ int main() {
     expect_throw([&] { read_wav(dir.string()); }, "reject a directory");
     expect_throw([&] { read_wav((dir / "missing.wav").string()); }, "reject a missing file");
     {
-        check(is_silent(std::vector<float>(sample_rate / 10, 0.5f)), "sub-0.15s counts as silent");
+        auto tone = [](size_t len, float amp, float hz) {
+            std::vector<float> v(len);
+            for (size_t i = 0; i < len; ++i)
+                v[i] = amp * std::sin(2.f * 3.1415926f * hz * float(i) / float(sample_rate));
+            return v;
+        };
+        check(is_silent(tone(sample_rate / 10, 0.5f, 440.f)), "sub-0.15s counts as silent");
         check(is_silent(std::vector<float>(sample_rate, 0.f)), "zero buffer counts as silent");
-        check(is_silent(std::vector<float>(sample_rate * 2, 0.005f)), "-46 dBFS room noise counts as silent");
-        std::vector<float> sparse(sample_rate * 4, 0.004f);
-        std::fill(sparse.begin() + sample_rate, sparse.begin() + sample_rate + sample_rate / 5, 0.05f);
+        check(is_silent(std::vector<float>(sample_rate * 2, 0.005f)), "small pure DC offset counts as silent");
+        check(is_silent(std::vector<float>(sample_rate * 2, 0.25f)), "large pure DC rail offset counts as silent");
+        std::vector<float> sparse(sample_rate * 4, 0.f);
+        for (size_t i = sample_rate; i < sample_rate + sample_rate / 5; ++i)
+            sparse[i] = 0.05f * std::sin(2.f * 3.1415926f * 440.f * float(i) / float(sample_rate));
         check(!is_silent(sparse), "short soft word inside quiet room tone is not silent");
-        std::vector<float> speech(sample_rate * 2, 0.1f);
+        std::vector<float> speech = tone(sample_rate * 2, 0.1f, 440.f);
         check(!is_silent(speech), "active speech is not silent");
         check(!trailing_silence(speech, sample_rate / 2), "active speech has no trailing silence");
-        std::fill(speech.end() - sample_rate / 2, speech.end(), 0.001f);
+        std::fill(speech.end() - sample_rate / 2, speech.end(), 0.f);
         check(trailing_silence(speech, sample_rate / 2), "quiet tail triggers trailing_silence");
 
         // Real AC waveforms: DC + a -63 dBFS 120 Hz bed + 12.5 ms click must stay silent; -33 dBFS quiet speech after
@@ -187,12 +195,6 @@ int main() {
             dropoff[i] = 0.030f * std::sin(2.f * 3.1415926f * 750.f * float(i) / float(sample_rate));
         check(!trailing_silence(dropoff, sample_rate / 2), "quiet -33 dBFS speech after loud speech is not silence");
 
-        auto tone = [](size_t len, float amp, float hz) {
-            std::vector<float> v(len);
-            for (size_t i = 0; i < len; ++i)
-                v[i] = amp * std::sin(2.f * 3.1415926f * hz * float(i) / float(sample_rate));
-            return v;
-        };
         check(!is_silent(tone(sample_rate * 2, 0.006f, 500.f)), "-47 dBFS 500 Hz vowel is detected as speech");
         check(!is_silent(tone(sample_rate * 2, 0.006f, 130.f)), "-47 dBFS 130 Hz fundamental is detected as speech");
         check(is_silent(tone(sample_rate * 2, 0.010f, 50.f)), "-43 dBFS 50 Hz mains hum counts as silent");
