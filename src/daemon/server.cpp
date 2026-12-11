@@ -332,7 +332,7 @@ class EngineActor {
                                        hud_->set(*begin_fx.hud_set);
                                    return engine_.live_words(samples, pass);
                                })
-                .typed;
+                .text();
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
             return cancel();

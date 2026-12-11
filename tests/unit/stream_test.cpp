@@ -302,8 +302,8 @@ int main() {
         std::string settled;
         auto plan = ls.plan_tick(audio.data(), stream_rate * 3, settled);
         const std::vector<Word> good{
-            {"a", 4000, 12000, 0.8f},  {"b", 12000, 20000, 0.8f}, {"c", 20000, 28000, 0.8f}, {"d", 28000, 34000, 0.8f},
-            {"e", 34000, 38000, 0.8f}, {"f", 38000, 42000, 0.8f}, {"g", 42000, 46000, 0.8f},
+            {"a", 4000, 12000, 0.95f},  {"b", 12000, 20000, 0.95f}, {"c", 20000, 28000, 0.95f}, {"d", 28000, 34000, 0.95f},
+            {"e", 34000, 38000, 0.95f}, {"f", 38000, 42000, 0.95f}, {"g", 42000, 46000, 0.95f},
         };
         expect(ls.apply_words(audio.data(), stream_rate * 3, good, plan.hold_words), "", "anchor-loss: first tick");
         expect(ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2), "a b c d e", "anchor-loss: agreed prefix");
@@ -334,8 +334,8 @@ int main() {
         std::string settled;
         ls.plan_tick(audio.data(), stream_rate * 3, settled);
         const std::vector<Word> good{
-            {"a", 4000, 12000, 0.8f},  {"b", 12000, 20000, 0.8f}, {"c", 20000, 28000, 0.8f}, {"d", 28000, 34000, 0.8f},
-            {"e", 34000, 38000, 0.8f}, {"f", 38000, 42000, 0.8f}, {"g", 42000, 46000, 0.8f},
+            {"a", 4000, 12000, 0.95f},  {"b", 12000, 20000, 0.95f}, {"c", 20000, 28000, 0.95f}, {"d", 28000, 34000, 0.95f},
+            {"e", 34000, 38000, 0.95f}, {"f", 38000, 42000, 0.95f}, {"g", 42000, 46000, 0.95f},
         };
         ls.apply_words(audio.data(), stream_rate * 3, good, 2);
         ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2);
@@ -479,8 +479,8 @@ int main() {
         std::string settled;
         ls.plan_tick(audio.data(), stream_rate * 3, settled);
         const std::vector<Word> good{
-            {"a", 4000, 12000, 0.8f},  {"b", 12000, 20000, 0.8f}, {"c", 20000, 28000, 0.8f}, {"d", 28000, 34000, 0.8f},
-            {"e", 34000, 38000, 0.8f}, {"f", 38000, 42000, 0.8f}, {"g", 42000, 46000, 0.8f},
+            {"a", 4000, 12000, 0.95f},  {"b", 12000, 20000, 0.95f}, {"c", 20000, 28000, 0.95f}, {"d", 28000, 34000, 0.95f},
+            {"e", 34000, 38000, 0.95f}, {"f", 38000, 42000, 0.95f}, {"g", 42000, 46000, 0.95f},
         };
         ls.apply_words(audio.data(), stream_rate * 3, good, 2);
         expect(ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2), "a b c d e", "empty final: agreed prefix");
@@ -502,17 +502,19 @@ int main() {
         expect(ls.hud_snapshot() == HudSnapshot{} ? "empty" : "other", "empty", "hud: a new session shows nothing");
         ls.plan_tick(audio.data(), stream_rate * 3, settled);
         const std::vector<Word> good{
-            {"a", 4000, 12000, 0.8f},  {"b", 12000, 20000, 0.8f}, {"c", 20000, 28000, 0.8f}, {"d", 28000, 34000, 0.8f},
-            {"e", 34000, 38000, 0.8f}, {"f", 38000, 42000, 0.7f}, {"g", 42000, 46000, 0.3f},
+            {"a", 4000, 12000, 0.95f},  {"b", 12000, 20000, 0.95f}, {"c", 20000, 28000, 0.95f}, {"d", 28000, 34000, 0.95f},
+            {"e", 34000, 38000, 0.95f}, {"f", 38000, 42000, 0.7f},  {"g", 42000, 46000, 0.3f},
         };
         const auto near = [](float got, double want) { return std::fabs(double(got) - want) < 1e-5; };
         ls.apply_words(audio.data(), stream_rate * 3, good, 2);
         auto snap = ls.hud_snapshot();
         expect(snap.words.size(), 7, "hud: first hypothesis is all pending");
         expect(snap.settling_tail && snap.words.front().pending ? "pending" : "other", "pending", "hud: settling");
-        expect(near(snap.decidedness, std::pow(0.8 * 0.8 * 0.8 * 0.8 * 0.8 * 0.7 * 0.3, 1.0 / 7.0)) ? "mean" : "other",
+        expect(near(snap.decidedness, std::pow(0.95 * 0.95 * 0.95 * 0.95 * 0.95 * 0.7 * 0.3, 1.0 / 7.0)) ? "mean" : "other",
                "mean", "hud: decidedness is the geometric mean of all seven pending confidences");
-        expect(ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2), "a b c d e", "hud: agreed prefix is typed");
+        std::string hud_typed = ls.apply_words(audio.data(), stream_rate * 3 + 1600, good, 2);
+        hud_typed += ls.apply_words(audio.data(), stream_rate * 3 + 3200, good, 2);
+        expect(hud_typed, "a b c d e", "hud: agreed prefix is typed");
         snap = ls.hud_snapshot();
         expect(snap.words.size(), 7, "hud: typed and pending words");
         expect(!snap.words[4].pending && snap.words[4].text == "e" && snap.words[4].confidence == 1.f ? "typed" : "other",
@@ -708,21 +710,22 @@ int main() {
     }
 
     {
-        // Active speech: the tick is 80 ms (one 8x encoder frame), a word needs two agreeing transcripts by default
-        // and must end 240 ms before the window's end, or 120 ms when sure (>= 0.85 confidence, >= 0.35 margin).
+        // Active speech: the tick is 80 ms (one 8x encoder frame); non-sure words need three agreeing transcripts and
+        // 400 ms right horizon, while sure words (>= 0.90 confidence, >= 0.35 margin, >= 0.90 follower) need two
+        // transcripts and 160 ms fast horizon.
         expect(LiveStream::live_tick_ms, 80, "live tick is 80 ms");
-        expect(LiveStream::right_horizon, stream_rate * 24 / 100, "right horizon is 240 ms");
-        expect(LiveStream::fast_horizon, stream_rate * 12 / 100, "fast horizon is 120 ms");
-        expect(LiveStream::active_agreement, 2, "active speech needs two transcripts");
+        expect(LiveStream::right_horizon, stream_rate * 40 / 100, "right horizon is 400 ms");
+        expect(LiveStream::fast_horizon, stream_rate * 16 / 100, "fast horizon is 160 ms");
+        expect(LiveStream::active_agreement, 3, "active speech needs three transcripts for non-sure words");
         expect(LiveStream::fast_agreement, 2, "a sure word needs two transcripts");
-        const size_t len = stream_rate * 3; // right from 44160, fast from 46080
+        const size_t len = stream_rate * 3; // right from 41600, fast from 45440
         std::vector<float> audio(len + stream_rate, 0.f);
         for (size_t i = 0; i < len; ++i)
             audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
         // The text typed by `ticks` identical active ticks together; c, d and e end inside the right horizon.
         const auto typed_by = [&](size_t ticks, float c_conf, float d_conf, float e_conf, size_t d_end) {
             const std::vector<Word> words{{"a", 4000, 12000, 0.95f},   {"b", 12000, 20000, 0.95f},
-                                          {"c", 36000, 44500, c_conf}, {"d", 44500, d_end, d_conf},
+                                          {"c", 36000, 43000, c_conf}, {"d", 43000, d_end, d_conf},
                                           {"e", d_end, 47900, e_conf}};
             LiveStream ls;
             std::string settled;
@@ -738,13 +741,23 @@ int main() {
         const auto second_tick = [&](float c_conf, float d_conf, float e_conf, size_t d_end) {
             return typed_by(2, c_conf, d_conf, e_conf, d_end);
         };
-        // A sure word (a to d here; e has no word after it) commits up to the 120 ms fast horizon on 2 transcripts.
-        expect(second_tick(0.90f, 0.90f, 0.90f, 45500), "a b c d", "fast commit: confident words 120 ms back are typed");
-        expect(second_tick(0.90f, 0.90f, 0.90f, 46400), "a b c", "fast commit: a word inside the fast horizon is held");
-        expect(second_tick(0.90f, 0.90f, 0.5f, 45500), "a b c", "fast commit: a word before an unsure one is held");
-        expect(second_tick(0.90f, 0.5f, 0.90f, 45500), "a b", "fast commit: an unsure word holds itself and the one before");
-        expect(second_tick(0.5f, 0.90f, 0.90f, 45500), "a b", "fast commit: nothing is typed past a held word");
-        expect(second_tick(0.84f, 0.90f, 0.90f, 45500), "a b", "fast commit: 0.84 is not confident, holding inside right horizon");
+        // A sure word (a to d here; e has no word after it) commits up to the 160 ms fast horizon on 2 transcripts.
+        expect(second_tick(0.92f, 0.92f, 0.92f, 45000), "a b c d", "fast commit: confident words 160 ms back are typed");
+        expect(second_tick(0.92f, 0.92f, 0.92f, 46000), "a b c", "fast commit: a word inside the fast horizon is held");
+        expect(second_tick(0.92f, 0.92f, 0.5f, 45000), "a b c", "fast commit: a word before an unsure one is held");
+        expect(second_tick(0.92f, 0.5f, 0.92f, 45000), "a b", "fast commit: an unsure word holds itself and the one before");
+        expect(second_tick(0.5f, 0.92f, 0.92f, 45000), "a b", "fast commit: nothing is typed past a held word");
+        expect(second_tick(0.89f, 0.92f, 0.92f, 45000), "a b", "fast commit: 0.89 is not confident, holding inside right horizon");
+        // Outside right_horizon, a non-sure word (0.80) waits for active_agreement (3 ticks) rather than committing on tick 2.
+        {
+            const std::vector<Word> non_sure{{"a", 4000, 12000, 0.95f},
+                                             {"mid", 34000, 40000, 0.80f},
+                                             {"tail", 40000, 47000, 0.95f}};
+            LiveStream ns;
+            expect(ns.apply_words(audio.data(), len, non_sure, 1), "", "non-sure: tick 1 pending");
+            expect(ns.apply_words(audio.data(), len, non_sure, 1), "a", "non-sure: tick 2 holds 0.80 word inside 880 ms");
+            expect(ns.apply_words(audio.data(), len, non_sure, 1), " mid", "non-sure: tick 3 commits 0.80 word");
+        }
 
         // Regression: revising the last committed word when an identical function word ("an") appeared 6 words
         // earlier (>640 ms before frontier) must align by timestamp rather than re-typing the 6-word phrase.
@@ -797,9 +810,9 @@ int main() {
             audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
         std::string settled;
         ls.plan_tick(audio.data(), audio.size(), settled);
-        std::vector<Word> words{{"a", 4000, 12000, 0.8f},  {"b", 12000, 20000, 0.8f}, {"c", 20000, 28000, 0.8f},
-                                {"d", 28000, 34000, 0.8f}, {"e", 34000, 38000, 0.8f}, {"f", 38000, 42000, 0.8f},
-                                {"g", 42000, 46000, 0.8f}};
+        std::vector<Word> words{{"a", 4000, 12000, 0.95f},  {"b", 12000, 20000, 0.95f}, {"c", 20000, 28000, 0.95f},
+                                {"d", 28000, 34000, 0.95f}, {"e", 34000, 38000, 0.95f}, {"f", 38000, 42000, 0.95f},
+                                {"g", 42000, 46000, 0.95f}};
         ls.apply_words(audio.data(), audio.size(), words, 2);
         expect(ls.apply_words(audio.data(), audio.size(), words, 2), "a b c d e", "dropped tail: agreed prefix");
         words.resize(5);
@@ -934,8 +947,8 @@ int main() {
         for (size_t i = 0; i < audio.size(); ++i)
             audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
         const std::vector<Word> good{
-            {"a", 4000, 12000, 0.8f},  {"b", 12000, 20000, 0.8f}, {"c", 20000, 28000, 0.8f}, {"d", 28000, 34000, 0.8f},
-            {"e", 34000, 38000, 0.8f}, {"f", 38000, 42000, 0.8f}, {"g", 42000, 46000, 0.8f},
+            {"a", 4000, 12000, 0.95f},  {"b", 12000, 20000, 0.95f}, {"c", 20000, 28000, 0.95f}, {"d", 28000, 34000, 0.95f},
+            {"e", 34000, 38000, 0.95f}, {"f", 38000, 42000, 0.95f}, {"g", 42000, 46000, 0.95f},
         };
         const auto typed_five = [&](LiveStream &ls) {
             std::string settled;
@@ -944,9 +957,9 @@ int main() {
             expect(ls.apply_words(audio.data(), len, good, 2), "a b c d e", "anchor recovery: agreed prefix");
         };
         std::vector<Word> more = good;
-        more.push_back({"h", 46000, 50000, 0.8f});
-        more.push_back({"i", 50000, 54000, 0.8f});
-        more.push_back({"j", 54000, 58000, 0.8f});
+        more.push_back({"h", 46000, 50000, 0.95f});
+        more.push_back({"i", 50000, 54000, 0.95f});
+        more.push_back({"j", 54000, 58000, 0.95f});
         {
             // A prefix dropped for two ticks comes back: typing goes on where it was, nothing is typed twice.
             LiveStream ls;
@@ -1024,8 +1037,8 @@ int main() {
         for (size_t i = 0; i < audio.size(); ++i)
             audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(stream_rate));
         const std::vector<Word> good{
-            {"a", 4000, 12000, 0.8f},  {"b", 12000, 20000, 0.8f}, {"c", 20000, 28000, 0.8f}, {"d", 28000, 34000, 0.8f},
-            {"e", 34000, 38000, 0.8f}, {"f", 38000, 42000, 0.8f}, {"g.", 42000, 46000, 0.8f},
+            {"a", 4000, 12000, 0.95f},  {"b", 12000, 20000, 0.95f}, {"c", 20000, 28000, 0.95f}, {"d", 28000, 34000, 0.95f},
+            {"e", 34000, 38000, 0.95f}, {"f", 38000, 42000, 0.95f}, {"g.", 42000, 46000, 0.95f},
         };
         // What the stop types when `tail_len` samples are recorded and the final pass returns the first `n` words
         // of `final_words`.
@@ -1911,8 +1924,8 @@ int main() {
             {"using", sr * 88 / 100, sr * 120 / 100, 0.95f, 0.90f},
             {"this", sr * 120 / 100, sr * 152 / 100, 0.95f, 0.90f},
         };
-        // Commit all 5 words with a word pause at 1.90 s (leaving pending empty).
-        for (const size_t len : {sr * 156 / 100, sr * 190 / 100}) {
+        // Commit all 5 words across 3 agreeing ticks (leaving pending empty).
+        for (const size_t len : {sr * 156 / 100, sr * 182 / 100, sr * 196 / 100}) {
             (void)ls.plan_tick(audio.data(), len, settled);
             typed += ls.apply_words(audio.data(), len, committed_tick, 0);
         }
@@ -2132,6 +2145,158 @@ int main() {
             expect(ls.apply_words(audio.data(), sr * 176 / 100, fresh, 2), "", "fresh uncertain: tick 3 held");
             expect(ls.apply_words(audio.data(), sr * 184 / 100, fresh, 2), "fresh",
                    "fresh uncertain: requires 4 agreeing ticks inside 880 ms frontier");
+        }
+    }
+
+    {
+        // macOS stuck-last-word regressions:
+        // (1) CoreAudio ±2 LSB (6e-5 RMS) startup warmup + 20 ms HPF fade-in + -40 dBFS steady room noise:
+        //     env_floor_rms_ must NOT latch to the 6e-5 warmup and permanently trap the last word in pending.
+        const size_t sr = stream_rate;
+        {
+            uint32_t seed = 314159u;
+            const auto uniform = [&] {
+                seed = seed * 1664525u + 1013904223u;
+                return 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            };
+            std::vector<float> audio(sr * 5, 0.f);
+            const size_t warmup = sr * 8 / 100; // 80 ms ADC warmup at +-2 LSB (~6e-5 RMS > 1e-6)
+            for (size_t i = 0; i < warmup; ++i)
+                audio[i] = 6e-5f * uniform();
+            for (size_t i = warmup; i < audio.size(); ++i) {
+                const float gain = (i - warmup) < HighPassFilter::fade_in_samples
+                                       ? float(i - warmup) / float(HighPassFilter::fade_in_samples)
+                                       : 1.f;
+                audio[i] = gain * 0.010f * uniform(); // -40 dBFS room noise (> -43 dBFS ambient_ceiling_rms)
+            }
+            const std::vector<Word> spoken{
+                {"Open", sr * 4 / 10, sr * 9 / 10, 0.95f},
+                {"the", sr * 9 / 10, sr * 12 / 10, 0.95f},
+                {"window.", sr * 12 / 10, sr * 18 / 10, 0.95f},
+            };
+            for (const auto &w : spoken)
+                for (size_t i = w.start_sample; i < w.end_sample; ++i)
+                    audio[i] += 0.18f * std::sin(2.0f * 3.1415926f * 340.0f * float(i) / float(sr));
+            LiveStream ls;
+            const auto wp = drive(ls, audio, 0, sr * 24 / 10, [&](size_t off, size_t end) { return heard(spoken, off, end); });
+            expect(wp.typed, "Open the window",
+                   "macos warmup -40 dBFS: last word commits at word pause instead of staying stuck");
+            expect(ls.agreement().pending.empty() ? "empty" : "stuck", "empty",
+                   "macos warmup -40 dBFS: zero pending words after word pause");
+            const auto up = drive(ls, audio, sr * 24 / 10, sr * 32 / 10,
+                                  [&](size_t off, size_t end) { return heard(spoken, off, end); });
+            expect(up.typed, ".", "macos warmup -40 dBFS: period settles at utterance pause");
+            expect(ls.phase() == LiveStream::Phase::settled || ls.phase() == LiveStream::Phase::idle ? "settled" : "speech",
+                   "settled", "macos warmup -40 dBFS: enters Phase::settled");
+        }
+        // (2) Unsteady room noise (-42 dBFS oscillating 1.5 Hz, CV > 0.5, breathing/HVAC/traffic):
+        //     must commit the last word promptly instead of rejecting on 60 ms trough noise_floor.
+        {
+            uint32_t seed = 271828u;
+            const auto uniform = [&] {
+                seed = seed * 1664525u + 1013904223u;
+                return 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            };
+            std::vector<float> audio(sr * 5, 0.f);
+            for (size_t i = 0; i < audio.size(); ++i) {
+                const float mod = 1.f + 0.85f * std::sin(2.0f * 3.1415926f * 1.5f * float(i) / float(sr));
+                audio[i] = 0.008f * mod * uniform();
+            }
+            const std::vector<Word> spoken{
+                {"Check", sr * 4 / 10, sr * 9 / 10, 0.95f},
+                {"pauses.", sr * 9 / 10, sr * 16 / 10, 0.95f},
+            };
+            for (const auto &w : spoken)
+                for (size_t i = w.start_sample; i < w.end_sample; ++i)
+                    audio[i] += 0.18f * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+            LiveStream ls;
+            const auto wp = drive(ls, audio, 0, sr * 24 / 10, [&](size_t off, size_t end) { return heard(spoken, off, end); });
+            expect(wp.typed, "Check pauses",
+                   "unsteady room noise: last word commits at word pause instead of staying stuck");
+            expect(ls.agreement().pending.empty() ? "empty" : "stuck", "empty",
+                   "unsteady room noise: zero pending words after word pause");
+        }
+        // (3) Early word_end timestamp (model ends word 350 ms before trailing fricative /z/ stops):
+        //     pause detection must judge the trailing quiet span rather than letting full_level poison it for 2+ s.
+        {
+            uint32_t seed = 161803u;
+            const auto uniform = [&] {
+                seed = seed * 1664525u + 1013904223u;
+                return 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            };
+            std::vector<float> audio(sr * 5, 0.f);
+            for (float &x : audio)
+                x = 0.012f * uniform(); // -38 dBFS room noise
+            // Acoustic speech runs to 2.0 s, but model reports word_end at 1.65 s (350 ms early).
+            for (size_t i = sr * 4 / 10; i < sr * 20 / 10; ++i)
+                audio[i] += 0.18f * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+            const std::vector<Word> spoken{
+                {"across", sr * 4 / 10, sr * 10 / 10, 0.95f},
+                {"pauses.", sr * 10 / 10, sr * 165 / 100, 0.95f},
+            };
+            LiveStream ls;
+            // Drive to 2.5 s (500 ms after true speech end at 2.0 s): must already be typed!
+            const auto wp = drive(ls, audio, 0, sr * 25 / 10, [&](size_t off, size_t end) { return heard(spoken, off, end); });
+            expect(wp.typed, "across pauses",
+                   "early word_end: last word commits 300 ms after acoustic tail ends despite early word_end");
+        }
+        // (4) Eternal-law bounded tail release under AGC/music/babble where noise NEVER drops below speech:
+        //     once the model stops adding words and repeats the final word identically for >= tail_release_runs
+        //     with >= tail_release_age wordless tail, the word releases with Tail::open while Phase stays speech.
+        {
+            std::vector<float> audio(sr * 4, 0.f);
+            // Constant 0.15 peak tone + louder AGC/music swell after speech so amplitude VAD NEVER triggers!
+            for (size_t i = 0; i < audio.size(); ++i) {
+                const float amp = i < sr * 14 / 10 ? 0.15f : 0.20f;
+                audio[i] = amp * std::sin(2.0f * 3.1415926f * 380.0f * float(i) / float(sr));
+            }
+            const std::vector<Word> spoken{
+                {"Done", sr * 4 / 10, sr * 9 / 10, 0.95f},
+                {"now.", sr * 9 / 10, sr * 14 / 10, 0.95f},
+            };
+            LiveStream ls;
+            const auto d = drive(ls, audio, 0, sr * 22 / 10, [&](size_t off, size_t end) { return heard(spoken, off, end); });
+            expect(d.typed, "Done now", "agc/babble eternal law: mature stable last word releases without acoustic pause");
+            expect(ls.agreement().pending.empty() ? "empty" : "stuck", "empty",
+                   "agc/babble eternal law: nothing stays trapped in pending");
+            expect(ls.agreement().open_tail ? "open" : "closed", "open",
+                   "agc/babble eternal law: terminal period stays open until pause or stop");
+            expect(ls.phase() == LiveStream::Phase::speech ? "speech" : "other", "speech",
+                   "agc/babble eternal law: stays in Phase::speech so encoder never goes deaf");
+            const auto fin = ls.finish_with(audio.data(), sr * 22 / 10,
+                                            [&](const std::vector<float> &, LiveStream::Pass) { return spoken; });
+            expect(fin.typed, ".", "agc/babble eternal law: stop closes the held period cleanly");
+        }
+        // (5) finish_with() timed says_nothing fallback: when Pass::finish returns an unanchored/drifted timed
+        //     transcript (TimedWords resume_point == nullopt, but PlainWords would wrongly match/drop pending when
+        //     new_speech is true), finish_with() must settle the held last word from last_words_ rather than dropping it.
+        {
+            std::vector<float> audio(sr * 3 + sr / 5);
+            for (size_t i = 0; i < audio.size(); ++i)
+                audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+            LiveStream ls;
+            std::string settled;
+            ls.plan_tick(audio.data(), sr * 3, settled);
+            const std::vector<Word> good{
+                {"one", 4000, 12000, 0.95f},   {"two", 12000, 20000, 0.95f}, {"three", 20000, 28000, 0.95f},
+                {"four", 28000, 36000, 0.95f}, {"five.", 36000, 44000, 0.95f},
+            };
+            ls.apply_words(audio.data(), sr * 3, good, 1);
+            expect(ls.apply_words(audio.data(), sr * 3, good, 1), "one two three four",
+                   "finish fallback: prefix committed");
+            // Pass::finish has timestamps drifted > 640 ms and drops 'five.' (e.g. abrupt stop glitch) with 200 ms
+            // extra audio (new_speech == true): TimedWords resume_point fails (says_nothing == true), must settle
+            // 'five.' from cache instead of falling through to untimed PlainWords and dropping it!
+            const std::vector<Word> drifted_short{
+                {"one", 40000, 42000, 0.95f},
+                {"two", 42000, 44000, 0.95f},
+                {"three", 44000, 46000, 0.95f},
+                {"four", 46000, 48000, 0.95f},
+            };
+            const auto fin = ls.finish_with(audio.data(), sr * 3 + sr / 5,
+                                            [&](const std::vector<float> &, LiveStream::Pass) { return drifted_short; });
+            expect(fin.typed, " five.",
+                   "finish fallback: timed says_nothing settles held last word from cache instead of untimed drop");
         }
     }
 

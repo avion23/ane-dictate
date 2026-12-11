@@ -418,19 +418,41 @@ constexpr double floor_rise = 0.1; // +0.8 dB: how much of itself the noise floo
 constexpr size_t left_fade = stream_rate * 15 / 1000;  // 15 ms (240 samples)
 constexpr size_t right_fade = stream_rate * 25 / 1000; // 25 ms (400 samples)
 constexpr size_t uncertain_agreement = 4; // extra stabilization ticks for fresh low-confidence guesses
-constexpr size_t uncertain_decay_start = LiveStream::right_horizon + anchor_time_slack; // 880 ms behind frontier -> 3
-constexpr size_t uncertain_decay_step = back_time_slack;                                // +320 ms per step (-> 2 at 1.2 s)
+constexpr size_t uncertain_decay_start = stream_rate * 88 / 100; // 880 ms behind frontier -> 3 (non-sure -> 2)
+constexpr size_t uncertain_decay_step = back_time_slack;         // +320 ms per step (-> 2 at 1.2 s)
 constexpr float uncertain_confidence = 0.65f;
 constexpr float uncertain_margin_conf = 0.80f;
 constexpr float uncertain_margin = 0.15f;
 const std::array<float, left_fade> fade_in = fade_table<left_fade>(-1.f);
 const std::array<float, right_fade> fade_out = fade_table<right_fade>(1.f);
 
-// Leading digital-zero ADC warmup mute offset in samples.
+// Leading ADC warmup mute / ±LSB dither offset in samples, plus the 20 ms HighPassFilter linear ramp following it.
+// Skips leading 10 ms cells below -72 dBFS (0.25x speech_gate_rms: safely above 16-bit ±3 LSB dither ~1e-4 and safely
+// below -66 dBFS clean studio floors) so CoreAudio startup warmup never poisons noise_floor() / env_floor_rms_.
 size_t leading_mute_offset(const float *window, size_t n) {
+    constexpr size_t cell = stream_rate / 100; // 10 ms (160 samples)
+    constexpr double mute_rms = 0.25 * audio::speech_gate_rms; // 2.5e-4 (-72 dBFS)
+    constexpr double mute_sq = mute_rms * mute_rms * double(cell);
+    if (!window || n == 0)
+        return 0;
     size_t lead = 0;
-    while (window && lead < n && std::fabs(window[lead]) < 1e-6f)
-        ++lead;
+    while (lead + cell <= n) {
+        double sum = 0.0, sq = 0.0;
+        for (size_t i = lead; i < lead + cell; ++i) {
+            const double x = double(window[i]);
+            sum += x;
+            sq += x * x;
+        }
+        if (sq - sum * sum / double(cell) >= mute_sq)
+            break;
+        lead += cell;
+    }
+    if (lead == 0) {
+        while (lead < n && std::fabs(window[lead]) < 1e-6f)
+            ++lead;
+    }
+    if (lead > 0 && lead < n)
+        lead = std::min(n, lead + HighPassFilter::fade_in_samples);
     return lead;
 }
 
@@ -535,24 +557,27 @@ PauseKind model_pause_quiet(const float *window, size_t window_len, size_t word_
                                                      (speech_rms * speech_rms - n_hat * n_hat));
     const size_t recent = std::min(span, LiveStream::word_pause);
     const double recent_level = trimmed_ac_level(window + (window_len - recent), recent);
-    const double floor_cap = audio::onset_ratio * std::max(audio::speech_gate_rms, room_floor);
+    // Accept trailing audio either near the stationary room floor OR well below speech (-15 dB) at ambient level
+    // (<= -37 dBFS), so unsteady room noise / breathing / HVAC wobble whose 60 ms trough dips low never traps the last
+    // word, while softer ongoing speech (-24 dBFS, -9 dB below speech) and resumed speech (-34 dBFS) are still rejected.
+    const double ambient_drop_cap = std::min(audio::ambient_tail_ratio * speech_rms, 2.0 * audio::ambient_ceiling_rms);
+    const double floor_cap =
+        std::max(audio::onset_ratio * std::max(audio::speech_gate_rms, room_floor), ambient_drop_cap);
     if (recent_level > floor_cap)
         return PauseKind::none;
     const double span_level = trimmed_ac_level(span_ptr, span);
     if (span_level > floor_cap)
         return PauseKind::none;
-    if (window_len - word_end >= LiveStream::word_pause) {
-        const double pause_floor = std::min({trimmed_ac_level(window + word_end, gate_span),
-                                             trimmed_ac_level(window + word_end, LiveStream::word_pause),
-                                             noise_floor(window + word_end, window_len - word_end)});
+    if (check_unheard && window_len - word_end >= LiveStream::word_pause) {
+        const double pause_floor = std::min(trimmed_ac_level(window + word_end, gate_span),
+                                            trimmed_ac_level(window + word_end, LiveStream::word_pause));
         const double wake_cap = audio::floor_headroom * std::max(audio::speech_gate_rms, pause_floor);
         if (recent_level > wake_cap)
             return PauseKind::none;
     }
-    const double full_level = trimmed_ac_level(window + word_end, window_len - word_end);
     const double unheard_level =
         (check_unheard && unheard > 0) ? trimmed_ac_level(window + eval_rel, unheard) : 0.0;
-    const double worst = std::max({full_level, span_level, recent_level, unheard_level});
+    const double worst = std::max({span_level, recent_level, unheard_level});
     if (worst > cap)
         return PauseKind::none;
     return worst <= raw_cap ? PauseKind::gated : PauseKind::excess;
@@ -749,12 +774,33 @@ bool LiveStream::unheard_quiet(const float *window, size_t window_len) const {
     const size_t from = std::min(eval_rel > overlap ? eval_rel - overlap : 0,
                                  window_len > gate_span ? window_len - gate_span : 0);
     const size_t span = window_len - from;
-    return is_silent(window + from, span) || trailing_silence(window, window_len, span);
+    if (is_silent(window + from, span) || trailing_silence(window, window_len, span))
+        return true;
+    // In rooms louder than -43 dBFS ambient_ceiling_rms where trailing_silence() is false, unheard audio after the
+    // last word that sits at the room noise floor (well below speech_rms_) is still quiet, not new speech.
+    if (speech_rms_ > 0.0 && env_floor_rms_ >= 0.0 && !last_words_.empty() &&
+        window_len > last_words_.back().end_sample) {
+        const size_t word_end = std::min(last_words_.back().end_sample, window_len);
+        const size_t check_span = std::min(span, window_len - word_end);
+        if (check_span >= stream_rate * 6 / 100 &&
+            model_pause_quiet(window, window_len, word_end, check_span, speech_rms_, env_floor_rms_, eval_rel, true) !=
+                PauseKind::none)
+            return true;
+    }
+    return false;
 }
 
 void LiveStream::settle(const float *window, size_t window_len, std::string &settled_text) {
     if (!last_words_.empty()) {
-        settled_text = commit_impl(agreement_, TimedWords{last_words_}, 0, 2, Tail::close).value_or(std::string());
+        auto committed = commit_impl(agreement_, TimedWords{last_words_}, 0, 2, Tail::close);
+        if (committed) {
+            settled_text = std::move(*committed);
+        } else if (!agreement_.pending.empty() && agreement_.pending.size() <= last_words_.size()) {
+            const size_t from = last_words_.size() - agreement_.pending.size();
+            settled_text = emit(agreement_, TimedWords{last_words_}, from, last_words_.size(), Tail::close);
+            agreement_.pending.clear();
+            agreement_.pending_runs.clear();
+        }
         append_hud_committed(settled_text);
     }
     decidedness_ = 1.f;
@@ -771,7 +817,9 @@ void LiveStream::settle(const float *window, size_t window_len, std::string &set
 }
 
 double LiveStream::update_env_floor(const float *window, size_t window_len) {
-    const size_t lead = leading_mute_offset(window, window_len);
+    size_t lead = leading_mute_offset(window, window_len);
+    if (offset_ == 0 && lead == 0 && window_len > HighPassFilter::fade_in_samples + stream_rate * 6 / 100)
+        lead = HighPassFilter::fade_in_samples;
     if (!window || lead + stream_rate * 6 / 100 > window_len)
         return env_floor_rms_ >= 0.0 ? env_floor_rms_ : 0.0;
     const double w_floor = noise_floor(window + lead, window_len - lead);
@@ -931,7 +979,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
             (last_words_.empty() || window_len < last_words_.back().end_sample + word_pause) &&
             agreement_.pending.size() <= active_hold &&
             std::all_of(agreement_.pending_runs.begin(), agreement_.pending_runs.end(),
-                        [](uint32_t runs) { return runs >= active_agreement; }) &&
+                        [](uint32_t runs) { return runs >= fast_agreement; }) &&
             trailing_silence(window, window_len, std::max(gate_span, unheard))) {
             return {};
         }
@@ -1015,13 +1063,18 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
     // During active speech the words ending inside the right horizon are held back too: the model still revises them
     // as audio arrives. A sure word ending before the fast horizon is the exception, as long as no held word
     // precedes it. Once the model itself confirms >= word_pause of wordless audio after the final word, hold_words
-    // drops to 0 so the final word is never trapped pending in noisy environments.
-    size_t effective_hold = model_word_paused ? 0 : hold_words;
+    // drops to 0 so the final word is never trapped pending in noisy environments. Even if acoustic pause detection is
+    // defeated (e.g. macOS AGC gain-pumping, music, or babble), a final word >= tail_release_age past its spoken end
+    // releases once tail_release_runs consecutive transcripts agree on it, using Tail::open while staying in speech.
+    const bool mature_tail_release =
+        active_speech_ && !model_word_paused && hold_words <= active_hold && !timed.empty() &&
+        timed.back().end_sample > 0 && window_len >= timed.back().end_sample + tail_release_age;
+    size_t effective_hold = (model_word_paused || mature_tail_release) ? 0 : hold_words;
     // Cold-onset language-ID & hallucination guard: when silent pre-roll triggered a tick before 320 ms (4 frames) of
     // actual voiced speech from word 0's onset has arrived and word 0+1 are not already high-confidence (`sure(0)`),
     // keep word 0 tentative on the HUD so 1-syllable cold-BOS ambiguities never freeze; 0 ms steady-state lag.
-    if (active_speech_ && !model_word_paused && agreement_.committed.empty() && !timed.empty() && !sure(0) &&
-        timed.front().end_sample > 0) {
+    if (active_speech_ && !model_word_paused && !mature_tail_release && agreement_.committed.empty() && !timed.empty() &&
+        !sure(0) && timed.front().end_sample > 0) {
         const size_t speech_onset =
             timed.front().start_sample > 0 ? timed.front().start_sample : first_voiced_sample(window, window_len);
         if (window_len < speech_onset + onset_speech_span)
@@ -1038,28 +1091,35 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
     }
 
     const size_t untyped_before = agreement_.pending.size(), committed_before = agreement_.committed.size();
-    // Words are typed once consecutive transcripts agree (LocalAgreement-2 for confident words; 4 ticks during active
-    // speech for genuinely low-confidence / low-margin guesses so transient partial-window hallucinations stabilize).
-    // At a word pause the transcript is typed to its last word, whose punctuation waits for the utterance to end.
+    // Words are typed once consecutive transcripts agree: LocalAgreement-2 (`fast_agreement`) for confident `sure`
+    // words and pauses, LocalAgreement-3 (`active_agreement`) for non-sure words during active speech, and 4 ticks for
+    // genuinely low-confidence / low-margin guesses (decaying with age so mature words never HoL-block).
+    // At a word pause or mature tail release the transcript is typed to its last word, whose punctuation waits for the
+    // utterance to end.
     const Tail tail = model_utterance_paused
                           ? Tail::close
-                          : ((!active_speech_ || model_word_paused) ? Tail::open : Tail::keep);
+                          : ((!active_speech_ || model_word_paused || mature_tail_release) ? Tail::open : Tail::keep);
     const auto word_min_runs = [&](size_t i) -> size_t {
         if (!active_speech_ || model_word_paused || i >= timed.size())
-            return active_agreement;
+            return fast_agreement;
+        if (mature_tail_release && i + 1 == timed.size())
+            return tail_release_runs;
         const float c = timed[i].confidence;
         const float m = timed[i].margin;
         const bool uncertain = !(c >= uncertain_confidence) || (c < uncertain_margin_conf && !(m >= uncertain_margin));
-        if (!uncertain)
-            return active_agreement;
-        // Decay extra agreement ticks once a word has aged past acoustic lookahead + drift slack so mature
-        // low-confidence words never HoL-block subsequent confident words or window trimming.
         const size_t age =
             (timed[i].end_sample > 0 && window_len > timed[i].end_sample) ? (window_len - timed[i].end_sample) : 0;
-        if (age < uncertain_decay_start)
-            return uncertain_agreement;
-        const size_t decay = 1 + (age - uncertain_decay_start) / uncertain_decay_step;
-        return uncertain_agreement > active_agreement + decay ? uncertain_agreement - decay : active_agreement;
+        if (uncertain) {
+            // Decay extra agreement ticks once a word has aged past acoustic lookahead + drift slack so mature
+            // low-confidence words never HoL-block subsequent confident words or window trimming.
+            if (age < uncertain_decay_start)
+                return uncertain_agreement;
+            const size_t decay = 1 + (age - uncertain_decay_start) / uncertain_decay_step;
+            return uncertain_agreement > fast_agreement + decay ? uncertain_agreement - decay : fast_agreement;
+        }
+        if (sure(i))
+            return fast_agreement;
+        return age >= uncertain_decay_start ? fast_agreement : active_agreement;
     };
     auto aligned = commit_each(agreement_, TimedWords{timed}, effective_hold, word_min_runs, tail);
     if (!aligned) {
@@ -1347,7 +1407,13 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text, bool 
     if (final_text.has_value() && !(held && says_nothing(*final_text))) {
         typed = flush(agreement_, *final_text);
     } else if (!last_words_.empty() && (held || agreement_.open_tail)) {
-        typed = commit_impl(agreement_, TimedWords{last_words_}, 0, 2, Tail::close).value_or(std::string());
+        auto committed = commit_impl(agreement_, TimedWords{last_words_}, 0, 2, Tail::close);
+        if (committed) {
+            typed = std::move(*committed);
+        } else if (!agreement_.pending.empty() && agreement_.pending.size() <= last_words_.size()) {
+            const size_t from = last_words_.size() - agreement_.pending.size();
+            typed = emit(agreement_, TimedWords{last_words_}, from, last_words_.size(), Tail::close);
+        }
         clear_words(agreement_);
     }
     append_hud_committed(typed);
@@ -1420,6 +1486,10 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
             decidedness_ = 1.f;
             return out;
         }
+        // Timed final pass said nothing about held pending words: settle directly from last_words_ cache rather than
+        // re-matching untimed PlainWords (which can falsely drop pending when new_speech is true).
+        out.typed = finish(std::nullopt, new_speech);
+        return out;
     }
     out.typed = finish(join_words(out.words), new_speech);
     return out;
