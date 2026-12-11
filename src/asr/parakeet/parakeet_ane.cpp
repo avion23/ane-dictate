@@ -404,7 +404,19 @@ class ParakeetAne final : public ParakeetBackend {
 
         // Pack planar [d_model][valid_t] into zero-padded binary16 [d_model][cap] via NEON before IOSurfaceLock,
         // rejecting any non-finite or FP16-overflowing subsampling output at ingress.
-        const size_t stale = size_t(std::max(valid_t, b.last_x_valid_t)) - valid;
+        const int dirty_end = std::max(valid_t, b.last_x_valid_t);
+        const size_t stale = size_t(dirty_end) - valid;
+        // If to_f16_bits throws mid-loop, rows < c already wrote up to valid_t; restore last_x_valid_t to
+        // max(valid_t, previous last_x_valid_t) so the zero-from-last_x_valid_t invariant holds on every row.
+        struct PaddingWatermarkGuard {
+            int &watermark;
+            int dirty;
+            bool committed = false;
+            ~PaddingWatermarkGuard() {
+                if (!committed)
+                    watermark = dirty;
+            }
+        } pad_guard{b.last_x_valid_t, dirty_end};
         for (size_t c = 0; c < size_t(d_model); ++c) {
             uint16_t *row = b.x_f16.data() + c * cap;
             if (!to_f16_bits(planar_x.data() + c * valid, row, valid))
@@ -412,6 +424,7 @@ class ParakeetAne final : public ParakeetBackend {
             std::fill_n(row + valid, stale, uint16_t(0));
         }
         b.last_x_valid_t = valid_t;
+        pad_guard.committed = true;
 
         session_.select_procedure(b.proc);
         session_.write_f16(b.in_x, b.x_f16.data(), size_t(d_model) * cap);

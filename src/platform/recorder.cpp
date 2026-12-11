@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace dictate {
 namespace {
@@ -257,7 +258,16 @@ void Recorder::start(SampleWindow::Mode mode) {
         state_.store(CaptureState::running, std::memory_order_seq_cst);
         check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
     } catch (...) {
-        close();
+        // If open_queue() failed while still in `starting`, tear down directly on this owner thread so close() never
+        // races with or waits on our own `starting` state.
+        if (state_.load(std::memory_order_acquire) == CaptureState::starting) {
+            teardown_queue();
+            state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+            if (wake_)
+                wake_->signal();
+        } else {
+            close();
+        }
         throw;
     }
 }
@@ -268,7 +278,6 @@ void Recorder::close() {
         switch (cur) {
         case CaptureState::stopped:
             return;
-        case CaptureState::starting:
         case CaptureState::running:
         case CaptureState::frozen:
             if (state_.compare_exchange_weak(cur, CaptureState::stopping, std::memory_order_seq_cst)) {
@@ -283,18 +292,22 @@ void Recorder::close() {
             }
             break;
         case CaptureState::recovering:
-            // Consumer thread inside wait_for() owns queue_ teardown/reopen; signal it to stop cleanly.
+            // Consumer thread inside wait_for() owns queue_ teardown/reopen; signal it to stop cleanly, then wait
+            // until it completes teardown and publishes CaptureState::stopped.
             if (state_.compare_exchange_weak(cur, CaptureState::stopping, std::memory_order_seq_cst)) {
                 recovery_flags_.store(route_none, std::memory_order_release);
                 if (wake_)
                     wake_->signal();
-                return;
             }
             break;
+        case CaptureState::starting:
         case CaptureState::stopping:
+            // Another thread currently owns queue_ setup or teardown. Keep signalling and wait lock-free until it
+            // reaches `stopped` (or transitions out of `starting`) so ~Recorder() / restart never races teardown.
             if (wake_)
                 wake_->signal();
-            return;
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            break;
         }
     }
 }
@@ -321,6 +334,8 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
 
         if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
             state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+            if (wake_)
+                wake_->signal();
             return Wake::stopped;
         }
         if (interrupted()) {
@@ -330,32 +345,43 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
             CaptureState rec = CaptureState::recovering;
             if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                if (wake_)
+                    wake_->signal();
                 return Wake::stopped;
             }
             return Wake::interrupted;
         }
 
+        bool transitioned_to_running = false;
         try {
             open_queue();
             CaptureState rec = CaptureState::recovering;
             if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
                 teardown_queue();
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                if (wake_)
+                    wake_->signal();
                 return Wake::stopped;
             }
+            transitioned_to_running = true;
             check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
             recovery_count_.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr, "ane-dictate: audio input route recovered (%s)\n",
                          format_route_events(reasons).c_str());
             return std::nullopt;
         } catch (const std::exception &e) {
-            // Re-enter recovering if AudioQueueStart failed after transitioning to running.
-            CaptureState cur = state_.load(std::memory_order_seq_cst);
-            if (cur == CaptureState::running)
-                (void)state_.compare_exchange_strong(cur, CaptureState::recovering, std::memory_order_seq_cst);
+            // Re-enter recovering if AudioQueueStart failed after transitioning to running. If another thread
+            // already transitioned running -> stopping/frozen, it now owns teardown_queue() and state_.
+            if (transitioned_to_running) {
+                CaptureState cur = CaptureState::running;
+                if (!state_.compare_exchange_strong(cur, CaptureState::recovering, std::memory_order_seq_cst))
+                    return Wake::stopped;
+            }
             teardown_queue();
             if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                if (wake_)
+                    wake_->signal();
                 return Wake::stopped;
             }
             const auto now = std::chrono::steady_clock::now();
@@ -366,6 +392,8 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
                 CaptureState rec = CaptureState::recovering;
                 if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
                     state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                    if (wake_)
+                        wake_->signal();
                     return Wake::stopped;
                 }
                 return Wake::timeout;
