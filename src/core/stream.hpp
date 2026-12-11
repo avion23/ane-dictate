@@ -108,19 +108,24 @@ class LiveStream {
     static constexpr size_t timed_context = stream_rate * 22 / 10;       // 2.2 s spoken anchor context
     static constexpr size_t min_bucket_context = stream_rate * 18 / 10;  // 1.8 s fallback anchor context > 8.4 s
     static constexpr size_t onset_speech_span = stream_rate * 32 / 100; // 320 ms (4 frames) voiced span before unsure word-0 freeze
-    static constexpr size_t right_horizon = stream_rate * 24 / 100;     // 240 ms active-speech right context for unsure words
+    static constexpr size_t right_horizon = stream_rate * 40 / 100;     // 400 ms (5 frames) active-speech right context for non-sure words
     // A word with >= fast_confidence and >= fast_margin followed by a confident word needs only fast_horizon.
-    static constexpr size_t fast_horizon = stream_rate * 12 / 100; // 120 ms
-    static constexpr float fast_confidence = 0.85f;
+    static constexpr size_t fast_horizon = stream_rate * 16 / 100; // 160 ms (2 frames)
+    static constexpr float fast_confidence = 0.90f;
     static constexpr float fast_margin = 0.35f;
-    static constexpr float follower_confidence = 0.85f;
+    static constexpr float follower_confidence = 0.90f;
     static constexpr size_t live_tick_ms = audio::live_tick_ms; // 80 ms = 1 FastConformer 8x frame
     static constexpr size_t next_tick_sample(size_t scheduled, size_t total_samples) {
         return std::max(scheduled + audio::live_tick_samples, total_samples + audio::live_tick_samples / 2);
     }
-    static constexpr size_t active_agreement = 2;   // consecutive transcripts that must agree on a word
-    static constexpr size_t fast_agreement = 2;     // consecutive transcripts for a word at fast_horizon (fast_confidence)
+    static constexpr size_t active_agreement = 3;   // consecutive transcripts for non-sure words during active speech
+    static constexpr size_t fast_agreement = 2;     // consecutive transcripts for sure words and pauses
     static constexpr size_t active_hold = 1;        // last words never typed during active speech
+    // Eternal-law bounded tail release: even when background noise/AGC prevents an acoustic pause, a final word whose
+    // spoken end lies >= tail_release_age behind the frontier and stayed identical for >= tail_release_runs ticks
+    // releases with Tail::open (staying in Phase::speech) so the last word can never stay trapped in pending.
+    static constexpr size_t tail_release_age = stream_rate * 56 / 100; // 560 ms (7 frames)
+    static constexpr size_t tail_release_runs = 5;
 
     enum class Action : uint8_t { skip, run_words, run_long_cut };
     enum class Phase : uint8_t {
