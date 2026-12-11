@@ -45,6 +45,67 @@ void dot_row_r1(const int8_t *__restrict__ w, const float *__restrict__ scale, c
         y[0] = prod;
 }
 
+// 2-row x 128 B cache-line NEON SDOT kernel for wide matrices (cols >= 1024).
+// Halves L1D x-vector loads vs 1-row while keeping only 2 contiguous streams per core (12 across 6 P-cores)
+// so Apple Silicon's L2/DRAM stream prefetcher stays saturated across DRAM-cold decoder weights.
+template <bool HasBias>
+void dot_rows2_r2(const int8_t *__restrict__ w, const float *__restrict__ scale, const float *__restrict__ bias,
+                  const int8_t *__restrict__ x, float x_scale, size_t cols, float *__restrict__ y) {
+    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+    int32x4_t b0 = vdupq_n_s32(0), b1 = vdupq_n_s32(0), b2 = vdupq_n_s32(0), b3 = vdupq_n_s32(0);
+    const int8_t *w0 = w;
+    const int8_t *w1 = w0 + cols;
+    size_t c = 0;
+    for (; c + 128 <= cols; c += 128) {
+        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
+        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
+        a0 = vdotq_s32(a0, vld1q_s8(w0 + c), x0);
+        a1 = vdotq_s32(a1, vld1q_s8(w0 + c + 16), x1);
+        a2 = vdotq_s32(a2, vld1q_s8(w0 + c + 32), x2);
+        a3 = vdotq_s32(a3, vld1q_s8(w0 + c + 48), x3);
+        b0 = vdotq_s32(b0, vld1q_s8(w1 + c), x0);
+        b1 = vdotq_s32(b1, vld1q_s8(w1 + c + 16), x1);
+        b2 = vdotq_s32(b2, vld1q_s8(w1 + c + 32), x2);
+        b3 = vdotq_s32(b3, vld1q_s8(w1 + c + 48), x3);
+
+        const int8x16_t x4 = vld1q_s8(x + c + 64), x5 = vld1q_s8(x + c + 80);
+        const int8x16_t x6 = vld1q_s8(x + c + 96), x7 = vld1q_s8(x + c + 112);
+        a0 = vdotq_s32(a0, vld1q_s8(w0 + c + 64), x4);
+        a1 = vdotq_s32(a1, vld1q_s8(w0 + c + 80), x5);
+        a2 = vdotq_s32(a2, vld1q_s8(w0 + c + 96), x6);
+        a3 = vdotq_s32(a3, vld1q_s8(w0 + c + 112), x7);
+        b0 = vdotq_s32(b0, vld1q_s8(w1 + c + 64), x4);
+        b1 = vdotq_s32(b1, vld1q_s8(w1 + c + 80), x5);
+        b2 = vdotq_s32(b2, vld1q_s8(w1 + c + 96), x6);
+        b3 = vdotq_s32(b3, vld1q_s8(w1 + c + 112), x7);
+    }
+    for (; c + 64 <= cols; c += 64) {
+        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
+        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
+        a0 = vdotq_s32(a0, vld1q_s8(w0 + c), x0);
+        a1 = vdotq_s32(a1, vld1q_s8(w0 + c + 16), x1);
+        a2 = vdotq_s32(a2, vld1q_s8(w0 + c + 32), x2);
+        a3 = vdotq_s32(a3, vld1q_s8(w0 + c + 48), x3);
+        b0 = vdotq_s32(b0, vld1q_s8(w1 + c), x0);
+        b1 = vdotq_s32(b1, vld1q_s8(w1 + c + 16), x1);
+        b2 = vdotq_s32(b2, vld1q_s8(w1 + c + 32), x2);
+        b3 = vdotq_s32(b3, vld1q_s8(w1 + c + 48), x3);
+    }
+    for (; c < cols; c += 16) {
+        const int8x16_t xv = vld1q_s8(x + c);
+        a0 = vdotq_s32(a0, vld1q_s8(w0 + c), xv);
+        b0 = vdotq_s32(b0, vld1q_s8(w1 + c), xv);
+    }
+    const int32x4_t s0 = vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3));
+    const int32x4_t s1 = vaddq_s32(vaddq_s32(b0, b1), vaddq_s32(b2, b3));
+    const int32x4_t p = vpaddq_s32(s0, s1);
+    const int32x2_t sum2 = vget_low_s32(vpaddq_s32(p, p));
+    float32x2_t out = vmul_f32(vcvt_f32_s32(sum2), vmul_f32(vld1_f32(scale), vdup_n_f32(x_scale)));
+    if constexpr (HasBias)
+        out = vadd_f32(vld1_f32(bias), out);
+    vst1_f32(y, out);
+}
+
 // 4-row x 4-accumulator NEON SDOT kernel (used by gemm8 single-batch tail and compact L2-hot matrices).
 template <bool HasBias>
 void dot_rows8_r4(const int8_t *__restrict__ w, const float *__restrict__ scale, const float *__restrict__ bias,
@@ -103,17 +164,21 @@ void dot_rows8_r4(const int8_t *__restrict__ w, const float *__restrict__ scale,
 }
 
 // 4-row x T-batch NEON SDOT microkernel for cache-blocked gemm8 (T in {2, 4, 6}).
-// T = 4: 16 accs + 4 w + 4 x = 24/32 regs; T = 6: 24 accs + 4 w + 1 x = 29/32 regs (0 spills).
+// Kept out-of-line with pre-hoisted batch pointers so clang keeps all 24 accumulators + 4 weights + 1 input
+// in registers (29/32 regs, 0 stack spills) without serial pointer-chasing adds inside the K loop.
 template <size_t T, bool HasBias>
-void dot_tile_4xT(const int8_t *__restrict__ w, const float *__restrict__ scale, const float *__restrict__ bias,
-                  const int8_t *__restrict__ x, const float *__restrict__ x_scale, size_t cols, size_t y_stride,
-                  float *__restrict__ y) {
+__attribute__((noinline)) void dot_tile_4xT(const int8_t *__restrict__ w, const float *__restrict__ scale,
+                                            const float *__restrict__ bias, const int8_t *__restrict__ x,
+                                            const float *__restrict__ x_scale, size_t cols, size_t y_stride,
+                                            float *__restrict__ y) {
     int32x4_t acc0[T], acc1[T], acc2[T], acc3[T];
+    const int8_t *xp[T];
     for (size_t t = 0; t < T; ++t) {
         acc0[t] = vdupq_n_s32(0);
         acc1[t] = vdupq_n_s32(0);
         acc2[t] = vdupq_n_s32(0);
         acc3[t] = vdupq_n_s32(0);
+        xp[t] = x + t * cols;
     }
 
     const int8_t *w0 = w;
@@ -127,7 +192,7 @@ void dot_tile_4xT(const int8_t *__restrict__ w, const float *__restrict__ scale,
         const int8x16_t vw2 = vld1q_s8(w2 + c);
         const int8x16_t vw3 = vld1q_s8(w3 + c);
         for (size_t t = 0; t < T; ++t) {
-            const int8x16_t vx = vld1q_s8(x + t * cols + c);
+            const int8x16_t vx = vld1q_s8(xp[t] + c);
             acc0[t] = vdotq_s32(acc0[t], vw0, vx);
             acc1[t] = vdotq_s32(acc1[t], vw1, vx);
             acc2[t] = vdotq_s32(acc2[t], vw2, vx);
@@ -155,16 +220,20 @@ void dot_tile_4xT(const int8_t *__restrict__ w, const float *__restrict__ scale,
 }
 
 template <size_t T, bool HasBias>
-void dot_tile_1xT(const int8_t *__restrict__ w, const float *__restrict__ scale, const float *__restrict__ bias,
-                  const int8_t *__restrict__ x, const float *__restrict__ x_scale, size_t cols, size_t y_stride,
-                  float *__restrict__ y) {
+__attribute__((noinline)) void dot_tile_1xT(const int8_t *__restrict__ w, const float *__restrict__ scale,
+                                            const float *__restrict__ bias, const int8_t *__restrict__ x,
+                                            const float *__restrict__ x_scale, size_t cols, size_t y_stride,
+                                            float *__restrict__ y) {
     int32x4_t acc[T];
-    for (size_t t = 0; t < T; ++t)
+    const int8_t *xp[T];
+    for (size_t t = 0; t < T; ++t) {
         acc[t] = vdupq_n_s32(0);
+        xp[t] = x + t * cols;
+    }
     for (size_t c = 0; c < cols; c += 16) {
         const int8x16_t vw = vld1q_s8(w + c);
         for (size_t t = 0; t < T; ++t)
-            acc[t] = vdotq_s32(acc[t], vw, vld1q_s8(x + t * cols + c));
+            acc[t] = vdotq_s32(acc[t], vw, vld1q_s8(xp[t] + c));
     }
     const float sc = scale[0];
     const float b0 = HasBias ? bias[0] : 0.f;
@@ -184,6 +253,9 @@ void run_rows(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t
     const float *bias = HasBias ? m.bias.data() : nullptr;
     size_t r = r_start;
     if (m.cols >= 1024) {
+        for (; r + 2 <= r_end; r += 2)
+            dot_rows2_r2<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
+                                  m.cols, y + r);
         for (; r < r_end; ++r)
             dot_row_r1<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
                                 m.cols, y + r);
@@ -220,56 +292,70 @@ template <bool HasBias> void run_lane(void *ctx, size_t /*lane*/) {
     }
 }
 
+// Choose a multiple-of-6 batch block so X_blk + 32 weight rows stay inside the 128 KiB P-core L1D:
+// e.g. cols=1280 -> 48 (60 KiB X + 40 KiB W), cols=768 -> 96 (72 KiB X + 24 KiB W), cols=512 -> 120.
+inline size_t gemm_batch_blk(size_t cols) {
+    constexpr size_t l1d_budget = 100u << 10;
+    const size_t w_32 = 32u * cols;
+    const size_t x_budget = l1d_budget > w_32 ? (l1d_budget - w_32) : size_t(60u << 10);
+    const size_t raw = cols > 0 ? (x_budget / cols) : size_t(48);
+    const size_t aligned = (raw / 6u) * 6u;
+    return std::clamp<size_t>(aligned, 48u, 120u);
+}
+
 template <bool HasBias>
 void run_gemm_rows(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t r_start,
                    size_t r_end) {
     const float *bias = HasBias ? m.bias.data() : nullptr;
-
-    // Block batch in chunks of 48 vectors so x_blk (~60 KB for cols=1280) + 4 weight rows (~5 KB) stay 100% L1D-hot.
-    constexpr size_t batch_blk = 48;
-    for (size_t b0 = 0; b0 < batch; b0 += batch_blk) {
-        const size_t b1 = std::min(batch, b0 + batch_blk);
-        size_t r = r_start;
-        for (; r + 4 <= r_end; r += 4) {
-            const int8_t *wr = m.w.data() + r * m.cols;
-            const float *sr = m.scale.data() + r;
-            const float *br = HasBias ? bias + r : nullptr;
-            size_t b = b0;
-            for (; b + 6 <= b1; b += 6)
-                dot_tile_4xT<6, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
-                                         y + b * m.rows + r);
-            for (; b + 4 <= b1; b += 4)
-                dot_tile_4xT<4, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
-                                         y + b * m.rows + r);
-            for (; b + 2 <= b1; b += 2)
-                dot_tile_4xT<2, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
-                                         y + b * m.rows + r);
-            for (; b < b1; ++b) {
-                const float xs = x_scale[b];
-                if (xs == 0.f) {
-                    if constexpr (HasBias)
-                        std::copy_n(br, 4, y + b * m.rows + r);
-                    else
-                        std::fill_n(y + b * m.rows + r, 4, 0.f);
-                } else {
-                    dot_rows8_r4<HasBias>(wr, sr, br, x + b * m.cols, xs, m.cols, y + b * m.rows + r);
+    const size_t batch_blk = gemm_batch_blk(m.cols);
+    // Tile rows in 32-row L1D strips when batch spans multiple blocks (keeps single-threaded gemm8 L1D-hot too).
+    const size_t row_blk = batch > batch_blk ? size_t(32) : (r_end - r_start);
+    for (size_t rb0 = r_start; rb0 < r_end; rb0 += row_blk) {
+        const size_t rb1 = std::min(r_end, rb0 + row_blk);
+        for (size_t b0 = 0; b0 < batch; b0 += batch_blk) {
+            const size_t b1 = std::min(batch, b0 + batch_blk);
+            size_t r = rb0;
+            for (; r + 4 <= rb1; r += 4) {
+                const int8_t *wr = m.w.data() + r * m.cols;
+                const float *sr = m.scale.data() + r;
+                const float *br = HasBias ? bias + r : nullptr;
+                size_t b = b0;
+                for (; b + 6 <= b1; b += 6)
+                    dot_tile_4xT<6, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
+                                             y + b * m.rows + r);
+                for (; b + 4 <= b1; b += 4)
+                    dot_tile_4xT<4, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
+                                             y + b * m.rows + r);
+                for (; b + 2 <= b1; b += 2)
+                    dot_tile_4xT<2, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
+                                             y + b * m.rows + r);
+                for (; b < b1; ++b) {
+                    const float xs = x_scale[b];
+                    if (xs == 0.f) {
+                        if constexpr (HasBias)
+                            std::copy_n(br, 4, y + b * m.rows + r);
+                        else
+                            std::fill_n(y + b * m.rows + r, 4, 0.f);
+                    } else {
+                        dot_rows8_r4<HasBias>(wr, sr, br, x + b * m.cols, xs, m.cols, y + b * m.rows + r);
+                    }
                 }
             }
-        }
-        for (; r < r_end; ++r) {
-            const int8_t *wr = m.w.data() + r * m.cols;
-            const float *sr = m.scale.data() + r;
-            const float *br = HasBias ? bias + r : nullptr;
-            size_t b = b0;
-            for (; b + 4 <= b1; b += 4)
-                dot_tile_1xT<4, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
-                                         y + b * m.rows + r);
-            for (; b < b1; ++b) {
-                const float xs = x_scale[b];
-                if (xs == 0.f) {
-                    y[b * m.rows + r] = HasBias ? br[0] : 0.f;
-                } else {
-                    dot_row_r1<HasBias>(wr, sr, br, x + b * m.cols, xs, m.cols, y + b * m.rows + r);
+            for (; r < rb1; ++r) {
+                const int8_t *wr = m.w.data() + r * m.cols;
+                const float *sr = m.scale.data() + r;
+                const float *br = HasBias ? bias + r : nullptr;
+                size_t b = b0;
+                for (; b + 4 <= b1; b += 4)
+                    dot_tile_1xT<4, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
+                                             y + b * m.rows + r);
+                for (; b < b1; ++b) {
+                    const float xs = x_scale[b];
+                    if (xs == 0.f) {
+                        y[b * m.rows + r] = HasBias ? br[0] : 0.f;
+                    } else {
+                        dot_row_r1<HasBias>(wr, sr, br, x + b * m.cols, xs, m.cols, y + b * m.rows + r);
+                    }
                 }
             }
         }
@@ -300,8 +386,19 @@ template <bool HasBias> void run_gemm_lane(void *ctx, size_t /*lane*/) {
     }
 }
 
-// Cache-line-aligned row chunk size (32 floats = 128 B = 1 Apple Silicon cache line) for lock-free dynamic stealing.
-inline size_t chunk_rows_for(size_t rows) { return rows > 2048 ? size_t(64) : size_t(32); }
+// Cache-line-aligned row chunk size (multiple of 32 floats = 128 B = 1 Apple Silicon cache line) for lock-free
+// dynamic stealing: targets ~3 contiguous chunks per lane for streaming GEMV / small-batch prefill so the L2/DRAM
+// hardware prefetcher stays locked across 64-512 KiB slices while keeping 16-32 chunks for P+E / preemption balance.
+inline size_t stream_chunk_rows(size_t rows, size_t lanes) {
+    const size_t eff = std::max<size_t>(lanes, 1u);
+    const size_t target = (rows + eff * 3u - 1u) / (eff * 3u);
+    const size_t aligned = (target + 31u) & ~size_t(31u);
+    return std::clamp<size_t>(aligned, 32u, 512u);
+}
+
+inline size_t gemm_chunk_rows(size_t rows, size_t batch, size_t lanes) {
+    return batch <= 12u ? stream_chunk_rows(rows, lanes) : size_t(32);
+}
 
 inline uint64_t read_cntvct() {
     uint64_t v = 0;
@@ -321,14 +418,13 @@ inline uint64_t us_to_ticks(uint64_t freq_hz, uint64_t us) {
 }
 
 // Time-bounded lock-free backoff using ARM64 CNTVCT_EL0:
-// 1. Active spin for `spin_ticks` (~100 us) keeps workers awake across single-threaded decode gaps (~10-80 us).
+// 1. Active ISB-paced spin for `spin_ticks` (~100 us) keeps workers awake across decode gaps (~10-80 us).
 // 2. 32 scheduler yields before sleeping so preempted peers can make progress under oversubscription.
 // 3. 50 us short sleep during active streaming gaps (< idle_ramp_ticks), ramping to 1 ms when long-idle.
 inline void backoff_wait(uint64_t start_tick, uint64_t spin_ticks, uint64_t idle_ramp_ticks, unsigned &yields) {
     const uint64_t elapsed = read_cntvct() - start_tick;
     if (elapsed < spin_ticks) {
-        for (int k = 0; k < 16; ++k)
-            asm volatile("yield");
+        asm volatile("isb");
         return;
     }
     if (yields < 32u) {
@@ -424,8 +520,9 @@ void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t la
     }
     const size_t weights = m.rows * m.cols;
     lanes = (weights >= parallel_min_weights && m.rows >= 32) ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
-    const size_t chunk = chunk_rows_for(m.rows);
-    const size_t eff_lanes = std::min(lanes, (m.rows + chunk - 1) / chunk);
+    const size_t max_eff = std::min(lanes, (m.rows + 31u) / 32u);
+    const size_t chunk = stream_chunk_rows(m.rows, max_eff);
+    const size_t eff_lanes = std::min(max_eff, (m.rows + chunk - 1) / chunk);
     if (eff_lanes <= 1) {
         if (m.bias.empty())
             run_rows<false>(m, x, x_scale, y, 0, m.rows);
@@ -447,8 +544,9 @@ void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch
     }
     const size_t work = batch * m.rows * m.cols;
     lanes = (work >= parallel_min_weights && m.rows >= 32) ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
-    const size_t chunk = chunk_rows_for(m.rows);
-    const size_t eff_lanes = std::min(lanes, (m.rows + chunk - 1) / chunk);
+    const size_t max_eff = std::min(lanes, (m.rows + 31u) / 32u);
+    const size_t chunk = gemm_chunk_rows(m.rows, batch, max_eff);
+    const size_t eff_lanes = std::min(max_eff, (m.rows + chunk - 1) / chunk);
     if (eff_lanes <= 1) {
         if (m.bias.empty())
             run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
@@ -494,7 +592,7 @@ LaneTeam::LaneTeam(size_t lanes)
         }
     } catch (...) {
         stop_.store(true, std::memory_order_release);
-        gen_.fetch_add(1, std::memory_order_release);
+        gen_.store(++next_gen_, std::memory_order_release);
         for (size_t i = 0; i < started; ++i) {
             if (workers_[i].joinable())
                 workers_[i].join();
@@ -507,7 +605,7 @@ LaneTeam::~LaneTeam() {
     if (n_lanes_ <= 1)
         return;
     stop_.store(true, std::memory_order_release);
-    gen_.fetch_add(1, std::memory_order_release);
+    gen_.store(++next_gen_, std::memory_order_release);
     for (size_t i = 0; i + 1 < n_lanes_; ++i) {
         if (workers_[i].joinable())
             workers_[i].join();
@@ -534,7 +632,7 @@ void LaneTeam::worker_loop(size_t lane_id) {
             return;
         if (lane_id < task_.active_lanes)
             task_.fn(task_.ctx, lane_id);
-        done_.fetch_add(1, std::memory_order_release);
+        done_[lane_id].gen.store(seen, std::memory_order_release);
     }
 }
 
@@ -548,15 +646,16 @@ void LaneTeam::parallel_for(size_t active_lanes, void (*fn)(void *, size_t), voi
     }
     const size_t clamped = std::min(active_lanes, n_lanes_);
     task_ = Task{fn, ctx, clamped};
-    done_.store(0, std::memory_order_relaxed);
-    gen_.fetch_add(1, std::memory_order_release);
+    const uint64_t g = ++next_gen_;
+    gen_.store(g, std::memory_order_release);
     fn(ctx, 0);
-    const size_t wait_for = n_lanes_ - 1;
-    if (done_.load(std::memory_order_acquire) < wait_for) {
-        const uint64_t start = read_cntvct();
-        unsigned yields = 0;
-        while (done_.load(std::memory_order_acquire) < wait_for)
-            backoff_wait(start, spin_ticks_, 0, yields);
+    for (size_t id = 1; id < n_lanes_; ++id) {
+        if (done_[id].gen.load(std::memory_order_acquire) < g) {
+            const uint64_t start = read_cntvct();
+            unsigned yields = 0;
+            while (done_[id].gen.load(std::memory_order_acquire) < g)
+                backoff_wait(start, spin_ticks_, 0, yields);
+        }
     }
 }
 
@@ -570,10 +669,11 @@ void LaneTeam::gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y)
             std::fill_n(y, m.rows, 0.f);
         return;
     }
-    const size_t chunk = chunk_rows_for(m.rows);
-    const size_t eff = (n_lanes_ > 1 && m.rows >= 32 && m.rows * m.cols >= 16384)
-                           ? std::min(n_lanes_, (m.rows + chunk - 1) / chunk)
-                           : 1;
+    const size_t max_eff = (n_lanes_ > 1 && m.rows >= 32 && m.rows * m.cols >= 16384)
+                               ? std::min(n_lanes_, (m.rows + 31u) / 32u)
+                               : 1;
+    const size_t chunk = stream_chunk_rows(m.rows, max_eff);
+    const size_t eff = std::min(max_eff, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (m.bias.empty())
             run_rows<false>(m, x, x_scale, y, 0, m.rows);
@@ -593,10 +693,11 @@ void LaneTeam::gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, si
         gemv8(m, x, x_scale[0], y);
         return;
     }
-    const size_t chunk = chunk_rows_for(m.rows);
-    const size_t eff = (n_lanes_ > 1 && m.rows >= 32 && batch * m.rows * m.cols >= 16384)
-                           ? std::min(n_lanes_, (m.rows + chunk - 1) / chunk)
-                           : 1;
+    const size_t max_eff = (n_lanes_ > 1 && m.rows >= 32 && batch * m.rows * m.cols >= 16384)
+                               ? std::min(n_lanes_, (m.rows + 31u) / 32u)
+                               : 1;
+    const size_t chunk = gemm_chunk_rows(m.rows, batch, max_eff);
+    const size_t eff = std::min(max_eff, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (m.bias.empty())
             run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
