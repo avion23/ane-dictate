@@ -179,58 +179,56 @@ void dot_tile_1xT(const int8_t *__restrict__ w, const float *__restrict__ scale,
     }
 }
 
+template <bool HasBias>
+void run_rows(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t r_start, size_t r_end) {
+    const float *bias = HasBias ? m.bias.data() : nullptr;
+    size_t r = r_start;
+    if (m.cols >= 1024) {
+        for (; r < r_end; ++r)
+            dot_row_r1<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
+                                m.cols, y + r);
+        return;
+    }
+    for (; r + 4 <= r_end; r += 4)
+        dot_rows8_r4<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
+                              m.cols, y + r);
+    for (; r < r_end; ++r)
+        dot_row_r1<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
+                            m.cols, y + r);
+}
+
 struct Job {
     const Matrix8 *m;
     const int8_t *x;
     float x_scale;
     float *y;
-    size_t share;
+    size_t chunk_rows;
+    alignas(128) std::atomic<size_t> next_row;
+
+    Job(const Matrix8 *m_, const int8_t *x_, float xs_, float *y_, size_t chunk_)
+        : m(m_), x(x_), x_scale(xs_), y(y_), chunk_rows(chunk_), next_row(0) {}
 };
 
-template <bool HasBias> void run_lane(void *ctx, size_t lane) {
-    const auto &p = *static_cast<const Job *>(ctx);
+template <bool HasBias> void run_lane(void *ctx, size_t /*lane*/) {
+    auto &p = *static_cast<Job *>(ctx);
     const auto &m = *p.m;
-    size_t r = lane * p.share;
-    if (r >= m.rows)
-        return;
-    const size_t end = std::min(m.rows, r + p.share);
-    const float *bias = HasBias ? m.bias.data() : nullptr;
-    if (m.cols >= 1024) {
-        for (; r < end; ++r)
-            dot_row_r1<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, p.x,
-                                p.x_scale, m.cols, p.y + r);
-        return;
+    for (;;) {
+        const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
+        if (r0 >= m.rows)
+            break;
+        run_rows<HasBias>(m, p.x, p.x_scale, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
     }
-    for (; r + 4 <= end; r += 4)
-        dot_rows8_r4<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, p.x, p.x_scale,
-                              m.cols, p.y + r);
-    for (; r < end; ++r)
-        dot_row_r1<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, p.x, p.x_scale,
-                            m.cols, p.y + r);
 }
 
-struct GemmJob {
-    const Matrix8 *m;
-    const int8_t *x;
-    const float *x_scale;
-    size_t batch;
-    float *y;
-    size_t share;
-};
-
-template <bool HasBias> void run_gemm_lane(void *ctx, size_t lane) {
-    const auto &p = *static_cast<const GemmJob *>(ctx);
-    const auto &m = *p.m;
-    const size_t r_start = lane * p.share;
-    if (r_start >= m.rows)
-        return;
-    const size_t r_end = std::min(m.rows, r_start + p.share);
+template <bool HasBias>
+void run_gemm_rows(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t r_start,
+                   size_t r_end) {
     const float *bias = HasBias ? m.bias.data() : nullptr;
 
     // Block batch in chunks of 48 vectors so x_blk (~60 KB for cols=1280) + 4 weight rows (~5 KB) stay 100% L1D-hot.
     constexpr size_t batch_blk = 48;
-    for (size_t b0 = 0; b0 < p.batch; b0 += batch_blk) {
-        const size_t b1 = std::min(p.batch, b0 + batch_blk);
+    for (size_t b0 = 0; b0 < batch; b0 += batch_blk) {
+        const size_t b1 = std::min(batch, b0 + batch_blk);
         size_t r = r_start;
         for (; r + 4 <= r_end; r += 4) {
             const int8_t *wr = m.w.data() + r * m.cols;
@@ -238,23 +236,23 @@ template <bool HasBias> void run_gemm_lane(void *ctx, size_t lane) {
             const float *br = HasBias ? bias + r : nullptr;
             size_t b = b0;
             for (; b + 6 <= b1; b += 6)
-                dot_tile_4xT<6, HasBias>(wr, sr, br, p.x + b * m.cols, p.x_scale + b, m.cols, m.rows,
-                                         p.y + b * m.rows + r);
+                dot_tile_4xT<6, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
+                                         y + b * m.rows + r);
             for (; b + 4 <= b1; b += 4)
-                dot_tile_4xT<4, HasBias>(wr, sr, br, p.x + b * m.cols, p.x_scale + b, m.cols, m.rows,
-                                         p.y + b * m.rows + r);
+                dot_tile_4xT<4, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
+                                         y + b * m.rows + r);
             for (; b + 2 <= b1; b += 2)
-                dot_tile_4xT<2, HasBias>(wr, sr, br, p.x + b * m.cols, p.x_scale + b, m.cols, m.rows,
-                                         p.y + b * m.rows + r);
+                dot_tile_4xT<2, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
+                                         y + b * m.rows + r);
             for (; b < b1; ++b) {
-                const float xs = p.x_scale[b];
+                const float xs = x_scale[b];
                 if (xs == 0.f) {
                     if constexpr (HasBias)
-                        std::copy_n(br, 4, p.y + b * m.rows + r);
+                        std::copy_n(br, 4, y + b * m.rows + r);
                     else
-                        std::fill_n(p.y + b * m.rows + r, 4, 0.f);
+                        std::fill_n(y + b * m.rows + r, 4, 0.f);
                 } else {
-                    dot_rows8_r4<HasBias>(wr, sr, br, p.x + b * m.cols, xs, m.cols, p.y + b * m.rows + r);
+                    dot_rows8_r4<HasBias>(wr, sr, br, x + b * m.cols, xs, m.cols, y + b * m.rows + r);
                 }
             }
         }
@@ -264,34 +262,84 @@ template <bool HasBias> void run_gemm_lane(void *ctx, size_t lane) {
             const float *br = HasBias ? bias + r : nullptr;
             size_t b = b0;
             for (; b + 4 <= b1; b += 4)
-                dot_tile_1xT<4, HasBias>(wr, sr, br, p.x + b * m.cols, p.x_scale + b, m.cols, m.rows,
-                                         p.y + b * m.rows + r);
+                dot_tile_1xT<4, HasBias>(wr, sr, br, x + b * m.cols, x_scale + b, m.cols, m.rows,
+                                         y + b * m.rows + r);
             for (; b < b1; ++b) {
-                const float xs = p.x_scale[b];
+                const float xs = x_scale[b];
                 if (xs == 0.f) {
-                    p.y[b * m.rows + r] = HasBias ? br[0] : 0.f;
+                    y[b * m.rows + r] = HasBias ? br[0] : 0.f;
                 } else {
-                    dot_row_r1<HasBias>(wr, sr, br, p.x + b * m.cols, xs, m.cols, p.y + b * m.rows + r);
+                    dot_row_r1<HasBias>(wr, sr, br, x + b * m.cols, xs, m.cols, y + b * m.rows + r);
                 }
             }
         }
     }
 }
 
-inline size_t align_up_32(size_t n) { return (n + 31) & ~size_t(31); }
+struct GemmJob {
+    const Matrix8 *m;
+    const int8_t *x;
+    const float *x_scale;
+    size_t batch;
+    float *y;
+    size_t chunk_rows;
+    alignas(128) std::atomic<size_t> next_row;
 
-// 3-stage lock-free barrier backoff: hardware yield (~10-15 us quiet fast path) -> 64 scheduler yields -> 50 us sleep
-// so USER_INTERACTIVE waiters never spin-convoy and starve preempted peers under heavy host/iOS oversubscription.
-inline void backoff_wait(unsigned &spins) {
-    if (spins < 2048u) {
-        ++spins;
-        asm volatile("yield");
-    } else if (spins < 2112u) {
-        ++spins;
-        std::this_thread::yield();
-    } else {
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    GemmJob(const Matrix8 *m_, const int8_t *x_, const float *xs_, size_t batch_, float *y_, size_t chunk_)
+        : m(m_), x(x_), x_scale(xs_), batch(batch_), y(y_), chunk_rows(chunk_), next_row(0) {}
+};
+
+template <bool HasBias> void run_gemm_lane(void *ctx, size_t /*lane*/) {
+    auto &p = *static_cast<GemmJob *>(ctx);
+    const auto &m = *p.m;
+    for (;;) {
+        const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
+        if (r0 >= m.rows)
+            break;
+        run_gemm_rows<HasBias>(m, p.x, p.x_scale, p.batch, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
     }
+}
+
+// Cache-line-aligned row chunk size (32 floats = 128 B = 1 Apple Silicon cache line) for lock-free dynamic stealing.
+inline size_t chunk_rows_for(size_t rows) { return rows > 2048 ? size_t(64) : size_t(32); }
+
+inline uint64_t read_cntvct() {
+    uint64_t v = 0;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+
+inline uint64_t read_cntfrq() {
+    uint64_t f = 0;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f;
+}
+
+inline uint64_t us_to_ticks(uint64_t freq_hz, uint64_t us) {
+    const uint64_t eff_freq = freq_hz > 0 ? freq_hz : 24000000ull;
+    return (eff_freq * us + 999999ull) / 1000000ull;
+}
+
+// Time-bounded lock-free backoff using ARM64 CNTVCT_EL0:
+// 1. Active spin for `spin_ticks` (~100 us) keeps workers awake across single-threaded decode gaps (~10-80 us).
+// 2. 32 scheduler yields before sleeping so preempted peers can make progress under oversubscription.
+// 3. 50 us short sleep during active streaming gaps (< idle_ramp_ticks), ramping to 1 ms when long-idle.
+inline void backoff_wait(uint64_t start_tick, uint64_t spin_ticks, uint64_t idle_ramp_ticks, unsigned &yields) {
+    const uint64_t elapsed = read_cntvct() - start_tick;
+    if (elapsed < spin_ticks) {
+        for (int k = 0; k < 16; ++k)
+            asm volatile("yield");
+        return;
+    }
+    if (yields < 32u) {
+        ++yields;
+        std::this_thread::yield();
+        return;
+    }
+    if (idle_ramp_ticks > 0 && elapsed >= idle_ramp_ticks)
+        std::this_thread::sleep_for(std::chrono::microseconds(1000));
+    else
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
 }
 
 } // namespace
@@ -376,13 +424,17 @@ void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t la
     }
     const size_t weights = m.rows * m.cols;
     lanes = (weights >= parallel_min_weights && m.rows >= 32) ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
-    // Round share up to 32 rows (128 B = Apple Silicon cache line) so lanes never false-share `y`.
-    const size_t share = lanes == 1 ? m.rows : align_up_32((m.rows + lanes - 1) / lanes);
-    const size_t eff_lanes = (m.rows + share - 1) / share;
-    Job job{&m, x, x_scale, y, share};
+    const size_t chunk = chunk_rows_for(m.rows);
+    const size_t eff_lanes = std::min(lanes, (m.rows + chunk - 1) / chunk);
+    if (eff_lanes <= 1) {
+        if (m.bias.empty())
+            run_rows<false>(m, x, x_scale, y, 0, m.rows);
+        else
+            run_rows<true>(m, x, x_scale, y, 0, m.rows);
+        return;
+    }
+    Job job(&m, x, x_scale, y, chunk);
     const auto fn = m.bias.empty() ? &run_lane<false> : &run_lane<true>;
-    if (eff_lanes <= 1)
-        return fn(&job, 0);
     dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, fn);
 }
 
@@ -395,28 +447,45 @@ void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch
     }
     const size_t work = batch * m.rows * m.cols;
     lanes = (work >= parallel_min_weights && m.rows >= 32) ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
-    const size_t share = lanes == 1 ? m.rows : align_up_32((m.rows + lanes - 1) / lanes);
-    const size_t eff_lanes = (m.rows + share - 1) / share;
-    GemmJob job{&m, x, x_scale, batch, y, share};
+    const size_t chunk = chunk_rows_for(m.rows);
+    const size_t eff_lanes = std::min(lanes, (m.rows + chunk - 1) / chunk);
+    if (eff_lanes <= 1) {
+        if (m.bias.empty())
+            run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
+        else
+            run_gemm_rows<true>(m, x, x_scale, batch, y, 0, m.rows);
+        return;
+    }
+    GemmJob job(&m, x, x_scale, batch, y, chunk);
     const auto fn = m.bias.empty() ? &run_gemm_lane<false> : &run_gemm_lane<true>;
-    if (eff_lanes <= 1)
-        return fn(&job, 0);
     dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, fn);
 }
 
 size_t perf_lanes() {
-    uint32_t cores = 1;
-    size_t sz = sizeof cores;
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &sz, nullptr, 0) != 0)
-        cores = 1;
-    return std::clamp<size_t>(cores, 1, max_lanes);
+    uint32_t p_cores = 0;
+    size_t sz = sizeof p_cores;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, nullptr, 0) != 0 || p_cores == 0)
+        p_cores = 1;
+    uint32_t total = p_cores;
+    // On 2P+4E Apple Silicon (iPhone A15-A18), P-cores alone under-utilize memory bandwidth; dynamic row stealing
+    // lets P+E cores cooperate cleanly without straggler stalls while keeping M-series (4P+) strictly on P-cores.
+    if (p_cores < 4) {
+        uint32_t e_cores = 0;
+        sz = sizeof e_cores;
+        if (sysctlbyname("hw.perflevel1.physicalcpu", &e_cores, &sz, nullptr, 0) == 0)
+            total += e_cores;
+    }
+    return std::clamp<size_t>(total, 1, max_lanes);
 }
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "LaneTeam requires lock-free atomic uint64_t");
 static_assert(std::atomic<size_t>::is_always_lock_free, "LaneTeam requires lock-free atomic size_t");
 static_assert(std::atomic<bool>::is_always_lock_free, "LaneTeam requires lock-free atomic bool");
 
-LaneTeam::LaneTeam(size_t lanes) : n_lanes_(std::clamp<size_t>(lanes, 1, max_team_lanes)) {
+LaneTeam::LaneTeam(size_t lanes)
+    : n_lanes_(std::clamp<size_t>(lanes, 1, max_team_lanes)),
+      spin_ticks_(us_to_ticks(read_cntfrq(), 100)),
+      idle_ramp_ticks_(us_to_ticks(read_cntfrq(), 250000)) {
     size_t started = 0;
     try {
         for (size_t id = 1; id < n_lanes_; ++id) {
@@ -450,12 +519,15 @@ void LaneTeam::worker_loop(size_t lane_id) {
     uint64_t seen = 0;
     for (;;) {
         uint64_t cur = gen_.load(std::memory_order_acquire);
-        unsigned spins = 0;
-        while (cur == seen) {
-            if (stop_.load(std::memory_order_acquire))
-                return;
-            backoff_wait(spins);
-            cur = gen_.load(std::memory_order_acquire);
+        if (cur == seen) {
+            const uint64_t start = read_cntvct();
+            unsigned yields = 0;
+            while (cur == seen) {
+                if (stop_.load(std::memory_order_acquire))
+                    return;
+                backoff_wait(start, spin_ticks_, idle_ramp_ticks_, yields);
+                cur = gen_.load(std::memory_order_acquire);
+            }
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire))
@@ -480,9 +552,12 @@ void LaneTeam::parallel_for(size_t active_lanes, void (*fn)(void *, size_t), voi
     gen_.fetch_add(1, std::memory_order_release);
     fn(ctx, 0);
     const size_t wait_for = n_lanes_ - 1;
-    unsigned spins = 0;
-    while (done_.load(std::memory_order_acquire) < wait_for)
-        backoff_wait(spins);
+    if (done_.load(std::memory_order_acquire) < wait_for) {
+        const uint64_t start = read_cntvct();
+        unsigned yields = 0;
+        while (done_.load(std::memory_order_acquire) < wait_for)
+            backoff_wait(start, spin_ticks_, 0, yields);
+    }
 }
 
 void LaneTeam::gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y) {
@@ -495,15 +570,19 @@ void LaneTeam::gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y)
             std::fill_n(y, m.rows, 0.f);
         return;
     }
-    const auto fn = m.bias.empty() ? &run_lane<false> : &run_lane<true>;
-    if (n_lanes_ <= 1 || m.rows < 32 || m.rows * m.cols < 16384) {
-        Job job{&m, x, x_scale, y, m.rows};
-        fn(&job, 0);
+    const size_t chunk = chunk_rows_for(m.rows);
+    const size_t eff = (n_lanes_ > 1 && m.rows >= 32 && m.rows * m.cols >= 16384)
+                           ? std::min(n_lanes_, (m.rows + chunk - 1) / chunk)
+                           : 1;
+    if (eff <= 1) {
+        if (m.bias.empty())
+            run_rows<false>(m, x, x_scale, y, 0, m.rows);
+        else
+            run_rows<true>(m, x, x_scale, y, 0, m.rows);
         return;
     }
-    const size_t share = align_up_32((m.rows + n_lanes_ - 1) / n_lanes_);
-    const size_t eff = (m.rows + share - 1) / share;
-    Job job{&m, x, x_scale, y, share};
+    Job job(&m, x, x_scale, y, chunk);
+    const auto fn = m.bias.empty() ? &run_lane<false> : &run_lane<true>;
     parallel_for(eff, fn, &job);
 }
 
@@ -514,15 +593,19 @@ void LaneTeam::gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, si
         gemv8(m, x, x_scale[0], y);
         return;
     }
-    const auto fn = m.bias.empty() ? &run_gemm_lane<false> : &run_gemm_lane<true>;
-    if (n_lanes_ <= 1 || m.rows < 32 || batch * m.rows * m.cols < 16384) {
-        GemmJob job{&m, x, x_scale, batch, y, m.rows};
-        fn(&job, 0);
+    const size_t chunk = chunk_rows_for(m.rows);
+    const size_t eff = (n_lanes_ > 1 && m.rows >= 32 && batch * m.rows * m.cols >= 16384)
+                           ? std::min(n_lanes_, (m.rows + chunk - 1) / chunk)
+                           : 1;
+    if (eff <= 1) {
+        if (m.bias.empty())
+            run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
+        else
+            run_gemm_rows<true>(m, x, x_scale, batch, y, 0, m.rows);
         return;
     }
-    const size_t share = align_up_32((m.rows + n_lanes_ - 1) / n_lanes_);
-    const size_t eff = (m.rows + share - 1) / share;
-    GemmJob job{&m, x, x_scale, batch, y, share};
+    GemmJob job(&m, x, x_scale, batch, y, chunk);
+    const auto fn = m.bias.empty() ? &run_gemm_lane<false> : &run_gemm_lane<true>;
     parallel_for(eff, fn, &job);
 }
 } // namespace dictate::simd

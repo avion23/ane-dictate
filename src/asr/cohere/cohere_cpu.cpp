@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -444,6 +445,35 @@ void rmsnorm_inplace(float *x, const float *w, size_t dim, float eps) {
     rmsnorm_vec(x, w, dim, eps, x);
 }
 
+// Fuses FP64-variance RMSNorm and NEON binary16 conversion with strict Inf/NaN detection.
+bool rmsnorm_to_f16(const float *x, const float *w, size_t dim, float eps, float16_t *out) {
+    const double sum_sq = sum_sq_f64_neon(x, dim);
+    const float inv_rms = float(1.0 / std::sqrt(sum_sq / double(dim) + double(eps)));
+    const float32x4_t vinv = vdupq_n_f32(inv_rms);
+    const uint16x8_t exp_mask = vdupq_n_u16(0x7c00u);
+    uint16x8_t any_nonfinite = vdupq_n_u16(0);
+    size_t i = 0;
+    for (; i + 8 <= dim; i += 8) {
+        const float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
+        const float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4));
+        const float16x8_t h = vcombine_f16(vcvt_f16_f32(y0), vcvt_f16_f32(y1));
+        const uint16x8_t bits = vreinterpretq_u16_f16(h);
+        any_nonfinite = vorrq_u16(any_nonfinite, vceqq_u16(vandq_u16(bits, exp_mask), exp_mask));
+        vst1q_f16(out + i, h);
+    }
+    bool ok = vmaxvq_u16(any_nonfinite) == 0u;
+    for (; i < dim; ++i) {
+        const float y = x[i] * inv_rms * w[i];
+        const float16_t h = static_cast<float16_t>(y);
+        uint16_t bits = 0;
+        std::memcpy(&bits, &h, sizeof(bits));
+        if ((bits & 0x7c00u) == 0x7c00u)
+            ok = false;
+        out[i] = h;
+    }
+    return ok;
+}
+
 float quantize_with_peak_neon(const float *x, int8_t *q, size_t n, float peak) {
     constexpr float min_peak = 0x1p-100f;
     if (peak < min_peak) {
@@ -840,6 +870,142 @@ void weighted_sum_rows_gqa2(const float *probs0, const float *probs1, const floa
     if (j < head_dim) {
         weighted_sum_rows(probs0, rows, n_rows, head_dim, out0);
         weighted_sum_rows(probs1, rows, n_rows, head_dim, out1);
+    }
+}
+
+float dot_f32_f16_neon(const float *a, const float16_t *b, int dim) {
+    float32x4_t acc0 = vdupq_n_f32(0.f);
+    float32x4_t acc1 = vdupq_n_f32(0.f);
+    int i = 0;
+    for (; i + 8 <= dim; i += 8) {
+        const float16x8_t hb = vld1q_f16(b + i);
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vcvt_f32_f16(vget_low_f16(hb)));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vcvt_high_f32_f16(hb));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < dim; ++i)
+        sum += a[i] * float(b[i]);
+    return sum;
+}
+
+// 4-row tiled attention scores over FP16 K rows widened into FP32 FMA accumulators (2x lower KV memory bandwidth).
+void attn_scores_f16_neon(const float *q, const float16_t *k_rows, int n_rows, int hd, float scale, float *scores) {
+    const float32x4_t vscale = vdupq_n_f32(scale);
+    int t = 0;
+    for (; t + 4 <= n_rows; t += 4) {
+        const float16_t *k0 = k_rows + size_t(t) * size_t(hd);
+        const float16_t *k1 = k0 + hd;
+        const float16_t *k2 = k1 + hd;
+        const float16_t *k3 = k2 + hd;
+        float32x4_t a0 = vdupq_n_f32(0.f), b0 = vdupq_n_f32(0.f);
+        float32x4_t a1 = vdupq_n_f32(0.f), b1 = vdupq_n_f32(0.f);
+        float32x4_t a2 = vdupq_n_f32(0.f), b2 = vdupq_n_f32(0.f);
+        float32x4_t a3 = vdupq_n_f32(0.f), b3 = vdupq_n_f32(0.f);
+        int j = 0;
+        for (; j + 8 <= hd; j += 8) {
+            const float32x4_t q0 = vld1q_f32(q + j);
+            const float32x4_t q1 = vld1q_f32(q + j + 4);
+            const float16x8_t hk0 = vld1q_f16(k0 + j);
+            const float16x8_t hk1 = vld1q_f16(k1 + j);
+            const float16x8_t hk2 = vld1q_f16(k2 + j);
+            const float16x8_t hk3 = vld1q_f16(k3 + j);
+            a0 = vfmaq_f32(a0, q0, vcvt_f32_f16(vget_low_f16(hk0)));
+            b0 = vfmaq_f32(b0, q1, vcvt_high_f32_f16(hk0));
+            a1 = vfmaq_f32(a1, q0, vcvt_f32_f16(vget_low_f16(hk1)));
+            b1 = vfmaq_f32(b1, q1, vcvt_high_f32_f16(hk1));
+            a2 = vfmaq_f32(a2, q0, vcvt_f32_f16(vget_low_f16(hk2)));
+            b2 = vfmaq_f32(b2, q1, vcvt_high_f32_f16(hk2));
+            a3 = vfmaq_f32(a3, q0, vcvt_f32_f16(vget_low_f16(hk3)));
+            b3 = vfmaq_f32(b3, q1, vcvt_high_f32_f16(hk3));
+        }
+        const float32x4_t s0 = vaddq_f32(a0, b0), s1 = vaddq_f32(a1, b1);
+        const float32x4_t s2 = vaddq_f32(a2, b2), s3 = vaddq_f32(a3, b3);
+        const float32x4_t sum4 = vpaddq_f32(vpaddq_f32(s0, s1), vpaddq_f32(s2, s3));
+        vst1q_f32(scores + t, vmulq_f32(sum4, vscale));
+        if (j < hd) {
+            for (int r = 0; r < 4; ++r) {
+                float tail = 0.f;
+                const float16_t *kr = k_rows + size_t(t + r) * size_t(hd);
+                for (int jj = j; jj < hd; ++jj)
+                    tail += q[jj] * float(kr[jj]);
+                scores[t + r] += tail * scale;
+            }
+        }
+    }
+    for (; t < n_rows; ++t)
+        scores[t] = dot_f32_f16_neon(q, k_rows + size_t(t) * size_t(hd), hd) * scale;
+}
+
+// Register-tiled weighted sum over FP16 V rows widened into FP32 FMA accumulators (64 elements = 1 cache line / load).
+void weighted_sum_rows_f16(const float *probs, const float16_t *rows, int n_rows, int head_dim, float *out) {
+    int j = 0;
+    for (; j + 64 <= head_dim; j += 64) {
+        float32x4_t a0 = vdupq_n_f32(0.f), a1 = vdupq_n_f32(0.f), a2 = vdupq_n_f32(0.f), a3 = vdupq_n_f32(0.f);
+        float32x4_t a4 = vdupq_n_f32(0.f), a5 = vdupq_n_f32(0.f), a6 = vdupq_n_f32(0.f), a7 = vdupq_n_f32(0.f);
+        float32x4_t a8 = vdupq_n_f32(0.f), a9 = vdupq_n_f32(0.f), a10 = vdupq_n_f32(0.f), a11 = vdupq_n_f32(0.f);
+        float32x4_t a12 = vdupq_n_f32(0.f), a13 = vdupq_n_f32(0.f), a14 = vdupq_n_f32(0.f), a15 = vdupq_n_f32(0.f);
+        for (int t = 0; t < n_rows; ++t) {
+            const float p = probs[t];
+            if (p == 0.f)
+                continue;
+            const float16_t *v = rows + size_t(t) * size_t(head_dim) + j;
+            const float32x4_t vp = vdupq_n_f32(p);
+            const float16x8_t h0 = vld1q_f16(v);
+            const float16x8_t h1 = vld1q_f16(v + 8);
+            const float16x8_t h2 = vld1q_f16(v + 16);
+            const float16x8_t h3 = vld1q_f16(v + 24);
+            const float16x8_t h4 = vld1q_f16(v + 32);
+            const float16x8_t h5 = vld1q_f16(v + 40);
+            const float16x8_t h6 = vld1q_f16(v + 48);
+            const float16x8_t h7 = vld1q_f16(v + 56);
+            a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(h0)), vp);
+            a1 = vfmaq_f32(a1, vcvt_high_f32_f16(h0), vp);
+            a2 = vfmaq_f32(a2, vcvt_f32_f16(vget_low_f16(h1)), vp);
+            a3 = vfmaq_f32(a3, vcvt_high_f32_f16(h1), vp);
+            a4 = vfmaq_f32(a4, vcvt_f32_f16(vget_low_f16(h2)), vp);
+            a5 = vfmaq_f32(a5, vcvt_high_f32_f16(h2), vp);
+            a6 = vfmaq_f32(a6, vcvt_f32_f16(vget_low_f16(h3)), vp);
+            a7 = vfmaq_f32(a7, vcvt_high_f32_f16(h3), vp);
+            a8 = vfmaq_f32(a8, vcvt_f32_f16(vget_low_f16(h4)), vp);
+            a9 = vfmaq_f32(a9, vcvt_high_f32_f16(h4), vp);
+            a10 = vfmaq_f32(a10, vcvt_f32_f16(vget_low_f16(h5)), vp);
+            a11 = vfmaq_f32(a11, vcvt_high_f32_f16(h5), vp);
+            a12 = vfmaq_f32(a12, vcvt_f32_f16(vget_low_f16(h6)), vp);
+            a13 = vfmaq_f32(a13, vcvt_high_f32_f16(h6), vp);
+            a14 = vfmaq_f32(a14, vcvt_f32_f16(vget_low_f16(h7)), vp);
+            a15 = vfmaq_f32(a15, vcvt_high_f32_f16(h7), vp);
+        }
+        vst1q_f32(out + j, a0);
+        vst1q_f32(out + j + 4, a1);
+        vst1q_f32(out + j + 8, a2);
+        vst1q_f32(out + j + 12, a3);
+        vst1q_f32(out + j + 16, a4);
+        vst1q_f32(out + j + 20, a5);
+        vst1q_f32(out + j + 24, a6);
+        vst1q_f32(out + j + 28, a7);
+        vst1q_f32(out + j + 32, a8);
+        vst1q_f32(out + j + 36, a9);
+        vst1q_f32(out + j + 40, a10);
+        vst1q_f32(out + j + 44, a11);
+        vst1q_f32(out + j + 48, a12);
+        vst1q_f32(out + j + 52, a13);
+        vst1q_f32(out + j + 56, a14);
+        vst1q_f32(out + j + 60, a15);
+    }
+    if (j < head_dim) {
+        std::fill_n(out + j, size_t(head_dim - j), 0.f);
+        for (int t = 0; t < n_rows; ++t) {
+            const float p = probs[t];
+            if (p == 0.f)
+                continue;
+            const float16_t *v_row = rows + size_t(t) * size_t(head_dim);
+            const float32x4_t vp = vdupq_n_f32(p);
+            int jj = j;
+            for (; jj + 4 <= head_dim; jj += 4)
+                vst1q_f32(out + jj, vfmaq_f32(vld1q_f32(out + jj), vcvt_f32_f16(vld1_f16(v_row + jj)), vp));
+            for (; jj < head_dim; ++jj)
+                out[jj] += p * float(v_row[jj]);
+        }
     }
 }
 
@@ -1313,6 +1479,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     const int qkv_dim = (q_heads + 2 * kv_heads) * hd;
     const int cq_dim = q_heads * hd;
 
+    const size_t cross_score_stride = (size_t(valid_t) + 31u) & ~size_t(31u);
     reserve_buf(sc.cross_k, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
     reserve_buf(sc.cross_v, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
     reserve_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
@@ -1320,6 +1487,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     reserve_buf(sc.logits, size_t(n_vocab));
     reserve_buf(sc.scores, size_t(std::max(max_pos, valid_t)));
     reserve_buf(sc.scores2, size_t(std::max(max_pos, valid_t)));
+    reserve_buf(sc.cross_scores, size_t(q_heads) * cross_score_stride);
     reserve_buf(sc.gu_buf, size_t(2 * d_ffn));
     reserve_buf(sc.ffn_mid, size_t(d_ffn));
     reserve_buf(sc.q_buf, size_t(std::max({d_dec, d_enc, d_ffn})));
@@ -1401,29 +1569,62 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         }
     };
 
+    // Persistent RAII-scoped lock-free LaneTeam owned by CohereDecoder across chunks/utterances (zero globals).
+    const size_t eff_lanes = std::clamp<size_t>(lanes, 1, simd::LaneTeam::max_team_lanes);
+    if (!team_ || team_->lanes() != eff_lanes)
+        team_ = std::make_unique<simd::LaneTeam>(eff_lanes);
+    simd::LaneTeam &team = *team_;
+
     const auto run_cross_attn = [&](int l, bool record_align, float *cq_ptr, const float *cross_qn, float *attn_out) {
-        const float inv_qh = 1.f / float(q_heads);
-        for (int qh = 0; qh < q_heads; ++qh) {
+        const size_t head_stride = size_t(valid_t) * size_t(hd);
+        const float16_t *ck_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
+        const float16_t *cv_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
+
+        const auto run_head = [&](int qh) {
             float *cq_vec = cq_ptr + size_t(qh * hd);
             rmsnorm_inplace(cq_vec, cross_qn, size_t(hd), eps);
-            const float *ck_base =
-                sc.cross_k.data() + (size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) * size_t(hd);
-            const float *cv_base =
-                sc.cross_v.data() + (size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) * size_t(hd);
-            attn_scores_f32_neon(cq_vec, ck_base, valid_t, hd, inv_sqrt_hd, sc.scores.data());
-            softmax_inplace(sc.scores.data(), valid_t);
-            if (record_align) {
+            float *h_scores = sc.cross_scores.data() + size_t(qh) * cross_score_stride;
+            attn_scores_f16_neon(cq_vec, ck_layer + size_t(qh) * head_stride, valid_t, hd, inv_sqrt_hd, h_scores);
+            softmax_inplace(h_scores, valid_t);
+            weighted_sum_rows_f16(h_scores, cv_layer + size_t(qh) * head_stride, valid_t, hd,
+                                  attn_out + size_t(qh * hd));
+        };
+
+        if (team.lanes() > 1 && q_heads > 1 && valid_t >= 8) {
+            struct CrossHeadJob {
+                decltype(run_head) *fn;
+                size_t n_heads;
+                alignas(128) std::atomic<size_t> next_head;
+                CrossHeadJob(decltype(run_head) *f, size_t n) : fn(f), n_heads(n), next_head(0) {}
+            };
+            CrossHeadJob job(&run_head, size_t(q_heads));
+            const auto worker = [](void *ctx, size_t /*lane*/) {
+                auto &j = *static_cast<CrossHeadJob *>(ctx);
+                for (;;) {
+                    const size_t qh = j.next_head.fetch_add(1, std::memory_order_relaxed);
+                    if (qh >= j.n_heads)
+                        break;
+                    (*j.fn)(int(qh));
+                }
+            };
+            team.parallel_for(std::min(size_t(q_heads), team.lanes()), worker, &job);
+        } else {
+            for (int qh = 0; qh < q_heads; ++qh)
+                run_head(qh);
+        }
+
+        if (record_align) {
+            const float inv_qh = 1.f / float(q_heads);
+            for (int qh = 0; qh < q_heads; ++qh) {
+                const float *h_scores = sc.cross_scores.data() + size_t(qh) * cross_score_stride;
                 for (int t = 0; t < valid_t; ++t)
-                    sc.align_attn[size_t(t)] += sc.scores[size_t(t)] * inv_qh;
+                    sc.align_attn[size_t(t)] += h_scores[t] * inv_qh;
             }
-            weighted_sum_rows(sc.scores.data(), cv_base, valid_t, hd, attn_out + size_t(qh * hd));
         }
     };
 
-    // 1. Precompute fused cross-attention K (with cross.kn RMSNorm) & V across [0..<valid_t] via cache-blocked gemm8.
-    // One RAII-scoped lock-free LaneTeam serves cross_kv, 6-token prefill, and all per-token projections without
-    // per-projection GCD fork-join barriers.
-    simd::LaneTeam team(lanes);
+    // 1. Precompute fused cross-attention K (with cross.kn RMSNorm) & V in IEEE binary16 across [0..<valid_t] via
+    // cache-blocked gemm8 and parallel per-head transpose/quantization.
     for (int t = 0; t < valid_t; ++t) {
         sc.enc_s[size_t(t)] = simd::quantize_vec(enc_row + size_t(t) * size_t(d_enc),
                                                  sc.enc_q.data() + size_t(t) * size_t(d_enc), size_t(d_enc));
@@ -1432,22 +1633,56 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     for (int l = 0; l < n_layers; ++l) {
         const auto &ly = layers[size_t(l)];
         team.gemm8(ly.cross_kv, sc.enc_q.data(), sc.enc_s.data(), size_t(valid_t), sc.kv_tmp.data());
-        float *k_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * size_t(valid_t) * size_t(hd);
-        float *v_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * size_t(valid_t) * size_t(hd);
         const size_t head_stride = size_t(valid_t) * size_t(hd);
-        for (int t = 0; t < valid_t; ++t) {
-            const float *row = sc.kv_tmp.data() + size_t(t) * kv_stride;
-            const float *v_src = row + size_t(q_heads * hd);
-            const size_t t_off = size_t(t) * size_t(hd);
-            for (int qh = 0; qh < q_heads; ++qh) {
-                rmsnorm_vec(row + size_t(qh * hd), ly.cross_kn.data(), size_t(hd), eps,
-                            k_layer + size_t(qh) * head_stride + t_off);
-                std::copy_n(v_src + size_t(qh * hd), hd, v_layer + size_t(qh) * head_stride + t_off);
+        float16_t *k_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
+        float16_t *v_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
+        std::atomic<bool> kv_ok{true};
+        const auto pack_head = [&](int qh) {
+            float16_t *k_head = k_layer + size_t(qh) * head_stride;
+            float16_t *v_head = v_layer + size_t(qh) * head_stride;
+            bool ok = true;
+            for (int t = 0; t < valid_t; ++t) {
+                const float *row = sc.kv_tmp.data() + size_t(t) * kv_stride;
+                const float *v_src = row + size_t(q_heads * hd);
+                const size_t t_off = size_t(t) * size_t(hd);
+                if (!rmsnorm_to_f16(row + size_t(qh * hd), ly.cross_kn.data(), size_t(hd), eps, k_head + t_off))
+                    ok = false;
+                if (!ane_io::to_f16(v_src + size_t(qh * hd), v_head + t_off, size_t(hd)))
+                    ok = false;
             }
+            if (!ok)
+                kv_ok.store(false, std::memory_order_relaxed);
+        };
+        if (team.lanes() > 1 && q_heads > 1 && valid_t >= 8) {
+            struct PackHeadJob {
+                decltype(pack_head) *fn;
+                size_t n_heads;
+                alignas(128) std::atomic<size_t> next_head;
+                PackHeadJob(decltype(pack_head) *f, size_t n) : fn(f), n_heads(n), next_head(0) {}
+            };
+            PackHeadJob job(&pack_head, size_t(q_heads));
+            const auto worker = [](void *ctx, size_t /*lane*/) {
+                auto &j = *static_cast<PackHeadJob *>(ctx);
+                for (;;) {
+                    const size_t qh = j.next_head.fetch_add(1, std::memory_order_relaxed);
+                    if (qh >= j.n_heads)
+                        break;
+                    (*j.fn)(int(qh));
+                }
+            };
+            team.parallel_for(std::min(size_t(q_heads), team.lanes()), worker, &job);
+        } else {
+            for (int qh = 0; qh < q_heads; ++qh)
+                pack_head(qh);
         }
+        if (!kv_ok.load(std::memory_order_relaxed))
+            throw std::runtime_error("cohere: non-finite or out-of-range cross-attention KV");
     }
 
     // 2a. Batched 6-token prompt prefill: streams all decoder weights 1x instead of 6x (exact integer-identical dots).
+    // On the final decoder layer (l == n_layers - 1), self-KV is still populated for all prompt positions, while
+    // post-KV projections (self_attn/self_o/cross_attn/FFN) run only on the final prompt token (p == prompt_len - 1),
+    // because prefix hidden states p < prompt_len - 1 have no downstream consumers (0-ULP identical).
     const int align_layer = n_layers >= 2 ? (n_layers / 2) : 0;
     for (int p = 0; p < prompt_len; ++p) {
         sc.history.push_back(prompt[size_t(p)]);
@@ -1457,6 +1692,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
 
     for (int l = 0; l < n_layers; ++l) {
         const auto &ly = layers[size_t(l)];
+        const bool last_layer = (l == n_layers - 1);
 
         // a) Batched self-attention QKV + causal self-attention + O
         for (int p = 0; p < prompt_len; ++p) {
@@ -1471,10 +1707,12 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             float *q_ptr = sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim);
             float *k_ptr = q_ptr + size_t(q_heads * hd);
             const float *v_ptr = k_ptr + size_t(kv_heads * hd);
-            for (int qh = 0; qh < q_heads; ++qh) {
-                float *qh_vec = q_ptr + size_t(qh * hd);
-                rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
-                apply_rope_1d_vec(qh_vec, c_tab, s_tab, hd);
+            if (!last_layer || p == prompt_len - 1) {
+                for (int qh = 0; qh < q_heads; ++qh) {
+                    float *qh_vec = q_ptr + size_t(qh * hd);
+                    rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
+                    apply_rope_1d_vec(qh_vec, c_tab, s_tab, hd);
+                }
             }
             for (int kh = 0; kh < kv_heads; ++kh) {
                 float *kh_vec = k_ptr + size_t(kh * hd);
@@ -1485,6 +1723,33 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                 std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
                 std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
             }
+        }
+        if (last_layer) {
+            std::copy_n(sc.pf_x.data() + size_t(prompt_len - 1) * size_t(d_dec), d_dec, sc.cur_x.data());
+            const float *last_q = sc.pf_qkv.data() + size_t(prompt_len - 1) * size_t(qkv_dim);
+            run_self_attn(l, prompt_len, last_q, sc.attn_cat.data());
+            const float s_ao = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
+            team.gemv8(ly.self_o, sc.q_buf.data(), s_ao, sc.proj_out.data());
+            add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+
+            const float s_cq =
+                rmsnorm_and_quantize(sc.cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
+                                     sc.q_buf.data());
+            team.gemv8(ly.cross_q, sc.q_buf.data(), s_cq, sc.cq_buf.data());
+            run_cross_attn(l, l == align_layer, sc.cq_buf.data(), ly.cross_qn.data(), sc.attn_cat.data());
+            const float s_co = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
+            team.gemv8(ly.cross_o, sc.q_buf.data(), s_co, sc.proj_out.data());
+            add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+
+            const float s_ffn =
+                rmsnorm_and_quantize(sc.cur_x.data(), ly.ffn_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
+                                     sc.q_buf.data());
+            team.gemv8(ly.ffn_gu, sc.q_buf.data(), s_ffn, sc.gu_buf.data());
+            const float s_mid =
+                swiglu_and_quantize(sc.gu_buf.data(), size_t(d_ffn), sc.ffn_mid.data(), sc.q_buf.data());
+            team.gemv8(ly.ffn_down, sc.q_buf.data(), s_mid, sc.proj_out.data());
+            add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
+            break;
         }
         for (int p = 0; p < prompt_len; ++p) {
             const float *q_ptr = sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim);
@@ -1527,7 +1792,6 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         team.gemm8(ly.ffn_down, sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
         add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
     }
-    std::copy_n(sc.pf_x.data() + size_t(prompt_len - 1) * size_t(d_dec), d_dec, sc.cur_x.data());
 
     // 2b. Autoregressive greedy decode (pos = prompt_len - 1 emits the first generated token from prefill state;
     // running up to max_pos - 2 yields at most max_gen steps so step < max_gen always holds for sc.token_attn).

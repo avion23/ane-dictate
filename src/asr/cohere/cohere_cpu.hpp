@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -116,13 +117,14 @@ class CohereDecoder {
     };
 
     struct Scratch {
-        std::vector<float> cross_k;     // [layers][q_heads][valid_t][head_dim]
-        std::vector<float> cross_v;     // [layers][q_heads][valid_t][head_dim]
+        std::vector<float16_t> cross_k; // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        std::vector<float16_t> cross_v; // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
         std::vector<float> self_k;      // [layers][kv_heads][max_pos][head_dim]
         std::vector<float> self_v;      // [layers][kv_heads][max_pos][head_dim]
         std::vector<float> logits;      // [dec_vocab]
         std::vector<float> scores;
         std::vector<float> scores2;     // second GQA head scores for paired KV reuse
+        std::vector<float> cross_scores; // [q_heads][align_up_32(valid_t)] per-head parallel cross-attn scores
         std::vector<float> gu_buf;
         std::vector<float> ffn_mid;
         std::vector<int8_t> q_buf;
@@ -178,6 +180,12 @@ class CohereDecoder {
     // per-word confidence, top1-top2 margin, and monotonic L2 cross-attention acoustic [start_sample, end_sample].
     std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                              bool clean_mode, size_t lanes, Scratch &sc) const;
+
+    // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
+    const simd::LaneTeam *persistent_team() const { return team_.get(); }
+
+  private:
+    mutable std::unique_ptr<simd::LaneTeam> team_;
 };
 
 struct CohereCpuHead {

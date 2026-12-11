@@ -32,7 +32,7 @@ void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t la
 // NEON SDOT tiles. x is row-major [batch][m.cols], y is row-major [batch][m.rows].
 void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes = 1);
 
-// P-core lane count clamped to [1, 6] for interactive dispatch.
+// Interactive worker lane count clamped to [1, 6] (P-cores when >= 4, or P+E cores with dynamic stealing on 2P chips).
 size_t perf_lanes();
 
 // RAII-scoped lock-free worker team (zero mutexes/locks/globals) eliminating per-projection GCD barrier latency
@@ -50,6 +50,7 @@ class LaneTeam {
     LaneTeam &operator=(LaneTeam &&) = delete;
 
     size_t lanes() const { return n_lanes_; }
+    void parallel_for(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
     void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y);
     void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y);
 
@@ -60,14 +61,15 @@ class LaneTeam {
         size_t active_lanes = 0;
     };
 
-    void parallel_for(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
     void worker_loop(size_t lane_id);
 
     Task task_{};
     alignas(128) std::atomic<uint64_t> gen_{0};
     alignas(128) std::atomic<size_t> done_{0};
-    std::atomic<bool> stop_{false};
+    alignas(128) std::atomic<bool> stop_{false};
     size_t n_lanes_ = 1;
+    uint64_t spin_ticks_ = 0;
+    uint64_t idle_ramp_ticks_ = 0;
     std::array<std::thread, max_team_lanes - 1> workers_{};
 };
 } // namespace dictate::simd

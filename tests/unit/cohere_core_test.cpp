@@ -172,8 +172,9 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
     std::vector<float> enc_row(8 * 16, 0.1f);
     dictate::cohere::CohereDecoder::Scratch sc{};
     (void)dec.decode(enc_row.data(), 8, 16000, dictate::Language::en, true, 1, sc);
-    const float *ck_ptr = sc.cross_k.data();
-    const float *cv_ptr = sc.cross_v.data();
+    const float16_t *ck_ptr = sc.cross_k.data();
+    const float16_t *cv_ptr = sc.cross_v.data();
+    const float *cs_ptr = sc.cross_scores.data();
     const float *sk_ptr = sc.self_k.data();
     const float *sv_ptr = sc.self_v.data();
     const float *lg_ptr = sc.logits.data();
@@ -184,7 +185,8 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
     const float *pfgu_ptr = sc.pf_gu.data();
     (void)dec.decode(enc_row.data(), 4, 8000, dictate::Language::en, true, 1, sc);
     (void)dec.decode(enc_row.data(), 8, 16000, dictate::Language::en, true, 1, sc);
-    check(sc.cross_k.data() == ck_ptr && sc.cross_v.data() == cv_ptr, "cross KV scratch did not reallocate");
+    check(sc.cross_k.data() == ck_ptr && sc.cross_v.data() == cv_ptr && sc.cross_scores.data() == cs_ptr,
+          "cross KV and parallel score scratch did not reallocate");
     check(sc.self_k.data() == sk_ptr && sc.self_v.data() == sv_ptr, "self KV scratch did not reallocate");
     check(sc.logits.data() == lg_ptr && sc.gu_buf.data() == gu_ptr && sc.q_buf.data() == qb_ptr,
           "hot decode buffers did not reallocate");
@@ -595,6 +597,276 @@ void test_mel_frontend() {
     check(dictate::ane_io::all_finite(m.data(), m.size()), "mel features are finite");
 }
 
+void test_dynamic_row_stealing_gemv_parity() {
+    const size_t row_cases[] = {1, 17, 63, 64, 65, 1024};
+    const size_t col_cases[] = {64, 1024};
+    for (size_t cols : col_cases) {
+        std::vector<float> xf(cols);
+        for (size_t c = 0; c < cols; ++c)
+            xf[c] = 0.7f * std::cos(float(c * 11 + 5) * 0.13f);
+        std::vector<int8_t> xq(cols);
+        const float xs = dictate::simd::quantize_vec(xf.data(), xq.data(), cols);
+
+        for (size_t rows : row_cases) {
+            for (bool with_bias : {false, true}) {
+                std::vector<float> wf(rows * cols), bf(rows);
+                for (size_t r = 0; r < rows; ++r) {
+                    bf[r] = float(int(r % 11) - 5) * 0.125f;
+                    for (size_t c = 0; c < cols; ++c)
+                        wf[r * cols + c] = 0.5f * std::sin(float((r + 1) * 17 + c * 7) * 0.19f);
+                }
+                const auto m = dictate::simd::quantize_matrix(wf.data(), with_bias ? bf.data() : nullptr, rows, cols);
+
+                std::vector<float> ref(rows, 0.f);
+                for (size_t r = 0; r < rows; ++r) {
+                    int32_t acc = 0;
+                    for (size_t c = 0; c < cols; ++c)
+                        acc += int32_t(m.w[r * cols + c]) * int32_t(xq[c]);
+                    ref[r] = (with_bias ? m.bias[r] : 0.f) + float(acc) * (m.scale[r] * xs);
+                }
+
+                for (size_t lanes : {size_t(1), size_t(4), size_t(6)}) {
+                    dictate::simd::LaneTeam team(lanes);
+                    std::vector<float> y_team(rows, -777.f);
+                    team.gemv8(m, xq.data(), xs, y_team.data());
+                    for (size_t r = 0; r < rows; ++r) {
+                        const float tol = 1e-5f * (1.f + std::fabs(ref[r]));
+                        check(std::fabs(y_team[r] - ref[r]) <= tol,
+                              "dynamic row-stealing LaneTeam::gemv8 matches scalar reference");
+                    }
+
+                    // Also verify batched gemm8 across the same edge row counts (batch = 6).
+                    constexpr size_t batch = 6;
+                    std::vector<int8_t> xb(batch * cols);
+                    std::vector<float> xsb(batch);
+                    for (size_t b = 0; b < batch; ++b) {
+                        std::vector<float> xbf(cols);
+                        for (size_t c = 0; c < cols; ++c)
+                            xbf[c] = 0.6f * std::sin(float((b + 1) * 23 + c * 5) * 0.11f);
+                        xsb[b] = dictate::simd::quantize_vec(xbf.data(), xb.data() + b * cols, cols);
+                    }
+                    std::vector<float> yb(batch * rows, -777.f);
+                    team.gemm8(m, xb.data(), xsb.data(), batch, yb.data());
+                    for (size_t b = 0; b < batch; ++b) {
+                        for (size_t r = 0; r < rows; ++r) {
+                            int32_t acc = 0;
+                            for (size_t c = 0; c < cols; ++c)
+                                acc += int32_t(m.w[r * cols + c]) * int32_t(xb[b * cols + c]);
+                            const float exp_v = (with_bias ? m.bias[r] : 0.f) + float(acc) * (m.scale[r] * xsb[b]);
+                            const float tol = 1e-5f * (1.f + std::fabs(exp_v));
+                            check(std::fabs(yb[b * rows + r] - exp_v) <= tol,
+                                  "dynamic row-stealing LaneTeam::gemm8 matches scalar reference");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
+    // Build a 1-layer 8-head decoder (hd=128, d_dec=1024, d_enc=128) where self_o and ffn_down are zero so
+    // the output logits depend directly on cross-attention over FP16 cross_k / cross_v across all 8 heads.
+    constexpr int d_enc = 128;
+    constexpr int q_heads = 8;
+    constexpr int kv_heads = 4;
+    constexpr int hd = 128;
+    constexpr int d_dec = q_heads * hd; // 1024
+    constexpr int d_ffn = 128;
+    constexpr int n_vocab = 64;
+    constexpr int valid_t = 32;
+
+    const auto make_zero_m8 = [](size_t rows, size_t cols) {
+        std::vector<float> buf(rows * cols, 0.f);
+        return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+    };
+    const auto make_sin_m8 = [](size_t rows, size_t cols, float scale, float phase) {
+        std::vector<float> buf(rows * cols);
+        for (size_t i = 0; i < buf.size(); ++i)
+            buf[i] = scale * std::sin(float(i + 1) * 0.071f + phase);
+        return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+    };
+
+    dictate::cohere::CohereDecoder dec{};
+    dec.vocab.enc_hidden = d_enc;
+    dec.vocab.dec_hidden = d_dec;
+    dec.vocab.dec_layers = 1;
+    dec.vocab.dec_q_heads = q_heads;
+    dec.vocab.dec_kv_heads = kv_heads;
+    dec.vocab.dec_head_dim = hd;
+    dec.vocab.dec_ffn = d_ffn;
+    dec.vocab.dec_vocab = n_vocab;
+    dec.vocab.eos_id = 3;
+    dec.vocab.nospeech_id = 1;
+    dec.vocab.max_length = 16;
+    dec.vocab.control_ids = {
+        {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+        {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+        {"<|verbatim|>", 10}, {"<|en|>", 11},
+    };
+    dec.vocab.is_special.assign(size_t(n_vocab), 0);
+    for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+        dec.vocab.is_special[size_t(id)] = 1;
+    dec.vocab.decoded_bytes.assign(size_t(n_vocab), "a");
+    dec.vocab.decoded_bytes[0] = " ";
+    dec.vocab.decoded_bytes[2] = " ok";
+
+    // Make row 3 (EOS) dominant so step 0 computes logits from cross-attention and stops immediately after 1 step.
+    {
+        std::vector<float> lm(size_t(n_vocab) * size_t(d_dec));
+        for (size_t r = 0; r < size_t(n_vocab); ++r)
+            for (size_t c = 0; c < size_t(d_dec); ++c)
+                lm[r * size_t(d_dec) + c] = 0.02f * std::cos(float((r + 1) * 13 + c * 3) * 0.05f);
+        for (size_t c = 0; c < size_t(d_dec); ++c)
+            lm[3 * size_t(d_dec) + c] = 0.4f;
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, size_t(n_vocab), size_t(d_dec));
+    }
+    dec.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
+    dec.special_embeds.vecs.resize(dec.special_embeds.ids.size() * size_t(d_dec));
+    for (size_t i = 0; i < dec.special_embeds.vecs.size(); ++i)
+        dec.special_embeds.vecs[i] = 0.15f + 0.05f * std::sin(float(i) * 0.13f);
+    dec.final_norm.assign(size_t(d_dec), 1.0f);
+    dec.rope_inv_freq.resize(size_t(hd / 2));
+    for (int j = 0; j < hd / 2; ++j)
+        dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(10000.0, double(2 * j) / double(hd)));
+
+    dictate::cohere::CohereDecoderLayer ly{};
+    ly.self_norm.assign(size_t(d_dec), 1.0f);
+    ly.self_qkv = make_zero_m8(size_t((q_heads + 2 * kv_heads) * hd), size_t(d_dec));
+    ly.self_o = make_zero_m8(size_t(d_dec), size_t(d_dec));
+    ly.self_qn.assign(size_t(hd), 1.0f);
+    ly.self_kn.assign(size_t(hd), 1.0f);
+    ly.cross_norm.assign(size_t(d_dec), 1.0f);
+    ly.cross_q = make_sin_m8(size_t(d_dec), size_t(d_dec), 0.05f, 0.3f);
+    ly.cross_kv = make_sin_m8(size_t(2 * d_dec), size_t(d_enc), 0.08f, 0.7f);
+    ly.cross_o = make_sin_m8(size_t(d_dec), size_t(d_dec), 0.05f, 1.1f);
+    ly.cross_qn.assign(size_t(hd), 1.0f);
+    ly.cross_kn.assign(size_t(hd), 1.0f);
+    ly.ffn_norm.assign(size_t(d_dec), 1.0f);
+    ly.ffn_gu = make_zero_m8(size_t(2 * d_ffn), size_t(d_dec));
+    ly.ffn_down = make_zero_m8(size_t(d_dec), size_t(d_ffn));
+    dec.layers.push_back(std::move(ly));
+
+    std::vector<float> enc_row(size_t(valid_t) * size_t(d_enc));
+    for (size_t i = 0; i < enc_row.size(); ++i)
+        enc_row[i] = 0.6f * std::sin(float(i) * 0.09f) + 0.2f * std::cos(float(i) * 0.03f);
+
+    // Independent FP32 reference for the exact cross-attention + final lm_head path on the final prompt token.
+    const auto ref_rmsnorm = [&](const float *x, const float *w, size_t n, float *out) {
+        double ss = 0.0;
+        for (size_t i = 0; i < n; ++i)
+            ss += double(x[i]) * double(x[i]);
+        const float inv = float(1.0 / std::sqrt(ss / double(n) + double(dec.vocab.rms_norm_eps)));
+        for (size_t i = 0; i < n; ++i)
+            out[i] = x[i] * inv * w[i];
+    };
+    const auto &ref_ly = dec.layers[0];
+    std::vector<float> ref_ck(size_t(q_heads) * size_t(valid_t) * size_t(hd), 0.f);
+    std::vector<float> ref_cv(size_t(q_heads) * size_t(valid_t) * size_t(hd), 0.f);
+    std::vector<int8_t> eq(size_t(d_enc), 0);
+    std::vector<float> kv_row(size_t(2 * d_dec), 0.f);
+    for (int t = 0; t < valid_t; ++t) {
+        const float es = dictate::simd::quantize_vec(enc_row.data() + size_t(t) * size_t(d_enc), eq.data(), size_t(d_enc));
+        dictate::simd::gemv8(ref_ly.cross_kv, eq.data(), es, kv_row.data(), 1);
+        for (int qh = 0; qh < q_heads; ++qh) {
+            const size_t off = (size_t(qh) * size_t(valid_t) + size_t(t)) * size_t(hd);
+            ref_rmsnorm(kv_row.data() + size_t(qh * hd), ref_ly.cross_kn.data(), size_t(hd), ref_ck.data() + off);
+            std::copy_n(kv_row.data() + size_t(d_dec + qh * hd), size_t(hd), ref_cv.data() + off);
+        }
+    }
+    std::vector<float> cur_x(size_t(d_dec), 0.f), norm_x(size_t(d_dec), 0.f), cq(size_t(d_dec), 0.f),
+        attn_out(size_t(d_dec), 0.f);
+    std::vector<float> proj_out(size_t(d_dec), 0.f), ref_logits(size_t(n_vocab), 0.f);
+    std::vector<int8_t> qbuf(size_t(d_dec), 0);
+    dec.lookup_embedding(11, cur_x.data()); // prompt last token for Language::en
+    ref_rmsnorm(cur_x.data(), ref_ly.cross_norm.data(), size_t(d_dec), norm_x.data());
+    float qs = dictate::simd::quantize_vec(norm_x.data(), qbuf.data(), size_t(d_dec));
+    dictate::simd::gemv8(ref_ly.cross_q, qbuf.data(), qs, cq.data(), 1);
+    const float inv_sqrt_hd = 1.f / std::sqrt(float(hd));
+    for (int qh = 0; qh < q_heads; ++qh) {
+        ref_rmsnorm(cq.data() + size_t(qh * hd), ref_ly.cross_qn.data(), size_t(hd), cq.data() + size_t(qh * hd));
+        std::vector<float> sc_ref(size_t(valid_t), 0.f);
+        float max_s = -std::numeric_limits<float>::infinity();
+        for (int t = 0; t < valid_t; ++t) {
+            const float *k_row = ref_ck.data() + (size_t(qh) * size_t(valid_t) + size_t(t)) * size_t(hd);
+            float dot = 0.f;
+            for (int j = 0; j < hd; ++j)
+                dot += cq[size_t(qh * hd + j)] * k_row[j];
+            sc_ref[size_t(t)] = dot * inv_sqrt_hd;
+            max_s = std::max(max_s, sc_ref[size_t(t)]);
+        }
+        double z = 0.0;
+        for (int t = 0; t < valid_t; ++t) {
+            sc_ref[size_t(t)] = std::exp(sc_ref[size_t(t)] - max_s);
+            z += double(sc_ref[size_t(t)]);
+        }
+        for (int t = 0; t < valid_t; ++t)
+            sc_ref[size_t(t)] = float(double(sc_ref[size_t(t)]) / z);
+        for (int t = 0; t < valid_t; ++t) {
+            const float *v_row = ref_cv.data() + (size_t(qh) * size_t(valid_t) + size_t(t)) * size_t(hd);
+            for (int j = 0; j < hd; ++j)
+                attn_out[size_t(qh * hd + j)] += sc_ref[size_t(t)] * v_row[j];
+        }
+    }
+    qs = dictate::simd::quantize_vec(attn_out.data(), qbuf.data(), size_t(d_dec));
+    dictate::simd::gemv8(ref_ly.cross_o, qbuf.data(), qs, proj_out.data(), 1);
+    for (size_t i = 0; i < size_t(d_dec); ++i)
+        cur_x[i] += proj_out[i];
+    ref_rmsnorm(cur_x.data(), dec.final_norm.data(), size_t(d_dec), norm_x.data());
+    qs = dictate::simd::quantize_vec(norm_x.data(), qbuf.data(), size_t(d_dec));
+    dictate::simd::gemv8(dec.lm_head, qbuf.data(), qs, ref_logits.data(), 1);
+
+    // Run CohereDecoder::decode with 1 lane and 6 lanes (FP16 cross-KV + parallel 8-head cross-attn).
+    dictate::cohere::CohereDecoder::Scratch sc1{}, sc6{};
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * dictate::cohere::frame_samples, dictate::Language::en,
+                     true, 1, sc1);
+    check(dec.persistent_team() != nullptr && dec.persistent_team()->lanes() == 1,
+          "1-lane decode initializes persistent LaneTeam with 1 lane");
+
+    // Verify stored FP16 cross_k and cross_v match FP32 reference within binary16 rounding error.
+    float max_kv_err = 0.f;
+    for (size_t i = 0; i < ref_ck.size(); ++i) {
+        max_kv_err = std::max(max_kv_err, std::fabs(float(sc1.cross_k[i]) - ref_ck[i]));
+        max_kv_err = std::max(max_kv_err, std::fabs(float(sc1.cross_v[i]) - ref_cv[i]));
+    }
+    check(max_kv_err < 2e-3f, "FP16 cross_k and cross_v match FP32 reference within binary16 precision");
+
+    float max_attn_err = 0.f;
+    for (size_t i = 0; i < size_t(d_dec); ++i)
+        max_attn_err = std::max(max_attn_err, std::fabs(sc1.attn_cat[i] - attn_out[i]));
+    float max_logit_err = 0.f, max_ref_logit = 0.f;
+    for (size_t i = 0; i < size_t(n_vocab); ++i) {
+        max_logit_err = std::max(max_logit_err, std::fabs(sc1.logits[i] - ref_logits[i]));
+        max_ref_logit = std::max(max_ref_logit, std::fabs(ref_logits[i]));
+    }
+    std::cout << "fp16-cross-kv-parity: max_kv_err=" << max_kv_err << " max_attn_err=" << max_attn_err
+              << " max_logit_err=" << max_logit_err << " max_ref_logit=" << max_ref_logit << std::endl;
+    check(max_attn_err < 2e-3f, "FP16 cross-KV attention output matches FP32 reference within binary16 precision");
+    check(max_logit_err < 5e-3f * (1.f + max_ref_logit), "FP16 cross-KV decoder logits match FP32 reference closely");
+
+    // Persistent LaneTeam reuse across repeated multi-lane decodes + bit-exact parity vs 1-lane.
+    (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * dictate::cohere::frame_samples, dictate::Language::en,
+                     true, 6, sc6);
+    const dictate::simd::LaneTeam *team_ptr = dec.persistent_team();
+    check(team_ptr != nullptr && team_ptr->lanes() == 6, "6-lane decode initializes persistent LaneTeam");
+
+    float max_lane_diff = 0.f;
+    for (size_t i = 0; i < size_t(n_vocab); ++i)
+        max_lane_diff = std::max(max_lane_diff, std::fabs(sc6.logits[i] - sc1.logits[i]));
+    check(max_lane_diff == 0.f, "parallel 8-head cross-attn + dynamic stealing matches 1-lane bit-for-bit");
+
+    for (int rep = 0; rep < 4; ++rep) {
+        const int vt = (rep % 2 == 0) ? valid_t : (valid_t / 2);
+        (void)dec.decode(enc_row.data(), vt, size_t(vt) * dictate::cohere::frame_samples, dictate::Language::en, true, 6,
+                         sc6);
+        check(dec.persistent_team() == team_ptr, "persistent LaneTeam pointer reused across repeated decodes");
+        if (vt == valid_t) {
+            for (size_t i = 0; i < size_t(n_vocab); ++i)
+                check(sc6.logits[i] == sc1.logits[i], "repeated persistent-team decode produces identical logits");
+        }
+    }
+}
+
 void test_real_cohere_nano_if_installed() {
     const char *home = std::getenv("HOME");
     if (!home)
@@ -633,6 +905,8 @@ int main() try {
     test_dequantize_row_and_special_embed();
     test_decoder_memory_amplification_and_zero_alloc_scratch();
     test_decoder_bounds_rep_cjk_nan_and_validation();
+    test_dynamic_row_stealing_gemv_parity();
+    test_fp16_cross_kv_parity_and_persistent_team_reuse();
     test_mel_frontend();
     test_real_cohere_nano_if_installed();
     return 0;
