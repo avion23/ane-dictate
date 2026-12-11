@@ -92,6 +92,63 @@ int main() {
         expect_throw([&] { read_wav(p.string()); }, "reject out-of-range float32 WAV");
     }
     {
+        // Multi-chunk PCM16 WAV (> 32768-sample stack buffer, non-multiple-of-8 tail) matches float(x) / 32768.f bit-exact.
+        constexpr size_t multi_n = 70005;
+        std::vector<int16_t> pcm(multi_n);
+        for (size_t i = 0; i < multi_n; ++i)
+            pcm[i] = int16_t((int(i * 37) % 65536) - 32768);
+        const auto p = dir / "pcm16_multi.wav";
+        write_wav(p, 1, 1, sample_rate, 16, pcm.data(), uint32_t(pcm.size() * sizeof(int16_t)));
+        const auto got = read_wav(p.string());
+        bool exact = got.size() == multi_n;
+        for (size_t i = 0; exact && i < multi_n; ++i)
+            exact = (got[i] == float(pcm[i]) / 32768.f);
+        check(exact, "multi-chunk PCM16 read_wav is bit-exact across chunk boundaries and NEON tails");
+
+        // Float32 WAV: boundary +-16.f accepted; non-finite or |x| > 16.f in NEON body or scalar tail rejected.
+        std::vector<float> f32_ok(1029, 0.25f);
+        f32_ok[0] = 16.f;
+        f32_ok[1028] = -16.f;
+        const auto p_ok = dir / "f32_ok.wav";
+        write_wav(p_ok, 3, 1, sample_rate, 32, f32_ok.data(), uint32_t(f32_ok.size() * sizeof(float)));
+        const auto got_ok = read_wav(p_ok.string());
+        check(got_ok.size() == f32_ok.size() && got_ok[0] == 16.f && got_ok[1028] == -16.f,
+              "float32 WAV accepts exact +-16.f across NEON body and tail");
+        for (const float bad_val : {16.001f, -16.001f, std::numeric_limits<float>::infinity(),
+                                    -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+            auto bad_tail = f32_ok;
+            bad_tail.back() = bad_val;
+            const auto p_bad = dir / "f32_bad_tail.wav";
+            write_wav(p_bad, 3, 1, sample_rate, 32, bad_tail.data(), uint32_t(bad_tail.size() * sizeof(float)));
+            expect_throw([&] { read_wav(p_bad.string()); }, "reject out-of-range/non-finite float32 in tail");
+        }
+        // Odd-sized unknown chunk before fmt + empty data chunk.
+        const auto p_pad = dir / "padded_chunks.wav";
+        {
+            std::ofstream out(p_pad, std::ios::binary);
+            const uint32_t junk_sz = 3, fmt_sz = 16, data_sz = 0;
+            const uint16_t fmt_tag = 1, ch = 1, align = 2, bits = 16;
+            const uint32_t sr = sample_rate, br = sample_rate * 2;
+            const uint32_t riff_sz = 4 + (8 + junk_sz + 1) + (8 + fmt_sz) + (8 + data_sz);
+            out.write("RIFF", 4);
+            out.write(reinterpret_cast<const char *>(&riff_sz), 4);
+            out.write("WAVEJUNK", 8);
+            out.write(reinterpret_cast<const char *>(&junk_sz), 4);
+            out.write("abc\0", 4);
+            out.write("fmt ", 4);
+            out.write(reinterpret_cast<const char *>(&fmt_sz), 4);
+            out.write(reinterpret_cast<const char *>(&fmt_tag), 2);
+            out.write(reinterpret_cast<const char *>(&ch), 2);
+            out.write(reinterpret_cast<const char *>(&sr), 4);
+            out.write(reinterpret_cast<const char *>(&br), 4);
+            out.write(reinterpret_cast<const char *>(&align), 2);
+            out.write(reinterpret_cast<const char *>(&bits), 2);
+            out.write("data", 4);
+            out.write(reinterpret_cast<const char *>(&data_sz), 4);
+        }
+        check(read_wav(p_pad.string()).empty(), "read_wav skips odd-padded unknown chunk and handles empty data chunk");
+    }
+    {
         const std::vector<int16_t> stereo{0, 0, 100, 100};
         const auto p = dir / "stereo.wav";
         write_wav(p, 1, 2, sample_rate, 16, stereo.data(), uint32_t(stereo.size() * sizeof(int16_t)));
@@ -317,6 +374,11 @@ int main() {
         const auto long_clink = burst(pause_900, 400 * ms + 77, 120 * ms, 0.5f, 3100.f);
         check(trimmed_ac_level(long_clink.data(), pause_900) < 1.05 * room_level,
               "trimmed_ac_level drops 120 ms of clinks in 900 ms at any offset to the cells");
+        // Span > 256 cells (3.0 s = 300 cells) exercises the heap fallback path identically.
+        const size_t pause_3000 = 3000 * ms;
+        const auto long_span_clink = burst(pause_3000, 1200 * ms + 37, 200 * ms, 0.5f, 3100.f);
+        check(trimmed_ac_level(long_span_clink.data(), pause_3000) < 1.05 * room_level,
+              "trimmed_ac_level > 256 cells drops clinks cleanly");
         const double speech_rms = 0.22 / std::sqrt(2.0), pause_cap = 0.45 * speech_rms;
         for (const size_t at : {100 * ms, 100 * ms + 80, pause_300 - 100 * ms}) {
             // 100 ms of speech at 0.156 RMS fill 10 cells (9 and two halves off the grid), of which 4 are dropped:
@@ -612,6 +674,31 @@ int main() {
         check(ramp.process(1e9) == 1.f && ramp.process(-1e9) == -1.f, "HighPassFilter clamps to [-1, 1]");
         ramp.reset();
         check(ramp.process(1.0) == 0.f, "HighPassFilter::reset starts over");
+
+        // Non-finite input samples (NaN, +-Inf) must never poison z1_/z2_ or emit non-finite outputs.
+        HighPassFilter resilient;
+        for (size_t i = 0; i < HighPassFilter::fade_in_samples; ++i)
+            (void)resilient.process(0.1 * std::sin(2.0 * 3.14159265358979 * 400.0 * double(i) / double(sample_rate)));
+        const double bad_inputs[] = {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+                                     -std::numeric_limits<double>::infinity()};
+        for (const double bad_x : bad_inputs) {
+            const float y = resilient.process(bad_x);
+            check(std::isfinite(y) && std::fabs(y) <= 1.f && std::isfinite(resilient.z1()) &&
+                      std::isfinite(resilient.z2()),
+                  "HighPassFilter stays finite on NaN/Inf input");
+        }
+        double in_sq = 0.0, out_sq = 0.0;
+        for (size_t i = 0; i < sample_rate; ++i) {
+            const double x = 0.25 * std::sin(2.0 * 3.14159265358979 * 500.0 * double(i) / double(sample_rate));
+            const float y = resilient.process(x);
+            check(std::isfinite(y) && std::fabs(y) <= 1.f, "HighPassFilter remains finite after NaN/Inf recovery");
+            if (i >= sample_rate / 2) {
+                in_sq += x * x;
+                out_sq += double(y) * double(y);
+            }
+        }
+        check(std::fabs(std::sqrt(out_sq / in_sq) - 1.0) < 0.02,
+              "HighPassFilter recovers unity passband gain after NaN/Inf");
     }
 
     std::filesystem::remove_all(dir);
