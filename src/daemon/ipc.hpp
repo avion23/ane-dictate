@@ -1,6 +1,9 @@
 #pragma once
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -8,6 +11,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <utility>
+
+struct timespec;
 
 namespace dictate::ipc {
 using Clock = std::chrono::steady_clock;
@@ -27,7 +32,15 @@ class Fd {
         if (fd_ >= 0)
             ::close(fd_);
     }
-    int get() const { return fd_; }
+    int get() const noexcept { return fd_; }
+    int release() noexcept { return std::exchange(fd_, -1); }
+    void reset(int fd = -1) noexcept {
+        if (fd_ == fd)
+            return;
+        if (fd_ >= 0)
+            ::close(fd_);
+        fd_ = fd;
+    }
 };
 
 std::runtime_error system_error(const std::string &what);
@@ -35,7 +48,7 @@ std::runtime_error system_error(const std::string &what);
 // $DARWIN_USER_TEMP_DIR/ane-dictate.sock
 std::string default_socket();
 
-void write_all(int fd, std::string_view s);
+void write_all(int fd, std::string_view s, Clock::time_point deadline = Clock::time_point::max());
 std::optional<std::string> read_line(int fd, size_t max_line, Clock::time_point deadline);
 bool set_timeouts(int fd, const timeval &receive, const timeval &send);
 
@@ -59,4 +72,61 @@ class Listener {
 // Sends one request line and returns the reply line without its newline, or nothing if no daemon listens. Throws
 // before connecting if `line` contains a line break or is too long for the daemon to read.
 std::optional<std::string> request(const std::string &socket, const std::string &line);
+
+// Bounded non-blocking kqueue reactor for accepted AF_UNIX clients: multiplexes partial reads, oversized-line
+// rejection, and non-blocking reply writes across up to `max_clients` concurrent peers with strict per-phase
+// deadlines and zero idle polling. Single-owner on the reactor thread; zero locks.
+class ClientReactor {
+  public:
+    static constexpr size_t max_clients = 8;
+    using Handler = std::function<std::string(std::string_view)>;
+
+    ClientReactor(int kq_fd, int listener_fd, Handler handler,
+                  Clock::duration timeout = std::chrono::seconds(io_timeout.tv_sec) +
+                                            std::chrono::microseconds(io_timeout.tv_usec),
+                  size_t max_line = max_request, size_t max_out = max_reply);
+    ClientReactor(const ClientReactor &) = delete;
+    ClientReactor &operator=(const ClientReactor &) = delete;
+    ~ClientReactor();
+
+    // Populates `ts` with the earliest pending client deadline and returns `&ts`, or returns `nullptr` when idle.
+    const struct timespec *next_timeout(struct timespec &ts) const noexcept;
+    // Accepts queued non-blocking clients while capacity remains (pauses listener EVFILT_READ when full).
+    void accept_available();
+    // Handles one client EVFILT_READ or EVFILT_WRITE event from kevent().
+    void handle_event(int fd, int16_t filter);
+    // Closes any active client whose read or write phase exceeded its deadline.
+    void expire_timed_out(Clock::time_point now = Clock::now());
+    size_t active_clients() const noexcept { return active_count_; }
+
+  private:
+    enum class Phase : uint8_t { empty, reading, writing };
+    struct Slot {
+        Fd fd{-1};
+        Phase phase = Phase::empty;
+        std::string rx;
+        std::string tx;
+        size_t tx_off = 0;
+        Clock::time_point deadline{};
+    };
+
+    int kq_fd_ = -1;
+    int listener_fd_ = -1;
+    Handler handler_;
+    Clock::duration timeout_;
+    size_t max_line_ = max_request;
+    size_t max_out_ = max_reply;
+    std::array<Slot, max_clients> slots_{};
+    size_t active_count_ = 0;
+    bool listener_paused_ = false;
+
+    Slot *find_slot(int fd) noexcept;
+    Slot *allocate_slot() noexcept;
+    void set_listener_enabled(bool enable) noexcept;
+    void arm_filter(int fd, int16_t filter, uint16_t flags) const noexcept;
+    void close_slot(Slot &slot) noexcept;
+    void begin_write(Slot &slot, std::string reply);
+    void on_readable(Slot &slot);
+    void on_writable(Slot &slot);
+};
 } // namespace dictate::ipc
