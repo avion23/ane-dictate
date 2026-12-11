@@ -1,0 +1,247 @@
+name: Release Homebrew Bottles
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "Formula/**"
+      - ".github/workflows/release-bottles.yml"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Upload built bottles and Sigstore attestations to ghcr.io"
+        type: boolean
+        default: false
+      formula:
+        description: "Fully qualified formula name to bottle"
+        type: string
+        default: "avion23/ane-dictate/ane-dictate"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-bottles-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HOMEBREW_DEVELOPER: "1"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  TAP_REPO_NAME: "ane-dictate"
+
+jobs:
+  lint-and-audit:
+    name: Style & strict audit
+    runs-on: macos-15
+    steps:
+      - name: Resolve tap directory
+        id: tap
+        run: |
+          set -euo pipefail
+          TAP_NAME="${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}"
+          TAP_DIR="$(brew --repository)/Library/Taps/${GITHUB_REPOSITORY_OWNER}/homebrew-${TAP_REPO_NAME}"
+          echo "name=${TAP_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "dir=${TAP_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository into Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          path: ${{ steps.tap.outputs.dir }}
+          fetch-depth: 0
+
+      - name: Trust tap explicitly (Homebrew 6.0+ Tap Trust)
+        run: |
+          set -euo pipefail
+          brew trust --tap "${{ steps.tap.outputs.name }}"
+
+      - name: Run brew style
+        run: |
+          set -euo pipefail
+          brew style "${{ steps.tap.outputs.dir }}/Formula/ane-dictate.rb"
+
+      - name: Run brew audit --strict --online
+        run: |
+          set -euo pipefail
+          brew audit --strict --online --formula "${{ steps.tap.outputs.name }}/ane-dictate"
+
+      - name: Run brew test-bot tap syntax check
+        run: |
+          set -euo pipefail
+          brew test-bot --only-tap-syntax --tap="${{ steps.tap.outputs.name }}"
+
+  build-bottles:
+    name: Build bottle (${{ matrix.bottle_tag }})
+    needs: lint-and-audit
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            bottle_tag: arm64_sequoia
+          - os: macos-26
+            bottle_tag: arm64_tahoe
+    steps:
+      - name: Resolve tap directory
+        id: tap
+        run: |
+          set -euo pipefail
+          TAP_NAME="${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}"
+          TAP_DIR="$(brew --repository)/Library/Taps/${GITHUB_REPOSITORY_OWNER}/homebrew-${TAP_REPO_NAME}"
+          FORMULA_NAME="${{ inputs.formula != '' && inputs.formula || format('{0}/{1}/ane-dictate', github.repository_owner, env.TAP_REPO_NAME) }}"
+          echo "name=${TAP_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "dir=${TAP_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "formula=${FORMULA_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository into Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          path: ${{ steps.tap.outputs.dir }}
+          fetch-depth: 0
+
+      - name: Trust tap explicitly (Homebrew 6.0+ Tap Trust)
+        run: |
+          set -euo pipefail
+          brew trust --tap "${{ steps.tap.outputs.name }}"
+
+      - name: Verify Apple Silicon runner
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          if [[ "${ARCH}" != "arm64" ]]; then
+            echo "Expected Apple Silicon arm64 runner, got ${ARCH}" >&2
+            exit 1
+          fi
+
+      - name: Prepare Homebrew test-bot environment
+        run: |
+          set -euo pipefail
+          brew test-bot --only-cleanup-before
+          brew test-bot --only-setup
+
+      - name: Build and test bottle
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/bottles"
+          cd "${GITHUB_WORKSPACE}/bottles"
+          brew test-bot \
+            --only-formulae \
+            --only-json-tab \
+            --tap="${{ steps.tap.outputs.name }}" \
+            --testing-formulae="${{ steps.tap.outputs.formula }}" \
+            --root-url="https://ghcr.io/v2/${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}"
+
+      - name: Generate Sigstore build-provenance attestation (Homebrew 7.0)
+        id: attest
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "bottles/*.bottle*.tar.gz"
+
+      - name: Package attestation bundle JSONL for brew pr-upload
+        run: |
+          set -euo pipefail
+          BUNDLE_PATH="${{ steps.attest.outputs.bundle-path }}"
+          if [[ -z "${BUNDLE_PATH}" || ! -f "${BUNDLE_PATH}" ]]; then
+            echo "Attestation bundle missing: ${BUNDLE_PATH}" >&2
+            exit 1
+          fi
+          python3 -c '
+          import json, pathlib, sys
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()
+          lines = []
+          try:
+              lines.append(json.dumps(json.loads(raw), separators=(",", ":")))
+          except json.JSONDecodeError:
+              for line in raw.splitlines():
+                  if line.strip():
+                      lines.append(json.dumps(json.loads(line), separators=(",", ":")))
+          if not lines:
+              sys.exit("Empty attestation bundle")
+          pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          ' "${BUNDLE_PATH}" "${GITHUB_WORKSPACE}/bottles/attestation-${{ matrix.bottle_tag }}.jsonl"
+
+      - name: Upload bottle and attestation artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bottles-${{ matrix.bottle_tag }}
+          path: |
+            bottles/*.bottle*.tar.gz
+            bottles/*.bottle.json
+            bottles/attestation-${{ matrix.bottle_tag }}.jsonl
+          if-no-files-found: error
+
+  publish-bottles:
+    name: Publish bottles & attestations to ghcr.io
+    needs: build-bottles
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    runs-on: macos-15
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Resolve tap directory
+        id: tap
+        run: |
+          set -euo pipefail
+          TAP_NAME="${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}"
+          TAP_DIR="$(brew --repository)/Library/Taps/${GITHUB_REPOSITORY_OWNER}/homebrew-${TAP_REPO_NAME}"
+          echo "name=${TAP_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "dir=${TAP_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository into Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          path: ${{ steps.tap.outputs.dir }}
+          ref: main
+          fetch-depth: 0
+
+      - name: Trust tap explicitly (Homebrew 6.0+ Tap Trust)
+        run: |
+          set -euo pipefail
+          brew trust --tap "${{ steps.tap.outputs.name }}"
+
+      - name: Download all bottle artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bottles-*
+          merge-multiple: true
+          path: bottles
+
+      - name: Combine Sigstore attestation JSONL bundles
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundles=("${GITHUB_WORKSPACE}"/bottles/attestation-*.jsonl)
+          if [[ "${#bundles[@]}" -eq 0 ]]; then
+            echo "No attestation bundles found to publish" >&2
+            exit 1
+          fi
+          cat "${bundles[@]}" > "${GITHUB_WORKSPACE}/bottles/attestations.jsonl"
+
+      - name: Upload bottles and attestations to ghcr.io via brew pr-upload
+        env:
+          HOMEBREW_GITHUB_PACKAGES_USER: ${{ github.repository_owner }}
+          HOMEBREW_GITHUB_PACKAGES_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_GIT_NAME: "github-actions[bot]"
+          HOMEBREW_GIT_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}/bottles"
+          brew pr-upload \
+            --root-url="https://ghcr.io/v2/${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}" \
+            --attestation-bundle="${GITHUB_WORKSPACE}/bottles/attestations.jsonl"
+
+      - name: Push updated bottle DSL commit to main
+        working-directory: ${{ steps.tap.outputs.dir }}
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
