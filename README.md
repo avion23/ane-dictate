@@ -83,14 +83,16 @@ Re-run `sign_local.sh` (without `--init`) and `brew services restart ane-dictate
 
 | Backend (`sample_en` / `short_en` ~5.8 s) | Batch Total (`ANE` + `CPU`) | `long_en` (17.9 s) | Warm Boot | Peak Footprint | 7-Stratum OpenASR WER *(70-clip MDE)* | Live Lag (mean / p90) | NonSpeech | GPU |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`cohere-coreml` `2.0B q4`** *(48L `3 × 16L` 3-tier `FP16/Q8/W4` ANE + 8L Matrix8)* | **118.6 ms** *(37.7 + 77.5 ms)* | **355.9 ms** | **372 ms** | **286 MB** | **5.07%** *(67-clip SNR sweep, 1,301 w)* | — | `0` | **0%** |
 | **`cohere-coreml` `2.0B q8`** *(48L `3 × 16L` ANE + 8L GQA INT8, default)* | **156.7 ms** *(80.6 + 71.3 ms)* | — | **~390 ms** | ~2.2 GB | **2.55% EU-6** *(stock floor)* | **285 / 400 ms** | `0` | **0%** |
+| **`cohere-coreml` `Nano q4`** *(24L 3-tier `FP16/Q8/W4` ANE + 4L Matrix8)* | **43.0 ms** *(7.8 + 32.2 ms)* | **132.4 ms** | **89 ms** | **178 MB** | **6.38%** *(67-clip SNR sweep, 1,301 w)* | — | `0` | **0%** |
 | **`cohere-coreml` `Nano q8`** *(24L ANE + 4L GQA INT8)* | **54.3 ms** *(17.6 + 32.1 ms)* | — | **237 ms** | ~520 MB | **5.00%** *(61/1,220; `?` F1 **94.1%**)* | **217 / 320 ms** | `0` | **0%** |
 | **`parakeet-coreml` `q4`** *(3-Bucket Hybrid Q4 + Stock-GPTQ Head)* | **16.6–18.2 ms** | **52.10 ms** | **87–114 ms** | **164–174 MB** | **7.38%** *(90/1,220; `?` F1 90.9%)* | **324 / 580 ms** | `0` | **0%** |
 | **`parakeet-ane` `q8`** *(direct MIL)* | **16.50 ms** | **57.10 ms** | 12.1–12.3 s *(cold)* | 1.42 GB | — | **467 / 700 ms** | `0` | **0%** |
 | `parakeet-mlx` `q8` *(Metal GPU)* | 15.9–20.3 ms | 53.4 ms | 0.29 s | 1.26 GB | — | — | `0` | Metal |
 | `whistle` *(80M ANE, 7 langs)* | 17.1 ms | 58.5 ms | 17.8 s | 245 MB | — | — | `"Thank you."` | **0%** |
 
-- **Physical iPhone 14 Pro Max (`A16 ANE`, full 48-layer `Cohere Transcribe 2.0 2.0B Q4`, `3 × 16L` zero-copy chained `encoder_s{0,1,2}_t112.mlmodelc`, `4,474 / 4,474` `100%` ANE ops):** **`389.5 ms` warm reload**, **`48.5 ms` best / `51.2 ms` p50** 48-layer ANE encoder pass, **`239.4 ms` best / `325.2 ms` p50** batch wall time (`24.45×` / `17.28×` RTFx, `0.0%` OpenASR WER), and **`353.6 MB` resident / `387.3 MB` peak `phys_footprint`** (`0%` Metal GPU, sequential cold-compile stage release capping `ANECompilerService` well below iOS's XPC ceiling).
+- **Physical iPhone 14 Pro Max (`A16 ANE`, full 48-layer `Cohere Transcribe 2.0 2.0B Q4`, `1,275.6 MiB` `3 × 16L` zero-copy chained `encoder_s{0,1,2}_t112.mlmodelc` + `159.1 MiB` `cohere_cpu_head_v2` Matrix8, `5,439 / 5,439` `100%` ANE ops):** **`1.86 s` warm launch**, **`57.2 ms`** 48-layer ANE encoder pass, **`165.9 ms`** 8-layer Matrix8 decoder, **`235.2 ms`** warm batch total on `5.855 s` speech (**`24.9×` RTFx**, `0.0%` OpenASR WER), `0` Jetsam crashes across cold compile and warm relaunch (`0%` Metal GPU, sequential cold-compile stage release capping `ANECompilerService` well below iOS's XPC ceiling).
 
 - **Physical iPhone 14 Pro Max (`A16 ANE`, 3-bucket `parakeet-coreml:q4`, `2,126/2,126` `100%` ANE ops on 16 cores):**
   - **Streaming (`80 ms` 1-frame ticks, `T in {32, 64, 112}`):** `clean_sample_en` **`18.1 ms` tick p50** / `24.2 ms` p90 (**`12.7 ms` encoder p50**, down `-26%` from `17.2 ms` single-bucket `T=112`; `2.1 ms` decoder, `4.78×` RTFx); `pause_resume_en` (`14.21 s`) **`18.6 ms` tick p50** / `26.3 ms` p90 (**`13.0 ms` encoder p50**, `1.9 ms` decoder, `5.49×` RTFx), `nominal` thermal state.
@@ -215,7 +217,9 @@ cmake --preset default && cmake --build --preset default -j
 ctest --preset default --output-on-failure              # -L unit | integration | python | model
 cmake --preset tsan && cmake --build --preset tsan -j && ctest --preset tsan -L unit --output-on-failure
 
-# Optional: re-export CoreML bundles or Whistle weights from raw checkpoints
+# Optional: re-export gated Cohere 2.0, Parakeet CoreML, or Whistle weights from stock checkpoints
+uv run ane-weights cohere-pipeline --model "$HOME/Library/Application Support/ane-dictate/cohere" --buckets 112
+uv run ane-weights cohere-pipeline --model "$HOME/Library/Application Support/ane-dictate/cohere-nano" --buckets 32,112
 ane-dictate download --backend parakeet-ane
 uv run --python 3.12 --script export/parakeet_coreml.py --precision q4 --q4-policy hybrid --gptq
 uv run --script export/whistle/export.py --download --out "$HOME/Library/Application Support/ane-dictate/model"

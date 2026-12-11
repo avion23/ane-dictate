@@ -391,6 +391,8 @@ uv run --python 3.12 --script export/parakeet_coreml.py \
 
 *(Supports `--precision {q8,q4}`, `--q4-policy {legacy,hybrid}`, `--buckets {shared,separate}`, `--gptq`, `--calibrate-head`, `--fast-ane`, `--ln-guard {all,l0,none}`, `--out`, and `--no-compile`.)*
 
+For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization (`×127` pre-scale inside the same `±32,768` ANE MAC accumulator) overflows high-activation layers (`fp8_scale >= 150`, peaking at `22,644` on `2.0B L45.ff1.down`), whereas FP16-centroid `W4_LUT` and dense `FP16` do not. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce a 3-tier `FP16`/`Q8`/`W4_LUT` placement plus `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
+
 ### 6.4 Acknowledgments, References & Source Map
 
 The hardware arithmetic model and fixed-point safeguard rules in this repository build directly on the foundational reverse-engineering work of:
@@ -402,9 +404,10 @@ The hardware arithmetic model and fixed-point safeguard rules in this repository
   * [`python/ane_weights/ane_oracle.py`](../python/ane_weights/ane_oracle.py) — M2+ fixed-point oracle & LayerNorm/Q8/`dw_conv` auditors
   * [`python/ane_weights/audit_ane.py`](../python/ane_weights/audit_ane.py) — End-to-end utterance & stress-clip ANE audit driver
   * [`tests/python/test_ane_oracle.py`](../tests/python/test_ane_oracle.py) — Bit-exact M2 oracle & Q8 cliff unit tests
-  * [`export/parakeet_coreml.py`](../export/parakeet_coreml.py) — Guarded CoreML (`q8` / `q4`) exporter & `MLComputePlan` verifier
+  * [`export/parakeet_coreml.py`](../export/parakeet_coreml.py) — Guarded Parakeet CoreML (`q8` / `q4`) exporter & `MLComputePlan` verifier
+  * [`export/cohere_coreml.py`](../export/cohere_coreml.py) & [`python/ane_weights/cohere/pipeline.py`](../python/ane_weights/cohere/pipeline.py) — Cohere 2.0 3-tier `FP16`/`Q8`/`W4_LUT` ANE exporter, `cohere_cpu_head_v2` Matrix8 packer & gated promotion pipeline
   * [`src/asr/parakeet/parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp) — Direct `MILBlob v2` builder, MIL safeguards & `_ANEClient` encoder
-  * [`src/asr/parakeet/parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm) — Public `CoreML.framework` ANE runtime
+  * [`src/asr/parakeet/parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm) & [`src/asr/cohere/cohere_coreml.mm`](../src/asr/cohere/cohere_coreml.mm) — Public `CoreML.framework` ANE runtimes
   * [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) — P-core L2 NEON `vdotq_s32` TDT LSTM & joint decoder
   * [`src/core/stream.cpp`](../src/core/stream.cpp) & [`src/platform/hud.mm`](../src/platform/hud.mm) — `~90 Hz` speech-band VAD gating & session QoS
   * `Bridge/AneDictateBridge.mm` in the private `ane-dictate-ios` companion repository — Host-app iOS CoreML execution bridge
