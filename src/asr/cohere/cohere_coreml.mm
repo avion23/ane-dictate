@@ -16,11 +16,15 @@
 #include <dispatch/dispatch.h>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <mach/vm_page_size.h>
 #include <malloc/malloc.h>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <utility>
 #include <vector>
 
@@ -205,13 +209,148 @@ struct CohereBucketChain {
     int cap = 0;
     int enc_hidden = 768;
     bool any_attn_mask = false;
-    std::vector<Fp16Backing> io_bufs; // [K + 1] planar [1, enc_hidden, 1, cap] buffers
+    std::vector<Fp16Backing> io_bufs; // 2 ping-pong planar [1, enc_hidden, 1, cap] buffers
     Fp16Backing in_attn{};
     Fp16Backing in_valid{};
     std::vector<CohereStageUnit> stages;
     int last_mask_t = -1;
     int last_x_valid_t = 0;
 };
+
+void write_mask(float16_t *dst, float16_t active_val, float16_t pad_val, int valid_t, int cap);
+void copy_planar_f16_fallback(MLMultiArray *arr, int enc_hidden, int cap, float16_t *dst_planar);
+
+// Lightweight 1-shot ANE warmup pass at load so the first user utterance pays steady-state ANE latency instead of
+// first-dispatch E5RT/ANE wake overhead. Uses existing ping-pong buffers (0 extra RAM).
+void warmup_cohere_chain(CohereBucketChain &b) {
+    @autoreleasepool {
+        if (b.any_attn_mask && b.in_attn.ptr)
+            write_mask(b.in_attn.ptr, float16_t(0.f), float16_t(-1e4f), 1, b.cap);
+        write_mask(b.in_valid.ptr, float16_t(1.f), float16_t(0.f), 1, b.cap);
+        b.last_mask_t = 1;
+
+        const size_t k_cnt = b.stages.size();
+        for (size_t k = 0; k < k_cnt; ++k) {
+            CohereStageUnit &u = b.stages[k];
+            NSError *err = nil;
+            id<MLFeatureProvider> out_provider = [u.model predictionFromFeatures:u.inputs options:u.options error:&err];
+            if (!out_provider)
+                throw std::runtime_error("cohere-coreml: warmup prediction failed at stage " + std::to_string(k) +
+                                         ": " + ns_error_str(err));
+            MLMultiArray *out_arr = [out_provider featureValueForName:@"enc_final"].multiArrayValue;
+            if (!out_arr)
+                throw std::runtime_error("cohere-coreml: warmup missing 'enc_final' output feature");
+            if (k + 1 < k_cnt && out_arr != u.expected_out)
+                copy_planar_f16_fallback(out_arr, b.enc_hidden, b.cap, u.expected_out_ptr);
+        }
+        // When k_cnt >= 2, stage 1 overwrote io_bufs[0] across [0..cap), so mark full cap dirty for next write_input_x.
+        b.last_x_valid_t = (k_cnt >= 2) ? b.cap : 0;
+    }
+}
+
+#if TARGET_OS_IPHONE
+std::string os_build_version() {
+    char buf[128]{};
+    size_t sz = sizeof(buf) - 1;
+    if (sysctlbyname("kern.osversion", buf, &sz, nullptr, 0) != 0 || sz == 0)
+        return "unknown";
+    buf[sz] = '\0';
+    return std::string(buf);
+}
+
+std::string stage_cache_fingerprint(const std::vector<fs::path> &stage_paths) {
+    std::ostringstream oss;
+    oss << "os=" << os_build_version() << ";k=" << stage_paths.size();
+    for (const fs::path &sp : stage_paths) {
+        oss << ";p=" << sp.string();
+        for (const char *rel : {"coremldata.bin", "model.mil", "weights/weight.bin"}) {
+            struct stat st {};
+            const fs::path f = sp / rel;
+            if (::stat(f.c_str(), &st) == 0)
+                oss << "|" << rel << ":" << st.st_size << ":" << st.st_mtimespec.tv_sec << "." << st.st_mtimespec.tv_nsec;
+        }
+    }
+    return oss.str();
+}
+
+uint64_t fnv1a_64(const std::string &s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= uint64_t(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+fs::path warm_stamp_path(const std::string &fingerprint) {
+    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    if (dirs.count == 0)
+        return {};
+    char hex[32];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(fnv1a_64(fingerprint)));
+    return fs::path(dirs.firstObject.UTF8String) / (std::string("ane-dictate-e5rt-warm-") + hex + ".stamp");
+}
+
+bool has_warm_stamp(const fs::path &stamp_path, const std::string &fingerprint) {
+    if (stamp_path.empty())
+        return false;
+    std::ifstream in(stamp_path, std::ios::binary);
+    if (!in)
+        return false;
+    const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return got == fingerprint;
+}
+
+void write_warm_stamp(const fs::path &stamp_path, const std::string &fingerprint) {
+    if (stamp_path.empty())
+        return;
+    std::error_code ec;
+    const fs::path tmp = stamp_path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out)
+            return;
+        out.write(fingerprint.data(), std::streamsize(fingerprint.size()));
+        if (!out.good())
+            return;
+    }
+    fs::rename(tmp, stamp_path, ec);
+    if (ec)
+        fs::remove(tmp, ec);
+}
+
+void probe_compile_stages(const std::vector<fs::path> &stage_paths, size_t start_idx) {
+    for (size_t j = start_idx; j < stage_paths.size(); ++j) {
+        @autoreleasepool {
+            MLModel *warm = load_coreml_model(stage_paths[j]);
+            (void)warm;
+        }
+        malloc_zone_pressure_relief(nullptr, 0);
+    }
+}
+#endif
+
+CohereStageUnit make_stage_unit(MLModel *model, CohereBucketChain &chain, size_t k) {
+    CohereStageUnit u{};
+    u.model = model;
+    u.has_attn_mask = (u.model.modelDescription.inputDescriptionsByName[@"attn_mask"] != nil);
+    if (u.has_attn_mask)
+        chain.any_attn_mask = true;
+    NSMutableDictionary<NSString *, id> *feat_dict = [NSMutableDictionary dictionaryWithCapacity:3];
+    feat_dict[@"x"] = chain.io_bufs[k % 2].array;
+    feat_dict[@"valid_mask"] = chain.in_valid.array;
+    if (u.has_attn_mask)
+        feat_dict[@"attn_mask"] = chain.in_attn.array;
+    NSError *err = nil;
+    u.inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feat_dict error:&err];
+    if (!u.inputs)
+        throw std::runtime_error("cohere-coreml: failed to create feature provider: " + ns_error_str(err));
+    u.expected_out = chain.io_bufs[(k + 1) % 2].array;
+    u.expected_out_ptr = chain.io_bufs[(k + 1) % 2].ptr;
+    u.options = [[MLPredictionOptions alloc] init];
+    u.options.outputBackings = @{@"enc_final" : u.expected_out};
+    return u;
+}
 
 CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, int cap, int enc_hidden) {
     if (stage_paths.empty())
@@ -220,54 +359,70 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.cap = cap;
     chain.enc_hidden = enc_hidden;
     const size_t k_cnt = stage_paths.size();
-    chain.io_bufs.resize(k_cnt + 1);
-    for (size_t i = 0; i <= k_cnt; ++i)
-        chain.io_bufs[i] = make_fp16_array(enc_hidden, cap);
+    chain.io_bufs.resize(2);
+    chain.io_bufs[0] = make_fp16_array(enc_hidden, cap);
+    chain.io_bufs[1] = make_fp16_array(enc_hidden, cap);
     chain.in_valid = make_fp16_array(1, cap);
     chain.in_attn = make_fp16_array(1, cap);
     chain.stages.resize(k_cnt);
 
 #if TARGET_OS_IPHONE
-    // On cold first-time compilation (or partial-cache recovery after a mid-compile Jetsam kill) of multi-stage
-    // (e.g. 3 x 16L 2.0B) encoders on iOS, probe-compile and immediately release every stage one at a time so
-    // earlier compiled stages do not occupy wired RAM while ANECompilerService compiles a later stage.
+    // On cold first-time compilation (OS update, model update, or recovery after a mid-compile Jetsam kill) of
+    // multi-stage (e.g. 3 x 16L 2.0B) encoders on iOS, probe-compile and immediately release every stage one at a
+    // time so earlier compiled stages do not occupy wired RAM while ANECompilerService compiles a later stage.
+    // On warm boots (matching cache stamp), skip the redundant probe-compile pass; if stage 0 still takes >= 1500 ms
+    // (silent E5RT cache eviction), drop stage 0 immediately, probe-compile remaining stages safely, and reload.
+    std::string stamp_fp;
+    fs::path stamp_file;
+    bool assumed_warm = false;
     if (k_cnt > 1) {
-        for (size_t j = 0; j < k_cnt; ++j) {
-            @autoreleasepool {
-                MLModel *warm = load_coreml_model(stage_paths[j]);
-                (void)warm;
-            }
-            malloc_zone_pressure_relief(nullptr, 0);
-        }
+        stamp_fp = stage_cache_fingerprint(stage_paths);
+        stamp_file = warm_stamp_path(stamp_fp);
+        assumed_warm = has_warm_stamp(stamp_file, stamp_fp);
+        if (!assumed_warm)
+            probe_compile_stages(stage_paths, 0);
     }
 #endif
 
     // Load stages sequentially inside individual autoreleasepools so iOS ANECompilerService
     // never compiles more than one bounded stage in memory at a time.
-    for (size_t k = 0; k < k_cnt; ++k) {
+    size_t start_k = 0;
+#if TARGET_OS_IPHONE
+    if (k_cnt > 1 && assumed_warm) {
+        constexpr double cold_compile_threshold_ms = 1500.0;
+        double s0_ms = 0.0;
         @autoreleasepool {
-            CohereStageUnit u{};
-            u.model = load_coreml_model(stage_paths[k]);
-            u.has_attn_mask = (u.model.modelDescription.inputDescriptionsByName[@"attn_mask"] != nil);
-            if (u.has_attn_mask)
-                chain.any_attn_mask = true;
-            NSMutableDictionary<NSString *, id> *feat_dict = [NSMutableDictionary dictionaryWithCapacity:3];
-            feat_dict[@"x"] = chain.io_bufs[k].array;
-            feat_dict[@"valid_mask"] = chain.in_valid.array;
-            if (u.has_attn_mask)
-                feat_dict[@"attn_mask"] = chain.in_attn.array;
-            NSError *err = nil;
-            u.inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feat_dict error:&err];
-            if (!u.inputs)
-                throw std::runtime_error("cohere-coreml: failed to create feature provider: " + ns_error_str(err));
-            u.expected_out = chain.io_bufs[k + 1].array;
-            u.expected_out_ptr = chain.io_bufs[k + 1].ptr;
-            u.options = [[MLPredictionOptions alloc] init];
-            u.options.outputBackings = @{@"enc_final" : u.expected_out};
-            chain.stages[k] = u;
+            const auto t0 = Clock::now();
+            MLModel *m0 = load_coreml_model(stage_paths[0]);
+            s0_ms = ms_since(t0);
+            if (s0_ms < cold_compile_threshold_ms) {
+                chain.stages[0] = make_stage_unit(m0, chain, 0);
+                start_k = 1;
+            }
+        }
+        malloc_zone_pressure_relief(nullptr, 0);
+        if (start_k == 0) {
+            std::error_code ec;
+            fs::remove(stamp_file, ec);
+            probe_compile_stages(stage_paths, 1);
+        }
+    }
+#endif
+
+    for (size_t k = start_k; k < k_cnt; ++k) {
+        @autoreleasepool {
+            MLModel *model = load_coreml_model(stage_paths[k]);
+            chain.stages[k] = make_stage_unit(model, chain, k);
         }
         malloc_zone_pressure_relief(nullptr, 0);
     }
+
+#if TARGET_OS_IPHONE
+    if (k_cnt > 1)
+        write_warm_stamp(stamp_file, stamp_fp);
+#endif
+
+    warmup_cohere_chain(chain);
     return chain;
 }
 
@@ -373,41 +528,28 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             validate_stage_dirs(paths.t32_stages, voc.enc_layers, bucket_small);
         const int enc_hidden = voc.enc_hidden;
 
-        // Sequential load for multi-stage 2.0B bundles keeps peak compilation/mapping memory minimal on iOS.
-        // Load cpu_head BEFORE ANE stages so any temporary safetensors/quantization buffer is freed before
-        // E5RT maps the multi-stage encoder plans into wired memory.
+        // Load CoreML ANE encoder chain(s) BEFORE mmap'ing cpu_head so peak CoreML/E5RT compilation memory never
+        // overlaps with cpu_head residency.
         if (paths.t112_stages.size() > 1) {
-            CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
-            malloc_zone_pressure_relief(nullptr, 0);
             CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden);
             std::optional<CohereBucketChain> small;
             if (!paths.t32_stages.empty())
                 small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden);
             malloc_zone_pressure_relief(nullptr, 0);
+            CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
             return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
         }
 
-        CohereCpuHead head;
         std::optional<CohereBucketChain> small;
         CohereBucketChain large;
-        std::array<std::exception_ptr, 3> errors;
+        std::array<std::exception_ptr, 2> errors;
 
         const CohereResolvedPaths *const p = &paths;
-        CohereCpuHead *const head_out = &head;
         std::optional<CohereBucketChain> *const small_out = &small;
         std::exception_ptr *const err_out = errors.data();
-        CohereVocab *const voc_ptr = &voc;
 
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-
-        dispatch_group_async(group, queue, ^{
-            try {
-                *head_out = load_cohere_cpu_head(p->weights_path.string(), std::move(*voc_ptr));
-            } catch (...) {
-                err_out[2] = std::current_exception();
-            }
-        });
 
         if (!paths.t32_stages.empty()) {
             dispatch_group_async(group, queue, ^{
@@ -432,6 +574,8 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             if (e)
                 std::rethrow_exception(e);
 
+        malloc_zone_pressure_relief(nullptr, 0);
+        CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
         return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
     }
 }
@@ -498,6 +642,10 @@ class CohereCoreML final : public CohereBackend {
                     final_arr = out_arr;
                 }
             }
+            // In ping-pong mode (k_cnt >= 2), stage 1 overwrote io_bufs[0] across [0..cap), so next call must zero
+            // [valid_t..cap).
+            if (k_cnt >= 2)
+                b.last_x_valid_t = b.cap;
 
             CohereStageUnit &last_u = b.stages.back();
             if (final_arr == last_u.expected_out && last_u.expected_out_ptr != nullptr) {

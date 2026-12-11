@@ -16,6 +16,59 @@
 
 namespace dictate::cohere {
 
+// Read-only RAII POSIX mmap wrapper (non-copyable, movable). Clean file-backed pages stay out of dirty phys_footprint.
+class MappedFile {
+    const uint8_t *data_ = nullptr;
+    size_t size_ = 0;
+
+  public:
+    MappedFile() = default;
+    explicit MappedFile(const std::string &path);
+    ~MappedFile();
+
+    MappedFile(const MappedFile &) = delete;
+    MappedFile &operator=(const MappedFile &) = delete;
+    MappedFile(MappedFile &&o) noexcept;
+    MappedFile &operator=(MappedFile &&o) noexcept;
+
+    const uint8_t *data() const noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return data_ == nullptr || size_ == 0; }
+};
+
+// Per-row symmetric INT8 matrix [rows][cols] supporting both zero-copy mmap views (owned_w empty, w_ptr into
+// MappedFile) and heap-owned matrices (synthetic tests / legacy v1 bundles). Always 100% exact INT8.
+struct CohereMatrix8 {
+    std::vector<int8_t> owned_w;
+    const int8_t *w_ptr = nullptr;
+    std::vector<float> scale;         // owned scales (synthetic / v1 / unaligned mmap fallback)
+    const float *scale_ptr = nullptr; // zero-copy 4B-aligned mmap scales when scale is empty
+    std::vector<float> bias;
+    size_t rows = 0, cols = 0;
+
+    CohereMatrix8() = default;
+    CohereMatrix8(simd::Matrix8 m)
+        : owned_w(std::move(m.w)), w_ptr(nullptr), scale(std::move(m.scale)), scale_ptr(nullptr),
+          bias(std::move(m.bias)), rows(m.rows), cols(m.cols) {}
+    CohereMatrix8 &operator=(simd::Matrix8 m) {
+        owned_w = std::move(m.w);
+        w_ptr = nullptr;
+        scale = std::move(m.scale);
+        scale_ptr = nullptr;
+        bias = std::move(m.bias);
+        rows = m.rows;
+        cols = m.cols;
+        return *this;
+    }
+
+    const int8_t *weights() const noexcept { return owned_w.empty() ? w_ptr : owned_w.data(); }
+    const float *scales() const noexcept { return scale.empty() ? scale_ptr : scale.data(); }
+    bool is_mapped_weights() const noexcept { return owned_w.empty() && w_ptr != nullptr; }
+};
+
+// Fast vectorized NEON SiLU activation: x / (1 + exp(-x)) with < 2e-6 max error across finite inputs, NaN-preserving.
+void silu_fast_inplace(float *buf, size_t len);
+
 inline constexpr int mels = 128, n_fft = 512, win_length = 400, hop = 160, bins = n_fft / 2 + 1;
 inline constexpr float preemphasis = 0.97f, log_guard = 0x1p-24f, norm_eps = 1e-5f;
 inline constexpr int sub_channels = 256, sub_freq = mels / 8;
@@ -57,6 +110,8 @@ struct CohereMelScratch {
     std::vector<float> mel_mf;
     std::vector<float> mel;
     std::vector<float> prev_samples;
+    const float *prev_fb = nullptr;
+    const float *prev_hann = nullptr;
     int prev_len = 0;
     int cached_frames = 0;
 };
@@ -74,39 +129,45 @@ struct CohereMelFrontend {
 
 struct CohereSubsampling {
     struct Scratch {
-        std::vector<float> a, b;
-        std::vector<float> block;
+        std::vector<float> a;      // [256 * hw2] (x2) and reused for feat [4096 * h3]
+        std::vector<float> block;  // tiled col / per-lane L2-hot blocks / x5 / FP16->FP32 out_w tile
         std::vector<float> planar; // [enc_hidden][out_t]
     };
 
     int enc_hidden = 768;
+    std::shared_ptr<const MappedFile> mapped_file; // keeps zero-copy out_w_f16_ptr alive
     std::vector<float> c0_wb;        // [256][10] (9 taps + bias)
     std::vector<float> dw1_w, dw1_b; // [256][9], [256]
     std::vector<float> pw1_w, pw1_b; // [256][256], [256]
     std::vector<float> dw2_w, dw2_b; // [256][9], [256]
     std::vector<float> pw2_w, pw2_b; // [256][256], [256]
-    std::vector<float> out_w, out_b; // [enc_hidden][4096], [enc_hidden] (pre-scaled by cohere_ane_residual_scale)
+    std::vector<float> out_w, out_b; // out_w: F32 fallback (synthetic / v1); empty when out_w_f16 is active
+    const float16_t *out_w_f16_ptr = nullptr; // zero-copy mmap FP16 view [enc_hidden][4096]
+    std::vector<float16_t> out_w_f16;         // alignment fallback if mmap offset % 2 != 0
+
+    const float16_t *out_weights_f16() const noexcept { return out_w_f16.empty() ? out_w_f16_ptr : out_w_f16.data(); }
+    size_t heap_weight_bytes() const noexcept;
 
     const std::vector<float> &run(const float *mel, int frames, Scratch &sc, int &out_t) const;
 };
 
 struct CohereDecoderLayer {
     std::vector<float> self_norm; // [dec_hidden]
-    simd::Matrix8 self_qkv;       // [(q_heads + 2 * kv_heads) * head_dim, dec_hidden]
-    simd::Matrix8 self_o;         // [dec_hidden, q_heads * head_dim]
+    CohereMatrix8 self_qkv;       // [(q_heads + 2 * kv_heads) * head_dim, dec_hidden]
+    CohereMatrix8 self_o;         // [dec_hidden, q_heads * head_dim]
     std::vector<float> self_qn;   // [head_dim]
     std::vector<float> self_kn;   // [head_dim]
 
     std::vector<float> cross_norm; // [dec_hidden]
-    simd::Matrix8 cross_q;         // [q_heads * head_dim, dec_hidden]
-    simd::Matrix8 cross_kv;        // [2 * q_heads * head_dim, enc_hidden] (absorbs encoder_bridge)
-    simd::Matrix8 cross_o;         // [dec_hidden, q_heads * head_dim]
+    CohereMatrix8 cross_q;         // [q_heads * head_dim, dec_hidden]
+    CohereMatrix8 cross_kv;        // [2 * q_heads * head_dim, enc_hidden] (absorbs encoder_bridge)
+    CohereMatrix8 cross_o;         // [dec_hidden, q_heads * head_dim]
     std::vector<float> cross_qn;   // [head_dim]
     std::vector<float> cross_kn;   // [head_dim]
 
     std::vector<float> ffn_norm; // [dec_hidden]
-    simd::Matrix8 ffn_gu;        // [2 * dec_ffn, dec_hidden]
-    simd::Matrix8 ffn_down;      // [dec_hidden, dec_ffn]
+    CohereMatrix8 ffn_gu;        // [2 * dec_ffn, dec_hidden]
+    CohereMatrix8 ffn_down;      // [dec_hidden, dec_ffn]
 };
 
 class CohereDecoder {
@@ -160,9 +221,10 @@ class CohereDecoder {
         std::vector<int> onset_f;       // [words]
     };
 
+    std::shared_ptr<const MappedFile> mapped_file; // keeps zero-copy Matrix8 mmap views alive
     CohereVocab vocab;
     SpecialEmbedTable special_embeds; // exact FP32 rows for high-kurtosis prompt/special tokens (~86 KB)
-    simd::Matrix8 lm_head;            // [dec_vocab, dec_hidden] tied INT8 output projection & fallback embedding
+    CohereMatrix8 lm_head;            // [dec_vocab, dec_hidden] tied INT8 output projection & fallback embedding
     std::vector<float> final_norm;    // [dec_hidden]
     std::vector<CohereDecoderLayer> layers;
     std::vector<float> rope_inv_freq; // [head_dim / 2]
@@ -175,6 +237,7 @@ class CohereDecoder {
     // Exact resident weight accounting (used by memory-amplification Eternal Law tests).
     size_t quantized_weight_bytes() const;
     size_t total_weight_bytes() const;
+    size_t heap_weight_bytes() const;
 
     // Greedy autoregressive decode over row-major enc_row [valid_t][enc_hidden], returning words with
     // per-word confidence, top1-top2 margin, and monotonic L2 cross-attention acoustic [start_sample, end_sample].
@@ -189,6 +252,7 @@ class CohereDecoder {
 };
 
 struct CohereCpuHead {
+    std::shared_ptr<const MappedFile> mapped_file;
     CohereMelFrontend mel;
     CohereSubsampling sub;
     CohereDecoder decoder;
