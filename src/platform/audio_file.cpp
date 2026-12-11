@@ -5,6 +5,7 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
@@ -15,9 +16,17 @@ struct AudioFile::State {
     UInt32 channels = 0;
     std::string path;
     std::vector<float> frames; // interleaved scratch for files of several channels
+
+    ~State() {
+        if (file)
+            ExtAudioFileDispose(file);
+    }
 };
 
 namespace {
+constexpr UInt32 max_supported_channels = 64;
+constexpr size_t max_read_bytes = 4u * 1024u * 1024u; // caps scratch buffer & prevents UInt32 byte-size overflow
+
 std::runtime_error failure(const std::string &path, const char *what, OSStatus status) {
     // Core Audio reports most errors as four printable characters ('typ?', 'fmt?', 'dta?').
     char code[16];
@@ -31,59 +40,54 @@ std::runtime_error failure(const std::string &path, const char *what, OSStatus s
 }
 } // namespace
 
-AudioFile::AudioFile(const std::string &path) : state_(new State) {
+AudioFile::AudioFile(const std::string &path) : state_(std::make_unique<State>()) {
     state_->path = path;
     const CFURLRef url = CFURLCreateFromFileSystemRepresentation(
         kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(path.data()), CFIndex(path.size()), false);
     OSStatus status = url ? ExtAudioFileOpenURL(url, &state_->file) : OSStatus(kAudio_ParamError);
     if (url)
         CFRelease(url);
-    try {
-        if (status != noErr)
-            throw failure(path, "not an audio file Core Audio can read", status);
-        AudioStreamBasicDescription in{};
-        UInt32 size = sizeof in;
-        status = ExtAudioFileGetProperty(state_->file, kExtAudioFileProperty_FileDataFormat, &size, &in);
-        if (status != noErr || in.mChannelsPerFrame == 0 || !(in.mSampleRate > 0.0))
-            throw failure(path, "no readable audio format", status);
-        state_->channels = in.mChannelsPerFrame;
-        // The converter resamples to 16 kHz and keeps the channels, which are averaged here: what it does with them
-        // when asked for one channel depends on the layout of the file.
-        AudioStreamBasicDescription out{};
-        out.mSampleRate = double(audio::sample_rate);
-        out.mFormatID = kAudioFormatLinearPCM;
-        out.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
-        out.mChannelsPerFrame = state_->channels;
-        out.mBitsPerChannel = 32;
-        out.mBytesPerFrame = UInt32(sizeof(float)) * state_->channels;
-        out.mFramesPerPacket = 1;
-        out.mBytesPerPacket = out.mBytesPerFrame;
-        status = ExtAudioFileSetProperty(state_->file, kExtAudioFileProperty_ClientDataFormat, sizeof out, &out);
-        if (status != noErr)
-            throw failure(path, "cannot be decoded to 16 kHz PCM", status);
-        SInt64 file_frames = 0;
-        size = sizeof file_frames;
-        if (ExtAudioFileGetProperty(state_->file, kExtAudioFileProperty_FileLengthFrames, &size, &file_frames) == noErr &&
-            file_frames > 0)
-            estimated_ = size_t(double(file_frames) * double(audio::sample_rate) / in.mSampleRate);
-    } catch (...) {
-        if (state_->file)
-            ExtAudioFileDispose(state_->file);
-        delete state_;
-        throw;
+    if (status != noErr)
+        throw failure(path, "not an audio file Core Audio can read", status);
+    AudioStreamBasicDescription in{};
+    UInt32 size = sizeof in;
+    status = ExtAudioFileGetProperty(state_->file, kExtAudioFileProperty_FileDataFormat, &size, &in);
+    if (status != noErr || in.mChannelsPerFrame == 0 || in.mChannelsPerFrame > max_supported_channels ||
+        !std::isfinite(in.mSampleRate) || !(in.mSampleRate > 0.0))
+        throw failure(path, "no readable audio format", status);
+    state_->channels = in.mChannelsPerFrame;
+    // The converter resamples to 16 kHz and keeps the channels, which are averaged here: what it does with them
+    // when asked for one channel depends on the layout of the file.
+    AudioStreamBasicDescription out{};
+    out.mSampleRate = double(audio::sample_rate);
+    out.mFormatID = kAudioFormatLinearPCM;
+    out.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
+    out.mChannelsPerFrame = state_->channels;
+    out.mBitsPerChannel = 32;
+    out.mBytesPerFrame = UInt32(sizeof(float)) * state_->channels;
+    out.mFramesPerPacket = 1;
+    out.mBytesPerPacket = out.mBytesPerFrame;
+    status = ExtAudioFileSetProperty(state_->file, kExtAudioFileProperty_ClientDataFormat, sizeof out, &out);
+    if (status != noErr)
+        throw failure(path, "cannot be decoded to 16 kHz PCM", status);
+    SInt64 file_frames = 0;
+    size = sizeof file_frames;
+    if (ExtAudioFileGetProperty(state_->file, kExtAudioFileProperty_FileLengthFrames, &size, &file_frames) == noErr &&
+        file_frames > 0) {
+        const double est = double(file_frames) * double(audio::sample_rate) / in.mSampleRate;
+        if (std::isfinite(est) && est > 0.0 && est < double(size_t(1) << 50))
+            estimated_ = size_t(est);
     }
 }
 
-AudioFile::~AudioFile() {
-    ExtAudioFileDispose(state_->file);
-    delete state_;
-}
+AudioFile::~AudioFile() = default;
 
 size_t AudioFile::read(float *dst, size_t max) {
-    const UInt32 channels = state_->channels;
-    UInt32 frames = UInt32(std::min<size_t>(max, 1u << 20));
-    if (frames == 0)
+    if (!dst || max == 0)
         return 0;
+    const UInt32 channels = state_->channels;
+    const size_t max_frames = std::max<size_t>(1, max_read_bytes / (size_t(channels) * sizeof(float)));
+    UInt32 frames = UInt32(std::min<size_t>(max, max_frames));
     float *into = dst;
     if (channels > 1) {
         state_->frames.resize(size_t(frames) * channels);
@@ -101,9 +105,18 @@ size_t AudioFile::read(float *dst, size_t max) {
         const float scale = 1.f / float(channels);
         for (UInt32 i = 0; i < frames; ++i) {
             float sum = 0.f;
-            for (UInt32 c = 0; c < channels; ++c)
-                sum += into[size_t(i) * channels + c];
-            dst[i] = sum * scale;
+            for (UInt32 c = 0; c < channels; ++c) {
+                const float s = into[size_t(i) * channels + c];
+                if (std::isfinite(s))
+                    sum += s;
+            }
+            const float avg = sum * scale;
+            dst[i] = std::isfinite(avg) ? avg : 0.f;
+        }
+    } else {
+        for (UInt32 i = 0; i < frames; ++i) {
+            if (!std::isfinite(dst[i]))
+                dst[i] = 0.f;
         }
     }
     return frames;

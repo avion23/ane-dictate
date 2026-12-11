@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <fcntl.h>
 #include <sys/event.h>
 #include <system_error>
 #include <unistd.h>
@@ -20,6 +21,7 @@ class WakeSignal {
     WakeSignal() : kq_(kqueue()) {
         if (kq_ < 0)
             throw std::system_error(errno, std::generic_category(), "kqueue");
+        (void)fcntl(kq_, F_SETFD, FD_CLOEXEC);
         struct kevent ev {};
         EV_SET(&ev, kIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
         if (kevent(kq_, &ev, 1, nullptr, 0, nullptr) != 0) {
@@ -65,7 +67,10 @@ class WakeSignal {
             const auto now = std::chrono::steady_clock::now();
             struct timespec ts {};
             if (deadline > now) {
-                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+                // Clamp before nanosecond conversion so steady_clock::time_point::max() never overflows int64_t.
+                constexpr auto max_slice = std::chrono::hours(24);
+                const auto rem = (deadline - now > max_slice) ? max_slice : (deadline - now);
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(rem).count();
                 ts.tv_sec = static_cast<decltype(ts.tv_sec)>(ns / 1000000000LL);
                 ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(ns % 1000000000LL);
             }
@@ -73,8 +78,11 @@ class WakeSignal {
             const int n = kevent(kq_, nullptr, 0, &out, 1, &ts);
             if (n > 0)
                 return true;
-            if (n == 0)
+            if (n == 0) {
+                if (std::chrono::steady_clock::now() < deadline)
+                    continue;
                 return false;
+            }
             if (errno != EINTR)
                 return false;
         }

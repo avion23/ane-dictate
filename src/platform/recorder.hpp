@@ -5,11 +5,14 @@
 #include "platform/wake_signal.hpp"
 
 #include <AudioToolbox/AudioToolbox.h>
+#include <CoreAudio/CoreAudio.h>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace dictate {
@@ -18,32 +21,72 @@ namespace dictate {
 // reader keeps up and relies on discard_before() to stay small (see SampleWindow). Not movable: the AudioQueue callback
 // holds `this`. Producer (AudioQueue RT callback) writes lock-free into an SpscSampleRing and wakes the single
 // consumer thread sleeping in wait_for() via WakeSignal: zero mutexes, zero condition variables, zero polling.
+// CoreAudio HAL and AudioQueue property listeners flag route/device/sample-rate/sleep-wake events atomically so
+// wait_for() seamlessly reopens the queue on the consumer thread without touching CoreAudio from RT callbacks.
 class Recorder {
+  public:
+    using LevelCallback = void (*)(void *ctx, float rms) noexcept DICTATE_NONBLOCKING;
+
+    enum class CaptureState : uint8_t { stopped, starting, running, recovering, frozen, stopping };
+
+    enum RouteEvent : uint32_t {
+        route_none = 0,
+        route_default_device = 1u << 0,
+        route_sample_rate = 1u << 1,
+        route_device_died = 1u << 2,
+        route_queue_stopped = 1u << 3,
+        route_service_restarted = 1u << 4,
+        route_enqueue_failed = 1u << 5,
+    };
+
+    struct IngestResult {
+        size_t kept = 0;
+        double sum_sq = 0.0;
+        bool wake = false;
+    };
+
+  private:
     struct Close {
         void operator()(AudioQueueRef queue) const;
     };
     std::unique_ptr<OpaqueAudioQueue, Close> queue_;
-    std::atomic<bool> recording_{false};
+    std::atomic<CaptureState> state_{CaptureState::stopped};
     mutable SpscSampleRing ring_;
     mutable SampleWindow samples_; // consumer thread only
     std::shared_ptr<WakeSignal> wake_;
-  public:
-    using LevelCallback = void (*)(void *ctx, float rms) noexcept DICTATE_NONBLOCKING;
-  private:
-    LevelCallback on_level_ = nullptr;
-    void *on_level_ctx_ = nullptr;
-    HighPassFilter filter_; // AudioQueue callback thread only
+    std::atomic<LevelCallback> on_level_{nullptr};
+    std::atomic<void *> on_level_ctx_{nullptr};
+    HighPassFilter filter_; // AudioQueue callback thread while running; consumer thread while stopped/recovering
     static constexpr size_t no_waiter = ~size_t(0);
     std::atomic<size_t> produced_{0};
     std::atomic<size_t> wake_at_{no_waiter};
     std::atomic<float> peak_{0.f};
+    std::atomic<uint32_t> recovery_flags_{route_none};
+    std::atomic<size_t> recovery_count_{0};
+    AudioDeviceID watched_device_ = kAudioObjectUnknown; // consumer thread only
+    bool system_listeners_installed_ = false;            // consumer thread only
 
     static void on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,
                          const AudioStreamPacketDescription *);
+    static void on_queue_property(void *self, AudioQueueRef queue, AudioQueuePropertyID property);
+    static OSStatus on_system_property(AudioObjectID, UInt32 count, const AudioObjectPropertyAddress *addresses,
+                                       void *self);
+    static OSStatus on_device_property(AudioObjectID device, UInt32 count, const AudioObjectPropertyAddress *addresses,
+                                       void *self);
+
+    void request_recovery(uint32_t event_bits) noexcept;
+    void install_system_listeners();
+    void remove_system_listeners();
+    void watch_default_device();
+    void unwatch_device();
+    void open_queue();
+    void teardown_queue();
     void close();
     void drain_ring() const { (void)ring_.drain(samples_); }
 
   public:
+    enum class Wake : uint8_t { audio, interrupted, stopped, timeout };
+
     explicit Recorder(std::shared_ptr<WakeSignal> wake = std::make_shared<WakeSignal>())
         : wake_(std::move(wake)) {}
     Recorder(const Recorder &) = delete;
@@ -54,15 +97,26 @@ class Recorder {
 
     // Optional real-time RMS callback (invoked on the AudioQueue RT thread; statically verified nonblocking).
     void set_level_callback(LevelCallback cb, void *ctx = nullptr) noexcept DICTATE_NONBLOCKING {
-        on_level_ = cb;
-        on_level_ctx_ = ctx;
+        on_level_ctx_.store(ctx, std::memory_order_relaxed);
+        on_level_.store(cb, std::memory_order_release);
     }
     void clear_level_callback() noexcept DICTATE_NONBLOCKING {
-        on_level_ = nullptr;
-        on_level_ctx_ = nullptr;
+        on_level_.store(nullptr, std::memory_order_release);
+        on_level_ctx_.store(nullptr, std::memory_order_relaxed);
     }
     // Peak |sample| observed since the most recent start().
     float peak() const noexcept DICTATE_NONBLOCKING { return peak_.load(std::memory_order_relaxed); }
+    // Total samples dropped due to SPSC ring overflow since construction/reset.
+    size_t dropped_samples() const noexcept DICTATE_NONBLOCKING { return ring_.dropped(); }
+    // Total successful CoreAudio route/sleep-wake recoveries since the most recent start().
+    size_t recovery_count() const noexcept DICTATE_NONBLOCKING {
+        return recovery_count_.load(std::memory_order_relaxed);
+    }
+    CaptureState capture_state() const noexcept DICTATE_NONBLOCKING { return state_.load(std::memory_order_acquire); }
+
+    // Pure RT audio ingestion kernel: high-pass filters PCM16, pushes sanitized floats to SpscSampleRing, tracks
+    // peak/sum_sq, and checks wake_at_. Zero locks, zero heap allocs, statically verified nonblocking.
+    IngestResult ingest_pcm16(const int16_t *pcm, size_t n) noexcept DICTATE_NONBLOCKING;
 
     // Throws std::runtime_error if already recording or the input queue cannot start.
     void start(SampleWindow::Mode mode = SampleWindow::Mode::unbounded);
@@ -89,13 +143,17 @@ class Recorder {
     // Stops and discards the recording.
     void abort();
 
-    enum class Wake : uint8_t { audio, interrupted, stopped, timeout };
     // Sleeps until `until_sample` samples have been recorded since start() (audio), `interrupted` returns true
     // (checked first, on entry and after every interrupt()), the recording is stopped or aborted (stopped; also when
-    // it never started), or `deadline` passes (timeout). One waiter at a time.
+    // it never started), or `deadline` passes (timeout). One waiter at a time. Transparently recovers CoreAudio route
+    // switches (AirPods HFP, default-device change, sample-rate change, sleep/wake) before `deadline`.
     Wake wait_for(size_t until_sample, std::chrono::steady_clock::time_point deadline,
                   const std::function<bool()> &interrupted);
     // Makes a wait_for() in progress check `interrupted` again. Call it after changing what `interrupted` reads.
     void interrupt();
+
+  private:
+    std::optional<Wake> recover_route(std::chrono::steady_clock::time_point deadline,
+                                      const std::function<bool()> &interrupted);
 };
 } // namespace dictate

@@ -15,32 +15,54 @@
 
 namespace dictate {
 namespace {
-constexpr CGKeyCode key_return = 36, key_d = 0x02, key_escape = 0x35, key_f18 = 0x4F;
-constexpr UInt32 carbon_sig = 0x414E4544u; // 'ANED'
-constexpr size_t max_units = 20;           // UTF-16 code units per synthetic key event
+constexpr CGKeyCode key_return = 36;
+constexpr CGKeyCode key_d = CGKeyCode(HotkeyFilter::kKeyD);
+constexpr CGKeyCode key_f18 = CGKeyCode(HotkeyFilter::kKeyF18);
+constexpr UInt32 carbon_sig = HotkeyFilter::kCarbonSig;
+constexpr size_t max_units = 20; // UTF-16 code units per synthetic key event
 constexpr CGEventFlags modifiers =
     kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
+constexpr CGEventFlags shortcut_modifiers =
+    kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
 
 struct Release {
     void operator()(CFTypeRef ref) const { CFRelease(ref); }
 };
 template <typename T> using Owned = std::unique_ptr<std::remove_pointer_t<T>, Release>;
 
+// Wait briefly if Ctrl/Cmd/Option is physically held (e.g., user lifting fingers right after Ctrl+Cmd+D stops
+// dictation) so synthetic key events never collide with apps polling live modifier flags. Strictly bounded.
+void wait_for_shortcut_modifiers_released() {
+    constexpr auto max_wait = std::chrono::milliseconds(200);
+    constexpr auto poll_step = std::chrono::milliseconds(5);
+    if ((CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & shortcut_modifiers) == 0)
+        return;
+    const auto deadline = std::chrono::steady_clock::now() + max_wait;
+    while ((CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & shortcut_modifiers) != 0) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return;
+        std::this_thread::sleep_for(poll_step);
+    }
+}
+
 // keyDown and keyUp from an isolated private event source, with no modifiers so a held Ctrl or Cmd does not turn text
 // into shortcuts, tagged with carbon_sig so our own Hotkeys CGEventTap passes synthetic events through in O(1).
+// Allocates both keyDown and keyUp before posting keyDown so an OOM failure can never leave a synthetic key stuck down.
 void post_key(CGEventSourceRef source, CGKeyCode key, const UniChar *units, size_t count) {
-    for (const bool down : {true, false}) {
-        const Owned<CGEventRef> event(CGEventCreateKeyboardEvent(source, key, down));
-        if (!event) {
-            std::fputs("ane-dictate: cannot create a keyboard event\n", stderr);
-            return;
-        }
-        CGEventSetFlags(event.get(), 0);
-        CGEventSetIntegerValueField(event.get(), kCGEventSourceUserData, int64_t(carbon_sig));
-        if (count)
-            CGEventKeyboardSetUnicodeString(event.get(), UniCharCount(count), units);
-        CGEventPost(kCGHIDEventTap, event.get());
+    const Owned<CGEventRef> key_down(CGEventCreateKeyboardEvent(source, key, true));
+    const Owned<CGEventRef> key_up(CGEventCreateKeyboardEvent(source, key, false));
+    if (!key_down || !key_up) {
+        std::fputs("ane-dictate: cannot create keyboard events\n", stderr);
+        return;
     }
+    for (CGEventRef event : {key_down.get(), key_up.get()}) {
+        CGEventSetFlags(event, 0);
+        CGEventSetIntegerValueField(event, kCGEventSourceUserData, int64_t(carbon_sig));
+        if (count)
+            CGEventKeyboardSetUnicodeString(event, UniCharCount(count), units);
+    }
+    CGEventPost(kCGHIDEventTap, key_down.get());
+    CGEventPost(kCGHIDEventTap, key_up.get());
 }
 
 std::string executable() {
@@ -93,6 +115,68 @@ bool prompt_accessibility() {
 
 std::string executable_path() { return executable(); }
 
+std::string format_accessibility_status(bool process_trusted, const std::optional<std::string> &daemon_status,
+                                        std::string_view binary_path) {
+    if (daemon_status && daemon_status->rfind("OK", 0) == 0) {
+        const bool daemon_waiting = daemon_status->find("waiting for Accessibility") != std::string::npos;
+        if (!daemon_waiting) {
+            if (process_trusted)
+                return "trusted (daemon event tap attached)";
+            return "trusted for running daemon (event tap attached; current shell process is not trusted)";
+        }
+        std::string msg = "daemon not trusted — allow ";
+        msg += binary_path.empty() ? "ane-dictate" : std::string(binary_path);
+        msg += " in System Settings -> Privacy & Security -> Accessibility (or sign persistently with sign_local.sh)";
+        if (process_trusted)
+            msg += " [current shell is trusted, but the running daemon is not]";
+        return msg;
+    }
+    if (process_trusted)
+        return "trusted for current process (daemon not running; ensure the daemon binary path is trusted too)";
+    return "not trusted — allow " + (binary_path.empty() ? std::string("ane-dictate") : std::string(binary_path)) +
+           " in System Settings -> Privacy & Security -> Accessibility";
+}
+
+HotkeyFilter::Action HotkeyFilter::evaluate(EventKind kind, int64_t keycode, uint64_t flags, bool autorepeat,
+                                            int64_t user_data) noexcept {
+    switch (kind) {
+    case EventKind::tap_disabled:
+        swallowed_mask_ = 0;
+        return Action::reenable_tap;
+    case EventKind::key_up: {
+        if (user_data == int64_t(kCarbonSig))
+            return Action::pass_through;
+        const uint8_t bit = key_bit(keycode);
+        if (bit == 0 || (swallowed_mask_ & bit) == 0)
+            return Action::pass_through;
+        swallowed_mask_ &= static_cast<uint8_t>(~bit);
+        return Action::swallow;
+    }
+    case EventKind::key_down: {
+        if (user_data == int64_t(kCarbonSig))
+            return Action::pass_through;
+        const uint8_t bit = key_bit(keycode);
+        if (autorepeat)
+            return (bit != 0 && (swallowed_mask_ & bit) != 0) ? Action::swallow : Action::pass_through;
+        if (bit != 0)
+            swallowed_mask_ &= static_cast<uint8_t>(~bit);
+        const CGEventFlags masked = CGEventFlags(flags) & modifiers;
+        const bool toggle = (keycode == kKeyF18 && masked == 0) ||
+                            (keycode == kKeyD && masked == (kCGEventFlagMaskControl | kCGEventFlagMaskCommand));
+        if (toggle) {
+            swallowed_mask_ |= bit;
+            return Action::swallow_toggle;
+        }
+        if (keycode == kKeyEscape && masked == 0)
+            return Action::maybe_cancel;
+        return Action::pass_through;
+    }
+    case EventKind::other:
+        return Action::pass_through;
+    }
+    return Action::pass_through;
+}
+
 void type_text(std::string_view utf8) {
     if (utf8.empty())
         return; // nothing to post, and an empty view may carry no byte pointer to decode from
@@ -109,16 +193,28 @@ void type_text(std::string_view utf8) {
         return;
     }
     const Owned<CGEventSourceRef> source(CGEventSourceCreate(kCGEventSourceStatePrivate));
+    if (!source) {
+        std::fputs("ane-dictate: cannot create a private keyboard event source\n", stderr);
+        return;
+    }
+    wait_for_shortcut_modifiers_released();
     std::vector<UniChar> units(size_t(CFStringGetLength(string.get())));
     CFStringGetCharacters(string.get(), CFRangeMake(0, CFIndex(units.size())), units.data());
     for (size_t at = 0; at < units.size();) {
+        if (units[at] == u'\r') {
+            if (at + 1 < units.size() && units[at + 1] == u'\n')
+                ++at;
+            post_key(source.get(), key_return, nullptr, 0);
+            ++at;
+            continue;
+        }
         if (units[at] == u'\n') {
             post_key(source.get(), key_return, nullptr, 0);
             ++at;
             continue;
         }
         size_t end = at;
-        while (end < units.size() && end - at < max_units && units[end] != u'\n')
+        while (end < units.size() && end - at < max_units && units[end] != u'\n' && units[end] != u'\r')
             ++end;
         // Keep a surrogate pair or a base character and its combining marks in one event, unless it alone is longer.
         if (end < units.size()) {
@@ -134,7 +230,8 @@ void type_text(std::string_view utf8) {
 }
 
 struct Hotkeys::FallbackState {
-    std::atomic<bool> alive{true};
+    std::atomic<bool> armed{false};
+    std::atomic<bool> destroyed{false};
     const std::shared_ptr<std::function<bool(Hotkey)>> on_key; // immutable after construction
     // Carbon refs and self_holder are touched strictly on the main queue.
     EventHandlerRef handler = nullptr;
@@ -155,7 +252,8 @@ struct Hotkeys::FallbackState {
             return eventNotHandledErr;
         }
         auto state = *holder;
-        if (!state->alive.load(std::memory_order_acquire) || !state->on_key || !(*state->on_key))
+        if (!state->armed.load(std::memory_order_acquire) || state->destroyed.load(std::memory_order_acquire) ||
+            !state->on_key || !(*state->on_key))
             return eventNotHandledErr;
         (*state->on_key)(Hotkey::toggle);
         return noErr;
@@ -243,7 +341,7 @@ Hotkeys::Hotkeys(std::function<bool(Hotkey)> on_key)
       thread_([this] { run(); }) {}
 
 Hotkeys::~Hotkeys() {
-    disarm_fallback();
+    disarm_fallback(true);
     stop_.store(true, std::memory_order_seq_cst);
     wake_->signal();
     if (const auto loop = loop_.load(std::memory_order_acquire))
@@ -251,34 +349,38 @@ Hotkeys::~Hotkeys() {
     if (thread_.joinable())
         thread_.join();
     if (const auto retained = loop_.load(std::memory_order_relaxed))
-        CFRelease(retained); // set and retained by run(), which has returned
+        CFRelease(retained); // set and retained once by run(), which has returned
 }
 
 void Hotkeys::arm_fallback() {
-    auto *ctx = new std::shared_ptr<FallbackState>(fallback_);
+    auto state = fallback_;
+    if (state->destroyed.load(std::memory_order_acquire))
+        return;
+    state->armed.store(true, std::memory_order_release);
+    auto *ctx = new std::shared_ptr<FallbackState>(std::move(state));
     dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
         std::unique_ptr<std::shared_ptr<FallbackState>> owned(static_cast<std::shared_ptr<FallbackState> *>(raw));
-        auto state = *owned;
-        if (!state->alive.load(std::memory_order_acquire) || state->handler)
+        auto st = *owned;
+        if (!st->armed.load(std::memory_order_acquire) || st->destroyed.load(std::memory_order_acquire) || st->handler)
             return;
-        auto *holder = new std::shared_ptr<FallbackState>(state);
+        auto *holder = new std::shared_ptr<FallbackState>(st);
         EventTypeSpec spec{kEventClassKeyboard, kEventHotKeyPressed};
         if (InstallEventHandler(
-                GetEventDispatcherTarget(), &FallbackState::on_carbon_hotkey, 1, &spec, holder, &state->handler) !=
+                GetEventDispatcherTarget(), &FallbackState::on_carbon_hotkey, 1, &spec, holder, &st->handler) !=
             noErr) {
             delete holder;
-            state->handler = nullptr;
+            st->handler = nullptr;
             return;
         }
-        state->self_holder = holder;
+        st->self_holder = holder;
         const EventHotKeyID id_f18{carbon_sig, 1};
         const EventHotKeyID id_d{carbon_sig, 2};
         const OSStatus rc1 =
-            RegisterEventHotKey(UInt32(key_f18), 0, id_f18, GetEventDispatcherTarget(), 0, &state->hk_f18);
+            RegisterEventHotKey(UInt32(key_f18), 0, id_f18, GetEventDispatcherTarget(), 0, &st->hk_f18);
         const OSStatus rc2 = RegisterEventHotKey(
-            UInt32(key_d), controlKey | cmdKey, id_d, GetEventDispatcherTarget(), 0, &state->hk_ctrl_cmd_d);
+            UInt32(key_d), controlKey | cmdKey, id_d, GetEventDispatcherTarget(), 0, &st->hk_ctrl_cmd_d);
         if (rc1 != noErr && rc2 != noErr) {
-            state->teardown_on_main();
+            st->teardown_on_main();
             return;
         }
         std::fputs("ane-dictate: Carbon hotkeys F18 / Ctrl+Cmd+D active for recording while Accessibility is pending\n",
@@ -286,89 +388,108 @@ void Hotkeys::arm_fallback() {
     });
 }
 
-void Hotkeys::disarm_fallback() {
+void Hotkeys::disarm_fallback(bool permanent) {
     auto state = fallback_;
-    state->alive.store(false, std::memory_order_release);
+    state->armed.store(false, std::memory_order_release);
+    if (permanent)
+        state->destroyed.store(true, std::memory_order_release);
     if (pthread_main_np() != 0) {
         state->teardown_on_main();
         return;
     }
-    auto *ctx = new std::shared_ptr<FallbackState>(state);
+    auto *ctx = new std::shared_ptr<FallbackState>(std::move(state));
     dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
         std::unique_ptr<std::shared_ptr<FallbackState>> owned(static_cast<std::shared_ptr<FallbackState> *>(raw));
-        (*owned)->teardown_on_main();
+        auto st = *owned;
+        if (!st->armed.load(std::memory_order_acquire) || st->destroyed.load(std::memory_order_acquire))
+            st->teardown_on_main();
     });
 }
 
 void Hotkeys::run() {
+    CFRunLoopRef rl = CFRunLoopGetCurrent();
+    // Retained once so ~Hotkeys() can stop this thread's runloop cleanly on SIGTERM/SIGINT across any reconnect cycle.
+    CFRetain(rl);
+    loop_.store(rl, std::memory_order_release);
+
     const auto try_tap = [&] {
         return CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
                                 CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), on_event, this);
     };
-    if (!prompt_accessibility()) {
-        arm_fallback();
-        auto access_obs = std::make_shared<AccessObserver>(wake_, ax_notified_);
-        access_obs->arm_on_main(access_obs);
-        struct DisarmAccess {
-            std::shared_ptr<AccessObserver> obs;
-            ~DisarmAccess() { obs->disarm(obs); }
-        } disarm_access{access_obs};
-        std::fprintf(stderr,
-                     "ane-dictate: waiting for Accessibility permission for %s in System Settings -> "
-                     "Privacy & Security -> Accessibility (dictation keys still record via Carbon; grant Accessibility "
-                     "to enable typing at the cursor, or sign persistently with sign_local.sh)\n",
-                     executable().c_str());
-        while (!stop_.load(std::memory_order_seq_cst)) {
-            if (AXIsProcessTrusted() || (tap_ = try_tap()))
-                break;
-            if (!ax_notified_->exchange(false, std::memory_order_seq_cst))
-                (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+
+    bool prompted = false;
+    while (!stop_.load(std::memory_order_seq_cst)) {
+        const bool trusted = prompted ? AXIsProcessTrusted() : prompt_accessibility();
+        prompted = true;
+        if (!trusted) {
+            arm_fallback();
+            auto access_obs = std::make_shared<AccessObserver>(wake_, ax_notified_);
+            access_obs->arm_on_main(access_obs);
+            struct DisarmAccess {
+                std::shared_ptr<AccessObserver> obs;
+                ~DisarmAccess() { obs->disarm(obs); }
+            } disarm_access{access_obs};
+            std::fprintf(stderr,
+                         "ane-dictate: waiting for Accessibility permission for %s in System Settings -> "
+                         "Privacy & Security -> Accessibility (dictation keys still record via Carbon; grant "
+                         "Accessibility to enable typing at the cursor, or sign persistently with sign_local.sh)\n",
+                         executable().c_str());
+            while (!stop_.load(std::memory_order_seq_cst)) {
+                if (AXIsProcessTrusted() || (tap_ = try_tap()))
+                    break;
+                if (!ax_notified_->exchange(false, std::memory_order_seq_cst))
+                    (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+            }
+            if (stop_.load(std::memory_order_seq_cst))
+                return;
+            disarm_fallback(false);
         }
-        if (stop_.load(std::memory_order_seq_cst))
-            return;
-        disarm_fallback();
-    }
-    // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
-    for (int attempt = 0; !stop_.load(std::memory_order_seq_cst) && !tap_; ++attempt) {
-        tap_ = try_tap();
-        if (tap_)
-            break;
-        if (attempt == 0)
-            std::fputs("ane-dictate: waiting for keyboard event tap...\n", stderr);
-        (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(2));
-    }
-    if (!tap_)
-        return;
-    CFRunLoopRef rl = CFRunLoopGetCurrent();
-    const Owned<CFRunLoopSourceRef> source(CFMachPortCreateRunLoopSource(nullptr, tap_, 0));
-    CFRunLoopAddSource(rl, source.get(), kCFRunLoopCommonModes);
-    CFRunLoopObserverContext observer_ctx{0, this, nullptr, nullptr, nullptr};
-    const Owned<CFRunLoopObserverRef> entry_observer(CFRunLoopObserverCreate(
-        nullptr, kCFRunLoopEntry, true, 0,
-        [](CFRunLoopObserverRef, CFRunLoopActivity, void *info) {
-            auto *self = static_cast<Hotkeys *>(info);
-            if (self->stop_.load(std::memory_order_acquire))
-                CFRunLoopStop(CFRunLoopGetCurrent());
-        },
-        &observer_ctx));
-    CFRunLoopAddObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
-    CGEventTapEnable(tap_, true);
-    attached_.store(true, std::memory_order_relaxed);
-    std::fputs("ane-dictate: hotkeys F18 / Ctrl+Cmd+D toggle live dictation, Escape cancels\n", stderr);
-    if (!stop_.load(std::memory_order_seq_cst)) {
-        // Retained so the destructor may stop it even while this thread exits.
-        CFRetain(rl);
-        loop_.store(rl, std::memory_order_release);
+
+        // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
+        for (int attempt = 0; !stop_.load(std::memory_order_seq_cst) && !tap_; ++attempt) {
+            tap_ = try_tap();
+            if (tap_)
+                break;
+            if (attempt >= 5 && !AXIsProcessTrusted())
+                break; // Accessibility was revoked again; re-arm Carbon fallback in the outer loop
+            if (attempt == 0)
+                std::fputs("ane-dictate: waiting for keyboard event tap...\n", stderr);
+            (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        }
+        if (!tap_)
+            continue;
+
+        const Owned<CFRunLoopSourceRef> source(CFMachPortCreateRunLoopSource(nullptr, tap_, 0));
+        CFRunLoopAddSource(rl, source.get(), kCFRunLoopCommonModes);
+        CFRunLoopObserverContext observer_ctx{0, this, nullptr, nullptr, nullptr};
+        const Owned<CFRunLoopObserverRef> entry_observer(CFRunLoopObserverCreate(
+            nullptr, kCFRunLoopEntry, true, 0,
+            [](CFRunLoopObserverRef, CFRunLoopActivity, void *info) {
+                auto *self = static_cast<Hotkeys *>(info);
+                if (self->stop_.load(std::memory_order_acquire))
+                    CFRunLoopStop(CFRunLoopGetCurrent());
+            },
+            &observer_ctx));
+        CFRunLoopAddObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
+        CGEventTapEnable(tap_, true);
+        attached_.store(true, std::memory_order_relaxed);
+        std::fputs("ane-dictate: hotkeys F18 / Ctrl+Cmd+D toggle live dictation, Escape cancels\n", stderr);
         if (!stop_.load(std::memory_order_seq_cst))
             CFRunLoopRun();
+
+        // An enabled tap that nobody services stalls every key press until macOS times it out.
+        attached_.store(false, std::memory_order_relaxed);
+        CGEventTapEnable(tap_, false);
+        CFRunLoopRemoveObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
+        CFRunLoopRemoveSource(rl, source.get(), kCFRunLoopCommonModes);
+        CFMachPortInvalidate(tap_);
+        CFRelease(tap_);
+        tap_ = nullptr;
+        filter_.reset_swallowed();
+
+        if (!stop_.load(std::memory_order_seq_cst))
+            (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
     }
-    // An enabled tap that nobody services stalls every key press until macOS times it out.
-    CGEventTapEnable(tap_, false);
-    CFRunLoopRemoveObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
-    CFRunLoopRemoveSource(rl, source.get(), kCFRunLoopCommonModes);
-    CFMachPortInvalidate(tap_);
-    CFRelease(tap_);
-    tap_ = nullptr;
 }
 
 CGEventRef Hotkeys::on_event(CGEventTapProxy, CGEventType type, CGEventRef event, void *self) {
@@ -376,43 +497,58 @@ CGEventRef Hotkeys::on_event(CGEventTapProxy, CGEventType type, CGEventRef event
 }
 
 CGEventRef Hotkeys::handle(CGEventType type, CGEventRef event) {
+    HotkeyFilter::EventKind kind = HotkeyFilter::EventKind::other;
     switch (type) {
     case kCGEventTapDisabledByTimeout:
     case kCGEventTapDisabledByUserInput:
-        // The keyUp of a swallowed keyDown may have passed while the tap was off.
-        swallow_up_ = -1;
-        CGEventTapEnable(tap_, true);
-        return event;
-    case kCGEventKeyUp: {
-        if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == int64_t(carbon_sig))
-            return event;
-        if (CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) != swallow_up_)
-            return event;
-        swallow_up_ = -1;
-        return nullptr;
-    }
+        kind = HotkeyFilter::EventKind::tap_disabled;
+        break;
     case kCGEventKeyDown:
-        if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == int64_t(carbon_sig))
-            return event;
+        kind = HotkeyFilter::EventKind::key_down;
+        break;
+    case kCGEventKeyUp:
+        kind = HotkeyFilter::EventKind::key_up;
         break;
     default:
         return event;
     }
-    const auto key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-    const auto flags = CGEventGetFlags(event) & modifiers;
-    const bool repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-    if (repeat)
-        return key == swallow_up_ ? nullptr : event;
-    if (key == swallow_up_)
-        swallow_up_ = -1; // a new press: its keyUp is swallowed only if this keyDown is
-    const bool toggle = (key == key_f18 && flags == 0) ||
-                        (key == key_d && flags == (kCGEventFlagMaskControl | kCGEventFlagMaskCommand));
-    const bool cancel = key == key_escape && flags == 0;
-    if (toggle)
-        (*on_key_)(Hotkey::toggle);
-    else if (!cancel || !(*on_key_)(Hotkey::cancel))
+
+    const int64_t keycode =
+        (kind == HotkeyFilter::EventKind::tap_disabled) ? 0 : CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    const uint64_t flags = (kind == HotkeyFilter::EventKind::tap_disabled) ? 0 : uint64_t(CGEventGetFlags(event));
+    const bool repeat = (kind == HotkeyFilter::EventKind::key_down) &&
+                        CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+    const int64_t user_data =
+        (kind == HotkeyFilter::EventKind::tap_disabled) ? 0 : CGEventGetIntegerValueField(event, kCGEventSourceUserData);
+
+    switch (filter_.evaluate(kind, keycode, flags, repeat, user_data)) {
+    case HotkeyFilter::Action::reenable_tap:
+        if (tap_ && !stop_.load(std::memory_order_acquire)) {
+            CGEventTapEnable(tap_, true);
+            if (!CGEventTapIsEnabled(tap_)) {
+                attached_.store(false, std::memory_order_relaxed);
+                std::fputs("ane-dictate: keyboard event tap could not be re-enabled; waiting for Accessibility\n",
+                           stderr);
+                CFRunLoopStop(CFRunLoopGetCurrent());
+            } else {
+                std::fprintf(stderr, "ane-dictate: keyboard event tap re-enabled after %s\n",
+                             type == kCGEventTapDisabledByTimeout ? "timeout" : "user input");
+            }
+        }
         return event;
-    swallow_up_ = key;
-    return nullptr;
+    case HotkeyFilter::Action::pass_through:
+        return event;
+    case HotkeyFilter::Action::swallow:
+        return nullptr;
+    case HotkeyFilter::Action::swallow_toggle:
+        (*on_key_)(Hotkey::toggle);
+        return nullptr;
+    case HotkeyFilter::Action::maybe_cancel:
+        if (!(*on_key_)(Hotkey::cancel))
+            return event;
+        filter_.mark_swallowed(keycode);
+        return nullptr;
+    }
+    return event;
 }
 } // namespace dictate
