@@ -1600,12 +1600,15 @@ def rotate_mha_head_gauge(
             sl = slice(h * hd, (h + 1) * hd)
             cur_slices = [wq_cur[sl], wk_cur[sl]] + ([wp_cur[sl]] if wp_cur is not None else [])
             before_s = _worst_q8_rel(cur_slices)
-            wq_h = (r_mat @ wq_cur[sl].astype(np.float64)).astype(wq_cur.dtype)
-            wk_h = (r_mat @ wk_cur[sl].astype(np.float64)).astype(wk_cur.dtype)
-            wp_h = (r_mat @ wp_cur[sl].astype(np.float64)).astype(wp_cur.dtype) if wp_cur is not None else None
-            bq_h = (r_mat @ bq_cur[sl].astype(np.float64)).astype(bq_cur.dtype) if bq_cur is not None else None
-            bk_h = (r_mat @ bk_cur[sl].astype(np.float64)).astype(bk_cur.dtype) if bk_cur is not None else None
-            bp_h = (r_mat @ bp_cur[sl].astype(np.float64)).astype(bp_cur.dtype) if bp_cur is not None else None
+            with np.errstate(over="ignore"):
+                wq_h = (r_mat @ wq_cur[sl].astype(np.float64)).astype(wq_cur.dtype)
+                wk_h = (r_mat @ wk_cur[sl].astype(np.float64)).astype(wk_cur.dtype)
+                wp_h = (r_mat @ wp_cur[sl].astype(np.float64)).astype(wp_cur.dtype) if wp_cur is not None else None
+                bq_h = (r_mat @ bq_cur[sl].astype(np.float64)).astype(bq_cur.dtype) if bq_cur is not None else None
+                bk_h = (r_mat @ bk_cur[sl].astype(np.float64)).astype(bk_cur.dtype) if bk_cur is not None else None
+                bp_h = (r_mat @ bp_cur[sl].astype(np.float64)).astype(bp_cur.dtype) if bp_cur is not None else None
+                u_h = _rotate_pos_bias(u_cur, r_mat, h, sl) if u_cur is not None else None
+                pv_h = _rotate_pos_bias(pv_cur, r_mat, h, sl) if pv_cur is not None else None
             if not (
                 np.all(np.isfinite(wq_h))
                 and np.all(np.isfinite(wk_h))
@@ -1613,6 +1616,8 @@ def rotate_mha_head_gauge(
                 and (bq_h is None or np.all(np.isfinite(bq_h)))
                 and (bk_h is None or np.all(np.isfinite(bk_h)))
                 and (bp_h is None or np.all(np.isfinite(bp_h)))
+                and (u_h is None or np.all(np.isfinite(u_h)))
+                and (pv_h is None or np.all(np.isfinite(pv_h)))
             ):
                 continue
             cand_slices = [wq_h, wk_h] + ([wp_h] if wp_h is not None else [])
@@ -1627,10 +1632,10 @@ def rotate_mha_head_gauge(
                     bk_cur[sl] = bk_h
                 if bp_cur is not None and bp_h is not None:
                     bp_cur[sl] = bp_h
-                if u_cur is not None:
-                    u_cur = _rotate_pos_bias(u_cur, r_mat, h, sl)
-                if pv_cur is not None:
-                    pv_cur = _rotate_pos_bias(pv_cur, r_mat, h, sl)
+                if u_h is not None:
+                    u_cur = u_h
+                if pv_h is not None:
+                    pv_cur = pv_h
                 qk_heads_rotated += 1
                 rotated_qk = True
 

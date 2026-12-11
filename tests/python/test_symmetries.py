@@ -1342,3 +1342,36 @@ def test_sort_q4_group_permutations_and_static_accumulator_certificate() -> None
     assert hot_key in cert_hot["audit_required_ops"]
     assert cert_hot["worst_bound"] >= ANE_M2_ACC_LIMIT
     assert cert_hot["details"][hot_key]["certified_safe"] is False
+
+
+def test_rotate_mha_head_gauge_checks_pos_bias_finiteness() -> None:
+    """rotate_mha_head_gauge must not commit a head rotation that overflows FP16 pos_bias_u/v."""
+    rng = np.random.default_rng(701)
+    wq = rng.normal(0.0, 0.25, size=(16, 128)).astype(np.float32)
+    wk = rng.normal(0.0, 0.25, size=(16, 128)).astype(np.float32)
+    # Worst-case Q8 outlier in row 0 so Hadamard rotation strictly improves head 0 when pos_bias stays finite.
+    wq[0, :] = 0.0039
+    wq[0, 0] = 1.0
+    wk[0, :] = 0.0039
+    wk[0, 0] = 1.0
+    base = {
+        "encoder.layers.0.self_attn.linear_q.weight": wq,
+        "encoder.layers.0.self_attn.linear_k.weight": wk,
+        "encoder.layers.0.self_attn.pos_bias_u": np.zeros((2, 8), dtype=np.float32),
+        "encoder.layers.0.self_attn.pos_bias_v": np.zeros((2, 8), dtype=np.float32),
+    }
+    _, rep_ok = rotate_mha_head_gauge(base, head_dim=8)
+    assert rep_ok.metrics["qk_heads_rotated"] >= 1
+
+    # FP16 pos_bias_u where H_8 @ u[0] sums 8 entries of 30000 / sqrt(8) ~= 84853 > FP16_MAX (65504) -> inf!
+    pos_u = np.zeros((2, 8), dtype=np.float16)
+    pos_u[0, :] = np.float16(30000.0)
+    pos_v = np.zeros((2, 8), dtype=np.float16)
+    weights = {
+        **base,
+        "encoder.layers.0.self_attn.pos_bias_u": pos_u,
+        "encoder.layers.0.self_attn.pos_bias_v": pos_v,
+    }
+    rot, rep = rotate_mha_head_gauge(weights, head_dim=8)
+    assert np.all(np.isfinite(rot["encoder.layers.0.self_attn.pos_bias_u"]))
+    assert rep.metrics["qk_heads_rotated"] == 0

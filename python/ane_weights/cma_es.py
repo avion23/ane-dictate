@@ -187,8 +187,8 @@ def minimize(
     d = es.dim
     lo = np.full(d, -np.inf) if lower is None else np.asarray(lower, dtype=np.float64).reshape(-1)
     hi = np.full(d, np.inf) if upper is None else np.asarray(upper, dtype=np.float64).reshape(-1)
-    if lo.shape != (d,) or hi.shape != (d,) or np.any(lo > hi):
-        raise ValueError("lower/upper must have one entry per dimension with lower <= upper")
+    if lo.shape != (d,) or hi.shape != (d,) or np.any(np.isnan(lo)) or np.any(np.isnan(hi)) or np.any(lo > hi):
+        raise ValueError("lower/upper must have one non-NaN entry per dimension with lower <= upper")
     if max_evals < es.popsize:
         raise ValueError(f"max_evals must allow one generation of {es.popsize} evaluations, got {max_evals}")
 

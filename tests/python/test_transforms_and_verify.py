@@ -648,3 +648,51 @@ def test_transforms_policy_facade_parity_and_validation() -> None:
         optimize_q8_row_clipping({}, max_clip_frac=1.5)
     with pytest.raises(ValueError, match="finite"):
         calibrate_filler_margins({"joint.joint_net.2.bias": np.zeros(8, dtype=np.float32)}, [], blank_delta=math.nan)
+
+
+def test_verify_checkpoints_fails_on_nonfinite_trigger_logits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """verify_checkpoints must fail when candidate emits NaN/Inf logits on non-speech trigger clips."""
+    from ane_weights import verify as verify_mod
+
+    class _FakeModel:
+        def __init__(self, poison_triggers: bool) -> None:
+            self.poison_triggers = poison_triggers
+
+    def _fake_from_dir(path: Path, **_kw: object) -> _FakeModel:
+        return _FakeModel(poison_triggers=(path.name == "cand"))
+
+    def _fake_eval(model: _FakeModel, samples: np.ndarray) -> dict[str, object]:
+        # Speech clips are longer than the 0.80 s trigger windows in this test.
+        is_trigger = samples.size <= int(0.85 * 16000)
+        logits = np.zeros((4, 8), dtype=np.float32)
+        if model.poison_triggers and is_trigger:
+            logits[0, 0] = np.nan
+        return {
+            "text": "hello world" if not is_trigger else "",
+            "tokens": [] if is_trigger else [{"id": 1}],
+            "h23": np.ones((4, 8), dtype=np.float32),
+            "enc_proj": np.ones((4, 8), dtype=np.float32),
+            "init_logits": logits,
+            "min_blank_margin": float("nan") if (model.poison_triggers and is_trigger) else 1.0,
+        }
+
+    monkeypatch.setattr(verify_mod.ParakeetMLX, "from_dir", staticmethod(_fake_from_dir))
+    monkeypatch.setattr(verify_mod, "_eval_model_clip", _fake_eval)
+    monkeypatch.setattr(
+        verify_mod,
+        "_load_speech_clips",
+        lambda _w: [("speech_0", np.zeros(32000, dtype=np.float32))],
+    )
+    rep = verify_mod.verify_checkpoints(tmp_path / "src", tmp_path / "cand")
+    assert rep.passed is False
+
+
+def test_cma_es_minimize_rejects_nan_bounds() -> None:
+    from ane_weights.cma_es import minimize
+
+    with pytest.raises(ValueError, match="lower/upper"):
+        minimize(lambda xs: np.sum(xs * xs, axis=1), [0.0, 0.0], 0.5, max_evals=20, lower=[np.nan, -1.0])
+    with pytest.raises(ValueError, match="lower/upper"):
+        minimize(lambda xs: np.sum(xs * xs, axis=1), [0.0, 0.0], 0.5, max_evals=20, upper=[1.0, np.nan])

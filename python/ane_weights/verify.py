@@ -377,6 +377,7 @@ def verify_checkpoints(
     halluc_tokens_before = 0
     halluc_tokens_after = 0
     margin_deltas: list[float] = []
+    all_triggers_finite = True
 
     for name, category, audio in trigger_clips:
         s_res = _eval_model_clip(src_model, audio)
@@ -387,6 +388,9 @@ def verify_checkpoints(
         halluc_tokens_after += n_after
         bm_delta = c_res["min_blank_margin"] - s_res["min_blank_margin"]
         margin_deltas.append(bm_delta)
+        trig_logit_diff = _max_abs_diff(s_res["init_logits"], c_res["init_logits"])
+        if not (math.isfinite(trig_logit_diff) and math.isfinite(c_res["min_blank_margin"])):
+            all_triggers_finite = False
         clip_records.append(
             {
                 "kind": "nonspeech_trigger",
@@ -399,7 +403,7 @@ def verify_checkpoints(
                 "blank_margin_before": s_res["min_blank_margin"],
                 "blank_margin_after": c_res["min_blank_margin"],
                 "blank_margin_delta": bm_delta,
-                "max_abs_logit_diff": _max_abs_diff(s_res["init_logits"], c_res["init_logits"]),
+                "max_abs_logit_diff": trig_logit_diff,
             }
         )
 
@@ -407,8 +411,13 @@ def verify_checkpoints(
     mean_h23_cos = float(np.mean(h23_sims)) if h23_sims else 1.0
     blank_margin_delta = float(np.mean(margin_deltas)) if margin_deltas else 0.0
     tol_ok = True if max_logit_tol is None else (max_speech_logit_diff <= max_logit_tol)
-    # A candidate that emits NaN/Inf logits on speech fails outright, with or without a tolerance.
-    passed = bool(speech_exact_rate >= 1.0 and tol_ok and math.isfinite(max_speech_logit_diff))
+    # A candidate that emits NaN/Inf logits on speech or trigger clips fails outright, with or without a tolerance.
+    passed = bool(
+        speech_exact_rate >= 1.0
+        and tol_ok
+        and math.isfinite(max_speech_logit_diff)
+        and all_triggers_finite
+    )
 
     return VerificationReport(
         passed=passed,

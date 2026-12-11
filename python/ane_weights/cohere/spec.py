@@ -364,8 +364,13 @@ def _top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 12) -> float:
     frob2 = float(np.sum(mat2 * mat2, dtype=np.float64))
     if not math.isfinite(frob2) or frob2 <= 1e-24:
         return 0.0
-    v = np.ones(mat2.shape[1], dtype=np.float32)
-    v /= float(np.linalg.norm(v))
+    row_sq = np.sum(mat2 * mat2, axis=1, dtype=np.float64)
+    best_row = int(np.argmax(row_sq))
+    v = mat2[best_row].astype(np.float32, copy=True)
+    v_norm = float(np.linalg.norm(v))
+    if not math.isfinite(v_norm) or v_norm <= 1e-12:
+        return 0.0
+    v /= v_norm
     for _ in range(n_iters):
         u = mat2 @ v
         un = float(np.linalg.norm(u))
@@ -571,6 +576,8 @@ def build_encoder_q4_protection_plan(
         heavy-tail ops (`kurt >= 20`, including `pw2`), and rank-1 spikes (`s_0^2 / ||W||_F^2 >= max(0.12, 3*MP)`)
         use `Q8_CHANNEL` when `fp8_scale < 150`, else `FP16`.
     """
+    if precision not in ("q4", "q8"):
+        raise ValueError(f"Unsupported Cohere precision {precision!r}; expected 'q4' or 'q8'")
     hi = cfg.enc_layers if layer_end is None else layer_end
     op_fp8 = resolve_encoder_op_fp8_scales(cfg, fp8_scales or {}, layer_start=layer_start, layer_end=hi)
     protected: dict[str, tuple[PrecisionTier, str]] = {}
