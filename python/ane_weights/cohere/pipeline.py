@@ -38,6 +38,13 @@ from typing import Any
 import numpy as np
 
 from ane_weights.cohere.baseline import inspect_cohere_checkpoint
+from ane_weights.cohere.hf_bundle import (
+    BUNDLE_MANIFEST_SCHEMA_VERSION,
+    find_untracked_bundle_files,
+    is_safe_manifest_rel_path,
+    is_valid_sha256_hex,
+    load_strict_json_object,
+)
 from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
@@ -739,23 +746,42 @@ def _audit_bundle_manifest(
     verify_sha256: bool,
 ) -> dict[str, Any]:
     manifest_path = bundle_dir / "bundle_manifest.json"
+    if manifest_path.is_symlink():
+        raise ValueError(f"{manifest_path}: symlink not permitted for bundle_manifest.json")
     if not manifest_path.is_file():
+        if verify_sha256:
+            raise FileNotFoundError(
+                f"{manifest_path}: missing bundle_manifest.json (required when verify_sha256=True)"
+            )
         return {"present": False}
-    man = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if man.get("schema_version") != 1:
-        raise ValueError(f"{manifest_path}: expected schema_version=1, got {man.get('schema_version')!r}")
+    man = load_strict_json_object(manifest_path)
+    schema_version = man.get("schema_version")
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != BUNDLE_MANIFEST_SCHEMA_VERSION
+    ):
+        raise ValueError(
+            f"{manifest_path}: expected schema_version={BUNDLE_MANIFEST_SCHEMA_VERSION}, got {schema_version!r}"
+        )
     if man.get("model_family") not in ("cohere", "cohere_asr_v2"):
         raise ValueError(f"{manifest_path}: unexpected model_family {man.get('model_family')!r}")
     if man.get("model_type") != "cohere_asr_v2":
         raise ValueError(f"{manifest_path}: unexpected model_type {man.get('model_type')!r}")
     if man.get("precision") != precision:
         raise ValueError(f"{manifest_path}: manifest precision {man.get('precision')!r} != audited {precision!r}")
-    if int(man.get("stages", -1)) != expected_stages:
-        raise ValueError(f"{manifest_path}: manifest stages {man.get('stages')!r} != expected {expected_stages}")
-    if sorted(int(b) for b in man.get("buckets", [])) != sorted(buckets):
-        raise ValueError(f"{manifest_path}: manifest buckets {man.get('buckets')!r} != discovered {list(buckets)}")
+    stages_v = man.get("stages")
+    if isinstance(stages_v, bool) or not isinstance(stages_v, int) or stages_v != expected_stages:
+        raise ValueError(f"{manifest_path}: manifest stages {stages_v!r} != expected {expected_stages}")
+    raw_buckets = man.get("buckets")
+    if (
+        not isinstance(raw_buckets, list)
+        or any(isinstance(b, bool) or not isinstance(b, int) for b in raw_buckets)
+        or sorted(raw_buckets) != sorted(buckets)
+    ):
+        raise ValueError(f"{manifest_path}: manifest buckets {raw_buckets!r} != discovered {list(buckets)}")
     files = man.get("files")
-    if not isinstance(files, dict) or not files:
+    if not isinstance(files, Mapping) or not files:
         raise ValueError(f"{manifest_path}: missing or empty 'files' map")
 
     required_runtime = {"cpu_head.safetensors", "cohere_vocab.json"}
@@ -768,26 +794,36 @@ def _audit_bundle_manifest(
 
     sha_checked = 0
     for rel, entry in files.items():
-        fpath = bundle_dir / rel
+        if not isinstance(rel, str) or not is_safe_manifest_rel_path(rel):
+            raise ValueError(f"{manifest_path}: unsafe relative path in manifest: {rel!r}")
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{manifest_path}: malformed entry metadata for {rel!r}")
+        expected_sz = entry.get("bytes")
+        if isinstance(expected_sz, bool) or not isinstance(expected_sz, int) or expected_sz <= 0:
+            raise ValueError(f"{manifest_path}: invalid byte length for {rel!r}: {expected_sz!r}")
+        expected_sha = entry.get("sha256")
+        if not isinstance(expected_sha, str) or not is_valid_sha256_hex(expected_sha):
+            raise ValueError(f"{manifest_path}: invalid sha256 for {rel!r}: {expected_sha!r}")
+
+        fpath = bundle_dir
+        for seg in rel.split("/"):
+            fpath = fpath / seg
+            if fpath.is_symlink():
+                raise ValueError(f"{manifest_path}: symlink not permitted in bundle: {rel}")
         if not fpath.is_file():
             raise ValueError(f"{manifest_path}: listed file missing on disk: {rel}")
         actual_sz = fpath.stat().st_size
-        expected_sz = int(entry["bytes"])
         if actual_sz != expected_sz:
             raise ValueError(f"{manifest_path}: size mismatch on {rel} ({actual_sz} != {expected_sz})")
         if verify_sha256:
             actual_sha = sha256_file(fpath)
-            expected_sha = str(entry["sha256"])
             if actual_sha != expected_sha:
                 raise ValueError(f"{manifest_path}: sha256 mismatch on {rel} ({actual_sha} != {expected_sha})")
             sha_checked += 1
 
-    on_disk = {
-        p.relative_to(bundle_dir).as_posix()
-        for p in bundle_dir.rglob("*")
-        if p.is_file() and p.name != "bundle_manifest.json"
-    }
-    untracked = sorted(on_disk - set(files))
+    untracked = find_untracked_bundle_files(bundle_dir, files)
+    if untracked:
+        raise ValueError(f"{manifest_path}: untracked files present in bundle: {untracked[:5]}")
     return {
         "present": True,
         "file_count": len(files),
@@ -883,8 +919,10 @@ def verify_cohere_bundle(
     # Resolve precision (explicit flag > bundle_manifest.json > inferred from MIL).
     manifest_precision: str | None = None
     manifest_path = bundle_path / "bundle_manifest.json"
+    if manifest_path.is_symlink():
+        raise ValueError(f"{manifest_path}: symlink not permitted for bundle_manifest.json")
     if manifest_path.is_file():
-        manifest_precision = json.loads(manifest_path.read_text(encoding="utf-8")).get("precision")
+        manifest_precision = load_strict_json_object(manifest_path).get("precision")
     inferred_precision = (
         "q4" if any(t is PrecisionTier.W4_LUT for t in primary_op_tiers.values()) else "q8"
     )
@@ -1056,6 +1094,11 @@ def _run_quality_and_bench_gates(
     eval_mode: str,
     artifacts_dir: Path,
 ) -> tuple[bool, dict[str, Any]]:
+    if baseline_quality_json is not None and eval_stream_bin is None:
+        raise ValueError("--baseline-quality-json requires --eval-stream")
+    if baseline_bench_json is not None and bench_bin is None:
+        raise ValueError("--baseline-bench-json requires --bench-bin")
+
     gate_report: dict[str, Any] = {"quality": None, "compare": None, "bench": None}
     all_passed = True
 
@@ -1091,19 +1134,27 @@ def _run_quality_and_bench_gates(
             }
             return False, gate_report
         q_payload = json.loads(cand_q_json.read_text(encoding="utf-8"))
+        cfg_entry = q_payload.get(cfg_spec) if isinstance(q_payload, dict) else None
+        if not isinstance(cfg_entry, dict) or not isinstance(cfg_entry.get("items"), list):
+            raise ValueError(f"{cand_q_json}: missing scored config {cfg_spec!r}")
+        q_summary = {k: v for k, v in cfg_entry.items() if k != "items"}
         gate_report["quality"] = {
             "passed": True,
             "config": cfg_spec,
             "report_path": str(cand_q_json),
-            "summary": q_payload.get(cfg_spec, {}).get("summary"),
+            "summary": q_summary,
         }
 
         if baseline_quality_json is not None:
             base_payload = json.loads(baseline_quality_json.read_text(encoding="utf-8"))
-            cfg_a = cfg_spec if cfg_spec in base_payload else None
-            cfg_b = cfg_spec if cfg_spec in q_payload else None
-            _, items_a = eval_compare._extract_scored_items(base_payload, cfg_a)
-            _, items_b = eval_compare._extract_scored_items(q_payload, cfg_b)
+            if isinstance(base_payload, dict) and isinstance(base_payload.get("items"), list):
+                base_mode = base_payload.get("mode")
+                if base_mode is not None and str(base_mode) != eval_mode:
+                    raise ValueError(
+                        f"{baseline_quality_json}: baseline mode {base_mode!r} != candidate eval_mode {eval_mode!r}"
+                    )
+            _, items_a = eval_compare._extract_scored_items(base_payload, cfg_spec)
+            _, items_b = eval_compare._extract_scored_items(q_payload, cfg_spec)
             cmp_res = eval_compare.compare_scored_items(
                 items_a,
                 items_b,
@@ -1163,6 +1214,7 @@ def run_cohere_pipeline(
     buckets: tuple[int, ...] = (112,),
     dry_run: bool = False,
     allow_derived_source: bool = False,
+    allow_missing_fp8_scales: bool = False,
     eval_stream_bin: Path | None = None,
     bench_bin: Path | None = None,
     baseline_quality_json: Path | None = None,
@@ -1173,6 +1225,11 @@ def run_cohere_pipeline(
     report_json: Path | None = None,
 ) -> dict[str, Any]:
     """Runs the repeatable, mechanically gated Cohere Transcribe 2.0 audit -> export -> eval -> promote pipeline."""
+    if baseline_quality_json is not None and eval_stream_bin is None:
+        raise ValueError("--baseline-quality-json requires --eval-stream")
+    if baseline_bench_json is not None and bench_bin is None:
+        raise ValueError("--baseline-bench-json requires --bench-bin")
+
     t_start = time.time()
     rss = _RssStageTracker(tag="cohere-pipeline", t_start=t_start)
     rss.mark("start")
@@ -1215,9 +1272,15 @@ def run_cohere_pipeline(
         fsm.dispatch(CoherePipelineEvent.STOCK_OK)
 
         # Step 2: Control-token vitality (norm + unused spltoken centroid cosine) + 3-tier outlier/rank-1 audit.
+        fp8_file = model_dir / "fp8_scales.safetensors"
+        if not fp8_file.is_file() and not allow_missing_fp8_scales:
+            raise FileNotFoundError(
+                f"fp8_scales.safetensors not found in {model_dir} "
+                "(required to enforce the ANE Q8 fp8 < 150 MAC law; pass --allow-missing-fp8-scales to opt out)"
+            )
         exporter = _load_exporter_module()
         weights, _ = exporter.load_raw_safetensors_f32(audit.checkpoint)
-        fp8_scales = exporter.load_optional_fp8_scales(model_dir)
+        fp8_scales = exporter.load_optional_fp8_scales(model_dir) if fp8_file.is_file() else {}
         pieces, control_ids = _parse_tokenizer_control_ids(model_dir, audit.config)
         emb_w = weights["transf_decoder._decoder.embedding.token_embedding.weight"]
         vitality = validate_control_token_vitality(emb_w, control_ids, pieces=pieces)
@@ -1273,12 +1336,11 @@ def run_cohere_pipeline(
         rss.mark("exported")
 
         # Step 3b: Direct disk audit of staged `.mlmodelc` + `cpu_head_v2` bundle before eval/promotion.
-        fp8_file = model_dir / "fp8_scales.safetensors"
         report["bundle_verify"] = verify_cohere_bundle(
             staging_bundle,
             fp8_scales_path=fp8_file if fp8_file.is_file() else None,
             precision=precision,
-            allow_missing_fp8_scales=not fp8_file.is_file(),
+            allow_missing_fp8_scales=allow_missing_fp8_scales,
         )
         rss.mark("bundle_verified")
         fsm.dispatch(CoherePipelineEvent.EXPORT_OK)
@@ -1380,6 +1442,11 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Permit running on a non-stock derived checkpoint (default: fail loudly).",
     )
+    parser.add_argument(
+        "--allow-missing-fp8-scales",
+        action="store_true",
+        help="Explicitly allow running without fp8_scales.safetensors (skips fp8 MAC law checks).",
+    )
     parser.add_argument("--eval-stream", type=Path, default=None, help="Optional eval-stream binary for quality gate.")
     parser.add_argument("--bench-bin", type=Path, default=None, help="Optional ane-dictate binary for latency gate.")
     parser.add_argument(
@@ -1478,6 +1545,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         buckets=buckets,
         dry_run=bool(args.dry_run),
         allow_derived_source=bool(args.allow_derived_source),
+        allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),
         eval_stream_bin=args.eval_stream,
         bench_bin=args.bench_bin,
         baseline_quality_json=args.baseline_quality_json,

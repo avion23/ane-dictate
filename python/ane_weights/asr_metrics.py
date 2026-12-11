@@ -202,7 +202,7 @@ _UNIVERSAL_HESITATIONS: frozenset[str] = frozenset(
     {"uh", "uhh", "uhm", "umm", "hm", "hmm", "mm", "mm-hmm", "erm", "\u00e4h", "\u00e4hm", "\u00f6hm", "euh", "ehm"}
 )
 _UM_ER = ("um", "er")
-_UM_ER_WORD_LANGUAGES: frozenset[str] = frozenset({"de", "nl"})  # "um f\u00fcnf Uhr", "er is": words
+_UM_ER_WORD_LANGUAGES: frozenset[str] = frozenset({"de", "nl", "pt", "da", "sv"})  # "um"/"er" are words here
 _LANGUAGE_HESITATIONS: dict[str, frozenset[str]] = {"de": frozenset({"\u00f6h"}), "fr": frozenset({"heu"})}
 
 WILSON_Z95 = 1.959963984540054  # the 97.5 % quantile of the standard normal distribution
@@ -871,7 +871,8 @@ def is_hesitation_token(
     """Whether `token` is a vocalized hesitation, by the text rules of ``tdt_decoder.cpp::is_hesitation``.
 
     Punctuation around the token is ignored. The universal fillers are ``uh uhh uhm umm hm hmm mm mm-hmm erm äh
-    ähm öhm euh ehm``; ``um`` and ``er`` are fillers except in German and Dutch, where they are words. ``mm``
+    ähm öhm euh ehm``; ``um`` and ``er`` are fillers except in German, Dutch, Portuguese, Danish, and Swedish,
+    where they are words. ``mm``
     after a number is the unit (``5 mm``), and a token of two or more capitals (``ER``, ``MM``) is an abbreviation
     unless the whole text is capitals (`cased_text` False: a LibriSpeech reference), where case says nothing.
     The scorer additionally knows ``öh`` (German) and ``heu`` (French). The decoder's confidence-gated "yeah" has
@@ -1234,11 +1235,12 @@ def words_with_terminal_punct(text: str, *, lang: str = "en") -> list[tuple[str,
         lang_key = detect_norm_language(text)
     folded = text.translate(_CHAR_FOLD).replace("¿", " ").replace("¡", " ")
     folded = _MERIDIEM_RE.sub(r"\1m", _MULTI_TITLE_DOT_RE.sub(r"\1", folded))
-    folded = _DE_ZB_RE.sub(" zum beispiel ", folded)
+    if lang_key in ("de", "de+en"):
+        folded = _DE_ZB_RE.sub(" zum beispiel ", folded)
     if lang_key in ("de", "fr", "es", "it", "nl"):
         folded = re.sub(r"(?<=\d)\.(?=\d{3}(?!\d))", "", folded)
         folded = re.sub(r"(?<=\d),(?=\d)", f" {_EU_DEC_WORD[lang_key]} ", folded)
-    else:
+    elif lang_key in ("en", "de+en", "auto"):
         folded = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", folded)
         folded = re.sub(
             r"([\$€£])(\d+)\.(\d{2})(?!\d)",
@@ -1261,7 +1263,11 @@ def words_with_terminal_punct(text: str, *, lang: str = "en") -> list[tuple[str,
         chunk = parts[idx]
         mark = parts[idx + 1] if (idx + 1 < len(parts) and parts[idx + 1] in ALL_PUNCT_MARKS) else ""
         idx += 2 if mark else 1
-        words = normalize_asr_words(chunk, lang=lang_key)
+        words = (
+            normalize_asr_words(chunk, lang=lang_key)
+            if lang_key in SUPPORTED_NORM_LANGUAGES
+            else normalize_asr_words(chunk, language=lang_key)
+        )
         if not words:
             if mark and out and not out[-1][1]:
                 out[-1] = (out[-1][0], mark)
@@ -1462,15 +1468,17 @@ def score_row(
     """
     ref_text = item["ref"]
     hyp_text = row["text"]
-    item_lang = str(item.get("lang", "en") or "en")
-    if item_lang not in SUPPORTED_NORM_LANGUAGES:
-        item_lang = "detect"
+    raw_item_lang = str(item.get("lang") or item.get("language") or "en").strip() or "en"
     ref_w = normalize_words(ref_text)
     hyp_w = normalize_words(hyp_text)
     lang = language if language is not None else (item.get("language") or item.get("lang") or "en")
     if language is None and "language" not in item and "lang" in item:
-        norm_ref_w = normalize_asr_words(ref_text, lang=item_lang)
-        norm_hyp_w = normalize_asr_words(hyp_text, lang=item_lang)
+        if raw_item_lang in SUPPORTED_NORM_LANGUAGES:
+            norm_ref_w = normalize_asr_words(ref_text, lang=raw_item_lang)
+            norm_hyp_w = normalize_asr_words(hyp_text, lang=raw_item_lang)
+        else:
+            norm_ref_w = normalize_asr_words(ref_text, language=raw_item_lang)
+            norm_hyp_w = normalize_asr_words(hyp_text, language=raw_item_lang)
         counts = wer_counts(ref_text, hyp_text, language=lang)
         ns, nd, nins = edit_ops(norm_ref_w, norm_hyp_w)
         counts.update(
@@ -1491,7 +1499,8 @@ def score_row(
     norm_char_errors = char_distance(norm_ref_chars, " ".join(norm_hyp_w))
     tech_hit, tech_ref = tech_recall_counts(ref_text, hyp_text)
     punct_tp, punct_ref, punct_hyp = punct_f1_counts(ref_text, hyp_text)
-    aligned_punct = aligned_punct_counts(ref_text, hyp_text, lang=item_lang)
+    punct_lang = str(lang) if lang is not None else raw_item_lang
+    aligned_punct = aligned_punct_counts(ref_text, hyp_text, lang=punct_lang)
     ap_tp, ap_ref, ap_hyp = aligned_punct["all"]
     q_tp, q_ref, q_hyp = aligned_punct["?"]
     bins = None

@@ -232,12 +232,21 @@ def test_calibration_gate_guards_multilingual_and_severe_noise() -> None:
     assert decide(GATE_CALIBRATION, dataclasses.replace(ref, live_norm_wer_pct=1.5), ref)[0] is Decision.KEPT
     both = dataclasses.replace(ref, multilingual_norm_wer_pct=8.0, severe_noise_norm_wer_pct=11.0)
     assert decide(GATE_CALIBRATION, both, ref)[0] is Decision.KEPT
-    # An axis only one side measured decides nothing: the guard needs both numbers.
+    # Mismatched measured optional axes fail loudly rather than comparing different objective functions.
     unmeasured_ref = _fit()
-    assert decide(GATE_CALIBRATION, _fit(live_norm_wer_pct=0.1, multilingual_norm_wer_pct=1.0), unmeasured_ref)[0] is (
-        Decision.KEPT
-    )
-    assert decide(GATE_CALIBRATION, _fit(live_norm_wer_pct=1.5), ref)[0] is Decision.KEPT
+    with pytest.raises(ValueError, match="different measured optional axes"):
+        decide(GATE_CALIBRATION, _fit(live_norm_wer_pct=0.1, multilingual_norm_wer_pct=1.0), unmeasured_ref)
+    with pytest.raises(ValueError, match="different measured optional axes"):
+        decide(GATE_CALIBRATION, _fit(live_norm_wer_pct=1.5), ref)
+    for axis, val in (
+        ("mean_lag_s", 0.35),
+        ("p90_lag_s", 0.50),
+        ("multilingual_norm_wer_pct", 5.0),
+        ("severe_noise_norm_wer_pct", 10.0),
+        ("ece", 0.04),
+    ):
+        with pytest.raises(ValueError, match=axis):
+            decide(GATE_POST_DISTILL, dataclasses.replace(unmeasured_ref, **{axis: val}), unmeasured_ref)
     # Gates without the flags judge such a candidate by fitness and loss alone.
     assert decide(GATE_POST_DISTILL, traded, ref) == (Decision.ROLLED_BACK, "multilingual WER 9.000% -> 9.500%")
     assert decide(pipeline.Gate(strict=True), traded, ref)[0] is Decision.KEPT
@@ -616,14 +625,22 @@ def test_count_filler_words_counts_only_the_excess_over_the_reference() -> None:
     german = "Er kommt um acht"
     assert pipeline.count_filler_words("kommt acht", german, language="de") == 0
     assert pipeline.count_filler_words("kommt acht", german, language="nl") == 0
+    assert pipeline.count_filler_words("dia", "um dia", language="pt") == 0
+    assert pipeline.count_filler_words("godt", "det er godt", language="da") == 0
+    assert pipeline.count_filler_words("bra", "det er bra", language="sv") == 0
     assert pipeline.count_filler_words("kommt acht", german, language="en") == 2
     assert pipeline.count_filler_words("kommt acht", german) == 2
     assert pipeline.count_filler_words("Er kommt um acht", "Ähm, er kommt, äh, um acht, öh.", language="de") == 3
     assert pipeline.count_filler_words("la réunion", "Euh, la réunion, heu.", language="fr") == 2
     assert pipeline.count_filler_words("la réunion", "la réunion heu", language="es") == 0  # "heu" is French only
-    # "mm" after a number is the unit, not a hum.
+    # "mm" after a number is the unit, not a hum; dropped fillers do not shield "mm" from a preceding digit.
     assert pipeline.count_filler_words("a gap", "a 5 mm gap") == 0
+    assert pipeline.count_filler_words("a gap", "a 5 uh mm gap") == 1
     assert pipeline.count_filler_words("a gap", "a mm gap") == 1
+    # Cased uppercase abbreviations ("ER", "MM", "OH") are not fillers, whereas all-caps transcripts still count them.
+    assert pipeline.count_filler_words("The ward was full", "The ER was full, MM, OH.") == 0
+    assert pipeline.count_filler_words("The ward was full", "The ER was full, er, MM.") == 1
+    assert pipeline.count_filler_words("THE WARD", "UH THE ER WARD") == 2
 
 
 def _clip(subset: EvalSubset, ref: str, seconds: float = 0.1) -> EvalClip:
@@ -1968,6 +1985,22 @@ def test_pipeline_cli_shares_one_argument_definition(monkeypatch: pytest.MonkeyP
         cli.build_parser().parse_args(["pipeline"])
     exported = pipeline.__all__
     assert sorted(set(exported)) == sorted(exported) and all(hasattr(pipeline, name) for name in exported)
+
+
+def test_build_eval_bundle_fails_loudly_on_missing_multilingual_manifests(tmp_path: Path) -> None:
+    from ane_weights.audio import write_wav_f32
+
+    tiny_cache = tmp_path / "tiny_cache"
+    for sub_name, payload, wav_name in (
+        ("librispeech_human", [{"id": "h0", "wav": "h0.wav", "ref": "hello world"}], "h0.wav"),
+        ("neural_tts_test", {"clips": [{"id": "t0", "wav": "t0.wav", "text": "test sentence"}]}, "t0.wav"),
+    ):
+        d = tiny_cache / sub_name
+        d.mkdir(parents=True)
+        (d / "manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+        write_wav_f32(d / wav_name, np.full(1600, 0.1, dtype=np.float32))
+    with pytest.raises(FileNotFoundError, match="multilingual evaluation bundle needs"):
+        pipeline.build_eval_bundle(tiny_cache, max_human=1, max_tts=1, max_quiet=1, max_multilingual_per_lang=2)
 
 
 # --- the real evaluator ---------------------------------------------------------------------------------------

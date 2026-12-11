@@ -46,6 +46,46 @@ def is_valid_sha256_hex(digest: str) -> bool:
     return bool(_SHA256_HEX_RE.match(digest))
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key in manifest: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def load_strict_json_object(path: Path) -> dict[str, Any]:
+    """Parses a JSON object file while rejecting duplicate keys at every nesting level."""
+    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: expected a JSON object, got {type(raw).__name__}")
+    return raw
+
+
+def find_untracked_bundle_files(bundle_dir: Path, tracked_files: Mapping[str, Any]) -> list[str]:
+    """Walks `bundle_dir` without following symlinks, rejecting any symlink and returning untracked file paths."""
+    root = Path(bundle_dir)
+    on_disk: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur_dir = Path(dirpath)
+        for dname in dirnames:
+            dpath = cur_dir / dname
+            if dpath.is_symlink():
+                raise ValueError(f"symlink directory not permitted in bundle: {dpath.relative_to(root).as_posix()}")
+        for fname in filenames:
+            fpath = cur_dir / fname
+            rel = fpath.relative_to(root).as_posix()
+            if fpath.is_symlink():
+                raise ValueError(f"symlink file not permitted in bundle: {rel}")
+            if fname in _IGNORED_BUNDLE_FILES:
+                continue
+            on_disk.add(rel)
+    return sorted(on_disk - set(tracked_files))
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -213,14 +253,19 @@ def verify_cohere_bundle_manifest(
     root = Path(bundle_dir)
     if manifest is None:
         manifest_path = root / "bundle_manifest.json"
-        if not manifest_path.is_file() or manifest_path.is_symlink():
+        if manifest_path.is_symlink() or not manifest_path.is_file():
             raise ValueError(f"missing or invalid bundle_manifest.json in {root}")
-        data: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data: dict[str, Any] = load_strict_json_object(manifest_path)
     else:
         data = dict(manifest)
 
-    if data.get("schema_version") != BUNDLE_MANIFEST_SCHEMA_VERSION:
-        raise ValueError(f"unsupported schema_version: {data.get('schema_version')!r}")
+    schema_version = data.get("schema_version")
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != BUNDLE_MANIFEST_SCHEMA_VERSION
+    ):
+        raise ValueError(f"unsupported schema_version: {schema_version!r}")
     if data.get("model_family") not in ("cohere", "cohere_asr_v2"):
         raise ValueError(f"unexpected model_family: {data.get('model_family')!r}")
     prec = data.get("precision")
@@ -241,8 +286,16 @@ def verify_cohere_bundle_manifest(
         raise ValueError("bundle_manifest.json missing vocab_file in 'files'")
 
     stages = data.get("stages", 1)
-    if not isinstance(stages, int) or stages < 1 or stages > 32:
+    if isinstance(stages, bool) or not isinstance(stages, int) or stages < 1 or stages > 32:
         raise ValueError(f"invalid stages count: {stages!r}")
+    if "buckets" in data:
+        buckets = data["buckets"]
+        if (
+            not isinstance(buckets, list)
+            or not buckets
+            or any(isinstance(b, bool) or not isinstance(b, int) or b <= 0 for b in buckets)
+        ):
+            raise ValueError(f"invalid buckets list: {buckets!r}")
     if stages >= 2:
         for s in range(stages):
             prefix = f"encoder_s{s}_t112.mlmodelc/"
@@ -276,6 +329,10 @@ def verify_cohere_bundle_manifest(
         actual_sha = _sha256_file(cur)
         if actual_sha != expected_sha:
             raise ValueError(f"SHA-256 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}")
+
+    untracked = find_untracked_bundle_files(root, files)
+    if untracked:
+        raise ValueError(f"untracked files present in bundle {root}: {untracked[:5]}")
 
     return data
 
@@ -388,7 +445,7 @@ def render_cohere_hf_model_card(
         "# Fast lightweight Nano Q4 (24L single-stage ANE + 4L Matrix8 CPU decoder):\n"
         "ane-dictate download --model cohere-nano\n"
         "```\n\n"
-        "## Measured Hardware Benchmarks (2026-12-10)\n\n"
+        "## Measured Hardware Benchmarks (2026-12-11)\n\n"
         "All numbers below were measured on real Apple silicon hardware via `ane-dictate` "
         "(`bench/latency.py` warm medians on `short_en` `5.6 s` / `long_en` `17.9 s`, and "
         "`ane-weights eval quality --snr-sweep` 67-clip SNR-sweep across `N = 1,301` reference words, "
@@ -396,14 +453,15 @@ def render_cohere_hf_model_card(
         "| Hardware & Bundle | ANE Ops Scheduled | Warm Load | `short_en` (`5.6 s`) | "
         "`long_en` (`17.9 s`) | Peak Footprint | 67-Clip SNR-Sweep OpenASR WER (`N = 1,301`) |\n"
         "|---|---:|---:|---:|---:|---:|---:|\n"
-        "| **M4 Max — `coreml_q8`** (`2.0B`, `3x16L`, `FP16=23`) | `5,439 / 5,439` (`100%`) | "
-        "`192 ms` | `99.7 ms` | `290.5 ms` | `282 MB` | **`4.46%`** *(95% BCa vs `q4`: `[-1.21, -0.18]`)* |\n"
+        "| **M4 Max — `coreml_q8`** (`2.0B`, `3x16L`, `FP16=23`, `2.4x` NEON decoder) | "
+        "`5,439 / 5,439` (`100%`) | `192 ms` | **`64.85 ms`** | `290.5 ms` | `282 MB` | "
+        "**`4.46%`** batch *(95% BCa vs `q4`: `[-1.21, -0.18]`)* / **`6.07%`** live *(`-7.23 pp`)* |\n"
         "| **M4 Max — `coreml_q4`** (`2.0B`, `3x16L`, `FP16=15`) | `5,439 / 5,439` (`100%`) | "
         "`194 ms` | `99.3 ms` | `295.2 ms` | `287 MB` | **`5.07%`** |\n"
         "| **M4 Max — `nano/coreml_q4`** (`0.45B`, `24L`) | `2,240 / 2,240` (`100%`) | "
         "`89 ms` | `43.0 ms` | `132.4 ms` | `178 MB` | **`6.38%`** |\n"
         "| **iPhone 14 Pro Max (`A16`) — `coreml_q4`** (`2.0B`) | `5,439 / 5,439` (`100%`) | "
-        "`1.86 s` | `235.2 ms` *(5.855 s clip, `24.9x` RTFx)* | — | Jetsam-safe | "
+        "`1.86 s` | **`221.2 ms`** *(5.855 s clip, `26.5x` RTFx)* | — | Jetsam-safe | "
         "`0.0%` on `sample_en` (`0` crashes) |\n\n"
         "## Architecture Highlights\n\n"
         "- **100% ANE encoder scheduling (`enable_per_channel_scale=False`):** Zero CPU/GPU fallback ops "

@@ -349,8 +349,9 @@ class Gate:
     reference instead. The two flags add the conditions of the calibration steps: no more non-speech tokens
     than the accepted checkpoint decodes (so none at all once it is silent; a checkpoint that is not silent yet
     may be repaired step by step, as with `calibration.strictly_better`) and no higher WER on quiet speech.
-    The multilingual and severe-noise flags roll a candidate back when both it and the reference measured that
-    WER and the candidate's is higher; an axis only one side measured decides nothing.
+    The multilingual and severe-noise flags roll a candidate back when the candidate's WER on that axis is
+    higher than the reference's. Both sides must measure the exact same set of optional loss axes; otherwise
+    `decide()` raises `ValueError` rather than comparing mismatched objectives.
     """
 
     tolerance: float = 0.0
@@ -385,10 +386,30 @@ GATE_CALIBRATION = Gate(
 GATE_Q8_CLIP = Gate(tolerance=0.05, max_loss_increase=LOSSY_STEP_MAX_LOSS_INCREASE)
 
 
+_OPTIONAL_LOSS_AXES: tuple[str, ...] = (
+    "mean_lag_s",
+    "p90_lag_s",
+    "multilingual_norm_wer_pct",
+    "severe_noise_norm_wer_pct",
+    "ece",
+)
+
+
 def decide(gate: Gate, candidate: StageFitness, reference: StageFitness) -> tuple[Decision, str]:
     """KEPT or ROLLED_BACK for `candidate` against the accepted `reference`, with the reason."""
     if candidate.backend is not reference.backend:
         raise ValueError(f"cannot gate a {candidate.backend.value} fitness against a {reference.backend.value} one")
+    mismatched_axes = [
+        axis
+        for axis in _OPTIONAL_LOSS_AXES
+        if (getattr(candidate, axis) is None) != (getattr(reference, axis) is None)
+    ]
+    if mismatched_axes:
+        detail = ", ".join(
+            f"{axis} (candidate={getattr(candidate, axis)!r}, reference={getattr(reference, axis)!r})"
+            for axis in mismatched_axes
+        )
+        raise ValueError(f"cannot gate candidate against reference with different measured optional axes: {detail}")
     if candidate.sticky_inf_count != 0:
         return Decision.ROLLED_BACK, f"sticky_inf_count={candidate.sticky_inf_count}"
     if gate.forbid_nonspeech_regression and candidate.nonspeech_tokens > reference.nonspeech_tokens:
@@ -585,16 +606,26 @@ def build_eval_bundle(
     multilingual: list[EvalClip] = []
     if max_multilingual_per_lang > 0:
         corpora_root = root / "corpora"
+        missing_ml = [
+            str(corpora_root / f"mls-{lang}" / "manifest.json")
+            for lang in MULTILINGUAL_EVAL_LANGS
+            if not (corpora_root / f"mls-{lang}" / "manifest.json").is_file()
+        ]
+        if missing_ml:
+            raise FileNotFoundError(
+                f"multilingual evaluation bundle needs {', '.join(missing_ml)} "
+                "(pass max_multilingual_per_lang=0 / --eval-multilingual-per-lang 0 to disable)"
+            )
         for lang in MULTILINGUAL_EVAL_LANGS:
             cdir = corpora_root / f"mls-{lang}"
             cman = cdir / "manifest.json"
-            if not cman.is_file():
-                continue
             raw_clips = json.loads(cman.read_text(encoding="utf-8")).get("clips", [])
             picked = [
                 e for e in raw_clips
                 if str(e.get("ref", "")).strip() and resolve_manifest_wav(cdir, e["wav"]).is_file()
             ][:max_multilingual_per_lang]
+            if not picked:
+                raise ValueError(f"{cman}: holds no valid multilingual evaluation clips for {lang!r}")
             for e in picked:
                 multilingual.append(
                     EvalClip(
@@ -622,15 +653,20 @@ _CONTEXT_FILLERS = frozenset({"um", "er", "mm"})
 
 
 def _filler_counts(text: str, language: str) -> Counter[str]:
+    cased = any(ch.islower() for ch in text)
     counts: Counter[str] = Counter()
-    previous = ""
-    for word in asr_metrics.normalize_words(text):
-        after_digit = previous[-1:].isascii() and previous[-1:].isdigit()
-        if asr_metrics.is_hesitation_token(word, language=language, after_digit=after_digit) or (
-            word in FILLER_WORDS and word not in _CONTEXT_FILLERS
+    kept = ""
+    for raw in text.split():
+        after_digit = kept[-1:].isascii() and kept[-1:].isdigit()
+        stem = raw.translate(asr_metrics._CHAR_FOLD).strip(asr_metrics._HESITATION_OUTER)
+        low = stem.lower()
+        is_all_caps_abbrev = cased and len(stem) >= 2 and all("A" <= ch <= "Z" for ch in stem)
+        if asr_metrics.is_hesitation_token(raw, language=language, after_digit=after_digit, cased_text=cased) or (
+            not is_all_caps_abbrev and low in FILLER_WORDS and low not in _CONTEXT_FILLERS
         ):
-            counts[word] += 1
-        previous = word
+            counts[low] += 1
+        else:
+            kept = raw
     return counts
 
 
@@ -638,7 +674,8 @@ def count_filler_words(ref: str, hyp: str, *, language: str = "en") -> int:
     """Hesitation words the hypothesis has beyond the reference's own count of each.
 
     A hesitation is one of `FILLER_WORDS` or a word `asr_metrics.is_hesitation_token` names for `language`:
-    ``um`` and ``er`` are words in German and Dutch and fillers elsewhere, and ``mm`` after a number is a unit.
+    ``um`` and ``er`` are words in German, Dutch, Portuguese, Danish, and Swedish and fillers elsewhere, and
+    ``mm`` after a number is a unit.
     """
     ref_counts = _filler_counts(ref, language)
     return sum(max(0, n - ref_counts[word]) for word, n in _filler_counts(hyp, language).items())

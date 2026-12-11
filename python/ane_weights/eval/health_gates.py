@@ -26,8 +26,9 @@ import numpy as np
 from ane_weights import asr_metrics
 from ane_weights.acoustics import cafe_babble_mix, dish_clink_burst
 from ane_weights.audio import build_acoustic_trigger_bank, pink_noise, synthesize_say, write_wav_f32
-from ane_weights.audit_ane import audit_ane_weights
+from ane_weights.audit_ane import run_audit_ane
 from ane_weights.eval import multilingual as ml_eval
+from ane_weights.pipeline import audit_exported_coreml_bundle
 from ane_weights.policy import LnGuard, default_model_dir
 from ane_weights.types import RATE
 
@@ -255,6 +256,28 @@ def _run_eval_stream_jsonl(
     return [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
 
 
+def _audit_m2_sticky_inf(model_dir: Path, backend: str, precision: str) -> int:
+    """Runs the M2 ANE accumulator sticky-Inf audit matching the evaluated backend and bundle LnGuard.
+
+    Raises `FileNotFoundError` loudly if the required CoreML bundle or safetensors checkpoint is missing.
+    """
+    if backend == "parakeet-coreml":
+        sub = model_dir / f"coreml_{precision}"
+        bundle_dir = sub if sub.is_dir() else model_dir
+        audit_res = audit_exported_coreml_bundle(bundle_dir)
+        return int(audit_res["sticky_inf_count"])
+    if backend in ("parakeet-ane", "parakeet-mlx"):
+        audit_res = run_audit_ane(model_dir, ln_guard=LnGuard.ALL)
+        layers = audit_res.get("per_layer_max", ())
+        return int(audit_res["emitted_ln_sticky_inf_instances"]) + sum(
+            int(p["conv1x1_q8_after_fix_sticky_inf"])
+            + int(p["dw_conv_after_fix_sticky_inf"])
+            + int(p["matmul_sticky_inf"])
+            for p in layers
+        )
+    raise ValueError(f"--audit-m2 is unsupported for backend {backend!r}")
+
+
 def run_live_health_gates(
     *,
     eval_stream_bin: Path,
@@ -411,11 +434,7 @@ def run_live_health_gates(
 
         # 5. Batch RTF (amortized over a multi-clip batch) & optional M2 ANE accumulator audit
         batch_rtf = total_decode_s / max(total_audio_s, 1e-6)
-        sticky_inf = 0
-        st_path = model_dir / "model.safetensors"
-        if audit_m2_safetensors and st_path.is_file():
-            audit_res = audit_ane_weights(str(model_dir), ln_guard=LnGuard.ALL)
-            sticky_inf = int(audit_res.get("emitted_ln_sticky_inf_instances", 0))
+        sticky_inf = _audit_m2_sticky_inf(model_dir, backend, precision) if audit_m2_safetensors else 0
 
         # 6. Live spoken question-mark recall across installed European voices (with 1.0 s settle tail)
         q_wavs: list[Path] = []

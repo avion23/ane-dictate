@@ -14,6 +14,7 @@ from safetensors.numpy import save_file
 from ane_weights.cli import main as cli_main
 from ane_weights.cohere.pipeline import (
     _RssStageTracker,
+    _run_quality_and_bench_gates,
     current_rss_high_water_bytes,
     run_cohere_pipeline,
     verify_cohere_bundle,
@@ -582,6 +583,68 @@ def test_verify_cohere_bundle_catches_every_eternal_law_violation(tmp_path: Path
     with pytest.raises(ValueError, match="sha256 mismatch"):
         verify_cohere_bundle(b_sha, verify_sha256=True)
 
+    # 11. Missing bundle_manifest.json fails loudly when verify_sha256=True.
+    b_noman = _make_synthetic_cohere_bundle(tmp_path / "no_manifest", precision="q4")
+    (b_noman / "bundle_manifest.json").unlink()
+    with pytest.raises(FileNotFoundError, match="missing bundle_manifest.json"):
+        verify_cohere_bundle(b_noman, verify_sha256=True)
+    assert verify_cohere_bundle(b_noman, verify_sha256=False)["manifest"] == {"present": False}
+
+    # 12. Manifest rejects path traversal, invalid sha256 hex, symlinks, bool fields, duplicate keys & untracked files.
+    b_sec = _make_synthetic_cohere_bundle(tmp_path / "bad_sec", precision="q4")
+    man_path = b_sec / "bundle_manifest.json"
+    orig_man_text = man_path.read_text(encoding="utf-8")
+    orig_man = json.loads(orig_man_text)
+
+    # Untracked file on disk rejected.
+    stray = b_sec / "unexpected.bin"
+    stray.write_bytes(b"x")
+    with pytest.raises(ValueError, match="untracked files"):
+        verify_cohere_bundle(b_sec)
+    stray.unlink()
+
+    # Unsafe relative path rejected.
+    bad_path_man = json.loads(orig_man_text)
+    bad_path_man["files"]["../escape.bin"] = {"bytes": 4, "sha256": "a" * 64}
+    man_path.write_text(json.dumps(bad_path_man), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsafe relative path"):
+        verify_cohere_bundle(b_sec)
+
+    # Invalid sha256 hex rejected even when verify_sha256=False.
+    bad_hex_man = json.loads(orig_man_text)
+    bad_hex_man["files"]["cohere_vocab.json"]["sha256"] = "A" * 64
+    man_path.write_text(json.dumps(bad_hex_man), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid sha256"):
+        verify_cohere_bundle(b_sec, verify_sha256=False)
+
+    # Bool schema_version rejected.
+    bad_bool_man = json.loads(orig_man_text)
+    bad_bool_man["schema_version"] = True
+    man_path.write_text(json.dumps(bad_bool_man), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema_version"):
+        verify_cohere_bundle(b_sec)
+
+    # Duplicate JSON key rejected.
+    man_path.write_text(
+        orig_man_text.replace('"schema_version": 1,', '"schema_version": 2,\n  "schema_version": 1,', 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        verify_cohere_bundle(b_sec)
+    man_path.write_text(orig_man_text, encoding="utf-8")
+
+    # Symlink file in bundle rejected.
+    outside = tmp_path / "outside_meta.json"
+    outside.write_text("{}", encoding="utf-8")
+    meta_file = b_sec / "encoder_t16.mlmodelc" / "metadata.json"
+    meta_file.unlink()
+    meta_file.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        verify_cohere_bundle(b_sec)
+    meta_file.unlink()
+    meta_file.write_text("{}", encoding="utf-8")
+    assert orig_man["schema_version"] == 1
+
 
 def test_cohere_pipeline_dry_run_logs_rss_hwm_and_cli_requires_model(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -667,8 +730,93 @@ def test_cohere_pipeline_dry_run_logs_rss_hwm_and_cli_requires_model(
     weights = {"transf_decoder._decoder.embedding.token_embedding.weight": emb}
     save_safetensors_numpy(model_dir / "model.stock.safetensors", weights, metadata={"residual_stream_scale": "64"})
 
-    rep = run_cohere_pipeline(model_dir, dry_run=True)
+    # Missing fp8_scales.safetensors fails loudly unless explicitly opted in.
+    with pytest.raises(FileNotFoundError, match="fp8_scales.safetensors"):
+        run_cohere_pipeline(model_dir, dry_run=True)
+
+    # Orphan baseline flags without matching gate binaries fail loudly.
+    with pytest.raises(ValueError, match="--baseline-quality-json requires --eval-stream"):
+        run_cohere_pipeline(model_dir, dry_run=True, baseline_quality_json=tmp_path / "base_q.json")
+    with pytest.raises(ValueError, match="--baseline-bench-json requires --bench-bin"):
+        run_cohere_pipeline(model_dir, dry_run=True, baseline_bench_json=tmp_path / "base_b.json")
+
+    rep = run_cohere_pipeline(model_dir, dry_run=True, allow_missing_fp8_scales=True)
     out = capsys.readouterr().out
     assert rep["passed"] is True
     assert [s["stage"] for s in rep["rss_hwm"]["stages"]] == ["start", "stock_verified", "weight_audit"]
     assert "[cohere-pipeline][rss] stage=weight_audit" in out
+
+    # CLI --allow-missing-fp8-scales flag propagates cleanly.
+    assert cli_main(["cohere-pipeline", "--model", str(model_dir), "--dry-run", "--allow-missing-fp8-scales"]) == 0
+
+
+def test_cohere_quality_gate_reads_summary_and_requires_matching_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from ane_weights import asr_metrics as am
+
+    items = [
+        am.score_row(
+            {"id": f"c{i}", "category": "clean", "wav": f"/t/{i}.wav", "ref": "hello world today"},
+            {
+                "wav": f"/t/{i}.wav",
+                "text": "hello world today",
+                "eval_count": 1,
+                "encoder_ms": 5.0,
+                "total_ms": 8.0,
+                "audio_s": 1.0,
+                "duty_pct": 0.5,
+            },
+        )
+        for i in range(4)
+    ]
+    cand_summary = am.summarize(items)
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg = cmd[cmd.index("--configs") + 1]
+        out_path.write_text(json.dumps({cfg: cand_summary}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # Matching config key populates real summary (not None, no bulky items list) and passes compare.
+    base_ok = tmp_path / "base_batch.json"
+    base_ok.write_text(json.dumps({"cohere-coreml:q4:batch": cand_summary}), encoding="utf-8")
+    passed, report = _run_quality_and_bench_gates(
+        staging_model_root=tmp_path,
+        precision="q4",
+        eval_stream_bin=tmp_path / "eval-stream",
+        bench_bin=None,
+        baseline_quality_json=base_ok,
+        baseline_bench_json=None,
+        lang="en",
+        snr_sweep=False,
+        eval_mode="batch",
+        artifacts_dir=tmp_path / "art_ok",
+    )
+    assert passed is True
+    assert report["quality"]["summary"] is not None
+    assert "items" not in report["quality"]["summary"]
+    assert report["quality"]["summary"]["normalized_speech_wer_pct"] == 0.0
+    assert report["compare"]["passed"] is True
+
+    # Mismatched config key (:live baseline vs :batch candidate) fails loudly instead of silently falling back.
+    base_live = tmp_path / "base_live.json"
+    base_live.write_text(json.dumps({"cohere-coreml:q4:live": cand_summary}), encoding="utf-8")
+    with pytest.raises(KeyError, match="cohere-coreml:q4:batch"):
+        _run_quality_and_bench_gates(
+            staging_model_root=tmp_path,
+            precision="q4",
+            eval_stream_bin=tmp_path / "eval-stream",
+            bench_bin=None,
+            baseline_quality_json=base_live,
+            baseline_bench_json=None,
+            lang="en",
+            snr_sweep=False,
+            eval_mode="batch",
+            artifacts_dir=tmp_path / "art_mismatch",
+        )

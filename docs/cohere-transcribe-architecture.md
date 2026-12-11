@@ -52,6 +52,11 @@ All Cohere re-exports run through [`ane-weights cohere-pipeline`](../python/ane_
 5. **C++ Memory-Amplification, Zero-Alloc Scratch & Statistical Non-Inferiority Gates (`tests/unit/cohere_core_test.cpp`, `eval compare --gate`, `bench/latency.py --baseline`):** Asserts `CohereDecoder::total_weight_bytes() <= 1.15 × quantized_weight_bytes()`, zero scratch reallocation across consecutive `decode()` calls, and optional paired utterance-clustered bootstrap + TOST non-inferiority & latency gating before promotion.
 
 ```sh
+# Download pre-compiled SHA-256-verified bundles:
+ane-dictate download --model cohere        # 2.0B Q8 (Mac optimal)
+ane-dictate download --model cohere-q4     # 2.0B Q4 (compact / iOS-parity)
+ane-dictate download --model cohere-nano   # 0.45B Nano Q4 (fast / low-RAM)
+
 # Fast audit only (1–6 s, no CoreML compile):
 uv run ane-weights cohere-pipeline --model "$HOME/Library/Application Support/ane-dictate/cohere" --dry-run
 
@@ -65,11 +70,11 @@ uv run ane-weights cohere-pipeline \
 
 ---
 
-## 4. Measured Hardware Results (2026-12-10)
+## 4. Measured Hardware Results (2026-12-11)
 
 | Platform & Model | Bundle (`q4`) | `cpu_head_v2` | ANE Ops | Warm Load | Inference Latency (`WER`) |
 |---|---:|---:|---:|---:|---|
 | **M4 Max — `cohere-nano` `q4`** (`24L`) | `292.6 MiB` | `84.8 MiB` | `2,240 / 2,240` (`100%`) | `89 ms` | `short_en` `43.0 ms`, `long_en` `132.4 ms`, `Peak 178 MB`; 67-clip SNR-sweep **`6.38%`** (`0` nonspeech) |
 | **M4 Max — `cohere` `2.0B q4`** (`48L`, `3×16L`, `FP16=15`) | `1,275.6 MiB` | `159.1 MiB` | `5,439 / 5,439` (`100%`) | `194 ms` | `short_en` `99.3 ms`, `long_en` `295.2 ms`, `Peak 287 MB`; 67-clip SNR-sweep **`5.07%`** (`0` nonspeech) |
-| **M4 Max — `cohere` `2.0B q8`** (`48L`, `3×16L`, `FP16=23`, Mac optimal) | `2,150.1 MiB` | `159.1 MiB` | `5,439 / 5,439` (`100%`) | `192 ms` | `short_en` `99.7 ms`, `long_en` `290.5 ms`, `Peak 282 MB`; 67-clip SNR-sweep **`4.46%`** (`-12.1%` rel vs `q4`, 95% BCa `[-1.21, -0.18]`, `0` nonspeech) |
-| **iPhone 14 Pro Max (`A16`) — `cohere` `2.0B q4`** (iOS optimal) | `1,275.6 MiB` | `159.1 MiB` | `5,439 / 5,439` (`100%`) | `1.86 s` | `5.855 s` clip in **`235.2 ms`** (`24.9×` RTFx: `57.2 ms` enc + `165.9 ms` dec, `0.0%` WER, `0` Jetsam crashes) |
+| **M4 Max — `cohere` `2.0B q8`** (`48L`, `3×16L`, `FP16=23`, `2.4×` NEON decoder, Mac optimal) | `2,150.1 MiB` | `159.1 MiB` | `5,439 / 5,439` (`100%`) | `192 ms` | `short_en` **`64.85 ms`** (`2.4×` NEON dec), `long_en` `290.5 ms`, `Peak 282 MB`; 67-clip SNR-sweep **`4.46%`** batch (`-12.1%` rel vs `q4`, 95% BCa `[-1.21, -0.18]`, `0` nonspeech) / **`6.07%`** live (`-7.23 pp`) |
+| **iPhone 14 Pro Max (`A16`) — `cohere` `2.0B q4`** (iOS optimal) | `1,275.6 MiB` | `159.1 MiB` | `5,439 / 5,439` (`100%`) | `1.86 s` | `5.855 s` clip in **`221.2 ms`** (`26.5×` RTFx, `0.0%` WER, `0` Jetsam crashes) |

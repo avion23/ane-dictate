@@ -604,3 +604,20 @@ def test_cli_long_form_scores_ane_dictate_transcribe(tmp_path: Path, capsys: pyt
     assert result["ece"] is None and result["mean_commit_lag_ms"] is None and result["padding_waste_pct"] is None
     assert result["rtfx"] > 0.0 and result["wall_ms"] > 0.0
     assert result["items"][0]["encoder_ms"] is None and result["items"][0]["eval_count"] is None
+
+
+def test_load_corpus_manifest_preserves_non_eu_language_codes(tmp_path: Path) -> None:
+    wav_dir = tmp_path / "wav"
+    wav_dir.mkdir()
+    non_eu_langs = ("pt", "pl", "tr", "ar", "ja", "zh")
+    clips = []
+    for lang in non_eu_langs:
+        wp = wav_dir / f"{lang}.wav"
+        wp.write_bytes(_wav_bytes(0.2))
+        clips.append({"id": f"c_{lang}", "wav": f"wav/{lang}.wav", "ref": "test", "lang": lang})
+    man_path = tmp_path / "manifest.json"
+    man_path.write_text(json.dumps({"clips": clips}), encoding="utf-8")
+
+    items, _ = corpus.load_locked_manifest_items(man_path, verify_sha256=False)
+    assert [it["language"] for it in items] == list(non_eu_langs)
+    assert [it["lang"] for it in items] == list(non_eu_langs)
