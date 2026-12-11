@@ -128,6 +128,32 @@ def paired_sign_flip_test(
     }
 
 
+def _bca_quantile_probs(z0: float, acc: float, alpha: float, n_boot: int) -> tuple[float, float]:
+    """Monotone Efron BCa quantile probabilities ``(p_lo, p_hi)`` with exact pole saturation.
+
+    Efron's map ``g(z) = z0 + (z0 + z) / (1 - a * (z0 + z))`` has derivative ``1 / (1 - a * (z0 + z))^2 > 0``
+    everywhere except its vertical asymptote ``1 - a * (z0 + z) = 0``. Extending ``g(z)`` by its one-sided limit
+    (``+inf`` when ``a > 0`` and ``1 - a * (z0 + z) <= 0``, ``-inf`` when ``a < 0`` and ``1 - a * (z0 + z) <= 0``)
+    makes ``Phi(g(z))`` globally continuous and non-decreasing in ``z``, guaranteeing ``p_min <= p_lo <= p_hi <= p_max``
+    and eliminating CI inversion (``lo > hi``) for every finite ``(z0, acc)`` and ``alpha in (0, 1)``.
+    """
+    _check_alpha(alpha)
+    if n_boot < 1:
+        raise ValueError(f"n_boot must be >= 1, got {n_boot}")
+    p_min = 0.5 / float(n_boot)
+    p_max = 1.0 - p_min
+
+    def _prob(q: float) -> float:
+        zq = float(norm.ppf(q))
+        num_z = z0 + zq
+        den_z = 1.0 - acc * num_z
+        if den_z <= 1e-9:
+            return p_max if acc > 0.0 else p_min
+        return float(np.clip(norm.cdf(z0 + num_z / den_z), p_min, p_max))
+
+    return _prob(alpha / 2.0), _prob(1.0 - alpha / 2.0)
+
+
 def paired_ratio_bootstrap(
     num_a: Sequence[float] | np.ndarray,
     den_a: Sequence[float] | np.ndarray,
@@ -239,20 +265,17 @@ def paired_ratio_bootstrap(
         prop = np.clip((less + 0.5 * eq) / boot_sorted.size, 0.5 / boot_sorted.size, 1.0 - 0.5 / boot_sorted.size)
         z0 = float(norm.ppf(prop))
         j_diff = float(np.mean(loo_deltas)) - loo_deltas
-        denom_acc = float(np.sum(j_diff**2)) ** 1.5
-        acc = float(np.sum(j_diff**3) / (6.0 * denom_acc)) if denom_acc > 1e-24 else 0.0
+        max_j = float(np.max(np.abs(j_diff)))
+        if max_j <= 1e-15 * max(1.0, abs(delta_hat)):
+            acc = 0.0
+        else:
+            u = j_diff / max_j
+            acc = float(np.sum(u**3) / (6.0 * (float(np.sum(u**2)) ** 1.5)))
 
-        def _bca_prob(q: float) -> float:
-            zq = float(norm.ppf(q))
-            num_z = z0 + zq
-            den_z = 1.0 - acc * num_z
-            if den_z <= 1e-9:
-                return q
-            return float(np.clip(norm.cdf(z0 + num_z / den_z), 0.5 / boot_sorted.size, 1.0 - 0.5 / boot_sorted.size))
-
+        p_lo, p_hi = _bca_quantile_probs(z0, acc, alpha, int(boot_sorted.size))
         ci_bca = [
-            float(np.quantile(boot_sorted, _bca_prob(lo_q))),
-            float(np.quantile(boot_sorted, _bca_prob(hi_q))),
+            float(np.quantile(boot_sorted, p_lo)),
+            float(np.quantile(boot_sorted, p_hi)),
         ]
 
     return {

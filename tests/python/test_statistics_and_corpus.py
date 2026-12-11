@@ -267,6 +267,91 @@ def test_eval_compare_preserves_non_eu_languages_and_rejects_dupes_and_ref_misma
         compare_scored_items(tr_a, bad_ref_b, n_resamples=200)
 
 
+def test_eval_compare_unifies_onto_diacritic_preserving_score_row_and_reports_three_wers_with_n() -> None:
+    from ane_weights.eval.compare import _refresh_item_metrics, compare_scored_items, format_comparison_markdown
+
+    # Diacritic-preserving score_row(..., language=) catches German ß -> ss, keeps French l'école as 1 word,
+    # catches Dutch één/coördinator, and never sends language="auto" through English ITN.
+    items_a = [
+        {
+            "id": "de1",
+            "category": "de",
+            "language": "de",
+            "ref": "Die Straße ist schön.",
+            "hyp": "Die Strasse ist schön.",
+        },
+        {"id": "fr1", "category": "fr", "language": "fr", "ref": "L’école d’été", "hyp": "L’école d’été"},
+        {"id": "nl1", "category": "nl", "lang": "nl", "ref": "Eén coördinator", "hyp": "Een coordinator"},
+        {"id": "au1", "category": "auto", "language": "auto", "ref": "Mr. 5 Straße", "hyp": "mister five Strasse"},
+    ]
+    items_b = [
+        {
+            "id": "de1",
+            "category": "de",
+            "language": "de",
+            "ref": "Die Straße ist schön.",
+            "hyp": "Die Straße ist schön.",
+        },
+        {"id": "fr1", "category": "fr", "language": "fr", "ref": "L’école d’été", "hyp": "L’école d’été"},
+        {"id": "nl1", "category": "nl", "lang": "nl", "ref": "Eén coördinator", "hyp": "Eén coördinator"},
+        {"id": "au1", "category": "auto", "language": "auto", "ref": "Mr. 5 Straße", "hyp": "Mr. 5 Straße"},
+    ]
+    refreshed = [_refresh_item_metrics(it) for it in items_a]
+    assert (refreshed[0]["norm_sub"], refreshed[0]["open_asr_sub"], refreshed[0]["norm_ref_words"]) == (1, 0, 4)
+    assert refreshed[1]["norm_ref_words"] == 2
+    assert (refreshed[2]["norm_sub"], refreshed[2]["open_asr_sub"], refreshed[2]["norm_ref_words"]) == (2, 0, 2)
+    assert (refreshed[3]["norm_sub"], refreshed[3]["open_asr_sub"], refreshed[3]["norm_ref_words"]) == (3, 2, 3)
+
+    cmp_rep = compare_scored_items(items_a, items_b, n_resamples=400)
+    # All three WERs carry explicit reference-word count N (`ref_words`) at top level and per slice.
+    for key, expected_n in (("raw_wer_pct", 11), ("norm_wer_pct", 11), ("open_asr_wer_pct", 13)):
+        assert cmp_rep["metrics"][key]["ref_words"] == expected_n, key
+    assert cmp_rep["metrics"]["norm_wer_pct"]["estimate_a"] == pytest.approx(100.0 * 6 / 11)
+    assert cmp_rep["metrics"]["open_asr_wer_pct"]["estimate_a"] == pytest.approx(100.0 * 2 / 13)
+    de_slice = next(s for s in cmp_rep["slices"] if s["slice"] == "de")
+    assert (de_slice["ref_words"], de_slice["norm_ref_words"], de_slice["open_asr_ref_words"]) == (4, 4, 4)
+    assert (de_slice["wer_a_pct"], de_slice["norm_wer_a_pct"], de_slice["open_asr_wer_a_pct"]) == (25.0, 25.0, 0.0)
+    md = format_comparison_markdown(cmp_rep)
+    assert "| Metric | N |" in md and "| 11 |" in md and "| 13 |" in md
+
+
+def test_paired_ratio_bootstrap_bca_never_inverts_under_extreme_skew_and_pole_edge_cases() -> None:
+    # Exact mathematical pole test: 1 - acc * (z0 + zq) <= 0 must saturate monotonically to p_max (acc > 0)
+    # or p_min (acc < 0), NEVER falling back to raw q (which caused lo_prob > hi_prob CI inversion).
+    for acc in (-0.25, -0.165, -0.05, 0.0, 0.05, 0.165, 0.25):
+        for z0 in (-4.5, -3.5, -1.0, 0.0, 1.0, 3.5, 4.5):
+            for alpha in (0.10, 0.05, 0.01, 0.001):
+                p_lo, p_hi = st._bca_quantile_probs(z0, acc, alpha, n_boot=10000)
+                assert 0.5 / 10000 <= p_lo <= p_hi <= 1.0 - 0.5 / 10000, (z0, acc, alpha, p_lo, p_hi)
+            # Tighter alpha (smaller alpha => wider CI) must produce monotonically wider quantile probabilities.
+            lo_05, hi_05 = st._bca_quantile_probs(z0, acc, 0.05, n_boot=10000)
+            lo_01, hi_01 = st._bca_quantile_probs(z0, acc, 0.01, n_boot=10000)
+            assert lo_01 <= lo_05 and hi_01 >= hi_05, (z0, acc)
+
+    # End-to-end paired_ratio_bootstrap reproduction of BOTH positive-skew and negative-skew CI inversions:
+    # 200 utterances where delta_hat = 0 is a strict global maximum of boot_delta (z0 ~ +3.89) and utterance 0
+    # dominates the jackknife acceleration (acc ~ +0.165), crossing the BCa pole at alpha=0.01 / 0.005.
+    n = 200
+    t1 = np.full(n, -0.99 / (n - 1), dtype=np.float64)
+    t1[0] = 0.99
+    t2 = np.zeros(n, dtype=np.float64)
+    t2[1:] = np.linspace(-0.01, 0.01, n - 1)
+    nb = 1.0 + t1 + 0.99 * t2
+    db = np.ones(n, dtype=np.float64)
+    na = 1.0 + 0.49 * t2
+    da = 1.0 - t1
+
+    for alpha in (0.05, 0.01, 0.005):
+        pos = st.paired_ratio_bootstrap(na, da, nb, db, alpha=alpha, n_resamples=10000, seed=42)
+        neg = st.paired_ratio_bootstrap(nb, db, na, da, alpha=alpha, n_resamples=10000, seed=42)
+        assert pos["ci_bca"][0] <= pos["ci_bca"][1], (alpha, pos["ci_bca"])
+        assert neg["ci_bca"][0] <= neg["ci_bca"][1], (alpha, neg["ci_bca"])
+        # Symmetry: swapping A and B negates delta and mirrors both percentile and BCa intervals.
+        assert pos["delta"] == pytest.approx(-neg["delta"], abs=1e-12)
+        assert pos["ci_bca"][0] == pytest.approx(-neg["ci_bca"][1], abs=1e-12)
+        assert pos["ci_bca"][1] == pytest.approx(-neg["ci_bca"][0], abs=1e-12)
+
+
 # --- 3. Corpus hygiene, question-mark health gate & live-frontier distillation ----------------------------
 
 

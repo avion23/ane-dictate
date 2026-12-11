@@ -587,13 +587,40 @@ def test_normalize_asr_words_keeps_distinct_numbers_apart() -> None:
 def test_normalize_asr_words_default_is_the_english_normalizer() -> None:
     text = "Mr. Smith isn't here; St. Mary's colour cost $5 in 1987."
     assert am.normalize_asr_words(text) == am.normalize_asr_words(text, language="en")
-    assert am.normalize_asr_words(text, language=None) == am.normalize_asr_words(text, language="auto")
+    assert am.normalize_asr_words(text, language=None) == am.normalize_asr_words(text, language="en")
     assert am.normalize_asr_words(text, language="en_GB") == am.normalize_asr_words(text)
     assert am.normalize_asr_words(text)[:5] == ["mister", "smith", "is", "not", "here"]
-    assert am.is_english_language(None) and am.is_english_language("en-US") and am.is_english_language("auto")
-    assert not am.is_english_language("de") and not am.is_english_language("tr")
+    assert am.is_english_language(None) and am.is_english_language("en-US")
+    assert not am.is_english_language("auto") and not am.is_english_language("de") and not am.is_english_language("tr")
     with pytest.raises(ValueError, match="empty language code"):
         am.normalize_asr_words("a", language=" ")
+
+
+def test_auto_language_never_runs_english_itn() -> None:
+    # Clips tagged language="auto" may be non-English and must NEVER pass through English ITN.
+    assert not am.is_english_language("auto")
+    assert not am.is_english_language("AUTO")
+    assert am.normalize_asr_words("St. Gallen isn't colour $5 1987", language="auto") == [
+        "st", "gallen", "isn't", "colour", "5", "1987"
+    ]
+    assert am.normalize_asr_words("Die Straße ist schön – über Köln!", language="auto") == [
+        "die", "straße", "ist", "schön", "über", "köln"
+    ]
+    assert am.normalize_open_asr_words("Die Straße ist schön!", language="auto") == [
+        "die", "strasse", "ist", "schon"
+    ]
+    assert am.normalize_open_asr_words("Mr. Smith isn't 1987", language="auto") == [
+        "mr", "smith", "isn", "t", "1987"
+    ]
+    # words_with_terminal_punct must not expand "$5.50" or "3.5" via English ITN for lang="auto".
+    assert [w for w, _ in am.words_with_terminal_punct("3.5 €", lang="auto")] == ["3", "5"]
+    meta = {"eval_count": 1, "encoder_ms": 10.0, "total_ms": 12.0, "audio_s": 1.0, "duty_pct": 1.0}
+    row = am.score_row(
+        {"category": "auto_de", "wav": "/t/a.wav", "ref": "Die Straße kostet 5 €.", "language": "auto"},
+        {"wav": "/t/a.wav", "text": "Die Strasse kostet 5 €.", **meta},
+    )
+    assert (row["wer_pct"], row["norm_wer_pct"], row["open_asr_wer_pct"]) == (25.0, 25.0, 0.0)
+    assert (row["ref_words"], row["norm_ref_words"], row["open_asr_ref_words"]) == (4, 4, 4)
 
 
 @pytest.mark.parametrize("language", ["de", "fr", "es", "it", "nl", "pl", "tr", "de_DE", "fr-CA"])
@@ -625,7 +652,7 @@ def test_normalize_asr_words_keeps_diacritics_and_inner_apostrophes() -> None:
 def test_normalize_open_asr_words_folds_diacritics_outside_english() -> None:
     open_asr = am.normalize_open_asr_words
     english = "Mr. Smith isn't here in 1987."
-    for language in (None, "en", "auto"):
+    for language in (None, "en"):
         assert open_asr(english, language=language) == am.normalize_asr_words(english, language="en")
     assert open_asr(english) == am.normalize_asr_words(english)
     german = "Die Straße ist schön – über Köln!"
@@ -1084,6 +1111,46 @@ def test_eval_quality_compare_runs_the_paired_bootstrap(
     sweep = parser.parse_args([*common, "--snr-sweep", "--compare", str(baseline_json)])
     assert eq.run_quality_args(sweep) == 2
     assert "different utterances" in capsys.readouterr().err
+
+
+def test_eval_quality_unifies_lang_and_language_onto_diacritic_preserving_score_row(tmp_path: Path) -> None:
+    # Both `run_eval` and `_rescored` must route legacy `lang=` and canonical `language=` items through
+    # diacritic-preserving `asr_metrics.score_row(..., language=)` with all three WERs and reference count N.
+    de_wav = tmp_path / "de.wav"
+    de_wav.write_bytes(b"RIFF")
+    binary = tmp_path / "eval-stream"
+    binary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "for a in sys.argv[1:]:\n"
+        "    if a.endswith('.wav'):\n"
+        "        print(json.dumps({'wav': a, 'mode': 'batch', 'text': 'Die Strasse kostet 5 €.', "
+        "'eval_count': 1, 'encoder_ms': 1.0, 'total_ms': 2.0, 'audio_s': 1.0, 'duty_pct': 0.5}))\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    items_legacy_lang = [
+        {"category": "lang_de", "name": "de0", "wav": str(de_wav), "ref": "Die Straße kostet 5 €.", "lang": "de"}
+    ]
+    rows = eq.run_eval(str(binary), "/model", "parakeet-coreml", "q8", ("batch",), items_legacy_lang)["batch"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["language"] == "de"
+    # Diacritic-preserving norm_wer_pct catches Straße -> Strasse (1/4 = 25%); open_asr_wer_pct folds ß -> ss (0%).
+    assert (row["wer_pct"], row["norm_wer_pct"], row["open_asr_wer_pct"]) == (25.0, 25.0, 0.0)
+    assert (row["ref_words"], row["norm_ref_words"], row["open_asr_ref_words"]) == (4, 4, 4)
+
+    # _rescored must ALSO respect legacy `lang` instead of silently falling back to English ITN.
+    rescored = eq._rescored(
+        [{"category": "lang_de", "name": "de0", "wav": str(de_wav), "lang": "de", "ref": "Mr. 5", "hyp": "mister five"}]
+    )
+    assert (rescored[0]["norm_sub"], rescored[0]["norm_ref_words"]) == (2, 2)
+    assert rescored[0]["open_asr_sub"] == 2
+
+    # format_wer_table quotes reference-word count N in the overall summary header.
+    summary = am.summarize(rows)
+    table = am.format_wer_table("cfg", summary)
+    assert "RefW: 4" in table and "OpenASR WER: 0.00%" in table
 
 
 def test_real_kokoro_closed_loop_transcripts_score_clean() -> None:

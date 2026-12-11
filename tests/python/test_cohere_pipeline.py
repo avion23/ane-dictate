@@ -820,3 +820,164 @@ def test_cohere_quality_gate_reads_summary_and_requires_matching_config(
             eval_mode="batch",
             artifacts_dir=tmp_path / "art_mismatch",
         )
+
+
+def _write_mixed_dtype_safetensors(
+    path: Path,
+    entries: list[tuple[str, str, tuple[int, ...], bytes]],
+    metadata: dict[str, str] | None = None,
+) -> None:
+    """Writes a safetensors file supporting F32, F16, BF16, and I64 raw payloads."""
+    header: dict[str, object] = {}
+    if metadata:
+        header["__metadata__"] = dict(metadata)
+    payload = bytearray()
+    for name, dtype, shape, raw in entries:
+        start = len(payload)
+        payload.extend(raw)
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [start, len(payload)]}
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + bytes(payload))
+
+
+def _f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
+    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    return (u32 >> 16).astype("<u2").tobytes()
+
+
+def test_cohere_pipeline_streams_checkpoint_without_full_load_and_handles_bf16(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tracemalloc
+
+    from ane_weights.cohere import pipeline as cohere_pipeline
+
+    rng = np.random.default_rng(20261211)
+    model_dir = tmp_path / "stream_model"
+    model_dir.mkdir()
+    hf_cfg = {
+        "model_type": "cohere_asr_v2",
+        "encoder_config": {
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "intermediate_size": 32,
+            "conv_kernel_size": 5,
+            "subsampling_factor": 8,
+            "subsampling_conv_channels": 16,
+            "num_mel_bins": 16,
+            "rms_norm_eps": 2.44140625e-10,
+            "rope_parameters": {"rope_theta": 10000.0},
+        },
+        "decoder_config": {
+            "vocab_size": 64,
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+        },
+        "alignment_head_config": {
+            "word_timestamp_layer": 1,
+            "vocab_size": 48,
+            "word_boundary_layer": 1,
+            "hidden_size": 16,
+            "kernel_size": 3,
+            "word_boundary_dilations": [1, 2, 4, 8],
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(hf_cfg), encoding="utf-8")
+
+    required_controls = [
+        "\u2581",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+    ]
+    vocab = {f"tok_{i}": i for i in range(64)}
+    for idx, tok in enumerate(required_controls):
+        vocab.pop(f"tok_{idx}")
+        vocab[tok] = idx
+    for i in range(48, 56):
+        vocab.pop(f"tok_{i}")
+        vocab[f"<|spltoken{i}|>"] = i
+    (model_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": vocab}, "added_tokens": []}), encoding="utf-8"
+    )
+
+    emb = rng.normal(0.0, 0.08, size=(64, 16)).astype(np.float32)
+    unused_dir = np.ones((16,), dtype=np.float32) / 4.0
+    for i in range(48, 56):
+        emb[i] = unused_dir * 0.04
+    for idx in range(len(required_controls)):
+        v = rng.normal(0.0, 0.1, size=(16,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        emb[idx] = v / np.linalg.norm(v) * 0.35
+
+    # Mix BF16 (embedding + L0 encoder), F16 (L1 encoder), F32, I64 (skipped), plus a large unreferenced
+    # decoder tensor (~16 MiB in F32) that Step 2 MUST NEVER load into RAM.
+    enc_bf16 = rng.normal(0.0, 0.05, size=(32, 16)).astype(np.float32)
+    enc_f16 = rng.normal(0.0, 0.05, size=(16, 16)).astype(np.float16)
+    huge_unused_dec = np.zeros((2048, 2048), dtype=np.float16)  # 8 MiB on disk, 16 MiB if materialized in FP32
+    st_path = model_dir / "model.stock.safetensors"
+    _write_mixed_dtype_safetensors(
+        st_path,
+        [
+            ("transf_decoder._decoder.embedding.token_embedding.weight", "BF16", emb.shape, _f32_to_bf16_bytes(emb)),
+            ("encoder.layers.0.feed_forward1.gate_proj.weight", "BF16", enc_bf16.shape, _f32_to_bf16_bytes(enc_bf16)),
+            ("encoder.layers.1.self_attn.linear_out.weight", "F16", enc_f16.shape, enc_f16.tobytes()),
+            ("encoder.layers.0.conv.batch_norm.num_batches_tracked", "I64", (1,), np.array([1], dtype="<i8").tobytes()),
+            (
+                "transf_decoder._decoder.layers.0.self_attn.q_proj.weight",
+                "F16",
+                huge_unused_dec.shape,
+                huge_unused_dec.tobytes(),
+            ),
+        ],
+        metadata={"residual_stream_scale": "64"},
+    )
+
+    # Dry-run must NEVER load the full exporter module or call load_raw_safetensors_f32.
+    def _forbid_exporter() -> object:
+        raise AssertionError("dry-run must stream checkpoint tensors without loading full exporter")
+
+    monkeypatch.setattr(cohere_pipeline, "_load_exporter_module", _forbid_exporter)
+
+    tracemalloc.start()
+    try:
+        rep = run_cohere_pipeline(model_dir, dry_run=True, allow_missing_fp8_scales=True)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert rep["passed"] is True
+    assert rep["weight_audit"]["vitality"]["checked_count"] == 20
+    # Peak Python heap must stay strictly below the 16 MiB unreferenced decoder tensor!
+    assert peak_bytes < 4 * 1024 * 1024, f"Step 2 materialized too much memory: {peak_bytes / (1024 * 1024):.2f} MiB"
+
+    # Non-finite BF16 tensor in streamed read must fail loudly.
+    bad_emb = emb.copy()
+    bad_emb[0, 0] = np.nan
+    bad_path = tmp_path / "nan_bf16.safetensors"
+    _write_mixed_dtype_safetensors(
+        bad_path,
+        [
+            (
+                "transf_decoder._decoder.embedding.token_embedding.weight",
+                "BF16",
+                bad_emb.shape,
+                _f32_to_bf16_bytes(bad_emb),
+            )
+        ],
+    )
+    with cohere_pipeline._StreamingSafetensorsF32(bad_path) as stream:
+        with pytest.raises(ValueError, match="Non-finite"):
+            _ = stream["transf_decoder._decoder.embedding.token_embedding.weight"]

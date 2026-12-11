@@ -176,7 +176,7 @@ _NUMBER_START = _ONES_VALUE.keys() | _TEEN_VALUE.keys() | _TENS_VALUE.keys()
 _SPOKEN_ZERO = ("oh", "zero")
 
 # Language codes scored with the English normalizer; every other code keeps its own orthography.
-_ENGLISH_LANGUAGES: frozenset[str | None] = frozenset({None, "en", "auto"})
+_ENGLISH_LANGUAGES: frozenset[str | None] = frozenset({None, "en"})
 # str.lower() maps "I" to "i" and dotted "İ" to "i" + U+0307; Turkish and Azerbaijani pair I/ı and İ/i instead.
 _TURKIC_LANGUAGES: frozenset[str] = frozenset({"tr", "az"})
 _TURKIC_CASE = str.maketrans({"I": "\u0131", "\u0130": "i"})
@@ -409,7 +409,7 @@ def _language_code(language: str | None) -> str | None:
 
 
 def is_english_language(language: str | None) -> bool:
-    """Whether `language` selects the English normalizer: ``None``, ``en`` (any region) or ``auto``."""
+    """Whether `language` selects the English normalizer: ``None`` or ``en`` (any region)."""
     return _language_code(language) in _ENGLISH_LANGUAGES
 
 
@@ -845,7 +845,7 @@ def normalize_asr_words(
 def normalize_open_asr_words(text: str, *, language: str | None = "en") -> list[str]:
     """Words as the Hugging Face OpenASR leaderboard normalizers of arXiv:2509.14128v2 section 6.1 compare them.
 
-    English (``None``, ``en``, ``auto``) is `normalize_asr_words`: numbers, abbreviations and currencies folded.
+    English (``None``, ``en``) is `normalize_asr_words`: numbers, abbreviations and currencies folded.
     Every other language gets the multilingual rule of that section, "replacing symbols and punctuation-like
     markers with spaces and mapping or stripping diacritics to their base forms": lower case, the letters NFKD
     cannot decompose folded (``ß`` -> ss, ``œ`` -> oe, ``æ`` -> ae, ``ø`` -> o, ``ł`` -> l, ``đ`` -> d, ``ı`` -> i),
@@ -1240,7 +1240,7 @@ def words_with_terminal_punct(text: str, *, lang: str = "en") -> list[tuple[str,
     if lang_key in ("de", "fr", "es", "it", "nl"):
         folded = re.sub(r"(?<=\d)\.(?=\d{3}(?!\d))", "", folded)
         folded = re.sub(r"(?<=\d),(?=\d)", f" {_EU_DEC_WORD[lang_key]} ", folded)
-    elif lang_key in ("en", "de+en", "auto"):
+    elif lang_key in ("en", "de+en"):
         folded = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", folded)
         folded = re.sub(
             r"([\$€£])(\d+)\.(\d{2})(?!\d)",
@@ -1522,6 +1522,10 @@ def score_row(
         "language": lang,
         "hyp": hyp_text,
         **counts,
+        "wer_pct": _ratio_pct(counts["sub"] + counts["del"] + counts["ins"], counts["ref_words"]),
+        "norm_wer_pct": _ratio_pct(
+            counts["norm_sub"] + counts["norm_del"] + counts["norm_ins"], counts["norm_ref_words"]
+        ),
         "open_asr_wer_pct": _ratio_pct(
             counts["open_asr_sub"] + counts["open_asr_del"] + counts["open_asr_ins"], counts["open_asr_ref_words"]
         ),
@@ -1789,6 +1793,7 @@ def format_wer_table(cfg: str, summary: dict[str, Any]) -> str:
         f"NonSpeech Words: {summary['nonspeech_hallucinated_words']} | "
         f"Clause Breaks: {summary['clause_mid_breaks']} | "
         f"OpenASR WER: {format_pct(summary['open_asr_speech_wer_pct'])} | "
+        f"RefW: {summary['speech_norm_ref_words']} | "
         f"1-word quantum: {format_pct(summary['one_word_quantum_pct'])}"
         + (f" | Pad waste: {format_pct(summary['padding_waste_pct'])}" if "padding_waste_pct" in summary else "")
         + " ===",

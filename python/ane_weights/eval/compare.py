@@ -72,68 +72,68 @@ def _clip_key(item: dict[str, Any], index: int) -> str:
     return f"{item.get('category', 'cat')}::idx_{index:04d}"
 
 
+_REFRESHED_SCORE_KEYS: tuple[str, ...] = (
+    "language",
+    "ref",
+    "hyp",
+    "ref_words",
+    "hyp_words",
+    "sub",
+    "del",
+    "ins",
+    "wer_pct",
+    "norm_ref_words",
+    "norm_hyp_words",
+    "norm_sub",
+    "norm_del",
+    "norm_ins",
+    "norm_wer_pct",
+    "open_asr_ref_words",
+    "open_asr_hyp_words",
+    "open_asr_sub",
+    "open_asr_del",
+    "open_asr_ins",
+    "open_asr_wer_pct",
+    "leaked_fillers",
+    "ref_chars",
+    "char_errors",
+    "norm_ref_chars",
+    "norm_char_errors",
+    "tech_ref",
+    "tech_hit",
+    "punct_ref",
+    "punct_hyp",
+    "punct_tp",
+    "aligned_punct_ref",
+    "aligned_punct_hyp",
+    "aligned_punct_tp",
+    "question_ref",
+    "question_hyp",
+    "question_tp",
+)
+
+
 def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
-    """Ensures legacy scored rows carry multilingual norm counts and aligned/question punctuation fields."""
+    """Re-scores a row through canonical diacritic-preserving `asr_metrics.score_row(..., language=)`."""
     ref_text = str(item.get("ref", ""))
     hyp_text = str(item.get("hyp", item.get("text", "")))
-    lang = str(item.get("lang") or item.get("language") or "en").strip() or "en"
-    ref_w = am.normalize_words(ref_text)
-    hyp_w = am.normalize_words(hyp_text)
-    s, d, ins = am.edit_ops(ref_w, hyp_w)
-    if lang in am.SUPPORTED_NORM_LANGUAGES:
-        norm_ref_w = am.normalize_asr_words(ref_text, lang=lang)
-        norm_hyp_w = am.normalize_asr_words(hyp_text, lang=lang)
-    else:
-        norm_ref_w = am.normalize_asr_words(ref_text, language=lang)
-        norm_hyp_w = am.normalize_asr_words(hyp_text, language=lang)
-    ns, nd, nins = am.edit_ops(norm_ref_w, norm_hyp_w)
-    oasr_ref_w = am.normalize_open_asr_words(ref_text, language=lang)
-    oasr_hyp_w = am.normalize_open_asr_words(hyp_text, language=lang)
-    os_, od, oins = am.edit_ops(oasr_ref_w, oasr_hyp_w)
-    ref_chars = " ".join(ref_w)
-    norm_ref_chars = " ".join(norm_ref_w)
-    c_err = am.char_distance(ref_chars, " ".join(hyp_w))
-    nc_err = am.char_distance(norm_ref_chars, " ".join(norm_hyp_w))
-    t_hit, t_ref = am.tech_recall_counts(ref_text, hyp_text)
-    p_tp, p_ref, p_hyp = am.punct_f1_counts(ref_text, hyp_text)
-    ap = am.aligned_punct_counts(ref_text, hyp_text, lang=lang)
-    ap_tp, ap_ref, ap_hyp = ap["all"]
-    q_tp, q_ref, q_hyp = ap["?"]
-    return {
-        **item,
+    lang = str(item.get("language") or item.get("lang") or "en").strip() or "en"
+    score_item = {
+        "category": item.get("category", "uncategorized"),
+        "wav": item.get("wav", ""),
         "ref": ref_text,
-        "hyp": hyp_text,
-        "ref_words": len(ref_w),
-        "hyp_words": len(hyp_w),
-        "sub": s,
-        "del": d,
-        "ins": ins,
-        "norm_ref_words": len(norm_ref_w),
-        "norm_hyp_words": len(norm_hyp_w),
-        "norm_sub": ns,
-        "norm_del": nd,
-        "norm_ins": nins,
-        "open_asr_ref_words": len(oasr_ref_w),
-        "open_asr_hyp_words": len(oasr_hyp_w),
-        "open_asr_sub": os_,
-        "open_asr_del": od,
-        "open_asr_ins": oins,
-        "ref_chars": len(ref_chars),
-        "char_errors": c_err,
-        "norm_ref_chars": len(norm_ref_chars),
-        "norm_char_errors": nc_err,
-        "tech_ref": t_ref,
-        "tech_hit": t_hit,
-        "punct_ref": p_ref,
-        "punct_hyp": p_hyp,
-        "punct_tp": p_tp,
-        "aligned_punct_ref": ap_ref,
-        "aligned_punct_hyp": ap_hyp,
-        "aligned_punct_tp": ap_tp,
-        "question_ref": q_ref,
-        "question_hyp": q_hyp,
-        "question_tp": q_tp,
     }
+    score_in = {
+        "wav": item.get("wav", ""),
+        "text": hyp_text,
+        "eval_count": item.get("eval_count", 0),
+        "encoder_ms": item.get("encoder_ms", 0.0),
+        "total_ms": item.get("total_ms", 0.0),
+        "audio_s": item.get("audio_s", 0.0),
+        "duty_pct": item.get("duty_pct", 0.0),
+    }
+    scored = am.score_row(score_item, score_in, mid_break_categories=(), language=lang)
+    return {**item, **{k: scored[k] for k in _REFRESHED_SCORE_KEYS}}
 
 
 def _calibration_from_items(items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -233,16 +233,29 @@ def compare_scored_items(
     oasr_err_b = _arr(sp_b, "open_asr_sub") + _arr(sp_b, "open_asr_del") + _arr(sp_b, "open_asr_ins")
     oasr_ref_a, oasr_ref_b = _arr(sp_a, "open_asr_ref_words"), _arr(sp_b, "open_asr_ref_words")
 
+    raw_ref_n = int(np.sum(raw_ref_a))
+    norm_ref_n = int(np.sum(norm_ref_a))
+    oasr_ref_n = int(np.sum(oasr_ref_a))
+
     metrics: dict[str, Any] = {
-        "raw_wer_pct": st.paired_ratio_bootstrap(
-            raw_err_a, raw_ref_a, raw_err_b, raw_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed
-        ),
-        "norm_wer_pct": st.paired_ratio_bootstrap(
-            norm_err_a, norm_ref_a, norm_err_b, norm_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed + 10
-        ),
-        "open_asr_wer_pct": st.paired_ratio_bootstrap(
-            oasr_err_a, oasr_ref_a, oasr_err_b, oasr_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed + 15
-        ),
+        "raw_wer_pct": {
+            "ref_words": raw_ref_n,
+            **st.paired_ratio_bootstrap(
+                raw_err_a, raw_ref_a, raw_err_b, raw_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed
+            ),
+        },
+        "norm_wer_pct": {
+            "ref_words": norm_ref_n,
+            **st.paired_ratio_bootstrap(
+                norm_err_a, norm_ref_a, norm_err_b, norm_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed + 10
+            ),
+        },
+        "open_asr_wer_pct": {
+            "ref_words": oasr_ref_n,
+            **st.paired_ratio_bootstrap(
+                oasr_err_a, oasr_ref_a, oasr_err_b, oasr_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed + 15
+            ),
+        },
         "norm_cer_pct": st.paired_ratio_bootstrap(
             _arr(sp_a, "norm_char_errors"),
             _arr(sp_a, "norm_ref_chars"),
@@ -343,15 +356,24 @@ def compare_scored_items(
             n_resamples=min(n_resamples, 5000),
             seed=seed + 100 + c_idx,
         )
+        raw_ref_c = int(np.sum(raw_ref_a[c_pos]))
+        norm_ref_c = int(np.sum(norm_ref_a[c_pos]))
+        oasr_ref_c = int(np.sum(oasr_ref_a[c_pos]))
         p_c = boot_c["p_value"]
         slice_pvals.append(p_c)
         slices_raw.append(
             {
                 "slice": cat,
                 "n_utterances": len(c_pos),
-                "norm_ref_words": int(np.sum(norm_ref_a[c_pos])),
+                "ref_words": raw_ref_c,
+                "wer_a_pct": (100.0 * float(np.sum(raw_err_a[c_pos])) / raw_ref_c) if raw_ref_c else None,
+                "wer_b_pct": (100.0 * float(np.sum(raw_err_b[c_pos])) / raw_ref_c) if raw_ref_c else None,
+                "norm_ref_words": norm_ref_c,
                 "norm_wer_a_pct": boot_c["estimate_a"],
                 "norm_wer_b_pct": boot_c["estimate_b"],
+                "open_asr_ref_words": oasr_ref_c,
+                "open_asr_wer_a_pct": (100.0 * float(np.sum(oasr_err_a[c_pos])) / oasr_ref_c) if oasr_ref_c else None,
+                "open_asr_wer_b_pct": (100.0 * float(np.sum(oasr_err_b[c_pos])) / oasr_ref_c) if oasr_ref_c else None,
                 "delta_pct": boot_c["delta"],
                 "ci_bca": boot_c["ci_bca"],
                 "p_value": p_c,
@@ -415,6 +437,7 @@ def compare_scored_items(
         "shared_clips": len(shared_keys),
         "speech_clips": len(sp_a),
         "nonspeech_clips": len(nonspeech_idx),
+        "ref_words": {"raw": raw_ref_n, "norm": norm_ref_n, "open_asr": oasr_ref_n},
         "metrics": compact_metrics,
         "utterance_tests": {
             "mapsswe_norm_errors": mapsswe,
@@ -455,8 +478,8 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         f"\n=== Paired Statistical Comparison: {report['label_a']} (A) vs {report['label_b']} (B) "
         f"| Speech Clips: {report['speech_clips']} | NonSpeech: {report['nonspeech_clips']} "
         f"| Gate: {'PASS' if report['gate']['passed'] else 'FAIL'} ===",
-        "| Metric | A | B | Delta (B - A) | 95% BCa CI | Sign-Flip p |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| Metric | N | A | B | Delta (B - A) | 95% BCa CI | Sign-Flip p |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     metric_labels = (
         ("raw_wer_pct", "Raw WER %", "%"),
@@ -472,13 +495,14 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         m = report["metrics"][key]
         if m["estimate_a"] is None:
             continue
+        n_cell = str(m["ref_words"]) if m.get("ref_words") is not None else "-"
         p_tag = (
             f"{m['p_value']:.4f}{'*' if m['p_value'] < report['alpha'] else ''}"
             if m["p_value"] is not None
             else "n/a"
         )
         lines.append(
-            f"| {title} | {_f(m['estimate_a'], 2, suf)} | {_f(m['estimate_b'], 2, suf)} | "
+            f"| {title} | {n_cell} | {_f(m['estimate_a'], 2, suf)} | {_f(m['estimate_b'], 2, suf)} | "
             f"{m['delta']:+.2f}{suf} | {_ci(m['ci_bca'], 2, suf)} | {p_tag} |"
         )
 
@@ -487,11 +511,11 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         mm = lat["mean_ms"]
         pm = lat["p90_ms"]
         lines.append(
-            f"| Live Mean Lag | {_f(mm['estimate_a'], 1, ' ms')} | {_f(mm['estimate_b'], 1, ' ms')} | "
+            f"| Live Mean Lag | - | {_f(mm['estimate_a'], 1, ' ms')} | {_f(mm['estimate_b'], 1, ' ms')} | "
             f"{mm['delta']:+.1f} ms | {_ci(mm['ci_bca'], 1, ' ms')} | {mm['p_value']:.4f} |"
         )
         lines.append(
-            f"| Live p90 Lag | {_f(pm['estimate_a'], 1, ' ms')} | {_f(pm['estimate_b'], 1, ' ms')} | "
+            f"| Live p90 Lag | - | {_f(pm['estimate_a'], 1, ' ms')} | {_f(pm['estimate_b'], 1, ' ms')} | "
             f"{pm['delta']:+.1f} ms | {_ci(pm['ci_percentile'], 1, ' ms')} | {pm['p_value']:.4f} |"
         )
 
@@ -527,14 +551,19 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
 
     if report["slices"]:
         lines.append("  [Slices with Benjamini-Hochberg FDR]")
-        lines.append("  | Slice | Clips | NormWER A | NormWER B | Delta | raw p | BH q | Holm p |")
-        lines.append("  |---|---:|---:|---:|---:|---:|---:|---:|")
+        lines.append(
+            "  | Slice | Clips | RefW | RawWER A/B | NormWER A | NormWER B | OpenASR A/B | "
+            "Delta | raw p | BH q | Holm p |"
+        )
+        lines.append("  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for s in report["slices"]:
             if s["norm_wer_a_pct"] is None:
                 continue
+            raw_pair = f"{_f(s.get('wer_a_pct'), 2, '%')}/{_f(s.get('wer_b_pct'), 2, '%')}"
+            oasr_pair = f"{_f(s.get('open_asr_wer_a_pct'), 2, '%')}/{_f(s.get('open_asr_wer_b_pct'), 2, '%')}"
             lines.append(
-                f"  | {s['slice']} | {s['n_utterances']} | {s['norm_wer_a_pct']:.2f}% | "
-                f"{s['norm_wer_b_pct']:.2f}% | {s['delta_pct']:+.2f}% | "
+                f"  | {s['slice']} | {s['n_utterances']} | {s['norm_ref_words']} | {raw_pair} | "
+                f"{s['norm_wer_a_pct']:.2f}% | {s['norm_wer_b_pct']:.2f}% | {oasr_pair} | {s['delta_pct']:+.2f}% | "
                 f"{_f(s['p_value'], 4)} | {_f(s['bh_q_value'], 4)} | {_f(s['holm_p_value'], 4)} |"
             )
 

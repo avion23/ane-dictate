@@ -14,7 +14,6 @@ Drives an explicit, introspectable FSM from an immutable `model.stock.safetensor
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import json
 import math
@@ -27,15 +26,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
+from safetensors import safe_open
 
 from ane_weights.cohere.baseline import inspect_cohere_checkpoint
 from ane_weights.cohere.hf_bundle import (
@@ -266,6 +266,77 @@ class _RssStageTracker:
             "peak_children_rss_mib": round(peak_child / (1024 * 1024), 1),
             "stages": list(self._stages),
         }
+
+
+class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
+    """Lazy, zero-cache single-tensor `Mapping[str, np.ndarray]` over a safetensors checkpoint.
+
+    Reads only header metadata on open; each ``weights[key]`` materializes a single FP32 tensor (via
+    ``safetensors.safe_open`` for native NumPy dtypes and bounded byte-slice seeks for BF16) and drops it
+    as soon as the caller releases the reference, bounding Step 2 RAM to O(largest single op) (~40-64 MiB)
+    instead of loading an entire 2.0B checkpoint (~8-12 GiB in FP32).
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = Path(path)
+        header, data_offset = read_safetensors_header(self._path)
+        file_size = self._path.stat().st_size
+        self._data_offset = data_offset
+        self._entries: dict[str, tuple[str, tuple[int, ...], int, int]] = {}
+        for key, info in header.items():
+            if key == "__metadata__":
+                continue
+            dtype = str(info["dtype"])
+            if dtype == "I64":
+                continue
+            shape = tuple(int(d) for d in info["shape"])
+            s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+            if s < 0 or e < s or data_offset + e > file_size:
+                raise ValueError(f"{self._path}: invalid data_offsets [{s}, {e}] for tensor {key}")
+            self._entries[key] = (dtype, shape, s, e)
+        self._safe_handle: Any = None
+        self._raw_file: BinaryIO | None = None
+
+    def __enter__(self) -> _StreamingSafetensorsF32:
+        self._safe_handle = safe_open(str(self._path), framework="numpy")
+        self._raw_file = self._path.open("rb")
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._raw_file is not None:
+            self._raw_file.close()
+            self._raw_file = None
+        if self._safe_handle is not None:
+            self._safe_handle.__exit__(None, None, None)
+            self._safe_handle = None
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._entries
+
+    def __getitem__(self, key: str) -> np.ndarray:
+        if self._safe_handle is None or self._raw_file is None:
+            raise RuntimeError("_StreamingSafetensorsF32 must be entered as a context manager before reading tensors")
+        dtype, shape, s, e = self._entries[key]
+        if dtype == "BF16":
+            self._raw_file.seek(self._data_offset + s)
+            raw = self._raw_file.read(e - s)
+            if len(raw) != e - s:
+                raise ValueError(f"{self._path}: short read for BF16 tensor {key}")
+            u16 = np.frombuffer(raw, dtype="<u2")
+            arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
+        elif dtype in ("F16", "F32"):
+            arr = np.asarray(self._safe_handle.get_tensor(key), dtype=np.float32)
+        else:
+            raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Non-finite values in checkpoint tensor {key}")
+        return arr
 
 
 def _load_fp8_scales_safetensors(path: Path) -> dict[str, float]:
@@ -1055,7 +1126,7 @@ def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
     if not isinstance(files, dict):
         return
     rel = file_path.relative_to(bundle_dir).as_posix()
-    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    digest = sha256_file(file_path)
     files[rel] = {"bytes": file_path.stat().st_size, "sha256": digest}
     manifest["files"] = dict(sorted(files.items()))
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -1272,26 +1343,27 @@ def run_cohere_pipeline(
         fsm.dispatch(CoherePipelineEvent.STOCK_OK)
 
         # Step 2: Control-token vitality (norm + unused spltoken centroid cosine) + 3-tier outlier/rank-1 audit.
+        # Stream per-tensor via `_StreamingSafetensorsF32` (never materialize the full multi-GB checkpoint).
         fp8_file = model_dir / "fp8_scales.safetensors"
         if not fp8_file.is_file() and not allow_missing_fp8_scales:
             raise FileNotFoundError(
                 f"fp8_scales.safetensors not found in {model_dir} "
                 "(required to enforce the ANE Q8 fp8 < 150 MAC law; pass --allow-missing-fp8-scales to opt out)"
             )
-        exporter = _load_exporter_module()
-        weights, _ = exporter.load_raw_safetensors_f32(audit.checkpoint)
-        fp8_scales = exporter.load_optional_fp8_scales(model_dir) if fp8_file.is_file() else {}
+        fp8_scales = _load_fp8_scales_safetensors(fp8_file) if fp8_file.is_file() else {}
         pieces, control_ids = _parse_tokenizer_control_ids(model_dir, audit.config)
-        emb_w = weights["transf_decoder._decoder.embedding.token_embedding.weight"]
-        vitality = validate_control_token_vitality(emb_w, control_ids, pieces=pieces)
-        q4_plan = build_encoder_q4_protection_plan(
-            audit.config,
-            weights,
-            fp8_scales,
-            precision=precision,
-            layer_start=0,
-            layer_end=audit.config.enc_layers,
-        )
+        with _StreamingSafetensorsF32(audit.checkpoint) as weights:
+            emb_w = weights["transf_decoder._decoder.embedding.token_embedding.weight"]
+            vitality = validate_control_token_vitality(emb_w, control_ids, pieces=pieces)
+            del emb_w
+            q4_plan = build_encoder_q4_protection_plan(
+                audit.config,
+                weights,
+                fp8_scales,
+                precision=precision,
+                layer_start=0,
+                layer_end=audit.config.enc_layers,
+            )
         n_fp16 = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.FP16)
         n_q8 = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.Q8_CHANNEL)
         report["weight_audit"] = {
@@ -1318,11 +1390,10 @@ def run_cohere_pipeline(
             return report
 
         fsm.dispatch(CoherePipelineEvent.AUDIT_OK)
-        # Release the 8 GB FP32 weight map before export_cohere_bundle loads its own copy.
-        del weights, emb_w
         rss.mark("weights_released")
 
         # Step 3: Export into isolated staging directory (never mutates target_out_dir before gates pass).
+        exporter = _load_exporter_module()
         resolved_out.parent.mkdir(parents=True, exist_ok=True)
         staging_parent = Path(tempfile.mkdtemp(prefix=f"cohere_pipe_{os.getpid()}_", dir=str(resolved_out.parent)))
         staging_bundle = staging_parent / f"coreml_{precision}"
