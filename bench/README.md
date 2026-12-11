@@ -7,15 +7,16 @@ End-to-end daemon latency, memory RSS/peak-footprint, warm-boot, and word-error-
 Unit tests alone do not catch warm-boot regressions, ANE fallback to CPU/GPU, RSS spikes, or silence/hallucination transcripts on the real multi-process daemon binary.
 
 ## How
-- **Default workload:** Synthesizes `short_en` (`~5.63 s`) and `long_en` (`~17.93 s`) spoken WAV clips via macOS `say` plus a 2.0 s `-46 dBFS` Gaussian `room_noise.wav`.
-- **Execution & assertions:** Starts `ane-dictate serve --no-hotkey`, executes `warmups + runs` (default `2 + 10`) `TRANSCRIBE <wav> auto` socket requests, asserts normalized `word_error_rate <= MAX_BENCH_WER` (`0.15`) on spoken clips (never weak `len(text) > 20` checks!) and empty output (`"OK"`) on room noise.
+- **Default workload:** Synthesizes `short_en` (`~5.6 s`) and `long_en` (`~17.9 s`) spoken WAV clips via macOS `say` plus a 2.0 s `-46 dBFS` Gaussian `room_noise.wav`.
+- **Execution & assertions:** Starts `ane-dictate serve --no-hotkey`, executes `warmups + runs` (default `2 + 10`) `TRANSCRIBE <wav> auto` socket requests across `cohere-coreml`, `parakeet-coreml`, `parakeet-ane`, `parakeet-mlx`, or `whistle`, asserts normalized `word_error_rate <= MAX_BENCH_WER` (`0.15`) on spoken clips (never weak `len(text) > 20` checks!) and empty output (`"OK"`) on room noise.
 - **`--multilingual`:** Tests English, German (`say_de`), and French (`say_fr`) phrases against installed system voices, failing loudly if requested voices are missing.
-- **Measured Apple M4 Max baseline (Dec 2026):**
-  - `parakeet-coreml q4` (default): `17.4 ms` short / `59.5 ms` long (`0.0%` WER), `82–106 ms` warm load, `152–161 MB` RSS.
-  - `parakeet-coreml q8`: `15.6 ms` short / `53.7 ms` long (`0.0%` WER), `92–107 ms` warm load, `143 MB` RSS.
-  - `parakeet-ane q8`: `16.5 ms` short / `57.1 ms` long (`0.0%` WER), `~12.1 s` cold load, `1.42 GB` RSS.
+- **Measured Apple M4 Max baseline (see [README](../README.md#benchmarks)):**
+  - `cohere-coreml q8` (`2.0B`): `64.85 ms` short / `290.5 ms` long (`0.0%` WER), `192 ms` warm load, `282 MB` peak.
+  - `cohere-coreml q4` (`2.0B`): `99.3 ms` short / `295.2 ms` long (`0.0%` WER), `194 ms` warm load, `287 MB` peak.
+  - `parakeet-coreml q4` (default): `16.6–18.2 ms` short / `52.1 ms` long (`0.0%` WER), `87–114 ms` warm load, `164–174 MB` peak.
+  - `parakeet-ane q8`: `16.5 ms` short / `57.1 ms` long (`0.0%` WER), `12.1–12.3 s` compile, `1.42 GB` peak.
 
 ## Constraints & Invariants
-- **Prefix-cache caveat:** Repeating identical WAV requests within a single warm daemon warms the autoregressive LSTM predictor prefix cache, making decoder times reflect steady-state cached prefixes.
+- **Prefix-cache caveat:** Repeating identical WAV requests within a single warm daemon warms the autoregressive predictor prefix cache, making decoder times reflect steady-state cached prefixes.
 - **Strict regression gate:** Supports `--json` output and `--baseline <file> --max-regression-pct <pct>` for CI/release comparisons.
-- **Streaming timing contract:** Pair with `eval-stream` (`live_tick_ms = 100 ms`, documented consistently in `python/ane_weights/eval/quality.py`).
+- **Streaming timing contract:** Pair with `eval-stream` (`live_tick_ms = 80 ms`, matching `src/core/audio_constants.hpp`).

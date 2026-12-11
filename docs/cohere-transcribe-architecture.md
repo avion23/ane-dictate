@@ -41,7 +41,7 @@ The deployed `coreml_q4` bundles ship **zero dead `aux_ctc` weights** and **zero
 
 ---
 
-## 3. Five Mechanical "Eternal Law" Gates & `ane-weights cohere-pipeline`
+## 3. Five Mechanical Promotion Gates & `ane-weights cohere-pipeline`
 
 All Cohere re-exports run through [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py), an explicit introspectable FSM (`CoherePipelineFSM`) that stages into a temporary directory and atomically promotes `--out` **only** when every gate passes (leaving existing bundles untouched on failure):
 
@@ -72,7 +72,7 @@ uv run ane-weights cohere-pipeline \
 
 ## 4. Measured Hardware Results (2026-12-11)
 
-| Platform & Model | Bundle (`q4`) | `cpu_head_v2` | ANE Ops | Warm Load | Inference Latency (`WER`) |
+| Platform & Model | Bundle Size | `cpu_head_v2` | ANE Ops | Warm Load | Inference Latency (`WER`) |
 |---|---:|---:|---:|---:|---|
 | **M4 Max — `cohere-nano` `q4`** (`24L`) | `292.6 MiB` | `84.8 MiB` | `2,240 / 2,240` (`100%`) | `89 ms` | `short_en` `43.0 ms`, `long_en` `132.4 ms`, `Peak 178 MB`; 67-clip SNR-sweep **`6.38%`** (`0` nonspeech) |
 | **M4 Max — `cohere` `2.0B q4`** (`48L`, `3×16L`, `FP16=15`) | `1,275.6 MiB` | `159.1 MiB` | `5,439 / 5,439` (`100%`) | `194 ms` | `short_en` `99.3 ms`, `long_en` `295.2 ms`, `Peak 287 MB`; 67-clip SNR-sweep **`5.07%`** (`0` nonspeech) |

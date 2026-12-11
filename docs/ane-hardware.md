@@ -25,7 +25,7 @@ Application (CoreML / Private _ANEClient)
 ```
 
 * **`aned` isolation:** Only `aned` communicates directly with the ANE kernel driver (`H11ANE` / `H1xANE`). Under CoreML, `aned` caches compiled E5 artifacts on disk and maps constant weights in the daemon process rather than the caller's RSS.
-* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries, memory tiles, and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 112}` ([`common.hpp`](../src/asr/parakeet/common.hpp), [`parakeet_coreml.py`](../export/parakeet_coreml.py)).
+* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries, memory tiles, and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 64, 112}` ([`common.hpp`](../src/asr/parakeet/common.hpp), [`parakeet_coreml.py`](../export/parakeet_coreml.py)).
 
 ### 1.2 Compute Tiles, Planar Engine & On-Chip SRAM Scratchpad
 
@@ -44,6 +44,7 @@ For Parakeet TDT's 8-head (`H = 8`, `D = 128`) relative-position multi-head atte
 | Chunk Bucket | `scores` Shape (`fp16`) | `scores` Size | `bd_full` Shape (`fp16`) | `bd_full` Size | SRAM Residency (`~2 MB` baseline) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `T = 32` | `[1, 8, 32, 32]` | `16,384 B` (`16 KiB`) | `[1, 8, 32, 63]` | `32,256 B` (`31.5 KiB`) | Resident |
+| `T = 64` | `[1, 8, 64, 64]` | `65,536 B` (`64 KiB`) | `[1, 8, 64, 127]` | `130,048 B` (`127 KiB`) | Resident |
 | `T = 112` | `[1, 8, 112, 112]` | `200,704 B` (`196 KiB`) | `[1, 8, 112, 223]` | `399,616 B` (`~390.25 KiB`) | Resident (`<< 2 MB`) |
 | `T = 264` | `[1, 8, 264, 264]` | `1,115,136 B` (`~1.06 MiB`) | `[1, 8, 264, 527]` | `2,226,048 B` (`~2.12 MiB`) | **Spills to DRAM** (`> 2 MB` cliff) |
 
@@ -73,7 +74,7 @@ Every ANE dispatch incurs a fixed software/firmware round-trip floor of **`~0.19
 | Cold idle wake (`> 5 s` idle power-gating) | **`~260 ms`** |
 
 **Architecture implication in `ane-dictate`:**
-* **Fused Encoder on ANE:** All `24` FastConformer encoder blocks (`9`-tap depthwise convolution, `KERNEL = 9` + RelPos MHA + twin SwiGLU FFNs + LayerNorms) plus the encoder projection **`joint.enc`** (`Linear(1024 -> 640)`) are fused into a **single monolithic ANE dispatch** per audio window (`T = 32` for short commands `<= 2.56 s`, `T = 112` for chunks `<= 8.8 s`). One dispatch pays the `~0.19 ms` overhead once instead of per-layer (`24 × ~0.19 ms` would add `~4.6 ms` of empty firmware overhead before touching a single MAC).
+* **Fused Encoder on ANE:** All `24` FastConformer encoder blocks (`9`-tap depthwise convolution, `KERNEL = 9` + RelPos MHA + twin SwiGLU FFNs + LayerNorms) plus the encoder projection **`joint.enc`** (`Linear(1024 -> 640)`) are fused into a **single monolithic ANE dispatch** per audio window (`T ∈ {32, 64, 112}` covering `<= 2.56 s`, `<= 5.12 s`, and `<= 8.8 s` chunks). One dispatch pays the `~0.19 ms` overhead once instead of per-layer (`24 × ~0.19 ms` would add `~4.6 ms` of empty firmware overhead before touching a single MAC).
 * **Autoregressive Decoder on P-Core L2 NEON (`int8_gemv.cpp`):** The 2-layer TDT LSTM predictor (`pred_dim = 640`), joint summation, and output vocabulary classifier (`joint_dim = 640`, `vocab = 8,192`) run step-by-step at `batch = 1`. CoreML cannot execute `LSTM` / `GRU` ops on ANE without inserting CPU graph splits (paying host synchronization + `~0.19 ms` ANE re-entry per token), and an `M = 1` autoregressive GEMV is DRAM/cache-latency bound rather than compute-bound. Instead, [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) executes quantized `int8` GEMV with ARM NEON `vdotq_s32` (`SDOT`) across `1..6` P-core threads (`hw.perflevel0.physicalcpu`), keeping the decoder resident in P-core L2 cache with sub-millisecond per-step latency.
 
 ---
@@ -307,7 +308,7 @@ Live `_ANECompiler` probes on M4 Max established exact accept/reject boundaries 
 
 ### 4.3 Graph Layout & Planner Legalization Rules
 
-To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0 + Stage 1 (`algebraic_gauges_only`) + Stage 4 + Stage 5 (`ane_ste_distill` Stage 2 rolled back in Stage 3), `--fast-ane` `ln_guard=all`, or `2,093 / 2,093` standard `tanh` ops for `q8`/`q4` in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
+To achieve **100% ANE placement** (`2,126 / 2,126` ops in the weight-shared 3-bucket `parakeet-coreml:q4` bundle with `tanh`-based activations and all LayerNorms peak-guarded in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
 
 * **Channel-major 4D `[1, C, 1, T]` layout:** Express linear projections as `1×1` `conv` over `[1, C, 1, T]` rather than trailing-axis `linear` / `matmul` operations, keeping the `C` axis aligned with the ANE compute core channel dimension and eliminating inter-layer transposes.
 * **Zero-transpose `[1, H, D, T]` RelPos MHA:** Both query/key/value projections (`[1, 8, 128, T]`) and constant-folded relative-position projections (`linear_pos` pre-folded into `[1, 8, 128, 2T-1]`) operate in `[1, H, D, T]` layout so multi-head attention runs end-to-end without shape permutations around every `matmul`.
@@ -322,27 +323,19 @@ To achieve **100% ANE placement** (`1,729 / 1,729` ops with Stage 0 + Stage 1 (`
 
 `ane-dictate` includes both a public App-Store-legal CoreML backend ([`parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm)) and a direct private-framework `_ANEClient` backend ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) sharing identical MIL numerics safeguards:
 
-| Metric / Property | `parakeet-coreml` (`q8` / `q4`) | `parakeet-ane` (`_ANEClient` / `_ANEInMemoryModel`) |
+| Metric / Property | `parakeet-coreml` (`q4` default, 3-bucket) | `parakeet-ane` (`_ANEClient` / `_ANEInMemoryModel`) |
 | :--- | :--- | :--- |
 | **Framework & API** | Public `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`) | Private `AppleNeuralEngine.framework` (`_ANEClient`) |
-| **`MLComputePlan` ANE Placement** | **`1,729 / 1,729`** (`--fast-ane` `ln_guard=all`) / **`2,093 / 2,093`** (`q8`, `q4`) | Native MIL compiled directly to ANE |
-| **Warm Load Latency** | **`84–107 ms`** warm on M4 Max (`88–107 ms` `q8`, `84–102 ms` `q4`; cold CoreML compile cached on disk, `6.3 s` measured on `q4` recompile) | **`~12.1–12.3 s`** per process start (`12,089–12,301 ms` on M4 Max; no persistent cross-process cache for in-memory MIL) |
-| **Encoder Forward (`q8`, M4 Max)** | **`12.50 ms`** (`5.63 s` clip; `15.60 ms` total), **`36.90 ms`** (`17.93 s` clip; `53.70 ms` total) | **`13.45 ms`** (`5.63 s` clip; `16.50 ms` total), **`40.45 ms`** (`17.93 s` clip; `57.10 ms` total) |
-| **Host Process RSS** | **`141–145 MB`** RSS (`132–135 MB` peak on M4 Max; `q8`: `141–144 MB`, `q4`: `143–145 MB`; weights reside in `aned`) | **`~1.42 GB`** (`1,409–1,412 MB` peak / `1,418–1,420 MB` RSS; in-memory MIL + weight staging in caller address space) |
+| **`MLComputePlan` ANE Placement** | **`2,126 / 2,126`** (`100%` ANE) | Native MIL compiled directly to ANE |
+| **Warm Load Latency** | **`87–114 ms`** warm on M4 Max (cold CoreML compile cached on disk) | **`~12.1–12.3 s`** per process start (no persistent cross-process cache for in-memory MIL) |
+| **End-to-End Batch Latency (M4 Max)** | **`16.6–18.2 ms`** (`5.6 s` `short_en`), **`52.1 ms`** (`17.9 s` `long_en`) | **`16.5 ms`** (`5.6 s` `short_en`), **`57.1 ms`** (`17.9 s` `long_en`) |
+| **Host Process Peak Footprint** | **`164–174 MB`** (`aned` maps constant weights outside caller RSS) | **`1.42 GB`** (in-memory MIL + weight staging in caller address space) |
 | **Concurrency / Multi-Process Lock** | Managed transparently by `aned` | `.ane-native.lock` (`O_EXLOCK \| O_NONBLOCK`) per program hash under `_CS_DARWIN_USER_TEMP_DIR` |
-| **App Store & iOS Status** | **App-Store-legal**; works on macOS and iOS host apps | **Blocked** by App Store Guideline 2.5.1 (private APIs) & missing iOS `aned` sandbox entitlements |
+| **App Store & iOS Status** | **App-Store-legal**; works on macOS and iOS host apps via `src/ffi/dictate_ffi.h` | **Blocked** by App Store Guideline 2.5.1 (private APIs) & missing iOS `aned` sandbox entitlements |
 
-### 5.2 iOS / iPadOS Memory Limits, Extension Architecture & Physical A16 Telemetry
+### 5.2 iOS / iPadOS Memory Limits & Extension Architecture
 
-Although CoreML `q4`/`q8` keeps host-app RSS around `141–145 MB` via `aned` weight sharing (`141–151 MB` measured peak on iPhone 14 Pro Max), iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process. The proprietary App Store host app lives in `ane-dictate-ios`, which consumes this repository as a git submodule.
-
-Measured on **iPhone 14 Pro Max (`A16 ANE`, `16` cores, `Q8` `1,729`-op Stage 0/1/4/5 bundle):**
-
-| Benchmark Mode | Workload | Latency / Throughput | ANE Plan / Memory / Thermal |
-| :--- | :--- | :--- | :--- |
-| **Streaming E2E** (`--mode stream`) | `clean_sample_en` (`5.855 s`, `100 ms` ticks) | Enc `p50 16.8 ms` / `p95 17.6 ms`, `stop_ms / last_word_lag_ms 30.5 ms`, `RTFx 4.21` | `1,729/1,729` (`100%` ANE), `151 MB` peak RSS, `nominal -> nominal` |
-| **Streaming Pause-Resume** (`--mode stream`) | `pause_resume_en` (`14.21 s`, `+2.5 s` silence) | Enc `p50 17.0 ms` / `p95 17.7 ms`, `32.0 ms` stop lag, `112/143` active ticks, `RTFx 4.91` | Clean pause-resume recovery (`0` silence wakes) |
-| **Thermal Endurance** (`--mode endurance`, `30 s`) | `896` measured runs on `5.855 s` clip (`0` failures) | Wall `p50 33.8 ms` / `p95 35.7 ms` / `max 38.7 ms`, **`RTFx 174.83×`**, drift `1.053` | Warm reload `124.3 ms`, `141 MB` peak RSS, `nominal -> fair`, `WER 0.0%` |
+Although CoreML `q4` keeps host-app inference memory low via `aned` weight sharing (`164.4 MB` steady inference footprint on iPhone 14 Pro Max `A16` for `parakeet-coreml:q4`, `0` Jetsam crashes for `cohere-coreml` `2.0B q4` with sequential cold-compile stage release), iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process.
 
 ### 5.3 ANE Sharing Etiquette & QoS Scheduling
 
@@ -381,15 +374,15 @@ uv run ane-weights audit-ane \
 
 ### 6.3 CoreML ANE Bundle Export & `MLComputePlan` Inspection
 
-Exports one CoreML encoder (`q8` or `q4`) that takes `T ∈ {32, 112}` as enumerated shapes, runs `coremlcompiler`, and verifies `100%` ANE placement via `MLComputePlan`. An ML Program allows enumerated shapes on one input only, so the features and the two masks travel as the channels of a single `packed` input `[1, 1026, 1, T]`; the `T = 32` relative-position table is the middle of the `T = 112` one and is cut out by the input length. The backend loads the model once per length: one instance switched between lengths recompiles on every switch (`~35 ms` on M4 Max against a `13 ms` pass). On iOS it loads the large bucket alone (`CoreMLBuckets::large_only`), from `encoder_t112.mlmodelc` where the bundle has one: the first load of a model compiles it for the ANE, one model at a time (`~6.5 s` and `650 MB` in `ANECompilerService` per fixed-shape `q8` model on M4 Max), so the first start is `7.0 s` for `encoder_t112` alone against `12.5–13.5 s` for the pair or for the shared model, which is compiled for both lengths in any case; short windows then cost a `12 ms` pass instead of `6 ms`. `--buckets separate` writes the fixed-shape pair `encoder_t32` / `encoder_t112` instead.
+Exports one CoreML encoder (`q8` or `q4`) that takes `T ∈ {32, 64, 112}` as enumerated shapes, runs `coremlcompiler`, and verifies `100%` ANE placement via `MLComputePlan`. An ML Program allows enumerated shapes on one input only, so the features and the two masks travel as the channels of a single `packed` input `[1, 1026, 1, T]`; the `T = 32` and `T = 64` relative-position tables are the middle slices of the `T = 112` table cut out by the input length. The backend loads the model once per length: one instance switched between lengths recompiles on every switch (`~35 ms` on M4 Max against a `13 ms` pass). On iOS it loads the large bucket alone (`CoreMLBuckets::large_only`), from `encoder_t112.mlmodelc` where the bundle has one: the first load of a model compiles it for the ANE, one model at a time (`~6.5 s` and `650 MB` in `ANECompilerService` per fixed-shape `q8` model on M4 Max), so the first start is `7.0 s` for `encoder_t112` alone against `12.5–13.5 s` for separate models or for the shared model, which is compiled for all buckets in any case; short windows then cost a `12 ms` pass instead of `6 ms`. `--buckets separate` writes the fixed-shape models `encoder_t32`, `encoder_t64`, and `encoder_t112` instead.
 
 ```sh
 uv run --python 3.12 --script export/parakeet_coreml.py \
   --model <path/to/parakeet-tdt-0.6b-v3> \
-  --precision q8
+  --precision q4 --q4-policy hybrid --gptq
 ```
 
-*(Supports `--precision {q8,q4}`, `--q4-policy {legacy,hybrid}`, `--buckets {shared,separate}`, `--gptq`, `--calibrate-head`, `--fast-ane`, `--ln-guard {all,l0,none}`, `--out`, and `--no-compile`.)*
+*(Supports `--precision {q8,q4}`, `--q4-policy {legacy,hybrid}`, `--buckets {shared,separate}`, `--gptq`, `--calibrate-head`, `--fast-ane`, `--unguarded-ln`, `--guard-l0-only` [default: all layers guarded], `--out`, and `--no-compile`.)*
 
 For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization (`×127` pre-scale inside the same `±32,768` ANE MAC accumulator) overflows high-activation layers (`fp8_scale >= 150`, peaking at `22,644` on `2.0B L45.ff1.down`), whereas FP16-centroid `W4_LUT` and dense `FP16` do not. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce a 3-tier `FP16`/`Q8`/`W4_LUT` placement plus `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
 
@@ -410,4 +403,4 @@ The hardware arithmetic model and fixed-point safeguard rules in this repository
   * [`src/asr/parakeet/parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm) & [`src/asr/cohere/cohere_coreml.mm`](../src/asr/cohere/cohere_coreml.mm) — Public `CoreML.framework` ANE runtimes
   * [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) — P-core L2 NEON `vdotq_s32` TDT LSTM & joint decoder
   * [`src/core/stream.cpp`](../src/core/stream.cpp) & [`src/platform/hud.mm`](../src/platform/hud.mm) — `~90 Hz` speech-band VAD gating & session QoS
-  * `Bridge/AneDictateBridge.mm` in the private `ane-dictate-ios` companion repository — Host-app iOS CoreML execution bridge
+  * [`src/ffi/dictate_ffi.h`](../src/ffi/dictate_ffi.h) — Pure C99/C11 CoreML-only FFI boundary for external macOS/iOS callers

@@ -1,6 +1,6 @@
 # CODING_RULES.md — Systems & Data-Oriented Engineering Rules
 
-Shared engineering rules across `ane-dictate` and `ane-dictate-ios`, mechanically enforced by `tests/python/test_coding_rules.py`.
+Engineering rules for `ane-dictate` and embedded CoreML/FFI callers, mechanically enforced by `tests/python/test_coding_rules.py`.
 
 ## 1. Minimal Scope & Zero Mutable Globals
 - Keep every type, function, and state variable at the narrowest lexical, class, or translation-unit scope required.
