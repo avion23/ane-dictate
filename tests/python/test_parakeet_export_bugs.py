@@ -1,9 +1,9 @@
-"""Regression tests for Parakeet CoreML export & Modal retrain bugs (#88).
+"""Regression tests for Parakeet CoreML export bugs (#88).
 
 Covers:
-1. Wrong '!' token ID (7955 is Greek 'ό' U+03CC; actual '!' is 8020) in both
-   `export/parakeet_coreml.py` and `scripts/modal_retrain_parakeet.py`, plus loud
-   vocabulary verification against loaded SentencePiece pieces.
+1. Wrong '!' token ID (7955 is Greek 'ό' U+03CC; actual '!' is 8020) in
+   `export/parakeet_coreml.py`, plus loud vocabulary verification against loaded
+   SentencePiece pieces.
 2. Inverted Stage-4 provenance guard in `export/parakeet_coreml.py` that ran
    `apply_hybrid_q4_gptq_head_gauge` on stock `model.stock.safetensors` instead
    of only on Stage-4 CMA-ES calibrated pipeline checkpoints.
@@ -12,7 +12,6 @@ Covers:
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import math
 import os
@@ -30,7 +29,6 @@ from ane_weights.types import JOINT_DIM, OUTPUTS, PRED_DIM, VOCAB
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXPORT_SCRIPT = REPO_ROOT / "export" / "parakeet_coreml.py"
-RETRAIN_SCRIPT = REPO_ROOT / "scripts" / "modal_retrain_parakeet.py"
 
 EXPECTED_COMMA_ID = 7877
 EXPECTED_DOT_ID = 7883
@@ -62,15 +60,6 @@ def _load_export_parakeet_namespace(*names: str) -> dict[str, Any]:
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), str(EXPORT_SCRIPT), "exec"), namespace)
     return namespace
-
-
-def _load_modal_retrain_module() -> Any:
-    """Imports scripts/modal_retrain_parakeet.py (modal is optional in local CI)."""
-    spec = importlib.util.spec_from_file_location("modal_retrain_parakeet_under_test", RETRAIN_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _make_valid_parakeet_pieces() -> list[str]:
@@ -182,56 +171,6 @@ def test_export_head_gauge_fails_loudly_on_vocab_mismatch_or_short_tensors() -> 
         ns["apply_hybrid_q4_gptq_head_gauge"](short_weights, pieces=_make_valid_parakeet_pieces())
 
 
-def test_modal_retrain_uses_exclam_8020_validates_vocab_and_matches_export_gauge() -> None:
-    mod = _load_modal_retrain_module()
-    assert mod.TOK_COMMA == EXPECTED_COMMA_ID
-    assert mod.TOK_DOT == EXPECTED_DOT_ID
-    assert mod.TOK_QUESTION == EXPECTED_QUESTION_ID
-    assert mod.TOK_EXCLAM == EXPECTED_EXCLAM_ID
-    assert EXPECTED_GREEK_OMICRON_TONOS_ID not in mod.TERMINAL_PUNCT_TOKS
-    assert mod.TERMINAL_PUNCT_TOKS == frozenset({EXPECTED_DOT_ID, EXPECTED_QUESTION_ID, EXPECTED_EXCLAM_ID})
-
-    pieces = _make_valid_parakeet_pieces()
-    assert mod.verify_punct_token_ids(pieces) == {
-        ",": EXPECTED_COMMA_ID,
-        ".": EXPECTED_DOT_ID,
-        "?": EXPECTED_QUESTION_ID,
-        "!": EXPECTED_EXCLAM_ID,
-    }
-
-    bad_pieces = _make_valid_parakeet_pieces()
-    bad_pieces[EXPECTED_EXCLAM_ID] = "ό"
-    with pytest.raises(ValueError, match="vocab mismatch"):
-        mod.apply_hybrid_q4_gptq_head_gauge_np(_make_minimal_cpu_head_weights(), pieces=bad_pieces)
-
-    # Bit-exact parity between modal_retrain_parakeet.py and export/parakeet_coreml.py (post-FP16 roundtrip)
-    weights = _make_minimal_cpu_head_weights(seed=77)
-    retrain_gauged = mod.apply_hybrid_q4_gptq_head_gauge_np(weights, pieces=pieces)
-
-    export_ns = _load_export_parakeet_namespace(
-        "CPU_HEAD_PREFIXES",
-        "TOK_COMMA",
-        "TOK_DOT",
-        "TOK_QUESTION",
-        "TOK_EXCLAM",
-        "PARAKEET_PUNCT_TOKEN_IDS",
-        "resolve_parakeet_punct_tokens",
-        "apply_hybrid_q4_gptq_head_gauge",
-    )
-    export_gauged = export_ns["apply_hybrid_q4_gptq_head_gauge"](weights, pieces=pieces)
-    for key, val in export_gauged.items():
-        expected_f16_rt = val.astype(np.float16).astype(np.float32)
-        np.testing.assert_array_equal(retrain_gauged[key], expected_f16_rt)
-
-    # Greek 'ό' (7955) must not receive the +0.10 shift in modal_retrain_parakeet either.
-    orig_7955 = weights["joint.joint_net.2.bias"][EXPECTED_GREEK_OMICRON_TONOS_ID]
-    orig_7955_f16 = orig_7955.astype(np.float16).astype(np.float32)
-    assert retrain_gauged["joint.joint_net.2.bias"][EXPECTED_GREEK_OMICRON_TONOS_ID] == orig_7955_f16
-    assert retrain_gauged["joint.joint_net.2.bias"][EXPECTED_EXCLAM_ID] == pytest.approx(
-        weights["joint.joint_net.2.bias"][EXPECTED_EXCLAM_ID] + 0.10, abs=2e-3
-    )
-
-
 def test_real_on_disk_parakeet_vocab_matches_verified_punct_ids() -> None:
     vocab_dir = default_model_dir()
     if not (vocab_dir / "tokenizer.vocab").is_file():
@@ -255,8 +194,6 @@ def test_real_on_disk_parakeet_vocab_matches_verified_punct_ids() -> None:
         "?": EXPECTED_QUESTION_ID,
         "!": EXPECTED_EXCLAM_ID,
     }
-    mod = _load_modal_retrain_module()
-    assert mod.verify_punct_token_ids(pieces) == resolved
 
 
 def test_provenance_guard_skips_stock_and_only_gauges_stage4_cma_es_calibrated_checkpoints() -> None:

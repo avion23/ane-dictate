@@ -16,6 +16,6 @@ Keeping the streaming state machine, pause gating, and sample window math pure C
 - **Single audio constant source ([`audio_constants.hpp`](audio_constants.hpp)):** Shares `16 kHz` `sample_rate`, `80 ms` `live_tick_ms` (`1` FastConformer `8×` frame), `-60 dBFS` `speech_gate_rms`, and `60 s` `window_cap_samples` across all targets.
 
 ## Constraints & Invariants
-- **Pure C++ standard library only:** `src/core/` sources and headers compiled under `ANE_DICTATE_COREML_ONLY=1` must contain zero macOS-only APIs (`AppKit`, `AudioToolbox`).
+- **Pure C++ standard library only:** `src/core/` sources and headers contain zero macOS-only APIs (`AppKit`, `AudioToolbox`).
 - **Typed text is append-only:** `Agreement` and `LiveStream` never emit synthetic Backspaces.
-- **Active-language bitmask ([`types.hpp`](types.hpp)):** `LanguageMask` (`32`-bit bitset over all `30` supported ISO 639-1 languages — `25` Parakeet European languages + `ar, ja, ko, vi, zh` for Cohere Transcribe 2.0) keeps all pieces active under `auto`, locks Cohere's 6-token prompt when a single language is selected (or uses `<|unklang|>` for code-switching), and masks inactive Parakeet scripts/diacritics when a subset is active.
+- **Active-language bitmask ([`types.hpp`](types.hpp)):** `LanguageMask` (`32`-bit bitset over `30` ISO 639-1 languages) locks Cohere's 6-token prompt when a single language is selected and uses `<|unklang|>` under `auto` or multi-language code-switching.

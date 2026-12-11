@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ane-weights"
 version = "0.10.0"
-description = "Weight-space inspection, acoustic probing, Jacobian Lens, and M2 ANE numerics for Parakeet TDT and Whisper."
+description = "Weight-space inspection, acoustic probing, CoreML ANE export, and evaluation for Cohere Transcribe 2.0."
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "numpy>=2.0",

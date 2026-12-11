@@ -4,7 +4,7 @@
 The long-lived `ane-dictate serve` event loop ([`server.cpp`](server.cpp)), explicit single-owner session state machine ([`session_fsm.hpp`](session_fsm.hpp)), and local Unix domain socket server/client ([`ipc.hpp`](ipc.hpp), [`ipc.cpp`](ipc.cpp)) driving `src/platform/` (hotkeys, CoreAudio recorder, Accessibility typer, Liquid Glass HUD) and `src/asr/`.
 
 ## Why
-Compiling an ANE neural encoder takes ~100 ms (`parakeet-coreml`) to ~12 s (`parakeet-ane`). Keeping one single-owner daemon warm lets F18 / `Ctrl+Cmd+D` hotkeys and CLI commands (`START`, `STOP`, `ABORT`, `STATUS`, `RELOAD_VOCAB`, `TRANSCRIBE`) execute immediately with deterministic audio/HUD cleanup.
+Loading a warm CoreML ANE encoder takes ~89–194 ms (`cohere-coreml`). Keeping one single-owner daemon warm lets F18 / `Ctrl+Cmd+D` hotkeys and CLI commands (`START`, `STOP`, `ABORT`, `STATUS`, `RELOAD_VOCAB`, `TRANSCRIBE`) execute immediately with deterministic audio/HUD cleanup.
 
 ## How
 - **Explicit `DaemonSessionFSM` ([`session_fsm.hpp`](session_fsm.hpp)):**

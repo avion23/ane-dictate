@@ -327,7 +327,7 @@ void print_row(const std::string &wav, Mode mode, size_t n_samples, const EvalRe
 
 int main(int argc, char **argv) {
     try {
-        Backend backend = Backend::parakeet_ane;
+        Backend backend = Backend::cohere_coreml;
         Precision precision = Precision::q8;
         std::string model_dir, vocab_path;
         std::vector<Mode> modes{Mode::live};

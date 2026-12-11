@@ -9,21 +9,21 @@
 
 namespace dictate {
 
-enum class ModelFamily : uint8_t { parakeet, cohere };
+enum class ModelFamily : uint8_t { cohere };
 
 enum class EncoderLayout : uint8_t {
     single_bucket,     // encoder_t112.mlmodelc alone
     dual_bucket,       // encoder_t32.mlmodelc + encoder_t112.mlmodelc
-    shared_enumerated, // encoder.mlmodelc (EnumeratedShapes)
+    shared_enumerated, // legacy EnumeratedShapes layout (retained for ABI/enum stability)
     staged_chain       // encoder_s0_t112.mlmodelc .. encoder_s{K-1}_t112.mlmodelc (+ optional _t32 stages)
 };
 
 struct BundleInfo {
-    ModelFamily family = ModelFamily::parakeet;
+    ModelFamily family = ModelFamily::cohere;
     EncoderLayout layout = EncoderLayout::single_bucket;
     std::string bundle_dir; // resolved directory containing .mlmodelc bundles
     std::string head_path;  // cpu_head.safetensors or model.safetensors
-    std::string vocab_path; // cohere_vocab.json or tokenizer.vocab
+    std::string vocab_path; // cohere_vocab.json
     bool has_shared_encoder = false;
     bool has_t32_bucket = false;
     bool has_t112_bucket = false;
@@ -71,7 +71,7 @@ std::optional<BundleInfo> inspect_coreml_bundle(const std::string &directory,
                                                 bool allow_nested_children = false);
 
 // Convenience predicate for CLI/daemon auto-detection: true iff `root_dir/coreml_<precision>` holds a complete
-// loadable CoreML bundle (Parakeet shared/separate or Cohere single/K-stage).
+// loadable Cohere CoreML bundle (single-stage or K-stage).
 bool has_valid_coreml_bundle(const std::string &root_dir, Precision precision);
 
 // Returns relative entry names inside `bundle_dir` (e.g. "encoder_t32.mlmodelc", "encoder.mlmodelc", "tokenizer.vocab")

@@ -17,7 +17,7 @@ The ANE executes static, pre-compiled compute graphs packaged inside Mach-O task
 `Application (CoreML / _ANEClient) -> CoreML Cost Planner -> e5rt -> aned (compiles MIL -> Mach-O, signs, maps weights) -> Kernel Driver (DART IOMMU / doorbell MMIO) -> ARM RTOS Firmware (8 priority queues) -> ANE Silicon (MAC Cores + Planar Engine + Epilogue + SRAM + DMA)`
 
 * **`aned` isolation:** Only `aned` communicates directly with the ANE kernel driver (`H11ANE` / `H1xANE`). Under CoreML, `aned` caches compiled E5 artifacts on disk and maps constant weights in the daemon process rather than the caller's RSS.
-* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 64, 112}` in `parakeet-coreml` ([`frontend.hpp`](../src/asr/parakeet/frontend.hpp), [`parakeet_coreml.py`](../export/parakeet_coreml.py)) and `T ∈ {32, 112}` in `parakeet-ane` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)).
+* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 64, 112}` in `parakeet-coreml` (historical `src/asr/parakeet/frontend.hpp`, [`parakeet_coreml.py`](../export/parakeet_coreml.py)) and `T ∈ {32, 112}` in `parakeet-ane` (historical `src/asr/parakeet/parakeet_ane.cpp`).
 
 ### 1.2 Compute Tiles, Planar Engine & On-Chip SRAM Scratchpad
 
@@ -160,7 +160,7 @@ Because Conformer residual streams regularly carry channel activations from `100
 
 #### Solution: Scale-Invariant `0.25`-Peak Guarded LayerNorm
 
-Implemented in `MilFunc::layer_norm` ([`mil_ir.cpp`](../src/ane/mil_ir.cpp)) and `layer_norm` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)):
+Implemented in historical `MilFunc::layer_norm` (`src/ane/mil_ir.cpp`) and `layer_norm` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)):
 
 $$
 \text{scale} = \max\Big(0.25 \cdot \max_c \lvert x_c \rvert,\; \operatorname{fp16}(1.0)\Big), \qquad x_{\text{safe}} = \frac{x}{\text{scale}}, \qquad \varepsilon = \operatorname{fp16}(6.10352 \times 10^{-5}) = 2^{-14}
@@ -199,7 +199,7 @@ Because both probes produce identical scaled products `w * x` yet only `s = 0.01
 
 #### Solution: Selective FP16 Promotion by Layer Hazard & Outlier Relative-L2 Error
 
-Both `MilBlob::add_linear` ([`mil_blob.cpp`](../src/ane/mil_blob.cpp)) and `compress_model` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
+Both historical `MilBlob::add_linear` (`src/ane/mil_blob.cpp`) and `compress_model` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
 
 1. **Mandatory FP16 promotion (`quantize=false` in `MilBlob::add_linear`, `mil_blob.cpp`):** `L0.att_out`, `L0.pw2`, `L1.pw2`, and `L2.pw2`.
 2. **Row-wise relative-L2 outlier guard (`Q8_OUTLIER_REL_L2 = 0.04`):** Any linear/pointwise matrix whose worst output-row INT8 quantization error $\max_r \frac{\lVert W_r - \hat{W}_r \rVert_2}{\lVert W_r \rVert_2 + \epsilon} > 4\%$ stays in FP16 (`20` matrices on stock `model.safetensors`, dropping from `21` to `19` after Stage 1 algebraic gauges and Stage 5 Q8 row clipping in [`docs/weight-optimization.md`](weight-optimization.md)).
@@ -208,7 +208,7 @@ Both `MilBlob::add_linear` ([`mil_blob.cpp`](../src/ane/mil_blob.cpp)) and `comp
 
 ### 3.4 Cliff 4 — Hardware Activation LUT Drift + Folded-BatchNorm `dw_conv` Gain
 
-1. **Inaccurate hardware activation LUTs (`docs/numerics.md`, [`mil_ir.cpp`](../src/ane/mil_ir.cpp)):** Native ANE `sigmoid`, `gelu`, and `exp` execute via fixed coarse LUTs/piecewise approximations:
+1. **Inaccurate hardware activation LUTs (`docs/numerics.md`, historical `src/ane/mil_ir.cpp`):** Native ANE `sigmoid`, `gelu`, and `exp` execute via fixed coarse LUTs/piecewise approximations:
    * `gelu(0) = -0.000754` (non-zero offset at the origin)
    * `sigmoid(x)` flattens prematurely below `x = -9.93`
    * `exp(x)` overflows to `Inf` above `x = 11.09`
@@ -243,7 +243,7 @@ $$
 
 ### 4.1 `MILBlob v2` Binary Container Layout
 
-Raw MIL graphs store weight payloads in `weights/weight.bin` using the `MILBlob v2` container format (implemented in [`mil_blob.cpp`](../src/ane/mil_blob.cpp) and `ane-native`):
+Raw MIL graphs store weight payloads in `weights/weight.bin` using the `MILBlob v2` container format (historical `src/ane/mil_blob.cpp` and `ane-native`):
 
 * **File header (`64 bytes`):** `uint32_t count`, `uint32_t version = 2`, zero-padded to 64 bytes.
 * **Per-tensor entry (`64-byte aligned` metadata descriptor + payload):**
@@ -277,7 +277,7 @@ To achieve **100% ANE placement** (`2,126 / 2,126` ops in the weight-shared 3-bu
 
 ### 5.1 CoreML Public Runtime vs. Private `_ANEClient`
 
-`ane-dictate` includes both a public App-Store-legal CoreML backend ([`parakeet_coreml.mm`](../src/asr/parakeet/parakeet_coreml.mm)) and a direct private-framework `_ANEClient` backend ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) sharing identical MIL numerics safeguards:
+Historically, `ane-dictate` benchmarked both a public App-Store-legal CoreML backend (`src/asr/parakeet/parakeet_coreml.mm`, later superseded by [`cohere_coreml.mm`](../src/asr/cohere/cohere_coreml.mm)) and a direct private-framework `_ANEClient` backend (`src/asr/parakeet/parakeet_ane.cpp`) sharing identical MIL numerics safeguards:
 
 | Metric / Property | `parakeet-coreml` (`q4` default, 3-bucket) | `parakeet-ane` (`_ANEClient` / `_ANEInMemoryModel`) |
 | :--- | :--- | :--- |
@@ -344,4 +344,4 @@ For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24
 
 ### 6.4 Upstream Pin
 
-Pinned [`paoloanzn/ane-native`](https://github.com/paoloanzn/ane-native) at commit `68e7e97` with [`patches/ane-native-v0.2.0.patch`](../patches/ane-native-v0.2.0.patch) (all MILBlob v2 record types + crashed stage cleanup); see inline links in §1–§6 and [`src/ffi/dictate_ffi.h`](../src/ffi/dictate_ffi.h) for implementation files.
+Historically pinned [`paoloanzn/ane-native`](https://github.com/paoloanzn/ane-native) at commit `68e7e97` with `patches/ane-native-v0.2.0.patch` (all MILBlob v2 record types + crashed stage cleanup, removed once the runtime moved exclusively to public CoreML); see inline links in §1–§6 and [`src/ffi/dictate_ffi.h`](../src/ffi/dictate_ffi.h) for active implementation files.

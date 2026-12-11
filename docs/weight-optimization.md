@@ -65,13 +65,13 @@ Fitness values compare only within the same evaluator (`mlx` vs. `eval-stream`);
 
 ## 3. Vocabulary & Tokenization (`tokenizer.vocab` vs. `vocab.txt`)
 
-`tokenizer.vocab` ([`tdt_decoder.cpp`](../src/asr/parakeet/tdt_decoder.cpp)) holds `8,192` pieces (`0..273` special/control tokens + digits `'0'..'9'`, `274..8191` SentencePiece BPE pieces). In the `8,198`-row TDT joint output, `0..8191` index `tokenizer.vocab`, `8192` is `<blank>`, and `8193..8197` select duration skips `(0..4)`. `vocab.txt` is unused and never downloaded ([`download.mm`](../src/cli/download.mm)).
+`tokenizer.vocab` (historical `src/asr/parakeet/tdt_decoder.cpp`) holds `8,192` pieces (`0..273` special/control tokens + digits `'0'..'9'`, `274..8191` SentencePiece BPE pieces). In the `8,198`-row TDT joint output, `0..8191` index `tokenizer.vocab`, `8192` is `<blank>`, and `8193..8197` select duration skips `(0..4)`. `vocab.txt` is unused and never downloaded ([`download.mm`](../src/cli/download.mm)).
 
 ---
 
 ## 4. Runtime Hotword Shallow Fusion & Offline Vocabulary Learning
 
-Domain terms and cased identifiers are boosted without touching encoder weights via [`src/asr/parakeet/hotwords.{hpp,cpp}`](../src/asr/parakeet/hotwords.cpp) and [`python/ane_weights/vocab_learn.py`](../python/ane_weights/vocab_learn.py):
+Domain terms and cased identifiers are boosted without touching encoder weights via historical `src/asr/parakeet/hotwords.{hpp,cpp}` and [`python/ane_weights/vocab_learn.py`](../python/ane_weights/vocab_learn.py):
 
 * **Zero-allocation BPE trie (`HotwordTrie`):** Compiles user `vocab.{json,txt}` entries against `tokenizer.vocab` into a flat array-backed Aho-Corasick trie. `HotwordTrie::apply_logits` applies evidence-scaled boosts `min(b · (1 + 0.75 · depth), 6)` (`0.25 · b` on raw entry tokens, `0` on derived case-variant entries), traverses failure arcs so overlapping phrases continue cleanly, and gates boosts behind `logit[token] >= logit[<blank>] - 6` (root) or `- 8` (in-word).
 * **Canonical replacements & live reload:** Case-insensitive `spoken -> replacement` rules normalize output forms (`~/.config/ane-dictate/vocab.{json,txt}`, reloaded live via `ane-dictate reload-vocab` / `RELOAD_VOCAB`).
@@ -94,7 +94,7 @@ Parakeet TDT 0.6B v3 is trained on `~660k h` across 25 European languages plus `
 
 ### 6.1 Long-Form Audio
 
-Because ANE buckets are fixed at `T ∈ {32, 64, 112}` (`<= 8.96 s`, avoiding the `T = 264` SRAM cliff in [`docs/ane-hardware.md`](ane-hardware.md#attention-map-sram-residency-t--112-vs-t--264)), [`Transcriber`](../src/asr/transcriber.cpp) and [`transcribe_long`](../src/asr/long_audio.cpp) cut audio at the quietest `100 ms` window near `8.8 s`. Only cuts landing inside speech (`>= 150 ms` non-silent) trigger a `1.0 s` overlap (`Transcriber::piece_overlap`). Overlapping seams either carry the `12.8 KB` 2-layer TDT LSTM predictor state forward across pieces (`ParakeetBackend::resume` in [`common.cpp`](../src/asr/parakeet/common.cpp) + `join_resumed` in [`transcriber.cpp`](../src/asr/transcriber.cpp)) or merge via timestamp-anchored word LCS (`merge_overlap_words`).
+Because ANE buckets are fixed at `T ∈ {32, 64, 112}` (`<= 8.96 s`, avoiding the `T = 264` SRAM cliff in [`docs/ane-hardware.md`](ane-hardware.md#attention-map-sram-residency-t--112-vs-t--264)), [`Transcriber`](../src/asr/transcriber.cpp) and [`transcribe_long`](../src/asr/long_audio.cpp) cut audio at the quietest `100 ms` window near `8.8 s`. Only cuts landing inside speech (`>= 150 ms` non-silent) trigger a `1.0 s` overlap (`Transcriber::piece_overlap`). Overlapping seams either carry predictor state forward across pieces (historical `ParakeetBackend::resume` in `src/asr/parakeet/common.cpp` + `join_resumed` in [`transcriber.cpp`](../src/asr/transcriber.cpp)) or merge via timestamp-anchored word LCS (`merge_overlap_words`).
 
 **Controlled public-corpus verification ([`eval/corpus.py`](../python/ane_weights/eval/corpus.py), `parakeet-coreml:q4`, `1.0 s` overlap + predictor handoff vs. zero-overlap `v0.9.1`, `314–354×` RTFx):**
 

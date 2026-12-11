@@ -1,17 +1,9 @@
 #include "asr/transcriber.hpp"
 
 #include "asr/cohere/cohere_coreml.hpp"
-#include "asr/parakeet/parakeet_coreml.hpp"
-#if !defined(ANE_DICTATE_COREML_ONLY)
-#include "asr/parakeet/parakeet_ane.hpp"
-#include "asr/whistle/backend.hpp"
-#endif
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
 #include "core/transcript.hpp"
-#if ANE_DICTATE_MLX
-#include "asr/parakeet/parakeet_mlx.hpp"
-#endif
 
 #include <algorithm>
 #include <cctype>
@@ -347,28 +339,8 @@ std::string Transcriber::operator()(const std::vector<float> &samples, Language 
 
 std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string &model_dir, Precision precision) {
     switch (backend) {
-    case Backend::parakeet_coreml:
-        return make_parakeet_coreml_transcriber(model_dir, precision);
     case Backend::cohere_coreml:
         return make_cohere_coreml_transcriber(model_dir, precision);
-#if !defined(ANE_DICTATE_COREML_ONLY)
-    case Backend::parakeet_ane:
-        return make_parakeet_ane_transcriber(model_dir, precision);
-    case Backend::parakeet_mlx:
-#if ANE_DICTATE_MLX
-        return make_parakeet_mlx_transcriber(model_dir, precision);
-#else
-        throw std::runtime_error(
-            "this build has no MLX backend (configure with -DANE_DICTATE_MLX=ON and MLX, or use --backend parakeet-ane)");
-#endif
-    case Backend::whistle: // one model, no precision to choose
-        return make_whistle_transcriber(model_dir);
-#else
-    case Backend::parakeet_ane:
-    case Backend::parakeet_mlx:
-    case Backend::whistle:
-        throw std::runtime_error("only parakeet-coreml and cohere-coreml are enabled in CoreML-only builds");
-#endif
     }
     throw std::invalid_argument("unknown backend");
 }

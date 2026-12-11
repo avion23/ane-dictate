@@ -125,7 +125,6 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
         return std::nullopt;
 
     bool manifest_present = false;
-    std::optional<ModelFamily> manifest_family;
     std::optional<size_t> manifest_stages;
     const fs::path manifest_path = bundle_dir / "bundle_manifest.json";
     if (fs::is_regular_file(manifest_path, ec)) {
@@ -135,18 +134,15 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
             manifest_stages = extract_json_size_field(text, "stages");
             if (const auto fam = extract_json_string_field(text, "model_family")) {
                 if (*fam == "cohere" || *fam == "cohere_asr_v2") {
-                    manifest_family = ModelFamily::cohere;
                     manifest_present = true;
-                } else if (*fam == "parakeet" || *fam == "parakeet_tdt") {
-                    manifest_family = ModelFamily::parakeet;
-                    manifest_present = true;
+                } else {
+                    return std::nullopt;
                 }
             }
         }
     }
 
     const fs::path cohere_vocab = find_file_in_bundle_or_parent(bundle_dir, root_dir, {"cohere_vocab.json"});
-    const fs::path parakeet_vocab = find_file_in_bundle_or_parent(bundle_dir, root_dir, {"tokenizer.vocab"});
     const fs::path head =
         find_file_in_bundle_or_parent(bundle_dir, root_dir, {"cpu_head.safetensors", "model.safetensors"});
 
@@ -154,89 +150,53 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
     const StageScan scan_32 = scan_stages(bundle_dir, 32);
     const bool has_single_112 = has_compiled_mlmodelc_payload(bundle_dir / "encoder_t112.mlmodelc");
     const bool has_single_32 = has_compiled_mlmodelc_payload(bundle_dir / "encoder_t32.mlmodelc");
-    const bool has_shared = has_compiled_mlmodelc_payload(bundle_dir / "encoder.mlmodelc");
 
-    ModelFamily family = ModelFamily::parakeet;
-    if (manifest_family.has_value()) {
-        family = *manifest_family;
-    } else if (!cohere_vocab.empty() || scan_112.contiguous >= 2 || scan_112.has_gap_or_orphan) {
-        family = ModelFamily::cohere;
-    }
-
-    if (head.empty())
+    if (head.empty() || cohere_vocab.empty())
         return std::nullopt;
 
     BundleInfo info{};
-    info.family = family;
+    info.family = ModelFamily::cohere;
     info.bundle_dir = bundle_dir.string();
     info.head_path = head.string();
+    info.vocab_path = cohere_vocab.string();
     info.from_manifest = manifest_present;
 
-    if (family == ModelFamily::cohere) {
-        if (cohere_vocab.empty())
+    if (manifest_stages.has_value()) {
+        if (*manifest_stages == 0)
             return std::nullopt;
-        info.vocab_path = cohere_vocab.string();
-        if (manifest_stages.has_value()) {
-            if (*manifest_stages == 0)
+        if (*manifest_stages == 1) {
+            if (!has_single_112)
                 return std::nullopt;
-            if (*manifest_stages == 1) {
-                if (!has_single_112)
-                    return std::nullopt;
-                info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
-                info.stage_count = 1;
-                info.has_t112_bucket = true;
-                info.has_t32_bucket = has_single_32;
-                return info;
-            }
-            if (scan_112.has_gap_or_orphan || scan_112.contiguous != *manifest_stages)
-                return std::nullopt;
-            info.layout = EncoderLayout::staged_chain;
-            info.stage_count = *manifest_stages;
-            info.has_t112_bucket = true;
-            info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == *manifest_stages);
-            return info;
-        }
-        if (scan_112.has_gap_or_orphan)
-            return std::nullopt;
-        if (scan_112.contiguous >= 2) {
-            info.layout = EncoderLayout::staged_chain;
-            info.stage_count = scan_112.contiguous;
-            info.has_t112_bucket = true;
-            info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == scan_112.contiguous);
-            return info;
-        }
-        if (scan_112.contiguous == 1)
-            return std::nullopt; // partial multi-stage bundle (s0 alone without s1)
-        if (has_single_112) {
             info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
             info.stage_count = 1;
             info.has_t112_bucket = true;
             info.has_t32_bucket = has_single_32;
             return info;
         }
-        return std::nullopt;
-    }
-
-    // Parakeet family: requires tokenizer.vocab + shared encoder.mlmodelc or encoder_t112.mlmodelc.
-    if (parakeet_vocab.empty())
-        return std::nullopt;
-    if (manifest_stages.has_value() && *manifest_stages != 1)
-        return std::nullopt;
-    info.vocab_path = parakeet_vocab.string();
-    if (has_shared) {
-        info.layout = EncoderLayout::shared_enumerated;
-        info.has_shared_encoder = true;
-        info.has_t32_bucket = true;
+        if (scan_112.has_gap_or_orphan || scan_112.contiguous != *manifest_stages)
+            return std::nullopt;
+        info.layout = EncoderLayout::staged_chain;
+        info.stage_count = *manifest_stages;
         info.has_t112_bucket = true;
-        info.stage_count = 1;
+        info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == *manifest_stages);
         return info;
     }
+    if (scan_112.has_gap_or_orphan)
+        return std::nullopt;
+    if (scan_112.contiguous >= 2) {
+        info.layout = EncoderLayout::staged_chain;
+        info.stage_count = scan_112.contiguous;
+        info.has_t112_bucket = true;
+        info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == scan_112.contiguous);
+        return info;
+    }
+    if (scan_112.contiguous == 1)
+        return std::nullopt; // partial multi-stage bundle (s0 alone without s1)
     if (has_single_112) {
         info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
-        info.has_shared_encoder = false;
+        info.stage_count = 1;
         info.has_t112_bucket = true;
         info.has_t32_bucket = has_single_32;
-        info.stage_count = 1;
         return info;
     }
     return std::nullopt;
@@ -574,10 +534,8 @@ class ManifestJsonParser {
                     const std::string fam = parse_string();
                     if (fam == "cohere" || fam == "cohere_asr_v2") {
                         manifest.family = ModelFamily::cohere;
-                    } else if (fam == "parakeet" || fam == "parakeet_tdt") {
-                        manifest.family = ModelFamily::parakeet;
                     } else {
-                        throw std::runtime_error("bundle_manifest.json: unknown model_family '" + fam + "'");
+                        throw std::runtime_error("bundle_manifest.json: unsupported model_family '" + fam + "'");
                     }
                     has_family = true;
                 } else if (key == "model_type") {
@@ -657,30 +615,23 @@ class ManifestJsonParser {
             return it != manifest.files.end() && it->rel_path == rel;
         };
 
-        if (manifest.family == ModelFamily::cohere) {
-            if (manifest.head_file.empty() || !has_file(manifest.head_file))
-                throw std::runtime_error("bundle_manifest.json: missing Cohere head_file in 'files'");
-            if (manifest.vocab_file.empty() || !has_file(manifest.vocab_file))
-                throw std::runtime_error("bundle_manifest.json: missing Cohere vocab_file in 'files'");
-            if (manifest.stages >= 2) {
-                for (size_t s = 0; s < manifest.stages; ++s) {
-                    const std::string prefix = "encoder_s" + std::to_string(s) + "_t112.mlmodelc/";
-                    if (!has_file(prefix + "model.mil") && !has_file(prefix + "coremldata.bin")) {
-                        throw std::runtime_error("bundle_manifest.json: missing staged encoder payload for stage " +
-                                                 std::to_string(s));
-                    }
-                }
-            } else {
-                const std::string prefix = "encoder_t112.mlmodelc/";
+        if (manifest.head_file.empty() || !has_file(manifest.head_file))
+            throw std::runtime_error("bundle_manifest.json: missing Cohere head_file in 'files'");
+        if (manifest.vocab_file.empty() || !has_file(manifest.vocab_file))
+            throw std::runtime_error("bundle_manifest.json: missing Cohere vocab_file in 'files'");
+        if (manifest.stages >= 2) {
+            for (size_t s = 0; s < manifest.stages; ++s) {
+                const std::string prefix = "encoder_s" + std::to_string(s) + "_t112.mlmodelc/";
                 if (!has_file(prefix + "model.mil") && !has_file(prefix + "coremldata.bin")) {
-                    throw std::runtime_error("bundle_manifest.json: missing single-stage encoder_t112.mlmodelc payload");
+                    throw std::runtime_error("bundle_manifest.json: missing staged encoder payload for stage " +
+                                             std::to_string(s));
                 }
             }
         } else {
-            if (!manifest.head_file.empty() && !has_file(manifest.head_file))
-                throw std::runtime_error("bundle_manifest.json: head_file absent from 'files'");
-            if (!manifest.vocab_file.empty() && !has_file(manifest.vocab_file))
-                throw std::runtime_error("bundle_manifest.json: vocab_file absent from 'files'");
+            const std::string prefix = "encoder_t112.mlmodelc/";
+            if (!has_file(prefix + "model.mil") && !has_file(prefix + "coremldata.bin")) {
+                throw std::runtime_error("bundle_manifest.json: missing single-stage encoder_t112.mlmodelc payload");
+            }
         }
 
         const bool has_encoder_payload = std::any_of(manifest.files.begin(), manifest.files.end(),
@@ -740,12 +691,10 @@ BundleManifest parse_bundle_manifest(std::string_view json_text) {
 
 const char *model_family_name(ModelFamily family) noexcept {
     switch (family) {
-    case ModelFamily::parakeet:
-        return "parakeet";
     case ModelFamily::cohere:
         return "cohere";
     }
-    return "parakeet";
+    return "cohere";
 }
 
 const char *encoder_layout_name(EncoderLayout layout) noexcept {
@@ -821,27 +770,21 @@ std::vector<std::string> stale_ios_bundle_entries(const std::string &bundle_dir)
         return {}; // never delete entries from an incomplete or invalid bundle
 
     std::vector<std::string> candidates;
-    if (info->family == ModelFamily::cohere) {
-        candidates.push_back("encoder.mlmodelc");
-        candidates.push_back("encoder_t32.mlmodelc");
-        candidates.push_back("tokenizer.vocab");
-        if (info->layout == EncoderLayout::staged_chain) {
-            candidates.push_back("encoder_t112.mlmodelc");
-            for (size_t s = 0; s < 32; ++s) {
-                candidates.push_back("encoder_s" + std::to_string(s) + "_t32.mlmodelc");
-                if (s >= info->stage_count)
-                    candidates.push_back("encoder_s" + std::to_string(s) + "_t112.mlmodelc");
-            }
-        } else {
-            for (size_t s = 0; s < 32; ++s) {
-                candidates.push_back("encoder_s" + std::to_string(s) + "_t32.mlmodelc");
+    candidates.push_back("encoder.mlmodelc");
+    candidates.push_back("encoder_t32.mlmodelc");
+    candidates.push_back("tokenizer.vocab");
+    if (info->layout == EncoderLayout::staged_chain) {
+        candidates.push_back("encoder_t112.mlmodelc");
+        for (size_t s = 0; s < 32; ++s) {
+            candidates.push_back("encoder_s" + std::to_string(s) + "_t32.mlmodelc");
+            if (s >= info->stage_count)
                 candidates.push_back("encoder_s" + std::to_string(s) + "_t112.mlmodelc");
-            }
         }
-    } else if (info->has_shared_encoder) {
-        candidates = {"encoder_t32.mlmodelc", "encoder_t112.mlmodelc"};
-    } else if (info->has_t112_bucket) {
-        candidates = {"encoder_t32.mlmodelc"};
+    } else {
+        for (size_t s = 0; s < 32; ++s) {
+            candidates.push_back("encoder_s" + std::to_string(s) + "_t32.mlmodelc");
+            candidates.push_back("encoder_s" + std::to_string(s) + "_t112.mlmodelc");
+        }
     }
 
     std::vector<std::string> existing;

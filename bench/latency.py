@@ -10,7 +10,7 @@ and prints a Markdown table of load time, warm median latency, RTF, peak memory 
 Standard library only, so it runs without the ane_weights package; `ane-weights bench` takes the same arguments.
 
 Usage:
-  python3 bench/latency.py [--binary PATH] [--backend parakeet-ane|parakeet-coreml|parakeet-mlx|whistle]
+  python3 bench/latency.py [--binary PATH] [--backend cohere-coreml]
                            [--precision q8|q4] [--runs 10] [--multilingual] [--json FILE]
                            [--baseline FILE [--max-regression-pct PCT]]
 """
@@ -298,8 +298,8 @@ def add_bench_arguments(ap):
     ap.add_argument("--binary", default=shutil.which("ane-dictate") or "./build/ane-dictate")
     ap.add_argument(
         "--backend",
-        choices=["parakeet-ane", "parakeet-coreml", "parakeet-mlx", "cohere-coreml", "whistle"],
-        default="parakeet-ane",
+        choices=["cohere-coreml"],
+        default="cohere-coreml",
     )
     ap.add_argument("--precision", choices=["q8", "q4"], default="q8")
     ap.add_argument("--model", default=None)

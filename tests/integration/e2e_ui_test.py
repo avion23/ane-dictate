@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """End-to-end UI + AppKit HUD integration test for ane-dictate.
 
-Runs e2e-ui-harness on tests/fixtures/sample_en.wav against the local Parakeet
-ANE model, verifies the real AppKit AneHudPanel (300.0 x 38.0 pt) and transcript,
+Runs e2e-ui-harness on tests/fixtures/sample_en.wav against the local Cohere
+CoreML ANE model, verifies the real AppKit AneHudPanel (300.0 x 38.0 pt) and transcript,
 and runs --accessibility (returning 77 if Accessibility permission is not granted).
 
-Exits 77 (skipped) when the Parakeet ANE model or Accessibility permission is absent. Standard library only.
+Exits 77 (skipped) when the Cohere CoreML model or Accessibility permission is absent. Standard library only.
 """
 
 import argparse
@@ -15,14 +15,14 @@ import subprocess
 import sys
 
 SKIPPED = 77
-DEFAULT_MODEL = pathlib.Path.home() / "Library/Application Support/ane-dictate/parakeet"
+DEFAULT_MODEL = pathlib.Path.home() / "Library/Application Support/ane-dictate/cohere"
 DEFAULT_WAV = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/sample_en.wav"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--harness", required=True, help="Path to e2e-ui-harness executable")
-    ap.add_argument("--model", default=str(DEFAULT_MODEL), help="Path to Parakeet model directory")
+    ap.add_argument("--model", default=str(DEFAULT_MODEL), help="Path to Cohere CoreML model directory")
     ap.add_argument("--wav", default=str(DEFAULT_WAV), help="Path to 16 kHz mono WAV clip")
     ap.add_argument("--vocab", default=None, help="Optional custom vocabulary file")
     args = ap.parse_args()
@@ -35,11 +35,11 @@ def main() -> int:
     model = pathlib.Path(args.model)
     has_coreml = any(
         (model / sub / name).is_dir()
-        for sub in ("coreml_q4", "coreml_q8")
-        for name in ("encoder.mlmodelc", "encoder_t112.mlmodelc")
+        for sub in ("coreml_q8", "coreml_q4")
+        for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
     )
-    if not (has_coreml or (model / "model.safetensors").is_file()):
-        print(f"skipped: no Parakeet ANE/CoreML model in {model}")
+    if not has_coreml:
+        print(f"skipped: no Cohere CoreML model in {model}")
         return SKIPPED
 
     wav = pathlib.Path(args.wav)

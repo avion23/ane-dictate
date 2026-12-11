@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end test of 'ane-dictate transcribe' on real audio with the real Parakeet model.
+"""End-to-end test of 'ane-dictate transcribe' on real audio with the real Cohere CoreML model.
 
 Synthesizes speech with /usr/bin/say, stores it as WAV (mono 16 kHz and stereo 44.1 kHz), M4A, FLAC, CAF, AIFF and,
 when lame or ffmpeg is installed, MP3, and checks that
@@ -13,7 +13,7 @@ when lame or ffmpeg is installed, MP3, and checks that
 
 usage: transcribe_cli_test.py --ane-dictate PATH [--model DIR] [--keep DIR]
 
-Exits 77 (skipped) without a Parakeet model in --model, or without say/afconvert. Standard library only.
+Exits 77 (skipped) without a Cohere CoreML model in --model, or without say/afconvert. Standard library only.
 """
 
 import argparse
@@ -28,7 +28,7 @@ import wave
 
 SKIPPED = 77
 SR = 16000
-DEFAULT_MODEL = pathlib.Path.home() / "Library/Application Support/ane-dictate/parakeet"
+DEFAULT_MODEL = pathlib.Path.home() / "Library/Application Support/ane-dictate/cohere"
 SENTENCES = (
     "The quick brown fox jumps over the lazy dog.",
     "Speech recognition on Apple silicon is fast.",
@@ -105,17 +105,16 @@ def main() -> int:
     ap.add_argument("--keep", default=None, help="Keep the audio and the transcripts in this directory")
     args = ap.parse_args()
     model = pathlib.Path(args.model)
-    coreml_q4 = any((model / "coreml_q4" / n).is_dir() for n in ("encoder.mlmodelc", "encoder_t112.mlmodelc"))
-    coreml_q8 = any((model / "coreml_q8" / n).is_dir() for n in ("encoder.mlmodelc", "encoder_t112.mlmodelc"))
-    raw_safetensors = (model / "model.safetensors").is_file() and (model / "tokenizer.vocab").is_file()
-    if not (coreml_q4 or coreml_q8 or raw_safetensors):
-        print(f"skipped: no Parakeet model in {model}")
+    coreml_q8 = any((model / "coreml_q8" / n).is_dir() for n in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc"))
+    coreml_q4 = any((model / "coreml_q4" / n).is_dir() for n in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc"))
+    if not (coreml_q8 or coreml_q4):
+        print(f"skipped: no Cohere CoreML model in {model}")
         return SKIPPED
     if not all(pathlib.Path(p).exists() for p in ("/usr/bin/say", "/usr/bin/afconvert")):
         print("skipped: needs /usr/bin/say and /usr/bin/afconvert")
         return SKIPPED
-    backend = "parakeet-coreml" if (coreml_q4 or coreml_q8) else "parakeet-ane"
-    precision = "q4" if coreml_q4 else "q8"
+    backend = "cohere-coreml"
+    precision = "q8" if coreml_q8 else "q4"
     base = [args.ane_dictate, "transcribe", "--backend", backend, "--precision", precision, "--model", str(model)]
 
     def run(*extra: str, time_it: bool = False) -> subprocess.CompletedProcess:

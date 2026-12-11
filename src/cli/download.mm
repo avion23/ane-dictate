@@ -411,8 +411,6 @@ bool manifest_entry_complete(std::string_view rel_path, const std::string &full_
         return mil_complete(full_path);
     if (rel_path == "cohere_vocab.json" || ends_with(rel_path, "/cohere_vocab.json"))
         return cohere_vocab_complete(full_path);
-    if (rel_path == "tokenizer.vocab" || ends_with(rel_path, "/tokenizer.vocab"))
-        return vocab_complete(full_path);
     return non_empty_file_complete(full_path);
 }
 
@@ -528,15 +526,6 @@ void verify_manifest_entries_impl(const std::string &bundle_dir, const BundleMan
 
 } // namespace
 
-std::string parakeet_base_url(bool stock) {
-    if (stock) {
-        return std::string("https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3/resolve/") +
-               parakeet_stock_revision + "/";
-    }
-    return std::string("https://huggingface.co/avion23/parakeet-tdt-0.6b-v3-ane/resolve/") + parakeet_tuned_revision +
-           "/";
-}
-
 std::string cohere_bundle_remote_subdir(CohereBundleVariant variant, Precision precision) {
     switch (variant) {
     case CohereBundleVariant::full_2b:
@@ -631,14 +620,6 @@ bool safetensors_complete(const std::string &path) {
     return tensors > 0 && data_len == size - 8 - header_len;
 }
 
-bool vocab_complete(const std::string &path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        return false;
-    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    return text.find('\n') != std::string::npos && text.find('\0') == std::string::npos;
-}
-
 bool cohere_vocab_complete(const std::string &path) {
     std::error_code ec;
     const auto sz = fs::file_size(path, ec);
@@ -673,84 +654,6 @@ bool mil_complete(const std::string &path) {
 bool non_empty_file_complete(const std::string &path) {
     std::error_code ec;
     return fs::is_regular_file(path, ec) && fs::file_size(path, ec) > 0 && !ec;
-}
-
-const std::vector<HostedAssetSpec> &coreml_bundle_assets(Precision precision) {
-    static const std::vector<HostedAssetSpec> q4 = {
-        {"cpu_head.safetensors", 43606316ULL, "f0f30d17c491577fb6733adecf9c2e44a49117cc5353c203e51fae2045235bbc",
-         safetensors_complete, true},
-        {"tokenizer.vocab", 101024ULL, parakeet_vocab_sha256, vocab_complete, false},
-        {"plan_report.json", 572ULL, "b40e143e4ca796d5fe3237a9ff663d7631f444595049b6409d1a942d429f9b0b",
-         non_empty_file_complete, false},
-        {"encoder_t112.mlmodelc/coremldata.bin", 360ULL,
-         "0e38eb4c246e8b9eab0022d4f147012a19d03f2f9063c1c3302578c0b3528db0", non_empty_file_complete, false},
-        {"encoder_t112.mlmodelc/metadata.json", 2685ULL,
-         "d2a83abfba07ff75f3299970ffe431eea11ada8c7a99eca1057630440928c426", non_empty_file_complete, false},
-        {"encoder_t112.mlmodelc/model.mil", 835306ULL,
-         "330f9ae44d7e37c9fbdfbf957694809575311f488df19e4cce48b98b73f5b6b9", mil_complete, false},
-        {"encoder_t112.mlmodelc/weights/weight.bin", 521880256ULL,
-         "5ad07aa68e023a047381ef3de318b2ca7333d740f8b1d42f712151ee9b053e14", non_empty_file_complete, true},
-        {"encoder_t112.mlmodelc/analytics/coremldata.bin", 243ULL,
-         "134fb6b6a45de6afe5169feb9bc7aba5f3523e7cff085556990d3d64afb09097", non_empty_file_complete, false},
-        {"encoder_t32.mlmodelc/coremldata.bin", 360ULL,
-         "37d7b6c703167edfbd8a006c4ecffd69d565117e0af68faa13b109f6fc6d35c3", non_empty_file_complete, false},
-        {"encoder_t32.mlmodelc/metadata.json", 2676ULL,
-         "499dc299062845bc146eab7e50d1620be54363ea843961c9ec24926758fc85be", non_empty_file_complete, false},
-        {"encoder_t32.mlmodelc/model.mil", 832492ULL,
-         "0d04c302d0a7792b48cb1ec76258dc86db0f5c6daa7863c3cb6b18824dc9182c", mil_complete, false},
-        {"encoder_t32.mlmodelc/weights/weight.bin", 514014656ULL,
-         "11d4e9244115d95d2737392f975914e75fa662434e9e30b48dd637d3fb2f3e09", non_empty_file_complete, true},
-        {"encoder_t32.mlmodelc/analytics/coremldata.bin", 243ULL,
-         "945e8caaf8939da411011c2fde13a21495a8086e3b5655a9c81f0a4dc373320b", non_empty_file_complete, false},
-    };
-    static const std::vector<HostedAssetSpec> q8 = {
-        {"cpu_head.safetensors", 87210304ULL, "4c3b50377e879e24542abb5f49d1f865e3bf75f13da27bbefd628a77e9d50bc1",
-         safetensors_complete, true},
-        {"tokenizer.vocab", 101024ULL, parakeet_vocab_sha256, vocab_complete, false},
-        {"plan_report.json", 545ULL, "007e45ac373fc7f0cd68a2e7641fe9369c5ffe14f96a548cc537156b86381c3f",
-         non_empty_file_complete, false},
-        {"encoder_t112.mlmodelc/coremldata.bin", 360ULL,
-         "d5edfa4f629615f955bf81e184061f53f2d7eb3309bd223497160a90216b25b4", non_empty_file_complete, false},
-        {"encoder_t112.mlmodelc/metadata.json", 2620ULL,
-         "d9ae27abd87f10efff5cd5c2bc8ce0848e30a31a53d13c6345931a0aba63fe3f", non_empty_file_complete, false},
-        {"encoder_t112.mlmodelc/model.mil", 881670ULL,
-         "f77ecd9a49b78ea5c0e5f2297db938705c885f9ca91f938f46ac4334c178ed6b", mil_complete, false},
-        {"encoder_t112.mlmodelc/weights/weight.bin", 664674944ULL,
-         "e4c4162f88fb91f160467e42a0bf1a041398428ea77c33505b058ee06eb15aef", non_empty_file_complete, true},
-        {"encoder_t112.mlmodelc/analytics/coremldata.bin", 243ULL,
-         "5dc529370d580b0a1147b49e2f3883519b79659c654508e880b1eecbed6be827", non_empty_file_complete, false},
-        {"encoder_t32.mlmodelc/coremldata.bin", 360ULL,
-         "a337ca64dc6d2eb120668fca56e10c888fe83a2d4833047674abb37b4c84a8c0", non_empty_file_complete, false},
-        {"encoder_t32.mlmodelc/metadata.json", 2611ULL,
-         "85b5c9bda6d7b46fa9c4ce979ebd00a215d27897761912ed38cf6b54b2a2e371", non_empty_file_complete, false},
-        {"encoder_t32.mlmodelc/model.mil", 879216ULL,
-         "f0842dc49d52c13f9b56ea35a7d73646339e4269ac94fe1ae32b02e0235f184c", mil_complete, false},
-        {"encoder_t32.mlmodelc/weights/weight.bin", 656809344ULL,
-         "0d1000bf76a152d0b7964f761720ce6aa4e443151ba72fba6f6fbb3eeb062545", non_empty_file_complete, true},
-        {"encoder_t32.mlmodelc/analytics/coremldata.bin", 243ULL,
-         "af25e428e3c0d625e05b1441f6c01d7ea53473d05fe63aa4e48cba76ef0a7a2d", non_empty_file_complete, false},
-    };
-    return precision == Precision::q4 ? q4 : q8;
-}
-
-bool coreml_bundle_complete(const std::string &bundle_dir, Precision precision) {
-    const fs::path root(bundle_dir);
-    std::error_code ec;
-    if (!fs::is_directory(root, ec))
-        return false;
-    // Also accept a locally exported unified shared-bucket `encoder.mlmodelc` bundle.
-    if (fs::is_directory(root / "encoder.mlmodelc", ec)) {
-        return safetensors_complete((root / "cpu_head.safetensors").string()) &&
-               vocab_complete((root / "tokenizer.vocab").string()) &&
-               mil_complete((root / "encoder.mlmodelc" / "model.mil").string()) &&
-               non_empty_file_complete((root / "encoder.mlmodelc" / "weights" / "weight.bin").string());
-    }
-    for (const auto &asset : coreml_bundle_assets(precision)) {
-        const fs::path p = root / asset.rel_path;
-        if (!fs::is_regular_file(p, ec) || fs::file_size(p, ec) != asset.expected_bytes || !asset.complete(p.string()))
-            return false;
-    }
-    return true;
 }
 
 void verify_bundle_against_manifest(const std::string &bundle_dir, const BundleManifest &manifest,
@@ -906,134 +809,5 @@ void download_cohere_coreml(const std::string &dir_str, CohereBundleVariant vari
     verify_manifest_entries_impl(stage_dir.string(), manifest, precision, /*verify_sha256=*/false);
     promote_staged_bundle_dir(stage_dir.string(), final_dir.string());
     std::printf("ok  %s (%zu files sha256 verified)\n", final_dir.c_str(), manifest.files.size());
-}
-
-void download_parakeet_coreml(const std::string &dir_str, Precision precision, bool allow_metered) {
-    const char *prec_tag = precision == Precision::q4 ? "q4" : "q8";
-    const std::string subdir = std::string("coreml_") + prec_tag;
-    const fs::path root(dir_str);
-    const fs::path final_dir = root / subdir;
-    fs::create_directories(root);
-    (void)exclude_from_backup(root.string());
-
-    if (coreml_bundle_complete(final_dir.string(), precision)) {
-        (void)exclude_from_backup(final_dir.string());
-        std::printf("ok  %s (already there)\n", final_dir.c_str());
-        return;
-    }
-
-    const fs::path stage_dir = root / (".downloading_" + subdir);
-    fs::create_directories(stage_dir);
-    (void)exclude_from_backup(stage_dir.string());
-    const std::string base = parakeet_base_url(false) + subdir + "/";
-
-    for (const auto &asset : coreml_bundle_assets(precision)) {
-        const fs::path dest = stage_dir / asset.rel_path;
-        fs::create_directories(dest.parent_path());
-        const auto verified = [&](const fs::path &candidate) {
-            std::error_code ec;
-            return fs::is_regular_file(candidate, ec) && fs::file_size(candidate, ec) == asset.expected_bytes &&
-                   asset.complete(candidate.string()) && sha256_file(candidate.string()) == asset.expected_sha256;
-        };
-        if (verified(dest)) {
-            std::printf("ok  %s/%s (cached in stage)\n", subdir.c_str(), asset.rel_path);
-            continue;
-        }
-        const fs::path part = fs::path(dest.string() + ".part");
-        if (!verified(part)) {
-            std::error_code ec;
-            if (fs::is_regular_file(part, ec) && fs::file_size(part, ec) >= asset.expected_bytes) {
-                fs::remove(part, ec);
-            }
-            std::printf("downloading %s/%s -> %s\n", subdir.c_str(), asset.rel_path, final_dir.c_str());
-            fetch_https_file(base + asset.rel_path, part, asset.resumable, allow_metered);
-            if (!fs::is_regular_file(part, ec) || fs::file_size(part, ec) != asset.expected_bytes ||
-                !asset.complete(part.string())) {
-                fs::remove(part, ec);
-                throw std::runtime_error(subdir + "/" + asset.rel_path +
-                                         ": incomplete or truncated download; retry 'ane-dictate download'");
-            }
-            const std::string actual_sha = sha256_file(part.string());
-            if (actual_sha != asset.expected_sha256) {
-                fs::remove(part, ec);
-                throw std::runtime_error(subdir + "/" + asset.rel_path + ": SHA-256 mismatch (expected " +
-                                         asset.expected_sha256 + ", got " + actual_sha + ")");
-            }
-        }
-        fs::rename(part, dest);
-        (void)exclude_from_backup(dest.string());
-    }
-
-    std::unordered_set<std::string> allowed_files;
-    const auto &parakeet_assets = coreml_bundle_assets(precision);
-    allowed_files.reserve(parakeet_assets.size());
-    for (const auto &asset : parakeet_assets)
-        allowed_files.insert(asset.rel_path);
-    prune_unlisted_stage_entries(stage_dir, allowed_files);
-
-    // Also mirror tokenizer.vocab at <root>/tokenizer.vocab so tools reading root vocab work seamlessly.
-    std::error_code ec;
-    const fs::path root_vocab = root / "tokenizer.vocab";
-    if (!vocab_complete(root_vocab.string())) {
-        fs::copy_file(stage_dir / "tokenizer.vocab", root_vocab, fs::copy_options::overwrite_existing, ec);
-        (void)exclude_from_backup(root_vocab.string());
-    }
-
-    promote_staged_bundle_dir(stage_dir.string(), final_dir.string());
-    std::printf("ok  %s (13 files sha256 verified)\n", final_dir.c_str());
-}
-
-void download_parakeet(const std::string &dir_str, bool stock, bool allow_metered) {
-    struct Asset {
-        const char *name;
-        const char *expected_sha256;
-        bool (*complete)(const std::string &path);
-        bool resumable;
-    };
-    const std::string base = parakeet_base_url(stock);
-    const Asset assets[] = {
-        {"model.safetensors", stock ? parakeet_stock_safetensors_sha256 : parakeet_tuned_safetensors_sha256,
-         safetensors_complete, true},
-        {"tokenizer.vocab", parakeet_vocab_sha256, vocab_complete, false},
-    };
-    const fs::path dir(dir_str);
-    fs::create_directories(dir);
-    (void)exclude_from_backup(dir.string());
-
-    for (const auto &asset : assets) {
-        const fs::path dest = dir / asset.name;
-        if (asset.complete(dest.string())) {
-            (void)exclude_from_backup(dest.string());
-            std::printf("ok  %s (already there)\n", dest.c_str());
-            continue;
-        }
-        const fs::path part = dir / (std::string(asset.name) + ".part");
-        const auto part_verified = [&]() {
-            return asset.complete(part.string()) && sha256_file(part.string()) == asset.expected_sha256;
-        };
-        if (!part_verified()) {
-            if (asset.complete(part.string())) {
-                // Complete structure with wrong SHA-256 cannot be repaired by Range resume.
-                fs::remove(part);
-            }
-            std::printf("downloading %s -> %s\n", asset.name, dest.c_str());
-            fetch_https_file(base + asset.name, part, asset.resumable, allow_metered);
-            if (!asset.complete(part.string())) {
-                fs::remove(part);
-                throw std::runtime_error(std::string(asset.name) + ": the download is not a complete file; removed " +
-                                         part.string() + ", retry the download");
-            }
-            const std::string actual_sha = sha256_file(part.string());
-            if (actual_sha != asset.expected_sha256) {
-                fs::remove(part);
-                throw std::runtime_error(std::string(asset.name) + ": SHA-256 mismatch (expected " +
-                                         asset.expected_sha256 + ", got " + actual_sha + "); removed " + part.string());
-            }
-        }
-        (void)exclude_from_backup(part.string());
-        fs::rename(part, dest);
-        (void)exclude_from_backup(dest.string());
-        std::printf("ok  %s (sha256 verified)\n", dest.c_str());
-    }
 }
 } // namespace dictate

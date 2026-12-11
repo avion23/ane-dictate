@@ -64,15 +64,6 @@ int main() {
     check(!safetensors_complete((dir / "missing").string()), "a missing file is not");
     check(!safetensors_complete(dir.string()), "a directory is not");
 
-    const auto vocab = (dir / "tokenizer.vocab").string();
-    write_file(vocab, "<unk>\t0\n\xe2\x96\x81the\t-3.2\n");
-    check(vocab_complete(vocab), "a vocabulary of pieces is complete");
-    write_file(vocab, "");
-    check(!vocab_complete(vocab), "an empty vocabulary is not");
-    write_file(vocab, std::string("\x00\x01\n\x00", 4));
-    check(!vocab_complete(vocab), "binary data is no vocabulary");
-    check(!vocab_complete((dir / "missing").string()), "a missing vocabulary is not");
-
     // FIPS 180-4 SHA-256 test vectors ("", "abc", multi-block >64B).
     const auto sha_empty = (dir / "empty.bin").string();
     write_file(sha_empty, "");
@@ -87,44 +78,13 @@ int main() {
     check(sha256_file(sha_multi) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
           "SHA-256 of 448-bit multi-block vector");
 
-    // Immutable Hugging Face revision pinning & backup exclusion.
-    const std::string tuned_url = parakeet_base_url(false);
-    const std::string stock_url = parakeet_base_url(true);
-    check(tuned_url.find("/resolve/main/") == std::string::npos &&
-              tuned_url.find(parakeet_tuned_revision) != std::string::npos,
-          "tuned URL pins immutable commit revision");
-    check(stock_url.find("/resolve/main/") == std::string::npos &&
-              stock_url.find(parakeet_stock_revision) != std::string::npos,
-          "stock URL pins immutable commit revision");
     check(exclude_from_backup(sha_abc), "sets NSURLIsExcludedFromBackupKey on downloaded file");
 
-    // Pinned CoreML Q4 / Q8 bundle manifests & structural completeness checks.
-    const auto &q4_assets = coreml_bundle_assets(Precision::q4);
-    const auto &q8_assets = coreml_bundle_assets(Precision::q8);
-    check(q4_assets.size() == 13 && q8_assets.size() == 13, "CoreML Q4 and Q8 manifests each pin 13 files");
-    check(q4_assets[0].expected_bytes == 43606316ULL, "CoreML Q4 pins F16 BOS-shield cpu_head.safetensors (43.6 MB)");
-    for (const auto &asset : q4_assets) {
-        check(asset.expected_bytes > 0 && std::string(asset.expected_sha256).size() == 64,
-              "every CoreML Q4 asset has non-zero byte length and 64-hex SHA-256");
-    }
     const auto mil_path = (dir / "test.mil").string();
     write_file(mil_path, "program(1.3) { func main<ios18>() {} }\n");
     check(mil_complete(mil_path), "valid MIL 1.3 program passes mil_complete");
     write_file(mil_path, "<!DOCTYPE html>error");
     check(!mil_complete(mil_path), "HTML error response fails mil_complete");
-
-    const auto mock_bundle = dir / "coreml_q4";
-    check(!coreml_bundle_complete(mock_bundle.string(), Precision::q4), "missing CoreML bundle is not complete");
-    std::filesystem::create_directories(mock_bundle / "encoder.mlmodelc" / "weights");
-    write_file(mock_bundle / "cpu_head.safetensors", safetensors(header, 20));
-    write_file(mock_bundle / "tokenizer.vocab", "<unk>\t0\n\xe2\x96\x81the\t-3.2\n");
-    write_file(mock_bundle / "encoder.mlmodelc" / "model.mil", "program(1.3) { func main<ios18>() {} }\n");
-    write_file(mock_bundle / "encoder.mlmodelc" / "weights" / "weight.bin", "weights");
-    check(coreml_bundle_complete(mock_bundle.string(), Precision::q4),
-          "shared encoder.mlmodelc bundle passes structural completeness");
-    write_file(mock_bundle / "encoder.mlmodelc" / "weights" / "weight.bin", "");
-    check(!coreml_bundle_complete(mock_bundle.string(), Precision::q4),
-          "empty weight.bin fails structural completeness");
 
     // --- Cohere Transcribe 2.0 HF URLs, revision pinning & manifest verification ---
     check(cohere_bundle_remote_subdir(CohereBundleVariant::full_2b, Precision::q8) == "coreml_q8",
@@ -419,20 +379,22 @@ int main() {
         check(info_s3.has_value() && info_s3->layout == EncoderLayout::staged_chain && info_s3->stage_count == 3,
               "inspect_coreml_bundle accepts exact 3-stage manifest match");
 
-        // 7. Parakeet manifest declaring stages != 1 -> must reject.
-        const auto p_bad = stages_root / "parakeet_stages2";
-        std::filesystem::create_directories(p_bad / "encoder.mlmodelc" / "weights");
-        write_file(p_bad / "cpu_head.safetensors", valid_head);
-        write_file(p_bad / "tokenizer.vocab", "<unk>\t0\n\xe2\x96\x81the\t-3.2\n");
-        write_file(p_bad / "encoder.mlmodelc" / "model.mil", valid_mil);
-        write_file(p_bad / "encoder.mlmodelc" / "weights" / "weight.bin", valid_weights);
-        write_file(p_bad / "bundle_manifest.json", "{\"model_family\":\"parakeet\",\"stages\":2}\n");
-        check(!inspect_coreml_bundle(p_bad.string()).has_value(),
-              "inspect_coreml_bundle rejects Parakeet manifest with stages != 1");
-        write_file(p_bad / "bundle_manifest.json", "{\"model_family\":\"parakeet\",\"stages\":1}\n");
-        const auto info_p = inspect_coreml_bundle(p_bad.string());
-        check(info_p.has_value() && info_p->family == ModelFamily::parakeet && info_p->stage_count == 1,
-              "inspect_coreml_bundle accepts Parakeet manifest with stages == 1");
+        // 7. Unsupported legacy model_family manifest -> must reject cleanly.
+        const auto legacy_dir = stages_root / "legacy_family";
+        std::filesystem::create_directories(legacy_dir / "encoder_t112.mlmodelc" / "weights");
+        write_file(legacy_dir / "cpu_head.safetensors", valid_head);
+        write_file(legacy_dir / "cohere_vocab.json", cohere_vocab_json);
+        write_file(legacy_dir / "encoder_t112.mlmodelc" / "model.mil", valid_mil);
+        write_file(legacy_dir / "encoder_t112.mlmodelc" / "weights" / "weight.bin", valid_weights);
+        write_file(legacy_dir / "bundle_manifest.json", "{\"model_family\":\"parakeet\",\"stages\":1}\n");
+        check(!inspect_coreml_bundle(legacy_dir.string()).has_value(),
+              "inspect_coreml_bundle rejects unsupported legacy model_family");
+        expect_parse_reject(
+            R"({"schema_version":1,"model_family":"parakeet","precision":"q4","stages":1,"head_file":"cpu_head.safetensors",)"
+            R"("vocab_file":"tokenizer.vocab","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+                dummy_sha + R"("},"tokenizer.vocab":{"bytes":4,"sha256":")" + dummy_sha +
+                R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+            "parse_bundle_manifest rejects unsupported legacy model_family");
     }
 
     // Atomic stage promotion replaces existing final_dir cleanly without leaving .replacing_* behind.

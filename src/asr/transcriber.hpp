@@ -33,8 +33,6 @@ class Transcriber {
     // Transcribes clips longer than max_chunk_samples() in pieces cut at the quietest point near the end of each
     // window; the text is the words of words() joined by a space, one line. Where such a cut runs through speech the
     // next piece starts piece_overlap earlier and the words both pieces heard are merged (merge_overlap_words).
-    // Parakeet detects the language itself; it uses `language` only to tell hesitation sounds from words ("um", "er"
-    // are words in de and nl).
     std::string operator()(const std::vector<float> &samples, Language language);
     // The same pieces as words with end timestamps (samples from the start of `samples`) and softmax confidences.
     std::vector<Word> words(const std::vector<float> &samples, Language language);
@@ -72,8 +70,8 @@ class Transcriber {
     virtual std::string transcribe(const float *samples, size_t n, Language language) = 0;
     // The same as words. `resume_at`: the piece starts at that sample of the piece of the previous call (the two
     // share its samples from there on). A backend whose decoder can read on from the words of that piece does so
-    // instead of starting an utterance inside speech, and says where (PieceWords::from; see
-    // parakeet::decode_greedy). The default, for a backend without word timestamps, splits transcribe().
+    // instead of starting an utterance inside speech, and says where (PieceWords::from). The default, for a backend
+    // without word timestamps, splits transcribe().
     virtual PieceWords transcribe_words(const float *samples, size_t n, Language language,
                                         std::optional<size_t> resume_at);
     Timing timing_{};
@@ -127,7 +125,6 @@ struct Seam {
 bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next,
                   std::optional<size_t> from = std::nullopt);
 
-// Throws if the backend is not built in or DIR does not hold its model. The Whistle backend has one model and
-// ignores `precision`.
+// Throws if the backend is unknown or `model_dir` does not hold a valid CoreML bundle.
 std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string &model_dir, Precision precision);
 } // namespace dictate

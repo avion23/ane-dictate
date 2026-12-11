@@ -234,15 +234,15 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
     check(!dictate::has_valid_coreml_bundle((base / "gapped").string(), dictate::Precision::q4),
           "gapped stage chain (s0 + s2 without s1) fails closed");
 
-    // Adversarial: Parakeet bundle missing tokenizer.vocab MUST fail closed!
-    const fs::path no_vocab = base / "parakeet_novocab" / "coreml_q4";
+    // Adversarial: Cohere bundle missing cohere_vocab.json MUST fail closed!
+    const fs::path no_vocab = base / "cohere_novocab" / "coreml_q4";
     make_mock_mlmodelc(no_vocab / "encoder_t112.mlmodelc");
     touch_file(no_vocab / "cpu_head.safetensors", "head");
-    check(!dictate::has_valid_coreml_bundle((base / "parakeet_novocab").string(), dictate::Precision::q4),
-          "Parakeet bundle without tokenizer.vocab fails closed");
-    touch_file(no_vocab / "tokenizer.vocab", "v");
-    check(dictate::has_valid_coreml_bundle((base / "parakeet_novocab").string(), dictate::Precision::q4),
-          "Parakeet bundle with tokenizer.vocab + encoder_t112 + cpu_head validates cleanly");
+    check(!dictate::has_valid_coreml_bundle((base / "cohere_novocab").string(), dictate::Precision::q4),
+          "Cohere bundle without cohere_vocab.json fails closed");
+    touch_file(no_vocab / "cohere_vocab.json", "{}");
+    check(dictate::has_valid_coreml_bundle((base / "cohere_novocab").string(), dictate::Precision::q4),
+          "Cohere bundle with cohere_vocab.json + encoder_t112 + cpu_head validates cleanly");
 
     const fs::path uncomp = base / "uncompiled" / "coreml_q4";
     fs::create_directories(uncomp / "encoder_t112.mlpackage");

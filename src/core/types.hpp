@@ -25,7 +25,7 @@ inline std::string_view trim(std::string_view s) {
         return {};
     return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
 }
-enum class Backend : uint8_t { parakeet_ane, parakeet_coreml, parakeet_mlx, cohere_coreml, whistle };
+enum class Backend : uint8_t { cohere_coreml };
 enum class Precision : uint8_t { q8, q4 };
 enum class Language : uint8_t {
     en, de, fr, es, it, nl, pl,
@@ -34,10 +34,7 @@ enum class Language : uint8_t {
     detect
 };
 
-// First 7 match Whistle's tag table; first 25 are Parakeet TDT 0.6B v3's European languages; trailing 5 add
-// Cohere Transcribe 2.0's non-European languages (30 total, fitting inside LanguageMask's 32-bit bitset).
-inline constexpr size_t whistle_language_count = 7;
-inline constexpr size_t parakeet_language_count = 25;
+// 30 supported ISO 639-1 language codes fitting inside LanguageMask's 32-bit bitset.
 inline constexpr std::array<std::string_view, 30> language_codes{
     "en", "de", "fr", "es", "it", "nl", "pl",
     "pt", "ru", "uk", "bg", "el", "cs", "sk", "hu", "ro", "hr", "sl", "da", "sv", "fi", "et", "lv", "lt", "mt",
@@ -60,16 +57,8 @@ struct Word {
 };
 
 inline std::optional<Backend> parse_backend(std::string_view name) {
-    if (name == "parakeet-ane" || name == "parakeet")
-        return Backend::parakeet_ane;
-    if (name == "parakeet-coreml")
-        return Backend::parakeet_coreml;
-    if (name == "parakeet-mlx")
-        return Backend::parakeet_mlx;
     if (name == "cohere-coreml" || name == "cohere")
         return Backend::cohere_coreml;
-    if (name == "whistle")
-        return Backend::whistle;
     return std::nullopt;
 }
 
@@ -94,9 +83,9 @@ inline std::optional<Language> parse_language(std::string_view code) {
     return std::nullopt;
 }
 
-// Compact 32-bit bitset over all 25 supported ISO 639-1 European languages.
-// Under `--lang auto` (`all_supported()`), all 25 languages and scripts (Latin, Cyrillic, Greek) are active;
-// when a user or keyboard specifies an active subset (e.g. `en,de,es`), all inactive scripts/diacritics are masked.
+// Compact 32-bit bitset over all 30 supported ISO 639-1 languages.
+// Under `--lang auto` (`all_supported()`), Cohere uses `<|unklang|>` for automatic language detection / code-switching;
+// when a single language is selected, Cohere locks its 6-token prompt to that language.
 struct LanguageMask {
     uint32_t bits = all_bits;
     static constexpr uint32_t all_bits = (uint32_t(1) << language_codes.size()) - 1u;
