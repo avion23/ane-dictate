@@ -13,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <iterator>
 #include <stdexcept>
@@ -94,16 +95,38 @@ bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overla
 }
 
 void place_untimed(std::vector<Word> &words, size_t size) {
-    if (std::none_of(words.begin(), words.end(), [](const Word &w) { return w.end_sample == 0; }))
+    if (words.empty() || size == 0)
         return;
-    size_t chars = 0;
-    for (const auto &w : words)
-        chars += w.text.size() + 1;
-    size_t seen = 0;
-    for (auto &w : words) {
-        w.start_sample = size * seen / chars;
-        seen += w.text.size() + 1;
-        w.end_sample = size * seen / chars;
+    if (std::any_of(words.begin(), words.end(), [](const Word &w) { return w.end_sample == 0; })) {
+        size_t chars = 0;
+        for (const auto &w : words)
+            chars += w.text.size() + 1;
+        size_t seen = 0;
+        for (auto &w : words) {
+            w.start_sample = size * seen / chars;
+            seen += w.text.size() + 1;
+            w.end_sample = size * seen / chars;
+        }
+        return;
+    }
+    // Repair collapsed frame-0 attention-sink prefixes (>= 2 leading words starting at sample 0) so overlap seams
+    // align against true acoustic positions instead of [0, 40 ms].
+    if (words.size() >= 2 && words[0].start_sample == 0 && words[1].start_sample == 0) {
+        size_t p = 1;
+        while (p + 1 < words.size() && words[p + 1].start_sample == 0)
+            ++p;
+        const size_t hi = (p + 1 < words.size()) ? std::min(size, words[p + 1].start_sample) : size;
+        if (hi > 0) {
+            size_t chars = 0;
+            for (size_t i = 0; i <= p; ++i)
+                chars += words[i].text.size() + 1;
+            size_t seen = 0;
+            for (size_t i = 0; i <= p; ++i) {
+                words[i].start_sample = hi * seen / chars;
+                seen += words[i].text.size() + 1;
+                words[i].end_sample = std::max(words[i].start_sample, hi * seen / chars);
+            }
+        }
     }
 }
 
@@ -113,14 +136,18 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
     const size_t seam = overlap_start + (overlap_end - overlap_start) / 2;
     const size_t m = tail_a.size(), n = head_b.size();
     // The same word heard twice. A piece that starts inside speech places its first words late, by up to a few
-    // hundred ms, so the two hearings need not share samples; but two that share none and lie each on the side of
-    // its own piece's edge are two words, neither heard well.
+    // hundred ms, so the two hearings need not share samples; conversely, an onset-anchored model whose end_sample
+    // spans a trailing pause can shift the midpoint past max_drift while the two hearings overlap and share the same
+    // onset. Two hearings that share no samples and lie each on the side of its own piece's edge are two fragments.
     const auto same = [&](size_t i, size_t j) {
         const Word &a = tail_a[i], &b = head_b[j];
         const size_t mid_a = midpoint(a), mid_b = midpoint(b);
         const bool disjoint = a.start_sample >= b.end_sample || b.start_sample >= a.end_sample;
-        return (mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a) <= max_drift &&
-               !(disjoint && mid_a > seam && mid_b <= seam) && same_word(a.text, b.text);
+        const size_t mid_diff = mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a;
+        const size_t start_diff =
+            a.start_sample > b.start_sample ? a.start_sample - b.start_sample : b.start_sample - a.start_sample;
+        const bool time_aligned = mid_diff <= max_drift || (!disjoint && start_diff <= max_drift);
+        return time_aligned && !(disjoint && mid_a > seam && mid_b <= seam) && same_word(a.text, b.text);
     };
     // lcs[i * (n + 1) + j]: the most words tail_a[i, m) and head_b[j, n) have in common, in order.
     std::vector<uint32_t> lcs((m + 1) * (n + 1), 0);
@@ -144,14 +171,31 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             if (midpoint(head_b[j0]) > seam || head_b[j0].start_sample >= a_heard_to)
                 merged.push_back(head_b[j0]);
     };
+    const auto ends_sentence = [](std::string_view s) {
+        return !s.empty() && (s.back() == '.' || s.back() == '!' || s.back() == '?');
+    };
+    const auto starts_upper = [](std::string_view s) {
+        return !s.empty() && std::isupper(static_cast<unsigned char>(s.front())) != 0;
+    };
     for (size_t i = 0, j = 0; i < m && j < n;) {
         if (same(i, j) && at(i, j) == at(i + 1, j + 1) + 1) {
             take_unmatched(i, j);
             const float confidence = std::max(tail_a[i].confidence, head_b[j].confidence);
             const float margin = std::max(tail_a[i].margin, head_b[j].margin);
-            merged.push_back(midpoint(tail_a[i]) <= seam ? std::move(tail_a[i]) : head_b[j]);
-            merged.back().confidence = confidence;
-            merged.back().margin = margin;
+            const bool prefer_a = midpoint(tail_a[i]) <= seam;
+            Word chosen = prefer_a ? std::move(tail_a[i]) : head_b[j];
+            // A chunk cut through speech induces spurious terminal punctuation on tail_a's final word and spurious
+            // sentence-initial capitalization on head_b's first word; prefer the interior hearing's orthography.
+            if (prefer_a && i + 1 == m && j + 1 < n && ends_sentence(chosen.text) && !ends_sentence(head_b[j].text) &&
+                !starts_upper(head_b[j].text)) {
+                chosen.text = head_b[j].text;
+            } else if (!prefer_a && j == 0 && i > 0 && starts_upper(chosen.text) && !starts_upper(tail_a[i].text) &&
+                       !ends_sentence(tail_a[i].text)) {
+                chosen.text = tail_a[i].text;
+            }
+            chosen.confidence = confidence;
+            chosen.margin = margin;
+            merged.push_back(std::move(chosen));
             i0 = ++i;
             j0 = ++j;
         } else if (at(i + 1, j) >= at(i, j + 1)) {

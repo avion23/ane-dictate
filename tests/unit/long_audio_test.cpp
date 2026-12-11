@@ -531,6 +531,88 @@ int main() {
         join_resumed(disjoint_a, disjoint_b, 6000, 16000);
         disjoint_a.insert(disjoint_a.end(), disjoint_b.begin(), disjoint_b.end());
         check(texts(disjoint_a) == "one two three", "join_resumed: without shared anchor drops tail_a starting >= from");
+
+        // Cohere pause-stretched overlap seam (replays clause_pauses_breaths/pause_1):
+        // Piece A ends with "buffers." [5.84-6.24 s] (mid 6.04 s, spurious chunk-end period); Piece B starts with
+        // "buffers" [5.97-7.41 s] (mid 6.69 s, end stretched across pause to "and" at 7.41 s).
+        // |mid_b - mid_a| = 650 ms > 640 ms max_drift, yet spans overlap on [5.97, 6.24] with |start_diff| = 130 ms.
+        // merge_overlap_words() must anchor them as ONE word and prefer the interior hearing without the cut-end '.'.
+        std::vector<Word> pause_a = {
+            {"ring", 85000, 93440, 0.95f, 0.90f},
+            {"buffers.", 93440, 99840, 0.95f, 0.90f},
+        };
+        const std::vector<Word> pause_b = {
+            {"buffers", 95520, 118560, 0.95f, 0.90f},
+            {"and", 118560, 123680, 0.95f, 0.90f},
+            {"queues.", 123680, 130000, 0.95f, 0.90f},
+        };
+        merge_overlap_words(pause_a, pause_b, 92000, 108000);
+        check(texts(pause_a) == "ring buffers and queues.",
+              "merge: pause-stretched overlapping seam merges once and drops chunk-end spurious period");
+
+        // Chunk-start spurious capitalization: Piece B starts mid-sentence with "Buffers" while Piece A heard it
+        // cleanly in the interior as lowercase "buffers" -> keeps lowercase "buffers".
+        std::vector<Word> cap_a = {
+            {"ring", 85000, 93440, 0.95f, 0.90f},
+            {"buffers", 93440, 101000, 0.95f, 0.90f},
+            {"and", 101000, 106000, 0.95f, 0.90f},
+        };
+        const std::vector<Word> cap_b = {
+            {"Buffers", 93600, 101200, 0.95f, 0.90f},
+            {"and", 101200, 106200, 0.95f, 0.90f},
+            {"queues.", 106200, 114000, 0.95f, 0.90f},
+        };
+        merge_overlap_words(cap_a, cap_b, 90000, 106000);
+        check(texts(cap_a) == "ring buffers and queues.",
+              "merge: interior lowercase hearing wins over chunk-start spurious capitalization");
+    }
+
+    {
+        // place_untimed() and transcribe_long() repair frame-0 collapsed prefix timestamps ([0, 640] on multiple
+        // leading words) proportionally across [0, next.start_sample] while leaving valid timestamps untouched.
+        std::vector<Word> collapsed{
+            {"I", 0, 640, 0.9f},
+            {"have", 0, 640, 0.9f},
+            {"been", 0, 640, 0.9f},
+            {"using", 24000, 32000, 0.95f},
+        };
+        place_untimed(collapsed, 3 * sample_rate);
+        check(collapsed[0].end_sample > 640 && collapsed[0].end_sample <= collapsed[1].start_sample &&
+                  collapsed[1].end_sample <= collapsed[2].start_sample && collapsed[2].end_sample == 24000 &&
+                  collapsed[3].start_sample == 24000 && collapsed[3].end_sample == 32000,
+              "collapsed prefix: place_untimed() spreads [0, 640] prefix across [0, next.start_sample]");
+
+        class CollapsedModel final : public Transcriber {
+          public:
+            const char *encoder_device() const override { return "test"; }
+
+          protected:
+            size_t max_chunk_samples() const override { return 8 * sample_rate; }
+            std::string transcribe(const float *, size_t, Language) override { return {}; }
+            PieceWords transcribe_words(const float *, size_t, Language, std::optional<size_t>) override {
+                return {{{"I", 0, 640, 0.9f},
+                         {"have", 0, 640, 0.9f},
+                         {"been", 0, 640, 0.9f},
+                         {"using", 24000, 32000, 0.95f}},
+                        std::nullopt};
+            }
+        };
+        std::vector<float> clip(3 * sample_rate, 0.f);
+        for (size_t i = sample_rate / 4; i < sample_rate * 2; ++i)
+            clip[i] = 0.15f * std::sin(2.f * 3.1415926f * 440.f * float(i) / float(sample_rate));
+        size_t pos = 0;
+        CollapsedModel model;
+        const auto heard = hear(model, [&](float *dst, size_t max) {
+            const size_t n = std::min(max, clip.size() - pos);
+            std::copy_n(clip.data() + pos, n, dst);
+            pos += n;
+            return n;
+        });
+        const auto &words = heard.words;
+        check(words.size() == 4 && words[0].end_sample > 640 && words[0].end_sample <= words[1].start_sample &&
+                  words[1].end_sample <= words[2].start_sample && words[2].end_sample == 24000 &&
+                  words[3].start_sample == 24000 && words[3].end_sample == 32000,
+              "collapsed prefix: transcribe_long() spreads [0, 640] prefix across [0, next.start_sample]");
     }
 
     if (failures)
