@@ -1,3 +1,4 @@
+#include "asr/bundle_manifest.hpp"
 #include "asr/transcriber.hpp"
 #include "cli/batch.hpp"
 #include "cli/download.hpp"
@@ -127,12 +128,12 @@ std::string default_model_dir(const char *subdir) {
     return home + "/Library/Application Support/ane-dictate/" + subdir;
 }
 
+bool has_coreml_bundle(const fs::path &root, dictate::Precision prec) {
+    return dictate::has_valid_coreml_bundle(root.string(), prec);
+}
+
 bool has_coreml_bundle(const fs::path &root, const char *prec) {
-    const fs::path cdir = root / (std::string("coreml_") + prec);
-    std::error_code ec;
-    return fs::is_directory(cdir / "encoder.mlmodelc", ec) ||
-           fs::is_directory(cdir / "encoder_t112.mlmodelc", ec) ||
-           fs::is_directory(cdir / "encoder_s0_t112.mlmodelc", ec);
+    return has_coreml_bundle(root, std::strcmp(prec, "q8") == 0 ? dictate::Precision::q8 : dictate::Precision::q4);
 }
 
 const char *preferred_cohere_subdir() {
@@ -275,8 +276,10 @@ Args parse(int argc, char **argv) {
         }
         const bool cohere_installed =
             !probe_cohere_dir.empty() &&
-            (has_coreml_bundle(probe_cohere_dir, "q8") || has_coreml_bundle(probe_cohere_dir, "q4"));
-        const bool q4_installed = !probe_parakeet_dir.empty() && has_coreml_bundle(probe_parakeet_dir, "q4");
+            (has_coreml_bundle(probe_cohere_dir, dictate::Precision::q8) ||
+             has_coreml_bundle(probe_cohere_dir, dictate::Precision::q4));
+        const bool q4_installed =
+            !probe_parakeet_dir.empty() && has_coreml_bundle(probe_parakeet_dir, dictate::Precision::q4);
         const std::string auto_backend =
             (a.command == Command::download)
                 ? (a.stock ? "parakeet-ane" : "parakeet-coreml")
@@ -310,7 +313,8 @@ Args parse(int argc, char **argv) {
                     cohere_probe.clear();
                 }
             }
-            const bool cohere_has_q8 = !cohere_probe.empty() && has_coreml_bundle(cohere_probe, "q8");
+            const bool cohere_has_q8 =
+                !cohere_probe.empty() && has_coreml_bundle(cohere_probe, dictate::Precision::q8);
             const char *auto_prec =
                 (a.backend == dictate::Backend::cohere_coreml)
                     ? (cohere_has_q8 ? "q8" : "q4")
@@ -411,7 +415,8 @@ void doctor(const Args &a) {
         std::printf("active:        %s [%s] (%s)\n", backend_label(a.backend),
                     a.precision == dictate::Precision::q8 ? "q8" : "q4", a.model.c_str());
     }
-    for (const auto &[label, sub] : {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
+    for (const auto &[label, sub] :
+         {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
         const fs::path c_root = default_model_dir(sub);
         std::string ready;
         for (const char *p : {"q4", "q8"}) {
@@ -428,8 +433,7 @@ void doctor(const Args &a) {
     std::string coreml_ready;
     bool has_q4 = false;
     for (const char *p : {"q4", "q8"}) {
-        const fs::path cdir = parakeet_dir / (std::string("coreml_") + p);
-        if (fs::exists(cdir / "encoder.mlmodelc") || fs::exists(cdir / "encoder_t112.mlmodelc")) {
+        if (has_coreml_bundle(parakeet_dir, p)) {
             if (!coreml_ready.empty())
                 coreml_ready += ", ";
             coreml_ready += p;

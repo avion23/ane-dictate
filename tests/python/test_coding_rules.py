@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -67,11 +69,12 @@ def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
 def test_physical_module_dag_has_zero_upward_includes() -> None:
     """Enforces core -> ane -> asr -> {platform, daemon} -> cli upward-include ban."""
     forbidden_by_layer: dict[str, set[str]] = {
-        "core": {"ane", "asr", "platform", "daemon", "cli"},
-        "ane": {"asr", "platform", "daemon", "cli"},
-        "asr": {"platform", "daemon", "cli"},
-        "platform": {"asr", "daemon", "cli"},
-        "daemon": {"cli"},
+        "core": {"ane", "asr", "ffi", "platform", "daemon", "cli"},
+        "ane": {"asr", "ffi", "platform", "daemon", "cli"},
+        "asr": {"ffi", "platform", "daemon", "cli"},
+        "ffi": {"platform", "daemon", "cli"},
+        "platform": {"asr", "ffi", "daemon", "cli"},
+        "daemon": {"ffi", "cli"},
     }
     violations: list[str] = []
     for path in _iter_cpp_files(SRC_ROOT):
@@ -217,6 +220,30 @@ def _declared_versions() -> dict[str, str]:
     }
 
 
+def test_c99_ffi_header_and_realtime_nonblocking_annotations() -> None:
+    ffi_h = (SRC_ROOT / "ffi" / "dictate_ffi.h").read_text(encoding="utf-8")
+    for banned_cpp in ("namespace ", "std::", "class ", "template<", "template <", "<vector>", "<string>"):
+        assert banned_cpp not in ffi_h, f"src/ffi/dictate_ffi.h must remain pure C99/C11; found '{banned_cpp}'"
+    assert "DICTATE_NONBLOCKING" in ffi_h, "src/ffi/dictate_ffi.h must annotate RT functions with DICTATE_NONBLOCKING"
+    for rel in ("core/audio_io.hpp", "core/spsc_queue.hpp", "platform/hud.hpp", "platform/recorder.hpp"):
+        text = (SRC_ROOT / rel).read_text(encoding="utf-8")
+        assert "DICTATE_NONBLOCKING" in text, f"src/{rel} missing DICTATE_NONBLOCKING compile-time RT verification"
+
+
+def test_python_ruff_lint_clean() -> None:
+    sibling_ruff = Path(sys.executable).resolve().parent / "ruff"
+    ruff_bin = str(sibling_ruff) if sibling_ruff.is_file() else (shutil.which("ruff") or "/opt/homebrew/bin/ruff")
+    assert Path(ruff_bin).is_file(), "ruff binary is required to enforce Python static lint gate"
+    proc = subprocess.run(
+        [ruff_bin, "check", "python", "export", "tests/python", "scripts", "bench"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"ruff check failed:\n{proc.stdout}\n{proc.stderr}"
+
+
 def test_release_manifests_declare_one_version() -> None:
     versions = _declared_versions()
     assert len(set(versions.values())) == 1, "Version drift between release manifests: " + ", ".join(
@@ -252,6 +279,8 @@ def main() -> int:
         test_zero_fp32_ane_surface_calls_or_dead_f32_transpose,
         test_zero_silent_or_true_in_shell_scripts,
         test_markdown_relative_links_and_assets_exist,
+        test_c99_ffi_header_and_realtime_nonblocking_annotations,
+        test_python_ruff_lint_clean,
         test_release_manifests_declare_one_version,
     ]
     for fn in checks:

@@ -127,12 +127,34 @@ def load_safetensors_numpy(path: str | Path) -> dict[str, np.ndarray]:
     return load_file(str(Path(path)))
 
 
+def _canonicalize_safetensors_header_in_place(path: Path) -> None:
+    """Sorts `__metadata__` keys in place so Rust HashMap RandomState never varies file SHA-256."""
+    with open(path, "r+b") as f:
+        prefix = f.read(8)
+        if len(prefix) != 8:
+            return
+        header_len = struct.unpack("<Q", prefix)[0]
+        raw_header = f.read(header_len)
+        header = json.loads(raw_header.decode("utf-8"))
+        meta = header.get("__metadata__")
+        if not isinstance(meta, dict) or len(meta) <= 1:
+            return
+        ordered: dict[str, Any] = {"__metadata__": {k: meta[k] for k in sorted(meta)}}
+        for k, v in header.items():
+            if k != "__metadata__":
+                ordered[k] = v
+        encoded = json.dumps(ordered, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded) <= header_len:
+            f.seek(8)
+            f.write(encoded + (b" " * (header_len - len(encoded))))
+
+
 def save_safetensors_numpy(
     path: str | Path,
     tensors: dict[str, np.ndarray],
     metadata: dict[str, str] | None = None,
 ) -> str:
-    """Saves NumPy tensors to a safetensors file and returns its SHA-256 hex digest."""
+    """Saves NumPy tensors to a safetensors file and returns its deterministic SHA-256 hex digest."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     contiguous = {
@@ -140,6 +162,8 @@ def save_safetensors_numpy(
         for k, v in tensors.items()
     }
     save_file(contiguous, str(out_path), metadata=metadata)
+    if metadata and len(metadata) > 1:
+        _canonicalize_safetensors_header_in_place(out_path)
     os.chmod(out_path, 0o644)
     return sha256_file(out_path)
 

@@ -16,14 +16,15 @@ Shared engineering rules across `ane-dictate` and `ane-dictate-ios`, mechanicall
 - Dependencies flow strictly downward across physical OS and hardware boundaries:
   1. `src/core/`: Pure C++17 domain types, PCM I/O, wait-free SPSC ring, sample window, and `LiveStream` FSM (`0` Apple framework, GPU, or ANE headers).
   2. `src/ane/`: Portable NEON binary16 conversions, strict `SafetensorsFile`, `MILBlob v2`, and MIL IR emitter (`fp16` and `safetensors` carry `0` private `_ANE*` symbols).
-  3. `src/asr/`: NEON SDOT INT8 GEMV, long-audio chunker, and ASR decoders behind `Transcriber` (`0` includes from `platform/`, `daemon/`, or `cli/`).
+  3. `src/asr/`: Canonical `bundle_manifest`, NEON SDOT INT8 GEMV, long-audio chunker, and ASR decoders behind `Transcriber` (`0` includes from `ffi/`, `platform/`, `daemon/`, or `cli/`).
+  3b. `src/ffi/`: Pure C99/C11 Hourglass ABI (`dictate_ffi.h`) wrapping `core/` + `asr/` for iOS/Swift and external callers (`0` includes from `platform/`, `daemon/`, or `cli/`, `0` C++ headers in `dictate_ffi.h`).
   4. `src/platform/` & `src/daemon/`: macOS audio/event/HUD adapters, Unix socket IPC, and `kqueue` reactor.
   5. `src/cli/`: Composition root.
 
 ## 4. Value Semantics vs. Explicit Ownership Transfer
 - Pass small plain data (`<= 64` bytes) and non-owning spans/views by value.
 - Transfer single ownership explicitly (`std::move`) for large buffers, models, and contiguous pre-sized scratch structs (`MelScratch`, `Subsampling::Scratch`, `PredictorCache`).
-- Zero heap allocations, file stats, or regex compilations inside real-time audio callbacks or per-frame loops.
+- Zero heap allocations, file stats, or regex compilations inside real-time audio callbacks or per-frame loops; real-time audio/ring/HUD primitives carry `DICTATE_NONBLOCKING` (`[[clang::nonblocking]]`) verified at compile time under `-Werror -Wfunction-effects`.
 
 ## 5. Small Bounded Queues Over Locks
 - **Zero locks or blocking primitives:** `std::mutex`, `std::recursive_mutex`, `std::shared_mutex`, `std::lock_guard`, `std::unique_lock`, `std::condition_variable`, `pthread_mutex_t`, `os_unfair_lock`, and `dispatch_semaphore_t` are forbidden.

@@ -16,11 +16,11 @@ are Q8 per-channel quantized and `RMSNorm` scales, BN-folded depthwise convs, an
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -480,11 +480,15 @@ def export_cpu_head_and_vocab(
     cpu_tensors["sub.conv0.b"] = np.ascontiguousarray(weights[p_sub + "conv.0.bias"].astype(np.float32))
     cpu_tensors["sub.dw1.w"] = np.ascontiguousarray(weights[p_sub + "conv.2.weight"].astype(np.float32))
     cpu_tensors["sub.dw1.b"] = np.ascontiguousarray(weights[p_sub + "conv.2.bias"].astype(np.float32))
-    cpu_tensors["sub.pw1.w"] = np.ascontiguousarray(weights[p_sub + "conv.3.weight"].reshape(256, 256).astype(np.float16))
+    cpu_tensors["sub.pw1.w"] = np.ascontiguousarray(
+        weights[p_sub + "conv.3.weight"].reshape(256, 256).astype(np.float16)
+    )
     cpu_tensors["sub.pw1.b"] = np.ascontiguousarray(weights[p_sub + "conv.3.bias"].astype(np.float32))
     cpu_tensors["sub.dw2.w"] = np.ascontiguousarray(weights[p_sub + "conv.5.weight"].astype(np.float32))
     cpu_tensors["sub.dw2.b"] = np.ascontiguousarray(weights[p_sub + "conv.5.bias"].astype(np.float32))
-    cpu_tensors["sub.pw2.w"] = np.ascontiguousarray(weights[p_sub + "conv.6.weight"].reshape(256, 256).astype(np.float16))
+    cpu_tensors["sub.pw2.w"] = np.ascontiguousarray(
+        weights[p_sub + "conv.6.weight"].reshape(256, 256).astype(np.float16)
+    )
     cpu_tensors["sub.pw2.b"] = np.ascontiguousarray(weights[p_sub + "conv.6.bias"].astype(np.float32))
     cpu_tensors["sub.out.w"] = np.ascontiguousarray((weights[p_sub + "out.weight"] * res_scale).astype(np.float16))
     cpu_tensors["sub.out.b"] = np.ascontiguousarray((weights[p_sub + "out.bias"] * res_scale).astype(np.float32))
@@ -492,7 +496,9 @@ def export_cpu_head_and_vocab(
     # 3. Fused GQA + SwiGLU Decoder (encoder_bridge absorbed into cross.kv.w [2048, enc_hidden])
     p_dec = "transf_decoder._decoder."
     bridge = weights[p_dec + "encoder_bridge.weight"].astype(np.float64)  # [1024, 768]
-    cpu_tensors["dec.embed"] = np.ascontiguousarray(weights[p_dec + "embedding.token_embedding.weight"].astype(np.float16))
+    cpu_tensors["dec.embed"] = np.ascontiguousarray(
+        weights[p_dec + "embedding.token_embedding.weight"].astype(np.float16)
+    )
     cpu_tensors["dec.final_norm"] = np.ascontiguousarray(weights[p_dec + "final_norm.weight"].astype(np.float32))
 
     for i in range(cfg.dec_layers):
@@ -508,18 +514,32 @@ def export_cpu_head_and_vocab(
             axis=0,
         ).astype(np.float16)
         cpu_tensors[op + "self.qkv.w"] = np.ascontiguousarray(qkv)
-        cpu_tensors[op + "self.o.w"] = np.ascontiguousarray(weights[lp + "self_attention.o_proj.weight"].astype(np.float16))
-        cpu_tensors[op + "self.qn"] = np.ascontiguousarray(weights[lp + "self_attention.q_norm.weight"].astype(np.float32))
-        cpu_tensors[op + "self.kn"] = np.ascontiguousarray(weights[lp + "self_attention.k_norm.weight"].astype(np.float32))
+        cpu_tensors[op + "self.o.w"] = np.ascontiguousarray(
+            weights[lp + "self_attention.o_proj.weight"].astype(np.float16)
+        )
+        cpu_tensors[op + "self.qn"] = np.ascontiguousarray(
+            weights[lp + "self_attention.q_norm.weight"].astype(np.float32)
+        )
+        cpu_tensors[op + "self.kn"] = np.ascontiguousarray(
+            weights[lp + "self_attention.k_norm.weight"].astype(np.float32)
+        )
 
         cpu_tensors[op + "cross_norm"] = np.ascontiguousarray(weights[lp + "cross_norm.weight"].astype(np.float32))
-        cpu_tensors[op + "cross.q.w"] = np.ascontiguousarray(weights[lp + "cross_attention.q_proj.weight"].astype(np.float16))
+        cpu_tensors[op + "cross.q.w"] = np.ascontiguousarray(
+            weights[lp + "cross_attention.q_proj.weight"].astype(np.float16)
+        )
         ck = (weights[lp + "cross_attention.k_proj.weight"].astype(np.float64) @ bridge).astype(np.float16)
         cv = (weights[lp + "cross_attention.v_proj.weight"].astype(np.float64) @ bridge).astype(np.float16)
         cpu_tensors[op + "cross.kv.w"] = np.ascontiguousarray(np.concatenate([ck, cv], axis=0))
-        cpu_tensors[op + "cross.o.w"] = np.ascontiguousarray(weights[lp + "cross_attention.o_proj.weight"].astype(np.float16))
-        cpu_tensors[op + "cross.qn"] = np.ascontiguousarray(weights[lp + "cross_attention.q_norm.weight"].astype(np.float32))
-        cpu_tensors[op + "cross.kn"] = np.ascontiguousarray(weights[lp + "cross_attention.k_norm.weight"].astype(np.float32))
+        cpu_tensors[op + "cross.o.w"] = np.ascontiguousarray(
+            weights[lp + "cross_attention.o_proj.weight"].astype(np.float16)
+        )
+        cpu_tensors[op + "cross.qn"] = np.ascontiguousarray(
+            weights[lp + "cross_attention.q_norm.weight"].astype(np.float32)
+        )
+        cpu_tensors[op + "cross.kn"] = np.ascontiguousarray(
+            weights[lp + "cross_attention.k_norm.weight"].astype(np.float32)
+        )
 
         cpu_tensors[op + "ffn_norm"] = np.ascontiguousarray(weights[lp + "ffn_norm.weight"].astype(np.float32))
         gu = np.concatenate(
@@ -619,7 +639,13 @@ def export_cohere_bundle(
     out_dir.mkdir(parents=True, exist_ok=True)
     export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir)
 
-    report: dict[str, object] = {"model_type": "cohere_asr_v2", "enc_layers": cfg.enc_layers, "stages": len(stage_ranges), "precision": precision, "buckets": {}}
+    report: dict[str, object] = {
+        "model_type": "cohere_asr_v2",
+        "enc_layers": cfg.enc_layers,
+        "stages": len(stage_ranges),
+        "precision": precision,
+        "buckets": {},
+    }
     for t_cap in buckets:
         for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
             t0 = time.time()
@@ -667,6 +693,33 @@ def export_cohere_bundle(
                 )
 
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    manifest_files: dict[str, dict[str, object]] = {}
+    for fpath in sorted(p for p in out_dir.rglob("*") if p.is_file() and p.name != "bundle_manifest.json"):
+        rel = fpath.relative_to(out_dir).as_posix()
+        h = hashlib.sha256()
+        with fpath.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        manifest_files[rel] = {"bytes": fpath.stat().st_size, "sha256": h.hexdigest()}
+    if len(stage_ranges) > 1:
+        encoder_layout = "staged_chain"
+    elif len(buckets) > 1:
+        encoder_layout = "dual_bucket"
+    else:
+        encoder_layout = "single_bucket"
+    bundle_manifest = {
+        "schema_version": 1,
+        "model_family": "cohere",
+        "model_type": "cohere_asr_v2",
+        "precision": precision,
+        "encoder_layout": encoder_layout,
+        "stages": len(stage_ranges),
+        "buckets": list(buckets),
+        "head_file": "cpu_head.safetensors",
+        "vocab_file": "cohere_vocab.json",
+        "files": manifest_files,
+    }
+    (out_dir / "bundle_manifest.json").write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
     return report
 
 
@@ -674,7 +727,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Plan or export Cohere Transcribe 2.0 CoreML ANE bundles")
     ap.add_argument("--variant", choices=("2b", "nano"), default="nano")
     ap.add_argument("--print-plan", action="store_true", help="Print exact stage topology & memory budget JSON")
-    ap.add_argument("--model", type=Path, default=None, help="Input directory with config.json & model.stock.safetensors")
+    ap.add_argument(
+        "--model", type=Path, default=None, help="Input directory with config.json & model.stock.safetensors"
+    )
     ap.add_argument("--out", type=Path, default=None, help="Output coreml_<precision> bundle directory")
     ap.add_argument("--precision", choices=("q4", "q8"), default="q4")
     ap.add_argument("--buckets", default="112", help="Comma-separated frame capacities (e.g. '112' or '32,112')")

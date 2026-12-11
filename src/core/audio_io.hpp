@@ -1,4 +1,5 @@
 #pragma once
+#include "core/realtime.hpp"
 #include "core/types.hpp"
 
 #include <cstddef>
@@ -57,7 +58,12 @@ class HighPassFilter {
 
   public:
     static constexpr size_t fade_in_samples = sample_rate / 50;
-    float process(double x);
-    void reset() { *this = {}; }
+    HighPassFilter() noexcept = default;
+    HighPassFilter(double z1, double z2, size_t seen) noexcept DICTATE_NONBLOCKING : z1_(z1), z2_(z2), seen_(seen) {}
+    float process(double x) noexcept DICTATE_NONBLOCKING;
+    void reset() noexcept DICTATE_NONBLOCKING { *this = {}; }
+    double z1() const noexcept DICTATE_NONBLOCKING { return z1_; }
+    double z2() const noexcept DICTATE_NONBLOCKING { return z2_; }
+    size_t seen() const noexcept DICTATE_NONBLOCKING { return seen_; }
 };
 } // namespace dictate

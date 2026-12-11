@@ -1092,6 +1092,12 @@ def run_corpus_args(args: argparse.Namespace) -> int:
     manifest_arg = getattr(args, "manifest", None)
     spec: CorpusSpec | None = None
     try:
+        is_local_manifest = manifest_arg is not None and args.preset is None and args.hf_dataset is None
+        if is_local_manifest:
+            if args.lang is not None:
+                raise ValueError("--lang belongs to --hf-dataset; --manifest carries per-clip languages")
+        else:
+            spec = spec_from_args(args)
         modes = _eval_modes(args.mode)
         if not modes and not args.long_form:
             raise ValueError("--mode none transcribes nothing without --long-form")
@@ -1105,19 +1111,18 @@ def run_corpus_args(args: argparse.Namespace) -> int:
         cfgs = [f"{args.backend}:{args.precision}:{mode}" for mode in modes]
         cfgs += [f"{args.backend}:{args.precision}:{TRANSCRIBE_MODE}"] if args.long_form else []
         baseline = quality.load_baseline(pathlib.Path(args.compare), cfgs) if args.compare else None
-        if manifest_arg is not None and args.preset is None and args.hf_dataset is None:
-            if args.lang is not None:
-                raise ValueError("--lang belongs to --hf-dataset; --manifest carries per-clip languages")
+        if is_local_manifest:
             manifest_path = pathlib.Path(manifest_arg).expanduser().resolve()
             items, manifest = load_locked_manifest_items(
                 manifest_path,
                 max_clips=args.max_clips,
                 verify_sha256=not getattr(args, "no_verify_sha256", False),
             )
-            m_name = str(manifest.get("name") or (manifest_path.parent.name if manifest_path.is_file() else manifest_path.name))
+            default_m_name = manifest_path.parent.name if manifest_path.is_file() else manifest_path.name
+            m_name = str(manifest.get("name") or default_m_name)
             spec = CorpusSpec(m_name, "local/manifest", "locked", str(manifest.get("split", "test")), "multi")
         else:
-            spec = spec_from_args(args)
+            assert spec is not None
             items, manifest = prepare_corpus(
                 spec,
                 cache_root=pathlib.Path(args.cache_dir),

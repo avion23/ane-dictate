@@ -1,7 +1,11 @@
 #include "daemon/session_fsm.hpp"
 
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <queue>
+#include <set>
 
 using dictate::DaemonSessionFSM;
 using dictate::HudState;
@@ -155,6 +159,67 @@ int main() {
         check_rejected(fsm, SessionState::idle, SessionEvent::live_finish_complete,
                        "idle rejects live_finish_complete");
         check_rejected(fsm, SessionState::idle, SessionEvent::live_cancel, "idle rejects live_cancel");
+    }
+
+    // 6. Exhaustive BFS state-space verification + 50,000-step adversarial transition fuzzer.
+    {
+        constexpr std::array<SessionEvent, 6> all_events = {
+            SessionEvent::socket_start,         SessionEvent::socket_stop,
+            SessionEvent::live_start,           SessionEvent::live_begin_finalize,
+            SessionEvent::live_finish_complete, SessionEvent::live_cancel,
+        };
+        std::set<SessionState> visited;
+        std::queue<DaemonSessionFSM> q;
+        q.push(DaemonSessionFSM{});
+        visited.insert(SessionState::idle);
+        while (!q.empty()) {
+            const DaemonSessionFSM cur = q.front();
+            q.pop();
+            for (SessionEvent ev : all_events) {
+                DaemonSessionFSM next = cur;
+                const SessionEffects fx = next.transition(ev);
+                if (!fx.accepted) {
+                    check(next.state() == cur.state() && !fx.start_socket && !fx.stop_socket && !fx.start_live &&
+                              !fx.stop_live && !fx.abort_all && !fx.hud_session_active.has_value(),
+                          "BFS law A: rejected event has zero side effects");
+                }
+                if (cur.is_live() && next.state() == SessionState::idle) {
+                    check(fx.hud_session_active.has_value() && !*fx.hud_session_active,
+                          "BFS law B: live -> idle always clears NSActivityLatencyCritical");
+                }
+                DaemonSessionFSM aborted = next;
+                const SessionEffects afx = aborted.transition(SessionEvent::abort);
+                check(afx.accepted && aborted.state() == SessionState::idle && afx.hud_set == HudState::hidden &&
+                          afx.hud_session_active == false,
+                      "BFS law C: abort converges to idle in 1 step from every reachable state");
+                if (visited.insert(next.state()).second)
+                    q.push(next);
+            }
+        }
+        check(visited.size() == 4, "BFS visits all 4 canonical SessionState vertices");
+
+        DaemonSessionFSM fuzz;
+        bool hw_recording = false;
+        bool hw_latency_activity = false;
+        uint64_t rng = 0x20261210CAFEBEEFULL;
+        for (size_t step = 0; step < 50000; ++step) {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            const uint64_t r = (rng * 2685821657736338717ULL) % 7ULL;
+            const SessionEvent ev = (r == 6) ? SessionEvent::abort : all_events[size_t(r)];
+            const SessionEffects fx = fuzz.transition(ev);
+            if (fx.start_socket || fx.start_live)
+                hw_recording = true;
+            if (fx.stop_socket || fx.abort_all || (fx.accepted && ev == SessionEvent::live_finish_complete))
+                hw_recording = false;
+            if (fx.hud_session_active.has_value())
+                hw_latency_activity = *fx.hud_session_active;
+            if (fuzz.state() == SessionState::idle) {
+                check(!hw_recording && !hw_latency_activity,
+                      "50k fuzz law: idle FSM never leaves recording or latency activity leaked");
+            }
+        }
     }
 
     if (failures == 0)

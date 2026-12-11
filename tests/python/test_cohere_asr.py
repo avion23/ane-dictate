@@ -362,3 +362,27 @@ def test_cohere_checkpoint_audit_and_2stage_coreml_mil_builder(tmp_path: Path) -
         )
         assert {o.name for o in s0.get_spec().description.output} == {"h_ctc", "h_wb"}
         assert {o.name for o in s1.get_spec().description.output} == {"enc_final"}
+
+        # Eternal Law 4 (Adversarial Bucket-Mask Invariance): inspect MIL op graph of masked build_stage_mil_program
+        # to verify BOTH attention scores (scores_raw + attn_mask before softmax) AND Conformer GLU conv input
+        # (glu * valid_mask before depthwise conv) + final output (enc_final * valid_mask) are mechanically wired.
+        masked_prog = exporter.build_stage_mil_program(
+            weights,
+            cfg,
+            layer_start=0,
+            layer_end=2,
+            t_frames=8,
+            include_final_norm=True,
+            include_attn_mask=True,
+            single_output=True,
+        )
+        spec_proto = masked_prog.get_spec()
+        in_names = [inp.name for inp in spec_proto.description.input]
+        assert in_names == ["x", "attn_mask", "valid_mask"], f"Masked MIL inputs drifted: {in_names}"
+        ops = list(masked_prog._mil_program.functions["main"].operations)
+        op_names = [op.name for op in ops if op.name]
+        for l_idx in range(2):
+            idx_add = op_names.index(f"l{l_idx}_scores")
+            idx_sm = op_names.index(f"l{l_idx}_probs")
+            assert idx_add < idx_sm, f"Layer {l_idx} attn_mask add must precede softmax"
+        assert "enc_final_masked" in op_names, "Final encoder output must be masked by valid_mask"

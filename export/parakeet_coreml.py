@@ -13,6 +13,7 @@ weights are on disk once. `--buckets separate` writes the two fixed-shape models
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -1248,6 +1249,31 @@ def main() -> None:
         report_path = out_dir / "plan_report.json"
         report_path.write_text(json.dumps(plan_report, indent=2) + "\n")
         print(f"Wrote {report_path}")
+    manifest_files: dict[str, dict[str, object]] = {}
+    for fpath in sorted(
+        p
+        for p in out_dir.rglob("*")
+        if p.is_file() and p.name != "bundle_manifest.json" and ".mlpackage" not in p.parts
+    ):
+        rel = fpath.relative_to(out_dir).as_posix()
+        h = hashlib.sha256()
+        with fpath.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        manifest_files[rel] = {"bytes": fpath.stat().st_size, "sha256": h.hexdigest()}
+    bundle_manifest = {
+        "schema_version": 1,
+        "model_family": "parakeet",
+        "model_type": "parakeet_tdt",
+        "precision": args.precision,
+        "encoder_layout": "shared_enumerated" if args.buckets == "shared" else "dual_bucket",
+        "stages": 1,
+        "buckets": list(BUCKETS),
+        "head_file": "cpu_head.safetensors",
+        "vocab_file": "tokenizer.vocab",
+        "files": manifest_files,
+    }
+    (out_dir / "bundle_manifest.json").write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Done in {time.time() - t_start:.1f}s -> {out_dir}")
 
 

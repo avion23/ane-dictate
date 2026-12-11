@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ane_dictate VERSION 0.10.0 LANGUAGES CXX OBJCXX)
+project(ane_dictate VERSION 0.10.0 LANGUAGES C CXX OBJCXX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
   message(FATAL_ERROR "ane-dictate requires macOS on Apple silicon (arm64)")
 endif()
@@ -12,6 +12,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_OBJCXX_STANDARD 17)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 include(GNUInstallDirs)
 include(FetchContent)
 
@@ -49,7 +52,10 @@ endif()
 # Homebrew configures with CMAKE_BUILD_TYPE=None, which carries no optimization flags; the decoders are several times
 # slower unoptimized.
 set(release_flags $<$<OR:$<CONFIG:None>,$<CONFIG:>>:-O3 -DNDEBUG>)
-set(strict_flags -Wall -Wextra -Wpedantic -Wshadow -Werror ${release_flags})
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-Wfunction-effects" ANE_HAS_WFUNCTION_EFFECTS)
+set(realtime_effect_flags $<$<BOOL:${ANE_HAS_WFUNCTION_EFFECTS}>:-Wfunction-effects>)
+set(strict_flags -Wall -Wextra -Wpedantic -Wshadow -Werror ${realtime_effect_flags} ${release_flags})
 target_compile_options(ane_native PRIVATE ${release_flags})
 
 option(ANE_DICTATE_MLX "Enable optional MLX GPU Parakeet backend" ON)
@@ -161,8 +167,8 @@ if(ANE_DICTATE_MLX AND MLX_FOUND)
   target_link_libraries(dictate_parakeet_mlx PUBLIC dictate_core PRIVATE dictate_parakeet_core mlx "-framework Accelerate")
 endif()
 
-# 3. ASR facade: quiet-point chunking, recordings of any length in constant memory, and backend factory.
-add_library(dictate_asr STATIC src/asr/transcriber.cpp src/asr/long_audio.cpp)
+# 3. ASR facade: canonical bundle manifest inspection, quiet-point chunking, and backend factory.
+add_library(dictate_asr STATIC src/asr/bundle_manifest.cpp src/asr/transcriber.cpp src/asr/long_audio.cpp)
 target_include_directories(dictate_asr PUBLIC src)
 target_compile_options(dictate_asr PRIVATE ${strict_flags})
 target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_whistle dictate_parakeet_ane dictate_parakeet_coreml dictate_cohere_coreml)
@@ -170,6 +176,12 @@ if(TARGET dictate_parakeet_mlx)
   target_link_libraries(dictate_asr PRIVATE dictate_parakeet_mlx)
   target_compile_definitions(dictate_asr PUBLIC ANE_DICTATE_MLX=1)
 endif()
+
+# 3e. Narrow C99 Hourglass FFI (CoreML-only portable boundary consumed by iOS bridge and C11 callers).
+add_library(dictate_ffi STATIC src/ffi/dictate_ffi.cpp)
+target_include_directories(dictate_ffi PUBLIC src)
+target_compile_options(dictate_ffi PRIVATE ${strict_flags})
+target_link_libraries(dictate_ffi PUBLIC dictate_core PRIVATE dictate_asr dictate_parakeet_coreml dictate_cohere_coreml)
 
 # 4. macOS platform adapters: CoreAudio recorder, CGEventTap hotkeys/typing, AppKit floating HUD. Zero ML deps.
 add_library(dictate_platform STATIC
@@ -293,8 +305,13 @@ target_compile_definitions(cohere-core-test PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(cohere-core-test PRIVATE dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
 add_test(NAME cohere_core COMMAND cohere-core-test)
 
+add_executable(ffi-test tests/unit/ffi_test.cpp tests/unit/ffi_c11_abi_check.c)
+target_compile_options(ffi-test PRIVATE ${strict_flags})
+target_link_libraries(ffi-test PRIVATE dictate_ffi dictate_asr)
+add_test(NAME ffi COMMAND ffi-test)
+
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv parakeet_core
-  cohere_core session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
+  cohere_core ffi session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)

@@ -655,10 +655,11 @@ void serve(const ServeOptions &options) {
         Recorder &r;
         ~ClearLevel() {
             r.abort();
-            r.set_level_callback({});
+            r.clear_level_callback();
         }
     } clear_level{recorder};
-    recorder.set_level_callback([&hud](float rms) { hud.set_level(rms); });
+    recorder.set_level_callback(
+        +[](void *ctx, float rms) noexcept DICTATE_NONBLOCKING { static_cast<Hud *>(ctx)->set_level(rms); }, &hud);
     EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, wake);
     Hotkeys hotkeys([mailbox = actor.mailbox(), &engine](Hotkey key) {
         switch (key) {
