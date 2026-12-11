@@ -3,13 +3,52 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+import numpy as np
+
 COHERE_SUPPORTED_LANGUAGES: frozenset[str] = frozenset(
     {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
 )
+
+# Exact 20 trained special/control tokens verified on Cohere Transcribe 2.0 Nano & 2.0B checkpoints
+# (excluding <|unklang|>, which works via dec.0.self_norm RMSNorm despite low raw norm, and <|nopnc|>/<|nospeech|>).
+COHERE_TRAINED_CONTROL_TOKENS: tuple[str, ...] = (
+    "<|startofcontext|>",
+    "<|startoftranscript|>",
+    "<|endoftext|>",
+    "<|pnc|>",
+    "<|clean|>",
+    "<|verbatim|>",
+    *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+)
+COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS: tuple[str, ...] = (
+    "\u2581",
+    "<|unklang|>",
+    *COHERE_TRAINED_CONTROL_TOKENS,
+)
+COHERE_ENCODER_MIL_LINEAR_SUFFIXES: tuple[str, ...] = (
+    "ff1_gu",
+    "ff1_down",
+    "qkv",
+    "att_out",
+    "pw1",
+    "pw2",
+    "ff2_gu",
+    "ff2_down",
+)
+# Data-driven W4 -> Q8 / FP16 promotion thresholds derived from WSP kurtosis, fp8_scales, and ANE MAC audits.
+# On Apple Silicon ANE, Q8 INT8 linear_quantize_weights multiplies activations by 127 inside the +-32,768
+# fixed-point MAC accumulator before post-MAC scaling; ops with fp8_scale >= 150 must NEVER use Q8 on ANE
+# (high-activation spikes use FP16 directly, moderate-activation body ops stay in FP16-centroid W4_LUT).
+COHERE_FP16_ANE_MAC_THRESHOLD: float = 800.0
+COHERE_Q8_MAX_SAFE_FP8_SCALE: float = 150.0
+COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD: float = 20.0
+COHERE_ANE_RESIDUAL_SCALE: float = 2.0
+COHERE_QK_MAX_LIFT: float = 16.0
 
 
 class TranscriptMode(StrEnum):
@@ -44,6 +83,8 @@ class PromptSpec:
     punctuate: bool = True
 
     def __post_init__(self) -> None:
+        if not self.punctuate:
+            raise ValueError("<|nopnc|> is untrained in Cohere Transcribe 2.0; punctuate=False is unsupported")
         if self.language is not None and self.language not in COHERE_SUPPORTED_LANGUAGES:
             raise ValueError(
                 f"Unsupported Cohere language {self.language!r}; expected None or one of "
@@ -51,13 +92,12 @@ class PromptSpec:
             )
 
     def tokens(self) -> tuple[str, str, str, str, str, str]:
-        pnc = "<|pnc|>" if self.punctuate else "<|nopnc|>"
         lang = "<|unklang|>" if self.language is None else f"<|{self.language}|>"
         return (
             "\u2581",
             "<|startofcontext|>",
             "<|startoftranscript|>",
-            pnc,
+            "<|pnc|>",
             f"<|{self.transcript_mode.value}|>",
             lang,
         )
@@ -251,4 +291,243 @@ def estimate_bundle_footprint_bytes(
         "decoder_body_bytes": dec_body_bytes,
         "tied_lm_head_fp16_bytes": tied_lm_head_fp16_bytes,
         "total_bytes": total,
+    }
+
+
+def cohere_ane_residual_scale(cfg: CohereConfig) -> float:
+    """Safe power-of-two ANE residual-stream gauge scale.
+
+    2.0B (48L) unscaled sink frames reach |h| ~ 6,740 (and L45.ff1.down_proj adds ~3,715 unscaled),
+    so res_scale = 8.0 pushes Stage 2 (L32..L47) past FP16_MAX (65,504) while res_scale = 2.0 keeps
+    peaks <= ~21,000 (3x margin) and L0 h^2 ~ 0.02 (>300x FP16 min normal). Nano (24L) keeps 64.0.
+    """
+    if cfg.enc_layers >= 48:
+        return float(min(cfg.residual_stream_scale, COHERE_ANE_RESIDUAL_SCALE))
+    return float(cfg.residual_stream_scale)
+
+
+def qk_subnormal_lift_scale(w_q: np.ndarray, w_k: np.ndarray, *, max_lift: float = COHERE_QK_MAX_LIFT) -> float:
+    """Exact power-of-two lift (<= 16.0) on Q/K projections before q_norm/k_norm to eliminate FP16 subnormals.
+
+    Capped at 16x (never 32x) so worst-case q^2 sums stay well below ANE_M2_ACC_LIMIT (32,768).
+    """
+    peak = max(float(np.max(np.abs(w_q))), float(np.max(np.abs(w_k))))
+    if not (math.isfinite(peak) and peak > 0.0):
+        return 1.0
+    raw = 2.0 / peak
+    if raw < 2.0:
+        return 1.0
+    pow2 = 2.0 ** math.floor(math.log2(raw))
+    return float(min(max_lift, pow2))
+
+
+def plan_runtime_ane_stages(cfg: CohereConfig, *, max_layers_per_stage: int = 24) -> list[tuple[int, int]]:
+    """Single-source-of-truth runtime ANE encoder stage ranges (1x24L for Nano, 3x16L for 48L 2.0B)."""
+    if cfg.enc_layers <= max_layers_per_stage:
+        return [(0, cfg.enc_layers)]
+    step = 16 if cfg.enc_layers >= 48 else max_layers_per_stage
+    return [(s, min(cfg.enc_layers, s + step)) for s in range(0, cfg.enc_layers, step)]
+
+
+def _excess_kurtosis(arr: np.ndarray) -> float:
+    flat = np.asarray(arr, dtype=np.float64).ravel()
+    if flat.size < 16:
+        return 0.0
+    mean = float(np.mean(flat))
+    diff = flat - mean
+    var = float(np.mean(diff * diff))
+    if var <= 1e-24:
+        return 0.0
+    m4 = float(np.mean((diff * diff) ** 2))
+    return m4 / (var * var) - 3.0
+
+
+def build_encoder_q4_protection_plan(
+    cfg: CohereConfig,
+    weights: Mapping[str, np.ndarray],
+    fp8_scales: Mapping[str, float] | None = None,
+    *,
+    layer_start: int = 0,
+    layer_end: int | None = None,
+    fp16_threshold: float = COHERE_FP16_ANE_MAC_THRESHOLD,
+    q8_max_safe_fp8: float = COHERE_Q8_MAX_SAFE_FP8_SCALE,
+    kurtosis_threshold: float = COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD,
+) -> dict[str, tuple[PrecisionTier, str]]:
+    """Data-driven W4 -> (Q8_CHANNEL | FP16) protection table for fused MIL encoder ops.
+
+    Hardware law (empirically verified on M4 ANE vs CPU):
+      - `Q8_CHANNEL` (int8 linear_quantize_weights) amplifies activations by 127 inside the +-32,768 ANE
+        fixed-point MAC accumulator; ops with `fp8_scale >= 150` MUST NOT be placed in Q8 on ANE.
+      - Massive-activation ops (`fp8_scale >= 800`) are kept in `FP16` (zero x127 MAC amplification).
+      - Low-activation boundary layers (`L0, L_{N-2}, L_{N-1}`) and heavy-tail ops (`kurt >= 20`, including
+        `pw2` which is absent from `fp8_scales.safetensors`) use `Q8_CHANNEL` when `fp8_scale < 150`, else `FP16`.
+    """
+    hi = cfg.enc_layers if layer_end is None else layer_end
+    scales = fp8_scales or {}
+    protected: dict[str, tuple[PrecisionTier, str]] = {}
+    matched_fp8_keys = 0
+
+    for l_idx in range(layer_start, hi):
+        p = f"encoder.layers.{l_idx}."
+        sp = f"{l_idx}."
+        op_tensors: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+            "ff1_gu": (
+                (p + "feed_forward1.gate_proj.weight", p + "feed_forward1.up_proj.weight"),
+                (
+                    sp + "feed_forward1.gate_proj",
+                    sp + "feed_forward1.up_proj",
+                    p + "feed_forward1.gate_proj",
+                    p + "feed_forward1.up_proj",
+                ),
+            ),
+            "ff1_down": (
+                (p + "feed_forward1.down_proj.weight",),
+                (sp + "feed_forward1.down_proj", p + "feed_forward1.down_proj"),
+            ),
+            "qkv": (
+                (p + "self_attn.linear_q.weight", p + "self_attn.linear_k.weight", p + "self_attn.linear_v.weight"),
+                (sp + "self_attn.qkv_proj", p + "self_attn.qkv_proj"),
+            ),
+            "att_out": (
+                (p + "self_attn.linear_out.weight",),
+                (sp + "self_attn.o_proj", p + "self_attn.o_proj"),
+            ),
+            "pw1": (
+                (p + "conv.pointwise_conv1.weight",),
+                (sp + "conv.pointwise_conv1", p + "conv.pointwise_conv1"),
+            ),
+            "pw2": (
+                (p + "conv.pointwise_conv2.weight",),
+                (sp + "conv.pointwise_conv2", p + "conv.pointwise_conv2"),
+            ),
+            "ff2_gu": (
+                (p + "feed_forward2.gate_proj.weight", p + "feed_forward2.up_proj.weight"),
+                (
+                    sp + "feed_forward2.gate_proj",
+                    sp + "feed_forward2.up_proj",
+                    p + "feed_forward2.gate_proj",
+                    p + "feed_forward2.up_proj",
+                ),
+            ),
+            "ff2_down": (
+                (p + "feed_forward2.down_proj.weight",),
+                (sp + "feed_forward2.down_proj", p + "feed_forward2.down_proj"),
+            ),
+        }
+        for suffix, (w_keys, fp8_keys) in op_tensors.items():
+            op_name = f"l{l_idx}_{suffix}"
+            reasons: list[str] = []
+            hits = [float(scales[k]) for k in fp8_keys if k in scales]
+            matched_fp8_keys += len(hits)
+            max_fp8 = max(hits, default=0.0)
+            if max_fp8 >= fp16_threshold:
+                reasons.append(f"fp8={max_fp8:.0f}")
+            present_w = [weights[k] for k in w_keys if k in weights]
+            if present_w:
+                max_kurt = max(_excess_kurtosis(w) for w in present_w)
+                if max_kurt >= kurtosis_threshold:
+                    reasons.append(f"kurt={max_kurt:.1f}")
+            if l_idx in (0, cfg.enc_layers - 2, cfg.enc_layers - 1):
+                reasons.append("boundary")
+            if not reasons:
+                continue
+            # Never assign Q8 INT8 to an op whose activation peak * 127 threatens ANE's +-32,768 MAC limit.
+            tier = PrecisionTier.FP16 if max_fp8 >= q8_max_safe_fp8 else PrecisionTier.Q8_CHANNEL
+            protected[op_name] = (tier, ",".join(reasons))
+    if scales and matched_fp8_keys == 0:
+        raise ValueError(
+            f"fp8_scales contained {len(scales)} keys but 0 matched layers {layer_start}..{hi - 1} "
+            f"(sample keys: {sorted(scales)[:3]})"
+        )
+    return protected
+
+
+def validate_control_token_vitality(
+    embed_weight: np.ndarray,
+    control_ids: Mapping[str, int],
+    *,
+    required_tokens: Sequence[str] = COHERE_TRAINED_CONTROL_TOKENS,
+    min_norm_ratio: float = 0.50,
+) -> dict[str, object]:
+    """Eternal Law: verifies every trained prompt/language control token sits above the untrained embedding floor.
+
+    `<|unklang|>` is intentionally omitted from `required_tokens` because Cohere's official auto-LID works via
+    `dec.0.self_norm` RMSNorm direction even though its raw embedding norm is near the init floor.
+    """
+    emb = np.asarray(embed_weight, dtype=np.float32)
+    if emb.ndim != 2 or emb.shape[0] < 16:
+        raise ValueError(f"Expected 2D embedding weight [V, D], got {emb.shape}")
+    row_norms = np.linalg.norm(emb, axis=1)
+    median_norm = float(np.median(row_norms))
+    if not (math.isfinite(median_norm) and median_norm > 0.0):
+        raise ValueError(f"Non-finite or zero median embedding norm: {median_norm}")
+    floor = min_norm_ratio * median_norm
+    weak: dict[str, float] = {}
+    checked: dict[str, float] = {}
+    for tok in required_tokens:
+        if tok not in control_ids:
+            raise KeyError(f"Missing required control token {tok!r} in control_ids")
+        tid = int(control_ids[tok])
+        n = float(row_norms[tid])
+        checked[tok] = round(n, 6)
+        if not math.isfinite(n) or n < floor:
+            weak[tok] = round(n, 6)
+    if weak:
+        raise ValueError(
+            f"Untrained/collapsed Cohere control token(s) below {min_norm_ratio:.2f}x median norm "
+            f"({floor:.5f}): {weak}"
+        )
+    return {
+        "median_vocab_norm": round(median_norm, 6),
+        "floor_norm": round(floor, 6),
+        "checked_count": len(checked),
+        "min_checked_norm": min(checked.values()) if checked else 0.0,
+    }
+
+
+def validate_bundle_jetsam_budget(
+    cfg: CohereConfig,
+    *,
+    precision: str,
+    cpu_head_bytes: int,
+    stage_bytes_by_bucket: Mapping[int, Sequence[int]],
+) -> dict[str, int]:
+    """Eternal Law: enforces hard iOS Jetsam & ANECompilerService XPC byte ceilings on exported bundles."""
+    is_2b = cfg.enc_layers >= 48
+    if precision == "q4":
+        cpu_head_max = (185 if is_2b else 105) * 1024 * 1024
+        stage_max = (450 if is_2b else 240) * 1024 * 1024
+        single_bucket_max = (1350 if is_2b else 330) * 1024 * 1024
+    else:
+        cpu_head_max = (185 if is_2b else 105) * 1024 * 1024
+        stage_max = (820 if is_2b else 420) * 1024 * 1024
+        single_bucket_max = (2400 if is_2b else 520) * 1024 * 1024
+
+    if cpu_head_bytes > cpu_head_max:
+        raise ValueError(
+            f"Jetsam gate FAILED: cpu_head.safetensors is {cpu_head_bytes / (1024 * 1024):.1f} MiB "
+            f"(limit {cpu_head_max / (1024 * 1024):.0f} MiB)"
+        )
+    max_single_bucket = 0
+    max_stage = 0
+    for cap, sizes in stage_bytes_by_bucket.items():
+        for idx, sz in enumerate(sizes):
+            max_stage = max(max_stage, sz)
+            if sz > stage_max:
+                raise ValueError(
+                    f"Jetsam gate FAILED: bucket T={cap} stage {idx} is {sz / (1024 * 1024):.1f} MiB "
+                    f"(limit {stage_max / (1024 * 1024):.0f} MiB)"
+                )
+        total_b = cpu_head_bytes + sum(sizes)
+        max_single_bucket = max(max_single_bucket, total_b)
+        if total_b > single_bucket_max:
+            raise ValueError(
+                f"Jetsam gate FAILED: bucket T={cap} total bundle is {total_b / (1024 * 1024):.1f} MiB "
+                f"(limit {single_bucket_max / (1024 * 1024):.0f} MiB)"
+            )
+    return {
+        "cpu_head_bytes": cpu_head_bytes,
+        "max_stage_bytes": max_stage,
+        "max_single_bucket_bytes": max_single_bucket,
+        "single_bucket_limit_bytes": single_bucket_max,
     }

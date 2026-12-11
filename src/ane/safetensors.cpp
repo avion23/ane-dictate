@@ -335,6 +335,13 @@ SafetensorsFile::~SafetensorsFile() {
         ::close(fd_);
 }
 
+const std::vector<int64_t> &SafetensorsFile::shape_of(const std::string &name) const {
+    const auto it = entries_.find(name);
+    if (it == entries_.end())
+        throw std::runtime_error(path_ + ": missing " + name);
+    return it->second.shape;
+}
+
 std::vector<float> SafetensorsFile::take_f32(const std::string &name, const std::vector<int64_t> &shape) {
     const auto it = entries_.find(name);
     if (it == entries_.end())
@@ -364,6 +371,44 @@ std::vector<float> SafetensorsFile::take_f32(const std::string &name, const std:
     } else {
         throw std::runtime_error(path_ + ": " + name + " is not F16 or F32 (got " + e.dtype + ")");
     }
+    entries_.erase(it);
+    return out;
+}
+
+std::vector<int8_t> SafetensorsFile::take_i8(const std::string &name, const std::vector<int64_t> &shape) {
+    const auto it = entries_.find(name);
+    if (it == entries_.end())
+        throw std::runtime_error(path_ + ": missing " + name);
+    const Entry &e = it->second;
+    if (e.shape != shape)
+        throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
+    if (e.dtype != "I8")
+        throw std::runtime_error(path_ + ": " + name + " is not I8 (got " + e.dtype + ")");
+    const size_t elems = shape_element_count(shape, path_, name);
+    if ((e.end - e.begin) != elems)
+        throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+    std::vector<int8_t> out(elems);
+    if (elems)
+        pread_exact(fd_, out.data(), elems, data_offset_ + e.begin, name.c_str());
+    entries_.erase(it);
+    return out;
+}
+
+std::vector<uint16_t> SafetensorsFile::take_u16(const std::string &name, const std::vector<int64_t> &shape) {
+    const auto it = entries_.find(name);
+    if (it == entries_.end())
+        throw std::runtime_error(path_ + ": missing " + name);
+    const Entry &e = it->second;
+    if (e.shape != shape)
+        throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
+    if (e.dtype != "U16")
+        throw std::runtime_error(path_ + ": " + name + " is not U16 (got " + e.dtype + ")");
+    const size_t elems = shape_element_count(shape, path_, name);
+    if (elems > std::numeric_limits<size_t>::max() / sizeof(uint16_t) || (e.end - e.begin) != elems * sizeof(uint16_t))
+        throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+    std::vector<uint16_t> out(elems);
+    if (elems)
+        pread_exact(fd_, out.data(), elems * sizeof(uint16_t), data_offset_ + e.begin, name.c_str());
     entries_.erase(it);
     return out;
 }

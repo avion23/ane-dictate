@@ -200,27 +200,16 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.in_attn = make_fp16_array(1, cap);
     chain.stages.resize(k_cnt);
 
-    // On cold first-time compilation of multi-stage (e.g. 3 x 16L 2.0B) encoders on iOS,
-    // pre-compile and immediately release one stage at a time whenever stage 0 took >1.5 s (cold e5bundlecache),
-    // so earlier compiled stages do not occupy wired RAM while ANECompilerService compiles later stages.
+    // On cold first-time compilation (or partial-cache recovery after a mid-compile Jetsam kill) of multi-stage
+    // (e.g. 3 x 16L 2.0B) encoders on iOS, probe-compile and immediately release every stage one at a time so
+    // earlier compiled stages do not occupy wired RAM while ANECompilerService compiles a later stage.
     if (k_cnt > 1) {
-        bool stage0_was_cold = false;
-        @autoreleasepool {
-            const auto t0 = std::chrono::steady_clock::now();
-            MLModel *probe0 = load_coreml_model(stage_paths[0]);
-            const double ms0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            stage0_was_cold = (ms0 > 1500.0);
-            (void)probe0;
-        }
-        malloc_zone_pressure_relief(nullptr, 0);
-        if (stage0_was_cold) {
-            for (size_t j = 1; j < k_cnt; ++j) {
-                @autoreleasepool {
-                    MLModel *warm = load_coreml_model(stage_paths[j]);
-                    (void)warm;
-                }
-                malloc_zone_pressure_relief(nullptr, 0);
+        for (size_t j = 0; j < k_cnt; ++j) {
+            @autoreleasepool {
+                MLModel *warm = load_coreml_model(stage_paths[j]);
+                (void)warm;
             }
+            malloc_zone_pressure_relief(nullptr, 0);
         }
     }
 
@@ -353,12 +342,15 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const int enc_hidden = voc.enc_hidden;
 
         // Sequential load for multi-stage 2.0B bundles keeps peak compilation/mapping memory minimal on iOS.
+        // Load cpu_head BEFORE ANE stages so any temporary safetensors/quantization buffer is freed before
+        // E5RT maps the multi-stage encoder plans into wired memory.
         if (paths.t112_stages.size() > 1) {
+            CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
+            malloc_zone_pressure_relief(nullptr, 0);
             CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden);
             std::optional<CohereBucketChain> small;
             if (!paths.t32_stages.empty())
                 small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden);
-            CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
             malloc_zone_pressure_relief(nullptr, 0);
             return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
         }

@@ -406,13 +406,31 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
     return items
 
 
+def default_model_dir_for_backend(backend: str) -> pathlib.Path:
+    """Default model directory matching the backend ('cohere-nano' for cohere-coreml, else 'parakeet')."""
+    return default_model_dir("cohere-nano" if backend == "cohere-coreml" else "parakeet")
+
+
 def run_eval(
-    binary: str, model: str, backend: str, precision: str, modes: tuple[str, ...], items: list[dict]
+    binary: str,
+    model: str,
+    backend: str,
+    precision: str,
+    modes: tuple[str, ...],
+    items: list[dict],
+    *,
+    lang: str | None = None,
+    verbatim: bool = False,
 ) -> dict[str, list[dict]]:
     """Runs eval-stream once for all `modes` of one model and returns the scored rows of each mode."""
     wavs = [it["wav"] for it in items]
     mode_arg = asr_metrics.mode_argument(modes)
-    cmd = [binary, "--backend", backend, "--precision", precision, "--model", model, "--mode", mode_arg, *wavs]
+    cmd = [binary, "--backend", backend, "--precision", precision, "--model", model, "--mode", mode_arg]
+    if lang:
+        cmd += ["--lang", lang]
+    if verbatim:
+        cmd.append("--verbatim")
+    cmd += wavs
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr}")
@@ -421,13 +439,31 @@ def run_eval(
     return {mode: asr_metrics.score_rows(items, rows[mode]) for mode in modes}
 
 
-def evaluate(binary: str, model: str, configs: list[tuple[str, str, str, str]], items: list[dict]) -> dict:
+def evaluate(
+    binary: str,
+    model: str | None,
+    configs: list[tuple[str, str, str, str]],
+    items: list[dict],
+    *,
+    lang: str | None = None,
+    verbatim: bool = False,
+) -> dict:
     results = {}
     runs = {(backend, precision): modes for backend, precision, modes in asr_metrics.plan_runs(c[1:] for c in configs)}
     scored: dict[tuple[str, str, str], list[dict]] = {}
     for cfg, backend, precision, mode in configs:
         if (backend, precision, mode) not in scored:  # the first config of a model runs all of its modes
-            by_mode = run_eval(binary, model, backend, precision, runs[backend, precision], items)
+            resolved_model = model if model else str(default_model_dir_for_backend(backend))
+            by_mode = run_eval(
+                binary,
+                resolved_model,
+                backend,
+                precision,
+                runs[backend, precision],
+                items,
+                lang=lang,
+                verbatim=verbatim,
+            )
             scored.update({(backend, precision, m): rows for m, rows in by_mode.items()})
         rows = scored[backend, precision, mode]
         s = asr_metrics.summarize(rows)
@@ -508,7 +544,13 @@ def format_compare_table(comparison: dict[str, dict[str, dict]], baseline_name: 
 def add_quality_arguments(parser: argparse.ArgumentParser) -> None:
     """Arguments of `ane-weights eval quality`."""
     parser.add_argument("--binary", default="./build/eval-stream", help="Path to eval-stream binary")
-    parser.add_argument("--model", default=str(default_model_dir()), help="Parakeet model directory")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Model directory (default: cohere-nano for cohere-coreml, parakeet otherwise)",
+    )
+    parser.add_argument("--lang", default=None, help="Optional --lang flag passed to eval-stream (e.g. en, auto)")
+    parser.add_argument("--verbatim", action="store_true", help="Pass --verbatim to eval-stream (Cohere backends)")
     parser.add_argument("--human-dir", default=DEFAULT_HUMAN, help="LibriSpeech manifest.json and WAVs (optional)")
     parser.add_argument(
         "--configs", nargs="+", default=list(DEFAULT_CONFIGS), help="backend:precision:mode triples to evaluate"
@@ -555,10 +597,10 @@ def run_quality_args(args: argparse.Namespace) -> int:
     if args.no_cache:
         with tempfile.TemporaryDirectory() as tmp:
             items = build_suite(pathlib.Path(tmp), human_dir, snr_sweep=args.snr_sweep)
-            results = evaluate(args.binary, args.model, configs, items)
+            results = evaluate(args.binary, args.model, configs, items, lang=args.lang, verbatim=args.verbatim)
     else:
         items = cached_suite(pathlib.Path(args.cache_dir), human_dir, rebuild=args.rebuild, snr_sweep=args.snr_sweep)
-        results = evaluate(args.binary, args.model, configs, items)
+        results = evaluate(args.binary, args.model, configs, items, lang=args.lang, verbatim=args.verbatim)
 
     if baseline is not None:
         try:

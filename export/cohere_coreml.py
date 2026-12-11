@@ -20,7 +20,6 @@ import json
 import math
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -35,12 +34,19 @@ if str(_REPO_PYTHON) not in sys.path:
 
 from ane_weights.cohere.model import fold_depthwise_bn  # noqa: E402
 from ane_weights.cohere.spec import (  # noqa: E402
+    COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
     COHERE_SUPPORTED_LANGUAGES,
     CohereConfig,
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
+    build_encoder_q4_protection_plan,
     classify_tensor_role,
+    cohere_ane_residual_scale,
     estimate_bundle_footprint_bytes,
+    plan_runtime_ane_stages,
+    qk_subnormal_lift_scale,
+    validate_bundle_jetsam_budget,
+    validate_control_token_vitality,
 )
 from ane_weights.safetensors_io import read_safetensors_header, resolve_stock_safetensors_path  # noqa: E402
 
@@ -138,7 +144,7 @@ def build_stage_mil_program(
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
 
-    res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cfg.residual_stream_scale)
+    res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     eps_f16 = np.float16(max(lifted_eps, 9.536743e-7))
     inv_sqrt_d = np.float16(1.0 / math.sqrt(cfg.enc_head_dim))
     ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
@@ -147,13 +153,25 @@ def build_stage_mil_program(
     cos_tbl, sin_tbl = rope_cos_sin_tables(t_frames, cfg.enc_head_dim, cfg.rope_theta)
     half_d = cfg.enc_head_dim // 2
 
-    def mil_rmsnorm(x, gamma_1d: np.ndarray, prefix: str):
-        x2 = mb.mul(x=x, y=x, name=f"{prefix}_x2")
+    use_peak_guard = cfg.enc_layers >= 48
+
+    def mil_rmsnorm(x, gamma_1d: np.ndarray, prefix: str, *, guarded: bool = use_peak_guard):
+        if guarded:
+            # Peak-guarded scale-invariant RMSNorm: identity when peak <= 4.0, prevents x^2 > FP16_MAX (65,504)
+            # on massive activation-sink frames (2.0B L5..L47 sink channels).
+            peak = mb.reduce_max(x=mb.abs(x=x, name=f"{prefix}_abs"), axes=[1], keep_dims=True, name=f"{prefix}_peak")
+            guard = mb.maximum(
+                x=mb.mul(x=peak, y=np.float16(0.25), name=f"{prefix}_p4"), y=np.float16(1.0), name=f"{prefix}_guard"
+            )
+            xs = mb.real_div(x=x, y=guard, name=f"{prefix}_scaled")
+        else:
+            xs = x
+        x2 = mb.mul(x=xs, y=xs, name=f"{prefix}_x2")
         ms = mb.reduce_mean(x=x2, axes=[1], keep_dims=True, name=f"{prefix}_ms")
         ms_eps = mb.add(x=ms, y=eps_f16, name=f"{prefix}_eps")
         inv = mb.rsqrt(x=ms_eps, name=f"{prefix}_rsqrt")
         g = gamma_1d.astype(np.float16).reshape(1, -1, 1, 1)
-        normed = mb.mul(x=x, y=inv, name=f"{prefix}_norm")
+        normed = mb.mul(x=xs, y=inv, name=f"{prefix}_norm")
         return mb.mul(x=normed, y=g, name=f"{prefix}_out")
 
     def mil_head_rmsnorm(qh, gamma_hd: np.ndarray, prefix: str):
@@ -198,12 +216,15 @@ def build_stage_mil_program(
             )
             h = mb.add(x=h, y=d1, name=f"l{l_idx}_res1")
 
-            # 2. QK-RMSNorm + 1D RoPE Multi-Head Self-Attention (fused QKV conv1x1)
+            # 2. QK-RMSNorm + 1D RoPE Multi-Head Self-Attention (fused QKV conv1x1 + exact <=16x Q/K subnormal lift)
             na = mil_rmsnorm(h, weights[p + "norm_self_att.weight"], f"l{l_idx}_na")
+            w_q = weights[p + "self_attn.linear_q.weight"]
+            w_k = weights[p + "self_attn.linear_k.weight"]
+            qk_lift = qk_subnormal_lift_scale(w_q, w_k)
             qkv_w = np.concatenate(
                 [
-                    weights[p + "self_attn.linear_q.weight"],
-                    weights[p + "self_attn.linear_k.weight"],
+                    w_q * qk_lift,
+                    w_k * qk_lift,
                     weights[p + "self_attn.linear_v.weight"],
                 ],
                 axis=0,
@@ -356,14 +377,25 @@ def compress_cohere_encoder(
     *,
     layer_start: int = 0,
     layer_end: int | None = None,
+    q8_protected_ops: set[str] | None = None,
+    fp16_protected_ops: set[str] | None = None,
 ):
-    """Applies W4 group-32 palettization to general body layers and Q8 per-channel quantization to boundary layers."""
+    """Applies W4 group-32 palettization to general body ops, Q8 to low-activation protected ops, and FP16 to
+    high-activation ops (`fp8_scale >= 150`) so ANE INT8 x127 MAC accumulators never saturate +-32,768.
+
+    NOTE: `enable_per_channel_scale=False` is mandatory on CoreML iOS18/macOS15 because enabling it emits
+    chained `constexpr_blockwise_shift_scale` ops that fall back 100% to CPU (7.9x slower, 3x larger).
+    """
     import coremltools as ct
 
     hi = cfg.enc_layers if layer_end is None else layer_end
     stage_layers = set(range(layer_start, hi))
     dw_ops = {f"l{i}_dw": None for i in sorted(stage_layers)}
+    fp16_ops = set(fp16_protected_ops) if fp16_protected_ops is not None else set()
     if precision == "q8":
+        q8_exclusions: dict[str, object] = dict(dw_ops)
+        for op_name in fp16_ops:
+            q8_exclusions[op_name] = None
         q_cfg = ct.optimize.coreml.OptimizationConfig(
             global_config=ct.optimize.coreml.OpLinearQuantizerConfig(
                 mode="linear_symmetric",
@@ -371,16 +403,14 @@ def compress_cohere_encoder(
                 granularity="per_channel",
                 weight_threshold=2048,
             ),
-            op_name_configs=dw_ops,
+            op_name_configs=q8_exclusions,
         )
         return ct.optimize.coreml.linear_quantize_weights(mlmodel, config=q_cfg)
 
     if precision == "q4":
-        boundary_layers = {0, max(0, cfg.enc_layers - 2), max(0, cfg.enc_layers - 1)} & stage_layers
-        linear_suffixes = ("ff1_gu", "ff1_down", "qkv", "att_out", "pw1", "pw2", "ff2_gu", "ff2_down")
-        protected_ops = {f"l{i}_{s}" for i in sorted(boundary_layers) for s in linear_suffixes}
+        q8_ops = (set(q8_protected_ops) if q8_protected_ops is not None else set()) - fp16_ops
         pal_exclusions: dict[str, object] = dict(dw_ops)
-        for op_name in protected_ops:
+        for op_name in q8_ops | fp16_ops:
             pal_exclusions[op_name] = None
         pal_cfg = ct.optimize.coreml.OptimizationConfig(
             global_config=ct.optimize.coreml.OpPalettizerConfig(
@@ -388,6 +418,7 @@ def compress_cohere_encoder(
                 mode="kmeans",
                 granularity="per_grouped_channel",
                 group_size=32,
+                enable_per_channel_scale=False,
                 num_kmeans_workers=min(os.cpu_count() or 4, 8),
                 weight_threshold=2048,
             ),
@@ -415,7 +446,7 @@ def compress_cohere_encoder(
                 granularity="per_channel",
                 weight_threshold=2048,
             )
-            for op_name in protected_ops
+            for op_name in q8_ops
         }
         if not q8_promote:
             return palettized
@@ -456,84 +487,41 @@ def inspect_compute_plan(mlmodelc_dir: Path) -> dict[str, object]:
     return stats
 
 
+def quantize_matrix8_i8(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-row symmetric INT8 quantization matching `src/asr/int8_gemv.cpp::quantize_vec` (vcvtnq_s32_f32)."""
+    arr = np.ascontiguousarray(w, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] % 16 != 0:
+        raise ValueError(f"Matrix8 requires 2D [R, C] with C % 16 == 0, got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Matrix8 input contains non-finite values")
+    min_peak = np.float32(2.0**-100)
+    peaks = np.max(np.abs(arr), axis=1)
+    active = peaks >= min_peak
+    scales = np.where(active, peaks / np.float32(127.0), np.float32(0.0)).astype(np.float32)
+    inv = np.where(active, np.float32(127.0) / np.maximum(peaks, min_peak), np.float32(0.0)).astype(np.float32)
+    q = np.clip(np.rint(arr * inv[:, None]), -127.0, 127.0).astype(np.int8)
+    return np.ascontiguousarray(q), np.ascontiguousarray(scales)
+
+
+def load_optional_fp8_scales(model_dir: Path) -> dict[str, float]:
+    """Loads scalar activation scales from `fp8_scales.safetensors` if present in `model_dir`."""
+    p = model_dir / "fp8_scales.safetensors"
+    if not p.is_file():
+        return {}
+    tensors, _ = load_raw_safetensors_f32(p)
+    return {k: float(np.asarray(v, dtype=np.float64).reshape(-1)[0]) for k, v in tensors.items() if v.size > 0}
+
+
 def export_cpu_head_and_vocab(
     model_dir: Path,
     weights: dict[str, np.ndarray],
     cfg: CohereConfig,
     out_dir: Path,
-) -> dict[str, object]:
-    """Writes `cpu_head.safetensors` (frontend + fused 4L/8L GQA decoder) and `cohere_vocab.json`."""
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Writes `cpu_head.safetensors` (v2 Matrix8 I8+F32 + FP32 special embeds) and `cohere_vocab.json`."""
     from safetensors.numpy import save_file
 
-    res_scale, _ = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cfg.residual_stream_scale)
-    cpu_tensors: dict[str, np.ndarray] = {}
-
-    # 1. Mel filterbank [128, 257] and Hann window [400] in FP32
-    fb = weights["preprocessor.featurizer.fb"].reshape(cfg.mel_bins, -1).astype(np.float32)
-    win = weights["preprocessor.featurizer.window"].reshape(-1).astype(np.float32)
-    cpu_tensors["mel.filters"] = np.ascontiguousarray(fb)
-    cpu_tensors["mel.window"] = np.ascontiguousarray(win)
-
-    # 2. 8x Conv2D subsampler (with sub.out pre-scaled by res_scale=64.0 to feed the lifted ANE encoder directly)
-    p_sub = "encoder.pre_encode."
-    cpu_tensors["sub.conv0.w"] = np.ascontiguousarray(weights[p_sub + "conv.0.weight"].astype(np.float32))
-    cpu_tensors["sub.conv0.b"] = np.ascontiguousarray(weights[p_sub + "conv.0.bias"].astype(np.float32))
-    cpu_tensors["sub.dw1.w"] = np.ascontiguousarray(weights[p_sub + "conv.2.weight"].astype(np.float32))
-    cpu_tensors["sub.dw1.b"] = np.ascontiguousarray(weights[p_sub + "conv.2.bias"].astype(np.float32))
-    cpu_tensors["sub.pw1.w"] = np.ascontiguousarray(weights[p_sub + "conv.3.weight"].reshape(256, 256).astype(np.float16))
-    cpu_tensors["sub.pw1.b"] = np.ascontiguousarray(weights[p_sub + "conv.3.bias"].astype(np.float32))
-    cpu_tensors["sub.dw2.w"] = np.ascontiguousarray(weights[p_sub + "conv.5.weight"].astype(np.float32))
-    cpu_tensors["sub.dw2.b"] = np.ascontiguousarray(weights[p_sub + "conv.5.bias"].astype(np.float32))
-    cpu_tensors["sub.pw2.w"] = np.ascontiguousarray(weights[p_sub + "conv.6.weight"].reshape(256, 256).astype(np.float16))
-    cpu_tensors["sub.pw2.b"] = np.ascontiguousarray(weights[p_sub + "conv.6.bias"].astype(np.float32))
-    cpu_tensors["sub.out.w"] = np.ascontiguousarray((weights[p_sub + "out.weight"] * res_scale).astype(np.float16))
-    cpu_tensors["sub.out.b"] = np.ascontiguousarray((weights[p_sub + "out.bias"] * res_scale).astype(np.float32))
-
-    # 3. Fused GQA + SwiGLU Decoder (encoder_bridge absorbed into cross.kv.w [2048, enc_hidden])
-    p_dec = "transf_decoder._decoder."
-    bridge = weights[p_dec + "encoder_bridge.weight"].astype(np.float64)  # [1024, 768]
-    cpu_tensors["dec.embed"] = np.ascontiguousarray(weights[p_dec + "embedding.token_embedding.weight"].astype(np.float16))
-    cpu_tensors["dec.final_norm"] = np.ascontiguousarray(weights[p_dec + "final_norm.weight"].astype(np.float32))
-
-    for i in range(cfg.dec_layers):
-        lp = f"{p_dec}layers.{i}."
-        op = f"dec.{i}."
-        cpu_tensors[op + "self_norm"] = np.ascontiguousarray(weights[lp + "self_norm.weight"].astype(np.float32))
-        qkv = np.concatenate(
-            [
-                weights[lp + "self_attention.q_proj.weight"],
-                weights[lp + "self_attention.k_proj.weight"],
-                weights[lp + "self_attention.v_proj.weight"],
-            ],
-            axis=0,
-        ).astype(np.float16)
-        cpu_tensors[op + "self.qkv.w"] = np.ascontiguousarray(qkv)
-        cpu_tensors[op + "self.o.w"] = np.ascontiguousarray(weights[lp + "self_attention.o_proj.weight"].astype(np.float16))
-        cpu_tensors[op + "self.qn"] = np.ascontiguousarray(weights[lp + "self_attention.q_norm.weight"].astype(np.float32))
-        cpu_tensors[op + "self.kn"] = np.ascontiguousarray(weights[lp + "self_attention.k_norm.weight"].astype(np.float32))
-
-        cpu_tensors[op + "cross_norm"] = np.ascontiguousarray(weights[lp + "cross_norm.weight"].astype(np.float32))
-        cpu_tensors[op + "cross.q.w"] = np.ascontiguousarray(weights[lp + "cross_attention.q_proj.weight"].astype(np.float16))
-        ck = (weights[lp + "cross_attention.k_proj.weight"].astype(np.float64) @ bridge).astype(np.float16)
-        cv = (weights[lp + "cross_attention.v_proj.weight"].astype(np.float64) @ bridge).astype(np.float16)
-        cpu_tensors[op + "cross.kv.w"] = np.ascontiguousarray(np.concatenate([ck, cv], axis=0))
-        cpu_tensors[op + "cross.o.w"] = np.ascontiguousarray(weights[lp + "cross_attention.o_proj.weight"].astype(np.float16))
-        cpu_tensors[op + "cross.qn"] = np.ascontiguousarray(weights[lp + "cross_attention.q_norm.weight"].astype(np.float32))
-        cpu_tensors[op + "cross.kn"] = np.ascontiguousarray(weights[lp + "cross_attention.k_norm.weight"].astype(np.float32))
-
-        cpu_tensors[op + "ffn_norm"] = np.ascontiguousarray(weights[lp + "ffn_norm.weight"].astype(np.float32))
-        gu = np.concatenate(
-            [weights[lp + "ffn.gate_proj.weight"], weights[lp + "ffn.up_proj.weight"]],
-            axis=0,
-        ).astype(np.float16)
-        cpu_tensors[op + "ffn.gu.w"] = np.ascontiguousarray(gu)
-        cpu_tensors[op + "ffn.down.w"] = np.ascontiguousarray(weights[lp + "ffn.down_proj.weight"].astype(np.float16))
-
-    head_path = out_dir / "cpu_head.safetensors"
-    save_file(cpu_tensors, str(head_path), metadata={"model_family": "cohere_asr_v2"})
-    os.chmod(head_path, 0o644)
-
-    # 4. Parse tokenizer.json -> compact cohere_vocab.json with exact 6-token PromptSpec IDs
+    # 1. Parse tokenizer.json -> cohere_vocab.json and verify control-token vitality BEFORE exporting.
     tok_raw = json.loads((model_dir / "tokenizer.json").read_text(encoding="utf-8"))
     id_to_piece: dict[int, str] = {}
     for tok_str, tok_id in tok_raw["model"]["vocab"].items():
@@ -566,6 +554,103 @@ def export_cpu_head_and_vocab(
             raise KeyError(f"Missing required Cohere control token {tok!r} in tokenizer.json")
         control_ids[tok] = piece_to_id[tok]
 
+    p_dec = "transf_decoder._decoder."
+    emb_w = weights[p_dec + "embedding.token_embedding.weight"]
+    vitality = validate_control_token_vitality(emb_w, control_ids)
+
+    res_scale, _ = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
+    cpu_tensors: dict[str, np.ndarray] = {}
+
+    def put_matrix8(base: str, mat: np.ndarray) -> None:
+        q, sc = quantize_matrix8_i8(mat)
+        cpu_tensors[base + ".q"] = q
+        cpu_tensors[base + ".scale"] = sc
+
+    # 2. Mel filterbank [128, 257] and Hann window [400] in FP32
+    fb = weights["preprocessor.featurizer.fb"].reshape(cfg.mel_bins, -1).astype(np.float32)
+    win = weights["preprocessor.featurizer.window"].reshape(-1).astype(np.float32)
+    cpu_tensors["mel.filters"] = np.ascontiguousarray(fb)
+    cpu_tensors["mel.window"] = np.ascontiguousarray(win)
+
+    # 3. 8x Conv2D subsampler (sub.out pre-scaled by safe ANE res_scale=8.0)
+    p_sub = "encoder.pre_encode."
+    cpu_tensors["sub.conv0.w"] = np.ascontiguousarray(weights[p_sub + "conv.0.weight"].astype(np.float32))
+    cpu_tensors["sub.conv0.b"] = np.ascontiguousarray(weights[p_sub + "conv.0.bias"].astype(np.float32))
+    cpu_tensors["sub.dw1.w"] = np.ascontiguousarray(weights[p_sub + "conv.2.weight"].astype(np.float32))
+    cpu_tensors["sub.dw1.b"] = np.ascontiguousarray(weights[p_sub + "conv.2.bias"].astype(np.float32))
+    cpu_tensors["sub.pw1.w"] = np.ascontiguousarray(
+        weights[p_sub + "conv.3.weight"].reshape(256, 256).astype(np.float16)
+    )
+    cpu_tensors["sub.pw1.b"] = np.ascontiguousarray(weights[p_sub + "conv.3.bias"].astype(np.float32))
+    cpu_tensors["sub.dw2.w"] = np.ascontiguousarray(weights[p_sub + "conv.5.weight"].astype(np.float32))
+    cpu_tensors["sub.dw2.b"] = np.ascontiguousarray(weights[p_sub + "conv.5.bias"].astype(np.float32))
+    cpu_tensors["sub.pw2.w"] = np.ascontiguousarray(
+        weights[p_sub + "conv.6.weight"].reshape(256, 256).astype(np.float16)
+    )
+    cpu_tensors["sub.pw2.b"] = np.ascontiguousarray(weights[p_sub + "conv.6.bias"].astype(np.float32))
+    cpu_tensors["sub.out.w"] = np.ascontiguousarray((weights[p_sub + "out.weight"] * res_scale).astype(np.float16))
+    cpu_tensors["sub.out.b"] = np.ascontiguousarray((weights[p_sub + "out.bias"] * res_scale).astype(np.float32))
+
+    # 4. Pre-quantized Matrix8 GQA + SwiGLU Decoder + exact FP32 special override table (~88 KiB)
+    bridge = weights[p_dec + "encoder_bridge.weight"].astype(np.float64)
+    put_matrix8("dec.lm_head", emb_w)
+    override_ids = sorted({control_ids[tok] for tok in COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS if tok in control_ids})
+    cpu_tensors["dec.embed_special.ids"] = np.ascontiguousarray(np.array(override_ids, dtype=np.uint16))
+    cpu_tensors["dec.embed_special.vecs"] = np.ascontiguousarray(emb_w[override_ids].astype(np.float32))
+    cpu_tensors["dec.final_norm"] = np.ascontiguousarray(weights[p_dec + "final_norm.weight"].astype(np.float32))
+
+    for i in range(cfg.dec_layers):
+        lp = f"{p_dec}layers.{i}."
+        op = f"dec.{i}."
+        cpu_tensors[op + "self_norm"] = np.ascontiguousarray(weights[lp + "self_norm.weight"].astype(np.float32))
+        qkv = np.concatenate(
+            [
+                weights[lp + "self_attention.q_proj.weight"],
+                weights[lp + "self_attention.k_proj.weight"],
+                weights[lp + "self_attention.v_proj.weight"],
+            ],
+            axis=0,
+        )
+        put_matrix8(op + "self.qkv", qkv)
+        put_matrix8(op + "self.o", weights[lp + "self_attention.o_proj.weight"])
+        cpu_tensors[op + "self.qn"] = np.ascontiguousarray(
+            weights[lp + "self_attention.q_norm.weight"].astype(np.float32)
+        )
+        cpu_tensors[op + "self.kn"] = np.ascontiguousarray(
+            weights[lp + "self_attention.k_norm.weight"].astype(np.float32)
+        )
+
+        cpu_tensors[op + "cross_norm"] = np.ascontiguousarray(weights[lp + "cross_norm.weight"].astype(np.float32))
+        put_matrix8(op + "cross.q", weights[lp + "cross_attention.q_proj.weight"])
+        ck = (weights[lp + "cross_attention.k_proj.weight"].astype(np.float64) @ bridge).astype(np.float32)
+        cv = (weights[lp + "cross_attention.v_proj.weight"].astype(np.float64) @ bridge).astype(np.float32)
+        put_matrix8(op + "cross.kv", np.concatenate([ck, cv], axis=0))
+        put_matrix8(op + "cross.o", weights[lp + "cross_attention.o_proj.weight"])
+        cpu_tensors[op + "cross.qn"] = np.ascontiguousarray(
+            weights[lp + "cross_attention.q_norm.weight"].astype(np.float32)
+        )
+        cpu_tensors[op + "cross.kn"] = np.ascontiguousarray(
+            weights[lp + "cross_attention.k_norm.weight"].astype(np.float32)
+        )
+
+        cpu_tensors[op + "ffn_norm"] = np.ascontiguousarray(weights[lp + "ffn_norm.weight"].astype(np.float32))
+        gu = np.concatenate([weights[lp + "ffn.gate_proj.weight"], weights[lp + "ffn.up_proj.weight"]], axis=0)
+        put_matrix8(op + "ffn.gu", gu)
+        put_matrix8(op + "ffn.down", weights[lp + "ffn.down_proj.weight"])
+
+    head_path = out_dir / "cpu_head.safetensors"
+    save_file(
+        cpu_tensors,
+        str(head_path),
+        metadata={
+            "model_family": "cohere_asr_v2",
+            "schema_version": "cohere_cpu_head_v2",
+            "quant_format": "matrix8_i8_f32",
+            "ane_residual_scale": str(res_scale),
+        },
+    )
+    os.chmod(head_path, 0o644)
+
     vocab_payload = {
         "model_type": "cohere_asr_v2",
         "enc_hidden": cfg.enc_hidden,
@@ -588,7 +673,7 @@ def export_cpu_head_and_vocab(
     }
     vocab_path = out_dir / "cohere_vocab.json"
     vocab_path.write_text(json.dumps(vocab_payload, ensure_ascii=False), encoding="utf-8")
-    return vocab_payload
+    return vocab_payload, vitality
 
 
 def export_cohere_bundle(
@@ -599,33 +684,63 @@ def export_cohere_bundle(
     buckets: tuple[int, ...] = (32, 112),
     max_layers_per_stage: int = 24,
 ) -> dict[str, object]:
-    """Exports a complete Cohere Transcribe 2.0 (Nano 24L or Full 2.0B 48L) CoreML ANE bundle + CPU safetensors head.
-
-    Models with `enc_layers <= 24` compile into a single `encoder_t{cap}.mlmodelc`. Models with `enc_layers > 24`
-    (such as 48-layer 2.0B) split into `encoder_s{k}_t{cap}.mlmodelc` chunks (`<= 16` layers / `~334 MiB` per stage
-    by default for 48L) so each stage compiles well inside iOS's `ANECompilerService` XPC memory ceiling.
-    """
+    """Exports a complete Cohere Transcribe 2.0 (Nano 24L or Full 2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
     st_path = resolve_stock_safetensors_path(model_dir)
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     weights, meta = load_raw_safetensors_f32(st_path)
+    fp8_scales = load_optional_fp8_scales(model_dir)
     cfg = CohereConfig.from_hf_dict(cfg_raw, metadata=meta)
-
-    if cfg.enc_layers <= max_layers_per_stage:
-        stage_ranges = [(0, cfg.enc_layers)]
-    else:
-        step = 16 if cfg.enc_layers >= 48 else max_layers_per_stage
-        stage_ranges = [(s, min(cfg.enc_layers, s + step)) for s in range(0, cfg.enc_layers, step)]
+    stage_ranges = plan_runtime_ane_stages(cfg, max_layers_per_stage=max_layers_per_stage)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir)
+    _, vitality = export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir)
+    cpu_head_bytes = (out_dir / "cpu_head.safetensors").stat().st_size
 
-    report: dict[str, object] = {"model_type": "cohere_asr_v2", "enc_layers": cfg.enc_layers, "stages": len(stage_ranges), "precision": precision, "buckets": {}}
+    q4_plan = build_encoder_q4_protection_plan(cfg, weights, fp8_scales, layer_start=0, layer_end=cfg.enc_layers)
+    n_fp16_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.FP16)
+    n_q8_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.Q8_CHANNEL)
+    print(
+        f"[cohere_coreml] cpu_head.safetensors (v2 Matrix8): {cpu_head_bytes / (1024 * 1024):.1f} MiB | "
+        f"fp8_scales={len(fp8_scales)} | res_scale={cohere_ane_residual_scale(cfg)} | "
+        f"protected ops: FP16={n_fp16_ops}, Q8={n_q8_ops}",
+        flush=True,
+    )
+
+    report: dict[str, object] = {
+        "model_type": "cohere_asr_v2",
+        "cpu_head_schema": "cohere_cpu_head_v2",
+        "cpu_head_bytes": cpu_head_bytes,
+        "ane_residual_scale": cohere_ane_residual_scale(cfg),
+        "fp8_scales_loaded": len(fp8_scales),
+        "q4_protected_ops": {op: f"{tier.value}:{reason}" for op, (tier, reason) in q4_plan.items()},
+        "control_token_vitality": vitality,
+        "enc_layers": cfg.enc_layers,
+        "stages": len(stage_ranges),
+        "precision": precision,
+        "buckets": {},
+    }
+    stage_bytes_by_bucket: dict[int, list[int]] = {}
     for t_cap in buckets:
+        stage_bytes_by_bucket[t_cap] = []
         for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
             t0 = time.time()
             is_last = (s_idx + 1 == len(stage_ranges))
             stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
-            print(f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} MIL graph (T={t_cap})...", flush=True)
+            stage_fp16_ops = {
+                op
+                for op, (tier, _) in q4_plan.items()
+                if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+            }
+            stage_q8_ops = {
+                op
+                for op, (tier, _) in q4_plan.items()
+                if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+            }
+            print(
+                f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} "
+                f"(T={t_cap}, FP16_ops={len(stage_fp16_ops)}, Q8_ops={len(stage_q8_ops)})...",
+                flush=True,
+            )
             fp16_model = build_stage_mil_program(
                 weights,
                 cfg,
@@ -637,7 +752,15 @@ def export_cohere_bundle(
                 single_output=True,
             )
             print(f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...", flush=True)
-            compressed = compress_cohere_encoder(fp16_model, cfg, precision, layer_start=l_lo, layer_end=l_hi)
+            compressed = compress_cohere_encoder(
+                fp16_model,
+                cfg,
+                precision,
+                layer_start=l_lo,
+                layer_end=l_hi,
+                q8_protected_ops=stage_q8_ops,
+                fp16_protected_ops=stage_fp16_ops,
+            )
             with tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_") as tmp_s:
                 pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
                 compressed.save(str(pkg_path))
@@ -653,7 +776,13 @@ def export_cohere_bundle(
                 )
                 compile_s = time.time() - t_comp
                 plan_stats = inspect_compute_plan(dst_mlmodelc)
+                if int(plan_stats["cpu_ops"]) != 0 or int(plan_stats["gpu_ops"]) != 0:
+                    raise RuntimeError(
+                        f"ANE offload gate FAILED on {stem}: cpu_ops={plan_stats['cpu_ops']}, "
+                        f"gpu_ops={plan_stats['gpu_ops']}, non_ane={plan_stats['non_ane_ops'][:5]}"
+                    )
                 size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
+                stage_bytes_by_bucket[t_cap].append(size_b)
                 plan_stats["layer_start"] = l_lo
                 plan_stats["layer_end"] = l_hi
                 plan_stats["compile_s"] = round(compile_s, 3)
@@ -666,6 +795,9 @@ def export_cohere_bundle(
                     flush=True,
                 )
 
+    report["jetsam_budget"] = validate_bundle_jetsam_budget(
+        cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
+    )
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
@@ -674,7 +806,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Plan or export Cohere Transcribe 2.0 CoreML ANE bundles")
     ap.add_argument("--variant", choices=("2b", "nano"), default="nano")
     ap.add_argument("--print-plan", action="store_true", help="Print exact stage topology & memory budget JSON")
-    ap.add_argument("--model", type=Path, default=None, help="Input directory with config.json & model.stock.safetensors")
+    ap.add_argument(
+        "--model",
+        type=Path,
+        default=None,
+        help="Input directory with config.json & model.stock.safetensors",
+    )
     ap.add_argument("--out", type=Path, default=None, help="Output coreml_<precision> bundle directory")
     ap.add_argument("--precision", choices=("q4", "q8"), default="q4")
     ap.add_argument("--buckets", default="112", help="Comma-separated frame capacities (e.g. '112' or '32,112')")

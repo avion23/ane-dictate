@@ -66,8 +66,44 @@ void test_vocab_and_prompt() {
     const auto p_auto = voc.build_prompt(dictate::Language::detect, true, true);
     check(p_auto[0] == 0 && p_auto[1] == 7 && p_auto[2] == 4 && p_auto[3] == 5 && p_auto[4] == 9 && p_auto[5] == 8,
           "auto prompt matches CohereAsrV2Processor 6-token prefix");
-    const auto p_en = voc.build_prompt(dictate::Language::en, false, false);
-    check(p_en[3] == 6 && p_en[4] == 10 && p_en[5] == 11, "explicit English verbatim nopnc prompt");
+    const auto p_en = voc.build_prompt(dictate::Language::en, false, true);
+    check(p_en[3] == 5 && p_en[4] == 10 && p_en[5] == 11, "explicit English verbatim prompt uses <|pnc|>");
+    bool nopnc_threw = false;
+    try {
+        (void)voc.build_prompt(dictate::Language::en, true, false);
+    } catch (const std::invalid_argument &) {
+        nopnc_threw = true;
+    }
+    check(nopnc_threw, "punctuate=false must fail loudly because <|nopnc|> is untrained");
+}
+
+void test_dequantize_row_and_special_embed() {
+    constexpr size_t rows = 4, cols = 32;
+    std::vector<float> raw(rows * cols, 0.f);
+    for (size_t r = 0; r < rows; ++r)
+        for (size_t c = 0; c < cols; ++c)
+            raw[r * cols + c] = 0.02f * float(int(r * cols + c) - 64);
+    const auto m = dictate::simd::quantize_matrix(raw.data(), nullptr, rows, cols);
+    std::vector<float> deq(cols, 0.f);
+    dictate::simd::dequantize_row(m, 2, deq.data());
+    float max_err = 0.f;
+    for (size_t c = 0; c < cols; ++c)
+        max_err = std::max(max_err, std::abs(deq[c] - raw[2 * cols + c]));
+    check(max_err < 0.01f, "NEON dequantize_row matches row within symmetric INT8 step");
+
+    dictate::cohere::CohereDecoder dec{};
+    dec.vocab.dec_hidden = int(cols);
+    dec.lm_head = m;
+    dec.special_embeds.ids = {1, 3};
+    dec.special_embeds.vecs.assign(2 * cols, 0.f);
+    for (size_t c = 0; c < cols; ++c)
+        dec.special_embeds.vecs[c] = 7.25f + float(c);
+    std::vector<float> out(cols, 0.f);
+    dec.lookup_embedding(1, out.data());
+    check(std::abs(out[0] - 7.25f) < 1e-6f && std::abs(out[cols - 1] - (7.25f + float(cols - 1))) < 1e-6f,
+          "special token lookup returns exact FP32 override");
+    dec.lookup_embedding(2, out.data());
+    check(std::abs(out[0] - deq[0]) < 1e-6f, "regular token lookup dequantizes from lm_head");
 }
 
 void test_mel_frontend() {
@@ -120,6 +156,7 @@ void test_real_cohere_nano_if_installed() {
 
 int main() try {
     test_vocab_and_prompt();
+    test_dequantize_row_and_special_embed();
     test_mel_frontend();
     test_real_cohere_nano_if_installed();
     return 0;

@@ -23,16 +23,22 @@ from ane_weights.cohere import (
     TranscriptMode,
     ane_rmsnorm_exponent_gauge,
     apply_rope_1d,
+    build_encoder_q4_protection_plan,
     classify_tensor_role,
+    cohere_ane_residual_scale,
     dilated_word_boundary_logits,
     estimate_bundle_footprint_bytes,
     fold_depthwise_bn,
     healing_step,
     inspect_cohere_checkpoint,
+    plan_runtime_ane_stages,
+    qk_subnormal_lift_scale,
     rmsnorm,
     solve_block_gptq_w4,
     swiglu,
     teacher_student_kl_loss,
+    validate_bundle_jetsam_budget,
+    validate_control_token_vitality,
 )
 from ane_weights.safetensors_io import derived_safetensors_metadata, save_safetensors_numpy
 
@@ -58,15 +64,17 @@ def test_cohere_prompt_spec_and_6_token_control_prefix() -> None:
         "<|clean|>",
         "<|unklang|>",
     )
-    de_verbatim = PromptSpec(language="de", transcript_mode=TranscriptMode.VERBATIM, punctuate=False)
+    de_verbatim = PromptSpec(language="de", transcript_mode=TranscriptMode.VERBATIM, punctuate=True)
     assert de_verbatim.tokens() == (
         "\u2581",
         "<|startofcontext|>",
         "<|startoftranscript|>",
-        "<|nopnc|>",
+        "<|pnc|>",
         "<|verbatim|>",
         "<|de|>",
     )
+    with pytest.raises(ValueError, match="nopnc"):
+        PromptSpec(language="de", transcript_mode=TranscriptMode.VERBATIM, punctuate=False)
     with pytest.raises(ValueError, match="Unsupported Cohere language"):
         PromptSpec(language="tlh")
 
@@ -362,3 +370,98 @@ def test_cohere_checkpoint_audit_and_2stage_coreml_mil_builder(tmp_path: Path) -
         )
         assert {o.name for o in s0.get_spec().description.output} == {"h_ctc", "h_wb"}
         assert {o.name for o in s1.get_spec().description.output} == {"enc_final"}
+
+
+def test_cohere_eternal_laws_vitality_tiering_qk_lift_and_jetsam_budget() -> None:
+    cfg_2b = CohereConfig.cohere_2b()
+    cfg_nano = CohereConfig.cohere_nano()
+    assert plan_runtime_ane_stages(cfg_nano) == [(0, 24)]
+    assert plan_runtime_ane_stages(cfg_2b) == [(0, 16), (16, 32), (32, 48)]
+    assert cohere_ane_residual_scale(cfg_2b) == 2.0 and cohere_ane_residual_scale(cfg_nano) == 64.0
+
+    # Q/K subnormal lift is capped strictly at 16x (never 32x) and preserves RMSNorm up to FP32 rounding.
+    rng = np.random.default_rng(123)
+    w_q = rng.normal(0.0, 0.005, size=(64, 64)).astype(np.float32)
+    w_k = rng.normal(0.0, 0.005, size=(64, 64)).astype(np.float32)
+    lift = qk_subnormal_lift_scale(w_q, w_k)
+    assert lift == 16.0
+    x = rng.normal(0.0, 1.0, size=(2, 8, 64)).astype(np.float32)
+    g = np.ones((64,), dtype=np.float32)
+    assert np.allclose(
+        rmsnorm(x @ w_q.T, g, eps=1e-10),
+        rmsnorm(x @ (w_q * lift).T, g, eps=1e-10 * lift * lift),
+        atol=1e-5,
+    )
+
+    # Control-token vitality gate catches dead/collapsed tokens and passes healthy ones.
+    emb = rng.normal(0.0, 0.01, size=(64, 32)).astype(np.float32)
+    cids = {tok: idx for idx, tok in enumerate(["<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>"])}
+    res = validate_control_token_vitality(emb, cids, required_tokens=tuple(cids))
+    assert res["checked_count"] == 3
+    emb_bad = emb.copy()
+    emb_bad[2] *= 0.05
+    with pytest.raises(ValueError, match="Untrained/collapsed"):
+        validate_control_token_vitality(emb_bad, cids, required_tokens=tuple(cids))
+
+    # Data-driven W4->Q8 protection promotes high-fp8/kurtosis body ops while demoting smooth boundary gu/pw1.
+    w_syn: dict[str, np.ndarray] = {}
+    for l_idx in (0, 5, 23):
+        p = f"encoder.layers.{l_idx}."
+        for k in (
+            "feed_forward1.gate_proj.weight",
+            "feed_forward1.up_proj.weight",
+            "feed_forward1.down_proj.weight",
+            "self_attn.linear_q.weight",
+            "self_attn.linear_k.weight",
+            "self_attn.linear_v.weight",
+            "self_attn.linear_out.weight",
+            "conv.pointwise_conv1.weight",
+            "conv.pointwise_conv2.weight",
+            "feed_forward2.gate_proj.weight",
+            "feed_forward2.up_proj.weight",
+            "feed_forward2.down_proj.weight",
+        ):
+            w_syn[p + k] = rng.normal(0.0, 0.02, size=(32, 32)).astype(np.float32)
+    w_syn["encoder.layers.5.conv.pointwise_conv2.weight"][0, 0] = 2.0  # kurtosis spike
+    plan = build_encoder_q4_protection_plan(
+        cfg_nano,
+        w_syn,
+        {"5.feed_forward1.down_proj": 2500.0},
+        layer_start=0,
+        layer_end=24,
+    )
+    assert "l5_ff1_down" in plan and plan["l5_ff1_down"][0] is PrecisionTier.FP16 and "fp8=" in plan["l5_ff1_down"][1]
+    assert "l5_pw2" in plan and plan["l5_pw2"][0] is PrecisionTier.Q8_CHANNEL and "kurt=" in plan["l5_pw2"][1]
+    assert "l0_ff2_gu" in plan and "l23_ff1_gu" in plan and "l5_ff1_gu" not in plan
+    with pytest.raises(ValueError, match="0 matched"):
+        build_encoder_q4_protection_plan(cfg_nano, w_syn, {"wrong.prefix.foo": 999.0}, layer_start=0, layer_end=24)
+
+    # Jetsam budget gate rejects stale 2.3 GB ffn_only 2.0B export and accepts ~1.18 GiB 3x16L full-W4 export.
+    ok_2b = validate_bundle_jetsam_budget(
+        cfg_2b,
+        precision="q4",
+        cpu_head_bytes=160 * 1024 * 1024,
+        stage_bytes_by_bucket={112: [340 * 1024 * 1024] * 3},
+    )
+    assert ok_2b["max_single_bucket_bytes"] == 1180 * 1024 * 1024
+    with pytest.raises(ValueError, match="Jetsam gate FAILED"):
+        validate_bundle_jetsam_budget(
+            cfg_2b,
+            precision="q4",
+            cpu_head_bytes=395 * 1024 * 1024,
+            stage_bytes_by_bucket={112: [1150 * 1024 * 1024, 1100 * 1024 * 1024]},
+        )
+
+    # eval/compare.py language-key regression test + open_asr_wer_pct presence.
+    from ane_weights.eval.compare import compare_scored_items
+
+    items_a = [
+        {"id": "c1", "category": "de", "language": "de", "ref": "Er prüft das Haus.", "hyp": "Er pruft das Haus."}
+    ]
+    items_b = [
+        {"id": "c1", "category": "de", "language": "de", "ref": "Er prüft das Haus.", "hyp": "Er prüft das Haus."}
+    ]
+    cmp = compare_scored_items(items_a, items_b, n_resamples=200)
+    assert cmp["metrics"]["norm_wer_pct"]["estimate_a"] == pytest.approx(25.0)
+    assert cmp["metrics"]["open_asr_wer_pct"]["estimate_a"] == pytest.approx(0.0)
+    assert cmp["metrics"]["norm_wer_pct"]["estimate_b"] == pytest.approx(0.0)

@@ -33,8 +33,14 @@ class SafetensorsFile {
     ~SafetensorsFile();
 
     bool contains(const std::string &name) const { return entries_.find(name) != entries_.end(); }
+    // Returns the declared shape of `name` or throws if absent.
+    const std::vector<int64_t> &shape_of(const std::string &name) const;
     // Reads the named F16 or F32 tensor into a contiguous float32 vector and marks it consumed; throws on NaN or Inf.
     std::vector<float> take_f32(const std::string &name, const std::vector<int64_t> &shape);
+    // Reads the named I8 tensor into a contiguous int8 vector and marks it consumed.
+    std::vector<int8_t> take_i8(const std::string &name, const std::vector<int64_t> &shape);
+    // Reads the named U16 tensor into a contiguous uint16 vector and marks it consumed.
+    std::vector<uint16_t> take_u16(const std::string &name, const std::vector<int64_t> &shape);
     void check_consumed() const;
 };
 

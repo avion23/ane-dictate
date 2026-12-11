@@ -57,7 +57,7 @@ from scipy.signal import resample_poly
 from ane_weights import asr_metrics
 from ane_weights.audio import write_wav_f32
 from ane_weights.eval import quality
-from ane_weights.policy import default_cache_dir, default_model_dir
+from ane_weights.policy import default_cache_dir
 from ane_weights.types import RATE
 
 CLI_DESCRIPTION = (
@@ -762,6 +762,16 @@ def score_clip(item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
     return scored
 
 
+def _eval_stream_lang_arg(raw_lang: str | None) -> str:
+    """Maps a clip's corpus language tag to an `eval-stream --lang` mask ('auto' when multilingual/detect)."""
+    if not raw_lang:
+        return "auto"
+    norm = raw_lang.strip().lower().replace("+", ",")
+    if norm in ("", "auto", "detect", "multi", "none", "unknown"):
+        return "auto"
+    return norm
+
+
 def run_eval_stream(
     binary: str,
     model: str,
@@ -772,46 +782,78 @@ def run_eval_stream(
     *,
     chunk_clips: int = EVAL_CHUNK_CLIPS,
     jobs: int = 1,
+    lang_mode: str = "auto",
+    verbatim: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, list[dict[str, Any]]]:
     """Runs eval-stream over `items` in chunks of `chunk_clips` and returns the scored rows of each mode."""
     if jobs < 1:
         raise ValueError(f"jobs must be >= 1, got {jobs}")
+    if lang_mode not in ("auto", "corpus"):
+        raise ValueError(f"lang_mode must be 'auto' or 'corpus', got {lang_mode!r}")
     scored: dict[str, list[dict[str, Any]]] = {mode: [] for mode in modes}
-    head = [binary, "--backend", backend, "--precision", precision, "--model", model]
-    head += ["--mode", asr_metrics.mode_argument(modes)]
-    chunks = [items[at : at + chunk_clips] for at in range(0, len(items), chunk_clips)]
+    base_head = [binary, "--backend", backend, "--precision", precision, "--model", model]
+    base_head += ["--mode", asr_metrics.mode_argument(modes)]
+    if verbatim:
+        base_head.append("--verbatim")
 
-    def _run_chunk(chunk: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    # Build (lang_arg | None, [(orig_idx, item), ...]) chunks so original item ordering is preserved exactly.
+    indexed_chunks: list[tuple[str | None, list[tuple[int, dict[str, Any]]]]] = []
+    if lang_mode == "corpus":
+        by_lang: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for idx, it in enumerate(items):
+            l_arg = _eval_stream_lang_arg(str(it.get("lang") or it.get("language") or ""))
+            by_lang.setdefault(l_arg, []).append((idx, it))
+        for l_arg, group in by_lang.items():
+            for at in range(0, len(group), chunk_clips):
+                indexed_chunks.append((l_arg, group[at : at + chunk_clips]))
+    else:
+        all_indexed = list(enumerate(items))
+        for at in range(0, len(all_indexed), chunk_clips):
+            indexed_chunks.append((None, all_indexed[at : at + chunk_clips]))
+
+    def _run_chunk(
+        entry: tuple[str | None, list[tuple[int, dict[str, Any]]]],
+    ) -> list[tuple[int, dict[str, dict[str, Any]]]]:
+        l_arg, pair_chunk = entry
+        chunk = [it for _, it in pair_chunk]
+        head = [*base_head, "--lang", l_arg] if l_arg is not None else base_head
         proc = subprocess.run([*head, *(item["wav"] for item in chunk)], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"{binary} failed ({proc.returncode}): {proc.stderr.strip()}")
         parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         by_mode = asr_metrics.split_rows_by_mode(parsed, modes)
-        out: dict[str, list[dict[str, Any]]] = {}
+        per_mode_scored: dict[str, list[dict[str, Any]]] = {}
         for mode in modes:
             asr_metrics.pair_rows(chunk, by_mode[mode])
-            out[mode] = [score_clip(item, row) for item, row in zip(chunk, by_mode[mode], strict=True)]
-        return out
+            per_mode_scored[mode] = [score_clip(item, row) for item, row in zip(chunk, by_mode[mode], strict=True)]
+        return [
+            (orig_idx, {mode: per_mode_scored[mode][pos] for mode in modes})
+            for pos, (orig_idx, _) in enumerate(pair_chunk)
+        ]
 
+    ordered: dict[str, list[dict[str, Any] | None]] = {mode: [None] * len(items) for mode in modes}
     done_clips = 0
-    if jobs == 1 or len(chunks) <= 1:
-        for chunk in chunks:
-            part = _run_chunk(chunk)
-            for mode in modes:
-                scored[mode] += part[mode]
-            done_clips += len(chunk)
+    if jobs == 1 or len(indexed_chunks) <= 1:
+        for entry in indexed_chunks:
+            for orig_idx, row_by_mode in _run_chunk(entry):
+                for mode in modes:
+                    ordered[mode][orig_idx] = row_by_mode[mode]
+            done_clips += len(entry[1])
             log(f"[eval corpus] eval-stream {backend}:{precision} {'+'.join(modes)}: {done_clips}/{len(items)} clips")
     else:
-        with ThreadPoolExecutor(max_workers=min(jobs, len(chunks))) as pool:
-            for chunk, part in zip(chunks, pool.map(_run_chunk, chunks), strict=True):
-                for mode in modes:
-                    scored[mode] += part[mode]
-                done_clips += len(chunk)
+        with ThreadPoolExecutor(max_workers=min(jobs, len(indexed_chunks))) as pool:
+            for entry, part in zip(indexed_chunks, pool.map(_run_chunk, indexed_chunks), strict=True):
+                for orig_idx, row_by_mode in part:
+                    for mode in modes:
+                        ordered[mode][orig_idx] = row_by_mode[mode]
+                done_clips += len(entry[1])
                 log(
                     f"[eval corpus] eval-stream {backend}:{precision} {'+'.join(modes)} (jobs={jobs}): "
                     f"{done_clips}/{len(items)} clips"
                 )
+    for mode in modes:
+        scored[mode] = [row for row in ordered[mode] if row is not None]
     return scored
 
 
@@ -958,6 +1000,8 @@ def evaluate_corpus(
     cli_binary: str | None = None,
     jobs: int = 1,
     chunk_clips: int = EVAL_CHUNK_CLIPS,
+    lang_mode: str = "auto",
+    verbatim: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, dict[str, Any]]:
     """Summaries keyed ``backend:precision:mode``: the eval-stream `modes`, then ``transcribe`` if `cli_binary` is set.
@@ -968,7 +1012,17 @@ def evaluate_corpus(
     results: dict[str, dict[str, Any]] = {}
     if modes:
         scored = run_eval_stream(
-            binary, model, backend, precision, modes, items, chunk_clips=chunk_clips, jobs=jobs, log=log
+            binary,
+            model,
+            backend,
+            precision,
+            modes,
+            items,
+            chunk_clips=chunk_clips,
+            jobs=jobs,
+            lang_mode=lang_mode,
+            verbatim=verbatim,
+            log=log,
         )
         has_multi_slices = len({str(it.get("lang") or it.get("language")) for it in items}) > 1 or any(
             it.get("is_interrogative") for it in items
@@ -1030,9 +1084,20 @@ def add_corpus_arguments(parser: argparse.ArgumentParser) -> None:
         help="Download whole shards into the cache instead of streaming row batches by HTTP Range requests",
     )
     parser.add_argument("--binary", default="./build/eval-stream", help="Path to eval-stream binary")
-    parser.add_argument("--model", default=str(default_model_dir()), help="Parakeet model directory")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Model directory (default: cohere-nano for cohere-coreml, parakeet otherwise)",
+    )
     parser.add_argument("--backend", default="parakeet-coreml", help="eval-stream / ane-dictate backend")
     parser.add_argument("--precision", default="q4", help="Encoder precision (q4 or q8)")
+    parser.add_argument(
+        "--lang-mode",
+        choices=("auto", "corpus"),
+        default="auto",
+        help="Language passed to eval-stream: auto (default, tests live LID) or corpus (passes clip/corpus --lang)",
+    )
+    parser.add_argument("--verbatim", action="store_true", help="Pass --verbatim to eval-stream (Cohere backends)")
     parser.add_argument(
         "--mode", default="batch", choices=EVAL_MODES, help="eval-stream modes; none needs --long-form (default: batch)"
     )
@@ -1114,7 +1179,8 @@ def run_corpus_args(args: argparse.Namespace) -> int:
                 max_clips=args.max_clips,
                 verify_sha256=not getattr(args, "no_verify_sha256", False),
             )
-            m_name = str(manifest.get("name") or (manifest_path.parent.name if manifest_path.is_file() else manifest_path.name))
+            fallback_name = manifest_path.parent.name if manifest_path.is_file() else manifest_path.name
+            m_name = str(manifest.get("name") or fallback_name)
             spec = CorpusSpec(m_name, "local/manifest", "locked", str(manifest.get("split", "test")), "multi")
         else:
             spec = spec_from_args(args)
@@ -1131,17 +1197,20 @@ def run_corpus_args(args: argparse.Namespace) -> int:
         return 2
 
     jobs = int(getattr(args, "jobs", 1))
+    resolved_model = args.model if args.model else str(quality.default_model_dir_for_backend(args.backend))
     chunk_sz = max(32, min(EVAL_CHUNK_CLIPS, -(-len(items) // max(jobs * 2, 1)))) if jobs > 1 else EVAL_CHUNK_CLIPS
     results: dict[str, Any] = evaluate_corpus(
         items,
         binary=args.binary,
-        model=args.model,
+        model=resolved_model,
         backend=args.backend,
         precision=args.precision,
         modes=modes,
         cli_binary=args.cli_binary if args.long_form else None,
         jobs=jobs,
         chunk_clips=chunk_sz,
+        lang_mode=str(getattr(args, "lang_mode", "auto")),
+        verbatim=bool(getattr(args, "verbatim", False)),
     )
     print(format_corpus_table(f"{spec.name} ({spec.repo} {spec.config}/{spec.split}, {spec.language})", results))
 

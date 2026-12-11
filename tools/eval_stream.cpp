@@ -333,6 +333,7 @@ int main(int argc, char **argv) {
         std::vector<Mode> modes{Mode::live};
         Language lang = Language::detect;
         LanguageMask lang_mask = LanguageMask::all_supported();
+        std::optional<bool> clean_mode;
         std::vector<std::string> wavs;
 
         for (int i = 1; i < argc; ++i) {
@@ -359,6 +360,10 @@ int main(int argc, char **argv) {
                 lang = m->primary_or_detect();
             } else if (arg == "--vocab" && i + 1 < argc) {
                 vocab_path = argv[++i];
+            } else if (arg == "--clean") {
+                clean_mode = true;
+            } else if (arg == "--verbatim") {
+                clean_mode = false;
             } else if (!arg.empty() && arg[0] != '-') {
                 wavs.push_back(arg);
             } else {
@@ -367,13 +372,16 @@ int main(int argc, char **argv) {
         }
         if (model_dir.empty() || wavs.empty()) {
             std::fprintf(stderr, "usage: eval-stream --model DIR [--backend B] [--precision P] "
-                                 "[--mode batch|live|both|batch,live] [--vocab PATH] WAV...\n");
+                                 "[--mode batch|live|both|batch,live] [--lang L] [--clean|--verbatim] "
+                                 "[--vocab PATH] WAV...\n");
             return 2;
         }
 
         const auto load_start = Clock::now();
         const auto transcriber = make_transcriber(backend, model_dir, precision);
         transcriber->set_active_languages(lang_mask);
+        if (clean_mode)
+            transcriber->set_clean_mode(*clean_mode);
         if (!vocab_path.empty())
             transcriber->set_vocab(vocab_path);
         const double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - load_start).count();

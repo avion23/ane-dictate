@@ -110,24 +110,50 @@ struct CohereDecoderLayer {
 
 class CohereDecoder {
   public:
+    struct SpecialEmbedTable {
+        std::vector<uint16_t> ids; // sorted token IDs (trained control/language + unklang tokens)
+        std::vector<float> vecs;   // [ids.size() * dec_hidden] exact FP32 rows (~86 KB)
+    };
+
     struct Scratch {
-        std::vector<float> cross_k; // [layers][q_heads][valid_t][head_dim]
-        std::vector<float> cross_v; // [layers][q_heads][valid_t][head_dim]
-        std::vector<float> self_k;  // [layers][kv_heads][max_pos][head_dim]
-        std::vector<float> self_v;  // [layers][kv_heads][max_pos][head_dim]
-        std::vector<float> logits;  // [dec_vocab]
+        std::vector<float> cross_k;     // [layers][q_heads][valid_t][head_dim]
+        std::vector<float> cross_v;     // [layers][q_heads][valid_t][head_dim]
+        std::vector<float> self_k;      // [layers][kv_heads][max_pos][head_dim]
+        std::vector<float> self_v;      // [layers][kv_heads][max_pos][head_dim]
+        std::vector<float> logits;      // [dec_vocab]
         std::vector<float> scores;
         std::vector<float> gu_buf;
         std::vector<float> ffn_mid;
         std::vector<int8_t> q_buf;
+        std::vector<float> kv_tmp;      // [2 * q_heads * head_dim]
+        std::vector<float> cos_tab;     // [head_dim / 2]
+        std::vector<float> sin_tab;     // [head_dim / 2]
+        std::vector<float> cur_x;       // [dec_hidden]
+        std::vector<float> norm_x;      // [dec_hidden]
+        std::vector<float> proj_out;    // [dec_hidden]
+        std::vector<float> attn_cat;    // [dec_hidden]
+        std::vector<float> qkv_buf;     // [(q_heads + 2 * kv_heads) * head_dim]
+        std::vector<float> cq_buf;      // [q_heads * head_dim]
+        std::vector<float> align_attn;  // [valid_t]
+        std::vector<float> token_attn;  // [max_gen * valid_t] flat SoA onset attention
+        std::vector<int> history;       // [max_pos]
+        std::vector<int> gen_ids;       // [max_gen]
+        std::vector<float> gen_probs;   // [max_gen]
+        std::vector<float> gen_margins; // [max_gen]
+        std::vector<double> dp;         // [words * f_cap]
+        std::vector<int> back;          // [words * f_cap]
+        std::vector<int> onset_f;       // [words]
     };
 
     CohereVocab vocab;
-    std::vector<uint16_t> embed_f16; // [dec_vocab * dec_hidden] IEEE binary16 bits for O(1) lookup
-    simd::Matrix8 lm_head;           // [dec_vocab, dec_hidden] tied INT8 output projection
-    std::vector<float> final_norm;   // [dec_hidden]
+    SpecialEmbedTable special_embeds; // exact FP32 rows for high-kurtosis prompt/special tokens (~86 KB)
+    simd::Matrix8 lm_head;            // [dec_vocab, dec_hidden] tied INT8 output projection & fallback embedding
+    std::vector<float> final_norm;    // [dec_hidden]
     std::vector<CohereDecoderLayer> layers;
     std::vector<float> rope_inv_freq; // [head_dim / 2]
+
+    // Loads embedding vector for `tok_id` into dst[dec_hidden]: exact FP32 if in special_embeds, else NEON Q8 dequant.
+    void lookup_embedding(int tok_id, float *dst) const;
 
     // Greedy autoregressive decode over row-major enc_row [valid_t][enc_hidden], returning words with
     // per-word confidence, top1-top2 margin, and monotonic L2 cross-attention acoustic [start_sample, end_sample].

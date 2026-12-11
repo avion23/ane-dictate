@@ -75,7 +75,7 @@ def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     """Ensures legacy scored rows carry multilingual norm counts and aligned/question punctuation fields."""
     ref_text = str(item.get("ref", ""))
     hyp_text = str(item.get("hyp", item.get("text", "")))
-    lang = str(item.get("lang", "en") or "en")
+    lang = str(item.get("lang") or item.get("language") or "en")
     if lang not in am.SUPPORTED_NORM_LANGUAGES:
         lang = "detect"
     ref_w = am.normalize_words(ref_text)
@@ -84,6 +84,9 @@ def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     norm_ref_w = am.normalize_asr_words(ref_text, lang=lang)
     norm_hyp_w = am.normalize_asr_words(hyp_text, lang=lang)
     ns, nd, nins = am.edit_ops(norm_ref_w, norm_hyp_w)
+    oasr_ref_w = am.normalize_open_asr_words(ref_text, language=lang)
+    oasr_hyp_w = am.normalize_open_asr_words(hyp_text, language=lang)
+    os_, od, oins = am.edit_ops(oasr_ref_w, oasr_hyp_w)
     ref_chars = " ".join(ref_w)
     norm_ref_chars = " ".join(norm_ref_w)
     c_err = am.char_distance(ref_chars, " ".join(hyp_w))
@@ -107,6 +110,11 @@ def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
         "norm_sub": ns,
         "norm_del": nd,
         "norm_ins": nins,
+        "open_asr_ref_words": len(oasr_ref_w),
+        "open_asr_hyp_words": len(oasr_hyp_w),
+        "open_asr_sub": os_,
+        "open_asr_del": od,
+        "open_asr_ins": oins,
         "ref_chars": len(ref_chars),
         "char_errors": c_err,
         "norm_ref_chars": len(norm_ref_chars),
@@ -201,12 +209,19 @@ def compare_scored_items(
     norm_err_b = _arr(sp_b, "norm_sub") + _arr(sp_b, "norm_del") + _arr(sp_b, "norm_ins")
     norm_ref_a, norm_ref_b = _arr(sp_a, "norm_ref_words"), _arr(sp_b, "norm_ref_words")
 
+    oasr_err_a = _arr(sp_a, "open_asr_sub") + _arr(sp_a, "open_asr_del") + _arr(sp_a, "open_asr_ins")
+    oasr_err_b = _arr(sp_b, "open_asr_sub") + _arr(sp_b, "open_asr_del") + _arr(sp_b, "open_asr_ins")
+    oasr_ref_a, oasr_ref_b = _arr(sp_a, "open_asr_ref_words"), _arr(sp_b, "open_asr_ref_words")
+
     metrics: dict[str, Any] = {
         "raw_wer_pct": st.paired_ratio_bootstrap(
             raw_err_a, raw_ref_a, raw_err_b, raw_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed
         ),
         "norm_wer_pct": st.paired_ratio_bootstrap(
             norm_err_a, norm_ref_a, norm_err_b, norm_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed + 10
+        ),
+        "open_asr_wer_pct": st.paired_ratio_bootstrap(
+            oasr_err_a, oasr_ref_a, oasr_err_b, oasr_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed + 15
         ),
         "norm_cer_pct": st.paired_ratio_bootstrap(
             _arr(sp_a, "norm_char_errors"),
@@ -426,6 +441,7 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
     metric_labels = (
         ("raw_wer_pct", "Raw WER %", "%"),
         ("norm_wer_pct", "Norm WER %", "%"),
+        ("open_asr_wer_pct", "OpenASR WER %", "%"),
         ("norm_cer_pct", "Norm CER %", "%"),
         ("tech_recall_pct", "Tech Recall %", "%"),
         ("punct_f1_pct", "Bag PunctF1", ""),

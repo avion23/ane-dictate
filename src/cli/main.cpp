@@ -241,7 +241,8 @@ Args parse(int argc, char **argv) {
             const fs::path cdir = root / (std::string("coreml_") + prec);
             std::error_code ec;
             return fs::is_directory(cdir / "encoder.mlmodelc", ec) ||
-                   fs::is_directory(cdir / "encoder_t112.mlmodelc", ec);
+                   fs::is_directory(cdir / "encoder_t112.mlmodelc", ec) ||
+                   fs::is_directory(cdir / "encoder_s0_t112.mlmodelc", ec);
         };
         std::string probe_cohere_dir;
         std::string probe_parakeet_dir = a.model;

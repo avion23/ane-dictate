@@ -463,6 +463,8 @@ void weighted_sum_rows(const float *probs, const float *rows, int n_rows, int he
 } // namespace
 
 std::array<int, 6> CohereVocab::build_prompt(Language language, bool clean, bool punctuate) const {
+    if (!punctuate)
+        throw std::invalid_argument("cohere: <|nopnc|> is untrained in Cohere Transcribe 2.0; punctuate=false is unsupported");
     const auto req = [&](const std::string &tok) -> int {
         const auto it = control_ids.find(tok);
         if (it == control_ids.end())
@@ -482,7 +484,7 @@ std::array<int, 6> CohereVocab::build_prompt(Language language, bool clean, bool
         req(sp_space),
         req("<|startofcontext|>"),
         req("<|startoftranscript|>"),
-        req(punctuate ? "<|pnc|>" : "<|nopnc|>"),
+        req("<|pnc|>"),
         req(clean ? "<|clean|>" : "<|verbatim|>"),
         lang_id,
     };
@@ -795,6 +797,20 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     return sc.planar;
 }
 
+void CohereDecoder::lookup_embedding(int tok_id, float *dst) const {
+    const size_t d_dec = size_t(vocab.dec_hidden);
+    if (tok_id < 0 || size_t(tok_id) >= lm_head.rows)
+        throw std::out_of_range("cohere: token id out of embedding range");
+    const uint16_t key = static_cast<uint16_t>(tok_id);
+    const auto it = std::lower_bound(special_embeds.ids.begin(), special_embeds.ids.end(), key);
+    if (it != special_embeds.ids.end() && *it == key) {
+        const size_t idx = size_t(it - special_embeds.ids.begin());
+        std::copy_n(special_embeds.vecs.data() + idx * d_dec, d_dec, dst);
+        return;
+    }
+    simd::dequantize_row(lm_head, size_t(tok_id), dst);
+}
+
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                                         bool clean_mode, size_t lanes, Scratch &sc) const {
     if (!enc_row || valid_t <= 0)
@@ -815,6 +831,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     const auto prompt = vocab.build_prompt(language, clean_mode, true);
     const int max_gen = std::min(vocab.max_length - int(prompt.size()), std::max(32, valid_t * 4));
     const int max_pos = int(prompt.size()) + max_gen;
+    const int half_hd = hd / 2;
 
     sc.cross_k.resize(size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
     sc.cross_v.resize(size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
@@ -825,17 +842,35 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     sc.gu_buf.resize(size_t(2 * d_ffn));
     sc.ffn_mid.resize(size_t(d_ffn));
     sc.q_buf.resize(size_t(std::max({d_dec, d_enc, d_ffn})));
+    sc.kv_tmp.resize(size_t(2 * q_heads * hd));
+    sc.cos_tab.resize(size_t(half_hd));
+    sc.sin_tab.resize(size_t(half_hd));
+    sc.cur_x.resize(size_t(d_dec));
+    sc.norm_x.resize(size_t(d_dec));
+    sc.proj_out.resize(size_t(d_dec));
+    sc.attn_cat.resize(size_t(d_dec));
+    sc.qkv_buf.resize(size_t((q_heads + 2 * kv_heads) * hd));
+    sc.cq_buf.resize(size_t(q_heads * hd));
+    sc.align_attn.resize(size_t(valid_t));
+    sc.token_attn.resize(size_t(max_gen) * size_t(valid_t));
+    sc.history.clear();
+    sc.history.reserve(size_t(max_pos));
+    sc.gen_ids.clear();
+    sc.gen_ids.reserve(size_t(max_gen));
+    sc.gen_probs.clear();
+    sc.gen_probs.reserve(size_t(max_gen));
+    sc.gen_margins.clear();
+    sc.gen_margins.reserve(size_t(max_gen));
 
     // 1. Precompute fused cross-attention K (with cross.kn RMSNorm) & V across [0..<valid_t].
-    std::vector<float> kv_tmp(size_t(2 * q_heads * hd));
     for (int t = 0; t < valid_t; ++t) {
         const float *enc_t = enc_row + size_t(t) * size_t(d_enc);
         const float s_enc = simd::quantize_vec(enc_t, sc.q_buf.data(), size_t(d_enc));
         for (int l = 0; l < n_layers; ++l) {
             const auto &ly = layers[size_t(l)];
-            simd::gemv8(ly.cross_kv, sc.q_buf.data(), s_enc, kv_tmp.data(), 1);
-            const float *k_src = kv_tmp.data();
-            const float *v_src = kv_tmp.data() + size_t(q_heads * hd);
+            simd::gemv8(ly.cross_kv, sc.q_buf.data(), s_enc, sc.kv_tmp.data(), 1);
+            const float *k_src = sc.kv_tmp.data();
+            const float *v_src = sc.kv_tmp.data() + size_t(q_heads * hd);
             for (int qh = 0; qh < q_heads; ++qh) {
                 const size_t dst_off =
                     ((size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) + size_t(t)) * size_t(hd);
@@ -846,64 +881,45 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     }
 
     // 2. Autoregressive forward pass (6-token prompt + greedy decode).
-    struct GenToken {
-        int id = 0;
-        float prob = 1.f;
-        float margin = 1.f;
-        std::vector<float> attn; // [valid_t] mean L2 cross-attention distribution
-    };
-    std::vector<GenToken> generated;
-    generated.reserve(size_t(max_gen));
-
     const int align_layer = n_layers >= 2 ? (n_layers / 2) : 0;
-    const int half_hd = hd / 2;
-    std::vector<float> cos_tab(static_cast<size_t>(half_hd)), sin_tab(static_cast<size_t>(half_hd));
-    std::vector<float> cur_x(static_cast<size_t>(d_dec)), norm_x(static_cast<size_t>(d_dec)),
-        proj_out(static_cast<size_t>(d_dec)), attn_cat(static_cast<size_t>(d_dec));
-    std::vector<float> qkv_buf(static_cast<size_t>((q_heads + 2 * kv_heads) * hd));
-    std::vector<float> cq_buf(static_cast<size_t>(q_heads * hd));
-    std::vector<float> align_attn(size_t(valid_t), 0.f);
-
-    std::vector<int> history;
-    history.reserve(size_t(max_pos));
     for (int p_id : prompt)
-        history.push_back(p_id);
+        sc.history.push_back(p_id);
 
     for (int pos = 0; pos < max_pos; ++pos) {
-        const int tok_id = history[size_t(pos)];
-        ane_io::f16_bits_to_f32(embed_f16.data() + size_t(tok_id) * size_t(d_dec), cur_x.data(), size_t(d_dec));
+        const int tok_id = sc.history[size_t(pos)];
+        lookup_embedding(tok_id, sc.cur_x.data());
 
         for (int j = 0; j < half_hd; ++j) {
             const float angle = float(pos) * rope_inv_freq[size_t(j)];
-            cos_tab[size_t(j)] = std::cos(angle);
-            sin_tab[size_t(j)] = std::sin(angle);
+            sc.cos_tab[size_t(j)] = std::cos(angle);
+            sc.sin_tab[size_t(j)] = std::sin(angle);
         }
 
         const bool want_output = (pos + 1 >= int(prompt.size()));
         if (want_output)
-            std::fill(align_attn.begin(), align_attn.end(), 0.f);
+            std::fill_n(sc.align_attn.data(), size_t(valid_t), 0.f);
 
         for (int l = 0; l < n_layers; ++l) {
             const auto &ly = layers[size_t(l)];
 
             // a) Self-attention (GQA 8Q / 4KV + QK RMSNorm + 1D RoPE)
-            rmsnorm_vec(cur_x.data(), ly.self_norm.data(), size_t(d_dec), eps, norm_x.data());
-            const float s_self = simd::quantize_vec(norm_x.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.self_qkv, sc.q_buf.data(), s_self, qkv_buf.data(), 1);
+            rmsnorm_vec(sc.cur_x.data(), ly.self_norm.data(), size_t(d_dec), eps, sc.norm_x.data());
+            const float s_self = simd::quantize_vec(sc.norm_x.data(), sc.q_buf.data(), size_t(d_dec));
+            simd::gemv8(ly.self_qkv, sc.q_buf.data(), s_self, sc.qkv_buf.data(), 1);
 
-            float *q_ptr = qkv_buf.data();
-            float *k_ptr = qkv_buf.data() + size_t(q_heads * hd);
+            float *q_ptr = sc.qkv_buf.data();
+            float *k_ptr = sc.qkv_buf.data() + size_t(q_heads * hd);
             const float *v_ptr = k_ptr + size_t(kv_heads * hd);
 
             for (int qh = 0; qh < q_heads; ++qh) {
                 float *qh_vec = q_ptr + size_t(qh * hd);
                 rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
-                apply_rope_1d_vec(qh_vec, cos_tab.data(), sin_tab.data(), hd);
+                apply_rope_1d_vec(qh_vec, sc.cos_tab.data(), sc.sin_tab.data(), hd);
             }
             for (int kh = 0; kh < kv_heads; ++kh) {
                 float *kh_vec = k_ptr + size_t(kh * hd);
                 rmsnorm_inplace(kh_vec, ly.self_kn.data(), size_t(hd), eps);
-                apply_rope_1d_vec(kh_vec, cos_tab.data(), sin_tab.data(), hd);
+                apply_rope_1d_vec(kh_vec, sc.cos_tab.data(), sc.sin_tab.data(), hd);
                 const size_t cache_off =
                     ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(pos)) * size_t(hd);
                 std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
@@ -921,20 +937,20 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                 for (int t = 0; t < seq_len; ++t)
                     sc.scores[size_t(t)] = dot_f32_neon(qh_vec, k_base + size_t(t) * size_t(hd), hd) * inv_sqrt_hd;
                 softmax_inplace(sc.scores.data(), seq_len);
-                weighted_sum_rows(sc.scores.data(), v_base, seq_len, hd, attn_cat.data() + size_t(qh * hd));
+                weighted_sum_rows(sc.scores.data(), v_base, seq_len, hd, sc.attn_cat.data() + size_t(qh * hd));
             }
 
-            const float s_ao = simd::quantize_vec(attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.self_o, sc.q_buf.data(), s_ao, proj_out.data(), 1);
-            vDSP_vadd(cur_x.data(), 1, proj_out.data(), 1, cur_x.data(), 1, size_t(d_dec));
+            const float s_ao = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
+            simd::gemv8(ly.self_o, sc.q_buf.data(), s_ao, sc.proj_out.data(), 1);
+            vDSP_vadd(sc.cur_x.data(), 1, sc.proj_out.data(), 1, sc.cur_x.data(), 1, size_t(d_dec));
 
             // b) Cross-attention (8Q / 8KV + QK RMSNorm, no RoPE)
-            rmsnorm_vec(cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, norm_x.data());
-            const float s_cq = simd::quantize_vec(norm_x.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.cross_q, sc.q_buf.data(), s_cq, cq_buf.data(), 1);
+            rmsnorm_vec(sc.cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, sc.norm_x.data());
+            const float s_cq = simd::quantize_vec(sc.norm_x.data(), sc.q_buf.data(), size_t(d_dec));
+            simd::gemv8(ly.cross_q, sc.q_buf.data(), s_cq, sc.cq_buf.data(), 1);
 
             for (int qh = 0; qh < q_heads; ++qh) {
-                float *cq_vec = cq_buf.data() + size_t(qh * hd);
+                float *cq_vec = sc.cq_buf.data() + size_t(qh * hd);
                 rmsnorm_inplace(cq_vec, ly.cross_qn.data(), size_t(hd), eps);
                 const float *ck_base =
                     sc.cross_k.data() + (size_t(l) * size_t(q_heads) + size_t(qh)) * size_t(valid_t) * size_t(hd);
@@ -946,32 +962,32 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                 if (want_output && l == align_layer) {
                     const float inv_qh = 1.f / float(q_heads);
                     for (int t = 0; t < valid_t; ++t)
-                        align_attn[size_t(t)] += sc.scores[size_t(t)] * inv_qh;
+                        sc.align_attn[size_t(t)] += sc.scores[size_t(t)] * inv_qh;
                 }
-                weighted_sum_rows(sc.scores.data(), cv_base, valid_t, hd, attn_cat.data() + size_t(qh * hd));
+                weighted_sum_rows(sc.scores.data(), cv_base, valid_t, hd, sc.attn_cat.data() + size_t(qh * hd));
             }
 
-            const float s_co = simd::quantize_vec(attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
-            simd::gemv8(ly.cross_o, sc.q_buf.data(), s_co, proj_out.data(), 1);
-            vDSP_vadd(cur_x.data(), 1, proj_out.data(), 1, cur_x.data(), 1, size_t(d_dec));
+            const float s_co = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
+            simd::gemv8(ly.cross_o, sc.q_buf.data(), s_co, sc.proj_out.data(), 1);
+            vDSP_vadd(sc.cur_x.data(), 1, sc.proj_out.data(), 1, sc.cur_x.data(), 1, size_t(d_dec));
 
             // c) SwiGLU FFN
-            rmsnorm_vec(cur_x.data(), ly.ffn_norm.data(), size_t(d_dec), eps, norm_x.data());
-            const float s_ffn = simd::quantize_vec(norm_x.data(), sc.q_buf.data(), size_t(d_dec));
+            rmsnorm_vec(sc.cur_x.data(), ly.ffn_norm.data(), size_t(d_dec), eps, sc.norm_x.data());
+            const float s_ffn = simd::quantize_vec(sc.norm_x.data(), sc.q_buf.data(), size_t(d_dec));
             simd::gemv8(ly.ffn_gu, sc.q_buf.data(), s_ffn, sc.gu_buf.data(), lanes);
             std::copy_n(sc.gu_buf.data(), d_ffn, sc.ffn_mid.data());
             silu_inplace(sc.ffn_mid.data(), size_t(d_ffn));
             vDSP_vmul(sc.ffn_mid.data(), 1, sc.gu_buf.data() + d_ffn, 1, sc.ffn_mid.data(), 1, size_t(d_ffn));
             const float s_mid = simd::quantize_vec(sc.ffn_mid.data(), sc.q_buf.data(), size_t(d_ffn));
-            simd::gemv8(ly.ffn_down, sc.q_buf.data(), s_mid, proj_out.data(), lanes);
-            vDSP_vadd(cur_x.data(), 1, proj_out.data(), 1, cur_x.data(), 1, size_t(d_dec));
+            simd::gemv8(ly.ffn_down, sc.q_buf.data(), s_mid, sc.proj_out.data(), lanes);
+            vDSP_vadd(sc.cur_x.data(), 1, sc.proj_out.data(), 1, sc.cur_x.data(), 1, size_t(d_dec));
         }
 
         if (!want_output)
             continue;
 
-        rmsnorm_vec(cur_x.data(), final_norm.data(), size_t(d_dec), eps, norm_x.data());
-        const float s_out = simd::quantize_vec(norm_x.data(), sc.q_buf.data(), size_t(d_dec));
+        rmsnorm_vec(sc.cur_x.data(), final_norm.data(), size_t(d_dec), eps, sc.norm_x.data());
+        const float s_out = simd::quantize_vec(sc.norm_x.data(), sc.q_buf.data(), size_t(d_dec));
         simd::gemv8(lm_head, sc.q_buf.data(), s_out, sc.logits.data(), lanes);
 
         int best_id = 0;
@@ -991,39 +1007,51 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         if (best_id == vocab.eos_id || best_id == vocab.nospeech_id)
             break;
 
+        // Exact tail-pruned partition sum: sum_{v: diff <= -22} exp(diff) < 16384 * exp(-22) = 4.57e-6,
+        // skipping >99.5% of scalar exp() calls with zero ECE/AURC distortion.
         double z_sum = 0.0;
-        for (int v = 0; v < n_vocab; ++v)
-            z_sum += double(std::exp(sc.logits[size_t(v)] - best_logit));
+        for (int v = 0; v < n_vocab; ++v) {
+            const float diff = sc.logits[size_t(v)] - best_logit;
+            if (diff > -22.f)
+                z_sum += double(std::exp(diff));
+        }
         const float p1 = z_sum > 0.0 ? float(1.0 / z_sum) : 1.f;
         const float p2 = z_sum > 0.0 ? float(double(std::exp(second_logit - best_logit)) / z_sum) : 0.f;
 
-        generated.push_back(GenToken{best_id, std::clamp(p1, 0.f, 1.f), std::clamp(p1 - p2, 0.f, 1.f), align_attn});
-        history.push_back(best_id);
+        const size_t step = sc.gen_ids.size();
+        std::copy_n(sc.align_attn.data(), size_t(valid_t), sc.token_attn.data() + step * size_t(valid_t));
+        sc.gen_ids.push_back(best_id);
+        sc.gen_probs.push_back(std::clamp(p1, 0.f, 1.f));
+        sc.gen_margins.push_back(std::clamp(p1 - p2, 0.f, 1.f));
+        sc.history.push_back(best_id);
 
         // Guard against degenerate 4-gram repetition loops on unvoiced noise.
-        const size_t h_sz = history.size();
+        const size_t h_sz = sc.history.size();
         if (h_sz >= size_t(prompt.size()) + 16) {
             bool loop4 = true;
             for (size_t off = 0; off < 12; ++off) {
-                if (history[h_sz - 1 - off] != history[h_sz - 5 - off]) {
+                if (sc.history[h_sz - 1 - off] != sc.history[h_sz - 5 - off]) {
                     loop4 = false;
                     break;
                 }
             }
             if (loop4) {
-                generated.resize(generated.size() >= 12 ? generated.size() - 12 : 0);
+                const size_t trimmed = sc.gen_ids.size() >= 12 ? sc.gen_ids.size() - 12 : 0;
+                sc.gen_ids.resize(trimmed);
+                sc.gen_probs.resize(trimmed);
+                sc.gen_margins.resize(trimmed);
                 break;
             }
         }
     }
 
-    // 3. Group decoded bytes into whitespace-delimited words, capturing onset cross-attention + confidence.
+    // 3. Group decoded bytes into whitespace-delimited words, referencing onset cross-attention by step index.
     struct RawWord {
         std::string text;
         double log_prob_sum = 0.0;
         size_t n_toks = 0;
         float min_margin = 1.f;
-        std::vector<float> onset_attn;
+        int onset_step = -1;
     };
     std::vector<RawWord> raw_words;
     RawWord cur_word{};
@@ -1037,10 +1065,13 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         in_word = false;
     };
 
-    for (const auto &gt : generated) {
-        if (gt.id < 0 || gt.id >= n_vocab || vocab.is_special[size_t(gt.id)])
+    for (size_t step = 0; step < sc.gen_ids.size(); ++step) {
+        const int gid = sc.gen_ids[step];
+        if (gid < 0 || gid >= n_vocab || vocab.is_special[size_t(gid)])
             continue;
-        const std::string &bytes = vocab.decoded_bytes[size_t(gt.id)];
+        const float gprob = sc.gen_probs[step];
+        const float gmargin = sc.gen_margins[step];
+        const std::string &bytes = vocab.decoded_bytes[size_t(gid)];
         bool tok_recorded = false;
         for (char ch : bytes) {
             if (ch == ' ' || ch == char(9) || ch == char(10) || ch == char(13)) {
@@ -1048,13 +1079,13 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             } else {
                 if (!in_word) {
                     in_word = true;
-                    cur_word.onset_attn = gt.attn;
+                    cur_word.onset_step = int(step);
                 }
                 cur_word.text += ch;
                 if (!tok_recorded) {
-                    cur_word.log_prob_sum += std::log(double(std::max(gt.prob, 1e-6f)));
+                    cur_word.log_prob_sum += std::log(double(std::max(gprob, 1e-6f)));
                     cur_word.n_toks += 1;
-                    cur_word.min_margin = std::min(cur_word.min_margin, gt.margin);
+                    cur_word.min_margin = std::min(cur_word.min_margin, gmargin);
                     tok_recorded = true;
                 }
             }
@@ -1068,41 +1099,46 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     // 4. Monotonic Viterbi DP over L2 word-onset cross-attention (excluding trailing silent sink frame valid_t - 1).
     const size_t w_cnt = raw_words.size();
     const int f_cap = valid_t > 2 ? (valid_t - 1) : valid_t;
-    std::vector<double> dp(w_cnt * size_t(f_cap), -1e30);
-    std::vector<int> back(w_cnt * size_t(f_cap), 0);
+    sc.dp.assign(w_cnt * size_t(f_cap), -1e30);
+    sc.back.assign(w_cnt * size_t(f_cap), 0);
+
+    const auto onset_at = [&](size_t wi, int f) -> float {
+        const int st_idx = raw_words[wi].onset_step;
+        if (st_idx < 0 || f < 0 || f >= valid_t)
+            return 0.f;
+        return sc.token_attn[size_t(st_idx) * size_t(valid_t) + size_t(f)];
+    };
 
     for (int f = 0; f < f_cap; ++f) {
-        const float a = f < int(raw_words[0].onset_attn.size()) ? raw_words[0].onset_attn[size_t(f)] : 0.f;
-        dp[size_t(f)] = std::log(double(std::max(a, 1e-9f)));
+        sc.dp[size_t(f)] = std::log(double(std::max(onset_at(0, f), 1e-9f)));
     }
     for (size_t wi = 1; wi < w_cnt; ++wi) {
         double best_prev = -1e30;
         int best_prev_f = 0;
         for (int f = 0; f < f_cap; ++f) {
-            const double prev_v = dp[(wi - 1) * size_t(f_cap) + size_t(f)];
+            const double prev_v = sc.dp[(wi - 1) * size_t(f_cap) + size_t(f)];
             if (prev_v > best_prev) {
                 best_prev = prev_v;
                 best_prev_f = f;
             }
-            const float a = f < int(raw_words[wi].onset_attn.size()) ? raw_words[wi].onset_attn[size_t(f)] : 0.f;
-            dp[wi * size_t(f_cap) + size_t(f)] = best_prev + std::log(double(std::max(a, 1e-9f)));
-            back[wi * size_t(f_cap) + size_t(f)] = best_prev_f;
+            sc.dp[wi * size_t(f_cap) + size_t(f)] = best_prev + std::log(double(std::max(onset_at(wi, f), 1e-9f)));
+            sc.back[wi * size_t(f_cap) + size_t(f)] = best_prev_f;
         }
     }
 
-    std::vector<int> onset_f(w_cnt, 0);
+    sc.onset_f.assign(w_cnt, 0);
     int best_last_f = 0;
-    double best_last_v = dp[(w_cnt - 1) * size_t(f_cap)];
+    double best_last_v = sc.dp[(w_cnt - 1) * size_t(f_cap)];
     for (int f = 1; f < f_cap; ++f) {
-        const double v = dp[(w_cnt - 1) * size_t(f_cap) + size_t(f)];
+        const double v = sc.dp[(w_cnt - 1) * size_t(f_cap) + size_t(f)];
         if (v > best_last_v) {
             best_last_v = v;
             best_last_f = f;
         }
     }
-    onset_f[w_cnt - 1] = best_last_f;
+    sc.onset_f[w_cnt - 1] = best_last_f;
     for (size_t wi = w_cnt - 1; wi > 0; --wi) {
-        onset_f[wi - 1] = back[wi * size_t(f_cap) + size_t(onset_f[wi])];
+        sc.onset_f[wi - 1] = sc.back[wi * size_t(f_cap) + size_t(sc.onset_f[wi])];
     }
 
     std::vector<Word> words;
@@ -1111,10 +1147,10 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         const auto &rw = raw_words[wi];
         const float conf =
             rw.n_toks > 0 ? float(std::exp(rw.log_prob_sum / double(rw.n_toks))) : 1.f;
-        const size_t start_s = std::min(n_samples, size_t(std::max(0, onset_f[wi])) * frame_samples);
+        const size_t start_s = std::min(n_samples, size_t(std::max(0, sc.onset_f[wi])) * frame_samples);
         size_t end_s = n_samples;
         if (wi + 1 < w_cnt) {
-            const size_t next_s = std::min(n_samples, size_t(std::max(onset_f[wi], onset_f[wi + 1])) * frame_samples);
+            const size_t next_s = std::min(n_samples, size_t(std::max(sc.onset_f[wi], sc.onset_f[wi + 1])) * frame_samples);
             end_s = std::max(std::min(n_samples, start_s + frame_samples / 2), next_s);
         } else {
             const size_t span_frames = std::max<size_t>(2, std::min<size_t>(6, rw.n_toks + 1));
@@ -1164,12 +1200,59 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     const int ffn = vocab.dec_ffn;
     const int n_voc = vocab.dec_vocab;
 
-    {
+    // Supports both v2 pre-quantized Matrix8 (I8 + F32 scales + FP32 special override table, zero load-time widening)
+    // and legacy v1 F16 bundles; both schemas enforce strict st.check_consumed().
+    const bool is_v2 = st.contains("dec.lm_head.q");
+    const auto take_matrix8 = [&](const std::string &base, int rows, int cols) -> simd::Matrix8 {
+        if (is_v2) {
+            simd::Matrix8 m{};
+            m.rows = size_t(rows);
+            m.cols = size_t(cols);
+            m.w = st.take_i8(base + ".q", {rows, cols});
+            m.scale = st.take_f32(base + ".scale", {rows});
+            for (float s : m.scale) {
+                if (s < 0.f)
+                    throw std::runtime_error("cohere: negative Matrix8 scale in " + base);
+            }
+            return m;
+        }
+        const auto w = st.take_f32(base + ".w", {rows, cols});
+        return simd::quantize_matrix(w.data(), nullptr, size_t(rows), size_t(cols));
+    };
+
+    if (is_v2) {
+        dec.lm_head = take_matrix8("dec.lm_head", n_voc, d_dec);
+        const auto &id_shape = st.shape_of("dec.embed_special.ids");
+        if (id_shape.size() != 1 || id_shape[0] <= 0 || id_shape[0] > 256)
+            throw std::runtime_error("cohere: invalid dec.embed_special.ids shape");
+        const int64_t n_spec = id_shape[0];
+        dec.special_embeds.ids = st.take_u16("dec.embed_special.ids", {n_spec});
+        dec.special_embeds.vecs = st.take_f32("dec.embed_special.vecs", {n_spec, d_dec});
+        for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
+            if (int(dec.special_embeds.ids[i]) >= n_voc)
+                throw std::runtime_error("cohere: special embed token id out of range");
+            if (i > 0 && dec.special_embeds.ids[i] <= dec.special_embeds.ids[i - 1])
+                throw std::runtime_error("cohere: dec.embed_special.ids must be strictly sorted");
+        }
+    } else {
         const auto emb_f32 = st.take_f32("dec.embed", {n_voc, d_dec});
-        dec.embed_f16.resize(emb_f32.size());
-        if (!ane_io::to_f16_bits(emb_f32.data(), dec.embed_f16.data(), emb_f32.size()))
-            throw std::runtime_error("cohere: dec.embed overflows FP16");
         dec.lm_head = simd::quantize_matrix(emb_f32.data(), nullptr, size_t(n_voc), size_t(d_dec));
+        std::vector<uint16_t> sp_ids;
+        sp_ids.reserve(vocab.control_ids.size());
+        for (const auto &[tok, tid] : vocab.control_ids) {
+            (void)tok;
+            if (tid >= 0 && tid < n_voc)
+                sp_ids.push_back(static_cast<uint16_t>(tid));
+        }
+        std::sort(sp_ids.begin(), sp_ids.end());
+        sp_ids.erase(std::unique(sp_ids.begin(), sp_ids.end()), sp_ids.end());
+        dec.special_embeds.ids = std::move(sp_ids);
+        dec.special_embeds.vecs.resize(dec.special_embeds.ids.size() * size_t(d_dec));
+        for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
+            const size_t tid = dec.special_embeds.ids[i];
+            std::copy_n(emb_f32.data() + tid * size_t(d_dec), size_t(d_dec),
+                        dec.special_embeds.vecs.data() + i * size_t(d_dec));
+        }
     }
     dec.final_norm = st.take_f32("dec.final_norm", {d_dec});
 
@@ -1179,44 +1262,21 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
         auto &ly = dec.layers[size_t(l)];
 
         ly.self_norm = st.take_f32(p + "self_norm", {d_dec});
-        {
-            const int qkv_rows = (qh + 2 * kvh) * hd;
-            const auto w = st.take_f32(p + "self.qkv.w", {qkv_rows, d_dec});
-            ly.self_qkv = simd::quantize_matrix(w.data(), nullptr, size_t(qkv_rows), size_t(d_dec));
-        }
-        {
-            const auto w = st.take_f32(p + "self.o.w", {d_dec, qh * hd});
-            ly.self_o = simd::quantize_matrix(w.data(), nullptr, size_t(d_dec), size_t(qh * hd));
-        }
+        ly.self_qkv = take_matrix8(p + "self.qkv", (qh + 2 * kvh) * hd, d_dec);
+        ly.self_o = take_matrix8(p + "self.o", d_dec, qh * hd);
         ly.self_qn = st.take_f32(p + "self.qn", {hd});
         ly.self_kn = st.take_f32(p + "self.kn", {hd});
 
         ly.cross_norm = st.take_f32(p + "cross_norm", {d_dec});
-        {
-            const auto w = st.take_f32(p + "cross.q.w", {qh * hd, d_dec});
-            ly.cross_q = simd::quantize_matrix(w.data(), nullptr, size_t(qh * hd), size_t(d_dec));
-        }
-        {
-            const int ckv_rows = 2 * qh * hd;
-            const auto w = st.take_f32(p + "cross.kv.w", {ckv_rows, d_enc});
-            ly.cross_kv = simd::quantize_matrix(w.data(), nullptr, size_t(ckv_rows), size_t(d_enc));
-        }
-        {
-            const auto w = st.take_f32(p + "cross.o.w", {d_dec, qh * hd});
-            ly.cross_o = simd::quantize_matrix(w.data(), nullptr, size_t(d_dec), size_t(qh * hd));
-        }
+        ly.cross_q = take_matrix8(p + "cross.q", qh * hd, d_dec);
+        ly.cross_kv = take_matrix8(p + "cross.kv", 2 * qh * hd, d_enc);
+        ly.cross_o = take_matrix8(p + "cross.o", d_dec, qh * hd);
         ly.cross_qn = st.take_f32(p + "cross.qn", {hd});
         ly.cross_kn = st.take_f32(p + "cross.kn", {hd});
 
         ly.ffn_norm = st.take_f32(p + "ffn_norm", {d_dec});
-        {
-            const auto w = st.take_f32(p + "ffn.gu.w", {2 * ffn, d_dec});
-            ly.ffn_gu = simd::quantize_matrix(w.data(), nullptr, size_t(2 * ffn), size_t(d_dec));
-        }
-        {
-            const auto w = st.take_f32(p + "ffn.down.w", {d_dec, ffn});
-            ly.ffn_down = simd::quantize_matrix(w.data(), nullptr, size_t(d_dec), size_t(ffn));
-        }
+        ly.ffn_gu = take_matrix8(p + "ffn.gu", 2 * ffn, d_dec);
+        ly.ffn_down = take_matrix8(p + "ffn.down", d_dec, ffn);
     }
     st.check_consumed();
 

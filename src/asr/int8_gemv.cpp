@@ -106,6 +106,25 @@ Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t c
     return m;
 }
 
+void dequantize_row(const Matrix8 &m, size_t row, float *out) {
+    const int8_t *src = m.w.data() + row * m.cols;
+    const float s = m.scale[row];
+    if (s == 0.f) {
+        std::fill_n(out, m.cols, 0.f);
+        return;
+    }
+    const float32x4_t vs = vdupq_n_f32(s);
+    for (size_t c = 0; c < m.cols; c += 16) {
+        const int8x16_t v8 = vld1q_s8(src + c);
+        const int16x8_t lo16 = vmovl_s8(vget_low_s8(v8));
+        const int16x8_t hi16 = vmovl_s8(vget_high_s8(v8));
+        vst1q_f32(out + c, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), vs));
+        vst1q_f32(out + c + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), vs));
+        vst1q_f32(out + c + 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), vs));
+        vst1q_f32(out + c + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), vs));
+    }
+}
+
 // Waking GCD workers costs tens of microseconds, more than a whole GEMV below this many weights takes on the calling
 // core (the 2560 x 640 LSTM gate matrices take about 20 us inline). Past 4 lanes (one P-cluster) inter-cluster
 // wake-ups outweigh the shorter shares even for the 8193 x 640 vocabulary head.

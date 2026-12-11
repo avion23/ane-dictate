@@ -297,7 +297,9 @@ def find_regressions(current, baseline, max_regression_pct):
 def add_bench_arguments(ap):
     ap.add_argument("--binary", default=shutil.which("ane-dictate") or "./build/ane-dictate")
     ap.add_argument(
-        "--backend", choices=["parakeet-ane", "parakeet-coreml", "parakeet-mlx", "whistle"], default="parakeet-ane"
+        "--backend",
+        choices=["parakeet-ane", "parakeet-coreml", "parakeet-mlx", "cohere-coreml", "whistle"],
+        default="parakeet-ane",
     )
     ap.add_argument("--precision", choices=["q8", "q4"], default="q8")
     ap.add_argument("--model", default=None)
