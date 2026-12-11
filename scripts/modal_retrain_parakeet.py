@@ -35,6 +35,7 @@ import time
 import unicodedata
 import urllib.parse
 import wave
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -91,11 +92,18 @@ Q4_OUTLIER_UNI_REL = 2.0
 Q4_HYBRID_PROTECTED_LAYERS: frozenset[int] = frozenset({0, 1, 2, 22, 23})
 Q4_HYBRID_MACARON_SUFFIXES: frozenset[str] = frozenset({"ff1_up", "ff1_down", "ff2_up", "ff2_down"})
 
-# Punctuation token IDs in Parakeet-TDT-0.6B-v3 SentencePiece vocabulary.
+# Verified punctuation token IDs in Parakeet-TDT-0.6B-v3 SentencePiece vocabulary
+# (never 7955, which is Greek 'ό' U+03CC).
 TOK_DOT = 7883
 TOK_COMMA = 7877
-TOK_EXCLAM = 7955
+TOK_EXCLAM = 8020
 TOK_QUESTION = 7956
+PUNCT_TOKEN_IDS: dict[str, int] = {
+    ",": TOK_COMMA,
+    ".": TOK_DOT,
+    "?": TOK_QUESTION,
+    "!": TOK_EXCLAM,
+}
 TERMINAL_PUNCT_TOKS: frozenset[int] = frozenset({TOK_DOT, TOK_QUESTION, TOK_EXCLAM})
 
 CLIP_ABS_LIMIT = 0.995
@@ -1900,20 +1908,50 @@ def compute_hybrid_q4_outlier_sets(weights: dict[str, Any]) -> tuple[set[str], s
     return q8_outliers, q4_outliers
 
 
-def apply_hybrid_q4_gptq_head_gauge_np(weights: dict[str, Any]) -> dict[str, Any]:
+def verify_punct_token_ids(pieces: Sequence[str]) -> dict[str, int]:
+    """Asserts that Parakeet punctuation token IDs match the loaded vocabulary pieces."""
+    n_pieces = len(pieces)
+    for piece, tok_id in PUNCT_TOKEN_IDS.items():
+        if tok_id < 0 or tok_id >= n_pieces:
+            raise ValueError(
+                f"Parakeet vocab too short for {piece!r}: expected token ID {tok_id} < len(pieces)={n_pieces}"
+            )
+        actual = pieces[tok_id]
+        if actual != piece:
+            actual_cp = f"U+{ord(actual[0]):04X}" if len(actual) == 1 else "multi-char"
+            raise ValueError(
+                f"Parakeet vocab mismatch for {piece!r}: expected pieces[{tok_id}] == {piece!r}, "
+                f"got {actual!r} ({actual_cp})"
+            )
+    return dict(PUNCT_TOKEN_IDS)
+
+
+def apply_hybrid_q4_gptq_head_gauge_np(
+    weights: dict[str, Any],
+    *,
+    pieces: Sequence[str] | None = None,
+) -> dict[str, Any]:
     import numpy as np
 
+    tok_ids = verify_punct_token_ids(pieces) if pieces is not None else dict(PUNCT_TOKEN_IDS)
     out = {k: np.asarray(v, dtype=np.float32).copy() for k, v in weights.items() if k.startswith(CPU_HEAD_PREFIXES)}
+    bias = out["joint.joint_net.2.bias"]
+    weight = out["joint.joint_net.2.weight"]
+    required_rows = max(VOCAB, *tok_ids.values()) + 1
+    if bias.shape[0] < required_rows or weight.shape[0] < required_rows:
+        raise ValueError(
+            f"joint.joint_net.2 shape too small for Parakeet head gauge: "
+            f"bias={bias.shape}, weight={weight.shape}, need >= {required_rows} rows"
+        )
     s_pred = np.float32(math.exp(-0.06))
     out["joint.pred.weight"] *= s_pred
     out["joint.pred.bias"] *= s_pred
-    out["joint.joint_net.2.bias"][VOCAB] += np.float32(0.03)
-    if out["joint.joint_net.2.bias"].shape[0] > TOK_QUESTION:
-        out["joint.joint_net.2.bias"][TOK_DOT] += np.float32(-0.15)
-        out["joint.joint_net.2.bias"][TOK_COMMA] += np.float32(-0.24)
-        out["joint.joint_net.2.bias"][TOK_QUESTION] += np.float32(0.20)
-        out["joint.joint_net.2.weight"][TOK_QUESTION, :] *= np.float32(1.08)
-        out["joint.joint_net.2.bias"][TOK_EXCLAM] += np.float32(0.10)
+    bias[VOCAB] += np.float32(0.03)
+    bias[tok_ids["."]] += np.float32(-0.15)
+    bias[tok_ids[","]] += np.float32(-0.24)
+    bias[tok_ids["?"]] += np.float32(0.20)
+    weight[tok_ids["?"], :] *= np.float32(1.08)
+    bias[tok_ids["!"]] += np.float32(0.10)
     return {k: v.astype(np.float16).astype(np.float32) for k, v in out.items()}
 
 
@@ -3359,8 +3397,10 @@ if modal is not None:
         )
 
         sp = spm.SentencePieceProcessor(model_file=str(spm_path))
+        sp_pieces = [sp.id_to_piece(i) for i in range(sp.get_piece_size())]
+        verify_punct_token_ids(sp_pieces)
         teacher_head = build_predictor_runner(base_weights)
-        gauged_cpu_head = apply_hybrid_q4_gptq_head_gauge_np(base_weights)
+        gauged_cpu_head = apply_hybrid_q4_gptq_head_gauge_np(base_weights, pieces=sp_pieces)
         student_head = build_predictor_runner(gauged_cpu_head)
 
         device = torch.device("cuda:0")

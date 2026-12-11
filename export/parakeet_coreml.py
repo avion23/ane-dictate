@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import coremltools as ct
@@ -101,6 +102,18 @@ CPU_HEAD_PREFIXES = (
     "joint.pred.",
     "joint.joint_net.2.",
 )
+
+# Verified Parakeet-TDT-0.6B-v3 SentencePiece punctuation token IDs (never 7955, which is Greek 'ό' U+03CC).
+TOK_COMMA = 7877
+TOK_DOT = 7883
+TOK_QUESTION = 7956
+TOK_EXCLAM = 8020
+PARAKEET_PUNCT_TOKEN_IDS: dict[str, int] = {
+    ",": TOK_COMMA,
+    ".": TOK_DOT,
+    "?": TOK_QUESTION,
+    "!": TOK_EXCLAM,
+}
 
 
 def planar_positions(t: int) -> np.ndarray:
@@ -216,9 +229,108 @@ def write_cpu_head_tensors(weights: dict[str, np.ndarray], out_path: Path) -> in
     return len(cpu_tensors)
 
 
+def resolve_parakeet_punct_tokens(pieces: Sequence[str] | None = None) -> dict[str, int]:
+    """Returns verified Parakeet punctuation token IDs, asserting against `pieces` when provided."""
+    resolved = dict(PARAKEET_PUNCT_TOKEN_IDS)
+    if pieces is None:
+        return resolved
+    n_pieces = len(pieces)
+    for piece, tok_id in resolved.items():
+        if tok_id < 0 or tok_id >= n_pieces:
+            raise ValueError(
+                f"Parakeet vocab too short for {piece!r}: expected token ID {tok_id} < len(pieces)={n_pieces}"
+            )
+        actual = pieces[tok_id]
+        if actual != piece:
+            actual_cp = f"U+{ord(actual[0]):04X}" if len(actual) == 1 else "multi-char"
+            raise ValueError(
+                f"Parakeet vocab mismatch for {piece!r}: expected pieces[{tok_id}] == {piece!r}, "
+                f"got {actual!r} ({actual_cp})"
+            )
+    return resolved
+
+
+def pipeline_report_has_cma_es_head_calibration(report: dict[str, object]) -> bool:
+    """True iff a verified pipeline_report.json kept Stage-4 CMA-ES head refinement (`cma_es_head_refinement`)."""
+    results = report.get("results")
+    if not isinstance(results, list):
+        return False
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("stage") != "disfluency_and_head_calibration":
+            continue
+        if entry.get("decision") != "KEPT":
+            continue
+        step = entry.get("step")
+        if step is None or step == "cma_es_head_refinement":
+            return True
+    return False
+
+
+def should_apply_hybrid_q4_head_gauge(
+    *,
+    precision: str,
+    q4_policy: str | Q4Policy,
+    calibrate_head: bool,
+    pipeline_head_calibrated: bool,
+) -> bool:
+    """True iff the Stage-4 CMA-ES counter-patch head gauge should run on a GPTQ hybrid-Q4 export.
+
+    `apply_hybrid_q4_gptq_head_gauge` (`pred_log_scale=-0.06`, punctuation re-balance) counter-patches Stage-4
+    CMA-ES's `||joint.pred||/||joint.enc||` inflation (`0.6538` vs stock `0.5271`). It MUST NOT run on stock
+    `model.stock.safetensors` (where it would push the ratio below stock to `0.4964`), nor when `--calibrate-head`
+    explicitly recalibrates the head against quantized encoder activations.
+    """
+    policy = Q4Policy(q4_policy)
+    return not calibrate_head and precision == "q4" and policy is Q4Policy.HYBRID and pipeline_head_calibrated
+
+
+def resolve_export_source(
+    *,
+    model: str,
+    from_pipeline: str | None,
+    allow_pipeline_stage: bool,
+) -> tuple[Path, Path, bool]:
+    """Resolves `(model_dir, safetensors_path, pipeline_head_calibrated)` with strict stock/pipeline provenance."""
+    from ane_weights.pipeline import PIPELINE_REPORT, require_stock_source
+    from ane_weights.safetensors_io import (
+        DERIVED_META_KEY,
+        load_safetensors_numpy,
+        read_safetensors_metadata,
+        resolve_stock_safetensors_path,
+    )
+
+    if from_pipeline:
+        pipe_root = Path(os.path.expanduser(from_pipeline)).resolve()
+        rep_path = pipe_root / PIPELINE_REPORT
+        if not rep_path.is_file():
+            raise FileNotFoundError(f"--from-pipeline missing {rep_path}")
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        if not rep.get("ok"):
+            raise ValueError(f"--from-pipeline report {rep_path} has ok={rep.get('ok')!r}; refusing unverified export")
+        model_dir = Path(rep["final_checkpoint"]).resolve()
+        safetensors_path = model_dir / "model.safetensors"
+        return model_dir, safetensors_path, pipeline_report_has_cma_es_head_calibration(rep)
+
+    raw_model = Path(os.path.expanduser(model)).resolve()
+    safetensors_path = resolve_stock_safetensors_path(raw_model)
+    model_dir = raw_model if raw_model.is_dir() else safetensors_path.parent
+    if not allow_pipeline_stage:
+        meta = read_safetensors_metadata(safetensors_path)
+        if meta.get(DERIVED_META_KEY) == "1":
+            raise ValueError(
+                f"Refusing to export derived checkpoint {safetensors_path} directly; "
+                "pass --from-pipeline <pipeline_out_dir> or point --model at clean model.stock.safetensors"
+            )
+        require_stock_source(safetensors_path, load_safetensors_numpy(safetensors_path))
+    return model_dir, safetensors_path, False
+
+
 def apply_hybrid_q4_gptq_head_gauge(
     weights: dict[str, np.ndarray],
     *,
+    pieces: Sequence[str] | None = None,
     pred_log_scale: float = -0.06,
     d_blank: float = 0.03,
     d_dot: float = -0.15,
@@ -227,21 +339,28 @@ def apply_hybrid_q4_gptq_head_gauge(
     question_row_scale: float = 1.08,
     d_exclam: float = 0.10,
 ) -> dict[str, np.ndarray]:
-    """Applies verified Weight-Space Programmed head balance & punctuation calibration for 2-Pass Hybrid Q4 GPTQ."""
+    """Applies Weight-Space Programmed head balance & punctuation calibration for Stage-4 calibrated Hybrid Q4 GPTQ."""
     from ane_weights.types import VOCAB
 
+    tok_ids = resolve_parakeet_punct_tokens(pieces)
     out = {k: np.asarray(v, dtype=np.float32).copy() for k, v in weights.items() if k.startswith(CPU_HEAD_PREFIXES)}
+    bias = out["joint.joint_net.2.bias"]
+    weight = out["joint.joint_net.2.weight"]
+    required_rows = max(VOCAB, *tok_ids.values()) + 1
+    if bias.shape[0] < required_rows or weight.shape[0] < required_rows:
+        raise ValueError(
+            f"joint.joint_net.2 shape too small for Parakeet head gauge: "
+            f"bias={bias.shape}, weight={weight.shape}, need >= {required_rows} rows"
+        )
     s_pred = np.float32(math.exp(pred_log_scale))
     out["joint.pred.weight"] *= s_pred
     out["joint.pred.bias"] *= s_pred
-    out["joint.joint_net.2.bias"][VOCAB] += np.float32(d_blank)
-    # Token IDs in Parakeet-TDT-0.6B-v3 SentencePiece vocabulary: '.'=7883, ','=7877, '?'=7956, '!'=7955
-    if out["joint.joint_net.2.bias"].shape[0] > 7956:
-        out["joint.joint_net.2.bias"][7883] += np.float32(d_dot)
-        out["joint.joint_net.2.bias"][7877] += np.float32(d_comma)
-        out["joint.joint_net.2.bias"][7956] += np.float32(d_question)
-        out["joint.joint_net.2.weight"][7956, :] *= np.float32(question_row_scale)
-        out["joint.joint_net.2.bias"][7955] += np.float32(d_exclam)
+    bias[VOCAB] += np.float32(d_blank)
+    bias[tok_ids["."]] += np.float32(d_dot)
+    bias[tok_ids[","]] += np.float32(d_comma)
+    bias[tok_ids["?"]] += np.float32(d_question)
+    weight[tok_ids["?"], :] *= np.float32(question_row_scale)
+    bias[tok_ids["!"]] += np.float32(d_exclam)
     return out
 
 
@@ -1034,46 +1153,16 @@ def main() -> None:
     else:
         ln_guard = LnGuard.ALL
 
-    from ane_weights.pipeline import PIPELINE_REPORT, DirtySourceError, require_stock_source
-    from ane_weights.safetensors_io import (
-        DERIVED_META_KEY,
-        load_safetensors_numpy,
-        read_safetensors_metadata,
-        resolve_stock_safetensors_path,
-    )
+    from ane_weights.pipeline import DirtySourceError
 
-    pipeline_head_calibrated = False
-    if args.from_pipeline:
-        pipe_root = Path(os.path.expanduser(args.from_pipeline)).resolve()
-        rep_path = pipe_root / PIPELINE_REPORT
-        if not rep_path.is_file():
-            sys.exit(f"--from-pipeline missing {rep_path}")
-        rep = json.loads(rep_path.read_text(encoding="utf-8"))
-        if not rep.get("ok"):
-            sys.exit(f"--from-pipeline report {rep_path} has ok={rep.get('ok')!r}; refusing unverified export")
-        model_dir = Path(rep["final_checkpoint"]).resolve()
-        safetensors_path = model_dir / "model.safetensors"
-        pipeline_head_calibrated = any(
-            r.get("stage") == "disfluency_and_head_calibration" and r.get("decision") == "KEPT"
-            for r in rep.get("results", [])
+    try:
+        model_dir, safetensors_path, pipeline_head_calibrated = resolve_export_source(
+            model=args.model,
+            from_pipeline=args.from_pipeline,
+            allow_pipeline_stage=args.allow_pipeline_stage,
         )
-    else:
-        raw_model = Path(os.path.expanduser(args.model)).resolve()
-        safetensors_path = resolve_stock_safetensors_path(raw_model)
-        model_dir = raw_model if raw_model.is_dir() else safetensors_path.parent
-        if not args.allow_pipeline_stage:
-            meta = read_safetensors_metadata(safetensors_path)
-            if meta.get(DERIVED_META_KEY) == "1":
-                sys.exit(
-                    f"Refusing to export derived checkpoint {safetensors_path} directly; "
-                    "pass --from-pipeline <pipeline_out_dir> or point --model at clean model.stock.safetensors"
-                )
-            try:
-                require_stock_source(safetensors_path, load_safetensors_numpy(safetensors_path))
-            except DirtySourceError as err:
-                sys.exit(str(err))
-        else:
-            pipeline_head_calibrated = True
+    except (FileNotFoundError, ValueError, DirtySourceError) as err:
+        sys.exit(str(err))
     out_dir = Path(os.path.expanduser(args.out)).resolve() if args.out else model_dir / f"coreml_{args.precision}"
 
     vocab_path = model_dir / "tokenizer.vocab"
@@ -1166,8 +1255,14 @@ def main() -> None:
                 f"breath_committed={head_calib_report['breath_committed']}, "
                 f"head_cma_committed={head_calib_report['head_cma_committed']})"
             )
-        elif args.precision == "q4" and args.q4_policy == Q4Policy.HYBRID.value and not pipeline_head_calibrated:
-            gauged = apply_hybrid_q4_gptq_head_gauge(full_weights)
+        elif should_apply_hybrid_q4_head_gauge(
+            precision=args.precision,
+            q4_policy=args.q4_policy,
+            calibrate_head=args.calibrate_head,
+            pipeline_head_calibrated=pipeline_head_calibrated,
+        ):
+            pieces = load_vocab(model_dir)
+            gauged = apply_hybrid_q4_gptq_head_gauge(full_weights, pieces=pieces)
             n_cpu = write_cpu_head_tensors(gauged, cpu_head_path)
             print(
                 f"Wrote hybrid-q4 calibrated {cpu_head_path} ({n_cpu} F16 tensors, "
