@@ -126,6 +126,7 @@ bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONB
 bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_available_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
+size_t dictate_engine_write_cursor(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 
 /* Atomically swaps `new_model` into `engine` (resetting active stream state and applying custom vocab)
@@ -145,7 +146,7 @@ void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, s
 void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_abort_stream(dictate_engine_c *engine);
-void dictate_engine_reset_segment(dictate_engine_c *engine, size_t discard_ring_samples);
+void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_cursor);
 void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot);
 
 int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path, dictate_batch_result_c *out_result,

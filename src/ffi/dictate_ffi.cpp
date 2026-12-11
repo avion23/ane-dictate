@@ -395,6 +395,10 @@ size_t dictate_engine_available_samples(const dictate_engine_c *engine) DICTATE_
     return engine ? engine->audio_ring.available() : 0;
 }
 
+size_t dictate_engine_write_cursor(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
+    return engine ? engine->audio_ring.write_cursor() : 0;
+}
+
 size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
     return engine ? engine->audio_ring.dropped() : 0;
 }
@@ -691,11 +695,10 @@ void dictate_engine_abort_stream(dictate_engine_c *engine) {
         engine->reset_session();
 }
 
-void dictate_engine_reset_segment(dictate_engine_c *engine, size_t discard_ring_samples) {
+void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_cursor) {
     if (!engine || !engine->streaming.load(std::memory_order_acquire))
         return;
-    if (discard_ring_samples > 0)
-        (void)engine->audio_ring.discard_at_most(discard_ring_samples);
+    (void)engine->audio_ring.discard_up_to(target_write_cursor);
     engine->audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
     engine->stream = LiveStream{};
     engine->session_committed.clear();

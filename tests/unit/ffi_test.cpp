@@ -91,9 +91,13 @@ void test_c11_and_realtime_primitives() {
 
     dictate::SpscSampleRing spsc;
     const float seg_samples[6] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f};
-    check(spsc.push_sanitized(seg_samples, 6) == 6 && spsc.available() == 6, "SpscSampleRing tracks 6 queued samples");
-    check(spsc.discard_at_most(4) == 4 && spsc.available() == 2,
-          "SpscSampleRing::discard_at_most drops pre-reset prefix while preserving post-reset tail");
+    check(spsc.push_sanitized(seg_samples, 4) == 4, "push 4 pre-reset samples");
+    const size_t cut_cursor = spsc.write_cursor();
+    check(spsc.push_sanitized(seg_samples + 4, 2) == 2 && spsc.available() == 6, "push 2 post-reset samples");
+    check(spsc.discard_up_to(cut_cursor) == 4 && spsc.available() == 2,
+          "discard_up_to drops pre-reset samples up to cursor while preserving post-reset tail");
+    check(spsc.discard_up_to(cut_cursor) == 0 && spsc.available() == 2,
+          "discard_up_to is idempotent after consumer already drained past cursor");
     dictate::SampleWindow tail_win;
     tail_win.reset(dictate::SampleWindow::Mode::unbounded, 0);
     check(spsc.drain(tail_win) == 2 && tail_win.snapshot(0).size() == 2 &&
@@ -102,7 +106,7 @@ void test_c11_and_realtime_primitives() {
 
     dictate_engine_c *eng = dictate_engine_create();
     check(eng != nullptr && !dictate_engine_is_model_loaded(eng) && !dictate_engine_is_streaming(eng) &&
-              dictate_engine_available_samples(eng) == 0,
+              dictate_engine_available_samples(eng) == 0 && dictate_engine_write_cursor(eng) == 0,
           "fresh engine is unloaded and idle");
     dictate_engine_reset_segment(eng, 128);
     char err[256]{};

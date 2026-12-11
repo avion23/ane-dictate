@@ -158,6 +158,23 @@ class SpscSampleRing {
         return drop;
     }
 
+    // Monotonic producer write cursor (never resets; wrap-free over 64-bit size_t).
+    size_t write_cursor() const noexcept DICTATE_NONBLOCKING {
+        return write_.load(std::memory_order_acquire);
+    }
+
+    // Consumer-only: idempotently discards queued samples written before `target_write_cursor` in O(1) with 0 allocs.
+    size_t discard_up_to(size_t target_write_cursor) noexcept DICTATE_NONBLOCKING {
+        const size_t r = read_.load(std::memory_order_relaxed);
+        const size_t w = write_.load(std::memory_order_acquire);
+        const size_t capped = target_write_cursor < w ? target_write_cursor : w;
+        if (capped <= r)
+            return 0;
+        const size_t drop = capped - r;
+        read_.store(capped, std::memory_order_release);
+        return drop;
+    }
+
     size_t available() const noexcept DICTATE_NONBLOCKING {
         const size_t w = write_.load(std::memory_order_acquire);
         const size_t r = read_.load(std::memory_order_acquire);
