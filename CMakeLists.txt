@@ -58,6 +58,14 @@ set(realtime_effect_flags $<$<BOOL:${ANE_HAS_WFUNCTION_EFFECTS}>:-Wfunction-effe
 set(strict_flags -Wall -Wextra -Wpedantic -Wshadow -Werror ${realtime_effect_flags} ${release_flags})
 target_compile_options(ane_native PRIVATE ${release_flags})
 
+option(ANE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(ANE_SANITIZERS)
+  set(sanitizer_flags -fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_compile_options(${sanitizer_flags})
+  add_link_options(-fsanitize=address,undefined)
+  target_compile_options(ane_native PRIVATE ${sanitizer_flags})
+endif()
+
 option(ANE_DICTATE_MLX "Enable optional MLX GPU Parakeet backend" ON)
 if(ANE_DICTATE_MLX)
   if(EXISTS /opt/homebrew/opt/mlx)
@@ -305,6 +313,12 @@ target_compile_definitions(cohere-core-test PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(cohere-core-test PRIVATE dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
 add_test(NAME cohere_core COMMAND cohere-core-test)
 
+add_executable(cohere-sanitizer-test tests/unit/cohere_sanitizer_test.cpp)
+target_compile_options(cohere-sanitizer-test PRIVATE ${strict_flags})
+target_compile_definitions(cohere-sanitizer-test PRIVATE ACCELERATE_NEW_LAPACK)
+target_link_libraries(cohere-sanitizer-test PRIVATE dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
+add_test(NAME cohere_sanitizer COMMAND cohere-sanitizer-test)
+
 add_executable(ffi-test tests/unit/ffi_test.cpp tests/unit/ffi_c11_abi_check.c)
 target_compile_options(ffi-test PRIVATE ${strict_flags})
 target_link_libraries(ffi-test PRIVATE dictate_ffi dictate_asr)
@@ -317,7 +331,7 @@ target_link_libraries(batch-test PRIVATE dictate_asr dictate_platform)
 add_test(NAME batch COMMAND batch-test)
 
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv parakeet_core
-  cohere_core ffi batch session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
+  cohere_core cohere_sanitizer ffi batch session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)
