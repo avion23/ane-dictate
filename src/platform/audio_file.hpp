@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <memory>
 #include <string>
 
 namespace dictate {
@@ -23,7 +24,7 @@ class AudioFile {
 
   private:
     struct State;
-    State *state_;
+    std::unique_ptr<State> state_;
     size_t estimated_ = 0;
 };
 } // namespace dictate

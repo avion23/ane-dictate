@@ -484,10 +484,9 @@ void doctor(const Args &a) {
     const auto reply = dictate::ipc::request(a.socket, "STATUS");
     std::printf("daemon:        %s (%s)\n", reply ? reply->c_str() : "not running — run 'brew services start ane-dictate'",
                 a.socket.c_str());
-    std::printf("accessibility: %s\n",
-                dictate::accessibility_trusted()
-                    ? "trusted (note: daemon must also be trusted at its Cellar binary path)"
-                    : "not trusted — allow binary in System Settings -> Privacy & Security -> Accessibility");
+    const std::string ax_status =
+        dictate::format_accessibility_status(dictate::accessibility_trusted(), reply, dictate::executable_path());
+    std::printf("accessibility: %s\n", ax_status.c_str());
 }
 
 // The transcript of `input` from the warm daemon, if one is running and takes the file: it reads mono 16 kHz WAV

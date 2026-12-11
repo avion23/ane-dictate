@@ -72,7 +72,10 @@ NSString *utf8_string(const std::string &s) {
     return [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
 }
 
-// A color with one variant per appearance, each dark or light enough to read as text on the HUD material (>= 4.5:1).
+inline bool is_finite_f32(float x) noexcept DICTATE_NONBLOCKING {
+    return (x == x) && ((x - x) == 0.f);
+}
+
 NSColor *adaptive_color(CGFloat dr, CGFloat dg, CGFloat db, CGFloat lr, CGFloat lg, CGFloat lb) {
     return [NSColor colorWithName:nil
                   dynamicProvider:^NSColor *(NSAppearance *appearance) {
@@ -80,8 +83,8 @@ NSColor *adaptive_color(CGFloat dr, CGFloat dg, CGFloat db, CGFloat lr, CGFloat 
                                                             : [NSColor colorWithSRGBRed:lr green:lg blue:lb alpha:1.0];
                   }];
 }
-NSColor *amber_color() { return adaptive_color(1.00, 0.78, 0.28, 0.54, 0.35, 0.00); }
-NSColor *coral_color() { return adaptive_color(1.00, 0.56, 0.38, 0.72, 0.25, 0.05); }
+NSColor *make_amber_color() { return adaptive_color(1.00, 0.78, 0.28, 0.54, 0.35, 0.00); }
+NSColor *make_coral_color() { return adaptive_color(1.00, 0.56, 0.38, 0.72, 0.25, 0.05); }
 
 enum class Certainty : uint8_t { high, medium, low };
 Certainty certainty(float value) {
@@ -125,9 +128,15 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     NSTextField *label = nil; // the live words
     NSTextField *status_label = nil; // the one centered line of the closing states
     NSScreen *locked_screen = nil;
+    NSColor *amber = nil;
+    NSColor *coral = nil;
+    NSFont *live_font = nil;
     id<NSObject> activity = nil;
+    id<NSObject> display_observer = nil;
     dispatch_source_t meter_timer = nil;
     bool meter_running = false; // main thread only
+    bool reduce_motion = false; // main thread only, refreshed via NSWorkspace observer
+    bool high_contrast = false; // main thread only, refreshed via NSWorkspace observer
 
     HudState current_state = HudState::hidden;
     float env = 0.f;
@@ -137,11 +146,18 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
 
     std::atomic<bool> closed{false};
     std::atomic<bool> stopped{false};
-    std::atomic<bool> visible{false};
+    std::atomic<HudState> state_mirror_{HudState::hidden};
     std::atomic<uint64_t> generation{0};
     std::atomic<float> latest_rms{0.f};
     std::atomic<float> peak_rms_since_draw{0.f};
     std::atomic<float> decidedness{1.f};
+
+    void refresh_accessibility_options() {
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        reduce_motion = ws.accessibilityDisplayShouldReduceMotion == YES;
+        high_contrast = (ws.accessibilityDisplayShouldIncreaseContrast == YES) ||
+                        (ws.accessibilityDisplayShouldReduceTransparency == YES);
+    }
 
     void set_meter_running(bool want) {
         if (!meter_timer || meter_running == want)
@@ -159,8 +175,6 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         const CGRect bounds = CGRectMake(0, 0, pill_width, pill_height);
         rim_gradient.frame = bounds;
         rim_mask.frame = bounds;
-        const BOOL high_contrast = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldIncreaseContrast] ||
-                                   [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceTransparency];
         const CGPathRef path = CGPathCreateWithRoundedRect(CGRectInset(bounds, 0.5, 0.5), pill_radius - 0.5,
                                                            pill_radius - 0.5, nullptr);
         rim_mask.path = path;
@@ -187,6 +201,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     void refresh_appearance() {
         if (closed.load() || !panel)
             return;
+        refresh_accessibility_options();
         [panel.effectiveAppearance performAsCurrentDrawingAppearance:^{
             update_rim(is_dark_appearance(panel.effectiveAppearance));
             if (current_state == HudState::listening)
@@ -206,10 +221,11 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     }
 
     void apply_level(float rms) {
-        if (closed.load() || !panel || !visible.load() || current_state != HudState::listening)
+        if (closed.load() || !panel || current_state != HudState::listening)
             return;
+        if (!std::isfinite(rms) || rms < 0.f)
+            rms = 0.f;
 
-        const BOOL reduce_motion = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
         const float db = 20.f * std::log10(std::max(rms, 1e-5f));
         const bool active = rms >= speech_gate_rms;
 
@@ -252,10 +268,10 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                 decided = [NSColor systemGreenColor];
                 break;
             case Certainty::medium:
-                decided = amber_color();
+                decided = amber;
                 break;
             case Certainty::low:
-                decided = coral_color();
+                decided = coral;
                 break;
             }
             CGColorRef idle_color = [[NSColor secondaryLabelColor] colorWithAlphaComponent:0.68].CGColor;
@@ -275,9 +291,13 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     }
 
     NSPoint origin_for_pill() {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        // Re-validate cached screen in case an external display disconnected or slept.
+        if (locked_screen && ![screens containsObject:locked_screen])
+            locked_screen = nil;
         if (!locked_screen) {
             const NSPoint mouse = [NSEvent mouseLocation];
-            for (NSScreen *s in [NSScreen screens]) {
+            for (NSScreen *s in screens) {
                 if (NSPointInRect(mouse, s.frame)) {
                     locked_screen = s;
                     break;
@@ -315,7 +335,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     }
 
     NSAttributedString *primary_line(HudState state, const Content &payload) {
-        NSFont *font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+        NSFont *font = live_font;
         if (state == HudState::finalizing)
             return styled(@"Finishing…", font, [NSColor secondaryLabelColor]);
         NSMutableAttributedString *line = [[NSMutableAttributedString alloc] init];
@@ -338,10 +358,10 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                     color = [NSColor labelColor];
                     break;
                 case Certainty::medium:
-                    color = amber_color();
+                    color = amber;
                     break;
                 case Certainty::low:
-                    color = coral_color();
+                    color = coral;
                     break;
                 }
             }
@@ -374,19 +394,21 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     void apply(HudState next, uint64_t gen, const Content &payload) {
         if (closed.load() || !panel)
             return;
-        const BOOL reduce_motion = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
 
         if (next == HudState::hidden) {
             if (gen != generation.load())
                 return;
-            visible.store(false, std::memory_order_relaxed);
+            const bool was_visible = current_state != HudState::hidden;
             current_state = HudState::hidden;
+            state_mirror_.store(HudState::hidden, std::memory_order_relaxed);
             set_meter_running(false);
             [spinner stopAnimation:nil];
             spinner.hidden = YES;
+            locked_screen = nil;
+            if (!was_visible)
+                return; // already hidden: never shift panel.frame upward on redundant ABORT while idle
             const NSRect cur_frame = panel.frame;
-            const NSRect exit_frame =
-                reduce_motion ? cur_frame : NSOffsetRect(cur_frame, 0.0, 2.0);
+            const NSRect exit_frame = reduce_motion ? cur_frame : NSOffsetRect(cur_frame, 0.0, 2.0);
             auto self = shared_from_this();
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
                 ctx.duration = reduce_motion ? 0.0 : 0.09;
@@ -399,16 +421,16 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                     if (!self->closed.load() && self->generation.load() == gen) {
                         [self->panel orderOut:nil];
                         self->reset_bars();
-                        self->locked_screen = nil;
                     }
                 }];
             return;
         }
 
-        const bool was_visible = visible.load(std::memory_order_relaxed);
+        const bool was_visible = current_state != HudState::hidden;
         const bool state_changed = next != current_state;
         if (!was_visible && next == HudState::listening) {
             // Fresh session entrance: clear residual RMS/screen cache so position & bars start clean.
+            refresh_accessibility_options();
             locked_screen = nil;
             latest_rms.store(0.f, std::memory_order_relaxed);
             peak_rms_since_draw.store(0.f, std::memory_order_relaxed);
@@ -416,30 +438,41 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
             reset_bars();
         }
         current_state = next;
-        visible.store(true, std::memory_order_relaxed);
+        state_mirror_.store(next, std::memory_order_relaxed);
         set_meter_running(next == HudState::listening);
 
-        // Listening and finalizing show the live words; the closing states say one thing in the same place.
-        const bool live = next == HudState::listening || next == HudState::finalizing;
+        // Exhaustive dispatch over HudState (zero catch-alls).
+        bool live = false;
         NSString *status = nil;
         NSColor *status_color = [NSColor labelColor];
-        if (next == HudState::cancelled) {
+        switch (next) {
+        case HudState::hidden:
+            return;
+        case HudState::listening:
+        case HudState::finalizing:
+            live = true;
+            break;
+        case HudState::committing:
+            status = @"Done";
+            break;
+        case HudState::cancelled:
             status = @"Cancelled";
             status_color = [NSColor secondaryLabelColor];
-        } else if (next == HudState::committing) {
-            status = @"Done";
-        } else if (next == HudState::error) {
+            break;
+        case HudState::error: {
             NSString *message = utf8_string(payload.message);
             status = message ? message : @"Error";
+            break;
+        }
         }
 
         [panel.effectiveAppearance performAsCurrentDrawingAppearance:^{
-            update_rim(is_dark_appearance(panel.effectiveAppearance));
+            if (!was_visible)
+                update_rim(is_dark_appearance(panel.effectiveAppearance));
             if (live) {
                 update_primary(primary_line(next, payload));
             } else {
-                status_label.attributedStringValue = truncating_tail(
-                    styled(status, [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium], status_color));
+                status_label.attributedStringValue = truncating_tail(styled(status, live_font, status_color));
             }
             if (state_changed) {
                 [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -452,13 +485,17 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
 
             [CATransaction begin];
             [CATransaction setAnimationDuration:(reduce_motion ? 0.0 : 0.10)];
-            if (next == HudState::listening) {
+            switch (next) {
+            case HudState::hidden:
+                break;
+            case HudState::listening:
                 for (size_t i = 0; i < bar_count; ++i)
                     bars[i].opacity = 1.0f;
                 icon.hidden = YES;
                 [spinner stopAnimation:nil];
                 spinner.hidden = YES;
-            } else if (next == HudState::finalizing) {
+                break;
+            case HudState::finalizing: {
                 // Keep bars softly visible for 100 ms before revealing spinner so fast finishes don't flicker.
                 for (size_t i = 0; i < bar_count; ++i)
                     bars[i].opacity = 0.55f;
@@ -469,7 +506,11 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                         self->reveal_spinner(gen);
                     }
                 });
-            } else {
+                break;
+            }
+            case HudState::committing:
+            case HudState::cancelled:
+            case HudState::error: {
                 for (size_t i = 0; i < bar_count; ++i)
                     bars[i].opacity = 0.0f;
                 [spinner stopAnimation:nil];
@@ -498,6 +539,8 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                 } else {
                     icon.hidden = YES;
                 }
+                break;
+            }
             }
             [CATransaction commit];
         }];
@@ -691,6 +734,21 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
         state_->fade_mask = fade_mask;
         state_->label = label;
         state_->status_label = status_label;
+        state_->amber = make_amber_color();
+        state_->coral = make_coral_color();
+        state_->live_font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+        state_->refresh_accessibility_options();
+
+        state_->display_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *) {
+                        @autoreleasepool {
+                            if (auto s = weak_state.lock())
+                                s->refresh_appearance();
+                        }
+                    }];
 
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         if (timer) {
@@ -711,8 +769,14 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
 
 Hud::~Hud() {
     state_->closed = true;
-    state_->visible = false;
+    state_->state_mirror_.store(HudState::hidden, std::memory_order_relaxed);
     @autoreleasepool {
+        if (state_->display_observer) {
+            [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:state_->display_observer];
+            state_->display_observer = nil;
+        }
+        if (state_->content)
+            state_->content.onAppearanceChange = nil;
         if (state_->meter_timer) {
             dispatch_source_cancel(state_->meter_timer);
             if (!state_->meter_running) {
@@ -739,6 +803,9 @@ Hud::~Hud() {
         state_->label = nil;
         state_->status_label = nil;
         state_->locked_screen = nil;
+        state_->amber = nil;
+        state_->coral = nil;
+        state_->live_font = nil;
         if (state_->activity) {
             [[NSProcessInfo processInfo] endActivity:state_->activity];
             state_->activity = nil;
@@ -769,12 +836,21 @@ void Hud::set(HudState next, const HudUpdate &update) {
     });
     uint16_t hide_ms = update.auto_hide_ms;
     if (!hide_ms) {
-        if (next == HudState::committing)
+        switch (next) {
+        case HudState::hidden:
+        case HudState::listening:
+        case HudState::finalizing:
+            break;
+        case HudState::committing:
             hide_ms = 320;
-        else if (next == HudState::cancelled)
+            break;
+        case HudState::cancelled:
             hide_ms = 600;
-        else if (next == HudState::error)
+            break;
+        case HudState::error:
             hide_ms = 1500;
+            break;
+        }
     }
     if (hide_ms > 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(hide_ms) * NSEC_PER_MSEC),
@@ -788,12 +864,13 @@ void Hud::set(HudState next, const HudUpdate &update) {
 
 void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
     State *s = raw_state_;
-    if (!s || !s->visible.load(std::memory_order_relaxed))
+    if (!s || s->state_mirror_.load(std::memory_order_relaxed) != HudState::listening)
         return;
-    s->latest_rms.store(rms, std::memory_order_relaxed);
+    const float safe_rms = (is_finite_f32(rms) && rms > 0.f) ? rms : 0.f;
+    s->latest_rms.store(safe_rms, std::memory_order_relaxed);
     float cur = s->peak_rms_since_draw.load(std::memory_order_relaxed);
-    while (rms > cur &&
-           !s->peak_rms_since_draw.compare_exchange_weak(cur, rms, std::memory_order_relaxed)) {
+    while (safe_rms > cur &&
+           !s->peak_rms_since_draw.compare_exchange_weak(cur, safe_rms, std::memory_order_relaxed)) {
     }
 }
 

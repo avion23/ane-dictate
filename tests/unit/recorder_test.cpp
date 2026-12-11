@@ -1,14 +1,22 @@
-// Checks Recorder::wait_for(), the event that drives a live session: what wakes it and that nothing is lost. Without
-// arguments it needs no audio device; "recorder-test --device" also records 300 ms from the default input.
+// Checks Recorder (RT ingestion, overflow accounting, state transitions, wait_for()), WakeSignal (including
+// time_point::max() clamp), HotkeyFilter (swallow tracking, overlapping holds, tap-disabled reset, synthetic
+// passthrough), and doctor Accessibility status formatting. Without arguments it needs no audio device;
+// "recorder-test --device" also records 300 ms from the default input.
+#include "platform/audio_file.hpp"
+#include "platform/macos.hpp"
 #include "platform/recorder.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <thread>
+#include <vector>
 
 using namespace dictate;
 using std::chrono::milliseconds;
@@ -24,10 +32,185 @@ void check(bool cond, const char *what) {
 }
 
 double ms_from(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+void test_wake_signal_max_deadline() {
+    WakeSignal wake;
+    std::thread waker([&] {
+        std::this_thread::sleep_for(milliseconds(20));
+        wake.signal();
+    });
+    const auto t = Clock::now();
+    // Must clamp deadline - now before nanosecond conversion so time_point::max() never causes EINTR/EINVAL.
+    const bool signalled = wake.wait_until(Clock::time_point::max());
+    waker.join();
+    check(signalled, "WakeSignal::wait_until(time_point::max()) waits and wakes cleanly on signal");
+    check(ms_from(t) < 2000.0, "WakeSignal::wait_until(time_point::max()) woke promptly");
+}
+
+void test_recorder_rt_ingest_and_overflow() {
+    Recorder r;
+    check(r.capture_state() == Recorder::CaptureState::stopped, "new Recorder starts stopped");
+    check(r.dropped_samples() == 0, "new Recorder has 0 dropped samples");
+    check(r.recovery_count() == 0, "new Recorder has 0 recoveries");
+
+    // Ingest multi-chunk PCM16 (> 512 samples) directly through the DICTATE_NONBLOCKING kernel.
+    std::vector<int16_t> tone(2048);
+    for (size_t i = 0; i < tone.size(); ++i)
+        tone[i] = static_cast<int16_t>(16384.0 * std::sin(2.0 * M_PI * 440.0 * double(i) / double(sample_rate)));
+    const auto res = r.ingest_pcm16(tone.data(), tone.size());
+    check(res.kept == tone.size(), "ingest_pcm16 keeps all 2048 samples across 4 chunks");
+    check(res.sum_sq > 0.0 && std::isfinite(res.sum_sq), "ingest_pcm16 computes positive finite energy");
+    check(r.peak() > 0.1f && r.peak() <= 1.0f, "ingest_pcm16 updates peak within (0.1, 1.0]");
+    check(r.dropped_samples() == 0, "no overflow below ring capacity");
+    const auto slice = r.slice_from(0);
+    check(slice.samples.size() == tone.size() && slice.end == tone.size(),
+          "slice_from drains all ingested samples into SampleWindow");
+
+    // Overflow across multiple chunks (> SpscSampleRing::capacity = 65536): dropped_samples() must count EVERY
+    // dropped sample across all chunks, not stop early at the first overflowing chunk.
+    const size_t overflow_len = SpscSampleRing::capacity + 1500;
+    std::vector<int16_t> big(overflow_len, 4096);
+    const auto ov = r.ingest_pcm16(big.data(), big.size());
+    check(ov.kept == SpscSampleRing::capacity, "overflow keeps exactly ring capacity samples");
+    check(r.dropped_samples() == 1500, "overflow accounts for all 1500 dropped samples across remaining chunks");
+
+    // Idle freeze/abort are safe no-ops.
+    const auto frozen_idle = r.freeze_slice_from(0);
+    check(frozen_idle.samples.empty() && frozen_idle.end == 0, "freeze_slice_from on stopped recorder returns empty");
+    r.abort();
+    check(r.capture_state() == Recorder::CaptureState::stopped, "abort on stopped recorder remains stopped");
+}
+
+void test_hotkey_filter() {
+    using Kind = HotkeyFilter::EventKind;
+    using Act = HotkeyFilter::Action;
+    constexpr uint64_t kCtrlCmd = uint64_t(kCGEventFlagMaskControl | kCGEventFlagMaskCommand);
+    constexpr uint64_t kCaps = uint64_t(kCGEventFlagMaskAlphaShift);
+    constexpr uint64_t kShift = uint64_t(kCGEventFlagMaskShift);
+
+    HotkeyFilter f;
+
+    // 1. Bare F18 toggles, autorepeat is swallowed, matching keyUp is swallowed once.
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyF18, 0, false, 0) == Act::swallow_toggle,
+          "bare F18 triggers toggle");
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyF18, 0, true, 0) == Act::swallow,
+          "held F18 autorepeat is swallowed");
+    check(f.evaluate(Kind::key_up, HotkeyFilter::kKeyF18, 0, false, 0) == Act::swallow,
+          "matching F18 keyUp is swallowed");
+    check(f.evaluate(Kind::key_up, HotkeyFilter::kKeyF18, 0, false, 0) == Act::pass_through,
+          "stray F18 keyUp passes through");
+
+    // 2. Ctrl+Cmd+D works with CapsLock on, but rejects extra Shift.
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyD, kCtrlCmd | kShift, false, 0) == Act::pass_through,
+          "Ctrl+Cmd+Shift+D does not trigger toggle");
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyD, kCtrlCmd | kCaps, false, 0) == Act::swallow_toggle,
+          "Ctrl+Cmd+D with CapsLock triggers toggle");
+
+    // 3. Overlapping Escape while D is still held must NOT clobber D's swallowed keyUp.
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyEscape, 0, false, 0) == Act::maybe_cancel,
+          "bare Escape offers cancel");
+    f.mark_swallowed(HotkeyFilter::kKeyEscape);
+    check(f.evaluate(Kind::key_up, HotkeyFilter::kKeyD, 0, false, 0) == Act::swallow,
+          "overlapping D keyUp is still swallowed after Escape");
+    check(f.evaluate(Kind::key_up, HotkeyFilter::kKeyEscape, 0, false, 0) == Act::swallow,
+          "overlapping Escape keyUp is independently swallowed");
+    check(f.swallowed_mask() == 0, "all swallowed bits cleared after both keyUps");
+
+    // 4. Unaccepted Escape (when not recording) never swallows its keyUp.
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyEscape, 0, false, 0) == Act::maybe_cancel,
+          "unaccepted Escape returns maybe_cancel");
+    check(f.evaluate(Kind::key_up, HotkeyFilter::kKeyEscape, 0, false, 0) == Act::pass_through,
+          "unaccepted Escape keyUp passes through");
+
+    // 5. Tap-disabled timeout clears all swallowed keys and requests re-enable.
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyF18, 0, false, 0) == Act::swallow_toggle,
+          "F18 down before timeout");
+    check(f.evaluate(Kind::tap_disabled, 0, 0, false, 0) == Act::reenable_tap,
+          "tap_disabled returns reenable_tap");
+    check(f.swallowed_mask() == 0, "tap_disabled clears swallowed mask");
+    check(f.evaluate(Kind::key_up, HotkeyFilter::kKeyF18, 0, false, 0) == Act::pass_through,
+          "F18 keyUp after tap_disabled passes through");
+
+    // 6. Synthetic events tagged with kCarbonSig always pass through.
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyF18, 0, false, int64_t(HotkeyFilter::kCarbonSig)) ==
+              Act::pass_through,
+          "synthetic F18 passes through");
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyD, kCtrlCmd, false, int64_t(HotkeyFilter::kCarbonSig)) ==
+              Act::pass_through,
+          "synthetic Ctrl+Cmd+D passes through");
+    check(f.evaluate(Kind::key_down, HotkeyFilter::kKeyEscape, 0, false, int64_t(HotkeyFilter::kCarbonSig)) ==
+              Act::pass_through,
+          "synthetic Escape passes through");
+}
+
+void test_accessibility_status_report() {
+    const std::string bin = "/opt/homebrew/Cellar/ane-dictate/0.10.0/bin/ane-dictate";
+    const auto s1 = format_accessibility_status(true, std::string("OK idle"), bin);
+    check(s1.find("trusted") != std::string::npos && s1.find("not trusted") == std::string::npos,
+          "daemon trusted + shell trusted reports trusted");
+
+    const auto s2 = format_accessibility_status(false, std::string("OK idle"), bin);
+    check(s2.find("trusted for running daemon") != std::string::npos,
+          "daemon trusted + untrusted shell reports running daemon as trusted");
+
+    const auto s3 = format_accessibility_status(true, std::string("OK idle (waiting for Accessibility)"), bin);
+    check(s3.find("daemon not trusted") != std::string::npos && s3.find(bin) != std::string::npos,
+          "untrusted daemon + trusted shell clearly flags daemon as not trusted");
+
+    const auto s4 = format_accessibility_status(false, std::string("OK recording (waiting for Accessibility)"), bin);
+    check(s4.find("daemon not trusted") != std::string::npos,
+          "untrusted daemon + untrusted shell flags daemon as not trusted");
+
+    const auto s5 = format_accessibility_status(true, std::nullopt, bin);
+    check(s5.find("daemon not running") != std::string::npos, "offline + trusted shell notes daemon not running");
+
+    const auto s6 = format_accessibility_status(false, std::nullopt, bin);
+    check(s6.find("not trusted") != std::string::npos && s6.find(bin) != std::string::npos,
+          "offline + untrusted shell reports not trusted with binary path");
+}
+
+void test_audio_file_errors_and_safety() {
+    namespace fs = std::filesystem;
+    char dir_tmpl[] = "/tmp/ane-dictate-audiofile-test.XXXXXX";
+    const char *made = mkdtemp(dir_tmpl);
+    if (!made)
+        std::abort();
+    const fs::path dir(made);
+    const fs::path bad = dir / "not_audio.wav";
+    {
+        std::ofstream out(bad);
+        out << "not a wav file\n";
+    }
+    bool threw_missing = false;
+    try {
+        AudioFile af((dir / "does_not_exist.wav").string());
+        (void)af;
+    } catch (const std::runtime_error &) {
+        threw_missing = true;
+    }
+    check(threw_missing, "AudioFile throws on missing file");
+
+    bool threw_corrupt = false;
+    try {
+        AudioFile af(bad.string());
+        (void)af;
+    } catch (const std::runtime_error &) {
+        threw_corrupt = true;
+    }
+    check(threw_corrupt, "AudioFile throws on non-audio file");
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
 } // namespace
 
 int main(int argc, char **argv) {
     const bool device = argc == 2 && !std::strcmp(argv[1], "--device");
+    test_wake_signal_max_deadline();
+    test_recorder_rt_ingest_and_overflow();
+    test_hotkey_filter();
+    test_accessibility_status_report();
+    test_audio_file_errors_and_safety();
     {
         // Not recording: there is nothing to wait for, whatever the deadline.
         Recorder r;

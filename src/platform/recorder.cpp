@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -12,10 +13,46 @@ namespace {
 // 10 x 16 ms (256 samples). MacBook Pro CoreAudio DMA bursts arrive in 64 ms (1,024-sample = 4 x 256) quanta and
 // FastConformer frames span 80 ms (1,280 = 5 x 256), so 256-sample buffers flush every burst with zero remainder.
 constexpr size_t buffers = audio::capture_buffer_count, buffer_samples = audio::capture_buffer_samples;
+constexpr auto route_retry_interval = std::chrono::milliseconds(150);
+
+constexpr AudioObjectPropertyAddress addr_default_input{
+    kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+constexpr AudioObjectPropertyAddress addr_service_restarted{
+    kAudioHardwarePropertyServiceRestarted, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+constexpr AudioObjectPropertyAddress addr_nominal_rate{
+    kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+constexpr AudioObjectPropertyAddress addr_device_alive{
+    kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 
 void check(OSStatus status, const char *what) {
     if (status != noErr)
         throw std::runtime_error(std::string(what) + " failed (OSStatus " + std::to_string(status) + ")");
+}
+
+AudioDeviceID current_default_input_device() {
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof(dev);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr_default_input, 0, nullptr, &size, &dev) != noErr)
+        return kAudioObjectUnknown;
+    return dev;
+}
+
+std::string format_route_events(uint32_t bits) {
+    std::string out;
+    const auto add = [&](uint32_t flag, const char *name) {
+        if ((bits & flag) == 0)
+            return;
+        if (!out.empty())
+            out += ',';
+        out += name;
+    };
+    add(Recorder::route_default_device, "default-device");
+    add(Recorder::route_sample_rate, "sample-rate");
+    add(Recorder::route_device_died, "device-disconnected");
+    add(Recorder::route_queue_stopped, "queue-stopped");
+    add(Recorder::route_service_restarted, "coreaudiod-restarted");
+    add(Recorder::route_enqueue_failed, "enqueue-failed");
+    return out.empty() ? "unknown" : out;
 }
 } // namespace
 
@@ -25,57 +62,154 @@ void Recorder::Close::operator()(AudioQueueRef queue) const {
     AudioQueueDispose(queue, true);
 }
 
+Recorder::IngestResult Recorder::ingest_pcm16(const int16_t *pcm, size_t n) noexcept DICTATE_NONBLOCKING {
+    IngestResult res{};
+    if (!pcm || n == 0)
+        return res;
+    constexpr size_t chunk_cap = 512;
+    std::array<float, chunk_cap> filtered{};
+    float buf_peak = 0.f;
+    for (size_t off = 0; off < n; off += chunk_cap) {
+        const size_t rem = n - off;
+        const size_t chunk = rem < chunk_cap ? rem : chunk_cap;
+        for (size_t i = 0; i < chunk; ++i) {
+            const float s = filter_.process(double(pcm[off + i]) / 32768.0);
+            filtered[i] = s;
+            res.sum_sq += double(s) * double(s);
+            const float mag = s < 0.f ? -s : s;
+            if (mag > buf_peak)
+                buf_peak = mag;
+        }
+        // Keep iterating even on ring overflow so filter_ remains continuous, sum_sq/peak cover all n samples,
+        // and ring_.dropped() counts every dropped sample across multi-chunk buffers.
+        const size_t kept = ring_.push_sanitized(filtered.data(), chunk);
+        res.kept += kept;
+        if (kept > 0) {
+            const size_t total = produced_.fetch_add(kept, std::memory_order_seq_cst) + kept;
+            // Only a waiter whose sample has arrived is woken: one signal per tick, not one per 16 ms buffer.
+            if (total >= wake_at_.load(std::memory_order_seq_cst) &&
+                wake_at_.exchange(no_waiter, std::memory_order_acq_rel) != no_waiter) {
+                res.wake = true;
+            }
+        }
+    }
+    float cur = peak_.load(std::memory_order_relaxed);
+    while (buf_peak > cur && !peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
+    }
+    return res;
+}
+
 void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,
                         const AudioStreamPacketDescription *) {
     auto &r = *static_cast<Recorder *>(self);
-    if (!r.recording_.load(std::memory_order_acquire))
+    if (!buffer || !buffer->mAudioData || r.state_.load(std::memory_order_acquire) != CaptureState::running)
         return;
     const auto *pcm = static_cast<const int16_t *>(buffer->mAudioData);
     const size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
-    constexpr size_t chunk_cap = 512;
-    std::array<float, chunk_cap> filtered{};
-    double sum_sq = 0.0;
-    float buf_peak = 0.f;
-    bool wake = false;
-    for (size_t off = 0; off < n; off += chunk_cap) {
-        const size_t chunk = std::min(n - off, chunk_cap);
-        for (size_t i = 0; i < chunk; ++i) {
-            const float s = r.filter_.process(double(pcm[off + i]) / 32768.0);
-            filtered[i] = s;
-            sum_sq += double(s) * s;
-            buf_peak = std::max(buf_peak, std::fabs(s));
-        }
-        const size_t kept = r.ring_.push(filtered.data(), chunk);
-        const size_t total = r.produced_.fetch_add(kept, std::memory_order_seq_cst) + kept;
-        // Only a waiter whose sample has arrived is woken: one signal per tick, not one per 20 ms buffer.
-        if (total >= r.wake_at_.load(std::memory_order_seq_cst) &&
-            r.wake_at_.exchange(no_waiter, std::memory_order_acq_rel) != no_waiter) {
-            wake = true;
-        }
-        if (kept < chunk)
-            break;
-    }
-    if (wake && r.wake_)
+    const IngestResult res = r.ingest_pcm16(pcm, n);
+    if (res.wake && r.wake_)
         r.wake_->signal();
-    float cur = r.peak_.load(std::memory_order_relaxed);
-    while (buf_peak > cur && !r.peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
+    if (const LevelCallback cb = r.on_level_.load(std::memory_order_acquire); cb && n > 0)
+        cb(r.on_level_ctx_.load(std::memory_order_relaxed), float(std::sqrt(res.sum_sq / double(n))));
+    if (r.state_.load(std::memory_order_acquire) == CaptureState::running) {
+        const OSStatus rc = AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
+        if (rc != noErr && r.state_.load(std::memory_order_acquire) == CaptureState::running)
+            r.request_recovery(route_enqueue_failed);
     }
-    if (r.on_level_ && n > 0)
-        r.on_level_(r.on_level_ctx_, float(std::sqrt(sum_sq / double(n))));
-    if (r.recording_.load(std::memory_order_acquire))
-        AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
 }
 
-void Recorder::start(SampleWindow::Mode mode) {
-    if (recording_.load(std::memory_order_acquire))
-        throw std::runtime_error("already recording");
-    ring_.discard_all();
-    // Reserved here so consumer drains do not reallocate on small ticks.
-    samples_.reset(mode, mode == SampleWindow::Mode::sliding_window ? audio::window_cap_samples : 0);
-    produced_.store(0, std::memory_order_release);
-    wake_at_.store(no_waiter, std::memory_order_release);
-    filter_.reset();
-    peak_.store(0.f, std::memory_order_relaxed);
+void Recorder::on_queue_property(void *self, AudioQueueRef queue, AudioQueuePropertyID property) {
+    if (property != kAudioQueueProperty_IsRunning)
+        return;
+    auto &r = *static_cast<Recorder *>(self);
+    if (r.state_.load(std::memory_order_acquire) != CaptureState::running)
+        return;
+    UInt32 is_running = 0;
+    UInt32 size = sizeof(is_running);
+    if (AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &is_running, &size) == noErr && is_running == 0)
+        r.request_recovery(route_queue_stopped);
+}
+
+OSStatus Recorder::on_system_property(AudioObjectID, UInt32 count, const AudioObjectPropertyAddress *addresses,
+                                      void *self) {
+    auto &r = *static_cast<Recorder *>(self);
+    uint32_t bits = route_none;
+    for (UInt32 i = 0; i < count; ++i) {
+        if (addresses[i].mSelector == kAudioHardwarePropertyDefaultInputDevice)
+            bits |= route_default_device;
+        else if (addresses[i].mSelector == kAudioHardwarePropertyServiceRestarted)
+            bits |= route_service_restarted;
+    }
+    if (bits != route_none)
+        r.request_recovery(bits);
+    return noErr;
+}
+
+OSStatus Recorder::on_device_property(AudioObjectID device, UInt32 count, const AudioObjectPropertyAddress *addresses,
+                                      void *self) {
+    auto &r = *static_cast<Recorder *>(self);
+    uint32_t bits = route_none;
+    for (UInt32 i = 0; i < count; ++i) {
+        if (addresses[i].mSelector == kAudioDevicePropertyNominalSampleRate) {
+            bits |= route_sample_rate;
+        } else if (addresses[i].mSelector == kAudioDevicePropertyDeviceIsAlive) {
+            UInt32 alive = 1;
+            UInt32 size = sizeof(alive);
+            if (AudioObjectGetPropertyData(device, &addr_device_alive, 0, nullptr, &size, &alive) != noErr ||
+                alive == 0) {
+                bits |= route_device_died;
+            }
+        }
+    }
+    if (bits != route_none)
+        r.request_recovery(bits);
+    return noErr;
+}
+
+void Recorder::request_recovery(uint32_t event_bits) noexcept {
+    if (state_.load(std::memory_order_acquire) != CaptureState::running)
+        return;
+    recovery_flags_.fetch_or(event_bits, std::memory_order_release);
+    if (wake_)
+        wake_->signal();
+}
+
+void Recorder::install_system_listeners() {
+    if (system_listeners_installed_)
+        return;
+    (void)AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr_default_input, &on_system_property, this);
+    (void)AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr_service_restarted, &on_system_property, this);
+    system_listeners_installed_ = true;
+}
+
+void Recorder::remove_system_listeners() {
+    if (!system_listeners_installed_)
+        return;
+    (void)AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr_default_input, &on_system_property, this);
+    (void)AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr_service_restarted, &on_system_property,
+                                            this);
+    system_listeners_installed_ = false;
+}
+
+void Recorder::watch_default_device() {
+    unwatch_device();
+    const AudioDeviceID dev = current_default_input_device();
+    if (dev == kAudioObjectUnknown)
+        return;
+    (void)AudioObjectAddPropertyListener(dev, &addr_nominal_rate, &on_device_property, this);
+    (void)AudioObjectAddPropertyListener(dev, &addr_device_alive, &on_device_property, this);
+    watched_device_ = dev;
+}
+
+void Recorder::unwatch_device() {
+    if (watched_device_ == kAudioObjectUnknown)
+        return;
+    (void)AudioObjectRemovePropertyListener(watched_device_, &addr_nominal_rate, &on_device_property, this);
+    (void)AudioObjectRemovePropertyListener(watched_device_, &addr_device_alive, &on_device_property, this);
+    watched_device_ = kAudioObjectUnknown;
+}
+
+void Recorder::open_queue() {
     AudioStreamBasicDescription format{};
     format.mSampleRate = sample_rate;
     format.mFormatID = kAudioFormatLinearPCM;
@@ -87,14 +221,41 @@ void Recorder::start(SampleWindow::Mode mode) {
     AudioQueueRef queue = nullptr;
     check(AudioQueueNewInput(&format, on_input, this, nullptr, nullptr, 0, &queue), "AudioQueueNewInput");
     queue_.reset(queue);
+    (void)AudioQueueAddPropertyListener(queue, kAudioQueueProperty_IsRunning, &on_queue_property, this);
+    for (size_t i = 0; i < buffers; ++i) {
+        AudioQueueBufferRef buffer = nullptr;
+        check(AudioQueueAllocateBuffer(queue, buffer_samples * sizeof(int16_t), &buffer), "AudioQueueAllocateBuffer");
+        check(AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr), "AudioQueueEnqueueBuffer");
+    }
+    install_system_listeners();
+    watch_default_device();
+}
+
+void Recorder::teardown_queue() {
+    unwatch_device();
+    remove_system_listeners();
+    if (queue_)
+        (void)AudioQueueRemovePropertyListener(queue_.get(), kAudioQueueProperty_IsRunning, &on_queue_property, this);
+    queue_.reset();
+}
+
+void Recorder::start(SampleWindow::Mode mode) {
+    CaptureState expected = CaptureState::stopped;
+    if (!state_.compare_exchange_strong(expected, CaptureState::starting, std::memory_order_seq_cst))
+        throw std::runtime_error("already recording");
+    ring_.discard_all();
+    // Reserved here so consumer drains do not reallocate on small ticks.
+    samples_.reset(mode, mode == SampleWindow::Mode::sliding_window ? audio::window_cap_samples : 0);
+    produced_.store(0, std::memory_order_release);
+    wake_at_.store(no_waiter, std::memory_order_release);
+    filter_.reset();
+    peak_.store(0.f, std::memory_order_relaxed);
+    recovery_flags_.store(route_none, std::memory_order_release);
+    recovery_count_.store(0, std::memory_order_relaxed);
     try {
-        for (size_t i = 0; i < buffers; ++i) {
-            AudioQueueBufferRef buffer = nullptr;
-            check(AudioQueueAllocateBuffer(queue, buffer_samples * sizeof(int16_t), &buffer), "AudioQueueAllocateBuffer");
-            check(AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr), "AudioQueueEnqueueBuffer");
-        }
-        recording_.store(true, std::memory_order_seq_cst);
-        check(AudioQueueStart(queue, nullptr), "AudioQueueStart");
+        open_queue();
+        state_.store(CaptureState::running, std::memory_order_seq_cst);
+        check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
     } catch (...) {
         close();
         throw;
@@ -102,10 +263,40 @@ void Recorder::start(SampleWindow::Mode mode) {
 }
 
 void Recorder::close() {
-    recording_.store(false, std::memory_order_seq_cst);
-    if (wake_)
-        wake_->signal(); // a waiter learns that no more audio comes
-    queue_.reset();
+    for (;;) {
+        CaptureState cur = state_.load(std::memory_order_acquire);
+        switch (cur) {
+        case CaptureState::stopped:
+            return;
+        case CaptureState::starting:
+        case CaptureState::running:
+        case CaptureState::frozen:
+            if (state_.compare_exchange_weak(cur, CaptureState::stopping, std::memory_order_seq_cst)) {
+                recovery_flags_.store(route_none, std::memory_order_release);
+                if (wake_)
+                    wake_->signal(); // a waiter learns that no more audio comes
+                teardown_queue();
+                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                if (wake_)
+                    wake_->signal();
+                return;
+            }
+            break;
+        case CaptureState::recovering:
+            // Consumer thread inside wait_for() owns queue_ teardown/reopen; signal it to stop cleanly.
+            if (state_.compare_exchange_weak(cur, CaptureState::stopping, std::memory_order_seq_cst)) {
+                recovery_flags_.store(route_none, std::memory_order_release);
+                if (wake_)
+                    wake_->signal();
+                return;
+            }
+            break;
+        case CaptureState::stopping:
+            if (wake_)
+                wake_->signal();
+            return;
+        }
+    }
 }
 
 void Recorder::interrupt() {
@@ -114,13 +305,90 @@ void Recorder::interrupt() {
         wake_->signal();
 }
 
+std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock::time_point deadline,
+                                                      const std::function<bool()> &interrupted) {
+    CaptureState expected = CaptureState::running;
+    if (!state_.compare_exchange_strong(expected, CaptureState::recovering, std::memory_order_seq_cst)) {
+        return state_.load(std::memory_order_seq_cst) == CaptureState::running ? std::nullopt
+                                                                               : std::optional<Wake>(Wake::stopped);
+    }
+
+    uint32_t reasons = route_none;
+    for (;;) {
+        reasons |= recovery_flags_.exchange(route_none, std::memory_order_acq_rel);
+        teardown_queue();
+        filter_.reset(); // 20 ms linear fade-in eliminates click/pop on new ADC / Bluetooth HFP link
+
+        if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
+            state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+            return Wake::stopped;
+        }
+        if (interrupted()) {
+            // Preserve any samples recorded so far: if caller is stopping, freeze_slice_from() will drain them;
+            // if caller was only handling a socket RPC, keep the pending flag so the next wait_for() resumes recovery.
+            recovery_flags_.fetch_or(reasons ? reasons : route_default_device, std::memory_order_release);
+            CaptureState rec = CaptureState::recovering;
+            if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
+                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                return Wake::stopped;
+            }
+            return Wake::interrupted;
+        }
+
+        try {
+            open_queue();
+            CaptureState rec = CaptureState::recovering;
+            if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
+                teardown_queue();
+                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                return Wake::stopped;
+            }
+            check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
+            recovery_count_.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "ane-dictate: audio input route recovered (%s)\n",
+                         format_route_events(reasons).c_str());
+            return std::nullopt;
+        } catch (const std::exception &e) {
+            // Re-enter recovering if AudioQueueStart failed after transitioning to running.
+            CaptureState cur = state_.load(std::memory_order_seq_cst);
+            if (cur == CaptureState::running)
+                (void)state_.compare_exchange_strong(cur, CaptureState::recovering, std::memory_order_seq_cst);
+            teardown_queue();
+            if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
+                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                return Wake::stopped;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                std::fprintf(stderr, "ane-dictate: audio input route recovery timed out (%s): %s\n",
+                             format_route_events(reasons).c_str(), e.what());
+                recovery_flags_.fetch_or(reasons ? reasons : route_default_device, std::memory_order_release);
+                CaptureState rec = CaptureState::recovering;
+                if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
+                    state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                    return Wake::stopped;
+                }
+                return Wake::timeout;
+            }
+            const auto retry_at = std::min(deadline, now + route_retry_interval);
+            if (wake_)
+                (void)wake_->wait_until(retry_at);
+        }
+    }
+}
+
 Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock::time_point deadline,
                                   const std::function<bool()> &interrupted) {
     for (;;) {
         if (interrupted())
             return Wake::interrupted;
-        if (!recording_.load(std::memory_order_seq_cst))
+        if (state_.load(std::memory_order_seq_cst) != CaptureState::running)
             return Wake::stopped;
+        if (recovery_flags_.load(std::memory_order_acquire) != route_none) {
+            if (const auto terminal = recover_route(deadline, interrupted))
+                return *terminal;
+            continue;
+        }
         if (produced_.load(std::memory_order_seq_cst) >= until_sample)
             return Wake::audio;
 
@@ -129,9 +397,13 @@ Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock
             wake_at_.store(no_waiter, std::memory_order_relaxed);
             return Wake::interrupted;
         }
-        if (!recording_.load(std::memory_order_seq_cst)) {
+        if (state_.load(std::memory_order_seq_cst) != CaptureState::running) {
             wake_at_.store(no_waiter, std::memory_order_relaxed);
             return Wake::stopped;
+        }
+        if (recovery_flags_.load(std::memory_order_acquire) != route_none) {
+            wake_at_.store(no_waiter, std::memory_order_relaxed);
+            continue;
         }
         if (produced_.load(std::memory_order_seq_cst) >= until_sample) {
             wake_at_.store(no_waiter, std::memory_order_relaxed);
@@ -141,20 +413,19 @@ Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock
         const bool signalled = wake_ ? wake_->wait_until(deadline) : false;
         wake_at_.store(no_waiter, std::memory_order_relaxed);
         if (!signalled) {
-            return interrupted()                                  ? Wake::interrupted
-                   : !recording_.load(std::memory_order_seq_cst) ? Wake::stopped
-                   : produced_.load(std::memory_order_seq_cst) >= until_sample ? Wake::audio
-                                                                               : Wake::timeout;
+            return interrupted()                                                       ? Wake::interrupted
+                   : state_.load(std::memory_order_seq_cst) != CaptureState::running   ? Wake::stopped
+                   : produced_.load(std::memory_order_seq_cst) >= until_sample         ? Wake::audio
+                                                                                       : Wake::timeout;
         }
     }
 }
 
-std::vector<float> Recorder::stop_from(size_t from) {
-    return stop_slice_from(from).samples;
-}
+std::vector<float> Recorder::stop_from(size_t from) { return stop_slice_from(from).samples; }
 
 Recorder::AudioSlice Recorder::freeze_slice_from(size_t from) {
-    if (!recording_.exchange(false, std::memory_order_seq_cst))
+    CaptureState expected = CaptureState::running;
+    if (!state_.compare_exchange_strong(expected, CaptureState::frozen, std::memory_order_seq_cst))
         return {};
     if (wake_)
         wake_->signal();

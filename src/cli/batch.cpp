@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,7 @@
 #include <map>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <unistd.h>
 
 namespace dictate {
@@ -31,17 +33,24 @@ bool is_audio_name(const fs::path &path) {
     return std::find(std::begin(audio_extensions), std::end(audio_extensions), ext) != std::end(audio_extensions);
 }
 
+bool is_hidden_name(const fs::path &path) {
+    const std::string name = path.filename().string();
+    return !name.empty() && name.front() == '.';
+}
+
 // The audio files of `dir`, with everything below it if `recursive`, sorted by path. Hidden entries are skipped.
 std::vector<fs::path> audio_files(const fs::path &dir, bool recursive) {
     std::vector<fs::path> found;
     const auto take = [&](const fs::directory_entry &entry) {
-        if (entry.is_regular_file() && is_audio_name(entry.path()) && entry.path().filename().string().front() != '.')
+        std::error_code ec;
+        if (entry.is_regular_file(ec) && !ec && is_audio_name(entry.path()) && !is_hidden_name(entry.path()))
             found.push_back(entry.path());
     };
     const auto options = fs::directory_options::skip_permission_denied;
     if (recursive) {
         for (auto it = fs::recursive_directory_iterator(dir, options); it != fs::recursive_directory_iterator(); ++it) {
-            if (it->is_directory() && it->path().filename().string().front() == '.')
+            std::error_code ec;
+            if (it->is_directory(ec) && !ec && is_hidden_name(it->path()))
                 it.disable_recursion_pending();
             else
                 take(*it);
@@ -55,7 +64,7 @@ std::vector<fs::path> audio_files(const fs::path &dir, bool recursive) {
 }
 
 std::string clock_time(double seconds) {
-    const size_t s = size_t(seconds);
+    const size_t s = (std::isfinite(seconds) && seconds > 0.0) ? size_t(seconds) : 0;
     char buf[32];
     std::snprintf(buf, sizeof buf, "%02zu:%02zu:%02zu", s / 3600, s / 60 % 60, s % 60);
     return buf;
@@ -108,12 +117,24 @@ std::string with_extension(fs::path path, TranscriptFormat format) {
 std::vector<BatchJob> plan_batch(const BatchOptions &options) {
     if (!options.output.empty() && !options.output_dir.empty())
         throw std::runtime_error("--output and --output-dir exclude each other");
+    if (!options.output_dir.empty()) {
+        std::error_code ec;
+        const auto st = fs::status(options.output_dir, ec);
+        if (!ec && fs::exists(st) && !fs::is_directory(st))
+            throw std::runtime_error(options.output_dir + ": --output-dir exists and is not a directory");
+    }
+    if (!options.output.empty()) {
+        std::error_code ec;
+        const auto st = fs::status(options.output, ec);
+        if (!ec && fs::is_directory(st))
+            throw std::runtime_error(options.output + ": --output is a directory; use --output-dir");
+    }
     std::vector<BatchJob> jobs;
     for (const auto &input : options.inputs) {
         const fs::path path(input);
         std::error_code ec;
         const auto status = fs::status(path, ec);
-        if (fs::is_directory(status)) {
+        if (!ec && fs::is_directory(status)) {
             const auto files = audio_files(path, options.recursive);
             for (const auto &file : files) {
                 // A recording keeps its place under the directory it was found in.
@@ -121,11 +142,13 @@ std::vector<BatchJob> plan_batch(const BatchOptions &options) {
                 jobs.push_back({file.string(), options.output_dir.empty() ? "" : with_extension(fs::path(options.output_dir) / rel, options.format),
                                 file.filename().string()});
             }
-        } else if (fs::is_regular_file(status)) {
+        } else if (!ec && fs::is_regular_file(status)) {
             jobs.push_back({input, options.output_dir.empty() ? "" : with_extension(fs::path(options.output_dir) / path.filename(), options.format),
                             path.filename().string()});
-        } else if (fs::exists(status)) {
+        } else if (!ec && fs::exists(status)) {
             throw std::runtime_error(input + ": neither a file nor a directory");
+        } else if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) {
+            throw std::runtime_error(input + ": " + ec.message());
         } else {
             throw std::runtime_error(input + ": no such file or directory");
         }
@@ -148,7 +171,12 @@ std::vector<BatchJob> plan_batch(const BatchOptions &options) {
     std::map<std::string, std::string> written;
     const auto canonical = [](const std::string &p) {
         std::error_code ec;
-        return fs::weakly_canonical(p, ec).string();
+        const fs::path wc = fs::weakly_canonical(p, ec);
+        if (!ec && !wc.empty())
+            return wc.string();
+        std::error_code abs_ec;
+        const fs::path abs = fs::absolute(p, abs_ec);
+        return (!abs_ec && !abs.empty()) ? abs.lexically_normal().string() : fs::path(p).lexically_normal().string();
     };
     for (const auto &job : jobs)
         written.emplace(canonical(job.input), "");
@@ -200,10 +228,13 @@ int run_batch(const BatchOptions &options, const std::vector<BatchJob> &jobs, Tr
                     progress.draw(index, jobs.size(), job.title, end_sample, std::max(estimate, end_sample), ms_since(start));
                 });
             writer.finish(result.samples);
+            out.flush();
             if (!out)
                 throw std::runtime_error("cannot write " + (job.output.empty() ? std::string("standard output") : part));
             if (!job.output.empty()) {
                 file.close();
+                if (!file)
+                    throw std::runtime_error("cannot write " + part);
                 fs::rename(part, job.output);
             }
             total_samples += result.samples;

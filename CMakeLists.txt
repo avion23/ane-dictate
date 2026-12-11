@@ -193,7 +193,7 @@ set_source_files_properties(src/platform/hud.mm PROPERTIES COMPILE_OPTIONS "-fob
 target_include_directories(dictate_platform PUBLIC src)
 target_compile_options(dictate_platform PRIVATE ${strict_flags})
 target_link_libraries(dictate_platform PUBLIC dictate_core
-  PRIVATE "-framework AudioToolbox" "-framework AppKit" "-framework ApplicationServices"
+  PRIVATE "-framework AudioToolbox" "-framework CoreAudio" "-framework AppKit" "-framework ApplicationServices"
           "-framework Carbon" "-framework CoreFoundation" "-framework CoreGraphics" "-framework QuartzCore")
 
 # 5. Daemon: Unix domain socket IPC + kqueue reactor + live dictation FSM.
@@ -310,8 +310,14 @@ target_compile_options(ffi-test PRIVATE ${strict_flags})
 target_link_libraries(ffi-test PRIVATE dictate_ffi dictate_asr)
 add_test(NAME ffi COMMAND ffi-test)
 
+add_executable(batch-test tests/unit/batch_test.cpp src/cli/batch.cpp)
+target_include_directories(batch-test PRIVATE src)
+target_compile_options(batch-test PRIVATE ${strict_flags})
+target_link_libraries(batch-test PRIVATE dictate_asr dictate_platform)
+add_test(NAME batch COMMAND batch-test)
+
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv parakeet_core
-  cohere_core ffi session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
+  cohere_core ffi batch session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)

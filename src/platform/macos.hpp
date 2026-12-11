@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -18,8 +19,40 @@ bool accessibility_trusted();
 // As accessibility_trusted(), and when untrusted asks macOS to show its "allow in System Settings" dialog.
 bool prompt_accessibility();
 std::string executable_path();
+// Formats the Accessibility status line for `ane-dictate doctor`, reconciling the running daemon's STATUS reply
+// (when available) with the calling CLI process's trust state so terminal TCC never masks daemon trust state.
+std::string format_accessibility_status(bool process_trusted, const std::optional<std::string> &daemon_status,
+                                        std::string_view binary_path);
 
 enum class Hotkey : uint8_t { toggle, cancel };
+
+// Pure, lock-free hotkey state filter: decides whether a keyboard event is passed through, swallowed, triggers a
+// hotkey, or requires tap re-enable, tracking swallowed keyDowns per managed keycode so overlapping presses or tap
+// timeouts never leak or stick keys.
+class HotkeyFilter {
+  public:
+    static constexpr int64_t kKeyD = 0x02;
+    static constexpr int64_t kKeyEscape = 0x35;
+    static constexpr int64_t kKeyF18 = 0x4F;
+    static constexpr uint32_t kCarbonSig = 0x414E4544u; // 'ANED'
+
+    enum class EventKind : uint8_t { key_down, key_up, tap_disabled, other };
+    enum class Action : uint8_t { pass_through, swallow, swallow_toggle, maybe_cancel, reenable_tap };
+
+  private:
+    uint8_t swallowed_mask_ = 0;
+
+    static constexpr uint8_t key_bit(int64_t keycode) noexcept {
+        return keycode == kKeyF18 ? 1u : keycode == kKeyD ? 2u : keycode == kKeyEscape ? 4u : 0u;
+    }
+
+  public:
+    void reset_swallowed() noexcept { swallowed_mask_ = 0; }
+    uint8_t swallowed_mask() const noexcept { return swallowed_mask_; }
+
+    Action evaluate(EventKind kind, int64_t keycode, uint64_t flags, bool autorepeat, int64_t user_data) noexcept;
+    void mark_swallowed(int64_t keycode) noexcept { swallowed_mask_ |= key_bit(keycode); }
+};
 
 // Global hotkey listener on its own CFRunLoop thread plus a zero-permission Carbon RegisterEventHotKey fallback
 // on the Cocoa main loop while Accessibility is not yet granted, so F18 / Ctrl+Cmd+D still start and stop
@@ -38,13 +71,13 @@ class Hotkeys {
     std::atomic<bool> stop_{false};
     std::atomic<bool> attached_{false};
     std::atomic<CFRunLoopRef> loop_{nullptr};
-    int64_t swallow_up_ = -1; // keycode whose next keyUp belongs to a swallowed keyDown (tap thread only)
-    std::thread thread_;      // last: run() uses every member above
+    HotkeyFilter filter_; // tap thread only
+    std::thread thread_;  // last: run() uses every member above
 
     static CGEventRef on_event(CGEventTapProxy, CGEventType type, CGEventRef event, void *self);
     CGEventRef handle(CGEventType type, CGEventRef event);
     void arm_fallback();
-    void disarm_fallback();
+    void disarm_fallback(bool permanent);
     void run();
 
   public:
