@@ -1582,7 +1582,7 @@ int main() {
             ls.apply_words(audio.data(), audio.size(), sparse, 1);
             expect(ls.apply_words(audio.data(), audio.size(), sparse, 1), "w0 w1 fine", what);
             expect(ls.agreement().committed.size(), 1, what);
-            expect(ls.offset() >= sr && ls.offset() <= std::max(end_1, start_2) ? "trimmed" : std::to_string(ls.offset()),
+            expect(ls.offset() >= sr && ls.offset() <= start_2 ? "trimmed" : std::to_string(ls.offset()),
                    "trimmed", what);
             return ls.offset();
         };
@@ -1592,8 +1592,47 @@ int main() {
                "trim: the cut lies in the gap, not in the consonant of the next word");
         expect(trimmed_at(start_2, start_2, "trim: adjacent words"), start_2,
                "trim: adjacent words are cut where they meet, not 80 ms into the next one");
-        expect(trimmed_at(start_2 + frame, start_2, "trim: words sharing a frame"), start_2 + frame,
-               "trim: words sharing an 80 ms frame are cut inside that frame");
+        expect(trimmed_at(start_2 + frame, start_2, "trim: words sharing a frame"), start_2,
+               "trim: words sharing an 80 ms frame never clip into the next anchor word");
+        expect(trimmed_at(start_2 + frame / 2, start_2, "trim: words sharing half a frame"), start_2,
+               "trim: partial boundary overlap never clips into the next anchor word");
+        // Verify anchor & last_words_ continuity immediately after a shared-frame trim: anchor word starts at 0 and
+        // the next tick emits only new words with zero duplication.
+        {
+            std::vector<float> audio(sr * 10, 0.f);
+            for (size_t i = 0; i < audio.size(); ++i)
+                audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 700.0f * float(i) / float(sr));
+            LiveStream ls;
+            std::string settled;
+            ls.plan_tick(audio.data(), sr * 9, settled);
+            const std::vector<Word> w{
+                {"w0", sr * 5 / 10, sr * 14 / 10, 0.9f},
+                {"w1", sr * 16 / 10, start_2 + frame, 0.9f},
+                {"fine", start_2, sr * 55 / 10, 0.9f},
+                {"w3", sr * 60 / 10, sr * 86 / 10, 0.9f},
+            };
+            ls.apply_words(audio.data(), sr * 9, w, 1);
+            expect(ls.apply_words(audio.data(), sr * 9, w, 1), "w0 w1 fine", "shared-frame trim: initial commit");
+            expect(ls.offset(), start_2, "shared-frame trim: cut lands at exact onset of 'fine'");
+            expect(ls.agreement().committed.size() == 1 && ls.agreement().committed.front() == "fine" &&
+                           ls.agreement().committed_starts.front() == 0
+                       ? "intact"
+                       : "corrupt",
+                   "intact", "shared-frame trim: anchor 'fine' survives intact at sample 0");
+            expect(!ls.last_hypothesis().empty() && ls.last_hypothesis().front().text == "fine" &&
+                           ls.last_hypothesis().front().start_sample == 0
+                       ? "aligned"
+                       : "misaligned",
+                   "aligned", "shared-frame trim: last_hypothesis drops severed w1 and aligns 'fine' at 0");
+            const size_t off = ls.offset();
+            const std::vector<Word> next{
+                {"fine", 0, sr * 55 / 10 - off, 0.95f},
+                {"w3", sr * 60 / 10 - off, sr * 86 / 10 - off, 0.95f},
+                {"w4", sr * 87 / 10 - off, sr * 94 / 10 - off, 0.95f},
+            };
+            expect(ls.apply_words(audio.data() + off, sr * 10 - off, next, 1), " w3",
+                   "shared-frame trim: continuation aligns on 'fine' with zero duplicates");
+        }
     }
 
     {
@@ -1925,6 +1964,175 @@ int main() {
                "unheard_quiet: 100 ms silent tail skips finish ASR");
         expect(ls.needs_finish_asr(speech_tail.data(), speech_tail.size()) ? "yes" : "no", "yes",
                "unheard_quiet: 100 ms (< 150 ms gate_span) speech onset triggers finish ASR");
+    }
+
+    {
+        // FP-4 Defect 1: Severe-noise (+5 dB, 0 dB, and -5 dB SNR) pause detection without the +5.95 dB singularity:
+        // commits final words at 300 ms and '.' at 900 ms across all SNRs, freezes ANE ticks when speech stands above
+        // the 1.8x wake gate (+5 dB), stays awake in 0/-5 dB noise so resumed speech is never missed, and rejects
+        // ongoing 0 dB speech or post-trim softer clean speech.
+        const size_t sr = stream_rate;
+        const auto run_severe_snr = [&](float noise_rms, float speech_rms_target, bool expect_gated, const char *label) {
+            uint32_t seed = 54321u;
+            std::vector<float> audio(6 * sr, 0.f);
+            for (float &x : audio) {
+                seed = seed * 1664525u + 1013904223u;
+                x = noise_rms * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            }
+            const std::vector<Word> spoken{
+                {"Signal", sr * 4 / 10, sr * 9 / 10, 0.95f},
+                {"clear.", sr * 10 / 10, sr * 16 / 10, 0.95f},
+                {"Resumed!", sr * 38 / 10, sr * 45 / 10, 0.95f},
+            };
+            const float peak = speech_rms_target * 1.41421356f;
+            for (const auto &w : spoken)
+                for (size_t i = w.start_sample; i < w.end_sample; ++i)
+                    audio[i] += peak * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+
+            const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+            LiveStream ls;
+            const auto wp = drive(ls, audio, 0, sr * 22 / 10, model);
+            expect(wp.typed, "Signal clear", (std::string(label) + ": last word commits at word pause").c_str());
+            expect(ls.agreement().open_tail ? "open" : "closed", "open",
+                   (std::string(label) + ": period held until utterance pause").c_str());
+            if (expect_gated) {
+                expect(ls.phase() == LiveStream::Phase::paused ? "paused" : "other", "paused",
+                       (std::string(label) + ": enters Phase::paused above wake gate").c_str());
+            }
+            const auto up = drive(ls, audio, sr * 22 / 10, sr * 30 / 10, model);
+            expect(up.typed, ".", (std::string(label) + ": period settles at utterance pause").c_str());
+            if (expect_gated) {
+                expect(up.evals, 0, (std::string(label) + ": settled pause costs zero ANE passes").c_str());
+                expect(ls.phase() == LiveStream::Phase::settled || ls.phase() == LiveStream::Phase::idle ? "settled"
+                                                                                                          : "speech",
+                       "settled", (std::string(label) + ": enters Phase::settled/idle").c_str());
+            }
+            // Speech resuming at the same SNR after a 2.2 s pause must NEVER be missed by a deaf wake gate.
+            const auto resumed = drive(ls, audio, sr * 30 / 10, audio.size(), model);
+            expect(resumed.typed, " Resumed!", (std::string(label) + ": resumed speech after pause is typed live").c_str());
+        };
+        run_severe_snr(0.08f, 0.1422f, false, "+5 dB SNR");
+        run_severe_snr(0.08f, 0.08f, false, "0 dB SNR");
+        run_severe_snr(0.10f, 0.05623f, false, "-5 dB SNR");
+        run_severe_snr(0.03f, 0.095f, true, "+10 dB SNR");
+
+        // Control: ongoing 0 dB speech (while ASR lags > 900 ms) must NOT falsely trigger a word/utterance pause.
+        {
+            uint32_t seed = 98765u;
+            std::vector<float> audio(3 * sr, 0.f);
+            for (float &x : audio) {
+                seed = seed * 1664525u + 1013904223u;
+                x = 0.08f * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            }
+            for (size_t i = sr * 4 / 10; i < sr * 28 / 10; ++i)
+                audio[i] += 0.08f * 1.41421356f * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+            LiveStream ls;
+            std::string settled;
+            const std::vector<Word> lagging{
+                {"Ongoing", sr * 4 / 10, sr * 9 / 10, 0.95f},
+                {"speech", sr * 9 / 10, sr * 14 / 10, 0.95f},
+            };
+            for (size_t len = sr * 15 / 10; len <= sr * 25 / 10; len += sr * 16 / 100) {
+                const auto plan = ls.plan_tick(audio.data(), len, settled);
+                expect(settled, "", "0 dB ongoing speech: never falsely settles");
+                expect(plan.action == LiveStream::Action::run_words ? "run" : "skip", "run",
+                       "0 dB ongoing speech: keeps running encoder");
+                expect(ls.phase() == LiveStream::Phase::speech ? "speech" : "other", "speech",
+                       "0 dB ongoing speech: stays in Phase::speech");
+                (void)ls.apply_words(audio.data(), len, lagging, plan.hold_words);
+            }
+        }
+
+        // Control: post-trim clean room with zero silence left in window — running noise floor must remember the
+        // pre-trim room floor so softer continuing speech (0.156 -> 0.078 RMS) never falsely splits mid-sentence.
+        {
+            uint32_t seed = 13579u;
+            std::vector<float> audio(sr * 10, 0.f);
+            for (float &x : audio) {
+                seed = seed * 1664525u + 1013904223u;
+                x = 0.0005f * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f); // -66 dBFS room floor
+            }
+            for (size_t i = sr * 3 / 10; i < sr * 85 / 10; ++i)
+                audio[i] += 0.22f * std::sin(2.0f * 3.1415926f * 320.0f * float(i) / float(sr));
+            for (size_t i = sr * 85 / 10; i < audio.size(); ++i)
+                audio[i] += 0.11f * std::sin(2.0f * 3.1415926f * 340.0f * float(i) / float(sr));
+            LiveStream ls;
+            std::string settled;
+            const std::vector<Word> before_trim{
+                {"w0", sr * 3 / 10, sr * 15 / 10, 0.95f},
+                {"w1", sr * 15 / 10, sr * 30 / 10, 0.95f},
+                {"w2", sr * 30 / 10, sr * 55 / 10, 0.95f},
+                {"w3", sr * 60 / 10, sr * 84 / 10, 0.95f},
+            };
+            ls.plan_tick(audio.data(), sr * 86 / 10, settled);
+            ls.apply_words(audio.data(), sr * 86 / 10, before_trim, 1);
+            ls.apply_words(audio.data(), sr * 86 / 10, before_trim, 1);
+            expect(ls.offset() >= sr * 30 / 10 ? "trimmed" : "untrimmed", "trimmed",
+                   "post-trim floor: leading room silence trimmed out of window");
+            const size_t off = ls.offset();
+            const std::vector<Word> shifted{
+                {"w2", sr * 30 / 10 - off, sr * 55 / 10 - off, 0.95f},
+                {"w3", sr * 60 / 10 - off, sr * 84 / 10 - off, 0.95f},
+            };
+            for (size_t abs_end = sr * 88 / 10; abs_end <= sr * 98 / 10; abs_end += sr * 16 / 100) {
+                const auto plan = ls.plan_tick(audio.data() + off, abs_end - off, settled);
+                expect(settled, "", "post-trim floor: softer ongoing speech never falsely settles");
+                expect(ls.phase() == LiveStream::Phase::speech ? "speech" : "other", "speech",
+                       "post-trim floor: stays in Phase::speech after trim");
+                (void)ls.apply_words(audio.data() + off, abs_end - off, shifted, plan.hold_words);
+            }
+        }
+    }
+
+    {
+        // FP-4 Defect 2: Age-decayed uncertain_agreement prevents mature low-confidence words from HoL-blocking
+        // subsequent confident words while preserving 4-tick stability for fresh frontier words.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 3, 0.f);
+        for (size_t i = sr * 3 / 10; i < sr * 25 / 10; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 480.0f * float(i) / float(sr));
+
+        // (a) Mature uncertain word (>= 1200 ms behind frontier) commits on 2 agreeing ticks and unblocks following words.
+        {
+            const std::vector<Word> mature{
+                {"opaque", sr * 30 / 100, sr * 60 / 100, 0.40f, 0.06f},
+                {"and", sr * 60 / 100, sr * 90 / 100, 0.96f, 0.90f},
+                {"clear", sr * 90 / 100, sr * 130 / 100, 0.96f, 0.90f},
+                {"words", sr * 130 / 100, sr * 170 / 100, 0.96f, 0.90f},
+                {"tail", sr * 170 / 100, sr * 195 / 100, 0.96f, 0.90f},
+            };
+            LiveStream ls;
+            expect(ls.apply_words(audio.data(), sr * 200 / 100, mature, 1), "", "mature uncertain: tick 1 pending");
+            expect(ls.apply_words(audio.data(), sr * 208 / 100, mature, 1), "opaque and clear words",
+                   "mature uncertain: >= 1200 ms old commits in 2 ticks and unblocks confident followers");
+        }
+        // (b) Mid-age uncertain word (in [880 ms, 1200 ms) behind frontier) decays to 3 agreeing ticks.
+        {
+            const std::vector<Word> mid_age{
+                {"mid", sr * 40 / 100, sr * 80 / 100, 0.40f, 0.06f},
+                {"next", sr * 80 / 100, sr * 130 / 100, 0.95f, 0.90f},
+                {"tail", sr * 130 / 100, sr * 165 / 100, 0.95f, 0.90f},
+            };
+            LiveStream ls;
+            expect(ls.apply_words(audio.data(), sr * 172 / 100, mid_age, 2), "", "mid-age uncertain: tick 1 held");
+            expect(ls.apply_words(audio.data(), sr * 180 / 100, mid_age, 2), "", "mid-age uncertain: tick 2 held");
+            expect(ls.apply_words(audio.data(), sr * 188 / 100, mid_age, 2), "mid",
+                   "mid-age uncertain: commits on tick 3 once age >= 880 ms");
+        }
+        // (c) Fresh frontier uncertain word (< 880 ms behind frontier) still requires 4 agreeing ticks.
+        {
+            const std::vector<Word> fresh{
+                {"fresh", sr * 80 / 100, sr * 120 / 100, 0.40f, 0.06f},
+                {"next", sr * 120 / 100, sr * 145 / 100, 0.95f, 0.90f},
+                {"tail", sr * 145 / 100, sr * 158 / 100, 0.95f, 0.90f},
+            };
+            LiveStream ls;
+            expect(ls.apply_words(audio.data(), sr * 160 / 100, fresh, 2), "", "fresh uncertain: tick 1 held");
+            expect(ls.apply_words(audio.data(), sr * 168 / 100, fresh, 2), "", "fresh uncertain: tick 2 held");
+            expect(ls.apply_words(audio.data(), sr * 176 / 100, fresh, 2), "", "fresh uncertain: tick 3 held");
+            expect(ls.apply_words(audio.data(), sr * 184 / 100, fresh, 2), "fresh",
+                   "fresh uncertain: requires 4 agreeing ticks inside 880 ms frontier");
+        }
     }
 
     if (failures)
