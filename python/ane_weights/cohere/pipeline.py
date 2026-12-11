@@ -14,6 +14,7 @@ Drives an explicit, introspectable FSM from an immutable `model.stock.safetensor
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -211,6 +212,22 @@ def _parse_tokenizer_control_ids(model_dir: Path, cfg: CohereConfig) -> tuple[li
             raise KeyError(f"Missing required Cohere control token {tok!r} in {model_dir / 'tokenizer.json'}")
         control_ids[tok] = piece_to_id[tok]
     return pieces, control_ids
+
+
+def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
+    """Keeps `bundle_manifest.json` 100% complete after writing post-export reports inside `bundle_dir`."""
+    manifest_path = bundle_dir / "bundle_manifest.json"
+    if not manifest_path.is_file():
+        return
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        return
+    rel = file_path.relative_to(bundle_dir).as_posix()
+    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    files[rel] = {"bytes": file_path.stat().st_size, "sha256": digest}
+    manifest["files"] = dict(sorted(files.items()))
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 def _atomic_promote_dir(staging_bundle: Path, target_bundle: Path) -> None:
@@ -489,9 +506,9 @@ def run_cohere_pipeline(
         }
         if gates_passed:
             report["promoted"] = True
-            (staging_bundle / "cohere_pipeline_report.json").write_text(
-                json.dumps(report, indent=2) + "\n", encoding="utf-8"
-            )
+            pipe_report_path = staging_bundle / "cohere_pipeline_report.json"
+            pipe_report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            _record_file_in_bundle_manifest(staging_bundle, pipe_report_path)
             _atomic_promote_dir(staging_bundle, resolved_out)
         if report_json is not None:
             report_json.parent.mkdir(parents=True, exist_ok=True)

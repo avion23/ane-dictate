@@ -585,3 +585,19 @@ def test_cohere_mechanical_gates_spltoken_cos_rank1_allowlist_and_pipeline_fsm()
         fsm_rb.dispatch(ev)
     assert fsm_rb.dispatch(CoherePipelineEvent.GATES_FAILED) is CoherePipelineEffect.DISCARD_STAGED_BUNDLE
     assert fsm_rb.snapshot().state is CoherePipelineState.ROLLED_BACK
+
+
+def test_cohere_pipeline_manifest_records_pipeline_report(tmp_path: Path) -> None:
+    from ane_weights.cohere.pipeline import _record_file_in_bundle_manifest
+
+    manifest_path = tmp_path / "bundle_manifest.json"
+    manifest_path.write_text(
+        json.dumps({"schema_version": 1, "files": {"a.bin": {"bytes": 1, "sha256": "00"}}}),
+        encoding="utf-8",
+    )
+    rep = tmp_path / "cohere_pipeline_report.json"
+    rep.write_text('{"passed": true}\n', encoding="utf-8")
+    _record_file_in_bundle_manifest(tmp_path, rep)
+    updated = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "cohere_pipeline_report.json" in updated["files"]
+    assert updated["files"]["cohere_pipeline_report.json"]["bytes"] == rep.stat().st_size
