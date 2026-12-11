@@ -64,6 +64,9 @@ struct CohereMatrix8 {
     const int8_t *weights() const noexcept { return owned_w.empty() ? w_ptr : owned_w.data(); }
     const float *scales() const noexcept { return scale.empty() ? scale_ptr : scale.data(); }
     bool is_mapped_weights() const noexcept { return owned_w.empty() && w_ptr != nullptr; }
+    simd::Matrix8View view() const noexcept {
+        return simd::Matrix8View(weights(), scales(), bias.empty() ? nullptr : bias.data(), rows, cols);
+    }
 };
 
 // Fast vectorized NEON SiLU activation: x / (1 + exp(-x)) with < 2e-6 max error across finite inputs, NaN-preserving.

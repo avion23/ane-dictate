@@ -14,6 +14,21 @@ struct Matrix8 {
     size_t rows = 0, cols = 0;
 };
 
+// Non-owning read-only view over a row-major symmetric INT8 matrix (backed by Matrix8 heap vectors or mmap).
+struct Matrix8View {
+    const int8_t *w = nullptr;
+    const float *scale = nullptr;
+    const float *bias = nullptr; // nullptr for bias-free projections
+    size_t rows = 0, cols = 0;
+
+    Matrix8View() = default;
+    Matrix8View(const int8_t *w_, const float *scale_, const float *bias_, size_t rows_, size_t cols_) noexcept
+        : w(w_), scale(scale_), bias(bias_), rows(rows_), cols(cols_) {}
+    Matrix8View(const Matrix8 &m) noexcept
+        : w(m.w.data()), scale(m.scale.data()), bias(m.bias.empty() ? nullptr : m.bias.data()), rows(m.rows),
+          cols(m.cols) {}
+};
+
 // Quantizes float32 x[n] into symmetric int8 q[n] and returns its scale (n % 16 == 0); returns 0 and
 // all-zero q for a peak magnitude below 2^-100 (in particular all-zero input).
 float quantize_vec(const float *x, int8_t *q, size_t n);
@@ -22,15 +37,15 @@ float quantize_vec(const float *x, int8_t *q, size_t n);
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols);
 
 // Dequantizes row `row` of `m` into float32 out[m.cols] via NEON (cols % 16 == 0).
-void dequantize_row(const Matrix8 &m, size_t row, float *out);
+void dequantize_row(Matrix8View m, size_t row, float *out);
 
 // y[rows] = (bias[r] +) (scale[r] * x_scale) * (w[r] . x) via NEON SDOT (vdotq_s32). A matrix of at least 2^21
 // weights is split across min(lanes, 6) P-cores; a smaller one runs on the calling thread whatever `lanes` is.
-void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t lanes = 1);
+void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes = 1);
 
 // Batched Y[b][r] = (bias[r] +) (scale[r] * x_scale[b]) * (w[r] . x[b]) for b in [0, batch), via cache-blocked
 // NEON SDOT tiles. x is row-major [batch][m.cols], y is row-major [batch][m.rows].
-void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes = 1);
+void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes = 1);
 
 // Interactive worker lane count clamped to [1, 6] (P-cores when >= 4, or P+E cores with dynamic stealing on 2P chips).
 size_t perf_lanes();
@@ -51,8 +66,8 @@ class LaneTeam {
 
     size_t lanes() const { return n_lanes_; }
     void parallel_for(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
-    void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y);
-    void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y);
+    void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y);
+    void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y);
 
   private:
     struct alignas(128) Task {

@@ -249,41 +249,38 @@ __attribute__((noinline)) void dot_tile_1xT(const int8_t *__restrict__ w, const 
 }
 
 template <bool HasBias>
-void run_rows(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t r_start, size_t r_end) {
-    const float *bias = HasBias ? m.bias.data() : nullptr;
+void run_rows(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t r_start, size_t r_end) {
+    const float *bias = HasBias ? m.bias : nullptr;
     size_t r = r_start;
     if (m.cols >= 1024) {
         for (; r + 2 <= r_end; r += 2)
-            dot_rows2_r2<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
-                                  m.cols, y + r);
+            dot_rows2_r2<HasBias>(m.w + r * m.cols, m.scale + r, HasBias ? bias + r : nullptr, x, x_scale, m.cols,
+                                  y + r);
         for (; r < r_end; ++r)
-            dot_row_r1<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
-                                m.cols, y + r);
+            dot_row_r1<HasBias>(m.w + r * m.cols, m.scale + r, HasBias ? bias + r : nullptr, x, x_scale, m.cols, y + r);
         return;
     }
     for (; r + 4 <= r_end; r += 4)
-        dot_rows8_r4<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
-                              m.cols, y + r);
+        dot_rows8_r4<HasBias>(m.w + r * m.cols, m.scale + r, HasBias ? bias + r : nullptr, x, x_scale, m.cols, y + r);
     for (; r < r_end; ++r)
-        dot_row_r1<HasBias>(m.w.data() + r * m.cols, m.scale.data() + r, HasBias ? bias + r : nullptr, x, x_scale,
-                            m.cols, y + r);
+        dot_row_r1<HasBias>(m.w + r * m.cols, m.scale + r, HasBias ? bias + r : nullptr, x, x_scale, m.cols, y + r);
 }
 
 struct Job {
-    const Matrix8 *m;
+    Matrix8View m;
     const int8_t *x;
     float x_scale;
     float *y;
     size_t chunk_rows;
     alignas(128) std::atomic<size_t> next_row;
 
-    Job(const Matrix8 *m_, const int8_t *x_, float xs_, float *y_, size_t chunk_)
+    Job(Matrix8View m_, const int8_t *x_, float xs_, float *y_, size_t chunk_)
         : m(m_), x(x_), x_scale(xs_), y(y_), chunk_rows(chunk_), next_row(0) {}
 };
 
 template <bool HasBias> void run_lane(void *ctx, size_t /*lane*/) {
     auto &p = *static_cast<Job *>(ctx);
-    const auto &m = *p.m;
+    const Matrix8View m = p.m;
     for (;;) {
         const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
         if (r0 >= m.rows)
@@ -304,9 +301,9 @@ inline size_t gemm_batch_blk(size_t cols) {
 }
 
 template <bool HasBias>
-void run_gemm_rows(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t r_start,
+void run_gemm_rows(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t r_start,
                    size_t r_end) {
-    const float *bias = HasBias ? m.bias.data() : nullptr;
+    const float *bias = HasBias ? m.bias : nullptr;
     const size_t batch_blk = gemm_batch_blk(m.cols);
     // Tile rows in 32-row L1D strips when batch spans multiple blocks (keeps single-threaded gemm8 L1D-hot too).
     const size_t row_blk = batch > batch_blk ? size_t(32) : (r_end - r_start);
@@ -316,8 +313,8 @@ void run_gemm_rows(const Matrix8 &m, const int8_t *x, const float *x_scale, size
             const size_t b1 = std::min(batch, b0 + batch_blk);
             size_t r = rb0;
             for (; r + 4 <= rb1; r += 4) {
-                const int8_t *wr = m.w.data() + r * m.cols;
-                const float *sr = m.scale.data() + r;
+                const int8_t *wr = m.w + r * m.cols;
+                const float *sr = m.scale + r;
                 const float *br = HasBias ? bias + r : nullptr;
                 size_t b = b0;
                 for (; b + 6 <= b1; b += 6)
@@ -342,8 +339,8 @@ void run_gemm_rows(const Matrix8 &m, const int8_t *x, const float *x_scale, size
                 }
             }
             for (; r < rb1; ++r) {
-                const int8_t *wr = m.w.data() + r * m.cols;
-                const float *sr = m.scale.data() + r;
+                const int8_t *wr = m.w + r * m.cols;
+                const float *sr = m.scale + r;
                 const float *br = HasBias ? bias + r : nullptr;
                 size_t b = b0;
                 for (; b + 4 <= b1; b += 4)
@@ -363,7 +360,7 @@ void run_gemm_rows(const Matrix8 &m, const int8_t *x, const float *x_scale, size
 }
 
 struct GemmJob {
-    const Matrix8 *m;
+    Matrix8View m;
     const int8_t *x;
     const float *x_scale;
     size_t batch;
@@ -371,13 +368,13 @@ struct GemmJob {
     size_t chunk_rows;
     alignas(128) std::atomic<size_t> next_row;
 
-    GemmJob(const Matrix8 *m_, const int8_t *x_, const float *xs_, size_t batch_, float *y_, size_t chunk_)
+    GemmJob(Matrix8View m_, const int8_t *x_, const float *xs_, size_t batch_, float *y_, size_t chunk_)
         : m(m_), x(x_), x_scale(xs_), batch(batch_), y(y_), chunk_rows(chunk_), next_row(0) {}
 };
 
 template <bool HasBias> void run_gemm_lane(void *ctx, size_t /*lane*/) {
     auto &p = *static_cast<GemmJob *>(ctx);
-    const auto &m = *p.m;
+    const Matrix8View m = p.m;
     for (;;) {
         const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
         if (r0 >= m.rows)
@@ -484,8 +481,8 @@ Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t c
     return m;
 }
 
-void dequantize_row(const Matrix8 &m, size_t row, float *out) {
-    const int8_t *src = m.w.data() + row * m.cols;
+void dequantize_row(Matrix8View m, size_t row, float *out) {
+    const int8_t *src = m.w + row * m.cols;
     const float s = m.scale[row];
     if (s == 0.f) {
         std::fill_n(out, m.cols, 0.f);
@@ -508,12 +505,12 @@ void dequantize_row(const Matrix8 &m, size_t row, float *out) {
 constexpr size_t parallel_min_weights = size_t(2) << 20;
 constexpr size_t max_lanes = LaneTeam::max_team_lanes;
 
-void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t lanes) {
+void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes) {
     if (m.rows == 0)
         return;
     if (x_scale == 0.f) {
-        if (!m.bias.empty())
-            std::copy_n(m.bias.data(), m.rows, y);
+        if (m.bias)
+            std::copy_n(m.bias, m.rows, y);
         else
             std::fill_n(y, m.rows, 0.f);
         return;
@@ -524,18 +521,18 @@ void gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y, size_t la
     const size_t chunk = stream_chunk_rows(m.rows, max_eff);
     const size_t eff_lanes = std::min(max_eff, (m.rows + chunk - 1) / chunk);
     if (eff_lanes <= 1) {
-        if (m.bias.empty())
+        if (!m.bias)
             run_rows<false>(m, x, x_scale, y, 0, m.rows);
         else
             run_rows<true>(m, x, x_scale, y, 0, m.rows);
         return;
     }
-    Job job(&m, x, x_scale, y, chunk);
-    const auto fn = m.bias.empty() ? &run_lane<false> : &run_lane<true>;
+    Job job(m, x, x_scale, y, chunk);
+    const auto fn = !m.bias ? &run_lane<false> : &run_lane<true>;
     dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, fn);
 }
 
-void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes) {
+void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes) {
     if (batch == 0 || m.rows == 0)
         return;
     if (batch == 1) {
@@ -548,14 +545,14 @@ void gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch
     const size_t chunk = gemm_chunk_rows(m.rows, batch, max_eff);
     const size_t eff_lanes = std::min(max_eff, (m.rows + chunk - 1) / chunk);
     if (eff_lanes <= 1) {
-        if (m.bias.empty())
+        if (!m.bias)
             run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
         else
             run_gemm_rows<true>(m, x, x_scale, batch, y, 0, m.rows);
         return;
     }
-    GemmJob job(&m, x, x_scale, batch, y, chunk);
-    const auto fn = m.bias.empty() ? &run_gemm_lane<false> : &run_gemm_lane<true>;
+    GemmJob job(m, x, x_scale, batch, y, chunk);
+    const auto fn = !m.bias ? &run_gemm_lane<false> : &run_gemm_lane<true>;
     dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, fn);
 }
 
@@ -659,12 +656,12 @@ void LaneTeam::parallel_for(size_t active_lanes, void (*fn)(void *, size_t), voi
     }
 }
 
-void LaneTeam::gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y) {
+void LaneTeam::gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y) {
     if (m.rows == 0)
         return;
     if (x_scale == 0.f) {
-        if (!m.bias.empty())
-            std::copy_n(m.bias.data(), m.rows, y);
+        if (m.bias)
+            std::copy_n(m.bias, m.rows, y);
         else
             std::fill_n(y, m.rows, 0.f);
         return;
@@ -675,18 +672,18 @@ void LaneTeam::gemv8(const Matrix8 &m, const int8_t *x, float x_scale, float *y)
     const size_t chunk = stream_chunk_rows(m.rows, max_eff);
     const size_t eff = std::min(max_eff, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
-        if (m.bias.empty())
+        if (!m.bias)
             run_rows<false>(m, x, x_scale, y, 0, m.rows);
         else
             run_rows<true>(m, x, x_scale, y, 0, m.rows);
         return;
     }
-    Job job(&m, x, x_scale, y, chunk);
-    const auto fn = m.bias.empty() ? &run_lane<false> : &run_lane<true>;
+    Job job(m, x, x_scale, y, chunk);
+    const auto fn = !m.bias ? &run_lane<false> : &run_lane<true>;
     parallel_for(eff, fn, &job);
 }
 
-void LaneTeam::gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, size_t batch, float *y) {
+void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y) {
     if (batch == 0 || m.rows == 0)
         return;
     if (batch == 1) {
@@ -699,14 +696,14 @@ void LaneTeam::gemm8(const Matrix8 &m, const int8_t *x, const float *x_scale, si
     const size_t chunk = gemm_chunk_rows(m.rows, batch, max_eff);
     const size_t eff = std::min(max_eff, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
-        if (m.bias.empty())
+        if (!m.bias)
             run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
         else
             run_gemm_rows<true>(m, x, x_scale, batch, y, 0, m.rows);
         return;
     }
-    GemmJob job(&m, x, x_scale, batch, y, chunk);
-    const auto fn = m.bias.empty() ? &run_gemm_lane<false> : &run_gemm_lane<true>;
+    GemmJob job(m, x, x_scale, batch, y, chunk);
+    const auto fn = !m.bias ? &run_gemm_lane<false> : &run_gemm_lane<true>;
     parallel_for(eff, fn, &job);
 }
 } // namespace dictate::simd
