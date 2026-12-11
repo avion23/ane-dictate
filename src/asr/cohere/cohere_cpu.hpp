@@ -122,20 +122,31 @@ class CohereDecoder {
         std::vector<float> self_v;      // [layers][kv_heads][max_pos][head_dim]
         std::vector<float> logits;      // [dec_vocab]
         std::vector<float> scores;
+        std::vector<float> scores2;     // second GQA head scores for paired KV reuse
         std::vector<float> gu_buf;
         std::vector<float> ffn_mid;
         std::vector<int8_t> q_buf;
         std::vector<int8_t> enc_q;      // [valid_t * enc_hidden] pre-quantized encoder frames for L2-hot cross_kv
         std::vector<float> enc_s;       // [valid_t] per-frame quantization scales
         std::vector<float> kv_tmp;      // [valid_t * 2 * q_heads * head_dim] parallel cross_kv scratch
-        std::vector<float> cos_tab;     // [head_dim / 2]
-        std::vector<float> sin_tab;     // [head_dim / 2]
+        std::vector<float> cos_tab;     // [head_dim / 2] fallback when rope_cos is empty
+        std::vector<float> sin_tab;     // [head_dim / 2] fallback when rope_sin is empty
         std::vector<float> cur_x;       // [dec_hidden]
         std::vector<float> norm_x;      // [dec_hidden]
         std::vector<float> proj_out;    // [dec_hidden]
         std::vector<float> attn_cat;    // [dec_hidden]
         std::vector<float> qkv_buf;     // [(q_heads + 2 * kv_heads) * head_dim]
         std::vector<float> cq_buf;      // [q_heads * head_dim]
+        std::vector<float> pf_x;        // [6 * dec_hidden] batched prompt prefill hidden states
+        std::vector<float> pf_norm;     // [6 * dec_hidden]
+        std::vector<int8_t> pf_q;       // [6 * max(dec_hidden, dec_ffn)]
+        std::vector<float> pf_s;        // [6]
+        std::vector<float> pf_qkv;      // [6 * (q_heads + 2 * kv_heads) * head_dim]
+        std::vector<float> pf_cq;       // [6 * q_heads * head_dim]
+        std::vector<float> pf_attn;     // [6 * dec_hidden]
+        std::vector<float> pf_proj;     // [6 * dec_hidden]
+        std::vector<float> pf_gu;       // [6 * 2 * dec_ffn]
+        std::vector<float> pf_ffn;      // [6 * dec_ffn]
         std::vector<float> align_attn;  // [valid_t]
         std::vector<float> token_attn;  // [max_gen * valid_t] flat SoA onset attention
         std::vector<int> history;       // [max_pos]
@@ -153,6 +164,8 @@ class CohereDecoder {
     std::vector<float> final_norm;    // [dec_hidden]
     std::vector<CohereDecoderLayer> layers;
     std::vector<float> rope_inv_freq; // [head_dim / 2]
+    std::vector<float> rope_cos;      // [max_length * (head_dim / 2)] precomputed at load
+    std::vector<float> rope_sin;      // [max_length * (head_dim / 2)] precomputed at load
 
     // Loads embedding vector for `tok_id` into dst[dec_hidden]: exact FP32 if in special_embeds, else NEON Q8 dequant.
     void lookup_embedding(int tok_id, float *dst) const;

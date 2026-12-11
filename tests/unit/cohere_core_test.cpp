@@ -179,12 +179,106 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
     const float *gu_ptr = sc.gu_buf.data();
     const int8_t *qb_ptr = sc.q_buf.data();
     const float *ta_ptr = sc.token_attn.data();
+    const float *pfx_ptr = sc.pf_x.data();
+    const float *pfgu_ptr = sc.pf_gu.data();
+    (void)dec.decode(enc_row.data(), 4, 8000, dictate::Language::en, true, 1, sc);
     (void)dec.decode(enc_row.data(), 8, 16000, dictate::Language::en, true, 1, sc);
     check(sc.cross_k.data() == ck_ptr && sc.cross_v.data() == cv_ptr, "cross KV scratch did not reallocate");
     check(sc.self_k.data() == sk_ptr && sc.self_v.data() == sv_ptr, "self KV scratch did not reallocate");
     check(sc.logits.data() == lg_ptr && sc.gu_buf.data() == gu_ptr && sc.q_buf.data() == qb_ptr,
           "hot decode buffers did not reallocate");
-    check(sc.token_attn.data() == ta_ptr, "flat SoA token_attn did not reallocate");
+    check(sc.token_attn.data() == ta_ptr && sc.pf_x.data() == pfx_ptr && sc.pf_gu.data() == pfgu_ptr,
+          "SoA token_attn and prefill scratch did not reallocate");
+
+    // Verify full-width NEON paths (hd=128, d_dec=256, n_vocab=64): precomputed RoPE & multi-lane match fallback/1-lane.
+    {
+        dictate::cohere::CohereDecoder wide{};
+        wide.vocab = dec.vocab;
+        wide.vocab.enc_hidden = 128;
+        wide.vocab.dec_hidden = 256;
+        wide.vocab.dec_layers = 2;
+        wide.vocab.dec_q_heads = 2;
+        wide.vocab.dec_kv_heads = 1;
+        wide.vocab.dec_head_dim = 128;
+        wide.vocab.dec_ffn = 256;
+        wide.vocab.dec_vocab = 64;
+        wide.vocab.max_length = 32;
+        wide.vocab.is_special.assign(64, 0);
+        for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+            wide.vocab.is_special[size_t(id)] = 1;
+        wide.vocab.decoded_bytes.assign(64, "a");
+        wide.vocab.decoded_bytes[0] = " ";
+        wide.vocab.decoded_bytes[2] = " hi";
+        wide.vocab.decoded_bytes[12] = " ok";
+
+        const auto make_sin_m8 = [](size_t rows, size_t cols, float phase) {
+            std::vector<float> buf(rows * cols);
+            for (size_t i = 0; i < buf.size(); ++i)
+                buf[i] = 0.03f * std::sin(float(i + 1) * 0.13f + phase);
+            return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+        };
+        {
+            std::vector<float> lm(64 * 256, 0.01f);
+            for (size_t r = 0; r < 64; ++r)
+                for (size_t c = 0; c < 256; ++c)
+                    lm[r * 256 + c] = 0.02f * std::cos(float((r + 1) * 7 + c * 3) * 0.11f);
+            for (size_t c = 0; c < 256; ++c)
+                lm[3 * 256 + c] = 0.35f; // ensure deterministic termination
+            wide.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 64, 256);
+        }
+        wide.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
+        wide.special_embeds.vecs.assign(wide.special_embeds.ids.size() * 256, 0.04f);
+        wide.final_norm.assign(256, 1.0f);
+        wide.rope_inv_freq.resize(64);
+        for (int j = 0; j < 64; ++j)
+            wide.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(10000.0, double(2 * j) / 128.0));
+        for (int l = 0; l < 2; ++l) {
+            dictate::cohere::CohereDecoderLayer wly{};
+            wly.self_norm.assign(256, 1.0f);
+            wly.self_qkv = make_sin_m8(512, 256, float(l) + 0.1f);
+            wly.self_o = make_sin_m8(256, 256, float(l) + 0.2f);
+            wly.self_qn.assign(128, 1.0f);
+            wly.self_kn.assign(128, 1.0f);
+            wly.cross_norm.assign(256, 1.0f);
+            wly.cross_q = make_sin_m8(256, 256, float(l) + 0.3f);
+            wly.cross_kv = make_sin_m8(512, 128, float(l) + 0.4f);
+            wly.cross_o = make_sin_m8(256, 256, float(l) + 0.5f);
+            wly.cross_qn.assign(128, 1.0f);
+            wly.cross_kn.assign(128, 1.0f);
+            wly.ffn_norm.assign(256, 1.0f);
+            wly.ffn_gu = make_sin_m8(512, 256, float(l) + 0.6f);
+            wly.ffn_down = make_sin_m8(256, 256, float(l) + 0.7f);
+            wide.layers.push_back(std::move(wly));
+        }
+
+        std::vector<float> enc_wide(12 * 128);
+        for (size_t i = 0; i < enc_wide.size(); ++i)
+            enc_wide[i] = 0.2f * std::sin(float(i) * 0.07f);
+        dictate::cohere::CohereDecoder::Scratch wsc1{}, wsc2{};
+        const auto w_fallback = wide.decode(enc_wide.data(), 12, 24000, dictate::Language::en, true, 1, wsc1);
+
+        // Populate precomputed RoPE table and verify identical output across multi-lane execution.
+        wide.rope_cos.resize(size_t(wide.vocab.max_length) * 64);
+        wide.rope_sin.resize(size_t(wide.vocab.max_length) * 64);
+        for (int p = 0; p < wide.vocab.max_length; ++p) {
+            for (int j = 0; j < 64; ++j) {
+                const float angle = float(p) * wide.rope_inv_freq[size_t(j)];
+                wide.rope_cos[size_t(p) * 64 + size_t(j)] = std::cos(angle);
+                wide.rope_sin[size_t(p) * 64 + size_t(j)] = std::sin(angle);
+            }
+        }
+        const auto w_precomp = wide.decode(enc_wide.data(), 12, 24000, dictate::Language::en, true, 4, wsc2);
+        check(w_fallback.size() == w_precomp.size(), "precomputed RoPE + multi-lane matches word count");
+        for (size_t i = 0; i < w_fallback.size(); ++i) {
+            check(w_fallback[i].text == w_precomp[i].text, "precomputed RoPE + multi-lane matches word text");
+            check(w_fallback[i].start_sample == w_precomp[i].start_sample &&
+                      w_fallback[i].end_sample == w_precomp[i].end_sample,
+                  "precomputed RoPE + multi-lane matches timestamps");
+            check(std::fabs(w_fallback[i].confidence - w_precomp[i].confidence) < 1e-5f &&
+                      std::fabs(w_fallback[i].margin - w_precomp[i].margin) < 1e-5f,
+                  "precomputed RoPE + multi-lane matches confidence & margin");
+        }
+    }
 
     // Memory-amplification Eternal Law (unconditional synthetic check + real installed bundle check):
     // A realistic 16,384 x 1,024 tied lm_head + 22 FP32 special overrides must stay well below 1.05x quantized bytes.

@@ -76,6 +76,59 @@ void verify_tiny_peak() {
         check(q[0] == 64 && q[1] == -127, "codes stay in [-127, 127] and keep ratios");
     }
 }
+
+void verify_gemm(size_t rows, size_t cols, size_t batch, bool with_bias, size_t lanes) {
+    dictate::simd::Matrix8 m{};
+    m.rows = rows;
+    m.cols = cols;
+    m.w.resize(rows * cols);
+    m.scale.resize(rows);
+    if (with_bias)
+        m.bias.resize(rows);
+
+    std::vector<float> wf(rows * cols), xf(batch * cols);
+    for (size_t r = 0; r < rows; ++r) {
+        if (with_bias)
+            m.bias[r] = float(int(r % 7) - 3) * 0.25f;
+        for (size_t c = 0; c < cols; ++c)
+            wf[r * cols + c] = std::sin(float((r + 1) * 13 + c * 7) * 0.17f);
+        m.scale[r] = dictate::simd::quantize_vec(wf.data() + r * cols, m.w.data() + r * cols, cols);
+    }
+
+    std::vector<int8_t> xq(batch * cols);
+    std::vector<float> xs(batch);
+    for (size_t b = 0; b < batch; ++b) {
+        if (b == 2 && batch > 3) {
+            // Mix an all-zero vector inside a non-zero batch to verify per-batch zero-scale handling.
+            std::fill_n(xf.data() + b * cols, cols, 0.f);
+        } else {
+            for (size_t c = 0; c < cols; ++c)
+                xf[b * cols + c] = std::cos(float((b + 1) * 19 + c * 11 + 3) * 0.13f);
+        }
+        xs[b] = dictate::simd::quantize_vec(xf.data() + b * cols, xq.data() + b * cols, cols);
+    }
+
+    std::vector<float> y_gemm(batch * rows, -999.f);
+    dictate::simd::gemm8(m, xq.data(), xs.data(), batch, y_gemm.data(), lanes);
+
+    std::vector<float> y_team_gemm(batch * rows, -999.f);
+    dictate::simd::LaneTeam team(lanes);
+    team.gemm8(m, xq.data(), xs.data(), batch, y_team_gemm.data());
+
+    std::vector<float> y_ref(rows, 0.f);
+    std::vector<float> y_team_v(rows, -999.f);
+    for (size_t b = 0; b < batch; ++b) {
+        dictate::simd::gemv8(m, xq.data() + b * cols, xs[b], y_ref.data(), 1);
+        team.gemv8(m, xq.data() + b * cols, xs[b], y_team_v.data());
+        for (size_t r = 0; r < rows; ++r) {
+            const float exp = y_ref[r];
+            const float tol = 1e-5f * (1.f + std::fabs(exp));
+            check(std::fabs(y_gemm[b * rows + r] - exp) <= tol, "gemm8 matches gemv8 exactly");
+            check(std::fabs(y_team_gemm[b * rows + r] - exp) <= tol, "LaneTeam::gemm8 matches gemv8 exactly");
+            check(std::fabs(y_team_v[r] - exp) <= tol, "LaneTeam::gemv8 matches gemv8 exactly");
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -85,12 +138,20 @@ int main() {
     verify_shape(35, 80, false, 4);  // 64 + 16 tail
     verify_shape(129, 128, true, 6); // 4-row blocks with bias
     verify_shape(3, 16, true, 6);    // more lanes than rows
-    // Below 2^21 weights gemv8 stays on the calling thread whatever `lanes` says (the shapes above); from there on it
-    // splits the rows across at most 4 lanes, with a last lane shorter than the others.
+    // Below 2^21 weights standalone gemv8 stays inline; above, it splits across up to 6 lanes.
     verify_shape(4095, 512, true, 6);  // 2^21 - 512 weights: inline
     verify_shape(4099, 512, true, 6);  // parallel, bias, rows not a multiple of the lanes or of 4
     verify_shape(4099, 512, false, 3); // parallel without bias
     verify_shape(4096, 512, true, 0);  // exactly 2^21 weights; lanes == 0 means one
+    verify_shape(131, 1024, false, 6); // >= 1024 cols sequential-stream R1 path
     verify_tiny_peak();
+
+    verify_gemm(13, 16, 1, false, 1);
+    verify_gemm(17, 64, 2, true, 1);
+    verify_gemm(35, 80, 4, false, 4);
+    verify_gemm(67, 128, 6, true, 6);    // 6-token prefill tile + row tail
+    verify_gemm(129, 1024, 7, false, 6); // 6 + 1 remainder with cols >= 1024 R1 path
+    verify_gemm(257, 256, 55, true, 6);  // > 48 batch_blk with parallel lanes + zero vector inside batch
+    verify_gemm(256, 256, 6, false, 0);  // lanes == 0 means one
     return 0;
 }
