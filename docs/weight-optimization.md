@@ -27,21 +27,21 @@ $$
 \end{aligned}
 $$
 
-| Axis (`StageFitness` field) | Weight (`pipeline.py`) | Measured by | Purpose |
+| Axis (`StageFitness` field) | Weight | Measured by | Purpose |
 | :--- | :--- | :--- | :--- |
-| `deletion_rate_pct` | `LOSS_W_DELETION_RATE = 0.35` | MLX and `eval-stream` | Prevents blank-biased heads from buying silence with dropped words |
-| `mean_lag_s` | `LOSS_W_LAG_SLOPE = 0.75` (`> 0.24 s`), `+ 2.0` (`> 0.65 s`) | `eval-stream` live pass | Penalizes commit latency above the 3-frame (`240 ms`) floor |
-| `p90_lag_s` | `LOSS_W_P90_LAG = 1.5` (`> 0.85 s`) | `eval-stream` live pass | Bounds tail commit latency |
-| `multilingual_norm_wer_pct` | `LOSS_W_MULTILINGUAL_WER = 0.75` | Non-English bundle clips | Guards `de/fr/es/it/nl` accuracy |
-| `severe_noise_norm_wer_pct` | `LOSS_W_SEVERE_NOISE_WER = 0.50` | `<= 0 dB` SNR sweep (`eval quality --snr-sweep`) | Guards `0` / `-5 dB` robustness |
-| `ece` | `LOSS_W_ECE = 2.0` (`> 0.05`) | `eval-stream` live `word_confs` | Prevents overconfident calibration drift |
+| `deletion_rate_pct` | `0.35` | MLX and `eval-stream` | Prevents blank-biased heads from buying silence with dropped words |
+| `mean_lag_s` | `0.75` (`> 0.24 s`), `+ 2.0` (`> 0.65 s`) | `eval-stream` live pass | Penalizes commit latency above the 3-frame (`240 ms`) floor |
+| `p90_lag_s` | `1.5` (`> 0.85 s`) | `eval-stream` live pass | Bounds tail commit latency |
+| `multilingual_norm_wer_pct` | `0.75` | Non-English bundle clips | Guards `de/fr/es/it/nl` accuracy |
+| `severe_noise_norm_wer_pct` | `0.50` | `<= 0 dB` SNR sweep (`eval quality --snr-sweep`) | Guards `0` / `-5 dB` robustness |
+| `ece` | `2.0` (`> 0.05`) | `eval-stream` live `word_confs` | Prevents overconfident calibration drift |
 
 **Normalizers & statistical gating ([`asr_metrics.py`](../python/ane_weights/asr_metrics.py)):** `score_row` emits raw (`wer_pct`), canonical ITN (`norm_wer_pct`, English ITN on `en` only, diacritics preserved elsewhere), and OpenASR-normalized (`open_asr_wer_pct`, comparable to `arXiv:2509.14128v2` §6.1). Better/worse claims use `ane-weights eval quality --compare` or `ane-weights eval compare` (utterance-clustered paired bootstrap 95% CI + exact binomial sign test).
 
 | Gate | Stage | Fitness Tolerance | Max Loss Increase | Hard Invariants (`decide`) |
 | :--- | :--- | :--- | :--- | :--- |
 | `GATE_PRE_CANONICALIZE` | Stage 1 | `1e-6` | `inf` | `sticky_inf_count == 0` |
-| `GATE_POST_DISTILL` | Stage 3 | `0.05` | `1.0` | `sticky_inf_count == 0` |
+| `GATE_POST_DISTILL` | Stage 3 | `0.05` | `1.0` | `sticky_inf_count == 0`, no increase in `multilingual_norm_wer_pct` |
 | `GATE_CALIBRATION` | Stage 4 | `strict` (`>`) | — | `sticky_inf_count == 0`, no increase in `nonspeech_tokens`, `quiet_norm_wer_pct`, `multilingual_norm_wer_pct`, or `severe_noise_norm_wer_pct` |
 | `GATE_Q8_CLIP` | Stage 5 | `0.05` | `1.0` | `sticky_inf_count == 0` |
 
@@ -55,7 +55,7 @@ Fitness values compare only within the same evaluator (`mlx` vs. `eval-stream`);
 * **Stage 2 — ANE-STE Distillation ([`distill_ane.py`](../python/ane_weights/distill_ane.py), [`acoustics.py`](../python/ane_weights/acoustics.py)):** Optional clean-teacher + streaming frontier distillation (`--live-frontier-stride`, M4 activation LUT STE, group-32 Q4 / per-row Q8 STE, `MuonHybridOptimizer`), kept available offline while the shipped Parakeet checkpoint uses Stage 0 + Stage 1 + Stage 4 + Stage 5.
 * **Stage 4 — Breath-Subspace Projection & Bounded CMA-ES ([`transforms.py`](../python/ane_weights/transforms.py), [`cma_es.py`](../python/ane_weights/cma_es.py)):** Collects `h_23` states on speech (`99.20%` variance basis $V_s$) and non-speech triggers, projects `joint.enc.weight` right-orthogonal to the rank-2 non-speech complement $U_\perp$, and refines bounded head DOFs (`|log_s_enc|, |log_s_pred| <= 0.25`, `|d_blank| <= 0.15`) via $(\mu/\mu_w, \lambda)$-CMA-ES gated on disjoint fit/val sets and `GATE_CALIBRATION`.
 * **Stage 5 — Q8 Clipping, 2-Pass Centroid-GPTQ Hybrid Q4 & 3-Bucket CoreML Export ([`gptq.py`](../python/ane_weights/gptq.py), [`parakeet_coreml.py`](../export/parakeet_coreml.py)):**
-  1. `optimize_q8_row_clipping` clips only matrices where all rows pass the `0.04` INT8 relative-L2 ceiling (`q8_outlier_matrices`: `21 -> 19`).
+  1. `optimize_q8_row_clipping` clips only matrices where every row passes the `0.04` INT8 relative-L2 ceiling (reducing post-gauge `q8_outlier_matrices` from `21` to `19`, vs. `20` on the unclipped stock checkpoint in [`docs/ane-hardware.md`](ane-hardware.md)).
   2. Sequential $\Sigma_X$-GPTQ propagates quantized outputs layer-by-layer under `LnGuard.ALL`, updating biases via exact least-squares $\hat{b} = b + (W - \hat{W})\mu$ (`return_biases=True`).
   3. **Shipped default (`parakeet-coreml:q4`):** 2-Pass Alternating Centroid-GPTQ Hybrid Q4 (`--precision q4 --q4-policy hybrid --gptq`) keeps `L{0,1,2,22,23}`, `joint.enc`, and all attention/conv projections in Q8/FP16 while quantizing `L3..L21` `ff1/ff2` to group-32 4-bit LUTs (Pass 1 fits Hessian-weighted centroids; Pass 2 runs exact Cholesky OBC error propagation onto fixed centroids). Paired with Weight-Space Programmed Joint Head Calibration (`apply_hybrid_q4_gptq_head_gauge`, balancing `joint.pred` scale and `?` row/bias), this exports as a single weight-shared **3-bucket `encoder.mlmodelc`** (`T ∈ {32, 64, 112}`, `522.74 MB`, `2,126 / 2,126` `100%` ANE ops) plus validated `F16` `cpu_head.safetensors` (`43.61 MB`, `-50%` vs `F32`).
 
@@ -92,7 +92,7 @@ Parakeet TDT 0.6B v3 is trained on `~660k h` across 25 European languages plus `
 
 **Measured `parakeet-coreml:q4` SNR sweep (`eval quality --snr-sweep`, `131` words/level, batch / live `norm_wer_pct`):** `0.00% / 0.00%` (`25 dB`), `0.76% / 3.05%` (`10 dB`), `3.05% / 7.63%` (`5 dB`), `12.21% / 22.14%` (`0 dB`), `63.36% / 71.76%` (`-5 dB`).
 
-### 6.4 Long-Form Audio
+### 6.1 Long-Form Audio
 
 Because ANE buckets are fixed at `T ∈ {32, 64, 112}` (`<= 8.96 s`, avoiding the `T = 264` SRAM cliff in [`docs/ane-hardware.md`](ane-hardware.md#attention-map-sram-residency-t--112-vs-t--264)), [`Transcriber`](../src/asr/transcriber.cpp) and [`transcribe_long`](../src/asr/long_audio.cpp) cut audio at the quietest `100 ms` window near `8.8 s`. Only cuts landing inside speech (`>= 150 ms` non-silent) trigger a `1.0 s` overlap (`Transcriber::piece_overlap`). Overlapping seams either carry the `12.8 KB` 2-layer TDT LSTM predictor state forward across pieces (`ParakeetBackend::resume` + `join_resumed` in [`common.cpp`](../src/asr/parakeet/common.cpp)) or merge via timestamp-anchored word LCS (`merge_overlap_words`).
 

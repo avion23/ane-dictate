@@ -5,12 +5,6 @@
   <img alt="ane-dictate — Native local live dictation for Apple silicon" src="assets/logo-light.svg" width="380">
 </picture>
 
-[![Release](https://img.shields.io/github/v/tag/avion23/ane-dictate?label=version&style=flat-square&color=111827&labelColor=26282E)](https://github.com/avion23/ane-dictate/tags) [![Platform](https://img.shields.io/badge/macOS-Apple%20silicon%20(arm64)-111827?style=flat-square&logo=apple&logoColor=white&labelColor=26282E)](#quickstart) [![Language](https://img.shields.io/badge/C%2B%2B17-ObjC%2B%2B-111827?style=flat-square&labelColor=26282E)](#architecture) [![Accelerators](https://img.shields.io/badge/ANE%20%2B%20Metal%20MLX-NEON%20SDOT-111827?style=flat-square&labelColor=26282E)](#benchmarks) [![License](https://img.shields.io/badge/license-Apache--2.0-111827?style=flat-square&labelColor=26282E)](LICENSE)
-
-Press **F18** or **Ctrl+Cmd+D** in any macOS app, speak, and stream words at your cursor. **0% GPU by default · Local-only · Zero clipboard touch**
-
-[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [Architecture](#architecture) · [Design](#design--trade-offs) · [ANE Hardware](docs/ane-hardware.md) · [Weight Optimization](docs/weight-optimization.md) · [Configuration](#configuration)
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/hud-preview-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/hud-preview-light.svg">
@@ -20,7 +14,7 @@ Press **F18** or **Ctrl+Cmd+D** in any macOS app, speak, and stream words at you
 
 ---
 
-`ane-dictate` is a native C++17/ObjC++ macOS live-dictation daemon and CLI running **Cohere Transcribe 2.0** (`2.0B` 48-layer stage-chained CoreML ANE & `2.0-nano` 24-layer CoreML ANE, 14 languages) and **Parakeet TDT 0.6B v3** (25 European languages via `LanguageMask`), plus optional **MLX GPU** (`parakeet-mlx`) and **Whistle 80M ANE** (`whistle`). Encoder passes run at **0% Metal GPU** on the Apple Neural Engine (`cohere-coreml`, `parakeet-coreml`, or raw MIL `parakeet-ane`) paired with a NEON INT8 CPU decoder, streaming directly via `CGEventTap` without touching the clipboard.
+`ane-dictate` runs local push-to-talk dictation on the Apple Neural Engine, typing words directly at your macOS cursor with zero GPU usage and without touching the clipboard. Pick **Cohere Transcribe 2.0** (`cohere-coreml`, 14 languages) for maximum accuracy, or **Parakeet TDT 0.6B v3** (`parakeet-coreml`, 25 European languages) for minimal latency and memory footprint.
 
 ## Quickstart
 
@@ -45,17 +39,19 @@ brew services restart ane-dictate                                  # re-run sign
 
 ## Benchmarks
 
-**Apple M4 Max** ([`bench/latency.py`](bench/latency.py) warm medians on `short_en` `5.6 s` / `long_en` `17.9 s`; [`ane-weights eval quality --snr-sweep`](python/ane_weights/eval/quality.py) 67-clip SNR sweep, `1,301` ref words, `0` non-speech insertions):
+Apple M4 Max ([`bench/latency.py`](bench/latency.py) warm medians on `short_en` `5.6 s` / `long_en` `17.9 s`; [`ane-weights eval quality --snr-sweep`](python/ane_weights/eval/quality.py) 67-clip SNR sweep, `1,301` reference words, `0` non-speech insertions):
 
 | Backend | `short_en` (`5.6 s`) | `long_en` (`17.9 s`) | Warm Boot | Peak Footprint | 67-Clip SNR-Sweep OpenASR WER | GPU |
 |---|---:|---:|---:|---:|---:|---|
-| **`cohere-coreml` `2.0B q8`** | **64.85 ms** | **290.5 ms** | **192 ms** | **282 MB** | **4.46%** batch / **6.07%** live | **0%** |
-| **`cohere-coreml` `2.0B q4`** | **99.3 ms** | **295.2 ms** | **194 ms** | **287 MB** | **5.07%** batch | **0%** |
-| **`cohere-coreml` `Nano q4`** | **43.0 ms** | **132.4 ms** | **89 ms** | **178 MB** | **6.38%** batch | **0%** |
-| **`parakeet-coreml` `q4`** *(default)* | **16.6–18.2 ms** | **52.1 ms** | **87–114 ms** | **164–174 MB** | — | **0%** |
-| **`parakeet-ane` `q8`** *(raw MIL)* | **16.5 ms** | **57.1 ms** | `12.1–12.3 s` | `1.42 GB` | — | **0%** |
+| `cohere-coreml` `2.0B q8` | `64.85 ms` | `290.5 ms` | `192 ms` | `282 MB` | `4.46%` batch / `6.07%` live | `0%` |
+| `cohere-coreml` `2.0B q4` | `99.3 ms` | `295.2 ms` | `194 ms` | `287 MB` | `5.07%` batch | `0%` |
+| `cohere-coreml` `Nano q4` | `43.0 ms` | `132.4 ms` | `89 ms` | `178 MB` | `6.38%` batch | `0%` |
+| `parakeet-coreml` `q4` *(default)* | `16.6–18.2 ms` | `52.1 ms` | `87–114 ms` | `164–174 MB` | — | `0%` |
+| `parakeet-ane` `q8` *(raw MIL)* | `16.5 ms` | `57.1 ms` | `12.1–12.3 s` | `1.42 GB` | — | `0%` |
 | `parakeet-mlx` `q8` | `15.9–20.3 ms` | `53.4 ms` | `0.29 s` | `1.26 GB` | — | Metal |
-| `whistle` *(80M ANE)* | `17.1 ms` | `58.5 ms` | `17.8 s` | `245 MB` | — | **0%** |
+| `whistle` *(80M ANE)* | `17.1 ms` | `58.5 ms` | `17.8 s` | `245 MB` | — | `0%` |
+
+`—` indicates backends not run on the 67-clip Cohere SNR-sweep suite; see [`docs/weight-optimization.md`](docs/weight-optimization.md) for Parakeet corpus and SNR-sweep WERs (`1.93%` OpenASR WER on `librispeech-clean`).
 
 <details>
 <summary><strong>Reproduce benchmarks</strong></summary>
@@ -71,31 +67,18 @@ uv run ane-weights eval multilingual --backend parakeet-coreml --precision q4
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    CA["CoreAudio (16 kHz / 16 ms)"] --> LS["LiveStream (80 ms tick + VAD)"] --> ANE["CoreML/MIL ANE Encoder"] --> DEC["NEON Decoder (INT8)"] --> LA["LocalAgreement-2 Commit"] --> OUT["CGEventTap / HUD"]
-```
+Dependencies flow strictly downward across three module layers:
 
-Strict downward CMake DAG (`core -> ane -> asr -> {ffi, platform -> daemon -> cli}`, enforced by [`tests/python/test_coding_rules.py`](tests/python/test_coding_rules.py)):
-
-| Path | Target(s) | Responsibility | External dependencies |
-|---|---|---|---|
-| `src/cli/` | `ane-dictate` | CLI parser, SHA-256 model downloader, composition root | Foundation, Network |
-| `src/daemon/` | `dictate_daemon` | Unix socket protocol, `kqueue` reactor, `DaemonSessionFSM` | — |
-| `src/platform/` | `dictate_platform` | CoreAudio capture, `CGEventTap` hotkeys/typing, Liquid Glass HUD | AppKit, AudioToolbox; no ML |
-| `src/ffi/` | `dictate_ffi` | Pure C99/C11 Hourglass ABI (`dictate_ffi.h`) over `core/` + `asr/` | CoreML (via `asr/`) |
-| `src/asr/` | `dictate_asr`, `dictate_cohere_*`, `dictate_parakeet_*`, `dictate_whistle`, `dictate_int8` | Transcriber factory, quiet-point chunking, Cohere/Parakeet/Whistle runtimes, NEON SDOT INT8 GEMV | CoreML, `ane-native`, MLX, Accelerate |
-| `src/ane/` | `dictate_ane_io`, `dictate_ane_ir` | Portable binary16 & `SafetensorsFile` (`io`); MIL 1.3 IR & `MILBlob v2` (`ir`) | Accelerate (`ir` only) |
-| `src/core/` | `dictate_core` | Domain types, WAV/VAD, config, wait-free `SpscQueue`, `LiveStream` FSM | C++17 stdlib only |
-
-[`src/ffi/dictate_ffi.h`](src/ffi/dictate_ffi.h) with `ANE_DICTATE_COREML_ONLY=1` provides a C11/CoreML embeddable library for macOS/iOS callers with zero private `_ANE*` symbols. Guides: [`CODING_RULES.md`](CODING_RULES.md) · [`src/core/`](src/core/README.md) · [`src/ane/`](src/ane/README.md) · [`src/asr/`](src/asr/README.md) · [`src/daemon/`](src/daemon/README.md) · [`bench/`](bench/README.md) · [`python/ane_weights/`](python/ane_weights/README.md).
+- **Core & ANE primitives ([`src/core/`](src/core/README.md), [`src/ane/`](src/ane/README.md)):** Pure C++17 streaming FSM, wait-free audio rings, and portable binary16/`MILBlob` tensor I/O with zero upward framework dependencies.
+- **ASR runtimes & macOS adapters ([`src/asr/`](src/asr/README.md), [`src/daemon/`](src/daemon/README.md)):** Single-owner `Transcriber` backends (`CoreML`, raw MIL, `MLX`, `Whistle`) and NEON INT8 decoders driven by a lock-free `kqueue` daemon, CoreAudio capture, `CGEventTap`, and HUD (`src/platform/` -> `src/cli/`).
+- **Embeddable C FFI & invariants ([`src/ffi/dictate_ffi.h`](src/ffi/dictate_ffi.h), [`CODING_RULES.md`](CODING_RULES.md)):** Building with `ANE_DICTATE_COREML_ONLY=1` produces a pure C11/CoreML library for macOS and iOS host apps; mechanical layer rules and tooling docs live in [`CODING_RULES.md`](CODING_RULES.md), [`bench/`](bench/README.md), and [`python/ane_weights/`](python/ane_weights/README.md).
 
 ## Design & Trade-offs
 
-- **CoreML ANE default vs. raw MIL vs. MLX ([`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)):** Public `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`) places 100% of encoder ops on ANE (`2,126/2,126` Parakeet `q4`; `5,439/5,439` Cohere `2.0B`) while `aned` keeps weights out of caller RSS (`164–287 MB` vs. `1.42 GB` for in-memory MIL).
-- **Fixed-point ANE numerics ([`docs/ane-hardware.md`](docs/ane-hardware.md)):** M2+ ANE accumulates products in a 32-bit signed fixed-point unit that latches sticky `±Inf` at `±32,768`; peak-guarded `LayerNorm`/`RMSNorm`, `tanh`-based activations, and selective `FP16`/`W4_LUT`/`Q8` tiering keep every stage overflow-free.
-- **Bounded-bucket chunking & adaptive overlap ([`docs/weight-optimization.md`](docs/weight-optimization.md)):** Weight-shared `T ∈ {32, 64, 112}` buckets stay inside on-chip SRAM (avoiding the `T = 264` spill cliff), while `transcribe` cuts long audio at quiet `100 ms` windows near `8.8 s` with `1.0 s` speech overlap merged by timestamped word LCS.
-- **Wait-free streaming & P-core L2 NEON decoders:** `LiveStream` gates pauses to `0%` ANE duty cycle (`-60 dBFS` VAD, append-only `LocalAgreement-2`) while autoregressive decoders run per-row INT8 (`vdotq_s32`) on P-cores with zero mutexes across the audio/daemon path.
+- **Public CoreML ANE by default ([`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)):** `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`) places the entire encoder on the ANE while `aned` keeps weights out of caller RSS (`164–287 MB` vs. `1.42 GB` for in-memory MIL).
+- **Overflow-safe ANE numerics ([`docs/ane-hardware.md`](docs/ane-hardware.md)):** M2+ ANE MACs accumulate in 32-bit signed fixed point that latches sticky `±Inf` at half of FP16 max; peak-guarded norms, `tanh`-based activations, and selective `FP16`/`Q8`/`W4_LUT` tiering prevent saturation across stages.
+- **SRAM-bounded chunking & overlap ([`docs/weight-optimization.md`](docs/weight-optimization.md)):** Fixed `T ∈ {32, 64, 112}` buckets keep attention maps inside on-chip SRAM without DRAM spills, while long-audio transcription cuts near quiet windows and merges speech seams via timestamped word LCS.
+- **Lock-free streaming & P-core decoding:** `LiveStream` gates silent pauses to `0%` ANE duty cycle using append-only `LocalAgreement-2`, while autoregressive decoders run INT8 on P-core L2 NEON with zero mutexes across the audio and daemon paths.
 
 ## Configuration
 

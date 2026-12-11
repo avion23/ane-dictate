@@ -203,7 +203,7 @@ Because Conformer residual streams regularly carry channel activations from `100
 
 #### Solution: Scale-Invariant `0.25`-Peak Guarded LayerNorm
 
-Implemented in `MilFunc::layer_norm` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `peak_guarded_ln` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)):
+Implemented in `MilFunc::layer_norm` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `layer_norm` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)):
 
 $$
 \text{scale} = \max\Big(0.25 \cdot \max_c \lvert x_c \rvert,\; \operatorname{fp16}(1.0)\Big), \qquad x_{\text{safe}} = \frac{x}{\text{scale}}, \qquad \varepsilon = \operatorname{fp16}(6.10352 \times 10^{-5}) = 2^{-14}
@@ -244,8 +244,8 @@ Because both probes produce identical scaled products `w * x` yet only `s = 0.01
 
 Both `load_ane` / `add_linear` ([`parakeet_ane.cpp`](../src/asr/parakeet/parakeet_ane.cpp)) and `compress_model` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
 
-1. **Mandatory FP16 promotion (`force_fp16` in `parakeet_ane.cpp`):** `L0.att_out`, `L0.pw2`, `L1.pw2`, and `L2.pw2`.
-2. **Row-wise relative-L2 outlier guard (`Q8_OUTLIER_REL_L2 = 0.04`):** Any linear/pointwise matrix whose worst output-row INT8 quantization error $\max_r \frac{\lVert W_r - \hat{W}_r \rVert_2}{\lVert W_r \rVert_2 + \epsilon} > 4\%$ stays in FP16. On Parakeet TDT 0.6B v3 (`model.safetensors`), this promotes exactly **20 matrices**:
+1. **Mandatory FP16 promotion (`quantize=false` in `blob.add_linear`, `parakeet_ane.cpp`):** `L0.att_out`, `L0.pw2`, `L1.pw2`, and `L2.pw2`.
+2. **Row-wise relative-L2 outlier guard (`Q8_OUTLIER_REL_L2 = 0.04`):** Any linear/pointwise matrix whose worst output-row INT8 quantization error $\max_r \frac{\lVert W_r - \hat{W}_r \rVert_2}{\lVert W_r \rVert_2 + \epsilon} > 4\%$ stays in FP16. On the stock unclipped Parakeet TDT 0.6B v3 checkpoint (`model.safetensors`), this promotes **20 matrices** (after Stage 1 algebraic gauges and Stage 5 Q8 row clipping in [`docs/weight-optimization.md`](weight-optimization.md), `q8_outlier_matrices` drops from `21` to `19`):
    `L0.ff1_up`, `L0.ff1_down`, `L0.pw2`, `L0.ff2_up`, `L0.ff2_down`, `L1.ff1_down`, `L6.ff2_up`, `L8.ff2_up`, `L9.ff2_up`, `L11.pw2`, `L12.ff1_down`, `L13.ff1_down`, `L13.pw1`, `L15.ff1_down`, `L20.ff2_down`, `L21.ff1_down`, `L22.ff1_down`, `L22.ff2_up`, `L22.ff2_down`, `L23.ff1_down`.
 3. **CoreML `q4` safeguards (`parakeet_coreml.py`):** Per-grouped-channel k-means `uint4` (`group_size = 32`) excludes sensitive edge/projection blocks (`l0_*`, `l22_*`, `l23_*`, `enc` kept in `q8`/`fp16`) and promotes heavy-tailed matrices with `Q4_OUTLIER_UNI_REL > 2.0` (`max(rel_l2 / uniform_rel_l2)`) to `q8`/`fp16`.
 * **Measured post-fix result:** Across all remaining Q8 layers, the worst-case Stage 2 partial sum drops to **`11,925.9 << 32,768`** (`L23`), yielding **`0` sticky-`Inf` events** across all clips.
@@ -348,8 +348,6 @@ Because ANE firmware arbitrates requests across system-wide clients using 8 hard
 
 ## 6. Reproducing Audits Locally & References
 
-Unit tests and CLI entrypoints below were verified in this workspace via `uv run`:
-
 ### 6.1 Unit Tests for M2+ Bit-Exact Oracle & Silicon Cliffs
 
 Runs deterministic verification of Rules 1–5 (cancellation, ties-away-from-zero rounding, sticky `32,768` latch, denormal exponent retention / `Ea + Eb < -16` drop, and the `K=1024, s=0.01, x=100` Q8 overflow probe):
@@ -374,7 +372,9 @@ uv run ane-weights audit-ane \
 
 ### 6.3 CoreML ANE Bundle Export & `MLComputePlan` Inspection
 
-Exports one CoreML encoder (`q8` or `q4`) that takes `T ∈ {32, 64, 112}` as enumerated shapes, runs `coremlcompiler`, and verifies `100%` ANE placement via `MLComputePlan`. An ML Program allows enumerated shapes on one input only, so the features and the two masks travel as the channels of a single `packed` input `[1, 1026, 1, T]`; the `T = 32` and `T = 64` relative-position tables are the middle slices of the `T = 112` table cut out by the input length. The backend loads the model once per length: one instance switched between lengths recompiles on every switch (`~35 ms` on M4 Max against a `13 ms` pass). On iOS it loads the large bucket alone (`CoreMLBuckets::large_only`), from `encoder_t112.mlmodelc` where the bundle has one: the first load of a model compiles it for the ANE, one model at a time (`~6.5 s` and `650 MB` in `ANECompilerService` per fixed-shape `q8` model on M4 Max), so the first start is `7.0 s` for `encoder_t112` alone against `12.5–13.5 s` for separate models or for the shared model, which is compiled for all buckets in any case; short windows then cost a `12 ms` pass instead of `6 ms`. `--buckets separate` writes the fixed-shape models `encoder_t32`, `encoder_t64`, and `encoder_t112` instead.
+- **Shared enumerated-shape export (default):** Exports one `encoder.mlmodelc` (`q8` or `q4`) over `T ∈ {32, 64, 112}`, compiles via `coremlcompiler`, and verifies `100%` ANE placement with `MLComputePlan`. Because ML Programs allow enumerated shapes on only one input, features and both masks pack into `[1, 1026, 1, T]`, while `T = 32` and `T = 64` slice the middle of the `T = 112` relative-position table.
+- **Per-bucket loading & iOS policy:** On macOS, the runtime loads one instance per bucket length because switching one instance across shapes triggers a `~35 ms` recompile against a `13 ms` pass. On iOS, `CoreMLBuckets::large_only` loads `T = 112` alone (`encoder_t112.mlmodelc` when present) to halve cold `ANECompilerService` compile time (`~7.0 s` vs. `12.5–13.5 s`, `~650 MB` peak per fixed-shape `q8` model on M4 Max), trading `6 ms` short-window passes for `12 ms`.
+- **Separate fixed-shape export:** Pass `--buckets separate` to emit `encoder_t32`, `encoder_t64`, and `encoder_t112` individually.
 
 ```sh
 uv run --python 3.12 --script export/parakeet_coreml.py \
