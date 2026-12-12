@@ -2,8 +2,10 @@
 
 #include "asr/transcriber.hpp"
 #include "core/audio_io.hpp"
+#include "core/diag_trace.hpp"
 #include "core/spsc_queue.hpp"
 #include "core/stream.hpp"
+#include "core/voice_commands.hpp"
 #include "daemon/ipc.hpp"
 #include "daemon/session_fsm.hpp"
 #include "platform/hud.hpp"
@@ -61,8 +63,46 @@ Language language_or(std::string_view code, Language fallback) {
     return *language;
 }
 
+constexpr int32_t clamp_i32(size_t v) noexcept {
+    constexpr size_t kMax = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    return v > kMax ? std::numeric_limits<int32_t>::max() : static_cast<int32_t>(v);
+}
+
+int32_t clamp_ms_i32(double ms) noexcept {
+    if (!(ms > 0.0))
+        return 0;
+    if (ms >= double(std::numeric_limits<int32_t>::max()))
+        return std::numeric_limits<int32_t>::max();
+    return static_cast<int32_t>(ms + 0.5);
+}
+
+std::string_view pass_diag_tag(LiveStream::Pass pass) noexcept {
+    switch (pass) {
+    case LiveStream::Pass::tick:
+        return "tick";
+    case LiveStream::Pass::long_cut:
+        return "long_cut";
+    case LiveStream::Pass::finish:
+        return "finish";
+    }
+    return "unknown";
+}
+
+// Collapses pretty-printed JSON whitespace to a single wire line while preserving RFC 8259 validity
+// (all newlines inside JSON strings are already escaped as "\\n" by format_diag_trace_json).
+std::string compact_single_line_json(std::string json) {
+    for (char &c : json) {
+        if (c == '\n' || c == '\r')
+            c = ' ';
+    }
+    while (!json.empty() && json.back() == ' ')
+        json.pop_back();
+    return json;
+}
+
 // Single-owner model + recorder + FSM state; mutated exclusively on EngineActor's thread.
-// `state_mirror_` publishes atomic state transitions so STATUS and hotkey cancel checks remain wait-free.
+// `state_mirror_` publishes atomic state transitions and `diag_trace_` records wait-free operational
+// telemetry so STATUS, TRACE, and hotkey cancel checks remain strictly lock-free.
 struct Engine {
     Transcriber &transcriber;
     Recorder &recorder;
@@ -72,10 +112,18 @@ struct Engine {
   private:
     DaemonSessionFSM fsm_;
     std::atomic<SessionState> state_mirror_{SessionState::idle};
+    DiagTraceRing<256> diag_trace_;
 
   public:
     Engine(Transcriber &t, Recorder &r, Language lang, std::string vocab = {})
         : transcriber(t), recorder(r), language(lang), vocab_path(std::move(vocab)) {}
+
+    void record_diag(DiagKind kind, int32_t arg0 = 0, int32_t arg1 = 0, std::string_view tag = {},
+                     uint8_t flags = 0) noexcept {
+        diag_trace_.record(diag_monotonic_us(), kind, arg0, arg1, tag, flags);
+    }
+
+    std::string diag_trace_json() const { return compact_single_line_json(diag_trace_.format_json()); }
 
     SessionEffects transition(SessionEvent event) {
         const auto fx = fsm_.transition(event);
@@ -102,6 +150,9 @@ struct Engine {
     std::string transcribe(const std::vector<float> &samples, Language lang, const char *source) {
         const auto t = Clock::now();
         auto text = transcriber(samples, lang);
+        const double elapsed_ms = ms_since(t);
+        record_diag(DiagKind::asr_eval, clamp_ms_i32(elapsed_ms), clamp_i32((samples.size() * 1000u) / sample_rate),
+                    source ? std::string_view(source) : std::string_view("batch"));
         log_pass(source, samples.size(), t);
         return text;
     }
@@ -110,6 +161,9 @@ struct Engine {
     std::vector<Word> live_words(const std::vector<float> &samples, LiveStream::Pass pass) {
         const auto t = Clock::now();
         auto words = transcriber.words(samples, language);
+        const double elapsed_ms = ms_since(t);
+        record_diag(DiagKind::asr_eval, clamp_ms_i32(elapsed_ms), clamp_i32((samples.size() * 1000u) / sample_rate),
+                    pass_diag_tag(pass), static_cast<uint8_t>(pass));
         switch (pass) {
         case LiveStream::Pass::tick:
             break;
@@ -180,29 +234,57 @@ class EngineActor {
     Engine &engine_;
     Hud *hud_ = nullptr;
     const size_t max_samples_;
-    bool untrusted_logged_ = false; // actor thread only
+    const bool voice_commands_;
+    bool untrusted_logged_ = false;  // actor thread only
+    size_t socket_start_dropped_ = 0; // actor thread only
+    VoiceCommandProcessor voice_cmd_; // actor thread only
     std::shared_ptr<WakeSignal> wake_;
     std::shared_ptr<HotkeyMailbox> mailbox_;
     SpscRing<SocketCall *, 3> socket_queue_;
     std::thread thread_;
 
-    bool type(const std::string &text) {
+    struct EmitResult {
+        bool ok = true;
+        VoiceEditAction action{};
+    };
+
+    EmitResult emit_live_text(const std::string &text) {
         if (text.empty() || mailbox_->cancelled() || !engine_.is_live())
-            return true;
-        if (accessibility_trusted()) {
-            type_text(text);
-            return true;
+            return {};
+        if (!accessibility_trusted()) {
+            if (hud_ && engine_.is_live())
+                hud_->set(HudState::error, {{}, "Allow Accessibility in Settings"});
+            if (!std::exchange(untrusted_logged_, true)) {
+                engine_.record_diag(DiagKind::warning, 0, 0, "ax_untrusted");
+                prompt_accessibility();
+                std::fprintf(stderr,
+                             "ane-dictate: cannot type: allow %s in System Settings -> Privacy & Security -> "
+                             "Accessibility (dictated text is dropped until then)\n",
+                             executable_path().c_str());
+            }
+            return {false, {}};
         }
-        if (hud_ && engine_.is_live())
-            hud_->set(HudState::error, {{}, "Allow Accessibility in Settings"});
-        if (!std::exchange(untrusted_logged_, true)) {
-            prompt_accessibility();
-            std::fprintf(stderr,
-                         "ane-dictate: cannot type: allow %s in System Settings -> Privacy & Security -> "
-                         "Accessibility (dictated text is dropped until then)\n",
-                         executable_path().c_str());
+        VoiceEditAction action = voice_cmd_.process(text, voice_commands_);
+        if (action.erase_utf8_chars > 0)
+            erase_chars(action.erase_utf8_chars);
+        if (!action.insert_text.empty())
+            type_text(action.insert_text);
+        return {true, std::move(action)};
+    }
+
+    void record_audio_health(size_t &last_dropped, size_t &last_recoveries) noexcept {
+        const size_t cur_dropped = engine_.recorder.dropped_samples();
+        if (cur_dropped > last_dropped) {
+            engine_.record_diag(DiagKind::mic_drop, clamp_i32(cur_dropped - last_dropped), clamp_i32(cur_dropped),
+                                "spsc_ring");
+            last_dropped = cur_dropped;
         }
-        return false;
+        const size_t cur_rec = engine_.recorder.recovery_count();
+        if (cur_rec > last_recoveries) {
+            engine_.record_diag(DiagKind::route_change, clamp_i32(cur_rec - last_recoveries), clamp_i32(cur_rec),
+                                "coreaudio");
+            last_recoveries = cur_rec;
+        }
     }
 
     static size_t count_words(const std::string &text, size_t before) {
@@ -219,9 +301,13 @@ class EngineActor {
             if (!fx.accepted)
                 throw std::runtime_error(std::string(fx.error));
             try {
-                if (fx.start_socket)
+                if (fx.start_socket) {
+                    socket_start_dropped_ = engine_.recorder.dropped_samples();
                     engine_.recorder.start(SampleWindow::Mode::unbounded);
+                    engine_.record_diag(DiagKind::mic_start, clamp_i32(sample_rate), 0, "socket");
+                }
             } catch (...) {
+                engine_.record_diag(DiagKind::error, 0, 0, "mic_start_failed");
                 (void)engine_.transition(SessionEvent::abort);
                 throw;
             }
@@ -232,7 +318,15 @@ class EngineActor {
             if (!fx.accepted)
                 throw std::runtime_error(std::string(fx.error));
             const auto samples = fx.stop_socket ? engine_.recorder.stop() : std::vector<float>{};
-            if (is_silent(samples)) {
+            const size_t cur_dropped = engine_.recorder.dropped_samples();
+            if (cur_dropped > socket_start_dropped_) {
+                engine_.record_diag(DiagKind::mic_drop, clamp_i32(cur_dropped - socket_start_dropped_),
+                                    clamp_i32(cur_dropped), "spsc_ring");
+                socket_start_dropped_ = cur_dropped;
+            }
+            const bool silent = is_silent(samples);
+            engine_.record_diag(DiagKind::mic_stop, clamp_i32(samples.size()), silent ? 1 : 0, "socket");
+            if (silent) {
                 std::fprintf(stderr, "ane-dictate: dictation %.2f s: no speech\n",
                              double(samples.size()) / sample_rate);
                 return "OK";
@@ -241,8 +335,10 @@ class EngineActor {
         }
         case SocketCall::Kind::abort: {
             const auto fx = engine_.transition(SessionEvent::abort);
-            if (fx.abort_all)
+            if (fx.abort_all) {
                 engine_.recorder.abort();
+                engine_.record_diag(DiagKind::mic_stop, 0, 0, "abort");
+            }
             if (hud_) {
                 if (fx.hud_set)
                     hud_->set(*fx.hud_set);
@@ -269,6 +365,7 @@ class EngineActor {
             try {
                 call->reply = handle_socket_call(*call);
             } catch (...) {
+                engine_.record_diag(DiagKind::error, static_cast<int32_t>(call->kind), 0, "socket_call_error");
                 call->error = std::current_exception();
             }
             call->done.signal();
@@ -281,6 +378,7 @@ class EngineActor {
             return;
         if (fx.abort_all)
             engine_.recorder.abort();
+        engine_.record_diag(DiagKind::mic_stop, 0, 0, error_msg.empty() ? "live_cancel" : "live_error");
         if (hud_) {
             if (!error_msg.empty())
                 hud_->set(HudState::error, {{}, error_msg});
@@ -292,7 +390,7 @@ class EngineActor {
         std::fputs("ane-dictate: live dictation cancelled\n", stderr);
     }
 
-    void finish(LiveStream &stream, size_t typed_words) {
+    void finish(LiveStream &stream, size_t typed_words, size_t &last_dropped, size_t &last_recoveries) {
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
             return cancel();
@@ -318,6 +416,7 @@ class EngineActor {
             tail = std::move(slice.samples);
             total_samples = slice.end;
             peak = engine_.recorder.peak();
+            record_audio_health(last_dropped, last_recoveries);
         }
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
@@ -339,18 +438,25 @@ class EngineActor {
         }
         if (!engine_.is_live())
             return;
-        const bool typed = type(emitted);
+        const EmitResult typed = emit_live_text(emitted);
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
             return cancel();
         }
-        if (typed)
-            typed_words += count_words(emitted, typed_words);
+        size_t delta_words = 0;
+        if (typed.ok) {
+            delta_words = count_words(typed.action.insert_text, typed_words);
+            typed_words += delta_words;
+        }
+        engine_.record_diag(DiagKind::final_flush, clamp_i32(delta_words),
+                            clamp_i32((total_samples * 1000u) / sample_rate),
+                            voice_command_name(typed.action.command), typed.ok ? 1u : 0u);
+        engine_.record_diag(DiagKind::mic_stop, clamp_i32(total_samples), clamp_i32(typed_words), "live");
         const SessionEffects end_fx = engine_.transition(SessionEvent::live_finish_complete);
         if (!end_fx.accepted)
             return;
         if (hud_) {
-            if (typed && end_fx.hud_set) // otherwise the Accessibility error stays on show
+            if (typed.ok && end_fx.hud_set) // otherwise the Accessibility error stays on show
                 hud_->set(*end_fx.hud_set);
             if (end_fx.hud_session_active)
                 hud_->set_session_active(*end_fx.hud_session_active);
@@ -373,10 +479,16 @@ class EngineActor {
             if (fx.hud_set)
                 hud_->set(*fx.hud_set);
         }
+        size_t last_dropped = engine_.recorder.dropped_samples();
+        size_t last_recoveries = 0;
         try {
-            if (fx.start_live)
+            if (fx.start_live) {
                 engine_.recorder.start(SampleWindow::Mode::sliding_window);
+                last_recoveries = engine_.recorder.recovery_count();
+                engine_.record_diag(DiagKind::mic_start, clamp_i32(sample_rate), 1, "live");
+            }
         } catch (const std::exception &e) {
+            engine_.record_diag(DiagKind::error, 0, 0, "mic_start_failed");
             (void)engine_.transition(SessionEvent::abort);
             if (hud_) {
                 hud_->set_session_active(false);
@@ -387,6 +499,7 @@ class EngineActor {
         }
         std::fputs("ane-dictate: live dictation started\n", stderr);
         LiveStream stream;
+        voice_cmd_.reset();
         size_t typed_words = 0;
         untrusted_logged_ = false;
         bool zero_mic_logged = false;
@@ -404,7 +517,7 @@ class EngineActor {
             case HotkeyRequest::cancel:
                 return cancel();
             case HotkeyRequest::toggle:
-                return finish(stream, typed_words);
+                return finish(stream, typed_words, last_dropped, last_recoveries);
             case HotkeyRequest::none:
                 break;
             }
@@ -413,18 +526,20 @@ class EngineActor {
                 return;
             }
             const auto slice = engine_.recorder.slice_from(stream.offset());
+            record_audio_health(last_dropped, last_recoveries);
             const size_t total_samples = slice.end;
             if (slice.start > stream.offset())
                 stream.rebase(slice.start);
             if (max_samples_ && total_samples >= max_samples_) {
                 std::fprintf(stderr, "ane-dictate: live dictation reached the max_minutes limit (%zu min)\n",
                              max_samples_ / (60 * sample_rate));
-                return finish(stream, typed_words);
+                return finish(stream, typed_words, last_dropped, last_recoveries);
             }
             wake_at = LiveStream::next_tick_sample(wake_at, total_samples);
             const bool stalled = wake == Recorder::Wake::timeout || wake == Recorder::Wake::stopped;
             const bool zero_mic = !stalled && total_samples >= sample_rate * 3 / 2 && engine_.recorder.peak() == 0.f;
             if (stalled) {
+                engine_.record_diag(DiagKind::error, clamp_i32(total_samples), 0, "mic_stalled");
                 std::fputs("ane-dictate: live dictation cancelled: microphone stopped producing audio\n", stderr);
                 return cancel("Microphone stopped");
             }
@@ -432,6 +547,7 @@ class EngineActor {
                 engine_.recorder.discard_before(total_samples > sample_rate ? total_samples - sample_rate : 0);
                 if (!zero_mic_logged) {
                     zero_mic_logged = true;
+                    engine_.record_diag(DiagKind::warning, clamp_i32(total_samples), 0, "zero_mic");
                     std::fprintf(stderr,
                                  "ane-dictate: microphone produced all-zero audio; allow %s in System Settings -> "
                                  "Privacy & Security -> Microphone\n",
@@ -447,11 +563,18 @@ class EngineActor {
             // Everything before the window is transcribed and typed; this is what keeps an unlimited
             // session's memory at the size of its window.
             engine_.recorder.discard_before(stream.offset());
-            if (!type(text)) {
+            const EmitResult typed = emit_live_text(text);
+            if (!typed.ok) {
                 shown.reset(); // the error is on show; draw the words again once there is something new
                 continue;
             }
-            typed_words += count_words(text, typed_words);
+            if (!text.empty()) {
+                const size_t delta_words = count_words(typed.action.insert_text, typed_words);
+                typed_words += delta_words;
+                engine_.record_diag(DiagKind::word_commit, clamp_i32(delta_words),
+                                    clamp_i32(typed.action.erase_utf8_chars),
+                                    voice_command_name(typed.action.command), 1u);
+            }
             if (hud_ && !mailbox_->cancelled() && engine_.session_state() == SessionState::live_active) {
                 auto snapshot = stream.hud_snapshot();
                 if (!shown || !(*shown == snapshot)) {
@@ -477,6 +600,7 @@ class EngineActor {
                 try {
                     session();
                 } catch (const std::exception &e) {
+                    engine_.record_diag(DiagKind::error, 0, 0, "live_exception");
                     std::fprintf(stderr, "ane-dictate: live dictation failed: %s\n", e.what());
                     cancel();
                 }
@@ -503,9 +627,9 @@ class EngineActor {
     }
 
   public:
-    EngineActor(Engine &engine, Hud *hud, size_t max_samples, std::shared_ptr<WakeSignal> wake)
-        : engine_(engine), hud_(hud), max_samples_(max_samples), wake_(std::move(wake)),
-          mailbox_(std::make_shared<HotkeyMailbox>(wake_)), thread_([this] { run(); }) {}
+    EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands, std::shared_ptr<WakeSignal> wake)
+        : engine_(engine), hud_(hud), max_samples_(max_samples), voice_commands_(voice_commands),
+          wake_(std::move(wake)), mailbox_(std::make_shared<HotkeyMailbox>(wake_)), thread_([this] { run(); }) {}
 
     EngineActor(const EngineActor &) = delete;
     EngineActor &operator=(const EngineActor &) = delete;
@@ -550,6 +674,8 @@ struct Daemon {
                 status += " (waiting for Accessibility)";
             return status;
         }
+        if (command == "TRACE" || command == "trace")
+            return "OK " + engine.diag_trace_json();
         if (command == "TRANSCRIBE") {
             // The path may contain spaces; a trailing word is a language only if it names one.
             auto path = rest;
@@ -603,7 +729,8 @@ void serve(const ServeOptions &options) {
     transcriber->set_active_languages(options.active_languages);
     if (!options.vocab.empty())
         transcriber->set_vocab(options.vocab);
-    std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), ms_since(t));
+    const double load_ms = ms_since(t);
+    std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), load_ms);
     auto wake = std::make_shared<WakeSignal>();
     Recorder recorder(wake);
     Listener listener(options.socket);
@@ -620,6 +747,8 @@ void serve(const ServeOptions &options) {
     }
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
     Engine engine{*transcriber, recorder, options.language, options.vocab};
+    engine.record_diag(DiagKind::engine_load, clamp_ms_i32(load_ms), options.precision == Precision::q8 ? 8 : 4,
+                       "cohere_coreml");
     const auto run_server = [&](Daemon &daemon) {
         ClientReactor reactor(events.get(), listener.fd(),
                               [&](std::string_view line) { return daemon.handle(line); });
@@ -658,7 +787,8 @@ void serve(const ServeOptions &options) {
         }
     };
     if (!options.hotkeys) {
-        EngineActor actor(engine, nullptr, size_t(options.max_minutes) * 60 * sample_rate, wake);
+        EngineActor actor(engine, nullptr, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
+                          wake);
         Daemon daemon{engine, actor};
         run_server(daemon);
         return;
@@ -678,7 +808,7 @@ void serve(const ServeOptions &options) {
                 static_cast<Hud *>(ctx)->set_level(rms);
         },
         &hud);
-    EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, wake);
+    EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands, wake);
     Hotkeys hotkeys([mailbox = actor.mailbox(), &engine](Hotkey key) {
         switch (key) {
         case Hotkey::toggle:

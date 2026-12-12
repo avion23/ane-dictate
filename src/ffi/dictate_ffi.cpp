@@ -4,10 +4,12 @@
 #include "asr/cohere/cohere_coreml.hpp"
 #include "asr/transcriber.hpp"
 #include "core/audio_io.hpp"
+#include "core/diag_trace.hpp"
 #include "core/sample_window.hpp"
 #include "core/spsc_queue.hpp"
 #include "core/stream.hpp"
 #include "core/types.hpp"
+#include "core/voice_commands.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -97,7 +99,61 @@ bool dir_contains_uncompiled_mlpackage(const std::string &directory, Precision p
 
 void release_malloc_pages() noexcept { malloc_zone_pressure_relief(nullptr, 0); }
 
+constexpr DiagKind to_diag_kind(dictate_diag_kind_c kind) noexcept DICTATE_NONBLOCKING {
+    switch (kind) {
+    case DICTATE_DIAG_NONE:
+        return DiagKind::none;
+    case DICTATE_DIAG_MIC_START:
+        return DiagKind::mic_start;
+    case DICTATE_DIAG_MIC_STOP:
+        return DiagKind::mic_stop;
+    case DICTATE_DIAG_MIC_DROP:
+        return DiagKind::mic_drop;
+    case DICTATE_DIAG_ROUTE_CHANGE:
+        return DiagKind::route_change;
+    case DICTATE_DIAG_ASR_EVAL:
+        return DiagKind::asr_eval;
+    case DICTATE_DIAG_WORD_COMMIT:
+        return DiagKind::word_commit;
+    case DICTATE_DIAG_FINAL_FLUSH:
+        return DiagKind::final_flush;
+    case DICTATE_DIAG_ENGINE_LOAD:
+        return DiagKind::engine_load;
+    case DICTATE_DIAG_WARNING:
+        return DiagKind::warning;
+    case DICTATE_DIAG_ERROR:
+        return DiagKind::error;
+    }
+    return DiagKind::none;
+}
+
+constexpr dictate_voice_cmd_kind_c to_c_voice_cmd_kind(VoiceCommandKind kind) noexcept {
+    switch (kind) {
+    case VoiceCommandKind::none:
+        return DICTATE_VOICE_CMD_NONE;
+    case VoiceCommandKind::new_line:
+        return DICTATE_VOICE_CMD_NEW_LINE;
+    case VoiceCommandKind::new_paragraph:
+        return DICTATE_VOICE_CMD_NEW_PARAGRAPH;
+    case VoiceCommandKind::scratch_that:
+        return DICTATE_VOICE_CMD_SCRATCH_THAT;
+    case VoiceCommandKind::undo_sentence:
+        return DICTATE_VOICE_CMD_UNDO_SENTENCE;
+    }
+    return DICTATE_VOICE_CMD_NONE;
+}
+
 } // namespace
+
+struct dictate_diag_trace_c {
+    DiagTraceRing<256> ring;
+};
+static_assert(alignof(dictate_diag_trace_c) >= 128,
+              "dictate_diag_trace_c must preserve 128 B cache-line alignment");
+
+struct dictate_voice_cmd_c {
+    VoiceCommandProcessor processor;
+};
 
 struct dictate_poll_gate_c {
     std::atomic<uint64_t> state{0};
@@ -824,6 +880,76 @@ void dictate_visit_stale_ios_entries(const char *bundle_dir, dictate_entry_visit
     for (const auto &entry : stale_ios_bundle_entries(bundle_dir)) {
         visitor(entry.c_str(), ctx);
     }
+}
+
+dictate_diag_trace_c *dictate_diag_trace_create(void) { return new (std::nothrow) dictate_diag_trace_c(); }
+void dictate_diag_trace_destroy(dictate_diag_trace_c *trace) { delete trace; }
+
+void dictate_diag_trace_record(dictate_diag_trace_c *trace, uint64_t timestamp_us, dictate_diag_kind_c kind,
+                               int32_t arg0, int32_t arg1, const char *tag, uint8_t flags) DICTATE_NONBLOCKING {
+    if (!trace)
+        return;
+    size_t tag_len = 0;
+    if (tag) {
+        while (tag_len < 31u && tag[tag_len] != '\0')
+            ++tag_len;
+    }
+    trace->ring.record(timestamp_us, to_diag_kind(kind), arg0, arg1,
+                       tag ? std::string_view(tag, tag_len) : std::string_view{}, flags);
+}
+
+void dictate_diag_trace_clear(dictate_diag_trace_c *trace) DICTATE_NONBLOCKING {
+    if (trace)
+        trace->ring.clear();
+}
+
+uint64_t dictate_diag_trace_total_recorded(const dictate_diag_trace_c *trace) DICTATE_NONBLOCKING {
+    return trace ? trace->ring.total_recorded() : 0u;
+}
+
+char *dictate_diag_trace_format_json(const dictate_diag_trace_c *trace) {
+    if (!trace)
+        return nullptr;
+    try {
+        return dup_cstr(trace->ring.format_json());
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void dictate_free_string(char *s) { std::free(s); }
+
+dictate_voice_cmd_c *dictate_voice_cmd_create(void) { return new (std::nothrow) dictate_voice_cmd_c(); }
+void dictate_voice_cmd_destroy(dictate_voice_cmd_c *proc) { delete proc; }
+
+void dictate_voice_cmd_reset(dictate_voice_cmd_c *proc) {
+    if (proc)
+        proc->processor.reset();
+}
+
+void dictate_voice_cmd_process(dictate_voice_cmd_c *proc, const char *utf8_text, bool enabled,
+                               dictate_voice_edit_c *out_edit) {
+    if (!out_edit)
+        return;
+    *out_edit = {};
+    if (!proc || !utf8_text)
+        return;
+    try {
+        const VoiceEditAction act = proc->processor.process(utf8_text, enabled);
+        out_edit->erase_utf8_chars = act.erase_utf8_chars;
+        out_edit->erase_utf16_units = act.erase_utf16_units;
+        out_edit->insert_text = dup_cstr(act.insert_text);
+        out_edit->command = to_c_voice_cmd_kind(act.command);
+    } catch (...) {
+        *out_edit = {};
+    }
+}
+
+void dictate_voice_edit_free(dictate_voice_edit_c *edit) {
+    if (!edit)
+        return;
+    std::free(edit->insert_text);
+    *edit = {};
 }
 
 } // extern "C"

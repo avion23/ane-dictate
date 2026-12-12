@@ -161,6 +161,55 @@ int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *buck
 typedef void (*dictate_entry_visitor_fn)(const char *entry_name, void *ctx);
 void dictate_visit_stale_ios_entries(const char *bundle_dir, dictate_entry_visitor_fn visitor, void *ctx);
 
+/* Lock-free privacy-safe operational diagnostic ring (256 slots, single-writer RT-safe record + wait-free JSON). */
+typedef enum dictate_diag_kind_c {
+    DICTATE_DIAG_NONE = 0,
+    DICTATE_DIAG_MIC_START = 1,
+    DICTATE_DIAG_MIC_STOP = 2,
+    DICTATE_DIAG_MIC_DROP = 3,
+    DICTATE_DIAG_ROUTE_CHANGE = 4,
+    DICTATE_DIAG_ASR_EVAL = 5,
+    DICTATE_DIAG_WORD_COMMIT = 6,
+    DICTATE_DIAG_FINAL_FLUSH = 7,
+    DICTATE_DIAG_ENGINE_LOAD = 8,
+    DICTATE_DIAG_WARNING = 9,
+    DICTATE_DIAG_ERROR = 10,
+} dictate_diag_kind_c;
+
+typedef struct dictate_diag_trace_c dictate_diag_trace_c;
+dictate_diag_trace_c *dictate_diag_trace_create(void);
+void dictate_diag_trace_destroy(dictate_diag_trace_c *trace);
+void dictate_diag_trace_record(dictate_diag_trace_c *trace, uint64_t timestamp_us, dictate_diag_kind_c kind,
+                               int32_t arg0, int32_t arg1, const char *tag, uint8_t flags) DICTATE_NONBLOCKING;
+void dictate_diag_trace_clear(dictate_diag_trace_c *trace) DICTATE_NONBLOCKING;
+uint64_t dictate_diag_trace_total_recorded(const dictate_diag_trace_c *trace) DICTATE_NONBLOCKING;
+char *dictate_diag_trace_format_json(const dictate_diag_trace_c *trace);
+void dictate_free_string(char *s);
+
+/* Deterministic bilingual (EN + DE) voice editing post-processor with UTF-8/UTF-16 erase parity. */
+typedef enum dictate_voice_cmd_kind_c {
+    DICTATE_VOICE_CMD_NONE = 0,
+    DICTATE_VOICE_CMD_NEW_LINE = 1,
+    DICTATE_VOICE_CMD_NEW_PARAGRAPH = 2,
+    DICTATE_VOICE_CMD_SCRATCH_THAT = 3,
+    DICTATE_VOICE_CMD_UNDO_SENTENCE = 4,
+} dictate_voice_cmd_kind_c;
+
+typedef struct dictate_voice_edit_c {
+    size_t erase_utf8_chars;
+    size_t erase_utf16_units;
+    char *insert_text;
+    dictate_voice_cmd_kind_c command;
+} dictate_voice_edit_c;
+
+typedef struct dictate_voice_cmd_c dictate_voice_cmd_c;
+dictate_voice_cmd_c *dictate_voice_cmd_create(void);
+void dictate_voice_cmd_destroy(dictate_voice_cmd_c *proc);
+void dictate_voice_cmd_reset(dictate_voice_cmd_c *proc);
+void dictate_voice_cmd_process(dictate_voice_cmd_c *proc, const char *utf8_text, bool enabled,
+                               dictate_voice_edit_c *out_edit);
+void dictate_voice_edit_free(dictate_voice_edit_c *edit);
+
 #ifdef __cplusplus
 }
 #endif

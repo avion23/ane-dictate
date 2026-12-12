@@ -13,6 +13,7 @@ struct Config {
     bool loaded = false;
     std::optional<std::string> backend, precision, lang, model, socket, vocab;
     std::optional<bool> hotkey;
+    std::optional<bool> voice_commands;
     std::optional<uint32_t> max_minutes; // live dictation stops itself after this long; 0 or unset: never
 };
 

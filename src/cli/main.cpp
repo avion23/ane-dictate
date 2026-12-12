@@ -30,9 +30,9 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char usage[] =
-    "usage: ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey]\n"
+    "usage: ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey] [--voice-commands]\n"
     "       ane-dictate download [--backend B] [--precision P] [--allow-metered] [--model TARGET|DIR]\n"
-    "       ane-dictate doctor [--socket PATH]\n"
+    "       ane-dictate doctor [--socket PATH] [--trace]\n"
     "       ane-dictate start|abort|status [--socket PATH]\n"
     "       ane-dictate stop [--socket PATH] [--lang LANG]\n"
     "       ane-dictate reload-vocab [--socket PATH] [--vocab PATH]\n"
@@ -59,7 +59,7 @@ constexpr char usage[] =
     "  --socket defaults to $ANE_DICTATE_SOCKET, config, or $TMPDIR/ane-dictate.sock.\n"
     "  --vocab defaults to $ANE_DICTATE_VOCAB, config, or ~/.config/ane-dictate/vocab.{json,txt}.\n"
     "  Optional config file: $ANE_DICTATE_CONFIG or ~/.config/ane-dictate/config (key = value:\n"
-    "  backend, precision, lang, model, socket, vocab, hotkey, max_minutes). Precedence: CLI > env > config > defaults.\n";
+    "  backend, precision, lang, model, socket, vocab, hotkey, voice_commands, max_minutes). Precedence: CLI > env > config > defaults.\n";
 
 struct Usage : std::runtime_error {
     bool help;
@@ -75,8 +75,10 @@ enum Option : unsigned {
     backend = 16,
     precision = 32,
     vocab = 64,
-    batch = 128,         // what to transcribe and where the transcripts go
-    allow_metered = 256, // opt-in download over Personal Hotspot / cellular / Low Data Mode
+    batch = 128,          // what to transcribe and where the transcripts go
+    allow_metered = 256,  // opt-in download over Personal Hotspot / cellular / Low Data Mode
+    voice_commands = 512, // opt-in bilingual voice editing commands ("new line", "scratch that", ...)
+    trace = 1024,         // doctor --trace: dump live daemon's recent diagnostic ring JSON
 };
 
 struct Args {
@@ -87,6 +89,7 @@ struct Args {
     bool recursive = false, quiet = false;
     std::optional<dictate::TranscriptFormat> format; // of --format; unset: txt, or the one line of a single file
     bool hotkeys = true, explicit_model = false, explicit_no_hotkey = false, explicit_vocab = false;
+    bool voice_commands = false, explicit_voice_commands = false, trace = false;
     bool allow_metered = false;
     dictate::Backend backend = dictate::Backend::cohere_coreml;
     dictate::Precision precision = dictate::Precision::q8;
@@ -118,9 +121,9 @@ struct Spec {
     unsigned options;
 };
 constexpr Spec specs[] = {
-    {"serve", Command::serve, model | socket | lang | no_hotkey | backend | precision | vocab},
+    {"serve", Command::serve, model | socket | lang | no_hotkey | backend | precision | vocab | voice_commands},
     {"download", Command::download, model | backend | precision | allow_metered},
-    {"doctor", Command::doctor, model | socket | backend | precision},
+    {"doctor", Command::doctor, model | socket | backend | precision | trace},
     {"start", Command::start, socket},
     {"stop", Command::stop, socket | lang},
     {"abort", Command::abort, socket},
@@ -229,6 +232,13 @@ Args parse(int argc, char **argv) {
             allow(no_hotkey);
             a.hotkeys = false;
             a.explicit_no_hotkey = true;
+        } else if (arg == "--voice-commands") {
+            allow(voice_commands);
+            a.voice_commands = true;
+            a.explicit_voice_commands = true;
+        } else if (arg == "--trace") {
+            allow(trace);
+            a.trace = true;
         } else if (arg == "--allow-metered") {
             allow(allow_metered);
             a.allow_metered = true;
@@ -266,6 +276,8 @@ Args parse(int argc, char **argv) {
         throw std::runtime_error(a.config.path + ": lang expects auto or comma-separated supported ISO 639-1 codes");
     if (!a.explicit_no_hotkey && a.config.hotkey)
         a.hotkeys = *a.config.hotkey;
+    if (!a.explicit_voice_commands && a.config.voice_commands)
+        a.voice_commands = *a.config.voice_commands;
     if (a.lang.empty() && a.command != Command::stop && a.config.lang)
         a.lang = *a.config.lang;
     if (a.command == Command::stop && !a.lang.empty() && !dictate::parse_language(a.lang))
@@ -383,7 +395,26 @@ const char *backend_label(dictate::Backend b) {
     return "unknown";
 }
 
-void doctor(const Args &a) {
+int doctor(const Args &a) {
+    if (a.trace) {
+        const auto reply = dictate::ipc::request(a.socket, "TRACE");
+        if (!reply) {
+            std::fprintf(stderr,
+                         "ane-dictate: daemon offline (%s) — run 'ane-dictate serve' or 'brew services start ane-dictate'\n",
+                         a.socket.c_str());
+            return 1;
+        }
+        if (reply->rfind("OK ", 0) == 0) {
+            std::printf("%s\n", reply->substr(3).c_str());
+            return 0;
+        }
+        if (reply->rfind("ERR ", 0) == 0) {
+            std::fprintf(stderr, "ane-dictate: %s\n", reply->substr(4).c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "ane-dictate: unexpected reply '%s'\n", reply->c_str());
+        return 1;
+    }
     std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
     std::printf("binary:        %s\n", dictate::executable_path().c_str());
     std::printf("config:        %s (%s)\n", a.config.path.empty() ? "(none)" : a.config.path.c_str(),
@@ -419,6 +450,7 @@ void doctor(const Args &a) {
     const std::string ax_status =
         dictate::format_accessibility_status(dictate::accessibility_trusted(), reply, dictate::executable_path());
     std::printf("accessibility: %s\n", ax_status.c_str());
+    return 0;
 }
 
 // The transcript of `input` from the warm daemon, if one is running and takes the file: it reads mono 16 kHz WAV
@@ -500,12 +532,11 @@ int main(int argc, char **argv) try {
         dictate::download_cohere_coreml(a.model, a.cohere_variant, a.precision, a.allow_metered);
         return 0;
     case Command::doctor:
-        doctor(a);
-        return 0;
+        return doctor(a);
     case Command::serve: {
         const auto mask = *dictate::LanguageMask::parse(a.lang.empty() ? "auto" : a.lang);
         dictate::serve({a.backend, a.precision, a.model, a.socket, mask.primary_or_detect(), a.hotkeys,
-                        a.config.max_minutes.value_or(0), a.vocab, mask});
+                        a.config.max_minutes.value_or(0), a.vocab, mask, a.voice_commands});
         return 0;
     }
     case Command::start:

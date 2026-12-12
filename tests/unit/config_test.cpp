@@ -39,7 +39,8 @@ int main() try {
             "model = \"~/Library/Application Support/ane-dictate/model#1\"\n"
             "socket = ~/run/dictate.sock\n"
             "vocab = ~/vocab.json\n"
-            "hotkey = false\r\n");
+            "hotkey = false\n"
+            "voice_commands = true\r\n");
         const auto c = dictate::parse_config(in, "cfg", "/Users/alice");
         check(c.loaded && c.path == "cfg", "loaded metadata");
         check(c.backend && *c.backend == "cohere-coreml", "backend");
@@ -49,11 +50,13 @@ int main() try {
         check(c.socket && *c.socket == "/Users/alice/run/dictate.sock", "socket ~ expand");
         check(c.vocab && *c.vocab == "/Users/alice/vocab.json", "vocab ~ expand");
         check(c.hotkey && !*c.hotkey, "hotkey false");
+        check(c.voice_commands && *c.voice_commands, "voice_commands true");
     }
     check_throws("badline\n", "test.conf:1: expected 'key = value'");
     check_throws("backend = \n", "test.conf:1: empty key or value");
     check_throws("\nunknown = 1\n", "test.conf:2: unknown key 'unknown'");
     check_throws("hotkey = maybe\n", "test.conf:1: hotkey expects true or false");
+    check_throws("voice_commands = maybe\n", "test.conf:1: voice_commands expects true or false");
 
     // A quoted value ends at its closing quote; only a comment may follow. Quote characters inside a bare value
     // are literal and do not hide a comment.
@@ -119,7 +122,11 @@ int main() try {
     // max_minutes: a whole number of minutes, 0 meaning unlimited; unset when absent.
     {
         std::istringstream none("backend = cohere-coreml\n");
-        check(!dictate::parse_config(none, "t", "").max_minutes.has_value(), "max_minutes unset by default");
+        const auto none_cfg = dictate::parse_config(none, "t", "");
+        check(!none_cfg.max_minutes.has_value(), "max_minutes unset by default");
+        check(!none_cfg.voice_commands.has_value(), "voice_commands unset by default");
+        std::istringstream vc_false("voice_commands = 0\n");
+        check(dictate::parse_config(vc_false, "t", "").voice_commands == false, "voice_commands 0");
         std::istringstream zero("max_minutes = 0\n");
         check(dictate::parse_config(zero, "t", "").max_minutes == 0u, "max_minutes 0");
         std::istringstream ninety("max_minutes = \"90\"  # quoted\n");
