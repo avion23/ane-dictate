@@ -291,7 +291,7 @@ endif()
 # The share tree keeps the source layout, so python/ane_weights finds export/cohere_coreml.py and bench/latency.py
 # two directories above itself in both.
 install(TARGETS ane-dictate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES export/parakeet_coreml.py export/cohere_coreml.py
+install(FILES export/cohere_coreml.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/export)
 install(FILES bench/latency.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/ane-dictate/bench)

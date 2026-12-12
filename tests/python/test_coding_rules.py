@@ -275,10 +275,44 @@ def test_cohere_package_is_leaf_only_inverted_tree() -> None:
         )
 
 
+def test_cohere_package_has_zero_legacy_pipeline_imports() -> None:
+    """Enforces that Tier-1 Cohere modules never import from legacy `ane_weights.pipeline`."""
+    import ast
+
+    cohere_dir = REPO_ROOT / "python" / "ane_weights" / "cohere"
+    violations: list[str] = []
+    for py_path in sorted(cohere_dir.glob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "ane_weights.pipeline" or alias.name.startswith("ane_weights.pipeline."):
+                        violations.append(f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "ane_weights.pipeline" or mod.startswith("ane_weights.pipeline."):
+                    violations.append(f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}: from {mod} import ...")
+                elif mod == "ane_weights" and any(a.name == "pipeline" for a in node.names):
+                    violations.append(
+                        f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}: from ane_weights import pipeline"
+                    )
+    assert not violations, "Cohere package must not depend on legacy ane_weights.pipeline:\n" + "\n".join(violations)
+
+
+def test_cmake_does_not_install_legacy_parakeet_exporter() -> None:
+    """Tier-1 install surface must not ship legacy `export/parakeet_coreml.py`."""
+    cmake_text = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "parakeet_coreml.py" not in cmake_text, (
+        "CMakeLists.txt must not reference or install legacy export/parakeet_coreml.py"
+    )
+
+
 def main() -> int:
     checks = [
         test_coding_rules_doc_exists,
         test_cohere_package_is_leaf_only_inverted_tree,
+        test_cohere_package_has_zero_legacy_pipeline_imports,
+        test_cmake_does_not_install_legacy_parakeet_exporter,
         test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests,
         test_physical_module_dag_has_zero_upward_includes,
         test_ios_shared_ane_layer_has_zero_private_ane_symbols,

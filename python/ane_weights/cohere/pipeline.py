@@ -63,13 +63,13 @@ from ane_weights.cohere.spec import (
     validate_encoder_op_precision_tiers,
 )
 from ane_weights.eval import compare as eval_compare
-from ane_weights.pipeline import (
-    _MIL_SCALAR_RE,
-    _index_milblob_v2,
-    _mil_arg_vars,
-    _mil_blob_args,
-    _parse_mil_float,
-    _parse_mil_program,
+from ane_weights.mil_audit import (
+    MIL_SCALAR_RE,
+    index_milblob_v2,
+    mil_arg_vars,
+    mil_blob_args,
+    parse_mil_float,
+    parse_mil_program,
 )
 from ane_weights.safetensors_io import read_safetensors_header, sha256_file
 
@@ -598,7 +598,7 @@ def _audit_cohere_mlmodelc_stage(
                 f"{mlmodelc_dir.name}: input {pname!r} is {params.get(pname)}, expected {(pdtype, pshape)}"
             )
 
-    ops_by_name, vars_by_name = _parse_mil_program(mil_path)
+    ops_by_name, vars_by_name = parse_mil_program(mil_path)
     _, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     expected_eps = float(np.float16(max(lifted_eps, 9.536743e-7)))
     expect_peak_guard = cfg.enc_layers >= 48
@@ -609,7 +609,7 @@ def _audit_cohere_mlmodelc_stage(
     total_rms_norms = 0
 
     with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        records = _index_milblob_v2(mm, blob_path)
+        records = index_milblob_v2(mm, blob_path)
 
         def check_blob(
             blobs: Mapping[str, tuple[str, tuple[int, ...], int]],
@@ -644,7 +644,7 @@ def _audit_cohere_mlmodelc_stage(
                 and ops_by_name[scaled_name][0] == "real_div"
             )
             if has_guard:
-                x2_args = _mil_arg_vars(ops_by_name[x2_name][2])
+                x2_args = mil_arg_vars(ops_by_name[x2_name][2])
                 if x2_args.get("x") != ops_by_name[scaled_name][1]:
                     raise ValueError(f"{mlmodelc_dir.name}: {x2_name} does not consume {scaled_name}")
                 peak_guarded_rms_norms += 1
@@ -653,24 +653,24 @@ def _audit_cohere_mlmodelc_stage(
                     f"{mlmodelc_dir.name}: 48L RMSNorm {prefix} missing peak-guard ({guard_name}/{scaled_name})"
                 )
 
-            eps_args = _mil_arg_vars(ops_by_name[eps_name][2])
+            eps_args = mil_arg_vars(ops_by_name[eps_name][2])
             eps_var = eps_args.get("y")
             if eps_var not in vars_by_name:
                 raise ValueError(f"{mlmodelc_dir.name}: {eps_name} missing epsilon const")
-            eps_m = _MIL_SCALAR_RE.search(vars_by_name[eps_var][3])
+            eps_m = MIL_SCALAR_RE.search(vars_by_name[eps_var][3])
             if eps_m is None:
                 raise ValueError(f"{mlmodelc_dir.name}: {eps_name} has unparseable epsilon const")
-            eps_val = _parse_mil_float(eps_m.group("val"))
+            eps_val = parse_mil_float(eps_m.group("val"))
             if abs(eps_val - expected_eps) > 1e-7:
                 raise ValueError(
                     f"{mlmodelc_dir.name}: {eps_name} epsilon={eps_val:g}, expected {expected_eps:g}"
                 )
 
-            out_args = _mil_arg_vars(ops_by_name[out_name][2])
+            out_args = mil_arg_vars(ops_by_name[out_name][2])
             gamma_var = out_args.get("y")
             if gamma_var not in vars_by_name or vars_by_name[gamma_var][0] != "const":
                 raise ValueError(f"{mlmodelc_dir.name}: {out_name} missing const gamma weight")
-            _, g_shape, _ = check_blob(_mil_blob_args(vars_by_name[gamma_var][3]), "val", f"{prefix}.gamma", ("fp16",))
+            _, g_shape, _ = check_blob(mil_blob_args(vars_by_name[gamma_var][3]), "val", f"{prefix}.gamma", ("fp16",))
             if g_shape != (1, cfg.enc_hidden, 1, 1):
                 raise ValueError(f"{mlmodelc_dir.name}: {prefix}.gamma shape {g_shape} != (1, {cfg.enc_hidden}, 1, 1)")
 
@@ -682,16 +682,16 @@ def _audit_cohere_mlmodelc_stage(
                 op_name = f"l{l_idx}_{suffix}"
                 if op_name not in ops_by_name or ops_by_name[op_name][0] != "conv":
                     raise ValueError(f"{mlmodelc_dir.name}: missing linear conv op {op_name}")
-                conv_args = _mil_arg_vars(ops_by_name[op_name][2])
+                conv_args = mil_arg_vars(ops_by_name[op_name][2])
                 w_var = conv_args.get("weight")
                 if w_var not in vars_by_name:
                     raise ValueError(f"{mlmodelc_dir.name}: {op_name} references unknown weight var {w_var!r}")
                 prod_op, _, prod_args, prod_attrs = vars_by_name[w_var]
                 if prod_op == "const":
-                    check_blob(_mil_blob_args(prod_attrs), "val", f"{op_name}.weight", ("fp16",))
+                    check_blob(mil_blob_args(prod_attrs), "val", f"{op_name}.weight", ("fp16",))
                     tier = PrecisionTier.FP16
                 elif prod_op == "constexpr_blockwise_shift_scale":
-                    blobs = _mil_blob_args(prod_args + ", " + prod_attrs)
+                    blobs = mil_blob_args(prod_args + ", " + prod_attrs)
                     check_blob(blobs, "data", f"{op_name}.weight", ("int8",))
                     check_blob(blobs, "scale", f"{op_name}.weight", ("fp16",))
                     if "offset" in blobs:
@@ -700,7 +700,7 @@ def _audit_cohere_mlmodelc_stage(
                         )
                     tier = PrecisionTier.Q8_CHANNEL
                 elif prod_op == "constexpr_lut_to_dense":
-                    blobs = _mil_blob_args(prod_args + ", " + prod_attrs)
+                    blobs = mil_blob_args(prod_args + ", " + prod_attrs)
                     check_blob(blobs, "indices", f"{op_name}.weight", ("uint4", "int4"))
                     check_blob(blobs, "lut", f"{op_name}.weight", ("fp16",))
                     tier = PrecisionTier.W4_LUT
@@ -713,7 +713,7 @@ def _audit_cohere_mlmodelc_stage(
                     b_var = conv_args["bias"]
                     if b_var not in vars_by_name or vars_by_name[b_var][0] != "const":
                         raise ValueError(f"{mlmodelc_dir.name}: {op_name} bias must be const")
-                    check_blob(_mil_blob_args(vars_by_name[b_var][3]), "val", f"{op_name}.bias", ("fp16",))
+                    check_blob(mil_blob_args(vars_by_name[b_var][3]), "val", f"{op_name}.bias", ("fp16",))
                 op_tiers[op_name] = tier
                 tier_counts[tier.value] += 1
 
@@ -721,33 +721,33 @@ def _audit_cohere_mlmodelc_stage(
             dw_name = f"l{l_idx}_dw"
             if dw_name not in ops_by_name or ops_by_name[dw_name][0] != "conv":
                 raise ValueError(f"{mlmodelc_dir.name}: missing depthwise conv op {dw_name}")
-            dw_args = _mil_arg_vars(ops_by_name[dw_name][2])
+            dw_args = mil_arg_vars(ops_by_name[dw_name][2])
             dw_w_var = dw_args.get("weight")
             if dw_w_var not in vars_by_name or vars_by_name[dw_w_var][0] != "const":
                 raise ValueError(
                     f"{mlmodelc_dir.name}: {dw_name} weight must be FP16 const, got "
                     f"{vars_by_name.get(dw_w_var, ('missing',))[0]!r}"
                 )
-            check_blob(_mil_blob_args(vars_by_name[dw_w_var][3]), "val", f"{dw_name}.weight", ("fp16",))
+            check_blob(mil_blob_args(vars_by_name[dw_w_var][3]), "val", f"{dw_name}.weight", ("fp16",))
 
             # Masked attention law: attn_mask add precedes softmax.
             scores_name = f"l{l_idx}_scores"
             probs_name = f"l{l_idx}_probs"
             if scores_name not in ops_by_name or ops_by_name[scores_name][0] != "add":
                 raise ValueError(f"{mlmodelc_dir.name}: missing masked attention add op {scores_name}")
-            s_args = _mil_arg_vars(ops_by_name[scores_name][2])
+            s_args = mil_arg_vars(ops_by_name[scores_name][2])
             if "attn_mask" not in (s_args.get("x"), s_args.get("y")):
                 raise ValueError(f"{mlmodelc_dir.name}: {scores_name} does not add attn_mask")
             if probs_name not in ops_by_name or ops_by_name[probs_name][0] != "softmax":
                 raise ValueError(f"{mlmodelc_dir.name}: missing softmax op {probs_name}")
-            if _mil_arg_vars(ops_by_name[probs_name][2]).get("x") != ops_by_name[scores_name][1]:
+            if mil_arg_vars(ops_by_name[probs_name][2]).get("x") != ops_by_name[scores_name][1]:
                 raise ValueError(f"{mlmodelc_dir.name}: {probs_name} does not consume {scores_name}")
 
         if is_last_stage:
             check_rmsnorm("enc_final_norm")
             if "enc_final_masked" not in ops_by_name or ops_by_name["enc_final_masked"][0] != "mul":
                 raise ValueError(f"{mlmodelc_dir.name}: final stage missing enc_final_masked mul op")
-            m_args = _mil_arg_vars(ops_by_name["enc_final_masked"][2])
+            m_args = mil_arg_vars(ops_by_name["enc_final_masked"][2])
             if "valid_mask" not in (m_args.get("x"), m_args.get("y")):
                 raise ValueError(f"{mlmodelc_dir.name}: enc_final_masked does not apply valid_mask")
 
