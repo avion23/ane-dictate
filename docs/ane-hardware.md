@@ -4,7 +4,7 @@ This manual documents the execution model, fixed-point / FP16 MAC datapath, quan
 
 1. **M1 (H13) RTL & System Architecture:** Spencer H. Bryngelson, [*Apple Neural Engine: Architecture, Programming, and Performance* (`arXiv:2606.22283`)](https://arxiv.org/abs/2606.22283).
 2. **M2 (H14) Bit-Exact Silicon & FPGA Numerics:** José Ignacio Naranjo — [`123-code/Apple-Neural-Engine`](https://github.com/123-code/Apple-Neural-Engine) (`docs/numerics.md`, `oracle/m2_mac.py` — 296,323 FPGA/silicon-verified outputs including ~221k silicon vectors) and [*Rebuilding the M2 Neural Engine's Arithmetic on a $25 FPGA*](https://joseignacio.vercel.app/m2-neural-engine-fpga).
-3. **M4 Max (H16G) Silicon Replay & `ane-dictate` Audits:** Bit-for-bit hardware replay of all **1,279,395** stored M2 vectors from `123-code/Apple-Neural-Engine` on `Apple M4 Max` (`h16g`, 16 ANE cores, macOS `27.2.1`, `aneforge 0.5.0`) plus full-encoder telemetry captured via [`python/ane_weights/ane_oracle.py`](../python/ane_weights/ane_oracle.py) and [`python/ane_weights/audit_ane.py`](../python/ane_weights/audit_ane.py) on Parakeet TDT 0.6B v3.
+3. **M4 Max (H16G) Silicon Replay & `ane-dictate` Audits:** Bit-for-bit hardware replay of all **1,279,395** stored M2 vectors from `123-code/Apple-Neural-Engine` on `Apple M4 Max` (`h16g`, 16 ANE cores, macOS `27.2.1`, `aneforge 0.5.0`) plus full-encoder telemetry captured via historical `python/ane_weights/ane_oracle.py` and `python/ane_weights/audit_ane.py` on Parakeet TDT 0.6B v3.
 
 ---
 
@@ -17,7 +17,7 @@ The ANE executes static, pre-compiled compute graphs packaged inside Mach-O task
 `Application (CoreML / _ANEClient) -> CoreML Cost Planner -> e5rt -> aned (compiles MIL -> Mach-O, signs, maps weights) -> Kernel Driver (DART IOMMU / doorbell MMIO) -> ARM RTOS Firmware (8 priority queues) -> ANE Silicon (MAC Cores + Planar Engine + Epilogue + SRAM + DMA)`
 
 * **`aned` isolation:** Only `aned` communicates directly with the ANE kernel driver (`H11ANE` / `H1xANE`). Under CoreML, `aned` caches compiled E5 artifacts on disk and maps constant weights in the daemon process rather than the caller's RSS.
-* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 64, 112}` in `parakeet-coreml` (historical `src/asr/parakeet/frontend.hpp`, [`parakeet_coreml.py`](../export/parakeet_coreml.py)) and `T ∈ {32, 112}` in `parakeet-ane` (historical `src/asr/parakeet/parakeet_ane.cpp`).
+* **Static control flow:** Task descriptors inside `__TEXT,__text` encode fixed tensor geometries and tile dependencies. Dynamic shapes are unsupported natively; `ane-dictate` compiles discrete buckets `T ∈ {32, 64, 112}` in `parakeet-coreml` (historical `src/asr/parakeet/frontend.hpp`, `export/parakeet_coreml.py`) and `T ∈ {32, 112}` in `parakeet-ane` (historical `src/asr/parakeet/parakeet_ane.cpp`).
 
 ### 1.2 Compute Tiles, Planar Engine & On-Chip SRAM Scratchpad
 
@@ -108,7 +108,7 @@ All `230,819` MAC/bias/scale outputs and all `917,504` outputs across the 7 acti
 
 ### 2.3 Exact Mathematical Specification of M2+ MAC Accumulation
 
-Implemented verbatim in [`round_f64_to_f16_ties_away`](../python/ane_weights/ane_oracle.py) and [`m2_ane_dot_exact`](../python/ane_weights/ane_oracle.py) (`ANE_M2_TICK_SCALE = 65536.0`, `ANE_M2_LIMIT_TICKS = 1 << 31`, `ANE_M2_ACC_LIMIT = 32768.0` in [`types.py`](../python/ane_weights/types.py)):
+Implemented verbatim in historical `round_f64_to_f16_ties_away` and `m2_ane_dot_exact` (`python/ane_weights/ane_oracle.py`; `ANE_M2_TICK_SCALE = 65536.0`, `ANE_M2_LIMIT_TICKS = 1 << 31`, `ANE_M2_ACC_LIMIT = 32768.0` in [`types.py`](../python/ane_weights/types.py)):
 
 1. **Product quantization onto $2^{-16}$ ticks:** Given FP16 inputs $a_k, w_k$ with unbiased exponents $E_a, E_b \ge -14$:
 
@@ -160,7 +160,7 @@ Because Conformer residual streams regularly carry channel activations from `100
 
 #### Solution: Scale-Invariant `0.25`-Peak Guarded LayerNorm
 
-Implemented in historical `MilFunc::layer_norm` (`src/ane/mil_ir.cpp`) and `layer_norm` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)):
+Implemented in historical `MilFunc::layer_norm` (`src/ane/mil_ir.cpp`) and `layer_norm` (`export/parakeet_coreml.py`):
 
 $$
 \text{scale} = \max\Big(0.25 \cdot \max_c \lvert x_c \rvert,\; \operatorname{fp16}(1.0)\Big), \qquad x_{\text{safe}} = \frac{x}{\text{scale}}, \qquad \varepsilon = \operatorname{fp16}(6.10352 \times 10^{-5}) = 2^{-14}
@@ -217,11 +217,11 @@ $$
 
 #### Solution: Selective FP16 Promotion by Layer Hazard & Outlier Relative-L2 Error
 
-Both historical `MilBlob::add_linear` (`src/ane/mil_blob.cpp`) and `compress_model` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
+Both historical `MilBlob::add_linear` (`src/ane/mil_blob.cpp`) and `compress_model` (`export/parakeet_coreml.py`) promote high-risk and heavy-tail matrices to dense FP16:
 
 1. **Mandatory FP16 promotion (`quantize=false` in `MilBlob::add_linear`, `mil_blob.cpp`):** `L0.att_out`, `L0.pw2`, `L1.pw2`, and `L2.pw2`.
 2. **Row-wise relative-L2 outlier guard (`Q8_OUTLIER_REL_L2 = 0.04`):** Any linear/pointwise matrix whose worst output-row INT8 quantization error $\max_r \frac{\lVert W_r - \hat{W}_r \rVert_2}{\lVert W_r \rVert_2 + \epsilon} > 4\%$ stays in FP16 (`20` matrices on stock `model.safetensors`, dropping from `21` to `19` after Stage 1 algebraic gauges and Stage 5 Q8 row clipping in [`docs/weight-optimization.md`](weight-optimization.md)).
-3. **CoreML `q4` safeguards ([`parakeet_coreml.py`](../export/parakeet_coreml.py), [`policy.py`](../python/ane_weights/policy.py)):** Per-grouped-channel k-means `uint4` (`group_size = 32`) protects `L{0,1,2,22,23}`, `enc`, and all non-Macaron attention/conv projections under `--q4-policy hybrid` (vs. `L{0,22,23}`, `enc` under `legacy`), plus matrices with `q4_group_uni_rel > 2.0` (`Q4_OUTLIER_UNI_REL`, worst-row grouped uniform-step error relative to row RMS).
+3. **CoreML `q4` safeguards (historical `export/parakeet_coreml.py`, [`policy.py`](../python/ane_weights/policy.py)):** Per-grouped-channel k-means `uint4` (`group_size = 32`) protects `L{0,1,2,22,23}`, `enc`, and all non-Macaron attention/conv projections under `--q4-policy hybrid` (vs. `L{0,22,23}`, `enc` under `legacy`), plus matrices with `q4_group_uni_rel > 2.0` (`Q4_OUTLIER_UNI_REL`, worst-row grouped uniform-step error relative to row RMS).
 * **Measured post-fix result:** Across all remaining Q8 layers, the worst-case Stage 2 partial sum drops to **`11,925.9 << 32,768`** (`L23`), yielding **`0` sticky-`Inf` events** across all clips.
 
 ### 3.4 Cliff 4 — Hardware Activation LUT Drift + Folded-BatchNorm `dw_conv` Gain
@@ -282,7 +282,7 @@ Live `_ANECompiler` probes on M4 Max established exact accept/reject boundaries 
 
 ### 4.3 Graph Layout & Planner Legalization Rules
 
-To achieve **100% ANE placement** (`2,126 / 2,126` ops in the weight-shared 3-bucket `parakeet-coreml:q4` bundle with `tanh`-based activations and all LayerNorms peak-guarded in `MLComputePlan` — [`parakeet_coreml.py`](../export/parakeet_coreml.py)) without CPU fallback islands:
+To achieve **100% ANE placement** (`2,126 / 2,126` ops in the weight-shared 3-bucket `parakeet-coreml:q4` bundle with `tanh`-based activations and all LayerNorms peak-guarded in `MLComputePlan` — historical `export/parakeet_coreml.py`) without CPU fallback islands:
 
 * **Channel-major 4D `[1, C, 1, T]` layout:** Express linear projections as `1×1` `conv` over `[1, C, 1, T]` rather than trailing-axis `linear` / `matmul` operations, keeping the `C` axis aligned with the ANE compute core channel dimension and eliminating inter-layer transposes.
 * **Zero-transpose `[1, H, D, T]` RelPos MHA:** Both query/key/value projections (`[1, 8, 128, T]`) and constant-folded relative-position projections (`linear_pos` pre-folded into `[1, 8, 128, 2T-1]`) operate in `[1, H, D, T]` layout so multi-head attention runs end-to-end without shape permutations around every `matmul`.

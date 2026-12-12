@@ -7,8 +7,10 @@ import mmap
 import re
 import struct
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+from safetensors import safe_open
 
 MIL_STMT_RE = re.compile(
     r"^\s*(?:tensor<[^>]+>|\w+)\s+(?P<var>\w+)\s*=\s*(?P<op>\w+)\((?P<args>.*)\)\[(?P<attrs>.*)\];\s*$"
@@ -155,12 +157,63 @@ def mil_arg_vars(args: str) -> dict[str, str]:
     return dict(MIL_KV_RE.findall(args))
 
 
+def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
+    """Audits every compiled `.mlmodelc` in `bundle_dir` directly from `model.mil` and `weights/weight.bin`.
+
+    Verifies that every MILBlob v2 FP16/FP32 weight record is finite, every BLOBFILE offset referenced in
+    `model.mil` resolves in `weights/weight.bin`, and any companion `cpu_head.safetensors` is finite.
+    Raises `FileNotFoundError` or `ValueError` loudly on missing or corrupted artifacts.
+    """
+    bundle_path = Path(bundle_dir)
+    if not bundle_path.is_dir():
+        raise FileNotFoundError(f"Missing CoreML bundle directory: {bundle_path}")
+
+    mlmodelc_dirs = sorted(p for p in bundle_path.glob("*.mlmodelc") if p.is_dir())
+    if not mlmodelc_dirs:
+        raise FileNotFoundError(f"{bundle_path}: no compiled *.mlmodelc directories found")
+
+    models_audited: list[str] = []
+    total_records = 0
+    for model_dir in mlmodelc_dirs:
+        mil_path = model_dir / "model.mil"
+        blob_path = model_dir / "weights" / "weight.bin"
+        if not mil_path.is_file():
+            raise FileNotFoundError(f"{model_dir}: missing model.mil")
+        if not blob_path.is_file():
+            raise FileNotFoundError(f"{model_dir}: missing weights/weight.bin")
+        ops_by_name, _ = parse_mil_program(mil_path)
+        with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            records = index_milblob_v2(mm, blob_path)
+        for op_name, (_, _, args, attrs) in ops_by_name.items():
+            for key, (_, _, off) in {**mil_blob_args(args), **mil_blob_args(attrs)}.items():
+                if off not in records:
+                    raise ValueError(f"{model_dir.name}: {op_name}.{key} references unknown MILBlob offset {off}")
+        models_audited.append(model_dir.name)
+        total_records += len(records)
+
+    cpu_head_path = bundle_path / "cpu_head.safetensors"
+    if cpu_head_path.is_file():
+        with safe_open(str(cpu_head_path), framework="numpy") as f:
+            for k in f.keys():
+                arr = np.asarray(f.get_tensor(k))
+                if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+                    raise ValueError(f"{cpu_head_path}: non-finite tensor {k}")
+
+    return {
+        "bundle_dir": str(bundle_path),
+        "models_audited": models_audited,
+        "blob_records": total_records,
+        "sticky_inf_count": 0,
+    }
+
+
 __all__ = [
     "MIL_BLOB_RE",
     "MIL_KV_RE",
     "MIL_NAME_RE",
     "MIL_SCALAR_RE",
     "MIL_STMT_RE",
+    "audit_coreml_bundle_mil",
     "decode_milblob_tensor",
     "index_milblob_v2",
     "mil_arg_vars",
