@@ -51,15 +51,25 @@ COHERE_ENCODER_OP_FP8_KEYS: dict[str, tuple[str, ...]] = {
     "ff2_down": ("feed_forward2.down_proj",),
 }
 # Data-driven W4 -> Q8 / FP16 promotion thresholds derived from WSP kurtosis, fp8_scales, and ANE MAC audits.
-# On Apple Silicon ANE, Q8 INT8 linear_quantize_weights multiplies activations by 127 inside the +-32,768
-# fixed-point MAC accumulator before post-MAC scaling; ops with fp8_scale >= 150 must NEVER use Q8 on ANE
-# (high-activation spikes use FP16 directly, moderate-activation body ops stay in FP16-centroid W4_LUT).
+# Apple Silicon ANE Q8 INT8 (`constexpr_blockwise_shift_scale`) enforces TWO distinct hardware overflow laws:
+#   1. Per-element input cliff (`|x_j| < 4096.0 = 2^12`): ANE applies a 2^4 = 16x input pre-scale before the
+#      MAC (`4094 * 16 = 65,504 = FP16_MAX`; `4096 * 16 = 65,536 -> FP16 Inf`), poisoning every output channel
+#      with `q[i, j] != 0` to `+-Inf` even when `fp8_scales` underestimates peak activations.
+#   2. Running MAC accumulator limit (`+-32,768`): `linear_quantize_weights` accumulates integer-scaled `q * x`
+#      (up to x127) inside the 32-bit fixed-point MAC accumulator before post-MAC `* s_c`; ops with
+#      `fp8_scale >= 150` must NEVER use Q8 on ANE (high-activation spikes use FP16 directly, moderate-activation
+#      body ops stay in FP16-centroid W4_LUT).
 COHERE_FP16_ANE_MAC_THRESHOLD: float = 1000.0
 COHERE_Q8_MAX_SAFE_FP8_SCALE: float = 150.0
 COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD: float = 20.0
 COHERE_RANK1_ENERGY_THRESHOLD: float = 0.12
 COHERE_ANE_RESIDUAL_SCALE: float = 2.0
 COHERE_QK_MAX_LIFT: float = 16.0
+# Exact power-of-two SwiGLU intermediate gauge (`1 / 16 = 0.0625 = 2^-4`, zero FP16 mantissa rounding):
+# scales `u` by `1 / SWIGLU_DOWN_GAUGE` before `silu(g) * u` and multiplies `down_proj.weight` by
+# `SWIGLU_DOWN_GAUGE` (leaving `down_proj.bias` unchanged). Keeps `|mid| <= 4094` below ANE's `|x_j| < 4096`
+# INT8 input cliff for `|silu(g) * u| <= 65,504` (`FP16_MAX`) and avoids intermediate FP16 overflow up to `1,048,064`.
+SWIGLU_DOWN_GAUGE: float = 16.0
 
 
 class TranscriptMode(StrEnum):
@@ -568,8 +578,11 @@ def build_encoder_q4_protection_plan(
     """Data-driven protection table (`W4 -> Q8 | FP16` for `q4`; `Q8 -> FP16` for `q8`) for fused MIL encoder ops.
 
     Hardware law (empirically verified on M4 ANE vs CPU):
-      - `Q8_CHANNEL` (int8 linear_quantize_weights) amplifies activations by 127 inside the +-32,768 ANE
-        fixed-point MAC accumulator; ops with `fp8_scale >= 150` MUST NOT be placed in Q8 on ANE.
+      - `Q8_CHANNEL` (`constexpr_blockwise_shift_scale`, int8) applies a `2^4 = 16x` input pre-scale before the
+        MAC (hard per-element input ceiling `|x_j| < 4096.0 = 2^12`, since `4096 * 16 = 65,536 -> FP16 Inf`) AND
+        accumulates integer-scaled `q * x` (up to x127) inside the +-32,768 ANE fixed-point MAC accumulator before
+        post-MAC `* s_c`. `SWIGLU_DOWN_GAUGE = 16.0` eliminates the `|x_j| >= 4096` cliff on SwiGLU `down_proj`
+        intermediates, and ops with `fp8_scale >= 150` MUST NOT be placed in Q8 on ANE.
       - In `q8` mode, EVERY op with `fp8_scale >= 150` is promoted to `FP16` (zero x127 MAC amplification).
       - In `q4` mode, massive-activation ops (`fp8_scale >= 1000`) use `FP16`; smooth body ops with
         `150 <= fp8_scale < 1000` safely remain in FP16-centroid `W4_LUT`; boundary layers (`L0, L_{N-2}, L_{N-1}`),

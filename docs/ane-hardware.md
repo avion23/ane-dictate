@@ -197,6 +197,24 @@ Because both probes produce identical scaled products `w * x` yet only `s = 0.01
 **Parakeet TDT 0.6B v3 M2 Oracle Q8 Audit Results:**
 * **Uniform all-Q8 encoder:** **`L0.att_out`** reached `max |sum(q * x)| = 42,732.3 >= 32,768`, triggering **`11` sticky-`Inf` elements** on `0 dBFS` spike stress tests (`stress_0dbfs_spike_silence`). Meanwhile `L2.pw2` reached **`30,654.1`** and `L1.pw2` reached **`20,843.1`**.
 
+#### Cliff 3b — Q8 `|x_j| >= 4096.0` (`2^12`) Input Pre-Scale Cliff & Exact `K = 16` SwiGLU Gauge Law
+
+Independent of the `±32,768` running MAC sum above, ANE's INT8 per-channel conv datapath (`constexpr_blockwise_shift_scale`) applies a **`2^4 = 16×` FP16 input pre-scale** before the MAC:
+
+$$
+4{,}094 \times 16 = 65{,}504 = \operatorname{FP16\_MAX}, \qquad 4{,}096 \times 16 = 65{,}536 \longrightarrow \operatorname{FP16}\ \pm\infty
+$$
+
+Consequently, **any single activation element with $\lvert x_j \rvert \ge 4{,}096.0$ ($2^{12}$)** overflows to `±Inf` inside the Q8 input path and poisons **every** output channel with `q[i, j] != 0` — even when `fp8_scales` underestimates real speech spikes or the dot-product sum would otherwise fit in `FP16`. On Cohere Transcribe 2.0B (`coreml_q8`), only the quadratic SwiGLU intermediates `silu(g) * u` entering `ff1_down` / `ff2_down` cross `4,096` (peaking at `6,197.5`), triggering `Inf` on `267 / 598` (`44.6%`) clips in `s1` (and `16` chunks in `s0`).
+
+* **Exact `K = 16` SwiGLU Gauge (`SWIGLU_DOWN_GAUGE = 16.0` in [`spec.py`](../python/ane_weights/cohere/spec.py), [`cohere_coreml.py`](../export/cohere_coreml.py)):** Pre-scale `u` by `1 / 16 = 0.0625 = 2^-4` **before** multiplying by `silu(g)` and absorb `× 16` into `down_proj.weight` (leaving `down_proj.bias` unchanged):
+
+$$
+\text{mid} = \operatorname{SiLU}(g) \cdot \left(u \cdot 2^{-4}\right), \qquad W'_{\text{down}} = W_{\text{down}} \cdot \text{ff\_res\_scale} \cdot 16, \qquad b'_{\text{down}} = b_{\text{down}} \cdot \text{ff\_res\_scale}
+$$
+
+* **Zero mantissa rounding & headroom:** Multiplying by `2^-4` / `2^+4` shifts only the IEEE-754 binary16 exponent with zero rounding error, keeps `|mid| <= 4,094` up to `|silu(g) * u| <= 65,504` (`FP16_MAX`), prevents intermediate `silu(g) * u` FP16 overflow up to `1,048,064`, and keeps scaled weights well within FP16 normal range (`max|W'| ~ 13.4` on 2.0B `ff_res_scale = 1.0`, `~ 180` on Nano `ff_res_scale = 32.0`). GPTQ-W4 calibration (`run_sequential_cohere_gptq_w4`) applies the identical `K = 16` gauge so calibration and MIL export stay bit-identical.
+
 #### Solution: Selective FP16 Promotion by Layer Hazard & Outlier Relative-L2 Error
 
 Both historical `MilBlob::add_linear` (`src/ane/mil_blob.cpp`) and `compress_model` ([`parakeet_coreml.py`](../export/parakeet_coreml.py)) promote high-risk and heavy-tail matrices to dense FP16:
@@ -340,7 +358,7 @@ uv run --python 3.12 --script export/parakeet_coreml.py \
 
 *(Supports `--precision {q8,q4}`, `--q4-policy {legacy,hybrid}`, `--buckets {shared,separate}`, `--gptq`, `--calibrate-head`, `--fast-ane`, `--unguarded-ln`, `--guard-l0-only` [default: all layers guarded], `--out`, and `--no-compile`.)*
 
-For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization (`×127` pre-scale inside the same `±32,768` ANE MAC accumulator) overflows high-activation layers (`fp8_scale >= 150`, peaking at `22,644` on `2.0B L45.ff1.down`), whereas FP16-centroid `W4_LUT` and dense `FP16` do not. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce a 3-tier `FP16`/`Q8`/`W4_LUT` placement plus `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
+For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization enforces both the `|x_j| < 4096.0` (`2^12`, `16×` input pre-scale — §3.3 Cliff 3b) per-element cliff and the `×127` pre-scale inside the `±32,768` ANE MAC accumulator (`fp8_scale >= 150`, peaking at `22,644` on `2.0B L45.ff1.down`), whereas FP16-centroid `W4_LUT` and dense `FP16` do not. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce `SWIGLU_DOWN_GAUGE = 16.0` on SwiGLU `down_proj`, 3-tier `FP16`/`Q8`/`W4_LUT` placement, and `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
 
 ### 6.4 Upstream Pin
 
