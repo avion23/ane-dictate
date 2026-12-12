@@ -53,15 +53,15 @@ def test_parse_say_voice_table_and_language_selection() -> None:
 def test_jargon_recall_and_german_retention_and_silence_guard() -> None:
     refs = [
         "Parakeet uses FastConformer with LayerNorm and GPTQ on CoreML.",
-        "Configure ane-dictate for Walduk.",
+        "Configure ane-dictate for Kestrelix.",
     ]
     hyps_before = [
         "paracade uses fast conformer with layer norm and gpt q on core ml.",
-        "Configure ane dictate for well duck.",
+        "Configure ane dictate for cast relics.",
     ]
     hyps_after = [
         "Parakeet uses FastConformer with LayerNorm and GPTQ on CoreML.",
-        "Configure ane-dictate for Walduk.",
+        "Configure ane-dictate for Kestrelix.",
     ]
 
     before = ml.compute_jargon_recall(refs, hyps_before)

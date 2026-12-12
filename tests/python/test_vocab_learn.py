@@ -21,14 +21,14 @@ def test_parse_correction_records_txt_and_jsonl(tmp_path: Path) -> None:
         "\n"
         "Parakeet uses CoreML and LayerNorm.\n"
         "paracade => Parakeet\n"
-        "well duck => Walduk\n",
+        "cast relics => Kestrelix\n",
         encoding="utf-8",
     )
     txt_recs = vl.parse_correction_records(txt_file)
     assert txt_recs == [
         {"text": "Parakeet uses CoreML and LayerNorm."},
         {"raw": "paracade", "corrected": "Parakeet"},
-        {"raw": "well duck", "corrected": "Walduk"},
+        {"raw": "cast relics", "corrected": "Kestrelix"},
     ]
 
     jsonl_file = tmp_path / "corrections.jsonl"
@@ -68,19 +68,19 @@ def test_parse_correction_records_errors_on_missing_and_malformed(tmp_path: Path
 def test_heuristic_extract_vocab_domain_tokens_and_diffs() -> None:
     records = [
         {"text": "Parakeet and CoreML accelerate LayerNorm with GPTQ in ane-dictate."},
-        {"raw": "a paracade model on the well duck server", "corrected": "the Parakeet model in a Walduk server"},
+        {"raw": "a paracade model on the cast relics server", "corrected": "the Parakeet model in a Kestrelix server"},
         {"raw": "run ane dictate in core ml", "corrected": "run ane-dictate on CoreML"},
     ]
     learned = vl.heuristic_extract_vocab(records, min_count=1, default_boost=3.0)
     assert learned["boost"] == 3.0
 
     hw_set = set(learned["hotwords"])
-    for expected in ("Parakeet", "CoreML", "ane-dictate", "Walduk", "LayerNorm", "GPTQ"):
+    for expected in ("Parakeet", "CoreML", "ane-dictate", "Kestrelix", "LayerNorm", "GPTQ"):
         assert expected in hw_set
 
     reps = learned["replacements"]
     assert reps["paracade"] == "Parakeet"
-    assert reps["well duck"] == "Walduk"
+    assert reps["cast relics"] == "Kestrelix"
     assert reps["ane dictate"] == "ane-dictate"
     assert reps["core ml"] == "CoreML"
     # Trivial lowercase stopword diffs must not appear in replacements.
@@ -104,11 +104,11 @@ def test_heuristic_extract_vocab_domain_tokens_and_diffs() -> None:
 
 
 def test_llm_extract_vocab_backends_and_auto_fallback(tmp_path: Path) -> None:
-    records = [{"raw": "well duck uses paracade", "corrected": "Walduk uses Parakeet"}]
+    records = [{"raw": "cast relics uses paracade", "corrected": "Kestrelix uses Parakeet"}]
 
     # 1. Explicit heuristic backend
     heur = vl.llm_extract_vocab(records, backend="heuristic", default_boost=2.5)
-    assert heur["replacements"]["well duck"] == "Walduk"
+    assert heur["replacements"]["cast relics"] == "Kestrelix"
     assert "Parakeet" in heur["hotwords"]
 
     # 2. Explicit claude backend via executable script verifying flags
@@ -118,8 +118,8 @@ def test_llm_extract_vocab_backends_and_auto_fallback(tmp_path: Path) -> None:
         "#!/usr/bin/env python3\n"
         "import json, sys\n"
         f"open({str(args_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
-        "print('```json\\n{\"hotwords\": [\"Parakeet\", \"Walduk\"], "
-        "\"replacements\": {\"well duck\": \"Walduk\"}}\\n```')\n",
+        "print('```json\\n{\"hotwords\": [\"Parakeet\", \"Kestrelix\"], "
+        "\"replacements\": {\"cast relics\": \"Kestrelix\"}}\\n```')\n",
         encoding="utf-8",
     )
     fake_claude.chmod(0o755)
@@ -127,8 +127,8 @@ def test_llm_extract_vocab_backends_and_auto_fallback(tmp_path: Path) -> None:
     res_claude = vl.llm_extract_vocab(records, backend="claude", claude_bin=str(fake_claude))
     invoked_args = json.loads(args_log.read_text(encoding="utf-8"))
     assert invoked_args[:3] == ["-p", "--settings", '{"env":{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"1"}}']
-    assert res_claude["hotwords"] == ["Parakeet", "Walduk"]
-    assert res_claude["replacements"] == {"well duck": "Walduk"}
+    assert res_claude["hotwords"] == ["Parakeet", "Kestrelix"]
+    assert res_claude["replacements"] == {"cast relics": "Kestrelix"}
 
     # Bad JSON from explicit claude must raise, whereas auto falls back cleanly.
     bad_claude = tmp_path / "bad_claude"
@@ -191,7 +191,7 @@ def test_llm_extract_vocab_backends_and_auto_fallback(tmp_path: Path) -> None:
         claude_bin=str(tmp_path / "missing_claude"),
         ollama_url=unreachable,
     )
-    assert auto_fallback["replacements"]["well duck"] == "Walduk"
+    assert auto_fallback["replacements"]["cast relics"] == "Kestrelix"
     assert "Parakeet" in auto_fallback["hotwords"]
 
 
@@ -208,10 +208,10 @@ def test_merge_vocab_json_preserves_custom_boosts_and_dedups() -> None:
     }
     learned = {
         "boost": 2.5,
-        "hotwords": ["coreml", "Parakeet", "Walduk", "GPTQ"],
+        "hotwords": ["coreml", "Parakeet", "Kestrelix", "GPTQ"],
         "replacements": {
             "PARACADE": "ParakeetOverrideShouldLose",
-            "well duck": "Walduk",
+            "cast relics": "Kestrelix",
             "ane dictate": "ane-dictate",
         },
     }
@@ -222,13 +222,13 @@ def test_merge_vocab_json_preserves_custom_boosts_and_dedups() -> None:
     assert merged["hotwords"] == [
         {"phrase": "CoreML", "boost": 4.5},
         "Parakeet",
-        "Walduk",
+        "Kestrelix",
         "GPTQ",
         "ane-dictate",
     ]
     assert merged["replacements"] == {
         "paracade": "Parakeet",
-        "well duck": "Walduk",
+        "cast relics": "Kestrelix",
         "ane dictate": "ane-dictate",
     }
 
