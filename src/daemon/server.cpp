@@ -14,6 +14,7 @@
 #include "platform/wake_signal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -43,6 +44,7 @@ using ipc::system_error;
 
 constexpr int signals[] = {SIGINT, SIGTERM};
 constexpr uintptr_t shutdown_event_ident = 1;
+constexpr uintptr_t completion_event_ident = 2;
 constexpr auto audio_stall = std::chrono::milliseconds(3000);
 static_assert(stream_rate == audio::sample_rate && window_limit < max_piece_samples);
 
@@ -112,6 +114,7 @@ struct Engine {
   private:
     DaemonSessionFSM fsm_;
     std::atomic<SessionState> state_mirror_{SessionState::idle};
+    std::atomic<bool> ax_trusted_{false};
     DiagTraceRing<256> diag_trace_;
 
   public:
@@ -134,6 +137,10 @@ struct Engine {
     SessionState session_state() const { return fsm_.state(); }
 
     bool is_recording() const { return state_mirror_.load(std::memory_order_acquire) != SessionState::idle; }
+
+    void set_accessibility_trusted(bool trusted) noexcept { ax_trusted_.store(trusted, std::memory_order_release); }
+
+    bool accessibility_trusted_snapshot() const noexcept { return ax_trusted_.load(std::memory_order_acquire); }
 
     bool is_live() const {
         const SessionState s = state_mirror_.load(std::memory_order_acquire);
@@ -206,6 +213,10 @@ struct HotkeyMailbox {
         return pending.load(std::memory_order_seq_cst) >= static_cast<uint8_t>(HotkeyRequest::cancel);
     }
 
+    bool quitting() const noexcept {
+        return pending.load(std::memory_order_acquire) == static_cast<uint8_t>(HotkeyRequest::quit);
+    }
+
     HotkeyRequest take_pending() {
         uint8_t cur = pending.load(std::memory_order_seq_cst);
         while (cur != static_cast<uint8_t>(HotkeyRequest::none)) {
@@ -218,30 +229,63 @@ struct HotkeyMailbox {
     }
 };
 
-struct SocketCall {
-    enum class Kind : uint8_t { start, stop, abort, transcribe, reload_vocab };
-    Kind kind = Kind::abort;
-    Language lang = Language::detect;
-    std::string arg;
-    std::vector<float> samples;
-    std::string reply;
-    std::exception_ptr error;
-    WakeSignal done;
+// Non-owning trigger for a persistent EVFILT_USER registered on the reactor kqueue (zero extra fds).
+struct ReactorWake {
+    int kq = -1;
+    uintptr_t ident = 0;
+
+    void signal() const noexcept {
+        if (kq < 0)
+            return;
+        struct kevent ev {};
+        EV_SET(&ev, ident, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        while (kevent(kq, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {
+        }
+    }
 };
 
-// Single-owner actor thread driving live dictation sessions and handling serialized socket RPCs without any mutexes.
+struct SocketCall {
+    enum class Kind : uint8_t { start, stop, transcribe, reload_vocab };
+    uint64_t request_id = 0;
+    uint64_t seq = 0;
+    Kind kind = Kind::start;
+    Language lang = Language::detect;
+    std::string arg;
+    std::string reply;
+};
+
+// Single-owner actor thread driving live dictation sessions and handling serialized async socket RPCs without locks.
+// Fixed-size owned SocketCall pool (`max_pending_calls = 4`) transfers exclusive slot ownership via two wait-free
+// SPSC index rings and wakes the reactor via one persistent EVFILT_USER (zero per-call WakeSignal/kqueue fds).
 class EngineActor {
+  public:
+    static constexpr size_t max_pending_calls = 4;
+
+  private:
     Engine &engine_;
     Hud *hud_ = nullptr;
     const size_t max_samples_;
     const bool voice_commands_;
-    bool untrusted_logged_ = false;  // actor thread only
+    bool untrusted_logged_ = false;   // actor thread only
     size_t socket_start_dropped_ = 0; // actor thread only
     VoiceCommandProcessor voice_cmd_; // actor thread only
     std::shared_ptr<WakeSignal> wake_;
     std::shared_ptr<HotkeyMailbox> mailbox_;
-    SpscRing<SocketCall *, 3> socket_queue_;
+    ReactorWake completion_wake_;
+    std::array<SocketCall, max_pending_calls> call_pool_{};
+    std::array<bool, max_pending_calls> slot_in_use_{}; // reactor thread only
+    uint64_t next_dispatch_seq_ = 0;                    // reactor thread only
+    SpscRing<uint8_t, max_pending_calls> submit_queue_;
+    SpscRing<uint8_t, max_pending_calls> complete_queue_;
+    std::atomic<uint64_t> abort_seq_{0};
+    std::atomic<uint64_t> handled_abort_seq_{0};
     std::thread thread_;
+
+    bool abort_pending() const noexcept {
+        return abort_seq_.load(std::memory_order_acquire) > handled_abort_seq_.load(std::memory_order_relaxed);
+    }
+
+    bool is_cancelled() const noexcept { return mailbox_->cancelled() || abort_pending(); }
 
     struct EmitResult {
         bool ok = true;
@@ -249,9 +293,11 @@ class EngineActor {
     };
 
     EmitResult emit_live_text(const std::string &text) {
-        if (text.empty() || mailbox_->cancelled() || !engine_.is_live())
+        if (text.empty() || is_cancelled() || !engine_.is_live())
             return {};
-        if (!accessibility_trusted()) {
+        const bool ax_ok = accessibility_trusted();
+        engine_.set_accessibility_trusted(ax_ok);
+        if (!ax_ok) {
             if (hud_ && engine_.is_live())
                 hud_->set(HudState::error, {{}, "Allow Accessibility in Settings"});
             if (!std::exchange(untrusted_logged_, true)) {
@@ -294,8 +340,11 @@ class EngineActor {
 
     std::string handle_socket_call(const SocketCall &call) {
         switch (call.kind) {
-        case SocketCall::Kind::transcribe:
-            return "OK " + engine_.transcribe(call.samples, call.lang, "file");
+        case SocketCall::Kind::transcribe: {
+            // Read the WAV on the actor thread so disk I/O never blocks the kqueue reactor.
+            const auto samples = read_wav(call.arg);
+            return "OK " + engine_.transcribe(samples, call.lang, "file");
+        }
         case SocketCall::Kind::start: {
             const auto fx = engine_.transition(SessionEvent::socket_start);
             if (!fx.accepted)
@@ -333,20 +382,6 @@ class EngineActor {
             }
             return "OK " + engine_.transcribe(samples, call.lang, "dictation");
         }
-        case SocketCall::Kind::abort: {
-            const auto fx = engine_.transition(SessionEvent::abort);
-            if (fx.abort_all) {
-                engine_.recorder.abort();
-                engine_.record_diag(DiagKind::mic_stop, 0, 0, "abort");
-            }
-            if (hud_) {
-                if (fx.hud_set)
-                    hud_->set(*fx.hud_set);
-                if (fx.hud_session_active)
-                    hud_->set_session_active(*fx.hud_session_active);
-            }
-            return "OK";
-        }
         case SocketCall::Kind::reload_vocab: {
             const std::string target = call.arg.empty() ? engine_.vocab_path : call.arg;
             engine_.transcriber.set_vocab(target);
@@ -357,19 +392,53 @@ class EngineActor {
         throw std::runtime_error("unknown socket command");
     }
 
-    void drain_socket_calls() {
-        SocketCall *call = nullptr;
-        while (socket_queue_.try_pop(call)) {
-            if (!call)
-                continue;
-            try {
-                call->reply = handle_socket_call(*call);
-            } catch (...) {
-                engine_.record_diag(DiagKind::error, static_cast<int32_t>(call->kind), 0, "socket_call_error");
-                call->error = std::current_exception();
-            }
-            call->done.signal();
+    void execute_abort(uint64_t target) {
+        const auto fx = engine_.transition(SessionEvent::abort);
+        if (fx.abort_all) {
+            engine_.recorder.abort();
+            engine_.record_diag(DiagKind::mic_stop, 0, 0, "abort");
         }
+        if (hud_) {
+            if (fx.hud_set)
+                hud_->set(*fx.hud_set);
+            if (fx.hud_session_active)
+                hud_->set_session_active(*fx.hud_session_active);
+        }
+        handled_abort_seq_.store(target, std::memory_order_release);
+    }
+
+    bool handle_pending_abort() {
+        const uint64_t target = abort_seq_.load(std::memory_order_acquire);
+        if (target <= handled_abort_seq_.load(std::memory_order_relaxed))
+            return false;
+        execute_abort(target);
+        return true;
+    }
+
+    void drain_socket_calls() {
+        uint8_t slot_idx = 0;
+        while (!mailbox_->quitting() && submit_queue_.try_pop(slot_idx)) {
+            if (slot_idx >= max_pending_calls)
+                continue;
+            SocketCall &call = call_pool_[slot_idx];
+            const uint64_t pending_abort = abort_seq_.load(std::memory_order_acquire);
+            if (pending_abort > handled_abort_seq_.load(std::memory_order_relaxed) && pending_abort < call.seq)
+                execute_abort(pending_abort);
+            try {
+                call.reply = handle_socket_call(call);
+            } catch (const std::exception &e) {
+                engine_.record_diag(DiagKind::error, static_cast<int32_t>(call.kind), 0, "socket_call_error");
+                call.reply = std::string("ERR ") + e.what();
+            } catch (...) {
+                engine_.record_diag(DiagKind::error, static_cast<int32_t>(call.kind), 0, "socket_call_error");
+                call.reply = "ERR internal daemon error";
+            }
+            call.arg.clear();
+            (void)complete_queue_.try_push(slot_idx);
+            completion_wake_.signal();
+        }
+        if (!mailbox_->quitting())
+            (void)handle_pending_abort();
     }
 
     void cancel(std::string_view error_msg = {}) {
@@ -391,6 +460,8 @@ class EngineActor {
     }
 
     void finish(LiveStream &stream, size_t typed_words, size_t &last_dropped, size_t &last_recoveries) {
+        if (handle_pending_abort())
+            return;
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
             return cancel();
@@ -418,6 +489,8 @@ class EngineActor {
             peak = engine_.recorder.peak();
             record_audio_health(last_dropped, last_recoveries);
         }
+        if (handle_pending_abort())
+            return;
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
             return cancel();
@@ -432,6 +505,8 @@ class EngineActor {
                                    return engine_.live_words(samples, pass);
                                })
                 .text();
+        if (handle_pending_abort())
+            return;
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
             return cancel();
@@ -439,6 +514,8 @@ class EngineActor {
         if (!engine_.is_live())
             return;
         const EmitResult typed = emit_live_text(emitted);
+        if (handle_pending_abort())
+            return;
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
             return cancel();
@@ -510,7 +587,7 @@ class EngineActor {
         for (size_t wake_at = LiveStream::min_window;;) {
             const auto wake = engine_.recorder.wait_for(
                 wake_at, Clock::now() + audio_stall,
-                [this] { return mailbox_->requested() || !socket_queue_.empty(); });
+                [this] { return mailbox_->requested() || !submit_queue_.empty() || abort_pending(); });
             drain_socket_calls();
             switch (mailbox_->take_pending()) {
             case HotkeyRequest::quit:
@@ -575,7 +652,7 @@ class EngineActor {
                                     clamp_i32(typed.action.erase_utf8_chars),
                                     voice_command_name(typed.action.command), 1u);
             }
-            if (hud_ && !mailbox_->cancelled() && engine_.session_state() == SessionState::live_active) {
+            if (hud_ && !is_cancelled() && engine_.session_state() == SessionState::live_active) {
                 auto snapshot = stream.hud_snapshot();
                 if (!shown || !(*shown == snapshot)) {
                     HudUpdate update;
@@ -594,7 +671,6 @@ class EngineActor {
             drain_socket_calls();
             switch (mailbox_->take_pending()) {
             case HotkeyRequest::quit:
-                drain_socket_calls();
                 return;
             case HotkeyRequest::toggle:
                 try {
@@ -607,14 +683,15 @@ class EngineActor {
                 break;
             case HotkeyRequest::none:
             case HotkeyRequest::cancel:
-                if (socket_queue_.empty() && !mailbox_->requested()) {
+                if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending()) {
                     if (engine_.session_state() == SessionState::socket_recording) {
                         const size_t drained = engine_.recorder.slice_from(std::numeric_limits<size_t>::max()).end;
                         if (engine_.recorder.wait_for(
                                 drained + sample_rate, Clock::now() + audio_stall,
-                                [this] { return !socket_queue_.empty() || mailbox_->requested(); }) ==
-                            Recorder::Wake::stopped) {
-                            if (socket_queue_.empty() && !mailbox_->requested())
+                                [this] {
+                                    return !submit_queue_.empty() || mailbox_->requested() || abort_pending();
+                                }) == Recorder::Wake::stopped) {
+                            if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending())
                                 wake_->wait();
                         }
                     } else {
@@ -627,9 +704,11 @@ class EngineActor {
     }
 
   public:
-    EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands, std::shared_ptr<WakeSignal> wake)
+    EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands, std::shared_ptr<WakeSignal> wake,
+                ReactorWake completion_wake)
         : engine_(engine), hud_(hud), max_samples_(max_samples), voice_commands_(voice_commands),
-          wake_(std::move(wake)), mailbox_(std::make_shared<HotkeyMailbox>(wake_)), thread_([this] { run(); }) {}
+          wake_(std::move(wake)), mailbox_(std::make_shared<HotkeyMailbox>(wake_)), completion_wake_(completion_wake),
+          thread_([this] { run(); }) {}
 
     EngineActor(const EngineActor &) = delete;
     EngineActor &operator=(const EngineActor &) = delete;
@@ -638,25 +717,65 @@ class EngineActor {
         mailbox_->post(HotkeyRequest::quit);
         if (thread_.joinable())
             thread_.join();
-        drain_socket_calls();
     }
 
     const std::shared_ptr<HotkeyMailbox> &mailbox() const { return mailbox_; }
 
-    std::string call(SocketCall::Kind kind, Language lang = Language::detect, std::string arg = {},
-                     std::vector<float> samples = {}) {
-        SocketCall sc;
-        sc.kind = kind;
-        sc.lang = lang;
-        sc.arg = std::move(arg);
-        sc.samples = std::move(samples);
-        if (!socket_queue_.try_push(&sc))
-            throw std::runtime_error("daemon command queue full");
+    // Reactor-thread-only: submits an async command into the fixed-size pool without blocking.
+    // Returns false immediately when all `max_pending_calls` slots are in flight.
+    bool submit(uint64_t request_id, SocketCall::Kind kind, Language lang = Language::detect, std::string arg = {}) {
+        uint8_t slot_idx = max_pending_calls;
+        for (uint8_t i = 0; i < max_pending_calls; ++i) {
+            if (!slot_in_use_[i]) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx == max_pending_calls)
+            return false;
+        SocketCall &slot = call_pool_[slot_idx];
+        slot.request_id = request_id;
+        slot.seq = ++next_dispatch_seq_;
+        slot.kind = kind;
+        slot.lang = lang;
+        slot.arg = std::move(arg);
+        slot.reply.clear();
+        slot_in_use_[slot_idx] = true;
+        if (!submit_queue_.try_push(slot_idx)) {
+            slot_in_use_[slot_idx] = false;
+            return false;
+        }
         wake_->signal();
-        sc.done.wait();
-        if (sc.error)
-            std::rethrow_exception(sc.error);
-        return std::move(sc.reply);
+        return true;
+    }
+
+    // Reactor-thread-only: acknowledges ABORT immediately without waiting on inference or consuming a pool slot.
+    void request_abort() noexcept {
+        const uint64_t seq = ++next_dispatch_seq_;
+        abort_seq_.store(seq, std::memory_order_release);
+        wake_->signal();
+    }
+
+    bool abort_pending_for_status() const noexcept {
+        const uint64_t req = abort_seq_.load(std::memory_order_acquire);
+        const uint64_t done = handled_abort_seq_.load(std::memory_order_acquire);
+        return req > done;
+    }
+
+    // Reactor-thread-only: drains completed pool slots and invokes `on_complete(request_id, reply)`.
+    template <typename OnComplete> void drain_completions(OnComplete &&on_complete) {
+        uint8_t slot_idx = 0;
+        while (complete_queue_.try_pop(slot_idx)) {
+            if (slot_idx >= max_pending_calls)
+                continue;
+            SocketCall &slot = call_pool_[slot_idx];
+            const uint64_t req_id = slot.request_id;
+            std::string reply = std::move(slot.reply);
+            slot.request_id = 0;
+            slot.reply.clear();
+            slot_in_use_[slot_idx] = false;
+            on_complete(req_id, std::move(reply));
+        }
     }
 };
 
@@ -665,17 +784,26 @@ struct Daemon {
     EngineActor &actor;
     const Hotkeys *hotkeys = nullptr;
 
-    std::string handle(std::string_view line) {
+    // Non-blocking reactor handler: returns an immediate reply for STATUS, TRACE, ABORT, errors, and overload
+    // ("ERR busy"), or std::nullopt when an owned SocketCall slot was submitted to EngineActor.
+    std::optional<std::string> handle(uint64_t request_id, std::string_view line) {
         const auto [command, rest] = head(trim(line));
         if (command == "STATUS") {
-            std::string status = engine.is_recording() ? "OK recording" : "OK idle";
-            // Without the permission the hotkeys do not attach and typed text is dropped.
-            if ((hotkeys && !hotkeys->attached()) || !accessibility_trusted())
+            const bool recording = !actor.abort_pending_for_status() && engine.is_recording();
+            std::string status = recording ? "OK recording" : "OK idle";
+            // Read atomic snapshots only so STATUS never blocks the kqueue reactor on synchronous tccd XPC.
+            const bool waiting_for_ax =
+                hotkeys ? !hotkeys->attached() : !engine.accessibility_trusted_snapshot();
+            if (waiting_for_ax)
                 status += " (waiting for Accessibility)";
             return status;
         }
         if (command == "TRACE" || command == "trace")
             return "OK " + engine.diag_trace_json();
+        if (command == "ABORT") {
+            actor.request_abort();
+            return std::string("OK");
+        }
         if (command == "TRANSCRIBE") {
             // The path may contain spaces; a trailing word is a language only if it names one.
             auto path = rest;
@@ -688,49 +816,41 @@ struct Daemon {
             }
             if (path.empty() || path[0] != '/')
                 throw std::runtime_error("TRANSCRIBE needs an absolute WAV path");
-            // Read the file on the socket thread so disk I/O never stalls live dictation.
-            auto samples = read_wav(std::string(path));
-            return actor.call(SocketCall::Kind::transcribe, lang, {}, std::move(samples));
+            if (!actor.submit(request_id, SocketCall::Kind::transcribe, lang, std::string(path)))
+                return std::string("ERR busy");
+            return std::nullopt;
         }
-        if (command == "START")
-            return actor.call(SocketCall::Kind::start);
-        if (command == "STOP")
-            return actor.call(SocketCall::Kind::stop, language_or(rest, engine.language));
-        if (command == "ABORT")
-            return actor.call(SocketCall::Kind::abort);
-        if (command == "RELOAD_VOCAB")
-            return actor.call(SocketCall::Kind::reload_vocab, engine.language, std::string(rest));
+        if (command == "START") {
+            if (!actor.submit(request_id, SocketCall::Kind::start))
+                return std::string("ERR busy");
+            return std::nullopt;
+        }
+        if (command == "STOP") {
+            const Language lang = language_or(rest, engine.language);
+            if (!actor.submit(request_id, SocketCall::Kind::stop, lang))
+                return std::string("ERR busy");
+            return std::nullopt;
+        }
+        if (command == "RELOAD_VOCAB") {
+            if (!actor.submit(request_id, SocketCall::Kind::reload_vocab, engine.language, std::string(rest)))
+                return std::string("ERR busy");
+            return std::nullopt;
+        }
         throw std::runtime_error("unknown command '" + std::string(command) + "'");
     }
 };
-} // namespace
+void register_user_events(int kq_fd) {
+    for (const uintptr_t ident : {shutdown_event_ident, completion_event_ident}) {
+        struct kevent change {};
+        EV_SET(&change, ident, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+        if (kevent(kq_fd, &change, 1, nullptr, 0, nullptr) != 0)
+            throw system_error("kevent");
+    }
+}
 
-void serve(const ServeOptions &options) {
-    // Signals are taken from the kqueue, so a SIGTERM during model compilation still ends in a clean shutdown.
-    Fd events(kqueue());
-    if (events.get() < 0)
-        throw system_error("kqueue");
-    for (const int s : signals) {
-        std::signal(s, SIG_IGN);
-        struct kevent change {};
-        EV_SET(&change, s, EVFILT_SIGNAL, EV_ADD, 0, 0, nullptr);
-        if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
-            throw system_error("kevent");
-    }
-    {
-        struct kevent change {};
-        EV_SET(&change, shutdown_event_ident, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
-        if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
-            throw system_error("kevent");
-    }
-    const Fd lock = ipc::claim(options.socket);
-    const auto t = Clock::now();
-    const auto transcriber = make_transcriber(options.backend, options.model, options.precision);
-    transcriber->set_active_languages(options.active_languages);
-    if (!options.vocab.empty())
-        transcriber->set_vocab(options.vocab);
-    const double load_ms = ms_since(t);
-    std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), load_ms);
+void serve_loaded(int events_fd, Transcriber &transcriber, const ServeOptions &options, double load_ms,
+                  const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready) {
+    const ReactorWake completion_wake{events_fd, completion_event_ident};
     auto wake = std::make_shared<WakeSignal>();
     Recorder recorder(wake);
     Listener listener(options.socket);
@@ -742,22 +862,34 @@ void serve(const ServeOptions &options) {
     {
         struct kevent change {};
         EV_SET(&change, listener.fd(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
-        if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
+        if (kevent(events_fd, &change, 1, nullptr, 0, nullptr) != 0)
             throw system_error("kevent");
     }
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
-    Engine engine{*transcriber, recorder, options.language, options.vocab};
+    Engine engine{transcriber, recorder, options.language, options.vocab};
+    engine.set_accessibility_trusted(accessibility_trusted());
     engine.record_diag(DiagKind::engine_load, clamp_ms_i32(load_ms), options.precision == Precision::q8 ? 8 : 4,
                        "cohere_coreml");
     const auto run_server = [&](Daemon &daemon) {
-        ClientReactor reactor(events.get(), listener.fd(),
-                              [&](std::string_view line) { return daemon.handle(line); });
+        ClientReactor reactor(events_fd, listener.fd(),
+                              ClientReactor::AsyncHandler([&](uint64_t request_id, std::string_view line) {
+                                  return daemon.handle(request_id, line);
+                              }));
+        const auto flush_completions = [&] {
+            daemon.actor.drain_completions([&](uint64_t req_id, std::string reply) {
+                (void)reactor.complete(req_id, std::move(reply));
+            });
+        };
+        if (on_ready)
+            on_ready(events_fd, shutdown_event_ident);
         struct kevent batch[16];
         for (;;) {
+            flush_completions();
             struct timespec ts {};
             const struct timespec *timeout = reactor.next_timeout(ts);
-            const int n = kevent(events.get(), nullptr, 0, batch, 16, timeout);
+            const int n = kevent(events_fd, nullptr, 0, batch, 16, timeout);
             if (n < 0 && errno == EINTR) {
+                flush_completions();
                 reactor.expire_timed_out();
                 continue;
             }
@@ -773,6 +905,8 @@ void serve(const ServeOptions &options) {
                     return;
                 }
             }
+            // Reclaim finished SocketCall slots before processing new client requests.
+            flush_completions();
             bool listener_ready = false;
             for (int i = 0; i < n; ++i) {
                 if (batch[i].filter == EVFILT_READ && int(batch[i].ident) == listener.fd()) {
@@ -783,12 +917,13 @@ void serve(const ServeOptions &options) {
             }
             if (listener_ready)
                 reactor.accept_available();
+            flush_completions();
             reactor.expire_timed_out();
         }
     };
     if (!options.hotkeys) {
         EngineActor actor(engine, nullptr, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
-                          wake);
+                          wake, completion_wake);
         Daemon daemon{engine, actor};
         run_server(daemon);
         return;
@@ -808,7 +943,8 @@ void serve(const ServeOptions &options) {
                 static_cast<Hud *>(ctx)->set_level(rms);
         },
         &hud);
-    EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands, wake);
+    EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands, wake,
+                      completion_wake);
     Hotkeys hotkeys([mailbox = actor.mailbox(), &engine](Hotkey key) {
         switch (key) {
         case Hotkey::toggle:
@@ -845,10 +981,47 @@ void serve(const ServeOptions &options) {
                 if (thread.joinable())
                     thread.join();
             }
-        } join_server{events.get(), server_thread};
+        } join_server{events_fd, server_thread};
         hud.run();
     }
     if (loop_error)
         std::rethrow_exception(loop_error);
+}
+} // namespace
+
+void serve(const ServeOptions &options) {
+    // Signals are taken from the kqueue, so a SIGTERM during model compilation still ends in a clean shutdown.
+    Fd events(kqueue());
+    if (events.get() < 0)
+        throw system_error("kqueue");
+    for (const int s : signals) {
+        std::signal(s, SIG_IGN);
+        struct kevent change {};
+        EV_SET(&change, s, EVFILT_SIGNAL, EV_ADD, 0, 0, nullptr);
+        if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
+            throw system_error("kevent");
+    }
+    register_user_events(events.get());
+    const Fd lock = ipc::claim(options.socket);
+    const auto t = Clock::now();
+    const auto transcriber = make_transcriber(options.backend, options.model, options.precision);
+    transcriber->set_active_languages(options.active_languages);
+    if (!options.vocab.empty())
+        transcriber->set_vocab(options.vocab);
+    const double load_ms = ms_since(t);
+    std::fprintf(stderr, "ane-dictate: model %s loaded in %.0f ms\n", options.model.c_str(), load_ms);
+    serve_loaded(events.get(), *transcriber, options, load_ms, {});
+}
+
+void serve_with_transcriber(Transcriber &transcriber, const ServeOptions &options,
+                            std::function<void(int kq_fd, uintptr_t shutdown_ident)> on_ready) {
+    Fd events(kqueue());
+    if (events.get() < 0)
+        throw system_error("kqueue");
+    register_user_events(events.get());
+    const Fd lock = ipc::claim(options.socket);
+    ServeOptions opts = options;
+    opts.hotkeys = false;
+    serve_loaded(events.get(), transcriber, opts, 0.0, on_ready);
 }
 } // namespace dictate

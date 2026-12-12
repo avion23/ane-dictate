@@ -74,16 +74,24 @@ class Listener {
 std::optional<std::string> request(const std::string &socket, const std::string &line);
 
 // Bounded non-blocking kqueue reactor for accepted AF_UNIX clients: multiplexes partial reads, oversized-line
-// rejection, and non-blocking reply writes across up to `max_clients` concurrent peers with strict per-phase
-// deadlines and zero idle polling. Single-owner on the reactor thread; zero locks.
+// rejection, deferred async completions, and non-blocking reply writes across up to `max_clients` concurrent peers
+// with strict per-phase deadlines and zero idle polling. Single-owner on the reactor thread; zero locks.
 class ClientReactor {
   public:
     static constexpr size_t max_clients = 8;
     using Handler = std::function<std::string(std::string_view)>;
+    // Returns an immediate reply string, or std::nullopt to defer completion until complete(request_id, reply).
+    using AsyncHandler = std::function<std::optional<std::string>(uint64_t request_id, std::string_view)>;
 
     ClientReactor(int kq_fd, int listener_fd, Handler handler,
                   Clock::duration timeout = std::chrono::seconds(io_timeout.tv_sec) +
                                             std::chrono::microseconds(io_timeout.tv_usec),
+                  size_t max_line = max_request, size_t max_out = max_reply);
+    ClientReactor(int kq_fd, int listener_fd, AsyncHandler handler,
+                  Clock::duration timeout = std::chrono::seconds(io_timeout.tv_sec) +
+                                            std::chrono::microseconds(io_timeout.tv_usec),
+                  Clock::duration pending_timeout = std::chrono::seconds(reply_timeout.tv_sec) +
+                                                    std::chrono::microseconds(reply_timeout.tv_usec),
                   size_t max_line = max_request, size_t max_out = max_reply);
     ClientReactor(const ClientReactor &) = delete;
     ClientReactor &operator=(const ClientReactor &) = delete;
@@ -95,15 +103,19 @@ class ClientReactor {
     void accept_available();
     // Handles one client EVFILT_READ or EVFILT_WRITE event from kevent().
     void handle_event(int fd, int16_t filter);
-    // Closes any active client whose read or write phase exceeded its deadline.
+    // Completes a deferred request previously returned as std::nullopt by AsyncHandler. Returns false if the
+    // request's client already timed out or disconnected (stale reply is safely dropped).
+    bool complete(uint64_t request_id, std::string reply);
+    // Closes any active client whose read, pending, or write phase exceeded its deadline.
     void expire_timed_out(Clock::time_point now = Clock::now());
     size_t active_clients() const noexcept { return active_count_; }
 
   private:
-    enum class Phase : uint8_t { empty, reading, writing };
+    enum class Phase : uint8_t { empty, reading, pending, writing };
     struct Slot {
         Fd fd{-1};
         Phase phase = Phase::empty;
+        uint64_t request_id = 0;
         std::string rx;
         std::string tx;
         size_t tx_off = 0;
@@ -112,12 +124,14 @@ class ClientReactor {
 
     int kq_fd_ = -1;
     int listener_fd_ = -1;
-    Handler handler_;
+    AsyncHandler handler_;
     Clock::duration timeout_;
+    Clock::duration pending_timeout_;
     size_t max_line_ = max_request;
     size_t max_out_ = max_reply;
     std::array<Slot, max_clients> slots_{};
     size_t active_count_ = 0;
+    uint64_t next_request_id_ = 0;
     bool listener_paused_ = false;
 
     Slot *find_slot(int fd) noexcept;

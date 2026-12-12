@@ -196,7 +196,7 @@ Listener::Listener(std::string path) : fd_(stream_socket()), path_(std::move(pat
         errno = bind_errno;
         throw system_error(path_);
     }
-    if (listen(fd_.get(), 8) != 0) {
+    if (listen(fd_.get(), 16) != 0) {
         const auto error = system_error("listen");
         unlink(path_.c_str());
         throw error;
@@ -230,8 +230,18 @@ std::optional<std::string> request(const std::string &socket, const std::string 
 
 ClientReactor::ClientReactor(int kq_fd, int listener_fd, Handler handler, Clock::duration timeout, size_t max_line,
                              size_t max_out)
-    : kq_fd_(kq_fd), listener_fd_(listener_fd), handler_(std::move(handler)), timeout_(timeout), max_line_(max_line),
-      max_out_(max_out) {}
+    : ClientReactor(
+          kq_fd, listener_fd,
+          AsyncHandler([h = std::move(handler)](uint64_t, std::string_view line) -> std::optional<std::string> {
+              return h(line);
+          }),
+          timeout, std::chrono::seconds(reply_timeout.tv_sec) + std::chrono::microseconds(reply_timeout.tv_usec),
+          max_line, max_out) {}
+
+ClientReactor::ClientReactor(int kq_fd, int listener_fd, AsyncHandler handler, Clock::duration timeout,
+                             Clock::duration pending_timeout, size_t max_line, size_t max_out)
+    : kq_fd_(kq_fd), listener_fd_(listener_fd), handler_(std::move(handler)), timeout_(timeout),
+      pending_timeout_(pending_timeout), max_line_(max_line), max_out_(max_out) {}
 
 ClientReactor::~ClientReactor() {
     for (Slot &slot : slots_) {
@@ -280,6 +290,7 @@ void ClientReactor::close_slot(Slot &slot) noexcept {
         return;
     slot.fd.reset();
     slot.phase = Phase::empty;
+    slot.request_id = 0;
     slot.rx.clear();
     std::string{}.swap(slot.tx);
     slot.tx_off = 0;
@@ -405,14 +416,21 @@ void ClientReactor::on_readable(Slot &slot) {
         slot.rx.append(buf, size_t(end - buf));
         if (end != buf + n) {
             arm_filter(slot.fd.get(), EVFILT_READ, EV_DELETE);
-            std::string reply;
+            const uint64_t req_id = ++next_request_id_;
+            std::optional<std::string> immediate;
             try {
-                reply = handler_(slot.rx);
+                immediate = handler_(req_id, slot.rx);
             } catch (const std::exception &e) {
-                reply = std::string("ERR ") + e.what();
+                immediate = std::string("ERR ") + e.what();
             }
             slot.rx.clear();
-            begin_write(slot, std::move(reply));
+            if (immediate.has_value()) {
+                begin_write(slot, std::move(*immediate));
+            } else {
+                slot.phase = Phase::pending;
+                slot.request_id = req_id;
+                slot.deadline = Clock::now() + pending_timeout_;
+            }
             return;
         }
         if (slot.rx.size() >= max_line_) {
@@ -443,12 +461,26 @@ void ClientReactor::on_writable(Slot &slot) {
     close_slot(slot);
 }
 
+bool ClientReactor::complete(uint64_t request_id, std::string reply) {
+    if (request_id == 0)
+        return false;
+    for (Slot &slot : slots_) {
+        if (slot.phase == Phase::pending && slot.request_id == request_id) {
+            slot.request_id = 0;
+            begin_write(slot, std::move(reply));
+            return true;
+        }
+    }
+    return false;
+}
+
 void ClientReactor::handle_event(int fd, int16_t filter) {
     Slot *slot = find_slot(fd);
     if (!slot)
         return;
     switch (slot->phase) {
     case Phase::empty:
+    case Phase::pending:
         return;
     case Phase::reading:
         if (filter == EVFILT_READ)
