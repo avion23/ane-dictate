@@ -8,7 +8,7 @@ from enum import StrEnum
 
 import numpy as np
 
-from ane_weights.gptq import gptq_quantize_matrix
+from ane_weights.gptq import gptq_quantize_matrix, weighted_kmeans_1d_fp16
 
 
 class HealingState(StrEnum):
@@ -163,6 +163,87 @@ def _lloyd_1d_centroids(values: np.ndarray, n_centroids: int = 16, iters: int = 
     return np.sort(cents)
 
 
+def solve_moment_gptq_w4(
+    weight: np.ndarray,
+    moment: np.ndarray,
+    *,
+    group_rows: int = 32,
+    n_centroids: int = 16,
+    damp_rel: float = 1e-2,
+    block_cols: int = 64,
+    actorder: bool = True,
+    compute_rtn_baseline: bool = True,
+) -> tuple[np.ndarray, float, float]:
+    """Moment-native Cholesky `Sigma_X`-GPTQ 4-bit LUT solver minimizing `tr((W - W_hat) M (W - W_hat)^T) / out_c`.
+
+    Accepts the `[in_c, in_c]` PSD second-moment / covariance matrix `moment` directly (avoiding `psd_gram_factor`
+    and redundant `X^T X` reconstruction). When `actorder=True`, columns are stably permuted by descending
+    `diag(moment)` before Cholesky GPTQ and unpermuted afterward: mathematically equivariant in objective,
+    zero runtime cost, and preserves exact per-`group_rows` 16-entry FP16 LUT cardinality.
+
+    Returns `(quantized_weight_f32, gptq_output_mse, naive_rtn_output_mse)`.
+    """
+    w = np.asarray(weight, dtype=np.float64)
+    m = np.asarray(moment, dtype=np.float64)
+    if w.ndim != 2 or w.shape[0] == 0 or w.shape[1] == 0:
+        raise ValueError(f"weight must be a non-empty 2D matrix, got shape {w.shape}")
+    out_c, in_c = w.shape
+    if group_rows < 1 or out_c % group_rows != 0:
+        raise ValueError(f"out_c={out_c} must be divisible by group_rows={group_rows}")
+    if m.ndim != 2 or m.shape != (in_c, in_c):
+        raise ValueError(f"moment must be square [{in_c}, {in_c}], got shape {m.shape}")
+    if not (np.all(np.isfinite(w)) and np.all(np.isfinite(m))):
+        raise ValueError("weight and moment must be finite")
+    m = 0.5 * (m + m.T)
+    trace = float(np.trace(m))
+    if not math.isfinite(trace) or trace <= 0.0:
+        raise ValueError(f"moment matrix has zero or non-positive trace: {trace}")
+
+    hess = 2.0 * m
+    if actorder:
+        perm = np.argsort(-np.diag(hess), kind="stable")
+        inv_perm = np.argsort(perm)
+        w_p = np.ascontiguousarray(w[:, perm], dtype=np.float32)
+        h_p = np.ascontiguousarray(hess[np.ix_(perm, perm)], dtype=np.float64)
+        w_gptq_p = gptq_quantize_matrix(
+            w_p,
+            h_p,
+            "q4",
+            damp_frac=damp_rel,
+            blocksize=block_cols,
+            group_size=group_rows,
+            n_centroids=n_centroids,
+        )
+        w_gptq = np.ascontiguousarray(w_gptq_p[:, inv_perm], dtype=np.float32)
+    else:
+        w_gptq = gptq_quantize_matrix(
+            w.astype(np.float32),
+            hess,
+            "q4",
+            damp_frac=damp_rel,
+            blocksize=block_cols,
+            group_size=group_rows,
+            n_centroids=n_centroids,
+        )
+
+    diff_g = w - w_gptq.astype(np.float64)
+    mse_gptq = max(0.0, float(np.sum((diff_g @ m) * diff_g) / float(out_c)))
+
+    if compute_rtn_baseline:
+        w_rtn = np.empty_like(w)
+        ones = np.ones(in_c, dtype=np.float64)
+        for r0 in range(0, out_c, group_rows):
+            grp = w[r0 : r0 + group_rows]
+            cents = weighted_kmeans_1d_fp16(grp, ones, n_centroids=n_centroids)
+            nearest = np.argmin(np.abs(grp[..., None] - cents[None, None, :]), axis=-1)
+            w_rtn[r0 : r0 + group_rows] = cents[nearest]
+        diff_r = w - w_rtn
+        mse_rtn = max(0.0, float(np.sum((diff_r @ m) * diff_r) / float(out_c)))
+    else:
+        mse_rtn = float("nan")
+    return w_gptq.astype(np.float32), mse_gptq, mse_rtn
+
+
 def solve_block_gptq_w4(
     weight: np.ndarray,
     activations: np.ndarray,
@@ -171,6 +252,7 @@ def solve_block_gptq_w4(
     n_centroids: int = 16,
     damp_rel: float = 1e-2,
     block_cols: int = 64,
+    actorder: bool = True,
 ) -> tuple[np.ndarray, float, float]:
     """Cholesky `Sigma_X`-GPTQ 4-bit LUT solver minimizing `||W X^T - W_hat X^T||_F^2`.
 
@@ -188,28 +270,17 @@ def solve_block_gptq_w4(
     if not (np.all(np.isfinite(w)) and np.all(np.isfinite(x))):
         raise ValueError("weight and activations must be finite")
 
-    # Pre-fit 16-entry LUT centroids per 32-row group for the naive RTN baseline.
-    w_rtn = np.empty_like(w)
-    for r0 in range(0, out_c, group_rows):
-        grp = w[r0 : r0 + group_rows]
-        cents = _lloyd_1d_centroids(grp, n_centroids=n_centroids)
-        nearest = np.argmin(np.abs(grp[..., None] - cents[None, None, :]), axis=-1)
-        w_rtn[r0 : r0 + group_rows] = cents[nearest]
-
-    hess = (2.0 * (x.T @ x)) / max(1, x.shape[0])
-    w_gptq = gptq_quantize_matrix(
-        w.astype(np.float32),
-        hess,
-        "q4",
-        damp_frac=damp_rel,
-        blocksize=block_cols,
-        group_size=group_rows,
+    moment = (x.T @ x) / float(max(1, x.shape[0]))
+    return solve_moment_gptq_w4(
+        w,
+        moment,
+        group_rows=group_rows,
         n_centroids=n_centroids,
+        damp_rel=damp_rel,
+        block_cols=block_cols,
+        actorder=actorder,
+        compute_rtn_baseline=True,
     )
-    y_ref = x @ w.T
-    mse_gptq = float(np.mean((y_ref - x @ w_gptq.astype(np.float64).T) ** 2))
-    mse_rtn = float(np.mean((y_ref - x @ w_rtn.T) ** 2))
-    return w_gptq.astype(np.float32), mse_gptq, mse_rtn
 
 
 def teacher_student_kl_loss(
