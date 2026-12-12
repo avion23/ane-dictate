@@ -138,7 +138,7 @@ CODESWITCH_PROMPTS: tuple[tuple[tuple[str, str], ...], ...] = (
 
 JARGON_TERMS: tuple[str, ...] = (
     "Parakeet",
-    "Walduk",
+    "Kestrelix",
     "CoreML",
     "ane-dictate",
     "FastConformer",
@@ -148,8 +148,8 @@ JARGON_TERMS: tuple[str, ...] = (
 
 JARGON_PROMPTS: tuple[str, ...] = (
     "Parakeet uses FastConformer with LayerNorm and GPTQ quantization on CoreML.",
-    "Configure ane-dictate for Walduk with CoreML and Parakeet.",
-    "Compare Walduk against Parakeet after LayerNorm and GPTQ tuning.",
+    "Configure ane-dictate for Kestrelix with CoreML and Parakeet.",
+    "Compare Kestrelix against Parakeet after LayerNorm and GPTQ tuning.",
     "Run FastConformer diagnostics in ane-dictate before exporting CoreML for $250.",
 )
 
@@ -160,7 +160,7 @@ CLEAN_CONTROL_PROMPTS: tuple[str, ...] = (
 
 DEFAULT_JARGON_CORRECTIONS: tuple[dict[str, str], ...] = (
     {"raw": "paracade uses fast conformer", "corrected": "Parakeet uses FastConformer"},
-    {"raw": "well duck with core ml", "corrected": "Walduk with CoreML"},
+    {"raw": "cast relics with core ml", "corrected": "Kestrelix with CoreML"},
     {"raw": "ane dictate uses layer norm and gpt q", "corrected": "ane-dictate uses LayerNorm and GPTQ"},
 )
 

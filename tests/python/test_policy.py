@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import getpass
 import math
+import re
 import subprocess
 from pathlib import Path
 
@@ -53,11 +55,33 @@ def test_cli_and_lut_defaults_follow_the_cache_dir(monkeypatch: pytest.MonkeyPat
 def test_no_user_home_paths_in_tracked_files() -> None:
     """No tracked file names a concrete user's home; defaults derive from Path.home() / default_cache_dir()."""
     users = "/" + "Users" + "/"  # assembled so that this file does not contain what it searches for
-    needle = users + "avion"
-    hits = subprocess.run(["git", "grep", "-n", needle], cwd=REPO, capture_output=True, text=True, check=False)
-    if hits.returncode not in (0, 1):
-        pytest.skip(f"git grep unavailable: {hits.stderr.strip()}")
-    assert hits.stdout == ""
+    home_needles = {users + getpass.getuser(), str(Path.home())}
+    for needle in sorted(home_needles):
+        hits = subprocess.run(["git", "grep", "-nF", needle], cwd=REPO, capture_output=True, text=True, check=False)
+        if hits.returncode not in (0, 1):
+            pytest.skip(f"git grep unavailable: {hits.stderr.strip()}")
+        assert hits.stdout == ""
+
+    # No tracked file outside explicit synthetic config fixtures may embed any /Users/<name> path.
+    user_path_re = re.compile(re.escape(users) + r"([A-Za-z0-9][A-Za-z0-9._-]*)")
+    allowed_fixture_paths = {"tests/unit/config_test.cpp": frozenset({"alice", "bob"})}
+    tracked_hits = subprocess.run(
+        ["git", "grep", "-nE", users + r"[A-Za-z0-9][A-Za-z0-9._-]*"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tracked_hits.returncode not in (0, 1):
+        pytest.skip(f"git grep unavailable: {tracked_hits.stderr.strip()}")
+    unexpected: list[str] = []
+    for line in tracked_hits.stdout.splitlines():
+        rel_path, _, rest = line.partition(":")
+        allowed_users = allowed_fixture_paths.get(rel_path, frozenset())
+        matched_users = {m.group(1) for m in user_path_re.finditer(rest)}
+        if not matched_users <= allowed_users:
+            unexpected.append(line)
+    assert unexpected == []
 
     # The Python sources carry no absolute /Users/... string literal at all.
     offenders: list[str] = []
