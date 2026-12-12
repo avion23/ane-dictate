@@ -16,6 +16,8 @@
 namespace dictate {
 namespace {
 constexpr CGKeyCode key_return = 36;
+constexpr CGKeyCode key_delete = 51; // kVK_Delete (Backspace)
+static_assert(key_delete == kVK_Delete, "key_delete must match Carbon kVK_Delete");
 constexpr CGKeyCode key_d = CGKeyCode(HotkeyFilter::kKeyD);
 constexpr CGKeyCode key_f18 = CGKeyCode(HotkeyFilter::kKeyF18);
 constexpr UInt32 carbon_sig = HotkeyFilter::kCarbonSig;
@@ -230,6 +232,19 @@ void type_text(std::string_view utf8) {
         post_key(source.get(), 0, units.data() + at, end - at);
         at = end;
     }
+}
+
+void erase_chars(size_t count) {
+    if (count == 0)
+        return;
+    const Owned<CGEventSourceRef> source(CGEventSourceCreate(kCGEventSourceStatePrivate));
+    if (!source) {
+        std::fputs("ane-dictate: cannot create a private keyboard event source\n", stderr);
+        return;
+    }
+    wait_for_shortcut_modifiers_released();
+    for (size_t i = 0; i < count; ++i)
+        post_key(source.get(), key_delete, nullptr, 0);
 }
 
 struct Hotkeys::AccessObserver {

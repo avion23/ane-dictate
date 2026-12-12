@@ -35,8 +35,10 @@ endif()
 add_library(dictate_core STATIC
   src/core/audio_io.cpp
   src/core/config.cpp
+  src/core/diag_trace.cpp
   src/core/stream.cpp
-  src/core/transcript.cpp)
+  src/core/transcript.cpp
+  src/core/voice_commands.cpp)
 target_include_directories(dictate_core PUBLIC src)
 target_compile_options(dictate_core PRIVATE ${strict_flags})
 
@@ -214,8 +216,19 @@ target_compile_options(batch-test PRIVATE ${strict_flags})
 target_link_libraries(batch-test PRIVATE dictate_asr dictate_platform)
 add_test(NAME batch COMMAND batch-test)
 
+add_executable(voice-commands-test tests/unit/voice_commands_test.cpp)
+target_compile_options(voice-commands-test PRIVATE ${strict_flags})
+target_link_libraries(voice-commands-test PRIVATE dictate_core)
+add_test(NAME voice_commands COMMAND voice-commands-test)
+
+add_executable(diag-trace-test tests/unit/diag_trace_test.cpp)
+target_compile_options(diag-trace-test PRIVATE ${strict_flags})
+target_link_libraries(diag-trace-test PRIVATE dictate_core)
+add_test(NAME diag_trace COMMAND diag-trace-test)
+
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv ane_io
-  cohere_core cohere_sanitizer ffi batch session_fsm spsc_queue long_audio PROPERTIES LABELS "unit")
+  cohere_core cohere_sanitizer ffi batch session_fsm spsc_queue long_audio voice_commands diag_trace
+  PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)

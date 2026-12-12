@@ -131,6 +131,36 @@ void test_c11_and_realtime_primitives() {
     check(snap.is_finished && std::strcmp(snap.phase_name, "idle") == 0, "idle poll snapshot reports finished/idle");
     dictate_poll_snapshot_free(&snap);
     dictate_engine_destroy(eng);
+
+    dictate_diag_trace_c *trace = dictate_diag_trace_create();
+    check(trace != nullptr && (reinterpret_cast<uintptr_t>(trace) % 128u) == 0u,
+          "diag trace FFI handle is 128 B cache-line aligned");
+    dictate_diag_trace_record(trace, 1234u, DICTATE_DIAG_MIC_START, 16000, 1, "live", 0u);
+    dictate_diag_trace_record(trace, 2345u, DICTATE_DIAG_ASR_EVAL, 42, 1000, "tick", 0u);
+    check(dictate_diag_trace_total_recorded(trace) == 2u, "diag trace FFI records 2 events");
+    char *trace_json = dictate_diag_trace_format_json(trace);
+    check(trace_json != nullptr && std::strstr(trace_json, "\"kind\": \"mic_start\"") != nullptr &&
+              std::strstr(trace_json, "\"tag\": \"tick\"") != nullptr,
+          "diag trace FFI formats RFC 8259 JSON");
+    dictate_free_string(trace_json);
+    dictate_diag_trace_clear(trace);
+    dictate_diag_trace_destroy(trace);
+
+    dictate_voice_cmd_c *vcmd = dictate_voice_cmd_create();
+    check(vcmd != nullptr, "voice cmd FFI creates processor");
+    dictate_voice_edit_c edit{};
+    dictate_voice_cmd_process(vcmd, "Hi \xf0\x9f\x9a\x80", true, &edit);
+    check(edit.command == DICTATE_VOICE_CMD_NONE && edit.erase_utf8_chars == 0 && edit.erase_utf16_units == 0 &&
+              edit.insert_text && std::strcmp(edit.insert_text, "Hi \xf0\x9f\x9a\x80") == 0,
+          "voice cmd FFI passes through normal span");
+    dictate_voice_edit_free(&edit);
+    dictate_voice_cmd_process(vcmd, "Scratch that.", true, &edit);
+    check(edit.command == DICTATE_VOICE_CMD_SCRATCH_THAT && edit.erase_utf8_chars == 4 && edit.erase_utf16_units == 5 &&
+              edit.insert_text && edit.insert_text[0] == '\0',
+          "voice cmd FFI computes exact UTF-8/UTF-16 erase counts for emoji");
+    dictate_voice_edit_free(&edit);
+    dictate_voice_cmd_reset(vcmd);
+    dictate_voice_cmd_destroy(vcmd);
 }
 
 void test_concurrent_spsc_and_poll_gate_under_tsan() {

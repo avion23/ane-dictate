@@ -15,6 +15,8 @@ namespace dictate {
 // Types UTF-8 text at the keyboard focus as synthetic key events carrying Unicode strings; never uses the pasteboard.
 // Needs Accessibility permission, without which macOS drops the events.
 void type_text(std::string_view utf8);
+// Posts `count` synthetic Backspace (kVK_Delete) keystrokes at the keyboard focus with zero modifiers.
+void erase_chars(size_t count);
 bool accessibility_trusted();
 // As accessibility_trusted(), and when untrusted asks macOS to show its "allow in System Settings" dialog.
 bool prompt_accessibility();

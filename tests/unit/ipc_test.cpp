@@ -233,6 +233,8 @@ void reactor_checks() {
             [&](std::string_view line) -> std::string {
                 if (line == "STATUS")
                     return "OK idle";
+                if (line == "TRACE" || line == "trace")
+                    return "OK {\"schema_version\": 1, \"capacity\": 256, \"total_recorded\": 0, \"count\": 0, \"events\": []}";
                 if (line == "BIG")
                     return big_payload;
                 if (line == "TOO_BIG")
@@ -282,6 +284,9 @@ void reactor_checks() {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
         check(reply && *reply == "OK idle", "healthy client succeeds while stalled client is open");
         check(ms < 100, "healthy client is not blocked by stalled client");
+        const auto trace_reply = request(path, "TRACE");
+        check(trace_reply && trace_reply->rfind("OK {\"schema_version\": 1", 0) == 0,
+              "TRACE returns single-line JSON over reactor");
         // Stalled client is eventually closed by reactor deadline expiry.
         const auto eof = read_line(stalled.get(), 64, Clock::now() + std::chrono::milliseconds(500));
         check(!eof.has_value(), "stalled client is closed cleanly on read timeout");

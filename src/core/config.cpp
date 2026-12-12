@@ -89,6 +89,13 @@ Config parse_config(std::istream &in, const std::string &origin, const std::stri
                 c.hotkey = false;
             else
                 throw bad_line(origin, line, "hotkey expects true or false");
+        } else if (key == "voice_commands") {
+            if (val == "true" || val == "1" || val == "yes")
+                c.voice_commands = true;
+            else if (val == "false" || val == "0" || val == "no")
+                c.voice_commands = false;
+            else
+                throw bad_line(origin, line, "voice_commands expects true or false");
         } else if (key == "max_minutes") {
             // Digits only: from_chars alone would take "-0", and a sign or a fraction is a mistake worth reporting.
             uint32_t minutes = 0;
