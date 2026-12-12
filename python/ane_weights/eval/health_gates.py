@@ -26,10 +26,9 @@ import numpy as np
 from ane_weights import asr_metrics
 from ane_weights.acoustics import cafe_babble_mix, dish_clink_burst
 from ane_weights.audio import build_acoustic_trigger_bank, pink_noise, synthesize_say, write_wav_f32
-from ane_weights.audit_ane import run_audit_ane
 from ane_weights.eval import multilingual as ml_eval
-from ane_weights.pipeline import audit_exported_coreml_bundle
-from ane_weights.policy import LnGuard, default_model_dir
+from ane_weights.mil_audit import audit_coreml_bundle_mil
+from ane_weights.policy import default_model_dir
 from ane_weights.types import RATE
 
 CLI_DESCRIPTION = "Run the 5 immutable merge-blocking ASR health gates (multilingual, cafe, multi-piece, silence, RTF)"
@@ -257,24 +256,15 @@ def _run_eval_stream_jsonl(
 
 
 def _audit_m2_sticky_inf(model_dir: Path, backend: str, precision: str) -> int:
-    """Runs the M2 ANE accumulator sticky-Inf audit matching the evaluated backend and bundle LnGuard.
+    """Audits compiled CoreML MIL / MILBlob v2 bundles directly via `ane_weights.mil_audit`.
 
-    Raises `FileNotFoundError` loudly if the required CoreML bundle or safetensors checkpoint is missing.
+    Raises `FileNotFoundError` loudly if the required CoreML bundle is missing and `ValueError` for non-CoreML backends.
     """
-    if backend == "parakeet-coreml":
+    if backend in ("cohere-coreml", "parakeet-coreml"):
         sub = model_dir / f"coreml_{precision}"
         bundle_dir = sub if sub.is_dir() else model_dir
-        audit_res = audit_exported_coreml_bundle(bundle_dir)
+        audit_res = audit_coreml_bundle_mil(bundle_dir)
         return int(audit_res["sticky_inf_count"])
-    if backend in ("parakeet-ane", "parakeet-mlx"):
-        audit_res = run_audit_ane(model_dir, ln_guard=LnGuard.ALL)
-        layers = audit_res.get("per_layer_max", ())
-        return int(audit_res["emitted_ln_sticky_inf_instances"]) + sum(
-            int(p["conv1x1_q8_after_fix_sticky_inf"])
-            + int(p["dw_conv_after_fix_sticky_inf"])
-            + int(p["matmul_sticky_inf"])
-            for p in layers
-        )
     raise ValueError(f"--audit-m2 is unsupported for backend {backend!r}")
 
 
@@ -283,7 +273,7 @@ def run_live_health_gates(
     eval_stream_bin: Path,
     ane_dictate_bin: Path | None = None,
     model_dir: Path,
-    backend: str = "parakeet-coreml",
+    backend: str = "cohere-coreml",
     precision: str = "q4",
     seed: int = 20261208,
     audit_m2_safetensors: bool = False,
@@ -480,7 +470,7 @@ def add_health_gates_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--eval-stream", default=str(default_bin), help="Path to built eval-stream binary")
     ap.add_argument("--ane-dictate", default=None, help="Optional path to built ane-dictate CLI binary")
     ap.add_argument("--model", default=str(default_model_dir()), help="Model directory")
-    ap.add_argument("--backend", default="parakeet-coreml", choices=("parakeet-coreml", "parakeet-ane", "parakeet-mlx"))
+    ap.add_argument("--backend", default="cohere-coreml", choices=("cohere-coreml", "cohere-cpu", "parakeet-coreml"))
     ap.add_argument("--precision", default="q4", choices=("q4", "q8"))
     ap.add_argument("--audit-m2", action="store_true", help="Also run M2 ANE sticky-Inf accumulator audit")
     ap.add_argument("--json", default=None, help="Optional output JSON path")

@@ -8,11 +8,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ane_weights import gptq
+from ane_weights import corpus_audit, gptq
 from ane_weights.acoustics import (
     CONDITION_CYCLE,
     apply_condition,
     apply_condition_pair,
+    apply_mems_mic_profile,
     cafe_babble_mix,
     condition_for_index,
     convolve_reverb,
@@ -25,7 +26,6 @@ from ane_weights.acoustics import (
     random_boundary_crop,
     shoebox_rir,
 )
-from ane_weights.distill_ane import DISTILL_PROMPTS
 from ane_weights.eval import health_gates as hg_mod
 from ane_weights.eval.health_gates import (
     GATE_EN_CLAUSES,
@@ -139,8 +139,7 @@ def test_multilingual_gptq_schedule_disjoint_and_covers_six_languages() -> None:
 
     all_calib = {text.lower() for _, _, _, text in gptq.calibration_prompt_schedule()}
     forbidden = (
-        {t.lower() for t in DISTILL_PROMPTS}
-        | {t.lower() for _, t in TRAIN_PROMPTS}
+        {t.lower() for _, t in TRAIN_PROMPTS}
         | {t.lower() for _, t in DICTATION_CLAUSES}
         | {t.lower() for _, t in GATE_EN_CLAUSES}
         | {t.lower() for prompts in GATE_MULTILINGUAL_SENTENCES.values() for t in prompts}
@@ -195,43 +194,46 @@ def test_health_gates_evaluator_catches_each_failure_mode() -> None:
         assert failed == [expected_failed_idx]
 
 
+def test_mems_mic_profile_and_retraining_quota_planner() -> None:
+    rng = np.random.default_rng(99)
+    t = np.arange(RATE, dtype=np.float32) / float(RATE)
+    speech_like = (0.12 * np.sin(2.0 * np.pi * 220.0 * t) + 0.05 * np.sin(2.0 * np.pi * 4200.0 * t)).astype(np.float32)
+    filtered = apply_mems_mic_profile(rng, speech_like)
+    assert filtered.shape == speech_like.shape and filtered.dtype == np.float32
+    assert np.all(np.isfinite(filtered)) and float(np.max(np.abs(filtered))) <= 0.981
+
+    assert set(corpus_audit.RISING_DECLARATIVE_INTERROGATIVES.keys()) == {"en", "de", "fr", "es", "it", "nl"}
+    plan_05 = corpus_audit.plan_retraining_benchmark_quotas(target_mde_pp=0.50)
+    plan_10 = corpus_audit.plan_retraining_benchmark_quotas(target_mde_pp=1.00)
+    assert plan_05["total_eval_clips"] >= 1000
+    assert plan_05["total_eval_clips"] > 3 * plan_10["total_eval_clips"]
+    assert plan_05["total_interrogative_clips"] >= int(0.18 * plan_05["total_eval_clips"])
+
+
 def test_audit_m2_sticky_inf_dispatches_cleanly_and_fails_loudly_when_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Missing CoreML bundle or safetensors raises FileNotFoundError loudly (never silent 0 or TypeError).
+    # Missing CoreML bundle raises FileNotFoundError loudly (never silent 0); non-CoreML backends raise ValueError.
     empty = tmp_path / "empty_model"
     empty.mkdir()
     with pytest.raises(FileNotFoundError):
-        hg_mod._audit_m2_sticky_inf(empty, "parakeet-coreml", "q4")
+        hg_mod._audit_m2_sticky_inf(empty, "cohere-coreml", "q4")
     with pytest.raises(FileNotFoundError):
-        hg_mod._audit_m2_sticky_inf(empty, "parakeet-ane", "q8")
+        hg_mod._audit_m2_sticky_inf(empty, "parakeet-coreml", "q4")
+    with pytest.raises(ValueError, match="unsupported for backend"):
+        hg_mod._audit_m2_sticky_inf(empty, "cohere-cpu", "q4")
     with pytest.raises(ValueError, match="unsupported for backend"):
         hg_mod._audit_m2_sticky_inf(empty, "whistle", "q4")
 
-    # CoreML backend dispatches to audit_exported_coreml_bundle on coreml_<precision>.
+    # CoreML backends dispatch directly to ane_weights.mil_audit.audit_coreml_bundle_mil on coreml_<precision>.
     coreml_dir = empty / "coreml_q4"
     coreml_dir.mkdir()
     seen_bundle: list[Path] = []
     monkeypatch.setattr(
         hg_mod,
-        "audit_exported_coreml_bundle",
+        "audit_coreml_bundle_mil",
         lambda bdir: seen_bundle.append(Path(bdir)) or {"sticky_inf_count": 3},
     )
+    assert hg_mod._audit_m2_sticky_inf(empty, "cohere-coreml", "q4") == 3
     assert hg_mod._audit_m2_sticky_inf(empty, "parakeet-coreml", "q4") == 3
-    assert seen_bundle == [coreml_dir]
-
-    # Raw ANE/MLX backend dispatches to run_audit_ane and aggregates LN + conv/dw/matmul sticky-Inf counts.
-    seen_ane: list[tuple[Path, object]] = []
-    monkeypatch.setattr(
-        hg_mod,
-        "run_audit_ane",
-        lambda mdir, *, ln_guard: seen_ane.append((Path(mdir), ln_guard))
-        or {
-            "emitted_ln_sticky_inf_instances": 1,
-            "per_layer_max": [
-                {"conv1x1_q8_after_fix_sticky_inf": 2, "dw_conv_after_fix_sticky_inf": 1, "matmul_sticky_inf": 0}
-            ],
-        },
-    )
-    assert hg_mod._audit_m2_sticky_inf(empty, "parakeet-ane", "q8") == 4
-    assert seen_ane == [(empty, hg_mod.LnGuard.ALL)]
+    assert seen_bundle == [coreml_dir, coreml_dir]

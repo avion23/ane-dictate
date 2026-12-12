@@ -30,26 +30,32 @@ def test_default_cache_dir_honors_env_override(monkeypatch: pytest.MonkeyPatch, 
     assert default_cache_dir() == Path.home() / ".cache/ane-dictate"
 
 
-def test_cli_and_lut_defaults_follow_the_cache_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from ane_weights import distill_ane
-    from ane_weights.cli import build_parser
+def test_cli_help_lists_every_command_and_cache_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ane_weights.cli import build_parser, main
+    from ane_weights.types import Command, EvalCommand
 
     monkeypatch.setenv("ANE_DICTATE_CACHE_DIR", str(tmp_path))
-    args = build_parser().parse_args(["audit-ane"])
-    assert Path(args.human_dir) == tmp_path / "librispeech_human"
+    args = build_parser().parse_args(["eval", "multilingual"])
+    assert Path(args.out_dir) == tmp_path / "multilingual_eval"
 
-    # Missing silicon vectors under the cache dir fails loudly unless allow_analytical_fallback=True is opted into.
-    with pytest.raises(FileNotFoundError, match="hardware silicon LUTs"):
-        distill_ane._load_luts_with_source()
-    sig_ref, silu_ref, source = distill_ane._load_luts_with_source(allow_analytical_fallback=True)
-    assert source == "analytical_fp16" and not source.startswith(str(tmp_path))
-    vec = tmp_path / "ane_silicon_vectors"
-    vec.mkdir()
-    np.savez(vec / "ane_m4_luts.npz", sigmoid=sig_ref, silu=silu_ref)
-    sig, silu, source = distill_ane._load_luts_with_source()
-    assert source == str(vec / "ane_m4_luts.npz") and np.array_equal(sig, sig_ref) and np.array_equal(silu, silu_ref)
-    with pytest.raises(FileNotFoundError):
-        distill_ane._load_luts_with_source(tmp_path / "missing")
+    for argv, names in (
+        (["--help"], [c.value for c in Command]),
+        (["eval", "--help"], [c.value for c in EvalCommand]),
+        (["cohere-pipeline", "--help"], ["--model", "--out"]),
+        (["vocab", "--help"], ["learn"]),
+        (["bench", "--help"], ["--json", "--baseline", "--max-regression-pct"]),
+        (["tts-corpus", "--help"], ["--tts-backend", "--num-clips"]),
+        (["corpus-audit", "--help"], ["--strict"]),
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            main(argv)
+        assert exit_info.value.code == 0
+        out = capsys.readouterr().out
+        assert all(name in out for name in names), (argv, out)
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["eval"])  # a suite is required
 
 
 def test_no_user_home_paths_in_tracked_files() -> None:

@@ -1,8 +1,4 @@
-"""Tests for WER alignment, canonical ITN normalization, prior-audit and probing statistics, and export tooling.
-
-The Whistle exporter modules (``export/whistle/``) and ``scripts/keymap.py`` are standalone scripts, so they are
-loaded by path.
-"""
+"""Tests for WER alignment, canonical ITN normalization, eval quality harness, and keymap tooling."""
 
 from __future__ import annotations
 
@@ -11,24 +7,19 @@ import importlib.util
 import itertools
 import json
 import shutil
-import struct
 import sys
 from pathlib import Path
 from types import ModuleType
 
 import numpy as np
 import pytest
-from scipy.stats import spearmanr
 
 from ane_weights import asr_metrics as am
-from ane_weights import prior_audit as pa
-from ane_weights import probing
 from ane_weights.audio import read_wav_f32, write_wav_f32
 from ane_weights.eval import quality as eq
-from ane_weights.types import BLANK_ID, JOINT_DIM, MELS, OUTPUTS, PRED_DIM, RATE, VOCAB
+from ane_weights.types import RATE
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MODEL_DIR = Path.home() / "Library/Application Support/ane-dictate/parakeet"
 
 
 def _load_script(relative: str) -> ModuleType:
@@ -41,9 +32,7 @@ def _load_script(relative: str) -> ModuleType:
     return module
 
 
-ir = _load_script("export/whistle/ir.py")
 keymap = _load_script("scripts/keymap.py")
-reference = _load_script("export/whistle/reference.py")
 
 
 def _levenshtein(ref: list[str], hyp: list[str]) -> int:
@@ -1241,315 +1230,6 @@ def test_wav_io_validates_format_and_finiteness(tmp_path: Path) -> None:
         w.writeframes(b"\0" * 8)
     with pytest.raises(ValueError, match="expected mono"):
         read_wav_f32(stereo)
-    with pytest.raises(ValueError, match="expected mono"):
-        reference.read_wav(stereo)
-    garbage = tmp_path / "garbage.wav"
-    garbage.write_bytes(b"not a wav file")
-    with pytest.raises(ValueError, match="not a readable WAV"):
-        reference.read_wav(garbage)
-
-
-# --- prior_audit helpers -----------------------------------------------------------------------------------
-
-
-def test_spearman_matches_scipy_with_ties() -> None:
-    rng = np.random.default_rng(1)
-    for _ in range(20):
-        a = rng.integers(0, 5, 64).astype(np.float64)  # heavy ties
-        b = a + rng.normal(0.0, 2.0, 64).round()
-        assert pa._spearman_corr(a, b) == pytest.approx(spearmanr(a, b).statistic, abs=1e-12)
-    x = np.arange(10.0)
-    assert pa._spearman_corr(x, x**3) == pytest.approx(1.0)
-    assert pa._spearman_corr(x, -x) == pytest.approx(-1.0)
-
-
-def test_spearman_ties_do_not_correlate_through_index_order() -> None:
-    # Two constant vectors carry no rank information; ordinal tie-breaking would report rho = 1.
-    assert pa._spearman_corr(np.zeros(100), np.ones(100)) == 0.0
-    # Tied runs with one distinct element each, placed symmetrically: average ranks give exactly -1/(n-1).
-    a = np.array([0.0, 0.0, 0.0, 0.0, 1.0])
-    b = np.array([1.0, 0.0, 0.0, 0.0, 0.0])
-    assert pa._spearman_corr(a, b) == pytest.approx(-0.25)
-    assert pa._spearman_corr(np.array([1.0]), np.array([2.0])) == 0.0
-
-
-def test_spearman_rejects_malformed_input() -> None:
-    with pytest.raises(ValueError, match="equal-length"):
-        pa._spearman_corr(np.zeros(3), np.zeros(4))
-    with pytest.raises(ValueError, match="non-finite"):
-        pa._spearman_corr(np.array([0.0, np.nan]), np.array([0.0, 1.0]))
-
-
-def test_quantiles_and_rank_scores() -> None:
-    q = pa._quantiles(np.arange(101.0))
-    assert q == {"min": 0.0, "p5": 5.0, "median": 50.0, "mean": 50.0, "p95": 95.0, "max": 100.0}
-    with pytest.raises(ValueError, match="non-empty"):
-        pa._quantiles(np.empty(0))
-    order, ranks = pa._rank_scores(np.array([0.5, 2.0, 0.5, -1.0]))
-    assert order.tolist() == [1, 0, 2, 3]  # stable: ties keep id order
-    assert ranks.tolist() == [2, 1, 3, 4]
-
-
-def test_softmax_vocab_plus_blank_is_stable() -> None:
-    logits = np.zeros((2, OUTPUTS))
-    logits[0, BLANK_ID] = 1e4  # exp() would overflow without the max shift
-    logits[1, :] = -1e4
-    logits[:, BLANK_ID + 1 :] = 1e6  # duration logits must not enter the token distribution
-    probs = pa._softmax_vocab_plus_blank(logits)
-    assert probs.shape == (2, VOCAB + 1)
-    assert np.isfinite(probs).all()
-    np.testing.assert_allclose(probs.sum(axis=-1), 1.0, rtol=0, atol=1e-12)
-    assert probs[0, BLANK_ID] == 1.0
-    np.testing.assert_allclose(probs[1], 1.0 / (VOCAB + 1))
-
-
-def test_margin_median_and_wer_guards() -> None:
-    assert pa._peak_nonblank_margin(np.empty((0, OUTPUTS))) is None
-    logits = np.zeros((3, OUTPUTS))
-    logits[:, BLANK_ID] = 5.0
-    logits[1, 7] = 6.5
-    logits[2, BLANK_ID + 1] = 99.0  # a duration logit is not a vocabulary token
-    assert pa._peak_nonblank_margin(logits) == 1.5
-    assert pa._finite_median([None, float("-inf"), 1.0, 3.0, float("nan")]) == 2.0
-    assert pa._finite_median([]) is None
-    assert pa._finite_median([None, float("-inf")]) is None
-    assert pa._wer_pct(1, 4) == 25.0
-    assert pa._wer_pct(3, 2) == 150.0
-    assert pa._wer_pct(3, 0) is None
-    assert pa._wer_pct(0, 0) is None
-
-
-def _synthetic_joint_weights(seed: int = 0) -> dict[str, np.ndarray]:
-    rng = np.random.default_rng(seed)
-    weights = {
-        "joint.joint_net.2.weight": rng.normal(0.0, 0.1, (OUTPUTS, JOINT_DIM)).astype(np.float32),
-        "joint.joint_net.2.bias": rng.normal(0.0, 1.0, OUTPUTS).astype(np.float32),
-        "joint.enc.bias": rng.normal(0.0, 0.1, JOINT_DIM).astype(np.float32),
-        "joint.pred.weight": rng.normal(0.0, 0.05, (JOINT_DIM, PRED_DIM)).astype(np.float32),
-        "joint.pred.bias": rng.normal(0.0, 0.1, JOINT_DIM).astype(np.float32),
-        "decoder.prediction.embed.weight": rng.normal(0.0, 1.0, (VOCAB + 1, PRED_DIM)).astype(np.float32),
-    }
-    for i in range(2):
-        prefix = f"decoder.prediction.dec_rnn.lstm.{i}"
-        weights[f"{prefix}.Wx"] = rng.normal(0.0, 0.05, (4 * PRED_DIM, PRED_DIM)).astype(np.float32)
-        weights[f"{prefix}.Wh"] = rng.normal(0.0, 0.05, (4 * PRED_DIM, PRED_DIM)).astype(np.float32)
-        weights[f"{prefix}.bias"] = rng.normal(0.0, 0.1, 4 * PRED_DIM).astype(np.float32)
-    return weights
-
-
-def test_weight_space_priors_on_synthetic_checkpoint() -> None:
-    weights = _synthetic_joint_weights()
-    weights["joint.joint_net.2.weight"][3] = 0.0  # zero row: cosine to <blank> must stay finite
-    pieces = [f"p{i}" for i in range(VOCAB)]
-    pieces[11], pieces[12] = "▁uh", "▁Oh"
-
-    priors = pa.inspect_joint_and_embed_priors(weights, pieces, top_k=5, bottom_k=3)
-    json.dumps(priors, allow_nan=False)
-    bias = weights["joint.joint_net.2.bias"].astype(np.float64)
-    top = priors["unconditional_bias_ranking"]["top"]
-    assert [r["rank"] for r in top] == [1, 2, 3, 4, 5]
-    assert top[0]["id"] == int(np.argmax(bias[:VOCAB])) and top[0]["b_v"] == bias[:VOCAB].max()
-    assert priors["unconditional_bias_ranking"]["bottom"][0]["id"] == int(np.argmin(bias[:VOCAB]))
-    assert {r["piece"] for r in priors["filler_candidates"]} == {"▁uh", "▁Oh"}
-    assert [d["id"] for d in priors["duration_outputs"]] == list(range(BLANK_ID + 1, OUTPUTS))
-    cos = pa._cos_to_blank(weights["joint.joint_net.2.weight"].astype(np.float64))[0]
-    assert cos[3] == 0.0 and np.all(np.abs(cos) <= 1.0 + 1e-12)
-
-    zero_state = pa.evaluate_zero_encoder_blank_state(weights, pieces, top_k=5)
-    json.dumps(zero_state, allow_nan=False)
-    for state in zero_state.values():
-        assert 0.0 < state["blank_prob"] < 1.0
-        assert state["max_nonblank_margin"] == pytest.approx(state["top_vocab"][0]["margin_vs_blank"])
-        assert len(state["duration_logits"]) == OUTPUTS - VOCAB - 1
-
-
-def test_joint_output_rejects_wrong_layout_and_non_finite() -> None:
-    weights = _synthetic_joint_weights()
-    pieces = [f"p{i}" for i in range(VOCAB)]
-    truncated = {**weights, "joint.joint_net.2.bias": weights["joint.joint_net.2.bias"][:-1]}
-    with pytest.raises(ValueError, match="joint output: expected"):
-        pa.inspect_joint_and_embed_priors(truncated, pieces)
-    poisoned = {**weights, "joint.joint_net.2.bias": weights["joint.joint_net.2.bias"].copy()}
-    poisoned["joint.joint_net.2.bias"][5] = np.inf
-    with pytest.raises(ValueError, match="non-finite"):
-        pa.evaluate_zero_encoder_blank_state(poisoned, pieces)
-    with pytest.raises(ValueError, match="vocab pieces"):
-        pa.inspect_joint_and_embed_priors(weights, pieces[:-1])
-
-
-# --- probing helpers ---------------------------------------------------------------------------------------
-
-
-def test_slaney_center_freqs() -> None:
-    centers = probing._slaney_center_freqs()
-    assert centers.shape == (MELS,)
-    assert np.all(np.diff(centers) > 0.0) and centers[0] > 0.0 and centers[-1] < 8000.0
-    step = centers[0]
-    linear = centers[centers < 1000.0]
-    np.testing.assert_allclose(np.diff(linear), step, rtol=1e-12)  # Slaney scale is linear below 1 kHz
-    log_part = centers[centers > 1000.0]
-    ratios = log_part[1:] / log_part[:-1]
-    np.testing.assert_allclose(ratios, ratios[0], rtol=1e-12)  # and geometric above
-    # MELS + 1 equal mel steps reach exactly the 8 kHz Nyquist edge.
-    assert centers[-1] * ratios[0] == pytest.approx(8000.0, rel=1e-12)
-
-
-def test_mel_z_stats_and_ratios_handle_empty_slices() -> None:
-    stats = probing._mel_z_stats(np.array([[3.0, -4.0], [0.0, 0.0]]))
-    assert stats == {"mel_rms_z": 2.5, "mel_max_abs_z": 4.0, "mel_pos_peak_z": 3.0, "mel_mean_z": -0.25}
-    empty = probing._mel_z_stats(np.empty((0, MELS)))
-    assert empty == dict.fromkeys(probing._MEL_Z_KEYS)
-    assert probing._ratio(2.0, 4.0) == 0.5
-    assert probing._ratio(2.0, 0.0) == 2.0e6  # floored denominator, never a division by zero
-    assert probing._ratio(2.0, None) is None and probing._ratio(None, 1.0) is None
-    assert probing._diff(2.0, 0.5) == 1.5 and probing._diff(None, 0.5) is None
-    json.dumps({"stats": empty, "ratio": probing._ratio(1.0, None)}, allow_nan=False)
-
-
-def test_tail_peak() -> None:
-    pieces = [f"p{i}" for i in range(VOCAB)]
-    assert probing._tail_peak(np.empty((0, OUTPUTS)), pieces) == (None, "")
-    logits = np.zeros((4, OUTPUTS))
-    logits[:, BLANK_ID] = 2.0
-    logits[2, 42] = 5.0
-    logits[3, 7] = 4.0
-    assert probing._tail_peak(logits, pieces) == (3.0, "p42")
-    assert probing._tail_peak(logits, pieces)[0] == pa._peak_nonblank_margin(logits)
-
-
-def test_resolve_piece_prefers_first_present_candidate() -> None:
-    index = {"▁Yeah": 5, "▁M": 9}
-    assert probing._resolve_piece(index, "▁Yeah", "▁Ye") == 5  # absent fallback must not be required
-    assert probing._resolve_piece(index, "▁Mm", "▁M") == 9
-    with pytest.raises(KeyError, match="none of the pieces"):
-        probing._resolve_piece(index, "▁Okay")
-
-
-def test_optimize_mel_trigger_validates_arguments() -> None:
-    for target in (-1, BLANK_ID, OUTPUTS):
-        with pytest.raises(ValueError, match="not a vocabulary id"):
-            probing.optimize_mel_trigger(None, target, "bad")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="steps"):
-        probing.optimize_mel_trigger(None, 0, "bad", steps=0)  # type: ignore[arg-type]
-
-
-@pytest.mark.skipif(not MODEL_DIR.exists(), reason="Real Parakeet model directory not present locally")
-def test_optimize_mel_trigger_reports_margin_of_returned_delta() -> None:
-    import mlx.core as mx
-
-    from ane_weights.parakeet_ref import ParakeetMLX
-
-    model = ParakeetMLX(MODEL_DIR, dtype=mx.float32)
-    target = probing._resolve_piece({p: i for i, p in enumerate(model.pieces)}, "▁Okay")
-    one = probing.optimize_mel_trigger(model, target, "okay", steps=1)
-    # A single step measures the margin only at delta = 0, so that is the delta the margin belongs to.
-    assert one["delta_l2"] == 0.0
-    three = probing.optimize_mel_trigger(model, target, "okay", steps=3)
-    assert three["best_margin_logit_minus_blank"] > one["best_margin_logit_minus_blank"]
-    assert three["delta_l2"] > 0.0
-    assert sum(three["band_energy_shares"].values()) == pytest.approx(1.0, abs=1e-6)
-
-
-# --- export tooling ----------------------------------------------------------------------------------------
-
-
-def test_ir_shared_blob_keeps_each_constants_shape() -> None:
-    weights = ir.Weights()
-    g = ir.Graph("main", weights)
-    x = g.input("x", (1, 4, 1, 1))
-    row = g.const(np.arange(4.0).reshape(1, 4, 1, 1), "row")
-    col = g.const(np.arange(4.0).reshape(1, 1, 4, 1), "col")  # same bytes, other shape
-    g.output(g.mul(g.add(x, row), col, name="y"))
-    assert len(weights.blobs) == 1
-    out = g.run({"x": np.ones(4, np.float32)})["y"]
-    np.testing.assert_array_equal(out, (1.0 + np.arange(4.0)).reshape(1, 4, 1, 1) * np.arange(4.0).reshape(1, 1, 4, 1))
-    assert "tensor<fp16, [1,1,4,1]> col" in g.function()
-
-
-def test_ir_conv_matches_direct_sum_and_fp16_rounding() -> None:
-    rng = np.random.default_rng(3)
-    g = ir.Graph()
-    x = g.input("x", (1, 2, 5, 6))
-    w = rng.normal(size=(3, 2, 3, 3)).astype(np.float32)
-    b = rng.normal(size=3).astype(np.float32)
-    g.output(g.conv(x, w, b, stride=(2, 1), pad=(1, 1, 0, 0), name="y"))
-    feed = rng.normal(size=(1, 2, 5, 6)).astype(np.float32)
-    out = g.run({"x": feed})["y"]
-    padded = np.pad(feed[0], ((0, 0), (1, 1), (0, 0)))
-    want = np.zeros((3, 3, 4), np.float64)
-    for o, i, j in itertools.product(range(3), range(3), range(4)):
-        want[o, i, j] = (w[o] * padded[:, 2 * i : 2 * i + 3, j : j + 3]).sum() + b[o]
-    assert out.shape == (1, 3, 3, 4)
-    np.testing.assert_allclose(out[0], want, rtol=1e-5, atol=1e-5)
-    out16 = g.run({"x": feed}, fp16=True)["y"]
-    np.testing.assert_array_equal(out16, out16.astype(np.float16).astype(np.float32))
-    np.testing.assert_allclose(out16, out, atol=0.05)
-
-
-def test_ir_rejects_invalid_graphs() -> None:
-    g = ir.Graph()
-    x = g.input("x", (1, 4, 2, 8))
-    with pytest.raises(ValueError, match="overflows float16"):
-        g.const(np.array([1.0, 7e4]))
-    with pytest.raises(ValueError, match="non-finite"):
-        g.const(np.array([np.nan]))
-    with pytest.raises(ValueError, match="scalar"):
-        g.mul(x, 1e5)
-    for begin, end in ((0, 9), (-1, 4), (4, 4)):
-        with pytest.raises(ValueError, match="slice"):
-            g.slice(x, 3, begin, end)
-    with pytest.raises(ValueError, match="reshape"):
-        g.reshape(x, (1, 4, 2, 7))
-    with pytest.raises(ValueError, match="concat"):
-        g.concat([x, g.slice(x, 2, 0, 1)], 1)
-    with pytest.raises(ValueError, match="matmul"):
-        g.matmul(x, x)
-    with pytest.raises(ValueError, match="conv"):
-        g.conv(x, np.zeros((3, 5, 1, 1)))
-    assert g.slice(x, 3, 0, 8, 2).shape == (1, 4, 2, 4)
-    assert g.matmul(x, x, transpose_x=True).shape == (1, 4, 8, 8)
-
-
-def test_milblob_layout() -> None:
-    blobs = [np.arange(3, dtype=np.float32), np.arange(40, dtype=np.float32)]
-    offsets = ir.blob_offsets(blobs)
-    data = ir.milblob(blobs)
-    assert struct.unpack_from("<II", data) == (2, 2)
-    assert all(m % 64 == 0 for m in offsets) and offsets[0] == 64
-    for blob, m in zip(blobs, offsets, strict=True):
-        sentinel, dtype, size, start = struct.unpack_from("<IIQQ", data, m)
-        assert (sentinel, dtype, size, start) == (0xDEADBEEF, 1, blob.size * 2, m + 64)
-        np.testing.assert_array_equal(np.frombuffer(data, "<f2", blob.size, start), blob)
-    assert len(data) == offsets[-1] + 64 + 80
-
-
-def test_reference_load_rejects_malformed_checkpoints(tmp_path: Path) -> None:
-    def write(name: str, header: bytes, payload: bytes = b"", length: int | None = None) -> Path:
-        path = tmp_path / name
-        path.write_bytes(struct.pack("<Q", len(header) if length is None else length) + header + payload)
-        return path
-
-    with pytest.raises(ValueError, match="not a safetensors file"):
-        reference.load(write("huge.st", b"{}", length=1 << 40))
-    with pytest.raises(ValueError, match="not a safetensors file"):
-        reference.load(write("garbage.st", b"\xff\xfe not json"))
-    (tmp_path / "short.st").write_bytes(b"abc")
-    with pytest.raises(ValueError, match="not a safetensors file"):
-        reference.load(tmp_path / "short.st")
-    with pytest.raises(ValueError, match="missing or unexpected tensor stem/w"):
-        reference.load(write("empty.st", b"{}"))
-    shape = list(reference.SHAPES["stem/w"])
-    nbytes = 4 * int(np.prod(shape))
-    for offsets, payload, message in (
-        ([0, nbytes], b"\0" * (nbytes - 4), "byte range"),  # runs past the end of the file
-        ([0, nbytes - 4], b"\0" * nbytes, "byte range"),  # too short for the shape
-        ([-4, nbytes - 4], b"\0" * nbytes, "byte range"),
-        ("0:4", b"\0" * nbytes, "no byte range"),
-        ([0, nbytes], struct.pack("<f", np.nan) * (nbytes // 4), "non-finite"),
-    ):
-        header = json.dumps({"stem/w": {"dtype": "F32", "shape": shape, "data_offsets": offsets}}).encode()
-        with pytest.raises(ValueError, match=message):
-            reference.load(write("tensor.st", header, payload))
 
 
 @pytest.mark.skipif(shutil.which("plutil") is None, reason="plutil (macOS) is needed to parse hidutil output")

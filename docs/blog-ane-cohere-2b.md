@@ -75,7 +75,7 @@ Worse, overflow is **sticky**: if any running prefix sum hits `|S_k| >= 32,768.0
 * Summing `[+40,960, -40,960]` returns **`Inf`**.
 * Summing `[+20,480, -20,480]` returns **`0.0000`**.
 
-Implemented as a deterministic bit-exact Python oracle in [`python/ane_weights/ane_oracle.py`](../python/ane_weights/ane_oracle.py) and tested in [`tests/python/test_ane_oracle.py`](../tests/python/test_ane_oracle.py).
+Originally verified against a deterministic bit-exact Python oracle (historical `python/ane_weights/ane_oracle.py` and `tests/python/test_ane_oracle.py`).
 
 ### Cliff 2: Normalization `sum(x^2)` Explosion & `0.25`-Peak `LnGuard`
 
@@ -209,7 +209,7 @@ The fix is structural: register all `AVAudioEngine` lifecycle observers with **`
 
 | Area | Symptom | Root Cause | Mechanical Guard / Fix |
 | :--- | :--- | :--- | :--- |
-| **ANE MAC (M2–M4 Max)** | Silent `Inf` corruption on canceling dot products or norms (`4.81e8` -> `196,680` failures) | 32-bit Q16.16 accumulator sticky-latches at `±32,768` (`2^15`), half of FP16 max | `scale = max(0.25 * peak, 1.0)` `LnGuard` / `mil_rmsnorm` + [`ane_oracle.py`](../python/ane_weights/ane_oracle.py) |
+| **ANE MAC (M2–M4 Max)** | Silent `Inf` corruption on canceling dot products or norms (`4.81e8` -> `196,680` failures) | 32-bit Q16.16 accumulator sticky-latches at `±32,768` (`2^15`), half of FP16 max | `scale = max(0.25 * peak, 1.0)` `LnGuard` / `mil_rmsnorm` + historical `ane_oracle.py` |
 | **ANE `INT8` (`Q8`)** | Cohere `2.0B` `Q8` collapses to `cos = 0.8999`, `27.1%` WER | Hardware accumulates `q * x` (`×127`) in Stage 2 *before* `* s_c` in Stage 4 (`L45.ff1.down` `fp8 = 22,644`) | Promote `fp8 >= 1000` (and protected `fp8 >= 150`) to `FP16` in [`spec.py`](../python/ane_weights/cohere/spec.py) |
 | **CoreML `W4_LUT`** | `0/24` ANE ops, `3×` larger bundle, `7.9×` slower | `enable_per_channel_scale = True` emits `constexpr_blockwise_shift_scale` -> `100%` CPU fallback | Enforce `enable_per_channel_scale = False` + `MLComputePlan` `100%` ANE gate |
 | **48L Residual Gauge** | Stage 2 `FP16` overflow on `2.0B` when reusing `Nano`'s `res_scale = 64.0` | `48L` sink frames reach `|h| ≈ 6,740`; `64 × 6,740 >> 65,504` | Cap `48L` at `res_scale = 2.0` + peak-guarded `mil_rmsnorm` (`cos = 0.99965`) |

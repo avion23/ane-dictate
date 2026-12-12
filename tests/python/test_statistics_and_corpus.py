@@ -13,11 +13,10 @@ from ane_weights import acoustics as ac
 from ane_weights import asr_metrics as am
 from ane_weights import cli
 from ane_weights import corpus_audit as ca
-from ane_weights import distill_ane as da
 from ane_weights import statistics as st
 from ane_weights.audio import write_wav_f32
 from ane_weights.eval import health_gates as hg
-from ane_weights.types import D_MODEL, DURATIONS, PRED_DIM, RATE, SUB_CHANNELS, SUB_FREQ, VOCAB
+from ane_weights.types import RATE
 
 # --- 1. Multilingual canonical ITN normalization & positional punctuation F1 -------------------------------
 
@@ -409,7 +408,7 @@ def test_corpus_audit_catches_itn_disguised_leaks_and_waveform_defects(tmp_path:
     assert any(iss["issue"] == "digital_clipping" for iss in rep["train_splits"]["train"]["audio_issues"])
 
 
-def test_live_frontier_condition_pair_and_collation_supervision_masks() -> None:
+def test_live_frontier_condition_pair() -> None:
     rng = np.random.default_rng(99)
     t_s = np.arange(int(3.2 * RATE), dtype=np.float32) / RATE
     clean = (0.25 * np.sin(2.0 * np.pi * 220.0 * t_s)).astype(np.float32)
@@ -418,23 +417,3 @@ def test_live_frontier_condition_pair_and_collation_supervision_masks() -> None:
     assert student_win.size == valid_samp + pad_samples
     assert full_teacher.size == clean.size
     assert float(np.max(np.abs(student_win[-pad_samples:]))) == 0.0
-
-    fake_target = {
-        "sub_feat": np.zeros((15, SUB_CHANNELS * SUB_FREQ), dtype=np.float16),
-        "t_len": 15,
-        "supervise_t": 12,
-        "is_live_frontier": True,
-        "teacher_h23": np.ones((15, D_MODEL), dtype=np.float16),
-        "step_t": np.array([0, 4, 8, 9, 11], dtype=np.int32),
-        "pred_vecs": np.zeros((5, PRED_DIM), dtype=np.float16),
-        "teacher_logits": np.zeros((5, VOCAB + 1 + len(DURATIONS)), dtype=np.float16),
-    }
-    batch = da._collate_target_batch([fake_target], bucket_step=16, frontier_loss_boost=2.5)
-    vm = np.array(batch["valid_mask"])[0]
-    hm = np.array(batch["h23_mask"])[0]
-    sm = np.array(batch["step_mask"])[0]
-    assert np.sum(vm[:15]) == 15.0 and vm[15] == 0.0
-    assert np.all(hm[:9] == 1.0)
-    assert np.all(hm[9:12] == pytest.approx(3.5))
-    assert np.all(hm[12:] == 0.0)
-    assert list(sm[:5]) == [1.0, 1.0, 1.0, 3.5, 3.5]

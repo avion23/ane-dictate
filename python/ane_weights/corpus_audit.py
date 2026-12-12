@@ -109,7 +109,7 @@ def load_manifest_entries(manifest_or_dir: Path, split_name: str) -> list[Corpus
 
 def collect_builtin_splits() -> tuple[dict[str, list[CorpusEntry]], dict[str, list[CorpusEntry]]]:
     """Collects all built-in training/calibration prompt sets vs evaluation/gate prompt sets."""
-    from ane_weights import distill_ane, gptq, tts_corpus
+    from ane_weights import gptq, tts_corpus
     from ane_weights.eval import health_gates, multilingual, quality
 
     train_splits: dict[str, list[CorpusEntry]] = {
@@ -121,21 +121,11 @@ def collect_builtin_splits() -> tuple[dict[str, list[CorpusEntry]], dict[str, li
             CorpusEntry("gptq_calibration", f"{lang}_{i:03d}", text, lang)
             for i, (lang, _, text) in enumerate(gptq.MULTILINGUAL_CALIBRATION_PROMPTS)
         ],
-        "distill_ane_base": [
-            CorpusEntry("distill_ane_base", f"distill_{i:03d}", text, "en")
-            for i, text in enumerate(distill_ane.DISTILL_PROMPTS)
-        ],
         "tts_corpus_train": [
             CorpusEntry("tts_corpus_train", f"tts_train_{i:03d}", text, "en")
             for i, (_, text) in enumerate(tts_corpus.TRAIN_PROMPTS)
         ],
     }
-    extra_interrog = getattr(distill_ane, "MULTILINGUAL_INTERROGATIVE_PROMPTS", ())
-    if extra_interrog:
-        train_splits["distill_ane_interrogative"] = [
-            CorpusEntry("distill_ane_interrogative", f"interrog_{lang}_{i:03d}", text, lang)
-            for i, (lang, text) in enumerate(extra_interrog)
-        ]
 
     eval_splits: dict[str, list[CorpusEntry]] = {
         "eval_quality": [

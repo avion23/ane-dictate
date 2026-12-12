@@ -15,7 +15,6 @@ from ane_weights import asr_metrics as am
 from ane_weights import cli
 from ane_weights import tts_corpus as tc
 from ane_weights.audio import read_wav_pcm16, write_wav_f32
-from ane_weights.distill_ane import DISTILL_PROMPTS
 from ane_weights.eval import closed_loop as cl
 from ane_weights.eval import quality as eq
 from ane_weights.gptq import CALIBRATION_PROMPTS
@@ -69,13 +68,12 @@ def test_prompts_strictly_disjoint_across_all_splits() -> None:
     human_texts = tc._load_human_texts(human_manifest if human_manifest.is_file() else None)
     assert tc.collect_disjointness_violations(train_texts, test_texts, eq_texts, human_texts) == []
 
-    # Also verify zero overlap with bench/latency.py, gptq.CALIBRATION_PROMPTS, and distill_ane.DISTILL_PROMPTS.
+    # Also verify zero overlap with bench/latency.py and gptq.CALIBRATION_PROMPTS.
     other_norm = {
         tuple(am.normalize_asr_words(t))
         for t in (
             [p for _, p in bench.CLIPS]
             + [t for _, _, t in CALIBRATION_PROMPTS]
-            + list(DISTILL_PROMPTS)
         )
     }
     train_norm = {tuple(am.normalize_asr_words(t)) for t in train_texts}
