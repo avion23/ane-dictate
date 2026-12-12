@@ -179,6 +179,10 @@ void copy_planar_f16_fallback(MLMultiArray *arr, int enc_hidden, int cap, float1
 MLMultiArray *run_cohere_stages(CohereBucketChain &b, const char *err_prefix) {
     MLMultiArray *final_arr = nil;
     const size_t k_cnt = b.stages.size();
+    // In ping-pong mode (k_cnt >= 2), stage 1 overwrites io_bufs[0] across [0..cap). Mark the full capacity dirty
+    // before prediction so a mid-chain failure cannot leave stale FP16 padding unzeroed on the next call.
+    if (k_cnt >= 2)
+        b.last_x_valid_t = b.cap;
     for (size_t k = 0; k < k_cnt; ++k) {
         CohereStageUnit &u = b.stages[k];
         NSError *err = nil;
@@ -196,9 +200,6 @@ MLMultiArray *run_cohere_stages(CohereBucketChain &b, const char *err_prefix) {
             final_arr = out_arr;
         }
     }
-    // In ping-pong mode (k_cnt >= 2), stage 1 overwrote io_bufs[0] across [0..cap), so next call must zero tail.
-    if (k_cnt >= 2)
-        b.last_x_valid_t = b.cap;
     return final_arr;
 }
 
@@ -286,8 +287,8 @@ void write_warm_stamp(const fs::path &stamp_path, const std::string &fingerprint
         fs::remove(tmp, ec);
 }
 
-void probe_compile_stages(const std::vector<fs::path> &stage_paths, size_t start_idx) {
-    for (size_t j = start_idx; j < stage_paths.size(); ++j) {
+void probe_compile_stages(const std::vector<fs::path> &stage_paths, size_t start_idx, size_t end_idx) {
+    for (size_t j = start_idx; j < end_idx; ++j) {
         @autoreleasepool {
             MLModel *warm = coreml::load_model(stage_paths[j], kTag);
             (void)warm;
@@ -301,6 +302,10 @@ CohereStageUnit make_stage_unit(MLModel *model, CohereBucketChain &chain, size_t
     CohereStageUnit u{};
     u.model = model;
     u.has_attn_mask = (u.model.modelDescription.inputDescriptionsByName[@"attn_mask"] != nil);
+    if (chain.cap > 1 && !u.has_attn_mask) {
+        throw std::runtime_error("cohere-coreml: padded encoder stage " + std::to_string(k) + " (T=" +
+                                 std::to_string(chain.cap) + ") is missing required 'attn_mask' input");
+    }
     if (u.has_attn_mask)
         chain.any_attn_mask = true;
     NSMutableDictionary<NSString *, id> *feat_dict = [NSMutableDictionary dictionaryWithCapacity:3];
@@ -333,45 +338,52 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.in_attn = coreml::make_fp16_array(1, cap, kTag);
     chain.stages.resize(k_cnt);
 
-#if TARGET_OS_IPHONE
-    std::string stamp_fp;
-    fs::path stamp_file;
-    bool assumed_warm = false;
-    if (k_cnt > 1) {
-        stamp_fp = stage_cache_fingerprint(stage_paths);
-        stamp_file = warm_stamp_path(stamp_fp);
-        assumed_warm = has_warm_stamp(stamp_file, stamp_fp);
-        if (!assumed_warm)
-            probe_compile_stages(stage_paths, 0);
-    }
-#endif
-
     // Load stages sequentially inside individual autoreleasepools so iOS ANECompilerService
     // never compiles more than one bounded stage in memory at a time.
     size_t start_k = 0;
+    size_t end_k = k_cnt;
 #if TARGET_OS_IPHONE
-    if (k_cnt > 1 && assumed_warm) {
-        constexpr double cold_compile_threshold_ms = 1500.0;
-        double s0_ms = 0.0;
+    std::string stamp_fp;
+    fs::path stamp_file;
+    const auto probe_and_keep_last = [&](size_t first_probe) {
+        if (first_probe + 1 < k_cnt)
+            probe_compile_stages(stage_paths, first_probe, k_cnt - 1);
         @autoreleasepool {
-            const auto t0 = Clock::now();
-            MLModel *m0 = coreml::load_model(stage_paths[0], kTag);
-            s0_ms = ms_since(t0);
-            if (s0_ms < cold_compile_threshold_ms) {
-                chain.stages[0] = make_stage_unit(m0, chain, 0);
-                start_k = 1;
-            }
+            MLModel *last_model = coreml::load_model(stage_paths[k_cnt - 1], kTag);
+            chain.stages[k_cnt - 1] = make_stage_unit(last_model, chain, k_cnt - 1);
         }
         malloc_zone_pressure_relief(nullptr, 0);
-        if (start_k == 0) {
-            std::error_code ec;
-            fs::remove(stamp_file, ec);
-            probe_compile_stages(stage_paths, 1);
+        end_k = k_cnt - 1;
+    };
+    if (k_cnt > 1) {
+        stamp_fp = stage_cache_fingerprint(stage_paths);
+        stamp_file = warm_stamp_path(stamp_fp);
+        const bool assumed_warm = has_warm_stamp(stamp_file, stamp_fp);
+        if (!assumed_warm) {
+            probe_and_keep_last(0);
+        } else {
+            constexpr double cold_compile_threshold_ms = 1500.0;
+            double s0_ms = 0.0;
+            @autoreleasepool {
+                const auto t0 = Clock::now();
+                MLModel *m0 = coreml::load_model(stage_paths[0], kTag);
+                s0_ms = ms_since(t0);
+                if (s0_ms < cold_compile_threshold_ms) {
+                    chain.stages[0] = make_stage_unit(m0, chain, 0);
+                    start_k = 1;
+                }
+            }
+            malloc_zone_pressure_relief(nullptr, 0);
+            if (start_k == 0) {
+                std::error_code ec;
+                fs::remove(stamp_file, ec);
+                probe_and_keep_last(1);
+            }
         }
     }
 #endif
 
-    for (size_t k = start_k; k < k_cnt; ++k) {
+    for (size_t k = start_k; k < end_k; ++k) {
         @autoreleasepool {
             MLModel *model = coreml::load_model(stage_paths[k], kTag);
             chain.stages[k] = make_stage_unit(model, chain, k);

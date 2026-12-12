@@ -3,6 +3,8 @@
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -150,6 +152,7 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
     }
     dec.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
     dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 16, 0.05f);
+    std::fill_n(dec.special_embeds.vecs.data() + 1 * 16, 16, 0.50f); // id=3 matches lm_head row 3
     dec.final_norm.assign(16, 1.0f);
     dec.rope_inv_freq.assign(4, 1.0f);
 
@@ -233,6 +236,7 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
         }
         wide.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
         wide.special_embeds.vecs.assign(wide.special_embeds.ids.size() * 256, 0.04f);
+        std::fill_n(wide.special_embeds.vecs.data() + 1 * 256, 256, 0.35f); // id=3 matches lm_head row 3
         wide.final_norm.assign(256, 1.0f);
         wide.rope_inv_freq.resize(64);
         for (int j = 0; j < 64; ++j)
@@ -425,14 +429,17 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         for (int k = 0; k < 5; ++k)
             lm[size_t(cyc[k]) * 16 + size_t(k)] = 1.0f;
         dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
-        // Prompt last token (id=11, idx 7) = e_4 -> FFN maps e_4 -> e_0 -> emits cyc[0], then cyc[1..4], repeating.
-        dec.special_embeds.vecs[7 * 16 + 4] = 1.0f;
+        // Prompt last token (id=11, idx 7) = e_5 (disjoint from cyc) -> FFN maps e_5 -> e_0 -> emits cyc[0..4].
+        dec.special_embeds.vecs[7 * 16 + 5] = 1.0f;
         std::vector<float> gu(32 * 16, 0.f), down(16 * 16, 0.f);
         for (int k = 0; k < 5; ++k) {
             gu[size_t(k) * 16 + size_t(k)] = 1.0f;        // gate[k] = x[k]
             gu[size_t(16 + k) * 16 + size_t(k)] = 1.0f;   // up[k]   = x[k]
             down[size_t((k + 1) % 5) * 16 + size_t(k)] = 4.0f;
         }
+        gu[5 * 16 + 5] = 1.0f;
+        gu[21 * 16 + 5] = 1.0f;
+        down[0 * 16 + 5] = 4.0f;
         dec.layers[0].ffn_gu = dictate::simd::quantize_matrix(gu.data(), nullptr, 32, 16);
         dec.layers[0].ffn_down = dictate::simd::quantize_matrix(down.data(), nullptr, 16, 16);
         std::vector<float> enc_row(8 * 16, 0.f);
@@ -456,6 +463,7 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         lm[12 * 16 + 3] = 1.0f;
         lm[3 * 16 + 4] = 1.0f;
         dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        dec.special_embeds.vecs[1 * 16 + 4] = 1.0f; // id=3 (EOS) matches lm_head row 3
         dec.special_embeds.vecs[7 * 16 + 0] = 1.0f;
         std::vector<float> gu(32 * 16, 0.f), down(16 * 16, 0.f);
         for (int k = 0; k < 4; ++k) {
@@ -916,7 +924,13 @@ void test_mmap_v2_alignment_and_corruption() {
         ts.push_back({"dec.lm_head.q", "I8", {16, 16}, std::move(lm_q)});
         ts.push_back({"dec.lm_head.scale", "F32", {16}, make_f32_bytes(16, bad_scale ? -0.5f : 0.01f)});
         ts.push_back({"dec.embed_special.ids", "U16", {2}, make_u16_bytes({3, 11})});
-        add_f32("dec.embed_special.vecs", {2, 16}, 0.1f);
+        {
+            std::vector<float> sp_v(2 * 16, 0.1f);
+            std::fill_n(sp_v.data(), 16, 1.0f); // id=3 matches lm_head row 3 (100 * 0.01)
+            std::vector<uint8_t> sp_b(sp_v.size() * sizeof(float));
+            std::memcpy(sp_b.data(), sp_v.data(), sp_b.size());
+            ts.push_back({"dec.embed_special.vecs", "F32", {2, 16}, std::move(sp_b)});
+        }
         add_f32("dec.final_norm", {16}, 1.0f);
 
         add_f32("dec.0.self_norm", {16}, 1.0f);
@@ -1127,6 +1141,7 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
     dec.special_embeds.vecs.resize(dec.special_embeds.ids.size() * size_t(d_dec));
     for (size_t i = 0; i < dec.special_embeds.vecs.size(); ++i)
         dec.special_embeds.vecs[i] = 0.15f + 0.05f * std::sin(float(i) * 0.13f);
+    std::fill_n(dec.special_embeds.vecs.data() + size_t(d_dec), size_t(d_dec), 0.4f); // id=3 matches lm_head row 3
     dec.final_norm.assign(size_t(d_dec), 1.0f);
     dec.rope_inv_freq.resize(size_t(hd / 2));
     for (int j = 0; j < hd / 2; ++j)
@@ -1227,6 +1242,13 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
     ref_rmsnorm(cur_x.data(), dec.final_norm.data(), size_t(d_dec), norm_x.data());
     qs = dictate::simd::quantize_vec(norm_x.data(), qbuf.data(), size_t(d_dec));
     ref_gemv(dec.lm_head, qbuf.data(), qs, ref_logits.data());
+    for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
+        const size_t tid = dec.special_embeds.ids[i];
+        double acc = 0.0;
+        for (size_t c = 0; c < size_t(d_dec); ++c)
+            acc += double(norm_x[c]) * double(dec.special_embeds.vecs[i * size_t(d_dec) + c]);
+        ref_logits[tid] = float(acc);
+    }
 
     // Run CohereDecoder::decode with 1 lane and 6 lanes (FP16 cross-KV + parallel 8-head cross-attn).
     dictate::cohere::CohereDecoder::Scratch sc1{}, sc6{};
@@ -1310,6 +1332,568 @@ void test_real_cohere_nano_if_installed() {
           "Cohere Nano CoreML ANE transcript matches Mr. Quilter reference");
 }
 
+void test_dsp_frontend_eternal_laws() {
+    using namespace dictate::cohere;
+
+    // 1. P2.1: Trailing NaN/Inf beyond the final valid FFT window (N=479 -> 2 frames, samples[478]=NaN)
+    //    must throw std::invalid_argument on BOTH fresh calls and cached prefix reuse, leaving scratch valid.
+    {
+        std::vector<float> fb(size_t(mels) * size_t(bins), 0.01f);
+        std::vector<float> win(size_t(win_length), 1.0f);
+        CohereMelFrontend mel(std::move(fb), win);
+        CohereMelScratch sc;
+
+        for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity()}) {
+            // Fresh scratch
+            std::vector<float> x(479, 0.f);
+            x.back() = bad;
+            int frames = 0;
+            bool rejected = false;
+            try {
+                (void)mel.compute(x.data(), int(x.size()), frames, sc);
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            check(rejected, "P2.1: fresh N=479 with trailing NaN/Inf throws std::invalid_argument");
+
+            // After cached prefix (N=480 finite), appending/shrinking with non-finite samples[478] also throws.
+            std::vector<float> prefix(480, 0.1f);
+            (void)mel.compute(prefix.data(), int(prefix.size()), frames, sc);
+            prefix[478] = bad;
+            rejected = false;
+            try {
+                (void)mel.compute(prefix.data(), 479, frames, sc);
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            check(rejected, "P2.1: cached prefix N=479 with trailing NaN/Inf throws std::invalid_argument");
+
+            // Scratch remains usable and matches fresh scratch on the next valid input.
+            std::vector<float> clean(480, 0.05f);
+            clean[10] = 0.25f;
+            CohereMelScratch fresh;
+            int f_a = 0, f_b = 0;
+            const auto &after_err = mel.compute(clean.data(), int(clean.size()), f_a, sc);
+            const auto &ref = mel.compute(clean.data(), int(clean.size()), f_b, fresh);
+            check(f_a == f_b && after_err == ref, "P2.1: scratch after failed validation matches fresh scratch");
+        }
+    }
+
+    // 2. P2.7: Mutating filterbank or Hann window in place invalidates incremental cache (never returns stale frames).
+    {
+        std::vector<float> fb(size_t(mels) * size_t(bins), 0.01f);
+        std::vector<float> win(size_t(win_length), 1.0f);
+        CohereMelFrontend mel(std::move(fb), win);
+
+        std::vector<float> x(16000, 0.f);
+        x[0] = 1.f;
+        x[5000] = 0.5f;
+        CohereMelScratch cached, fresh;
+        int a = 0, b = 0;
+        (void)mel.compute(x.data(), int(x.size()), a, cached);
+
+        std::fill(mel.filterbank.begin(), mel.filterbank.end(), 0.f);
+        const auto &hit_fb = mel.compute(x.data(), int(x.size()), a, cached);
+        const auto &ref_fb = mel.compute(x.data(), int(x.size()), b, fresh);
+        check(a == b && hit_fb == ref_fb, "P2.7: mutated filterbank invalidates mel cache");
+
+        std::fill(mel.filterbank.begin(), mel.filterbank.end(), 0.02f);
+        (void)mel.compute(x.data(), int(x.size()), a, cached);
+        mel.hann512[200] = 0.f;
+        CohereMelScratch fresh2;
+        const auto &hit_win = mel.compute(x.data(), int(x.size()), a, cached);
+        const auto &ref_win = mel.compute(x.data(), int(x.size()), b, fresh2);
+        check(a == b && hit_win == ref_win, "P2.7: mutated hann window invalidates mel cache");
+    }
+
+    // 3. P1.1: Unconditional synthetic 1-ULP centering symmetry test + deployed-tensor parity check when installed.
+    {
+        std::vector<float> fb(size_t(mels) * size_t(bins), 0.f);
+        for (int b_idx = 0; b_idx < bins; ++b_idx)
+            fb[60 * size_t(bins) + size_t(b_idx)] = 0.25f;
+        std::vector<float> win(size_t(win_length), 1.0f);
+        CohereMelFrontend mel(std::move(fb), win);
+        std::vector<float> x(320, 0.f);
+        x[0] = 0x1p-19f;
+        CohereMelScratch sc;
+        int frames = 0;
+        const auto &y = mel.compute(x.data(), int(x.size()), frames, sc);
+        check(frames == 2, "P1.1 synthetic: 320 samples produce 2 frames");
+        check(std::abs(y[60] + y[188]) < 1e-6f, "P1.1 synthetic: 2-frame normalized mean is zero within 1e-6");
+
+        const char *home = std::getenv("HOME");
+        if (home) {
+            const fs::path head_dir = fs::path(home) / "Library/Application Support/ane-dictate/cohere/coreml_q8";
+            if (fs::is_regular_file(head_dir / "cpu_head.safetensors") &&
+                fs::is_regular_file(head_dir / "cohere_vocab.json")) {
+                auto voc = load_cohere_vocab((head_dir / "cohere_vocab.json").string());
+                auto loaded = load_cohere_cpu_head((head_dir / "cpu_head.safetensors").string(), std::move(voc));
+                CohereMelScratch dep_sc;
+                int dep_frames = 0;
+                const auto &dep_y = loaded.mel.compute(x.data(), int(x.size()), dep_frames, dep_sc);
+                check(dep_frames == 2, "P1.1 deployed: 320 samples produce 2 frames");
+                check(std::abs(dep_y[60] + dep_y[188]) < 1e-6f,
+                      "P1.1 deployed: exact FP64 centering symmetry on 1-ULP difference");
+                check(std::abs(dep_y[60] - 0.08403380f) < 1e-6f,
+                      "P1.1 deployed: matches FP64 reference [0.08403380, -0.08403380]");
+            }
+        }
+    }
+}
+
+void test_cohere_decoder_eternal_laws() {
+    using namespace dictate::cohere;
+
+    auto make_minimal_dec = [](int n_vocab, int d_dec, int max_len) {
+        CohereDecoder dec{};
+        dec.vocab.enc_hidden = 16;
+        dec.vocab.dec_hidden = d_dec;
+        dec.vocab.dec_layers = 1;
+        dec.vocab.dec_q_heads = 2;
+        dec.vocab.dec_kv_heads = 1;
+        dec.vocab.dec_head_dim = d_dec / 2;
+        dec.vocab.dec_ffn = 16;
+        dec.vocab.dec_vocab = n_vocab;
+        dec.vocab.eos_id = 3;
+        dec.vocab.nospeech_id = 1;
+        dec.vocab.max_length = max_len;
+        dec.vocab.control_ids = {
+            {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+            {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+            {"<|verbatim|>", 10}, {"<|en|>", 11},
+        };
+        dec.vocab.is_special.assign(size_t(n_vocab), 0);
+        for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+            dec.vocab.is_special[size_t(id)] = 1;
+        dec.vocab.decoded_bytes.assign(size_t(n_vocab), "a");
+        dec.vocab.decoded_bytes[0] = " ";
+        dec.vocab.decoded_bytes[2] = "\xE6\x9D\xB1";
+        dec.vocab.decoded_bytes[12] = " hit";
+
+        const auto zero_m8 = [](size_t rows, size_t cols) {
+            std::vector<float> buf(rows * cols, 0.f);
+            return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+        };
+        dec.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
+        dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * size_t(d_dec), 0.f);
+        dec.final_norm.assign(size_t(d_dec), 1.0f);
+        dec.rope_inv_freq.assign(size_t(d_dec / 4), 1.0f);
+        dec.lm_head = zero_m8(size_t(n_vocab), size_t(d_dec));
+
+        CohereDecoderLayer ly{};
+        ly.self_norm.assign(size_t(d_dec), 1.0f);
+        ly.self_qkv = zero_m8(size_t((2 + 2 * 1) * (d_dec / 2)), size_t(d_dec));
+        ly.self_o = zero_m8(size_t(d_dec), size_t(d_dec));
+        ly.self_qn.assign(size_t(d_dec / 2), 1.0f);
+        ly.self_kn.assign(size_t(d_dec / 2), 1.0f);
+        ly.cross_norm.assign(size_t(d_dec), 1.0f);
+        ly.cross_q = zero_m8(size_t(d_dec), size_t(d_dec));
+        ly.cross_kv = zero_m8(size_t(2 * d_dec), 16);
+        ly.cross_o = zero_m8(size_t(d_dec), size_t(d_dec));
+        ly.cross_qn.assign(size_t(d_dec / 2), 1.0f);
+        ly.cross_kn.assign(size_t(d_dec / 2), 1.0f);
+        ly.ffn_norm.assign(size_t(d_dec), 1.0f);
+        ly.ffn_gu = zero_m8(32, size_t(d_dec));
+        ly.ffn_down = zero_m8(size_t(d_dec), 16);
+        dec.layers.push_back(std::move(ly));
+        return dec;
+    };
+
+    // 1. P1.1: Exact FP32 SpecialEmbedTable LM-head scoring prevents premature Matrix8 EOS flip.
+    //    Put an outlier on row 3 (EOS) so Matrix8 quantizes row 3 above row 2, while exact FP32 special_embeds
+    //    row 3 stays below row 2.
+    {
+        auto dec = make_minimal_dec(16, 16, 8);
+        std::vector<float> lm(16 * 16, 0.f);
+        // x after RMSNorm is [4, 0, ..., 0] (prompt token 11 has e_0 = 1.0 -> self-dot = 4.0).
+        // Row 2 has w[2][0] = 2.00 -> dot = 8.0.
+        lm[2 * 16 + 0] = 2.00f;
+        // Row 3 (EOS) has true w[3][0] = 1.98 (dot = 7.92 < 8.0), plus high-kurtosis w[3][1] = 100.0.
+        // Matrix8 quantizes w[3][0] = 1.98 with step 100/127 -> round(2.5146)=3 -> 300/127 * 4 = 9.45 > 8.0!
+        lm[3 * 16 + 0] = 1.98f;
+        lm[3 * 16 + 1] = 100.0f;
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        dec.special_embeds.vecs[1 * 16 + 0] = 1.98f; // exact FP32 EOS row (id=3)
+        dec.special_embeds.vecs[1 * 16 + 1] = 100.0f;
+        dec.special_embeds.vecs[7 * 16 + 0] = 1.0f;  // prompt last token (id=11) = e_0
+
+        std::vector<float> enc_row(4 * 16, 0.f);
+        CohereDecoder::Scratch sc{};
+        (void)dec.decode(enc_row.data(), 4, 4 * frame_samples, dictate::Language::en, true, 1, sc);
+        check(!sc.gen_ids.empty() && sc.gen_ids[0] == 2,
+              "P1.1: exact FP32 SpecialEmbedTable LM-head scoring prevents premature Matrix8 EOS flip");
+    }
+
+    // 2. P1.2: Verbatim mode (!clean_mode) does not terminate on repetition, AND clean mode does not terminate
+    //    legitimate repetitions when the acoustic cross-attention centroid strictly advances.
+    {
+        auto dec = make_minimal_dec(16, 16, 48);
+        std::vector<float> lm(16 * 16, 0.f);
+        for (size_t c = 0; c < 16; ++c)
+            lm[2 * 16 + c] = 1.0f;
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        for (size_t c = 0; c < 16; ++c)
+            dec.special_embeds.vecs[7 * 16 + c] = 1.0f;
+        std::vector<float> enc_row(8 * 16, 0.f);
+        CohereDecoder::Scratch sc{};
+        const auto words = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, false, 1, sc);
+        check(sc.gen_ids.size() == 32 && !words.empty(),
+              "P1.2: verbatim repetition alone must not terminate decoding");
+    }
+    {
+        // Clean mode with strictly advancing cross-attention centroid:
+        // Prompt last token (11) = e_0; token 2 = e_0 + e_8. Self-attention uniform over history puts k / (6 + k)
+        // along axis 9 (vs constant along axis 10), steering cross-attention across frames 0..7 monotonically.
+        auto dec = make_minimal_dec(16, 16, 14); // max_gen = 8
+        std::vector<float> lm(16 * 16, 0.f);
+        lm[2 * 16 + 0] = 1.0f;
+        lm[2 * 16 + 8] = 1.0f;
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        dec.special_embeds.vecs[7 * 16 + 0] = 1.0f;
+
+        std::vector<float> sqkv(32 * 16, 0.f), so(16 * 16, 0.f);
+        // V base at row 24..31: V_0[0] = 1.0 (from axis 0), V_0[1] = 4.0 (from axis 8).
+        sqkv[24 * 16 + 0] = 1.0f;
+        sqkv[25 * 16 + 8] = 4.0f;
+        so[10 * 16 + 0] = 1.0f; // attn_cat[0] -> cur_x[10] (constant)
+        so[9 * 16 + 1] = 1.0f;  // attn_cat[1] -> cur_x[9]  (growing with k / (6 + k))
+        dec.layers[0].self_qkv = dictate::simd::quantize_matrix(sqkv.data(), nullptr, 32, 16);
+        dec.layers[0].self_o = dictate::simd::quantize_matrix(so.data(), nullptr, 16, 16);
+
+        std::vector<float> cq(16 * 16, 0.f), ckv(32 * 16, 0.f);
+        cq[0 * 16 + 9] = 1.0f;
+        cq[1 * 16 + 10] = 1.0f;
+        cq[8 * 16 + 9] = 1.0f;
+        cq[9 * 16 + 10] = 1.0f;
+        for (int h = 0; h < 2; ++h) {
+            ckv[size_t(h * 8 + 0) * 16 + 0] = 1.0f;
+            ckv[size_t(h * 8 + 1) * 16 + 1] = 1.0f;
+        }
+        dec.layers[0].cross_q = dictate::simd::quantize_matrix(cq.data(), nullptr, 16, 16);
+        dec.layers[0].cross_kv = dictate::simd::quantize_matrix(ckv.data(), nullptr, 32, 16);
+
+        std::vector<float> enc_row(8 * 16, 0.f);
+        for (int t = 0; t < 8; ++t) {
+            const float th = float(t) * 0.2f;
+            enc_row[size_t(t) * 16 + 0] = 4.0f * std::sin(th);
+            enc_row[size_t(t) * 16 + 1] = 4.0f * std::cos(th);
+        }
+        CohereDecoder::Scratch sc{};
+        (void)dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc);
+        check(sc.gen_ids.size() == 8,
+              "P1.2: clean mode preserves legitimate repetitions while acoustic centroid strictly advances");
+    }
+
+    // 3. P2.6: Difference-space summarize_logits_neon handles huge finite logits (2^30) without dropping argmax.
+    //    Keep token 7 non-special by moving <|startofcontext|> to ID 15 in a 32-token vocab.
+    {
+        auto dec = make_minimal_dec(32, 16, 8);
+        dec.vocab.control_ids["<|startofcontext|>"] = 15;
+        dec.vocab.is_special.assign(32, 0);
+        for (int id : {1, 3, 4, 5, 8, 9, 10, 11, 15})
+            dec.vocab.is_special[size_t(id)] = 1;
+        dec.vocab.decoded_bytes[7] = " big";
+        dec.special_embeds.ids = {0, 3, 4, 5, 8, 9, 11, 15};
+        dec.special_embeds.vecs[6 * 16 + 0] = 1.0f; // id=11 -> e_0
+
+        std::vector<int8_t> lmq(32 * 16, 0);
+        std::vector<float> lms(32, 1.0f);
+        std::fill_n(lmq.data() + 7 * 16, 16, int8_t(127));
+        lms[7] = 0x1p23f; // logit[7] ~ 2^25 * 4 = 2^27..2^30 (> 2^24 where m - 22 == m in FP32!)
+        dec.lm_head.owned_w = std::move(lmq);
+        dec.lm_head.scale = std::move(lms);
+
+        std::vector<float> enc_row(4 * 16, 0.f);
+        CohereDecoder::Scratch sc{};
+        const auto words = dec.decode(enc_row.data(), 4, 4 * frame_samples, dictate::Language::en, true, 1, sc);
+        check(sc.gen_ids.size() == 2 && sc.gen_ids[0] == 7,
+              "P2.6: huge finite logit (m - 22 == m) preserves argmax at index 7");
+        check(std::isfinite(sc.gen_probs[0]) && sc.gen_probs[0] > 0.99f && !words.empty(),
+              "P2.6: huge finite logit produces valid finite probability >= 0.99");
+    }
+
+    // 4. P2.5 & P2.2: Fail-closed softmax (singleton [NaN], [-inf,-inf], [inf,0], and parallel worker cross-attn)
+    //    and non-finite RMSNorm quantization peak rejection.
+    {
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const float inf_v = std::numeric_limits<float>::infinity();
+
+        // Singleton NaN in self-attention at pos=0 (seq_len=1) via self_qn[0]=NaN.
+        for (const float bad : {nan_v, inf_v}) {
+            auto dec = make_minimal_dec(16, 16, 10);
+            dec.special_embeds.vecs[7 * 16 + 0] = 1.0f;
+            dec.layers[0].self_qn[0] = bad;
+            std::vector<float> enc_row(8 * 16, 0.1f);
+            CohereDecoder::Scratch sc{};
+            bool threw = false;
+            try {
+                (void)dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc);
+            } catch (const std::runtime_error &) {
+                threw = true;
+            }
+            check(threw, "P2.5: non-finite self-attention scores fail closed (including len=1)");
+        }
+
+        // Parallel multi-lane cross-attention (valid_t >= 8, lanes = 4) propagates non-finite failure safely.
+        {
+            auto dec = make_minimal_dec(16, 16, 10);
+            dec.special_embeds.vecs[7 * 16 + 0] = 1.0f;
+            dec.layers[0].cross_qn[0] = nan_v;
+            std::vector<float> enc_row(8 * 16, 0.1f);
+            CohereDecoder::Scratch sc{};
+            bool threw = false;
+            try {
+                (void)dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 4, sc);
+            } catch (const std::runtime_error &) {
+                threw = true;
+            }
+            check(threw, "P2.5: parallel worker cross-attention fails closed without throwing across threads");
+        }
+
+        // P2.2: Non-finite peak in fused rmsnorm_and_quantize fails loudly.
+        for (const float bad : {nan_v, inf_v, -inf_v}) {
+            auto dec = make_minimal_dec(16, 16, 10);
+            dec.special_embeds.vecs[7 * 16 + 0] = 1.0f;
+            dec.layers[0].self_norm[7] = bad;
+            std::vector<float> enc_row(4 * 16, 0.1f);
+            CohereDecoder::Scratch sc{};
+            bool threw = false;
+            try {
+                (void)dec.decode(enc_row.data(), 4, 4 * frame_samples, dictate::Language::en, true, 1, sc);
+            } catch (const std::runtime_error &) {
+                threw = true;
+            }
+            check(threw, "P2.2: non-finite rmsnorm_and_quantize activation throws std::runtime_error");
+        }
+    }
+
+    // 5. P2.4 + FP64 RoPE: Validate numerical metadata at load + verify FP64 RoPE phase accuracy at pos=452, j=1.
+    {
+        const fs::path tmp_st = fs::temp_directory_path() / "cohere_p24_rope_test.safetensors";
+        const fs::path tmp_voc = fs::temp_directory_path() / "cohere_p24_vocab_test.json";
+
+        auto make_v2_head_file = [&](int d_dec, int qh, int kvh, int hd, int ffn, int n_voc) {
+            struct TSpec {
+                std::string name, dtype;
+                std::vector<int64_t> shape;
+                std::vector<uint8_t> bytes;
+            };
+            std::vector<TSpec> ts;
+            auto add_f32 = [&](const std::string &name, std::vector<int64_t> sh, float val) {
+                size_t n = 1;
+                for (auto d : sh)
+                    n *= size_t(d);
+                std::vector<float> v(n, val);
+                std::vector<uint8_t> b(n * sizeof(float));
+                std::memcpy(b.data(), v.data(), b.size());
+                ts.push_back({name, "F32", std::move(sh), std::move(b)});
+            };
+            auto add_m8 = [&](const std::string &base, int rows, int cols) {
+                ts.push_back({base + ".q", "I8", {rows, cols}, std::vector<uint8_t>(size_t(rows) * size_t(cols), 0u)});
+                add_f32(base + ".scale", {rows}, 0.01f);
+            };
+            add_f32("mel.filters", {mels, bins}, 0.01f);
+            add_f32("mel.window", {win_length}, 1.0f);
+            add_f32("sub.conv0.w", {sub_channels, 1, 3, 3}, 0.001f);
+            add_f32("sub.conv0.b", {sub_channels}, 0.f);
+            add_f32("sub.dw1.w", {sub_channels, 1, 3, 3}, 0.001f);
+            add_f32("sub.dw1.b", {sub_channels}, 0.f);
+            add_f32("sub.pw1.w", {sub_channels, sub_channels}, 0.001f);
+            add_f32("sub.pw1.b", {sub_channels}, 0.f);
+            add_f32("sub.dw2.w", {sub_channels, 1, 3, 3}, 0.001f);
+            add_f32("sub.dw2.b", {sub_channels}, 0.f);
+            add_f32("sub.pw2.w", {sub_channels, sub_channels}, 0.001f);
+            add_f32("sub.pw2.b", {sub_channels}, 0.f);
+            {
+                std::vector<float16_t> ow(size_t(16) * size_t(sub_channels * sub_freq), float16_t(0.001f));
+                std::vector<uint8_t> ob(ow.size() * sizeof(float16_t));
+                std::memcpy(ob.data(), ow.data(), ob.size());
+                ts.push_back({"sub.out.w", "F16", {16, sub_channels * sub_freq}, std::move(ob)});
+            }
+            add_f32("sub.out.b", {16}, 0.f);
+            add_m8("dec.lm_head", n_voc, d_dec);
+            {
+                std::vector<uint16_t> ids{3, 11};
+                std::vector<uint8_t> idb(ids.size() * sizeof(uint16_t));
+                std::memcpy(idb.data(), ids.data(), idb.size());
+                ts.push_back({"dec.embed_special.ids", "U16", {2}, std::move(idb)});
+            }
+            add_f32("dec.embed_special.vecs", {2, d_dec}, 0.01f);
+            add_f32("dec.final_norm", {d_dec}, 1.0f);
+            add_f32("dec.0.self_norm", {d_dec}, 1.0f);
+            add_m8("dec.0.self.qkv", (qh + 2 * kvh) * hd, d_dec);
+            add_m8("dec.0.self.o", d_dec, qh * hd);
+            add_f32("dec.0.self.qn", {hd}, 1.0f);
+            add_f32("dec.0.self.kn", {hd}, 1.0f);
+            add_f32("dec.0.cross_norm", {d_dec}, 1.0f);
+            add_m8("dec.0.cross.q", qh * hd, d_dec);
+            add_m8("dec.0.cross.kv", 2 * qh * hd, 16);
+            add_m8("dec.0.cross.o", d_dec, qh * hd);
+            add_f32("dec.0.cross.qn", {hd}, 1.0f);
+            add_f32("dec.0.cross.kn", {hd}, 1.0f);
+            add_f32("dec.0.ffn_norm", {d_dec}, 1.0f);
+            add_m8("dec.0.ffn.gu", 2 * ffn, d_dec);
+            add_m8("dec.0.ffn.down", d_dec, ffn);
+
+            std::ostringstream hdr;
+            hdr << "{";
+            size_t off = 0;
+            for (size_t i = 0; i < ts.size(); ++i) {
+                if (i > 0)
+                    hdr << ",";
+                hdr << "\"" << ts[i].name << "\":{\"dtype\":\"" << ts[i].dtype << "\",\"shape\":[";
+                for (size_t d = 0; d < ts[i].shape.size(); ++d) {
+                    if (d > 0)
+                        hdr << ",";
+                    hdr << ts[i].shape[d];
+                }
+                hdr << "],\"data_offsets\":[" << off << "," << (off + ts[i].bytes.size()) << "]}";
+                off += ts[i].bytes.size();
+            }
+            hdr << "}";
+            const std::string hstr = hdr.str();
+            const uint64_t hlen = uint64_t(hstr.size());
+            std::ofstream out(tmp_st, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+            out.write(hstr.data(), std::streamsize(hstr.size()));
+            for (const auto &t : ts)
+                out.write(reinterpret_cast<const char *>(t.bytes.data()), std::streamsize(t.bytes.size()));
+        };
+
+        make_v2_head_file(128, 1, 1, 128, 128, 16);
+        const auto valid_vocab = []() {
+            CohereVocab v{};
+            v.enc_hidden = 16;
+            v.dec_hidden = 128;
+            v.dec_layers = 1;
+            v.dec_q_heads = 1;
+            v.dec_kv_heads = 1;
+            v.dec_head_dim = 128;
+            v.dec_ffn = 128;
+            v.dec_vocab = 16;
+            v.eos_id = 3;
+            v.nospeech_id = 1;
+            v.max_length = 512;
+            v.control_ids = {
+                {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+                {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+                {"<|verbatim|>", 10}, {"<|en|>", 11},
+            };
+            return v;
+        };
+
+        // Verify FP64 RoPE phase precision at position 452, j=1 (hd=128, rope_theta=10000).
+        {
+            const auto head = load_cohere_cpu_head(tmp_st.string(), valid_vocab());
+            const double angle_ref = 452.0 / std::pow(10000.0, 2.0 / 128.0);
+            const size_t idx = size_t(452) * 64u + 1u;
+            check(std::fabs(double(head.decoder.rope_cos[idx]) - std::cos(angle_ref)) < 1e-6,
+                  "FP64 RoPE cos matches double-precision reference within 1e-6");
+            check(std::fabs(double(head.decoder.rope_sin[idx]) - std::sin(angle_ref)) < 1e-6,
+                  "FP64 RoPE sin matches double-precision reference within 1e-6");
+        }
+
+        // Verify load-time rejection of invalid rms_norm_eps, rope_theta, max_length, dec_vocab, eos/nospeech.
+        const auto expect_reject_head = [&](CohereVocab v, const char *what) {
+            bool threw = false;
+            try {
+                (void)load_cohere_cpu_head(tmp_st.string(), std::move(v));
+            } catch (const std::runtime_error &) {
+                threw = true;
+            }
+            check(threw, what);
+        };
+        for (const float bad : {0.f, -1.f, std::numeric_limits<float>::infinity(),
+                                std::numeric_limits<float>::quiet_NaN()}) {
+            auto v1 = valid_vocab();
+            v1.rms_norm_eps = bad;
+            expect_reject_head(v1, "P2.4: invalid rms_norm_eps rejected at load");
+            auto v2 = valid_vocab();
+            v2.rope_theta = bad;
+            expect_reject_head(v2, "P2.4: invalid rope_theta rejected at load");
+        }
+        for (const int bad_len : {-1, 0, 6}) {
+            auto v = valid_vocab();
+            v.max_length = bad_len;
+            expect_reject_head(v, "P2.4: max_length <= 6 rejected at load");
+        }
+        for (const int bad_voc : {0, -1, 65537}) {
+            auto v = valid_vocab();
+            v.dec_vocab = bad_voc;
+            expect_reject_head(v, "P2.4: dec_vocab outside [1, 65536] rejected at load");
+        }
+        {
+            auto v = valid_vocab();
+            v.eos_id = -1;
+            expect_reject_head(v, "P2.4: negative eos_id rejected at load");
+        }
+        {
+            auto v = valid_vocab();
+            v.eos_id = 16;
+            expect_reject_head(v, "P2.4: eos_id >= dec_vocab rejected at load");
+        }
+        {
+            auto v = valid_vocab();
+            v.nospeech_id = -1;
+            expect_reject_head(v, "P2.4: negative nospeech_id rejected at load");
+        }
+        {
+            auto v = valid_vocab();
+            v.nospeech_id = 3; // equals eos_id
+            expect_reject_head(v, "P2.4: eos_id == nospeech_id rejected at load");
+        }
+
+        // Verify JSON vocab loader catches rms_norm_eps=1e-100 (underflows to 0.f) and piece mismatches.
+        {
+            std::ofstream out(tmp_voc);
+            out << R"JSON({
+  "dec_vocab": 10,
+  "rms_norm_eps": 1e-100,
+  "rope_theta": 10000.0,
+  "eos_id": 3,
+  "nospeech_id": 1,
+  "max_length": 512,
+  "control_ids": {"\u2581":0,"<|nospeech|>":1,"<|endoftext|>":3,"<|startoftranscript|>":4,"<|pnc|>":5,"<|startofcontext|>":7,"<|unklang|>":8,"<|clean|>":9},
+  "special_ids": [1,3,4,5,7,8,9],
+  "pieces": ["\u2581","<|nospeech|>","a","<|endoftext|>","<|startoftranscript|>","<|pnc|>","b","<|startofcontext|>","<|unklang|>","<|clean|>"]
+})JSON";
+        }
+        bool voc_rejected = false;
+        try {
+            (void)load_cohere_vocab(tmp_voc.string());
+        } catch (const std::runtime_error &) {
+            voc_rejected = true;
+        }
+        check(voc_rejected, "P2.4: load_cohere_vocab rejects rms_norm_eps=1e-100 underflowing to zero");
+
+        {
+            std::ofstream out(tmp_voc);
+            out << R"JSON({
+  "dec_vocab": 10,
+  "rms_norm_eps": 1e-6,
+  "rope_theta": 10000.0,
+  "eos_id": 2,
+  "nospeech_id": 1,
+  "max_length": 512,
+  "control_ids": {"\u2581":0,"<|nospeech|>":1,"<|endoftext|>":3,"<|startoftranscript|>":4,"<|pnc|>":5,"<|startofcontext|>":7,"<|unklang|>":8,"<|clean|>":9},
+  "special_ids": [1,3,4,5,7,8,9],
+  "pieces": ["\u2581","<|nospeech|>","a","<|endoftext|>","<|startoftranscript|>","<|pnc|>","b","<|startofcontext|>","<|unklang|>","<|clean|>"]
+})JSON";
+        }
+        voc_rejected = false;
+        try {
+            (void)load_cohere_vocab(tmp_voc.string());
+        } catch (const std::runtime_error &) {
+            voc_rejected = true;
+        }
+        check(voc_rejected, "P2.4: load_cohere_vocab rejects eos_id mismatching <|endoftext|>");
+
+        fs::remove(tmp_st);
+        fs::remove(tmp_voc);
+    }
+}
+
 } // namespace
 
 int main() try {
@@ -1323,6 +1907,8 @@ int main() try {
     test_fast_neon_silu_accuracy();
     test_subsampling_fused_neon_and_fp16_out_parity();
     test_mmap_v2_alignment_and_corruption();
+    test_dsp_frontend_eternal_laws();
+    test_cohere_decoder_eternal_laws();
     test_real_cohere_nano_if_installed();
     return 0;
 } catch (const std::exception &e) {

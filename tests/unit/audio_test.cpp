@@ -636,6 +636,21 @@ int main() {
               "a floor of 0 leaves the -60 dBFS gate");
         check(!ambient_level(noise(sample_rate, 0.01f).data(), sample_rate), "-40 dBFS is too loud to be ambient");
         check(!ambient_level(nullptr, 0), "no samples are not ambient");
+
+        // Pure DC at any magnitude has zero AC RMS and is continuously silent/paused (no 1e-6 discontinuity).
+        for (const float dc : {0.f, 0.005f, 0.125f, 0.25f, -0.125f}) {
+            const std::vector<float> x(sample_rate, dc);
+            check(is_silent(x), "pure DC is silent");
+            const auto dc_level = ambient_level(x.data(), x.size());
+            check(dc_level && *dc_level < 1e-12, "pure DC ambient_level is zero AC RMS");
+            check(trailing_silence(x, sample_rate / 2), "pure DC trailing_silence is true");
+        }
+        std::vector<float> dc_ripple(sample_rate, 0.125f);
+        for (size_t i = 0; i < dc_ripple.size(); ++i)
+            dc_ripple[i] += (i & 1u) ? 0x1p-19f : -0x1p-19f;
+        const auto ripple_level = ambient_level(dc_ripple.data(), dc_ripple.size());
+        check(ripple_level && *ripple_level < 3e-6, "DC + tiny AC ripple stays ambient AC RMS");
+        check(trailing_silence(dc_ripple, sample_rate / 2), "DC + tiny AC ripple matches pure DC pause verdict");
     }
 
     {

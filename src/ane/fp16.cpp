@@ -7,6 +7,8 @@ namespace dictate::ane_io {
 namespace {
 
 constexpr uint32_t f32_exponent_mask = 0x7F800000u;
+constexpr uint32_t f32_abs_mask = 0x7FFFFFFFu;
+constexpr uint32_t f32_f16_overflow_bits = 0x477FF000u; // |x| == 65520.0f in IEEE binary32
 constexpr uint16_t f16_exponent_mask = 0x7C00u;
 
 inline bool non_finite_f32(float v) {
@@ -58,21 +60,26 @@ bool all_finite_f16(const float16_t *x, size_t n) {
 }
 
 bool to_f16(const float *src, float16_t *dst, size_t n) {
-    const uint16x8_t exponent8 = vdupq_n_u16(f16_exponent_mask);
-    uint16x8_t non_finite8 = vdupq_n_u16(0);
+    if (n == 0)
+        return true;
+    const uint32x4_t abs_mask = vdupq_n_u32(f32_abs_mask);
+    const uint32x4_t limit = vdupq_n_u32(f32_f16_overflow_bits);
+    uint32x4_t bad = vdupq_n_u32(0);
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
-        const float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i));
-        const float16x8_t h = vcvt_high_f16_f32(lo, vld1q_f32(src + i + 4));
-        vst1q_f16(dst + i, h);
-        non_finite8 = vorrq_u16(non_finite8, vceqq_u16(vandq_u16(vreinterpretq_u16_f16(h), exponent8), exponent8));
+        const float32x4_t s0 = vld1q_f32(src + i);
+        const float32x4_t s1 = vld1q_f32(src + i + 4);
+        bad = vorrq_u32(bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(s0), abs_mask), limit));
+        bad = vorrq_u32(bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(s1), abs_mask), limit));
+        const float16x4_t lo = vcvt_f16_f32(s0);
+        vst1q_f16(dst + i, vcvt_high_f16_f32(lo, s1));
     }
-    bool finite = vmaxvq_u16(non_finite8) == 0;
+    bool finite = vmaxvq_u32(bad) == 0;
     for (; i < n; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, src + i, sizeof bits);
+        finite = finite && ((bits & f32_abs_mask) < f32_f16_overflow_bits);
         dst[i] = float16_t(src[i]);
-        uint16_t bits;
-        std::memcpy(&bits, dst + i, sizeof bits);
-        finite = finite && ((bits & f16_exponent_mask) != f16_exponent_mask);
     }
     return finite;
 }
