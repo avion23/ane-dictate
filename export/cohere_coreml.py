@@ -16,6 +16,7 @@ are Q8 per-channel quantized and `RMSNorm` scales, BN-folded depthwise convs, an
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
@@ -25,7 +26,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from enum import StrEnum
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +59,18 @@ from ane_weights.cohere.spec import (  # noqa: E402
 from ane_weights.safetensors_io import read_safetensors_header, resolve_stock_safetensors_path  # noqa: E402
 
 BUCKETS: tuple[int, ...] = (32, 64, 112)
+
+
+class GptqMomentMode(StrEnum):
+    """Activation second-moment mode for Cohere GPTQ-W4.
+
+    - `UNCENTERED`: `S = E[x x^T] = Sigma_X + mu mu^T`, preserving both variance and massive-activation sink
+      mean directions directly inside `W_q` without brittle static bias compensation.
+    - `CENTERED`: `Sigma_X = S - mu mu^T` (paired with LS bias correction `b_hat = b + (W - W_q) @ mu`).
+    """
+
+    UNCENTERED = "uncentered"
+    CENTERED = "centered"
 
 
 def rope_cos_sin_tables(t_max: int, head_dim: int, theta: float = 10000.0) -> tuple[np.ndarray, np.ndarray]:
@@ -97,6 +111,67 @@ def plan_cohere_ane_stages(cfg: CohereConfig) -> list[dict[str, object]]:
     return stages
 
 
+def _decode_safetensors_tensor(
+    mm: np.memmap,
+    data_offset: int,
+    key: str,
+    info: Mapping[str, object],
+) -> np.ndarray | None:
+    dtype = str(info["dtype"])
+    if dtype == "I64":
+        return None
+    shape = tuple(int(d) for d in info["shape"])  # type: ignore[union-attr]
+    offsets = info["data_offsets"]  # type: ignore[index]
+    s, e = int(offsets[0]), int(offsets[1])
+    buf = mm[data_offset + s : data_offset + e]
+    if dtype == "BF16":
+        u16 = np.frombuffer(buf, dtype="<u2")
+        arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy()
+    elif dtype == "F16":
+        arr = np.frombuffer(buf, dtype="<f2").astype(np.float32).reshape(shape)
+    elif dtype == "F32":
+        arr = np.frombuffer(buf, dtype="<f4").astype(np.float32).reshape(shape).copy()
+    else:
+        raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"Non-finite values in checkpoint tensor {key}")
+    return arr
+
+
+class LazySafetensorsF32(Mapping[str, np.ndarray]):
+    """Read-only mmap-backed safetensors view decoding BF16/F16/F32 tensors on demand to bound RSS."""
+
+    def __init__(self, st_path: Path) -> None:
+        header, data_offset = read_safetensors_header(st_path)
+        raw_meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
+        self.metadata: dict[str, str] = {str(k): str(v) for k, v in raw_meta.items()}
+        self._data_offset = data_offset
+        self._mm = np.memmap(st_path, dtype=np.uint8, mode="r")
+        self._entries: dict[str, dict[str, object]] = {
+            str(k): v
+            for k, v in header.items()
+            if k != "__metadata__" and isinstance(v, dict) and str(v.get("dtype")) != "I64"
+        }
+
+    def __getitem__(self, key: str) -> np.ndarray:
+        info = self._entries[key]
+        arr = _decode_safetensors_tensor(self._mm, self._data_offset, key, info)
+        assert arr is not None
+        return arr
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+def open_lazy_safetensors_f32(st_path: Path) -> tuple[LazySafetensorsF32, dict[str, str]]:
+    """Opens a safetensors checkpoint for layer-local FP32 materialization without 8+ GiB eager RAM copies."""
+    view = LazySafetensorsF32(st_path)
+    return view, view.metadata
+
+
 def load_raw_safetensors_f32(st_path: Path) -> tuple[dict[str, np.ndarray], dict[str, str]]:
     """Loads F16/BF16/F32 tensors from a safetensors file directly into FP32 numpy arrays without PyTorch."""
     header, data_offset = read_safetensors_header(st_path)
@@ -107,24 +182,9 @@ def load_raw_safetensors_f32(st_path: Path) -> tuple[dict[str, np.ndarray], dict
     for key, info in header.items():
         if key == "__metadata__":
             continue
-        dtype = info["dtype"]
-        shape = tuple(int(d) for d in info["shape"])
-        s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
-        buf = mm[data_offset + s : data_offset + e]
-        if dtype == "I64":
-            continue
-        if dtype == "BF16":
-            u16 = np.frombuffer(buf, dtype="<u2")
-            arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy()
-        elif dtype == "F16":
-            arr = np.frombuffer(buf, dtype="<f2").astype(np.float32).reshape(shape)
-        elif dtype == "F32":
-            arr = np.frombuffer(buf, dtype="<f4").astype(np.float32).reshape(shape).copy()
-        else:
-            raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(f"Non-finite values in checkpoint tensor {key}")
-        tensors[key] = arr
+        arr = _decode_safetensors_tensor(mm, data_offset, key, info)
+        if arr is not None:
+            tensors[key] = arr
     return tensors, meta
 
 
@@ -424,17 +484,28 @@ def run_sequential_cohere_gptq_w4(
     block_cols: int = 64,
     group_rows: int = 32,
     n_centroids: int = 16,
+    actorder: bool = True,
+    moment_mode: GptqMomentMode = GptqMomentMode.UNCENTERED,
+    bias_correction: bool = False,
+    compute_rtn_baseline: bool = True,
     use_peak_guard: bool | None = None,
     progress: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, object]]:
-    """Streaming per-layer Sigma_X-GPTQ W4 solver for Cohere `W4_LUT` encoder ops.
+    """Streaming per-layer moment-native Sigma_X-GPTQ W4 solver for Cohere `W4_LUT` encoder ops.
 
-    Matches deployed ANE `res_scale`, `qk_subnormal_lift_scale`, lifted FP16 `RMSNorm` epsilon, and
-    peak-guarded `RMSNorm` (`enc_layers >= 48`). Strictly preserves `FP16` and `Q8_CHANNEL` (`fp8 < 150`)
-    protected ops and bounds transient activation RAM to one clip + one `[in_c, in_c]` Hessian at a time.
+    Matches deployed ANE `res_scale`, `qk_subnormal_lift_scale`, lifted FP16 `RMSNorm` epsilon, FP16-rounded
+    biases, and peak-guarded `RMSNorm` (`enc_layers >= 48`). Strictly preserves `FP16` and `Q8_CHANNEL`
+    (`fp8 < 150`) protected ops, uses activation-ordered (`actorder=True`) column permutation and uncentered
+    second-moment `S = E[x x^T]` by default so massive-activation sink directions are protected directly in
+    `W_q` without brittle OOD static bias shifts, and bounds transient RAM to one clip + one `[in_c, in_c]`
+    Hessian at a time.
     """
-    from ane_weights.cohere.healing import solve_block_gptq_w4
+    from ane_weights.cohere.healing import solve_moment_gptq_w4
     from ane_weights.gptq import centered_covariance, gptq_bias_correction
+
+    mode = GptqMomentMode(moment_mode)
+    if mode is GptqMomentMode.CENTERED and not bias_correction:
+        raise ValueError("moment_mode='centered' requires bias_correction=True to restore the removed mean direction")
 
     if not initial_hidden_states:
         raise ValueError("run_sequential_cohere_gptq_w4 requires non-empty initial_hidden_states")
@@ -493,53 +564,63 @@ def run_sequential_cohere_gptq_w4(
             raise ValueError(f"{op_name}: bias vector contains non-finite values")
 
         if tier is PrecisionTier.FP16:
-            return w_f32.astype(np.float16).astype(np.float32), b_f32
+            b_prop = None if b_f32 is None else b_f32.astype(np.float16).astype(np.float32)
+            return w_f32.astype(np.float16).astype(np.float32), b_prop
         if tier is PrecisionTier.Q8_CHANNEL:
-            return _simulate_q8_per_channel(w_f32), b_f32
+            b_prop = None if b_f32 is None else b_f32.astype(np.float16).astype(np.float32)
+            return _simulate_q8_per_channel(w_f32), b_prop
 
         if hess_acc is None:
             raise RuntimeError(f"{op_name}: missing StreamingHessian for W4_LUT op")
         second_moment, mu = hess_acc.moments()
-        if b_f32 is not None:
+        if mode is GptqMomentMode.CENTERED and b_f32 is not None:
             moment = centered_covariance(second_moment, mu)
         else:
             moment = 0.5 * (second_moment + second_moment.T)
-        x_eff = psd_gram_factor(moment)
-        w_q, mse_gptq, mse_rtn = solve_block_gptq_w4(
+        w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(
             w_f32,
-            x_eff,
+            moment,
             group_rows=group_rows,
             n_centroids=n_centroids,
             damp_rel=damp_rel,
             block_cols=block_cols,
+            actorder=actorder,
+            compute_rtn_baseline=compute_rtn_baseline,
         )
-        if not (np.all(np.isfinite(w_q)) and math.isfinite(mse_gptq) and math.isfinite(mse_rtn)):
-            raise ValueError(f"{op_name}: solve_block_gptq_w4 produced non-finite output or MSE")
+        if not (np.all(np.isfinite(w_q)) and math.isfinite(mse_gptq)):
+            raise ValueError(f"{op_name}: solve_moment_gptq_w4 produced non-finite output or MSE")
+        if compute_rtn_baseline and not math.isfinite(mse_rtn):
+            raise ValueError(f"{op_name}: solve_moment_gptq_w4 produced non-finite RTN MSE")
         if not _is_pre_palettized_q4(w_q, group_size=group_rows, n_centroids=n_centroids):
             raise RuntimeError(f"{op_name}: GPTQ-W4 output exceeded {n_centroids} FP16 centroids per {group_rows} rows")
         w_q_f16 = np.ascontiguousarray(w_q.astype(np.float16))
         w_q_f32 = w_q_f16.astype(np.float32)
-        b_out = b_f32
-        if b_f32 is not None:
+        b_prop: np.ndarray | None = None if b_f32 is None else b_f32.astype(np.float16).astype(np.float32)
+        if b_f32 is not None and bias_correction:
             b_out = gptq_bias_correction(w_f32, w_q_f32, b_f32, mu, weight_scale=1.0)
             if not np.all(np.isfinite(b_out)):
                 raise ValueError(f"{op_name}: bias correction produced non-finite values")
+            b_out_f16 = b_out.astype(np.float16)
+            if not np.all(np.isfinite(b_out_f16)):
+                raise ValueError(f"{op_name}: FP16-rounded bias overflowed to non-finite")
             override_biases[op_name] = np.ascontiguousarray(b_out, dtype=np.float32)
+            b_prop = b_out_f16.astype(np.float32)
         override_linear_ops[op_name] = w_q_f16
-        op_reports[op_name] = {
+        op_rep: dict[str, float | int] = {
             "mse_gptq": float(mse_gptq),
-            "mse_rtn": float(mse_rtn),
-            "mse_ratio": float(mse_gptq / max(mse_rtn, 1e-30)),
             "tokens": int(hess_acc.n_tokens),
-            "gram_rank": int(x_eff.shape[0]),
         }
-        return w_q_f32, b_out
+        if compute_rtn_baseline:
+            op_rep["mse_rtn"] = float(mse_rtn)
+            op_rep["mse_ratio"] = float(mse_gptq / max(mse_rtn, 1e-30))
+        op_reports[op_name] = op_rep
+        return w_q_f32, b_prop
 
     def _linear(x: np.ndarray, w: np.ndarray, b: np.ndarray | None) -> np.ndarray:
-        y = x.astype(np.float64) @ w.astype(np.float64).T
+        y = x.astype(np.float32) @ w.astype(np.float32).T
         if b is not None:
-            y = y + b.astype(np.float64)[None, :]
-        return y.astype(np.float32)
+            y = y + b.astype(np.float32)[None, :]
+        return y
 
     def _run_swiglu_subblock(l_idx: int, ff_tag: str, norm_key: str, ff_key: str) -> None:
         p = f"encoder.layers.{l_idx}."
@@ -694,9 +775,9 @@ def run_sequential_cohere_gptq_w4(
         _run_swiglu_subblock(l_idx, "ff2", "norm_feed_forward2.weight", "feed_forward2")
 
     mses_gptq = [float(v["mse_gptq"]) for v in op_reports.values()]
-    mses_rtn = [float(v["mse_rtn"]) for v in op_reports.values()]
+    mses_rtn = [float(v["mse_rtn"]) for v in op_reports.values() if "mse_rtn" in v]
     mean_mse_gptq = float(np.mean(mses_gptq)) if mses_gptq else 0.0
-    mean_mse_rtn = float(np.mean(mses_rtn)) if mses_rtn else 0.0
+    mean_mse_rtn = float(np.mean(mses_rtn)) if mses_rtn else None
     summary: dict[str, object] = {
         "quantized_ops": len(override_linear_ops),
         "bias_corrected_ops": len(override_biases),
@@ -706,19 +787,22 @@ def run_sequential_cohere_gptq_w4(
         "block_cols": int(block_cols),
         "group_rows": int(group_rows),
         "n_centroids": int(n_centroids),
+        "actorder": bool(actorder),
+        "moment_mode": mode.value,
+        "bias_correction": bool(bias_correction),
         "used_peak_guard": guarded,
         "res_scale": float(res_scale),
         "eps_f16": float(eps_f16),
         "mean_mse_gptq": mean_mse_gptq,
         "mean_mse_rtn": mean_mse_rtn,
-        "mse_ratio": float(mean_mse_gptq / max(mean_mse_rtn, 1e-30)) if mses_rtn else 1.0,
+        "mse_ratio": float(mean_mse_gptq / max(mean_mse_rtn, 1e-30)) if mean_mse_rtn is not None else None,
         "ops": op_reports,
     }
     return override_linear_ops, override_biases, summary
 
 
 def build_stage_mil_program(
-    weights: dict[str, np.ndarray],
+    weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
     *,
     layer_start: int,
@@ -1192,7 +1276,7 @@ def load_optional_fp8_scales(model_dir: Path) -> dict[str, float]:
 
 def export_cpu_head_and_vocab(
     model_dir: Path,
-    weights: dict[str, np.ndarray],
+    weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
     out_dir: Path,
 ) -> tuple[dict[str, object], dict[str, object]]:
@@ -1376,6 +1460,10 @@ def export_cohere_bundle(
     gptq_damp_rel: float = 1e-2,
     gptq_block_cols: int = 64,
     gptq_max_frames_per_clip: int = 112,
+    gptq_actorder: bool = True,
+    gptq_moment_mode: GptqMomentMode = GptqMomentMode.UNCENTERED,
+    gptq_bias_correction: bool = False,
+    gptq_compute_rtn_baseline: bool = True,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (Nano 24L or Full 2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
     # Fail loudly on invalid GPTQ-W4 arguments BEFORE loading multi-GB checkpoints.
@@ -1395,7 +1483,7 @@ def export_cohere_bundle(
 
     st_path = resolve_stock_safetensors_path(model_dir)
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    weights, meta = load_raw_safetensors_f32(st_path)
+    weights, meta = open_lazy_safetensors_f32(st_path)
     fp8_scales = load_optional_fp8_scales(model_dir)
     cfg = CohereConfig.from_hf_dict(cfg_raw, metadata=meta)
     stage_ranges = plan_runtime_ane_stages(cfg, max_layers_per_stage=max_layers_per_stage)
@@ -1444,14 +1532,23 @@ def export_cohere_bundle(
             fp8_scales=fp8_scales,
             damp_rel=gptq_damp_rel,
             block_cols=gptq_block_cols,
+            actorder=gptq_actorder,
+            moment_mode=gptq_moment_mode,
+            bias_correction=gptq_bias_correction,
+            compute_rtn_baseline=gptq_compute_rtn_baseline,
             progress=True,
         )
         del calib_h0
+        gc.collect()
+        rtn_str = (
+            f" vs rtn={float(gptq_report['mean_mse_rtn']):.4e}, ratio={float(gptq_report['mse_ratio']):.3f}"
+            if gptq_report["mean_mse_rtn"] is not None
+            else ""
+        )
         print(
             f"[cohere_coreml] GPTQ-W4 quantized {gptq_report['quantized_ops']} ops "
-            f"(bias_corrected={gptq_report['bias_corrected_ops']}, "
-            f"mean_mse={float(gptq_report['mean_mse_gptq']):.4e} vs rtn={float(gptq_report['mean_mse_rtn']):.4e}, "
-            f"ratio={float(gptq_report['mse_ratio']):.3f})",
+            f"(moment={gptq_report['moment_mode']}, bias_corrected={gptq_report['bias_corrected_ops']}, "
+            f"actorder={gptq_report['actorder']}, mean_mse={float(gptq_report['mean_mse_gptq']):.4e}{rtn_str})",
             flush=True,
         )
 
@@ -1567,6 +1664,8 @@ def export_cohere_bundle(
                     f"{size_b / (1024 * 1024):.1f} MiB, compiled in {compile_s:.2f}s",
                     flush=True,
                 )
+            del fp16_model, compressed
+            gc.collect()
 
     report["jetsam_budget"] = validate_bundle_jetsam_budget(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
@@ -1651,6 +1750,27 @@ def main() -> None:
         default=112,
         help="Max encoder frames per calibration chunk (matches ANE bucket cap, bounds RAM)",
     )
+    ap.add_argument(
+        "--no-gptq-actorder",
+        action="store_true",
+        help="Disable descending-Hessian-diagonal column ordering (actorder) in --gptq-w4",
+    )
+    ap.add_argument(
+        "--gptq-moment",
+        choices=("uncentered", "centered"),
+        default="uncentered",
+        help="Activation second-moment matrix for --gptq-w4 (default: uncentered S=E[x x^T])",
+    )
+    ap.add_argument(
+        "--gptq-bias-correction",
+        action="store_true",
+        help="Apply LS bias correction b_hat = b + (W - W_q) @ mu (required for --gptq-moment centered)",
+    )
+    ap.add_argument(
+        "--gptq-skip-rtn-diag",
+        action="store_true",
+        help="Skip diagnostic RTN k-means baseline pass during --gptq-w4 to speed up export",
+    )
     args = ap.parse_args()
     cfg = CohereConfig.cohere_2b() if args.variant == "2b" else CohereConfig.cohere_nano()
     if args.print_plan:
@@ -1701,6 +1821,10 @@ def main() -> None:
         gptq_damp_rel=args.gptq_damp_rel,
         gptq_block_cols=args.gptq_block_cols,
         gptq_max_frames_per_clip=args.gptq_max_frames_per_clip,
+        gptq_actorder=not args.no_gptq_actorder,
+        gptq_moment_mode=GptqMomentMode(args.gptq_moment),
+        gptq_bias_correction=args.gptq_bias_correction,
+        gptq_compute_rtn_baseline=not args.gptq_skip_rtn_diag,
     )
 
 

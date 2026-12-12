@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from ane_weights.audio import write_wav_f32
-from ane_weights.cohere.healing import _lloyd_1d_centroids, solve_block_gptq_w4
+from ane_weights.cohere.healing import _lloyd_1d_centroids, solve_block_gptq_w4, solve_moment_gptq_w4
 from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     CohereConfig,
@@ -230,6 +230,8 @@ def test_sequential_cohere_gptq_w4_beats_blind_kmeans_and_preserves_protection_t
         fp8_scales=fp8_scales,
         damp_rel=1e-2,
         block_cols=32,
+        moment_mode=exporter.GptqMomentMode.CENTERED,
+        bias_correction=True,
     )
 
     # 1. Protected FP16 and Q8 ops (and boundary layers L0, L2, L3) MUST NOT be overwritten by GPTQ-W4!
@@ -282,6 +284,8 @@ def test_sequential_cohere_gptq_w4_beats_blind_kmeans_and_preserves_protection_t
         q4_plan={},
         damp_rel=1e-2,
         block_cols=32,
+        moment_mode=exporter.GptqMomentMode.CENTERED,
+        bias_correction=True,
     )
     assert rep_unprot["mean_mse_gptq"] < 0.65 * rep_unprot["mean_mse_rtn"]
     res_s, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, res_scale)
@@ -322,6 +326,71 @@ def test_sequential_cohere_gptq_w4_beats_blind_kmeans_and_preserves_protection_t
     # and across all unnormalized/anisotropic ops (ff_down/att_out/pw2) aggregate MSE drops by >35%.
     assert mse_gptq < 0.80 * mse_blind
     assert rep_unprot["ops"]["l0_ff1_down"]["mse_gptq"] < 0.50 * rep_unprot["ops"]["l0_ff1_down"]["mse_rtn"]
+
+    # Default uncentered mode produces zero bias overrides and preserves sink means without OOD bias shift.
+    override_unc, biases_unc, rep_unc = exporter.run_sequential_cohere_gptq_w4(
+        weights,
+        cfg,
+        initial_hidden_states=clips_h0,
+        q4_plan=q4_plan,
+        fp8_scales=fp8_scales,
+        damp_rel=1e-2,
+        block_cols=32,
+    )
+    assert rep_unc["moment_mode"] == "uncentered"
+    assert rep_unc["bias_correction"] is False
+    assert rep_unc["actorder"] is True
+    assert biases_unc == {}
+    assert set(override_unc.keys()) == expected_w4_l1
+    assert rep_unc["mean_mse_gptq"] < 0.65 * rep_unc["mean_mse_rtn"]
+
+    # Centered mode without bias_correction fails loudly (zero silent mean drop).
+    with pytest.raises(ValueError, match="bias_correction"):
+        exporter.run_sequential_cohere_gptq_w4(
+            weights,
+            cfg,
+            initial_hidden_states=clips_h0,
+            q4_plan=q4_plan,
+            moment_mode=exporter.GptqMomentMode.CENTERED,
+            bias_correction=False,
+        )
+
+
+def test_uncentered_gptq_prevents_sink_bias_explosion_under_ood_shift() -> None:
+    """Uncentered S=E[x x^T] protects constant-mean sink channels inside W_q instead of brittle static bias db."""
+    from ane_weights.gptq import centered_covariance, gptq_bias_correction
+
+    rng = np.random.default_rng(20261212)
+    out_c, in_c = 64, 128
+    # Realistic Cohere L39..L44 pw1 regime: correlated speech subspace + shared sink mean vector (mu^2/tr(S) ~ 0.30).
+    z = rng.normal(0.0, 1.0, size=(512, 16))
+    basis = rng.normal(0.0, 0.25, size=(16, in_c))
+    sink_dir = rng.normal(0.0, 1.0, size=(in_c,))
+    sink_dir = sink_dir / np.linalg.norm(sink_dir)
+    x_cal = z @ basis + 0.05 * rng.normal(size=(512, in_c)) + 4.5 * sink_dir[None, :]
+    w = rng.normal(0.0, 0.15, size=(out_c, in_c)).astype(np.float32)
+    b = rng.normal(0.0, 0.2, size=(out_c,)).astype(np.float32)
+
+    sm = (x_cal.T @ x_cal) / float(x_cal.shape[0])
+    mu = np.mean(x_cal, axis=0)
+    cov = centered_covariance(sm, mu)
+
+    w_cent, _, _ = solve_moment_gptq_w4(w, cov, damp_rel=0.10, actorder=True, compute_rtn_baseline=False)
+    b_cent = gptq_bias_correction(w, w_cent, b, mu)
+    w_unc, _, _ = solve_moment_gptq_w4(w, sm, damp_rel=0.10, actorder=True, compute_rtn_baseline=False)
+
+    # 1. Centered dumps error onto mu and compensates with static db; uncentered protects W@mu directly in W_q.
+    mean_err_cent = float(np.linalg.norm((w.astype(np.float64) - w_cent.astype(np.float64)) @ mu))
+    mean_err_unc = float(np.linalg.norm((w.astype(np.float64) - w_unc.astype(np.float64)) @ mu))
+    assert mean_err_unc < 0.35 * mean_err_cent
+
+    # 2. On OOD non-sink frames (0 * sink_dir), centered+db misfires while uncentered (db=0) holds!
+    z_ood = rng.normal(0.0, 1.0, size=(256, 16))
+    x_ood = z_ood @ basis + 0.05 * rng.normal(size=(256, in_c))
+    y_ref = x_ood @ w.astype(np.float64).T + b.astype(np.float64)
+    mse_cent_ood = float(np.mean((y_ref - (x_ood @ w_cent.astype(np.float64).T + b_cent.astype(np.float64))) ** 2))
+    mse_unc_ood = float(np.mean((y_ref - (x_ood @ w_unc.astype(np.float64).T + b.astype(np.float64))) ** 2))
+    assert mse_unc_ood < 0.50 * mse_cent_ood
 
 
 def test_cohere_ane_rmsnorm_peak_guard_and_frontend_calibration(tmp_path: Path) -> None:
@@ -549,3 +618,88 @@ def test_coreml_build_and_compress_preserves_gptq_w4_lut_bit_exact(tmp_path: Pat
         assert int(plan_stats["cpu_ops"]) == 0, f"Unexpected CPU fallback: {plan_stats['non_ane_ops'][:5]}"
         assert int(plan_stats["gpu_ops"]) == 0, f"Unexpected GPU fallback: {plan_stats['non_ane_ops'][:5]}"
         assert int(plan_stats["ane_ops"]) == int(plan_stats["total_ops"])
+
+
+def test_solve_moment_gptq_w4_actorder_beats_inorder_and_matches_block_solver() -> None:
+    """Moment-native GPTQ matches solve_block_gptq_w4 exactly and actorder slashes heavy-tail MSE with 0 LUT loss."""
+    exporter = _load_cohere_exporter()
+    rng = np.random.default_rng(20261211)
+    out_c, in_c = 64, 128
+    # Heavy-tailed anisotropic SwiGLU-like covariance with massive-variance channels placed at trailing indices
+    # (mirroring Cohere 2.0B l43..l45 ff_down where H_max/med ~ 1,500).
+    scales = np.ones(in_c, dtype=np.float64)
+    scales[-6:] = np.array([15.0, 22.0, 30.0, 38.0, 42.0, 48.0])
+    z = rng.normal(size=(512, 24))
+    mix = rng.normal(size=(24, in_c))
+    x = (z @ mix + 0.08 * rng.normal(size=(512, in_c))) * scales[None, :]
+    moment = (x.T @ x) / float(x.shape[0])
+    w = rng.normal(0.0, 0.15, size=(out_c, in_c)).astype(np.float32)
+
+    # 1. Moment-native solver with actorder=False matches solve_block_gptq_w4 bit-for-bit.
+    w_m_no, mse_m_no, rtn_m = solve_moment_gptq_w4(w, moment, group_rows=32, n_centroids=16, actorder=False)
+    w_b_no, mse_b_no, rtn_b = solve_block_gptq_w4(w, x, group_rows=32, n_centroids=16, actorder=False)
+    assert np.allclose(w_m_no, w_b_no, rtol=1e-6, atol=1e-6)
+    assert np.allclose(mse_m_no, mse_b_no, rtol=1e-10)
+    assert np.allclose(rtn_m, rtn_b, rtol=1e-10)
+
+    # 2. actorder=True strictly beats in-order GPTQ on heavy-tailed trailing channels while keeping <=16 FP16 centroids.
+    w_m_ao, mse_m_ao, _ = solve_moment_gptq_w4(w, moment, group_rows=32, n_centroids=16, actorder=True)
+    assert np.all(np.isfinite(w_m_ao))
+    assert exporter._is_pre_palettized_q4(w_m_ao, group_size=32, n_centroids=16)
+    assert mse_m_ao < 0.75 * mse_m_no
+    assert mse_m_ao < 0.35 * rtn_m
+
+    # 3. Invalid moments fail loudly.
+    with pytest.raises(ValueError, match="trace"):
+        solve_moment_gptq_w4(w, np.zeros((in_c, in_c), dtype=np.float64))
+    bad_m = moment.copy()
+    bad_m[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        solve_moment_gptq_w4(w, bad_m)
+
+
+def test_open_lazy_safetensors_f32_matches_eager_and_rejects_nonfinite(tmp_path: Path) -> None:
+    """Lazy mmap safetensors loader matches eager FP32 decoding across BF16/F16/F32, skips I64, and rejects NaN."""
+    import json
+    import struct
+
+    exporter = _load_cohere_exporter()
+    f32_arr = np.array([[1.25, -0.5], [0.125, 3.5]], dtype=np.float32)
+    f16_arr = np.array([0.5, -1.5, 2.25], dtype=np.float16)
+    bf16_src = np.array([1.0, -2.0, 0.25, 4.0], dtype=np.float32)
+    bf16_u16 = (bf16_src.view(np.uint32) >> 16).astype("<u2")
+    i64_arr = np.array([1, 2, 3], dtype="<i8")
+
+    blobs = [
+        ("t_f32", "F32", list(f32_arr.shape), f32_arr.astype("<f4").tobytes()),
+        ("t_f16", "F16", list(f16_arr.shape), f16_arr.astype("<f2").tobytes()),
+        ("t_bf16", "BF16", list(bf16_src.shape), bf16_u16.tobytes()),
+        ("t_i64", "I64", list(i64_arr.shape), i64_arr.tobytes()),
+    ]
+    header: dict[str, object] = {"__metadata__": {"residual_stream_scale": "64.0"}}
+    offset = 0
+    payload = bytearray()
+    for name, dtype, shape, raw in blobs:
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + len(raw)]}
+        payload.extend(raw)
+        offset += len(raw)
+    hdr_bytes = json.dumps(header).encode("utf-8")
+    st_path = tmp_path / "sample.safetensors"
+    st_path.write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + bytes(payload))
+
+    eager, meta_e = exporter.load_raw_safetensors_f32(st_path)
+    lazy, meta_l = exporter.open_lazy_safetensors_f32(st_path)
+    assert meta_l == meta_e == {"residual_stream_scale": "64.0"}
+    assert set(lazy.keys()) == set(eager.keys()) == {"t_f32", "t_f16", "t_bf16"}
+    assert "t_i64" not in lazy
+    for k in eager:
+        assert np.array_equal(lazy[k], eager[k])
+
+    # Non-finite tensor fails loudly on lazy access.
+    bad_f32 = np.array([1.0, np.nan], dtype="<f4").tobytes()
+    bad_hdr = json.dumps({"bad": {"dtype": "F32", "shape": [2], "data_offsets": [0, len(bad_f32)]}}).encode("utf-8")
+    bad_path = tmp_path / "bad.safetensors"
+    bad_path.write_bytes(struct.pack("<Q", len(bad_hdr)) + bad_hdr + bad_f32)
+    bad_lazy, _ = exporter.open_lazy_safetensors_f32(bad_path)
+    with pytest.raises(ValueError, match="Non-finite"):
+        _ = bad_lazy["bad"]
