@@ -3,13 +3,39 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <dispatch/dispatch.h>
+#include <limits>
 #include <pthread/qos.h>
+#include <stdexcept>
+#include <string>
 #include <sys/sysctl.h>
 
 namespace dictate::simd {
 namespace {
+
+void validate_k(size_t k, const char *ctx) {
+    if (k == 0 || (k % 16u) != 0 || k > max_k) {
+        throw std::invalid_argument(std::string(ctx) + ": K must be a positive multiple of 16 <= " +
+                                    std::to_string(max_k));
+    }
+}
+
+void validate_matrix_shape(const Matrix8View &m, const char *ctx) {
+    validate_k(m.cols, ctx);
+    if (m.rows > 0 && m.cols > std::numeric_limits<size_t>::max() / m.rows)
+        throw std::invalid_argument(std::string(ctx) + ": rows * cols overflow");
+}
+
+void validate_gemm_shape(const Matrix8View &m, size_t batch, const char *ctx) {
+    validate_matrix_shape(m, ctx);
+    if (batch > 0 && m.rows > 0 &&
+        (batch > std::numeric_limits<size_t>::max() / m.rows ||
+         m.cols > std::numeric_limits<size_t>::max() / (batch * m.rows))) {
+        throw std::invalid_argument(std::string(ctx) + ": batch * rows * cols overflow");
+    }
+}
 
 // Single-row sequential-stream NEON SDOT kernel (128 B = 1 Apple Silicon cache line per iteration).
 // Keeps the L2 hardware prefetcher locked onto a single contiguous stream across DRAM-cold matrices (e.g., 128 MiB/tok
@@ -38,11 +64,11 @@ void dot_row_r1(const int8_t *__restrict__ w, const float *__restrict__ scale, c
     for (; c < cols; c += 16)
         a0 = vdotq_s32(a0, vld1q_s8(w + c), vld1q_s8(x + c));
     const int32_t sum = vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3)));
-    const float prod = float(sum) * (scale[0] * x_scale);
+    const double prod = double(sum) * (double(scale[0]) * double(x_scale));
     if constexpr (HasBias)
-        y[0] = bias[0] + prod;
+        y[0] = float(double(bias[0]) + prod);
     else
-        y[0] = prod;
+        y[0] = float(prod);
 }
 
 // 2-row x 128 B cache-line NEON SDOT kernel for wide matrices (cols >= 1024).
@@ -100,10 +126,13 @@ void dot_rows2_r2(const int8_t *__restrict__ w, const float *__restrict__ scale,
     const int32x4_t s1 = vaddq_s32(vaddq_s32(b0, b1), vaddq_s32(b2, b3));
     const int32x4_t p = vpaddq_s32(s0, s1);
     const int32x2_t sum2 = vget_low_s32(vpaddq_s32(p, p));
-    float32x2_t out = vmul_f32(vcvt_f32_s32(sum2), vmul_f32(vld1_f32(scale), vdup_n_f32(x_scale)));
+    const float64x2_t sum_d = vcvtq_f64_s64(vmovl_s32(sum2));
+    const float64x2_t sw_d = vcvt_f64_f32(vld1_f32(scale));
+    const float64x2_t sx_d = vdupq_n_f64(double(x_scale));
+    float64x2_t out_d = vmulq_f64(sum_d, vmulq_f64(sw_d, sx_d));
     if constexpr (HasBias)
-        out = vadd_f32(vld1_f32(bias), out);
-    vst1_f32(y, out);
+        out_d = vaddq_f64(vcvt_f64_f32(vld1_f32(bias)), out_d);
+    vst1_f32(y, vcvt_f32_f64(out_d));
 }
 
 // 4-row x 4-accumulator NEON SDOT kernel (used by gemm8 single-batch tail and compact L2-hot matrices).
@@ -157,10 +186,18 @@ void dot_rows8_r4(const int8_t *__restrict__ w, const float *__restrict__ scale,
     const int32x4_t s2 = vaddq_s32(vaddq_s32(a2, b2), vaddq_s32(c2, d2));
     const int32x4_t s3 = vaddq_s32(vaddq_s32(a3, b3), vaddq_s32(c3, d3));
     const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
-    float32x4_t out = vmulq_f32(vcvtq_f32_s32(sum4), vmulq_f32(vld1q_f32(scale), vdupq_n_f32(x_scale)));
-    if constexpr (HasBias)
-        out = vaddq_f32(vld1q_f32(bias), out);
-    vst1q_f32(y, out);
+    const float32x4_t vscale = vld1q_f32(scale);
+    const float64x2_t sw_lo = vcvt_f64_f32(vget_low_f32(vscale));
+    const float64x2_t sw_hi = vcvt_high_f64_f32(vscale);
+    const float64x2_t sx_d = vdupq_n_f64(double(x_scale));
+    float64x2_t out_lo = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(sum4))), vmulq_f64(sw_lo, sx_d));
+    float64x2_t out_hi = vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(sum4)), vmulq_f64(sw_hi, sx_d));
+    if constexpr (HasBias) {
+        const float32x4_t vbias = vld1q_f32(bias);
+        out_lo = vaddq_f64(vcvt_f64_f32(vget_low_f32(vbias)), out_lo);
+        out_hi = vaddq_f64(vcvt_high_f64_f32(vbias), out_hi);
+    }
+    vst1q_f32(y, vcvt_high_f32_f64(vcvt_f32_f64(out_lo), out_hi));
 }
 
 // 4-row x T-batch NEON SDOT microkernel for cache-blocked gemm8 (T in {2, 4, 6}).
@@ -201,9 +238,15 @@ __attribute__((noinline)) void dot_tile_4xT(const int8_t *__restrict__ w, const 
     }
 
     const float32x4_t vscale = vld1q_f32(scale);
+    const float64x2_t sw_lo = vcvt_f64_f32(vget_low_f32(vscale));
+    const float64x2_t sw_hi = vcvt_high_f64_f32(vscale);
     float32x4_t vbias = vdupq_n_f32(0.f);
-    if constexpr (HasBias)
+    float64x2_t vbias_lo = vdupq_n_f64(0.0), vbias_hi = vdupq_n_f64(0.0);
+    if constexpr (HasBias) {
         vbias = vld1q_f32(bias);
+        vbias_lo = vcvt_f64_f32(vget_low_f32(vbias));
+        vbias_hi = vcvt_high_f64_f32(vbias);
+    }
 
     for (size_t t = 0; t < T; ++t) {
         const float xs = x_scale[t];
@@ -212,10 +255,14 @@ __attribute__((noinline)) void dot_tile_4xT(const int8_t *__restrict__ w, const 
             continue;
         }
         const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(acc0[t], acc1[t]), vpaddq_s32(acc2[t], acc3[t]));
-        float32x4_t out = vmulq_f32(vcvtq_f32_s32(sum4), vmulq_f32(vscale, vdupq_n_f32(xs)));
-        if constexpr (HasBias)
-            out = vaddq_f32(vbias, out);
-        vst1q_f32(y + t * y_stride, out);
+        const float64x2_t sx_d = vdupq_n_f64(double(xs));
+        float64x2_t out_lo = vmulq_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(sum4))), vmulq_f64(sw_lo, sx_d));
+        float64x2_t out_hi = vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(sum4)), vmulq_f64(sw_hi, sx_d));
+        if constexpr (HasBias) {
+            out_lo = vaddq_f64(vbias_lo, out_lo);
+            out_hi = vaddq_f64(vbias_hi, out_hi);
+        }
+        vst1q_f32(y + t * y_stride, vcvt_high_f32_f64(vcvt_f32_f64(out_lo), out_hi));
     }
 }
 
@@ -235,16 +282,16 @@ __attribute__((noinline)) void dot_tile_1xT(const int8_t *__restrict__ w, const 
         for (size_t t = 0; t < T; ++t)
             acc[t] = vdotq_s32(acc[t], vw, vld1q_s8(xp[t] + c));
     }
-    const float sc = scale[0];
-    const float b0 = HasBias ? bias[0] : 0.f;
+    const double sc = double(scale[0]);
+    const double b0 = HasBias ? double(bias[0]) : 0.0;
     for (size_t t = 0; t < T; ++t) {
         const float xs = x_scale[t];
         if (xs == 0.f) {
-            y[t * y_stride] = b0;
+            y[t * y_stride] = HasBias ? bias[0] : 0.f;
             continue;
         }
-        const float prod = float(vaddvq_s32(acc[t])) * (sc * xs);
-        y[t * y_stride] = HasBias ? (b0 + prod) : prod;
+        const double prod = double(vaddvq_s32(acc[t])) * (sc * double(xs));
+        y[t * y_stride] = HasBias ? float(b0 + prod) : float(prod);
     }
 }
 
@@ -383,14 +430,19 @@ template <bool HasBias> void run_gemm_lane(void *ctx, size_t /*lane*/) {
     }
 }
 
-// Cache-line-aligned row chunk size (multiple of 32 floats = 128 B = 1 Apple Silicon cache line) for lock-free
-// dynamic stealing: targets ~3 contiguous chunks per lane for streaming GEMV / small-batch prefill so the L2/DRAM
-// hardware prefetcher stays locked across 64-512 KiB slices while keeping 16-32 chunks for P+E / preemption balance.
+// Balanced 2-row-aligned chunk size for lock-free dynamic stealing: targets >= 3 contiguous chunks per lane
+// (or more when needed to keep chunk <= 512 rows on large vocabularies like 16,384-row lm_head) so chunk counts
+// align cleanly across `lanes` without 6-lane straggler imbalance while matching dot_rows2_r2's 2-row pairing.
 inline size_t stream_chunk_rows(size_t rows, size_t lanes) {
     const size_t eff = std::max<size_t>(lanes, 1u);
-    const size_t target = (rows + eff * 3u - 1u) / (eff * 3u);
-    const size_t aligned = (target + 31u) & ~size_t(31u);
-    return std::clamp<size_t>(aligned, 32u, 512u);
+    if (eff == 1u || rows <= 32u)
+        return std::max<size_t>(rows, 2u);
+    const size_t min_k = (rows + eff * 512u - 1u) / (eff * 512u);
+    const size_t k = std::max<size_t>(3u, min_k);
+    const size_t target = (rows + eff * k - 1u) / (eff * k);
+    const size_t min_chunk = rows >= eff * 96u ? size_t(32u) : size_t(16u);
+    const size_t aligned = (target + 1u) & ~size_t(1u);
+    return std::clamp<size_t>(aligned, min_chunk, size_t(512u));
 }
 
 inline size_t gemm_chunk_rows(size_t rows, size_t batch, size_t lanes) {
@@ -438,6 +490,9 @@ inline void backoff_wait(uint64_t start_tick, uint64_t spin_ticks, uint64_t idle
 } // namespace
 
 float quantize_vec(const float *x, int8_t *q, size_t n) {
+    validate_k(n, "quantize_vec");
+    if (!x || !q)
+        throw std::invalid_argument("quantize_vec: null pointer");
     float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
     float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
     for (size_t i = 0; i < n; i += 16) {
@@ -447,8 +502,10 @@ float quantize_vec(const float *x, int8_t *q, size_t n) {
         m3 = vmaxq_f32(m3, vabsq_f32(vld1q_f32(x + i + 12)));
     }
     const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    if (!std::isfinite(peak))
+        throw std::invalid_argument("non-finite INT8 input");
     // Below this 127 / peak nears overflow: the codes would saturate (the negative peak to -128) and lose their
-    // ratios. Such a vector contributes nothing at float32 resolution, so it quantizes as zero. NaN is not below.
+    // ratios. Such a vector contributes nothing at float32 resolution, so it quantizes as zero.
     constexpr float min_peak = 0x1p-100f;
     if (peak < min_peak) {
         std::memset(q, 0, n);
@@ -469,12 +526,17 @@ float quantize_vec(const float *x, int8_t *q, size_t n) {
 }
 
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols) {
+    validate_k(cols, "quantize_matrix");
+    if (rows > 0 && cols > std::numeric_limits<size_t>::max() / rows)
+        throw std::invalid_argument("quantize_matrix: rows * cols overflow");
+    if (rows > 0 && !w)
+        throw std::invalid_argument("quantize_matrix: null weights");
     Matrix8 m{};
     m.rows = rows;
     m.cols = cols;
     m.w.resize(rows * cols);
     m.scale.resize(rows);
-    if (bias)
+    if (bias && rows > 0)
         m.bias.assign(bias, bias + rows);
     for (size_t r = 0; r < rows; ++r)
         m.scale[r] = quantize_vec(w + r * cols, m.w.data() + r * cols, cols);
@@ -482,6 +544,11 @@ Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t c
 }
 
 void dequantize_row(Matrix8View m, size_t row, float *out) {
+    validate_matrix_shape(m, "dequantize_row");
+    if (row >= m.rows)
+        throw std::out_of_range("dequantize_row: row out of range");
+    if (!m.w || !m.scale || !out)
+        throw std::invalid_argument("dequantize_row: null pointer");
     const int8_t *src = m.w + row * m.cols;
     const float s = m.scale[row];
     if (s == 0.f) {
@@ -506,8 +573,11 @@ constexpr size_t parallel_min_weights = size_t(2) << 20;
 constexpr size_t max_lanes = LaneTeam::max_team_lanes;
 
 void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes) {
+    validate_matrix_shape(m, "gemv8");
     if (m.rows == 0)
         return;
+    if (!y)
+        throw std::invalid_argument("gemv8: null output pointer");
     if (x_scale == 0.f) {
         if (m.bias)
             std::copy_n(m.bias, m.rows, y);
@@ -515,6 +585,8 @@ void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes
             std::fill_n(y, m.rows, 0.f);
         return;
     }
+    if (!m.w || !m.scale || !x)
+        throw std::invalid_argument("gemv8: null input pointer");
     const size_t weights = m.rows * m.cols;
     lanes = (weights >= parallel_min_weights && m.rows >= 32) ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
     const size_t max_eff = std::min(lanes, (m.rows + 31u) / 32u);
@@ -533,12 +605,17 @@ void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes
 }
 
 void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes) {
+    validate_gemm_shape(m, batch, "gemm8");
     if (batch == 0 || m.rows == 0)
         return;
+    if (!x_scale)
+        throw std::invalid_argument("gemm8: null x_scale pointer");
     if (batch == 1) {
         gemv8(m, x, x_scale[0], y, lanes);
         return;
     }
+    if (!m.w || !m.scale || !x || !y)
+        throw std::invalid_argument("gemm8: null input or output pointer");
     const size_t work = batch * m.rows * m.cols;
     lanes = (work >= parallel_min_weights && m.rows >= 32) ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
     const size_t max_eff = std::min(lanes, (m.rows + 31u) / 32u);
@@ -657,8 +734,11 @@ void LaneTeam::parallel_for(size_t active_lanes, void (*fn)(void *, size_t), voi
 }
 
 void LaneTeam::gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y) {
+    validate_matrix_shape(m, "LaneTeam::gemv8");
     if (m.rows == 0)
         return;
+    if (!y)
+        throw std::invalid_argument("LaneTeam::gemv8: null output pointer");
     if (x_scale == 0.f) {
         if (m.bias)
             std::copy_n(m.bias, m.rows, y);
@@ -666,6 +746,8 @@ void LaneTeam::gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y) {
             std::fill_n(y, m.rows, 0.f);
         return;
     }
+    if (!m.w || !m.scale || !x)
+        throw std::invalid_argument("LaneTeam::gemv8: null input pointer");
     const size_t max_eff = (n_lanes_ > 1 && m.rows >= 32 && m.rows * m.cols >= 16384)
                                ? std::min(n_lanes_, (m.rows + 31u) / 32u)
                                : 1;
@@ -684,12 +766,17 @@ void LaneTeam::gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y) {
 }
 
 void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y) {
+    validate_gemm_shape(m, batch, "LaneTeam::gemm8");
     if (batch == 0 || m.rows == 0)
         return;
+    if (!x_scale)
+        throw std::invalid_argument("LaneTeam::gemm8: null x_scale pointer");
     if (batch == 1) {
         gemv8(m, x, x_scale[0], y);
         return;
     }
+    if (!m.w || !m.scale || !x || !y)
+        throw std::invalid_argument("LaneTeam::gemm8: null input or output pointer");
     const size_t max_eff = (n_lanes_ > 1 && m.rows >= 32 && batch * m.rows * m.cols >= 16384)
                                ? std::min(n_lanes_, (m.rows + 31u) / 32u)
                                : 1;

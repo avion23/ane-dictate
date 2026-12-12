@@ -1,4 +1,5 @@
 #pragma once
+#include "ane/fp16.hpp"
 #include "asr/int8_gemv.hpp"
 
 #include <Accelerate/Accelerate.h>
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <dispatch/dispatch.h>
 #include <limits>
 #include <stdexcept>
@@ -60,28 +62,100 @@ struct MelSpec {
     const char *nonfinite_msg;
 };
 
+struct MelCacheKey {
+    uint64_t fb_hash;
+    uint64_t hann_hash;
+    uint32_t preemphasis_bits;
+    uint32_t log_guard_bits;
+    uint32_t norm_eps_bits;
+    int32_t min_prev_len;
+    uint8_t pad_mode;
+    uint8_t bessel_dof;
+    uint16_t magic;
+    uint32_t reserved;
+};
+static_assert(sizeof(MelCacheKey) == 40);
+inline constexpr size_t mel_cache_key_floats = sizeof(MelCacheKey) / sizeof(float);
+inline constexpr uint16_t mel_cache_magic = 0xA51Du;
+
+inline uint64_t hash_f32_slice(const float *p, size_t n, uint64_t seed) noexcept {
+    uint32x4_t acc0 = vdupq_n_u32(uint32_t(seed));
+    uint32x4_t acc1 = vdupq_n_u32(uint32_t(seed >> 32));
+    const uint32x4_t k0 = {0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du, 0x27D4EB2Fu};
+    const uint32x4_t k1 = {0x165667B1u, 0xD3A2646Cu, 0xFD7046C5u, 0xB55A4F09u};
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const uint32x4_t v0 = vreinterpretq_u32_f32(vld1q_f32(p + i));
+        const uint32x4_t v1 = vreinterpretq_u32_f32(vld1q_f32(p + i + 4));
+        acc0 = vmulq_u32(veorq_u32(acc0, v0), k0);
+        acc1 = vmulq_u32(veorq_u32(acc1, v1), k1);
+    }
+    for (; i + 4 <= n; i += 4) {
+        const uint32x4_t v0 = vreinterpretq_u32_f32(vld1q_f32(p + i));
+        acc0 = vmulq_u32(veorq_u32(acc0, v0), k0);
+    }
+    const uint64x2_t x0 = vreinterpretq_u64_u32(acc0);
+    const uint64x2_t x1 = vreinterpretq_u64_u32(acc1);
+    uint64_t h = vgetq_lane_u64(x0, 0) ^ (vgetq_lane_u64(x0, 1) * 0x9E3779B97F4A7C15ULL);
+    h ^= vgetq_lane_u64(x1, 0) * 0xBF58476D1CE4E5B9ULL;
+    h ^= vgetq_lane_u64(x1, 1) * 0x94D049BB133111EBULL;
+    for (; i < n; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, p + i, sizeof bits);
+        h = (h ^ uint64_t(bits)) * 0xBF58476D1CE4E5B9ULL;
+    }
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return h;
+}
+
+inline MelCacheKey make_mel_cache_key(const float *filterbank, const float *hann, const MelSpec &spec) noexcept {
+    MelCacheKey key{};
+    key.fb_hash = hash_f32_slice(filterbank, size_t(mel_bands) * size_t(mel_bins), 0x9E3779B97F4A7C15ULL);
+    key.hann_hash = hash_f32_slice(hann, size_t(mel_n_fft), 0xBF58476D1CE4E5B9ULL);
+    std::memcpy(&key.preemphasis_bits, &spec.preemphasis, sizeof(uint32_t));
+    std::memcpy(&key.log_guard_bits, &spec.log_guard, sizeof(uint32_t));
+    std::memcpy(&key.norm_eps_bits, &spec.norm_eps, sizeof(uint32_t));
+    key.min_prev_len = int32_t(spec.min_prev_len);
+    key.pad_mode = uint8_t(spec.pad_mode);
+    key.bessel_dof = uint8_t(spec.bessel_dof ? 1 : 0);
+    key.magic = mel_cache_magic;
+    return key;
+}
+
 // Shared 512-point STFT + 128-band log-mel frontend with NEON bit-identical incremental prefix reuse,
 // multi-lane GCD STFT, AMX-parity sgemm projection, and FP64 NEON per-bin standardization.
 template <typename ScratchT>
 inline const std::vector<float> &compute_log_mel_512(const float *samples, int n, int frames, const float *filterbank,
                                                      const float *hann, const MelSpec &spec, ScratchT &sc) {
+    if (!samples || !filterbank || !hann || n <= 0 || frames <= 0)
+        throw std::invalid_argument("invalid mel frontend arguments");
     constexpr int pad = mel_half;
     const size_t count = size_t(frames);
+    const MelCacheKey cur_key = make_mel_cache_key(filterbank, hann, spec);
 
     size_t same = 0;
-    if (sc.prev_len >= spec.min_prev_len && sc.cached_frames > 0 && sc.prev_samples.size() >= size_t(sc.prev_len) &&
-        sc.prev_fb == filterbank && sc.prev_hann == hann) {
-        const size_t lim = std::min(size_t(n), size_t(sc.prev_len));
-        const auto *cur_bits = reinterpret_cast<const uint32_t *>(samples);
-        const auto *prev_bits = reinterpret_cast<const uint32_t *>(sc.prev_samples.data());
-        while (same + 4 <= lim) {
-            const uint32x4_t eq = vceqq_u32(vld1q_u32(cur_bits + same), vld1q_u32(prev_bits + same));
-            if (vminvq_u32(eq) == 0u)
-                break;
-            same += 4;
+    if (sc.prev_len >= spec.min_prev_len && sc.cached_frames > 0 &&
+        sc.prev_samples.size() >= size_t(sc.prev_len) + mel_cache_key_floats && sc.prev_fb == filterbank &&
+        sc.prev_hann == hann) {
+        MelCacheKey prev_key{};
+        std::memcpy(&prev_key, sc.prev_samples.data() + size_t(sc.prev_len), sizeof(prev_key));
+        if (std::memcmp(&prev_key, &cur_key, sizeof(prev_key)) == 0) {
+            const size_t lim = std::min(size_t(n), size_t(sc.prev_len));
+            const auto *cur_bits = reinterpret_cast<const uint32_t *>(samples);
+            const auto *prev_bits = reinterpret_cast<const uint32_t *>(sc.prev_samples.data());
+            while (same + 4 <= lim) {
+                const uint32x4_t eq = vceqq_u32(vld1q_u32(cur_bits + same), vld1q_u32(prev_bits + same));
+                if (vminvq_u32(eq) == 0u)
+                    break;
+                same += 4;
+            }
+            while (same < lim && cur_bits[same] == prev_bits[same])
+                ++same;
         }
-        while (same < lim && cur_bits[same] == prev_bits[same])
-            ++same;
     }
 
     const size_t reusable =
@@ -95,6 +169,10 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
     sc.prev_len = 0;
     sc.prev_fb = nullptr;
     sc.prev_hann = nullptr;
+
+    // Validate every newly supplied sample (reused prefix was already validated under the same invariant).
+    if (!ane_io::all_finite(samples + same, size_t(n) - same))
+        throw std::invalid_argument(spec.nonfinite_msg);
 
     const size_t signal = size_t(n + 2 * pad);
     const size_t total_pad = std::max(signal, size_t((frames - 1) * mel_hop + mel_n_fft));
@@ -203,28 +281,29 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
             vst1q_f64(sum_d + m + 6, vaddq_f64(vld1q_f64(sum_d + m + 6), vcvt_high_f64_f32(v1)));
         }
     }
-    alignas(64) float mean_f[mel_bands];
-    const double inv_n = 1.0 / double(frames);
+    alignas(64) double mean_d[mel_bands];
     for (int m = 0; m < mel_bands; ++m)
-        mean_f[m] = float(sum_d[m] * inv_n);
+        mean_d[m] = sum_d[m] / double(frames);
 
     for (size_t f = 0; f < count; ++f) {
         const float *row = logmel + f * size_t(mel_bands);
         for (int m = 0; m < mel_bands; m += 8) {
-            const float32x4_t d0 = vsubq_f32(vld1q_f32(row + m), vld1q_f32(mean_f + m));
-            const float32x4_t d1 = vsubq_f32(vld1q_f32(row + m + 4), vld1q_f32(mean_f + m + 4));
-            const float64x2_t d0l = vcvt_f64_f32(vget_low_f32(d0)), d0h = vcvt_high_f64_f32(d0);
-            const float64x2_t d1l = vcvt_f64_f32(vget_low_f32(d1)), d1h = vcvt_high_f64_f32(d1);
+            const float32x4_t v0 = vld1q_f32(row + m);
+            const float32x4_t v1 = vld1q_f32(row + m + 4);
+            const float64x2_t d0l = vsubq_f64(vcvt_f64_f32(vget_low_f32(v0)), vld1q_f64(mean_d + m));
+            const float64x2_t d0h = vsubq_f64(vcvt_high_f64_f32(v0), vld1q_f64(mean_d + m + 2));
+            const float64x2_t d1l = vsubq_f64(vcvt_f64_f32(vget_low_f32(v1)), vld1q_f64(mean_d + m + 4));
+            const float64x2_t d1h = vsubq_f64(vcvt_high_f64_f32(v1), vld1q_f64(mean_d + m + 6));
             vst1q_f64(sq_d + m, vfmaq_f64(vld1q_f64(sq_d + m), d0l, d0l));
             vst1q_f64(sq_d + m + 2, vfmaq_f64(vld1q_f64(sq_d + m + 2), d0h, d0h));
             vst1q_f64(sq_d + m + 4, vfmaq_f64(vld1q_f64(sq_d + m + 4), d1l, d1l));
             vst1q_f64(sq_d + m + 6, vfmaq_f64(vld1q_f64(sq_d + m + 6), d1h, d1h));
         }
     }
-    alignas(64) float inv_std[mel_bands];
-    const double inv_var = spec.bessel_dof ? (1.0 / double(std::max(1, frames - 1))) : inv_n;
+    alignas(64) double inv_std_d[mel_bands];
+    const double var_denom = double(spec.bessel_dof ? std::max(1, frames - 1) : frames);
     for (int m = 0; m < mel_bands; ++m)
-        inv_std[m] = float(1.0 / (std::sqrt(sq_d[m] * inv_var) + double(spec.norm_eps)));
+        inv_std_d[m] = 1.0 / (std::sqrt(sq_d[m] / var_denom) + double(spec.norm_eps));
 
     sc.mel.resize(total);
     float *out = sc.mel.data();
@@ -233,31 +312,32 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
     for (size_t f = 0; f < count; ++f) {
         const float *row = logmel + f * size_t(mel_bands);
         float *dst = out + f * size_t(mel_bands);
-        for (int m = 0; m < mel_bands; m += 16) {
-            const float32x4_t y0 =
-                vmulq_f32(vsubq_f32(vld1q_f32(row + m), vld1q_f32(mean_f + m)), vld1q_f32(inv_std + m));
-            const float32x4_t y1 =
-                vmulq_f32(vsubq_f32(vld1q_f32(row + m + 4), vld1q_f32(mean_f + m + 4)), vld1q_f32(inv_std + m + 4));
-            const float32x4_t y2 =
-                vmulq_f32(vsubq_f32(vld1q_f32(row + m + 8), vld1q_f32(mean_f + m + 8)), vld1q_f32(inv_std + m + 8));
-            const float32x4_t y3 = vmulq_f32(vsubq_f32(vld1q_f32(row + m + 12), vld1q_f32(mean_f + m + 12)),
-                                             vld1q_f32(inv_std + m + 12));
+        for (int m = 0; m < mel_bands; m += 8) {
+            const float32x4_t v0 = vld1q_f32(row + m);
+            const float32x4_t v1 = vld1q_f32(row + m + 4);
+            const float64x2_t z0l = vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v0)), vld1q_f64(mean_d + m)),
+                                              vld1q_f64(inv_std_d + m));
+            const float64x2_t z0h = vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v0), vld1q_f64(mean_d + m + 2)),
+                                              vld1q_f64(inv_std_d + m + 2));
+            const float64x2_t z1l = vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v1)), vld1q_f64(mean_d + m + 4)),
+                                              vld1q_f64(inv_std_d + m + 4));
+            const float64x2_t z1h = vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v1), vld1q_f64(mean_d + m + 6)),
+                                              vld1q_f64(inv_std_d + m + 6));
+            const float32x4_t y0 = vcvt_high_f32_f64(vcvt_f32_f64(z0l), z0h);
+            const float32x4_t y1 = vcvt_high_f32_f64(vcvt_f32_f64(z1l), z1h);
             vst1q_f32(dst + m, y0);
             vst1q_f32(dst + m + 4, y1);
-            vst1q_f32(dst + m + 8, y2);
-            vst1q_f32(dst + m + 12, y3);
             bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y0), exp_mask), exp_mask));
             bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y1), exp_mask), exp_mask));
-            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y2), exp_mask), exp_mask));
-            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y3), exp_mask), exp_mask));
         }
     }
     if (vmaxvq_u32(bad) != 0u)
         throw std::invalid_argument(spec.nonfinite_msg);
 
-    float *prev_dst = reserve_buf(sc.prev_samples, size_t(n));
+    float *prev_dst = reserve_buf(sc.prev_samples, size_t(n) + mel_cache_key_floats);
     if (same < size_t(n))
         std::copy_n(samples + same, size_t(n) - same, prev_dst + same);
+    std::memcpy(prev_dst + size_t(n), &cur_key, sizeof(cur_key));
     sc.prev_len = n;
     sc.cached_frames = frames;
     sc.prev_fb = filterbank;

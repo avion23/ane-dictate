@@ -9,6 +9,7 @@
 #include <arm_neon.h>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -718,31 +719,33 @@ bool rmsnorm_to_f16(const float *x, const float *w, size_t dim, float eps, float
     const double sum_sq = sum_sq_f64_neon(x, dim);
     const float inv_rms = float(1.0 / std::sqrt(sum_sq / double(dim) + double(eps)));
     const float32x4_t vinv = vdupq_n_f32(inv_rms);
-    const uint16x8_t exp_mask = vdupq_n_u16(0x7c00u);
-    uint16x8_t any_nonfinite = vdupq_n_u16(0);
+    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
+    const uint32x4_t limit = vdupq_n_u32(0x477FF000u); // |x| == 65520.0f
+    uint32x4_t any_bad = vdupq_n_u32(0);
     size_t i = 0;
     for (; i + 8 <= dim; i += 8) {
         const float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
         const float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4));
+        any_bad = vorrq_u32(any_bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y0), abs_mask), limit));
+        any_bad = vorrq_u32(any_bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y1), abs_mask), limit));
         const float16x8_t h = vcombine_f16(vcvt_f16_f32(y0), vcvt_f16_f32(y1));
-        const uint16x8_t bits = vreinterpretq_u16_f16(h);
-        any_nonfinite = vorrq_u16(any_nonfinite, vceqq_u16(vandq_u16(bits, exp_mask), exp_mask));
         vst1q_f16(out + i, h);
     }
-    bool ok = vmaxvq_u16(any_nonfinite) == 0u;
+    bool ok = vmaxvq_u32(any_bad) == 0u;
     for (; i < dim; ++i) {
         const float y = x[i] * inv_rms * w[i];
-        const float16_t h = static_cast<float16_t>(y);
-        uint16_t bits = 0;
-        std::memcpy(&bits, &h, sizeof(bits));
-        if ((bits & 0x7c00u) == 0x7c00u)
+        uint32_t ybits = 0;
+        std::memcpy(&ybits, &y, sizeof ybits);
+        if ((ybits & 0x7FFFFFFFu) >= 0x477FF000u)
             ok = false;
-        out[i] = h;
+        out[i] = static_cast<float16_t>(y);
     }
     return ok;
 }
 
 float quantize_with_peak_neon(const float *x, int8_t *q, size_t n, float peak) {
+    if (!std::isfinite(peak))
+        throw std::runtime_error("cohere: non-finite activation during quantization");
     constexpr float min_peak = 0x1p-100f;
     if (peak < min_peak) {
         std::memset(q, 0, n);
@@ -972,12 +975,14 @@ void attn_scores_gqa2_f32_neon(const float *q0, const float *q1, const float *k_
     }
 }
 
-void softmax_inplace(float *scores, int len) {
+[[nodiscard]] bool softmax_inplace(float *scores, int len) noexcept {
     if (len <= 0)
-        return;
+        return true;
     if (len == 1) {
+        if (!std::isfinite(scores[0]))
+            return false;
         scores[0] = 1.f;
-        return;
+        return true;
     }
     float max_v = scores[0];
     int i = 0;
@@ -987,8 +992,12 @@ void softmax_inplace(float *scores, int len) {
             vmax = vmaxq_f32(vmax, vld1q_f32(scores + i));
         max_v = vmaxvq_f32(vmax);
     }
-    for (; i < len; ++i)
-        max_v = std::max(max_v, scores[i]);
+    for (; i < len; ++i) {
+        if (std::isnan(scores[i]) || scores[i] > max_v)
+            max_v = scores[i];
+    }
+    if (!std::isfinite(max_v))
+        return false;
 
     const float32x4_t vmax_v = vdupq_n_f32(max_v);
     i = 0;
@@ -1010,13 +1019,17 @@ void softmax_inplace(float *scores, int len) {
     for (; i < len; ++i)
         sum += double(scores[i]);
 
-    const float inv = sum > 0.0 ? float(1.0 / sum) : (1.f / float(len));
+    if (!std::isfinite(sum) || !(sum > 0.0))
+        return false;
+
+    const float inv = float(1.0 / sum);
     const float32x4_t vinv = vdupq_n_f32(inv);
     i = 0;
     for (; i + 4 <= len; i += 4)
         vst1q_f32(scores + i, vmulq_f32(vld1q_f32(scores + i), vinv));
     for (; i < len; ++i)
         scores[i] *= inv;
+    return true;
 }
 
 // Register-tiled weighted sum over FP32 or FP16 V rows: holds 64 floats (16 NEON regs) across all t rows.
@@ -1184,8 +1197,8 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
     int best_id = -1;
     float second_logit = -std::numeric_limits<float>::infinity();
     double z_sum = 0.0;
-    const float thresh = best_logit - 22.f;
-    const float32x4_t vthresh = vdupq_n_f32(thresh);
+    const float32x4_t vbest = vdupq_n_f32(best_logit);
+    const float32x4_t vcut = vdupq_n_f32(-22.f);
     float32x4_t s0 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
     float32x4_t s1 = s0, s2 = s0, s3 = s0;
 
@@ -1195,8 +1208,9 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
         const float32x4_t a1 = vld1q_f32(logits + v + 4);
         const float32x4_t a2 = vld1q_f32(logits + v + 8);
         const float32x4_t a3 = vld1q_f32(logits + v + 12);
-        const uint32x4_t mask = vorrq_u32(vorrq_u32(vcgtq_f32(a0, vthresh), vcgtq_f32(a1, vthresh)),
-                                          vorrq_u32(vcgtq_f32(a2, vthresh), vcgtq_f32(a3, vthresh)));
+        const uint32x4_t mask = vorrq_u32(
+            vorrq_u32(vcgtq_f32(vsubq_f32(a0, vbest), vcut), vcgtq_f32(vsubq_f32(a1, vbest), vcut)),
+            vorrq_u32(vcgtq_f32(vsubq_f32(a2, vbest), vcut), vcgtq_f32(vsubq_f32(a3, vbest), vcut)));
         if (vmaxvq_u32(mask) == 0u) {
             s0 = vmaxq_f32(s0, a0);
             s1 = vmaxq_f32(s1, a1);
@@ -1228,11 +1242,48 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
             z_sum += double(std::exp(diff));
     }
     const float sec_vec = vmaxvq_f32(vmaxq_f32(vmaxq_f32(s0, s1), vmaxq_f32(s2, s3)));
-    out.best_id = best_id >= 0 ? best_id : 0;
+    assert(best_id >= 0 && z_sum >= 1.0);
+    if (best_id < 0 || !(z_sum >= 1.0))
+        throw std::runtime_error("cohere: invalid logit summary");
+    out.best_id = best_id;
     out.best_logit = best_logit;
     out.second_logit = std::max(second_logit, sec_vec);
     out.z_sum = z_sum;
     return out;
+}
+
+void validate_cohere_vocab(const CohereVocab &v) {
+    if (!(v.rms_norm_eps > 0.f) || !std::isfinite(v.rms_norm_eps))
+        throw std::runtime_error("cohere: rms_norm_eps must be finite and positive");
+    if (!(v.rope_theta > 0.f) || !std::isfinite(v.rope_theta))
+        throw std::runtime_error("cohere: rope_theta must be finite and positive");
+    if (v.max_length <= 6)
+        throw std::runtime_error("cohere: max_length must be > 6");
+    if (v.dec_vocab <= 0 || v.dec_vocab > 65536)
+        throw std::runtime_error("cohere: dec_vocab must be in [1, 65536]");
+    if (v.eos_id < 0 || v.eos_id >= v.dec_vocab || v.nospeech_id < 0 || v.nospeech_id >= v.dec_vocab ||
+        v.eos_id == v.nospeech_id) {
+        throw std::runtime_error("cohere: invalid eos_id / nospeech_id");
+    }
+    const bool has_pieces = !v.raw_pieces.empty();
+    if (has_pieces && int(v.raw_pieces.size()) != v.dec_vocab)
+        throw std::runtime_error("cohere: raw_pieces size mismatch");
+    for (const auto &[tok, tid] : v.control_ids) {
+        if (tid < 0 || tid >= v.dec_vocab)
+            throw std::runtime_error("cohere: control token id out of range for " + tok);
+        if (has_pieces && v.raw_pieces[size_t(tid)] != tok)
+            throw std::runtime_error("cohere: control_ids mismatch against vocabulary piece for " + tok);
+    }
+    if (const auto it = v.control_ids.find("<|endoftext|>"); it != v.control_ids.end() && it->second != v.eos_id)
+        throw std::runtime_error("cohere: eos_id mismatches <|endoftext|> control token");
+    if (const auto it = v.control_ids.find("<|nospeech|>"); it != v.control_ids.end() && it->second != v.nospeech_id)
+        throw std::runtime_error("cohere: nospeech_id mismatches <|nospeech|> control token");
+    if (has_pieces) {
+        if (v.raw_pieces[size_t(v.eos_id)] != "<|endoftext|>")
+            throw std::runtime_error("cohere: vocabulary piece at eos_id is not <|endoftext|>");
+        if (v.raw_pieces[size_t(v.nospeech_id)] != "<|nospeech|>")
+            throw std::runtime_error("cohere: vocabulary piece at nospeech_id is not <|nospeech|>");
+    }
 }
 
 } // namespace
@@ -1406,8 +1457,9 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
         }
     }
 
-    if (voc.dec_vocab <= 0 || int(voc.raw_pieces.size()) != voc.dec_vocab)
+    if (voc.dec_vocab <= 0 || voc.dec_vocab > 65536 || int(voc.raw_pieces.size()) != voc.dec_vocab)
         throw std::runtime_error("cohere: invalid pieces count in " + json_path);
+    validate_cohere_vocab(voc);
     voc.is_special.assign(size_t(voc.dec_vocab), 0);
     for (int sid : special_list) {
         if (sid >= 0 && sid < voc.dec_vocab)
@@ -1654,9 +1706,9 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             s_ptr = rope_sin.data() + size_t(pos) * size_t(half_hd);
         } else {
             for (int j = 0; j < half_hd; ++j) {
-                const float angle = float(pos) * rope_inv_freq[size_t(j)];
-                sc.cos_tab[size_t(j)] = std::cos(angle);
-                sc.sin_tab[size_t(j)] = std::sin(angle);
+                const double angle = double(pos) * double(rope_inv_freq[size_t(j)]);
+                sc.cos_tab[size_t(j)] = float(std::cos(angle));
+                sc.sin_tab[size_t(j)] = float(std::sin(angle));
             }
             c_ptr = sc.cos_tab.data();
             s_ptr = sc.sin_tab.data();
@@ -1673,8 +1725,8 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                     sc.self_v.data() + (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
                 attn_scores_gqa2_f32_neon(q_ptr + size_t(qh0 * hd), q_ptr + size_t((qh0 + 1) * hd), k_base, seq_len, hd,
                                           inv_sqrt_hd, sc.scores.data(), sc.scores2.data());
-                softmax_inplace(sc.scores.data(), seq_len);
-                softmax_inplace(sc.scores2.data(), seq_len);
+                if (!softmax_inplace(sc.scores.data(), seq_len) || !softmax_inplace(sc.scores2.data(), seq_len))
+                    throw std::runtime_error("cohere: non-finite self-attention scores");
                 weighted_sum_rows_gqa2(sc.scores.data(), sc.scores2.data(), v_base, seq_len, hd,
                                        attn_out + size_t(qh0 * hd), attn_out + size_t((qh0 + 1) * hd));
             }
@@ -1687,7 +1739,8 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             const float *v_base =
                 sc.self_v.data() + (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
             attn_scores_neon(q_ptr + size_t(qh * hd), k_base, seq_len, hd, inv_sqrt_hd, sc.scores.data());
-            softmax_inplace(sc.scores.data(), seq_len);
+            if (!softmax_inplace(sc.scores.data(), seq_len))
+                throw std::runtime_error("cohere: non-finite self-attention scores");
             weighted_sum_rows_neon(sc.scores.data(), v_base, seq_len, hd, attn_out + size_t(qh * hd));
         }
     };
@@ -1703,15 +1756,21 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         const float16_t *ck_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
         const float16_t *cv_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
 
+        std::atomic<bool> attn_ok{true};
         parallel_for_heads(team, q_heads, valid_t >= 8, [&](int qh) {
             float *cq_vec = cq_ptr + size_t(qh * hd);
             rmsnorm_inplace(cq_vec, cross_qn, size_t(hd), eps);
             float *h_scores = sc.cross_scores.data() + size_t(qh) * cross_score_stride;
             attn_scores_neon(cq_vec, ck_layer + size_t(qh) * head_stride, valid_t, hd, inv_sqrt_hd, h_scores);
-            softmax_inplace(h_scores, valid_t);
+            if (!softmax_inplace(h_scores, valid_t)) {
+                attn_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
             weighted_sum_rows_neon(h_scores, cv_layer + size_t(qh) * head_stride, valid_t, hd,
                                    attn_out + size_t(qh * hd));
         });
+        if (!attn_ok.load(std::memory_order_relaxed))
+            throw std::runtime_error("cohere: non-finite cross-attention scores");
 
         if (record_align) {
             const float inv_qh = 1.f / float(q_heads);
@@ -1908,6 +1967,13 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             rmsnorm_and_quantize(sc.cur_x.data(), final_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
                                  sc.q_buf.data());
         team.gemv8(lm_head.view(), sc.q_buf.data(), s_out, sc.logits.data());
+        for (size_t i = 0; i < special_embeds.ids.size(); ++i) {
+            const int tid = int(special_embeds.ids[i]);
+            if (tid < n_vocab && std::isfinite(sc.logits[size_t(tid)])) {
+                sc.logits[size_t(tid)] =
+                    dot_neon(sc.norm_x.data(), special_embeds.vecs.data() + i * size_t(d_dec), d_dec);
+            }
+        }
 
         const LogitSummary ls = summarize_logits_neon(sc.logits.data(), n_vocab);
         if (!std::isfinite(ls.best_logit))
@@ -1926,28 +1992,39 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         sc.history.push_back(ls.best_id);
 
         // Guard against degenerate periodic repetition loops (periods 1..8) within generated tokens.
+        // Verbatim mode (!clean_mode) preserves intentional repetitions, and clean mode preserves repetitions
+        // whenever the L2 cross-attention acoustic centroid is strictly advancing across the period.
         const size_t g_sz = sc.gen_ids.size();
         bool rep_loop = false;
-        for (size_t p = 1; p <= 8; ++p) {
-            const size_t reps = p <= 4 ? 4 : 3;
-            const size_t span = reps * p;
-            if (g_sz < span)
-                continue;
-            const size_t cmp = (reps - 1) * p;
-            bool match = true;
-            for (size_t off = 0; off < cmp; ++off) {
-                if (sc.gen_ids[g_sz - 1 - off] != sc.gen_ids[g_sz - 1 - p - off]) {
-                    match = false;
+        if (clean_mode) {
+            const auto step_centroid = [&](size_t step_idx) -> double {
+                const float *attn = sc.token_attn.data() + step_idx * size_t(valid_t);
+                double num = 0.0;
+                for (int t = 0; t < valid_t; ++t)
+                    num += double(t) * double(attn[t]);
+                return num;
+            };
+            for (size_t p = 1; p <= 8; ++p) {
+                const size_t reps = p <= 4 ? 4 : 3;
+                const size_t span = reps * p;
+                if (g_sz < span)
+                    continue;
+                const size_t cmp = (reps - 1) * p;
+                bool match = true;
+                for (size_t off = 0; off < cmp; ++off) {
+                    if (sc.gen_ids[g_sz - 1 - off] != sc.gen_ids[g_sz - 1 - p - off]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match && step_centroid(g_sz - 1) <= step_centroid(g_sz - 1 - p)) {
+                    const size_t trimmed = g_sz - cmp;
+                    sc.gen_ids.resize(trimmed);
+                    sc.gen_probs.resize(trimmed);
+                    sc.gen_margins.resize(trimmed);
+                    rep_loop = true;
                     break;
                 }
-            }
-            if (match) {
-                const size_t trimmed = g_sz - cmp;
-                sc.gen_ids.resize(trimmed);
-                sc.gen_probs.resize(trimmed);
-                sc.gen_margins.resize(trimmed);
-                rep_loop = true;
-                break;
             }
         }
         if (rep_loop)
@@ -2137,8 +2214,9 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
         throw std::runtime_error("cohere: dec_hidden, enc_hidden, and dec_ffn must be positive multiples of 16");
     if (qh <= 0 || kvh <= 0 || hd <= 0 || hd % 2 != 0 || qh % kvh != 0 || int64_t(qh) * int64_t(hd) != int64_t(d_dec))
         throw std::runtime_error("cohere: invalid decoder head geometry (require qh % kvh == 0, qh * hd == d_dec)");
-    if (vocab.dec_layers <= 0 || n_voc <= 0)
-        throw std::runtime_error("cohere: dec_layers and dec_vocab must be positive");
+    if (vocab.dec_layers <= 0)
+        throw std::runtime_error("cohere: dec_layers must be positive");
+    validate_cohere_vocab(vocab);
 
     auto mapped = std::make_shared<MappedFile>(safetensors_path);
     MappedSafetensors st(safetensors_path, mapped);
@@ -2256,8 +2334,10 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
 
     const int half_hd = hd / 2;
     dec.rope_inv_freq.resize(size_t(half_hd));
+    std::vector<double> rope_denom_d(static_cast<size_t>(half_hd));
     for (int j = 0; j < half_hd; ++j) {
-        dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(double(vocab.rope_theta), double(2 * j) / double(hd)));
+        rope_denom_d[size_t(j)] = std::pow(double(vocab.rope_theta), double(2 * j) / double(hd));
+        dec.rope_inv_freq[size_t(j)] = float(1.0 / rope_denom_d[size_t(j)]);
     }
     const int max_len = std::max(1, vocab.max_length);
     dec.rope_cos.resize(size_t(max_len) * size_t(half_hd));
@@ -2266,9 +2346,9 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
         float *c_row = dec.rope_cos.data() + size_t(p) * size_t(half_hd);
         float *s_row = dec.rope_sin.data() + size_t(p) * size_t(half_hd);
         for (int j = 0; j < half_hd; ++j) {
-            const float angle = float(p) * dec.rope_inv_freq[size_t(j)];
-            c_row[j] = std::cos(angle);
-            s_row[j] = std::sin(angle);
+            const double angle = double(p) / rope_denom_d[size_t(j)];
+            c_row[j] = float(std::cos(angle));
+            s_row[j] = float(std::sin(angle));
         }
     }
     dec.vocab = std::move(vocab);

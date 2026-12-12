@@ -284,7 +284,7 @@ bool is_silent(const std::vector<float> &samples) { return is_silent(samples.dat
 
 namespace {
 struct Ambient {
-    double rms;  // AC RMS (the raw RMS of a span that is all DC)
+    double rms;  // AC RMS
     bool silent; // is_silent(): the level alone makes it a pause
 };
 
@@ -300,41 +300,31 @@ std::optional<Ambient> ambient(const float *samples, size_t n) {
     static_assert(frame % 4 == 0, "20 ms frame must be 4-sample aligned for NEON");
     const size_t frames = n / frame;
     const float64x2_t vm = vdupq_n_f64(mean);
-    double raw_sq = 0.0, ac_sq = 0.0, sum_e = 0.0, sum_e2 = 0.0;
+    double ac_sq = 0.0, sum_e = 0.0, sum_e2 = 0.0;
     for (size_t f = 0; f < frames; ++f) {
         const float *fptr = samples + f * frame;
-        float64x2_t r0 = vdupq_n_f64(0.0), r1 = vdupq_n_f64(0.0);
         float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
         for (size_t i = 0; i < frame; i += 4) {
             const float32x4_t v = vld1q_f32(fptr + i);
-            const float64x2_t lo = vcvt_f64_f32(vget_low_f32(v));
-            const float64x2_t hi = vcvt_high_f64_f32(v);
-            r0 = vfmaq_f64(r0, lo, lo);
-            r1 = vfmaq_f64(r1, hi, hi);
-            const float64x2_t alo = vsubq_f64(lo, vm);
-            const float64x2_t ahi = vsubq_f64(hi, vm);
+            const float64x2_t alo = vsubq_f64(vcvt_f64_f32(vget_low_f32(v)), vm);
+            const float64x2_t ahi = vsubq_f64(vcvt_high_f64_f32(v), vm);
             a0 = vfmaq_f64(a0, alo, alo);
             a1 = vfmaq_f64(a1, ahi, ahi);
         }
         const double frame_sq = vaddvq_f64(vaddq_f64(a0, a1));
-        raw_sq += vaddvq_f64(vaddq_f64(r0, r1));
         ac_sq += frame_sq;
         sum_e += frame_sq;
         sum_e2 += frame_sq * frame_sq;
     }
     for (size_t i = frames * frame; i < n; ++i) {
-        const double raw = double(samples[i]);
-        const double ac = raw - mean;
-        raw_sq += raw * raw;
+        const double ac = double(samples[i]) - mean;
         ac_sq += ac * ac;
     }
-    const double raw_rms = std::sqrt(raw_sq / double(n));
     const double ac_rms = std::sqrt(ac_sq / double(n));
-    const double eff_rms = ac_rms > 1e-6 ? ac_rms : raw_rms;
-    if (eff_rms >= audio::ambient_ceiling_rms)
+    if (ac_rms >= audio::ambient_ceiling_rms)
         return std::nullopt;
     if (is_silent(samples, n))
-        return Ambient{eff_rms, true};
+        return Ambient{ac_rms, true};
     // The span holds sound between the -60 dBFS speech gate and -43 dBFS: quiet speech or ambient noise. Level cannot
     // tell them apart (a fan at -47 dBFS is louder than speech at -55 dBFS), steadiness can: the frame energy of
     // stationary noise varies little (coefficient of variation ~sqrt(2 / degrees of freedom), under 0.3 for anything
@@ -345,7 +335,7 @@ std::optional<Ambient> ambient(const float *samples, size_t n) {
     const double var_e = sum_e2 / double(frames) - mean_e * mean_e;
     if (!(var_e < audio::ambient_max_cv * audio::ambient_max_cv * mean_e * mean_e))
         return std::nullopt;
-    return Ambient{eff_rms, false};
+    return Ambient{ac_rms, false};
 }
 } // namespace
 

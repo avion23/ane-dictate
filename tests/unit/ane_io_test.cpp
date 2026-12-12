@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -258,6 +259,51 @@ void test_transpose_planar() {
         }
     }
 }
+
+void test_f16_rounding_mode_and_exhaustive_roundtrip() {
+    struct RoundGuard {
+        int saved = std::fegetround();
+        ~RoundGuard() { std::fesetround(saved); }
+    } guard;
+
+    for (const int mode : {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD, FE_UPWARD}) {
+        std::fesetround(mode);
+        for (const size_t n : {size_t(1), size_t(8), size_t(9), size_t(17)}) {
+            std::vector<float> ok(n, 65519.996f);
+            ok[0] = -65519.996f;
+            std::vector<uint16_t> h(n, 0u);
+            check(io::to_f16_bits(ok.data(), h.data(), n), "values strictly below 65520 accepted under all rounding modes");
+
+            for (const float bad : {65520.f, -65520.f, 65536.f, -65536.f,
+                                    std::numeric_limits<float>::infinity(),
+                                    -std::numeric_limits<float>::infinity(),
+                                    std::numeric_limits<float>::quiet_NaN()}) {
+                for (const size_t at : {size_t(0), n - 1}) {
+                    auto v = ok;
+                    v[at] = bad;
+                    check(!io::to_f16_bits(v.data(), h.data(), n),
+                          "FP16 |x| >= 65520 or non-finite rejected independently of FPCR rounding mode");
+                }
+            }
+        }
+    }
+
+    // Exhaustive round-trip over all 65,536 IEEE binary16 bit patterns.
+    std::fesetround(FE_TONEAREST);
+    std::vector<uint16_t> in(65536), out(65536);
+    std::vector<float> f(65536);
+    for (unsigned i = 0; i < 65536; ++i)
+        in[i] = uint16_t(i);
+    io::f16_bits_to_f32(in.data(), f.data(), in.size());
+    check(!io::to_f16_bits(f.data(), out.data(), out.size()), "exhaustive binary16 set contains Inf/NaN");
+    for (unsigned i = 0; i < 65536; ++i) {
+        const bool is_nan = (i & 0x7FFFu) > 0x7C00u;
+        if (!is_nan)
+            check(out[i] == i, "exhaustive binary16 non-NaN bit-exact round-trip");
+        else
+            check((out[i] & 0x7E00u) == 0x7E00u, "exhaustive binary16 NaN quieting");
+    }
+}
 } // namespace
 
 int main() try {
@@ -266,6 +312,7 @@ int main() try {
     test_f16_bounds();
     test_safetensors_boundaries();
     test_transpose_planar();
+    test_f16_rounding_mode_and_exhaustive_roundtrip();
     std::puts("ane-io-test: all passed");
     return 0;
 } catch (const std::exception &e) {

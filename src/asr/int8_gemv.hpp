@@ -7,6 +7,10 @@
 #include <vector>
 
 namespace dictate::simd {
+// Maximum K enforcing 16-element alignment and overflow-free signed INT32 SDOT accumulation even at |q_i| <= 128.
+inline constexpr size_t max_k = (size_t(INT32_MAX) / (128u * 128u)) & ~size_t(15);
+static_assert(max_k == 131056);
+
 // Per-row symmetric INT8 matrix [rows][cols] with row dequantization scales and optional per-row bias (cols % 16 == 0).
 struct Matrix8 {
     std::vector<int8_t> w;
@@ -29,14 +33,14 @@ struct Matrix8View {
           cols(m.cols) {}
 };
 
-// Quantizes float32 x[n] into symmetric int8 q[n] and returns its scale (n % 16 == 0); returns 0 and
-// all-zero q for a peak magnitude below 2^-100 (in particular all-zero input).
+// Quantizes float32 x[n] into symmetric int8 q[n] and returns its scale (n > 0, n % 16 == 0, n <= max_k); returns 0
+// and all-zero q for a peak magnitude below 2^-100 (in particular all-zero input). Throws on invalid n or non-finite.
 float quantize_vec(const float *x, int8_t *q, size_t n);
 
-// Quantizes row-major float32 w[rows][cols] into per-row symmetric INT8 (cols % 16 == 0); bias may be nullptr.
+// Quantizes row-major float32 w[rows][cols] into per-row symmetric INT8 (cols > 0, cols % 16 == 0, cols <= max_k).
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols);
 
-// Dequantizes row `row` of `m` into float32 out[m.cols] via NEON (cols % 16 == 0).
+// Dequantizes row `row` of `m` into float32 out[m.cols] via NEON (cols > 0, cols % 16 == 0, cols <= max_k).
 void dequantize_row(Matrix8View m, size_t row, float *out);
 
 // y[rows] = (bias[r] +) (scale[r] * x_scale) * (w[r] . x) via NEON SDOT (vdotq_s32). A matrix of at least 2^21

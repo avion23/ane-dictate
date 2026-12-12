@@ -1,8 +1,11 @@
 #include "asr/int8_gemv.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -129,10 +132,180 @@ void verify_gemm(size_t rows, size_t cols, size_t batch, bool with_bias, size_t 
         }
     }
 }
+void verify_k_contract_and_canary() {
+    // P1.2: Non-multiple-of-16, zero, and > max_k widths must fail loudly before any SIMD read/write.
+    std::array<float, 32> x{};
+    x.fill(1.f);
+    for (size_t n : {size_t(0), size_t(1), size_t(15), size_t(17), size_t(31)}) {
+        std::array<int8_t, 34> q{};
+        q.fill(42);
+        bool rejected = false;
+        try {
+            (void)dictate::simd::quantize_vec(x.data(), q.data(), n);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        check(rejected, "quantize_vec rejects invalid K");
+        check(q[n] == 42, "quantize_vec leaves trailing canary untouched on rejected K");
+    }
+
+    for (size_t bad_k : {size_t(0), size_t(1), size_t(15), size_t(17), size_t(31),
+                         dictate::simd::max_k + 16, size_t(133152)}) {
+        bool threw_mat = false;
+        try {
+            (void)dictate::simd::quantize_matrix(x.data(), nullptr, 1, bad_k);
+        } catch (const std::invalid_argument &) {
+            threw_mat = true;
+        }
+        check(threw_mat, "quantize_matrix rejects invalid K");
+
+        std::array<int8_t, 32> dummy_q{};
+        float dummy_s = 1.f, dummy_y = 0.f;
+        std::array<float, 32> dummy_out{};
+        dictate::simd::Matrix8View bad_view(dummy_q.data(), &dummy_s, nullptr, 1, bad_k);
+
+        auto expect_invalid = [&](auto &&fn, const char *what) {
+            bool threw = false;
+            try {
+                fn();
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            check(threw, what);
+        };
+        expect_invalid([&] { dictate::simd::dequantize_row(bad_view, 0, dummy_out.data()); },
+                       "dequantize_row rejects invalid K");
+        expect_invalid([&] { dictate::simd::gemv8(bad_view, dummy_q.data(), 1.f, &dummy_y, 1); },
+                       "gemv8 rejects invalid K");
+        expect_invalid([&] { dictate::simd::gemm8(bad_view, dummy_q.data(), &dummy_s, 1, &dummy_y, 1); },
+                       "gemm8 rejects invalid K (batch=1)");
+        expect_invalid([&] {
+            std::array<float, 2> s2{1.f, 1.f};
+            std::array<float, 2> y2{};
+            dictate::simd::gemm8(bad_view, dummy_q.data(), s2.data(), 2, y2.data(), 1);
+        }, "gemm8 rejects invalid K (batch=2)");
+        dictate::simd::LaneTeam team(2);
+        expect_invalid([&] { team.gemv8(bad_view, dummy_q.data(), 1.f, &dummy_y); },
+                       "LaneTeam::gemv8 rejects invalid K");
+        expect_invalid([&] {
+            std::array<float, 2> s2{1.f, 1.f};
+            std::array<float, 2> y2{};
+            team.gemm8(bad_view, dummy_q.data(), s2.data(), 2, y2.data());
+        }, "LaneTeam::gemm8 rejects invalid K");
+    }
+
+    // Overflowing rows * cols and batch * rows * cols must fail before allocating or indexing.
+    {
+        bool threw = false;
+        try {
+            (void)dictate::simd::quantize_matrix(x.data(), nullptr, std::numeric_limits<size_t>::max() / 16u + 1u, 32);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        check(threw, "quantize_matrix rejects rows * cols size_t overflow");
+    }
+
+    // P1.3: Largest aligned safe K = 131056 succeeds cleanly without INT32 wrap across gemv8, gemm8, and LaneTeam.
+    {
+        constexpr size_t k = dictate::simd::max_k;
+        std::vector<int8_t> q(k, 127);
+        float s = 1.f, y = 0.f;
+        dictate::simd::Matrix8View m(q.data(), &s, nullptr, 1, k);
+        dictate::simd::gemv8(m, q.data(), 1.f, &y, 1);
+        const float expected = float(int64_t(k) * 16129LL);
+        check(y == expected && y > 0.f, "max_k=131056 dot product matches exact positive sum");
+
+        dictate::simd::LaneTeam team(2);
+        y = 0.f;
+        team.gemv8(m, q.data(), 1.f, &y);
+        check(y == expected, "LaneTeam::gemv8 matches max_k exact sum");
+
+        std::vector<int8_t> q2(2 * k, 127);
+        std::array<float, 2> s2{1.f, 1.f}, y2{0.f, 0.f};
+        team.gemm8(m, q2.data(), s2.data(), 2, y2.data());
+        check(y2[0] == expected && y2[1] == expected, "LaneTeam::gemm8 matches max_k exact sum");
+    }
+}
+
+void verify_nonfinite_rejection() {
+    // P2.2: NaN, +Inf, -Inf at any element must throw std::invalid_argument rather than emitting non-finite scales.
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()}) {
+        for (size_t pos = 0; pos < 32; ++pos) {
+            std::array<float, 32> x{};
+            std::array<int8_t, 32> q{};
+            x[pos] = bad;
+            bool rejected = false;
+            try {
+                (void)dictate::simd::quantize_vec(x.data(), q.data(), x.size());
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            check(rejected, "quantize_vec rejects non-finite elements at every SIMD lane");
+        }
+
+        std::vector<float> mat(2 * 16, 0.f);
+        mat[16 + 7] = bad;
+        bool rejected_mat = false;
+        try {
+            (void)dictate::simd::quantize_matrix(mat.data(), nullptr, 2, 16);
+        } catch (const std::invalid_argument &) {
+            rejected_mat = true;
+        }
+        check(rejected_mat, "quantize_matrix rejects non-finite matrix row");
+    }
+}
+
+void verify_wide_scale_product() {
+    // P2.3: Subnormal/underflowing s_w * s_x recovers representable normal outputs; overflowing s_w * s_x with
+    // zero dot avoids 0 * Inf = NaN across all 5 NEON kernels (r1, r2, r4, tile_4xT, tile_1xT).
+    for (const size_t rows : {size_t(1), size_t(2), size_t(4), size_t(5)}) {
+        for (const size_t k : {size_t(16), size_t(3072)}) {
+            for (const bool with_bias : {false, true}) {
+                std::vector<int8_t> w(rows * k, 127), x(2 * k, 127);
+                std::vector<float> sw(rows, 0x1p-75f), bias(rows, 0x1p-120f);
+                std::array<float, 2> sx{0x1p-75f, 0x1p-75f};
+                dictate::simd::Matrix8View m(w.data(), sw.data(), with_bias ? bias.data() : nullptr, rows, k);
+                const float expected = float((with_bias ? double(bias[0]) : 0.0) +
+                                             double(int64_t(k) * 16129LL) * (double(0x1p-75f) * double(0x1p-75f)));
+                check(expected > 0.f, "expected wide scale output is positive");
+                if (k == 3072)
+                    check(std::isnormal(expected), "expected wide scale output at K=3072 is normal FP32");
+
+                std::vector<float> y(rows, 0.f), yg(2 * rows, 0.f);
+                dictate::simd::gemv8(m, x.data(), sx[0], y.data(), 1);
+                dictate::simd::gemm8(m, x.data(), sx.data(), 2, yg.data(), 1);
+                for (size_t r = 0; r < rows; ++r) {
+                    check(y[r] == expected, "gemv8 recovers representable product under scale underflow");
+                    check(yg[r] == expected && yg[rows + r] == expected,
+                          "gemm8 recovers representable product under scale underflow");
+                }
+
+                // Cancelling zero dot with huge scales (2^64 * 2^64 overflows FP32 to +Inf) must not yield NaN.
+                std::vector<int8_t> x_cancel(2 * k);
+                for (size_t i = 0; i < 2 * k; ++i)
+                    x_cancel[i] = (i % 2 == 0) ? 1 : -1;
+                std::fill(sw.begin(), sw.end(), 0x1p64f);
+                sx = {0x1p64f, 0x1p64f};
+                dictate::simd::gemv8(m, x_cancel.data(), sx[0], y.data(), 1);
+                dictate::simd::gemm8(m, x_cancel.data(), sx.data(), 2, yg.data(), 1);
+                const float expected_cancel = with_bias ? bias[0] : 0.f;
+                for (size_t r = 0; r < rows; ++r) {
+                    check(y[r] == expected_cancel, "gemv8 avoids 0 * Inf = NaN on cancelling dot");
+                    check(yg[r] == expected_cancel && yg[rows + r] == expected_cancel,
+                          "gemm8 avoids 0 * Inf = NaN on cancelling dot");
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 int main() {
     check(dictate::simd::perf_lanes() >= 1 && dictate::simd::perf_lanes() <= 6, "perf_lanes bounds");
+    verify_k_contract_and_canary();
+    verify_nonfinite_rejection();
+    verify_wide_scale_product();
     verify_shape(13, 16, false, 1);  // tail cols < 64, non-multiple-of-4 rows
     verify_shape(17, 64, true, 1);   // exact 64-col fast path, bias
     verify_shape(35, 80, false, 4);  // 64 + 16 tail
@@ -147,6 +320,9 @@ int main() {
     verify_shape(131, 1040, true, 6);  // >= 1024 cols with 16-col tail and bias
     verify_shape(131, 1104, true, 1);  // >= 1024 cols with 64 + 16 tail, inline
     verify_shape(2051, 1024, false, 6); // coarse stream_chunk_rows (> 2048 rows) + odd tail
+    verify_shape(1024, 2048, false, 6); // 6-lane balanced chunks for rows=1024
+    verify_shape(2048, 1024, true, 6);  // 6-lane balanced chunks for rows=2048
+    verify_shape(16384, 256, false, 6); // 6-lane balanced chunks for rows=16384 lm_head size
     verify_tiny_peak();
 
     verify_gemm(13, 16, 1, false, 1);
