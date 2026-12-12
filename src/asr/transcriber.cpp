@@ -4,11 +4,14 @@
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
 #include "core/transcript.hpp"
+#include "core/voice_commands.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -50,32 +53,83 @@ std::vector<Piece> plan_pieces(const std::vector<float> &samples, size_t limit) 
     return plan;
 }
 
-size_t midpoint(const Word &w) {
-    return w.end_sample > w.start_sample ? w.start_sample + (w.end_sample - w.start_sample) / 2 : w.start_sample;
+size_t span_midpoint(size_t start_sample, size_t end_sample) {
+    return end_sample > start_sample ? start_sample + (end_sample - start_sample) / 2 : start_sample;
 }
 
-// Distributes timestamps across words[0..count) proportionally by character share over [0, span).
-void distribute_by_chars(std::vector<Word> &words, size_t count, size_t span) {
-    size_t chars = 0;
-    for (size_t i = 0; i < count; ++i)
-        chars += words[i].text.size() + 1;
+size_t midpoint(const Word &w) { return span_midpoint(w.start_sample, w.end_sample); }
+
+size_t scalar_weight(std::string_view text) { return count_utf_metrics(text).utf8_chars + 1; }
+
+// Distributes timestamps across words[begin..end) proportionally by Unicode scalar count over [lo, hi).
+void distribute_by_scalars(std::vector<Word> &words, size_t begin, size_t end, size_t lo, size_t hi) {
+    if (begin >= end)
+        return;
+    const size_t span = hi > lo ? hi - lo : 0;
+    size_t total_w = 0;
+    for (size_t i = begin; i < end; ++i)
+        total_w += scalar_weight(words[i].text);
     size_t seen = 0;
-    for (size_t i = 0; i < count; ++i) {
-        words[i].start_sample = span * seen / chars;
-        seen += words[i].text.size() + 1;
-        words[i].end_sample = std::max(words[i].start_sample, span * seen / chars);
+    for (size_t i = begin; i < end; ++i) {
+        words[i].start_sample = lo + span * seen / total_w;
+        seen += scalar_weight(words[i].text);
+        words[i].end_sample = std::max(words[i].start_sample, lo + span * seen / total_w);
     }
 }
 
-// Suffix LCS table of size (m + 1) * (n + 1): entry (i, j) is the longest common subsequence of a[i..m) and b[j..n).
-template <typename SameFn> std::vector<uint32_t> build_lcs_table(size_t m, size_t n, SameFn &&same) {
-    std::vector<uint32_t> lcs((m + 1) * (n + 1), 0);
-    for (size_t i = m; i-- > 0;)
-        for (size_t j = n; j-- > 0;)
-            lcs[i * (n + 1) + j] =
-                std::max({lcs[(i + 1) * (n + 1) + j], lcs[i * (n + 1) + j + 1],
-                          same(i, j) ? lcs[(i + 1) * (n + 1) + j + 1] + 1 : 0});
-    return lcs;
+struct DpCell {
+    uint32_t mass = 0; // 2 per (1,1) match, 3 per (1,2)/(2,1) compound match
+    uint64_t dist = 0; // aggregate timestamp disagreement (minimized)
+    uint64_t qual = 0; // aggregate quantized confidence (maximized)
+};
+
+bool dp_better(const DpCell &a, const DpCell &b) {
+    if (a.mass != b.mass)
+        return a.mass > b.mass;
+    if (a.dist != b.dist)
+        return a.dist < b.dist;
+    return a.qual > b.qual;
+}
+
+uint64_t quantize_conf(float c) {
+    if (!(c >= 0.f))
+        return 0;
+    return static_cast<uint64_t>(std::lround(1000.0 * double(std::min(c, 1.f))));
+}
+
+bool has_lexical_content(std::string_view s) {
+    return !same_word(s, "");
+}
+
+bool spans_correspond(size_t a_start, size_t a_end, size_t b_start, size_t b_end, size_t seam, size_t max_drift,
+                      size_t &out_dist) {
+    const size_t mid_a = span_midpoint(a_start, a_end), mid_b = span_midpoint(b_start, b_end);
+    const bool disjoint = a_start >= b_end || b_start >= a_end;
+    const size_t mid_diff = mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a;
+    const size_t start_diff = a_start > b_start ? a_start - b_start : b_start - a_start;
+    const bool time_aligned = mid_diff <= max_drift || (!disjoint && start_diff <= max_drift);
+    if (!time_aligned || (disjoint && mid_a > seam && mid_b <= seam))
+        return false;
+    out_dist = disjoint ? mid_diff : std::min(mid_diff, start_diff);
+    return true;
+}
+
+bool competing_overlap(const Word &a, const Word &b) {
+    if (a.start_sample >= b.end_sample || b.start_sample >= a.end_sample)
+        return false;
+    const size_t lo_i = std::max(a.start_sample, b.start_sample);
+    const size_t hi_i = std::min(a.end_sample, b.end_sample);
+    const size_t inter = hi_i > lo_i ? hi_i - lo_i : 0;
+    if (inter == 0)
+        return false;
+    const size_t lo_u = std::min(a.start_sample, b.start_sample);
+    const size_t hi_u = std::max(a.end_sample, b.end_sample);
+    const size_t uni = hi_u > lo_u ? hi_u - lo_u : 1;
+    const size_t dur_a = a.end_sample > a.start_sample ? a.end_sample - a.start_sample : 0;
+    const size_t dur_b = b.end_sample > b.start_sample ? b.end_sample - b.start_sample : 0;
+    return (inter * 4 >= uni) ||
+           (b.start_sample >= a.start_sample && inter * 2 >= std::min(dur_a, dur_b) &&
+            dur_b <= 3 * std::max<size_t>(dur_a, 1));
 }
 } // namespace
 
@@ -103,9 +157,20 @@ bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overla
 void place_untimed(std::vector<Word> &words, size_t size) {
     if (words.empty() || size == 0)
         return;
-    if (std::any_of(words.begin(), words.end(), [](const Word &w) { return w.end_sample == 0; })) {
-        distribute_by_chars(words, words.size(), size);
-        return;
+    // Interpolate only maximal missing runs (end_sample == 0) between valid anchors so existing anchors stay exact.
+    const size_t n = words.size();
+    for (size_t i = 0; i < n;) {
+        if (words[i].end_sample != 0) {
+            ++i;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < n && words[j].end_sample == 0)
+            ++j;
+        const size_t lo = (i == 0) ? 0 : std::min(size, words[i - 1].end_sample);
+        const size_t hi = (j == n) ? size : std::max(lo, std::min(size, words[j].start_sample));
+        distribute_by_scalars(words, i, j, lo, hi);
+        i = j;
     }
     // Repair collapsed frame-0 attention-sink prefixes (>= 2 leading words starting at sample 0) so overlap seams
     // align against true acoustic positions instead of [0, 40 ms].
@@ -115,7 +180,7 @@ void place_untimed(std::vector<Word> &words, size_t size) {
             ++p;
         const size_t hi = (p + 1 < words.size()) ? std::min(size, words[p + 1].start_sample) : size;
         if (hi > 0)
-            distribute_by_chars(words, p + 1, hi);
+            distribute_by_scalars(words, 0, p + 1, 0, hi);
     }
 }
 
@@ -124,22 +189,75 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
     constexpr size_t max_drift = sample_rate * 64 / 100; // 640 ms
     const size_t seam = overlap_start + (overlap_end - overlap_start) / 2;
     const size_t m = tail_a.size(), n = head_b.size();
-    // The same word heard twice. A piece that starts inside speech places its first words late, by up to a few
-    // hundred ms, so the two hearings need not share samples; conversely, an onset-anchored model whose end_sample
-    // spans a trailing pause can shift the midpoint past max_drift while the two hearings overlap and share the same
-    // onset. Two hearings that share no samples and lie each on the side of its own piece's edge are two fragments.
-    const auto same = [&](size_t i, size_t j) {
+
+    const auto match_11 = [&](size_t i, size_t j, size_t &dist) -> bool {
         const Word &a = tail_a[i], &b = head_b[j];
-        const size_t mid_a = midpoint(a), mid_b = midpoint(b);
-        const bool disjoint = a.start_sample >= b.end_sample || b.start_sample >= a.end_sample;
-        const size_t mid_diff = mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a;
-        const size_t start_diff =
-            a.start_sample > b.start_sample ? a.start_sample - b.start_sample : b.start_sample - a.start_sample;
-        const bool time_aligned = mid_diff <= max_drift || (!disjoint && start_diff <= max_drift);
-        return time_aligned && !(disjoint && mid_a > seam && mid_b <= seam) && same_word(a.text, b.text);
+        return same_word(a.text, b.text) &&
+               spans_correspond(a.start_sample, a.end_sample, b.start_sample, b.end_sample, seam, max_drift, dist);
     };
-    const auto lcs = build_lcs_table(m, n, same);
-    const auto at = [&](size_t i, size_t j) -> uint32_t { return lcs[i * (n + 1) + j]; };
+    const auto match_21 = [&](size_t i, size_t j, size_t &dist) -> bool {
+        if (i + 1 >= m)
+            return false;
+        const Word &a0 = tail_a[i], &a1 = tail_a[i + 1], &b = head_b[j];
+        if (!has_lexical_content(a0.text) || !has_lexical_content(a1.text))
+            return false;
+        const size_t gap = a1.start_sample > a0.end_sample ? a1.start_sample - a0.end_sample : 0;
+        if (gap > max_drift)
+            return false;
+        const std::string cat = a0.text + a1.text;
+        return same_word(cat, b.text) &&
+               spans_correspond(a0.start_sample, std::max(a0.end_sample, a1.end_sample), b.start_sample, b.end_sample,
+                                seam, max_drift, dist);
+    };
+    const auto match_12 = [&](size_t i, size_t j, size_t &dist) -> bool {
+        if (j + 1 >= n)
+            return false;
+        const Word &a = tail_a[i], &b0 = head_b[j], &b1 = head_b[j + 1];
+        if (!has_lexical_content(b0.text) || !has_lexical_content(b1.text))
+            return false;
+        const size_t gap = b1.start_sample > b0.end_sample ? b1.start_sample - b0.end_sample : 0;
+        if (gap > max_drift)
+            return false;
+        const std::string cat = b0.text + b1.text;
+        return same_word(a.text, cat) &&
+               spans_correspond(a.start_sample, a.end_sample, b0.start_sample, std::max(b0.end_sample, b1.end_sample),
+                                seam, max_drift, dist);
+    };
+
+    std::vector<DpCell> dp((m + 1) * (n + 1));
+    const auto at = [&](size_t i, size_t j) -> const DpCell & { return dp[i * (n + 1) + j]; };
+    for (size_t i = m; i-- > 0;) {
+        for (size_t j = n; j-- > 0;) {
+            DpCell best = dp_better(at(i + 1, j), at(i, j + 1)) ? at(i + 1, j) : at(i, j + 1);
+            size_t dist = 0;
+            if (match_11(i, j, dist)) {
+                const DpCell &nxt = at(i + 1, j + 1);
+                const DpCell cand{nxt.mass + 2u, nxt.dist + dist,
+                                  nxt.qual + quantize_conf(tail_a[i].confidence) + quantize_conf(head_b[j].confidence)};
+                if (dp_better(cand, best))
+                    best = cand;
+            }
+            if (match_21(i, j, dist)) {
+                const DpCell &nxt = at(i + 2, j + 1);
+                const uint64_t q =
+                    std::min(quantize_conf(tail_a[i].confidence), quantize_conf(tail_a[i + 1].confidence)) +
+                    quantize_conf(head_b[j].confidence);
+                const DpCell cand{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
+                if (dp_better(cand, best))
+                    best = cand;
+            }
+            if (match_12(i, j, dist)) {
+                const DpCell &nxt = at(i + 1, j + 2);
+                const uint64_t q =
+                    quantize_conf(tail_a[i].confidence) +
+                    std::min(quantize_conf(head_b[j].confidence), quantize_conf(head_b[j + 1].confidence));
+                const DpCell cand{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
+                if (dp_better(cand, best))
+                    best = cand;
+            }
+            dp[i * (n + 1) + j] = best;
+        }
+    }
 
     std::vector<Word> merged;
     merged.reserve(m + n);
@@ -149,29 +267,49 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
     const size_t a_heard_to = m ? tail_a[m - 1].end_sample : 0;
     const size_t b_heard_from = n ? head_b[0].start_sample : SIZE_MAX;
     const auto take_unmatched = [&](size_t i1, size_t j1) {
-        const size_t i_start = i0, j_start = j0;
-        const size_t before = merged.size();
-        for (; i0 < i1; ++i0)
-            if (midpoint(tail_a[i0]) <= seam || tail_a[i0].end_sample <= b_heard_from)
-                merged.push_back(std::move(tail_a[i0]));
-        for (; j0 < j1; ++j0)
-            if (midpoint(head_b[j0]) > seam || head_b[j0].start_sample >= a_heard_to)
-                merged.push_back(head_b[j0]);
-        if (merged.size() == before && i_start < i1 && j_start < j1) {
-            const size_t a_lo = tail_a[i_start].start_sample, a_hi = tail_a[i1 - 1].end_sample;
-            const size_t b_lo = head_b[j_start].start_sample, b_hi = head_b[j1 - 1].end_sample;
-            const size_t mid_a = a_hi > a_lo ? a_lo + (a_hi - a_lo) / 2 : a_lo;
-            const size_t mid_b = b_hi > b_lo ? b_lo + (b_hi - b_lo) / 2 : b_lo;
+        std::vector<size_t> a_keep, b_keep;
+        for (size_t k = i0; k < i1; ++k)
+            if (midpoint(tail_a[k]) <= seam || tail_a[k].end_sample <= b_heard_from)
+                a_keep.push_back(k);
+        for (size_t l = j0; l < j1; ++l)
+            if (midpoint(head_b[l]) > seam || head_b[l].start_sample >= a_heard_to)
+                b_keep.push_back(l);
+        if (a_keep.empty() && b_keep.empty() && i0 < i1 && j0 < j1) {
+            const size_t a_lo = tail_a[i0].start_sample, a_hi = tail_a[i1 - 1].end_sample;
+            const size_t b_lo = head_b[j0].start_sample, b_hi = head_b[j1 - 1].end_sample;
+            const size_t mid_a = span_midpoint(a_lo, a_hi);
+            const size_t mid_b = span_midpoint(b_lo, b_hi);
             const size_t dist_a = mid_a > seam ? mid_a - seam : seam - mid_a;
             const size_t dist_b = mid_b > seam ? mid_b - seam : seam - mid_b;
             if (dist_a <= dist_b) {
-                for (size_t k = i_start; k < i1; ++k)
-                    merged.push_back(std::move(tail_a[k]));
+                for (size_t k = i0; k < i1; ++k)
+                    a_keep.push_back(k);
             } else {
-                for (size_t k = j_start; k < j1; ++k)
-                    merged.push_back(head_b[k]);
+                for (size_t l = j0; l < j1; ++l)
+                    b_keep.push_back(l);
+            }
+        } else {
+            while (!a_keep.empty() && !b_keep.empty() && competing_overlap(tail_a[a_keep.back()], head_b[b_keep.front()])) {
+                const Word &wa = tail_a[a_keep.back()];
+                const Word &wb = head_b[b_keep.front()];
+                const size_t mid_a = midpoint(wa), mid_b = midpoint(wb);
+                const size_t dist_a = mid_a > seam ? mid_a - seam : seam - mid_a;
+                const size_t dist_b = mid_b > seam ? mid_b - seam : seam - mid_b;
+                const bool prefer_a =
+                    dist_a < dist_b || (dist_a == dist_b && (wa.confidence > wb.confidence ||
+                                                             (wa.confidence == wb.confidence && wa.margin >= wb.margin)));
+                if (prefer_a)
+                    b_keep.erase(b_keep.begin());
+                else
+                    a_keep.pop_back();
             }
         }
+        for (const size_t k : a_keep)
+            merged.push_back(std::move(tail_a[k]));
+        for (const size_t l : b_keep)
+            merged.push_back(head_b[l]);
+        i0 = i1;
+        j0 = j1;
     };
     const auto ends_sentence = [](std::string_view s) {
         return !s.empty() && (s.back() == '.' || s.back() == '!' || s.back() == '?');
@@ -180,7 +318,14 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
         return !s.empty() && std::isupper(static_cast<unsigned char>(s.front())) != 0;
     };
     for (size_t i = 0, j = 0; i < m && j < n;) {
-        if (same(i, j) && at(i, j) == at(i + 1, j + 1) + 1) {
+        size_t dist = 0;
+        const bool ok11 = match_11(i, j, dist);
+        const DpCell c11 = ok11
+                               ? DpCell{at(i + 1, j + 1).mass + 2u, at(i + 1, j + 1).dist + dist,
+                                        at(i + 1, j + 1).qual + quantize_conf(tail_a[i].confidence) +
+                                            quantize_conf(head_b[j].confidence)}
+                               : DpCell{};
+        if (ok11 && !dp_better(at(i, j), c11)) {
             take_unmatched(i, j);
             const float confidence = std::max(tail_a[i].confidence, head_b[j].confidence);
             const float margin = std::max(tail_a[i].margin, head_b[j].margin);
@@ -200,7 +345,58 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             merged.push_back(std::move(chosen));
             i0 = ++i;
             j0 = ++j;
-        } else if (at(i + 1, j) >= at(i, j + 1)) {
+            continue;
+        }
+        const bool ok21 = match_21(i, j, dist);
+        const DpCell c21 = ok21
+                               ? DpCell{at(i + 2, j + 1).mass + 3u, at(i + 2, j + 1).dist + dist,
+                                        at(i + 2, j + 1).qual +
+                                            std::min(quantize_conf(tail_a[i].confidence),
+                                                     quantize_conf(tail_a[i + 1].confidence)) +
+                                            quantize_conf(head_b[j].confidence)}
+                               : DpCell{};
+        if (ok21 && !dp_better(at(i, j), c21)) {
+            take_unmatched(i, j);
+            Word chosen = head_b[j];
+            chosen.confidence =
+                std::max(chosen.confidence, std::min(tail_a[i].confidence, tail_a[i + 1].confidence));
+            chosen.margin = std::max(chosen.margin, std::min(tail_a[i].margin, tail_a[i + 1].margin));
+            if (j == 0 && i > 0 && starts_upper(chosen.text) && !starts_upper(tail_a[i].text) &&
+                !ends_sentence(tail_a[i].text)) {
+                chosen.text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(chosen.text[0])));
+            }
+            merged.push_back(std::move(chosen));
+            i += 2;
+            j += 1;
+            i0 = i;
+            j0 = j;
+            continue;
+        }
+        const bool ok12 = match_12(i, j, dist);
+        const DpCell c12 = ok12
+                               ? DpCell{at(i + 1, j + 2).mass + 3u, at(i + 1, j + 2).dist + dist,
+                                        at(i + 1, j + 2).qual + quantize_conf(tail_a[i].confidence) +
+                                            std::min(quantize_conf(head_b[j].confidence),
+                                                     quantize_conf(head_b[j + 1].confidence))}
+                               : DpCell{};
+        if (ok12 && !dp_better(at(i, j), c12)) {
+            take_unmatched(i, j);
+            Word chosen = std::move(tail_a[i]);
+            chosen.confidence =
+                std::max(chosen.confidence, std::min(head_b[j].confidence, head_b[j + 1].confidence));
+            chosen.margin = std::max(chosen.margin, std::min(head_b[j].margin, head_b[j + 1].margin));
+            if (i + 1 == m && j + 2 < n && ends_sentence(chosen.text) && !ends_sentence(head_b[j + 1].text) &&
+                !starts_upper(head_b[j + 1].text)) {
+                chosen.text.pop_back();
+            }
+            merged.push_back(std::move(chosen));
+            i += 1;
+            j += 2;
+            i0 = i;
+            j0 = j;
+            continue;
+        }
+        if (!dp_better(at(i, j + 1), at(i + 1, j))) {
             ++i;
         } else {
             ++j;

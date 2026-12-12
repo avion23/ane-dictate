@@ -542,6 +542,87 @@ void test_command_names_and_empty_input() {
     expect_eq(proc.history_size(), 0, "empty input does not push to ring");
 }
 
+void test_partition_invariance_and_unicode_wrappers() {
+    // P0.3 T1: Partitioning normal prose containing command substrings must not trigger destructive commands.
+    {
+        VoiceCommandProcessor p;
+        SimulatedDocument doc;
+        const auto a1 = p.process("Don't", true);
+        const auto a2 = p.process(" scratch that", true);
+        const auto a3 = p.process(" itch.", true);
+        expect_eq(a2.erase_utf8_chars, 0, "P0.3 T1: mid-prose ' scratch that' does not erase 'Don't'");
+        expect_eq(a2.command, VoiceCommandKind::none, "P0.3 T1: command stays none");
+        doc.apply(a1, "T1 1");
+        doc.apply(a2, "T1 2");
+        doc.apply(a3, "T1 3");
+        expect_eq(doc.utf8_buf, "Don't scratch that itch.", "P0.3 T1: rendered document equals unsplit prose");
+    }
+
+    // Partition invariance across multi-chunk prose splits of documented false-positive sentences.
+    const std::vector<std::vector<std::string>> partitioned_prose = {
+        {"Don't", " scratch that", " itch."},
+        {"Don't ", "scratch that", " itch."},
+        {"Don't", " scratch that."},
+        {"We should", " scratch that", " idea."},
+        {"Never", " delete last sentence", " without asking."},
+        {"Bitte mach das", " r\xc3\xbc" "ckg\xc3\xa4ngig."},
+        {"Du kannst den", " letzten Satz l\xc3\xb6schen."},
+        {"Er sagte", " l\xc3\xb6sch das", " nicht."},
+        {"I want a", " new line."},
+        {"Das ist eine", " neue Zeile."},
+        {"Wait,", " scratch that."},
+        {"Yes,", " new line."},
+        {"e.g.", " new line"},
+        {"z.B.", " neue Zeile"},
+        {"Prior context.", " Streich das", " Wort einfach durch."},
+    };
+    for (const auto &chunks : partitioned_prose) {
+        std::string whole;
+        for (const auto &c : chunks)
+            whole += c;
+        VoiceCommandProcessor single_proc, split_proc;
+        SimulatedDocument single_doc, split_doc;
+        single_doc.apply(single_proc.process(whole, true), "partition whole");
+        for (const auto &c : chunks) {
+            const auto act = split_proc.process(c, true);
+            expect_eq(act.command, VoiceCommandKind::none, ("partition cmd none: " + whole).c_str());
+            expect_eq(act.erase_utf8_chars, 0, ("partition erase 0: " + whole).c_str());
+            split_doc.apply(act, "partition chunk");
+        }
+        expect_eq(split_doc.utf8_buf, single_doc.utf8_buf, ("partition invariance: " + whole).c_str());
+    }
+
+    // P0.4 T2: Unicode typographic closing quotes/wrappers after .!? terminate sentences properly.
+    {
+        VoiceCommandProcessor proc;
+        SimulatedDocument doc;
+        doc.apply(proc.process("Er sagte: \xE2\x80\x9EJa.\xE2\x80\x9C Weiter.", true), "T2 setup");
+        const auto act = proc.process("Delete last sentence.", true);
+        expect_eq(act.command, VoiceCommandKind::undo_sentence, "P0.4 T2: command");
+        expect_eq(act.erase_utf8_chars, 8, "P0.4 T2: erases only ' Weiter.' (8 scalars)");
+        expect_eq(act.erase_utf16_units, 8, "P0.4 T2: erases 8 UTF-16 units");
+        doc.apply(act, "T2 apply");
+        expect_eq(doc.utf8_buf, "Er sagte: \xE2\x80\x9EJa.\xE2\x80\x9C", "P0.4 T2: preserves quoted sentence");
+
+        // Second undo erases the remaining quoted sentence cleanly.
+        const auto act2 = proc.process("Delete last sentence.", true);
+        expect_eq(act2.erase_utf8_chars, 15, "P0.4 T2: second undo erases entire remaining sentence");
+        doc.apply(act2, "T2 apply 2");
+        expect_eq(doc.utf8_buf, "", "P0.4 T2: empty after second undo");
+    }
+    for (const std::string &wrapper : {"\xE2\x80\x9D", "\xE2\x80\x99", "\xC2\xBB", "\xC2\xAB", "\xE2\x80\xBA",
+                                       "\xE2\x80\xB9"}) {
+        VoiceCommandProcessor proc;
+        SimulatedDocument doc;
+        const std::string first = "First." + wrapper;
+        doc.apply(proc.process(first + " Tail.", true), "wrapper setup");
+        const auto act = proc.process("Delete last sentence.", true);
+        expect_eq(act.erase_utf8_chars, 6, "P0.4 wrapper: erases only ' Tail.'");
+        doc.apply(act, "wrapper apply");
+        expect_eq(doc.utf8_buf, first, "P0.4 wrapper: retains first sentence with wrapper");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -554,6 +635,7 @@ int main() {
     test_sentence_delimited_multi_clause();
     test_fixed_ring_overflow_and_reset();
     test_command_names_and_empty_input();
+    test_partition_invariance_and_unicode_wrappers();
 
     if (failures != 0) {
         std::fprintf(stderr, "FAILED %d checks\n", failures);

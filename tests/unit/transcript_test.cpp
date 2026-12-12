@@ -171,6 +171,21 @@ int main() {
     expect(cue_lines("Speech recognition on Apple silicon is fast and efficient."),
            "Speech recognition on Apple\nsilicon is fast and efficient.", "cue_lines: two lines broken near the middle");
     expect(cue_lines(std::string(60, 'x')), std::string(60, 'x'), "cue_lines: a word is not broken");
+    {
+        // P2.2 T12: cue_lines and Segmenter measure width in Unicode scalars rather than UTF-8 bytes.
+        std::string accented;
+        for (int i = 0; i < 11; ++i)
+            accented += "\xC3\xA9";
+        accented += " " + accented; // 23 scalars, 45 UTF-8 bytes (< 42 scalar width)
+        expect(cue_lines(accented), accented, "P2.2 T12: accented cue <= 42 scalars stays on one line");
+
+        std::string cjk_word = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"; // 3 scalars, 9 UTF-8 bytes
+        std::vector<Word> cjk_words;
+        for (size_t i = 0; i < 9; ++i)
+            cjk_words.push_back(word(cjk_word.c_str(), i * 200, i * 200 + 150)); // 9*3 + 8 = 35 scalars, 89 bytes
+        const auto cjk_cues = segments(cjk_words);
+        expect(cjk_cues.size(), 1, "P2.2: 35-scalar CJK line fits in one <= 84-scalar cue despite >84 UTF-8 bytes");
+    }
     expect(json_string("a\tb\n\"c\"\\ \x01 \x7f"), "\"a\\u0009b\\u000a\\\"c\\\"\\\\ \\u0001 \\u007f\"", "json_string: escapes");
     expect(json_string("Gr\xc3\xbc\xc3\x9f""e \xe2\x82\xac \xf0\x9f\x8e\x99"), "\"Gr\xc3\xbc\xc3\x9f""e \xe2\x82\xac \xf0\x9f\x8e\x99\"",
            "json_string: UTF-8 stays as it is");
