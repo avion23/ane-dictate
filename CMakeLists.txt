@@ -226,8 +226,13 @@ target_compile_options(diag-trace-test PRIVATE ${strict_flags})
 target_link_libraries(diag-trace-test PRIVATE dictate_core)
 add_test(NAME diag_trace COMMAND diag-trace-test)
 
+add_executable(daemon-reactor-test tests/unit/daemon_reactor_test.cpp)
+target_compile_options(daemon-reactor-test PRIVATE ${strict_flags})
+target_link_libraries(daemon-reactor-test PRIVATE dictate_daemon)
+add_test(NAME daemon_reactor COMMAND daemon-reactor-test)
+
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv ane_io
-  cohere_core cohere_sanitizer ffi batch session_fsm spsc_queue long_audio voice_commands diag_trace
+  cohere_core cohere_sanitizer ffi batch session_fsm spsc_queue long_audio voice_commands diag_trace daemon_reactor
   PROPERTIES LABELS "unit")
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.

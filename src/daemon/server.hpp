@@ -2,9 +2,12 @@
 #include "core/types.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace dictate {
+class Transcriber;
+
 struct ServeOptions {
     Backend backend;
     Precision precision;
@@ -20,4 +23,9 @@ struct ServeOptions {
 // Serves the line protocol on a Unix socket until SIGINT or SIGTERM, and with `hotkeys` live dictation typed at the
 // cursor while toggled by F18 or Ctrl+Cmd+D; throws if it cannot start.
 void serve(const ServeOptions &options);
+
+// Serves the Unix-socket daemon loop using a caller-owned Transcriber (without hotkeys/HUD) until EVFILT_USER
+// `shutdown_ident` is triggered on `kq_fd`; invokes `on_ready(kq_fd, shutdown_ident)` once listening.
+void serve_with_transcriber(Transcriber &transcriber, const ServeOptions &options,
+                            std::function<void(int kq_fd, uintptr_t shutdown_ident)> on_ready = {});
 } // namespace dictate

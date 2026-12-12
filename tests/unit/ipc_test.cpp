@@ -3,6 +3,7 @@
 // throughout: a peer that hangs up must surface as an error, not kill the process.
 #include "daemon/ipc.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -341,6 +342,7 @@ void reactor_checks() {
             Fd(raw_connect(path)), Fd(raw_connect(path)), Fd(raw_connect(path)), Fd(raw_connect(path)),
         };
         (void)fillers;
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         const auto ninth = request(path, "STATUS");
         check(ninth && *ninth == "OK idle", "9th client is served cleanly after max_clients stalled slots expire");
     }
@@ -359,6 +361,131 @@ void reactor_checks() {
         (void)stalled_at_exit;
     }
 
+    unlink((path + ".lock").c_str());
+    rmdir(dir.c_str());
+}
+
+void async_reactor_checks() {
+    char dir_template[] = "/tmp/ane-dictate-async-reactor.XXXXXX";
+    const char *const made = mkdtemp(dir_template);
+    if (!made)
+        std::abort();
+    const std::string dir = made, path = dir + "/a.sock";
+    const Fd lock = claim(path);
+    const Listener listener(path);
+    const int lflags = fcntl(listener.fd(), F_GETFL, 0);
+    check(lflags >= 0 && fcntl(listener.fd(), F_SETFL, lflags | O_NONBLOCK) == 0, "async reactor O_NONBLOCK");
+
+    const Fd kq(kqueue());
+    check(kq.get() >= 0, "async reactor kqueue");
+    constexpr uintptr_t kShutdownId = 1;
+    constexpr uintptr_t kCompleteId = 2;
+    struct kevent reg[3]{};
+    EV_SET(&reg[0], listener.fd(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
+    EV_SET(&reg[1], kShutdownId, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    EV_SET(&reg[2], kCompleteId, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    check(kevent(kq.get(), reg, 3, nullptr, 0, nullptr) == 0, "async reactor kevent register");
+
+    std::atomic<uint64_t> pending_id{0};
+    std::atomic<uint64_t> expired_id{0};
+    std::atomic<bool> complete_expired_returned{true};
+
+    std::thread server([&] {
+        ClientReactor reactor(
+            kq.get(), listener.fd(),
+            ClientReactor::AsyncHandler([&](uint64_t req_id, std::string_view line) -> std::optional<std::string> {
+                if (line == "FAST")
+                    return std::string("OK fast");
+                if (line == "DEFER") {
+                    pending_id.store(req_id, std::memory_order_release);
+                    return std::nullopt;
+                }
+                if (line == "EXPIRE") {
+                    expired_id.store(req_id, std::memory_order_release);
+                    return std::nullopt;
+                }
+                return std::string("ERR unknown");
+            }),
+            std::chrono::milliseconds(150), std::chrono::milliseconds(80));
+        struct kevent batch[16];
+        for (;;) {
+            struct timespec ts {};
+            const struct timespec *to = reactor.next_timeout(ts);
+            const int n = kevent(kq.get(), nullptr, 0, batch, 16, to);
+            if (n < 0 && errno == EINTR) {
+                reactor.expire_timed_out();
+                continue;
+            }
+            if (n < 0)
+                break;
+            bool stop = false;
+            bool do_complete = false;
+            for (int i = 0; i < n; ++i) {
+                if (batch[i].filter == EVFILT_USER && batch[i].ident == kShutdownId)
+                    stop = true;
+                else if (batch[i].filter == EVFILT_USER && batch[i].ident == kCompleteId)
+                    do_complete = true;
+            }
+            if (stop)
+                break;
+            if (do_complete) {
+                if (const uint64_t id = pending_id.exchange(0, std::memory_order_acq_rel))
+                    (void)reactor.complete(id, "OK deferred");
+                if (const uint64_t stale = expired_id.exchange(0, std::memory_order_acq_rel))
+                    complete_expired_returned.store(reactor.complete(stale, "OK late"), std::memory_order_release);
+            }
+            bool listener_ready = false;
+            for (int i = 0; i < n; ++i) {
+                if (batch[i].filter == EVFILT_READ && int(batch[i].ident) == listener.fd())
+                    listener_ready = true;
+                else if (batch[i].filter == EVFILT_READ || batch[i].filter == EVFILT_WRITE)
+                    reactor.handle_event(int(batch[i].ident), batch[i].filter);
+            }
+            if (listener_ready)
+                reactor.accept_available();
+            reactor.expire_timed_out();
+        }
+    });
+
+    // Deferred request does not block FAST immediate request, and completes via EVFILT_USER.
+    {
+        const Fd deferred(raw_connect(path));
+        write_all(deferred.get(), "DEFER\n");
+        const auto wait_end = Clock::now() + std::chrono::seconds(1);
+        while (pending_id.load(std::memory_order_acquire) == 0 && Clock::now() < wait_end)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        check(pending_id.load(std::memory_order_acquire) != 0, "async reactor captured deferred request_id");
+
+        const auto t0 = Clock::now();
+        const auto fast = request(path, "FAST");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        check(fast && *fast == "OK fast" && ms < 20, "FAST request answered immediately while DEFER is pending");
+
+        struct kevent trig {};
+        EV_SET(&trig, kCompleteId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        check(kevent(kq.get(), &trig, 1, nullptr, 0, nullptr) == 0, "trigger async completion");
+        const auto got = read_line(deferred.get(), 64, Clock::now() + std::chrono::seconds(1));
+        check(got && *got == "OK deferred", "deferred request received completion reply");
+    }
+
+    // Pending deadline expiry closes client; late complete() returns false safely.
+    {
+        const Fd exp_client(raw_connect(path));
+        write_all(exp_client.get(), "EXPIRE\n");
+        const auto eof = read_line(exp_client.get(), 64, Clock::now() + std::chrono::milliseconds(500));
+        check(!eof.has_value(), "pending request closed cleanly after pending_timeout");
+        struct kevent trig {};
+        EV_SET(&trig, kCompleteId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        check(kevent(kq.get(), &trig, 1, nullptr, 0, nullptr) == 0, "trigger stale completion");
+        (void)request(path, "FAST");
+        check(!complete_expired_returned.load(std::memory_order_acquire),
+              "complete() returns false for expired pending request");
+    }
+
+    struct kevent shut {};
+    EV_SET(&shut, kShutdownId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+    check(kevent(kq.get(), &shut, 1, nullptr, 0, nullptr) == 0, "trigger async reactor shutdown");
+    server.join();
     unlink((path + ".lock").c_str());
     rmdir(dir.c_str());
 }
@@ -468,6 +595,7 @@ int main() {
     }
     socket_file_checks();
     reactor_checks();
+    async_reactor_checks();
     if (failures)
         return EXIT_FAILURE;
     std::puts("ipc-test: all passed");
