@@ -50,6 +50,13 @@ COHERE_ENCODER_OP_FP8_KEYS: dict[str, tuple[str, ...]] = {
     "ff2_gu": ("feed_forward2.gate_proj", "feed_forward2.up_proj"),
     "ff2_down": ("feed_forward2.down_proj",),
 }
+# Upstream Cohere `fp8_scales.safetensors` profiles 7 of the 8 fused MIL linear ops per layer
+# (9 source keys x N layers, e.g. 432 keys for 48L) and omits `conv.pointwise_conv2` (`pw2`).
+# Missing `pw2` entries are tracked explicitly as `None` (unprofiled) and never fabricated as `0.0`.
+COHERE_ENCODER_OPTIONAL_FP8_SUFFIXES: frozenset[str] = frozenset({"pw2"})
+COHERE_ENCODER_REQUIRED_FP8_SUFFIXES: frozenset[str] = frozenset(
+    suffix for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES if suffix not in COHERE_ENCODER_OPTIONAL_FP8_SUFFIXES
+)
 # Data-driven W4 -> Q8 / FP16 promotion thresholds derived from WSP kurtosis, fp8_scales, and ANE MAC audits.
 # Apple Silicon ANE Q8 INT8 (`constexpr_blockwise_shift_scale`) enforces TWO distinct hardware overflow laws:
 #   1. Per-element input cliff (`|x_j| < 4096.0 = 2^12`): ANE applies a 2^4 = 16x input pre-scale before the
@@ -459,40 +466,90 @@ def resolve_encoder_op_fp8_scales(
     *,
     layer_start: int = 0,
     layer_end: int | None = None,
-) -> dict[str, float]:
-    """Maps each fused MIL encoder linear op `l{i}_{suffix}` to its peak scalar `fp8_scale`.
+    require_complete: bool = False,
+    allow_unprofiled_suffixes: frozenset[str] = COHERE_ENCODER_OPTIONAL_FP8_SUFFIXES,
+    include_unprofiled: bool = False,
+) -> dict[str, float | None]:
+    """Maps each fused MIL encoder linear op `l{i}_{suffix}` to its peak scalar `fp8_scale` (or `None` if unprofiled).
 
-    Raises ValueError if `fp8_scales` is non-empty yet matches zero ops in `[layer_start, layer_end)`.
+    - Never fabricates `0.0` for missing ops (e.g. unprofiled `pw2` in upstream 432-key `fp8_scales.safetensors`).
+    - Always fails loudly on non-finite/negative scales, partially profiled fused ops (`gate_proj` without `up_proj`),
+      or non-empty `fp8_scales` matching zero ops in `[layer_start, layer_end)`.
+    - When `require_complete=True`, every expected profiled op outside `allow_unprofiled_suffixes` must be present
+      or `ValueError` is raised, and any allowed unprofiled op is returned explicitly as `None`.
     """
     hi = cfg.enc_layers if layer_end is None else layer_end
     if not fp8_scales:
+        if require_complete:
+            raise ValueError(
+                f"fp8_scales is empty; cannot validate required profiled ops for layers {layer_start}..{hi - 1}"
+            )
+        if include_unprofiled:
+            return {
+                f"l{l_idx}_{suffix}": None
+                for l_idx in range(layer_start, hi)
+                for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+            }
         return {}
-    resolved: dict[str, float] = {}
+
+    emit_none = include_unprofiled or require_complete
+    resolved: dict[str, float | None] = {}
     matched_keys = 0
+    missing_required: list[str] = []
+    partial_fused: list[str] = []
+
     for l_idx in range(layer_start, hi):
         p = f"encoder.layers.{l_idx}."
         sp = f"{l_idx}."
         for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+            op_name = f"l{l_idx}_{suffix}"
             bases = COHERE_ENCODER_OP_FP8_KEYS[suffix]
-            cand_keys = tuple(f"{prefix}{base}" for base in bases for prefix in (sp, p))
-            hits = [float(fp8_scales[k]) for k in cand_keys if k in fp8_scales]
-            if not hits:
+            hits: list[float] = []
+            missing_bases: list[str] = []
+            for base in bases:
+                base_hits = [float(fp8_scales[k]) for k in (f"{sp}{base}", f"{p}{base}") if k in fp8_scales]
+                if base_hits:
+                    if not all(math.isfinite(v) and v >= 0.0 for v in base_hits):
+                        raise ValueError(f"Non-finite or negative fp8_scale for {op_name} ({base}): {base_hits}")
+                    hits.extend(base_hits)
+                else:
+                    missing_bases.append(base)
+            if hits and missing_bases:
+                partial_fused.append(f"{op_name}(missing={','.join(missing_bases)})")
                 continue
-            if not all(math.isfinite(v) and v >= 0.0 for v in hits):
-                raise ValueError(f"Non-finite or negative fp8_scale for l{l_idx}_{suffix}: {hits}")
+            if not hits:
+                if suffix in allow_unprofiled_suffixes:
+                    if emit_none:
+                        resolved[op_name] = None
+                elif require_complete:
+                    missing_required.append(op_name)
+                elif emit_none:
+                    resolved[op_name] = None
+                continue
             matched_keys += len(hits)
-            resolved[f"l{l_idx}_{suffix}"] = max(hits)
+            resolved[op_name] = max(hits)
+
+    if partial_fused:
+        raise ValueError(
+            f"fp8_scales has partially profiled fused encoder op(s) (missing sibling projection): "
+            f"{partial_fused[:8]}"
+        )
     if matched_keys == 0:
         raise ValueError(
             f"fp8_scales contained {len(fp8_scales)} keys but 0 matched layers {layer_start}..{hi - 1} "
             f"(sample keys: {sorted(fp8_scales)[:3]})"
+        )
+    if missing_required:
+        raise ValueError(
+            f"fp8_scales missing {len(missing_required)} required profiled encoder op(s) in layers "
+            f"{layer_start}..{hi - 1}: {missing_required[:8]}"
         )
     return resolved
 
 
 def validate_encoder_op_precision_tiers(
     op_tiers: Mapping[str, PrecisionTier],
-    op_fp8_scales: Mapping[str, float],
+    op_fp8_scales: Mapping[str, float | None],
     *,
     precision: str,
     fp16_threshold: float = COHERE_FP16_ANE_MAC_THRESHOLD,
@@ -518,11 +575,15 @@ def validate_encoder_op_precision_tiers(
     max_q8_op: str | None = None
     fp8_ge_150_ops = 0
     fp8_ge_1000_ops = 0
+    unprofiled_ops: list[str] = []
 
     for op_name, tier in sorted(op_tiers.items()):
         fp8 = op_fp8_scales.get(op_name)
         if fp8 is None:
+            unprofiled_ops.append(op_name)
             continue
+        if not (math.isfinite(fp8) and fp8 >= 0.0):
+            raise ValueError(f"Non-finite or negative fp8_scale for {op_name}: {fp8}")
         if fp8 >= q8_max_safe_fp8:
             fp8_ge_150_ops += 1
         if fp8 >= fp16_threshold:
@@ -554,7 +615,9 @@ def validate_encoder_op_precision_tiers(
         "precision": precision,
         "total_linear_ops": len(op_tiers),
         "tier_counts": tier_counts,
-        "fp8_checked_ops": sum(1 for op in op_tiers if op in op_fp8_scales),
+        "fp8_checked_ops": sum(1 for op in op_tiers if op_fp8_scales.get(op) is not None),
+        "unprofiled_fp8_ops": unprofiled_ops,
+        "unprofiled_fp8_count": len(unprofiled_ops),
         "fp8_ge_150_ops": fp8_ge_150_ops,
         "fp8_ge_1000_ops": fp8_ge_1000_ops,
         "max_q8_fp8_scale": round(max_q8_fp8, 3),
@@ -574,6 +637,7 @@ def build_encoder_q4_protection_plan(
     q8_max_safe_fp8: float = COHERE_Q8_MAX_SAFE_FP8_SCALE,
     kurtosis_threshold: float = COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD,
     rank1_energy_threshold: float = COHERE_RANK1_ENERGY_THRESHOLD,
+    require_complete_fp8: bool = False,
 ) -> dict[str, tuple[PrecisionTier, str]]:
     """Data-driven protection table (`W4 -> Q8 | FP16` for `q4`; `Q8 -> FP16` for `q8`) for fused MIL encoder ops.
 
@@ -592,7 +656,15 @@ def build_encoder_q4_protection_plan(
     if precision not in ("q4", "q8"):
         raise ValueError(f"Unsupported Cohere precision {precision!r}; expected 'q4' or 'q8'")
     hi = cfg.enc_layers if layer_end is None else layer_end
-    op_fp8 = resolve_encoder_op_fp8_scales(cfg, fp8_scales or {}, layer_start=layer_start, layer_end=hi)
+    has_fp8 = bool(fp8_scales)
+    op_fp8 = resolve_encoder_op_fp8_scales(
+        cfg,
+        fp8_scales or {},
+        layer_start=layer_start,
+        layer_end=hi,
+        require_complete=require_complete_fp8 and has_fp8,
+        include_unprofiled=has_fp8,
+    )
     protected: dict[str, tuple[PrecisionTier, str]] = {}
 
     for l_idx in range(layer_start, hi):
@@ -610,11 +682,12 @@ def build_encoder_q4_protection_plan(
         for suffix, w_keys in op_weight_keys.items():
             op_name = f"l{l_idx}_{suffix}"
             reasons: list[str] = []
-            max_fp8 = op_fp8.get(op_name, 0.0)
-            if max_fp8 >= fp16_threshold:
-                reasons.append(f"fp8={max_fp8:.0f}")
-            elif precision == "q8" and max_fp8 >= q8_max_safe_fp8:
-                reasons.append(f"fp8_q8_unsafe={max_fp8:.0f}")
+            max_fp8: float | None = op_fp8.get(op_name)
+            if max_fp8 is not None:
+                if max_fp8 >= fp16_threshold:
+                    reasons.append(f"fp8={max_fp8:.0f}")
+                elif precision == "q8" and max_fp8 >= q8_max_safe_fp8:
+                    reasons.append(f"fp8_q8_unsafe={max_fp8:.0f}")
             present_w = [weights[k] for k in w_keys if k in weights]
             if present_w:
                 max_kurt = max(_excess_kurtosis(w) for w in present_w)
@@ -631,7 +704,12 @@ def build_encoder_q4_protection_plan(
             if not reasons:
                 continue
             # Never assign Q8 INT8 to an op whose activation peak * 127 threatens ANE's +-32,768 MAC limit.
-            tier = PrecisionTier.FP16 if max_fp8 >= q8_max_safe_fp8 else PrecisionTier.Q8_CHANNEL
+            if max_fp8 is not None and max_fp8 >= q8_max_safe_fp8:
+                tier = PrecisionTier.FP16
+            else:
+                tier = PrecisionTier.Q8_CHANNEL
+                if has_fp8 and max_fp8 is None:
+                    reasons.append("fp8=unprofiled")
             protected[op_name] = (tier, ",".join(reasons))
     return protected
 
