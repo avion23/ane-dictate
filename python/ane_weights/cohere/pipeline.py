@@ -604,6 +604,7 @@ def _audit_cohere_mlmodelc_stage(
     expect_peak_guard = cfg.enc_layers >= 48
 
     op_tiers: dict[str, PrecisionTier] = {}
+    verified_linear_weight_vars: set[str] = set()
     tier_counts = {tier.value: 0 for tier in PrecisionTier}
     peak_guarded_rms_norms = 0
     total_rms_norms = 0
@@ -715,6 +716,7 @@ def _audit_cohere_mlmodelc_stage(
                         raise ValueError(f"{mlmodelc_dir.name}: {op_name} bias must be const")
                     check_blob(mil_blob_args(vars_by_name[b_var][3]), "val", f"{op_name}.bias", ("fp16",))
                 op_tiers[op_name] = tier
+                verified_linear_weight_vars.add(w_var)
                 tier_counts[tier.value] += 1
 
             # Depthwise conv MUST remain FP16 const (never quantized).
@@ -750,6 +752,14 @@ def _audit_cohere_mlmodelc_stage(
             m_args = mil_arg_vars(ops_by_name["enc_final_masked"][2])
             if "valid_mask" not in (m_args.get("x"), m_args.get("y")):
                 raise ValueError(f"{mlmodelc_dir.name}: enc_final_masked does not apply valid_mask")
+
+        # Eternal Law: zero non-layer constants (RoPE cos_tbl/sin_tbl mul_*_y, norms, biases) may be quantized.
+        for var_name, (prod_op, _op_name, _prod_args, _prod_attrs) in sorted(vars_by_name.items()):
+            if prod_op.startswith("constexpr_") and var_name not in verified_linear_weight_vars:
+                raise ValueError(
+                    f"{mlmodelc_dir.name}: non-layer constant {var_name!r} was quantized via {prod_op!r} "
+                    "(RoPE tables and non-layer constants must remain FP16 const)"
+                )
 
     size_bytes = sum(p.stat().st_size for p in mlmodelc_dir.rglob("*") if p.is_file())
     return {
@@ -1020,10 +1030,17 @@ def verify_cohere_bundle(
                 f"fp8_scales.safetensors not found in {bundle_path} or {bundle_path.parent} "
                 "(pass --fp8-scales <path> or --allow-missing-fp8-scales to explicitly opt out)"
             )
-        op_fp8_scales: dict[str, float] = {}
+        op_fp8_scales: dict[str, float | None] = {}
     else:
         raw_fp8 = _load_fp8_scales_safetensors(resolved_fp8_path)
-        op_fp8_scales = resolve_encoder_op_fp8_scales(cfg, raw_fp8, layer_start=0, layer_end=cfg.enc_layers)
+        op_fp8_scales = resolve_encoder_op_fp8_scales(
+            cfg,
+            raw_fp8,
+            layer_start=0,
+            layer_end=cfg.enc_layers,
+            require_complete=True,
+            include_unprofiled=True,
+        )
 
     mac_law_report = validate_encoder_op_precision_tiers(
         primary_op_tiers,
@@ -1363,6 +1380,7 @@ def run_cohere_pipeline(
                 precision=precision,
                 layer_start=0,
                 layer_end=audit.config.enc_layers,
+                require_complete_fp8=bool(fp8_scales),
             )
         n_fp16 = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.FP16)
         n_q8 = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.Q8_CHANNEL)

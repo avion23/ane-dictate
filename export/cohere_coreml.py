@@ -535,7 +535,13 @@ def run_sequential_cohere_gptq_w4(
             op = f"l{l_idx}_{suffix}"
             op_tiers[op] = q4_plan[op][0] if op in q4_plan else PrecisionTier.W4_LUT
     if fp8_scales:
-        resolved_fp8 = resolve_encoder_op_fp8_scales(cfg, fp8_scales, layer_start=0, layer_end=cfg.enc_layers)
+        resolved_fp8 = resolve_encoder_op_fp8_scales(
+            cfg,
+            fp8_scales,
+            layer_start=0,
+            layer_end=cfg.enc_layers,
+            include_unprofiled=True,
+        )
         validate_encoder_op_precision_tiers(op_tiers, resolved_fp8, precision="q4")
 
     res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
@@ -1136,6 +1142,81 @@ def build_stage_mil_program(
     )
 
 
+def audit_compressed_encoder_mil(
+    mlmodel,
+    cfg: CohereConfig,
+    *,
+    layer_start: int = 0,
+    layer_end: int | None = None,
+) -> dict[str, object]:
+    """Fail-closed audit asserting zero non-layer constants (`mul_*_y`, `cos_tbl`, `sin_tbl`, `l*_dw`) are quantized.
+
+    Every `constexpr_*` weight producer in the compressed MIL program must exclusively feed the `weight` input
+    of an allowlisted encoder linear conv op `l{i}_{suffix}` in `[layer_start, layer_end)`.
+    """
+    hi = cfg.enc_layers if layer_end is None else layer_end
+    allowed_linear_ops = frozenset(
+        f"l{i}_{suffix}"
+        for i in range(layer_start, hi)
+        for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+    )
+    ops = list(mlmodel._mil_program.functions["main"].operations)
+    violations: list[str] = []
+    quantized_linear_producers: dict[str, str] = {}
+
+    for op in ops:
+        if not op.op_type.startswith("constexpr_"):
+            continue
+        out_vars = list(op.outputs)
+        names_to_check = [n for n in (op.name, *(v.name for v in out_vars)) if n]
+        for nm in names_to_check:
+            lower = nm.lower()
+            if "cos_tbl" in lower or "sin_tbl" in lower or (lower.startswith("mul_") and "_y" in lower):
+                violations.append(
+                    f"non-layer constant {nm!r} quantized via {op.op_type}"
+                )
+        children_seen = 0
+        for out_var in out_vars:
+            for child in out_var.child_ops:
+                children_seen += 1
+                is_allowed_weight = (
+                    child.op_type == "conv"
+                    and child.name in allowed_linear_ops
+                    and child.inputs.get("weight") is out_var
+                )
+                if not is_allowed_weight:
+                    violations.append(
+                        f"{op.op_type}({op.name or out_var.name}) feeds non-allowlisted consumer "
+                        f"{child.op_type}({child.name!r})"
+                    )
+                else:
+                    quantized_linear_producers[str(child.name)] = str(op.op_type)
+        if children_seen == 0:
+            violations.append(f"dangling {op.op_type}({op.name!r}) with zero consumers")
+
+    for op in ops:
+        if op.op_type == "conv" and op.name and op.name.endswith("_dw"):
+            w_op = op.inputs["weight"].op
+            if w_op is None or w_op.op_type != "const":
+                violations.append(
+                    f"depthwise conv {op.name} weight must remain FP16 const, got "
+                    f"{w_op.op_type if w_op is not None else None!r}"
+                )
+
+    if violations:
+        raise ValueError(
+            "Compressed MIL non-layer quantization audit FAILED: " + "; ".join(violations[:8])
+        )
+
+    return {
+        "layer_start": layer_start,
+        "layer_end": hi,
+        "quantized_linear_ops": len(quantized_linear_producers),
+        "quantized_non_layer_ops": 0,
+        "op_producers": quantized_linear_producers,
+    }
+
+
 def compress_cohere_encoder(
     mlmodel,
     cfg: CohereConfig,
@@ -1151,6 +1232,10 @@ def compress_cohere_encoder(
     high-activation ops (`fp8_scale >= 150`) so ANE INT8 convs obey both the `|x_j| < 4096.0` (`2^12`, 16x
     pre-scale) per-element input ceiling and the `+-32,768` (`x127` pre-scale) MAC accumulator limit.
 
+    Uses `global_config=None` with an explicit allowlist of stage linear conv ops (`l{i}_{suffix}`) so non-layer
+    constants — including RoPE `cos_tbl`/`sin_tbl` (`mul_*_y_0`), depthwise convs (`l{i}_dw`), and RMSNorm gammas —
+    always remain untouched FP16 `const` tensors, verified fail-closed by `audit_compressed_encoder_mil`.
+
     When `pre_palettized_ops` is provided (from `--gptq-w4`), those ops extract their exact zero-loss 16-entry
     FP16 LUTs directly via `_exact_q4_lut_fn` rather than re-running activation-blind k-means.
 
@@ -1160,73 +1245,98 @@ def compress_cohere_encoder(
     import coremltools as ct
 
     hi = cfg.enc_layers if layer_end is None else layer_end
-    stage_layers = set(range(layer_start, hi))
-    dw_ops = {f"l{i}_dw": None for i in sorted(stage_layers)}
+    stage_linear_ops: tuple[str, ...] = tuple(
+        f"l{i}_{suffix}"
+        for i in range(layer_start, hi)
+        for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+    )
+    dw_op_names = frozenset(f"l{i}_dw" for i in range(layer_start, hi))
+    valid_all_linear_ops = _expected_encoder_linear_ops(cfg)
     fp16_ops = set(fp16_protected_ops) if fp16_protected_ops is not None else set()
+    q8_ops_raw = set(q8_protected_ops) if q8_protected_ops is not None else set()
+    pre_pal_ops = set(pre_palettized_ops) if pre_palettized_ops is not None else set()
+
     if precision == "q8":
-        if pre_palettized_ops:
+        if pre_pal_ops:
             raise ValueError("pre_palettized_ops is only valid when precision='q4'")
-        q8_exclusions: dict[str, object] = dict(dw_ops)
-        for op_name in fp16_ops:
-            q8_exclusions[op_name] = None
-        q_cfg = ct.optimize.coreml.OptimizationConfig(
-            global_config=ct.optimize.coreml.OpLinearQuantizerConfig(
-                mode="linear_symmetric",
-                dtype="int8",
-                granularity="per_channel",
-                weight_threshold=2048,
-            ),
-            op_name_configs=q8_exclusions,
+        unknown_ops = sorted(fp16_ops - valid_all_linear_ops)
+        if unknown_ops:
+            raise ValueError(f"fp16_protected_ops contains unknown Cohere linear op(s): {unknown_ops[:5]}")
+        q8_op_cfg = ct.optimize.coreml.OpLinearQuantizerConfig(
+            mode="linear_symmetric",
+            dtype="int8",
+            granularity="per_channel",
+            weight_threshold=2048,
         )
-        return ct.optimize.coreml.linear_quantize_weights(mlmodel, config=q_cfg)
+        q8_configs: dict[str, object] = {
+            op_name: q8_op_cfg for op_name in stage_linear_ops if op_name not in fp16_ops
+        }
+        if q8_configs:
+            q_cfg = ct.optimize.coreml.OptimizationConfig(
+                global_config=None,
+                op_name_configs=q8_configs,
+            )
+            compressed = ct.optimize.coreml.linear_quantize_weights(mlmodel, config=q_cfg)
+        else:
+            compressed = mlmodel
+        audit_compressed_encoder_mil(compressed, cfg, layer_start=layer_start, layer_end=hi)
+        return compressed
 
     if precision == "q4":
-        q8_ops = (set(q8_protected_ops) if q8_protected_ops is not None else set()) - fp16_ops
-        pal_exclusions: dict[str, object] = dict(dw_ops)
-        for op_name in q8_ops | fp16_ops:
-            pal_exclusions[op_name] = None
-        if pre_palettized_ops:
-            collision = sorted(set(pre_palettized_ops) & set(pal_exclusions))
+        q8_ops = q8_ops_raw - fp16_ops
+        if pre_pal_ops:
+            collision = sorted(pre_pal_ops & (fp16_ops | q8_ops | dw_op_names))
             if collision:
                 raise ValueError(
                     f"pre_palettized_ops collides with protected/dw ops: {collision[:5]}"
                 )
-            for op_name in sorted(pre_palettized_ops):
-                pal_exclusions[op_name] = ct.optimize.coreml.OpPalettizerConfig(
-                    mode="custom",
-                    lut_function=_exact_q4_lut_fn,
-                    granularity="per_grouped_channel",
-                    group_size=32,
-                    enable_per_channel_scale=False,
-                    weight_threshold=2048,
-                )
-        pal_cfg = ct.optimize.coreml.OptimizationConfig(
-            global_config=ct.optimize.coreml.OpPalettizerConfig(
-                nbits=4,
-                mode="kmeans",
-                granularity="per_grouped_channel",
-                group_size=32,
-                enable_per_channel_scale=False,
-                num_kmeans_workers=min(os.cpu_count() or 4, 8),
-                weight_threshold=2048,
-            ),
-            op_name_configs=pal_exclusions,
+        unknown_ops = sorted((fp16_ops | q8_ops_raw | pre_pal_ops) - valid_all_linear_ops)
+        if unknown_ops:
+            raise ValueError(f"Protected/pre-palettized ops contain unknown Cohere linear op(s): {unknown_ops[:5]}")
+        kmeans_cfg = ct.optimize.coreml.OpPalettizerConfig(
+            nbits=4,
+            mode="kmeans",
+            granularity="per_grouped_channel",
+            group_size=32,
+            enable_per_channel_scale=False,
+            num_kmeans_workers=min(os.cpu_count() or 4, 8),
+            weight_threshold=2048,
         )
-        try:
-            from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw
-            if getattr(_pw, "_compress_pool", None) is not None:
-                _pw._compress_pool.close()
-                _pw._compress_pool = None
-        except Exception:
-            pass
-        palettized = ct.optimize.coreml.palettize_weights(mlmodel, config=pal_cfg)
-        try:
-            from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw
-            if getattr(_pw, "_compress_pool", None) is not None:
-                _pw._compress_pool.close()
-                _pw._compress_pool = None
-        except Exception:
-            pass
+        custom_cfg = ct.optimize.coreml.OpPalettizerConfig(
+            mode="custom",
+            lut_function=_exact_q4_lut_fn,
+            granularity="per_grouped_channel",
+            group_size=32,
+            enable_per_channel_scale=False,
+            weight_threshold=2048,
+        )
+        pal_configs: dict[str, object] = {}
+        for op_name in stage_linear_ops:
+            if op_name in fp16_ops or op_name in q8_ops:
+                continue
+            pal_configs[op_name] = custom_cfg if op_name in pre_pal_ops else kmeans_cfg
+        if pal_configs:
+            pal_cfg = ct.optimize.coreml.OptimizationConfig(
+                global_config=None,
+                op_name_configs=pal_configs,
+            )
+            try:
+                from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw
+                if getattr(_pw, "_compress_pool", None) is not None:
+                    _pw._compress_pool.close()
+                    _pw._compress_pool = None
+            except Exception:
+                pass
+            palettized = ct.optimize.coreml.palettize_weights(mlmodel, config=pal_cfg)
+            try:
+                from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw
+                if getattr(_pw, "_compress_pool", None) is not None:
+                    _pw._compress_pool.close()
+                    _pw._compress_pool = None
+            except Exception:
+                pass
+        else:
+            palettized = mlmodel
         q8_promote = {
             op_name: ct.optimize.coreml.OpLinearQuantizerConfig(
                 mode="linear_symmetric",
@@ -1234,12 +1344,16 @@ def compress_cohere_encoder(
                 granularity="per_channel",
                 weight_threshold=2048,
             )
-            for op_name in q8_ops
+            for op_name in stage_linear_ops
+            if op_name in q8_ops
         }
-        if not q8_promote:
-            return palettized
-        q8_cfg = ct.optimize.coreml.OptimizationConfig(global_config=None, op_name_configs=q8_promote)
-        return ct.optimize.coreml.linear_quantize_weights(palettized, config=q8_cfg)
+        if q8_promote:
+            q8_cfg = ct.optimize.coreml.OptimizationConfig(global_config=None, op_name_configs=q8_promote)
+            compressed = ct.optimize.coreml.linear_quantize_weights(palettized, config=q8_cfg)
+        else:
+            compressed = palettized
+        audit_compressed_encoder_mil(compressed, cfg, layer_start=layer_start, layer_end=hi)
+        return compressed
 
     raise ValueError(f"Unsupported precision {precision!r}")
 
@@ -1519,8 +1633,15 @@ def export_cohere_bundle(
     cpu_head_bytes = (out_dir / "cpu_head.safetensors").stat().st_size
 
     q4_plan = build_encoder_q4_protection_plan(
-        cfg, weights, fp8_scales, precision=precision, layer_start=0, layer_end=cfg.enc_layers
+        cfg,
+        weights,
+        fp8_scales,
+        precision=precision,
+        layer_start=0,
+        layer_end=cfg.enc_layers,
+        require_complete_fp8=bool(fp8_scales),
     )
+    unprofiled_fp8_ops: list[str] = []
     if fp8_scales:
         default_tier = PrecisionTier.W4_LUT if precision == "q4" else PrecisionTier.Q8_CHANNEL
         op_tiers = {
@@ -1530,11 +1651,16 @@ def export_cohere_bundle(
             for l_idx in range(cfg.enc_layers)
             for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
         }
-        validate_encoder_op_precision_tiers(
-            op_tiers,
-            resolve_encoder_op_fp8_scales(cfg, fp8_scales, layer_start=0, layer_end=cfg.enc_layers),
-            precision=precision,
+        resolved_fp8 = resolve_encoder_op_fp8_scales(
+            cfg,
+            fp8_scales,
+            layer_start=0,
+            layer_end=cfg.enc_layers,
+            require_complete=True,
+            include_unprofiled=True,
         )
+        mac_audit = validate_encoder_op_precision_tiers(op_tiers, resolved_fp8, precision=precision)
+        unprofiled_fp8_ops = list(mac_audit["unprofiled_fp8_ops"])
 
     override_linear_ops: dict[str, np.ndarray] | None = None
     override_biases: dict[str, np.ndarray] | None = None
@@ -1594,6 +1720,7 @@ def export_cohere_bundle(
         "ane_residual_scale": cohere_ane_residual_scale(cfg),
         "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
         "fp8_scales_loaded": len(fp8_scales),
+        "unprofiled_fp8_ops": unprofiled_fp8_ops,
         "q4_protected_ops": {op: f"{tier.value}:{reason}" for op, (tier, reason) in q4_plan.items()},
         "control_token_vitality": vitality,
         "enc_layers": cfg.enc_layers,
