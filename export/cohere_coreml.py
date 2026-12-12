@@ -41,6 +41,7 @@ from ane_weights.cohere.spec import (  # noqa: E402
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
     COHERE_SUPPORTED_LANGUAGES,
+    SWIGLU_DOWN_GAUGE,
     CohereConfig,
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
@@ -493,12 +494,12 @@ def run_sequential_cohere_gptq_w4(
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, object]]:
     """Streaming per-layer moment-native Sigma_X-GPTQ W4 solver for Cohere `W4_LUT` encoder ops.
 
-    Matches deployed ANE `res_scale`, `qk_subnormal_lift_scale`, lifted FP16 `RMSNorm` epsilon, FP16-rounded
-    biases, and peak-guarded `RMSNorm` (`enc_layers >= 48`). Strictly preserves `FP16` and `Q8_CHANNEL`
-    (`fp8 < 150`) protected ops, uses activation-ordered (`actorder=True`) column permutation and uncentered
-    second-moment `S = E[x x^T]` by default so massive-activation sink directions are protected directly in
-    `W_q` without brittle OOD static bias shifts, and bounds transient RAM to one clip + one `[in_c, in_c]`
-    Hessian at a time.
+    Matches deployed ANE `res_scale`, `SWIGLU_DOWN_GAUGE`, `qk_subnormal_lift_scale`, lifted FP16 `RMSNorm`
+    epsilon, FP16-rounded biases, and peak-guarded `RMSNorm` (`enc_layers >= 48`). Strictly preserves `FP16` and
+    `Q8_CHANNEL` (`fp8 < 150`) protected ops, uses activation-ordered (`actorder=True`) column permutation and
+    uncentered second-moment `S = E[x x^T]` by default so massive-activation sink directions are protected
+    directly in `W_q` without brittle OOD static bias shifts, and bounds transient RAM to one clip + one
+    `[in_c, in_c]` Hessian at a time.
     """
     from ane_weights.cohere.healing import solve_moment_gptq_w4
     from ane_weights.gptq import centered_covariance, gptq_bias_correction
@@ -540,7 +541,9 @@ def run_sequential_cohere_gptq_w4(
     res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     eps_f16 = float(np.float16(max(lifted_eps, 9.536743e-7)))
     guarded = (cfg.enc_layers >= 48) if use_peak_guard is None else bool(use_peak_guard)
+    inv_swiglu_gauge = np.float32(1.0 / SWIGLU_DOWN_GAUGE)
     ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
+    ff_down_weight_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
     att_res_scale = float(res_scale)
     conv_res_scale = float(res_scale)
     inv_sqrt_d = 1.0 / math.sqrt(cfg.enc_head_dim)
@@ -641,14 +644,14 @@ def run_sequential_cohere_gptq_w4(
         w_gu_q, b_gu_q = _solve_op(op_gu, gu_w, gu_b, hess_gu)
         del hess_gu
 
-        down_w = weights[p + f"{ff_key}.down_proj.weight"] * ff_res_scale
+        down_w = weights[p + f"{ff_key}.down_proj.weight"] * ff_down_weight_scale
         down_b = weights[p + f"{ff_key}.down_proj.bias"] * ff_res_scale
         hess_down = StreamingHessian(cfg.enc_ffn) if op_tiers[op_down] is PrecisionTier.W4_LUT else None
         if hess_down is not None:
             for hc in h_clips:
                 n_in = cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded)
                 gu = _linear(n_in, w_gu_q, b_gu_q)
-                mid = _silu_np(gu[:, : cfg.enc_ffn]) * gu[:, cfg.enc_ffn :]
+                mid = _silu_np(gu[:, : cfg.enc_ffn]) * (gu[:, cfg.enc_ffn :] * inv_swiglu_gauge)
                 hess_down.update(mid)
         w_down_q, b_down_q = _solve_op(op_down, down_w, down_b, hess_down)
         del hess_down
@@ -656,7 +659,7 @@ def run_sequential_cohere_gptq_w4(
         for idx, hc in enumerate(h_clips):
             n_in = cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded)
             gu = _linear(n_in, w_gu_q, b_gu_q)
-            mid = _silu_np(gu[:, : cfg.enc_ffn]) * gu[:, cfg.enc_ffn :]
+            mid = _silu_np(gu[:, : cfg.enc_ffn]) * (gu[:, cfg.enc_ffn :] * inv_swiglu_gauge)
             h_clips[idx] = (hc.astype(np.float64) + _linear(mid, w_down_q, b_down_q).astype(np.float64)).astype(
                 np.float32
             )
@@ -792,6 +795,7 @@ def run_sequential_cohere_gptq_w4(
         "bias_correction": bool(bias_correction),
         "used_peak_guard": guarded,
         "res_scale": float(res_scale),
+        "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
         "eps_f16": float(eps_f16),
         "mean_mse_gptq": mean_mse_gptq,
         "mean_mse_rtn": mean_mse_rtn,
@@ -817,9 +821,18 @@ def build_stage_mil_program(
     """Builds a CoreML MIL FP16 program for `layers[layer_start:layer_end]` in 4D `[1, C, 1, T]` ANE layout.
 
     Applies `ane_rmsnorm_exponent_gauge` consistently across the residual stream: when `x` enters scaled by
-    `res_scale = cfg.residual_stream_scale` (64.0), every residual-entering projection (`ff1_down`, `att_out`,
-    `pw2`, `ff2_down`) is scaled by `res_scale`, lifting `RMSNorm` epsilon from `2^-32` to `2^-20` while
-    `enc_final_norm` automatically normalizes `enc_final` back to the exact `O(1)` unscaled gauge.
+    `res_scale = cohere_ane_residual_scale(cfg)` (`2.0` on 48L 2.0B, `64.0` on 24L Nano), every residual-entering
+    projection (`ff1_down`, `att_out`, `pw2`, `ff2_down`) is scaled by `res_scale`, lifting `RMSNorm` epsilon from
+    `2^-32` into FP16 normal range while `enc_final_norm` automatically normalizes `enc_final` back to the exact
+    `O(1)` unscaled gauge.
+
+    Also applies the exact power-of-two `SWIGLU_DOWN_GAUGE` (`16.0`, `inv = 0.0625 = 2^-4`) to both SwiGLU
+    subblocks (`ff1` and `ff2`): `u` is pre-scaled by `1 / 16` before `silu(g) * u` and `down_proj.weight` is
+    multiplied by `ff_res_scale * 16` (leaving `down_proj.bias * ff_res_scale` unchanged). Because ANE's INT8
+    `constexpr_blockwise_shift_scale` conv datapath applies a `2^4 = 16x` input pre-scale before the MAC
+    (`4096 * 16 = 65,536 -> FP16 Inf`), any individual activation `|x_j| >= 4096.0` (`2^12`) poisons every
+    output channel with `q[i, j] != 0` to `+-Inf` even when `fp8_scales` underestimates peak spikes; this gauge
+    keeps `|mid| <= 4094` up to `|silu(g) * u| <= 65,504` (`FP16_MAX`) with zero FP16 mantissa rounding.
     """
     import coremltools as ct
     from coremltools.converters.mil import Builder as mb
@@ -828,7 +841,9 @@ def build_stage_mil_program(
     res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     eps_f16 = np.float16(max(lifted_eps, 9.536743e-7))
     inv_sqrt_d = np.float16(1.0 / math.sqrt(cfg.enc_head_dim))
+    inv_swiglu_gauge = np.float16(1.0 / SWIGLU_DOWN_GAUGE)
     ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
+    ff_down_weight_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
     att_res_scale = float(res_scale)
     conv_res_scale = float(res_scale)
     cos_tbl, sin_tbl = rope_cos_sin_tables(t_frames, cfg.enc_head_dim, cfg.rope_theta)
@@ -937,10 +952,15 @@ def build_stage_mil_program(
             gu1 = mb.conv(x=n1, weight=gu1_w, bias=gu1_b, name=f"l{l_idx}_ff1_gu")
             g1 = mb.slice_by_index(x=gu1, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
             u1 = mb.slice_by_index(x=gu1, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
+            mid1 = mb.mul(
+                x=mb.silu(x=g1),
+                y=mb.mul(x=u1, y=inv_swiglu_gauge, name=f"l{l_idx}_ff1_u_gauge"),
+                name=f"l{l_idx}_ff1_mid",
+            )
             d1 = mb.conv(
-                x=mb.mul(x=mb.silu(x=g1), y=u1),
+                x=mid1,
                 weight=resolve_weight_4d(
-                    f"l{l_idx}_ff1_down", weights[p + "feed_forward1.down_proj.weight"] * ff_res_scale
+                    f"l{l_idx}_ff1_down", weights[p + "feed_forward1.down_proj.weight"] * ff_down_weight_scale
                 ),
                 bias=resolve_bias_1d(f"l{l_idx}_ff1_down", weights[p + "feed_forward1.down_proj.bias"] * ff_res_scale),
                 name=f"l{l_idx}_ff1_down",
@@ -1058,10 +1078,15 @@ def build_stage_mil_program(
             gu2 = mb.conv(x=n2, weight=gu2_w, bias=gu2_b, name=f"l{l_idx}_ff2_gu")
             g2 = mb.slice_by_index(x=gu2, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
             u2 = mb.slice_by_index(x=gu2, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
+            mid2 = mb.mul(
+                x=mb.silu(x=g2),
+                y=mb.mul(x=u2, y=inv_swiglu_gauge, name=f"l{l_idx}_ff2_u_gauge"),
+                name=f"l{l_idx}_ff2_mid",
+            )
             d2 = mb.conv(
-                x=mb.mul(x=mb.silu(x=g2), y=u2),
+                x=mid2,
                 weight=resolve_weight_4d(
-                    f"l{l_idx}_ff2_down", weights[p + "feed_forward2.down_proj.weight"] * ff_res_scale
+                    f"l{l_idx}_ff2_down", weights[p + "feed_forward2.down_proj.weight"] * ff_down_weight_scale
                 ),
                 bias=resolve_bias_1d(f"l{l_idx}_ff2_down", weights[p + "feed_forward2.down_proj.bias"] * ff_res_scale),
                 name=f"l{l_idx}_ff2_down",
@@ -1123,7 +1148,8 @@ def compress_cohere_encoder(
     pre_palettized_ops: set[str] | None = None,
 ):
     """Applies W4 group-32 palettization to general body ops, Q8 to low-activation protected ops, and FP16 to
-    high-activation ops (`fp8_scale >= 150`) so ANE INT8 x127 MAC accumulators never saturate +-32,768.
+    high-activation ops (`fp8_scale >= 150`) so ANE INT8 convs obey both the `|x_j| < 4096.0` (`2^12`, 16x
+    pre-scale) per-element input ceiling and the `+-32,768` (`x127` pre-scale) MAC accumulator limit.
 
     When `pre_palettized_ops` is provided (from `--gptq-w4`), those ops extract their exact zero-loss 16-entry
     FP16 LUTs directly via `_exact_q4_lut_fn` rather than re-running activation-blind k-means.
@@ -1566,6 +1592,7 @@ def export_cohere_bundle(
         "cpu_head_schema": "cohere_cpu_head_v2",
         "cpu_head_bytes": cpu_head_bytes,
         "ane_residual_scale": cohere_ane_residual_scale(cfg),
+        "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
         "fp8_scales_loaded": len(fp8_scales),
         "q4_protected_ops": {op: f"{tier.value}:{reason}" for op, (tier, reason) in q4_plan.items()},
         "control_token_vitality": vitality,
