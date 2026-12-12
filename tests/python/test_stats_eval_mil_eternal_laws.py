@@ -1,0 +1,589 @@
+"""Executable eternal-law regression tests covering statistical gates, BCa ties, ASR metrics, MIL audit & GPTQ."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import struct
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+from safetensors.numpy import load_file, save_file
+
+from ane_weights import asr_metrics as am
+from ane_weights import statistics as st
+from ane_weights.cohere.healing import solve_moment_gptq_w4, teacher_student_kl_loss
+from ane_weights.cohere.pipeline import _run_quality_and_bench_gates, verify_cohere_bundle
+from ane_weights.cohere.spec import CohereConfig, _top1_singular_energy_ratio
+from ane_weights.eval import compare as eval_compare
+from ane_weights.eval import health_gates as hg_mod
+from ane_weights.eval import quality as eval_quality
+from ane_weights.gptq import centered_covariance, cholesky_hessian_inv_upper, weighted_kmeans_1d_fp16
+from ane_weights.mil_audit import audit_coreml_bundle_mil
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_cohere_exporter():
+    script = REPO_ROOT / "export" / "cohere_coreml.py"
+    spec = importlib.util.spec_from_file_location("cohere_coreml_eternal_test", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_pipeline_test_module():
+    path = Path(__file__).resolve().parent / "test_cohere_pipeline.py"
+    spec = importlib.util.spec_from_file_location("test_cohere_pipeline_eternal_helper", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# --- 1. Statistical primitives: BCa exact ties, NI duality, p90 inverted_cdf, cluster resampling & calibration ---
+
+
+def test_bca_exact_rational_ties_and_non_inferiority_duality() -> None:
+    r1 = st.paired_ratio_bootstrap([1, 1], [103, 103], [2, 1], [103, 103], n_resamples=2000, seed=20261218)
+    assert r1["ci_bca"] == pytest.approx([0.0, 100.0 / 103.0], rel=0.0, abs=1e-12)
+    ni1 = st.tost_non_inferiority(r1, margin=0.50, higher_is_better=False, alpha=0.05)
+    assert ni1["passed"] is False and ni1["method"] == "bca"
+
+    for alpha in (0.01, 0.05, 0.10):
+        for margin in (0.40, 0.50, 0.80, 1.10):
+            res = st.tost_non_inferiority(r1, margin=margin, higher_is_better=False, alpha=alpha)
+            assert res["passed"] == (res["confidence_bound"] < margin)
+            assert res["passed"] == (res["p_non_inferior"] < alpha)
+
+    r2 = st.paired_ratio_bootstrap([1, 1], [3, 3], [0, 1], [3, 3], n_resamples=2000, seed=20261208)
+    assert r2["ci_bca"] == pytest.approx([-100.0 / 3.0, 0.0], rel=0.0, abs=1e-12)
+    assert r2["p_value"] == pytest.approx(1.0)
+
+    r_single = st.paired_ratio_bootstrap([0], [1], [0], [1], n_resamples=200)
+    assert r_single["inference_available"] is False
+    ni_single = st.tost_non_inferiority(r_single, margin=0.50)
+    assert ni_single["passed"] is False and ni_single["method"] == "unavailable"
+
+    r_loo_bad = st.paired_ratio_bootstrap([0, 1], [0, 1], [1, 0], [1, 0], n_resamples=400)
+    assert r_loo_bad["inference_available"] is False
+    assert r_loo_bad["ci_bca"] == [None, None]
+    assert st.tost_non_inferiority(r_loo_bad, margin=0.50)["passed"] is False
+
+
+def test_paired_latency_p90_inverted_cdf_and_cluster_permutation() -> None:
+    r = st.paired_latency_test([[0] * 10], [[0] * 9 + [100]], n_resamples=200)
+    p90 = r["p90_ms"]
+    assert p90["delta"] == 0.0
+    assert p90["ci_percentile"] == [0.0, 0.0]
+    assert p90["inference_available"] is False
+    assert st.tost_non_inferiority(p90, margin=5.0, higher_is_better=False)["passed"] is False
+
+    lags_a = [[100.0] * 5 + [200.0] * 5 for _ in range(4)]
+    lags_b = [[105.0] * 5 + [240.0] * 5 for _ in range(4)]
+    res = st.paired_latency_test(lags_a, lags_b, n_resamples=500, seed=17)
+    assert res["p90_ms"]["inference_available"] is True
+    assert res["p90_ms"]["ci_percentile"][0] <= res["p90_ms"]["delta"] <= res["p90_ms"]["ci_percentile"][1]
+    assert res["p90_ms"]["sign_flip_exact"] is True
+
+
+def test_cluster_ids_replication_invariance_ratio_and_sign_flip() -> None:
+    na = np.array([0.0, 1.0, 0.0, 2.0, 1.0, 0.0], dtype=np.float64)
+    da = np.array([10.0, 12.0, 8.0, 15.0, 10.0, 9.0], dtype=np.float64)
+    nb = np.array([0.0, 2.0, 1.0, 3.0, 1.0, 1.0], dtype=np.float64)
+    cids = ["s0", "s1", "s2", "s3", "s4", "s5"]
+
+    base_boot = st.paired_ratio_bootstrap(na, da, nb, da, cluster_ids=cids, n_resamples=1000, seed=99)
+    rep_boot = st.paired_ratio_bootstrap(
+        np.repeat(na, 5), np.repeat(da, 5), np.repeat(nb, 5), np.repeat(da, 5),
+        cluster_ids=np.repeat(cids, 5).tolist(),
+        n_resamples=1000,
+        seed=99,
+    )
+    assert rep_boot["independent_clusters"] == base_boot["independent_clusters"] == 6
+    assert rep_boot["delta"] == pytest.approx(base_boot["delta"])
+    assert rep_boot["se"] == pytest.approx(base_boot["se"])
+    assert rep_boot["ci_bca"] == pytest.approx(base_boot["ci_bca"])
+    assert rep_boot["p_value"] == pytest.approx(base_boot["p_value"])
+
+    diffs = nb - na
+    base_sf = st.paired_sign_flip_test(diffs, cluster_ids=cids)
+    rep_sf = st.paired_sign_flip_test(np.repeat(diffs, 5), cluster_ids=np.repeat(cids, 5).tolist())
+    assert rep_sf["independent_clusters"] == 6
+    assert rep_sf["p_value"] == pytest.approx(base_sf["p_value"])
+
+    mde_1 = st.minimum_detectable_effect(na, da, nb, da, cluster_ids=cids)
+    mde_5 = st.minimum_detectable_effect(
+        np.repeat(na, 5), np.repeat(da, 5), np.repeat(nb, 5), np.repeat(da, 5),
+        cluster_ids=np.repeat(cids, 5).tolist(),
+    )
+    assert mde_5["mde"] == pytest.approx(mde_1["mde"])
+    assert mde_5["se"] == pytest.approx(mde_1["se"])
+
+
+def test_calibration_aurc_ties_and_threshold_replay_safety() -> None:
+    confs_const = [0.5] * 50
+    hits_1 = [True] * 25 + [False] * 25
+    hits_2 = [False] * 25 + [True] * 25
+    cal_1 = st.calibration_diagnostics(confs_const, hits_1)
+    cal_2 = st.calibration_diagnostics(confs_const, hits_2)
+    assert cal_1["aurc"] == pytest.approx(0.5, abs=1e-5)
+    assert cal_2["aurc"] == pytest.approx(0.5, abs=1e-5)
+
+    c = np.array([0.90004] * 60 + [0.90001] * 40)
+    ok = np.array([True] * 60 + [False] * 40)
+    cal = st.calibration_diagnostics(c, ok, target_risk=0.02)
+    tau = cal["recommended_fast_confidence"]
+    if tau is not None:
+        chosen = c >= tau
+        assert float(np.mean(~ok[chosen])) <= 0.02
+
+
+def test_large_corpus_mcnemar_and_sign_test_never_overflow() -> None:
+    assert am.sign_test_p_value(600, 600) == pytest.approx(1.0)
+    assert am.sign_test_p_value(600, 500) < 0.01
+
+    mc = st.exact_mcnemar_test([False, True] * 600, [True, False] * 600)
+    assert mc["exact_p_value"] == pytest.approx(1.0)
+    assert 0.0 <= mc["mid_p_value"] <= 1.0
+
+
+# --- 2. ASR metrics, Unicode normalization, rescoring parity & compare gates ---
+
+
+def test_lang_vs_language_rescore_parity_and_quality_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row_in = {"wav": "/t/d.wav", "text": "Das ist gut.", "eval_count": 1, "encoder_ms": 5.0, "total_ms": 8.0,
+              "audio_s": 1.0, "duty_pct": 0.5}
+    s_lang = am.score_row({"category": "de", "wav": "/t/d.wav", "ref": "Das ist gut, 250 €.", "lang": "de"}, row_in)
+    s_language = am.score_row(
+        {"category": "de", "wav": "/t/d.wav", "ref": "Das ist gut, 250 €.", "language": "de"}, row_in
+    )
+    assert s_lang["norm_wer_pct"] == s_language["norm_wer_pct"]
+    assert s_lang["language"] == s_language["language"] == "de"
+
+    re_lang = eval_compare._refresh_item_metrics(s_lang)
+    re_language = eval_compare._refresh_item_metrics(s_language)
+    assert re_lang["norm_wer_pct"] == re_language["norm_wer_pct"]
+    assert (
+        eval_quality._rescored([s_lang])[0]["norm_wer_pct"]
+        == eval_quality._rescored([s_language])[0]["norm_wer_pct"]
+    )
+
+    # Mock `synthesize_say` + `human_entries` to verify language propagation onto noise/reverb/SNR derivatives.
+    synth_wav = tmp_path / "src.wav"
+    audio_samples = np.full(16000, 0.1, dtype=np.float32)
+    monkeypatch.setattr(eval_quality, "synthesize_say", lambda _txt, _p, _v: audio_samples)
+    monkeypatch.setattr(eval_quality, "trim_edges", lambda x: x)
+    monkeypatch.setattr(
+        eval_quality,
+        "human_entries",
+        lambda _h: [({"id": "h0", "wav": str(synth_wav), "ref": "Hallo Welt.", "language": "de"}, synth_wav)],
+    )
+    monkeypatch.setattr(eval_quality, "read_wav_f32", lambda _p: audio_samples)
+    suite = eval_quality.build_suite(tmp_path / "suite", tmp_path, snr_sweep=True)
+    derived_human = [
+        it
+        for it in suite
+        if it["category"] in ("noisy_snr12_dc", "reverb_rt60_450ms", "snr_m5db") and it["name"] == "h0"
+    ]
+    assert len(derived_human) == 3
+    assert all(it.get("language") == "de" for it in derived_human)
+
+
+def test_unicode_cjk_arabic_nfd_and_mixed_empty_ref_summarize() -> None:
+    assert am.normalize_open_asr_words("が ぱ カ\u3099 ﾊ\u309a", language="ja") == ["が", "ぱ", "ガ", "パ"]
+    assert am.normalize_asr_words("عَلَم عَلَمٌ", language="ar") == ["عَلَم", "عَلَمٌ"]
+    assert am.normalize_words("عَلَم") == ["عَلَم"]
+    assert (
+        am.normalize_asr_words("e\u0301cole", language="fr")
+        == am.normalize_asr_words("école", language="fr")
+        == ["école"]
+    )
+
+    # Mixed speech and empty-ref utterances in one category isolate WER from non-speech hallucinations cleanly.
+    rows = [
+        am.score_row(
+            {"category": "mixed", "wav": "/t/1.wav", "ref": "hello world"},
+            {
+                "wav": "/t/1.wav",
+                "text": "hello world",
+                "eval_count": 1,
+                "encoder_ms": 5.0,
+                "total_ms": 6.0,
+                "audio_s": 1.0,
+                "duty_pct": 0.5,
+            },
+        ),
+        am.score_row(
+            {"category": "mixed", "wav": "/t/2.wav", "ref": ""},
+            {
+                "wav": "/t/2.wav",
+                "text": "uh phantom words",
+                "eval_count": 1,
+                "encoder_ms": 5.0,
+                "total_ms": 6.0,
+                "audio_s": 1.0,
+                "duty_pct": 0.5,
+            },
+        ),
+    ]
+    summary = am.summarize(rows)
+    assert summary["normalized_speech_wer_pct"] == 0.0
+    assert summary["nonspeech_hallucinated_words"] == 3
+
+    assert hg_mod._word_error_pct([""], ["hallucination"]) is None
+    assert (
+        hg_mod.evaluate_gate_metrics(
+            clean_wer_by_lang={"en": None},
+            cafe_live_wer_pct=1.0,
+            cafe_blank_blackouts=0,
+            multipiece_missing_clauses=0,
+            nonspeech_words=0,
+            batch_rtf=0.1,
+            sticky_inf_events=None,
+        )["passed"]
+        is False
+    )
+    assert (
+        hg_mod.evaluate_gate_metrics(
+            clean_wer_by_lang={"en": 1.0},
+            cafe_live_wer_pct=None,
+            cafe_blank_blackouts=0,
+            multipiece_missing_clauses=0,
+            nonspeech_words=0,
+            batch_rtf=0.1,
+            sticky_inf_events=None,
+        )["passed"]
+        is False
+    )
+
+
+def test_eval_compare_eternal_laws_missing_metrics_protected_slices_and_symmetry() -> None:
+    # 1. Missing candidate latency flips PASS -> FAIL.
+    base_lat = [
+        {"id": str(i), "category": "clean", "ref": "a", "hyp": "a", "commit_lags_ms": [20.0]} for i in range(20)
+    ]
+    cand_drop = [{**r, "commit_lags_ms": []} for r in base_lat]
+    rep_drop = eval_compare.compare_scored_items(base_lat, cand_drop, n_resamples=400)
+    assert rep_drop["gate"]["passed"] is False
+    assert rep_drop["gate"]["latency_measurements_complete"] is False
+
+    # 1b. Tail latency (p90_ms) regression alone fails gate while mean lag delta stays within mean margin.
+    base_tail = [
+        {"id": str(i), "category": "clean", "ref": "a", "hyp": "a", "commit_lags_ms": [10.0] * 8 + [15.0] * 2}
+        for i in range(10)
+    ]
+    cand_tail = [
+        {"id": str(i), "category": "clean", "ref": "a", "hyp": "a", "commit_lags_ms": [10.0] * 8 + [120.0] * 2}
+        for i in range(10)
+    ]
+    rep_tail = eval_compare.compare_scored_items(
+        base_tail, cand_tail, max_lag_margin_ms=25.0, n_resamples=400
+    )
+    assert rep_tail["gate"]["mean_lag_non_inferiority"]["passed"] is True
+    assert rep_tail["gate"]["p90_lag_non_inferiority"]["passed"] is False
+    assert rep_tail["gate"]["passed"] is False
+
+    # 2. Protected severe-noise slice regression (N=1) blocks overall gate even if clean improves 100% -> 0%.
+    clean_a = [{"id": f"c{i}", "category": "clean", "ref": "a", "hyp": "b"} for i in range(19)]
+    clean_b = [{"id": f"c{i}", "category": "clean", "ref": "a", "hyp": "a"} for i in range(19)]
+    sev_a = [{"id": "s0", "category": "snr_m5db", "ref": "a", "hyp": "a"}]
+    sev_b = [{"id": "s0", "category": "snr_m5db", "ref": "a", "hyp": "b"}]
+    rep_prot = eval_compare.compare_scored_items(clean_a + sev_a, clean_b + sev_b, n_resamples=400)
+    assert rep_prot["gate"]["passed"] is False
+    assert rep_prot["gate"]["protected_slices_ok"] is False
+
+    # 3. Missing candidate calibration ECE, ECE regression, or punct regression fails gate.
+    confs_a = [
+        {
+            "id": f"k{i}",
+            "category": "clean",
+            "ref": "hello, world?",
+            "hyp": "hello, world?",
+            "scored_word_confs": [0.98, 0.98],
+            "scored_word_hits": [True, True],
+        }
+        for i in range(6)
+    ]
+    confs_b_no_cal = [{k: v for k, v in r.items() if not k.startswith("scored_word_")} for r in confs_a]
+    assert eval_compare.compare_scored_items(confs_a, confs_b_no_cal, n_resamples=300)["gate"]["passed"] is False
+    confs_b_bad_ece = [{**r, "scored_word_confs": [0.55, 0.55]} for r in confs_a]
+    rep_bad_ece = eval_compare.compare_scored_items(confs_a, confs_b_bad_ece, n_resamples=300)
+    assert rep_bad_ece["gate"]["ece_gate"]["passed"] is False and rep_bad_ece["gate"]["passed"] is False
+    confs_b_no_punct = [{**r, "hyp": "hello world"} for r in confs_a]
+    rep_no_punct = eval_compare.compare_scored_items(
+        confs_a, confs_b_no_punct, max_norm_wer_margin_pct=5.0, n_resamples=300
+    )
+    assert rep_no_punct["gate"]["aligned_punct_f1_non_inferiority"]["passed"] is False
+    assert rep_no_punct["gate"]["passed"] is False
+
+    # 4. Pure non-speech comparisons execute cleanly without crashing.
+    ns_rep = eval_compare.compare_scored_items(
+        [{"id": "n0", "category": "nonspeech_disturbances", "ref": "", "hyp": ""}],
+        [{"id": "n0", "category": "nonspeech_disturbances", "ref": "", "hyp": ""}],
+        n_resamples=200,
+    )
+    assert ns_rep["gate"]["passed"] is False
+    assert "Gate: FAIL" in eval_compare.format_comparison_markdown(ns_rep)
+
+    # 5. Row-shuffled canonical sorting guarantees exact anti-symmetry CI(A-B) == -CI(B-A).
+    pair_a = [
+        {
+            "id": f"x{i}",
+            "category": "clean",
+            "ref": "one two three",
+            "hyp": "one two four" if i % 3 == 0 else "one two three",
+        }
+        for i in range(10)
+    ]
+    pair_b = [
+        {
+            "id": f"x{i}",
+            "category": "clean",
+            "ref": "one two three",
+            "hyp": "one nine four" if i % 4 == 0 else "one two three",
+        }
+        for i in range(10)
+    ]
+    ab = eval_compare.compare_scored_items(pair_a, pair_b, n_resamples=500, seed=777)
+    ba = eval_compare.compare_scored_items(list(reversed(pair_b)), list(reversed(pair_a)), n_resamples=500, seed=777)
+    assert ab["metrics"]["norm_wer_pct"]["delta"] == pytest.approx(-ba["metrics"]["norm_wer_pct"]["delta"], abs=1e-12)
+    assert ab["metrics"]["norm_wer_pct"]["ci_bca"] == pytest.approx(
+        [-ba["metrics"]["norm_wer_pct"]["ci_bca"][1], -ba["metrics"]["norm_wer_pct"]["ci_bca"][0]], abs=1e-12
+    )
+
+    # 6. Rejects mismatched ref text (same word count), language mismatch, audio hash mismatch, and missing clip id.
+    with pytest.raises(ValueError, match="Reference text mismatch"):
+        eval_compare.compare_scored_items(
+            [{"id": "1", "category": "c", "ref": "one two", "hyp": "one two"}],
+            [{"id": "1", "category": "c", "ref": "one three", "hyp": "one three"}],
+            n_resamples=200,
+        )
+    with pytest.raises(ValueError, match="Language mismatch"):
+        eval_compare.compare_scored_items(
+            [{"id": "1", "category": "c", "language": "de", "ref": "hallo", "hyp": "hallo"}],
+            [{"id": "1", "category": "c", "language": "fr", "ref": "hallo", "hyp": "hallo"}],
+            n_resamples=200,
+        )
+    with pytest.raises(ValueError, match="Audio hash mismatch"):
+        eval_compare.compare_scored_items(
+            [{"id": "1", "category": "c", "wav_sha256": "aaa", "ref": "hi", "hyp": "hi"}],
+            [{"id": "1", "category": "c", "wav_sha256": "bbb", "ref": "hi", "hyp": "hi"}],
+            n_resamples=200,
+        )
+    with pytest.raises(ValueError, match="missing clip identifier"):
+        eval_compare.compare_scored_items([{"ref": "hi", "hyp": "hi"}], [{"ref": "hi", "hyp": "hi"}], n_resamples=200)
+
+
+# --- 3. MIL audit, Matrix8 bounds, SwiGLU gauge enforcement, GPTQ PSD & Q8 parity ---
+
+
+def test_mil_audit_matrix8_swiglu_gauge_and_bundle_verify_fail_closed(tmp_path: Path) -> None:
+    pt = _load_pipeline_test_module()
+    b_ok = pt._make_synthetic_cohere_bundle(tmp_path / "ok_bundle", precision="q4", buckets=(16,))
+
+    # 1. Static MIL auditor reports sticky_inf_count=None (unmeasured), not false 0.
+    static_audit = audit_coreml_bundle_mil(b_ok)
+    assert static_audit["sticky_inf_count"] is None
+    assert static_audit["sticky_inf_measured"] is False
+
+    # 2. Ungauged bundle fails by default unless allow_legacy_ungauged=True.
+    b_ungauged = pt._make_synthetic_cohere_bundle(
+        tmp_path / "ungauged_bundle", precision="q4", buckets=(16,), omit_swiglu_gauge=True
+    )
+    with pytest.raises(ValueError, match="missing input gauge"):
+        verify_cohere_bundle(b_ungauged, verify_sha256=False)
+    assert verify_cohere_bundle(b_ungauged, allow_legacy_ungauged=True, verify_sha256=False)["passed"] is True
+
+    # 3. NaN epsilon fails both `verify_cohere_bundle` and `audit_coreml_bundle_mil`.
+    mil_p = b_ok / "encoder_t16.mlmodelc" / "model.mil"
+    orig_mil = mil_p.read_text(encoding="utf-8")
+    nan_mil = re.sub(r"val = fp16\([^)]+\)\];", "val = fp16(nan)];", orig_mil, count=1)
+    mil_p.write_text(nan_mil, encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite"):
+        verify_cohere_bundle(b_ok, verify_sha256=False)
+    with pytest.raises(ValueError, match="non-finite"):
+        audit_coreml_bundle_mil(b_ok)
+    mil_p.write_text(orig_mil, encoding="utf-8")
+
+    # 4. Gamma BLOBFILE pointing to INT8 record (dtype mismatch) fails loudly.
+    b_q8 = pt._make_synthetic_cohere_bundle(tmp_path / "q8_mismatch_bundle", precision="q8", buckets=(16,))
+    q8_mil_p = b_q8 / "encoder_t16.mlmodelc" / "model.mil"
+    q8_orig_mil = q8_mil_p.read_text(encoding="utf-8")
+    m_i8 = re.search(
+        r"data = tensor<int8, \[16, 16, 1, 1\]>\(BLOBFILE\(.*?offset = uint64\((\d+)\)\)",
+        q8_orig_mil,
+    )
+    assert m_i8 is not None
+    i8_off = m_i8.group(1)
+    m_g = re.sub(
+        r"(l0_n1_g = const\(\).*?offset = uint64\()\d+",
+        rf"\g<1>{i8_off}",
+        q8_orig_mil,
+        count=1,
+    )
+    assert m_g != q8_orig_mil
+    q8_mil_p.write_text(m_g, encoding="utf-8")
+    with pytest.raises(ValueError, match="record dtype"):
+        verify_cohere_bundle(b_q8, verify_sha256=False)
+    with pytest.raises(ValueError, match="record dtype"):
+        audit_coreml_bundle_mil(b_q8)
+
+    # 5. Matrix8 negative scale, forbidden int8(-128), and nonzero weight under zero scale fail loudly.
+    head_path = b_ok / "cpu_head.safetensors"
+    with open(head_path, "rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        raw_hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        meta = raw_hdr.get("__metadata__")
+    orig_tensors = load_file(str(head_path))
+    neg_tensors = dict(orig_tensors)
+    neg_scale = neg_tensors["dec.0.ffn.down.scale"].copy()
+    neg_scale[0] = -1.0
+    neg_tensors["dec.0.ffn.down.scale"] = neg_scale
+    save_file(neg_tensors, str(head_path), metadata=meta)
+    with pytest.raises(ValueError, match="negative scale"):
+        verify_cohere_bundle(b_ok, verify_sha256=False)
+
+    i128_tensors = dict(orig_tensors)
+    bad_q = i128_tensors["dec.0.ffn.down.q"].copy()
+    bad_q[0, 0] = -128
+    i128_tensors["dec.0.ffn.down.q"] = bad_q
+    save_file(i128_tensors, str(head_path), metadata=meta)
+    with pytest.raises(ValueError, match="forbidden int8 code -128"):
+        verify_cohere_bundle(b_ok, verify_sha256=False)
+
+    zero_s_tensors = dict(orig_tensors)
+    zero_s = zero_s_tensors["dec.0.ffn.down.scale"].copy()
+    zero_s[0] = 0.0
+    nz_q = zero_s_tensors["dec.0.ffn.down.q"].copy()
+    nz_q[0, 0] = 5
+    zero_s_tensors["dec.0.ffn.down.scale"] = zero_s
+    zero_s_tensors["dec.0.ffn.down.q"] = nz_q
+    save_file(zero_s_tensors, str(head_path), metadata=meta)
+    with pytest.raises(ValueError, match="zero-scale row"):
+        verify_cohere_bundle(b_ok, verify_sha256=False)
+
+
+def test_gptq_moment_psd_streaming_hessian_q8_parity_and_kl_tail_loss() -> None:
+    exporter = _load_cohere_exporter()
+
+    # 1. solve_moment_gptq_w4 rejects materially indefinite moment diag([1, -0.5]).
+    m_indef = np.diag([1.0, -0.5])
+    w_indef = np.zeros((32, 2), dtype=np.float32)
+    w_indef[:, 1] = np.arange(32, dtype=np.float32)
+    with pytest.raises(ValueError, match="indefinite"):
+        solve_moment_gptq_w4(w_indef, m_indef)
+
+    # 2. negative col_weights and negative Cholesky diagonals rejected cleanly.
+    with pytest.raises(ValueError, match="non-negative"):
+        weighted_kmeans_1d_fp16(np.ones((2, 4)), np.array([1.0, -0.1, 1.0, 1.0]))
+    with pytest.raises(ValueError, match="negative diagonal"):
+        cholesky_hessian_inv_upper(np.diag([1.0, -0.25]))
+
+    # 3. centered_covariance returns strictly PSD/PD matrix when jitter is needed.
+    eps_neg = np.array([[1.0, 0.0], [0.0, -5e-13]], dtype=np.float64)
+    cov_fixed = centered_covariance(eps_neg, np.zeros(2))
+    assert float(np.min(np.linalg.eigvalsh(cov_fixed))) >= 0.0
+
+    # 4. Chan-Golub-LeVeque StreamingHessian preserves variance under large 4096.0 offset.
+    rng = np.random.default_rng(1234)
+    x_chunks = [4096.0 + rng.normal(0.0, 1e-2, size=(64, 8)) for _ in range(4)]
+    sh = exporter.StreamingHessian(8)
+    for ch in x_chunks:
+        sh.update(ch)
+    all_x = np.concatenate(x_chunks, axis=0)
+    exact_cov = np.cov(all_x, rowvar=False, ddof=0)
+    np.testing.assert_allclose(sh.covariance(), exact_cov, rtol=1e-10, atol=1e-14)
+    sh_a, sh_b = exporter.StreamingHessian(8), exporter.StreamingHessian(8)
+    for ch in x_chunks[:2]:
+        sh_a.update(ch)
+    for ch in x_chunks[2:]:
+        sh_b.update(ch)
+    sh_a.merge(sh_b)
+    np.testing.assert_allclose(sh_a.covariance(), exact_cov, rtol=1e-10, atol=1e-14)
+
+    # 5. _simulate_q8_per_channel matches CoreML FP16 rounding arithmetic on tie witness.
+    w_witness = np.array([[0.55078125, -0.1669921875]], dtype=np.float32)
+    s_witness = np.float16(w_witness.max() / 127.0)
+    q_sim = np.rint(exporter._simulate_q8_per_channel(w_witness) / s_witness)
+    q_mil = np.rint(w_witness.astype(np.float16) / s_witness)
+    assert np.array_equal(q_sim, q_mil)
+
+    # 6. teacher_student_kl_loss penalizes probability escaping outside teacher top-K while keeping 0 at identity.
+    t_vec = np.array([2.0, 1.0, 0.0])
+    s_bad = np.array([2.0, 1.0, 100.0])
+    assert teacher_student_kl_loss(t_vec, s_bad, temperature=1.0, top_k=2) > 80.0
+    assert teacher_student_kl_loss(t_vec, t_vec, temperature=1.0, top_k=2) == pytest.approx(0.0, abs=1e-12)
+
+    # 7. Subspace top-1 singular energy catches orthogonal dominant singular spike.
+    w_trap = np.ones((64, 64), dtype=np.float32)
+    w_trap[1::2] *= -1.0
+    w_trap[0, ::2] = -1.0
+    w_trap[0] *= 1.125
+    assert _top1_singular_energy_ratio(w_trap) > 0.90
+
+
+def test_cohere_pipeline_baseline_config_cross_precision_and_homebrew_livecheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    items = [
+        am.score_row(
+            {"id": f"c{i}", "category": "clean", "wav": f"/t/{i}.wav", "ref": "hello world"},
+            {"wav": f"/t/{i}.wav", "text": "hello world", "eval_count": 1, "encoder_ms": 5.0,
+             "total_ms": 8.0, "audio_s": 1.0, "duty_pct": 0.5},
+        )
+        for i in range(4)
+    ]
+    summary = am.summarize(items)
+    base_q8 = tmp_path / "base_q8.json"
+    base_q8.write_text(json.dumps({"cohere-coreml:q8:batch": summary}), encoding="utf-8")
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("--json") + 1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg = cmd[cmd.index("--configs") + 1]
+        out_path.write_text(json.dumps({cfg: summary}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    passed, rep = _run_quality_and_bench_gates(
+        staging_model_root=tmp_path,
+        precision="q4",
+        eval_stream_bin=tmp_path / "eval-stream",
+        bench_bin=None,
+        baseline_quality_json=base_q8,
+        baseline_bench_json=None,
+        baseline_quality_config="cohere-coreml:q8:batch",
+        lang="en",
+        snr_sweep=False,
+        eval_mode="batch",
+        artifacts_dir=tmp_path / "art",
+    )
+    assert passed is True and rep["compare"]["passed"] is True
+
+    with pytest.raises(ValueError, match="--baseline-config"):
+        _run_quality_and_bench_gates(
+            staging_model_root=tmp_path,
+            precision="q4",
+            eval_stream_bin=tmp_path / "eval-stream",
+            bench_bin=None,
+            baseline_quality_json=base_q8,
+            baseline_bench_json=None,
+            baseline_quality_config="cohere-coreml:q8:live",
+            lang="en",
+            snr_sweep=False,
+            eval_mode="batch",
+            artifacts_dir=tmp_path / "art_bad_mode",
+        )
+
+    formula_text = (REPO_ROOT / "Formula" / "ane-dictate.rb").read_text(encoding="utf-8")
+    assert "strategy :git" in formula_text and "strategy :github_latest" not in formula_text
+    assert re.search(r"regex\(/.*\\d", formula_text) is not None
+    # Verify CohereConfig import stays sane in test scope
+    assert CohereConfig.cohere_nano().enc_layers == 24

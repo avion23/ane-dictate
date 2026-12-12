@@ -324,13 +324,16 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
 
     # 1. Clean real human speech (LibriSpeech subset if available)
     human_clips = []
+    base_langs: dict[str, str | None] = {}
     for entry, wav_path in human_entries(human_dir):
         x = read_wav_f32(wav_path)
         # Pad with 0.35 s quiet room floor on each side like real mic recordings
         room = 0.002 * pink_noise(rng, int(0.35 * RATE))
         padded = np.concatenate([room, x, room])
-        entry_lang = entry.get("language") or entry.get("lang")
-        add("clean_human", entry["id"], padded, entry["ref"], language=str(entry_lang) if entry_lang else None)
+        raw_lang = entry.get("language") or entry.get("lang")
+        entry_lang = str(raw_lang).strip() if raw_lang else None
+        add("clean_human", entry["id"], padded, entry["ref"], language=entry_lang)
+        base_langs[entry["id"]] = entry_lang
         human_clips.append((entry["id"], x, entry["ref"]))
 
     # 2. Clean multi-voice dictation speech
@@ -366,13 +369,13 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
     for name, x, ref in base_pool:
         pad = np.zeros(int(0.35 * RATE), np.float32)
         noisy = apply_snr_noise_dc(rng, np.concatenate([pad, x, pad]), snr_db=12.0, dc=0.015)
-        add("noisy_snr12_dc", name, noisy, ref)
+        add("noisy_snr12_dc", name, noisy, ref, language=base_langs.get(name))
 
     # 5. Reverb RT60 = 0.45 s
     for name, x, ref in base_pool:
         rev = apply_reverb(rng, x, rt60=0.45)
         room = 0.002 * pink_noise(rng, int(0.35 * RATE))
-        add("reverb_rt60_450ms", name, np.concatenate([room, rev, room]), ref)
+        add("reverb_rt60_450ms", name, np.concatenate([room, rev, room]), ref, language=base_langs.get(name))
 
     # 6. Quiet dropoff (-16 dBFS first half -> -34 dBFS second half) + 500 ms tail
     for idx, (voice, text) in enumerate(DICTATION_CLAUSES[:3]):
@@ -405,7 +408,7 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
     #    everything else, so the seven categories above are the same audio with and without the sweep.
     if snr_sweep:
         for cat, name, mixed, ref in build_snr_sweep_clips(np.random.default_rng(20261208), base_pool):
-            add(cat, name, mixed, ref)
+            add(cat, name, mixed, ref, language=base_langs.get(name))
 
     return items
 
@@ -438,8 +441,8 @@ _RESCORED_COUNT_KEYS: tuple[str, ...] = (
 
 
 def _item_language(item: dict) -> str:
-    """Canonical clip language tag (`language` preferred over legacy `lang`, defaulting to English)."""
-    return str(item.get("language") or item.get("lang") or "en").strip() or "en"
+    """Canonical clip language tag via `asr_metrics.resolve_item_language`."""
+    return asr_metrics.resolve_item_language(item)
 
 
 def run_eval(
@@ -547,7 +550,20 @@ def _rescored(items: list[dict]) -> list[dict]:
         )
         out.append(
             {
-                **{key: item[key] for key in ("category", "name", "wav") if key in item},
+                **{
+                    key: item[key]
+                    for key in (
+                        "id",
+                        "category",
+                        "name",
+                        "wav",
+                        "cluster_id",
+                        "source_id",
+                        "speaker_id",
+                        "speaker",
+                    )
+                    if key in item
+                },
                 "language": scored["language"],
                 **{key: scored[key] for key in _RESCORED_COUNT_KEYS},
             }

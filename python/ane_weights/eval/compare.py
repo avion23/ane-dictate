@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,17 @@ from ane_weights import asr_metrics as am
 from ane_weights import statistics as st
 
 CLI_DESCRIPTION = "Paired non-parametric statistical comparison, BH-FDR slice audit & power analysis across eval JSONs"
+_SNR_CAT_RE = re.compile(r"^snr_(?P<minus>m)?(?P<db>\d+)db$")
+_PROTECTED_SLICE_NAMES: frozenset[str] = frozenset(
+    {"quiet_dropoff", "noisy_snr12_dc", "reverb_rt60_450ms", "clause_pauses_breaths", "severe_noise"}
+)
+_CLUSTER_FIELDS: tuple[str, ...] = ("cluster_id", "source_id", "speaker_id", "speaker")
+_AUDIO_HASH_FIELDS: tuple[str, ...] = ("wav_sha256", "audio_sha256", "audio_hash")
+
+
+def _strip_internal(d: dict[str, Any]) -> dict[str, Any]:
+    """Removes internal resampling/cluster arrays before returning or JSON-serializing reports."""
+    return {k: v for k, v in d.items() if not k.startswith("_") and k != "jackknife_influence"}
 
 
 def _extract_scored_items(payload: Any, config_key: str | None = None) -> tuple[str, list[dict[str, Any]]]:
@@ -64,12 +77,66 @@ def _extract_scored_items(payload: Any, config_key: str | None = None) -> tuple[
     raise ValueError("Could not locate scored items list in JSON report; pass --config-a / --config-b if nested")
 
 
-def _clip_key(item: dict[str, Any], index: int) -> str:
+def _clip_key(item: dict[str, Any]) -> str:
+    """Builds a unique deterministic clip identifier; fails loudly if no identifier field is present."""
+    cat = str(item.get("category", "cat"))
     if item.get("id"):
-        return f"{item.get('category', 'cat')}::{item['id']}"
+        return f"{cat}::{item['id']}"
+    if item.get("name"):
+        return f"{cat}::{item['name']}"
     if item.get("wav"):
-        return f"{item.get('category', 'cat')}::{Path(str(item['wav'])).name}"
-    return f"{item.get('category', 'cat')}::idx_{index:04d}"
+        return f"{cat}::{Path(str(item['wav'])).name}"
+    raise ValueError("Scored item is missing clip identifier ('id', 'name', or 'wav')")
+
+
+def _extract_cluster_id(a: dict[str, Any], b: dict[str, Any], clip_key: str) -> str:
+    """Resolves shared speaker/source/cluster identifier for correlated utterance aggregation."""
+    for field in _CLUSTER_FIELDS:
+        va = a.get(field)
+        vb = b.get(field)
+        sa = str(va).strip() if va is not None and str(va).strip() else None
+        sb = str(vb).strip() if vb is not None and str(vb).strip() else None
+        if sa is not None and sb is not None and sa != sb:
+            raise ValueError(f"Cluster identifier mismatch for {clip_key!r} ({field}): {sa!r} vs {sb!r}")
+        if sa is not None or sb is not None:
+            return f"{field}:{sa or sb}"
+    return clip_key
+
+
+def _clip_lags_ms(row: dict[str, Any], clip_key: str, side: str) -> list[float] | None:
+    """Extracts finite per-word/commit or clip-mean live latencies, or None when unmeasured."""
+    for field in ("commit_lags_ms", "word_lags_ms"):
+        if field in row:
+            raw = row[field]
+            if isinstance(raw, list):
+                vals = [float(x) for x in raw if x is not None]
+                if not vals:
+                    return None
+                if not all(math.isfinite(x) for x in vals):
+                    raise ValueError(f"Non-finite latency value in {side} {clip_key!r} ({field})")
+                return vals
+    if row.get("mean_commit_lag_ms") is not None:
+        v = float(row["mean_commit_lag_ms"])
+        if not math.isfinite(v):
+            raise ValueError(f"Non-finite mean_commit_lag_ms in {side} {clip_key!r}")
+        return [v]
+    return None
+
+
+def _is_severe_noise_category(cat: str) -> bool:
+    m = _SNR_CAT_RE.match(cat)
+    if m is None:
+        return False
+    db = -int(m.group("db")) if m.group("minus") else int(m.group("db"))
+    return db <= 0
+
+
+def _is_protected_slice_name(cat: str) -> bool:
+    return (
+        cat in _PROTECTED_SLICE_NAMES
+        or cat.startswith(("lang_", "codeswitch", "bench_"))
+        or _is_severe_noise_category(cat)
+    )
 
 
 _REFRESHED_SCORE_KEYS: tuple[str, ...] = (
@@ -117,7 +184,7 @@ def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     """Re-scores a row through canonical diacritic-preserving `asr_metrics.score_row(..., language=)`."""
     ref_text = str(item.get("ref", ""))
     hyp_text = str(item.get("hyp", item.get("text", "")))
-    lang = str(item.get("language") or item.get("lang") or "en").strip() or "en"
+    lang = am.resolve_item_language(item)
     score_item = {
         "category": item.get("category", "uncategorized"),
         "wav": item.get("wav", ""),
@@ -163,12 +230,35 @@ def _calibration_from_items(items: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _keyed_items(items: list[dict[str, Any]], label: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    for i, it in enumerate(items):
-        key = _clip_key(it, i)
+    for it in items:
+        key = _clip_key(it)
         if key in out:
             raise ValueError(f"Duplicate clip key {key!r} in {label!r}")
         out[key] = it
     return out
+
+
+def _evaluate_protected_slice(
+    boot_s: dict[str, Any],
+    *,
+    margin: float,
+    alpha: float,
+) -> tuple[bool, dict[str, Any]]:
+    """Checks a protected slice cleanly: statistical NI when >= 2 clusters, zero-regression when 1 cluster."""
+    u_cnt = int(boot_s.get("independent_clusters") or 0)
+    delta = boot_s.get("delta")
+    if u_cnt >= 2 and boot_s.get("inference_available"):
+        ni = st.tost_non_inferiority(boot_s, margin=margin, higher_is_better=False, alpha=alpha)
+        return bool(ni["passed"]), ni
+    ok = delta is not None and float(delta) <= 0.0
+    return ok, {
+        "passed": ok,
+        "margin": float(margin),
+        "alpha": float(alpha),
+        "delta": delta,
+        "independent_clusters": u_cnt,
+        "method": "single_cluster_no_regression_check",
+    }
 
 
 def compare_scored_items(
@@ -183,6 +273,9 @@ def compare_scored_items(
     allow_intersection: bool = False,
     max_norm_wer_margin_pct: float = 0.50,
     max_lag_margin_ms: float = 25.0,
+    max_p90_lag_margin_ms: float | None = None,
+    max_punct_f1_margin_pct: float = 2.0,
+    max_ece_regression: float = 0.02,
 ) -> dict[str, Any]:
     """Runs the full paired statistical comparison suite across two lists of scored utterances."""
     refreshed_a = [_refresh_item_metrics(it) for it in items_a]
@@ -197,19 +290,31 @@ def compare_scored_items(
             f"Clip mismatch between {label_a!r} ({len(keys_a)}) and {label_b!r} ({len(keys_b)}): "
             f"only_in_a={only_a}, only_in_b={only_b} (pass --allow-intersection to compare shared clips)"
         )
-    shared_keys = [k for k in map_a if k in map_b]
+    shared_keys = sorted(k for k in map_a if k in map_b)
     if not shared_keys:
         raise ValueError("Zero shared clips between baseline and candidate reports")
 
     paired_a = [map_a[k] for k in shared_keys]
     paired_b = [map_b[k] for k in shared_keys]
     for key, a, b in zip(shared_keys, paired_a, paired_b, strict=True):
+        la = am.resolve_item_language(a).lower()
+        lb = am.resolve_item_language(b).lower()
+        if la != lb:
+            raise ValueError(f"Language mismatch for {key!r}: {la!r} vs {lb!r}")
+        for hk in _AUDIO_HASH_FIELDS:
+            ha, hb = a.get(hk), b.get(hk)
+            if ha and hb and str(ha) != str(hb):
+                raise ValueError(f"Audio hash mismatch for {key!r} ({hk}): {ha!r} vs {hb!r}")
         for field in ("ref_words", "norm_ref_words", "open_asr_ref_words"):
             if int(a[field]) != int(b[field]):
                 raise ValueError(
                     f"Reference length mismatch for {key!r} ({field}): "
                     f"{label_a!r} has {int(a[field])}, {label_b!r} has {int(b[field])}"
                 )
+        if str(a.get("ref", "")) != str(b.get("ref", "")):
+            raise ValueError(
+                f"Reference text mismatch for {key!r}: {a.get('ref', '')!r} vs {b.get('ref', '')!r}"
+            )
 
     speech_idx = [i for i, a in enumerate(paired_a) if int(a["ref_words"]) > 0 or int(a["norm_ref_words"]) > 0]
     nonspeech_idx = [i for i, a in enumerate(paired_a) if int(a["ref_words"]) == 0 and int(a["norm_ref_words"]) == 0]
@@ -217,6 +322,7 @@ def compare_scored_items(
     sp_keys = [shared_keys[i] for i in speech_idx]
     sp_a = [paired_a[i] for i in speech_idx]
     sp_b = [paired_b[i] for i in speech_idx]
+    sp_clusters = [_extract_cluster_id(sp_a[i], sp_b[i], sp_keys[i]) for i in range(len(sp_a))]
 
     def _arr(rows: list[dict[str, Any]], field: str) -> np.ndarray:
         return np.array([float(r[field]) for r in rows], dtype=np.float64)
@@ -237,69 +343,62 @@ def compare_scored_items(
     norm_ref_n = int(np.sum(norm_ref_a))
     oasr_ref_n = int(np.sum(oasr_ref_a))
 
+    def _boot(
+        num_a: np.ndarray,
+        den_a: np.ndarray,
+        num_b: np.ndarray,
+        den_b: np.ndarray,
+        offset: int,
+    ) -> dict[str, Any]:
+        return st.paired_ratio_bootstrap(
+            num_a,
+            den_a,
+            num_b,
+            den_b,
+            cluster_ids=sp_clusters,
+            alpha=alpha,
+            n_resamples=n_resamples,
+            seed=seed + offset,
+        )
+
     metrics: dict[str, Any] = {
-        "raw_wer_pct": {
-            "ref_words": raw_ref_n,
-            **st.paired_ratio_bootstrap(
-                raw_err_a, raw_ref_a, raw_err_b, raw_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed
-            ),
-        },
-        "norm_wer_pct": {
-            "ref_words": norm_ref_n,
-            **st.paired_ratio_bootstrap(
-                norm_err_a, norm_ref_a, norm_err_b, norm_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed + 10
-            ),
-        },
-        "open_asr_wer_pct": {
-            "ref_words": oasr_ref_n,
-            **st.paired_ratio_bootstrap(
-                oasr_err_a, oasr_ref_a, oasr_err_b, oasr_ref_b, alpha=alpha, n_resamples=n_resamples, seed=seed + 15
-            ),
-        },
-        "norm_cer_pct": st.paired_ratio_bootstrap(
+        "raw_wer_pct": {"ref_words": raw_ref_n, **_boot(raw_err_a, raw_ref_a, raw_err_b, raw_ref_b, 0)},
+        "norm_wer_pct": {"ref_words": norm_ref_n, **_boot(norm_err_a, norm_ref_a, norm_err_b, norm_ref_b, 10)},
+        "open_asr_wer_pct": {"ref_words": oasr_ref_n, **_boot(oasr_err_a, oasr_ref_a, oasr_err_b, oasr_ref_b, 15)},
+        "norm_cer_pct": _boot(
             _arr(sp_a, "norm_char_errors"),
             _arr(sp_a, "norm_ref_chars"),
             _arr(sp_b, "norm_char_errors"),
             _arr(sp_b, "norm_ref_chars"),
-            alpha=alpha,
-            n_resamples=n_resamples,
-            seed=seed + 20,
+            20,
         ),
-        "tech_recall_pct": st.paired_ratio_bootstrap(
+        "tech_recall_pct": _boot(
             _arr(sp_a, "tech_hit"),
             _arr(sp_a, "tech_ref"),
             _arr(sp_b, "tech_hit"),
             _arr(sp_b, "tech_ref"),
-            alpha=alpha,
-            n_resamples=n_resamples,
-            seed=seed + 30,
+            30,
         ),
-        "punct_f1_pct": st.paired_ratio_bootstrap(
+        "punct_f1_pct": _boot(
             2.0 * _arr(sp_a, "punct_tp"),
             _arr(sp_a, "punct_ref") + _arr(sp_a, "punct_hyp"),
             2.0 * _arr(sp_b, "punct_tp"),
             _arr(sp_b, "punct_ref") + _arr(sp_b, "punct_hyp"),
-            alpha=alpha,
-            n_resamples=n_resamples,
-            seed=seed + 40,
+            40,
         ),
-        "aligned_punct_f1_pct": st.paired_ratio_bootstrap(
+        "aligned_punct_f1_pct": _boot(
             2.0 * _arr(sp_a, "aligned_punct_tp"),
             _arr(sp_a, "aligned_punct_ref") + _arr(sp_a, "aligned_punct_hyp"),
             2.0 * _arr(sp_b, "aligned_punct_tp"),
             _arr(sp_b, "aligned_punct_ref") + _arr(sp_b, "aligned_punct_hyp"),
-            alpha=alpha,
-            n_resamples=n_resamples,
-            seed=seed + 50,
+            50,
         ),
-        "question_f1_pct": st.paired_ratio_bootstrap(
+        "question_f1_pct": _boot(
             2.0 * _arr(sp_a, "question_tp"),
             _arr(sp_a, "question_ref") + _arr(sp_a, "question_hyp"),
             2.0 * _arr(sp_b, "question_tp"),
             _arr(sp_b, "question_ref") + _arr(sp_b, "question_hyp"),
-            alpha=alpha,
-            n_resamples=n_resamples,
-            seed=seed + 60,
+            60,
         ),
     }
 
@@ -310,17 +409,29 @@ def compare_scored_items(
 
     lags_a_clusters: list[list[float]] = []
     lags_b_clusters: list[list[float]] = []
-    for ra, rb in zip(sp_a, sp_b, strict=True):
-        la = ra.get("commit_lags_ms")
-        lb = rb.get("commit_lags_ms")
-        if isinstance(la, list) and isinstance(lb, list) and la and lb:
-            lags_a_clusters.append([float(x) for x in la if x is not None])
-            lags_b_clusters.append([float(x) for x in lb if x is not None])
-        elif ra.get("mean_commit_lag_ms") is not None and rb.get("mean_commit_lag_ms") is not None:
-            lags_a_clusters.append([float(ra["mean_commit_lag_ms"])])
-            lags_b_clusters.append([float(rb["mean_commit_lag_ms"])])
+    lat_cluster_ids: list[str] = []
+    baseline_lat_count = 0
+    missing_candidate_lat_clips: list[str] = []
+    for k_name, c_id, ra, rb in zip(sp_keys, sp_clusters, sp_a, sp_b, strict=True):
+        la = _clip_lags_ms(ra, k_name, label_a)
+        lb = _clip_lags_ms(rb, k_name, label_b)
+        if la is not None:
+            baseline_lat_count += 1
+            if lb is None:
+                missing_candidate_lat_clips.append(k_name)
+                continue
+            lags_a_clusters.append(la)
+            lags_b_clusters.append(lb)
+            lat_cluster_ids.append(c_id)
     latency = (
-        st.paired_latency_test(lags_a_clusters, lags_b_clusters, alpha=alpha, n_resamples=n_resamples, seed=seed + 70)
+        st.paired_latency_test(
+            lags_a_clusters,
+            lags_b_clusters,
+            cluster_ids=lat_cluster_ids,
+            alpha=alpha,
+            n_resamples=n_resamples,
+            seed=seed + 70,
+        )
         if lags_a_clusters
         else None
     )
@@ -342,9 +453,13 @@ def compare_scored_items(
         ),
     }
 
-    cat_names = list(dict.fromkeys(str(r.get("category", "uncategorized")) for r in sp_a))
+    cat_names = sorted(dict.fromkeys(str(r.get("category", "uncategorized")) for r in sp_a))
     slices_raw: list[dict[str, Any]] = []
     slice_pvals: list[float | None] = []
+    protected_results: dict[str, dict[str, Any]] = {}
+    protected_ok = True
+    failure_reasons: list[str] = []
+
     for c_idx, cat in enumerate(cat_names):
         c_pos = [i for i, r in enumerate(sp_a) if str(r.get("category", "uncategorized")) == cat]
         boot_c = st.paired_ratio_bootstrap(
@@ -352,6 +467,7 @@ def compare_scored_items(
             norm_ref_a[c_pos],
             norm_err_b[c_pos],
             norm_ref_b[c_pos],
+            cluster_ids=[sp_clusters[i] for i in c_pos],
             alpha=alpha,
             n_resamples=min(n_resamples, 5000),
             seed=seed + 100 + c_idx,
@@ -361,10 +477,20 @@ def compare_scored_items(
         oasr_ref_c = int(np.sum(oasr_ref_a[c_pos]))
         p_c = boot_c["p_value"]
         slice_pvals.append(p_c)
+        is_prot = _is_protected_slice_name(cat)
+        if is_prot:
+            s_ok, s_gate = _evaluate_protected_slice(boot_c, margin=max_norm_wer_margin_pct, alpha=alpha)
+            protected_results[cat] = s_gate
+            if not s_ok:
+                protected_ok = False
+                failure_reasons.append(f"protected slice {cat!r} regressed (delta={boot_c['delta']})")
         slices_raw.append(
             {
                 "slice": cat,
+                "protected": is_prot,
                 "n_utterances": len(c_pos),
+                "independent_clusters": boot_c["independent_clusters"],
+                "inference_available": boot_c["inference_available"],
                 "ref_words": raw_ref_c,
                 "wer_a_pct": (100.0 * float(np.sum(raw_err_a[c_pos])) / raw_ref_c) if raw_ref_c else None,
                 "wer_b_pct": (100.0 * float(np.sum(raw_err_b[c_pos])) / raw_ref_c) if raw_ref_c else None,
@@ -380,6 +506,46 @@ def compare_scored_items(
             }
         )
 
+    # Pooled severe-noise (`snr <= 0 dB`) protected slice check across all speech categories.
+    sev_pos = [i for i, r in enumerate(sp_a) if _is_severe_noise_category(str(r.get("category", "")))]
+    if sev_pos and "severe_noise" not in protected_results:
+        boot_sev = st.paired_ratio_bootstrap(
+            norm_err_a[sev_pos],
+            norm_ref_a[sev_pos],
+            norm_err_b[sev_pos],
+            norm_ref_b[sev_pos],
+            cluster_ids=[sp_clusters[i] for i in sev_pos],
+            alpha=alpha,
+            n_resamples=min(n_resamples, 5000),
+            seed=seed + 500,
+        )
+        s_ok, s_gate = _evaluate_protected_slice(boot_sev, margin=max_norm_wer_margin_pct, alpha=alpha)
+        protected_results["severe_noise"] = s_gate
+        if not s_ok:
+            protected_ok = False
+            failure_reasons.append(f"protected slice 'severe_noise' regressed (delta={boot_sev['delta']})")
+
+    # Per-language protected slice checks for all explicit non-English/non-auto languages.
+    lang_names = sorted({am.resolve_item_language(r).lower() for r in sp_a} - {"en", "auto"})
+    for l_idx, lg in enumerate(lang_names):
+        l_pos = [i for i, r in enumerate(sp_a) if am.resolve_item_language(r).lower() == lg]
+        boot_l = st.paired_ratio_bootstrap(
+            norm_err_a[l_pos],
+            norm_ref_a[l_pos],
+            norm_err_b[l_pos],
+            norm_ref_b[l_pos],
+            cluster_ids=[sp_clusters[i] for i in l_pos],
+            alpha=alpha,
+            n_resamples=min(n_resamples, 5000),
+            seed=seed + 700 + l_idx,
+        )
+        s_key = f"language:{lg}"
+        s_ok, s_gate = _evaluate_protected_slice(boot_l, margin=max_norm_wer_margin_pct, alpha=alpha)
+        protected_results[s_key] = s_gate
+        if not s_ok:
+            protected_ok = False
+            failure_reasons.append(f"protected language slice {lg!r} regressed (delta={boot_l['delta']})")
+
     bh_q = st.benjamini_hochberg_fdr(slice_pvals)
     holm_p = st.holm_bonferroni(slice_pvals)
     for row_s, q_v, h_v in zip(slices_raw, bh_q, holm_p, strict=True):
@@ -387,21 +553,27 @@ def compare_scored_items(
         row_s["holm_p_value"] = h_v
 
     power_audit = st.minimum_detectable_effect(
-        norm_err_a, norm_ref_a, norm_err_b, norm_ref_b, alpha=alpha, power=0.80
+        norm_err_a, norm_ref_a, norm_err_b, norm_ref_b, cluster_ids=sp_clusters, alpha=alpha, power=0.80
     )
-    single_suite_power = st.minimum_detectable_effect(norm_err_a, norm_ref_a, alpha=alpha, power=0.80)
+    single_suite_power = st.minimum_detectable_effect(
+        norm_err_a, norm_ref_a, cluster_ids=sp_clusters, alpha=alpha, power=0.80
+    )
 
     influences = metrics["norm_wer_pct"].get("jackknife_influence") or []
+    inf_clusters = metrics["norm_wer_pct"].get("_cluster_keys") or []
+    inf_by_cluster = dict(zip(inf_clusters, influences, strict=True)) if influences and inf_clusters else {}
     utt_drivers: list[dict[str, Any]] = []
-    for k_name, ra, rb, ea, eb, inf in zip(sp_keys, sp_a, sp_b, norm_err_a, norm_err_b, influences, strict=False):
-        if ea != eb or abs(float(inf)) > 1e-6:
+    for k_name, c_id, ra, rb, ea, eb in zip(sp_keys, sp_clusters, sp_a, sp_b, norm_err_a, norm_err_b, strict=True):
+        inf = float(inf_by_cluster.get(c_id, 0.0))
+        if ea != eb or abs(inf) > 1e-6:
             utt_drivers.append(
                 {
                     "clip": k_name,
+                    "cluster_id": c_id,
                     "norm_errors_a": int(ea),
                     "norm_errors_b": int(eb),
                     "delta_errors": int(eb - ea),
-                    "jackknife_influence_pct": round(float(inf), 4),
+                    "jackknife_influence_pct": round(inf, 4),
                     "ref": ra["ref"],
                     "hyp_a": ra["hyp"],
                     "hyp_b": rb["hyp"],
@@ -412,6 +584,18 @@ def compare_scored_items(
     wer_ni = st.tost_non_inferiority(
         metrics["norm_wer_pct"], margin=max_norm_wer_margin_pct, higher_is_better=False, alpha=alpha
     )
+    if not wer_ni["passed"]:
+        failure_reasons.append("norm_wer_non_inferiority failed")
+
+    latency_measurements_complete = not bool(missing_candidate_lat_clips) and (
+        baseline_lat_count == 0 or latency is not None
+    )
+    if not latency_measurements_complete:
+        failure_reasons.append(
+            f"candidate missing latency measurements on {len(missing_candidate_lat_clips)} baseline-measured clip(s)"
+        )
+
+    p90_margin = (2.0 * float(max_lag_margin_ms)) if max_p90_lag_margin_ms is None else float(max_p90_lag_margin_ms)
     lag_ni = (
         st.tost_non_inferiority(
             latency["mean_ms"], margin=max_lag_margin_ms, higher_is_better=False, alpha=alpha
@@ -419,15 +603,89 @@ def compare_scored_items(
         if (latency and latency.get("mean_ms"))
         else None
     )
-    nonspeech_ok = (ns_words_b <= ns_words_a and ns_words_b == 0) if nonspeech_idx else True
-    gate_passed = bool(wer_ni["passed"]) and (True if lag_ni is None else bool(lag_ni["passed"])) and nonspeech_ok
+    p90_lag_ni = (
+        st.tost_non_inferiority(
+            latency["p90_ms"], margin=p90_margin, higher_is_better=False, alpha=alpha
+        )
+        if (latency and latency.get("p90_ms"))
+        else None
+    )
+    if lag_ni is not None and not lag_ni["passed"]:
+        failure_reasons.append("mean_lag_non_inferiority failed")
+    if p90_lag_ni is not None and not p90_lag_ni["passed"]:
+        failure_reasons.append("p90_lag_non_inferiority failed")
+    latency_ok = (
+        latency_measurements_complete
+        and (True if lag_ni is None else bool(lag_ni["passed"]))
+        and (True if p90_lag_ni is None else bool(p90_lag_ni["passed"]))
+    )
 
-    compact_metrics = {
-        m_name: {k: v for k, v in m_val.items() if k != "jackknife_influence"}
-        for m_name, m_val in metrics.items()
-    }
-    if latency and isinstance(latency.get("mean_ms"), dict):
-        latency["mean_ms"] = {k: v for k, v in latency["mean_ms"].items() if k != "jackknife_influence"}
+    punct_metric = metrics["aligned_punct_f1_pct"]
+    punct_ni: dict[str, Any] | None = None
+    if punct_metric.get("estimate_a") is not None:
+        if punct_metric.get("estimate_b") is None:
+            punct_ni = {
+                "passed": False,
+                "reason": "candidate missing punctuation predictions",
+                "margin": max_punct_f1_margin_pct,
+            }
+        elif punct_metric.get("inference_available"):
+            punct_ni = st.tost_non_inferiority(
+                punct_metric, margin=max_punct_f1_margin_pct, higher_is_better=True, alpha=alpha
+            )
+        else:
+            p_delta = punct_metric.get("delta")
+            p_ok = p_delta is not None and float(p_delta) >= 0.0
+            punct_ni = {
+                "passed": p_ok,
+                "delta": p_delta,
+                "margin": float(max_punct_f1_margin_pct),
+                "method": "single_cluster_no_regression_check",
+            }
+        if not punct_ni["passed"]:
+            failure_reasons.append("aligned_punct_f1_non_inferiority failed")
+    punct_ok = True if punct_ni is None else bool(punct_ni["passed"])
+
+    cal_a = _calibration_from_items(sp_a)
+    cal_b = _calibration_from_items(sp_b)
+    ece_gate: dict[str, Any] | None = None
+    if cal_a.get("ece") is not None:
+        if cal_b.get("ece") is None:
+            ece_gate = {
+                "passed": False,
+                "ece_a": cal_a["ece"],
+                "ece_b": None,
+                "delta": None,
+                "max_regression": float(max_ece_regression),
+                "reason": "candidate missing calibration diagnostics present in baseline",
+            }
+        else:
+            ece_delta = float(cal_b["ece"]) - float(cal_a["ece"])
+            ece_ok_flag = ece_delta <= float(max_ece_regression)
+            ece_gate = {
+                "passed": ece_ok_flag,
+                "ece_a": cal_a["ece"],
+                "ece_b": cal_b["ece"],
+                "delta": ece_delta,
+                "max_regression": float(max_ece_regression),
+            }
+        if not ece_gate["passed"]:
+            failure_reasons.append("calibration ECE regression failed")
+    ece_ok = True if ece_gate is None else bool(ece_gate["passed"])
+
+    nonspeech_ok = (ns_words_b <= ns_words_a and ns_words_b == 0) if nonspeech_idx else True
+    if not nonspeech_ok:
+        failure_reasons.append("nonspeech hallucinations present")
+
+    gate_passed = bool(wer_ni["passed"]) and latency_ok and protected_ok and punct_ok and ece_ok and nonspeech_ok
+
+    compact_metrics = {m_name: _strip_internal(m_val) for m_name, m_val in metrics.items()}
+    compact_latency: dict[str, Any] | None = None
+    if latency is not None:
+        compact_latency = dict(latency)
+        for sub_k in ("mean_ms", "p90_ms"):
+            if isinstance(compact_latency.get(sub_k), dict):
+                compact_latency[sub_k] = _strip_internal(compact_latency[sub_k])
 
     return {
         "label_a": label_a,
@@ -436,6 +694,7 @@ def compare_scored_items(
         "n_resamples": n_resamples,
         "shared_clips": len(shared_keys),
         "speech_clips": len(sp_a),
+        "independent_clusters": metrics["norm_wer_pct"]["independent_clusters"],
         "nonspeech_clips": len(nonspeech_idx),
         "ref_words": {"raw": raw_ref_n, "norm": norm_ref_n, "open_asr": oasr_ref_n},
         "metrics": compact_metrics,
@@ -443,11 +702,11 @@ def compare_scored_items(
             "mapsswe_norm_errors": mapsswe,
             "sentence_exact_match_mcnemar": exact_match_mcnemar,
         },
-        "latency": latency,
+        "latency": compact_latency,
         "nonspeech": nonspeech,
         "calibration": {
-            "baseline": _calibration_from_items(sp_a),
-            "candidate": _calibration_from_items(sp_b),
+            "baseline": cal_a,
+            "candidate": cal_b,
         },
         "slices": slices_raw,
         "power_analysis": {
@@ -458,7 +717,15 @@ def compare_scored_items(
             "passed": gate_passed,
             "norm_wer_non_inferiority": wer_ni,
             "mean_lag_non_inferiority": lag_ni,
+            "p90_lag_non_inferiority": p90_lag_ni,
+            "latency_measurements_complete": latency_measurements_complete,
+            "missing_candidate_latency_clips": missing_candidate_lat_clips[:10],
+            "protected_slices_ok": protected_ok,
+            "protected_slices": protected_results,
+            "aligned_punct_f1_non_inferiority": punct_ni,
+            "ece_gate": ece_gate,
             "nonspeech_zero_hallucinations": nonspeech_ok,
+            "failure_reasons": failure_reasons,
         },
         "top_utterance_drivers": utt_drivers[:10],
     }
@@ -468,6 +735,9 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
     """Formats a human-readable statistical comparison table from compare_scored_items."""
     def _f(v: float | None, d: int = 2, suffix: str = "") -> str:
         return "n/a" if v is None else f"{v:.{d}f}{suffix}"
+
+    def _sd(v: float | None, d: int = 2, suffix: str = "") -> str:
+        return "n/a" if v is None else f"{v:+.{d}f}{suffix}"
 
     def _ci(ci: list[float | None], d: int = 2, suffix: str = "") -> str:
         if not ci or ci[0] is None or ci[1] is None:
@@ -503,7 +773,7 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         )
         lines.append(
             f"| {title} | {n_cell} | {_f(m['estimate_a'], 2, suf)} | {_f(m['estimate_b'], 2, suf)} | "
-            f"{m['delta']:+.2f}{suf} | {_ci(m['ci_bca'], 2, suf)} | {p_tag} |"
+            f"{_sd(m['delta'], 2, suf)} | {_ci(m['ci_bca'], 2, suf)} | {p_tag} |"
         )
 
     lat = report.get("latency")
@@ -512,11 +782,11 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         pm = lat["p90_ms"]
         lines.append(
             f"| Live Mean Lag | - | {_f(mm['estimate_a'], 1, ' ms')} | {_f(mm['estimate_b'], 1, ' ms')} | "
-            f"{mm['delta']:+.1f} ms | {_ci(mm['ci_bca'], 1, ' ms')} | {mm['p_value']:.4f} |"
+            f"{_sd(mm['delta'], 1, ' ms')} | {_ci(mm['ci_bca'], 1, ' ms')} | {_f(mm['p_value'], 4)} |"
         )
         lines.append(
             f"| Live p90 Lag | - | {_f(pm['estimate_a'], 1, ' ms')} | {_f(pm['estimate_b'], 1, ' ms')} | "
-            f"{pm['delta']:+.1f} ms | {_ci(pm['ci_percentile'], 1, ' ms')} | {pm['p_value']:.4f} |"
+            f"{_sd(pm['delta'], 1, ' ms')} | {_ci(pm['ci_percentile'], 1, ' ms')} | {_f(pm['p_value'], 4)} |"
         )
 
     ut = report["utterance_tests"]["mapsswe_norm_errors"]
@@ -524,9 +794,10 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
     if ut and mc:
         lines.append(
             f"  [Utterance Tests] MAPSSWE: B_better={ut['candidate_better']}, B_worse={ut['candidate_worse']}, "
-            f"ties={ut['ties']} (Wilcoxon p={ut['wilcoxon_p_value']:.4f}, Sign p={ut['sign_test_p_value']:.4f}) | "
+            f"ties={ut['ties']} (Wilcoxon p={_f(ut['wilcoxon_p_value'], 4)}, "
+            f"Sign p={_f(ut['sign_test_p_value'], 4)}) | "
             f"Exact-Sentence McNemar: {_f(mc['rate_a_pct'])}% -> {_f(mc['rate_b_pct'])}% "
-            f"(mid-p={mc['mid_p_value']:.4f})"
+            f"(mid-p={_f(mc['mid_p_value'], 4)})"
         )
 
     pa = report["power_analysis"]["paired_norm_wer"]
@@ -563,9 +834,14 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
             oasr_pair = f"{_f(s.get('open_asr_wer_a_pct'), 2, '%')}/{_f(s.get('open_asr_wer_b_pct'), 2, '%')}"
             lines.append(
                 f"  | {s['slice']} | {s['n_utterances']} | {s['norm_ref_words']} | {raw_pair} | "
-                f"{s['norm_wer_a_pct']:.2f}% | {s['norm_wer_b_pct']:.2f}% | {oasr_pair} | {s['delta_pct']:+.2f}% | "
+                f"{_f(s['norm_wer_a_pct'], 2, '%')} | {_f(s['norm_wer_b_pct'], 2, '%')} | {oasr_pair} | "
+                f"{_sd(s['delta_pct'], 2, '%')} | "
                 f"{_f(s['p_value'], 4)} | {_f(s['bh_q_value'], 4)} | {_f(s['holm_p_value'], 4)} |"
             )
+
+    failures = report["gate"].get("failure_reasons") or []
+    if failures:
+        lines.append(f"  [Gate Failures] {'; '.join(failures)}")
 
     return "\n".join(lines)
 

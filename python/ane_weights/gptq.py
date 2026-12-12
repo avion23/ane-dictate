@@ -443,6 +443,9 @@ def cholesky_hessian_inv_upper(
 
     h = 0.5 * (h + h.T)
     diag = np.diag(h)
+    diag_abs_max = float(np.max(np.abs(diag))) if diag.size else 1.0
+    if float(np.min(diag)) < -1e-12 * max(diag_abs_max, 1.0):
+        raise ValueError(f"Hessian has materially negative diagonal entries (min={float(np.min(diag)):.3e})")
     live = diag > 0.0
     mean_diag = float(np.mean(diag[live])) if np.any(live) else 1.0
     if not math.isfinite(mean_diag) or mean_diag <= 0.0:
@@ -587,6 +590,8 @@ def weighted_kmeans_1d_fp16(
     cw_raw = np.asarray(col_weights, dtype=np.float64)
     if not np.all(np.isfinite(cw_raw)):
         raise ValueError("col_weights contains non-finite entries")
+    if np.any(cw_raw < 0.0):
+        raise ValueError(f"col_weights must be non-negative (min={float(np.min(cw_raw)):.3e})")
     cw_max = float(np.max(cw_raw)) if cw_raw.size else 0.0
     if cw_max > 0.0:
         cw = np.maximum(cw_raw / cw_max, 1e-12)
@@ -839,10 +844,19 @@ def centered_covariance(second_moment: np.ndarray, mean: np.ndarray) -> np.ndarr
     if np.any(diag < 0.0):
         np.fill_diagonal(cov, np.maximum(diag, 0.0))
 
+    try:
+        np.linalg.cholesky(cov)
+        return cov
+    except np.linalg.LinAlgError:
+        pass
+
     mean_diag = float(np.mean(np.diag(cov)))
     jitter = (mean_diag * 1e-12) if mean_diag > 0.0 else 1e-12
+    cov_j = cov + jitter * np.eye(cov.shape[0], dtype=np.float64)
+    cov_j = 0.5 * (cov_j + cov_j.T)
     try:
-        np.linalg.cholesky(cov + jitter * np.eye(cov.shape[0], dtype=np.float64))
+        np.linalg.cholesky(cov_j)
+        return cov_j
     except np.linalg.LinAlgError:
         eigvals, eigvecs = np.linalg.eigh(cov)
         eigvals = np.maximum(eigvals, 0.0)

@@ -108,13 +108,13 @@ class GateVerdict:
 
 def evaluate_gate_metrics(
     *,
-    clean_wer_by_lang: dict[str, float],
-    cafe_live_wer_pct: float,
+    clean_wer_by_lang: dict[str, float | None],
+    cafe_live_wer_pct: float | None,
     cafe_blank_blackouts: int,
     multipiece_missing_clauses: int,
     nonspeech_words: int,
     batch_rtf: float,
-    sticky_inf_events: int = 0,
+    sticky_inf_events: int | None = 0,
     question_recall_pct: float | None = None,
     thresholds: GateThresholds = GateThresholds(),
 ) -> dict[str, Any]:
@@ -127,8 +127,8 @@ def evaluate_gate_metrics(
         g1_failures.append("missing 'en' clean WER")
     for lang, wer in sorted(clean_wer_by_lang.items()):
         cap = thresholds.max_en_clean_wer_pct if lang == "en" else thresholds.max_eu_clean_wer_pct
-        if not (np.isfinite(wer) and wer <= cap):
-            g1_failures.append(f"{lang}={wer:.2f}% > {cap:.2f}%")
+        if wer is None or not (np.isfinite(wer) and wer <= cap):
+            g1_failures.append(f"{lang}=n/a (undefined)" if wer is None else f"{lang}={wer:.2f}% > {cap:.2f}%")
     gates.append(
         GateVerdict(
             name="1_multilingual_clean_wer",
@@ -140,8 +140,14 @@ def evaluate_gate_metrics(
 
     # Gate 2: +5 dB 8-speaker shoebox-RIR cafe babble live streaming + 0 blank blackouts
     g2_failures: list[str] = []
-    if not (np.isfinite(cafe_live_wer_pct) and cafe_live_wer_pct <= thresholds.max_cafe_5db_live_wer_pct):
-        g2_failures.append(f"cafe_live_wer={cafe_live_wer_pct:.2f}% > {thresholds.max_cafe_5db_live_wer_pct:.2f}%")
+    if cafe_live_wer_pct is None or not (
+        np.isfinite(cafe_live_wer_pct) and cafe_live_wer_pct <= thresholds.max_cafe_5db_live_wer_pct
+    ):
+        g2_failures.append(
+            "cafe_live_wer=n/a (undefined)"
+            if cafe_live_wer_pct is None
+            else f"cafe_live_wer={cafe_live_wer_pct:.2f}% > {thresholds.max_cafe_5db_live_wer_pct:.2f}%"
+        )
     if cafe_blank_blackouts > thresholds.max_blank_blackouts:
         g2_failures.append(f"blank_blackouts={cafe_blank_blackouts} > {thresholds.max_blank_blackouts}")
     gates.append(
@@ -149,7 +155,7 @@ def evaluate_gate_metrics(
             name="2_cafe_babble_5db_live",
             passed=len(g2_failures) == 0,
             metrics={
-                "cafe_5db_live_wer_pct": float(cafe_live_wer_pct),
+                "cafe_5db_live_wer_pct": None if cafe_live_wer_pct is None else float(cafe_live_wer_pct),
                 "blank_blackouts": int(cafe_blank_blackouts),
             },
             reason="; ".join(g2_failures),
@@ -182,13 +188,16 @@ def evaluate_gate_metrics(
     g5_failures: list[str] = []
     if not (np.isfinite(batch_rtf) and 0.0 < batch_rtf <= thresholds.max_batch_rtf):
         g5_failures.append(f"batch_rtf={batch_rtf:.5f} > {thresholds.max_batch_rtf:.5f}")
-    if sticky_inf_events > thresholds.max_sticky_inf_events:
+    if sticky_inf_events is not None and sticky_inf_events > thresholds.max_sticky_inf_events:
         g5_failures.append(f"sticky_inf_events={sticky_inf_events} > {thresholds.max_sticky_inf_events}")
     gates.append(
         GateVerdict(
             name="5_latency_and_accumulator",
             passed=len(g5_failures) == 0,
-            metrics={"batch_rtf": float(batch_rtf), "sticky_inf_events": int(sticky_inf_events)},
+            metrics={
+                "batch_rtf": float(batch_rtf),
+                "sticky_inf_events": None if sticky_inf_events is None else int(sticky_inf_events),
+            },
             reason="; ".join(g5_failures),
         )
     )
@@ -216,7 +225,7 @@ def evaluate_gate_metrics(
     }
 
 
-def _word_error_pct(refs: Sequence[str], hyps: Sequence[str], *, lang: str = "en") -> float:
+def _word_error_pct(refs: Sequence[str], hyps: Sequence[str], *, lang: str = "en") -> float | None:
     norm_lang = lang if lang in asr_metrics.SUPPORTED_NORM_LANGUAGES else "detect"
     total_ref = 0
     total_err = 0
@@ -226,7 +235,7 @@ def _word_error_pct(refs: Sequence[str], hyps: Sequence[str], *, lang: str = "en
         sub, dele, ins = asr_metrics.edit_ops(rw, hw)
         total_ref += len(rw)
         total_err += sub + dele + ins
-    return (100.0 * total_err / max(total_ref, 1)) if total_ref > 0 else 0.0
+    return (100.0 * total_err / total_ref) if total_ref > 0 else None
 
 
 def _run_eval_stream_jsonl(
@@ -255,7 +264,7 @@ def _run_eval_stream_jsonl(
     return [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
 
 
-def _audit_m2_sticky_inf(model_dir: Path, backend: str, precision: str) -> int:
+def _audit_m2_sticky_inf(model_dir: Path, backend: str, precision: str) -> int | None:
     """Audits compiled CoreML MIL / MILBlob v2 bundles directly via `ane_weights.mil_audit`.
 
     Raises `FileNotFoundError` loudly if the required CoreML bundle is missing and `ValueError` for non-CoreML backends.
@@ -264,7 +273,8 @@ def _audit_m2_sticky_inf(model_dir: Path, backend: str, precision: str) -> int:
         sub = model_dir / f"coreml_{precision}"
         bundle_dir = sub if sub.is_dir() else model_dir
         audit_res = audit_coreml_bundle_mil(bundle_dir)
-        return int(audit_res["sticky_inf_count"])
+        count = audit_res.get("sticky_inf_count")
+        return None if count is None else int(count)
     raise ValueError(f"--audit-m2 is unsupported for backend {backend!r}")
 
 
@@ -288,7 +298,7 @@ def run_live_health_gates(
         tmp = Path(tmp_str)
 
         # 1. Multilingual clean clips (every language with an installed native voice)
-        clean_wer_by_lang: dict[str, float] = {}
+        clean_wer_by_lang: dict[str, float | None] = {}
         babble_pool: list[np.ndarray] = []
         total_audio_s = 0.0
         total_decode_s = 0.0

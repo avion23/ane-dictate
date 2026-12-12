@@ -77,6 +77,7 @@ def _make_synthetic_cohere_bundle(
     nan_in_weight_bin: bool = False,
     use_disallowed_producer: str | None = None,
     write_fp8_scales: bool = True,
+    omit_swiglu_gauge: bool = False,
 ) -> Path:
     """Creates a minimal, structurally authentic Cohere Nano-style `.mlmodelc` + `cpu_head_v2` bundle on disk."""
     rng = np.random.default_rng(20261211)
@@ -356,9 +357,28 @@ def _make_synthetic_cohere_bundle(
                         f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[5]}))))'
                         f'[name = string("{op_name}_w")];'
                     )
+                if not omit_swiglu_gauge and suffix in ("ff1_down", "ff2_down"):
+                    ff_tag = "ff1" if suffix == "ff1_down" else "ff2"
+                    lines.append(
+                        f'        fp16 l{l_idx}_{ff_tag}_u_gauge_y = '
+                        f'const()[name = string("l{l_idx}_{ff_tag}_u_gauge_y"), val = fp16(0.0625)];'
+                    )
+                    lines.append(
+                        f"        tensor<fp16, [1, 16, 1, {cap}]> l{l_idx}_{ff_tag}_u_gauge = "
+                        f"mul(x = x, y = l{l_idx}_{ff_tag}_u_gauge_y)"
+                        f'[name = string("l{l_idx}_{ff_tag}_u_gauge")];'
+                    )
+                    lines.append(
+                        f"        tensor<fp16, [1, 16, 1, {cap}]> l{l_idx}_{ff_tag}_mid = "
+                        f"mul(x = x, y = l{l_idx}_{ff_tag}_u_gauge)"
+                        f'[name = string("l{l_idx}_{ff_tag}_mid")];'
+                    )
+                    conv_in_var = f"l{l_idx}_{ff_tag}_mid"
+                else:
+                    conv_in_var = "x"
                 lines.append(
                     f"        tensor<fp16, [1, 16, 1, {cap}]> {op_name} = "
-                    f'conv(weight = {op_name}_w, x = x)[name = string("{op_name}")];'
+                    f'conv(weight = {op_name}_w, x = {conv_in_var})[name = string("{op_name}")];'
                 )
 
             if quantize_dw and l_idx == 0:

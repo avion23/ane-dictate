@@ -224,14 +224,14 @@ def _exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 class StreamingHessian:
-    """Streaming FP64 second-moment and mean accumulator (`O(in_c^2)` fixed RAM regardless of token count)."""
+    """Streaming FP64 Chan-Golub-LeVeque covariance and mean accumulator (`O(in_c^2)` fixed RAM)."""
 
     def __init__(self, in_c: int) -> None:
         if in_c < 1:
             raise ValueError(f"in_c must be >= 1, got {in_c}")
         self.in_c = int(in_c)
-        self._sum_xtx = np.zeros((self.in_c, self.in_c), dtype=np.float64)
-        self._sum_x = np.zeros((self.in_c,), dtype=np.float64)
+        self._centered_ss = np.zeros((self.in_c, self.in_c), dtype=np.float64)
+        self._mean = np.zeros((self.in_c,), dtype=np.float64)
         self.n_tokens = 0
 
     def update(self, acts: np.ndarray) -> None:
@@ -239,20 +239,59 @@ class StreamingHessian:
         if arr.ndim < 1 or arr.shape[-1] != self.in_c:
             raise ValueError(f"Expected trailing dim {self.in_c}, got shape {arr.shape}")
         a2d = arr.reshape(-1, self.in_c)
-        if a2d.shape[0] == 0:
+        n_b = int(a2d.shape[0])
+        if n_b == 0:
             raise ValueError("StreamingHessian.update received zero tokens")
         if not np.all(np.isfinite(a2d)):
             raise ValueError("StreamingHessian.update received non-finite activations")
-        self._sum_x += np.sum(a2d, axis=0)
-        self._sum_xtx += a2d.T @ a2d
-        self.n_tokens += int(a2d.shape[0])
+        mu_b = np.mean(a2d, axis=0, dtype=np.float64)
+        centered_b = a2d - mu_b[None, :]
+        css_b = centered_b.T @ centered_b
+        if self.n_tokens == 0:
+            self._mean = mu_b
+            self._centered_ss = css_b
+            self.n_tokens = n_b
+            return
+        n_a = self.n_tokens
+        n_total = n_a + n_b
+        delta = mu_b - self._mean
+        weight = (float(n_a) * float(n_b)) / float(n_total)
+        self._centered_ss += css_b + weight * np.outer(delta, delta)
+        self._mean += (float(n_b) / float(n_total)) * delta
+        self.n_tokens = n_total
 
-    def moments(self) -> tuple[np.ndarray, np.ndarray]:
+    def merge(self, other: StreamingHessian) -> None:
+        if other.in_c != self.in_c:
+            raise ValueError(f"Dimension mismatch: {self.in_c} vs {other.in_c}")
+        if other.n_tokens == 0:
+            return
+        if self.n_tokens == 0:
+            self._centered_ss = other._centered_ss.copy()
+            self._mean = other._mean.copy()
+            self.n_tokens = other.n_tokens
+            return
+        n_a, n_b = self.n_tokens, other.n_tokens
+        n_total = n_a + n_b
+        delta = other._mean - self._mean
+        weight = (float(n_a) * float(n_b)) / float(n_total)
+        self._centered_ss += other._centered_ss + weight * np.outer(delta, delta)
+        self._mean += (float(n_b) / float(n_total)) * delta
+        self.n_tokens = n_total
+
+    def covariance(self) -> np.ndarray:
         if self.n_tokens == 0:
             raise ValueError("StreamingHessian accumulated zero tokens")
-        inv_n = 1.0 / float(self.n_tokens)
-        second_moment = self._sum_xtx * inv_n
-        mean = self._sum_x * inv_n
+        cov = self._centered_ss / float(self.n_tokens)
+        cov = 0.5 * (cov + cov.T)
+        if not np.all(np.isfinite(cov)):
+            raise ValueError("StreamingHessian covariance contains non-finite entries")
+        return cov
+
+    def moments(self) -> tuple[np.ndarray, np.ndarray]:
+        cov = self.covariance()
+        mean = self._mean.copy()
+        second_moment = cov + np.outer(mean, mean)
+        second_moment = 0.5 * (second_moment + second_moment.T)
         if not (np.all(np.isfinite(second_moment)) and np.all(np.isfinite(mean))):
             raise ValueError("StreamingHessian moments contain non-finite entries")
         return second_moment, mean
@@ -325,14 +364,27 @@ def _sigmoid_np(x: np.ndarray) -> np.ndarray:
 
 
 def _simulate_q8_per_channel(w: np.ndarray) -> np.ndarray:
-    """Symmetric per-output-channel INT8 round-trip matching CoreML `linear_quantize_weights`."""
-    arr = np.asarray(w, dtype=np.float64).reshape(w.shape[0], -1)
-    peaks = np.max(np.abs(arr), axis=1, keepdims=True)
-    scales = np.where(peaks > 0.0, peaks / 127.0, 0.0)
-    scales_f16 = np.clip(scales, 0.0, 65504.0).astype(np.float16).astype(np.float64)
-    inv = np.where(scales_f16 > 0.0, 1.0 / np.maximum(scales_f16, 1e-30), 0.0)
-    q = np.clip(np.rint(arr * inv), -127.0, 127.0) * scales_f16
-    return q.astype(np.float32)
+    """Symmetric per-output-channel INT8 round-trip matching CoreML `linear_quantize_weights` FP16 arithmetic."""
+    arr_f32 = np.asarray(w, dtype=np.float32).reshape(w.shape[0], -1)
+    if not np.all(np.isfinite(arr_f32)):
+        raise ValueError("_simulate_q8_per_channel received non-finite weights")
+    w_f16 = arr_f32.astype(np.float16)
+    if not np.all(np.isfinite(w_f16)):
+        raise ValueError("_simulate_q8_per_channel weights overflowed FP16")
+    peaks = np.max(np.abs(w_f16), axis=1, keepdims=True)
+    span_f16 = (peaks - (-peaks)).astype(np.float16)
+    if not np.all(np.isfinite(span_f16)):
+        raise ValueError("_simulate_q8_per_channel symmetric range (max - min) overflowed FP16")
+    scales_f16 = (span_f16 / np.float16(254.0)).astype(np.float16)
+    nonzero_rows = peaks > np.float16(0.0)
+    if np.any(nonzero_rows & (scales_f16 == np.float16(0.0))):
+        raise ValueError("_simulate_q8_per_channel collapsed non-zero row scale to FP16 zero")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scaled_f16 = np.where(scales_f16 > np.float16(0.0), w_f16 / scales_f16, np.float16(0.0)).astype(np.float16)
+    if not np.all(np.isfinite(scaled_f16)):
+        raise ValueError("_simulate_q8_per_channel w_f16 / s_f16 overflowed FP16")
+    q_codes = np.clip(np.rint(scaled_f16), np.float16(-127.0), np.float16(127.0))
+    return (q_codes.astype(np.float64) * scales_f16.astype(np.float64)).astype(np.float32)
 
 
 def cohere_mel_spectrogram(
@@ -581,10 +633,12 @@ def run_sequential_cohere_gptq_w4(
 
         if hess_acc is None:
             raise RuntimeError(f"{op_name}: missing StreamingHessian for W4_LUT op")
-        second_moment, mu = hess_acc.moments()
         if mode is GptqMomentMode.CENTERED and b_f32 is not None:
-            moment = centered_covariance(second_moment, mu)
+            cov_raw = hess_acc.covariance()
+            _, mu = hess_acc.moments()
+            moment = centered_covariance(cov_raw, np.zeros_like(mu))
         else:
+            second_moment, mu = hess_acc.moments()
             moment = 0.5 * (second_moment + second_moment.T)
         w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(
             w_f32,
@@ -751,8 +805,12 @@ def run_sequential_cohere_gptq_w4(
             weights[p + "conv.batch_norm.running_mean"],
             weights[p + "conv.batch_norm.running_var"],
         )
-        dw_w64 = dw_w.astype(np.float64)
-        dw_b64 = dw_b.astype(np.float64)
+        dw_w_f16 = dw_w.astype(np.float16)
+        dw_b_f16 = dw_b.astype(np.float16)
+        if not (np.all(np.isfinite(dw_w_f16)) and np.all(np.isfinite(dw_b_f16))):
+            raise ValueError(f"l{l_idx}_dw weight/bias overflowed FP16")
+        dw_w64 = dw_w_f16.astype(np.float64)
+        dw_b64 = dw_b_f16.astype(np.float64)
         k_sz = cfg.conv_kernel
         pad = k_sz // 2
         z_clips: list[np.ndarray] = []
