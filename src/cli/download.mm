@@ -668,7 +668,7 @@ bool cohere_bundle_complete(const std::string &bundle_dir, Precision precision) 
             return false;
         const std::string text = read_small_text_file(manifest_path, 4ULL << 20);
         const BundleManifest manifest = parse_bundle_manifest(text);
-        if (manifest.family != ModelFamily::cohere || manifest.precision != precision)
+        if (manifest.precision != precision)
             return false;
         verify_manifest_entries_impl(bundle_dir, manifest, precision, /*verify_sha256=*/false);
         return true;
@@ -739,8 +739,6 @@ void download_cohere_coreml(const std::string &dir_str, CohereBundleVariant vari
     try {
         const std::string manifest_text = read_small_text_file(manifest_part, 4ULL << 20);
         manifest = parse_bundle_manifest(manifest_text);
-        if (manifest.family != ModelFamily::cohere)
-            throw std::runtime_error("bundle_manifest.json: expected model_family 'cohere'");
         if (manifest.precision != precision) {
             throw std::runtime_error(std::string("bundle_manifest.json: precision '") +
                                      precision_tag(manifest.precision) + "' does not match requested '" +

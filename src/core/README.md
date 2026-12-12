@@ -18,4 +18,4 @@ Keeping the streaming state machine, pause gating, and sample window math pure C
 ## Constraints & Invariants
 - **Pure C++ standard library only:** `src/core/` sources and headers contain zero macOS-only APIs (`AppKit`, `AudioToolbox`).
 - **Typed text is append-only:** `Agreement` and `LiveStream` never emit synthetic Backspaces.
-- **Active-language bitmask ([`types.hpp`](types.hpp)):** `LanguageMask` (`32`-bit bitset over `30` ISO 639-1 languages) locks Cohere's 6-token prompt when a single language is selected and uses `<|unklang|>` under `auto` or multi-language code-switching.
+- **Active-language bitmask ([`types.hpp`](types.hpp)):** `LanguageMask` (`32`-bit bitset over `14` Cohere ISO 639-1 languages) locks Cohere's 6-token prompt when a single language is selected and uses `<|unklang|>` under `auto` or multi-language code-switching.

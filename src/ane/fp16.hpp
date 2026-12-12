@@ -41,14 +41,3 @@ inline bool transpose_planar_f16_bits_to_row_checked(const uint16_t *src, size_t
 }
 
 } // namespace dictate::ane_io
-
-namespace dictate::parakeet {
-using ane_io::all_finite;
-using ane_io::all_finite_f16;
-using ane_io::f16_to_f32;
-using ane_io::fp16_min_normal;
-using ane_io::to_f16;
-using ane_io::to_f16_bits;
-using ane_io::transpose_planar_f16_bits_to_row_checked;
-using ane_io::transpose_planar_f16_to_row_checked;
-} // namespace dictate::parakeet

@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -267,7 +266,6 @@ class CohereBackend : public Transcriber {
   public:
     void set_active_languages(LanguageMask mask) final;
     void set_clean_mode(bool clean) final { clean_mode_ = clean; }
-    bool has_native_clean_punctuation() const final { return true; }
 
   protected:
     explicit CohereBackend(CohereCpuHead &&head);
@@ -277,8 +275,7 @@ class CohereBackend : public Transcriber {
 
     size_t max_chunk_samples() const override { return ane_max_chunk_samples; }
     std::string transcribe(const float *samples, size_t n, Language language) final;
-    PieceWords transcribe_words(const float *samples, size_t n, Language language,
-                                std::optional<size_t> resume_at) final;
+    std::vector<Word> transcribe_words(const float *samples, size_t n, Language language) final;
 
     CohereMelFrontend mel_;
     CohereSubsampling sub_;

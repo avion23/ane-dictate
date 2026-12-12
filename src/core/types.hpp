@@ -28,18 +28,15 @@ inline std::string_view trim(std::string_view s) {
 enum class Backend : uint8_t { cohere_coreml };
 enum class Precision : uint8_t { q8, q4 };
 enum class Language : uint8_t {
-    en, de, fr, es, it, nl, pl,
-    pt, ru, uk, bg, el, cs, sk, hu, ro, hr, sl, da, sv, fi, et, lv, lt, mt,
-    ar, ja, ko, vi, zh,
+    ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh,
     detect
 };
 
-// 30 supported ISO 639-1 language codes fitting inside LanguageMask's 32-bit bitset.
-inline constexpr std::array<std::string_view, 30> language_codes{
-    "en", "de", "fr", "es", "it", "nl", "pl",
-    "pt", "ru", "uk", "bg", "el", "cs", "sk", "hu", "ro", "hr", "sl", "da", "sv", "fi", "et", "lv", "lt", "mt",
-    "ar", "ja", "ko", "vi", "zh"
+// 14 Cohere Transcribe 2.0 ISO 639-1 language codes fitting inside LanguageMask's 32-bit bitset.
+inline constexpr std::array<std::string_view, 14> language_codes{
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"
 };
+static_assert(size_t(Language::detect) == language_codes.size());
 
 inline constexpr size_t sample_rate = audio::sample_rate;
 // Every backend transcribes at most this much audio in one pass (backends with tighter buckets may chunk earlier).
@@ -83,7 +80,7 @@ inline std::optional<Language> parse_language(std::string_view code) {
     return std::nullopt;
 }
 
-// Compact 32-bit bitset over all 30 supported ISO 639-1 languages.
+// Compact 32-bit bitset over all 14 supported Cohere ISO 639-1 languages.
 // Under `--lang auto` (`all_supported()`), Cohere uses `<|unklang|>` for automatic language detection / code-switching;
 // when a single language is selected, Cohere locks its 6-token prompt to that language.
 struct LanguageMask {
@@ -125,7 +122,7 @@ struct LanguageMask {
     constexpr bool operator==(LanguageMask other) const { return bits == other.bits; }
     constexpr bool operator!=(LanguageMask other) const { return bits != other.bits; }
 
-    // Parses "auto" or a comma-separated list of supported codes ("de", "en,de,es,pt,ru", "de_DE,en_US").
+    // Parses "auto" or a comma-separated list of supported codes ("de", "en,de,es,pt,ja", "de_DE,en_US").
     static std::optional<LanguageMask> parse(std::string_view spec) {
         spec = trim(spec);
         if (spec.empty())

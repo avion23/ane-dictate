@@ -179,7 +179,17 @@ int main() try {
     check(!dictate::parse_precision("int8").has_value(), "reject unknown precision");
     check(dictate::parse_language("auto") == dictate::Language::detect, "parse auto");
     check(dictate::parse_language("de") == dictate::Language::de, "parse de");
-    check(!dictate::parse_language("xx").has_value(), "reject unknown lang");
+    for (const char *code : {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}) {
+        const auto parsed = dictate::parse_language(code);
+        check(parsed.has_value() && *parsed != dictate::Language::detect, "parse supported Cohere language");
+        const auto mask = dictate::LanguageMask::parse(code);
+        check(mask.has_value() && mask->single_language() == parsed, "LanguageMask round-trips Cohere language");
+    }
+    for (const char *removed :
+         {"ru", "uk", "bg", "cs", "sk", "hu", "ro", "hr", "sl", "da", "sv", "fi", "et", "lv", "lt", "mt", "xx"}) {
+        check(!dictate::parse_language(removed).has_value(), "reject non-Cohere/unknown lang");
+        check(!dictate::LanguageMask::parse(removed).has_value(), "LanguageMask rejects non-Cohere/unknown lang");
+    }
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "config-test: %s\n", e.what());

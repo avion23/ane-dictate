@@ -45,7 +45,3 @@ class SafetensorsFile {
 };
 
 } // namespace dictate::ane_io
-
-namespace dictate::parakeet {
-using ane_io::SafetensorsFile;
-} // namespace dictate::parakeet

@@ -215,49 +215,10 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
     tail_a = std::move(merged);
 }
 
-void join_resumed(std::vector<Word> &tail_a, std::vector<Word> &words_b, size_t from, size_t overlap_end) {
-    constexpr size_t max_drift = sample_rate * 64 / 100; // 640 ms, as merge_overlap_words()
-    const size_t m = tail_a.size();
-    const size_t n = size_t(std::find_if(words_b.begin(), words_b.end(),
-                                         [&](const Word &w) { return w.start_sample >= overlap_end; }) -
-                            words_b.begin());
-    const auto same = [&](size_t i, size_t j) {
-        const Word &a = tail_a[i], &b = words_b[j];
-        const size_t mid_a = midpoint(a), mid_b = midpoint(b);
-        if ((mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a) > max_drift)
-            return false;
-        const bool disjoint = a.start_sample >= b.end_sample || b.start_sample >= a.end_sample;
-        const bool across_from = (mid_a < from) != (mid_b < from);
-        if (disjoint && across_from && (i + 1 < m || j > 0))
-            return false;
-        return same_word(a.text, b.text);
-    };
-    const auto lcs = build_lcs_table(m, n, same);
-    const auto at = [&](size_t i, size_t j) -> uint32_t { return lcs[i * (n + 1) + j]; };
-    for (size_t i = 0, j = 0; i < m && j < n;) {
-        if (same(i, j) && at(i, j) == at(i + 1, j + 1) + 1) {
-            // The first word both wrote: the earlier piece up to it, the later piece from it on.
-            tail_a.resize(i);
-            words_b.erase(words_b.begin(), words_b.begin() + std::ptrdiff_t(j));
-            return;
-        }
-        if (at(i + 1, j) >= at(i, j + 1))
-            ++i;
-        else
-            ++j;
-    }
-    tail_a.erase(std::remove_if(tail_a.begin(), tail_a.end(), [&](const Word &w) { return w.start_sample >= from; }),
-                 tail_a.end());
-}
-
-bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next,
-                  std::optional<size_t> from) {
+bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next) {
     bool merged = false;
     if (seam.overlap_end != 0) {
-        if (from && !words.empty()) {
-            join_resumed(seam.pending, words, *from, seam.overlap_end);
-            merged = true;
-        } else if (!words.empty()) {
+        if (!words.empty()) {
             const auto head_end = std::find_if(words.begin(), words.end(),
                                                [&](const Word &w) { return w.start_sample >= seam.overlap_end; });
             const std::vector<Word> head(std::make_move_iterator(words.begin()), std::make_move_iterator(head_end));
@@ -283,25 +244,23 @@ bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool o
 
 size_t Transcriber::first_piece(const float *samples, size_t n) const { return piece_size(samples, n, chunk_limit()); }
 
-PieceWords Transcriber::transcribe_words(const float *samples, size_t n, Language language, std::optional<size_t>) {
-    PieceWords out;
+std::vector<Word> Transcriber::transcribe_words(const float *samples, size_t n, Language language) {
+    std::vector<Word> out;
     for (auto &word : split_words(transcribe(samples, n, language)))
-        out.words.push_back({std::move(word), 0, 0, 1.f});
+        out.push_back({std::move(word), 0, 0, 1.f});
     return out;
 }
 
-PieceWords Transcriber::piece_words(const float *samples, size_t n, Language language,
-                                    std::optional<size_t> resume_at) {
+std::vector<Word> Transcriber::piece_words(const float *samples, size_t n, Language language) {
     if (n > chunk_limit())
         throw std::invalid_argument("a piece is longer than the model's chunk limit");
     timing_ = {};
-    PieceWords out;
+    std::vector<Word> out;
     if (n >= sample_rate / 100)
-        out = transcribe_words(samples, n, language, resume_at);
+        out = transcribe_words(samples, n, language);
     timing_.chunks = 1;
     return out;
 }
-
 
 std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language language) {
     timing_ = {};
@@ -310,10 +269,8 @@ std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language
         return out;
     const auto plan = plan_pieces(samples, chunk_limit());
     Seam seam;
-    std::optional<size_t> resume_at; // set behind a piece that is cut through speech
     for (const Piece &p : plan) {
-        auto [piece, from] = transcribe_words(samples.data() + p.at, p.size, language, resume_at);
-        resume_at = p.overlaps_next ? std::optional<size_t>(p.size - piece_overlap) : std::nullopt;
+        auto piece = transcribe_words(samples.data() + p.at, p.size, language);
         // A piece that shares samples with a neighbour is merged with it by the place of its words.
         const bool seamed = p.overlaps_next || seam.overlap_end != 0;
         if (seamed)
@@ -325,8 +282,7 @@ std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language
             }
         }
         if (seamed)
-            stitch_piece(seam, piece, p.at + p.size, p.overlaps_next,
-                         from ? std::optional<size_t>(p.at + *from) : std::nullopt);
+            stitch_piece(seam, piece, p.at + p.size, p.overlaps_next);
         out.insert(out.end(), std::make_move_iterator(piece.begin()), std::make_move_iterator(piece.end()));
     }
     timing_.chunks = plan.size();
@@ -338,10 +294,8 @@ std::string Transcriber::operator()(const std::vector<float> &samples, Language 
 }
 
 std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string &model_dir, Precision precision) {
-    switch (backend) {
-    case Backend::cohere_coreml:
-        return make_cohere_coreml_transcriber(model_dir, precision);
-    }
-    throw std::invalid_argument("unknown backend");
+    if (backend != Backend::cohere_coreml)
+        throw std::invalid_argument("unknown backend");
+    return make_cohere_coreml_transcriber(model_dir, precision);
 }
 } // namespace dictate
