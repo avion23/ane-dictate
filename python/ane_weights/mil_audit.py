@@ -1,0 +1,170 @@
+"""Self-contained CoreML MIL text & MILBlob v2 (`weights/weight.bin`) parsing helpers for bundle auditing."""
+
+from __future__ import annotations
+
+import math
+import mmap
+import re
+import struct
+from pathlib import Path
+
+import numpy as np
+
+MIL_STMT_RE = re.compile(
+    r"^\s*(?:tensor<[^>]+>|\w+)\s+(?P<var>\w+)\s*=\s*(?P<op>\w+)\((?P<args>.*)\)\[(?P<attrs>.*)\];\s*$"
+)
+MIL_NAME_RE = re.compile(r'name\s*=\s*(?:tensor<string,\s*\[\]>|string)\("([^"]+)"\)')
+MIL_BLOB_RE = re.compile(
+    r"(?P<key>\w+)\s*=\s*tensor<(?P<dtype>\w+),\s*\[(?P<shape>[^\]]*)\]>"
+    r"\(BLOBFILE\(.*?\boffset\s*=\s*(?:tensor<uint64,\s*\[\]>|uint64)\((?P<offset>\d+)\)\)\)"
+)
+MIL_SCALAR_RE = re.compile(r"\bval\s*=\s*(?:tensor<(?P<tdtype>\w+),\s*\[\]>|(?P<sdtype>\w+))\((?P<val>[^)]+)\)")
+MIL_KV_RE = re.compile(r"\b(\w+)\s*=\s*(\w+)\b")
+
+
+def parse_mil_float(token: str) -> float:
+    """Parses a decimal or C99 hex floating-point scalar literal from CoreML MIL text."""
+    s = token.strip()
+    return float.fromhex(s) if s.startswith(("0x", "+0x", "-0x")) else float(s)
+
+
+def index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int, int, int]]:
+    """Parses MILBlob v2 descriptors and verifies every FP16/FP32 record is finite."""
+    size = len(mm)
+    if size < 64:
+        raise ValueError(f"{blob_path}: file smaller than 64-byte MILBlob header ({size} bytes)")
+    count, version = struct.unpack_from("<II", mm, 0)
+    if version != 2:
+        raise ValueError(f"{blob_path}: expected MILBlob v2, got version {version}")
+    if count < 1:
+        raise ValueError(f"{blob_path}: empty MILBlob (count={count})")
+    records: dict[int, tuple[int, int, int, int]] = {}
+    off = 64
+    last_end = 64
+    for idx in range(count):
+        if off + 64 > size:
+            raise ValueError(f"{blob_path}: truncated record {idx} metadata at offset {off}")
+        sentinel, dtype, payload_bytes, data_start, padding_bits = struct.unpack_from("<IIQQQ", mm, off)
+        if sentinel != 0xDEADBEEF:
+            raise ValueError(f"{blob_path}: bad MILBlob sentinel {sentinel:#x} at offset {off}")
+        if data_start != off + 64 or payload_bytes == 0 or data_start + payload_bytes > size:
+            raise ValueError(
+                f"{blob_path}: invalid MILBlob extent at offset {off} "
+                f"(data_start={data_start}, payload_bytes={payload_bytes}, file_size={size})"
+            )
+        if dtype == 1:
+            if payload_bytes % 2 != 0:
+                raise ValueError(f"{blob_path}: misaligned FP16 record at offset {off}")
+            arr = np.frombuffer(mm, dtype="<f2", count=payload_bytes // 2, offset=data_start)
+            all_finite = bool(np.all(np.isfinite(arr)))
+            del arr
+            if not all_finite:
+                raise ValueError(f"{blob_path}: non-finite FP16 weight record at offset {off}")
+        elif dtype == 2:
+            if payload_bytes % 4 != 0:
+                raise ValueError(f"{blob_path}: misaligned FP32 record at offset {off}")
+            arr = np.frombuffer(mm, dtype="<f4", count=payload_bytes // 4, offset=data_start)
+            all_finite = bool(np.all(np.isfinite(arr)))
+            del arr
+            if not all_finite:
+                raise ValueError(f"{blob_path}: non-finite FP32 weight record at offset {off}")
+        elif dtype in (8, 11):
+            if padding_bits >= 8 or padding_bits % 4 != 0 or payload_bytes * 8 <= padding_bits:
+                raise ValueError(f"{blob_path}: invalid 4-bit padding_bits={padding_bits} at offset {off}")
+        elif dtype not in (3, 4):
+            raise ValueError(f"{blob_path}: unsupported MILBlob dtype {dtype} at offset {off}")
+        records[off] = (dtype, payload_bytes, data_start, padding_bits)
+        last_end = data_start + payload_bytes
+        off = (last_end + 63) & ~63
+    aligned_end = off
+    if size == last_end:
+        return records
+    if size == aligned_end:
+        if mm[last_end:aligned_end] != b"\x00" * (aligned_end - last_end):
+            raise ValueError(f"{blob_path}: non-zero trailing padding after MILBlob records")
+        return records
+    raise ValueError(f"{blob_path}: trailing bytes after MILBlob records ({last_end}/{aligned_end} != {size})")
+
+
+def decode_milblob_tensor(
+    mm: mmap.mmap,
+    records: dict[int, tuple[int, int, int, int]],
+    offset: int,
+    shape: tuple[int, ...],
+) -> np.ndarray:
+    """Decodes one indexed MILBlob v2 record into a reshaped NumPy array."""
+    if offset not in records:
+        raise ValueError(f"MILBlob offset {offset} not found in weight.bin")
+    dtype, payload_bytes, data_start, padding_bits = records[offset]
+    numel = math.prod(shape) if shape else 1
+    if dtype == 1:
+        arr = np.frombuffer(mm, dtype="<f2", count=payload_bytes // 2, offset=data_start).astype(np.float32)
+    elif dtype == 2:
+        arr = np.frombuffer(mm, dtype="<f4", count=payload_bytes // 4, offset=data_start).astype(np.float32)
+    elif dtype == 4:
+        arr = np.array(np.frombuffer(mm, dtype=np.int8, count=payload_bytes, offset=data_start), copy=True)
+    elif dtype == 3:
+        arr = np.array(np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start), copy=True)
+    elif dtype in (8, 11):
+        raw = np.frombuffer(mm, dtype=np.uint8, count=payload_bytes, offset=data_start)
+        unpacked = np.empty(raw.size * 2, dtype=np.uint8)
+        unpacked[0::2] = raw & 0x0F
+        unpacked[1::2] = (raw >> 4) & 0x0F
+        del raw
+        n_elems = (payload_bytes * 8 - padding_bits) // 4
+        arr = unpacked[:n_elems]
+        if dtype == 8:
+            arr = ((arr.astype(np.int8) ^ np.int8(8)) - np.int8(8)).astype(np.int8)
+    else:
+        raise ValueError(f"Unsupported MILBlob dtype {dtype} at offset {offset}")
+    if arr.size != numel:
+        raise ValueError(f"MILBlob offset {offset}: decoded {arr.size} elements, expected {numel} for shape {shape}")
+    return arr.reshape(shape)
+
+
+def parse_mil_program(
+    mil_path: Path,
+) -> tuple[dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]]]:
+    """Parses statements in a CoreML `model.mil` program into `(ops_by_name, vars_by_name)` maps."""
+    ops_by_name: dict[str, tuple[str, str, str, str]] = {}
+    vars_by_name: dict[str, tuple[str, str, str, str]] = {}
+    for line in mil_path.read_text(encoding="utf-8").splitlines():
+        m = MIL_STMT_RE.match(line)
+        if m is None:
+            continue
+        var, op, args, attrs = m.group("var", "op", "args", "attrs")
+        nm = MIL_NAME_RE.search(attrs)
+        op_name = nm.group(1) if nm is not None else var
+        ops_by_name[op_name] = (op, var, args, attrs)
+        vars_by_name[var] = (op, op_name, args, attrs)
+    return ops_by_name, vars_by_name
+
+
+def mil_blob_args(text: str) -> dict[str, tuple[str, tuple[int, ...], int]]:
+    """Extracts `key -> (dtype, shape, offset)` descriptors for BLOBFILE references in MIL args/attrs."""
+    out: dict[str, tuple[str, tuple[int, ...], int]] = {}
+    for m in MIL_BLOB_RE.finditer(text):
+        shape_txt = m.group("shape").strip()
+        shape = tuple(int(s.strip()) for s in shape_txt.split(",") if s.strip()) if shape_txt else ()
+        out[m.group("key")] = (m.group("dtype"), shape, int(m.group("offset")))
+    return out
+
+
+def mil_arg_vars(args: str) -> dict[str, str]:
+    """Extracts `param -> var_name` bindings from a MIL op argument string."""
+    return dict(MIL_KV_RE.findall(args))
+
+
+__all__ = [
+    "MIL_BLOB_RE",
+    "MIL_KV_RE",
+    "MIL_NAME_RE",
+    "MIL_SCALAR_RE",
+    "MIL_STMT_RE",
+    "decode_milblob_tensor",
+    "index_milblob_v2",
+    "mil_arg_vars",
+    "mil_blob_args",
+    "parse_mil_float",
+    "parse_mil_program",
+]
