@@ -49,6 +49,7 @@ from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
     COHERE_SUPPORTED_LANGUAGES,
+    SWIGLU_DOWN_GAUGE,
     CohereConfig,
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
@@ -65,11 +66,13 @@ from ane_weights.cohere.spec import (
 from ane_weights.eval import compare as eval_compare
 from ane_weights.mil_audit import (
     MIL_SCALAR_RE,
+    decode_milblob_tensor,
     index_milblob_v2,
     mil_arg_vars,
     mil_blob_args,
     parse_mil_float,
     parse_mil_program,
+    verify_milblob_binding,
 )
 from ane_weights.safetensors_io import read_safetensors_header, sha256_file
 
@@ -522,6 +525,33 @@ def _audit_cohere_cpu_head_v2(
         lm_q = read_tensor("dec.lm_head.q", "<i1")
         lm_scale = read_tensor("dec.lm_head.scale", "<f4")
 
+        for base in sorted(matrix8_bases):
+            if base == "dec.lm_head":
+                mq, ms = lm_q, lm_scale
+            else:
+                q_info = header[base + ".q"]
+                s_info = header[base + ".scale"]
+                qs, qe = int(q_info["data_offsets"][0]), int(q_info["data_offsets"][1])
+                ss, se = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
+                mq = np.frombuffer(mm, dtype="<i1", count=(qe - qs), offset=data_offset + qs).reshape(
+                    tuple(int(d) for d in q_info["shape"])
+                )
+                ms = np.frombuffer(mm, dtype="<f4", count=(se - ss) // 4, offset=data_offset + ss).reshape(
+                    tuple(int(d) for d in s_info["shape"])
+                )
+            err_msg: str | None = None
+            if np.any(ms < 0.0):
+                err_msg = f"{head_path}: Matrix8 {base}.scale contains negative scale ({float(np.min(ms)):.6g})"
+            elif np.any(mq == -128):
+                err_msg = f"{head_path}: Matrix8 {base}.q contains forbidden int8 code -128"
+            else:
+                zero_rows = ms == 0.0
+                if np.any(zero_rows) and np.any(mq[zero_rows] != 0):
+                    err_msg = f"{head_path}: Matrix8 {base}.q has non-zero codes in zero-scale row(s)"
+            del mq, ms
+            if err_msg is not None:
+                raise ValueError(err_msg)
+
     if np.any(special_ids >= cfg.dec_vocab):
         raise ValueError(f"{head_path}: dec.embed_special.ids contains out-of-range id >= {cfg.dec_vocab}")
     special_id_set = {int(i) for i in special_ids.tolist()}
@@ -570,6 +600,7 @@ def _audit_cohere_mlmodelc_stage(
     layer_end: int,
     t_cap: int,
     is_last_stage: bool,
+    allow_legacy_ungauged: bool = False,
 ) -> dict[str, Any]:
     """Audits one compiled Cohere `.mlmodelc` stage directly from `model.mil` + `weights/weight.bin`."""
     mil_path = mlmodelc_dir / "model.mil"
@@ -601,6 +632,7 @@ def _audit_cohere_mlmodelc_stage(
     ops_by_name, vars_by_name = parse_mil_program(mil_path)
     _, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     expected_eps = float(np.float16(max(lifted_eps, 9.536743e-7)))
+    expected_inv_gauge = float(np.float16(1.0 / SWIGLU_DOWN_GAUGE))
     expect_peak_guard = cfg.enc_layers >= 48
 
     op_tiers: dict[str, PrecisionTier] = {}
@@ -608,6 +640,7 @@ def _audit_cohere_mlmodelc_stage(
     tier_counts = {tier.value: 0 for tier in PrecisionTier}
     peak_guarded_rms_norms = 0
     total_rms_norms = 0
+    swiglu_gauged_ops = 0
 
     with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         records = index_milblob_v2(mm, blob_path)
@@ -623,9 +656,27 @@ def _audit_cohere_mlmodelc_stage(
             dtype, shape, off = blobs[key]
             if dtype not in expected_dtypes:
                 raise ValueError(f"{mlmodelc_dir.name}: {what}.{key} dtype {dtype!r} not in {expected_dtypes}")
-            if off not in records:
-                raise ValueError(f"{mlmodelc_dir.name}: {what}.{key} BLOBFILE offset {off} not found in weight.bin")
+            verify_milblob_binding(records, dtype, shape, off, f"{mlmodelc_dir.name}: {what}.{key}")
             return dtype, shape, off
+
+        def check_scalar_const(var_name: str | None, what: str) -> float:
+            if var_name not in vars_by_name or vars_by_name[var_name][0] != "const":
+                raise ValueError(f"{mlmodelc_dir.name}: {what} missing scalar const")
+            c_attrs = vars_by_name[var_name][3]
+            sm = MIL_SCALAR_RE.search(c_attrs)
+            if sm is not None:
+                val = parse_mil_float(sm.group("val"))
+                if not math.isfinite(val):
+                    raise ValueError(f"{mlmodelc_dir.name}: {what} has non-finite scalar {sm.group('val')!r}")
+                return val
+            c_blobs = mil_blob_args(c_attrs)
+            if "val" in c_blobs:
+                _, c_shape, c_off = check_blob(c_blobs, "val", what, ("fp16", "fp32"))
+                arr = decode_milblob_tensor(mm, records, c_off, c_shape).reshape(-1)
+                if arr.size != 1 or not math.isfinite(float(arr[0])):
+                    raise ValueError(f"{mlmodelc_dir.name}: {what} scalar BLOBFILE is not single finite value")
+                return float(arr[0])
+            raise ValueError(f"{mlmodelc_dir.name}: {what} has unparseable scalar const")
 
         def check_rmsnorm(prefix: str) -> None:
             nonlocal peak_guarded_rms_norms, total_rms_norms
@@ -655,14 +706,8 @@ def _audit_cohere_mlmodelc_stage(
                 )
 
             eps_args = mil_arg_vars(ops_by_name[eps_name][2])
-            eps_var = eps_args.get("y")
-            if eps_var not in vars_by_name:
-                raise ValueError(f"{mlmodelc_dir.name}: {eps_name} missing epsilon const")
-            eps_m = MIL_SCALAR_RE.search(vars_by_name[eps_var][3])
-            if eps_m is None:
-                raise ValueError(f"{mlmodelc_dir.name}: {eps_name} has unparseable epsilon const")
-            eps_val = parse_mil_float(eps_m.group("val"))
-            if abs(eps_val - expected_eps) > 1e-7:
+            eps_val = check_scalar_const(eps_args.get("y"), f"{eps_name} epsilon")
+            if not math.isfinite(eps_val) or abs(eps_val - expected_eps) > 1e-7:
                 raise ValueError(
                     f"{mlmodelc_dir.name}: {eps_name} epsilon={eps_val:g}, expected {expected_eps:g}"
                 )
@@ -693,12 +738,23 @@ def _audit_cohere_mlmodelc_stage(
                     tier = PrecisionTier.FP16
                 elif prod_op == "constexpr_blockwise_shift_scale":
                     blobs = mil_blob_args(prod_args + ", " + prod_attrs)
-                    check_blob(blobs, "data", f"{op_name}.weight", ("int8",))
-                    check_blob(blobs, "scale", f"{op_name}.weight", ("fp16",))
+                    _, d_shape, d_off = check_blob(blobs, "data", f"{op_name}.weight", ("int8",))
+                    _, s_shape, s_off = check_blob(blobs, "scale", f"{op_name}.weight", ("fp16",))
                     if "offset" in blobs:
                         raise ValueError(
                             f"{mlmodelc_dir.name}: {op_name} uses asymmetric offset Q8 (must be symmetric)"
                         )
+                    if not d_shape or s_shape[0] != d_shape[0] or math.prod(s_shape[1:]) != 1:
+                        raise ValueError(
+                            f"{mlmodelc_dir.name}: {op_name} Q8 scale shape {s_shape} incompatible with data {d_shape}"
+                        )
+                    q8_scales = decode_milblob_tensor(mm, records, s_off, s_shape).reshape(-1)
+                    if not np.all(np.isfinite(q8_scales)) or np.any(q8_scales < 0.0):
+                        raise ValueError(f"{mlmodelc_dir.name}: {op_name} has negative or non-finite Q8 scale")
+                    if np.any(q8_scales == 0.0):
+                        q8_data = decode_milblob_tensor(mm, records, d_off, d_shape).reshape(d_shape[0], -1)
+                        if np.any(q8_data[q8_scales == 0.0] != 0):
+                            raise ValueError(f"{mlmodelc_dir.name}: {op_name} has non-zero Q8 codes under zero scale")
                     tier = PrecisionTier.Q8_CHANNEL
                 elif prod_op == "constexpr_lut_to_dense":
                     blobs = mil_blob_args(prod_args + ", " + prod_attrs)
@@ -718,6 +774,42 @@ def _audit_cohere_mlmodelc_stage(
                 op_tiers[op_name] = tier
                 verified_linear_weight_vars.add(w_var)
                 tier_counts[tier.value] += 1
+
+            # Verify SwiGLU down-projection intermediate gauge (`u * 1/16` -> `mid` -> `down`).
+            for ff_tag in ("ff1", "ff2"):
+                ug_name = f"l{l_idx}_{ff_tag}_u_gauge"
+                mid_name = f"l{l_idx}_{ff_tag}_mid"
+                down_name = f"l{l_idx}_{ff_tag}_down"
+                has_ug = ug_name in ops_by_name and mid_name in ops_by_name
+                if not has_ug:
+                    if not allow_legacy_ungauged:
+                        raise ValueError(
+                            f"{mlmodelc_dir.name}: SwiGLU {down_name} missing input gauge {ug_name}/{mid_name} "
+                            "(pass --allow-legacy-ungauged to permit legacy ungauged bundles)"
+                        )
+                    continue
+                if ops_by_name[ug_name][0] != "mul":
+                    raise ValueError(f"{mlmodelc_dir.name}: {ug_name} must be mul, got {ops_by_name[ug_name][0]!r}")
+                if ops_by_name[mid_name][0] != "mul":
+                    raise ValueError(f"{mlmodelc_dir.name}: {mid_name} must be mul, got {ops_by_name[mid_name][0]!r}")
+                ug_args = mil_arg_vars(ops_by_name[ug_name][2])
+                ug_scale: float | None = None
+                for arg_k in ("y", "x"):
+                    cand_v = ug_args.get(arg_k)
+                    if cand_v in vars_by_name and vars_by_name[cand_v][0] == "const":
+                        ug_scale = check_scalar_const(cand_v, f"{ug_name}.{arg_k}")
+                        break
+                if ug_scale is None or abs(ug_scale - expected_inv_gauge) > 1e-7:
+                    raise ValueError(
+                        f"{mlmodelc_dir.name}: {ug_name} input gauge={ug_scale}, expected {expected_inv_gauge:g}"
+                    )
+                mid_args = mil_arg_vars(ops_by_name[mid_name][2])
+                if ops_by_name[ug_name][1] not in (mid_args.get("x"), mid_args.get("y")):
+                    raise ValueError(f"{mlmodelc_dir.name}: {mid_name} does not consume {ug_name}")
+                down_args = mil_arg_vars(ops_by_name[down_name][2])
+                if down_args.get("x") != ops_by_name[mid_name][1]:
+                    raise ValueError(f"{mlmodelc_dir.name}: {down_name} does not consume {mid_name}")
+                swiglu_gauged_ops += 1
 
             # Depthwise conv MUST remain FP16 const (never quantized).
             dw_name = f"l{l_idx}_dw"
@@ -754,12 +846,20 @@ def _audit_cohere_mlmodelc_stage(
                 raise ValueError(f"{mlmodelc_dir.name}: enc_final_masked does not apply valid_mask")
 
         # Eternal Law: zero non-layer constants (RoPE cos_tbl/sin_tbl mul_*_y, norms, biases) may be quantized.
-        for var_name, (prod_op, _op_name, _prod_args, _prod_attrs) in sorted(vars_by_name.items()):
+        for var_name, (prod_op, _op_name, prod_args, prod_attrs) in sorted(vars_by_name.items()):
             if prod_op.startswith("constexpr_") and var_name not in verified_linear_weight_vars:
                 raise ValueError(
                     f"{mlmodelc_dir.name}: non-layer constant {var_name!r} was quantized via {prod_op!r} "
                     "(RoPE tables and non-layer constants must remain FP16 const)"
                 )
+            for key, (b_dtype, b_shape, b_off) in {**mil_blob_args(prod_args), **mil_blob_args(prod_attrs)}.items():
+                verify_milblob_binding(records, b_dtype, b_shape, b_off, f"{mlmodelc_dir.name}: {var_name}.{key}")
+            for sm in MIL_SCALAR_RE.finditer(prod_attrs):
+                sdt = (sm.group("tdtype") or sm.group("sdtype") or "").lower()
+                if sdt in ("fp16", "fp32", "fp64") and not math.isfinite(parse_mil_float(sm.group("val"))):
+                    raise ValueError(
+                        f"{mlmodelc_dir.name}: {var_name} has non-finite scalar constant {sm.group('val')!r}"
+                    )
 
     size_bytes = sum(p.stat().st_size for p in mlmodelc_dir.rglob("*") if p.is_file())
     return {
@@ -771,6 +871,7 @@ def _audit_cohere_mlmodelc_stage(
         "blob_records": len(records),
         "rms_norms_checked": total_rms_norms,
         "peak_guarded_rms_norms": peak_guarded_rms_norms,
+        "swiglu_gauged_ops": swiglu_gauged_ops,
         "tier_counts": tier_counts,
         "op_tiers": op_tiers,
     }
@@ -919,6 +1020,7 @@ def verify_cohere_bundle(
     fp8_scales_path: Path | None = None,
     precision: str | None = None,
     allow_missing_fp8_scales: bool = False,
+    allow_legacy_ungauged: bool = False,
     verify_sha256: bool = False,
     report_json: Path | None = None,
 ) -> dict[str, Any]:
@@ -978,6 +1080,7 @@ def verify_cohere_bundle(
                 layer_end=l_hi,
                 t_cap=cap,
                 is_last_stage=(s_idx + 1 == len(stage_list)),
+                allow_legacy_ungauged=allow_legacy_ungauged,
             )
             merged_tiers.update(s_rep["op_tiers"])
             stage_bytes_by_bucket[cap].append(int(s_rep["size_bytes"]))
@@ -1181,6 +1284,7 @@ def _run_quality_and_bench_gates(
     snr_sweep: bool,
     eval_mode: str,
     artifacts_dir: Path,
+    baseline_quality_config: str | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     if baseline_quality_json is not None and eval_stream_bin is None:
         raise ValueError("--baseline-quality-json requires --eval-stream")
@@ -1235,13 +1339,21 @@ def _run_quality_and_bench_gates(
 
         if baseline_quality_json is not None:
             base_payload = json.loads(baseline_quality_json.read_text(encoding="utf-8"))
+            resolved_base_cfg = baseline_quality_config or cfg_spec
+            if baseline_quality_config is not None and ":" in baseline_quality_config:
+                base_cfg_mode = baseline_quality_config.rsplit(":", 1)[-1]
+                if base_cfg_mode in ("batch", "live") and base_cfg_mode != eval_mode:
+                    raise ValueError(
+                        f"--baseline-config {baseline_quality_config!r} mode {base_cfg_mode!r} "
+                        f"!= candidate eval_mode {eval_mode!r}"
+                    )
             if isinstance(base_payload, dict) and isinstance(base_payload.get("items"), list):
                 base_mode = base_payload.get("mode")
                 if base_mode is not None and str(base_mode) != eval_mode:
                     raise ValueError(
                         f"{baseline_quality_json}: baseline mode {base_mode!r} != candidate eval_mode {eval_mode!r}"
                     )
-            _, items_a = eval_compare._extract_scored_items(base_payload, cfg_spec)
+            _, items_a = eval_compare._extract_scored_items(base_payload, resolved_base_cfg)
             _, items_b = eval_compare._extract_scored_items(q_payload, cfg_spec)
             cmp_res = eval_compare.compare_scored_items(
                 items_a,
@@ -1307,6 +1419,7 @@ def run_cohere_pipeline(
     bench_bin: Path | None = None,
     baseline_quality_json: Path | None = None,
     baseline_bench_json: Path | None = None,
+    baseline_quality_config: str | None = None,
     lang: str = "en",
     snr_sweep: bool = True,
     eval_mode: str = "batch",
@@ -1453,6 +1566,7 @@ def run_cohere_pipeline(
                 snr_sweep=snr_sweep,
                 eval_mode=eval_mode,
                 artifacts_dir=artifacts_dir,
+                baseline_quality_config=baseline_quality_config,
             )
             report["gates"] = gate_report
             rss.mark("gates_done")
@@ -1545,6 +1659,11 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         help="Baseline eval-quality JSON for paired bootstrap + TOST non-inferiority gate.",
     )
     parser.add_argument(
+        "--baseline-config",
+        default=None,
+        help="Optional baseline config key in --baseline-quality-json (e.g. cohere-coreml:q8:batch).",
+    )
+    parser.add_argument(
         "--baseline-bench-json",
         type=Path,
         default=None,
@@ -1582,6 +1701,11 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         help="Explicitly allow auditing without fp8_scales.safetensors (skips fp8 MAC law checks).",
     )
     p_ver.add_argument(
+        "--allow-legacy-ungauged",
+        action="store_true",
+        help="Explicitly permit auditing legacy bundles built without SwiGLU down input gauges.",
+    )
+    p_ver.add_argument(
         "--verify-sha256",
         action="store_true",
         help="Verify full SHA-256 digests for every file listed in bundle_manifest.json.",
@@ -1599,6 +1723,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
                     fp8_scales_path=args.fp8_scales,
                     precision=args.precision,
                     allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),
+                    allow_legacy_ungauged=bool(getattr(args, "allow_legacy_ungauged", False)),
                     verify_sha256=bool(args.verify_sha256),
                     report_json=args.json,
                 )
@@ -1639,6 +1764,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         bench_bin=args.bench_bin,
         baseline_quality_json=args.baseline_quality_json,
         baseline_bench_json=args.baseline_bench_json,
+        baseline_quality_config=args.baseline_config,
         lang=str(args.lang),
         snr_sweep=not bool(args.no_snr_sweep),
         eval_mode=str(args.eval_mode),

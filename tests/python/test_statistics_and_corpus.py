@@ -109,20 +109,33 @@ def test_positional_aligned_punct_catches_misplaced_marks_and_tracks_questions()
     assert itn_aligned["?"] == (1, 1, 1)
     assert itn_aligned["."] == (0, 0, 0)
 
-    scored = am.score_row(
-        {"category": "questions", "wav": "/t/q.wav", "ref": "Können Sie 250 € zahlen?", "lang": "de"},
-        {
-            "wav": "/t/q.wav",
-            "text": "können sie zweihundertfünfzig euro zahlen?",
-            "eval_count": 1,
-            "encoder_ms": 12.0,
-            "total_ms": 15.0,
-            "audio_s": 2.0,
-            "duty_pct": 0.6,
-        },
+    de_itn_punct = am.aligned_punct_counts(
+        "Können Sie 250 € zahlen?",
+        "können sie zweihundertfünfzig euro zahlen?",
+        lang="de",
     )
-    assert (scored["norm_sub"], scored["norm_del"], scored["norm_ins"]) == (0, 0, 0)
-    assert scored["question_f1_pct"] == 100.0 and scored["aligned_punct_f1_pct"] == 100.0
+    assert de_itn_punct["?"] == (1, 1, 1) and de_itn_punct["all"] == (1, 1, 1)
+
+    de_hyp_row = {
+        "wav": "/t/q.wav",
+        "text": "können sie heute bezahlen?",
+        "eval_count": 1,
+        "encoder_ms": 12.0,
+        "total_ms": 15.0,
+        "audio_s": 2.0,
+        "duty_pct": 0.6,
+    }
+    scored_lang = am.score_row(
+        {"category": "questions", "wav": "/t/q.wav", "ref": "Können Sie heute bezahlen?", "lang": "de"},
+        de_hyp_row,
+    )
+    scored_language = am.score_row(
+        {"category": "questions", "wav": "/t/q.wav", "ref": "Können Sie heute bezahlen?", "language": "de"},
+        de_hyp_row,
+    )
+    assert {k: v for k, v in scored_lang.items() if k != "lang"} == scored_language
+    assert (scored_lang["norm_sub"], scored_lang["norm_del"], scored_lang["norm_ins"]) == (0, 0, 0)
+    assert scored_lang["question_f1_pct"] == 100.0 and scored_lang["aligned_punct_f1_pct"] == 100.0
 
 
 # --- 2. Non-parametric paired statistical suite & power / calibration diagnostics --------------------------

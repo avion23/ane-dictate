@@ -13,10 +13,11 @@ import math
 import re
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
+from scipy.stats import binomtest
 
 MODES: tuple[str, ...] = ("batch", "live")
 CALIBRATION_BINS = 10
@@ -216,9 +217,36 @@ _WER_METRIC_KEYS: dict[str, tuple[str, str, str, str]] = {
 }
 
 
+_KEEP_OPEN_ASR_MARKS: frozenset[str] = frozenset({"\u3099", "\u309a"})
+
+
+def _extract_word_tokens(text: str, *, strip_edge_apostrophe: bool = True) -> list[str]:
+    """Splits text into word tokens keeping Unicode letters (L), marks (M), numbers (N), and inner apostrophes."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    for ch in text:
+        if ch == "'" or unicodedata.category(ch)[0] in ("L", "M", "N"):
+            buf.append(ch)
+        elif buf:
+            tok = "".join(buf)
+            if strip_edge_apostrophe:
+                tok = tok.strip("'")
+            if tok:
+                tokens.append(tok)
+            buf.clear()
+    if buf:
+        tok = "".join(buf)
+        if strip_edge_apostrophe:
+            tok = tok.strip("'")
+        if tok:
+            tokens.append(tok)
+    return tokens
+
+
 def normalize_words(text: str) -> list[str]:
-    """Raw lowercase words: punctuation dropped, typographic apostrophes folded so ``don\u2019t`` stays one word."""
-    return _NON_WORD_RE.sub(" ", text.lower().translate(_CHAR_FOLD)).split()
+    """Raw lowercase NFC words: marks/diacritics preserved, punctuation dropped, typographic apostrophes folded."""
+    composed = unicodedata.normalize("NFC", text.lower().translate(_CHAR_FOLD))
+    return _extract_word_tokens(composed, strip_edge_apostrophe=True)
 
 
 def cardinal_words(n: int) -> list[str]:
@@ -417,16 +445,27 @@ def _lower(text: str, code: str | None) -> str:
     return (text.translate(_TURKIC_CASE) if code in _TURKIC_LANGUAGES else text).lower()
 
 
-def _orthographic_words(text: str, code: str | None) -> list[str]:
-    """Lower-case words of non-English text with its diacritics and word-internal apostrophes kept.
+def resolve_item_language(item: Mapping[str, Any], *, language: str | None = None) -> str:
+    """Canonical clip language resolution preferring explicit `language`, unifying `language` and `lang` keys."""
+    if language is not None:
+        text = str(language).strip()
+        if not text:
+            raise ValueError(f"empty language code: {language!r}")
+        return text
+    raw_language = item.get("language")
+    raw_lang = item.get("lang")
+    v_language = str(raw_language).strip() if raw_language is not None else ""
+    v_lang = str(raw_lang).strip() if raw_lang is not None else ""
+    if v_language and v_lang and v_language.lower() != v_lang.lower():
+        raise ValueError(f"Conflicting item language tags: language={v_language!r} vs lang={v_lang!r}")
+    return v_language or v_lang or "en"
 
-    NFC composes the letters (so ``e`` + U+0301 equals ``é``), typographic quotes and dashes are folded,
-    punctuation becomes a space and apostrophes at the edge of a word are quotation marks. Nothing else is
-    rewritten: no English title, contraction, spelling or number rule applies to another language.
-    """
+
+def _orthographic_words(text: str, code: str | None) -> list[str]:
+    """Lower-case words of non-English text with Unicode marks, diacritics, and inner apostrophes kept."""
     composed = unicodedata.normalize("NFC", text.translate(_CHAR_FOLD))
     lowered = unicodedata.normalize("NFC", _lower(composed, code))
-    return [tok for raw in _NON_WORD_RE.sub(" ", lowered).split() if (tok := raw.strip("'"))]
+    return _extract_word_tokens(lowered, strip_edge_apostrophe=True)
 
 
 _DE_ONES = (
@@ -860,9 +899,11 @@ def normalize_open_asr_words(text: str, *, language: str | None = "en") -> list[
     chars: list[str] = []
     for ch in unicodedata.normalize("NFKD", folded):
         if unicodedata.combining(ch):
+            if ch in _KEEP_OPEN_ASR_MARKS:
+                chars.append(ch)
             continue
         chars.append(" " if unicodedata.category(ch)[0] in "MSP" else ch)
-    return "".join(chars).split()
+    return unicodedata.normalize("NFC", "".join(chars)).split()
 
 
 def is_hesitation_token(
@@ -982,8 +1023,9 @@ def sign_test_p_value(wins: int, losses: int) -> float:
     if wins < 0 or losses < 0:
         raise ValueError(f"sign test needs non-negative counts, got {wins} and {losses}")
     n = wins + losses
-    tail = sum(math.comb(n, i) for i in range(min(wins, losses) + 1))
-    return min(1.0, 2.0 * tail / 2**n)
+    if n == 0:
+        return 1.0
+    return float(binomtest(min(wins, losses), n, p=0.5).pvalue)
 
 
 def paired_wer_bootstrap(
@@ -1468,39 +1510,18 @@ def score_row(
     """
     ref_text = item["ref"]
     hyp_text = row["text"]
-    raw_item_lang = str(item.get("lang") or item.get("language") or "en").strip() or "en"
+    lang = resolve_item_language(item, language=language)
     ref_w = normalize_words(ref_text)
     hyp_w = normalize_words(hyp_text)
-    lang = language if language is not None else (item.get("language") or item.get("lang") or "en")
-    if language is None and "language" not in item and "lang" in item:
-        if raw_item_lang in SUPPORTED_NORM_LANGUAGES:
-            norm_ref_w = normalize_asr_words(ref_text, lang=raw_item_lang)
-            norm_hyp_w = normalize_asr_words(hyp_text, lang=raw_item_lang)
-        else:
-            norm_ref_w = normalize_asr_words(ref_text, language=raw_item_lang)
-            norm_hyp_w = normalize_asr_words(hyp_text, language=raw_item_lang)
-        counts = wer_counts(ref_text, hyp_text, language=lang)
-        ns, nd, nins = edit_ops(norm_ref_w, norm_hyp_w)
-        counts.update(
-            {
-                "norm_ref_words": len(norm_ref_w),
-                "norm_hyp_words": len(norm_hyp_w),
-                "norm_sub": ns,
-                "norm_del": nd,
-                "norm_ins": nins,
-            }
-        )
-    else:
-        norm_ref_w = normalize_asr_words(ref_text, language=lang)
-        norm_hyp_w = normalize_asr_words(hyp_text, language=lang)
-        counts = wer_counts(ref_text, hyp_text, language=lang)
+    norm_ref_w = normalize_asr_words(ref_text, language=lang)
+    norm_hyp_w = normalize_asr_words(hyp_text, language=lang)
+    counts = wer_counts(ref_text, hyp_text, language=lang)
     ref_chars, norm_ref_chars = " ".join(ref_w), " ".join(norm_ref_w)
     char_errors = char_distance(ref_chars, " ".join(hyp_w))
     norm_char_errors = char_distance(norm_ref_chars, " ".join(norm_hyp_w))
     tech_hit, tech_ref = tech_recall_counts(ref_text, hyp_text)
     punct_tp, punct_ref, punct_hyp = punct_f1_counts(ref_text, hyp_text)
-    punct_lang = str(lang) if lang is not None else raw_item_lang
-    aligned_punct = aligned_punct_counts(ref_text, hyp_text, lang=punct_lang)
+    aligned_punct = aligned_punct_counts(ref_text, hyp_text, lang=lang)
     ap_tp, ap_ref, ap_hyp = aligned_punct["all"]
     q_tp, q_ref, q_hyp = aligned_punct["?"]
     bins = None
@@ -1726,24 +1747,41 @@ def summarize(
     cats: dict[str, dict[str, Any]] = {}
     for name, members in by_cat.items():
         c: dict[str, Any] = {"clips": len(members), **{key: sum(r[key] for r in members) for key in _COUNT_KEYS}}
-        c["wer_pct"] = _ratio_pct(c["sub"] + c["del"] + c["ins"], c["ref_words"])
-        c["norm_wer_pct"] = _ratio_pct(c["norm_sub"] + c["norm_del"] + c["norm_ins"], c["norm_ref_words"])
-        open_errors = c["open_asr_sub"] + c["open_asr_del"] + c["open_asr_ins"]
-        c["open_asr_wer_pct"] = _ratio_pct(open_errors, c["open_asr_ref_words"])
-        c["one_word_quantum_pct"] = _one_word_quantum_pct(c["norm_ref_words"])
+        raw_spoken = [r for r in members if r["ref_words"] > 0]
+        norm_spoken = [r for r in members if r["norm_ref_words"] > 0]
+        oasr_spoken = [r for r in members if r["open_asr_ref_words"] > 0]
+        raw_char_spoken = [r for r in members if r["ref_chars"] > 0]
+        norm_char_spoken = [r for r in members if r["norm_ref_chars"] > 0]
+        c["wer_pct"] = _ratio_pct(
+            sum(r["sub"] + r["del"] + r["ins"] for r in raw_spoken), sum(r["ref_words"] for r in raw_spoken)
+        )
+        c["norm_wer_pct"] = _ratio_pct(
+            sum(r["norm_sub"] + r["norm_del"] + r["norm_ins"] for r in norm_spoken),
+            sum(r["norm_ref_words"] for r in norm_spoken),
+        )
+        open_errors = sum(r["open_asr_sub"] + r["open_asr_del"] + r["open_asr_ins"] for r in oasr_spoken)
+        c["open_asr_wer_pct"] = _ratio_pct(open_errors, sum(r["open_asr_ref_words"] for r in oasr_spoken))
+        c["one_word_quantum_pct"] = _one_word_quantum_pct(sum(r["norm_ref_words"] for r in norm_spoken))
         c.update(padding_waste(members))
         c.update(_rates(c, members))
+        c["cer_pct"] = _ratio_pct(
+            sum(r["char_errors"] for r in raw_char_spoken), sum(r["ref_chars"] for r in raw_char_spoken)
+        )
+        c["norm_cer_pct"] = _ratio_pct(
+            sum(r["norm_char_errors"] for r in norm_char_spoken), sum(r["norm_ref_chars"] for r in norm_char_spoken)
+        )
         c["duty_pct"] = round(100.0 * c["encoder_ms"] / (c["audio_s"] * 1000.0), 2) if c["audio_s"] else 0.0
         cats[name] = c
 
     total = {key: sum(c[key] for c in cats.values()) for key in _COUNT_KEYS}
 
     def speech(errors: Sequence[str], reference: str) -> float | None:
-        """The error rate over the categories that have a reference; words heard in the others are hallucinations."""
-        spoken = [c for c in cats.values() if c[reference] > 0]
-        return _ratio_pct(sum(c[key] for c in spoken for key in errors), sum(c[reference] for c in spoken))
+        """The error rate over utterances that have a reference; empty-reference utterances never leak into WER."""
+        spoken = [r for r in rows if r[reference] > 0]
+        return _ratio_pct(sum(r[key] for r in spoken for key in errors), sum(r[reference] for r in spoken))
 
-    speech_norm_ref_words = sum(c["norm_ref_words"] for c in cats.values())
+    speech_norm_ref_words = sum(r["norm_ref_words"] for r in rows if r["norm_ref_words"] > 0)
+    nonspeech_rows = [r for r in rows if r["ref_words"] == 0 and r["norm_ref_words"] == 0]
     mde = min_detectable_wer_delta_pct(speech_norm_ref_words)
     walls = [r.get("wall_ms") for r in rows]
     wall_ms = round(sum(walls), 2) if walls and all(w is not None for w in walls) else None
@@ -1762,7 +1800,7 @@ def summarize(
         "audio_s": round(total["audio_s"], 3),
         "wall_ms": wall_ms,
         "rtfx": round(total["audio_s"] * 1000.0 / wall_ms, 2) if wall_ms else None,
-        "nonspeech_hallucinated_words": cats.get(nonspeech_category, {}).get("hyp_words", 0),
+        "nonspeech_hallucinated_words": sum(int(r["hyp_words"]) for r in nonspeech_rows),
         "clause_mid_breaks": cats.get(mid_break_category, {}).get("mid_breaks", 0),
         "categories": cats,
         "items": list(rows),
@@ -1846,6 +1884,7 @@ __all__ = [
     "plan_runs",
     "punct_f1_counts",
     "punct_marks",
+    "resolve_item_language",
     "score_row",
     "score_rows",
     "sign_test_p_value",

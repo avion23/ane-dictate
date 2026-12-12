@@ -370,36 +370,53 @@ def _excess_kurtosis(arr: np.ndarray) -> float:
     return m4 / (var * var) - 3.0
 
 
-def _top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 12) -> float:
-    """Fast deterministic power-iteration estimate of top-1 singular energy `s_0^2 / ||W||_F^2`."""
+def _top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 16) -> float:
+    """Fast deterministic subspace power-iteration estimate of top-1 singular energy `s_0^2 / ||W||_F^2`."""
     mat = np.asarray(arr, dtype=np.float32)
     if mat.ndim < 2:
         return 0.0
     mat2 = mat.reshape(mat.shape[0], -1)
-    if min(mat2.shape) < 2:
+    n_rows, n_cols = mat2.shape
+    if min(n_rows, n_cols) < 2:
         return 0.0
     frob2 = float(np.sum(mat2 * mat2, dtype=np.float64))
     if not math.isfinite(frob2) or frob2 <= 1e-24:
         return 0.0
+    k = min(4, n_rows, n_cols)
+    rng = np.random.default_rng(20261208)
+    basis_cols: list[np.ndarray] = []
     row_sq = np.sum(mat2 * mat2, axis=1, dtype=np.float64)
     best_row = int(np.argmax(row_sq))
-    v = mat2[best_row].astype(np.float32, copy=True)
-    v_norm = float(np.linalg.norm(v))
-    if not math.isfinite(v_norm) or v_norm <= 1e-12:
+    basis_cols.append(mat2[best_row].astype(np.float32, copy=True))
+    if k >= 2:
+        basis_cols.append(np.ones(n_cols, dtype=np.float32))
+    if k >= 3:
+        alt = np.ones(n_cols, dtype=np.float32)
+        alt[1::2] = -1.0
+        basis_cols.append(alt)
+    while len(basis_cols) < k:
+        basis_cols.append(rng.normal(size=(n_cols,)).astype(np.float32))
+    v = np.stack(basis_cols, axis=1)
+    q_v, _ = np.linalg.qr(v, mode="reduced")
+    k_eff = q_v.shape[1]
+    if k_eff == 0:
         return 0.0
-    v /= v_norm
+    q_u: np.ndarray | None = None
     for _ in range(n_iters):
-        u = mat2 @ v
-        un = float(np.linalg.norm(u))
-        if un <= 1e-12:
+        u = mat2 @ q_v
+        q_u, _ = np.linalg.qr(u, mode="reduced")
+        if q_u.shape[1] == 0:
             return 0.0
-        u /= un
-        v = mat2.T @ u
-        vn = float(np.linalg.norm(v))
-        if vn <= 1e-12:
+        v_next = mat2.T @ q_u
+        q_v, _ = np.linalg.qr(v_next, mode="reduced")
+        if q_v.shape[1] == 0:
             return 0.0
-        v /= vn
-    s0 = float(np.linalg.norm(mat2 @ v))
+    core = mat2 @ q_v
+    if q_u is not None and q_u.shape[1] > 0:
+        proj = q_u.T @ core
+        s0 = float(np.linalg.norm(proj, 2))
+    else:
+        s0 = float(np.linalg.norm(core, 2))
     return float(min(1.0, (s0 * s0) / frob2))
 
 

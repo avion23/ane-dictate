@@ -8,7 +8,8 @@ class AneDictate < Formula
 
   livecheck do
     url :stable
-    strategy :github_latest
+    strategy :git
+    regex(/^v?(\d+(?:\.\d+)+)$/i)
   end
 
   depends_on "cmake" => :build

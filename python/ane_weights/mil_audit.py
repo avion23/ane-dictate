@@ -6,6 +6,7 @@ import math
 import mmap
 import re
 import struct
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,50 @@ MIL_BLOB_RE = re.compile(
 )
 MIL_SCALAR_RE = re.compile(r"\bval\s*=\s*(?:tensor<(?P<tdtype>\w+),\s*\[\]>|(?P<sdtype>\w+))\((?P<val>[^)]+)\)")
 MIL_KV_RE = re.compile(r"\b(\w+)\s*=\s*(\w+)\b")
+
+_MIL_DTYPE_TO_BLOB: dict[str, tuple[int, int]] = {
+    "fp16": (1, 16),
+    "fp32": (2, 32),
+    "uint8": (3, 8),
+    "int8": (4, 8),
+    "int4": (8, 4),
+    "uint4": (11, 4),
+}
+
+
+def verify_milblob_binding(
+    records: Mapping[int, tuple[int, int, int, int]],
+    mil_dtype: str,
+    mil_shape: tuple[int, ...],
+    offset: int,
+    context: str,
+) -> tuple[int, int, int, int]:
+    """Verifies that a MIL `BLOBFILE` descriptor matches `weights/weight.bin` record dtype and packed bit width."""
+    if offset not in records:
+        raise ValueError(f"{context}: unknown MILBlob offset {offset}")
+    rec = records[offset]
+    rec_dtype, payload_bytes, _, padding_bits = rec
+    spec = _MIL_DTYPE_TO_BLOB.get(mil_dtype)
+    if spec is None:
+        raise ValueError(f"{context}: unsupported MIL BLOBFILE dtype {mil_dtype!r}")
+    expected_rec_dtype, bits_per_elem = spec
+    if rec_dtype != expected_rec_dtype:
+        raise ValueError(
+            f"{context}: MIL dtype {mil_dtype!r} (record dtype {expected_rec_dtype}) "
+            f"does not match weight.bin record dtype {rec_dtype} at offset {offset}"
+        )
+    if bits_per_elem >= 8 and padding_bits != 0:
+        raise ValueError(f"{context}: unexpected non-zero padding_bits={padding_bits} for {mil_dtype!r}")
+    numel = math.prod(mil_shape) if mil_shape else 1
+    expected_bits = int(numel) * bits_per_elem
+    actual_bits = payload_bytes * 8 - padding_bits
+    if actual_bits != expected_bits:
+        raise ValueError(
+            f"{context}: shape {mil_shape} ({mil_dtype}) expects {expected_bits} bits, "
+            f"but weight.bin record at offset {offset} holds {actual_bits} bits "
+            f"(payload_bytes={payload_bytes}, padding_bits={padding_bits})"
+        )
+    return rec
 
 
 def parse_mil_float(token: str) -> float:
@@ -185,9 +230,22 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
         with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             records = index_milblob_v2(mm, blob_path)
         for op_name, (_, _, args, attrs) in ops_by_name.items():
-            for key, (_, _, off) in {**mil_blob_args(args), **mil_blob_args(attrs)}.items():
-                if off not in records:
-                    raise ValueError(f"{model_dir.name}: {op_name}.{key} references unknown MILBlob offset {off}")
+            for key, (m_dtype, m_shape, off) in {**mil_blob_args(args), **mil_blob_args(attrs)}.items():
+                verify_milblob_binding(
+                    records,
+                    m_dtype,
+                    m_shape,
+                    off,
+                    f"{model_dir.name}: {op_name}.{key}",
+                )
+            for sm in MIL_SCALAR_RE.finditer(attrs):
+                sdt = (sm.group("tdtype") or sm.group("sdtype") or "").lower()
+                if sdt in ("fp16", "fp32", "fp64"):
+                    sval = parse_mil_float(sm.group("val"))
+                    if not math.isfinite(sval):
+                        raise ValueError(
+                            f"{model_dir.name}: {op_name} has non-finite scalar constant {sm.group('val')!r}"
+                        )
         models_audited.append(model_dir.name)
         total_records += len(records)
 
@@ -203,7 +261,8 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
         "bundle_dir": str(bundle_path),
         "models_audited": models_audited,
         "blob_records": total_records,
-        "sticky_inf_count": 0,
+        "sticky_inf_count": None,
+        "sticky_inf_measured": False,
     }
 
 
@@ -220,4 +279,5 @@ __all__ = [
     "mil_blob_args",
     "parse_mil_float",
     "parse_mil_program",
+    "verify_milblob_binding",
 ]

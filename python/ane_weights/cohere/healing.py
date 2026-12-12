@@ -198,6 +198,23 @@ def solve_moment_gptq_w4(
     trace = float(np.trace(m))
     if not math.isfinite(trace) or trace <= 0.0:
         raise ValueError(f"moment matrix has zero or non-positive trace: {trace}")
+    eigvals = np.linalg.eigvalsh(m)
+    max_eig = float(eigvals[-1])
+    min_eig = float(eigvals[0])
+    if not (math.isfinite(max_eig) and math.isfinite(min_eig)):
+        raise ValueError("moment matrix eigenvalues are non-finite")
+    if max_eig <= 0.0:
+        raise ValueError(f"moment matrix has zero or non-positive max eigenvalue: {max_eig}")
+    psd_tol = 1e-10 * float(in_c) * max(max_eig, 1.0)
+    if min_eig < -psd_tol:
+        raise ValueError(
+            f"moment matrix is indefinite (min_eig={min_eig:.3e} < -{psd_tol:.3e}, max_eig={max_eig:.3e})"
+        )
+    if min_eig < 0.0:
+        e_vals, e_vecs = np.linalg.eigh(m)
+        e_vals = np.maximum(e_vals, 0.0)
+        m = (e_vecs * e_vals) @ e_vecs.T
+        m = 0.5 * (m + m.T)
 
     hess = 2.0 * m
     if actorder:
@@ -226,8 +243,20 @@ def solve_moment_gptq_w4(
             n_centroids=n_centroids,
         )
 
+    def _checked_quadratic_mse(diff: np.ndarray, label: str) -> float:
+        raw_mse = float(np.sum((diff @ m) * diff) / float(out_c))
+        if not math.isfinite(raw_mse):
+            raise ValueError(f"solve_moment_gptq_w4 produced non-finite {label} distortion: {raw_mse}")
+        frob2 = float(np.sum(diff * diff) / float(out_c))
+        neg_tol = max(1e-12, 1e-10 * float(in_c) * max(max_eig, 1.0) * max(frob2, 1.0))
+        if raw_mse < -neg_tol:
+            raise ValueError(
+                f"solve_moment_gptq_w4 produced materially negative {label} distortion ({raw_mse:.3e} < -{neg_tol:.3e})"
+            )
+        return max(0.0, raw_mse)
+
     diff_g = w - w_gptq.astype(np.float64)
-    mse_gptq = max(0.0, float(np.sum((diff_g @ m) * diff_g) / float(out_c)))
+    mse_gptq = _checked_quadratic_mse(diff_g, "GPTQ")
 
     if compute_rtn_baseline:
         w_rtn = np.empty_like(w)
@@ -238,7 +267,7 @@ def solve_moment_gptq_w4(
             nearest = np.argmin(np.abs(grp[..., None] - cents[None, None, :]), axis=-1)
             w_rtn[r0 : r0 + group_rows] = cents[nearest]
         diff_r = w - w_rtn
-        mse_rtn = max(0.0, float(np.sum((diff_r @ m) * diff_r) / float(out_c)))
+        mse_rtn = _checked_quadratic_mse(diff_r, "RTN")
     else:
         mse_rtn = float("nan")
     return w_gptq.astype(np.float32), mse_gptq, mse_rtn
@@ -301,20 +330,41 @@ def teacher_student_kl_loss(
         raise ValueError(f"logits must be non-empty, got shape {t_raw.shape}")
     if not (np.all(np.isfinite(t_raw)) and np.all(np.isfinite(s_raw))):
         raise ValueError("teacher_logits and student_logits must be finite")
-    t_arr = t_raw.reshape(-1, t_raw.shape[-1]) / temperature
-    s_arr = s_raw.reshape(-1, s_raw.shape[-1]) / temperature
-    k = min(max(1, top_k), t_arr.shape[-1])
+    t_arr = t_raw.reshape(-1, t_raw.shape[-1]) / float(temperature)
+    s_arr = s_raw.reshape(-1, s_raw.shape[-1]) / float(temperature)
+    vocab = t_arr.shape[-1]
+    k = min(max(1, top_k), vocab)
     top_idx = np.argpartition(t_arr, -k, axis=-1)[:, -k:]
     rows = np.arange(t_arr.shape[0])[:, None]
     t_top = t_arr[rows, top_idx]
     s_top = s_arr[rows, top_idx]
-    t_logZ = np.max(t_top, axis=-1, keepdims=True) + np.log(
-        np.sum(np.exp(t_top - np.max(t_top, axis=-1, keepdims=True)), axis=-1, keepdims=True)
-    )
-    s_max = np.max(s_top, axis=-1, keepdims=True)
-    s_logZ = s_max + np.log(np.sum(np.exp(s_top - s_max), axis=-1, keepdims=True))
-    log_p = t_top - t_logZ
-    log_q = s_top - s_logZ
-    p = np.exp(log_p)
-    kl = np.sum(p * (log_p - log_q), axis=-1)
+
+    # Full-vocabulary partition functions ensure probability escaping to V \ K is strictly penalized.
+    t_max = np.max(t_arr, axis=-1, keepdims=True)
+    t_logZ = t_max + np.log(np.sum(np.exp(t_arr - t_max), axis=-1, keepdims=True))
+    s_max = np.max(s_arr, axis=-1, keepdims=True)
+    s_logZ = s_max + np.log(np.sum(np.exp(s_arr - s_max), axis=-1, keepdims=True))
+
+    log_p_top = t_top - t_logZ
+    log_q_top = s_top - s_logZ
+    p_top = np.exp(log_p_top)
+    kl_top = np.sum(p_top * (log_p_top - log_q_top), axis=-1)
+
+    if k < vocab:
+        in_top = np.zeros_like(t_arr, dtype=bool)
+        in_top[rows, top_idx] = True
+        t_tail = np.where(~in_top, t_arr, -np.inf)
+        s_tail = np.where(~in_top, s_arr, -np.inf)
+        t_tail_max = np.max(t_tail, axis=-1, keepdims=True)
+        s_tail_max = np.max(s_tail, axis=-1, keepdims=True)
+        t_tail_sum = np.sum(np.exp(t_tail - np.where(np.isfinite(t_tail_max), t_tail_max, 0.0)), axis=-1, keepdims=True)
+        s_tail_sum = np.sum(np.exp(s_tail - np.where(np.isfinite(s_tail_max), s_tail_max, 0.0)), axis=-1, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_p_tail = (t_tail_max + np.log(t_tail_sum) - t_logZ).reshape(-1)
+            log_q_tail = (s_tail_max + np.log(s_tail_sum) - s_logZ).reshape(-1)
+        p_tail = np.where(np.isfinite(log_p_tail), np.exp(log_p_tail), 0.0)
+        safe_diff = np.where(p_tail > 0.0, log_p_tail - np.where(np.isfinite(log_q_tail), log_q_tail, -1e9), 0.0)
+        kl = kl_top + p_tail * safe_diff
+    else:
+        kl = kl_top
     return float(np.mean(kl) * (temperature * temperature))
