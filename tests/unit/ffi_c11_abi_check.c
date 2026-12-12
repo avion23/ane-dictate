@@ -1,6 +1,7 @@
 #include "ffi/dictate_ffi.h"
 
 int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING;
+int dictate_c11_abi_cold_check(void);
 
 int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
     if (dictate_sample_rate() != 16000u)
@@ -17,5 +18,40 @@ int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
         return 5;
     dictate_diag_trace_record(NULL, 0u, DICTATE_DIAG_MIC_START, 16000, 1, "c11_probe", 0u);
     dictate_diag_trace_clear(NULL);
+    dictate_poll_gate_telemetry_c tel = {0};
+    if (dictate_consume_pending_samples(NULL, &tel) != 0u)
+        return 6;
+    dictate_poll_gate_telemetry(NULL, &tel);
+    if (tel.is_open || tel.is_in_flight || tel.pushed != 0u || tel.dropped != 0u || tel.consumed != 0u)
+        return 7;
+    if (dictate_reset_segment(NULL) != 0u)
+        return 8;
+    if (dictate_engine_current_segment_epoch(NULL) != 0u)
+        return 9;
     return (rms >= 0.0f && rms <= 1.0f) ? 0 : 3;
+}
+
+int dictate_c11_abi_cold_check(void) {
+    dictate_poll_snapshot_c snap = {0};
+    if (snap.segment_epoch != 0u)
+        return 1;
+    if (!dictate_is_safe_manifest_rel_path("cpu_head.safetensors"))
+        return 2;
+    if (dictate_is_safe_manifest_rel_path("../escape"))
+        return 3;
+    if (!dictate_is_valid_sha256_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+        return 4;
+    if (dictate_is_valid_sha256_hex("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"))
+        return 5;
+
+    dictate_bundle_manifest_c manifest = {0};
+    char err[128] = {0};
+    if (dictate_parse_bundle_manifest(NULL, 0u, &manifest, err, sizeof(err)) != DICTATE_MANIFEST_ERR_INVALID_ARG)
+        return 6;
+    if (dictate_inspect_bundle_manifest("", -1, false, &manifest, err, sizeof(err)) != DICTATE_MANIFEST_ERR_INVALID_ARG)
+        return 7;
+    dictate_bundle_manifest_free(&manifest);
+    dictate_engine_apply_pending_segment_reset(NULL);
+    dictate_release_freed_memory();
+    return 0;
 }

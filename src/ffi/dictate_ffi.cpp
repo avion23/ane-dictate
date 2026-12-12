@@ -19,8 +19,11 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <malloc/malloc.h>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -64,6 +67,64 @@ Precision to_precision(dictate_precision_c p) noexcept {
 
 const char *precision_str(Precision p) noexcept {
     return p == Precision::q4 ? "q4" : "q8";
+}
+
+void populate_parsed_manifest(dictate_bundle_manifest_c &out, const BundleManifest &parsed) {
+    uint64_t total = 0;
+    for (const auto &entry : parsed.files) {
+        if (entry.bytes > std::numeric_limits<uint64_t>::max() - total)
+            throw std::runtime_error("bundle_manifest.json: total bundle byte size overflows uint64");
+        total += entry.bytes;
+    }
+
+    int *buckets = nullptr;
+    if (!parsed.buckets.empty()) {
+        buckets = static_cast<int *>(std::malloc(parsed.buckets.size() * sizeof(int)));
+        if (!buckets)
+            throw std::bad_alloc();
+        std::memcpy(buckets, parsed.buckets.data(), parsed.buckets.size() * sizeof(int));
+    }
+
+    dictate_manifest_file_c *files = nullptr;
+    size_t built_files = 0;
+    try {
+        if (!parsed.files.empty()) {
+            files = static_cast<dictate_manifest_file_c *>(
+                std::calloc(parsed.files.size(), sizeof(dictate_manifest_file_c)));
+            if (!files)
+                throw std::bad_alloc();
+            for (; built_files < parsed.files.size(); ++built_files) {
+                const auto &src = parsed.files[built_files];
+                files[built_files].rel_path = dup_cstr(src.rel_path);
+                files[built_files].bytes = src.bytes;
+                write_str(files[built_files].sha256, sizeof(files[built_files].sha256), src.sha256);
+            }
+        }
+    } catch (...) {
+        std::free(buckets);
+        if (files) {
+            for (size_t i = 0; i < built_files; ++i)
+                std::free(files[i].rel_path);
+            std::free(files);
+        }
+        throw;
+    }
+
+    out.has_parsed_manifest = true;
+    out.schema_version = parsed.schema_version;
+    write_str(out.model_family, sizeof(out.model_family), model_family_name(parsed.family));
+    write_str(out.model_type, sizeof(out.model_type), parsed.model_type);
+    out.precision = (parsed.precision == Precision::q4) ? DICTATE_PRECISION_Q4 : DICTATE_PRECISION_Q8;
+    write_str(out.precision_name, sizeof(out.precision_name), precision_str(parsed.precision));
+    write_str(out.encoder_layout, sizeof(out.encoder_layout), parsed.encoder_layout);
+    out.stages = parsed.stages;
+    out.buckets = buckets;
+    out.bucket_count = parsed.buckets.size();
+    write_str(out.head_file, sizeof(out.head_file), parsed.head_file);
+    write_str(out.vocab_file, sizeof(out.vocab_file), parsed.vocab_file);
+    out.files = files;
+    out.file_count = parsed.files.size();
+    out.total_bytes = total;
 }
 
 const char *phase_cstr(LiveStream::Phase phase) noexcept {
@@ -155,14 +216,38 @@ struct dictate_voice_cmd_c {
     VoiceCommandProcessor processor;
 };
 
-struct dictate_poll_gate_c {
+struct alignas(128) PollGateCoreLine {
     std::atomic<uint64_t> state{0};
     uint64_t hop_samples{1};
+    std::atomic<uint64_t> scheduled_polls{0};
+};
+
+struct alignas(128) PollGateProducerLine {
+    std::atomic<uint64_t> pushed_samples{0};
+    std::atomic<uint64_t> dropped_samples{0};
+    std::atomic<uint64_t> coalesced_hops{0};
+};
+
+struct alignas(128) PollGateConsumerLine {
+    std::atomic<uint64_t> consumed_samples{0};
+};
+
+struct alignas(128) dictate_poll_gate_c {
+    PollGateCoreLine core;
+    PollGateProducerLine producer;
+    PollGateConsumerLine consumer;
 
     static constexpr uint64_t kClosed = uint64_t(1) << 63;
     static constexpr uint64_t kInFlight = uint64_t(1) << 62;
     static constexpr uint64_t kSamplesMask = kInFlight - 1;
 };
+static_assert(alignof(dictate_poll_gate_c) >= 128,
+              "dictate_poll_gate_c must align to 128 B Apple Silicon cache lines");
+static_assert(sizeof(PollGateCoreLine) == 128, "PollGateCoreLine must occupy one 128 B cache line");
+static_assert(sizeof(PollGateProducerLine) == 128, "PollGateProducerLine must occupy one 128 B cache line");
+static_assert(sizeof(PollGateConsumerLine) == 128, "PollGateConsumerLine must occupy one 128 B cache line");
+static_assert(sizeof(dictate_poll_gate_c) == 384,
+              "dictate_poll_gate_c core, producer, and consumer lines must occupy three distinct 128 B cache lines");
 
 struct dictate_speech_ring_c {
     static constexpr size_t kCap = 65536;
@@ -199,6 +284,9 @@ struct dictate_engine_c {
     std::atomic<bool> has_native_clean_punct{false};
     std::atomic<bool> streaming{false};
     std::atomic<float> latest_rms{0.f};
+    std::atomic<uint64_t> requested_segment_epoch{0};
+    std::atomic<size_t> pending_reset_cursor{0};
+    uint64_t active_segment_epoch{0};
 
     SpscSampleRing audio_ring;
 
@@ -223,6 +311,23 @@ struct dictate_engine_c {
         latest_rms.store(0.f, std::memory_order_relaxed);
         last_encoder_ms = 0.0;
         last_decoder_ms = 0.0;
+        active_segment_epoch = requested_segment_epoch.load(std::memory_order_acquire);
+    }
+
+    void apply_pending_segment_reset() {
+        const uint64_t req_epoch = requested_segment_epoch.load(std::memory_order_acquire);
+        if (req_epoch <= active_segment_epoch)
+            return;
+        const size_t reset_cursor = pending_reset_cursor.load(std::memory_order_acquire);
+        if (streaming.load(std::memory_order_acquire)) {
+            (void)audio_ring.discard_up_to(reset_cursor);
+            audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
+            stream = LiveStream{};
+            session_committed.clear();
+            session_committed_confs.clear();
+            latest_rms.store(0.f, std::memory_order_relaxed);
+        }
+        active_segment_epoch = req_epoch;
     }
 
     void append_committed(const std::string &newly_typed, const std::vector<Word> &words) {
@@ -272,6 +377,7 @@ struct dictate_engine_c {
         out.recorded_audio_sec = audio_sec;
         out.is_finished = finished;
         out.did_run_inference = ran_inference;
+        out.segment_epoch = active_segment_epoch;
         const auto ph = stream.phase();
         out.is_active_speech = (!finished && ph == LiveStream::Phase::speech);
         write_str(out.phase_name, sizeof(out.phase_name), finished ? "idle" : phase_cstr(ph));
@@ -320,7 +426,7 @@ dictate_poll_gate_c *dictate_poll_gate_create(size_t hop_samples) {
     auto *g = new (std::nothrow) dictate_poll_gate_c();
     if (!g)
         return nullptr;
-    g->hop_samples = hop_samples > 1 ? uint64_t(hop_samples) : 1;
+    g->core.hop_samples = hop_samples > 1 ? uint64_t(hop_samples) : 1;
     return g;
 }
 
@@ -329,28 +435,99 @@ void dictate_poll_gate_destroy(dictate_poll_gate_c *gate) { delete gate; }
 bool dictate_poll_gate_is_open(const dictate_poll_gate_c *gate) DICTATE_NONBLOCKING {
     if (!gate)
         return false;
-    return (gate->state.load(std::memory_order_acquire) & dictate_poll_gate_c::kClosed) == 0;
+    return (gate->core.state.load(std::memory_order_acquire) & dictate_poll_gate_c::kClosed) == 0;
 }
 
 bool dictate_poll_gate_audio_arrived(dictate_poll_gate_c *gate, size_t sample_count) DICTATE_NONBLOCKING {
     if (!gate || sample_count == 0)
         return false;
     const uint64_t add = uint64_t(sample_count);
-    uint64_t cur = gate->state.load(std::memory_order_acquire);
+    const uint64_t hop = gate->core.hop_samples;
+    uint64_t cur = gate->core.state.load(std::memory_order_acquire);
     for (;;) {
-        if (cur & dictate_poll_gate_c::kClosed)
+        if (cur & dictate_poll_gate_c::kClosed) {
+            gate->producer.dropped_samples.fetch_add(add, std::memory_order_relaxed);
             return false;
+        }
         const uint64_t samples = cur & dictate_poll_gate_c::kSamplesMask;
         const uint64_t next_samples =
             samples > (dictate_poll_gate_c::kSamplesMask - add) ? dictate_poll_gate_c::kSamplesMask : (samples + add);
-        if (!(cur & dictate_poll_gate_c::kInFlight) && next_samples >= gate->hop_samples) {
-            if (gate->state.compare_exchange_weak(cur, dictate_poll_gate_c::kInFlight, std::memory_order_acq_rel,
-                                                  std::memory_order_acquire))
+        const uint64_t accepted = next_samples - samples;
+        const uint64_t overflow = add - accepted;
+        if (!(cur & dictate_poll_gate_c::kInFlight) && next_samples >= hop) {
+            const uint64_t next = dictate_poll_gate_c::kInFlight | next_samples;
+            if (gate->core.state.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+                if (accepted > 0)
+                    gate->producer.pushed_samples.fetch_add(accepted, std::memory_order_relaxed);
+                if (overflow > 0)
+                    gate->producer.dropped_samples.fetch_add(overflow, std::memory_order_relaxed);
+                gate->core.scheduled_polls.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t hops = next_samples / hop;
+                if (hops > 1)
+                    gate->producer.coalesced_hops.fetch_add(hops - 1, std::memory_order_relaxed);
                 return true;
+            }
         } else {
             const uint64_t next = (cur & ~dictate_poll_gate_c::kSamplesMask) | next_samples;
-            if (gate->state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+            if (gate->core.state.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+                if (accepted > 0)
+                    gate->producer.pushed_samples.fetch_add(accepted, std::memory_order_relaxed);
+                if (overflow > 0)
+                    gate->producer.dropped_samples.fetch_add(overflow, std::memory_order_relaxed);
+                if (cur & dictate_poll_gate_c::kInFlight) {
+                    const uint64_t prev_hops = samples / hop;
+                    const uint64_t next_hops = next_samples / hop;
+                    if (next_hops > prev_hops)
+                        gate->producer.coalesced_hops.fetch_add(next_hops - prev_hops, std::memory_order_relaxed);
+                }
                 return false;
+            }
+        }
+    }
+}
+
+void dictate_poll_gate_telemetry(const dictate_poll_gate_c *gate,
+                                 dictate_poll_gate_telemetry_c *out_telemetry) DICTATE_NONBLOCKING {
+    if (!out_telemetry)
+        return;
+    *out_telemetry = dictate_poll_gate_telemetry_c{};
+    if (!gate)
+        return;
+    const uint64_t state = gate->core.state.load(std::memory_order_acquire);
+    out_telemetry->pushed = gate->producer.pushed_samples.load(std::memory_order_relaxed);
+    out_telemetry->dropped = gate->producer.dropped_samples.load(std::memory_order_relaxed);
+    out_telemetry->consumed = gate->consumer.consumed_samples.load(std::memory_order_relaxed);
+    out_telemetry->pending_samples = state & dictate_poll_gate_c::kSamplesMask;
+    out_telemetry->scheduled_polls = gate->core.scheduled_polls.load(std::memory_order_relaxed);
+    out_telemetry->coalesced_hops = gate->producer.coalesced_hops.load(std::memory_order_relaxed);
+    out_telemetry->is_open = (state & dictate_poll_gate_c::kClosed) == 0;
+    out_telemetry->is_in_flight = (state & dictate_poll_gate_c::kInFlight) != 0;
+}
+
+size_t dictate_consume_pending_samples(dictate_poll_gate_c *gate,
+                                       dictate_poll_gate_telemetry_c *out_telemetry) DICTATE_NONBLOCKING {
+    if (!gate) {
+        if (out_telemetry)
+            *out_telemetry = dictate_poll_gate_telemetry_c{};
+        return 0;
+    }
+    uint64_t cur = gate->core.state.load(std::memory_order_acquire);
+    for (;;) {
+        if (cur & dictate_poll_gate_c::kClosed) {
+            if (out_telemetry)
+                dictate_poll_gate_telemetry(gate, out_telemetry);
+            return 0;
+        }
+        const uint64_t pending = cur & dictate_poll_gate_c::kSamplesMask;
+        const uint64_t next = cur & ~dictate_poll_gate_c::kSamplesMask;
+        if (gate->core.state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (pending > 0)
+                gate->consumer.consumed_samples.fetch_add(pending, std::memory_order_relaxed);
+            if (out_telemetry)
+                dictate_poll_gate_telemetry(gate, out_telemetry);
+            return size_t(pending);
         }
     }
 }
@@ -358,29 +535,40 @@ bool dictate_poll_gate_audio_arrived(dictate_poll_gate_c *gate, size_t sample_co
 bool dictate_poll_gate_poll_finished(dictate_poll_gate_c *gate) DICTATE_NONBLOCKING {
     if (!gate)
         return false;
-    uint64_t cur = gate->state.load(std::memory_order_acquire);
+    const uint64_t hop = gate->core.hop_samples;
+    uint64_t cur = gate->core.state.load(std::memory_order_acquire);
     for (;;) {
         if (cur & dictate_poll_gate_c::kClosed) {
-            if (gate->state.compare_exchange_weak(cur, dictate_poll_gate_c::kClosed, std::memory_order_acq_rel,
-                                                  std::memory_order_acquire))
+            if (gate->core.state.compare_exchange_weak(cur, dictate_poll_gate_c::kClosed, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire))
                 return false;
             continue;
         }
         const uint64_t samples = cur & dictate_poll_gate_c::kSamplesMask;
-        if (samples >= gate->hop_samples) {
-            if (gate->state.compare_exchange_weak(cur, dictate_poll_gate_c::kInFlight, std::memory_order_acq_rel,
-                                                  std::memory_order_acquire))
+        if (samples >= hop) {
+            const uint64_t next = dictate_poll_gate_c::kInFlight | samples;
+            if (gate->core.state.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+                gate->core.scheduled_polls.fetch_add(1, std::memory_order_relaxed);
                 return true;
+            }
         } else {
-            if (gate->state.compare_exchange_weak(cur, samples, std::memory_order_acq_rel, std::memory_order_acquire))
+            if (gate->core.state.compare_exchange_weak(cur, samples, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire))
                 return false;
         }
     }
 }
 
 void dictate_poll_gate_close(dictate_poll_gate_c *gate) DICTATE_NONBLOCKING {
-    if (gate)
-        gate->state.store(dictate_poll_gate_c::kClosed, std::memory_order_release);
+    if (!gate)
+        return;
+    const uint64_t prev = gate->core.state.exchange(dictate_poll_gate_c::kClosed, std::memory_order_acq_rel);
+    if (!(prev & dictate_poll_gate_c::kClosed)) {
+        const uint64_t unconsumed = prev & dictate_poll_gate_c::kSamplesMask;
+        if (unconsumed > 0)
+            gate->producer.dropped_samples.fetch_add(unconsumed, std::memory_order_relaxed);
+    }
 }
 
 dictate_speech_ring_c *dictate_speech_ring_create(void) { return new (std::nothrow) dictate_speech_ring_c(); }
@@ -436,6 +624,8 @@ void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING 
     ring->latest_rms.store(0.f, std::memory_order_relaxed);
 }
 
+void dictate_release_freed_memory(void) { release_malloc_pages(); }
+
 dictate_engine_c *dictate_engine_create(void) {
     auto *e = new (std::nothrow) dictate_engine_c();
     if (e)
@@ -472,6 +662,10 @@ size_t dictate_engine_write_cursor(const dictate_engine_c *engine) DICTATE_NONBL
 
 size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
     return engine ? engine->audio_ring.dropped() : 0;
+}
+
+uint64_t dictate_engine_current_segment_epoch(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
+    return engine ? engine->requested_segment_epoch.load(std::memory_order_acquire) : 0u;
 }
 
 dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precision_c precision,
@@ -643,6 +837,8 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
         }
     }
     engine->reset_session();
+    const uint64_t next_epoch = engine->requested_segment_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    engine->active_segment_epoch = next_epoch;
     engine->model->transcriber->set_active_languages(active_mask);
     engine->model->transcriber->set_clean_mode(clean_mode);
     engine->session_language = active_mask.primary_or_detect();
@@ -677,6 +873,7 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
     *out_snapshot = {};
     if (!engine)
         return;
+    engine->apply_pending_segment_reset();
     const bool active = engine->streaming.load(std::memory_order_acquire);
     if (active)
         (void)engine->audio_ring.drain(engine->audio);
@@ -721,6 +918,7 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
     *out_snapshot = {};
     if (!engine)
         return;
+    engine->apply_pending_segment_reset();
     engine->streaming.store(false, std::memory_order_release);
     engine->latest_rms.store(0.f, std::memory_order_relaxed);
     (void)engine->audio_ring.drain(engine->audio);
@@ -761,15 +959,39 @@ void dictate_engine_abort_stream(dictate_engine_c *engine) {
         engine->reset_session();
 }
 
+uint64_t dictate_reset_segment(dictate_engine_c *engine) DICTATE_NONBLOCKING {
+    if (!engine)
+        return 0u;
+    const size_t reset_cursor = engine->audio_ring.write_cursor();
+    size_t expected_cursor = engine->pending_reset_cursor.load(std::memory_order_relaxed);
+    while (reset_cursor > expected_cursor &&
+           !engine->pending_reset_cursor.compare_exchange_weak(expected_cursor, reset_cursor, std::memory_order_acq_rel,
+                                                               std::memory_order_relaxed)) {
+    }
+    return engine->requested_segment_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+void dictate_engine_apply_pending_segment_reset(dictate_engine_c *engine) {
+    if (engine)
+        engine->apply_pending_segment_reset();
+}
+
 void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_cursor) {
     if (!engine || !engine->streaming.load(std::memory_order_acquire))
         return;
+    size_t expected_cursor = engine->pending_reset_cursor.load(std::memory_order_relaxed);
+    while (target_write_cursor > expected_cursor &&
+           !engine->pending_reset_cursor.compare_exchange_weak(expected_cursor, target_write_cursor,
+                                                               std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
     (void)engine->audio_ring.discard_up_to(target_write_cursor);
     engine->audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
     engine->stream = LiveStream{};
     engine->session_committed.clear();
     engine->session_committed_confs.clear();
     engine->latest_rms.store(0.f, std::memory_order_relaxed);
+    const uint64_t next_epoch = engine->requested_segment_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    engine->active_segment_epoch = next_epoch;
 }
 
 void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot) {
@@ -871,6 +1093,128 @@ int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *buck
             write_str(out_stats->error_message, sizeof(out_stats->error_message), e.what());
         }
         return 0;
+    }
+}
+
+bool dictate_is_safe_manifest_rel_path(const char *rel_path) {
+    return rel_path && is_safe_manifest_rel_path(std::string_view(rel_path));
+}
+
+bool dictate_is_valid_sha256_hex(const char *hex) { return hex && is_valid_sha256_hex(std::string_view(hex)); }
+
+void dictate_bundle_manifest_free(dictate_bundle_manifest_c *manifest) {
+    if (!manifest)
+        return;
+    std::free(manifest->buckets);
+    if (manifest->files) {
+        for (size_t i = 0; i < manifest->file_count; ++i)
+            std::free(manifest->files[i].rel_path);
+        std::free(manifest->files);
+    }
+    *manifest = {};
+}
+
+int dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len, dictate_bundle_manifest_c *out_manifest,
+                                  char *err_buf, size_t err_cap) {
+    constexpr size_t kMaxManifestBytes = 4u * 1024u * 1024u;
+    if (out_manifest)
+        *out_manifest = {};
+    if (!out_manifest || !json_utf8) {
+        write_str(err_buf, err_cap, "Manifest JSON pointer and output struct must be non-null.");
+        return DICTATE_MANIFEST_ERR_INVALID_ARG;
+    }
+    if (json_len > kMaxManifestBytes) {
+        write_str(err_buf, err_cap, "bundle_manifest.json exceeds 4 MiB safety limit.");
+        return DICTATE_MANIFEST_ERR_INVALID;
+    }
+    try {
+        const BundleManifest parsed = parse_bundle_manifest(std::string_view(json_utf8, json_len));
+        populate_parsed_manifest(*out_manifest, parsed);
+        return DICTATE_MANIFEST_OK;
+    } catch (const std::exception &e) {
+        dictate_bundle_manifest_free(out_manifest);
+        const std::string_view msg(e.what());
+        write_str(err_buf, err_cap, msg);
+        if (msg.find("unsafe file path") != std::string_view::npos)
+            return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
+        return DICTATE_MANIFEST_ERR_INVALID;
+    }
+}
+
+int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, bool allow_nested_children,
+                                    dictate_bundle_manifest_c *out_manifest, char *err_buf, size_t err_cap) {
+    constexpr uintmax_t kMaxManifestBytes = 4u * 1024u * 1024u;
+    if (out_manifest)
+        *out_manifest = {};
+    if (!out_manifest || !dir_path || !*dir_path) {
+        write_str(err_buf, err_cap, "Bundle directory path and output struct must be non-null.");
+        return DICTATE_MANIFEST_ERR_INVALID_ARG;
+    }
+    std::optional<Precision> prec_opt;
+    if (precision_filter == int(DICTATE_PRECISION_Q4)) {
+        prec_opt = Precision::q4;
+    } else if (precision_filter == int(DICTATE_PRECISION_Q8)) {
+        prec_opt = Precision::q8;
+    } else if (precision_filter != -1) {
+        write_str(err_buf, err_cap, "Invalid precision_filter; expected -1, Q4 (0), or Q8 (1).");
+        return DICTATE_MANIFEST_ERR_INVALID_ARG;
+    }
+
+    try {
+        const auto inspected = inspect_coreml_bundle(dir_path, prec_opt, allow_nested_children);
+        if (!inspected.has_value()) {
+            if (prec_opt.has_value() && dir_contains_uncompiled_mlpackage(dir_path, *prec_opt)) {
+                write_str(err_buf, err_cap,
+                          "Found uncompiled .mlpackage; compile .mlmodelc on macOS before deploying to iOS.");
+            } else {
+                write_str(err_buf, err_cap,
+                          std::string("No valid CoreML bundle found in ") + dir_path);
+            }
+            return DICTATE_MANIFEST_ERR_NOT_FOUND;
+        }
+
+        out_manifest->has_bundle_info = true;
+        write_str(out_manifest->resolved_directory, sizeof(out_manifest->resolved_directory), inspected->bundle_dir);
+        write_str(out_manifest->head_path, sizeof(out_manifest->head_path), inspected->head_path);
+        write_str(out_manifest->vocab_path, sizeof(out_manifest->vocab_path), inspected->vocab_path);
+        write_str(out_manifest->model_family, sizeof(out_manifest->model_family), model_family_name(inspected->family));
+        write_str(out_manifest->layout_name, sizeof(out_manifest->layout_name), encoder_layout_name(inspected->layout));
+        out_manifest->has_shared_encoder = inspected->has_shared_encoder;
+        out_manifest->has_t32_bucket = inspected->has_t32_bucket;
+        out_manifest->has_t112_bucket = inspected->has_t112_bucket;
+        out_manifest->stage_count = inspected->stage_count;
+        out_manifest->from_manifest = inspected->from_manifest;
+
+        std::error_code ec;
+        const fs::path manifest_path = fs::path(inspected->bundle_dir) / "bundle_manifest.json";
+        if (fs::is_regular_file(manifest_path, ec)) {
+            const uintmax_t file_size = fs::file_size(manifest_path, ec);
+            if (!ec && file_size <= kMaxManifestBytes) {
+                std::ifstream f(manifest_path, std::ios::binary);
+                if (f) {
+                    std::string json_text(static_cast<size_t>(file_size), '\0');
+                    if (file_size == 0 || f.read(json_text.data(), static_cast<std::streamsize>(file_size))) {
+                        try {
+                            const BundleManifest parsed = parse_bundle_manifest(json_text);
+                            populate_parsed_manifest(*out_manifest, parsed);
+                        } catch (const std::exception &e) {
+                            const std::string_view msg(e.what());
+                            if (msg.find("unsafe file path") != std::string_view::npos) {
+                                dictate_bundle_manifest_free(out_manifest);
+                                write_str(err_buf, err_cap, msg);
+                                return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
+                            }
+                            /* Lightweight pre-v1 manifests (without full 'files' table) still expose has_bundle_info. */
+                        }
+                    }
+                }
+            }
+        }
+        return DICTATE_MANIFEST_OK;
+    } catch (const std::exception &e) {
+        dictate_bundle_manifest_free(out_manifest);
+        write_str(err_buf, err_cap, e.what());
+        return DICTATE_MANIFEST_ERR_INVALID;
     }
 }
 
