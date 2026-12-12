@@ -634,16 +634,6 @@ class ManifestJsonParser {
             }
         }
 
-        const bool has_encoder_payload = std::any_of(manifest.files.begin(), manifest.files.end(),
-                                                     [](const ManifestFileEntry &entry) {
-                                                         return entry.rel_path.find(".mlmodelc/model.mil") !=
-                                                                    std::string::npos ||
-                                                                entry.rel_path.find(".mlmodelc/coremldata.bin") !=
-                                                                    std::string::npos;
-                                                     });
-        if (!has_encoder_payload)
-            throw std::runtime_error("bundle_manifest.json: no compiled .mlmodelc encoder files listed");
-
         return manifest;
     }
 };
@@ -689,13 +679,7 @@ BundleManifest parse_bundle_manifest(std::string_view json_text) {
     return parser.parse_root();
 }
 
-const char *model_family_name(ModelFamily family) noexcept {
-    switch (family) {
-    case ModelFamily::cohere:
-        return "cohere";
-    }
-    return "cohere";
-}
+const char *model_family_name(ModelFamily) noexcept { return "cohere"; }
 
 const char *encoder_layout_name(EncoderLayout layout) noexcept {
     switch (layout) {

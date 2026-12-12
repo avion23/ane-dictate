@@ -2284,11 +2284,9 @@ void CohereBackend::set_active_languages(LanguageMask mask) {
     active_languages_ = mask.empty() ? LanguageMask::all_supported() : mask;
 }
 
-PieceWords CohereBackend::transcribe_words(const float *samples, size_t n, Language language,
-                                           std::optional<size_t> /*resume_at*/) {
-    PieceWords out;
+std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n, Language language) {
     if (!samples || n < size_t(2 * hop))
-        return out;
+        return {};
     const float *enc_out = nullptr;
     int valid_t = 0;
     {
@@ -2312,7 +2310,7 @@ PieceWords CohereBackend::transcribe_words(const float *samples, size_t n, Langu
         valid_t = encode_piece(samples, n, enc_out);
     }
     if (valid_t <= 0 || !enc_out)
-        return out;
+        return {};
 
     Language eff_lang = language;
     if (eff_lang == Language::detect) {
@@ -2321,13 +2319,13 @@ PieceWords CohereBackend::transcribe_words(const float *samples, size_t n, Langu
     }
 
     const auto t_dec0 = Clock::now();
-    out.words = decoder_.decode(enc_out, valid_t, n, eff_lang, clean_mode_, lanes_, dec_scratch_);
+    std::vector<Word> words = decoder_.decode(enc_out, valid_t, n, eff_lang, clean_mode_, lanes_, dec_scratch_);
     timing_.decoder_ms += ms_since(t_dec0);
-    return out;
+    return words;
 }
 
 std::string CohereBackend::transcribe(const float *samples, size_t n, Language language) {
-    return dictate::join_words(transcribe_words(samples, n, language, std::nullopt).words);
+    return dictate::join_words(transcribe_words(samples, n, language));
 }
 
 } // namespace dictate::cohere

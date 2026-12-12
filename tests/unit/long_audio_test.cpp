@@ -74,7 +74,7 @@ class BurstModel final : public Transcriber {
   protected:
     size_t max_chunk_samples() const override { return limit_; }
     std::string transcribe(const float *, size_t, Language) override { return {}; }
-    PieceWords transcribe_words(const float *samples, size_t n, Language, std::optional<size_t>) override {
+    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
         ++calls;
         longest = std::max(longest, n);
         timing_.encoder_ms += 1.0;
@@ -92,7 +92,7 @@ class BurstModel final : public Transcriber {
                 first = n;
             }
         }
-        return {std::move(words), std::nullopt};
+        return words;
     }
 };
 
@@ -148,7 +148,7 @@ class ContinuousSpeechBoundaryModel final : public Transcriber {
   protected:
     size_t max_chunk_samples() const override { return limit_; }
     std::string transcribe(const float *, size_t, Language) override { return {}; }
-    PieceWords transcribe_words(const float *samples, size_t n, Language, std::optional<size_t>) override {
+    std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
         longest = std::max(longest, n);
         std::vector<Word> words;
         for (size_t a = 0; a < n;) {
@@ -166,7 +166,7 @@ class ContinuousSpeechBoundaryModel final : public Transcriber {
             words.push_back({!whole ? (b == n ? name.substr(0, 2) : name.substr(2)) : context ? name : "frag", a, b, 0.9f});
             a = b;
         }
-        return {std::move(words), std::nullopt};
+        return words;
     }
 };
 
@@ -519,53 +519,15 @@ int main() {
         check(!cut_needs_overlap(room_speech.data(), room_speech.size(), cut, overlap),
               "overlap: steady room-floor pause 20 dB below speech needs no overlap");
 
-        // join_resumed(): joins at the first shared word in the overlap, or at `from` when none match.
-        std::vector<Word> ra = {{"alpha", 1000, 3500, 0.9f}, {"beta,", 4000, 7000, 0.8f}, {"gamma", 7500, 11000, 0.7f}};
-        std::vector<Word> rb = {{"beta", 4200, 7100, 0.95f}, {"gamma", 7600, 11200, 0.95f}, {"delta", 12000, 15000, 0.95f}};
-        join_resumed(ra, rb, 4000, 16000);
-        ra.insert(ra.end(), rb.begin(), rb.end());
-        check(texts(ra) == "alpha beta gamma delta", "join_resumed: splices cleanly at first shared LCS anchor");
-
-        std::vector<Word> disjoint_a = {{"one", 1000, 3500, 0.9f}, {"stale", 6500, 9000, 0.5f}};
-        std::vector<Word> disjoint_b = {{"two", 6400, 9200, 0.95f}, {"three", 10000, 13000, 0.95f}};
-        join_resumed(disjoint_a, disjoint_b, 6000, 16000);
-        disjoint_a.insert(disjoint_a.end(), disjoint_b.begin(), disjoint_b.end());
-        check(texts(disjoint_a) == "one two three", "join_resumed: without shared anchor drops tail_a starting >= from");
-
-        // join_resumed(): disjoint repeated function words across `from` must NOT anchor when intervening words exist
-        // (i + 1 < m or j > 0), while a genuine boundary echo (i + 1 == m && j == 0) still deduplicates.
-        {
-            std::vector<Word> a1 = {{"the", 2000, 3500, 0.9f}, {"quick", 3500, 5500, 0.9f}};
-            std::vector<Word> b1 = {{"the", 6200, 7500, 0.95f}, {"fox", 7500, 9500, 0.95f}};
-            join_resumed(a1, b1, 6000, 16000);
-            a1.insert(a1.end(), b1.begin(), b1.end());
-            check(texts(a1) == "the quick the fox",
-                  "join_resumed: disjoint match across from with i + 1 < m never drops intervening tail_a word");
-
-            std::vector<Word> a2 = {{"the", 4000, 5500, 0.9f}};
-            std::vector<Word> b2 = {{"quick", 6000, 7500, 0.95f}, {"the", 7500, 9000, 0.95f}};
-            join_resumed(a2, b2, 6000, 16000);
-            a2.insert(a2.end(), b2.begin(), b2.end());
-            check(texts(a2) == "the quick the",
-                  "join_resumed: disjoint match across from with j > 0 never drops intervening words_b word");
-
-            std::vector<Word> a3 = {{"hello", 1000, 3500, 0.9f}, {"world", 4000, 5500, 0.9f}};
-            std::vector<Word> b3 = {{"world", 6000, 7500, 0.95f}, {"again", 7500, 9500, 0.95f}};
-            join_resumed(a3, b3, 6000, 16000);
-            a3.insert(a3.end(), b3.begin(), b3.end());
-            check(texts(a3) == "hello world again",
-                  "join_resumed: boundary echo (i + 1 == m && j == 0) across from still deduplicates");
-        }
-
-        // stitch_piece(): when `from` is set and the resumed piece produces zero words, pending words must survive.
+        // stitch_piece(): when the overlapping next piece produces zero words, pending words must survive.
         {
             Seam s;
             s.pending = {{"keep", 10000, 13000, 0.9f}, {"me", 13200, 15500, 0.9f}};
             s.overlap_end = 16000;
             std::vector<Word> empty_piece;
-            const bool merged = stitch_piece(s, empty_piece, 24000, false, size_t(8000));
+            const bool merged = stitch_piece(s, empty_piece, 24000, false);
             check(!merged && texts(empty_piece) == "keep me",
-                  "stitch_piece: empty resumed piece preserves pending words instead of erasing >= from");
+                  "stitch_piece: empty overlapping piece preserves pending words");
         }
 
         // merge_overlap_words(): mid-seam fallback when an unmatched disagreement straddles `seam` (A mid > seam,
@@ -641,12 +603,11 @@ int main() {
           protected:
             size_t max_chunk_samples() const override { return 8 * sample_rate; }
             std::string transcribe(const float *, size_t, Language) override { return {}; }
-            PieceWords transcribe_words(const float *, size_t, Language, std::optional<size_t>) override {
-                return {{{"I", 0, 640, 0.9f},
-                         {"have", 0, 640, 0.9f},
-                         {"been", 0, 640, 0.9f},
-                         {"using", 24000, 32000, 0.95f}},
-                        std::nullopt};
+            std::vector<Word> transcribe_words(const float *, size_t, Language) override {
+                return {{"I", 0, 640, 0.9f},
+                        {"have", 0, 640, 0.9f},
+                        {"been", 0, 640, 0.9f},
+                        {"using", 24000, 32000, 0.95f}};
             }
         };
         std::vector<float> clip(3 * sample_rate, 0.f);

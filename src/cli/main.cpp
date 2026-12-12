@@ -54,7 +54,7 @@ constexpr char usage[] =
     "  B: cohere-coreml (Cohere Transcribe 2.0 2.0B/Nano via CoreML ANE + CPU INT8 GQA, 0% GPU; alias: cohere);\n"
     "     defaults to $ANE_DICTATE_BACKEND.\n"
     "  P: q8 (default for download and when coreml_q8 exists) or q4; defaults to $ANE_DICTATE_PRECISION.\n"
-    "  LANG: auto (default) or comma-separated active codes across 30 languages (25 European + ar,ja,ko,vi,zh).\n"
+    "  LANG: auto (default) or comma-separated active codes across 14 languages (ar,de,el,en,es,fr,it,ja,ko,nl,pl,pt,vi,zh).\n"
     "  --model defaults to $ANE_DICTATE_MODEL, config, or ~/Library/Application Support/ane-dictate/{cohere|cohere-nano}.\n"
     "  --socket defaults to $ANE_DICTATE_SOCKET, config, or $TMPDIR/ane-dictate.sock.\n"
     "  --vocab defaults to $ANE_DICTATE_VOCAB, config, or ~/.config/ane-dictate/vocab.{json,txt}.\n"
@@ -150,14 +150,11 @@ std::string default_model_dir(const char *subdir) {
     throw std::runtime_error("HOME is unset; pass --model DIR or set ANE_DICTATE_MODEL");
 }
 
-bool has_coreml_bundle(const fs::path &root, dictate::Precision prec,
-                       std::optional<dictate::ModelFamily> expected_family = std::nullopt) {
+bool has_coreml_bundle(const fs::path &root, dictate::Precision prec) {
     if (root.empty())
         return false;
     const auto info = dictate::inspect_coreml_bundle(root.string(), prec);
     if (!info.has_value())
-        return false;
-    if (expected_family.has_value() && info->family != *expected_family)
         return false;
     const char *other_sub = (prec == dictate::Precision::q8) ? "coreml_q4" : "coreml_q8";
     if (fs::path(info->bundle_dir).filename() == other_sub)
@@ -167,20 +164,12 @@ bool has_coreml_bundle(const fs::path &root, dictate::Precision prec,
 
 const char *preferred_cohere_subdir() {
     if (const auto full_dir = try_default_model_dir("cohere")) {
-        if (has_coreml_bundle(*full_dir, dictate::Precision::q8, dictate::ModelFamily::cohere) ||
-            has_coreml_bundle(*full_dir, dictate::Precision::q4, dictate::ModelFamily::cohere)) {
+        if (has_coreml_bundle(*full_dir, dictate::Precision::q8) ||
+            has_coreml_bundle(*full_dir, dictate::Precision::q4)) {
             return "cohere";
         }
     }
     return "cohere-nano";
-}
-
-const char *model_subdir(dictate::Backend backend) {
-    switch (backend) {
-    case dictate::Backend::cohere_coreml:
-        return preferred_cohere_subdir();
-    }
-    throw std::logic_error("unknown backend");
 }
 
 Args parse(int argc, char **argv) {
@@ -331,8 +320,7 @@ Args parse(int argc, char **argv) {
                 cohere_probe = *d;
         }
         const bool cohere_has_q8 =
-            !cohere_probe.empty() &&
-            has_coreml_bundle(cohere_probe, dictate::Precision::q8, dictate::ModelFamily::cohere);
+            !cohere_probe.empty() && has_coreml_bundle(cohere_probe, dictate::Precision::q8);
         const char *auto_prec = (a.command == Command::download || cohere_has_q8) ? "q8" : "q4";
         const std::string precision_fallback = a.config.precision.value_or(auto_prec);
         const auto precision_choice = dictate::parse_precision(
@@ -344,7 +332,7 @@ Args parse(int argc, char **argv) {
     if (a.model.empty() && (spec->options & model)) {
         a.model = env_or("ANE_DICTATE_MODEL", "");
         if (a.model.empty()) {
-            const char *subdir = (a.command == Command::download) ? "cohere" : model_subdir(a.backend);
+            const char *subdir = (a.command == Command::download) ? "cohere" : preferred_cohere_subdir();
             if (a.command != Command::download && a.config.model) {
                 a.model = *a.config.model;
             } else if (a.command == Command::doctor) {
@@ -387,14 +375,6 @@ void print(const std::string &text) {
 
 std::string with_lang(std::string line, const std::string &lang) { return lang.empty() ? line : line + " " + lang; }
 
-const char *backend_label(dictate::Backend b) {
-    switch (b) {
-    case dictate::Backend::cohere_coreml:
-        return "cohere-coreml";
-    }
-    return "unknown";
-}
-
 int doctor(const Args &a) {
     if (a.trace) {
         const auto reply = dictate::ipc::request(a.socket, "TRACE");
@@ -420,7 +400,7 @@ int doctor(const Args &a) {
     std::printf("config:        %s (%s)\n", a.config.path.empty() ? "(none)" : a.config.path.c_str(),
                 a.config.loaded ? "loaded" : "not set, using defaults");
     const char *active_model = a.model.empty() ? "HOME unset" : a.model.c_str();
-    std::printf("active:        %s [%s] (%s)\n", backend_label(a.backend),
+    std::printf("active:        cohere-coreml [%s] (%s)\n",
                 a.precision == dictate::Precision::q8 ? "q8" : "q4", active_model);
     for (const auto &[label, sub] :
          {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
@@ -432,7 +412,7 @@ int doctor(const Args &a) {
         std::string ready;
         for (const auto &[tag, prec] :
              {std::pair{"q4", dictate::Precision::q4}, std::pair{"q8", dictate::Precision::q8}}) {
-            if (has_coreml_bundle(*c_root, prec, dictate::ModelFamily::cohere)) {
+            if (has_coreml_bundle(*c_root, prec)) {
                 if (!ready.empty())
                     ready += ", ";
                 ready += tag;
