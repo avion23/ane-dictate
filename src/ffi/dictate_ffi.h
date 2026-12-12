@@ -53,6 +53,7 @@ typedef struct dictate_poll_snapshot_c {
     bool is_finished;
     bool is_active_speech;
     bool did_run_inference;
+    uint64_t segment_epoch;
     char phase_name[16];
     char error_message[512];
 } dictate_poll_snapshot_c;
@@ -86,12 +87,30 @@ typedef struct dictate_hpf_c {
 void dictate_hpf_reset(dictate_hpf_c *hpf) DICTATE_NONBLOCKING;
 float dictate_hpf_process_block(dictate_hpf_c *hpf, float *samples, size_t count) DICTATE_NONBLOCKING;
 
-/* Wait-free atomic poll gate for real-time audio taps. */
+/* Wait-free causal coalescing poll gate for real-time audio taps (128 B cache-line separated).
+ * Conserves exact sub-hop sample remainders across 48->16 kHz tap boundaries and separates the
+ * causal ring-drain cut (`dictate_consume_pending_samples`) from post-inference rescheduling
+ * (`dictate_poll_gate_poll_finished`). While open: `pushed == consumed + pending_samples`. */
+typedef struct dictate_poll_gate_telemetry_c {
+    uint64_t pushed;
+    uint64_t dropped;
+    uint64_t consumed;
+    uint64_t pending_samples;
+    uint64_t scheduled_polls;
+    uint64_t coalesced_hops;
+    bool is_open;
+    bool is_in_flight;
+} dictate_poll_gate_telemetry_c;
+
 typedef struct dictate_poll_gate_c dictate_poll_gate_c;
 dictate_poll_gate_c *dictate_poll_gate_create(size_t hop_samples);
 void dictate_poll_gate_destroy(dictate_poll_gate_c *gate);
 bool dictate_poll_gate_is_open(const dictate_poll_gate_c *gate) DICTATE_NONBLOCKING;
 bool dictate_poll_gate_audio_arrived(dictate_poll_gate_c *gate, size_t sample_count) DICTATE_NONBLOCKING;
+size_t dictate_consume_pending_samples(dictate_poll_gate_c *gate,
+                                       dictate_poll_gate_telemetry_c *out_telemetry) DICTATE_NONBLOCKING;
+void dictate_poll_gate_telemetry(const dictate_poll_gate_c *gate,
+                                 dictate_poll_gate_telemetry_c *out_telemetry) DICTATE_NONBLOCKING;
 bool dictate_poll_gate_poll_finished(dictate_poll_gate_c *gate) DICTATE_NONBLOCKING;
 void dictate_poll_gate_close(dictate_poll_gate_c *gate) DICTATE_NONBLOCKING;
 
@@ -120,6 +139,9 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
                                            size_t err_cap, int *out_err_code);
 void dictate_model_destroy(dictate_loaded_model_c *model);
 
+/* Returns freed CoreML / heap pages from malloc magazines back to the OS (Jetsam relief). */
+void dictate_release_freed_memory(void);
+
 dictate_engine_c *dictate_engine_create(void);
 void dictate_engine_destroy(dictate_engine_c *engine);
 
@@ -129,6 +151,7 @@ bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOC
 size_t dictate_engine_available_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_write_cursor(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
+uint64_t dictate_engine_current_segment_epoch(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 
 /* Atomically swaps `new_model` into `engine` (resetting active stream state and applying custom vocab)
  * and returns the previously installed model so the caller may destroy it outside the engine queue. */
@@ -147,6 +170,12 @@ void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, s
 void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_abort_stream(dictate_engine_c *engine);
+/* Wait-free causal segment reset callable from any thread (e.g., iOS Send-while-speaking):
+ * captures the monotonic write cursor via CAS-max and atomically increments segment_epoch so
+ * pre-reset audio is discarded in O(1) while post-reset audio survives. Returns new epoch (>= 1). */
+uint64_t dictate_reset_segment(dictate_engine_c *engine) DICTATE_NONBLOCKING;
+/* Single-owner queue helper: eagerly applies any pending dictate_reset_segment() request. */
+void dictate_engine_apply_pending_segment_reset(dictate_engine_c *engine);
 void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_cursor);
 void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot);
 
@@ -156,6 +185,58 @@ void dictate_batch_result_free(dictate_batch_result_c *result);
 
 int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *bucket_name,
                                 dictate_plan_stats_c *out_stats, char *err_buf, size_t err_cap);
+
+/* Canonical bundle manifest inspection & strict schema-v1 JSON parsing (single source of truth). */
+typedef enum dictate_manifest_err_c {
+    DICTATE_MANIFEST_OK = 0,
+    DICTATE_MANIFEST_ERR_INVALID_ARG = 1,
+    DICTATE_MANIFEST_ERR_NOT_FOUND = 2,
+    DICTATE_MANIFEST_ERR_UNSAFE_PATH = 3,
+    DICTATE_MANIFEST_ERR_INVALID = 4,
+} dictate_manifest_err_c;
+
+typedef struct dictate_manifest_file_c {
+    char *rel_path;
+    uint64_t bytes;
+    char sha256[65];
+} dictate_manifest_file_c;
+
+typedef struct dictate_bundle_manifest_c {
+    bool has_bundle_info;
+    char resolved_directory[1024];
+    char head_path[1024];
+    char vocab_path[1024];
+    char layout_name[32];
+    bool has_shared_encoder;
+    bool has_t32_bucket;
+    bool has_t112_bucket;
+    size_t stage_count;
+    bool from_manifest;
+
+    bool has_parsed_manifest;
+    uint32_t schema_version;
+    char model_family[16];
+    char model_type[64];
+    dictate_precision_c precision;
+    char precision_name[8];
+    char encoder_layout[32];
+    size_t stages;
+    int *buckets;
+    size_t bucket_count;
+    char head_file[256];
+    char vocab_file[256];
+    dictate_manifest_file_c *files;
+    size_t file_count;
+    uint64_t total_bytes;
+} dictate_bundle_manifest_c;
+
+bool dictate_is_safe_manifest_rel_path(const char *rel_path);
+bool dictate_is_valid_sha256_hex(const char *hex);
+int dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len, dictate_bundle_manifest_c *out_manifest,
+                                  char *err_buf, size_t err_cap);
+int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, bool allow_nested_children,
+                                    dictate_bundle_manifest_c *out_manifest, char *err_buf, size_t err_cap);
+void dictate_bundle_manifest_free(dictate_bundle_manifest_c *manifest);
 
 /* Enumerates stale iOS artifacts inside `bundle_dir` using canonical BundleManifest rules. */
 typedef void (*dictate_entry_visitor_fn)(const char *entry_name, void *ctx);

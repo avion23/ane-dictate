@@ -18,6 +18,7 @@
 #include <vector>
 
 extern "C" int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING;
+extern "C" int dictate_c11_abi_cold_check(void);
 
 namespace {
 namespace fs = std::filesystem;
@@ -43,6 +44,7 @@ void make_mock_mlmodelc(const fs::path &dir) {
 
 void test_c11_and_realtime_primitives() {
     check(dictate_c11_abi_smoke_check() == 0, "C11 translation unit compiles & executes nonblocking FFI");
+    check(dictate_c11_abi_cold_check() == 0, "C11 translation unit compiles & executes cold-path FFI");
 
     dictate::HighPassFilter cpp_hpf;
     dictate_hpf_c c_hpf{};
@@ -69,14 +71,63 @@ void test_c11_and_realtime_primitives() {
     check(samples_match, "FFI HPF sample outputs match C++ HighPassFilter bit-for-bit");
 
     dictate_poll_gate_c *gate = dictate_poll_gate_create(1280);
+    check(gate != nullptr && (reinterpret_cast<uintptr_t>(gate) % 128u) == 0u,
+          "poll gate heap allocation is 128 B Apple Silicon cache-line aligned");
     check(gate != nullptr && dictate_poll_gate_is_open(gate), "poll gate opens on create");
-    check(!dictate_poll_gate_audio_arrived(gate, 640), "sub-hop audio does not trigger poll");
-    check(dictate_poll_gate_audio_arrived(gate, 640), "reaching hop triggers poll once");
-    check(!dictate_poll_gate_audio_arrived(gate, 2000), "in-flight poll coalesces excess audio");
-    check(dictate_poll_gate_poll_finished(gate), "poll_finished immediately re-schedules accumulated >= hop samples");
-    check(!dictate_poll_gate_poll_finished(gate), "second poll_finished clears in-flight state");
+
+    auto check_conservation = [&](const char *label) {
+        dictate_poll_gate_telemetry_c t{};
+        dictate_poll_gate_telemetry(gate, &t);
+        check(t.is_open && t.pushed == t.consumed + t.pending_samples, label);
+    };
+
+    // Exact 341-sample 48->16 kHz tap sequence matching AneAtomicPollGate / CoalescingPollGate eternal laws.
+    check(!dictate_poll_gate_audio_arrived(gate, 341), "tap 1 (341 < 1280)");
+    check_conservation("conservation after tap 1");
+    check(!dictate_poll_gate_audio_arrived(gate, 341), "tap 2 (682 < 1280)");
+    check(!dictate_poll_gate_audio_arrived(gate, 341), "tap 3 (1023 < 1280)");
+    check(dictate_poll_gate_audio_arrived(gate, 341), "tap 4 (1364 >= 1280) wakes consumer");
+    check(!dictate_poll_gate_audio_arrived(gate, 341), "pre-drain tap 5 merges into pending while in-flight");
+    dictate_poll_gate_telemetry_c tel{};
+    check(dictate_consume_pending_samples(gate, &tel) == 1705u,
+          "dictate_consume_pending_samples drains exact 1705 pre-drain samples at causal cut");
+    check(tel.pushed == 1705u && tel.consumed == 1705u && tel.dropped == 0u && tel.pending_samples == 0u &&
+              tel.scheduled_polls == 1u && tel.coalesced_hops == 0u && tel.is_open && tel.is_in_flight,
+          "causal drain telemetry reports exact pushed/dropped/consumed & 0 coalesced hops");
+    check(!dictate_poll_gate_poll_finished(gate),
+          "poll_finished sees 0 post-drain samples (zero phantom post-inference wakeup)");
+    check_conservation("conservation after pass 1 finish");
+
+    // Multi-hop in-flight coalescing + 341-sample sub-hop remainder preservation across poll_finished.
+    check(dictate_poll_gate_audio_arrived(gate, 1280), "hop 0 wakes pass 2");
+    check(dictate_consume_pending_samples(gate, nullptr) == 1280u, "pass 2 drains 1280 samples");
+    for (int i = 0; i < 8; ++i) {
+        check(!dictate_poll_gate_audio_arrived(gate, 341), "in-flight taps coalesce without duplicate polls");
+    }
+    dictate_poll_gate_telemetry(gate, &tel);
+    check(tel.coalesced_hops == 2u && tel.pending_samples == 2728u && tel.pushed == tel.consumed + tel.pending_samples,
+          "8x341=2728 in-flight samples record exactly 2 coalesced hops");
+    check(dictate_poll_gate_poll_finished(gate),
+          "poll_finished reschedules single coalesced pass covering 2728 pending samples");
+    check(dictate_consume_pending_samples(gate, &tel) == 2728u && tel.scheduled_polls == 3u,
+          "pass 3 drains all 2728 coalesced samples");
+    check(!dictate_poll_gate_audio_arrived(gate, 341), "sub-hop 341 remainder arrives during pass 3");
+    check(!dictate_poll_gate_poll_finished(gate), "pass 3 finishes into idle without wiping sub-hop remainder");
+    dictate_poll_gate_telemetry(gate, &tel);
+    check(!tel.is_in_flight && tel.pending_samples == 341u && tel.pushed == tel.consumed + tel.pending_samples,
+          "341-sample sub-hop remainder preserved across poll_finished");
+    check(dictate_poll_gate_audio_arrived(gate, 939), "341 preserved + 939 new = 1280 triggers exact next hop");
+
+    // Closing gate accounts unconsumed pending samples + post-close arrivals into dropped (idempotent double-close).
     dictate_poll_gate_close(gate);
-    check(!dictate_poll_gate_is_open(gate) && !dictate_poll_gate_audio_arrived(gate, 2000), "closed gate rejects audio");
+    dictate_poll_gate_close(gate);
+    dictate_poll_gate_telemetry(gate, &tel);
+    check(!tel.is_open && tel.pending_samples == 0u && tel.dropped == 1280u &&
+              tel.pushed == tel.consumed + 1280u,
+          "close accounts 1280 unconsumed pending samples into dropped exactly once");
+    check(!dictate_poll_gate_audio_arrived(gate, 512), "closed gate rejects audio");
+    check(dictate_consume_pending_samples(gate, &tel) == 0u && tel.dropped == 1792u,
+          "post-close arrivals increment dropped counter and consume returns 0");
     dictate_poll_gate_destroy(gate);
 
     dictate_speech_ring_c *ring = dictate_speech_ring_create();
@@ -120,15 +171,69 @@ void test_c11_and_realtime_primitives() {
 
     dictate_engine_c *eng = dictate_engine_create();
     check(eng != nullptr && !dictate_engine_is_model_loaded(eng) && !dictate_engine_is_streaming(eng) &&
-              dictate_engine_available_samples(eng) == 0 && dictate_engine_write_cursor(eng) == 0,
-          "fresh engine is unloaded and idle");
+              dictate_engine_available_samples(eng) == 0 && dictate_engine_write_cursor(eng) == 0 &&
+              dictate_engine_current_segment_epoch(eng) == 0u,
+          "fresh engine is unloaded, idle, and at segment_epoch 0");
     dictate_engine_reset_segment(eng, 128);
+    check(dictate_engine_current_segment_epoch(eng) == 0u,
+          "legacy dictate_engine_reset_segment is a no-op when not streaming");
+    const uint64_t ep1 = dictate_reset_segment(eng);
+    check(ep1 == 1u && dictate_engine_current_segment_epoch(eng) == 1u,
+          "dictate_reset_segment returns monotonic epoch 1");
     char err[256]{};
     check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 10 && std::strlen(err) > 0,
           "starting stream without model returns error 10");
     dictate_poll_snapshot_c snap{};
     dictate_engine_poll_stream(eng, &snap);
-    check(snap.is_finished && std::strcmp(snap.phase_name, "idle") == 0, "idle poll snapshot reports finished/idle");
+    check(snap.is_finished && std::strcmp(snap.phase_name, "idle") == 0 && snap.segment_epoch == 1u,
+          "poll_stream applies pending segment_epoch 1 and reports finished/idle");
+    dictate_poll_snapshot_free(&snap);
+
+    const uint64_t ep2 = dictate_reset_segment(eng);
+    const uint64_t ep3 = dictate_reset_segment(eng);
+    check(ep2 == 2u && ep3 == 3u && dictate_engine_current_segment_epoch(eng) == 3u,
+          "rapid dictate_reset_segment calls advance epoch strictly monotonically");
+    dictate_engine_apply_pending_segment_reset(eng);
+    dictate_engine_poll_stream(eng, &snap);
+    check(snap.segment_epoch == 3u, "apply_pending_segment_reset advances active snapshot epoch to 3");
+    dictate_poll_snapshot_free(&snap);
+
+    const uint64_t ep4 = dictate_reset_segment(eng);
+    check(ep4 == 4u, "fourth dictate_reset_segment returns epoch 4");
+    dictate_engine_stop_stream(eng, &snap);
+    check(snap.is_finished && snap.segment_epoch == 4u, "stop_stream applies pending segment_epoch 4");
+    dictate_poll_snapshot_free(&snap);
+
+    // Concurrent wait-free dictate_reset_segment from multiple caller threads must be strictly race-free.
+    constexpr uint64_t resets_per_thread = 50u;
+    bool mono_a = true;
+    bool mono_b = true;
+    std::thread resetter_a([&] {
+        uint64_t prev = 0;
+        for (uint64_t i = 0; i < resets_per_thread; ++i) {
+            const uint64_t next = dictate_reset_segment(eng);
+            if (next <= prev)
+                mono_a = false;
+            prev = next;
+        }
+    });
+    std::thread resetter_b([&] {
+        uint64_t prev = 0;
+        for (uint64_t i = 0; i < resets_per_thread; ++i) {
+            const uint64_t next = dictate_reset_segment(eng);
+            if (next <= prev)
+                mono_b = false;
+            prev = next;
+        }
+    });
+    resetter_a.join();
+    resetter_b.join();
+    check(mono_a && mono_b, "concurrent dictate_reset_segment calls are strictly monotonic per thread");
+    check(dictate_engine_current_segment_epoch(eng) == 4u + 2u * resets_per_thread,
+          "concurrent dictate_reset_segment preserves exact monotonic epoch count");
+    dictate_engine_poll_stream(eng, &snap);
+    check(snap.segment_epoch == 4u + 2u * resets_per_thread,
+          "poll_stream catches up to final concurrent segment_epoch");
     dictate_poll_snapshot_free(&snap);
     dictate_engine_destroy(eng);
 
@@ -197,6 +302,7 @@ void test_concurrent_spsc_and_poll_gate_under_tsan() {
         float rms = 0.f;
         for (;;) {
             const bool done = producer_done.load(std::memory_order_acquire);
+            (void)dictate_consume_pending_samples(gate, nullptr);
             const size_t got = dictate_speech_ring_drain(ring, dst, 256, &rms);
             drained_total.fetch_add(got, std::memory_order_relaxed);
             if (got > 0)
@@ -210,9 +316,14 @@ void test_concurrent_spsc_and_poll_gate_under_tsan() {
 
     producer.join();
     consumer.join();
+    (void)dictate_consume_pending_samples(gate, nullptr);
+    dictate_poll_gate_telemetry_c tel{};
+    dictate_poll_gate_telemetry(gate, &tel);
     check(pushed_total.load() == total_chunks * chunk_len && drained_total.load() == pushed_total.load(),
           "concurrent SPSC speech ring transfers 100% of samples lossless without races");
-    check(polls_triggered.load() >= 1, "concurrent poll gate triggers under multi-threaded load");
+    check(polls_triggered.load() >= 1 && tel.pushed == total_chunks * chunk_len && tel.consumed == tel.pushed &&
+              tel.dropped == 0u && tel.pending_samples == 0u,
+          "concurrent poll gate conserves 100% of samples across causal consume_pending_samples drains");
     dictate_poll_gate_destroy(gate);
     dictate_speech_ring_destroy(ring);
 }
@@ -285,6 +396,168 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
     check(m == nullptr && err_code == 2 && std::strstr(err, "uncompiled .mlpackage") != nullptr,
           "dictate_model_load rejects uncompiled .mlpackage with code 2");
     dictate_engine_destroy(eng);
+
+    // Full C99 FFI manifest parser & directory inspector parity checks (replaces duplicated Swift JSON parser).
+    const std::string valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string strict_3stage_json = std::string(
+        "{"
+        "\"schema_version\": 1,"
+        "\"model_family\": \"cohere\","
+        "\"model_type\": \"cohere_asr_v2\","
+        "\"precision\": \"q4\","
+        "\"encoder_layout\": \"staged_chain\","
+        "\"stages\": 3,"
+        "\"buckets\": [112],"
+        "\"head_file\": \"cpu_head.safetensors\","
+        "\"vocab_file\": \"cohere_vocab.json\","
+        "\"files\": {"
+        "  \"encoder_s2_t112.mlmodelc/model.mil\": {\"bytes\": 300, \"sha256\": \"" + valid_sha + "\"},"
+        "  \"cohere_vocab.json\": {\"bytes\": 100, \"sha256\": \"" + valid_sha + "\"},"
+        "  \"cpu_head.safetensors\": {\"bytes\": 200, \"sha256\": \"" + valid_sha + "\"},"
+        "  \"encoder_s0_t112.mlmodelc/model.mil\": {\"bytes\": 400, \"sha256\": \"" + valid_sha + "\"},"
+        "  \"encoder_s1_t112.mlmodelc/coremldata.bin\": {\"bytes\": 500, \"sha256\": \"" + valid_sha + "\"}"
+        "}"
+        "}");
+
+    dictate_bundle_manifest_c parsed{};
+    char mf_err[512]{};
+    const int parse_rc = dictate_parse_bundle_manifest(strict_3stage_json.data(), strict_3stage_json.size(), &parsed,
+                                                       mf_err, sizeof(mf_err));
+    check(parse_rc == DICTATE_MANIFEST_OK && !parsed.has_bundle_info && parsed.has_parsed_manifest &&
+              parsed.schema_version == 1u && std::strcmp(parsed.model_family, "cohere") == 0 &&
+              std::strcmp(parsed.model_type, "cohere_asr_v2") == 0 && parsed.precision == DICTATE_PRECISION_Q4 &&
+              std::strcmp(parsed.precision_name, "q4") == 0 &&
+              std::strcmp(parsed.encoder_layout, "staged_chain") == 0 && parsed.stages == 3u &&
+              parsed.bucket_count == 1u && parsed.buckets != nullptr && parsed.buckets[0] == 112 &&
+              std::strcmp(parsed.head_file, "cpu_head.safetensors") == 0 &&
+              std::strcmp(parsed.vocab_file, "cohere_vocab.json") == 0 && parsed.file_count == 5u &&
+              parsed.files != nullptr && parsed.total_bytes == 1500u,
+          "dictate_parse_bundle_manifest parses strict 3-stage Cohere v1 manifest accurately");
+    if (parsed.file_count == 5u && parsed.files != nullptr) {
+        check(std::strcmp(parsed.files[0].rel_path, "cohere_vocab.json") == 0 && parsed.files[0].bytes == 100u &&
+                  std::strcmp(parsed.files[0].sha256, valid_sha.c_str()) == 0 &&
+                  std::strcmp(parsed.files[4].rel_path, "encoder_s2_t112.mlmodelc/model.mil") == 0 &&
+                  parsed.files[4].bytes == 300u,
+              "dictate_parse_bundle_manifest returns lexicographically sorted files with exact bytes & sha256");
+    }
+    dictate_bundle_manifest_free(&parsed);
+    dictate_bundle_manifest_free(&parsed); // idempotent double-free
+
+    // Path safety & SHA-256 hex helpers.
+    const char *bad_paths[] = {"", "bundle_manifest.json", "/etc/passwd", "../escape", "a/../../b",
+                               "./cpu_head.safetensors", "a//b", "a\\b", "dir/", "bad\afile"};
+    for (const char *bp : bad_paths) {
+        check(!dictate_is_safe_manifest_rel_path(bp), "dictate_is_safe_manifest_rel_path rejects unsafe path");
+    }
+    check(dictate_is_safe_manifest_rel_path("encoder_s0_t112.mlmodelc/weights/weight.bin"),
+          "dictate_is_safe_manifest_rel_path accepts safe nested bundle path");
+    check(dictate_is_valid_sha256_hex(valid_sha.c_str()) && !dictate_is_valid_sha256_hex("abc") &&
+              !dictate_is_valid_sha256_hex("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"),
+          "dictate_is_valid_sha256_hex enforces 64 lowercase hex digits");
+
+    // Adversarial JSON-escaped \u002e\u002e path traversal must return DICTATE_MANIFEST_ERR_UNSAFE_PATH.
+    const std::string escaped_traversal_json = std::string(
+        "{\"schema_version\": 1, \"model_family\": \"cohere\", \"precision\": \"q4\", \"stages\": 1, "
+        "\"head_file\": \"cpu_head.safetensors\", \"vocab_file\": \"cohere_vocab.json\", \"files\": {"
+        "\"\\u002e\\u002e/pwn.bin\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"cohere_vocab.json\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"cpu_head.safetensors\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"encoder_t112.mlmodelc/model.mil\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}}}");
+    const int trav_rc = dictate_parse_bundle_manifest(escaped_traversal_json.data(), escaped_traversal_json.size(),
+                                                      &parsed, mf_err, sizeof(mf_err));
+    check(trav_rc == DICTATE_MANIFEST_ERR_UNSAFE_PATH && !parsed.has_parsed_manifest && std::strlen(mf_err) > 0,
+          "dictate_parse_bundle_manifest rejects JSON-escaped traversal with DICTATE_MANIFEST_ERR_UNSAFE_PATH");
+
+    // Adversarial invalid schema / digest / family / duplicate / trailing garbage rejections.
+    const std::string bad_manifests[] = {
+        // schema_version 2
+        "{\"schema_version\": 2, \"model_family\": \"cohere\", \"precision\": \"q4\", \"stages\": 1, "
+        "\"head_file\": \"cpu_head.safetensors\", \"vocab_file\": \"cohere_vocab.json\", \"files\": {"
+        "\"cohere_vocab.json\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"cpu_head.safetensors\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"encoder_t112.mlmodelc/model.mil\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}}}",
+        // legacy parakeet family rejected
+        "{\"schema_version\": 1, \"model_family\": \"parakeet\", \"precision\": \"q4\", \"stages\": 1, "
+        "\"head_file\": \"cpu_head.safetensors\", \"vocab_file\": \"cohere_vocab.json\", \"files\": {"
+        "\"cohere_vocab.json\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"cpu_head.safetensors\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"encoder_t112.mlmodelc/model.mil\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}}}",
+        // uppercase sha256 rejected
+        "{\"schema_version\": 1, \"model_family\": \"cohere\", \"precision\": \"q4\", \"stages\": 1, "
+        "\"head_file\": \"cpu_head.safetensors\", \"vocab_file\": \"cohere_vocab.json\", \"files\": {"
+        "\"cohere_vocab.json\": {\"bytes\": 4, \"sha256\": "
+        "\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\"}, "
+        "\"cpu_head.safetensors\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"encoder_t112.mlmodelc/model.mil\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}}}",
+        // float bytes rejected
+        "{\"schema_version\": 1, \"model_family\": \"cohere\", \"precision\": \"q4\", \"stages\": 1, "
+        "\"head_file\": \"cpu_head.safetensors\", \"vocab_file\": \"cohere_vocab.json\", \"files\": {"
+        "\"cohere_vocab.json\": {\"bytes\": 4.5, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"cpu_head.safetensors\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"encoder_t112.mlmodelc/model.mil\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}}}",
+        // trailing garbage rejected
+        strict_3stage_json + " trailing",
+    };
+    for (const auto &bad : bad_manifests) {
+        mf_err[0] = '\0';
+        const int rc = dictate_parse_bundle_manifest(bad.data(), bad.size(), &parsed, mf_err, sizeof(mf_err));
+        check(rc == DICTATE_MANIFEST_ERR_INVALID && !parsed.has_parsed_manifest && std::strlen(mf_err) > 0,
+              "dictate_parse_bundle_manifest rejects malformed/invalid manifest with DICTATE_MANIFEST_ERR_INVALID");
+    }
+
+    // On-disk dictate_inspect_bundle_manifest: full strict v1 manifest + nested child resolution.
+    const fs::path strict_root = base / "strict_nested";
+    const fs::path strict_bundle = strict_root / "cohere" / "coreml_q4";
+    make_mock_mlmodelc(strict_bundle / "encoder_s0_t112.mlmodelc");
+    make_mock_mlmodelc(strict_bundle / "encoder_s1_t112.mlmodelc");
+    make_mock_mlmodelc(strict_bundle / "encoder_s2_t112.mlmodelc");
+    touch_file(strict_bundle / "cpu_head.safetensors", "head");
+    touch_file(strict_bundle / "cohere_vocab.json", "{}");
+    touch_file(strict_bundle / "bundle_manifest.json", strict_3stage_json.c_str());
+
+    dictate_bundle_manifest_c insp{};
+    check(dictate_inspect_bundle_manifest(strict_root.string().c_str(), int(DICTATE_PRECISION_Q4), false, &insp, mf_err,
+                                          sizeof(mf_err)) == DICTATE_MANIFEST_ERR_NOT_FOUND,
+          "dictate_inspect_bundle_manifest without allow_nested_children does not descend into child folder");
+    const int insp_rc = dictate_inspect_bundle_manifest(strict_root.string().c_str(), int(DICTATE_PRECISION_Q4), true,
+                                                        &insp, mf_err, sizeof(mf_err));
+    check(insp_rc == DICTATE_MANIFEST_OK && insp.has_bundle_info && insp.has_parsed_manifest &&
+              insp.stage_count == 3u && insp.stages == 3u && std::strcmp(insp.layout_name, "staged_chain") == 0 &&
+              insp.from_manifest && insp.has_t112_bucket && !insp.has_t32_bucket && insp.file_count == 5u &&
+              insp.total_bytes == 1500u && std::strcmp(insp.resolved_directory, strict_bundle.string().c_str()) == 0,
+          "dictate_inspect_bundle_manifest resolves nested 3-stage bundle AND parses strict schema-v1 manifest");
+    dictate_bundle_manifest_free(&insp);
+
+    // On-disk lightweight manifest (no 'files' table) populates has_bundle_info with has_parsed_manifest=false.
+    const fs::path lite_bundle = base / "lite_q8" / "coreml_q8";
+    make_mock_mlmodelc(lite_bundle / "encoder_t112.mlmodelc");
+    make_mock_mlmodelc(lite_bundle / "encoder_t32.mlmodelc");
+    touch_file(lite_bundle / "cpu_head.safetensors", "head");
+    touch_file(lite_bundle / "cohere_vocab.json", "{}");
+    touch_file(lite_bundle / "bundle_manifest.json",
+               "{\"schema_version\": 1, \"model_family\": \"cohere\", \"stages\": 1}");
+    check(dictate_inspect_bundle_manifest((base / "lite_q8").string().c_str(), int(DICTATE_PRECISION_Q8), false, &insp,
+                                          mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_OK &&
+              insp.has_bundle_info && !insp.has_parsed_manifest && insp.has_t112_bucket && insp.has_t32_bucket &&
+              std::strcmp(insp.layout_name, "dual_bucket") == 0 && insp.stage_count == 1u && insp.from_manifest,
+          "dictate_inspect_bundle_manifest handles lightweight pre-v1 manifest cleanly");
+    dictate_bundle_manifest_free(&insp);
+
+    // On-disk uncompiled .mlpackage fails closed with descriptive error.
+    mf_err[0] = '\0';
+    check(dictate_inspect_bundle_manifest((base / "uncompiled").string().c_str(), int(DICTATE_PRECISION_Q4), false,
+                                          &insp, mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_ERR_NOT_FOUND &&
+              std::strstr(mf_err, "uncompiled .mlpackage") != nullptr,
+          "dictate_inspect_bundle_manifest rejects uncompiled .mlpackage with clear diagnostic");
+    check(dictate_inspect_bundle_manifest(strict_root.string().c_str(), 99, true, &insp, mf_err, sizeof(mf_err)) ==
+              DICTATE_MANIFEST_ERR_INVALID_ARG,
+          "dictate_inspect_bundle_manifest rejects invalid precision_filter");
+
+    // On-disk manifest with unsafe traversal fails closed even if directory files exist.
+    touch_file(lite_bundle / "bundle_manifest.json", escaped_traversal_json.c_str());
+    check(dictate_inspect_bundle_manifest((base / "lite_q8").string().c_str(), int(DICTATE_PRECISION_Q8), false, &insp,
+                                          mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_ERR_UNSAFE_PATH,
+          "dictate_inspect_bundle_manifest fails closed on on-disk manifest with unsafe traversal path");
 
     fs::remove_all(base, ec);
 }
