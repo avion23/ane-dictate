@@ -626,6 +626,53 @@ int main() {
                   words[1].end_sample <= words[2].start_sample && words[2].end_sample == 24000 &&
                   words[3].start_sample == 24000 && words[3].end_sample == 32000,
               "collapsed prefix: transcribe_long() spreads [0, 640] prefix across [0, next.start_sample]");
+        // P1.5 T7: Lexicographic LCS breaks cardinality ties by minimizing timestamp disagreement so repeated words at
+        // the overlap seam ("that that is") are never deleted.
+        {
+            const Word t{"that", 8500, 11600, 0.9f, 0.9f};
+            const Word z{"is", 11600, 15500, 0.9f, 0.9f};
+            std::vector<Word> rep_a{{"that", 3200, 6400, 0.9f, 0.9f}, t, z};
+            merge_overlap_words(rep_a, {t, z}, 0, 16000);
+            check(join_words(rep_a) == "that that is", "P1.5 T7: repeated word at seam is preserved by timestamp tie-break");
+        }
+
+        // P1.6 T8a/T8b: Bounded (2,1)/(1,2) compound transitions merge split/compound equivalents once ("Datenschutz")
+        // instead of emitting "Daten Datenschutz" or "schutz", and competing overlapping words emit one realization.
+        {
+            std::vector<Word> split_a{{"Daten", 3000, 7500, 0.9f, 0.9f}, {"schutz", 7500, 14000, 0.9f, 0.9f}};
+            const std::vector<Word> comp_b{{"Datenschutz", 3200, 14000, 0.9f, 0.9f}};
+            merge_overlap_words(split_a, comp_b, 0, 16000);
+            check(join_words(split_a) == "Datenschutz", "P1.6 T8a: split-to-compound emits one compound token");
+
+            std::vector<Word> comp_a{{"Datenschutz", 3200, 14000, 0.9f, 0.9f}};
+            const std::vector<Word> split_b{{"Daten", 3000, 7500, 0.9f, 0.9f}, {"schutz", 7500, 14000, 0.9f, 0.9f}};
+            merge_overlap_words(comp_a, split_b, 0, 16000);
+            check(join_words(comp_a) == "Datenschutz", "P1.6 T8b: compound-to-split emits one compound token");
+
+            std::vector<Word> rival_a{{"cat", 5000, 8000, 0.9f, 0.9f}};
+            const std::vector<Word> rival_b{{"cap", 5500, 10600, 0.9f, 0.9f}};
+            merge_overlap_words(rival_a, rival_b, 0, 16000);
+            check(rival_a.size() == 1 && (rival_a[0].text == "cat" || rival_a[0].text == "cap"),
+                  "P1.6: competing overlapping realizations emit one coherent word, never 'cat cap'");
+        }
+
+        // P2.1 T11: place_untimed() preserves valid word anchors and interpolates only missing runs with Unicode
+        // scalar weights instead of UTF-8 byte lengths.
+        {
+            std::vector<Word> mixed{{"a", 1200, 3200, 0.9f}, {"b", 0, 0, 0.9f}, {"c", 12000, 16000, 0.9f}};
+            place_untimed(mixed, 16000);
+            check(mixed[0].start_sample == 1200 && mixed[0].end_sample == 3200 &&
+                      mixed[1].start_sample == 3200 && mixed[1].end_sample == 12000 &&
+                      mixed[2].start_sample == 12000 && mixed[2].end_sample == 16000,
+                  "P2.1 T11: place_untimed preserves valid anchors and fills missing interval");
+
+            // Two missing words of equal scalar count (2 ASCII vs 2 multi-byte scalars) must receive equal duration.
+            std::vector<Word> scalars{{"ab", 0, 0, 0.9f}, {"\xC3\xA9\xC3\xA9", 0, 0, 0.9f}};
+            place_untimed(scalars, 10000);
+            check(scalars[0].start_sample == 0 && scalars[0].end_sample == 5000 &&
+                      scalars[1].start_sample == 5000 && scalars[1].end_sample == 10000,
+                  "P2.1: missing timestamp interpolation weights by Unicode scalars, not UTF-8 bytes");
+        }
     }
 
     if (failures)

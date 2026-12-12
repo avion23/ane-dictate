@@ -1,4 +1,5 @@
 #include "core/transcript.hpp"
+#include "core/voice_commands.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -127,12 +128,13 @@ void Segmenter::push(Word word, std::vector<Segment> &out) {
     const size_t gap = any_ && word.start_sample > last_end_ ? word.start_sample - last_end_ : 0;
     word.start_sample = std::max(word.start_sample, last_end_);
     word.end_sample = std::max(word.end_sample, word.start_sample);
-    if (!open_.words.empty() && (gap >= cue_gap || chars_ + 1 + word.text.size() > max_chars ||
+    const size_t word_chars = count_utf_metrics(word.text).utf8_chars;
+    if (!open_.words.empty() && (gap >= cue_gap || chars_ + 1 + word_chars > max_chars ||
                                  word.end_sample - open_.words.front().start_sample > max_samples))
         close(out);
     if (open_.words.empty())
         open_.paragraph = !any_ || gap >= paragraph_gap;
-    chars_ += (open_.words.empty() ? 0 : 1) + word.text.size();
+    chars_ += (open_.words.empty() ? 0 : 1) + word_chars;
     last_end_ = word.end_sample;
     any_ = true;
     const bool sentence = ends_sentence(word.text);
@@ -152,15 +154,26 @@ std::string cue_time(size_t sample, char millis_sep) {
 }
 
 std::string cue_lines(std::string_view text, size_t width) {
-    if (text.size() <= width)
+    const size_t total_chars = count_utf_metrics(text).utf8_chars;
+    if (total_chars <= width)
         return std::string(text);
-    // The space nearest the middle: two lines of about the same length read best.
-    const size_t middle = text.size() / 2;
+    // The space nearest the middle in Unicode scalars: two lines of about the same visual length read best.
+    const size_t middle = total_chars / 2;
     size_t best = std::string_view::npos;
-    for (size_t i = 0; i < text.size(); ++i)
-        if (text[i] == ' ' && (best == std::string_view::npos ||
-                               (i > middle ? i - middle : middle - i) < (best > middle ? best - middle : middle - best)))
-            best = i;
+    size_t best_dist = total_chars;
+    size_t char_pos = 0;
+    for (size_t i = 0; i < text.size();) {
+        if (text[i] == ' ') {
+            const size_t dist = char_pos > middle ? char_pos - middle : middle - char_pos;
+            if (best == std::string_view::npos || dist < best_dist) {
+                best = i;
+                best_dist = dist;
+            }
+        }
+        const size_t n = utf8_length(text, i);
+        i += n > 0 ? n : 1;
+        ++char_pos;
+    }
     if (best == std::string_view::npos)
         return std::string(text);
     std::string out(text);

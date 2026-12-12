@@ -2300,6 +2300,143 @@ int main() {
         }
     }
 
+    {
+        // Eternal laws P0.1, P0.2, P1.1, P1.2, P1.3, P1.4, P1.7 (Astra T3..T6, T9).
+        const size_t sr = stream_rate;
+        std::vector<float> active(50000);
+        for (size_t i = 0; i < active.size(); ++i)
+            active[i] = (i % 16 < 8) ? 0.1f : -0.1f;
+
+        // T3 (P0.1): Cached settlement & finish_with() conserve identical repeated pending final word (" go").
+        {
+            LiveStream ls;
+            const std::vector<Word> u{{"foo", 0, 1600, 1.f}, {"bar", 1600, 3200, 1.f}, {"different", 3200, 5000, 1.f}};
+            std::vector<Word> v{{"bar", 1600, 3200, 1.f}};
+            for (size_t i = 2; i < 7; ++i)
+                v.push_back({"go", 1600 * i, 1600 * (i + 1), 1.f});
+            ls.step(active.data(), 7680, [&](const std::vector<float> &, LiveStream::Pass) { return u; });
+            ls.step(active.data(), 8960, [&](const std::vector<float> &, LiveStream::Pass) { return u; });
+            ls.step(active.data(), 11520, [&](const std::vector<float> &, LiveStream::Pass) { return v; });
+            ls.step(active.data(), 12800, [&](const std::vector<float> &, LiveStream::Pass) { return v; });
+            const auto fin = ls.finish_with(active.data(), 12800,
+                                            [&](const std::vector<float> &, LiveStream::Pass) { return v; });
+            expect(fin.text(), " go", "P0.1 T3: finish_with conserves identical repeated pending word");
+
+            // Also verify utterance-pause settle() conserves the identical repeated pending word via r_cache.
+            LiveStream ls_settle;
+            std::vector<float> padded = active;
+            padded.resize(12800 + sr * 2, 0.f);
+            std::fill(padded.begin() + 12800, padded.end(), 0.f);
+            ls_settle.step(padded.data(), 7680, [&](const std::vector<float> &, LiveStream::Pass) { return u; });
+            ls_settle.step(padded.data(), 8960, [&](const std::vector<float> &, LiveStream::Pass) { return u; });
+            ls_settle.step(padded.data(), 11520, [&](const std::vector<float> &, LiveStream::Pass) { return v; });
+            ls_settle.step(padded.data(), 12800, [&](const std::vector<float> &, LiveStream::Pass) { return v; });
+            const auto settled_step = ls_settle.step(
+                padded.data(), 12800 + LiveStream::utterance_pause,
+                [&](const std::vector<float> &, LiveStream::Pass) { return v; });
+            expect(settled_step.settled, " go", "P0.1 T3: cached settle() conserves identical repeated pending word");
+        }
+
+        // T4a (P0.2): Authoritative watermark typed_end forbids re-emitting words with end <= typed_end.
+        {
+            const std::vector<Word> w{
+                {"go", 0, 3200, 1.f}, {"stop", 3200, 6400, 1.f}, {"go", 6400, 9600, 1.f}, {"last", 9600, 12800, 1.f}};
+            LiveStream ls;
+            ls.step(active.data(), 12800, [&](const std::vector<float> &, LiveStream::Pass) { return w; });
+            ls.step(active.data(), 14080, [&](const std::vector<float> &, LiveStream::Pass) { return w; });
+            auto revised = w;
+            revised[2].text = "now";
+            const auto fin = ls.finish_with(active.data(), 14080,
+                                            [&](const std::vector<float> &, LiveStream::Pass) { return revised; });
+            expect(fin.text(), " last", "P0.2 T4a: watermark prevents lexical back-jump behind typed_end");
+
+            // Variant where a new identical word follows past typed_end: must emit " go last", not swallow "go".
+            LiveStream ls2;
+            ls2.step(active.data(), 12800, [&](const std::vector<float> &, LiveStream::Pass) { return w; });
+            ls2.step(active.data(), 14080, [&](const std::vector<float> &, LiveStream::Pass) { return w; });
+            const std::vector<Word> shifted_go{{"go", 0, 3200, 1.f},
+                                               {"stop", 3200, 6400, 1.f},
+                                               {"now", 6400, 9600, 1.f},
+                                               {"go", 9600, 12800, 1.f},
+                                               {"last", 12800, 16000, 1.f}};
+            const auto fin2 = ls2.finish_with(active.data(), 16000,
+                                              [&](const std::vector<float> &, LiveStream::Pass) { return shifted_go; });
+            expect(fin2.text(), " go last", "P0.2 T4a: future repeated word past watermark is never swallowed");
+        }
+
+        // T4b (P0.2): Future final word with s_i > typed_end + 8000 survives missing anchor instead of min(|C|, |W|).
+        {
+            LiveStream ls;
+            for (const size_t n : {size_t(11520), size_t(12800), size_t(14080), size_t(15360), size_t(16640)}) {
+                ls.step(active.data(), n, [&](const std::vector<float> &, LiveStream::Pass) {
+                    return std::vector<Word>{{"one", 0, 3200, 1.f}, {"two", 3200, 6400, 1.f}};
+                });
+            }
+            const auto fin = ls.finish_with(active.data(), 20480, [&](const std::vector<float> &, LiveStream::Pass) {
+                return std::vector<Word>{{"three", 16960, 20160, 1.f}};
+            });
+            expect(fin.text(), " three", "P0.2 T4b: future word >500 ms past typed_end survives missing anchor");
+        }
+
+        // T5a (P1.1): Anchor recovery shrinking committed_count must not underflow size_t in dropped-tail detection.
+        {
+            const std::vector<Word> w{
+                {"go", 0, 3200, 1.f}, {"stop", 3200, 6400, 1.f}, {"go", 6400, 9600, 1.f}, {"last", 9600, 12800, 1.f}};
+            LiveStream ls;
+            ls.step(active.data(), 12800, [&](const std::vector<float> &, LiveStream::Pass) { return w; });
+            ls.step(active.data(), 14080, [&](const std::vector<float> &, LiveStream::Pass) { return w; });
+            for (const size_t n : {size_t(15360), size_t(16640), size_t(17920)}) {
+                ls.step(active.data(), n, [&](const std::vector<float> &, LiveStream::Pass) {
+                    return std::vector<Word>{{"revision", 0, 6400, 1.f}};
+                });
+            }
+            expect(ls.needs_finish_asr(active.data(), 17920) ? "yes" : "no", "yes",
+                   "P1.1 T5a: anchor shrink sets tail_dropped_ without unsigned underflow");
+        }
+
+        // T5b & T5c (P1.2, P1.3): 1 zero sample is no new speech; empty hypothesis preserves recoverable pending word.
+        {
+            const std::vector<Word> v{{"first", 0, 3200, 1.f}, {"last", 3200, 9000, 1.f}};
+            std::vector<float> zero_tail = active;
+            zero_tail[12800] = 0.f;
+            for (const size_t extra : {size_t(0), size_t(1), size_t(1280)}) {
+                LiveStream ls;
+                ls.step(zero_tail.data(), 11520, [&](const std::vector<float> &, LiveStream::Pass) { return v; });
+                ls.step(zero_tail.data(), 12800, [&](const std::vector<float> &, LiveStream::Pass) { return v; });
+                if (extra == 1280) {
+                    ls.step(zero_tail.data(), 14080,
+                            [&](const std::vector<float> &, LiveStream::Pass) { return std::vector<Word>{}; });
+                }
+                const auto fin = ls.finish_with(zero_tail.data(), 12800 + extra,
+                                                [&](const std::vector<float> &, LiveStream::Pass) {
+                                                    return extra == 1280 ? std::vector<Word>{}
+                                                                         : std::vector<Word>{v[0]};
+                                                });
+                expect(fin.text(), " last",
+                       extra == 0   ? "P1.2 control: zero-extension preserves held word"
+                       : extra == 1 ? "P1.2 T5b: single zero sample never triggers revision omission"
+                                    : "P1.3 T5c: empty hypothesis preserves recoverable final word");
+            }
+        }
+
+        // T6 (P1.4): Right-horizon applies at window_len == right_horizon (6400 samples = 400 ms).
+        {
+            LiveStream ls;
+            const std::vector<Word> t{{"early", 0, 5120, 1.f}, {"end", 5120, 7680, 1.f}};
+            ls.step(active.data(), 5120, [&](const std::vector<float> &, LiveStream::Pass) { return t; });
+            const auto tick2 = ls.step(active.data(), 6400, [&](const std::vector<float> &, LiveStream::Pass) { return t; });
+            expect(tick2.text(), "", "P1.4 T6: 400 ms boundary enforces 160 ms fast_horizon on word age");
+        }
+
+        // T9 (P1.7): same_word preserves meaning-bearing signs/operators/units while folding sentence decoration.
+        expect(!same_word("-5", "5") && !same_word("C++", "C") && !same_word("$100", "100") &&
+                       !same_word("50%", "50") && same_word("hello,", "Hello") &&
+                       same_word("\xE2\x80\x9EJa.\xE2\x80\x9C", "ja")
+                   ? "ok"
+                   : "bad",
+               "ok", "P1.7 T9: same_word preserves meaning-bearing punctuation");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

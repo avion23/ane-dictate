@@ -15,10 +15,6 @@ constexpr bool is_ascii_letter(unsigned char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-constexpr bool is_closing_wrapper(char c) noexcept {
-    return c == '"' || c == '\'' || c == ')' || c == ']';
-}
-
 constexpr bool is_sentence_terminator(char c) noexcept {
     return c == '.' || c == '!' || c == '?';
 }
@@ -45,6 +41,34 @@ size_t utf8_seq_length(std::string_view text, size_t at) noexcept {
     return n;
 }
 
+uint32_t decode_utf8_cp(std::string_view text, size_t at, size_t &seq_len) noexcept {
+    seq_len = utf8_seq_length(text, at);
+    if (seq_len == 0) {
+        seq_len = 1;
+        return 0xFFFDu;
+    }
+    const auto b = [&](size_t offset) noexcept { return static_cast<uint32_t>(static_cast<unsigned char>(text[at + offset])); };
+    switch (seq_len) {
+    case 1:
+        return b(0);
+    case 2:
+        return ((b(0) & 0x1Fu) << 6) | (b(1) & 0x3Fu);
+    case 3:
+        return ((b(0) & 0x0Fu) << 12) | ((b(1) & 0x3Fu) << 6) | (b(2) & 0x3Fu);
+    default:
+        return ((b(0) & 0x07u) << 18) | ((b(1) & 0x3Fu) << 12) | ((b(2) & 0x3Fu) << 6) | (b(3) & 0x3Fu);
+    }
+}
+
+constexpr bool is_closing_wrapper_cp(uint32_t cp) noexcept {
+    return cp == '"' || cp == '\'' || cp == ')' || cp == ']' || cp == '}' ||
+           cp == 0x00ABu || cp == 0x00BBu ||
+           cp == 0x2018u || cp == 0x2019u || cp == 0x201Bu ||
+           cp == 0x201Cu || cp == 0x201Du || cp == 0x201Fu ||
+           cp == 0x2039u || cp == 0x203Au ||
+           cp == 0x300Bu || cp == 0x300Du || cp == 0x300Fu || cp == 0x3011u || cp == 0xFF09u;
+}
+
 std::string_view trim_ascii_whitespace(std::string_view sv) noexcept {
     while (!sv.empty() && is_ascii_space(sv.front()))
         sv.remove_prefix(1);
@@ -65,20 +89,6 @@ bool has_non_whitespace(std::string_view sv) noexcept {
             return true;
     }
     return false;
-}
-
-// Returns true if `text` ends at a sentence or line boundary (ignoring trailing horizontal spaces and
-// closing quotes/brackets behind '.', '!', '?').
-bool ends_at_sentence_boundary(std::string_view text) noexcept {
-    while (!text.empty() && is_horizontal_space(text.back()))
-        text.remove_suffix(1);
-    if (text.empty())
-        return false;
-    if (text.back() == '\n' || text.back() == '\r')
-        return true;
-    while (!text.empty() && is_closing_wrapper(text.back()))
-        text.remove_suffix(1);
-    return !text.empty() && is_sentence_terminator(text.back());
 }
 
 // Detects dot-separated abbreviations like "e.g.", "i.e.", "z.B.", "u.a." so they are not treated as
@@ -102,27 +112,106 @@ bool is_abbreviation_dot(std::string_view text, size_t dot_pos) noexcept {
     return false;
 }
 
+// Returns true if `text` ends at a sentence or line boundary (ignoring trailing horizontal spaces and
+// closing quotes/brackets behind '.', '!', '?').
+bool ends_at_sentence_boundary(std::string_view text) noexcept {
+    while (!text.empty() && is_horizontal_space(text.back()))
+        text.remove_suffix(1);
+    if (text.empty())
+        return false;
+    if (text.back() == '\n' || text.back() == '\r')
+        return true;
+    while (!text.empty()) {
+        size_t back = text.size() - 1;
+        while (back > 0 && (static_cast<unsigned char>(text[back]) & 0xc0u) == 0x80u)
+            --back;
+        size_t seq_len = 0;
+        const uint32_t cp = decode_utf8_cp(text, back, seq_len);
+        if (back + seq_len != text.size() || !is_closing_wrapper_cp(cp))
+            break;
+        text.remove_suffix(seq_len);
+    }
+    if (text.empty() || !is_sentence_terminator(text.back()))
+        return false;
+    if (text.back() == '.' && is_abbreviation_dot(text, text.size() - 1))
+        return false;
+    return true;
+}
+
+bool is_mid_clause_tail(std::string_view text) noexcept {
+    while (!text.empty() && is_horizontal_space(text.back()))
+        text.remove_suffix(1);
+    if (text.empty())
+        return false;
+    const char last = text.back();
+    if (last == ',' || last == ';' || last == ':' || last == '-')
+        return true;
+    if (text.size() >= 3) {
+        const size_t at = text.size() - 3;
+        size_t seq_len = 0;
+        const uint32_t cp = decode_utf8_cp(text, at, seq_len);
+        if (seq_len == 3 && (cp == 0x2013u || cp == 0x2014u))
+            return true;
+    }
+    return false;
+}
+
+bool clause_trailing_punct(std::string_view clause, bool &has_comma) noexcept {
+    has_comma = false;
+    while (!clause.empty() && is_ascii_space(clause.back()))
+        clause.remove_suffix(1);
+    if (clause.empty())
+        return false;
+    if (clause.back() == '.' || clause.back() == '!')
+        return true;
+    if (clause.back() == ',') {
+        has_comma = true;
+        return true;
+    }
+    return false;
+}
+
+bool first_alpha_is_lower(std::string_view clause) noexcept {
+    clause = trim_leading_horizontal_space(clause);
+    if (clause.empty())
+        return false;
+    size_t seq_len = 0;
+    const uint32_t cp = decode_utf8_cp(clause, 0, seq_len);
+    return (cp >= 'a' && cp <= 'z') || cp == 0x00E4u || cp == 0x00F6u || cp == 0x00FCu || cp == 0x00DFu;
+}
+
 // Advances `pos` across the next sentence-delimited clause in `text`.
 // Concatenating all clauses returned until `pos == text.size()` reproduces `text` verbatim.
 std::string_view next_clause(std::string_view text, size_t &pos) noexcept {
     const size_t start = pos;
-    for (size_t i = start; i < text.size(); ++i) {
+    for (size_t i = start; i < text.size();) {
         const char c = text[i];
         if (c == '\n') {
             pos = i + 1;
             return text.substr(start, pos - start);
         }
         if (is_sentence_terminator(c)) {
-            if (c == '.' && is_abbreviation_dot(text, i))
+            if (c == '.' && is_abbreviation_dot(text, i)) {
+                ++i;
                 continue;
+            }
             size_t end = i + 1;
-            while (end < text.size() && is_closing_wrapper(text[end]))
-                ++end;
+            while (end < text.size()) {
+                size_t seq_len = 0;
+                const uint32_t cp = decode_utf8_cp(text, end, seq_len);
+                if (!is_closing_wrapper_cp(cp))
+                    break;
+                end += seq_len;
+            }
             if (end == text.size() || is_ascii_space(text[end])) {
                 pos = end;
                 return text.substr(start, pos - start);
             }
+            ++i;
+            continue;
         }
+        const size_t seq_len = utf8_seq_length(text, i);
+        i += seq_len > 0 ? seq_len : 1;
     }
     pos = text.size();
     return text.substr(start, pos - start);
@@ -442,10 +531,24 @@ VoiceEditAction VoiceCommandProcessor::process(std::string_view committed_text, 
     }
 
     bool trim_next_prose_space = false;
+    bool at_span_start = true;
     size_t pos = 0;
     while (pos < committed_text.size()) {
         const std::string_view clause = next_clause(committed_text, pos);
-        const VoiceCommandKind cmd = match_standalone_command(clause);
+        VoiceCommandKind cmd = match_standalone_command(clause);
+        if (cmd != VoiceCommandKind::none && at_span_start && count_ > 0) {
+            const CommittedSpan &prev = ring_at(count_ - 1);
+            const bool leading_space = (!clause.empty() && is_horizontal_space(clause.front())) ||
+                                       (!prev.text.empty() && is_horizontal_space(prev.text.back()));
+            bool has_comma = false;
+            const bool has_punct = clause_trailing_punct(clause, has_comma);
+            const bool first_lower = first_alpha_is_lower(clause);
+            if (is_mid_clause_tail(prev.text) || (leading_space && !has_punct) ||
+                (!prev.ends_sentence && leading_space && first_lower && !has_comma)) {
+                cmd = VoiceCommandKind::none;
+            }
+        }
+        at_span_start = false;
 
         switch (cmd) {
         case VoiceCommandKind::none: {
