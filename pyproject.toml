@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ane-weights"
-version = "0.10.0"
+version = "0.10.1"
 description = "Weight-space inspection, acoustic probing, CoreML ANE export, and evaluation for Cohere Transcribe 2.0."
 requires-python = ">=3.11,<3.14"
 dependencies = [
