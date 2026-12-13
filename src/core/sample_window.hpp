@@ -19,10 +19,21 @@ class SampleWindow {
   private:
     std::vector<float> samples_; // samples_[i] is absolute sample base_ + i
     size_t base_ = 0;
-    size_t limit_ = 0; // the most samples held at once in sliding_window mode; 0: no limit
+    size_t released_to_ = 0; // high-water abs index released by discard_before() in sliding_window mode
+    size_t limit_ = 0;       // the most samples held at once in sliding_window mode; 0: no limit
     Mode mode_ = Mode::unbounded;
 
     size_t rel(size_t abs_sample) const { return abs_sample > base_ ? abs_sample - base_ : 0; }
+
+    void compact_released() {
+        if (mode_ != Mode::sliding_window || released_to_ <= base_)
+            return;
+        const size_t drop = std::min(released_to_ - base_, samples_.size());
+        if (drop == 0)
+            return;
+        samples_.erase(samples_.begin(), samples_.begin() + std::ptrdiff_t(drop));
+        base_ += drop;
+    }
 
   public:
     // A sliding_window holds the live window (at most 22 s) plus the step discard_before() lets accumulate, so
@@ -36,6 +47,7 @@ class SampleWindow {
     void reset(Mode mode = Mode::unbounded, size_t max_unread = 0) {
         samples_.clear();
         base_ = 0;
+        released_to_ = 0;
         mode_ = mode;
         limit_ = mode == Mode::sliding_window ? max_unread : 0;
         samples_.reserve(limit_ ? std::min(limit_, unlimited_reserve) : unlimited_reserve);
@@ -44,6 +56,8 @@ class SampleWindow {
     // How many of `n` incoming samples the window takes, with room made for them: what is left of its limit, or all
     // of them without one (growing geometrically if a stalled reader let the reserve fill up, never past the limit).
     size_t accept(size_t n) {
+        if (limit_ && n > limit_ - std::min(limit_, samples_.size()) && released_to_ > base_)
+            compact_released();
         const size_t keep = limit_ ? std::min(n, limit_ - std::min(limit_, samples_.size())) : n;
         if (samples_.capacity() - samples_.size() < keep) {
             const size_t grown = std::max(2 * samples_.capacity(), samples_.size() + keep);
@@ -84,17 +98,21 @@ class SampleWindow {
         const size_t drop = std::min(rel(from), all.size());
         all.erase(all.begin(), all.begin() + std::ptrdiff_t(drop));
         base_ = 0;
+        released_to_ = 0;
         return all;
     }
 
     // Sliding windows only: releases the samples before absolute index `abs_sample` once at least discard_step of
-    // them have accumulated, so the window is compacted about every 8 s rather than on every call. Keeps the capacity.
+    // them (or max_unread when smaller) have accumulated, or when accept() needs room for incoming audio.
     void discard_before(size_t abs_sample) {
-        if (mode_ != Mode::sliding_window || abs_sample < base_ + discard_step)
+        if (mode_ != Mode::sliding_window)
             return;
-        const size_t drop = std::min(abs_sample - base_, samples_.size());
-        samples_.erase(samples_.begin(), samples_.begin() + std::ptrdiff_t(drop));
-        base_ += drop;
+        const size_t capped = std::min(abs_sample, end());
+        if (capped > released_to_)
+            released_to_ = capped;
+        const size_t step = limit_ ? std::min(discard_step, limit_) : discard_step;
+        if (abs_sample > base_ && (abs_sample - base_) >= step)
+            compact_released();
     }
 };
 } // namespace dictate

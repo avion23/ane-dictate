@@ -55,6 +55,11 @@ std::string format_route_events(uint32_t bits) {
     add(Recorder::route_enqueue_failed, "enqueue-failed");
     return out.empty() ? "unknown" : out;
 }
+
+constexpr bool accepts_recovery_state(Recorder::CaptureState st) noexcept {
+    return st == Recorder::CaptureState::running || st == Recorder::CaptureState::starting ||
+           st == Recorder::CaptureState::recovering;
+}
 } // namespace
 
 void Recorder::Close::operator()(AudioQueueRef queue) const {
@@ -123,7 +128,7 @@ void Recorder::on_queue_property(void *self, AudioQueueRef queue, AudioQueueProp
     if (property != kAudioQueueProperty_IsRunning)
         return;
     auto &r = *static_cast<Recorder *>(self);
-    if (r.state_.load(std::memory_order_acquire) != CaptureState::running)
+    if (!accepts_recovery_state(r.state_.load(std::memory_order_acquire)))
         return;
     UInt32 is_running = 0;
     UInt32 size = sizeof(is_running);
@@ -168,7 +173,7 @@ OSStatus Recorder::on_device_property(AudioObjectID device, UInt32 count, const 
 }
 
 void Recorder::request_recovery(uint32_t event_bits) noexcept {
-    if (state_.load(std::memory_order_acquire) != CaptureState::running)
+    if (!accepts_recovery_state(state_.load(std::memory_order_acquire)))
         return;
     recovery_flags_.fetch_or(event_bits, std::memory_order_release);
     if (wake_)
@@ -262,6 +267,8 @@ void Recorder::start(SampleWindow::Mode mode) {
         // races with or waits on our own `starting` state.
         if (state_.load(std::memory_order_acquire) == CaptureState::starting) {
             teardown_queue();
+            ring_.discard_all();
+            (void)samples_.take_from(0);
             state_.store(CaptureState::stopped, std::memory_order_seq_cst);
             if (wake_)
                 wake_->signal();
@@ -277,7 +284,17 @@ void Recorder::close() {
         CaptureState cur = state_.load(std::memory_order_acquire);
         switch (cur) {
         case CaptureState::stopped:
-            return;
+            // Serialize consumer-side ring/window teardown through `stopping` so concurrent abort()/finish_stop()
+            // never mutate SampleWindow::samples_ simultaneously.
+            if (state_.compare_exchange_weak(cur, CaptureState::stopping, std::memory_order_seq_cst)) {
+                ring_.discard_all();
+                (void)samples_.take_from(0);
+                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                if (wake_)
+                    wake_->signal();
+                return;
+            }
+            break;
         case CaptureState::running:
         case CaptureState::frozen:
             if (state_.compare_exchange_weak(cur, CaptureState::stopping, std::memory_order_seq_cst)) {
@@ -285,6 +302,8 @@ void Recorder::close() {
                 if (wake_)
                     wake_->signal(); // a waiter learns that no more audio comes
                 teardown_queue();
+                ring_.discard_all();
+                (void)samples_.take_from(0);
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
                 if (wake_)
                     wake_->signal();
@@ -468,25 +487,38 @@ std::vector<float> Recorder::stop_from(size_t from) { return stop_slice_from(fro
 
 Recorder::AudioSlice Recorder::freeze_slice_from(size_t from) {
     CaptureState expected = CaptureState::running;
-    if (!state_.compare_exchange_strong(expected, CaptureState::frozen, std::memory_order_seq_cst))
+    if (!state_.compare_exchange_strong(expected, CaptureState::stopping, std::memory_order_seq_cst))
         return {};
     if (wake_)
         wake_->signal();
     drain_ring();
     const size_t start = std::max(from, samples_.base());
     const size_t end = samples_.end();
-    return {samples_.take_from(from), start, end};
+    AudioSlice slice{samples_.take_from(from), start, end};
+    state_.store(CaptureState::frozen, std::memory_order_seq_cst);
+    return slice;
 }
 
-void Recorder::finish_stop() {
-    close();
-    ring_.discard_all();
-    (void)samples_.take_from(0);
-}
+void Recorder::finish_stop() { close(); }
 
 Recorder::AudioSlice Recorder::stop_slice_from(size_t from) {
-    auto slice = freeze_slice_from(from);
-    finish_stop();
+    CaptureState expected = CaptureState::running;
+    if (!state_.compare_exchange_strong(expected, CaptureState::stopping, std::memory_order_seq_cst)) {
+        close();
+        return {};
+    }
+    recovery_flags_.store(route_none, std::memory_order_release);
+    if (wake_)
+        wake_->signal();
+    teardown_queue();
+    drain_ring();
+    const size_t start = std::max(from, samples_.base());
+    const size_t end = samples_.end();
+    AudioSlice slice{samples_.take_from(from), start, end};
+    ring_.discard_all();
+    state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+    if (wake_)
+        wake_->signal();
     return slice;
 }
 
@@ -505,9 +537,5 @@ void Recorder::discard_before(size_t abs_sample) {
     samples_.discard_before(abs_sample);
 }
 
-void Recorder::abort() {
-    close();
-    ring_.discard_all();
-    (void)samples_.take_from(0);
-}
+void Recorder::abort() { close(); }
 } // namespace dictate

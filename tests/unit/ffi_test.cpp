@@ -1,10 +1,12 @@
 #include "asr/bundle_manifest.hpp"
+#include "asr/transcriber.hpp"
 #include "core/audio_io.hpp"
 #include "core/sample_window.hpp"
 #include "core/spsc_queue.hpp"
 #include "ffi/dictate_ffi.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -12,13 +14,19 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 extern "C" int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING;
 extern "C" int dictate_c11_abi_cold_check(void);
+
+namespace dictate::detail {
+::dictate_loaded_model_c *create_test_loaded_model(std::unique_ptr<Transcriber> tr);
+} // namespace dictate::detail
 
 namespace {
 namespace fs = std::filesystem;
@@ -129,6 +137,38 @@ void test_c11_and_realtime_primitives() {
     check(dictate_consume_pending_samples(gate, &tel) == 0u && tel.dropped == 1792u,
           "post-close arrivals increment dropped counter and consume returns 0");
     dictate_poll_gate_destroy(gate);
+
+    // P2.1: Oversized sample counts (kSamplesMask+1, 1ULL<<63, SIZE_MAX) saturate safely without setting closed bit.
+    {
+        check(dictate_poll_gate_create(size_t(1) << 62) == nullptr,
+              "poll gate rejects unsupported hop_samples > kSamplesMask");
+        dictate_poll_gate_c *sat_gate = dictate_poll_gate_create(1280);
+        check(sat_gate != nullptr && dictate_poll_gate_is_open(sat_gate), "saturation gate opens");
+        constexpr uint64_t kMask = (uint64_t(1) << 62) - 1u;
+        const uint64_t adversarial_counts[] = {0u, 1u, kMask - 1u, kMask, kMask + 1u, uint64_t(1) << 63, SIZE_MAX};
+        for (const uint64_t cnt : adversarial_counts) {
+            (void)dictate_poll_gate_audio_arrived(sat_gate, size_t(cnt));
+            dictate_poll_gate_telemetry_c st{};
+            dictate_poll_gate_telemetry(sat_gate, &st);
+            check(dictate_poll_gate_is_open(sat_gate) && st.is_open && st.pending_samples <= kMask,
+                  "poll_gate_audio_arrived never corrupts kClosed bit on oversized counts");
+            if (st.pending_samples > 0) {
+                (void)dictate_consume_pending_samples(sat_gate, nullptr);
+                (void)dictate_poll_gate_poll_finished(sat_gate);
+            }
+        }
+        // Specific 1ULL << 63 from clean state must saturate pending_samples to kMask, remain open, and count overflow.
+        dictate_poll_gate_c *g63 = dictate_poll_gate_create(1280);
+        check(dictate_poll_gate_audio_arrived(g63, size_t(uint64_t(1) << 63)),
+              "1ULL<<63 arrival on fresh gate schedules poll");
+        dictate_poll_gate_telemetry_c t63{};
+        dictate_poll_gate_telemetry(g63, &t63);
+        check(t63.is_open && t63.is_in_flight && t63.pending_samples == kMask && t63.pushed == kMask &&
+                  t63.dropped == (uint64_t(1) << 63) - kMask,
+              "1ULL<<63 arrival saturates at kMask without wrapping or closing gate");
+        dictate_poll_gate_destroy(g63);
+        dictate_poll_gate_destroy(sat_gate);
+    }
 
     dictate_speech_ring_c *ring = dictate_speech_ring_create();
     check(ring != nullptr && (reinterpret_cast<uintptr_t>(ring) % 128u) == 0u,
@@ -325,6 +365,38 @@ void test_concurrent_spsc_and_poll_gate_under_tsan() {
               tel.dropped == 0u && tel.pending_samples == 0u,
           "concurrent poll gate conserves 100% of samples across causal consume_pending_samples drains");
     dictate_poll_gate_destroy(gate);
+
+    // P2.1: Oversized sample counts (kSamplesMask+1, 1ULL<<63, SIZE_MAX) saturate safely without setting closed bit.
+    {
+        check(dictate_poll_gate_create(size_t(1) << 62) == nullptr,
+              "poll gate rejects unsupported hop_samples > kSamplesMask");
+        dictate_poll_gate_c *sat_gate = dictate_poll_gate_create(1280);
+        check(sat_gate != nullptr && dictate_poll_gate_is_open(sat_gate), "saturation gate opens");
+        constexpr uint64_t kMask = (uint64_t(1) << 62) - 1u;
+        const uint64_t adversarial_counts[] = {0u, 1u, kMask - 1u, kMask, kMask + 1u, uint64_t(1) << 63, SIZE_MAX};
+        for (const uint64_t cnt : adversarial_counts) {
+            (void)dictate_poll_gate_audio_arrived(sat_gate, size_t(cnt));
+            dictate_poll_gate_telemetry_c st{};
+            dictate_poll_gate_telemetry(sat_gate, &st);
+            check(dictate_poll_gate_is_open(sat_gate) && st.is_open && st.pending_samples <= kMask,
+                  "poll_gate_audio_arrived never corrupts kClosed bit on oversized counts");
+            if (st.pending_samples > 0) {
+                (void)dictate_consume_pending_samples(sat_gate, nullptr);
+                (void)dictate_poll_gate_poll_finished(sat_gate);
+            }
+        }
+        // Specific 1ULL << 63 from clean state must saturate pending_samples to kMask, remain open, and count overflow.
+        dictate_poll_gate_c *g63 = dictate_poll_gate_create(1280);
+        check(dictate_poll_gate_audio_arrived(g63, size_t(uint64_t(1) << 63)),
+              "1ULL<<63 arrival on fresh gate schedules poll");
+        dictate_poll_gate_telemetry_c t63{};
+        dictate_poll_gate_telemetry(g63, &t63);
+        check(t63.is_open && t63.is_in_flight && t63.pending_samples == kMask && t63.pushed == kMask &&
+                  t63.dropped == (uint64_t(1) << 63) - kMask,
+              "1ULL<<63 arrival saturates at kMask without wrapping or closing gate");
+        dictate_poll_gate_destroy(g63);
+        dictate_poll_gate_destroy(sat_gate);
+    }
     dictate_speech_ring_destroy(ring);
 }
 
@@ -562,12 +634,259 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
     fs::remove_all(base, ec);
 }
 
+class RecordingSegmentTranscriber final : public dictate::Transcriber {
+  public:
+    struct RecordedPass {
+        std::vector<float> raw_unpadded;
+    };
+    std::vector<RecordedPass> passes;
+    std::atomic<bool> hold_first_pass{false};
+    std::atomic<bool> entered_first_pass{false};
+    std::atomic<bool> release_first_pass{false};
+
+    const char *encoder_device() const override { return "test"; }
+
+  protected:
+    std::string transcribe(const float *, size_t, dictate::Language) override { return "ok"; }
+
+    std::vector<dictate::Word> transcribe_words(const float *samples, size_t n, dictate::Language) override {
+        if (hold_first_pass.exchange(false, std::memory_order_acq_rel)) {
+            entered_first_pass.store(true, std::memory_order_release);
+            while (!release_first_pass.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        }
+        constexpr size_t kPad = dictate::sample_rate * 240 / 1000;
+        const size_t unpadded = n > kPad ? (n - kPad) : n;
+        RecordedPass p;
+        p.raw_unpadded.assign(samples, samples + unpadded);
+        passes.push_back(std::move(p));
+        return {{"word", 0, unpadded, 0.99f, 0.99f}};
+    }
+};
+
+class ThrowingTranscriber final : public dictate::Transcriber {
+  public:
+    enum class Mode { throw_bad_alloc, throw_runtime, throw_foreign, throw_on_vocab };
+    Mode mode = Mode::throw_bad_alloc;
+    struct ForeignException {};
+
+    const char *encoder_device() const override { return "test"; }
+
+    void set_vocab(const std::string &) override {
+        if (mode == Mode::throw_on_vocab)
+            throw std::runtime_error("vocab load rejected");
+    }
+
+  protected:
+    std::string transcribe(const float *, size_t, dictate::Language) override {
+        if (mode == Mode::throw_bad_alloc)
+            throw std::bad_alloc();
+        if (mode == Mode::throw_foreign)
+            throw ForeignException{};
+        throw std::runtime_error("batch transcribe boom");
+    }
+
+    std::vector<dictate::Word> transcribe_words(const float *, size_t, dictate::Language) override {
+        if (mode == Mode::throw_bad_alloc)
+            throw std::bad_alloc();
+        if (mode == Mode::throw_foreign)
+            throw ForeignException{};
+        throw std::runtime_error("stream transcribe boom");
+    }
+};
+
+void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
+    // 1. P1.3: Exact cut conservation across all interleavings (1-sample post-Send tail and multi-chunk speech tail).
+    auto encode_sample = [](size_t idx) -> float {
+        // High-AC-RMS alternating sign + strictly monotonic magnitude so LiveStream speech gate opens immediately
+        // while every sample index in [0, 100000) keeps a unique float value.
+        const float sign = (idx & 1u) ? -1.f : 1.f;
+        return sign * (0.05f + float(idx) * 1e-6f);
+    };
+
+    // 1a. Exact audit-report 1280 + 1 post-Send interleaving:
+    //     Push 1280 pre-Send samples, call dictate_reset_segment(), push 1 post-Send sample, then poll_stream()
+    //     and stop_stream(): the 1 post-Send sample MUST NOT be wiped by audio.reset().
+    {
+        auto rec = std::make_unique<RecordingSegmentTranscriber>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(rec));
+        char err[256]{};
+        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for 1280+1");
+
+        std::vector<float> pre(1280);
+        for (size_t i = 0; i < pre.size(); ++i)
+            pre[i] = encode_sample(i);
+        dictate_engine_push_audio(eng, pre.data(), pre.size(), 0.25f);
+
+        const uint64_t new_ep = dictate_reset_segment(eng);
+        const float post1 = encode_sample(1280);
+        dictate_engine_push_audio(eng, &post1, 1, 0.25f);
+
+        dictate_poll_snapshot_c snap{};
+        dictate_engine_poll_stream(eng, &snap);
+        check(snap.segment_epoch == new_ep && std::fabs(snap.recorded_audio_sec - 1.0 / 16000.0) < 1e-9,
+              "poll_stream preserves exact 1 post-Send sample after reset_segment");
+        dictate_poll_snapshot_free(&snap);
+
+        dictate_engine_stop_stream(eng, &snap);
+        check(snap.is_finished && snap.segment_epoch == new_ep &&
+                  std::fabs(snap.recorded_audio_sec - 1.0 / 16000.0) < 1e-9,
+              "stop_stream retains exact 1 post-Send sample without wipe");
+        dictate_poll_snapshot_free(&snap);
+        dictate_engine_destroy(eng);
+    }
+
+    // 1b. Concurrent reset during active poll_stream inference + multi-cut sample conservation:
+    //     Pre-Send samples [0..5600) are drained in poll 1; while poll 1 is inside Transcriber::words(),
+    //     another thread calls dictate_reset_segment() and pushes post-Send samples [5600..11200).
+    //     Post-Send segment must see ALL [5600..11200) (minus right-edge 400-sample cosine taper) and ZERO pre-Send.
+    for (const size_t cut : {size_t(5600), size_t(5601), size_t(6400)}) {
+        auto rec_ptr = std::make_unique<RecordingSegmentTranscriber>();
+        auto *rec = rec_ptr.get();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(rec_ptr));
+        char err[256]{};
+        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for concurrent cut");
+
+        std::vector<float> pre(cut);
+        for (size_t i = 0; i < pre.size(); ++i)
+            pre[i] = encode_sample(i);
+        dictate_engine_push_audio(eng, pre.data(), pre.size(), 0.25f);
+
+        rec->hold_first_pass.store(true, std::memory_order_release);
+        dictate_poll_snapshot_c snap1{};
+        std::atomic<bool> poller_done{false};
+        std::thread poller([&] {
+            dictate_engine_poll_stream(eng, &snap1);
+            poller_done.store(true, std::memory_order_release);
+        });
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!rec->entered_first_pass.load(std::memory_order_acquire) &&
+               !poller_done.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(rec->entered_first_pass.load(std::memory_order_acquire),
+              "poll_stream entered RecordingSegmentTranscriber::transcribe_words");
+
+        const uint64_t ep_after_cut = dictate_reset_segment(eng);
+        constexpr size_t post_len = 5600;
+        std::vector<float> post(post_len);
+        for (size_t i = 0; i < post_len; ++i)
+            post[i] = encode_sample(cut + i);
+        dictate_engine_push_audio(eng, post.data(), post.size(), 0.25f);
+        rec->release_first_pass.store(true, std::memory_order_release);
+        poller.join();
+
+        check(snap1.segment_epoch < ep_after_cut, "poll 1 reports pre-reset segment epoch");
+        dictate_poll_snapshot_free(&snap1);
+
+        const size_t pre_passes = rec->passes.size();
+        for (size_t p = 0; p < pre_passes; ++p) {
+            const auto &w = rec->passes[p].raw_unpadded;
+            const size_t check_end = w.size() > 400 ? (w.size() - 400) : 0;
+            bool no_post = true;
+            for (size_t i = 0; i < check_end; ++i) {
+                if (std::fabs(w[i]) >= std::fabs(encode_sample(cut)) - 1e-8f)
+                    no_post = false;
+            }
+            check(no_post, "pre-reset segment contains zero samples at or after cut");
+        }
+
+        dictate_poll_snapshot_c snap2{};
+        dictate_engine_poll_stream(eng, &snap2);
+        check(snap2.segment_epoch == ep_after_cut &&
+                  std::fabs(snap2.recorded_audio_sec - double(post_len) / 16000.0) < 1e-9,
+              "post-reset poll_stream covers exact post-Send sample count");
+        dictate_poll_snapshot_free(&snap2);
+
+        if (rec->passes.size() > pre_passes) {
+            const auto &new_w = rec->passes.back().raw_unpadded;
+            bool exact_post = (new_w.size() == post_len);
+            const size_t untapered = new_w.size() > 400 ? (new_w.size() - 400) : 0;
+            for (size_t i = 0; i < untapered && exact_post; ++i) {
+                if (std::fabs(new_w[i] - post[i]) > 1e-7f)
+                    exact_post = false;
+            }
+            check(exact_post, "new segment receives bit-exact post-Send audio [cut, end) with zero loss");
+        } else {
+            check(false, "expected inference pass for post-Send segment");
+        }
+
+        dictate_engine_stop_stream(eng, &snap2);
+        dictate_poll_snapshot_free(&snap2);
+        dictate_engine_destroy(eng);
+    }
+
+    // 2. P0.2: push_audio when not streaming is a strict no-op (zero cursor advance, zero ring write).
+    {
+        dictate_engine_c *eng = dictate_engine_create();
+        const float dummy[16] = {0.5f};
+        dictate_engine_push_audio(eng, dummy, 16, 0.5f);
+        check(dictate_engine_write_cursor(eng) == 0 && dictate_engine_available_samples(eng) == 0,
+              "push_audio while not streaming leaves write_cursor and ring untouched");
+        dictate_engine_destroy(eng);
+    }
+
+    // 3. P2.4: C ABI exception safety under std::bad_alloc, std::runtime_error, and foreign C++ exceptions.
+    {
+        for (const auto mode : {ThrowingTranscriber::Mode::throw_bad_alloc,
+                                ThrowingTranscriber::Mode::throw_runtime,
+                                ThrowingTranscriber::Mode::throw_foreign}) {
+            auto tr = std::make_unique<ThrowingTranscriber>();
+            tr->mode = mode;
+            dictate_engine_c *eng = dictate_engine_create();
+            dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+            char err[256]{};
+            dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+            check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream throwing test");
+
+            std::vector<float> speech(6400);
+            for (size_t i = 0; i < speech.size(); ++i)
+                speech[i] = (i & 1u) ? 0.2f : -0.2f;
+            dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.2f);
+
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, &snap);
+            check(!snap.is_finished && std::strlen(snap.error_message) > 0 && snap.committed_text != nullptr,
+                  "poll_stream catches all C++ exceptions across C ABI without leaking");
+            dictate_poll_snapshot_free(&snap);
+
+            dictate_engine_stop_stream(eng, &snap);
+            check(snap.is_finished && std::strlen(snap.error_message) > 0 && snap.committed_text != nullptr,
+                  "stop_stream catches all C++ exceptions across C ABI cleanly");
+            dictate_poll_snapshot_free(&snap);
+            dictate_engine_destroy(eng);
+        }
+
+        // Throwing on set_vocab during exchange_model & dictate_engine_set_vocab.
+        auto tr = std::make_unique<ThrowingTranscriber>();
+        tr->mode = ThrowingTranscriber::Mode::throw_on_vocab;
+        dictate_engine_c *eng = dictate_engine_create();
+        char err[256]{};
+        check(dictate_engine_set_vocab(eng, "/tmp/dummy_vocab.txt", err, sizeof(err)) == 0,
+              "set_vocab caches path while unloaded");
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        dictate_loaded_model_c *ret = dictate_engine_exchange_model(eng, model, err, sizeof(err));
+        check(ret == nullptr && std::strlen(err) > 0, "exchange_model catches vocab error into err_buf");
+        err[0] = '\0';
+        check(dictate_engine_set_vocab(eng, "/tmp/other_vocab.txt", err, sizeof(err)) == 6 && std::strlen(err) > 0,
+              "dictate_engine_set_vocab catches exception and returns 6");
+        dictate_engine_destroy(eng);
+    }
+}
+
 } // namespace
 
 int main() {
     test_c11_and_realtime_primitives();
     test_concurrent_spsc_and_poll_gate_under_tsan();
     test_bundle_manifest_and_staged_cohere_resolution();
+    test_atomic_segment_reset_audio_conservation_and_exception_safety();
     if (failures == 0)
         std::puts("ffi_test: all checks passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

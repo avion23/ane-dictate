@@ -1,6 +1,7 @@
 // dictate::SampleWindow in sliding_window (under a reader-stall cap audio::window_cap_samples) and unbounded modes:
 // compaction behind the stream offset, saturation at the cap, sanitized ingress, and >5 minute unbounded capture.
 #include "core/sample_window.hpp"
+#include "core/spsc_queue.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -153,6 +154,49 @@ int main() {
         const float *stored = w.append_sanitized(bad, 4, kept);
         check(kept == 4 && stored[0] == 0.f && stored[1] == 1.f && stored[2] == -1.f && stored[3] == 0.25f,
               "NaN becomes 0 and Inf clamps to +-1");
+    }
+
+    // P2.3: Sliding windows with max_unread smaller than, equal to, and slightly above discard_step make progress.
+    {
+        // Cap = 2: push 3 samples, drain 2, discard_before(2), drain remaining 1.
+        SampleWindow win;
+        win.reset(SampleWindow::Mode::sliding_window, 2);
+        dictate::SpscSampleRing ring;
+        const float three[3] = {0.1f, 0.2f, 0.3f};
+        check(ring.push(three, 3) == 3, "cap=2 ring accepts 3 samples");
+        check(ring.drain(win) == 2 && win.held() == 2, "cap=2 drains first 2 samples");
+        win.discard_before(2);
+        check(win.base() == 2 && win.held() == 0, "cap=2 discard_before(2) compacts immediately");
+        check(ring.drain(win) == 1 && win.end() == 3 && win.snapshot(2).size() == 1 &&
+                  win.snapshot(2)[0] == 0.3f,
+              "cap=2 drains 3rd sample after discard_before");
+
+        // Cap = 2 with partial release (discard_before(1)) triggers compaction on accept().
+        win.reset(SampleWindow::Mode::sliding_window, 2);
+        check(ring.push(three, 2) == 2 && ring.drain(win) == 2, "cap=2 fills to 2");
+        win.discard_before(1);
+        check(ring.push(three + 2, 1) == 1 && ring.drain(win) == 1 && win.end() == 3 &&
+                  win.snapshot(1).size() == 2 && win.snapshot(1)[0] == 0.2f && win.snapshot(1)[1] == 0.3f,
+              "cap=2 partial discard compacts when accept() needs room");
+
+        // Capacities immediately below, equal to, and immediately above discard_step.
+        for (const size_t cap : {SampleWindow::discard_step - 1, SampleWindow::discard_step,
+                                 SampleWindow::discard_step + 1}) {
+            SampleWindow bw;
+            bw.reset(SampleWindow::Mode::sliding_window, cap);
+            size_t kept_first = 0;
+            const auto fill = chunk_at(0, cap);
+            bw.append_sanitized(fill.data(), fill.size(), kept_first);
+            check(kept_first == cap && bw.held() == cap, "bounded window fills to exact cap");
+            // Release a small prefix (< discard_step), then push 16 more samples -> must make room via compaction.
+            bw.discard_before(16);
+            size_t kept_more = 0;
+            const auto more = chunk_at(cap, 16);
+            bw.append_sanitized(more.data(), more.size(), kept_more);
+            check(kept_more == 16 && bw.end() == cap + 16 && bw.base() >= 16 &&
+                      bw.snapshot(cap).size() == 16 && bw.snapshot(cap).back() == sample_at(cap + 15),
+                  "bounded window around discard_step compacts released prefix on demand without stalling");
+        }
     }
 
     if (failures == 0)
