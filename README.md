@@ -39,13 +39,15 @@ brew services restart ane-dictate                                  # re-run sign
 
 ## Benchmarks
 
-Apple M4 Max ([`bench/latency.py`](bench/latency.py) warm medians; [`ane-weights eval quality --snr-sweep`](python/ane_weights/eval/quality.py) 67 clips, `1,301` words, `0` non-speech insertions):
+Apple M4 Max ([`bench/latency.py`](bench/latency.py) warm medians; [`ane-weights eval quality --snr-sweep`](python/ane_weights/eval/quality.py) 67 speech + 2 non-speech clips, `N = 1,301` ref words, `0` non-speech insertions; multilingual `locked_strat600` 598 clips, `N = 11,949` OpenASR words):
 
-| Backend | `short_en` (`5.6 s`) | `long_en` (`17.9 s`) | Warm Boot | Peak Footprint | 67-Clip SNR-Sweep OpenASR WER | GPU |
-|---|---:|---:|---:|---:|---:|---|
-| `cohere-coreml` `2.0B q8` *(default)* | `64.85 ms` | `290.5 ms` | `192 ms` | `282 MB` | `4.46%` batch / `6.07%` live | `0%` |
-| `cohere-coreml` `2.0B q4` | `99.3 ms` | `295.2 ms` | `194 ms` | `287 MB` | `5.07%` batch | `0%` |
-| `cohere-coreml` `Nano q4` | `43.0 ms` | `132.4 ms` | `89 ms` | `178 MB` | `6.38%` batch | `0%` |
+| Backend | `short_en` (`5.6 s`) | `long_en` (`17.9 s`) | Warm Boot | Peak Footprint | `eval_quality_v1` OpenASR WER (`N = 1,301`) | `locked_strat600` OpenASR WER (`N = 11,949`) | GPU |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `cohere-coreml` `2.0B q8` `v2` *(default)* | `64.85 ms` | `290.5 ms` | `192 ms` | `282 MB` | **`4.30%`** batch *(raw `5.76%`, norm `4.30%`)* | **`4.75%`** batch *(raw `5.04%`, norm `4.90%`)* | `0%` |
+| `cohere-coreml` `2.0B q4` `v2` | `99.3 ms` | `295.2 ms` | `194 ms` | `287 MB` | **`4.77%`** batch *(raw `6.23%`, norm `4.77%`)* | **`4.76%`** batch *(raw `5.09%`, norm `4.92%`)* | `0%` |
+| `cohere-coreml` `Nano q4` | `43.0 ms` | `132.4 ms` | `89 ms` | `178 MB` | `6.38%` batch | — | `0%` |
+
+Both `2.0B` `v2` bundles (`SWIGLU_DOWN_GAUGE = 16.0` + exact FP16 RoPE tables, `5,535 / 5,535` `100%` ANE ops) verify **`0` Inf / `0` NaN** on M4 Max ANE across all stress chunks and pass paired-bootstrap 95% BCa non-inferiority gates (`q8_v2` vs `q4_v2` on `locked_strat600`: `-0.02 pp` OpenASR WER, 95% BCa `[-0.16, +0.16]`, `p = 0.92`; see [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)).
 
 <details>
 <summary><strong>Reproduce benchmarks</strong></summary>
@@ -68,7 +70,7 @@ Dependencies flow strictly downward across three module layers:
 ## Design & Trade-offs
 
 - **Public CoreML ANE by default ([`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)):** `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`) places the entire encoder on the ANE while `aned` keeps weights out of caller RSS (unlike in-memory MIL).
-- **Overflow-safe ANE numerics ([`docs/ane-hardware.md`](docs/ane-hardware.md)):** M2+ ANE MACs accumulate in 32-bit signed fixed point that latches sticky `±Inf` at half of FP16 max; peak-guarded norms, `tanh`-based activations, and selective `FP16`/`Q8`/`W4_LUT` tiering prevent saturation across stages.
+- **Overflow-safe ANE numerics ([`docs/ane-hardware.md`](docs/ane-hardware.md)):** M2+ ANE MACs accumulate in 32-bit signed fixed point (`±32,768` sticky `±Inf`), while ANE `INT8` enforces a `16×` input pre-scale cliff at `|x_j| >= 4,096` (`2^12`) and an M4 `INT8` MAC ceiling at `|q @ x| = 2,096,128 = 65,504 × 32`. Peak-guarded `RMSNorm`, exact `SWIGLU_DOWN_GAUGE = 16.0`, exact FP16 RoPE tables, and selective `FP16`/`Q8`/`W4_LUT` tiering prevent saturation across all 48 layers.
 - **SRAM-bounded chunking & overlap ([`docs/weight-optimization.md`](docs/weight-optimization.md)):** Fixed `T ∈ {32, 64, 112}` buckets keep attention maps inside on-chip SRAM without DRAM spills, while long-audio transcription cuts near quiet windows and merges speech seams via timestamped word LCS.
 - **Lock-free streaming & P-core decoding:** `LiveStream` gates silent pauses to `0%` ANE duty cycle using append-only `LocalAgreement-2`, while autoregressive decoders run INT8 on P-core L2 NEON with zero mutexes across the audio and daemon paths.
 
@@ -77,14 +79,15 @@ Dependencies flow strictly downward across three module layers:
 Optional `~/.config/ane-dictate/config` (precedence: CLI > `ANE_DICTATE_*` env > config > defaults):
 
 ```ini
-backend     = cohere-coreml                    # cohere-coreml (alias: cohere)
-precision   = q8                               # q8 (2.0B default) | q4 (2.0B q4 / Nano q4)
-lang        = auto                             # auto | comma-separated ISO 639-1 codes
-# vocab     = ~/.config/ane-dictate/vocab.json # auto-discovered vocab.{json,txt} if present
-hotkey      = true                             # true | false
-max_minutes = 0                                # auto-stop minutes; 0 = unlimited
+backend        = cohere-coreml                    # cohere-coreml (alias: cohere)
+precision      = q8                               # q8 (2.0B default) | q4 (2.0B q4 / Nano q4)
+lang           = auto                             # auto | comma-separated ISO 639-1 codes (14 langs)
+# vocab        = ~/.config/ane-dictate/vocab.json # auto-discovered vocab.{json,txt} if present
+hotkey         = true                             # true | false
+# voice_commands = false                          # opt-in bilingual voice editing commands
+max_minutes    = 0                                # auto-stop minutes; 0 = unlimited
 ```
-CLI: `ane-dictate download|serve|doctor|start|stop|abort|status|reload-vocab|transcribe|--version` (`--help` for flags).
+CLI: `ane-dictate download|serve|doctor|start|stop|abort|status|reload-vocab|transcribe|--version` (`--help` for flags; `doctor --trace` dumps the daemon diagnostic ring, `download --allow-metered` permits cellular/Hotspot downloads, `serve --voice-commands` enables voice editing commands).
 
 <details>
 <summary><strong>Build from Source, Tests &amp; Offline Export</strong></summary>

@@ -36,9 +36,24 @@ $$
 | `severe_noise_norm_wer_pct` | `<= 0 dB` SNR sweep (`eval quality --snr-sweep`) | Guards `0` / `-5 dB` robustness |
 | `ece` | `eval-stream` live `word_confs` | Prevents overconfident calibration drift |
 
-**Normalizers & statistical gating ([`asr_metrics.py`](../python/ane_weights/asr_metrics.py)):** `score_row` emits raw (`wer_pct`), canonical ITN (`norm_wer_pct`, English ITN on `en` only, diacritics preserved elsewhere), and OpenASR-normalized (`open_asr_wer_pct`, comparable to `arXiv:2509.14128v2` §6.1). Better/worse claims use `ane-weights eval quality --compare` or `ane-weights eval compare` (utterance-clustered paired bootstrap 95% CI + exact binomial sign test).
+**Normalizers & active statistical gating ([`asr_metrics.py`](../python/ane_weights/asr_metrics.py), [`eval/compare.py`](../python/ane_weights/eval/compare.py), [`statistics.py`](../python/ane_weights/statistics.py)):** `score_row` emits raw (`wer_pct`), canonical ITN (`norm_wer_pct`, English ITN on `en` only, diacritics preserved elsewhere), and OpenASR-normalized (`open_asr_wer_pct`, comparable to `arXiv:2509.14128v2` §6.1). Better/worse claims use `ane-weights eval quality --compare` or `ane-weights eval compare` (utterance-clustered paired bootstrap 95% BCa CI with exact tie handling + exact/sign-flip randomization test).
 
-All four gates require `sticky_inf_count == 0` in `decide`:
+### Active Statistical Non-Inferiority Gate (`ane-weights eval compare --gate`)
+
+While the legacy Parakeet `pipeline.py` module was retired once Cohere Transcribe 2.0 became the sole Tier-1 engine, every Cohere promotion gate in [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`eval/compare.py`](../python/ane_weights/eval/compare.py) enforces these mechanical TOST non-inferiority tolerances (verified by [`tests/python/test_stats_eval_mil_eternal_laws.py`](../tests/python/test_stats_eval_mil_eternal_laws.py)):
+
+| Gate Axis (`eval/compare.py`) | Default Tolerance | Enforcement Rule |
+| :--- | :--- | :--- |
+| Overall `norm_wer_pct` | `max_norm_wer_margin_pct = 0.50 pp` | Upper 95% BCa bound of $\Delta\text{Norm WER} \le +0.50\text{ pp}$ |
+| Protected slices (`quiet_dropoff`, `noisy_snr12_dc`, `reverb_rt60_450ms`, `clause_pauses_breaths`, `severe_noise`, per-language non-`en`) | `0.50 pp` per slice | TOST non-inferiority on every present protected slice (`<= 0 dB` pooled as `severe_noise`) |
+| Live commit latency (`mean_ms`, `p90_ms`) | `max_lag_margin_ms = 25.0 ms` (`p90`: `2×` = `50.0 ms`) | Paired bootstrap TOST on both mean and `p90` commit lag when live latency is present |
+| Word-aligned punctuation (`aligned_punct_f1_pct`) | `max_punct_f1_margin_pct = 2.0 pp` | Lower 95% BCa bound $\ge -2.0\text{ pp}$ (higher is better) |
+| Confidence calibration (`ECE`) | `max_ece_regression = 0.02` | $\Delta\text{ECE} \le +0.02$; fails if candidate drops calibration metrics present in baseline |
+| Non-speech hallucinations | `0` words | `nonspeech_words_b == 0` and `<= nonspeech_words_a` |
+
+### Historical Parakeet Stage Gates (`pipeline.py`, retired)
+
+All four historical Parakeet gates required `sticky_inf_count == 0` in `decide`:
 
 | Gate | Stage | Fitness Tolerance | Max Loss Increase | Additional Invariants |
 | :--- | :--- | :--- | :--- | :--- |
@@ -90,7 +105,11 @@ Domain terms and cased identifiers are boosted without touching encoder weights 
 
 Parakeet TDT 0.6B v3 is trained on `~660k h` across 25 European languages plus `36k h` empty-target non-speech audio using a unified `8,192`-piece BPE vocabulary ([`arXiv:2509.14128v2`](https://arxiv.org/abs/2509.14128v2)). This repo mirrored its Table 6 SNR levels (`25 / 10 / 5 / 0 / -5 dB` in pink noise + `60 Hz` hum) and OpenASR multilingual normalizers in [`eval/quality.py`](../python/ane_weights/eval/quality.py) and [`eval/multilingual.py`](../python/ane_weights/eval/multilingual.py).
 
-**Measured `parakeet-coreml:q4` SNR sweep (`eval quality --snr-sweep`, `131` words/level, batch / live `norm_wer_pct`):** `0.00% / 0.00%` (`25 dB`), `0.76% / 3.05%` (`10 dB`), `3.05% / 7.63%` (`5 dB`), `12.21% / 22.14%` (`0 dB`), `63.36% / 71.76%` (`-5 dB`).
+**Measured SNR sweep (`eval quality --snr-sweep`, `131` words/level, `norm_wer_pct`):**
+- **Active Tier-1 Cohere 2.0B `v2` (`batch`, `0` non-speech insertions):**
+  - `cohere-coreml:q8_v2`: `0.00%` (`25 dB`), `0.00%` (`10 dB`), `0.76%` (`5 dB`), `3.82%` (`0 dB`), `35.11%` (`-5 dB`); severe (`<= 0 dB`) **`19.47%`** (`67`-clip overall raw `5.76%` / norm `4.30%` / OpenASR `4.30%`, `N = 1,301`, `RTFx = 103.8`).
+  - `cohere-coreml:q4_v2`: `0.00%` (`25 dB`), `0.76%` (`10 dB`), `0.76%` (`5 dB`), `5.34%` (`0 dB`), `34.35%` (`-5 dB`); severe (`<= 0 dB`) **`19.85%`** (`67`-clip overall raw `6.23%` / norm `4.77%` / OpenASR `4.77%`, `N = 1,301`, `RTFx = 100.6`).
+- **Historical `parakeet-coreml:q4` (`batch / live`):** `0.00% / 0.00%` (`25 dB`), `0.76% / 3.05%` (`10 dB`), `3.05% / 7.63%` (`5 dB`), `12.21% / 22.14%` (`0 dB`), `63.36% / 71.76%` (`-5 dB`).
 
 ### 6.1 Long-Form Audio
 
