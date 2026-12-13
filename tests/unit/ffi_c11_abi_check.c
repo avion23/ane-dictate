@@ -30,12 +30,18 @@ int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
         return 8;
     if (dictate_engine_current_segment_epoch(NULL) != 0u)
         return 9;
+    if (dictate_engine_dropped_samples(NULL) != 0u)
+        return 11;
+    if (dictate_engine_stream_dropped_samples(NULL) != 0u)
+        return 12;
+    if (dictate_engine_push_audio_checked(NULL, buf, 4u, 0.25f) != 0u)
+        return 13;
     return (rms >= 0.0f && rms <= 1.0f) ? 0 : 3;
 }
 
 int dictate_c11_abi_cold_check(void) {
     dictate_poll_snapshot_c snap = {0};
-    if (snap.segment_epoch != 0u)
+    if (snap.segment_epoch != 0u || snap.dropped_samples != 0u)
         return 1;
     if (!dictate_is_safe_manifest_rel_path("cpu_head.safetensors"))
         return 2;

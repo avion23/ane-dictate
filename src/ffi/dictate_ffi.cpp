@@ -368,8 +368,11 @@ static_assert(sizeof(EngineControlLine) == 128, "EngineControlLine must occupy o
 
 struct alignas(128) EngineTelemetryLine {
     std::atomic<float> latest_rms{0.f};
+    std::atomic<uint64_t> stream_dropped_samples{0};
 };
 static_assert(sizeof(EngineTelemetryLine) == 128, "EngineTelemetryLine must occupy one 128 B cache line");
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "stream_dropped_samples atomic must be lock-free on arm64");
 
 struct alignas(128) dictate_engine_c {
     EngineControlLine ctrl;
@@ -414,6 +417,7 @@ struct alignas(128) dictate_engine_c {
         session_committed.clear();
         session_committed_confs.clear();
         telemetry.latest_rms.store(0.f, std::memory_order_relaxed);
+        telemetry.stream_dropped_samples.store(0u, std::memory_order_release);
         last_encoder_ms = 0.0;
         last_decoder_ms = 0.0;
         const SegmentResetState st = ctrl.reset_state.load(std::memory_order_acquire);
@@ -556,6 +560,7 @@ struct alignas(128) dictate_engine_c {
         guard.snap.is_active_speech = (!finished && ph == LiveStream::Phase::speech);
         write_str(guard.snap.phase_name, sizeof(guard.snap.phase_name), finished ? "idle" : phase_cstr(ph));
         write_str(guard.snap.error_message, sizeof(guard.snap.error_message), err);
+        guard.snap.dropped_samples = telemetry.stream_dropped_samples.load(std::memory_order_acquire);
 
         dictate_poll_snapshot_free(&out);
         out = guard.release();
@@ -890,6 +895,10 @@ size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NO
     return engine ? engine->audio_ring.dropped() : 0;
 }
 
+uint64_t dictate_engine_stream_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
+    return engine ? engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire) : 0u;
+}
+
 uint64_t dictate_engine_current_segment_epoch(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
     return engine ? engine->ctrl.reset_state.load(std::memory_order_acquire).epoch : 0u;
 }
@@ -1136,18 +1145,21 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
     }
 }
 
-void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
-                               float precomputed_rms) DICTATE_NONBLOCKING {
+size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *samples, size_t count,
+                                         float precomputed_rms) DICTATE_NONBLOCKING {
     if (!engine || !samples || count == 0)
-        return;
+        return 0;
     if (!engine->ctrl.streaming.load(std::memory_order_acquire))
-        return;
+        return 0;
     const size_t kept = engine->audio_ring.push_sanitized(samples, count);
+    if (kept < count) {
+        engine->telemetry.stream_dropped_samples.fetch_add(uint64_t(count - kept), std::memory_order_relaxed);
+    }
     if (kept == 0)
-        return;
+        return 0;
     if (precomputed_rms >= 0.f && detail::is_finite_f32(precomputed_rms) && kept == count) {
         engine->telemetry.latest_rms.store(precomputed_rms, std::memory_order_relaxed);
-        return;
+        return kept;
     }
     double sum_sq = 0.0;
     for (size_t i = 0; i < kept; ++i) {
@@ -1155,6 +1167,12 @@ void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, s
         sum_sq += double(s) * double(s);
     }
     engine->telemetry.latest_rms.store(float(__builtin_sqrt(sum_sq / double(kept))), std::memory_order_relaxed);
+    return kept;
+}
+
+void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
+                               float precomputed_rms) DICTATE_NONBLOCKING {
+    (void)dictate_engine_push_audio_checked(engine, samples, count, precomputed_rms);
 }
 
 void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot) {
@@ -1166,6 +1184,7 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
     BusyOpGuard op_guard(engine->ctrl.busy_state);
     if (!op_guard.acquired()) {
         out_snapshot->segment_epoch = engine->ctrl.reset_state.load(std::memory_order_acquire).epoch;
+        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
         write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
         write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
                   "Engine is busy trimming scratch memory.");
@@ -1214,11 +1233,13 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
     } catch (const std::exception &e) {
         dictate_poll_snapshot_free(out_snapshot);
         out_snapshot->segment_epoch = engine->active_segment_epoch;
+        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
         write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
         write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message), e.what());
     } catch (...) {
         dictate_poll_snapshot_free(out_snapshot);
         out_snapshot->segment_epoch = engine->active_segment_epoch;
+        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
         write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
         write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
                   "Internal error polling stream.");
@@ -1235,6 +1256,7 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
     if (!op_guard.acquired()) {
         out_snapshot->is_finished = true;
         out_snapshot->segment_epoch = engine->ctrl.reset_state.load(std::memory_order_acquire).epoch;
+        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
         write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
         write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
                   "Engine is busy trimming scratch memory.");
@@ -1287,12 +1309,14 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
         dictate_poll_snapshot_free(out_snapshot);
         out_snapshot->is_finished = true;
         out_snapshot->segment_epoch = engine->active_segment_epoch;
+        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
         write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
         write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message), e.what());
     } catch (...) {
         dictate_poll_snapshot_free(out_snapshot);
         out_snapshot->is_finished = true;
         out_snapshot->segment_epoch = engine->active_segment_epoch;
+        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
         write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
         write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
                   "Internal error stopping stream.");

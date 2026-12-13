@@ -56,6 +56,7 @@ typedef struct dictate_poll_snapshot_c {
     uint64_t segment_epoch;
     char phase_name[16];
     char error_message[512];
+    uint64_t dropped_samples;
 } dictate_poll_snapshot_c;
 
 typedef struct dictate_batch_result_c {
@@ -131,7 +132,8 @@ void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING;
 /* Single-owner streaming + batch ASR engine behind opaque C99 handle.
  * Mutating lifecycle calls (load, unload, set_vocab, start_stream, poll_stream, stop_stream, abort_stream,
  * transcribe_wav, inspect_plan, trim_scratch) are serialized by the caller's single-owner queue/thread;
- * push_audio, is_model_loaded, is_streaming, and dropped_samples are wait-free and safe from any real-time thread. */
+ * push_audio, push_audio_checked, is_model_loaded, is_streaming, dropped_samples, and stream_dropped_samples
+ * are wait-free and safe from any real-time thread. */
 typedef struct dictate_loaded_model_c dictate_loaded_model_c;
 typedef struct dictate_engine_c dictate_engine_c;
 
@@ -159,6 +161,8 @@ bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOC
 size_t dictate_engine_available_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_write_cursor(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 size_t dictate_engine_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
+/* Per-stream dropped audio sample count (reset on start_stream/abort_stream; preserved across stop_stream). */
+uint64_t dictate_engine_stream_dropped_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 uint64_t dictate_engine_current_segment_epoch(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 
 /* Atomically swaps `new_model` into `engine` (resetting active stream state and applying custom vocab)
@@ -175,6 +179,10 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
                                 size_t err_cap);
 void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
                                float precomputed_rms) DICTATE_NONBLOCKING;
+/* Wait-free audio push returning the exact number of accepted samples (`<= count`; `0` when not streaming or full).
+ * Any rejected tail (`count - accepted`) while streaming increments both lifetime and per-stream drop counters. */
+size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *samples, size_t count,
+                                         float precomputed_rms) DICTATE_NONBLOCKING;
 void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_abort_stream(dictate_engine_c *engine);

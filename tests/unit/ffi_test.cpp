@@ -1147,6 +1147,133 @@ void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
     }
 }
 
+void test_ffi_stream_dropped_samples_propagation() {
+    check(dictate_engine_dropped_samples(nullptr) == 0u && dictate_engine_stream_dropped_samples(nullptr) == 0u,
+          "null engine reports 0 lifetime and stream dropped samples");
+    const float sample4[4] = {0.1f, -0.1f, 0.2f, -0.2f};
+    check(dictate_engine_push_audio_checked(nullptr, sample4, 4u, 0.15f) == 0u,
+          "dictate_engine_push_audio_checked(nullptr) returns 0");
+
+    auto tr = std::make_unique<RecordingSegmentTranscriber>();
+    dictate_engine_c *eng = dictate_engine_create();
+    dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+    char err[256]{};
+    dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+
+    // 1. Pushing while not streaming rejects cleanly with 0 accepted and 0 dropped.
+    check(dictate_engine_push_audio_checked(eng, sample4, 4u, 0.15f) == 0u &&
+              dictate_engine_stream_dropped_samples(eng) == 0u && dictate_engine_dropped_samples(eng) == 0u,
+          "push_audio_checked while idle returns 0 without incrementing drop counters");
+
+    // 2. Properly drained stream exceeding ring capacity (> 65536 total samples) reports 0 dropped samples.
+    check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start drained stream");
+    std::vector<float> chunk(1280);
+    for (size_t i = 0; i < chunk.size(); ++i)
+        chunk[i] = (i & 1u) ? 0.2f : -0.2f;
+    bool all_accepted = true;
+    bool all_zero_snap_drops = true;
+    for (size_t step = 0; step < 80u; ++step) {
+        const size_t kept = dictate_engine_push_audio_checked(eng, chunk.data(), chunk.size(), 0.2f);
+        if (kept != chunk.size())
+            all_accepted = false;
+        if ((step % 4u) == 3u) {
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, &snap);
+            if (snap.dropped_samples != 0u)
+                all_zero_snap_drops = false;
+            dictate_poll_snapshot_free(&snap);
+        }
+    }
+    check(all_accepted && all_zero_snap_drops && dictate_engine_stream_dropped_samples(eng) == 0u &&
+              dictate_engine_dropped_samples(eng) == 0u,
+          "drained stream > ring capacity accepts 100% of samples with 0 dropped");
+    dictate_poll_snapshot_c fin1{};
+    dictate_engine_stop_stream(eng, &fin1);
+    check(fin1.is_finished && fin1.dropped_samples == 0u && dictate_engine_stream_dropped_samples(eng) == 0u,
+          "drained stream stop snapshot reports 0 dropped samples");
+    dictate_poll_snapshot_free(&fin1);
+
+    // 3. Undrained ring overflow: partial accept + full rejection via both checked and void push APIs.
+    constexpr size_t kCap = dictate::SpscSampleRing::capacity;
+    check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start overflow stream");
+    std::vector<float> first_fill(kCap - 5536u, 0.2f);
+    std::vector<float> partial_overflow(10000u, -0.2f);
+    std::vector<float> full_void_overflow(2000u, 0.1f);
+    std::vector<float> full_checked_overflow(500u, -0.1f);
+
+    check(dictate_engine_push_audio_checked(eng, first_fill.data(), first_fill.size(), 0.2f) == first_fill.size() &&
+              dictate_engine_stream_dropped_samples(eng) == 0u && dictate_engine_dropped_samples(eng) == 0u,
+          "fill below ring capacity accepts all samples with 0 drops");
+
+    const size_t partial_kept =
+        dictate_engine_push_audio_checked(eng, partial_overflow.data(), partial_overflow.size(), 0.2f);
+    const uint64_t expected_after_partial = uint64_t(partial_overflow.size() - 5536u); // 4464
+    check(partial_kept == 5536u && dictate_engine_stream_dropped_samples(eng) == expected_after_partial &&
+              dictate_engine_dropped_samples(eng) == expected_after_partial,
+          "partial ring overflow returns exact accepted count (5536) and counts exact dropped tail (4464)");
+
+    // Legacy void dictate_engine_push_audio while full must also propagate exact drops.
+    dictate_engine_push_audio(eng, full_void_overflow.data(), full_void_overflow.size(), 0.1f);
+    const uint64_t expected_after_void = expected_after_partial + uint64_t(full_void_overflow.size()); // 6464
+    check(dictate_engine_stream_dropped_samples(eng) == expected_after_void &&
+              dictate_engine_dropped_samples(eng) == expected_after_void,
+          "legacy void push_audio on full ring propagates exact dropped sample count (6464)");
+
+    // Checked push while completely full returns 0 and increments both counters.
+    const size_t full_kept =
+        dictate_engine_push_audio_checked(eng, full_checked_overflow.data(), full_checked_overflow.size(), 0.1f);
+    const uint64_t expected_total = expected_after_void + uint64_t(full_checked_overflow.size()); // 6964
+    check(full_kept == 0u && dictate_engine_stream_dropped_samples(eng) == expected_total &&
+              dictate_engine_dropped_samples(eng) == expected_total,
+          "checked push_audio on full ring returns 0 and counts all 6964 dropped samples");
+
+    dictate_poll_snapshot_c poll_ov{};
+    dictate_engine_poll_stream(eng, &poll_ov);
+    check(!poll_ov.is_finished && poll_ov.dropped_samples == expected_total,
+          "poll_stream snapshot propagates exact per-stream dropped_samples (6964)");
+    dictate_poll_snapshot_free(&poll_ov);
+
+    dictate_poll_snapshot_c stop_ov{};
+    dictate_engine_stop_stream(eng, &stop_ov);
+    check(stop_ov.is_finished && stop_ov.dropped_samples == expected_total &&
+              dictate_engine_stream_dropped_samples(eng) == expected_total,
+          "stop_stream snapshot and post-stop query preserve exact per-stream dropped_samples (6964)");
+    dictate_poll_snapshot_free(&stop_ov);
+
+    // 4. Starting a new stream resets per-stream drop count to 0 while lifetime counter remains monotonic.
+    check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start fresh stream after overflow");
+    check(dictate_engine_stream_dropped_samples(eng) == 0u && dictate_engine_dropped_samples(eng) == expected_total,
+          "start_stream resets stream_dropped_samples to 0 while preserving monotonic lifetime dropped_samples");
+    check(dictate_engine_push_audio_checked(eng, chunk.data(), chunk.size(), 0.2f) == chunk.size(),
+          "fresh stream accepts audio cleanly");
+    dictate_poll_snapshot_c fresh_poll{};
+    dictate_engine_poll_stream(eng, &fresh_poll);
+    check(!fresh_poll.is_finished && fresh_poll.dropped_samples == 0u,
+          "fresh stream poll snapshot reports 0 dropped_samples");
+    dictate_poll_snapshot_free(&fresh_poll);
+    dictate_poll_snapshot_c fresh_stop{};
+    dictate_engine_stop_stream(eng, &fresh_stop);
+    check(fresh_stop.is_finished && fresh_stop.dropped_samples == 0u &&
+              dictate_engine_stream_dropped_samples(eng) == 0u &&
+              dictate_engine_dropped_samples(eng) == expected_total,
+          "fresh stream completes with 0 stream drops and unchanged lifetime drops");
+    dictate_poll_snapshot_free(&fresh_stop);
+
+    // 5. abort_stream resets per-stream drop count to 0 while preserving lifetime counter.
+    check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for abort test");
+    std::vector<float> over_by_100(kCap + 100u, 0.25f);
+    check(dictate_engine_push_audio_checked(eng, over_by_100.data(), over_by_100.size(), 0.25f) == kCap &&
+              dictate_engine_stream_dropped_samples(eng) == 100u &&
+              dictate_engine_dropped_samples(eng) == expected_total + 100u,
+          "single oversized push over kCap+100 accepts kCap and records exactly 100 dropped");
+    dictate_engine_abort_stream(eng);
+    check(dictate_engine_stream_dropped_samples(eng) == 0u &&
+              dictate_engine_dropped_samples(eng) == expected_total + 100u,
+          "abort_stream resets stream_dropped_samples to 0 while preserving lifetime dropped_samples");
+
+    dictate_engine_destroy(eng);
+}
+
 } // namespace
 
 int main() {
@@ -1156,6 +1283,7 @@ int main() {
     test_atomic_segment_reset_audio_conservation_and_exception_safety();
     test_idle_scratch_reclaim_ffi();
     test_ffi_confidence_attribution_and_future_cursor_reset_guard();
+    test_ffi_stream_dropped_samples_propagation();
     if (failures == 0)
         std::puts("ffi_test: all checks passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
