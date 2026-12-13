@@ -15,7 +15,6 @@ import dataclasses
 import json
 import subprocess
 import tempfile
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,7 +113,7 @@ def evaluate_gate_metrics(
     multipiece_missing_clauses: int,
     nonspeech_words: int,
     batch_rtf: float,
-    sticky_inf_events: int | None = 0,
+    sticky_inf_events: int | None = None,
     question_recall_pct: float | None = None,
     thresholds: GateThresholds = GateThresholds(),
 ) -> dict[str, Any]:
@@ -127,7 +126,7 @@ def evaluate_gate_metrics(
         g1_failures.append("missing 'en' clean WER")
     for lang, wer in sorted(clean_wer_by_lang.items()):
         cap = thresholds.max_en_clean_wer_pct if lang == "en" else thresholds.max_eu_clean_wer_pct
-        if wer is None or not (np.isfinite(wer) and wer <= cap):
+        if wer is None or not (np.isfinite(wer) and 0 <= wer <= cap):
             g1_failures.append(f"{lang}=n/a (undefined)" if wer is None else f"{lang}={wer:.2f}% > {cap:.2f}%")
     gates.append(
         GateVerdict(
@@ -141,7 +140,7 @@ def evaluate_gate_metrics(
     # Gate 2: +5 dB 8-speaker shoebox-RIR cafe babble live streaming + 0 blank blackouts
     g2_failures: list[str] = []
     if cafe_live_wer_pct is None or not (
-        np.isfinite(cafe_live_wer_pct) and cafe_live_wer_pct <= thresholds.max_cafe_5db_live_wer_pct
+        np.isfinite(cafe_live_wer_pct) and 0 <= cafe_live_wer_pct <= thresholds.max_cafe_5db_live_wer_pct
     ):
         g2_failures.append(
             "cafe_live_wer=n/a (undefined)"
@@ -203,7 +202,9 @@ def evaluate_gate_metrics(
     )
 
     if question_recall_pct is not None:
-        g6_ok = bool(np.isfinite(question_recall_pct) and question_recall_pct >= thresholds.min_question_recall_pct)
+        g6_ok = bool(
+            np.isfinite(question_recall_pct) and thresholds.min_question_recall_pct <= question_recall_pct <= 100
+        )
         gates.append(
             GateVerdict(
                 name="6_interrogative_question_recall",
@@ -226,12 +227,11 @@ def evaluate_gate_metrics(
 
 
 def _word_error_pct(refs: Sequence[str], hyps: Sequence[str], *, lang: str = "en") -> float | None:
-    norm_lang = lang if lang in asr_metrics.SUPPORTED_NORM_LANGUAGES else "detect"
     total_ref = 0
     total_err = 0
     for ref, hyp in zip(refs, hyps, strict=True):
-        rw = asr_metrics.normalize_asr_words(ref, lang=norm_lang)
-        hw = asr_metrics.normalize_asr_words(hyp, lang=norm_lang)
+        rw = asr_metrics.normalize_asr_words(ref, language=lang)
+        hw = asr_metrics.normalize_asr_words(hyp, language=lang)
         sub, dele, ins = asr_metrics.edit_ops(rw, hw)
         total_ref += len(rw)
         total_err += sub + dele + ins
@@ -261,7 +261,11 @@ def _run_eval_stream_jsonl(
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr.strip()}")
-    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
+    rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    asr_metrics.pair_rows([{"wav": str(w)} for w in wavs], rows)
+    if any(row.get("mode") != mode or not isinstance(row.get("text"), str) for row in rows):
+        raise ValueError(f"Invalid eval-stream mode or transcript for {mode} health probe")
+    return rows
 
 
 def _audit_m2_sticky_inf(model_dir: Path, backend: str, precision: str) -> int | None:
@@ -274,7 +278,9 @@ def _audit_m2_sticky_inf(model_dir: Path, backend: str, precision: str) -> int |
         bundle_dir = sub if sub.is_dir() else model_dir
         audit_res = audit_coreml_bundle_mil(bundle_dir)
         count = audit_res.get("sticky_inf_count")
-        return None if count is None else int(count)
+        if count is None:
+            raise ValueError("--audit-m2 requires measured sticky-Inf events; static MIL audit cannot measure them")
+        return int(count)
     raise ValueError(f"--audit-m2 is unsupported for backend {backend!r}")
 
 
@@ -294,6 +300,10 @@ def run_live_health_gates(
     voices_table = subprocess.run(["/usr/bin/say", "-v", "?"], check=True, capture_output=True, text=True).stdout
     picked_voices = ml_eval.select_voices_by_language(ml_eval.parse_say_voice_table(voices_table))
 
+    missing = [lang for lang in GATE_MULTILINGUAL_SENTENCES if not picked_voices.get(lang)]
+    if missing:
+        raise ValueError(f"Missing voices for required health-gate languages: {missing}")
+    sticky_inf = _audit_m2_sticky_inf(model_dir, backend, precision) if audit_m2_safetensors else None
     with tempfile.TemporaryDirectory(prefix="ane-health-gates-") as tmp_str:
         tmp = Path(tmp_str)
 
@@ -301,14 +311,11 @@ def run_live_health_gates(
         clean_wer_by_lang: dict[str, float | None] = {}
         babble_pool: list[np.ndarray] = []
         total_audio_s = 0.0
-        total_decode_s = 0.0
         clean_batch_wavs: list[Path] = []
         clean_lang_slices: list[tuple[str, tuple[str, ...], int, int]] = []
 
         for lang, prompts in GATE_MULTILINGUAL_SENTENCES.items():
-            voice = picked_voices.get(lang)
-            if voice is None:
-                continue
+            voice = picked_voices[lang]
             start_idx = len(clean_batch_wavs)
             for idx, text in enumerate(prompts):
                 wp = tmp / f"clean_{lang}_{idx}.wav"
@@ -321,13 +328,13 @@ def run_live_health_gates(
                 total_audio_s += padded.size / float(RATE)
             clean_lang_slices.append((lang, prompts, start_idx, len(clean_batch_wavs)))
 
-        t0 = time.perf_counter()
         all_clean_rows = _run_eval_stream_jsonl(
             eval_stream_bin, model_dir, backend, precision, "batch", clean_batch_wavs
         )
-        wall_decode_s = time.perf_counter() - t0
-        reported_ms = sum(float(r.get("total_ms", 0.0)) for r in all_clean_rows)
-        total_decode_s = (reported_ms / 1000.0) if reported_ms > 0.0 else wall_decode_s
+        wall_ms = [float(r.get("wall_ms", np.nan)) for r in all_clean_rows]
+        if not all(np.isfinite(ms) and ms > 0 for ms in wall_ms):
+            raise ValueError("Batch RTF requires finite positive per-clip wall_ms")
+        total_decode_s = sum(wall_ms) / 1000.0
         for lang, prompts, lo, hi in clean_lang_slices:
             hyps = [str(r.get("text", "")) for r in all_clean_rows[lo:hi]]
             clean_wer_by_lang[lang] = _word_error_pct(prompts, hyps, lang=lang)
@@ -340,7 +347,6 @@ def run_live_health_gates(
             raw_p = tmp / f"en_clause_{idx}.wav"
             arr = synthesize_say(text, raw_p, voice if picked_voices.get("en") else None, rate_wpm=175)
             en_clauses.append(arr)
-            babble_pool.append(arr)
 
         # Build two 2-clause conversational utterances separated by a 1.1 s pause immersed in +5 dB 8-talker cafe babble
         for pair_idx in (0, 2):
@@ -348,7 +354,7 @@ def run_live_health_gates(
             lead = np.zeros(int(0.25 * RATE), dtype=np.float32)
             tail = np.zeros(int(1.20 * RATE), dtype=np.float32)
             dry = np.concatenate([lead, en_clauses[pair_idx], pause, en_clauses[pair_idx + 1], tail])
-            pool = [c for k, c in enumerate(babble_pool) if k not in (pair_idx, pair_idx + 1)]
+            pool = babble_pool + en_clauses[:pair_idx] + en_clauses[pair_idx + 2:]
             noisy = cafe_babble_mix(rng, dry, pool, snr_db=5.0, rt60_s=0.45, n_talkers=8, clink_rate_hz=1.2)
             wp = tmp / f"cafe_5db_{pair_idx}.wav"
             write_wav_f32(wp, noisy)
@@ -366,7 +372,9 @@ def run_live_health_gates(
         for arr in (*en_clauses, en_clauses[0], en_clauses[1]):
             pieces_seq.extend([arr, tight_gap])
         base_long = np.concatenate(pieces_seq)
+        clause_indices = [0, 1, 2, 3, 0, 1]
         if base_long.size / float(RATE) < 9.5:
+            clause_indices.extend([2, 3])
             base_long = np.concatenate([base_long, en_clauses[2], tight_gap, en_clauses[3]])
 
         shift_wavs: list[Path] = []
@@ -401,12 +409,12 @@ def run_live_health_gates(
             s_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, "batch", shift_wavs)
             shift_hyps = [str(r.get("text", "")) for r in s_rows]
 
-        # Every shift must retain keywords from both the opening and the final trailing piece (> 8.8 s)
-        tail_keywords = ("latency", "precision", "consonant", "window")
+        # Require each occurrence in order, including the repeated tail after the cut.
+        anchors = ("window", "consonant", "lockouts", "precision")
         missing_clauses = 0
         for hyp in shift_hyps:
-            words = set(asr_metrics.normalize_asr_words(hyp))
-            if sum(1 for kw in tail_keywords if kw in words) < 3:
+            words = iter(asr_metrics.normalize_asr_words(hyp))
+            if not all(anchors[i] in words for i in clause_indices):
                 missing_clauses += 1
 
         # 4. Non-speech hallucination guard (digital silence, pink noise, breath triggers, dish clinks)
@@ -429,20 +437,19 @@ def run_live_health_gates(
             write_wav_f32(wp, sig)
             nonspeech_wavs.append(wp)
 
-        ns_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, "batch", nonspeech_wavs)
-        nonspeech_words = sum(len(asr_metrics.normalize_asr_words(str(r.get("text", "")))) for r in ns_rows)
+        nonspeech_words = 0
+        for mode in ("batch", "live"):
+            ns_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, mode, nonspeech_wavs)
+            nonspeech_words += sum(len(asr_metrics.normalize_words(r["text"])) for r in ns_rows)
 
-        # 5. Batch RTF (amortized over a multi-clip batch) & optional M2 ANE accumulator audit
+        # 5. Decode wall time only; exclude load and process startup.
         batch_rtf = total_decode_s / max(total_audio_s, 1e-6)
-        sticky_inf = _audit_m2_sticky_inf(model_dir, backend, precision) if audit_m2_safetensors else 0
 
         # 6. Live spoken question-mark recall across installed European voices (with 1.0 s settle tail)
         q_wavs: list[Path] = []
         q_langs: list[str] = []
         for lang, q_text in GATE_INTERROGATIVE_SENTENCES.items():
-            voice = picked_voices.get(lang)
-            if voice is None:
-                continue
+            voice = picked_voices[lang]
             wp = tmp / f"question_{lang}.wav"
             arr = synthesize_say(q_text, wp, voice, rate_wpm=175)
             lead_q = np.zeros(int(0.20 * RATE), dtype=np.float32)
@@ -451,12 +458,12 @@ def run_live_health_gates(
             q_wavs.append(wp)
             q_langs.append(lang)
 
-        q_recall: float | None = None
-        if q_wavs:
-            q_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, "live", q_wavs)
-            q_hits = sum(1 for r in q_rows if "?" in str(r.get("text", "")))
-            q_recall = 100.0 * q_hits / float(len(q_wavs))
-
+        q_rows = _run_eval_stream_jsonl(eval_stream_bin, model_dir, backend, precision, "live", q_wavs)
+        q_hits = sum(
+            asr_metrics.aligned_punct_counts(GATE_INTERROGATIVE_SENTENCES[lang], r["text"], lang=lang)["?"][0]
+            for lang, r in zip(q_langs, q_rows, strict=True)
+        )
+        q_recall = 100.0 * q_hits / float(len(q_wavs))
         verdict = evaluate_gate_metrics(
             clean_wer_by_lang=clean_wer_by_lang,
             cafe_live_wer_pct=cafe_live_wer,

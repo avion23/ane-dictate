@@ -674,8 +674,9 @@ _IT_MILA_SPLIT_RE = re.compile(r"^([a-zàèéìòù]+)mila$")
 _LANG_DETECT_MARKERS: dict[str, frozenset[str]] = {
     "de": frozenset({"der", "die", "das", "und", "wir", "ich", "nicht", "uhr", "mit", "am", "im", "vor", "für"}),
     "fr": frozenset({"le", "la", "les", "des", "dans", "pour", "avec", "est", "une", "sur", "avant", "merci"}),
-    "es": frozenset({"el", "los", "las", "una", "para", "con", "por", "está", "antes", "buenos", "días"}),
+    "es": frozenset({"el", "los", "las", "una", "para", "con", "por", "está", "antes", "buenos", "días", "hola"}),
     "it": frozenset({"il", "gli", "nel", "nella", "della", "sono", "prima", "buongiorno", "nostro", "alle"}),
+    "en": frozenset({"hello", "the", "today", "and", "please", "with", "this", "that", "you"}),
     "nl": frozenset({"het", "een", "van", "voor", "naar", "maar", "niet", "kantoor", "vergadering", "goedemorgen"}),
 }
 
@@ -688,7 +689,7 @@ def detect_norm_language(text: str) -> str:
     if "¿" in low or "¡" in low or "ñ" in low:
         return "es"
     toks = set(_NON_WORD_RE.sub(" ", low).split())
-    best_lang, best_hits = "en", 0
+    best_lang, best_hits = "none", 0
     for cand, markers in _LANG_DETECT_MARKERS.items():
         hits = len(toks & markers)
         if hits > best_hits:
@@ -847,10 +848,10 @@ def normalize_asr_words(
             raise ValueError(
                 f"unsupported normalization language {lang!r}; expected one of {sorted(SUPPORTED_NORM_LANGUAGES)}"
             )
-        if lang_key == "none":
-            return normalize_words(text)
         if lang_key in ("detect", "multi"):
             lang_key = detect_norm_language(text)
+        if lang_key == "none":
+            return normalize_words(text)
         if lang_key == "de+en":
             return _normalize_codeswitch_de_en(text)
         if lang_key != "en":
@@ -999,6 +1000,27 @@ def min_detectable_wer_delta_pct(ref_words: int) -> dict[str, float] | None:
     }
 
 
+CLUSTER_FIELDS: tuple[str, ...] = ("cluster_id", "source_id", "speaker_id", "speaker")
+AUDIO_HASH_FIELDS: tuple[str, ...] = ("wav_sha256", "audio_sha256", "audio_hash")
+
+
+def paired_cluster_id(a: dict[str, Any], b: dict[str, Any], clip_key: str) -> str:
+    """Resolves shared speaker/source/cluster identifier for correlated utterance aggregation."""
+    hashes = {row[hk] for row in (a, b) for hk in AUDIO_HASH_FIELDS if row.get(hk)}
+    if len(hashes) > 1:
+        raise ValueError(f"Audio hash mismatch for {clip_key!r}")
+    for field in CLUSTER_FIELDS:
+        va = a.get(field)
+        vb = b.get(field)
+        sa = str(va).strip() if va is not None and str(va).strip() else None
+        sb = str(vb).strip() if vb is not None and str(vb).strip() else None
+        if sa is not None and sb is not None and sa != sb:
+            raise ValueError(f"Cluster identifier mismatch for {clip_key!r} ({field}): {sa!r} vs {sb!r}")
+        if sa is not None or sb is not None:
+            return f"{field}:{sa or sb}"
+    return clip_key
+
+
 def _pair_key(row: dict[str, Any]) -> str:
     """What identifies the utterance of a scored row across two runs: category and name, else the WAV path."""
     if row.get("name") is not None:
@@ -1064,13 +1086,18 @@ def paired_wer_bootstrap(
     cand_err: list[int] = []
     refs: list[int] = []
     excluded = 0
+    clusters: dict[str, list[int]] = {}
     for key, b in base.items():
         c = cand[key]
         if b[ref_key] != c[ref_key]:
             raise ValueError(f"{key!r}: {b[ref_key]} reference words in the baseline, {c[ref_key]} in the candidate")
+        if b.get("ref") != c.get("ref") or resolve_item_language(b) != resolve_item_language(c):
+            raise ValueError(f"{key!r}: reference text or language mismatch")
+        cluster = paired_cluster_id(b, c, key)
         if b[ref_key] == 0:
             excluded += 1
             continue
+        clusters.setdefault(cluster, []).append(len(refs))
         refs.append(int(b[ref_key]))
         base_err.append(int(b[sub_key] + b[del_key] + b[ins_key]))
         cand_err.append(int(c[sub_key] + c[del_key] + c[ins_key]))
@@ -1081,16 +1108,20 @@ def paired_wer_bootstrap(
     total_ref = int(ref_arr.sum())
     rng = np.random.default_rng(seed)
     deltas = np.empty(n_boot, dtype=np.float64)
-    n = len(refs)
+    n = len(clusters)
+    wins = int(np.sum(diff_arr < 0))
+    losses = int(np.sum(diff_arr > 0))
+    if n < len(refs):
+        ref_arr = np.array([ref_arr[pos].sum() for pos in clusters.values()])
+        diff_arr = np.array([diff_arr[pos].sum() for pos in clusters.values()])
     for start in range(0, n_boot, _BOOTSTRAP_CHUNK):
         draw = rng.integers(0, n, size=(min(_BOOTSTRAP_CHUNK, n_boot - start), n))
         deltas[start : start + len(draw)] = 100.0 * diff_arr[draw].sum(axis=1) / ref_arr[draw].sum(axis=1)
     low, high = (float(q) for q in np.percentile(deltas, [2.5, 97.5]))
-    wins = int(np.sum(diff_arr < 0))
-    losses = int(np.sum(diff_arr > 0))
     return {
         "metric": metric,
-        "utterances": n,
+        "utterances": len(refs),
+        "independent_clusters": n,
         "excluded_empty_reference": excluded,
         "ref_words": total_ref,
         "baseline_wer_pct": 100.0 * sum(base_err) / total_ref,
@@ -1099,11 +1130,11 @@ def paired_wer_bootstrap(
         "ci95_low_pct": low,
         "ci95_high_pct": high,
         "prob_improved": float(np.mean(deltas < 0.0)),
-        "statistically_significant_95": bool(high < 0.0 or low > 0.0),
+        "statistically_significant_95": n >= 2 and bool(high < 0.0 or low > 0.0),
         "wins": wins,
         "losses": losses,
-        "ties": n - wins - losses,
-        "sign_test_p_value": sign_test_p_value(wins, losses),
+        "ties": len(refs) - wins - losses,
+        "sign_test_p_value": sign_test_p_value(int(np.sum(diff_arr < 0)), int(np.sum(diff_arr > 0))),
         "one_word_quantum_pct": 100.0 / total_ref,
         "n_boot": n_boot,
         "seed": seed,
@@ -1482,6 +1513,8 @@ def _commit_lags(row: dict[str, Any]) -> tuple[list[float] | None, float | None,
     """
     if row.get("word_lags_ms") is not None:
         lags = [float(lag) for lag in row["word_lags_ms"] if lag is not None]
+        if not all(math.isfinite(lag) for lag in lags):
+            raise ValueError("non-finite word lag")
         if not lags:
             return [], None, None
         return lags, round(sum(lags) / len(lags), 1), nearest_rank(lags, 90)
@@ -1534,7 +1567,7 @@ def score_row(
         scored = [(conf, ok) for conf, ok in zip(row["word_confs"], correct, strict=True) if ok is not None]
         bins = calibration_bins([conf for conf, _ in scored], [bool(ok) for _, ok in scored])
         paired_cw = [(float(c), bool(ok)) for c, ok in scored if c is not None]
-        scored_confs = [round(c, 6) for c, _ in paired_cw]
+        scored_confs = [c for c, _ in paired_cw]
         scored_hits = [ok for _, ok in paired_cw]
     lags, lag_mean, lag_p90 = _commit_lags(row)
     break_cats = set(mid_break_categories)

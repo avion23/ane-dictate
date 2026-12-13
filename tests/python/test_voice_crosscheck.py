@@ -447,3 +447,66 @@ def test_offline_end_to_end_cli_on_sample_en_wav(tmp_path: Path, capsys: pytest.
         assert m["wall_ms"] is not None and m["wall_ms"] > 0.0
     assert clip["modes"]["live"]["last_word_lag_ms"] is not None
     assert math.isfinite(clip["modes"]["live"]["last_word_lag_ms"])
+
+
+@pytest.mark.parametrize('parts', [[], [{'thought': True, 'text': 'draft'}], [{'text': 7}]])
+def test_incomplete_gemini_output_is_not_silence(parts: list) -> None:
+    candidate = {'finishReason': 'STOP', 'content': {'parts': parts}}
+    with pytest.raises(vc.GeminiError):
+        vc.parse_gemini_response({'candidates': [candidate]})
+    candidate['content'] = {'parts': [{'text': ''}]}
+    assert vc.parse_gemini_response({'candidates': [candidate]})[0] == ''
+    del candidate['finishReason']
+    with pytest.raises(vc.GeminiError):
+        vc.parse_gemini_response({'candidates': [candidate]})
+
+
+def test_voice_score_language_is_not_a_decoder_mask_or_english_by_default() -> None:
+    assert vc.choose_score_language('Wir treffen uns um 5', 'en-US,de') == 'de'
+    assert vc.choose_score_language('Hello world today', 'en,de') == 'en'
+    assert vc.choose_score_language('Hola 5', 'auto') != 'en'
+    assert vc.choose_score_language('未知 5', 'auto') != 'en'
+
+
+def test_voice_score_uses_word_evidence_and_separates_lexical_agreement() -> None:
+    row: dict[str, Any] = dict(wav='a.wav', mode='live', text='Call 25.', audio_s=1, eval_count=1, encoder_ms=1,
+               total_ms=2, duty_pct=1, word_lags_ms=[10, 90], mean_commit_lag_ms=100)
+    def score():
+        return vc.score_mode_row(wav_path=Path('a.wav'), ref_text='Call 25?', row=row, language='en')
+    result = score()
+    assert (result['mean_commit_lag_ms'], result['p90_commit_lag_ms']) == (50, 90)
+    assert result['question_f1_pct'] == 0 and 'exact match' not in result['word_diff']
+    row['word_lags_ms'] = [math.nan, 100]
+    with pytest.raises(vc.EvalStreamError):
+        score()
+    with pytest.raises(vc.EvalStreamError):
+        vc.parse_eval_stream_rows(json.dumps({'wav': 'a.wav', 'mode': 'live'}), [Path('a.wav')], ['live'])
+
+
+def test_gemini_and_local_use_one_audio_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    src = tmp_path / 'clip.wav'
+    _write_pcm_wav(src)
+    original = src.read_bytes()
+    def evaluate(**kwargs):
+        path, = kwargs['wav_paths']
+        assert path.read_bytes() == original
+        _write_pcm_wav(src, duration_s=0.5)
+        return {str(path): {'batch': dict(mode='batch', text='Call 25.', audio_s=1, eval_count=1,
+                                          encoder_ms=1, total_ms=2, duty_pct=1)}}
+    def transcribe(path, **kwargs):
+        assert path.read_bytes() == original
+        return vc.GeminiResult('requested', 'Call 25?', 1, 'STOP', None, 'served', 'response')
+    monkeypatch.setattr(vc, 'run_eval_stream', evaluate)
+    monkeypatch.setattr(vc, 'read_gemini_api_key', lambda: 'offline-placeholder')
+    monkeypatch.setattr(vc, 'transcribe_with_gemini', transcribe)
+    args = vc.build_arg_parser().parse_args(['--wav', str(src), '--backend', 'cohere-cpu', '--mode', 'batch',
+                                            '--lang', 'en', '--verbatim', '--output-dir', str(tmp_path)])
+    report = vc.run_crosscheck(args)
+    clip, = report['clips']
+    assert clip['wav_sha256'] == hashlib.sha256(original).hexdigest()
+    assert clip['gemini_model_version'] == 'served' and clip['gemini_response_id'] == 'response'
+    assert report['metadata']['clean_mode'] is False
+    rendered = vc.render_markdown_report(report)
+    assert '2/3/3' in rendered and 'unverified' in rendered

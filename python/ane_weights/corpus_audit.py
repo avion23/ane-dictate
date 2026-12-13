@@ -16,7 +16,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 
 from ane_weights import asr_metrics as am
-from ane_weights.audio import read_wav_f32
+from ane_weights.gptq import manifest_rows, read_audio_16k_f32
 
 CLI_DESCRIPTION = (
     "Audit training/calibration vs evaluation corpora for split leakage, punctuation/lang balance & WAV health"
@@ -65,7 +65,6 @@ def _terminal_mark(text: str) -> str:
 def load_manifest_entries(manifest_or_dir: Path, split_name: str) -> list[CorpusEntry]:
     """Loads CorpusEntry records from a manifest.json file or a directory containing manifest.json / suite.json."""
     target = Path(manifest_or_dir).expanduser().resolve()
-    base_dir = target if target.is_dir() else target.parent
     if target.is_dir():
         if (target / "manifest.json").is_file():
             target = target / "manifest.json"
@@ -76,23 +75,14 @@ def load_manifest_entries(manifest_or_dir: Path, split_name: str) -> list[Corpus
     if not target.is_file():
         raise FileNotFoundError(f"Manifest file not found: {target}")
 
-    raw = json.loads(target.read_text(encoding="utf-8"))
-    rows = raw["clips"] if isinstance(raw, dict) and "clips" in raw else raw
-    if not isinstance(rows, list):
-        raise ValueError(f"Expected list or dict with 'clips' in {target}, got {type(rows).__name__}")
-
     entries: list[CorpusEntry] = []
-    for idx, row in enumerate(rows):
-        if not isinstance(row, dict):
-            continue
-        text = str(row.get("ref", row.get("text", "")))
+    for idx, row in enumerate(manifest_rows(target)):
+        text = row.get("ref", row.get("text", ""))
+        if not isinstance(text, str) or (not text.strip() and not row.get("wav")):
+            raise ValueError(f"{target}: entry {idx} needs text or audio")
         cat = str(row.get("category", ""))
-        lang = str(row.get("lang", "en") or "en")
-        wav_raw = row.get("wav")
-        wav_p: Path | None = None
-        if wav_raw:
-            cand = Path(str(wav_raw))
-            wav_p = cand if cand.is_absolute() else (base_dir / cand).resolve()
+        lang = am.resolve_item_language(row)
+        wav_p = row.get("wav")
         allow_sil = (text.strip() == "") or ("nonspeech" in cat) or ("silence" in cat)
         entries.append(
             CorpusEntry(
@@ -186,7 +176,9 @@ def collect_builtin_splits() -> tuple[dict[str, list[CorpusEntry]], dict[str, li
     return train_splits, eval_splits
 
 
-def summarize_split(entries: Sequence[CorpusEntry], *, check_audio: bool = True) -> dict[str, Any]:
+def summarize_split(
+    entries: Sequence[CorpusEntry], *, check_audio: bool = True, pcm_hashes: dict[Path, str] | None = None
+) -> dict[str, Any]:
     """Computes language, punctuation, numeric/jargon coverage, and optional WAV waveform health for one split."""
     n_total = len(entries)
     spoken = [e for e in entries if e.text.strip()]
@@ -208,10 +200,9 @@ def summarize_split(entries: Sequence[CorpusEntry], *, check_audio: bool = True)
                 audio_issues.append({"id": e.entry_id, "issue": "missing_wav", "path": str(e.wav_path)})
                 continue
             audio_checked += 1
-            samples = read_wav_f32(e.wav_path)
-            if samples.size == 0 or not np.all(np.isfinite(samples)):
-                audio_issues.append({"id": e.entry_id, "issue": "non_finite_or_empty"})
-                continue
+            samples = read_audio_16k_f32(e.wav_path)
+            if pcm_hashes is not None:
+                pcm_hashes[e.wav_path] = hashlib.sha256(samples).hexdigest()
             peak = float(np.max(np.abs(samples)))
             dc = float(np.mean(samples, dtype=np.float64))
             rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
@@ -247,8 +238,8 @@ def summarize_split(entries: Sequence[CorpusEntry], *, check_audio: bool = True)
 
 
 def audit_corpora(
-    train_splits: dict[str, Sequence[CorpusEntry]],
-    eval_splits: dict[str, Sequence[CorpusEntry]],
+    train_splits: Mapping[str, Sequence[CorpusEntry]],
+    eval_splits: Mapping[str, Sequence[CorpusEntry]],
     *,
     ngram_n: int = 4,
     ngram_jaccard_limit: float = 0.50,
@@ -260,23 +251,24 @@ def audit_corpora(
     if not (0.0 < ngram_jaccard_limit <= 1.0):
         raise ValueError(f"ngram_jaccard_limit must lie in (0, 1], got {ngram_jaccard_limit}")
 
-    train_summaries = {name: summarize_split(items, check_audio=check_audio) for name, items in train_splits.items()}
-    eval_summaries = {name: summarize_split(items, check_audio=check_audio) for name, items in eval_splits.items()}
+    pcm_hashes: dict[Path, str] = {}
+    train_summaries = {name: summarize_split(items, check_audio=check_audio, pcm_hashes=pcm_hashes)
+                       for name, items in train_splits.items()}
+    eval_summaries = {name: summarize_split(items, check_audio=check_audio, pcm_hashes=pcm_hashes)
+                      for name, items in eval_splits.items()}
 
     def _prep(
-        splits: dict[str, Sequence[CorpusEntry]],
+        splits: Mapping[str, Sequence[CorpusEntry]],
     ) -> list[tuple[CorpusEntry, tuple[str, ...], frozenset[tuple[str, ...]], str | None]]:
         out = []
         for items in splits.values():
             for e in items:
-                if not e.text.strip() and (e.wav_path is None or e.allow_silence):
+                if not e.text.strip() and (not check_audio or e.wav_path is None):
                     continue
                 lang = e.lang if e.lang in am.SUPPORTED_NORM_LANGUAGES else "detect"
                 norm_w = tuple(am.normalize_asr_words(e.text, lang=lang))
                 ng = _word_ngrams(norm_w, ngram_n)
-                sha: str | None = None
-                if check_audio and e.wav_path is not None and e.wav_path.is_file():
-                    sha = hashlib.sha256(e.wav_path.read_bytes()).hexdigest()
+                sha = pcm_hashes.get(e.wav_path) if e.wav_path is not None else None
                 out.append((e, norm_w, ng, sha))
         return out
 
@@ -287,9 +279,12 @@ def audit_corpora(
     exact_text_leaks: list[dict[str, Any]] = []
     ngram_leaks: list[dict[str, Any]] = []
 
+    postings: dict[tuple[str, ...], list[int]] = {}
     ev_by_sha: dict[str, list[CorpusEntry]] = {}
     ev_by_norm: dict[tuple[str, ...], list[CorpusEntry]] = {}
-    for e_ev, nw_ev, _, sha_ev in ev_prep:
+    for idx, (e_ev, nw_ev, ng_ev, sha_ev) in enumerate(ev_prep):
+        for gram in ng_ev:
+            postings.setdefault(gram, []).append(idx)
         if sha_ev is not None:
             ev_by_sha.setdefault(sha_ev, []).append(e_ev)
         if nw_ev:
@@ -303,6 +298,7 @@ def audit_corpora(
                         "train": f"{e_tr.split}:{e_tr.entry_id}",
                         "eval": f"{hit.split}:{hit.entry_id}",
                         "sha256": sha_tr[:16],
+                        "basis": "mono_16k_f32_pcm",
                     }
                 )
         if nw_tr and nw_tr in ev_by_norm:
@@ -315,16 +311,12 @@ def audit_corpora(
                         "eval_text": hit.text,
                     }
                 )
-            continue
-        if len(ng_tr) < 2:
-            continue
-        for e_ev, _, ng_ev, _ in ev_prep:
-            if len(ng_ev) < 2:
+        intersections = Counter(idx for gram in ng_tr for idx in postings.get(gram, ()))
+        for idx, inter in sorted(intersections.items()):
+            e_ev, nw_ev, ng_ev, _ = ev_prep[idx]
+            if nw_tr == nw_ev:
                 continue
-            inter = len(ng_tr & ng_ev)
-            if inter == 0:
-                continue
-            jacc = inter / float(len(ng_tr | ng_ev))
+            jacc = inter / (len(ng_tr) + len(ng_ev) - inter)
             if jacc >= ngram_jaccard_limit:
                 ngram_leaks.append(
                     {
@@ -359,7 +351,9 @@ def audit_corpora(
             warnings.append(f"Split {name!r} ({s['spoken_entries']} clips) has 0.0% '?' interrogatives.")
 
     all_audio_issues = sum(len(s["audio_issues"]) for s in (*train_summaries.values(), *eval_summaries.values()))
-    leakage_clean = (len(wav_leaks) == 0) and (len(exact_text_leaks) == 0) and (len(ngram_leaks) == 0)
+    if not tr_prep or not ev_prep:
+        warnings.append("Leakage audit requires non-empty train and evaluation splits")
+    leakage_clean = bool(tr_prep and ev_prep) and not (wav_leaks or exact_text_leaks or ngram_leaks)
     return {
         "passed": leakage_clean and (all_audio_issues == 0),
         "leakage_clean": leakage_clean,

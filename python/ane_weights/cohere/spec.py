@@ -679,7 +679,7 @@ def build_encoder_q4_protection_plan(
         fp8_scales or {},
         layer_start=layer_start,
         layer_end=hi,
-        require_complete=require_complete_fp8 and has_fp8,
+        require_complete=require_complete_fp8,
         include_unprofiled=has_fp8,
     )
     protected: dict[str, tuple[PrecisionTier, str]] = {}
@@ -814,6 +814,10 @@ def validate_bundle_jetsam_budget(
     stage_bytes_by_bucket: Mapping[int, Sequence[int]],
 ) -> dict[str, int]:
     """Eternal Law: enforces hard iOS Jetsam & ANECompilerService XPC byte ceilings on exported bundles."""
+    if precision not in ("q4", "q8"):
+        raise ValueError(f"Unsupported precision: {precision!r}")
+    if type(cpu_head_bytes) is not int or cpu_head_bytes <= 0 or not stage_bytes_by_bucket:
+        raise ValueError("Jetsam gate requires measured positive head and encoder sizes")
     is_2b = cfg.enc_layers >= 48
     if precision == "q4":
         cpu_head_max = (185 if is_2b else 105) * 1024 * 1024
@@ -832,6 +836,8 @@ def validate_bundle_jetsam_budget(
     max_single_bucket = 0
     max_stage = 0
     for cap, sizes in stage_bytes_by_bucket.items():
+        if not sizes or any(type(sz) is not int or sz <= 0 for sz in sizes):
+            raise ValueError(f"Jetsam gate requires positive stage sizes for T={cap}")
         for idx, sz in enumerate(sizes):
             max_stage = max(max_stage, sz)
             if sz > stage_max:

@@ -430,3 +430,126 @@ def test_live_frontier_condition_pair() -> None:
     assert student_win.size == valid_samp + pad_samples
     assert full_teacher.size == clean.size
     assert float(np.max(np.abs(student_win[-pad_samples:]))) == 0.0
+
+
+def test_audit_matches_calibration_manifest_and_hashes_silence_pcm(tmp_path: Path) -> None:
+    from ane_weights.gptq import load_calibration_clips
+
+    wav = tmp_path / 'silent.wav'
+    write_wav_f32(wav, np.zeros(128))
+    copy = tmp_path / 'copy.wav'
+    copy.write_bytes(wav.read_bytes() + b'JUNK\x00\x00\x00\x00')
+    manifest = tmp_path / 'train.json'
+    manifest.write_text(json.dumps({'items': [{'audio': wav.name}, copy.name]}))
+    assert len(load_calibration_clips(manifest)) == 2
+    train = ca.load_manifest_entries(manifest, 'calib')
+    ev = ca.CorpusEntry('eval', 'silence', '', wav_path=wav, allow_silence=True)
+    report = ca.audit_corpora({'train': train}, {'eval': [ev]})
+    assert not report['passed']
+    assert len(report['leakage']['wav_sha256_collisions']) == 2
+
+
+def test_an_exact_leak_cannot_hide_a_second_half_overlap() -> None:
+    tr = ca.CorpusEntry('train', '1', 'please open this door')
+    ev = ca.CorpusEntry('eval', '2', 'please open this door now')
+    report = ca.audit_corpora({'train': [tr]}, {'eval': [tr, ev]}, check_audio=False)
+    assert report['leakage']['high_ngram_overlaps'][0]['jaccard'] == .5
+
+
+def test_health_rejects_missing_or_mispaired_rows_and_preserves_accents(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    assert hg._word_error_pct(['I live in België.'], ['I live in Belgie.'], lang='nl') == 25
+    for row in (None, dict(wav='x', mode='batch', text=''), dict(wav='a', mode='live', text=''),
+                dict(wav='a', mode='batch')):
+        proc = SimpleNamespace(returncode=0, stdout=json.dumps(row) if row else '')
+        monkeypatch.setattr(hg.subprocess, 'run', lambda *a, result=proc, **kw: result)
+        with pytest.raises((ValueError, RuntimeError)):
+            hg._run_eval_stream_jsonl(Path('bin'), Path('model'), 'cohere-cpu', 'q8', 'batch', [Path('a')])
+
+
+def test_quality_cannot_claim_significance_from_copies_of_one_source() -> None:
+    from ane_weights.eval.quality import compare_to_baseline
+
+    rows = [dict(category='clean', name=str(i), source_id='one', ref='abc', hyp='xyz') for i in range(6)]
+    fixed = [dict(r, hyp='abc') for r in rows]
+    result = compare_to_baseline({'cfg': rows}, {'cfg': {'items': fixed}})['cfg']['norm']
+    assert not result['statistically_significant_95'] and result['sign_test_p_value'] == 1
+    with pytest.raises(ValueError, match='reference'):
+        compare_to_baseline({'cfg': rows}, {'cfg': {'items': [dict(r, ref='xyz') for r in fixed]}})
+
+
+def test_health_probes_do_not_reward_self_babble_dropped_tail_or_stray_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    voices = {lang: lang for lang in hg.GATE_MULTILINGUAL_SENTENCES}
+    monkeypatch.setattr(hg.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout=''))
+    monkeypatch.setattr(hg.ml_eval, 'select_voices_by_language', lambda table: voices)
+    clips = {}
+    def synth(text, path, voice, rate_wpm):
+        clips[path.stem] = np.full(2 * RATE, .01 * (len(clips) + 1), dtype=np.float32)
+        return clips[path.stem]
+    def mix(rng, dry, pool, **kwargs):
+        for i in range(4):
+            source = clips[f'en_clause_{i}']
+            if np.any(dry == source[0]):
+                assert all(x is not source for x in pool)
+        return dry
+    def run(binary, model, backend, precision, mode, paths):
+        rows = []
+        for path in paths:
+            kind, *parts = path.stem.split('_')
+            if kind == 'clean':
+                text = hg.GATE_MULTILINGUAL_SENTENCES[parts[0]][int(parts[1])]
+            elif kind == 'cafe':
+                i = int(parts[-1])
+                text = ' '.join(t for _, t in hg.GATE_EN_CLAUSES[i:i+2])
+            elif kind == 'multipiece':
+                text = ' '.join(t for _, t in hg.GATE_EN_CLAUSES)
+            elif kind == 'nonspeech':
+                text = 'phantom' if mode == 'live' else ''
+            else:
+                assert kind == 'question'
+                text = 'What? It works.'
+            rows.append(dict(text=text, total_ms=1, wall_ms=200))
+        return rows
+    monkeypatch.setattr(hg, 'synthesize_say', synth)
+    monkeypatch.setattr(hg, 'cafe_babble_mix', mix)
+    monkeypatch.setattr(hg, '_run_eval_stream_jsonl', run)
+    gates = hg.run_live_health_gates(eval_stream_bin=tmp_path, model_dir=tmp_path)['gates']
+    assert [g['passed'] for g in gates] == [True, True, False, False, False, False]
+    assert gates[4]['metrics']['sticky_inf_events'] is None
+    del voices['nl']
+    with pytest.raises(ValueError, match='nl'):
+        hg.run_live_health_gates(eval_stream_bin=tmp_path, model_dir=tmp_path)
+    monkeypatch.setattr(hg, 'audit_coreml_bundle_mil', lambda path: {'sticky_inf_count': None})
+    with pytest.raises(ValueError, match='measured'):
+        hg._audit_m2_sticky_inf(tmp_path, 'cohere-coreml', 'q8')
+
+
+def test_held_out_manifest_roles_and_wrapped_prompt_overlap(tmp_path: Path) -> None:
+    from ane_weights import gptq, tts_corpus
+
+    wav = tmp_path / 'heldout.wav'
+    write_wav_f32(wav, np.ones(512, dtype=np.float32) * .1)
+    manifest = tmp_path / 'manifest.json'
+    prompt = tts_corpus.TRAIN_PROMPTS[0][1]
+    manifest.write_text(json.dumps({'clips': [{'split': 'eval', 'ref': prompt, 'wav': wav.name}]}))
+    with pytest.raises(ValueError, match='eval'):
+        gptq.load_calibration_clips(manifest)
+    with pytest.raises(ValueError, match='overlap'):
+        tts_corpus.verify_all_splits_disjoint(manifest)
+
+
+def test_summary_lag_is_not_a_p90_sample_and_hash_aliases_must_agree() -> None:
+    from ane_weights.eval.compare import compare_scored_items
+
+    rows = [dict(id=str(i), ref='a', hyp='a', mean_commit_lag_ms=5, p90_commit_lag_ms=100) for i in range(2)]
+    with pytest.raises(ValueError, match='word'):
+        compare_scored_items(rows, rows, n_resamples=200)
+    a = [dict(id=str(i), ref='a', hyp='a', wav_sha256='aaa') for i in range(2)]
+    b = [dict(id=str(i), ref='a', hyp='a', audio_sha256='bbb') for i in range(2)]
+    with pytest.raises(ValueError, match='Audio hash'):
+        compare_scored_items(a, b, n_resamples=200)

@@ -139,7 +139,10 @@ def read_wav_pcm16(path: str | Path) -> tuple[np.ndarray, int]:
         if w.getnchannels() != 1 or w.getsampwidth() != 2:
             raise ValueError(f"{p}: expected mono PCM16 WAV (got ch={w.getnchannels()}, width={w.getsampwidth()})")
         rate = w.getframerate()
-        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+        frames = w.readframes(w.getnframes())
+        if len(frames) != w.getnframes() * 2:
+            raise OSError(f"{p}: truncated PCM16 audio")
+        pcm = np.frombuffer(frames, dtype="<i2")
     return pcm.astype(np.float32) / 32768.0, rate
 
 

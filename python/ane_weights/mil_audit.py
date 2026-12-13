@@ -19,7 +19,8 @@ MIL_STMT_RE = re.compile(
 MIL_NAME_RE = re.compile(r'name\s*=\s*(?:tensor<string,\s*\[\]>|string)\("([^"]+)"\)')
 MIL_BLOB_RE = re.compile(
     r"(?P<key>\w+)\s*=\s*tensor<(?P<dtype>\w+),\s*\[(?P<shape>[^\]]*)\]>"
-    r"\(BLOBFILE\(.*?\boffset\s*=\s*(?:tensor<uint64,\s*\[\]>|uint64)\((?P<offset>\d+)\)\)\)"
+    r'\(BLOBFILE\(\s*path\s*=\s*(?:tensor<string,\s*\[\]>|string)\("@model_path/weights/weight\.bin"\),\s*'
+    r"offset\s*=\s*(?:tensor<uint64,\s*\[\]>|uint64)\((?P<offset>\d+)\)\)\)"
 )
 MIL_SCALAR_RE = re.compile(r"\bval\s*=\s*(?:tensor<(?P<tdtype>\w+),\s*\[\]>|(?P<sdtype>\w+))\((?P<val>[^)]+)\)")
 MIL_KV_RE = re.compile(r"\b(\w+)\s*=\s*(\w+)\b")
@@ -57,6 +58,8 @@ def verify_milblob_binding(
         )
     if bits_per_elem >= 8 and padding_bits != 0:
         raise ValueError(f"{context}: unexpected non-zero padding_bits={padding_bits} for {mil_dtype!r}")
+    if any(dim <= 0 for dim in mil_shape):
+        raise ValueError(f"{context}: non-positive dimension in {mil_shape}")
     numel = math.prod(mil_shape) if mil_shape else 1
     expected_bits = int(numel) * bits_per_elem
     actual_bits = payload_bytes * 8 - padding_bits
@@ -99,6 +102,8 @@ def index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int
                 f"{blob_path}: invalid MILBlob extent at offset {off} "
                 f"(data_start={data_start}, payload_bytes={payload_bytes}, file_size={size})"
             )
+        if dtype not in (8, 11) and padding_bits:
+            raise ValueError(f"{blob_path}: invalid padding_bits={padding_bits} at offset {off}")
         if dtype == 1:
             if payload_bytes % 2 != 0:
                 raise ValueError(f"{blob_path}: misaligned FP16 record at offset {off}")
@@ -178,12 +183,24 @@ def parse_mil_program(
     for line in mil_path.read_text(encoding="utf-8").splitlines():
         m = MIL_STMT_RE.match(line)
         if m is None:
+            if "BLOBFILE" in line:
+                raise ValueError(f"{mil_path}: unparsed BLOBFILE statement")
             continue
         var, op, args, attrs = m.group("var", "op", "args", "attrs")
         nm = MIL_NAME_RE.search(attrs)
         op_name = nm.group(1) if nm is not None else var
+        if op_name in ops_by_name or var in vars_by_name:
+            raise ValueError(f"{mil_path}: duplicate MIL definition {op_name!r} or {var!r}")
+        for sm in MIL_SCALAR_RE.finditer(attrs):
+            dtype = sm.group("tdtype") or sm.group("sdtype")
+            if dtype in ("fp16", "fp32", "fp64"):
+                value = parse_mil_float(sm.group("val"))
+                if not math.isfinite(value) or abs(value) > float(np.finfo("float" + dtype[2:]).max):
+                    raise ValueError(f"{mil_path}: {op_name} has non-finite or overflowing {dtype} scalar")
         ops_by_name[op_name] = (op, var, args, attrs)
         vars_by_name[var] = (op, op_name, args, attrs)
+    if not ops_by_name:
+        raise ValueError(f"{mil_path}: no parsed MIL operations")
     return ops_by_name, vars_by_name
 
 
@@ -192,8 +209,10 @@ def mil_blob_args(text: str) -> dict[str, tuple[str, tuple[int, ...], int]]:
     out: dict[str, tuple[str, tuple[int, ...], int]] = {}
     for m in MIL_BLOB_RE.finditer(text):
         shape_txt = m.group("shape").strip()
-        shape = tuple(int(s.strip()) for s in shape_txt.split(",") if s.strip()) if shape_txt else ()
+        shape = tuple(int(s) for s in shape_txt.split(",")) if shape_txt else ()
         out[m.group("key")] = (m.group("dtype"), shape, int(m.group("offset")))
+    if len(out) != text.count("BLOBFILE"):
+        raise ValueError("Malformed or duplicate BLOBFILE (expected @model_path/weights/weight.bin)")
     return out
 
 
@@ -230,7 +249,7 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
         with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             records = index_milblob_v2(mm, blob_path)
         for op_name, (_, _, args, attrs) in ops_by_name.items():
-            for key, (m_dtype, m_shape, off) in {**mil_blob_args(args), **mil_blob_args(attrs)}.items():
+            for key, (m_dtype, m_shape, off) in mil_blob_args(args + ", " + attrs).items():
                 verify_milblob_binding(
                     records,
                     m_dtype,
@@ -238,14 +257,6 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
                     off,
                     f"{model_dir.name}: {op_name}.{key}",
                 )
-            for sm in MIL_SCALAR_RE.finditer(attrs):
-                sdt = (sm.group("tdtype") or sm.group("sdtype") or "").lower()
-                if sdt in ("fp16", "fp32", "fp64"):
-                    sval = parse_mil_float(sm.group("val"))
-                    if not math.isfinite(sval):
-                        raise ValueError(
-                            f"{model_dir.name}: {op_name} has non-finite scalar constant {sm.group('val')!r}"
-                        )
         models_audited.append(model_dir.name)
         total_records += len(records)
 

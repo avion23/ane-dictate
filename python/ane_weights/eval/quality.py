@@ -557,10 +557,9 @@ def _rescored(items: list[dict]) -> list[dict]:
                         "category",
                         "name",
                         "wav",
-                        "cluster_id",
-                        "source_id",
-                        "speaker_id",
-                        "speaker",
+                        "ref",
+                        *asr_metrics.CLUSTER_FIELDS,
+                        *asr_metrics.AUDIO_HASH_FIELDS,
                     )
                     if key in item
                 },
@@ -583,15 +582,11 @@ def load_baseline(path: pathlib.Path, cfgs: list[str]) -> dict[str, list[dict]]:
 
 def compare_to_baseline(baseline: dict[str, list[dict]], results: dict[str, dict]) -> dict[str, dict[str, dict]]:
     """`paired_wer_bootstrap` of every config of `baseline` against this run, for each of `COMPARE_METRICS`."""
-    return {
-        cfg: {
-            metric: asr_metrics.paired_wer_bootstrap(
-                _rescored(base_items), _rescored(results[cfg]["items"]), metric=metric
-            )
-            for metric in COMPARE_METRICS
-        }
-        for cfg, base_items in baseline.items()
-    }
+    comparison = {}
+    for cfg, base_items in baseline.items():
+        a, b = _rescored(base_items), _rescored(results[cfg]["items"])
+        comparison[cfg] = {metric: asr_metrics.paired_wer_bootstrap(a, b, metric=metric) for metric in COMPARE_METRICS}
+    return comparison
 
 
 def format_compare_table(comparison: dict[str, dict[str, dict]], baseline_name: str) -> str:

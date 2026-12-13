@@ -57,7 +57,12 @@ from ane_weights.cohere.spec import (  # noqa: E402
     validate_control_token_vitality,
     validate_encoder_op_precision_tiers,
 )
-from ane_weights.safetensors_io import read_safetensors_header, resolve_stock_safetensors_path  # noqa: E402
+from ane_weights.safetensors_io import (  # noqa: E402
+    load_fp8_scales_safetensors,
+    read_safetensors_header,
+    resolve_stock_safetensors_path,
+)
+from ane_weights.types import HOP  # noqa: E402
 
 BUCKETS: tuple[int, ...] = (32, 64, 112)
 
@@ -334,6 +339,14 @@ def psd_gram_factor(moment: np.ndarray, *, rel_neg_tol: float = 1e-6) -> np.ndar
     return np.sqrt(float(dim)) * chol.T
 
 
+def _checked_f16(values: np.ndarray, name: str) -> np.ndarray:
+    with np.errstate(over="ignore"):
+        narrowed = values.astype(np.float16)
+    if not np.isfinite(narrowed).all():
+        raise ValueError(f"{name}: non-finite after FP16 conversion")
+    return narrowed
+
+
 def cohere_ane_rmsnorm(x: np.ndarray, gamma: np.ndarray, *, eps_f16: float, guarded: bool) -> np.ndarray:
     """Matches `mil_rmsnorm` in `build_stage_mil_program` (exact peak-guard + lifted FP16 eps parity)."""
     x64 = np.asarray(x, dtype=np.float64)
@@ -347,7 +360,7 @@ def cohere_ane_rmsnorm(x: np.ndarray, gamma: np.ndarray, *, eps_f16: float, guar
         xs = x64
     ms = np.mean(xs * xs, axis=-1, keepdims=True)
     inv = 1.0 / np.sqrt(ms + float(eps_f16))
-    out = (xs * inv * np.asarray(gamma, dtype=np.float64)).astype(np.float32)
+    out = (xs * inv * _checked_f16(gamma, "RMSNorm gamma")).astype(np.float32)
     if not np.all(np.isfinite(out)):
         raise ValueError("cohere_ane_rmsnorm produced non-finite output")
     return out
@@ -384,7 +397,7 @@ def _simulate_q8_per_channel(w: np.ndarray) -> np.ndarray:
     if not np.all(np.isfinite(scaled_f16)):
         raise ValueError("_simulate_q8_per_channel w_f16 / s_f16 overflowed FP16")
     q_codes = np.clip(np.rint(scaled_f16), np.float16(-127.0), np.float16(127.0))
-    return (q_codes.astype(np.float64) * scales_f16.astype(np.float64)).astype(np.float32)
+    return (q_codes * scales_f16).astype(np.float32)
 
 
 def cohere_mel_spectrogram(
@@ -398,7 +411,7 @@ def cohere_mel_spectrogram(
         raise ValueError(f"Expected finite 1D audio with >= 320 samples, got shape {s.shape}")
     fb = np.asarray(filterbank, dtype=np.float32)
     win = np.asarray(window, dtype=np.float32).reshape(-1)
-    n_fft, hop, pad = 512, 160, 256
+    n_fft, hop, pad = 512, HOP, 256
     if win.size > n_fft:
         raise ValueError(f"Window length {win.size} exceeds n_fft={n_fft}")
     hann512 = np.zeros((n_fft,), dtype=np.float32)
@@ -481,19 +494,19 @@ def cohere_subsampling_forward(
     x = _silu_np(_conv2d_3x3_s2_pad1(x, weights[p + "conv.0.weight"], weights[p + "conv.0.bias"], depthwise=False))
     x = _conv2d_3x3_s2_pad1(x, weights[p + "conv.2.weight"], weights[p + "conv.2.bias"], depthwise=True)
     c_sub, h2, w2 = x.shape
-    pw1_w = np.asarray(weights[p + "conv.3.weight"], dtype=np.float64).reshape(c_sub, c_sub)
+    pw1_w = _checked_f16(weights[p + "conv.3.weight"], "sub.pw1").reshape(c_sub, c_sub)
     pw1_b = np.asarray(weights[p + "conv.3.bias"], dtype=np.float64)
     x = _silu_np((pw1_w @ x.astype(np.float64).reshape(c_sub, h2 * w2) + pw1_b[:, None]).reshape(c_sub, h2, w2))
     x = _conv2d_3x3_s2_pad1(x, weights[p + "conv.5.weight"], weights[p + "conv.5.bias"], depthwise=True)
     _, h3, w3 = x.shape
     if h3 < 1:
         raise ValueError("Subsampling produced 0 encoder frames")
-    pw2_w = np.asarray(weights[p + "conv.6.weight"], dtype=np.float64).reshape(c_sub, c_sub)
+    pw2_w = _checked_f16(weights[p + "conv.6.weight"], "sub.pw2").reshape(c_sub, c_sub)
     pw2_b = np.asarray(weights[p + "conv.6.bias"], dtype=np.float64)
     x = _silu_np((pw2_w @ x.astype(np.float64).reshape(c_sub, h3 * w3) + pw2_b[:, None]).reshape(c_sub, h3, w3))
     feat = x.transpose(1, 0, 2).reshape(h3, c_sub * w3).astype(np.float64)
     res_scale = cohere_ane_residual_scale(cfg)
-    out_w = np.asarray(weights[p + "out.weight"], dtype=np.float64) * res_scale
+    out_w = _checked_f16(weights[p + "out.weight"] * res_scale, "sub.out")
     out_b = np.asarray(weights[p + "out.bias"], dtype=np.float64) * res_scale
     out = (feat @ out_w.T + out_b[None, :]).astype(np.float32)
     if not np.all(np.isfinite(out)):
@@ -516,13 +529,18 @@ def extract_cohere_calibration_hidden_states(
     fb = np.asarray(weights["preprocessor.featurizer.fb"], dtype=np.float32).reshape(cfg.mel_bins, -1)
     win = np.asarray(weights["preprocessor.featurizer.window"], dtype=np.float32).reshape(-1)
     hidden_states: list[np.ndarray] = []
-    for idx, clip in enumerate(clips):
-        mel = cohere_mel_spectrogram(clip, fb, win)
-        h0 = cohere_subsampling_forward(mel, weights, cfg)
-        if h0.shape[0] < 1:
-            raise ValueError(f"Calibration clip {idx} produced 0 encoder frames")
-        for start in range(0, h0.shape[0], max_frames_per_clip):
-            hidden_states.append(np.ascontiguousarray(h0[start : start + max_frames_per_clip], dtype=np.float32))
+    # Fixed calibration windows: later audio must not affect an earlier window's mel statistics.
+    limit = max_frames_per_clip * HOP * cfg.subsampling_factor
+    for clip in clips:
+        if clip.size < 2 * HOP:
+            raise ValueError("Calibration clip needs at least two mel frames")
+        for start in range(0, clip.size, limit):
+            piece = clip[start:start + limit]
+            if piece.size < 2 * HOP:
+                piece = clip[-2 * HOP:]
+            mel = cohere_mel_spectrogram(piece, fb, win)
+            h0 = cohere_subsampling_forward(mel, weights, cfg)
+            hidden_states.append(_checked_f16(h0, "encoder input").astype(np.float32))
     return hidden_states
 
 
@@ -577,7 +595,7 @@ def run_sequential_cohere_gptq_w4(
             )
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"initial_hidden_states[{idx}] contains non-finite activations")
-        h_clips.append(arr.copy())
+        h_clips.append(_checked_f16(arr, "encoder input").astype(np.float32))
         total_frames += int(arr.shape[0])
 
     # Mechanically verify ANE Q8 fp8 < 150 MAC law and FP16 massive-activation law before quantizing.
@@ -973,7 +991,7 @@ def build_stage_mil_program(
         ms = mb.reduce_mean(x=x2, axes=[1], keep_dims=True, name=f"{prefix}_ms")
         ms_eps = mb.add(x=ms, y=eps_f16, name=f"{prefix}_eps")
         inv = mb.rsqrt(x=ms_eps, name=f"{prefix}_rsqrt")
-        g = gamma_1d.astype(np.float16).reshape(1, -1, 1, 1)
+        g = _checked_f16(gamma_1d, prefix).reshape(1, -1, 1, 1)
         normed = mb.mul(x=xs, y=inv, name=f"{prefix}_norm")
         return mb.mul(x=normed, y=g, name=f"{prefix}_out")
 
@@ -981,7 +999,7 @@ def build_stage_mil_program(
         q2 = mb.mul(x=qh, y=qh, name=f"{prefix}_q2")
         ms = mb.reduce_mean(x=q2, axes=[2], keep_dims=True, name=f"{prefix}_ms")
         inv = mb.rsqrt(x=mb.add(x=ms, y=eps_f16), name=f"{prefix}_rsqrt")
-        g = gamma_hd.astype(np.float16).reshape(1, 1, cfg.enc_head_dim, 1)
+        g = _checked_f16(gamma_hd, prefix).reshape(1, 1, cfg.enc_head_dim, 1)
         return mb.mul(x=mb.mul(x=qh, y=inv), y=g, name=f"{prefix}_out")
 
     def mil_rope(qh, prefix: str):
@@ -1109,8 +1127,8 @@ def build_stage_mil_program(
             pad = cfg.conv_kernel // 2
             dw = mb.conv(
                 x=glu,
-                weight=dw_w.astype(np.float16)[:, :, None, :],
-                bias=dw_b.astype(np.float16),
+                weight=_checked_f16(dw_w, "depthwise weight")[:, :, None, :],
+                bias=_checked_f16(dw_b, "depthwise bias"),
                 pad_type="custom",
                 pad=[0, 0, pad, pad],
                 groups=cfg.enc_hidden,
@@ -1378,21 +1396,20 @@ def compress_cohere_encoder(
                 global_config=None,
                 op_name_configs=pal_configs,
             )
-            try:
-                from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw
-                if getattr(_pw, "_compress_pool", None) is not None:
-                    _pw._compress_pool.close()
-                    _pw._compress_pool = None
-            except Exception:
-                pass
+            # CoreMLTools' palettize_weights.__del__ closes its class-level `_compress_pool` without
+            # clearing it, causing subsequent passes in the same process to fail with "Pool not running".
+            # Reset only a non-running pool before invoking palettize_weights (never clear a live pool
+            # afterwards, because CoreMLTools registers an atexit callback calling `_compress_pool.terminate()`).
+            from multiprocessing import pool as _mp_pool
+
+            from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw
+
+            stale_pool = getattr(_pw, "_compress_pool", None)
+            if stale_pool is not None and getattr(stale_pool, "_state", None) != _mp_pool.RUN:
+                stale_pool.terminate()
+                stale_pool.join()
+                _pw._compress_pool = None
             palettized = ct.optimize.coreml.palettize_weights(mlmodel, config=pal_cfg)
-            try:
-                from coremltools.optimize.coreml._quantization_passes import palettize_weights as _pw
-                if getattr(_pw, "_compress_pool", None) is not None:
-                    _pw._compress_pool.close()
-                    _pw._compress_pool = None
-            except Exception:
-                pass
         else:
             palettized = mlmodel
         q8_promote = {
@@ -1429,6 +1446,9 @@ def inspect_compute_plan(mlmodelc_dir: Path) -> dict[str, object]:
     def walk(block) -> None:
         for op in block.operations:
             usage = plan.get_compute_device_usage_for_mlprogram_operation(op)
+            kind = op.operator_name.rsplit(".", 1)[-1]
+            if usage is None and kind != "const" and not kind.startswith("constexpr_"):
+                raise RuntimeError(f"Missing compute placement for {op.operator_name}")
             if usage is not None:
                 stats["total_ops"] = int(stats["total_ops"]) + 1
                 dev = type(usage.preferred_compute_device).__name__
@@ -1440,10 +1460,14 @@ def inspect_compute_plan(mlmodelc_dir: Path) -> dict[str, object]:
                 elif dev == "MLGPUComputeDevice":
                     stats["gpu_ops"] = int(stats["gpu_ops"]) + 1
                     stats["non_ane_ops"].append({"op": op.operator_name, "device": "GPU"})
+                else:
+                    raise RuntimeError(f"Unknown compute placement for {op.operator_name}: {dev}")
             for sub in getattr(op, "blocks", ()):
                 walk(sub)
 
     walk(program.functions["main"].block)
+    if not stats["total_ops"]:
+        raise RuntimeError("No compute placement evidence for compiled model")
     return stats
 
 
@@ -1468,8 +1492,7 @@ def load_optional_fp8_scales(model_dir: Path) -> dict[str, float]:
     p = model_dir / "fp8_scales.safetensors"
     if not p.is_file():
         return {}
-    tensors, _ = load_raw_safetensors_f32(p)
-    return {k: float(np.asarray(v, dtype=np.float64).reshape(-1)[0]) for k, v in tensors.items() if v.size > 0}
+    return load_fp8_scales_safetensors(p)
 
 
 def export_cpu_head_and_vocab(
@@ -1607,6 +1630,9 @@ def export_cpu_head_and_vocab(
             f"cpu_head_v2 dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
         )
 
+    for key, tensor in cpu_tensors.items():
+        if np.issubdtype(tensor.dtype, np.floating) and not np.isfinite(tensor).all():
+            raise ValueError(f"Non-finite exported CPU tensor {key}")
     head_path = out_dir / "cpu_head.safetensors"
     save_file(
         cpu_tensors,
@@ -1858,7 +1884,7 @@ def export_cohere_bundle(
                 )
                 compile_s = time.time() - t_comp
                 plan_stats = inspect_compute_plan(dst_mlmodelc)
-                if int(plan_stats["cpu_ops"]) != 0 or int(plan_stats["gpu_ops"]) != 0:
+                if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
                     raise RuntimeError(
                         f"ANE offload gate FAILED on {stem}: cpu_ops={plan_stats['cpu_ops']}, "
                         f"gpu_ops={plan_stats['gpu_ops']}, non_ane={plan_stats['non_ane_ops'][:5]}"
@@ -1988,7 +2014,10 @@ def main() -> None:
     if args.print_plan:
         payload = {
             "variant": args.variant,
-            "stages": plan_cohere_ane_stages(cfg),
+            "stages": [
+                {"name": f"encoder_s{i}", "layer_start": lo, "layer_end": hi, "outputs": ["enc_final"]}
+                for i, (lo, hi) in enumerate(plan_runtime_ane_stages(cfg))
+            ],
             "footprint_bytes": estimate_bundle_footprint_bytes(cfg, decoder_tier=PrecisionTier.Q8_CHANNEL),
             "classify_sample": {
                 k: [r.value, t.value]

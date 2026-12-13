@@ -95,21 +95,18 @@ def _sha256_file(path: Path) -> str:
 
 
 def _infer_precision(bundle_dir: Path, precision: str | None) -> str:
+    evidence = set()
     if precision is not None:
-        if precision not in ("q4", "q8"):
-            raise ValueError(f"precision must be 'q4' or 'q8', got {precision!r}")
-        return precision
-    name = bundle_dir.name
-    if name == "coreml_q8":
-        return "q8"
-    if name == "coreml_q4":
-        return "q4"
+        evidence.add(precision)
+    if bundle_dir.name in ("coreml_q8", "coreml_q4"):
+        evidence.add(bundle_dir.name.removeprefix("coreml_"))
     plan_path = bundle_dir / "plan_report.json"
     if plan_path.is_file():
-        report = json.loads(plan_path.read_text(encoding="utf-8"))
-        rep_prec = report.get("precision")
-        if rep_prec in ("q4", "q8"):
-            return str(rep_prec)
+        evidence.add(load_strict_json_object(plan_path).get("precision"))
+    if evidence:
+        if len(evidence) != 1 or not evidence <= {"q4", "q8"}:
+            raise ValueError(f"Invalid or conflicting precision evidence in {bundle_dir}: {evidence}")
+        return evidence.pop()
     raise ValueError(
         f"cannot infer precision from {bundle_dir}; pass precision='q4' or 'q8' explicitly"
     )
@@ -334,6 +331,12 @@ def verify_cohere_bundle_manifest(
     if untracked:
         raise ValueError(f"untracked files present in bundle {root}: {untracked[:5]}")
 
+    _infer_precision(root, prec)
+    layout, actual_stages, actual_buckets = _detect_encoder_topology(root)
+    if data.get("model_type") != "cohere_asr_v2" or data.get("encoder_layout") != layout:
+        raise ValueError("Invalid model_type or encoder_layout")
+    if stages != actual_stages or data.get("buckets") != actual_buckets:
+        raise ValueError("Manifest stages or buckets disagree with compiled encoder topology")
     return data
 
 
@@ -446,7 +449,8 @@ def render_cohere_hf_model_card(
         "ane-dictate download --model cohere-nano\n"
         "```\n\n"
         "## Measured Hardware Benchmarks (2026-12-11)\n\n"
-        "All numbers below were measured on real Apple silicon hardware via `ane-dictate` "
+        "Historical measurements, not verification of the artifacts in this release. "
+        "Measured on Apple silicon via `ane-dictate` "
         "(`bench/latency.py` warm medians on `short_en` `5.6 s` / `long_en` `17.9 s`, and "
         "`ane-weights eval quality --snr-sweep` 67-clip SNR-sweep across `N = 1,301` reference words, "
         "`0` non-speech insertions, `0%` GPU):\n\n"

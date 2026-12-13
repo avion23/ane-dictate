@@ -26,7 +26,8 @@ def _make_synthetic_staged_bundle(bundle_dir: Path, *, stages: int = 3) -> Path:
     bundle_dir.mkdir(parents=True, exist_ok=True)
     (bundle_dir / "cpu_head.safetensors").write_bytes(b"head-bytes-payload")
     (bundle_dir / "cohere_vocab.json").write_text('{"model_type":"cohere_asr_v2","pieces":["a"]}\n', encoding="utf-8")
-    (bundle_dir / "plan_report.json").write_text('{"precision":"q8"}\n', encoding="utf-8")
+    precision = "q4" if bundle_dir.name == "coreml_q4" else "q8"
+    (bundle_dir / "plan_report.json").write_text(json.dumps({"precision": precision}), encoding="utf-8")
     for s in range(stages):
         sdir = bundle_dir / f"encoder_s{s}_t112.mlmodelc"
         (sdir / "weights").mkdir(parents=True, exist_ok=True)
@@ -247,3 +248,13 @@ def test_prepare_hf_artifacts_and_apache2_model_card_cli(tmp_path: Path) -> None
     res = prepare_cohere_hf_artifacts(q8_dir=q8_dir, q4_dir=q4_dir, nano_q4_dir=nano_dir)
     assert set(res["bundles"]) == {"coreml_q8", "coreml_q4", "nano/coreml_q4"}
     assert "Apache License 2.0" in render_cohere_hf_model_card(res["manifests"])
+
+
+def test_manifest_labels_must_match_artifacts(tmp_path: Path) -> None:
+    root = _make_synthetic_nano_bundle(tmp_path / 'coreml_q4')
+    with pytest.raises(ValueError, match='precision'):
+        build_cohere_bundle_manifest(root, precision='q8')
+    manifest = build_cohere_bundle_manifest(root)
+    for change in ({'buckets': [112, 113]}, {'encoder_layout': 'invalid'}, {'model_type': 'other'}):
+        with pytest.raises(ValueError):
+            verify_cohere_bundle_manifest(root, {**manifest, **change})

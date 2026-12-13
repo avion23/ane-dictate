@@ -960,8 +960,9 @@ def collect_disjointness_violations(
 def _load_human_texts(human_manifest: pathlib.Path | None) -> list[str]:
     if human_manifest is None or not human_manifest.is_file():
         return []
-    entries = json.loads(human_manifest.read_text(encoding="utf-8"))
-    return [e["ref"] for e in entries if isinstance(e, dict) and "ref" in e]
+    from ane_weights.gptq import manifest_rows
+
+    return [entry.get("ref", entry.get("text", "")) for entry in manifest_rows(human_manifest)]
 
 
 def verify_all_splits_disjoint(human_manifest: pathlib.Path | None = None) -> None:

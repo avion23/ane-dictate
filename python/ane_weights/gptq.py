@@ -17,7 +17,7 @@ from scipy.linalg import solve_triangular
 from scipy.signal import resample_poly
 
 from ane_weights.acoustics import AcousticCondition, apply_condition, condition_for_index
-from ane_weights.audio import installed_say_voices, read_wav_f32, synthesize_say
+from ane_weights.audio import installed_say_voices, read_wav_f32, synthesize_say, write_wav_f32
 from ane_weights.policy import FP16_MAX, Q8_FP16_SCALE_FLOOR, Q8_INT8_MAX
 from ane_weights.types import RATE
 
@@ -256,16 +256,18 @@ def generate_calibration_clips(
                     )
             raw.append(np.asarray(synth(text, wav_path, voice, rate), dtype=np.float32))
 
-    if calib_dir is not None:
-        calib_dir.mkdir(parents=True, exist_ok=True)
-        _run(calib_dir)
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            _run(Path(tmp))
-    return [
+    with tempfile.TemporaryDirectory() as tmp:
+        _run(Path(tmp))
+    clips = [
         _disturb_clip(rng, clip, idx, [other for j, other in enumerate(raw) if j != idx])
         for idx, clip in enumerate(raw)
     ]
+    if calib_dir is not None:
+        for idx, clip in enumerate(clips):
+            path = calib_dir / f"calib_{idx:02d}.wav"
+            write_wav_f32(path, clip)
+            clips[idx] = read_wav_f32(path)
+    return clips
 
 
 def read_audio_16k_f32(path: str | Path) -> np.ndarray:
@@ -302,19 +304,23 @@ def read_audio_16k_f32(path: str | Path) -> np.ndarray:
     return np.ascontiguousarray(samples, dtype=np.float32)
 
 
-def resolve_manifest_wav_paths(manifest_path: Path) -> list[Path]:
-    """Parses a JSON or JSONL corpus manifest and resolves audio WAV paths."""
+def manifest_rows(manifest_path: Path) -> list[dict[str, Any]]:
+    """Canonical JSON/JSONL rows shared by calibration and split auditing."""
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing manifest file: {manifest_path}")
     text = manifest_path.read_text(encoding="utf-8").strip()
     if not text:
         raise ValueError(f"{manifest_path}: empty manifest")
+    split = None
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
         entries = [json.loads(line) for line in text.splitlines() if line.strip()]
     else:
-        if isinstance(parsed, dict):
+        if isinstance(parsed, dict) and manifest_path.suffix == ".jsonl":
+            entries = [parsed]
+        elif isinstance(parsed, dict):
+            split = parsed.get("split")
             for key in ("clips", "items", "entries", "samples", "data", "utterances"):
                 if isinstance(parsed.get(key), list):
                     entries = parsed[key]
@@ -326,25 +332,34 @@ def resolve_manifest_wav_paths(manifest_path: Path) -> list[Path]:
         else:
             raise ValueError(f"{manifest_path}: expected JSON list or dict wrapper")
 
-    base_dir = manifest_path.parent
-    wav_paths: list[Path] = []
+    rows = []
     for idx, entry in enumerate(entries):
         if isinstance(entry, str):
-            raw_wav = entry
-        elif isinstance(entry, dict):
-            raw_wav = None
-            for k in ("wav", "audio", "path", "file", "wav_path", "audio_path"):
-                if entry.get(k):
-                    raw_wav = str(entry[k])
-                    break
-            if raw_wav is None:
-                raise ValueError(f"{manifest_path}: entry {idx} missing audio path key")
-        else:
-            raise ValueError(f"{manifest_path}: entry {idx} has unsupported type {type(entry).__name__}")
-        p = Path(raw_wav)
-        if not p.is_absolute():
-            rel = base_dir / p
-            p = rel if rel.exists() else p
+            entry = {"wav": entry}
+        if not isinstance(entry, dict):
+            raise ValueError(f"{manifest_path}: entry {idx} must be an object or WAV path")
+        row: dict[str, Any] = dict(entry)
+        if split is not None:
+            if row.setdefault("split", split) != split:
+                raise ValueError(f"{manifest_path}: conflicting split for entry {idx}")
+        for key in ("wav", "audio", "path", "file", "wav_path", "audio_path"):
+            if entry.get(key):
+                row["wav"] = manifest_path.parent / entry[key]
+                break
+        rows.append(row)
+    return rows
+
+
+def resolve_manifest_wav_paths(manifest_path: Path) -> list[Path]:
+    """Resolve WAVs only against the manifest, never the caller's working directory."""
+    wav_paths: list[Path] = []
+    for idx, entry in enumerate(manifest_rows(manifest_path)):
+        split = str(entry.get("split", "")).lower().strip()
+        if split.startswith(("eval", "test", "dev", "valid", "heldout", "held-out")):
+            raise ValueError(f"{manifest_path}: refusing calibration on held-out split {split!r}")
+        p = entry.get("wav")
+        if not p:
+            raise ValueError(f"{manifest_path}: entry {idx} missing audio path key")
         if not p.is_file():
             raise FileNotFoundError(f"{manifest_path}: missing referenced WAV {p}")
         wav_paths.append(p)
@@ -574,7 +589,7 @@ def weighted_kmeans_1d_fp16(
     n_centroids: int = 16,
     n_iter: int = 20,
 ) -> np.ndarray:
-    """Computes Hessian-weighted 1D optimal k-means centroids quantized to unique FP16 values."""
+    """Computes Hessian-weighted 1D Lloyd k-means centroids quantized to unique FP16 values."""
     if n_centroids < 1:
         raise ValueError(f"n_centroids must be >= 1, got {n_centroids}")
     if n_iter < 0:
@@ -588,6 +603,8 @@ def weighted_kmeans_1d_fp16(
         raise ValueError("values_2d contains non-finite entries")
 
     cw_raw = np.asarray(col_weights, dtype=np.float64)
+    if vals_arr.ndim != 2 or cw_raw.shape != (vals_arr.shape[1],):
+        raise ValueError(f"Expected one col_weights entry per column, got {cw_raw.shape} for {vals_arr.shape}")
     if not np.all(np.isfinite(cw_raw)):
         raise ValueError("col_weights contains non-finite entries")
     if np.any(cw_raw < 0.0):
@@ -689,6 +706,8 @@ def gptq_quantize_matrix(
     w_raw = np.asarray(w_f32, dtype=np.float64)
     if not np.all(np.isfinite(w_raw)):
         raise ValueError("Weight matrix contains non-finite entries")
+    if np.any(np.abs(w_raw) > FP16_MAX):
+        raise ValueError("Weight matrix exceeds FP16 range")
     if w_raw.ndim == 0:
         raise ValueError("Expected weight matrix with ndim >= 1")
     w_orig = np.array(w_raw, dtype=np.float64, copy=True).reshape(orig_shape[0], -1)
@@ -696,6 +715,10 @@ def gptq_quantize_matrix(
     out_c, in_c = w.shape
     if out_c == 0 or in_c == 0:
         return np.asarray(w_f32, dtype=np.float32).copy()
+    if mode == "q4" and out_c % group_size:
+        raise ValueError(f"out_c={out_c} must be divisible by group_size={group_size}")
+    if mode == "q4" and n_centroids > 16:
+        raise ValueError("Q4 LUTs support at most 16 centroids")
     if hessian.shape != (in_c, in_c):
         raise ValueError(f"Expected Hessian shape {(in_c, in_c)}, got {hessian.shape}")
 
@@ -703,7 +726,6 @@ def gptq_quantize_matrix(
     u_diag = np.diag(u_inv)
     u_diag_max = float(np.max(u_diag)) if u_diag.size else 0.0
     dk_floor = max(u_diag_max * 1e-12, 1e-300)
-    q_out = np.empty_like(w)
 
     def _run_q4_even_pass(w_in: np.ndarray, c_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         w_work = w_in.copy()
@@ -746,52 +768,38 @@ def gptq_quantize_matrix(
         h_diag = np.diag(hessian).astype(np.float64)
         h_diag_max = float(np.max(h_diag)) if h_diag.size else 0.0
         col_importance = np.maximum(h_diag / h_diag_max, 1e-12) if h_diag_max > 0.0 else np.ones(in_c, dtype=np.float64)
-        groups: list[tuple[int, int, np.ndarray]] = []
-        even_groups = (out_c % group_size) == 0
-        c_mat = np.empty((out_c // group_size, n_centroids), dtype=np.float64) if even_groups else None
+        c_mat = np.empty((out_c // group_size, n_centroids), dtype=np.float64)
         for g_idx, r0 in enumerate(range(0, out_c, group_size)):
-            r1 = min(r0 + group_size, out_c)
-            cents = weighted_kmeans_1d_fp16(
-                w[r0:r1, :],
-                col_importance,
-                n_centroids=n_centroids,
-            )
-            if even_groups and c_mat is not None:
-                if cents.size < n_centroids:
-                    pad_val = cents[-1] if cents.size > 0 else 0.0
-                    c_mat[g_idx] = np.pad(cents, (0, n_centroids - cents.size), constant_values=pad_val)
-                else:
-                    c_mat[g_idx] = cents[:n_centroids]
+            cents = weighted_kmeans_1d_fp16(w[r0:r0 + group_size], col_importance, n_centroids=n_centroids)
+            c_mat[g_idx] = np.pad(cents, (0, n_centroids - cents.size), mode="edge")
+        q_pass1, u_targets = _run_q4_even_pass(w_orig, c_mat)
+        # Pass 2: alternating Lloyd-Max refit on Cholesky-compensated targets weighted by 1 / d_k^2,
+        # accepted per 32-row group strictly when exact Hessian distortion tr((W - Q) H (W - Q)^T) drops.
+        u_norm = u_diag / max(u_diag_max, 1e-300)
+        inv_d2 = 1.0 / (np.maximum(u_norm, 1e-6) ** 2)
+        inv_d2 = inv_d2 / max(float(np.mean(inv_d2)), 1e-12)
+        c_mat2 = np.empty_like(c_mat)
+        for g_idx, r0 in enumerate(range(0, out_c, group_size)):
+            r1 = r0 + group_size
+            cents2 = weighted_kmeans_1d_fp16(u_targets[r0:r1, :], inv_d2, n_centroids=n_centroids)
+            if cents2.size < n_centroids:
+                pad_val = cents2[-1] if cents2.size > 0 else 0.0
+                c_mat2[g_idx] = np.pad(cents2, (0, n_centroids - cents2.size), constant_values=pad_val)
             else:
-                groups.append((r0, r1, cents))
-        if even_groups and c_mat is not None:
-            q_pass1, u_targets = _run_q4_even_pass(w_orig, c_mat)
-            # Pass 2: alternating Lloyd-Max refit on Cholesky-compensated targets weighted by 1 / d_k^2,
-            # accepted per 32-row group strictly when exact Hessian distortion tr((W - Q) H (W - Q)^T) drops.
-            u_norm = u_diag / max(u_diag_max, 1e-300)
-            inv_d2 = 1.0 / (np.maximum(u_norm, 1e-6) ** 2)
-            inv_d2 = inv_d2 / max(float(np.mean(inv_d2)), 1e-12)
-            c_mat2 = np.empty_like(c_mat)
-            for g_idx, r0 in enumerate(range(0, out_c, group_size)):
-                r1 = r0 + group_size
-                cents2 = weighted_kmeans_1d_fp16(u_targets[r0:r1, :], inv_d2, n_centroids=n_centroids)
-                if cents2.size < n_centroids:
-                    pad_val = cents2[-1] if cents2.size > 0 else 0.0
-                    c_mat2[g_idx] = np.pad(cents2, (0, n_centroids - cents2.size), constant_values=pad_val)
-                else:
-                    c_mat2[g_idx] = cents2[:n_centroids]
-            q_pass2, _ = _run_q4_even_pass(w_orig, c_mat2)
-            diff1 = w_orig - np.clip(q_pass1, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
-            diff2 = w_orig - np.clip(q_pass2, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
-            loss1 = np.sum((diff1 @ hessian) * diff1, axis=1).reshape(-1, group_size).sum(axis=1)
-            loss2 = np.sum((diff2 @ hessian) * diff2, axis=1).reshape(-1, group_size).sum(axis=1)
-            use2 = (loss2 < loss1)[:, None, None]
-            q_best = np.where(use2, q_pass2.reshape(-1, group_size, in_c), q_pass1.reshape(-1, group_size, in_c))
-            out_f16 = np.clip(q_best.reshape(out_c, in_c), -FP16_MAX, FP16_MAX).astype(np.float16)
-            return out_f16.astype(np.float32).reshape(orig_shape)
+                c_mat2[g_idx] = cents2[:n_centroids]
+        q_pass2, _ = _run_q4_even_pass(w_orig, c_mat2)
+        diff1 = w_orig - np.clip(q_pass1, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
+        diff2 = w_orig - np.clip(q_pass2, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
+        loss1 = np.sum((diff1 @ hessian) * diff1, axis=1).reshape(-1, group_size).sum(axis=1)
+        loss2 = np.sum((diff2 @ hessian) * diff2, axis=1).reshape(-1, group_size).sum(axis=1)
+        use2 = (loss2 < loss1)[:, None, None]
+        q_best = np.where(use2, q_pass2.reshape(-1, group_size, in_c), q_pass1.reshape(-1, group_size, in_c))
+        out_f16 = np.clip(q_best.reshape(out_c, in_c), -FP16_MAX, FP16_MAX).astype(np.float16)
+        return out_f16.astype(np.float32).reshape(orig_shape)
     else:
         raise ValueError(f"unsupported GPTQ mode: {mode}")
 
+    q_out = np.empty_like(w)
     for i1 in range(0, in_c, blocksize):
         i2 = min(i1 + blocksize, in_c)
         count = i2 - i1
@@ -803,16 +811,9 @@ def gptq_quantize_matrix(
         for k in range(count):
             col = w1[:, k]
             d = max(float(u1[k, k]), dk_floor)
-            if mode == "q8":
-                q_col = np.clip(np.rint(col * inv_scales), -Q8_INT8_MAX, Q8_INT8_MAX) * scales
-                pinned = pin_rows[pin_starts[i1 + k] : pin_starts[i1 + k + 1]]
-                q_col[pinned] = peak_q[pinned]
-            else:
-                q_col = np.empty_like(col)
-                for r0, r1, cents in groups:
-                    sub = col[r0:r1]
-                    c_idx = np.argmin(np.abs(sub[:, None] - cents[None, :]), axis=1)
-                    q_col[r0:r1] = cents[c_idx]
+            q_col = np.clip(np.rint(col * inv_scales), -Q8_INT8_MAX, Q8_INT8_MAX) * scales
+            pinned = pin_rows[pin_starts[i1 + k] : pin_starts[i1 + k + 1]]
+            q_col[pinned] = peak_q[pinned]
             q1[:, k] = q_col
             err_k = (col - q_col) / d
             err1[:, k] = err_k
@@ -890,7 +891,7 @@ def gptq_bias_correction(
     if not (np.all(np.isfinite(w0)) and np.all(np.isfinite(wq)) and np.all(np.isfinite(b)) and np.all(np.isfinite(mu))):
         raise ValueError("Non-finite inputs to gptq_bias_correction")
     b_hat = b + ((w0 - wq) / float(weight_scale)) @ mu
-    if not np.all(np.isfinite(b_hat)):
+    if not np.all(np.isfinite(b_hat)) or np.any(np.abs(b_hat) > np.finfo(np.float32).max):
         raise ValueError("gptq_bias_correction produced non-finite bias")
     return b_hat.astype(np.float32)
 
@@ -909,6 +910,7 @@ __all__ = [
     "gptq_bias_correction",
     "gptq_quantize_matrix",
     "load_calibration_clips",
+    "manifest_rows",
     "read_audio_16k_f32",
     "resolve_manifest_wav_paths",
     "weighted_kmeans_1d_fp16",

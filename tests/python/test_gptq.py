@@ -233,3 +233,53 @@ def test_load_calibration_clips_and_read_audio_16k_f32(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         load_calibration_clips(calib_dir=tmp_path / "missing_dir", allow_tts_synthesis=False)
+
+
+def test_gptq_rejects_unexportable_groups_and_unrepresentable_bias() -> None:
+    with pytest.raises(ValueError, match='divisible'):
+        gptq_quantize_matrix(np.ones((33, 2)), np.eye(2), 'q4')
+    with pytest.raises(ValueError, match='16'):
+        gptq_quantize_matrix(np.ones((32, 2)), np.eye(2), 'q4', n_centroids=17)
+    with pytest.raises(ValueError, match='col_weights'):
+        weighted_kmeans_1d_fp16(np.ones((2, 3)), np.ones(1))
+    with pytest.raises(ValueError, match='bias'):
+        gptq_bias_correction(np.array([[1e20]]), np.zeros((1, 1)), np.zeros(1), np.array([1e20]))
+
+
+def test_moment_psd_rejection_is_unit_independent() -> None:
+    from ane_weights.cohere.healing import solve_moment_gptq_w4
+
+    for scale in (1, 1e-14):
+        with pytest.raises(ValueError, match='indefinite'):
+            solve_moment_gptq_w4(np.ones((32, 2)), scale * np.diag([1., -.5]))
+
+
+def test_calibration_replay_cwd_and_truncation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ane_weights.gptq import generate_calibration_clips
+
+    src = np.linspace(-.1, .1, 16000, dtype=np.float32)
+    root = tmp_path / 'clips'
+    first = generate_calibration_clips(root, num_clips=2, synthesizer=lambda *_: src)
+    for generated, reloaded in zip(first, load_calibration_clips(root), strict=True):
+        np.testing.assert_array_equal(generated, reloaded)
+    monkeypatch.chdir(tmp_path)
+    wav = tmp_path / 'elsewhere.wav'
+    write_wav_f32(wav, src)
+    manifest = root / 'manifest.json'
+    manifest.write_text(json.dumps([wav.name]))
+    with pytest.raises(FileNotFoundError):
+        load_calibration_clips(manifest)
+    wav.write_bytes(wav.read_bytes()[:-2])
+    with pytest.raises((ValueError, OSError), match='truncated'):
+        read_audio_16k_f32(wav)
+
+
+def test_kl_invariant_to_logit_origin_and_q8_narrowing() -> None:
+    from ane_weights.cohere.healing import teacher_student_kl_loss
+
+    t = np.array([1., 0.])
+    s = t[::-1]
+    kl = teacher_student_kl_loss(t, s, temperature=1)
+    assert teacher_student_kl_loss(t + 1e15, s + 1e15, temperature=1) == pytest.approx(kl)
+    with pytest.raises(ValueError):
+        gptq_quantize_matrix(np.array([[1e10, 1e9]]), np.eye(2), 'q8')

@@ -74,7 +74,13 @@ from ane_weights.mil_audit import (
     parse_mil_program,
     verify_milblob_binding,
 )
-from ane_weights.safetensors_io import read_safetensors_header, sha256_file
+from ane_weights.safetensors_io import (
+    STOCK_SAFETENSORS_NAME,
+    load_fp8_scales_safetensors,
+    read_safetensors_header,
+    resolve_stock_safetensors_path,
+    sha256_file,
+)
 
 CLI_DESCRIPTION = (
     "Repeatable gated Cohere 2.0 (Nano / 2.0B) audit, 3-tier ANE CoreML export, Jetsam & quality/latency promotion"
@@ -342,36 +348,6 @@ class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
         return arr
 
 
-def _load_fp8_scales_safetensors(path: Path) -> dict[str, float]:
-    """Reads scalar activation peaks from `fp8_scales.safetensors` directly via mmap without heavy deps."""
-    if not path.is_file():
-        raise FileNotFoundError(f"fp8_scales file not found: {path}")
-    header, data_offset = read_safetensors_header(path)
-    scales: dict[str, float] = {}
-    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        for key, info in header.items():
-            if key == "__metadata__":
-                continue
-            dtype = str(info["dtype"])
-            s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
-            buf = mm[data_offset + s : data_offset + e]
-            if not buf:
-                continue
-            if dtype == "F32":
-                val = float(np.frombuffer(buf, dtype="<f4", count=1)[0])
-            elif dtype == "F16":
-                val = float(np.frombuffer(buf, dtype="<f2", count=1)[0])
-            elif dtype == "BF16":
-                u16 = np.frombuffer(buf, dtype="<u2", count=1)
-                val = float((u16.astype(np.uint32) << 16).view(np.float32)[0])
-            else:
-                raise ValueError(f"{path}: unsupported fp8_scale dtype {dtype!r} for key {key!r}")
-            if not math.isfinite(val):
-                raise ValueError(f"{path}: non-finite fp8_scale {val} for key {key!r}")
-            scales[key] = val
-    return scales
-
-
 def _config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:
     if vocab.get("model_type") != "cohere_asr_v2":
         raise ValueError(f"Expected cohere_vocab.json model_type 'cohere_asr_v2', got {vocab.get('model_type')!r}")
@@ -416,7 +392,9 @@ def _audit_cohere_cpu_head_v2(
     if not head_path.is_file():
         raise FileNotFoundError(f"Missing {head_path}")
     header, data_offset = read_safetensors_header(head_path)
-    meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
+    meta = header.get("__metadata__")
+    if not isinstance(meta, dict):
+        raise ValueError(f"{head_path}: missing CPU head metadata")
 
     if meta.get("schema_version") != "cohere_cpu_head_v2":
         raise ValueError(
@@ -443,11 +421,24 @@ def _audit_cohere_cpu_head_v2(
         )
 
     # Dtype & shape checks on every tensor in the allowlist.
+    hidden = cfg.dec_hidden
+    q = cfg.dec_q_heads * cfg.dec_head_dim
+    kv = cfg.dec_kv_heads * cfg.dec_head_dim
+    decoder_shapes = {
+        "self.qkv.q": (q + 2 * kv, hidden), "self.o.q": (hidden, q),
+        "cross.q.q": (q, hidden), "cross.kv.q": (2 * kv, cfg.enc_hidden), "cross.o.q": (hidden, q),
+        "ffn.gu.q": (2 * cfg.dec_ffn, hidden), "ffn.down.q": (hidden, cfg.dec_ffn),
+        "self_norm": (hidden,), "cross_norm": (hidden,), "ffn_norm": (hidden,),
+        **{f"{site}.{key}": (cfg.dec_head_dim,) for site in ("self", "cross") for key in ("qn", "kn")},
+    }
     matrix8_bases: set[str] = set()
     for key in sorted(actual_keys):
         info = header[key]
         dtype = str(info["dtype"])
         shape = tuple(int(d) for d in info["shape"])
+        expected_shape = decoder_shapes.get(key.split(".", 2)[-1]) if key.startswith("dec.") else None
+        if expected_shape is not None and shape != expected_shape:
+            raise ValueError(f"{head_path}: {key} shape {shape} != expected {expected_shape}")
         if key.endswith(".q"):
             if dtype != "I8" or len(shape) != 2 or shape[1] % 16 != 0:
                 raise ValueError(f"{head_path}: Matrix8 {key} must be 2D I8 with C%16==0, got {dtype} {shape}")
@@ -554,6 +545,8 @@ def _audit_cohere_cpu_head_v2(
 
     if np.any(special_ids >= cfg.dec_vocab):
         raise ValueError(f"{head_path}: dec.embed_special.ids contains out-of-range id >= {cfg.dec_vocab}")
+    if np.any(special_ids[1:] <= special_ids[:-1]):
+        raise ValueError(f"{head_path}: dec.embed_special.ids must be strictly increasing")
     special_id_set = {int(i) for i in special_ids.tolist()}
     required_override_ids = {
         tok: int(control_ids[tok]) for tok in COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS if tok in control_ids
@@ -816,7 +809,7 @@ def _audit_cohere_mlmodelc_stage(
             if dw_name not in ops_by_name or ops_by_name[dw_name][0] != "conv":
                 raise ValueError(f"{mlmodelc_dir.name}: missing depthwise conv op {dw_name}")
             dw_args = mil_arg_vars(ops_by_name[dw_name][2])
-            dw_w_var = dw_args.get("weight")
+            dw_w_var = dw_args.get("weight", "")
             if dw_w_var not in vars_by_name or vars_by_name[dw_w_var][0] != "const":
                 raise ValueError(
                     f"{mlmodelc_dir.name}: {dw_name} weight must be FP16 const, got "
@@ -842,8 +835,15 @@ def _audit_cohere_mlmodelc_stage(
             if "enc_final_masked" not in ops_by_name or ops_by_name["enc_final_masked"][0] != "mul":
                 raise ValueError(f"{mlmodelc_dir.name}: final stage missing enc_final_masked mul op")
             m_args = mil_arg_vars(ops_by_name["enc_final_masked"][2])
-            if "valid_mask" not in (m_args.get("x"), m_args.get("y")):
+            if {m_args.get("x"), m_args.get("y")} != {"valid_mask", ops_by_name["enc_final_norm_out"][1]}:
                 raise ValueError(f"{mlmodelc_dir.name}: enc_final_masked does not apply valid_mask")
+
+            output = re.search(r"\}\s*->\s*\(\s*(\w+)\s*\)\s*;", mil_text)
+            output_var = output.group(1) if output else None
+            if output_var in vars_by_name and vars_by_name[output_var][0] == "identity":
+                output_var = mil_arg_vars(vars_by_name[output_var][2]).get("x")
+            if output_var != ops_by_name["enc_final_masked"][1]:
+                raise ValueError(f"{mlmodelc_dir.name}: final output bypasses enc_final_masked")
 
         # Eternal Law: zero non-layer constants (RoPE cos_tbl/sin_tbl mul_*_y, norms, biases) may be quantized.
         for var_name, (prod_op, _op_name, prod_args, prod_attrs) in sorted(vars_by_name.items()):
@@ -852,14 +852,8 @@ def _audit_cohere_mlmodelc_stage(
                     f"{mlmodelc_dir.name}: non-layer constant {var_name!r} was quantized via {prod_op!r} "
                     "(RoPE tables and non-layer constants must remain FP16 const)"
                 )
-            for key, (b_dtype, b_shape, b_off) in {**mil_blob_args(prod_args), **mil_blob_args(prod_attrs)}.items():
+            for key, (b_dtype, b_shape, b_off) in mil_blob_args(prod_args + ", " + prod_attrs).items():
                 verify_milblob_binding(records, b_dtype, b_shape, b_off, f"{mlmodelc_dir.name}: {var_name}.{key}")
-            for sm in MIL_SCALAR_RE.finditer(prod_attrs):
-                sdt = (sm.group("tdtype") or sm.group("sdtype") or "").lower()
-                if sdt in ("fp16", "fp32", "fp64") and not math.isfinite(parse_mil_float(sm.group("val"))):
-                    raise ValueError(
-                        f"{mlmodelc_dir.name}: {var_name} has non-finite scalar constant {sm.group('val')!r}"
-                    )
 
     size_bytes = sum(p.stat().st_size for p in mlmodelc_dir.rglob("*") if p.is_file())
     return {
@@ -1039,6 +1033,8 @@ def verify_cohere_bundle(
     t_start = time.time()
     rss = _RssStageTracker(tag="cohere-pipeline:verify", t_start=t_start)
     bundle_path = Path(bundle_dir)
+    if report_json is not None and report_json.resolve().is_relative_to(bundle_path.resolve()):
+        raise ValueError("Verification report must not overlap the audited bundle")
     if not bundle_path.is_dir():
         raise FileNotFoundError(f"Cohere bundle directory not found: {bundle_path}")
     rss.mark("start")
@@ -1046,7 +1042,7 @@ def verify_cohere_bundle(
     vocab_path = bundle_path / "cohere_vocab.json"
     if not vocab_path.is_file():
         raise FileNotFoundError(f"Missing {vocab_path}")
-    vocab = json.loads(vocab_path.read_text(encoding="utf-8"))
+    vocab = load_strict_json_object(vocab_path)
     cfg = _config_from_cohere_vocab(vocab)
     pieces = vocab.get("pieces")
     control_ids = vocab.get("control_ids")
@@ -1055,6 +1051,14 @@ def verify_cohere_bundle(
         raise ValueError(f"{vocab_path}: expected {cfg.dec_vocab} vocab pieces, got {got_len}")
     if not isinstance(control_ids, dict):
         raise ValueError(f"{vocab_path}: missing control_ids mapping")
+
+    for token in (*COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS, "<|nospeech|>", "<|nopnc|>"):
+        tid = control_ids.get(token)
+        if type(tid) is not int or not 0 <= tid < len(pieces) or pieces[tid] != token:
+            raise ValueError(f"{vocab_path}: control token {token!r} fails vocabulary round trip")
+    for key, token in (("eos_id", "<|endoftext|>"), ("nospeech_id", "<|nospeech|>")):
+        if type(vocab.get(key)) is not int or vocab[key] != control_ids[token]:
+            raise ValueError(f"{vocab_path}: {key} does not match {token}")
 
     # 1. cpu_head_v2 allowlist, dtypes, shapes, finiteness, and control-token vitality.
     cpu_head_report = _audit_cohere_cpu_head_v2(bundle_path / "cpu_head.safetensors", cfg, control_ids, pieces)
@@ -1135,7 +1139,7 @@ def verify_cohere_bundle(
             )
         op_fp8_scales: dict[str, float | None] = {}
     else:
-        raw_fp8 = _load_fp8_scales_safetensors(resolved_fp8_path)
+        raw_fp8 = load_fp8_scales_safetensors(resolved_fp8_path)
         op_fp8_scales = resolve_encoder_op_fp8_scales(
             cfg,
             raw_fp8,
@@ -1259,7 +1263,7 @@ def _atomic_promote_dir(staging_bundle: Path, target_bundle: Path) -> None:
     if target_bundle.exists():
         backup = target_bundle.with_name(f".{target_bundle.name}.prev.{os.getpid()}")
         if backup.exists():
-            shutil.rmtree(backup)
+            raise FileExistsError(f"Refusing to overwrite previous promotion backup: {backup}")
         target_bundle.rename(backup)
     try:
         staging_bundle.rename(target_bundle)
@@ -1437,6 +1441,18 @@ def run_cohere_pipeline(
     fsm = CoherePipelineFSM()
     fsm.dispatch(CoherePipelineEvent.START)
     resolved_out = out_dir or (model_dir / f"coreml_{precision}")
+    target = resolved_out.resolve()
+    source = model_dir.resolve()
+    if source.is_relative_to(target) or resolved_out.is_symlink():
+        raise ValueError("Output must not overlap the model root or point through a symlink")
+    if report_json is not None:
+        dest = report_json.resolve()
+        if dest.is_relative_to(target) or dest in (source / STOCK_SAFETENSORS_NAME, source) or (
+            dest.is_relative_to(source) and dest.exists()
+        ):
+            raise ValueError("Report must not overlap the bundle or overwrite model inputs")
+    if 112 not in buckets:
+        raise ValueError("Runtime promotion requires the T112 bucket")
     staging_parent: Path | None = None
 
     report: dict[str, Any] = {
@@ -1453,7 +1469,7 @@ def run_cohere_pipeline(
     try:
         # Step 1: Immutable stock checkpoint gate.
         audit = inspect_cohere_checkpoint(model_dir)
-        if not audit.is_clean_stock and not allow_derived_source:
+        if not allow_derived_source and (not audit.is_clean_stock or audit.checkpoint.name != STOCK_SAFETENSORS_NAME):
             raise ValueError(
                 f"Refusing non-stock source checkpoint {audit.checkpoint} (pass --allow-derived-source to override)"
             )
@@ -1480,7 +1496,7 @@ def run_cohere_pipeline(
                 f"fp8_scales.safetensors not found in {model_dir} "
                 "(required to enforce the ANE Q8 fp8 < 150 MAC law; pass --allow-missing-fp8-scales to opt out)"
             )
-        fp8_scales = _load_fp8_scales_safetensors(fp8_file) if fp8_file.is_file() else {}
+        fp8_scales = load_fp8_scales_safetensors(fp8_file) if fp8_file.is_file() else {}
         pieces, control_ids = _parse_tokenizer_control_ids(model_dir, audit.config)
         with _StreamingSafetensorsF32(audit.checkpoint) as weights:
             emb_w = weights["transf_decoder._decoder.embedding.token_embedding.weight"]
@@ -1534,6 +1550,11 @@ def run_cohere_pipeline(
             precision=precision,
             buckets=buckets,
         )
+        if (
+            resolve_stock_safetensors_path(model_dir) != audit.checkpoint
+            or sha256_file(audit.checkpoint) != audit.sha256
+        ):
+            raise ValueError("Source checkpoint changed during export")
         report["export"] = export_report
         rss.mark("exported")
 
@@ -1543,6 +1564,7 @@ def run_cohere_pipeline(
             fp8_scales_path=fp8_file if fp8_file.is_file() else None,
             precision=precision,
             allow_missing_fp8_scales=allow_missing_fp8_scales,
+            verify_sha256=True,
         )
         rss.mark("bundle_verified")
         fsm.dispatch(CoherePipelineEvent.EXPORT_OK)
@@ -1581,13 +1603,13 @@ def run_cohere_pipeline(
             "trace": list(fsm.snapshot().trace),
         }
         if gates_passed:
-            report["promoted"] = True
-            rss.mark("promoted")
+            rss.mark("ready_to_promote")
             report["rss_hwm"] = rss.summary()
             pipe_report_path = staging_bundle / "cohere_pipeline_report.json"
-            pipe_report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            pipe_report_path.write_text(json.dumps({**report, "promoted": True}, indent=2) + "\n", encoding="utf-8")
             _record_file_in_bundle_manifest(staging_bundle, pipe_report_path)
             _atomic_promote_dir(staging_bundle, resolved_out)
+            report["promoted"] = True
         else:
             rss.mark("rolled_back")
             report["rss_hwm"] = rss.summary()

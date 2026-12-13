@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from safetensors import safe_open
 from safetensors.numpy import load_file, save_file
 
 from ane_weights.types import (
@@ -102,6 +103,39 @@ def read_safetensors_header(path: str | Path) -> tuple[dict[str, Any], int]:
             raise ValueError(f"{p}: safetensors header length {header_len} exceeds file size {file_size}")
         header = json.loads(f.read(header_len).decode("utf-8"))
     return header, 8 + header_len
+
+
+def load_fp8_scales_safetensors(path: Path) -> dict[str, float]:
+    """Reads scalar activation peaks from `fp8_scales.safetensors` from validated safetensors without heavy deps."""
+    if not path.is_file():
+        raise FileNotFoundError(f"fp8_scales file not found: {path}")
+    header, data_offset = read_safetensors_header(path)
+    scales: dict[str, float] = {}
+    with safe_open(path, framework="numpy"), path.open("rb") as f:
+        for key, info in header.items():
+            if key == "__metadata__":
+                continue
+            dtype = str(info["dtype"])
+            s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+            if info["shape"] not in ([], [1]):
+                raise ValueError(f"{path}: expected a scalar fp8_scale for {key!r}")
+            f.seek(data_offset + s)
+            buf = f.read(e - s)
+            if dtype == "F32":
+                val = float(np.frombuffer(buf, dtype="<f4", count=1)[0])
+            elif dtype == "F16":
+                val = float(np.frombuffer(buf, dtype="<f2", count=1)[0])
+            elif dtype == "BF16":
+                u16 = np.frombuffer(buf, dtype="<u2", count=1)
+                val = float((u16.astype(np.uint32) << 16).view(np.float32)[0])
+            else:
+                raise ValueError(f"{path}: unsupported fp8_scale dtype {dtype!r} for key {key!r}")
+            if not math.isfinite(val) or val < 0:
+                raise ValueError(f"{path}: negative or non-finite fp8_scale {val} for key {key!r}")
+            scales[key] = val
+    if not scales:
+        raise ValueError(f"{path}: empty fp8_scales profile")
+    return scales
 
 
 def detect_arch(tensor_names: Iterable[str], requested: Arch | str = Arch.AUTO) -> Arch:
@@ -335,6 +369,7 @@ __all__ = [
     "find_filler_tokens",
     "join_words",
     "link_companion_files",
+    "load_fp8_scales_safetensors",
     "load_safetensors_numpy",
     "load_vocab",
     "read_safetensors_header",

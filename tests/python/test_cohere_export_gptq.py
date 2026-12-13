@@ -703,3 +703,55 @@ def test_open_lazy_safetensors_f32_matches_eager_and_rejects_nonfinite(tmp_path:
     bad_lazy, _ = exporter.open_lazy_safetensors_f32(bad_path)
     with pytest.raises(ValueError, match="Non-finite"):
         _ = bad_lazy["bad"]
+
+
+def test_calibration_chunks_before_standardization_and_checks_f16_inputs() -> None:
+    exp = _load_cohere_exporter()
+    cfg, weights = _make_synthetic_cohere_encoder()
+    rng = np.random.default_rng(98)
+    first = rng.normal(0, .01, size=1280 * 8).astype(np.float32)
+    prefix = exp.extract_cohere_calibration_hidden_states(weights, cfg, [first], max_frames_per_clip=8)
+    both = exp.extract_cohere_calibration_hidden_states(weights, cfg, [np.r_[first, first * 20]], max_frames_per_clip=8)
+    np.testing.assert_array_equal(prefix[0], both[0])
+    np.testing.assert_array_equal(prefix[0], prefix[0].astype(np.float16))
+    with pytest.raises(ValueError, match='FP16'):
+        exp.run_sequential_cohere_gptq_w4(weights, cfg, initial_hidden_states=[np.full_like(prefix[0], 70000)],
+                                          q4_plan={})
+
+
+def test_no_device_evidence_is_not_ane_placement(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    exp = _load_cohere_exporter()
+    ops = [SimpleNamespace(operator_name='conv')]
+    fn = SimpleNamespace(block=SimpleNamespace(operations=ops))
+    plan = SimpleNamespace(model_structure=SimpleNamespace(program=SimpleNamespace(functions={'main': fn})))
+    ct = SimpleNamespace(ComputeUnit=SimpleNamespace(CPU_AND_NE=1),
+                         models=SimpleNamespace(compute_plan=SimpleNamespace(
+                             MLComputePlan=SimpleNamespace(load_from_path=lambda *a, **kw: plan))))
+    monkeypatch.setitem(sys.modules, 'coremltools', ct)
+    for placement in (None, SimpleNamespace(preferred_compute_device=object())):
+        plan.get_compute_device_usage_for_mlprogram_operation = lambda op, p=placement: p
+        with pytest.raises(RuntimeError, match='placement'):
+            exp.inspect_compute_plan(Path('stage.mlmodelc'))
+
+
+def test_print_plan_describes_runtime_chain() -> None:
+    import json
+
+    exp = _load_cohere_exporter()
+    assert exp.__file__ is not None
+    result = subprocess.run([sys.executable, exp.__file__, '--variant', '2b', '--print-plan'],
+                            check=True, capture_output=True, text=True)
+    stages = json.loads(result.stdout)['stages']
+    assert [(s['layer_start'], s['layer_end']) for s in stages] == [(0, 16), (16, 32), (32, 48)]
+    assert all(s['outputs'] == ['enc_final'] for s in stages)
+
+
+def test_ane_rejects_finite_constant_overflow_before_compile() -> None:
+    pytest.importorskip('coremltools')
+    exp = _load_cohere_exporter()
+    cfg, weights = _make_synthetic_cohere_encoder()
+    weights['encoder.layers.0.norm_feed_forward1.weight'][0] = 70000
+    with pytest.raises(ValueError, match='FP16'):
+        exp.build_stage_mil_program(weights, cfg, layer_start=0, layer_end=1, t_frames=4, include_final_norm=False)

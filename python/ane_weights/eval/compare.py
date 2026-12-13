@@ -27,8 +27,6 @@ _SNR_CAT_RE = re.compile(r"^snr_(?P<minus>m)?(?P<db>\d+)db$")
 _PROTECTED_SLICE_NAMES: frozenset[str] = frozenset(
     {"quiet_dropoff", "noisy_snr12_dc", "reverb_rt60_450ms", "clause_pauses_breaths", "severe_noise"}
 )
-_CLUSTER_FIELDS: tuple[str, ...] = ("cluster_id", "source_id", "speaker_id", "speaker")
-_AUDIO_HASH_FIELDS: tuple[str, ...] = ("wav_sha256", "audio_sha256", "audio_hash")
 
 
 def _strip_internal(d: dict[str, Any]) -> dict[str, Any]:
@@ -89,37 +87,21 @@ def _clip_key(item: dict[str, Any]) -> str:
     raise ValueError("Scored item is missing clip identifier ('id', 'name', or 'wav')")
 
 
-def _extract_cluster_id(a: dict[str, Any], b: dict[str, Any], clip_key: str) -> str:
-    """Resolves shared speaker/source/cluster identifier for correlated utterance aggregation."""
-    for field in _CLUSTER_FIELDS:
-        va = a.get(field)
-        vb = b.get(field)
-        sa = str(va).strip() if va is not None and str(va).strip() else None
-        sb = str(vb).strip() if vb is not None and str(vb).strip() else None
-        if sa is not None and sb is not None and sa != sb:
-            raise ValueError(f"Cluster identifier mismatch for {clip_key!r} ({field}): {sa!r} vs {sb!r}")
-        if sa is not None or sb is not None:
-            return f"{field}:{sa or sb}"
-    return clip_key
-
-
 def _clip_lags_ms(row: dict[str, Any], clip_key: str, side: str) -> list[float] | None:
-    """Extracts finite per-word/commit or clip-mean live latencies, or None when unmeasured."""
+    """A percentile of clip means is not the percentile of word lags."""
     for field in ("commit_lags_ms", "word_lags_ms"):
-        if field in row:
-            raw = row[field]
-            if isinstance(raw, list):
-                vals = [float(x) for x in raw if x is not None]
-                if not vals:
-                    return None
-                if not all(math.isfinite(x) for x in vals):
-                    raise ValueError(f"Non-finite latency value in {side} {clip_key!r} ({field})")
-                return vals
-    if row.get("mean_commit_lag_ms") is not None:
-        v = float(row["mean_commit_lag_ms"])
-        if not math.isfinite(v):
-            raise ValueError(f"Non-finite mean_commit_lag_ms in {side} {clip_key!r}")
-        return [v]
+        raw = row.get(field)
+        if raw is None:
+            continue
+        if not isinstance(raw, list):
+            raise ValueError(f"Expected word lag list in {side} {clip_key!r} ({field})")
+        vals = [float(x) for x in raw if x is not None]
+        if not all(math.isfinite(x) for x in vals):
+            raise ValueError(f"Non-finite latency value in {side} {clip_key!r} ({field})")
+        if vals:
+            return vals
+    if any(row.get(key) is not None for key in ("mean_commit_lag_ms", "p90_commit_lag_ms")):
+        raise ValueError(f"Paired p90 requires word lags, not clip summaries in {side} {clip_key!r}")
     return None
 
 
@@ -182,8 +164,10 @@ _REFRESHED_SCORE_KEYS: tuple[str, ...] = (
 
 def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     """Re-scores a row through canonical diacritic-preserving `asr_metrics.score_row(..., language=)`."""
-    ref_text = str(item.get("ref", ""))
-    hyp_text = str(item.get("hyp", item.get("text", "")))
+    ref_text = item.get("ref")
+    hyp_text = item.get("hyp", item.get("text"))
+    if not isinstance(ref_text, str) or not isinstance(hyp_text, str):
+        raise ValueError("Every clip requires string ref and hyp/text; use an explicit empty string for silence")
     lang = am.resolve_item_language(item)
     score_item = {
         "category": item.get("category", "uncategorized"),
@@ -203,29 +187,36 @@ def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     return {**item, **{k: scored[k] for k in _REFRESHED_SCORE_KEYS}}
 
 
-def _calibration_from_items(items: list[dict[str, Any]]) -> dict[str, Any]:
+def _calibration_from_items(items: list[dict[str, Any]]) -> tuple[dict[str, Any], set[int]]:
     confs: list[float] = []
     hits: list[bool] = []
-    has_word_level = False
-    for it in items:
-        wc = it.get("scored_word_confs")
-        wh = it.get("scored_word_hits")
-        if isinstance(wc, list) and isinstance(wh, list) and len(wc) == len(wh) and wc:
-            has_word_level = True
-            confs.extend(float(c) for c in wc)
-            hits.extend(bool(h) for h in wh)
-    if has_word_level:
-        return st.calibration_diagnostics(confs, hits)
-
-    pooled = [[0.0, 0.0, 0.0] for _ in range(am.CALIBRATION_BINS)]
-    any_bins = False
-    for it in items:
-        for cell, add in zip(pooled, it.get("calibration_bins") or (), strict=False):
-            any_bins = True
-            cell[0] += float(add[0])
-            cell[1] += float(add[1])
-            cell[2] += float(add[2])
-    return st.calibration_diagnostics_from_bins(pooled) if any_bins else {"n_words": 0, "ece": None}
+    measured: set[int] = set()
+    legacy = np.zeros((am.CALIBRATION_BINS, 3))
+    for i, it in enumerate(items):
+        wc, wh = it.get("scored_word_confs"), it.get("scored_word_hits")
+        if wc is not None or wh is not None:
+            if not isinstance(wc, list) or not isinstance(wh, list) or len(wc) != len(wh):
+                raise ValueError(f"Invalid word calibration pairs for {_clip_key(it)}")
+            if wc:
+                measured.add(i)
+                confs.extend(wc)
+                hits.extend(wh)
+            continue
+        if it.get("calibration_bins") is not None:
+            bins = np.asarray(it["calibration_bins"], dtype=float)
+            if bins.shape != legacy.shape or not np.isfinite(bins).all() or np.any(bins < 0):
+                raise ValueError(f"Invalid calibration bins for {_clip_key(it)}")
+            if np.any(bins[:, 1:] > bins[:, :1]) or np.any(bins[:, ::2] != np.trunc(bins[:, ::2])):
+                raise ValueError(f"Invalid calibration counts for {_clip_key(it)}")
+            if bins[:, 0].sum():
+                measured.add(i)
+                legacy += bins
+    diagnostics = st.calibration_diagnostics(confs, hits)
+    if legacy.any():
+        # Mixed reports have only bins in common; never drop the legacy clips from ECE.
+        legacy += am.calibration_bins(confs, hits)
+        diagnostics = st.calibration_diagnostics_from_bins(legacy.tolist())
+    return diagnostics, measured
 
 
 def _keyed_items(items: list[dict[str, Any]], label: str) -> dict[str, dict[str, Any]]:
@@ -247,7 +238,7 @@ def _evaluate_protected_slice(
     """Checks a protected slice cleanly: statistical NI when >= 2 clusters, zero-regression when 1 cluster."""
     u_cnt = int(boot_s.get("independent_clusters") or 0)
     delta = boot_s.get("delta")
-    if u_cnt >= 2 and boot_s.get("inference_available"):
+    if u_cnt != 1:
         ni = st.tost_non_inferiority(boot_s, margin=margin, higher_is_better=False, alpha=alpha)
         return bool(ni["passed"]), ni
     ok = delta is not None and float(delta) <= 0.0
@@ -278,6 +269,8 @@ def compare_scored_items(
     max_ece_regression: float = 0.02,
 ) -> dict[str, Any]:
     """Runs the full paired statistical comparison suite across two lists of scored utterances."""
+    if not math.isfinite(max_ece_regression) or max_ece_regression < 0:
+        raise ValueError("max_ece_regression must be finite and non-negative")
     refreshed_a = [_refresh_item_metrics(it) for it in items_a]
     refreshed_b = [_refresh_item_metrics(it) for it in items_b]
     map_a = _keyed_items(refreshed_a, label_a)
@@ -296,15 +289,13 @@ def compare_scored_items(
 
     paired_a = [map_a[k] for k in shared_keys]
     paired_b = [map_b[k] for k in shared_keys]
+    clusters = []
     for key, a, b in zip(shared_keys, paired_a, paired_b, strict=True):
         la = am.resolve_item_language(a).lower()
         lb = am.resolve_item_language(b).lower()
         if la != lb:
             raise ValueError(f"Language mismatch for {key!r}: {la!r} vs {lb!r}")
-        for hk in _AUDIO_HASH_FIELDS:
-            ha, hb = a.get(hk), b.get(hk)
-            if ha and hb and str(ha) != str(hb):
-                raise ValueError(f"Audio hash mismatch for {key!r} ({hk}): {ha!r} vs {hb!r}")
+        clusters.append(am.paired_cluster_id(a, b, key))
         for field in ("ref_words", "norm_ref_words", "open_asr_ref_words"):
             if int(a[field]) != int(b[field]):
                 raise ValueError(
@@ -322,7 +313,7 @@ def compare_scored_items(
     sp_keys = [shared_keys[i] for i in speech_idx]
     sp_a = [paired_a[i] for i in speech_idx]
     sp_b = [paired_b[i] for i in speech_idx]
-    sp_clusters = [_extract_cluster_id(sp_a[i], sp_b[i], sp_keys[i]) for i in range(len(sp_a))]
+    sp_clusters = [clusters[i] for i in speech_idx]
 
     def _arr(rows: list[dict[str, Any]], field: str) -> np.ndarray:
         return np.array([float(r[field]) for r in rows], dtype=np.float64)
@@ -646,15 +637,15 @@ def compare_scored_items(
             failure_reasons.append("aligned_punct_f1_non_inferiority failed")
     punct_ok = True if punct_ni is None else bool(punct_ni["passed"])
 
-    cal_a = _calibration_from_items(sp_a)
-    cal_b = _calibration_from_items(sp_b)
+    cal_a, measured_a = _calibration_from_items(sp_a)
+    cal_b, measured_b = _calibration_from_items(sp_b)
     ece_gate: dict[str, Any] | None = None
     if cal_a.get("ece") is not None:
-        if cal_b.get("ece") is None:
+        if measured_a - measured_b:
             ece_gate = {
                 "passed": False,
                 "ece_a": cal_a["ece"],
-                "ece_b": None,
+                "ece_b": cal_b.get("ece"),
                 "delta": None,
                 "max_regression": float(max_ece_regression),
                 "reason": "candidate missing calibration diagnostics present in baseline",
@@ -748,7 +739,7 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         f"\n=== Paired Statistical Comparison: {report['label_a']} (A) vs {report['label_b']} (B) "
         f"| Speech Clips: {report['speech_clips']} | NonSpeech: {report['nonspeech_clips']} "
         f"| Gate: {'PASS' if report['gate']['passed'] else 'FAIL'} ===",
-        "| Metric | N | A | B | Delta (B - A) | 95% BCa CI | Sign-Flip p |",
+        f"| Metric | N | A | B | Delta (B - A) | {100 * (1 - report['alpha']):g}% BCa CI (p90: percentile) | p |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     metric_labels = (
@@ -807,7 +798,7 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"  [Power & MDE (80% @ alpha={report['alpha']})] Paired Norm-WER MDE = +/-{pa['mde']:.2f} pp "
             f"(SE={pa['se']:.2f} pp, intra-clip design_effect={de.get('design_effect')}x); "
-            f"clips needed for +/-0.25/0.50/1.00 pp: {req.get('0.25')}/{req.get('0.50')}/{req.get('1.00')}"
+            f"clusters needed for +/-0.25/0.50/1.00 pp: {req.get('0.25')}/{req.get('0.50')}/{req.get('1.00')}"
         )
 
     cal_a, cal_b = report["calibration"]["baseline"], report["calibration"]["candidate"]
@@ -816,14 +807,14 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
             f"  [Calibration] ECE: {_f(cal_a.get('ece'), 4)} -> {_f(cal_b.get('ece'), 4)} | "
             f"Brier: {_f(cal_a.get('brier'), 5)} -> {_f(cal_b.get('brier'), 5)} | "
             f"AURC: {_f(cal_a.get('aurc'), 5)} -> {_f(cal_b.get('aurc'), 5)} | "
-            f"tau*(<=2% risk): {cal_b.get('recommended_fast_confidence')} "
+            f"tau*(empirical risk <=2%, pointwise upper bound <=5%): {cal_b.get('recommended_fast_confidence')} "
             f"({cal_b.get('fast_commit_coverage_pct')}% cov)"
         )
 
     if report["slices"]:
         lines.append("  [Slices with Benjamini-Hochberg FDR]")
         lines.append(
-            "  | Slice | Clips | RefW | RawWER A/B | NormWER A | NormWER B | OpenASR A/B | "
+            "  | Slice | Clips | RefW raw/norm/open | RawWER A/B | NormWER A | NormWER B | OpenASR A/B | "
             "Delta | raw p | BH q | Holm p |"
         )
         lines.append("  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
@@ -833,7 +824,8 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
             raw_pair = f"{_f(s.get('wer_a_pct'), 2, '%')}/{_f(s.get('wer_b_pct'), 2, '%')}"
             oasr_pair = f"{_f(s.get('open_asr_wer_a_pct'), 2, '%')}/{_f(s.get('open_asr_wer_b_pct'), 2, '%')}"
             lines.append(
-                f"  | {s['slice']} | {s['n_utterances']} | {s['norm_ref_words']} | {raw_pair} | "
+                f"  | {s['slice']} | {s['n_utterances']} | "
+                f"{s['ref_words']}/{s['norm_ref_words']}/{s['open_asr_ref_words']} | {raw_pair} | "
                 f"{_f(s['norm_wer_a_pct'], 2, '%')} | {_f(s['norm_wer_b_pct'], 2, '%')} | {oasr_pair} | "
                 f"{_sd(s['delta_pct'], 2, '%')} | "
                 f"{_f(s['p_value'], 4)} | {_f(s['bh_q_value'], 4)} | {_f(s['holm_p_value'], 4)} |"

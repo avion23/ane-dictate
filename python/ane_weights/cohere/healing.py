@@ -205,7 +205,7 @@ def solve_moment_gptq_w4(
         raise ValueError("moment matrix eigenvalues are non-finite")
     if max_eig <= 0.0:
         raise ValueError(f"moment matrix has zero or non-positive max eigenvalue: {max_eig}")
-    psd_tol = 1e-10 * float(in_c) * max(max_eig, 1.0)
+    psd_tol = 1e-10 * float(in_c) * max_eig
     if min_eig < -psd_tol:
         raise ValueError(
             f"moment matrix is indefinite (min_eig={min_eig:.3e} < -{psd_tol:.3e}, max_eig={max_eig:.3e})"
@@ -248,7 +248,7 @@ def solve_moment_gptq_w4(
         if not math.isfinite(raw_mse):
             raise ValueError(f"solve_moment_gptq_w4 produced non-finite {label} distortion: {raw_mse}")
         frob2 = float(np.sum(diff * diff) / float(out_c))
-        neg_tol = max(1e-12, 1e-10 * float(in_c) * max(max_eig, 1.0) * max(frob2, 1.0))
+        neg_tol = max(1e-12, 1e-10 * float(in_c) * max_eig * max(frob2, 1.0))
         if raw_mse < -neg_tol:
             raise ValueError(
                 f"solve_moment_gptq_w4 produced materially negative {label} distortion ({raw_mse:.3e} < -{neg_tol:.3e})"
@@ -330,8 +330,12 @@ def teacher_student_kl_loss(
         raise ValueError(f"logits must be non-empty, got shape {t_raw.shape}")
     if not (np.all(np.isfinite(t_raw)) and np.all(np.isfinite(s_raw))):
         raise ValueError("teacher_logits and student_logits must be finite")
-    t_arr = t_raw.reshape(-1, t_raw.shape[-1]) / float(temperature)
-    s_arr = s_raw.reshape(-1, s_raw.shape[-1]) / float(temperature)
+    with np.errstate(over="raise", invalid="raise"):
+        try:
+            t_arr = (t_raw - t_raw.max(axis=-1, keepdims=True)).reshape(-1, t_raw.shape[-1]) / temperature
+            s_arr = (s_raw - s_raw.max(axis=-1, keepdims=True)).reshape(-1, s_raw.shape[-1]) / temperature
+        except FloatingPointError as exc:
+            raise ValueError("Temperature-scaled logits overflowed") from exc
     vocab = t_arr.shape[-1]
     k = min(max(1, top_k), vocab)
     top_idx = np.argpartition(t_arr, -k, axis=-1)[:, -k:]
@@ -340,10 +344,8 @@ def teacher_student_kl_loss(
     s_top = s_arr[rows, top_idx]
 
     # Full-vocabulary partition functions ensure probability escaping to V \ K is strictly penalized.
-    t_max = np.max(t_arr, axis=-1, keepdims=True)
-    t_logZ = t_max + np.log(np.sum(np.exp(t_arr - t_max), axis=-1, keepdims=True))
-    s_max = np.max(s_arr, axis=-1, keepdims=True)
-    s_logZ = s_max + np.log(np.sum(np.exp(s_arr - s_max), axis=-1, keepdims=True))
+    t_logZ = np.log(np.sum(np.exp(t_arr), axis=-1, keepdims=True))
+    s_logZ = np.log(np.sum(np.exp(s_arr), axis=-1, keepdims=True))
 
     log_p_top = t_top - t_logZ
     log_q_top = s_top - s_logZ
@@ -355,16 +357,12 @@ def teacher_student_kl_loss(
         in_top[rows, top_idx] = True
         t_tail = np.where(~in_top, t_arr, -np.inf)
         s_tail = np.where(~in_top, s_arr, -np.inf)
-        t_tail_max = np.max(t_tail, axis=-1, keepdims=True)
-        s_tail_max = np.max(s_tail, axis=-1, keepdims=True)
-        t_tail_sum = np.sum(np.exp(t_tail - np.where(np.isfinite(t_tail_max), t_tail_max, 0.0)), axis=-1, keepdims=True)
-        s_tail_sum = np.sum(np.exp(s_tail - np.where(np.isfinite(s_tail_max), s_tail_max, 0.0)), axis=-1, keepdims=True)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            log_p_tail = (t_tail_max + np.log(t_tail_sum) - t_logZ).reshape(-1)
-            log_q_tail = (s_tail_max + np.log(s_tail_sum) - s_logZ).reshape(-1)
-        p_tail = np.where(np.isfinite(log_p_tail), np.exp(log_p_tail), 0.0)
-        safe_diff = np.where(p_tail > 0.0, log_p_tail - np.where(np.isfinite(log_q_tail), log_q_tail, -1e9), 0.0)
-        kl = kl_top + p_tail * safe_diff
+        log_p_tail = np.logaddexp.reduce(t_tail, axis=-1) - t_logZ[:, 0]
+        log_q_tail = np.logaddexp.reduce(s_tail, axis=-1) - s_logZ[:, 0]
+        kl = kl_top + np.exp(log_p_tail) * (log_p_tail - log_q_tail)
     else:
         kl = kl_top
-    return float(np.mean(kl) * (temperature * temperature))
+    loss = float(np.mean(kl)) * temperature * temperature
+    if not math.isfinite(loss):
+        raise ValueError("Non-finite temperature-scaled KL divergence")
+    return loss

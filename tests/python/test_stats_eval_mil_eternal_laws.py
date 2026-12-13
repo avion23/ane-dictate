@@ -587,3 +587,88 @@ def test_cohere_pipeline_baseline_config_cross_precision_and_homebrew_livecheck(
     assert re.search(r"regex\(/.*\\d", formula_text) is not None
     # Verify CohereConfig import stays sane in test scope
     assert CohereConfig.cohere_nano().enc_layers == 24
+
+
+def test_rescaling_cannot_turn_changes_into_ties_or_collapse_bca() -> None:
+    for unit in (1.0, 1e-14):
+        sf = st.paired_sign_flip_test([unit] * 4)
+        assert sf['n_nonzero'] == 4 and sf['p_value'] == 2 / 16
+        r = st.paired_ratio_bootstrap([0, 0], [1, 1], [1, 2], [1, 1], scale=unit, n_resamples=200)
+        np.testing.assert_allclose(np.array(r['ci_bca']) / unit, [1, 2])
+    with pytest.raises(ValueError):
+        st.paired_ratio_bootstrap([0], [1], [1], [1], scale=np.nan)
+
+
+def test_ni_cannot_promote_below_bootstrap_resolution_or_without_uncertainty() -> None:
+    r = st.paired_ratio_bootstrap([0, 0], [1, 1], [1, 2], [1, 1], scale=1, n_resamples=200)
+    assert not st.tost_non_inferiority(r, margin=3, alpha=0.001)['passed']
+    assert not st.tost_non_inferiority({'delta': 0}, margin=1)['passed']
+    for bad in ({'se': np.nan}, {'se': -1}, {'_boot_sorted': [0, np.inf]}, {'_boot_sorted': [1, 0]},
+                {'se': 0, 'ci_bca': [0, np.nan]}):
+        with pytest.raises(ValueError):
+            st.tost_non_inferiority({'delta': 0, **bad}, margin=1)
+
+
+def test_paired_power_never_silently_becomes_unpaired() -> None:
+    for b, d in (([1, 0], None), (None, [1, 1]), ([0, 0], [1, -1])):
+        with pytest.raises(ValueError):
+            st.minimum_detectable_effect([1, 0], [2, 2], b, d)
+    assert st.minimum_detectable_effect([1, 0], [2, 2], [0, 0], [0, 0])['mde'] is None
+    a, b = ([1, 0, 0], [2, 2, 0]), ([0, 0, 1], [1, 1, 2])
+    assert st.minimum_detectable_effect(*a, *b)['mde'] == pytest.approx(st.minimum_detectable_effect(*b, *a)['mde'])
+
+
+def test_calibration_and_mcnemar_reject_truthy_corruption() -> None:
+    for bad in (np.nan, 'false', 2):
+        with pytest.raises(ValueError):
+            st.exact_mcnemar_test([bad], [True])
+        with pytest.raises(ValueError):
+            st.calibration_diagnostics([0.9], [bad])
+    for kwargs in ({'confidence_level': 0}, {'target_risk': np.nan}):
+        with pytest.raises(ValueError):
+            st.calibration_diagnostics([0.9], [True], **kwargs)
+
+
+def test_compare_requires_actual_text_and_calibration_on_each_measured_clip() -> None:
+    rows = [{'id': str(i), 'ref': 'a', 'hyp': 'a'} for i in range(2)]
+    measured = [dict(row, scored_word_confs=[0.99], scored_word_hits=[True]) for row in rows]
+    report = eval_compare.compare_scored_items(measured, [measured[0], rows[1]], n_resamples=200)
+    assert not report['gate']['passed'] and not report['gate']['ece_gate']['passed']
+    for bad in ({'id': '0', 'ref': 'a'}, {'id': '0', 'hyp': ''}, dict(rows[0], hyp=None),
+                dict(measured[0], scored_word_hits=[])):
+        with pytest.raises(ValueError):
+            eval_compare.compare_scored_items([bad, rows[1]], [bad, rows[1]], n_resamples=200)
+    near = [dict(row, scored_word_confs=[0.96996]) for row in measured]
+    assert not eval_compare.compare_scored_items(measured, near, n_resamples=200)['gate']['passed']
+    identical = eval_compare.compare_scored_items(rows, rows, alpha=.1, n_resamples=200)
+    md = eval_compare.format_comparison_markdown(identical)
+    assert '90% BCa' in md and '95% BCa' not in md
+
+
+@pytest.mark.parametrize('corruption', ['empty', 'path', 'malformed', 'duplicate', 'padding', 'fp16_overflow'])
+def test_mil_cannot_skip_corrupt_bindings(tmp_path: Path, corruption: str) -> None:
+    pt = _load_pipeline_test_module()
+    bundle = pt._make_synthetic_cohere_bundle(tmp_path / 'bundle', precision='q8', buckets=(16,))
+    stage = bundle / 'encoder_t16.mlmodelc'
+    mil = stage / 'model.mil'
+    text = mil.read_text()
+    if corruption == 'empty':
+        mil.write_text('')
+    elif corruption == 'path':
+        mil.write_text(text.replace('weights/weight.bin', 'weights/other.bin', 1))
+    elif corruption == 'malformed':
+        mil.write_text(text.replace('offset = uint64(', 'offset = invalid(', 1))
+    elif corruption == 'duplicate':
+        line = next(line for line in text.splitlines() if 'BLOBFILE' in line)
+        mil.write_text(text.replace(line, line + '\n' + line, 1))
+    elif corruption == 'padding':
+        blob = stage / 'weights' / 'weight.bin'
+        data = bytearray(blob.read_bytes())
+        struct.pack_into('<Q', data, 64 + 24, 4)
+        blob.write_bytes(data)
+    elif corruption == 'fp16_overflow':
+        mil.write_text(text + 'fp16 extra = const()[name = string("extra"), val = fp16(70000)];\n')
+    with pytest.raises(ValueError):
+        audit_coreml_bundle_mil(bundle)
+    with pytest.raises(ValueError):
+        verify_cohere_bundle(bundle, verify_sha256=False)

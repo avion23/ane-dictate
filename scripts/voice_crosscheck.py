@@ -3,7 +3,7 @@
 
 Records your voice on macOS (or ingests existing WAV/M4A/CAF/MP3 clips, e.g. AirDropped from
 iPhone), runs ``eval-stream`` (Cohere 2.0 ``batch`` + ``live``), obtains a strict verbatim
-multilingual ground-truth transcript from Gemini (or an explicit offline ``--ref-text``), scores
+multilingual unverified transcript from Gemini (or an explicit offline ``--ref-text``), scores
 both modes with ``ane_weights.asr_metrics.score_row``, prints concise word-level diffs, and writes
 JSON + Markdown reports under ``data/personal_voice/runs/YYYY-MM-DD_HHMMSS/`` (gitignored).
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -162,6 +163,8 @@ class GeminiResult:
     latency_ms: float
     finish_reason: str | None
     usage_metadata: dict[str, Any] | None
+    model_version: str | None = None
+    response_id: str | None = None
 
 
 def redact_secret(text: str, secret: str | None) -> str:
@@ -549,7 +552,7 @@ def parse_gemini_response(data: Mapping[str, Any]) -> tuple[str, str | None, dic
         raise GeminiError("Gemini candidate[0] is not a JSON object")
 
     finish_reason = first.get("finishReason")
-    if finish_reason is not None and finish_reason not in ("STOP",):
+    if finish_reason != "STOP":
         raise GeminiError(f"Gemini finished abnormally with finishReason={finish_reason!r}")
 
     content = first.get("content")
@@ -562,12 +565,17 @@ def parse_gemini_response(data: Mapping[str, Any]) -> tuple[str, str | None, dic
 
     text_chunks: list[str] = []
     for part in parts:
-        if isinstance(part, Mapping) and not part.get("thought") and isinstance(part.get("text"), str):
-            text_chunks.append(part["text"])
+        if isinstance(part, Mapping) and part.get("thought") is True:
+            continue
+        if not isinstance(part, Mapping) or not isinstance(part.get("text"), str):
+            raise GeminiError("Gemini returned an invalid transcript part")
+        text_chunks.append(part["text"])
+    if not text_chunks:
+        raise GeminiError("Gemini returned no transcript part")
 
     usage = data.get("usageMetadata")
     usage_dict = dict(usage) if isinstance(usage, Mapping) else None
-    return "".join(text_chunks).strip(), str(finish_reason) if finish_reason is not None else None, usage_dict
+    return "".join(text_chunks).strip(), finish_reason, usage_dict
 
 
 def transcribe_with_gemini(
@@ -637,6 +645,8 @@ def transcribe_with_gemini(
         latency_ms=latency_ms,
         finish_reason=finish_reason,
         usage_metadata=usage,
+        model_version=parsed.get("modelVersion"),
+        response_id=parsed.get("responseId"),
     )
 
 
@@ -736,6 +746,8 @@ def parse_eval_stream_rows(
             raise EvalStreamError(f"eval-stream returned unexpected mode {mode_key!r} (expected {expected_modes})")
         if mode_key in by_wav[wav_key]:
             raise EvalStreamError(f"eval-stream returned duplicate ({wav_key!r}, {mode_key!r}) row")
+        if not isinstance(row.get("text"), str):
+            raise EvalStreamError(f"eval-stream missing transcript for {wav_key!r} ({mode_key})")
         by_wav[wav_key][mode_key] = row
 
     for wav_key, mode_map in by_wav.items():
@@ -879,7 +891,7 @@ def choose_score_language(ref_text: str, explicit_lang: str | None) -> str:
     """Resolves the scoring language for `asr_metrics.score_row` (never forcing English ITN on non-English)."""
     if explicit_lang is not None:
         cleaned = explicit_lang.strip().lower()
-        if cleaned and cleaned not in ("auto", "detect"):
+        if cleaned and "," not in cleaned and cleaned not in ("auto", "detect", "multi"):
             return cleaned
     return asr_metrics.detect_norm_language(ref_text)
 
@@ -907,7 +919,10 @@ def score_mode_row(
         "language": language,
         "category": "personal_voice",
     }
-    scored = asr_metrics.score_row(item, dict(row), language=language)
+    try:
+        scored = asr_metrics.score_row(item, dict(row), language=language)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EvalStreamError(f"Invalid eval-stream row: {exc}") from exc
 
     ref_words = asr_metrics.normalize_words(ref_text)
     hyp_words = asr_metrics.normalize_words(str(row.get("text", "")))
@@ -943,10 +958,12 @@ def score_mode_row(
         "duty_pct": _finite_or_none(row.get("duty_pct"), 2),
         "rtfx": rtfx,
         "last_word_lag_ms": _finite_or_none(row.get("last_word_lag_ms"), 1),
-        "mean_commit_lag_ms": _finite_or_none(row.get("mean_commit_lag_ms"), 1),
-        "p90_commit_lag_ms": _finite_or_none(row.get("p90_commit_lag_ms"), 1),
+        "mean_commit_lag_ms": _finite_or_none(scored.get("mean_commit_lag_ms"), 1),
+        "p90_commit_lag_ms": _finite_or_none(scored.get("p90_commit_lag_ms"), 1),
         "eval_count": int(row.get("eval_count", 0)),
-        "word_diff": diff_str,
+        "word_diff": diff_str if diff_ops or ref_text == row["text"] else "(lexical match only)",
+        "question_f1_pct": scored["question_f1_pct"],
+        "aligned_punct_f1_pct": scored["aligned_punct_f1_pct"],
         "diff_ops": diff_ops,
     }
 
@@ -966,17 +983,18 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Backend:** `{meta['backend']}` (`{meta['precision']}`)",
         f"- **Modes:** `{', '.join(meta['modes'])}`",
         f"- **Reference source:** `{meta['reference_source']}`"
-        + (f" (`{meta['gemini_model']}`)" if meta.get("gemini_model") else ""),
+        + (f" (`{meta['gemini_model']}`, unverified; agreement only)" if meta.get("gemini_model") else ""),
         f"- **Clips:** {len(report['clips'])}",
         "",
-        "| Clip | Mode | Lang | N | Raw WER | Norm WER | OpenASR WER | Wall ms | Total ms | Last-Word Lag |",
+        "| Clip | Mode | Lang | N raw/norm/open | Raw WER | Norm WER | OpenASR WER | Wall | Total | Last-Word Lag |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for clip in report["clips"]:
         name = Path(clip["source_path"]).name
         for mode_name, m in clip["modes"].items():
             lines.append(
-                f"| `{name}` | `{mode_name}` | `{m['language']}` | {m['ref_words']} | "
+                f"| `{name}` | `{mode_name}` | `{m['language']}` | "
+                f"{m['ref_words']}/{m.get('norm_ref_words', '?')}/{m.get('open_asr_ref_words', '?')} | "
                 f"{asr_metrics.format_pct(m['wer_pct'])} | {asr_metrics.format_pct(m['norm_wer_pct'])} | "
                 f"{asr_metrics.format_pct(m['open_asr_wer_pct'])} | {_fmt_opt(m['wall_ms'], ' ms', 1)} | "
                 f"{_fmt_opt(m['total_ms'], ' ms', 1)} | {_fmt_opt(m['last_word_lag_ms'], ' ms', 1)} |"
@@ -999,8 +1017,9 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"  - WER (N={m['ref_words']}): raw={asr_metrics.format_pct(m['wer_pct'])} "
                 f"(S={m['sub']}, D={m['del']}, I={m['ins']}), "
-                f"norm={asr_metrics.format_pct(m['norm_wer_pct'])}, "
-                f"open_asr={asr_metrics.format_pct(m['open_asr_wer_pct'])}"
+                f"norm (N={m.get('norm_ref_words', '?')})={asr_metrics.format_pct(m['norm_wer_pct'])}, "
+                f"open_asr (N={m.get('open_asr_ref_words', '?')})={asr_metrics.format_pct(m['open_asr_wer_pct'])}, "
+                f"question F1={asr_metrics.format_pct(m.get('question_f1_pct'))}"
             )
             lines.append(f"  - Diff vs ref: `{m['word_diff']}`")
         if clip.get("batch_vs_live_diff"):
@@ -1196,6 +1215,11 @@ def run_crosscheck(args: argparse.Namespace) -> dict[str, Any]:
 
     with tempfile.TemporaryDirectory(prefix="voice_crosscheck_wav_") as tmp_dir:
         prepared = prepare_audio_clips(raw_paths, Path(tmp_dir))
+        for i, clip in enumerate(prepared):
+            if not clip.converted:
+                snapshot = Path(tmp_dir) / f"{i:03d}.wav"
+                shutil.copyfile(clip.wav_path, snapshot)
+                prepared[i] = PreparedClip(clip.source_path, snapshot, False, inspect_wav(snapshot))
         eval_rows = run_eval_stream(
             binary=Path(args.eval_stream).expanduser(),
             model_dir=model_dir,
@@ -1242,9 +1266,14 @@ def run_crosscheck(args: argparse.Namespace) -> dict[str, Any]:
                 l_words = asr_metrics.normalize_words(scored_modes["live"]["text"])
                 batch_vs_live_diff, _ = format_word_diff(b_words, l_words)
 
+            with clip.wav_path.open("rb") as audio:
+                digest = hashlib.file_digest(audio, "sha256").hexdigest()
             clip_reports.append(
                 {
                     "source_path": str(clip.source_path),
+                    "wav_sha256": digest,
+                    "gemini_model_version": gemini_res.model_version if gemini_res else None,
+                    "gemini_response_id": gemini_res.response_id if gemini_res else None,
                     "converted_for_eval": clip.converted,
                     "sample_rate": clip.metadata.sample_rate,
                     "channels": clip.metadata.channels,
@@ -1267,6 +1296,7 @@ def run_crosscheck(args: argparse.Namespace) -> dict[str, Any]:
             "precision": precision,
             "modes": list(modes),
             "lang_arg": args.lang,
+            "clean_mode": clean_mode,
             "recorder_backend": recorded_backend,
             "reference_source": "gemini" if use_gemini else "offline_ref",
             "gemini_model": args.gemini_model if use_gemini else None,

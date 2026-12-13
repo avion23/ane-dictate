@@ -44,6 +44,13 @@ def _finite_1d(values: Sequence[float] | np.ndarray, name: str) -> np.ndarray:
     return arr
 
 
+def _binary_flags(values: Sequence[bool], name: str) -> np.ndarray:
+    flags = np.asarray(values)
+    if flags.ndim != 1 or flags.dtype.kind not in "biuf" or not np.all((flags == 0) | (flags == 1)):
+        raise ValueError(f"{name}: expected binary outcomes")
+    return flags.astype(bool, copy=False)
+
+
 def _check_alpha(alpha: float) -> float:
     if not (math.isfinite(alpha) and 0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}")
@@ -122,9 +129,9 @@ def paired_sign_flip_test(
 
     obs_sum = float(np.sum(cluster_d))
     obs_abs = abs(obs_sum)
-    nz = cluster_d[np.abs(cluster_d) > 1e-12]
+    nz = cluster_d[cluster_d != 0.0]
     m = int(nz.size)
-    if m == 0 or obs_abs <= 1e-12:
+    if m == 0 or obs_abs == 0.0:
         return {
             "n_utterances": n_total,
             "independent_clusters": n_clusters,
@@ -134,7 +141,7 @@ def paired_sign_flip_test(
             "exact": True,
         }
 
-    tol = max(1e-12, 1e-11 * float(np.sum(np.abs(nz))))
+    tol = 16 * np.finfo(float).eps * float(np.sum(np.abs(nz)))
     thresh = obs_abs - tol
 
     if m <= EXACT_SIGN_FLIP_MAX_NONZERO:
@@ -285,6 +292,8 @@ def paired_ratio_bootstrap(
     any leave-one-out denominator becomes non-positive.
     """
     _check_alpha(alpha)
+    if not math.isfinite(scale) or scale == 0.0:
+        raise ValueError("scale must be finite and non-zero")
     if n_resamples < 200:
         raise ValueError(f"n_resamples must be >= 200, got {n_resamples}")
     na = _finite_1d(num_a, "num_a")
@@ -344,10 +353,10 @@ def paired_ratio_bootstrap(
     else:
         diff = None
         delta_hat = float(scale * (tot_nb / tot_db - tot_na / tot_da))
-    rel_pct = (100.0 * delta_hat / est_a) if abs(est_a) > 1e-12 else None
+    rel_pct = (100.0 * delta_hat / est_a) if est_a != 0.0 else None
 
     r_pool = (tot_na + tot_nb) / (tot_da + tot_db)
-    z_res = (nb - r_pool * db) - (na - r_pool * da)
+    z_res = diff if diff is not None else (nb - r_pool * db) - (na - r_pool * da)
     perm = paired_sign_flip_test(z_res, n_resamples=max(n_resamples, 10000), seed=seed + 1)
 
     if u_cnt < 2:
@@ -374,6 +383,7 @@ def paired_ratio_bootstrap(
         and _is_exact_int_array(da)
         and (same_den or _is_exact_int_array(db))
     )
+    int_counts = None
     if exact_int:
         na_i = np.rint(na).astype(np.int64)
         da_i = np.rint(da).astype(np.int64)
@@ -384,7 +394,7 @@ def paired_ratio_bootstrap(
         obs_nb_i = int(sum(int(v) for v in nb_i))
         obs_db_i = int(sum(int(v) for v in db_i))
         diff_i = nb_i - na_i
-        obs_diff_i = int(sum(int(v) for v in diff_i))
+        int_counts = (na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, diff_i)
 
     sym_tol = 1e-12 * max(abs(est_a) + abs(est_b), abs(delta_hat), 0.0)
     rng = np.random.default_rng(seed)
@@ -405,7 +415,9 @@ def paired_ratio_bootstrap(
                 s_dv = s_da[valid]
                 chunk_d = scale * (s_diff / s_dv)
                 deltas_list.append(chunk_d)
-                if exact_int:
+                if int_counts is not None:
+                    _, da_i, _, _, obs_na_i, obs_da_i, obs_nb_i, _, diff_i = int_counts
+                    obs_diff_i = obs_nb_i - obs_na_i
                     s_d_i = np.sum(diff_i[v_idx], axis=1)
                     s_n_i = np.sum(da_i[v_idx], axis=1)
                     lt_c, eq_c = _exact_int_tie_counts_same_den(s_d_i, s_n_i, obs_diff_i, obs_da_i, scale)
@@ -427,7 +439,8 @@ def paired_ratio_bootstrap(
                 s_dav, s_dbv = s_da[valid], s_db[valid]
                 chunk_d = scale * (s_nb / s_dbv - s_na / s_dav)
                 deltas_list.append(chunk_d)
-                if exact_int:
+                if int_counts is not None:
+                    na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, _ = int_counts
                     lt_c, eq_c = _exact_int_tie_counts_diff_den(
                         np.sum(na_i[v_idx], axis=1),
                         np.sum(da_i[v_idx], axis=1),
@@ -486,7 +499,7 @@ def paired_ratio_bootstrap(
     influence = (u_cnt - 1) * (delta_hat - loo_deltas)
 
     spread = float(boot_sorted[-1] - boot_sorted[0])
-    if spread <= 1e-12:
+    if spread == 0.0:
         z0 = 0.0
         acc = 0.0
         ci_bca = [float(delta_hat), float(delta_hat)]
@@ -495,7 +508,7 @@ def paired_ratio_bootstrap(
         z0 = float(norm.ppf(prop))
         j_diff = float(np.mean(loo_deltas)) - loo_deltas
         max_j = float(np.max(np.abs(j_diff)))
-        if max_j <= 1e-15 * max(1.0, abs(delta_hat)):
+        if max_j <= 1e-15 * abs(delta_hat):
             acc = 0.0
         else:
             u = j_diff / max_j
@@ -547,9 +560,9 @@ def paired_utterance_error_tests(
         wilcoxon_p = 1.0
         wilcoxon_stat = 0.0
     else:
-        res = wilcoxon(diffs, zero_method="wilcox", alternative="two-sided", method="auto")
-        wilcoxon_p = float(res.pvalue)
-        wilcoxon_stat = float(res.statistic)
+        stat, p = wilcoxon(diffs, zero_method="wilcox", alternative="two-sided", method="auto")
+        wilcoxon_p = float(p)
+        wilcoxon_stat = float(stat)
     return {
         "n_utterances": int(ea.size),
         "candidate_better": better_b,
@@ -566,9 +579,9 @@ def exact_mcnemar_test(
     pass_b: Sequence[bool],
 ) -> dict[str, Any]:
     """Exact binomial and Lancaster mid-p McNemar test on paired binary utterance outcomes."""
-    pa = np.asarray(pass_a, dtype=bool)
-    pb = np.asarray(pass_b, dtype=bool)
-    if pa.ndim != 1 or pb.ndim != 1 or pa.size != pb.size:
+    pa = _binary_flags(pass_a, "pass_a")
+    pb = _binary_flags(pass_b, "pass_b")
+    if pa.size != pb.size:
         raise ValueError("pass_a and pass_b must be equal-length 1D boolean sequences")
     n11 = int(np.sum(pa & pb))
     n10 = int(np.sum(pa & ~pb))
@@ -750,7 +763,7 @@ def _bca_ni_upper_bound_and_p(
     if float(np.quantile(boot_sorted, p_min)) >= margin:
         p_ni = 1.0
     elif float(np.quantile(boot_sorted, p_max)) < margin:
-        p_ni = 0.0 if float(boot_sorted[-1] - boot_sorted[0]) <= 1e-12 else (1.0 / float(n + 1))
+        p_ni = 0.0 if boot_sorted[-1] == boot_sorted[0] else (1.0 / float(n + 1))
     else:
         i_ge = int(np.searchsorted(boot_sorted, margin, side="left"))
         if i_ge == 0:
@@ -798,8 +811,21 @@ def tost_non_inferiority(
     ci_avail = (ci_bca[0] is not None and ci_bca[1] is not None) if has_ci_bca else (
         ci_pct[0] is not None and ci_pct[1] is not None if has_ci_pct else True
     )
+    for ci in (ci_bca, ci_pct):
+        if any(v is not None and not math.isfinite(v) for v in ci):
+            raise ValueError("non-finite confidence interval")
+    raw_boot = boot_result.get("_boot_sorted")
+    se_val = boot_result.get("se")
+    if se_val is not None and (not math.isfinite(se_val) or se_val < 0):
+        raise ValueError("se must be finite and non-negative")
+    boot_arr = _finite_1d(raw_boot, "_boot_sorted") if raw_boot is not None else None
+    if boot_arr is not None and np.any(boot_arr[1:] < boot_arr[:-1]):
+        raise ValueError("_boot_sorted must be sorted")
     if (
         boot_result.get("inference_available") is False
+        or (raw_boot is None and se_val is None)
+        or (raw_boot is not None and len(raw_boot) < 2)
+        or (raw_boot is not None and raw_boot[0] != raw_boot[-1] and alpha <= 1 / (len(raw_boot) + 1))
         or (eff_n is not None and int(eff_n) < 2)
         or delta is None
         or not math.isfinite(float(delta))
@@ -816,11 +842,11 @@ def tost_non_inferiority(
             "p_non_inferior": None,
         }
 
-    raw_boot = boot_result.get("_boot_sorted")
-    if isinstance(raw_boot, list) and len(raw_boot) >= 2:
-        boot_arr = np.asarray(raw_boot, dtype=np.float64)
+    if boot_arr is not None:
         bca_params = boot_result.get("_bca_params")
-        if isinstance(bca_params, dict) and "z0" in bca_params and "acc" in bca_params:
+        if bca_params is not None:
+            if not all(math.isfinite(bca_params.get(k, math.nan)) for k in ("z0", "acc")):
+                raise ValueError("invalid BCa parameters")
             z0 = float(bca_params["z0"])
             acc = float(bca_params["acc"])
             method = "bca"
@@ -846,8 +872,7 @@ def tost_non_inferiority(
         }
 
     # Summary-only dict fallback: use normal approximation consistently for BOTH bound and p-value.
-    se_val = boot_result.get("se")
-    if se_val is not None and float(se_val) > 0.0:
+    if se_val is not None and se_val > 0.0:
         se_f = float(se_val)
         z_crit = float(norm.ppf(1.0 - alpha))
         if not higher_is_better:
@@ -857,7 +882,7 @@ def tost_non_inferiority(
         else:
             bound = float(delta) - z_crit * se_f
             passed = bound > -margin
-            p_ni = float(1.0 - norm.cdf((float(delta) + margin) / se_f))
+            p_ni = float(norm.sf((float(delta) + margin) / se_f))
     else:
         bound = float(delta)
         passed = (bound < margin) if not higher_is_better else (bound > -margin)
@@ -896,17 +921,23 @@ def minimum_detectable_effect(
         raise ValueError("num_a and den_a must have equal length")
     if cluster_ids is not None and len(cluster_ids) != na_full.size:
         raise ValueError(f"cluster_ids ({len(cluster_ids)}) must match input length ({na_full.size})")
-    has_b = num_b is not None and den_b is not None
-    if has_b:
+    if (num_b is None) != (den_b is None):
+        raise ValueError("num_b and den_b must be supplied together")
+    if not math.isfinite(scale) or scale <= 0.0 or np.any(da_full < 0):
+        raise ValueError("expected positive finite scale and non-negative denominators")
+    keep = da_full > 0.0
+    nb = db = None
+    if num_b is not None and den_b is not None:
         nb_full = _finite_1d(num_b, "num_b")
         db_full = _finite_1d(den_b, "den_b")
         if nb_full.size != na_full.size or db_full.size != na_full.size:
             raise ValueError("num_b and den_b must match num_a length")
 
-    keep = da_full > 0.0
+        if np.any(db_full < 0):
+            raise ValueError("denominators must be non-negative")
+        keep |= db_full > 0.0
+        nb, db = nb_full[keep], db_full[keep]
     na, da = na_full[keep], da_full[keep]
-    nb = nb_full[keep] if has_b else None
-    db = db_full[keep] if has_b else None
     n_rows = int(na.size)
 
     if cluster_ids is not None and n_rows > 0:
@@ -920,7 +951,7 @@ def minimum_detectable_effect(
 
     u_cnt = int(na.size)
     tot_w = float(np.sum(da))
-    if u_cnt < 2 or tot_w <= 0.0:
+    if u_cnt < 2 or tot_w <= 0.0 or (db is not None and not np.any(db > 0)):
         return {
             "n_utterances": n_rows,
             "independent_clusters": u_cnt,
@@ -937,7 +968,7 @@ def minimum_detectable_effect(
     var_iid_a = p_clip * (1.0 - p_clip) / tot_w
     design_effect = float(var_cluster_a / var_iid_a) if var_iid_a > 0.0 else 1.0
 
-    if nb is not None and db is not None and float(np.sum(db)) > 0.0:
+    if nb is not None and db is not None:
         tot_wb = float(np.sum(db))
         p_b = float(np.sum(nb)) / tot_wb
         z_diff = (nb - p_b * db) / tot_wb - (na - p_a * da) / tot_w
@@ -976,7 +1007,10 @@ def calibration_diagnostics(
     """Proper scoring rules (ECE, MCE, Brier, NLL) + tie-unbiased AURC and exact-boundary fast_confidence tau*."""
     if len(confidences) != len(correct):
         raise ValueError(f"{len(confidences)} confidences for {len(correct)} correctness flags")
-    pairs = [(float(c), bool(ok)) for c, ok in zip(confidences, correct, strict=True) if c is not None]
+    if not 0 <= target_risk <= 1 or not 0 < confidence_level < 1:
+        raise ValueError("target_risk must be in [0, 1] and confidence_level in (0, 1)")
+    flags = _binary_flags(correct, "correct")
+    pairs = [(float(c), ok) for c, ok in zip(confidences, flags, strict=True) if c is not None]
     if not pairs:
         return {
             "n_words": 0,
@@ -1043,7 +1077,7 @@ def calibration_diagnostics(
         if emp_r > target_risk:
             continue
         if err_k == 0:
-            ucb = float(1.0 - (alpha_cp ** (1.0 / k)))
+            ucb = -math.expm1(math.log(alpha_cp) / k)
         elif err_k >= k:
             ucb = 1.0
         else:
@@ -1059,7 +1093,7 @@ def calibration_diagnostics(
         "n_words": n_words,
         "accuracy_pct": round(100.0 * float(np.mean(hits)), 2),
         "mean_confidence_pct": round(100.0 * float(np.mean(confs)), 2),
-        "ece": round(float(ece), 4) if ece is not None else None,
+        "ece": ece,
         "mce": round(float(mce), 4),
         "brier": round(brier, 5),
         "nll": round(nll, 5),
@@ -1089,7 +1123,7 @@ def calibration_diagnostics_from_bins(bins: Sequence[Sequence[float]]) -> dict[s
         brier_num += float(hits_b) * ((1.0 - c_bar) ** 2) + float(n_b - hits_b) * (c_bar**2)
     return {
         "n_words": int(total),
-        "ece": round(float(ece), 4) if ece is not None else None,
+        "ece": ece,
         "mce": round(float(mce), 4),
         "brier": round(brier_num / total, 5),
     }

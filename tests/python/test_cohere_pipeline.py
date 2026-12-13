@@ -418,7 +418,7 @@ def _make_synthetic_cohere_bundle(
             )
         lines.append(
             f"        tensor<fp16, [1, 16, 1, {cap}]> enc_final = "
-            f'identity(x = enc_final_norm_out)[name = string("enc_final")];'
+            f'identity(x = enc_final_masked)[name = string("enc_final")];'
         )
         lines.append("    } -> (enc_final);")
         lines.append("}")
@@ -1001,3 +1001,63 @@ def test_cohere_pipeline_streams_checkpoint_without_full_load_and_handles_bf16(
     with cohere_pipeline._StreamingSafetensorsF32(bad_path) as stream:
         with pytest.raises(ValueError, match="Non-finite"):
             _ = stream["transf_decoder._decoder.embedding.token_embedding.weight"]
+
+
+@pytest.mark.parametrize('fault', ['control', 'eos', 'shape', 'ordering', 'dead_mask', 'fp8_vector', 'fp8_empty'])
+def test_promotion_checks_runtime_inputs_not_only_names(tmp_path: Path, fault: str) -> None:
+    from safetensors import safe_open
+    from safetensors.numpy import load_file
+
+    root = _make_synthetic_cohere_bundle(tmp_path, precision='q8', buckets=(112,))
+    if fault in ('control', 'eos'):
+        path = root / 'cohere_vocab.json'
+        vocab = json.loads(path.read_text())
+        if fault == 'control':
+            vocab['control_ids']['<|pnc|>'] = vocab['control_ids']['<|clean|>']
+        else:
+            vocab['nospeech_id'] = vocab['eos_id']
+        path.write_text(json.dumps(vocab))
+    elif fault in ('shape', 'ordering'):
+        path = root / 'cpu_head.safetensors'
+        with safe_open(path, framework='numpy') as head:
+            meta = head.metadata()
+        tensors = load_file(path)
+        if fault == 'shape':
+            for key in ('dec.0.self.qkv.q', 'dec.0.self.qkv.scale'):
+                tensors[key] = tensors[key][:1]
+        else:
+            for key in ('dec.embed_special.ids', 'dec.embed_special.vecs'):
+                tensors[key] = tensors[key][::-1].copy()
+        save_file(tensors, path, metadata=meta)
+    elif fault == 'dead_mask':
+        path = root / 'encoder_t112.mlmodelc' / 'model.mil'
+        path.write_text(path.read_text().replace('identity(x = enc_final_masked)', 'identity(x = enc_final_norm_out)'))
+    else:
+        path = tmp_path / 'fp8_scales.safetensors'
+        tensors = load_file(path)
+        tensors['0.self_attn.qkv_proj'] = np.array([12., 2000.] if fault == 'fp8_vector' else [], dtype=np.float32)
+        save_file(tensors, path)
+    with pytest.raises(ValueError):
+        verify_cohere_bundle(root, verify_sha256=False)
+
+
+def test_pipeline_rejects_output_aliases_before_inspecting_weights(tmp_path: Path) -> None:
+    model = tmp_path / 'model'
+    model.mkdir()
+    target = model / 'coreml_q4'
+    for out, report in ((model, None), (tmp_path, None), (target, target / 'cpu_head.safetensors'),
+                        (target, model / 'model.stock.safetensors')):
+        with pytest.raises(ValueError, match='overlap'):
+            run_cohere_pipeline(model, out, report_json=report)
+    with pytest.raises(ValueError, match='112'):
+        run_cohere_pipeline(model, buckets=(32,))
+
+
+def test_jetsam_requires_positive_measured_bytes_and_known_precision() -> None:
+    from ane_weights.cohere.spec import validate_bundle_jetsam_budget
+
+    for prec, size, stages in [('other', 1, {112: [1]}), ('q4', 0, {112: [1]}), ('q8', 1, {}),
+                               ('q4', 1, {112: [-1]}), ('q4', 1, {112: []})]:
+        with pytest.raises(ValueError):
+            validate_bundle_jetsam_budget(CohereConfig.cohere_nano(), precision=prec, cpu_head_bytes=size,
+                                          stage_bytes_by_bucket=stages)
