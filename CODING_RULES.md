@@ -27,7 +27,7 @@ Engineering rules for `ane-dictate` and embedded CoreML/FFI callers, mechanicall
 - Zero heap allocations, file stats, or regex compilations inside real-time audio callbacks or per-frame loops; real-time audio/ring/HUD primitives carry `DICTATE_NONBLOCKING` (`[[clang::nonblocking]]`) verified at compile time under `-Werror -Wfunction-effects`.
 
 ## 5. Small Bounded Queues Over Locks
-- **Zero locks or blocking primitives:** `std::mutex`, `std::recursive_mutex`, `std::shared_mutex`, `std::lock_guard`, `std::unique_lock`, `std::condition_variable`, `pthread_mutex_t`, `os_unfair_lock`, and `dispatch_semaphore_t` are forbidden.
+- **Zero locks or blocking primitives:** `std::mutex`, `std::recursive_mutex`, `std::shared_mutex`, `std::timed_mutex`, `std::recursive_timed_mutex`, `std::shared_timed_mutex`, `std::lock_guard`, `std::unique_lock`, `std::scoped_lock`, `std::shared_lock`, `std::condition_variable`, `std::condition_variable_any`, `std::counting_semaphore`, `std::binary_semaphore`, `std::latch`, `std::barrier`, `pthread_mutex*`, `pthread_rwlock*`, `pthread_cond*`, `pthread_spin*`, `os_unfair_lock*`, `os_unfair_recursive_lock*`, `OSAllocatedUnfairLock`, `OSSpinLock*`, `NSLock`, `NSRecursiveLock`, `NSCondition`, `NSConditionLock`, `@synchronized`, `DispatchSemaphore`, `dispatch_semaphore_*`, and POSIX `sem_wait`/`sem_open`/`sem_init` are forbidden.
 - Transfer data across threads via small bounded wait-free SPSC queues (`SpscQueue`) and single-owner event loops (`kqueue` / serial dispatch queues) with explicit non-blocking overflow policies (latest-wins, priority-coalesce, or immediate drop).
 
 ## 6. Numerical Precision & Mechanical Verification
