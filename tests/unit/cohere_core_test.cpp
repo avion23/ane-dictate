@@ -1393,11 +1393,12 @@ void test_dsp_frontend_eternal_laws() {
         }
     }
 
-    // 2. P2.7: Mutating filterbank or Hann window in place invalidates incremental cache (never returns stale frames).
+    // 2. P2.7: Replacing CohereMelFrontend (precomputed cache_key_) OR mutating raw filterbank/Hann buffers in
+    //    dsp::compute_log_mel_512 invalidates incremental cache (never returns stale frames).
     {
         std::vector<float> fb(size_t(mels) * size_t(bins), 0.01f);
         std::vector<float> win(size_t(win_length), 1.0f);
-        CohereMelFrontend mel(std::move(fb), win);
+        CohereMelFrontend mel(fb, win);
 
         std::vector<float> x(16000, 0.f);
         x[0] = 1.f;
@@ -1406,18 +1407,38 @@ void test_dsp_frontend_eternal_laws() {
         int a = 0, b = 0;
         (void)mel.compute(x.data(), int(x.size()), a, cached);
 
-        std::fill(mel.filterbank.begin(), mel.filterbank.end(), 0.f);
+        std::vector<float> fb_zero(size_t(mels) * size_t(bins), 0.f);
+        mel = CohereMelFrontend(fb_zero, win);
         const auto &hit_fb = mel.compute(x.data(), int(x.size()), a, cached);
         const auto &ref_fb = mel.compute(x.data(), int(x.size()), b, fresh);
-        check(a == b && hit_fb == ref_fb, "P2.7: mutated filterbank invalidates mel cache");
+        check(a == b && hit_fb == ref_fb, "P2.7: replaced filterbank invalidates mel cache via precomputed key");
 
-        std::fill(mel.filterbank.begin(), mel.filterbank.end(), 0.02f);
+        std::vector<float> fb2(size_t(mels) * size_t(bins), 0.02f);
+        mel = CohereMelFrontend(fb2, win);
         (void)mel.compute(x.data(), int(x.size()), a, cached);
-        mel.hann512[200] = 0.f;
+        std::vector<float> win2 = win;
+        win2[144] = 0.f;
+        mel = CohereMelFrontend(fb2, win2);
         CohereMelScratch fresh2;
         const auto &hit_win = mel.compute(x.data(), int(x.size()), a, cached);
         const auto &ref_win = mel.compute(x.data(), int(x.size()), b, fresh2);
-        check(a == b && hit_win == ref_win, "P2.7: mutated hann window invalidates mel cache");
+        check(a == b && hit_win == ref_win, "P2.7: replaced hann window invalidates mel cache via precomputed key");
+
+        // Direct dsp::compute_log_mel_512 without precomputed key still hashes and detects in-place buffer mutation.
+        std::vector<float> raw_fb(size_t(mels) * size_t(bins), 0.01f);
+        std::vector<float> raw_hann(size_t(n_fft), 1.f);
+        constexpr dictate::dsp::MelSpec raw_spec{preemphasis, log_guard, norm_eps, dictate::dsp::PadMode::zero,
+                                                 true,        2 * hop,   "non-finite"};
+        CohereMelScratch raw_cached, raw_fresh;
+        const int nf = int(x.size()) / hop;
+        (void)dictate::dsp::compute_log_mel_512(x.data(), int(x.size()), nf, raw_fb.data(), raw_hann.data(), raw_spec,
+                                                raw_cached);
+        raw_hann[200] = 0.f;
+        const auto &raw_hit = dictate::dsp::compute_log_mel_512(x.data(), int(x.size()), nf, raw_fb.data(),
+                                                                raw_hann.data(), raw_spec, raw_cached);
+        const auto &raw_ref = dictate::dsp::compute_log_mel_512(x.data(), int(x.size()), nf, raw_fb.data(),
+                                                                raw_hann.data(), raw_spec, raw_fresh);
+        check(raw_hit == raw_ref, "P2.7: raw compute_log_mel_512 detects in-place Hann mutation");
     }
 
     // 3. P1.1: Unconditional synthetic 1-ULP centering symmetry test + deployed-tensor parity check when installed.
@@ -2049,6 +2070,7 @@ void test_idle_scratch_reclaim() {
             size_t dec_bytes() const noexcept { return dec_scratch_.capacity_bytes(); }
             size_t enc_row_bytes() const noexcept { return enc_row_.capacity() * sizeof(float); }
             size_t weight_bytes() const noexcept { return decoder_.total_weight_bytes() + sub_.heap_weight_bytes(); }
+            const dictate::simd::LaneTeam *decoder_team() const noexcept { return decoder_.persistent_team(); }
         };
 
         SyntheticCohereBackend backend(CohereCpuHead{nullptr, std::move(mel), std::move(sub), std::move(dec)});
@@ -2080,16 +2102,21 @@ void test_idle_scratch_reclaim() {
         check(enc_b >= size_t(bucket_large) * 768u * sizeof(float), "enc_row holds full [112][768] float output");
         check(peak_scratch > 16u * 1024u * 1024u, "total CohereBackend scratch exceeds 16 MiB before trim");
 
-        // Reclaim idle scratch and verify EVERY scratch vector drops to 0 bytes while weights stay intact.
+        // Reclaim idle scratch and verify EVERY scratch vector drops to 0 bytes, LaneTeam releases idle worker
+        // stacks, and all loaded weights stay intact.
+        check(backend.decoder_team() != nullptr, "decode populates persistent LaneTeam");
         backend.trim_idle_scratch();
         check(backend.mel_bytes() == 0 && backend.sub_bytes() == 0 && backend.dec_bytes() == 0 &&
                   backend.enc_row_bytes() == 0 && backend.total_scratch_bytes() == 0,
               "trim_idle_scratch drops all Cohere scratch buffer capacities to 0");
+        check(backend.decoder_team() == nullptr,
+              "trim_idle_scratch resets decoder LaneTeam to release idle worker stacks");
         check(backend.weight_bytes() == weights_before,
               "trim_idle_scratch keeps all loaded decoder & subsampling weights completely resident");
 
-        // Second transcription after trim must lazily regrow scratch and produce bit-identical words.
+        // Second transcription after trim must lazily regrow scratch + LaneTeam and produce bit-identical words.
         const auto words_after = backend.words(audio, dictate::Language::en);
+        check(backend.decoder_team() != nullptr, "subsequent decode lazily recreates decoder LaneTeam");
         check(words_after.size() == words_before.size(),
               "transcription after trim_idle_scratch returns identical word count");
         for (size_t i = 0; i < words_before.size(); ++i) {

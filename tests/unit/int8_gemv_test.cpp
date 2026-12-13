@@ -350,7 +350,17 @@ int main() {
             for (size_t l = 0; l < 6; ++l)
                 check(hits[l] == (l < active ? 1 : 0), "LaneTeam active_lanes dispatch exactness");
         }
-        // Let workers finish the ~100 us spin + yields and enter 0 Hz kernel park, then wake and verify dispatch.
+        // Let workers finish the ~100 us spin + yields and enter 0 Hz kernel park, then wake subsets and verify.
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        for (size_t active : {size_t(2), size_t(4), size_t(6)}) {
+            std::fill(hits.begin(), hits.end(), 0);
+            auto partial_fn = [](void *ctx, size_t lane) {
+                (*static_cast<std::vector<int> *>(ctx))[lane] += 1;
+            };
+            team.parallel_for(active, partial_fn, &hits);
+            for (size_t l = 0; l < 6; ++l)
+                check(hits[l] == (l < active ? 1 : 0), "LaneTeam partial wake from kernel park dispatches exact subset");
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
         std::fill(hits.begin(), hits.end(), 0);
         auto slow_lane = [](void *ctx, size_t lane) {

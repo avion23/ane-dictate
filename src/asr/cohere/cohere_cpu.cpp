@@ -1559,17 +1559,30 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
     return voc;
 }
 
+namespace {
+constexpr dsp::MelSpec kCohereMelSpec{
+    preemphasis,
+    log_guard,
+    norm_eps,
+    dsp::PadMode::zero,
+    true,
+    2 * hop,
+    "cohere: non-finite mel spectrogram",
+};
+} // namespace
+
 CohereMelFrontend::CohereMelFrontend(std::vector<float> fb, const std::vector<float> &win400)
-    : filterbank(std::move(fb)), hann512(size_t(n_fft), 0.f) {
-    if (filterbank.size() != size_t(mels) * size_t(bins) || win400.size() != size_t(win_length))
+    : filterbank_(std::move(fb)), hann512_(size_t(n_fft), 0.f) {
+    if (filterbank_.size() != size_t(mels) * size_t(bins) || win400.size() != size_t(win_length))
         throw std::invalid_argument("cohere: invalid mel filterbank or 400-sample Hann window");
     const size_t pad_left = size_t(n_fft - win_length) / 2; // 56
-    std::copy(win400.begin(), win400.end(), hann512.begin() + std::ptrdiff_t(pad_left));
+    std::copy(win400.begin(), win400.end(), hann512_.begin() + std::ptrdiff_t(pad_left));
+    cache_key_ = dsp::make_mel_cache_key(filterbank_.data(), hann512_.data(), kCohereMelSpec);
 }
 
 const std::vector<float> &CohereMelFrontend::compute(const float *samples, int n, int &out_frames,
                                                      CohereMelScratch &sc) const {
-    if (filterbank.size() != size_t(mels) * size_t(bins) || hann512.size() != size_t(n_fft))
+    if (filterbank_.size() != size_t(mels) * size_t(bins) || hann512_.size() != size_t(n_fft))
         throw std::invalid_argument("cohere: mel frontend uninitialized");
     if (!samples || n < 2 * hop) {
         out_frames = 0;
@@ -1578,16 +1591,8 @@ const std::vector<float> &CohereMelFrontend::compute(const float *samples, int n
     }
     const int frames = n / hop;
     out_frames = frames;
-    static constexpr dsp::MelSpec spec{
-        preemphasis,
-        log_guard,
-        norm_eps,
-        dsp::PadMode::zero,
-        true,
-        2 * hop,
-        "cohere: non-finite mel spectrogram",
-    };
-    return dsp::compute_log_mel_512(samples, n, frames, filterbank.data(), hann512.data(), spec, sc);
+    return dsp::compute_log_mel_512(samples, n, frames, filterbank_.data(), hann512_.data(), kCohereMelSpec, sc,
+                                    &cache_key_);
 }
 
 size_t CohereSubsampling::heap_weight_bytes() const noexcept {
@@ -2455,6 +2460,7 @@ void CohereBackend::trim_idle_scratch() {
     mel_scratch_.trim();
     sub_scratch_.trim();
     dec_scratch_.trim();
+    decoder_.trim_team();
 }
 
 size_t CohereBackend::scratch_capacity_bytes() const noexcept {

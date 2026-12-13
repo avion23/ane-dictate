@@ -80,22 +80,26 @@ class LaneTeam {
         size_t active_lanes = 0;
     };
 
+    struct alignas(128) WorkerSlot {
+        std::atomic<uint64_t> wake_gen{0};
+        std::atomic<bool> parked{false};
+    };
+
     struct alignas(128) DoneSlot {
         std::atomic<uint64_t> gen{0};
         std::atomic<bool> waiting{false};
     };
 
     void worker_loop(size_t lane_id);
-    void wake_workers() noexcept;
+    void wake_worker(size_t lane_id) noexcept;
     void park_worker(size_t lane_id, uint64_t expected) noexcept;
     void wake_done(size_t lane_id) noexcept;
     void park_done(size_t lane_id, uint64_t expected) noexcept;
     void close_fallback_kqs() noexcept;
 
     Task task_{};
-    alignas(128) std::atomic<uint64_t> gen_{0};
-    alignas(128) std::atomic<uint32_t> parked_{0};
     alignas(128) std::atomic<bool> stop_{false};
+    std::array<WorkerSlot, max_team_lanes> worker_{};
     std::array<DoneSlot, max_team_lanes> done_{};
     uint64_t next_gen_ = 0;
     size_t n_lanes_ = 1;

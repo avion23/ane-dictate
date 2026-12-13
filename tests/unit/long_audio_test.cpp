@@ -626,6 +626,49 @@ int main() {
                   words[1].end_sample <= words[2].start_sample && words[2].end_sample == 24000 &&
                   words[3].start_sample == 24000 && words[3].end_sample == 32000,
               "collapsed prefix: transcribe_long() spreads [0, 640] prefix across [0, next.start_sample]");
+        // Flow 4: Transcriber::words() shares canonical finalize_piece_timestamps() with transcribe_long().
+        const auto batch_collapsed = model.words(clip, Language::detect);
+        check(same_words(batch_collapsed, words),
+              "timestamp parity: Transcriber::words() matches transcribe_long() on collapsed prefix");
+
+        // Untimed single/multi-piece and overshooting timestamps also match identically between batch and streaming.
+        {
+            BurstModel untimed_stream(limit, false), untimed_batch(limit, false);
+            size_t upos = 0;
+            const auto u_streamed = hear(untimed_stream, [&](float *dst, size_t max) {
+                const size_t n = std::min(max, clip.size() - upos);
+                std::copy_n(clip.data() + upos, n, dst);
+                upos += n;
+                return n;
+            });
+            const auto u_batch = untimed_batch.words(clip, Language::detect);
+            check(!u_batch.empty() && same_words(u_batch, u_streamed.words),
+                  "timestamp parity: untimed Transcriber::words() matches transcribe_long()");
+
+            class OvershootModel final : public Transcriber {
+              public:
+                const char *encoder_device() const override { return "test"; }
+
+              protected:
+                size_t max_chunk_samples() const override { return 8 * sample_rate; }
+                std::string transcribe(const float *, size_t, Language) override { return {}; }
+                std::vector<Word> transcribe_words(const float *, size_t n, Language) override {
+                    return {{"edge", n + 5000, n + 9000, 0.9f}};
+                }
+            };
+            OvershootModel ov;
+            size_t opos = 0;
+            const auto ov_streamed = hear(ov, [&](float *dst, size_t max) {
+                const size_t n = std::min(max, clip.size() - opos);
+                std::copy_n(clip.data() + opos, n, dst);
+                opos += n;
+                return n;
+            });
+            const auto ov_batch = ov.words(clip, Language::detect);
+            check(ov_batch.size() == 1 && ov_batch[0].end_sample == clip.size() &&
+                      ov_batch[0].start_sample == clip.size() && same_words(ov_batch, ov_streamed.words),
+                  "timestamp parity: overshooting timestamps clamp identically in words() and transcribe_long()");
+        }
         // P1.5 T7: Lexicographic LCS breaks cardinality ties by minimizing timestamp disagreement so repeated words at
         // the overlap seam ("that that is") are never deleted.
         {

@@ -19,9 +19,8 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
     const size_t limit = transcriber.chunk_limit();
     const size_t want = limit + Transcriber::piece_lookahead; // what first_piece() reads at most
     LongAudioResult result;
-    std::vector<float> held, piece; // held[0] is sample `base` of the recording
+    std::vector<float> held; // held[0] is sample `base` of the recording
     held.reserve(want + read_block);
-    piece.reserve(limit);
     size_t base = 0;
     bool ended = false;
     Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
@@ -40,25 +39,20 @@ LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &so
         if (held.empty())
             break;
         const size_t size = transcriber.first_piece(held.data(), held.size());
-        piece.assign(held.begin(), held.begin() + std::ptrdiff_t(size));
         std::vector<Word> words;
         // The model turns a piece without speech into a hallucinated phrase.
-        const bool silent = is_silent(piece);
+        const bool silent = is_silent(held.data(), size);
         const bool overlaps_next =
             !silent && cut_needs_overlap(held.data(), held.size(), size, Transcriber::piece_overlap);
         if (silent) {
             ++result.silent_pieces;
         } else {
-            words = transcriber.piece_words(piece.data(), piece.size(), language);
+            words = transcriber.piece_words(held.data(), size, language);
             const auto &timing = transcriber.timing();
             result.frontend_ms += timing.frontend_ms;
             result.encoder_ms += timing.encoder_ms;
             result.decoder_ms += timing.decoder_ms;
-            place_untimed(words, size);
-            for (auto &w : words) {
-                w.end_sample = base + std::min(w.end_sample, size);
-                w.start_sample = std::min(base + w.start_sample, w.end_sample);
-            }
+            finalize_piece_timestamps(words, base, size);
         }
         if (stitch_piece(seam, words, base + size, overlaps_next))
             ++result.overlap_merges;

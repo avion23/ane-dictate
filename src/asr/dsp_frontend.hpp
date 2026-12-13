@@ -130,12 +130,13 @@ inline MelCacheKey make_mel_cache_key(const float *filterbank, const float *hann
 // multi-lane GCD STFT, AMX-parity sgemm projection, and FP64 NEON per-bin standardization.
 template <typename ScratchT>
 inline const std::vector<float> &compute_log_mel_512(const float *samples, int n, int frames, const float *filterbank,
-                                                     const float *hann, const MelSpec &spec, ScratchT &sc) {
+                                                     const float *hann, const MelSpec &spec, ScratchT &sc,
+                                                     const MelCacheKey *precomputed_key = nullptr) {
     if (!samples || !filterbank || !hann || n <= 0 || frames <= 0)
         throw std::invalid_argument("invalid mel frontend arguments");
     constexpr int pad = mel_half;
     const size_t count = size_t(frames);
-    const MelCacheKey cur_key = make_mel_cache_key(filterbank, hann, spec);
+    const MelCacheKey cur_key = precomputed_key ? *precomputed_key : make_mel_cache_key(filterbank, hann, spec);
 
     size_t same = 0;
     if (sc.prev_len >= spec.min_prev_len && sc.cached_frames > 0 &&

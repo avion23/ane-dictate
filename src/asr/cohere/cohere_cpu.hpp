@@ -1,6 +1,7 @@
 #pragma once
 #include "ane/fp16.hpp"
 #include "ane/safetensors.hpp"
+#include "asr/dsp_frontend.hpp"
 #include "asr/int8_gemv.hpp"
 #include "asr/transcriber.hpp"
 #include "core/types.hpp"
@@ -122,14 +123,19 @@ struct CohereMelScratch {
 };
 
 struct CohereMelFrontend {
-    std::vector<float> filterbank; // [128][257]
-    std::vector<float> hann512;    // [512], 400-sample Hann centered at [56..456)
-
     CohereMelFrontend() = default;
     CohereMelFrontend(std::vector<float> fb, const std::vector<float> &win400);
 
+    const std::vector<float> &filterbank() const noexcept { return filterbank_; }
+    const std::vector<float> &hann512() const noexcept { return hann512_; }
+
     // Computes Bessel-standardized log-mel [frames][128] (frames = n / 160; 0 if n < 320).
     const std::vector<float> &compute(const float *samples, int n, int &out_frames, CohereMelScratch &sc) const;
+
+  private:
+    std::vector<float> filterbank_; // [128][257]
+    std::vector<float> hann512_;    // [512], 400-sample Hann centered at [56..456)
+    dsp::MelCacheKey cache_key_{};  // precomputed once at construction (immutable weights)
 };
 
 struct CohereSubsampling {
@@ -257,6 +263,8 @@ class CohereDecoder {
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
+    // Releases idle worker threads (~2.5 MB thread stacks); lazily recreated on next decode().
+    void trim_team() noexcept { team_.reset(); }
 
   private:
     mutable std::unique_ptr<simd::LaneTeam> team_;

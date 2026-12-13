@@ -184,6 +184,14 @@ void place_untimed(std::vector<Word> &words, size_t size) {
     }
 }
 
+void finalize_piece_timestamps(std::vector<Word> &words, size_t base, size_t size) {
+    place_untimed(words, size);
+    for (auto &w : words) {
+        w.end_sample = base + std::min(w.end_sample, size);
+        w.start_sample = std::min(base + w.start_sample, w.end_sample);
+    }
+}
+
 void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &head_b, size_t overlap_start,
                          size_t overlap_end) {
     constexpr size_t max_drift = sample_rate * 64 / 100; // 640 ms
@@ -469,14 +477,7 @@ std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language
         auto piece = transcribe_words(samples.data() + p.at, p.size, language);
         // A piece that shares samples with a neighbour is merged with it by the place of its words.
         const bool seamed = p.overlaps_next || seam.overlap_end != 0;
-        if (seamed)
-            place_untimed(piece, p.size);
-        for (auto &word : piece) {
-            if (word.end_sample) {
-                word.start_sample += p.at;
-                word.end_sample += p.at;
-            }
-        }
+        finalize_piece_timestamps(piece, p.at, p.size);
         if (seamed)
             stitch_piece(seam, piece, p.at + p.size, p.overlaps_next);
         out.insert(out.end(), std::make_move_iterator(piece.begin()), std::make_move_iterator(piece.end()));

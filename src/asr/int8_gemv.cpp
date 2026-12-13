@@ -702,9 +702,13 @@ LaneTeam::LaneTeam(size_t lanes)
         }
     } catch (...) {
         stop_.store(true, std::memory_order_release);
-        gen_.store(++next_gen_, std::memory_order_seq_cst);
-        if (parked_.load(std::memory_order_seq_cst) > 0)
-            wake_workers();
+        const uint64_t g = ++next_gen_;
+        for (size_t i = 0; i < started; ++i) {
+            const size_t id = i + 1;
+            worker_[id].wake_gen.store(g, std::memory_order_seq_cst);
+            if (worker_[id].parked.load(std::memory_order_seq_cst))
+                wake_worker(id);
+        }
         for (size_t i = 0; i < started; ++i) {
             if (workers_[i].joinable())
                 workers_[i].join();
@@ -717,9 +721,12 @@ LaneTeam::LaneTeam(size_t lanes)
 LaneTeam::~LaneTeam() {
     if (n_lanes_ > 1) {
         stop_.store(true, std::memory_order_release);
-        gen_.store(++next_gen_, std::memory_order_seq_cst);
-        if (parked_.load(std::memory_order_seq_cst) > 0)
-            wake_workers();
+        const uint64_t g = ++next_gen_;
+        for (size_t id = 1; id < n_lanes_; ++id) {
+            worker_[id].wake_gen.store(g, std::memory_order_seq_cst);
+            if (worker_[id].parked.load(std::memory_order_seq_cst))
+                wake_worker(id);
+        }
         for (size_t i = 0; i + 1 < n_lanes_; ++i) {
             if (workers_[i].joinable())
                 workers_[i].join();
@@ -743,23 +750,22 @@ void LaneTeam::close_fallback_kqs() noexcept {
     }
 }
 
-void LaneTeam::wake_workers() noexcept {
+void LaneTeam::wake_worker(size_t lane_id) noexcept {
     if (use_wait_on_addr_) {
         if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
-            (void)os_sync_wake_by_address_all(static_cast<void *>(&gen_), sizeof(uint64_t),
+            (void)os_sync_wake_by_address_any(static_cast<void *>(&worker_[lane_id].wake_gen), sizeof(uint64_t),
                                               OS_SYNC_WAKE_BY_ADDRESS_NONE);
             return;
         }
     }
-    for (size_t i = 0; i + 1 < n_lanes_; ++i)
-        trigger_user_kq(worker_kq_[i]);
+    trigger_user_kq(worker_kq_[lane_id - 1]);
 }
 
 void LaneTeam::park_worker(size_t lane_id, uint64_t expected) noexcept {
     if (use_wait_on_addr_) {
         if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
-            const int rc = os_sync_wait_on_address(static_cast<void *>(&gen_), expected, sizeof(uint64_t),
-                                                   OS_SYNC_WAIT_ON_ADDRESS_NONE);
+            const int rc = os_sync_wait_on_address(static_cast<void *>(&worker_[lane_id].wake_gen), expected,
+                                                   sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
             if (rc < 0 && errno == ENOMEM)
                 std::this_thread::yield();
             return;
@@ -796,7 +802,7 @@ void LaneTeam::worker_loop(size_t lane_id) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     uint64_t seen = 0;
     for (;;) {
-        uint64_t cur = gen_.load(std::memory_order_acquire);
+        uint64_t cur = worker_[lane_id].wake_gen.load(std::memory_order_acquire);
         if (cur == seen) {
             const uint64_t start = read_cntvct();
             unsigned yields = 0;
@@ -809,13 +815,13 @@ void LaneTeam::worker_loop(size_t lane_id) {
                     ++yields;
                     std::this_thread::yield();
                 } else {
-                    parked_.fetch_add(1u, std::memory_order_seq_cst);
-                    cur = gen_.load(std::memory_order_seq_cst);
+                    worker_[lane_id].parked.store(true, std::memory_order_seq_cst);
+                    cur = worker_[lane_id].wake_gen.load(std::memory_order_seq_cst);
                     if (cur == seen && !stop_.load(std::memory_order_seq_cst))
                         park_worker(lane_id, seen);
-                    parked_.fetch_sub(1u, std::memory_order_acq_rel);
+                    worker_[lane_id].parked.store(false, std::memory_order_release);
                 }
-                cur = gen_.load(std::memory_order_acquire);
+                cur = worker_[lane_id].wake_gen.load(std::memory_order_acquire);
             }
         }
         seen = cur;
@@ -840,11 +846,14 @@ void LaneTeam::parallel_for(size_t active_lanes, void (*fn)(void *, size_t), voi
     const size_t clamped = std::min(active_lanes, n_lanes_);
     task_ = Task{fn, ctx, clamped};
     const uint64_t g = ++next_gen_;
-    gen_.store(g, std::memory_order_seq_cst);
-    if (parked_.load(std::memory_order_seq_cst) > 0)
-        wake_workers();
+    // Wake ONLY the active_lanes - 1 workers needed for this projection; idle lanes stay parked.
+    for (size_t id = 1; id < clamped; ++id) {
+        worker_[id].wake_gen.store(g, std::memory_order_seq_cst);
+        if (worker_[id].parked.load(std::memory_order_seq_cst))
+            wake_worker(id);
+    }
     fn(ctx, 0);
-    for (size_t id = 1; id < n_lanes_; ++id) {
+    for (size_t id = 1; id < clamped; ++id) {
         uint64_t cur = done_[id].gen.load(std::memory_order_acquire);
         if (cur < g) {
             const uint64_t start = read_cntvct();

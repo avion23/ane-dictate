@@ -77,6 +77,11 @@ bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overla
 // Gives the words of a piece of `size` samples that have no timestamp one by their share of its characters.
 void place_untimed(std::vector<Word> &words, size_t size);
 
+// Canonical piece-word timestamp finalization shared by Transcriber::words() and transcribe_long():
+// places untimed/collapsed-prefix words within [0, size], clamps end/start to [0, size] with start <= end,
+// and shifts into recording coordinates by `base`.
+void finalize_piece_timestamps(std::vector<Word> &words, size_t base, size_t size);
+
 // Merges what two overlapping pieces heard in the samples [overlap_start, overlap_end) both hold: `tail_a`, the
 // words of the earlier piece that end after overlap_start, and `head_b`, the words of the later piece that start
 // before overlap_end, all with timestamps in the recording. `tail_a` becomes the merged words. A word both pieces
