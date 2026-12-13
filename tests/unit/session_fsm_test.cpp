@@ -123,39 +123,51 @@ int main() {
         (void)fsm.transition(SessionEvent::live_cancel);
     }
 
-    // 4. ABORT from every state ALWAYS clears HUD session active and hides HUD
+    // 4. ABORT from idle is a pure no-op; ABORT from any active state clears HUD session active and hides HUD
     {
         DaemonSessionFSM fsm;
+        check(fsm.transitions() == 0 && !fsm.last_event().has_value(), "fresh FSM has 0 transitions and no last_event");
         const auto a_idle = fsm.transition(SessionEvent::abort);
-        check(a_idle.accepted && a_idle.abort_all && a_idle.hud_set == HudState::hidden &&
-                  a_idle.hud_session_active == false && fsm.state() == SessionState::idle,
-              "idle + abort -> idle with hud_set=hidden and hud_session_active=false");
+        check(a_idle.accepted && !a_idle.abort_all && !a_idle.hud_set.has_value() &&
+                  !a_idle.hud_session_active.has_value() && fsm.state() == SessionState::idle &&
+                  fsm.transitions() == 0 && !fsm.last_event().has_value(),
+              "idle + abort is a pure no-op with zero HUD/recorder churn and unchanged transition count");
 
         (void)fsm.transition(SessionEvent::socket_start);
+        check(fsm.transitions() == 1 && fsm.last_event() == SessionEvent::socket_start,
+              "socket_start increments transitions and records last_event");
         const auto a_sock = fsm.transition(SessionEvent::abort);
         check(a_sock.accepted && a_sock.abort_all && a_sock.hud_set == HudState::hidden &&
-                  a_sock.hud_session_active == false && fsm.state() == SessionState::idle,
-              "socket_recording + abort -> idle with hud_set=hidden and hud_session_active=false");
+                  a_sock.hud_session_active == false && fsm.state() == SessionState::idle &&
+                  fsm.transitions() == 2 && fsm.last_event() == SessionEvent::abort,
+              "socket_recording + abort -> idle with hud_set=hidden, hud_session_active=false, and updated telemetry");
 
         (void)fsm.transition(SessionEvent::live_start);
         const auto a_live = fsm.transition(SessionEvent::abort);
         check(a_live.accepted && a_live.abort_all && a_live.hud_set == HudState::hidden &&
-                  a_live.hud_session_active == false && fsm.state() == SessionState::idle,
+                  a_live.hud_session_active == false && fsm.state() == SessionState::idle &&
+                  fsm.transitions() == 4 && fsm.last_event() == SessionEvent::abort,
               "live_active + abort -> idle with hud_set=hidden and hud_session_active=false");
 
         (void)fsm.transition(SessionEvent::live_start);
         (void)fsm.transition(SessionEvent::live_begin_finalize);
+        check(fsm.transitions() == 6 && fsm.last_event() == SessionEvent::live_begin_finalize,
+              "live_begin_finalize updates transitions and last_event");
         const auto a_fin = fsm.transition(SessionEvent::abort);
         check(a_fin.accepted && a_fin.abort_all && a_fin.hud_set == HudState::hidden &&
-                  a_fin.hud_session_active == false && fsm.state() == SessionState::idle,
+                  a_fin.hud_session_active == false && fsm.state() == SessionState::idle &&
+                  fsm.transitions() == 7 && fsm.last_event() == SessionEvent::abort,
               "live_finalizing + abort -> idle with hud_set=hidden and hud_session_active=false");
 
         // P0.1 boundary invariant: recording -> ABORT -> STOP must reject STOP as not recording.
         (void)fsm.transition(SessionEvent::socket_start);
         const auto ab = fsm.transition(SessionEvent::abort);
         check(ab.accepted && ab.abort_all && fsm.state() == SessionState::idle, "socket_recording + abort -> idle");
+        const uint64_t t_before_reject = fsm.transitions();
         check_rejected(fsm, SessionState::idle, SessionEvent::socket_stop,
                        "socket_stop after abort is rejected (never OK)");
+        check(fsm.transitions() == t_before_reject && fsm.last_event() == SessionEvent::abort,
+              "rejected transition leaves transitions() and last_event() unchanged");
     }
 
     // 5. Invalid events in idle
@@ -196,9 +208,18 @@ int main() {
                 }
                 DaemonSessionFSM aborted = next;
                 const SessionEffects afx = aborted.transition(SessionEvent::abort);
-                check(afx.accepted && aborted.state() == SessionState::idle && afx.hud_set == HudState::hidden &&
-                          afx.hud_session_active == false,
-                      "BFS law C: abort converges to idle in 1 step from every reachable state");
+                if (next.state() == SessionState::idle) {
+                    check(afx.accepted && aborted.state() == SessionState::idle && !afx.abort_all &&
+                              !afx.hud_set.has_value() && !afx.hud_session_active.has_value() &&
+                              aborted.transitions() == next.transitions(),
+                          "BFS law C: abort from idle is a pure no-op");
+                } else {
+                    check(afx.accepted && aborted.state() == SessionState::idle && afx.abort_all &&
+                              afx.hud_set == HudState::hidden && afx.hud_session_active == false &&
+                              aborted.transitions() == next.transitions() + 1 &&
+                              aborted.last_event() == SessionEvent::abort,
+                          "BFS law C: abort converges to idle in 1 step from every active state");
+                }
                 if (visited.insert(next.state()).second)
                     q.push(next);
             }

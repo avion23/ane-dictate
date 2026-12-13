@@ -415,7 +415,6 @@ void ClientReactor::on_readable(Slot &slot) {
         const char *const end = std::find(buf, buf + n, '\n');
         slot.rx.append(buf, size_t(end - buf));
         if (end != buf + n) {
-            arm_filter(slot.fd.get(), EVFILT_READ, EV_DELETE);
             const uint64_t req_id = ++next_request_id_;
             std::optional<std::string> immediate;
             try {
@@ -425,8 +424,10 @@ void ClientReactor::on_readable(Slot &slot) {
             }
             slot.rx.clear();
             if (immediate.has_value()) {
+                arm_filter(slot.fd.get(), EVFILT_READ, EV_DELETE);
                 begin_write(slot, std::move(*immediate));
             } else {
+                // Keep EVFILT_READ armed in Phase::pending so peer disconnects (EV_EOF) reclaim slots immediately.
                 slot.phase = Phase::pending;
                 slot.request_id = req_id;
                 slot.deadline = Clock::now() + pending_timeout_;
@@ -437,6 +438,29 @@ void ClientReactor::on_readable(Slot &slot) {
             arm_filter(slot.fd.get(), EVFILT_READ, EV_DELETE);
             slot.rx.clear();
             begin_write(slot, "ERR line longer than " + std::to_string(max_line_) + " bytes");
+            return;
+        }
+    }
+}
+
+void ClientReactor::on_pending_readable(Slot &slot) {
+    if (slot.phase != Phase::pending)
+        return;
+    char discard[512];
+    size_t drained = 0;
+    for (;;) {
+        const ssize_t n = ::read(slot.fd.get(), discard, sizeof discard);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (n <= 0) {
+            close_slot(slot);
+            return;
+        }
+        drained += size_t(n);
+        if (drained >= max_line_) {
+            close_slot(slot);
             return;
         }
     }
@@ -467,6 +491,7 @@ bool ClientReactor::complete(uint64_t request_id, std::string reply) {
     for (Slot &slot : slots_) {
         if (slot.phase == Phase::pending && slot.request_id == request_id) {
             slot.request_id = 0;
+            arm_filter(slot.fd.get(), EVFILT_READ, EV_DELETE);
             begin_write(slot, std::move(reply));
             return true;
         }
@@ -480,7 +505,10 @@ void ClientReactor::handle_event(int fd, int16_t filter) {
         return;
     switch (slot->phase) {
     case Phase::empty:
+        return;
     case Phase::pending:
+        if (filter == EVFILT_READ)
+            on_pending_readable(*slot);
         return;
     case Phase::reading:
         if (filter == EVFILT_READ)

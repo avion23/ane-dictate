@@ -176,6 +176,27 @@ struct RecorderPort {
         return slice;
     }
 
+    struct AudioWindow {
+        std::vector<float> owned;
+        SampleWindow::AudioView view{};
+    };
+
+    AudioWindow view_from(size_t from) const {
+        if (real)
+            return {{}, real->view_from(from)};
+        AudioWindow out;
+        auto slice = slice_from(from);
+        out.owned = std::move(slice.samples);
+        out.view = {out.owned.empty() ? nullptr : out.owned.data(), out.owned.size(), slice.start, slice.end};
+        return out;
+    }
+
+    size_t drain() const {
+        if (real)
+            return real->drain();
+        return slice_from(std::numeric_limits<size_t>::max()).end;
+    }
+
     void discard_before(size_t abs_sample) const {
         if (real) {
             real->discard_before(abs_sample);
@@ -568,11 +589,13 @@ class EngineActor {
             const uint64_t handled = handled_abort_seq_.load(std::memory_order_relaxed);
             if (call.abort_watermark > handled)
                 execute_abort(call.abort_watermark);
-            // Reject any START already superseded by a newer abort (either already applied or pending in abort_seq_).
+            // Reject any START, STOP, or TRANSCRIBE superseded by a newer ABORT (already applied or pending).
             const uint64_t applied = handled_abort_seq_.load(std::memory_order_relaxed);
             const uint64_t latest_abort = std::max(applied, abort_seq_.load(std::memory_order_acquire));
-            if (call.kind == SocketCall::Kind::start &&
-                (call.abort_watermark < applied || latest_abort > call.seq)) {
+            const bool abort_supersedes =
+                call.kind == SocketCall::Kind::start || call.kind == SocketCall::Kind::stop ||
+                call.kind == SocketCall::Kind::transcribe;
+            if (abort_supersedes && (call.abort_watermark < applied || latest_abort > call.seq)) {
                 call.reply = "ERR aborted";
             } else {
                 try {
@@ -639,7 +662,7 @@ class EngineActor {
         } deferred_close{engine_.recorder, begin_fx.stop_live};
         if (begin_fx.stop_live) {
             auto slice = engine_.recorder.freeze_slice_from(stream.offset());
-            if (slice.start > stream.offset())
+            if (slice.start > stream.offset() && stream.phase() == LiveStream::Phase::listening)
                 stream.rebase(slice.start);
             tail = std::move(slice.samples);
             total_samples = slice.end;
@@ -686,6 +709,12 @@ class EngineActor {
                             clamp_i32((total_samples * 1000u) / sample_rate),
                             voice_command_name(typed.action.command), typed.ok ? 1u : 0u);
         engine_.record_diag(DiagKind::mic_stop, clamp_i32(total_samples), clamp_i32(typed_words), "live");
+        // Finish physical capture teardown before publishing SessionState::idle so SessionState and CaptureState
+        // never diverge; DeferredAudioClose remains active for early-return / cancel / exception unwinds.
+        if (deferred_close.active) {
+            deferred_close.active = false;
+            engine_.recorder.finish_stop();
+        }
         const SessionEffects end_fx = engine_.transition(SessionEvent::live_finish_complete);
         if (!end_fx.accepted)
             return;
@@ -761,11 +790,11 @@ class EngineActor {
             }
             if (is_cancelled())
                 continue;
-            const auto slice = engine_.recorder.slice_from(stream.offset());
+            const auto window = engine_.recorder.view_from(stream.offset());
             record_audio_health(last_dropped, last_recoveries);
-            const size_t total_samples = slice.end;
-            if (slice.start > stream.offset())
-                stream.rebase(slice.start);
+            const size_t total_samples = window.view.end;
+            if (window.view.start > stream.offset() && stream.phase() == LiveStream::Phase::listening)
+                stream.rebase(window.view.start);
             if (max_samples_ && total_samples >= max_samples_) {
                 std::fprintf(stderr, "ane-dictate: live dictation reached the max_minutes limit (%zu min)\n",
                              max_samples_ / (60 * sample_rate));
@@ -795,7 +824,7 @@ class EngineActor {
                 }
                 continue;
             }
-            const std::string text = stream.step(slice.samples.data(), slice.samples.size(), transcribe).text();
+            const std::string text = stream.step(window.view.data, window.view.size, transcribe).text();
             // Everything before the window is transcribed and typed; this is what keeps an unlimited
             // session's memory at the size of its window.
             engine_.recorder.discard_before(stream.offset());
@@ -842,22 +871,37 @@ class EngineActor {
                 break;
             case HotkeyRequest::none:
             case HotkeyRequest::cancel:
-                if (engine_.session_state() == SessionState::socket_recording)
-                    (void)engine_.recorder.slice_from(std::numeric_limits<size_t>::max());
-                if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending()) {
-                    if (engine_.session_state() == SessionState::socket_recording) {
-                        const size_t drained = engine_.recorder.slice_from(std::numeric_limits<size_t>::max()).end;
-                        if (engine_.recorder.wait_for(
-                                drained + sample_rate, Clock::now() + audio_stall,
-                                [this] {
-                                    return !submit_queue_.empty() || mailbox_->requested() || abort_pending();
-                                }) == Recorder::Wake::stopped) {
+                if (engine_.session_state() == SessionState::socket_recording) {
+                    const size_t drained = engine_.recorder.drain();
+                    if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending()) {
+                        const Recorder::Wake wake = engine_.recorder.wait_for(
+                            drained + sample_rate, Clock::now() + audio_stall,
+                            [this] {
+                                return !submit_queue_.empty() || mailbox_->requested() || abort_pending();
+                            });
+                        switch (wake) {
+                        case Recorder::Wake::audio:
+                        case Recorder::Wake::interrupted:
+                            break;
+                        case Recorder::Wake::timeout: {
+                            engine_.record_diag(DiagKind::error, clamp_i32(drained), 0, "mic_stalled");
+                            std::fputs("ane-dictate: socket recording aborted: microphone stopped producing audio\n",
+                                       stderr);
+                            const SessionEffects fx = engine_.transition(SessionEvent::abort);
+                            if (fx.abort_all) {
+                                engine_.recorder.abort();
+                                engine_.record_diag(DiagKind::mic_stop, clamp_i32(drained), 0, "mic_stalled");
+                            }
+                            break;
+                        }
+                        case Recorder::Wake::stopped:
                             if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending())
                                 wake_->wait();
+                            break;
                         }
-                    } else {
-                        wake_->wait();
                     }
+                } else if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending()) {
+                    wake_->wait();
                 }
                 break;
             }
@@ -973,8 +1017,6 @@ struct Daemon {
             return std::string("OK");
         }
         if (command == "TRANSCRIBE") {
-            if (engine.is_recording() && !actor.abort_pending_for_status())
-                return std::string("ERR busy: recording in progress");
             // The path may contain spaces; a trailing word is a language only if it names one.
             auto path = rest;
             auto lang = engine.language;
@@ -1002,8 +1044,6 @@ struct Daemon {
             return std::nullopt;
         }
         if (command == "RELOAD_VOCAB") {
-            if (engine.is_recording() && !actor.abort_pending_for_status())
-                return std::string("ERR busy: recording in progress");
             if (!actor.submit(request_id, SocketCall::Kind::reload_vocab, engine.language, std::string(rest)))
                 return std::string("ERR busy");
             return std::nullopt;

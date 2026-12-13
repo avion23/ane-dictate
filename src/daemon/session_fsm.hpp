@@ -41,6 +41,8 @@ struct SessionEffects {
 // socket clients (START/STOP/ABORT) and hotkey-driven live dictation.
 class DaemonSessionFSM {
     SessionState state_ = SessionState::idle;
+    uint64_t transitions_ = 0;
+    std::optional<SessionEvent> last_event_{};
 
     static SessionEffects reject(std::string_view error, std::optional<HudState> hud = std::nullopt) {
         SessionEffects fx{};
@@ -49,8 +51,14 @@ class DaemonSessionFSM {
         return fx;
     }
 
+    void record_transition(SessionState next, SessionEvent event) noexcept {
+        state_ = next;
+        ++transitions_;
+        last_event_ = event;
+    }
+
     SessionEffects abort_to_idle() {
-        state_ = SessionState::idle;
+        record_transition(SessionState::idle, SessionEvent::abort);
         SessionEffects fx{};
         fx.accepted = true;
         fx.abort_all = true;
@@ -60,9 +68,11 @@ class DaemonSessionFSM {
     }
 
   public:
-    SessionState state() const { return state_; }
-    bool is_recording() const { return state_ != SessionState::idle; }
-    bool is_live() const {
+    SessionState state() const noexcept { return state_; }
+    uint64_t transitions() const noexcept { return transitions_; }
+    std::optional<SessionEvent> last_event() const noexcept { return last_event_; }
+    bool is_recording() const noexcept { return state_ != SessionState::idle; }
+    bool is_live() const noexcept {
         return state_ == SessionState::live_active || state_ == SessionState::live_finalizing;
     }
 
@@ -71,7 +81,7 @@ class DaemonSessionFSM {
         case SessionState::idle:
             switch (event) {
             case SessionEvent::socket_start: {
-                state_ = SessionState::socket_recording;
+                record_transition(SessionState::socket_recording, event);
                 SessionEffects fx{};
                 fx.accepted = true;
                 fx.start_socket = true;
@@ -80,7 +90,7 @@ class DaemonSessionFSM {
             case SessionEvent::socket_stop:
                 return reject("not recording");
             case SessionEvent::live_start: {
-                state_ = SessionState::live_active;
+                record_transition(SessionState::live_active, event);
                 SessionEffects fx{};
                 fx.accepted = true;
                 fx.start_live = true;
@@ -93,8 +103,11 @@ class DaemonSessionFSM {
                 return reject("live dictation is not active");
             case SessionEvent::live_finish_complete:
                 return reject("live dictation is not finalizing");
-            case SessionEvent::abort:
-                return abort_to_idle();
+            case SessionEvent::abort: {
+                SessionEffects fx{};
+                fx.accepted = true;
+                return fx;
+            }
             }
             break;
 
@@ -103,7 +116,7 @@ class DaemonSessionFSM {
             case SessionEvent::socket_start:
                 return reject("already recording");
             case SessionEvent::socket_stop: {
-                state_ = SessionState::idle;
+                record_transition(SessionState::idle, event);
                 SessionEffects fx{};
                 fx.accepted = true;
                 fx.stop_socket = true;
@@ -130,7 +143,7 @@ class DaemonSessionFSM {
             case SessionEvent::live_start:
                 return reject("live dictation already active");
             case SessionEvent::live_begin_finalize: {
-                state_ = SessionState::live_finalizing;
+                record_transition(SessionState::live_finalizing, event);
                 SessionEffects fx{};
                 fx.accepted = true;
                 fx.stop_live = true;
@@ -140,7 +153,7 @@ class DaemonSessionFSM {
             case SessionEvent::live_finish_complete:
                 return reject("live dictation is not finalizing");
             case SessionEvent::live_cancel: {
-                state_ = SessionState::idle;
+                record_transition(SessionState::idle, event);
                 SessionEffects fx{};
                 fx.accepted = true;
                 fx.abort_all = true;
@@ -164,7 +177,7 @@ class DaemonSessionFSM {
             case SessionEvent::live_begin_finalize:
                 return reject("live dictation already finalizing");
             case SessionEvent::live_finish_complete: {
-                state_ = SessionState::idle;
+                record_transition(SessionState::idle, event);
                 SessionEffects fx{};
                 fx.accepted = true;
                 fx.hud_set = HudState::committing;
@@ -172,7 +185,7 @@ class DaemonSessionFSM {
                 return fx;
             }
             case SessionEvent::live_cancel: {
-                state_ = SessionState::idle;
+                record_transition(SessionState::idle, event);
                 SessionEffects fx{};
                 fx.accepted = true;
                 fx.abort_all = true;

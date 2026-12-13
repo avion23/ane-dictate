@@ -141,6 +141,7 @@ class ClientReactor {
     void close_slot(Slot &slot) noexcept;
     void begin_write(Slot &slot, std::string reply);
     void on_readable(Slot &slot);
+    void on_pending_readable(Slot &slot);
     void on_writable(Slot &slot);
 };
 } // namespace dictate::ipc

@@ -482,6 +482,85 @@ void async_reactor_checks() {
               "complete() returns false for expired pending request");
     }
 
+    // Flow 2: Disconnecting max_clients pending clients triggers EVFILT_READ EV_EOF and reclaims slots promptly
+    // (well before pending_timeout).
+    {
+        const std::string eof_path = dir + "/eof.sock";
+        const Fd eof_lock = claim(eof_path);
+        const Listener eof_listener(eof_path);
+        const int efl = fcntl(eof_listener.fd(), F_GETFL, 0);
+        check(efl >= 0 && fcntl(eof_listener.fd(), F_SETFL, efl | O_NONBLOCK) == 0, "eof reactor O_NONBLOCK");
+        const Fd eof_kq(kqueue());
+        struct kevent ereg[2]{};
+        EV_SET(&ereg[0], eof_listener.fd(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
+        EV_SET(&ereg[1], kShutdownId, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+        check(kevent(eof_kq.get(), ereg, 2, nullptr, 0, nullptr) == 0, "eof reactor kevent register");
+        std::atomic<size_t> deferred_count{0};
+        std::thread eof_server([&] {
+            ClientReactor reactor(
+                eof_kq.get(), eof_listener.fd(),
+                ClientReactor::AsyncHandler([&](uint64_t, std::string_view line) -> std::optional<std::string> {
+                    if (line == "FAST")
+                        return std::string("OK fast");
+                    if (line == "DEFER") {
+                        deferred_count.fetch_add(1, std::memory_order_release);
+                        return std::nullopt;
+                    }
+                    return std::string("ERR unknown");
+                }),
+                std::chrono::seconds(5), std::chrono::seconds(5));
+            struct kevent batch[16];
+            for (;;) {
+                struct timespec ts {};
+                const struct timespec *to = reactor.next_timeout(ts);
+                const int n = kevent(eof_kq.get(), nullptr, 0, batch, 16, to);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n < 0)
+                    break;
+                bool stop = false;
+                for (int i = 0; i < n; ++i)
+                    if (batch[i].filter == EVFILT_USER && batch[i].ident == kShutdownId)
+                        stop = true;
+                if (stop)
+                    break;
+                bool listener_ready = false;
+                for (int i = 0; i < n; ++i) {
+                    if (batch[i].filter == EVFILT_READ && int(batch[i].ident) == eof_listener.fd())
+                        listener_ready = true;
+                    else if (batch[i].filter == EVFILT_READ || batch[i].filter == EVFILT_WRITE)
+                        reactor.handle_event(int(batch[i].ident), batch[i].filter);
+                }
+                if (listener_ready)
+                    reactor.accept_available();
+                reactor.expire_timed_out();
+            }
+        });
+        {
+            std::vector<Fd> pending_clients;
+            for (size_t i = 0; i < ClientReactor::max_clients; ++i) {
+                Fd c(raw_connect(eof_path));
+                write_all(c.get(), "DEFER\n");
+                pending_clients.push_back(std::move(c));
+            }
+            const auto dl = Clock::now() + std::chrono::seconds(1);
+            while (deferred_count.load(std::memory_order_acquire) < ClientReactor::max_clients && Clock::now() < dl)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            check(deferred_count.load(std::memory_order_acquire) == ClientReactor::max_clients,
+                  "all max_clients entered Phase::pending");
+        } // All 8 pending clients disconnect simultaneously while pending_timeout is 5 s.
+        const auto t0 = Clock::now();
+        const auto fast = request(eof_path, "FAST");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        check(fast && *fast == "OK fast" && ms < 250,
+              "disconnected pending clients reclaim slots immediately via EV_EOF (not 5 s pending_timeout)");
+        struct kevent eshut {};
+        EV_SET(&eshut, kShutdownId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        (void)kevent(eof_kq.get(), &eshut, 1, nullptr, 0, nullptr);
+        eof_server.join();
+        unlink((eof_path + ".lock").c_str());
+    }
+
     struct kevent shut {};
     EV_SET(&shut, kShutdownId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
     check(kevent(kq.get(), &shut, 1, nullptr, 0, nullptr) == 0, "trigger async reactor shutdown");

@@ -344,6 +344,7 @@ int main() {
             std::atomic<int> stop_count{0};
             std::atomic<int> abort_count{0};
             std::atomic<bool> hold_abort{false};
+            std::atomic<bool> force_timeout{false};
             WakeSignal abort_entered;
             WakeSignal abort_release;
 
@@ -418,6 +419,8 @@ int main() {
 
             Recorder::Wake on_wait_for(size_t until_sample, Clock::time_point deadline,
                                        const std::function<bool()> &interrupted) {
+                if (force_timeout.exchange(false, std::memory_order_acq_rel))
+                    return Recorder::Wake::timeout;
                 for (;;) {
                     if (interrupted())
                         return Recorder::Wake::interrupted;
@@ -517,7 +520,7 @@ int main() {
                   "empty-cut ABORT prevented any microphone start effect");
         }
 
-        // 6b. P0.1 ABORT boundary preservation across intervening STOP (`recording; ABORT; STOP; ABORT -> STOP=ERR`).
+        // 6b. P0.1 ABORT boundary & causal superseding across intervening STOP (`recording; ABORT; STOP; ABORT -> ERR aborted`).
         {
             check(pause_actor_at_empty_cut("START"), "START enters recording and EngineActor pauses while recording");
             check(*request(test_sock, "ABORT") == "OK", "first ABORT replies OK");
@@ -532,10 +535,10 @@ int main() {
 
             resume_actor_from_empty_cut();
             const auto stop_r = read_line(stop_c.get(), max_reply, Clock::now() + std::chrono::seconds(2));
-            check(stop_r && *stop_r == "ERR not recording",
-                  "intervening STOP between two ABORTs is rejected (abort boundary preserved)");
+            check(stop_r && *stop_r == "ERR aborted",
+                  "intervening STOP superseded by second ABORT returns ERR aborted");
             check(rec.stop_count.load() == 0 && rec.state.load() == Recorder::CaptureState::stopped,
-                  "STOP after ABORT did not run stop()");
+                  "STOP superseded by ABORT did not run stop()");
             check(*request(test_sock, "STATUS") == "OK idle", "STATUS reports OK idle after abort finishes");
         }
 
@@ -623,16 +626,14 @@ int main() {
                         continue;
                     }
                     const std::string &got = async_replies[size_t(async_idx++)];
-                    if (seq[size_t(i)] == Cmd::start) {
-                        const bool newer_abort_exists = last_abort_pos > i;
-                        if (newer_abort_exists) {
-                            if (got != "ERR aborted")
-                                all_perms_ok = false;
-                        } else {
-                            const auto fx = ref_fsm.transition(SessionEvent::socket_start);
-                            if (fx.accepted ? (got != "OK") : (got.rfind("ERR ", 0) != 0))
-                                all_perms_ok = false;
-                        }
+                    const bool newer_abort_exists = last_abort_pos > i;
+                    if (newer_abort_exists) {
+                        if (got != "ERR aborted")
+                            all_perms_ok = false;
+                    } else if (seq[size_t(i)] == Cmd::start) {
+                        const auto fx = ref_fsm.transition(SessionEvent::socket_start);
+                        if (fx.accepted ? (got != "OK") : (got.rfind("ERR ", 0) != 0))
+                            all_perms_ok = false;
                     } else {
                         const auto fx = ref_fsm.transition(SessionEvent::socket_stop);
                         if (fx.accepted ? (got.rfind("OK", 0) != 0) : (got != "ERR not recording"))
@@ -710,6 +711,70 @@ int main() {
             check(stop_r && *stop_r == "OK hello from test", "STOP transcribes lossless recording after flood");
             check(rec.recorded_total.load() == kTotalAudio && rec.ring.dropped() == 0,
                   "recorded_samples == produced_samples (72000 > 65536) with 0 dropped samples");
+        }
+
+        // 6f. Flow 2: Causal ABORT uniformly supersedes queued STOP and TRANSCRIBE, while STOP after ABORT still
+        //     sees the abort boundary and returns "ERR not recording".
+        {
+            const int stops_before = rec.stop_count.load();
+            check(pause_actor_at_empty_cut("START"), "START enters recording before queued STOP+ABORT");
+            const Fd stop_c(raw_connect(test_sock));
+            write_all(stop_c.get(), "STOP\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            (void)request(test_sock, "STATUS");
+            check(*request(test_sock, "ABORT") == "OK", "ABORT after queued STOP succeeds immediately");
+            resume_actor_from_empty_cut();
+            const auto stop_r = read_line(stop_c.get(), max_reply, Clock::now() + std::chrono::seconds(2));
+            check(stop_r && *stop_r == "ERR aborted", "queued STOP superseded by ABORT returns ERR aborted");
+            check(rec.stop_count.load() == stops_before && rec.state.load() == Recorder::CaptureState::stopped,
+                  "queued STOP superseded by ABORT never runs stop()");
+
+            // Queued TRANSCRIBE superseded by ABORT must return ERR aborted without entering inference.
+            const int calls_before = tmodel.calls.load(std::memory_order_acquire);
+            check(pause_actor_at_empty_cut("RELOAD_VOCAB"), "pause actor before queued TRANSCRIBE+ABORT");
+            const Fd tr_c(raw_connect(test_sock));
+            write_all(tr_c.get(), "TRANSCRIBE " + wav_path + " en\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            (void)request(test_sock, "STATUS");
+            check(*request(test_sock, "ABORT") == "OK", "ABORT after queued TRANSCRIBE succeeds immediately");
+            resume_actor_from_empty_cut();
+            const auto tr_r = read_line(tr_c.get(), max_reply, Clock::now() + std::chrono::seconds(2));
+            check(tr_r && *tr_r == "ERR aborted", "queued TRANSCRIBE superseded by ABORT returns ERR aborted");
+            check(tmodel.calls.load(std::memory_order_acquire) == calls_before,
+                  "superseded TRANSCRIBE never entered inference");
+
+            // STOP arriving AFTER ABORT (no trailing ABORT) observes the abort boundary -> ERR not recording.
+            check(pause_actor_at_empty_cut("START"), "START enters recording before ABORT+STOP");
+            check(*request(test_sock, "ABORT") == "OK", "ABORT before STOP succeeds");
+            const Fd stop_after(raw_connect(test_sock));
+            write_all(stop_after.get(), "STOP\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            (void)request(test_sock, "STATUS");
+            resume_actor_from_empty_cut();
+            const auto stop_after_r = read_line(stop_after.get(), max_reply, Clock::now() + std::chrono::seconds(2));
+            check(stop_after_r && *stop_after_r == "ERR not recording",
+                  "STOP arriving after ABORT returns ERR not recording");
+        }
+
+        // 6g. Flow 2: Recorder::Wake::timeout during socket_recording aborts cleanly and records mic_stalled.
+        {
+            const int aborts_before = rec.abort_count.load();
+            rec.force_timeout.store(true, std::memory_order_release);
+            check(*request(test_sock, "START") == "OK", "START enters socket_recording before simulated stall");
+            const auto wait_idle = Clock::now() + std::chrono::seconds(2);
+            std::optional<std::string> st;
+            while (Clock::now() < wait_idle) {
+                st = request(test_sock, "STATUS");
+                if (st && *st == "OK idle")
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(st && *st == "OK idle" && rec.state.load() == Recorder::CaptureState::stopped &&
+                      rec.abort_count.load() > aborts_before,
+                  "socket_recording timeout aborts recorder and returns daemon to idle");
+            const auto trace = request(test_sock, "TRACE");
+            check(trace && trace->find("\"mic_stalled\"") != std::string::npos,
+                  "socket_recording timeout records mic_stalled diagnostic");
         }
 
         struct kevent trig {};
