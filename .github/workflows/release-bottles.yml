@@ -1,9 +1,9 @@
 name: Release Homebrew Bottles
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types:
+      - published
   pull_request:
     paths:
       - "Formula/**"
@@ -50,6 +50,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: ${{ steps.tap.outputs.dir }}
+          ref: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')) && 'main' || '' }}
           fetch-depth: 0
 
       - name: Trust tap explicitly (Homebrew 6.0+ Tap Trust)
@@ -60,7 +61,7 @@ jobs:
       - name: Run brew style
         run: |
           set -euo pipefail
-          brew style "${{ steps.tap.outputs.dir }}/Formula/ane-dictate.rb"
+          brew style "${{ steps.tap.outputs.name }}"
 
       - name: Run brew audit --strict --online
         run: |
@@ -95,7 +96,8 @@ jobs:
           set -euo pipefail
           TAP_NAME="${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}"
           TAP_DIR="$(brew --repository)/Library/Taps/${GITHUB_REPOSITORY_OWNER}/homebrew-${TAP_REPO_NAME}"
-          FORMULA_NAME="${{ inputs.formula != '' && inputs.formula || format('{0}/{1}/ane-dictate', github.repository_owner, env.TAP_REPO_NAME) }}"
+          INPUT_FORMULA="${{ inputs.formula }}"
+          FORMULA_NAME="${INPUT_FORMULA:-${TAP_NAME}/ane-dictate}"
           echo "name=${TAP_NAME}" >> "${GITHUB_OUTPUT}"
           echo "dir=${TAP_DIR}" >> "${GITHUB_OUTPUT}"
           echo "formula=${FORMULA_NAME}" >> "${GITHUB_OUTPUT}"
@@ -104,6 +106,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: ${{ steps.tap.outputs.dir }}
+          ref: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')) && 'main' || '' }}
           fetch-depth: 0
 
       - name: Trust tap explicitly (Homebrew 6.0+ Tap Trust)
@@ -123,8 +126,8 @@ jobs:
       - name: Prepare Homebrew test-bot environment
         run: |
           set -euo pipefail
-          brew test-bot --only-cleanup-before
-          brew test-bot --only-setup
+          brew test-bot --only-cleanup-before --tap="${{ steps.tap.outputs.name }}"
+          brew test-bot --only-setup --tap="${{ steps.tap.outputs.name }}"
 
       - name: Build and test bottle
         run: |
@@ -180,7 +183,7 @@ jobs:
   publish-bottles:
     name: Publish bottles & attestations to ghcr.io
     needs: build-bottles
-    if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    if: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
     runs-on: macos-15
     permissions:
       contents: write
