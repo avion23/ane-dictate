@@ -77,10 +77,10 @@ jobs:
           set -euo pipefail
           brew audit --strict --online --formula "${{ steps.tap.outputs.name }}/ane-dictate"
 
-      - name: Run brew test-bot tap syntax check
+      - name: Run brew readall across all OS/arch
         run: |
           set -euo pipefail
-          brew test-bot --only-tap-syntax --tap="${{ steps.tap.outputs.name }}"
+          brew readall --aliases --os=all --arch=all "${{ steps.tap.outputs.name }}"
 
   build-bottles:
     name: Build bottle (${{ matrix.bottle_tag }})
