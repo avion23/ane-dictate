@@ -47,7 +47,8 @@ DEFAULT_OUTPUT_DIR = REPO_ROOT / "data" / "personal_voice"
 DEFAULT_EVAL_STREAM = REPO_ROOT / "build" / "eval-stream"
 DEFAULT_MODEL_DIR = Path.home() / "Library" / "Application Support" / "ane-dictate" / "cohere"
 DEFAULT_BACKEND = "cohere-coreml"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+GEMINI_API_KEY_ENV_VARS: tuple[str, ...] = ("GEMINI_API_KEY", "GEMINI_AI_ULTRA_API_KEY")
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 TARGET_SAMPLE_RATE = 16000
@@ -175,14 +176,16 @@ def redact_secret(text: str, secret: str | None) -> str:
 
 
 def read_gemini_api_key(env: Mapping[str, str] | None = None) -> str:
-    """Reads `GEMINI_API_KEY` strictly from environment; fails loudly if unset or blank."""
+    """Reads `GEMINI_API_KEY` (or `GEMINI_AI_ULTRA_API_KEY`) strictly from environment; fails loudly if unset."""
     source = os.environ if env is None else env
-    raw = source.get("GEMINI_API_KEY", "").strip()
-    if not raw:
-        raise GeminiError(
-            "GEMINI_API_KEY environment variable is not set. Export GEMINI_API_KEY or pass --no-gemini --ref-text."
-        )
-    return raw
+    for var_name in GEMINI_API_KEY_ENV_VARS:
+        raw = source.get(var_name, "").strip()
+        if raw:
+            return raw
+    raise GeminiError(
+        "GEMINI_API_KEY (or GEMINI_AI_ULTRA_API_KEY) environment variable is not set. "
+        "Export an API key or pass --no-gemini --ref-text."
+    )
 
 
 def inspect_wav(path: Path) -> WavMetadata:
@@ -559,7 +562,7 @@ def parse_gemini_response(data: Mapping[str, Any]) -> tuple[str, str | None, dic
 
     text_chunks: list[str] = []
     for part in parts:
-        if isinstance(part, Mapping) and isinstance(part.get("text"), str):
+        if isinstance(part, Mapping) and not part.get("thought") and isinstance(part.get("text"), str):
             text_chunks.append(part["text"])
 
     usage = data.get("usageMetadata")
@@ -1122,7 +1125,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--gemini-model",
         default=DEFAULT_GEMINI_MODEL,
-        help=f"Gemini model ID for ground-truth transcription (default: {DEFAULT_GEMINI_MODEL}).",
+        help=(
+            f"Gemini model ID for ground-truth transcription (default: {DEFAULT_GEMINI_MODEL}; "
+            "other verified audio models: gemini-4-neon, gemini-3.8-flash, gemini-3.5-transcribe)."
+        ),
     )
     parser.add_argument(
         "--gemini-timeout",

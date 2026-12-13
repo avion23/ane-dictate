@@ -59,8 +59,8 @@ def test_gemini_payload_and_request_headers_never_embed_key_in_url() -> None:
     assert payload["generationConfig"]["temperature"] == 0.0
 
     fake_secret = "TEST-FAKE-GEMINI-KEY-987654321"
-    req = vc.build_gemini_http_request("models/gemini-2.5-pro", fake_secret, payload)
-    assert req.full_url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+    req = vc.build_gemini_http_request("models/gemini-4-hydrogen", fake_secret, payload)
+    assert req.full_url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent"
     assert fake_secret not in req.full_url
     assert req.data is not None and fake_secret.encode("utf-8") not in req.data
     assert req.get_header("X-goog-api-key") == fake_secret
@@ -69,7 +69,7 @@ def test_gemini_payload_and_request_headers_never_embed_key_in_url() -> None:
     with pytest.raises(vc.GeminiError, match="empty WAV"):
         vc.build_gemini_request_payload(b"")
     with pytest.raises(vc.GeminiError, match="invalid Gemini model"):
-        vc.gemini_endpoint_url("gemini-2.5-pro?key=leak")
+        vc.gemini_endpoint_url("gemini-4-hydrogen?key=leak")
     with pytest.raises(vc.GeminiError, match="inline limit"):
         vc.build_gemini_request_payload(b"x" * (vc.GEMINI_MAX_INLINE_BYTES + 1))
 
@@ -83,6 +83,8 @@ def test_api_key_never_leaked_in_http_tls_network_errors_or_saved_reports(tmp_pa
     with pytest.raises(vc.GeminiError, match="GEMINI_API_KEY"):
         vc.read_gemini_api_key(env={})
     assert vc.read_gemini_api_key(env={"GEMINI_API_KEY": f"  {secret}  "}) == secret
+    assert vc.read_gemini_api_key(env={"GEMINI_AI_ULTRA_API_KEY": f"  {secret}  "}) == secret
+    assert vc.read_gemini_api_key(env={"GEMINI_API_KEY": "primary", "GEMINI_AI_ULTRA_API_KEY": "ultra"}) == "primary"
 
     # 1. HTTP error echoing both raw and URL-encoded API key in response body
     def _http_err_urlopen(_req: Any, timeout: float = 120.0) -> Any:
@@ -171,7 +173,13 @@ def test_gemini_response_parsing_strict_and_fails_loudly() -> None:
     ok_body = {
         "candidates": [
             {
-                "content": {"parts": [{"text": "Hallo, let's test "}, {"text": "code-switching!"}]},
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "Internal reasoning should not appear in transcript."},
+                        {"text": "Hallo, let's test "},
+                        {"text": "code-switching!"},
+                    ]
+                },
                 "finishReason": "STOP",
             }
         ],
@@ -179,6 +187,7 @@ def test_gemini_response_parsing_strict_and_fails_loudly() -> None:
     }
     text, reason, usage = vc.parse_gemini_response(ok_body)
     assert text == "Hallo, let's test code-switching!"
+    assert vc.DEFAULT_GEMINI_MODEL == "gemini-4-hydrogen"
     assert reason == "STOP"
     assert usage == {"promptTokenCount": 120, "candidatesTokenCount": 9}
 

@@ -86,7 +86,7 @@ uv run ane-weights cohere-pipeline \
 | **M4 Max — `cohere-nano` `q4`** (`24L`) | `292.6 MiB` | `84.8 MiB` | `2,240 / 2,240` (`100%`) | `89 ms` | `short_en` `43.0 ms`, `long_en` `132.4 ms`, `Peak 178 MB`; `eval_quality_v1` `6.38%` OpenASR WER (`N = 1,301`) |
 | **M4 Max — `cohere` `2.0B q4` `v2`** (`48L`, `3×16L`, `FP16=15`, `Q8=34`) | `1,275.6 MiB` | `159.1 MiB` | **`5,535 / 5,535`** (`100%`) | `194 ms` | `short_en` `99.3 ms`, `long_en` `295.2 ms`, `Peak 287 MB`; 3-stage ANE median `38.50 ms` (`12.89/12.81/12.80 ms`), **`0` Inf / `0` NaN** (`5` stress clips / `9` chunks) |
 | **M4 Max — `cohere` `2.0B q8` `v2`** (`48L`, `3×16L`, `FP16=23`, `Q8=34`, Mac optimal) | `2,150.1 MiB` | ↓ | **`5,535 / 5,535`** (`100%`) | `192 ms` | `short_en` **`64.85 ms`** (`2.4×` NEON dec), `long_en` `290.5 ms`, `Peak 282 MB`; 3-stage ANE median **`38.03 ms`** (`12.75/12.61/12.68 ms`), **`0` Inf / `0` NaN** (`5` stress clips / `9` chunks) |
-| **iPhone 14 Pro Max (`A16`) — `cohere` `2.0B q4`** | `1,275.6 MiB` | ↓ | `100%` ANE | `1.86 s` | `5.855 s` clip in **`221.2 ms`** (`26.5×` RTFx, `0.0%` WER at `N = 17`, `0` Jetsam crashes) |
+| **iPhone 14 Pro Max (`A16`) — `cohere` `2.0B q4` `v2`** | `1,275.6 MiB` | ↓ | **`5,535 / 5,535`** (`100%` ANE) | **`412.7 ms`** | `5.855 s` clip in **`149.98 ms`** (**`39.0×`** RTFx: frontend `6.75 ms`, 3-stage ANE `56.13 ms`, NEON INT8 dec `87.11 ms`; `0.0%` WER at `N = 17`, `0` Jetsam crashes) |
 
 ### 4.2 Freshly Verified `v2` Quality & Paired-Bootstrap 95% BCa Comparisons (`batch`)
 
