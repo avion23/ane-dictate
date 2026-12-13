@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace dictate {
 namespace {
@@ -261,6 +260,7 @@ void Recorder::start(SampleWindow::Mode mode) {
     try {
         open_queue();
         state_.store(CaptureState::running, std::memory_order_seq_cst);
+        stopped_wake_.signal();
         check(AudioQueueStart(queue_.get(), nullptr), "AudioQueueStart");
     } catch (...) {
         // If open_queue() failed while still in `starting`, tear down directly on this owner thread so close() never
@@ -270,6 +270,7 @@ void Recorder::start(SampleWindow::Mode mode) {
             ring_.discard_all();
             (void)samples_.take_from(0);
             state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+            stopped_wake_.signal();
             if (wake_)
                 wake_->signal();
         } else {
@@ -290,6 +291,7 @@ void Recorder::close() {
                 ring_.discard_all();
                 (void)samples_.take_from(0);
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                stopped_wake_.signal();
                 if (wake_)
                     wake_->signal();
                 return;
@@ -305,6 +307,7 @@ void Recorder::close() {
                 ring_.discard_all();
                 (void)samples_.take_from(0);
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                stopped_wake_.signal();
                 if (wake_)
                     wake_->signal();
                 return;
@@ -321,11 +324,11 @@ void Recorder::close() {
             break;
         case CaptureState::starting:
         case CaptureState::stopping:
-            // Another thread currently owns queue_ setup or teardown. Keep signalling and wait lock-free until it
-            // reaches `stopped` (or transitions out of `starting`) so ~Recorder() / restart never races teardown.
+            // Another thread currently owns queue_ setup or teardown. Signal the consumer wake and block on
+            // stopped_wake_ (zero polling) until the owning thread leaves starting/stopping.
             if (wake_)
                 wake_->signal();
-            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            stopped_wake_.wait();
             break;
         }
     }
@@ -353,6 +356,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
 
         if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
             state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+            stopped_wake_.signal();
             if (wake_)
                 wake_->signal();
             return Wake::stopped;
@@ -364,6 +368,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
             CaptureState rec = CaptureState::recovering;
             if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                stopped_wake_.signal();
                 if (wake_)
                     wake_->signal();
                 return Wake::stopped;
@@ -378,6 +383,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
             if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
                 teardown_queue();
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                stopped_wake_.signal();
                 if (wake_)
                     wake_->signal();
                 return Wake::stopped;
@@ -399,6 +405,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
             teardown_queue();
             if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
                 state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                stopped_wake_.signal();
                 if (wake_)
                     wake_->signal();
                 return Wake::stopped;
@@ -411,6 +418,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
                 CaptureState rec = CaptureState::recovering;
                 if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
                     state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+                    stopped_wake_.signal();
                     if (wake_)
                         wake_->signal();
                     return Wake::stopped;
@@ -496,6 +504,7 @@ Recorder::AudioSlice Recorder::freeze_slice_from(size_t from) {
     const size_t end = samples_.end();
     AudioSlice slice{samples_.take_from(from), start, end};
     state_.store(CaptureState::frozen, std::memory_order_seq_cst);
+    stopped_wake_.signal();
     return slice;
 }
 
@@ -517,6 +526,7 @@ Recorder::AudioSlice Recorder::stop_slice_from(size_t from) {
     AudioSlice slice{samples_.take_from(from), start, end};
     ring_.discard_all();
     state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+    stopped_wake_.signal();
     if (wake_)
         wake_->signal();
     return slice;

@@ -33,20 +33,24 @@ struct Release {
 template <typename T> using Owned = std::unique_ptr<std::remove_pointer_t<T>, Release>;
 
 // Wait briefly if Ctrl/Cmd/Option is physically held (e.g., user lifting fingers right after Ctrl+Cmd+D stops
-// dictation) so synthetic key events never collide with apps polling live modifier flags. Strictly bounded.
-void wait_for_shortcut_modifiers_released() {
+// dictation) so synthetic key events never collide with apps polling live modifier flags. Strictly bounded; zero
+// polling via WakeSignal triggered by Hotkeys's CGEventTap on kCGEventFlagsChanged.
+void wait_for_shortcut_modifiers_released(WakeSignal *modifier_release_wake) {
     constexpr auto max_wait = std::chrono::milliseconds(200);
-    constexpr auto poll_step = std::chrono::milliseconds(5);
     const auto shortcut_held = [] {
         return (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & shortcut_modifiers) != 0;
     };
     if (!shortcut_held())
         return;
     const auto deadline = std::chrono::steady_clock::now() + max_wait;
+    if (!modifier_release_wake) {
+        WakeSignal bounded_wait;
+        (void)bounded_wait.wait_until(deadline);
+        return;
+    }
     while (shortcut_held()) {
-        if (std::chrono::steady_clock::now() >= deadline)
+        if (!modifier_release_wake->wait_until(deadline))
             return;
-        std::this_thread::sleep_for(poll_step);
     }
 }
 
@@ -182,7 +186,7 @@ HotkeyFilter::Action HotkeyFilter::evaluate(EventKind kind, int64_t keycode, uin
     return Action::pass_through;
 }
 
-void type_text(std::string_view utf8) {
+void type_text(std::string_view utf8, WakeSignal *modifier_release_wake) {
     if (utf8.empty())
         return; // nothing to post, and an empty view may carry no byte pointer to decode from
     auto string = decode(utf8);
@@ -202,7 +206,7 @@ void type_text(std::string_view utf8) {
         std::fputs("ane-dictate: cannot create a private keyboard event source\n", stderr);
         return;
     }
-    wait_for_shortcut_modifiers_released();
+    wait_for_shortcut_modifiers_released(modifier_release_wake);
     std::vector<UniChar> units(size_t(CFStringGetLength(string.get())));
     CFStringGetCharacters(string.get(), CFRangeMake(0, CFIndex(units.size())), units.data());
     for (size_t at = 0; at < units.size();) {
@@ -234,7 +238,7 @@ void type_text(std::string_view utf8) {
     }
 }
 
-void erase_chars(size_t count) {
+void erase_chars(size_t count, WakeSignal *modifier_release_wake) {
     if (count == 0)
         return;
     const Owned<CGEventSourceRef> source(CGEventSourceCreate(kCGEventSourceStatePrivate));
@@ -242,7 +246,7 @@ void erase_chars(size_t count) {
         std::fputs("ane-dictate: cannot create a private keyboard event source\n", stderr);
         return;
     }
-    wait_for_shortcut_modifiers_released();
+    wait_for_shortcut_modifiers_released(modifier_release_wake);
     for (size_t i = 0; i < count; ++i)
         post_key(source.get(), key_delete, nullptr, 0);
 }
@@ -349,9 +353,10 @@ struct Hotkeys::FallbackState {
     }
 };
 
-Hotkeys::Hotkeys(std::function<bool(Hotkey)> on_key)
+Hotkeys::Hotkeys(std::function<bool(Hotkey)> on_key, std::shared_ptr<WakeSignal> modifier_release_wake)
     : on_key_(std::make_shared<std::function<bool(Hotkey)>>(std::move(on_key))),
       fallback_(std::make_shared<FallbackState>(on_key_)),
+      modifier_release_wake_(std::move(modifier_release_wake)),
       thread_([this] { run(); }) {}
 
 Hotkeys::~Hotkeys() {
@@ -442,7 +447,9 @@ void Hotkeys::run() {
 
     const auto try_tap = [&] {
         return CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-                                CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), on_event, this);
+                                CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
+                                    CGEventMaskBit(kCGEventFlagsChanged),
+                                on_event, this);
     };
     const auto release_tap = [&] {
         if (!tap_)
@@ -605,6 +612,10 @@ CGEventRef Hotkeys::handle(CGEventType type, CGEventRef event) {
     case kCGEventKeyUp:
         kind = HotkeyFilter::EventKind::key_up;
         break;
+    case kCGEventFlagsChanged:
+        if (modifier_release_wake_ && (CGEventGetFlags(event) & shortcut_modifiers) == 0)
+            modifier_release_wake_->signal();
+        return event;
     default:
         return event;
     }

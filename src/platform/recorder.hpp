@@ -61,6 +61,7 @@ class Recorder {
     mutable SpscSampleRing ring_;
     mutable SampleWindow samples_; // consumer thread only
     std::shared_ptr<WakeSignal> wake_;
+    WakeSignal stopped_wake_;
     std::atomic<LevelSink> level_sink_{LevelSink{}};
     // RT AudioQueue producer-hot state isolated on its own 128 B Apple Silicon cache line.
     alignas(128) HighPassFilter filter_; // AudioQueue callback thread while running; consumer thread while stopped/recovering

@@ -280,8 +280,11 @@ void enforce_unmetered_wifi_preflight(bool allow_metered) {
         });
         nw_path_monitor_start(mon);
         const auto deadline = CFAbsoluteTimeGetCurrent() + 2.0;
-        while (!got_path && CFAbsoluteTimeGetCurrent() < deadline) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+        while (!got_path) {
+            const CFTimeInterval rem = deadline - CFAbsoluteTimeGetCurrent();
+            if (rem <= 0.0)
+                break;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, rem, true);
         }
         nw_path_monitor_cancel(mon);
 
@@ -342,7 +345,7 @@ void fetch_https_file(const std::string &url, const fs::path &part, bool resumab
         NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
         [task resume];
         while (!delegate.completed) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, true);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 86400.0, true);
         }
         [session finishTasksAndInvalidate];
 

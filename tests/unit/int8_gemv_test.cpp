@@ -336,7 +336,8 @@ int main() {
     verify_gemm(67, 1280, 55, false, 6);  // Cohere 2.0B cross_kv cols=1280 (> batch_blk=48) + row tail
     verify_gemm(256, 256, 6, false, 0);   // lanes == 0 means one
 
-    // Verify LaneTeam per-lane done generation tracking across varying active_lanes counts.
+    // Verify LaneTeam per-lane done generation tracking across varying active_lanes counts,
+    // including kernel-parked idle wakeups (> 5 ms idle past 100 us spin) and parked-worker shutdown.
     {
         dictate::simd::LaneTeam team(6);
         std::vector<int> hits(6, 0);
@@ -349,6 +350,19 @@ int main() {
             for (size_t l = 0; l < 6; ++l)
                 check(hits[l] == (l < active ? 1 : 0), "LaneTeam active_lanes dispatch exactness");
         }
+        // Let workers finish the ~100 us spin + yields and enter 0 Hz kernel park, then wake and verify dispatch.
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        std::fill(hits.begin(), hits.end(), 0);
+        auto slow_lane = [](void *ctx, size_t lane) {
+            if (lane == 3)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2)); // exercises dispatcher done-park
+            (*static_cast<std::vector<int> *>(ctx))[lane] += 1;
+        };
+        team.parallel_for(6, slow_lane, &hits);
+        for (size_t l = 0; l < 6; ++l)
+            check(hits[l] == 1, "LaneTeam wakes cleanly from kernel park and waits on slow worker");
+        // Park workers again before ~LaneTeam() to verify clean parked-worker shutdown.
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
     return 0;
 }

@@ -2,15 +2,20 @@
 
 #include <algorithm>
 #include <arm_neon.h>
-#include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <limits>
+#include <os/os_sync_wait_on_address.h>
 #include <pthread/qos.h>
 #include <stdexcept>
 #include <string>
+#include <sys/event.h>
 #include <sys/sysctl.h>
+#include <system_error>
+#include <unistd.h>
 
 namespace dictate::simd {
 namespace {
@@ -466,25 +471,44 @@ inline uint64_t us_to_ticks(uint64_t freq_hz, uint64_t us) {
     return (eff_freq * us + 999999ull) / 1000000ull;
 }
 
-// Time-bounded lock-free backoff using ARM64 CNTVCT_EL0:
-// 1. Active ISB-paced spin for `spin_ticks` (~100 us) keeps workers awake across decode gaps (~10-80 us).
-// 2. 32 scheduler yields before sleeping so preempted peers can make progress under oversubscription.
-// 3. 50 us short sleep during active streaming gaps (< idle_ramp_ticks), ramping to 1 ms when long-idle.
-inline void backoff_wait(uint64_t start_tick, uint64_t spin_ticks, uint64_t idle_ramp_ticks, unsigned &yields) {
-    const uint64_t elapsed = read_cntvct() - start_tick;
-    if (elapsed < spin_ticks) {
-        asm volatile("isb");
+constexpr uintptr_t kLaneWakeIdent = 1;
+
+int open_user_kq() {
+    const int kq = kqueue();
+    if (kq < 0)
+        throw std::system_error(errno, std::generic_category(), "LaneTeam kqueue");
+    (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
+    struct kevent ev {};
+    EV_SET(&ev, kLaneWakeIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    if (kevent(kq, &ev, 1, nullptr, 0, nullptr) != 0) {
+        const int err = errno;
+        ::close(kq);
+        throw std::system_error(err, std::generic_category(), "LaneTeam kevent(EV_ADD EVFILT_USER)");
+    }
+    return kq;
+}
+
+void trigger_user_kq(int kq) noexcept {
+    if (kq < 0)
+        return;
+    struct kevent ev {};
+    EV_SET(&ev, kLaneWakeIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+    while (kevent(kq, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {
+    }
+}
+
+void wait_user_kq(int kq) noexcept {
+    if (kq < 0)
+        return;
+    for (;;) {
+        struct kevent out {};
+        const int n = kevent(kq, nullptr, 0, &out, 1, nullptr);
+        if (n > 0)
+            return;
+        if (n < 0 && errno == EINTR)
+            continue;
         return;
     }
-    if (yields < 32u) {
-        ++yields;
-        std::this_thread::yield();
-        return;
-    }
-    if (idle_ramp_ticks > 0 && elapsed >= idle_ramp_ticks)
-        std::this_thread::sleep_for(std::chrono::microseconds(1000));
-    else
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
 }
 
 } // namespace
@@ -651,39 +675,121 @@ size_t perf_lanes() {
 }
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "LaneTeam requires lock-free atomic uint64_t");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "LaneTeam requires lock-free atomic uint32_t");
 static_assert(std::atomic<size_t>::is_always_lock_free, "LaneTeam requires lock-free atomic size_t");
 static_assert(std::atomic<bool>::is_always_lock_free, "LaneTeam requires lock-free atomic bool");
+static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) && alignof(std::atomic<uint64_t>) >= sizeof(uint64_t),
+              "LaneTeam requires 8-byte layout-compatible atomic<uint64_t> for os_sync_wait_on_address");
 
 LaneTeam::LaneTeam(size_t lanes)
     : n_lanes_(std::clamp<size_t>(lanes, 1, max_team_lanes)),
-      spin_ticks_(us_to_ticks(read_cntfrq(), 100)),
-      idle_ramp_ticks_(us_to_ticks(read_cntfrq(), 250000)) {
+      spin_ticks_(us_to_ticks(read_cntfrq(), 100)) {
+    worker_kq_.fill(-1);
+    done_kq_.fill(-1);
+    if (__builtin_available(macOS 14.4, iOS 17.4, *))
+        use_wait_on_addr_ = true;
     size_t started = 0;
     try {
+        if (n_lanes_ > 1 && !use_wait_on_addr_) {
+            for (size_t id = 1; id < n_lanes_; ++id) {
+                worker_kq_[id - 1] = open_user_kq();
+                done_kq_[id] = open_user_kq();
+            }
+        }
         for (size_t id = 1; id < n_lanes_; ++id) {
             workers_[id - 1] = std::thread(&LaneTeam::worker_loop, this, id);
             ++started;
         }
     } catch (...) {
         stop_.store(true, std::memory_order_release);
-        gen_.store(++next_gen_, std::memory_order_release);
+        gen_.store(++next_gen_, std::memory_order_seq_cst);
+        if (parked_.load(std::memory_order_seq_cst) > 0)
+            wake_workers();
         for (size_t i = 0; i < started; ++i) {
             if (workers_[i].joinable())
                 workers_[i].join();
         }
+        close_fallback_kqs();
         throw;
     }
 }
 
 LaneTeam::~LaneTeam() {
-    if (n_lanes_ <= 1)
-        return;
-    stop_.store(true, std::memory_order_release);
-    gen_.store(++next_gen_, std::memory_order_release);
-    for (size_t i = 0; i + 1 < n_lanes_; ++i) {
-        if (workers_[i].joinable())
-            workers_[i].join();
+    if (n_lanes_ > 1) {
+        stop_.store(true, std::memory_order_release);
+        gen_.store(++next_gen_, std::memory_order_seq_cst);
+        if (parked_.load(std::memory_order_seq_cst) > 0)
+            wake_workers();
+        for (size_t i = 0; i + 1 < n_lanes_; ++i) {
+            if (workers_[i].joinable())
+                workers_[i].join();
+        }
     }
+    close_fallback_kqs();
+}
+
+void LaneTeam::close_fallback_kqs() noexcept {
+    for (int &fd : worker_kq_) {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    for (int &fd : done_kq_) {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+}
+
+void LaneTeam::wake_workers() noexcept {
+    if (use_wait_on_addr_) {
+        if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+            (void)os_sync_wake_by_address_all(static_cast<void *>(&gen_), sizeof(uint64_t),
+                                              OS_SYNC_WAKE_BY_ADDRESS_NONE);
+            return;
+        }
+    }
+    for (size_t i = 0; i + 1 < n_lanes_; ++i)
+        trigger_user_kq(worker_kq_[i]);
+}
+
+void LaneTeam::park_worker(size_t lane_id, uint64_t expected) noexcept {
+    if (use_wait_on_addr_) {
+        if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+            const int rc = os_sync_wait_on_address(static_cast<void *>(&gen_), expected, sizeof(uint64_t),
+                                                   OS_SYNC_WAIT_ON_ADDRESS_NONE);
+            if (rc < 0 && errno == ENOMEM)
+                std::this_thread::yield();
+            return;
+        }
+    }
+    wait_user_kq(worker_kq_[lane_id - 1]);
+}
+
+void LaneTeam::wake_done(size_t lane_id) noexcept {
+    if (use_wait_on_addr_) {
+        if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+            (void)os_sync_wake_by_address_any(static_cast<void *>(&done_[lane_id].gen), sizeof(uint64_t),
+                                              OS_SYNC_WAKE_BY_ADDRESS_NONE);
+            return;
+        }
+    }
+    trigger_user_kq(done_kq_[lane_id]);
+}
+
+void LaneTeam::park_done(size_t lane_id, uint64_t expected) noexcept {
+    if (use_wait_on_addr_) {
+        if (__builtin_available(macOS 14.4, iOS 17.4, *)) {
+            const int rc = os_sync_wait_on_address(static_cast<void *>(&done_[lane_id].gen), expected,
+                                                   sizeof(uint64_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+            if (rc < 0 && errno == ENOMEM)
+                std::this_thread::yield();
+            return;
+        }
+    }
+    wait_user_kq(done_kq_[lane_id]);
 }
 
 void LaneTeam::worker_loop(size_t lane_id) {
@@ -697,7 +803,18 @@ void LaneTeam::worker_loop(size_t lane_id) {
             while (cur == seen) {
                 if (stop_.load(std::memory_order_acquire))
                     return;
-                backoff_wait(start, spin_ticks_, idle_ramp_ticks_, yields);
+                if (read_cntvct() - start < spin_ticks_) {
+                    asm volatile("isb");
+                } else if (yields < 32u) {
+                    ++yields;
+                    std::this_thread::yield();
+                } else {
+                    parked_.fetch_add(1u, std::memory_order_seq_cst);
+                    cur = gen_.load(std::memory_order_seq_cst);
+                    if (cur == seen && !stop_.load(std::memory_order_seq_cst))
+                        park_worker(lane_id, seen);
+                    parked_.fetch_sub(1u, std::memory_order_acq_rel);
+                }
                 cur = gen_.load(std::memory_order_acquire);
             }
         }
@@ -706,7 +823,9 @@ void LaneTeam::worker_loop(size_t lane_id) {
             return;
         if (lane_id < task_.active_lanes)
             task_.fn(task_.ctx, lane_id);
-        done_[lane_id].gen.store(seen, std::memory_order_release);
+        done_[lane_id].gen.store(seen, std::memory_order_seq_cst);
+        if (done_[lane_id].waiting.load(std::memory_order_seq_cst))
+            wake_done(lane_id);
     }
 }
 
@@ -721,14 +840,30 @@ void LaneTeam::parallel_for(size_t active_lanes, void (*fn)(void *, size_t), voi
     const size_t clamped = std::min(active_lanes, n_lanes_);
     task_ = Task{fn, ctx, clamped};
     const uint64_t g = ++next_gen_;
-    gen_.store(g, std::memory_order_release);
+    gen_.store(g, std::memory_order_seq_cst);
+    if (parked_.load(std::memory_order_seq_cst) > 0)
+        wake_workers();
     fn(ctx, 0);
     for (size_t id = 1; id < n_lanes_; ++id) {
-        if (done_[id].gen.load(std::memory_order_acquire) < g) {
+        uint64_t cur = done_[id].gen.load(std::memory_order_acquire);
+        if (cur < g) {
             const uint64_t start = read_cntvct();
             unsigned yields = 0;
-            while (done_[id].gen.load(std::memory_order_acquire) < g)
-                backoff_wait(start, spin_ticks_, 0, yields);
+            while (cur < g) {
+                if (read_cntvct() - start < spin_ticks_) {
+                    asm volatile("isb");
+                } else if (yields < 32u) {
+                    ++yields;
+                    std::this_thread::yield();
+                } else {
+                    done_[id].waiting.store(true, std::memory_order_seq_cst);
+                    cur = done_[id].gen.load(std::memory_order_seq_cst);
+                    if (cur < g)
+                        park_done(id, cur);
+                    done_[id].waiting.store(false, std::memory_order_release);
+                }
+                cur = done_[id].gen.load(std::memory_order_acquire);
+            }
         }
     }
 }

@@ -14,9 +14,9 @@
 namespace dictate {
 // Types UTF-8 text at the keyboard focus as synthetic key events carrying Unicode strings; never uses the pasteboard.
 // Needs Accessibility permission, without which macOS drops the events.
-void type_text(std::string_view utf8);
+void type_text(std::string_view utf8, WakeSignal *modifier_release_wake = nullptr);
 // Posts `count` synthetic Backspace (kVK_Delete) keystrokes at the keyboard focus with zero modifiers.
-void erase_chars(size_t count);
+void erase_chars(size_t count, WakeSignal *modifier_release_wake = nullptr);
 bool accessibility_trusted();
 // As accessibility_trusted(), and when untrusted asks macOS to show its "allow in System Settings" dialog.
 bool prompt_accessibility();
@@ -69,6 +69,7 @@ class Hotkeys {
     CFMachPortRef tap_ = nullptr; // owned exclusively by the tap thread
     std::shared_ptr<FallbackState> fallback_;
     std::shared_ptr<WakeSignal> wake_ = std::make_shared<WakeSignal>();
+    std::shared_ptr<WakeSignal> modifier_release_wake_;
     std::shared_ptr<std::atomic<bool>> ax_notified_ = std::make_shared<std::atomic<bool>>(false);
     std::atomic<bool> stop_{false};
     std::atomic<bool> attached_{false};
@@ -83,7 +84,8 @@ class Hotkeys {
     void run();
 
   public:
-    explicit Hotkeys(std::function<bool(Hotkey)> on_key);
+    explicit Hotkeys(std::function<bool(Hotkey)> on_key,
+                     std::shared_ptr<WakeSignal> modifier_release_wake = nullptr);
     Hotkeys(const Hotkeys &) = delete;
     Hotkeys &operator=(const Hotkeys &) = delete;
     ~Hotkeys();

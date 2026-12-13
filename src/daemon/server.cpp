@@ -399,6 +399,7 @@ class EngineActor {
     size_t socket_start_dropped_ = 0; // actor thread only
     VoiceCommandProcessor voice_cmd_; // actor thread only
     std::shared_ptr<WakeSignal> wake_;
+    std::shared_ptr<WakeSignal> modifier_release_wake_;
     std::shared_ptr<HotkeyMailbox> mailbox_;
     ReactorWake completion_wake_;
     std::array<SocketCall, max_pending_calls> call_pool_{};
@@ -443,9 +444,9 @@ class EngineActor {
         }
         VoiceEditAction action = voice_cmd_.process(text, voice_commands_);
         if (action.erase_utf8_chars > 0)
-            erase_chars(action.erase_utf8_chars);
+            erase_chars(action.erase_utf8_chars, modifier_release_wake_.get());
         if (!action.insert_text.empty())
-            type_text(action.insert_text);
+            type_text(action.insert_text, modifier_release_wake_.get());
         return {true, std::move(action)};
     }
 
@@ -865,9 +866,11 @@ class EngineActor {
 
   public:
     EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands, std::shared_ptr<WakeSignal> wake,
-                ReactorWake completion_wake, std::function<void()> on_empty_pop = {})
+                ReactorWake completion_wake, std::function<void()> on_empty_pop = {},
+                std::shared_ptr<WakeSignal> modifier_release_wake = nullptr)
         : engine_(engine), hud_(hud), max_samples_(max_samples), voice_commands_(voice_commands),
-          wake_(std::move(wake)), mailbox_(std::make_shared<HotkeyMailbox>(wake_)), completion_wake_(completion_wake),
+          wake_(std::move(wake)), modifier_release_wake_(std::move(modifier_release_wake)),
+          mailbox_(std::make_shared<HotkeyMailbox>(wake_)), completion_wake_(completion_wake),
           on_empty_pop_(std::move(on_empty_pop)), thread_([this] { run(); }) {}
 
     EngineActor(const EngineActor &) = delete;
@@ -1112,21 +1115,24 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
                 static_cast<Hud *>(ctx)->set_level(rms);
         },
         &hud);
+    auto modifier_release_wake = std::make_shared<WakeSignal>();
     EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
-                      std::move(wake), completion_wake, std::move(on_empty_pop));
-    Hotkeys hotkeys([mailbox = actor.mailbox(), &engine](Hotkey key) {
-        switch (key) {
-        case Hotkey::toggle:
-            mailbox->post(HotkeyRequest::toggle);
-            return true;
-        case Hotkey::cancel:
-            if (!engine.is_live())
-                return false;
-            mailbox->post(HotkeyRequest::cancel);
-            return true;
-        }
-        return false;
-    });
+                      std::move(wake), completion_wake, std::move(on_empty_pop), modifier_release_wake);
+    Hotkeys hotkeys(
+        [mailbox = actor.mailbox(), &engine](Hotkey key) {
+            switch (key) {
+            case Hotkey::toggle:
+                mailbox->post(HotkeyRequest::toggle);
+                return true;
+            case Hotkey::cancel:
+                if (!engine.is_live())
+                    return false;
+                mailbox->post(HotkeyRequest::cancel);
+                return true;
+            }
+            return false;
+        },
+        std::move(modifier_release_wake));
     Daemon daemon{engine, actor, &hotkeys};
     std::exception_ptr loop_error;
     {
