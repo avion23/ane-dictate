@@ -70,7 +70,7 @@ jobs:
       - name: Run brew style
         run: |
           set -euo pipefail
-          brew style "${{ steps.tap.outputs.name }}"
+          brew style --formula "${{ steps.tap.outputs.name }}/ane-dictate"
 
       - name: Run brew audit --strict --online
         run: |
