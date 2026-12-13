@@ -12,6 +12,13 @@ class AneDictate < Formula
     regex(/^v?(\d+(?:\.\d+)+)$/i)
   end
 
+  bottle do
+    root_url "https://ghcr.io/v2/avion23/ane-dictate"
+    manifest_sha256 "9cd7a2593b1947d5c677a24ae45bd47aaef12c36b4c837f4d3f9b9434cbc45fb"
+    sha256 cellar: :any_skip_relocation, arm64_tahoe:   "489437e31d48aaaf2035cf355708726b7990e6825e523952bb2b21d57b3420b9"
+    sha256 cellar: :any_skip_relocation, arm64_sequoia: "9256b4161c17abe0a8c27bc84be629f04664105b8edee2c8bc93b6bfa778b133"
+  end
+
   depends_on "cmake" => :build
   depends_on arch: :arm64
   depends_on :macos
