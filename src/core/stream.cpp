@@ -201,7 +201,11 @@ Match locate(const Words &prefix, const Transcript &words, const std::vector<siz
                         if (time_ok && k == 0 && min_frontier > 0 && check_starts && idx < prefix_starts->size()) {
                             const size_t cs = (*prefix_starts)[idx];
                             const size_t ws = words.start(widx);
-                            if (cs < ce && ce <= min_frontier && ws >= min_frontier)
+                            const bool prev_covered_tail =
+                                widx > 0 && words.end(widx - 1) >= min_frontier &&
+                                (idx == 0 || words.start(widx - 1) >= cs ||
+                                 !same_word(prefix[idx - 1], words.text(widx - 1)));
+                            if (prev_covered_tail && cs < ce && ce <= min_frontier && ws >= min_frontier)
                                 time_ok = false;
                         }
                     }
@@ -322,8 +326,20 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
     size_t from = loc.end;
     if (has_times) {
         size_t covered = 0;
-        while (covered < from && words.end(covered) <= frontier + frontier_slack)
-            ++covered;
+        while (covered < from) {
+            if (words.end(covered) <= frontier + frontier_slack) {
+                ++covered;
+                continue;
+            }
+            if (words.has_starts() && covered + 1 == from && words.start(covered) <= frontier + frontier_slack &&
+                (same_word(words.text(covered), state.committed.back()) ||
+                 (words.start(covered) < frontier && covered + 1 < words.size() &&
+                  words.end(covered) == words.start(covered + 1)))) {
+                ++covered;
+                continue;
+            }
+            break;
+        }
         from = covered;
     }
     const size_t res = held ? std::min(from, *held) : from;
@@ -594,8 +610,19 @@ size_t first_voiced_sample(const float *window, size_t n) {
 // [voiced_onset, next_word_start] (or [voiced_onset, window_len] on full collapse). Idempotent; leaves untimed
 // (end_sample == 0) and well-formed transcripts untouched.
 void repair_collapsed_timestamps(std::vector<Word> &timed, const float *window, size_t window_len) {
-    if (timed.size() < 2 || window_len == 0)
+    if (timed.empty() || window_len == 0)
         return;
+    if (timed.size() == 1) {
+        if (timed[0].start_sample == 0 && timed[0].end_sample > 0) {
+            const size_t lo = window ? first_voiced_sample(window, window_len) : 0;
+            if (lo > 0 && lo < window_len) {
+                const size_t dur = timed[0].end_sample;
+                timed[0].start_sample = lo;
+                timed[0].end_sample = std::min(window_len, std::max(timed[0].end_sample, lo + dur));
+            }
+        }
+        return;
+    }
     if (timed[0].end_sample == 0 || timed[0].start_sample != 0 || timed[1].start_sample != 0)
         return;
     size_t p = 1;
@@ -1306,10 +1333,15 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
     // right edge are steady to a frame or two), or as many words as were typed when no timestamp tells. The held
     // words are untyped wherever they lie.
     size_t covered = 0;
-    if (frontier > 0)
+    if (frontier > 0) {
         while (covered < timed.size() && (timed[covered].start_sample + timed[covered].end_sample) / 2 <= frontier)
             ++covered;
-    else
+        if (covered < timed.size() && !agreement_.committed.empty() && timed[covered].start_sample < frontier &&
+            same_word(timed[covered].text, agreement_.committed.back()) && covered + 1 < timed.size() &&
+            timed[covered].end_sample == timed[covered + 1].start_sample) {
+            ++covered;
+        }
+    } else
         covered = std::min(agreement_.committed.size(), timed.size());
     if (const auto held = locate_held(agreement_.pending, TimedWords{timed}, covered, frontier))
         covered = std::min(covered, *held);

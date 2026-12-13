@@ -2437,6 +2437,140 @@ int main() {
                "ok", "P1.7 T9: same_word preserves meaning-bearing punctuation");
     }
 
+    {
+        // macOS word-doubling regressions (frame-0 collapse + pre_roll, mid-utterance pause + onset jitter,
+        // 1-for-1 revision across >500 ms pause, and pause-stretched recover_anchor).
+        const size_t sr = stream_rate;
+        const auto add_tone = [&](std::vector<float> &buf, size_t from, size_t to) {
+            for (size_t i = from; i < std::min(to, buf.size()); ++i)
+                buf[i] = 0.15f * std::sin(2.0f * 3.1415926f * 520.0f * float(i) / float(sr));
+        };
+
+        // (1a) Word 0 frame-0 collapse + 500 ms pre_roll ("Fix Fix the").
+        {
+            std::vector<float> audio(sr * 3, 0.f);
+            add_tone(audio, LiveStream::pre_roll, 12800); // "Fix" after 500 ms pre_roll
+            // 400 ms pause [12800, 19200) commits "Fix" while still 1 word
+            add_tone(audio, 19200, 24000); // "the"
+            add_tone(audio, 24000, 28800); // "bug."
+            LiveStream ls;
+            const std::vector<Word> collapsed{{"Fix", 0, 1280, 0.95f}};
+            const std::vector<Word> expanded{
+                {"Fix", LiveStream::pre_roll, 19200, 0.95f},
+                {"the", 19200, 24000, 0.95f},
+                {"bug.", 24000, 28800, 0.95f},
+            };
+            std::string typed;
+            typed += ls.step(audio.data(), 17600, [&](const std::vector<float> &, LiveStream::Pass) { return collapsed; }).text();
+            typed += ls.step(audio.data(), 19200, [&](const std::vector<float> &, LiveStream::Pass) { return collapsed; }).text();
+            typed += ls.step(audio.data(), 28800, [&](const std::vector<float> &, LiveStream::Pass) { return expanded; }).text();
+            typed += ls.step(audio.data(), 30400, [&](const std::vector<float> &, LiveStream::Pass) { return expanded; }).text();
+            typed += ls.finish_with(audio.data(), 32000, [&](const std::vector<float> &, LiveStream::Pass) { return expanded; }).text();
+            expect(typed, "Fix the bug.", "doubling 1a: word 0 frame-0 collapse + 500 ms pre_roll never doubles");
+        }
+
+        // (1b) Word 0 frame-0 collapse with >640 ms leading silence ("AI AI Ultra"): directly requires single-word repair.
+        {
+            std::vector<float> audio(sr * 3, 0.f);
+            add_tone(audio, 11200, 16000); // "AI" at 700 ms (> 640 ms anchor_time_slack)
+            // 400 ms pause [16000, 22400) commits "AI" while still 1 word
+            add_tone(audio, 22400, 28800); // "Ultra."
+            LiveStream ls;
+            const std::vector<Word> collapsed{{"AI", 0, 1280, 0.95f}};
+            const std::vector<Word> expanded{
+                {"AI", 11200, 22400, 0.95f},
+                {"Ultra.", 22400, 28800, 0.95f},
+            };
+            std::string typed;
+            typed += ls.step(audio.data(), 20800, [&](const std::vector<float> &, LiveStream::Pass) { return collapsed; }).text();
+            typed += ls.step(audio.data(), 22400, [&](const std::vector<float> &, LiveStream::Pass) { return collapsed; }).text();
+            typed += ls.step(audio.data(), 30400, [&](const std::vector<float> &, LiveStream::Pass) { return expanded; }).text();
+            typed += ls.step(audio.data(), 32000, [&](const std::vector<float> &, LiveStream::Pass) { return expanded; }).text();
+            typed += ls.finish_with(audio.data(), 33600, [&](const std::vector<float> &, LiveStream::Pass) { return expanded; }).text();
+            expect(typed, "AI Ultra.", "doubling 1b: word 0 frame-0 collapse past 640 ms never doubles");
+        }
+
+        // (2) Mid-utterance pause + 2-frame onset jitter ("first principles principles implementation").
+        {
+            std::vector<float> audio(sr * 4, 0.f);
+            add_tone(audio, 4000, 10000);  // "first"
+            add_tone(audio, 10000, 16000); // "principles"
+            // 1.0 s pause [16000, 32000)
+            add_tone(audio, 32000, 40000); // "implementation."
+            LiveStream ls;
+            const std::vector<Word> before_pause{
+                {"first", 4000, 10000, 0.95f},
+                {"principles", 13440, 16000, 0.95f},
+            };
+            const std::vector<Word> after_pause{
+                {"first", 4000, 10000, 0.95f},
+                {"principles", 16000, 32000, 0.95f}, // +2-frame (+160 ms) onset jitter + pause-stretched end
+                {"implementation.", 32000, 40000, 0.95f},
+            };
+            std::string typed;
+            typed += ls.step(audio.data(), 22400, [&](const std::vector<float> &, LiveStream::Pass) { return before_pause; }).text();
+            typed += ls.step(audio.data(), 24000, [&](const std::vector<float> &, LiveStream::Pass) { return before_pause; }).text();
+            typed += ls.step(audio.data(), 44800, [&](const std::vector<float> &, LiveStream::Pass) { return after_pause; }).text();
+            typed += ls.step(audio.data(), 46400, [&](const std::vector<float> &, LiveStream::Pass) { return after_pause; }).text();
+            typed += ls.finish_with(audio.data(), 48000, [&](const std::vector<float> &, LiveStream::Pass) { return after_pause; }).text();
+            expect(typed, "first principles implementation.",
+                   "doubling 2: mid-utterance pause + 2-frame onset jitter never doubles");
+        }
+
+        // (3) 1-for-1 revision across >500 ms Cohere pause ("principle" -> "principles" before "implementation").
+        {
+            std::vector<float> audio(sr * 4, 0.f);
+            add_tone(audio, 4000, 10000);  // "first"
+            add_tone(audio, 10000, 16000); // "principle"
+            // 1.0 s pause [16000, 32000)
+            add_tone(audio, 32000, 40000); // "implementation."
+            LiveStream ls;
+            const std::vector<Word> before_pause{
+                {"first", 4000, 10000, 0.95f},
+                {"principle", 10000, 16000, 0.95f},
+            };
+            const std::vector<Word> after_pause{
+                {"first", 4000, 10000, 0.95f},
+                {"principles", 10000, 32000, 0.95f}, // revised 1-for-1 + pause-stretched end
+                {"implementation.", 32000, 40000, 0.95f},
+            };
+            std::string typed;
+            typed += ls.step(audio.data(), 22400, [&](const std::vector<float> &, LiveStream::Pass) { return before_pause; }).text();
+            typed += ls.step(audio.data(), 24000, [&](const std::vector<float> &, LiveStream::Pass) { return before_pause; }).text();
+            typed += ls.step(audio.data(), 44800, [&](const std::vector<float> &, LiveStream::Pass) { return after_pause; }).text();
+            typed += ls.step(audio.data(), 46400, [&](const std::vector<float> &, LiveStream::Pass) { return after_pause; }).text();
+            typed += ls.finish_with(audio.data(), 48000, [&](const std::vector<float> &, LiveStream::Pass) { return after_pause; }).text();
+            expect(typed, "first principle implementation.",
+                   "doubling 3: 1-for-1 revision across >500 ms pause never doubles");
+        }
+
+        // (3b) Anchor recovery with pause-stretched committed tail: recover_anchor advances past midpoint > frontier.
+        {
+            std::vector<float> audio(sr * 4, 0.f);
+            add_tone(audio, 1000, 16000);
+            add_tone(audio, 32000, 40000);
+            LiveStream ls_rec;
+            const std::vector<Word> before_rec{
+                {"alpha", 1000, 3000, 0.95f},
+                {"principles", 3000, 16000, 0.95f},
+            };
+            const std::vector<Word> after_rec{
+                {"omega", 1000, 10000, 0.95f},
+                {"principles", 14000, 32000, 0.95f}, // start 14000 < 16000 frontier, midpoint 23000 > 16000, diff 11000 > 10240
+                {"implementation.", 32000, 40000, 0.95f},
+            };
+            std::string rec_typed;
+            rec_typed += ls_rec.step(audio.data(), 22400, [&](const std::vector<float> &, LiveStream::Pass) { return before_rec; }).text();
+            rec_typed += ls_rec.step(audio.data(), 24000, [&](const std::vector<float> &, LiveStream::Pass) { return before_rec; }).text();
+            for (const size_t n : {size_t(41600), size_t(43200), size_t(44800), size_t(46400), size_t(48000)}) {
+                rec_typed += ls_rec.step(audio.data(), n, [&](const std::vector<float> &, LiveStream::Pass) { return after_rec; }).text();
+            }
+            rec_typed += ls_rec.finish_with(audio.data(), 49600, [&](const std::vector<float> &, LiveStream::Pass) { return after_rec; }).text();
+            expect(rec_typed, "alpha principles implementation.",
+                   "doubling 3b: recover_anchor advances past pause-stretched committed tail");
+        }
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");
