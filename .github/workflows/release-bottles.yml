@@ -263,7 +263,7 @@ jobs:
           brew update
           brew --version
 
-      - name: Upload bottles and attestations to ghcr.io via brew pr-upload
+      - name: Upload bottles to ghcr.io via brew pr-upload
         env:
           HOMEBREW_GITHUB_PACKAGES_USER: ${{ github.repository_owner }}
           HOMEBREW_GITHUB_PACKAGES_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -272,9 +272,11 @@ jobs:
         run: |
           set -euo pipefail
           cd "${GITHUB_WORKSPACE}/bottles"
+          # Homebrew 7.0's `--attestation-bundle` rejects third-party taps (hardcoded
+          # Verifier::POLICIES in Homebrew); Sigstore SLSA v1 provenance attestations
+          # are published directly by actions/attest-build-provenance@v2 above.
           brew pr-upload \
-            --root-url="https://ghcr.io/v2/${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}" \
-            --attestation-bundle="${GITHUB_WORKSPACE}/bottles/attestations.jsonl"
+            --root-url="https://ghcr.io/v2/${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}"
 
       - name: Push updated bottle DSL commit to main
         working-directory: ${{ steps.tap.outputs.dir }}
