@@ -126,16 +126,23 @@ void test_c11_and_realtime_primitives() {
           "341-sample sub-hop remainder preserved across poll_finished");
     check(dictate_poll_gate_audio_arrived(gate, 939), "341 preserved + 939 new = 1280 triggers exact next hop");
 
-    // Closing gate accounts unconsumed pending samples + post-close arrivals into dropped (idempotent double-close).
+    // Closing gate records unconsumed pending samples on the consumer line (closed_discarded) without mutating
+    // producer.dropped_samples or double-counting already-pushed samples (idempotent double-close).
+    const uint64_t arrived_before_close = tel.pushed + 939u; // 341 + 939 = 1280 pending at close
     dictate_poll_gate_close(gate);
     dictate_poll_gate_close(gate);
     dictate_poll_gate_telemetry(gate, &tel);
-    check(!tel.is_open && tel.pending_samples == 0u && tel.dropped == 1280u &&
-              tel.pushed == tel.consumed + 1280u,
-          "close accounts 1280 unconsumed pending samples into dropped exactly once");
+    const uint64_t closed_disc = dictate_poll_gate_closed_discarded(gate);
+    check(!tel.is_open && tel.pending_samples == 0u && tel.dropped == 0u && closed_disc == 1280u &&
+              tel.pushed == tel.consumed + closed_disc && tel.pushed + tel.dropped == arrived_before_close,
+          "close tracks 1280 unconsumed samples in closed_discarded without double-counting in dropped");
     check(!dictate_poll_gate_audio_arrived(gate, 512), "closed gate rejects audio");
-    check(dictate_consume_pending_samples(gate, &tel) == 0u && tel.dropped == 1792u,
-          "post-close arrivals increment dropped counter and consume returns 0");
+    check(dictate_consume_pending_samples(gate, &tel) == 0u && tel.dropped == 512u &&
+              dictate_poll_gate_closed_discarded(gate) == 1280u &&
+              tel.pushed + tel.dropped == arrived_before_close + 512u &&
+              tel.consumed + tel.pending_samples + dictate_poll_gate_closed_discarded(gate) + tel.dropped ==
+                  arrived_before_close + 512u,
+          "post-close arrivals increment dropped without double-counting close-discarded samples");
     dictate_poll_gate_destroy(gate);
 
     // P2.1: Oversized sample counts (kSamplesMask+1, 1ULL<<63, SIZE_MAX) saturate safely without setting closed bit.
@@ -1023,10 +1030,14 @@ void test_idle_scratch_reclaim_ffi() {
           "stop_stream completes cleanly");
     dictate_poll_snapshot_free(&snap);
 
-    // 5. Idle after stop_stream -> trim_scratch succeeds again, and a new stream works cleanly afterwards.
+    // 5. Idle after stop_stream -> trim_scratch succeeds again, clears committed buffers, and a new stream works.
     check(dictate_engine_trim_scratch(eng), "trim_scratch succeeds after stop_stream returns to idle");
     check(tr->trim_calls.load(std::memory_order_acquire) == 2 && tr->fake_scratch.capacity() == 0u,
           "post-stop trim_scratch reclaims scratch cleanly");
+    dictate_engine_poll_stream(eng, &snap);
+    check(snap.committed_text && snap.committed_text[0] == '\0' && snap.committed_confidence_count == 0u,
+          "trim_scratch clears and releases session_committed and session_committed_confs");
+    dictate_poll_snapshot_free(&snap);
 
     check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "restart stream after trim_scratch");
     dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.25f);
@@ -1037,6 +1048,105 @@ void test_idle_scratch_reclaim_ffi() {
     dictate_engine_destroy(eng);
 }
 
+class RepeatedWordConfTranscriber final : public dictate::Transcriber {
+  public:
+    const char *encoder_device() const override { return "ConfMock"; }
+
+  protected:
+    std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+
+    std::vector<dictate::Word> transcribe_words(const float *, size_t n, dictate::Language) override {
+        constexpr size_t kPad = dictate::sample_rate * 240 / 1000;
+        const size_t len = n > kPad ? (n - kPad) : n;
+        // Progressive utterances containing repeated "the" and "and" with distinct confidences.
+        const std::vector<dictate::Word> all{
+            {"the", 1600, 4800, 0.40f, 0.10f},
+            {"cat", 4800, 8000, 0.80f, 0.40f},
+            {"and", 8000, 11200, 0.50f, 0.20f},
+            {"the", 11200, 14400, 0.95f, 0.70f},
+            {"dog", 14400, 17600, 0.98f, 0.80f},
+        };
+        std::vector<dictate::Word> out;
+        for (const auto &w : all) {
+            if (len >= w.end_sample)
+                out.push_back(w);
+        }
+        return out;
+    }
+};
+
+void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
+    // 1. Flow 3: Repeated words ("the") in the 8 s window receive their own exact confidence, never index-0's 0.40.
+    {
+        auto tr = std::make_unique<RepeatedWordConfTranscriber>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for conf test");
+
+        // Feed audio incrementally across 40 ticks (80 ms each = 3.2 s) so "the cat" commits before "and the dog".
+        std::vector<float> chunk(1280);
+        for (size_t t = 0; t < 40; ++t) {
+            const bool voiced = (t * 1280 < 20000);
+            for (size_t i = 0; i < chunk.size(); ++i)
+                chunk[i] = voiced ? ((i & 1u) ? 0.2f : -0.2f) : 0.f;
+            dictate_engine_push_audio(eng, chunk.data(), chunk.size(), voiced ? 0.2f : 0.f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        dictate_poll_snapshot_c fin{};
+        dictate_engine_stop_stream(eng, &fin);
+        check(fin.committed_text && std::strcmp(fin.committed_text, "the cat and the dog") == 0,
+              "repeated-word stream commits full 'the cat and the dog'");
+        check(fin.committed_confidence_count == 5u && fin.committed_confidences != nullptr,
+              "repeated-word stream records 5 confidences");
+        if (fin.committed_confidence_count == 5u && fin.committed_confidences != nullptr) {
+            check(std::fabs(fin.committed_confidences[0] - 0.40f) < 1e-5f &&
+                      std::fabs(fin.committed_confidences[1] - 0.80f) < 1e-5f &&
+                      std::fabs(fin.committed_confidences[2] - 0.50f) < 1e-5f &&
+                      std::fabs(fin.committed_confidences[3] - 0.95f) < 1e-5f &&
+                      std::fabs(fin.committed_confidences[4] - 0.98f) < 1e-5f,
+                  "repeated 'the' gets its own 0.95 confidence instead of earlier index-0 'the' (0.40)");
+        }
+        dictate_poll_snapshot_free(&fin);
+        dictate_engine_destroy(eng);
+    }
+
+    // 2. Flow 3: Legacy dictate_engine_reset_segment() clamps future cursors against write_cursor() so post-reset
+    //    audio is never discarded permanently.
+    {
+        auto tr = std::make_unique<RecordingSegmentTranscriber>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for future cursor");
+
+        std::vector<float> pre(1280, 0.2f);
+        dictate_engine_push_audio(eng, pre.data(), pre.size(), 0.2f);
+        const size_t cur_w = dictate_engine_write_cursor(eng);
+        // Pass a wildly future cursor (cur_w + 1000000) and SIZE_MAX.
+        dictate_engine_reset_segment(eng, cur_w + 1000000u);
+        dictate_engine_reset_segment(eng, SIZE_MAX);
+
+        // Push post-reset audio: MUST survive cleanly (not discarded by a pinned future cursor).
+        std::vector<float> post(3200);
+        for (size_t i = 0; i < post.size(); ++i)
+            post[i] = (i & 1u) ? 0.25f : -0.25f;
+        dictate_engine_push_audio(eng, post.data(), post.size(), 0.25f);
+        dictate_poll_snapshot_c snap{};
+        dictate_engine_poll_stream(eng, &snap);
+        check(std::fabs(snap.recorded_audio_sec - double(post.size()) / 16000.0) < 1e-9,
+              "future cursor clamped in dictate_engine_reset_segment so subsequent audio survives intact");
+        dictate_poll_snapshot_free(&snap);
+        dictate_engine_stop_stream(eng, &snap);
+        dictate_poll_snapshot_free(&snap);
+        dictate_engine_destroy(eng);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1045,6 +1155,7 @@ int main() {
     test_bundle_manifest_and_staged_cohere_resolution();
     test_atomic_segment_reset_audio_conservation_and_exception_safety();
     test_idle_scratch_reclaim_ffi();
+    test_ffi_confidence_attribution_and_future_cursor_reset_guard();
     if (failures == 0)
         std::puts("ffi_test: all checks passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

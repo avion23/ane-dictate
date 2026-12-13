@@ -24,6 +24,8 @@ int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
     dictate_poll_gate_telemetry(NULL, &tel);
     if (tel.is_open || tel.is_in_flight || tel.pushed != 0u || tel.dropped != 0u || tel.consumed != 0u)
         return 7;
+    if (dictate_poll_gate_closed_discarded(NULL) != 0u)
+        return 10;
     if (dictate_reset_segment(NULL) != 0u)
         return 8;
     if (dictate_engine_current_segment_epoch(NULL) != 0u)

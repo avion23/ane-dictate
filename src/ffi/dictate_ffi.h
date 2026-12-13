@@ -90,7 +90,9 @@ float dictate_hpf_process_block(dictate_hpf_c *hpf, float *samples, size_t count
 /* Wait-free causal coalescing poll gate for real-time audio taps (128 B cache-line separated).
  * Conserves exact sub-hop sample remainders across 48->16 kHz tap boundaries and separates the
  * causal ring-drain cut (`dictate_consume_pending_samples`) from post-inference rescheduling
- * (`dictate_poll_gate_poll_finished`). While open: `pushed == consumed + pending_samples`. */
+ * (`dictate_poll_gate_poll_finished`). Exact conservation:
+ *   - `total_arrived == pushed + dropped` (open and closed; never double-counts close-discarded samples)
+ *   - `pushed == consumed + pending_samples + dictate_poll_gate_closed_discarded(gate)` */
 typedef struct dictate_poll_gate_telemetry_c {
     uint64_t pushed;
     uint64_t dropped;
@@ -111,6 +113,7 @@ size_t dictate_consume_pending_samples(dictate_poll_gate_c *gate,
                                        dictate_poll_gate_telemetry_c *out_telemetry) DICTATE_NONBLOCKING;
 void dictate_poll_gate_telemetry(const dictate_poll_gate_c *gate,
                                  dictate_poll_gate_telemetry_c *out_telemetry) DICTATE_NONBLOCKING;
+uint64_t dictate_poll_gate_closed_discarded(const dictate_poll_gate_c *gate) DICTATE_NONBLOCKING;
 bool dictate_poll_gate_poll_finished(dictate_poll_gate_c *gate) DICTATE_NONBLOCKING;
 void dictate_poll_gate_close(dictate_poll_gate_c *gate) DICTATE_NONBLOCKING;
 

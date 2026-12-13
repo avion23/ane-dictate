@@ -307,6 +307,7 @@ struct alignas(128) PollGateProducerLine {
 
 struct alignas(128) PollGateConsumerLine {
     std::atomic<uint64_t> consumed_samples{0};
+    std::atomic<uint64_t> closed_discarded_samples{0};
 };
 
 struct alignas(128) dictate_poll_gate_c {
@@ -374,7 +375,6 @@ struct alignas(128) dictate_engine_c {
     EngineControlLine ctrl;
     EngineTelemetryLine telemetry;
     alignas(128) uint64_t active_segment_epoch{0};
-    uint64_t segment_ring_origin{0};
 
     SpscSampleRing audio_ring;
 
@@ -403,10 +403,12 @@ struct alignas(128) dictate_engine_c {
         }
     }
 
-    void reset_session() {
+    void reset_session(bool reserve_audio = false) {
         ctrl.streaming.store(false, std::memory_order_release);
         audio_ring.discard_all();
         audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
+        if (!reserve_audio)
+            audio.shrink_to_fit();
         stream = LiveStream{};
         session_language = Language::detect;
         session_committed.clear();
@@ -416,7 +418,6 @@ struct alignas(128) dictate_engine_c {
         last_decoder_ms = 0.0;
         const SegmentResetState st = ctrl.reset_state.load(std::memory_order_acquire);
         active_segment_epoch = st.epoch;
-        segment_ring_origin = static_cast<uint64_t>(audio_ring.read_cursor());
     }
 
     void apply_pending_segment_reset(bool allow_while_stopping = false) {
@@ -435,10 +436,8 @@ struct alignas(128) dictate_engine_c {
                     const size_t cut_abs =
                         tail_len <= audio.end() ? (audio.end() - static_cast<size_t>(tail_len)) : 0u;
                     preserved = audio.take_from(cut_abs);
-                    segment_ring_origin = ring_r - static_cast<uint64_t>(preserved.size());
                 } else {
                     (void)audio_ring.discard_up_to(static_cast<size_t>(cut));
-                    segment_ring_origin = static_cast<uint64_t>(audio_ring.read_cursor());
                 }
                 audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
                 if (!preserved.empty()) {
@@ -478,17 +477,44 @@ struct alignas(128) dictate_engine_c {
         }
     }
 
-    void append_committed(const std::string &newly_typed, const std::vector<Word> &words) {
+    void append_committed(const std::string &newly_typed, const std::vector<Word> &words,
+                          size_t range_begin = 0, size_t range_end = 0) {
         if (newly_typed.empty())
             return;
         const bool glue = newly_typed.front() != ' ' && !session_committed_confs.empty();
         const auto parts = split_words(newly_typed);
+        const size_t first_part = (glue && !parts.empty()) ? 1u : 0u;
+        const size_t n_new = parts.size() - first_part;
         size_t search_from = 0;
-        for (size_t idx = 0; idx < parts.size(); ++idx) {
-            if (idx == 0 && glue)
-                continue;
+        size_t search_end = words.size();
+        if (range_begin < range_end && range_end <= words.size()) {
+            search_from = range_begin;
+            search_end = range_end;
+        } else if (n_new > 0 && n_new <= words.size()) {
+            // Settled/cached tail commit: match from the tail (rightmost contiguous sequence) so earlier
+            // repeated words ("the", "and") never steal confidence from the newly committed tail.
+            auto matches_at = [&](size_t off) {
+                for (size_t i = 0; i < n_new; ++i) {
+                    if (!same_word(parts[first_part + i], words[off + i].text))
+                        return false;
+                }
+                return true;
+            };
+            bool found = false;
+            for (size_t off = words.size() - n_new + 1; off-- > 0;) {
+                if (matches_at(off)) {
+                    search_from = off;
+                    search_end = off + n_new;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                search_from = words.size() - n_new;
+        }
+        for (size_t idx = first_part; idx < parts.size(); ++idx) {
             float conf = 1.f;
-            for (size_t k = search_from; k < words.size(); ++k) {
+            for (size_t k = search_from; k < search_end; ++k) {
                 if (same_word(parts[idx], words[k].text)) {
                     conf = std::clamp(words[k].confidence, 0.f, 1.f);
                     search_from = k + 1;
@@ -664,6 +690,12 @@ void dictate_poll_gate_telemetry(const dictate_poll_gate_c *gate,
     out_telemetry->is_in_flight = (state & dictate_poll_gate_c::kInFlight) != 0;
 }
 
+uint64_t dictate_poll_gate_closed_discarded(const dictate_poll_gate_c *gate) DICTATE_NONBLOCKING {
+    if (!gate)
+        return 0u;
+    return gate->consumer.closed_discarded_samples.load(std::memory_order_relaxed);
+}
+
 size_t dictate_consume_pending_samples(dictate_poll_gate_c *gate,
                                        dictate_poll_gate_telemetry_c *out_telemetry) DICTATE_NONBLOCKING {
     if (!gate) {
@@ -725,7 +757,7 @@ void dictate_poll_gate_close(dictate_poll_gate_c *gate) DICTATE_NONBLOCKING {
     if (!(prev & dictate_poll_gate_c::kClosed)) {
         const uint64_t unconsumed = prev & dictate_poll_gate_c::kSamplesMask;
         if (unconsumed > 0)
-            gate->producer.dropped_samples.fetch_add(unconsumed, std::memory_order_relaxed);
+            gate->consumer.closed_discarded_samples.fetch_add(unconsumed, std::memory_order_relaxed);
     }
 }
 
@@ -825,10 +857,8 @@ bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
             engine->model->transcriber->trim_idle_scratch();
         engine->audio.shrink_to_fit();
         engine->stream = LiveStream{};
-        if (engine->session_committed.empty())
-            std::string().swap(engine->session_committed);
-        if (engine->session_committed_confs.empty())
-            std::vector<float>().swap(engine->session_committed_confs);
+        std::string().swap(engine->session_committed);
+        std::vector<float>().swap(engine->session_committed_confs);
         release_malloc_pages();
         return true;
     } catch (...) {
@@ -1086,11 +1116,10 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
                     active_mask = LanguageMask{bits};
             }
         }
-        engine->reset_session();
+        engine->reset_session(/*reserve_audio=*/true);
         const uint64_t next_epoch =
             engine->advance_reset_state(static_cast<uint64_t>(engine->audio_ring.write_cursor()));
         engine->active_segment_epoch = next_epoch;
-        engine->segment_ring_origin = static_cast<uint64_t>(engine->audio_ring.read_cursor());
         engine->model->transcriber->set_active_languages(active_mask);
         engine->model->transcriber->set_clean_mode(clean_mode);
         engine->session_language = active_mask.primary_or_detect();
@@ -1153,13 +1182,13 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
         }
         Transcriber *tr = engine->model->transcriber.get();
         engine->audio.discard_before(engine->stream.offset());
-        const std::vector<float> window = engine->audio.snapshot(engine->stream.offset());
+        const SampleWindow::AudioView view = engine->audio.view_from(engine->stream.offset());
         const float rms = engine->telemetry.latest_rms.load(std::memory_order_relaxed);
         const std::vector<Word> cached_words = engine->stream.last_hypothesis();
         try {
             bool ran = false;
             const auto step = engine->stream.step(
-                window.data(), window.size(),
+                view.data, view.size,
                 [engine, tr, &ran](const std::vector<float> &samples, LiveStream::Pass) -> std::vector<Word> {
                     ran = true;
                     auto words = tr->words(samples, engine->session_language);
@@ -1168,11 +1197,12 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
                     engine->last_decoder_ms = tm.decoder_ms;
                     return words;
                 });
+            engine->audio.discard_before(engine->stream.offset());
             if (!step.settled.empty())
                 engine->append_committed(step.settled, cached_words);
             if (!step.typed.empty()) {
                 const auto &src = step.words.empty() ? engine->stream.last_hypothesis() : step.words;
-                engine->append_committed(step.typed, src);
+                engine->append_committed(step.typed, src, step.typed_word_begin, step.typed_word_end);
             }
             engine->fill_snapshot(*out_snapshot, /*finished=*/false, ran, rms, audio_sec, {});
         } catch (const std::exception &e) {
@@ -1218,10 +1248,9 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
         engine->apply_pending_segment_reset(/*allow_while_stopping=*/was_streaming);
         const size_t total_samples = engine->audio.end();
         const double audio_sec = double(total_samples) / double(audio::sample_rate);
-        const std::vector<float> tail = engine->audio.snapshot(engine->stream.offset());
-        engine->audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
+        // take_from() transfers the window without re-reserving while idle (start_stream() reserves again).
+        const std::vector<float> tail = engine->audio.take_from(engine->stream.offset());
         engine->audio_ring.discard_all();
-        engine->segment_ring_origin = static_cast<uint64_t>(engine->audio_ring.read_cursor());
 
         const std::vector<Word> cached_words = engine->stream.last_hypothesis();
         bool ran_final = false;
@@ -1240,8 +1269,12 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
                     engine->last_decoder_ms = tm.decoder_ms;
                     return words;
                 });
-            const auto &src = step.words.empty() ? cached_words : step.words;
-            engine->append_committed(step.text(), src);
+            if (!step.words.empty() && step.typed_word_end > step.typed_word_begin) {
+                engine->append_committed(step.text(), step.words, step.typed_word_begin, step.typed_word_end);
+            } else {
+                const auto &src = step.words.empty() ? cached_words : step.words;
+                engine->append_committed(step.text(), src);
+            }
         } catch (const std::exception &e) {
             err_msg = e.what();
             engine->append_committed(engine->stream.finish(), cached_words);
@@ -1318,7 +1351,11 @@ void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_
     try {
         if (!engine->ctrl.streaming.load(std::memory_order_acquire))
             return;
-        (void)engine->advance_reset_state(static_cast<uint64_t>(target_write_cursor));
+        const uint64_t now_cursor = static_cast<uint64_t>(engine->audio_ring.write_cursor());
+        const uint64_t req_cursor = static_cast<uint64_t>(target_write_cursor);
+        // Never allow a future cursor to pin reset_state.cursor ahead of written audio.
+        const uint64_t clamped_cursor = std::min(req_cursor, now_cursor);
+        (void)engine->advance_reset_state(clamped_cursor);
         engine->apply_pending_segment_reset();
     } catch (...) {
     }
