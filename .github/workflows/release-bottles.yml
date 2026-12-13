@@ -46,12 +46,21 @@ jobs:
           echo "name=${TAP_NAME}" >> "${GITHUB_OUTPUT}"
           echo "dir=${TAP_DIR}" >> "${GITHUB_OUTPUT}"
 
-      - name: Checkout repository into Homebrew tap
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          path: ${{ steps.tap.outputs.dir }}
+          path: tap-checkout
           ref: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')) && 'main' || '' }}
           fetch-depth: 0
+
+      - name: Install checkout into Homebrew tap
+        run: |
+          set -euo pipefail
+          TAP_DIR="${{ steps.tap.outputs.dir }}"
+          rm -rf "${TAP_DIR}"
+          mkdir -p "$(dirname "${TAP_DIR}")"
+          mv "${GITHUB_WORKSPACE}/tap-checkout" "${TAP_DIR}"
+          git config --global --add safe.directory "${TAP_DIR}"
 
       - name: Trust tap explicitly (Homebrew 6.0+ Tap Trust)
         run: |
@@ -102,12 +111,21 @@ jobs:
           echo "dir=${TAP_DIR}" >> "${GITHUB_OUTPUT}"
           echo "formula=${FORMULA_NAME}" >> "${GITHUB_OUTPUT}"
 
-      - name: Checkout repository into Homebrew tap
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          path: ${{ steps.tap.outputs.dir }}
+          path: tap-checkout
           ref: ${{ (github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')) && 'main' || '' }}
           fetch-depth: 0
+
+      - name: Install checkout into Homebrew tap
+        run: |
+          set -euo pipefail
+          TAP_DIR="${{ steps.tap.outputs.dir }}"
+          rm -rf "${TAP_DIR}"
+          mkdir -p "$(dirname "${TAP_DIR}")"
+          mv "${GITHUB_WORKSPACE}/tap-checkout" "${TAP_DIR}"
+          git config --global --add safe.directory "${TAP_DIR}"
 
       - name: Trust tap explicitly (Homebrew 6.0+ Tap Trust)
         run: |
@@ -200,12 +218,21 @@ jobs:
           echo "name=${TAP_NAME}" >> "${GITHUB_OUTPUT}"
           echo "dir=${TAP_DIR}" >> "${GITHUB_OUTPUT}"
 
-      - name: Checkout repository into Homebrew tap
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          path: ${{ steps.tap.outputs.dir }}
+          path: tap-checkout
           ref: main
           fetch-depth: 0
+
+      - name: Install checkout into Homebrew tap
+        run: |
+          set -euo pipefail
+          TAP_DIR="${{ steps.tap.outputs.dir }}"
+          rm -rf "${TAP_DIR}"
+          mkdir -p "$(dirname "${TAP_DIR}")"
+          mv "${GITHUB_WORKSPACE}/tap-checkout" "${TAP_DIR}"
+          git config --global --add safe.directory "${TAP_DIR}"
 
       - name: Trust tap explicitly (Homebrew 6.0+ Tap Trust)
         run: |
