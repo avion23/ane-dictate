@@ -48,6 +48,9 @@ class Transcriber {
     virtual void set_active_languages(LanguageMask mask) { (void)mask; }
     // Toggles native decoder disfluency cleanup vs. verbatim mode on models with prompt-controlled modes (Cohere).
     virtual void set_clean_mode(bool clean) { (void)clean; }
+    // Releases reusable intermediate scratch buffers while keeping loaded model weights/stages warm and resident.
+    // Must only be called when no transcription is in flight.
+    virtual void trim_idle_scratch() {}
     // Cohere performs punctuation & filler stripping natively in-pass (<|clean|> + <|pnc|>).
     // Retained non-virtually for C99 FFI and iOS bridge callers.
     bool has_native_clean_punctuation() const noexcept { return true; }

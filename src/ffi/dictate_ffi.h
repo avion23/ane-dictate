@@ -127,8 +127,8 @@ void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING;
 
 /* Single-owner streaming + batch ASR engine behind opaque C99 handle.
  * Mutating lifecycle calls (load, unload, set_vocab, start_stream, poll_stream, stop_stream, abort_stream,
- * transcribe_wav, inspect_plan) are serialized by the caller's single-owner queue/thread; push_audio,
- * is_model_loaded, is_streaming, and dropped_samples are wait-free and safe from any real-time thread. */
+ * transcribe_wav, inspect_plan, trim_scratch) are serialized by the caller's single-owner queue/thread;
+ * push_audio, is_model_loaded, is_streaming, and dropped_samples are wait-free and safe from any real-time thread. */
 typedef struct dictate_loaded_model_c dictate_loaded_model_c;
 typedef struct dictate_engine_c dictate_engine_c;
 
@@ -144,6 +144,11 @@ void dictate_release_freed_memory(void);
 
 dictate_engine_c *dictate_engine_create(void);
 void dictate_engine_destroy(dictate_engine_c *engine);
+
+/* Releases reusable idle ASR scratch buffers and excess audio window capacity while keeping loaded
+ * CoreML stages and mmap'ed weights warm and resident. Returns true if trimmed; returns false if
+ * `engine` is NULL or if streaming/transcription is currently active (wait-free reject, zero locks). */
+bool dictate_engine_trim_scratch(dictate_engine_c *engine);
 
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING;
 bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine) DICTATE_NONBLOCKING;

@@ -298,16 +298,7 @@ void probe_compile_stages(const std::vector<fs::path> &stage_paths, size_t start
 }
 #endif
 
-CohereStageUnit make_stage_unit(MLModel *model, CohereBucketChain &chain, size_t k) {
-    CohereStageUnit u{};
-    u.model = model;
-    u.has_attn_mask = (u.model.modelDescription.inputDescriptionsByName[@"attn_mask"] != nil);
-    if (chain.cap > 1 && !u.has_attn_mask) {
-        throw std::runtime_error("cohere-coreml: padded encoder stage " + std::to_string(k) + " (T=" +
-                                 std::to_string(chain.cap) + ") is missing required 'attn_mask' input");
-    }
-    if (u.has_attn_mask)
-        chain.any_attn_mask = true;
+void bind_stage_io(CohereStageUnit &u, CohereBucketChain &chain, size_t k) {
     NSMutableDictionary<NSString *, id> *feat_dict = [NSMutableDictionary dictionaryWithCapacity:3];
     feat_dict[@"x"] = chain.io_bufs[k % 2].array;
     feat_dict[@"valid_mask"] = chain.in_valid.array;
@@ -321,6 +312,52 @@ CohereStageUnit make_stage_unit(MLModel *model, CohereBucketChain &chain, size_t
     u.expected_out_ptr = chain.io_bufs[(k + 1) % 2].ptr;
     u.options = [[MLPredictionOptions alloc] init];
     u.options.outputBackings = @{@"enc_final" : u.expected_out};
+}
+
+void release_chain_io(CohereBucketChain &chain) noexcept {
+    for (CohereStageUnit &u : chain.stages) {
+        u.inputs = nil;
+        u.options = nil;
+        u.expected_out = nil;
+        u.expected_out_ptr = nullptr;
+    }
+    std::vector<coreml::Fp16Backing>().swap(chain.io_bufs);
+    chain.in_attn = {};
+    chain.in_valid = {};
+    chain.last_mask_t = -1;
+    chain.last_x_valid_t = 0;
+}
+
+void ensure_chain_io(CohereBucketChain &chain) {
+    if (chain.io_bufs.size() == 2)
+        return;
+    try {
+        chain.io_bufs.resize(2);
+        chain.io_bufs[0] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
+        chain.io_bufs[1] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
+        chain.in_valid = coreml::make_fp16_array(1, chain.cap, kTag);
+        chain.in_attn = coreml::make_fp16_array(1, chain.cap, kTag);
+        for (size_t k = 0; k < chain.stages.size(); ++k)
+            bind_stage_io(chain.stages[k], chain, k);
+        chain.last_mask_t = -1;
+        chain.last_x_valid_t = 0;
+    } catch (...) {
+        release_chain_io(chain);
+        throw;
+    }
+}
+
+CohereStageUnit make_stage_unit(MLModel *model, CohereBucketChain &chain, size_t k) {
+    CohereStageUnit u{};
+    u.model = model;
+    u.has_attn_mask = (u.model.modelDescription.inputDescriptionsByName[@"attn_mask"] != nil);
+    if (chain.cap > 1 && !u.has_attn_mask) {
+        throw std::runtime_error("cohere-coreml: padded encoder stage " + std::to_string(k) + " (T=" +
+                                 std::to_string(chain.cap) + ") is missing required 'attn_mask' input");
+    }
+    if (u.has_attn_mask)
+        chain.any_attn_mask = true;
+    bind_stage_io(u, chain, k);
     return u;
 }
 
@@ -488,6 +525,7 @@ class CohereCoreML final : public CohereBackend {
         const int d_enc = b.enc_hidden;
 
         @autoreleasepool {
+            ensure_chain_io(b);
             const int dirty_t = std::max(valid_t, b.last_x_valid_t);
             b.last_x_valid_t = dirty_t;
             coreml::write_planar_f16_input(b.io_bufs[0].ptr, planar_x.data(), d_enc, valid_t, dirty_t, b.cap,
@@ -526,6 +564,17 @@ class CohereCoreML final : public CohereBackend {
         : CohereCoreML(load_cohere_coreml(model_dir, precision, buckets)) {}
 
     const char *encoder_device() const override { return "ANE (CoreML)"; }
+
+    void trim_idle_scratch() override {
+        CohereBackend::trim_idle_scratch();
+        std::vector<float>().swap(enc_row_);
+        @autoreleasepool {
+            if (small_)
+                release_chain_io(*small_);
+            release_chain_io(large_);
+        }
+        malloc_zone_pressure_relief(nullptr, 0);
+    }
 };
 
 } // namespace

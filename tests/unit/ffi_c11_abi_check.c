@@ -52,6 +52,8 @@ int dictate_c11_abi_cold_check(void) {
         return 7;
     dictate_bundle_manifest_free(&manifest);
     dictate_engine_apply_pending_segment_reset(NULL);
+    if (dictate_engine_trim_scratch(NULL))
+        return 8;
     dictate_release_freed_memory();
     return 0;
 }

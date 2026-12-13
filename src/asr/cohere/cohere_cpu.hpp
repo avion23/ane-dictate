@@ -116,6 +116,9 @@ struct CohereMelScratch {
     const float *prev_hann = nullptr;
     int prev_len = 0;
     int cached_frames = 0;
+
+    size_t capacity_bytes() const noexcept;
+    void trim() noexcept;
 };
 
 struct CohereMelFrontend {
@@ -134,6 +137,9 @@ struct CohereSubsampling {
         std::vector<float> a;      // [256 * hw2] (x2) and reused for feat [4096 * h3]
         std::vector<float> block;  // tiled col / per-lane L2-hot blocks / x5 / FP16->FP32 out_w tile
         std::vector<float> planar; // [enc_hidden][out_t]
+
+        size_t capacity_bytes() const noexcept;
+        void trim() noexcept;
     };
 
     int enc_hidden = 768;
@@ -221,6 +227,9 @@ class CohereDecoder {
         std::vector<double> dp;         // [words * f_cap]
         std::vector<int> back;          // [words * f_cap]
         std::vector<int> onset_f;       // [words]
+
+        size_t capacity_bytes() const noexcept;
+        void trim() noexcept;
     };
 
     std::shared_ptr<const MappedFile> mapped_file; // keeps zero-copy Matrix8 mmap views alive
@@ -266,6 +275,8 @@ class CohereBackend : public Transcriber {
   public:
     void set_active_languages(LanguageMask mask) final;
     void set_clean_mode(bool clean) final { clean_mode_ = clean; }
+    void trim_idle_scratch() override;
+    size_t scratch_capacity_bytes() const noexcept;
 
   protected:
     explicit CohereBackend(CohereCpuHead &&head);
