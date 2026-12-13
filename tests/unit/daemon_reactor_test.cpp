@@ -4,10 +4,15 @@
 //   blocking control commands.
 // - Disconnecting a pending client never crashes, leaks slots, or stalls subsequent requests.
 #include "asr/transcriber.hpp"
+#include "core/sample_window.hpp"
+#include "core/spsc_queue.hpp"
 #include "daemon/ipc.hpp"
 #include "daemon/server.hpp"
+#include "daemon/session_fsm.hpp"
+#include "platform/recorder.hpp"
 #include "platform/wake_signal.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -17,7 +22,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -27,6 +35,18 @@
 
 using namespace dictate;
 using namespace dictate::ipc;
+
+namespace dictate::detail {
+void serve_for_test(
+    Transcriber &transcriber, const ServeOptions &options, std::shared_ptr<WakeSignal> wake,
+    const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready, std::function<void()> on_empty_pop,
+    std::function<bool(std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
+                       std::vector<float> *out_samples, size_t *out_count, Recorder::CaptureState *out_state)>
+        on_recorder_op,
+    std::function<Recorder::Wake(size_t until_sample, Clock::time_point deadline,
+                                 const std::function<bool()> &interrupted)>
+        on_wait_for);
+} // namespace dictate::detail
 
 namespace {
 int failures = 0;
@@ -269,6 +289,36 @@ int main() {
         check(trace && trace->find("\"asr_eval\"") != std::string::npos, "TRACE records completed asr_eval events");
     }
 
+    // 4b. P0.1 over real serve_with_transcriber (no mock recorder): START followed by ABORT while EngineActor is
+    //     gated inside GatedTranscriber must reject START with "ERR aborted" instead of starting the microphone.
+    {
+        model.hold_next.store(true, std::memory_order_release);
+        const Fd holder(raw_connect(sock_path));
+        write_all(holder.get(), "TRANSCRIBE " + wav_path + " en\n");
+        check(model.entered.wait_until(Clock::now() + std::chrono::seconds(2)),
+              "real daemon P0.1 holder entered inference");
+
+        const Fd start_client(raw_connect(sock_path));
+        write_all(start_client.get(), "START\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        (void)request(sock_path, "STATUS");
+
+        const auto ab_reply = request(sock_path, "ABORT");
+        check(ab_reply && *ab_reply == "OK", "ABORT replies OK while START is queued");
+        const auto mid_st = request(sock_path, "STATUS");
+        check(mid_st && mid_st->rfind("OK idle (abort_requested)", 0) == 0,
+              "STATUS reports OK idle (abort_requested) when idle with pending abort");
+
+        model.release.signal();
+        const auto holder_r = read_line(holder.get(), max_reply, Clock::now() + std::chrono::seconds(2));
+        check(holder_r && *holder_r == "OK hello from test", "holder completed");
+        const auto start_r = read_line(start_client.get(), max_reply, Clock::now() + std::chrono::seconds(2));
+        check(start_r && *start_r == "ERR aborted",
+              "START superseded by ABORT is rejected without touching hardware recorder");
+        const auto after_st = request(sock_path, "STATUS");
+        check(after_st && *after_st == "OK idle", "STATUS clears abort_requested once actor handles abort");
+    }
+
     // 5. Clean shutdown via EVFILT_USER.
     {
         const auto t_shut = Clock::now();
@@ -279,6 +329,395 @@ int main() {
         server_thread.join();
         const auto shut_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t_shut).count();
         check(shut_ms < 200, "daemon exited promptly on shutdown signal");
+    }
+
+    // 6. Deterministic P0.1 + P1.11 eternal-law suite on real ClientReactor/EngineActor/Daemon with TestRecorder.
+    {
+        struct TestRecorder {
+            std::shared_ptr<WakeSignal> wake = std::make_shared<WakeSignal>();
+            SpscSampleRing ring;
+            SampleWindow samples;
+            std::atomic<Recorder::CaptureState> state{Recorder::CaptureState::stopped};
+            std::atomic<size_t> produced{0};
+            std::atomic<size_t> recorded_total{0};
+            std::atomic<int> start_count{0};
+            std::atomic<int> stop_count{0};
+            std::atomic<int> abort_count{0};
+            std::atomic<bool> hold_abort{false};
+            WakeSignal abort_entered;
+            WakeSignal abort_release;
+
+            void push_samples(const float *data, size_t n) {
+                size_t off = 0;
+                while (off < n) {
+                    const size_t k = ring.push(data + off, n - off);
+                    off += k;
+                    if (k > 0) {
+                        produced.fetch_add(k, std::memory_order_release);
+                        wake->signal();
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+            }
+
+            bool on_op(std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
+                       std::vector<float> *out_samples, size_t *out_count, Recorder::CaptureState *out_state) {
+                if (cmd == "start") {
+                    if (state.load(std::memory_order_acquire) != Recorder::CaptureState::stopped)
+                        return false;
+                    ring.discard_all();
+                    samples.reset(mode, mode == SampleWindow::Mode::sliding_window ? audio::window_cap_samples : 0);
+                    produced.store(0, std::memory_order_release);
+                    state.store(Recorder::CaptureState::running, std::memory_order_release);
+                    start_count.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                if (cmd == "stop") {
+                    if (state.load(std::memory_order_acquire) != Recorder::CaptureState::running)
+                        return false;
+                    (void)ring.drain(samples);
+                    *out_samples = samples.take_from(0);
+                    recorded_total.store(out_samples->size(), std::memory_order_release);
+                    ring.discard_all();
+                    state.store(Recorder::CaptureState::stopped, std::memory_order_release);
+                    stop_count.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                if (cmd == "abort") {
+                    if (hold_abort.exchange(false, std::memory_order_acq_rel)) {
+                        abort_entered.signal();
+                        (void)abort_release.wait_until(Clock::now() + std::chrono::seconds(2));
+                    }
+                    ring.discard_all();
+                    (void)samples.take_from(0);
+                    state.store(Recorder::CaptureState::stopped, std::memory_order_release);
+                    abort_count.fetch_add(1, std::memory_order_relaxed);
+                    wake->signal();
+                    return true;
+                }
+                if (cmd == "slice_from") {
+                    (void)ring.drain(samples);
+                    *out_slice = {samples.snapshot(arg), std::max(arg, samples.base()), samples.end()};
+                    return true;
+                }
+                if (cmd == "dropped_samples") {
+                    *out_count = ring.dropped();
+                    return true;
+                }
+                if (cmd == "recovery_count") {
+                    *out_count = 0;
+                    return true;
+                }
+                if (cmd == "capture_state") {
+                    *out_state = state.load(std::memory_order_acquire);
+                    return true;
+                }
+                return true;
+            }
+
+            Recorder::Wake on_wait_for(size_t until_sample, Clock::time_point deadline,
+                                       const std::function<bool()> &interrupted) {
+                for (;;) {
+                    if (interrupted())
+                        return Recorder::Wake::interrupted;
+                    if (state.load(std::memory_order_acquire) != Recorder::CaptureState::running)
+                        return Recorder::Wake::stopped;
+                    if (produced.load(std::memory_order_acquire) >= until_sample)
+                        return Recorder::Wake::audio;
+                    if (Clock::now() >= deadline)
+                        return Recorder::Wake::timeout;
+                    (void)wake->wait_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(5)));
+                }
+            }
+        };
+
+        const std::string test_sock = dir + "/test_rec.sock";
+        TestRecorder rec;
+        GatedTranscriber tmodel;
+        std::atomic<bool> arm_empty_hook{false};
+        std::atomic<bool> empty_hook_open{false};
+        std::atomic<bool> empty_hook_entered_flag{false};
+        WakeSignal empty_hook_entered;
+        WakeSignal empty_hook_release;
+        WakeSignal tready;
+        std::atomic<int> tkq{-1};
+        std::atomic<uintptr_t> tshut{0};
+
+        auto pause_actor_at_empty_cut = [&](const char *trigger_cmd) -> bool {
+            empty_hook_entered_flag.store(false, std::memory_order_release);
+            empty_hook_open.store(false, std::memory_order_release);
+            arm_empty_hook.store(true, std::memory_order_release);
+            const auto r = request(test_sock, trigger_cmd);
+            if (!r)
+                return false;
+            const auto dl = Clock::now() + std::chrono::seconds(2);
+            while (!empty_hook_entered_flag.load(std::memory_order_acquire) && Clock::now() < dl) {
+                (void)empty_hook_entered.wait_until(dl);
+            }
+            return empty_hook_entered_flag.load(std::memory_order_acquire);
+        };
+        auto resume_actor_from_empty_cut = [&] {
+            empty_hook_open.store(true, std::memory_order_release);
+            empty_hook_release.signal();
+        };
+
+        ServeOptions topts{};
+        topts.backend = Backend::cohere_coreml;
+        topts.precision = Precision::q8;
+        topts.socket = test_sock;
+        topts.language = Language::en;
+        topts.hotkeys = false;
+
+        std::thread tserver([&] {
+            dictate::detail::serve_for_test(
+                tmodel, topts, rec.wake,
+                [&](int kq_fd, uintptr_t shut_id) {
+                    tkq.store(kq_fd, std::memory_order_release);
+                    tshut.store(shut_id, std::memory_order_release);
+                    tready.signal();
+                },
+                [&] {
+                    if (arm_empty_hook.exchange(false, std::memory_order_acq_rel)) {
+                        empty_hook_entered_flag.store(true, std::memory_order_release);
+                        empty_hook_entered.signal();
+                        const auto dl = Clock::now() + std::chrono::seconds(2);
+                        while (!empty_hook_open.load(std::memory_order_acquire) && Clock::now() < dl) {
+                            (void)empty_hook_release.wait_until(dl);
+                        }
+                    }
+                },
+                [&](std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *sl,
+                    std::vector<float> *smp, size_t *cnt, Recorder::CaptureState *st) {
+                    return rec.on_op(cmd, mode, arg, sl, smp, cnt, st);
+                },
+                [&](size_t until, Clock::time_point dl, const std::function<bool()> &intr) {
+                    return rec.on_wait_for(until, dl, intr);
+                });
+        });
+        check(tready.wait_until(Clock::now() + std::chrono::seconds(2)), "test-recorder daemon ready");
+        // Ensure EngineActor has completed its startup drain_socket_calls() and is parked in wake_->wait().
+        check(*request(test_sock, "RELOAD_VOCAB") == "OK cleared", "warm-up actor loop before armed empty-cut tests");
+
+        // 6a. P0.1 Exact empty-queue-cut race: pause right after try_pop() returns false, submit START then ABORT,
+        //     resume actor -> START must reply "ERR aborted", start_count == 0, and recorder remains stopped.
+        {
+            check(pause_actor_at_empty_cut("RELOAD_VOCAB"), "EngineActor paused at empty submit_queue_ cut");
+
+            const Fd start_c(raw_connect(test_sock));
+            write_all(start_c.get(), "START\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            (void)request(test_sock, "STATUS");
+            check(*request(test_sock, "ABORT") == "OK", "ABORT succeeds immediately at empty cut");
+
+            resume_actor_from_empty_cut();
+            const auto start_r = read_line(start_c.get(), max_reply, Clock::now() + std::chrono::seconds(2));
+            check(start_r && *start_r == "ERR aborted", "empty-cut START superseded by ABORT returns ERR aborted");
+            check(rec.start_count.load() == 0 && rec.state.load() == Recorder::CaptureState::stopped,
+                  "empty-cut ABORT prevented any microphone start effect");
+        }
+
+        // 6b. P0.1 ABORT boundary preservation across intervening STOP (`recording; ABORT; STOP; ABORT -> STOP=ERR`).
+        {
+            check(pause_actor_at_empty_cut("START"), "START enters recording and EngineActor pauses while recording");
+            check(*request(test_sock, "ABORT") == "OK", "first ABORT replies OK");
+
+            const Fd stop_c(raw_connect(test_sock));
+            write_all(stop_c.get(), "STOP\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto st_mid = request(test_sock, "STATUS");
+            check(st_mid && st_mid->rfind("OK recording (abort_requested)", 0) == 0,
+                  "STATUS reports OK recording (abort_requested) while actor still physically recording");
+            check(*request(test_sock, "ABORT") == "OK", "second ABORT replies OK");
+
+            resume_actor_from_empty_cut();
+            const auto stop_r = read_line(stop_c.get(), max_reply, Clock::now() + std::chrono::seconds(2));
+            check(stop_r && *stop_r == "ERR not recording",
+                  "intervening STOP between two ABORTs is rejected (abort boundary preserved)");
+            check(rec.stop_count.load() == 0 && rec.state.load() == Recorder::CaptureState::stopped,
+                  "STOP after ABORT did not run stop()");
+            check(*request(test_sock, "STATUS") == "OK idle", "STATUS reports OK idle after abort finishes");
+        }
+
+        // 6c. P0.1 STATUS distinguishes abort_requested while physically tearing down recorder vs physically stopped.
+        {
+            check(*request(test_sock, "START") == "OK", "START for physical abort status check");
+            rec.hold_abort.store(true, std::memory_order_release);
+            check(*request(test_sock, "ABORT") == "OK", "ABORT returns immediately before teardown finishes");
+            check(rec.abort_entered.wait_until(Clock::now() + std::chrono::seconds(2)),
+                  "actor entered physical recorder abort");
+            const auto st_teardown = request(test_sock, "STATUS");
+            check(st_teardown && st_teardown->rfind("OK recording (abort_requested)", 0) == 0,
+                  "STATUS never claims idle while recorder teardown is still active");
+            rec.abort_release.signal();
+            const auto wait_idle = Clock::now() + std::chrono::seconds(2);
+            std::optional<std::string> st_done;
+            while (Clock::now() < wait_idle) {
+                st_done = request(test_sock, "STATUS");
+                if (st_done && *st_done == "OK idle")
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(st_done && *st_done == "OK idle", "STATUS reports OK idle once physically stopped");
+        }
+
+        // 6d. P0.1 permutation sweep over all 30 unique permutations of {START, STOP, ABORT, START, ABORT}
+        //     across actor drain boundaries: verify zero START after newer ABORT and STOP boundary preservation.
+        {
+            enum class Cmd : uint8_t { start, stop, abort };
+            std::array<Cmd, 5> seq = {Cmd::start, Cmd::start, Cmd::stop, Cmd::abort, Cmd::abort};
+            // Sort by underlying uint8_t so std::next_permutation visits all 30 unique sequences.
+            std::sort(seq.begin(), seq.end(),
+                      [](Cmd a, Cmd b) { return static_cast<uint8_t>(a) < static_cast<uint8_t>(b); });
+            bool all_perms_ok = true;
+            do {
+                const int starts_before = rec.start_count.load();
+                const int stops_before = rec.stop_count.load();
+                if (!pause_actor_at_empty_cut("RELOAD_VOCAB")) {
+                    all_perms_ok = false;
+                    break;
+                }
+                struct Pending {
+                    Cmd cmd;
+                    Fd fd;
+                };
+                std::vector<Pending> pendings;
+                bool saw_abort_after_last_start = false;
+                int last_start_pos = -1;
+                int last_abort_pos = -1;
+                for (int i = 0; i < 5; ++i) {
+                    if (seq[size_t(i)] == Cmd::start)
+                        last_start_pos = i;
+                    if (seq[size_t(i)] == Cmd::abort)
+                        last_abort_pos = i;
+                }
+                saw_abort_after_last_start = (last_abort_pos > last_start_pos);
+
+                for (int i = 0; i < 5; ++i) {
+                    if (seq[size_t(i)] == Cmd::abort) {
+                        (void)request(test_sock, "ABORT");
+                    } else {
+                        Fd c(raw_connect(test_sock));
+                        write_all(c.get(), seq[size_t(i)] == Cmd::start ? "START\n" : "STOP\n");
+                        pendings.push_back({seq[size_t(i)], std::move(c)});
+                        // Ensure reactor reads and assigns monotonic seq/watermark in exact loop order.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        (void)request(test_sock, "STATUS");
+                    }
+                }
+                resume_actor_from_empty_cut();
+                std::vector<std::string> async_replies;
+                for (const auto &p : pendings) {
+                    const auto r = read_line(p.fd.get(), max_reply, Clock::now() + std::chrono::seconds(2));
+                    if (!r)
+                        all_perms_ok = false;
+                    else
+                        async_replies.push_back(*r);
+                }
+                // Check exact reference expectations for any sequence ending after ABORT vs trailing START/STOP:
+                int async_idx = 0;
+                DaemonSessionFSM ref_fsm;
+                for (int i = 0; i < 5; ++i) {
+                    if (seq[size_t(i)] == Cmd::abort) {
+                        (void)ref_fsm.transition(SessionEvent::abort);
+                        continue;
+                    }
+                    const std::string &got = async_replies[size_t(async_idx++)];
+                    if (seq[size_t(i)] == Cmd::start) {
+                        const bool newer_abort_exists = last_abort_pos > i;
+                        if (newer_abort_exists) {
+                            if (got != "ERR aborted")
+                                all_perms_ok = false;
+                        } else {
+                            const auto fx = ref_fsm.transition(SessionEvent::socket_start);
+                            if (fx.accepted ? (got != "OK") : (got.rfind("ERR ", 0) != 0))
+                                all_perms_ok = false;
+                        }
+                    } else {
+                        const auto fx = ref_fsm.transition(SessionEvent::socket_stop);
+                        if (fx.accepted ? (got.rfind("OK", 0) != 0) : (got != "ERR not recording"))
+                            all_perms_ok = false;
+                    }
+                }
+                if (saw_abort_after_last_start && rec.state.load() != Recorder::CaptureState::stopped) {
+                    std::fprintf(stderr, "  perm failed state check: seq=%d%d%d%d%d\n", int(seq[0]), int(seq[1]),
+                                 int(seq[2]), int(seq[3]), int(seq[4]));
+                    all_perms_ok = false;
+                }
+                if (last_abort_pos > last_start_pos &&
+                    (rec.start_count.load() != starts_before || rec.stop_count.load() != stops_before)) {
+                    std::fprintf(stderr, "  perm failed count check: seq=%d%d%d%d%d ds=%d dst=%d\n", int(seq[0]),
+                                 int(seq[1]), int(seq[2]), int(seq[3]), int(seq[4]),
+                                 rec.start_count.load() - starts_before, rec.stop_count.load() - stops_before);
+                    all_perms_ok = false;
+                }
+                (void)request(test_sock, "ABORT");
+                const auto idle_dl = Clock::now() + std::chrono::seconds(2);
+                while (Clock::now() < idle_dl) {
+                    const auto st = request(test_sock, "STATUS");
+                    if (st && *st == "OK idle")
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            } while (std::next_permutation(seq.begin(), seq.end(), [](Cmd a, Cmd b) {
+                return static_cast<uint8_t>(a) < static_cast<uint8_t>(b);
+            }));
+            check(all_perms_ok, "all 30 START/STOP/ABORT/START/ABORT permutations match serialized abort-superseded FSM");
+        }
+
+        // 6e. P1.11: Reject TRANSCRIBE & RELOAD_VOCAB while recording active, and sustain >4.096s audio (72000
+        //     samples > 65536 ring) under continuous control flood with 0 dropped samples.
+        {
+            const int calls_before = tmodel.calls.load(std::memory_order_acquire);
+            tmodel.hold_timeout = std::chrono::milliseconds(5000);
+            check(*request(test_sock, "START") == "OK", "START for P1.11 busy + sustained flood test");
+
+            const auto t_rej = Clock::now();
+            const auto tr_busy = request(test_sock, "TRANSCRIBE " + wav_path + " en");
+            const auto rej_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t_rej).count();
+            check(tr_busy && *tr_busy == "ERR busy: recording in progress" && rej_ms < 15,
+                  "TRANSCRIBE during active recording rejects immediately with ERR busy");
+            const auto rv_busy = request(test_sock, "RELOAD_VOCAB");
+            check(rv_busy && *rv_busy == "ERR busy: recording in progress",
+                  "RELOAD_VOCAB during active recording rejects immediately with ERR busy");
+            check(tmodel.calls.load(std::memory_order_acquire) == calls_before,
+                  "rejected TRANSCRIBE never entered slow inference");
+
+            constexpr size_t kTotalAudio = 72000; // 4.5 s at 16 kHz (> 65536 ring capacity!)
+            std::atomic<bool> producer_done{false};
+            std::thread audio_producer([&] {
+                std::vector<float> chunk(1200);
+                for (size_t i = 0; i < chunk.size(); ++i)
+                    chunk[i] = (i & 1u) ? 0.25f : -0.25f;
+                for (size_t sent = 0; sent < kTotalAudio; sent += chunk.size()) {
+                    rec.push_samples(chunk.data(), chunk.size());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                producer_done.store(true, std::memory_order_release);
+            });
+
+            int flood_ok = 0;
+            while (!producer_done.load(std::memory_order_acquire) || flood_ok < 60) {
+                const auto r1 = request(test_sock, "TRANSCRIBE " + wav_path + " en");
+                const auto r2 = request(test_sock, "START");
+                if (r1 && r1->rfind("ERR ", 0) == 0 && r2 && r2->rfind("ERR ", 0) == 0)
+                    ++flood_ok;
+            }
+            audio_producer.join();
+            check(flood_ok >= 60, "sustained control flood served without blocking");
+
+            const auto stop_r = request(test_sock, "STOP");
+            check(stop_r && *stop_r == "OK hello from test", "STOP transcribes lossless recording after flood");
+            check(rec.recorded_total.load() == kTotalAudio && rec.ring.dropped() == 0,
+                  "recorded_samples == produced_samples (72000 > 65536) with 0 dropped samples");
+        }
+
+        struct kevent trig {};
+        EV_SET(&trig, tshut.load(std::memory_order_acquire), EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        check(kevent(tkq.load(std::memory_order_acquire), &trig, 1, nullptr, 0, nullptr) == 0,
+              "trigger test-recorder EVFILT_USER shutdown");
+        tserver.join();
+        unlink((test_sock + ".lock").c_str());
     }
 
     unlink(wav_path.c_str());

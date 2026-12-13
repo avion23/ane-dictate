@@ -171,8 +171,8 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);
 void dictate_engine_abort_stream(dictate_engine_c *engine);
 /* Wait-free causal segment reset callable from any thread (e.g., iOS Send-while-speaking):
- * captures the monotonic write cursor via CAS-max and atomically increments segment_epoch so
- * pre-reset audio is discarded in O(1) while post-reset audio survives. Returns new epoch (>= 1). */
+ * atomically publishes `{epoch, write_cursor}` in one lock-free 16-byte CAS so pre-reset audio is
+ * discarded in O(1) while post-reset audio survives. Returns new epoch (>= 1). */
 uint64_t dictate_reset_segment(dictate_engine_c *engine) DICTATE_NONBLOCKING;
 /* Single-owner queue helper: eagerly applies any pending dictate_reset_segment() request. */
 void dictate_engine_apply_pending_segment_reset(dictate_engine_c *engine);

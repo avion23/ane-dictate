@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -32,6 +33,18 @@ inline float sanitize_unit_f32(float s) noexcept DICTATE_NONBLOCKING {
         return 0.f;
     return s < -1.f ? -1.f : (s > 1.f ? 1.f : s);
 }
+
+// Wrap-safe distance from `r` to `target` within the valid queued interval `[r, w]` (modulo 2^64).
+// A target strictly ahead of `w` in modular half-space clamps to `avail = uint64_t(w - r)`; a target behind `r` yields 0.
+constexpr size_t bounded_cursor_distance(size_t r, size_t w, size_t target) noexcept DICTATE_NONBLOCKING {
+    const uint64_t avail = static_cast<uint64_t>(w - r);
+    const uint64_t dist_r = static_cast<uint64_t>(target - r);
+    if (dist_r <= avail)
+        return static_cast<size_t>(dist_r);
+    if (static_cast<uint64_t>(target - w) < (uint64_t(1) << 63))
+        return static_cast<size_t>(avail);
+    return 0;
+}
 } // namespace detail
 
 // Bounded wait-free single-producer single-consumer ring buffer.
@@ -50,10 +63,13 @@ class SpscRing {
   public:
     static constexpr size_t capacity = Capacity;
 
+    SpscRing() = default;
+    explicit SpscRing(size_t initial_cursor) noexcept : write_(initial_cursor), read_(initial_cursor) {}
+
     bool try_push(T value) noexcept(std::is_nothrow_move_assignable_v<T>) {
         const size_t w = write_.load(std::memory_order_relaxed);
         const size_t r = read_.load(std::memory_order_acquire);
-        if (w - r >= Capacity)
+        if (static_cast<uint64_t>(w - r) >= Capacity)
             return false;
         buf_[w & kMask] = std::move(value);
         write_.store(w + 1, std::memory_order_release);
@@ -78,9 +94,10 @@ class SpscRing {
     }
 
     size_t size() const noexcept DICTATE_NONBLOCKING {
-        const size_t w = write_.load(std::memory_order_acquire);
         const size_t r = read_.load(std::memory_order_acquire);
-        return w >= r ? w - r : 0;
+        const size_t w = write_.load(std::memory_order_acquire);
+        const uint64_t n = static_cast<uint64_t>(w - r);
+        return n <= Capacity ? static_cast<size_t>(n) : Capacity;
     }
 };
 
@@ -103,7 +120,7 @@ class SpscSampleRing {
             return 0;
         const size_t w = write_.load(std::memory_order_relaxed);
         const size_t r = read_.load(std::memory_order_acquire);
-        const size_t avail = kCap - (w - r);
+        const size_t avail = kCap - static_cast<size_t>(static_cast<uint64_t>(w - r));
         const size_t keep = n < avail ? n : avail;
         if (keep < n) {
             dropped_.fetch_add(n - keep, std::memory_order_relaxed);
@@ -119,10 +136,23 @@ class SpscSampleRing {
         return keep;
     }
 
+    size_t drain_prefix(SampleWindow &dst, size_t r, size_t limit) {
+        if (limit == 0 || !raw_)
+            return 0;
+        const size_t keep = dst.accept(limit);
+        for (size_t i = 0; i < keep; ++i) {
+            dst.push(raw_[(r + i) & kMask]);
+        }
+        read_.store(r + keep, std::memory_order_release);
+        return keep;
+    }
+
   public:
     static constexpr size_t capacity = kCap;
 
     SpscSampleRing() : buf_(std::make_unique<float[]>(kCap)), raw_(buf_.get()) {}
+    explicit SpscSampleRing(size_t initial_cursor)
+        : buf_(std::make_unique<float[]>(kCap)), raw_(buf_.get()), write_(initial_cursor), read_(initial_cursor) {}
 
     size_t push(const float *src, size_t n) noexcept DICTATE_NONBLOCKING { return push_impl<false>(src, n); }
 
@@ -132,15 +162,14 @@ class SpscSampleRing {
     size_t drain(SampleWindow &dst) {
         const size_t r = read_.load(std::memory_order_relaxed);
         const size_t w = write_.load(std::memory_order_acquire);
-        const size_t avail = w - r;
-        if (avail == 0 || !raw_)
-            return 0;
-        const size_t keep = dst.accept(avail);
-        for (size_t i = 0; i < keep; ++i) {
-            dst.push(raw_[(r + i) & kMask]);
-        }
-        read_.store(r + keep, std::memory_order_release);
-        return keep;
+        return drain_prefix(dst, r, static_cast<size_t>(static_cast<uint64_t>(w - r)));
+    }
+
+    // Consumer-only: drains queued samples up to `max_write_cursor`, leaving any newer samples in the ring.
+    size_t drain_up_to(SampleWindow &dst, size_t max_write_cursor) {
+        const size_t r = read_.load(std::memory_order_relaxed);
+        const size_t w = write_.load(std::memory_order_acquire);
+        return drain_prefix(dst, r, detail::bounded_cursor_distance(r, w, max_write_cursor));
     }
 
     // Consumer-only: discards all buffered samples without mutating the producer's write_ index.
@@ -152,33 +181,37 @@ class SpscSampleRing {
     size_t discard_at_most(size_t max_samples) noexcept DICTATE_NONBLOCKING {
         const size_t r = read_.load(std::memory_order_relaxed);
         const size_t w = write_.load(std::memory_order_acquire);
-        const size_t avail = w - r;
+        const size_t avail = static_cast<size_t>(static_cast<uint64_t>(w - r));
         const size_t drop = max_samples < avail ? max_samples : avail;
         read_.store(r + drop, std::memory_order_release);
         return drop;
     }
 
-    // Monotonic producer write cursor (never resets; wrap-free over 64-bit size_t).
+    // Monotonic producer write cursor (never resets; modular 64-bit).
     size_t write_cursor() const noexcept DICTATE_NONBLOCKING {
         return write_.load(std::memory_order_acquire);
+    }
+
+    // Consumer read cursor (modular 64-bit).
+    size_t read_cursor() const noexcept DICTATE_NONBLOCKING {
+        return read_.load(std::memory_order_acquire);
     }
 
     // Consumer-only: idempotently discards queued samples written before `target_write_cursor` in O(1) with 0 allocs.
     size_t discard_up_to(size_t target_write_cursor) noexcept DICTATE_NONBLOCKING {
         const size_t r = read_.load(std::memory_order_relaxed);
         const size_t w = write_.load(std::memory_order_acquire);
-        const size_t capped = target_write_cursor < w ? target_write_cursor : w;
-        if (capped <= r)
-            return 0;
-        const size_t drop = capped - r;
-        read_.store(capped, std::memory_order_release);
+        const size_t drop = detail::bounded_cursor_distance(r, w, target_write_cursor);
+        if (drop > 0)
+            read_.store(r + drop, std::memory_order_release);
         return drop;
     }
 
     size_t available() const noexcept DICTATE_NONBLOCKING {
-        const size_t w = write_.load(std::memory_order_acquire);
         const size_t r = read_.load(std::memory_order_acquire);
-        return w >= r ? w - r : 0;
+        const size_t w = write_.load(std::memory_order_acquire);
+        const uint64_t n = static_cast<uint64_t>(w - r);
+        return n <= kCap ? static_cast<size_t>(n) : kCap;
     }
 
     size_t dropped() const noexcept DICTATE_NONBLOCKING { return dropped_.load(std::memory_order_relaxed); }

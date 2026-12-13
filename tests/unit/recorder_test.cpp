@@ -74,11 +74,19 @@ void test_recorder_rt_ingest_and_overflow() {
     check(ov.kept == SpscSampleRing::capacity, "overflow keeps exactly ring capacity samples");
     check(r.dropped_samples() == 1500, "overflow accounts for all 1500 dropped samples across remaining chunks");
 
-    // Idle freeze/abort are safe no-ops; concurrent abort()/finish_stop() always leave CaptureState::stopped.
+    // Idle freeze/abort are safe no-ops; concurrent abort()/finish_stop() with non-empty ring/window always serialize
+    // cleanly without data races and leave CaptureState::stopped.
     const auto frozen_idle = r.freeze_slice_from(0);
     check(frozen_idle.samples.empty() && frozen_idle.end == 0, "freeze_slice_from on stopped recorder returns empty");
     r.abort();
     check(r.capture_state() == Recorder::CaptureState::stopped, "abort on stopped recorder remains stopped");
+    std::atomic<bool> stop_seeding{false};
+    std::thread seeder([&] {
+        std::vector<int16_t> chunk(256, 1024);
+        while (!stop_seeding.load(std::memory_order_acquire)) {
+            (void)r.ingest_pcm16(chunk.data(), chunk.size());
+        }
+    });
     std::thread t1([&] {
         for (int i = 0; i < 64; ++i)
             r.abort();
@@ -89,8 +97,11 @@ void test_recorder_rt_ingest_and_overflow() {
     });
     t1.join();
     t2.join();
-    check(r.capture_state() == Recorder::CaptureState::stopped,
-          "concurrent abort/finish_stop leave recorder in stopped state");
+    stop_seeding.store(true, std::memory_order_release);
+    seeder.join();
+    r.abort();
+    check(r.capture_state() == Recorder::CaptureState::stopped && r.slice_from(0).samples.empty(),
+          "concurrent abort/finish_stop with active producer leave recorder stopped and clean");
 }
 
 void test_recorder_level_callback_atomicity() {

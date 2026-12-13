@@ -149,6 +149,13 @@ int main() {
         check(a_fin.accepted && a_fin.abort_all && a_fin.hud_set == HudState::hidden &&
                   a_fin.hud_session_active == false && fsm.state() == SessionState::idle,
               "live_finalizing + abort -> idle with hud_set=hidden and hud_session_active=false");
+
+        // P0.1 boundary invariant: recording -> ABORT -> STOP must reject STOP as not recording.
+        (void)fsm.transition(SessionEvent::socket_start);
+        const auto ab = fsm.transition(SessionEvent::abort);
+        check(ab.accepted && ab.abort_all && fsm.state() == SessionState::idle, "socket_recording + abort -> idle");
+        check_rejected(fsm, SessionState::idle, SessionEvent::socket_stop,
+                       "socket_stop after abort is rejected (never OK)");
     }
 
     // 5. Invalid events in idle
