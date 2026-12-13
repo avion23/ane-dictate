@@ -144,6 +144,7 @@ _REFRESHED_SCORE_KEYS: tuple[str, ...] = (
     "open_asr_ins",
     "open_asr_wer_pct",
     "leaked_fillers",
+    "adjacent_duplicates",
     "ref_chars",
     "char_errors",
     "norm_ref_chars",

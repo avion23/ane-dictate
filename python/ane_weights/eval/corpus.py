@@ -913,6 +913,7 @@ def wer_report(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     quantum = asr_metrics.min_detectable_wer_delta_pct(out["open_asr_ref_words"])
     out["one_word_quantum_pct"] = None if quantum is None else round(quantum["one_word_quantum_pct"], 4)
     out["leaked_fillers"] = sum(r["leaked_fillers"] for r in rows)
+    out["adjacent_duplicates"] = sum(r["adjacent_duplicates"] for r in rows)
     return out
 
 

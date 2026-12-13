@@ -1447,6 +1447,21 @@ def word_correctness(ref_text: str, hyp_text: str) -> list[bool | None]:
     return out
 
 
+def count_adjacent_duplicates(ref_text: str, hyp_text: str) -> int:
+    """Consecutive repeated normalized words in ``hyp_text`` beyond those legitimately present in ``ref_text``.
+
+    Asymmetric like ``count_leaked_fillers``: catches live-streaming seam stutters (``"Maybe. Maybe."``, ``"Do Do"``)
+    without false-positiving on legitimate reference repeats such as ``"had had"`` or ``"that that"``.
+    """
+
+    def _adjacent_counts(text: str) -> Counter[str]:
+        words = normalize_words(text)
+        return Counter(b for a, b in zip(words, words[1:], strict=False) if a == b)
+
+    ref = _adjacent_counts(ref_text)
+    return sum(max(0, n - ref[word]) for word, n in _adjacent_counts(hyp_text).items())
+
+
 def count_mid_breaks(text: str) -> int:
     """Counts spurious sentence boundaries (``. Capital``) inside a single sentence, ignoring title periods."""
     return len(re.findall(r"[.!?]\s+[A-Z]", _TITLE_DOT_RE.sub(r"\1", text.strip())))
@@ -1584,6 +1599,7 @@ def score_row(
             counts["open_asr_sub"] + counts["open_asr_del"] + counts["open_asr_ins"], counts["open_asr_ref_words"]
         ),
         "leaked_fillers": count_leaked_fillers(ref_text, hyp_text, language=lang),
+        "adjacent_duplicates": count_adjacent_duplicates(ref_text, hyp_text),
         "valid_frames": row.get("valid_frames"),
         "bucket_frames": row.get("bucket_frames"),
         "ref_chars": len(ref_chars),
@@ -1668,6 +1684,7 @@ _COUNT_KEYS: tuple[str, ...] = (
     "open_asr_del",
     "open_asr_ins",
     "leaked_fillers",
+    "adjacent_duplicates",
     "ref_chars",
     "char_errors",
     "norm_ref_chars",
@@ -1826,6 +1843,7 @@ def summarize(
         "one_word_quantum_pct": _one_word_quantum_pct(speech_norm_ref_words),
         "mde95_at_3pct_wer": None if mde is None else round(mde["mde95_at_3pct_wer"], 4),
         "leaked_fillers": total["leaked_fillers"],
+        "adjacent_duplicates": total["adjacent_duplicates"],
         **padding_waste(rows),
         "overall_speech_cer_pct": speech(("char_errors",), "ref_chars"),
         "normalized_speech_cer_pct": speech(("norm_char_errors",), "norm_ref_chars"),
@@ -1863,6 +1881,7 @@ def format_wer_table(cfg: str, summary: dict[str, Any]) -> str:
         f"RTFx: {_format_number(summary['rtfx'], 1)} | "
         f"NonSpeech Words: {summary['nonspeech_hallucinated_words']} | "
         f"Clause Breaks: {summary['clause_mid_breaks']} | "
+        f"Stutters: {summary.get('adjacent_duplicates', 0)} | "
         f"OpenASR WER: {format_pct(summary['open_asr_speech_wer_pct'])} | "
         f"RefW: {summary['speech_norm_ref_words']} | "
         f"1-word quantum: {format_pct(summary['one_word_quantum_pct'])}"
@@ -1895,6 +1914,7 @@ __all__ = [
     "cardinal_words_lang",
     "detect_norm_language",
     "char_distance",
+    "count_adjacent_duplicates",
     "count_leaked_fillers",
     "count_mid_breaks",
     "edit_ops",

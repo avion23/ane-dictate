@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Real-audio end-to-end test of live dictation across pauses and abrupt stops.
 
-Synthesizes speech with /usr/bin/say, builds clips of three phrases separated by 2 s, 4 s and 8 s pauses (in digital
-silence and in -50 dBFS stationary room noise) and clips that end right after their last word, runs them through
-eval-stream with the real Cohere CoreML model, and checks that
+Synthesizes speech with /usr/bin/say, builds clips of:
+  * three phrases separated by 2 s, 4 s and 8 s pauses (past compact_pause = 1.6 s),
+  * sub-compact hesitation pauses (0.5 s - 1.0 s, between word_pause = 0.3 s and compact_pause = 1.6 s) including
+    single-word starts behind >640 ms leading silence and post-compaction pre_roll (the exact frame-0 collapse and
+    pause-stretched timestamp seams that cause word doubling),
+  * clips that end abruptly right after their last word,
 
-  * no phrase after a pause is lost and none is typed twice (no pause-resume stall),
+in digital silence and in -50 dBFS stationary room noise, runs them through eval-stream with the real Cohere CoreML
+model, and checks that
+
+  * no phrase after a pause is lost and none is typed twice (no pause-resume stall or seam stutter),
+  * no adjacent duplicate word is emitted beyond any legitimate repeat in the reference,
   * the last word of a clip that stops abruptly is typed (no swallowed final word),
-  * the last word before every pause is typed within --max-last-word-lag-ms of the end of its audio (the model's
+  * the last word before every long pause is typed within --max-last-word-lag-ms of the end of its audio (the model's
     own end timestamp of a last word runs into the pause, so the lag eval-stream derives from it is too kind).
 
 usage: e2e_stream_test.py --eval-stream PATH [--model DIR] [--max-last-word-lag-ms N] [--keep DIR]
@@ -43,6 +50,20 @@ ABRUPT_PHRASES = (
 )
 PAUSES_S = (2.0, 4.0, 8.0)
 ABRUPT_MARGINS_S = (0.02, 0.1, 0.3)
+# Sub-compact hesitation pauses (0.5 s - 1.0 s, strictly inside [word_pause=0.3 s, compact_pause=1.6 s]) and single-word
+# starts behind >640 ms leading silence or post-compaction pre_roll (500 ms). Exercises single-word frame-0 collapse and
+# pause-stretched timestamp anchoring without resetting Agreement between segments.
+HESITATION_CASES: tuple[tuple[str, str, float, tuple[tuple[str, float], ...]], ...] = (
+    ("lead900_1word_maybe", "Samantha", 0.90, (("Maybe", 0.65), ("you can lower CPU usage more", 0.50))),
+    ("lead800_1word_do", "Daniel", 0.80, (("Do", 0.50), ("a first principles improvement on this", 0.50))),
+    (
+        "post_compact_1word",
+        "Samantha",
+        0.40,
+        (("Good morning everyone", 2.00), ("Maybe", 0.55), ("we should check the logs now", 0.50)),
+    ),
+    ("midpause_900ms", "Daniel", 0.60, (("Fix the issues in first principles", 0.90), ("implementation", 0.50))),
+)
 NOISE_RMS = 10.0 ** (-50.0 / 20.0)  # -50 dBFS
 SPEECH_THRESHOLD = 0.005
 
@@ -87,6 +108,25 @@ def write_wav(path: pathlib.Path, samples: list[float]) -> None:
 
 def norm(text: str) -> list[str]:
     return [w for w in (re.sub(r"[^a-z0-9']", "", t.lower()) for t in text.split()) if w]
+
+
+def adjacent_duplicates(words: list[str]) -> list[str]:
+    """Returns every normalized word that repeats immediately after itself."""
+    return [b for a, b in zip(words, words[1:], strict=False) if a == b]
+
+
+def unexpected_duplicates(live_words: list[str], expected_words: list[str]) -> list[str]:
+    """Adjacent repeated words in live_words beyond any legitimate adjacent repeats in expected_words."""
+    allowed: dict[str, int] = {}
+    for w in adjacent_duplicates(expected_words):
+        allowed[w] = allowed.get(w, 0) + 1
+    extra: list[str] = []
+    for w in adjacent_duplicates(live_words):
+        if allowed.get(w, 0) > 0:
+            allowed[w] -= 1
+        else:
+            extra.append(w)
+    return extra
 
 
 def build_clips(tmp: pathlib.Path) -> list[dict]:
@@ -135,6 +175,12 @@ def build_clips(tmp: pathlib.Path) -> list[dict]:
                 voice = VOICES[i % len(VOICES)]
                 add("abrupt", f"{room}_{i}_{int(margin * 1000)}ms", [gap(0.4), spoken(voice, phrase), gap(margin)],
                     (phrase,), room)
+        for case_name, voice, lead_s, segments in HESITATION_CASES:
+            parts = [gap(lead_s)]
+            phrases = tuple(text for text, _ in segments)
+            for text, pause_s in segments:
+                parts += [spoken(voice, text), gap(pause_s)]
+            add("hesit", f"{room}_{case_name}", parts, phrases, room)
     return clips
 
 
@@ -174,12 +220,25 @@ def check_clip(clip: dict, batch: dict, live: dict, max_lag_ms: float) -> list[s
         failures.append("no last_word_lag_ms in the live row")
     elif live["last_word_lag_ms"] != (lags[-1] if lags else None):
         failures.append(f"last_word_lag_ms {live['last_word_lag_ms']} is not the lag of the last word {lags[-1:]}")
+    stutters = unexpected_duplicates(words, expected)
+    if stutters:
+        failures.append(f"stutter: adjacent duplicate word(s) {stutters!r} in {live['text']!r}")
     if clip["kind"] == "abrupt":
         if not words or words[-1] != expected[-1]:
             failures.append(f"swallowed final word {expected[-1]!r}: {live['text']!r}")
         if words != expected and words != norm(batch["text"]):
             failures.append(
                 f"abrupt stop transcript {live['text']!r} is neither the phrase nor batch {batch['text']!r}"
+            )
+        return failures
+    if clip["kind"] == "hesit":
+        ends = phrase_ends(words, clip["phrases"])
+        for phrase, end in zip(clip["phrases"], ends, strict=True):
+            if end is None:
+                failures.append(f"stall: segment {phrase!r} not recovered: {live['text']!r}")
+        if words != expected and words != norm(batch["text"]):
+            failures.append(
+                f"hesitation transcript {live['text']!r} is neither expected nor batch {batch['text']!r}"
             )
         return failures
     ends = phrase_ends(words, clip["phrases"])
@@ -233,26 +292,27 @@ def main() -> int:
         if [(r["wav"], r["mode"]) for r in rows] != [(c["wav"], m) for c in clips for m in ("batch", "live")]:
             print("failed: eval-stream did not print a batch and a live row per clip")
             return 1
-        failed = stalls = swallowed = 0
+        failed = stalls = swallowed = stutters = 0
         all_lags: list[float] = []
         for i, clip in enumerate(clips):
             batch, live = rows[2 * i], rows[2 * i + 1]
             failures = check_clip(clip, batch, live, args.max_last_word_lag_ms)
             stalls += sum(f.startswith("stall") for f in failures)
             swallowed += sum(f.startswith("swallowed") for f in failures)
+            stutters += sum(f.startswith("stutter") for f in failures)
             lags = pause_lags(clip, live) if clip["kind"] == "pause" else []
             all_lags += [lag for lag in lags if lag is not None]
             shown = " ".join("?" if lag is None else f"{lag:.0f}" for lag in lags)
-            print(f"{'FAIL' if failures else 'ok  '} {clip['kind']:6} {clip['name']:18} evals={live['eval_count']:<4} "
+            print(f"{'FAIL' if failures else 'ok  '} {clip['kind']:6} {clip['name']:28} evals={live['eval_count']:<4} "
                   f"{'last-word lags ms: ' + shown + '  ' if lags else ''}{live['text']!r}")
             for failure in failures:
                 print(f"       {failure}")
             failed += bool(failures)
         worst = f"{max(all_lags):.0f}" if all_lags else "n/a"
         mean = f"{sum(all_lags) / len(all_lags):.0f}" if all_lags else "n/a"
-        print(f"{len(clips) - failed}/{len(clips)} clips passed: {stalls} pause-resume stall(s), {swallowed} swallowed "
-              f"final word(s), last-word lag before a pause mean {mean} ms, max {worst} ms "
-              f"(limit {args.max_last_word_lag_ms:.0f} ms)")
+        print(f"{len(clips) - failed}/{len(clips)} clips passed: {stalls} pause-resume stall(s), {stutters} seam "
+              f"stutter(s), {swallowed} swallowed final word(s), last-word lag before a pause mean {mean} ms, "
+              f"max {worst} ms (limit {args.max_last_word_lag_ms:.0f} ms)")
         return 1 if failed else 0
     finally:
         if not args.keep:

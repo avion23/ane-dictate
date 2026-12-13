@@ -1213,6 +1213,32 @@ def test_count_mid_breaks_ignores_title_periods() -> None:
     assert am.count_mid_breaks("I saw Mr. Smith. He left.") == 1
 
 
+def test_count_adjacent_duplicates_catches_stutters_and_allows_ref_repeats() -> None:
+    assert am.count_adjacent_duplicates("Fix the bug.", "Fix the bug.") == 0
+    assert am.count_adjacent_duplicates("Fix the bug.", "Fix Fix the bug.") == 1
+    assert am.count_adjacent_duplicates("Maybe you can lower CPU usage.", "Maybe. Maybe. You can lower CPU usage.") == 1
+    assert am.count_adjacent_duplicates("Do a check.", "Do. do a check.") == 1
+    assert am.count_adjacent_duplicates("He knew that that mattered.", "He knew that that mattered.") == 0
+    assert am.count_adjacent_duplicates("He knew that that mattered.", "He knew that that that mattered.") == 1
+    row = am.score_row(
+        {"wav": "x.wav", "category": "clean_dictation", "ref": "Maybe you can lower CPU usage."},
+        {
+            "wav": "x.wav",
+            "text": "Maybe. Maybe. You can lower CPU usage.",
+            "eval_count": 5,
+            "encoder_ms": 20.0,
+            "total_ms": 25.0,
+            "audio_s": 2.0,
+            "duty_pct": 1.0,
+        },
+        language="en",
+    )
+    assert row["adjacent_duplicates"] == 1
+    summary = am.summarize([row])
+    assert summary["adjacent_duplicates"] == 1
+    assert "Stutters: 1" in am.format_wer_table("cohere-coreml:q8:live", summary)
+
+
 def test_wav_io_validates_format_and_finiteness(tmp_path: Path) -> None:
     path = str(tmp_path / "x.wav")
     samples = np.array([0.0, 0.5, -1.0, 2.0], dtype=np.float32)
