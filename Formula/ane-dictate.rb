@@ -1,8 +1,8 @@
 class AneDictate < Formula
   desc "Local Apple Silicon ANE dictation with Cohere Transcribe 2.0"
   homepage "https://github.com/avion23/ane-dictate"
-  url "https://github.com/avion23/ane-dictate/archive/refs/tags/v0.10.1.tar.gz"
-  sha256 "393ff5446455297544627d2f47a29eacb76da7e476ff4c84d4f281ed64d27e97"
+  url "https://github.com/avion23/ane-dictate/archive/refs/tags/v0.10.2.tar.gz"
+  sha256 "54921415d13532919e987d554fb329e5b3f08bdfc7e40c81ecd60832abd2cc9a"
   license "Apache-2.0"
   head "https://github.com/avion23/ane-dictate.git", branch: "main"
 
