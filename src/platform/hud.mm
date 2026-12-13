@@ -622,6 +622,8 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
                 s->refresh_appearance();
         };
 
+        bool used_glass = false;
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
         if (@available(macOS 26.0, *)) {
             NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:frame];
             glass.style = NSGlassEffectViewStyleRegular;
@@ -630,7 +632,10 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
             glass.contentView = content;
             panel.contentView = glass;
             state_->using_glass = true;
-        } else {
+            used_glass = true;
+        }
+#endif
+        if (!used_glass) {
             NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:frame];
             bg.material = NSVisualEffectMaterialHUDWindow;
             bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
