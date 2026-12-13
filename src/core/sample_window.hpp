@@ -83,6 +83,16 @@ class SampleWindow {
     size_t held() const { return samples_.size(); }
     size_t capacity() const { return samples_.capacity(); }
 
+    // Releases unused heap capacity (drops the backing buffer completely when empty).
+    void shrink_to_fit() {
+        compact_released();
+        if (samples_.empty()) {
+            std::vector<float>().swap(samples_);
+        } else {
+            samples_.shrink_to_fit();
+        }
+    }
+
     // A copy of the samples from absolute index `from` on (empty if there are none). A `from` that was already
     // discarded yields the samples from the oldest one still held.
     std::vector<float> snapshot(size_t from) const {

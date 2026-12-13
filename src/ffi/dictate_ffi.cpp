@@ -232,6 +232,55 @@ static_assert(alignof(SegmentResetState) == 16, "SegmentResetState must be 16-by
 static_assert(std::atomic<SegmentResetState>::is_always_lock_free,
               "SegmentResetState atomic must be lock-free on arm64");
 
+constexpr uint32_t kBusyTrimming = uint32_t(1) << 31;
+constexpr uint32_t kBusyOpCountMask = kBusyTrimming - 1u;
+
+// Lock-free RAII guard preventing dictate_engine_trim_scratch() from racing with active engine operations.
+struct BusyOpGuard {
+    std::atomic<uint32_t> *state = nullptr;
+    bool ok = false;
+
+    explicit BusyOpGuard(std::atomic<uint32_t> &s) noexcept : state(&s) {
+        uint32_t cur = state->load(std::memory_order_acquire);
+        for (;;) {
+            if ((cur & kBusyTrimming) != 0u || (cur & kBusyOpCountMask) == kBusyOpCountMask) {
+                ok = false;
+                return;
+            }
+            if (state->compare_exchange_weak(cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                ok = true;
+                return;
+            }
+        }
+    }
+    ~BusyOpGuard() noexcept {
+        if (ok)
+            state->fetch_sub(1u, std::memory_order_release);
+    }
+    bool acquired() const noexcept { return ok; }
+    BusyOpGuard(const BusyOpGuard &) = delete;
+    BusyOpGuard &operator=(const BusyOpGuard &) = delete;
+};
+
+// Wait-free exclusive idle guard for dictate_engine_trim_scratch(): succeeds iff busy_state == 0.
+struct TrimGuard {
+    std::atomic<uint32_t> *state = nullptr;
+    bool ok = false;
+
+    explicit TrimGuard(std::atomic<uint32_t> &s) noexcept : state(&s) {
+        uint32_t expected = 0u;
+        ok = state->compare_exchange_strong(expected, kBusyTrimming, std::memory_order_acq_rel,
+                                            std::memory_order_acquire);
+    }
+    ~TrimGuard() noexcept {
+        if (ok)
+            state->store(0u, std::memory_order_release);
+    }
+    bool acquired() const noexcept { return ok; }
+    TrimGuard(const TrimGuard &) = delete;
+    TrimGuard &operator=(const TrimGuard &) = delete;
+};
+
 } // namespace
 
 struct dictate_diag_trace_c {
@@ -311,6 +360,7 @@ struct alignas(128) EngineControlLine {
     std::atomic<bool> model_loaded{false};
     std::atomic<bool> has_native_clean_punct{false};
     std::atomic<bool> streaming{false};
+    std::atomic<uint32_t> busy_state{0};
     alignas(16) std::atomic<SegmentResetState> reset_state{SegmentResetState{}};
 };
 static_assert(sizeof(EngineControlLine) == 128, "EngineControlLine must occupy one 128 B cache line");
@@ -760,6 +810,32 @@ void dictate_engine_destroy(dictate_engine_c *engine) {
     }
 }
 
+bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
+    if (!engine)
+        return false;
+    if (engine->ctrl.streaming.load(std::memory_order_acquire))
+        return false;
+    TrimGuard trim_guard(engine->ctrl.busy_state);
+    if (!trim_guard.acquired())
+        return false;
+    if (engine->ctrl.streaming.load(std::memory_order_acquire))
+        return false;
+    try {
+        if (engine->model && engine->model->transcriber)
+            engine->model->transcriber->trim_idle_scratch();
+        engine->audio.shrink_to_fit();
+        engine->stream = LiveStream{};
+        if (engine->session_committed.empty())
+            std::string().swap(engine->session_committed);
+        if (engine->session_committed_confs.empty())
+            std::vector<float>().swap(engine->session_committed_confs);
+        release_malloc_pages();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool dictate_engine_is_model_loaded(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
     return engine && engine->ctrl.model_loaded.load(std::memory_order_acquire);
 }
@@ -871,6 +947,11 @@ dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, 
         write_str(err_buf, err_cap, "Engine handle is null.");
         return new_model;
     }
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
+        return new_model;
+    }
     try {
         engine->reset_session();
         if (new_model && new_model->transcriber && !engine->vocab_path.empty()) {
@@ -908,6 +989,11 @@ int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate
         write_str(err_buf, err_cap, "Model directory path is empty.");
         return 1;
     }
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
+        return 5;
+    }
     try {
         dictate_engine_unload(engine);
         int err_code = 0;
@@ -942,6 +1028,11 @@ int dictate_engine_set_vocab(dictate_engine_c *engine, const char *vocab_path, c
         write_str(err_buf, err_cap, "Engine handle is null.");
         return 6;
     }
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
+        return 6;
+    }
     try {
         const std::string target = (vocab_path && *vocab_path) ? std::string(vocab_path) : std::string{};
         if (engine->model && engine->model->transcriber)
@@ -959,7 +1050,16 @@ int dictate_engine_set_vocab(dictate_engine_c *engine, const char *vocab_path, c
 
 int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_code, bool clean_mode, char *err_buf,
                                 size_t err_cap) {
-    if (!engine || !engine->model || !engine->model->transcriber) {
+    if (!engine) {
+        write_str(err_buf, err_cap, "No model loaded. Import or sync a CoreML model folder first.");
+        return 10;
+    }
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
+        return 10;
+    }
+    if (!engine->model || !engine->model->transcriber) {
         write_str(err_buf, err_cap, "No model loaded. Import or sync a CoreML model folder first.");
         return 10;
     }
@@ -1034,6 +1134,14 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
     *out_snapshot = {};
     if (!engine)
         return;
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        out_snapshot->segment_epoch = engine->ctrl.reset_state.load(std::memory_order_acquire).epoch;
+        write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
+        write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
+                  "Engine is busy trimming scratch memory.");
+        return;
+    }
     try {
         engine->drain_coherent();
         const bool active = engine->ctrl.streaming.load(std::memory_order_acquire);
@@ -1093,6 +1201,15 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
     *out_snapshot = {};
     if (!engine)
         return;
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        out_snapshot->is_finished = true;
+        out_snapshot->segment_epoch = engine->ctrl.reset_state.load(std::memory_order_acquire).epoch;
+        write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
+        write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
+                  "Engine is busy trimming scratch memory.");
+        return;
+    }
     try {
         const bool was_streaming = engine->ctrl.streaming.exchange(false, std::memory_order_acq_rel);
         engine->telemetry.latest_rms.store(0.f, std::memory_order_relaxed);
@@ -1152,6 +1269,9 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
 void dictate_engine_abort_stream(dictate_engine_c *engine) {
     if (!engine)
         return;
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired())
+        return;
     try {
         engine->reset_session();
     } catch (...) {
@@ -1180,6 +1300,9 @@ uint64_t dictate_reset_segment(dictate_engine_c *engine) DICTATE_NONBLOCKING {
 void dictate_engine_apply_pending_segment_reset(dictate_engine_c *engine) {
     if (!engine)
         return;
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired())
+        return;
     try {
         engine->apply_pending_segment_reset();
     } catch (...) {
@@ -1188,6 +1311,9 @@ void dictate_engine_apply_pending_segment_reset(dictate_engine_c *engine) {
 
 void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_cursor) {
     if (!engine)
+        return;
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired())
         return;
     try {
         if (!engine->ctrl.streaming.load(std::memory_order_acquire))
@@ -1216,7 +1342,16 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
         write_str(err_buf, err_cap, "WAV path is empty.");
         return 20;
     }
-    if (!engine || !engine->model || !engine->model->transcriber) {
+    if (!engine) {
+        write_str(err_buf, err_cap, "No model loaded. Import or sync a CoreML model folder first.");
+        return 21;
+    }
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
+        return 22;
+    }
+    if (!engine->model || !engine->model->transcriber) {
         write_str(err_buf, err_cap, "No model loaded. Import or sync a CoreML model folder first.");
         return 21;
     }

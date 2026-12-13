@@ -199,6 +199,37 @@ int main() {
         }
     }
 
+    // Idle scratch reclaim: shrink_to_fit() releases reserved buffer completely when empty and preserves held audio.
+    {
+        SampleWindow w;
+        w.reset(SampleWindow::Mode::sliding_window, kCapacity);
+        check(w.held() == 0 && w.capacity() >= kCapacity, "sliding_window reset pre-reserves window_cap_samples");
+        w.shrink_to_fit();
+        check(w.held() == 0 && w.capacity() == 0, "empty SampleWindow::shrink_to_fit drops capacity to 0");
+
+        // Subsequent ingress after shrink_to_fit() grows cleanly and preserves every sample.
+        const auto speech = chunk_at(0, 2 * sample_rate);
+        size_t kept = 0;
+        w.append_sanitized(speech.data(), speech.size(), kept);
+        check(kept == speech.size() && w.held() == speech.size() && w.end() == speech.size(),
+              "SampleWindow accepts samples cleanly after shrink_to_fit");
+        // Discard a small prefix (< discard_step), then shrink_to_fit() compacts it and keeps remaining samples intact.
+        w.discard_before(sample_rate);
+        w.shrink_to_fit();
+        check(w.base() == sample_rate && w.held() == sample_rate && w.end() == 2 * sample_rate,
+              "non-empty shrink_to_fit compacts pending released prefix");
+        const auto tail = w.snapshot(sample_rate);
+        check(tail.size() == sample_rate && tail.front() == sample_at(sample_rate) &&
+                  tail.back() == sample_at(2 * sample_rate - 1),
+              "non-empty shrink_to_fit preserves held samples and absolute indices");
+
+        // Discarding everything then shrinking drops capacity back to 0.
+        w.discard_before(2 * sample_rate);
+        w.shrink_to_fit();
+        check(w.held() == 0 && w.capacity() == 0 && w.base() == 2 * sample_rate && w.end() == 2 * sample_rate,
+              "fully discarded shrink_to_fit drops capacity to 0 while preserving cursors");
+    }
+
     if (failures == 0)
         std::puts("sample_window_test: all checks passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -1286,7 +1286,94 @@ void validate_cohere_vocab(const CohereVocab &v) {
     }
 }
 
+template <typename T> inline size_t vec_capacity_bytes(const std::vector<T> &v) noexcept {
+    return v.capacity() * sizeof(T);
+}
+
+template <typename T> inline void release_vector(std::vector<T> &v) noexcept { std::vector<T>().swap(v); }
+
+template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(ScratchT &sc, Fn &&fn) noexcept {
+    fn(sc.cross_k);
+    fn(sc.cross_v);
+    fn(sc.self_k);
+    fn(sc.self_v);
+    fn(sc.logits);
+    fn(sc.scores);
+    fn(sc.scores2);
+    fn(sc.cross_scores);
+    fn(sc.gu_buf);
+    fn(sc.ffn_mid);
+    fn(sc.q_buf);
+    fn(sc.enc_q);
+    fn(sc.enc_s);
+    fn(sc.kv_tmp);
+    fn(sc.cos_tab);
+    fn(sc.sin_tab);
+    fn(sc.cur_x);
+    fn(sc.norm_x);
+    fn(sc.proj_out);
+    fn(sc.attn_cat);
+    fn(sc.qkv_buf);
+    fn(sc.cq_buf);
+    fn(sc.pf_x);
+    fn(sc.pf_norm);
+    fn(sc.pf_q);
+    fn(sc.pf_s);
+    fn(sc.pf_qkv);
+    fn(sc.pf_cq);
+    fn(sc.pf_attn);
+    fn(sc.pf_proj);
+    fn(sc.pf_gu);
+    fn(sc.pf_ffn);
+    fn(sc.align_attn);
+    fn(sc.token_attn);
+    fn(sc.history);
+    fn(sc.gen_ids);
+    fn(sc.gen_probs);
+    fn(sc.gen_margins);
+    fn(sc.dp);
+    fn(sc.back);
+    fn(sc.onset_f);
+}
+
 } // namespace
+
+size_t CohereMelScratch::capacity_bytes() const noexcept {
+    return vec_capacity_bytes(padded) + vec_capacity_bytes(power) + vec_capacity_bytes(mel_mf) +
+           vec_capacity_bytes(mel) + vec_capacity_bytes(prev_samples);
+}
+
+void CohereMelScratch::trim() noexcept {
+    release_vector(padded);
+    release_vector(power);
+    release_vector(mel_mf);
+    release_vector(mel);
+    release_vector(prev_samples);
+    prev_fb = nullptr;
+    prev_hann = nullptr;
+    prev_len = 0;
+    cached_frames = 0;
+}
+
+size_t CohereSubsampling::Scratch::capacity_bytes() const noexcept {
+    return vec_capacity_bytes(a) + vec_capacity_bytes(block) + vec_capacity_bytes(planar);
+}
+
+void CohereSubsampling::Scratch::trim() noexcept {
+    release_vector(a);
+    release_vector(block);
+    release_vector(planar);
+}
+
+size_t CohereDecoder::Scratch::capacity_bytes() const noexcept {
+    size_t total = 0;
+    visit_decoder_scratch(*this, [&](const auto &v) noexcept { total += vec_capacity_bytes(v); });
+    return total;
+}
+
+void CohereDecoder::Scratch::trim() noexcept {
+    visit_decoder_scratch(*this, [](auto &v) noexcept { release_vector(v); });
+}
 
 MappedFile::MappedFile(const std::string &path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -2362,6 +2449,16 @@ CohereBackend::CohereBackend(CohereCpuHead &&head)
 
 void CohereBackend::set_active_languages(LanguageMask mask) {
     active_languages_ = mask.empty() ? LanguageMask::all_supported() : mask;
+}
+
+void CohereBackend::trim_idle_scratch() {
+    mel_scratch_.trim();
+    sub_scratch_.trim();
+    dec_scratch_.trim();
+}
+
+size_t CohereBackend::scratch_capacity_bytes() const noexcept {
+    return mel_scratch_.capacity_bytes() + sub_scratch_.capacity_bytes() + dec_scratch_.capacity_bytes();
 }
 
 std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n, Language language) {

@@ -1330,6 +1330,19 @@ void test_real_cohere_nano_if_installed() {
               << " ms, dec=" << tm.decoder_ms << " ms, words=" << words.size() << ")" << std::endl;
     check(text.find("Quilter") != std::string::npos && text.find("gospel") != std::string::npos,
           "Cohere Nano CoreML ANE transcript matches Mr. Quilter reference");
+
+    // Trim idle scratch while keeping CoreML MLModel stages & mmap cpu_head resident, then verify exact replay.
+    tr->trim_idle_scratch();
+    const auto words_after = tr->words(samples, dictate::Language::en);
+    check(words_after.size() == words.size(),
+          "Cohere Nano CoreML ANE produces identical word count after trim_idle_scratch");
+    for (size_t i = 0; i < words.size(); ++i) {
+        check(words_after[i].text == words[i].text && words_after[i].start_sample == words[i].start_sample &&
+                  words_after[i].end_sample == words[i].end_sample &&
+                  std::fabs(words_after[i].confidence - words[i].confidence) < 1e-6f &&
+                  std::fabs(words_after[i].margin - words[i].margin) < 1e-6f,
+              "Cohere Nano CoreML ANE output is identical after trim_idle_scratch");
+    }
 }
 
 void test_dsp_frontend_eternal_laws() {
@@ -1894,6 +1907,223 @@ void test_cohere_decoder_eternal_laws() {
     }
 }
 
+void test_idle_scratch_reclaim() {
+    using namespace dictate::cohere;
+
+    // 1. End-to-end CohereBackend subclass (mel + subsampling + ScratchShareGuard + decoder):
+    //    verifies scratch grows during transcription, drops to 0 bytes on trim_idle_scratch() while weights stay
+    //    resident, and produces bit-for-bit identical output on replay.
+    {
+        auto zero_m8 = [](size_t rows, size_t cols) {
+            CohereMatrix8 m{};
+            m.owned_w.assign(rows * cols, int8_t(0));
+            m.scale.assign(rows, 1.0f);
+            m.rows = rows;
+            m.cols = cols;
+            return m;
+        };
+
+        CohereVocab voc{};
+        voc.enc_hidden = 768;
+        voc.enc_layers = 24;
+        voc.enc_heads = 8;
+        voc.dec_hidden = 1024;
+        voc.dec_layers = 4;
+        voc.dec_q_heads = 8;
+        voc.dec_kv_heads = 4;
+        voc.dec_head_dim = 128;
+        voc.dec_ffn = 3072;
+        voc.dec_vocab = 64; // compact vocab for fast synthetic unit test; full 16384 checked below
+        voc.eos_id = 3;
+        voc.nospeech_id = 1;
+        voc.max_length = 512;
+        voc.control_ids = {
+            {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+            {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+            {"<|verbatim|>", 10}, {"<|en|>", 11},
+        };
+        voc.is_special.assign(size_t(voc.dec_vocab), 0);
+        for (const auto &[tok, id] : voc.control_ids) {
+            (void)tok;
+            voc.is_special[size_t(id)] = 1;
+        }
+        voc.raw_pieces.assign(size_t(voc.dec_vocab), "tok");
+        voc.decoded_bytes.assign(size_t(voc.dec_vocab), " tok");
+        voc.decoded_bytes[2] = " hello";
+        voc.decoded_bytes[6] = " world";
+
+        std::vector<float> fb(size_t(mels) * size_t(bins), 0.005f);
+        std::vector<float> win(size_t(win_length), 1.0f);
+        CohereMelFrontend mel(std::move(fb), win);
+
+        CohereSubsampling sub{};
+        sub.enc_hidden = voc.enc_hidden;
+        sub.c0_wb.assign(size_t(sub_channels) * 10u, 0.001f);
+        sub.dw1_w.assign(size_t(sub_channels) * 9u, 0.001f);
+        sub.dw1_b.assign(size_t(sub_channels), 0.f);
+        sub.pw1_w.assign(size_t(sub_channels) * size_t(sub_channels), 0.001f);
+        sub.pw1_b.assign(size_t(sub_channels), 0.f);
+        sub.dw2_w.assign(size_t(sub_channels) * 9u, 0.001f);
+        sub.dw2_b.assign(size_t(sub_channels), 0.f);
+        sub.pw2_w.assign(size_t(sub_channels) * size_t(sub_channels), 0.001f);
+        sub.pw2_b.assign(size_t(sub_channels), 0.f);
+        sub.out_w_f16.assign(size_t(voc.enc_hidden) * size_t(sub_channels * sub_freq), float16_t(0.001f));
+        sub.out_b.assign(size_t(voc.enc_hidden), 0.f);
+
+        CohereDecoder dec{};
+        dec.vocab = voc;
+        dec.final_norm.assign(size_t(voc.dec_hidden), 1.0f);
+        dec.rope_inv_freq.assign(size_t(voc.dec_head_dim / 2), 1.0f);
+        dec.special_embeds.ids = {0, 1, 3, 4, 5, 7, 8, 9, 10, 11};
+        dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * size_t(voc.dec_hidden), 0.f);
+        // Prompt last token (id=11 -> index 9) has e_0 = 1.0 -> RMSNorm outputs [32, 0, ...].
+        dec.special_embeds.vecs[9 * size_t(voc.dec_hidden) + 0] = 1.0f;
+
+        std::vector<float> lm(size_t(voc.dec_vocab) * size_t(voc.dec_hidden), 0.f);
+        // From prompt (axis 0) -> token 2 (" hello"): dot(lm[2])=1 > 0.
+        // From token 2 ([1, 4, 0]) -> token 6 (" world"): dot(lm[6])=20 > dot(lm[2])=17.
+        // From token 6 ([0, 5, 8]) -> token 3 (EOS): dot(lm[3])=96 > dot(lm[6])=89.
+        lm[2 * size_t(voc.dec_hidden) + 0] = 1.0f;
+        lm[2 * size_t(voc.dec_hidden) + 1] = 4.0f;
+        lm[6 * size_t(voc.dec_hidden) + 1] = 5.0f;
+        lm[6 * size_t(voc.dec_hidden) + 2] = 8.0f;
+        lm[3 * size_t(voc.dec_hidden) + 2] = 12.0f;
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, size_t(voc.dec_vocab), size_t(voc.dec_hidden));
+        dec.special_embeds.vecs[2 * size_t(voc.dec_hidden) + 2] = 12.0f; // exact FP32 EOS row (id=3)
+
+        const int qkv_rows = (voc.dec_q_heads + 2 * voc.dec_kv_heads) * voc.dec_head_dim;
+        for (int l = 0; l < voc.dec_layers; ++l) {
+            CohereDecoderLayer ly{};
+            ly.self_norm.assign(size_t(voc.dec_hidden), 1.0f);
+            ly.self_qkv = zero_m8(size_t(qkv_rows), size_t(voc.dec_hidden));
+            ly.self_o = zero_m8(size_t(voc.dec_hidden), size_t(voc.dec_hidden));
+            ly.self_qn.assign(size_t(voc.dec_head_dim), 1.0f);
+            ly.self_kn.assign(size_t(voc.dec_head_dim), 1.0f);
+            ly.cross_norm.assign(size_t(voc.dec_hidden), 1.0f);
+            ly.cross_q = zero_m8(size_t(voc.dec_hidden), size_t(voc.dec_hidden));
+            ly.cross_kv = zero_m8(size_t(2 * voc.dec_hidden), size_t(voc.enc_hidden));
+            ly.cross_o = zero_m8(size_t(voc.dec_hidden), size_t(voc.dec_hidden));
+            ly.cross_qn.assign(size_t(voc.dec_head_dim), 1.0f);
+            ly.cross_kn.assign(size_t(voc.dec_head_dim), 1.0f);
+            ly.ffn_norm.assign(size_t(voc.dec_hidden), 1.0f);
+            ly.ffn_gu = zero_m8(size_t(2 * voc.dec_ffn), size_t(voc.dec_hidden));
+            ly.ffn_down = zero_m8(size_t(voc.dec_hidden), size_t(voc.dec_ffn));
+            dec.layers.push_back(std::move(ly));
+        }
+
+        class SyntheticCohereBackend final : public CohereBackend {
+            std::vector<float> enc_row_;
+
+          protected:
+            int encode_piece(const float *samples, size_t n, const float *&enc_out) override {
+                int mel_frames = 0;
+                const auto &mel_out = mel_.compute(samples, int(n), mel_frames, mel_scratch_);
+                if (mel_frames <= 0)
+                    return 0;
+                int valid_t = 0;
+                const auto &planar = sub_.run(mel_out.data(), mel_frames, sub_scratch_, valid_t);
+                if (valid_t <= 0)
+                    return 0;
+                const int d_enc = sub_.enc_hidden;
+                enc_row_.resize(size_t(valid_t) * size_t(d_enc));
+                for (int t = 0; t < valid_t; ++t) {
+                    for (int c = 0; c < d_enc; ++c)
+                        enc_row_[size_t(t) * size_t(d_enc) + size_t(c)] = planar[size_t(c) * size_t(valid_t) + size_t(t)];
+                }
+                enc_out = enc_row_.data();
+                return valid_t;
+            }
+
+          public:
+            explicit SyntheticCohereBackend(CohereCpuHead &&head) : CohereBackend(std::move(head)) {}
+            const char *encoder_device() const override { return "Synthetic"; }
+            void trim_idle_scratch() override {
+                CohereBackend::trim_idle_scratch();
+                std::vector<float>().swap(enc_row_);
+            }
+            size_t total_scratch_bytes() const noexcept {
+                return scratch_capacity_bytes() + enc_row_.capacity() * sizeof(float);
+            }
+            size_t mel_bytes() const noexcept { return mel_scratch_.capacity_bytes(); }
+            size_t sub_bytes() const noexcept { return sub_scratch_.capacity_bytes(); }
+            size_t dec_bytes() const noexcept { return dec_scratch_.capacity_bytes(); }
+            size_t enc_row_bytes() const noexcept { return enc_row_.capacity() * sizeof(float); }
+            size_t weight_bytes() const noexcept { return decoder_.total_weight_bytes() + sub_.heap_weight_bytes(); }
+        };
+
+        SyntheticCohereBackend backend(CohereCpuHead{nullptr, std::move(mel), std::move(sub), std::move(dec)});
+        const size_t weights_before = backend.weight_bytes();
+        check(backend.total_scratch_bytes() == 0, "fresh CohereBackend starts with 0 scratch capacity");
+
+        // Full 8.96 s ANE bucket chunk (143,360 samples -> 896 mel frames -> 112 encoder frames).
+        std::vector<float> audio(ane_max_chunk_samples, 0.f);
+        for (size_t i = 0; i < audio.size(); ++i)
+            audio[i] = 0.25f * std::sin(float(i) * 0.05f);
+
+        const auto words_before = backend.words(audio, dictate::Language::en);
+        check(words_before.size() == 2 && words_before[0].text == "hello" && words_before[1].text == "world",
+              "synthetic CohereBackend decodes expected 'hello world' sequence");
+
+        const size_t mel_b = backend.mel_bytes();
+        const size_t sub_b = backend.sub_bytes();
+        const size_t dec_b = backend.dec_bytes();
+        const size_t enc_b = backend.enc_row_bytes();
+        const size_t peak_scratch = backend.total_scratch_bytes();
+        std::cout << "cohere-core-test: peak idle scratch at 8.96 s = " << (double(peak_scratch) / (1024.0 * 1024.0))
+                  << " MiB (mel=" << (double(mel_b) / (1024.0 * 1024.0))
+                  << " MiB, sub=" << (double(sub_b) / (1024.0 * 1024.0))
+                  << " MiB, dec+shared=" << (double(dec_b) / (1024.0 * 1024.0))
+                  << " MiB, enc_row=" << (double(enc_b) / (1024.0 * 1024.0)) << " MiB)" << std::endl;
+        check(mel_b > 2u * 1024u * 1024u, "mel scratch exceeds 2 MiB on full 8.96 s chunk");
+        check(sub_b > 300u * 1024u, "subsampling planar scratch exceeds 300 KiB on full 8.96 s chunk");
+        check(dec_b > 12u * 1024u * 1024u, "decoder + ScratchShareGuard arenas exceed 12 MiB on full 8.96 s chunk");
+        check(enc_b >= size_t(bucket_large) * 768u * sizeof(float), "enc_row holds full [112][768] float output");
+        check(peak_scratch > 16u * 1024u * 1024u, "total CohereBackend scratch exceeds 16 MiB before trim");
+
+        // Reclaim idle scratch and verify EVERY scratch vector drops to 0 bytes while weights stay intact.
+        backend.trim_idle_scratch();
+        check(backend.mel_bytes() == 0 && backend.sub_bytes() == 0 && backend.dec_bytes() == 0 &&
+                  backend.enc_row_bytes() == 0 && backend.total_scratch_bytes() == 0,
+              "trim_idle_scratch drops all Cohere scratch buffer capacities to 0");
+        check(backend.weight_bytes() == weights_before,
+              "trim_idle_scratch keeps all loaded decoder & subsampling weights completely resident");
+
+        // Second transcription after trim must lazily regrow scratch and produce bit-identical words.
+        const auto words_after = backend.words(audio, dictate::Language::en);
+        check(words_after.size() == words_before.size(),
+              "transcription after trim_idle_scratch returns identical word count");
+        for (size_t i = 0; i < words_before.size(); ++i) {
+            check(words_after[i].text == words_before[i].text &&
+                      words_after[i].start_sample == words_before[i].start_sample &&
+                      words_after[i].end_sample == words_before[i].end_sample &&
+                      words_after[i].confidence == words_before[i].confidence &&
+                      words_after[i].margin == words_before[i].margin,
+                  "transcription after trim_idle_scratch is bit-for-bit identical");
+        }
+        check(backend.total_scratch_bytes() == peak_scratch,
+              "scratch regrows cleanly to steady-state size on subsequent transcription");
+    }
+
+    // 2. Direct standalone CohereMelScratch::trim() + CohereSubsampling::Scratch::trim() + CohereDecoder::Scratch::trim().
+    {
+        std::vector<float> fb(size_t(mels) * size_t(bins), 0.01f);
+        std::vector<float> win(size_t(win_length), 1.0f);
+        CohereMelFrontend mel(std::move(fb), win);
+        CohereMelScratch mel_sc;
+        std::vector<float> wav(1600, 0.15f);
+        int f1 = 0, f2 = 0;
+        const std::vector<float> ref_mel = mel.compute(wav.data(), int(wav.size()), f1, mel_sc);
+        check(mel_sc.capacity_bytes() > 0 && mel_sc.cached_frames == f1 && mel_sc.prev_len == int(wav.size()),
+              "CohereMelScratch populates buffers and prefix cache");
+        mel_sc.trim();
+        check(mel_sc.capacity_bytes() == 0 && mel_sc.cached_frames == 0 && mel_sc.prev_len == 0 &&
+                  mel_sc.prev_fb == nullptr && mel_sc.prev_hann == nullptr,
+              "CohereMelScratch::trim zeroes capacity and invalidates prefix cache metadata");
+        const std::vector<float> replay_mel = mel.compute(wav.data(), int(wav.size()), f2, mel_sc);
+        check(f1 == f2 && ref_mel == replay_mel, "CohereMelFrontend output is bit-identical after mel_sc.trim()");
+    }
+}
+
 } // namespace
 
 int main() try {
@@ -1909,6 +2139,7 @@ int main() try {
     test_mmap_v2_alignment_and_corruption();
     test_dsp_frontend_eternal_laws();
     test_cohere_decoder_eternal_laws();
+    test_idle_scratch_reclaim();
     test_real_cohere_nano_if_installed();
     return 0;
 } catch (const std::exception &e) {

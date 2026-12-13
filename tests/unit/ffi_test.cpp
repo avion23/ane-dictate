@@ -880,6 +880,163 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
     }
 }
 
+class TrimTrackingTranscriber final : public dictate::Transcriber {
+  public:
+    std::atomic<int> trim_calls{0};
+    std::atomic<bool> hold_in_flight{false};
+    std::atomic<bool> entered_in_flight{false};
+    std::atomic<bool> release_in_flight{false};
+    std::vector<float> fake_scratch;
+
+    const char *encoder_device() const override { return "TrimMock"; }
+
+    void trim_idle_scratch() override {
+        std::vector<float>().swap(fake_scratch);
+        trim_calls.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+  protected:
+    std::string transcribe(const float *samples, size_t n, dictate::Language) override {
+        (void)samples;
+        (void)n;
+        return "trimmed ok";
+    }
+
+    std::vector<dictate::Word> transcribe_words(const float *samples, size_t n, dictate::Language) override {
+        (void)samples;
+        fake_scratch.assign(65536, 1.0f);
+        if (hold_in_flight.load(std::memory_order_acquire)) {
+            entered_in_flight.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!release_in_flight.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        return {{"trimmed", 0, n / 2, 0.99f, 0.9f}, {"ok", n / 2, n, 0.99f, 0.9f}};
+    }
+};
+
+void write_test_wav_pcm16(const fs::path &path, const std::vector<float> &samples) {
+    const uint32_t data_bytes = uint32_t(samples.size() * sizeof(int16_t));
+    const uint32_t riff_size = 36u + data_bytes;
+    const uint16_t fmt_pcm = 1u, channels = 1u, bits = 16u, block_align = 2u;
+    const uint32_t fmt_size = 16u, sr = 16000u, byte_rate = sr * block_align;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write("RIFF", 4);
+    out.write(reinterpret_cast<const char *>(&riff_size), 4);
+    out.write("WAVE", 4);
+    out.write("fmt ", 4);
+    out.write(reinterpret_cast<const char *>(&fmt_size), 4);
+    out.write(reinterpret_cast<const char *>(&fmt_pcm), 2);
+    out.write(reinterpret_cast<const char *>(&channels), 2);
+    out.write(reinterpret_cast<const char *>(&sr), 4);
+    out.write(reinterpret_cast<const char *>(&byte_rate), 4);
+    out.write(reinterpret_cast<const char *>(&block_align), 2);
+    out.write(reinterpret_cast<const char *>(&bits), 2);
+    out.write("data", 4);
+    out.write(reinterpret_cast<const char *>(&data_bytes), 4);
+    for (const float s : samples) {
+        const int16_t q = static_cast<int16_t>(std::clamp(s, -1.f, 1.f) * 32767.f);
+        out.write(reinterpret_cast<const char *>(&q), 2);
+    }
+}
+
+void test_idle_scratch_reclaim_ffi() {
+    check(!dictate_engine_trim_scratch(nullptr), "dictate_engine_trim_scratch(nullptr) returns false");
+
+    dictate_engine_c *eng = dictate_engine_create();
+    check(eng != nullptr, "create engine for trim_scratch test");
+    check(dictate_engine_trim_scratch(eng), "trim_scratch succeeds on idle unloaded engine (trims SampleWindow)");
+
+    auto tr_ptr = std::make_unique<TrimTrackingTranscriber>();
+    TrimTrackingTranscriber *tr = tr_ptr.get();
+    dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr_ptr));
+    char err[256]{};
+    dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+
+    // 1. Batch WAV transcription grows scratch; concurrent trim_scratch while in flight MUST return false.
+    const fs::path wav_path = fs::temp_directory_path() / "dictate_ffi_trim_test.wav";
+    std::vector<float> speech(6400);
+    for (size_t i = 0; i < speech.size(); ++i)
+        speech[i] = (i & 1u) ? 0.25f : -0.25f;
+    write_test_wav_pcm16(wav_path, speech);
+
+    tr->hold_in_flight.store(true, std::memory_order_release);
+    dictate_batch_result_c batch1{};
+    int batch_rc = -1;
+    std::thread batch_worker([&] {
+        batch_rc = dictate_engine_transcribe_wav(eng, wav_path.c_str(), &batch1, err, sizeof(err));
+    });
+    const auto deadline1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!tr->entered_in_flight.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline1)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(tr->entered_in_flight.load(std::memory_order_acquire), "batch worker entered transcribe_words");
+    check(!dictate_engine_trim_scratch(eng),
+          "dictate_engine_trim_scratch returns false while transcribe_wav is in flight (zero race)");
+    check(tr->trim_calls.load(std::memory_order_acquire) == 0, "in-flight rejection never calls trim_idle_scratch");
+    tr->release_in_flight.store(true, std::memory_order_release);
+    batch_worker.join();
+    check(batch_rc == 0 && batch1.text && std::strcmp(batch1.text, "trimmed ok") == 0,
+          "batch transcribe_wav succeeds before trim");
+    check(tr->fake_scratch.capacity() >= 65536u, "batch transcribe_wav populated mock scratch");
+
+    // 2. Idle after batch -> trim_scratch succeeds, calls trim_idle_scratch(), and drops capacity to 0.
+    check(dictate_engine_trim_scratch(eng), "dictate_engine_trim_scratch returns true when idle");
+    check(tr->trim_calls.load(std::memory_order_acquire) == 1 && tr->fake_scratch.capacity() == 0u,
+          "idle trim_scratch propagates to Transcriber::trim_idle_scratch and drops capacity to 0");
+
+    // 3. Subsequent batch transcription after trim succeeds and produces identical output.
+    tr->hold_in_flight.store(false, std::memory_order_release);
+    dictate_batch_result_c batch2{};
+    check(dictate_engine_transcribe_wav(eng, wav_path.c_str(), &batch2, err, sizeof(err)) == 0 && batch2.text &&
+              std::strcmp(batch2.text, batch1.text) == 0,
+          "subsequent transcribe_wav after trim_scratch produces identical text");
+    dictate_batch_result_free(&batch1);
+    dictate_batch_result_free(&batch2);
+    std::error_code ec;
+    fs::remove(wav_path, ec);
+
+    // 4. While streaming is active (both between polls and during an active poll), trim_scratch MUST return false.
+    check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for trim guard test");
+    check(!dictate_engine_trim_scratch(eng), "trim_scratch returns false while streaming is active");
+    check(tr->trim_calls.load(std::memory_order_acquire) == 1, "active streaming does not invoke trim_idle_scratch");
+
+    dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.25f);
+    tr->entered_in_flight.store(false, std::memory_order_release);
+    tr->release_in_flight.store(false, std::memory_order_release);
+    tr->hold_in_flight.store(true, std::memory_order_release);
+    dictate_poll_snapshot_c snap{};
+    std::thread poller([&] { dictate_engine_poll_stream(eng, &snap); });
+    const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!tr->entered_in_flight.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline2)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(tr->entered_in_flight.load(std::memory_order_acquire), "poll_stream entered transcribe_words");
+    check(!dictate_engine_trim_scratch(eng), "trim_scratch returns false while poll_stream is in flight");
+    tr->release_in_flight.store(true, std::memory_order_release);
+    poller.join();
+    dictate_poll_snapshot_free(&snap);
+
+    tr->hold_in_flight.store(false, std::memory_order_release);
+    dictate_engine_stop_stream(eng, &snap);
+    check(snap.is_finished && snap.committed_text && std::strcmp(snap.committed_text, "trimmed ok") == 0,
+          "stop_stream completes cleanly");
+    dictate_poll_snapshot_free(&snap);
+
+    // 5. Idle after stop_stream -> trim_scratch succeeds again, and a new stream works cleanly afterwards.
+    check(dictate_engine_trim_scratch(eng), "trim_scratch succeeds after stop_stream returns to idle");
+    check(tr->trim_calls.load(std::memory_order_acquire) == 2 && tr->fake_scratch.capacity() == 0u,
+          "post-stop trim_scratch reclaims scratch cleanly");
+
+    check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "restart stream after trim_scratch");
+    dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.25f);
+    dictate_engine_stop_stream(eng, &snap);
+    check(snap.is_finished && snap.committed_text && std::strcmp(snap.committed_text, "trimmed ok") == 0,
+          "stream after trim_scratch produces identical transcript");
+    dictate_poll_snapshot_free(&snap);
+    dictate_engine_destroy(eng);
+}
+
 } // namespace
 
 int main() {
@@ -887,6 +1044,7 @@ int main() {
     test_concurrent_spsc_and_poll_gate_under_tsan();
     test_bundle_manifest_and_staged_cohere_resolution();
     test_atomic_segment_reset_audio_conservation_and_exception_safety();
+    test_idle_scratch_reclaim_ffi();
     if (failures == 0)
         std::puts("ffi_test: all checks passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
