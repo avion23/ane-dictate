@@ -31,11 +31,20 @@ class SampleWindow {
         const size_t drop = std::min(released_to_ - base_, samples_.size());
         if (drop == 0)
             return;
-        samples_.erase(samples_.begin(), samples_.begin() + std::ptrdiff_t(drop));
+        if (drop == samples_.size())
+            samples_.clear();
+        else
+            samples_.erase(samples_.begin(), samples_.begin() + std::ptrdiff_t(drop));
         base_ += drop;
     }
 
   public:
+    struct AudioView {
+        const float *data = nullptr;
+        size_t size = 0;
+        size_t start = 0; // max(from, base()): absolute index of data[0]
+        size_t end = 0;   // one past the absolute index of the newest sample
+    };
     // A sliding_window holds the live window (at most 22 s) plus the step discard_before() lets accumulate, so
     // 64 s (4 MB) is not outgrown while its reader keeps up. Unbounded recordings grow geometrically as needed.
     static constexpr size_t unlimited_reserve = 64 * sample_rate;
@@ -93,13 +102,23 @@ class SampleWindow {
         }
     }
 
+    // Non-owning contiguous view of the samples from absolute index `from` on (valid until the window mutates).
+    // A `from` that was already discarded yields the samples from the oldest one still held.
+    AudioView view_from(size_t from) const noexcept {
+        const size_t at = rel(from);
+        const size_t cur_end = end();
+        if (at >= samples_.size())
+            return {nullptr, 0, std::max(from, base_), cur_end};
+        return {samples_.data() + at, samples_.size() - at, base_ + at, cur_end};
+    }
+
     // A copy of the samples from absolute index `from` on (empty if there are none). A `from` that was already
     // discarded yields the samples from the oldest one still held.
     std::vector<float> snapshot(size_t from) const {
-        const size_t at = rel(from);
-        if (at >= samples_.size())
+        const AudioView v = view_from(from);
+        if (v.size == 0)
             return {};
-        return {samples_.begin() + std::ptrdiff_t(at), samples_.end()};
+        return {v.data, v.data + v.size};
     }
 
     // Empties the window and returns the samples from absolute index `from` on.
@@ -121,7 +140,7 @@ class SampleWindow {
         if (capped > released_to_)
             released_to_ = capped;
         const size_t step = limit_ ? std::min(discard_step, limit_) : discard_step;
-        if (abs_sample > base_ && (abs_sample - base_) >= step)
+        if (released_to_ > base_ && ((released_to_ - base_) >= step || released_to_ == end()))
             compact_released();
     }
 };

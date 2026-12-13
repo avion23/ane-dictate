@@ -57,8 +57,9 @@ std::string commit(Agreement &state, const std::vector<std::string> &words, cons
                    bool settled = false);
 // A held word is typed once `min_runs` consecutive transcripts had it (see Agreement::pending_runs).
 std::string commit(Agreement &state, const std::vector<Word> &words, size_t hold_words, size_t min_runs = 2);
-// Drops committed words ending at or before `cut_sample` and shifts remaining timestamps by `-cut_sample`.
-size_t trim_committed(Agreement &state, size_t cut_sample);
+// Drops committed words ending at or before `cut_sample` (or starting before `cut_sample` and ending at or before
+// `drop_end`) and shifts remaining timestamps by `-cut_sample`.
+size_t trim_committed(Agreement &state, size_t cut_sample, size_t drop_end = 0);
 // Returns the text to type for the window's final transcript, all its words after the committed ones, and starts an
 // empty window.
 std::string flush(Agreement &state, std::string_view final_text);
@@ -155,6 +156,8 @@ class LiveStream {
         std::string typed;            // typed from `words`
         std::vector<Word> words;      // the transcript of the model pass; its timestamps count from `origin`
         size_t origin = 0;            // absolute sample index
+        size_t typed_word_begin = 0;  // start index in `words` of newly committed words in `typed`
+        size_t typed_word_end = 0;    // exclusive end index in `words` of newly committed words in `typed`
         std::string text() const { return settled + typed; }
     };
 
@@ -211,6 +214,8 @@ class LiveStream {
     std::string finish(std::optional<std::string_view> final_text = std::nullopt, bool new_speech = true);
 
   private:
+    std::string apply_words_impl(const float *window, size_t window_len, std::vector<Word> timed, size_t hold_words,
+                                 std::vector<Word> *out_repaired, size_t *out_begin, size_t *out_end);
     void apply_trim_cut(size_t cut, size_t window_len, size_t drop_end = 0);
     void trim_if_needed(const float *window, size_t window_len);
     void append_hud_committed(const std::string &newly_typed);

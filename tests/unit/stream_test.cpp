@@ -2569,6 +2569,76 @@ int main() {
             expect(rec_typed, "alpha principles implementation.",
                    "doubling 3b: recover_anchor advances past pause-stretched committed tail");
         }
+
+        // Flow 1: apply_words must NOT advance last_eval_end_ on a transient unaligned/empty pass,
+        // so needs_finish_asr() stays true and finish_with() never drops final speech.
+        {
+            std::vector<float> audio(sr * 3, 0.f);
+            add_tone(audio, 4000, 16000);  // "hello world"
+            add_tone(audio, 24000, 36000); // "today."
+            LiveStream ls;
+            const std::vector<Word> first_two{
+                {"hello", 4000, 10000, 0.96f, 0.9f},
+                {"world", 10000, 16000, 0.96f, 0.9f},
+            };
+            const std::vector<Word> all_three{
+                {"hello", 4000, 10000, 0.96f, 0.9f},
+                {"world", 10000, 16000, 0.96f, 0.9f},
+                {"today.", 24000, 36000, 0.96f, 0.9f},
+            };
+            // Commit "hello world" cleanly during a 400 ms word pause so pending is empty.
+            std::string typed;
+            typed += ls.step(audio.data(), 22400, [&](const std::vector<float> &, LiveStream::Pass) { return first_two; }).text();
+            typed += ls.step(audio.data(), 23680, [&](const std::vector<float> &, LiveStream::Pass) { return first_two; }).text();
+            expect(typed, "hello world", "unaligned watermark: committed anchor before new speech");
+            expect(ls.agreement().pending.empty() ? "empty" : "pending", "empty",
+                   "unaligned watermark: pending is empty before new speech");
+
+            // New speech arrives [24000, 36000) and the tick returns an empty (unaligned) glitch.
+            // last_eval_end_ MUST NOT advance to 36000; needs_finish_asr(audio, 36000) MUST remain true.
+            const auto glitch = ls.step(audio.data(), 36000, [&](const std::vector<float> &, LiveStream::Pass) {
+                return std::vector<Word>{};
+            });
+            expect(glitch.typed, "", "unaligned watermark: empty glitch commits nothing");
+            expect(ls.needs_finish_asr(audio.data(), 36000) ? "needed" : "skipped", "needed",
+                   "unaligned watermark: needs_finish_asr stays true after unaligned empty pass");
+
+            // Also verify non-empty unaligned glitch (missing committed anchor) preserves needs_finish_asr().
+            const auto glitch2 = ls.step(audio.data(), 37280, [&](const std::vector<float> &, LiveStream::Pass) {
+                return std::vector<Word>{{"noise", 24000, 36000, 0.5f, 0.1f}};
+            });
+            expect(glitch2.typed, "", "unaligned watermark: unaligned non-empty glitch commits nothing");
+            expect(ls.needs_finish_asr(audio.data(), 37280) ? "needed" : "skipped", "needed",
+                   "unaligned watermark: needs_finish_asr stays true after unaligned non-empty pass");
+
+            size_t finish_passes = 0;
+            const auto fin = ls.finish_with(audio.data(), 37280, [&](const std::vector<float> &, LiveStream::Pass) {
+                ++finish_passes;
+                return all_three;
+            });
+            expect(finish_passes, 1, "unaligned watermark: finish_with runs final ASR pass");
+            expect(fin.typed, " today.", "unaligned watermark: final speech is recovered, not silently dropped");
+            expect(fin.typed_word_begin == 2 && fin.typed_word_end == 3 ? "ok" : "bad", "ok",
+                   "unaligned watermark: Step reports exact newly committed word range");
+        }
+
+        // Flow 1: LiveStream::rebase() enforces Phase::listening invariant and never corrupts active speech.
+        {
+            std::vector<float> audio(sr * 2, 0.f);
+            add_tone(audio, 2000, 12000);
+            LiveStream ls;
+            ls.rebase(16000);
+            expect(ls.offset(), 16000, "rebase: listening phase advances offset");
+            const std::vector<Word> w{
+                {"alpha", 2000, 6000, 0.96f, 0.9f},
+                {"beta", 6000, 12000, 0.96f, 0.9f},
+            };
+            (void)ls.step(audio.data(), 18000, [&](const std::vector<float> &, LiveStream::Pass) { return w; });
+            expect(ls.phase() == LiveStream::Phase::speech ? "speech" : "other", "speech",
+                   "rebase: stream entered speech phase");
+            ls.rebase(64000);
+            expect(ls.offset(), 16000, "rebase: ignored once phase != listening (timestamps preserved)");
+        }
     }
 
     if (failures)

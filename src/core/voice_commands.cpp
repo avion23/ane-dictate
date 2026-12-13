@@ -418,6 +418,7 @@ void VoiceCommandProcessor::reset() noexcept {
     }
     head_ = 0;
     count_ = 0;
+    trim_next_prose_space_ = false;
 }
 
 void VoiceCommandProcessor::push_span(std::string text, bool on_screen) {
@@ -525,12 +526,21 @@ VoiceEditAction VoiceCommandProcessor::process(std::string_view committed_text, 
 
     // Fast path: zero commands in any sentence-delimited clause -> pure passthrough + history tracking.
     if (!contains_any_command_clause(committed_text)) {
-        action.insert_text.assign(committed_text.data(), committed_text.size());
-        push_span(action.insert_text, true);
+        std::string_view piece = committed_text;
+        if (trim_next_prose_space_) {
+            const bool ring_ends_with_space =
+                count_ > 0 && !ring_at(count_ - 1).text.empty() && is_ascii_space(ring_at(count_ - 1).text.back());
+            if (count_ == 0 || ring_ends_with_space)
+                piece = trim_leading_horizontal_space(piece);
+            trim_next_prose_space_ = false;
+        }
+        if (!piece.empty()) {
+            action.insert_text.assign(piece.data(), piece.size());
+            push_span(action.insert_text, true);
+        }
         return action;
     }
 
-    bool trim_next_prose_space = false;
     bool at_span_start = true;
     size_t pos = 0;
     while (pos < committed_text.size()) {
@@ -553,12 +563,12 @@ VoiceEditAction VoiceCommandProcessor::process(std::string_view committed_text, 
         switch (cmd) {
         case VoiceCommandKind::none: {
             std::string_view piece = clause;
-            if (trim_next_prose_space) {
+            if (trim_next_prose_space_) {
                 const bool ring_ends_with_space =
                     count_ > 0 && !ring_at(count_ - 1).text.empty() && is_ascii_space(ring_at(count_ - 1).text.back());
                 if (count_ == 0 || ring_ends_with_space)
                     piece = trim_leading_horizontal_space(piece);
-                trim_next_prose_space = false;
+                trim_next_prose_space_ = false;
             }
             if (!piece.empty()) {
                 action.insert_text.append(piece.data(), piece.size());
@@ -570,23 +580,23 @@ VoiceEditAction VoiceCommandProcessor::process(std::string_view committed_text, 
             action.command = VoiceCommandKind::new_line;
             action.insert_text.push_back('\n');
             push_span("\n", false);
-            trim_next_prose_space = true;
+            trim_next_prose_space_ = true;
             break;
         case VoiceCommandKind::new_paragraph:
             action.command = VoiceCommandKind::new_paragraph;
             action.insert_text.append("\n\n", 2);
             push_span("\n\n", false);
-            trim_next_prose_space = true;
+            trim_next_prose_space_ = true;
             break;
         case VoiceCommandKind::scratch_that:
             action.command = VoiceCommandKind::scratch_that;
             apply_scratch_that(action);
-            trim_next_prose_space = true;
+            trim_next_prose_space_ = true;
             break;
         case VoiceCommandKind::undo_sentence:
             action.command = VoiceCommandKind::undo_sentence;
             apply_undo_sentence(action);
-            trim_next_prose_space = true;
+            trim_next_prose_space_ = true;
             break;
         }
     }

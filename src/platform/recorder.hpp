@@ -144,7 +144,12 @@ class Recorder {
         size_t start = 0; // max(from, base()): absolute index of samples[0]
         size_t end = 0;   // total samples recorded since start()
     };
+    using AudioView = SampleWindow::AudioView;
     AudioSlice slice_from(size_t from) const;
+    // Consumer-thread-only non-owning view of samples from `from` on (valid until the next mutating Recorder call).
+    AudioView view_from(size_t from) const;
+    // Consumer-thread-only: drains queued ring samples into SampleWindow and returns the total sample count so far.
+    size_t drain() const;
     // Freezes capture atomically and returns samples from `from` on without waiting for CoreAudio teardown;
     // pair with finish_stop() once final transcription/typing completes so AudioQueueDispose never delays text output.
     AudioSlice freeze_slice_from(size_t from);

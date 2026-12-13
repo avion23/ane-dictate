@@ -396,12 +396,15 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         if (closed.load() || !panel)
             return;
 
+        if (next == HudState::listening && gen != generation.load(std::memory_order_acquire))
+            return;
+
         if (next == HudState::hidden) {
-            if (gen != generation.load())
+            if (gen != generation.load(std::memory_order_acquire))
                 return;
             const bool was_visible = current_state != HudState::hidden;
             current_state = HudState::hidden;
-            state_mirror_.store(HudState::hidden, std::memory_order_relaxed);
+            state_mirror_.store(HudState::hidden, std::memory_order_release);
             set_meter_running(false);
             [spinner stopAnimation:nil];
             spinner.hidden = YES;
@@ -430,16 +433,14 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         const bool was_visible = current_state != HudState::hidden;
         const bool state_changed = next != current_state;
         if (!was_visible && next == HudState::listening) {
-            // Fresh session entrance: clear residual RMS/screen cache so position & bars start clean.
+            // Fresh session entrance: clear residual screen/bar state while preserving early RT RMS samples.
             refresh_accessibility_options();
             locked_screen = nil;
-            latest_rms.store(0.f, std::memory_order_relaxed);
-            peak_rms_since_draw.store(0.f, std::memory_order_relaxed);
-            decidedness.store(1.f, std::memory_order_relaxed);
             reset_bars();
         }
         current_state = next;
-        state_mirror_.store(next, std::memory_order_relaxed);
+        if (gen == generation.load(std::memory_order_acquire))
+            state_mirror_.store(next, std::memory_order_release);
         set_meter_running(next == HudState::listening);
 
         // Exhaustive dispatch over HudState (zero catch-alls).
@@ -821,6 +822,13 @@ Hud::~Hud() {
 
 void Hud::set(HudState next, const HudUpdate &update) {
     const uint64_t gen = ++state_->generation;
+    const HudState prev_mirror = state_->state_mirror_.load(std::memory_order_relaxed);
+    if (next == HudState::listening && prev_mirror == HudState::hidden) {
+        state_->latest_rms.store(0.f, std::memory_order_relaxed);
+        state_->peak_rms_since_draw.store(0.f, std::memory_order_relaxed);
+        state_->decidedness.store(1.f, std::memory_order_relaxed);
+    }
+    state_->state_mirror_.store(next, std::memory_order_release);
     auto s = state_;
     Content content;
     if (next == HudState::error) {
@@ -870,7 +878,7 @@ void Hud::set(HudState next, const HudUpdate &update) {
 
 void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
     State *s = raw_state_;
-    if (!s || s->state_mirror_.load(std::memory_order_relaxed) != HudState::listening)
+    if (!s || s->state_mirror_.load(std::memory_order_acquire) != HudState::listening)
         return;
     const float safe_rms = (is_finite_f32(rms) && rms > 0.f) ? rms : 0.f;
     s->latest_rms.store(safe_rms, std::memory_order_relaxed);

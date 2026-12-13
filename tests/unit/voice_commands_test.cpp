@@ -623,6 +623,66 @@ void test_partition_invariance_and_unicode_wrappers() {
     }
 }
 
+void test_cross_span_prose_space_trim() {
+    // Flow 1: "New line." followed in the NEXT process() call by " World." trims leading space on fast path.
+    {
+        VoiceCommandProcessor proc;
+        SimulatedDocument doc;
+        doc.apply(proc.process("Hello.", true), "cross-nl 1");
+        doc.apply(proc.process(" New line.", true), "cross-nl 2");
+        const auto a3 = proc.process(" World.", true);
+        expect_eq(a3.command, VoiceCommandKind::none, "cross-nl 3 cmd none");
+        expect_eq(a3.insert_text, "World.", "cross-nl 3 trims leading space across span boundary");
+        doc.apply(a3, "cross-nl 3");
+        expect_eq(doc.utf8_buf, "Hello.\nWorld.", "cross-nl rendered doc");
+    }
+
+    // "New paragraph." followed in the next process() call by " World.".
+    {
+        VoiceCommandProcessor proc;
+        SimulatedDocument doc;
+        doc.apply(proc.process("Hello.", true), "cross-np 1");
+        doc.apply(proc.process(" New paragraph.", true), "cross-np 2");
+        const auto a3 = proc.process(" World.", true);
+        expect_eq(a3.insert_text, "World.", "cross-np 3 trims leading space across span boundary");
+        doc.apply(a3, "cross-np 3");
+        expect_eq(doc.utf8_buf, "Hello.\n\nWorld.", "cross-np rendered doc");
+    }
+
+    // "Scratch that." emptying the document -> next span trims leading space; when prior sentence remains, keeps space.
+    {
+        VoiceCommandProcessor proc;
+        SimulatedDocument doc;
+        doc.apply(proc.process("Wrong.", true), "cross-st-empty 1");
+        doc.apply(proc.process(" Scratch that.", true), "cross-st-empty 2");
+        const auto a3 = proc.process(" Right.", true);
+        expect_eq(a3.insert_text, "Right.", "cross-st emptying ring trims leading space");
+        doc.apply(a3, "cross-st-empty 3");
+        expect_eq(doc.utf8_buf, "Right.", "cross-st-empty rendered doc");
+    }
+    {
+        VoiceCommandProcessor proc;
+        SimulatedDocument doc;
+        doc.apply(proc.process("First.", true), "cross-st-keep 1");
+        doc.apply(proc.process(" Wrong.", true), "cross-st-keep 2");
+        doc.apply(proc.process(" Scratch that.", true), "cross-st-keep 3");
+        const auto a4 = proc.process(" Right.", true);
+        expect_eq(a4.insert_text, " Right.", "cross-st with prior sentence keeps separating space");
+        doc.apply(a4, "cross-st-keep 4");
+        expect_eq(doc.utf8_buf, "First. Right.", "cross-st-keep rendered doc");
+    }
+
+    // reset() clears pending trim_next_prose_space_ state.
+    {
+        VoiceCommandProcessor proc;
+        (void)proc.process("Hello.", true);
+        (void)proc.process(" New line.", true);
+        proc.reset();
+        const auto after_reset = proc.process(" World.", true);
+        expect_eq(after_reset.insert_text, " World.", "reset clears cross-span trim flag");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -636,6 +696,7 @@ int main() {
     test_fixed_ring_overflow_and_reset();
     test_command_names_and_empty_input();
     test_partition_invariance_and_unicode_wrappers();
+    test_cross_span_prose_space_trim();
 
     if (failures != 0) {
         std::fprintf(stderr, "FAILED %d checks\n", failures);

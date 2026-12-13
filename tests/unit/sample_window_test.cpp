@@ -230,6 +230,39 @@ int main() {
               "fully discarded shrink_to_fit drops capacity to 0 while preserving cursors");
     }
 
+    // Flow 1: Non-owning AudioView (view_from) and capped released_to_ discard check.
+    {
+        SampleWindow w;
+        w.reset(SampleWindow::Mode::sliding_window, kCapacity);
+        const auto v_empty = w.view_from(0);
+        check(v_empty.data == nullptr && v_empty.size == 0 && v_empty.start == 0 && v_empty.end == 0,
+              "view_from on empty window yields null data and zero size");
+
+        const auto speech = chunk_at(0, 10 * sample_rate);
+        size_t kept = 0;
+        w.append_sanitized(speech.data(), speech.size(), kept);
+        const auto v_mid = w.view_from(3 * sample_rate);
+        check(v_mid.data != nullptr && v_mid.size == 7 * sample_rate && v_mid.start == 3 * sample_rate &&
+                  v_mid.end == 10 * sample_rate && v_mid.data[0] == sample_at(3 * sample_rate) &&
+                  v_mid.data[v_mid.size - 1] == sample_at(10 * sample_rate - 1),
+              "view_from returns exact non-owning contiguous slice matching recording");
+
+        const auto v_past = w.view_from(w.end() + 100);
+        check(v_past.data == nullptr && v_past.size == 0 && v_past.start == w.end() + 100 && v_past.end == w.end(),
+              "view_from past end returns empty view with clamped metadata");
+
+        // Partial discard below discard_step keeps base unchanged; past-end discard clears cleanly in O(1).
+        w.discard_before(sample_rate);
+        check(w.base() == 0 && w.held() == 10 * sample_rate, "partial discard below step keeps base at 0");
+        w.discard_before(SampleWindow::discard_step);
+        check(w.base() == SampleWindow::discard_step && w.held() == 2 * sample_rate,
+              "discard at step advances base to discard_step");
+        const auto v_clamped = w.view_from(0);
+        check(v_clamped.start == SampleWindow::discard_step && v_clamped.size == 2 * sample_rate &&
+                  v_clamped.data[0] == sample_at(SampleWindow::discard_step),
+              "view_from before base clamps start to base");
+    }
+
     if (failures == 0)
         std::puts("sample_window_test: all checks passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

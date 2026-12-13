@@ -101,6 +101,7 @@ class VoiceCommandProcessor {
     std::array<CommittedSpan, history_capacity> ring_{};
     size_t head_ = 0;
     size_t count_ = 0;
+    bool trim_next_prose_space_ = false;
 };
 
 } // namespace dictate

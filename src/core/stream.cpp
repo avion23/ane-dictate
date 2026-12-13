@@ -394,6 +394,7 @@ std::string emit(Agreement &state, const Transcript &words, size_t from, size_t 
 
 struct CommitResult {
     std::string text;
+    size_t from = 0;
     size_t emitted = 0;
 };
 
@@ -431,7 +432,7 @@ std::optional<CommitResult> commit_each(Agreement &state, const Transcript &word
     state.pending.resize(words.size() - first);
     for (size_t i = first; i < words.size(); ++i)
         state.pending[i - first] = words.text(i);
-    return CommitResult{std::move(text), agreed};
+    return CommitResult{std::move(text), from, agreed};
 }
 
 // The same with one `min_runs` for every word.
@@ -762,11 +763,17 @@ std::string commit(Agreement &state, std::string_view hypothesis, bool settled) 
     return commit(state, split_words(hypothesis), no_ends, settled);
 }
 
-size_t trim_committed(Agreement &state, size_t cut_sample) {
+size_t trim_committed(Agreement &state, size_t cut_sample, size_t drop_end) {
+    const size_t retired_end = std::max(cut_sample, drop_end);
     size_t drop = 0;
-    while (drop < state.committed.size() && drop < state.committed_ends.size() &&
-           state.committed_ends[drop] <= cut_sample)
-        ++drop;
+    while (drop < state.committed.size() && drop < state.committed_ends.size()) {
+        const size_t end = state.committed_ends[drop];
+        const size_t start = drop < state.committed_starts.size() ? state.committed_starts[drop] : 0;
+        if (end <= cut_sample || (start < cut_sample && end <= retired_end))
+            ++drop;
+        else
+            break;
+    }
     state.committed.erase(state.committed.begin(), state.committed.begin() + std::ptrdiff_t(drop));
     if (drop <= state.committed_starts.size())
         state.committed_starts.erase(state.committed_starts.begin(),
@@ -1131,7 +1138,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
 }
 
 void LiveStream::rebase(size_t new_offset) {
-    if (new_offset <= offset_)
+    if (phase_ != Phase::listening || new_offset <= offset_)
         return;
     offset_ = new_offset;
     seen_len_ = 0;
@@ -1154,7 +1161,12 @@ std::vector<float> LiveStream::conditioned_window(const float *window, size_t wi
 
 std::string LiveStream::apply_words(const float *window, size_t window_len, std::vector<Word> timed,
                                     size_t hold_words) {
-    last_eval_end_ = offset_ + window_len;
+    return apply_words_impl(window, window_len, std::move(timed), hold_words, nullptr, nullptr, nullptr);
+}
+
+std::string LiveStream::apply_words_impl(const float *window, size_t window_len, std::vector<Word> timed,
+                                         size_t hold_words, std::vector<Word> *out_repaired, size_t *out_begin,
+                                         size_t *out_end) {
     clamp_and_repair_timestamps(timed, window, window_len);
 
     // A word the model is confident of (with clear rival-token lead), followed by a plausible onset word.
@@ -1274,10 +1286,17 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
         if (!aligned) {
             if (!lost)
                 trim_if_needed(window, window_len);
+            if (out_repaired)
+                *out_repaired = std::move(timed);
             return {};
         }
     }
+    last_eval_end_ = offset_ + window_len;
     unaligned_ticks_ = 0;
+    if (out_begin)
+        *out_begin = aligned->from;
+    if (out_end)
+        *out_end = aligned->from + aligned->emitted;
     const size_t emitted_count = aligned->emitted;
     std::string typed = std::move(aligned->text);
     // The pending words are the last words of `timed`. Their geometric mean confidence, in log space; written so that
@@ -1287,7 +1306,12 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
     for (size_t i = timed.size() - pending; i < timed.size(); ++i)
         log_conf += std::log(double(timed[i].confidence >= 1e-6f ? std::min(timed[i].confidence, 1.f) : 1e-6f));
     decidedness_ = pending ? float(std::exp(log_conf / double(pending))) : 1.f;
-    last_words_ = std::move(timed);
+    if (out_repaired) {
+        last_words_ = timed;
+        *out_repaired = std::move(timed);
+    } else {
+        last_words_ = std::move(timed);
+    }
     // A transcript with fewer untyped words than the one before it dropped speech that was heard: the final pass
     // decides about it, until a later transcript holds untyped words again.
     if (agreement_.pending.size() + emitted_count < untyped_before)
@@ -1377,42 +1401,23 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
 
 void LiveStream::apply_trim_cut(size_t cut, size_t window_len, size_t drop_end) {
     const size_t retired_end = std::max(cut, drop_end);
-    size_t drop = 0;
-    while (drop < agreement_.committed.size() && drop < agreement_.committed_ends.size()) {
-        const size_t end = agreement_.committed_ends[drop];
-        const size_t start = drop < agreement_.committed_starts.size() ? agreement_.committed_starts[drop] : 0;
-        if (end <= cut || (start < cut && end <= retired_end))
-            ++drop;
-        else
-            break;
-    }
-    agreement_.committed.erase(agreement_.committed.begin(), agreement_.committed.begin() + std::ptrdiff_t(drop));
-    if (drop <= agreement_.committed_starts.size())
-        agreement_.committed_starts.erase(agreement_.committed_starts.begin(),
-                                          agreement_.committed_starts.begin() + std::ptrdiff_t(drop));
-    else
-        agreement_.committed_starts.clear();
-    agreement_.committed_ends.erase(agreement_.committed_ends.begin(),
-                                    agreement_.committed_ends.begin() + std::ptrdiff_t(drop));
-    for (size_t &start : agreement_.committed_starts)
-        start = start > cut ? start - cut : 0;
-    for (size_t &end : agreement_.committed_ends)
-        end = end > cut ? end - cut : 0;
-    agreement_.typed_end = agreement_.typed_end > cut ? agreement_.typed_end - cut : 0;
-    if (agreement_.committed.empty())
-        agreement_.open_tail = false;
+    (void)trim_committed(agreement_, cut, drop_end);
 
     offset_ += cut;
     seen_len_ = window_len - cut;
     // Keep last_words_ aligned with the trimmed window so pause-settling cache stays valid: the words
-    // surviving the cut move to the front, in place.
+    // surviving the cut move to the front, in place. Untimed words (end_sample == 0) are never evicted by sample cut.
     size_t kept = 0;
     for (size_t at = 0; at < last_words_.size(); ++at) {
         Word &w = last_words_[at];
-        if (w.end_sample <= cut || (w.start_sample < cut && w.end_sample <= retired_end))
-            continue;
-        w.start_sample = w.start_sample > cut ? w.start_sample - cut : 0;
-        w.end_sample -= cut;
+        if (w.end_sample > 0) {
+            if (w.end_sample <= cut || (w.start_sample < cut && w.end_sample <= retired_end))
+                continue;
+            w.start_sample = w.start_sample > cut ? w.start_sample - cut : 0;
+            w.end_sample -= cut;
+        } else {
+            w.start_sample = 0;
+        }
         if (kept != at)
             last_words_[kept] = std::move(w);
         ++kept;
@@ -1584,11 +1589,12 @@ LiveStream::Step LiveStream::step(const float *window, size_t window_len, const 
     switch (plan.action) {
     case Action::skip:
         break;
-    case Action::run_words:
-        out.words = transcribe(conditioned_window(window, window_len), Pass::tick);
-        clamp_and_repair_timestamps(out.words, window, window_len);
-        out.typed = apply_words(window, window_len, out.words, plan.hold_words);
+    case Action::run_words: {
+        auto words = transcribe(conditioned_window(window, window_len), Pass::tick);
+        out.typed = apply_words_impl(window, window_len, std::move(words), plan.hold_words, &out.words,
+                                     &out.typed_word_begin, &out.typed_word_end);
         break;
+    }
     case Action::run_long_cut: {
         const std::vector<float> head(window, window + plan.cut_at);
         // The model turns a silent head into a hallucinated phrase.
@@ -1618,6 +1624,8 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
         if ((held || agreement_.open_tail) && matches_words_suffix(last_words_, agreement_.pending) &&
             matches_words_seq(timed, last_words_)) {
             const size_t r_cache = timed.size() - agreement_.pending.size();
+            out.typed_word_begin = r_cache;
+            out.typed_word_end = timed.size();
             out.typed = emit(agreement_, timed, r_cache, timed.size(), Tail::close);
             clear_words(agreement_);
             append_hud_committed(out.typed);
@@ -1655,6 +1663,8 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
                 return fb;
             }();
             const size_t from = resume_point(agreement_, timed).value_or(fallback);
+            out.typed_word_begin = from;
+            out.typed_word_end = timed.size();
             out.typed = emit(agreement_, timed, from, timed.size(), Tail::close);
             clear_words(agreement_);
             append_hud_committed(out.typed);

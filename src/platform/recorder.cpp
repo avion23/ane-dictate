@@ -542,6 +542,16 @@ Recorder::AudioSlice Recorder::slice_from(size_t from) const {
     return {samples_.snapshot(from), std::max(from, samples_.base()), samples_.end()};
 }
 
+Recorder::AudioView Recorder::view_from(size_t from) const {
+    drain_ring();
+    return samples_.view_from(from);
+}
+
+size_t Recorder::drain() const {
+    drain_ring();
+    return samples_.end();
+}
+
 void Recorder::discard_before(size_t abs_sample) {
     drain_ring();
     samples_.discard_before(abs_sample);
