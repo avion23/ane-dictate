@@ -202,7 +202,7 @@ jobs:
     name: Publish bottles & attestations to ghcr.io
     needs: build-bottles
     if: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
-    runs-on: macos-15
+    runs-on: macos-26
     permissions:
       contents: write
       packages: write
@@ -256,6 +256,12 @@ jobs:
             exit 1
           fi
           cat "${bundles[@]}" > "${GITHUB_WORKSPACE}/bottles/attestations.jsonl"
+
+      - name: Ensure Homebrew 7.0+ for attestation upload
+        run: |
+          set -euo pipefail
+          brew update
+          brew --version
 
       - name: Upload bottles and attestations to ghcr.io via brew pr-upload
         env:
