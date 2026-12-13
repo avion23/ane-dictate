@@ -10,12 +10,12 @@ Every number below is measured directly on Apple M4 Max (`h16g`) and physical iP
 
 ## Headline Verified Results
 
-| Platform & Configuration | Bundle Size | ANE Encoder Ops | Dirty / Peak Footprint | Latency & Throughput | 67-Clip SNR-Sweep OpenASR WER (`N = 1,301`) |
+| Platform & Configuration | Bundle Size | ANE Encoder Ops | Dirty / Peak Footprint | Latency & Throughput | Verified OpenASR WER (`batch`, `v2`) |
 | :--- | ---: | ---: | :--- | :--- | :--- |
-| **M4 Max — `cohere` `2.0B q8`** (`48L`, `3×16L`) | `2,150.1 MiB` | `5,439 / 5,439` (`100%`) | **`59.9 MiB`** dirty (`-77.6%` vs `267.3 MiB`) / `282 MB` peak | **`60.38 ms`** steady-state (`64.85 ms` `short_en` `5.6 s`, `290.5 ms` `long_en` `17.9 s`, `192 ms` warm boot) | **`4.46%`** batch (`-12.1%` rel vs `q4`, 95% BCa `[-1.21, -0.18]` pp) / **`6.07%`** live (`0` non-speech) |
-| **M4 Max — `cohere` `2.0B q4`** (`48L`, `3×16L`) | `1,275.6 MiB` | `5,439 / 5,439` (`100%`) | `287 MB` peak (`159.1 MiB` `mmap` head) | `99.3 ms` `short_en`, `295.2 ms` `long_en`, `194 ms` warm boot | **`5.07%`** batch (`0` non-speech) |
-| **M4 Max — `cohere-nano` `q4`** (`24L`, `1×24L`) | `292.6 MiB` | `2,240 / 2,240` (`100%`) | `178 MB` peak (`84.8 MiB` `mmap` head) | **`20.58 ms`** steady-state (**`285×`** real-time); `43.0 ms` `short_en`, `132.4 ms` `long_en`, `89 ms` warm boot | **`6.38%`** batch (`0` non-speech) |
-| **iPhone 14 Pro Max (`A16`) — `2.0B q4`** | `1,275.6 MiB` | `5,439 / 5,439` (`100%`) | `0` Jetsam crashes (`≤ 1,280 MiB` budget) | **`221.2 ms`** on `5.855 s` speech (**`26.5×`** RTFx), `1.86 s` warm boot | `0.0%` on `sample_en.wav` (`N = 17`) |
+| **M4 Max — `cohere` `2.0B q8` `v2`** (`48L`, `3×16L`) | `2,150.1 MiB` | **`5,535 / 5,535`** (`100%`) | **`59.9 MiB`** dirty (`-77.6%` vs `267.3 MiB`) / `282 MB` peak | **`60.38 ms`** steady-state (`64.85 ms` `short_en` `5.6 s`, `290.5 ms` `long_en` `17.9 s`, `192 ms` warm boot; `38.03 ms` 3-stage ANE) | `eval_quality_v1` (`N = 1,301`): **`4.30%`** *(raw `5.76%`, norm `4.30%`, `0` non-speech)*; `locked_strat600` (`N = 11,949`): **`4.75%`** *(raw `5.04%`, norm `4.90%`)* |
+| **M4 Max — `cohere` `2.0B q4` `v2`** (`48L`, `3×16L`) | `1,275.6 MiB` | **`5,535 / 5,535`** (`100%`) | `287 MB` peak (`159.1 MiB` `mmap` head) | `99.3 ms` `short_en`, `295.2 ms` `long_en`, `194 ms` warm boot (`38.50 ms` 3-stage ANE) | `eval_quality_v1` (`N = 1,301`): **`4.77%`** *(raw `6.23%`, norm `4.77%`, `0` non-speech)*; `locked_strat600` (`N = 11,949`): **`4.76%`** *(raw `5.09%`, norm `4.92%`)* |
+| **M4 Max — `cohere-nano` `q4`** (`24L`, `1×24L`) | `292.6 MiB` | `2,240 / 2,240` (`100%`) | `178 MB` peak (`84.8 MiB` `mmap` head) | **`20.58 ms`** steady-state (**`285×`** real-time); `43.0 ms` `short_en`, `132.4 ms` `long_en`, `89 ms` warm boot | `eval_quality_v1` (`N = 1,301`): **`6.38%`** (`0` non-speech) |
+| **iPhone 14 Pro Max (`A16`) — `2.0B q4`** | `1,275.6 MiB` | `100%` ANE | `0` Jetsam crashes (`≤ 1,280 MiB` budget) | **`221.2 ms`** on `5.855 s` speech (**`26.5×`** RTFx), `1.86 s` warm boot | `0.0%` on `sample_en.wav` (`N = 17`) |
 
 * **Opt-in streaming $\Sigma_X$-GPTQ W4 CoreML export** ([`export/cohere_coreml.py`](../export/cohere_coreml.py)): verified bit-exact `constexpr_lut_to_dense` compilation at **`380 / 380` (`100%`) ANE ops** (`0` CPU, `0` GPU) on the 2-layer verification graph, cutting quantized layer MSE by `> 35%` aggregate (`> 50%` on `l0_ff1_down`) over activation-blind k-means.
 * **Decoder bandwidth:** 2-row × 128 B cache-line NEON `vdotq_s32` (`SDOT`) sustains **`231–252 GB/s`** across DRAM-cold decoder matrices on M4 Max P-cores.
@@ -58,7 +58,7 @@ All ANE weights live inside `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngin
 
 While Spencer H. Bryngelson's [`arXiv:2606.22283`](https://arxiv.org/abs/2606.22283) documents M1 (`H13`) RTL with a 4-lane Radix-4 accumulator, José Ignacio Naranjo's M2 (`H14`) FPGA reverse-engineering ([`123-code/Apple-Neural-Engine`](https://github.com/123-code/Apple-Neural-Engine)) revealed a completely redesigned fixed-point MAC accumulator starting on M2.
 
-To verify whether M4 Max (`H16G`, 16 ANE cores) preserves M2's arithmetic, we replayed all **`1,279,395`** stored M2 silicon vectors directly on M4 Max ([`docs/ane-hardware.md`](ane-hardware.md#23-cross-generation-hardware-replay-apple-m4-max-h16g-vs-m2-h14g)):
+To verify whether M4 Max (`H16G`, 16 ANE cores) preserves M2's arithmetic, we replayed all **`1,279,395`** stored M2 silicon vectors directly on M4 Max ([`docs/ane-hardware.md`](ane-hardware.md#22-cross-generation-hardware-replay-apple-m4-max-h16g-vs-m2-h14g)):
 
 * **`230,819 / 230,819` (`100%`)** exact `uint16` match across MAC probes, `K = 1..16384` matmuls, convolutions, and epilogue bias/scale.
 * **`917,504 / 917,504` (`100%`)** exact `uint16` match across 7 hardware activation LUTs (`relu`, `sigmoid`, `tanh`, `exp`, `gelu`, `silu`, `erf`).
@@ -91,24 +91,28 @@ $$\text{scale} = \max\!\big(0.25 \cdot \max_c |x_c|,\; \operatorname{fp16}(1.0)\
 
 Whenever `max |x| > 4.0`, every element satisfies `|x_safe| <= 4.0`, strictly capping `sum(x_safe^2) <= C * 16` (`16,384 < 32,768` at `C = 1024`, `20,480 < 32,768` at `C = 1280`). Clamping `scale >= 1.0` prevents inflating quiet frames relative to the FP16 epsilon floor (`2^-14`). Post-fix, peak `sum(x_safe^2)` drops from `4.81e8` to **`1,601.2`** (`1,505.6` on `0 dBFS` spikes) with **`0` sticky-`Inf` events**.
 
-### Cliff 3: The Cohere `Q8` `×127` Pre-Scale MAC Law (`fp8 < 150`) & `res_scale = 2.0`
+### Cliff 3: ANE `Q8` `×127` MAC Ceiling, `|x_j| >= 4,096` Input Pre-Scale Cliff (`SWIGLU_DOWN_GAUGE = 16.0`) & Exact FP16 RoPE
 
-When CoreML emits per-channel symmetric `INT8` weights (`w_c = q_c * s_c`, `q_c ∈ [-127, 127]`), the ANE hardware accumulates **unscaled integer products `q_k * x_k` inside Stage 2** and defers `* s_c` until the Stage 4 epilogue:
+When CoreML emits per-channel symmetric `INT8` weights (`w_c = q_c * s_c`, `q_c ∈ [-127, 127]`), ANE hardware enforces **two** distinct overflow cliffs:
+
+1. **Pre-scale integer MAC accumulation (`±32,768` sequential M2 bound; `|q @ x| = 2,096,128 = 65,504 × 32` M4 Max INT8 ceiling):** Hardware accumulates **unscaled integer products `q_k * x_k` inside Stage 2** and defers `* s_c` until the Stage 4 epilogue:
 
 $$\text{Stage 2 running sum} = \sum_k q_k x_k \approx \frac{1}{s_c} \sum_k w_k x_k$$
 
-If a channel has a small scale `s_c = 0.01`, Stage 2 magnifies the accumulator by `100×` before Stage 4 scales it back down. On M4 Max (`K = 1024`), a canceling probe with `s = 0.01, x = 100` returns **`Inf`**, while the identical scaled product `s = 1.0, x = 1.0` returns **`0.0000`**.
+If a channel has a small scale `s_c = 0.01`, Stage 2 magnifies the accumulator by `100×` before Stage 4 scales it back down. On M4 Max (`K = 1024`), a canceling probe with `s = 0.01, x = 100` (`|q @ x| = 5,120,000 > 2,096,128`) returns **`Inf`**, while the identical scaled product `s = 1.0, x = 1.0` returns **`0.0000`**. On **Cohere Transcribe 2.0 (`2.0B`, 48L)**, massive activations push `L45.ff1.down` to `fp8_scale = 22,644`, collapsing naive uniform `Q8` to `cos = 0.8999` and `27.1%` WER. Meanwhile, FP16-centroid **`W4_LUT`** (`constexpr_lut_to_dense`) unpacks directly to FP16 weights in the DMA front-end and never triggers the `×127` integer-scale cliff.
 
-On **Cohere Transcribe 2.0 (`2.0B`, 48L)**, massive activations push `L45.ff1.down` to `fp8_scale = 22,644`. Under naive uniform `Q8`, `×127` pre-scaling explodes the accumulator, collapsing encoder cosine similarity to **`0.8999`** and spiking WER to **`27.1%`**. Meanwhile, FP16-centroid **`W4_LUT`** (`constexpr_lut_to_dense`) unpacks directly to FP16 weights in the DMA front-end and never triggers the `×127` integer-scale cliff.
+2. **Hard per-element input ceiling (`|x_j| < 4,096.0 = 2^12`):** Independent of the MAC sum ceiling, ANE's INT8 conv datapath applies a `2^4 = 16×` FP16 input pre-scale before the MAC (`4,094 × 16 = 65,504 = FP16_MAX`; `4,096 × 16 = 65,536 -> FP16 ±Inf`). On Cohere `2.0B`, quadratic SwiGLU intermediates `silu(g) * u` entering `ff1_down`/`ff2_down` peak at `6,197.5`, poisoning every output channel to `±Inf` on `267 / 598` (`44.6%`) clips in `s1` until healed with an exact power-of-two gauge (`SWIGLU_DOWN_GAUGE = 16.0`: multiply `u` by `1/16 = 2^-4` before `silu(g) * u` and absorb `× 16` into `down_proj.weight`, zero mantissa rounding).
 
-Our solution—mechanically enforced in [`python/ane_weights/cohere/spec.py`](../python/ane_weights/cohere/spec.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py)—combines three laws:
+Our `v2` solution—mechanically enforced in [`python/ane_weights/cohere/spec.py`](../python/ane_weights/cohere/spec.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py)—combines five laws:
 
 1. **3-tier ANE placement (`build_encoder_q4_protection_plan`):**
-   * **`FP16`:** Any op with `fp8_scale >= 1000.0` (`COHERE_FP16_ANE_MAC_THRESHOLD`), or any protected boundary / high-kurtosis (`excess_kurtosis >= 20.0`) / rank-1 spike op with `fp8_scale >= 150.0` (`COHERE_Q8_MAX_SAFE_FP8_SCALE`) (`15` ops in `2.0B q4`, `23` in `2.0B q8`, `7` in `Nano q4`).
-   * **`Q8_CHANNEL`:** Protected boundary (`L0`, `L_{N-2}`, `L_{N-1}`), high-kurtosis, and isolated rank-1 spike ops (`s_0^2 / ||W||_F^2 >= max(0.12, 3 * MP_edge)`) strictly below `fp8_scale < 150.0` (`34` ops in `2.0B q4`, `23` in `Nano q4`).
+   * **`FP16`:** Any op with `fp8_scale >= 1000.0` (`COHERE_FP16_ANE_MAC_THRESHOLD`), or any protected/`q8` op with `fp8_scale >= 150.0` (`COHERE_Q8_MAX_SAFE_FP8_SCALE`) (`15` ops in `2.0B q4`, `23` in `2.0B q8`, `7` in `Nano q4`).
+   * **`Q8_CHANNEL`:** Protected boundary (`L0`, `L_{N-2}`, `L_{N-1}`), high-kurtosis (`excess_kurtosis >= 20.0`), and isolated rank-1 spike ops (`s_0^2 / ||W||_F^2 >= max(0.12, 3 * MP_edge)`) strictly below `fp8_scale < 150.0` (`34` ops in `2.0B q4` & `q8`, `23` in `Nano q4`; the `48` unprofiled upstream `pw2` ops are tracked explicitly as `None`, never `0.0`).
    * **`W4_LUT` (`group_size = 32`, `enable_per_channel_scale = False`):** General encoder body (`L1..L_{N-3}`). Setting `enable_per_channel_scale = True` emits `constexpr_blockwise_shift_scale` ops that fall back **100% to CPU** (`0/24` ANE ops, `3×` larger, **`7.9×` slower**).
-2. **Depth-aware residual exponent gauge (`res_scale = 2.0` on `48L` vs `64.0` on `Nano`):** On 24-layer `Nano`, `res_scale = 64.0` lifts `rms_norm_eps = 2^-32` into normal FP16 (`2^-20`). On 48-layer `2.0B`, attention-sink frames reach `|h| ≈ 6,740`—so `res_scale = 64.0` or even `8.0` overflows `FP16_MAX = 65,504`! Capping 48-layer models at **`res_scale = 2.0`** paired with peak-guarded `mil_rmsnorm` keeps Stage 2 overflow-free (**`ANE cos = 0.99965`**).
-3. **Exact `≤ 16×` Q/K subnormal lift (`qk_subnormal_lift_scale`):** Lifts tiny Q/K projections before `q_norm`/`k_norm` by a power-of-two factor capped at `16×` (never `32×`), eliminating subnormal collapse while keeping worst-case `sum(q^2)` well below `32,768`.
+2. **Exact `SWIGLU_DOWN_GAUGE = 16.0`:** Pre-scales `u` by `2^-4` before `silu(g) * u` and multiplies `down_proj.weight` by `16` (leaving bias unchanged), eliminating `100%` of `|x_j| >= 4,096` Q8 input overflows (`0` Inf / `0` NaN across all `5` stress clips / `9` chunks on M4 Max for both `q8_v2` and `q4_v2`; `5,535 / 5,535` `100%` ANE ops).
+3. **Exact FP16 RoPE table hygiene (`global_config=None` allowlist):** Prevents CoreML's `weight_threshold = 2048` pass from silently INT8-quantizing RoPE `cos_tbl`/`sin_tbl` (`[1, 1, 80, 112] = 8,960` elements), depthwise convs (`l*_dw`), or RMSNorm gammas, verified fail-closed by `audit_compressed_encoder_mil` and `ane-weights cohere-pipeline verify`.
+4. **Depth-aware residual exponent gauge (`res_scale = 2.0` on `48L` vs `64.0` on `Nano`):** On 24-layer `Nano`, `res_scale = 64.0` lifts `rms_norm_eps = 2^-32` into normal FP16 (`2^-20`). On 48-layer `2.0B`, attention-sink frames reach `|h| ≈ 6,740`—so `res_scale = 64.0` or even `8.0` overflows `FP16_MAX = 65,504`! Capping 48-layer models at **`res_scale = 2.0`** paired with peak-guarded `mil_rmsnorm` keeps Stage 2 overflow-free (**`ANE cos = 0.99965`**).
+5. **Exact `≤ 16×` Q/K subnormal lift (`qk_subnormal_lift_scale`):** Lifts tiny Q/K projections before `q_norm`/`k_norm` by a power-of-two factor capped at `16×` (never `32×`), eliminating subnormal collapse while keeping worst-case `sum(q^2)` well below `32,768`.
 
 ```mermaid
 flowchart TD
@@ -135,9 +139,9 @@ We ran a brutally honest empirical audit across every weight-space technique we 
 
 | Technique | Verdict | Verified Empirical Evidence |
 | :--- | :--- | :--- |
-| **ANE Silicon-Cliff Healing** (`LnGuard`, Cohere `fp8 < 150` Q8 law, `res_scale = 2.0`, `≤ 16×` Q/K lift, `dw_conv` `1/8`, `tanh` SiLU) | **Proven Win (#1)** | Parakeet: `196,680 -> 0` LN sticky-`Inf`s (`4.81e8 -> 1,601`), `11 -> 0` Q8 overflows. Cohere `2.0B`: `cos 0.8999` / `27.1%` WER -> **`cos 0.99965`**, **`4.46%`** WER (`q8`), **`5,439 / 5,439`** (`100%`) ANE ops. |
+| **ANE Silicon-Cliff Healing** (`LnGuard`, Cohere `fp8 < 150` Q8 law, `SWIGLU_DOWN_GAUGE = 16.0`, exact FP16 RoPE, `res_scale = 2.0`, `≤ 16×` Q/K lift, `dw_conv` `1/8`, `tanh` SiLU) | **Proven Win (#1)** | Parakeet: `196,680 -> 0` LN sticky-`Inf`s (`4.81e8 -> 1,601`), `11 -> 0` Q8 overflows. Cohere `2.0B` `v2`: `cos 0.8999` / `27.1%` WER and `267/598` `s1` Q8 `Inf`s -> **`0` Inf / `0` NaN**, **`5,535 / 5,535`** (`100%`) ANE ops, **`4.30%`** OpenASR WER on `eval_quality_v1` (`N = 1,301`), **`4.75%`** (`q8_v2`) / **`4.76%`** (`q4_v2`) on 598-clip `locked_strat600` (`N = 11,949`). |
 | **Format + Zero-Copy `mmap` + NEON SDOT** (`cohere_cpu_head_v2` Matrix8, `2-row SDOT`, 2-buf ping-pong) | **Proven Win (#2)** | `-48%` head bytes (`159.1 MiB` 2.0B, `84.8 MiB` Nano), **`-77.6%`** dirty RAM (`267.3 -> 59.9 MiB`), **`60.38 ms`** steady-state (`2.0B q8`), **`20.58 ms`** / **`285×`** RTFx (`Nano q4`). |
-| **Streaming $\Sigma_X$-GPTQ W4** ([`export/cohere_coreml.py`](../export/cohere_coreml.py), [`cohere/healing.py`](../python/ane_weights/cohere/healing.py)) | **Proven Numerical Win** | Fixes the proven `-0.615 pp` (`-12.1%` rel, 95% BCa `[-1.21, -0.18]`, `N = 1,301`) `q4` vs `q8` gap's root cause (activation-blind k-means): **`2.80×`** MSE drop (`8.46` vs `23.67`) on anisotropic activations, **`> 35%`** aggregate MSE drop (`> 50%` on `l0_ff1_down`), fixed `O(in_c^2)` streaming RAM, bit-exact `constexpr_lut_to_dense` (**`380 / 380` ANE ops**). |
+| **Streaming $\Sigma_X$-GPTQ W4** ([`export/cohere_coreml.py`](../export/cohere_coreml.py), [`cohere/healing.py`](../python/ane_weights/cohere/healing.py)) | **Proven Numerical Win** | Targets the `-0.46 pp` (`-9.7%` rel, 95% BCa `[-1.00, 0.00]`, `N = 1,301` on `eval_quality_v1` `v2`; `-0.02 pp`, BCa `[-0.16, +0.16]` on `locked_strat600` `N = 11,949`) `q4` vs `q8` quantization error: **`2.80×`** MSE drop (`8.46` vs `23.67`) on anisotropic activations, **`> 35%`** aggregate MSE drop (`> 50%` on `l0_ff1_down`), fixed `O(in_c^2)` streaming RAM, bit-exact `constexpr_lut_to_dense` (**`380 / 380` ANE ops**). |
 | **Runtime Overlap + Word-LCS** (`1.0 s` overlap, [`src/asr/long_audio.cpp`](../src/asr/long_audio.cpp)) | **Proven Corpus Win** | Largest paired-bootstrap multi-corpus WER gains (`N = 2,677–4,564`): `mls-fr` `10.93% -> 7.63%` (**`-3.29 pp` `[-6.34, -0.59]`**), `mls-es` `3.84% -> 2.24%` (**`-1.60 pp` `[-3.16, -0.22]`**). |
 | **Exact Algebraic Gauges** (`center_residual_nullspace`, `mha`, `pre_ln`, `QuaRot`, `Q8` row clipping) | **Cosmetic / Rolled Back** | `balance_conv_bn_gauge` cleanly capped `max_folded_dw_l1` (`903.47 -> 16.00`), but all other exact gauges yielded `0.00%` WER delta. Static residual scaling under `ln_guard = "l0"` hit a hard `25.9 dB` dynamic-range limit (`19` sticky-`Inf`s, `471k` subnormals) and was rolled back. Q8 clipping touched `2/140` rows (`0` WER delta). |
 | **Small-Set CMA-ES Head Search & 48-Clip STE Distill** | **Goodharted / Rolled Back** | CMA-ES validation WER stayed flat (`5.18% -> 5.18%`, `N = 251`), inflated `||joint.pred|| / ||joint.enc||` (`0.527 -> 0.654`), regressed commit lag (`+63 ms`), and forced manual counter-patches. Naive weight-only scaling on massive-sink decoder channels (`dec.0` ch `2743`, `h_mid = 2,258.1`) *worsened* logits (`0.0803 -> 0.1977`), whereas activation-aware scaling cut error `-19%` (`0.0652`). Local 48-clip STE distillation regressed loss (`334.59 -> 338.36`) and rolled back. |
@@ -210,7 +214,7 @@ The fix is structural: register all `AVAudioEngine` lifecycle observers with **`
 | Area | Symptom | Root Cause | Mechanical Guard / Fix |
 | :--- | :--- | :--- | :--- |
 | **ANE MAC (M2–M4 Max)** | Silent `Inf` corruption on canceling dot products or norms (`4.81e8` -> `196,680` failures) | 32-bit Q16.16 accumulator sticky-latches at `±32,768` (`2^15`), half of FP16 max | `scale = max(0.25 * peak, 1.0)` `LnGuard` / `mil_rmsnorm` + historical `ane_oracle.py` |
-| **ANE `INT8` (`Q8`)** | Cohere `2.0B` `Q8` collapses to `cos = 0.8999`, `27.1%` WER | Hardware accumulates `q * x` (`×127`) in Stage 2 *before* `* s_c` in Stage 4 (`L45.ff1.down` `fp8 = 22,644`) | Promote `fp8 >= 1000` (and protected `fp8 >= 150`) to `FP16` in [`spec.py`](../python/ane_weights/cohere/spec.py) |
+| **ANE `INT8` (`Q8`)** | Cohere `2.0B` `Q8` collapses to `cos = 0.8999`, `27.1%` WER, or `267/598` `s1` `Inf`s | Stage 2 accumulates `q * x` (`×127`, M4 ceiling `2,096,128 = 65,504 × 32`) *before* `* s_c`, AND applies `16×` input pre-scale (`|x_j| >= 4,096 -> Inf`); global Q8 also quantizes RoPE `mul_*_y_0` | Promote `fp8 >= 1000` / protected `fp8 >= 150` to `FP16`, apply `SWIGLU_DOWN_GAUGE = 16.0`, use `global_config=None` allowlist ([`spec.py`](../python/ane_weights/cohere/spec.py), [`cohere_coreml.py`](../export/cohere_coreml.py)) |
 | **CoreML `W4_LUT`** | `0/24` ANE ops, `3×` larger bundle, `7.9×` slower | `enable_per_channel_scale = True` emits `constexpr_blockwise_shift_scale` -> `100%` CPU fallback | Enforce `enable_per_channel_scale = False` + `MLComputePlan` `100%` ANE gate |
 | **48L Residual Gauge** | Stage 2 `FP16` overflow on `2.0B` when reusing `Nano`'s `res_scale = 64.0` | `48L` sink frames reach `|h| ≈ 6,740`; `64 × 6,740 >> 65,504` | Cap `48L` at `res_scale = 2.0` + peak-guarded `mil_rmsnorm` (`cos = 0.99965`) |
 | **ANE SRAM Cliff** | Latency cliff on long encoder windows (`T = 264`) | Attention maps exceed `~2 MB` on-chip SRAM and spill to DRAM | Cap bucket at `T = 112` (`8.96 s`) + `1.0 s` quiet-window overlap word-LCS |
@@ -228,8 +232,12 @@ The fix is structural: register all `AVAudioEngine` lifecycle observers with **`
 # 1. Verify zero-lock C++17 rules, downward DAG, and Markdown link integrity
 python3 tests/python/test_coding_rules.py
 
-# 2. Verify M2-M4 Max bit-exact MAC oracle & silicon-cliff rules
-uv run pytest tests/python/test_ane_oracle.py tests/python/test_cohere_export_gptq.py
+# 2. Verify ANE Q8 SwiGLU K=16 gauge (real ANE), FP16 RoPE hygiene, GPTQ & statistical gates
+uv run pytest \
+  tests/python/test_ane_q8_swiglu_gauge.py \
+  tests/python/test_cohere_q8_hygiene.py \
+  tests/python/test_cohere_export_gptq.py \
+  tests/python/test_stats_eval_mil_eternal_laws.py
 
 # 3. Verify macOS live final-word flush under CoreAudio +-2 LSB warmup + -40 dBFS room noise
 uv run pytest tests/python/test_live_final_word_gate.py -v

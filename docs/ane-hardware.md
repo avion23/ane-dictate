@@ -88,7 +88,7 @@ While Bryngelson (2026) documents M1 (`H13`) RTL behavior with a narrow floating
 | **Output FP16 Rounding** | IEEE round-half-to-even | **Round-half-away-from-zero** (`2048 + 1 -> 2050`, `2052 + 1 -> 2054`) |
 | **`NaN` & `Inf` Propagation** | Any `NaN` -> `+Inf` | `NaN` preserves its own sign (`+NaN -> +Inf`, `-NaN -> -Inf`); **`-NaN + Inf -> +0`** |
 
-### 2.3 Cross-Generation Hardware Replay: Apple M4 Max (`h16g`) vs. M2 (`h14g`)
+### 2.2 Cross-Generation Hardware Replay: Apple M4 Max (`h16g`) vs. M2 (`h14g`)
 
 Replaying every stored input vector from [`123-code/Apple-Neural-Engine`](https://github.com/123-code/Apple-Neural-Engine) (`silicon/vectors/`) directly on **Apple M4 Max (`h16g`, 16 ANE cores, macOS `27.2.1`, `aneforge 0.5.0`, `opt=0`)** establishes directly that the M2 fixed-point MAC accumulator and epilogue rules hold unchanged on M4 Max:
 
@@ -132,7 +132,7 @@ $$
 
 4. **Output conversion & Q8 post-scale:** If not overflowed, $S_{K-1} \cdot 2^{-16}$ is rounded to FP16 with ties away from zero. For INT8 quantized weights (`w_k = q_k \cdot s_c`), Stage 2 accumulates $q_k \cdot a_k$ **first**, rounds the integer-scaled accumulator to FP16, and only **then** multiplies by $s_c$ in Stage 4 (rounding ties away from zero).
 
-> **M4 Max (`H16G`) K-Tiling Observation:** Live probes on M4 Max confirm both the `±32,768` FP16 sticky overflow and pre-scale Q8 accumulation (`K=1024, s=0.01, x=100` overflows while `s=1.0, x=1.0` returns `0.0000`; see §3.3). Notably, intermediate Q8 test points `K=1024, s=0.01, x=1` and `x=10` returned `0.0000` on M4 Max even though a strictly sequential single-lane running prefix sum would overflow at `|q*x| = 51,200` and `512,000`, indicating internal `K`-tiling or parallel partial reduction trees on M4+ silicon before the final sum. `ane-dictate` therefore audits against the stricter sequential M2 oracle bound (`32,768` sequential prefix sum) as a conservative safety guarantee across M2–M5.
+> **M4 Max (`H16G`) K-Tiling & Exact INT8 MAC Ceiling (`|q @ x| = 2,096,128`):** Live probes on M4 Max confirm both the `±32,768` FP16 sticky overflow and pre-scale Q8 accumulation (`K=1024, s=0.01, x=100` overflows while `s=1.0, x=1.0` returns `0.0000`; see §3.3). On M4 Max, direct `Q8` `constexpr_blockwise_shift_scale` sweeps pin the exact integer-accumulated MAC ceiling at **`|q @ x| = 2,096,128 = 65,504 × 32`** (matching `32×` internal K-tile / parallel partial-reduction headroom over `FP16_MAX = 65,504`, which also explains why intermediate `K=1024, s=0.01, x=1` and `x=10` probes with `|q*x| = 51,200` and `512,000` returned `0.0000` while `|q*x| = 5,120,000 > 2,096,128` overflowed). `ane-dictate` continues to enforce the stricter sequential M2 bound (`±32,768` and `fp8_scale < 150` on Q8 ops) as a conservative cross-generation safety guarantee across M2–M5.
 
 ---
 
@@ -192,14 +192,14 @@ Whenever a channel has a tiny scale factor $s_c \ll 1$ (for instance $s_c = 0.01
 | `s = 0.01`, `x = 100` | `±51,200` (net `0`) | **`±5,120,000`** (`>> 32,768`) | **`inf`** (Cliff hit) |
 | `s = 1.0`, `x = 1.0` | `±51,200` (net `0`) | `±51,200` | **`0.0000`** |
 
-Because both probes produce identical scaled products `w * x` yet only `s = 0.01, x = 100` overflows to `inf`, this directly confirms that Stage 2 accumulates `q * x` before applying `* s` in Stage 4.
+Because both probes produce identical scaled products `w * x` yet only `s = 0.01, x = 100` (`|q @ x| = 5,120,000 > 2,096,128`) overflows to `inf`, this directly confirms that Stage 2 accumulates `q * x` before applying `* s` in Stage 4, up to the measured M4 Max INT8 MAC ceiling **`|q @ x| = 2,096,128 = 65,504 × 32`**.
 
 **Parakeet TDT 0.6B v3 M2 Oracle Q8 Audit Results:**
 * **Uniform all-Q8 encoder:** **`L0.att_out`** reached `max |sum(q * x)| = 42,732.3 >= 32,768`, triggering **`11` sticky-`Inf` elements** on `0 dBFS` spike stress tests (`stress_0dbfs_spike_silence`). Meanwhile `L2.pw2` reached **`30,654.1`** and `L1.pw2` reached **`20,843.1`**.
 
-#### Cliff 3b — Q8 `|x_j| >= 4096.0` (`2^12`) Input Pre-Scale Cliff & Exact `K = 16` SwiGLU Gauge Law
+#### Cliff 3b — Q8 `|x_j| >= 4096.0` (`2^12`) Input Pre-Scale Cliff, Exact `K = 16` SwiGLU Gauge & Exact FP16 RoPE
 
-Independent of the `±32,768` running MAC sum above, ANE's INT8 per-channel conv datapath (`constexpr_blockwise_shift_scale`) applies a **`2^4 = 16×` FP16 input pre-scale** before the MAC:
+Independent of both the sequential `±32,768` accumulator bound and the M4 Max `|q @ x| = 2,096,128 = 65,504 × 32` INT8 MAC ceiling above, ANE's INT8 per-channel conv datapath (`constexpr_blockwise_shift_scale`) applies a **`2^4 = 16×` FP16 input pre-scale** before the MAC:
 
 $$
 4{,}094 \times 16 = 65{,}504 = \operatorname{FP16\_MAX}, \qquad 4{,}096 \times 16 = 65{,}536 \longrightarrow \operatorname{FP16}\ \pm\infty
@@ -214,6 +214,10 @@ $$
 $$
 
 * **Zero mantissa rounding & headroom:** Multiplying by `2^-4` / `2^+4` shifts only the IEEE-754 binary16 exponent with zero rounding error, keeps `|mid| <= 4,094` up to `|silu(g) * u| <= 65,504` (`FP16_MAX`), prevents intermediate `silu(g) * u` FP16 overflow up to `1,048,064`, and keeps scaled weights well within FP16 normal range (`max|W'| ~ 13.4` on 2.0B `ff_res_scale = 1.0`, `~ 180` on Nano `ff_res_scale = 32.0`). GPTQ-W4 calibration (`run_sequential_cohere_gptq_w4`) applies the identical `K = 16` gauge so calibration and MIL export stay bit-identical.
+* **Exact FP16 RoPE table hygiene (`compress_cohere_encoder` in [`cohere_coreml.py`](../export/cohere_coreml.py)):** Using `OptimizationConfig(global_config=...)` with `weight_threshold = 2048` silently INT8-quantizes `cos_tbl`/`sin_tbl` RoPE lookup constants (`[1, 1, 80, 112] = 8,960 > 2,048` elements) into `constexpr_blockwise_shift_scale` ops (`mul_*_y_0`). `v2` export sets `global_config=None` with an explicit allowlist over the `8 × N` encoder linear conv ops (`l{i}_{suffix}`), keeping RoPE tables, depthwise convs (`l{i}_dw`), and RMSNorm gammas as untouched exact FP16 `const` tensors (enforced fail-closed by `audit_compressed_encoder_mil` and `ane-weights cohere-pipeline verify`).
+* **M4 Max (`CPU_AND_NE`) hardware proof (`v2`):**
+  * **Controlled unit probe ([`test_ane_q8_swiglu_gauge.py`](../tests/python/test_ane_q8_swiglu_gauge.py)):** On production `ff*_down` geometry (`3840 -> 1280, T = 112`, `100%` ANE), ungauged `K = 1.0` poisons all `1,280 / 1,280` output channels to `Inf` at both `silu(64) * 96.8125 = 6,196` and `silu(250) * 260 = 65,000`, whereas `K = 16.0` yields **`0` Inf / `0` NaN** and `cos > 0.9999` (`> 0.99999` at `65,000`) against `CPU_ONLY`.
+  * **Full 48L `2.0B` `q8_v2` & `q4_v2` stress verification:** Across all `5` stress clips (`4` German FLEURS clips + `nonspeech_disturbances__breaths_rumble_dc`, `9` chunks × `3` stages = `27` ANE stage dispatches per bundle; `10` stress clip evaluations across `q8_v2` and `q4_v2`), both bundles record **`0` Inf / `0` NaN** across `s0`/`s1`/`s2` (`q8_v2` stage medians `12.75 / 12.61 / 12.68 ms` = `38.03 ms` sum; `q4_v2` `12.89 / 12.81 / 12.80 ms` = `38.50 ms` sum).
 
 #### Solution: Selective FP16 Promotion by Layer Hazard & Outlier Relative-L2 Error
 
@@ -322,43 +326,43 @@ Because ANE firmware arbitrates requests across system-wide clients using 8 hard
 
 ## 6. Reproducing Audits Locally & References
 
-### 6.1 Unit Tests for M2+ Bit-Exact Oracle & Silicon Cliffs
+### 6.1 Unit & Real-ANE Hardware Regression Tests
 
-Runs deterministic verification of Rules 1–5 (cancellation, ties-away-from-zero rounding, sticky `32,768` latch, denormal exponent retention / `Ea + Eb < -16` drop, and the `K=1024, s=0.01, x=100` Q8 overflow probe):
-
-```sh
-uv run pytest tests/python/test_ane_oracle.py
-```
-
-### 6.2 Full-Model Numerics & Cliff Audit (`ane-weights audit-ane`)
-
-Audits LayerNorm squared sums, Q8 partial sums, outlier promotions, activation LUT drift, and BatchNorm-folded `dw_conv` accumulator safety across speech and stress clips:
+Runs deterministic verification of `SWIGLU_DOWN_GAUGE = 16.0` (including the real M4 ANE `CPU_AND_NE` `|x_j| >= 4,096` overflow & `K = 16` fix test), exact FP16 RoPE hygiene, explicit unprofiled `fp8_scales` tracking, MIL/MILBlob v2 auditing, and the gated Cohere export pipeline:
 
 ```sh
-uv run ane-weights audit-ane \
-  --model <path/to/parakeet-tdt-0.6b-v3> \
-  --human-dir <path/to/librispeech-dir> \
-  --per-layer-detail \
-  --json ane_m2_numerics_audit.json
+uv run pytest \
+  tests/python/test_ane_q8_swiglu_gauge.py \
+  tests/python/test_cohere_q8_hygiene.py \
+  tests/python/test_cohere_pipeline.py \
+  tests/python/test_stats_eval_mil_eternal_laws.py
 ```
 
-*(Supports `--model`, `--human-dir`, `--max-clips`, `--ln-guard {all,l0,none}`, `--per-layer-detail`, and `--json`.)*
+*(Historical Parakeet-only M2 oracle & `audit-ane` modules were pruned when Cohere Transcribe 2.0 became the sole Tier-1 engine.)*
+
+### 6.2 Cohere Transcribe 2.0 CoreML ANE Audit & Verification (`ane-weights cohere-pipeline`)
+
+Audits a stock checkpoint against all ANE hardware laws (`SWIGLU_DOWN_GAUGE = 16.0`, `fp8 < 150` Q8 MAC law, `res_scale = 2.0`, control-token vitality, explicit unprofiled `pw2` tracking) or directly audits an exported `.mlmodelc` bundle from `model.mil` + `weights/weight.bin`:
+
+```sh
+# Fast dry-run audit on a stock Cohere checkpoint (1–6 s, no CoreML compile):
+uv run ane-weights cohere-pipeline --model <path/to/cohere-stock-dir> --dry-run
+
+# Direct MIL + MILBlob v2 + SHA-256 verification of an exported bundle:
+uv run ane-weights cohere-pipeline verify --bundle <path/to/coreml_q8>
+```
 
 ### 6.3 CoreML ANE Bundle Export & `MLComputePlan` Inspection
 
-- **Shared enumerated-shape export (default):** Exports one `encoder.mlmodelc` (`q8` or `q4`) over `T ∈ {32, 64, 112}`, compiles via `coremlcompiler`, and verifies `100%` ANE placement with `MLComputePlan`. Because ML Programs allow enumerated shapes on only one input, features and both masks pack into `[1, 1026, 1, T]`, while `T = 32` and `T = 64` slice the middle of the `T = 112` relative-position table.
-- **Per-bucket loading & iOS policy:** On macOS, the runtime loads one instance per bucket length because switching one instance across shapes triggers a `~35 ms` recompile against a `13 ms` pass. On iOS, `CoreMLBuckets::large_only` loads `T = 112` alone (`encoder_t112.mlmodelc` when present) to halve cold `ANECompilerService` compile time (`~7.0 s` vs. `12.5–13.5 s`, `~650 MB` peak per fixed-shape `q8` model on M4 Max), trading `6 ms` short-window passes for `12 ms`.
-- **Separate fixed-shape export:** Pass `--buckets separate` to emit `encoder_t32`, `encoder_t64`, and `encoder_t112` individually.
+For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization enforces three distinct hardware laws: the `|x_j| < 4,096.0` (`2^12`, `16×` input pre-scale — §3.3 Cliff 3b) per-element cliff, the `×127` pre-scale inside the ANE MAC accumulator (`±32,768` sequential M2 bound; `|q @ x| = 2,096,128 = 65,504 × 32` measured M4 Max INT8 ceiling; `fp8_scale < 150` law, peaking at `22,644` on `2.0B L45.ff1.down`), and exact FP16 RoPE constant preservation (`global_config=None`), whereas FP16-centroid `W4_LUT` and dense `FP16` avoid the INT8 cliffs. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce `SWIGLU_DOWN_GAUGE = 16.0` on SwiGLU `down_proj`, exact FP16 RoPE tables, 3-tier `FP16`/`Q8`/`W4_LUT` placement, and `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (`5,535 / 5,535` `100%` ANE ops in `MLComputePlan`; see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
 
 ```sh
-uv run --python 3.12 --script export/parakeet_coreml.py \
-  --model <path/to/parakeet-tdt-0.6b-v3> \
-  --precision q4 --q4-policy hybrid --gptq
+uv run --python 3.12 --script export/cohere_coreml.py \
+  --model <path/to/cohere-stock-dir> \
+  --precision q8 --buckets 112 --out <path/to/out/coreml_q8>
 ```
 
-*(Supports `--precision {q8,q4}`, `--q4-policy {legacy,hybrid}`, `--buckets {shared,separate}`, `--gptq`, `--calibrate-head`, `--fast-ane`, `--unguarded-ln`, `--guard-l0-only` [default: all layers guarded], `--out`, and `--no-compile`.)*
-
-For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization enforces both the `|x_j| < 4096.0` (`2^12`, `16×` input pre-scale — §3.3 Cliff 3b) per-element cliff and the `×127` pre-scale inside the `±32,768` ANE MAC accumulator (`fp8_scale >= 150`, peaking at `22,644` on `2.0B L45.ff1.down`), whereas FP16-centroid `W4_LUT` and dense `FP16` do not. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce `SWIGLU_DOWN_GAUGE = 16.0` on SwiGLU `down_proj`, 3-tier `FP16`/`Q8`/`W4_LUT` placement, and `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
+*(Note: on macOS and iOS, fixed-shape `T = 112` `encoder_s{0,1,2}_t112.mlmodelc` stages avoid runtime shape-switch recompiles and stay inside iPhone `A16` Jetsam cold-compile limits; legacy `export/parakeet_coreml.py` was retired in favor of `export/cohere_coreml.py`.)*
 
 ### 6.4 Upstream Pin
 
