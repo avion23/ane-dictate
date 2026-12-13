@@ -13,7 +13,7 @@ namespace dictate {
 // Hugging Face repository and pinnable revision for Cohere Transcribe 2.0 ANE bundles.
 // Pinned to the exact 40-hex commit SHA published to Hugging Face (avion23/cohere-transcribe-2.0-ane).
 inline constexpr char cohere_ane_repo[] = "avion23/cohere-transcribe-2.0-ane";
-inline constexpr char cohere_ane_revision[] = "183fc8382c6f5264da9eeff085844a4160a9df42";
+inline constexpr char cohere_ane_revision[] = "d416fe9df5351ea237ec02ffd2b19f2a71d931cb";
 
 enum class CohereBundleVariant : uint8_t { full_2b, nano };
 
