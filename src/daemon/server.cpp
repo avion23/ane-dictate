@@ -1137,6 +1137,7 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
     std::exception_ptr loop_error;
     {
         std::thread server_thread([&] {
+            (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             try {
                 run_server(daemon);
             } catch (...) {

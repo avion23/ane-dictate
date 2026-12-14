@@ -2,6 +2,7 @@
 #include "core/realtime.hpp"
 #include "core/stream.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,7 +33,7 @@ struct HudUpdate {
 class Hud {
     struct State;
     std::shared_ptr<State> state_;
-    State *raw_state_ = nullptr;
+    std::atomic<State *> raw_state_{nullptr};
 
   public:
     Hud();

@@ -812,8 +812,9 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
 }
 
 Hud::~Hud() {
-    state_->closed = true;
-    state_->state_mirror_.store(HudState::hidden, std::memory_order_relaxed);
+    raw_state_.store(nullptr, std::memory_order_release);
+    state_->closed.store(true, std::memory_order_release);
+    state_->state_mirror_.store(HudState::hidden, std::memory_order_release);
     @autoreleasepool {
         if (state_->display_observer) {
             [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:state_->display_observer];
@@ -923,8 +924,9 @@ void Hud::set(HudState next, const HudUpdate &update) {
 }
 
 void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
-    State *s = raw_state_;
-    if (!s || s->state_mirror_.load(std::memory_order_acquire) != HudState::listening)
+    State *s = raw_state_.load(std::memory_order_acquire);
+    if (!s || s->closed.load(std::memory_order_acquire) ||
+        s->state_mirror_.load(std::memory_order_acquire) != HudState::listening)
         return;
     const float safe_rms = (is_finite_f32(rms) && rms > 0.f) ? rms : 0.f;
     s->latest_rms.store(safe_rms, std::memory_order_relaxed);
@@ -935,8 +937,9 @@ void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
 }
 
 void Hud::set_decidedness(float decidedness) noexcept DICTATE_NONBLOCKING {
-    if (raw_state_)
-        raw_state_->decidedness.store(decidedness, std::memory_order_relaxed);
+    State *s = raw_state_.load(std::memory_order_acquire);
+    if (s && !s->closed.load(std::memory_order_acquire))
+        s->decidedness.store(decidedness, std::memory_order_relaxed);
 }
 
 void Hud::set_sleep_callback(std::function<void()> on_sleep) {

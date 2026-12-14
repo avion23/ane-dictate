@@ -69,6 +69,34 @@ void write_test_wav(const fs::path &path) {
     }
 }
 
+void write_f32_test_wav(const fs::path &path, const std::vector<float> &samples) {
+    constexpr uint32_t sr = 16000;
+    const uint32_t data_bytes = uint32_t(samples.size() * sizeof(float));
+    const uint32_t riff_size = 36 + data_bytes;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const auto put32 = [&](uint32_t v) {
+        const char b[4] = {char(v & 0xff), char((v >> 8) & 0xff), char((v >> 16) & 0xff), char((v >> 24) & 0xff)};
+        out.write(b, 4);
+    };
+    const auto put16 = [&](uint16_t v) {
+        const char b[2] = {char(v & 0xff), char((v >> 8) & 0xff)};
+        out.write(b, 2);
+    };
+    out.write("RIFF", 4);
+    put32(riff_size);
+    out.write("WAVEfmt ", 8);
+    put32(16);
+    put16(3); // IEEE float
+    put16(1);
+    put32(sr);
+    put32(sr * 4);
+    put16(4);
+    put16(32);
+    out.write("data", 4);
+    put32(data_bytes);
+    out.write(reinterpret_cast<const char *>(samples.data()), std::streamsize(data_bytes));
+}
+
 class StubTranscriber final : public Transcriber {
   public:
     const char *encoder_device() const override { return "CPU"; }
@@ -118,6 +146,16 @@ int main() {
             for (size_t i = 0; i < got; ++i)
                 all_finite = all_finite && std::isfinite(buf[i]);
             check(all_finite, "AudioFile samples are all finite");
+
+            const fs::path f32_wav = in_dir / "overshoot_f32.wav";
+            write_f32_test_wav(f32_wav, {2.25f, -1.75f, NAN, INFINITY, -INFINITY, 0.25f});
+            AudioFile af32(f32_wav.string());
+            std::vector<float> f32_buf(16, -9.f);
+            const size_t got32 = af32.read(f32_buf.data(), f32_buf.size());
+            check(got32 == 6 && f32_buf[0] == 1.f && f32_buf[1] == -1.f && f32_buf[2] == 0.f && f32_buf[3] == 1.f &&
+                      f32_buf[4] == -1.f && f32_buf[5] == 0.25f,
+                  "AudioFile clamps float32 overshoots and non-finite values to [-1, 1]");
+            fs::remove(f32_wav);
         }
 
         // 2. plan_batch directory scan skips hidden files/dirs and broken symlinks.

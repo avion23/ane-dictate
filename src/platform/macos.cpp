@@ -14,6 +14,7 @@
 #include <mach-o/dyld.h>
 #include <memory>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -922,6 +923,7 @@ void Hotkeys::disarm_fallback(bool permanent) {
 }
 
 void Hotkeys::run() {
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     CFRunLoopRef rl = CFRunLoopGetCurrent();
     // Retained once so ~Hotkeys() can stop this thread's runloop cleanly on SIGTERM/SIGINT across any reconnect cycle.
     CFRetain(rl);

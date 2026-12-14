@@ -1,6 +1,7 @@
 #include "platform/audio_file.hpp"
 
 #include "core/audio_constants.hpp"
+#include "core/audio_io.hpp"
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -110,15 +111,10 @@ size_t AudioFile::read(float *dst, size_t max) {
                 if (std::isfinite(s))
                     sum += s;
             }
-            const float avg = sum * scale;
-            dst[i] = std::isfinite(avg) ? avg : 0.f;
-        }
-    } else {
-        for (UInt32 i = 0; i < frames; ++i) {
-            if (!std::isfinite(dst[i]))
-                dst[i] = 0.f;
+            dst[i] = sum * scale;
         }
     }
+    sanitize_samples_inplace(dst, frames);
     return frames;
 }
 } // namespace dictate
