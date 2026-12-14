@@ -28,6 +28,7 @@ class Transcriber {
     // next piece starts piece_overlap earlier and the words both pieces heard are merged (merge_overlap_words).
     std::string operator()(const std::vector<float> &samples, Language language);
     // The same pieces as words with end timestamps (samples from the start of `samples`) and softmax confidences.
+    std::vector<Word> words(const float *samples, size_t n, Language language);
     std::vector<Word> words(const std::vector<float> &samples, Language language);
     // One piece of a recording that the caller cuts into pieces itself, as words() does (transcribe_long): at most
     // chunk_limit() samples. timing() is of this piece alone.

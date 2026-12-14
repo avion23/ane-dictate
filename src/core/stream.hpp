@@ -141,6 +141,7 @@ class LiveStream {
     enum class Pass : uint8_t { tick, long_cut, finish };
     // The model: the words of `samples` with timestamps counting from their start.
     using Transcribe = std::function<std::vector<Word>(const std::vector<float> &samples, Pass pass)>;
+    using TranscribeSpan = std::function<std::vector<Word>(const float *samples, size_t n, Pass pass)>;
 
     struct TickPlan {
         Action action = Action::skip;
@@ -164,9 +165,11 @@ class LiveStream {
     // One live tick over `window` (the recorded samples from offset() on): plans it, runs the model if the plan asks
     // for it (on conditioned_window(), or on the head of a window cut for its length unless that is silent) and
     // applies the transcript. The daemon, eval-stream and any other front end drive a session through this alone.
+    Step step(const float *window, size_t window_len, const TranscribeSpan &transcribe);
     Step step(const float *window, size_t window_len, const Transcribe &transcribe);
     // The end of the session over `tail` (the recorded samples from offset() on): runs the model on
     // conditioned_window(tail) if needs_finish_asr() and types what is left. `action` tells whether the model ran.
+    Step finish_with(const float *tail, size_t tail_len, const TranscribeSpan &transcribe);
     Step finish_with(const float *tail, size_t tail_len, const Transcribe &transcribe);
 
     size_t offset() const { return offset_; }
@@ -183,7 +186,10 @@ class LiveStream {
 
     // Copies `window[0..window_len)` with a 15 ms left fade-in (when offset_ > 0), a 25 ms half-cosine right taper,
     // and a 240 ms zero-silence landing pad so reflect-padding never fabricates mid-syllable edge hallucinations.
+    void conditioned_window_into(std::vector<float> &out, const float *window, size_t window_len) const;
     std::vector<float> conditioned_window(const float *window, size_t window_len) const;
+    // Releases reusable conditioned-window scratch capacity when a session goes idle.
+    void trim_scratch() noexcept { std::vector<float>().swap(conditioned_buf_); }
 
     // Inspects `window` (= recorded samples from `offset()` up to current sample count `offset_ + window_len`).
     // May advance `offset()` when discarding leading silence or a settled pause, and types what the cached transcript
@@ -229,7 +235,8 @@ class LiveStream {
     bool unheard_quiet(const float *window, size_t window_len) const;
 
     Agreement agreement_{};
-    std::vector<Word> last_words_; // the hypothesis `agreement_.pending` is the tail of
+    std::vector<float> conditioned_buf_; // reused per-tick conditioned audio scratch (zero hot-path realloc)
+    std::vector<Word> last_words_;       // the hypothesis `agreement_.pending` is the tail of
     std::vector<std::string> hud_committed_;
     float decidedness_ = 1.f; // of `agreement_.pending`; 1 when nothing is pending
     size_t offset_ = 0;

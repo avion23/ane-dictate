@@ -1229,19 +1229,26 @@ void LiveStream::rebase(size_t new_offset) {
     last_eval_end_ = new_offset;
 }
 
-std::vector<float> LiveStream::conditioned_window(const float *window, size_t window_len) const {
+void LiveStream::conditioned_window_into(std::vector<float> &out, const float *window, size_t window_len) const {
     constexpr size_t pad_sil = stream_rate * 240 / 1000; // 240 ms (3840 samples)
     static const std::array<float, left_fade> fade_in = fade_table<left_fade>(-1.f);
     static const std::array<float, right_fade> fade_out = fade_table<right_fade>(1.f);
 
+    const size_t total = window_len + pad_sil;
+    out.resize(total);
+    if (window_len > 0) {
+        std::copy_n(window, window_len, out.data());
+        if (offset_ > 0)
+            apply_fade(out.data(), std::min(window_len, left_fade), fade_in, -1.f);
+        const size_t n_out = std::min(window_len, right_fade);
+        apply_fade(out.data() + (window_len - n_out), n_out, fade_out, 1.f);
+    }
+    std::fill_n(out.data() + window_len, pad_sil, 0.f);
+}
+
+std::vector<float> LiveStream::conditioned_window(const float *window, size_t window_len) const {
     std::vector<float> out;
-    out.reserve(window_len + pad_sil);
-    out.assign(window, window + window_len);
-    if (offset_ > 0)
-        apply_fade(out.data(), std::min(window_len, left_fade), fade_in, -1.f);
-    const size_t n_out = std::min(window_len, right_fade);
-    apply_fade(out.data() + (window_len - n_out), n_out, fade_out, 1.f);
-    out.resize(window_len + pad_sil, 0.f);
+    conditioned_window_into(out, window, window_len);
     return out;
 }
 
@@ -1675,7 +1682,7 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text, bool 
     return typed;
 }
 
-LiveStream::Step LiveStream::step(const float *window, size_t window_len, const Transcribe &transcribe) {
+LiveStream::Step LiveStream::step(const float *window, size_t window_len, const TranscribeSpan &transcribe) {
     Step out;
     const size_t before_offset = offset_;
     const TickPlan plan = plan_tick(window, window_len, out.settled);
@@ -1688,16 +1695,16 @@ LiveStream::Step LiveStream::step(const float *window, size_t window_len, const 
     case Action::skip:
         break;
     case Action::run_words: {
-        auto words = transcribe(conditioned_window(window, window_len), Pass::tick);
+        conditioned_window_into(conditioned_buf_, window, window_len);
+        auto words = transcribe(conditioned_buf_.data(), conditioned_buf_.size(), Pass::tick);
         out.typed = apply_words_impl(window, window_len, std::move(words), plan.hold_words, &out.words,
                                      &out.typed_word_begin, &out.typed_word_end);
         break;
     }
     case Action::run_long_cut: {
-        const std::vector<float> head(window, window + plan.cut_at);
         // The model turns a silent head into a hallucinated phrase.
-        if (!is_silent(head))
-            out.words = transcribe(head, Pass::long_cut);
+        if (plan.cut_at > 0 && !is_silent(window, plan.cut_at))
+            out.words = transcribe(window, plan.cut_at, Pass::long_cut);
         out.typed = apply_long_cut(join_words(out.words), plan.cut_at);
         break;
     }
@@ -1705,7 +1712,15 @@ LiveStream::Step LiveStream::step(const float *window, size_t window_len, const 
     return out;
 }
 
-LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, const Transcribe &transcribe) {
+LiveStream::Step LiveStream::step(const float *window, size_t window_len, const Transcribe &transcribe) {
+    std::vector<float> tmp;
+    return step(window, window_len, [&](const float *samples, size_t n, Pass pass) {
+        tmp.assign(samples, samples + n);
+        return transcribe(tmp, pass);
+    });
+}
+
+LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, const TranscribeSpan &transcribe) {
     Step out;
     out.origin = offset_;
     if (!needs_finish_asr(tail, tail_len)) {
@@ -1714,7 +1729,8 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
     }
     const bool new_speech = phase_ == Phase::listening || !unheard_quiet(tail, tail_len);
     out.action = Action::run_words;
-    out.words = transcribe(conditioned_window(tail, tail_len), Pass::finish);
+    conditioned_window_into(conditioned_buf_, tail, tail_len);
+    out.words = transcribe(conditioned_buf_.data(), conditioned_buf_.size(), Pass::finish);
     if (!out.words.empty()) {
         clamp_and_repair_timestamps(out.words, tail, tail_len);
         const TimedWords timed{out.words};
@@ -1777,5 +1793,13 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
     }
     out.typed = finish(join_words(out.words), new_speech);
     return out;
+}
+
+LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, const Transcribe &transcribe) {
+    std::vector<float> tmp;
+    return finish_with(tail, tail_len, [&](const float *samples, size_t n, Pass pass) {
+        tmp.assign(samples, samples + n);
+        return transcribe(tmp, pass);
+    });
 }
 } // namespace dictate

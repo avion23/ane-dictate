@@ -1251,9 +1251,9 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             bool ran = false;
             const auto step = engine->stream.step(
                 view.data, view.size,
-                [engine, tr, &ran](const std::vector<float> &samples, LiveStream::Pass) -> std::vector<Word> {
+                [engine, tr, &ran](const float *samples, size_t n, LiveStream::Pass) -> std::vector<Word> {
                     ran = true;
-                    auto words = tr->words(samples, engine->session_language);
+                    auto words = tr->words(samples, n, engine->session_language);
                     const auto &tm = tr->timing();
                     engine->last_encoder_ms = tm.encoder_ms;
                     engine->last_decoder_ms = tm.decoder_ms;
@@ -1323,12 +1323,12 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
         try {
             const auto step = engine->stream.finish_with(
                 tail.data(), tail.size(),
-                [engine, &ran_final](const std::vector<float> &samples, LiveStream::Pass) -> std::vector<Word> {
+                [engine, &ran_final](const float *samples, size_t n, LiveStream::Pass) -> std::vector<Word> {
                     if (!engine->model || !engine->model->transcriber)
                         return {};
                     Transcriber *tr = engine->model->transcriber.get();
                     ran_final = true;
-                    auto words = tr->words(samples, engine->session_language);
+                    auto words = tr->words(samples, n, engine->session_language);
                     const auto &tm = tr->timing();
                     engine->last_encoder_ms = tm.encoder_ms;
                     engine->last_decoder_ms = tm.decoder_ms;

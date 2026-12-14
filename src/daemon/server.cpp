@@ -368,21 +368,21 @@ struct Engine {
     }
 
     // One model pass of live dictation; a tick, one of ten a second, is not logged.
-    std::vector<Word> live_words(const std::vector<float> &samples, LiveStream::Pass pass) {
+    std::vector<Word> live_words(const float *samples, size_t n, LiveStream::Pass pass) {
         scratch_dirty_ = true;
         const auto t = Clock::now();
-        auto words = transcriber.words(samples, language);
+        auto words = transcriber.words(samples, n, language);
         const double elapsed_ms = ms_since(t);
-        record_diag(DiagKind::asr_eval, clamp_ms_i32(elapsed_ms), clamp_i32((samples.size() * 1000u) / sample_rate),
+        record_diag(DiagKind::asr_eval, clamp_ms_i32(elapsed_ms), clamp_i32((n * 1000u) / sample_rate),
                     pass_diag_tag(pass), static_cast<uint8_t>(pass));
         switch (pass) {
         case LiveStream::Pass::tick:
             break;
         case LiveStream::Pass::long_cut:
-            log_pass("live window", samples.size(), t);
+            log_pass("live window", n, t);
             break;
         case LiveStream::Pass::finish:
-            log_pass("live dictation", samples.size(), t);
+            log_pass("live dictation", n, t);
             break;
         }
         return words;
@@ -820,12 +820,12 @@ class EngineActor {
         }
         const std::string emitted =
             stream.finish_with(tail.data(), tail.size(),
-                               [this, &begin_fx](const std::vector<float> &samples, LiveStream::Pass pass) {
+                               [this, &begin_fx](const float *samples, size_t n, LiveStream::Pass pass) {
                                    if (engine_.session_state() != SessionState::live_finalizing)
                                        return std::vector<Word>{};
                                    if (hud_ && begin_fx.hud_set)
                                        hud_->set(*begin_fx.hud_set);
-                                   return engine_.live_words(samples, pass);
+                                   return engine_.live_words(samples, n, pass);
                                })
                 .text();
         if (handle_pending_abort())
@@ -917,8 +917,8 @@ class EngineActor {
         bool zero_mic_logged = false;
         bool route_grace = true;
         std::optional<HudSnapshot> shown;
-        const LiveStream::Transcribe transcribe = [this](const std::vector<float> &samples, LiveStream::Pass pass) {
-            return engine_.live_words(samples, pass);
+        const LiveStream::TranscribeSpan transcribe = [this](const float *samples, size_t n, LiveStream::Pass pass) {
+            return engine_.live_words(samples, n, pass);
         };
         for (size_t wake_at = LiveStream::min_window;;) {
             const auto stall_budget = route_grace ? audio_startup_stall : audio_stall;

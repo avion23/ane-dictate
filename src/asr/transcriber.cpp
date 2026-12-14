@@ -36,11 +36,11 @@ size_t piece_size(const float *samples, size_t n, size_t limit) {
 
 // The consecutive pieces of at most `limit` samples a clip is transcribed in.
 template <typename PieceT>
-std::vector<PieceT> plan_pieces(const std::vector<float> &samples, size_t limit) {
+std::vector<PieceT> plan_pieces(const float *samples, size_t n, size_t limit) {
     std::vector<PieceT> plan;
-    for (size_t at = 0; at < samples.size();) {
-        const float *rest = samples.data() + at;
-        const size_t left = samples.size() - at;
+    for (size_t at = 0; at < n;) {
+        const float *rest = samples + at;
+        const size_t left = n - at;
         const size_t size = piece_size(rest, left, limit);
         const bool overlaps_next = cut_needs_overlap(rest, left, size, Transcriber::piece_overlap);
         plan.push_back({at, size, overlaps_next});
@@ -477,13 +477,13 @@ std::vector<std::vector<Word>> Transcriber::transcribe_planned_pieces(const floa
     return pieces;
 }
 
-std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language language) {
+std::vector<Word> Transcriber::words(const float *samples, size_t n, Language language) {
     timing_ = {};
     std::vector<Word> out;
-    if (samples.size() < sample_rate / 100)
+    if (!samples || n < sample_rate / 100)
         return out;
-    const auto plan = plan_pieces<PlannedPiece>(samples, chunk_limit());
-    auto piece_words = transcribe_planned_pieces(samples.data(), plan, language);
+    const auto plan = plan_pieces<PlannedPiece>(samples, n, chunk_limit());
+    auto piece_words = transcribe_planned_pieces(samples, plan, language);
     if (piece_words.size() != plan.size())
         throw std::logic_error("transcribe_planned_pieces count mismatch");
     Seam seam;
@@ -499,6 +499,10 @@ std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language
     }
     timing_.chunks = plan.size();
     return out;
+}
+
+std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language language) {
+    return words(samples.empty() ? nullptr : samples.data(), samples.size(), language);
 }
 
 std::string Transcriber::operator()(const std::vector<float> &samples, Language language) {

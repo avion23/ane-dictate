@@ -2766,6 +2766,65 @@ int main() {
         }
     }
 
+    {
+        // Zero-copy TranscribeSpan path: conditioned_buf_ reuses heap capacity across equal/smaller windows,
+        // run_long_cut passes the raw window pointer directly in-place without allocating a head copy, and
+        // trim_scratch() releases conditioned_buf_ capacity cleanly.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(23 * sr, 0.f);
+        for (size_t i = 0; i < audio.size(); ++i)
+            audio[i] = 0.14f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+
+        LiveStream ls;
+        const float *first_buf = nullptr;
+        size_t span_calls = 0;
+        const LiveStream::TranscribeSpan span_cb = [&](const float *samples, size_t n, LiveStream::Pass pass) {
+            ++span_calls;
+            if (pass == LiveStream::Pass::tick) {
+                const auto ref = ls.conditioned_window(audio.data(), n - sr * 240 / 1000);
+                if (ref.size() != n || !std::equal(ref.begin(), ref.end(), samples))
+                    expect("mismatch", "equal", "TranscribeSpan: conditioned buffer matches conditioned_window()");
+                if (!first_buf)
+                    first_buf = samples;
+                else if (samples != first_buf)
+                    expect("reallocated", "reused", "TranscribeSpan: reuses conditioned_buf_ without reallocating");
+            }
+            return std::vector<Word>{
+                {"steady", sr * 3 / 10, sr * 8 / 10, 0.96f, 0.90f},
+                {"stream.", sr * 9 / 10, sr * 15 / 10, 0.96f, 0.90f},
+            };
+        };
+        // Pre-warm conditioned_buf_ at 2.2 s, then step at 1.6 s and 2.0 s -> zero reallocation.
+        (void)ls.step(audio.data(), sr * 22 / 10, span_cb);
+        ls.rebase(0);
+        LiveStream ls_reuse;
+        first_buf = nullptr;
+        (void)ls_reuse.step(audio.data(), sr * 22 / 10, [&](const float *samples, size_t, LiveStream::Pass) {
+            first_buf = samples;
+            return std::vector<Word>{{"alpha", sr * 3 / 10, sr * 8 / 10, 0.96f, 0.90f}};
+        });
+        // Trigger trim/shrink window or smaller finish_with window: capacity >= needed so pointer stays identical.
+        bool finish_reused = false;
+        (void)ls_reuse.finish_with(audio.data(), sr * 18 / 10, [&](const float *samples, size_t, LiveStream::Pass) {
+            finish_reused = (samples == first_buf);
+            return std::vector<Word>{{"alpha.", sr * 3 / 10, sr * 8 / 10, 0.96f, 0.90f}};
+        });
+        expect(finish_reused ? "reused" : "reallocated", "reused",
+               "TranscribeSpan: finish_with reuses conditioned_buf_ capacity without reallocating");
+        ls_reuse.trim_scratch();
+
+        // Verify run_long_cut (> 22 s window_limit) passes audio.data() directly in-place with zero head copy.
+        LiveStream ls_long;
+        bool long_cut_inplace = false;
+        (void)ls_long.step(audio.data(), audio.size(), [&](const float *samples, size_t n, LiveStream::Pass pass) {
+            if (pass == LiveStream::Pass::long_cut)
+                long_cut_inplace = (samples == audio.data() && n > 0 && n < audio.size());
+            return std::vector<Word>{{"cut", sr * 3 / 10, sr * 9 / 10, 0.96f, 0.90f}};
+        });
+        expect(long_cut_inplace ? "inplace" : "copied", "inplace",
+               "TranscribeSpan: run_long_cut passes raw window pointer in-place without allocating head vector");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

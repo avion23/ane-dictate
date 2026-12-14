@@ -208,8 +208,8 @@ EvalResult run_live(Transcriber &t, const std::vector<float> &samples, Language 
 
     EvalResult r{};
     LiveStream stream;
-    const LiveStream::Transcribe transcribe = [&](const std::vector<float> &audio, LiveStream::Pass) {
-        auto words = t.words(audio, lang);
+    const LiveStream::TranscribeSpan transcribe = [&](const float *audio, size_t n, LiveStream::Pass) {
+        auto words = t.words(audio, n, lang);
         add_timing(r, t.timing());
         return words;
     };
