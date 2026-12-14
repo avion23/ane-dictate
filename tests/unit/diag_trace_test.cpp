@@ -160,9 +160,14 @@ int main(int argc, char **argv) {
         }
         check(all_ok, "all 256 post-wrap events match expected seq/fields/tags in order");
 
-        // Logical clear hides previous events without breaking monotonic sequence or version numbers.
+        // Logical clear hides previous events and milestones without breaking monotonic sequence or version numbers.
+        std::vector<DiagEvent> msnap;
+        check(ring.snapshot_milestones(msnap) == DiagTraceRing<256>::milestone_capacity,
+              "milestone sub-ring full before clear()");
         ring.clear();
         check(ring.snapshot(snap) == 0 && snap.empty(), "snapshot empty immediately after clear()");
+        check(ring.snapshot_milestones(msnap) == 0 && msnap.empty(),
+              "milestone snapshot empty immediately after clear()");
         check(ring.total_recorded() == kTotal, "total_recorded preserved across clear()");
 
         for (uint32_t j = 0; j < 5u; ++j) {
@@ -181,6 +186,37 @@ int main(int argc, char **argv) {
         check(empty_json.find("\"capacity\": 256") != std::string::npos, "empty JSON has capacity");
         check(empty_json.find("\"count\": 0") != std::string::npos, "empty JSON has count 0");
         check(empty_json.find("\"events\": []") != std::string::npos, "empty JSON has empty events array");
+        check(empty_json.find("\"milestone_count\": 0") != std::string::npos, "empty JSON has milestone_count 0");
+        check(empty_json.find("\"milestones\": []") != std::string::npos, "empty JSON has empty milestones array");
+
+        // 4b. High-rate asr_eval / word_commit tick flood (simulating >2.5 min live speech at 12.5 Hz) must NEVER
+        //     evict low-rate lifecycle, route-change, audio-drop, or error milestones from milestones[].
+        DiagTraceRing<256> live_ring;
+        live_ring.record(100u, DiagKind::engine_load, 586, 8, "cohere_coreml", 0u);
+        live_ring.record(200u, DiagKind::mic_start, 16000, 1, "live", 0u);
+        live_ring.record(300u, DiagKind::route_change, 1, 1, "coreaudio", 0u);
+        live_ring.record(400u, DiagKind::error, 1280, 0, "ax_untrusted", 0u);
+        for (uint32_t tick = 0; tick < 2000u; ++tick) {
+            const DiagKind tick_kind = (tick % 8u == 7u) ? DiagKind::word_commit : DiagKind::asr_eval;
+            live_ring.record(1000u + uint64_t(tick) * 80000u, tick_kind, 54, 4200, "tick", 0u);
+        }
+        std::vector<DiagEvent> primary_after_flood;
+        std::vector<DiagEvent> milestones_after_flood;
+        uint64_t total_milestones = 0;
+        check(live_ring.snapshot(primary_after_flood) == 256u && primary_after_flood.front().seq == 1749u,
+              "primary ring holds newest 256 ticks");
+        check(live_ring.snapshot_milestones(milestones_after_flood, &total_milestones) == 4u && total_milestones == 4u,
+              "all 4 lifecycle/fault milestones survive 2000-tick asr_eval wraparound");
+        check(milestones_after_flood[0].seq == 1u && milestones_after_flood[0].kind == DiagKind::engine_load &&
+                  milestones_after_flood[1].seq == 2u && milestones_after_flood[1].kind == DiagKind::mic_start &&
+                  milestones_after_flood[2].seq == 3u && milestones_after_flood[2].kind == DiagKind::route_change &&
+                  milestones_after_flood[3].seq == 4u && milestones_after_flood[3].kind == DiagKind::error,
+              "surviving milestones preserve exact original monotonic seq and kinds");
+        const std::string flood_json = live_ring.format_json();
+        check(flood_json.find("\"milestone_count\": 4") != std::string::npos &&
+                  flood_json.find("\"cohere_coreml\"") != std::string::npos &&
+                  flood_json.find("\"ax_untrusted\"") != std::string::npos,
+              "format_json surfaces surviving milestones after primary ring wraparound");
 
         const std::string json = build_adversarial_json_fixture();
         check(json.find("\"tag\": \"hfp_route\\\"\\\\test\"") != std::string::npos,
@@ -218,10 +254,24 @@ int main(int argc, char **argv) {
 
         auto reader_fn = [&] {
             std::vector<DiagEvent> snap;
+            std::vector<DiagEvent> msnap;
             uint64_t local_snaps = 0;
             uint64_t local_verified = 0;
             while (!writer_done.load(std::memory_order_acquire) || local_snaps < 16u) {
                 ring.snapshot(snap);
+                ring.snapshot_milestones(msnap);
+                if (msnap.size() > DiagTraceRing<256>::milestone_capacity) {
+                    ordering_errors.fetch_add(1u, std::memory_order_relaxed);
+                }
+                uint32_t prev_mseq = 0;
+                for (const DiagEvent &mev : msnap) {
+                    if (mev.seq == 0 || mev.seq > kStressEvents || mev.seq <= prev_mseq ||
+                        !is_diag_milestone(mev.kind)) {
+                        ordering_errors.fetch_add(1u, std::memory_order_relaxed);
+                        break;
+                    }
+                    prev_mseq = mev.seq;
+                }
                 ++local_snaps;
                 if (snap.size() > DiagTraceRing<256>::capacity) {
                     ordering_errors.fetch_add(1u, std::memory_order_relaxed);

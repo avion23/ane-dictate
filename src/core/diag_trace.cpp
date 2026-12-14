@@ -138,22 +138,9 @@ uint64_t diag_monotonic_us() noexcept {
     return us > 0 ? static_cast<uint64_t>(us) : 0u;
 }
 
-std::string format_diag_trace_json(const DiagEvent *events, size_t count, uint64_t total_recorded,
-                                   size_t ring_capacity) {
-    const size_t safe_count = events ? count : 0u;
-    const uint64_t reported_total = total_recorded > 0 ? total_recorded : static_cast<uint64_t>(safe_count);
-
-    std::string out;
-    out.reserve(128u + safe_count * 120u);
-    out.append("{\n  \"schema_version\": 1,\n  \"capacity\": ");
-    append_int(out, ring_capacity);
-    out.append(",\n  \"total_recorded\": ");
-    append_int(out, reported_total);
-    out.append(",\n  \"count\": ");
-    append_int(out, safe_count);
-    out.append(",\n  \"events\": [");
-
-    for (size_t i = 0; i < safe_count; ++i) {
+void append_diag_event_array(std::string &out, const DiagEvent *events, size_t count) {
+    out.push_back('[');
+    for (size_t i = 0; i < count; ++i) {
         const DiagEvent &ev = events[i];
         out.append(i == 0 ? "\n    " : ",\n    ");
         out.append("{\"seq\": ");
@@ -172,11 +159,33 @@ std::string format_diag_trace_json(const DiagEvent *events, size_t count, uint64
         append_json_string(out, bounded_tag_view(ev.tag));
         out.push_back('}');
     }
-
-    if (safe_count > 0) {
+    if (count > 0) {
         out.append("\n  ");
     }
-    out.append("]\n}\n");
+    out.push_back(']');
+}
+
+std::string format_diag_trace_json(const DiagEvent *events, size_t count, uint64_t total_recorded,
+                                   size_t ring_capacity, const DiagEvent *milestones, size_t milestone_count) {
+    const size_t safe_count = events ? count : 0u;
+    const size_t safe_milestones = milestones ? milestone_count : 0u;
+    const uint64_t reported_total = total_recorded > 0 ? total_recorded : static_cast<uint64_t>(safe_count);
+
+    std::string out;
+    out.reserve(192u + (safe_count + safe_milestones) * 120u);
+    out.append("{\n  \"schema_version\": 1,\n  \"capacity\": ");
+    append_int(out, ring_capacity);
+    out.append(",\n  \"total_recorded\": ");
+    append_int(out, reported_total);
+    out.append(",\n  \"count\": ");
+    append_int(out, safe_count);
+    out.append(",\n  \"events\": ");
+    append_diag_event_array(out, events, safe_count);
+    out.append(",\n  \"milestone_count\": ");
+    append_int(out, safe_milestones);
+    out.append(",\n  \"milestones\": ");
+    append_diag_event_array(out, milestones, safe_milestones);
+    out.append("\n}\n");
     return out;
 }
 
