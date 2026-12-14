@@ -1132,3 +1132,216 @@ def test_verify_cohere_bundle_enforces_pw2_down_gauge_chain(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="partial gauge chain"):
         verify_cohere_bundle(b_ok, allow_legacy_ungauged=True, verify_sha256=False)
     mil_path.write_text(orig_mil, encoding="utf-8")
+
+
+def test_verify_cohere_bundle_rejects_mixed_basis_partial_and_const_spoofed_gauges(tmp_path: Path) -> None:
+    """Rejects mixed-layer/cross-bucket gauge basis, SwiGLU partial chains, and dead-const spoofing."""
+    b_dual = _make_synthetic_cohere_bundle(tmp_path / "gauge_hardening", precision="q8", buckets=(16, 32))
+    mil_16 = b_dual / "encoder_t16.mlmodelc" / "model.mil"
+    orig_16 = mil_16.read_text(encoding="utf-8")
+
+    # 1. Mixed-layer pw2 gauge basis (L0 gauged, L1 ungauged) MUST fail even with allow_legacy_ungauged=True.
+    mixed_pw2 = orig_16.replace('name = string("l1_pw2_silu")', 'name = string("l1_pw2_silu_off")', 1).replace(
+        'name = string("l1_pw2_gauge")', 'name = string("l1_pw2_gauge_off")', 1
+    )
+    assert mixed_pw2 != orig_16
+    mil_16.write_text(mixed_pw2, encoding="utf-8")
+    with pytest.raises(ValueError, match="mixed Conformer pw2 gauge basis"):
+        verify_cohere_bundle(b_dual, allow_legacy_ungauged=True, verify_sha256=False)
+
+    # 2. Mixed-layer SwiGLU gauge basis (L0 gauged, L1 ff1 ungauged) MUST fail even with allow_legacy_ungauged=True.
+    mixed_swiglu = orig_16.replace(
+        'name = string("l1_ff1_u_gauge")', 'name = string("l1_ff1_u_gauge_off")', 1
+    ).replace('name = string("l1_ff1_mid")', 'name = string("l1_ff1_mid_off")', 1)
+    mil_16.write_text(mixed_swiglu, encoding="utf-8")
+    with pytest.raises(ValueError, match="mixed SwiGLU gauge basis"):
+        verify_cohere_bundle(b_dual, allow_legacy_ungauged=True, verify_sha256=False)
+
+    # 3. Partial SwiGLU chain (u_gauge present without mid) MUST fail even with allow_legacy_ungauged=True.
+    partial_swiglu = orig_16.replace('name = string("l0_ff1_mid")', 'name = string("l0_ff1_mid_dropped")', 1)
+    mil_16.write_text(partial_swiglu, encoding="utf-8")
+    with pytest.raises(ValueError, match="SwiGLU l0_ff1_down has partial gauge chain"):
+        verify_cohere_bundle(b_dual, allow_legacy_ungauged=True, verify_sha256=False)
+
+    # 4. Dead-const spoofing on l0_ff1_u_gauge or l0_ff1_mid MUST fail closed.
+    spoof_ug = orig_16.replace(
+        "mul(x = x, y = l0_ff1_u_gauge_y)",
+        "mul(x = l0_ff1_u_gauge_y, y = l0_ff1_u_gauge_y)",
+        1,
+    )
+    mil_16.write_text(spoof_ug, encoding="utf-8")
+    with pytest.raises(ValueError, match="l0_ff1_u_gauge missing dynamic activation input"):
+        verify_cohere_bundle(b_dual, verify_sha256=False)
+
+    spoof_mid = orig_16.replace(
+        "mul(x = x, y = l0_ff1_u_gauge)",
+        "mul(x = l0_ff1_u_gauge_y, y = l0_ff1_u_gauge)",
+        1,
+    )
+    mil_16.write_text(spoof_mid, encoding="utf-8")
+    with pytest.raises(ValueError, match="l0_ff1_mid missing dynamic gate input"):
+        verify_cohere_bundle(b_dual, verify_sha256=False)
+
+    # 5. Cross-bucket mixed gauge basis (T=16 completely ungauged pw2, T=32 gauged pw2) MUST fail under legacy flag.
+    ungauged_16 = (
+        orig_16.replace('name = string("l0_pw2_silu")', 'name = string("l0_pw2_silu_off")', 1)
+        .replace('name = string("l0_pw2_gauge")', 'name = string("l0_pw2_gauge_off")', 1)
+        .replace('name = string("l1_pw2_silu")', 'name = string("l1_pw2_silu_off")', 1)
+        .replace('name = string("l1_pw2_gauge")', 'name = string("l1_pw2_gauge_off")', 1)
+    )
+    mil_16.write_text(ungauged_16, encoding="utf-8")
+    with pytest.raises(ValueError, match="mixed gauge basis across bundle stages"):
+        verify_cohere_bundle(b_dual, allow_legacy_ungauged=True, verify_sha256=False)
+    mil_16.write_text(orig_16, encoding="utf-8")
+
+
+def test_cohere_pipeline_gptq_w4_fail_fast_and_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_cohere_pipeline validates --gptq-w4 invariants upfront and forwards GPTQ options to exporter."""
+    from types import SimpleNamespace
+
+    from ane_weights.cohere import pipeline as cohere_pipeline
+
+    model_dir = tmp_path / "gptq_model"
+    model_dir.mkdir()
+
+    # Fail-fast BEFORE inspecting weights when precision != q4, missing calib inputs, or centered without bias corr.
+    with pytest.raises(ValueError, match="--gptq-w4 requires precision='q4'"):
+        run_cohere_pipeline(model_dir, precision="q8", gptq_w4=True, calib_dir=tmp_path)
+    with pytest.raises(FileNotFoundError, match="Calibration corpus required for --gptq-w4"):
+        run_cohere_pipeline(model_dir, precision="q4", gptq_w4=True)
+    with pytest.raises(ValueError, match="--gptq-moment centered requires --gptq-bias-correction"):
+        run_cohere_pipeline(
+            model_dir,
+            precision="q4",
+            gptq_w4=True,
+            calib_dir=tmp_path,
+            gptq_moment="centered",
+            gptq_bias_correction=False,
+        )
+
+    # End-to-end CLI forwarding check onto exporter.export_cohere_bundle.
+    rng = np.random.default_rng(77)
+    hf_cfg = {
+        "model_type": "cohere_asr_v2",
+        "encoder_config": {
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "intermediate_size": 32,
+            "conv_kernel_size": 5,
+            "subsampling_factor": 8,
+            "subsampling_conv_channels": 16,
+            "num_mel_bins": 16,
+            "rms_norm_eps": 2.44140625e-10,
+            "rope_parameters": {"rope_theta": 10000.0},
+        },
+        "decoder_config": {
+            "vocab_size": 64,
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+        },
+        "alignment_head_config": {
+            "word_timestamp_layer": 1,
+            "vocab_size": 48,
+            "word_boundary_layer": 1,
+            "hidden_size": 16,
+            "kernel_size": 3,
+            "word_boundary_dilations": [1, 2, 4, 8],
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(hf_cfg), encoding="utf-8")
+    required_controls = [
+        "\u2581",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+    ]
+    vocab = {f"tok_{i}": i for i in range(64)}
+    for idx, tok in enumerate(required_controls):
+        vocab.pop(f"tok_{idx}")
+        vocab[tok] = idx
+    for i in range(48, 56):
+        vocab.pop(f"tok_{i}")
+        vocab[f"<|spltoken{i}|>"] = i
+    (model_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": vocab}, "added_tokens": []}), encoding="utf-8"
+    )
+    emb = rng.normal(0.0, 0.08, size=(64, 16)).astype(np.float32)
+    unused_dir = np.ones((16,), dtype=np.float32) / 4.0
+    for i in range(48, 56):
+        emb[i] = unused_dir * 0.04
+    for idx in range(len(required_controls)):
+        v = rng.normal(0.0, 0.1, size=(16,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        emb[idx] = v / np.linalg.norm(v) * 0.35
+    save_safetensors_numpy(
+        model_dir / "model.stock.safetensors",
+        {"transf_decoder._decoder.embedding.token_embedding.weight": emb},
+        metadata={"residual_stream_scale": "64"},
+    )
+
+    captured_kwargs: dict[str, object] = {}
+
+    def _fake_export(_m_dir: Path, st_bundle: Path, **kwargs: object) -> dict[str, object]:
+        captured_kwargs.update(kwargs)
+        built = _make_synthetic_cohere_bundle(st_bundle.parent, precision="q4", buckets=(112,), write_fp8_scales=False)
+        assert built == st_bundle
+        return {"precision": "q4", "gptq_w4": {"quantized_ops": 16}}
+
+    monkeypatch.setattr(
+        cohere_pipeline,
+        "_load_exporter_module",
+        lambda: SimpleNamespace(export_cohere_bundle=_fake_export, GptqMomentMode=lambda m: f"mode:{m}"),
+    )
+    clip_wav = tmp_path / "calib.wav"
+    clip_wav.write_bytes(b"stub")
+    out_bundle = tmp_path / "promoted_q4"
+    rc = cli_main(
+        [
+            "cohere-pipeline",
+            "--model",
+            str(model_dir),
+            "--out",
+            str(out_bundle),
+            "--precision",
+            "q4",
+            "--buckets",
+            "112",
+            "--allow-missing-fp8-scales",
+            "--gptq-w4",
+            "--calib-clips",
+            str(clip_wav),
+            "--gptq-damp-rel",
+            "0.02",
+            "--gptq-block-cols",
+            "32",
+            "--gptq-moment",
+            "centered",
+            "--gptq-bias-correction",
+            "--no-gptq-actorder",
+            "--gptq-skip-rtn-diag",
+        ]
+    )
+    assert rc == 0
+    assert out_bundle.is_dir()
+    assert captured_kwargs["gptq_w4"] is True
+    assert captured_kwargs["calib_clips"] == (clip_wav,)
+    assert captured_kwargs["gptq_damp_rel"] == pytest.approx(0.02)
+    assert captured_kwargs["gptq_block_cols"] == 32
+    assert captured_kwargs["gptq_moment_mode"] == "mode:centered"
+    assert captured_kwargs["gptq_bias_correction"] is True
+    assert captured_kwargs["gptq_actorder"] is False
+    assert captured_kwargs["gptq_compute_rtn_baseline"] is False

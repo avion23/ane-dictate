@@ -43,11 +43,11 @@ Apple M4 Max ([`bench/latency.py`](bench/latency.py) warm medians; [`ane-weights
 
 | Backend | `short_en` (`5.6 s`) | `long_en` (`17.9 s`) | Warm Boot | Peak Footprint | `eval_quality_v1` OpenASR WER (`N = 1,301`) | `locked_strat600` OpenASR WER (`N = 11,949`) | GPU |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `cohere-coreml` `2.0B q8` `v2` *(default)* | `64.85 ms` | `290.5 ms` | `192 ms` | `282 MB` | **`4.30%`** batch *(raw `5.76%`, norm `4.30%`)* | **`4.75%`** batch *(raw `5.04%`, norm `4.90%`)* | `0%` |
-| `cohere-coreml` `2.0B q4` `v2` | `99.3 ms` | `295.2 ms` | `194 ms` | `287 MB` | **`4.77%`** batch *(raw `6.23%`, norm `4.77%`)* | **`4.76%`** batch *(raw `5.09%`, norm `4.92%`)* | `0%` |
-| `cohere-coreml` `Nano q4` | `43.0 ms` | `132.4 ms` | `89 ms` | `178 MB` | `6.38%` batch | — | `0%` |
+| `cohere-coreml` `2.0B q8` `v2` *(default)* | `46.75 ms` | `131.95 ms` | `261 ms` | `76 MB` | **`4.30%`** batch *(raw `5.76%`, norm `4.30%`)* | **`4.81%`** batch *(raw `5.05%`, norm `4.95%`)* | `0%` |
+| `cohere-coreml` `2.0B q4` `v2` | `46.90 ms` | `136.60 ms` | `239 ms` | `74 MB` | **`5.07%`** batch *(raw `6.53%`, norm `5.07%`)* | **`4.83%`** batch *(raw `5.11%`, norm `4.98%`)* | `0%` |
+| `cohere-coreml` `Nano q4` `v2` | `13.45 ms` | `50.45 ms` | `114 ms` | `68 MB` | `6.38%` batch *(`--lang en`; `6.84%` `auto`)* | — | `0%` |
 
-Both `2.0B` `v2` bundles (`SWIGLU_DOWN_GAUGE = 16.0` + exact FP16 RoPE tables, `5,535 / 5,535` `100%` ANE ops) verify **`0` Inf / `0` NaN** on M4 Max ANE across all stress chunks and pass paired-bootstrap 95% BCa non-inferiority gates (`q8_v2` vs `q4_v2` on `locked_strat600`: `-0.02 pp` OpenASR WER, 95% BCa `[-0.16, +0.16]`, `p = 0.92`; see [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)).
+All four promoted `v2` bundles (`2.0B q8`/`q4` at `5,583 / 5,583` `100%` ANE ops and `Nano q8`/`q4` at `2,312 / 2,312` `100%` ANE ops; `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables) verify **`0` Inf / `0` NaN** on M4 Max ANE and pass zero-exemption `ane-weights cohere-pipeline verify --verify-sha256` + paired-bootstrap 95% BCa non-inferiority gates (`q8_v2` vs `q4_v2` on `locked_strat600`: `-0.02 pp` OpenASR WER, 95% BCa `[-0.18, +0.16]`, `p = 0.92`; see [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)).
 
 <details>
 <summary><strong>Reproduce benchmarks</strong></summary>

@@ -342,7 +342,7 @@ uv run pytest \
 
 ### 6.2 Cohere Transcribe 2.0 CoreML ANE Audit & Verification (`ane-weights cohere-pipeline`)
 
-Audits a stock checkpoint against all ANE hardware laws (`SWIGLU_DOWN_GAUGE = 16.0`, `fp8 < 150` Q8 MAC law, `res_scale = 2.0`, control-token vitality, explicit unprofiled `pw2` tracking) or directly audits an exported `.mlmodelc` bundle from `model.mil` + `weights/weight.bin`:
+Audits a stock checkpoint against all ANE hardware laws (`SWIGLU_DOWN_GAUGE = 16.0`, `PW2_DOWN_GAUGE = 4.0`, `fp8 < 150` Q8 MAC law, `res_scale = 2.0`, control-token vitality, explicit unprofiled `pw2` tracking) or directly audits an exported `.mlmodelc` bundle from `model.mil` + `weights/weight.bin`:
 
 ```sh
 # Fast dry-run audit on a stock Cohere checkpoint (1–6 s, no CoreML compile):
@@ -354,7 +354,7 @@ uv run ane-weights cohere-pipeline verify --bundle <path/to/coreml_q8>
 
 ### 6.3 CoreML ANE Bundle Export & `MLComputePlan` Inspection
 
-For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization enforces three distinct hardware laws: the `|x_j| < 4,096.0` (`2^12`, `16×` input pre-scale — §3.3 Cliff 3b) per-element cliff, the `×127` pre-scale inside the ANE MAC accumulator (`±32,768` sequential M2 bound; `|q @ x| = 2,096,128 = 65,504 × 32` measured M4 Max INT8 ceiling; `fp8_scale < 150` law, peaking at `22,644` on `2.0B L45.ff1.down`), and exact FP16 RoPE constant preservation (`global_config=None`), whereas FP16-centroid `W4_LUT` and dense `FP16` avoid the INT8 cliffs. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce `SWIGLU_DOWN_GAUGE = 16.0` on SwiGLU `down_proj`, exact FP16 RoPE tables, 3-tier `FP16`/`Q8`/`W4_LUT` placement, and `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (`5,535 / 5,535` `100%` ANE ops in `MLComputePlan`; see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
+For **Cohere Transcribe 2.0** (`2.0B` `48L` `3 × 16L` stages and `2.0-nano` `24L`), `Q8` INT8 linear quantization enforces three distinct hardware laws: the `|x_j| < 4,096.0` (`2^12`, `16×` input pre-scale — §3.3 Cliff 3b) per-element cliff, the `×127` pre-scale inside the ANE MAC accumulator (`±32,768` sequential M2 bound; `|q @ x| = 2,096,128 = 65,504 × 32` measured M4 Max INT8 ceiling; `fp8_scale < 150` law, peaking at `22,644` on `2.0B L45.ff1.down`), and exact FP16 RoPE constant preservation (`global_config=None`), whereas FP16-centroid `W4_LUT` and dense `FP16` avoid the INT8 cliffs. [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) and [`export/cohere_coreml.py`](../export/cohere_coreml.py) enforce `SWIGLU_DOWN_GAUGE = 16.0` on SwiGLU `down_proj`, `PW2_DOWN_GAUGE = 4.0` on unprofiled Conformer `pw2`, exact FP16 RoPE tables, 3-tier `FP16`/`Q8`/`W4_LUT` placement, and `res_scale = 2.0` + peak-guarded `RMSNorm` on `48L` `2.0B` (`5,583 / 5,583` `100%` ANE ops on `2.0B` and `2,312 / 2,312` `100%` ANE ops on `Nano` in `MLComputePlan`; see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md)).
 
 ```sh
 uv run --python 3.12 --script export/cohere_coreml.py \

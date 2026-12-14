@@ -106,9 +106,9 @@ Domain terms and cased identifiers are boosted without touching encoder weights 
 Parakeet TDT 0.6B v3 is trained on `~660k h` across 25 European languages plus `36k h` empty-target non-speech audio using a unified `8,192`-piece BPE vocabulary ([`arXiv:2509.14128v2`](https://arxiv.org/abs/2509.14128v2)). This repo mirrored its Table 6 SNR levels (`25 / 10 / 5 / 0 / -5 dB` in pink noise + `60 Hz` hum) and OpenASR multilingual normalizers in [`eval/quality.py`](../python/ane_weights/eval/quality.py) and [`eval/multilingual.py`](../python/ane_weights/eval/multilingual.py).
 
 **Measured SNR sweep (`eval quality --snr-sweep`, `131` words/level, `norm_wer_pct`):**
-- **Active Tier-1 Cohere 2.0B `v2` (`batch`, `0` non-speech insertions):**
-  - `cohere-coreml:q8_v2`: `0.00%` (`25 dB`), `0.00%` (`10 dB`), `0.76%` (`5 dB`), `3.82%` (`0 dB`), `35.11%` (`-5 dB`); severe (`<= 0 dB`) **`19.47%`** (`67`-clip overall raw `5.76%` / norm `4.30%` / OpenASR `4.30%`, `N = 1,301`, `RTFx = 103.8`).
-  - `cohere-coreml:q4_v2`: `0.00%` (`25 dB`), `0.76%` (`10 dB`), `0.76%` (`5 dB`), `5.34%` (`0 dB`), `34.35%` (`-5 dB`); severe (`<= 0 dB`) **`19.85%`** (`67`-clip overall raw `6.23%` / norm `4.77%` / OpenASR `4.77%`, `N = 1,301`, `RTFx = 100.6`).
+- **Active Tier-1 Cohere 2.0B `v2` (`batch`, `--lang auto`, `0` non-speech insertions):**
+  - `cohere-coreml:q8_v2`: `0.00%` (`25 dB`), `0.76%` (`10 dB`), `0.76%` (`5 dB`), `3.82%` (`0 dB`), `34.35%` (`-5 dB`); severe (`<= 0 dB`) **`19.08%`** (`67`-clip overall raw `5.76%` / norm `4.30%` / OpenASR `4.30%`, `N = 1,301`, `RTFx = 84.4`).
+  - `cohere-coreml:q4_v2`: `0.00%` (`25 dB`), `1.53%` (`10 dB`), `0.76%` (`5 dB`), `5.34%` (`0 dB`), `35.88%` (`-5 dB`); severe (`<= 0 dB`) **`20.61%`** (`67`-clip overall raw `6.53%` / norm `5.07%` / OpenASR `5.07%`, `N = 1,301`, `RTFx = 112.4`).
 - **Historical `parakeet-coreml:q4` (`batch / live`):** `0.00% / 0.00%` (`25 dB`), `0.76% / 3.05%` (`10 dB`), `3.05% / 7.63%` (`5 dB`), `12.21% / 22.14%` (`0 dB`), `63.36% / 71.76%` (`-5 dB`).
 
 ### 6.1 Long-Form Audio
