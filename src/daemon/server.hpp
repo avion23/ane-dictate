@@ -18,6 +18,7 @@ struct ServeOptions {
     std::string vocab = {};
     LanguageMask active_languages = LanguageMask::all_supported();
     bool voice_commands = false;
+    uint32_t idle_trim_ms = 30000; // quiet idle window before releasing reusable ASR scratch; 0: disabled
 };
 
 // Serves the line protocol on a Unix socket until SIGINT or SIGTERM, and with `hotkeys` live dictation typed at the

@@ -25,6 +25,7 @@
 #include <exception>
 #include <fcntl.h>
 #include <limits>
+#include <malloc/malloc.h>
 #include <memory>
 #include <optional>
 #include <pthread/qos.h>
@@ -260,6 +261,7 @@ struct Engine {
 
   private:
     DaemonSessionFSM fsm_;
+    bool scratch_dirty_ = false; // EngineActor thread only
     std::atomic<SessionState> state_mirror_{SessionState::idle};
     std::atomic<bool> ax_trusted_{false};
     DiagTraceRing<256> diag_trace_;
@@ -303,7 +305,21 @@ struct Engine {
                      transcriber.encoder_device(), timing.encoder_ms, timing.decoder_ms);
     }
 
+    bool scratch_dirty() const noexcept { return scratch_dirty_; }
+
+    void trim_idle_scratch() noexcept {
+        if (!scratch_dirty_)
+            return;
+        scratch_dirty_ = false;
+        try {
+            transcriber.trim_idle_scratch();
+        } catch (...) {
+        }
+        malloc_zone_pressure_relief(nullptr, 0);
+    }
+
     std::string transcribe(const std::vector<float> &samples, Language lang, const char *source) {
+        scratch_dirty_ = true;
         const auto t = Clock::now();
         auto text = transcriber(samples, lang);
         const double elapsed_ms = ms_since(t);
@@ -315,6 +331,7 @@ struct Engine {
 
     // One model pass of live dictation; a tick, one of ten a second, is not logged.
     std::vector<Word> live_words(const std::vector<float> &samples, LiveStream::Pass pass) {
+        scratch_dirty_ = true;
         const auto t = Clock::now();
         auto words = transcriber.words(samples, language);
         const double elapsed_ms = ms_since(t);
@@ -416,6 +433,7 @@ class EngineActor {
     Hud *hud_ = nullptr;
     const size_t max_samples_;
     const bool voice_commands_;
+    const Clock::duration idle_trim_delay_;
     bool untrusted_logged_ = false;   // actor thread only
     size_t socket_start_dropped_ = 0; // actor thread only
     VoiceCommandProcessor voice_cmd_; // actor thread only
@@ -905,7 +923,15 @@ class EngineActor {
                         }
                     }
                 } else if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending()) {
-                    wake_->wait();
+                    if (idle_trim_delay_.count() > 0 && engine_.scratch_dirty()) {
+                        const bool woke = wake_->wait_until(Clock::now() + idle_trim_delay_);
+                        if (!woke && engine_.session_state() == SessionState::idle && submit_queue_.empty() &&
+                            !mailbox_->requested() && !abort_pending()) {
+                            engine_.trim_idle_scratch();
+                        }
+                    } else {
+                        wake_->wait();
+                    }
                 }
                 break;
             }
@@ -913,11 +939,12 @@ class EngineActor {
     }
 
   public:
-    EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands, std::shared_ptr<WakeSignal> wake,
-                ReactorWake completion_wake, std::function<void()> on_empty_pop = {},
-                std::shared_ptr<WakeSignal> modifier_release_wake = nullptr)
+    EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands, Clock::duration idle_trim_delay,
+                std::shared_ptr<WakeSignal> wake, ReactorWake completion_wake,
+                std::function<void()> on_empty_pop = {}, std::shared_ptr<WakeSignal> modifier_release_wake = nullptr)
         : engine_(engine), hud_(hud), max_samples_(max_samples), voice_commands_(voice_commands),
-          wake_(std::move(wake)), modifier_release_wake_(std::move(modifier_release_wake)),
+          idle_trim_delay_(idle_trim_delay), wake_(std::move(wake)),
+          modifier_release_wake_(std::move(modifier_release_wake)),
           mailbox_(std::make_shared<HotkeyMailbox>(wake_)), completion_wake_(completion_wake),
           on_empty_pop_(std::move(on_empty_pop)), thread_([this] { run(); }) {}
 
@@ -1137,9 +1164,10 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
             reactor.expire_timed_out();
         }
     };
+    const auto idle_trim_delay = std::chrono::milliseconds(options.idle_trim_ms);
     if (!options.hotkeys || !raw_recorder) {
         EngineActor actor(engine, nullptr, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
-                          std::move(wake), completion_wake, std::move(on_empty_pop));
+                          idle_trim_delay, std::move(wake), completion_wake, std::move(on_empty_pop));
         Daemon daemon{engine, actor};
         run_server(daemon);
         return;
@@ -1161,7 +1189,8 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
         &hud);
     auto modifier_release_wake = std::make_shared<WakeSignal>();
     EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
-                      std::move(wake), completion_wake, std::move(on_empty_pop), modifier_release_wake);
+                      idle_trim_delay, std::move(wake), completion_wake, std::move(on_empty_pop),
+                      modifier_release_wake);
     Hotkeys hotkeys(
         [mailbox = actor.mailbox(), &engine](Hotkey key) {
             switch (key) {

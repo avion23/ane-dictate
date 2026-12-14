@@ -116,12 +116,14 @@ class GatedTranscriber final : public Transcriber {
     std::atomic<bool> hold_next{false};
     std::atomic<int> calls{0};
     std::atomic<int> vocab_reloads{0};
+    std::atomic<int> trim_calls{0};
     std::chrono::milliseconds hold_timeout{400};
     WakeSignal entered;
     WakeSignal release;
 
     const char *encoder_device() const override { return "test"; }
     void set_vocab(const std::string &) override { vocab_reloads.fetch_add(1, std::memory_order_relaxed); }
+    void trim_idle_scratch() override { trim_calls.fetch_add(1, std::memory_order_acq_rel); }
 
   protected:
     std::string transcribe(const float *, size_t, Language) override {
@@ -156,6 +158,7 @@ int main() {
     opts.socket = sock_path;
     opts.language = Language::en;
     opts.hotkeys = false;
+    opts.idle_trim_ms = 40;
 
     std::thread server_thread([&] {
         serve_with_transcriber(model, opts, [&](int kq_fd, uintptr_t shut_id) {
@@ -317,6 +320,26 @@ int main() {
               "START superseded by ABORT is rejected without touching hardware recorder");
         const auto after_st = request(sock_path, "STATUS");
         check(after_st && *after_st == "OK idle", "STATUS clears abort_requested once actor handles abort");
+    }
+
+    // 4c. Idle scratch reclamation: after a TRANSCRIBE and quiet idle_trim_ms window, EngineActor trims scratch
+    //     exactly once, parks in unbounded wake_->wait() (zero repeated wakeups), and serves subsequent inference.
+    {
+        // Let any in-flight idle trim from 4b settle first, then trigger a fresh dirty -> idle cycle.
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        const int before_trims = model.trim_calls.load(std::memory_order_acquire);
+        const auto pre_trim = request(sock_path, "TRANSCRIBE " + wav_path + " en");
+        check(pre_trim && *pre_trim == "OK hello from test", "TRANSCRIBE dirties scratch before idle trim check");
+        const auto trim_dl = Clock::now() + std::chrono::milliseconds(600);
+        while (model.trim_calls.load(std::memory_order_acquire) <= before_trims && Clock::now() < trim_dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const int after_first = model.trim_calls.load(std::memory_order_acquire);
+        check(after_first == before_trims + 1, "EngineActor trimmed idle ASR scratch after quiet window");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check(model.trim_calls.load(std::memory_order_acquire) == after_first,
+              "EngineActor parks cleanly after idle scratch trim without repeated wakeups");
+        const auto post_trim = request(sock_path, "TRANSCRIBE " + wav_path + " en");
+        check(post_trim && *post_trim == "OK hello from test", "TRANSCRIBE succeeds cleanly after idle scratch trim");
     }
 
     // 5. Clean shutdown via EVFILT_USER.
