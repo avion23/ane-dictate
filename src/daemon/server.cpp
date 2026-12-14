@@ -262,6 +262,7 @@ struct LiveOutputPort {
     std::function<void()> prompt_fn;
     std::function<void(std::string_view)> type_fn;
     std::function<void(size_t)> erase_fn;
+    std::function<TextInjectionMode(size_t, std::string_view)> edit_fn;
 
     bool is_trusted() const { return trusted_fn ? trusted_fn() : accessibility_trusted(); }
 
@@ -273,20 +274,17 @@ struct LiveOutputPort {
         (void)prompt_accessibility();
     }
 
-    void type(std::string_view utf8, WakeSignal *modifier_release_wake) const {
-        if (type_fn) {
-            type_fn(utf8);
-            return;
+    TextInjectionMode edit(size_t erase_clusters, std::string_view utf8, WakeSignal *modifier_release_wake) const {
+        if (edit_fn)
+            return edit_fn(erase_clusters, utf8);
+        if (erase_fn || type_fn) {
+            if (erase_clusters > 0 && erase_fn)
+                erase_fn(erase_clusters);
+            if (!utf8.empty() && type_fn)
+                type_fn(utf8);
+            return (erase_clusters > 0 || !utf8.empty()) ? TextInjectionMode::cgevent : TextInjectionMode::none;
         }
-        type_text(utf8, modifier_release_wake);
-    }
-
-    void erase(size_t clusters, WakeSignal *modifier_release_wake) const {
-        if (erase_fn) {
-            erase_fn(clusters);
-            return;
-        }
-        erase_chars(clusters, modifier_release_wake);
+        return edit_text(erase_clusters, utf8, modifier_release_wake);
     }
 };
 
@@ -519,9 +517,16 @@ class EngineActor {
         }
     }
 
+    static constexpr uint8_t diag_emit_flags(bool ok, TextInjectionMode mode) noexcept {
+        if (!ok)
+            return 0u;
+        return static_cast<uint8_t>(1u | (mode == TextInjectionMode::ax_selected_text ? 2u : 0u));
+    }
+
     struct SpanEmit {
         size_t delta_words = 0;
         size_t erased_clusters = 0;
+        TextInjectionMode mode = TextInjectionMode::none;
         VoiceEditAction action{};
     };
 
@@ -529,19 +534,17 @@ class EngineActor {
         VoiceEditAction action = voice_cmd_.process(span, voice_commands_);
         const size_t erase_count =
             !action.erased_text.empty() ? count_composed_characters(action.erased_text) : action.erase_utf8_chars;
-        if (erase_count > 0)
-            output_.erase(erase_count, modifier_release_wake_.get());
-        if (!action.insert_text.empty())
-            output_.type(action.insert_text, modifier_release_wake_.get());
+        const TextInjectionMode mode = output_.edit(erase_count, action.insert_text, modifier_release_wake_.get());
         const size_t delta = count_words(action.insert_text, typed_words);
         typed_words += delta;
-        return {delta, erase_count, std::move(action)};
+        return {delta, erase_count, mode, std::move(action)};
     }
 
     struct EmitResult {
         bool ok = true;
         size_t delta_words = 0;
         size_t erased_clusters = 0;
+        TextInjectionMode mode = TextInjectionMode::none;
         VoiceEditAction action{};
     };
 
@@ -553,7 +556,7 @@ class EngineActor {
             // trust is granted, then recover immediately on the next 100 ms tick even during silence.
             if (untrusted_logged_) {
                 if (!output_.is_trusted())
-                    return {false, 0, 0, {}};
+                    return {false, 0, 0, TextInjectionMode::none, {}};
                 engine_.set_accessibility_trusted(true);
                 untrusted_logged_ = false;
             }
@@ -567,7 +570,7 @@ class EngineActor {
                 untyped_commits_.push_back(text);
             }
             notify_accessibility_untrusted();
-            return {false, 0, 0, {}};
+            return {false, 0, 0, TextInjectionMode::none, {}};
         }
         untrusted_logged_ = false;
         EmitResult out{};
@@ -578,10 +581,13 @@ class EngineActor {
                 SpanEmit se = apply_and_type_span(buffered, typed_words);
                 out.delta_words += se.delta_words;
                 out.erased_clusters += se.erased_clusters;
+                if (se.mode != TextInjectionMode::none)
+                    out.mode = se.mode;
                 out.action = std::move(se.action);
                 if (record_commits) {
                     engine_.record_diag(DiagKind::word_commit, clamp_i32(se.delta_words),
-                                        clamp_i32(se.erased_clusters), voice_command_name(out.action.command), 1u);
+                                        clamp_i32(se.erased_clusters), voice_command_name(out.action.command),
+                                        diag_emit_flags(true, se.mode));
                 }
             }
         }
@@ -589,10 +595,12 @@ class EngineActor {
             SpanEmit se = apply_and_type_span(text, typed_words);
             out.delta_words += se.delta_words;
             out.erased_clusters += se.erased_clusters;
+            if (se.mode != TextInjectionMode::none)
+                out.mode = se.mode;
             out.action = std::move(se.action);
             if (record_commits) {
                 engine_.record_diag(DiagKind::word_commit, clamp_i32(se.delta_words), clamp_i32(se.erased_clusters),
-                                    voice_command_name(out.action.command), 1u);
+                                    voice_command_name(out.action.command), diag_emit_flags(true, se.mode));
             }
         }
         return out;
@@ -843,7 +851,7 @@ class EngineActor {
         }
         engine_.record_diag(DiagKind::final_flush, clamp_i32(typed.delta_words),
                             clamp_i32((total_samples * 1000u) / sample_rate),
-                            voice_command_name(typed.action.command), typed.ok ? 1u : 0u);
+                            voice_command_name(typed.action.command), diag_emit_flags(typed.ok, typed.mode));
         engine_.record_diag(DiagKind::mic_stop, clamp_i32(total_samples), clamp_i32(typed_words), "live");
         // Finish physical capture teardown before publishing SessionState::idle so SessionState and CaptureState
         // never diverge; DeferredAudioClose remains active for early-return / cancel / exception unwinds.
@@ -1409,7 +1417,7 @@ void serve_for_test_live(Transcriber &transcriber, const ServeOptions &options, 
     RecorderPort port;
     port.op = std::move(on_recorder_op);
     port.wait_fn = std::move(on_wait_for);
-    LiveOutputPort out{std::move(is_trusted), std::move(on_prompt), std::move(on_type), std::move(on_erase)};
+    LiveOutputPort out{std::move(is_trusted), std::move(on_prompt), std::move(on_type), std::move(on_erase), {}};
     serve_with_port(events.get(), transcriber, opts, 0.0, std::move(wake), std::move(port), on_ready, {}, nullptr,
                     std::move(out), on_live_control);
 }

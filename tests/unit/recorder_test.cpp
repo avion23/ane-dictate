@@ -320,6 +320,131 @@ void test_composed_character_backspace_counts() {
     check(count_composed_characters(malformed) == 2, "malformed UTF-8 fallback matches well_formed() typed characters");
 }
 
+void test_ax_text_surface_injection_and_fallbacks() {
+    struct MockEditor {
+        std::u16string buf;
+        CFRange sel{0, 0};
+        bool ignore_set_text = false;  // Chromium/Electron silent no-op bug
+        bool ignore_set_range = false; // Read-only selection bug
+        bool fail_set_text = false;    // kAXErrorCannotComplete / timeout
+
+        AxTextSurface make_surface(std::string role = "AXTextArea", std::string exe = "notes") {
+            AxTextSurface s;
+            s.executable_name = std::move(exe);
+            s.role = std::move(role);
+            s.selected_text_settable = true;
+            s.selected_range_settable = true;
+            s.get_selected_range = [this]() -> std::optional<CFRange> { return sel; };
+            s.set_selected_range = [this](CFRange r) -> bool {
+                if (r.location < 0 || r.length < 0 || size_t(r.location + r.length) > buf.size())
+                    return false;
+                if (!ignore_set_range)
+                    sel = r;
+                return true;
+            };
+            s.read_utf16_range = [this](CFRange r) -> std::optional<std::u16string> {
+                if (r.location < 0 || r.length < 0 || size_t(r.location + r.length) > buf.size())
+                    return std::nullopt;
+                return buf.substr(size_t(r.location), size_t(r.length));
+            };
+            s.set_selected_text = [this](std::u16string_view ins) -> bool {
+                if (fail_set_text)
+                    return false;
+                if (ignore_set_text)
+                    return true; // returns kAXErrorSuccess without mutating!
+                buf.replace(size_t(sel.location), size_t(sel.length), ins.data(), ins.size());
+                sel = CFRangeMake(sel.location + CFIndex(ins.size()), 0);
+                return true;
+            };
+            return s;
+        }
+    };
+
+    // 1. Atomic insertion + grapheme-exact erase+replace with ZWJ family emoji + Paraguay & Germany flags + NFD accent.
+    {
+        MockEditor ed;
+        auto s = ed.make_surface("AXTextArea", "textedit");
+        const std::string prefix = "Hola Asuncio\xcc\x81n: ";
+        const std::string wrong =
+            "Wrong \xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7\xe2\x80\x8d\xf0\x9f\x91\xa6 "
+            "\xf0\x9f\x87\xb5\xf0\x9f\x87\xbe\xf0\x9f\x87\xa9\xf0\x9f\x87\xaa.";
+        check(count_composed_characters(wrong) == 11, "wrong suffix has 11 composed clusters");
+        check(try_ax_edit_surface(s, 0, prefix + wrong), "AX inserts complex Unicode text into AXTextArea");
+        check(try_ax_edit_surface(s, 11, "Right!\r\nNext line."),
+              "AX atomically erases 11 composed clusters (27 UTF-16 units) and inserts CRLF-normalized replacement");
+
+        CFStringRef res_cf =
+            CFStringCreateWithCharacters(nullptr, reinterpret_cast<const UniChar *>(ed.buf.data()), CFIndex(ed.buf.size()));
+        char utf8_out[256]{};
+        const bool ok_u8 = res_cf && CFStringGetCString(res_cf, utf8_out, sizeof(utf8_out), kCFStringEncodingUTF8);
+        if (res_cf)
+            CFRelease(res_cf);
+        check(ok_u8 && std::string(utf8_out) == prefix + "Right!\nNext line.",
+              "AX atomic erase+replace leaves exact expected UTF-8 document with normalized LF");
+    }
+
+    // 2. Chromium / Electron silent no-op bug (SetSelectedText returns kAXErrorSuccess without moving caret):
+    //    must return false AND roll back any expanded selection so CGEvent fallback runs cleanly with 0 corruption.
+    {
+        MockEditor ed;
+        auto s = ed.make_surface("AXTextArea", "code");
+        check(try_ax_edit_surface(s, 0, "Keep me"), "seed buffer before Chromium no-op simulation");
+        const CFRange orig_caret = ed.sel;
+        ed.ignore_set_text = true;
+        check(!try_ax_edit_surface(s, 0, "dropped?"),
+              "Chromium silent no-op on insert is detected via unchanged caret and triggers CGEvent fallback");
+        check(!try_ax_edit_surface(s, 4, "replacement"),
+              "Chromium silent no-op on erase+replace is detected and triggers CGEvent fallback");
+        check(ed.sel.location == orig_caret.location && ed.sel.length == 0,
+              "expanded selection is rolled back to original collapsed caret when AX SetSelectedText silently no-ops");
+    }
+
+    // 3. Partial failure on SetSelectedText (e.g. 50 ms IPC timeout) rolls back expanded selection.
+    {
+        MockEditor ed;
+        auto s = ed.make_surface("AXTextArea", "safari");
+        check(try_ax_edit_surface(s, 0, "Hello world"), "seed Safari textarea");
+        const CFRange orig_caret = ed.sel;
+        ed.fail_set_text = true;
+        check(!try_ax_edit_surface(s, 5, ""), "failed AX pure erase returns false for CGEvent fallback");
+        check(ed.sel.location == orig_caret.location && ed.sel.length == 0,
+              "failed AX pure erase restores original collapsed caret");
+    }
+
+    // 4. Terminal PTY denylist, Secure Event Input, password subrole, and single-line AXTextField newline guard.
+    {
+        MockEditor ed;
+        for (const char *term : {"terminal", "iterm2", "ghostty", "alacritty", "kitty", "wezterm-gui", "warp"}) {
+            auto s = ed.make_surface("AXTextArea", term);
+            check(!try_ax_edit_surface(s, 0, "ls -la"), "terminal PTY bypasses AXSelectedText for CGEvent keystrokes");
+        }
+        auto sec = ed.make_surface("AXTextField", "loginwindow");
+        sec.secure_input = true;
+        check(!try_ax_edit_surface(sec, 0, "secret"), "Secure Event Input bypasses AX");
+
+        auto pw = ed.make_surface("AXTextField", "safari");
+        pw.subrole = "AXSecureTextField";
+        check(!try_ax_edit_surface(pw, 0, "secret"), "AXSecureTextField subrole bypasses AX");
+
+        auto single = ed.make_surface("AXTextField", "spotlight");
+        check(try_ax_edit_surface(single, 0, "inline query"), "plain prose uses AX on single-line AXTextField");
+        check(!try_ax_edit_surface(single, 0, "\n"),
+              "newline on single-line AXTextField falls back to CGEvent key_return");
+
+        // Block-editor paragraph node boundary (caret at location 0 or fewer clusters than erase_clusters):
+        // falls back to CGEvent Backspace so kVK_Delete crosses into the previous paragraph block cleanly.
+        MockEditor block_ed;
+        auto block = block_ed.make_surface("AXTextArea", "notion");
+        check(!try_ax_edit_surface(block, 1, ""),
+              "erase at location 0 in child paragraph node falls back to CGEvent kVK_Delete");
+        check(try_ax_edit_surface(block, 0, "Hi"), "seed 2 chars in child block");
+        check(!try_ax_edit_surface(block, 3, ""),
+              "erase exceeding local AX node prefix falls back to CGEvent kVK_Delete without mutating");
+        check(block_ed.buf.size() == 2 && block_ed.sel.location == 2 && block_ed.sel.length == 0,
+              "fallback leaves child AX node untouched before CGEvent runs");
+    }
+}
+
 void test_accessibility_status_report() {
     const std::string bin = "/opt/homebrew/Cellar/ane-dictate/0.10.0/bin/ane-dictate";
     const auto s1 = format_accessibility_status(true, std::string("OK idle"), bin);
@@ -389,6 +514,7 @@ int main(int argc, char **argv) {
     test_recorder_level_callback_atomicity();
     test_hotkey_filter();
     test_composed_character_backspace_counts();
+    test_ax_text_surface_injection_and_fallbacks();
     test_accessibility_status_report();
     test_audio_file_errors_and_safety();
     {

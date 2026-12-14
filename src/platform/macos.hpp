@@ -12,6 +12,36 @@
 #include <thread>
 
 namespace dictate {
+enum class TextInjectionMode : uint8_t { none, ax_selected_text, cgevent };
+
+// Abstracted Accessibility text-control surface used by try_ax_edit_surface() so both live AXUIElement IPC and
+// deterministic unit tests exercise the exact same guard, rollback, and silent-no-op verification logic.
+struct AxTextSurface {
+    bool secure_input = false;
+    std::string executable_name; // lowercase basename of target process (e.g. "terminal", "textedit")
+    std::string role;            // e.g. "AXTextArea", "AXTextField", "AXComboBox"
+    std::string subrole;         // e.g. "AXSecureTextField", "AXSearchField"
+    bool selected_text_settable = false;
+    bool selected_range_settable = false;
+    std::function<std::optional<CFRange>()> get_selected_range;
+    std::function<bool(CFRange)> set_selected_range;
+    // Reads UTF-16 text for range (preferring kAXStringForRangeParameterizedAttribute, falling back to kAXValue).
+    std::function<std::optional<std::u16string>(CFRange)> read_utf16_range;
+    std::function<bool(std::u16string_view)> set_selected_text;
+};
+
+// Attempts an atomic erase (erase_clusters composed characters before a collapsed caret) + utf8 insertion against
+// surface, verifying post-write caret movement and rolling back selection on partial failure. Returns true iff the
+// edit was verifiably applied via AX without needing CGEvent fallback.
+bool try_ax_edit_surface(const AxTextSurface &surface, size_t erase_clusters, std::string_view utf8);
+
+// Applies an atomic edit (erasing erase_clusters composed characters before the caret and inserting utf8) at the
+// focused UI element via macOS Accessibility (AXUIElement with 50 ms IPC timeout and post-write caret verification),
+// falling back automatically to erase_chars() + type_text() synthetic CGEvent keystrokes for terminal PTYs,
+// Secure Event Input, single-line newline actions, or controls that reject or silently ignore AX writes.
+TextInjectionMode edit_text(size_t erase_clusters, std::string_view utf8,
+                            WakeSignal *modifier_release_wake = nullptr);
+
 // Types UTF-8 text at the keyboard focus as synthetic key events carrying Unicode strings; never uses the pasteboard.
 // Needs Accessibility permission, without which macOS drops the events.
 void type_text(std::string_view utf8, WakeSignal *modifier_release_wake = nullptr);

@@ -1,11 +1,14 @@
 #include "platform/macos.hpp"
 
 #include <Carbon/Carbon.h>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <dispatch/dispatch.h>
+#include <libproc.h>
 #include <mach-o/dyld.h>
 #include <memory>
 #include <pthread.h>
@@ -111,6 +114,119 @@ Owned<CFStringRef> decode(std::string_view utf8) {
     return Owned<CFStringRef>(CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(utf8.data()),
                                                       CFIndex(utf8.size()), kCFStringEncodingUTF8, false));
 }
+
+std::string cfstring_to_utf8(CFStringRef str) {
+    if (!str)
+        return {};
+    const CFIndex len = CFStringGetLength(str);
+    if (len <= 0)
+        return {};
+    const CFIndex max_bytes = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
+    std::string out(static_cast<size_t>(max_bytes), '\0');
+    CFIndex used = 0;
+    if (CFStringGetBytes(str, CFRangeMake(0, len), kCFStringEncodingUTF8, 0, false,
+                         reinterpret_cast<UInt8 *>(out.data()), max_bytes, &used) <= 0) {
+        return {};
+    }
+    out.resize(static_cast<size_t>(used));
+    return out;
+}
+
+std::u16string cfstring_to_u16(CFStringRef str) {
+    if (!str)
+        return {};
+    const CFIndex len = CFStringGetLength(str);
+    if (len <= 0)
+        return {};
+    std::u16string out(static_cast<size_t>(len), u'\0');
+    CFStringGetCharacters(str, CFRangeMake(0, len), reinterpret_cast<UniChar *>(out.data()));
+    return out;
+}
+
+Owned<CFStringRef> u16_to_cfstring(std::u16string_view u16) {
+    return Owned<CFStringRef>(
+        CFStringCreateWithCharacters(nullptr, reinterpret_cast<const UniChar *>(u16.data()), CFIndex(u16.size())));
+}
+
+std::string lowercase_basename_for_pid(pid_t pid) {
+    if (pid <= 0)
+        return {};
+    char path_buf[PROC_PIDPATHINFO_MAXSIZE]{};
+    if (proc_pidpath(pid, path_buf, sizeof(path_buf)) <= 0)
+        return {};
+    std::string_view sv(path_buf);
+    const size_t slash = sv.rfind('/');
+    if (slash != std::string_view::npos)
+        sv.remove_prefix(slash + 1);
+    std::string lower(sv);
+    for (char &c : lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return lower;
+}
+
+bool is_terminal_pty_executable(std::string_view lower_name) noexcept {
+    // Terminal emulators drive a PTY via key events; mutating AXSelectedText either fails or bypasses PTY stdin.
+    constexpr std::string_view kTerminals[] = {
+        "terminal", "iterm2", "iterm", "ghostty", "alacritty", "kitty",
+        "wezterm-gui", "wezterm", "warp", "hyper", "rio", "tabby", "contour",
+    };
+    for (const std::string_view t : kTerminals) {
+        if (lower_name == t)
+            return true;
+    }
+    return false;
+}
+
+// Normalizes CRLF and CR into Cocoa LF ('\n') so AXSelectedText inserts identical line breaks to type_text()'s Return.
+std::u16string decode_normalized_u16(std::string_view utf8) {
+    if (utf8.empty())
+        return {};
+    auto string = decode(utf8);
+    if (!string)
+        string = decode(well_formed(utf8));
+    if (!string)
+        return {};
+    const std::u16string raw = cfstring_to_u16(string.get());
+    std::u16string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == u'\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == u'\n')
+                ++i;
+            out.push_back(u'\n');
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
+// Forward-segments u16 into extended grapheme clusters (matching count_composed_characters(), including CRLF and
+// runs of Regional Indicator flags) and returns the UTF-16 start offset of each cluster.
+std::vector<size_t> composed_cluster_u16_starts(std::u16string_view u16, bool skip_leading_low_surrogate) {
+    std::vector<size_t> starts;
+    if (u16.empty())
+        return starts;
+    const auto cf = u16_to_cfstring(u16);
+    if (!cf)
+        return starts;
+    const CFIndex len = CFStringGetLength(cf.get());
+    CFIndex at = 0;
+    if (skip_leading_low_surrogate && len > 0 && CFStringIsSurrogateLowCharacter(u16[0]))
+        at = 1;
+    while (at < len) {
+        starts.push_back(static_cast<size_t>(at));
+        if (u16[static_cast<size_t>(at)] == u'\r') {
+            at += (at + 1 < len && u16[static_cast<size_t>(at + 1)] == u'\n') ? 2 : 1;
+            continue;
+        }
+        const CFRange range = CFStringGetRangeOfComposedCharactersAtIndex(cf.get(), at);
+        const CFIndex next =
+            (range.length > 0 && range.location + range.length > at) ? (range.location + range.length) : (at + 1);
+        at = next;
+    }
+    return starts;
+}
 } // namespace
 
 bool accessibility_trusted() { return AXIsProcessTrusted(); }
@@ -184,6 +300,227 @@ HotkeyFilter::Action HotkeyFilter::evaluate(EventKind kind, int64_t keycode, uin
         return Action::pass_through;
     }
     return Action::pass_through;
+}
+
+bool try_ax_edit_surface(const AxTextSurface &surface, size_t erase_clusters, std::string_view utf8) {
+    if (erase_clusters == 0 && utf8.empty())
+        return true;
+    if (surface.secure_input || is_terminal_pty_executable(surface.executable_name))
+        return false;
+    const bool editable_role =
+        surface.role == "AXTextArea" || surface.role == "AXTextField" || surface.role == "AXComboBox";
+    if (!editable_role || surface.subrole == "AXSecureTextField")
+        return false;
+    if (!surface.selected_text_settable || !surface.get_selected_range || !surface.set_selected_text)
+        return false;
+
+    const std::u16string insert_u16 = decode_normalized_u16(utf8);
+    if (!utf8.empty() && insert_u16.empty())
+        return false; // solely invalid UTF-8 bytes: let type_text() log and handle cleanly
+    // Single-line AXTextField / AXComboBox controls use Return for form actions; keep newline handling on CGEvent.
+    if (surface.role != "AXTextArea" && insert_u16.find(u'\n') != std::u16string::npos)
+        return false;
+
+    const auto before_opt = surface.get_selected_range();
+    if (!before_opt || before_opt->location < 0 || before_opt->length < 0)
+        return false;
+    const CFRange before_sel = *before_opt;
+
+    CFRange target_sel = before_sel;
+    bool expanded_selection = false;
+    if (erase_clusters > 0) {
+        // Never expand backwards from a non-collapsed user selection, and fall back to CGEvent Backspace when the
+        // focused AX node holds fewer than erase_clusters characters before the caret (e.g. block-based editors
+        // creating a child paragraph AX node at location == 0 after a newline, where kVK_Delete merges blocks).
+        if (before_sel.length != 0 || before_sel.location <= 0 || !surface.selected_range_settable ||
+            !surface.set_selected_range || !surface.read_utf16_range) {
+            return false;
+        }
+        const size_t caret = static_cast<size_t>(before_sel.location);
+        size_t win_len = std::min<size_t>(caret, std::max<size_t>(erase_clusters * 16u, 256u));
+        std::vector<size_t> starts;
+        size_t win_start = caret - win_len;
+        for (int pass = 0; pass < 2; ++pass) {
+            win_start = caret - win_len;
+            const auto prefix_opt =
+                surface.read_utf16_range(CFRangeMake(static_cast<CFIndex>(win_start), static_cast<CFIndex>(win_len)));
+            if (!prefix_opt || prefix_opt->size() != win_len)
+                return false;
+            starts = composed_cluster_u16_starts(*prefix_opt, /*skip_leading_low_surrogate=*/win_start > 0);
+            if (starts.size() >= erase_clusters || win_start == 0)
+                break;
+            win_len = std::min<size_t>(caret, std::max<size_t>(erase_clusters * 32u + 256u, win_len * 4u));
+        }
+        if (starts.size() < erase_clusters)
+            return false;
+        const size_t local_off = starts[starts.size() - erase_clusters];
+        const CFIndex del_loc = static_cast<CFIndex>(win_start + local_off);
+        target_sel = CFRangeMake(del_loc, before_sel.location - del_loc);
+        if (target_sel.length <= 0 || !surface.set_selected_range(target_sel))
+            return false;
+        const auto mid_opt = surface.get_selected_range();
+        if (!mid_opt || mid_opt->location != target_sel.location || mid_opt->length != target_sel.length) {
+            (void)surface.set_selected_range(before_sel);
+            return false;
+        }
+        expanded_selection = true;
+    }
+
+    if (target_sel.length == 0 && insert_u16.empty())
+        return true;
+
+    if (!surface.set_selected_text(insert_u16)) {
+        if (expanded_selection)
+            (void)surface.set_selected_range(before_sel);
+        return false;
+    }
+
+    // Verify the target app actually applied the edit (catches Chromium/Electron stubs returning kAXErrorSuccess
+    // without mutating DOM/editor state).
+    const auto after_opt = surface.get_selected_range();
+    if (!after_opt || after_opt->location < 0 || after_opt->length < 0) {
+        return true; // write succeeded; control tore down or committed focus after edit
+    }
+    const CFRange after_sel = *after_opt;
+    if (insert_u16.empty()) {
+        // Pure erase of target_sel (length > 0): selection must collapse rather than staying selected unchanged.
+        if (after_sel.location == target_sel.location && after_sel.length == target_sel.length) {
+            if (expanded_selection)
+                (void)surface.set_selected_range(before_sel);
+            return false;
+        }
+        return true;
+    }
+    if (target_sel.length == 0 && after_sel.location == target_sel.location && after_sel.length == 0) {
+        // Non-empty insertion at collapsed caret failed to advance the caret by even 1 UTF-16 unit -> silent no-op.
+        return false;
+    }
+    if (target_sel.length > 0 && after_sel.location == target_sel.location && after_sel.length == target_sel.length) {
+        if (expanded_selection)
+            (void)surface.set_selected_range(before_sel);
+        return false;
+    }
+    return true;
+}
+
+namespace {
+bool try_ax_edit_focused(size_t erase_clusters, std::string_view utf8) {
+    if (IsSecureEventInputEnabled())
+        return false;
+    const Owned<AXUIElementRef> sys(AXUIElementCreateSystemWide());
+    if (!sys)
+        return false;
+    (void)AXUIElementSetMessagingTimeout(sys.get(), 0.05f);
+
+    CFTypeRef focused_raw = nullptr;
+    if (AXUIElementCopyAttributeValue(sys.get(), kAXFocusedUIElementAttribute, &focused_raw) != kAXErrorSuccess ||
+        !focused_raw) {
+        return false;
+    }
+    const Owned<CFTypeRef> focused_owner(focused_raw);
+    if (CFGetTypeID(focused_raw) != AXUIElementGetTypeID())
+        return false;
+    const auto focused = reinterpret_cast<AXUIElementRef>(const_cast<void *>(focused_raw));
+    (void)AXUIElementSetMessagingTimeout(focused, 0.05f);
+
+    pid_t target_pid = 0;
+    (void)AXUIElementGetPid(focused, &target_pid);
+
+    auto copy_string_attr = [&](CFStringRef attr) -> std::string {
+        CFTypeRef val = nullptr;
+        if (AXUIElementCopyAttributeValue(focused, attr, &val) != kAXErrorSuccess || !val)
+            return {};
+        const Owned<CFTypeRef> guard(val);
+        return CFGetTypeID(val) == CFStringGetTypeID() ? cfstring_to_utf8(static_cast<CFStringRef>(val))
+                                                       : std::string{};
+    };
+
+    Boolean text_settable = false;
+    (void)AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute, &text_settable);
+    Boolean range_settable = false;
+    (void)AXUIElementIsAttributeSettable(focused, kAXSelectedTextRangeAttribute, &range_settable);
+
+    AxTextSurface surface;
+    surface.secure_input = false;
+    surface.executable_name = lowercase_basename_for_pid(target_pid);
+    surface.role = copy_string_attr(kAXRoleAttribute);
+    surface.subrole = copy_string_attr(kAXSubroleAttribute);
+    surface.selected_text_settable = text_settable != 0;
+    surface.selected_range_settable = range_settable != 0;
+
+    surface.get_selected_range = [focused]() -> std::optional<CFRange> {
+        CFTypeRef val = nullptr;
+        if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &val) != kAXErrorSuccess || !val)
+            return std::nullopt;
+        const Owned<CFTypeRef> guard(val);
+        if (CFGetTypeID(val) != AXValueGetTypeID())
+            return std::nullopt;
+        CFRange range{};
+        if (!AXValueGetValue(static_cast<AXValueRef>(val), kAXValueTypeCFRange, &range))
+            return std::nullopt;
+        return range;
+    };
+
+    surface.set_selected_range = [focused](CFRange range) -> bool {
+        const Owned<AXValueRef> val(AXValueCreate(kAXValueTypeCFRange, &range));
+        if (!val)
+            return false;
+        return AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute, val.get()) == kAXErrorSuccess;
+    };
+
+    surface.read_utf16_range = [focused](CFRange range) -> std::optional<std::u16string> {
+        if (range.location < 0 || range.length < 0)
+            return std::nullopt;
+        if (const Owned<AXValueRef> param{AXValueCreate(kAXValueTypeCFRange, &range)}) {
+            CFTypeRef sub = nullptr;
+            if (AXUIElementCopyParameterizedAttributeValue(focused, kAXStringForRangeParameterizedAttribute,
+                                                           param.get(), &sub) == kAXErrorSuccess &&
+                sub) {
+                const Owned<CFTypeRef> guard(sub);
+                if (CFGetTypeID(sub) == CFStringGetTypeID())
+                    return cfstring_to_u16(static_cast<CFStringRef>(sub));
+            }
+        }
+        // Fallback for controls implementing kAXValueAttribute without parameterized range queries.
+        constexpr CFIndex kMaxFullValueRead = 65536;
+        if (range.location + range.length > kMaxFullValueRead)
+            return std::nullopt;
+        CFTypeRef full = nullptr;
+        if (AXUIElementCopyAttributeValue(focused, kAXValueAttribute, &full) != kAXErrorSuccess || !full)
+            return std::nullopt;
+        const Owned<CFTypeRef> guard(full);
+        if (CFGetTypeID(full) != CFStringGetTypeID())
+            return std::nullopt;
+        const auto str = static_cast<CFStringRef>(full);
+        if (CFStringGetLength(str) < range.location + range.length)
+            return std::nullopt;
+        std::u16string out(static_cast<size_t>(range.length), u'\0');
+        if (range.length > 0)
+            CFStringGetCharacters(str, range, reinterpret_cast<UniChar *>(out.data()));
+        return out;
+    };
+
+    surface.set_selected_text = [focused](std::u16string_view u16) -> bool {
+        const auto cf = u16_to_cfstring(u16);
+        if (!cf)
+            return false;
+        return AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute, cf.get()) == kAXErrorSuccess;
+    };
+
+    return try_ax_edit_surface(surface, erase_clusters, utf8);
+}
+} // namespace
+
+TextInjectionMode edit_text(size_t erase_clusters, std::string_view utf8, WakeSignal *modifier_release_wake) {
+    if (erase_clusters == 0 && utf8.empty())
+        return TextInjectionMode::none;
+    if (try_ax_edit_focused(erase_clusters, utf8))
+        return TextInjectionMode::ax_selected_text;
+    if (erase_clusters > 0)
+        erase_chars(erase_clusters, modifier_release_wake);
+    if (!utf8.empty())
+        type_text(utf8, modifier_release_wake);
+    return TextInjectionMode::cgevent;
 }
 
 void type_text(std::string_view utf8, WakeSignal *modifier_release_wake) {
