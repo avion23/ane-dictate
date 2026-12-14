@@ -298,6 +298,25 @@ def test_eval_compare_eternal_laws_missing_metrics_protected_slices_and_symmetry
     rep_prot = eval_compare.compare_scored_items(clean_a + sev_a, clean_b + sev_b, n_resamples=400)
     assert rep_prot["gate"]["passed"] is False
     assert rep_prot["gate"]["protected_slices_ok"] is False
+    assert any("regressed" in reason for reason in rep_prot["gate"]["failure_reasons"])
+
+    # 2b. Underpowered protected slice with non-positive delta (delta <= 0, upper BCa bound >= margin)
+    # still fails TOST non-inferiority, but never falsely reports 'regressed'.
+    under_a = [
+        {"id": "u0", "category": "snr_m5db", "ref": "one two three four", "hyp": "one two bad bad"},
+        {"id": "u1", "category": "snr_m5db", "ref": "one two three four", "hyp": "one two three four"},
+        {"id": "u2", "category": "snr_m5db", "ref": "one two three four", "hyp": "one two three bad"},
+    ]
+    under_b = [
+        {"id": "u0", "category": "snr_m5db", "ref": "one two three four", "hyp": "one two three four"},
+        {"id": "u1", "category": "snr_m5db", "ref": "one two three four", "hyp": "one two three bad"},
+        {"id": "u2", "category": "snr_m5db", "ref": "one two three four", "hyp": "one two three bad"},
+    ]
+    rep_under = eval_compare.compare_scored_items(under_a, under_b, max_norm_wer_margin_pct=0.50, n_resamples=400)
+    assert rep_under["metrics"]["norm_wer_pct"]["delta"] < 0.0
+    assert rep_under["gate"]["protected_slices_ok"] is False
+    prot_reasons = [r for r in rep_under["gate"]["failure_reasons"] if "protected" in r]
+    assert prot_reasons and all("regressed" not in r and "TOST non-inferiority uncertified" in r for r in prot_reasons)
 
     # 3. Missing candidate calibration ECE, ECE regression, or punct regression fails gate.
     confs_a = [

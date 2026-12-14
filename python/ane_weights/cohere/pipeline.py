@@ -772,13 +772,24 @@ def _audit_cohere_mlmodelc_stage(
                 verified_linear_weight_vars.add(w_var)
                 tier_counts[tier.value] += 1
 
+            def is_dynamic_var(v_name: str | None) -> bool:
+                return bool(v_name) and (
+                    v_name in params or (v_name in vars_by_name and vars_by_name[v_name][0] != "const")
+                )
+
             # Verify SwiGLU down-projection intermediate gauge (`u * 1/16` -> `mid` -> `down`).
             for ff_tag in ("ff1", "ff2"):
                 ug_name = f"l{l_idx}_{ff_tag}_u_gauge"
                 mid_name = f"l{l_idx}_{ff_tag}_mid"
                 down_name = f"l{l_idx}_{ff_tag}_down"
-                has_ug = ug_name in ops_by_name and mid_name in ops_by_name
-                if not has_ug:
+                has_ug_op = ug_name in ops_by_name
+                has_mid_op = mid_name in ops_by_name
+                if has_ug_op != has_mid_op:
+                    raise ValueError(
+                        f"{mlmodelc_dir.name}: SwiGLU {down_name} has partial gauge chain "
+                        f"({ug_name}={has_ug_op}, {mid_name}={has_mid_op})"
+                    )
+                if not has_ug_op:
                     if not allow_legacy_ungauged:
                         raise ValueError(
                             f"{mlmodelc_dir.name}: SwiGLU {down_name} missing input gauge {ug_name}/{mid_name} "
@@ -791,18 +802,28 @@ def _audit_cohere_mlmodelc_stage(
                     raise ValueError(f"{mlmodelc_dir.name}: {mid_name} must be mul, got {ops_by_name[mid_name][0]!r}")
                 ug_args = mil_arg_vars(ops_by_name[ug_name][2])
                 ug_scale: float | None = None
+                ug_scale_key: str | None = None
                 for arg_k in ("y", "x"):
                     cand_v = ug_args.get(arg_k)
                     if cand_v in vars_by_name and vars_by_name[cand_v][0] == "const":
                         ug_scale = check_scalar_const(cand_v, f"{ug_name}.{arg_k}")
+                        ug_scale_key = arg_k
                         break
-                if ug_scale is None or abs(ug_scale - expected_inv_gauge) > 1e-7:
+                if ug_scale is None or ug_scale_key is None or abs(ug_scale - expected_inv_gauge) > 1e-7:
                     raise ValueError(
                         f"{mlmodelc_dir.name}: {ug_name} input gauge={ug_scale}, expected {expected_inv_gauge:g}"
                     )
+                ug_act_var = ug_args.get("x" if ug_scale_key == "y" else "y")
+                if not is_dynamic_var(ug_act_var):
+                    raise ValueError(f"{mlmodelc_dir.name}: {ug_name} missing dynamic activation input")
                 mid_args = mil_arg_vars(ops_by_name[mid_name][2])
-                if ops_by_name[ug_name][1] not in (mid_args.get("x"), mid_args.get("y")):
+                ug_out_var = ops_by_name[ug_name][1]
+                mid_x, mid_y = mid_args.get("x"), mid_args.get("y")
+                if ug_out_var not in (mid_x, mid_y):
                     raise ValueError(f"{mlmodelc_dir.name}: {mid_name} does not consume {ug_name}")
+                mid_gate_var = mid_y if mid_x == ug_out_var else mid_x
+                if mid_gate_var == ug_out_var or not is_dynamic_var(mid_gate_var):
+                    raise ValueError(f"{mlmodelc_dir.name}: {mid_name} missing dynamic gate input")
                 down_args = mil_arg_vars(ops_by_name[down_name][2])
                 if down_args.get("x") != ops_by_name[mid_name][1]:
                     raise ValueError(f"{mlmodelc_dir.name}: {down_name} does not consume {mid_name}")
@@ -813,6 +834,8 @@ def _audit_cohere_mlmodelc_stage(
             if dw_name not in ops_by_name or ops_by_name[dw_name][0] != "conv":
                 raise ValueError(f"{mlmodelc_dir.name}: missing depthwise conv op {dw_name}")
             dw_args = mil_arg_vars(ops_by_name[dw_name][2])
+            if not is_dynamic_var(dw_args.get("x")):
+                raise ValueError(f"{mlmodelc_dir.name}: {dw_name} missing dynamic activation input")
             dw_w_var = dw_args.get("weight", "")
             if dw_w_var not in vars_by_name or vars_by_name[dw_w_var][0] != "const":
                 raise ValueError(
@@ -876,6 +899,18 @@ def _audit_cohere_mlmodelc_stage(
                 raise ValueError(f"{mlmodelc_dir.name}: missing softmax op {probs_name}")
             if mil_arg_vars(ops_by_name[probs_name][2]).get("x") != ops_by_name[scores_name][1]:
                 raise ValueError(f"{mlmodelc_dir.name}: {probs_name} does not consume {scores_name}")
+
+        n_stage_layers = layer_end - layer_start
+        if swiglu_gauged_ops not in (0, 2 * n_stage_layers):
+            raise ValueError(
+                f"{mlmodelc_dir.name}: mixed SwiGLU gauge basis across stage layers "
+                f"(gauged={swiglu_gauged_ops}, expected 0 or {2 * n_stage_layers})"
+            )
+        if pw2_gauged_ops not in (0, n_stage_layers):
+            raise ValueError(
+                f"{mlmodelc_dir.name}: mixed Conformer pw2 gauge basis across stage layers "
+                f"(gauged={pw2_gauged_ops}, expected 0 or {n_stage_layers})"
+            )
 
         if is_last_stage:
             check_rmsnorm("enc_final_norm")
@@ -1118,6 +1153,7 @@ def verify_cohere_bundle(
     stage_reports: dict[str, dict[str, Any]] = {}
     stage_bytes_by_bucket: dict[int, list[int]] = {}
     bucket_op_tiers: dict[int, dict[str, PrecisionTier]] = {}
+    gauge_basis_by_stage: dict[str, tuple[bool, bool]] = {}
     all_stage_dirs: list[Path] = []
 
     for cap, stage_list in stages_by_bucket.items():
@@ -1136,8 +1172,14 @@ def verify_cohere_bundle(
             )
             merged_tiers.update(s_rep["op_tiers"])
             stage_bytes_by_bucket[cap].append(int(s_rep["size_bytes"]))
+            gauge_basis_by_stage[s_dir.name] = (
+                int(s_rep["swiglu_gauged_ops"]) > 0,
+                int(s_rep["pw2_gauged_ops"]) > 0,
+            )
             stage_reports[s_dir.name] = {k: v for k, v in s_rep.items() if k != "op_tiers"}
         bucket_op_tiers[cap] = merged_tiers
+    if len(set(gauge_basis_by_stage.values())) > 1:
+        raise ValueError(f"{bundle_path}: mixed gauge basis across bundle stages: {gauge_basis_by_stage}")
     rss.mark("mlmodelc_verified")
 
     # Cross-bucket quantization parity check.
@@ -1467,6 +1509,16 @@ def run_cohere_pipeline(
     dry_run: bool = False,
     allow_derived_source: bool = False,
     allow_missing_fp8_scales: bool = False,
+    gptq_w4: bool = False,
+    calib_dir: Path | None = None,
+    calib_clips: Sequence[Path] | None = None,
+    gptq_damp_rel: float = 1e-2,
+    gptq_block_cols: int = 64,
+    gptq_max_frames_per_clip: int = 112,
+    gptq_actorder: bool = True,
+    gptq_moment: str = "uncentered",
+    gptq_bias_correction: bool = False,
+    gptq_compute_rtn_baseline: bool = True,
     eval_stream_bin: Path | None = None,
     bench_bin: Path | None = None,
     baseline_quality_json: Path | None = None,
@@ -1482,6 +1534,21 @@ def run_cohere_pipeline(
         raise ValueError("--baseline-quality-json requires --eval-stream")
     if baseline_bench_json is not None and bench_bin is None:
         raise ValueError("--baseline-bench-json requires --bench-bin")
+    if gptq_w4:
+        if precision != "q4":
+            raise ValueError(f"--gptq-w4 requires precision='q4', got {precision!r}")
+        if calib_dir is None and not calib_clips:
+            raise FileNotFoundError("Calibration corpus required for --gptq-w4 (pass --calib-dir or --calib-clips)")
+        if gptq_moment not in ("uncentered", "centered"):
+            raise ValueError(f"--gptq-moment must be 'uncentered' or 'centered', got {gptq_moment!r}")
+        if gptq_moment == "centered" and not gptq_bias_correction:
+            raise ValueError("--gptq-moment centered requires --gptq-bias-correction")
+        if isinstance(gptq_damp_rel, bool) or not math.isfinite(gptq_damp_rel) or gptq_damp_rel <= 0.0:
+            raise ValueError(f"--gptq-damp-rel must be finite and > 0, got {gptq_damp_rel!r}")
+        if isinstance(gptq_block_cols, bool) or gptq_block_cols <= 0:
+            raise ValueError(f"--gptq-block-cols must be > 0, got {gptq_block_cols!r}")
+        if isinstance(gptq_max_frames_per_clip, bool) or gptq_max_frames_per_clip <= 0:
+            raise ValueError(f"--gptq-max-frames-per-clip must be > 0, got {gptq_max_frames_per_clip!r}")
 
     t_start = time.time()
     rss = _RssStageTracker(tag="cohere-pipeline", t_start=t_start)
@@ -1510,6 +1577,7 @@ def run_cohere_pipeline(
         "target_out_dir": str(resolved_out),
         "precision": precision,
         "buckets": list(buckets),
+        "gptq_w4": bool(gptq_w4),
         "dry_run": dry_run,
         "promoted": False,
     }
@@ -1592,11 +1660,27 @@ def run_cohere_pipeline(
         resolved_out.parent.mkdir(parents=True, exist_ok=True)
         staging_parent = Path(tempfile.mkdtemp(prefix=f"cohere_pipe_{os.getpid()}_", dir=str(resolved_out.parent)))
         staging_bundle = staging_parent / f"coreml_{precision}"
+        export_kwargs: dict[str, Any] = {
+            "precision": precision,
+            "buckets": buckets,
+        }
+        if gptq_w4:
+            export_kwargs.update(
+                gptq_w4=True,
+                calib_dir=calib_dir,
+                calib_clips=tuple(calib_clips) if calib_clips is not None else None,
+                gptq_damp_rel=gptq_damp_rel,
+                gptq_block_cols=gptq_block_cols,
+                gptq_max_frames_per_clip=gptq_max_frames_per_clip,
+                gptq_actorder=gptq_actorder,
+                gptq_moment_mode=exporter.GptqMomentMode(gptq_moment),
+                gptq_bias_correction=gptq_bias_correction,
+                gptq_compute_rtn_baseline=gptq_compute_rtn_baseline,
+            )
         export_report = exporter.export_cohere_bundle(
             model_dir,
             staging_bundle,
-            precision=precision,
-            buckets=buckets,
+            **export_kwargs,
         )
         if (
             resolve_stock_safetensors_path(model_dir) != audit.checkpoint
@@ -1720,6 +1804,63 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Explicitly allow running without fp8_scales.safetensors (skips fp8 MAC law checks).",
     )
+    parser.add_argument(
+        "--gptq-w4",
+        action="store_true",
+        help="Opt-in Sigma_X-GPTQ W4 quantization for W4_LUT body ops using activation Hessian calibration.",
+    )
+    parser.add_argument(
+        "--calib-dir",
+        type=Path,
+        default=None,
+        help="Directory or manifest.json of WAV calibration clips (required with --gptq-w4 unless --calib-clips).",
+    )
+    parser.add_argument(
+        "--calib-clips",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="Explicit WAV calibration clip path(s) for --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-damp-rel",
+        type=float,
+        default=1e-2,
+        help="Relative diagonal damping for Cholesky Hessian inversion in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-block-cols",
+        type=int,
+        default=64,
+        help="Column block size for --gptq-w4 Cholesky error compensation.",
+    )
+    parser.add_argument(
+        "--gptq-max-frames-per-clip",
+        type=int,
+        default=112,
+        help="Max encoder frames per calibration chunk in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--no-gptq-actorder",
+        action="store_true",
+        help="Disable descending-Hessian-diagonal column ordering (actorder) in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-moment",
+        choices=("uncentered", "centered"),
+        default="uncentered",
+        help="Activation second-moment matrix for --gptq-w4 (default: uncentered).",
+    )
+    parser.add_argument(
+        "--gptq-bias-correction",
+        action="store_true",
+        help="Apply LS bias correction b_hat = b + (W - W_q) @ mu (required for --gptq-moment centered).",
+    )
+    parser.add_argument(
+        "--gptq-skip-rtn-diag",
+        action="store_true",
+        help="Skip diagnostic RTN k-means baseline pass during --gptq-w4.",
+    )
     parser.add_argument("--eval-stream", type=Path, default=None, help="Optional eval-stream binary for quality gate.")
     parser.add_argument("--bench-bin", type=Path, default=None, help="Optional ane-dictate binary for latency gate.")
     parser.add_argument(
@@ -1830,6 +1971,16 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         dry_run=bool(args.dry_run),
         allow_derived_source=bool(args.allow_derived_source),
         allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),
+        gptq_w4=bool(getattr(args, "gptq_w4", False)),
+        calib_dir=getattr(args, "calib_dir", None),
+        calib_clips=tuple(args.calib_clips) if getattr(args, "calib_clips", None) else None,
+        gptq_damp_rel=float(getattr(args, "gptq_damp_rel", 1e-2)),
+        gptq_block_cols=int(getattr(args, "gptq_block_cols", 64)),
+        gptq_max_frames_per_clip=int(getattr(args, "gptq_max_frames_per_clip", 112)),
+        gptq_actorder=not bool(getattr(args, "no_gptq_actorder", False)),
+        gptq_moment=str(getattr(args, "gptq_moment", "uncentered")),
+        gptq_bias_correction=bool(getattr(args, "gptq_bias_correction", False)),
+        gptq_compute_rtn_baseline=not bool(getattr(args, "gptq_skip_rtn_diag", False)),
         eval_stream_bin=args.eval_stream,
         bench_bin=args.bench_bin,
         baseline_quality_json=args.baseline_quality_json,

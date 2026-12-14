@@ -236,10 +236,12 @@ def test_prepare_hf_artifacts_and_apache2_model_card_cli(tmp_path: Path) -> None
     assert "`coreml_q8/`" in card
     assert "`coreml_q4/`" in card
     assert "`nano/coreml_q4/`" in card
-    assert "4.46%" in card and "5.07%" in card and "6.38%" in card
-    assert "64.85 ms" in card and "2.4x" in card
-    assert "221.2 ms" in card and "26.5x" in card
-    assert "6.07%" in card and "-7.23 pp" in card
+    assert "5,583 / 5,583" in card and "2,312 / 2,312" in card
+    assert "SWIGLU_DOWN_GAUGE = 16.0" in card and "PW2_DOWN_GAUGE = 4.0" in card
+    assert "4.30%" in card and "5.07%" in card and "6.38%" in card
+    assert "4.81%" in card and "4.83%" in card
+    assert "46.75 ms" in card and "131.95 ms" in card
+    assert "149.98 ms" in card and "39.0x" in card
     assert "ane-dictate download --model cohere" in card
     assert "ane-dictate download --model cohere-q4" in card
     assert "ane-dictate download --model cohere-nano" in card

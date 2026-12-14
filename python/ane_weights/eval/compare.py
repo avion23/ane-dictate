@@ -253,6 +253,23 @@ def _evaluate_protected_slice(
     }
 
 
+def _format_protected_slice_failure(
+    slice_desc: str,
+    boot_s: dict[str, Any],
+    s_gate: dict[str, Any],
+) -> str:
+    """Distinguishes genuine point-estimate regressions (delta > 0) from underpowered TOST upper bounds."""
+    delta = boot_s.get("delta")
+    bound = s_gate.get("confidence_bound")
+    margin = s_gate.get("margin")
+    if not isinstance(delta, bool) and isinstance(delta, (int, float)) and math.isfinite(delta) and float(delta) <= 0.0:
+        return (
+            f"{slice_desc} TOST non-inferiority uncertified "
+            f"(delta={float(delta):+.4f}, upper_bound={bound}, margin={margin})"
+        )
+    return f"{slice_desc} regressed (delta={delta}, upper_bound={bound}, margin={margin})"
+
+
 def compare_scored_items(
     items_a: list[dict[str, Any]],
     items_b: list[dict[str, Any]],
@@ -475,7 +492,7 @@ def compare_scored_items(
             protected_results[cat] = s_gate
             if not s_ok:
                 protected_ok = False
-                failure_reasons.append(f"protected slice {cat!r} regressed (delta={boot_c['delta']})")
+                failure_reasons.append(_format_protected_slice_failure(f"protected slice {cat!r}", boot_c, s_gate))
         slices_raw.append(
             {
                 "slice": cat,
@@ -515,7 +532,9 @@ def compare_scored_items(
         protected_results["severe_noise"] = s_gate
         if not s_ok:
             protected_ok = False
-            failure_reasons.append(f"protected slice 'severe_noise' regressed (delta={boot_sev['delta']})")
+            failure_reasons.append(
+                _format_protected_slice_failure("protected slice 'severe_noise'", boot_sev, s_gate)
+            )
 
     # Per-language protected slice checks for all explicit non-English/non-auto languages.
     lang_names = sorted({am.resolve_item_language(r).lower() for r in sp_a} - {"en", "auto"})
@@ -536,7 +555,9 @@ def compare_scored_items(
         protected_results[s_key] = s_gate
         if not s_ok:
             protected_ok = False
-            failure_reasons.append(f"protected language slice {lg!r} regressed (delta={boot_l['delta']})")
+            failure_reasons.append(
+                _format_protected_slice_failure(f"protected language slice {lg!r}", boot_l, s_gate)
+            )
 
     bh_q = st.benjamini_hochberg_fdr(slice_pvals)
     holm_p = st.holm_bonferroni(slice_pvals)
