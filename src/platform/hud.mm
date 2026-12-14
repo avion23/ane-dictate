@@ -133,6 +133,9 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     NSFont *live_font = nil;
     id<NSObject> activity = nil;
     id<NSObject> display_observer = nil;
+    id<NSObject> screen_observer = nil;
+    id<NSObject> sleep_observer = nil;
+    std::function<void()> on_sleep;
     dispatch_source_t meter_timer = nil;
     bool meter_running = false; // main thread only
     bool reduce_motion = false; // main thread only, refreshed via NSWorkspace observer
@@ -319,6 +322,16 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         const CGFloat x = std::floor(vis.origin.x + (vis.size.width - pill_width) * 0.5);
         const CGFloat y = std::floor(safe_top - pill_height - 14.0);
         return NSMakePoint(x, y);
+    }
+
+    void reanchor_screen() {
+        if (closed.load() || !panel)
+            return;
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (locked_screen && ![screens containsObject:locked_screen])
+            locked_screen = nil;
+        if (current_state != HudState::hidden)
+            [panel setFrameOrigin:origin_for_pill()];
     }
 
     // The live words: the line fits, or is pinned to its right edge with the older words dissolving on the left (no "..." snapping).
@@ -757,6 +770,30 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
                         }
                     }];
 
+        state_->screen_observer = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *) {
+                        @autoreleasepool {
+                            if (auto s = weak_state.lock())
+                                s->reanchor_screen();
+                        }
+                    }];
+
+        state_->sleep_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceWillSleepNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *) {
+                        @autoreleasepool {
+                            if (auto s = weak_state.lock()) {
+                                if (!s->closed.load() && s->on_sleep)
+                                    s->on_sleep();
+                            }
+                        }
+                    }];
+
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         if (timer) {
             dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, meter_frame_ns, 2ULL * 1000ULL * 1000ULL);
@@ -782,6 +819,15 @@ Hud::~Hud() {
             [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:state_->display_observer];
             state_->display_observer = nil;
         }
+        if (state_->screen_observer) {
+            [[NSNotificationCenter defaultCenter] removeObserver:state_->screen_observer];
+            state_->screen_observer = nil;
+        }
+        if (state_->sleep_observer) {
+            [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:state_->sleep_observer];
+            state_->sleep_observer = nil;
+        }
+        state_->on_sleep = nullptr;
         if (state_->content)
             state_->content.onAppearanceChange = nil;
         if (state_->meter_timer) {
@@ -891,6 +937,21 @@ void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
 void Hud::set_decidedness(float decidedness) noexcept DICTATE_NONBLOCKING {
     if (raw_state_)
         raw_state_->decidedness.store(decidedness, std::memory_order_relaxed);
+}
+
+void Hud::set_sleep_callback(std::function<void()> on_sleep) {
+    auto s = state_;
+    if (pthread_main_np() != 0) {
+        if (!s->closed.load())
+            s->on_sleep = std::move(on_sleep);
+        return;
+    }
+    auto *fn_ptr = new std::function<void()>(std::move(on_sleep));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        std::unique_ptr<std::function<void()>> owned(fn_ptr);
+        if (!s->closed.load())
+            s->on_sleep = std::move(*owned);
+    });
 }
 
 void Hud::set_session_active(bool active) {

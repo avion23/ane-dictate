@@ -389,7 +389,7 @@ struct Engine {
     }
 };
 
-enum class HotkeyRequest : uint8_t { none, toggle, cancel, quit };
+enum class HotkeyRequest : uint8_t { none, toggle, cancel, system_sleep, quit };
 
 // Lock-free priority mailbox shared via shared_ptr between hotkey callbacks and EngineActor.
 // Overflow coalesces by priority (`none < toggle < cancel < quit`) rather than blocking.
@@ -477,6 +477,8 @@ class EngineActor {
     size_t untyped_bytes_ = 0;                   // actor thread only
     std::vector<std::string> untyped_commits_{}; // actor thread only
     size_t socket_start_dropped_ = 0;            // actor thread only
+    size_t socket_last_recoveries_ = 0;          // actor thread only
+    bool socket_route_grace_ = true;             // actor thread only
     VoiceCommandProcessor voice_cmd_;            // actor thread only
     std::shared_ptr<WakeSignal> wake_;
     std::shared_ptr<WakeSignal> modifier_release_wake_;
@@ -645,6 +647,8 @@ class EngineActor {
                 if (fx.start_socket) {
                     socket_start_dropped_ = engine_.recorder.dropped_samples();
                     engine_.recorder.start(SampleWindow::Mode::unbounded);
+                    socket_last_recoveries_ = engine_.recorder.recovery_count();
+                    socket_route_grace_ = true;
                     engine_.record_diag(DiagKind::mic_start, clamp_i32(sample_rate), 0, "socket");
                 }
             } catch (...) {
@@ -659,12 +663,7 @@ class EngineActor {
             if (!fx.accepted)
                 throw std::runtime_error(std::string(fx.error));
             const auto samples = fx.stop_socket ? engine_.recorder.stop() : std::vector<float>{};
-            const size_t cur_dropped = engine_.recorder.dropped_samples();
-            if (cur_dropped > socket_start_dropped_) {
-                engine_.record_diag(DiagKind::mic_drop, clamp_i32(cur_dropped - socket_start_dropped_),
-                                    clamp_i32(cur_dropped), "spsc_ring");
-                socket_start_dropped_ = cur_dropped;
-            }
+            (void)record_audio_health(socket_start_dropped_, socket_last_recoveries_);
             const bool silent = is_silent(samples);
             engine_.record_diag(DiagKind::mic_stop, clamp_i32(samples.size()), silent ? 1 : 0, "socket");
             if (silent) {
@@ -782,13 +781,19 @@ class EngineActor {
         std::fputs("ane-dictate: live dictation cancelled\n", stderr);
     }
 
+    void cancel_on_mailbox_request(HotkeyRequest req) {
+        if (req == HotkeyRequest::system_sleep) {
+            engine_.record_diag(DiagKind::warning, clamp_i32(engine_.recorder.drain()), 0, "system_sleep");
+            std::fputs("ane-dictate: system going to sleep; cancelling live dictation\n", stderr);
+        }
+        cancel();
+    }
+
     void finish(LiveStream &stream, size_t typed_words, size_t &last_dropped, size_t &last_recoveries) {
         if (handle_pending_abort())
             return;
-        if (mailbox_->cancelled()) {
-            (void)mailbox_->take_pending();
-            return cancel();
-        }
+        if (mailbox_->cancelled())
+            return cancel_on_mailbox_request(mailbox_->take_pending());
         std::vector<float> tail;
         size_t total_samples = 0;
         float peak = 0.f;
@@ -814,10 +819,8 @@ class EngineActor {
         }
         if (handle_pending_abort())
             return;
-        if (mailbox_->cancelled()) {
-            (void)mailbox_->take_pending();
-            return cancel();
-        }
+        if (mailbox_->cancelled())
+            return cancel_on_mailbox_request(mailbox_->take_pending());
         const std::string emitted =
             stream.finish_with(tail.data(), tail.size(),
                                [this, &begin_fx](const float *samples, size_t n, LiveStream::Pass pass) {
@@ -830,10 +833,8 @@ class EngineActor {
                 .text();
         if (handle_pending_abort())
             return;
-        if (mailbox_->cancelled()) {
-            (void)mailbox_->take_pending();
-            return cancel();
-        }
+        if (mailbox_->cancelled())
+            return cancel_on_mailbox_request(mailbox_->take_pending());
         if (!engine_.is_live())
             return;
         const EmitResult typed = emit_live_text(emitted, typed_words, /*record_commits=*/false);
@@ -845,10 +846,8 @@ class EngineActor {
         clear_untyped_commits();
         if (handle_pending_abort())
             return;
-        if (mailbox_->cancelled()) {
-            (void)mailbox_->take_pending();
-            return cancel();
-        }
+        if (mailbox_->cancelled())
+            return cancel_on_mailbox_request(mailbox_->take_pending());
         engine_.record_diag(DiagKind::final_flush, clamp_i32(typed.delta_words),
                             clamp_i32((total_samples * 1000u) / sample_rate),
                             voice_command_name(typed.action.command), diag_emit_flags(typed.ok, typed.mode));
@@ -930,6 +929,8 @@ class EngineActor {
             case HotkeyRequest::quit:
             case HotkeyRequest::cancel:
                 return cancel();
+            case HotkeyRequest::system_sleep:
+                return cancel_on_mailbox_request(HotkeyRequest::system_sleep);
             case HotkeyRequest::toggle:
                 return finish(stream, typed_words, last_dropped, last_recoveries);
             case HotkeyRequest::none:
@@ -1015,13 +1016,28 @@ class EngineActor {
                     cancel();
                 }
                 break;
+            case HotkeyRequest::system_sleep:
+                if (engine_.session_state() == SessionState::socket_recording) {
+                    const size_t drained = engine_.recorder.drain();
+                    engine_.record_diag(DiagKind::warning, clamp_i32(drained), 0, "system_sleep");
+                    std::fputs("ane-dictate: system going to sleep; aborting socket recording\n", stderr);
+                    const SessionEffects fx = engine_.transition(SessionEvent::abort);
+                    if (fx.abort_all) {
+                        engine_.recorder.abort();
+                        engine_.record_diag(DiagKind::mic_stop, clamp_i32(drained), 0, "system_sleep");
+                    }
+                }
+                break;
             case HotkeyRequest::none:
             case HotkeyRequest::cancel:
                 if (engine_.session_state() == SessionState::socket_recording) {
                     const size_t drained = engine_.recorder.drain();
+                    const bool recovered = record_audio_health(socket_start_dropped_, socket_last_recoveries_);
+                    socket_route_grace_ = (drained == 0) || recovered;
                     if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending()) {
+                        const auto stall_budget = socket_route_grace_ ? audio_startup_stall : audio_stall;
                         const Recorder::Wake wake = engine_.recorder.wait_for(
-                            drained + sample_rate, Clock::now() + audio_stall,
+                            drained + sample_rate, Clock::now() + stall_budget,
                             [this] {
                                 return !submit_queue_.empty() || mailbox_->requested() || abort_pending();
                             });
@@ -1223,7 +1239,8 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
                      const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready,
                      std::function<void()> on_empty_pop = {}, Recorder *raw_recorder = nullptr,
                      LiveOutputPort live_output = {},
-                     const std::function<void(std::function<void(bool cancel)>)> &on_live_control = {}) {
+                     const std::function<void(std::function<void(bool cancel)>)> &on_live_control = {},
+                     const std::function<void(std::function<void()>)> &on_sleep_control = {}) {
     const ReactorWake completion_wake{events_fd, completion_event_ident};
     Listener listener(options.socket);
     {
@@ -1305,6 +1322,10 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
                 mb->post(cancel_req ? HotkeyRequest::cancel : HotkeyRequest::toggle);
             });
         }
+        if (on_sleep_control) {
+            auto mb = actor.mailbox();
+            on_sleep_control([mb] { mb->post(HotkeyRequest::system_sleep); });
+        }
         Daemon daemon{engine, actor, nullptr, report_ax};
         run_server(daemon);
         return;
@@ -1328,6 +1349,7 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
     EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
                       idle_trim_delay, std::move(wake), completion_wake, std::move(on_empty_pop),
                       modifier_release_wake);
+    hud.set_sleep_callback([mailbox = actor.mailbox()] { mailbox->post(HotkeyRequest::system_sleep); });
     Hotkeys hotkeys(
         [mailbox = actor.mailbox(), &engine](Hotkey key) {
             switch (key) {
@@ -1406,7 +1428,8 @@ void serve_for_test_live(Transcriber &transcriber, const ServeOptions &options, 
                          const std::function<void(std::function<void(bool cancel)>)> &on_live_control,
                          RecorderPort::OpFn on_recorder_op, RecorderPort::WaitFn on_wait_for,
                          std::function<bool()> is_trusted, std::function<void()> on_prompt,
-                         std::function<void(std::string_view)> on_type, std::function<void(size_t)> on_erase) {
+                         std::function<void(std::string_view)> on_type, std::function<void(size_t)> on_erase,
+                         const std::function<void(std::function<void()>)> &on_sleep_control = {}) {
     Fd events(kqueue());
     if (events.get() < 0)
         throw system_error("kqueue");
@@ -1419,7 +1442,7 @@ void serve_for_test_live(Transcriber &transcriber, const ServeOptions &options, 
     port.wait_fn = std::move(on_wait_for);
     LiveOutputPort out{std::move(is_trusted), std::move(on_prompt), std::move(on_type), std::move(on_erase), {}};
     serve_with_port(events.get(), transcriber, opts, 0.0, std::move(wake), std::move(port), on_ready, {}, nullptr,
-                    std::move(out), on_live_control);
+                    std::move(out), on_live_control, on_sleep_control);
 }
 } // namespace detail
 

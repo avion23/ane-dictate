@@ -273,6 +273,10 @@ Args parse(int argc, char **argv) {
         throw Usage("--lang for stop expects auto or a supported ISO 639-1 language code");
     if (!a.lang.empty() && !dictate::LanguageMask::parse(a.lang))
         throw Usage("--lang expects auto or comma-separated supported ISO 639-1 language codes");
+    if (a.command == Command::download && a.explicit_model && a.model == "cohere-nano-q8") {
+        throw Usage("--model cohere-nano-q8 is not available as a prebuilt download; use --model cohere-nano "
+                    "(Nano Q4) or export Nano Q8 locally via export/cohere_coreml.py");
+    }
     const auto cohere_download_preset =
         (a.command == Command::download && a.explicit_model) ? parse_cohere_download_preset(a.model) : std::nullopt;
     if (cohere_download_preset.has_value()) {

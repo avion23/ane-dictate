@@ -3,6 +3,7 @@
 #include "core/stream.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string_view>
 
@@ -47,6 +48,8 @@ class Hud {
     void set_decidedness(float decidedness) noexcept DICTATE_NONBLOCKING;
     // Scopes macOS NSActivityLatencyCritical strictly to active dictation sessions (App Nap resumes when idle).
     void set_session_active(bool active);
+    // Invoked on the main thread when macOS enters system sleep (e.g. MacBook lid close) so active capture stops.
+    void set_sleep_callback(std::function<void()> on_sleep);
     void run();
     void stop();
 };

@@ -59,7 +59,8 @@ void serve_for_test_live(
                                  const std::function<bool()> &interrupted)>
         on_wait_for,
     std::function<bool()> is_trusted, std::function<void()> on_prompt,
-    std::function<void(std::string_view)> on_type, std::function<void(size_t)> on_erase);
+    std::function<void(std::string_view)> on_type, std::function<void(size_t)> on_erase,
+    const std::function<void(std::function<void()>)> &on_sleep_control = {});
 } // namespace dictate::detail
 
 namespace {
@@ -1000,6 +1001,7 @@ int main() {
         std::string rendered_doc;
         std::atomic<size_t> last_erase_clusters{0};
         std::function<void(bool)> post_hotkey;
+        std::function<void()> post_sleep;
         WakeSignal lready;
         std::atomic<int> lkq{-1};
         std::atomic<uintptr_t> lshut{0};
@@ -1047,7 +1049,8 @@ int main() {
                         }
                         --clusters;
                     }
-                });
+                },
+                [&](std::function<void()> fn) { post_sleep = std::move(fn); });
         });
         check(lready.wait_until(Clock::now() + std::chrono::seconds(2)), "live test daemon ready");
 
@@ -1115,6 +1118,75 @@ int main() {
         // "Wrong 🇵🇾." -> W(1) r(1) o(1) n(1) g(1) ' '(1) 🇵🇾(1!) '.'(1) = 8 composed clusters (vs 9 UTF-8 codepoints).
         check(last_erase_clusters.load(std::memory_order_acquire) == 8,
               "Scratch that emitted 8 Backspaces (composed clusters) for 'Wrong 🇵🇾.' instead of 9 scalar codepoints");
+
+        // 7b. System sleep notification cancels an active live session immediately (privacy on lid close)
+        //     and aborts an active socket_recording session with 5.0 s startup / route-recovery grace parity.
+        lrec.wait_calls.store(0, std::memory_order_release);
+        lrec.first_wait_budget_ms.store(0, std::memory_order_release);
+        lrec.steady_wait_budget_ms.store(0, std::memory_order_release);
+        lrec.post_recovery_budget_ms.store(0, std::memory_order_release);
+        lrec.recoveries.store(0, std::memory_order_release);
+
+        post_hotkey(false);
+        const auto live2_dl = Clock::now() + std::chrono::seconds(2);
+        while (lrec.wait_calls.load(std::memory_order_acquire) < 1 && Clock::now() < live2_dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        post_sleep();
+        std::optional<std::string> st_sleep_live;
+        const auto sleep1_dl = Clock::now() + std::chrono::seconds(2);
+        while (Clock::now() < sleep1_dl) {
+            st_sleep_live = request(live_sock, "STATUS");
+            if (st_sleep_live && *st_sleep_live == "OK idle")
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(st_sleep_live && *st_sleep_live == "OK idle" &&
+                  lrec.state.load(std::memory_order_acquire) == Recorder::CaptureState::stopped,
+              "system sleep cancels active live dictation and stops microphone");
+
+        lrec.wait_calls.store(0, std::memory_order_release);
+        lrec.first_wait_budget_ms.store(0, std::memory_order_release);
+        lrec.steady_wait_budget_ms.store(0, std::memory_order_release);
+        lrec.post_recovery_budget_ms.store(0, std::memory_order_release);
+        check(*request(live_sock, "START") == "OK", "socket START succeeds after sleep cancel");
+        const auto sock_w1 = Clock::now() + std::chrono::seconds(2);
+        while (lrec.wait_calls.load(std::memory_order_acquire) < 1 && Clock::now() < sock_w1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        check(lrec.first_wait_budget_ms.load(std::memory_order_acquire) >= 4500,
+              "socket_recording uses 5.0 s startup stall grace while drained == 0");
+
+        lrec.push_tone(16000);
+        const auto sock_w2 = Clock::now() + std::chrono::seconds(2);
+        while (lrec.wait_calls.load(std::memory_order_acquire) < 2 && Clock::now() < sock_w2)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const int64_t sock_steady = lrec.steady_wait_budget_ms.load(std::memory_order_acquire);
+        check(sock_steady >= 2500 && sock_steady <= 3500,
+              "socket_recording switches to 3.0 s audio_stall budget once audio flows");
+
+        lrec.recoveries.store(1, std::memory_order_release);
+        lrec.push_tone(16000);
+        const auto sock_w3 = Clock::now() + std::chrono::seconds(2);
+        while (lrec.post_recovery_budget_ms.load(std::memory_order_acquire) == 0 && Clock::now() < sock_w3)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        check(lrec.post_recovery_budget_ms.load(std::memory_order_acquire) >= 4500,
+              "socket_recording restores 5.0 s grace window and logs route_change on CoreAudio recovery");
+
+        post_sleep();
+        std::optional<std::string> st_sleep_sock;
+        const auto sleep2_dl = Clock::now() + std::chrono::seconds(2);
+        while (Clock::now() < sleep2_dl) {
+            st_sleep_sock = request(live_sock, "STATUS");
+            if (st_sleep_sock && *st_sleep_sock == "OK idle")
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(st_sleep_sock && *st_sleep_sock == "OK idle" &&
+                  lrec.state.load(std::memory_order_acquire) == Recorder::CaptureState::stopped,
+              "system sleep aborts active socket_recording and stops microphone");
+        const auto tr_sleep = request(live_sock, "TRACE");
+        check(tr_sleep && tr_sleep->find("\"system_sleep\"") != std::string::npos &&
+                  tr_sleep->find("\"route_change\"") != std::string::npos,
+              "TRACE records system_sleep and socket route_change milestones");
 
         struct kevent trig {};
         EV_SET(&trig, lshut.load(std::memory_order_acquire), EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
