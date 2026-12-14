@@ -484,7 +484,7 @@ void test_sentence_delimited_multi_clause() {
         expect_eq(doc.utf8_buf, "Line one.\nLine two.", "lead-nl doc");
     }
 
-    // 7. LiveStream open_tail glued period followed by command.
+    // 7. LiveStream open_tail glued period followed by command (formatting vs scratch_that).
     {
         VoiceCommandProcessor proc;
         SimulatedDocument doc;
@@ -494,6 +494,32 @@ void test_sentence_delimited_multi_clause() {
         expect_eq(act.insert_text, ".\n", "open-tail text");
         doc.apply(act, "open-tail apply");
         expect_eq(doc.utf8_buf, "Hello.\n", "open-tail doc");
+    }
+    {
+        // 300-899 ms pause: LiveStream committed "Wrong 🇵🇾" and held "." in open_tail, then emitted ". Scratch that."
+        VoiceCommandProcessor proc;
+        SimulatedDocument doc;
+        doc.apply(proc.process("Wrong \xf0\x9f\x87\xb5\xf0\x9f\x87\xbe", true), "open-tail scratch 1");
+        const auto act = proc.process(". Scratch that. Right.", true);
+        expect_eq(act.command, VoiceCommandKind::scratch_that, "open-tail scratch same-chunk cmd");
+        expect_eq(act.erased_text, "Wrong \xf0\x9f\x87\xb5\xf0\x9f\x87\xbe",
+                  "open-tail scratch same-chunk erases word span and cancels uncommitted period");
+        expect_eq(act.insert_text, "Right.", "open-tail scratch same-chunk replacement");
+        doc.apply(act, "open-tail scratch same-chunk apply");
+        expect_eq(doc.utf8_buf, "Right.", "open-tail scratch same-chunk doc");
+    }
+    {
+        // >= 900 ms utterance_pause: LiveStream emitted "Wrong 🇵🇾" then "." on screen, followed by "Scratch that."
+        VoiceCommandProcessor proc;
+        SimulatedDocument doc;
+        doc.apply(proc.process("Wrong \xf0\x9f\x87\xb5\xf0\x9f\x87\xbe", true), "open-tail settled 1");
+        doc.apply(proc.process(".", true), "open-tail settled 2");
+        const auto act = proc.process("Scratch that.", true);
+        expect_eq(act.command, VoiceCommandKind::scratch_that, "open-tail settled cmd");
+        expect_eq(act.erased_text, "Wrong \xf0\x9f\x87\xb5\xf0\x9f\x87\xbe.",
+                  "open-tail settled erases both glued period and word span");
+        doc.apply(act, "open-tail settled apply");
+        expect_eq(doc.utf8_buf, "", "open-tail settled doc empty");
     }
 }
 

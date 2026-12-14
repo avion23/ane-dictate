@@ -83,6 +83,22 @@ std::string_view trim_leading_horizontal_space(std::string_view sv) noexcept {
     return sv;
 }
 
+// True when a span is pure trailing punctuation glued by LiveStream::Agreement::open_tail (e.g. ".", "!", ".\"").
+bool is_open_tail_punct_glue(std::string_view text) noexcept {
+    if (text.empty() || is_ascii_space(text.front()))
+        return false;
+    for (size_t at = 0; at < text.size();) {
+        size_t seq_len = 0;
+        const uint32_t cp = decode_utf8_cp(text, at, seq_len);
+        const bool punct = cp == '.' || cp == '!' || cp == '?' || cp == ',' || cp == ';' || cp == ':' ||
+                           is_closing_wrapper_cp(cp);
+        if (!punct)
+            return false;
+        at += seq_len;
+    }
+    return true;
+}
+
 bool has_non_whitespace(std::string_view sv) noexcept {
     for (char c : sv) {
         if (!is_ascii_space(c))
@@ -461,17 +477,24 @@ void VoiceCommandProcessor::pop_span() noexcept {
 void VoiceCommandProcessor::apply_scratch_that(VoiceEditAction &action) {
     if (count_ == 0)
         return;
-    const CommittedSpan &top = ring_at(count_ - 1);
-    if (top.on_screen) {
-        action.erase_utf8_chars += top.utf8_chars;
-        action.erase_utf16_units += top.utf16_units;
-        action.erased_text.insert(0, top.text);
-    } else if (action.insert_text.size() >= top.text.size()) {
-        action.insert_text.resize(action.insert_text.size() - top.text.size());
-    } else {
-        action.insert_text.clear();
+    const auto pop_one = [&] {
+        const CommittedSpan &top = ring_at(count_ - 1);
+        if (top.on_screen) {
+            action.erase_utf8_chars += top.utf8_chars;
+            action.erase_utf16_units += top.utf16_units;
+            action.erased_text.insert(0, top.text);
+        } else if (action.insert_text.size() >= top.text.size()) {
+            action.insert_text.resize(action.insert_text.size() - top.text.size());
+        } else {
+            action.insert_text.clear();
+        }
+        pop_span();
+    };
+    const bool glue_only = is_open_tail_punct_glue(ring_at(count_ - 1).text);
+    pop_one();
+    if (glue_only && count_ > 0 && !ring_at(count_ - 1).text.empty() && ring_at(count_ - 1).text.back() != '\n') {
+        pop_one();
     }
-    pop_span();
 }
 
 void VoiceCommandProcessor::apply_undo_sentence(VoiceEditAction &action) {
