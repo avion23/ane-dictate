@@ -1,4 +1,6 @@
 #pragma once
+#include "core/types.hpp"
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -13,10 +15,8 @@
 #include <unistd.h>
 #include <utility>
 
-struct timespec;
-
 namespace dictate::ipc {
-using Clock = std::chrono::steady_clock;
+using dictate::Clock;
 
 inline constexpr size_t max_request = 4096, max_reply = 1 << 20;
 inline constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};

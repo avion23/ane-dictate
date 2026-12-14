@@ -945,11 +945,10 @@ void Hud::set_sleep_callback(std::function<void()> on_sleep) {
             s->on_sleep = std::move(on_sleep);
         return;
     }
-    auto *fn_ptr = new std::function<void()>(std::move(on_sleep));
+    auto fn = std::make_shared<std::function<void()>>(std::move(on_sleep));
     dispatch_async(dispatch_get_main_queue(), ^{
-        std::unique_ptr<std::function<void()>> owned(fn_ptr);
         if (!s->closed.load())
-            s->on_sleep = std::move(*owned);
+            s->on_sleep = std::move(*fn);
     });
 }
 

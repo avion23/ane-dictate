@@ -139,6 +139,8 @@ struct CohereMelFrontend {
   private:
     std::vector<float> filterbank_; // [128][257]
     std::vector<float> hann512_;    // [512], 400-sample Hann centered at [56..456)
+    std::shared_ptr<const dsp::FftSetup512> fft_setup_;
+    size_t stft_lanes_ = 1;
     dsp::MelCacheKey cache_key_{};  // precomputed once at construction (immutable weights)
 };
 
@@ -162,6 +164,7 @@ struct CohereSubsampling {
     std::vector<float> out_w, out_b; // out_w: F32 fallback (synthetic / v1); empty when out_w_f16 is active
     const float16_t *out_w_f16_ptr = nullptr; // zero-copy mmap FP16 view [enc_hidden][4096]
     std::vector<float16_t> out_w_f16;         // alignment fallback if mmap offset % 2 != 0
+    size_t stem_lanes = 0;                    // precomputed P-core lane count (0 falls back to simd::perf_lanes())
 
     const float16_t *out_weights_f16() const noexcept { return out_w_f16.empty() ? out_w_f16_ptr : out_w_f16.data(); }
     size_t heap_weight_bytes() const noexcept;

@@ -1564,14 +1564,15 @@ void test_dsp_frontend_eternal_laws() {
         constexpr dictate::dsp::MelSpec raw_spec{preemphasis, log_guard, norm_eps, dictate::dsp::PadMode::zero,
                                                  true,        2 * hop,   "non-finite"};
         CohereMelScratch raw_cached, raw_fresh;
+        const dictate::dsp::FftSetup512 raw_fft;
         const int nf = int(x.size()) / hop;
         (void)dictate::dsp::compute_log_mel_512(x.data(), int(x.size()), nf, raw_fb.data(), raw_hann.data(), raw_spec,
-                                                raw_cached);
+                                                raw_cached, raw_fft.setup, 1);
         raw_hann[200] = 0.f;
         const auto &raw_hit = dictate::dsp::compute_log_mel_512(x.data(), int(x.size()), nf, raw_fb.data(),
-                                                                raw_hann.data(), raw_spec, raw_cached);
+                                                                raw_hann.data(), raw_spec, raw_cached, raw_fft.setup, 1);
         const auto &raw_ref = dictate::dsp::compute_log_mel_512(x.data(), int(x.size()), nf, raw_fb.data(),
-                                                                raw_hann.data(), raw_spec, raw_fresh);
+                                                                raw_hann.data(), raw_spec, raw_fresh, raw_fft.setup, 1);
         check(raw_hit == raw_ref, "P2.7: raw compute_log_mel_512 detects in-place Hann mutation");
     }
 

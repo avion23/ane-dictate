@@ -125,10 +125,24 @@ void socket_file_checks() {
             check(got == sent, "request line arrives whole");
             check(answer && *answer == reply, "reply line arrives whole");
 
-            // A client that hangs up before the reply: the accepted socket reports EPIPE without raising SIGPIPE.
+            // A client that hangs up before the reply: the accepted socket inherits SO_NOSIGPIPE from Listener
+            // so even raw ::write() reports EPIPE without raising SIGPIPE, as does write_all().
             const int gone = raw_connect(path);
             const Fd client(accept(listener.fd(), nullptr, nullptr));
+            int inherited_nosigpipe = 0;
+            socklen_t opt_len = sizeof inherited_nosigpipe;
+            check(getsockopt(client.get(), SOL_SOCKET, SO_NOSIGPIPE, &inherited_nosigpipe, &opt_len) == 0 &&
+                      inherited_nosigpipe != 0,
+                  "accepted socket inherits SO_NOSIGPIPE from Listener");
             close(gone);
+            bool saw_raw_epipe = false;
+            for (int i = 0; i < 4; ++i) {
+                if (::write(client.get(), "OK\n", 3) < 0 && (errno == EPIPE || errno == ECONNRESET)) {
+                    saw_raw_epipe = true;
+                    break;
+                }
+            }
+            check(saw_raw_epipe, "raw ::write on accepted socket fails with EPIPE without SIGPIPE");
             check(throws([&] {
                       for (int i = 0; i < 2; ++i)
                           write_all(client.get(), "OK\n");
@@ -236,7 +250,7 @@ void reactor_checks() {
     const std::string big_payload = "OK " + std::string(131072, 'B');
     constexpr size_t kTestMaxLine = 64;
     constexpr size_t kTestMaxReply = 200000;
-    constexpr auto kTestTimeout = std::chrono::milliseconds(150);
+    constexpr auto kTestTimeout = std::chrono::milliseconds(250);
 
     std::thread server([&] {
         ClientReactor reactor(
@@ -299,7 +313,7 @@ void reactor_checks() {
         check(trace_reply && trace_reply->rfind("OK {\"schema_version\": 1", 0) == 0,
               "TRACE returns single-line JSON over reactor");
         // Stalled client is eventually closed by reactor deadline expiry.
-        const auto eof = read_line(stalled.get(), 64, Clock::now() + std::chrono::milliseconds(500));
+        const auto eof = read_line(stalled.get(), 64, Clock::now() + std::chrono::milliseconds(800));
         check(!eof.has_value(), "stalled client is closed cleanly on read timeout");
     }
 

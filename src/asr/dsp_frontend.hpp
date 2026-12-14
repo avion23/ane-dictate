@@ -45,11 +45,6 @@ struct FftSetup512 {
     FftSetup512 &operator=(const FftSetup512 &) = delete;
 };
 
-inline FFTSetup fft512_setup() {
-    static const FftSetup512 instance;
-    return instance.setup;
-}
-
 enum class PadMode : uint8_t { reflect, zero };
 
 struct MelSpec {
@@ -131,8 +126,9 @@ inline MelCacheKey make_mel_cache_key(const float *filterbank, const float *hann
 template <typename ScratchT>
 inline const std::vector<float> &compute_log_mel_512(const float *samples, int n, int frames, const float *filterbank,
                                                      const float *hann, const MelSpec &spec, ScratchT &sc,
+                                                     FFTSetup fft_setup, size_t stft_lanes,
                                                      const MelCacheKey *precomputed_key = nullptr) {
-    if (!samples || !filterbank || !hann || n <= 0 || frames <= 0)
+    if (!samples || !filterbank || !hann || !fft_setup || n <= 0 || frames <= 0)
         throw std::invalid_argument("invalid mel frontend arguments");
     constexpr int pad = mel_half;
     const size_t count = size_t(frames);
@@ -209,8 +205,8 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
     const size_t dirty = count - reusable;
 
     if (dirty > 0) {
-        const FFTSetup setup = fft512_setup();
-        static const size_t stft_lanes = std::min<size_t>(simd::perf_lanes(), max_stem_lanes);
+        const FFTSetup setup = fft_setup;
+        const size_t eff_lanes = std::clamp<size_t>(stft_lanes, 1, max_stem_lanes);
 
         struct StftJob {
             const float *padded;
@@ -243,9 +239,9 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
                 row[mel_half] = nyquist * nyquist;
             }
         };
-        if (stft_lanes > 1 && dirty >= 160) {
-            StftJob job{padded_base, hann, power, setup, reusable, count, (dirty + stft_lanes - 1) / stft_lanes};
-            dispatch_apply_f(stft_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
+        if (eff_lanes > 1 && dirty >= 160) {
+            StftJob job{padded_base, hann, power, setup, reusable, count, (dirty + eff_lanes - 1) / eff_lanes};
+            dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
                              run_stft_range);
         } else {
             StftJob job{padded_base, hann, power, setup, reusable, count, dirty};

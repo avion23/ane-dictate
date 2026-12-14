@@ -116,6 +116,9 @@ std::string default_socket() {
 }
 
 void write_all(int fd, std::string_view s, Clock::time_point deadline) {
+    // Ensure raw caller-supplied sockets (e.g. socketpair/socket without stream_socket()) return EPIPE instead of SIGPIPE.
+    const int nosigpipe = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof nosigpipe);
     // Always run write() non-blocking and attempt write() before poll(POLLOUT): on macOS XNU AF_UNIX SOCK_STREAM,
     // send(..., MSG_DONTWAIT) can still block on large writes, and polling POLLOUT first deadlocks indefinitely if
     // the peer called shutdown(SHUT_RDWR) without close() (sorflush zeroes peer so_rcv.sb_hiwat without setting

@@ -2826,6 +2826,26 @@ int main() {
         });
         expect(long_cut_inplace ? "inplace" : "copied", "inplace",
                "TranscribeSpan: run_long_cut passes raw window pointer in-place without allocating head vector");
+
+        // Verify compile-time constexpr raised-cosine fade tables match IEEE-754 std::cos across left/right fades.
+        constexpr size_t kLeftFade = stream_rate * 15 / 1000;
+        constexpr size_t kRightFade = stream_rate * 25 / 1000;
+        constexpr double kPi = 3.141592653589793238462643383279502884;
+        std::vector<float> ones(sr, 1.f);
+        LiveStream ls_fade;
+        ls_fade.rebase(sr); // offset_ > 0 activates both left_fade (240) and right_fade (400)
+        const auto cond = ls_fade.conditioned_window(ones.data(), ones.size());
+        float max_err = 0.f;
+        for (size_t i = 0; i < kLeftFade; ++i) {
+            const float ref = float(0.5 * (1.0 - std::cos(kPi * double(i) / double(kLeftFade))));
+            max_err = std::max(max_err, std::fabs(cond[i] - ref));
+        }
+        for (size_t i = 0; i < kRightFade; ++i) {
+            const float ref = float(0.5 * (1.0 + std::cos(kPi * double(i) / double(kRightFade))));
+            max_err = std::max(max_err, std::fabs(cond[ones.size() - kRightFade + i] - ref));
+        }
+        expect(max_err <= 1e-7f ? "exact" : std::to_string(max_err), "exact",
+               "conditioned_window constexpr fade tables match std::cos within <= 1e-7f");
     }
 
     if (failures)

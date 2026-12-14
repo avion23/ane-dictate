@@ -280,11 +280,12 @@ void enforce_unmetered_wifi_preflight(bool allow_metered) {
             CFRunLoopStop(rl);
         });
         nw_path_monitor_start(mon);
-        const auto deadline = CFAbsoluteTimeGetCurrent() + 2.0;
+        const auto deadline = dictate::Clock::now() + std::chrono::seconds(2);
         while (!got_path) {
-            const CFTimeInterval rem = deadline - CFAbsoluteTimeGetCurrent();
-            if (rem <= 0.0)
+            const auto now = dictate::Clock::now();
+            if (now >= deadline)
                 break;
+            const CFTimeInterval rem = std::chrono::duration<CFTimeInterval>(deadline - now).count();
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, rem, true);
         }
         nw_path_monitor_cancel(mon);

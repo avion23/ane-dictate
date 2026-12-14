@@ -1280,7 +1280,10 @@ constexpr dsp::MelSpec kCohereMelSpec{
 } // namespace
 
 CohereMelFrontend::CohereMelFrontend(std::vector<float> fb, const std::vector<float> &win400)
-    : filterbank_(std::move(fb)), hann512_(size_t(n_fft), 0.f) {
+    : filterbank_(std::move(fb)),
+      hann512_(size_t(n_fft), 0.f),
+      fft_setup_(std::make_shared<dsp::FftSetup512>()),
+      stft_lanes_(std::min<size_t>(simd::perf_lanes(), dsp::max_stem_lanes)) {
     if (filterbank_.size() != size_t(mels) * size_t(bins) || win400.size() != size_t(win_length))
         throw std::invalid_argument("cohere: invalid mel filterbank or 400-sample Hann window");
     const size_t pad_left = size_t(n_fft - win_length) / 2; // 56
@@ -1290,7 +1293,7 @@ CohereMelFrontend::CohereMelFrontend(std::vector<float> fb, const std::vector<fl
 
 const std::vector<float> &CohereMelFrontend::compute(const float *samples, int n, int &out_frames,
                                                      CohereMelScratch &sc) const {
-    if (filterbank_.size() != size_t(mels) * size_t(bins) || hann512_.size() != size_t(n_fft))
+    if (filterbank_.size() != size_t(mels) * size_t(bins) || hann512_.size() != size_t(n_fft) || !fft_setup_)
         throw std::invalid_argument("cohere: mel frontend uninitialized");
     if (!samples || n < 2 * hop) {
         out_frames = 0;
@@ -1301,7 +1304,7 @@ const std::vector<float> &CohereMelFrontend::compute(const float *samples, int n
     const int frames = n / hop;
     out_frames = frames;
     return dsp::compute_log_mel_512(samples, n, frames, filterbank_.data(), hann512_.data(), kCohereMelSpec, sc,
-                                    &cache_key_);
+                                    fft_setup_->setup, stft_lanes_, &cache_key_);
 }
 
 size_t CohereSubsampling::heap_weight_bytes() const noexcept {
@@ -1323,7 +1326,8 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     const int h3 = (h2 + 1) / 2, w3 = w2 / 2;       // 16
     const int hw2 = h2 * w2, hw3 = h3 * w3;
 
-    static const size_t stem_lanes = std::min<size_t>(simd::perf_lanes(), dsp::max_stem_lanes);
+    const size_t eff_lanes =
+        std::min<size_t>(this->stem_lanes > 0 ? this->stem_lanes : simd::perf_lanes(), dsp::max_stem_lanes);
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
     // Pre-size sc.a [max(256*hw2, 4096*h3)] and sc.block once for all fused stages (zero mid-run reallocs).
@@ -1333,18 +1337,18 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     const size_t max_tile_hw1 = size_t(max_tile_h1) * size_t(w1);
     const size_t conv0_col_floats = align_up_32(size_t(dsp::conv0_taps) * max_tile_hw1);
     const size_t conv0_lane_stride = align_up_32(size_t(conv0_block) * max_tile_hw1);
-    const size_t conv0_need = conv0_col_floats + stem_lanes * conv0_lane_stride;
+    const size_t conv0_need = conv0_col_floats + eff_lanes * conv0_lane_stride;
 
     const size_t x5_floats = align_up_32(size_t(sub_channels) * size_t(hw3));
     const size_t pw1_lane_stride = align_up_32(size_t(conv0_block) * size_t(hw2));
-    const size_t pw1_need = x5_floats + stem_lanes * pw1_lane_stride;
+    const size_t pw1_need = x5_floats + eff_lanes * pw1_lane_stride;
 
     const size_t pw2_lane_stride = align_up_32(size_t(conv0_block) * size_t(hw3));
-    const size_t pw2_need = x5_floats + stem_lanes * pw2_lane_stride;
+    const size_t pw2_need = x5_floats + eff_lanes * pw2_lane_stride;
 
     constexpr int out_row_tile = 32;
     const size_t out_lane_stride = align_up_32(size_t(out_row_tile) * size_t(feat_dim));
-    const size_t out_tile_need = stem_lanes * out_lane_stride;
+    const size_t out_tile_need = eff_lanes * out_lane_stride;
 
     float *blk = dsp::reserve_buf(sc.block, std::max({conv0_need, pw1_need, pw2_need, out_tile_need}));
 
@@ -1363,33 +1367,33 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
         dsp::im2col_3x3_s2_mel(mel, frames, w1, ih1_lo, tile_h1, col);
 
         StemTileJobCohere job{c0_wb.data(), col, dw1_w.data(), dw1_b.data(), x1_lanes, x2, lane_stride,
-                              tile_h1, w1, tile_hw1, h1, ih1_lo, h2_0, h2_1 - h2_0, h2, hw2, stem_lanes};
-        if (stem_lanes == 1)
+                              tile_h1, w1, tile_hw1, h1, ih1_lo, h2_0, h2_1 - h2_0, h2, hw2, eff_lanes};
+        if (eff_lanes == 1)
             stem_tile_lane_cohere(&job, 0);
         else
-            dispatch_apply_f(stem_lanes, q, &job, stem_tile_lane_cohere);
+            dispatch_apply_f(eff_lanes, q, &job, stem_tile_lane_cohere);
     }
 
     // 2. Fused PW1 (1x1 + bias + fast NEON SiLU) + DW2 (3x3 stride 2) in L2-resident 16-ch blocks -> x5 [256][hw3].
     float *x5 = blk;
     float *pw1_tmp = blk + x5_floats;
     Pw1Dw2JobCohere pw1_job{pw1_w.data(), pw1_b.data(), dw2_w.data(), dw2_b.data(), x2, pw1_tmp, x5,
-                            pw1_lane_stride, h2, w2, hw2, h3, hw3, stem_lanes};
-    if (stem_lanes == 1)
+                            pw1_lane_stride, h2, w2, hw2, h3, hw3, eff_lanes};
+    if (eff_lanes == 1)
         pw1_dw2_lane_cohere(&pw1_job, 0);
     else
-        dispatch_apply_f(stem_lanes, q, &pw1_job, pw1_dw2_lane_cohere);
+        dispatch_apply_f(eff_lanes, q, &pw1_job, pw1_dw2_lane_cohere);
 
     // 3. Fused PW2 (1x1 + bias + fast NEON SiLU) + repack [256][h3][16] -> feat [4096][h3] in sc.a.
     out_t = h3;
     const size_t t_len = size_t(out_t);
     float *feat = sc.a.data();
     float *pw2_tmp = blk + x5_floats;
-    Pw2RepackJobCohere pw2_job{pw2_w.data(), pw2_b.data(), x5, pw2_tmp, feat, pw2_lane_stride, h3, hw3, stem_lanes};
-    if (stem_lanes == 1)
+    Pw2RepackJobCohere pw2_job{pw2_w.data(), pw2_b.data(), x5, pw2_tmp, feat, pw2_lane_stride, h3, hw3, eff_lanes};
+    if (eff_lanes == 1)
         pw2_repack_lane_cohere(&pw2_job, 0);
     else
-        dispatch_apply_f(stem_lanes, q, &pw2_job, pw2_repack_lane_cohere);
+        dispatch_apply_f(eff_lanes, q, &pw2_job, pw2_repack_lane_cohere);
 
     // 4. Final linear projection planar = out_w * feat + out_b.
     // Keep sub.out.w in native FP16 (zero-copy mmap view) and widen 32-row L2-hot tiles per lane via NEON
@@ -1398,11 +1402,11 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     const float16_t *w_f16 = out_weights_f16();
     if (w_f16) {
         OutProjF16JobCohere out_job{w_f16, feat, out_b.data(), blk, sc.planar.data(), out_lane_stride, enc_hidden,
-                                    out_t, out_row_tile, stem_lanes};
-        if (stem_lanes == 1)
+                                    out_t, out_row_tile, eff_lanes};
+        if (eff_lanes == 1)
             out_proj_f16_lane_cohere(&out_job, 0);
         else
-            dispatch_apply_f(stem_lanes, q, &out_job, out_proj_f16_lane_cohere);
+            dispatch_apply_f(eff_lanes, q, &out_job, out_proj_f16_lane_cohere);
     } else {
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, enc_hidden, out_t, feat_dim, 1.f, out_w.data(), feat_dim,
                     feat, out_t, 0.f, sc.planar.data(), out_t);
@@ -2172,6 +2176,7 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
 
     CohereSubsampling sub{};
     sub.enc_hidden = vocab.enc_hidden;
+    sub.stem_lanes = std::min<size_t>(simd::perf_lanes(), dsp::max_stem_lanes);
     {
         const auto w0 = st.take_f32("sub.conv0.w", {sub_channels, 1, 3, 3});
         const auto b0 = st.take_f32("sub.conv0.b", {sub_channels});
