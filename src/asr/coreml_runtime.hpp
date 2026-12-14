@@ -28,8 +28,24 @@ namespace dictate::coreml {
 inline std::string ns_error_str(NSError *err) {
     if (!err)
         return "unknown error";
-    const char *desc = err.localizedDescription.UTF8String;
-    return desc ? std::string(desc) : "unknown error";
+    std::string out;
+    NSError *cur = err;
+    constexpr int kMaxUnderlyingDepth = 4;
+    for (int depth = 0; cur && depth < kMaxUnderlyingDepth; ++depth) {
+        if (depth > 0)
+            out += " | underlying: ";
+        const char *dom = cur.domain.UTF8String;
+        const char *desc = cur.localizedDescription.UTF8String;
+        out += "[";
+        out += dom ? dom : "NSError";
+        out += " code=";
+        out += std::to_string(static_cast<long long>(cur.code));
+        out += "] ";
+        out += desc ? desc : "unknown error";
+        id next = cur.userInfo[NSUnderlyingErrorKey];
+        cur = [next isKindOfClass:[NSError class]] ? static_cast<NSError *>(next) : nil;
+    }
+    return out;
 }
 
 struct Fp16Backing {

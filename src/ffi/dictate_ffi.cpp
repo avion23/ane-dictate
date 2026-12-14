@@ -444,7 +444,8 @@ struct alignas(128) dictate_engine_c {
     }
 
     void apply_pending_segment_reset(bool allow_while_stopping = false) {
-        for (;;) {
+        constexpr int kMaxResetRetries = 4;
+        for (int attempt = 0; attempt < kMaxResetRetries; ++attempt) {
             const SegmentResetState rs = ctrl.reset_state.load(std::memory_order_acquire);
             if (rs.epoch <= active_segment_epoch)
                 return;
@@ -480,7 +481,8 @@ struct alignas(128) dictate_engine_c {
     }
 
     void drain_coherent() {
-        for (;;) {
+        constexpr int kMaxDrainRetries = 4;
+        for (int attempt = 0; attempt < kMaxDrainRetries; ++attempt) {
             apply_pending_segment_reset();
             if (!is_streaming())
                 return;
