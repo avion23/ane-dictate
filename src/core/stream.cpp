@@ -1,6 +1,8 @@
 #include "core/stream.hpp"
 
 #include "core/audio_io.hpp"
+#include "core/transcript.hpp"
+#include "core/utf8.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,39 +22,7 @@ constexpr size_t anchor_time_slack = stream_rate * 64 / 100; // max drift (8 fra
 constexpr size_t back_time_slack = stream_rate * 32 / 100;   // max backward jitter (4 frames = 320 ms) behind frontier
 static_assert(LiveStream::fast_horizon < LiveStream::right_horizon);
 
-// Decodes one UTF-8 codepoint starting at s[pos], advancing pos; invalid bytes yield their byte value.
-uint32_t decode_utf8(std::string_view s, size_t &pos) {
-    const unsigned char b0 = static_cast<unsigned char>(s[pos]);
-    if (b0 < 0x80u) {
-        ++pos;
-        return b0;
-    }
-    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < s.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
-        if ((b1 & 0xC0u) == 0x80u) {
-            pos += 2;
-            return ((uint32_t(b0 & 0x1Fu) << 6) | uint32_t(b1 & 0x3Fu));
-        }
-    } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < s.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
-        const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
-        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
-            pos += 3;
-            return ((uint32_t(b0 & 0x0Fu) << 12) | (uint32_t(b1 & 0x3Fu) << 6) | uint32_t(b2 & 0x3Fu));
-        }
-    } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < s.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
-        const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
-        const unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
-        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
-            pos += 4;
-            return ((uint32_t(b0 & 0x07u) << 18) | (uint32_t(b1 & 0x3Fu) << 12) | (uint32_t(b2 & 0x3Fu) << 6) |
-                    uint32_t(b3 & 0x3Fu));
-        }
-    }
-    ++pos;
-    return b0;
-}
+
 
 bool is_edge_punct(uint32_t cp) {
     if (cp < 0x80u) {
@@ -89,7 +59,7 @@ uint32_t fold_case_cp(uint32_t cp) {
 std::string_view stem(std::string_view word) {
     while (!word.empty()) {
         size_t next = 0;
-        const uint32_t cp = decode_utf8(word, next);
+        const uint32_t cp = decode_utf8_advance(word, next);
         if (!is_edge_punct(cp))
             break;
         word.remove_prefix(next);
@@ -99,7 +69,7 @@ std::string_view stem(std::string_view word) {
         while (back > 0 && (static_cast<unsigned char>(word[back]) & 0xC0u) == 0x80u)
             --back;
         size_t probe = back;
-        const uint32_t cp = decode_utf8(word, probe);
+        const uint32_t cp = decode_utf8_advance(word, probe);
         if (probe != word.size() || !is_edge_punct(cp))
             break;
         word.remove_suffix(word.size() - back);
@@ -512,16 +482,6 @@ template <size_t N> void apply_fade(float *x, size_t n, const std::array<float, 
         x[i] *= fade_gain(i, n, sign);
 }
 
-std::string join_words(const std::vector<Word> &words) {
-    std::string text;
-    for (const auto &w : words) {
-        if (!text.empty())
-            text += ' ';
-        text += w.text;
-    }
-    return text;
-}
-
 void clear_words(Agreement &state) {
     state.committed.clear();
     state.committed_starts.clear();
@@ -817,8 +777,14 @@ bool same_word(std::string_view a, std::string_view b) {
     const auto eq_ci = [](std::string_view x, std::string_view y) {
         size_t px = 0, py = 0;
         while (px < x.size() && py < y.size()) {
-            if (fold_case_cp(decode_utf8(x, px)) != fold_case_cp(decode_utf8(y, py)))
+            const uint32_t cx = decode_utf8_advance(x, px);
+            const uint32_t cy = decode_utf8_advance(y, py);
+            if (cx == 0xFFFDu || cy == 0xFFFDu) {
+                if (cx != cy || x[px - 1] != y[py - 1])
+                    return false;
+            } else if (fold_case_cp(cx) != fold_case_cp(cy)) {
                 return false;
+            }
         }
         return px == x.size() && py == y.size();
     };

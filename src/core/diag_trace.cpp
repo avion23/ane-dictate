@@ -1,4 +1,5 @@
 #include "core/diag_trace.hpp"
+#include "core/utf8.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -13,113 +14,6 @@ void append_int(std::string &out, Int value) {
     if (res.ec == std::errc{}) {
         out.append(buf, static_cast<size_t>(res.ptr - buf));
     }
-}
-
-void append_hex_u4(std::string &out, uint8_t nibble) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    out.push_back(kHex[nibble & 0x0Fu]);
-}
-
-void append_unicode_escape_byte(std::string &out, uint8_t b) {
-    out.append("\\u00");
-    append_hex_u4(out, static_cast<uint8_t>(b >> 4u));
-    append_hex_u4(out, static_cast<uint8_t>(b & 0x0Fu));
-}
-
-// Returns the byte length of a valid UTF-8 sequence starting at s[pos], or 0 if invalid/truncated.
-size_t valid_utf8_seq_len(std::string_view s, size_t pos) noexcept {
-    const uint8_t b0 = static_cast<uint8_t>(s[pos]);
-    const size_t rem = s.size() - pos;
-    if (b0 >= 0xC2u && b0 <= 0xDFu) {
-        if (rem < 2u)
-            return 0;
-        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
-        return (b1 & 0xC0u) == 0x80u ? 2u : 0u;
-    }
-    if (b0 >= 0xE0u && b0 <= 0xEFu) {
-        if (rem < 3u)
-            return 0;
-        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
-        const uint8_t b2 = static_cast<uint8_t>(s[pos + 2u]);
-        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u)
-            return 0;
-        if (b0 == 0xE0u && b1 < 0xA0u)
-            return 0; // overlong
-        if (b0 == 0xEDu && b1 >= 0xA0u)
-            return 0; // UTF-16 surrogate half U+D800..U+DFFF
-        return 3u;
-    }
-    if (b0 >= 0xF0u && b0 <= 0xF4u) {
-        if (rem < 4u)
-            return 0;
-        const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
-        const uint8_t b2 = static_cast<uint8_t>(s[pos + 2u]);
-        const uint8_t b3 = static_cast<uint8_t>(s[pos + 3u]);
-        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u)
-            return 0;
-        if (b0 == 0xF0u && b1 < 0x90u)
-            return 0; // overlong
-        if (b0 == 0xF4u && b1 > 0x8Fu)
-            return 0; // > U+10FFFF
-        return 4u;
-    }
-    return 0;
-}
-
-void append_json_string(std::string &out, std::string_view s) {
-    out.push_back('"');
-    for (size_t i = 0; i < s.size();) {
-        const uint8_t b = static_cast<uint8_t>(s[i]);
-        switch (b) {
-        case '"':
-            out.append("\\\"");
-            ++i;
-            break;
-        case '\\':
-            out.append("\\\\");
-            ++i;
-            break;
-        case '\b':
-            out.append("\\b");
-            ++i;
-            break;
-        case '\f':
-            out.append("\\f");
-            ++i;
-            break;
-        case '\n':
-            out.append("\\n");
-            ++i;
-            break;
-        case '\r':
-            out.append("\\r");
-            ++i;
-            break;
-        case '\t':
-            out.append("\\t");
-            ++i;
-            break;
-        default:
-            if (b < 0x20u || b == 0x7Fu) {
-                append_unicode_escape_byte(out, b);
-                ++i;
-            } else if (b < 0x80u) {
-                out.push_back(static_cast<char>(b));
-                ++i;
-            } else {
-                const size_t seq_len = valid_utf8_seq_len(s, i);
-                if (seq_len > 0) {
-                    out.append(s.data() + i, seq_len);
-                    i += seq_len;
-                } else {
-                    out.append("\\ufffd");
-                    ++i;
-                }
-            }
-            break;
-        }
-    }
-    out.push_back('"');
 }
 
 std::string_view bounded_tag_view(const char (&tag)[32]) noexcept {

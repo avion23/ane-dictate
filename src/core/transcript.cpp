@@ -1,4 +1,5 @@
 #include "core/transcript.hpp"
+#include "core/utf8.hpp"
 #include "core/voice_commands.hpp"
 
 #include <algorithm>
@@ -14,24 +15,6 @@ bool ends_sentence(std::string_view word) {
     while (!word.empty() && (word.back() == '"' || word.back() == '\'' || word.back() == ')' || word.back() == ']'))
         word.remove_suffix(1);
     return !word.empty() && (word.back() == '.' || word.back() == '?' || word.back() == '!');
-}
-
-// The bytes of the UTF-8 sequence at text[at], or 0 if there is none (a stray or truncated byte, an overlong form,
-// a surrogate, a code point past U+10FFFF).
-size_t utf8_length(std::string_view text, size_t at) {
-    const auto byte = [&](size_t i) { return static_cast<unsigned char>(text[i]); };
-    const unsigned char lead = byte(at);
-    const size_t n = lead < 0x80 ? 1 : lead >= 0xc2 && lead < 0xe0 ? 2 : lead >= 0xe0 && lead < 0xf0 ? 3 : lead >= 0xf0 && lead < 0xf5 ? 4 : 0;
-    if (n == 0 || at + n > text.size())
-        return 0;
-    for (size_t i = 1; i < n; ++i)
-        if ((byte(at + i) & 0xc0) != 0x80)
-            return 0;
-    if (n == 3 && ((lead == 0xe0 && byte(at + 1) < 0xa0) || (lead == 0xed && byte(at + 1) >= 0xa0)))
-        return 0;
-    if (n == 4 && ((lead == 0xf0 && byte(at + 1) < 0x90) || (lead == 0xf4 && byte(at + 1) >= 0x90)))
-        return 0;
-    return n;
 }
 
 // Seconds with millisecond digits, exact: a sample is 1/16 ms.
@@ -170,7 +153,7 @@ std::string cue_lines(std::string_view text, size_t width) {
                 best_dist = dist;
             }
         }
-        const size_t n = utf8_length(text, i);
+        const size_t n = utf8_seq_len(text, i);
         i += n > 0 ? n : 1;
         ++char_pos;
     }
@@ -182,33 +165,7 @@ std::string cue_lines(std::string_view text, size_t width) {
 }
 
 std::string json_string(std::string_view text) {
-    std::string out = "\"";
-    for (size_t at = 0; at < text.size();) {
-        const char c = text[at];
-        const size_t n = utf8_length(text, at);
-        if (n == 0) {
-            out += "\\ufffd";
-            ++at;
-        } else if (n > 1) {
-            out.append(text, at, n);
-            at += n;
-            continue;
-        } else if (c == '"' || c == '\\') {
-            out += '\\';
-            out += c;
-            ++at;
-        } else if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
-            out += buf;
-            ++at;
-        } else {
-            out += c;
-            ++at;
-        }
-    }
-    out += '"';
-    return out;
+    return format_json_string(text, JsonEscapeStyle::unicode_ctrl);
 }
 
 TranscriptWriter::TranscriptWriter(std::ostream &out, TranscriptFormat format, std::string title)

@@ -1,4 +1,5 @@
 #include "platform/macos.hpp"
+#include "core/utf8.hpp"
 
 #include <Carbon/Carbon.h>
 #include <Security/Security.h>
@@ -86,34 +87,16 @@ std::string executable() {
     return realpath(path, resolved) ? resolved : path;
 }
 
-// `text` without the bytes that are not part of a well-formed UTF-8 sequence (RFC 3629: no overlong forms, no
-// surrogates, nothing above U+10FFFF).
-std::string well_formed(std::string_view text) {
-    std::string out;
-    const auto byte = [&](size_t i) { return i < text.size() ? static_cast<unsigned char>(text[i]) : 0u; };
-    for (size_t at = 0; at < text.size();) {
-        const unsigned lead = byte(at);
-        const size_t length = lead < 0x80                    ? 1
-                              : lead >= 0xC2 && lead <= 0xDF ? 2
-                              : (lead & 0xF0) == 0xE0        ? 3
-                              : lead >= 0xF0 && lead <= 0xF4 ? 4
-                                                             : 0;
-        // The second byte's range excludes overlong forms, surrogates and code points above U+10FFFF.
-        const unsigned lo = lead == 0xE0 ? 0xA0 : lead == 0xF0 ? 0x90 : 0x80;
-        const unsigned hi = lead == 0xED ? 0x9F : lead == 0xF4 ? 0x8F : 0xBF;
-        bool valid = length > 0 && (length == 1 || (byte(at + 1) >= lo && byte(at + 1) <= hi));
-        for (size_t i = 2; valid && i < length; ++i)
-            valid = (byte(at + i) & 0xC0) == 0x80;
-        if (valid)
-            out.append(text, at, length);
-        at += valid ? length : 1;
-    }
-    return out;
-}
-
 Owned<CFStringRef> decode(std::string_view utf8) {
     return Owned<CFStringRef>(CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(utf8.data()),
                                                       CFIndex(utf8.size()), kCFStringEncodingUTF8, false));
+}
+
+Owned<CFStringRef> decode_sanitized(std::string_view utf8) {
+    auto string = decode(utf8);
+    if (!string)
+        string = decode(strip_ill_formed_utf8(utf8));
+    return string;
 }
 
 std::string cfstring_to_utf8(CFStringRef str) {
@@ -182,9 +165,7 @@ bool is_terminal_pty_executable(std::string_view lower_name) noexcept {
 std::u16string decode_normalized_u16(std::string_view utf8) {
     if (utf8.empty())
         return {};
-    auto string = decode(utf8);
-    if (!string)
-        string = decode(well_formed(utf8));
+    auto string = decode_sanitized(utf8);
     if (!string)
         return {};
     const std::u16string raw = cfstring_to_u16(string.get());
@@ -669,7 +650,7 @@ void type_text(std::string_view utf8, WakeSignal *modifier_release_wake) {
     auto string = decode(utf8);
     if (!string) {
         // A transcript can end inside a multi-byte character; one bad byte must not cost the words around it.
-        const auto kept = well_formed(utf8);
+        const auto kept = strip_ill_formed_utf8(utf8);
         std::fprintf(stderr, "ane-dictate: typing without %zu byte(s) that are not valid UTF-8\n",
                      utf8.size() - kept.size());
         string = decode(kept);
@@ -731,9 +712,7 @@ void erase_chars(size_t count, WakeSignal *modifier_release_wake) {
 size_t count_composed_characters(std::string_view utf8) {
     if (utf8.empty())
         return 0;
-    auto string = decode(utf8);
-    if (!string)
-        string = decode(well_formed(utf8));
+    auto string = decode_sanitized(utf8);
     if (!string)
         return 0;
     const CFIndex len = CFStringGetLength(string.get());

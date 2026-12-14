@@ -89,8 +89,6 @@ DEFAULT_LABEL_BASELINE: dict[str, int] = {
     "src/ane/safetensors.cpp": 1,       # JSON string escape char switch
     "src/asr/bundle_manifest.cpp": 1,   # JSON string escape char switch
     "src/asr/cohere/cohere_cpu.cpp": 1, # JSON string escape char switch
-    "src/core/diag_trace.cpp": 1,       # JSON control-byte escape switch
-    "src/core/voice_commands.cpp": 1,   # UTF-8 1..4 byte-length switch
     "src/platform/macos.cpp": 1,        # Open Apple C enum CGEventType switch
 }
 
@@ -1307,7 +1305,7 @@ def test_coding_rules_detectors() -> None:
     # 11. Repo-wide switch default: ratchet
     assert not _find_default_label_ratchet_violations(
         '// default:\nconst char *s = "default:";\nswitch (c) { case 1: break; default: break; }\n',
-        "src/core/diag_trace.cpp",
+        "src/platform/macos.cpp",
         DEFAULT_LABEL_BASELINE,
     )
     assert _find_default_label_ratchet_violations(
@@ -1317,7 +1315,7 @@ def test_coding_rules_detectors() -> None:
     )
     assert _find_default_label_ratchet_violations(
         "switch (c) { default: break; }\nswitch (d) { default: break; }\n",
-        "src/core/diag_trace.cpp",
+        "src/platform/macos.cpp",
         DEFAULT_LABEL_BASELINE,
     )
 

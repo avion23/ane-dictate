@@ -2428,13 +2428,16 @@ int main() {
             expect(tick2.text(), "", "P1.4 T6: 400 ms boundary enforces 160 ms fast_horizon on word age");
         }
 
-        // T9 (P1.7): same_word preserves meaning-bearing signs/operators/units while folding sentence decoration.
+        // T9 (P1.7): same_word preserves meaning-bearing signs/operators/units while folding sentence decoration,
+        // and rejects overlong RFC 3629 UTF-8 / UTF-16 surrogate halves rather than folding them as ASCII punctuation.
         expect(!same_word("-5", "5") && !same_word("C++", "C") && !same_word("$100", "100") &&
                        !same_word("50%", "50") && same_word("hello,", "Hello") &&
-                       same_word("\xE2\x80\x9EJa.\xE2\x80\x9C", "ja")
+                       same_word("\xE2\x80\x9EJa.\xE2\x80\x9C", "ja") &&
+                       !same_word("hello\xC0\xAE", "hello") && !same_word("hello\xE0\x80\xAE", "hello") &&
+                       !same_word("a\xED\xA0\x80", "a\xED\xBF\xBF")
                    ? "ok"
                    : "bad",
-               "ok", "P1.7 T9: same_word preserves meaning-bearing punctuation");
+               "ok", "P1.7 T9: same_word preserves meaning-bearing punctuation and enforces RFC 3629 UTF-8");
     }
 
     {

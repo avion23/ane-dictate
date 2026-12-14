@@ -1,4 +1,5 @@
 #include "core/voice_commands.hpp"
+#include "core/utf8.hpp"
 
 namespace dictate {
 namespace {
@@ -19,46 +20,7 @@ constexpr bool is_sentence_terminator(char c) noexcept {
     return c == '.' || c == '!' || c == '?';
 }
 
-// Strict RFC 3629 UTF-8 sequence length at text[at], or 0 if malformed/truncated/overlong/surrogate.
-size_t utf8_seq_length(std::string_view text, size_t at) noexcept {
-    const auto byte = [&](size_t i) noexcept { return static_cast<unsigned char>(text[i]); };
-    const unsigned char lead = byte(at);
-    const size_t n = lead < 0x80                ? 1
-                     : lead >= 0xc2 && lead < 0xe0 ? 2
-                     : lead >= 0xe0 && lead < 0xf0 ? 3
-                     : lead >= 0xf0 && lead < 0xf5 ? 4
-                                                   : 0;
-    if (n == 0 || at + n > text.size())
-        return 0;
-    for (size_t i = 1; i < n; ++i) {
-        if ((byte(at + i) & 0xc0) != 0x80)
-            return 0;
-    }
-    if (n == 3 && ((lead == 0xe0 && byte(at + 1) < 0xa0) || (lead == 0xed && byte(at + 1) >= 0xa0)))
-        return 0;
-    if (n == 4 && ((lead == 0xf0 && byte(at + 1) < 0x90) || (lead == 0xf4 && byte(at + 1) >= 0x90)))
-        return 0;
-    return n;
-}
 
-uint32_t decode_utf8_cp(std::string_view text, size_t at, size_t &seq_len) noexcept {
-    seq_len = utf8_seq_length(text, at);
-    if (seq_len == 0) {
-        seq_len = 1;
-        return 0xFFFDu;
-    }
-    const auto b = [&](size_t offset) noexcept { return static_cast<uint32_t>(static_cast<unsigned char>(text[at + offset])); };
-    switch (seq_len) {
-    case 1:
-        return b(0);
-    case 2:
-        return ((b(0) & 0x1Fu) << 6) | (b(1) & 0x3Fu);
-    case 3:
-        return ((b(0) & 0x0Fu) << 12) | ((b(1) & 0x3Fu) << 6) | (b(2) & 0x3Fu);
-    default:
-        return ((b(0) & 0x07u) << 18) | ((b(1) & 0x3Fu) << 12) | ((b(2) & 0x3Fu) << 6) | (b(3) & 0x3Fu);
-    }
-}
 
 constexpr bool is_closing_wrapper_cp(uint32_t cp) noexcept {
     return cp == '"' || cp == '\'' || cp == ')' || cp == ']' || cp == '}' ||
@@ -89,7 +51,7 @@ bool is_open_tail_punct_glue(std::string_view text) noexcept {
         return false;
     for (size_t at = 0; at < text.size();) {
         size_t seq_len = 0;
-        const uint32_t cp = decode_utf8_cp(text, at, seq_len);
+        const uint32_t cp = decode_utf8(text, at, seq_len);
         const bool punct = cp == '.' || cp == '!' || cp == '?' || cp == ',' || cp == ';' || cp == ':' ||
                            is_closing_wrapper_cp(cp);
         if (!punct)
@@ -142,7 +104,7 @@ bool ends_at_sentence_boundary(std::string_view text) noexcept {
         while (back > 0 && (static_cast<unsigned char>(text[back]) & 0xc0u) == 0x80u)
             --back;
         size_t seq_len = 0;
-        const uint32_t cp = decode_utf8_cp(text, back, seq_len);
+        const uint32_t cp = decode_utf8(text, back, seq_len);
         if (back + seq_len != text.size() || !is_closing_wrapper_cp(cp))
             break;
         text.remove_suffix(seq_len);
@@ -165,7 +127,7 @@ bool is_mid_clause_tail(std::string_view text) noexcept {
     if (text.size() >= 3) {
         const size_t at = text.size() - 3;
         size_t seq_len = 0;
-        const uint32_t cp = decode_utf8_cp(text, at, seq_len);
+        const uint32_t cp = decode_utf8(text, at, seq_len);
         if (seq_len == 3 && (cp == 0x2013u || cp == 0x2014u))
             return true;
     }
@@ -192,7 +154,7 @@ bool first_alpha_is_lower(std::string_view clause) noexcept {
     if (clause.empty())
         return false;
     size_t seq_len = 0;
-    const uint32_t cp = decode_utf8_cp(clause, 0, seq_len);
+    const uint32_t cp = decode_utf8(clause, 0, seq_len);
     return (cp >= 'a' && cp <= 'z') || cp == 0x00E4u || cp == 0x00F6u || cp == 0x00FCu || cp == 0x00DFu;
 }
 
@@ -214,7 +176,7 @@ std::string_view next_clause(std::string_view text, size_t &pos) noexcept {
             size_t end = i + 1;
             while (end < text.size()) {
                 size_t seq_len = 0;
-                const uint32_t cp = decode_utf8_cp(text, end, seq_len);
+                const uint32_t cp = decode_utf8(text, end, seq_len);
                 if (!is_closing_wrapper_cp(cp))
                     break;
                 end += seq_len;
@@ -226,7 +188,7 @@ std::string_view next_clause(std::string_view text, size_t &pos) noexcept {
             ++i;
             continue;
         }
-        const size_t seq_len = utf8_seq_length(text, i);
+        const size_t seq_len = utf8_seq_len(text, i);
         i += seq_len > 0 ? seq_len : 1;
     }
     pos = text.size();
@@ -347,7 +309,7 @@ bool normalize_command_candidate(std::string_view raw, char (&out)[32], size_t &
         }
 
         // Copy valid UTF-8 sequence verbatim (e.g., already-lowercase ä/ö/ü/ß).
-        const size_t seq_len = utf8_seq_length(sv, i);
+        const size_t seq_len = utf8_seq_len(sv, i);
         const size_t step = seq_len > 0 ? seq_len : 1;
         for (size_t k = 0; k < step; ++k) {
             if (!append_byte(sv[i + k]))
@@ -393,7 +355,7 @@ bool contains_any_command_clause(std::string_view text) noexcept {
 UtfMetrics count_utf_metrics(std::string_view text) noexcept {
     UtfMetrics metrics{};
     for (size_t i = 0; i < text.size();) {
-        const size_t n = utf8_seq_length(text, i);
+        const size_t n = utf8_seq_len(text, i);
         if (n == 0) {
             // Invalid byte counts as one U+FFFD replacement scalar (1 UTF-8 char, 1 UTF-16 code unit).
             ++metrics.utf8_chars;

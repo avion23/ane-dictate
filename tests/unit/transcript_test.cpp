@@ -1,5 +1,6 @@
 // Checks the transcript documents (txt, srt, vtt, json, md) and how words are cut into their segments.
 #include "core/transcript.hpp"
+#include "core/utf8.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -191,6 +192,8 @@ int main() {
            "json_string: UTF-8 stays as it is");
     expect(json_string("bad \xff\xc3 \xed\xa0\x80 end"), "\"bad \\ufffd\\ufffd \\ufffd\\ufffd\\ufffd end\"",
            "json_string: bytes that are not UTF-8 become U+FFFD");
+    expect(strip_ill_formed_utf8("ok \xc3\xa9 \xff\xc0\xae\xed\xa0\x80\xf4\x90\x80\x80 end"), "ok \xc3\xa9  end",
+           "strip_ill_formed_utf8: drops overlong, surrogate, >U+10FFFF, and stray bytes");
     expect(document(TranscriptFormat::json, {{word("x.", 0, 100, std::numeric_limits<float>::quiet_NaN())}}, 100, "n")
                        .find("\"confidence\": 0.000") != std::string::npos
                ? "zero"
