@@ -286,6 +286,36 @@ void test_hotkey_filter() {
           "synthetic Escape passes through");
 }
 
+void test_composed_character_backspace_counts() {
+    check(count_composed_characters("") == 0, "empty string has 0 composed characters");
+    check(count_composed_characters("Hello!") == 6, "ASCII characters count 1:1");
+    check(count_composed_characters("Line 1\n\nLine 2") == 14, "double LF counts as 2 Return backspaces");
+    check(count_composed_characters("A\r\nB") == 3, "CRLF counts as 1 composed newline matching type_text()");
+
+    // NFC vs NFD combining marks: macOS Backspace deletes the composed grapheme (base + combining accent) in 1 press.
+    check(count_composed_characters("Gr\xc3\xbc\xc3\x9f" "e") == 5, "NFC Grüße = 5 composed characters");
+    check(count_composed_characters("Gru\xcc\x88\xc3\x9f" "e") == 5, "NFD Gru+U+0308+ße = 5 composed characters");
+    check(count_composed_characters("Asuncio\xcc\x81n") == 8, "NFD Asunción = 8 composed characters");
+
+    // Emoji: surrogate pair (1), skin-tone modifier (1), Regional Indicator flags (1 per flag), ZWJ family (1), keycap (1).
+    check(count_composed_characters("Hi \xf0\x9f\x9a\x80") == 4, "Hi + rocket emoji = 4 Backspaces");
+    check(count_composed_characters("\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd") == 1,
+          "thumbs-up + medium skin tone = 1 Backspace (2 scalars, 4 UTF-16 units)");
+    check(count_composed_characters("\xf0\x9f\x87\xb5\xf0\x9f\x87\xbe") == 1,
+          "Paraguay flag (2 regional indicators) = 1 Backspace");
+    check(count_composed_characters("\xf0\x9f\x87\xb5\xf0\x9f\x87\xbe\xf0\x9f\x87\xa9\xf0\x9f\x87\xaa") == 2,
+          "two adjacent flags (PY + DE) = 2 Backspaces");
+    check(count_composed_characters(
+              "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7\xe2\x80\x8d\xf0\x9f\x91\xa6") == 1,
+          "4-person ZWJ family emoji = 1 Backspace (7 scalars, 11 UTF-16 units)");
+    check(count_composed_characters("1\xef\xb8\x8f\xe2\x83\xa3") == 1,
+          "keycap 1 (digit + VS16 + combining enclosing keycap) = 1 Backspace");
+
+    // Malformed UTF-8 bytes are stripped by well_formed() in type_text(), so Backspace count matches typed characters.
+    const std::string malformed = std::string("A") + "\xff\xfe" + "Z";
+    check(count_composed_characters(malformed) == 2, "malformed UTF-8 fallback matches well_formed() typed characters");
+}
+
 void test_accessibility_status_report() {
     const std::string bin = "/opt/homebrew/Cellar/ane-dictate/0.10.0/bin/ane-dictate";
     const auto s1 = format_accessibility_status(true, std::string("OK idle"), bin);
@@ -354,6 +384,7 @@ int main(int argc, char **argv) {
     test_recorder_f32_headroom_and_nonfinite_safety();
     test_recorder_level_callback_atomicity();
     test_hotkey_filter();
+    test_composed_character_backspace_counts();
     test_accessibility_status_report();
     test_audio_file_errors_and_safety();
     {

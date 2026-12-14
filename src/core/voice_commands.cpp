@@ -458,13 +458,14 @@ void VoiceCommandProcessor::pop_span() noexcept {
         head_ = 0;
 }
 
-void VoiceCommandProcessor::apply_scratch_that(VoiceEditAction &action) noexcept {
+void VoiceCommandProcessor::apply_scratch_that(VoiceEditAction &action) {
     if (count_ == 0)
         return;
     const CommittedSpan &top = ring_at(count_ - 1);
     if (top.on_screen) {
         action.erase_utf8_chars += top.utf8_chars;
         action.erase_utf16_units += top.utf16_units;
+        action.erased_text.insert(0, top.text);
     } else if (action.insert_text.size() >= top.text.size()) {
         action.insert_text.resize(action.insert_text.size() - top.text.size());
     } else {
@@ -485,6 +486,7 @@ void VoiceCommandProcessor::apply_undo_sentence(VoiceEditAction &action) {
             if (top.on_screen) {
                 action.erase_utf8_chars += tail_metrics.utf8_chars;
                 action.erase_utf16_units += tail_metrics.utf16_units;
+                action.erased_text.insert(0, tail.data(), tail.size());
             } else if (action.insert_text.size() >= tail.size()) {
                 action.insert_text.resize(action.insert_text.size() - tail.size());
             } else {
@@ -502,6 +504,7 @@ void VoiceCommandProcessor::apply_undo_sentence(VoiceEditAction &action) {
         if (top.on_screen) {
             action.erase_utf8_chars += top.utf8_chars;
             action.erase_utf16_units += top.utf16_units;
+            action.erased_text.insert(0, top.text);
         } else if (action.insert_text.size() >= top.text.size()) {
             action.insert_text.resize(action.insert_text.size() - top.text.size());
         } else {

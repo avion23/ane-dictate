@@ -35,11 +35,12 @@ struct VoiceEditAction {
     size_t erase_utf16_units = 0;
     std::string insert_text;
     VoiceCommandKind command = VoiceCommandKind::none;
+    std::string erased_text{};
 };
 
 inline bool operator==(const VoiceEditAction &a, const VoiceEditAction &b) noexcept {
     return a.erase_utf8_chars == b.erase_utf8_chars && a.erase_utf16_units == b.erase_utf16_units &&
-           a.insert_text == b.insert_text && a.command == b.command;
+           a.insert_text == b.insert_text && a.command == b.command && a.erased_text == b.erased_text;
 }
 inline bool operator!=(const VoiceEditAction &a, const VoiceEditAction &b) noexcept { return !(a == b); }
 
@@ -95,7 +96,7 @@ class VoiceCommandProcessor {
 
     void push_span(std::string text, bool on_screen);
     void pop_span() noexcept;
-    void apply_scratch_that(VoiceEditAction &action) noexcept;
+    void apply_scratch_that(VoiceEditAction &action);
     void apply_undo_sentence(VoiceEditAction &action);
 
     std::array<CommittedSpan, history_capacity> ring_{};

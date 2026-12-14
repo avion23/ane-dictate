@@ -99,6 +99,13 @@ struct SimulatedDocument {
     std::u16string utf16_buf;
 
     void apply(const VoiceEditAction &action, const char *step_label) {
+        // Verify erased_text matches exact UTF-8/UTF-16 metrics and is the exact suffix of the on-screen document.
+        expect_eq(count_utf_metrics(action.erased_text), UtfMetrics{action.erase_utf8_chars, action.erase_utf16_units},
+                  step_label);
+        if (action.erased_text.size() > utf8_buf.size() ||
+            std::string_view(utf8_buf).substr(utf8_buf.size() - action.erased_text.size()) != action.erased_text) {
+            fail(step_label, "erased_text did not match exact suffix of on-screen UTF-8 document");
+        }
         // Erase on macOS (UTF-8 codepoints) and iOS (UTF-16 code units) independently.
         pop_back_utf8_codepoints(utf8_buf, action.erase_utf8_chars);
         if (action.erase_utf16_units <= utf16_buf.size()) {
@@ -538,8 +545,31 @@ void test_command_names_and_empty_input() {
 
     VoiceCommandProcessor proc;
     const auto empty_act = proc.process("", true);
-    expect_true(empty_act == VoiceEditAction{0, 0, "", VoiceCommandKind::none}, "empty input action");
+    expect_true(empty_act == VoiceEditAction{0, 0, "", VoiceCommandKind::none, ""}, "empty input action");
     expect_eq(proc.history_size(), 0, "empty input does not push to ring");
+
+    // Multi-codepoint grapheme clusters (ZWJ family + Regional Indicator flag + skin-tone modifier) and multi-clause
+    // scratch + mid-insert + undo_sentence preserve exact chronological erased_text for macOS Backspace cluster counting.
+    {
+        VoiceCommandProcessor gp;
+        SimulatedDocument doc;
+        const std::string grapheme_span =
+            "Hi \xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7\xe2\x80\x8d\xf0\x9f\x91\xa6 "
+            "\xf0\x9f\x87\xb5\xf0\x9f\x87\xbe \xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd!";
+        doc.apply(gp.process(grapheme_span, true), "grapheme push");
+        const auto act = gp.process("Scratch that.", true);
+        expect_eq(act.erased_text, grapheme_span, "grapheme scratch_that preserves exact UTF-8 erased_text");
+        doc.apply(act, "grapheme undo");
+        expect_eq(doc.utf8_buf, "", "grapheme doc cleared");
+
+        doc.apply(gp.process("Hello", true), "stack 1");
+        doc.apply(gp.process(" world", true), "stack 2");
+        const auto stack_act = gp.process("Scratch that. Mid \xf0\x9f\x87\xb5\xf0\x9f\x87\xbe. Delete last sentence.", true);
+        expect_eq(stack_act.erased_text, "Hello world", "interleaved scratch + uncommitted insert + undo_sentence");
+        expect_eq(stack_act.insert_text, "", "interleaved uncommitted insert cancelled cleanly");
+        doc.apply(stack_act, "stack undo");
+        expect_eq(doc.utf8_buf, "", "stack doc cleared");
+    }
 }
 
 void test_partition_invariance_and_unicode_wrappers() {

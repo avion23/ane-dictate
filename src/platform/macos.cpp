@@ -251,6 +251,32 @@ void erase_chars(size_t count, WakeSignal *modifier_release_wake) {
         post_key(source.get(), key_delete, nullptr, 0);
 }
 
+size_t count_composed_characters(std::string_view utf8) {
+    if (utf8.empty())
+        return 0;
+    auto string = decode(utf8);
+    if (!string)
+        string = decode(well_formed(utf8));
+    if (!string)
+        return 0;
+    const CFIndex len = CFStringGetLength(string.get());
+    size_t clusters = 0;
+    for (CFIndex at = 0; at < len;) {
+        // Match type_text(), which collapses CRLF into a single Return keystroke.
+        if (CFStringGetCharacterAtIndex(string.get(), at) == u'\r') {
+            at += (at + 1 < len && CFStringGetCharacterAtIndex(string.get(), at + 1) == u'\n') ? 2 : 1;
+            ++clusters;
+            continue;
+        }
+        const CFRange range = CFStringGetRangeOfComposedCharactersAtIndex(string.get(), at);
+        const CFIndex next =
+            (range.length > 0 && range.location + range.length > at) ? (range.location + range.length) : (at + 1);
+        at = next;
+        ++clusters;
+    }
+    return clusters;
+}
+
 struct Hotkeys::AccessObserver {
     std::atomic<bool> alive{true};
     const std::shared_ptr<WakeSignal> wake;

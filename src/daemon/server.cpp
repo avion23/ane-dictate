@@ -460,6 +460,7 @@ class EngineActor {
 
     struct EmitResult {
         bool ok = true;
+        size_t erased_clusters = 0;
         VoiceEditAction action{};
     };
 
@@ -479,14 +480,16 @@ class EngineActor {
                              "Accessibility (dictated text is dropped until then)\n",
                              executable_path().c_str());
             }
-            return {false, {}};
+            return {false, 0, {}};
         }
         VoiceEditAction action = voice_cmd_.process(text, voice_commands_);
-        if (action.erase_utf8_chars > 0)
-            erase_chars(action.erase_utf8_chars, modifier_release_wake_.get());
+        const size_t erase_count =
+            !action.erased_text.empty() ? count_composed_characters(action.erased_text) : action.erase_utf8_chars;
+        if (erase_count > 0)
+            erase_chars(erase_count, modifier_release_wake_.get());
         if (!action.insert_text.empty())
             type_text(action.insert_text, modifier_release_wake_.get());
-        return {true, std::move(action)};
+        return {true, erase_count, std::move(action)};
     }
 
     void record_audio_health(size_t &last_dropped, size_t &last_recoveries) noexcept {
@@ -859,7 +862,7 @@ class EngineActor {
                 const size_t delta_words = count_words(typed.action.insert_text, typed_words);
                 typed_words += delta_words;
                 engine_.record_diag(DiagKind::word_commit, clamp_i32(delta_words),
-                                    clamp_i32(typed.action.erase_utf8_chars),
+                                    clamp_i32(typed.erased_clusters),
                                     voice_command_name(typed.action.command), 1u);
             }
             if (hud_ && !is_cancelled() && engine_.session_state() == SessionState::live_active) {
