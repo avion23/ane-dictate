@@ -69,26 +69,26 @@ add_library(dictate_ane_io STATIC
   src/ane/fp16.cpp
   src/ane/safetensors.cpp)
 target_include_directories(dictate_ane_io PUBLIC src)
-target_compile_options(dictate_ane_io PRIVATE ${strict_flags})
+target_compile_options(dictate_ane_io PRIVATE ${strict_flags} ${fsm_switch_flags})
 
 # 2b. Shared NEON SDOT INT8 linear-algebra primitive (used by the Cohere CPU decoder).
 add_library(dictate_int8 STATIC src/asr/int8_gemv.cpp)
 target_include_directories(dictate_int8 PUBLIC src)
-target_compile_options(dictate_int8 PRIVATE ${strict_flags})
+target_compile_options(dictate_int8 PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(dictate_int8 PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_int8 PRIVATE "-framework Accelerate")
 
 # 3a. Cohere Transcribe 2.0 CoreML ANE backend (CoreML ANE encoder + CPU INT8 GQA/SwiGLU decoder, 0% GPU).
 add_library(dictate_cohere_core STATIC src/asr/cohere/cohere_cpu.cpp)
 target_include_directories(dictate_cohere_core PUBLIC src)
-target_compile_options(dictate_cohere_core PRIVATE ${strict_flags})
+target_compile_options(dictate_cohere_core PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(dictate_cohere_core PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_cohere_core PUBLIC dictate_core dictate_ane_io dictate_int8 PRIVATE "-framework Accelerate")
 
 add_library(dictate_cohere_coreml STATIC src/asr/cohere/cohere_coreml.mm)
 set_source_files_properties(src/asr/cohere/cohere_coreml.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_include_directories(dictate_cohere_coreml PUBLIC src)
-target_compile_options(dictate_cohere_coreml PRIVATE ${strict_flags})
+target_compile_options(dictate_cohere_coreml PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(dictate_cohere_coreml PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_cohere_coreml PUBLIC dictate_core
   PRIVATE dictate_cohere_core "-framework CoreML" "-framework Foundation" "-framework Accelerate")
@@ -96,7 +96,7 @@ target_link_libraries(dictate_cohere_coreml PUBLIC dictate_core
 # 3. ASR facade: canonical bundle manifest inspection, quiet-point chunking, and backend factory.
 add_library(dictate_asr STATIC src/asr/bundle_manifest.cpp src/asr/transcriber.cpp src/asr/long_audio.cpp)
 target_include_directories(dictate_asr PUBLIC src)
-target_compile_options(dictate_asr PRIVATE ${strict_flags})
+target_compile_options(dictate_asr PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_cohere_coreml)
 
 # 3b. Narrow C99 Hourglass FFI (CoreML-only portable boundary consumed by iOS bridge and C11 callers).
@@ -112,6 +112,7 @@ add_library(dictate_platform STATIC
   src/platform/macos.cpp
   src/platform/hud.mm)
 set_source_files_properties(src/platform/recorder.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
+set_source_files_properties(src/platform/audio_file.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
 set_source_files_properties(src/platform/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;${fsm_switch_flags}")
 target_include_directories(dictate_platform PUBLIC src)
 target_compile_options(dictate_platform PRIVATE ${strict_flags})
@@ -134,7 +135,7 @@ add_executable(ane-dictate
   src/cli/batch.cpp
   src/cli/download.mm)
 set_source_files_properties(src/cli/download.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_compile_options(ane-dictate PRIVATE ${strict_flags})
+target_compile_options(ane-dictate PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ane-dictate PRIVATE dictate_daemon "-framework Foundation" "-framework Network")
 # The embedded Info.plist names the microphone use for the macOS privacy prompt of the background service.
@@ -261,7 +262,7 @@ set_tests_properties(stream audio sample_window recorder config ipc transcript d
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)
-target_compile_options(eval-stream PRIVATE ${strict_flags})
+target_compile_options(eval-stream PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_link_libraries(eval-stream PRIVATE dictate_asr)
 # The --mode parser runs everywhere; the single-load equivalence of --mode both needs a downloaded model and is
 # skipped (exit 77) without one.

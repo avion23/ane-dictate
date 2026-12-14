@@ -1624,11 +1624,27 @@ def test_cmake_enforces_unit_timeouts_and_switch_enum() -> None:
     assert re.search(r'PROPERTIES\s+LABELS\s+"unit"\s+TIMEOUT\s+\d+', cmake_text), (
         'CMakeLists.txt must enforce a bounded TIMEOUT on LABELS "unit" tests'
     )
-    for target in ("dictate_core", "dictate_ffi", "dictate_daemon"):
+    for target in (
+        "dictate_core",
+        "dictate_ane_io",
+        "dictate_int8",
+        "dictate_cohere_core",
+        "dictate_cohere_coreml",
+        "dictate_asr",
+        "dictate_ffi",
+        "dictate_daemon",
+        "ane-dictate",
+        "eval-stream",
+    ):
         assert re.search(
-            rf"target_compile_options\(\s*{target}\s+PRIVATE\s+\$\{{strict_flags\}}\s+\$\{{fsm_switch_flags\}}\s*\)",
+            rf"target_compile_options\(\s*{re.escape(target)}\s+PRIVATE\s+\$\{{strict_flags\}}\s+\$\{{fsm_switch_flags\}}\s*\)",
             cmake_text,
         ), f"CMakeLists.txt must enable fsm_switch_flags (-Wswitch-enum) on {target}"
+    for platform_src in ("src/platform/recorder.cpp", "src/platform/audio_file.cpp", "src/platform/hud.mm"):
+        assert re.search(
+            rf'set_source_files_properties\(\s*{re.escape(platform_src)}\s+PROPERTIES\s+COMPILE_OPTIONS\s+"[^"]*\$\{{fsm_switch_flags\}}[^"]*"\)',
+            cmake_text,
+        ), f"CMakeLists.txt must enable fsm_switch_flags (-Wswitch-enum) on {platform_src}"
 
 
 def test_python_ruff_lint_clean() -> None:
