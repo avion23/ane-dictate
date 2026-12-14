@@ -9,6 +9,7 @@
 #include "daemon/ipc.hpp"
 #include "daemon/server.hpp"
 #include "daemon/session_fsm.hpp"
+#include "platform/macos.hpp"
 #include "platform/recorder.hpp"
 #include "platform/wake_signal.hpp"
 
@@ -46,6 +47,19 @@ void serve_for_test(
     std::function<Recorder::Wake(size_t until_sample, Clock::time_point deadline,
                                  const std::function<bool()> &interrupted)>
         on_wait_for);
+
+void serve_for_test_live(
+    Transcriber &transcriber, const ServeOptions &options, std::shared_ptr<WakeSignal> wake,
+    const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready,
+    const std::function<void(std::function<void(bool cancel)>)> &on_live_control,
+    std::function<bool(std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
+                       std::vector<float> *out_samples, size_t *out_count, Recorder::CaptureState *out_state)>
+        on_recorder_op,
+    std::function<Recorder::Wake(size_t until_sample, Clock::time_point deadline,
+                                 const std::function<bool()> &interrupted)>
+        on_wait_for,
+    std::function<bool()> is_trusted, std::function<void()> on_prompt,
+    std::function<void(std::string_view)> on_type, std::function<void(size_t)> on_erase);
 } // namespace dictate::detail
 
 namespace {
@@ -830,6 +844,280 @@ int main() {
               "trigger test-recorder EVFILT_USER shutdown");
         tserver.join();
         unlink((test_sock + ".lock").c_str());
+    }
+
+    // 7. Live dictation session resilience: upfront Accessibility pre-check on live_start, mid-session TCC grant
+    //    flushing buffered commits (including composed emoji Backspace erase), and 5.0 s startup / route-recovery grace.
+    {
+        class LiveSeqTranscriber final : public Transcriber {
+          public:
+            std::atomic<int> pass_count{0};
+            std::atomic<bool> finalize_phase{false};
+            const char *encoder_device() const override { return "test"; }
+
+          protected:
+            std::string transcribe(const float *, size_t, Language) override { return ""; }
+            std::vector<Word> transcribe_words(const float *, size_t n, Language) override {
+                pass_count.fetch_add(1, std::memory_order_acq_rel);
+                if (!finalize_phase.load(std::memory_order_acquire)) {
+                    // Two consecutive speech ticks agree on "Wrong 🇵🇾." while holding "tail" back inside horizon.
+                    return {
+                        {"Wrong", 0, std::min<size_t>(2400, n), 0.99f},
+                        {"\xf0\x9f\x87\xb5\xf0\x9f\x87\xbe.", std::min<size_t>(2400, n), std::min<size_t>(4800, n), 0.99f},
+                        {"tail", std::min<size_t>(n > 1600 ? n - 1600 : 0, n), n, 0.80f},
+                    };
+                }
+                // Finalize pass emits "Scratch that. Right text." after the committed "Wrong 🇵🇾.".
+                return {
+                    {"Wrong", 0, std::min<size_t>(2400, n), 0.99f},
+                    {"\xf0\x9f\x87\xb5\xf0\x9f\x87\xbe.", std::min<size_t>(2400, n), std::min<size_t>(4800, n), 0.99f},
+                    {"Scratch", std::min<size_t>(5200, n), std::min<size_t>(6800, n), 0.99f},
+                    {"that.", std::min<size_t>(6800, n), std::min<size_t>(8400, n), 0.99f},
+                    {"Right", std::min<size_t>(8800, n), std::min<size_t>(10400, n), 0.99f},
+                    {"text.", std::min<size_t>(10400, n), n, 0.99f},
+                };
+            }
+        };
+
+        struct LiveTestRecorder {
+            std::shared_ptr<WakeSignal> wake = std::make_shared<WakeSignal>();
+            SpscSampleRing ring;
+            SampleWindow samples;
+            std::atomic<Recorder::CaptureState> state{Recorder::CaptureState::stopped};
+            std::atomic<size_t> produced{0};
+            std::atomic<size_t> recoveries{0};
+            std::atomic<int64_t> first_wait_budget_ms{0};
+            std::atomic<int64_t> steady_wait_budget_ms{0};
+            std::atomic<int64_t> post_recovery_budget_ms{0};
+            std::atomic<int> wait_calls{0};
+            WakeSignal first_wait_entered;
+
+            void push_tone(size_t count) {
+                std::vector<float> buf(count);
+                const size_t base = produced.load(std::memory_order_relaxed);
+                for (size_t i = 0; i < count; ++i)
+                    buf[i] = static_cast<float>(0.25 * std::sin(2.0 * 3.141592653589793 * 440.0 * double(base + i) / 16000.0));
+                size_t off = 0;
+                while (off < count) {
+                    const size_t k = ring.push_sanitized(buf.data() + off, count - off);
+                    off += k;
+                    if (k > 0) {
+                        produced.fetch_add(k, std::memory_order_release);
+                        wake->signal();
+                    }
+                }
+            }
+
+            bool on_op(std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *out_slice,
+                       std::vector<float> *, size_t *out_count, Recorder::CaptureState *out_state) {
+                if (cmd == "start") {
+                    ring.discard_all();
+                    samples.reset(mode, mode == SampleWindow::Mode::sliding_window ? audio::window_cap_samples : 0);
+                    produced.store(0, std::memory_order_release);
+                    state.store(Recorder::CaptureState::running, std::memory_order_release);
+                    return true;
+                }
+                if (cmd == "freeze_slice_from") {
+                    (void)ring.drain(samples);
+                    const size_t start = std::max(arg, samples.base());
+                    const size_t end = samples.end();
+                    *out_slice = {samples.take_from(arg), start, end};
+                    state.store(Recorder::CaptureState::frozen, std::memory_order_release);
+                    return true;
+                }
+                if (cmd == "finish_stop" || cmd == "abort") {
+                    ring.discard_all();
+                    (void)samples.take_from(0);
+                    state.store(Recorder::CaptureState::stopped, std::memory_order_release);
+                    wake->signal();
+                    return true;
+                }
+                if (cmd == "slice_from") {
+                    (void)ring.drain(samples);
+                    *out_slice = {samples.snapshot(arg), std::max(arg, samples.base()), samples.end()};
+                    return true;
+                }
+                if (cmd == "discard_before") {
+                    samples.discard_before(arg);
+                    return true;
+                }
+                if (cmd == "dropped_samples") {
+                    *out_count = ring.dropped();
+                    return true;
+                }
+                if (cmd == "recovery_count") {
+                    *out_count = recoveries.load(std::memory_order_acquire);
+                    return true;
+                }
+                if (cmd == "peak_milli") {
+                    *out_count = produced.load(std::memory_order_acquire) > 0 ? 250 : 0;
+                    return true;
+                }
+                if (cmd == "capture_state") {
+                    *out_state = state.load(std::memory_order_acquire);
+                    return true;
+                }
+                return true;
+            }
+
+            Recorder::Wake on_wait_for(size_t until_sample, Clock::time_point deadline,
+                                       const std::function<bool()> &interrupted) {
+                const auto budget_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+                const int call_idx = wait_calls.fetch_add(1, std::memory_order_acq_rel);
+                if (call_idx == 0) {
+                    first_wait_budget_ms.store(budget_ms, std::memory_order_release);
+                    first_wait_entered.signal();
+                } else if (recoveries.load(std::memory_order_acquire) == 0) {
+                    steady_wait_budget_ms.store(budget_ms, std::memory_order_release);
+                } else {
+                    post_recovery_budget_ms.store(budget_ms, std::memory_order_release);
+                }
+                for (;;) {
+                    if (interrupted())
+                        return Recorder::Wake::interrupted;
+                    if (state.load(std::memory_order_acquire) != Recorder::CaptureState::running)
+                        return Recorder::Wake::stopped;
+                    if (produced.load(std::memory_order_acquire) >= until_sample)
+                        return Recorder::Wake::audio;
+                    if (Clock::now() >= deadline)
+                        return Recorder::Wake::timeout;
+                    (void)wake->wait_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(5)));
+                }
+            }
+        };
+
+        const std::string live_sock = dir + "/live_ax.sock";
+        LiveSeqTranscriber lmodel;
+        LiveTestRecorder lrec;
+        std::atomic<bool> ax_ok{false};
+        std::atomic<int> prompt_count{0};
+        // Single-writer on EngineActor thread, read after session returns to idle (happens-before via STATUS == OK idle).
+        std::string rendered_doc;
+        std::atomic<size_t> last_erase_clusters{0};
+        std::function<void(bool)> post_hotkey;
+        WakeSignal lready;
+        std::atomic<int> lkq{-1};
+        std::atomic<uintptr_t> lshut{0};
+
+        ServeOptions lopts{};
+        lopts.backend = Backend::cohere_coreml;
+        lopts.precision = Precision::q8;
+        lopts.socket = live_sock;
+        lopts.language = Language::en;
+        lopts.voice_commands = true;
+
+        std::thread lserver([&] {
+            dictate::detail::serve_for_test_live(
+                lmodel, lopts, lrec.wake,
+                [&](int kq_fd, uintptr_t shut_id) {
+                    lkq.store(kq_fd, std::memory_order_release);
+                    lshut.store(shut_id, std::memory_order_release);
+                    lready.signal();
+                },
+                [&](std::function<void(bool)> fn) { post_hotkey = std::move(fn); },
+                [&](std::string_view cmd, SampleWindow::Mode mode, size_t arg, Recorder::AudioSlice *sl,
+                    std::vector<float> *smp, size_t *cnt, Recorder::CaptureState *st) {
+                    return lrec.on_op(cmd, mode, arg, sl, smp, cnt, st);
+                },
+                [&](size_t until, Clock::time_point dl, const std::function<bool()> &intr) {
+                    return lrec.on_wait_for(until, dl, intr);
+                },
+                [&] { return ax_ok.load(std::memory_order_acquire); },
+                [&] { prompt_count.fetch_add(1, std::memory_order_acq_rel); },
+                [&](std::string_view utf8) { rendered_doc.append(utf8.data(), utf8.size()); },
+                [&](size_t clusters) {
+                    last_erase_clusters.store(clusters, std::memory_order_release);
+                    // Simulate macOS Backspace deleting extended grapheme clusters on rendered_doc.
+                    while (clusters > 0 && !rendered_doc.empty()) {
+                        const size_t before = count_composed_characters(rendered_doc);
+                        while (!rendered_doc.empty()) {
+                            while (!rendered_doc.empty() &&
+                                   (static_cast<unsigned char>(rendered_doc.back()) & 0xC0u) == 0x80u) {
+                                rendered_doc.pop_back();
+                            }
+                            if (!rendered_doc.empty())
+                                rendered_doc.pop_back();
+                            if (count_composed_characters(rendered_doc) < before)
+                                break;
+                        }
+                        --clusters;
+                    }
+                });
+        });
+        check(lready.wait_until(Clock::now() + std::chrono::seconds(2)), "live test daemon ready");
+
+        // Trigger live_start while untrusted: must prompt & record ax_untrusted BEFORE any audio arrives, and grant
+        // 5.0 s startup stall grace.
+        post_hotkey(false);
+        check(lrec.first_wait_entered.wait_until(Clock::now() + std::chrono::seconds(2)),
+              "live session entered initial wait_for");
+        check(prompt_count.load(std::memory_order_acquire) == 1,
+              "live_start checks Accessibility upfront and prompts once before user speaks");
+        check(lrec.first_wait_budget_ms.load(std::memory_order_acquire) >= 4500,
+              "live_start uses 5.0 s startup stall budget while total_samples == 0");
+        const auto st_untrusted = request(live_sock, "STATUS");
+        check(st_untrusted && *st_untrusted == "OK recording (waiting for Accessibility)",
+              "STATUS reports waiting for Accessibility during untrusted live session");
+        const auto tr_start = request(live_sock, "TRACE");
+        check(tr_start && tr_start->find("\"ax_untrusted\"") != std::string::npos,
+              "TRACE records upfront ax_untrusted milestone on live_start");
+
+        // Feed two 1.0 s speech ticks while STILL untrusted so LiveStream commits "Wrong 🇵🇾." in a single span into
+        // untyped_commits_ (both words end <= 4800 samples, well behind the 16000/32000 right horizon).
+        lrec.push_tone(16000);
+        const auto tick1_dl = Clock::now() + std::chrono::seconds(2);
+        while (lmodel.pass_count.load(std::memory_order_acquire) < 1 && Clock::now() < tick1_dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        lrec.push_tone(16000);
+        const auto tick2_dl = Clock::now() + std::chrono::seconds(2);
+        while (lmodel.pass_count.load(std::memory_order_acquire) < 2 && Clock::now() < tick2_dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // Wait until actor parks in wait_for after tick 2 (wait_calls >= 3), verifying steady-state 3.0 s budget.
+        const auto wait3_dl = Clock::now() + std::chrono::seconds(2);
+        while (lrec.wait_calls.load(std::memory_order_acquire) < 3 && Clock::now() < wait3_dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const int64_t steady_ms = lrec.steady_wait_budget_ms.load(std::memory_order_acquire);
+        check(steady_ms >= 2500 && steady_ms <= 3500, "steady-state live ticks use 3.0 s audio_stall budget");
+        check(prompt_count.load(std::memory_order_acquire) == 1, "untrusted session never spams repeated TCC prompts");
+
+        // Simulate a CoreAudio route recovery before the next tick and confirm 5.0 s post-recovery grace is restored.
+        lrec.recoveries.store(1, std::memory_order_release);
+        lrec.push_tone(3200);
+        const auto wait4_dl = Clock::now() + std::chrono::seconds(2);
+        while (lrec.post_recovery_budget_ms.load(std::memory_order_acquire) == 0 && Clock::now() < wait4_dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        check(lrec.post_recovery_budget_ms.load(std::memory_order_acquire) >= 4500,
+              "CoreAudio route recovery restores 5.0 s wait_for grace window");
+
+        // Grant Accessibility mid-session, then toggle hotkey to finalize: buffered "Wrong 🇵🇾" flushes first, and
+        // ". Scratch that. Right text." cancels the uncommitted open_tail '.' and erases exact 7 composed graphemes
+        // ("Wrong 🇵🇾" = 7 clusters, 8 UTF-8 scalar codepoints!) leaving "Right text." with zero lost words!
+        ax_ok.store(true, std::memory_order_release);
+        lmodel.finalize_phase.store(true, std::memory_order_release);
+        post_hotkey(false);
+        const auto idle_dl = Clock::now() + std::chrono::seconds(2);
+        std::optional<std::string> st_after;
+        while (Clock::now() < idle_dl) {
+            st_after = request(live_sock, "STATUS");
+            if (st_after && *st_after == "OK idle")
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(st_after && *st_after == "OK idle",
+              "live session finalized to OK idle (clearing waiting for Accessibility)");
+        check(rendered_doc == "Right text.",
+              "buffered pre-grant text flushed on mid-session TCC grant and erased exact 1-Backspace flag grapheme");
+        // "Wrong 🇵🇾." -> W(1) r(1) o(1) n(1) g(1) ' '(1) 🇵🇾(1!) '.'(1) = 8 composed clusters (vs 9 UTF-8 codepoints).
+        check(last_erase_clusters.load(std::memory_order_acquire) == 8,
+              "Scratch that emitted 8 Backspaces (composed clusters) for 'Wrong 🇵🇾.' instead of 9 scalar codepoints");
+
+        struct kevent trig {};
+        EV_SET(&trig, lshut.load(std::memory_order_acquire), EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        check(kevent(lkq.load(std::memory_order_acquire), &trig, 1, nullptr, 0, nullptr) == 0,
+              "trigger live test EVFILT_USER shutdown");
+        lserver.join();
+        unlink((live_sock + ".lock").c_str());
     }
 
     unlink(wav_path.c_str());

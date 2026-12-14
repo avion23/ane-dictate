@@ -14,6 +14,7 @@ namespace {
 // FastConformer frames span 80 ms (1,280 = 5 x 256), so 256-sample buffers flush every burst with zero remainder.
 constexpr size_t buffers = audio::capture_buffer_count, buffer_samples = audio::capture_buffer_samples;
 constexpr auto route_retry_interval = std::chrono::milliseconds(150);
+constexpr auto route_recovery_grace = std::chrono::milliseconds(5000);
 
 constexpr AudioObjectPropertyAddress addr_default_input{
     kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
@@ -488,12 +489,23 @@ Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock
         if (state_.load(std::memory_order_seq_cst) != CaptureState::running)
             return Wake::stopped;
         if (recovery_flags_.load(std::memory_order_acquire) != route_none) {
-            if (const auto terminal = recover_route(deadline, interrupted))
-                return *terminal;
-            if (!unbounded_deadline && budget > std::chrono::steady_clock::duration::zero()) {
+            // Refresh the recovery and post-recovery deadlines (to at least 5.0 s on standard >= 1 s waits) so an
+            // AirPods A2DP -> HFP profile switch or sleep/wake occurring late in a wait slice never starves reopen.
+            constexpr auto min_rec_grace =
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(route_recovery_grace);
+            const auto rec_budget = budget >= std::chrono::seconds(1) ? std::max(budget, min_rec_grace) : budget;
+            auto rec_deadline = deadline;
+            if (!unbounded_deadline && rec_budget > std::chrono::steady_clock::duration::zero()) {
                 const auto now = std::chrono::steady_clock::now();
                 constexpr auto max_tp = std::chrono::steady_clock::time_point::max();
-                deadline = (now >= max_tp - budget) ? max_tp : (now + budget);
+                rec_deadline = (now >= max_tp - rec_budget) ? max_tp : (now + rec_budget);
+            }
+            if (const auto terminal = recover_route(rec_deadline, interrupted))
+                return *terminal;
+            if (!unbounded_deadline && rec_budget > std::chrono::steady_clock::duration::zero()) {
+                const auto now = std::chrono::steady_clock::now();
+                constexpr auto max_tp = std::chrono::steady_clock::time_point::max();
+                deadline = (now >= max_tp - rec_budget) ? max_tp : (now + rec_budget);
             }
             continue;
         }

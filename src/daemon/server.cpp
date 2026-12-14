@@ -48,6 +48,8 @@ constexpr int signals[] = {SIGINT, SIGTERM};
 constexpr uintptr_t shutdown_event_ident = 1;
 constexpr uintptr_t completion_event_ident = 2;
 constexpr auto audio_stall = std::chrono::milliseconds(3000);
+constexpr auto audio_startup_stall = std::chrono::milliseconds(5000);
+constexpr size_t max_untyped_live_bytes = 16384;
 static_assert(stream_rate == audio::sample_rate && window_limit < max_piece_samples);
 
 // Splits "WORD rest" at the first space.
@@ -219,6 +221,9 @@ struct RecorderPort {
     float peak() const noexcept {
         if (real)
             return real->peak();
+        size_t milli = 0;
+        if (op && op("peak_milli", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &milli, nullptr))
+            return static_cast<float>(milli) / 1000.f;
         return 0.f;
     }
 
@@ -247,6 +252,41 @@ struct RecorderPort {
         if (op)
             (void)op("capture_state", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, nullptr, &st);
         return st;
+    }
+};
+
+// Lightweight non-owning adapter over macOS Accessibility trust + synthetic keyboard output so production calls run
+// directly while unit tests can verify live-session trust transitions and mid-grant buffering without GUI dialogs.
+struct LiveOutputPort {
+    std::function<bool()> trusted_fn;
+    std::function<void()> prompt_fn;
+    std::function<void(std::string_view)> type_fn;
+    std::function<void(size_t)> erase_fn;
+
+    bool is_trusted() const { return trusted_fn ? trusted_fn() : accessibility_trusted(); }
+
+    void prompt_trust() const {
+        if (prompt_fn) {
+            prompt_fn();
+            return;
+        }
+        (void)prompt_accessibility();
+    }
+
+    void type(std::string_view utf8, WakeSignal *modifier_release_wake) const {
+        if (type_fn) {
+            type_fn(utf8);
+            return;
+        }
+        type_text(utf8, modifier_release_wake);
+    }
+
+    void erase(size_t clusters, WakeSignal *modifier_release_wake) const {
+        if (erase_fn) {
+            erase_fn(clusters);
+            return;
+        }
+        erase_chars(clusters, modifier_release_wake);
     }
 };
 
@@ -434,9 +474,12 @@ class EngineActor {
     const size_t max_samples_;
     const bool voice_commands_;
     const Clock::duration idle_trim_delay_;
-    bool untrusted_logged_ = false;   // actor thread only
-    size_t socket_start_dropped_ = 0; // actor thread only
-    VoiceCommandProcessor voice_cmd_; // actor thread only
+    LiveOutputPort output_{};
+    bool untrusted_logged_ = false;              // actor thread only
+    size_t untyped_bytes_ = 0;                   // actor thread only
+    std::vector<std::string> untyped_commits_{}; // actor thread only
+    size_t socket_start_dropped_ = 0;            // actor thread only
+    VoiceCommandProcessor voice_cmd_;            // actor thread only
     std::shared_ptr<WakeSignal> wake_;
     std::shared_ptr<WakeSignal> modifier_release_wake_;
     std::shared_ptr<HotkeyMailbox> mailbox_;
@@ -458,41 +501,104 @@ class EngineActor {
 
     bool is_cancelled() const noexcept { return mailbox_->cancelled() || abort_pending(); }
 
-    struct EmitResult {
-        bool ok = true;
+    void clear_untyped_commits() noexcept {
+        untyped_commits_.clear();
+        untyped_bytes_ = 0;
+    }
+
+    void notify_accessibility_untrusted() {
+        if (hud_ && engine_.is_live())
+            hud_->set(HudState::error, {{}, "Allow Accessibility in Settings"});
+        if (!std::exchange(untrusted_logged_, true)) {
+            engine_.record_diag(DiagKind::warning, 0, 0, "ax_untrusted");
+            output_.prompt_trust();
+            std::fprintf(stderr,
+                         "ane-dictate: cannot type: allow %s in System Settings -> Privacy & Security -> "
+                         "Accessibility (buffering dictated text until allowed in this session)\n",
+                         executable_path().c_str());
+        }
+    }
+
+    struct SpanEmit {
+        size_t delta_words = 0;
         size_t erased_clusters = 0;
         VoiceEditAction action{};
     };
 
-    EmitResult emit_live_text(const std::string &text) {
-        if (text.empty() || is_cancelled() || !engine_.is_live())
-            return {};
-        const bool ax_ok = accessibility_trusted();
-        engine_.set_accessibility_trusted(ax_ok);
-        if (!ax_ok) {
-            if (hud_ && engine_.is_live())
-                hud_->set(HudState::error, {{}, "Allow Accessibility in Settings"});
-            if (!std::exchange(untrusted_logged_, true)) {
-                engine_.record_diag(DiagKind::warning, 0, 0, "ax_untrusted");
-                prompt_accessibility();
-                std::fprintf(stderr,
-                             "ane-dictate: cannot type: allow %s in System Settings -> Privacy & Security -> "
-                             "Accessibility (dictated text is dropped until then)\n",
-                             executable_path().c_str());
-            }
-            return {false, 0, {}};
-        }
-        VoiceEditAction action = voice_cmd_.process(text, voice_commands_);
+    SpanEmit apply_and_type_span(const std::string &span, size_t &typed_words) {
+        VoiceEditAction action = voice_cmd_.process(span, voice_commands_);
         const size_t erase_count =
             !action.erased_text.empty() ? count_composed_characters(action.erased_text) : action.erase_utf8_chars;
         if (erase_count > 0)
-            erase_chars(erase_count, modifier_release_wake_.get());
+            output_.erase(erase_count, modifier_release_wake_.get());
         if (!action.insert_text.empty())
-            type_text(action.insert_text, modifier_release_wake_.get());
-        return {true, erase_count, std::move(action)};
+            output_.type(action.insert_text, modifier_release_wake_.get());
+        const size_t delta = count_words(action.insert_text, typed_words);
+        typed_words += delta;
+        return {delta, erase_count, std::move(action)};
     }
 
-    void record_audio_health(size_t &last_dropped, size_t &last_recoveries) noexcept {
+    struct EmitResult {
+        bool ok = true;
+        size_t delta_words = 0;
+        size_t erased_clusters = 0;
+        VoiceEditAction action{};
+    };
+
+    EmitResult emit_live_text(const std::string &text, size_t &typed_words, bool record_commits) {
+        if (is_cancelled() || !engine_.is_live())
+            return {};
+        if (text.empty() && untyped_commits_.empty()) {
+            // While untrusted, keep returning ok=false so the Accessibility error stays pinned on the HUD until
+            // trust is granted, then recover immediately on the next 100 ms tick even during silence.
+            if (untrusted_logged_) {
+                if (!output_.is_trusted())
+                    return {false, 0, 0, {}};
+                engine_.set_accessibility_trusted(true);
+                untrusted_logged_ = false;
+            }
+            return {};
+        }
+        const bool ax_ok = output_.is_trusted();
+        engine_.set_accessibility_trusted(ax_ok);
+        if (!ax_ok) {
+            if (!text.empty() && untyped_bytes_ + text.size() <= max_untyped_live_bytes) {
+                untyped_bytes_ += text.size();
+                untyped_commits_.push_back(text);
+            }
+            notify_accessibility_untrusted();
+            return {false, 0, 0, {}};
+        }
+        untrusted_logged_ = false;
+        EmitResult out{};
+        if (!untyped_commits_.empty()) {
+            std::vector<std::string> pending = std::move(untyped_commits_);
+            clear_untyped_commits();
+            for (const std::string &buffered : pending) {
+                SpanEmit se = apply_and_type_span(buffered, typed_words);
+                out.delta_words += se.delta_words;
+                out.erased_clusters += se.erased_clusters;
+                out.action = std::move(se.action);
+                if (record_commits) {
+                    engine_.record_diag(DiagKind::word_commit, clamp_i32(se.delta_words),
+                                        clamp_i32(se.erased_clusters), voice_command_name(out.action.command), 1u);
+                }
+            }
+        }
+        if (!text.empty()) {
+            SpanEmit se = apply_and_type_span(text, typed_words);
+            out.delta_words += se.delta_words;
+            out.erased_clusters += se.erased_clusters;
+            out.action = std::move(se.action);
+            if (record_commits) {
+                engine_.record_diag(DiagKind::word_commit, clamp_i32(se.delta_words), clamp_i32(se.erased_clusters),
+                                    voice_command_name(out.action.command), 1u);
+            }
+        }
+        return out;
+    }
+
+    bool record_audio_health(size_t &last_dropped, size_t &last_recoveries) noexcept {
         const size_t cur_dropped = engine_.recorder.dropped_samples();
         if (cur_dropped > last_dropped) {
             engine_.record_diag(DiagKind::mic_drop, clamp_i32(cur_dropped - last_dropped), clamp_i32(cur_dropped),
@@ -504,7 +610,9 @@ class EngineActor {
             engine_.record_diag(DiagKind::route_change, clamp_i32(cur_rec - last_recoveries), clamp_i32(cur_rec),
                                 "coreaudio");
             last_recoveries = cur_rec;
+            return true;
         }
+        return false;
     }
 
     static size_t count_words(const std::string &text, size_t before) {
@@ -571,6 +679,7 @@ class EngineActor {
     }
 
     void execute_abort(uint64_t target) {
+        clear_untyped_commits();
         const auto fx = engine_.transition(SessionEvent::abort);
         if (fx.abort_all) {
             engine_.recorder.abort();
@@ -647,6 +756,7 @@ class EngineActor {
     }
 
     void cancel(std::string_view error_msg = {}) {
+        clear_untyped_commits();
         const SessionEffects fx = engine_.transition(SessionEvent::live_cancel);
         if (!fx.accepted)
             return;
@@ -692,7 +802,7 @@ class EngineActor {
             tail = std::move(slice.samples);
             total_samples = slice.end;
             peak = engine_.recorder.peak();
-            record_audio_health(last_dropped, last_recoveries);
+            (void)record_audio_health(last_dropped, last_recoveries);
         }
         if (handle_pending_abort())
             return;
@@ -718,19 +828,20 @@ class EngineActor {
         }
         if (!engine_.is_live())
             return;
-        const EmitResult typed = emit_live_text(emitted);
+        const EmitResult typed = emit_live_text(emitted, typed_words, /*record_commits=*/false);
+        if (!typed.ok && untyped_bytes_ > 0) {
+            std::fprintf(stderr,
+                         "ane-dictate: live dictation stopped without Accessibility (%zu buffered byte(s) dropped)\n",
+                         untyped_bytes_);
+        }
+        clear_untyped_commits();
         if (handle_pending_abort())
             return;
         if (mailbox_->cancelled()) {
             (void)mailbox_->take_pending();
             return cancel();
         }
-        size_t delta_words = 0;
-        if (typed.ok) {
-            delta_words = count_words(typed.action.insert_text, typed_words);
-            typed_words += delta_words;
-        }
-        engine_.record_diag(DiagKind::final_flush, clamp_i32(delta_words),
+        engine_.record_diag(DiagKind::final_flush, clamp_i32(typed.delta_words),
                             clamp_i32((total_samples * 1000u) / sample_rate),
                             voice_command_name(typed.action.command), typed.ok ? 1u : 0u);
         engine_.record_diag(DiagKind::mic_stop, clamp_i32(total_samples), clamp_i32(typed_words), "live");
@@ -790,14 +901,21 @@ class EngineActor {
         voice_cmd_.reset();
         size_t typed_words = 0;
         untrusted_logged_ = false;
+        clear_untyped_commits();
+        const bool initial_ax_ok = output_.is_trusted();
+        engine_.set_accessibility_trusted(initial_ax_ok);
+        if (!initial_ax_ok)
+            notify_accessibility_untrusted();
         bool zero_mic_logged = false;
+        bool route_grace = true;
         std::optional<HudSnapshot> shown;
         const LiveStream::Transcribe transcribe = [this](const std::vector<float> &samples, LiveStream::Pass pass) {
             return engine_.live_words(samples, pass);
         };
         for (size_t wake_at = LiveStream::min_window;;) {
+            const auto stall_budget = route_grace ? audio_startup_stall : audio_stall;
             const auto wake = engine_.recorder.wait_for(
-                wake_at, Clock::now() + audio_stall,
+                wake_at, Clock::now() + stall_budget,
                 [this] { return mailbox_->requested() || !submit_queue_.empty() || abort_pending(); });
             drain_socket_calls();
             switch (mailbox_->take_pending()) {
@@ -810,14 +928,16 @@ class EngineActor {
                 break;
             }
             if (engine_.session_state() != SessionState::live_active) {
+                clear_untyped_commits();
                 std::fputs("ane-dictate: live dictation aborted by a socket client\n", stderr);
                 return;
             }
             if (is_cancelled())
                 continue;
             const auto window = engine_.recorder.view_from(stream.offset());
-            record_audio_health(last_dropped, last_recoveries);
+            const bool recovered = record_audio_health(last_dropped, last_recoveries);
             const size_t total_samples = window.view.end;
+            route_grace = (total_samples == 0) || recovered;
             if (window.view.start > stream.offset() && stream.phase() == LiveStream::Phase::listening)
                 stream.rebase(window.view.start);
             if (max_samples_ && total_samples >= max_samples_) {
@@ -853,17 +973,10 @@ class EngineActor {
             // Everything before the window is transcribed and typed; this is what keeps an unlimited
             // session's memory at the size of its window.
             engine_.recorder.discard_before(stream.offset());
-            const EmitResult typed = emit_live_text(text);
+            const EmitResult typed = emit_live_text(text, typed_words, /*record_commits=*/true);
             if (!typed.ok) {
                 shown.reset(); // the error is on show; draw the words again once there is something new
                 continue;
-            }
-            if (!text.empty()) {
-                const size_t delta_words = count_words(typed.action.insert_text, typed_words);
-                typed_words += delta_words;
-                engine_.record_diag(DiagKind::word_commit, clamp_i32(delta_words),
-                                    clamp_i32(typed.erased_clusters),
-                                    voice_command_name(typed.action.command), 1u);
             }
             if (hud_ && !is_cancelled() && engine_.session_state() == SessionState::live_active) {
                 auto snapshot = stream.hud_snapshot();
@@ -944,9 +1057,10 @@ class EngineActor {
   public:
     EngineActor(Engine &engine, Hud *hud, size_t max_samples, bool voice_commands, Clock::duration idle_trim_delay,
                 std::shared_ptr<WakeSignal> wake, ReactorWake completion_wake,
-                std::function<void()> on_empty_pop = {}, std::shared_ptr<WakeSignal> modifier_release_wake = nullptr)
+                std::function<void()> on_empty_pop = {}, std::shared_ptr<WakeSignal> modifier_release_wake = nullptr,
+                LiveOutputPort output = {})
         : engine_(engine), hud_(hud), max_samples_(max_samples), voice_commands_(voice_commands),
-          idle_trim_delay_(idle_trim_delay), wake_(std::move(wake)),
+          idle_trim_delay_(idle_trim_delay), output_(std::move(output)), wake_(std::move(wake)),
           modifier_release_wake_(std::move(modifier_release_wake)),
           mailbox_(std::make_shared<HotkeyMailbox>(wake_)), completion_wake_(completion_wake),
           on_empty_pop_(std::move(on_empty_pop)), thread_([this] { run(); }) {}
@@ -1025,6 +1139,7 @@ struct Daemon {
     const Engine &engine;
     EngineActor &actor;
     const Hotkeys *hotkeys = nullptr;
+    bool report_ax_status = false;
 
     // Non-blocking reactor handler: returns an immediate reply for STATUS, TRACE, ABORT, errors, and overload
     // ("ERR busy"), or std::nullopt when an owned SocketCall slot was submitted to EngineActor.
@@ -1038,8 +1153,9 @@ struct Daemon {
                                      ? (abort_requested ? "OK recording (abort_requested)" : "OK recording")
                                      : (abort_requested ? "OK idle (abort_requested)" : "OK idle");
             // Read atomic snapshots only so STATUS never blocks the kqueue reactor on synchronous tccd XPC.
-            const bool waiting_for_ax =
-                hotkeys != nullptr && (!hotkeys->attached() || !engine.accessibility_trusted_snapshot());
+            const bool tap_unattached = hotkeys != nullptr && !hotkeys->attached();
+            const bool check_ax = hotkeys != nullptr || report_ax_status;
+            const bool waiting_for_ax = tap_unattached || (check_ax && !engine.accessibility_trusted_snapshot());
             if (waiting_for_ax)
                 status += " (waiting for Accessibility)";
             return status;
@@ -1097,7 +1213,9 @@ void register_user_events(int kq_fd) {
 void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions &options, double load_ms,
                      std::shared_ptr<WakeSignal> wake, RecorderPort recorder_port,
                      const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready,
-                     std::function<void()> on_empty_pop = {}, Recorder *raw_recorder = nullptr) {
+                     std::function<void()> on_empty_pop = {}, Recorder *raw_recorder = nullptr,
+                     LiveOutputPort live_output = {},
+                     const std::function<void(std::function<void(bool cancel)>)> &on_live_control = {}) {
     const ReactorWake completion_wake{events_fd, completion_event_ident};
     Listener listener(options.socket);
     {
@@ -1113,7 +1231,7 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
     }
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
     Engine engine{transcriber, std::move(recorder_port), options.language, options.vocab};
-    engine.set_accessibility_trusted(accessibility_trusted());
+    engine.set_accessibility_trusted(live_output.is_trusted());
     engine.record_diag(DiagKind::engine_load, clamp_ms_i32(load_ms), options.precision == Precision::q8 ? 8 : 4,
                        "cohere_coreml");
     const auto run_server = [&](Daemon &daemon) {
@@ -1169,9 +1287,17 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
     };
     const auto idle_trim_delay = std::chrono::milliseconds(options.idle_trim_ms);
     if (!options.hotkeys || !raw_recorder) {
+        const bool report_ax = static_cast<bool>(on_live_control);
         EngineActor actor(engine, nullptr, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
-                          idle_trim_delay, std::move(wake), completion_wake, std::move(on_empty_pop));
-        Daemon daemon{engine, actor};
+                          idle_trim_delay, std::move(wake), completion_wake, std::move(on_empty_pop), nullptr,
+                          std::move(live_output));
+        if (on_live_control) {
+            auto mb = actor.mailbox();
+            on_live_control([mb](bool cancel_req) {
+                mb->post(cancel_req ? HotkeyRequest::cancel : HotkeyRequest::toggle);
+            });
+        }
+        Daemon daemon{engine, actor, nullptr, report_ax};
         run_server(daemon);
         return;
     }
@@ -1265,6 +1391,27 @@ void serve_for_test(Transcriber &transcriber, const ServeOptions &options, std::
     port.wait_fn = std::move(on_wait_for);
     serve_with_port(events.get(), transcriber, opts, 0.0, std::move(wake), std::move(port), on_ready,
                     std::move(on_empty_pop), nullptr);
+}
+
+void serve_for_test_live(Transcriber &transcriber, const ServeOptions &options, std::shared_ptr<WakeSignal> wake,
+                         const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready,
+                         const std::function<void(std::function<void(bool cancel)>)> &on_live_control,
+                         RecorderPort::OpFn on_recorder_op, RecorderPort::WaitFn on_wait_for,
+                         std::function<bool()> is_trusted, std::function<void()> on_prompt,
+                         std::function<void(std::string_view)> on_type, std::function<void(size_t)> on_erase) {
+    Fd events(kqueue());
+    if (events.get() < 0)
+        throw system_error("kqueue");
+    register_user_events(events.get());
+    const Fd lock = ipc::claim(options.socket);
+    ServeOptions opts = options;
+    opts.hotkeys = false;
+    RecorderPort port;
+    port.op = std::move(on_recorder_op);
+    port.wait_fn = std::move(on_wait_for);
+    LiveOutputPort out{std::move(is_trusted), std::move(on_prompt), std::move(on_type), std::move(on_erase)};
+    serve_with_port(events.get(), transcriber, opts, 0.0, std::move(wake), std::move(port), on_ready, {}, nullptr,
+                    std::move(out), on_live_control);
 }
 } // namespace detail
 
