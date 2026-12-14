@@ -341,25 +341,8 @@ class EngineActor {
         }
         untrusted_logged_ = false;
         EmitResult out{};
-        if (!untyped_commits_.empty()) {
-            std::vector<std::string> pending = std::move(untyped_commits_);
-            clear_untyped_commits();
-            for (const std::string &buffered : pending) {
-                SpanEmit se = apply_and_type_span(buffered, typed_words);
-                out.delta_words += se.delta_words;
-                out.erased_clusters += se.erased_clusters;
-                if (se.mode != TextInjectionMode::none)
-                    out.mode = se.mode;
-                out.action = std::move(se.action);
-                if (record_commits) {
-                    engine_.record_diag(DiagKind::word_commit, clamp_i32(se.delta_words),
-                                        clamp_i32(se.erased_clusters), voice_command_name(out.action.command),
-                                        diag_emit_flags(true, se.mode));
-                }
-            }
-        }
-        if (!text.empty()) {
-            SpanEmit se = apply_and_type_span(text, typed_words);
+        const auto emit_span = [&](const std::string &span) {
+            SpanEmit se = apply_and_type_span(span, typed_words);
             out.delta_words += se.delta_words;
             out.erased_clusters += se.erased_clusters;
             if (se.mode != TextInjectionMode::none)
@@ -369,7 +352,15 @@ class EngineActor {
                 engine_.record_diag(DiagKind::word_commit, clamp_i32(se.delta_words), clamp_i32(se.erased_clusters),
                                     voice_command_name(out.action.command), diag_emit_flags(true, se.mode));
             }
+        };
+        if (!untyped_commits_.empty()) {
+            std::vector<std::string> pending = std::move(untyped_commits_);
+            clear_untyped_commits();
+            for (const std::string &buffered : pending)
+                emit_span(buffered);
         }
+        if (!text.empty())
+            emit_span(text);
         return out;
     }
 
@@ -448,6 +439,14 @@ class EngineActor {
         }
         }
         throw std::runtime_error("unknown socket command");
+    }
+
+    void abort_socket_recording(size_t drained, std::string_view tag) {
+        const SessionEffects fx = engine_.transition(SessionEvent::abort);
+        if (fx.abort_all) {
+            engine_.recorder.abort();
+            engine_.record_diag(DiagKind::mic_stop, clamp_i32(drained), 0, tag);
+        }
     }
 
     void execute_abort(uint64_t target) {
@@ -786,11 +785,7 @@ class EngineActor {
                     const size_t drained = engine_.recorder.drain();
                     engine_.record_diag(DiagKind::warning, clamp_i32(drained), 0, "system_sleep");
                     std::fputs("ane-dictate: system going to sleep; aborting socket recording\n", stderr);
-                    const SessionEffects fx = engine_.transition(SessionEvent::abort);
-                    if (fx.abort_all) {
-                        engine_.recorder.abort();
-                        engine_.record_diag(DiagKind::mic_stop, clamp_i32(drained), 0, "system_sleep");
-                    }
+                    abort_socket_recording(drained, "system_sleep");
                 }
                 break;
             case HotkeyRequest::none:
@@ -810,17 +805,12 @@ class EngineActor {
                         case Recorder::Wake::audio:
                         case Recorder::Wake::interrupted:
                             break;
-                        case Recorder::Wake::timeout: {
+                        case Recorder::Wake::timeout:
                             engine_.record_diag(DiagKind::error, clamp_i32(drained), 0, "mic_stalled");
                             std::fputs("ane-dictate: socket recording aborted: microphone stopped producing audio\n",
                                        stderr);
-                            const SessionEffects fx = engine_.transition(SessionEvent::abort);
-                            if (fx.abort_all) {
-                                engine_.recorder.abort();
-                                engine_.record_diag(DiagKind::mic_stop, clamp_i32(drained), 0, "mic_stalled");
-                            }
+                            abort_socket_recording(drained, "mic_stalled");
                             break;
-                        }
                         case Recorder::Wake::stopped:
                             if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending())
                                 wake_->wait();
@@ -990,13 +980,26 @@ struct Daemon {
         throw std::runtime_error("unknown command '" + std::string(command) + "'");
     }
 };
-void register_user_events(int kq_fd) {
+Fd make_server_kqueue(bool install_signal_filters = false) {
+    Fd events(kqueue());
+    if (events.get() < 0)
+        throw system_error("kqueue");
+    if (install_signal_filters) {
+        for (const int s : signals) {
+            std::signal(s, SIG_IGN);
+            struct kevent change {};
+            EV_SET(&change, s, EVFILT_SIGNAL, EV_ADD, 0, 0, nullptr);
+            if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
+                throw system_error("kevent");
+        }
+    }
     for (const uintptr_t ident : {shutdown_event_ident, completion_event_ident}) {
         struct kevent change {};
         EV_SET(&change, ident, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
-        if (kevent(kq_fd, &change, 1, nullptr, 0, nullptr) != 0)
+        if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
             throw system_error("kevent");
     }
+    return events;
 }
 
 void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions &options, double load_ms,
@@ -1143,17 +1146,14 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
         });
         // Wake kqueue via EVFILT_USER if NSApp exits directly (e.g. macOS logout/restart) without SIGTERM/SIGINT.
         struct JoinServer {
-            int kq;
+            ReactorWake shutdown_wake;
             std::thread &thread;
             ~JoinServer() {
-                struct kevent wake_ev {};
-                EV_SET(&wake_ev, shutdown_event_ident, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
-                while (kevent(kq, &wake_ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {
-                }
+                shutdown_wake.signal();
                 if (thread.joinable())
                     thread.join();
             }
-        } join_server{events_fd, server_thread};
+        } join_server{ReactorWake{events_fd, shutdown_event_ident}, server_thread};
         hud.run();
     }
     if (loop_error)
@@ -1174,10 +1174,7 @@ void serve_for_test(Transcriber &transcriber, const ServeOptions &options, std::
                     const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready,
                     std::function<void()> on_empty_pop, RecorderPort::OpFn on_recorder_op,
                     RecorderPort::WaitFn on_wait_for) {
-    Fd events(kqueue());
-    if (events.get() < 0)
-        throw system_error("kqueue");
-    register_user_events(events.get());
+    const Fd events = make_server_kqueue();
     const Fd lock = ipc::claim(options.socket);
     ServeOptions opts = options;
     opts.hotkeys = false;
@@ -1195,10 +1192,7 @@ void serve_for_test_live(Transcriber &transcriber, const ServeOptions &options, 
                          std::function<bool()> is_trusted, std::function<void()> on_prompt,
                          std::function<void(std::string_view)> on_type, std::function<void(size_t)> on_erase,
                          const std::function<void(std::function<void()>)> &on_sleep_control = {}) {
-    Fd events(kqueue());
-    if (events.get() < 0)
-        throw system_error("kqueue");
-    register_user_events(events.get());
+    const Fd events = make_server_kqueue();
     const Fd lock = ipc::claim(options.socket);
     ServeOptions opts = options;
     opts.hotkeys = false;
@@ -1213,17 +1207,7 @@ void serve_for_test_live(Transcriber &transcriber, const ServeOptions &options, 
 
 void serve(const ServeOptions &options) {
     // Signals are taken from the kqueue, so a SIGTERM during model compilation still ends in a clean shutdown.
-    Fd events(kqueue());
-    if (events.get() < 0)
-        throw system_error("kqueue");
-    for (const int s : signals) {
-        std::signal(s, SIG_IGN);
-        struct kevent change {};
-        EV_SET(&change, s, EVFILT_SIGNAL, EV_ADD, 0, 0, nullptr);
-        if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
-            throw system_error("kevent");
-    }
-    register_user_events(events.get());
+    const Fd events = make_server_kqueue(/*install_signal_filters=*/true);
     const Fd lock = ipc::claim(options.socket);
     const auto t = Clock::now();
     const auto transcriber = make_transcriber(options.backend, options.model, options.precision);
@@ -1237,10 +1221,7 @@ void serve(const ServeOptions &options) {
 
 void serve_with_transcriber(Transcriber &transcriber, const ServeOptions &options,
                             std::function<void(int kq_fd, uintptr_t shutdown_ident)> on_ready) {
-    Fd events(kqueue());
-    if (events.get() < 0)
-        throw system_error("kqueue");
-    register_user_events(events.get());
+    const Fd events = make_server_kqueue();
     const Fd lock = ipc::claim(options.socket);
     ServeOptions opts = options;
     opts.hotkeys = false;

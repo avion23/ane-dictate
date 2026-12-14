@@ -204,33 +204,31 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
         return same_word(a.text, b.text) &&
                spans_correspond(a.start_sample, a.end_sample, b.start_sample, b.end_sample, seam, max_drift, dist);
     };
+    const auto compound_span = [&](const std::vector<Word> &v, size_t idx, std::string &cat, size_t &s0,
+                                   size_t &e1) -> bool {
+        if (idx + 1 >= v.size())
+            return false;
+        const Word &w0 = v[idx], &w1 = v[idx + 1];
+        if (!has_lexical_content(w0.text) || !has_lexical_content(w1.text))
+            return false;
+        if (w1.start_sample > w0.end_sample && w1.start_sample - w0.end_sample > max_drift)
+            return false;
+        cat = w0.text + w1.text;
+        s0 = w0.start_sample;
+        e1 = std::max(w0.end_sample, w1.end_sample);
+        return true;
+    };
     const auto match_21 = [&](size_t i, size_t j, size_t &dist) -> bool {
-        if (i + 1 >= m)
-            return false;
-        const Word &a0 = tail_a[i], &a1 = tail_a[i + 1], &b = head_b[j];
-        if (!has_lexical_content(a0.text) || !has_lexical_content(a1.text))
-            return false;
-        const size_t gap = a1.start_sample > a0.end_sample ? a1.start_sample - a0.end_sample : 0;
-        if (gap > max_drift)
-            return false;
-        const std::string cat = a0.text + a1.text;
-        return same_word(cat, b.text) &&
-               spans_correspond(a0.start_sample, std::max(a0.end_sample, a1.end_sample), b.start_sample, b.end_sample,
-                                seam, max_drift, dist);
+        std::string cat;
+        size_t s0 = 0, e1 = 0;
+        return compound_span(tail_a, i, cat, s0, e1) && same_word(cat, head_b[j].text) &&
+               spans_correspond(s0, e1, head_b[j].start_sample, head_b[j].end_sample, seam, max_drift, dist);
     };
     const auto match_12 = [&](size_t i, size_t j, size_t &dist) -> bool {
-        if (j + 1 >= n)
-            return false;
-        const Word &a = tail_a[i], &b0 = head_b[j], &b1 = head_b[j + 1];
-        if (!has_lexical_content(b0.text) || !has_lexical_content(b1.text))
-            return false;
-        const size_t gap = b1.start_sample > b0.end_sample ? b1.start_sample - b0.end_sample : 0;
-        if (gap > max_drift)
-            return false;
-        const std::string cat = b0.text + b1.text;
-        return same_word(a.text, cat) &&
-               spans_correspond(a.start_sample, a.end_sample, b0.start_sample, std::max(b0.end_sample, b1.end_sample),
-                                seam, max_drift, dist);
+        std::string cat;
+        size_t s0 = 0, e1 = 0;
+        return compound_span(head_b, j, cat, s0, e1) && same_word(tail_a[i].text, cat) &&
+               spans_correspond(tail_a[i].start_sample, tail_a[i].end_sample, s0, e1, seam, max_drift, dist);
     };
 
     std::vector<DpCell> dp((m + 1) * (n + 1));

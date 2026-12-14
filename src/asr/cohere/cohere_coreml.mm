@@ -568,15 +568,68 @@ class CohereCoreML final : public CohereBackend {
         return ms_since(t_ane);
     }
 
+    void record_encoder_timing(const PreparedPiece &prep, double enc_ms) noexcept {
+        timing_.encoder_ms += enc_ms;
+        timing_.valid_frames += size_t(prep.valid_t);
+        timing_.bucket_frames += size_t(prep.chain->cap);
+    }
+
+    // Overlaps `next` piece's 100%-ANE encoder chain on `group`/`queue` with `decode_curr()` on the caller thread,
+    // rethrowing any decoder or ANE exception cleanly after `dispatch_group_wait` and rotating `enc_row_`.
+    template <typename DecodeFn>
+    double run_overlapped_ane_and_decode(dispatch_group_t group, dispatch_queue_t queue, const PreparedPiece &next,
+                                         bool run_curr_dec, DecodeFn &&decode_curr) {
+        const bool run_next_ane = (next.chain != nullptr && next.valid_t > 0);
+        double next_enc_ms = 0.0;
+        std::exception_ptr ane_err;
+        std::exception_ptr dec_err;
+
+        if (run_next_ane) {
+            enc_row_next_.resize(size_t(next.valid_t) * size_t(next.chain->enc_hidden));
+            CohereBucketChain *const next_chain = next.chain;
+            const int next_vt = next.valid_t;
+            std::vector<float> *const dst_next = &enc_row_next_;
+            double *const enc_ms_out = &next_enc_ms;
+            std::exception_ptr *const err_out = &ane_err;
+            dispatch_group_async(group, queue, ^{
+                try {
+                    *enc_ms_out = run_prepared_ane_stages(*next_chain, next_vt, *dst_next);
+                } catch (...) {
+                    *err_out = std::current_exception();
+                }
+            });
+        }
+
+        if (run_curr_dec) {
+            try {
+                decode_curr();
+            } catch (...) {
+                dec_err = std::current_exception();
+            }
+        }
+
+        if (run_next_ane)
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+
+        if (dec_err)
+            std::rethrow_exception(dec_err);
+        if (ane_err)
+            std::rethrow_exception(ane_err);
+
+        if (run_next_ane) {
+            record_encoder_timing(next, next_enc_ms);
+            std::swap(enc_row_, enc_row_next_);
+        }
+        return next_enc_ms;
+    }
+
   protected:
     int encode_piece(const float *samples, size_t n, const float *&enc_out) override {
         const PreparedPiece prep = prepare_piece_inputs(samples, n);
         timing_.frontend_ms += prep.frontend_ms;
         if (!prep.chain || prep.valid_t <= 0)
             return 0;
-        timing_.encoder_ms += run_prepared_ane_stages(*prep.chain, prep.valid_t, enc_row_);
-        timing_.valid_frames += size_t(prep.valid_t);
-        timing_.bucket_frames += size_t(prep.chain->cap);
+        record_encoder_timing(prep, run_prepared_ane_stages(*prep.chain, prep.valid_t, enc_row_));
         enc_out = enc_row_.data();
         return prep.valid_t;
     }
@@ -600,11 +653,8 @@ class CohereCoreML final : public CohereBackend {
             curr = prepare_piece_inputs(samples + plan[0].at, plan[0].size);
         }
         timing_.frontend_ms += curr.frontend_ms;
-        if (curr.chain && curr.valid_t > 0) {
-            timing_.encoder_ms += run_prepared_ane_stages(*curr.chain, curr.valid_t, enc_row_);
-            timing_.valid_frames += size_t(curr.valid_t);
-            timing_.bucket_frames += size_t(curr.chain->cap);
-        }
+        if (curr.chain && curr.valid_t > 0)
+            record_encoder_timing(curr, run_prepared_ane_stages(*curr.chain, curr.valid_t, enc_row_));
 
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -616,51 +666,10 @@ class CohereCoreML final : public CohereBackend {
                 next = prepare_piece_inputs(samples + plan[k + 1].at, plan[k + 1].size);
                 timing_.frontend_ms += next.frontend_ms;
             }
-
-            const bool run_next_ane = (next.chain != nullptr && next.valid_t > 0);
             const bool run_curr_dec = (curr.chain != nullptr && curr.valid_t > 0);
-            double next_enc_ms = 0.0;
-            std::exception_ptr ane_err;
-            std::exception_ptr dec_err;
-
-            if (run_next_ane) {
-                enc_row_next_.resize(size_t(next.valid_t) * size_t(next.chain->enc_hidden));
-                CohereBucketChain *const next_chain = next.chain;
-                const int next_vt = next.valid_t;
-                std::vector<float> *const dst_next = &enc_row_next_;
-                double *const enc_ms_out = &next_enc_ms;
-                std::exception_ptr *const err_out = &ane_err;
-                dispatch_group_async(group, queue, ^{
-                    try {
-                        *enc_ms_out = run_prepared_ane_stages(*next_chain, next_vt, *dst_next);
-                    } catch (...) {
-                        *err_out = std::current_exception();
-                    }
-                });
-            }
-
-            if (run_curr_dec) {
-                try {
-                    out[k] = decode_encoded_piece(enc_row_.data(), curr.valid_t, plan[k].size, language);
-                } catch (...) {
-                    dec_err = std::current_exception();
-                }
-            }
-
-            if (run_next_ane)
-                dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-
-            if (dec_err)
-                std::rethrow_exception(dec_err);
-            if (ane_err)
-                std::rethrow_exception(ane_err);
-
-            if (run_next_ane) {
-                timing_.encoder_ms += next_enc_ms;
-                timing_.valid_frames += size_t(next.valid_t);
-                timing_.bucket_frames += size_t(next.chain->cap);
-                std::swap(enc_row_, enc_row_next_);
-            }
+            (void)run_overlapped_ane_and_decode(group, queue, next, run_curr_dec, [&] {
+                out[k] = decode_encoded_piece(enc_row_.data(), curr.valid_t, plan[k].size, language);
+            });
             curr = next;
         }
 
@@ -752,50 +761,19 @@ class CohereCoreML final : public CohereBackend {
 
             if (!curr.has_value()) {
                 const double enc_ms = run_prepared_ane_stages(*pulled_prep.chain, pulled_prep.valid_t, enc_row_);
-                timing_.encoder_ms += enc_ms;
-                timing_.valid_frames += size_t(pulled_prep.valid_t);
-                timing_.bucket_frames += size_t(pulled_prep.chain->cap);
+                record_encoder_timing(pulled_prep, enc_ms);
                 curr = ActiveStreamPiece{pulled_prep, pulled_size, enc_ms};
                 continue;
             }
 
-            enc_row_next_.resize(size_t(pulled_prep.valid_t) * size_t(pulled_prep.chain->enc_hidden));
-            CohereBucketChain *const next_chain = pulled_prep.chain;
-            const int next_vt = pulled_prep.valid_t;
-            std::vector<float> *const dst_next = &enc_row_next_;
-            double next_enc_ms = 0.0;
-            double *const enc_ms_out = &next_enc_ms;
-            std::exception_ptr ane_err;
-            std::exception_ptr *const err_out = &ane_err;
-            dispatch_group_async(group, queue, ^{
-                try {
-                    *enc_ms_out = run_prepared_ane_stages(*next_chain, next_vt, *dst_next);
-                } catch (...) {
-                    *err_out = std::current_exception();
-                }
-            });
-
             std::vector<Word> curr_words;
             double curr_dec_ms = 0.0;
-            std::exception_ptr dec_err;
-            try {
-                curr_words = decode_active(*curr, curr_dec_ms);
-            } catch (...) {
-                dec_err = std::current_exception();
-            }
-
-            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-            if (dec_err)
-                std::rethrow_exception(dec_err);
-            if (ane_err)
-                std::rethrow_exception(ane_err);
+            const double next_enc_ms = run_overlapped_ane_and_decode(
+                group, queue, pulled_prep, /*run_curr_dec=*/true,
+                [&] { curr_words = decode_active(*curr, curr_dec_ms); });
 
             ++timing_.chunks;
-            timing_.encoder_ms += next_enc_ms;
-            timing_.valid_frames += size_t(pulled_prep.valid_t);
-            timing_.bucket_frames += size_t(pulled_prep.chain->cap);
             const Timing curr_tm = make_piece_timing(*curr, curr_dec_ms);
-            std::swap(enc_row_, enc_row_next_);
             curr = ActiveStreamPiece{pulled_prep, pulled_size, next_enc_ms};
             emit_piece(std::move(curr_words), curr_tm, false);
         }
