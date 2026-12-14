@@ -377,5 +377,89 @@ int main() {
         // Park workers again before ~LaneTeam() to verify clean parked-worker shutdown.
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
+
+    // Verify LaneTeam::parallel_for_steal + gemv8/gemm8 straggler reclamation under heavy P-core oversubscription:
+    // stack-allocated stealing contexts must remain lifetime-safe across rapid back-to-back dispatches (ASan/TSan)
+    // and produce bit-exact outputs when background burner threads preempt individual workers.
+    {
+        constexpr size_t rows = 256, cols = 256, batch = 8;
+        dictate::simd::Matrix8 m{};
+        m.rows = rows;
+        m.cols = cols;
+        m.w.resize(rows * cols);
+        m.scale.resize(rows);
+        std::vector<float> wf(rows * cols), xf(batch * cols);
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t c = 0; c < cols; ++c)
+                wf[r * cols + c] = std::sin(float((r + 3) * 17 + c * 5) * 0.11f);
+            m.scale[r] = dictate::simd::quantize_vec(wf.data() + r * cols, m.w.data() + r * cols, cols);
+        }
+        std::vector<int8_t> xq(batch * cols);
+        std::vector<float> xs(batch);
+        for (size_t b = 0; b < batch; ++b) {
+            for (size_t c = 0; c < cols; ++c)
+                xf[b * cols + c] = std::cos(float((b + 2) * 23 + c * 13) * 0.07f);
+            xs[b] = dictate::simd::quantize_vec(xf.data() + b * cols, xq.data() + b * cols, cols);
+        }
+        std::vector<float> y_ref_v(rows, 0.f), y_ref_m(batch * rows, 0.f);
+        dictate::simd::gemv8(m, xq.data(), xs[0], y_ref_v.data(), 1);
+        dictate::simd::gemm8(m, xq.data(), xs.data(), batch, y_ref_m.data(), 1);
+
+        std::atomic<bool> burn_stop{false};
+        std::array<std::thread, 4> burners;
+        for (auto &th : burners) {
+            th = std::thread([&burn_stop] {
+                uint64_t acc = 1;
+                while (!burn_stop.load(std::memory_order_relaxed)) {
+                    acc = acc * 6364136223846793005ull + 1ull;
+                    asm volatile("" : "+r"(acc));
+                }
+            });
+        }
+        struct JoinBurners {
+            std::atomic<bool> &stop;
+            std::array<std::thread, 4> &threads;
+            ~JoinBurners() {
+                stop.store(true, std::memory_order_relaxed);
+                for (auto &t : threads) {
+                    if (t.joinable())
+                        t.join();
+                }
+            }
+        } guard{burn_stop, burners};
+
+        dictate::simd::LaneTeam team(dictate::simd::LaneTeam::max_team_lanes);
+        std::vector<float> y_v(rows, 0.f), y_m(batch * rows, 0.f);
+        for (int iter = 0; iter < 300; ++iter) {
+            // Alternate stack-scoped parallel_for_steal jobs with gemv8 and gemm8 to stress kPhaseSkipped CAS safety.
+            struct StackStealCtx {
+                std::atomic<size_t> next{0};
+                std::array<uint32_t, 64> out{};
+            } stack_ctx;
+            team.parallel_for_steal(
+                dictate::simd::LaneTeam::max_team_lanes,
+                [](void *raw, size_t) {
+                    auto &c = *static_cast<StackStealCtx *>(raw);
+                    for (;;) {
+                        const size_t i = c.next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= c.out.size())
+                            break;
+                        c.out[i] = static_cast<uint32_t>(i * 3u + 7u);
+                    }
+                },
+                &stack_ctx);
+            for (size_t i = 0; i < stack_ctx.out.size(); ++i)
+                check(stack_ctx.out[i] == static_cast<uint32_t>(i * 3u + 7u), "parallel_for_steal completes every item");
+
+            team.gemv8(m, xq.data(), xs[0], y_v.data());
+            team.gemm8(m, xq.data(), xs.data(), batch, y_m.data());
+            if ((iter % 50) == 0) {
+                for (size_t r = 0; r < rows; ++r)
+                    check(y_v[r] == y_ref_v[r], "contended LaneTeam::gemv8 bit-exact");
+                for (size_t idx = 0; idx < batch * rows; ++idx)
+                    check(y_m[idx] == y_ref_m[idx], "contended LaneTeam::gemm8 bit-exact");
+            }
+        }
+    }
     return 0;
 }

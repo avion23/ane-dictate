@@ -71,10 +71,25 @@ class LaneTeam {
 
     size_t lanes() const { return n_lanes_; }
     void parallel_for(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
+    // Work-stealing variant where fn(ctx, 0) returns only after 100% of dynamic work items have been claimed;
+    // atomically reclaims any preempted worker that has not yet claimed the current generation so XNU P-core
+    // contention (e.g. concurrent compiler builds) never stalls barriers waiting on zero-work stragglers.
+    void parallel_for_steal(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
     void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y);
     void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y);
 
   private:
+    static constexpr uint64_t kPhaseMask = 3ull;
+    static constexpr uint64_t kPhaseReady = 0ull;
+    static constexpr uint64_t kPhaseRunning = 1ull;
+    static constexpr uint64_t kPhaseSkipped = 2ull;
+
+    static constexpr uint64_t pack_worker_state(uint64_t gen, uint64_t phase) noexcept {
+        return (gen << 2u) | (phase & kPhaseMask);
+    }
+    static constexpr uint64_t unpack_worker_gen(uint64_t st) noexcept { return st >> 2u; }
+    static constexpr uint64_t unpack_worker_phase(uint64_t st) noexcept { return st & kPhaseMask; }
+
     struct alignas(128) Task {
         void (*fn)(void *, size_t) = nullptr;
         void *ctx = nullptr;
@@ -82,7 +97,7 @@ class LaneTeam {
     };
 
     struct alignas(128) WorkerSlot {
-        std::atomic<uint64_t> wake_gen{0};
+        std::atomic<uint64_t> state{0};
         std::atomic<bool> parked{false};
     };
 
@@ -91,6 +106,7 @@ class LaneTeam {
         std::atomic<bool> waiting{false};
     };
 
+    void dispatch_lanes(size_t active_lanes, void (*fn)(void *, size_t), void *ctx, bool reclaim_unclaimed);
     void worker_loop(size_t lane_id);
     void wake_worker(size_t lane_id) noexcept;
     void park_worker(size_t lane_id, uint64_t expected) noexcept;

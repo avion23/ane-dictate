@@ -607,7 +607,7 @@ class CohereCoreML final : public CohereBackend {
         }
 
         dispatch_group_t group = dispatch_group_create();
-        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
         for (size_t k = 0; k < plan.size(); ++k) {
             PreparedPiece next{};

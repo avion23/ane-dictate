@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <pthread/qos.h>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -195,6 +196,7 @@ std::vector<BatchJob> plan_batch(const BatchOptions &options) {
 }
 
 int run_batch(const BatchOptions &options, const std::vector<BatchJob> &jobs, Transcriber &transcriber) {
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     Progress progress(!options.quiet);
     size_t failed = 0, total_samples = 0;
     const auto batch_start = Clock::now();

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <pthread/qos.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -327,6 +328,7 @@ void print_row(const std::string &wav, Mode mode, size_t n_samples, const EvalRe
 
 int main(int argc, char **argv) {
     try {
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         Backend backend = Backend::cohere_coreml;
         Precision precision = Precision::q8;
         std::string model_dir, vocab_path;
