@@ -13,6 +13,7 @@ from typing import Any
 
 from ane_weights.cohere.baseline import COHERE_2B_REPO, COHERE_NANO_REPO
 from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES
+from ane_weights.safetensors_io import sha256_file
 
 COHERE_ANE_HF_REPO = "avion23/cohere-transcribe-2.0-ane"
 BUNDLE_MANIFEST_SCHEMA_VERSION = 1
@@ -84,14 +85,6 @@ def find_untracked_bundle_files(bundle_dir: Path, tracked_files: Mapping[str, An
                 continue
             on_disk.add(rel)
     return sorted(on_disk - set(tracked_files))
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _infer_precision(bundle_dir: Path, precision: str | None) -> str:
@@ -208,7 +201,7 @@ def build_cohere_bundle_manifest(bundle_dir: Path, *, precision: str | None = No
                 raise ValueError(f"empty file not permitted in bundle: {rel}")
             files[rel] = {
                 "bytes": int(size),
-                "sha256": _sha256_file(fpath),
+                "sha256": sha256_file(fpath),
             }
 
     if not files:
@@ -323,7 +316,7 @@ def verify_cohere_bundle_manifest(
         actual_bytes = cur.stat().st_size
         if actual_bytes != expected_bytes:
             raise ValueError(f"size mismatch for {rel_path}: expected {expected_bytes}, got {actual_bytes}")
-        actual_sha = _sha256_file(cur)
+        actual_sha = sha256_file(cur)
         if actual_sha != expected_sha:
             raise ValueError(f"SHA-256 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}")
 

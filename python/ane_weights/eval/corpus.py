@@ -57,6 +57,7 @@ from scipy.signal import resample_poly
 from ane_weights import asr_metrics
 from ane_weights.audio import write_wav_f32
 from ane_weights.eval import quality
+from ane_weights.eval.runner import invoke_eval_stream
 from ane_weights.policy import default_cache_dir
 from ane_weights.types import RATE
 
@@ -792,10 +793,6 @@ def run_eval_stream(
     if lang_mode not in ("auto", "corpus"):
         raise ValueError(f"lang_mode must be 'auto' or 'corpus', got {lang_mode!r}")
     scored: dict[str, list[dict[str, Any]]] = {mode: [] for mode in modes}
-    base_head = [binary, "--backend", backend, "--precision", precision, "--model", model]
-    base_head += ["--mode", asr_metrics.mode_argument(modes)]
-    if verbatim:
-        base_head.append("--verbatim")
 
     # Build (lang_arg | None, [(orig_idx, item), ...]) chunks so original item ordering is preserved exactly.
     indexed_chunks: list[tuple[str | None, list[tuple[int, dict[str, Any]]]]] = []
@@ -817,16 +814,12 @@ def run_eval_stream(
     ) -> list[tuple[int, dict[str, dict[str, Any]]]]:
         l_arg, pair_chunk = entry
         chunk = [it for _, it in pair_chunk]
-        head = [*base_head, "--lang", l_arg] if l_arg is not None else base_head
-        proc = subprocess.run([*head, *(item["wav"] for item in chunk)], capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"{binary} failed ({proc.returncode}): {proc.stderr.strip()}")
-        parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        by_mode = asr_metrics.split_rows_by_mode(parsed, modes)
-        per_mode_scored: dict[str, list[dict[str, Any]]] = {}
-        for mode in modes:
-            asr_metrics.pair_rows(chunk, by_mode[mode])
-            per_mode_scored[mode] = [score_clip(item, row) for item, row in zip(chunk, by_mode[mode], strict=True)]
+        by_mode = invoke_eval_stream(
+            binary, model, backend, precision, modes, [it["wav"] for it in chunk], lang=l_arg, verbatim=verbatim
+        )
+        per_mode_scored = {
+            mode: [score_clip(item, row) for item, row in zip(chunk, by_mode[mode], strict=True)] for mode in modes
+        }
         return [
             (orig_idx, {mode: per_mode_scored[mode][pos] for mode in modes})
             for pos, (orig_idx, _) in enumerate(pair_chunk)

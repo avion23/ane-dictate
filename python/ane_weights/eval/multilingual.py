@@ -29,6 +29,7 @@ import numpy as np
 
 from ane_weights import asr_metrics
 from ane_weights.audio import SAY_BIN, synthesize_say, write_wav_f32
+from ane_weights.eval.runner import invoke_eval_stream
 from ane_weights.policy import default_cache_dir, default_model_dir
 from ane_weights.types import RATE
 from ane_weights.vocab_learn import atomic_write_vocab_json, heuristic_extract_vocab
@@ -539,37 +540,16 @@ def run_eval_stream(
     vocab_path: str | Path | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Runs ``eval-stream`` for ``items`` and returns mode-keyed scored rows, each scored in its ``language``."""
-    if not items:
-        return {m: [] for m in modes}
-    mode_arg = asr_metrics.mode_argument(modes)
-    cmd = [
-        str(binary),
-        "--backend",
-        backend,
-        "--precision",
-        precision,
-        "--model",
-        str(model),
-        "--mode",
-        mode_arg,
-    ]
-    if vocab_path is not None:
-        cmd.extend(["--vocab", str(vocab_path)])
-    cmd.extend(it["wav"] for it in items)
-
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr.strip()}")
-    parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    by_mode = asr_metrics.split_rows_by_mode(parsed, modes)
-    scored: dict[str, list[dict[str, Any]]] = {}
-    for mode in modes:
-        asr_metrics.pair_rows(items, by_mode[mode])
-        scored[mode] = [
+    by_mode = invoke_eval_stream(
+        binary, model, backend, precision, modes, [it["wav"] for it in items], vocab_path=vocab_path
+    )
+    return {
+        mode: [
             asr_metrics.score_row(item, row, mid_break_categories=(), language=item["language"])
             for item, row in zip(items, by_mode[mode], strict=True)
         ]
-    return scored
+        for mode in modes
+    }
 
 
 def _modes_from_arg(mode: str) -> tuple[str, ...]:

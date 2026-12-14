@@ -13,7 +13,6 @@ import json
 import math
 import os
 import pathlib
-import subprocess
 import sys
 from collections.abc import Sequence
 from typing import Any
@@ -22,6 +21,7 @@ import numpy as np
 
 from ane_weights import asr_metrics
 from ane_weights.audio import pink_noise, write_wav_f32
+from ane_weights.eval.runner import invoke_eval_stream
 from ane_weights.policy import default_cache_dir, default_model_dir
 from ane_weights.tts_corpus import (
     DEFAULT_HUMAN_MANIFEST,
@@ -281,14 +281,7 @@ def run_eval_stream(
     items: Sequence[dict[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
     """Executes ``eval-stream`` once for all ``modes`` of one model and scores the rows of each via ``asr_metrics``."""
-    wavs = [it["wav"] for it in items]
-    mode_arg = asr_metrics.mode_argument(modes)
-    cmd = [binary, "--backend", backend, "--precision", precision, "--model", model, "--mode", mode_arg, *wavs]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr}")
-    parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    rows = asr_metrics.split_rows_by_mode(parsed, modes)
+    rows = invoke_eval_stream(binary, model, backend, precision, modes, [it["wav"] for it in items])
     return {
         mode: asr_metrics.score_rows(items, rows[mode], mid_break_categories=("conversational_pauses",))
         for mode in modes

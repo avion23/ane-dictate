@@ -26,6 +26,7 @@ from ane_weights import asr_metrics
 from ane_weights.acoustics import cafe_babble_mix, dish_clink_burst
 from ane_weights.audio import build_acoustic_trigger_bank, pink_noise, synthesize_say, write_wav_f32
 from ane_weights.eval import multilingual as ml_eval
+from ane_weights.eval.runner import invoke_eval_stream
 from ane_weights.mil_audit import audit_coreml_bundle_mil
 from ane_weights.policy import default_model_dir
 from ane_weights.types import RATE
@@ -246,24 +247,8 @@ def _run_eval_stream_jsonl(
     mode: str,
     wavs: Sequence[Path],
 ) -> list[dict[str, Any]]:
-    cmd = [
-        str(eval_stream_bin),
-        "--backend",
-        backend,
-        "--precision",
-        precision,
-        "--model",
-        str(model_dir),
-        "--mode",
-        mode,
-        *[str(w) for w in wavs],
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr.strip()}")
-    rows = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    asr_metrics.pair_rows([{"wav": str(w)} for w in wavs], rows)
-    if any(row.get("mode") != mode or not isinstance(row.get("text"), str) for row in rows):
+    rows = invoke_eval_stream(eval_stream_bin, model_dir, backend, precision, (mode,), wavs)[mode]
+    if any(not isinstance(row.get("text"), str) for row in rows):
         raise ValueError(f"Invalid eval-stream mode or transcript for {mode} health probe")
     return rows
 

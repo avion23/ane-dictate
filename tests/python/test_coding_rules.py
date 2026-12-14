@@ -109,6 +109,31 @@ _NS_OBSERVER_REM_RE = re.compile(r"\bremoveObserver\s*:")
 _CF_OBSERVER_ADD_RE = re.compile(r"\bCFNotificationCenterAddObserver\s*\(")
 _CF_OBSERVER_REM_RE = re.compile(r"\bCFNotificationCenterRemoveObserver\s*\(")
 
+# Canonical single-source-of-truth C++ DRY rules: map regex of banned duplicate helper definitions to
+# (allowed_relpaths_frozenset, guidance_message).
+CPP_DRY_SINGLE_SOURCE_RULES: tuple[tuple[re.Pattern[str], frozenset[str], str], ...] = (
+    (
+        re.compile(r"\b(?:prec_tag|precision_tag|precision_str)\s*\("),
+        frozenset(),
+        "use dictate::precision_name / dictate::coreml_subdir_name from src/core/types.hpp",
+    ),
+    (
+        re.compile(r"\b(?:utf8_seq_len|append_utf8_codepoint|format_json_string)\s*\("),
+        frozenset({"src/core/utf8.hpp"}),
+        "keep UTF-8 / JSON-string primitives centralized in src/core/utf8.hpp",
+    ),
+    (
+        re.compile(r"\bclass\s+JsonReader\b"),
+        frozenset({"src/core/json.hpp"}),
+        "use dictate::JsonReader from src/core/json.hpp",
+    ),
+    (
+        re.compile(r"\bvoiced_cell_var\s*\("),
+        frozenset(),
+        "use dictate::cell_variance_10ms from src/core/audio_io.hpp",
+    ),
+)
+
 REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
     "core/audio_io.hpp": ("process", "reset"),
     "core/spsc_queue.hpp": ("push", "push_sanitized", "drain_raw", "discard_all", "discard_up_to"),
@@ -339,6 +364,28 @@ def _find_low_qos_tiers(source: str, relpath: str) -> list[str]:
             f"{relpath}:{line}: forbidden low/default QoS tier '{match.group(0)}' "
             "(causes XNU priority inversion against QOS_CLASS_USER_INTERACTIVE paths)"
         )
+    return violations
+
+
+def _find_cpp_dry_regressions(source: str, relpath: str) -> list[str]:
+    """Forbid re-introducing duplicated helpers outside their canonical single-source header."""
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for pattern, allowed_files, msg in CPP_DRY_SINGLE_SOURCE_RULES:
+        if relpath in allowed_files:
+            continue
+        if relpath not in ("src/core/utf8.hpp",) and pattern.pattern.startswith(r"\b(?:utf8_seq_len"):
+            # Only flag function definitions (followed by `{`), not call sites.
+            def_re = re.compile(
+                r"\b(?:utf8_seq_len|append_utf8_codepoint|format_json_string)\s*\([^;{}]*\)\s*(?:noexcept\s*)?\{"
+            )
+            for m in def_re.finditer(code):
+                line = code.count("\n", 0, m.start()) + 1
+                violations.append(f"{relpath}:{line}: duplicate UTF-8/JSON helper definition ({msg})")
+            continue
+        for m in pattern.finditer(code):
+            line = code.count("\n", 0, m.start()) + 1
+            violations.append(f"{relpath}:{line}: DRY violation '{m.group(0).strip()}' ({msg})")
     return violations
 
 
@@ -1389,6 +1436,13 @@ def test_coding_rules_detectors() -> None:
         "src/platform/ok.mm",
     )
 
+    # 14. Single-source C++ DRY detector
+    assert _find_cpp_dry_regressions('const char *prec_tag(Precision p) { return "q8"; }\n', "src/asr/x.cpp")
+    assert _find_cpp_dry_regressions("class JsonReader {};\n", "src/asr/x.cpp")
+    assert _find_cpp_dry_regressions("size_t utf8_seq_len(std::string_view s, size_t i) { return 1; }\n", "src/x.cpp")
+    assert not _find_cpp_dry_regressions("size_t n = utf8_seq_len(s, 0);\n", "src/core/transcript.cpp")
+    assert not _find_cpp_dry_regressions("class JsonReader {};\n", "src/core/json.hpp")
+
 
 def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
     violations: list[str] = []
@@ -1591,6 +1645,15 @@ def test_zero_sleep_polling_in_src() -> None:
     assert not violations, "Sleep-polling ban violated:\n" + "\n".join(violations)
 
 
+def test_zero_duplicate_cpp_primitives() -> None:
+    """Enforces single-source-of-truth DRY primitives across src/."""
+    violations: list[str] = []
+    for path in _iter_cpp_files(SRC_ROOT):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_cpp_dry_regressions(_CACHE.raw(path), rel))
+    assert not violations, "C++ DRY single-source rule violated:\n" + "\n".join(violations)
+
+
 def test_zero_low_qos_priority_inversion_and_balanced_observers() -> None:
     """Enforces zero low/default QoS priority inversion in src/+tools/ and balanced notification observers in src/."""
     violations: list[str] = []
@@ -1776,6 +1839,7 @@ def main() -> int:
         test_cohere_zero_magic_token_ids_gpu_fallbacks_and_stock_mutations,
         test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests,
         test_zero_sleep_polling_in_src,
+        test_zero_duplicate_cpp_primitives,
         test_zero_low_qos_priority_inversion_and_balanced_observers,
         test_physical_module_dag_has_zero_upward_includes,
         test_fsm_purity_zero_default_and_ambient_clocks,

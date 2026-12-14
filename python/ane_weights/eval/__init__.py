@@ -27,6 +27,7 @@ from ane_weights.eval.multilingual import (
     run_multilingual,
     select_voices_by_language,
 )
+from ane_weights.eval.runner import invoke_eval_stream
 
 __all__ = [
     "CLEAN_CONTROL_PROMPTS",
@@ -44,6 +45,7 @@ __all__ = [
     "count_clean_jargon_false_insertions",
     "count_false_insertions_on_silence",
     "evaluate_multilingual",
+    "invoke_eval_stream",
     "parse_say_voice_table",
     "probe_say_voices",
     "run_multilingual",

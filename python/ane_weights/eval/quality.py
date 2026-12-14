@@ -34,7 +34,6 @@ import os
 import pathlib
 import platform
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -44,6 +43,7 @@ from scipy.signal import butter, fftconvolve, sosfilt
 
 from ane_weights import asr_metrics, audio
 from ane_weights.audio import pink_noise, read_wav_f32, synthesize_say, write_wav_f32
+from ane_weights.eval.runner import invoke_eval_stream
 from ane_weights.policy import default_cache_dir, default_model_dir
 from ane_weights.types import RATE
 
@@ -457,27 +457,16 @@ def run_eval(
     verbatim: bool = False,
 ) -> dict[str, list[dict]]:
     """Runs eval-stream once for all `modes` of one model and returns the scored rows of each mode."""
-    wavs = [it["wav"] for it in items]
-    mode_arg = asr_metrics.mode_argument(modes)
-    cmd = [binary, "--backend", backend, "--precision", precision, "--model", model, "--mode", mode_arg]
-    if lang:
-        cmd += ["--lang", lang]
-    if verbatim:
-        cmd.append("--verbatim")
-    cmd += wavs
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr}")
-    parsed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    rows = asr_metrics.split_rows_by_mode(parsed, modes)
-    scored_by_mode: dict[str, list[dict]] = {}
-    for mode in modes:
-        asr_metrics.pair_rows(items, rows[mode])
-        scored_by_mode[mode] = [
+    rows = invoke_eval_stream(
+        binary, model, backend, precision, modes, [it["wav"] for it in items], lang=lang, verbatim=verbatim
+    )
+    return {
+        mode: [
             asr_metrics.score_row(item, row, language=_item_language(item))
             for item, row in zip(items, rows[mode], strict=True)
         ]
-    return scored_by_mode
+        for mode in modes
+    }
 
 
 def evaluate(

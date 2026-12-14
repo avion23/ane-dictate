@@ -77,6 +77,7 @@ from ane_weights.mil_audit import (
 )
 from ane_weights.safetensors_io import (
     STOCK_SAFETENSORS_NAME,
+    decode_safetensors_f32_bytes,
     load_fp8_scales_safetensors,
     read_safetensors_header,
     resolve_stock_safetensors_path,
@@ -338,15 +339,13 @@ class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
             raw = self._raw_file.read(e - s)
             if len(raw) != e - s:
                 raise ValueError(f"{self._path}: short read for BF16 tensor {key}")
-            u16 = np.frombuffer(raw, dtype="<u2")
-            arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
-        elif dtype in ("F16", "F32"):
+            return decode_safetensors_f32_bytes(raw, dtype, shape, key=key)
+        if dtype in ("F16", "F32"):
             arr = np.asarray(self._safe_handle.get_tensor(key), dtype=np.float32)
-        else:
-            raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(f"Non-finite values in checkpoint tensor {key}")
-        return arr
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"Non-finite values in checkpoint tensor {key}")
+            return arr
+        raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
 
 
 def _config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:

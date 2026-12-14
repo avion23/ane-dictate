@@ -8,7 +8,7 @@ import math
 import os
 import shutil
 import struct
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +105,71 @@ def read_safetensors_header(path: str | Path) -> tuple[dict[str, Any], int]:
     return header, 8 + header_len
 
 
+def decode_safetensors_f32_bytes(
+    buf: bytes | memoryview | np.ndarray,
+    dtype: str,
+    shape: tuple[int, ...],
+    *,
+    key: str,
+) -> np.ndarray:
+    """Decodes raw little-endian BF16/F16/F32 safetensors bytes into a finite FP32 NumPy tensor."""
+    if dtype == "BF16":
+        u16 = np.frombuffer(buf, dtype="<u2")
+        arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy()
+    elif dtype == "F16":
+        arr = np.frombuffer(buf, dtype="<f2").astype(np.float32).reshape(shape)
+    elif dtype == "F32":
+        arr = np.frombuffer(buf, dtype="<f4").astype(np.float32).reshape(shape).copy()
+    else:
+        raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"Non-finite values in checkpoint tensor {key}")
+    return arr
+
+
+class LazySafetensorsF32(Mapping[str, np.ndarray]):
+    """Read-only mmap-backed safetensors view decoding BF16/F16/F32 tensors on demand to bound RSS."""
+
+    def __init__(self, st_path: str | Path) -> None:
+        p = Path(st_path)
+        header, data_offset = read_safetensors_header(p)
+        raw_meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
+        self.metadata: dict[str, str] = {str(k): str(v) for k, v in raw_meta.items()}
+        self._data_offset = data_offset
+        self._mm = np.memmap(p, dtype=np.uint8, mode="r")
+        self._entries: dict[str, dict[str, Any]] = {
+            str(k): v
+            for k, v in header.items()
+            if k != "__metadata__" and isinstance(v, dict) and str(v.get("dtype")) != "I64"
+        }
+
+    def __getitem__(self, key: str) -> np.ndarray:
+        info = self._entries[key]
+        dtype = str(info["dtype"])
+        shape = tuple(int(d) for d in info["shape"])
+        s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+        buf = self._mm[self._data_offset + s : self._data_offset + e]
+        return decode_safetensors_f32_bytes(buf, dtype, shape, key=key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+def open_lazy_safetensors_f32(st_path: str | Path) -> tuple[LazySafetensorsF32, dict[str, str]]:
+    """Opens a safetensors checkpoint for layer-local FP32 materialization without 8+ GiB eager RAM copies."""
+    view = LazySafetensorsF32(st_path)
+    return view, view.metadata
+
+
+def load_raw_safetensors_f32(st_path: str | Path) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+    """Loads F16/BF16/F32 tensors from a safetensors file directly into FP32 numpy arrays without PyTorch."""
+    view, meta = open_lazy_safetensors_f32(st_path)
+    return {key: view[key] for key in view}, meta
+
+
 def load_fp8_scales_safetensors(path: Path) -> dict[str, float]:
     """Reads scalar activation peaks from `fp8_scales.safetensors` from validated safetensors without heavy deps."""
     if not path.is_file():
@@ -121,15 +186,9 @@ def load_fp8_scales_safetensors(path: Path) -> dict[str, float]:
                 raise ValueError(f"{path}: expected a scalar fp8_scale for {key!r}")
             f.seek(data_offset + s)
             buf = f.read(e - s)
-            if dtype == "F32":
-                val = float(np.frombuffer(buf, dtype="<f4", count=1)[0])
-            elif dtype == "F16":
-                val = float(np.frombuffer(buf, dtype="<f2", count=1)[0])
-            elif dtype == "BF16":
-                u16 = np.frombuffer(buf, dtype="<u2", count=1)
-                val = float((u16.astype(np.uint32) << 16).view(np.float32)[0])
-            else:
+            if dtype not in ("F32", "F16", "BF16"):
                 raise ValueError(f"{path}: unsupported fp8_scale dtype {dtype!r} for key {key!r}")
+            val = float(decode_safetensors_f32_bytes(buf, dtype, (1,), key=key)[0])
             if not math.isfinite(val) or val < 0:
                 raise ValueError(f"{path}: negative or non-finite fp8_scale {val} for key {key!r}")
             scales[key] = val
@@ -360,9 +419,11 @@ def link_companion_files(
 __all__ = [
     "COMPANION_FILES",
     "DERIVED_META_KEY",
+    "LazySafetensorsF32",
     "SOURCE_SHA_META_KEY",
     "STAGE_META_KEY",
     "STOCK_SAFETENSORS_NAME",
+    "decode_safetensors_f32_bytes",
     "derived_safetensors_metadata",
     "detect_arch",
     "detokenize_words",
@@ -370,7 +431,9 @@ __all__ = [
     "join_words",
     "link_companion_files",
     "load_fp8_scales_safetensors",
+    "load_raw_safetensors_f32",
     "load_safetensors_numpy",
+    "open_lazy_safetensors_f32",
     "load_vocab",
     "read_safetensors_header",
     "read_safetensors_metadata",

@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 
@@ -59,8 +59,10 @@ from ane_weights.cohere.spec import (  # noqa: E402
     validate_encoder_op_precision_tiers,
 )
 from ane_weights.safetensors_io import (  # noqa: E402
+    LazySafetensorsF32,  # noqa: F401
     load_fp8_scales_safetensors,
-    read_safetensors_header,
+    load_raw_safetensors_f32,  # noqa: F401
+    open_lazy_safetensors_f32,
     resolve_stock_safetensors_path,
 )
 from ane_weights.types import HOP  # noqa: E402
@@ -116,83 +118,6 @@ def plan_cohere_ane_stages(cfg: CohereConfig) -> list[dict[str, object]]:
             }
         )
     return stages
-
-
-def _decode_safetensors_tensor(
-    mm: np.memmap,
-    data_offset: int,
-    key: str,
-    info: Mapping[str, object],
-) -> np.ndarray | None:
-    dtype = str(info["dtype"])
-    if dtype == "I64":
-        return None
-    shape = tuple(int(d) for d in info["shape"])  # type: ignore[union-attr]
-    offsets = info["data_offsets"]  # type: ignore[index]
-    s, e = int(offsets[0]), int(offsets[1])
-    buf = mm[data_offset + s : data_offset + e]
-    if dtype == "BF16":
-        u16 = np.frombuffer(buf, dtype="<u2")
-        arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy()
-    elif dtype == "F16":
-        arr = np.frombuffer(buf, dtype="<f2").astype(np.float32).reshape(shape)
-    elif dtype == "F32":
-        arr = np.frombuffer(buf, dtype="<f4").astype(np.float32).reshape(shape).copy()
-    else:
-        raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"Non-finite values in checkpoint tensor {key}")
-    return arr
-
-
-class LazySafetensorsF32(Mapping[str, np.ndarray]):
-    """Read-only mmap-backed safetensors view decoding BF16/F16/F32 tensors on demand to bound RSS."""
-
-    def __init__(self, st_path: Path) -> None:
-        header, data_offset = read_safetensors_header(st_path)
-        raw_meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
-        self.metadata: dict[str, str] = {str(k): str(v) for k, v in raw_meta.items()}
-        self._data_offset = data_offset
-        self._mm = np.memmap(st_path, dtype=np.uint8, mode="r")
-        self._entries: dict[str, dict[str, object]] = {
-            str(k): v
-            for k, v in header.items()
-            if k != "__metadata__" and isinstance(v, dict) and str(v.get("dtype")) != "I64"
-        }
-
-    def __getitem__(self, key: str) -> np.ndarray:
-        info = self._entries[key]
-        arr = _decode_safetensors_tensor(self._mm, self._data_offset, key, info)
-        assert arr is not None
-        return arr
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._entries)
-
-    def __len__(self) -> int:
-        return len(self._entries)
-
-
-def open_lazy_safetensors_f32(st_path: Path) -> tuple[LazySafetensorsF32, dict[str, str]]:
-    """Opens a safetensors checkpoint for layer-local FP32 materialization without 8+ GiB eager RAM copies."""
-    view = LazySafetensorsF32(st_path)
-    return view, view.metadata
-
-
-def load_raw_safetensors_f32(st_path: Path) -> tuple[dict[str, np.ndarray], dict[str, str]]:
-    """Loads F16/BF16/F32 tensors from a safetensors file directly into FP32 numpy arrays without PyTorch."""
-    header, data_offset = read_safetensors_header(st_path)
-    raw_meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
-    meta = {str(k): str(v) for k, v in raw_meta.items()}
-    mm = np.memmap(st_path, dtype=np.uint8, mode="r")
-    tensors: dict[str, np.ndarray] = {}
-    for key, info in header.items():
-        if key == "__metadata__":
-            continue
-        arr = _decode_safetensors_tensor(mm, data_offset, key, info)
-        if arr is not None:
-            tensors[key] = arr
-    return tensors, meta
 
 
 def _expected_encoder_linear_ops(cfg: CohereConfig) -> frozenset[str]:
