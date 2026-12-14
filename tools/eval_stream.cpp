@@ -2,6 +2,7 @@
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
 #include "core/types.hpp"
+#include "core/utf8.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -19,37 +20,7 @@ namespace {
 using namespace dictate;
 
 std::string json_escape(std::string_view s) {
-    std::string out = "\"";
-    for (const char c : s) {
-        switch (c) {
-        case '"':
-            out += "\\\"";
-            break;
-        case '\\':
-            out += "\\\\";
-            break;
-        case '\n':
-            out += "\\n";
-            break;
-        case '\r':
-            out += "\\r";
-            break;
-        case '\t':
-            out += "\\t";
-            break;
-        default:
-            if (static_cast<unsigned char>(c) < 0x20) {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
-                out += buf;
-            } else {
-                out += c;
-            }
-            break;
-        }
-    }
-    out += '"';
-    return out;
+    return format_json_string(s, JsonEscapeStyle::named_ctrl);
 }
 
 enum class Mode : uint8_t { batch, live };

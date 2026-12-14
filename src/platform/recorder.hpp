@@ -92,6 +92,8 @@ class Recorder {
     void teardown_queue();
     void close();
     void drain_ring() const { (void)ring_.drain(samples_); }
+    template <typename Sample, typename ToDouble>
+    IngestResult ingest_samples(const Sample *src, size_t n, ToDouble to_double) noexcept DICTATE_NONBLOCKING;
 
   public:
     enum class Wake : uint8_t { audio, interrupted, stopped, timeout };

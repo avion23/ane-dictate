@@ -111,7 +111,7 @@ _CF_OBSERVER_REM_RE = re.compile(r"\bCFNotificationCenterRemoveObserver\s*\(")
 
 REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
     "core/audio_io.hpp": ("process", "reset"),
-    "core/spsc_queue.hpp": ("push", "push_sanitized", "discard_all", "discard_up_to"),
+    "core/spsc_queue.hpp": ("push", "push_sanitized", "drain_raw", "discard_all", "discard_up_to"),
     "core/diag_trace.hpp": ("diag_kind_name", "is_diag_milestone", "record", "clear"),
     "platform/hud.hpp": ("set_level", "set_decidedness"),
     "platform/recorder.hpp": (
@@ -1419,13 +1419,14 @@ def test_fsm_purity_zero_default_and_ambient_clocks() -> None:
 
 
 def test_repo_wide_default_label_ratchet_in_src() -> None:
-    """Enforces DEFAULT_LABEL_BASELINE across all production files in src/ so no new default: catch-alls enter."""
-    files = _iter_cpp_files(SRC_ROOT)
-    assert files, "src/ C++/ObjC++ file list is empty"
+    """Enforces DEFAULT_LABEL_BASELINE across all C/C++/ObjC++ files in src/, tools/, and tests/."""
     violations: list[str] = []
-    for path in files:
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        violations.extend(_find_default_label_ratchet_violations(_CACHE.raw(path), rel, DEFAULT_LABEL_BASELINE))
+    for root in (SRC_ROOT, TOOLS_ROOT, TESTS_ROOT):
+        files = _iter_cpp_files(root)
+        assert files, f"{root.relative_to(REPO_ROOT)}/ C++/ObjC++ file list is empty"
+        for path in files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(_find_default_label_ratchet_violations(_CACHE.raw(path), rel, DEFAULT_LABEL_BASELINE))
     for rel in sorted(DEFAULT_LABEL_BASELINE):
         if not (REPO_ROOT / rel).is_file():
             violations.append(f"DEFAULT_LABEL_BASELINE references non-existent file '{rel}'")
@@ -1630,6 +1631,8 @@ def test_cmake_enforces_unit_timeouts_and_switch_enum() -> None:
         "dictate_daemon",
         "ane-dictate",
         "eval-stream",
+        "e2e-ui-harness",
+        "${ARG_TARGET}",
     ):
         assert re.search(
             rf"target_compile_options\(\s*{re.escape(target)}\s+PRIVATE\s+\$\{{strict_flags\}}\s+\$\{{fsm_switch_flags\}}\s*\)",

@@ -158,6 +158,20 @@ class SpscSampleRing {
 
     size_t push_sanitized(const float *src, size_t n) noexcept DICTATE_NONBLOCKING { return push_impl<true>(src, n); }
 
+    // Consumer-only: drains up to max_samples queued samples directly into dst[0..take) with zero heap allocations.
+    size_t drain_raw(float *dst, size_t max_samples) noexcept DICTATE_NONBLOCKING {
+        if (!dst || !raw_ || max_samples == 0)
+            return 0;
+        const size_t r = read_.load(std::memory_order_relaxed);
+        const size_t w = write_.load(std::memory_order_acquire);
+        const size_t avail = static_cast<size_t>(static_cast<uint64_t>(w - r));
+        const size_t take = avail < max_samples ? avail : max_samples;
+        for (size_t i = 0; i < take; ++i)
+            dst[i] = raw_[(r + i) & kMask];
+        read_.store(r + take, std::memory_order_release);
+        return take;
+    }
+
     // Consumer-only: drains queued samples into dst, respecting dst.accept(...).
     size_t drain(SampleWindow &dst) {
         const size_t r = read_.load(std::memory_order_relaxed);

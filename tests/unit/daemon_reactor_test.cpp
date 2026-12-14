@@ -6,9 +6,11 @@
 #include "asr/transcriber.hpp"
 #include "core/sample_window.hpp"
 #include "core/spsc_queue.hpp"
+#include "daemon/hotkey_mailbox.hpp"
 #include "daemon/ipc.hpp"
-#include "daemon/server.hpp"
+#include "daemon/ports.hpp"
 #include "daemon/session_fsm.hpp"
+#include "daemon/server.hpp"
 #include "platform/macos.hpp"
 #include "platform/recorder.hpp"
 #include "platform/wake_signal.hpp"
@@ -1194,6 +1196,27 @@ int main() {
               "trigger live test EVFILT_USER shutdown");
         lserver.join();
         unlink((live_sock + ".lock").c_str());
+    }
+
+    // 8. Lock-free HotkeyMailbox priority coalescing: none < toggle < cancel < system_sleep < quit.
+    {
+        HotkeyMailbox mb;
+        check(!mb.requested() && !mb.cancelled() && !mb.quitting(), "fresh HotkeyMailbox is idle");
+        mb.post(HotkeyRequest::toggle);
+        check(mb.requested() && !mb.cancelled(), "toggle marks requested without cancelled");
+        mb.post(HotkeyRequest::cancel);
+        mb.post(HotkeyRequest::toggle); // lower priority must not clobber cancel
+        check(mb.cancelled() && mb.take_pending() == HotkeyRequest::cancel && !mb.requested(),
+              "cancel coalesces above toggle and clears on take_pending");
+        mb.post(HotkeyRequest::cancel);
+        mb.post(HotkeyRequest::system_sleep);
+        mb.post(HotkeyRequest::cancel);
+        check(mb.cancelled() && mb.take_pending() == HotkeyRequest::system_sleep,
+              "system_sleep coalesces above cancel");
+        mb.post(HotkeyRequest::quit);
+        mb.post(HotkeyRequest::system_sleep);
+        check(mb.quitting() && mb.take_pending() == HotkeyRequest::quit && mb.quitting(),
+              "quit latches permanently above all lower-priority requests");
     }
 
     unlink(wav_path.c_str());

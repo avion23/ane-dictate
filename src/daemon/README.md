@@ -1,7 +1,7 @@
 # Background Daemon, Session FSM & Unix Socket IPC (`src/daemon/`)
 
 ## What
-The long-lived `ane-dictate serve` event loop ([`server.cpp`](server.cpp)), explicit single-owner session state machine ([`session_fsm.hpp`](session_fsm.hpp)), and local Unix domain socket server/client ([`ipc.hpp`](ipc.hpp), [`ipc.cpp`](ipc.cpp)) driving `src/platform/` (hotkeys, CoreAudio recorder, Accessibility typer, Liquid Glass HUD) and `src/asr/`.
+The long-lived `ane-dictate serve` event loop ([`server.cpp`](server.cpp)), explicit single-owner session state machine ([`session_fsm.hpp`](session_fsm.hpp)), priority-coalescing hotkey/sleep mailbox ([`hotkey_mailbox.hpp`](hotkey_mailbox.hpp)), hexagonal hardware/test adapter ports ([`ports.hpp`](ports.hpp)), and local Unix domain socket server/client ([`ipc.hpp`](ipc.hpp), [`ipc.cpp`](ipc.cpp)) driving `src/platform/` and `src/asr/`.
 
 ## Why
 Loading a warm CoreML ANE encoder takes ~89–194 ms (`cohere-coreml`). Keeping one single-owner daemon warm lets F18 / `Ctrl+Cmd+D` hotkeys and CLI commands (`START`, `STOP`, `ABORT`, `STATUS`, `RELOAD_VOCAB`, `TRANSCRIBE`) execute immediately with deterministic audio/HUD cleanup.

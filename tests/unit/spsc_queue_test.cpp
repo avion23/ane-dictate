@@ -216,6 +216,20 @@ int main() {
         check(model_ok, "8-bit reduced-width SPSC wraparound model matches reference deque for all 256 origins");
     }
 
+    {
+        // 7. SpscSampleRing::drain_raw across wraparound with partial reads.
+        constexpr size_t kNearWrap = std::numeric_limits<size_t>::max() - 1;
+        SpscSampleRing sr(kNearWrap);
+        const float in[4] = {-0.75f, -0.25f, 0.25f, 0.75f};
+        check(sr.push_sanitized(in, 4) == 4, "drain_raw setup push across wrap");
+        float out[3]{};
+        check(sr.drain_raw(out, 2) == 2 && out[0] == -0.75f && out[1] == -0.25f && sr.available() == 2,
+              "drain_raw reads first 2 samples across SIZE_MAX boundary");
+        check(sr.drain_raw(out, 3) == 2 && out[0] == 0.25f && out[1] == 0.75f && sr.available() == 0,
+              "drain_raw clamps to remaining available samples");
+        check(sr.drain_raw(out, 3) == 0, "drain_raw on empty ring returns 0");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("spsc-queue-test: all passed");

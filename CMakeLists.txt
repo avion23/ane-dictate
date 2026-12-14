@@ -146,126 +146,55 @@ set_property(TARGET ane-dictate APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SO
 # Tests carry CTest labels: "unit" (C++, no model, no device), "integration" (drive a built binary from Python),
 # "python" (the pytest suite of the offline tooling) and "model" (skipped, exit 77, without a downloaded model).
 enable_testing()
-add_executable(stream-test tests/unit/stream_test.cpp)
-target_compile_options(stream-test PRIVATE ${strict_flags})
-target_link_libraries(stream-test PRIVATE dictate_core)
-add_test(NAME stream COMMAND stream-test)
 
-add_executable(audio-test tests/unit/audio_test.cpp)
-target_compile_options(audio-test PRIVATE ${strict_flags})
-target_link_libraries(audio-test PRIVATE dictate_core)
-add_test(NAME audio COMMAND audio-test)
+function(add_dictate_unit_test)
+  cmake_parse_arguments(ARG "" "TARGET;TEST" "SOURCES;LIBS;DEFS;INCLUDES" ${ARGN})
+  add_executable(${ARG_TARGET} ${ARG_SOURCES})
+  target_compile_options(${ARG_TARGET} PRIVATE ${strict_flags} ${fsm_switch_flags})
+  if(ARG_INCLUDES)
+    target_include_directories(${ARG_TARGET} PRIVATE ${ARG_INCLUDES})
+  endif()
+  if(ARG_DEFS)
+    target_compile_definitions(${ARG_TARGET} PRIVATE ${ARG_DEFS})
+  endif()
+  if(ARG_LIBS)
+    target_link_libraries(${ARG_TARGET} PRIVATE ${ARG_LIBS})
+  endif()
+  add_test(NAME ${ARG_TEST} COMMAND ${ARG_TARGET})
+  set_tests_properties(${ARG_TEST} PROPERTIES LABELS "unit" TIMEOUT 60)
+endfunction()
 
-add_executable(sample-window-test tests/unit/sample_window_test.cpp)
-target_compile_options(sample-window-test PRIVATE ${strict_flags})
-target_link_libraries(sample-window-test PRIVATE dictate_core)
-add_test(NAME sample_window COMMAND sample-window-test)
-
-# The event that drives a live session. The registered test needs no audio device; "recorder-test --device" records.
-add_executable(recorder-test tests/unit/recorder_test.cpp)
-target_compile_options(recorder-test PRIVATE ${strict_flags})
-target_link_libraries(recorder-test PRIVATE dictate_platform)
-add_test(NAME recorder COMMAND recorder-test)
-
-add_executable(config-test tests/unit/config_test.cpp)
-target_compile_options(config-test PRIVATE ${strict_flags})
-target_link_libraries(config-test PRIVATE dictate_core)
-add_test(NAME config COMMAND config-test)
-
-# ipc.cpp alone: the line protocol needs none of the daemon's model or platform dependencies.
-add_executable(ipc-test tests/unit/ipc_test.cpp src/daemon/ipc.cpp)
-target_include_directories(ipc-test PRIVATE src)
-target_compile_options(ipc-test PRIVATE ${strict_flags})
-add_test(NAME ipc COMMAND ipc-test)
-
-add_executable(transcript-test tests/unit/transcript_test.cpp)
-target_compile_options(transcript-test PRIVATE ${strict_flags})
-target_link_libraries(transcript-test PRIVATE dictate_core)
-add_test(NAME transcript COMMAND transcript-test)
-
-# download.mm + bundle_manifest.cpp: manifest parsing, SHA-256 verification, atomic staging, backup exclusion, and URLs.
-add_executable(download-test tests/unit/download_test.cpp src/cli/download.mm src/asr/bundle_manifest.cpp)
-set_source_files_properties(src/cli/download.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_include_directories(download-test PRIVATE src)
-target_compile_options(download-test PRIVATE ${strict_flags})
-target_link_libraries(download-test PRIVATE "-framework Foundation" "-framework CoreFoundation" "-framework Network")
-add_test(NAME download COMMAND download-test)
-
-add_executable(int8-gemv-test tests/unit/int8_gemv_test.cpp)
-target_compile_options(int8-gemv-test PRIVATE ${strict_flags})
-target_link_libraries(int8-gemv-test PRIVATE dictate_int8)
-add_test(NAME int8_gemv COMMAND int8-gemv-test)
-
-add_executable(ane-io-test tests/unit/ane_io_test.cpp)
-target_compile_options(ane-io-test PRIVATE ${strict_flags})
-target_link_libraries(ane-io-test PRIVATE dictate_ane_io)
-add_test(NAME ane_io COMMAND ane-io-test)
-
-add_executable(session-fsm-test tests/unit/session_fsm_test.cpp)
-set_source_files_properties(tests/unit/session_fsm_test.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
-target_include_directories(session-fsm-test PRIVATE src)
-target_compile_options(session-fsm-test PRIVATE ${strict_flags})
-add_test(NAME session_fsm COMMAND session-fsm-test)
-
-add_executable(spsc-queue-test tests/unit/spsc_queue_test.cpp)
-target_compile_options(spsc-queue-test PRIVATE ${strict_flags})
-target_link_libraries(spsc-queue-test PRIVATE dictate_core)
-add_test(NAME spsc_queue COMMAND spsc-queue-test)
-
-# transcribe_long() with a model that hears tone bursts: two hours of audio that is never held whole.
-add_executable(long-audio-test tests/unit/long_audio_test.cpp)
-target_compile_options(long-audio-test PRIVATE ${strict_flags})
-target_link_libraries(long-audio-test PRIVATE dictate_asr)
-add_test(NAME long_audio COMMAND long-audio-test)
-
-add_executable(cohere-core-test tests/unit/cohere_core_test.cpp)
-target_compile_options(cohere-core-test PRIVATE ${strict_flags})
-target_compile_definitions(cohere-core-test PRIVATE ACCELERATE_NEW_LAPACK)
-target_link_libraries(cohere-core-test PRIVATE dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
-add_test(NAME cohere_core COMMAND cohere-core-test)
-
-add_executable(cohere-sanitizer-test tests/unit/cohere_sanitizer_test.cpp)
-target_compile_options(cohere-sanitizer-test PRIVATE ${strict_flags})
-target_compile_definitions(cohere-sanitizer-test PRIVATE ACCELERATE_NEW_LAPACK)
-target_link_libraries(cohere-sanitizer-test PRIVATE dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
-add_test(NAME cohere_sanitizer COMMAND cohere-sanitizer-test)
-
-add_executable(ffi-test tests/unit/ffi_test.cpp tests/unit/ffi_c11_abi_check.c)
-target_compile_options(ffi-test PRIVATE ${strict_flags})
-target_link_libraries(ffi-test PRIVATE dictate_ffi dictate_asr)
-add_test(NAME ffi COMMAND ffi-test)
-
-add_executable(batch-test tests/unit/batch_test.cpp src/cli/batch.cpp)
-target_include_directories(batch-test PRIVATE src)
-target_compile_options(batch-test PRIVATE ${strict_flags})
-target_link_libraries(batch-test PRIVATE dictate_asr dictate_platform)
-add_test(NAME batch COMMAND batch-test)
-
-add_executable(voice-commands-test tests/unit/voice_commands_test.cpp)
-target_compile_options(voice-commands-test PRIVATE ${strict_flags})
-target_link_libraries(voice-commands-test PRIVATE dictate_core)
-add_test(NAME voice_commands COMMAND voice-commands-test)
-
-add_executable(diag-trace-test tests/unit/diag_trace_test.cpp)
-target_compile_options(diag-trace-test PRIVATE ${strict_flags})
-target_link_libraries(diag-trace-test PRIVATE dictate_core)
-add_test(NAME diag_trace COMMAND diag-trace-test)
-
-add_executable(daemon-reactor-test tests/unit/daemon_reactor_test.cpp)
-target_compile_options(daemon-reactor-test PRIVATE ${strict_flags})
-target_link_libraries(daemon-reactor-test PRIVATE dictate_daemon)
-add_test(NAME daemon_reactor COMMAND daemon-reactor-test)
-
-set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv ane_io
-  cohere_core cohere_sanitizer ffi batch session_fsm spsc_queue long_audio voice_commands diag_trace daemon_reactor
-  PROPERTIES LABELS "unit" TIMEOUT 60)
+add_dictate_unit_test(TARGET stream-test           TEST stream           SOURCES tests/unit/stream_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET audio-test            TEST audio            SOURCES tests/unit/audio_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET sample-window-test    TEST sample_window    SOURCES tests/unit/sample_window_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET recorder-test         TEST recorder         SOURCES tests/unit/recorder_test.cpp LIBS dictate_platform)
+add_dictate_unit_test(TARGET config-test           TEST config           SOURCES tests/unit/config_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET ipc-test              TEST ipc              SOURCES tests/unit/ipc_test.cpp src/daemon/ipc.cpp INCLUDES src)
+add_dictate_unit_test(TARGET transcript-test       TEST transcript       SOURCES tests/unit/transcript_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET download-test         TEST download
+  SOURCES tests/unit/download_test.cpp src/cli/download.mm src/asr/bundle_manifest.cpp
+  INCLUDES src
+  LIBS "-framework Foundation" "-framework CoreFoundation" "-framework Network")
+add_dictate_unit_test(TARGET int8-gemv-test        TEST int8_gemv        SOURCES tests/unit/int8_gemv_test.cpp LIBS dictate_int8)
+add_dictate_unit_test(TARGET ane-io-test           TEST ane_io           SOURCES tests/unit/ane_io_test.cpp LIBS dictate_ane_io)
+add_dictate_unit_test(TARGET session-fsm-test      TEST session_fsm      SOURCES tests/unit/session_fsm_test.cpp INCLUDES src)
+add_dictate_unit_test(TARGET spsc-queue-test       TEST spsc_queue       SOURCES tests/unit/spsc_queue_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET long-audio-test       TEST long_audio       SOURCES tests/unit/long_audio_test.cpp LIBS dictate_asr)
+add_dictate_unit_test(TARGET cohere-core-test      TEST cohere_core      SOURCES tests/unit/cohere_core_test.cpp
+  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
+add_dictate_unit_test(TARGET cohere-sanitizer-test TEST cohere_sanitizer SOURCES tests/unit/cohere_sanitizer_test.cpp
+  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
+add_dictate_unit_test(TARGET ffi-test              TEST ffi              SOURCES tests/unit/ffi_test.cpp tests/unit/ffi_c11_abi_check.c LIBS dictate_ffi dictate_asr)
+add_dictate_unit_test(TARGET batch-test            TEST batch            SOURCES tests/unit/batch_test.cpp src/cli/batch.cpp INCLUDES src LIBS dictate_asr dictate_platform)
+add_dictate_unit_test(TARGET voice-commands-test   TEST voice_commands   SOURCES tests/unit/voice_commands_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET diag-trace-test       TEST diag_trace       SOURCES tests/unit/diag_trace_test.cpp LIBS dictate_core)
+add_dictate_unit_test(TARGET daemon-reactor-test   TEST daemon_reactor   SOURCES tests/unit/daemon_reactor_test.cpp LIBS dictate_daemon)
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)
 target_compile_options(eval-stream PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_link_libraries(eval-stream PRIVATE dictate_asr)
-# The --mode parser runs everywhere; the single-load equivalence of --mode both needs a downloaded model and is
-# skipped (exit 77) without one.
+
 find_package(Python3 3.11 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME coding_rules
@@ -279,15 +208,10 @@ if(Python3_Interpreter_FOUND)
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/eval_stream_modes_test.py modes
             $<TARGET_FILE:eval-stream> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sample_en.wav)
   set_tests_properties(eval_stream_modes PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 600)
-  # Real speech (synthesized with say) across pauses and abrupt stops through the real model; skipped without one.
   add_test(NAME e2e_stream
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/e2e_stream_test.py
             --eval-stream $<TARGET_FILE:eval-stream>)
   set_tests_properties(e2e_stream PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 900)
-endif()
-
-if(Python3_Interpreter_FOUND)
-  # 'ane-dictate transcribe' on real speech in seven containers, five formats and a 45-minute recording.
   add_test(NAME transcribe_cli
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/transcribe_cli_test.py
             --ane-dictate $<TARGET_FILE:ane-dictate>)
@@ -296,7 +220,7 @@ endif()
 
 add_executable(e2e-ui-harness tests/integration/e2e_ui_harness.mm)
 set_source_files_properties(tests/integration/e2e_ui_harness.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_compile_options(e2e-ui-harness PRIVATE ${strict_flags})
+target_compile_options(e2e-ui-harness PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_link_libraries(e2e-ui-harness PRIVATE dictate_daemon "-framework AppKit")
 if(Python3_Interpreter_FOUND)
   add_test(NAME e2e_ui

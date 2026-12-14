@@ -330,26 +330,13 @@ static_assert(sizeof(dictate_poll_gate_c) == 384,
               "dictate_poll_gate_c core, producer, and consumer lines must occupy three distinct 128 B cache lines");
 
 struct dictate_speech_ring_c {
-    static constexpr size_t kCap = 65536;
-    static constexpr size_t kMask = kCap - 1;
-
-    std::unique_ptr<float[]> buf;
-    float *raw = nullptr;
-    // Producer-written state on its own 128 B Apple Silicon cache line.
-    alignas(128) std::atomic<size_t> write{0};
-    std::atomic<float> latest_rms{0.f};
-    std::atomic<size_t> dropped{0};
-    // Consumer-written cursor isolated on a distinct 128 B cache line (zero false sharing).
-    alignas(128) std::atomic<size_t> read{0};
-
-    dictate_speech_ring_c() : buf(std::make_unique<float[]>(kCap)), raw(buf.get()) {}
+    SpscSampleRing ring{};
+    alignas(128) std::atomic<float> latest_rms{0.f};
 };
 static_assert(alignof(dictate_speech_ring_c) >= 128,
               "dictate_speech_ring_c must align to 128 B Apple Silicon cache lines");
-static_assert(offsetof(dictate_speech_ring_c, write) >= 128,
-              "dictate_speech_ring_c::write must not share a 128 B cache line with buf/raw");
-static_assert(offsetof(dictate_speech_ring_c, read) - offsetof(dictate_speech_ring_c, write) >= 128,
-              "dictate_speech_ring_c producer and consumer indices must occupy distinct 128 B cache lines");
+static_assert(offsetof(dictate_speech_ring_c, latest_rms) >= sizeof(SpscSampleRing),
+              "dictate_speech_ring_c::latest_rms must sit on an isolated 128 B cache line");
 
 struct dictate_loaded_model_c {
     std::unique_ptr<Transcriber> transcriber;
@@ -813,22 +800,11 @@ void dictate_speech_ring_destroy(dictate_speech_ring_c *ring) { delete ring; }
 
 size_t dictate_speech_ring_push(dictate_speech_ring_c *ring, const float *samples, size_t count,
                                 float rms) DICTATE_NONBLOCKING {
-    if (!ring || !ring->raw || !samples || count == 0)
+    if (!ring || !samples || count == 0)
         return 0;
-    const size_t w = ring->write.load(std::memory_order_relaxed);
-    const size_t r = ring->read.load(std::memory_order_acquire);
-    const size_t avail = dictate_speech_ring_c::kCap - (w - r);
-    const size_t keep = count < avail ? count : avail;
-    if (keep < count) {
-        ring->dropped.fetch_add(count - keep, std::memory_order_relaxed);
-    }
-    for (size_t i = 0; i < keep; ++i) {
-        ring->raw[(w + i) & dictate_speech_ring_c::kMask] = dictate::detail::sanitize_unit_f32(samples[i]);
-    }
-    ring->write.store(w + keep, std::memory_order_release);
-    if (dictate::detail::is_finite_f32(rms) && rms >= 0.f) {
+    const size_t keep = ring->ring.push_sanitized(samples, count);
+    if (dictate::detail::is_finite_f32(rms) && rms >= 0.f)
         ring->latest_rms.store(rms, std::memory_order_relaxed);
-    }
     return keep;
 }
 
@@ -836,28 +812,17 @@ size_t dictate_speech_ring_drain(dictate_speech_ring_c *ring, float *dst, size_t
                                  float *out_rms) DICTATE_NONBLOCKING {
     if (out_rms)
         *out_rms = ring ? ring->latest_rms.load(std::memory_order_relaxed) : 0.f;
-    if (!ring || !ring->raw || !dst || max_samples == 0)
-        return 0;
-    const size_t r = ring->read.load(std::memory_order_relaxed);
-    const size_t w = ring->write.load(std::memory_order_acquire);
-    const size_t avail = w - r;
-    const size_t take = avail < max_samples ? avail : max_samples;
-    for (size_t i = 0; i < take; ++i) {
-        dst[i] = ring->raw[(r + i) & dictate_speech_ring_c::kMask];
-    }
-    ring->read.store(r + take, std::memory_order_release);
-    return take;
+    return ring ? ring->ring.drain_raw(dst, max_samples) : 0;
 }
 
 size_t dictate_speech_ring_dropped(const dictate_speech_ring_c *ring) DICTATE_NONBLOCKING {
-    return ring ? ring->dropped.load(std::memory_order_relaxed) : 0;
+    return ring ? ring->ring.dropped() : 0;
 }
 
 void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING {
     if (!ring)
         return;
-    const size_t w = ring->write.load(std::memory_order_acquire);
-    ring->read.store(w, std::memory_order_release);
+    ring->ring.discard_all();
     ring->latest_rms.store(0.f, std::memory_order_relaxed);
 }
 
@@ -1141,25 +1106,8 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
     try {
         LanguageMask active_mask = LanguageMask::all_supported();
         if (language_code && *language_code) {
-            if (const auto parsed_mask = LanguageMask::parse(std::string_view(language_code))) {
+            if (const auto parsed_mask = LanguageMask::parse_lenient(std::string_view(language_code)))
                 active_mask = *parsed_mask;
-            } else {
-                uint32_t bits = 0;
-                std::string_view sv(language_code);
-                for (size_t at = 0; at <= sv.size();) {
-                    const size_t comma = sv.find(',', at);
-                    const std::string_view part =
-                        sv.substr(at, comma == std::string_view::npos ? sv.size() - at : comma - at);
-                    if (const auto lg = parse_language(part); lg && *lg != Language::detect) {
-                        bits |= LanguageMask::from_language(*lg).bits;
-                    }
-                    if (comma == std::string_view::npos)
-                        break;
-                    at = comma + 1;
-                }
-                if (bits != 0)
-                    active_mask = LanguageMask{bits};
-            }
         }
         engine->reset_session(/*reserve_audio=*/true);
         const uint64_t next_epoch =

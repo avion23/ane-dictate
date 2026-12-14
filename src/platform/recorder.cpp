@@ -68,52 +68,11 @@ void Recorder::Close::operator()(AudioQueueRef queue) const {
     AudioQueueDispose(queue, true);
 }
 
-Recorder::IngestResult Recorder::ingest_f32(const float *samples, size_t n) noexcept DICTATE_NONBLOCKING {
+template <typename Sample, typename ToDouble>
+Recorder::IngestResult Recorder::ingest_samples(const Sample *src, size_t n,
+                                                ToDouble to_double) noexcept DICTATE_NONBLOCKING {
     IngestResult res{};
-    if (!samples || n == 0)
-        return res;
-    constexpr size_t chunk_cap = 512;
-    // Preserve +24 dBFS of linear pre-HPF headroom so sub-80 Hz breath plosives and DC offsets are stripped by the
-    // 2nd-order Butterworth filter before clamping, while bounding pathological virtual-driver spikes and NaN/Inf.
-    constexpr double max_pre_hpf = 16.0;
-    std::array<float, chunk_cap> filtered{};
-    float buf_peak = 0.f;
-    for (size_t off = 0; off < n; off += chunk_cap) {
-        const size_t rem = n - off;
-        const size_t chunk = rem < chunk_cap ? rem : chunk_cap;
-        for (size_t i = 0; i < chunk; ++i) {
-            const float raw = samples[off + i];
-            double x = 0.0;
-            if (detail::is_finite_f32(raw)) {
-                const double d = double(raw);
-                x = d < -max_pre_hpf ? -max_pre_hpf : (d > max_pre_hpf ? max_pre_hpf : d);
-            }
-            const float s = filter_.process(x);
-            filtered[i] = s;
-            res.sum_sq += double(s) * double(s);
-            const float mag = s < 0.f ? -s : s;
-            if (mag > buf_peak)
-                buf_peak = mag;
-        }
-        const size_t kept = ring_.push_sanitized(filtered.data(), chunk);
-        res.kept += kept;
-        if (kept > 0) {
-            const size_t total = produced_.fetch_add(kept, std::memory_order_seq_cst) + kept;
-            if (total >= wake_at_.load(std::memory_order_seq_cst) &&
-                wake_at_.exchange(no_waiter, std::memory_order_acq_rel) != no_waiter) {
-                res.wake = true;
-            }
-        }
-    }
-    float cur = peak_.load(std::memory_order_relaxed);
-    while (buf_peak > cur && !peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
-    }
-    return res;
-}
-
-Recorder::IngestResult Recorder::ingest_pcm16(const int16_t *pcm, size_t n) noexcept DICTATE_NONBLOCKING {
-    IngestResult res{};
-    if (!pcm || n == 0)
+    if (!src || n == 0)
         return res;
     constexpr size_t chunk_cap = 512;
     std::array<float, chunk_cap> filtered{};
@@ -122,7 +81,7 @@ Recorder::IngestResult Recorder::ingest_pcm16(const int16_t *pcm, size_t n) noex
         const size_t rem = n - off;
         const size_t chunk = rem < chunk_cap ? rem : chunk_cap;
         for (size_t i = 0; i < chunk; ++i) {
-            const float s = filter_.process(double(pcm[off + i]) / 32768.0);
+            const float s = filter_.process(to_double(src[off + i]));
             filtered[i] = s;
             res.sum_sq += double(s) * double(s);
             const float mag = s < 0.f ? -s : s;
@@ -146,6 +105,24 @@ Recorder::IngestResult Recorder::ingest_pcm16(const int16_t *pcm, size_t n) noex
     while (buf_peak > cur && !peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
     }
     return res;
+}
+
+Recorder::IngestResult Recorder::ingest_f32(const float *samples, size_t n) noexcept DICTATE_NONBLOCKING {
+    // Preserve +24 dBFS of linear pre-HPF headroom so sub-80 Hz breath plosives and DC offsets are stripped by the
+    // 2nd-order Butterworth filter before clamping, while bounding pathological virtual-driver spikes and NaN/Inf.
+    constexpr double max_pre_hpf = 16.0;
+    return ingest_samples(samples, n, [](float raw) noexcept DICTATE_NONBLOCKING -> double {
+        if (!detail::is_finite_f32(raw))
+            return 0.0;
+        const double d = double(raw);
+        return d < -max_pre_hpf ? -max_pre_hpf : (d > max_pre_hpf ? max_pre_hpf : d);
+    });
+}
+
+Recorder::IngestResult Recorder::ingest_pcm16(const int16_t *pcm, size_t n) noexcept DICTATE_NONBLOCKING {
+    return ingest_samples(pcm, n, [](int16_t s) noexcept DICTATE_NONBLOCKING -> double {
+        return double(s) / 32768.0;
+    });
 }
 
 void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buffer, const AudioTimeStamp *, UInt32,

@@ -145,5 +145,22 @@ struct LanguageMask {
         }
         return acc ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
     }
+
+    // Parses spec strictly when valid, or salvages recognized ISO 639-1 subtags from mixed comma-separated FFI inputs.
+    static std::optional<LanguageMask> parse_lenient(std::string_view spec) {
+        if (const auto exact = parse(spec))
+            return exact;
+        uint32_t acc = 0;
+        for (size_t at = 0; at <= spec.size();) {
+            const size_t comma = spec.find(',', at);
+            const std::string_view part = spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at);
+            if (const auto lang = parse_language(part); lang && *lang != Language::detect)
+                acc |= from_language(*lang).bits;
+            if (comma == std::string_view::npos)
+                break;
+            at = comma + 1;
+        }
+        return acc ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
+    }
 };
 } // namespace dictate
