@@ -20,9 +20,30 @@ include(GNUInstallDirs)
 # slower unoptimized.
 set(release_flags $<$<OR:$<CONFIG:None>,$<CONFIG:>>:-O3 -DNDEBUG>)
 include(CheckCXXCompilerFlag)
+include(CheckOBJCXXCompilerFlag)
 check_cxx_compiler_flag("-Wfunction-effects" ANE_HAS_WFUNCTION_EFFECTS)
+check_cxx_compiler_flag("-Wunreachable-code" ANE_HAS_WUNREACHABLE_CODE)
+check_cxx_compiler_flag("-Wcovered-switch-default" ANE_HAS_WCOVERED_SWITCH_DEFAULT)
+check_cxx_compiler_flag("-Wswitch-enum" ANE_HAS_WSWITCH_ENUM)
+check_cxx_compiler_flag("-Wglobal-constructors" ANE_HAS_WGLOBAL_CONSTRUCTORS)
+check_objcxx_compiler_flag("-Warc-repeated-use-of-weak" ANE_HAS_WARC_REPEATED_USE_OF_WEAK)
+check_objcxx_compiler_flag("-Wimplicit-retain-self" ANE_HAS_WIMPLICIT_RETAIN_SELF)
 set(realtime_effect_flags $<$<BOOL:${ANE_HAS_WFUNCTION_EFFECTS}>:-Wfunction-effects>)
-set(strict_flags -Wall -Wextra -Wpedantic -Wshadow -Werror ${realtime_effect_flags} ${release_flags})
+set(unreachable_code_flags $<$<BOOL:${ANE_HAS_WUNREACHABLE_CODE}>:-Wunreachable-code>)
+set(covered_switch_flags $<$<BOOL:${ANE_HAS_WCOVERED_SWITCH_DEFAULT}>:-Wcovered-switch-default>)
+set(global_ctor_flags $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WGLOBAL_CONSTRUCTORS}>>:-Wglobal-constructors>)
+set(objcxx_arc_flags
+  $<$<AND:$<COMPILE_LANGUAGE:OBJCXX>,$<BOOL:${ANE_HAS_WARC_REPEATED_USE_OF_WEAK}>>:-Warc-repeated-use-of-weak>
+  $<$<AND:$<COMPILE_LANGUAGE:OBJCXX>,$<BOOL:${ANE_HAS_WIMPLICIT_RETAIN_SELF}>>:-Wimplicit-retain-self>)
+set(fsm_switch_flags $<$<BOOL:${ANE_HAS_WSWITCH_ENUM}>:-Wswitch-enum>)
+set(strict_flags
+  -Wall -Wextra -Wpedantic -Wshadow -Werror
+  ${realtime_effect_flags}
+  ${unreachable_code_flags}
+  ${covered_switch_flags}
+  ${global_ctor_flags}
+  ${objcxx_arc_flags}
+  ${release_flags})
 
 option(ANE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 if(ANE_SANITIZERS)
@@ -39,6 +60,7 @@ add_library(dictate_core STATIC
   src/core/stream.cpp
   src/core/transcript.cpp
   src/core/voice_commands.cpp)
+set_source_files_properties(src/core/stream.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
 target_include_directories(dictate_core PUBLIC src)
 target_compile_options(dictate_core PRIVATE ${strict_flags})
 
@@ -101,6 +123,7 @@ target_link_libraries(dictate_platform PUBLIC dictate_core
 add_library(dictate_daemon STATIC
   src/daemon/ipc.cpp
   src/daemon/server.cpp)
+set_source_files_properties(src/daemon/server.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
 target_include_directories(dictate_daemon PUBLIC src)
 target_compile_options(dictate_daemon PRIVATE ${strict_flags})
 target_link_libraries(dictate_daemon PUBLIC dictate_core dictate_asr dictate_platform)
@@ -178,6 +201,7 @@ target_link_libraries(ane-io-test PRIVATE dictate_ane_io)
 add_test(NAME ane_io COMMAND ane-io-test)
 
 add_executable(session-fsm-test tests/unit/session_fsm_test.cpp)
+set_source_files_properties(tests/unit/session_fsm_test.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
 target_include_directories(session-fsm-test PRIVATE src)
 target_compile_options(session-fsm-test PRIVATE ${strict_flags})
 add_test(NAME session_fsm COMMAND session-fsm-test)

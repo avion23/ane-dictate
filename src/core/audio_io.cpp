@@ -449,15 +449,30 @@ namespace {
 struct Biquad {
     double b0, b1, b2, a1, a2;
 };
-const Biquad hpf_80hz = [] {
+constexpr double ct_cos(double x) noexcept {
+    const double x2 = x * x;
+    return 1.0 - x2 * (1.0 / 2.0 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))));
+}
+constexpr double ct_sin(double x) noexcept {
+    const double x2 = x * x;
+    return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
+}
+constexpr double ct_sqrt(double v) noexcept {
+    double x = v;
+    for (int i = 0; i < 16; ++i)
+        x = 0.5 * (x + v / x);
+    return x;
+}
+constexpr Biquad make_hpf_80hz() noexcept {
     constexpr double pi = 3.14159265358979323846;
-    const double w0 = 2.0 * pi * 80.0 / double(sample_rate);
-    const double cos_w0 = std::cos(w0);
-    const double alpha = std::sin(w0) / std::sqrt(2.0);
-    const double inv_a0 = 1.0 / (1.0 + alpha);
-    const double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
+    constexpr double w0 = 2.0 * pi * 80.0 / double(sample_rate);
+    constexpr double cos_w0 = ct_cos(w0);
+    constexpr double alpha = ct_sin(w0) / ct_sqrt(2.0);
+    constexpr double inv_a0 = 1.0 / (1.0 + alpha);
+    constexpr double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
     return Biquad{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
-}();
+}
+constexpr Biquad hpf_80hz = make_hpf_80hz();
 } // namespace
 
 float HighPassFilter::process(double x) noexcept DICTATE_NONBLOCKING {

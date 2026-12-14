@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mechanical enforcement of CODING_RULES.md invariants across src/, tools/, tests/, and scripts/."""
+"""Mechanical enforcement of CODING_RULES.md invariants across src/, export/, python/, tools/, tests/, and scripts/."""
 
 from __future__ import annotations
 
@@ -10,11 +10,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
+EXPORT_ROOT = REPO_ROOT / "export"
+PYTHON_ROOT = REPO_ROOT / "python"
 TOOLS_ROOT = REPO_ROOT / "tools"
 TESTS_ROOT = REPO_ROOT / "tests"
 SCRIPTS_ROOT = REPO_ROOT / "scripts"
@@ -48,6 +51,14 @@ CORE_BANNED_SYSTEM_PREFIXES = (
     "dispatch/",
     "objc/",
 )
+FORBIDDEN_DAG_BY_LAYER: dict[str, set[str]] = {
+    "core": {"ane", "asr", "ffi", "platform", "daemon", "cli"},
+    "ane": {"asr", "ffi", "platform", "daemon", "cli"},
+    "asr": {"ffi", "platform", "daemon", "cli"},
+    "ffi": {"platform", "daemon", "cli"},
+    "platform": {"asr", "ffi", "daemon", "cli"},
+    "daemon": {"ffi", "cli"},
+}
 FSM_DEFAULT_PATTERN = re.compile(r"\bdefault\s*:")
 FSM_WALL_CLOCK_PATTERN = re.compile(r"\bsystem_clock\b|\bgettimeofday\b|\btime\s*\(")
 FFI_BANNED_CPP_HEADER_PATTERN = re.compile(
@@ -59,8 +70,16 @@ FFI_BANNED_CPP_HEADER_PATTERN = re.compile(
     r")>",
     re.MULTILINE,
 )
+FFI_BANNED_CPP_TOKENS = ("namespace ", "std::", "class ", "template<", "template <", "<vector>", "<string>")
 SILENT_FALLBACK_SHELL_PATTERN = re.compile(r"\|\|\s*(?:true\b|:)|;\s*true\b")
 STRICT_SHELL_HEADER_PATTERN = re.compile(r"^\s*set\s+-euo\s+pipefail\b", re.MULTILINE)
+_SHELL_TOKEN_RE = re.compile(r"""'(?:\\.|[^'])*'|"(?:\\.|[^"\\])*"|#[^\n]*""")
+
+# Rule 1 violation-identity baseline for file/namespace-scope mutable globals in src/:
+#   {(repo_relpath, symbol): "justification"}
+# Enforcement law: V_candidate <= set(MUTABLE_GLOBAL_BASELINE) (zero new mutable globals allowed).
+# Currently empty because src/ has zero file/namespace-scope mutable globals.
+MUTABLE_GLOBAL_BASELINE: dict[tuple[str, str], str] = {}
 
 # Single-pass C/C++/ObjC comment stripper: matches raw string literals, double/single-quoted literals,
 # and // or /* ... */ comments in one regex pass so comment tokens inside strings are preserved and
@@ -71,6 +90,14 @@ _CPP_TOKEN_RE = re.compile(
     r"|'(?:\\[\s\S]|[^'\\])*')"
     r"|(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"
 )
+_CPP_MASK_WITH_INC_RE = re.compile(
+    r'(?P<inc>#[ \t]*(?:include|import)[ \t]*"[^"\n]*")'
+    r'|(?P<str>(?:u8|u|U|L)?R"([^\s()\\]{0,16})\([\s\S]*?\)\3"'
+    r'|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\[\s\S]|[^'\\])*')"
+    r"|(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"
+)
+_PP_DIRECTIVE_RE = re.compile(r"^[ \t]*#(?:[^\n\\]|\\(?:\r?\n|.))*", re.MULTILINE)
 
 
 def _strip_cpp_comments(source: str) -> str:
@@ -83,13 +110,33 @@ def _strip_cpp_comments(source: str) -> str:
     return _CPP_TOKEN_RE.sub(_repl, source)
 
 
+def _strip_cpp_comments_and_strings(source: str, *, preserve_include_quotes: bool = False) -> str:
+    """Strip comments and blank string/char literal contents while preserving exact newline counts."""
+    pattern = _CPP_MASK_WITH_INC_RE if preserve_include_quotes else _CPP_TOKEN_RE
+
+    def _repl(match: re.Match[str]) -> str:
+        if preserve_include_quotes and match.group("inc") is not None:
+            return match.group(0)
+        comment = match.group("comment")
+        if comment is not None:
+            return "\n" * comment.count("\n")
+        lit = match.group("str")
+        nl = "\n" * lit.count("\n")
+        return ("''" if lit.startswith("'") else '""') + nl
+
+    return pattern.sub(_repl, source)
+
+
 class SourceCache:
     """Reads and strips each source file at most once per test run."""
 
     def __init__(self) -> None:
         self._raw: dict[Path, str] = {}
         self._stripped: dict[Path, str] = {}
+        self._masked: dict[Path, str] = {}
+        self._masked_inc: dict[Path, str] = {}
         self._cpp_files: dict[Path, list[Path]] = {}
+        self._py_files: dict[Path, list[Path]] = {}
 
     def raw(self, path: Path) -> str:
         text = self._raw.get(path)
@@ -105,16 +152,38 @@ class SourceCache:
             self._stripped[path] = code
         return code
 
+    def masked(self, path: Path, *, preserve_include_quotes: bool = False) -> str:
+        cache = self._masked_inc if preserve_include_quotes else self._masked
+        code = cache.get(path)
+        if code is None:
+            code = _strip_cpp_comments_and_strings(self.raw(path), preserve_include_quotes=preserve_include_quotes)
+            cache[path] = code
+        return code
+
     def cpp_files(self, root: Path) -> list[Path]:
         files = self._cpp_files.get(root)
         if files is None:
             if not root.is_dir():
                 files = []
             else:
-                files = sorted(
-                    p for p in root.rglob("*") if p.is_file() and p.suffix in CPP_EXTENSIONS
-                )
+                files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in CPP_EXTENSIONS)
             self._cpp_files[root] = files
+        return files
+
+    def py_files(self, root: Path) -> list[Path]:
+        files = self._py_files.get(root)
+        if files is None:
+            if not root.is_dir():
+                files = []
+            else:
+                files = sorted(
+                    p
+                    for p in root.rglob("*.py")
+                    if p.is_file()
+                    and "__pycache__" not in p.parts
+                    and not any(part.startswith(".") for part in p.parts)
+                )
+            self._py_files[root] = files
         return files
 
 
@@ -125,12 +194,567 @@ def _iter_cpp_files(root: Path) -> list[Path]:
     return _CACHE.cpp_files(root)
 
 
+def _iter_py_files(root: Path) -> list[Path]:
+    return _CACHE.py_files(root)
+
+
+def _git_tracked_files(repo_root: Path, prefix: str, suffixes: frozenset[str]) -> set[Path]:
+    """Return tracked files under `prefix` matching `suffixes` via git ls-files (falls back when no .git)."""
+    if (repo_root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "-z", "--", prefix],
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"git ls-files failed for {prefix}: {proc.stderr.decode('utf-8', 'replace')}"
+        paths: set[Path] = set()
+        for raw_rel in proc.stdout.decode("utf-8").split("\0"):
+            if not raw_rel:
+                continue
+            path = (repo_root / raw_rel).resolve()
+            if path.suffix in suffixes and path.is_file():
+                paths.add(path)
+        return paths
+    root = repo_root / prefix
+    if not root.is_dir():
+        return set()
+    return {p.resolve() for p in root.rglob("*") if p.is_file() and p.suffix in suffixes}
+
+
+def _check_scan_completeness(required: set[Path], scanned: set[Path], label: str) -> list[str]:
+    """Enforce ∅ != F_required <= F_scanned so empty globs or skipped files fail loudly."""
+    violations: list[str] = []
+    if not required:
+        violations.append(f"{label}: required file set is empty (empty glob or missing directory)")
+    if not scanned:
+        violations.append(f"{label}: scanned file set is empty")
+    missing = sorted(required - scanned)
+    for path in missing:
+        violations.append(f"{label}: required file was not scanned: {path}")
+    return violations
+
+
+def _discover_fsm_files(src_root: Path) -> list[Path]:
+    """Discover all FSM source/header files in src_root: any `*fsm*` file (case-insensitive) plus `stream.cpp`."""
+    if not src_root.is_dir():
+        return []
+    discovered: list[Path] = []
+    for path in sorted(src_root.rglob("*")):
+        if not path.is_file() or path.suffix not in CPP_EXTENSIONS:
+            continue
+        lower_name = path.name.lower()
+        if "fsm" in lower_name or path.name == "stream.cpp":
+            discovered.append(path)
+    return discovered
+
+
+def _find_forbidden_sync(source: str, relpath: str) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for match in FORBIDDEN_SYNC_PATTERN.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        violations.append(f"{relpath}:{line}: forbidden lock/blocking primitive '{match.group(0)}'")
+    return violations
+
+
+def _find_dag_violations(source: str, rel_to_src: Path) -> list[str]:
+    layer = rel_to_src.parts[0]
+    banned = FORBIDDEN_DAG_BY_LAYER.get(layer, set())
+    code = _strip_cpp_comments_and_strings(source, preserve_include_quotes=True)
+    parent_posix = rel_to_src.parent.as_posix()
+    violations: list[str] = []
+    for delim, inc in INCLUDE_DIRECTIVE_PATTERN.findall(code):
+        if layer == "core" and inc.startswith(CORE_BANNED_SYSTEM_PREFIXES):
+            violations.append(
+                f"src/{rel_to_src.as_posix()} includes forbidden Apple/ObjC/ANE/GPU header '{delim}{inc}'"
+            )
+            continue
+        if not banned:
+            continue
+        if delim == '"' and inc.startswith("."):
+            normalized = posixpath.normpath(posixpath.join(parent_posix, inc))
+        else:
+            normalized = posixpath.normpath(inc)
+        target_layer = normalized.split("/", 1)[0]
+        if target_layer in banned:
+            violations.append(
+                f"src/{rel_to_src.as_posix()} includes '{inc}' -> '{normalized}' "
+                f"(forbidden upward dependency {layer} -> {target_layer})"
+            )
+    return violations
+
+
+def _find_fsm_violations(source: str, relpath: str) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for match in FSM_DEFAULT_PATTERN.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        violations.append(f"{relpath}:{line}: forbidden catch-all 'default:' in exhaustive FSM")
+    for match in FSM_WALL_CLOCK_PATTERN.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        violations.append(f"{relpath}:{line}: forbidden ambient wall clock '{match.group(0)}' in FSM")
+    return violations
+
+
+def _find_ffi_header_violations(source: str, relpath: str = "src/ffi/dictate_ffi.h") -> list[str]:
+    code_with_inc = _strip_cpp_comments_and_strings(source, preserve_include_quotes=True)
+    code_masked = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for banned_cpp in FFI_BANNED_CPP_TOKENS:
+        if banned_cpp in code_masked:
+            violations.append(f"{relpath} must remain pure C99/C11; found '{banned_cpp}'")
+    for match in FFI_BANNED_CPP_HEADER_PATTERN.finditer(code_with_inc):
+        line = code_with_inc.count("\n", 0, match.start()) + 1
+        violations.append(f"{relpath}:{line}: must not include C++ stdlib header '{match.group(0).strip()}'")
+    if "DICTATE_NONBLOCKING" not in code_masked:
+        violations.append(f"{relpath} must annotate RT functions with DICTATE_NONBLOCKING")
+    return violations
+
+
+def _strip_shell_strings_and_comment(line: str) -> str:
+    """Replace single/double-quoted strings with empty quotes and strip unquoted # comments."""
+    out: list[str] = []
+    pos = 0
+    for match in _SHELL_TOKEN_RE.finditer(line):
+        tok = match.group(0)
+        out.append(line[pos : match.start()])
+        if tok.startswith("#"):
+            pos = len(line)
+            break
+        out.append("''" if tok.startswith("'") else '""')
+        pos = match.end()
+    out.append(line[pos:])
+    return "".join(out)
+
+
+def _find_shell_violations(text: str, relpath: str) -> list[str]:
+    violations: list[str] = []
+    if not STRICT_SHELL_HEADER_PATTERN.search(text):
+        violations.append(f"{relpath}: missing required 'set -euo pipefail'")
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        cleaned = _strip_shell_strings_and_comment(raw)
+        match = SILENT_FALLBACK_SHELL_PATTERN.search(cleaned)
+        if match:
+            violations.append(f"{relpath}:{lineno}: forbidden silent fallback '{match.group(0).strip()}'")
+    return violations
+
+
+# --- Rule 1: Scope-aware file/namespace-scope mutable global detector ---
+
+
+def _strip_balanced(text: str, open_ch: str, close_ch: str, start: int) -> int:
+    depth = 0
+    i = start
+    n = len(text)
+    while i < n:
+        if text[i] == open_ch:
+            depth += 1
+        elif text[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _strip_leading_prefixes(s: str) -> str:
+    s = s.lstrip()
+    while True:
+        changed = False
+        m = re.match(r"^template\s*<", s)
+        if m:
+            end = _strip_balanced(s, "<", ">", m.end() - 1)
+            s = s[end:].lstrip()
+            changed = True
+        m = re.match(r"^\[\[", s)
+        if m:
+            idx = s.find("]]", 2)
+            if idx != -1:
+                s = s[idx + 2 :].lstrip()
+                changed = True
+        m = re.match(r"^(?:__attribute__|alignas)\s*\(", s)
+        if m:
+            end = _strip_balanced(s, "(", ")", m.end() - 1)
+            s = s[end:].lstrip()
+            changed = True
+        if not changed:
+            break
+    return s
+
+
+def _top_level_find(s: str, chars: str) -> int:
+    """Find first occurrence of any char in `chars` outside (), <>, []."""
+    p = a = b = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if p == 0 and a == 0 and b == 0 and ch in chars:
+            if ch == "=":
+                prev = s[i - 1] if i > 0 else ""
+                nxt = s[i + 1] if i + 1 < n else ""
+                if prev in "!=<>+-*/%&|^" or nxt == "=" or re.search(r"\boperator\s*$", s[:i]):
+                    i += 1
+                    continue
+            return i
+        if ch == "(":
+            p += 1
+        elif ch == ")" and p > 0:
+            p -= 1
+        elif ch == "[":
+            b += 1
+        elif ch == "]" and b > 0:
+            b -= 1
+        elif ch == "<" and p == 0 and b == 0:
+            if not re.search(r"\boperator\s*$", s[:i]):
+                a += 1
+        elif ch == ">" and a > 0 and p == 0 and b == 0:
+            if not (i > 0 and s[i - 1] == "-"):
+                a -= 1
+        i += 1
+    return -1
+
+
+def _split_top_level_commas(s: str) -> list[str]:
+    parts: list[str] = []
+    p = a = b = brace = 0
+    start = 0
+    for i, ch in enumerate(s):
+        if ch == "(":
+            p += 1
+        elif ch == ")" and p > 0:
+            p -= 1
+        elif ch == "[":
+            b += 1
+        elif ch == "]" and b > 0:
+            b -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}" and brace > 0:
+            brace -= 1
+        elif ch == "<" and p == 0 and b == 0 and brace == 0:
+            a += 1
+        elif ch == ">" and a > 0 and p == 0 and b == 0 and brace == 0:
+            if not (i > 0 and s[i - 1] == "-"):
+                a -= 1
+        elif ch == "," and p == 0 and a == 0 and b == 0 and brace == 0:
+            parts.append(s[start:i].strip())
+            start = i + 1
+    tail = s[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _classify_brace(prefix: str, objc_expect_ivar: bool) -> str:
+    clean = _strip_leading_prefixes(prefix).strip()
+    if objc_expect_ivar and not clean:
+        return "type"
+    if re.match(r"^(?:inline\s+)?namespace(?:\s+[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)?$", clean):
+        return "ns"
+    if re.match(r'^extern\s+""$', clean):
+        return "ns"
+    if clean.startswith(("-", "+")):
+        return "fn"
+    if _top_level_find(clean, "=") != -1:
+        return "init"
+    m_type = re.match(
+        r"^(?P<mods>(?:(?:typedef|static|inline|const|constexpr|volatile)\s+)*)"
+        r"(?:struct|class|union|enum(?:\s+(?:class|struct))?)\b(?P<rest>.*)$",
+        clean,
+        re.DOTALL,
+    )
+    if m_type:
+        mods = m_type.group("mods")
+        rest = _strip_leading_prefixes(m_type.group("rest")).strip()
+        is_type_header = (
+            not rest
+            or rest.startswith(":")
+            or bool(re.match(r"^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s+final)?(?:\s*:\s*[\s\S]+)?$", rest))
+        )
+        if is_type_header:
+            if re.search(r"\btypedef\b", mods):
+                return "typedef_type"
+            if re.search(r"\b(?:const|constexpr)\b", mods):
+                return "const_type"
+            return "type"
+    lp = _top_level_find(clean, "(")
+    if lp != -1:
+        rp = _strip_balanced(clean, "(", ")", lp)
+        inner = clean[lp + 1 : rp - 1].strip()
+        if inner.startswith("*") and re.match(r"^\*\s*(?:const\s+)?[A-Za-z_]\w*$", inner):
+            return "init"
+        return "fn"
+    return "init"
+
+
+def _extract_symbol_and_constness(
+    decl_head: str, base_has_constexpr: bool, base_has_const: bool
+) -> tuple[str | None, bool]:
+    m_fp = re.search(r"\(\s*\*(\s*const\b)?\s*([A-Za-z_]\w*)\s*\)", decl_head)
+    if m_fp:
+        sym = m_fp.group(2)
+        is_const = base_has_constexpr or bool(m_fp.group(1))
+        return sym, is_const
+    trimmed = re.sub(r"(\s*\[[^\]]*\])+\s*$", "", decl_head).strip()
+    m_sym = re.search(r"([A-Za-z_]\w*)\s*$", trimmed)
+    if not m_sym:
+        return None, True
+    sym = m_sym.group(1)
+    before_sym = trimmed[: m_sym.start()]
+    p = a = 0
+    last_star = -1
+    for idx, ch in enumerate(before_sym):
+        if ch == "(":
+            p += 1
+        elif ch == ")" and p > 0:
+            p -= 1
+        elif ch == "<" and p == 0:
+            a += 1
+        elif ch == ">" and a > 0 and p == 0:
+            a -= 1
+        elif ch == "*" and p == 0 and a == 0:
+            last_star = idx
+    if last_star != -1:
+        after_star = before_sym[last_star + 1 :]
+        is_const = base_has_constexpr or bool(re.search(r"\bconst\b", after_star))
+    else:
+        is_const = base_has_constexpr or base_has_const or bool(re.search(r"\bconst\b", before_sym))
+    return sym, is_const
+
+
+def _is_direct_init_var(args_str: str) -> bool:
+    """True when `Type name(args);` is clearly a direct-initialized variable rather than a function prototype."""
+    args = args_str.strip()
+    if not args:
+        return False
+    return any(
+        re.match(r'^(?:""|\'\'|[+-]?\d|true\b|false\b|nullptr\b)', item) for item in _split_top_level_commas(args)
+    )
+
+
+def _find_mutable_globals(source: str, relpath: str) -> list[tuple[str, str, int, str]]:
+    """Detect file-scope and namespace-scope mutable global variables (excluding extern declarations)."""
+    masked = _strip_cpp_comments_and_strings(source)
+    code = _PP_DIRECTIVE_RE.sub(lambda m: "\n" * m.group(0).count("\n"), masked)
+    n = len(code)
+    i = 0
+    scope: list[str] = []
+    in_objc_skip = False
+    objc_expect_ivar = False
+    buf: list[str] = []
+    buf_start = 0
+    just_closed_type: str | None = None
+    findings: list[tuple[str, str, int, str]] = []
+
+    def at_global() -> bool:
+        return all(s == "ns" for s in scope) and not in_objc_skip
+
+    def record_stmt(raw_stmt: str, start_off: int, closed_type: str | None) -> None:
+        stmt = " ".join(raw_stmt.split()).strip()
+        if not stmt or closed_type == "typedef_type":
+            return
+        clean = _strip_leading_prefixes(stmt)
+        if not clean:
+            return
+        if re.match(
+            r"^(?:using|typedef|static_assert|friend|namespace|@class|@protocol|@property|@synthesize|@dynamic)\b",
+            clean,
+        ):
+            return
+        is_extern = False
+        if re.match(r'^extern\s+""\s+', clean):
+            clean = re.sub(r'^extern\s+""\s+', "", clean).strip()
+            is_extern = True
+        elif re.match(r"^extern\b", clean):
+            is_extern = True
+        if re.search(r"=\s*(?:default|delete)\s*$", clean):
+            return
+        if re.match(r"^(?:struct|class|union|enum(?:\s+(?:class|struct))?)\s+[A-Za-z_]\w*(?:\s*:\s*[^{=;]+)?$", clean):
+            return
+        eq_pos = _top_level_find(clean, "=")
+        brace_pos = _top_level_find(clean, "{")
+        has_init = (eq_pos != -1) or (brace_pos != -1)
+        if is_extern and not has_init:
+            return
+        if not has_init:
+            lp = _top_level_find(clean, "(")
+            if lp != -1:
+                rp = _strip_balanced(clean, "(", ")", lp)
+                inner = clean[lp + 1 : rp - 1].strip()
+                if not (inner.startswith("*") and re.match(r"^\*\s*(?:const\s+)?[A-Za-z_]\w*$", inner)):
+                    if not _is_direct_init_var(inner):
+                        return
+        declarators = _split_top_level_commas(clean)
+        if not declarators:
+            return
+        first = declarators[0]
+        first_cut = _top_level_find(first, "={")
+        first_head = first[:first_cut].strip() if first_cut != -1 else first
+        base_has_constexpr = bool(re.search(r"\bconstexpr\b", first_head))
+        base_has_const = (closed_type == "const_type") or bool(
+            re.search(r"\bconst\b", re.sub(r"\*[\s\S]*$", "", first_head))
+        )
+        line = code.count("\n", 0, start_off) + 1
+        for decl in declarators:
+            cut = _top_level_find(decl, "={")
+            head = decl[:cut].strip() if cut != -1 else decl
+            lp = _top_level_find(head, "(")
+            if lp != -1:
+                rp = _strip_balanced(head, "(", ")", lp)
+                inner = head[lp + 1 : rp - 1].strip()
+                if not (inner.startswith("*") and re.match(r"^\*\s*(?:const\s+)?[A-Za-z_]\w*$", inner)):
+                    head = head[:lp].strip()
+            sym, is_const = _extract_symbol_and_constness(head, base_has_constexpr, base_has_const)
+            if sym and not is_const:
+                findings.append((relpath, sym, line, stmt[:120]))
+
+    while i < n:
+        ch = code[i]
+        if not scope and ch == "@":
+            m = re.match(r"@(interface|protocol|implementation|end)\b", code[i:])
+            if m:
+                kw = m.group(1)
+                if kw in ("interface", "protocol"):
+                    in_objc_skip = True
+                    objc_expect_ivar = False
+                    buf.clear()
+                    i += len(m.group(0))
+                    continue
+                if kw == "implementation":
+                    m_hdr = re.match(r"@implementation\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?", code[i:])
+                    i += len(m_hdr.group(0)) if m_hdr else len(m.group(0))
+                    objc_expect_ivar = True
+                    buf.clear()
+                    buf_start = i
+                    continue
+                if kw == "end":
+                    in_objc_skip = False
+                    objc_expect_ivar = False
+                    buf.clear()
+                    i += len(m.group(0))
+                    buf_start = i
+                    continue
+        if ch == "{":
+            if at_global():
+                prefix = "".join(buf).strip()
+                kind = _classify_brace(prefix, objc_expect_ivar)
+                objc_expect_ivar = False
+                if kind == "init":
+                    scope.append("init")
+                    buf.append(ch)
+                else:
+                    scope.append(kind)
+                    buf.clear()
+                    buf_start = i + 1
+                    just_closed_type = None
+            else:
+                if scope and scope[-1] == "init":
+                    scope.append("init")
+                    buf.append(ch)
+                else:
+                    scope.append("other")
+            i += 1
+            continue
+        if ch == "}":
+            if scope:
+                popped = scope.pop()
+                if popped == "init":
+                    buf.append(ch)
+                elif at_global():
+                    just_closed_type = popped if popped in ("type", "typedef_type", "const_type") else None
+                    buf.clear()
+                    buf_start = i + 1
+            i += 1
+            continue
+        if ch == ";" and at_global():
+            if buf:
+                record_stmt("".join(buf), buf_start, just_closed_type)
+            buf.clear()
+            buf_start = i + 1
+            just_closed_type = None
+            objc_expect_ivar = False
+            i += 1
+            continue
+        if at_global() or (scope and scope[-1] == "init"):
+            if not buf and ch.isspace():
+                buf_start = i + 1
+            else:
+                if not buf:
+                    buf_start = i
+                if not ch.isspace():
+                    objc_expect_ivar = False
+                buf.append(ch)
+        i += 1
+    return findings
+
+
+def _check_mutable_global_ratchet(
+    findings: list[tuple[str, str, int, str]],
+    baseline: dict[tuple[str, str], str],
+) -> list[str]:
+    """Enforce violation-identity set ratchet V_candidate <= V_baseline (zero new mutable globals)."""
+    allowed = set(baseline.keys())
+    violations: list[str] = []
+    for relpath, symbol, line, snippet in findings:
+        if (relpath, symbol) not in allowed:
+            violations.append(
+                f"{relpath}:{line}: new mutable global '{symbol}' (identity ({relpath!r}, {symbol!r}) "
+                f"not in MUTABLE_GLOBAL_BASELINE): {snippet}"
+            )
+    return violations
+
+
+# --- Repository enforcement tests ---
+
+
 def test_coding_rules_doc_exists() -> None:
     rules = REPO_ROOT / "CODING_RULES.md"
     assert rules.is_file() and rules.stat().st_size > 500
 
 
+def test_scan_completeness_of_production_sources_and_fsms() -> None:
+    """Enforces ∅ != F_required <= F_scanned across src/ C++/ObjC++, export/ Python, scripts/*.sh, and FSMs."""
+    violations: list[str] = []
+
+    req_src = _git_tracked_files(REPO_ROOT, "src", CPP_EXTENSIONS)
+    scanned_src = {p.resolve() for p in _iter_cpp_files(SRC_ROOT)}
+    violations.extend(_check_scan_completeness(req_src, scanned_src, "src/ C++/ObjC++"))
+
+    req_export = _git_tracked_files(REPO_ROOT, "export", frozenset({".py"}))
+    scanned_export = {p.resolve() for p in _iter_py_files(EXPORT_ROOT)}
+    violations.extend(_check_scan_completeness(req_export, scanned_export, "export/ Python"))
+
+    req_python = _git_tracked_files(REPO_ROOT, "python/ane_weights", frozenset({".py"}))
+    scanned_python = {p.resolve() for p in _iter_py_files(PYTHON_ROOT / "ane_weights")}
+    violations.extend(_check_scan_completeness(req_python, scanned_python, "python/ane_weights/ Python"))
+
+    req_scripts = _git_tracked_files(REPO_ROOT, "scripts", frozenset({".sh"}))
+    scanned_scripts = {p.resolve() for p in sorted(SCRIPTS_ROOT.rglob("*.sh"))} if SCRIPTS_ROOT.is_dir() else set()
+    violations.extend(_check_scan_completeness(req_scripts, scanned_scripts, "scripts/ shell"))
+
+    req_fsms = {p for p in req_src if "fsm" in p.name.lower() or p.name == "stream.cpp"}
+    scanned_fsms = {p.resolve() for p in _discover_fsm_files(SRC_ROOT)}
+    violations.extend(_check_scan_completeness(req_fsms, scanned_fsms, "src/ FSMs (*fsm* + stream.cpp)"))
+
+    assert not violations, "Scan completeness violated:\n" + "\n".join(violations)
+
+
+def test_zero_new_mutable_globals_in_src() -> None:
+    """Enforces Rule 1: V_candidate <= MUTABLE_GLOBAL_BASELINE across all production C++/ObjC++ files in src/."""
+    files = _iter_cpp_files(SRC_ROOT)
+    assert files, "src/ C++/ObjC++ file list is empty"
+    findings: list[tuple[str, str, int, str]] = []
+    for path in files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        findings.extend(_find_mutable_globals(_CACHE.raw(path), rel))
+    violations = _check_mutable_global_ratchet(findings, MUTABLE_GLOBAL_BASELINE)
+    assert not violations, "Rule 1 mutable-global gate violated:\n" + "\n".join(violations)
+
+
 def test_coding_rules_detectors() -> None:
+    """Positive & negative self-tests for every detector (nested constructs, comments, strings, raw strings)."""
+    # 1. Comment stripper preserves strings & exact line counts
     sample = (
         'const char *url = "https://example.com/*not_comment*/";\n'
         'const char *raw = R"tag(// std::mutex\n/* pthread_mutex_t */)tag";\n'
@@ -146,6 +770,7 @@ def test_coding_rules_detectors() -> None:
     lines = stripped.splitlines()
     assert lines[3] == "" and lines[4] == "" and lines[5] == "" and lines[6] == "", lines
 
+    # 2. Forbidden mutex/lock/blocking primitive detector
     for banned in (
         "std::mutex",
         "std::shared_lock",
@@ -168,10 +793,165 @@ def test_coding_rules_detectors() -> None:
         "sem_init",
         "@synchronized",
     ):
-        assert FORBIDDEN_SYNC_PATTERN.search(banned), f"FORBIDDEN_SYNC_PATTERN missed '{banned}'"
-    for allowed in ("os_sync_wait_on_address", "pthread_main_np", "pthread_set_qos_class_self_np"):
-        assert not FORBIDDEN_SYNC_PATTERN.search(allowed), f"FORBIDDEN_SYNC_PATTERN false-positive on '{allowed}'"
+        nested_bad = f"namespace a {{ struct S {{ void f() {{ if (true) {{ {banned} x; }} }} }}; }}\n"
+        assert _find_forbidden_sync(nested_bad, "x.cpp"), f"FORBIDDEN_SYNC_PATTERN missed '{banned}'"
+    clean_sync = (
+        'const char *msg = "never use std::mutex or @synchronized";\n'
+        'const char *raw = R"raw(pthread_mutex_lock(&m); sem_wait(&s);)raw";\n'
+        "// std::condition_variable cv;\n"
+        "/* os_unfair_lock_lock(&l); */\n"
+        "void f() { os_sync_wait_on_address(p, 0, 4, 0); pthread_main_np(); pthread_set_qos_class_self_np(q, 0); }\n"
+    )
+    assert not _find_forbidden_sync(clean_sync, "ok.cpp"), _find_forbidden_sync(clean_sync, "ok.cpp")
 
+    # 3. Physical module DAG detector (upward includes, Apple frameworks in core/, nested #if, comments/raw strings)
+    bad_dag_core = '#if defined(__APPLE__)\n#import <CoreML/CoreML.h>\n#include "../daemon/server.hpp"\n#endif\n'
+    dag_hits = _find_dag_violations(bad_dag_core, Path("core/bad.cpp"))
+    assert len(dag_hits) == 2, dag_hits
+    assert _find_dag_violations('#include "cli/batch.hpp"\n', Path("asr/cohere/x.cpp"))
+    assert _find_dag_violations('#include "../ffi/dictate_ffi.h"\n', Path("daemon/server.cpp"))
+    clean_dag = (
+        '#include "core/types.hpp"\n'
+        '#include "ane/fp16.hpp"\n'
+        '// #include "cli/main.hpp"\n'
+        '/* #import <CoreML/CoreML.h> */\n'
+        'constexpr const char *doc = R"(\n#include "cli/main.hpp"\n#include "../daemon/server.hpp"\n)";\n'
+    )
+    assert not _find_dag_violations(clean_dag, Path("asr/ok.cpp")), _find_dag_violations(clean_dag, Path("asr/ok.cpp"))
+    assert not _find_dag_violations(
+        '// #import <CoreML/CoreML.h>\nconstexpr const char *s = R"(\n#include <Foundation/Foundation.h>\n)";\n',
+        Path("core/ok.cpp"),
+    )
+
+    # 4. FSM purity detector (nested switch default:, ambient clocks, comments/strings, glob discovery)
+    nested_fsm_bad = (
+        "void step(State s, Event e) {\n"
+        "  switch (s) {\n"
+        "    case State::idle:\n"
+        "      switch (e) {\n"
+        "        case Event::start: break;\n"
+        "        default: break;\n"
+        "      }\n"
+        "      auto t = std::chrono::system_clock::now();\n"
+        "      break;\n"
+        "  }\n"
+        "}\n"
+    )
+    fsm_hits = _find_fsm_violations(nested_fsm_bad, "src/daemon/bad_fsm.hpp")
+    assert len(fsm_hits) == 2, fsm_hits
+    assert _find_fsm_violations("auto x = gettimeofday(&tv, nullptr);\n", "src/core/stream.cpp")
+    assert _find_fsm_violations("auto y = time(nullptr);\n", "src/core/stream.cpp")
+    clean_fsm = (
+        "// default: is forbidden; system_clock is forbidden\n"
+        "/* default: gettimeofday() time(0) */\n"
+        'const char *msg = "default: system_clock time(0)";\n'
+        'const char *raw = R"x(switch (e) { default: break; })x";\n'
+        "void step(State s, uint64_t monotonic_us) { switch (s) { case State::idle: break; } }\n"
+    )
+    assert not _find_fsm_violations(clean_fsm, "src/daemon/ok_fsm.hpp")
+    with tempfile.TemporaryDirectory() as td:
+        tmp_src = Path(td)
+        (tmp_src / "core").mkdir()
+        (tmp_src / "daemon").mkdir()
+        (tmp_src / "core" / "stream.cpp").write_text("", encoding="utf-8")
+        (tmp_src / "daemon" / "session_fsm.hpp").write_text("", encoding="utf-8")
+        (tmp_src / "daemon" / "audio_FSM_extra.cpp").write_text("", encoding="utf-8")
+        (tmp_src / "daemon" / "server.cpp").write_text("", encoding="utf-8")
+        found_names = [p.name for p in _discover_fsm_files(tmp_src)]
+        assert found_names == ["stream.cpp", "audio_FSM_extra.cpp", "session_fsm.hpp"], found_names
+
+    # 5. C99 FFI header detector
+    for bad_ffi in (
+        "#include <vector>\n#define DICTATE_NONBLOCKING\n",
+        "#include <cstdint>\n#define DICTATE_NONBLOCKING\n",
+        "#include <atomic>\n#define DICTATE_NONBLOCKING\n",
+        "namespace dictate { }\n#define DICTATE_NONBLOCKING\n",
+        "std::string x;\n#define DICTATE_NONBLOCKING\n",
+        "class Engine {};\n#define DICTATE_NONBLOCKING\n",
+        "template<typename T> void f(T);\n#define DICTATE_NONBLOCKING\n",
+        "#include <stdint.h>\nvoid f(void);\n",  # missing DICTATE_NONBLOCKING
+    ):
+        assert _find_ffi_header_violations(bad_ffi), f"FFI detector missed violation in:\n{bad_ffi}"
+    clean_ffi = (
+        "#include <stdint.h>\n"
+        "#include <stddef.h>\n"
+        "// Never include <vector> or namespace or class or std::string\n"
+        '/* #include <atomic> template<class T> */\n'
+        '#define DICTATE_NONBLOCKING\n'
+        "void dictate_ok(void) DICTATE_NONBLOCKING;\n"
+    )
+    assert not _find_ffi_header_violations(clean_ffi), _find_ffi_header_violations(clean_ffi)
+
+    # 6. Rule 1 mutable-global detector & baseline ratchet
+    mg_cases: list[tuple[str, list[tuple[str, str]]]] = [
+        ("int g_x = 0;", [("t.cpp", "g_x")]),
+        ("static int s_cnt;", [("t.cpp", "s_cnt")]),
+        ("namespace { int n_var{1}; }", [("t.cpp", "n_var")]),
+        ("namespace outer { namespace inner { static bool g_flag = false; } }", [("t.cpp", "g_flag")]),
+        ("volatile sig_atomic_t g_stop = 0;", [("t.cpp", "g_stop")]),
+        ('const char *g_ptr = "hi";', [("t.cpp", "g_ptr")]),
+        ('const char *const k_ptr = "hi";', []),
+        ('constexpr const char *k_ptr = "hi";', []),
+        ("extern int g_ext;", []),
+        ('extern "C" int g_cext;', []),
+        ("extern int g_edef = 5;", [("t.cpp", "g_edef")]),
+        ('extern "C" { int g_cdef = 1; extern int g_ok; }', [("t.cpp", "g_cdef")]),
+        ("void (*g_cb)(int) = nullptr;", [("t.cpp", "g_cb")]),
+        ("void (*const k_cb)(int) = nullptr;", []),
+        ("void f(int x = 0, const char *p = nullptr);", []),
+        ('std::string g_s("hello");', [("t.cpp", "g_s")]),
+        ("struct { int a; } g_anon;", [("t.cpp", "g_anon")]),
+        ("const struct { int a; } k_anon = {1};", []),
+        ("typedef struct { int a; } my_t;", []),
+        ("static int g_a = 1, g_b = 2;", [("t.cpp", "g_a"), ("t.cpp", "g_b")]),
+        ("constinit int g_ci = 0;", [("t.cpp", "g_ci")]),
+        ('// int g_c = 1;\n/* static int g_b = 2; */\nconstexpr const char *s = "int g_s = 3;";', []),
+        ("#define MAKE_GLOBAL int g_macro = 1;\nvoid foo() { int local = 0; }\nstruct S { int field = 0; };", []),
+        ("@implementation Foo {\n  NSFileHandle *_handle;\n}\n- (void)bar { int local = 1; }\n@end\n", []),
+        ("@implementation Foo\nstatic int g_objc = 0;\n- (void)bar { int local = 1; }\n@end\n", [("t.cpp", "g_objc")]),
+    ]
+    for code, expected in mg_cases:
+        got = [(r, sym) for r, sym, _, _ in _find_mutable_globals(code, "t.cpp")]
+        assert got == expected, f"mutable-global detector mismatch for {code!r}: got {got}, expected {expected}"
+
+    baseline_demo = {("src/demo.cpp", "g_sig"): "POSIX signal flag"}
+    ok_findings = _find_mutable_globals("volatile sig_atomic_t g_sig = 0;\n", "src/demo.cpp")
+    assert not _check_mutable_global_ratchet(ok_findings, baseline_demo)
+    regressed_findings = _find_mutable_globals(
+        "volatile sig_atomic_t g_sig = 0;\nstatic int g_new = 1;\n", "src/demo.cpp"
+    )
+    ratchet_hits = _check_mutable_global_ratchet(regressed_findings, baseline_demo)
+    assert len(ratchet_hits) == 1 and "g_new" in ratchet_hits[0], ratchet_hits
+
+    # 7. Shell script strictness detector
+    for bad_sh in (
+        "#!/usr/bin/env bash\necho ok\n",
+        "#!/usr/bin/env bash\n# set -euo pipefail\necho ok\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd || true\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd || :\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd; true\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\nif foo; then\n  bar || true\nfi\n",
+    ):
+        assert _find_shell_violations(bad_sh, "scripts/bad.sh"), f"shell detector missed:\n{bad_sh}"
+    clean_sh = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "# cmd || true is forbidden\n"
+        'echo "never write || true or ; true"\n'
+        "echo 'literal || : here'\n"
+        "rc=0\n"
+        "cmd || rc=$?\n"
+    )
+    assert not _find_shell_violations(clean_sh, "scripts/ok.sh"), _find_shell_violations(clean_sh, "scripts/ok.sh")
+
+    # 8. Scan completeness detector (empty required, empty scanned, missing file, complete set)
+    p1, p2 = Path("/fake/a.cpp"), Path("/fake/b.cpp")
+    assert _check_scan_completeness(set(), {p1}, "empty-req")
+    assert _check_scan_completeness({p1}, set(), "empty-scan")
+    assert _check_scan_completeness({p1, p2}, {p1}, "missing-file")
+    assert not _check_scan_completeness({p1}, {p1, p2}, "superset-ok")
+
+    # 9. Python relative import resolver
     pkg = ("ane_weights", "cohere")
     rel_tree = ast.parse("from .. import pipeline\nfrom ..pipeline import Stage\nfrom ..pipeline.sub import x\n")
     resolved = [_resolve_import_from(pkg, n) for n in rel_tree.body if isinstance(n, ast.ImportFrom)]
@@ -182,65 +962,27 @@ def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
     violations: list[str] = []
     for root in (SRC_ROOT, TOOLS_ROOT, TESTS_ROOT):
         for path in _iter_cpp_files(root):
-            code = _CACHE.stripped(path)
-            for match in FORBIDDEN_SYNC_PATTERN.finditer(code):
-                line = code.count("\n", 0, match.start()) + 1
-                violations.append(
-                    f"{path.relative_to(REPO_ROOT)}:{line}: forbidden lock/blocking primitive '{match.group(0)}'"
-                )
+            violations.extend(_find_forbidden_sync(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
     assert not violations, "Lock-free rule violated:\n" + "\n".join(violations)
 
 
 def test_physical_module_dag_has_zero_upward_includes() -> None:
     """Enforces core -> ane -> asr -> {platform, daemon} -> cli DAG and pure-C++ src/core/ boundary."""
-    forbidden_by_layer: dict[str, set[str]] = {
-        "core": {"ane", "asr", "ffi", "platform", "daemon", "cli"},
-        "ane": {"asr", "ffi", "platform", "daemon", "cli"},
-        "asr": {"ffi", "platform", "daemon", "cli"},
-        "ffi": {"platform", "daemon", "cli"},
-        "platform": {"asr", "ffi", "daemon", "cli"},
-        "daemon": {"ffi", "cli"},
-    }
+    files = _iter_cpp_files(SRC_ROOT)
+    assert files, "src/ C++/ObjC++ file list is empty"
     violations: list[str] = []
-    for path in _iter_cpp_files(SRC_ROOT):
-        rel = path.relative_to(SRC_ROOT)
-        layer = rel.parts[0]
-        banned = forbidden_by_layer.get(layer, set())
-        code = _CACHE.stripped(path)
-        parent_posix = rel.parent.as_posix()
-        for delim, inc in INCLUDE_DIRECTIVE_PATTERN.findall(code):
-            if layer == "core" and inc.startswith(CORE_BANNED_SYSTEM_PREFIXES):
-                violations.append(
-                    f"src/{rel} includes forbidden Apple/ObjC/ANE/GPU header '{delim}{inc}'"
-                )
-                continue
-            if not banned:
-                continue
-            if delim == '"' and inc.startswith("."):
-                normalized = posixpath.normpath(posixpath.join(parent_posix, inc))
-            else:
-                normalized = posixpath.normpath(inc)
-            target_layer = normalized.split("/", 1)[0]
-            if target_layer in banned:
-                violations.append(
-                    f"src/{rel} includes '{inc}' -> '{normalized}' "
-                    f"(forbidden upward dependency {layer} -> {target_layer})"
-                )
+    for path in files:
+        violations.extend(_find_dag_violations(_CACHE.raw(path), path.relative_to(SRC_ROOT)))
     assert not violations, "Module DAG violated:\n" + "\n".join(violations)
 
 
 def test_fsm_purity_zero_default_and_ambient_clocks() -> None:
-    """Enforces exhaustive enum switches (zero default:) and zero ambient wall clocks in core/daemon FSMs."""
+    """Enforces exhaustive enum switches (zero default:) and zero ambient wall clocks in discovered FSMs."""
+    fsm_files = _discover_fsm_files(SRC_ROOT)
+    assert fsm_files, "No FSM files discovered under src/ (expected *fsm* and stream.cpp)"
     violations: list[str] = []
-    for rel in ("core/stream.cpp", "daemon/session_fsm.hpp"):
-        path = SRC_ROOT / rel
-        code = _CACHE.stripped(path)
-        for match in FSM_DEFAULT_PATTERN.finditer(code):
-            line = code.count("\n", 0, match.start()) + 1
-            violations.append(f"src/{rel}:{line}: forbidden catch-all 'default:' in exhaustive FSM")
-        for match in FSM_WALL_CLOCK_PATTERN.finditer(code):
-            line = code.count("\n", 0, match.start()) + 1
-            violations.append(f"src/{rel}:{line}: forbidden ambient wall clock '{match.group(0)}' in FSM")
+    for path in fsm_files:
+        violations.extend(_find_fsm_violations(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
     assert not violations, "FSM purity violated:\n" + "\n".join(violations)
 
 
@@ -273,15 +1015,7 @@ def test_zero_silent_or_true_in_shell_scripts() -> None:
     violations: list[str] = []
     if SCRIPTS_ROOT.is_dir():
         for path in sorted(SCRIPTS_ROOT.rglob("*.sh")):
-            rel = path.relative_to(REPO_ROOT)
-            text = _CACHE.raw(path)
-            if not STRICT_SHELL_HEADER_PATTERN.search(text):
-                violations.append(f"{rel}: missing required 'set -euo pipefail'")
-            for lineno, raw in enumerate(text.splitlines(), start=1):
-                stripped = raw.split("#", 1)[0]
-                match = SILENT_FALLBACK_SHELL_PATTERN.search(stripped)
-                if match:
-                    violations.append(f"{rel}:{lineno}: forbidden silent fallback '{match.group(0).strip()}'")
+            violations.extend(_find_shell_violations(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
     assert not violations, "Shell script strictness violated:\n" + "\n".join(violations)
 
 
@@ -393,14 +1127,10 @@ def _declared_versions() -> dict[str, str]:
 
 
 def test_c99_ffi_header_and_realtime_nonblocking_annotations() -> None:
-    ffi_h = _CACHE.stripped(SRC_ROOT / "ffi" / "dictate_ffi.h")
-    for banned_cpp in ("namespace ", "std::", "class ", "template<", "template <", "<vector>", "<string>"):
-        assert banned_cpp not in ffi_h, f"src/ffi/dictate_ffi.h must remain pure C99/C11; found '{banned_cpp}'"
-    cpp_hdr = FFI_BANNED_CPP_HEADER_PATTERN.search(ffi_h)
-    assert cpp_hdr is None, f"src/ffi/dictate_ffi.h must not include C++ stdlib header '{cpp_hdr.group(0).strip()}'"
-    assert "DICTATE_NONBLOCKING" in ffi_h, "src/ffi/dictate_ffi.h must annotate RT functions with DICTATE_NONBLOCKING"
+    ffi_violations = _find_ffi_header_violations(_CACHE.raw(SRC_ROOT / "ffi" / "dictate_ffi.h"))
+    assert not ffi_violations, "C99 FFI header rule violated:\n" + "\n".join(ffi_violations)
     for rel in ("core/audio_io.hpp", "core/spsc_queue.hpp", "platform/hud.hpp", "platform/recorder.hpp"):
-        code = _CACHE.stripped(SRC_ROOT / rel)
+        code = _CACHE.masked(SRC_ROOT / rel)
         assert "DICTATE_NONBLOCKING" in code, f"src/{rel} missing DICTATE_NONBLOCKING compile-time RT verification"
 
 
@@ -501,7 +1231,9 @@ def test_cmake_does_not_install_legacy_parakeet_exporter() -> None:
 def main() -> int:
     checks = [
         test_coding_rules_doc_exists,
+        test_scan_completeness_of_production_sources_and_fsms,
         test_coding_rules_detectors,
+        test_zero_new_mutable_globals_in_src,
         test_cohere_package_is_leaf_only_inverted_tree,
         test_cohere_package_has_zero_legacy_pipeline_imports,
         test_cmake_does_not_install_legacy_parakeet_exporter,
@@ -524,7 +1256,8 @@ def main() -> int:
             return 1
     print(
         "PASS CODING_RULES static verification "
-        "(0 locks/mutexes/semaphores, DAG clean, FSM pure, binary16 surfaces, strict shell, valid links, one version)"
+        "(0 locks/mutexes/semaphores, 0 mutable globals, scan complete, DAG clean, FSM pure, "
+        "binary16 surfaces, strict shell, valid links, one version)"
     )
     return 0
 

@@ -1,15 +1,15 @@
 # CODING_RULES.md — Systems & Data-Oriented Engineering Rules
 
-Engineering rules for `ane-dictate` and embedded CoreML/FFI callers, mechanically enforced by `tests/python/test_coding_rules.py`.
+Engineering rules for `ane-dictate` and embedded CoreML/FFI callers, mechanically enforced by `CMakeLists.txt` (`-Werror`) and `tests/python/test_coding_rules.py`.
 
 ## 1. Minimal Scope & Zero Mutable Globals
 - Keep every type, function, and state variable at the narrowest lexical, class, or translation-unit scope required.
-- Mutable global and file-scope variables are forbidden; pass explicit state structs or single-owner context values.
+- Mutable global and file-scope variables are forbidden; pass explicit state structs or single-owner context values (compiler-enforced `-Wglobal-constructors` on C++/ObjC++; linter-enforced file/namespace-scope ratchet `V_candidate ⊆ MUTABLE_GLOBAL_BASELINE` across `src/`).
 - Every symbol and state field must prevent a concrete wrong output, violated invariant, or missed real-time deadline; delete unused or superseded code outright.
 
 ## 2. Explicit Finite State Machines & Exhaustive `switch`
-- Model stateful lifecycles (`LiveStream`, `SessionFsm`) as explicit value-type finite state machines (`(State, Event) -> (NextState, Effect)`) using exhaustive `switch` statements over `enum class` states and events (zero `-Wswitch` catch-all masks, zero shadow booleans).
-- Inject monotonic timestamps/sample counts as data rather than reading ambient wall clocks inside state transitions.
+- Model stateful lifecycles (`LiveStream`, `SessionFsm`) as explicit value-type finite state machines (`(State, Event) -> (NextState, Effect)`) using exhaustive `switch` statements over `enum class` states and events (compiler-enforced `-Wswitch`, `-Wcovered-switch-default`, and `-Wswitch-enum` on FSM translation units; linter-enforced zero `default:` across all discovered `*fsm*` + `stream.cpp` files, zero shadow booleans).
+- Inject monotonic timestamps/sample counts as data rather than reading ambient wall clocks inside state transitions (linter-enforced across discovered FSM files).
 
 ## 3. Lean Regular Interfaces & Downward Module DAG
 - Keep public boundary headers small and regular (`<= 8` entry points per module boundary), separating cold-path parsing/configuration from hot-path execution.
@@ -32,6 +32,7 @@ Engineering rules for `ane-dictate` and embedded CoreML/FFI callers, mechanicall
 
 ## 6. Numerical Precision & Mechanical Verification
 - Keep disk/ANE/CPU roles explicit: quantized or `F16` disk tensors, planar `(1, C, 1, T)` IEEE binary16 ANE IOSurfaces with NEON `Inf`/`NaN` boundary checks, and `FP32` CPU reductions where conditioning requires it (STFT power, Welford variance, LayerNorm, softmax, recurrent/joint accumulation).
-- Compile cleanly under warnings-as-errors and run shell scripts under `set -euo pipefail` with zero `|| true` silent fallbacks.
+- Compile cleanly under warnings-as-errors (`-Wall -Wextra -Wpedantic -Wshadow -Wunreachable-code -Wcovered-switch-default -Wfunction-effects -Werror`, plus `-Wglobal-constructors` on C++/ObjC++, `-Wswitch-enum` on FSM translation units, and `-Warc-repeated-use-of-weak -Wimplicit-retain-self` on `.mm` targets) and run shell scripts under `set -euo pipefail` with zero `|| true` silent fallbacks.
+- **Linter completeness & self-tests:** `tests/python/test_coding_rules.py` enforces scan completeness (`∅ ≠ F_required ⊆ F_scanned`) across tracked `src/`, `export/`, `python/ane_weights/`, `scripts/`, and discovered FSM files, and self-tests every static detector against positive/negative cases.
 - **One release version:** `CMakeLists.txt` (`project(ane_dictate VERSION X.Y.Z ...)`), `pyproject.toml` (`[project] version`), and `python/ane_weights/__init__.py` (`__version__`) declare the exact same semantic version string; bump all three in one commit.
 - **Vocab-verified token IDs & live final-word gate:** Never hardcode magic vocabulary token indices in `export/` (derive and verify from tokenizer/vocab), and keep `tests/python/test_live_final_word_gate.py` passing before merging `LiveStream` or Cohere streaming changes.

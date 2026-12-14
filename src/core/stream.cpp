@@ -542,8 +542,6 @@ constexpr size_t uncertain_decay_step = back_time_slack;         // +320 ms per 
 constexpr float uncertain_confidence = 0.65f;
 constexpr float uncertain_margin_conf = 0.80f;
 constexpr float uncertain_margin = 0.15f;
-const std::array<float, left_fade> fade_in = fade_table<left_fade>(-1.f);
-const std::array<float, right_fade> fade_out = fade_table<right_fade>(1.f);
 
 // Leading ADC warmup mute / ±LSB dither offset in samples, plus the 20 ms HighPassFilter linear ramp following it.
 // Skips leading 10 ms cells below -72 dBFS (0.25x speech_gate_rms: safely above 16-bit ±3 LSB dither ~1e-4 and safely
@@ -845,7 +843,7 @@ std::string commit(Agreement &state, const Words &words, const std::vector<size_
 }
 
 std::string commit(Agreement &state, std::string_view hypothesis, bool settled) {
-    static const std::vector<size_t> no_ends;
+    const std::vector<size_t> no_ends;
     return commit(state, split_words(hypothesis), no_ends, settled);
 }
 
@@ -1233,6 +1231,8 @@ void LiveStream::rebase(size_t new_offset) {
 
 std::vector<float> LiveStream::conditioned_window(const float *window, size_t window_len) const {
     constexpr size_t pad_sil = stream_rate * 240 / 1000; // 240 ms (3840 samples)
+    static const std::array<float, left_fade> fade_in = fade_table<left_fade>(-1.f);
+    static const std::array<float, right_fade> fade_out = fade_table<right_fade>(1.f);
 
     std::vector<float> out;
     out.reserve(window_len + pad_sil);
