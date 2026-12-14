@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release-and-python:
+    name: Coding rules, Release CTest & Pytest
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon arm64 runner
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+
+      - name: Set up uv and Python dependencies
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync Python environment
+        run: |
+          set -euo pipefail
+          uv sync --frozen --extra coreml
+
+      - name: Enforce CODING_RULES and Ruff lint gates
+        run: |
+          set -euo pipefail
+          uv run python tests/python/test_coding_rules.py
+          uv run ruff check .
+
+      - name: Build Release targets and unit tests (-Werror)
+        run: |
+          set -euo pipefail
+          cmake --preset default
+          cmake --build --preset default -j
+
+      - name: Run C++ unit test suite (Release)
+        run: |
+          set -euo pipefail
+          ctest --preset default -L unit --output-on-failure
+
+      - name: Run Python unit test suite
+        run: |
+          set -euo pipefail
+          uv run pytest -q tests/python
+
+  sanitizers:
+    name: Sanitizer CTest (${{ matrix.preset }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - tsan
+          - asan
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & build (${{ matrix.preset }})
+        run: |
+          set -euo pipefail
+          cmake --preset "${{ matrix.preset }}"
+          cmake --build --preset "${{ matrix.preset }}" -j
+
+      - name: Run C++ unit test suite (${{ matrix.preset }})
+        run: |
+          set -euo pipefail
+          ctest --preset "${{ matrix.preset }}" -L unit --output-on-failure

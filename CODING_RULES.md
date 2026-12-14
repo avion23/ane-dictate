@@ -8,7 +8,7 @@ Engineering rules for `ane-dictate` and embedded CoreML/FFI callers, mechanicall
 - Every symbol and state field must prevent a concrete wrong output, violated invariant, or missed real-time deadline; delete unused or superseded code outright.
 
 ## 2. Explicit Finite State Machines & Exhaustive `switch`
-- Model stateful lifecycles (`LiveStream`, `SessionFsm`) as explicit value-type finite state machines (`(State, Event) -> (NextState, Effect)`) using exhaustive `switch` statements over `enum class` states and events (compiler-enforced `-Wswitch`, `-Wcovered-switch-default`, and `-Wswitch-enum` on FSM translation units; linter-enforced zero `default:` across all discovered `*fsm*` + `stream.cpp` files, zero shadow booleans).
+- Model stateful lifecycles (`LiveStream`, `SessionFsm`) as explicit value-type finite state machines (`(State, Event) -> (NextState, Effect)`) using exhaustive `switch` statements over `enum class` states and events (compiler-enforced `-Wswitch`, `-Wcovered-switch-default`, and `-Wswitch-enum` on FSM translation units; linter-enforced zero `default:` across all discovered `*fsm*` + `stream.cpp` files plus repo-wide `DEFAULT_LABEL_BASELINE` ratchet across `src/`, zero shadow booleans).
 - Inject monotonic timestamps/sample counts as data rather than reading ambient wall clocks inside state transitions (linter-enforced across discovered FSM files).
 
 ## 3. Lean Regular Interfaces & Downward Module DAG

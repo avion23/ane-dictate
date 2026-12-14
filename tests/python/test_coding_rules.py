@@ -81,6 +81,19 @@ _SHELL_TOKEN_RE = re.compile(r"""'(?:\\.|[^'])*'|"(?:\\.|[^"\\])*"|#[^\n]*""")
 # Currently empty because src/ has zero file/namespace-scope mutable globals.
 MUTABLE_GLOBAL_BASELINE: dict[tuple[str, str], str] = {}
 
+# Rule 2 repo-wide catch-all `default:` ratchet across all production C/C++/ObjC++ files in src/:
+#   {repo_relpath: max_allowed_default_labels}
+# Only non-enum byte/integer parsers and open Apple C enums (CGEventType) may appear here; every internal
+# `enum class` switch across src/ must remain exhaustive with 0 `default:` catch-alls.
+DEFAULT_LABEL_BASELINE: dict[str, int] = {
+    "src/ane/safetensors.cpp": 1,       # JSON string escape char switch
+    "src/asr/bundle_manifest.cpp": 1,   # JSON string escape char switch
+    "src/asr/cohere/cohere_cpu.cpp": 1, # JSON string escape char switch
+    "src/core/diag_trace.cpp": 1,       # JSON control-byte escape switch
+    "src/core/voice_commands.cpp": 1,   # UTF-8 1..4 byte-length switch
+    "src/platform/macos.cpp": 1,        # Open Apple C enum CGEventType switch
+}
+
 # Rule 5 sleep-polling baseline in src/:
 #   {(repo_relpath, sleep_fn): "justification"}
 # Prevents LLMs from replacing banned mutexes/condition_variables with sleep_for() polling loops.
@@ -350,6 +363,23 @@ def _find_dag_violations(source: str, rel_to_src: Path) -> list[str]:
                 f"(forbidden upward dependency {layer} -> {target_layer})"
             )
     return violations
+
+
+def _find_default_label_ratchet_violations(
+    source: str,
+    relpath: str,
+    baseline: dict[str, int],
+) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source)
+    matches = list(FSM_DEFAULT_PATTERN.finditer(code))
+    allowed = baseline.get(relpath, 0)
+    if len(matches) <= allowed:
+        return []
+    lines = ", ".join(str(code.count("\n", 0, m.start()) + 1) for m in matches)
+    return [
+        f"{relpath}: found {len(matches)} 'default:' switch label(s) at line(s) [{lines}] "
+        f"(max allowed in DEFAULT_LABEL_BASELINE is {allowed})"
+    ]
 
 
 def _find_fsm_violations(source: str, relpath: str) -> list[str]:
@@ -1045,6 +1075,23 @@ def test_coding_rules_detectors() -> None:
     )
     assert len(nb_hits) == 1 and "ingest_pcm16" in nb_hits[0], nb_hits
 
+    # 11. Repo-wide switch default: ratchet
+    assert not _find_default_label_ratchet_violations(
+        '// default:\nconst char *s = "default:";\nswitch (c) { case 1: break; default: break; }\n',
+        "src/core/diag_trace.cpp",
+        DEFAULT_LABEL_BASELINE,
+    )
+    assert _find_default_label_ratchet_violations(
+        "switch (e) { case E::a: break; default: break; }\n",
+        "src/daemon/server.cpp",
+        DEFAULT_LABEL_BASELINE,
+    )
+    assert _find_default_label_ratchet_violations(
+        "switch (c) { default: break; }\nswitch (d) { default: break; }\n",
+        "src/core/diag_trace.cpp",
+        DEFAULT_LABEL_BASELINE,
+    )
+
 
 def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
     violations: list[str] = []
@@ -1072,6 +1119,20 @@ def test_fsm_purity_zero_default_and_ambient_clocks() -> None:
     for path in fsm_files:
         violations.extend(_find_fsm_violations(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
     assert not violations, "FSM purity violated:\n" + "\n".join(violations)
+
+
+def test_repo_wide_default_label_ratchet_in_src() -> None:
+    """Enforces DEFAULT_LABEL_BASELINE across all production files in src/ so no new default: catch-alls enter."""
+    files = _iter_cpp_files(SRC_ROOT)
+    assert files, "src/ C++/ObjC++ file list is empty"
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_default_label_ratchet_violations(_CACHE.raw(path), rel, DEFAULT_LABEL_BASELINE))
+    for rel in sorted(DEFAULT_LABEL_BASELINE):
+        if not (REPO_ROOT / rel).is_file():
+            violations.append(f"DEFAULT_LABEL_BASELINE references non-existent file '{rel}'")
+    assert not violations, "Repo-wide 'default:' switch ratchet violated:\n" + "\n".join(violations)
 
 
 def test_ios_shared_ane_layer_has_zero_private_ane_symbols() -> None:
@@ -1362,6 +1423,7 @@ def main() -> int:
         test_zero_sleep_polling_in_src,
         test_physical_module_dag_has_zero_upward_includes,
         test_fsm_purity_zero_default_and_ambient_clocks,
+        test_repo_wide_default_label_ratchet_in_src,
         test_ios_shared_ane_layer_has_zero_private_ane_symbols,
         test_zero_fp32_ane_surface_calls_or_dead_f32_transpose,
         test_zero_silent_or_true_in_shell_scripts,
