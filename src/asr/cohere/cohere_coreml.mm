@@ -668,6 +668,141 @@ class CohereCoreML final : public CohereBackend {
         return out;
     }
 
+    // Constant-memory heterogeneous streaming pipeline for transcribe_long(): prepares piece (k + 1)'s mel/subsampler
+    // FP16 IOSurface inputs inside pull_piece's visitor (before transcribe_long erases piece (k + 1)'s raw PCM), then
+    // overlaps piece (k + 1)'s 100%-ANE encoder stages with piece k's 8-P-core Matrix8 GQA decode in O(1) memory.
+    void transcribe_piece_stream(const PullStreamPiece &pull_piece, Language language,
+                                 const EmitStreamPiece &emit_piece) override {
+        struct ActiveStreamPiece {
+            PreparedPiece prep{};
+            size_t size = 0;
+            double encoder_ms = 0.0;
+        };
+
+        timing_ = {};
+        draft_cache_.clear();
+        const auto t_pipe0 = Clock::now();
+        std::optional<ActiveStreamPiece> curr;
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+        const auto decode_active = [&](const ActiveStreamPiece &act, double &out_dec_ms) -> std::vector<Word> {
+            const double dec_before = timing_.decoder_ms;
+            std::vector<Word> words = decode_encoded_piece(enc_row_.data(), act.prep.valid_t, act.size, language);
+            out_dec_ms = timing_.decoder_ms - dec_before;
+            return words;
+        };
+        const auto make_piece_timing = [](const ActiveStreamPiece &act, double dec_ms) -> Timing {
+            Timing tm{};
+            tm.frontend_ms = act.prep.frontend_ms;
+            tm.encoder_ms = act.encoder_ms;
+            tm.decoder_ms = dec_ms;
+            tm.chunks = 1;
+            tm.valid_frames = act.prep.valid_t > 0 ? size_t(act.prep.valid_t) : 0;
+            tm.bucket_frames = (act.prep.chain && act.prep.valid_t > 0) ? size_t(act.prep.chain->cap) : 0;
+            return tm;
+        };
+        const auto flush_curr = [&]() {
+            if (!curr.has_value())
+                return;
+            double dec_ms = 0.0;
+            std::vector<Word> words = decode_active(*curr, dec_ms);
+            ++timing_.chunks;
+            const Timing tm = make_piece_timing(*curr, dec_ms);
+            curr.reset();
+            emit_piece(std::move(words), tm, false);
+        };
+
+        for (;;) {
+            bool pulled_silent = false;
+            size_t pulled_size = 0;
+            PreparedPiece pulled_prep{};
+            const bool has_next = pull_piece([&](const StreamPieceView &piece) {
+                if (piece.size > chunk_limit())
+                    throw std::invalid_argument("a piece is longer than the model's chunk limit");
+                pulled_silent = piece.silent;
+                pulled_size = piece.size;
+                if (!pulled_silent && piece.size >= sample_rate / 100) {
+                    ScratchShareGuard share(sub_scratch_, dec_scratch_);
+                    pulled_prep = prepare_piece_inputs(piece.samples, piece.size);
+                }
+            });
+
+            if (!has_next) {
+                flush_curr();
+                break;
+            }
+            if (pulled_silent) {
+                flush_curr();
+                emit_piece({}, Timing{}, true);
+                continue;
+            }
+
+            timing_.frontend_ms += pulled_prep.frontend_ms;
+            const bool next_has_ane = (pulled_prep.chain != nullptr && pulled_prep.valid_t > 0);
+            if (!next_has_ane) {
+                flush_curr();
+                ++timing_.chunks;
+                Timing short_tm{};
+                short_tm.frontend_ms = pulled_prep.frontend_ms;
+                short_tm.chunks = 1;
+                emit_piece({}, short_tm, false);
+                continue;
+            }
+
+            if (!curr.has_value()) {
+                const double enc_ms = run_prepared_ane_stages(*pulled_prep.chain, pulled_prep.valid_t, enc_row_);
+                timing_.encoder_ms += enc_ms;
+                timing_.valid_frames += size_t(pulled_prep.valid_t);
+                timing_.bucket_frames += size_t(pulled_prep.chain->cap);
+                curr = ActiveStreamPiece{pulled_prep, pulled_size, enc_ms};
+                continue;
+            }
+
+            enc_row_next_.resize(size_t(pulled_prep.valid_t) * size_t(pulled_prep.chain->enc_hidden));
+            CohereBucketChain *const next_chain = pulled_prep.chain;
+            const int next_vt = pulled_prep.valid_t;
+            std::vector<float> *const dst_next = &enc_row_next_;
+            double next_enc_ms = 0.0;
+            double *const enc_ms_out = &next_enc_ms;
+            std::exception_ptr ane_err;
+            std::exception_ptr *const err_out = &ane_err;
+            dispatch_group_async(group, queue, ^{
+                try {
+                    *enc_ms_out = run_prepared_ane_stages(*next_chain, next_vt, *dst_next);
+                } catch (...) {
+                    *err_out = std::current_exception();
+                }
+            });
+
+            std::vector<Word> curr_words;
+            double curr_dec_ms = 0.0;
+            std::exception_ptr dec_err;
+            try {
+                curr_words = decode_active(*curr, curr_dec_ms);
+            } catch (...) {
+                dec_err = std::current_exception();
+            }
+
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            if (dec_err)
+                std::rethrow_exception(dec_err);
+            if (ane_err)
+                std::rethrow_exception(ane_err);
+
+            ++timing_.chunks;
+            timing_.encoder_ms += next_enc_ms;
+            timing_.valid_frames += size_t(pulled_prep.valid_t);
+            timing_.bucket_frames += size_t(pulled_prep.chain->cap);
+            const Timing curr_tm = make_piece_timing(*curr, curr_dec_ms);
+            std::swap(enc_row_, enc_row_next_);
+            curr = ActiveStreamPiece{pulled_prep, pulled_size, next_enc_ms};
+            emit_piece(std::move(curr_words), curr_tm, false);
+        }
+
+        timing_.elapsed_ms = ms_since(t_pipe0);
+    }
+
   public:
     CohereCoreML(const std::string &model_dir, Precision precision, CoreMLBuckets buckets)
         : CohereCoreML(load_cohere_coreml(model_dir, precision, buckets)) {}

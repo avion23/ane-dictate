@@ -3,13 +3,18 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace dictate {
+struct LongAudioPipeline;
+
 // A speech model loaded once; 16 kHz mono samples in, one line of text out.
 class Transcriber {
+    friend struct LongAudioPipeline;
+
   public:
     struct Timing {
         double frontend_ms, encoder_ms, decoder_ms;
@@ -73,11 +78,25 @@ class Transcriber {
     virtual std::string transcribe(const float *samples, size_t n, Language language) = 0;
     // The same as words. The default, for a backend without word timestamps, splits transcribe().
     virtual std::vector<Word> transcribe_words(const float *samples, size_t n, Language language);
+    struct StreamPieceView {
+        const float *samples = nullptr; // valid only during the PullStreamPiece visitor call
+        size_t size = 0;
+        bool silent = false;
+    };
+    using StreamPieceVisitor = std::function<void(const StreamPieceView &piece)>;
+    using PullStreamPiece = std::function<bool(const StreamPieceVisitor &visit)>;
+    using EmitStreamPiece = std::function<void(std::vector<Word> &&words, const Timing &piece_timing, bool silent)>;
+
     // Transcribes pre-planned pieces in order; heterogeneous backends (CohereCoreML) override to overlap piece k+1's
     // pure-ANE encoder stages with piece k's CPU P-core GQA decode when plan.size() >= 2.
     virtual std::vector<std::vector<Word>> transcribe_planned_pieces(const float *samples,
                                                                      const std::vector<PlannedPiece> &plan,
                                                                      Language language);
+    // Streams pieces pulled one at a time via pull_piece(visit) (so consumed PCM samples are erased immediately after
+    // visit returns) and emits each piece's words + timing in strict FIFO order. Heterogeneous backends override to
+    // overlap piece (k + 1)'s pure-ANE encoder chain with piece k's CPU P-core GQA decode in constant memory.
+    virtual void transcribe_piece_stream(const PullStreamPiece &pull_piece, Language language,
+                                         const EmitStreamPiece &emit_piece);
     Timing timing_{};
 };
 

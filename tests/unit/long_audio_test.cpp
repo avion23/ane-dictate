@@ -729,6 +729,117 @@ int main() {
         }
     }
 
+    {
+        // Heterogeneous 2-stage lookahead pipeline (mirroring CohereCoreML::transcribe_piece_stream): holds 1 encoded
+        // speech piece in flight while pulling and encoding the next speech piece, flushing cleanly across silent
+        // gaps and EOF without increasing peak_buffered beyond most_held.
+        class PipelinedBurstModel final : public Transcriber {
+            size_t limit_;
+
+          public:
+            size_t overlapped_pairs = 0;
+            size_t encoded_pieces = 0;
+
+            explicit PipelinedBurstModel(size_t limit) : limit_(limit) {}
+            const char *encoder_device() const override { return "test-ane"; }
+
+          protected:
+            size_t max_chunk_samples() const override { return limit_; }
+            std::string transcribe(const float *, size_t, Language) override { return {}; }
+            std::vector<Word> transcribe_words(const float *samples, size_t n, Language) override {
+                std::vector<Word> words;
+                constexpr size_t gap = sample_rate / 100;
+                size_t first = n, last = 0;
+                for (size_t i = 0; i <= n; ++i) {
+                    const bool loud = i < n && std::fabs(samples[i]) >= quiet;
+                    if (loud) {
+                        first = std::min(first, i);
+                        last = i;
+                    } else if (first < n && (i == n || i - last > gap)) {
+                        words.push_back({"word", first, last + 1, 0.9f});
+                        first = n;
+                    }
+                }
+                return words;
+            }
+            void transcribe_piece_stream(const PullStreamPiece &pull_piece, Language lang,
+                                         const EmitStreamPiece &emit_piece) override {
+                struct Pending {
+                    std::vector<Word> encoded_words;
+                    Timing tm{};
+                };
+                std::optional<Pending> curr;
+                const auto flush = [&]() {
+                    if (!curr.has_value())
+                        return;
+                    emit_piece(std::move(curr->encoded_words), curr->tm, false);
+                    curr.reset();
+                };
+                for (;;) {
+                    bool silent = false;
+                    std::vector<Word> next_words;
+                    const bool has_next = pull_piece([&](const StreamPieceView &piece) {
+                        silent = piece.silent;
+                        if (!silent) {
+                            ++encoded_pieces;
+                            next_words = transcribe_words(piece.samples, piece.size, lang);
+                        }
+                    });
+                    if (!has_next) {
+                        flush();
+                        break;
+                    }
+                    if (silent) {
+                        flush();
+                        emit_piece({}, Timing{}, true);
+                        continue;
+                    }
+                    Timing next_tm{0.25, 1.0, 0.5, 1};
+                    if (!curr.has_value()) {
+                        curr = Pending{std::move(next_words), next_tm};
+                        continue;
+                    }
+                    ++overlapped_pairs;
+                    emit_piece(std::move(curr->encoded_words), curr->tm, false);
+                    curr = Pending{std::move(next_words), next_tm};
+                }
+            }
+        };
+
+        // Interleave multi-piece speech, 20 s of silence, and multi-piece speech to exercise all 4 FSM branches.
+        const size_t seg = 25 * sample_rate;
+        const size_t sil_gap = 20 * sample_rate;
+        const size_t total = seg + sil_gap + seg;
+        Recording rec_a(seg), rec_b(seg);
+        std::vector<float> full(total, 0.f);
+        rec_a.read(full.data(), seg);
+        rec_b.read(full.data() + seg + sil_gap, seg);
+
+        BurstModel serial_model(limit, true);
+        PipelinedBurstModel pipe_model(limit);
+        size_t pos_s = 0, pos_p = 0;
+        const auto serial_heard = hear(serial_model, [&](float *dst, size_t max) {
+            const size_t n = std::min(max, total - pos_s);
+            std::copy_n(full.data() + pos_s, n, dst);
+            pos_s += n;
+            return n;
+        });
+        const auto pipe_heard = hear(pipe_model, [&](float *dst, size_t max) {
+            const size_t n = std::min(max, total - pos_p);
+            std::copy_n(full.data() + pos_p, n, dst);
+            pos_p += n;
+            return n;
+        });
+        check(pipe_model.overlapped_pairs >= 2 && pipe_heard.result.silent_pieces >= 1,
+              "pipelined stream: overlaps contiguous speech pieces and flushes cleanly across silent pieces");
+        check(pipe_heard.result.peak_buffered <= most_held,
+              "pipelined stream: constant O(1) memory bound (<= 1 piece + look-ahead + block) preserved");
+        check(pipe_heard.ends == serial_heard.ends && same_words(pipe_heard.words, serial_heard.words),
+              "pipelined stream: piece boundaries, words, and timestamps match serial execution bit-for-bit");
+        check(pipe_heard.result.encoder_ms == double(pipe_model.encoded_pieces),
+              "pipelined stream: per-piece timings accumulate accurately");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("long-audio-test: all passed");

@@ -4,65 +4,103 @@
 #include "core/stream.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 
 namespace dictate {
 namespace {
 constexpr size_t read_block = sample_rate; // 1 s
 
+struct InFlightPiece {
+    size_t base = 0;
+    size_t size = 0;
+    size_t next_base = 0;
+    bool silent = false;
+    bool overlaps_next = false;
+};
+
 } // namespace
+
+struct LongAudioPipeline {
+    static LongAudioResult run(Transcriber &transcriber, const SampleSource &source, Language language,
+                               const std::function<void(std::vector<Word> &&words, size_t end_sample)> &on_piece) {
+        const size_t limit = transcriber.chunk_limit();
+        const size_t want = limit + Transcriber::piece_lookahead; // what first_piece() reads at most
+        LongAudioResult result;
+        std::vector<float> held; // held[0] is sample `base` of the recording
+        held.reserve(want + read_block);
+        size_t base = 0;
+        bool ended = false;
+        Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
+        std::array<InFlightPiece, 2> queue{};
+        size_t q_head = 0;
+        size_t q_count = 0;
+
+        transcriber.transcribe_piece_stream(
+            [&](const Transcriber::StreamPieceVisitor &visit) -> bool {
+                while (!ended && held.size() < want) {
+                    const size_t at = held.size();
+                    held.resize(at + read_block);
+                    const size_t got = std::min(source(held.data() + at, read_block), read_block);
+                    // What a decoder hands over is not trusted to be audio: NaN becomes 0, rest clamped to [-1, 1].
+                    for (size_t i = at; i < at + got; ++i)
+                        held[i] = held[i] >= 1.f ? 1.f : held[i] <= -1.f ? -1.f : held[i] == held[i] ? held[i] : 0.f;
+                    held.resize(at + got);
+                    ended = got == 0;
+                }
+                result.peak_buffered = std::max(result.peak_buffered, held.size());
+                if (held.empty())
+                    return false;
+                const size_t size = transcriber.first_piece(held.data(), held.size());
+                // The model turns a piece without speech into a hallucinated phrase.
+                const bool silent = is_silent(held.data(), size);
+                const bool overlaps_next =
+                    !silent && cut_needs_overlap(held.data(), held.size(), size, Transcriber::piece_overlap);
+                const size_t step = overlaps_next ? size - Transcriber::piece_overlap : size;
+                if (q_count >= queue.size())
+                    throw std::logic_error("transcribe_long: in-flight piece queue overflow");
+                queue[(q_head + q_count) % queue.size()] =
+                    InFlightPiece{base, size, base + step, silent, overlaps_next};
+                ++q_count;
+                visit(Transcriber::StreamPieceView{held.data(), size, silent});
+                held.erase(held.begin(), held.begin() + std::ptrdiff_t(step));
+                base += step;
+                return true;
+            },
+            language,
+            [&](std::vector<Word> &&words, const Transcriber::Timing &timing, bool silent) {
+                if (q_count == 0)
+                    throw std::logic_error("transcribe_long: piece emitted without matching pull");
+                const InFlightPiece meta = queue[q_head];
+                q_head = (q_head + 1) % queue.size();
+                --q_count;
+                if (silent || meta.silent) {
+                    ++result.silent_pieces;
+                    words.clear();
+                } else {
+                    result.frontend_ms += timing.frontend_ms;
+                    result.encoder_ms += timing.encoder_ms;
+                    result.decoder_ms += timing.decoder_ms;
+                    finalize_piece_timestamps(words, meta.base, meta.size);
+                }
+                if (stitch_piece(seam, words, meta.base + meta.size, meta.overlaps_next))
+                    ++result.overlap_merges;
+                ++result.pieces;
+                on_piece(std::move(words), meta.next_base);
+            });
+
+        if (q_count != 0)
+            throw std::logic_error("transcribe_long: unemitted in-flight piece");
+        result.samples = base;
+        return result;
+    }
+};
 
 LongAudioResult transcribe_long(Transcriber &transcriber, const SampleSource &source, Language language,
                                 const std::function<void(std::vector<Word> &&words, size_t end_sample)> &on_piece) {
-    const size_t limit = transcriber.chunk_limit();
-    const size_t want = limit + Transcriber::piece_lookahead; // what first_piece() reads at most
-    LongAudioResult result;
-    std::vector<float> held; // held[0] is sample `base` of the recording
-    held.reserve(want + read_block);
-    size_t base = 0;
-    bool ended = false;
-    Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
-    for (;;) {
-        while (!ended && held.size() < want) {
-            const size_t at = held.size();
-            held.resize(at + read_block);
-            const size_t got = std::min(source(held.data() + at, read_block), read_block);
-            // What a decoder hands over is not trusted to be audio: NaN becomes 0, the rest is clamped to [-1, 1].
-            for (size_t i = at; i < at + got; ++i)
-                held[i] = held[i] >= 1.f ? 1.f : held[i] <= -1.f ? -1.f : held[i] == held[i] ? held[i] : 0.f;
-            held.resize(at + got);
-            ended = got == 0;
-        }
-        result.peak_buffered = std::max(result.peak_buffered, held.size());
-        if (held.empty())
-            break;
-        const size_t size = transcriber.first_piece(held.data(), held.size());
-        std::vector<Word> words;
-        // The model turns a piece without speech into a hallucinated phrase.
-        const bool silent = is_silent(held.data(), size);
-        const bool overlaps_next =
-            !silent && cut_needs_overlap(held.data(), held.size(), size, Transcriber::piece_overlap);
-        if (silent) {
-            ++result.silent_pieces;
-        } else {
-            words = transcriber.piece_words(held.data(), size, language);
-            const auto &timing = transcriber.timing();
-            result.frontend_ms += timing.frontend_ms;
-            result.encoder_ms += timing.encoder_ms;
-            result.decoder_ms += timing.decoder_ms;
-            finalize_piece_timestamps(words, base, size);
-        }
-        if (stitch_piece(seam, words, base + size, overlaps_next))
-            ++result.overlap_merges;
-        ++result.pieces;
-        const size_t step = overlaps_next ? size - Transcriber::piece_overlap : size;
-        held.erase(held.begin(), held.begin() + std::ptrdiff_t(step));
-        base += step;
-        on_piece(std::move(words), base);
-    }
-    result.samples = base;
-    return result;
+    return LongAudioPipeline::run(transcriber, source, language, on_piece);
 }
 } // namespace dictate

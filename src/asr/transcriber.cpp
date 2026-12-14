@@ -477,6 +477,25 @@ std::vector<std::vector<Word>> Transcriber::transcribe_planned_pieces(const floa
     return pieces;
 }
 
+void Transcriber::transcribe_piece_stream(const PullStreamPiece &pull_piece, Language language,
+                                          const EmitStreamPiece &emit_piece) {
+    for (;;) {
+        bool silent = false;
+        std::vector<Word> words;
+        Timing piece_timing{};
+        const bool has_piece = pull_piece([&](const StreamPieceView &piece) {
+            silent = piece.silent;
+            if (!silent) {
+                words = piece_words(piece.samples, piece.size, language);
+                piece_timing = timing_;
+            }
+        });
+        if (!has_piece)
+            break;
+        emit_piece(std::move(words), piece_timing, silent);
+    }
+}
+
 std::vector<Word> Transcriber::words(const float *samples, size_t n, Language language) {
     timing_ = {};
     std::vector<Word> out;
