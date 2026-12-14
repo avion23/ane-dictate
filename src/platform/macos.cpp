@@ -1,6 +1,7 @@
 #include "platform/macos.hpp"
 
 #include <Carbon/Carbon.h>
+#include <Security/Security.h>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -240,26 +241,165 @@ bool prompt_accessibility() {
 
 std::string executable_path() { return executable(); }
 
-std::string format_accessibility_status(bool process_trusted, const std::optional<std::string> &daemon_status,
-                                        std::string_view binary_path) {
-    if (daemon_status && daemon_status->rfind("OK", 0) == 0) {
-        const bool daemon_waiting = daemon_status->find("waiting for Accessibility") != std::string::npos;
-        if (!daemon_waiting) {
-            if (process_trusted)
-                return "trusted (daemon event tap attached)";
-            return "trusted for running daemon (event tap attached; current shell process is not trusted)";
+std::string process_executable_path(pid_t pid) {
+    if (pid <= 0)
+        return {};
+    char buf[PROC_PIDPATHINFO_MAXSIZE]{};
+    if (proc_pidpath(pid, buf, sizeof(buf)) <= 0)
+        return {};
+    char resolved[PATH_MAX]{};
+    return realpath(buf, resolved) ? std::string(resolved) : std::string(buf);
+}
+
+BinaryCodeSignInfo inspect_code_signature(std::string_view binary_path) {
+    BinaryCodeSignInfo out{};
+    if (binary_path.empty())
+        return out;
+    const Owned<CFURLRef> url{CFURLCreateFromFileSystemRepresentation(
+        nullptr, reinterpret_cast<const UInt8 *>(binary_path.data()), CFIndex(binary_path.size()), false)};
+    if (!url)
+        return out;
+    SecStaticCodeRef raw_code = nullptr;
+    if (SecStaticCodeCreateWithPath(url.get(), kSecCSDefaultFlags, &raw_code) != errSecSuccess || !raw_code)
+        return out;
+    const Owned<SecStaticCodeRef> code{raw_code};
+    CFDictionaryRef raw_info = nullptr;
+    if (SecCodeCopySigningInformation(code.get(), kSecCSSigningInformation, &raw_info) != errSecSuccess || !raw_info)
+        return out;
+    const Owned<CFDictionaryRef> info{raw_info};
+
+    out.valid = true;
+    if (const auto flags_num =
+            static_cast<CFNumberRef>(CFDictionaryGetValue(info.get(), kSecCodeInfoFlags))) {
+        if (CFGetTypeID(flags_num) == CFNumberGetTypeID()) {
+            int64_t flags = 0;
+            if (CFNumberGetValue(flags_num, kCFNumberSInt64Type, &flags))
+                out.adhoc = (static_cast<uint64_t>(flags) & uint64_t(kSecCodeSignatureAdhoc)) != 0u;
         }
-        std::string msg = "daemon not trusted — allow ";
-        msg += binary_path.empty() ? "ane-dictate" : std::string(binary_path);
-        msg += " in System Settings -> Privacy & Security -> Accessibility (or sign persistently with sign_local.sh)";
-        if (process_trusted)
+    }
+    if (const auto id_str =
+            static_cast<CFStringRef>(CFDictionaryGetValue(info.get(), kSecCodeInfoIdentifier))) {
+        if (CFGetTypeID(id_str) == CFStringGetTypeID())
+            out.identifier = cfstring_to_utf8(id_str);
+    }
+    if (const auto unique_data =
+            static_cast<CFDataRef>(CFDictionaryGetValue(info.get(), kSecCodeInfoUnique))) {
+        if (CFGetTypeID(unique_data) == CFDataGetTypeID()) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            const UInt8 *bytes = CFDataGetBytePtr(unique_data);
+            const CFIndex len = std::min<CFIndex>(CFDataGetLength(unique_data), 8);
+            if (bytes && len > 0) {
+                out.cdhash.reserve(static_cast<size_t>(len) * 2u);
+                for (CFIndex i = 0; i < len; ++i) {
+                    out.cdhash.push_back(kHex[(bytes[i] >> 4u) & 0x0Fu]);
+                    out.cdhash.push_back(kHex[bytes[i] & 0x0Fu]);
+                }
+            }
+        }
+    }
+    if (const auto certs =
+            static_cast<CFArrayRef>(CFDictionaryGetValue(info.get(), kSecCodeInfoCertificates))) {
+        if (CFGetTypeID(certs) == CFArrayGetTypeID() && CFArrayGetCount(certs) > 0) {
+            const CFTypeRef raw_leaf = CFArrayGetValueAtIndex(certs, 0);
+            if (raw_leaf && CFGetTypeID(raw_leaf) == SecCertificateGetTypeID()) {
+                const auto leaf = reinterpret_cast<SecCertificateRef>(const_cast<void *>(raw_leaf));
+                CFStringRef raw_cn = nullptr;
+                if (SecCertificateCopyCommonName(leaf, &raw_cn) == errSecSuccess && raw_cn) {
+                    const Owned<CFStringRef> cn{raw_cn};
+                    out.authority = cfstring_to_utf8(cn.get());
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::string format_codesign_status(const BinaryCodeSignInfo &target_cs,
+                                   const std::optional<BinaryCodeSignInfo> &cli_mismatch_cs) {
+    if (!target_cs.valid)
+        return "unsigned or unreadable on disk";
+    std::string msg;
+    if (target_cs.adhoc) {
+        msg = "ad-hoc";
+    } else if (!target_cs.authority.empty()) {
+        msg = target_cs.authority;
+    } else {
+        msg = "certificate-signed";
+    }
+    msg += " (id=";
+    msg += target_cs.identifier.empty() ? "none" : target_cs.identifier;
+    if (!target_cs.cdhash.empty()) {
+        msg += ", cdhash=";
+        msg += target_cs.cdhash;
+    }
+    msg += ")";
+    if (target_cs.adhoc)
+        msg += " — ad-hoc CDHash resets macOS TCC on rebuild/upgrade; run sign_local.sh --init";
+    if (cli_mismatch_cs && cli_mismatch_cs->valid) {
+        if (cli_mismatch_cs->adhoc != target_cs.adhoc || cli_mismatch_cs->cdhash != target_cs.cdhash) {
+            msg += " [CLI binary is ";
+            msg += cli_mismatch_cs->adhoc
+                       ? "ad-hoc"
+                       : (cli_mismatch_cs->authority.empty() ? "signed" : cli_mismatch_cs->authority);
+            if (!cli_mismatch_cs->cdhash.empty()) {
+                msg += ", cdhash=";
+                msg += cli_mismatch_cs->cdhash;
+            }
+            msg += "]";
+        }
+    }
+    return msg;
+}
+
+std::string format_doctor_accessibility_status(const DoctorAccessibilityContext &ctx) {
+    const std::string cli_bin = ctx.cli_binary_path.empty() ? "ane-dictate" : ctx.cli_binary_path;
+    const bool has_daemon_bin = !ctx.daemon_binary_path.empty();
+    const bool path_mismatch = has_daemon_bin && !ctx.cli_binary_path.empty() && ctx.daemon_binary_path != cli_bin;
+    const std::string target_bin = has_daemon_bin ? ctx.daemon_binary_path : cli_bin;
+
+    if (ctx.daemon_status && ctx.daemon_status->rfind("OK", 0) == 0) {
+        const bool daemon_waiting = ctx.daemon_status->find("waiting for Accessibility") != std::string::npos;
+        if (!daemon_waiting) {
+            std::string msg = ctx.process_trusted
+                                  ? "trusted (daemon event tap attached)"
+                                  : "trusted for running daemon (event tap attached; current shell process is not trusted)";
+            if (!ctx.daemon_binary_on_disk) {
+                msg += " [warning: running daemon binary was replaced on disk — restart daemon]";
+            } else if (path_mismatch) {
+                msg += " [daemon runs " + ctx.daemon_binary_path + ", CLI is " + cli_bin + "]";
+            }
+            return msg;
+        }
+        std::string msg = "daemon not trusted — allow " + target_bin +
+                          " in System Settings -> Privacy & Security -> Accessibility (or sign persistently with sign_local.sh)";
+        if (!ctx.daemon_binary_on_disk) {
+            msg += " [running daemon binary no longer exists on disk after upgrade — restart daemon]";
+        } else if (path_mismatch) {
+            msg += " [note: running daemon binary differs from CLI " + cli_bin + "]";
+        }
+        if (ctx.target_codesign.valid && ctx.target_codesign.adhoc) {
+            msg += " [ad-hoc signature resets TCC on every rebuild/upgrade even if already toggled on]";
+        }
+        if (ctx.process_trusted)
             msg += " [current shell is trusted, but the running daemon is not]";
         return msg;
     }
-    if (process_trusted)
+    if (ctx.process_trusted)
         return "trusted for current process (daemon not running; ensure the daemon binary path is trusted too)";
-    return "not trusted — allow " + (binary_path.empty() ? std::string("ane-dictate") : std::string(binary_path)) +
-           " in System Settings -> Privacy & Security -> Accessibility";
+    std::string msg =
+        "not trusted — allow " + target_bin + " in System Settings -> Privacy & Security -> Accessibility";
+    if (ctx.target_codesign.valid && ctx.target_codesign.adhoc)
+        msg += " (ad-hoc signature resets TCC on rebuild/upgrade; run sign_local.sh --init)";
+    return msg;
+}
+
+std::string format_accessibility_status(bool process_trusted, const std::optional<std::string> &daemon_status,
+                                        std::string_view binary_path) {
+    DoctorAccessibilityContext ctx{};
+    ctx.process_trusted = process_trusted;
+    ctx.daemon_status = daemon_status;
+    ctx.cli_binary_path = std::string(binary_path);
+    return format_doctor_accessibility_status(ctx);
 }
 
 HotkeyFilter::Action HotkeyFilter::evaluate(EventKind kind, int64_t keycode, uint64_t flags, bool autorepeat,

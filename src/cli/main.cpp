@@ -395,8 +395,28 @@ int doctor(const Args &a) {
         std::fprintf(stderr, "ane-dictate: unexpected reply '%s'\n", reply->c_str());
         return 1;
     }
+    const std::string cli_bin = dictate::executable_path();
+    const auto peer = dictate::ipc::request_with_peer(a.socket, "STATUS");
+    const std::optional<std::string> reply = peer ? std::optional<std::string>(peer->reply) : std::nullopt;
+    const pid_t daemon_pid = peer ? peer->peer_pid : 0;
+    const std::string daemon_bin = daemon_pid > 0 ? dictate::process_executable_path(daemon_pid) : std::string{};
+    std::error_code fs_ec;
+    const bool daemon_on_disk = daemon_bin.empty() || fs::exists(fs::path(daemon_bin), fs_ec);
+    const bool bin_mismatch = !daemon_bin.empty() && daemon_bin != cli_bin;
+    const std::string effective_bin = (!daemon_bin.empty() && daemon_on_disk) ? daemon_bin : cli_bin;
+    const dictate::BinaryCodeSignInfo target_cs = dictate::inspect_code_signature(effective_bin);
+    const std::optional<dictate::BinaryCodeSignInfo> cli_mismatch_cs =
+        bin_mismatch ? std::optional<dictate::BinaryCodeSignInfo>(dictate::inspect_code_signature(cli_bin))
+                     : std::nullopt;
+
     std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
-    std::printf("binary:        %s\n", dictate::executable_path().c_str());
+    std::printf("binary:        %s\n", cli_bin.c_str());
+    if (!daemon_bin.empty() && (bin_mismatch || !daemon_on_disk)) {
+        std::printf("daemon binary: %s (%s)\n", daemon_bin.c_str(),
+                    !daemon_on_disk ? "missing on disk after upgrade — restart daemon"
+                                    : "differs from CLI binary above");
+    }
+    std::printf("codesign:      %s\n", dictate::format_codesign_status(target_cs, cli_mismatch_cs).c_str());
     std::printf("config:        %s (%s)\n", a.config.path.empty() ? "(none)" : a.config.path.c_str(),
                 a.config.loaded ? "loaded" : "not set, using defaults");
     const char *active_model = a.model.empty() ? "HOME unset" : a.model.c_str();
@@ -424,11 +444,20 @@ int doctor(const Args &a) {
                     ready.empty() ? missing_hint.c_str() : ("ready [" + ready + "]").c_str(), c_root->c_str());
     }
     std::printf("backends:      cohere-coreml (CoreML ANE + CPU INT8 GQA, 0%% GPU, default)\n");
-    const auto reply = dictate::ipc::request(a.socket, "STATUS");
-    std::printf("daemon:        %s (%s)\n", reply ? reply->c_str() : "not running — run 'brew services start ane-dictate'",
-                a.socket.c_str());
-    const std::string ax_status =
-        dictate::format_accessibility_status(dictate::accessibility_trusted(), reply, dictate::executable_path());
+    if (reply && daemon_pid > 0) {
+        std::printf("daemon:        %s (pid %d, %s)\n", reply->c_str(), int(daemon_pid), a.socket.c_str());
+    } else {
+        std::printf("daemon:        %s (%s)\n",
+                    reply ? reply->c_str() : "not running — run 'brew services start ane-dictate'", a.socket.c_str());
+    }
+    dictate::DoctorAccessibilityContext ax_ctx{};
+    ax_ctx.process_trusted = dictate::accessibility_trusted();
+    ax_ctx.daemon_status = reply;
+    ax_ctx.cli_binary_path = cli_bin;
+    ax_ctx.daemon_binary_path = daemon_bin;
+    ax_ctx.daemon_binary_on_disk = daemon_on_disk;
+    ax_ctx.target_codesign = target_cs;
+    const std::string ax_status = dictate::format_doctor_accessibility_status(ax_ctx);
     std::printf("accessibility: %s\n", ax_status.c_str());
     return 0;
 }

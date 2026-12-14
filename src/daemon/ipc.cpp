@@ -210,7 +210,8 @@ Listener::Listener(std::string path) : fd_(stream_socket()), path_(std::move(pat
 
 Listener::~Listener() { unlink(path_.c_str()); }
 
-std::optional<std::string> request(const std::string &socket, const std::string &line) {
+namespace {
+std::optional<std::string> request_impl(const std::string &socket, const std::string &line, pid_t *out_peer_pid) {
     // One line each way: a line break would cut the request short, and the daemon reads at most max_request bytes.
     if (line.find_first_of("\r\n") != std::string::npos)
         throw std::runtime_error("request contains a line break");
@@ -222,6 +223,13 @@ std::optional<std::string> request(const std::string &socket, const std::string 
         return std::nullopt;
     if (error)
         throw std::runtime_error(socket + ": " + std::strerror(error));
+    if (out_peer_pid) {
+        pid_t peer_pid = 0;
+        socklen_t pid_len = sizeof(peer_pid);
+        if (getsockopt(fd.get(), SOL_LOCAL, LOCAL_PEERPID, &peer_pid, &pid_len) != 0 || peer_pid < 0)
+            peer_pid = 0;
+        *out_peer_pid = peer_pid;
+    }
     if (!set_timeouts(fd.get(), reply_timeout, io_timeout))
         throw system_error("setsockopt");
     const auto send_deadline =
@@ -231,6 +239,19 @@ std::optional<std::string> request(const std::string &socket, const std::string 
     if (!reply)
         throw std::runtime_error(socket + ": daemon closed the connection without a reply");
     return reply;
+}
+} // namespace
+
+std::optional<PeerReply> request_with_peer(const std::string &socket, const std::string &line) {
+    pid_t peer_pid = 0;
+    auto reply = request_impl(socket, line, &peer_pid);
+    if (!reply)
+        return std::nullopt;
+    return PeerReply{std::move(*reply), peer_pid};
+}
+
+std::optional<std::string> request(const std::string &socket, const std::string &line) {
+    return request_impl(socket, line, nullptr);
 }
 
 ClientReactor::ClientReactor(int kq_fd, int listener_fd, Handler handler, Clock::duration timeout, size_t max_line,

@@ -3,6 +3,7 @@
 
 #include <ApplicationServices/ApplicationServices.h>
 #include <atomic>
+#include <sys/types.h>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -54,6 +55,35 @@ bool accessibility_trusted();
 // As accessibility_trusted(), and when untrusted asks macOS to show its "allow in System Settings" dialog.
 bool prompt_accessibility();
 std::string executable_path();
+// Resolves the executable path of a running local process via XNU proc_pidpath (empty if unavailable).
+std::string process_executable_path(pid_t pid);
+
+struct BinaryCodeSignInfo {
+    bool valid = false;
+    bool adhoc = false;
+    std::string identifier; // e.g. "io.github.avion23.ane-dictate" or "ane-dictate"
+    std::string authority;  // e.g. "Apple Development: ..." or "ane-dictate Local Signer" (empty if ad-hoc)
+    std::string cdhash;     // 16-hex-char lowercase prefix of kSecCodeInfoUnique (8 bytes)
+};
+
+// Inspects the Mach-O static code signature at binary_path in-process via Security.framework (zero subprocesses).
+BinaryCodeSignInfo inspect_code_signature(std::string_view binary_path);
+
+// Formats the codesign diagnostic line for ane-dictate doctor, noting CLI-vs-daemon signature divergence when present.
+std::string format_codesign_status(const BinaryCodeSignInfo &target_cs,
+                                   const std::optional<BinaryCodeSignInfo> &cli_mismatch_cs = std::nullopt);
+
+struct DoctorAccessibilityContext {
+    bool process_trusted = false;
+    std::optional<std::string> daemon_status;
+    std::string cli_binary_path;
+    std::string daemon_binary_path; // empty when daemon is offline or peer PID path is unavailable
+    bool daemon_binary_on_disk = true;
+    BinaryCodeSignInfo target_codesign{};
+};
+
+std::string format_doctor_accessibility_status(const DoctorAccessibilityContext &ctx);
+
 // Formats the Accessibility status line for `ane-dictate doctor`, reconciling the running daemon's STATUS reply
 // (when available) with the calling CLI process's trust state so terminal TCC never masks daemon trust state.
 std::string format_accessibility_status(bool process_trusted, const std::optional<std::string> &daemon_status,

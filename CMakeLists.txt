@@ -117,7 +117,8 @@ target_include_directories(dictate_platform PUBLIC src)
 target_compile_options(dictate_platform PRIVATE ${strict_flags})
 target_link_libraries(dictate_platform PUBLIC dictate_core
   PRIVATE "-framework AudioToolbox" "-framework CoreAudio" "-framework AppKit" "-framework ApplicationServices"
-          "-framework Carbon" "-framework CoreFoundation" "-framework CoreGraphics" "-framework QuartzCore")
+          "-framework Carbon" "-framework CoreFoundation" "-framework CoreGraphics" "-framework QuartzCore"
+          "-framework Security")
 
 # 5. Daemon: Unix domain socket IPC + kqueue reactor + live dictation FSM.
 add_library(dictate_daemon STATIC

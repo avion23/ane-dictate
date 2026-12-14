@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace dictate;
@@ -469,6 +470,53 @@ void test_accessibility_status_report() {
     const auto s6 = format_accessibility_status(false, std::nullopt, bin);
     check(s6.find("not trusted") != std::string::npos && s6.find(bin) != std::string::npos,
           "offline + untrusted shell reports not trusted with binary path");
+
+    // 7. Live process_executable_path(getpid()) + SecStaticCode inspection on our own test Mach-O binary.
+    const std::string self_exe = executable_path();
+    const std::string pid_exe = process_executable_path(getpid());
+    check(!self_exe.empty() && pid_exe == self_exe,
+          "process_executable_path(getpid()) matches resolved executable_path()");
+    check(process_executable_path(-1).empty(), "process_executable_path(-1) returns empty cleanly");
+
+    const BinaryCodeSignInfo self_cs = inspect_code_signature(self_exe);
+    check(self_cs.valid && !self_cs.identifier.empty() && self_cs.cdhash.size() == 16,
+          "inspect_code_signature reads valid Mach-O signature, identifier, and 16-hex CDHash prefix");
+    check(!inspect_code_signature("/nonexistent/ane-dictate-missing-bin").valid,
+          "inspect_code_signature returns valid=false on missing binary");
+
+    // 8. CLI-vs-daemon binary mismatch + ad-hoc TCC drift + deleted-after-upgrade diagnostics.
+    DoctorAccessibilityContext mismatch_ctx{};
+    mismatch_ctx.process_trusted = false;
+    mismatch_ctx.daemon_status = std::string("OK idle (waiting for Accessibility)");
+    mismatch_ctx.cli_binary_path = "/tmp/ane-dictate-build/ane-dictate";
+    mismatch_ctx.daemon_binary_path = "/opt/homebrew/Cellar/ane-dictate/0.10.2/bin/ane-dictate";
+    mismatch_ctx.daemon_binary_on_disk = true;
+    mismatch_ctx.target_codesign.valid = true;
+    mismatch_ctx.target_codesign.adhoc = true;
+    mismatch_ctx.target_codesign.identifier = "ane-dictate";
+    mismatch_ctx.target_codesign.cdhash = "0123456789abcdef";
+    const std::string s_mismatch = format_doctor_accessibility_status(mismatch_ctx);
+    check(s_mismatch.find("allow /opt/homebrew/Cellar/ane-dictate/0.10.2/bin/ane-dictate") != std::string::npos &&
+              s_mismatch.find("differs from CLI /tmp/ane-dictate-build/ane-dictate") != std::string::npos &&
+              s_mismatch.find("ad-hoc signature resets TCC") != std::string::npos,
+          "untrusted mismatched daemon names the running daemon binary (not CLI) and flags ad-hoc TCC drift");
+
+    mismatch_ctx.daemon_binary_on_disk = false;
+    const std::string s_unlinked = format_doctor_accessibility_status(mismatch_ctx);
+    check(s_unlinked.find("no longer exists on disk after upgrade") != std::string::npos,
+          "unlinked Cellar daemon binary instructs operator to restart daemon");
+
+    BinaryCodeSignInfo persistent_cs{};
+    persistent_cs.valid = true;
+    persistent_cs.adhoc = false;
+    persistent_cs.identifier = "io.github.avion23.ane-dictate";
+    persistent_cs.authority = "ane-dictate Local Signer";
+    persistent_cs.cdhash = "fedcba9876543210";
+    const std::string cs_line = format_codesign_status(persistent_cs, mismatch_ctx.target_codesign);
+    check(cs_line.find("ane-dictate Local Signer") != std::string::npos &&
+              cs_line.find("id=io.github.avion23.ane-dictate") != std::string::npos &&
+              cs_line.find("[CLI binary is ad-hoc") != std::string::npos,
+          "format_codesign_status reports persistent signer and flags ad-hoc CLI divergence");
 }
 
 void test_audio_file_errors_and_safety() {

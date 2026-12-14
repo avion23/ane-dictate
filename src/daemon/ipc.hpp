@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <sys/time.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <utility>
 
@@ -68,6 +69,15 @@ class Listener {
     ~Listener();
     int fd() const { return fd_.get(); }
 };
+
+struct PeerReply {
+    std::string reply;
+    pid_t peer_pid = 0; // Kernel-verified PID of the listening AF_UNIX daemon via SOL_LOCAL/LOCAL_PEERPID (0 if unknown)
+};
+
+// Sends one request line and returns the reply line plus the listening daemon's kernel-authenticated PID, or nothing
+// if no daemon listens. Throws before connecting if line contains a line break or exceeds max_request - 1 bytes.
+std::optional<PeerReply> request_with_peer(const std::string &socket, const std::string &line);
 
 // Sends one request line and returns the reply line without its newline, or nothing if no daemon listens. Throws
 // before connecting if `line` contains a line break or is too long for the daemon to read.

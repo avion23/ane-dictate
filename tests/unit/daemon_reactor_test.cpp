@@ -304,6 +304,10 @@ int main() {
 
         const auto trace = request(sock_path, "TRACE");
         check(trace && trace->find("\"asr_eval\"") != std::string::npos, "TRACE records completed asr_eval events");
+
+        const auto peer_status = request_with_peer(sock_path, "STATUS");
+        check(peer_status && peer_status->reply.rfind("OK idle", 0) == 0 && peer_status->peer_pid == getpid(),
+              "request_with_peer resolves kernel-authenticated LOCAL_PEERPID of listening daemon");
     }
 
     // 4b. P0.1 over real serve_with_transcriber (no mock recorder): START followed by ABORT while EngineActor is
