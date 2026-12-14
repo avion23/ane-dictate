@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from ane_weights.cohere.spec import (
+    PW2_DOWN_GAUGE,
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
     cohere_ane_residual_scale,
@@ -374,3 +375,264 @@ def test_ane_q8_swiglu_down_proj_hardware_overflow_and_gauge_fix(tmp_path: Path)
     rel_l2_65k = float(np.linalg.norm(y_fix_ane_65k - y_fix_cpu_65k) / np.linalg.norm(y_fix_cpu_65k))
     assert cos_65k > 0.99999 and rel_l2_65k < 0.005
     assert float(np.quantile(np.abs(y_fix_ane_65k - y_fix_cpu_65k), 0.99)) < 0.02
+def test_pw2_down_gauge_exact_power_of_two_q8_code_invariance_and_headroom() -> None:
+    """PW2_DOWN_GAUGE = 4.0 is an exact power-of-2 FP16 gauge preserving INT8 q codes and FP16 outputs."""
+    assert PW2_DOWN_GAUGE == 4.0
+    inv = 1.0 / PW2_DOWN_GAUGE
+    assert inv == 0.25
+    assert float(np.float16(inv)) == inv
+    assert math.frexp(PW2_DOWN_GAUGE) == (0.5, 3)
+
+    rng = np.random.default_rng(20261214)
+    dw = rng.normal(0.0, 12.0, size=(24, 128)).astype(np.float32)
+    w = rng.normal(0.0, 0.05, size=(64, 128)).astype(np.float32)
+    b = rng.normal(0.0, 0.03, size=(64,)).astype(np.float32)
+    z = dw / (1.0 + np.exp(-dw))
+
+    for conv_res_scale in (2.0, 64.0):
+        y_raw_f32 = z @ (w * conv_res_scale).T + (b * conv_res_scale)
+        y_gauge_f32 = (z * np.float32(inv)) @ (w * (conv_res_scale * PW2_DOWN_GAUGE)).T + (b * conv_res_scale)
+        assert np.allclose(y_gauge_f32, y_raw_f32, rtol=1e-6, atol=1e-6)
+
+        # 1. Exact 0-ULP exponent shift & bit-identical INT8 codes on all normal FP16 tensors (|x| >= 2^-12).
+        w_norm_f16 = np.where(
+            np.abs(w * conv_res_scale) < 2.0**-12, np.float32(2.0**-11), w * conv_res_scale
+        ).astype(np.float16)
+        w_norm_g_f16 = (w_norm_f16 * np.float16(PW2_DOWN_GAUGE)).astype(np.float16)
+        assert np.array_equal(w_norm_g_f16.astype(np.float32), w_norm_f16.astype(np.float32) * PW2_DOWN_GAUGE)
+        peaks_raw = np.max(np.abs(w_norm_f16.astype(np.float32)), axis=1)
+        peaks_g = np.max(np.abs(w_norm_g_f16.astype(np.float32)), axis=1)
+        assert np.array_equal(peaks_g, peaks_raw * PW2_DOWN_GAUGE)
+        q_raw = np.clip(
+            np.rint(w_norm_f16.astype(np.float32) * (127.0 / peaks_raw[:, None])), -127, 127
+        ).astype(np.int8)
+        q_g = np.clip(
+            np.rint(w_norm_g_f16.astype(np.float32) * (127.0 / peaks_g[:, None])), -127, 127
+        ).astype(np.int8)
+        assert np.array_equal(q_g, q_raw)
+
+        # 2. Direct FP32 -> FP16 export equivalence (lifts tiny subnormal weights by 2 exponent bits).
+        z_f16 = z.astype(np.float16)
+        z_g_f16 = (z_f16 * np.float16(inv)).astype(np.float32)
+        w_raw_f16 = (w * conv_res_scale).astype(np.float16).astype(np.float32)
+        w_g_f16 = (w * (conv_res_scale * PW2_DOWN_GAUGE)).astype(np.float16).astype(np.float32)
+        b_f16 = (b * conv_res_scale).astype(np.float16).astype(np.float32)
+        assert np.allclose(
+            z_g_f16 @ w_g_f16.T + b_f16, z_f16.astype(np.float32) @ w_raw_f16.T + b_f16, rtol=1e-3, atol=1e-3
+        )
+
+    cfg_2b = CohereConfig.cohere_2b()
+    cfg_nano = CohereConfig.cohere_nano()
+    assert 0.27 * cohere_ane_residual_scale(cfg_2b) * PW2_DOWN_GAUGE < 4.0
+    assert 0.18 * cohere_ane_residual_scale(cfg_nano) * PW2_DOWN_GAUGE < 64.0
+
+
+def test_gptq_w4_calibration_threads_pw2_down_gauge_identically() -> None:
+    """run_sequential_cohere_gptq_w4 quantizes l*_pw2 in conv_res_scale * PW2_DOWN_GAUGE while bias stays unscaled."""
+    exporter = _load_cohere_exporter()
+    cfg, weights = _make_tiny_cohere_encoder(enc_hidden=32, enc_layers=2, enc_heads=4, enc_ffn=64, seed=123)
+    rng = np.random.default_rng(123)
+    conv_res_scale = cohere_ane_residual_scale(cfg)
+    h0 = (rng.normal(size=(24, 8)) @ rng.normal(size=(8, cfg.enc_hidden)) * conv_res_scale).astype(np.float32)
+
+    override_ops, override_biases, report = exporter.run_sequential_cohere_gptq_w4(
+        weights,
+        cfg,
+        initial_hidden_states=[h0],
+        q4_plan={},
+        damp_rel=1e-2,
+        block_cols=32,
+        moment_mode=exporter.GptqMomentMode.CENTERED,
+        bias_correction=True,
+    )
+    assert report["pw2_down_gauge"] == PW2_DOWN_GAUGE
+    for l_idx in range(cfg.enc_layers):
+        op = f"l{l_idx}_pw2"
+        w_orig = weights[f"encoder.layers.{l_idx}.conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden)
+        w_expected_gauge = w_orig * (conv_res_scale * PW2_DOWN_GAUGE)
+        w_q = override_ops[op].astype(np.float32)
+        norm_ratio = float(np.linalg.norm(w_q) / np.linalg.norm(w_expected_gauge))
+        assert 0.85 <= norm_ratio <= 1.15, f"{op}: norm ratio {norm_ratio:.3f} drifted from K=4 gauge"
+        b_orig = weights[f"encoder.layers.{l_idx}.conv.pointwise_conv2.bias"] * conv_res_scale
+        assert op in override_biases
+        assert np.all(np.isfinite(override_biases[op]))
+        assert float(np.linalg.norm(override_biases[op])) < 4.0 * float(np.linalg.norm(b_orig) + 1.0)
+
+
+def test_build_stage_mil_program_wires_pw2_down_gauge_in_ir() -> None:
+    """MIL IR wires dw -> silu -> mul(1/4) -> pw2, scales pw2.weight by 4, and leaves pw2.bias unscaled."""
+    if importlib.util.find_spec("coremltools") is None:
+        pytest.skip("coremltools optional extra not installed")
+    exporter = _load_cohere_exporter()
+    cfg, weights = _make_tiny_cohere_encoder(enc_hidden=32, enc_layers=2, enc_heads=4, enc_ffn=64, seed=23)
+    conv_res_scale = cohere_ane_residual_scale(cfg)
+    inv_pw2_f16 = np.float16(1.0 / PW2_DOWN_GAUGE)
+
+    mlmodel = exporter.build_stage_mil_program(
+        weights,
+        cfg,
+        layer_start=0,
+        layer_end=2,
+        t_frames=8,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+    )
+    ops_by_name = {op.name: op for op in mlmodel._mil_program.functions["main"].operations if op.name}
+
+    for l_idx in range(2):
+        dw_op = ops_by_name[f"l{l_idx}_dw"]
+        silu_op = ops_by_name[f"l{l_idx}_pw2_silu"]
+        gauge_op = ops_by_name[f"l{l_idx}_pw2_gauge"]
+        pw2_op = ops_by_name[f"l{l_idx}_pw2"]
+
+        assert silu_op.op_type == "silu"
+        assert silu_op.inputs["x"].op is dw_op
+        assert gauge_op.op_type == "mul"
+        assert gauge_op.inputs["x"].op is silu_op
+        assert gauge_op.inputs["y"].val == inv_pw2_f16
+        assert pw2_op.op_type == "conv"
+        assert pw2_op.inputs["x"].op is gauge_op
+
+        expected_w = (
+            weights[f"encoder.layers.{l_idx}.conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden)
+            * (conv_res_scale * PW2_DOWN_GAUGE)
+        ).astype(np.float16)[:, :, None, None]
+        expected_b = (weights[f"encoder.layers.{l_idx}.conv.pointwise_conv2.bias"] * conv_res_scale).astype(np.float16)
+        assert np.array_equal(pw2_op.inputs["weight"].val, expected_w)
+        assert np.array_equal(pw2_op.inputs["bias"].val, expected_b)
+
+
+def _compile_q8_conformer_pw2_block(
+    tmp_path: Path,
+    stem: str,
+    *,
+    dw_w: np.ndarray,
+    dw_b: np.ndarray,
+    w_pw2: np.ndarray,
+    b_pw2: np.ndarray,
+    gauge: float,
+    t_frames: int = 112,
+) -> tuple[Path, dict[str, object]]:
+    """Compiles a 1-block Conformer dw -> silu -> [mul(1/K)] -> Q8 pw2 MIL program to .mlmodelc."""
+    import coremltools as ct
+    from coremltools.converters.mil import Builder as mb
+    from coremltools.converters.mil.mil import types
+
+    c_dim = w_pw2.shape[0]
+    pad = dw_w.shape[-1] // 2
+    w_4d = (w_pw2 * gauge).astype(np.float16)[:, :, None, None]
+    b_1d = b_pw2.astype(np.float16)
+    inv_gauge = np.float16(1.0 / gauge)
+
+    @mb.program(
+        input_specs=[mb.TensorSpec(shape=(1, c_dim, 1, t_frames), dtype=types.fp16)],
+        opset_version=ct.target.iOS18,
+    )
+    def prog(glu):
+        dw = mb.conv(
+            x=glu,
+            weight=dw_w,
+            bias=dw_b,
+            pad_type="custom",
+            pad=[0, 0, pad, pad],
+            groups=c_dim,
+            name="l0_dw",
+        )
+        s = mb.silu(x=dw, name="l0_pw2_silu")
+        s_in = mb.mul(x=s, y=inv_gauge, name="l0_pw2_gauge") if gauge != 1.0 else s
+        return mb.conv(x=s_in, weight=w_4d, bias=b_1d, name="l0_pw2")
+
+    fp16_model = ct.convert(
+        prog,
+        convert_to="mlprogram",
+        compute_precision=ct.precision.FLOAT16,
+        minimum_deployment_target=ct.target.iOS18,
+        skip_model_load=True,
+    )
+    q8_cfg = ct.optimize.coreml.OptimizationConfig(
+        global_config=None,
+        op_name_configs={
+            "l0_pw2": ct.optimize.coreml.OpLinearQuantizerConfig(
+                mode="linear_symmetric",
+                dtype="int8",
+                granularity="per_channel",
+                weight_threshold=2048,
+            )
+        },
+    )
+    q8_model = ct.optimize.coreml.linear_quantize_weights(fp16_model, config=q8_cfg)
+    pkg = tmp_path / f"{stem}.mlpackage"
+    q8_model.save(str(pkg))
+    subprocess.run(
+        ["xcrun", "coremlcompiler", "compile", str(pkg), str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    mlmodelc = tmp_path / f"{stem}.mlmodelc"
+    exporter = _load_cohere_exporter()
+    plan_stats = exporter.inspect_compute_plan(mlmodelc)
+    return mlmodelc, plan_stats
+
+
+def test_ane_q8_pw2_hardware_dual_cliff_overflow_and_gauge_fix(tmp_path: Path) -> None:
+    """Real ANE (CPU_AND_NE) hardware proof for PW2_DOWN_GAUGE = 4.0 across both ANE Q8 cliffs."""
+    if importlib.util.find_spec("coremltools") is None:
+        pytest.skip("coremltools optional extra not installed")
+    if shutil.which("xcrun") is None:
+        pytest.skip("xcrun coremlcompiler unavailable")
+    import coremltools as ct
+
+    rng = np.random.default_rng(20261214)
+    c_dim, t_frames = 1280, 112
+    dw_w = np.zeros((c_dim, 1, 1, 9), dtype=np.float16)
+    dw_w[:, 0, 0, 4] = np.float16(1.0)
+    dw_b = np.zeros((c_dim,), dtype=np.float16)
+
+    w_pw2 = rng.normal(0.0, 0.015, size=(c_dim, c_dim)).astype(np.float32)
+    w_pw2[:64, :] = rng.uniform(0.012, 0.020, size=(64, c_dim)).astype(np.float32)
+    w_pw2[64:, 0] = np.where(np.arange(c_dim - 64) % 2 == 0, 0.003, -0.003).astype(np.float32)
+    b_pw2 = rng.normal(0.0, 0.02, size=(c_dim,)).astype(np.float32)
+
+    mlmodelc_k1, plan_k1 = _compile_q8_conformer_pw2_block(
+        tmp_path, "pw2_k1", dw_w=dw_w, dw_b=dw_b, w_pw2=w_pw2, b_pw2=b_pw2, gauge=1.0, t_frames=t_frames
+    )
+    mlmodelc_k4, plan_k4 = _compile_q8_conformer_pw2_block(
+        tmp_path, "pw2_k4", dw_w=dw_w, dw_b=dw_b, w_pw2=w_pw2, b_pw2=b_pw2, gauge=PW2_DOWN_GAUGE, t_frames=t_frames
+    )
+    for label, plan in (("K=1.0", plan_k1), ("K=4.0", plan_k4)):
+        assert int(plan["ane_ops"]) > 0, f"{label}: expected ANE ops, got {plan}"
+        assert int(plan["cpu_ops"]) == 0 and int(plan["gpu_ops"]) == 0, f"{label}: fell back off ANE: {plan}"
+
+    ane_k1 = ct.models.CompiledMLModel(str(mlmodelc_k1), compute_units=ct.ComputeUnit.CPU_AND_NE)
+    ane_k4 = ct.models.CompiledMLModel(str(mlmodelc_k4), compute_units=ct.ComputeUnit.CPU_AND_NE)
+    cpu_k4 = ct.models.CompiledMLModel(str(mlmodelc_k4), compute_units=ct.ComputeUnit.CPU_ONLY)
+
+    # Cliff 1: Single-element |z_0| = 6,144 (> 4,096 input pre-scale cliff, < 16,384 post-gauge ceiling).
+    x_single = rng.uniform(-0.5, 0.5, size=(1, c_dim, 1, t_frames)).astype(np.float16)
+    x_single[0, 0, 0, 0] = np.float16(6144.0)
+    y_k1_single = next(iter(ane_k1.predict({"glu": x_single}).values()))
+    assert int(np.sum(np.isinf(y_k1_single))) == c_dim
+    y_k4_single = next(iter(ane_k4.predict({"glu": x_single}).values())).astype(np.float32)
+    y_cpu_single = next(iter(cpu_k4.predict({"glu": x_single}).values())).astype(np.float32)
+    assert int(np.sum(np.isinf(y_k4_single))) == 0 and int(np.sum(np.isnan(y_k4_single))) == 0
+    cos_single = float(
+        np.dot(y_k4_single.ravel(), y_cpu_single.ravel())
+        / (np.linalg.norm(y_k4_single) * np.linalg.norm(y_cpu_single))
+    )
+    assert cos_single > 0.9999
+
+    # Cliff 2: Coherent multi-channel z_j = 24.0 << 4,096 (running INT8 MAC sum = 3,901,440 > 2,096,128).
+    x_mac = rng.uniform(-0.5, 0.5, size=(1, c_dim, 1, t_frames)).astype(np.float16)
+    x_mac[0, :, 0, 0] = np.float16(24.0)
+    y_k1_mac = next(iter(ane_k1.predict({"glu": x_mac}).values()))
+    assert int(np.sum(np.isinf(y_k1_mac))) >= 64
+    y_k4_mac = next(iter(ane_k4.predict({"glu": x_mac}).values())).astype(np.float32)
+    y_cpu_mac = next(iter(cpu_k4.predict({"glu": x_mac}).values())).astype(np.float32)
+    assert int(np.sum(np.isinf(y_k4_mac))) == 0 and int(np.sum(np.isnan(y_k4_mac))) == 0
+    cos_mac = float(
+        np.dot(y_k4_mac.ravel(), y_cpu_mac.ravel()) / (np.linalg.norm(y_k4_mac) * np.linalg.norm(y_cpu_mac))
+    )
+    rel_l2_mac = float(np.linalg.norm(y_k4_mac - y_cpu_mac) / np.linalg.norm(y_cpu_mac))
+    assert cos_mac > 0.9999 and rel_l2_mac < 0.015

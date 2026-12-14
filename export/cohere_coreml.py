@@ -41,6 +41,7 @@ from ane_weights.cohere.spec import (  # noqa: E402
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
     COHERE_SUPPORTED_LANGUAGES,
+    PW2_DOWN_GAUGE,
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
     PrecisionTier,
@@ -564,11 +565,11 @@ def run_sequential_cohere_gptq_w4(
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, object]]:
     """Streaming per-layer moment-native Sigma_X-GPTQ W4 solver for Cohere `W4_LUT` encoder ops.
 
-    Matches deployed ANE `res_scale`, `SWIGLU_DOWN_GAUGE`, `qk_subnormal_lift_scale`, lifted FP16 `RMSNorm`
-    epsilon, FP16-rounded biases, and peak-guarded `RMSNorm` (`enc_layers >= 48`). Strictly preserves `FP16` and
-    `Q8_CHANNEL` (`fp8 < 150`) protected ops, uses activation-ordered (`actorder=True`) column permutation and
-    uncentered second-moment `S = E[x x^T]` by default so massive-activation sink directions are protected
-    directly in `W_q` without brittle OOD static bias shifts, and bounds transient RAM to one clip + one
+    Matches deployed ANE `res_scale`, `SWIGLU_DOWN_GAUGE`, `PW2_DOWN_GAUGE`, `qk_subnormal_lift_scale`, lifted FP16
+    `RMSNorm` epsilon, FP16-rounded biases, and peak-guarded `RMSNorm` (`enc_layers >= 48`). Strictly preserves
+    `FP16` and `Q8_CHANNEL` (`fp8 < 150`) protected ops, uses activation-ordered (`actorder=True`) column
+    permutation and uncentered second-moment `S = E[x x^T]` by default so massive-activation sink directions are
+    protected directly in `W_q` without brittle OOD static bias shifts, and bounds transient RAM to one clip + one
     `[in_c, in_c]` Hessian at a time.
     """
     from ane_weights.cohere.healing import solve_moment_gptq_w4
@@ -618,10 +619,12 @@ def run_sequential_cohere_gptq_w4(
     eps_f16 = float(np.float16(max(lifted_eps, 9.536743e-7)))
     guarded = (cfg.enc_layers >= 48) if use_peak_guard is None else bool(use_peak_guard)
     inv_swiglu_gauge = np.float32(1.0 / SWIGLU_DOWN_GAUGE)
+    inv_pw2_gauge = np.float32(1.0 / PW2_DOWN_GAUGE)
     ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
     ff_down_weight_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
     att_res_scale = float(res_scale)
     conv_res_scale = float(res_scale)
+    pw2_weight_scale = conv_res_scale * float(PW2_DOWN_GAUGE)
     inv_sqrt_d = 1.0 / math.sqrt(cfg.enc_head_dim)
 
     override_linear_ops: dict[str, np.ndarray] = {}
@@ -842,11 +845,11 @@ def run_sequential_cohere_gptq_w4(
             dw_out = np.broadcast_to(dw_b64[None, :], (t_len, cfg.enc_hidden)).copy()
             for tap in range(k_sz):
                 dw_out += padded[tap : tap + t_len] * dw_w64[:, 0, tap][None, :]
-            z_act = _silu_np(dw_out)
+            z_act = _silu_np(dw_out) * inv_pw2_gauge
             if hess_pw2 is not None:
                 hess_pw2.update(z_act)
             z_clips.append(z_act)
-        pw2_w = weights[p + "conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden) * conv_res_scale
+        pw2_w = weights[p + "conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden) * pw2_weight_scale
         pw2_b = weights[p + "conv.pointwise_conv2.bias"] * conv_res_scale
         w_pw2_q, b_pw2_q = _solve_op(op_pw2, pw2_w, pw2_b, hess_pw2)
         del hess_pw2
@@ -878,6 +881,7 @@ def run_sequential_cohere_gptq_w4(
         "used_peak_guard": guarded,
         "res_scale": float(res_scale),
         "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
+        "pw2_down_gauge": float(PW2_DOWN_GAUGE),
         "eps_f16": float(eps_f16),
         "mean_mse_gptq": mean_mse_gptq,
         "mean_mse_rtn": mean_mse_rtn,
@@ -915,6 +919,9 @@ def build_stage_mil_program(
     (`4096 * 16 = 65,536 -> FP16 Inf`), any individual activation `|x_j| >= 4096.0` (`2^12`) poisons every
     output channel with `q[i, j] != 0` to `+-Inf` even when `fp8_scales` underestimates peak spikes; this gauge
     keeps `|mid| <= 4094` up to `|silu(g) * u| <= 65,504` (`FP16_MAX`) with zero FP16 mantissa rounding.
+    Likewise applies `PW2_DOWN_GAUGE` (`4.0`, `inv = 0.25 = 2^-2`) to Conformer `conv.pointwise_conv2` (`pw2`):
+    `silu(dw)` is scaled by `1 / 4` and `pointwise_conv2.weight` by `conv_res_scale * 4` (bias at
+    `conv_res_scale`), lifting both ANE Q8 input pre-scale and running INT8 MAC headroom on unprofiled `pw2` by `4x`.
     """
     import coremltools as ct
     from coremltools.converters.mil import Builder as mb
@@ -924,10 +931,12 @@ def build_stage_mil_program(
     eps_f16 = np.float16(max(lifted_eps, 9.536743e-7))
     inv_sqrt_d = np.float16(1.0 / math.sqrt(cfg.enc_head_dim))
     inv_swiglu_gauge = np.float16(1.0 / SWIGLU_DOWN_GAUGE)
+    inv_pw2_gauge = np.float16(1.0 / PW2_DOWN_GAUGE)
     ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
     ff_down_weight_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
     att_res_scale = float(res_scale)
     conv_res_scale = float(res_scale)
+    pw2_weight_scale = conv_res_scale * float(PW2_DOWN_GAUGE)
     cos_tbl, sin_tbl = rope_cos_sin_tables(t_frames, cfg.enc_head_dim, cfg.rope_theta)
     half_d = cfg.enc_head_dim // 2
 
@@ -1134,9 +1143,13 @@ def build_stage_mil_program(
                 groups=cfg.enc_hidden,
                 name=f"l{l_idx}_dw",
             )
+            pw2_silu = mb.silu(x=dw, name=f"l{l_idx}_pw2_silu")
+            pw2_in = mb.mul(x=pw2_silu, y=inv_pw2_gauge, name=f"l{l_idx}_pw2_gauge")
             pw2 = mb.conv(
-                x=mb.silu(x=dw),
-                weight=resolve_weight_4d(f"l{l_idx}_pw2", weights[p + "conv.pointwise_conv2.weight"] * conv_res_scale),
+                x=pw2_in,
+                weight=resolve_weight_4d(
+                    f"l{l_idx}_pw2", weights[p + "conv.pointwise_conv2.weight"] * pw2_weight_scale
+                ),
                 bias=resolve_bias_1d(f"l{l_idx}_pw2", weights[p + "conv.pointwise_conv2.bias"] * conv_res_scale),
                 name=f"l{l_idx}_pw2",
             )
@@ -1810,6 +1823,7 @@ def export_cohere_bundle(
         "cpu_head_bytes": cpu_head_bytes,
         "ane_residual_scale": cohere_ane_residual_scale(cfg),
         "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
+        "pw2_down_gauge": float(PW2_DOWN_GAUGE),
         "fp8_scales_loaded": len(fp8_scales),
         "unprofiled_fp8_ops": unprofiled_fp8_ops,
         "q4_protected_ops": {op: f"{tier.value}:{reason}" for op, (tier, reason) in q4_plan.items()},

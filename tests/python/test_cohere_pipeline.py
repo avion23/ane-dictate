@@ -78,6 +78,7 @@ def _make_synthetic_cohere_bundle(
     use_disallowed_producer: str | None = None,
     write_fp8_scales: bool = True,
     omit_swiglu_gauge: bool = False,
+    omit_pw2_gauge: bool = False,
 ) -> Path:
     """Creates a minimal, structurally authentic Cohere Nano-style `.mlmodelc` + `cpu_head_v2` bundle on disk."""
     rng = np.random.default_rng(20261211)
@@ -321,6 +322,25 @@ def _make_synthetic_cohere_bundle(
         for l_idx in range(cfg.enc_layers):
             for site in ("n1", "na", "nc", "n2"):
                 emit_rmsnorm(f"l{l_idx}_{site}", "x")
+            if quantize_dw and l_idx == 0:
+                lines.append(
+                    f"        tensor<fp16, [16, 1, 1, 5]> l{l_idx}_dw_w = constexpr_blockwise_shift_scale("
+                    f"data = tensor<int8, [16, 16, 1, 1]>"
+                    f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[2]}))), '
+                    f"scale = tensor<fp16, [16, 1, 1, 1]>"
+                    f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[3]}))))'
+                    f'[name = string("l{l_idx}_dw_w")];'
+                )
+            else:
+                lines.append(
+                    f'        tensor<fp16, [16, 1, 1, 5]> l{l_idx}_dw_w = const()[name = string("l{l_idx}_dw_w"), '
+                    f'val = tensor<fp16, [16, 1, 1, 5]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[6]})))];'
+                )
+            lines.append(
+                f"        tensor<fp16, [1, 16, 1, {cap}]> l{l_idx}_dw = "
+                f'conv(weight = l{l_idx}_dw_w, x = x)[name = string("l{l_idx}_dw")];'
+            )
+
             for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
                 op_name = f"l{l_idx}_{suffix}"
                 tier = overrides.get(op_name, default_tier)
@@ -374,31 +394,27 @@ def _make_synthetic_cohere_bundle(
                         f'[name = string("l{l_idx}_{ff_tag}_mid")];'
                     )
                     conv_in_var = f"l{l_idx}_{ff_tag}_mid"
+                elif not omit_pw2_gauge and suffix == "pw2":
+                    lines.append(
+                        f"        tensor<fp16, [1, 16, 1, {cap}]> l{l_idx}_pw2_silu = "
+                        f'silu(x = l{l_idx}_dw)[name = string("l{l_idx}_pw2_silu")];'
+                    )
+                    lines.append(
+                        f'        fp16 l{l_idx}_pw2_gauge_y = '
+                        f'const()[name = string("l{l_idx}_pw2_gauge_y"), val = fp16(0.25)];'
+                    )
+                    lines.append(
+                        f"        tensor<fp16, [1, 16, 1, {cap}]> l{l_idx}_pw2_gauge = "
+                        f"mul(x = l{l_idx}_pw2_silu, y = l{l_idx}_pw2_gauge_y)"
+                        f'[name = string("l{l_idx}_pw2_gauge")];'
+                    )
+                    conv_in_var = f"l{l_idx}_pw2_gauge"
                 else:
                     conv_in_var = "x"
                 lines.append(
                     f"        tensor<fp16, [1, 16, 1, {cap}]> {op_name} = "
                     f'conv(weight = {op_name}_w, x = {conv_in_var})[name = string("{op_name}")];'
                 )
-
-            if quantize_dw and l_idx == 0:
-                lines.append(
-                    f"        tensor<fp16, [16, 1, 1, 5]> l{l_idx}_dw_w = constexpr_blockwise_shift_scale("
-                    f"data = tensor<int8, [16, 16, 1, 1]>"
-                    f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[2]}))), '
-                    f"scale = tensor<fp16, [16, 1, 1, 1]>"
-                    f'(BLOBFILE(path = string("{bf}"), offset = uint64({offs[3]}))))'
-                    f'[name = string("l{l_idx}_dw_w")];'
-                )
-            else:
-                lines.append(
-                    f'        tensor<fp16, [16, 1, 1, 5]> l{l_idx}_dw_w = const()[name = string("l{l_idx}_dw_w"), '
-                    f'val = tensor<fp16, [16, 1, 1, 5]>(BLOBFILE(path = string("{bf}"), offset = uint64({offs[6]})))];'
-                )
-            lines.append(
-                f"        tensor<fp16, [1, 16, 1, {cap}]> l{l_idx}_dw = "
-                f'conv(weight = l{l_idx}_dw_w, x = x)[name = string("l{l_idx}_dw")];'
-            )
 
             mask_var = "x" if (drop_attn_mask and l_idx == 0) else "attn_mask"
             lines.append(
@@ -1068,3 +1084,51 @@ def test_jetsam_requires_positive_measured_bytes_and_known_precision() -> None:
         with pytest.raises(ValueError):
             validate_bundle_jetsam_budget(CohereConfig.cohere_nano(), precision=prec, cpu_head_bytes=size,
                                           stage_bytes_by_bucket=stages)
+
+
+def test_verify_cohere_bundle_enforces_pw2_down_gauge_chain(tmp_path: Path) -> None:
+    """verify_cohere_bundle enforces l{i}_dw -> l{i}_pw2_silu -> l{i}_pw2_gauge (* 0.25) -> l{i}_pw2."""
+    b_ok = _make_synthetic_cohere_bundle(tmp_path / "pw2_ok", precision="q8", buckets=(16,))
+    rep_ok = verify_cohere_bundle(b_ok, verify_sha256=True)
+    assert rep_ok["stages"]["encoder_t16.mlmodelc"]["pw2_gauged_ops"] == 2
+
+    b_no_pw2 = _make_synthetic_cohere_bundle(
+        tmp_path / "pw2_missing", precision="q8", buckets=(16,), omit_pw2_gauge=True
+    )
+    with pytest.raises(ValueError, match="Conformer l0_pw2 missing input gauge"):
+        verify_cohere_bundle(b_no_pw2, verify_sha256=False)
+    rep_legacy = verify_cohere_bundle(b_no_pw2, allow_legacy_ungauged=True, verify_sha256=False)
+    assert rep_legacy["passed"] is True
+    assert rep_legacy["stages"]["encoder_t16.mlmodelc"]["pw2_gauged_ops"] == 0
+
+    mil_path = b_ok / "encoder_t16.mlmodelc" / "model.mil"
+    orig_mil = mil_path.read_text(encoding="utf-8")
+    for tampered, expected_err in (
+        (
+            orig_mil.replace(
+                'string("l0_pw2_gauge_y"), val = fp16(0.25)', 'string("l0_pw2_gauge_y"), val = fp16(0.5)', 1
+            ),
+            "l0_pw2_gauge input gauge=0.5, expected 0.25",
+        ),
+        (
+            orig_mil.replace(
+                "conv(weight = l0_pw2_w, x = l0_pw2_gauge)", "conv(weight = l0_pw2_w, x = l0_pw2_silu)", 1
+            ),
+            "l0_pw2 does not consume l0_pw2_gauge",
+        ),
+        (
+            orig_mil.replace("silu(x = l0_dw)", "silu(x = x)", 1),
+            "l0_pw2_silu does not consume l0_dw",
+        ),
+    ):
+        assert tampered != orig_mil
+        mil_path.write_text(tampered, encoding="utf-8")
+        with pytest.raises(ValueError, match=expected_err):
+            verify_cohere_bundle(b_ok, verify_sha256=False)
+    # Partial gauge chain (l0_pw2_silu present without l0_pw2_gauge) fails even under allow_legacy_ungauged=True.
+    partial_mil = orig_mil.replace('name = string("l0_pw2_gauge")', 'name = string("l0_pw2_dropped")', 1)
+    assert partial_mil != orig_mil
+    mil_path.write_text(partial_mil, encoding="utf-8")
+    with pytest.raises(ValueError, match="partial gauge chain"):
+        verify_cohere_bundle(b_ok, allow_legacy_ungauged=True, verify_sha256=False)
+    mil_path.write_text(orig_mil, encoding="utf-8")

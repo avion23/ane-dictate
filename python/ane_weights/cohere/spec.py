@@ -77,6 +77,15 @@ COHERE_QK_MAX_LIFT: float = 16.0
 # `SWIGLU_DOWN_GAUGE` (leaving `down_proj.bias` unchanged). Keeps `|mid| <= 4094` below ANE's `|x_j| < 4096`
 # INT8 input cliff for `|silu(g) * u| <= 65,504` (`FP16_MAX`) and avoids intermediate FP16 overflow up to `1,048,064`.
 SWIGLU_DOWN_GAUGE: float = 16.0
+# Exact power-of-two Conformer `conv.pointwise_conv2` (`pw2`) gauge (`1 / 4 = 0.25 = 2^-2`, zero FP16
+# mantissa rounding for normal `|z| >= 2^-12`): upstream `fp8_scales.safetensors` omits `pw2`, so `pw2`
+# runs in ANE Q8 INT8 across all layers of `q8` bundles and boundary/kurtosis-protected layers of `q4`
+# bundles. Scaling `silu(dw)` by `1 / PW2_DOWN_GAUGE` and `pointwise_conv2.weight` by
+# `conv_res_scale * PW2_DOWN_GAUGE` (leaving bias at `conv_res_scale`) preserves symmetric INT8 codes `q`
+# (`s'_c = 4 * s_c`, max `|W'_pw2| = 45.5` on Nano and `2.16` on 2.0B << `65,504`) while lifting both
+# ANE's `|x_j| < 4096` input pre-scale cliff (`-> 16,384`) and ANE's running INT8 MAC accumulator
+# envelope (`|q @ z'| = |q @ z| / 4`, `fp8 < 150 -> 600`) by `4x`.
+PW2_DOWN_GAUGE: float = 4.0
 
 
 class TranscriptMode(StrEnum):

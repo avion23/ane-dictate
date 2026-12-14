@@ -49,6 +49,7 @@ from ane_weights.cohere.spec import (
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
     COHERE_SUPPORTED_LANGUAGES,
+    PW2_DOWN_GAUGE,
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
     PrecisionTier,
@@ -628,6 +629,7 @@ def _audit_cohere_mlmodelc_stage(
     _, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     expected_eps = float(np.float16(max(lifted_eps, 9.536743e-7)))
     expected_inv_gauge = float(np.float16(1.0 / SWIGLU_DOWN_GAUGE))
+    expected_inv_pw2_gauge = float(np.float16(1.0 / PW2_DOWN_GAUGE))
     expect_peak_guard = cfg.enc_layers >= 48
 
     op_tiers: dict[str, PrecisionTier] = {}
@@ -636,6 +638,7 @@ def _audit_cohere_mlmodelc_stage(
     peak_guarded_rms_norms = 0
     total_rms_norms = 0
     swiglu_gauged_ops = 0
+    pw2_gauged_ops = 0
 
     with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         records = index_milblob_v2(mm, blob_path)
@@ -819,6 +822,49 @@ def _audit_cohere_mlmodelc_stage(
                 )
             check_blob(mil_blob_args(vars_by_name[dw_w_var][3]), "val", f"{dw_name}.weight", ("fp16",))
 
+            # Verify Conformer pw2 intermediate gauge (`dw` -> `pw2_silu` -> `pw2_gauge (* 1/4)` -> `pw2`).
+            ps_name = f"l{l_idx}_pw2_silu"
+            pg_name = f"l{l_idx}_pw2_gauge"
+            pw2_name = f"l{l_idx}_pw2"
+            has_ps = ps_name in ops_by_name
+            has_pg = pg_name in ops_by_name
+            if has_ps != has_pg:
+                raise ValueError(
+                    f"{mlmodelc_dir.name}: Conformer {pw2_name} has partial gauge chain "
+                    f"({ps_name}={has_ps}, {pg_name}={has_pg})"
+                )
+            if not has_pg:
+                if not allow_legacy_ungauged:
+                    raise ValueError(
+                        f"{mlmodelc_dir.name}: Conformer {pw2_name} missing input gauge {ps_name}/{pg_name} "
+                        "(pass --allow-legacy-ungauged to permit legacy ungauged bundles)"
+                    )
+            else:
+                if ops_by_name[ps_name][0] != "silu":
+                    raise ValueError(f"{mlmodelc_dir.name}: {ps_name} must be silu, got {ops_by_name[ps_name][0]!r}")
+                if ops_by_name[pg_name][0] != "mul":
+                    raise ValueError(f"{mlmodelc_dir.name}: {pg_name} must be mul, got {ops_by_name[pg_name][0]!r}")
+                ps_args = mil_arg_vars(ops_by_name[ps_name][2])
+                if ps_args.get("x") != ops_by_name[dw_name][1]:
+                    raise ValueError(f"{mlmodelc_dir.name}: {ps_name} does not consume {dw_name}")
+                pg_args = mil_arg_vars(ops_by_name[pg_name][2])
+                pg_scale: float | None = None
+                for arg_k in ("y", "x"):
+                    cand_v = pg_args.get(arg_k)
+                    if cand_v in vars_by_name and vars_by_name[cand_v][0] == "const":
+                        pg_scale = check_scalar_const(cand_v, f"{pg_name}.{arg_k}")
+                        break
+                if pg_scale is None or abs(pg_scale - expected_inv_pw2_gauge) > 1e-7:
+                    raise ValueError(
+                        f"{mlmodelc_dir.name}: {pg_name} input gauge={pg_scale}, expected {expected_inv_pw2_gauge:g}"
+                    )
+                if ops_by_name[ps_name][1] not in (pg_args.get("x"), pg_args.get("y")):
+                    raise ValueError(f"{mlmodelc_dir.name}: {pg_name} does not consume {ps_name}")
+                pw2_args = mil_arg_vars(ops_by_name[pw2_name][2])
+                if pw2_args.get("x") != ops_by_name[pg_name][1]:
+                    raise ValueError(f"{mlmodelc_dir.name}: {pw2_name} does not consume {pg_name}")
+                pw2_gauged_ops += 1
+
             # Masked attention law: attn_mask add precedes softmax.
             scores_name = f"l{l_idx}_scores"
             probs_name = f"l{l_idx}_probs"
@@ -868,6 +914,7 @@ def _audit_cohere_mlmodelc_stage(
         "rms_norms_checked": total_rms_norms,
         "peak_guarded_rms_norms": peak_guarded_rms_norms,
         "swiglu_gauged_ops": swiglu_gauged_ops,
+        "pw2_gauged_ops": pw2_gauged_ops,
         "tier_counts": tier_counts,
         "op_tiers": op_tiers,
     }
@@ -1727,7 +1774,7 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
     p_ver.add_argument(
         "--allow-legacy-ungauged",
         action="store_true",
-        help="Explicitly permit auditing legacy bundles built without SwiGLU down input gauges.",
+        help="Explicitly permit auditing legacy bundles built without SwiGLU down / Conformer pw2 input gauges.",
     )
     p_ver.add_argument(
         "--verify-sha256",
