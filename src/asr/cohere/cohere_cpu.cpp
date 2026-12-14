@@ -1,6 +1,8 @@
 #include "asr/cohere/cohere_cpu.hpp"
 
+#include "ane/safetensors.hpp"
 #include "asr/dsp_frontend.hpp"
+#include "core/json.hpp"
 #include "core/stream.hpp"
 #include "core/transcript.hpp"
 
@@ -34,7 +36,6 @@ namespace {
 constexpr int feat_dim = sub_channels * sub_freq; // 4096
 constexpr int conv0_block = 16;
 constexpr int conv0_tile_h2 = 56;
-constexpr size_t max_safetensors_header_bytes = 16ULL << 20;
 static_assert(mels == dsp::mel_bands && n_fft == dsp::mel_n_fft && hop == dsp::mel_hop && bins == dsp::mel_bins);
 
 inline size_t align_up_32(size_t n) noexcept { return (n + 31u) & ~size_t(31u); }
@@ -180,248 +181,9 @@ void out_proj_f16_lane_cohere(void *ctx, size_t lane) {
     }
 }
 
-int hex_nibble(char ch) noexcept {
-    if (ch >= '0' && ch <= '9')
-        return ch - '0';
-    if (ch >= 'a' && ch <= 'f')
-        return 10 + (ch - 'a');
-    if (ch >= 'A' && ch <= 'F')
-        return 10 + (ch - 'A');
-    return -1;
-}
-
-// Strict zero-dependency JSON cursor shared by safetensors header parsing and cohere_vocab.json.
-class JsonCursor {
-    std::string_view src_;
-    const char *origin_;
-    size_t pos_ = 0;
-
-    [[noreturn]] void fail(const std::string &msg) const {
-        throw std::runtime_error(std::string(origin_) + ": " + msg);
-    }
-
-    void skip_ws() {
-        while (pos_ < src_.size() &&
-               (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\n' || src_[pos_] == '\r'))
-            ++pos_;
-    }
-
-    char peek() {
-        skip_ws();
-        if (pos_ >= src_.size())
-            fail("unexpected end of JSON");
-        return src_[pos_];
-    }
-
-    uint32_t read_hex4() {
-        if (pos_ + 4 > src_.size())
-            fail("truncated \\u escape");
-        uint32_t cp = 0;
-        for (int k = 0; k < 4; ++k) {
-            const int nib = hex_nibble(src_[pos_++]);
-            if (nib < 0)
-                fail("invalid hex digit in \\u escape");
-            cp = (cp << 4) | uint32_t(nib);
-        }
-        return cp;
-    }
-
-    static void append_utf8(std::string &out, uint32_t cp) {
-        if (cp < 0x80) {
-            out += char(cp);
-        } else if (cp < 0x800) {
-            out += char(0xC0 | (cp >> 6));
-            out += char(0x80 | (cp & 0x3F));
-        } else if (cp < 0x10000) {
-            out += char(0xE0 | (cp >> 12));
-            out += char(0x80 | ((cp >> 6) & 0x3F));
-            out += char(0x80 | (cp & 0x3F));
-        } else {
-            out += char(0xF0 | (cp >> 18));
-            out += char(0x80 | ((cp >> 12) & 0x3F));
-            out += char(0x80 | ((cp >> 6) & 0x3F));
-            out += char(0x80 | (cp & 0x3F));
-        }
-    }
-
-  public:
-    JsonCursor(std::string_view src, const char *origin) : src_(src), origin_(origin) {}
-
-    bool try_consume(char ch) {
-        skip_ws();
-        if (pos_ < src_.size() && src_[pos_] == ch) {
-            ++pos_;
-            return true;
-        }
-        return false;
-    }
-
-    void expect(char ch) {
-        if (peek() != ch)
-            fail(std::string("expected '") + ch + "'");
-        ++pos_;
-    }
-
-    std::string read_string() {
-        expect('"');
-        std::string out;
-        while (pos_ < src_.size()) {
-            const char ch = src_[pos_++];
-            if (ch == '"')
-                return out;
-            if (static_cast<unsigned char>(ch) < 0x20u)
-                fail("unescaped control character in string");
-            if (ch == '\\') {
-                if (pos_ >= src_.size())
-                    fail("truncated string escape");
-                const char esc = src_[pos_++];
-                switch (esc) {
-                case '"':
-                case '\\':
-                case '/':
-                    out += esc;
-                    break;
-                case 'b':
-                    out += '\b';
-                    break;
-                case 'f':
-                    out += '\f';
-                    break;
-                case 'n':
-                    out += '\n';
-                    break;
-                case 'r':
-                    out += '\r';
-                    break;
-                case 't':
-                    out += '\t';
-                    break;
-                case 'u': {
-                    uint32_t cp = read_hex4();
-                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                        if (pos_ + 6 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u')
-                            fail("unpaired high UTF-16 surrogate in \\u escape");
-                        pos_ += 2;
-                        const uint32_t lo = read_hex4();
-                        if (lo < 0xDC00u || lo > 0xDFFFu)
-                            fail("invalid low UTF-16 surrogate in \\u escape");
-                        cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
-                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
-                        fail("unexpected low UTF-16 surrogate in \\u escape");
-                    }
-                    append_utf8(out, cp);
-                    break;
-                }
-                default:
-                    fail("invalid string escape");
-                }
-            } else {
-                out += ch;
-            }
-        }
-        fail("unterminated string");
-    }
-
-    uint64_t read_u64() {
-        skip_ws();
-        if (pos_ >= src_.size() || src_[pos_] < '0' || src_[pos_] > '9')
-            fail("expected unsigned integer");
-        uint64_t v = 0;
-        while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') {
-            const uint64_t d = uint64_t(src_[pos_++] - '0');
-            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10)
-                fail("integer overflow");
-            v = v * 10 + d;
-        }
-        return v;
-    }
-
-    double read_number() {
-        skip_ws();
-        const size_t start = pos_;
-        if (pos_ < src_.size() && (src_[pos_] == '-' || src_[pos_] == '+'))
-            ++pos_;
-        while (pos_ < src_.size() &&
-               (std::isdigit(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '.' || src_[pos_] == 'e' ||
-                src_[pos_] == 'E' || src_[pos_] == '+' || src_[pos_] == '-'))
-            ++pos_;
-        if (pos_ == start)
-            fail("expected number");
-        const std::string token(src_.substr(start, pos_ - start));
-        char *end_ptr = nullptr;
-        const double val = std::strtod(token.c_str(), &end_ptr);
-        if (!end_ptr || *end_ptr != '\0' || !std::isfinite(val))
-            fail("invalid number");
-        return val;
-    }
-
-    int read_int() { return int(std::llround(read_number())); }
-
-    void skip_value(int depth = 0) {
-        if (depth > 32)
-            fail("JSON nesting too deep");
-        const char ch = peek();
-        if (ch == '"') {
-            (void)read_string();
-        } else if (ch == '{') {
-            ++pos_;
-            if (try_consume('}'))
-                return;
-            for (;;) {
-                (void)read_string();
-                expect(':');
-                skip_value(depth + 1);
-                if (try_consume('}'))
-                    return;
-                expect(',');
-            }
-        } else if (ch == '[') {
-            ++pos_;
-            if (try_consume(']'))
-                return;
-            for (;;) {
-                skip_value(depth + 1);
-                if (try_consume(']'))
-                    return;
-                expect(',');
-            }
-        } else if (src_.compare(pos_, 4, "true") == 0) {
-            pos_ += 4;
-        } else if (src_.compare(pos_, 5, "false") == 0) {
-            pos_ += 5;
-        } else if (src_.compare(pos_, 4, "null") == 0) {
-            pos_ += 4;
-        } else if (ch == '-' || (ch >= '0' && ch <= '9')) {
-            (void)read_number();
-        } else {
-            fail("invalid JSON value");
-        }
-    }
-
-    void expect_eof() {
-        skip_ws();
-        if (pos_ != src_.size())
-            fail("trailing bytes after JSON");
-    }
-};
-
-// Strict zero-copy safetensors reader over a read-only MappedFile.
+// Strict zero-copy safetensors reader over a read-only MappedFile, sharing ane_io::parse_safetensors_header.
 class MappedSafetensors {
-    struct Entry {
-        std::string dtype;
-        std::vector<int64_t> shape;
-        size_t begin = 0, end = 0;
-    };
-
-    static size_t checked_elems(const std::vector<int64_t> &shape, const std::string &path, const std::string &name) {
-        size_t elems = 1;
-        for (const int64_t d : shape) {
-            if (d < 0 || (d > 0 && elems > std::numeric_limits<size_t>::max() / size_t(d)))
-                throw std::runtime_error(path + ": invalid shape for " + name);
-            elems *= size_t(d);
-        }
-        return elems;
-    }
+    using Entry = ane_io::SafetensorsEntry;
 
     std::unordered_map<std::string, Entry>::iterator find_checked(const std::string &name,
                                                                   const std::vector<int64_t> &shape,
@@ -435,7 +197,7 @@ class MappedSafetensors {
             throw std::runtime_error(path_ + ": " + name + " has unexpected shape");
         if (expected_dtype && e.dtype != expected_dtype)
             throw std::runtime_error(path_ + ": " + name + " is not " + expected_dtype + " (got " + e.dtype + ")");
-        elems_out = checked_elems(shape, path_, name);
+        elems_out = ane_io::safetensors_elem_count(shape, path_, name);
         if (elem_bytes > 0 &&
             (elems_out > std::numeric_limits<size_t>::max() / elem_bytes || (e.end - e.begin) != elems_out * elem_bytes))
             throw std::runtime_error(path_ + ": byte size mismatch for " + name);
@@ -472,75 +234,13 @@ class MappedSafetensors {
         const size_t fsize = file_->size();
         uint64_t header_len = 0;
         std::memcpy(&header_len, base, sizeof(header_len));
-        if (header_len == 0 || header_len > max_safetensors_header_bytes || header_len > fsize - 8)
+        if (header_len == 0 || header_len > ane_io::max_safetensors_header_bytes || header_len > fsize - 8)
             throw std::runtime_error(path_ + ": invalid safetensors header length");
         data_offset_ = 8 + size_t(header_len);
         const size_t data_bytes = fsize - data_offset_;
 
         const std::string_view hdr(reinterpret_cast<const char *>(base + 8), size_t(header_len));
-        JsonCursor jp(hdr, "safetensors");
-        jp.expect('{');
-        if (!jp.try_consume('}')) {
-            for (;;) {
-                const std::string key = jp.read_string();
-                jp.expect(':');
-                if (key == "__metadata__") {
-                    jp.skip_value();
-                } else {
-                    Entry e{};
-                    bool has_dtype = false, has_shape = false, has_offsets = false;
-                    jp.expect('{');
-                    if (!jp.try_consume('}')) {
-                        for (;;) {
-                            const std::string field = jp.read_string();
-                            jp.expect(':');
-                            if (field == "dtype") {
-                                e.dtype = jp.read_string();
-                                has_dtype = true;
-                            } else if (field == "shape") {
-                                jp.expect('[');
-                                if (!jp.try_consume(']')) {
-                                    for (;;) {
-                                        const uint64_t dim = jp.read_u64();
-                                        if (dim > uint64_t(std::numeric_limits<int64_t>::max()))
-                                            throw std::runtime_error(path_ + ": shape dimension overflow");
-                                        e.shape.push_back(int64_t(dim));
-                                        if (jp.try_consume(']'))
-                                            break;
-                                        jp.expect(',');
-                                    }
-                                }
-                                has_shape = true;
-                            } else if (field == "data_offsets") {
-                                jp.expect('[');
-                                const uint64_t b = jp.read_u64();
-                                jp.expect(',');
-                                const uint64_t end = jp.read_u64();
-                                jp.expect(']');
-                                if (b > end || end > data_bytes)
-                                    throw std::runtime_error(path_ + ": tensor " + key + " offsets out of range");
-                                e.begin = size_t(b);
-                                e.end = size_t(end);
-                                has_offsets = true;
-                            } else {
-                                jp.skip_value();
-                            }
-                            if (jp.try_consume('}'))
-                                break;
-                            jp.expect(',');
-                        }
-                    }
-                    if (!has_dtype || !has_shape || !has_offsets)
-                        throw std::runtime_error(path_ + ": incomplete metadata for " + key);
-                    if (!entries_.emplace(key, std::move(e)).second)
-                        throw std::runtime_error(path_ + ": duplicate tensor " + key);
-                }
-                if (jp.try_consume('}'))
-                    break;
-                jp.expect(',');
-            }
-        }
-        jp.expect_eof();
+        entries_ = ane_io::parse_safetensors_header(hdr, data_bytes, path_);
     }
 
     bool contains(const std::string &name) const { return entries_.find(name) != entries_.end(); }
@@ -653,7 +353,7 @@ class MappedSafetensors {
 int parse_hex_byte(std::string_view piece) {
     if (piece.size() != 6 || piece.substr(0, 3) != "<0x" || piece[5] != '>')
         return -1;
-    const int hi = hex_nibble(piece[3]), lo = hex_nibble(piece[4]);
+    const int hi = json_hex_nibble(piece[3]), lo = json_hex_nibble(piece[4]);
     return (hi >= 0 && lo >= 0) ? ((hi << 4) | lo) : -1;
 }
 
@@ -1471,7 +1171,7 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
     if (!in)
         throw std::runtime_error("cohere: cannot open " + json_path);
     const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    JsonCursor r(raw, "cohere_vocab.json");
+    JsonReader r(raw, json_path);
     CohereVocab voc{};
     std::vector<int> special_list;
 
@@ -1501,9 +1201,9 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
             else if (key == "dec_vocab")
                 voc.dec_vocab = r.read_int();
             else if (key == "rms_norm_eps")
-                voc.rms_norm_eps = float(r.read_number());
+                voc.rms_norm_eps = float(r.read_double());
             else if (key == "rope_theta")
-                voc.rope_theta = float(r.read_number());
+                voc.rope_theta = float(r.read_double());
             else if (key == "eos_id")
                 voc.eos_id = r.read_int();
             else if (key == "nospeech_id")
@@ -1550,6 +1250,7 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
             r.expect(',');
         }
     }
+    r.expect_eof();
 
     if (voc.dec_vocab <= 0 || voc.dec_vocab > 65536 || int(voc.raw_pieces.size()) != voc.dec_vocab)
         throw std::runtime_error("cohere: invalid pieces count in " + json_path);

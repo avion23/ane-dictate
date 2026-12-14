@@ -1,5 +1,6 @@
 #include "ane/fp16.hpp"
 #include "ane/safetensors.hpp"
+#include "core/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -327,7 +328,57 @@ void test_f16_rounding_mode_and_exhaustive_roundtrip() {
 }
 } // namespace
 
+void test_json_reader_strictness() {
+    {
+        dictate::JsonReader r(
+            R"({"neg":-2147483648,"pos":2147483647,"eps":1e-5,"str":"a\/b\n\uD83D\uDE80","skip":[true,false,null,-0.25]})",
+            "json_test");
+        r.expect('{');
+        check(r.read_string() == "neg", "key neg");
+        r.expect(':');
+        check(r.read_int() == std::numeric_limits<int>::min(), "INT_MIN parses without UB");
+        r.expect(',');
+        check(r.read_string() == "pos", "key pos");
+        r.expect(':');
+        check(r.read_int() == std::numeric_limits<int>::max(), "INT_MAX parses cleanly");
+        r.expect(',');
+        check(r.read_string() == "eps", "key eps");
+        r.expect(':');
+        check(std::fabs(r.read_double() - 1e-5) < 1e-12, "scientific double");
+        r.expect(',');
+        check(r.read_string() == "str", "key str");
+        r.expect(':');
+        check(r.read_string() == "a/b\n\xF0\x9F\x9A\x80", "escaped slash, newline, and surrogate pair");
+        r.expect(',');
+        check(r.read_string() == "skip", "key skip");
+        r.expect(':');
+        r.skip_value();
+        r.expect('}');
+        r.expect_eof();
+    }
+    for (const std::string_view bad : {
+             std::string_view("01"),
+             std::string_view("+1"),
+             std::string_view("1.5"),
+             std::string_view("2147483648"),
+             std::string_view("-2147483649"),
+         }) {
+        check(throws<std::runtime_error>([&] {
+                  dictate::JsonReader r(bad, "int_check");
+                  (void)r.read_int();
+              }),
+              "strict read_int rejects leading zero, plus sign, float, and 32-bit overflow");
+    }
+    check(throws<std::runtime_error>([] {
+              dictate::JsonReader r("{} trailing", "eof_check");
+              r.skip_value();
+              r.expect_eof();
+          }),
+          "expect_eof rejects trailing bytes");
+}
+
 int main() try {
+    test_json_reader_strictness();
     test_safetensors();
     test_safetensors_nonfinite();
     test_f16_bounds();

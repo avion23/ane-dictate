@@ -1,4 +1,5 @@
 #include "asr/bundle_manifest.hpp"
+#include "core/json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -61,50 +62,45 @@ StageScan scan_stages(const fs::path &dir, int cap) {
     return res;
 }
 
-size_t find_json_value_start(std::string_view json, std::string_view key) {
-    const std::string needle = "\"" + std::string(key) + "\"";
-    size_t pos = 0;
-    while ((pos = json.find(needle, pos)) != std::string_view::npos) {
-        size_t i = pos + needle.size();
-        while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i])))
-            ++i;
-        if (i < json.size() && json[i] == ':') {
-            ++i;
-            while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i])))
-                ++i;
-            return i;
-        }
-        pos += needle.size();
-    }
-    return std::string_view::npos;
-}
+struct ManifestHint {
+    bool present = false;
+    std::optional<size_t> stages;
+};
 
-std::optional<std::string> extract_json_string_field(std::string_view json, std::string_view key) {
-    const size_t i = find_json_value_start(json, key);
-    if (i == std::string_view::npos || i >= json.size() || json[i] != '"')
-        return std::nullopt;
-    std::string out;
-    for (size_t j = i + 1; j < json.size(); ++j) {
-        if (json[j] == '\\' && j + 1 < json.size()) {
-            out.push_back(json[++j]);
-            continue;
+// Reads top-level 'model_family' and 'stages' from bundle_manifest.json via JsonReader; returns std::nullopt on
+// malformed JSON or unsupported model_family so broken manifests never silently masquerade as valid bundles.
+std::optional<ManifestHint> read_manifest_hint(std::string_view json_text) {
+    ManifestHint hint{};
+    try {
+        JsonReader jr(json_text, "bundle_manifest.json");
+        jr.expect('{');
+        if (!jr.try_consume('}')) {
+            for (;;) {
+                const std::string key = jr.read_string();
+                jr.expect(':');
+                if (key == "stages") {
+                    const uint64_t st = jr.read_u64();
+                    if (st > std::numeric_limits<size_t>::max())
+                        return std::nullopt;
+                    hint.stages = static_cast<size_t>(st);
+                } else if (key == "model_family") {
+                    const std::string fam = jr.read_string();
+                    if (fam != "cohere" && fam != "cohere_asr_v2")
+                        return std::nullopt;
+                    hint.present = true;
+                } else {
+                    jr.skip_value(1);
+                }
+                if (jr.try_consume('}'))
+                    break;
+                jr.expect(',');
+            }
         }
-        if (json[j] == '"')
-            return out;
-        out.push_back(json[j]);
-    }
-    return std::nullopt;
-}
-
-std::optional<size_t> extract_json_size_field(std::string_view json, std::string_view key) {
-    const size_t i = find_json_value_start(json, key);
-    if (i == std::string_view::npos || i >= json.size() || !std::isdigit(static_cast<unsigned char>(json[i])))
+        jr.expect_eof();
+    } catch (...) {
         return std::nullopt;
-    size_t val = 0;
-    for (size_t j = i; j < json.size() && std::isdigit(static_cast<unsigned char>(json[j])); ++j) {
-        val = val * 10 + size_t(json[j] - '0');
     }
-    return val;
+    return hint;
 }
 
 fs::path find_file_in_bundle_or_parent(const fs::path &bundle_dir, const fs::path &root_dir,
@@ -129,17 +125,14 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
     const fs::path manifest_path = bundle_dir / "bundle_manifest.json";
     if (fs::is_regular_file(manifest_path, ec)) {
         std::ifstream f(manifest_path);
-        if (f) {
-            const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            manifest_stages = extract_json_size_field(text, "stages");
-            if (const auto fam = extract_json_string_field(text, "model_family")) {
-                if (*fam == "cohere" || *fam == "cohere_asr_v2") {
-                    manifest_present = true;
-                } else {
-                    return std::nullopt;
-                }
-            }
-        }
+        if (!f)
+            return std::nullopt;
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const auto hint = read_manifest_hint(text);
+        if (!hint.has_value())
+            return std::nullopt;
+        manifest_present = hint->present;
+        manifest_stages = hint->stages;
     }
 
     const fs::path cohere_vocab = find_file_in_bundle_or_parent(bundle_dir, root_dir, {"cohere_vocab.json"});
@@ -203,299 +196,54 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
 }
 
 class ManifestJsonParser {
-    std::string_view src_;
-    size_t pos_ = 0;
-    static constexpr int max_depth_ = 32;
-
-    void skip_ws() noexcept {
-        while (pos_ < src_.size()) {
-            const char ch = src_[pos_];
-            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
-                ++pos_;
-            else
-                break;
-        }
-    }
-
-    char peek() const noexcept { return pos_ < src_.size() ? src_[pos_] : '\0'; }
-
-    void expect_char(char expected, const char *ctx) {
-        skip_ws();
-        if (pos_ >= src_.size() || src_[pos_] != expected)
-            throw std::runtime_error(std::string("bundle_manifest.json: expected '") + expected + "' " + ctx);
-        ++pos_;
-    }
-
-    static uint32_t hex_digit(char ch) {
-        if (ch >= '0' && ch <= '9')
-            return uint32_t(ch - '0');
-        if (ch >= 'a' && ch <= 'f')
-            return uint32_t(10 + ch - 'a');
-        if (ch >= 'A' && ch <= 'F')
-            return uint32_t(10 + ch - 'A');
-        throw std::runtime_error("bundle_manifest.json: invalid \\uXXXX hex escape");
-    }
-
-    uint32_t read_hex4() {
-        if (pos_ + 4 > src_.size())
-            throw std::runtime_error("bundle_manifest.json: truncated \\uXXXX escape");
-        const uint32_t cp = (hex_digit(src_[pos_]) << 12) | (hex_digit(src_[pos_ + 1]) << 8) |
-                            (hex_digit(src_[pos_ + 2]) << 4) | hex_digit(src_[pos_ + 3]);
-        pos_ += 4;
-        return cp;
-    }
-
-    static void append_utf8(std::string &out, uint32_t cp) {
-        if (cp <= 0x7Fu) {
-            out.push_back(char(cp));
-        } else if (cp <= 0x7FFu) {
-            out.push_back(char(0xC0u | (cp >> 6)));
-            out.push_back(char(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0xFFFFu) {
-            out.push_back(char(0xE0u | (cp >> 12)));
-            out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(char(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back(char(0xF0u | (cp >> 18)));
-            out.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(char(0x80u | (cp & 0x3Fu)));
-        }
-    }
-
-  public:
-    explicit ManifestJsonParser(std::string_view src) noexcept : src_(src) {}
-
-    bool at_end() {
-        skip_ws();
-        return pos_ == src_.size();
-    }
-
-    std::string parse_string() {
-        expect_char('"', "at start of JSON string");
-        std::string out;
-        while (pos_ < src_.size()) {
-            const char ch = src_[pos_++];
-            if (ch == '"')
-                return out;
-            if (static_cast<unsigned char>(ch) < 0x20u)
-                throw std::runtime_error("bundle_manifest.json: unescaped control character in string");
-            if (ch != '\\') {
-                out.push_back(ch);
-                continue;
-            }
-            if (pos_ >= src_.size())
-                throw std::runtime_error("bundle_manifest.json: unterminated escape sequence");
-            const char esc = src_[pos_++];
-            switch (esc) {
-            case '"':
-            case '\\':
-            case '/':
-                out.push_back(esc);
-                break;
-            case 'b':
-                out.push_back('\b');
-                break;
-            case 'f':
-                out.push_back('\f');
-                break;
-            case 'n':
-                out.push_back('\n');
-                break;
-            case 'r':
-                out.push_back('\r');
-                break;
-            case 't':
-                out.push_back('\t');
-                break;
-            case 'u': {
-                uint32_t cp = read_hex4();
-                if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                    if (pos_ + 6 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u')
-                        throw std::runtime_error("bundle_manifest.json: unpaired high UTF-16 surrogate in \\uXXXX escape");
-                    pos_ += 2;
-                    const uint32_t lo = read_hex4();
-                    if (lo < 0xDC00u || lo > 0xDFFFu)
-                        throw std::runtime_error("bundle_manifest.json: invalid low UTF-16 surrogate in \\uXXXX escape");
-                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
-                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
-                    throw std::runtime_error("bundle_manifest.json: unexpected low UTF-16 surrogate in \\uXXXX escape");
-                }
-                append_utf8(out, cp);
-                break;
-            }
-            default:
-                throw std::runtime_error("bundle_manifest.json: unsupported escape sequence");
-            }
-        }
-        throw std::runtime_error("bundle_manifest.json: unterminated JSON string");
-    }
-
-    uint64_t parse_u64() {
-        skip_ws();
-        if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_])))
-            throw std::runtime_error("bundle_manifest.json: expected unsigned integer");
-        if (src_[pos_] == '0' && pos_ + 1 < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_ + 1])))
-            throw std::runtime_error("bundle_manifest.json: leading zero in integer");
-        uint64_t val = 0;
-        while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
-            const uint64_t d = uint64_t(src_[pos_++] - '0');
-            if (val > (std::numeric_limits<uint64_t>::max() - d) / 10ULL)
-                throw std::runtime_error("bundle_manifest.json: integer overflow");
-            val = val * 10ULL + d;
-        }
-        if (pos_ < src_.size() && (src_[pos_] == '.' || src_[pos_] == 'e' || src_[pos_] == 'E'))
-            throw std::runtime_error("bundle_manifest.json: expected integer, got floating-point number");
-        return val;
-    }
-
-    void skip_value(int depth = 0) {
-        if (depth > max_depth_)
-            throw std::runtime_error("bundle_manifest.json: JSON nesting exceeds limit");
-        skip_ws();
-        if (pos_ >= src_.size())
-            throw std::runtime_error("bundle_manifest.json: unexpected end of JSON");
-        const char ch = src_[pos_];
-        if (ch == '"') {
-            (void)parse_string();
-            return;
-        }
-        if (ch == '{') {
-            ++pos_;
-            skip_ws();
-            if (peek() == '}') {
-                ++pos_;
-                return;
-            }
-            while (true) {
-                (void)parse_string();
-                expect_char(':', "after object key");
-                skip_value(depth + 1);
-                skip_ws();
-                if (peek() == ',') {
-                    ++pos_;
-                    continue;
-                }
-                expect_char('}', "at end of object");
-                return;
-            }
-        }
-        if (ch == '[') {
-            ++pos_;
-            skip_ws();
-            if (peek() == ']') {
-                ++pos_;
-                return;
-            }
-            while (true) {
-                skip_value(depth + 1);
-                skip_ws();
-                if (peek() == ',') {
-                    ++pos_;
-                    continue;
-                }
-                expect_char(']', "at end of array");
-                return;
-            }
-        }
-        if (src_.substr(pos_, 4) == "true") {
-            pos_ += 4;
-            return;
-        }
-        if (src_.substr(pos_, 5) == "false") {
-            pos_ += 5;
-            return;
-        }
-        if (src_.substr(pos_, 4) == "null") {
-            pos_ += 4;
-            return;
-        }
-        if (ch == '-' || std::isdigit(static_cast<unsigned char>(ch))) {
-            if (src_[pos_] == '-')
-                ++pos_;
-            if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_])))
-                throw std::runtime_error("bundle_manifest.json: malformed number");
-            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_])))
-                ++pos_;
-            if (pos_ < src_.size() && src_[pos_] == '.') {
-                ++pos_;
-                if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_])))
-                    throw std::runtime_error("bundle_manifest.json: malformed fractional number");
-                while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_])))
-                    ++pos_;
-            }
-            if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
-                ++pos_;
-                if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-'))
-                    ++pos_;
-                if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_])))
-                    throw std::runtime_error("bundle_manifest.json: malformed exponent");
-                while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_])))
-                    ++pos_;
-            }
-            return;
-        }
-        throw std::runtime_error("bundle_manifest.json: unexpected token");
-    }
+    JsonReader jr_;
 
     std::vector<int> parse_int_array() {
-        expect_char('[', "at start of buckets array");
+        jr_.expect('[', "at start of buckets array");
         std::vector<int> out;
-        skip_ws();
-        if (peek() == ']') {
-            ++pos_;
+        if (jr_.try_consume(']'))
             return out;
-        }
-        while (true) {
-            const uint64_t val = parse_u64();
+        for (;;) {
+            const uint64_t val = jr_.read_u64();
             if (val == 0 || val > 65536ULL)
                 throw std::runtime_error("bundle_manifest.json: invalid bucket capacity");
             out.push_back(int(val));
-            skip_ws();
-            if (peek() == ',') {
-                ++pos_;
-                continue;
-            }
-            expect_char(']', "at end of buckets array");
-            return out;
+            if (jr_.try_consume(']'))
+                return out;
+            jr_.expect(',', "in buckets array");
         }
     }
 
     ManifestFileEntry parse_file_entry(std::string rel_path) {
         if (!is_safe_manifest_rel_path(rel_path))
             throw std::runtime_error("bundle_manifest.json: unsafe file path '" + rel_path + "'");
-        expect_char('{', "at start of file entry");
+        jr_.expect('{', "at start of file entry");
         bool has_bytes = false;
         bool has_sha = false;
         ManifestFileEntry entry{};
         entry.rel_path = std::move(rel_path);
-        skip_ws();
-        if (peek() != '}') {
-            while (true) {
-                const std::string field = parse_string();
-                expect_char(':', "after file entry key");
+        if (!jr_.try_consume('}')) {
+            for (;;) {
+                const std::string field = jr_.read_string();
+                jr_.expect(':', "after file entry key");
                 if (field == "bytes") {
                     if (has_bytes)
                         throw std::runtime_error("bundle_manifest.json: duplicate 'bytes' for " + entry.rel_path);
-                    entry.bytes = parse_u64();
+                    entry.bytes = jr_.read_u64();
                     has_bytes = true;
                 } else if (field == "sha256") {
                     if (has_sha)
                         throw std::runtime_error("bundle_manifest.json: duplicate 'sha256' for " + entry.rel_path);
-                    entry.sha256 = parse_string();
+                    entry.sha256 = jr_.read_string();
                     has_sha = true;
                 } else {
-                    skip_value(1);
+                    jr_.skip_value(1);
                 }
-                skip_ws();
-                if (peek() == ',') {
-                    ++pos_;
-                    continue;
-                }
-                break;
+                if (jr_.try_consume('}'))
+                    break;
+                jr_.expect(',', "in file entry");
             }
         }
-        expect_char('}', "at end of file entry");
         if (!has_bytes || entry.bytes == 0)
             throw std::runtime_error("bundle_manifest.json: missing or zero 'bytes' for " + entry.rel_path);
         if (!has_sha || !is_valid_sha256_hex(entry.sha256))
@@ -504,28 +252,26 @@ class ManifestJsonParser {
     }
 
     std::vector<ManifestFileEntry> parse_files_object() {
-        expect_char('{', "at start of 'files' object");
+        jr_.expect('{', "at start of 'files' object");
         std::vector<ManifestFileEntry> out;
-        skip_ws();
-        if (peek() != '}') {
-            while (true) {
-                std::string rel_path = parse_string();
-                expect_char(':', "after file path key");
+        if (!jr_.try_consume('}')) {
+            for (;;) {
+                std::string rel_path = jr_.read_string();
+                jr_.expect(':', "after file path key");
                 out.push_back(parse_file_entry(std::move(rel_path)));
-                skip_ws();
-                if (peek() == ',') {
-                    ++pos_;
-                    continue;
-                }
-                break;
+                if (jr_.try_consume('}'))
+                    break;
+                jr_.expect(',', "in 'files' object");
             }
         }
-        expect_char('}', "at end of 'files' object");
         return out;
     }
 
+  public:
+    explicit ManifestJsonParser(std::string_view src) noexcept : jr_(src, "bundle_manifest.json") {}
+
     BundleManifest parse_root() {
-        expect_char('{', "at start of bundle_manifest.json");
+        jr_.expect('{', "at start of bundle_manifest.json");
         BundleManifest manifest{};
         bool has_schema = false;
         bool has_family = false;
@@ -535,15 +281,14 @@ class ManifestJsonParser {
         bool has_vocab = false;
         bool has_files = false;
 
-        skip_ws();
-        if (peek() != '}') {
-            while (true) {
-                const std::string key = parse_string();
-                expect_char(':', "after top-level key");
+        if (!jr_.try_consume('}')) {
+            for (;;) {
+                const std::string key = jr_.read_string();
+                jr_.expect(':', "after top-level key");
                 if (key == "schema_version") {
                     if (has_schema)
                         throw std::runtime_error("bundle_manifest.json: duplicate 'schema_version' key");
-                    const uint64_t ver = parse_u64();
+                    const uint64_t ver = jr_.read_u64();
                     if (ver != 1ULL)
                         throw std::runtime_error("bundle_manifest.json: unsupported schema_version " +
                                                  std::to_string(ver));
@@ -552,7 +297,7 @@ class ManifestJsonParser {
                 } else if (key == "model_family") {
                     if (has_family)
                         throw std::runtime_error("bundle_manifest.json: duplicate 'model_family' key");
-                    const std::string fam = parse_string();
+                    const std::string fam = jr_.read_string();
                     if (fam == "cohere" || fam == "cohere_asr_v2") {
                         manifest.family = ModelFamily::cohere;
                     } else {
@@ -560,22 +305,22 @@ class ManifestJsonParser {
                     }
                     has_family = true;
                 } else if (key == "model_type") {
-                    manifest.model_type = parse_string();
+                    manifest.model_type = jr_.read_string();
                 } else if (key == "precision") {
                     if (has_precision)
                         throw std::runtime_error("bundle_manifest.json: duplicate 'precision' key");
-                    const std::string prec = parse_string();
+                    const std::string prec = jr_.read_string();
                     const auto parsed_prec = parse_precision(prec);
                     if (!parsed_prec)
                         throw std::runtime_error("bundle_manifest.json: unknown precision '" + prec + "'");
                     manifest.precision = *parsed_prec;
                     has_precision = true;
                 } else if (key == "encoder_layout") {
-                    manifest.encoder_layout = parse_string();
+                    manifest.encoder_layout = jr_.read_string();
                 } else if (key == "stages") {
                     if (has_stages)
                         throw std::runtime_error("bundle_manifest.json: duplicate 'stages' key");
-                    const uint64_t st = parse_u64();
+                    const uint64_t st = jr_.read_u64();
                     if (st == 0 || st > 32ULL)
                         throw std::runtime_error("bundle_manifest.json: stages out of range [1, 32]");
                     manifest.stages = size_t(st);
@@ -585,12 +330,12 @@ class ManifestJsonParser {
                 } else if (key == "head_file") {
                     if (has_head)
                         throw std::runtime_error("bundle_manifest.json: duplicate 'head_file' key");
-                    manifest.head_file = parse_string();
+                    manifest.head_file = jr_.read_string();
                     has_head = true;
                 } else if (key == "vocab_file") {
                     if (has_vocab)
                         throw std::runtime_error("bundle_manifest.json: duplicate 'vocab_file' key");
-                    manifest.vocab_file = parse_string();
+                    manifest.vocab_file = jr_.read_string();
                     has_vocab = true;
                 } else if (key == "files") {
                     if (has_files)
@@ -598,19 +343,14 @@ class ManifestJsonParser {
                     manifest.files = parse_files_object();
                     has_files = true;
                 } else {
-                    skip_value(1);
+                    jr_.skip_value(1);
                 }
-                skip_ws();
-                if (peek() == ',') {
-                    ++pos_;
-                    continue;
-                }
-                break;
+                if (jr_.try_consume('}'))
+                    break;
+                jr_.expect(',', "at top level of bundle_manifest.json");
             }
         }
-        expect_char('}', "at end of bundle_manifest.json");
-        if (!at_end())
-            throw std::runtime_error("bundle_manifest.json: trailing content after root object");
+        jr_.expect_eof();
         if (!has_schema)
             throw std::runtime_error("bundle_manifest.json: missing 'schema_version'");
         if (!has_family)

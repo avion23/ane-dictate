@@ -86,9 +86,6 @@ MUTABLE_GLOBAL_BASELINE: dict[tuple[str, str], str] = {}
 # Only non-enum byte/integer parsers and open Apple C enums (CGEventType) may appear here; every internal
 # `enum class` switch across src/ must remain exhaustive with 0 `default:` catch-alls.
 DEFAULT_LABEL_BASELINE: dict[str, int] = {
-    "src/ane/safetensors.cpp": 1,       # JSON string escape char switch
-    "src/asr/bundle_manifest.cpp": 1,   # JSON string escape char switch
-    "src/asr/cohere/cohere_cpu.cpp": 1, # JSON string escape char switch
     "src/platform/macos.cpp": 1,        # Open Apple C enum CGEventType switch
 }
 
