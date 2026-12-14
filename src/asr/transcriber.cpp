@@ -172,15 +172,20 @@ void place_untimed(std::vector<Word> &words, size_t size) {
         distribute_by_scalars(words, i, j, lo, hi);
         i = j;
     }
-    // Repair collapsed frame-0 attention-sink prefixes (>= 2 leading words starting at sample 0) so overlap seams
-    // align against true acoustic positions instead of [0, 40 ms].
+    // Repair collapsed frame-0 attention-sink prefixes (>= 2 leading words starting at sample 0) when bounded by a
+    // later non-zero anchor so overlap seams align against true acoustic positions instead of [0, 40 ms].
+    // Leave full collapses (every word starting at sample 0) intact: `size` may include trailing silence/noise or
+    // LiveStream's 240 ms conditioned pad, so callers with audio (LiveStream::repair_collapsed_timestamps) bound them
+    // acoustically instead of stretching end_sample to `size`.
     if (words.size() >= 2 && words[0].start_sample == 0 && words[1].start_sample == 0) {
         size_t p = 1;
         while (p + 1 < words.size() && words[p + 1].start_sample == 0)
             ++p;
-        const size_t hi = (p + 1 < words.size()) ? std::min(size, words[p + 1].start_sample) : size;
-        if (hi > 0)
-            distribute_by_scalars(words, 0, p + 1, 0, hi);
+        if (p + 1 < words.size()) {
+            const size_t hi = std::min(size, words[p + 1].start_sample);
+            if (hi > 0)
+                distribute_by_scalars(words, 0, p + 1, 0, hi);
+        }
     }
 }
 

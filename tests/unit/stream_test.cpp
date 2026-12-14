@@ -2639,6 +2639,131 @@ int main() {
             ls.rebase(64000);
             expect(ls.offset(), 16000, "rebase: ignored once phase != listening (timestamps preserved)");
         }
+
+        // Regression: full frame-0 collapse + -38 dBFS room noise (e.g. short 2-word "Okay, done." + 5 s pause),
+        // inflated final-word end_sample in room noise, and constant-AGC/babble stuck-end_sample safety bound.
+        {
+            const auto add_room_noise = [&](std::vector<float> &buf, float rms, uint32_t seed) {
+                for (float &x : buf) {
+                    seed = seed * 1664525u + 1013904223u;
+                    x += rms * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+                }
+            };
+            // (A) Full frame-0 collapse on all words + 5 s of -38 dBFS room noise: must commit within <= 560 ms of
+            // acoustic speech end (never stretching to window_len / stalling until hard stop) and never double words.
+            {
+                const size_t speech_start = sr * 4 / 10; // 0.4 s
+                const size_t speech_end = sr * 16 / 10;  // 1.6 s
+                const size_t total_len = speech_end + sr * 5;
+                std::vector<float> audio(total_len, 0.f);
+                add_tone(audio, speech_start, speech_end);
+                add_room_noise(audio, 0.0126f, 202601u); // -38 dBFS room floor
+                const std::vector<Word> full_collapse{
+                    {"Okay,", 0, 640, 0.95f, 0.90f},
+                    {"done.", 0, 1280, 0.95f, 0.90f},
+                };
+                LiveStream ls;
+                std::string typed;
+                size_t done_commit_pos = 0;
+                size_t evals = 0;
+                for (size_t pos = audio::live_tick_samples; pos <= total_len; pos += audio::live_tick_samples) {
+                    const size_t off = std::min(ls.offset(), pos);
+                    const auto st = ls.step(audio.data() + off, pos - off,
+                                            [&](const std::vector<float> &, LiveStream::Pass) {
+                                                ++evals;
+                                                return full_collapse;
+                                            });
+                    typed += st.text();
+                    if (done_commit_pos == 0 && typed.find("done") != std::string::npos)
+                        done_commit_pos = pos;
+                }
+                const size_t off = std::min(ls.offset(), total_len);
+                typed += ls.finish_with(audio.data() + off, total_len - off,
+                                        [&](const std::vector<float> &, LiveStream::Pass) { return full_collapse; })
+                             .text();
+                expect(typed, "Okay, done.", "full collapse + -38 dBFS noise: exact transcript without doubling");
+                expect(done_commit_pos > 0 && done_commit_pos <= speech_end + sr * 56 / 100 ? "ok" : "stalled", "ok",
+                       "full collapse + -38 dBFS noise: final word commits promptly during pause, not at hard stop");
+                expect(evals < 35 ? "ok" : "polling", "ok",
+                       "full collapse + -38 dBFS noise: settles during pause instead of polling ANE for 5 s");
+            }
+
+            // (B) Inflated non-collapsed final-word end_sample tracking window_len in -38 dBFS room noise:
+            // acoustic voiced-end cap bounds end_sample so the last word commits during the pause, not at hard stop.
+            {
+                const size_t speech_start = sr * 4 / 10;
+                const size_t speech_end = sr * 12 / 10;
+                const size_t total_len = speech_end + sr * 4;
+                std::vector<float> audio(total_len, 0.f);
+                add_tone(audio, speech_start, speech_end);
+                add_room_noise(audio, 0.0126f, 202602u); // -38 dBFS room floor
+                LiveStream ls;
+                std::string typed;
+                size_t world_commit_pos = 0;
+                for (size_t pos = audio::live_tick_samples; pos <= total_len; pos += audio::live_tick_samples) {
+                    const size_t off = std::min(ls.offset(), pos);
+                    const auto st = ls.step(audio.data() + off, pos - off,
+                                            [&](const std::vector<float> &samples, LiveStream::Pass) {
+                                                return std::vector<Word>{
+                                                    {"Hello", speech_start, sr * 8 / 10, 0.96f, 0.90f},
+                                                    {"world.", sr * 8 / 10, samples.size(), 0.96f, 0.90f},
+                                                };
+                                            });
+                    typed += st.text();
+                    if (world_commit_pos == 0 && typed.find("world") != std::string::npos)
+                        world_commit_pos = pos;
+                }
+                const size_t off = std::min(ls.offset(), total_len);
+                typed += ls.finish_with(audio.data() + off, total_len - off,
+                                        [&](const std::vector<float> &samples, LiveStream::Pass) {
+                                            return std::vector<Word>{
+                                                {"Hello", speech_start, sr * 8 / 10, 0.96f, 0.90f},
+                                                {"world.", sr * 8 / 10, samples.size(), 0.96f, 0.90f},
+                                            };
+                                        })
+                             .text();
+                expect(typed, "Hello world.", "inflated end_sample + -38 dBFS noise: exact transcript without doubling");
+                expect(world_commit_pos > 0 && world_commit_pos <= speech_end + sr * 56 / 100 ? "ok" : "stalled", "ok",
+                       "inflated end_sample + -38 dBFS noise: capped to acoustic speech end and committed promptly");
+            }
+
+            // (C) Defense-in-depth under constant loud AGC/babble (no acoustic pause) + broken end_sample == window_len:
+            // stuck_tail_release still releases the stable final word with Tail::open within <= 1 s instead of trapping it.
+            {
+                const size_t total_len = sr * 4;
+                std::vector<float> audio(total_len, 0.f);
+                for (size_t i = 0; i < total_len; ++i)
+                    audio[i] = 0.16f * std::sin(2.0f * 3.1415926f * 360.0f * float(i) / float(sr));
+                LiveStream ls;
+                std::string typed;
+                size_t stuck_commit_pos = 0;
+                for (size_t pos = sr * 12 / 10; pos <= total_len; pos += audio::live_tick_samples) {
+                    const size_t off = std::min(ls.offset(), pos);
+                    const auto st = ls.step(audio.data() + off, pos - off,
+                                            [&](const std::vector<float> &samples, LiveStream::Pass) {
+                                                return std::vector<Word>{
+                                                    {"All", sr * 3 / 10, sr * 7 / 10, 0.96f, 0.90f},
+                                                    {"done.", sr * 7 / 10, samples.size(), 0.96f, 0.90f},
+                                                };
+                                            });
+                    typed += st.text();
+                    if (stuck_commit_pos == 0 && typed.find("done") != std::string::npos)
+                        stuck_commit_pos = pos;
+                }
+                expect(stuck_commit_pos > 0 && stuck_commit_pos <= sr * 24 / 10 ? "ok" : "stalled", "ok",
+                       "stuck end_sample + constant AGC: releases stable final word without stalling until stop");
+                expect(typed, "All done", "stuck end_sample + constant AGC: releases with Tail::open");
+                const size_t off = std::min(ls.offset(), total_len);
+                const auto fin = ls.finish_with(audio.data() + off, total_len - off,
+                                                [&](const std::vector<float> &samples, LiveStream::Pass) {
+                                                    return std::vector<Word>{
+                                                        {"All", sr * 3 / 10, sr * 7 / 10, 0.96f, 0.90f},
+                                                        {"done.", sr * 7 / 10, samples.size(), 0.96f, 0.90f},
+                                                    };
+                                                });
+                expect(fin.typed, ".", "stuck end_sample + constant AGC: stop closes held period cleanly");
+            }
+        }
     }
 
     if (failures)

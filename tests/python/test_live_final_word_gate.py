@@ -8,6 +8,8 @@ Runs the compiled ``build/eval-stream --backend cohere-coreml --mode live`` bina
      hard stop (``finish_with``).
   3. CoreAudio warmup (``80 ms ±2 LSB``) + ``-40 dBFS`` room-noise pause copy (``+2.0 s``): catches the macOS
      ambient-floor pinning defect where the last word stays trapped in the live buffer until Stop.
+  4. Short 2-word utterance (``"Okay, done."``) + ``-38 dBFS`` room-noise pause (``+4.0 s``): catches full frame-0
+     attention-sink collapse stretching ``end_sample`` across trailing room noise and trapping the last word until Stop.
 
 Skips cleanly with an explicit reason only when ``build/eval-stream`` or the local Cohere CoreML bundle is absent
 in bare CI; never fake-passes or masks subprocess errors.
@@ -97,6 +99,69 @@ def write_warmup_room_noise_wav(
         writer.setparams(params)
         writer.writeframes(out.tobytes())
     return 1000.0 * (warmup_n + len(pcm)) / sr
+
+
+def write_short_say_room_noise_wav(
+    dst: Path,
+    *,
+    phrase: str = "Okay, done.",
+    voice: str = "Daniel",
+    lead_s: float = 0.4,
+    trailing_pause_s: float = 4.0,
+    warmup_ms: float = 80.0,
+    noise_dbfs: float = -38.0,
+    seed: int = 2026,
+) -> float | None:
+    """Synthesizes a short phrase via macOS ``say`` + ``afconvert`` with warmup dither and -38 dBFS room noise."""
+    if not (Path("/usr/bin/say").is_file() and Path("/usr/bin/afconvert").is_file()):
+        return None
+    aiff = dst.with_suffix(".aiff")
+    raw_wav = dst.with_suffix(".raw.wav")
+    subprocess.run(["/usr/bin/say", "-v", voice, "-o", str(aiff), phrase], check=True)
+    subprocess.run(
+        ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(raw_wav)],
+        check=True,
+    )
+    with wave.open(str(raw_wav), "rb") as reader:
+        params = reader.getparams()
+        pcm = array.array("h", reader.readframes(reader.getnframes()))
+    aiff.unlink(missing_ok=True)
+    raw_wav.unlink(missing_ok=True)
+    sr = params.framerate
+    samples = [s / 32768.0 for s in pcm]
+    loud = [i for i, s in enumerate(samples) if abs(s) > 0.005]
+    if not loud:
+        raise RuntimeError(f"say produced no audible samples for {phrase!r}")
+    margin = sr // 50
+    speech = samples[max(0, loud[0] - margin) : loud[-1] + 1 + margin]
+
+    rng = random.Random(seed)
+    warmup_n = int(round(sr * warmup_ms / 1000.0))
+    lead_n = int(round(sr * lead_s))
+    tail_n = int(round(sr * trailing_pause_s))
+    noise_rms = 10.0 ** (noise_dbfs / 20.0)
+    total_body = lead_n + len(speech) + tail_n
+    # One-pole 1.5 kHz low-pass room/fan noise matching real laptop-mic ambient spectra.
+    alpha = math.exp(-2.0 * math.pi * 1500.0 / sr)
+    y = 0.0
+    noise: list[float] = []
+    for _ in range(total_body):
+        y = alpha * y + (1.0 - alpha) * rng.gauss(0.0, 1.0)
+        noise.append(y)
+    rms = math.sqrt(sum(v * v for v in noise) / total_body)
+    scale = noise_rms / rms if rms > 0.0 else 0.0
+
+    out = array.array("h")
+    for _ in range(warmup_n):
+        out.append(rng.choice((-2, -1, 0, 1, 2)))
+    for i in range(total_body):
+        sp = speech[i - lead_n] if lead_n <= i < lead_n + len(speech) else 0.0
+        sample = sp + noise[i] * scale
+        out.append(max(-32768, min(32767, round(sample * 32768.0))))
+    with wave.open(str(dst), "wb") as writer:
+        writer.setparams(params)
+        writer.writeframes(out.tobytes())
+    return 1000.0 * (warmup_n + lead_n + len(speech) - margin) / sr
 
 
 def assert_live_row_contract(
@@ -232,10 +297,24 @@ def _cohere_live_rows(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dic
     work = tmp_path_factory.mktemp("live_final_word_gate")
     sil_wav = work / "sample_en_trailing_silence.wav"
     noise_wav = work / "sample_en_warmup_room_noise.wav"
+    short_wav = work / "short_okay_done_room_noise.wav"
     write_trailing_silence_wav(SAMPLE_WAV, sil_wav, trailing_silence_s=TRAILING_PAUSE_S)
     write_warmup_room_noise_wav(SAMPLE_WAV, noise_wav, trailing_pause_s=TRAILING_PAUSE_S)
-    rows = _run_cohere_live(binary, model_dir, precision, [SAMPLE_WAV, sil_wav, noise_wav])
-    return {"orig": rows[0], "trailing_silence": rows[1], "warmup_room_noise": rows[2]}
+    short_speech_end_ms = write_short_say_room_noise_wav(short_wav)
+    wavs = [SAMPLE_WAV, sil_wav, noise_wav]
+    if short_speech_end_ms is not None:
+        wavs.append(short_wav)
+    rows = _run_cohere_live(binary, model_dir, precision, wavs)
+    result: dict[str, dict[str, Any]] = {
+        "orig": rows[0],
+        "trailing_silence": rows[1],
+        "warmup_room_noise": rows[2],
+    }
+    if short_speech_end_ms is not None:
+        short_row = dict(rows[3])
+        short_row["_speech_end_ms"] = short_speech_end_ms
+        result["short_room_noise"] = short_row
+    return result
 
 
 def _synthetic_row(text: str, *, audio_s: float, last_commit_ms: float, last_lag_ms: float) -> dict[str, Any]:
@@ -324,3 +403,25 @@ def test_cohere_live_commits_final_word_during_warmup_room_noise_pause(
     _cohere_live_rows: dict[str, dict[str, Any]],
 ) -> None:
     assert_live_row_contract(_cohere_live_rows["warmup_room_noise"], require_pre_stop_margin_ms=MIN_PRE_STOP_MARGIN_MS)
+
+
+def test_cohere_live_commits_short_2word_full_collapse_during_room_noise_pause(
+    _cohere_live_rows: dict[str, dict[str, Any]],
+) -> None:
+    row = _cohere_live_rows.get("short_room_noise")
+    if row is None:
+        pytest.skip("/usr/bin/say and /usr/bin/afconvert absent")
+    assert_live_row_contract(
+        row,
+        ref="Okay, done.",
+        expected_ref_words=2,
+        expected_final_word="done",
+        require_pre_stop_margin_ms=2500.0,
+    )
+    speech_end_ms = float(row["_speech_end_ms"])
+    last_commit_ms = float(row["word_commit_ms"][-1])
+    true_lag_ms = last_commit_ms - speech_end_ms
+    assert true_lag_ms <= MAX_LAST_WORD_LAG_MS, (
+        f"short 2-word final commit lag {true_lag_ms:.1f} ms past acoustic speech end "
+        f"({speech_end_ms:.1f} ms -> {last_commit_ms:.1f} ms) exceeds {MAX_LAST_WORD_LAG_MS:.1f} ms"
+    )

@@ -575,51 +575,120 @@ size_t leading_mute_offset(const float *window, size_t n) {
     return lead;
 }
 
-// First sample of sustained speech-level energy in window[0, n) (>= 20 ms above speech gate, onset_ratio * room_floor,
-// and ambient_tail_ratio * window RMS). Returns 0 when no distinct onset stands out (e.g. severe 0 dB noise).
-size_t first_voiced_sample(const float *window, size_t n) {
+struct VoicedSpan {
+    size_t first = 0; // 0 when no distinct onset stands out (e.g. severe 0 dB noise)
+    size_t last = 0;  // 0 when no distinct offset stands out (caller keeps window_len)
+};
+
+// Acoustic variance (mean square about cell mean) of a 10 ms cell window[0, cell).
+double voiced_cell_var(const float *p, size_t cell) {
+    double sum = 0.0, sq = 0.0;
+    for (size_t i = 0; i < cell; ++i) {
+        const double x = double(p[i]);
+        sum += x;
+        sq += x * x;
+    }
+    return std::max(0.0, sq - sum * sum / double(cell)) / double(cell);
+}
+
+// Symmetric first/last sustained speech-level boundaries in window[0, n) (pure, zero-alloc, single statistics pass).
+// `first`: start of the first >= 20 ms sustained speech span above speech gate, onset_ratio * room_floor, and
+// ambient_tail_ratio * window RMS (falling back to leading_mute_offset when window[lead, n) is uniformly audible).
+// `last`: end of the last >= 30 ms sustained speech span above speech gate, onset_ratio * 1.10 * room_floor (Martin
+// minimum-statistics bias correction), ambient_tail_ratio * window RMS, and min(ambient_tail_ratio * peak_60ms_rms,
+// 2x ambient_ceiling_rms), so steady/unsteady room noise up to -37 dBFS cannot masquerade as speech while soft
+// trailing words and severe 0 dB noise (returning 0) remain safe.
+VoicedSpan voiced_span(const float *window, size_t n) {
     constexpr size_t cell = stream_rate / 100; // 10 ms (160 samples)
+    constexpr size_t run = 6;                  // 60 ms min/max RMS statistics window
+    constexpr double min_stat_bias = 1.10;     // +0.8 dB Martin minimum-statistics bias correction
     if (!window || n < 2 * cell)
-        return 0;
+        return {};
     const size_t lead = leading_mute_offset(window, n);
     if (lead + 2 * cell > n)
-        return 0;
-    const size_t active_n = n - lead;
-    const double floor = active_n >= 6 * cell ? noise_floor(window + lead, active_n) : 0.0;
-    const double win_rms = ac_level(window + lead, active_n);
-    const double thresh =
-        std::max({audio::speech_gate_rms, audio::onset_ratio * floor, audio::ambient_tail_ratio * win_rms});
-    const double min_sq = thresh * thresh * double(cell);
-    bool prev_loud = false;
-    for (size_t at = lead; at + cell <= n; at += cell) {
-        double sum = 0.0, sq = 0.0;
-        for (size_t i = at; i < at + cell; ++i) {
-            const double x = double(window[i]);
-            sum += x;
-            sq += x * x;
+        return {};
+    const size_t cells = (n - lead) / cell;
+    double ring[run] = {};
+    double run_sum = 0.0, total = 0.0;
+    double min_run = std::numeric_limits<double>::infinity();
+    double max_run = 0.0;
+    for (size_t c = 0; c < cells; ++c) {
+        const double var = voiced_cell_var(window + lead + c * cell, cell);
+        total += var;
+        run_sum += var - ring[c % run];
+        ring[c % run] = var;
+        if (c + 1 >= run) {
+            min_run = std::min(min_run, run_sum);
+            max_run = std::max(max_run, run_sum);
         }
-        const bool loud = sq - sum * sum / double(cell) >= min_sq;
-        if (prev_loud && loud)
-            return at - cell;
+    }
+    if (!std::isfinite(total))
+        return {};
+    const double win_rms = std::sqrt(total / double(cells));
+    const double floor = cells >= run ? std::sqrt(std::max(0.0, min_run) / double(run)) : 0.0;
+    const double peak_rms = cells >= run ? std::sqrt(std::max(0.0, max_run) / double(run)) : win_rms;
+
+    VoicedSpan out{};
+    const double first_thresh =
+        std::max({audio::speech_gate_rms, audio::onset_ratio * floor, audio::ambient_tail_ratio * win_rms});
+    const double first_min_var = first_thresh * first_thresh;
+    bool prev_loud = false;
+    for (size_t c = 0; c < cells; ++c) {
+        const bool loud = voiced_cell_var(window + lead + c * cell, cell) >= first_min_var;
+        if (prev_loud && loud) {
+            out.first = lead + (c - 1) * cell;
+            break;
+        }
         prev_loud = loud;
     }
-    return 0;
+    if (out.first == 0 && lead > 0 && win_rms >= audio::speech_gate_rms)
+        out.first = lead;
+
+    const double ambient_peak_thresh =
+        std::min(audio::ambient_tail_ratio * peak_rms, 2.0 * audio::ambient_ceiling_rms);
+    const double last_thresh = std::max({audio::speech_gate_rms, audio::onset_ratio * min_stat_bias * floor,
+                                         audio::ambient_tail_ratio * win_rms, ambient_peak_thresh});
+    const double last_min_var = last_thresh * last_thresh;
+    const size_t need_run = cells >= 3 ? 3 : 2;
+    size_t loud_run = 0;
+    for (size_t c = cells; c-- > 0;) {
+        if (voiced_cell_var(window + lead + c * cell, cell) >= last_min_var) {
+            if (++loud_run >= need_run) {
+                const size_t end_cell = c + need_run;
+                out.last = end_cell == cells ? n : (lead + end_cell * cell);
+                break;
+            }
+        } else {
+            loud_run = 0;
+        }
+    }
+    return out;
 }
+
+size_t first_voiced_sample(const float *window, size_t n) { return voiced_span(window, n).first; }
 
 // Repairs physically impossible frame-0 attention-sink collapses where >= 2 leading words all claim start_sample == 0
 // (e.g. Cohere L2 cross-attention pinning prefix words to [0.00, 0.04 s]), spreading that prefix proportionally across
-// [voiced_onset, next_word_start] (or [voiced_onset, window_len] on full collapse). Idempotent; leaves untimed
-// (end_sample == 0) and well-formed transcripts untouched.
-void repair_collapsed_timestamps(std::vector<Word> &timed, const float *window, size_t window_len) {
+// [voiced.first, next_word_start] (or [voiced.first, voiced.last] on full collapse, falling back to window_len only
+// when acoustic speech-over-noise separation is unavailable). Idempotent; leaves untimed (end_sample == 0) and
+// well-formed transcripts untouched.
+void repair_collapsed_timestamps(std::vector<Word> &timed, const VoicedSpan &voiced, size_t window_len) {
     if (timed.empty() || window_len == 0)
         return;
+    constexpr size_t min_word_span = stream_rate / 25; // 40 ms
     if (timed.size() == 1) {
         if (timed[0].start_sample == 0 && timed[0].end_sample > 0) {
-            const size_t lo = window ? first_voiced_sample(window, window_len) : 0;
-            if (lo > 0 && lo < window_len) {
-                const size_t dur = timed[0].end_sample;
+            const size_t hi = voiced.last > 0 ? std::min(window_len, voiced.last) : window_len;
+            const size_t lo = voiced.first;
+            if (lo > 0 && lo < hi) {
+                const size_t orig_end = timed[0].end_sample;
                 timed[0].start_sample = lo;
-                timed[0].end_sample = std::min(window_len, std::max(timed[0].end_sample, lo + dur));
+                if (orig_end <= lo) {
+                    timed[0].end_sample = std::min(hi, lo + orig_end);
+                } else {
+                    const size_t cap = std::min(window_len, hi + min_word_span);
+                    timed[0].end_sample = std::max(std::min(window_len, lo + min_word_span), std::min(orig_end, cap));
+                }
             }
         }
         return;
@@ -629,11 +698,16 @@ void repair_collapsed_timestamps(std::vector<Word> &timed, const float *window, 
     size_t p = 1;
     while (p + 1 < timed.size() && timed[p + 1].start_sample == 0)
         ++p;
-    const size_t hi = (p + 1 < timed.size()) ? std::min(window_len, timed[p + 1].start_sample) : window_len;
+    const size_t hi = [&]() -> size_t {
+        if (p + 1 < timed.size())
+            return std::min(window_len, timed[p + 1].start_sample);
+        if (voiced.last > 0)
+            return std::min(window_len, voiced.last);
+        return window_len;
+    }();
     if (hi == 0)
         return;
-    size_t lo = window ? first_voiced_sample(window, hi) : 0;
-    constexpr size_t min_word_span = stream_rate / 25; // 40 ms
+    size_t lo = voiced.first;
     if (lo >= hi || hi - lo < (p + 1) * min_word_span)
         lo = 0;
     size_t chars = 0;
@@ -649,11 +723,23 @@ void repair_collapsed_timestamps(std::vector<Word> &timed, const float *window, 
 }
 
 void clamp_and_repair_timestamps(std::vector<Word> &timed, const float *window, size_t window_len) {
+    if (timed.empty() || window_len == 0)
+        return;
     for (auto &w : timed) {
         w.start_sample = std::min(w.start_sample, window_len);
         w.end_sample = std::min(w.end_sample, window_len);
     }
-    repair_collapsed_timestamps(timed, window, window_len);
+    const VoicedSpan voiced = window ? voiced_span(window, window_len) : VoicedSpan{};
+    repair_collapsed_timestamps(timed, voiced, window_len);
+    // Defense-in-depth: cap an inflated final-word end_sample that drifted deep into trailing silence/room noise past
+    // the acoustic speech end (+40 ms slack for soft voiceless releases), preserving quieter whispered tails starting
+    // past voiced.last.
+    constexpr size_t tail_slack = stream_rate / 25; // 40 ms
+    if (voiced.last > 0 && timed.back().end_sample > 0 && timed.back().start_sample < voiced.last) {
+        const size_t cap = std::min(window_len, voiced.last + tail_slack);
+        if (timed.back().end_sample > cap)
+            timed.back().end_sample = cap;
+    }
 }
 
 enum class PauseKind : uint8_t { none, excess, gated };
@@ -1218,18 +1304,28 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
     const bool mature_tail_release =
         active_speech_ && !model_word_paused && hold_words <= active_hold && !timed.empty() &&
         timed.back().end_sample > 0 && window_len >= timed.back().end_sample + tail_release_age;
-    size_t effective_hold = (model_word_paused || mature_tail_release) ? 0 : hold_words;
+    // Defense-in-depth when neither acoustic pause nor end_sample age fires (e.g. constant babble/AGC plus a broken
+    // model end_sample tracking window_len): if a single trailing word stayed identical for >= stuck_tail_runs ticks
+    // past its onset + tail_release_age, release it with Tail::open so it can never remain trapped indefinitely.
+    constexpr size_t stuck_tail_runs = 8; // 640 ms at 80 ms/tick
+    const bool stuck_tail_release =
+        active_speech_ && !model_word_paused && !mature_tail_release && hold_words <= active_hold && !timed.empty() &&
+        timed.back().end_sample > 0 && window_len >= timed.back().start_sample + tail_release_age &&
+        agreement_.pending.size() == 1 && !agreement_.pending_runs.empty() &&
+        same_word(agreement_.pending[0], timed.back().text) && agreement_.pending_runs[0] + 1u >= stuck_tail_runs;
+    const bool tail_release = mature_tail_release || stuck_tail_release;
+    size_t effective_hold = (model_word_paused || tail_release) ? 0 : hold_words;
     // Cold-onset language-ID & hallucination guard: when silent pre-roll triggered a tick before 320 ms (4 frames) of
     // actual voiced speech from word 0's onset has arrived and word 0+1 are not already high-confidence (`sure(0)`),
     // keep word 0 tentative on the HUD so 1-syllable cold-BOS ambiguities never freeze; 0 ms steady-state lag.
-    if (active_speech_ && !model_word_paused && !mature_tail_release && agreement_.committed.empty() && !timed.empty() &&
+    if (active_speech_ && !model_word_paused && !tail_release && agreement_.committed.empty() && !timed.empty() &&
         !sure(0) && timed.front().end_sample > 0) {
         const size_t speech_onset =
             timed.front().start_sample > 0 ? timed.front().start_sample : first_voiced_sample(window, window_len);
         if (window_len < speech_onset + onset_speech_span)
             effective_hold = std::max(effective_hold, timed.size());
     }
-    if (active_speech_ && !model_word_paused) {
+    if (active_speech_ && !model_word_paused && !stuck_tail_release) {
         size_t tail_words = 0;
         for (size_t i = timed.size(); i-- > 0;) {
             if (timed[i].end_sample == 0)
@@ -1251,12 +1347,14 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
     // utterance to end.
     const Tail tail = model_utterance_paused
                           ? Tail::close
-                          : ((!active_speech_ || model_word_paused || mature_tail_release) ? Tail::open : Tail::keep);
+                          : ((!active_speech_ || model_word_paused || tail_release) ? Tail::open : Tail::keep);
     const auto word_min_runs = [&](size_t i) -> size_t {
         if (!active_speech_ || model_word_paused || i >= timed.size())
             return fast_agreement;
         if (mature_tail_release && i + 1 == timed.size())
             return tail_release_runs;
+        if (stuck_tail_release && i + 1 == timed.size())
+            return stuck_tail_runs;
         const float c = timed[i].confidence;
         const float m = timed[i].margin;
         const bool uncertain = !(c >= uncertain_confidence) || (c < uncertain_margin_conf && !(m >= uncertain_margin));

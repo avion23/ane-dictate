@@ -499,6 +499,49 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
               "P1 CJK: end_sample tracks last token attention peak (not clamped to 480 ms)");
     }
 
+    // 3b. Trailing punctuation attention must NOT drag final-word end_sample into trailing silence:
+    //     word token (step 0, "done") attends to frame 6; trailing "." token (step 1) attends to frame 35 of 40.
+    //     end_sample must anchor to step 0 (frame 6 + 2 = 8), not frame 35 + 2 = 37.
+    {
+        auto dec = make_base_dec(32);
+        dec.vocab.decoded_bytes[2] = "done";
+        dec.vocab.decoded_bytes[6] = ".";
+        std::vector<float> lm(16 * 16, 0.f);
+        lm[2 * 16 + 1] = 1.0f; // step 0 -> "done"
+        lm[6 * 16 + 2] = 1.0f; // step 1 -> "."
+        lm[3 * 16 + 3] = 1.0f; // step 2 -> eos
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        dec.special_embeds.vecs[1 * 16 + 3] = 1.0f;
+        dec.special_embeds.vecs[7 * 16 + 0] = 1.0f;
+        std::vector<float> gu(32 * 16, 0.f), down(16 * 16, 0.f);
+        for (int k = 0; k < 3; ++k) {
+            gu[size_t(k) * 16 + size_t(k)] = 1.0f;
+            gu[size_t(16 + k) * 16 + size_t(k)] = 1.0f;
+            down[size_t(k + 1) * 16 + size_t(k)] = 4.0f;
+        }
+        dec.layers[0].ffn_gu = dictate::simd::quantize_matrix(gu.data(), nullptr, 32, 16);
+        dec.layers[0].ffn_down = dictate::simd::quantize_matrix(down.data(), nullptr, 16, 16);
+        std::vector<float> cq(16 * 16, 0.f), ckv(32 * 16, 0.f);
+        for (int i = 0; i < 16; ++i) {
+            cq[size_t(i) * 16 + size_t(i)] = 1.0f;
+            ckv[size_t(i) * 16 + size_t(i)] = 1.0f;
+        }
+        dec.layers[0].cross_q = dictate::simd::quantize_matrix(cq.data(), nullptr, 16, 16);
+        dec.layers[0].cross_kv = dictate::simd::quantize_matrix(ckv.data(), nullptr, 32, 16);
+
+        constexpr int valid_t = 40;
+        const size_t n_samples = size_t(valid_t) * dictate::cohere::frame_samples;
+        std::vector<float> enc_row(size_t(valid_t) * 16, 0.f);
+        enc_row[6 * 16 + 0] = 4.0f;  // step 0 ("done") attends to frame 6
+        enc_row[35 * 16 + 1] = 4.0f; // step 1 (".") attends to frame 35 (trailing silence)
+        dictate::cohere::CohereDecoder::Scratch sc{};
+        const auto words = dec.decode(enc_row.data(), valid_t, n_samples, dictate::Language::en, true, 1, sc);
+        check(words.size() == 1 && words[0].text == "done.", "trailing punct: decoded 'done.'");
+        check(words[0].start_sample == 6 * dictate::cohere::frame_samples, "trailing punct: onset at frame 6");
+        check(words[0].end_sample == 8 * dictate::cohere::frame_samples,
+              "trailing punct: end_sample ignores '.' cross-attention drift into trailing silence");
+    }
+
     // 4a. P2 non-finite logits throw loudly instead of silently returning garbage.
     {
         auto dec = make_base_dec(16);

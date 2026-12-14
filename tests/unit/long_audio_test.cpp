@@ -596,6 +596,17 @@ int main() {
                   collapsed[3].start_sample == 24000 && collapsed[3].end_sample == 32000,
               "collapsed prefix: place_untimed() spreads [0, 640] prefix across [0, next.start_sample]");
 
+        // Full frame-0 collapse (every word starts at 0, no later non-zero anchor): place_untimed() must NOT stretch
+        // words across [0, size] (which includes trailing silence/room noise and LiveStream's 240 ms zero-pad).
+        std::vector<Word> full_collapsed{
+            {"Okay,", 0, 640, 0.95f},
+            {"done.", 0, 1600, 0.95f},
+        };
+        place_untimed(full_collapsed, 6 * sample_rate);
+        check(full_collapsed[0].start_sample == 0 && full_collapsed[0].end_sample == 640 &&
+                  full_collapsed[1].start_sample == 0 && full_collapsed[1].end_sample == 1600,
+              "full collapse: place_untimed() preserves collapse marker instead of stretching end_sample to size");
+
         class CollapsedModel final : public Transcriber {
           public:
             const char *encoder_device() const override { return "test"; }

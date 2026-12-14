@@ -2124,13 +2124,59 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     }
 
     // 3. Group decoded bytes into whitespace-delimited words, referencing onset/last cross-attention by step index.
+    // Track the last non-punctuation token step separately so trailing sentence punctuation ('.', '?', '!', '。', ...)
+    // whose cross-attention slides into trailing silence does not drag the final word's end_sample past speech end.
+    const auto is_punct_only_slice = [](std::string_view s) -> bool {
+        if (s.empty())
+            return true;
+        size_t pos = 0;
+        while (pos < s.size()) {
+            const unsigned char b0 = static_cast<unsigned char>(s[pos]);
+            uint32_t cp = b0;
+            if (b0 < 0x80u) {
+                ++pos;
+            } else if ((b0 & 0xE0u) == 0xC0u && pos + 1 < s.size() &&
+                       (static_cast<unsigned char>(s[pos + 1]) & 0xC0u) == 0x80u) {
+                cp = ((uint32_t(b0 & 0x1Fu) << 6) | uint32_t(static_cast<unsigned char>(s[pos + 1]) & 0x3Fu));
+                pos += 2;
+            } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < s.size() &&
+                       (static_cast<unsigned char>(s[pos + 1]) & 0xC0u) == 0x80u &&
+                       (static_cast<unsigned char>(s[pos + 2]) & 0xC0u) == 0x80u) {
+                cp = ((uint32_t(b0 & 0x0Fu) << 12) | (uint32_t(static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 6) |
+                      uint32_t(static_cast<unsigned char>(s[pos + 2]) & 0x3Fu));
+                pos += 3;
+            } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < s.size() &&
+                       (static_cast<unsigned char>(s[pos + 1]) & 0xC0u) == 0x80u &&
+                       (static_cast<unsigned char>(s[pos + 2]) & 0xC0u) == 0x80u &&
+                       (static_cast<unsigned char>(s[pos + 3]) & 0xC0u) == 0x80u) {
+                cp = ((uint32_t(b0 & 0x07u) << 18) | (uint32_t(static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 12) |
+                      (uint32_t(static_cast<unsigned char>(s[pos + 2]) & 0x3Fu) << 6) |
+                      uint32_t(static_cast<unsigned char>(s[pos + 3]) & 0x3Fu));
+                pos += 4;
+            } else {
+                ++pos;
+            }
+            const bool punct =
+                (cp < 0x80u && (cp == '.' || cp == ',' || cp == '!' || cp == '?' || cp == ';' || cp == ':' ||
+                                cp == '(' || cp == ')' || cp == '[' || cp == ']' || cp == '"' || cp == '\'')) ||
+                cp == 0x00A1u || cp == 0x00ABu || cp == 0x00BBu || cp == 0x00BFu || cp == 0x060Cu || cp == 0x061Bu ||
+                cp == 0x061Fu || (cp >= 0x2018u && cp <= 0x201Fu) || cp == 0x2026u || cp == 0x2039u || cp == 0x203Au ||
+                cp == 0x3001u || cp == 0x3002u || (cp >= 0x300Cu && cp <= 0x300Fu) || cp == 0xFF01u ||
+                cp == 0xFF08u || cp == 0xFF09u || cp == 0xFF0Cu || cp == 0xFF1Au || cp == 0xFF1Bu || cp == 0xFF1Fu;
+            if (!punct)
+                return false;
+        }
+        return true;
+    };
     struct RawWord {
         std::string text;
         double log_prob_sum = 0.0;
         size_t n_toks = 0;
+        size_t lexical_toks = 0;
         float min_margin = 1.f;
         int onset_step = -1;
         int last_step = -1;
+        int last_lexical_step = -1;
     };
     std::vector<RawWord> raw_words;
     RawWord cur_word{};
@@ -2152,23 +2198,36 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         const float gmargin = sc.gen_margins[step];
         const std::string &bytes = vocab.decoded_bytes[size_t(gid)];
         bool tok_recorded = false;
-        for (char ch : bytes) {
+        for (size_t bi = 0; bi < bytes.size();) {
+            const char ch = bytes[bi];
             if (ch == ' ' || ch == char(9) || ch == char(10) || ch == char(13)) {
                 flush_cur();
-            } else {
-                if (!in_word) {
-                    in_word = true;
-                    cur_word.onset_step = int(step);
-                }
-                cur_word.last_step = int(step);
-                cur_word.text += ch;
-                if (!tok_recorded) {
-                    cur_word.log_prob_sum += std::log(double(std::max(gprob, 1e-6f)));
-                    cur_word.n_toks += 1;
-                    cur_word.min_margin = std::min(cur_word.min_margin, gmargin);
-                    tok_recorded = true;
-                }
+                ++bi;
+                continue;
             }
+            size_t bj = bi + 1;
+            while (bj < bytes.size() && bytes[bj] != ' ' && bytes[bj] != char(9) && bytes[bj] != char(10) &&
+                   bytes[bj] != char(13)) {
+                ++bj;
+            }
+            const std::string_view slice(bytes.data() + bi, bj - bi);
+            if (!in_word) {
+                in_word = true;
+                cur_word.onset_step = int(step);
+            }
+            cur_word.last_step = int(step);
+            if (!is_punct_only_slice(slice)) {
+                cur_word.last_lexical_step = int(step);
+                cur_word.lexical_toks += 1;
+            }
+            cur_word.text.append(slice);
+            if (!tok_recorded) {
+                cur_word.log_prob_sum += std::log(double(std::max(gprob, 1e-6f)));
+                cur_word.n_toks += 1;
+                cur_word.min_margin = std::min(cur_word.min_margin, gmargin);
+                tok_recorded = true;
+            }
+            bi = bj;
         }
     }
     flush_cur();
@@ -2234,8 +2293,9 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             end_s = std::max(std::min(n_samples, start_s + frame_samples / 2), next_s);
         } else {
             int peak_f = std::max(0, sc.onset_f[wi]);
-            if (rw.last_step >= 0 && size_t(rw.last_step) < sc.gen_ids.size() && peak_f < f_cap) {
-                const float *attn = sc.token_attn.data() + size_t(rw.last_step) * size_t(valid_t);
+            const int end_step = rw.last_lexical_step >= 0 ? rw.last_lexical_step : rw.last_step;
+            if (end_step >= 0 && size_t(end_step) < sc.gen_ids.size() && peak_f < f_cap) {
+                const float *attn = sc.token_attn.data() + size_t(end_step) * size_t(valid_t);
                 float best_a = attn[size_t(peak_f)];
                 for (int f = peak_f + 1; f < f_cap; ++f) {
                     if (attn[size_t(f)] > best_a) {
@@ -2245,7 +2305,8 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                 }
             }
             const size_t peak_end = std::min(n_samples, size_t(peak_f + 2) * frame_samples);
-            const size_t span_frames = std::max<size_t>(2, std::min<size_t>(6, rw.n_toks + 1));
+            const size_t n_lex = rw.lexical_toks > 0 ? rw.lexical_toks : rw.n_toks;
+            const size_t span_frames = std::max<size_t>(2, std::min<size_t>(6, n_lex + 1));
             const size_t fallback_end = std::min(n_samples, start_s + span_frames * frame_samples);
             end_s = std::max({peak_end, fallback_end, std::min(n_samples, start_s + frame_samples / 2)});
         }
