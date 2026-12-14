@@ -132,8 +132,9 @@ void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING;
 /* Single-owner streaming + batch ASR engine behind opaque C99 handle.
  * Mutating lifecycle calls (load, unload, set_vocab, start_stream, poll_stream, stop_stream, abort_stream,
  * transcribe_wav, inspect_plan, trim_scratch) are serialized by the caller's single-owner queue/thread;
- * push_audio, push_audio_checked, is_model_loaded, is_streaming, dropped_samples, and stream_dropped_samples
- * are wait-free and safe from any real-time thread. */
+ * push_audio and push_audio_checked are wait-free and safe from a real-time audio thread under a strict
+ * single-producer-at-a-time (SPSC) contract (never invoked concurrently from multiple producer threads);
+ * is_model_loaded, is_streaming, dropped_samples, and stream_dropped_samples are wait-free from any thread. */
 typedef struct dictate_loaded_model_c dictate_loaded_model_c;
 typedef struct dictate_engine_c dictate_engine_c;
 
@@ -177,10 +178,18 @@ int dictate_engine_set_vocab(dictate_engine_c *engine, const char *vocab_path, c
 
 int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_code, bool clean_mode, char *err_buf,
                                 size_t err_cap);
+/* Wait-free real-time audio push (convenience wrapper over dictate_engine_push_audio_checked discarding the return).
+ * SPSC contract: callers MUST serialize audio production to at most one producer thread at a time (e.g., a single
+ * real-time audio tap callback); concurrent calls to push_audio / push_audio_checked from multiple threads are
+ * unsupported on the underlying SPSC sample ring. Safe to call concurrently with single-owner stream lifecycle calls. */
 void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, size_t count,
                                float precomputed_rms) DICTATE_NONBLOCKING;
-/* Wait-free audio push returning the exact number of accepted samples (`<= count`; `0` when not streaming or full).
- * Any rejected tail (`count - accepted`) while streaming increments both lifetime and per-stream drop counters. */
+/* Wait-free real-time audio push returning the exact number of accepted samples (`<= count`; `0` when not streaming or
+ * full). Any rejected tail (`count - accepted`) while streaming increments both lifetime and per-stream drop counters.
+ * SPSC contract: at most one producer thread may call push_audio / push_audio_checked at a time; concurrent
+ * multi-producer pushes are unsupported on the underlying SPSC sample ring. Safe to call concurrently with single-owner
+ * start_stream / poll_stream / stop_stream / abort_stream (active-producer fence prevents post-stop/cross-stream
+ * sample or drop-counter contamination). */
 size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *samples, size_t count,
                                          float precomputed_rms) DICTATE_NONBLOCKING;
 void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot);

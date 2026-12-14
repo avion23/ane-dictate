@@ -26,6 +26,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <time.h>
 #include <utility>
 #include <vector>
 
@@ -360,11 +362,14 @@ struct dictate_loaded_model_c {
 struct alignas(128) EngineControlLine {
     std::atomic<bool> model_loaded{false};
     std::atomic<bool> has_native_clean_punct{false};
-    std::atomic<bool> streaming{false};
     std::atomic<uint32_t> busy_state{0};
+    // Packed wait-free stream fence: bit 63 = streaming active, bits [62:0] = active push_audio_checked producers.
+    std::atomic<uint64_t> stream_state{0};
     alignas(16) std::atomic<SegmentResetState> reset_state{SegmentResetState{}};
 };
 static_assert(sizeof(EngineControlLine) == 128, "EngineControlLine must occupy one 128 B cache line");
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "EngineControlLine::stream_state atomic must be lock-free on arm64");
 
 struct alignas(128) EngineTelemetryLine {
     std::atomic<float> latest_rms{0.f};
@@ -375,6 +380,9 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free,
               "stream_dropped_samples atomic must be lock-free on arm64");
 
 struct alignas(128) dictate_engine_c {
+    static constexpr uint64_t kStreamingBit = uint64_t(1) << 63;
+    static constexpr uint64_t kActiveProducersMask = kStreamingBit - 1u;
+
     EngineControlLine ctrl;
     EngineTelemetryLine telemetry;
     alignas(128) uint64_t active_segment_epoch{0};
@@ -390,6 +398,34 @@ struct alignas(128) dictate_engine_c {
     double last_encoder_ms{0.0};
     double last_decoder_ms{0.0};
     std::string vocab_path;
+
+    bool is_streaming() const noexcept DICTATE_NONBLOCKING {
+        return (ctrl.stream_state.load(std::memory_order_acquire) & kStreamingBit) != 0u;
+    }
+
+    // Clears kStreamingBit and waits (lock-free, bounded) for any in-flight DICTATE_NONBLOCKING
+    // push_audio_checked() producer to finish mutating audio_ring / telemetry before draining,
+    // snapshotting final stream_dropped_samples, or resetting stream state.
+    bool stop_and_quiesce_producers() noexcept {
+        const uint64_t prev = ctrl.stream_state.fetch_and(~kStreamingBit, std::memory_order_acq_rel);
+        const bool was_streaming = (prev & kStreamingBit) != 0u;
+        if ((prev & kActiveProducersMask) == 0u)
+            return was_streaming;
+        constexpr uint32_t kSpinYields = 64u;
+        constexpr uint32_t kMaxSleepSteps = 20000u; // ~1 s worst-case bound under scheduler preemption
+        for (uint32_t i = 0; i < kSpinYields; ++i) {
+            if ((ctrl.stream_state.load(std::memory_order_acquire) & kActiveProducersMask) == 0u)
+                return was_streaming;
+            std::this_thread::yield();
+        }
+        const struct timespec pause_ns{0, 50000};
+        for (uint32_t i = 0; i < kMaxSleepSteps; ++i) {
+            if ((ctrl.stream_state.load(std::memory_order_acquire) & kActiveProducersMask) == 0u)
+                return was_streaming;
+            (void)::nanosleep(&pause_ns, nullptr);
+        }
+        return was_streaming;
+    }
 
     uint64_t advance_reset_state(uint64_t cursor) noexcept DICTATE_NONBLOCKING {
         SegmentResetState cur = ctrl.reset_state.load(std::memory_order_acquire);
@@ -407,7 +443,7 @@ struct alignas(128) dictate_engine_c {
     }
 
     void reset_session(bool reserve_audio = false) {
-        ctrl.streaming.store(false, std::memory_order_release);
+        (void)stop_and_quiesce_producers();
         audio_ring.discard_all();
         audio.reset(SampleWindow::Mode::sliding_window, audio::window_cap_samples);
         if (!reserve_audio)
@@ -429,7 +465,7 @@ struct alignas(128) dictate_engine_c {
             const SegmentResetState rs = ctrl.reset_state.load(std::memory_order_acquire);
             if (rs.epoch <= active_segment_epoch)
                 return;
-            const bool is_active = allow_while_stopping || ctrl.streaming.load(std::memory_order_acquire);
+            const bool is_active = allow_while_stopping || is_streaming();
             if (is_active) {
                 const uint64_t ring_r = static_cast<uint64_t>(audio_ring.read_cursor());
                 const uint64_t cut = rs.cursor;
@@ -466,7 +502,7 @@ struct alignas(128) dictate_engine_c {
     void drain_coherent() {
         for (;;) {
             apply_pending_segment_reset();
-            if (!ctrl.streaming.load(std::memory_order_acquire))
+            if (!is_streaming())
                 return;
             const size_t high_water = audio_ring.write_cursor();
             const SegmentResetState rs = ctrl.reset_state.load(std::memory_order_acquire);
@@ -850,12 +886,12 @@ void dictate_engine_destroy(dictate_engine_c *engine) {
 bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
     if (!engine)
         return false;
-    if (engine->ctrl.streaming.load(std::memory_order_acquire))
+    if (engine->ctrl.stream_state.load(std::memory_order_acquire) != 0u)
         return false;
     TrimGuard trim_guard(engine->ctrl.busy_state);
     if (!trim_guard.acquired())
         return false;
-    if (engine->ctrl.streaming.load(std::memory_order_acquire))
+    if (engine->ctrl.stream_state.load(std::memory_order_acquire) != 0u)
         return false;
     try {
         if (engine->model && engine->model->transcriber)
@@ -880,7 +916,7 @@ bool dictate_engine_has_native_clean_punctuation(const dictate_engine_c *engine)
 }
 
 bool dictate_engine_is_streaming(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
-    return engine && engine->ctrl.streaming.load(std::memory_order_acquire);
+    return engine && engine->is_streaming();
 }
 
 size_t dictate_engine_available_samples(const dictate_engine_c *engine) DICTATE_NONBLOCKING {
@@ -1132,14 +1168,14 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
         engine->model->transcriber->set_active_languages(active_mask);
         engine->model->transcriber->set_clean_mode(clean_mode);
         engine->session_language = active_mask.primary_or_detect();
-        engine->ctrl.streaming.store(true, std::memory_order_release);
+        engine->ctrl.stream_state.fetch_or(dictate_engine_c::kStreamingBit, std::memory_order_release);
         return 0;
     } catch (const std::exception &e) {
-        engine->ctrl.streaming.store(false, std::memory_order_release);
+        (void)engine->stop_and_quiesce_producers();
         write_str(err_buf, err_cap, e.what());
         return 10;
     } catch (...) {
-        engine->ctrl.streaming.store(false, std::memory_order_release);
+        (void)engine->stop_and_quiesce_producers();
         write_str(err_buf, err_cap, "Unknown error starting stream.");
         return 10;
     }
@@ -1149,24 +1185,31 @@ size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *
                                          float precomputed_rms) DICTATE_NONBLOCKING {
     if (!engine || !samples || count == 0)
         return 0;
-    if (!engine->ctrl.streaming.load(std::memory_order_acquire))
+    if ((engine->ctrl.stream_state.load(std::memory_order_acquire) & dictate_engine_c::kStreamingBit) == 0u)
         return 0;
+    const uint64_t prev = engine->ctrl.stream_state.fetch_add(1u, std::memory_order_acq_rel);
+    if ((prev & dictate_engine_c::kStreamingBit) == 0u) {
+        engine->ctrl.stream_state.fetch_sub(1u, std::memory_order_release);
+        return 0;
+    }
     const size_t kept = engine->audio_ring.push_sanitized(samples, count);
     if (kept < count) {
         engine->telemetry.stream_dropped_samples.fetch_add(uint64_t(count - kept), std::memory_order_relaxed);
     }
-    if (kept == 0)
-        return 0;
-    if (precomputed_rms >= 0.f && detail::is_finite_f32(precomputed_rms) && kept == count) {
-        engine->telemetry.latest_rms.store(precomputed_rms, std::memory_order_relaxed);
-        return kept;
+    if (kept > 0) {
+        if (precomputed_rms >= 0.f && detail::is_finite_f32(precomputed_rms) && kept == count) {
+            engine->telemetry.latest_rms.store(precomputed_rms, std::memory_order_relaxed);
+        } else {
+            double sum_sq = 0.0;
+            for (size_t i = 0; i < kept; ++i) {
+                const float s = detail::sanitize_unit_f32(samples[i]);
+                sum_sq += double(s) * double(s);
+            }
+            engine->telemetry.latest_rms.store(float(__builtin_sqrt(sum_sq / double(kept))),
+                                               std::memory_order_relaxed);
+        }
     }
-    double sum_sq = 0.0;
-    for (size_t i = 0; i < kept; ++i) {
-        const float s = detail::sanitize_unit_f32(samples[i]);
-        sum_sq += double(s) * double(s);
-    }
-    engine->telemetry.latest_rms.store(float(__builtin_sqrt(sum_sq / double(kept))), std::memory_order_relaxed);
+    engine->ctrl.stream_state.fetch_sub(1u, std::memory_order_release);
     return kept;
 }
 
@@ -1192,7 +1235,7 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
     }
     try {
         engine->drain_coherent();
-        const bool active = engine->ctrl.streaming.load(std::memory_order_acquire);
+        const bool active = engine->is_streaming();
         const size_t total_samples = engine->audio.end();
         const double audio_sec = double(total_samples) / double(audio::sample_rate);
         if (!active || !engine->model || !engine->model->transcriber) {
@@ -1263,7 +1306,7 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
         return;
     }
     try {
-        const bool was_streaming = engine->ctrl.streaming.exchange(false, std::memory_order_acq_rel);
+        const bool was_streaming = engine->stop_and_quiesce_producers();
         engine->telemetry.latest_rms.store(0.f, std::memory_order_relaxed);
         if (was_streaming)
             (void)engine->audio_ring.drain(engine->audio);
@@ -1332,7 +1375,7 @@ void dictate_engine_abort_stream(dictate_engine_c *engine) {
     try {
         engine->reset_session();
     } catch (...) {
-        engine->ctrl.streaming.store(false, std::memory_order_release);
+        (void)engine->stop_and_quiesce_producers();
     }
 }
 
@@ -1373,7 +1416,7 @@ void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_
     if (!op_guard.acquired())
         return;
     try {
-        if (!engine->ctrl.streaming.load(std::memory_order_acquire))
+        if (!engine->is_streaming())
             return;
         const uint64_t now_cursor = static_cast<uint64_t>(engine->audio_ring.write_cursor());
         const uint64_t req_cursor = static_cast<uint64_t>(target_write_cursor);

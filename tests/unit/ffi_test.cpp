@@ -1274,6 +1274,191 @@ void test_ffi_stream_dropped_samples_propagation() {
     dictate_engine_destroy(eng);
 }
 
+class StressNoopTranscriber final : public dictate::Transcriber {
+  public:
+    const char *encoder_device() const override { return "StressNoop"; }
+
+  protected:
+    std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+    std::vector<dictate::Word> transcribe_words(const float *, size_t, dictate::Language) override { return {}; }
+};
+
+void test_ffi_concurrent_push_boundary_fence_stress() {
+    auto tr = std::make_unique<StressNoopTranscriber>();
+    dictate_engine_c *eng = dictate_engine_create();
+    dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+    char err[256]{};
+    dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+
+    constexpr size_t kCap = dictate::SpscSampleRing::capacity;
+    std::vector<float> big_chunk(kCap + 2048u);
+    for (size_t i = 0; i < big_chunk.size(); ++i)
+        big_chunk[i] = (i & 1u) ? 0.25f : -0.25f;
+    std::vector<float> med_chunk(kCap / 4u + 1024u);
+    for (size_t i = 0; i < med_chunk.size(); ++i)
+        med_chunk[i] = (i & 1u) ? 0.2f : -0.2f;
+    std::vector<float> tiny_chunk(128u, 0.1f);
+
+    std::atomic<bool> stop_producer{false};
+    std::atomic<bool> use_tiny_mode{false};
+    std::atomic<uint64_t> producer_iters{0};
+    std::atomic<uint64_t> producer_tiny_iters{0};
+    std::atomic<uint64_t> total_accepted{0};
+
+    // Single RT-style producer hammering push_audio_checked concurrently with stream lifecycle transitions.
+    std::thread producer([&] {
+        uint64_t iter = 0;
+        while (!stop_producer.load(std::memory_order_acquire)) {
+            const bool tiny = use_tiny_mode.load(std::memory_order_acquire);
+            const float *src = tiny ? tiny_chunk.data() : ((iter & 1u) ? big_chunk.data() : med_chunk.data());
+            const size_t len = tiny ? tiny_chunk.size() : ((iter & 1u) ? big_chunk.size() : med_chunk.size());
+            const size_t kept = dictate_engine_push_audio_checked(eng, src, len, 0.2f);
+            total_accepted.fetch_add(uint64_t(kept), std::memory_order_relaxed);
+            ++iter;
+            producer_iters.store(iter, std::memory_order_release);
+            if (tiny) {
+                producer_tiny_iters.fetch_add(1u, std::memory_order_release);
+            }
+        }
+    });
+
+    bool all_starts_ok = true;
+    bool all_stop_snapshots_consistent = true;
+    bool all_stop_exact_conservation = true;
+    bool all_post_stop_quiescent = true;
+    bool all_post_abort_quiescent = true;
+    bool all_clean_stream_zero_drops = true;
+    uint64_t total_stop_stream_drops = 0;
+
+    constexpr int kCycles = 200;
+    for (int cycle = 0; cycle < kCycles; ++cycle) {
+        use_tiny_mode.store(false, std::memory_order_release);
+
+        // Engine is idle & quiescent before start_stream.
+        const uint64_t lifetime_before = uint64_t(dictate_engine_dropped_samples(eng));
+        if (dictate_engine_available_samples(eng) != 0u)
+            all_post_stop_quiescent = false;
+
+        if (dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) != 0) {
+            all_starts_ok = false;
+            break;
+        }
+
+        // Let the producer execute several concurrent overflowing pushes during this stream.
+        const uint64_t start_iter = producer_iters.load(std::memory_order_acquire);
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (producer_iters.load(std::memory_order_acquire) < start_iter + 6u &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::yield();
+        }
+
+        if ((cycle % 3) == 0) {
+            dictate_poll_snapshot_c poll_snap{};
+            dictate_engine_poll_stream(eng, &poll_snap);
+            dictate_poll_snapshot_free(&poll_snap);
+        }
+
+        if ((cycle & 1) == 0) {
+            // Stop cycle: snapshot dropped_samples must be exact and quiescent while producer keeps hammering.
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_stop_stream(eng, &snap);
+            const uint64_t stream_drops_imm = dictate_engine_stream_dropped_samples(eng);
+            const uint64_t lifetime_after = uint64_t(dictate_engine_dropped_samples(eng));
+            const size_t avail_after = dictate_engine_available_samples(eng);
+
+            if (!snap.is_finished || snap.dropped_samples != stream_drops_imm)
+                all_stop_snapshots_consistent = false;
+            if (lifetime_after - lifetime_before != snap.dropped_samples)
+                all_stop_exact_conservation = false;
+            if (avail_after != 0u)
+                all_post_stop_quiescent = false;
+            total_stop_stream_drops += snap.dropped_samples;
+
+            // Keep producer hammering while stopped: zero post-stop ring writes or drop-counter drift permitted.
+            const uint64_t post_stop_iter = producer_iters.load(std::memory_order_acquire);
+            for (int w = 0; w < 64; ++w) {
+                std::this_thread::yield();
+                if (producer_iters.load(std::memory_order_acquire) >= post_stop_iter + 8u)
+                    break;
+            }
+            if (dictate_engine_stream_dropped_samples(eng) != snap.dropped_samples ||
+                uint64_t(dictate_engine_dropped_samples(eng)) != lifetime_after ||
+                dictate_engine_available_samples(eng) != 0u) {
+                all_post_stop_quiescent = false;
+            }
+            dictate_poll_snapshot_free(&snap);
+        } else {
+            // Abort cycle: stream_dropped_samples and ring must be 0 and stay 0 while producer keeps hammering.
+            dictate_engine_abort_stream(eng);
+            const uint64_t stream_drops_imm = dictate_engine_stream_dropped_samples(eng);
+            const uint64_t lifetime_after = uint64_t(dictate_engine_dropped_samples(eng));
+            const size_t avail_after = dictate_engine_available_samples(eng);
+            if (stream_drops_imm != 0u || avail_after != 0u)
+                all_post_abort_quiescent = false;
+
+            const uint64_t post_abort_iter = producer_iters.load(std::memory_order_acquire);
+            for (int w = 0; w < 64; ++w) {
+                std::this_thread::yield();
+                if (producer_iters.load(std::memory_order_acquire) >= post_abort_iter + 8u)
+                    break;
+            }
+            if (dictate_engine_stream_dropped_samples(eng) != 0u ||
+                uint64_t(dictate_engine_dropped_samples(eng)) != lifetime_after ||
+                dictate_engine_available_samples(eng) != 0u) {
+                all_post_abort_quiescent = false;
+            }
+
+            // Follow overflowing abort immediately with a tiny non-overflowing stream: zero cross-stream drops.
+            if ((cycle % 5) == 1) {
+                use_tiny_mode.store(true, std::memory_order_release);
+                const uint64_t tiny_before = producer_tiny_iters.load(std::memory_order_acquire);
+                const auto tiny_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                while (producer_tiny_iters.load(std::memory_order_acquire) == tiny_before &&
+                       std::chrono::steady_clock::now() < tiny_deadline) {
+                    std::this_thread::yield();
+                }
+                if (dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) != 0) {
+                    all_starts_ok = false;
+                    break;
+                }
+                const uint64_t tiny_in_stream = producer_tiny_iters.load(std::memory_order_acquire);
+                for (int w = 0; w < 16; ++w) {
+                    std::this_thread::yield();
+                    if (producer_tiny_iters.load(std::memory_order_acquire) >= tiny_in_stream + 2u)
+                        break;
+                }
+                dictate_poll_snapshot_c clean_snap{};
+                dictate_engine_stop_stream(eng, &clean_snap);
+                if (!clean_snap.is_finished || clean_snap.dropped_samples != 0u ||
+                    dictate_engine_stream_dropped_samples(eng) != 0u) {
+                    all_clean_stream_zero_drops = false;
+                }
+                dictate_poll_snapshot_free(&clean_snap);
+            }
+        }
+    }
+
+    stop_producer.store(true, std::memory_order_release);
+    producer.join();
+
+    check(all_starts_ok, "concurrent fence stress: all start_stream cycles succeeded");
+    check(all_stop_snapshots_consistent,
+          "concurrent fence stress: stop_stream snapshot dropped_samples always matches stream_dropped_samples");
+    check(all_stop_exact_conservation,
+          "concurrent fence stress: lifetime dropped delta equals exact stop_stream dropped_samples");
+    check(all_post_stop_quiescent,
+          "concurrent fence stress: zero post-stop ring writes or drop-counter drift under producer hammering");
+    check(all_post_abort_quiescent,
+          "concurrent fence stress: zero post-abort ring writes or drop-counter contamination under producer hammering");
+    check(all_clean_stream_zero_drops,
+          "concurrent fence stress: non-overflowing stream after overflowing abort sees zero cross-stream drops");
+    check(producer_iters.load(std::memory_order_acquire) > uint64_t(kCycles) &&
+              total_accepted.load(std::memory_order_relaxed) > 0u && total_stop_stream_drops > 0u,
+          "concurrent fence stress: exercised real concurrent pushes, accepts, and ring overflows");
+
+    dictate_engine_destroy(eng);
+}
+
 } // namespace
 
 int main() {
@@ -1284,6 +1469,7 @@ int main() {
     test_idle_scratch_reclaim_ffi();
     test_ffi_confidence_attribution_and_future_cursor_reset_guard();
     test_ffi_stream_dropped_samples_propagation();
+    test_ffi_concurrent_push_boundary_fence_stress();
     if (failures == 0)
         std::puts("ffi_test: all checks passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
