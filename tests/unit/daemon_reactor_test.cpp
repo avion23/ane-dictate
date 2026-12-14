@@ -729,6 +729,30 @@ int main() {
             check(rec.stop_count.load() == stops_before && rec.state.load() == Recorder::CaptureState::stopped,
                   "queued STOP superseded by ABORT never runs stop()");
 
+            // Full 4-slot pool saturation + ABORT: physical recorder teardown must happen-before the very first
+            // superseded client observes "ERR aborted" on its socket.
+            check(pause_actor_at_empty_cut("START"), "START enters recording before 4-slot saturated ABORT");
+            std::array<Fd, 4> sat{Fd(raw_connect(test_sock)), Fd(raw_connect(test_sock)), Fd(raw_connect(test_sock)),
+                                  Fd(raw_connect(test_sock))};
+            write_all(sat[0].get(), "STOP\n");
+            write_all(sat[1].get(), "TRANSCRIBE " + wav_path + " en\n");
+            write_all(sat[2].get(), "START\n");
+            write_all(sat[3].get(), "STOP\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            (void)request(test_sock, "STATUS");
+            check(*request(test_sock, "ABORT") == "OK", "ABORT succeeds while all 4 pool slots are queued");
+            resume_actor_from_empty_cut();
+            const auto first_sat_r = read_line(sat[0].get(), max_reply, Clock::now() + std::chrono::seconds(2));
+            const auto state_at_first_reply = rec.state.load(std::memory_order_acquire);
+            check(first_sat_r && *first_sat_r == "ERR aborted" &&
+                      state_at_first_reply == Recorder::CaptureState::stopped &&
+                      rec.stop_count.load() == stops_before,
+                  "physical recorder abort happens-before first ERR aborted reply under 4-slot saturation");
+            for (size_t i = 1; i < sat.size(); ++i) {
+                const auto r = read_line(sat[i].get(), max_reply, Clock::now() + std::chrono::seconds(2));
+                check(r && *r == "ERR aborted", "remaining saturated slots also return ERR aborted");
+            }
+
             // Queued TRANSCRIBE superseded by ABORT must return ERR aborted without entering inference.
             const int calls_before = tmodel.calls.load(std::memory_order_acquire);
             check(pause_actor_at_empty_cut("RELOAD_VOCAB"), "pause actor before queued TRANSCRIBE+ABORT");

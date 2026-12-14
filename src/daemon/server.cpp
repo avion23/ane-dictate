@@ -590,12 +590,16 @@ class EngineActor {
             if (call.abort_watermark > handled)
                 execute_abort(call.abort_watermark);
             // Reject any START, STOP, or TRANSCRIBE superseded by a newer ABORT (already applied or pending).
+            // Execute the superseding abort BEFORE publishing "ERR aborted" so callers never observe an active
+            // microphone or non-idle SessionState after receiving their abort rejection.
             const uint64_t applied = handled_abort_seq_.load(std::memory_order_relaxed);
             const uint64_t latest_abort = std::max(applied, abort_seq_.load(std::memory_order_acquire));
             const bool abort_supersedes =
                 call.kind == SocketCall::Kind::start || call.kind == SocketCall::Kind::stop ||
                 call.kind == SocketCall::Kind::transcribe;
             if (abort_supersedes && (call.abort_watermark < applied || latest_abort > call.seq)) {
+                if (latest_abort > applied)
+                    execute_abort(latest_abort);
                 call.reply = "ERR aborted";
             } else {
                 try {
@@ -617,7 +621,7 @@ class EngineActor {
             }
             completion_wake_.signal();
         }
-        if (!mailbox_->quitting() && submit_queue_.empty())
+        if (!mailbox_->quitting())
             (void)handle_pending_abort();
     }
 
