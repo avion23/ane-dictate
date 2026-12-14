@@ -1301,18 +1301,32 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
 
     std::atomic<bool> stop_producer{false};
     std::atomic<bool> use_tiny_mode{false};
+    std::atomic<uint32_t> tiny_push_budget{0};
     std::atomic<uint64_t> producer_iters{0};
     std::atomic<uint64_t> producer_tiny_iters{0};
     std::atomic<uint64_t> total_accepted{0};
 
     // Single RT-style producer hammering push_audio_checked concurrently with stream lifecycle transitions.
+    // In tiny (non-overflowing) mode, cap accepted chunks per test stream to 128 x 128 = 16384 samples (< kCap = 65536)
+    // so an OS scheduler preemption > 20 us between start_stream and stop_stream cannot genuinely overflow the ring.
     std::thread producer([&] {
         uint64_t iter = 0;
         while (!stop_producer.load(std::memory_order_acquire)) {
             const bool tiny = use_tiny_mode.load(std::memory_order_acquire);
+            if (tiny && tiny_push_budget.load(std::memory_order_acquire) == 0u) {
+                producer_tiny_iters.fetch_add(1u, std::memory_order_release);
+                std::this_thread::yield();
+                continue;
+            }
             const float *src = tiny ? tiny_chunk.data() : ((iter & 1u) ? big_chunk.data() : med_chunk.data());
             const size_t len = tiny ? tiny_chunk.size() : ((iter & 1u) ? big_chunk.size() : med_chunk.size());
             const size_t kept = dictate_engine_push_audio_checked(eng, src, len, 0.2f);
+            if (tiny && kept > 0u) {
+                uint32_t rem = tiny_push_budget.load(std::memory_order_relaxed);
+                while (rem > 0u &&
+                       !tiny_push_budget.compare_exchange_weak(rem, rem - 1u, std::memory_order_acq_rel)) {
+                }
+            }
             total_accepted.fetch_add(uint64_t(kept), std::memory_order_relaxed);
             ++iter;
             producer_iters.store(iter, std::memory_order_release);
@@ -1410,6 +1424,7 @@ void test_ffi_concurrent_push_boundary_fence_stress() {
 
             // Follow overflowing abort immediately with a tiny non-overflowing stream: zero cross-stream drops.
             if ((cycle % 5) == 1) {
+                tiny_push_budget.store(128u, std::memory_order_release); // max 16384 accepted samples << 65536 ring cap
                 use_tiny_mode.store(true, std::memory_order_release);
                 const uint64_t tiny_before = producer_tiny_iters.load(std::memory_order_acquire);
                 const auto tiny_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
