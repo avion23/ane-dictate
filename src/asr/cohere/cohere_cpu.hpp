@@ -76,6 +76,9 @@ inline constexpr int mels = 128, n_fft = 512, win_length = 400, hop = 160, bins 
 inline constexpr float preemphasis = 0.97f, log_guard = 0x1p-24f, norm_eps = 1e-5f;
 inline constexpr int sub_channels = 256, sub_freq = mels / 8;
 inline constexpr int bucket_small = 32, bucket_large = 112;
+// Prompt (6) + 42 draft tokens = 48 <= gemm_batch_blk(3072) and <= gemm_batch_blk(1024): every decoder Matrix8
+// streams in a single contiguous L1D-hot gemm8 pass during self-speculative live prefix verification.
+inline constexpr int max_spec_draft_tokens = 42;
 inline constexpr size_t frame_samples = size_t(hop) * 8; // 80 ms = 1,280 samples per 8x subsampled encoder frame
 inline constexpr size_t ane_max_chunk_samples = size_t(bucket_large) * frame_samples; // 143,360 samples = 8.96 s
 
@@ -117,6 +120,7 @@ struct CohereMelScratch {
     const float *prev_hann = nullptr;
     int prev_len = 0;
     int cached_frames = 0;
+    size_t last_prefix_same = 0;
 
     size_t capacity_bytes() const noexcept;
     void trim() noexcept;
@@ -258,8 +262,11 @@ class CohereDecoder {
 
     // Greedy autoregressive decode over row-major enc_row [valid_t][enc_hidden], returning words with
     // per-word confidence, top1-top2 margin, and monotonic L2 cross-attention acoustic [start_sample, end_sample].
+    // When optional `draft_ids[0..draft_count)` is supplied (e.g. previous live tick's tokens over a shared audio
+    // prefix), verifies the draft causally in a single batched Matrix8 gemm8 pass with bit-identical greedy output.
     std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
-                             bool clean_mode, size_t lanes, Scratch &sc) const;
+                             bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids = nullptr,
+                             size_t draft_count = 0) const;
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
@@ -306,8 +313,26 @@ class CohereBackend : public Transcriber {
         ScratchShareGuard &operator=(const ScratchShareGuard &) = delete;
     };
 
+    struct PrefixDraftCache {
+        std::vector<int> token_ids;
+        size_t prev_samples = 0;
+        Language language = Language::detect;
+        bool clean_mode = true;
+
+        size_t capacity_bytes() const noexcept { return token_ids.capacity() * sizeof(int); }
+        void clear() noexcept {
+            token_ids.clear();
+            prev_samples = 0;
+        }
+        void trim() noexcept {
+            std::vector<int>().swap(token_ids);
+            prev_samples = 0;
+        }
+    };
+
     Language resolve_language(Language language) const noexcept;
-    std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language);
+    std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language,
+                                           const int *draft_ids = nullptr, size_t draft_count = 0);
 
     // Encodes samples[0..n) -> row-major [valid_t][enc_hidden] owned by subclass; returns valid_t (0 if too short).
     virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;
@@ -322,6 +347,7 @@ class CohereBackend : public Transcriber {
     CohereMelScratch mel_scratch_;
     CohereSubsampling::Scratch sub_scratch_;
     CohereDecoder::Scratch dec_scratch_;
+    PrefixDraftCache draft_cache_{};
     LanguageMask active_languages_ = LanguageMask::all_supported();
     bool clean_mode_ = true;
     size_t lanes_ = 1;

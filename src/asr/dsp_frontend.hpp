@@ -170,6 +170,7 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
     sc.prev_len = 0;
     sc.prev_fb = nullptr;
     sc.prev_hann = nullptr;
+    sc.last_prefix_same = 0;
 
     // Validate every newly supplied sample (reused prefix was already validated under the same invariant).
     if (!ane_io::all_finite(samples + same, size_t(n) - same))
@@ -343,6 +344,7 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
     sc.cached_frames = frames;
     sc.prev_fb = filterbank;
     sc.prev_hann = hann;
+    sc.last_prefix_same = same;
     return sc.mel;
 }
 

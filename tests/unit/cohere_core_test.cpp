@@ -2238,10 +2238,219 @@ void test_idle_scratch_reclaim() {
               "CohereMelScratch populates buffers and prefix cache");
         mel_sc.trim();
         check(mel_sc.capacity_bytes() == 0 && mel_sc.cached_frames == 0 && mel_sc.prev_len == 0 &&
-                  mel_sc.prev_fb == nullptr && mel_sc.prev_hann == nullptr,
+                  mel_sc.last_prefix_same == 0 && mel_sc.prev_fb == nullptr && mel_sc.prev_hann == nullptr,
               "CohereMelScratch::trim zeroes capacity and invalidates prefix cache metadata");
         const std::vector<float> replay_mel = mel.compute(wav.data(), int(wav.size()), f2, mel_sc);
         check(f1 == f2 && ref_mel == replay_mel, "CohereMelFrontend output is bit-identical after mel_sc.trim()");
+        (void)mel.compute(wav.data(), int(wav.size()), f2, mel_sc);
+        check(mel_sc.last_prefix_same == wav.size(), "CohereMelFrontend records exact bit-identical prefix length");
+    }
+}
+
+void test_self_speculative_prefix_batch_bit_exactness() {
+    using namespace dictate::cohere;
+
+    // 1. Multi-layer (3L, GQA 4Q/2KV, hd=64, d_dec=256) deterministic 6-token sequence -> EOS:
+    //    verifies bit-for-bit identity across full draft match, prefix draft + continuation, mismatch at 0,
+    //    mid-draft mismatch, over-long draft (early EOS), malformed/EOS draft truncation, 1-lane vs 4-lane,
+    //    and zero scratch buffer reallocation across draft_count transitions.
+    {
+        CohereDecoder dec{};
+        dec.vocab.enc_hidden = 64;
+        dec.vocab.dec_hidden = 256;
+        dec.vocab.dec_layers = 3;
+        dec.vocab.dec_q_heads = 4;
+        dec.vocab.dec_kv_heads = 2;
+        dec.vocab.dec_head_dim = 64;
+        dec.vocab.dec_ffn = 256;
+        dec.vocab.dec_vocab = 32;
+        dec.vocab.eos_id = 3;
+        dec.vocab.nospeech_id = 1;
+        dec.vocab.max_length = 32;
+        dec.vocab.control_ids = {
+            {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+            {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+            {"<|verbatim|>", 10}, {"<|en|>", 11},
+        };
+        dec.vocab.is_special.assign(32, 0);
+        for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+            dec.vocab.is_special[size_t(id)] = 1;
+        dec.vocab.decoded_bytes.assign(32, "x");
+        dec.vocab.decoded_bytes[0] = " ";
+        const std::array<int, 6> seq_toks = {12, 13, 14, 15, 16, 17};
+        const std::array<const char *, 6> seq_pieces = {" alpha", " beta", " gamma", ",", " delta", "."};
+        for (size_t i = 0; i < seq_toks.size(); ++i)
+            dec.vocab.decoded_bytes[size_t(seq_toks[i])] = seq_pieces[i];
+
+        const auto make_sin_m8 = [](size_t rows, size_t cols, float scale, float phase) {
+            std::vector<float> buf(rows * cols);
+            for (size_t i = 0; i < buf.size(); ++i)
+                buf[i] = scale * std::sin(float(i + 1) * 0.053f + phase);
+            return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+        };
+
+        // Chain basis axes 0..6 via layer-0 FFN while keeping non-zero self/cross attention on layers 1..2 so causal
+        // self-KV cache and L1 cross-attention alignment (align_layer = 1) actively depend on every token position.
+        std::vector<float> lm(32 * 256, 0.f);
+        for (size_t i = 0; i < seq_toks.size(); ++i)
+            lm[size_t(seq_toks[i]) * 256 + i + 1] = 1.0f;
+        lm[3 * 256 + 7] = 1.0f; // step 6 -> EOS (id=3)
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 32, 256);
+
+        dec.special_embeds.ids = {0, 1, 3, 4, 5, 7, 8, 9, 10, 11};
+        dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 256, 0.f);
+        dec.special_embeds.vecs[2 * 256 + 7] = 1.0f; // id=3 exact FP32 EOS override
+        dec.special_embeds.vecs[9 * 256 + 0] = 1.0f; // id=11 (<|en|>) -> axis 0
+        dec.final_norm.assign(256, 1.0f);
+        dec.rope_inv_freq.resize(32);
+        for (int j = 0; j < 32; ++j)
+            dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(10000.0, double(2 * j) / 64.0));
+
+        for (int l = 0; l < 3; ++l) {
+            CohereDecoderLayer ly{};
+            ly.self_norm.assign(256, 1.0f);
+            ly.self_qkv = make_sin_m8(size_t((4 + 2 * 2) * 64), 256, 0.015f, float(l) + 0.1f);
+            ly.self_o = make_sin_m8(256, 256, 0.005f, float(l) + 0.2f);
+            ly.self_qn.assign(64, 1.0f);
+            ly.self_kn.assign(64, 1.0f);
+            ly.cross_norm.assign(256, 1.0f);
+            ly.cross_q = make_sin_m8(256, 256, 0.02f, float(l) + 0.3f);
+            ly.cross_kv = make_sin_m8(512, 64, 0.03f, float(l) + 0.4f);
+            ly.cross_o = make_sin_m8(256, 256, 0.005f, float(l) + 0.5f);
+            ly.cross_qn.assign(64, 1.0f);
+            ly.cross_kn.assign(64, 1.0f);
+            ly.ffn_norm.assign(256, 1.0f);
+            if (l == 0) {
+                std::vector<float> gu(512 * 256, 0.f), down(256 * 256, 0.f);
+                for (size_t k = 0; k < 7; ++k) {
+                    gu[k * 256 + k] = 1.0f;
+                    gu[(256 + k) * 256 + k] = 1.0f;
+                    down[(k + 1) * 256 + k] = 12.0f;
+                }
+                ly.ffn_gu = dictate::simd::quantize_matrix(gu.data(), nullptr, 512, 256);
+                ly.ffn_down = dictate::simd::quantize_matrix(down.data(), nullptr, 256, 256);
+            } else {
+                ly.ffn_gu = make_sin_m8(512, 256, 0.004f, float(l) + 0.6f);
+                ly.ffn_down = make_sin_m8(256, 256, 0.004f, float(l) + 0.7f);
+            }
+            dec.layers.push_back(std::move(ly));
+        }
+
+        constexpr int valid_t = 20;
+        const size_t n_samples = size_t(valid_t) * frame_samples;
+        std::vector<float> enc_row(size_t(valid_t) * 64);
+        for (size_t i = 0; i < enc_row.size(); ++i)
+            enc_row[i] = 0.25f * std::sin(float(i + 1) * 0.09f);
+
+        CohereDecoder::Scratch ref_sc{};
+        const auto ref_words = dec.decode(enc_row.data(), valid_t, n_samples, dictate::Language::en, true, 1, ref_sc);
+        check(ref_sc.gen_ids.size() == 6 && !ref_words.empty(), "speculative ref: generated expected 6-token sequence");
+
+        const std::vector<std::vector<int>> drafts = {
+            ref_sc.gen_ids,                                         // exact full match -> EOS in 0 single-token steps
+            {12, 13, 14},                                           // partial prefix match + 3 single-token steps
+            {20, 13, 14, 15, 16, 17},                               // mismatch at index 0
+            {12, 13, 14, 22, 16, 17},                               // mismatch at index 3
+            {12, 13, 14, 15, 16, 17, 18, 19, 20},                   // over-long draft (early EOS at step 6)
+            {12, 13, 3, 15, 16},                                    // EOS inside draft (cleanly truncated before EOS)
+            {12, 13, -1, 999},                                      // out-of-range IDs inside draft (cleanly truncated)
+        };
+
+        CohereDecoder::Scratch reuse_sc{};
+        (void)dec.decode(enc_row.data(), valid_t, n_samples, dictate::Language::en, true, 4, reuse_sc);
+        const float *pfx_ptr = reuse_sc.pf_x.data();
+        const float *pfgu_ptr = reuse_sc.pf_gu.data();
+        const float *lg_ptr = reuse_sc.logits.data();
+        const float *sk_ptr = reuse_sc.self_k.data();
+        const float *ta_ptr = reuse_sc.token_attn.data();
+
+        for (size_t lanes : {size_t(1), size_t(4)}) {
+            for (const auto &draft : drafts) {
+                const auto got = dec.decode(enc_row.data(), valid_t, n_samples, dictate::Language::en, true, lanes,
+                                            reuse_sc, draft.data(), draft.size());
+                check(reuse_sc.gen_ids == ref_sc.gen_ids, "speculative draft: gen_ids bit-for-bit identical");
+                check(reuse_sc.gen_probs == ref_sc.gen_probs, "speculative draft: gen_probs bit-for-bit identical");
+                check(reuse_sc.gen_margins == ref_sc.gen_margins, "speculative draft: gen_margins bit-for-bit identical");
+                check(got.size() == ref_words.size(), "speculative draft: word count identical");
+                for (size_t i = 0; i < got.size(); ++i) {
+                    check(got[i].text == ref_words[i].text && got[i].start_sample == ref_words[i].start_sample &&
+                              got[i].end_sample == ref_words[i].end_sample &&
+                              got[i].confidence == ref_words[i].confidence && got[i].margin == ref_words[i].margin,
+                          "speculative draft: Word fields bit-for-bit identical to non-drafted decode");
+                }
+                check(reuse_sc.pf_x.data() == pfx_ptr && reuse_sc.pf_gu.data() == pfgu_ptr &&
+                          reuse_sc.logits.data() == lg_ptr && reuse_sc.self_k.data() == sk_ptr &&
+                          reuse_sc.token_attn.data() == ta_ptr,
+                      "speculative draft: zero scratch buffer reallocations across draft lengths");
+            }
+        }
+    }
+
+    // 2. Periodic repetition loop firing INSIDE batched draft verification must trim identically to sequential decode.
+    {
+        CohereDecoder dec{};
+        dec.vocab.enc_hidden = 16;
+        dec.vocab.dec_hidden = 16;
+        dec.vocab.dec_layers = 1;
+        dec.vocab.dec_q_heads = 2;
+        dec.vocab.dec_kv_heads = 1;
+        dec.vocab.dec_head_dim = 8;
+        dec.vocab.dec_ffn = 16;
+        dec.vocab.dec_vocab = 16;
+        dec.vocab.eos_id = 3;
+        dec.vocab.nospeech_id = 1;
+        dec.vocab.max_length = 48;
+        dec.vocab.control_ids = {
+            {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+            {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+            {"<|verbatim|>", 10}, {"<|en|>", 11},
+        };
+        dec.vocab.is_special.assign(16, 0);
+        for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+            dec.vocab.is_special[size_t(id)] = 1;
+        dec.vocab.decoded_bytes.assign(16, "a");
+        dec.vocab.decoded_bytes[0] = " ";
+        dec.vocab.decoded_bytes[2] = " rep";
+
+        const auto zero_m8 = [](size_t rows, size_t cols) {
+            std::vector<float> buf(rows * cols, 0.f);
+            return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+        };
+        std::vector<float> lm(16 * 16, 0.f);
+        for (size_t c = 0; c < 16; ++c)
+            lm[2 * 16 + c] = 1.0f;
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        dec.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
+        dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 16, 0.f);
+        for (size_t c = 0; c < 16; ++c)
+            dec.special_embeds.vecs[7 * 16 + c] = 1.0f;
+        dec.final_norm.assign(16, 1.0f);
+        dec.rope_inv_freq.assign(4, 1.0f);
+
+        CohereDecoderLayer ly{};
+        ly.self_norm.assign(16, 1.0f);
+        ly.self_qkv = zero_m8(32, 16);
+        ly.self_o = zero_m8(16, 16);
+        ly.self_qn.assign(8, 1.0f);
+        ly.self_kn.assign(8, 1.0f);
+        ly.cross_norm.assign(16, 1.0f);
+        ly.cross_q = zero_m8(16, 16);
+        ly.cross_kv = zero_m8(32, 16);
+        ly.cross_o = zero_m8(16, 16);
+        ly.cross_qn.assign(8, 1.0f);
+        ly.cross_kn.assign(8, 1.0f);
+        ly.ffn_norm.assign(16, 1.0f);
+        ly.ffn_gu = zero_m8(32, 16);
+        ly.ffn_down = zero_m8(16, 16);
+        dec.layers.push_back(std::move(ly));
+
+        std::vector<float> enc_row(8 * 16, 0.f);
+        const std::vector<int> rep_draft(8, 2);
+        CohereDecoder::Scratch sc{};
+        const auto words = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc,
+                                      rep_draft.data(), rep_draft.size());
+        check(sc.gen_ids.size() == 1 && sc.gen_ids[0] == 2 && words.size() == 1 && words[0].text == "rep",
+              "speculative draft: repetition guard fires inside verified batch and trims identically");
     }
 }
 
@@ -2261,6 +2470,7 @@ int main() try {
     test_dsp_frontend_eternal_laws();
     test_cohere_decoder_eternal_laws();
     test_idle_scratch_reclaim();
+    test_self_speculative_prefix_batch_bit_exactness();
     test_real_cohere_nano_if_installed();
     return 0;
 } catch (const std::exception &e) {

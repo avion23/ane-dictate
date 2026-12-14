@@ -1353,6 +1353,7 @@ void CohereMelScratch::trim() noexcept {
     prev_hann = nullptr;
     prev_len = 0;
     cached_frames = 0;
+    last_prefix_same = 0;
 }
 
 size_t CohereSubsampling::Scratch::capacity_bytes() const noexcept {
@@ -1586,6 +1587,7 @@ const std::vector<float> &CohereMelFrontend::compute(const float *samples, int n
         throw std::invalid_argument("cohere: mel frontend uninitialized");
     if (!samples || n < 2 * hop) {
         out_frames = 0;
+        sc.last_prefix_same = 0;
         sc.mel.clear();
         return sc.mel;
     }
@@ -1720,7 +1722,8 @@ void CohereDecoder::lookup_embedding(int tok_id, float *dst) const {
 }
 
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
-                                        bool clean_mode, size_t lanes, Scratch &sc) const {
+                                        bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids,
+                                        size_t draft_count) const {
     if (!enc_row || valid_t <= 0)
         return {};
 
@@ -1746,12 +1749,34 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     const int qkv_dim = (q_heads + 2 * kv_heads) * hd;
     const int cq_dim = q_heads * hd;
 
+    // Size prefill & verification scratch deterministically from valid_t (never draft_count) so repeated decode()
+    // calls with non-increasing valid_t incur zero heap reallocations regardless of draft_count.
+    const int max_draft_cap = std::min(std::max(0, max_gen - 1), max_spec_draft_tokens);
+    const int pf_cap = prompt_len + max_draft_cap;
+    const int verif_cap = 1 + max_draft_cap;
+
+    int draft_len = 0;
+    if (draft_ids && draft_count > 0 && max_draft_cap > 0) {
+        const int acoustic_cap = std::max(12, valid_t);
+        const int max_allowed = std::min(max_draft_cap, acoustic_cap);
+        draft_len = int(std::min<size_t>(draft_count, size_t(max_allowed)));
+        for (int i = 0; i < draft_len; ++i) {
+            const int tid = draft_ids[i];
+            if (tid < 0 || tid >= n_vocab || tid == vocab.eos_id || tid == vocab.nospeech_id) {
+                draft_len = i;
+                break;
+            }
+        }
+    }
+    const int batch_len = prompt_len + draft_len;
+    const int verif_len = 1 + draft_len;
+
     const size_t cross_score_stride = align_up_32(size_t(valid_t));
     dsp::reserve_buf(sc.cross_k, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
     dsp::reserve_buf(sc.cross_v, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
     dsp::reserve_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
     dsp::reserve_buf(sc.self_v, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
-    dsp::reserve_buf(sc.logits, size_t(n_vocab));
+    dsp::reserve_buf(sc.logits, size_t(verif_cap) * size_t(n_vocab));
     dsp::reserve_buf(sc.scores, size_t(std::max(max_pos, valid_t)));
     dsp::reserve_buf(sc.scores2, size_t(std::max(max_pos, valid_t)));
     dsp::reserve_buf(sc.cross_scores, size_t(q_heads) * cross_score_stride);
@@ -1769,16 +1794,16 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     dsp::reserve_buf(sc.attn_cat, size_t(d_dec));
     dsp::reserve_buf(sc.qkv_buf, size_t(qkv_dim));
     dsp::reserve_buf(sc.cq_buf, size_t(cq_dim));
-    dsp::reserve_buf(sc.pf_x, size_t(prompt_len) * size_t(d_dec));
-    dsp::reserve_buf(sc.pf_norm, size_t(prompt_len) * size_t(d_dec));
-    dsp::reserve_buf(sc.pf_q, size_t(prompt_len) * size_t(std::max(d_dec, d_ffn)));
-    dsp::reserve_buf(sc.pf_s, size_t(prompt_len));
-    dsp::reserve_buf(sc.pf_qkv, size_t(prompt_len) * size_t(qkv_dim));
-    dsp::reserve_buf(sc.pf_cq, size_t(prompt_len) * size_t(cq_dim));
-    dsp::reserve_buf(sc.pf_attn, size_t(prompt_len) * size_t(d_dec));
-    dsp::reserve_buf(sc.pf_proj, size_t(prompt_len) * size_t(d_dec));
-    dsp::reserve_buf(sc.pf_gu, size_t(prompt_len) * size_t(2 * d_ffn));
-    dsp::reserve_buf(sc.pf_ffn, size_t(prompt_len) * size_t(d_ffn));
+    dsp::reserve_buf(sc.pf_x, size_t(pf_cap) * size_t(d_dec));
+    dsp::reserve_buf(sc.pf_norm, size_t(pf_cap) * size_t(d_dec));
+    dsp::reserve_buf(sc.pf_q, size_t(pf_cap) * size_t(std::max(d_dec, d_ffn)));
+    dsp::reserve_buf(sc.pf_s, size_t(pf_cap));
+    dsp::reserve_buf(sc.pf_qkv, size_t(pf_cap) * size_t(qkv_dim));
+    dsp::reserve_buf(sc.pf_cq, size_t(pf_cap) * size_t(cq_dim));
+    dsp::reserve_buf(sc.pf_attn, size_t(pf_cap) * size_t(d_dec));
+    dsp::reserve_buf(sc.pf_proj, size_t(pf_cap) * size_t(d_dec));
+    dsp::reserve_buf(sc.pf_gu, size_t(pf_cap) * size_t(2 * d_ffn));
+    dsp::reserve_buf(sc.pf_ffn, size_t(pf_cap) * size_t(d_ffn));
     dsp::reserve_buf(sc.align_attn, size_t(valid_t));
     dsp::reserve_buf(sc.token_attn, size_t(max_gen) * size_t(valid_t));
     sc.history.clear();
@@ -1843,7 +1868,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         team_ = std::make_unique<simd::LaneTeam>(eff_lanes);
     simd::LaneTeam &team = *team_;
 
-    const auto run_cross_attn = [&](int l, bool record_align, float *cq_ptr, const float *cross_qn, float *attn_out) {
+    const auto run_cross_attn = [&](int l, float *align_dst, float *cq_ptr, const float *cross_qn, float *attn_out) {
         const size_t head_stride = size_t(valid_t) * size_t(hd);
         const float16_t *ck_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
         const float16_t *cv_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
@@ -1861,12 +1886,12 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                                    attn_out + size_t(qh * hd));
         }
 
-        if (record_align) {
+        if (align_dst) {
             const float inv_qh = 1.f / float(q_heads);
             for (int qh = 0; qh < q_heads; ++qh) {
                 const float *h_scores = sc.cross_scores.data() + size_t(qh) * cross_score_stride;
                 for (int t = 0; t < valid_t; ++t)
-                    sc.align_attn[size_t(t)] += h_scores[t] * inv_qh;
+                    align_dst[size_t(t)] += h_scores[t] * inv_qh;
             }
         }
     };
@@ -1943,7 +1968,8 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
             rmsnorm_and_quantize(sc.cur_x.data(), ly.cross_norm.data(), size_t(d_dec), eps, sc.norm_x.data(),
                                  sc.q_buf.data());
         team.gemv8(ly.cross_q.view(), sc.q_buf.data(), s_cq, sc.cq_buf.data());
-        run_cross_attn(l, l == align_layer, sc.cq_buf.data(), ly.cross_qn.data(), sc.attn_cat.data());
+        run_cross_attn(l, l == align_layer ? sc.align_attn.data() : nullptr, sc.cq_buf.data(), ly.cross_qn.data(),
+                       sc.attn_cat.data());
         const float s_co = simd::quantize_vec(sc.attn_cat.data(), sc.q_buf.data(), size_t(d_dec));
         team.gemv8(ly.cross_o.view(), sc.q_buf.data(), s_co, sc.proj_out.data());
         add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
@@ -1957,82 +1983,180 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         add_inplace_neon(sc.cur_x.data(), sc.proj_out.data(), size_t(d_dec));
     };
 
-    // 2a. Batched 6-token prompt prefill: streams all decoder weights 1x instead of 6x (exact integer-identical dots).
-    // On the final decoder layer (l == n_layers - 1), self-KV is still populated for all prompt positions, while
-    // post-KV projections run only on the final prompt token (p == prompt_len - 1), which alone feeds logits.
+    // Guard against degenerate periodic repetition loops (periods 1..8) within generated tokens.
+    // Verbatim mode (!clean_mode) preserves intentional repetitions, and clean mode preserves repetitions
+    // whenever the L2 cross-attention acoustic centroid is strictly advancing across the period.
+    const auto check_and_trim_rep_loop = [&]() -> bool {
+        if (!clean_mode)
+            return false;
+        const size_t g_sz = sc.gen_ids.size();
+        const auto step_centroid = [&](size_t step_idx) -> double {
+            const float *attn = sc.token_attn.data() + step_idx * size_t(valid_t);
+            double num = 0.0;
+            for (int t = 0; t < valid_t; ++t)
+                num += double(t) * double(attn[t]);
+            return num;
+        };
+        for (size_t p = 1; p <= 8; ++p) {
+            const size_t reps = p <= 4 ? 4 : 3;
+            const size_t span = reps * p;
+            if (g_sz < span)
+                continue;
+            const size_t cmp = (reps - 1) * p;
+            bool match = true;
+            for (size_t off = 0; off < cmp; ++off) {
+                if (sc.gen_ids[g_sz - 1 - off] != sc.gen_ids[g_sz - 1 - p - off]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match && step_centroid(g_sz - 1) <= step_centroid(g_sz - 1 - p)) {
+                const size_t trimmed = g_sz - cmp;
+                sc.gen_ids.resize(trimmed);
+                sc.gen_probs.resize(trimmed);
+                sc.gen_margins.resize(trimmed);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 2a. Batched causal prompt + optional self-speculative draft prefill: streams all decoder Matrix8 weights 1x
+    // across [prompt_0..prompt_5, draft_0..draft_{K-1}] with exact integer-identical SDOT accumulators.
+    // On the final decoder layer (l == n_layers - 1), self-KV is still populated for all positions, while post-KV
+    // projections run only on [prompt_len - 1, batch_len) — the verif_len = 1 + draft_len positions feeding logits.
     for (int p = 0; p < prompt_len; ++p) {
         sc.history.push_back(prompt[size_t(p)]);
         lookup_embedding(prompt[size_t(p)], sc.pf_x.data() + size_t(p) * size_t(d_dec));
     }
+    for (int d = 0; d < draft_len; ++d)
+        lookup_embedding(draft_ids[d], sc.pf_x.data() + size_t(prompt_len + d) * size_t(d_dec));
     std::fill_n(sc.align_attn.data(), size_t(valid_t), 0.f);
+    if (draft_len > 0)
+        std::fill_n(sc.token_attn.data(), size_t(verif_len) * size_t(valid_t), 0.f);
 
     for (int l = 0; l < n_layers; ++l) {
         const auto &ly = layers[size_t(l)];
         const bool last_layer = (l == n_layers - 1);
+        const int post_begin = last_layer ? (prompt_len - 1) : 0;
+        const int post_cnt = batch_len - post_begin;
 
         // a) Batched self-attention QKV + causal self-attention + O
-        for (int p = 0; p < prompt_len; ++p) {
+        for (int p = 0; p < batch_len; ++p) {
             sc.pf_s[size_t(p)] = rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), ly.self_norm.data(),
                                                       size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
                                                       sc.pf_q.data() + size_t(p) * size_t(d_dec));
         }
-        team.gemm8(ly.self_qkv.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_qkv.data());
-        for (int p = 0; p < prompt_len; ++p) {
+        team.gemm8(ly.self_qkv.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(batch_len), sc.pf_qkv.data());
+        for (int p = 0; p < batch_len; ++p) {
             const float *c_tab = nullptr, *s_tab = nullptr;
             rope_for(p, c_tab, s_tab);
-            apply_qk_rope_and_cache(l, p, sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim),
-                                    !last_layer || p == prompt_len - 1, c_tab, s_tab);
+            apply_qk_rope_and_cache(l, p, sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim), p >= post_begin, c_tab,
+                                    s_tab);
         }
-        if (last_layer) {
+        if (last_layer && draft_len == 0) {
             std::copy_n(sc.pf_x.data() + size_t(prompt_len - 1) * size_t(d_dec), d_dec, sc.cur_x.data());
             finish_token_layer(l, prompt_len, sc.pf_qkv.data() + size_t(prompt_len - 1) * size_t(qkv_dim));
             break;
         }
-        for (int p = 0; p < prompt_len; ++p) {
+        for (int i = 0; i < post_cnt; ++i) {
+            const int p = post_begin + i;
             const float *q_ptr = sc.pf_qkv.data() + size_t(p) * size_t(qkv_dim);
-            float *attn_out = sc.pf_attn.data() + size_t(p) * size_t(d_dec);
+            float *attn_out = sc.pf_attn.data() + size_t(i) * size_t(d_dec);
             run_self_attn(l, p + 1, q_ptr, attn_out);
-            sc.pf_s[size_t(p)] = simd::quantize_vec(attn_out, sc.pf_q.data() + size_t(p) * size_t(d_dec), size_t(d_dec));
+            sc.pf_s[size_t(i)] = simd::quantize_vec(attn_out, sc.pf_q.data() + size_t(i) * size_t(d_dec), size_t(d_dec));
         }
-        team.gemm8(ly.self_o.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
-        add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
+        team.gemm8(ly.self_o.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(post_cnt), sc.pf_proj.data());
+        add_inplace_neon(sc.pf_x.data() + size_t(post_begin) * size_t(d_dec), sc.pf_proj.data(),
+                         size_t(post_cnt) * size_t(d_dec));
 
         // b) Batched cross-attention Q + cross-attention + O
-        for (int p = 0; p < prompt_len; ++p) {
-            sc.pf_s[size_t(p)] = rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), ly.cross_norm.data(),
-                                                      size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
-                                                      sc.pf_q.data() + size_t(p) * size_t(d_dec));
+        for (int i = 0; i < post_cnt; ++i) {
+            const int p = post_begin + i;
+            sc.pf_s[size_t(i)] = rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), ly.cross_norm.data(),
+                                                      size_t(d_dec), eps, sc.pf_norm.data() + size_t(i) * size_t(d_dec),
+                                                      sc.pf_q.data() + size_t(i) * size_t(d_dec));
         }
-        team.gemm8(ly.cross_q.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_cq.data());
-        for (int p = 0; p < prompt_len; ++p) {
-            float *cq_ptr = sc.pf_cq.data() + size_t(p) * size_t(cq_dim);
-            float *attn_out = sc.pf_attn.data() + size_t(p) * size_t(d_dec);
-            run_cross_attn(l, (p == prompt_len - 1 && l == align_layer), cq_ptr, ly.cross_qn.data(), attn_out);
-            sc.pf_s[size_t(p)] = simd::quantize_vec(attn_out, sc.pf_q.data() + size_t(p) * size_t(d_dec), size_t(d_dec));
+        team.gemm8(ly.cross_q.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(post_cnt), sc.pf_cq.data());
+        for (int i = 0; i < post_cnt; ++i) {
+            const int p = post_begin + i;
+            float *cq_ptr = sc.pf_cq.data() + size_t(i) * size_t(cq_dim);
+            float *attn_out = sc.pf_attn.data() + size_t(i) * size_t(d_dec);
+            float *align_dst = nullptr;
+            if (l == align_layer && p >= prompt_len - 1) {
+                align_dst = draft_len > 0 ? (sc.token_attn.data() + size_t(p - (prompt_len - 1)) * size_t(valid_t))
+                                          : sc.align_attn.data();
+            }
+            run_cross_attn(l, align_dst, cq_ptr, ly.cross_qn.data(), attn_out);
+            sc.pf_s[size_t(i)] = simd::quantize_vec(attn_out, sc.pf_q.data() + size_t(i) * size_t(d_dec), size_t(d_dec));
         }
-        team.gemm8(ly.cross_o.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
-        add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
+        team.gemm8(ly.cross_o.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(post_cnt), sc.pf_proj.data());
+        add_inplace_neon(sc.pf_x.data() + size_t(post_begin) * size_t(d_dec), sc.pf_proj.data(),
+                         size_t(post_cnt) * size_t(d_dec));
 
         // c) Batched SwiGLU FFN
-        for (int p = 0; p < prompt_len; ++p) {
-            sc.pf_s[size_t(p)] = rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), ly.ffn_norm.data(),
-                                                      size_t(d_dec), eps, sc.pf_norm.data() + size_t(p) * size_t(d_dec),
-                                                      sc.pf_q.data() + size_t(p) * size_t(d_dec));
+        for (int i = 0; i < post_cnt; ++i) {
+            const int p = post_begin + i;
+            sc.pf_s[size_t(i)] = rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), ly.ffn_norm.data(),
+                                                      size_t(d_dec), eps, sc.pf_norm.data() + size_t(i) * size_t(d_dec),
+                                                      sc.pf_q.data() + size_t(i) * size_t(d_dec));
         }
-        team.gemm8(ly.ffn_gu.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_gu.data());
-        for (int p = 0; p < prompt_len; ++p) {
-            sc.pf_s[size_t(p)] =
-                swiglu_and_quantize(sc.pf_gu.data() + size_t(p) * size_t(2 * d_ffn), size_t(d_ffn),
-                                    sc.pf_ffn.data() + size_t(p) * size_t(d_ffn),
-                                    sc.pf_q.data() + size_t(p) * size_t(d_ffn));
+        team.gemm8(ly.ffn_gu.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(post_cnt), sc.pf_gu.data());
+        for (int i = 0; i < post_cnt; ++i) {
+            sc.pf_s[size_t(i)] =
+                swiglu_and_quantize(sc.pf_gu.data() + size_t(i) * size_t(2 * d_ffn), size_t(d_ffn),
+                                    sc.pf_ffn.data() + size_t(i) * size_t(d_ffn),
+                                    sc.pf_q.data() + size_t(i) * size_t(d_ffn));
         }
-        team.gemm8(ly.ffn_down.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(prompt_len), sc.pf_proj.data());
-        add_inplace_neon(sc.pf_x.data(), sc.pf_proj.data(), size_t(prompt_len) * size_t(d_dec));
+        team.gemm8(ly.ffn_down.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(post_cnt), sc.pf_proj.data());
+        add_inplace_neon(sc.pf_x.data() + size_t(post_begin) * size_t(d_dec), sc.pf_proj.data(),
+                         size_t(post_cnt) * size_t(d_dec));
     }
 
-    // 2b. Autoregressive greedy decode (pos = prompt_len - 1 emits the first generated token from prefill state;
-    // running up to max_pos - 2 yields at most max_gen steps so step < max_gen always holds for sc.token_attn).
-    for (int pos = prompt_len - 1; pos < max_pos - 1; ++pos) {
+    // 2b. Exact greedy draft verification (when draft_len > 0) + residual single-token autoregressive decode.
+    int start_pos = prompt_len - 1;
+    bool decode_done = false;
+    if (draft_len > 0) {
+        for (int v = 0; v < verif_len; ++v) {
+            const int p = (prompt_len - 1) + v;
+            sc.pf_s[size_t(v)] =
+                rmsnorm_and_quantize(sc.pf_x.data() + size_t(p) * size_t(d_dec), final_norm.data(), size_t(d_dec), eps,
+                                     sc.pf_norm.data() + size_t(v) * size_t(d_dec),
+                                     sc.pf_q.data() + size_t(v) * size_t(d_dec));
+        }
+        team.gemm8(lm_head.view(), sc.pf_q.data(), sc.pf_s.data(), size_t(verif_len), sc.logits.data());
+        for (int v = 0; v < verif_len; ++v) {
+            float *logits_v = sc.logits.data() + size_t(v) * size_t(n_vocab);
+            const float *norm_v = sc.pf_norm.data() + size_t(v) * size_t(d_dec);
+            for (size_t i = 0; i < special_embeds.ids.size(); ++i) {
+                const int tid = int(special_embeds.ids[i]);
+                if (tid < n_vocab && std::isfinite(logits_v[size_t(tid)]))
+                    logits_v[size_t(tid)] = dot_neon(norm_v, special_embeds.vecs.data() + i * size_t(d_dec), d_dec);
+            }
+            const LogitSummary ls = summarize_logits_neon(logits_v, n_vocab);
+            if (!std::isfinite(ls.best_logit))
+                throw std::runtime_error("cohere: non-finite decoder logits");
+            if (ls.best_id == vocab.eos_id || ls.best_id == vocab.nospeech_id) {
+                decode_done = true;
+                break;
+            }
+            const float p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
+            const float p2 = ls.z_sum > 0.0 ? float(double(std::exp(ls.second_logit - ls.best_logit)) / ls.z_sum) : 0.f;
+            sc.gen_ids.push_back(ls.best_id);
+            sc.gen_probs.push_back(std::clamp(p1, 0.f, 1.f));
+            sc.gen_margins.push_back(std::clamp(p1 - p2, 0.f, 1.f));
+            sc.history.push_back(ls.best_id);
+            if (check_and_trim_rep_loop()) {
+                decode_done = true;
+                break;
+            }
+            if (v < draft_len && ls.best_id != draft_ids[v])
+                break;
+        }
+        start_pos = int(sc.history.size()) - 1;
+    }
+
+    for (int pos = start_pos; !decode_done && pos < max_pos - 1; ++pos) {
         if (pos >= prompt_len) {
             const int tok_id = sc.history[size_t(pos)];
             lookup_embedding(tok_id, sc.cur_x.data());
@@ -2080,43 +2204,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         sc.gen_margins.push_back(std::clamp(p1 - p2, 0.f, 1.f));
         sc.history.push_back(ls.best_id);
 
-        // Guard against degenerate periodic repetition loops (periods 1..8) within generated tokens.
-        // Verbatim mode (!clean_mode) preserves intentional repetitions, and clean mode preserves repetitions
-        // whenever the L2 cross-attention acoustic centroid is strictly advancing across the period.
-        const size_t g_sz = sc.gen_ids.size();
-        bool rep_loop = false;
-        if (clean_mode) {
-            const auto step_centroid = [&](size_t step_idx) -> double {
-                const float *attn = sc.token_attn.data() + step_idx * size_t(valid_t);
-                double num = 0.0;
-                for (int t = 0; t < valid_t; ++t)
-                    num += double(t) * double(attn[t]);
-                return num;
-            };
-            for (size_t p = 1; p <= 8; ++p) {
-                const size_t reps = p <= 4 ? 4 : 3;
-                const size_t span = reps * p;
-                if (g_sz < span)
-                    continue;
-                const size_t cmp = (reps - 1) * p;
-                bool match = true;
-                for (size_t off = 0; off < cmp; ++off) {
-                    if (sc.gen_ids[g_sz - 1 - off] != sc.gen_ids[g_sz - 1 - p - off]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match && step_centroid(g_sz - 1) <= step_centroid(g_sz - 1 - p)) {
-                    const size_t trimmed = g_sz - cmp;
-                    sc.gen_ids.resize(trimmed);
-                    sc.gen_probs.resize(trimmed);
-                    sc.gen_margins.resize(trimmed);
-                    rep_loop = true;
-                    break;
-                }
-            }
-        }
-        if (rep_loop)
+        if (check_and_trim_rep_loop())
             break;
     }
 
@@ -2518,11 +2606,13 @@ void CohereBackend::trim_idle_scratch() {
     mel_scratch_.trim();
     sub_scratch_.trim();
     dec_scratch_.trim();
+    draft_cache_.trim();
     decoder_.trim_team();
 }
 
 size_t CohereBackend::scratch_capacity_bytes() const noexcept {
-    return mel_scratch_.capacity_bytes() + sub_scratch_.capacity_bytes() + dec_scratch_.capacity_bytes();
+    return mel_scratch_.capacity_bytes() + sub_scratch_.capacity_bytes() + dec_scratch_.capacity_bytes() +
+           draft_cache_.capacity_bytes();
 }
 
 Language CohereBackend::resolve_language(Language language) const noexcept {
@@ -2534,12 +2624,13 @@ Language CohereBackend::resolve_language(Language language) const noexcept {
 }
 
 std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples,
-                                                      Language language) {
+                                                      Language language, const int *draft_ids, size_t draft_count) {
     if (valid_t <= 0 || !enc_out)
         return {};
     const Language eff_lang = resolve_language(language);
     const auto t_dec0 = Clock::now();
-    std::vector<Word> words = decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_);
+    std::vector<Word> words =
+        decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_, draft_ids, draft_count);
     timing_.decoder_ms += ms_since(t_dec0);
     return words;
 }
@@ -2547,13 +2638,38 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
 std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n, Language language) {
     if (!samples || n < size_t(2 * hop))
         return {};
+    mel_scratch_.last_prefix_same = 0;
     const float *enc_out = nullptr;
     int valid_t = 0;
     {
         ScratchShareGuard share(sub_scratch_, dec_scratch_);
         valid_t = encode_piece(samples, n, enc_out);
     }
-    return decode_encoded_piece(enc_out, valid_t, n, language);
+    if (valid_t <= 0 || !enc_out) {
+        draft_cache_.clear();
+        return {};
+    }
+    const Language eff_lang = resolve_language(language);
+    // LiveStream::conditioned_window modifies at most the trailing 25 ms right_fade (400 samples) + 240 ms pad_sil
+    // (3,840 samples) = 4,240 samples of the previous window when extending from the same offset_.
+    constexpr size_t kConditionedTailSlack = 4480;
+    const size_t prefix_same = mel_scratch_.last_prefix_same;
+    const bool use_draft = !draft_cache_.token_ids.empty() && draft_cache_.language == eff_lang &&
+                           draft_cache_.clean_mode == clean_mode_ && prefix_same >= size_t(2 * hop) &&
+                           n + frame_samples >= draft_cache_.prev_samples &&
+                           prefix_same + kConditionedTailSlack >= draft_cache_.prev_samples;
+    std::vector<Word> words =
+        decode_encoded_piece(enc_out, valid_t, n, language,
+                             use_draft ? draft_cache_.token_ids.data() : nullptr,
+                             use_draft ? draft_cache_.token_ids.size() : 0);
+    draft_cache_.token_ids.reserve(size_t(max_spec_draft_tokens));
+    const size_t keep = std::min(dec_scratch_.gen_ids.size(), size_t(max_spec_draft_tokens));
+    draft_cache_.token_ids.assign(dec_scratch_.gen_ids.begin(),
+                                  dec_scratch_.gen_ids.begin() + std::ptrdiff_t(keep));
+    draft_cache_.prev_samples = n;
+    draft_cache_.language = eff_lang;
+    draft_cache_.clean_mode = clean_mode_;
+    return words;
 }
 
 std::string CohereBackend::transcribe(const float *samples, size_t n, Language language) {

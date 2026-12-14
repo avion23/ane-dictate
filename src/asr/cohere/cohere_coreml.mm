@@ -590,6 +590,7 @@ class CohereCoreML final : public CohereBackend {
         if (plan.size() <= 1)
             return Transcriber::transcribe_planned_pieces(samples, plan, language);
 
+        draft_cache_.clear();
         const auto t_pipe0 = Clock::now();
         std::vector<std::vector<Word>> out(plan.size());
 

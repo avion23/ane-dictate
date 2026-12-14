@@ -136,7 +136,8 @@ dictate::cohere::CohereDecoder make_nonrepeating_decoder(int enc_hidden, int dec
 }
 
 void test_max_gen_saturation_and_scratch_reuse() {
-    // 1. Tight max_length caps (max_gen = 1, 2, 12) where max_length - prompt_len binds.
+    // 1. Tight max_length caps (max_gen = 1, 2, 12) where max_length - prompt_len binds, including matching,
+    //    mismatching, and oversized speculative drafts under ASan + UBSan + TSan.
     for (int max_len : {7, 8, 18}) {
         const int expected_gen = max_len - 6;
         auto dec = make_nonrepeating_decoder(16, 16, 2, 1, 8, 16, 1, max_len, true);
@@ -148,6 +149,20 @@ void test_max_gen_saturation_and_scratch_reuse() {
         check(int(sc.history.size()) == max_len, "tight max_length keeps history == max_pos");
         check(sc.token_attn.size() == size_t(expected_gen) * 8, "tight max_length token_attn matches max_gen * valid_t");
         check(!words.empty(), "tight max_length produces decoded words");
+
+        std::vector<int> exact_draft = sc.gen_ids;
+        exact_draft.insert(exact_draft.end(), {2, 12, 13, 14}); // exceed max_gen to verify clamping
+        dictate::cohere::CohereDecoder::Scratch dsc{};
+        const auto drafted = dec.decode(enc_row.data(), 8, 8 * dictate::cohere::frame_samples, dictate::Language::en,
+                                        true, 2, dsc, exact_draft.data(), exact_draft.size());
+        check(dsc.gen_ids == sc.gen_ids && int(dsc.history.size()) == max_len && drafted.size() == words.size(),
+              "tight max_length with oversized matching draft clamps cleanly and matches bit-for-bit");
+
+        std::vector<int> bad_draft(size_t(expected_gen + 3), 25);
+        const auto missed = dec.decode(enc_row.data(), 8, 8 * dictate::cohere::frame_samples, dictate::Language::en,
+                                       true, 2, dsc, bad_draft.data(), bad_draft.size());
+        check(dsc.gen_ids == sc.gen_ids && int(dsc.history.size()) == max_len && missed.size() == words.size(),
+              "tight max_length with mismatching draft saturates cleanly and matches bit-for-bit");
     }
 
     // 2. Acoustic cap saturation: max_length = 512, valid_t = 4 -> max_gen = max(32, 16) = 32;
