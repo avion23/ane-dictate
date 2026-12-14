@@ -36,15 +36,19 @@ double ms_from(Clock::time_point t) { return std::chrono::duration<double, std::
 
 void test_wake_signal_max_deadline() {
     WakeSignal wake;
+    int published_payload = 0; // non-atomic: proves WakeSignal::signal() -> wait_until() happens-before under TSan
     std::thread waker([&] {
         std::this_thread::sleep_for(milliseconds(20));
+        published_payload = 0x2026;
         wake.signal();
     });
     const auto t = Clock::now();
     // Must clamp deadline - now before nanosecond conversion so time_point::max() never causes EINTR/EINVAL.
     const bool signalled = wake.wait_until(Clock::time_point::max());
+    const int observed_payload = signalled ? published_payload : 0;
     waker.join();
     check(signalled, "WakeSignal::wait_until(time_point::max()) waits and wakes cleanly on signal");
+    check(observed_payload == 0x2026, "WakeSignal::signal() establishes release-acquire happens-before with wait_until");
     check(ms_from(t) < 2000.0, "WakeSignal::wait_until(time_point::max()) woke promptly");
 }
 

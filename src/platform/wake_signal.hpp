@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -16,6 +17,9 @@ namespace dictate {
 class WakeSignal {
     static constexpr uintptr_t kIdent = 1;
     int kq_ = -1;
+    // Explicit C++17 release-sequence -> acquire edge across EVFILT_USER wakeups so callers publishing non-atomic
+    // state before signal() formally synchronize-with waiters returning from wait()/wait_until() (and under TSan).
+    std::atomic<uint64_t> epoch_{0};
 
   public:
     WakeSignal() : kq_(kqueue()) {
@@ -35,13 +39,15 @@ class WakeSignal {
     WakeSignal(const WakeSignal &) = delete;
     WakeSignal &operator=(const WakeSignal &) = delete;
 
-    WakeSignal(WakeSignal &&other) noexcept : kq_(std::exchange(other.kq_, -1)) {}
+    WakeSignal(WakeSignal &&other) noexcept
+        : kq_(std::exchange(other.kq_, -1)), epoch_(other.epoch_.load(std::memory_order_relaxed)) {}
 
     WakeSignal &operator=(WakeSignal &&other) noexcept {
         if (this != &other) {
             if (kq_ >= 0)
                 ::close(kq_);
             kq_ = std::exchange(other.kq_, -1);
+            epoch_.store(other.epoch_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         return *this;
     }
@@ -54,6 +60,7 @@ class WakeSignal {
     void signal() noexcept {
         if (kq_ < 0)
             return;
+        epoch_.fetch_add(1, std::memory_order_release);
         struct kevent ev {};
         EV_SET(&ev, kIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
         while (kevent(kq_, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {
@@ -76,8 +83,10 @@ class WakeSignal {
             }
             struct kevent out {};
             const int n = kevent(kq_, nullptr, 0, &out, 1, &ts);
-            if (n > 0)
+            if (n > 0) {
+                (void)epoch_.load(std::memory_order_acquire);
                 return true;
+            }
             if (n == 0) {
                 if (std::chrono::steady_clock::now() < deadline)
                     continue;
@@ -94,8 +103,10 @@ class WakeSignal {
         for (;;) {
             struct kevent out {};
             const int n = kevent(kq_, nullptr, 0, &out, 1, nullptr);
-            if (n > 0)
+            if (n > 0) {
+                (void)epoch_.load(std::memory_order_acquire);
                 return;
+            }
             if (n < 0 && errno == EINTR)
                 continue;
             return;
