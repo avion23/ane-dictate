@@ -26,13 +26,17 @@ check_cxx_compiler_flag("-Wunreachable-code" ANE_HAS_WUNREACHABLE_CODE)
 check_cxx_compiler_flag("-Wcovered-switch-default" ANE_HAS_WCOVERED_SWITCH_DEFAULT)
 check_cxx_compiler_flag("-Wswitch-enum" ANE_HAS_WSWITCH_ENUM)
 check_cxx_compiler_flag("-Wglobal-constructors" ANE_HAS_WGLOBAL_CONSTRUCTORS)
+check_cxx_compiler_flag("-Wexit-time-destructors" ANE_HAS_WEXIT_TIME_DESTRUCTORS)
 check_objcxx_compiler_flag("-Warc-repeated-use-of-weak" ANE_HAS_WARC_REPEATED_USE_OF_WEAK)
 check_objcxx_compiler_flag("-Wimplicit-retain-self" ANE_HAS_WIMPLICIT_RETAIN_SELF)
 set(realtime_effect_flags $<$<BOOL:${ANE_HAS_WFUNCTION_EFFECTS}>:-Wfunction-effects>)
 set(unreachable_code_flags $<$<BOOL:${ANE_HAS_WUNREACHABLE_CODE}>:-Wunreachable-code>)
 set(covered_switch_flags $<$<BOOL:${ANE_HAS_WCOVERED_SWITCH_DEFAULT}>:-Wcovered-switch-default>)
-set(global_ctor_flags $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WGLOBAL_CONSTRUCTORS}>>:-Wglobal-constructors>)
+set(global_ctor_flags
+  $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WGLOBAL_CONSTRUCTORS}>>:-Wglobal-constructors>
+  $<$<AND:$<COMPILE_LANGUAGE:CXX,OBJCXX>,$<BOOL:${ANE_HAS_WEXIT_TIME_DESTRUCTORS}>>:-Wexit-time-destructors>)
 set(objcxx_arc_flags
+  $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
   $<$<AND:$<COMPILE_LANGUAGE:OBJCXX>,$<BOOL:${ANE_HAS_WARC_REPEATED_USE_OF_WEAK}>>:-Warc-repeated-use-of-weak>
   $<$<AND:$<COMPILE_LANGUAGE:OBJCXX>,$<BOOL:${ANE_HAS_WIMPLICIT_RETAIN_SELF}>>:-Wimplicit-retain-self>)
 set(fsm_switch_flags $<$<BOOL:${ANE_HAS_WSWITCH_ENUM}>:-Wswitch-enum>)
@@ -86,7 +90,6 @@ target_compile_definitions(dictate_cohere_core PRIVATE ACCELERATE_NEW_LAPACK)
 target_link_libraries(dictate_cohere_core PUBLIC dictate_core dictate_ane_io dictate_int8 PRIVATE "-framework Accelerate")
 
 add_library(dictate_cohere_coreml STATIC src/asr/cohere/cohere_coreml.mm)
-set_source_files_properties(src/asr/cohere/cohere_coreml.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_include_directories(dictate_cohere_coreml PUBLIC src)
 target_compile_options(dictate_cohere_coreml PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(dictate_cohere_coreml PRIVATE ACCELERATE_NEW_LAPACK)
@@ -113,7 +116,7 @@ add_library(dictate_platform STATIC
   src/platform/hud.mm)
 set_source_files_properties(src/platform/recorder.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
 set_source_files_properties(src/platform/audio_file.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
-set_source_files_properties(src/platform/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;${fsm_switch_flags}")
+set_source_files_properties(src/platform/hud.mm PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
 target_include_directories(dictate_platform PUBLIC src)
 target_compile_options(dictate_platform PRIVATE ${strict_flags})
 target_link_libraries(dictate_platform PUBLIC dictate_core
@@ -134,7 +137,6 @@ add_executable(ane-dictate
   src/cli/main.cpp
   src/cli/batch.cpp
   src/cli/download.mm)
-set_source_files_properties(src/cli/download.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_options(ane-dictate PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_compile_definitions(ane-dictate PRIVATE ANE_DICTATE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ane-dictate PRIVATE dictate_daemon "-framework Foundation" "-framework Network")
@@ -203,7 +205,7 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME eval_stream_cli
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/eval_stream_modes_test.py cli
             $<TARGET_FILE:eval-stream>)
-  set_tests_properties(eval_stream_cli PROPERTIES LABELS "integration")
+  set_tests_properties(eval_stream_cli PROPERTIES LABELS "integration" TIMEOUT 60)
   add_test(NAME eval_stream_modes
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/eval_stream_modes_test.py modes
             $<TARGET_FILE:eval-stream> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sample_en.wav)
@@ -219,7 +221,6 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 add_executable(e2e-ui-harness tests/integration/e2e_ui_harness.mm)
-set_source_files_properties(tests/integration/e2e_ui_harness.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_options(e2e-ui-harness PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_link_libraries(e2e-ui-harness PRIVATE dictate_daemon "-framework AppKit")
 if(Python3_Interpreter_FOUND)

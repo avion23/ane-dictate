@@ -865,9 +865,9 @@ def _download_file_atomic(url: str, dst: pathlib.Path, timeout_s: float = 120.0)
         if not tmp.is_file() or tmp.stat().st_size == 0:
             raise RuntimeError(f"downloaded empty file from {url}")
         os.replace(tmp, dst)
-    except Exception:
+    except BaseException:
         if tmp.exists():
-            tmp.unlink()
+            tmp.unlink(missing_ok=True)
         raise
 
 

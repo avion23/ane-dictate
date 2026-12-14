@@ -21,6 +21,7 @@ PYTHON_ROOT = REPO_ROOT / "python"
 TOOLS_ROOT = REPO_ROOT / "tools"
 TESTS_ROOT = REPO_ROOT / "tests"
 SCRIPTS_ROOT = REPO_ROOT / "scripts"
+BENCH_ROOT = REPO_ROOT / "bench"
 
 CPP_EXTENSIONS = frozenset({".hpp", ".h", ".cpp", ".mm", ".c", ".m"})
 
@@ -39,28 +40,48 @@ FORBIDDEN_SYNC_PATTERN = re.compile(
 )
 
 INCLUDE_DIRECTIVE_PATTERN = re.compile(r'^\s*#\s*(?:include|import)\s*([<"])([^">]+)[">]', re.MULTILINE)
-CORE_BANNED_SYSTEM_PREFIXES = (
+ANE_BANNED_APPLE_FRAMEWORK_PREFIXES = (
     "CoreML/",
     "Metal/",
     "AudioToolbox/",
     "CoreAudio/",
     "AVFoundation/",
     "Foundation/",
+    "CoreFoundation/",
     "AppKit/",
+    "ApplicationServices/",
+    "CoreGraphics/",
+    "Carbon/",
+    "Security/",
+    "QuartzCore/",
+    "IOSurface/",
+    "Network/",
     "Accelerate/",
     "dispatch/",
     "objc/",
+)
+CORE_BANNED_SYSTEM_PREFIXES = (
+    *ANE_BANNED_APPLE_FRAMEWORK_PREFIXES,
+    "os/",
+    "mach/",
+    "sys/event.h",
+    "pthread.h",
+    "pthread/",
 )
 FORBIDDEN_DAG_BY_LAYER: dict[str, set[str]] = {
     "core": {"ane", "asr", "ffi", "platform", "daemon", "cli"},
     "ane": {"asr", "ffi", "platform", "daemon", "cli"},
     "asr": {"ffi", "platform", "daemon", "cli"},
     "ffi": {"platform", "daemon", "cli"},
-    "platform": {"asr", "ffi", "daemon", "cli"},
+    "platform": {"ane", "asr", "ffi", "daemon", "cli"},
     "daemon": {"ffi", "cli"},
+    "cli": {"ffi"},
 }
 FSM_DEFAULT_PATTERN = re.compile(r"\bdefault\s*:")
-FSM_WALL_CLOCK_PATTERN = re.compile(r"\bsystem_clock\b|\bgettimeofday\b|\btime\s*\(")
+WALL_CLOCK_PATTERN = re.compile(
+    r"\b(?:system_clock|gettimeofday|CFAbsoluteTimeGetCurrent|NSDate|CLOCK_REALTIME|timespec_get)\b"
+    r"|(?<!\.)(?<!->)\btime\s*\("
+)
 FFI_BANNED_CPP_HEADER_PATTERN = re.compile(
     r"^\s*#\s*include\s*<(?:"
     r"c(?:stdint|stddef|stdbool|stdio|stdlib|string|math|errno|limits|float|inttypes|ctype|time|assert)|"
@@ -143,28 +164,74 @@ CPP_DRY_SINGLE_SOURCE_RULES: tuple[tuple[re.Pattern[str], frozenset[str], str], 
 )
 
 REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
+    "core/realtime.hpp": ("is_finite_f32", "sanitize_unit_f32", "rms_unit_f32"),
+    "core/utf8.hpp": ("utf8_seq_len", "decode_utf8", "decode_utf8_advance"),
     "core/audio_io.hpp": ("process", "reset"),
-    "core/spsc_queue.hpp": ("push", "push_sanitized", "drain_raw", "discard_all", "discard_up_to"),
-    "core/diag_trace.hpp": ("diag_kind_name", "is_diag_milestone", "record", "clear"),
+    "core/spsc_queue.hpp": (
+        "bounded_cursor_distance",
+        "empty",
+        "size",
+        "push",
+        "push_sanitized",
+        "drain_raw",
+        "discard_all",
+        "discard_up_to",
+    ),
+    "core/diag_trace.hpp": (
+        "diag_kind_name",
+        "is_diag_milestone",
+        "record",
+        "clear",
+        "total_recorded",
+        "overwritten_count",
+    ),
     "platform/hud.hpp": ("set_level", "set_decidedness"),
     "platform/recorder.hpp": (
+        "ingest_samples",
         "set_level_callback",
         "clear_level_callback",
         "dispatch_level",
+        "peak",
+        "dropped_samples",
+        "recovery_count",
+        "capture_state",
         "ingest_f32",
         "ingest_pcm16",
     ),
     "ffi/dictate_ffi.h": (
+        "dictate_sample_rate",
+        "dictate_speech_gate_rms",
+        "dictate_level_emit_interval_ms",
+        "dictate_live_tick_samples",
+        "dictate_window_cap_samples",
+        "dictate_next_tick_sample",
+        "dictate_hpf_reset",
         "dictate_hpf_process_block",
+        "dictate_poll_gate_is_open",
         "dictate_poll_gate_audio_arrived",
+        "dictate_poll_gate_telemetry",
         "dictate_consume_pending_samples",
+        "dictate_poll_gate_closed_discarded",
         "dictate_poll_gate_poll_finished",
+        "dictate_poll_gate_close",
         "dictate_speech_ring_push",
         "dictate_speech_ring_drain",
+        "dictate_speech_ring_dropped",
+        "dictate_speech_ring_reset",
+        "dictate_engine_is_model_loaded",
+        "dictate_engine_has_native_clean_punctuation",
+        "dictate_engine_is_streaming",
+        "dictate_engine_available_samples",
+        "dictate_engine_write_cursor",
+        "dictate_engine_dropped_samples",
+        "dictate_engine_stream_dropped_samples",
+        "dictate_engine_current_segment_epoch",
         "dictate_engine_push_audio",
         "dictate_engine_push_audio_checked",
         "dictate_reset_segment",
         "dictate_diag_trace_record",
+        "dictate_diag_trace_clear",
+        "dictate_diag_trace_total_recorded",
     ),
 }
 
@@ -321,18 +388,22 @@ def _check_scan_completeness(required: set[Path], scanned: set[Path], label: str
     return violations
 
 
+_EXPLICIT_FSM_FILENAMES = frozenset({"stream.cpp", "stream.hpp", "hotkey_mailbox.hpp"})
+
+
+def _is_fsm_filename(filename: str) -> bool:
+    return "fsm" in filename.lower() or filename in _EXPLICIT_FSM_FILENAMES
+
+
 def _discover_fsm_files(src_root: Path) -> list[Path]:
-    """Discover all FSM source/header files in src_root: any `*fsm*` file (case-insensitive) plus `stream.cpp`."""
+    """Discover all FSM source/header files in src_root: any `*fsm*` file plus stream.{hpp,cpp} & hotkey_mailbox.hpp."""
     if not src_root.is_dir():
         return []
-    discovered: list[Path] = []
-    for path in sorted(src_root.rglob("*")):
-        if not path.is_file() or path.suffix not in CPP_EXTENSIONS:
-            continue
-        lower_name = path.name.lower()
-        if "fsm" in lower_name or path.name == "stream.cpp":
-            discovered.append(path)
-    return discovered
+    return [
+        path
+        for path in sorted(src_root.rglob("*"))
+        if path.is_file() and path.suffix in CPP_EXTENSIONS and _is_fsm_filename(path.name)
+    ]
 
 
 def _find_forbidden_sync(source: str, relpath: str) -> list[str]:
@@ -397,19 +468,40 @@ def _find_cpp_dry_regressions(source: str, relpath: str) -> list[str]:
     return violations
 
 
+_THREAD_SPAWN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bstd::thread\s+[A-Za-z_]\w*\s*(?:\(\s*[^)\s]|\{\s*[^}\s])"),
+    re.compile(r"(?<![<\w])\bstd::thread\s*(?:\(\s*[^)\s]|\{\s*[^}\s])"),
+    re.compile(r"\bthread_\s*(?:\(\s*[^)\s]|\{\s*[^}\s])"),
+    re.compile(r"\bpthread_create\s*\("),
+    re.compile(r"\bdetachNewThreadSelector\b|\bNSThread\b"),
+)
+_QOS_PROMOTE_RE = re.compile(r"\bpthread_set_qos_class_self_np\s*\(\s*QOS_CLASS_USER_INTERACTIVE\b")
+_GCD_QUEUE_CREATE_RE = re.compile(r"\bdispatch_queue_create\s*\(")
+_GCD_QUEUE_QOS_ATTR_RE = re.compile(
+    r"\bdispatch_queue_attr_make_with_qos_class\s*\([^;]*\bQOS_CLASS_USER_INTERACTIVE\b"
+)
+
+
 def _find_unpromoted_std_threads(source: str, relpath: str) -> list[str]:
-    """Ensure every production .cpp/.mm file in src/ spawning std::thread promotes threads to interactive QoS."""
-    if not relpath.endswith((".cpp", ".mm")):
-        return []
+    """Ensure every thread spawn and custom GCD queue in src/ promotes to QOS_CLASS_USER_INTERACTIVE."""
     code = _strip_cpp_comments_and_strings(source)
-    if not re.search(r"\b(?:std::)?thread_?\s*\(|\bstd::thread\s+[A-Za-z_]\w*\s*\(", code):
-        return []
-    if "QOS_CLASS_USER_INTERACTIVE" not in code:
-        return [
-            f"{relpath}: spawns std::thread without promoting thread QoS to QOS_CLASS_USER_INTERACTIVE "
-            "(prevents E-core / QOS_CLASS_DEFAULT scheduling jitter on interactive audio/hotkey/IPC paths)"
-        ]
-    return []
+    violations: list[str] = []
+    if relpath.endswith((".cpp", ".mm", ".hpp", ".h")):
+        spawns = sum(len(pat.findall(code)) for pat in _THREAD_SPAWN_PATTERNS)
+        promotions = len(_QOS_PROMOTE_RE.findall(code))
+        if spawns > promotions:
+            violations.append(
+                f"{relpath}: spawns {spawns} thread(s) with only {promotions} "
+                "pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, ...) promotion(s)"
+            )
+        q_creates = len(_GCD_QUEUE_CREATE_RE.findall(code))
+        q_attrs = len(_GCD_QUEUE_QOS_ATTR_RE.findall(code))
+        if q_creates > q_attrs:
+            violations.append(
+                f"{relpath}: calls dispatch_queue_create ({q_creates}) without matching "
+                f"dispatch_queue_attr_make_with_qos_class(..., QOS_CLASS_USER_INTERACTIVE, ...) ({q_attrs})"
+            )
+    return violations
 
 
 def _find_unbalanced_notification_observers(source: str, relpath: str) -> list[str]:
@@ -456,9 +548,14 @@ def _find_dag_violations(source: str, rel_to_src: Path) -> list[str]:
     parent_posix = rel_to_src.parent.as_posix()
     violations: list[str] = []
     for delim, inc in INCLUDE_DIRECTIVE_PATTERN.findall(code):
-        if layer == "core" and inc.startswith(CORE_BANNED_SYSTEM_PREFIXES):
+        if layer == "core" and (inc in CORE_BANNED_SYSTEM_PREFIXES or inc.startswith(CORE_BANNED_SYSTEM_PREFIXES)):
             violations.append(
-                f"src/{rel_to_src.as_posix()} includes forbidden Apple/ObjC/ANE/GPU header '{delim}{inc}'"
+                f"src/{rel_to_src.as_posix()} includes forbidden Apple/XNU/pthread/GPU header '{delim}{inc}'"
+            )
+            continue
+        if layer == "ane" and inc.startswith(ANE_BANNED_APPLE_FRAMEWORK_PREFIXES):
+            violations.append(
+                f"src/{rel_to_src.as_posix()} includes forbidden Apple framework header '{delim}{inc}'"
             )
             continue
         if not banned:
@@ -493,15 +590,22 @@ def _find_default_label_ratchet_violations(
     ]
 
 
+def _find_wall_clock_calls(source: str, relpath: str) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for match in WALL_CLOCK_PATTERN.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        violations.append(f"{relpath}:{line}: forbidden non-monotonic wall clock '{match.group(0).strip()}'")
+    return violations
+
+
 def _find_fsm_violations(source: str, relpath: str) -> list[str]:
     code = _strip_cpp_comments_and_strings(source)
     violations: list[str] = []
     for match in FSM_DEFAULT_PATTERN.finditer(code):
         line = code.count("\n", 0, match.start()) + 1
         violations.append(f"{relpath}:{line}: forbidden catch-all 'default:' in exhaustive FSM")
-    for match in FSM_WALL_CLOCK_PATTERN.finditer(code):
-        line = code.count("\n", 0, match.start()) + 1
-        violations.append(f"{relpath}:{line}: forbidden ambient wall clock '{match.group(0)}' in FSM")
+    violations.extend(_find_wall_clock_calls(source, relpath))
     return violations
 
 
@@ -914,6 +1018,159 @@ def _check_mutable_global_ratchet(
     return violations
 
 
+def _is_constexpr_static(code: str, static_start: int, static_end: int) -> bool:
+    if re.match(r"^\s+constexpr\b", code[static_end:]):
+        return True
+    prefix = code[max(0, static_start - 64) : static_start]
+    return bool(re.search(r"\bconstexpr(?:\s+inline)?\s+$", prefix))
+
+
+def _is_static_member_function_decl(code: str, static_end: int) -> bool:
+    """True when `static ...` inside a class/struct declares a static member function rather than data."""
+    end = static_end
+    n = len(code)
+    p = a = b = 0
+    while end < n:
+        ch = code[end]
+        if p == 0 and a == 0 and b == 0 and ch in ";={":
+            break
+        if ch == "(":
+            p += 1
+        elif ch == ")" and p > 0:
+            p -= 1
+        elif ch == "[":
+            b += 1
+        elif ch == "]" and b > 0:
+            b -= 1
+        elif ch == "<" and p == 0 and b == 0:
+            if not re.search(r"\boperator\s*$", code[static_end:end]):
+                a += 1
+        elif ch == ">" and a > 0 and p == 0 and b == 0:
+            if not (end > 0 and code[end - 1] == "-"):
+                a -= 1
+        end += 1
+    head = code[static_end:end].strip()
+    lp = _top_level_find(head, "(")
+    if lp == -1:
+        return False
+    rp = _strip_balanced(head, "(", ")", lp)
+    inner = head[lp + 1 : rp - 1].strip()
+    if inner.startswith("*") and re.match(r"^\*\s*(?:const\s+)?[A-Za-z_]\w*$", inner):
+        return False
+    return not _is_direct_init_var(inner)
+
+
+def _find_non_constexpr_local_or_member_statics(source: str, relpath: str) -> list[str]:
+    """Forbid non-constexpr function-local statics (mutable state / __cxa_guard_acquire locks) and static class data."""
+    masked = _strip_cpp_comments_and_strings(source)
+    code = _PP_DIRECTIVE_RE.sub(lambda m: "\n" * m.group(0).count("\n"), masked)
+    n = len(code)
+    i = 0
+    scope: list[str] = []
+    in_objc_skip = False
+    objc_expect_ivar = False
+    buf: list[str] = []
+    scope_at: list[str] = ["global"] * n
+
+    while i < n:
+        cur_kind = "global"
+        if scope:
+            top = scope[-1]
+            if top in ("type", "typedef_type", "const_type"):
+                cur_kind = "type"
+            elif top in ("fn", "other"):
+                cur_kind = "fn"
+            elif top == "init":
+                non_init = [s for s in scope if s != "init"]
+                if non_init and non_init[-1] in ("fn", "other"):
+                    cur_kind = "fn"
+                elif non_init and non_init[-1] in ("type", "typedef_type", "const_type"):
+                    cur_kind = "type"
+        scope_at[i] = cur_kind
+        ch = code[i]
+        if not scope and ch == "@":
+            m = re.match(r"@(interface|protocol|implementation|end)\b", code[i:])
+            if m:
+                kw = m.group(1)
+                step = len(m.group(0))
+                if kw in ("interface", "protocol"):
+                    in_objc_skip = True
+                    objc_expect_ivar = False
+                elif kw == "implementation":
+                    m_hdr = re.match(r"@implementation\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?", code[i:])
+                    step = len(m_hdr.group(0)) if m_hdr else step
+                    objc_expect_ivar = True
+                elif kw == "end":
+                    in_objc_skip = False
+                    objc_expect_ivar = False
+                buf.clear()
+                i += step
+                continue
+        if ch == "{":
+            prefix = "".join(buf).strip()
+            if not in_objc_skip and (not scope or scope[-1] in ("ns", "type", "typedef_type", "const_type")):
+                kind = _classify_brace(prefix, objc_expect_ivar if not scope else False)
+                objc_expect_ivar = False
+                if kind == "init":
+                    scope.append("init")
+                    buf.append(ch)
+                else:
+                    scope.append(kind)
+                    buf.clear()
+            else:
+                if scope and scope[-1] == "init":
+                    scope.append("init")
+                    buf.append(ch)
+                else:
+                    # Also detect nested local struct/class definitions inside functions so static methods work cleanly.
+                    if re.search(r"\b(?:struct|class|union)\s+[A-Za-z_]\w*(?:\s+final)?\s*$", prefix):
+                        scope.append("type")
+                    else:
+                        scope.append("other")
+                    buf.clear()
+            i += 1
+            continue
+        if ch == "}":
+            if scope:
+                popped = scope.pop()
+                if popped == "init":
+                    buf.append(ch)
+                else:
+                    buf.clear()
+            i += 1
+            continue
+        if ch == ";" and (not scope or scope[-1] != "init"):
+            buf.clear()
+            objc_expect_ivar = False
+            i += 1
+            continue
+        if not ch.isspace():
+            objc_expect_ivar = False
+        buf.append(ch)
+        i += 1
+
+    violations: list[str] = []
+    for m in re.finditer(r"\bstatic\b", code):
+        kind = scope_at[m.start()]
+        if kind == "fn":
+            if not _is_constexpr_static(code, m.start(), m.end()):
+                line = code.count("\n", 0, m.start()) + 1
+                violations.append(
+                    f"{relpath}:{line}: forbidden non-constexpr function-local static "
+                    "(emits mutable state or __cxa_guard_acquire hidden mutex; use RAII member or static constexpr)"
+                )
+        elif kind == "type":
+            if not _is_constexpr_static(code, m.start(), m.end()) and not _is_static_member_function_decl(
+                code, m.end()
+            ):
+                line = code.count("\n", 0, m.start()) + 1
+                violations.append(
+                    f"{relpath}:{line}: forbidden non-constexpr class/struct static data member "
+                    "(use instance state or static constexpr)"
+                )
+    return violations
+
+
 _TOKEN_ID_NAMES = frozenset({"eos_id", "nospeech_id", "bos_id", "pad_id", "unk_id", "sot_id", "pnc_id"})
 _CPP_MAGIC_TOKEN_ID_RE = re.compile(
     r"\b(eos_id|nospeech_id|bos_id|pad_id|unk_id|sot_id|pnc_id)\s*(?:=\s*([+-]?\d+)\b|\{\s*([+-]?\d+)\s*\})"
@@ -1097,6 +1354,48 @@ def _find_stock_safetensors_mutations(source: str, relpath: str) -> list[str]:
     return violations
 
 
+def _handler_catches_broad_exception(exc_type: ast.AST | None) -> str | None:
+    if exc_type is None:
+        return "bare 'except:'"
+    if isinstance(exc_type, ast.Name) and exc_type.id in ("Exception", "BaseException"):
+        return f"'except {exc_type.id}:'"
+    if isinstance(exc_type, ast.Tuple):
+        for elt in exc_type.elts:
+            if isinstance(elt, ast.Name) and elt.id in ("Exception", "BaseException"):
+                return f"'except (..., {elt.id}):'"
+    return None
+
+
+def _block_contains_reraise(stmts: list[ast.stmt]) -> bool:
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Raise):
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _find_silent_broad_excepts(source: str, relpath: str) -> list[str]:
+    """Forbid bare `except:` and `except (Exception|BaseException):` blocks that swallow errors without re-raising."""
+    tree = ast.parse(source, filename=relpath)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ExceptHandler):
+            continue
+        label = _handler_catches_broad_exception(node.type)
+        if label is None:
+            continue
+        if node.type is None or not _block_contains_reraise(node.body):
+            violations.append(
+                f"{relpath}:{node.lineno}: forbidden silent {label} handler without re-raising "
+                "(catch narrow expected exception types or re-raise after rollback)"
+            )
+    return violations
+
+
 # --- Repository enforcement tests ---
 
 
@@ -1106,12 +1405,20 @@ def test_coding_rules_doc_exists() -> None:
 
 
 def test_scan_completeness_of_production_sources_and_fsms() -> None:
-    """Enforces ∅ != F_required <= F_scanned across src/ C++/ObjC++, export/ Python, scripts/*.sh, and FSMs."""
+    """Enforces ∅ != F_required <= F_scanned across src/, tools/, tests/, export/, python/, bench/, scripts/, & FSMs."""
     violations: list[str] = []
 
     req_src = _git_tracked_files(REPO_ROOT, "src", CPP_EXTENSIONS)
     scanned_src = {p.resolve() for p in _iter_cpp_files(SRC_ROOT)}
     violations.extend(_check_scan_completeness(req_src, scanned_src, "src/ C++/ObjC++"))
+
+    req_tools = _git_tracked_files(REPO_ROOT, "tools", CPP_EXTENSIONS)
+    scanned_tools = {p.resolve() for p in _iter_cpp_files(TOOLS_ROOT)}
+    violations.extend(_check_scan_completeness(req_tools, scanned_tools, "tools/ C++/ObjC++"))
+
+    req_tests_cpp = _git_tracked_files(REPO_ROOT, "tests", CPP_EXTENSIONS)
+    scanned_tests_cpp = {p.resolve() for p in _iter_cpp_files(TESTS_ROOT)}
+    violations.extend(_check_scan_completeness(req_tests_cpp, scanned_tests_cpp, "tests/ C/C++/ObjC++"))
 
     req_export = _git_tracked_files(REPO_ROOT, "export", frozenset({".py"}))
     scanned_export = {p.resolve() for p in _iter_py_files(EXPORT_ROOT)}
@@ -1121,27 +1428,44 @@ def test_scan_completeness_of_production_sources_and_fsms() -> None:
     scanned_python = {p.resolve() for p in _iter_py_files(PYTHON_ROOT / "ane_weights")}
     violations.extend(_check_scan_completeness(req_python, scanned_python, "python/ane_weights/ Python"))
 
+    req_tests_py = _git_tracked_files(REPO_ROOT, "tests", frozenset({".py"}))
+    scanned_tests_py = {p.resolve() for p in _iter_py_files(TESTS_ROOT)}
+    violations.extend(_check_scan_completeness(req_tests_py, scanned_tests_py, "tests/ Python"))
+
+    req_bench_py = _git_tracked_files(REPO_ROOT, "bench", frozenset({".py"}))
+    scanned_bench_py = {p.resolve() for p in _iter_py_files(BENCH_ROOT)}
+    violations.extend(_check_scan_completeness(req_bench_py, scanned_bench_py, "bench/ Python"))
+
+    req_scripts_py = _git_tracked_files(REPO_ROOT, "scripts", frozenset({".py"}))
+    scanned_scripts_py = {p.resolve() for p in _iter_py_files(SCRIPTS_ROOT)}
+    violations.extend(_check_scan_completeness(req_scripts_py, scanned_scripts_py, "scripts/ Python"))
+
     req_scripts = _git_tracked_files(REPO_ROOT, "scripts", frozenset({".sh"}))
     scanned_scripts = {p.resolve() for p in sorted(SCRIPTS_ROOT.rglob("*.sh"))} if SCRIPTS_ROOT.is_dir() else set()
     violations.extend(_check_scan_completeness(req_scripts, scanned_scripts, "scripts/ shell"))
 
-    req_fsms = {p for p in req_src if "fsm" in p.name.lower() or p.name == "stream.cpp"}
+    req_fsms = {p for p in req_src if _is_fsm_filename(p.name)}
     scanned_fsms = {p.resolve() for p in _discover_fsm_files(SRC_ROOT)}
-    violations.extend(_check_scan_completeness(req_fsms, scanned_fsms, "src/ FSMs (*fsm* + stream.cpp)"))
+    violations.extend(
+        _check_scan_completeness(req_fsms, scanned_fsms, "src/ FSMs (*fsm* + stream.{hpp,cpp} + hotkey_mailbox.hpp)")
+    )
 
     assert not violations, "Scan completeness violated:\n" + "\n".join(violations)
 
 
 def test_zero_new_mutable_globals_in_src() -> None:
-    """Enforces Rule 1: V_candidate <= MUTABLE_GLOBAL_BASELINE across all production C++/ObjC++ files in src/."""
+    """Enforces Rule 1: zero mutable globals, zero static class data, and zero non-constexpr local statics in src/."""
     files = _iter_cpp_files(SRC_ROOT)
     assert files, "src/ C++/ObjC++ file list is empty"
     findings: list[tuple[str, str, int, str]] = []
+    local_static_violations: list[str] = []
     for path in files:
         rel = path.relative_to(REPO_ROOT).as_posix()
-        findings.extend(_find_mutable_globals(_CACHE.raw(path), rel))
-    violations = _check_mutable_global_ratchet(findings, MUTABLE_GLOBAL_BASELINE)
-    assert not violations, "Rule 1 mutable-global gate violated:\n" + "\n".join(violations)
+        raw = _CACHE.raw(path)
+        findings.extend(_find_mutable_globals(raw, rel))
+        local_static_violations.extend(_find_non_constexpr_local_or_member_statics(raw, rel))
+    violations = _check_mutable_global_ratchet(findings, MUTABLE_GLOBAL_BASELINE) + local_static_violations
+    assert not violations, "Rule 1 mutable-global / Magic-Static gate violated:\n" + "\n".join(violations)
 
 
 def test_coding_rules_detectors() -> None:
@@ -1200,6 +1524,11 @@ def test_coding_rules_detectors() -> None:
     bad_dag_core = '#if defined(__APPLE__)\n#import <CoreML/CoreML.h>\n#include "../daemon/server.hpp"\n#endif\n'
     dag_hits = _find_dag_violations(bad_dag_core, Path("core/bad.cpp"))
     assert len(dag_hits) == 2, dag_hits
+    assert _find_dag_violations("#include <CoreFoundation/CoreFoundation.h>\n", Path("core/bad.cpp"))
+    assert _find_dag_violations("#include <pthread/qos.h>\n", Path("core/bad.cpp"))
+    assert _find_dag_violations("#include <Accelerate/Accelerate.h>\n", Path("ane/bad.cpp"))
+    assert _find_dag_violations('#include "ane/fp16.hpp"\n', Path("platform/bad.cpp"))
+    assert _find_dag_violations('#include "ffi/dictate_ffi.h"\n', Path("cli/bad.cpp"))
     assert _find_dag_violations('#include "cli/batch.hpp"\n', Path("asr/cohere/x.cpp"))
     assert _find_dag_violations('#include "../ffi/dictate_ffi.h"\n', Path("daemon/server.cpp"))
     clean_dag = (
@@ -1233,9 +1562,12 @@ def test_coding_rules_detectors() -> None:
     assert len(fsm_hits) == 2, fsm_hits
     assert _find_fsm_violations("auto x = gettimeofday(&tv, nullptr);\n", "src/core/stream.cpp")
     assert _find_fsm_violations("auto y = time(nullptr);\n", "src/core/stream.cpp")
+    assert _find_wall_clock_calls("double t = CFAbsoluteTimeGetCurrent();\n", "src/cli/download.mm")
+    assert _find_wall_clock_calls("id d = [NSDate date];\n", "src/platform/hud.mm")
+    assert _find_wall_clock_calls("clock_gettime(CLOCK_REALTIME, &ts);\n", "src/daemon/ipc.cpp")
     clean_fsm = (
         "// default: is forbidden; system_clock is forbidden\n"
-        "/* default: gettimeofday() time(0) */\n"
+        "/* default: gettimeofday() time(0) CFAbsoluteTimeGetCurrent() */\n"
         'const char *msg = "default: system_clock time(0)";\n'
         'const char *raw = R"x(switch (e) { default: break; })x";\n'
         "void step(State s, uint64_t monotonic_us) { switch (s) { case State::idle: break; } }\n"
@@ -1246,11 +1578,19 @@ def test_coding_rules_detectors() -> None:
         (tmp_src / "core").mkdir()
         (tmp_src / "daemon").mkdir()
         (tmp_src / "core" / "stream.cpp").write_text("", encoding="utf-8")
+        (tmp_src / "core" / "stream.hpp").write_text("", encoding="utf-8")
+        (tmp_src / "daemon" / "hotkey_mailbox.hpp").write_text("", encoding="utf-8")
         (tmp_src / "daemon" / "session_fsm.hpp").write_text("", encoding="utf-8")
         (tmp_src / "daemon" / "audio_FSM_extra.cpp").write_text("", encoding="utf-8")
         (tmp_src / "daemon" / "server.cpp").write_text("", encoding="utf-8")
         found_names = [p.name for p in _discover_fsm_files(tmp_src)]
-        assert found_names == ["stream.cpp", "audio_FSM_extra.cpp", "session_fsm.hpp"], found_names
+        assert found_names == [
+            "stream.cpp",
+            "stream.hpp",
+            "audio_FSM_extra.cpp",
+            "hotkey_mailbox.hpp",
+            "session_fsm.hpp",
+        ], found_names
 
     # 5. C99 FFI header detector
     for bad_ffi in (
@@ -1475,10 +1815,65 @@ def test_coding_rules_detectors() -> None:
         "void f(float x, bool ok) { if (detail::is_finite_f32(x) && ok) {} }\n", "src/ffi/dictate_ffi.cpp"
     )
     assert _find_unpromoted_std_threads("void f() { std::thread t([]{}); t.join(); }\n", "src/platform/bad.cpp")
+    assert _find_unpromoted_std_threads("void f() { std::thread t{[]{}}; t.join(); }\n", "src/platform/bad.cpp")
+    # Multi-thread file with 2 spawns and only 1 QoS promotion must fail!
+    assert _find_unpromoted_std_threads(
+        "void f() {\n"
+        "  std::thread a([]{ pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); });\n"
+        "  std::thread b([]{});\n"
+        "  a.join(); b.join();\n"
+        "}\n",
+        "src/daemon/bad_multi.cpp",
+    )
+    assert _find_unpromoted_std_threads(
+        'void f() { auto q = dispatch_queue_create("x", DISPATCH_QUEUE_SERIAL); (void)q; }\n',
+        "src/platform/bad_gcd.cpp",
+    )
     assert not _find_unpromoted_std_threads(
         "void f() { std::thread t([]{ pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); }); t.join(); }\n",
         "src/platform/ok.cpp",
     )
+    assert not _find_unpromoted_std_threads(
+        "void f() {\n"
+        "  auto attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);\n"
+        '  auto q = dispatch_queue_create("x", attr); (void)q;\n'
+        "}\n",
+        "src/platform/ok_gcd.cpp",
+    )
+
+    # 15. Non-constexpr function-local static & class static data member detector + Python silent broad-except detector
+    for bad_static in (
+        "void f() { static int counter = 0; ++counter; }\n",
+        "void f() { static const Foo inst = make_foo(); }\n",
+        "void f() { static std::atomic<int> seq{0}; }\n",
+        "struct S { static int x; };\n",
+        "struct S { static inline int x = 0; };\n",
+        "struct S { static const Foo x; };\n",
+        "struct S { static void (*cb)(int); };\n",
+    ):
+        assert _find_non_constexpr_local_or_member_statics(bad_static, "src/bad.cpp"), (
+            f"missed local/member static: {bad_static}"
+        )
+    clean_static = (
+        "struct S {\n"
+        "  static constexpr int kMax = 8;\n"
+        "  static void on_cb(void *ctx) { static constexpr char kHex[] = \"01\"; (void)kHex; (void)ctx; }\n"
+        "};\n"
+    )
+    assert not _find_non_constexpr_local_or_member_statics(clean_static, "src/ok.cpp")
+
+    for bad_py_exc in (
+        "try:\n    work()\nexcept:\n    raise\n",
+        "try:\n    work()\nexcept Exception:\n    pass\n",
+        "try:\n    work()\nexcept BaseException as exc:\n    log(exc)\n",
+        "try:\n    work()\nexcept (ValueError, Exception):\n    return None\n",
+    ):
+        assert _find_silent_broad_excepts(bad_py_exc, "bad.py"), f"missed silent broad except: {bad_py_exc}"
+    clean_py_exc = (
+        "try:\n    work()\nexcept ValueError:\n    pass\n"
+        "try:\n    swap()\nexcept BaseException:\n    cleanup()\n    raise\n"
+    )
+    assert not _find_silent_broad_excepts(clean_py_exc, "ok.py")
 
 
 def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
@@ -1500,13 +1895,15 @@ def test_physical_module_dag_has_zero_upward_includes() -> None:
 
 
 def test_fsm_purity_zero_default_and_ambient_clocks() -> None:
-    """Enforces exhaustive enum switches (zero default:) and zero ambient wall clocks in discovered FSMs."""
+    """Enforces exhaustive enum switches in discovered FSMs and zero non-monotonic wall clocks across all of src/."""
     fsm_files = _discover_fsm_files(SRC_ROOT)
-    assert fsm_files, "No FSM files discovered under src/ (expected *fsm* and stream.cpp)"
+    assert fsm_files, "No FSM files discovered under src/ (expected *fsm*, stream.{hpp,cpp}, hotkey_mailbox.hpp)"
     violations: list[str] = []
     for path in fsm_files:
         violations.extend(_find_fsm_violations(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
-    assert not violations, "FSM purity violated:\n" + "\n".join(violations)
+    for path in _iter_cpp_files(SRC_ROOT):
+        violations.extend(_find_wall_clock_calls(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
+    assert not violations, "FSM purity / monotonic-clock rule violated:\n" + "\n".join(violations)
 
 
 def test_repo_wide_default_label_ratchet_in_src() -> None:
@@ -1599,6 +1996,17 @@ def _iter_markdown_files(root: Path) -> list[Path]:
 
 def test_markdown_relative_links_and_assets_exist() -> None:
     md_link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)|(?:src(?:set)?|href)=\"([^\"]+)\"")
+    backtick_repo_path_re = re.compile(
+        r"`((?:src|tests|tools|export|python|scripts|bench|Formula|docs)/[A-Za-z0-9_./-]+)(?:::[^`]*)?`"
+    )
+    active_rule_docs = {
+        (REPO_ROOT / "CODING_RULES.md").resolve(),
+        (REPO_ROOT / "AGENTS.md").resolve(),
+        (REPO_ROOT / "README.md").resolve(),
+        *(p.resolve() for p in SRC_ROOT.rglob("README.md")),
+        (PYTHON_ROOT / "ane_weights" / "README.md").resolve(),
+        (BENCH_ROOT / "README.md").resolve(),
+    }
     violations: list[str] = []
     slug_cache: dict[Path, set[str]] = {}
 
@@ -1639,7 +2047,18 @@ def test_markdown_relative_links_and_assets_exist() -> None:
                         violations.append(
                             f"{md_path.relative_to(REPO_ROOT)}:{lineno}: missing anchor '#{anchor}' in '{target_path}'"
                         )
-    assert not violations, "Broken relative Markdown/asset/anchor links:\n" + "\n".join(violations)
+            if md_path.resolve() in active_rule_docs and not re.search(
+                r"\b(?:historical|retired)\b", line, re.IGNORECASE
+            ):
+                for m_bt in backtick_repo_path_re.finditer(line):
+                    ref_rel = m_bt.group(1)
+                    if "*" in ref_rel or "{" in ref_rel or "<" in ref_rel:
+                        continue
+                    if not (REPO_ROOT / ref_rel).exists():
+                        violations.append(
+                            f"{md_path.relative_to(REPO_ROOT)}:{lineno}: stale backticked repo path '{ref_rel}'"
+                        )
+    assert not violations, "Broken relative Markdown/asset/anchor/code-path links:\n" + "\n".join(violations)
 
 
 def _declared_versions() -> dict[str, str]:
@@ -1719,9 +2138,26 @@ def test_c99_ffi_header_and_realtime_nonblocking_annotations() -> None:
 
 def test_cmake_enforces_unit_timeouts_and_switch_enum() -> None:
     cmake_text = _CACHE.raw(REPO_ROOT / "CMakeLists.txt")
-    assert re.search(r'PROPERTIES\s+LABELS\s+"unit"\s+TIMEOUT\s+\d+', cmake_text), (
-        'CMakeLists.txt must enforce a bounded TIMEOUT on LABELS "unit" tests'
+    assert "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>" in cmake_text, (
+        "CMakeLists.txt must enable -fobjc-arc globally on all OBJCXX (.mm) targets via objcxx_arc_flags"
     )
+    assert "-Wglobal-constructors" in cmake_text and "-Wexit-time-destructors" in cmake_text, (
+        "CMakeLists.txt must enable both -Wglobal-constructors and -Wexit-time-destructors on CXX/OBJCXX targets"
+    )
+    # Every add_test(NAME <name> ...) in CMakeLists.txt must carry an explicit bounded TIMEOUT.
+    test_names = re.findall(r"add_test\(\s*NAME\s+([^\s)]+)", cmake_text)
+    assert test_names, "CMakeLists.txt registered zero add_test() entries"
+    for tname in test_names:
+        assert re.search(
+            rf"set_tests_properties\(\s*{re.escape(tname)}\s+PROPERTIES\b[^)]*\bTIMEOUT\s+\d+",
+            cmake_text,
+        ), f"CMakeLists.txt test '{tname}' is missing an explicit bounded TIMEOUT"
+    # Every tests/unit/*_test.cpp file must be wired into CMakeLists.txt so unit tests are never silently orphaned.
+    unit_files = sorted((TESTS_ROOT / "unit").glob("*_test.cpp"))
+    assert unit_files, "tests/unit/*_test.cpp list is empty"
+    for unit_path in unit_files:
+        rel_unit = unit_path.relative_to(REPO_ROOT).as_posix()
+        assert rel_unit in cmake_text, f"CMakeLists.txt does not register unit test source '{rel_unit}'"
     for target in (
         "dictate_core",
         "dictate_ane_io",
@@ -1861,37 +2297,22 @@ def test_cohere_zero_magic_token_ids_gpu_fallbacks_and_stock_mutations() -> None
     for root in (EXPORT_ROOT, PYTHON_ROOT / "ane_weights"):
         for path in _iter_py_files(root):
             rel = path.relative_to(REPO_ROOT).as_posix()
-            violations.extend(_find_stock_safetensors_mutations(_CACHE.raw(path), rel))
+            raw = _CACHE.raw(path)
+            violations.extend(_find_stock_safetensors_mutations(raw, rel))
+            violations.extend(_find_silent_broad_excepts(raw, rel))
 
-    assert not violations, "Cohere provenance / token-ID / CoreML-compute-unit gate violated:\n" + "\n".join(violations)
+    assert not violations, (
+        "Cohere provenance / token-ID / CoreML-compute-unit / silent-except gate violated:\n" + "\n".join(violations)
+    )
+
+
+def _discover_module_tests() -> list[object]:
+    return [obj for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
 
 
 def main() -> int:
-    checks = [
-        test_coding_rules_doc_exists,
-        test_scan_completeness_of_production_sources_and_fsms,
-        test_coding_rules_detectors,
-        test_zero_new_mutable_globals_in_src,
-        test_cohere_package_is_leaf_only_inverted_tree,
-        test_cohere_package_has_zero_legacy_pipeline_imports,
-        test_cmake_does_not_install_legacy_parakeet_exporter,
-        test_cohere_zero_magic_token_ids_gpu_fallbacks_and_stock_mutations,
-        test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests,
-        test_zero_sleep_polling_in_src,
-        test_zero_duplicate_cpp_primitives,
-        test_zero_low_qos_priority_inversion_and_balanced_observers,
-        test_physical_module_dag_has_zero_upward_includes,
-        test_fsm_purity_zero_default_and_ambient_clocks,
-        test_repo_wide_default_label_ratchet_in_src,
-        test_ios_shared_ane_layer_has_zero_private_ane_symbols,
-        test_zero_fp32_ane_surface_calls_or_dead_f32_transpose,
-        test_zero_silent_or_true_in_shell_scripts,
-        test_markdown_relative_links_and_assets_exist,
-        test_c99_ffi_header_and_realtime_nonblocking_annotations,
-        test_cmake_enforces_unit_timeouts_and_switch_enum,
-        test_python_ruff_lint_clean,
-        test_release_manifests_declare_one_version,
-    ]
+    checks = _discover_module_tests()
+    assert len(checks) >= 23, f"expected >= 23 coding rule tests, discovered {len(checks)}"
     for fn in checks:
         try:
             fn()

@@ -1357,7 +1357,7 @@ def _atomic_promote_dir(staging_bundle: Path, target_bundle: Path) -> None:
         target_bundle.rename(backup)
     try:
         staging_bundle.rename(target_bundle)
-    except Exception:
+    except BaseException:
         if backup is not None and backup.exists() and not target_bundle.exists():
             backup.rename(target_bundle)
         raise

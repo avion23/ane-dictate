@@ -196,7 +196,7 @@ _OPEN_ASR_FOLD = str.maketrans(
     }
 )
 
-# src/asr/parakeet/tdt_decoder.cpp::is_hesitation: punctuation stripped around a word, and its vocabulary.
+# Vocalized hesitation stripping and language-aware filler vocabulary (tested in tests/python/test_prior_and_eval.py).
 _HESITATION_OUTER = ".,!?;:"
 _HESITATION_MAX_BYTES = 8  # longer than "mm-hmm" or UTF-8 "\u00e4hm" is a word
 _UNIVERSAL_HESITATIONS: frozenset[str] = frozenset(
@@ -910,7 +910,7 @@ def normalize_open_asr_words(text: str, *, language: str | None = "en") -> list[
 def is_hesitation_token(
     token: str, *, language: str | None = "en", after_digit: bool = False, cased_text: bool = True
 ) -> bool:
-    """Whether `token` is a vocalized hesitation, by the text rules of ``tdt_decoder.cpp::is_hesitation``.
+    """Whether `token` is a vocalized hesitation under the multilingual filler vocabulary rules.
 
     Punctuation around the token is ignored. The universal fillers are ``uh uhh uhm umm hm hmm mm mm-hmm erm äh
     ähm öhm euh ehm``; ``um`` and ``er`` are fillers except in German, Dutch, Portuguese, Danish, and Swedish,

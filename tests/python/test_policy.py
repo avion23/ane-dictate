@@ -91,8 +91,10 @@ def test_no_user_home_paths_in_tracked_files() -> None:
 
     # The Python sources carry no absolute /Users/... string literal at all.
     offenders: list[str] = []
-    for root in ("python", "scripts", "benchmarks", "tests"):
-        for path in sorted((REPO / root).rglob("*.py")):
+    for root in ("python", "export", "scripts", "bench", "tests"):
+        py_files = sorted((REPO / root).rglob("*.py"))
+        assert py_files, f"expected Python sources under {root}/"
+        for path in py_files:
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith(users):
                     offenders.append(f"{path.relative_to(REPO)}:{node.lineno}")

@@ -12,3 +12,4 @@ uv.lock
 dist/
 data/personal_voice/
 .wrangler/
+.cache/

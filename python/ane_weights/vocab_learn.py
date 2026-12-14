@@ -656,7 +656,7 @@ def atomic_write_vocab_json(path: Path | str, payload: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, dst)
-    except Exception:
+    except BaseException:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise
