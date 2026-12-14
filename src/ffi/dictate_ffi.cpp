@@ -68,10 +68,6 @@ Precision to_precision(dictate_precision_c p) noexcept {
     return p == DICTATE_PRECISION_Q4 ? Precision::q4 : Precision::q8;
 }
 
-const char *precision_str(Precision p) noexcept {
-    return p == Precision::q4 ? "q4" : "q8";
-}
-
 void populate_parsed_manifest(dictate_bundle_manifest_c &out, const BundleManifest &parsed) {
     uint64_t total = 0;
     for (const auto &entry : parsed.files) {
@@ -118,7 +114,7 @@ void populate_parsed_manifest(dictate_bundle_manifest_c &out, const BundleManife
     write_str(out.model_family, sizeof(out.model_family), model_family_name(parsed.family));
     write_str(out.model_type, sizeof(out.model_type), parsed.model_type);
     out.precision = (parsed.precision == Precision::q4) ? DICTATE_PRECISION_Q4 : DICTATE_PRECISION_Q8;
-    write_str(out.precision_name, sizeof(out.precision_name), precision_str(parsed.precision));
+    write_str(out.precision_name, sizeof(out.precision_name), precision_name(parsed.precision));
     write_str(out.encoder_layout, sizeof(out.encoder_layout), parsed.encoder_layout);
     out.stages = parsed.stages;
     out.buckets = buckets;
@@ -149,7 +145,7 @@ const char *phase_cstr(LiveStream::Phase phase) noexcept {
 bool dir_contains_uncompiled_mlpackage(const std::string &directory, Precision precision) {
     std::error_code ec;
     const fs::path root(directory);
-    const fs::path sub = root / (std::string("coreml_") + precision_str(precision));
+    const fs::path sub = root / coreml_subdir_name(precision);
     for (const fs::path &cand : {sub, root}) {
         if (!fs::is_directory(cand, ec))
             continue;
@@ -929,7 +925,7 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
             }
             const std::string msg = std::string("Missing CoreML encoder_t112.mlmodelc (or encoder.mlmodelc / "
                                                 "encoder_s0_t112.mlmodelc) in ") +
-                                    directory + " or " + directory + "/coreml_" + precision_str(prec);
+                                    directory + " or " + directory + "/" + coreml_subdir_name(prec);
             return fail(2, msg);
         }
 
@@ -950,7 +946,7 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
         if (out_info) {
             dictate_load_info_c info_tmp{};
             write_str(info_tmp.resolved_directory, sizeof(info_tmp.resolved_directory), inspected->bundle_dir);
-            write_str(info_tmp.precision_name, sizeof(info_tmp.precision_name), precision_str(prec));
+            write_str(info_tmp.precision_name, sizeof(info_tmp.precision_name), precision_name(prec));
             write_str(info_tmp.model_family, sizeof(info_tmp.model_family), model_family_name(inspected->family));
             info_tmp.load_ms = load_ms;
             info_tmp.prepare_ms = prep_ms;

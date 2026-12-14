@@ -1,4 +1,5 @@
 #include "cli/download.hpp"
+#include "ane/safetensors.hpp"
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -362,16 +363,6 @@ void fetch_https_file(const std::string &url, const fs::path &part, bool resumab
     }
 }
 
-const char *precision_tag(Precision p) noexcept {
-    switch (p) {
-    case Precision::q8:
-        return "q8";
-    case Precision::q4:
-        return "q4";
-    }
-    return "q4";
-}
-
 bool ends_with(std::string_view s, std::string_view suffix) noexcept {
     return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
 }
@@ -486,8 +477,8 @@ void verify_manifest_entries_impl(const std::string &bundle_dir, const BundleMan
         throw std::runtime_error("bundle verification failed: missing directory " + bundle_dir);
     if (expected_precision.has_value() && manifest.precision != *expected_precision) {
         throw std::runtime_error(std::string("bundle verification failed: manifest precision '") +
-                                 precision_tag(manifest.precision) + "' does not match expected '" +
-                                 precision_tag(*expected_precision) + "'");
+                                 precision_name(manifest.precision) + "' does not match expected '" +
+                                 precision_name(*expected_precision) + "'");
     }
     if (manifest.files.empty())
         throw std::runtime_error("bundle verification failed: manifest contains no files");
@@ -532,7 +523,7 @@ void verify_manifest_entries_impl(const std::string &bundle_dir, const BundleMan
 std::string cohere_bundle_remote_subdir(CohereBundleVariant variant, Precision precision) {
     switch (variant) {
     case CohereBundleVariant::full_2b:
-        return std::string("coreml_") + precision_tag(precision);
+        return coreml_subdir_name(precision);
     case CohereBundleVariant::nano:
         if (precision != Precision::q4) {
             throw std::invalid_argument("Cohere Transcribe 2.0 Nano is hosted only as q4 (nano/coreml_q4)");
@@ -592,35 +583,20 @@ bool safetensors_complete(const std::string &path) {
     if (header_len < 2 || header_len > (100u << 20) || header_len > size - 8)
         return false;
     std::string header(size_t(header_len), '\0');
-    if (!file.read(header.data(), std::streamsize(header.size())) || header.front() != '{')
+    if (!file.read(header.data(), std::streamsize(header.size())))
         return false;
-    constexpr std::string_view key = "\"data_offsets\"";
-    const char *const stop = header.data() + header.size();
-    const auto token = [stop](const char *&at, char want) {
-        while (at < stop && (*at == ' ' || *at == '\t' || *at == '\n' || *at == '\r'))
-            ++at;
-        return at < stop && *at++ == want;
-    };
-    const auto number = [stop](const char *&at, uint64_t &value) {
-        while (at < stop && *at == ' ')
-            ++at;
-        const auto parsed = std::from_chars(at, stop, value);
-        const bool ok = parsed.ec == std::errc() && parsed.ptr != at;
-        at = parsed.ptr;
-        return ok;
-    };
-    uint64_t data_len = 0;
-    size_t tensors = 0;
-    for (size_t found = header.find(key); found != std::string::npos; found = header.find(key, found + 1)) {
-        const char *at = header.data() + found + key.size();
-        uint64_t begin = 0, end = 0;
-        if (!token(at, ':') || !token(at, '[') || !number(at, begin) || !token(at, ',') || !number(at, end) ||
-            !token(at, ']') || end < begin)
+    const size_t data_bytes = size_t(size - 8 - header_len);
+    try {
+        const auto tensors = ane_io::parse_safetensors_header(header, data_bytes, path);
+        if (tensors.empty())
             return false;
-        data_len = std::max(data_len, end);
-        ++tensors;
+        size_t max_end = 0;
+        for (const auto &[name, entry] : tensors)
+            max_end = std::max(max_end, entry.end);
+        return max_end == data_bytes;
+    } catch (...) {
+        return false;
     }
-    return tensors > 0 && data_len == size - 8 - header_len;
 }
 
 bool cohere_vocab_complete(const std::string &path) {
@@ -717,7 +693,7 @@ void download_cohere_coreml(const std::string &dir_str, CohereBundleVariant vari
                             bool allow_metered, std::string_view revision) {
     const std::string remote_subdir = cohere_bundle_remote_subdir(variant, precision);
     const std::string base = cohere_base_url(variant, precision, revision);
-    const std::string local_subdir = std::string("coreml_") + precision_tag(precision);
+    const std::string local_subdir = coreml_subdir_name(precision);
     const fs::path root(dir_str);
     const fs::path final_dir = root / local_subdir;
     fs::create_directories(root);
@@ -744,8 +720,8 @@ void download_cohere_coreml(const std::string &dir_str, CohereBundleVariant vari
         manifest = parse_bundle_manifest(manifest_text);
         if (manifest.precision != precision) {
             throw std::runtime_error(std::string("bundle_manifest.json: precision '") +
-                                     precision_tag(manifest.precision) + "' does not match requested '" +
-                                     precision_tag(precision) + "'");
+                                     precision_name(manifest.precision) + "' does not match requested '" +
+                                     precision_name(precision) + "'");
         }
     } catch (...) {
         std::error_code rm_ec;

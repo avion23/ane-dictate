@@ -65,10 +65,7 @@ std::vector<fs::path> audio_files(const fs::path &dir, bool recursive) {
 }
 
 std::string clock_time(double seconds) {
-    const size_t s = (std::isfinite(seconds) && seconds > 0.0) ? size_t(seconds) : 0;
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%02zu:%02zu:%02zu", s / 3600, s / 60 % 60, s % 60);
-    return buf;
+    return format_hms((std::isfinite(seconds) && seconds > 0.0) ? size_t(seconds) : 0);
 }
 
 // The status line of the recording being transcribed, on a terminal; nothing anywhere else.

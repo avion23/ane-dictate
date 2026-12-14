@@ -25,16 +25,6 @@
 
 namespace dictate::coreml {
 
-inline const char *precision_tag(Precision precision) {
-    switch (precision) {
-    case Precision::q8:
-        return "q8";
-    case Precision::q4:
-        return "q4";
-    }
-    throw std::invalid_argument("unknown precision");
-}
-
 inline std::string ns_error_str(NSError *err) {
     if (!err)
         return "unknown error";

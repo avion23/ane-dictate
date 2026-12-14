@@ -25,13 +25,6 @@ std::string seconds(size_t sample) {
     return buf;
 }
 
-std::string clock(size_t sample) {
-    const size_t s = sample / sample_rate;
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%02zu:%02zu:%02zu", s / 3600, s / 60 % 60, s % 60);
-    return buf;
-}
-
 // WebVTT cue text may not hold these three as themselves.
 std::string vtt_escape(std::string_view text) {
     std::string out;
@@ -128,6 +121,13 @@ void Segmenter::push(Word word, std::vector<Segment> &out) {
 
 void Segmenter::finish(std::vector<Segment> &out) { close(out); }
 
+std::string format_hms(size_t total_seconds) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%02zu:%02zu:%02zu", total_seconds / 3600, total_seconds / 60 % 60,
+                  total_seconds % 60);
+    return buf;
+}
+
 std::string cue_time(size_t sample, char millis_sep) {
     const size_t ms = sample * 1000 / sample_rate;
     char buf[40];
@@ -199,7 +199,7 @@ void TranscriptWriter::write(const Segment &segment) {
         break;
     case TranscriptFormat::md:
         if (segment.paragraph) // a blank line in front: under the heading, and between paragraphs
-            out_ << (first ? "\n" : "\n\n") << "**[" << clock(segment.start_sample) << "]** " << text;
+            out_ << (first ? "\n" : "\n\n") << "**[" << format_hms(segment.start_sample / sample_rate) << "]** " << text;
         else
             out_ << ' ' << text;
         break;

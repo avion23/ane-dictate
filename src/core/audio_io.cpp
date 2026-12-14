@@ -177,14 +177,12 @@ std::vector<float> read_wav(const std::string &path) {
     throw std::runtime_error(path + ": no data chunk");
 }
 
-void append_sanitized(std::vector<float> &dst, const float *src, size_t n) {
+namespace {
+void sanitize_samples_copy(float *out, const float *src, size_t n) noexcept {
     if (n == 0)
         return;
-    const size_t at = dst.size();
-    dst.resize(at + n);
-    float *out = dst.data() + at;
     const float32x4_t vneg1 = vdupq_n_f32(-1.f), vpos1 = vdupq_n_f32(1.f), vzero = vdupq_n_f32(0.f);
-    auto sanitize4 = [&](float32x4_t v) {
+    auto sanitize4 = [&](float32x4_t v) noexcept {
         // NaN fails self-equality and selects 0; +-Inf clamps to +-1; finite values in [-1, 1] pass bit-exact.
         const uint32x4_t valid = vceqq_f32(v, v);
         const float32x4_t clamped = vminq_f32(vmaxq_f32(v, vneg1), vpos1);
@@ -199,6 +197,20 @@ void append_sanitized(std::vector<float> &dst, const float *src, size_t n) {
         vst1q_f32(out + i, sanitize4(vld1q_f32(src + i)));
     for (; i < n; ++i)
         out[i] = src[i] >= 1.f ? 1.f : src[i] <= -1.f ? -1.f : src[i] == src[i] ? src[i] : 0.f;
+}
+} // namespace
+
+void sanitize_samples_inplace(float *samples, size_t n) noexcept {
+    if (samples)
+        sanitize_samples_copy(samples, samples, n);
+}
+
+void append_sanitized(std::vector<float> &dst, const float *src, size_t n) {
+    if (n == 0)
+        return;
+    const size_t at = dst.size();
+    dst.resize(at + n);
+    sanitize_samples_copy(dst.data() + at, src, n);
 }
 
 bool is_silent(const float *samples, size_t n, double floor_rms) {
@@ -389,6 +401,8 @@ CellLevels cell_levels(const float *samples, size_t n) {
     return {std::sqrt(total / double(cells)), cells < run ? 0.0 : std::sqrt(std::max(0.0, least) / double(run))};
 }
 } // namespace
+
+double cell_variance_10ms(const float *samples) noexcept { return cell_variance(samples); }
 
 double noise_floor(const float *samples, size_t n) { return cell_levels(samples, n).min_rms; }
 double ac_level(const float *samples, size_t n) { return cell_levels(samples, n).mean_rms; }

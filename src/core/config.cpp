@@ -43,6 +43,23 @@ std::string env_str(const char *name) {
 std::runtime_error bad_line(const std::string &origin, size_t line, const std::string &msg) {
     return std::runtime_error(origin + ":" + std::to_string(line) + ": " + msg);
 }
+
+bool parse_bool_option(std::string_view val, const std::string &origin, size_t line, const char *key) {
+    if (val == "true" || val == "1" || val == "yes")
+        return true;
+    if (val == "false" || val == "0" || val == "no")
+        return false;
+    throw bad_line(origin, line, std::string(key) + " expects true or false");
+}
+
+std::string xdg_config_dir(const std::string &home) {
+    const std::string xdg = env_str("XDG_CONFIG_HOME");
+    if (!xdg.empty())
+        return xdg + "/ane-dictate";
+    if (!home.empty())
+        return home + "/.config/ane-dictate";
+    return {};
+}
 } // namespace
 
 Config parse_config(std::istream &in, const std::string &origin, const std::string &home) {
@@ -82,21 +99,10 @@ Config parse_config(std::istream &in, const std::string &origin, const std::stri
             c.socket = val;
         else if (key == "vocab")
             c.vocab = val;
-        else if (key == "hotkey") {
-            if (val == "true" || val == "1" || val == "yes")
-                c.hotkey = true;
-            else if (val == "false" || val == "0" || val == "no")
-                c.hotkey = false;
-            else
-                throw bad_line(origin, line, "hotkey expects true or false");
-        } else if (key == "voice_commands") {
-            if (val == "true" || val == "1" || val == "yes")
-                c.voice_commands = true;
-            else if (val == "false" || val == "0" || val == "no")
-                c.voice_commands = false;
-            else
-                throw bad_line(origin, line, "voice_commands expects true or false");
-        } else if (key == "max_minutes") {
+        else if (key == "hotkey")
+            c.hotkey = parse_bool_option(val, origin, line, "hotkey");
+        else if (key == "voice_commands")
+            c.voice_commands = parse_bool_option(val, origin, line, "voice_commands"); else if (key == "max_minutes") {
             // Digits only: from_chars alone would take "-0", and a sign or a fraction is a mistake worth reporting.
             uint32_t minutes = 0;
             const auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), minutes);
@@ -116,11 +122,8 @@ Config load_config() {
     const std::string explicit_path = env_str("ANE_DICTATE_CONFIG");
     std::string path = explicit_path;
     if (path.empty()) {
-        const std::string xdg = env_str("XDG_CONFIG_HOME");
-        if (!xdg.empty())
-            path = xdg + "/ane-dictate/config";
-        else if (!home.empty())
-            path = home + "/.config/ane-dictate/config";
+        if (const std::string dir = xdg_config_dir(home); !dir.empty())
+            path = dir + "/config";
     }
     if (path.empty())
         return {};
@@ -138,14 +141,8 @@ Config load_config() {
 }
 
 std::string default_vocab_path() {
-    const std::string xdg = env_str("XDG_CONFIG_HOME");
-    const std::string home = env_str("HOME");
-    std::string dir;
-    if (!xdg.empty())
-        dir = xdg + "/ane-dictate";
-    else if (!home.empty())
-        dir = home + "/.config/ane-dictate";
-    else
+    const std::string dir = xdg_config_dir(env_str("HOME"));
+    if (dir.empty())
         return {};
     std::error_code ec;
     for (const char *name : {"/vocab.json", "/vocab.txt"}) {

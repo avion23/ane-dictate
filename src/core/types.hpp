@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,26 @@ inline double ms_between(Clock::time_point a, Clock::time_point b) {
 }
 
 inline double ms_since(Clock::time_point t) { return ms_between(t, Clock::now()); }
+
+// Clamps (deadline - now) to [0, 24h] so steady_clock::time_point::max() never overflows int64_t nanosecond casts.
+inline Clock::duration clamp_wait_duration(Clock::time_point now, Clock::time_point deadline) noexcept {
+    if (deadline <= now)
+        return Clock::duration::zero();
+    constexpr auto max_slice = std::chrono::hours(24);
+    const auto rem = deadline - now;
+    return rem > max_slice ? max_slice : rem;
+}
+
+inline struct timespec clamp_deadline_to_timespec(Clock::time_point now, Clock::time_point deadline) noexcept {
+    struct timespec ts {};
+    const auto rem = clamp_wait_duration(now, deadline);
+    if (rem > Clock::duration::zero()) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(rem).count();
+        ts.tv_sec = static_cast<decltype(ts.tv_sec)>(ns / 1000000000LL);
+        ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(ns % 1000000000LL);
+    }
+    return ts;
+}
 
 inline std::string_view trim(std::string_view s) {
     const auto first = s.find_first_not_of(" \t\r\n");
@@ -58,6 +79,18 @@ inline std::optional<Backend> parse_backend(std::string_view name) {
         return Backend::cohere_coreml;
     return std::nullopt;
 }
+
+constexpr const char *precision_name(Precision p) noexcept {
+    switch (p) {
+    case Precision::q8:
+        return "q8";
+    case Precision::q4:
+        return "q4";
+    }
+    return "q4";
+}
+
+inline std::string coreml_subdir_name(Precision p) { return std::string("coreml_") + precision_name(p); }
 
 inline std::optional<Precision> parse_precision(std::string_view name) {
     if (name == "q8")

@@ -94,9 +94,9 @@ fs::path require_bundle_file(const fs::path &bundle_dir, const fs::path &root, c
 }
 
 CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
-    const std::string tag = coreml::precision_tag(precision);
+    const char *tag = precision_name(precision);
     const fs::path root(model_dir);
-    const fs::path sub = root / ("coreml_" + tag);
+    const fs::path sub = root / coreml_subdir_name(precision);
 
     fs::path bundle_dir = sub;
     std::vector<fs::path> t112 = find_stage_dirs(bundle_dir, bucket_large);

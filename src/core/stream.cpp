@@ -509,18 +509,12 @@ constexpr float uncertain_margin = 0.15f;
 size_t leading_mute_offset(const float *window, size_t n) {
     constexpr size_t cell = stream_rate / 100; // 10 ms (160 samples)
     constexpr double mute_rms = 0.25 * audio::speech_gate_rms; // 2.5e-4 (-72 dBFS)
-    constexpr double mute_sq = mute_rms * mute_rms * double(cell);
+    constexpr double mute_var = mute_rms * mute_rms;
     if (!window || n == 0)
         return 0;
     size_t lead = 0;
     while (lead + cell <= n) {
-        double sum = 0.0, sq = 0.0;
-        for (size_t i = lead; i < lead + cell; ++i) {
-            const double x = double(window[i]);
-            sum += x;
-            sq += x * x;
-        }
-        if (sq - sum * sum / double(cell) >= mute_sq)
+        if (cell_variance_10ms(window + lead) >= mute_var)
             break;
         lead += cell;
     }
@@ -537,17 +531,6 @@ struct VoicedSpan {
     size_t first = 0; // 0 when no distinct onset stands out (e.g. severe 0 dB noise)
     size_t last = 0;  // 0 when no distinct offset stands out (caller keeps window_len)
 };
-
-// Acoustic variance (mean square about cell mean) of a 10 ms cell window[0, cell).
-double voiced_cell_var(const float *p, size_t cell) {
-    double sum = 0.0, sq = 0.0;
-    for (size_t i = 0; i < cell; ++i) {
-        const double x = double(p[i]);
-        sum += x;
-        sq += x * x;
-    }
-    return std::max(0.0, sq - sum * sum / double(cell)) / double(cell);
-}
 
 // Symmetric first/last sustained speech-level boundaries in window[0, n) (pure, zero-alloc, single statistics pass).
 // `first`: start of the first >= 20 ms sustained speech span above speech gate, onset_ratio * room_floor, and
@@ -571,7 +554,7 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     double min_run = std::numeric_limits<double>::infinity();
     double max_run = 0.0;
     for (size_t c = 0; c < cells; ++c) {
-        const double var = voiced_cell_var(window + lead + c * cell, cell);
+        const double var = cell_variance_10ms(window + lead + c * cell);
         total += var;
         run_sum += var - ring[c % run];
         ring[c % run] = var;
@@ -592,7 +575,7 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     const double first_min_var = first_thresh * first_thresh;
     bool prev_loud = false;
     for (size_t c = 0; c < cells; ++c) {
-        const bool loud = voiced_cell_var(window + lead + c * cell, cell) >= first_min_var;
+        const bool loud = cell_variance_10ms(window + lead + c * cell) >= first_min_var;
         if (prev_loud && loud) {
             out.first = lead + (c - 1) * cell;
             break;
@@ -610,7 +593,7 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     const size_t need_run = cells >= 3 ? 3 : 2;
     size_t loud_run = 0;
     for (size_t c = cells; c-- > 0;) {
-        if (voiced_cell_var(window + lead + c * cell, cell) >= last_min_var) {
+        if (cell_variance_10ms(window + lead + c * cell) >= last_min_var) {
             if (++loud_run >= need_run) {
                 const size_t end_cell = c + need_run;
                 out.last = end_cell == cells ? n : (lead + end_cell * cell);

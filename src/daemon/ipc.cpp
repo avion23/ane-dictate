@@ -1,4 +1,5 @@
 #include "daemon/ipc.hpp"
+#include "core/types.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -58,8 +59,7 @@ bool poll_wait(int fd, short events, Clock::time_point deadline, int sockopt_nam
             const auto now = Clock::now();
             if (now >= deadline)
                 return false;
-            constexpr auto max_slice = std::chrono::hours(24);
-            const auto rem = (deadline - now > max_slice) ? max_slice : (deadline - now);
+            const auto rem = clamp_wait_duration(now, deadline);
             const auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(rem).count();
             const int64_t rem_ms = std::max<int64_t>(1, (rem_us + 999) / 1000);
             const int clamped = int(std::min<int64_t>(rem_ms, INT_MAX));
@@ -337,17 +337,7 @@ const struct timespec *ClientReactor::next_timeout(struct timespec &ts) const no
     }
     if (earliest == Clock::time_point::max())
         return nullptr;
-    const auto now = Clock::now();
-    if (earliest <= now) {
-        ts.tv_sec = 0;
-        ts.tv_nsec = 0;
-        return &ts;
-    }
-    constexpr auto max_slice = std::chrono::hours(24);
-    const auto rem = (earliest - now > max_slice) ? max_slice : (earliest - now);
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(rem).count();
-    ts.tv_sec = static_cast<decltype(ts.tv_sec)>(ns / 1000000000LL);
-    ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(ns % 1000000000LL);
+    ts = clamp_deadline_to_timespec(Clock::now(), earliest);
     return &ts;
 }
 

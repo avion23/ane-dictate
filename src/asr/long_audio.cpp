@@ -46,8 +46,7 @@ struct LongAudioPipeline {
                     held.resize(at + read_block);
                     const size_t got = std::min(source(held.data() + at, read_block), read_block);
                     // What a decoder hands over is not trusted to be audio: NaN becomes 0, rest clamped to [-1, 1].
-                    for (size_t i = at; i < at + got; ++i)
-                        held[i] = held[i] >= 1.f ? 1.f : held[i] <= -1.f ? -1.f : held[i] == held[i] ? held[i] : 0.f;
+                    sanitize_samples_inplace(held.data() + at, got);
                     held.resize(at + got);
                     ended = got == 0;
                 }

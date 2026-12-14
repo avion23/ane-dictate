@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include "core/types.hpp"
+
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -71,16 +73,7 @@ class WakeSignal {
         if (kq_ < 0)
             return false;
         for (;;) {
-            const auto now = std::chrono::steady_clock::now();
-            struct timespec ts {};
-            if (deadline > now) {
-                // Clamp before nanosecond conversion so steady_clock::time_point::max() never overflows int64_t.
-                constexpr auto max_slice = std::chrono::hours(24);
-                const auto rem = (deadline - now > max_slice) ? max_slice : (deadline - now);
-                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(rem).count();
-                ts.tv_sec = static_cast<decltype(ts.tv_sec)>(ns / 1000000000LL);
-                ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(ns % 1000000000LL);
-            }
+            struct timespec ts = clamp_deadline_to_timespec(Clock::now(), deadline);
             struct kevent out {};
             const int n = kevent(kq_, nullptr, 0, &out, 1, &ts);
             if (n > 0) {

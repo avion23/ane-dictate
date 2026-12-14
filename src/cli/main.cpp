@@ -151,15 +151,7 @@ std::string default_model_dir(const char *subdir) {
 }
 
 bool has_coreml_bundle(const fs::path &root, dictate::Precision prec) {
-    if (root.empty())
-        return false;
-    const auto info = dictate::inspect_coreml_bundle(root.string(), prec);
-    if (!info.has_value())
-        return false;
-    const char *other_sub = (prec == dictate::Precision::q8) ? "coreml_q4" : "coreml_q8";
-    if (fs::path(info->bundle_dir).filename() == other_sub)
-        return false;
-    return true;
+    return !root.empty() && dictate::has_valid_coreml_bundle(root.string(), prec);
 }
 
 const char *preferred_cohere_subdir() {
@@ -294,7 +286,7 @@ Args parse(int argc, char **argv) {
             if (cohere_download_preset->fixed_precision.has_value() &&
                 *parsed_prec != *cohere_download_preset->fixed_precision) {
                 throw Usage("--model " + a.model + " requires --precision " +
-                            (*cohere_download_preset->fixed_precision == dictate::Precision::q8 ? "q8" : "q4"));
+                            dictate::precision_name(*cohere_download_preset->fixed_precision));
             }
             a.precision = *parsed_prec;
         } else if (cohere_download_preset->fixed_precision.has_value()) {
@@ -356,6 +348,16 @@ Args parse(int argc, char **argv) {
     return a;
 }
 
+std::string unwrap_ipc_reply(std::string_view reply) {
+    if (reply == "OK")
+        return {};
+    if (reply.rfind("OK ", 0) == 0)
+        return std::string(reply.substr(3));
+    if (reply.rfind("ERR ", 0) == 0)
+        throw std::runtime_error(std::string(reply.substr(4)));
+    throw std::runtime_error("unexpected reply '" + std::string(reply) + "'");
+}
+
 std::optional<std::string> call(const Args &a, const std::string &line, bool required = true) {
     const auto reply = dictate::ipc::request(a.socket, line);
     if (!reply) {
@@ -363,13 +365,7 @@ std::optional<std::string> call(const Args &a, const std::string &line, bool req
             return std::nullopt;
         throw std::runtime_error("no daemon on " + a.socket + "; run 'ane-dictate serve'");
     }
-    if (*reply == "OK")
-        return std::string();
-    if (reply->rfind("OK ", 0) == 0)
-        return reply->substr(3);
-    if (reply->rfind("ERR ", 0) == 0)
-        throw std::runtime_error(reply->substr(4));
-    throw std::runtime_error("unexpected reply '" + *reply + "'");
+    return unwrap_ipc_reply(*reply);
 }
 
 void print(const std::string &text) {
@@ -388,16 +384,13 @@ int doctor(const Args &a) {
                          a.socket.c_str());
             return 1;
         }
-        if (reply->rfind("OK ", 0) == 0) {
-            std::printf("%s\n", reply->substr(3).c_str());
+        try {
+            std::printf("%s\n", unwrap_ipc_reply(*reply).c_str());
             return 0;
-        }
-        if (reply->rfind("ERR ", 0) == 0) {
-            std::fprintf(stderr, "ane-dictate: %s\n", reply->substr(4).c_str());
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "ane-dictate: %s\n", e.what());
             return 1;
         }
-        std::fprintf(stderr, "ane-dictate: unexpected reply '%s'\n", reply->c_str());
-        return 1;
     }
     const std::string cli_bin = dictate::executable_path();
     const auto peer = dictate::ipc::request_with_peer(a.socket, "STATUS");
@@ -424,8 +417,7 @@ int doctor(const Args &a) {
     std::printf("config:        %s (%s)\n", a.config.path.empty() ? "(none)" : a.config.path.c_str(),
                 a.config.loaded ? "loaded" : "not set, using defaults");
     const char *active_model = a.model.empty() ? "HOME unset" : a.model.c_str();
-    std::printf("active:        cohere-coreml [%s] (%s)\n",
-                a.precision == dictate::Precision::q8 ? "q8" : "q4", active_model);
+    std::printf("active:        cohere-coreml [%s] (%s)\n", dictate::precision_name(a.precision), active_model);
     for (const auto &[label, sub] :
          {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
         const auto c_root = try_default_model_dir(sub);
@@ -487,11 +479,11 @@ std::optional<std::string> daemon_transcript(const Args &a, const std::string &i
     const auto reply = dictate::ipc::request(a.socket, "TRANSCRIBE " + path + " " + lang);
     if (!reply)
         return std::nullopt;
-    if (*reply == "OK")
-        return std::string();
-    if (reply->rfind("OK ", 0) == 0)
-        return reply->substr(3);
-    return std::nullopt; // a WAV the daemon refuses (stereo, 44.1 kHz) is decoded here
+    try {
+        return unwrap_ipc_reply(*reply);
+    } catch (...) {
+        return std::nullopt; // a WAV the daemon refuses (stereo, 44.1 kHz) is decoded here
+    }
 }
 
 int transcribe(const Args &a) {

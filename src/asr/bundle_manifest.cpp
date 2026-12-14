@@ -14,16 +14,6 @@ namespace dictate {
 namespace {
 namespace fs = std::filesystem;
 
-const char *prec_tag(Precision p) noexcept {
-    switch (p) {
-    case Precision::q8:
-        return "q8";
-    case Precision::q4:
-        return "q4";
-    }
-    return "q4";
-}
-
 bool has_compiled_mlmodelc_payload(const fs::path &mlmodelc_dir) {
     std::error_code ec;
     if (!fs::is_directory(mlmodelc_dir, ec))
@@ -463,7 +453,7 @@ std::optional<BundleInfo> inspect_coreml_bundle(const std::string &directory, st
     const fs::path root(directory);
     std::vector<std::pair<fs::path, fs::path>> candidates;
     if (precision.has_value()) {
-        candidates.emplace_back(root / (std::string("coreml_") + prec_tag(*precision)), root);
+        candidates.emplace_back(root / coreml_subdir_name(*precision), root);
     }
     candidates.emplace_back(root, root);
 
@@ -483,7 +473,7 @@ std::optional<BundleInfo> inspect_coreml_bundle(const std::string &directory, st
         std::sort(children.begin(), children.end());
         for (const auto &child : children) {
             if (precision.has_value())
-                candidates.emplace_back(child / (std::string("coreml_") + prec_tag(*precision)), child);
+                candidates.emplace_back(child / coreml_subdir_name(*precision), child);
             candidates.emplace_back(child, child);
         }
     }
@@ -499,7 +489,7 @@ bool has_valid_coreml_bundle(const std::string &root_dir, Precision precision) {
     if (root_dir.empty())
         return false;
     const fs::path root(root_dir);
-    const fs::path sub = root / (std::string("coreml_") + prec_tag(precision));
+    const fs::path sub = root / coreml_subdir_name(precision);
     return inspect_single_dir(sub, root).has_value();
 }
 

@@ -81,6 +81,8 @@ class TranscriptWriter {
     size_t count_ = 0;
 };
 
+// "01:02:03" for whole-second clock timestamps (Markdown headings and CLI batch progress).
+std::string format_hms(size_t total_seconds);
 // "01:02:03,456" (`millis_sep` = ',') for SRT, "01:02:03.456" for WebVTT, of a 16 kHz sample index.
 std::string cue_time(size_t sample, char millis_sep);
 // `text` on at most two lines of about `width` characters, broken at the space nearest its middle.

@@ -174,7 +174,7 @@ add_dictate_unit_test(TARGET transcript-test       TEST transcript       SOURCES
 add_dictate_unit_test(TARGET download-test         TEST download
   SOURCES tests/unit/download_test.cpp src/cli/download.mm src/asr/bundle_manifest.cpp
   INCLUDES src
-  LIBS "-framework Foundation" "-framework CoreFoundation" "-framework Network")
+  LIBS dictate_ane_io "-framework Foundation" "-framework CoreFoundation" "-framework Network")
 add_dictate_unit_test(TARGET int8-gemv-test        TEST int8_gemv        SOURCES tests/unit/int8_gemv_test.cpp LIBS dictate_int8)
 add_dictate_unit_test(TARGET ane-io-test           TEST ane_io           SOURCES tests/unit/ane_io_test.cpp LIBS dictate_ane_io)
 add_dictate_unit_test(TARGET session-fsm-test      TEST session_fsm      SOURCES tests/unit/session_fsm_test.cpp INCLUDES src)
