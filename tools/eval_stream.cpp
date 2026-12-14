@@ -1,6 +1,7 @@
 #include "asr/transcriber.hpp"
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
+#include "core/transcript.hpp"
 #include "core/types.hpp"
 #include "core/utf8.hpp"
 
@@ -96,17 +97,6 @@ void add_timing(EvalResult &r, const Transcriber::Timing &tm) {
     r.total_ms += tm.elapsed_ms > 0.0 ? tm.elapsed_ms : (tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
 }
 
-// The transcript as LiveStream and the scorer see it: both split it at whitespace again.
-std::string join_text(const std::vector<Word> &words) {
-    std::string text;
-    for (const auto &w : words) {
-        if (!text.empty())
-            text += ' ';
-        text += w.text;
-    }
-    return text;
-}
-
 // A transcript whose word end samples count from sample `origin` of the clip.
 struct Hypothesis {
     const std::vector<Word> *words;
@@ -167,7 +157,7 @@ EvalResult run_batch(Transcriber &t, const std::vector<float> &samples, Language
     if (!is_silent(samples)) {
         const auto words = t.words(samples, lang);
         add_timing(r, t.timing());
-        r.text = join_text(words);
+        r.text = join_words(words);
         for (const auto &w : words)
             r.words.push_back(typed_word(w, 0, std::nullopt, std::nullopt));
     }
@@ -220,7 +210,6 @@ EvalResult run_live(Transcriber &t, const std::vector<float> &samples, Language 
 }
 
 EvalResult run(Mode mode, Transcriber &t, const std::vector<float> &samples, Language lang) {
-    using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     EvalResult r;
     switch (mode) {
@@ -231,7 +220,7 @@ EvalResult run(Mode mode, Transcriber &t, const std::vector<float> &samples, Lan
         r = run_live(t, samples, lang);
         break;
     }
-    r.wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    r.wall_ms = ms_since(start);
     return r;
 }
 
@@ -357,7 +346,7 @@ int main(int argc, char **argv) {
             transcriber->set_clean_mode(*clean_mode);
         if (!vocab_path.empty())
             transcriber->set_vocab(vocab_path);
-        const double load_ms = std::chrono::duration<double, std::milli>(Clock::now() - load_start).count();
+        const double load_ms = ms_since(load_start);
 
         // One row per clip and mode, clip by clip: each WAV is read once and the model is loaded once for all modes.
         std::vector<double> wall_ms(modes.size(), 0.0);

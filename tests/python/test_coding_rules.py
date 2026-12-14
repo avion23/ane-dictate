@@ -132,6 +132,14 @@ CPP_DRY_SINGLE_SOURCE_RULES: tuple[tuple[re.Pattern[str], frozenset[str], str], 
         frozenset(),
         "use dictate::cell_variance_10ms from src/core/audio_io.hpp",
     ),
+    (
+        re.compile(
+            r"(?<!::)\b(?:is_finite_f32|sanitize_unit_f32|rms_unit_f32)\s*\([^();{}]*\)\s*"
+            r"(?:noexcept\s*)?(?:DICTATE_NONBLOCKING\s*)?\{"
+        ),
+        frozenset({"src/core/realtime.hpp"}),
+        "keep RT float/RMS primitives centralized in src/core/realtime.hpp",
+    ),
 )
 
 REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
@@ -377,7 +385,7 @@ def _find_cpp_dry_regressions(source: str, relpath: str) -> list[str]:
         if relpath not in ("src/core/utf8.hpp",) and pattern.pattern.startswith(r"\b(?:utf8_seq_len"):
             # Only flag function definitions (followed by `{`), not call sites.
             def_re = re.compile(
-                r"\b(?:utf8_seq_len|append_utf8_codepoint|format_json_string)\s*\([^;{}]*\)\s*(?:noexcept\s*)?\{"
+                r"(?<!::)\b(?:utf8_seq_len|append_utf8_codepoint|format_json_string)\s*\([^();{}]*\)\s*(?:noexcept\s*)?\{"
             )
             for m in def_re.finditer(code):
                 line = code.count("\n", 0, m.start()) + 1
@@ -387,6 +395,21 @@ def _find_cpp_dry_regressions(source: str, relpath: str) -> list[str]:
             line = code.count("\n", 0, m.start()) + 1
             violations.append(f"{relpath}:{line}: DRY violation '{m.group(0).strip()}' ({msg})")
     return violations
+
+
+def _find_unpromoted_std_threads(source: str, relpath: str) -> list[str]:
+    """Ensure every production .cpp/.mm file in src/ spawning std::thread promotes threads to interactive QoS."""
+    if not relpath.endswith((".cpp", ".mm")):
+        return []
+    code = _strip_cpp_comments_and_strings(source)
+    if not re.search(r"\b(?:std::)?thread_?\s*\(|\bstd::thread\s+[A-Za-z_]\w*\s*\(", code):
+        return []
+    if "QOS_CLASS_USER_INTERACTIVE" not in code:
+        return [
+            f"{relpath}: spawns std::thread without promoting thread QoS to QOS_CLASS_USER_INTERACTIVE "
+            "(prevents E-core / QOS_CLASS_DEFAULT scheduling jitter on interactive audio/hotkey/IPC paths)"
+        ]
+    return []
 
 
 def _find_unbalanced_notification_observers(source: str, relpath: str) -> list[str]:
@@ -1442,6 +1465,20 @@ def test_coding_rules_detectors() -> None:
     assert _find_cpp_dry_regressions("size_t utf8_seq_len(std::string_view s, size_t i) { return 1; }\n", "src/x.cpp")
     assert not _find_cpp_dry_regressions("size_t n = utf8_seq_len(s, 0);\n", "src/core/transcript.cpp")
     assert not _find_cpp_dry_regressions("class JsonReader {};\n", "src/core/json.hpp")
+    assert _find_cpp_dry_regressions(
+        "inline bool is_finite_f32(float x) noexcept DICTATE_NONBLOCKING { return true; }\n", "src/platform/hud.mm"
+    )
+    assert not _find_cpp_dry_regressions(
+        "inline bool is_finite_f32(float x) noexcept DICTATE_NONBLOCKING { return true; }\n", "src/core/realtime.hpp"
+    )
+    assert not _find_cpp_dry_regressions(
+        "void f(float x, bool ok) { if (detail::is_finite_f32(x) && ok) {} }\n", "src/ffi/dictate_ffi.cpp"
+    )
+    assert _find_unpromoted_std_threads("void f() { std::thread t([]{}); t.join(); }\n", "src/platform/bad.cpp")
+    assert not _find_unpromoted_std_threads(
+        "void f() { std::thread t([]{ pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); }); t.join(); }\n",
+        "src/platform/ok.cpp",
+    )
 
 
 def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
@@ -1663,7 +1700,9 @@ def test_zero_low_qos_priority_inversion_and_balanced_observers() -> None:
             violations.extend(_find_low_qos_tiers(_CACHE.raw(path), rel))
     for path in _iter_cpp_files(SRC_ROOT):
         rel = path.relative_to(REPO_ROOT).as_posix()
-        violations.extend(_find_unbalanced_notification_observers(_CACHE.raw(path), rel))
+        raw = _CACHE.raw(path)
+        violations.extend(_find_unbalanced_notification_observers(raw, rel))
+        violations.extend(_find_unpromoted_std_threads(raw, rel))
     assert not violations, "QoS / observer-teardown rule violated:\n" + "\n".join(violations)
 
 

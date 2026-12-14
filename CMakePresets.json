@@ -24,6 +24,7 @@
         "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_OBJCXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g",
         "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g",
         "CMAKE_OBJCXX_FLAGS_RELWITHDEBINFO": "-O2 -g"
@@ -35,9 +36,7 @@
       "binaryDir": "${sourceDir}/build-asan",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJCXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "ANE_SANITIZERS": "ON",
         "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g",
         "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g",
         "CMAKE_OBJCXX_FLAGS_RELWITHDEBINFO": "-O2 -g"

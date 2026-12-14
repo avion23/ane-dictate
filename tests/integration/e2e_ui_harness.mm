@@ -1,3 +1,4 @@
+#include "asr/bundle_manifest.hpp"
 #include "asr/transcriber.hpp"
 #include "core/audio_constants.hpp"
 #include "core/audio_io.hpp"
@@ -32,22 +33,6 @@ constexpr double kExpectedHudHeight = 38.0;
 
 std::string json_escape(std::string_view s) {
     return format_json_string(s, JsonEscapeStyle::named_ctrl);
-}
-
-float rms_of(const float *samples, size_t count) {
-    if (!samples || count == 0)
-        return 0.f;
-    double sum_sq = 0.0;
-    for (size_t i = 0; i < count; ++i) {
-        const double s = samples[i];
-        sum_sq += s * s;
-    }
-    return float(std::sqrt(sum_sq / double(count)));
-}
-
-size_t count_words(const std::string &text, size_t before) {
-    const size_t words = split_words(text).size();
-    return words - (words > 0 && before > 0 && text.front() != ' ' ? 1 : 0);
 }
 
 bool contains_label_text(NSView *view, NSString *target) {
@@ -141,14 +126,7 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
     if (samples.empty())
         throw std::runtime_error("WAV file has zero samples: " + wav_path);
 
-    namespace fs = std::filesystem;
-    const fs::path root(model_dir);
-    std::error_code ec;
-    const auto has_cohere_prec = [&](const char *sub) {
-        return fs::is_directory(root / sub / "encoder_t112.mlmodelc", ec) ||
-               fs::is_directory(root / sub / "encoder_s0_t112.mlmodelc", ec);
-    };
-    const bool has_q8 = has_cohere_prec("coreml_q8");
+    const bool has_q8 = has_valid_coreml_bundle(model_dir, Precision::q8);
     const auto transcriber =
         make_transcriber(Backend::cohere_coreml, model_dir, has_q8 ? Precision::q8 : Precision::q4);
     if (!vocab_path.empty())
@@ -165,8 +143,8 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
 
     std::thread worker([&] {
         try {
-            const LiveStream::Transcribe transcribe = [&](const std::vector<float> &audio, LiveStream::Pass) {
-                return transcriber->words(audio, Language::detect);
+            const LiveStream::TranscribeSpan transcribe = [&](const float *audio, size_t n, LiveStream::Pass) {
+                return transcriber->words(audio, n, Language::detect);
             };
 
             // Pass 1: full live dictation session through LiveStream + real AppKit HUD updates.
@@ -180,7 +158,7 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
             for (size_t pos = audio::live_tick_samples; pos <= samples.size();
                  pos = LiveStream::next_tick_sample(pos, pos)) {
                 ++ticks;
-                hud.set_level(rms_of(samples.data() + prev_pos, pos - prev_pos));
+                hud.set_level(detail::rms_unit_f32(samples.data() + prev_pos, pos - prev_pos));
                 prev_pos = pos;
 
                 const size_t off = std::min(stream.offset(), pos);
@@ -188,7 +166,7 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
                 const std::string emitted = step.text();
                 if (!emitted.empty()) {
                     full_text += emitted;
-                    word_commits += count_words(emitted, word_commits);
+                    word_commits += count_typed_words(emitted, word_commits);
                 }
 
                 auto snap = stream.hud_snapshot();
@@ -206,13 +184,13 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
             const size_t off = std::min(stream.offset(), samples.size());
             const auto last = stream.finish_with(
                 samples.data() + off, samples.size() - off,
-                [&](const std::vector<float> &audio, LiveStream::Pass) {
+                [&](const float *audio, size_t n, LiveStream::Pass) {
                     hud.set(HudState::finalizing);
-                    return transcriber->words(audio, Language::detect);
+                    return transcriber->words(audio, n, Language::detect);
                 });
             if (!last.typed.empty()) {
                 full_text += last.typed;
-                word_commits += count_words(last.typed, word_commits);
+                word_commits += count_typed_words(last.typed, word_commits);
             }
             hud.set(HudState::committing);
             hud.set_session_active(false);
@@ -228,7 +206,7 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
             std::optional<HudSnapshot> cancel_shown;
             for (size_t pos = audio::live_tick_samples; pos <= cancel_at;
                  pos = LiveStream::next_tick_sample(pos, pos)) {
-                hud.set_level(rms_of(samples.data() + cancel_prev, pos - cancel_prev));
+                hud.set_level(detail::rms_unit_f32(samples.data() + cancel_prev, pos - cancel_prev));
                 cancel_prev = pos;
                 const size_t c_off = std::min(cancel_stream.offset(), pos);
                 (void)cancel_stream.step(samples.data() + c_off, pos - c_off, transcribe);

@@ -43,6 +43,11 @@ struct Agreement {
 };
 
 std::vector<std::string> split_words(std::string_view text);
+// Incremental word delta for newly emitted live text (punct-glue spans without a leading space attach to the prior word).
+inline size_t count_typed_words(std::string_view text, size_t before) {
+    const size_t words = split_words(text).size();
+    return words - (words > 0 && before > 0 && text.front() != ' ' ? 1 : 0);
+}
 // Equal up to ASCII case and leading/trailing punctuation, so "Bad" and "bad?" agree.
 bool same_word(std::string_view a, std::string_view b);
 // Returns the text to type for `hypothesis`, the window's newest transcript. Its words after the committed ones

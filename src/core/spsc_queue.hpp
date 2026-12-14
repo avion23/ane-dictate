@@ -22,18 +22,6 @@ constexpr size_t next_pow2_at_least_2(size_t v) noexcept {
     return p;
 }
 
-inline bool is_finite_f32(float x) noexcept DICTATE_NONBLOCKING {
-    // IEEE-754 finite check without calling external libm symbols unannotated for function-effects:
-    // NaN fails (x - x == 0.f) and +-Inf produces NaN on (x - x).
-    return (x == x) && ((x - x) == 0.f);
-}
-
-inline float sanitize_unit_f32(float s) noexcept DICTATE_NONBLOCKING {
-    if (!is_finite_f32(s))
-        return 0.f;
-    return s < -1.f ? -1.f : (s > 1.f ? 1.f : s);
-}
-
 // Wrap-safe distance from `r` to `target` within the valid queued interval `[r, w]` (modulo 2^64).
 // A target strictly ahead of `w` in modular half-space clamps to `avail = uint64_t(w - r)`; a target behind `r` yields 0.
 constexpr size_t bounded_cursor_distance(size_t r, size_t w, size_t target) noexcept DICTATE_NONBLOCKING {

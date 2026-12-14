@@ -4,8 +4,9 @@ set -euo pipefail
 # Persist macOS Accessibility / Microphone grants across Homebrew upgrades by signing the installed
 # binary with a dedicated local Code Signing identity and fixed bundle identifier.
 
-IDENTITY="${ANE_DICTATE_SIGN_IDENTITY:-ane-dictate Local Signer}"
-CUSTOM_IDENTITY="${ANE_DICTATE_SIGN_IDENTITY:-}"
+RAW_SIGN_IDENTITY="${ANE_DICTATE_SIGN_IDENTITY:-${ANE_DICTATE_CODESIGN_IDENTITY:-}}"
+IDENTITY="${RAW_SIGN_IDENTITY:-ane-dictate Local Signer}"
+CUSTOM_IDENTITY="${RAW_SIGN_IDENTITY}"
 BUNDLE_ID="${ANE_DICTATE_BUNDLE_ID:-io.github.avion23.ane-dictate}"
 KEYCHAIN="${ANE_DICTATE_KEYCHAIN:-${HOME}/Library/Keychains/login.keychain-db}"
 

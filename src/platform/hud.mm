@@ -72,10 +72,6 @@ NSString *utf8_string(const std::string &s) {
     return [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
 }
 
-inline bool is_finite_f32(float x) noexcept DICTATE_NONBLOCKING {
-    return (x == x) && ((x - x) == 0.f);
-}
-
 NSColor *adaptive_color(CGFloat dr, CGFloat dg, CGFloat db, CGFloat lr, CGFloat lg, CGFloat lb) {
     return [NSColor colorWithName:nil
                   dynamicProvider:^NSColor *(NSAppearance *appearance) {
@@ -928,7 +924,7 @@ void Hud::set_level(float rms) noexcept DICTATE_NONBLOCKING {
     if (!s || s->closed.load(std::memory_order_acquire) ||
         s->state_mirror_.load(std::memory_order_acquire) != HudState::listening)
         return;
-    const float safe_rms = (is_finite_f32(rms) && rms > 0.f) ? rms : 0.f;
+    const float safe_rms = (detail::is_finite_f32(rms) && rms > 0.f) ? rms : 0.f;
     s->latest_rms.store(safe_rms, std::memory_order_relaxed);
     float cur = s->peak_rms_since_draw.load(std::memory_order_relaxed);
     while (safe_rms > cur &&

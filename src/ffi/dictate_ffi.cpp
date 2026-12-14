@@ -466,10 +466,7 @@ struct alignas(128) dictate_engine_c {
                 if (!preserved.empty()) {
                     size_t kept = 0;
                     audio.append_sanitized(preserved.data(), preserved.size(), kept);
-                    double sum_sq = 0.0;
-                    for (size_t i = 0; i < kept; ++i)
-                        sum_sq += double(preserved[i]) * double(preserved[i]);
-                    telemetry.latest_rms.store(kept ? float(std::sqrt(sum_sq / double(kept))) : 0.f,
+                    telemetry.latest_rms.store(detail::rms_unit_f32(preserved.data(), kept),
                                                std::memory_order_relaxed);
                 } else {
                     telemetry.latest_rms.store(0.f, std::memory_order_relaxed);
@@ -1144,12 +1141,7 @@ size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *
         if (precomputed_rms >= 0.f && detail::is_finite_f32(precomputed_rms) && kept == count) {
             engine->telemetry.latest_rms.store(precomputed_rms, std::memory_order_relaxed);
         } else {
-            double sum_sq = 0.0;
-            for (size_t i = 0; i < kept; ++i) {
-                const float s = detail::sanitize_unit_f32(samples[i]);
-                sum_sq += double(s) * double(s);
-            }
-            engine->telemetry.latest_rms.store(float(__builtin_sqrt(sum_sq / double(kept))),
+            engine->telemetry.latest_rms.store(detail::rms_unit_f32(samples, kept),
                                                std::memory_order_relaxed);
         }
     }

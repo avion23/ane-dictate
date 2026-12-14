@@ -302,7 +302,7 @@ class EngineActor {
         const size_t erase_count =
             !action.erased_text.empty() ? count_composed_characters(action.erased_text) : action.erase_utf8_chars;
         const TextInjectionMode mode = output_.edit(erase_count, action.insert_text, modifier_release_wake_.get());
-        const size_t delta = count_words(action.insert_text, typed_words);
+        const size_t delta = count_typed_words(action.insert_text, typed_words);
         typed_words += delta;
         return {delta, erase_count, mode, std::move(action)};
     }
@@ -379,11 +379,6 @@ class EngineActor {
             return true;
         }
         return false;
-    }
-
-    static size_t count_words(const std::string &text, size_t before) {
-        const size_t words = split_words(text).size();
-        return words - (words > 0 && before > 0 && text.front() != ' ' ? 1 : 0);
     }
 
     std::string handle_socket_call(const SocketCall &call) {
