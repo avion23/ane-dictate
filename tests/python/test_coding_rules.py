@@ -102,6 +102,18 @@ SLEEP_CALL_BASELINE: dict[tuple[str, str], str] = {
     ("src/ffi/dictate_ffi.cpp", "nanosleep"): "bounded teardown quiesce fallback after 64 spin-yields",
 }
 
+FORBIDDEN_LOW_QOS_PATTERN = re.compile(
+    r"\b(?:"
+    r"QOS_CLASS_(?:BACKGROUND|UTILITY|DEFAULT|UNSPECIFIED)|"
+    r"DISPATCH_QUEUE_PRIORITY_(?:LOW|BACKGROUND|DEFAULT)|"
+    r"PRIO_DARWIN_BG"
+    r")\b"
+)
+_NS_OBSERVER_ADD_RE = re.compile(r"\baddObserverForName\s*:")
+_NS_OBSERVER_REM_RE = re.compile(r"\bremoveObserver\s*:")
+_CF_OBSERVER_ADD_RE = re.compile(r"\bCFNotificationCenterAddObserver\s*\(")
+_CF_OBSERVER_REM_RE = re.compile(r"\bCFNotificationCenterRemoveObserver\s*\(")
+
 REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
     "core/audio_io.hpp": ("process", "reset"),
     "core/spsc_queue.hpp": ("push", "push_sanitized", "discard_all", "discard_up_to"),
@@ -319,6 +331,40 @@ def _find_sleep_calls(
             violations.append(
                 f"{relpath}:{line}: forbidden sleep/polling call '{fn_name}(...)' in production src/"
             )
+    return violations
+
+
+def _find_low_qos_tiers(source: str, relpath: str) -> list[str]:
+    """Forbid low/default GCD or pthread QoS tiers that cause priority inversion against LaneTeam workers."""
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for match in FORBIDDEN_LOW_QOS_PATTERN.finditer(code):
+        line = code.count("\n", 0, match.start()) + 1
+        violations.append(
+            f"{relpath}:{line}: forbidden low/default QoS tier '{match.group(0)}' "
+            "(causes XNU priority inversion against QOS_CLASS_USER_INTERACTIVE paths)"
+        )
+    return violations
+
+
+def _find_unbalanced_notification_observers(source: str, relpath: str) -> list[str]:
+    """Ensure every NSNotificationCenter/CFNotificationCenter observer registration in src/ has matching teardown."""
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    ns_adds = len(_NS_OBSERVER_ADD_RE.findall(code))
+    ns_rems = len(_NS_OBSERVER_REM_RE.findall(code))
+    if ns_adds != ns_rems:
+        violations.append(
+            f"{relpath}: unbalanced NSNotificationCenter observers "
+            f"(addObserverForName:={ns_adds} != removeObserver:={ns_rems})"
+        )
+    cf_adds = len(_CF_OBSERVER_ADD_RE.findall(code))
+    cf_rems = len(_CF_OBSERVER_REM_RE.findall(code))
+    if cf_adds != cf_rems:
+        violations.append(
+            f"{relpath}: unbalanced CFNotificationCenter observers "
+            f"(CFNotificationCenterAddObserver={cf_adds} != CFNotificationCenterRemoveObserver={cf_rems})"
+        )
     return violations
 
 
@@ -1317,6 +1363,37 @@ def test_coding_rules_detectors() -> None:
     )
     assert not _find_stock_safetensors_mutations(clean_stock, "ok.py")
 
+    # 13. Low-QoS priority-inversion ban & notification-observer teardown balance
+    for bad_qos in (
+        "dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0);\n",
+        "dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);\n",
+        "pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);\n",
+        "dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);\n",
+        "setpriority(PRIO_DARWIN_BG, 0, 1);\n",
+    ):
+        assert _find_low_qos_tiers(bad_qos, "src/bad.cpp"), f"missed low QoS tier: {bad_qos}"
+    assert not _find_low_qos_tiers(
+        "// QOS_CLASS_BACKGROUND\nconst char *s = \"QOS_CLASS_UTILITY\";\n"
+        "pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n",
+        "src/ok.cpp",
+    )
+    assert _find_unbalanced_notification_observers(
+        "[nc addObserverForName:n object:nil queue:q usingBlock:^(NSNotification *){}];\n",
+        "src/platform/bad.mm",
+    )
+    assert _find_unbalanced_notification_observers(
+        "CFNotificationCenterAddObserver(c, h, cb, name, nullptr, 0);\n",
+        "src/platform/bad.cpp",
+    )
+    assert not _find_unbalanced_notification_observers(
+        "// addObserverForName: ignored in comment\n"
+        "id tok = [nc addObserverForName:n object:nil queue:q usingBlock:^(NSNotification *){}];\n"
+        "[nc removeObserver:tok];\n"
+        "CFNotificationCenterAddObserver(c, h, cb, name, nullptr, 0);\n"
+        "CFNotificationCenterRemoveObserver(c, h, name, nullptr);\n",
+        "src/platform/ok.mm",
+    )
+
 
 def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
     violations: list[str] = []
@@ -1518,6 +1595,19 @@ def test_zero_sleep_polling_in_src() -> None:
     assert not violations, "Sleep-polling ban violated:\n" + "\n".join(violations)
 
 
+def test_zero_low_qos_priority_inversion_and_balanced_observers() -> None:
+    """Enforces zero low/default QoS priority inversion in src/+tools/ and balanced notification observers in src/."""
+    violations: list[str] = []
+    for root in (SRC_ROOT, TOOLS_ROOT):
+        for path in _iter_cpp_files(root):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(_find_low_qos_tiers(_CACHE.raw(path), rel))
+    for path in _iter_cpp_files(SRC_ROOT):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_unbalanced_notification_observers(_CACHE.raw(path), rel))
+    assert not violations, "QoS / observer-teardown rule violated:\n" + "\n".join(violations)
+
+
 def test_c99_ffi_header_and_realtime_nonblocking_annotations() -> None:
     ffi_violations = _find_ffi_header_violations(_CACHE.raw(SRC_ROOT / "ffi" / "dictate_ffi.h"))
     assert not ffi_violations, "C99 FFI header rule violated:\n" + "\n".join(ffi_violations)
@@ -1672,6 +1762,7 @@ def main() -> int:
         test_cohere_zero_magic_token_ids_gpu_fallbacks_and_stock_mutations,
         test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests,
         test_zero_sleep_polling_in_src,
+        test_zero_low_qos_priority_inversion_and_balanced_observers,
         test_physical_module_dag_has_zero_upward_includes,
         test_fsm_purity_zero_default_and_ambient_clocks,
         test_repo_wide_default_label_ratchet_in_src,
