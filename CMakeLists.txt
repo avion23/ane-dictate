@@ -257,7 +257,7 @@ add_test(NAME daemon_reactor COMMAND daemon-reactor-test)
 
 set_tests_properties(stream audio sample_window recorder config ipc transcript download int8_gemv ane_io
   cohere_core cohere_sanitizer ffi batch session_fsm spsc_queue long_audio voice_commands diag_trace daemon_reactor
-  PROPERTIES LABELS "unit")
+  PROPERTIES LABELS "unit" TIMEOUT 60)
 
 # Developer tool, not installed: batch and simulated-live transcription of WAVs as JSON lines, scored by ane-weights eval.
 add_executable(eval-stream tools/eval_stream.cpp)
@@ -269,7 +269,7 @@ find_package(Python3 3.11 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME coding_rules
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coding_rules.py)
-  set_tests_properties(coding_rules PROPERTIES LABELS "unit")
+  set_tests_properties(coding_rules PROPERTIES LABELS "unit" TIMEOUT 60)
   add_test(NAME eval_stream_cli
     COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/eval_stream_modes_test.py cli
             $<TARGET_FILE:eval-stream>)

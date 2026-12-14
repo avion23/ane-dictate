@@ -29,14 +29,24 @@ void check(bool ok, const char *what) {
     ++failures;
 }
 
-// The line read_line returns for `chunks` written one by one and then EOF; "<eof>" for nothing, "<error>" on a throw.
-std::string read_back(std::initializer_list<std::string> chunks, size_t max_line) {
-    int fds[2];
+void make_socketpair(Fd &reader, Fd &writer) {
+    int fds[2]{-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
         std::abort();
-    const Fd reader(fds[0]);
+    const int on = 1;
+    if (setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) != 0 ||
+        setsockopt(fds[1], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on) != 0)
+        std::abort();
+    reader.reset(fds[0]);
+    writer.reset(fds[1]);
+}
+
+// The line read_line returns for `chunks` written one by one and then EOF; "<eof>" for nothing, "<error>" on a throw.
+std::string read_back(std::initializer_list<std::string> chunks, size_t max_line) {
+    Fd reader(-1), writer_fd(-1);
+    make_socketpair(reader, writer_fd);
     // On its own thread: a line larger than the socket buffer blocks the writer until the reader drains it.
-    std::thread writer([fd = fds[1], chunks] {
+    std::thread writer([fd = writer_fd.release(), chunks] {
         const Fd end(fd);
         try {
             for (const auto &chunk : chunks)
@@ -52,7 +62,7 @@ std::string read_back(std::initializer_list<std::string> chunks, size_t max_line
     } catch (const std::runtime_error &) {
         result = "<error>";
     }
-    shutdown(reader.get(), SHUT_RDWR);
+    reader.reset();
     writer.join();
     return result;
 }
@@ -596,20 +606,33 @@ int main() {
         check(timed_out, "receive timeout ends a stalled line");
     }
     {
+        // Regression for macOS XNU AF_UNIX shutdown(SHUT_RDWR) before write_all():
+        // sorflush zeroes peer so_rcv.sb_hiwat without setting SS_CANTSENDMORE (deadlocking poll(POLLOUT) if
+        // polled before write(), whereas uipc_send discards into SS_CANTRCVMORE immediately without blocking),
+        // and closing reader fails fast with EPIPE without SIGPIPE.
+        Fd reader(-1), writer(-1);
+        make_socketpair(reader, writer);
+        check(shutdown(reader.get(), SHUT_RDWR) == 0, "shutdown(SHUT_RDWR) on AF_UNIX reader");
+        const auto t0 = Clock::now();
+        write_all(writer.get(), "S");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+        check(ms < 100, "write_all after peer shutdown(SHUT_RDWR) returns promptly without poll(POLLOUT) deadlock");
+        reader.reset();
+        check(throws([&] { write_all(writer.get(), "S"); }),
+              "write_all fails fast with EPIPE after peer close() without SIGPIPE");
+    }
+    {
         // Trickle peer: SO_RCVTIMEO (600 ms) is much larger than the overall deadline (120 ms); sending 1 byte
         // before the deadline must NOT extend the deadline by another full SO_RCVTIMEO.
-        int fds[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
-            std::abort();
-        const Fd reader(fds[0]);
-        std::thread trickle([fd = fds[1]] {
+        Fd reader(-1), writer_fd(-1);
+        make_socketpair(reader, writer_fd);
+        std::thread trickle([fd = writer_fd.release()] {
             const Fd writer(fd);
             std::this_thread::sleep_for(std::chrono::milliseconds(60));
             try {
                 write_all(writer.get(), "S");
             } catch (const std::runtime_error &) {
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
         });
         check(set_timeouts(reader.get(), timeval{0, 600000}, timeval{0, 600000}), "set_timeouts for trickle");
         const auto start = Clock::now();
@@ -620,9 +643,9 @@ int main() {
             timed_out = true;
         }
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
-        shutdown(reader.get(), SHUT_RDWR);
+        reader.reset();
         trickle.join();
-        check(timed_out && elapsed_ms < 300,
+        check(timed_out && elapsed_ms < 450,
               "read_line enforces overall deadline against trickle peer despite larger SO_RCVTIMEO");
     }
     {

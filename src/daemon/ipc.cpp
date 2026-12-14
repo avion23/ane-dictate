@@ -116,17 +116,22 @@ std::string default_socket() {
 }
 
 void write_all(int fd, std::string_view s, Clock::time_point deadline) {
-    // On macOS XNU AF_UNIX SOCK_STREAM, send(..., MSG_DONTWAIT) can still block on large writes;
-    // temporarily enabling O_NONBLOCK ensures write() never stalls past `deadline`.
-    const ScopedNonBlock nonblock(fd, deadline != Clock::time_point::max());
+    // Always run write() non-blocking and attempt write() before poll(POLLOUT): on macOS XNU AF_UNIX SOCK_STREAM,
+    // send(..., MSG_DONTWAIT) can still block on large writes, and polling POLLOUT first deadlocks indefinitely if
+    // the peer called shutdown(SHUT_RDWR) without close() (sorflush zeroes peer so_rcv.sb_hiwat without setting
+    // SS_CANTSENDMORE, whereas uipc_send checks peer SS_CANTRCVMORE and fails immediately with EPIPE).
+    const ScopedNonBlock nonblock(fd, true);
     while (!s.empty()) {
-        if (!poll_wait(fd, POLLOUT, deadline, SO_SNDTIMEO))
+        if (deadline != Clock::time_point::max() && Clock::now() >= deadline)
             throw std::runtime_error("timed out writing to socket");
         const ssize_t n = ::write(fd, s.data(), s.size());
         if (n < 0 && errno == EINTR)
             continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!poll_wait(fd, POLLOUT, deadline, SO_SNDTIMEO))
+                throw std::runtime_error("timed out writing to socket");
             continue;
+        }
         if (n <= 0)
             throw system_error("write");
         s.remove_prefix(size_t(n));
