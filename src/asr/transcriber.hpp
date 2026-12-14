@@ -18,6 +18,8 @@ class Transcriber {
         // backend that runs unpadded): bucket_frames - valid_frames frames were padding.
         size_t valid_frames = 0;
         size_t bucket_frames = 0;
+        // Overlapped wall-clock duration when a heterogeneous backend pipelines ANE and CPU across chunks (0 = serial).
+        double elapsed_ms = 0.0;
     };
 
     virtual ~Transcriber() = default;
@@ -58,12 +60,23 @@ class Transcriber {
     virtual const char *encoder_device() const = 0;
 
   protected:
+    struct PlannedPiece {
+        size_t at = 0;
+        size_t size = 0;
+        bool overlaps_next = false; // cut through speech: next piece starts piece_overlap before this one ends
+    };
+
     // Preferred chunk ceiling for operator(); defaults to max_piece_samples (30 s).
     virtual size_t max_chunk_samples() const { return max_piece_samples; }
     // One piece of 1 to max_piece_samples samples; adds its stages to timing_.
     virtual std::string transcribe(const float *samples, size_t n, Language language) = 0;
     // The same as words. The default, for a backend without word timestamps, splits transcribe().
     virtual std::vector<Word> transcribe_words(const float *samples, size_t n, Language language);
+    // Transcribes pre-planned pieces in order; heterogeneous backends (CohereCoreML) override to overlap piece k+1's
+    // pure-ANE encoder stages with piece k's CPU P-core GQA decode when plan.size() >= 2.
+    virtual std::vector<std::vector<Word>> transcribe_planned_pieces(const float *samples,
+                                                                     const std::vector<PlannedPiece> &plan,
+                                                                     Language language);
     Timing timing_{};
 };
 

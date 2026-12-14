@@ -499,31 +499,39 @@ class CohereCoreML final : public CohereBackend {
     std::optional<CohereBucketChain> small_;
     CohereBucketChain large_;
     std::vector<float> enc_row_;
+    std::vector<float> enc_row_next_;
+
+    struct PreparedPiece {
+        CohereBucketChain *chain = nullptr;
+        int valid_t = 0;
+        double frontend_ms = 0.0;
+    };
 
     explicit CohereCoreML(LoadedCohereCoreML &&loaded)
         : CohereBackend(std::move(loaded.head)), small_(std::move(loaded.small)), large_(std::move(loaded.large)),
           enc_row_(size_t(bucket_large) * size_t(large_.enc_hidden), 0.f) {}
 
-  protected:
-    int encode_piece(const float *samples, size_t n, const float *&enc_out) override {
-        if (n < size_t(2 * hop))
-            return 0;
+    // Runs CPU mel + 8x Conv2D subsampler and packs FP16 IOSurface inputs/masks while no ANE stage or CPU decoder
+    // is in flight (preserving ScratchShareGuard zero-RAM arena sharing and avoiding P-core GCD contention).
+    PreparedPiece prepare_piece_inputs(const float *samples, size_t n) {
+        if (!samples || n < size_t(2 * hop))
+            return {};
         const auto t0 = Clock::now();
         int mel_frames = 0;
         const auto &mel = mel_.compute(samples, int(n), mel_frames, mel_scratch_);
         if (mel_frames <= 0)
-            return 0;
+            return {nullptr, 0, ms_since(t0)};
         int valid_t = 0;
         const auto &planar_x = sub_.run(mel.data(), mel_frames, sub_scratch_, valid_t);
         const auto t1 = Clock::now();
+        const double fe_ms = ms_between(t0, t1);
         if (valid_t <= 0)
-            return 0;
+            return {nullptr, 0, fe_ms};
         if (valid_t > bucket_large)
             throw std::runtime_error("cohere-coreml: chunk exceeded encoder_t112 capacity");
 
         CohereBucketChain &b = (small_ && valid_t <= bucket_small) ? *small_ : large_;
         const int d_enc = b.enc_hidden;
-
         @autoreleasepool {
             ensure_chain_io(b);
             const int dirty_t = std::max(valid_t, b.last_x_valid_t);
@@ -538,25 +546,125 @@ class CohereCoreML final : public CohereBackend {
                 coreml::write_f16_mask(b.in_valid.ptr, 0, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
                 b.last_mask_t = valid_t;
             }
+        }
+        return {&b, valid_t, fe_ms};
+    }
 
+    static double run_prepared_ane_stages(CohereBucketChain &b, int valid_t, std::vector<float> &dst_row) {
+        const auto t_ane = Clock::now();
+        const int d_enc = b.enc_hidden;
+        @autoreleasepool {
             MLMultiArray *final_arr = run_cohere_stages(b, "cohere-coreml:");
             CohereStageUnit &last_u = b.stages.back();
             if (final_arr == last_u.expected_out && last_u.expected_out_ptr != nullptr) {
-                enc_row_.resize(size_t(valid_t) * size_t(d_enc));
+                dst_row.resize(size_t(valid_t) * size_t(d_enc));
                 if (!ane_io::transpose_planar_f16_to_row_checked(last_u.expected_out_ptr, size_t(b.cap), size_t(d_enc),
-                                                                 size_t(valid_t), enc_row_.data()))
+                                                                 size_t(valid_t), dst_row.data()))
                     throw std::runtime_error("cohere-coreml: non-finite CoreML ANE encoder output");
             } else {
-                coreml::read_planar_f16_output(final_arr, d_enc, valid_t, enc_row_, kTag, "enc_final");
+                coreml::read_planar_f16_output(final_arr, d_enc, valid_t, dst_row, kTag, "enc_final");
             }
         }
+        return ms_since(t_ane);
+    }
 
-        timing_.frontend_ms += ms_between(t0, t1);
-        timing_.encoder_ms += ms_since(t1);
-        timing_.valid_frames += size_t(valid_t);
-        timing_.bucket_frames += size_t(b.cap);
+  protected:
+    int encode_piece(const float *samples, size_t n, const float *&enc_out) override {
+        const PreparedPiece prep = prepare_piece_inputs(samples, n);
+        timing_.frontend_ms += prep.frontend_ms;
+        if (!prep.chain || prep.valid_t <= 0)
+            return 0;
+        timing_.encoder_ms += run_prepared_ane_stages(*prep.chain, prep.valid_t, enc_row_);
+        timing_.valid_frames += size_t(prep.valid_t);
+        timing_.bucket_frames += size_t(prep.chain->cap);
         enc_out = enc_row_.data();
-        return valid_t;
+        return prep.valid_t;
+    }
+
+    // Heterogeneous double-buffered multi-chunk pipeline: overlaps piece (k + 1)'s 100%-ANE encoder chain with
+    // piece k's 8-P-core Matrix8 GQA decoder via structured dispatch_group_t (zero locks/mutexes/semaphores,
+    // zero shared cache lines during overlap, bit-identical outputs, and warm P-core DVFS clocks across chunks).
+    std::vector<std::vector<Word>> transcribe_planned_pieces(const float *samples,
+                                                             const std::vector<PlannedPiece> &plan,
+                                                             Language language) override {
+        if (plan.size() <= 1)
+            return Transcriber::transcribe_planned_pieces(samples, plan, language);
+
+        const auto t_pipe0 = Clock::now();
+        std::vector<std::vector<Word>> out(plan.size());
+
+        PreparedPiece curr{};
+        {
+            ScratchShareGuard share(sub_scratch_, dec_scratch_);
+            curr = prepare_piece_inputs(samples + plan[0].at, plan[0].size);
+        }
+        timing_.frontend_ms += curr.frontend_ms;
+        if (curr.chain && curr.valid_t > 0) {
+            timing_.encoder_ms += run_prepared_ane_stages(*curr.chain, curr.valid_t, enc_row_);
+            timing_.valid_frames += size_t(curr.valid_t);
+            timing_.bucket_frames += size_t(curr.chain->cap);
+        }
+
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+        for (size_t k = 0; k < plan.size(); ++k) {
+            PreparedPiece next{};
+            if (k + 1 < plan.size()) {
+                ScratchShareGuard share(sub_scratch_, dec_scratch_);
+                next = prepare_piece_inputs(samples + plan[k + 1].at, plan[k + 1].size);
+                timing_.frontend_ms += next.frontend_ms;
+            }
+
+            const bool run_next_ane = (next.chain != nullptr && next.valid_t > 0);
+            const bool run_curr_dec = (curr.chain != nullptr && curr.valid_t > 0);
+            double next_enc_ms = 0.0;
+            std::exception_ptr ane_err;
+            std::exception_ptr dec_err;
+
+            if (run_next_ane) {
+                enc_row_next_.resize(size_t(next.valid_t) * size_t(next.chain->enc_hidden));
+                CohereBucketChain *const next_chain = next.chain;
+                const int next_vt = next.valid_t;
+                std::vector<float> *const dst_next = &enc_row_next_;
+                double *const enc_ms_out = &next_enc_ms;
+                std::exception_ptr *const err_out = &ane_err;
+                dispatch_group_async(group, queue, ^{
+                    try {
+                        *enc_ms_out = run_prepared_ane_stages(*next_chain, next_vt, *dst_next);
+                    } catch (...) {
+                        *err_out = std::current_exception();
+                    }
+                });
+            }
+
+            if (run_curr_dec) {
+                try {
+                    out[k] = decode_encoded_piece(enc_row_.data(), curr.valid_t, plan[k].size, language);
+                } catch (...) {
+                    dec_err = std::current_exception();
+                }
+            }
+
+            if (run_next_ane)
+                dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+
+            if (dec_err)
+                std::rethrow_exception(dec_err);
+            if (ane_err)
+                std::rethrow_exception(ane_err);
+
+            if (run_next_ane) {
+                timing_.encoder_ms += next_enc_ms;
+                timing_.valid_frames += size_t(next.valid_t);
+                timing_.bucket_frames += size_t(next.chain->cap);
+                std::swap(enc_row_, enc_row_next_);
+            }
+            curr = next;
+        }
+
+        timing_.elapsed_ms += ms_since(t_pipe0);
+        return out;
     }
 
   public:
@@ -568,6 +676,7 @@ class CohereCoreML final : public CohereBackend {
     void trim_idle_scratch() override {
         CohereBackend::trim_idle_scratch();
         std::vector<float>().swap(enc_row_);
+        std::vector<float>().swap(enc_row_next_);
         @autoreleasepool {
             if (small_)
                 release_chain_io(*small_);

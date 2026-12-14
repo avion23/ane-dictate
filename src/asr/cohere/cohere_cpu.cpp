@@ -1848,21 +1848,18 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         const float16_t *ck_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
         const float16_t *cv_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
 
-        std::atomic<bool> attn_ok{true};
-        parallel_for_heads(team, q_heads, valid_t >= 8, [&](int qh) {
+        // Even at max bucket valid_t=112, all 8 heads span <= 448 KiB of L2-resident FP16 KV (~1.4 us total NEON work),
+        // which is smaller than a cross-cluster 8-core barrier + L1D cache-line invalidation of sc.attn_cat/cq_buf.
+        for (int qh = 0; qh < q_heads; ++qh) {
             float *cq_vec = cq_ptr + size_t(qh * hd);
             rmsnorm_inplace(cq_vec, cross_qn, size_t(hd), eps);
             float *h_scores = sc.cross_scores.data() + size_t(qh) * cross_score_stride;
             attn_scores_neon(cq_vec, ck_layer + size_t(qh) * head_stride, valid_t, hd, inv_sqrt_hd, h_scores);
-            if (!softmax_inplace(h_scores, valid_t)) {
-                attn_ok.store(false, std::memory_order_relaxed);
-                return;
-            }
+            if (!softmax_inplace(h_scores, valid_t))
+                throw std::runtime_error("cohere: non-finite cross-attention scores");
             weighted_sum_rows_neon(h_scores, cv_layer + size_t(qh) * head_stride, valid_t, hd,
                                    attn_out + size_t(qh * hd));
-        });
-        if (!attn_ok.load(std::memory_order_relaxed))
-            throw std::runtime_error("cohere: non-finite cross-attention scores");
+        }
 
         if (record_align) {
             const float inv_qh = 1.f / float(q_heads);
@@ -2528,44 +2525,35 @@ size_t CohereBackend::scratch_capacity_bytes() const noexcept {
     return mel_scratch_.capacity_bytes() + sub_scratch_.capacity_bytes() + dec_scratch_.capacity_bytes();
 }
 
+Language CohereBackend::resolve_language(Language language) const noexcept {
+    if (language == Language::detect) {
+        if (const auto single = active_languages_.single_language())
+            return *single;
+    }
+    return language;
+}
+
+std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples,
+                                                      Language language) {
+    if (valid_t <= 0 || !enc_out)
+        return {};
+    const Language eff_lang = resolve_language(language);
+    const auto t_dec0 = Clock::now();
+    std::vector<Word> words = decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_);
+    timing_.decoder_ms += ms_since(t_dec0);
+    return words;
+}
+
 std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n, Language language) {
     if (!samples || n < size_t(2 * hop))
         return {};
     const float *enc_out = nullptr;
     int valid_t = 0;
     {
-        // sub_scratch_ and dec_scratch_ have strictly disjoint lifetimes; share the two largest float arenas
-        // (sub.a <-> dec.self_k and sub.block <-> dec.self_v) via O(1) std::swap with zero UB and zero extra RAM.
-        struct ScratchShareGuard {
-            std::vector<float> &a, &blk, &sk, &sv;
-            ScratchShareGuard(std::vector<float> &a_, std::vector<float> &blk_, std::vector<float> &sk_,
-                              std::vector<float> &sv_) noexcept
-                : a(a_), blk(blk_), sk(sk_), sv(sv_) {
-                std::swap(a, sk);
-                std::swap(blk, sv);
-            }
-            ~ScratchShareGuard() noexcept {
-                std::swap(a, sk);
-                std::swap(blk, sv);
-            }
-            ScratchShareGuard(const ScratchShareGuard &) = delete;
-            ScratchShareGuard &operator=(const ScratchShareGuard &) = delete;
-        } share(sub_scratch_.a, sub_scratch_.block, dec_scratch_.self_k, dec_scratch_.self_v);
+        ScratchShareGuard share(sub_scratch_, dec_scratch_);
         valid_t = encode_piece(samples, n, enc_out);
     }
-    if (valid_t <= 0 || !enc_out)
-        return {};
-
-    Language eff_lang = language;
-    if (eff_lang == Language::detect) {
-        if (const auto single = active_languages_.single_language())
-            eff_lang = *single;
-    }
-
-    const auto t_dec0 = Clock::now();
-    std::vector<Word> words = decoder_.decode(enc_out, valid_t, n, eff_lang, clean_mode_, lanes_, dec_scratch_);
-    timing_.decoder_ms += ms_since(t_dec0);
-    return words;
+    return decode_encoded_piece(enc_out, valid_t, n, language);
 }
 
 std::string CohereBackend::transcribe(const float *samples, size_t n, Language language) {

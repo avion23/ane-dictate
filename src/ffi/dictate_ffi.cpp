@@ -1465,7 +1465,8 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
         const double dur_sec = double(samples.size()) / double(audio::sample_rate);
         const std::string text = (*tr)(samples, Language::detect);
         const auto &tm = tr->timing();
-        const double total_ms = tm.frontend_ms + tm.encoder_ms + tm.decoder_ms;
+        const double total_ms =
+            tm.elapsed_ms > 0.0 ? tm.elapsed_ms : (tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
         const double rtf = dur_sec > 0.0 ? (total_ms / 1000.0) / dur_sec : 0.0;
         engine->last_encoder_ms = tm.encoder_ms;
         engine->last_decoder_ms = tm.decoder_ms;

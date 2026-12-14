@@ -34,14 +34,10 @@ size_t piece_size(const float *samples, size_t n, size_t limit) {
     return n <= limit ? n : split_point(samples, n, limit);
 }
 
-struct Piece {
-    size_t at, size;
-    bool overlaps_next; // cut through speech: the next piece starts piece_overlap before this one ends
-};
-
 // The consecutive pieces of at most `limit` samples a clip is transcribed in.
-std::vector<Piece> plan_pieces(const std::vector<float> &samples, size_t limit) {
-    std::vector<Piece> plan;
+template <typename PieceT>
+std::vector<PieceT> plan_pieces(const std::vector<float> &samples, size_t limit) {
+    std::vector<PieceT> plan;
     for (size_t at = 0; at < samples.size();) {
         const float *rest = samples.data() + at;
         const size_t left = samples.size() - at;
@@ -471,15 +467,29 @@ std::vector<Word> Transcriber::piece_words(const float *samples, size_t n, Langu
     return out;
 }
 
+std::vector<std::vector<Word>> Transcriber::transcribe_planned_pieces(const float *samples,
+                                                                      const std::vector<PlannedPiece> &plan,
+                                                                      Language language) {
+    std::vector<std::vector<Word>> pieces;
+    pieces.reserve(plan.size());
+    for (const PlannedPiece &p : plan)
+        pieces.push_back(transcribe_words(samples + p.at, p.size, language));
+    return pieces;
+}
+
 std::vector<Word> Transcriber::words(const std::vector<float> &samples, Language language) {
     timing_ = {};
     std::vector<Word> out;
     if (samples.size() < sample_rate / 100)
         return out;
-    const auto plan = plan_pieces(samples, chunk_limit());
+    const auto plan = plan_pieces<PlannedPiece>(samples, chunk_limit());
+    auto piece_words = transcribe_planned_pieces(samples.data(), plan, language);
+    if (piece_words.size() != plan.size())
+        throw std::logic_error("transcribe_planned_pieces count mismatch");
     Seam seam;
-    for (const Piece &p : plan) {
-        auto piece = transcribe_words(samples.data() + p.at, p.size, language);
+    for (size_t idx = 0; idx < plan.size(); ++idx) {
+        const PlannedPiece &p = plan[idx];
+        auto &piece = piece_words[idx];
         // A piece that shares samples with a neighbour is merged with it by the place of its words.
         const bool seamed = p.overlaps_next || seam.overlap_end != 0;
         finalize_piece_timestamps(piece, p.at, p.size);

@@ -1,5 +1,6 @@
 #include "asr/cohere/cohere_coreml.hpp"
 #include "asr/cohere/cohere_cpu.hpp"
+#include "asr/long_audio.hpp"
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
 
@@ -1386,6 +1387,53 @@ void test_real_cohere_nano_if_installed() {
                   std::fabs(words_after[i].margin - words[i].margin) < 1e-6f,
               "Cohere Nano CoreML ANE output is identical after trim_idle_scratch");
     }
+
+    // Multi-chunk (>= 3 pieces) heterogeneous ANE || CPU pipeline bit-exact equivalence against piece-by-piece
+    // sequential transcribe_long(), plus post-trim multi-chunk replay.
+    std::vector<float> multi_samples;
+    multi_samples.reserve(samples.size() * 3 + dictate::sample_rate);
+    for (int rep = 0; rep < 3; ++rep) {
+        if (rep > 0)
+            multi_samples.insert(multi_samples.end(), dictate::sample_rate / 2, 0.f);
+        multi_samples.insert(multi_samples.end(), samples.begin(), samples.end());
+    }
+    const auto piped_words = tr->words(multi_samples, dictate::Language::en);
+    const auto piped_tm = tr->timing();
+    check(piped_tm.chunks >= 3 && piped_tm.elapsed_ms > 0.0,
+          "Multi-chunk Cohere CoreML exercises >= 3 pipelined chunks with non-zero elapsed_ms");
+
+    size_t read_pos = 0;
+    std::vector<dictate::Word> seq_words;
+    const auto seq_res = dictate::transcribe_long(
+        *tr,
+        [&](float *dst, size_t max_n) -> size_t {
+            const size_t avail = multi_samples.size() - read_pos;
+            const size_t take = std::min(avail, max_n);
+            if (take > 0) {
+                std::memcpy(dst, multi_samples.data() + read_pos, take * sizeof(float));
+                read_pos += take;
+            }
+            return take;
+        },
+        dictate::Language::en,
+        [&](std::vector<dictate::Word> &&piece_out, size_t) {
+            seq_words.insert(seq_words.end(), std::make_move_iterator(piece_out.begin()),
+                             std::make_move_iterator(piece_out.end()));
+        });
+    check(seq_res.pieces == piped_tm.chunks, "pipelined words() and sequential transcribe_long() cut identical pieces");
+    check(piped_words.size() == seq_words.size(),
+          "pipelined ANE||CPU words() produces identical word count to sequential transcribe_long()");
+    for (size_t i = 0; i < piped_words.size(); ++i) {
+        check(piped_words[i].text == seq_words[i].text &&
+                  piped_words[i].start_sample == seq_words[i].start_sample &&
+                  piped_words[i].end_sample == seq_words[i].end_sample &&
+                  piped_words[i].confidence == seq_words[i].confidence &&
+                  piped_words[i].margin == seq_words[i].margin,
+              "pipelined ANE||CPU words() is bit-for-bit identical to sequential piece_words()");
+    }
+    tr->trim_idle_scratch();
+    const auto piped_after_trim = tr->words(multi_samples, dictate::Language::en);
+    check(piped_after_trim.size() == piped_words.size(), "multi-chunk replay after trim_idle_scratch matches count");
 }
 
 void test_dsp_frontend_eternal_laws() {
@@ -1901,8 +1949,11 @@ void test_cohere_decoder_eternal_laws() {
             expect_reject_head(v, "P2.4: dec_vocab outside [1, 65536] rejected at load");
         }
         {
+            CohereVocab def_v{};
+            check(def_v.eos_id == -1 && def_v.nospeech_id == -1,
+                  "CohereVocab defaults eos_id and nospeech_id to invalid sentinel -1 (zero magic token IDs)");
             auto v = valid_vocab();
-            v.eos_id = -1;
+            v.eos_id = def_v.eos_id;
             expect_reject_head(v, "P2.4: negative eos_id rejected at load");
         }
         {

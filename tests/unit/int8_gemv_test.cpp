@@ -302,7 +302,8 @@ void verify_wide_scale_product() {
 } // namespace
 
 int main() {
-    check(dictate::simd::perf_lanes() >= 1 && dictate::simd::perf_lanes() <= 6, "perf_lanes bounds");
+    check(dictate::simd::perf_lanes() >= 1 && dictate::simd::perf_lanes() <= dictate::simd::LaneTeam::max_team_lanes,
+          "perf_lanes bounds");
     verify_k_contract_and_canary();
     verify_nonfinite_rejection();
     verify_wide_scale_product();
@@ -323,6 +324,7 @@ int main() {
     verify_shape(1024, 2048, false, 6); // 6-lane balanced chunks for rows=1024
     verify_shape(2048, 1024, true, 6);  // 6-lane balanced chunks for rows=2048
     verify_shape(16384, 256, false, 6); // 6-lane balanced chunks for rows=16384 lm_head size
+    verify_shape(16384, 256, false, 8); // 8-lane dual-cluster chunks for rows=16384 lm_head size
     verify_tiny_peak();
 
     verify_gemm(13, 16, 1, false, 1);
@@ -334,6 +336,7 @@ int main() {
     verify_gemm(71, 768, 103, false, 6);  // cols=768 adaptive batch_blk=96 boundary + row_blk=32 + zero vector
     verify_gemm(71, 768, 103, true, 1);   // single-threaded row_blk=32 + batch_blk=96 with bias
     verify_gemm(67, 1280, 55, false, 6);  // Cohere 2.0B cross_kv cols=1280 (> batch_blk=48) + row tail
+    verify_gemm(67, 1280, 55, false, 8);  // 8-lane Cohere 2.0B cross_kv
     verify_gemm(256, 256, 6, false, 0);   // lanes == 0 means one
 
     // Verify LaneTeam per-lane done generation tracking across varying active_lanes counts,

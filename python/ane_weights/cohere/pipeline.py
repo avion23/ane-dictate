@@ -352,17 +352,19 @@ def _config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:
     if vocab.get("model_type") != "cohere_asr_v2":
         raise ValueError(f"Expected cohere_vocab.json model_type 'cohere_asr_v2', got {vocab.get('model_type')!r}")
     enc_layers = int(vocab["enc_layers"])
+    enc_hidden = int(vocab["enc_hidden"])
     base = CohereConfig.cohere_2b() if enc_layers >= 48 else CohereConfig.cohere_nano()
+    default_enc_ffn = base.enc_ffn if enc_hidden == base.enc_hidden else 3 * enc_hidden
     return CohereConfig(
-        enc_hidden=int(vocab["enc_hidden"]),
+        enc_hidden=enc_hidden,
         enc_layers=enc_layers,
         enc_heads=int(vocab["enc_heads"]),
-        enc_ffn=base.enc_ffn if int(vocab["enc_hidden"]) == base.enc_hidden else 3 * int(vocab["enc_hidden"]),
-        conv_kernel=base.conv_kernel,
-        subsampling_factor=base.subsampling_factor,
-        subsampling_channels=base.subsampling_channels,
-        mel_bins=base.mel_bins,
-        ffn_residual_scale=base.ffn_residual_scale,
+        enc_ffn=int(vocab.get("enc_ffn", default_enc_ffn)),
+        conv_kernel=int(vocab.get("conv_kernel", base.conv_kernel)),
+        subsampling_factor=int(vocab.get("subsampling_factor", base.subsampling_factor)),
+        subsampling_channels=int(vocab.get("subsampling_channels", base.subsampling_channels)),
+        mel_bins=int(vocab.get("mel_bins", base.mel_bins)),
+        ffn_residual_scale=float(vocab.get("ffn_residual_scale", base.ffn_residual_scale)),
         rms_norm_eps=float(vocab.get("rms_norm_eps", base.rms_norm_eps)),
         rope_theta=float(vocab.get("rope_theta", base.rope_theta)),
         dec_vocab=int(vocab["dec_vocab"]),
@@ -378,7 +380,7 @@ def _config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:
         wb_hidden=base.wb_hidden,
         wb_kernel=base.wb_kernel,
         wb_dilations=base.wb_dilations,
-        residual_stream_scale=base.residual_stream_scale,
+        residual_stream_scale=float(vocab.get("residual_stream_scale", base.residual_stream_scale)),
     )
 
 
@@ -426,7 +428,7 @@ def _audit_cohere_cpu_head_v2(
     kv = cfg.dec_kv_heads * cfg.dec_head_dim
     decoder_shapes = {
         "self.qkv.q": (q + 2 * kv, hidden), "self.o.q": (hidden, q),
-        "cross.q.q": (q, hidden), "cross.kv.q": (2 * kv, cfg.enc_hidden), "cross.o.q": (hidden, q),
+        "cross.q.q": (q, hidden), "cross.kv.q": (2 * q, cfg.enc_hidden), "cross.o.q": (hidden, q),
         "ffn.gu.q": (2 * cfg.dec_ffn, hidden), "ffn.down.q": (hidden, cfg.dec_ffn),
         "self_norm": (hidden,), "cross_norm": (hidden,), "ffn_norm": (hidden,),
         **{f"{site}.{key}": (cfg.dec_head_dim,) for site in ("self", "cross") for key in ("qn", "kn")},

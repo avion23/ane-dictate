@@ -132,9 +132,11 @@ def test_cohere_2b_and_nano_tensor_partition_and_memory_footprint() -> None:
 
     fp_2b = estimate_bundle_footprint_bytes(cfg_2b)
     fp_nano = estimate_bundle_footprint_bytes(cfg_nano)
-    # 2.0B mixed-precision bundle lands at ~1.16-1.28 GB; Nano lands under 320 MB.
+    # 2.0B mixed-precision v2 bundle lands at ~1.16-1.28 GB; Nano lands under 320 MB with 0 stripped CTC/WB head bytes.
     assert 1_000_000_000 <= fp_2b["total_bytes"] <= 1_350_000_000
     assert 200_000_000 <= fp_nano["total_bytes"] <= 340_000_000
+    assert fp_2b["alignment_and_bridge_heads_bytes"] == 0 and fp_nano["alignment_and_bridge_heads_bytes"] == 0
+    assert 16_000_000 <= fp_2b["tied_lm_head_bytes"] <= 18_000_000
 
 
 def test_eternal_laws_rmsnorm_scale_equivariance_and_rope_isometry() -> None:

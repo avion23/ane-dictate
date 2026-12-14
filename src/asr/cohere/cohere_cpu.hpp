@@ -92,8 +92,8 @@ struct CohereVocab {
     int dec_vocab = 16384;
     float rms_norm_eps = 2.44140625e-10f;
     float rope_theta = 10000.0f;
-    int eos_id = 3;
-    int nospeech_id = 1;
+    int eos_id = -1;
+    int nospeech_id = -1;
     int max_length = 512;
 
     std::unordered_map<std::string, int> control_ids;
@@ -288,6 +288,26 @@ class CohereBackend : public Transcriber {
 
   protected:
     explicit CohereBackend(CohereCpuHead &&head);
+
+    // Shares sub_scratch_.{a,block} with dec_scratch_.{self_k,self_v} during CPU frontend execution (disjoint from
+    // decoder_.decode()) via RAII O(1) std::swap with zero extra heap allocation.
+    struct ScratchShareGuard {
+        std::vector<float> &a, &blk, &sk, &sv;
+        ScratchShareGuard(CohereSubsampling::Scratch &sub_sc, CohereDecoder::Scratch &dec_sc) noexcept
+            : a(sub_sc.a), blk(sub_sc.block), sk(dec_sc.self_k), sv(dec_sc.self_v) {
+            std::swap(a, sk);
+            std::swap(blk, sv);
+        }
+        ~ScratchShareGuard() noexcept {
+            std::swap(a, sk);
+            std::swap(blk, sv);
+        }
+        ScratchShareGuard(const ScratchShareGuard &) = delete;
+        ScratchShareGuard &operator=(const ScratchShareGuard &) = delete;
+    };
+
+    Language resolve_language(Language language) const noexcept;
+    std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language);
 
     // Encodes samples[0..n) -> row-major [valid_t][enc_hidden] owned by subclass; returns valid_t (0 if too short).
     virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;

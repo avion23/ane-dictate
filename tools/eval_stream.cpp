@@ -121,7 +121,7 @@ void add_timing(EvalResult &r, const Transcriber::Timing &tm) {
     r.decoder_ms += tm.decoder_ms;
     r.valid_frames += tm.valid_frames;
     r.bucket_frames += tm.bucket_frames;
-    r.total_ms += tm.frontend_ms + tm.encoder_ms + tm.decoder_ms;
+    r.total_ms += tm.elapsed_ms > 0.0 ? tm.elapsed_ms : (tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
 }
 
 // The transcript as LiveStream and the scorer see it: both split it at whitespace again.

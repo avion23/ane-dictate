@@ -92,9 +92,9 @@ def _make_synthetic_cohere_bundle(
         dec_vocab=64,
         dec_hidden=16,
         dec_layers=1,
-        dec_q_heads=2,
+        dec_q_heads=4,
         dec_kv_heads=2,
-        dec_head_dim=8,
+        dec_head_dim=4,
         dec_ffn=32,
         ctc_layer=1,
         ctc_vocab=48,
@@ -197,16 +197,16 @@ def _make_synthetic_cohere_bundle(
 
     p = "dec.0."
     cpu_tensors[p + "self_norm"] = np.ones((16,), dtype=np.float32)
-    put_m8(p + "self.qkv", rng.normal(0, 0.1, (48, 16)).astype(np.float32))
+    put_m8(p + "self.qkv", rng.normal(0, 0.1, (32, 16)).astype(np.float32))
     put_m8(p + "self.o", rng.normal(0, 0.1, (16, 16)).astype(np.float32))
-    cpu_tensors[p + "self.qn"] = np.ones((8,), dtype=np.float32)
-    cpu_tensors[p + "self.kn"] = np.ones((8,), dtype=np.float32)
+    cpu_tensors[p + "self.qn"] = np.ones((4,), dtype=np.float32)
+    cpu_tensors[p + "self.kn"] = np.ones((4,), dtype=np.float32)
     cpu_tensors[p + "cross_norm"] = np.ones((16,), dtype=np.float32)
     put_m8(p + "cross.q", rng.normal(0, 0.1, (16, 16)).astype(np.float32))
     put_m8(p + "cross.kv", rng.normal(0, 0.1, (32, 16)).astype(np.float32))
     put_m8(p + "cross.o", rng.normal(0, 0.1, (16, 16)).astype(np.float32))
-    cpu_tensors[p + "cross.qn"] = np.ones((8,), dtype=np.float32)
-    cpu_tensors[p + "cross.kn"] = np.ones((8,), dtype=np.float32)
+    cpu_tensors[p + "cross.qn"] = np.ones((4,), dtype=np.float32)
+    cpu_tensors[p + "cross.kn"] = np.ones((4,), dtype=np.float32)
     cpu_tensors[p + "ffn_norm"] = np.ones((16,), dtype=np.float32)
     put_m8(p + "ffn.gu", rng.normal(0, 0.1, (64, 16)).astype(np.float32))
     put_m8(p + "ffn.down", rng.normal(0, 0.1, (16, 32)).astype(np.float32))
@@ -1003,7 +1003,10 @@ def test_cohere_pipeline_streams_checkpoint_without_full_load_and_handles_bf16(
             _ = stream["transf_decoder._decoder.embedding.token_embedding.weight"]
 
 
-@pytest.mark.parametrize('fault', ['control', 'eos', 'shape', 'ordering', 'dead_mask', 'fp8_vector', 'fp8_empty'])
+@pytest.mark.parametrize(
+    'fault',
+    ['control', 'eos', 'shape', 'cross_kv_gqa_shape', 'ordering', 'dead_mask', 'fp8_vector', 'fp8_empty'],
+)
 def test_promotion_checks_runtime_inputs_not_only_names(tmp_path: Path, fault: str) -> None:
     from safetensors import safe_open
     from safetensors.numpy import load_file
@@ -1017,7 +1020,7 @@ def test_promotion_checks_runtime_inputs_not_only_names(tmp_path: Path, fault: s
         else:
             vocab['nospeech_id'] = vocab['eos_id']
         path.write_text(json.dumps(vocab))
-    elif fault in ('shape', 'ordering'):
+    elif fault in ('shape', 'cross_kv_gqa_shape', 'ordering'):
         path = root / 'cpu_head.safetensors'
         with safe_open(path, framework='numpy') as head:
             meta = head.metadata()
@@ -1025,6 +1028,10 @@ def test_promotion_checks_runtime_inputs_not_only_names(tmp_path: Path, fault: s
         if fault == 'shape':
             for key in ('dec.0.self.qkv.q', 'dec.0.self.qkv.scale'):
                 tensors[key] = tensors[key][:1]
+        elif fault == 'cross_kv_gqa_shape':
+            # Regression test: cross-attention is full q_heads MHA (2*q=32), never GQA kv_heads (2*kv=16).
+            for key in ('dec.0.cross.kv.q', 'dec.0.cross.kv.scale'):
+                tensors[key] = tensors[key][:16].copy()
         else:
             for key in ('dec.embed_special.ids', 'dec.embed_special.vecs'):
                 tensors[key] = tensors[key][::-1].copy()

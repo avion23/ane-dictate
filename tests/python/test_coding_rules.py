@@ -803,6 +803,189 @@ def _check_mutable_global_ratchet(
     return violations
 
 
+_TOKEN_ID_NAMES = frozenset({"eos_id", "nospeech_id", "bos_id", "pad_id", "unk_id", "sot_id", "pnc_id"})
+_CPP_MAGIC_TOKEN_ID_RE = re.compile(
+    r"\b(eos_id|nospeech_id|bos_id|pad_id|unk_id|sot_id|pnc_id)\s*(?:=\s*([+-]?\d+)\b|\{\s*([+-]?\d+)\s*\})"
+)
+_CPP_SILENT_GPU_UNIT_RE = re.compile(r"\b(?:MLComputeUnitsAll|MLComputeUnitsCPUAndGPU)\b")
+_STOCK_MUTATING_METHODS = frozenset(
+    {
+        "save_file",
+        "save_safetensors_numpy",
+        "write_bytes",
+        "write_text",
+        "unlink",
+        "remove",
+        "rmtree",
+        "replace",
+        "rename",
+        "move",
+        "copy",
+        "copy2",
+        "copyfile",
+        "truncate",
+    }
+)
+
+
+def _py_const_int(node: ast.AST | None) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return int(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.USub, ast.UAdd))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+    ):
+        val = int(node.operand.value)
+        return -val if isinstance(node.op, ast.USub) else val
+    return None
+
+
+def _find_magic_cohere_token_ids(source: str, relpath: str, *, is_python: bool) -> list[str]:
+    """Forbid hardcoded non-negative token ID literals in Cohere runtime/export/pipeline sources."""
+    violations: list[str] = []
+    if not is_python:
+        code = _strip_cpp_comments_and_strings(source)
+        for m in _CPP_MAGIC_TOKEN_ID_RE.finditer(code):
+            raw_num = m.group(2) if m.group(2) is not None else m.group(3)
+            if raw_num is not None and int(raw_num) >= 0:
+                line = code.count("\n", 0, m.start()) + 1
+                violations.append(
+                    f"{relpath}:{line}: magic non-negative token ID literal '{m.group(1)} = {raw_num}' "
+                    "(must resolve dynamically from vocabulary or use -1 sentinel)"
+                )
+        return violations
+
+    tree = ast.parse(source, filename=relpath)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            val = _py_const_int(node.value)
+            if val is not None and val >= 0:
+                for tgt in node.targets:
+                    tname = (
+                        tgt.id if isinstance(tgt, ast.Name) else (tgt.attr if isinstance(tgt, ast.Attribute) else "")
+                    )
+                    if tname in _TOKEN_ID_NAMES:
+                        violations.append(f"{relpath}:{node.lineno}: magic token ID '{tname} = {val}'")
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            val = _py_const_int(node.value)
+            tgt = node.target
+            tname = tgt.id if isinstance(tgt, ast.Name) else (tgt.attr if isinstance(tgt, ast.Attribute) else "")
+            if val is not None and val >= 0 and tname in _TOKEN_ID_NAMES:
+                violations.append(f"{relpath}:{node.lineno}: magic token ID '{tname} = {val}'")
+        elif isinstance(node, ast.Dict):
+            for k_node, v_node in zip(node.keys, node.values, strict=True):
+                if isinstance(k_node, ast.Constant) and k_node.value in _TOKEN_ID_NAMES:
+                    val = _py_const_int(v_node)
+                    if val is not None and val >= 0:
+                        violations.append(f"{relpath}:{k_node.lineno}: magic dict token ID '{k_node.value}: {val}'")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.args.defaults:
+                pos_args = node.args.posonlyargs + node.args.args
+                for arg, d_node in zip(pos_args[-len(node.args.defaults) :], node.args.defaults, strict=True):
+                    val = _py_const_int(d_node)
+                    if arg.arg in _TOKEN_ID_NAMES and val is not None and val >= 0:
+                        violations.append(f"{relpath}:{arg.lineno}: magic default token ID '{arg.arg}={val}'")
+            for arg, d_node in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
+                val = _py_const_int(d_node) if d_node is not None else None
+                if arg.arg in _TOKEN_ID_NAMES and val is not None and val >= 0:
+                    violations.append(f"{relpath}:{arg.lineno}: magic kwonly default token ID '{arg.arg}={val}'")
+    return violations
+
+
+def _find_silent_gpu_compute_units(source: str, relpath: str, *, is_python: bool) -> list[str]:
+    """Forbid CoreML GPU compute-unit fallbacks (MLComputeUnitsAll / ComputeUnit.ALL / CPU_AND_GPU)."""
+    violations: list[str] = []
+    if not is_python:
+        code = _strip_cpp_comments_and_strings(source)
+        for m in _CPP_SILENT_GPU_UNIT_RE.finditer(code):
+            line = code.count("\n", 0, m.start()) + 1
+            violations.append(f"{relpath}:{line}: forbidden CoreML GPU compute unit '{m.group(0)}'")
+        return violations
+
+    tree = ast.parse(source, filename=relpath)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in ("ALL", "CPU_AND_GPU"):
+            owner = node.value
+            is_cu = (isinstance(owner, ast.Name) and owner.id == "ComputeUnit") or (
+                isinstance(owner, ast.Attribute) and owner.attr == "ComputeUnit"
+            )
+            if is_cu:
+                violations.append(
+                    f"{relpath}:{node.lineno}: forbidden CoreML GPU compute unit 'ComputeUnit.{node.attr}'"
+                )
+    return violations
+
+
+def _ast_mentions_stock_safetensors(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and "model.stock.safetensors" in sub.value:
+            return True
+        if isinstance(sub, ast.Name) and sub.id == "STOCK_SAFETENSORS_NAME":
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "STOCK_SAFETENSORS_NAME":
+            return True
+    return False
+
+
+def _find_stock_safetensors_mutations(source: str, relpath: str) -> list[str]:
+    """Forbid mutating, overwriting, or deleting immutable model.stock.safetensors in export/ and python/."""
+    tree = ast.parse(source, filename=relpath)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        if fn_name == "open":
+            targets: list[ast.AST] = []
+            if isinstance(fn, ast.Attribute):
+                targets.append(fn.value)
+            if node.args:
+                targets.append(node.args[0])
+            mode_node: ast.AST | None = None
+            if isinstance(fn, ast.Attribute) and node.args:
+                mode_node = node.args[0]
+            elif len(node.args) >= 2:
+                mode_node = node.args[1]
+            for kw in node.keywords:
+                if kw.arg == "file":
+                    targets.append(kw.value)
+                elif kw.arg == "mode":
+                    mode_node = kw.value
+            is_str_mode = isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)
+            mode_str = mode_node.value if is_str_mode else "r"
+            if any(c in mode_str for c in "wax+") and any(_ast_mentions_stock_safetensors(t) for t in targets):
+                violations.append(
+                    f"{relpath}:{node.lineno}: forbidden write-mode open({mode_str!r}) on model.stock.safetensors"
+                )
+        elif fn_name in _STOCK_MUTATING_METHODS:
+            check_nodes: list[ast.AST] = []
+            if isinstance(fn, ast.Attribute) and not (
+                isinstance(fn.value, ast.Name) and fn.value.id in ("os", "shutil")
+            ):
+                check_nodes.append(fn.value)
+            if fn_name in ("replace", "rename", "move"):
+                check_nodes.extend(node.args)
+            elif fn_name in ("save_safetensors_numpy", "unlink", "remove", "rmtree", "truncate") and node.args:
+                check_nodes.append(node.args[0])
+            elif fn_name in ("save_file", "copy", "copy2", "copyfile"):
+                if len(node.args) >= 2:
+                    check_nodes.append(node.args[1])
+                elif len(node.args) == 1 and isinstance(fn, ast.Attribute):
+                    check_nodes.append(node.args[0])
+            for kw in node.keywords:
+                if kw.arg in ("filename", "path", "dst", "target", "src"):
+                    check_nodes.append(kw.value)
+            if any(_ast_mentions_stock_safetensors(t) for t in check_nodes):
+                violations.append(
+                    f"{relpath}:{node.lineno}: forbidden '{fn_name}' mutation on immutable model.stock.safetensors"
+                )
+    return violations
+
+
 # --- Repository enforcement tests ---
 
 
@@ -1091,6 +1274,48 @@ def test_coding_rules_detectors() -> None:
         "src/core/diag_trace.cpp",
         DEFAULT_LABEL_BASELINE,
     )
+
+    # 12. Zero magic Cohere token IDs, zero CoreML GPU fallbacks, and immutable model.stock.safetensors gates
+    assert _find_magic_cohere_token_ids("struct V { int eos_id = 3; };\n", "cohere_cpu.hpp", is_python=False)
+    assert _find_magic_cohere_token_ids("struct V { int nospeech_id{1}; };\n", "cohere_cpu.hpp", is_python=False)
+    assert not _find_magic_cohere_token_ids(
+        '// int eos_id = 3;\nstruct V { int eos_id = -1; int nospeech_id = -1; };\n',
+        "cohere_cpu.hpp",
+        is_python=False,
+    )
+    assert _find_magic_cohere_token_ids('d = {"eos_id": 3}\n', "export.py", is_python=True)
+    assert _find_magic_cohere_token_ids("def f(nospeech_id: int = 1): pass\n", "pipe.py", is_python=True)
+    assert not _find_magic_cohere_token_ids(
+        'd = {"eos_id": control_ids["<|endoftext|>"]}\ndef f(eos_id: int = -1): pass\n',
+        "pipe.py",
+        is_python=True,
+    )
+
+    assert _find_silent_gpu_compute_units("cfg.computeUnits = MLComputeUnitsAll;\n", "rt.hpp", is_python=False)
+    assert _find_silent_gpu_compute_units("cfg.computeUnits = MLComputeUnitsCPUAndGPU;\n", "rt.hpp", is_python=False)
+    assert not _find_silent_gpu_compute_units(
+        "// MLComputeUnitsAll\ncfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;\n", "rt.hpp", is_python=False
+    )
+    assert _find_silent_gpu_compute_units("x = ct.ComputeUnit.ALL\n", "exp.py", is_python=True)
+    assert _find_silent_gpu_compute_units("x = ComputeUnit.CPU_AND_GPU\n", "exp.py", is_python=True)
+    assert not _find_silent_gpu_compute_units("x = ct.ComputeUnit.CPU_AND_NE\n", "exp.py", is_python=True)
+
+    for bad_stock in (
+        'save_file(t, d / "model.stock.safetensors")\n',
+        "save_safetensors_numpy(d / STOCK_SAFETENSORS_NAME, t)\n",
+        '(d / "model.stock.safetensors").unlink()\n',
+        '(d / STOCK_SAFETENSORS_NAME).write_bytes(b"x")\n',
+        'open(d / "model.stock.safetensors", "wb")\n',
+        '(d / STOCK_SAFETENSORS_NAME).open("a")\n',
+        "os.replace(tmp, d / STOCK_SAFETENSORS_NAME)\n",
+    ):
+        assert _find_stock_safetensors_mutations(bad_stock, "bad.py"), f"missed stock mutation: {bad_stock}"
+    clean_stock = (
+        'p = d / STOCK_SAFETENSORS_NAME\n'
+        'if p.is_file(): f = open(p, "rb")\n'
+        'save_file(t, d / "cpu_head.safetensors")\n'
+    )
+    assert not _find_stock_safetensors_mutations(clean_stock, "ok.py")
 
 
 def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
@@ -1410,6 +1635,31 @@ def test_cmake_does_not_install_legacy_parakeet_exporter() -> None:
     )
 
 
+def test_cohere_zero_magic_token_ids_gpu_fallbacks_and_stock_mutations() -> None:
+    """Enforces dynamic vocab token IDs, zero CoreML GPU fallbacks, and immutable model.stock.safetensors."""
+    violations: list[str] = []
+    for path in _iter_cpp_files(SRC_ROOT / "asr" / "cohere"):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_magic_cohere_token_ids(_CACHE.raw(path), rel, is_python=False))
+    for path in _iter_cpp_files(SRC_ROOT / "asr"):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_silent_gpu_compute_units(_CACHE.raw(path), rel, is_python=False))
+
+    cohere_py_files = [EXPORT_ROOT / "cohere_coreml.py", *_iter_py_files(PYTHON_ROOT / "ane_weights" / "cohere")]
+    for path in cohere_py_files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        raw = _CACHE.raw(path)
+        violations.extend(_find_magic_cohere_token_ids(raw, rel, is_python=True))
+        violations.extend(_find_silent_gpu_compute_units(raw, rel, is_python=True))
+
+    for root in (EXPORT_ROOT, PYTHON_ROOT / "ane_weights"):
+        for path in _iter_py_files(root):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(_find_stock_safetensors_mutations(_CACHE.raw(path), rel))
+
+    assert not violations, "Cohere provenance / token-ID / CoreML-compute-unit gate violated:\n" + "\n".join(violations)
+
+
 def main() -> int:
     checks = [
         test_coding_rules_doc_exists,
@@ -1419,6 +1669,7 @@ def main() -> int:
         test_cohere_package_is_leaf_only_inverted_tree,
         test_cohere_package_has_zero_legacy_pipeline_imports,
         test_cmake_does_not_install_legacy_parakeet_exporter,
+        test_cohere_zero_magic_token_ids_gpu_fallbacks_and_stock_mutations,
         test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests,
         test_zero_sleep_polling_in_src,
         test_physical_module_dag_has_zero_upward_includes,

@@ -44,21 +44,22 @@ Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t c
 void dequantize_row(Matrix8View m, size_t row, float *out);
 
 // y[rows] = (bias[r] +) (scale[r] * x_scale) * (w[r] . x) via NEON SDOT (vdotq_s32). A matrix of at least 2^21
-// weights is split across min(lanes, 6) P-cores; a smaller one runs on the calling thread whatever `lanes` is.
+// weights is split across min(lanes, 8) P-cores; a smaller one runs on the calling thread whatever `lanes` is.
 void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes = 1);
 
 // Batched Y[b][r] = (bias[r] +) (scale[r] * x_scale[b]) * (w[r] . x[b]) for b in [0, batch), via cache-blocked
 // NEON SDOT tiles. x is row-major [batch][m.cols], y is row-major [batch][m.rows].
 void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes = 1);
 
-// Interactive worker lane count clamped to [1, 6] (P-cores when >= 4, or P+E cores with dynamic stealing on 2P chips).
+// Interactive worker lane count clamped to [1, 8] (engages both P-core L2 clusters on 8P+ M-series Pro/Max/Ultra,
+// or P+E cores with dynamic stealing on 2P+4E iPhone chips).
 size_t perf_lanes();
 
 // RAII-scoped lock-free worker team (zero mutexes/locks/globals) eliminating per-projection GCD barrier latency
 // across autoregressive decode loops. Spawns (lanes - 1) P-core workers on construction and joins on destruction.
 class LaneTeam {
   public:
-    static constexpr size_t max_team_lanes = 6;
+    static constexpr size_t max_team_lanes = 8;
 
     explicit LaneTeam(size_t lanes);
     ~LaneTeam();

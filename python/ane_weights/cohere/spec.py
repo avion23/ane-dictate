@@ -275,7 +275,7 @@ def estimate_bundle_footprint_bytes(
     *,
     decoder_tier: PrecisionTier = PrecisionTier.Q8_CHANNEL,
 ) -> dict[str, int]:
-    """Closed-form byte footprint of a mixed-precision Cohere bundle (`W4` general body + `FP16/Q8` heads)."""
+    """Closed-form byte footprint of a `cohere_cpu_head_v2` + mixed-precision CoreML ANE bundle."""
     # Per encoder layer linear weights: 2 * 3 * (H * F) [two SwiGLU FFNs] + 4 * (H * H) [QKVO] + 3 * (H * H) [PW1/2]
     h, f = cfg.enc_hidden, cfg.enc_ffn
     enc_linear_params_per_layer = 6 * h * f + 7 * h * h
@@ -285,39 +285,54 @@ def estimate_bundle_footprint_bytes(
     w4_groups = (n_w4_layers * enc_linear_params_per_layer) // (32 * h)
     enc_w4_bytes = (n_w4_layers * enc_linear_params_per_layer) // 2 + w4_groups * 32
     enc_boundary_q8_bytes = n_boundary * enc_linear_params_per_layer + n_boundary * 13 * h * 2
-    enc_norm_dw_fp16_bytes = cfg.enc_layers * (6 * h + h * cfg.conv_kernel) * 2
-    frontend_fp16_bytes = (cfg.subsampling_channels * 9 * 3 + 2 * cfg.subsampling_channels**2 + h * 4096) * 2
-    ctc_wb_bridge_bytes = (
-        cfg.ctc_vocab * h  # Q8 layer-8 CTC head
-        + (cfg.wb_hidden * h + cfg.wb_hidden * cfg.mel_bins * cfg.wb_kernel + 4 * cfg.wb_hidden**2 * 6) * 2
-        + cfg.dec_hidden * h * 2  # FP16 encoder_bridge
-    )
+    enc_norm_dw_fp16_bytes = cfg.enc_layers * (6 * h + h * cfg.conv_kernel) * 2 + h * 2
+    # cohere_cpu_head_v2 frontend: F32 mel/depthwise/biases + F16 pointwise & sub.out.w [enc_hidden, 4096]
+    sc = cfg.subsampling_channels
+    frontend_bytes = (cfg.mel_bins * 257 + 400 + sc * 9 * 3 + sc * 5 + h) * 4 + (2 * sc**2 + h * 4096) * 2
+    # aux_ctc and boundary_head are stripped in v2; encoder_bridge is folded directly into cross.kv [2*q_dim, h].
+    ctc_wb_bridge_bytes = 0
     dh, df = cfg.dec_hidden, cfg.dec_ffn
+    q_dim = cfg.dec_q_heads * cfg.dec_head_dim
     kv_dim = cfg.dec_kv_heads * cfg.dec_head_dim
-    dec_linear_per_layer = (2 * dh * dh + 2 * kv_dim * dh) + (4 * dh * dh) + (3 * dh * df)
+    dec_linear_per_layer = (
+        (q_dim + 2 * kv_dim) * dh  # self.qkv
+        + dh * q_dim  # self.o
+        + q_dim * dh  # cross.q
+        + (2 * q_dim) * h  # cross.kv (folded encoder_bridge, full q_heads MHA)
+        + dh * q_dim  # cross.o
+        + (2 * df) * dh  # ffn.gu
+        + dh * df  # ffn.down
+    )
+    dec_scale_rows_per_layer = (q_dim + 2 * kv_dim) + dh + q_dim + (2 * q_dim) + dh + (2 * df) + dh
+    dec_norm_floats_per_layer = 3 * dh + 4 * cfg.dec_head_dim
     dec_total_linear = cfg.dec_layers * dec_linear_per_layer
+    dec_meta_bytes = cfg.dec_layers * (dec_scale_rows_per_layer + dec_norm_floats_per_layer) * 4
     if decoder_tier is PrecisionTier.W4_LUT:
-        dec_body_bytes = dec_total_linear // 2 + (dec_total_linear // (32 * dh)) * 32
+        dec_body_bytes = dec_total_linear // 2 + (dec_total_linear // (32 * dh)) * 32 + dec_meta_bytes
+        tied_lm_head_bytes = (cfg.dec_vocab * dh) // 2 + ((cfg.dec_vocab * dh) // (32 * dh)) * 32
     else:
-        dec_body_bytes = dec_total_linear
-    tied_lm_head_fp16_bytes = cfg.dec_vocab * dh * 2
+        dec_body_bytes = dec_total_linear + dec_meta_bytes
+        tied_lm_head_bytes = cfg.dec_vocab * dh + cfg.dec_vocab * 4
+    n_special_overrides = len(COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS)
+    special_override_bytes = n_special_overrides * (2 + dh * 4) + dh * 4
+    tied_lm_head_total = tied_lm_head_bytes + special_override_bytes
     total = (
         enc_w4_bytes
         + enc_boundary_q8_bytes
         + enc_norm_dw_fp16_bytes
-        + frontend_fp16_bytes
+        + frontend_bytes
         + ctc_wb_bridge_bytes
         + dec_body_bytes
-        + tied_lm_head_fp16_bytes
+        + tied_lm_head_total
     )
     return {
         "encoder_w4_body_bytes": enc_w4_bytes,
         "encoder_boundary_q8_bytes": enc_boundary_q8_bytes,
         "encoder_norm_dw_fp16_bytes": enc_norm_dw_fp16_bytes,
-        "frontend_fp16_bytes": frontend_fp16_bytes,
+        "frontend_fp16_bytes": frontend_bytes,
         "alignment_and_bridge_heads_bytes": ctc_wb_bridge_bytes,
         "decoder_body_bytes": dec_body_bytes,
-        "tied_lm_head_fp16_bytes": tied_lm_head_fp16_bytes,
+        "tied_lm_head_bytes": tied_lm_head_total,
         "total_bytes": total,
     }
 
