@@ -81,6 +81,34 @@ _SHELL_TOKEN_RE = re.compile(r"""'(?:\\.|[^'])*'|"(?:\\.|[^"\\])*"|#[^\n]*""")
 # Currently empty because src/ has zero file/namespace-scope mutable globals.
 MUTABLE_GLOBAL_BASELINE: dict[tuple[str, str], str] = {}
 
+# Rule 5 sleep-polling baseline in src/:
+#   {(repo_relpath, sleep_fn): "justification"}
+# Prevents LLMs from replacing banned mutexes/condition_variables with sleep_for() polling loops.
+SLEEP_CALL_PATTERN = re.compile(r"\b(sleep_for|sleep_until|nanosleep|usleep|sleep)\s*\(")
+SLEEP_CALL_BASELINE: dict[tuple[str, str], str] = {
+    ("src/ffi/dictate_ffi.cpp", "nanosleep"): "bounded teardown quiesce fallback after 64 spin-yields",
+}
+
+REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
+    "core/audio_io.hpp": ("process", "reset"),
+    "core/spsc_queue.hpp": ("push", "push_sanitized", "discard_all", "discard_up_to"),
+    "core/diag_trace.hpp": ("diag_kind_name", "is_diag_milestone", "record", "clear"),
+    "platform/hud.hpp": ("set_level", "set_decidedness"),
+    "platform/recorder.hpp": ("set_level_callback", "clear_level_callback", "dispatch_level", "ingest_pcm16"),
+    "ffi/dictate_ffi.h": (
+        "dictate_hpf_process_block",
+        "dictate_poll_gate_audio_arrived",
+        "dictate_consume_pending_samples",
+        "dictate_poll_gate_poll_finished",
+        "dictate_speech_ring_push",
+        "dictate_speech_ring_drain",
+        "dictate_engine_push_audio",
+        "dictate_engine_push_audio_checked",
+        "dictate_reset_segment",
+        "dictate_diag_trace_record",
+    ),
+}
+
 # Single-pass C/C++/ObjC comment stripper: matches raw string literals, double/single-quoted literals,
 # and // or /* ... */ comments in one regex pass so comment tokens inside strings are preserved and
 # stripped comments keep exact newline counts for line-accurate diagnostics.
@@ -254,6 +282,40 @@ def _find_forbidden_sync(source: str, relpath: str) -> list[str]:
     for match in FORBIDDEN_SYNC_PATTERN.finditer(code):
         line = code.count("\n", 0, match.start()) + 1
         violations.append(f"{relpath}:{line}: forbidden lock/blocking primitive '{match.group(0)}'")
+    return violations
+
+
+def _find_sleep_calls(
+    source: str,
+    relpath: str,
+    baseline: dict[tuple[str, str], str],
+) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source)
+    allowed = set(baseline.keys())
+    violations: list[str] = []
+    for match in SLEEP_CALL_PATTERN.finditer(code):
+        fn_name = match.group(1)
+        if (relpath, fn_name) not in allowed:
+            line = code.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{relpath}:{line}: forbidden sleep/polling call '{fn_name}(...)' in production src/"
+            )
+    return violations
+
+
+def _find_missing_nonblocking_signatures(source: str, relpath: str, required_fns: tuple[str, ...]) -> list[str]:
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    qual_re = re.compile(r"^\s*(?:const\s*)?(?:noexcept\s*)?DICTATE_NONBLOCKING\b")
+    for fn in required_fns:
+        found = False
+        for m in re.finditer(rf"\b{re.escape(fn)}\s*\(", code):
+            rp = _strip_balanced(code, "(", ")", m.end() - 1)
+            if qual_re.match(code[rp:]):
+                found = True
+                break
+        if not found:
+            violations.append(f"{relpath}: RT entry point '{fn}(...)' is missing DICTATE_NONBLOCKING")
     return violations
 
 
@@ -957,6 +1019,26 @@ def test_coding_rules_detectors() -> None:
     resolved = [_resolve_import_from(pkg, n) for n in rel_tree.body if isinstance(n, ast.ImportFrom)]
     assert resolved == ["ane_weights", "ane_weights.pipeline", "ane_weights.pipeline.sub"], resolved
 
+    # 10. Sleep-polling ratchet & per-declaration DICTATE_NONBLOCKING verification
+    assert _find_sleep_calls("void f() { std::this_thread::sleep_for(ms); }\n", "src/daemon/x.cpp", SLEEP_CALL_BASELINE)
+    assert _find_sleep_calls("void f() { usleep(1000); }\n", "src/platform/x.cpp", SLEEP_CALL_BASELINE)
+    assert not _find_sleep_calls(
+        '// sleep_for(1ms);\nconst char *s = "usleep(1)";\nvoid q() { ::nanosleep(&ts, nullptr); }\n',
+        "src/ffi/dictate_ffi.cpp",
+        SLEEP_CALL_BASELINE,
+    )
+    nb_sample = (
+        "class R {\n"
+        "  void record(std::string_view tag = {}) noexcept DICTATE_NONBLOCKING {}\n"
+        "  float peak() const noexcept DICTATE_NONBLOCKING;\n"
+        "  IngestResult ingest_pcm16(const int16_t *p, size_t n) noexcept;\n"
+        "};\n"
+    )
+    nb_hits = _find_missing_nonblocking_signatures(
+        nb_sample, "src/platform/recorder.hpp", ("record", "peak", "ingest_pcm16")
+    )
+    assert len(nb_hits) == 1 and "ingest_pcm16" in nb_hits[0], nb_hits
+
 
 def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
     violations: list[str] = []
@@ -1119,19 +1201,52 @@ def _declared_versions() -> dict[str, str]:
         flags=re.MULTILINE,
     )
     assert init, 'python/ane_weights/__init__.py: no __version__ = "X.Y.Z" declaration'
+    formula = re.search(
+        r'^\s*url\s+"https://github\.com/[^"]+/archive/refs/tags/v(\d+\.\d+\.\d+)\.tar\.gz"\s*$',
+        _CACHE.raw(REPO_ROOT / "Formula" / "ane-dictate.rb"),
+        flags=re.MULTILINE,
+    )
+    assert formula, "Formula/ane-dictate.rb: no tagged vX.Y.Z.tar.gz release URL declaration"
     return {
         "CMakeLists.txt": cmake.group(1),
         "pyproject.toml": pyproject,
         "python/ane_weights/__init__.py": init.group(1),
+        "Formula/ane-dictate.rb": formula.group(1),
     }
+
+
+def test_zero_sleep_polling_in_src() -> None:
+    """Prevents replacing banned locks/CVs with sleep_for/usleep polling loops in production src/."""
+    files = _iter_cpp_files(SRC_ROOT)
+    assert files, "src/ C++/ObjC++ file list is empty"
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_sleep_calls(_CACHE.raw(path), rel, SLEEP_CALL_BASELINE))
+    assert not violations, "Sleep-polling ban violated:\n" + "\n".join(violations)
 
 
 def test_c99_ffi_header_and_realtime_nonblocking_annotations() -> None:
     ffi_violations = _find_ffi_header_violations(_CACHE.raw(SRC_ROOT / "ffi" / "dictate_ffi.h"))
     assert not ffi_violations, "C99 FFI header rule violated:\n" + "\n".join(ffi_violations)
-    for rel in ("core/audio_io.hpp", "core/spsc_queue.hpp", "platform/hud.hpp", "platform/recorder.hpp"):
-        code = _CACHE.masked(SRC_ROOT / rel)
-        assert "DICTATE_NONBLOCKING" in code, f"src/{rel} missing DICTATE_NONBLOCKING compile-time RT verification"
+    nb_violations: list[str] = []
+    for rel, required_fns in REQUIRED_NONBLOCKING_SIGNATURES.items():
+        nb_violations.extend(
+            _find_missing_nonblocking_signatures(_CACHE.raw(SRC_ROOT / rel), f"src/{rel}", required_fns)
+        )
+    assert not nb_violations, "Per-declaration DICTATE_NONBLOCKING verification failed:\n" + "\n".join(nb_violations)
+
+
+def test_cmake_enforces_unit_timeouts_and_switch_enum() -> None:
+    cmake_text = _CACHE.raw(REPO_ROOT / "CMakeLists.txt")
+    assert re.search(r'PROPERTIES\s+LABELS\s+"unit"\s+TIMEOUT\s+\d+', cmake_text), (
+        'CMakeLists.txt must enforce a bounded TIMEOUT on LABELS "unit" tests'
+    )
+    for target in ("dictate_core", "dictate_ffi", "dictate_daemon"):
+        assert re.search(
+            rf"target_compile_options\(\s*{target}\s+PRIVATE\s+\$\{{strict_flags\}}\s+\$\{{fsm_switch_flags\}}\s*\)",
+            cmake_text,
+        ), f"CMakeLists.txt must enable fsm_switch_flags (-Wswitch-enum) on {target}"
 
 
 def test_python_ruff_lint_clean() -> None:
@@ -1238,6 +1353,7 @@ def main() -> int:
         test_cohere_package_has_zero_legacy_pipeline_imports,
         test_cmake_does_not_install_legacy_parakeet_exporter,
         test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests,
+        test_zero_sleep_polling_in_src,
         test_physical_module_dag_has_zero_upward_includes,
         test_fsm_purity_zero_default_and_ambient_clocks,
         test_ios_shared_ane_layer_has_zero_private_ane_symbols,
@@ -1245,6 +1361,7 @@ def main() -> int:
         test_zero_silent_or_true_in_shell_scripts,
         test_markdown_relative_links_and_assets_exist,
         test_c99_ffi_header_and_realtime_nonblocking_annotations,
+        test_cmake_enforces_unit_timeouts_and_switch_enum,
         test_python_ruff_lint_clean,
         test_release_manifests_declare_one_version,
     ]

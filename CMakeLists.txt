@@ -60,9 +60,8 @@ add_library(dictate_core STATIC
   src/core/stream.cpp
   src/core/transcript.cpp
   src/core/voice_commands.cpp)
-set_source_files_properties(src/core/stream.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
 target_include_directories(dictate_core PUBLIC src)
-target_compile_options(dictate_core PRIVATE ${strict_flags})
+target_compile_options(dictate_core PRIVATE ${strict_flags} ${fsm_switch_flags})
 
 # 2a. Portable ANE tensor & safetensors primitives (NEON FP16 conversions, 4x4 block transpose, SafetensorsFile).
 # Zero private ANE or macOS-only dependencies; shared by Cohere CoreML and ane-dictate-ios.
@@ -103,7 +102,7 @@ target_link_libraries(dictate_asr PUBLIC dictate_core PRIVATE dictate_cohere_cor
 # 3b. Narrow C99 Hourglass FFI (CoreML-only portable boundary consumed by iOS bridge and C11 callers).
 add_library(dictate_ffi STATIC src/ffi/dictate_ffi.cpp)
 target_include_directories(dictate_ffi PUBLIC src)
-target_compile_options(dictate_ffi PRIVATE ${strict_flags})
+target_compile_options(dictate_ffi PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_link_libraries(dictate_ffi PUBLIC dictate_core PRIVATE dictate_asr dictate_cohere_coreml)
 
 # 4. macOS platform adapters: CoreAudio recorder, CGEventTap hotkeys/typing, AppKit floating HUD. Zero ML deps.
@@ -112,7 +111,8 @@ add_library(dictate_platform STATIC
   src/platform/audio_file.cpp
   src/platform/macos.cpp
   src/platform/hud.mm)
-set_source_files_properties(src/platform/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties(src/platform/recorder.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
+set_source_files_properties(src/platform/hud.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;${fsm_switch_flags}")
 target_include_directories(dictate_platform PUBLIC src)
 target_compile_options(dictate_platform PRIVATE ${strict_flags})
 target_link_libraries(dictate_platform PUBLIC dictate_core
@@ -123,9 +123,8 @@ target_link_libraries(dictate_platform PUBLIC dictate_core
 add_library(dictate_daemon STATIC
   src/daemon/ipc.cpp
   src/daemon/server.cpp)
-set_source_files_properties(src/daemon/server.cpp PROPERTIES COMPILE_OPTIONS "${fsm_switch_flags}")
 target_include_directories(dictate_daemon PUBLIC src)
-target_compile_options(dictate_daemon PRIVATE ${strict_flags})
+target_compile_options(dictate_daemon PRIVATE ${strict_flags} ${fsm_switch_flags})
 target_link_libraries(dictate_daemon PUBLIC dictate_core dictate_asr dictate_platform)
 
 # 6. CLI composition root & model provisioning.
