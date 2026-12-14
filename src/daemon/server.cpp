@@ -1005,7 +1005,7 @@ struct Daemon {
                                      : (abort_requested ? "OK idle (abort_requested)" : "OK idle");
             // Read atomic snapshots only so STATUS never blocks the kqueue reactor on synchronous tccd XPC.
             const bool waiting_for_ax =
-                hotkeys ? !hotkeys->attached() : !engine.accessibility_trusted_snapshot();
+                hotkeys != nullptr && (!hotkeys->attached() || !engine.accessibility_trusted_snapshot());
             if (waiting_for_ax)
                 status += " (waiting for Accessibility)";
             return status;
