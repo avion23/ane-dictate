@@ -177,6 +177,27 @@ void test_safetensors_boundaries() {
         io::SafetensorsFile st(tmp.string());
         check(throws<std::runtime_error>([&] { (void)st.take_f32("a", {2}); }), "byte mismatch throws");
     }
+
+    // RFC 8259 UTF-16 surrogate pair decoding & strict rejection of lone surrogates / unescaped control chars.
+    const std::string hdr_surrogate_ok =
+        R"({"__metadata__": {"note": "\uD83D\uDE80"}, "t_\uD83D\uDE80": {"dtype":"F32","shape":[1],"data_offsets":[0,4]}})";
+    write_raw_safetensors(tmp, hdr_surrogate_ok.size(), hdr_surrogate_ok, {2.5f});
+    {
+        io::SafetensorsFile st(tmp.string());
+        const auto v = st.take_f32("t_\xF0\x9F\x9A\x80", {1});
+        check(v.size() == 1 && v[0] == 2.5f, "valid UTF-16 surrogate pair decodes to 4-byte UTF-8");
+        st.check_consumed();
+    }
+    for (const std::string &bad_hdr : {
+             std::string(R"({"a_\uD83D":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})"),
+             std::string(R"({"a_\uD83D\u0041":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})"),
+             std::string(R"({"a_\uDE80":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})"),
+             std::string("{\"a\x01\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}"),
+         }) {
+        write_raw_safetensors(tmp, bad_hdr.size(), bad_hdr, {1.f});
+        check(throws<std::runtime_error>([&] { io::SafetensorsFile st(tmp.string()); }),
+              "malformed JSON surrogate or unescaped control char throws");
+    }
     std::filesystem::remove(tmp);
 }
 

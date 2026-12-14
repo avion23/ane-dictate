@@ -81,6 +81,49 @@ void test_vocab_and_prompt() {
         nopnc_threw = true;
     }
     check(nopnc_threw, "punctuate=false must fail loudly because <|nopnc|> is untrained");
+
+    // Verify RFC 8259 surrogate-pair decoding and rejection of lone surrogates / unescaped control chars.
+    {
+        std::ofstream out(tmp);
+        out << R"JSON({
+  "model_type": "cohere_asr_v2",
+  "enc_hidden": 768, "enc_layers": 24, "enc_heads": 8,
+  "dec_hidden": 1024, "dec_layers": 4, "dec_q_heads": 8, "dec_kv_heads": 4,
+  "dec_head_dim": 128, "dec_ffn": 3072, "dec_vocab": 12,
+  "eos_id": 3, "nospeech_id": 1,
+  "control_ids": {
+    "\u2581": 0, "<|nospeech|>": 1, "<|endoftext|>": 3, "<|startoftranscript|>": 4,
+    "<|pnc|>": 5, "<|nopnc|>": 6, "<|startofcontext|>": 7, "<|unklang|>": 8,
+    "<|clean|>": 9, "<|verbatim|>": 10, "<|en|>": 11
+  },
+  "special_ids": [1, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+  "pieces": ["\u2581", "<|nospeech|>", "\uD83D\uDE80", "<|endoftext|>", "<|startoftranscript|>",
+             "<|pnc|>", "<|nopnc|>", "<|startofcontext|>", "<|unklang|>", "<|clean|>",
+             "<|verbatim|>", "<|en|>"]
+})JSON";
+    }
+    const auto voc_emoji = dictate::cohere::load_cohere_vocab(tmp.string());
+    check(voc_emoji.decoded_bytes[2] == "\xF0\x9F\x9A\x80", "vocab JSON decodes valid UTF-16 surrogate pair");
+
+    for (const std::string &bad_json : {
+             std::string(R"({"model_type":"\uD83D"})"),
+             std::string(R"({"model_type":"\uD83D\u0041"})"),
+             std::string(R"({"model_type":"\uDE80"})"),
+             std::string("{\"model_type\":\"bad\x01\"}"),
+         }) {
+        {
+            std::ofstream out(tmp, std::ios::binary);
+            out.write(bad_json.data(), std::streamsize(bad_json.size()));
+        }
+        bool threw = false;
+        try {
+            (void)dictate::cohere::load_cohere_vocab(tmp.string());
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        check(threw, "vocab JSON rejects malformed UTF-16 surrogate or unescaped control char");
+    }
+    fs::remove(tmp);
 }
 
 void test_dequantize_row_and_special_embed() {

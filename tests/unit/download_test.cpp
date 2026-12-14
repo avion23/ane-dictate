@@ -258,6 +258,36 @@ int main() {
             R"("},"encoder_s1_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
         "parse_bundle_manifest rejects staged Cohere manifest missing stage 2");
 
+    // RFC 8259 UTF-16 surrogate pairs decode to 4-byte UTF-8; lone or malformed surrogates fail closed.
+    {
+        const std::string ok_surrogate =
+            R"({"schema_version":1,"model_family":"cohere","model_type":"cohere_\uD83D\uDE80","precision":"q4","stages":1,)"
+            R"("head_file":"cpu_head.safetensors","vocab_file":"cohere_vocab.json","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})";
+        const BundleManifest m_surr = parse_bundle_manifest(ok_surrogate);
+        check(m_surr.model_type == "cohere_\xF0\x9F\x9A\x80",
+              "parse_bundle_manifest decodes valid UTF-16 surrogate pair to 4-byte UTF-8");
+    }
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","model_type":"\uD83D","precision":"q4","stages":1,)"
+        R"("head_file":"cpu_head.safetensors","vocab_file":"cohere_vocab.json","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects unpaired high UTF-16 surrogate");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","model_type":"\uD83D\u0041","precision":"q4","stages":1,)"
+        R"("head_file":"cpu_head.safetensors","vocab_file":"cohere_vocab.json","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects high UTF-16 surrogate followed by non-low escape");
+    expect_parse_reject(
+        R"({"schema_version":1,"model_family":"cohere","model_type":"\uDC00","precision":"q4","stages":1,)"
+        R"("head_file":"cpu_head.safetensors","vocab_file":"cohere_vocab.json","files":{"cpu_head.safetensors":{"bytes":4,"sha256":")" +
+            dummy_sha + R"("},"cohere_vocab.json":{"bytes":4,"sha256":")" + dummy_sha +
+            R"("},"encoder_t112.mlmodelc/model.mil":{"bytes":4,"sha256":")" + dummy_sha + R"("}}})",
+        "parse_bundle_manifest rejects lone low UTF-16 surrogate");
+
     // Checksum mismatch (exact same byte length, 1 byte flipped).
     {
         const auto wpath = cohere_dir / "encoder_s1_t112.mlmodelc" / "weights" / "weight.bin";

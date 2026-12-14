@@ -50,6 +50,43 @@ class JsonParser {
         return false;
     }
 
+    uint32_t read_hex4() {
+        if (pos_ + 4 > s_.size())
+            throw std::runtime_error("safetensors: truncated \\u escape");
+        uint32_t cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char h = s_[pos_++];
+            cp <<= 4;
+            if (h >= '0' && h <= '9')
+                cp |= uint32_t(h - '0');
+            else if (h >= 'a' && h <= 'f')
+                cp |= uint32_t(10 + h - 'a');
+            else if (h >= 'A' && h <= 'F')
+                cp |= uint32_t(10 + h - 'A');
+            else
+                throw std::runtime_error("safetensors: invalid \\u hex escape");
+        }
+        return cp;
+    }
+
+    static void append_utf8(std::string &out, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out += char(cp);
+        } else if (cp <= 0x7FFu) {
+            out += char(0xC0u | (cp >> 6));
+            out += char(0x80u | (cp & 0x3Fu));
+        } else if (cp <= 0xFFFFu) {
+            out += char(0xE0u | (cp >> 12));
+            out += char(0x80u | ((cp >> 6) & 0x3Fu));
+            out += char(0x80u | (cp & 0x3Fu));
+        } else {
+            out += char(0xF0u | (cp >> 18));
+            out += char(0x80u | ((cp >> 12) & 0x3Fu));
+            out += char(0x80u | ((cp >> 6) & 0x3Fu));
+            out += char(0x80u | (cp & 0x3Fu));
+        }
+    }
+
     void expect_char(char c) { expect(c); }
 
     std::string read_string() {
@@ -59,6 +96,8 @@ class JsonParser {
             const char c = s_[pos_++];
             if (c == '"')
                 return out;
+            if (static_cast<unsigned char>(c) < 0x20u)
+                throw std::runtime_error("safetensors: unescaped control character in string");
             if (c == '\\') {
                 if (pos_ >= s_.size())
                     throw std::runtime_error("safetensors: truncated string escape");
@@ -85,31 +124,19 @@ class JsonParser {
                     out += '\t';
                     break;
                 case 'u': {
-                    if (pos_ + 4 > s_.size())
-                        throw std::runtime_error("safetensors: truncated \\u escape");
-                    uint32_t cp = 0;
-                    for (int i = 0; i < 4; ++i) {
-                        const char h = s_[pos_++];
-                        cp <<= 4;
-                        if (h >= '0' && h <= '9')
-                            cp |= uint32_t(h - '0');
-                        else if (h >= 'a' && h <= 'f')
-                            cp |= uint32_t(10 + h - 'a');
-                        else if (h >= 'A' && h <= 'F')
-                            cp |= uint32_t(10 + h - 'A');
-                        else
-                            throw std::runtime_error("safetensors: invalid \\u hex escape");
+                    uint32_t cp = read_hex4();
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (pos_ + 6 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u')
+                            throw std::runtime_error("safetensors: unpaired high UTF-16 surrogate in \\u escape");
+                        pos_ += 2;
+                        const uint32_t lo = read_hex4();
+                        if (lo < 0xDC00u || lo > 0xDFFFu)
+                            throw std::runtime_error("safetensors: invalid low UTF-16 surrogate in \\u escape");
+                        cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        throw std::runtime_error("safetensors: unexpected low UTF-16 surrogate in \\u escape");
                     }
-                    if (cp < 0x80) {
-                        out += char(cp);
-                    } else if (cp < 0x800) {
-                        out += char(0xC0 | (cp >> 6));
-                        out += char(0x80 | (cp & 0x3F));
-                    } else {
-                        out += char(0xE0 | (cp >> 12));
-                        out += char(0x80 | ((cp >> 6) & 0x3F));
-                        out += char(0x80 | (cp & 0x3F));
-                    }
+                    append_utf8(out, cp);
                     break;
                 }
                 default:

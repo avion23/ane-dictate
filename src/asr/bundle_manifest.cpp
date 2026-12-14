@@ -236,14 +236,28 @@ class ManifestJsonParser {
         throw std::runtime_error("bundle_manifest.json: invalid \\uXXXX hex escape");
     }
 
+    uint32_t read_hex4() {
+        if (pos_ + 4 > src_.size())
+            throw std::runtime_error("bundle_manifest.json: truncated \\uXXXX escape");
+        const uint32_t cp = (hex_digit(src_[pos_]) << 12) | (hex_digit(src_[pos_ + 1]) << 8) |
+                            (hex_digit(src_[pos_ + 2]) << 4) | hex_digit(src_[pos_ + 3]);
+        pos_ += 4;
+        return cp;
+    }
+
     static void append_utf8(std::string &out, uint32_t cp) {
         if (cp <= 0x7Fu) {
             out.push_back(char(cp));
         } else if (cp <= 0x7FFu) {
             out.push_back(char(0xC0u | (cp >> 6)));
             out.push_back(char(0x80u | (cp & 0x3Fu)));
-        } else {
+        } else if (cp <= 0xFFFFu) {
             out.push_back(char(0xE0u | (cp >> 12)));
+            out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(char(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(char(0xF0u | (cp >> 18)));
+            out.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
             out.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
             out.push_back(char(0x80u | (cp & 0x3Fu)));
         }
@@ -295,11 +309,18 @@ class ManifestJsonParser {
                 out.push_back('\t');
                 break;
             case 'u': {
-                if (pos_ + 4 > src_.size())
-                    throw std::runtime_error("bundle_manifest.json: truncated \\uXXXX escape");
-                const uint32_t cp = (hex_digit(src_[pos_]) << 12) | (hex_digit(src_[pos_ + 1]) << 8) |
-                                    (hex_digit(src_[pos_ + 2]) << 4) | hex_digit(src_[pos_ + 3]);
-                pos_ += 4;
+                uint32_t cp = read_hex4();
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (pos_ + 6 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u')
+                        throw std::runtime_error("bundle_manifest.json: unpaired high UTF-16 surrogate in \\uXXXX escape");
+                    pos_ += 2;
+                    const uint32_t lo = read_hex4();
+                    if (lo < 0xDC00u || lo > 0xDFFFu)
+                        throw std::runtime_error("bundle_manifest.json: invalid low UTF-16 surrogate in \\uXXXX escape");
+                    cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    throw std::runtime_error("bundle_manifest.json: unexpected low UTF-16 surrogate in \\uXXXX escape");
+                }
                 append_utf8(out, cp);
                 break;
             }

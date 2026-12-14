@@ -269,6 +269,8 @@ class JsonCursor {
             const char ch = src_[pos_++];
             if (ch == '"')
                 return out;
+            if (static_cast<unsigned char>(ch) < 0x20u)
+                fail("unescaped control character in string");
             if (ch == '\\') {
                 if (pos_ >= src_.size())
                     fail("truncated string escape");
@@ -296,12 +298,16 @@ class JsonCursor {
                     break;
                 case 'u': {
                     uint32_t cp = read_hex4();
-                    if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= src_.size() && src_[pos_] == '\\' &&
-                        src_[pos_ + 1] == 'u') {
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (pos_ + 6 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u')
+                            fail("unpaired high UTF-16 surrogate in \\u escape");
                         pos_ += 2;
                         const uint32_t lo = read_hex4();
-                        if (lo >= 0xDC00 && lo <= 0xDFFF)
-                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        if (lo < 0xDC00u || lo > 0xDFFFu)
+                            fail("invalid low UTF-16 surrogate in \\u escape");
+                        cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        fail("unexpected low UTF-16 surrogate in \\u escape");
                     }
                     append_utf8(out, cp);
                     break;
