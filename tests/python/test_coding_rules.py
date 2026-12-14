@@ -94,7 +94,13 @@ REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
     "core/spsc_queue.hpp": ("push", "push_sanitized", "discard_all", "discard_up_to"),
     "core/diag_trace.hpp": ("diag_kind_name", "is_diag_milestone", "record", "clear"),
     "platform/hud.hpp": ("set_level", "set_decidedness"),
-    "platform/recorder.hpp": ("set_level_callback", "clear_level_callback", "dispatch_level", "ingest_pcm16"),
+    "platform/recorder.hpp": (
+        "set_level_callback",
+        "clear_level_callback",
+        "dispatch_level",
+        "ingest_f32",
+        "ingest_pcm16",
+    ),
     "ffi/dictate_ffi.h": (
         "dictate_hpf_process_block",
         "dictate_poll_gate_audio_arrived",

@@ -16,7 +16,7 @@
 #include <vector>
 
 namespace dictate {
-// Records the default input device as 16 kHz mono PCM16 into float samples in [-1, 1), addressed by their absolute
+// Records the default input device as 16 kHz mono Float32 into float samples in [-1, 1], addressed by their absolute
 // index since start(). An unbounded recording keeps every sample without cap; a sliding_window drops none while its
 // reader keeps up and relies on discard_before() to stay small (see SampleWindow). Not movable: the AudioQueue callback
 // holds `this`. Producer (AudioQueue RT callback) writes lock-free into an SpscSampleRing and wakes the single
@@ -127,8 +127,10 @@ class Recorder {
     }
     CaptureState capture_state() const noexcept DICTATE_NONBLOCKING { return state_.load(std::memory_order_acquire); }
 
-    // Pure RT audio ingestion kernel: high-pass filters PCM16, pushes sanitized floats to SpscSampleRing, tracks
-    // peak/sum_sq, and checks wake_at_. Zero locks, zero heap allocs, statically verified nonblocking.
+    // Pure RT audio ingestion kernels: high-pass filter Float32 (with +24 dBFS pre-filter plosive/DC headroom and
+    // non-finite sanitization) or PCM16, push sanitized floats to SpscSampleRing, track peak/sum_sq, and check
+    // wake_at_. Zero locks, zero heap allocs, statically verified nonblocking.
+    IngestResult ingest_f32(const float *samples, size_t n) noexcept DICTATE_NONBLOCKING;
     IngestResult ingest_pcm16(const int16_t *pcm, size_t n) noexcept DICTATE_NONBLOCKING;
 
     // Throws std::runtime_error if already recording or the input queue cannot start.

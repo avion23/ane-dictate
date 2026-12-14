@@ -67,6 +67,49 @@ void Recorder::Close::operator()(AudioQueueRef queue) const {
     AudioQueueDispose(queue, true);
 }
 
+Recorder::IngestResult Recorder::ingest_f32(const float *samples, size_t n) noexcept DICTATE_NONBLOCKING {
+    IngestResult res{};
+    if (!samples || n == 0)
+        return res;
+    constexpr size_t chunk_cap = 512;
+    // Preserve +24 dBFS of linear pre-HPF headroom so sub-80 Hz breath plosives and DC offsets are stripped by the
+    // 2nd-order Butterworth filter before clamping, while bounding pathological virtual-driver spikes and NaN/Inf.
+    constexpr double max_pre_hpf = 16.0;
+    std::array<float, chunk_cap> filtered{};
+    float buf_peak = 0.f;
+    for (size_t off = 0; off < n; off += chunk_cap) {
+        const size_t rem = n - off;
+        const size_t chunk = rem < chunk_cap ? rem : chunk_cap;
+        for (size_t i = 0; i < chunk; ++i) {
+            const float raw = samples[off + i];
+            double x = 0.0;
+            if (detail::is_finite_f32(raw)) {
+                const double d = double(raw);
+                x = d < -max_pre_hpf ? -max_pre_hpf : (d > max_pre_hpf ? max_pre_hpf : d);
+            }
+            const float s = filter_.process(x);
+            filtered[i] = s;
+            res.sum_sq += double(s) * double(s);
+            const float mag = s < 0.f ? -s : s;
+            if (mag > buf_peak)
+                buf_peak = mag;
+        }
+        const size_t kept = ring_.push_sanitized(filtered.data(), chunk);
+        res.kept += kept;
+        if (kept > 0) {
+            const size_t total = produced_.fetch_add(kept, std::memory_order_seq_cst) + kept;
+            if (total >= wake_at_.load(std::memory_order_seq_cst) &&
+                wake_at_.exchange(no_waiter, std::memory_order_acq_rel) != no_waiter) {
+                res.wake = true;
+            }
+        }
+    }
+    float cur = peak_.load(std::memory_order_relaxed);
+    while (buf_peak > cur && !peak_.compare_exchange_weak(cur, buf_peak, std::memory_order_relaxed)) {
+    }
+    return res;
+}
+
 Recorder::IngestResult Recorder::ingest_pcm16(const int16_t *pcm, size_t n) noexcept DICTATE_NONBLOCKING {
     IngestResult res{};
     if (!pcm || n == 0)
@@ -109,9 +152,9 @@ void Recorder::on_input(void *self, AudioQueueRef queue, AudioQueueBufferRef buf
     auto &r = *static_cast<Recorder *>(self);
     if (!buffer || !buffer->mAudioData || r.state_.load(std::memory_order_acquire) != CaptureState::running)
         return;
-    const auto *pcm = static_cast<const int16_t *>(buffer->mAudioData);
-    const size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
-    const IngestResult res = r.ingest_pcm16(pcm, n);
+    const auto *samples = static_cast<const float *>(buffer->mAudioData);
+    const size_t n = buffer->mAudioDataByteSize / sizeof(float);
+    const IngestResult res = r.ingest_f32(samples, n);
     if (res.wake && r.wake_)
         r.wake_->signal();
     if (n > 0)
@@ -218,10 +261,10 @@ void Recorder::open_queue() {
     AudioStreamBasicDescription format{};
     format.mSampleRate = sample_rate;
     format.mFormatID = kAudioFormatLinearPCM;
-    format.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
-    format.mBitsPerChannel = 16;
+    format.mFormatFlags = kLinearPCMFormatFlagIsFloat | kLinearPCMFormatFlagIsPacked;
+    format.mBitsPerChannel = 32;
     format.mChannelsPerFrame = 1;
-    format.mBytesPerFrame = format.mBytesPerPacket = sizeof(int16_t);
+    format.mBytesPerFrame = format.mBytesPerPacket = sizeof(float);
     format.mFramesPerPacket = 1;
     AudioQueueRef queue = nullptr;
     check(AudioQueueNewInput(&format, on_input, this, nullptr, nullptr, 0, &queue), "AudioQueueNewInput");
@@ -229,7 +272,7 @@ void Recorder::open_queue() {
     (void)AudioQueueAddPropertyListener(queue, kAudioQueueProperty_IsRunning, &on_queue_property, this);
     for (size_t i = 0; i < buffers; ++i) {
         AudioQueueBufferRef buffer = nullptr;
-        check(AudioQueueAllocateBuffer(queue, buffer_samples * sizeof(int16_t), &buffer), "AudioQueueAllocateBuffer");
+        check(AudioQueueAllocateBuffer(queue, buffer_samples * sizeof(float), &buffer), "AudioQueueAllocateBuffer");
         check(AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr), "AudioQueueEnqueueBuffer");
     }
     install_system_listeners();

@@ -15,6 +15,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -102,6 +103,75 @@ void test_recorder_rt_ingest_and_overflow() {
     r.abort();
     check(r.capture_state() == Recorder::CaptureState::stopped && r.slice_from(0).samples.empty(),
           "concurrent abort/finish_stop with active producer leave recorder stopped and clean");
+}
+
+void test_recorder_f32_headroom_and_nonfinite_safety() {
+    // 1. Sub-80 Hz plosive (+6 dBFS @ 10 Hz) + +0.8 DC offset superimposed with -12 dBFS (0.25) 440 Hz speech:
+    //    raw input peaks at +2.65 (> 1.0 full-scale). Float32 capture removes the low-frequency energy via the 80 Hz
+    //    Butterworth HighPassFilter BEFORE [-1, 1] clamping, whereas pre-quantized PCM16 hard-clips the speech wave.
+    constexpr size_t N = 4096; // 256 ms @ 16 kHz
+    std::vector<float> raw_f32(N);
+    std::vector<int16_t> clipped_pcm16(N);
+    std::vector<float> clean_speech(N);
+    for (size_t i = 0; i < N; ++i) {
+        const double t = double(i) / double(sample_rate);
+        const double speech = 0.25 * std::sin(2.0 * M_PI * 440.0 * t);
+        const double plosive_and_dc = 0.80 + 1.60 * std::sin(2.0 * M_PI * 10.0 * t);
+        const double mixed = speech + plosive_and_dc;
+        raw_f32[i] = static_cast<float>(mixed);
+        clean_speech[i] = static_cast<float>(speech);
+        const double clamped = mixed < -1.0 ? -1.0 : (mixed > (32767.0 / 32768.0) ? (32767.0 / 32768.0) : mixed);
+        clipped_pcm16[i] = static_cast<int16_t>(std::lrint(clamped * 32768.0));
+    }
+
+    Recorder rec_f32, rec_pcm, rec_ref;
+    const auto res_f32 = rec_f32.ingest_f32(raw_f32.data(), raw_f32.size());
+    (void)rec_pcm.ingest_pcm16(clipped_pcm16.data(), clipped_pcm16.size());
+    (void)rec_ref.ingest_f32(clean_speech.data(), clean_speech.size());
+    check(res_f32.kept == N && std::isfinite(res_f32.sum_sq) && res_f32.sum_sq > 0.0,
+          "ingest_f32 keeps all 4096 samples with finite energy");
+
+    const auto out_f32 = rec_f32.slice_from(0).samples;
+    const auto out_pcm = rec_pcm.slice_from(0).samples;
+    const auto out_ref = rec_ref.slice_from(0).samples;
+    float max_err_f32 = 0.f;
+    float max_err_pcm = 0.f;
+    float steady_peak_f32 = 0.f;
+    // Measure after 150 ms (2400 samples) once the 80 Hz HPF transient on the DC/10 Hz step settles.
+    for (size_t i = 2400; i < N; ++i) {
+        max_err_f32 = std::max(max_err_f32, std::fabs(out_f32[i] - out_ref[i]));
+        max_err_pcm = std::max(max_err_pcm, std::fabs(out_pcm[i] - out_ref[i]));
+        steady_peak_f32 = std::max(steady_peak_f32, std::fabs(out_f32[i]));
+    }
+    check(max_err_f32 < 0.06f && steady_peak_f32 < 0.35f,
+          "Float32 pre-HPF headroom recovers unclipped 440 Hz speech under +8.5 dBFS plosive + DC offset");
+    check(max_err_pcm > 0.20f, "PCM16 pre-HPF quantization clips under the same +8.5 dBFS plosive + DC offset");
+
+    // 2. Non-finite (NaN, +-Inf) and extreme virtual-driver surge must never poison HighPassFilter IIR state (z1_, z2_).
+    Recorder rec_nan;
+    std::vector<float> dirty(2048);
+    dirty[0] = std::numeric_limits<float>::quiet_NaN();
+    dirty[1] = std::numeric_limits<float>::infinity();
+    dirty[2] = -std::numeric_limits<float>::infinity();
+    dirty[3] = 1.0e20f;
+    dirty[4] = -1.0e20f;
+    for (size_t i = 5; i < dirty.size(); ++i) {
+        dirty[i] = static_cast<float>(0.25 * std::sin(2.0 * M_PI * 440.0 * double(i) / double(sample_rate)));
+    }
+    const auto dirty_res = rec_nan.ingest_f32(dirty.data(), dirty.size());
+    check(dirty_res.kept == dirty.size() && std::isfinite(dirty_res.sum_sq),
+          "ingest_f32 sum_sq stays finite across NaN/Inf/1e20 spikes");
+    const auto dirty_out = rec_nan.slice_from(0).samples;
+    bool all_valid = dirty_out.size() == dirty.size();
+    float tail_energy = 0.f;
+    for (size_t i = 0; i < dirty_out.size(); ++i) {
+        if (!std::isfinite(dirty_out[i]) || dirty_out[i] < -1.0f || dirty_out[i] > 1.0f)
+            all_valid = false;
+        if (i >= 1500)
+            tail_energy += dirty_out[i] * dirty_out[i];
+    }
+    check(all_valid, "ingest_f32 sanitizes NaN/Inf/1e20 spikes without poisoning biquad IIR state");
+    check(tail_energy > 5.0f, "biquad recovers clean 440 Hz speech immediately after non-finite/1e20 transient");
 }
 
 void test_recorder_level_callback_atomicity() {
@@ -281,6 +351,7 @@ int main(int argc, char **argv) {
     const bool device = argc == 2 && !std::strcmp(argv[1], "--device");
     test_wake_signal_max_deadline();
     test_recorder_rt_ingest_and_overflow();
+    test_recorder_f32_headroom_and_nonfinite_safety();
     test_recorder_level_callback_atomicity();
     test_hotkey_filter();
     test_accessibility_status_report();
