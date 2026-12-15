@@ -39,17 +39,33 @@ brew services restart ane-dictate                                  # re-run sign
 
 ## Benchmarks
 
-Apple M4 Max ([`bench/latency.py`](bench/latency.py) warm medians; [`ane-weights eval quality --snr-sweep`](python/ane_weights/eval/quality.py) 67 speech + 2 non-speech clips, `N = 1,301` ref words, `0` non-speech insertions; multilingual `locked_strat600` 598 clips, `N = 11,949` OpenASR words):
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/perf-latency-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/perf-latency-light.svg">
+  <img alt="Apple Silicon latency and ANE CPU overlap benchmark" src="assets/perf-latency-light.svg" width="840">
+</picture>
 
-| Backend | `short_en` (`5.6 s`) | `long_en` (`17.9 s`) | Warm Boot | Peak Footprint | `eval_quality_v1` OpenASR WER (`N = 1,301`) | `locked_strat600` OpenASR WER (`N = 11,949`) | GPU |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `cohere-coreml` `2.0B q8` `v2` *(default)* | `46.75 ms` | `131.95 ms` | `261 ms` | `76 MB` | **`4.30%`** batch *(raw `5.76%`, norm `4.30%`, `118.2` RTFx)* | **`4.81%`** batch *(raw `5.05%`, norm `4.95%`)* | `0%` |
-| `cohere-coreml` `2.0B q4` `v2` | `46.90 ms` | `136.60 ms` | `239 ms` | `74 MB` | **`5.00%`** batch *(raw `6.46%`, norm `5.00%`, `115.2` RTFx)* | **`4.83%`** batch *(raw `5.11%`, norm `4.98%`)* | `0%` |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/perf-accuracy-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/perf-accuracy-light.svg">
+  <img alt="Noise robustness SNR sweep and non-speech hallucination repair benchmark" src="assets/perf-accuracy-light.svg" width="840">
+</picture>
+</div>
 
-Both promoted `v2` bundles (`2.0B q8`/`q4` at `5,583 / 5,583` `100%` ANE ops; `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables) verify **`0` Inf / `0` NaN** on M4 Max ANE and pass zero-exemption `ane-weights cohere-pipeline verify --verify-sha256`, `eval health-gates` (`6/6 PASS`, `RTF = 0.0132`, `100%` Q-recall, `2.70%` `+5 dB` cafe), and paired-bootstrap 95% BCa non-inferiority gates (`q8_v2` vs `q4_v2` on `locked_strat600`: `-0.02 pp` OpenASR WER, 95% BCa `[-0.18, +0.16]`, `p = 0.92`). With v2 sequential exact-VJP weight-space repair (`ane-weights cohere-trace edit-weights` on `L5–L7 ffn.down_proj`), real-ANE `q8` cuts 126-clip × 8-mode non-speech hallucinations by **`-91.7%`** (`72/1,008 -> 6/1,008`; held-out clean modes **`12/315 -> 0/315`**, `-100%`) at **`0.0%` WER delta** (`95% CI [0.0, 0.0]` on `eval_quality_v1`, `N = 1,301`; see [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)).
+Measured on Apple M4 Max with weight-repaired `v2` bundles (`100%` ANE encoder placement, zero GPU, zero non-speech insertions; see [`bench/README.md`](bench/README.md) and [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md) for full tables and statistical gates):
+
+| Preset | Speed (`5.6 s` / `17.9 s`) | Warm Boot | Peak RAM | 6-Lang OpenASR WER (`N = 11,949`) | GPU |
+|---|---:|---:|---:|---:|---:|
+| **`cohere-coreml` `q8`** *(default)* | **`47 ms`** / **`132 ms`** | `234 ms` | `73 MB` | **`4.8%`** | `0%` |
+| **`cohere-coreml` `q4`** *(compact / iOS)* | **`46 ms`** / **`134 ms`** | `245 ms` | `73 MB` | **`4.8%`** | `0%` |
 
 <details>
-<summary><strong>Reproduce benchmarks</strong></summary>
+<summary><strong>Full metrics (3-WER breakdown, CIs) &amp; reproduce commands</strong></summary>
+
+- **`eval_quality_v1 --snr-sweep` (`N = 1,301`):** `q8` `4.30%` OpenASR & norm WER (`5.76%` raw, `118×` RTFx); `q4` `5.00%` OpenASR & norm WER (`6.46%` raw, `115×` RTFx).
+- **`locked_strat600` (`6` languages, `N = 11,949` OpenASR):** `q8` `4.81%` OpenASR (`4.95%` norm, `5.05%` raw); `q4` `4.83%` OpenASR (`4.98%` norm, `5.11%` raw); paired-bootstrap 95% BCa `[-0.18, +0.16] pp`.
+- **Weight-space hallucination repair (`L5–L7 ffn.down_proj`):** `-91.7%` across `1,008` non-speech stress evals (`72 -> 6`; held-out clean modes `12 -> 0`, `-100%`) at `0.0%` WER delta (`95% CI [0.0, 0.0]`, `N = 1,301`).
 
 ```sh
 python3 bench/latency.py --backend cohere-coreml --precision q8
@@ -60,19 +76,19 @@ uv run ane-weights eval quality --snr-sweep --model "$HOME/Library/Application S
 
 ## Architecture
 
-Dependencies flow strictly downward across three module layers:
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+  <img alt="ane-dictate zero-GPU Apple Silicon runtime and weight pipeline architecture" src="assets/architecture-light.svg" width="840">
+</picture>
+</div>
 
-- **Core & ANE primitives ([`src/core/`](src/core/README.md), [`src/ane/`](src/ane/README.md)):** Pure C++17 streaming FSM, wait-free audio rings, and portable binary16/`SafetensorsFile` tensor I/O with zero upward framework dependencies and zero private ANE symbols.
-- **ASR runtime & macOS adapters ([`src/asr/`](src/asr/README.md), [`src/daemon/`](src/daemon/README.md)):** Single-owner `cohere-coreml` `Transcriber` (`CoreML.framework` ANE encoder + NEON INT8 GQA decoder) driven by a lock-free `kqueue` daemon, CoreAudio capture, `CGEventTap`, and HUD (`src/platform/` -> `src/cli/`).
-- **Embeddable C FFI & invariants ([`src/ffi/dictate_ffi.h`](src/ffi/dictate_ffi.h), [`CODING_RULES.md`](CODING_RULES.md)):** Portable CoreML-only C11 FFI in `dictate_ffi.h` shared across macOS and iOS; tooling docs live in [`bench/`](bench/README.md) and [`python/ane_weights/`](python/ane_weights/README.md).
+Dependencies flow strictly downward across isolated modules ([`CODING_RULES.md`](CODING_RULES.md)):
 
-## Design & Trade-offs
-
-- **Public CoreML ANE by default ([`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)):** `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`) places the entire encoder on the ANE while `aned` keeps weights out of caller RSS (unlike in-memory MIL).
-- **Overflow-safe ANE numerics ([`docs/ane-hardware.md`](docs/ane-hardware.md)):** M2+ ANE MACs accumulate in 32-bit signed fixed point (`±32,768` sticky `±Inf`), while ANE `INT8` enforces a `16×` input pre-scale cliff at `|x_j| >= 4,096` (`2^12`) and an M4 `INT8` MAC ceiling at `|q @ x| = 2,096,128 = 65,504 × 32`. Peak-guarded `RMSNorm`, exact `SWIGLU_DOWN_GAUGE = 16.0` and `PW2_DOWN_GAUGE = 4.0`, exact FP16 RoPE tables, and selective `FP16`/`Q8`/`W4_LUT` tiering prevent saturation across all 48 layers.
-- **SRAM-bounded chunking & `ANE || CPU` pipelining ([`docs/weight-optimization.md`](docs/weight-optimization.md)):** Fixed `T ∈ {32, 64, 112}` buckets keep attention maps inside on-chip SRAM without DRAM spills, while constant-memory long-audio transcription overlaps piece `k + 1`'s ANE encoder with piece `k`'s P-core GQA decode, cuts near quiet windows, and merges speech seams via timestamped word LCS.
-- **Lock-free streaming, speculative P-core decoding & verified AX injection:** `LiveStream` gates silent pauses to `0%` ANE duty cycle, `CohereDecoder` verifies prior-tick prefix tokens in one batched `gemm8` pass across straggler-free `QOS_CLASS_USER_INTERACTIVE` `LaneTeam` workers with zero mutexes, and text commits inject atomically via verified `AXUIElement` selection edits (with `CGEvent` fallback).
-- **Model-agnostic interpretability & weight-space repair ([`python/ane_weights/interp/`](python/ane_weights/README.md)):** Strictly leaf-only `AsrDecoderAdapter` toolkit (`JacobianLens`, Hutchinson sketches, exact sub-block J-DLA, FFT mel occlusion, counterfactual activation patching, and sequential exact-VJP nullspace/ridge weight-space repair via `ane-weights cohere-trace`) with end-to-end provenance tracking into exported CoreML bundles.
+- **Core & ANE primitives ([`src/core/`](src/core/README.md), [`src/ane/`](src/ane/README.md)):** Pure C++17 streaming FSM, wait-free audio rings, and portable binary16/`SafetensorsFile` I/O with zero locks and zero private ANE symbols.
+- **ASR runtime & macOS daemon ([`src/asr/`](src/asr/README.md), [`src/daemon/`](src/daemon/README.md)):** Single-owner `cohere-coreml` runtime placing the full encoder on public `CoreML.framework` ANE (`aned` keeps weights out of caller RSS), overlapping `ANE || CPU` chunks on long audio, and injecting text directly via verified `AXUIElement` edits.
+- **Portable FFI & offline weight pipeline ([`src/ffi/dictate_ffi.h`](src/ffi/dictate_ffi.h), [`python/ane_weights/`](python/ane_weights/README.md)):** Shared C11 CoreML FFI for macOS and iOS, plus overflow-safe ANE export ([`docs/ane-hardware.md`](docs/ane-hardware.md), [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)) and model-agnostic Jacobian Lens / weight-space repair ([`docs/weight-optimization.md`](docs/weight-optimization.md)).
 
 ## Configuration
 

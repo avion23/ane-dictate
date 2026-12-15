@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 326" width="840" height="326" fill="none" role="img" aria-label="ane-dictate Apple Silicon latency and ANE CPU overlap benchmark">
+  <defs>
+    <linearGradient id="latAne_light" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0D9488"/>
+      <stop offset="100%" stop-color="#16A34A"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="839" height="325" rx="16" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="24.0" y="30.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="15.5" font-weight="700" text-anchor="start" letter-spacing="-0.2">End-to-End Speed &amp; Silicon Pipelining</text>
+  <text x="24.0" y="48.0" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="500" text-anchor="start">Measured warm medians on Cohere Transcribe 2.0 (2.0B) · 100% ANE encoder · 0% GPU</text>
+  <rect x="20" y="62" width="436" height="246" rx="12" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="36.0" y="84.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start">Inference Time by Stage</text>
+  <rect x="220" y="75" width="9" height="9" rx="2" fill="#0D9488"/>
+  <text x="233.0" y="83.5" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">Frontend</text>
+  <rect x="288" y="75" width="9" height="9" rx="2" fill="#16A34A"/>
+  <text x="301.0" y="83.5" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">ANE Enc</text>
+  <rect x="357" y="75" width="9" height="9" rx="2" fill="#2563EB"/>
+  <text x="370.0" y="83.5" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">CPU Dec</text>
+  <line x1="152.0" y1="98.0" x2="152.0" y2="278.0" stroke="#E6ECF3" stroke-dasharray=""/>
+  <text x="152.0" y="294.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="middle">0 ms</text>
+  <line x1="213.2" y1="98.0" x2="213.2" y2="278.0" stroke="#E6ECF3" stroke-dasharray="3 3"/>
+  <text x="213.2" y="294.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="middle">50 ms</text>
+  <line x1="274.5" y1="98.0" x2="274.5" y2="278.0" stroke="#E6ECF3" stroke-dasharray="3 3"/>
+  <text x="274.5" y="294.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="middle">100 ms</text>
+  <line x1="335.8" y1="98.0" x2="335.8" y2="278.0" stroke="#E6ECF3" stroke-dasharray="3 3"/>
+  <text x="335.8" y="294.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="middle">150 ms</text>
+  <text x="36.0" y="122.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="600" text-anchor="start">M4 Max · Q8</text>
+  <text x="36.0" y="136.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="start">5.6 s clip</text>
+  <rect x="152.0" y="114.0" width="2.2" height="20.0" rx="2" fill="#0D9488"/>
+  <rect x="154.2" y="114.0" width="45.9" height="20.0" fill="#16A34A"/>
+  <rect x="200.1" y="114.0" width="9.2" height="20.0" rx="3" fill="#2563EB"/>
+  <text x="216.4" y="128.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="start">47 ms</text>
+  <rect x="406.0" y="115.0" width="38" height="18" rx="9" fill="rgba(22,163,74,0.10)" stroke="rgba(22,163,74,0.38)"/>
+  <text x="425.0" y="127.5" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="700" text-anchor="middle">119×</text>
+  <text x="36.0" y="165.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="600" text-anchor="start">M4 Max · Q4</text>
+  <text x="36.0" y="179.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="start">5.6 s clip</text>
+  <rect x="152.0" y="157.0" width="2.2" height="20.0" rx="2" fill="#0D9488"/>
+  <rect x="154.2" y="157.0" width="45.5" height="20.0" fill="#16A34A"/>
+  <rect x="199.7" y="157.0" width="9.1" height="20.0" rx="3" fill="#2563EB"/>
+  <text x="215.8" y="171.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="start">46 ms</text>
+  <rect x="406.0" y="158.0" width="38" height="18" rx="9" fill="rgba(22,163,74,0.10)" stroke="rgba(22,163,74,0.38)"/>
+  <text x="425.0" y="170.5" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="700" text-anchor="middle">121×</text>
+  <text x="36.0" y="208.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="600" text-anchor="start">M4 Max · Q8</text>
+  <text x="36.0" y="222.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="start">17.9 s clip</text>
+  <rect x="152.0" y="200.0" width="7.6" height="20.0" rx="2" fill="#0D9488"/>
+  <rect x="159.6" y="200.0" width="138.5" height="20.0" fill="#16A34A"/>
+  <rect x="298.1" y="200.0" width="15.0" height="20.0" rx="3" fill="#2563EB"/>
+  <line x1="298.1" y1="200.0" x2="298.1" y2="220.0" stroke="#FFFFFF" stroke-width="1.2"/>
+  <text x="228.9" y="213.5" fill="#0B1217" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5" font-weight="700" text-anchor="middle">ANE || CPU</text>
+  <text x="320.1" y="214.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="start">132 ms</text>
+  <rect x="406.0" y="201.0" width="38" height="18" rx="9" fill="rgba(22,163,74,0.10)" stroke="rgba(22,163,74,0.38)"/>
+  <text x="425.0" y="213.5" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="700" text-anchor="middle">136×</text>
+  <text x="36.0" y="251.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="600" text-anchor="start">iPhone 14 Pro Max</text>
+  <text x="36.0" y="265.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="start">5.9 s · Q4</text>
+  <rect x="152.0" y="243.0" width="8.3" height="20.0" rx="2" fill="#0D9488"/>
+  <rect x="160.3" y="243.0" width="68.8" height="20.0" fill="#16A34A"/>
+  <rect x="229.0" y="243.0" width="106.7" height="20.0" rx="3" fill="#2563EB"/>
+  <text x="342.7" y="257.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="start">150 ms</text>
+  <rect x="406.0" y="244.0" width="38" height="18" rx="9" fill="rgba(22,163,74,0.10)" stroke="rgba(22,163,74,0.38)"/>
+  <text x="425.0" y="256.5" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="700" text-anchor="middle">39×</text>
+  <rect x="468.0" y="62" width="352.0" height="246" rx="12" fill="#F8FAFC" stroke="#E2E8F0"/>
+  <text x="484.0" y="84.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" text-anchor="start">ANE || CPU Overlap on Long Audio</text>
+  <text x="484.0" y="100.0" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">17.9 s speech split into 3 SRAM-resident chunks</text>
+  <text x="484.0" y="137.0" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="700" text-anchor="start">ANE</text>
+  <text x="484.0" y="169.0" fill="#2563EB" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="700" text-anchor="start">CPU</text>
+  <rect x="706.2" y="118.0" width="73.8" height="62.0" rx="4" fill="rgba(22,163,74,0.10)"/>
+  <rect x="530.4" y="122.0" width="50.8" height="22.0" rx="5" fill="#16A34A"/>
+  <text x="555.8" y="136.5" fill="#0B1217" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5" font-weight="700" text-anchor="middle">Chunk 1</text>
+  <rect x="583.2" y="122.0" width="50.8" height="22.0" rx="5" fill="#16A34A"/>
+  <text x="608.6" y="136.5" fill="#0B1217" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5" font-weight="700" text-anchor="middle">Chunk 2</text>
+  <rect x="636.0" y="122.0" width="50.8" height="22.0" rx="5" fill="#16A34A"/>
+  <text x="661.4" y="136.5" fill="#0B1217" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5" font-weight="700" text-anchor="middle">Chunk 3</text>
+  <rect x="583.2" y="154.0" width="30.2" height="22.0" rx="5" fill="#2563EB"/>
+  <text x="598.3" y="168.5" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="8.5" font-weight="700" text-anchor="middle">Dec 1</text>
+  <rect x="636.0" y="154.0" width="30.2" height="22.0" rx="5" fill="#2563EB"/>
+  <text x="651.1" y="168.5" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="8.5" font-weight="700" text-anchor="middle">Dec 2</text>
+  <rect x="688.7" y="154.0" width="15.5" height="22.0" rx="5" fill="#2563EB"/>
+  <text x="696.5" y="168.5" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="8.5" font-weight="700" text-anchor="middle">D3</text>
+  <line x1="706.2" y1="114.0" x2="706.2" y2="190.0" stroke="#16A34A" stroke-width="1.5" stroke-dasharray="3 2"/>
+  <text x="700.2" y="202.0" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="700" text-anchor="end">132 ms wall</text>
+  <line x1="780.0" y1="114.0" x2="780.0" y2="190.0" stroke="#64748B" stroke-width="1" stroke-dasharray="2 3"/>
+  <text x="780.0" y="202.0" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5" font-weight="500" text-anchor="end">184 ms serial</text>
+  <text x="743.1" y="150.0" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12" font-weight="700" text-anchor="middle">−29%</text>
+  <text x="743.1" y="163.0" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5" font-weight="500" text-anchor="middle">saved</text>
+  <line x1="484.0" y1="220" x2="804.0" y2="220" stroke="#E2E8F0"/>
+  <rect x="484.0" y="236" width="100.0" height="56" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+  <text x="534.0" y="261.0" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="16" font-weight="700" text-anchor="middle">234 ms</text>
+  <text x="534.0" y="279.0" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="middle">Warm Boot</text>
+  <rect x="594.0" y="236" width="100.0" height="56" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+  <text x="644.0" y="261.0" fill="#2563EB" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="16" font-weight="700" text-anchor="middle">73 MB</text>
+  <text x="644.0" y="279.0" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="middle">Peak RAM</text>
+  <rect x="704.0" y="236" width="100.0" height="56" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+  <text x="754.0" y="261.0" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="16" font-weight="700" text-anchor="middle">0%</text>
+  <text x="754.0" y="279.0" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="middle">GPU Usage</text>
+</svg>

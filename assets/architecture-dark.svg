@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 290" width="840" height="290" fill="none" role="img" aria-label="ane-dictate Apple Silicon system architecture">
+  <defs>
+    <marker id="arr_dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6E7E94"/>
+    </marker>
+    <marker id="arrAne_dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2AD068"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="839" height="289" rx="16" fill="#0D1117" stroke="#263042"/>
+  <text x="24.0" y="30.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="15.5" font-weight="700" text-anchor="start" letter-spacing="-0.2">Zero-GPU Apple Silicon Runtime</text>
+  <text x="24.0" y="48.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11.5" font-weight="500" text-anchor="start">Lock-free streaming daemon · SRAM-resident ANE encoder · NEON INT8 CPU decoder</text>
+  <rect x="20" y="70" width="144" height="126" rx="12" fill="#141923" stroke="#263042"/>
+  <rect x="32" y="82" width="54" height="18" rx="9" fill="#1B2332" stroke="#2D394F"/>
+  <text x="59.0" y="94.5" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9" font-weight="700" text-anchor="middle">CAPTURE</text>
+  <text x="32.0" y="118.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12" font-weight="700" text-anchor="start">CoreAudio 16 kHz</text>
+  <text x="32.0" y="138.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">Wait-free SPSC ring</text>
+  <text x="32.0" y="156.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">Silence gate</text>
+  <text x="32.0" y="174.0" fill="#2AD068" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="600" text-anchor="start">0% idle ANE duty</text>
+  <line x1="164" y1="133" x2="188" y2="133" stroke="#6E7E94" stroke-width="1.8" marker-end="url(#arr_dark)"/>
+  <rect x="190" y="70" width="136" height="126" rx="12" fill="#141923" stroke="#263042"/>
+  <rect x="202" y="82" width="60" height="18" rx="9" fill="#1B2332" stroke="#2D394F"/>
+  <text x="232.0" y="94.5" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9" font-weight="700" text-anchor="middle">CHUNKING</text>
+  <text x="202.0" y="118.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12" font-weight="700" text-anchor="start">SRAM Buckets</text>
+  <text x="202.0" y="138.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">T = 32 / 64 / 112</text>
+  <text x="202.0" y="156.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">Fits on-chip SRAM</text>
+  <text x="202.0" y="174.0" fill="#19B888" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="600" text-anchor="start">Zero DRAM spills</text>
+  <path d="M 326 112 L 352 100" stroke="#2AD068" stroke-width="1.8" marker-end="url(#arrAne_dark)"/>
+  <rect x="354" y="66" width="276" height="62" rx="11" fill="rgba(42,208,104,0.12)" stroke="rgba(42,208,104,0.42)" stroke-width="1.3"/>
+  <text x="368.0" y="86.0" fill="#2AD068" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" text-anchor="start">Apple Neural Engine</text>
+  <rect x="556" y="74" width="62" height="18" rx="9" fill="#0D1117" stroke="rgba(42,208,104,0.42)"/>
+  <text x="587.0" y="86.5" fill="#2AD068" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5" font-weight="700" text-anchor="middle">0% GPU</text>
+  <text x="368.0" y="104.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">CoreML 48L FastConformer (3 × 16L stages)</text>
+  <text x="368.0" y="119.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="start">100% ANE ops · FP16 / Q8 / W4 · overflow-safe</text>
+  <line x1="492" y1="128" x2="492" y2="140" stroke="#2AD068" stroke-width="1.6" marker-end="url(#arrAne_dark)"/>
+  <text x="502.0" y="137.5" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.2" font-weight="600" text-anchor="start">overlapped ANE || CPU</text>
+  <rect x="354" y="142" width="276" height="60" rx="11" fill="rgba(47,140,255,0.12)" stroke="rgba(47,140,255,0.42)" stroke-width="1.3"/>
+  <text x="368.0" y="162.0" fill="#2F8CFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" text-anchor="start">Performance CPU (NEON INT8)</text>
+  <text x="368.0" y="180.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">8L GQA Decoder · 159 MiB zero-copy mmap</text>
+  <text x="368.0" y="195.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10" font-weight="500" text-anchor="start">Speculative prefix verify · word-LCS seam merge</text>
+  <path d="M 630 166 L 656 146" stroke="#6E7E94" stroke-width="1.8" marker-end="url(#arr_dark)"/>
+  <rect x="658" y="70" width="162" height="126" rx="12" fill="#141923" stroke="#263042"/>
+  <rect x="670" y="82" width="54" height="18" rx="9" fill="#1B2332" stroke="#2D394F"/>
+  <text x="697.0" y="94.5" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9" font-weight="700" text-anchor="middle">OUTPUT</text>
+  <text x="670.0" y="118.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="12" font-weight="700" text-anchor="start">Direct Cursor Type</text>
+  <text x="670.0" y="138.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">Atomic AXUIElement</text>
+  <text x="670.0" y="156.0" fill="#8B97A8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="500" text-anchor="start">Clipboard untouched</text>
+  <text x="670.0" y="174.0" fill="#2F8CFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="600" text-anchor="start">macOS HUD &amp; iOS FFI</text>
+  <rect x="20" y="218" width="800" height="54" rx="12" fill="#141923" stroke="#263042"/>
+  <text x="36.0" y="240.0" fill="#F5B73B" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="9.5" font-weight="700" text-anchor="start" letter-spacing="0.4">OFFLINE PIPELINE</text>
+  <text x="36.0" y="256.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="start">ane-weights</text>
+  <rect x="156" y="230" width="114" height="30" rx="8" fill="#1B2332" stroke="#2D394F"/>
+  <text x="213.0" y="249.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="600" text-anchor="middle">Stock Weights</text>
+  <line x1="272" y1="245" x2="288" y2="245" stroke="#6E7E94" stroke-width="1.4" marker-end="url(#arr_dark)"/>
+  <rect x="292" y="230" width="156" height="30" rx="8" fill="#1B2332" stroke="#2D394F"/>
+  <text x="370.0" y="249.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="600" text-anchor="middle">Jacobian &amp; VJP Repair</text>
+  <line x1="450" y1="245" x2="466" y2="245" stroke="#6E7E94" stroke-width="1.4" marker-end="url(#arr_dark)"/>
+  <rect x="470" y="230" width="150" height="30" rx="8" fill="#1B2332" stroke="#2D394F"/>
+  <text x="545.0" y="249.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="600" text-anchor="middle">ANE Gauges &amp; Tiering</text>
+  <line x1="622" y1="245" x2="638" y2="245" stroke="#6E7E94" stroke-width="1.4" marker-end="url(#arr_dark)"/>
+  <rect x="642" y="230" width="158" height="30" rx="8" fill="#1B2332" stroke="#2D394F"/>
+  <text x="721.0" y="249.0" fill="#F3F6FC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', Inter, system-ui, sans-serif" font-size="10.5" font-weight="600" text-anchor="middle">5-Gate Provenance</text>
+</svg>

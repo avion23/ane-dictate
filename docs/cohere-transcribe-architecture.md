@@ -75,14 +75,14 @@ uv run ane-weights cohere-pipeline \
 
 ---
 
-## 4. Measured Hardware Results (`v2`, `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0`, 2026-12-14)
+## 4. Measured Hardware Results (`v2`, `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0`, 2026-12-15)
 
 ### 4.1 Bundle Footprint, ANE Placement & Latency
 
 | Platform & Model | Single-Bucket Footprint | `cpu_head_v2` | ANE Ops (`MLComputePlan`) | Warm Load | Inference Latency & M4 ANE Stress Verification |
 |---|---:|---:|---:|---:|---|
-| **M4 Max — `cohere` `2.0B q4` `v2`** (`48L`, `3×16L`, `FP16=15`, `Q8=34`, `W4=335`) | `1,275.6 MiB` | `159.1 MiB` | **`5,583 / 5,583`** (`100%`) | `239 ms` | `short_en` **`46.90 ms`** (`fe 1.60`, `enc 38.00`, `dec 7.30`), `long_en` **`136.60 ms`** (`ANE || CPU`), `Peak 60–74 MB`, **`0` Inf / `0` NaN** |
-| **M4 Max — `cohere` `2.0B q8` `v2`** (`48L`, `3×16L`, `FP16=23`, `Q8=361`, Mac optimal) | `2,150.2 MiB` | ↓ | **`5,583 / 5,583`** (`100%`) | `261 ms` | `short_en` **`46.75 ms`** (`fe 1.70`, `enc 37.45`, `dec 7.60`), `long_en` **`131.95 ms`** (`ANE || CPU`), `Peak 60–76 MB`, **`0` Inf / `0` NaN** |
+| **M4 Max — `cohere` `2.0B q4` `v2`** (`48L`, `3×16L`, `FP16=15`, `Q8=34`, `W4=335`) | `1,275.6 MiB` | `159.1 MiB` | **`5,583 / 5,583`** (`100%`) | `245 ms` | `short_en` **`46.40 ms`** (`fe 1.80`, `enc 37.15`, `dec 7.45`), `long_en` **`133.85 ms`** (`ANE \|\| CPU`), `Peak 71–73 MB`, **`0` Inf / `0` NaN** |
+| **M4 Max — `cohere` `2.0B q8` `v2`** (`48L`, `3×16L`, `FP16=23`, `Q8=361`, Mac optimal) | `2,150.2 MiB` | ↓ | **`5,583 / 5,583`** (`100%`) | `234 ms` | `short_en` **`47.35 ms`** (`fe 1.75`, `enc 37.50`, `dec 7.55`), `long_en` **`131.55 ms`** (`ANE \|\| CPU`), `Peak 62–73 MB`, **`0` Inf / `0` NaN** |
 | **iPhone 14 Pro Max (`A16`) — `cohere` `2.0B q4` `v2`** *(pre-`pw2`-gauge capture)* | `1,275.6 MiB` | ↓ | **`5,535 / 5,535`** (`100%` ANE) | **`412.7 ms`** | `5.855 s` clip in **`149.98 ms`** (**`39.0×`** RTFx: frontend `6.75 ms`, 3-stage ANE `56.13 ms`, NEON INT8 dec `87.11 ms`; `0.0%` WER at `N = 17`, `0` Jetsam crashes) |
 
 ### 4.2 Freshly Verified `v2` Quality & Paired-Bootstrap 95% BCa Comparisons (`batch`)
