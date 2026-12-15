@@ -227,20 +227,22 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
     const float *sk_ptr = sc.self_k.data();
     const float *sv_ptr = sc.self_v.data();
     const float *lg_ptr = sc.logits.data();
-    const float *gu_ptr = sc.gu_buf.data();
+    const float *ac_ptr = sc.attn_cat.data();
     const int8_t *qb_ptr = sc.q_buf.data();
     const float *ta_ptr = sc.token_attn.data();
     const float *pfx_ptr = sc.pf_x.data();
     const float *pfgu_ptr = sc.pf_gu.data();
+    const size_t cap_after_first = sc.capacity_bytes();
     (void)dec.decode(enc_row.data(), 4, 8000, dictate::Language::en, true, 1, sc);
     (void)dec.decode(enc_row.data(), 8, 16000, dictate::Language::en, true, 1, sc);
     check(sc.cross_k.data() == ck_ptr && sc.cross_v.data() == cv_ptr && sc.cross_scores.data() == cs_ptr,
           "cross KV and parallel score scratch did not reallocate");
     check(sc.self_k.data() == sk_ptr && sc.self_v.data() == sv_ptr, "self KV scratch did not reallocate");
-    check(sc.logits.data() == lg_ptr && sc.gu_buf.data() == gu_ptr && sc.q_buf.data() == qb_ptr,
+    check(sc.logits.data() == lg_ptr && sc.attn_cat.data() == ac_ptr && sc.q_buf.data() == qb_ptr,
           "hot decode buffers did not reallocate");
     check(sc.token_attn.data() == ta_ptr && sc.pf_x.data() == pfx_ptr && sc.pf_gu.data() == pfgu_ptr,
           "SoA token_attn and prefill scratch did not reallocate");
+    check(sc.capacity_bytes() == cap_after_first, "zero total scratch capacity growth across repeated decodes");
 
     // Verify full-width NEON paths (hd=128, d_dec=256, n_vocab=64): precomputed RoPE & multi-lane match fallback/1-lane.
     {

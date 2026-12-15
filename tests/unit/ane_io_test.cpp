@@ -377,8 +377,84 @@ void test_json_reader_strictness() {
           "expect_eof rejects trailing bytes");
 }
 
+void test_safetensors_zero_copy_views() {
+    const auto tmp = std::filesystem::temp_directory_path() / "ane-dictate-st-views-test.safetensors";
+    const auto write_mixed = [&](size_t pad_spaces, float scale_val, uint16_t f16_bits) {
+        std::string hdr =
+            R"({"q":{"dtype":"I8","shape":[2,2],"data_offsets":[0,4]},"s":{"dtype":"F32","shape":[2],"data_offsets":[4,12]},"h":{"dtype":"F16","shape":[2],"data_offsets":[12,16]},"u":{"dtype":"U16","shape":[2],"data_offsets":[16,20]}})";
+        hdr.insert(hdr.size() - 1, pad_spaces, ' ');
+        const uint64_t hlen = uint64_t(hdr.size());
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        const std::array<int8_t, 4> qv{-5, 12, 0, 127};
+        const std::array<float, 2> sv{0.25f, scale_val};
+        const std::array<uint16_t, 2> hv{0x3C00u, f16_bits}; // 1.0, custom
+        const std::array<uint16_t, 2> uv{7u, 511u};
+        out.write(reinterpret_cast<const char *>(qv.data()), sizeof(qv));
+        out.write(reinterpret_cast<const char *>(sv.data()), sizeof(sv));
+        out.write(reinterpret_cast<const char *>(hv.data()), sizeof(hv));
+        out.write(reinterpret_cast<const char *>(uv.data()), sizeof(uv));
+    };
+
+    bool saw_aligned = false, saw_unaligned = false;
+    for (size_t pad = 0; pad < 4; ++pad) {
+        write_mixed(pad, 0.5f, 0x4000u); // 2.0 in FP16
+        io::SafetensorsFile st(tmp.string());
+        check(st.mapped_file() != nullptr && !st.mapped_file()->empty(), "mapped_file attached");
+        check(st.dtype_of("q") == "I8" && st.shape_of("q") == std::vector<int64_t>{2, 2}, "dtype_of & shape_of");
+        const int8_t *q_ptr = st.take_i8_view("q", {2, 2});
+        check(q_ptr != nullptr && q_ptr[0] == -5 && q_ptr[3] == 127, "take_i8_view zero-copy values");
+
+        std::vector<float> s_owned;
+        const float *s_ptr = st.take_f32_scale_view("s", {2}, s_owned);
+        if (s_ptr) {
+            saw_aligned = true;
+            check(s_owned.empty() && s_ptr[0] == 0.25f && s_ptr[1] == 0.5f, "aligned scale view");
+        } else {
+            saw_unaligned = true;
+            check(s_owned.size() == 2 && s_owned[0] == 0.25f && s_owned[1] == 0.5f, "unaligned scale fallback");
+        }
+
+        std::vector<float16_t> h_owned;
+        const float16_t *h_ptr = st.take_f16_view("h", {2}, h_owned);
+        const float16_t *h_eff = h_ptr ? h_ptr : h_owned.data();
+        check(float(h_eff[0]) == 1.0f && float(h_eff[1]) == 2.0f, "FP16 view values");
+
+        const auto uv = st.take_u16("u", {2});
+        check(uv.size() == 2 && uv[0] == 7u && uv[1] == 511u, "take_u16 values");
+        st.check_consumed();
+
+        io::SafetensorsFile st_copy(tmp.string());
+        const auto q_vec = st_copy.take_i8("q", {2, 2});
+        check(q_vec.size() == 4 && q_vec[0] == -5 && q_vec[1] == 12, "take_i8 owned values");
+    }
+    check(saw_aligned && saw_unaligned, "exercised both aligned view and unaligned fallback");
+
+    // Negative scale and non-finite FP16 fail loudly without erasing unconsumed state.
+    write_mixed(0, -0.01f, 0x4000u);
+    {
+        io::SafetensorsFile st(tmp.string());
+        std::vector<float> s_owned;
+        check(throws<std::runtime_error>([&] { (void)st.take_f32_scale_view("s", {2}, s_owned); }),
+              "negative scale throws");
+        check(st.contains("s"), "failed take_f32_scale_view preserves entry");
+    }
+    write_mixed(1, 0.5f, 0x7E00u); // FP16 quiet NaN on odd alignment
+    {
+        io::SafetensorsFile st(tmp.string());
+        std::vector<float16_t> h_owned;
+        check(throws<std::runtime_error>([&] { (void)st.take_f16_view("h", {2}, h_owned); }),
+              "NaN in FP16 view throws");
+        check(throws<std::runtime_error>([&] { (void)st.take_f32("h", {2}); }),
+              "NaN in unaligned FP16 take_f32 throws");
+    }
+    std::filesystem::remove(tmp);
+}
+
 int main() try {
     test_json_reader_strictness();
+    test_safetensors_zero_copy_views();
     test_safetensors();
     test_safetensors_nonfinite();
     test_f16_bounds();

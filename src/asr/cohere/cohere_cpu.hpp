@@ -16,25 +16,7 @@
 
 namespace dictate::cohere {
 
-// Read-only RAII POSIX mmap wrapper (non-copyable, movable). Clean file-backed pages stay out of dirty phys_footprint.
-class MappedFile {
-    const uint8_t *data_ = nullptr;
-    size_t size_ = 0;
-
-  public:
-    MappedFile() = default;
-    explicit MappedFile(const std::string &path);
-    ~MappedFile();
-
-    MappedFile(const MappedFile &) = delete;
-    MappedFile &operator=(const MappedFile &) = delete;
-    MappedFile(MappedFile &&o) noexcept;
-    MappedFile &operator=(MappedFile &&o) noexcept;
-
-    const uint8_t *data() const noexcept { return data_; }
-    size_t size() const noexcept { return size_; }
-    bool empty() const noexcept { return data_ == nullptr || size_ == 0; }
-};
+using MappedFile = ane_io::MappedFile;
 
 // Per-row symmetric INT8 matrix [rows][cols] supporting both zero-copy mmap views (owned_w empty, w_ptr into
 // MappedFile) and heap-owned matrices (synthetic tests / legacy v1 bundles). Always 100% exact INT8.
@@ -199,47 +181,27 @@ class CohereDecoder {
     };
 
     struct Scratch {
-        std::vector<float16_t> cross_k; // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
-        std::vector<float16_t> cross_v; // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
-        std::vector<float> self_k;      // [layers][kv_heads][max_pos][head_dim]
-        std::vector<float> self_v;      // [layers][kv_heads][max_pos][head_dim]
-        std::vector<float> logits;      // [dec_vocab]
-        std::vector<float> scores;
-        std::vector<float> scores2;     // second GQA head scores for paired KV reuse
-        std::vector<float> cross_scores; // [q_heads][align_up_32(valid_t)] per-head parallel cross-attn scores
-        std::vector<float> gu_buf;
-        std::vector<float> ffn_mid;
-        std::vector<int8_t> q_buf;
-        std::vector<int8_t> enc_q;      // [valid_t * enc_hidden] pre-quantized encoder frames for L2-hot cross_kv
-        std::vector<float> enc_s;       // [valid_t] per-frame quantization scales
-        std::vector<float> kv_tmp;      // [valid_t * 2 * q_heads * head_dim] parallel cross_kv scratch
-        std::vector<float> cos_tab;     // [head_dim / 2] fallback when rope_cos is empty
-        std::vector<float> sin_tab;     // [head_dim / 2] fallback when rope_sin is empty
-        std::vector<float> cur_x;       // [dec_hidden]
-        std::vector<float> norm_x;      // [dec_hidden]
-        std::vector<float> proj_out;    // [dec_hidden]
-        std::vector<float> attn_cat;    // [dec_hidden]
-        std::vector<float> qkv_buf;     // [(q_heads + 2 * kv_heads) * head_dim]
-        std::vector<float> cq_buf;      // [q_heads * head_dim]
-        std::vector<float> pf_x;        // [6 * dec_hidden] batched prompt prefill hidden states
-        std::vector<float> pf_norm;     // [6 * dec_hidden]
-        std::vector<int8_t> pf_q;       // [6 * max(dec_hidden, dec_ffn)]
-        std::vector<float> pf_s;        // [6]
-        std::vector<float> pf_qkv;      // [6 * (q_heads + 2 * kv_heads) * head_dim]
-        std::vector<float> pf_cq;       // [6 * q_heads * head_dim]
-        std::vector<float> pf_attn;     // [6 * dec_hidden]
-        std::vector<float> pf_proj;     // [6 * dec_hidden]
-        std::vector<float> pf_gu;       // [6 * 2 * dec_ffn]
-        std::vector<float> pf_ffn;      // [6 * dec_ffn]
-        std::vector<float> align_attn;  // [valid_t]
-        std::vector<float> token_attn;  // [max_gen * valid_t] flat SoA onset attention
-        std::vector<int> history;       // [max_pos]
-        std::vector<int> gen_ids;       // [max_gen]
-        std::vector<float> gen_probs;   // [max_gen]
-        std::vector<float> gen_margins; // [max_gen]
-        std::vector<double> dp;         // [words * f_cap]
-        std::vector<int> back;          // [words * f_cap]
-        std::vector<int> onset_f;       // [words]
+        std::vector<float16_t> cross_k;  // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        std::vector<float16_t> cross_v;  // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        std::vector<float> self_k;       // [layers][kv_heads][max_pos][head_dim]
+        std::vector<float> self_v;       // [layers][kv_heads][max_pos][head_dim]
+        std::vector<float> logits;       // [verif_cap * dec_vocab] (reused in Phase 1 as cross_kv workspace)
+        std::vector<float> scores;       // [max_pos] self-attention score slice
+        std::vector<float> cross_scores; // [q_heads][align_up_32(valid_t)] per-head cross-attn scores
+        std::vector<float> cos_tab;      // [head_dim] fallback [cos(hd/2), sin(hd/2)] when rope_cos is empty
+        std::vector<int8_t> q_buf;       // [max(pf_cap * max(dec_hidden, dec_ffn), valid_t * enc_hidden)]
+        std::vector<float> pf_s;         // [pf_cap] per-row INT8 quantization scales
+        std::vector<float> pf_x;         // [pf_cap * dec_hidden] span residual hidden states
+        std::vector<float> attn_cat;     // [pf_cap * dec_hidden] multi-head attention output
+        std::vector<float> pf_gu;        // [pf_cap * max(2*dec_ffn, qkv_dim, dec_hidden)] shared intra-layer FP32 buf
+        std::vector<float> token_attn;   // [max_gen * valid_t] flat SoA L2 cross-attention per generated step
+        std::vector<int> history;        // [max_pos]
+        std::vector<int> gen_ids;        // [max_gen]
+        std::vector<float> gen_probs;    // [max_gen]
+        std::vector<float> gen_margins;  // [max_gen]
+        std::vector<double> dp;          // [words * f_cap]
+        std::vector<int> back;           // [words * f_cap]
+        std::vector<int> onset_f;        // [words]
 
         size_t capacity_bytes() const noexcept;
         void trim() noexcept;
