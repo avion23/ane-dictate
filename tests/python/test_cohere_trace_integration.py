@@ -286,6 +286,53 @@ def test_cli_cohere_trace_subcommands_parse() -> None:
     )
     assert args_ed.trace_action == "edit"
     assert args_ed.strategy == "combined"
+    assert args_ed.solver == "sequential-vjp"
+    assert args_ed.sim_quant == "bf16_matrix8"
+
+    args_ed2 = parser.parse_args(
+        [
+            "cohere-trace",
+            "edit-weights",
+            "--model-dir",
+            "/tmp/m",
+            "--speech-dir",
+            "/tmp/s",
+            "--use-trigger-bank",
+            "--multi-prompt",
+            "--trailing-silence",
+            "--augment-speech-cov",
+        ]
+    )
+    assert args_ed2.trace_action == "edit-weights"
+    assert args_ed2.multi_prompt is True
+
+    args_patch = parser.parse_args(
+        [
+            "cohere-trace",
+            "patch",
+            "--model-dir",
+            "/tmp/m",
+            "--clean-audio",
+            "/tmp/c.wav",
+            "--corrupt-audio",
+            "/tmp/x.wav",
+        ]
+    )
+    assert args_patch.trace_action == "patch"
+
+    args_cmp = parser.parse_args(
+        [
+            "cohere-trace",
+            "compare",
+            "--model-a",
+            "/tmp/a",
+            "--model-b",
+            "/tmp/b",
+            "--audio-dir",
+            "/tmp/wavs",
+        ]
+    )
+    assert args_cmp.trace_action == "compare"
 
 
 def _write_test_wav(path: Path, n_samples: int = 3200) -> None:
@@ -458,6 +505,10 @@ def test_trace_cli_edit_gate_requires_strict_nonspeech_improvement_and_prints_re
         str(speech_dir),
         "--nonspeech-dir",
         str(nonspeech_dir),
+        "--solver",
+        "averaged-lens",
+        "--sim-quant",
+        "none",
     ]
 
     # Case 1: Zero-effect edit (identical HR and margin) MUST FAIL gate.

@@ -1,4 +1,4 @@
-"""Pure-NumPy full-precision reference forward and exact analytical VJP for Cohere Transcribe 2.0 / 2.0-nano.
+"""Pure-NumPy full-precision reference forward and exact analytical VJP for Cohere Transcribe 2.0.
 
 Implements:
   - `CohereTokenizer`: dynamic vocab/prompt/detokenizer + optional alignment CTC tokenizer (zero magic token IDs).
@@ -21,6 +21,7 @@ import numpy as np
 
 from ane_weights.cohere.model import apply_rope_1d, fold_depthwise_bn, rmsnorm, swiglu
 from ane_weights.cohere.spec import CohereConfig, PromptSpec, TranscriptMode
+from ane_weights.interp.protocol import ActivationPatch, DecoderSpec, SubblockCotangents
 from ane_weights.safetensors_io import (
     LazySafetensorsF32,
     open_lazy_safetensors_f32,
@@ -1009,6 +1010,18 @@ class CohereReferenceModel:
             layer_rms=layer_rms.astype(dt),
         )
 
+    def _decoder_spec(self) -> DecoderSpec:
+        cfg = self.cfg
+        return DecoderSpec(
+            dec_layers=cfg.dec_layers,
+            dec_hidden=cfg.dec_hidden,
+            dec_q_heads=cfg.dec_q_heads,
+            dec_head_dim=cfg.dec_head_dim,
+            dec_ffn=cfg.dec_ffn,
+            dec_vocab=cfg.dec_vocab,
+            model_family="cohere_asr_v2",
+        )
+
     def forward_decoder(
         self,
         token_ids: Sequence[int],
@@ -1016,6 +1029,7 @@ class CohereReferenceModel:
         *,
         prompt_len: int = 6,
         overlay: WeightOverlay | None = None,
+        patch: ActivationPatch | None = None,
     ) -> DecoderForwardTrace:
         """Runs full causal decoder forward, recording exact per-head/FFN deltas and VJP caches."""
         self._validate_overlay(overlay)
@@ -1031,6 +1045,11 @@ class CohereReferenceModel:
         if not np.all(np.isfinite(enc)):
             raise ValueError("enc_bridged contains non-finite values")
         t_enc = enc.shape[0]
+
+        has_patch = patch is not None and not patch.is_empty()
+        if has_patch:
+            assert patch is not None
+            patch.validate_against(self._decoder_spec(), t_dec=t_dec, t_enc=t_enc)
 
         emb_w = self.unembed_matrix(overlay=overlay)
         for tid in tok_tuple:
@@ -1055,11 +1074,22 @@ class CohereReferenceModel:
         caches: list[DecoderLayerCache] = []
 
         h = emb_w[list(tok_tuple)].astype(dt, copy=True)
-        hidden_states[0] = h
         enc64 = np.asarray(enc, dtype=np.float64)
+        if has_patch:
+            assert patch is not None
+            if patch.enc_bridged:
+                enc64 = enc64.copy()
+                for frame_idx, vec in patch.enc_bridged.items():
+                    enc64[frame_idx] = np.asarray(vec, dtype=np.float64)
 
         for l_idx in range(cfg.dec_layers):
             lp = f"{_DEC_LAYER_PREFIX}{l_idx}."
+            if has_patch:
+                assert patch is not None
+                for (p_layer, pos), vec in patch.hidden_states.items():
+                    if p_layer == l_idx:
+                        h[pos] = np.asarray(vec, dtype=dt)
+            hidden_states[l_idx] = h
 
             # a) Causal GQA Self-Attention with QK-RMSNorm + 1D RoPE
             x_self_in = h
@@ -1097,9 +1127,12 @@ class CohereReferenceModel:
             ctx_self64 = p_self64 @ v_exp  # [H_q, T_dec, hd]
 
             w_so = np.asarray(self.get_weight(lp + "self_attention.o_proj.weight", overlay=overlay), dtype=np.float64)
-            s_delta_layer = np.empty((h_q, t_dec, cfg.dec_hidden), dtype=np.float64)
-            for qh in range(h_q):
-                s_delta_layer[qh] = ctx_self64[qh] @ w_so[:, qh * hd : (qh + 1) * hd].T
+            s_delta_layer = ctx_self64 @ w_so.reshape(cfg.dec_hidden, h_q, hd).transpose(1, 2, 0)
+            if has_patch:
+                assert patch is not None
+                for (p_layer, p_head, pos), vec in patch.self_head_deltas.items():
+                    if p_layer == l_idx:
+                        s_delta_layer[p_head, pos] = np.asarray(vec, dtype=np.float64)
             self_deltas[l_idx] = s_delta_layer.astype(dt)
             self_attn_probs[l_idx] = p_self64.astype(dt)
             h_after_self = (np.asarray(x_self_in, dtype=np.float64) + np.sum(s_delta_layer, axis=0)).astype(dt)
@@ -1149,9 +1182,12 @@ class CohereReferenceModel:
             ctx_cross64 = p_cross64 @ cv_exp  # [H_q, T_dec, hd]
 
             w_co = np.asarray(self.get_weight(lp + "cross_attention.o_proj.weight", overlay=overlay), dtype=np.float64)
-            c_delta_layer = np.empty((h_q, t_dec, cfg.dec_hidden), dtype=np.float64)
-            for qh in range(h_q):
-                c_delta_layer[qh] = ctx_cross64[qh] @ w_co[:, qh * hd : (qh + 1) * hd].T
+            c_delta_layer = ctx_cross64 @ w_co.reshape(cfg.dec_hidden, h_q, hd).transpose(1, 2, 0)
+            if has_patch:
+                assert patch is not None
+                for (p_layer, p_head, pos), vec in patch.cross_head_deltas.items():
+                    if p_layer == l_idx:
+                        c_delta_layer[p_head, pos] = np.asarray(vec, dtype=np.float64)
             cross_deltas[l_idx] = c_delta_layer.astype(dt)
             cross_attn_probs[l_idx] = p_cross64.astype(dt)
             h_after_cross = (np.asarray(x_cross_in, dtype=np.float64) + np.sum(c_delta_layer, axis=0)).astype(dt)
@@ -1169,6 +1205,11 @@ class CohereReferenceModel:
             ffn_up64 = xf64 @ w_up.T
             ffn_silu64 = _silu_f64(ffn_gate64)
             ffn_delta64 = (ffn_silu64 * ffn_up64) @ w_down.T
+            if has_patch:
+                assert patch is not None
+                for (p_layer, pos), vec in patch.ffn_deltas.items():
+                    if p_layer == l_idx:
+                        ffn_delta64[pos] = np.asarray(vec, dtype=np.float64)
             ffn_deltas[l_idx] = ffn_delta64.astype(dt)
             h = (np.asarray(x_ffn_in, dtype=np.float64) + ffn_delta64).astype(dt)
             hidden_states[l_idx + 1] = h
@@ -1206,6 +1247,13 @@ class CohereReferenceModel:
                 )
             )
 
+        if has_patch:
+            assert patch is not None
+            for (p_layer, pos), vec in patch.hidden_states.items():
+                if p_layer == cfg.dec_layers:
+                    h[pos] = np.asarray(vec, dtype=dt)
+            hidden_states[cfg.dec_layers] = h
+
         final_normed, _ = _rmsnorm_with_inv(h, self.final_norm_weight(overlay=overlay), cfg.rms_norm_eps, out_dtype=dt)
         logits = (np.asarray(final_normed, dtype=np.float64) @ np.asarray(emb_w, dtype=np.float64).T).astype(dt)
         return DecoderForwardTrace(
@@ -1225,12 +1273,13 @@ class CohereReferenceModel:
     def decode_greedy(
         self,
         enc_bridged: np.ndarray,
-        prompt: PromptSpec,
+        prompt: PromptSpec | Sequence[int],
         *,
         max_new_tokens: int = 128,
         overlay: WeightOverlay | None = None,
+        patch: ActivationPatch | None = None,
     ) -> tuple[list[int], str, DecoderForwardTrace]:
-        """Greedy autoregressive decoding using KV cache, returning `(generated_ids, text, full_trace)`.
+        """Greedy autoregressive decoding using KV cache (or full forward when `patch` is active).
 
         On immediate step-0 EOS/nospeech, `generated_ids` is `[]` and `full_trace.token_ids` is the prompt
         `[p0..p5]` so step-0 logits and margins are always captured.
@@ -1248,18 +1297,65 @@ class CohereReferenceModel:
             raise ValueError("enc_bridged contains non-finite values")
         t_enc = enc.shape[0]
 
-        prompt_ids = self.tokenizer.build_prompt_ids(prompt)
+        prompt_ids = (
+            self.tokenizer.build_prompt_ids(prompt)
+            if isinstance(prompt, PromptSpec)
+            else [int(t) for t in prompt]
+        )
         prompt_len = len(prompt_ids)
         if max_new_tokens == 0:
-            trace = self.forward_decoder(prompt_ids, enc, prompt_len=prompt_len, overlay=overlay)
+            trace = self.forward_decoder(prompt_ids, enc, prompt_len=prompt_len, overlay=overlay, patch=patch)
             return [], "", trace
+
+        stop_ids = {self.tokenizer.eos_id, self.tokenizer.nospeech_id}
+        has_patch = patch is not None and not patch.is_empty()
+        if has_patch:
+            assert patch is not None
+            patch.validate_against(self._decoder_spec(), t_dec=None, t_enc=t_enc)
+
+            def _slice_patch(cur_len: int) -> ActivationPatch:
+                return ActivationPatch(
+                    hidden_states={k: v for k, v in patch.hidden_states.items() if k[1] < cur_len},
+                    self_head_deltas={k: v for k, v in patch.self_head_deltas.items() if k[2] < cur_len},
+                    cross_head_deltas={k: v for k, v in patch.cross_head_deltas.items() if k[2] < cur_len},
+                    ffn_deltas={k: v for k, v in patch.ffn_deltas.items() if k[1] < cur_len},
+                    enc_bridged=dict(patch.enc_bridged),
+                )
+
+            cur_ids = list(prompt_ids)
+            generated_p: list[int] = []
+            trace_p = self.forward_decoder(
+                cur_ids, enc, prompt_len=prompt_len, overlay=overlay, patch=_slice_patch(len(cur_ids))
+            )
+            if not np.all(np.isfinite(trace_p.logits[-1])):
+                raise ValueError("decode_greedy produced non-finite logits")
+            nxt_p = int(np.argmax(trace_p.logits[-1]))
+            while nxt_p not in stop_ids and len(generated_p) < max_new_tokens:
+                generated_p.append(nxt_p)
+                cur_ids.append(nxt_p)
+                if len(generated_p) >= max_new_tokens:
+                    break
+                trace_p = self.forward_decoder(
+                    cur_ids, enc, prompt_len=prompt_len, overlay=overlay, patch=_slice_patch(len(cur_ids))
+                )
+                if not np.all(np.isfinite(trace_p.logits[-1])):
+                    raise ValueError("decode_greedy produced non-finite logits")
+                nxt_p = int(np.argmax(trace_p.logits[-1]))
+
+            final_trace = self.forward_decoder(
+                prompt_ids + generated_p,
+                enc,
+                prompt_len=prompt_len,
+                overlay=overlay,
+                patch=_slice_patch(prompt_len + len(generated_p)),
+            )
+            return generated_p, self.tokenizer.decode(generated_p, skip_special=True), final_trace
 
         h_q = cfg.dec_q_heads
         h_kv = cfg.dec_kv_heads
         hd = cfg.dec_head_dim
         gqa_group = h_q // h_kv
         inv_sqrt_hd = 1.0 / math.sqrt(hd)
-        stop_ids = {self.tokenizer.eos_id, self.tokenizer.nospeech_id}
 
         emb_w64 = np.asarray(self.unembed_matrix(overlay=overlay), dtype=np.float64)
         final_norm_w = self.final_norm_weight(overlay=overlay)
@@ -1394,13 +1490,16 @@ class CohereReferenceModel:
         *,
         overlay: WeightOverlay | None = None,
         compute_enc_grad: bool = True,
-    ) -> tuple[np.ndarray, np.ndarray]:
+        return_subblock_grads: bool = False,
+        accumulate_fp64: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, SubblockCotangents]:
         """Exact analytical VJP backpropagating `cotangent_h_final` through all decoder layers.
 
         Supports 2D `[T_dec, D_dec]` (B=1, squeezed outputs) or 3D `[B, T_dec, D_dec]` batched cotangents.
-        Returns `(grad_h_layers, grad_enc_bridged)` of shapes `([B,] L_dec + 1, T_dec, D_dec)` and
-        `([B,] T_enc, D_dec)`. When `compute_enc_grad=False`, skips cross-attention K/V projection backprop
-        and returns zeros for `grad_enc_bridged` (used during decoder Jacobian Lens fitting).
+        Returns `(grad_h_layers, grad_enc_bridged)` or, when `return_subblock_grads=True`,
+        `(grad_h_layers, grad_enc_bridged, SubblockCotangents)` containing exact intra-layer cotangents
+        immediately after self-attention, cross-attention, and FFN. When `accumulate_fp64=True`, runs all
+        backprop GEMMs and accumulations in FP64 even when `self.compute_dtype == np.float32`.
         """
         self._validate_overlay(overlay)
         cfg = self.cfg
@@ -1419,7 +1518,7 @@ class CohereReferenceModel:
             raise ValueError(f"Expected enc_bridged [T_enc, {d_dec}], got {enc.shape}")
         t_enc = enc.shape[0]
 
-        work_dt = np.float64 if self.compute_dtype == np.float64 else np.float32
+        work_dt = np.float64 if (accumulate_fp64 or self.compute_dtype == np.float64) else np.float32
         cot = np.asarray(cotangent_h_final, dtype=work_dt)
         if not np.all(np.isfinite(cot)):
             raise ValueError("cotangent_h_final contains non-finite values")
@@ -1436,9 +1535,19 @@ class CohereReferenceModel:
             raise ValueError(f"cotangent_h_final must be 2D or 3D, got shape {cot.shape}")
 
         batch = cot.shape[0]
-        out_dtype = np.result_type(self.compute_dtype, np.asarray(cotangent_h_final).dtype)
+        out_dtype = (
+            np.float64
+            if accumulate_fp64
+            else np.result_type(self.compute_dtype, np.asarray(cotangent_h_final).dtype)
+        )
         grad_h_layers = np.empty((batch, cfg.dec_layers + 1, t_dec, d_dec), dtype=work_dt)
         grad_enc_bridged = np.zeros((batch, t_enc, d_dec), dtype=work_dt)
+        if return_subblock_grads:
+            g_after_self = np.empty((batch, cfg.dec_layers, t_dec, d_dec), dtype=work_dt)
+            g_after_cross = np.empty((batch, cfg.dec_layers, t_dec, d_dec), dtype=work_dt)
+            g_after_ffn = np.empty((batch, cfg.dec_layers, t_dec, d_dec), dtype=work_dt)
+        else:
+            g_after_self = g_after_cross = g_after_ffn = None
 
         g_h = cot.copy()
         grad_h_layers[:, cfg.dec_layers] = g_h
@@ -1446,6 +1555,9 @@ class CohereReferenceModel:
         for l_idx in range(cfg.dec_layers - 1, -1, -1):
             lp = f"{_DEC_LAYER_PREFIX}{l_idx}."
             cache = trace.layer_caches[l_idx]
+
+            if g_after_ffn is not None:
+                g_after_ffn[:, l_idx] = g_h
 
             # 1. SwiGLU FFN VJP
             w_down = np.asarray(self.get_weight(lp + "ffn.down_proj.weight", overlay=overlay), dtype=work_dt)
@@ -1465,6 +1577,9 @@ class CohereReferenceModel:
             g_x_ffn_norm = g_gate @ w_gate + g_up @ w_up
             g_x_ffn_in = rmsnorm_vjp(cache.x_ffn_in, w_ffn_norm, g_x_ffn_norm, cfg.rms_norm_eps).astype(work_dt)
             g_h = g_h + g_x_ffn_in
+
+            if g_after_cross is not None:
+                g_after_cross[:, l_idx] = g_h
 
             # 2. Cross-Attention VJP (wrt h_after_self, and optionally enc_bridged)
             w_co = np.asarray(self.get_weight(lp + "cross_attention.o_proj.weight", overlay=overlay), dtype=work_dt)
@@ -1513,6 +1628,9 @@ class CohereReferenceModel:
 
             g_h = g_h + g_x_cross_in
 
+            if g_after_self is not None:
+                g_after_self[:, l_idx] = g_h
+
             # 3. Causal GQA Self-Attention VJP (QK-RMSNorm + 1D RoPE)
             w_so = np.asarray(self.get_weight(lp + "self_attention.o_proj.weight", overlay=overlay), dtype=work_dt)
             w_sq = np.asarray(self.get_weight(lp + "self_attention.q_proj.weight", overlay=overlay), dtype=work_dt)
@@ -1557,6 +1675,16 @@ class CohereReferenceModel:
 
         grad_h_out = grad_h_layers.astype(out_dtype)
         grad_enc_out = grad_enc_bridged.astype(out_dtype)
+        if return_subblock_grads:
+            assert g_after_self is not None and g_after_cross is not None and g_after_ffn is not None
+            as_out = g_after_self.astype(out_dtype)
+            ac_out = g_after_cross.astype(out_dtype)
+            af_out = g_after_ffn.astype(out_dtype)
+            if squeezed:
+                sub = SubblockCotangents(after_self=as_out[0], after_cross=ac_out[0], after_ffn=af_out[0])
+                return grad_h_out[0], grad_enc_out[0], sub
+            sub = SubblockCotangents(after_self=as_out, after_cross=ac_out, after_ffn=af_out)
+            return grad_h_out, grad_enc_out, sub
         if squeezed:
             return grad_h_out[0], grad_enc_out[0]
         return grad_h_out, grad_enc_out

@@ -1,21 +1,45 @@
-"""ASR Jacobian Lens, causal logit attribution, hallucination tracing, and Calm-Whisper head auditing."""
+"""Cohere Transcribe 2.0 Jacobian Lens, causal logit attribution, tracing, and Calm-Whisper head auditing.
+
+Delegates all model-agnostic Jacobian Lens, attribution, and FP64 probability math to `ane_weights.interp`
+via `CohereAsrAdapter` while preserving 100% backward compatibility for Cohere callers.
+"""
 
 from __future__ import annotations
 
-import inspect
-import json
-import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 
+from ane_weights.cohere.adapter import (
+    CohereAsrAdapter,
+    tokenizer_contrast_stop_id,
+    tokenizer_is_empty_output,
+    tokenizer_silence_ids,
+)
+from ane_weights.cohere.reference import WeightOverlay, rmsnorm_vjp
 from ane_weights.cohere.spec import PromptSpec
-
-_LENS_SCHEMA_VERSION = 1
-_VALID_LENS_MODES = frozenset({"full", "diag", "logit_lens"})
+from ane_weights.interp.attribution import (
+    ComponentAttribution,
+    LayerTrajectory,
+    StepTrace,
+    _call_decoder_vjp,
+)
+from ane_weights.interp.attribution import (
+    compute_component_attributions as _interp_compute_component_attributions,
+)
+from ane_weights.interp.attribution import (
+    trace_transcription as _interp_trace_transcription,
+)
+from ane_weights.interp.jacobian import JacobianLens
+from ane_weights.interp.protocol import (
+    AsrDecoderAdapter,
+    SubblockCotangents,
+    argmax_excluding_set,
+    kl_divergence_from_logits_f64,
+    log_softmax_f64,
+)
 
 
 class TokenizerProtocol(Protocol):
@@ -116,91 +140,80 @@ class _HeadScaleOverlay:
     delta_weights: dict[str, np.ndarray] = field(default_factory=dict)
 
 
-def _rmsnorm_f64(x: np.ndarray, weight: np.ndarray, eps: float) -> np.ndarray:
-    """Exact FP64 zero-mean-free RMSNorm over the last axis."""
-    x64 = np.asarray(x, dtype=np.float64)
-    w64 = np.asarray(weight, dtype=np.float64)
-    ms = np.mean(x64 * x64, axis=-1, keepdims=True)
-    inv_rms = 1.0 / np.sqrt(ms + float(eps))
-    return x64 * inv_rms * w64
+def _as_adapter(model: CohereReferenceProtocol | AsrDecoderAdapter | Any) -> AsrDecoderAdapter:
+    if isinstance(model, AsrDecoderAdapter):
+        return model
+    return CohereAsrAdapter(model)
 
 
 def rmsnorm_vjp_local(x: np.ndarray, weight: np.ndarray, grad_out: np.ndarray, eps: float) -> np.ndarray:
-    """Exact analytical FP64 VJP of `y = RMSNorm(x; weight, eps)` with respect to `x`."""
-    x64 = np.asarray(x, dtype=np.float64)
-    w64 = np.asarray(weight, dtype=np.float64)
-    g64 = np.asarray(grad_out, dtype=np.float64)
-    if x64.shape != g64.shape:
-        raise ValueError(f"rmsnorm_vjp_local shape mismatch: x={x64.shape}, grad_out={g64.shape}")
-    if x64.shape[-1] != w64.shape[-1]:
-        raise ValueError(f"rmsnorm_vjp_local hidden dim mismatch: x={x64.shape[-1]}, weight={w64.shape[-1]}")
-    ms = np.mean(x64 * x64, axis=-1, keepdims=True)
-    inv_rms = 1.0 / np.sqrt(ms + float(eps))
-    x_hat = x64 * inv_rms
-    u = g64 * w64
-    proj = np.mean(u * x_hat, axis=-1, keepdims=True)
-    return inv_rms * (u - x_hat * proj)
+    """Exact analytical FP64 VJP of `y = RMSNorm(x; weight, eps)` delegating to `reference.rmsnorm_vjp`."""
+    return rmsnorm_vjp(x, weight, grad_out, eps)
 
 
 def _log_softmax(logits: np.ndarray) -> np.ndarray:
-    x = np.asarray(logits, dtype=np.float64)
-    m = np.max(x, axis=-1, keepdims=True)
-    shifted = x - m
-    lse = np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
-    return shifted - lse
+    return log_softmax_f64(logits)
 
 
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    return np.exp(_log_softmax(logits))
+def _argmax_excluding_set(logits: np.ndarray, excluded: frozenset[int]) -> int:
+    return argmax_excluding_set(logits, excluded)
 
 
-def _argmax_excluding(logits: np.ndarray, excluded_id: int) -> int:
-    arr = np.asarray(logits, dtype=np.float64)
-    if arr.ndim != 1 or arr.size < 2:
-        raise ValueError(f"Expected 1D logits with vocab >= 2, got shape {arr.shape}")
-    if not (0 <= excluded_id < arr.size):
-        raise ValueError(f"excluded_id {excluded_id} out of range for vocab size {arr.size}")
-    masked = arr.copy()
-    masked[excluded_id] = -np.inf
-    return int(np.argmax(masked))
+def _silence_token_ids(tokenizer: TokenizerProtocol) -> frozenset[int]:
+    return tokenizer_silence_ids(tokenizer)
 
 
-def _dec_q_heads(cfg: Any, trace: DecoderForwardTraceProtocol | None = None) -> int:
-    if trace is not None and hasattr(trace, "self_deltas"):
-        return int(trace.self_deltas.shape[1])
-    val = getattr(cfg, "dec_q_heads", None)
-    if val is None:
-        val = getattr(cfg, "dec_heads", None)
-    if val is None:
-        raise AttributeError("Model config exposes neither 'dec_q_heads' nor 'dec_heads'")
-    return int(val)
+def _best_silence_contrast_id(logits0: np.ndarray, tokenizer: TokenizerProtocol) -> int:
+    return tokenizer_contrast_stop_id(logits0, tokenizer)
 
 
-def _valid_position_indices(
-    t_dec: int,
-    prompt_len: int,
+def _is_hallucination_step0(
+    gen_ids: Sequence[int],
+    logits0: np.ndarray,
+    eos_id: int,
     *,
-    skip_prompt: bool,
-    skip_last: bool,
-) -> np.ndarray:
-    if t_dec < 1:
-        raise ValueError(f"Decoder sequence length must be >= 1, got {t_dec}")
-    if prompt_len < 0 or prompt_len > t_dec:
-        raise ValueError(f"Invalid prompt_len={prompt_len} for sequence length {t_dec}")
+    text: str | None = None,
+    silence_ids: frozenset[int] | None = None,
+) -> bool:
+    """Detects true non-speech hallucinations (complement of Cohere's silence basin)."""
+    s_ids = frozenset({int(eos_id)}) if silence_ids is None else silence_ids
+    return not tokenizer_is_empty_output(gen_ids, "" if text is None else text, s_ids, logits0=logits0)
 
-    lo = prompt_len if skip_prompt else 0
-    if skip_last:
-        if skip_prompt:
-            hi = t_dec - 1 if t_dec > prompt_len + 1 else t_dec
+
+def _extract_ffn_inputs(trace: DecoderForwardTraceProtocol, layer: int) -> tuple[np.ndarray, str]:
+    """Extracts per-token SwiGLU `down_proj` inputs via `CohereAsrAdapter` rules; fails loudly if cache is missing."""
+    from ane_weights.cohere.adapter import _DIRECT_FFN_MID_KEYS, _silu_f64
+
+    caches = getattr(trace, "layer_caches", None)
+    if caches is not None and 0 <= layer < len(caches) and caches[layer] is not None:
+        cache = caches[layer]
+        if isinstance(cache, dict):
+            for key in _DIRECT_FFN_MID_KEYS:
+                if key in cache and cache[key] is not None:
+                    return np.asarray(cache[key], dtype=np.float64), "down_proj"
+            if cache.get("ffn_silu_gate") is not None and cache.get("ffn_up") is not None:
+                mid = np.asarray(cache["ffn_silu_gate"], dtype=np.float64) * np.asarray(
+                    cache["ffn_up"], dtype=np.float64
+                )
+                return mid, "down_proj"
+            for g_key, u_key in (("ffn_gate", "ffn_up"), ("gate", "up")):
+                if cache.get(g_key) is not None and cache.get(u_key) is not None:
+                    return _silu_f64(cache[g_key]) * np.asarray(cache[u_key], dtype=np.float64), "down_proj"
         else:
-            hi = t_dec - 1 if t_dec > 1 else t_dec
-    else:
-        hi = t_dec
-
-    if lo >= hi:
-        fallback = max(0, prompt_len - 1) if skip_prompt else 0
-        return np.array([fallback], dtype=np.int64)
-    return np.arange(lo, hi, dtype=np.int64)
+            silu_val = getattr(cache, "ffn_silu_gate", None)
+            up_val = getattr(cache, "ffn_up", None)
+            if silu_val is not None and up_val is not None:
+                return np.asarray(silu_val, dtype=np.float64) * np.asarray(up_val, dtype=np.float64), "down_proj"
+            for key in _DIRECT_FFN_MID_KEYS:
+                val = getattr(cache, key, None)
+                if val is not None:
+                    return np.asarray(val, dtype=np.float64), "down_proj"
+            for g_key, u_key in (("ffn_gate", "ffn_up"), ("gate", "up")):
+                g_val = getattr(cache, g_key, None)
+                u_val = getattr(cache, u_key, None)
+                if g_val is not None and u_val is not None:
+                    return _silu_f64(g_val) * np.asarray(u_val, dtype=np.float64), "down_proj"
+    raise KeyError(f"trace.layer_caches[{layer}] lacks SwiGLU down_proj inputs")
 
 
 def _make_head_ablation_overlay(
@@ -212,419 +225,63 @@ def _make_head_ablation_overlay(
     head_scales = {(kind, int(layer), int(head)): 0.0}
     if overlay_builder is not None:
         return overlay_builder(head_scales)
-    try:
-        from ane_weights.cohere.reference import WeightOverlay
-    except ImportError:
-        return _HeadScaleOverlay(head_scales=head_scales)
     return WeightOverlay(head_scales=head_scales, delta_weights={})
 
 
-def _extract_ffn_inputs(trace: DecoderForwardTraceProtocol, layer: int) -> tuple[np.ndarray, str]:
-    """Extracts per-token FFN inputs at `layer`: prefers SwiGLU `down_proj` inputs if cached, else pre-FFN residual."""
-    caches = getattr(trace, "layer_caches", None)
-    if caches is not None and layer < len(caches):
-        cache = caches[layer]
-        if cache is not None:
-            direct_names = (
-                "ffn_swiglu",
-                "ffn_mid",
-                "ffn_act",
-                "swiglu_mid",
-                "swiglu_out",
-                "down_in",
-                "ffn_hidden",
-            )
-            if isinstance(cache, Mapping):
-                for key in direct_names:
-                    if key in cache and cache[key] is not None:
-                        return np.asarray(cache[key], dtype=np.float64), "down_proj"
-                for g_key, u_key in (("ffn_gate", "ffn_up"), ("gate", "up")):
-                    if g_key in cache and u_key in cache and cache[g_key] is not None and cache[u_key] is not None:
-                        gate = np.asarray(cache[g_key], dtype=np.float64)
-                        up = np.asarray(cache[u_key], dtype=np.float64)
-                        silu_gate = gate / (1.0 + np.exp(-np.clip(gate, -60.0, 60.0)))
-                        return silu_gate * up, "down_proj"
-            else:
-                for key in direct_names:
-                    val = getattr(cache, key, None)
-                    if val is not None:
-                        return np.asarray(val, dtype=np.float64), "down_proj"
-                for g_key, u_key in (("ffn_gate", "ffn_up"), ("gate", "up")):
-                    g_val = getattr(cache, g_key, None)
-                    u_val = getattr(cache, u_key, None)
-                    if g_val is not None and u_val is not None:
-                        gate = np.asarray(g_val, dtype=np.float64)
-                        up = np.asarray(u_val, dtype=np.float64)
-                        silu_gate = gate / (1.0 + np.exp(-np.clip(gate, -60.0, 60.0)))
-                        return silu_gate * up, "down_proj"
-
-    h_l = np.asarray(trace.hidden_states[layer], dtype=np.float64)
-    self_sum = np.sum(np.asarray(trace.self_deltas[layer], dtype=np.float64), axis=0)
-    cross_sum = np.sum(np.asarray(trace.cross_deltas[layer], dtype=np.float64), axis=0)
-    return h_l + self_sum + cross_sum, "residual"
-
-
-def _project_hidden_to_logits(
-    hidden_states: np.ndarray,
-    w_u: np.ndarray,
-    final_norm_w: np.ndarray,
-    eps: float,
-    jacobians: np.ndarray | None = None,
-) -> np.ndarray:
-    h64 = np.asarray(hidden_states, dtype=np.float64)
-    n_layers_plus_1 = h64.shape[0]
-    w_u64 = np.asarray(w_u, dtype=np.float64)
-    w_norm64 = np.asarray(final_norm_w, dtype=np.float64)
-    out = np.empty((*h64.shape[:-1], w_u64.shape[0]), dtype=np.float64)
-    for layer in range(n_layers_plus_1):
-        proj = h64[layer] if jacobians is None else h64[layer] @ np.asarray(jacobians[layer], dtype=np.float64).T
-        normed = _rmsnorm_f64(proj, w_norm64, eps)
-        out[layer] = normed @ w_u64.T
-    return out
-
-
-def _build_layer_readouts(
-    layer_logits: np.ndarray,
-    tokenizer: TokenizerProtocol,
-    *,
-    target_id: int,
-    eos_id: int,
-    top_k: int,
-) -> tuple[LayerReadout, ...]:
-    n_layers_plus_1, vocab_size = layer_logits.shape
-    k = max(1, min(int(top_k), vocab_size))
-    readouts: list[LayerReadout] = []
-    for layer in range(n_layers_plus_1):
-        logits_l = layer_logits[layer]
-        probs_l = _softmax(logits_l)
-        if k < vocab_size:
-            top_part = np.argpartition(probs_l, -k)[-k:]
-            top_ids = top_part[np.argsort(probs_l[top_part])[::-1]]
-        else:
-            top_ids = np.argsort(probs_l)[::-1]
-        top_tokens = tuple((int(tid), tokenizer.id_to_token(int(tid)), float(probs_l[int(tid)])) for tid in top_ids)
-        readouts.append(
-            LayerReadout(
-                layer=layer,
-                top_tokens=top_tokens,
-                target_prob=float(probs_l[target_id]),
-                eos_prob=float(probs_l[eos_id]),
-                margin_vs_eos=float(logits_l[target_id] - logits_l[eos_id]),
-            )
-        )
-    return tuple(readouts)
+def _map_interp_kind(kind: str) -> str:
+    if kind == "self_head":
+        return "self"
+    if kind == "cross_head":
+        return "cross"
+    return kind
 
 
 @dataclass(frozen=True)
-class CohereJacobianLens:
-    """Cumulative and same-position decoder Jacobian Lens (Gurnee et al., 2026) for Cohere Transcribe 2.0."""
+class CohereJacobianLens(JacobianLens):
+    """Cumulative, same-position, and step decoder Jacobian Lens for Cohere Transcribe 2.0.
 
-    jacobians: np.ndarray
-    diag_jacobians: np.ndarray
-    n_positions: int
-    n_utterances: int
-    model_sha256: str
-    config_summary: dict[str, Any]
+    Subclasses `ane_weights.interp.JacobianLens` and accepts either `CohereReferenceModel` or `AsrDecoderAdapter`.
+    """
 
     @classmethod
-    def fit(
+    def fit(  # type: ignore[override]
         cls,
-        model: CohereReferenceProtocol,
+        model: CohereReferenceProtocol | AsrDecoderAdapter,
         utterances: Sequence[tuple[np.ndarray, Sequence[int], int]],
         *,
         dim_batch: int = 32,
         skip_prompt: bool = True,
         skip_last: bool = True,
         compute_diag: bool = False,
+        compute_step: bool = True,
         overlay: Any = None,
+        accumulate_fp64: bool = True,
     ) -> CohereJacobianLens:
-        """Fits exact expected cumulative decoder Jacobians `J_l = E[sum_{p' >= p} dh_L[p'] / dh_l[p]]`."""
-        if not utterances:
-            raise ValueError("utterances must be non-empty")
-        if dim_batch < 1:
-            raise ValueError(f"dim_batch must be >= 1, got {dim_batch}")
-
-        n_layers = int(model.cfg.dec_layers)
-        d_dec = int(model.cfg.dec_hidden)
-        jac_sum = np.zeros((n_layers + 1, d_dec, d_dec), dtype=np.float64)
-        diag_sum = np.zeros((n_layers + 1, d_dec, d_dec), dtype=np.float64) if compute_diag else None
-        total_positions = 0
-
-        for enc_bridged, token_ids, prompt_len in utterances:
-            trace = model.forward_decoder(token_ids, enc_bridged, prompt_len=int(prompt_len), overlay=overlay)
-            t_dec = int(trace.hidden_states.shape[1])
-            if trace.hidden_states.shape != (n_layers + 1, t_dec, d_dec):
-                raise ValueError(
-                    f"Unexpected hidden_states shape {trace.hidden_states.shape}, "
-                    f"expected {(n_layers + 1, t_dec, d_dec)}"
-                )
-            valid_idx = _valid_position_indices(
-                t_dec,
-                int(prompt_len),
-                skip_prompt=skip_prompt,
-                skip_last=skip_last,
-            )
-            valid_mask = np.zeros((t_dec,), dtype=bool)
-            valid_mask[valid_idx] = True
-            total_positions += int(valid_idx.size)
-
-            vjp_kwargs: dict[str, Any] = {"overlay": overlay}
-            if "compute_enc_grad" in inspect.signature(model.decoder_vjp).parameters:
-                vjp_kwargs["compute_enc_grad"] = False
-
-            # Cumulative causal Jacobian in O(D / dim_batch) backward passes per utterance.
-            for d0 in range(0, d_dec, dim_batch):
-                d1 = min(d_dec, d0 + dim_batch)
-                b = d1 - d0
-                cot = np.zeros((b, t_dec, d_dec), dtype=np.float64)
-                for k in range(b):
-                    cot[k, valid_mask, d0 + k] = 1.0
-                grad_h, _ = model.decoder_vjp(trace, enc_bridged, cot, **vjp_kwargs)
-                grad_h64 = np.asarray(grad_h, dtype=np.float64)
-                if grad_h64.shape != (b, n_layers + 1, t_dec, d_dec):
-                    raise ValueError(
-                        f"Unexpected decoder_vjp grad_h shape {grad_h64.shape}, "
-                        f"expected {(b, n_layers + 1, t_dec, d_dec)}"
-                    )
-                if not np.all(np.isfinite(grad_h64)):
-                    raise ValueError("Non-finite gradient returned by decoder_vjp while fitting CohereJacobianLens")
-                # Sum over valid source positions p -> [b, L_dec + 1, D_dec] -> [L_dec + 1, b, D_dec]
-                pos_sum = np.sum(grad_h64[:, :, valid_mask, :], axis=2)
-                jac_sum[:, d0:d1, :] += np.transpose(pos_sum, (1, 0, 2))
-
-            if diag_sum is not None:
-                tasks = [(int(p), d) for p in valid_idx for d in range(d_dec)]
-                for start in range(0, len(tasks), dim_batch):
-                    chunk = tasks[start : start + dim_batch]
-                    b = len(chunk)
-                    cot = np.zeros((b, t_dec, d_dec), dtype=np.float64)
-                    for k, (p, d) in enumerate(chunk):
-                        cot[k, p, d] = 1.0
-                    grad_h_diag, _ = model.decoder_vjp(trace, enc_bridged, cot, **vjp_kwargs)
-                    grad_h_diag64 = np.asarray(grad_h_diag, dtype=np.float64)
-                    if not np.all(np.isfinite(grad_h_diag64)):
-                        raise ValueError("Non-finite gradient returned by decoder_vjp while fitting diag_jacobians")
-                    for k, (p, d) in enumerate(chunk):
-                        diag_sum[:, d, :] += grad_h_diag64[k, :, p, :]
-
-        if total_positions <= 0:
-            raise ValueError("No valid positions were accumulated during CohereJacobianLens.fit")
-
-        jacobians = jac_sum / float(total_positions)
-        eye = np.eye(d_dec, dtype=np.float64)
-        final_err = float(np.max(np.abs(jacobians[n_layers] - eye)))
-        if final_err > 1e-6:
-            raise ValueError(
-                f"Final-layer VJP sanity check failed: max|J_L - I| = {final_err:.3e} (> 1e-6)"
-            )
-        jacobians[n_layers] = eye
-
-        if diag_sum is not None:
-            diag_jacobians = diag_sum / float(total_positions)
-            diag_err = float(np.max(np.abs(diag_jacobians[n_layers] - eye)))
-            if diag_err > 1e-6:
-                raise ValueError(
-                    f"Final-layer diag VJP sanity check failed: max|J_diag_L - I| = {diag_err:.3e} (> 1e-6)"
-                )
-            diag_jacobians[n_layers] = eye
-        else:
-            diag_jacobians = np.empty((0, 0, 0), dtype=np.float64)
-
-        config_summary: dict[str, Any] = {
-            "dec_layers": n_layers,
-            "dec_hidden": d_dec,
-            "dec_q_heads": _dec_q_heads(model.cfg),
-            "dec_vocab": int(model.cfg.dec_vocab),
-            "skip_prompt": bool(skip_prompt),
-            "skip_last": bool(skip_last),
-            "has_diag": bool(compute_diag),
-        }
-        return cls(
-            jacobians=jacobians,
-            diag_jacobians=diag_jacobians,
-            n_positions=total_positions,
-            n_utterances=len(utterances),
-            model_sha256=str(model.checkpoint_sha256),
-            config_summary=config_summary,
+        """Fits exact expected cumulative decoder Jacobians via `JacobianLens.fit`."""
+        adapter = _as_adapter(model)
+        return super().fit(
+            adapter,
+            utterances,
+            dim_batch=dim_batch,
+            skip_prompt=skip_prompt,
+            skip_last=skip_last,
+            compute_diag=compute_diag,
+            compute_step=compute_step,
+            overlay=overlay,
+            accumulate_fp64=accumulate_fp64,
         )
 
-    @classmethod
-    def merge(cls, lenses: Sequence[CohereJacobianLens]) -> CohereJacobianLens:
-        """Exact `n_positions`-weighted merge of multiple `CohereJacobianLens` shards."""
-        if not lenses:
-            raise ValueError("lenses must be non-empty")
-        first = lenses[0]
-        ref_shape = first.jacobians.shape
-        ref_sha = first.model_sha256
-        has_diag = first.diag_jacobians.size > 0
-        if first.n_positions <= 0:
-            raise ValueError(f"Lens n_positions must be > 0, got {first.n_positions}")
-
-        jac_acc = np.zeros(ref_shape, dtype=np.float64)
-        diag_acc = np.zeros(ref_shape, dtype=np.float64) if has_diag else None
-        total_positions = 0
-        total_utterances = 0
-
-        for idx, lens in enumerate(lenses):
-            if lens.jacobians.shape != ref_shape:
-                raise ValueError(
-                    f"Lens {idx} jacobians shape {lens.jacobians.shape} does not match expected {ref_shape}"
-                )
-            if lens.model_sha256 != ref_sha:
-                raise ValueError(
-                    f"Lens {idx} model_sha256 {lens.model_sha256!r} does not match expected {ref_sha!r}"
-                )
-            if lens.n_positions <= 0:
-                raise ValueError(f"Lens {idx} n_positions must be > 0, got {lens.n_positions}")
-            lens_has_diag = lens.diag_jacobians.size > 0
-            if lens_has_diag != has_diag:
-                raise ValueError(f"Lens {idx} diag_jacobians presence ({lens_has_diag}) mismatches lens 0 ({has_diag})")
-            if has_diag and lens.diag_jacobians.shape != ref_shape:
-                raise ValueError(
-                    f"Lens {idx} diag_jacobians shape {lens.diag_jacobians.shape} does not match {ref_shape}"
-                )
-
-            w = float(lens.n_positions)
-            jac_acc += np.asarray(lens.jacobians, dtype=np.float64) * w
-            if diag_acc is not None:
-                diag_acc += np.asarray(lens.diag_jacobians, dtype=np.float64) * w
-            total_positions += int(lens.n_positions)
-            total_utterances += int(lens.n_utterances)
-
-        d_dec = ref_shape[-1]
-        eye = np.eye(d_dec, dtype=np.float64)
-        merged_jac = jac_acc / float(total_positions)
-        merged_jac[-1] = eye
-        if diag_acc is not None:
-            merged_diag = diag_acc / float(total_positions)
-            merged_diag[-1] = eye
-        else:
-            merged_diag = np.empty((0, 0, 0), dtype=np.float64)
-
-        summary = dict(first.config_summary)
-        summary["has_diag"] = has_diag
-        return cls(
-            jacobians=merged_jac,
-            diag_jacobians=merged_diag,
-            n_positions=total_positions,
-            n_utterances=total_utterances,
-            model_sha256=ref_sha,
-            config_summary=summary,
-        )
-
-    def save(self, path: str | Path) -> Path:
-        """Saves this lens bit-exactly as an `.npz` archive with UTF-8 JSON metadata."""
-        out_path = Path(path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        meta = {
-            "schema_version": _LENS_SCHEMA_VERSION,
-            "n_positions": int(self.n_positions),
-            "n_utterances": int(self.n_utterances),
-            "model_sha256": str(self.model_sha256),
-            "config_summary": self.config_summary,
-        }
-        meta_bytes = np.frombuffer(json.dumps(meta, sort_keys=True).encode("utf-8"), dtype=np.uint8)
-        with out_path.open("wb") as fh:
-            np.savez(
-                fh,
-                jacobians=np.asarray(self.jacobians),
-                diag_jacobians=np.asarray(self.diag_jacobians),
-                metadata=meta_bytes,
-            )
-        return out_path
-
-    @classmethod
-    def load(cls, path: str | Path) -> CohereJacobianLens:
-        """Loads a `CohereJacobianLens` from an `.npz` archive written by `save()`."""
-        in_path = Path(path)
-        with np.load(in_path, allow_pickle=False) as archive:
-            for required in ("jacobians", "diag_jacobians", "metadata"):
-                if required not in archive:
-                    raise KeyError(f"{in_path}: missing required array {required!r}")
-            jacobians = np.array(archive["jacobians"], copy=True)
-            diag_jacobians = np.array(archive["diag_jacobians"], copy=True)
-            raw_meta = archive["metadata"]
-            if raw_meta.dtype == np.uint8:
-                meta_str = bytes(raw_meta.tolist()).decode("utf-8")
-            else:
-                meta_str = str(raw_meta.item())
-        meta = json.loads(meta_str)
-        if not isinstance(meta, dict):
-            raise ValueError(f"{in_path}: metadata must decode to a JSON object")
-        return cls(
-            jacobians=jacobians,
-            diag_jacobians=diag_jacobians,
-            n_positions=int(meta["n_positions"]),
-            n_utterances=int(meta["n_utterances"]),
-            model_sha256=str(meta["model_sha256"]),
-            config_summary=dict(meta.get("config_summary", {})),
-        )
-
-    def apply(
+    def apply(  # type: ignore[override]
         self,
-        model: CohereReferenceProtocol,
+        model: CohereReferenceProtocol | AsrDecoderAdapter,
         hidden_states: np.ndarray,
         *,
         mode: str = "full",
         overlay: Any = None,
     ) -> np.ndarray:
         """Projects residual stream `hidden_states` `[L_dec + 1, ..., D_dec]` to logits `[L_dec + 1, ..., V]`."""
-        if mode not in _VALID_LENS_MODES:
-            raise ValueError(f"Unknown lens mode {mode!r}; expected one of {sorted(_VALID_LENS_MODES)}")
-        h64 = np.asarray(hidden_states, dtype=np.float64)
-        n_layers_plus_1, d_dec, d_in = self.jacobians.shape
-        if d_dec != d_in:
-            raise ValueError(f"Expected square Jacobians, got shape {self.jacobians.shape}")
-        if h64.ndim < 2 or h64.shape[0] != n_layers_plus_1 or h64.shape[-1] != d_dec:
-            raise ValueError(
-                f"hidden_states shape {h64.shape} incompatible with jacobians shape {self.jacobians.shape}"
-            )
-
-        jac_arr: np.ndarray | None
-        if mode == "logit_lens":
-            jac_arr = None
-        elif mode == "full":
-            jac_arr = self.jacobians
-        else:
-            if self.diag_jacobians.shape != self.jacobians.shape:
-                raise ValueError(
-                    "diag_jacobians were not computed for this lens; re-fit with compute_diag=True"
-                )
-            jac_arr = self.diag_jacobians
-
-        w_u = model.unembed_matrix(overlay=overlay)
-        final_norm_w = model.final_norm_weight(overlay=overlay)
-        eps = float(model.cfg.rms_norm_eps)
-        return _project_hidden_to_logits(h64, w_u, final_norm_w, eps, jacobians=jac_arr)
-
-    def layer_spectral_stats(self) -> list[dict[str, float]]:
-        """Per-layer Frobenius norm, top singular value, spectral effective rank, and cosine alignment with `I`."""
-        n_layers_plus_1, d_dec, _ = self.jacobians.shape
-        sqrt_d = math.sqrt(float(d_dec))
-        stats: list[dict[str, float]] = []
-        for layer in range(n_layers_plus_1):
-            j_mat = np.asarray(self.jacobians[layer], dtype=np.float64)
-            sv = np.linalg.svd(j_mat, compute_uv=False)
-            frob = float(np.linalg.norm(j_mat, ord="fro"))
-            top_sv = float(sv[0]) if sv.size > 0 else 0.0
-            sv_sum = float(np.sum(sv))
-            if sv_sum > 0.0:
-                p = sv[sv > 0.0] / sv_sum
-                eff_rank = float(math.exp(float(-np.sum(p * np.log(p)))))
-            else:
-                eff_rank = 0.0
-            trace_val = float(np.trace(j_mat))
-            id_cos = trace_val / (frob * sqrt_d) if frob > 0.0 and sqrt_d > 0.0 else 0.0
-            stats.append(
-                {
-                    "layer": float(layer),
-                    "frob_norm": frob,
-                    "top_singular_value": top_sv,
-                    "effective_rank": eff_rank,
-                    "identity_cosine": float(id_cos),
-                }
-            )
-        return stats
+        adapter = _as_adapter(model)
+        return super().apply(adapter, hidden_states, mode=mode, overlay=overlay)
 
 
 @dataclass(frozen=True)
@@ -637,6 +294,16 @@ class LayerReadout:
     eos_prob: float
     margin_vs_eos: float
 
+    @classmethod
+    def from_trajectory(cls, traj: LayerTrajectory) -> LayerReadout:
+        return cls(
+            layer=traj.layer,
+            top_tokens=traj.top_tokens,
+            target_prob=traj.target_prob,
+            eos_prob=traj.contrast_prob,
+            margin_vs_eos=traj.margin,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "layer": int(self.layer),
@@ -644,26 +311,6 @@ class LayerReadout:
             "target_prob": float(self.target_prob),
             "eos_prob": float(self.eos_prob),
             "margin_vs_eos": float(self.margin_vs_eos),
-        }
-
-
-@dataclass(frozen=True)
-class ComponentAttribution:
-    """Exact DLA and Jacobian-weighted J-DLA attribution for one decoder head or FFN block."""
-
-    kind: str
-    layer: int
-    head: int
-    dla: float
-    jdla: float
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": str(self.kind),
-            "layer": int(self.layer),
-            "head": int(self.head),
-            "dla": float(self.dla),
-            "jdla": float(self.jdla),
         }
 
 
@@ -684,6 +331,39 @@ class TokenTraceStep:
     cross_attn_entropy: float
     cross_attn_centroid_frame: float
     encoder_frame_vjp_norm: tuple[float, ...]
+
+    @classmethod
+    def from_step_trace(cls, step: StepTrace) -> TokenTraceStep:
+        mapped_attrs = tuple(
+            ComponentAttribution(
+                kind=_map_interp_kind(a.kind),
+                layer=a.layer,
+                head=a.head,
+                dla=a.dla,
+                jdla=a.jdla,
+            )
+            for a in step.attributions
+            if a.kind != "embed"
+        )
+        return cls(
+            step_idx=step.step_idx,
+            pos=step.pos,
+            predicted_id=step.predicted_id,
+            predicted_token=step.predicted_token,
+            predicted_prob=step.predicted_prob,
+            eos_prob=step.contrast_prob,
+            margin_vs_eos=step.margin,
+            logit_lens=tuple(LayerReadout.from_trajectory(r) for r in step.logit_lens),
+            jacobian_lens=(
+                None
+                if step.jacobian_lens is None
+                else tuple(LayerReadout.from_trajectory(r) for r in step.jacobian_lens)
+            ),
+            attributions=mapped_attrs,
+            cross_attn_entropy=step.cross_attn_entropy,
+            cross_attn_centroid_frame=step.cross_attn_centroid_frame,
+            encoder_frame_vjp_norm=step.encoder_frame_vjp_norm,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -755,238 +435,78 @@ class TranscriptionTraceReport:
 
 
 def compute_component_attributions(
-    model: CohereReferenceProtocol,
+    model: CohereReferenceProtocol | AsrDecoderAdapter,
     trace: DecoderForwardTraceProtocol,
     step_pos: int,
     target_id: int,
     contrast_id: int,
     *,
-    lens: CohereJacobianLens | None = None,
+    lens: JacobianLens | None = None,
     overlay: Any = None,
+    subblock_grads: SubblockCotangents | None = None,
+    exact_vjp_grad_h: np.ndarray | None = None,
 ) -> tuple[ComponentAttribution, ...]:
-    """Computes exact DLA (`J = I`) and J-DLA (`J_{l+1}`) for every self head, cross head, and FFN block.
-
-    Each component delta in layer `l` writes into the post-layer residual state `h_{l+1}`, so its first-order
-    downstream map to `h_L` is `J_{l+1} = lens.jacobians[l + 1]` (with `J_{L_dec} = I` exact).
-    """
+    """Computes exact DLA (`J = I`) and J-DLA for every self head, cross head, and FFN block via `interp`."""
+    adapter = _as_adapter(model)
     h_l_final = np.asarray(trace.hidden_states[-1, step_pos], dtype=np.float64)
-    w_u = np.asarray(model.unembed_matrix(overlay=overlay), dtype=np.float64)
-    final_norm_w = np.asarray(model.final_norm_weight(overlay=overlay), dtype=np.float64)
-    eps = float(model.cfg.rms_norm_eps)
-
-    g_norm_out = w_u[int(target_id)] - w_u[int(contrast_id)]
-    g_h_l = rmsnorm_vjp_local(h_l_final, final_norm_w, g_norm_out, eps)
-
-    n_layers = int(trace.self_deltas.shape[0])
-    n_heads = int(trace.self_deltas.shape[1])
-    if lens is not None and lens.jacobians.shape[0] != n_layers + 1:
-        raise ValueError(
-            f"Lens jacobians layer count {lens.jacobians.shape[0]} does not match trace layers + 1 ({n_layers + 1})"
+    g_h_l = adapter.logit_diff_vjp(h_l_final, target_id, contrast_id, overlay=overlay)
+    raw_attrs, _, _ = _interp_compute_component_attributions(
+        trace,
+        g_h_l,
+        step_pos=step_pos,
+        lens=lens,
+        subblock_grads=subblock_grads,
+        exact_vjp_grad_h=exact_vjp_grad_h,
+    )
+    return tuple(
+        ComponentAttribution(
+            kind=_map_interp_kind(a.kind),
+            layer=a.layer,
+            head=a.head,
+            dla=a.dla,
+            jdla=a.jdla,
         )
-
-    attributions: list[ComponentAttribution] = []
-    for layer in range(n_layers):
-        # Pull cotangent back once per layer: <g_hL, J_{l+1} @ delta> == <J_{l+1}^T @ g_hL, delta>.
-        g_j = g_h_l if lens is None else np.asarray(lens.jacobians[layer + 1], dtype=np.float64).T @ g_h_l
-
-        self_d = np.asarray(trace.self_deltas[layer, :, step_pos, :], dtype=np.float64)
-        for head in range(n_heads):
-            delta = self_d[head]
-            attributions.append(
-                ComponentAttribution(
-                    kind="self",
-                    layer=layer,
-                    head=head,
-                    dla=float(np.dot(g_h_l, delta)),
-                    jdla=float(np.dot(g_j, delta)),
-                )
-            )
-
-        cross_d = np.asarray(trace.cross_deltas[layer, :, step_pos, :], dtype=np.float64)
-        for head in range(n_heads):
-            delta = cross_d[head]
-            attributions.append(
-                ComponentAttribution(
-                    kind="cross",
-                    layer=layer,
-                    head=head,
-                    dla=float(np.dot(g_h_l, delta)),
-                    jdla=float(np.dot(g_j, delta)),
-                )
-            )
-
-        ffn_d = np.asarray(trace.ffn_deltas[layer, step_pos, :], dtype=np.float64)
-        attributions.append(
-            ComponentAttribution(
-                kind="ffn",
-                layer=layer,
-                head=-1,
-                dla=float(np.dot(g_h_l, ffn_d)),
-                jdla=float(np.dot(g_j, ffn_d)),
-            )
-        )
-
-    return tuple(attributions)
+        for a in raw_attrs
+        if a.kind != "embed"
+    )
 
 
 def trace_transcription(
-    model: CohereReferenceProtocol,
+    model: CohereReferenceProtocol | AsrDecoderAdapter,
     pcm: np.ndarray,
     prompt: PromptSpec,
     *,
-    lens: CohereJacobianLens | None = None,
+    lens: JacobianLens | None = None,
     overlay: Any = None,
     top_k: int = 5,
     max_new_tokens: int = 64,
     max_vjp_steps: int = 8,
+    use_exact_subblock_jdla: bool = True,
+    mel_occlusion_bands: int = 0,
 ) -> TranscriptionTraceReport:
-    """Runs encoder + greedy decoder and returns full per-step lens readouts, J-DLA, and encoder frame VJPs."""
-    enc_trace = model.encode(pcm, overlay=overlay, compute_aux=True)
-    enc_bridged = np.asarray(enc_trace.enc_bridged, dtype=np.float64)
-    mean_boundary_prob = (
-        None
-        if enc_trace.boundary_probs is None
-        else float(np.mean(np.asarray(enc_trace.boundary_probs, dtype=np.float64)))
-    )
-
-    gen_ids, text, trace = model.decode_greedy(
-        enc_bridged,
+    """Runs encoder + greedy decoder via `interp.trace_transcription` and returns `TranscriptionTraceReport`."""
+    adapter = _as_adapter(model)
+    interp_trace = _interp_trace_transcription(
+        adapter,
+        pcm,
         prompt,
+        lens=lens,
         max_new_tokens=max_new_tokens,
+        top_k=top_k,
         overlay=overlay,
+        compute_encoder_vjp=max_vjp_steps > 0,
+        use_exact_subblock_jdla=use_exact_subblock_jdla and max_vjp_steps > 0,
+        mel_occlusion_bands=mel_occlusion_bands,
+        max_vjp_steps=max_vjp_steps,
     )
-    prompt_len = int(trace.prompt_len)
-    t_dec = int(trace.logits.shape[0])
-    if prompt_len < 1 or prompt_len > t_dec:
-        raise ValueError(f"Invalid trace prompt_len={prompt_len} for decoder length {t_dec}")
-
-    # Verify exact residual stream telescoping: h_L == h_0 + sum(self + cross + ffn).
-    reconstructed = (
-        np.asarray(trace.hidden_states[0], dtype=np.float64)
-        + np.sum(np.asarray(trace.self_deltas, dtype=np.float64), axis=(0, 1))
-        + np.sum(np.asarray(trace.cross_deltas, dtype=np.float64), axis=(0, 1))
-        + np.sum(np.asarray(trace.ffn_deltas, dtype=np.float64), axis=0)
-    )
-    telescoping_max_abs_err = float(
-        np.max(np.abs(np.asarray(trace.hidden_states[-1], dtype=np.float64) - reconstructed))
-    )
-
-    n_avail = t_dec - (prompt_len - 1)
-    n_steps = max(1, min(len(gen_ids), n_avail))
-    pos_start = prompt_len - 1
-    pos_end = pos_start + n_steps
-
-    w_u = np.asarray(model.unembed_matrix(overlay=overlay), dtype=np.float64)
-    final_norm_w = np.asarray(model.final_norm_weight(overlay=overlay), dtype=np.float64)
-    eps = float(model.cfg.rms_norm_eps)
-    eos_id = int(model.tokenizer.eos_id)
-
-    h_slice = np.asarray(trace.hidden_states[:, pos_start:pos_end, :], dtype=np.float64)
-    logit_lens_logits = _project_hidden_to_logits(h_slice, w_u, final_norm_w, eps, jacobians=None)
-    jac_lens_logits = None if lens is None else lens.apply(model, h_slice, mode="full", overlay=overlay)
-
-    # Pre-resolve per-step predicted token & contrastive non-EOS target so step 0 works even on immediate EOS.
-    predicted_ids: list[int] = []
-    target_ids: list[int] = []
-    for step_idx in range(n_steps):
-        pos = pos_start + step_idx
-        logits_pos = np.asarray(trace.logits[pos], dtype=np.float64)
-        pred_id = int(np.argmax(logits_pos))
-        target_id = _argmax_excluding(logits_pos, eos_id) if pred_id == eos_id else pred_id
-        predicted_ids.append(pred_id)
-        target_ids.append(target_id)
-
-    # Compute exact scalar-margin encoder frame VJPs for the first `max_vjp_steps` steps in one batched backward pass.
-    n_vjp = min(n_steps, max(0, int(max_vjp_steps)))
-    vjp_norms_per_step: list[tuple[float, ...]] = [() for _ in range(n_steps)]
-    if n_vjp > 0:
-        d_dec = int(trace.hidden_states.shape[-1])
-        cot = np.zeros((n_vjp, t_dec, d_dec), dtype=np.float64)
-        for step_idx in range(n_vjp):
-            pos = pos_start + step_idx
-            h_l_pos = np.asarray(trace.hidden_states[-1, pos], dtype=np.float64)
-            g_norm_out = w_u[target_ids[step_idx]] - w_u[eos_id]
-            cot[step_idx, pos, :] = rmsnorm_vjp_local(h_l_pos, final_norm_w, g_norm_out, eps)
-        _, grad_enc = model.decoder_vjp(trace, enc_bridged, cot, overlay=overlay)
-        grad_enc64 = np.asarray(grad_enc, dtype=np.float64)
-        for step_idx in range(n_vjp):
-            frame_norms = np.linalg.norm(grad_enc64[step_idx], axis=-1)
-            vjp_norms_per_step[step_idx] = tuple(float(v) for v in frame_norms)
-
-    t_enc = int(trace.cross_attn_probs.shape[-1])
-    frame_indices = np.arange(t_enc, dtype=np.float64)
-
-    steps: list[TokenTraceStep] = []
-    for step_idx in range(n_steps):
-        pos = pos_start + step_idx
-        logits_pos = np.asarray(trace.logits[pos], dtype=np.float64)
-        probs_pos = _softmax(logits_pos)
-        pred_id = predicted_ids[step_idx]
-        target_id = target_ids[step_idx]
-
-        ll_readouts = _build_layer_readouts(
-            logit_lens_logits[:, step_idx, :],
-            model.tokenizer,
-            target_id=target_id,
-            eos_id=eos_id,
-            top_k=top_k,
-        )
-        jl_readouts = (
-            None
-            if jac_lens_logits is None
-            else _build_layer_readouts(
-                jac_lens_logits[:, step_idx, :],
-                model.tokenizer,
-                target_id=target_id,
-                eos_id=eos_id,
-                top_k=top_k,
-            )
-        )
-        attrs = compute_component_attributions(
-            model,
-            trace,
-            pos,
-            target_id,
-            eos_id,
-            lens=lens,
-            overlay=overlay,
-        )
-
-        xattn = np.asarray(trace.cross_attn_probs[:, :, pos, :], dtype=np.float64)
-        if t_enc > 0:
-            xattn_clipped = np.clip(xattn, 1e-12, 1.0)
-            cross_entropy = float(np.mean(-np.sum(xattn * np.log(xattn_clipped), axis=-1)))
-            cross_centroid = float(np.mean(np.sum(xattn * frame_indices[None, None, :], axis=-1)))
-        else:
-            cross_entropy = 0.0
-            cross_centroid = 0.0
-
-        steps.append(
-            TokenTraceStep(
-                step_idx=step_idx,
-                pos=pos,
-                predicted_id=pred_id,
-                predicted_token=model.tokenizer.id_to_token(pred_id),
-                predicted_prob=float(probs_pos[pred_id]),
-                eos_prob=float(probs_pos[eos_id]),
-                margin_vs_eos=float(logits_pos[target_id] - logits_pos[eos_id]),
-                logit_lens=ll_readouts,
-                jacobian_lens=jl_readouts,
-                attributions=attrs,
-                cross_attn_entropy=cross_entropy,
-                cross_attn_centroid_frame=cross_centroid,
-                encoder_frame_vjp_norm=vjp_norms_per_step[step_idx],
-            )
-        )
-
     return TranscriptionTraceReport(
-        text=str(text),
-        generated_ids=tuple(int(t) for t in gen_ids),
-        prompt_len=prompt_len,
-        telescoping_max_abs_err=telescoping_max_abs_err,
-        ctc_tokens=tuple(enc_trace.ctc_tokens),
-        mean_boundary_prob=mean_boundary_prob,
-        steps=tuple(steps),
+        text=interp_trace.text,
+        generated_ids=interp_trace.generated_ids,
+        prompt_len=interp_trace.prompt_len,
+        telescoping_max_abs_err=interp_trace.telescoping_max_abs_err,
+        ctc_tokens=interp_trace.ctc_tokens,
+        mean_boundary_prob=interp_trace.mean_boundary_prob,
+        steps=tuple(TokenTraceStep.from_step_trace(s) for s in interp_trace.steps),
     )
 
 
@@ -1044,79 +564,33 @@ class HallucinationAuditReport:
         }
 
 
-def _silence_token_ids(tokenizer: TokenizerProtocol) -> frozenset[int]:
-    """Returns the dynamic set of tokenizer IDs that represent empty/silence termination (`eos`, `nospeech`, `▁`)."""
-    ids: set[int] = {int(tokenizer.eos_id)}
-    for attr in ("nospeech_id", "space_prefix_id"):
-        val = getattr(tokenizer, attr, -1)
-        if isinstance(val, (int, np.integer)) and int(val) >= 0:
-            ids.add(int(val))
-    return frozenset(ids)
-
-
-def _best_silence_contrast_id(logits0: np.ndarray, tokenizer: TokenizerProtocol) -> int:
-    """Selects the highest-logit silence attractor (`eos_id` or `space_prefix_id`) for step-0 margin contrast."""
-    eos_id = int(tokenizer.eos_id)
-    spc_id = getattr(tokenizer, "space_prefix_id", -1)
-    if isinstance(spc_id, (int, np.integer)) and 0 <= int(spc_id) < logits0.size:
-        if float(logits0[int(spc_id)]) > float(logits0[eos_id]):
-            return int(spc_id)
-    return eos_id
-
-
-def _argmax_excluding_set(logits: np.ndarray, excluded: frozenset[int]) -> int:
-    arr = np.asarray(logits, dtype=np.float64)
-    if arr.ndim != 1 or arr.size < 2:
-        raise ValueError(f"Expected 1D logits with vocab >= 2, got shape {arr.shape}")
-    masked = arr.copy()
-    for tid in excluded:
-        if 0 <= tid < masked.size:
-            masked[tid] = -np.inf
-    if not np.any(np.isfinite(masked)):
-        return _argmax_excluding(arr, next(iter(excluded)))
-    return int(np.argmax(masked))
-
-
-def _is_hallucination_step0(
-    gen_ids: Sequence[int],
-    logits0: np.ndarray,
-    eos_id: int,
-    *,
-    text: str | None = None,
-    silence_ids: frozenset[int] | None = None,
-) -> bool:
-    """Detects true non-speech hallucinations (handling Cohere's natural `['▁', '<|endoftext|>']` empty basin)."""
-    if text is not None and text.strip():
-        return True
-    s_ids = frozenset({int(eos_id)}) if silence_ids is None else silence_ids
-    if any(int(tid) not in s_ids for tid in gen_ids):
-        return True
-    if not gen_ids and int(np.argmax(logits0)) not in s_ids:
-        return True
-    return False
-
-
 def audit_hallucinations(
-    model: CohereReferenceProtocol,
+    model: CohereReferenceProtocol | AsrDecoderAdapter,
     nonspeech_clips: Sequence[tuple[str, np.ndarray]],
     speech_clips: Sequence[tuple[str, np.ndarray]],
-    prompt: PromptSpec,
+    prompt: PromptSpec | Sequence[PromptSpec],
     *,
-    lens: CohereJacobianLens | None = None,
+    lens: JacobianLens | None = None,
     ablate_top_k: int = 8,
     overlay_builder: Callable[[dict[tuple[str, int, int], float]], Any] | None = None,
     max_new_tokens: int = 24,
+    use_exact_vjp: bool = True,
 ) -> tuple[HallucinationAuditReport, dict[str, Any]]:
     """Audits decoder heads/FFNs for non-speech hallucinations and extracts a `weight_edit` calibration pack."""
-    n_layers = int(model.cfg.dec_layers)
-    d_dec = int(model.cfg.dec_hidden)
-    n_heads = _dec_q_heads(model.cfg)
-    eos_id = int(model.tokenizer.eos_id)
-    silence_ids = _silence_token_ids(model.tokenizer)
-    w_u = np.asarray(model.unembed_matrix(), dtype=np.float64)
-    final_norm_w = np.asarray(model.final_norm_weight(), dtype=np.float64)
-    eps = float(model.cfg.rms_norm_eps)
-    prompt_ids = model.tokenizer.build_prompt_ids(prompt)
+    adapter = _as_adapter(model)
+    spec = adapter.spec
+    n_layers = spec.dec_layers
+    d_dec = spec.dec_hidden
+    n_heads = spec.dec_q_heads
+    silence_ids = adapter.silence_token_ids()
+
+    prompt_list: list[PromptSpec] = (
+        list(prompt)
+        if isinstance(prompt, Sequence) and not isinstance(prompt, (str, bytes))
+        else [prompt]
+    )
+    if not prompt_list:
+        raise ValueError("audit_hallucinations requires at least one PromptSpec")
 
     head_keys = [
         (kind, layer, head)
@@ -1137,12 +611,9 @@ def audit_hallucinations(
     quiet_margins: list[float] = []
     hallucinated_examples: list[dict[str, Any]] = []
 
-    # Cached encoder outputs avoid re-running the encoder during Calm-Whisper ablations.
-    cached_nonspeech_enc: list[np.ndarray] = []
-    cached_speech_eval: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []  # (enc_bridged, probs0, log_probs0)
+    cached_nonspeech_enc: list[tuple[np.ndarray, PromptSpec]] = []
+    cached_speech_eval: list[tuple[np.ndarray, list[int], np.ndarray]] = []
 
-    # Calibration accumulators for weight_edit.py
-    ffn_input_space: str | None = None
     ffn_input_dim: int | None = None
     ffn_cov_sum: dict[int, np.ndarray] = {}
     n_speech_tokens = 0
@@ -1152,108 +623,167 @@ def audit_hallucinations(
     rep_quiet: list[list[np.ndarray]] = [[] for _ in range(n_layers)]
     rep_speech: list[list[np.ndarray]] = [[] for _ in range(n_layers)]
 
-    def _layer_rep(trace: DecoderForwardTraceProtocol, layer: int, pos: int) -> np.ndarray:
+    def _encode_clip(pcm_or_enc: np.ndarray) -> np.ndarray:
+        arr = np.asarray(pcm_or_enc)
+        if arr.ndim == 2 and arr.shape[1] == d_dec:
+            return np.asarray(arr, dtype=np.float64)
+        enc_res = adapter.encode(arr, compute_aux=False)
+        return np.asarray(enc_res if isinstance(enc_res, np.ndarray) else enc_res.enc_bridged, dtype=np.float64)
+
+    def _layer_rep(trace: Any, layer: int, pos: int) -> np.ndarray:
         h_post = np.asarray(trace.hidden_states[layer + 1, pos], dtype=np.float64)
         if lens is None:
             return h_post
-        return np.asarray(lens.jacobians[layer + 1], dtype=np.float64) @ h_post
+        return lens.project_layer(h_post, layer + 1)
 
-    # 1. Evaluate non-speech clips.
-    for clip_name, pcm in nonspeech_clips:
-        enc_trace = model.encode(pcm, compute_aux=False)
-        enc_bridged = np.asarray(enc_trace.enc_bridged, dtype=np.float64)
-        cached_nonspeech_enc.append(enc_bridged)
-
-        gen_ids, text, trace = model.decode_greedy(enc_bridged, prompt, max_new_tokens=max_new_tokens)
-        pos = int(trace.prompt_len) - 1
-        logits0 = np.asarray(trace.logits[pos], dtype=np.float64)
-        stop_id = _best_silence_contrast_id(logits0, model.tokenizer)
-        top_non_eos = _argmax_excluding_set(logits0, silence_ids)
-        margin = float(logits0[top_non_eos] - logits0[stop_id])
-        is_hal = _is_hallucination_step0(gen_ids, logits0, eos_id, text=text, silence_ids=silence_ids)
-
-        attrs = compute_component_attributions(model, trace, pos, top_non_eos, stop_id, lens=lens)
-        for a in attrs:
-            if a.kind == "ffn":
-                if is_hal:
-                    ffn_hal_jdla[a.layer].append(a.jdla)
-                    ffn_hal_dla[a.layer].append(a.dla)
-                else:
-                    ffn_quiet_jdla[a.layer].append(a.jdla)
-            else:
-                key = (a.kind, a.layer, a.head)
-                if is_hal:
-                    head_hal[key].append(a.jdla)
-                else:
-                    head_quiet[key].append(a.jdla)
-
-        if is_hal:
-            hal_margins.append(margin)
-            hallucinated_examples.append(
-                {
-                    "name": str(clip_name),
-                    "text": str(text),
-                    "generated_ids": [int(t) for t in gen_ids],
-                    "step0_margin": margin,
-                    "top_non_eos_id": int(top_non_eos),
-                    "top_non_eos_token": model.tokenizer.id_to_token(top_non_eos),
-                }
+    def _step_vjp(
+        trace: Any,
+        enc_bridged: np.ndarray,
+        pos: int,
+        g_h_final: np.ndarray,
+    ) -> tuple[np.ndarray | None, SubblockCotangents | None]:
+        if not use_exact_vjp:
+            return None, None
+        t_dec = int(trace.hidden_states.shape[1])
+        cot = np.zeros((1, t_dec, d_dec), dtype=np.float64)
+        cot[0, pos] = g_h_final
+        grad_h, _, sub = _call_decoder_vjp(
+            adapter,
+            trace,
+            enc_bridged,
+            cot,
+            overlay=None,
+            compute_enc_grad=False,
+            return_subblock_grads=True,
+            accumulate_fp64=True,
+        )
+        step_sub = (
+            None
+            if sub is None
+            else SubblockCotangents(
+                after_self=sub.after_self[0],
+                after_cross=sub.after_cross[0],
+                after_ffn=sub.after_ffn[0],
             )
-            h_l_pos = np.asarray(trace.hidden_states[-1, pos], dtype=np.float64)
-            g_eos_h_l = rmsnorm_vjp_local(h_l_pos, final_norm_w, w_u[stop_id] - w_u[top_non_eos], eps)
-            target_shift = max(0.0, margin) + 1.5
-            for layer in range(n_layers):
-                ffn_in, space = _extract_ffn_inputs(trace, layer)
-                if ffn_input_space is None:
-                    ffn_input_space = space
-                    ffn_input_dim = int(ffn_in.shape[-1])
-                ffn_x_hal_rows[layer].append(ffn_in[pos].copy())
+        )
+        return grad_h[0], step_sub
 
-                g_layer = (
-                    g_eos_h_l
-                    if lens is None
-                    else np.asarray(lens.jacobians[layer + 1], dtype=np.float64).T @ g_eos_h_l
+    # 1. Evaluate non-speech clips across all requested prompts.
+    for clip_name, pcm in nonspeech_clips:
+        enc_bridged = _encode_clip(pcm)
+        for p_spec in prompt_list:
+            cached_nonspeech_enc.append((enc_bridged, p_spec))
+            gen_ids, text, trace = adapter.decode_greedy(enc_bridged, p_spec, max_new_tokens=max_new_tokens)
+            pos = int(trace.prompt_len) - 1
+            logits0 = np.asarray(trace.logits[pos], dtype=np.float64)
+            stop_id = adapter.contrast_stop_id(logits0)
+            top_non_eos = argmax_excluding_set(logits0, silence_ids)
+            margin = float(logits0[top_non_eos] - logits0[stop_id])
+            is_hal = not adapter.is_empty_output(gen_ids, text, logits0=logits0)
+
+            g_hal = adapter.logit_diff_vjp(trace.hidden_states[-1, pos], top_non_eos, stop_id)
+            exact_h, sub_g = _step_vjp(trace, enc_bridged, pos, g_hal)
+            attrs = compute_component_attributions(
+                adapter,
+                trace,
+                pos,
+                top_non_eos,
+                stop_id,
+                lens=lens,
+                subblock_grads=sub_g,
+                exact_vjp_grad_h=exact_h,
+            )
+            for a in attrs:
+                if a.kind == "ffn":
+                    if is_hal:
+                        ffn_hal_jdla[a.layer].append(a.jdla)
+                        ffn_hal_dla[a.layer].append(a.dla)
+                    else:
+                        ffn_quiet_jdla[a.layer].append(a.jdla)
+                else:
+                    key = (a.kind, a.layer, a.head)
+                    if is_hal:
+                        head_hal[key].append(a.jdla)
+                    else:
+                        head_quiet[key].append(a.jdla)
+
+            if is_hal:
+                hal_margins.append(margin)
+                hallucinated_examples.append(
+                    {
+                        "name": str(clip_name),
+                        "text": str(text),
+                        "generated_ids": [int(t) for t in gen_ids],
+                        "step0_margin": margin,
+                        "top_non_eos_id": int(top_non_eos),
+                        "top_non_eos_token": adapter.token_str(top_non_eos),
+                    }
                 )
-                denom = float(np.dot(g_layer, g_layer)) + 1e-12
-                delta_y_eos_rows[layer].append((target_shift / denom) * g_layer)
-                rep_hal[layer].append(_layer_rep(trace, layer, pos))
-        else:
-            quiet_margins.append(margin)
-            for layer in range(n_layers):
-                rep_quiet[layer].append(_layer_rep(trace, layer, pos))
+                g_eos_h_l = -g_hal
+                target_shift = max(0.0, margin) + 1.5
+                for layer in range(n_layers):
+                    ffn_in = adapter.extract_linear_inputs(trace, layer, target="ffn_down")
+                    if ffn_input_dim is None:
+                        ffn_input_dim = int(ffn_in.shape[-1])
+                    ffn_x_hal_rows[layer].append(ffn_in[pos].copy())
 
-    # 2. Evaluate speech clips.
-    for _clip_name, pcm in speech_clips:
-        enc_trace = model.encode(pcm, compute_aux=False)
-        enc_bridged = np.asarray(enc_trace.enc_bridged, dtype=np.float64)
-        _gen_ids, _text, trace = model.decode_greedy(enc_bridged, prompt, max_new_tokens=max_new_tokens)
-        pos = int(trace.prompt_len) - 1
-        logits0 = np.asarray(trace.logits[pos], dtype=np.float64)
-        stop_id_sp = _best_silence_contrast_id(logits0, model.tokenizer)
-        top_non_eos = _argmax_excluding_set(logits0, silence_ids)
-        log_probs0 = _log_softmax(logits0)
-        probs0 = np.exp(log_probs0)
-        cached_speech_eval.append((enc_bridged, probs0, log_probs0))
-
-        attrs = compute_component_attributions(model, trace, pos, top_non_eos, stop_id_sp, lens=lens)
-        for a in attrs:
-            if a.kind == "ffn":
-                ffn_speech_jdla[a.layer].append(a.jdla)
+                    if sub_g is not None:
+                        g_layer = -np.asarray(sub_g.after_ffn[layer, pos], dtype=np.float64)
+                    elif exact_h is not None:
+                        g_layer = -np.asarray(exact_h[layer + 1, pos], dtype=np.float64)
+                    elif lens is not None:
+                        g_layer = lens.pullback_gradient(g_eos_h_l, layer + 1)
+                    else:
+                        g_layer = g_eos_h_l
+                    denom = float(np.dot(g_layer, g_layer)) + 1e-12
+                    delta_y_eos_rows[layer].append((target_shift / denom) * g_layer)
+                    rep_hal[layer].append(_layer_rep(trace, layer, pos))
             else:
-                head_speech[(a.kind, a.layer, a.head)].append(a.jdla)
+                quiet_margins.append(margin)
+                for layer in range(n_layers):
+                    rep_quiet[layer].append(_layer_rep(trace, layer, pos))
 
-        n_speech_tokens += int(trace.hidden_states.shape[1])
-        for layer in range(n_layers):
-            ffn_in, space = _extract_ffn_inputs(trace, layer)
-            if ffn_input_space is None:
-                ffn_input_space = space
-                ffn_input_dim = int(ffn_in.shape[-1])
-            if layer not in ffn_cov_sum:
-                ffn_cov_sum[layer] = np.zeros((ffn_in.shape[-1], ffn_in.shape[-1]), dtype=np.float64)
-            ffn_cov_sum[layer] += ffn_in.T @ ffn_in
-            rep_speech[layer].append(_layer_rep(trace, layer, pos))
+    # 2. Evaluate speech clips across all requested prompts.
+    for _clip_name, pcm in speech_clips:
+        enc_bridged = _encode_clip(pcm)
+        for p_spec in prompt_list:
+            p_ids = adapter.build_prompt_ids(p_spec)
+            _gen_ids, _text, trace = adapter.decode_greedy(enc_bridged, p_spec, max_new_tokens=max_new_tokens)
+            pos = int(trace.prompt_len) - 1
+            logits0 = np.asarray(trace.logits[pos], dtype=np.float64)
+            stop_id_sp = adapter.contrast_stop_id(logits0)
+            top_non_eos = argmax_excluding_set(logits0, silence_ids)
+            cached_speech_eval.append((enc_bridged, p_ids, logits0))
 
-    n_nonspeech = len(nonspeech_clips)
+            g_sp = adapter.logit_diff_vjp(trace.hidden_states[-1, pos], top_non_eos, stop_id_sp)
+            exact_h_sp, sub_g_sp = _step_vjp(trace, enc_bridged, pos, g_sp)
+            attrs = compute_component_attributions(
+                adapter,
+                trace,
+                pos,
+                top_non_eos,
+                stop_id_sp,
+                lens=lens,
+                subblock_grads=sub_g_sp,
+                exact_vjp_grad_h=exact_h_sp,
+            )
+            for a in attrs:
+                if a.kind == "ffn":
+                    ffn_speech_jdla[a.layer].append(a.jdla)
+                else:
+                    head_speech[(a.kind, a.layer, a.head)].append(a.jdla)
+
+            n_speech_tokens += int(trace.hidden_states.shape[1])
+            for layer in range(n_layers):
+                ffn_in = adapter.extract_linear_inputs(trace, layer, target="ffn_down")
+                if ffn_input_dim is None:
+                    ffn_input_dim = int(ffn_in.shape[-1])
+                if layer not in ffn_cov_sum:
+                    ffn_cov_sum[layer] = np.zeros((ffn_in.shape[-1], ffn_in.shape[-1]), dtype=np.float64)
+                ffn_cov_sum[layer] += ffn_in.T @ ffn_in
+                rep_speech[layer].append(_layer_rep(trace, layer, pos))
+
+    n_nonspeech = len(cached_nonspeech_enc)
     n_hallucinated = len(hal_margins)
     base_hr = float(n_hallucinated / n_nonspeech) if n_nonspeech > 0 else 0.0
     mean_margin_hal = float(np.mean(hal_margins)) if hal_margins else 0.0
@@ -1279,32 +809,29 @@ def audit_hallucinations(
         if idx < n_ablate:
             ov = _make_head_ablation_overlay(kind, layer, head, overlay_builder)
             abl_hal = 0
-            for enc_bridged in cached_nonspeech_enc:
-                abl_ids, abl_text, abl_trace = model.decode_greedy(
+            for enc_bridged, p_spec in cached_nonspeech_enc:
+                abl_ids, abl_text, abl_trace = adapter.decode_greedy(
                     enc_bridged,
-                    prompt,
+                    p_spec,
                     max_new_tokens=max_new_tokens,
                     overlay=ov,
                 )
                 abl_pos = int(abl_trace.prompt_len) - 1
                 abl_logits0 = np.asarray(abl_trace.logits[abl_pos], dtype=np.float64)
-                if _is_hallucination_step0(abl_ids, abl_logits0, eos_id, text=abl_text, silence_ids=silence_ids):
+                if not adapter.is_empty_output(abl_ids, abl_text, logits0=abl_logits0):
                     abl_hal += 1
             hr_delta = float(abl_hal / n_nonspeech) - base_hr
 
             if cached_speech_eval:
-                kls: list[float] = []
-                for enc_bridged, base_probs0, base_log_probs0 in cached_speech_eval:
-                    abl_sp_trace = model.forward_decoder(
-                        prompt_ids,
-                        enc_bridged,
-                        prompt_len=len(prompt_ids),
-                        overlay=ov,
+                kls = [
+                    kl_divergence_from_logits_f64(
+                        base_logits0,
+                        adapter.forward_decoder(p_ids, enc_bridged, prompt_len=len(p_ids), overlay=ov).logits[
+                            len(p_ids) - 1
+                        ],
                     )
-                    abl_sp_logits0 = np.asarray(abl_sp_trace.logits[len(prompt_ids) - 1], dtype=np.float64)
-                    abl_log_probs0 = _log_softmax(abl_sp_logits0)
-                    kl = float(np.sum(base_probs0 * (base_log_probs0 - abl_log_probs0)))
-                    kls.append(max(0.0, kl))
+                    for enc_bridged, p_ids, base_logits0 in cached_speech_eval
+                ]
                 speech_kl = float(np.mean(kls))
             else:
                 speech_kl = 0.0
@@ -1341,7 +868,7 @@ def audit_hallucinations(
         )
 
     # 5. Finalize weight_edit calibration pack.
-    d_in = d_dec if ffn_input_dim is None else ffn_input_dim
+    d_in = spec.dec_ffn if ffn_input_dim is None else ffn_input_dim
     ffn_cov_speech: dict[int, np.ndarray] = {}
     ffn_x_hal: dict[int, np.ndarray] = {}
     delta_y_eos: dict[int, np.ndarray] = {}
@@ -1387,7 +914,7 @@ def audit_hallucinations(
         "dec_layers": n_layers,
         "dec_hidden": d_dec,
         "ffn_input_dim": d_in,
-        "ffn_input_space": "residual" if ffn_input_space is None else ffn_input_space,
+        "ffn_input_space": "down_proj",
     }
     return report, calibration_pack
 
