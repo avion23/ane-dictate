@@ -4,7 +4,6 @@
 #include "platform/audio_file.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -24,20 +23,6 @@ namespace fs = std::filesystem;
 // What a directory is searched for; a file named on the command line is tried whatever it is called.
 constexpr std::string_view audio_extensions[] = {"wav", "wave", "aif", "aiff", "aifc", "caf", "m4a", "m4b",
                                                  "mp4", "aac",  "mp3", "flac", "amr",  "3gp", "au"};
-
-constexpr char fold_ascii_lower(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
-}
-
-constexpr bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size())
-        return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (fold_ascii_lower(a[i]) != fold_ascii_lower(b[i]))
-            return false;
-    }
-    return true;
-}
 
 constexpr bool is_audio_extension(std::string_view ext) noexcept {
     for (const std::string_view known : audio_extensions) {
@@ -284,7 +269,7 @@ int run_batch(const BatchOptions &options, const std::vector<BatchJob> &jobs, Tr
                 fs::remove(part, ec);
             // AudioFile names the path itself.
             const std::string what = error.what();
-            std::fprintf(stderr, "ane-dictate: %s%s\n", what.rfind(job.input, 0) == 0 ? "" : (job.input + ": ").c_str(),
+            std::fprintf(stderr, "ane-dictate: %s%s\n", starts_with(what, job.input) ? "" : (job.input + ": ").c_str(),
                          what.c_str());
             ++failed;
         }

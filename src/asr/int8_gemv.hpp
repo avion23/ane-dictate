@@ -34,6 +34,10 @@ struct Matrix8View {
           cols(m.cols) {}
 };
 
+// Quantizes finite float32 x[0..n) (n > 0, n % 16 == 0) using a caller-verified finite peak |x| >= 0; returns 0 and
+// zeroes q[0..n) when peak < 2^-100. Shared by quantize_vec and fused RMSNorm/SwiGLU decoder quantizers.
+float quantize_finite_with_peak(const float *x, int8_t *q, size_t n, float peak) noexcept;
+
 // Quantizes float32 x[n] into symmetric int8 q[n] and returns its scale (n > 0, n % 16 == 0, n <= max_k); returns 0
 // and all-zero q for a peak magnitude below 2^-100 (in particular all-zero input). Throws on invalid n or non-finite.
 float quantize_vec(const float *x, int8_t *q, size_t n);

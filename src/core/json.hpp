@@ -265,6 +265,35 @@ class JsonReader {
         return val;
     }
 
+    template <typename MemberFn>
+    void for_each_member(MemberFn &&on_member, std::string_view open_ctx = {}, std::string_view colon_ctx = {},
+                         std::string_view comma_ctx = {}) {
+        expect('{', open_ctx);
+        if (try_consume('}'))
+            return;
+        for (;;) {
+            std::string key = read_string();
+            expect(':', colon_ctx);
+            on_member(std::move(key));
+            if (try_consume('}'))
+                return;
+            expect(',', comma_ctx);
+        }
+    }
+
+    template <typename ElemFn>
+    void for_each_element(ElemFn &&on_elem, std::string_view open_ctx = {}, std::string_view comma_ctx = {}) {
+        expect('[', open_ctx);
+        if (try_consume(']'))
+            return;
+        for (;;) {
+            on_elem();
+            if (try_consume(']'))
+                return;
+            expect(',', comma_ctx);
+        }
+    }
+
     void skip_value(int depth = 0) {
         if (depth > max_depth)
             fail("JSON nesting exceeds limit");
@@ -272,27 +301,9 @@ class JsonReader {
         if (ch == '"') {
             (void)read_string();
         } else if (ch == '{') {
-            ++pos_;
-            if (try_consume('}'))
-                return;
-            for (;;) {
-                (void)read_string();
-                expect(':');
-                skip_value(depth + 1);
-                if (try_consume('}'))
-                    return;
-                expect(',');
-            }
+            for_each_member([&](const std::string &) { skip_value(depth + 1); });
         } else if (ch == '[') {
-            ++pos_;
-            if (try_consume(']'))
-                return;
-            for (;;) {
-                skip_value(depth + 1);
-                if (try_consume(']'))
-                    return;
-                expect(',');
-            }
+            for_each_element([&] { skip_value(depth + 1); });
         } else if (ch == '-' || is_digit(ch)) {
             (void)scan_number_token();
         } else if (!try_consume_literal("true") && !try_consume_literal("false") && !try_consume_literal("null")) {

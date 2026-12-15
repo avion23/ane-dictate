@@ -171,6 +171,27 @@ CPP_DRY_SINGLE_SOURCE_RULES: tuple[tuple[re.Pattern[str], frozenset[str], str], 
         frozenset({"src/daemon/ports.hpp"}),
         "call prompt_accessibility() only lazily via LiveOutputPort::prompt_trust() on user dictation intent",
     ),
+    (
+        re.compile(
+            r"#\s*include\s*<(?:cctype|ctype\.h)>"
+            r"|\bstd::(?:to(?:lower|upper)|is(?:alpha|alnum|digit|xdigit|space|blank|lower|upper|print|cntrl|punct))\s*\("
+        ),
+        frozenset(),
+        "use constexpr ASCII/UTF-8 helpers in src/core/types.hpp and src/core/utf8.hpp (zero <cctype>)",
+    ),
+    (
+        re.compile(r"\.rfind\s*\([^;()]*,\s*0u?\s*\)"),
+        frozenset(),
+        "use dictate::starts_with from src/core/types.hpp instead of .rfind(..., 0)",
+    ),
+    (
+        re.compile(
+            r"(?<!::)\b(?:fold_ascii_lower|starts_ascii_upper|equals_ascii_ci|byte_to_hex)\s*\([^();{}]*\)\s*"
+            r"(?:noexcept\s*)?\{"
+        ),
+        frozenset({"src/core/types.hpp"}),
+        "keep ASCII/hex constexpr primitives centralized in src/core/types.hpp",
+    ),
 )
 
 REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
@@ -1833,6 +1854,20 @@ def test_coding_rules_detectors() -> None:
     assert _find_cpp_dry_regressions("void f() { (void)kAXTrustedCheckOptionPrompt; }\n", "src/daemon/server.cpp")
     assert not _find_cpp_dry_regressions("bool prompt_accessibility() { return true; }\n", "src/platform/macos.cpp")
     assert not _find_cpp_dry_regressions("void f() { (void)prompt_accessibility(); }\n", "src/daemon/ports.hpp")
+    assert _find_cpp_dry_regressions("#include <cctype>\n", "src/cli/main.cpp")
+    assert _find_cpp_dry_regressions("char f(unsigned char c) { return std::tolower(c); }\n", "src/platform/macos.cpp")
+    assert _find_cpp_dry_regressions(
+        'bool f(std::string_view s) { return s.rfind("OK ", 0) == 0; }\n', "src/cli/main.cpp"
+    )
+    assert not _find_cpp_dry_regressions(
+        "size_t f(std::string_view s) { return s.rfind('/'); }\n", "src/platform/macos.cpp"
+    )
+    assert _find_cpp_dry_regressions(
+        "constexpr char fold_ascii_lower(char c) noexcept { return c; }\n", "src/cli/batch.cpp"
+    )
+    assert not _find_cpp_dry_regressions(
+        "constexpr char fold_ascii_lower(char c) noexcept { return c; }\n", "src/core/types.hpp"
+    )
     assert _find_unpromoted_std_threads("void f() { std::thread t([]{}); t.join(); }\n", "src/platform/bad.cpp")
     assert _find_unpromoted_std_threads("void f() { std::thread t{[]{}}; t.join(); }\n", "src/platform/bad.cpp")
     # Multi-thread file with 2 spawns and only 1 QoS promotion must fail!

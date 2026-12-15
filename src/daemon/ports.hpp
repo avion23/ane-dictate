@@ -5,14 +5,12 @@
 #include "platform/recorder.hpp"
 #include "platform/wake_signal.hpp"
 
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
-#include <sys/event.h>
 #include <utility>
 #include <vector>
 
@@ -204,14 +202,7 @@ struct ReactorWake {
     int kq = -1;
     uintptr_t ident = 0;
 
-    void signal() const noexcept {
-        if (kq < 0)
-            return;
-        struct kevent ev {};
-        EV_SET(&ev, ident, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
-        while (kevent(kq, &ev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {
-        }
-    }
+    void signal() const noexcept { trigger_kqueue_user_event(kq, ident); }
 };
 
 } // namespace dictate

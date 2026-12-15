@@ -90,67 +90,45 @@ std::unordered_map<std::string, SafetensorsEntry>
 parse_safetensors_header(std::string_view json_header, size_t data_bytes, const std::string &path) {
     std::unordered_map<std::string, SafetensorsEntry> entries;
     JsonReader jp(json_header, path);
-    jp.expect('{');
-    if (!jp.try_consume('}')) {
-        for (;;) {
-            const std::string key = jp.read_string();
-            jp.expect(':');
-            if (key == "__metadata__") {
-                jp.skip_value();
-            } else {
-                SafetensorsEntry e{};
-                bool has_dtype = false, has_shape = false, has_offsets = false;
-                jp.expect('{');
-                if (!jp.try_consume('}')) {
-                    for (;;) {
-                        const std::string field = jp.read_string();
-                        jp.expect(':');
-                        if (field == "dtype") {
-                            e.dtype = jp.read_string();
-                            has_dtype = true;
-                        } else if (field == "shape") {
-                            jp.expect('[');
-                            if (!jp.try_consume(']')) {
-                                for (;;) {
-                                    const uint64_t dim = jp.read_u64();
-                                    if (dim > uint64_t(std::numeric_limits<int64_t>::max()))
-                                        throw std::runtime_error(path + ": shape dimension overflow");
-                                    e.shape.push_back(int64_t(dim));
-                                    if (jp.try_consume(']'))
-                                        break;
-                                    jp.expect(',');
-                                }
-                            }
-                            has_shape = true;
-                        } else if (field == "data_offsets") {
-                            jp.expect('[');
-                            const uint64_t b = jp.read_u64();
-                            jp.expect(',');
-                            const uint64_t end = jp.read_u64();
-                            jp.expect(']');
-                            if (b > end || end > data_bytes)
-                                throw std::runtime_error(path + ": tensor " + key + " offsets out of range");
-                            e.begin = size_t(b);
-                            e.end = size_t(end);
-                            has_offsets = true;
-                        } else {
-                            jp.skip_value();
-                        }
-                        if (jp.try_consume('}'))
-                            break;
-                        jp.expect(',');
-                    }
-                }
-                if (!has_dtype || !has_shape || !has_offsets)
-                    throw std::runtime_error(path + ": incomplete metadata for " + key);
-                if (!entries.emplace(key, std::move(e)).second)
-                    throw std::runtime_error(path + ": duplicate tensor " + key);
-            }
-            if (jp.try_consume('}'))
-                break;
-            jp.expect(',');
+    jp.for_each_member([&](std::string key) {
+        if (key == "__metadata__") {
+            jp.skip_value();
+            return;
         }
-    }
+        SafetensorsEntry e{};
+        bool has_dtype = false, has_shape = false, has_offsets = false;
+        jp.for_each_member([&](std::string_view field) {
+            if (field == "dtype") {
+                e.dtype = jp.read_string();
+                has_dtype = true;
+            } else if (field == "shape") {
+                jp.for_each_element([&] {
+                    const uint64_t dim = jp.read_u64();
+                    if (dim > uint64_t(std::numeric_limits<int64_t>::max()))
+                        throw std::runtime_error(path + ": shape dimension overflow");
+                    e.shape.push_back(int64_t(dim));
+                });
+                has_shape = true;
+            } else if (field == "data_offsets") {
+                jp.expect('[');
+                const uint64_t b = jp.read_u64();
+                jp.expect(',');
+                const uint64_t end = jp.read_u64();
+                jp.expect(']');
+                if (b > end || end > data_bytes)
+                    throw std::runtime_error(path + ": tensor " + key + " offsets out of range");
+                e.begin = size_t(b);
+                e.end = size_t(end);
+                has_offsets = true;
+            } else {
+                jp.skip_value();
+            }
+        });
+        if (!has_dtype || !has_shape || !has_offsets)
+            throw std::runtime_error(path + ": incomplete metadata for " + key);
+        if (!entries.emplace(key, std::move(e)).second)
+            throw std::runtime_error(path + ": duplicate tensor " + key);
+    });
     jp.expect_eof();
     return entries;
 }
@@ -173,6 +151,13 @@ SafetensorsFile::SafetensorsFile(const std::string &path, std::shared_ptr<const 
     entries_ = parse_safetensors_header(hdr, fsize - data_offset_, path_);
 }
 
+void SafetensorsFile::verify_entry_bytes(const SafetensorsEntry &e, size_t elems, size_t elem_bytes,
+                                         const std::string &name) const {
+    if (elem_bytes > 0 &&
+        (elems > std::numeric_limits<size_t>::max() / elem_bytes || (e.end - e.begin) != elems * elem_bytes))
+        throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+}
+
 std::unordered_map<std::string, SafetensorsEntry>::iterator
 SafetensorsFile::find_checked(const std::string &name, const std::vector<int64_t> &shape, const char *expected_dtype,
                               size_t elem_bytes, size_t &elems_out) {
@@ -185,9 +170,7 @@ SafetensorsFile::find_checked(const std::string &name, const std::vector<int64_t
     if (expected_dtype && e.dtype != expected_dtype)
         throw std::runtime_error(path_ + ": " + name + " is not " + expected_dtype + " (got " + e.dtype + ")");
     elems_out = safetensors_elem_count(shape, path_, name);
-    if (elem_bytes > 0 &&
-        (elems_out > std::numeric_limits<size_t>::max() / elem_bytes || (e.end - e.begin) != elems_out * elem_bytes))
-        throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+    verify_entry_bytes(e, elems_out, elem_bytes, name);
     return it;
 }
 
@@ -245,9 +228,7 @@ std::vector<float> SafetensorsFile::take_f32(const std::string &name, const std:
     const uint8_t *raw = file_->data() + data_offset_ + e.begin;
     std::vector<float> out(elems);
     if (e.dtype == "F16") {
-        if (elems > std::numeric_limits<size_t>::max() / sizeof(float16_t) ||
-            (e.end - e.begin) != elems * sizeof(float16_t))
-            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+        verify_entry_bytes(e, elems, sizeof(float16_t), name);
         if ((reinterpret_cast<uintptr_t>(raw) % alignof(float16_t)) == 0) {
             const auto *h = reinterpret_cast<const float16_t *>(raw);
             if (!all_finite_f16(h, elems))
@@ -264,8 +245,7 @@ std::vector<float> SafetensorsFile::take_f32(const std::string &name, const std:
             }
         }
     } else if (e.dtype == "F32") {
-        if (elems > std::numeric_limits<size_t>::max() / sizeof(float) || (e.end - e.begin) != elems * sizeof(float))
-            throw std::runtime_error(path_ + ": byte size mismatch for " + name);
+        verify_entry_bytes(e, elems, sizeof(float), name);
         if (elems)
             std::memcpy(out.data(), raw, elems * sizeof(float));
         if (!all_finite(out.data(), out.size()))

@@ -10,7 +10,6 @@
 #include "daemon/server.hpp"
 #include "platform/macos.hpp"
 
-#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <csignal>
@@ -216,7 +215,7 @@ void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
             a.quiet = true;
         } else if (arg == "--help" || arg == "-h") {
             throw Usage(usage, true);
-        } else if (arg.rfind("-", 0) == 0 || a.command != Command::transcribe) {
+        } else if (dictate::starts_with(arg, "-") || a.command != Command::transcribe) {
             throw Usage("unexpected argument '" + std::string(arg) + "'");
         } else {
             a.inputs.emplace_back(arg);
@@ -365,9 +364,9 @@ Args parse(int argc, char **argv) {
 std::string unwrap_ipc_reply(std::string_view reply) {
     if (reply == "OK")
         return {};
-    if (reply.rfind("OK ", 0) == 0)
+    if (dictate::starts_with(reply, "OK "))
         return std::string(reply.substr(3));
-    if (reply.rfind("ERR ", 0) == 0)
+    if (dictate::starts_with(reply, "ERR "))
         throw std::runtime_error(std::string(reply.substr(4)));
     throw std::runtime_error("unexpected reply '" + std::string(reply) + "'");
 }
@@ -481,12 +480,10 @@ int doctor(const Args &a) {
 std::optional<std::string> daemon_transcript(const Args &a, const std::string &input, const std::string &lang) {
     std::error_code ec;
     const fs::path file(input);
-    std::string ext = file.extension().string();
-    for (char &c : ext)
-        c = char(std::tolower(static_cast<unsigned char>(c)));
     // Larger files fall back to local streaming transcription in constant memory.
     constexpr uintmax_t daemon_inline_wav_max_bytes = 64ULL * 1024 * 1024;
-    if (ext != ".wav" || !fs::is_regular_file(file, ec) || fs::file_size(file, ec) > daemon_inline_wav_max_bytes)
+    if (!dictate::equals_ascii_ci(file.extension().string(), ".wav") || !fs::is_regular_file(file, ec) ||
+        fs::file_size(file, ec) > daemon_inline_wav_max_bytes)
         return std::nullopt;
     char resolved[PATH_MAX];
     if (!realpath(input.c_str(), resolved))

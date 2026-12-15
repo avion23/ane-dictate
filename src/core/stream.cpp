@@ -6,13 +6,13 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <limits>
 #include <utility>
 
 namespace dictate {
 namespace {
+using detail::stem;
 using Words = std::vector<std::string>;
 constexpr size_t anchor = 4, slack = 8; // words matched to locate a prefix; how far it may have shifted
 // How far the end timestamp of one word moves between two transcripts of the same audio (measured: up to 400 ms at the
@@ -23,54 +23,6 @@ constexpr size_t back_time_slack = stream_rate * 32 / 100;   // max backward jit
 static_assert(LiveStream::fast_horizon < LiveStream::right_horizon);
 
 
-
-constexpr bool is_edge_punct(uint32_t cp) noexcept {
-    if (cp < 0x80u) {
-        return cp == '.' || cp == ',' || cp == '!' || cp == '?' || cp == ';' || cp == ':' || cp == '(' ||
-               cp == ')' || cp == '[' || cp == ']' || cp == '"' || cp == '\'';
-    }
-    return cp == 0x00A1u || cp == 0x00ABu || cp == 0x00BBu || cp == 0x00BFu ||
-           (cp >= 0x2018u && cp <= 0x201Fu) || cp == 0x2026u || cp == 0x2039u || cp == 0x203Au ||
-           cp == 0x3001u || cp == 0x3002u;
-}
-
-constexpr uint32_t fold_case_cp(uint32_t cp) noexcept {
-    if (cp >= 'A' && cp <= 'Z')
-        return cp + 0x20u;
-    if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu))
-        return cp + 0x20u;
-    if (cp == 0x0152u) // Œ -> œ
-        return 0x0153u;
-    if (cp == 0x0178u) // Ÿ -> ÿ
-        return 0x00FFu;
-    if (cp >= 0x0100u && cp <= 0x017Eu) {
-        if ((cp <= 0x012Eu || (cp >= 0x0132u && cp <= 0x0136u) || (cp >= 0x014Au && cp <= 0x0176u)) && (cp & 1u) == 0u)
-            return cp + 1u;
-        if (((cp >= 0x0139u && cp <= 0x0147u) || (cp >= 0x0179u && cp <= 0x017Du)) && (cp & 1u) == 1u)
-            return cp + 1u;
-    }
-    if (cp >= 0x0410u && cp <= 0x042Fu) // Cyrillic А-Я -> а-я
-        return cp + 0x20u;
-    if (cp == 0x0401u) // Ё -> ё
-        return 0x0451u;
-    return cp;
-}
-
-constexpr std::string_view stem(std::string_view word) noexcept {
-    while (!word.empty()) {
-        size_t next = 0;
-        if (!is_edge_punct(decode_utf8_advance(word, next)))
-            break;
-        word.remove_prefix(next);
-    }
-    while (!word.empty()) {
-        size_t tail = 0;
-        if (!is_edge_punct(decode_utf8_last(word, tail)))
-            break;
-        word.remove_suffix(tail);
-    }
-    return word;
-}
 
 struct Match {
     size_t end, score, rank;
@@ -83,22 +35,22 @@ struct PlainWords {
     const Words &words;
     const std::vector<size_t> *ends = nullptr; // per word, or null; one of another length is used where it reaches
 
-    size_t size() const { return words.size(); }
-    const std::string &text(size_t i) const { return words[i]; }
-    size_t start(size_t) const { return 0; }
-    size_t end(size_t i) const { return ends && i < ends->size() ? (*ends)[i] : 0; }
-    bool timed() const { return ends && ends->size() == words.size(); }
-    bool has_starts() const { return false; }
+    size_t size() const noexcept { return words.size(); }
+    const std::string &text(size_t i) const noexcept { return words[i]; }
+    size_t start(size_t) const noexcept { return 0; }
+    size_t end(size_t i) const noexcept { return ends && i < ends->size() ? (*ends)[i] : 0; }
+    bool timed() const noexcept { return ends && ends->size() == words.size(); }
+    bool has_starts() const noexcept { return false; }
 };
 struct TimedWords {
     const std::vector<Word> &words;
 
-    size_t size() const { return words.size(); }
-    const std::string &text(size_t i) const { return words[i].text; }
-    size_t start(size_t i) const { return words[i].start_sample; }
-    size_t end(size_t i) const { return words[i].end_sample; }
-    bool timed() const { return true; }
-    bool has_starts() const { return true; }
+    size_t size() const noexcept { return words.size(); }
+    const std::string &text(size_t i) const noexcept { return words[i].text; }
+    size_t start(size_t i) const noexcept { return words[i].start_sample; }
+    size_t end(size_t i) const noexcept { return words[i].end_sample; }
+    bool timed() const noexcept { return true; }
+    bool has_starts() const noexcept { return true; }
 };
 
 template <class Transcript>
@@ -302,8 +254,6 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
     const size_t res = held ? std::min(from, *held) : from;
     return enforce_frontier(res);
 }
-
-static_assert(stem("\xC2\xABHello!\xC2\xBB") == "Hello" && fold_case_cp(0x0152u) == 0x0153u);
 
 // The sentence punctuation a word ends with ("." of "while.", "?!" of "what?!"); none for a word that is nothing else.
 constexpr std::string_view trailing_punct(std::string_view word) noexcept {
@@ -783,36 +733,6 @@ std::vector<std::string> split_words(std::string_view text) {
         words.emplace_back(text.substr(at, end - at));
         at = end;
     }
-}
-
-bool same_word(std::string_view a, std::string_view b) {
-    const auto sa = stem(a), sb = stem(b);
-    if (sa.empty() && sb.empty())
-        return a == b;
-    const auto eq_ci = [](std::string_view x, std::string_view y) {
-        size_t px = 0, py = 0;
-        while (px < x.size() && py < y.size()) {
-            const uint32_t cx = decode_utf8_advance(x, px);
-            const uint32_t cy = decode_utf8_advance(y, py);
-            if (cx == 0xFFFDu || cy == 0xFFFDu) {
-                if (cx != cy || x[px - 1] != y[py - 1])
-                    return false;
-            } else if (fold_case_cp(cx) != fold_case_cp(cy)) {
-                return false;
-            }
-        }
-        return px == x.size() && py == y.size();
-    };
-    const auto fold_title = [&](std::string_view s) -> std::string_view {
-        constexpr std::pair<std::string_view, std::string_view> kTitleAliases[] = {
-            {"mr", "mister"}, {"mrs", "missus"}, {"dr", "doctor"}};
-        for (const auto &[abbr, full] : kTitleAliases) {
-            if (eq_ci(s, abbr))
-                return full;
-        }
-        return s;
-    };
-    return eq_ci(fold_title(sa), fold_title(sb));
 }
 
 std::string commit(Agreement &state, const std::vector<Word> &words, size_t hold_words, size_t min_runs) {

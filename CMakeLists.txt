@@ -184,6 +184,8 @@ add_dictate_unit_test(TARGET spsc-queue-test       TEST spsc_queue       SOURCES
 add_dictate_unit_test(TARGET long-audio-test       TEST long_audio       SOURCES tests/unit/long_audio_test.cpp LIBS dictate_asr)
 add_dictate_unit_test(TARGET cohere-core-test      TEST cohere_core      SOURCES tests/unit/cohere_core_test.cpp
   DEFS ACCELERATE_NEW_LAPACK LIBS dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
+# Real-bundle 2.0B Cohere decode passes exceed 60 s under ThreadSanitizer -j4 contention.
+set_tests_properties(long_audio cohere_core PROPERTIES TIMEOUT 180)
 add_dictate_unit_test(TARGET cohere-sanitizer-test TEST cohere_sanitizer SOURCES tests/unit/cohere_sanitizer_test.cpp
   DEFS ACCELERATE_NEW_LAPACK LIBS dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
 add_dictate_unit_test(TARGET ffi-test              TEST ffi              SOURCES tests/unit/ffi_test.cpp tests/unit/ffi_c11_abi_check.c LIBS dictate_ffi dictate_asr)

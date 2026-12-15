@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace dictate {
@@ -58,11 +60,12 @@ std::runtime_error failure(const std::string &path, const char *what, OSStatus s
 
 AudioFile::AudioFile(const std::string &path) : state_(std::make_unique<State>()) {
     state_->path = path;
-    const CFURLRef url = CFURLCreateFromFileSystemRepresentation(
-        kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(path.data()), CFIndex(path.size()), false);
-    OSStatus status = url ? ExtAudioFileOpenURL(url, &state_->file) : OSStatus(kAudio_ParamError);
-    if (url)
-        CFRelease(url);
+    struct CfRelease {
+        void operator()(CFTypeRef ref) const noexcept { CFRelease(ref); }
+    };
+    const std::unique_ptr<std::remove_pointer_t<CFURLRef>, CfRelease> url(CFURLCreateFromFileSystemRepresentation(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8 *>(path.data()), CFIndex(path.size()), false));
+    OSStatus status = url ? ExtAudioFileOpenURL(url.get(), &state_->file) : OSStatus(kAudio_ParamError);
     if (status != noErr)
         throw failure(path, "not an audio file Core Audio can read", status);
     AudioStreamBasicDescription in{};

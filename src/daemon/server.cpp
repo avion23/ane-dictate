@@ -96,6 +96,11 @@ constexpr std::string_view pass_diag_tag(LiveStream::Pass pass) noexcept {
     return "unknown";
 }
 
+static_assert(head("STOP   de ").first == "STOP" && head("STOP   de ").second == "de" &&
+              head("STATUS").first == "STATUS" && head("STATUS").second.empty());
+static_assert(clamp_i32(42) == 42 && clamp_ms_i32(-1.0) == 0 && clamp_ms_i32(12.6) == 13 &&
+              pass_diag_tag(LiveStream::Pass::finish) == "finish");
+
 // Collapses pretty-printed JSON whitespace to a single wire line while preserving RFC 8259 validity
 // (all newlines inside JSON strings are already escaped as "\\n" by format_diag_trace_json).
 std::string compact_single_line_json(std::string json) {
@@ -976,6 +981,7 @@ Fd make_server_kqueue(bool install_signal_filters = false) {
     Fd events(kqueue());
     if (events.get() < 0)
         throw system_error("kqueue");
+    (void)fcntl(events.get(), F_SETFD, FD_CLOEXEC);
     if (install_signal_filters) {
         for (const int s : signals) {
             std::signal(s, SIG_IGN);
@@ -985,12 +991,8 @@ Fd make_server_kqueue(bool install_signal_filters = false) {
                 throw system_error("kevent");
         }
     }
-    for (const uintptr_t ident : {shutdown_event_ident, completion_event_ident}) {
-        struct kevent change {};
-        EV_SET(&change, ident, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
-        if (kevent(events.get(), &change, 1, nullptr, 0, nullptr) != 0)
-            throw system_error("kevent");
-    }
+    for (const uintptr_t ident : {shutdown_event_ident, completion_event_ident})
+        add_kqueue_user_event(events.get(), ident, "kevent");
     return events;
 }
 

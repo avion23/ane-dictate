@@ -54,8 +54,58 @@ constexpr bool starts_with(std::string_view s, std::string_view prefix) noexcept
 constexpr bool ends_with(std::string_view s, std::string_view suffix) noexcept {
     return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
 }
+
+constexpr char fold_ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+constexpr bool starts_ascii_upper(std::string_view s) noexcept {
+    return !s.empty() && s.front() >= 'A' && s.front() <= 'Z';
+}
+
+constexpr bool is_sentence_terminator(char c) noexcept { return c == '.' || c == '!' || c == '?'; }
+
+constexpr bool ends_with_sentence_terminator(std::string_view s) noexcept {
+    return !s.empty() && is_sentence_terminator(s.back());
+}
+
+constexpr bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (fold_ascii_lower(a[i]) != fold_ascii_lower(b[i]))
+            return false;
+    }
+    return true;
+}
+
+constexpr std::array<char, 2> byte_to_hex(uint8_t b) noexcept {
+    constexpr char kHex[] = "0123456789abcdef";
+    return {kHex[(b >> 4u) & 0x0Fu], kHex[b & 0x0Fu]};
+}
+
+template <typename Fn>
+constexpr bool for_each_comma_token(std::string_view spec, Fn &&fn) noexcept(noexcept(fn(std::string_view{}))) {
+    for (size_t at = 0; at <= spec.size();) {
+        const size_t comma = spec.find(',', at);
+        const std::string_view part =
+            spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at);
+        if (!fn(part))
+            return false;
+        if (comma == std::string_view::npos)
+            break;
+        at = comma + 1;
+    }
+    return true;
+}
+
 static_assert(starts_with("coreml_q8", "coreml_") && ends_with("model.safetensors", ".safetensors") &&
               !starts_with("q8", "coreml_") && !ends_with("mil", ".mil"));
+static_assert(fold_ascii_lower('Z') == 'z' && fold_ascii_lower('9') == '9' &&
+              starts_ascii_upper("Cohere") && !starts_ascii_upper("cohere") &&
+              ends_with_sentence_terminator("done?") && !ends_with_sentence_terminator("done") &&
+              equals_ascii_ci(".WAV", ".wav") && !equals_ascii_ci(".wav", ".mp3") &&
+              byte_to_hex(0xAFu)[0] == 'a' && byte_to_hex(0xAFu)[1] == 'f');
 enum class Backend : uint8_t { cohere_coreml };
 enum class Precision : uint8_t { q8, q4 };
 enum class Language : uint8_t {
@@ -138,17 +188,17 @@ struct LanguageMask {
     uint32_t bits = all_bits;
     static constexpr uint32_t all_bits = (uint32_t(1) << language_codes.size()) - 1u;
 
-    static constexpr LanguageMask all_supported() { return {all_bits}; }
+    static constexpr LanguageMask all_supported() noexcept { return {all_bits}; }
 
-    static constexpr LanguageMask from_language(Language lang) {
+    static constexpr LanguageMask from_language(Language lang) noexcept {
         if (lang == Language::detect || size_t(lang) >= language_codes.size())
             return all_supported();
         return {uint32_t(1) << uint32_t(lang)};
     }
 
-    constexpr bool empty() const { return bits == 0; }
+    constexpr bool empty() const noexcept { return bits == 0; }
 
-    constexpr bool contains(Language lang) const {
+    constexpr bool contains(Language lang) const noexcept {
         if (lang == Language::detect)
             return bits == all_bits;
         if (size_t(lang) >= language_codes.size())
@@ -156,7 +206,7 @@ struct LanguageMask {
         return (bits & (uint32_t(1) << uint32_t(lang))) != 0;
     }
 
-    constexpr std::optional<Language> single_language() const {
+    constexpr std::optional<Language> single_language() const noexcept {
         if (bits == 0 || (bits & (bits - 1u)) != 0)
             return std::nullopt;
         for (size_t i = 0; i < language_codes.size(); ++i)
@@ -165,13 +215,13 @@ struct LanguageMask {
         return std::nullopt;
     }
 
-    constexpr Language primary_or_detect() const {
+    constexpr Language primary_or_detect() const noexcept {
         const auto single = single_language();
         return single ? *single : Language::detect;
     }
 
-    constexpr bool operator==(LanguageMask other) const { return bits == other.bits; }
-    constexpr bool operator!=(LanguageMask other) const { return bits != other.bits; }
+    constexpr bool operator==(LanguageMask other) const noexcept { return bits == other.bits; }
+    constexpr bool operator!=(LanguageMask other) const noexcept { return bits != other.bits; }
 
     // Parses "auto" or a comma-separated list of supported codes ("de", "en,de,es,pt,ja", "de_DE,en_US").
     static constexpr std::optional<LanguageMask> parse(std::string_view spec) noexcept {
@@ -181,21 +231,17 @@ struct LanguageMask {
         if (spec == "auto")
             return all_supported();
         uint32_t acc = 0;
-        for (size_t at = 0; at <= spec.size();) {
-            const size_t comma = spec.find(',', at);
-            const std::string_view part =
-                trim(spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at));
+        const bool ok = for_each_comma_token(spec, [&](std::string_view raw) noexcept {
+            const std::string_view part = trim(raw);
             if (part.empty())
-                return std::nullopt;
+                return false;
             const auto lang = parse_language(part);
             if (!lang)
-                return std::nullopt;
+                return false;
             acc |= from_language(*lang).bits;
-            if (comma == std::string_view::npos)
-                break;
-            at = comma + 1;
-        }
-        return acc ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
+            return true;
+        });
+        return (ok && acc != 0) ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
     }
 
     // Parses spec strictly when valid, or salvages recognized ISO 639-1 subtags from mixed comma-separated FFI inputs.
@@ -203,16 +249,11 @@ struct LanguageMask {
         if (const auto exact = parse(spec))
             return exact;
         uint32_t acc = 0;
-        for (size_t at = 0; at <= spec.size();) {
-            const size_t comma = spec.find(',', at);
-            const std::string_view part =
-                spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at);
+        (void)for_each_comma_token(spec, [&](std::string_view part) noexcept {
             if (const auto lang = parse_language(part); lang && *lang != Language::detect)
                 acc |= from_language(*lang).bits;
-            if (comma == std::string_view::npos)
-                break;
-            at = comma + 1;
-        }
+            return true;
+        });
         return acc ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
     }
 };

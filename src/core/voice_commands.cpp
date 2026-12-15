@@ -1,4 +1,5 @@
 #include "core/voice_commands.hpp"
+#include "core/types.hpp"
 
 #include <utility>
 
@@ -17,9 +18,7 @@ constexpr bool is_ascii_letter(unsigned char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-constexpr bool is_sentence_terminator(char c) noexcept {
-    return c == '.' || c == '!' || c == '?';
-}
+
 
 
 
@@ -30,14 +29,6 @@ constexpr bool is_closing_wrapper_cp(uint32_t cp) noexcept {
            cp == 0x201Cu || cp == 0x201Du || cp == 0x201Fu ||
            cp == 0x2039u || cp == 0x203Au ||
            cp == 0x300Bu || cp == 0x300Du || cp == 0x300Fu || cp == 0x3011u || cp == 0xFF09u;
-}
-
-constexpr std::string_view trim_ascii_whitespace(std::string_view sv) noexcept {
-    while (!sv.empty() && is_ascii_space(sv.front()))
-        sv.remove_prefix(1);
-    while (!sv.empty() && is_ascii_space(sv.back()))
-        sv.remove_suffix(1);
-    return sv;
 }
 
 constexpr std::string_view trim_leading_horizontal_space(std::string_view sv) noexcept {
@@ -202,7 +193,7 @@ constexpr size_t find_last_internal_sentence_boundary(std::string_view text) noe
 // and ẞ -> ß, strips at most one trailing '.', ',' or '!', and collapses internal ASCII whitespace to
 // single spaces. Returns false if the candidate cannot match any command (too long or empty).
 constexpr bool normalize_command_candidate(std::string_view raw, char (&out)[32], size_t &out_len) noexcept {
-    std::string_view sv = trim_ascii_whitespace(raw);
+    std::string_view sv = trim(raw);
     if (sv.empty())
         return false;
 
@@ -269,9 +260,7 @@ constexpr bool normalize_command_candidate(std::string_view raw, char (&out)[32]
 
         // ASCII case folding.
         if (b0 < 0x80) {
-            const char folded = (b0 >= 'A' && b0 <= 'Z') ? static_cast<char>(b0 + ('a' - 'A'))
-                                                         : static_cast<char>(b0);
-            if (!append_byte(folded))
+            if (!append_byte(fold_ascii_lower(static_cast<char>(b0))))
                 return false;
             ++i;
             continue;
@@ -340,6 +329,11 @@ constexpr VoiceCommandKind match_standalone_command(std::string_view clause) noe
 static_assert(match_standalone_command("  Neue Zeile! ") == VoiceCommandKind::new_line);
 static_assert(match_standalone_command("LETZTEN SATZ L\xC3\x96SCHEN.") == VoiceCommandKind::undo_sentence);
 static_assert(match_standalone_command("Scratch that?") == VoiceCommandKind::none);
+static_assert(is_abbreviation_dot("See e.g. this", 7) && !is_abbreviation_dot("Wait...", 6));
+static_assert(ends_at_sentence_boundary("Hello.\" ") && !ends_at_sentence_boundary("See z.B. "));
+static_assert(is_open_tail_punct_glue(".\xE2\x80\x9D") && !is_open_tail_punct_glue(" ."));
+static_assert(find_last_internal_sentence_boundary("First. Second.") == 6 &&
+              find_last_internal_sentence_boundary("Only one.") == std::string_view::npos);
 
 constexpr bool contains_any_command_clause(std::string_view text) noexcept {
     size_t pos = 0;

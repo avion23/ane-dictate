@@ -7,7 +7,6 @@
 #include "core/voice_commands.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
@@ -87,13 +86,14 @@ constexpr bool dp_better(const DpCell &a, const DpCell &b) noexcept {
     return a.qual > b.qual;
 }
 
-uint64_t quantize_conf(float c) {
+constexpr uint64_t quantize_conf(float c) noexcept {
     if (!(c >= 0.f))
         return 0;
-    return static_cast<uint64_t>(std::lround(1000.0 * double(std::min(c, 1.f))));
+    const double clamped = c < 1.f ? double(c) : 1.0;
+    return static_cast<uint64_t>(1000.0 * clamped + 0.5);
 }
 
-bool has_lexical_content(std::string_view s) {
+constexpr bool has_lexical_content(std::string_view s) noexcept {
     return !same_word(s, "");
 }
 
@@ -132,8 +132,17 @@ bool competing_overlap(const Word &a, const Word &b) noexcept {
 }
 
 static_assert(span_midpoint(100, 300) == 200 && span_midpoint(300, 100) == 300);
+static_assert(scalar_weight("Hi \xF0\x9F\xA6\x8A") == 5);
+static_assert(quantize_conf(-0.2f) == 0 && quantize_conf(0.5556f) == 556 && quantize_conf(1.5f) == 1000 &&
+              quantize_conf(std::numeric_limits<float>::quiet_NaN()) == 0);
+static_assert(has_lexical_content("word!") && !has_lexical_content(""));
 static_assert(dp_better(DpCell{3, 100, 10}, DpCell{2, 0, 99}) &&
               dp_better(DpCell{2, 50, 10}, DpCell{2, 80, 99}));
+static_assert([]() constexpr {
+    size_t d = 0;
+    return spans_correspond(100, 300, 120, 320, 200, 100, d) && d == 20 &&
+           !spans_correspond(300, 400, 100, 200, 250, 500, d);
+}());
 static_assert(intervals_compete(100, 500, 200, 600) && intervals_compete(0, 1000, 0, 100) &&
               !intervals_compete(100, 200, 200, 300) && !intervals_compete(0, 100, 0, 1000) &&
               !intervals_compete(0, 1000, 950, 1950));
@@ -332,12 +341,6 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
         i0 = i1;
         j0 = j1;
     };
-    const auto ends_sentence = [](std::string_view s) {
-        return !s.empty() && (s.back() == '.' || s.back() == '!' || s.back() == '?');
-    };
-    const auto starts_upper = [](std::string_view s) {
-        return !s.empty() && std::isupper(static_cast<unsigned char>(s.front())) != 0;
-    };
     for (size_t i = 0, j = 0; i < m && j < n;) {
         if (const auto c11 = cand_11(i, j); c11 && !dp_better(at(i, j), *c11)) {
             take_unmatched(i, j);
@@ -347,11 +350,11 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             Word chosen = prefer_a ? std::move(tail_a[i]) : head_b[j];
             // A chunk cut through speech induces spurious terminal punctuation on tail_a's final word and spurious
             // sentence-initial capitalization on head_b's first word; prefer the interior hearing's orthography.
-            if (prefer_a && i + 1 == m && j + 1 < n && ends_sentence(chosen.text) && !ends_sentence(head_b[j].text) &&
-                !starts_upper(head_b[j].text)) {
+            if (prefer_a && i + 1 == m && j + 1 < n && ends_with_sentence_terminator(chosen.text) &&
+                !ends_with_sentence_terminator(head_b[j].text) && !starts_ascii_upper(head_b[j].text)) {
                 chosen.text = head_b[j].text;
-            } else if (!prefer_a && j == 0 && i > 0 && starts_upper(chosen.text) && !starts_upper(tail_a[i].text) &&
-                       !ends_sentence(tail_a[i].text)) {
+            } else if (!prefer_a && j == 0 && i > 0 && starts_ascii_upper(chosen.text) &&
+                       !starts_ascii_upper(tail_a[i].text) && !ends_with_sentence_terminator(tail_a[i].text)) {
                 chosen.text = tail_a[i].text;
             }
             chosen.confidence = confidence;
@@ -367,9 +370,9 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             chosen.confidence =
                 std::max(chosen.confidence, std::min(tail_a[i].confidence, tail_a[i + 1].confidence));
             chosen.margin = std::max(chosen.margin, std::min(tail_a[i].margin, tail_a[i + 1].margin));
-            if (j == 0 && i > 0 && starts_upper(chosen.text) && !starts_upper(tail_a[i].text) &&
-                !ends_sentence(tail_a[i].text)) {
-                chosen.text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(chosen.text[0])));
+            if (j == 0 && i > 0 && starts_ascii_upper(chosen.text) && !starts_ascii_upper(tail_a[i].text) &&
+                !ends_with_sentence_terminator(tail_a[i].text)) {
+                chosen.text[0] = fold_ascii_lower(chosen.text[0]);
             }
             merged.push_back(std::move(chosen));
             i += 2;
@@ -384,8 +387,8 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             chosen.confidence =
                 std::max(chosen.confidence, std::min(head_b[j].confidence, head_b[j + 1].confidence));
             chosen.margin = std::max(chosen.margin, std::min(head_b[j].margin, head_b[j + 1].margin));
-            if (i + 1 == m && j + 2 < n && ends_sentence(chosen.text) && !ends_sentence(head_b[j + 1].text) &&
-                !starts_upper(head_b[j + 1].text)) {
+            if (i + 1 == m && j + 2 < n && ends_with_sentence_terminator(chosen.text) &&
+                !ends_with_sentence_terminator(head_b[j + 1].text) && !starts_ascii_upper(head_b[j + 1].text)) {
                 chosen.text.pop_back();
             }
             merged.push_back(std::move(chosen));

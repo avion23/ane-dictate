@@ -244,13 +244,12 @@ class Sha256 {
         for (size_t i = 0; i < 8; ++i)
             len_be[i] = uint8_t((bit_len >> ((7 - i) * 8)) & 0xffu);
         update(len_be.data(), len_be.size());
-        constexpr char hex[] = "0123456789abcdef";
         std::array<char, 64> out{};
         for (size_t i = 0; i < 8; ++i) {
             for (size_t b = 0; b < 4; ++b) {
-                const uint8_t byte = uint8_t((state_[i] >> ((3 - b) * 8)) & 0xffu);
-                out[i * 8 + b * 2] = hex[byte >> 4];
-                out[i * 8 + b * 2 + 1] = hex[byte & 0x0fu];
+                const auto hex = byte_to_hex(uint8_t((state_[i] >> ((3 - b) * 8)) & 0xffu));
+                out[i * 8 + b * 2] = hex[0];
+                out[i * 8 + b * 2 + 1] = hex[1];
             }
         }
         return out;

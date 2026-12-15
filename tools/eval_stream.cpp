@@ -46,17 +46,15 @@ std::vector<Mode> parse_modes(std::string_view arg) {
     if (arg == "both")
         return {Mode::batch, Mode::live};
     std::vector<Mode> modes;
-    for (size_t at = 0; at <= arg.size();) {
-        const size_t end = std::min(arg.find(',', at), arg.size());
-        const auto name = arg.substr(at, end - at);
+    (void)for_each_comma_token(arg, [&](std::string_view name) {
         if (name != "batch" && name != "live")
             throw std::invalid_argument("mode must be batch, live, both, or a comma-separated list of batch and live");
         const Mode mode = name == "batch" ? Mode::batch : Mode::live;
         if (std::find(modes.begin(), modes.end(), mode) != modes.end())
             throw std::invalid_argument("mode listed twice: " + std::string(name));
         modes.push_back(mode);
-        at = end + 1;
-    }
+        return true;
+    });
     return modes;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/types.hpp"
+#include "core/utf8.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -48,8 +49,93 @@ inline size_t count_typed_words(std::string_view text, size_t before) {
     const size_t words = split_words(text).size();
     return words - (words > 0 && before > 0 && text.front() != ' ' ? 1 : 0);
 }
-// Equal up to ASCII case and leading/trailing punctuation, so "Bad" and "bad?" agree.
-bool same_word(std::string_view a, std::string_view b);
+namespace detail {
+constexpr bool is_edge_punct(uint32_t cp) noexcept {
+    if (cp < 0x80u) {
+        return cp == '.' || cp == ',' || cp == '!' || cp == '?' || cp == ';' || cp == ':' || cp == '(' ||
+               cp == ')' || cp == '[' || cp == ']' || cp == '"' || cp == '\'';
+    }
+    return cp == 0x00A1u || cp == 0x00ABu || cp == 0x00BBu || cp == 0x00BFu ||
+           (cp >= 0x2018u && cp <= 0x201Fu) || cp == 0x2026u || cp == 0x2039u || cp == 0x203Au ||
+           cp == 0x3001u || cp == 0x3002u;
+}
+
+constexpr uint32_t fold_case_cp(uint32_t cp) noexcept {
+    if (cp >= 'A' && cp <= 'Z')
+        return cp + 0x20u;
+    if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu))
+        return cp + 0x20u;
+    if (cp == 0x0152u) // Œ -> œ
+        return 0x0153u;
+    if (cp == 0x0178u) // Ÿ -> ÿ
+        return 0x00FFu;
+    if (cp >= 0x0100u && cp <= 0x017Eu) {
+        if ((cp <= 0x012Eu || (cp >= 0x0132u && cp <= 0x0136u) || (cp >= 0x014Au && cp <= 0x0176u)) && (cp & 1u) == 0u)
+            return cp + 1u;
+        if (((cp >= 0x0139u && cp <= 0x0147u) || (cp >= 0x0179u && cp <= 0x017Du)) && (cp & 1u) == 1u)
+            return cp + 1u;
+    }
+    if (cp >= 0x0410u && cp <= 0x042Fu) // Cyrillic А-Я -> а-я
+        return cp + 0x20u;
+    if (cp == 0x0401u) // Ё -> ё
+        return 0x0451u;
+    return cp;
+}
+
+constexpr std::string_view stem(std::string_view word) noexcept {
+    while (!word.empty()) {
+        size_t next = 0;
+        if (!is_edge_punct(decode_utf8_advance(word, next)))
+            break;
+        word.remove_prefix(next);
+    }
+    while (!word.empty()) {
+        size_t tail = 0;
+        if (!is_edge_punct(decode_utf8_last(word, tail)))
+            break;
+        word.remove_suffix(tail);
+    }
+    return word;
+}
+
+constexpr bool eq_utf8_ci(std::string_view x, std::string_view y) noexcept {
+    size_t px = 0, py = 0;
+    while (px < x.size() && py < y.size()) {
+        const uint32_t cx = decode_utf8_advance(x, px);
+        const uint32_t cy = decode_utf8_advance(y, py);
+        if (cx == 0xFFFDu || cy == 0xFFFDu) {
+            if (cx != cy || x[px - 1] != y[py - 1])
+                return false;
+        } else if (fold_case_cp(cx) != fold_case_cp(cy)) {
+            return false;
+        }
+    }
+    return px == x.size() && py == y.size();
+}
+
+constexpr std::string_view fold_title_alias(std::string_view s) noexcept {
+    constexpr std::pair<std::string_view, std::string_view> kTitleAliases[] = {
+        {"mr", "mister"}, {"mrs", "missus"}, {"dr", "doctor"}};
+    for (const auto &[abbr, full] : kTitleAliases) {
+        if (eq_utf8_ci(s, abbr))
+            return full;
+    }
+    return s;
+}
+} // namespace detail
+
+// Equal up to Unicode Latin/Cyrillic case, title aliases, and leading/trailing punctuation, so "Bad" and "bad?" agree.
+constexpr bool same_word(std::string_view a, std::string_view b) noexcept {
+    const auto sa = detail::stem(a), sb = detail::stem(b);
+    if (sa.empty() && sb.empty())
+        return a == b;
+    return detail::eq_utf8_ci(detail::fold_title_alias(sa), detail::fold_title_alias(sb));
+}
+
+static_assert(detail::stem("\xC2\xABHello!\xC2\xBB") == "Hello" && detail::fold_case_cp(0x0152u) == 0x0153u);
+static_assert(same_word("Bad", "bad?") && same_word("Mr.", "mister") && same_word("Dr.", "DOCTOR") &&
+              same_word("\xC2\xAB\xC3\x9C" "ber!\xC2\xBB", "\xC3\xBC" "ber") && same_word("...", "...") &&
+              !same_word("...", "?!") && !same_word("bad", ""));
 // Returns the text to type for `hypothesis`, the window's newest transcript. Its words after the committed ones
 // (found by their last words, so an earlier word that splits or merges does not shift them) that also start the
 // pending words of the previous transcript are typed. `hold_words` words are held back at the tail (e.g. 1 during
@@ -83,7 +169,7 @@ struct HudWord {
     float confidence = 1.f;
     bool pending = false;
 };
-inline bool operator==(const HudWord &a, const HudWord &b) {
+inline bool operator==(const HudWord &a, const HudWord &b) noexcept {
     return a.text == b.text && a.confidence == b.confidence && a.pending == b.pending;
 }
 
@@ -95,7 +181,7 @@ struct HudSnapshot {
     bool settling_tail = false; // words are pending: the last one shown is not typed yet
 };
 // Bit-exact on purpose: this only decides whether the HUD has anything new to draw.
-inline bool operator==(const HudSnapshot &a, const HudSnapshot &b) {
+inline bool operator==(const HudSnapshot &a, const HudSnapshot &b) noexcept {
     return a.words == b.words && a.decidedness == b.decidedness && a.settling_tail == b.settling_tail;
 }
 

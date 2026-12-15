@@ -15,7 +15,7 @@ constexpr bool ends_sentence(std::string_view word) noexcept {
     // Behind closing quotes and brackets: "done." and (done?) end a sentence too.
     while (!word.empty() && (word.back() == '"' || word.back() == '\'' || word.back() == ')' || word.back() == ']'))
         word.remove_suffix(1);
-    return !word.empty() && (word.back() == '.' || word.back() == '?' || word.back() == '!');
+    return ends_with_sentence_terminator(word);
 }
 
 constexpr float sanitize_confidence(float c) noexcept {

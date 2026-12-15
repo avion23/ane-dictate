@@ -473,6 +473,9 @@ constexpr uint64_t us_to_ticks(uint64_t freq_hz, uint64_t us) noexcept {
     return (eff_freq * us + 999999ull) / 1000000ull;
 }
 
+static_assert(stream_chunk_rows(16384, 6) == 456 && gemm_chunk_rows(16384, 48, 6) == 32 &&
+              us_to_ticks(24000000, 100) == 2400);
+
 constexpr uintptr_t kLaneWakeIdent = 1;
 
 int open_user_kq() {
@@ -606,6 +609,27 @@ void gemm8_impl(Matrix8View m, const int8_t *x, const float *x_scale, size_t bat
 
 } // namespace
 
+float quantize_finite_with_peak(const float *x, int8_t *q, size_t n, float peak) noexcept {
+    // Below this 127 / peak nears overflow: the codes would saturate (the negative peak to -128) and lose their
+    // ratios. Such a vector contributes nothing at float32 resolution, so it quantizes as zero.
+    constexpr float min_peak = 0x1p-100f;
+    if (peak < min_peak) {
+        std::memset(q, 0, n);
+        return 0.f;
+    }
+    const float32x4_t vinv = vdupq_n_f32(127.f / peak);
+    for (size_t i = 0; i < n; i += 16) {
+        const int32x4_t a0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv));
+        const int32x4_t a1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv));
+        const int32x4_t a2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv));
+        const int32x4_t a3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv));
+        const int16x8_t b0 = vcombine_s16(vqmovn_s32(a0), vqmovn_s32(a1));
+        const int16x8_t b1 = vcombine_s16(vqmovn_s32(a2), vqmovn_s32(a3));
+        vst1q_s8(q + i, vcombine_s8(vqmovn_s16(b0), vqmovn_s16(b1)));
+    }
+    return peak / 127.f;
+}
+
 float quantize_vec(const float *x, int8_t *q, size_t n) {
     validate_k(n, "quantize_vec");
     if (!x || !q)
@@ -621,25 +645,7 @@ float quantize_vec(const float *x, int8_t *q, size_t n) {
     const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
     if (!std::isfinite(peak))
         throw std::invalid_argument("non-finite INT8 input");
-    // Below this 127 / peak nears overflow: the codes would saturate (the negative peak to -128) and lose their
-    // ratios. Such a vector contributes nothing at float32 resolution, so it quantizes as zero.
-    constexpr float min_peak = 0x1p-100f;
-    if (peak < min_peak) {
-        std::memset(q, 0, n);
-        return 0.f;
-    }
-    const float inv = 127.f / peak;
-    const float32x4_t vinv = vdupq_n_f32(inv);
-    for (size_t i = 0; i < n; i += 16) {
-        const int32x4_t a0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv));
-        const int32x4_t a1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv));
-        const int32x4_t a2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv));
-        const int32x4_t a3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv));
-        const int16x8_t b0 = vcombine_s16(vqmovn_s32(a0), vqmovn_s32(a1));
-        const int16x8_t b1 = vcombine_s16(vqmovn_s32(a2), vqmovn_s32(a3));
-        vst1q_s8(q + i, vcombine_s8(vqmovn_s16(b0), vqmovn_s16(b1)));
-    }
-    return peak / 127.f;
+    return quantize_finite_with_peak(x, q, n, peak);
 }
 
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols) {
@@ -753,7 +759,11 @@ LaneTeam::LaneTeam(size_t lanes)
     }
 }
 
-LaneTeam::~LaneTeam() { shutdown_workers(n_lanes_ > 1 ? n_lanes_ - 1 : 0); }
+LaneTeam::~LaneTeam() {
+    static_assert(unpack_worker_gen(pack_worker_state(0x123456789ULL, kPhaseSkipped)) == 0x123456789ULL &&
+                  unpack_worker_phase(pack_worker_state(7u, kPhaseRunning)) == kPhaseRunning);
+    shutdown_workers(n_lanes_ > 1 ? n_lanes_ - 1 : 0);
+}
 
 void LaneTeam::shutdown_workers(size_t started_workers) noexcept {
     if (started_workers > 0) {

@@ -4,7 +4,6 @@
 #include <Carbon/Carbon.h>
 #include <Security/Security.h>
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -164,7 +163,7 @@ std::string lowercase_basename_for_pid(pid_t pid) {
         sv.remove_prefix(slash + 1);
     std::string lower(sv);
     for (char &c : lower)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        c = fold_ascii_lower(c);
     return lower;
 }
 
@@ -280,14 +279,13 @@ BinaryCodeSignInfo inspect_code_signature(std::string_view binary_path) {
     if (const auto id_str = cf_dict_get<CFStringRef>(info.get(), kSecCodeInfoIdentifier, CFStringGetTypeID()))
         out.identifier = cfstring_to_utf8(id_str);
     if (const auto unique_data = cf_dict_get<CFDataRef>(info.get(), kSecCodeInfoUnique, CFDataGetTypeID())) {
-        constexpr char kHex[] = "0123456789abcdef";
         const UInt8 *bytes = CFDataGetBytePtr(unique_data);
         const CFIndex len = std::min<CFIndex>(CFDataGetLength(unique_data), 8);
         if (bytes && len > 0) {
             out.cdhash.reserve(static_cast<size_t>(len) * 2u);
             for (CFIndex i = 0; i < len; ++i) {
-                out.cdhash.push_back(kHex[(bytes[i] >> 4u) & 0x0Fu]);
-                out.cdhash.push_back(kHex[bytes[i] & 0x0Fu]);
+                const auto hex = byte_to_hex(bytes[i]);
+                out.cdhash.append(hex.data(), hex.size());
             }
         }
     }

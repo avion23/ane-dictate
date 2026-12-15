@@ -49,6 +49,8 @@ size_t safetensors_elem_count(const std::vector<int64_t> &shape, const std::stri
 // Read-only mmap-backed safetensors reader with strict JSON header validation, zero-copy aligned views,
 // and alignment-safe F16/F32/I8/U16 extraction. Throws std::runtime_error on malformed metadata or non-finite floats.
 class SafetensorsFile {
+    void verify_entry_bytes(const SafetensorsEntry &e, size_t elems, size_t elem_bytes,
+                            const std::string &name) const;
     const SafetensorsEntry &find_entry(const std::string &name) const;
     std::unordered_map<std::string, SafetensorsEntry>::iterator
     find_checked(const std::string &name, const std::vector<int64_t> &shape, const char *expected_dtype,

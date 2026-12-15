@@ -2,7 +2,6 @@
 #include "core/json.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -69,28 +68,20 @@ std::optional<ManifestHint> read_manifest_hint(std::string_view json_text) {
     ManifestHint hint{};
     try {
         JsonReader jr(json_text, "bundle_manifest.json");
-        jr.expect('{');
-        if (!jr.try_consume('}')) {
-            for (;;) {
-                const std::string key = jr.read_string();
-                jr.expect(':');
-                if (key == "stages") {
-                    const uint64_t st = jr.read_u64();
-                    if (st > std::numeric_limits<size_t>::max())
-                        return std::nullopt;
-                    hint.stages = static_cast<size_t>(st);
-                } else if (key == "model_family") {
-                    if (!is_cohere_family_tag(jr.read_string()))
-                        return std::nullopt;
-                    hint.present = true;
-                } else {
-                    jr.skip_value(1);
-                }
-                if (jr.try_consume('}'))
-                    break;
-                jr.expect(',');
+        jr.for_each_member([&](std::string_view key) {
+            if (key == "stages") {
+                const uint64_t st = jr.read_u64();
+                if (st > std::numeric_limits<size_t>::max())
+                    throw std::runtime_error("stages overflow");
+                hint.stages = static_cast<size_t>(st);
+            } else if (key == "model_family") {
+                if (!is_cohere_family_tag(jr.read_string()))
+                    throw std::runtime_error("unsupported model_family");
+                hint.present = true;
+            } else {
+                jr.skip_value(1);
             }
-        }
+        });
         jr.expect_eof();
     } catch (...) {
         return std::nullopt;
@@ -190,33 +181,27 @@ class ManifestJsonParser {
     }
 
     std::vector<int> parse_int_array() {
-        jr_.expect('[', "at start of buckets array");
         std::vector<int> out;
-        if (jr_.try_consume(']'))
-            return out;
-        for (;;) {
-            const uint64_t val = jr_.read_u64();
-            if (val == 0 || val > 65536ULL)
-                throw std::runtime_error("bundle_manifest.json: invalid bucket capacity");
-            out.push_back(int(val));
-            if (jr_.try_consume(']'))
-                return out;
-            jr_.expect(',', "in buckets array");
-        }
+        jr_.for_each_element(
+            [&] {
+                const uint64_t val = jr_.read_u64();
+                if (val == 0 || val > 65536ULL)
+                    throw std::runtime_error("bundle_manifest.json: invalid bucket capacity");
+                out.push_back(int(val));
+            },
+            "at start of buckets array", "in buckets array");
+        return out;
     }
 
     ManifestFileEntry parse_file_entry(std::string rel_path) {
         if (!is_safe_manifest_rel_path(rel_path))
             throw std::runtime_error("bundle_manifest.json: unsafe file path '" + rel_path + "'");
-        jr_.expect('{', "at start of file entry");
         bool has_bytes = false;
         bool has_sha = false;
         ManifestFileEntry entry{};
         entry.rel_path = std::move(rel_path);
-        if (!jr_.try_consume('}')) {
-            for (;;) {
-                const std::string field = jr_.read_string();
-                jr_.expect(':', "after file entry key");
+        jr_.for_each_member(
+            [&](std::string_view field) {
                 if (field == "bytes") {
                     mark_unique_key(has_bytes, "'bytes' for " + entry.rel_path);
                     entry.bytes = jr_.read_u64();
@@ -226,11 +211,8 @@ class ManifestJsonParser {
                 } else {
                     jr_.skip_value(1);
                 }
-                if (jr_.try_consume('}'))
-                    break;
-                jr_.expect(',', "in file entry");
-            }
-        }
+            },
+            "at start of file entry", "after file entry key", "in file entry");
         if (!has_bytes || entry.bytes == 0)
             throw std::runtime_error("bundle_manifest.json: missing or zero 'bytes' for " + entry.rel_path);
         if (!has_sha || !is_valid_sha256_hex(entry.sha256))
@@ -239,18 +221,10 @@ class ManifestJsonParser {
     }
 
     std::vector<ManifestFileEntry> parse_files_object() {
-        jr_.expect('{', "at start of 'files' object");
         std::vector<ManifestFileEntry> out;
-        if (!jr_.try_consume('}')) {
-            for (;;) {
-                std::string rel_path = jr_.read_string();
-                jr_.expect(':', "after file path key");
-                out.push_back(parse_file_entry(std::move(rel_path)));
-                if (jr_.try_consume('}'))
-                    break;
-                jr_.expect(',', "in 'files' object");
-            }
-        }
+        jr_.for_each_member(
+            [&](std::string rel_path) { out.push_back(parse_file_entry(std::move(rel_path))); },
+            "at start of 'files' object", "after file path key", "in 'files' object");
         return out;
     }
 
@@ -258,7 +232,6 @@ class ManifestJsonParser {
     explicit ManifestJsonParser(std::string_view src) noexcept : jr_(src, "bundle_manifest.json") {}
 
     BundleManifest parse_root() {
-        jr_.expect('{', "at start of bundle_manifest.json");
         BundleManifest manifest{};
         bool has_schema = false;
         bool has_family = false;
@@ -268,10 +241,8 @@ class ManifestJsonParser {
         bool has_vocab = false;
         bool has_files = false;
 
-        if (!jr_.try_consume('}')) {
-            for (;;) {
-                const std::string key = jr_.read_string();
-                jr_.expect(':', "after top-level key");
+        jr_.for_each_member(
+            [&](std::string_view key) {
                 if (key == "schema_version") {
                     mark_unique_key(has_schema, "'schema_version' key");
                     const uint64_t ver = jr_.read_u64();
@@ -316,11 +287,8 @@ class ManifestJsonParser {
                 } else {
                     jr_.skip_value(1);
                 }
-                if (jr_.try_consume('}'))
-                    break;
-                jr_.expect(',', "at top level of bundle_manifest.json");
-            }
-        }
+            },
+            "at start of bundle_manifest.json", "after top-level key", "at top level of bundle_manifest.json");
         jr_.expect_eof();
         if (!has_schema)
             throw std::runtime_error("bundle_manifest.json: missing 'schema_version'");

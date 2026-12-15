@@ -175,22 +175,7 @@ bool rmsnorm_to_f16(const float *x, const float *w, size_t dim, float eps, float
 float quantize_with_peak_neon(const float *x, int8_t *q, size_t n, float peak) {
     if (!std::isfinite(peak))
         throw std::runtime_error("cohere: non-finite activation during quantization");
-    constexpr float min_peak = 0x1p-100f;
-    if (peak < min_peak) {
-        std::memset(q, 0, n);
-        return 0.f;
-    }
-    const float32x4_t vinv = vdupq_n_f32(127.f / peak);
-    for (size_t i = 0; i < n; i += 16) {
-        const int32x4_t a0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv));
-        const int32x4_t a1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv));
-        const int32x4_t a2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv));
-        const int32x4_t a3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv));
-        const int16x8_t b0 = vcombine_s16(vqmovn_s32(a0), vqmovn_s32(a1));
-        const int16x8_t b1 = vcombine_s16(vqmovn_s32(a2), vqmovn_s32(a3));
-        vst1q_s8(q + i, vcombine_s8(vqmovn_s16(b0), vqmovn_s16(b1)));
-    }
-    return peak / 127.f;
+    return simd::quantize_finite_with_peak(x, q, n, peak);
 }
 
 float rmsnorm_and_quantize(const float *x, const float *w, size_t dim, float eps, float *norm_out, int8_t *q_out) {
@@ -590,18 +575,6 @@ std::string decode_vocab_piece(std::string_view piece) {
         }
     }
     return out;
-}
-
-template <typename ElemFn> void read_json_array(JsonReader &r, ElemFn &&on_elem) {
-    r.expect('[');
-    if (r.try_consume(']'))
-        return;
-    for (;;) {
-        on_elem();
-        if (r.try_consume(']'))
-            return;
-        r.expect(',');
-    }
 }
 
 void validate_cohere_vocab(const CohereVocab &v) {
@@ -1430,65 +1403,47 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
     CohereVocab voc{};
     std::vector<int> special_list;
 
-    r.expect('{');
-    if (!r.try_consume('}')) {
-        for (;;) {
-            const std::string key = r.read_string();
-            r.expect(':');
-            if (key == "enc_hidden")
-                voc.enc_hidden = r.read_int();
-            else if (key == "enc_layers")
-                voc.enc_layers = r.read_int();
-            else if (key == "enc_heads")
-                voc.enc_heads = r.read_int();
-            else if (key == "dec_hidden")
-                voc.dec_hidden = r.read_int();
-            else if (key == "dec_layers")
-                voc.dec_layers = r.read_int();
-            else if (key == "dec_q_heads")
-                voc.dec_q_heads = r.read_int();
-            else if (key == "dec_kv_heads")
-                voc.dec_kv_heads = r.read_int();
-            else if (key == "dec_head_dim")
-                voc.dec_head_dim = r.read_int();
-            else if (key == "dec_ffn")
-                voc.dec_ffn = r.read_int();
-            else if (key == "dec_vocab")
-                voc.dec_vocab = r.read_int();
-            else if (key == "rms_norm_eps")
-                voc.rms_norm_eps = float(r.read_double());
-            else if (key == "rope_theta")
-                voc.rope_theta = float(r.read_double());
-            else if (key == "eos_id")
-                voc.eos_id = r.read_int();
-            else if (key == "nospeech_id")
-                voc.nospeech_id = r.read_int();
-            else if (key == "max_length")
-                voc.max_length = r.read_int();
-            else if (key == "control_ids") {
-                r.expect('{');
-                if (!r.try_consume('}')) {
-                    for (;;) {
-                        const std::string ckey = r.read_string();
-                        r.expect(':');
-                        voc.control_ids[ckey] = r.read_int();
-                        if (r.try_consume('}'))
-                            break;
-                        r.expect(',');
-                    }
-                }
-            } else if (key == "special_ids") {
-                read_json_array(r, [&] { special_list.push_back(r.read_int()); });
-            } else if (key == "pieces") {
-                read_json_array(r, [&] { voc.raw_pieces.push_back(r.read_string()); });
-            } else {
-                r.skip_value();
-            }
-            if (r.try_consume('}'))
-                break;
-            r.expect(',');
+    r.for_each_member([&](std::string_view key) {
+        if (key == "enc_hidden")
+            voc.enc_hidden = r.read_int();
+        else if (key == "enc_layers")
+            voc.enc_layers = r.read_int();
+        else if (key == "enc_heads")
+            voc.enc_heads = r.read_int();
+        else if (key == "dec_hidden")
+            voc.dec_hidden = r.read_int();
+        else if (key == "dec_layers")
+            voc.dec_layers = r.read_int();
+        else if (key == "dec_q_heads")
+            voc.dec_q_heads = r.read_int();
+        else if (key == "dec_kv_heads")
+            voc.dec_kv_heads = r.read_int();
+        else if (key == "dec_head_dim")
+            voc.dec_head_dim = r.read_int();
+        else if (key == "dec_ffn")
+            voc.dec_ffn = r.read_int();
+        else if (key == "dec_vocab")
+            voc.dec_vocab = r.read_int();
+        else if (key == "rms_norm_eps")
+            voc.rms_norm_eps = float(r.read_double());
+        else if (key == "rope_theta")
+            voc.rope_theta = float(r.read_double());
+        else if (key == "eos_id")
+            voc.eos_id = r.read_int();
+        else if (key == "nospeech_id")
+            voc.nospeech_id = r.read_int();
+        else if (key == "max_length")
+            voc.max_length = r.read_int();
+        else if (key == "control_ids") {
+            r.for_each_member([&](std::string ckey) { voc.control_ids[std::move(ckey)] = r.read_int(); });
+        } else if (key == "special_ids") {
+            r.for_each_element([&] { special_list.push_back(r.read_int()); });
+        } else if (key == "pieces") {
+            r.for_each_element([&] { voc.raw_pieces.push_back(r.read_string()); });
+        } else {
+            r.skip_value();
         }
-    }
+    });
     r.expect_eof();
 
     if (voc.dec_vocab <= 0 || voc.dec_vocab > 65536 || int(voc.raw_pieces.size()) != voc.dec_vocab)
