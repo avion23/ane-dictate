@@ -191,19 +191,16 @@ SafetensorsFile::find_checked(const std::string &name, const std::vector<int64_t
     return it;
 }
 
-const std::string &SafetensorsFile::dtype_of(const std::string &name) const {
+const SafetensorsEntry &SafetensorsFile::find_entry(const std::string &name) const {
     const auto it = entries_.find(name);
     if (it == entries_.end())
         throw std::runtime_error(path_ + ": missing " + name);
-    return it->second.dtype;
+    return it->second;
 }
 
-const std::vector<int64_t> &SafetensorsFile::shape_of(const std::string &name) const {
-    const auto it = entries_.find(name);
-    if (it == entries_.end())
-        throw std::runtime_error(path_ + ": missing " + name);
-    return it->second.shape;
-}
+const std::string &SafetensorsFile::dtype_of(const std::string &name) const { return find_entry(name).dtype; }
+
+const std::vector<int64_t> &SafetensorsFile::shape_of(const std::string &name) const { return find_entry(name).shape; }
 
 const int8_t *SafetensorsFile::take_i8_view(const std::string &name, const std::vector<int64_t> &shape) {
     size_t elems = 0;

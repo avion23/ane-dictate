@@ -235,10 +235,9 @@ std::optional<std::string> request_impl(const std::string &socket, const std::st
     }
     if (!set_timeouts(fd.get(), reply_timeout, io_timeout))
         throw system_error("setsockopt");
-    const auto send_deadline =
-        Clock::now() + std::chrono::seconds(io_timeout.tv_sec) + std::chrono::microseconds(io_timeout.tv_usec);
+    const auto send_deadline = Clock::now() + to_duration(io_timeout);
     write_all(fd.get(), line + "\n", send_deadline);
-    auto reply = read_line(fd.get(), max_reply, Clock::now() + std::chrono::seconds(reply_timeout.tv_sec));
+    auto reply = read_line(fd.get(), max_reply, Clock::now() + to_duration(reply_timeout));
     if (!reply)
         throw std::runtime_error(socket + ": daemon closed the connection without a reply");
     return reply;
@@ -264,8 +263,7 @@ ClientReactor::ClientReactor(int kq_fd, int listener_fd, Handler handler, Clock:
           AsyncHandler([h = std::move(handler)](uint64_t, std::string_view line) -> std::optional<std::string> {
               return h(line);
           }),
-          timeout, std::chrono::seconds(reply_timeout.tv_sec) + std::chrono::microseconds(reply_timeout.tv_usec),
-          max_line, max_out) {}
+          timeout, to_duration(reply_timeout), max_line, max_out) {}
 
 ClientReactor::ClientReactor(int kq_fd, int listener_fd, AsyncHandler handler, Clock::duration timeout,
                              Clock::duration pending_timeout, size_t max_line, size_t max_out)
@@ -300,18 +298,20 @@ ClientReactor::Slot *ClientReactor::allocate_slot() noexcept {
 void ClientReactor::set_listener_enabled(bool enable) noexcept {
     if (kq_fd_ < 0 || listener_fd_ < 0)
         return;
-    struct kevent ev {};
-    EV_SET(&ev, listener_fd_, EVFILT_READ, enable ? EV_ENABLE : EV_DISABLE, 0, 0, nullptr);
-    (void)kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr);
+    (void)try_arm_filter(listener_fd_, EVFILT_READ, enable ? EV_ENABLE : EV_DISABLE);
     listener_paused_ = !enable;
 }
 
-void ClientReactor::arm_filter(int fd, int16_t filter, uint16_t flags) const noexcept {
+bool ClientReactor::try_arm_filter(int fd, int16_t filter, uint16_t flags) const noexcept {
     if (kq_fd_ < 0 || fd < 0)
-        return;
+        return false;
     struct kevent ev {};
     EV_SET(&ev, fd, filter, flags, 0, 0, nullptr);
-    (void)kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr);
+    return kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr) == 0;
+}
+
+void ClientReactor::arm_filter(int fd, int16_t filter, uint16_t flags) const noexcept {
+    (void)try_arm_filter(fd, filter, flags);
 }
 
 void ClientReactor::close_slot(Slot &slot) noexcept {
@@ -381,9 +381,7 @@ void ClientReactor::accept_available() {
         slot->tx.clear();
         slot->tx_off = 0;
         slot->deadline = Clock::now() + timeout_;
-        struct kevent ev {};
-        EV_SET(&ev, slot->fd.get(), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
-        if (kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr) != 0) {
+        if (!try_arm_filter(slot->fd.get(), EVFILT_READ, EV_ADD | EV_ENABLE)) {
             close_slot(*slot);
             continue;
         }
@@ -402,12 +400,8 @@ void ClientReactor::begin_write(Slot &slot, std::string reply) {
     slot.tx_off = 0;
     slot.deadline = Clock::now() + timeout_;
     on_writable(slot);
-    if (slot.phase == Phase::writing) {
-        struct kevent ev {};
-        EV_SET(&ev, slot.fd.get(), EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, nullptr);
-        if (kevent(kq_fd_, &ev, 1, nullptr, 0, nullptr) != 0)
-            close_slot(slot);
-    }
+    if (slot.phase == Phase::writing && !try_arm_filter(slot.fd.get(), EVFILT_WRITE, EV_ADD | EV_ENABLE))
+        close_slot(slot);
 }
 
 void ClientReactor::on_readable(Slot &slot) {

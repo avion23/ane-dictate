@@ -6,6 +6,14 @@
 namespace dictate::ane_io {
 
 inline constexpr float fp16_min_normal = 0x1p-14f;
+inline constexpr uint32_t f32_exponent_mask = 0x7F800000u;
+inline constexpr uint32_t f32_abs_mask = 0x7FFFFFFFu;
+inline constexpr uint32_t f32_f16_overflow_bits = 0x477FF000u; // |x| == 65520.0f (rounds to FP16 Inf)
+inline constexpr uint16_t f16_exponent_mask = 0x7C00u;
+
+constexpr bool f32_bits_fit_f16(uint32_t bits) noexcept { return (bits & f32_abs_mask) < f32_f16_overflow_bits; }
+static_assert(f32_bits_fit_f16(0x477FE000u) && !f32_bits_fit_f16(f32_f16_overflow_bits) &&
+              !f32_bits_fit_f16(f32_exponent_mask));
 
 // True when no value is NaN or +-Inf (IEEE-754 binary32 exponent field all ones).
 bool all_finite(const float *x, size_t n);

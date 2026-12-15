@@ -140,10 +140,26 @@ enum class JsonEscapeStyle : uint8_t {
     named_ctrl,   // \b, \f, \n, \r, \t for standard C0 controls; \u00XX for remaining < 0x20 and 0x7F
 };
 
+constexpr char json_named_ctrl_escape(uint8_t b) noexcept {
+    switch (b) {
+    case '\b':
+        return 'b';
+    case '\f':
+        return 'f';
+    case '\n':
+        return 'n';
+    case '\r':
+        return 'r';
+    case '\t':
+        return 't';
+    }
+    return '\0';
+}
+
 // Appends s as a quoted RFC 8259 JSON string literal, replacing malformed UTF-8 bytes with \ufffd.
 inline void append_json_string(std::string &out, std::string_view s,
                                JsonEscapeStyle style = JsonEscapeStyle::named_ctrl) {
-    static constexpr char kHex[] = "0123456789abcdef";
+    constexpr char kHex[] = "0123456789abcdef";
     out.push_back('"');
     for (size_t i = 0; i < s.size();) {
         const size_t n = utf8_seq_len(s, i);
@@ -164,24 +180,9 @@ inline void append_json_string(std::string &out, std::string_view s,
             continue;
         }
         if (style == JsonEscapeStyle::named_ctrl) {
-            if (b == '\b') {
-                out.append("\\b", 2u);
-                continue;
-            }
-            if (b == '\f') {
-                out.append("\\f", 2u);
-                continue;
-            }
-            if (b == '\n') {
-                out.append("\\n", 2u);
-                continue;
-            }
-            if (b == '\r') {
-                out.append("\\r", 2u);
-                continue;
-            }
-            if (b == '\t') {
-                out.append("\\t", 2u);
+            if (const char named = json_named_ctrl_escape(b); named != '\0') {
+                const char esc[2] = {'\\', named};
+                out.append(esc, 2u);
                 continue;
             }
         }
@@ -194,6 +195,18 @@ inline void append_json_string(std::string &out, std::string_view s,
     }
     out.push_back('"');
 }
+
+static_assert(utf8_seq_len("A", 0) == 1 && utf8_seq_len("\xC3\xA9", 0) == 2 &&
+              utf8_seq_len("\xE2\x96\x81", 0) == 3 && utf8_seq_len("\xF0\x9F\x9A\x80", 0) == 4 &&
+              utf8_seq_len("\xC0\xAF", 0) == 0 && utf8_seq_len("\xED\xA0\x80", 0) == 0 &&
+              utf8_seq_len("\xF4\x90\x80\x80", 0) == 0);
+static_assert([]() constexpr {
+    size_t step = 0;
+    const uint32_t first = decode_utf8("\xE2\x96\x81Z", 0, step);
+    size_t tail_len = 0;
+    const uint32_t last = decode_utf8_last("Hi\xF0\x9F\x9A\x80", tail_len);
+    return first == 0x2581u && step == 3u && last == 0x1F680u && tail_len == 4u;
+}());
 
 inline std::string format_json_string(std::string_view s, JsonEscapeStyle style = JsonEscapeStyle::named_ctrl) {
     std::string out;

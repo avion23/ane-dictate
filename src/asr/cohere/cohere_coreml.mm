@@ -39,15 +39,36 @@ struct CohereResolvedPaths {
     fs::path vocab_path;
 };
 
-size_t expected_stage_count(int enc_layers) {
+constexpr size_t expected_stage_count_or_zero(int enc_layers) noexcept {
     if (enc_layers <= 0)
-        throw std::runtime_error("cohere-coreml: invalid enc_layers=" + std::to_string(enc_layers));
+        return 0;
     constexpr int max_layers_per_stage = 24;
     if (enc_layers <= max_layers_per_stage)
         return 1;
     const int step = enc_layers >= 48 ? 16 : max_layers_per_stage;
     return size_t((enc_layers + step - 1) / step);
 }
+
+static_assert(expected_stage_count_or_zero(0) == 0 && expected_stage_count_or_zero(24) == 1 &&
+              expected_stage_count_or_zero(36) == 2 && expected_stage_count_or_zero(48) == 3);
+
+size_t expected_stage_count(int enc_layers) {
+    const size_t n = expected_stage_count_or_zero(enc_layers);
+    if (n == 0)
+        throw std::runtime_error("cohere-coreml: invalid enc_layers=" + std::to_string(enc_layers));
+    return n;
+}
+
+constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (const char ch : s) {
+        h ^= uint64_t(static_cast<unsigned char>(ch));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static_assert(fnv1a_64("") == 14695981039346656037ULL && fnv1a_64("abc") == 0xE71FA2190541574BULL);
 
 std::vector<fs::path> find_stage_dirs(const fs::path &dir, int cap) {
     std::error_code ec;
@@ -209,15 +230,6 @@ std::string stage_cache_fingerprint(const std::vector<fs::path> &stage_paths) {
         }
     }
     return oss.str();
-}
-
-uint64_t fnv1a_64(const std::string &s) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= uint64_t(c);
-        h *= 1099511628211ULL;
-    }
-    return h;
 }
 
 fs::path warm_stamp_path(const std::string &fingerprint) {

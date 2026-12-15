@@ -23,7 +23,7 @@ class SampleWindow {
     size_t limit_ = 0;       // the most samples held at once in sliding_window mode; 0: no limit
     Mode mode_ = Mode::unbounded;
 
-    size_t rel(size_t abs_sample) const { return abs_sample > base_ ? abs_sample - base_ : 0; }
+    size_t rel(size_t abs_sample) const noexcept { return abs_sample > base_ ? abs_sample - base_ : 0; }
 
     void compact_released() {
         if (mode_ != Mode::sliding_window || released_to_ <= base_)
@@ -86,11 +86,11 @@ class SampleWindow {
     }
 
     // The absolute index of the oldest sample still held.
-    size_t base() const { return base_; }
+    size_t base() const noexcept { return base_; }
     // One past the absolute index of the newest sample.
-    size_t end() const { return base_ + samples_.size(); }
-    size_t held() const { return samples_.size(); }
-    size_t capacity() const { return samples_.capacity(); }
+    size_t end() const noexcept { return base_ + samples_.size(); }
+    size_t held() const noexcept { return samples_.size(); }
+    size_t capacity() const noexcept { return samples_.capacity(); }
 
     // Releases unused heap capacity (drops the backing buffer completely when empty).
     void shrink_to_fit() {

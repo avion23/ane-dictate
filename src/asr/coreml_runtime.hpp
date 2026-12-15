@@ -48,6 +48,8 @@ inline std::string ns_error_str(NSError *err) {
     return out;
 }
 
+constexpr size_t align_up_pow2(size_t bytes, size_t align) noexcept { return (bytes + align - 1u) & ~(align - 1u); }
+
 struct Fp16Backing {
     MLMultiArray *array = nil;
     float16_t *ptr = nullptr;
@@ -58,7 +60,7 @@ inline Fp16Backing make_fp16_array(int channels, int cap, const char *tag) {
     NSArray<NSNumber *> *strides = @[@(channels * cap), @(cap), @(cap), @1];
     const size_t raw_bytes = size_t(channels) * size_t(cap) * sizeof(float16_t);
     const size_t ps = size_t(vm_page_size);
-    const size_t alloc_bytes = (raw_bytes + ps - 1) & ~(ps - 1);
+    const size_t alloc_bytes = align_up_pow2(raw_bytes, ps);
     void *ptr = nullptr;
     if (::posix_memalign(&ptr, ps, alloc_bytes) != 0 || !ptr)
         throw std::runtime_error(std::string(tag) + ": posix_memalign failed");
@@ -124,6 +126,7 @@ inline void validate_planar_f16_strides(MLMultiArray *arr, const char *tag, cons
 constexpr size_t planar_f16_min_bytes(int channels, int span_t, size_t c_stride, size_t w_stride) noexcept {
     return (size_t(channels - 1) * c_stride + size_t(span_t - 1) * w_stride + 1) * sizeof(float16_t);
 }
+static_assert(align_up_pow2(1, 16384) == 16384 && planar_f16_min_bytes(768, 112, 112, 1) == 768u * 112u * 2u);
 
 // Copies a [1, channels, 1, cap] Float16 MLMultiArray into contiguous planar FP16 backing [channels][cap].
 inline void copy_planar_f16_output(MLMultiArray *arr, int channels, int cap, float16_t *dst_planar, const char *tag,

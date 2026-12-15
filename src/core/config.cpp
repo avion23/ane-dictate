@@ -12,19 +12,50 @@
 
 namespace dictate {
 namespace {
-// The value of the trimmed text after '='. A value that starts with a quote runs to the next same quote, verbatim, and
-// only a comment may follow it; any other value runs to the first '#' and its quote characters are literal. Throws
-// the reason a value is malformed.
-std::string parse_value(std::string_view s) {
+// Extracts the value slice of the trimmed text after '=' without allocating. Returns {value, nullptr} on success
+// or {{}, error_reason} when a quoted string is unterminated or followed by non-comment tokens.
+constexpr std::pair<std::string_view, const char *> unquote_config_value(std::string_view s) noexcept {
     if (s.empty() || (s.front() != '"' && s.front() != '\''))
-        return std::string(trim(s.substr(0, s.find('#'))));
+        return {trim(s.substr(0, s.find('#'))), nullptr};
     const size_t close = s.find(s.front(), 1);
     if (close == std::string_view::npos)
-        throw std::runtime_error("unterminated quote");
+        return {{}, "unterminated quote"};
     const std::string_view rest = trim(s.substr(close + 1));
     if (!rest.empty() && rest.front() != '#')
-        throw std::runtime_error("unexpected text after the closing quote");
-    return std::string(s.substr(1, close - 1));
+        return {{}, "unexpected text after the closing quote"};
+    return {s.substr(1, close - 1), nullptr};
+}
+
+constexpr std::optional<bool> parse_bool_token(std::string_view val) noexcept {
+    if (val == "true" || val == "1" || val == "yes")
+        return true;
+    if (val == "false" || val == "0" || val == "no")
+        return false;
+    return std::nullopt;
+}
+
+constexpr bool is_all_digits(std::string_view s) noexcept {
+    if (s.empty())
+        return false;
+    for (const char ch : s) {
+        if (ch < '0' || ch > '9')
+            return false;
+    }
+    return true;
+}
+
+static_assert(unquote_config_value("q8 # inline comment").first == "q8" &&
+              unquote_config_value("'a # b' # ok").first == "a # b" &&
+              unquote_config_value("'unterminated").second != nullptr &&
+              unquote_config_value("\"ok\" trailing").second != nullptr);
+static_assert(parse_bool_token("yes") == true && parse_bool_token("0") == false && !parse_bool_token("maybe"));
+static_assert(is_all_digits("120") && !is_all_digits("-0") && !is_all_digits(""));
+
+std::string parse_value(std::string_view s) {
+    const auto [slice, err] = unquote_config_value(s);
+    if (err)
+        throw std::runtime_error(err);
+    return std::string(slice);
 }
 
 std::string expand_home(std::string value, const std::string &home) {
@@ -44,11 +75,9 @@ std::runtime_error bad_line(const std::string &origin, size_t line, const std::s
     return std::runtime_error(origin + ":" + std::to_string(line) + ": " + msg);
 }
 
-bool parse_bool_option(std::string_view val, const std::string &origin, size_t line, const char *key) {
-    if (val == "true" || val == "1" || val == "yes")
-        return true;
-    if (val == "false" || val == "0" || val == "no")
-        return false;
+bool parse_bool_option(std::string_view val, const std::string &origin, size_t line, std::string_view key) {
+    if (const auto parsed = parse_bool_token(val))
+        return *parsed;
     throw bad_line(origin, line, std::string(key) + " expects true or false");
 }
 
@@ -87,27 +116,38 @@ Config parse_config(std::istream &in, const std::string &origin, const std::stri
         }
         if (key.empty() || val.empty())
             throw bad_line(origin, line, "empty key or value");
-        if (key == "backend")
-            c.backend = val;
-        else if (key == "precision")
-            c.precision = val;
-        else if (key == "lang")
-            c.lang = val;
-        else if (key == "model")
-            c.model = val;
-        else if (key == "socket")
-            c.socket = val;
-        else if (key == "vocab")
-            c.vocab = val;
-        else if (key == "hotkey")
-            c.hotkey = parse_bool_option(val, origin, line, "hotkey");
-        else if (key == "voice_commands")
-            c.voice_commands = parse_bool_option(val, origin, line, "voice_commands"); else if (key == "max_minutes") {
+        constexpr std::pair<std::string_view, std::optional<std::string> Config::*> kStringFields[] = {
+            {"backend", &Config::backend}, {"precision", &Config::precision}, {"lang", &Config::lang},
+            {"model", &Config::model},     {"socket", &Config::socket},       {"vocab", &Config::vocab},
+        };
+        constexpr std::pair<std::string_view, std::optional<bool> Config::*> kBoolFields[] = {
+            {"hotkey", &Config::hotkey},
+            {"voice_commands", &Config::voice_commands},
+        };
+        bool matched = false;
+        for (const auto &[name, member] : kStringFields) {
+            if (key == name) {
+                c.*member = std::move(val);
+                matched = true;
+                break;
+            }
+        }
+        if (matched)
+            continue;
+        for (const auto &[name, member] : kBoolFields) {
+            if (key == name) {
+                c.*member = parse_bool_option(val, origin, line, name);
+                matched = true;
+                break;
+            }
+        }
+        if (matched)
+            continue;
+        if (key == "max_minutes") {
             // Digits only: from_chars alone would take "-0", and a sign or a fraction is a mistake worth reporting.
             uint32_t minutes = 0;
             const auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), minutes);
-            if (val.find_first_not_of("0123456789") != std::string::npos || ec != std::errc() ||
-                end != val.data() + val.size())
+            if (!is_all_digits(val) || ec != std::errc() || end != val.data() + val.size())
                 throw bad_line(origin, line, "max_minutes expects a whole number of minutes (0 = unlimited)");
             c.max_minutes = minutes;
         } else {

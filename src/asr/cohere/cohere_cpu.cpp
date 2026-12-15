@@ -149,8 +149,8 @@ void rmsnorm_inplace(float *x, const float *w, size_t dim, float eps) noexcept {
 bool rmsnorm_to_f16(const float *x, const float *w, size_t dim, float eps, float16_t *out) noexcept {
     const float inv_rms = inv_rms_f64_neon(x, dim, eps);
     const float32x4_t vinv = vdupq_n_f32(inv_rms);
-    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
-    const uint32x4_t limit = vdupq_n_u32(0x477FF000u); // |x| == 65520.0f
+    const uint32x4_t abs_mask = vdupq_n_u32(ane_io::f32_abs_mask);
+    const uint32x4_t limit = vdupq_n_u32(ane_io::f32_f16_overflow_bits);
     uint32x4_t any_bad = vdupq_n_u32(0);
     size_t i = 0;
     for (; i + 8 <= dim; i += 8) {
@@ -165,7 +165,7 @@ bool rmsnorm_to_f16(const float *x, const float *w, size_t dim, float eps, float
         const float y = x[i] * inv_rms * w[i];
         uint32_t ybits = 0;
         std::memcpy(&ybits, &y, sizeof ybits);
-        if ((ybits & 0x7FFFFFFFu) >= 0x477FF000u)
+        if (!ane_io::f32_bits_fit_f16(ybits))
             ok = false;
         out[i] = static_cast<float16_t>(y);
     }

@@ -33,6 +33,14 @@ constexpr size_t bounded_cursor_distance(size_t r, size_t w, size_t target) noex
         return static_cast<size_t>(avail);
     return 0;
 }
+
+static_assert(next_pow2_at_least_2(1) == 2 && next_pow2_at_least_2(4) == 4 && next_pow2_at_least_2(5) == 8);
+static_assert([]() constexpr {
+    constexpr size_t r = ~size_t(0) - 3u;
+    constexpr size_t w = r + 8u; // wraps across 2^64
+    return bounded_cursor_distance(r, w, r + 5u) == 5u && bounded_cursor_distance(r, w, r + 20u) == 8u &&
+           bounded_cursor_distance(r, w, r - 2u) == 0u;
+}());
 } // namespace detail
 
 // Bounded wait-free single-producer single-consumer ring buffer.

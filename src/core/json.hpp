@@ -36,6 +36,33 @@ class JsonReader {
 
     static constexpr bool is_digit(char ch) noexcept { return ch >= '0' && ch <= '9'; }
 
+    static constexpr char unescape_simple(char esc) noexcept {
+        switch (esc) {
+        case '"':
+        case '\\':
+        case '/':
+            return esc;
+        case 'b':
+            return '\b';
+        case 'f':
+            return '\f';
+        case 'n':
+            return '\n';
+        case 'r':
+            return '\r';
+        case 't':
+            return '\t';
+        }
+        return '\0';
+    }
+
+    constexpr bool try_consume_literal(std::string_view lit) noexcept {
+        if (src_.size() - pos_ < lit.size() || src_.substr(pos_, lit.size()) != lit)
+            return false;
+        pos_ += lit.size();
+        return true;
+    }
+
     [[noreturn]] void fail(std::string_view msg) const {
         std::string err;
         err.reserve(origin_.size() + 2u + msg.size());
@@ -113,14 +140,14 @@ class JsonReader {
   public:
     static constexpr int max_depth = 32;
 
-    JsonReader(std::string_view src, std::string_view origin) noexcept : src_(src), origin_(origin) {}
+    constexpr JsonReader(std::string_view src, std::string_view origin) noexcept : src_(src), origin_(origin) {}
 
-    void skip_ws() noexcept {
+    constexpr void skip_ws() noexcept {
         while (pos_ < src_.size() && is_ws(src_[pos_]))
             ++pos_;
     }
 
-    bool at_end() noexcept {
+    constexpr bool at_end() noexcept {
         skip_ws();
         return pos_ == src_.size();
     }
@@ -132,7 +159,7 @@ class JsonReader {
         return src_[pos_];
     }
 
-    bool try_consume(char ch) noexcept {
+    constexpr bool try_consume(char ch) noexcept {
         skip_ws();
         if (pos_ < src_.size() && src_[pos_] == ch) {
             ++pos_;
@@ -177,18 +204,8 @@ class JsonReader {
             if (pos_ >= src_.size())
                 fail("truncated string escape");
             const char esc = src_[pos_++];
-            if (esc == '"' || esc == '\\' || esc == '/') {
-                out.push_back(esc);
-            } else if (esc == 'b') {
-                out.push_back('\b');
-            } else if (esc == 'f') {
-                out.push_back('\f');
-            } else if (esc == 'n') {
-                out.push_back('\n');
-            } else if (esc == 'r') {
-                out.push_back('\r');
-            } else if (esc == 't') {
-                out.push_back('\t');
+            if (const char simple = unescape_simple(esc); simple != '\0') {
+                out.push_back(simple);
             } else if (esc == 'u') {
                 uint32_t cp = read_hex4();
                 if (cp >= 0xD800u && cp <= 0xDBFFu) {
@@ -278,16 +295,17 @@ class JsonReader {
             }
         } else if (ch == '-' || is_digit(ch)) {
             (void)scan_number_token();
-        } else if (src_.compare(pos_, 4u, "true") == 0) {
-            pos_ += 4u;
-        } else if (src_.compare(pos_, 5u, "false") == 0) {
-            pos_ += 5u;
-        } else if (src_.compare(pos_, 4u, "null") == 0) {
-            pos_ += 4u;
-        } else {
+        } else if (!try_consume_literal("true") && !try_consume_literal("false") && !try_consume_literal("null")) {
             fail("invalid JSON value");
         }
     }
 };
+
+static_assert(json_hex_nibble('0') == 0 && json_hex_nibble('f') == 15 && json_hex_nibble('A') == 10 &&
+              json_hex_nibble('g') == -1);
+static_assert([]() constexpr {
+    JsonReader r(" { } ", "test");
+    return r.try_consume('{') && r.try_consume('}') && r.at_end();
+}());
 
 } // namespace dictate

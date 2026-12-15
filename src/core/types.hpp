@@ -90,7 +90,15 @@ constexpr const char *precision_name(Precision p) noexcept {
     return "q4";
 }
 
-inline std::string coreml_subdir_name(Precision p) { return std::string("coreml_") + precision_name(p); }
+constexpr const char *coreml_subdir_name(Precision p) noexcept {
+    switch (p) {
+    case Precision::q8:
+        return "coreml_q8";
+    case Precision::q4:
+        return "coreml_q4";
+    }
+    return "coreml_q4";
+}
 
 constexpr std::optional<Precision> parse_precision(std::string_view name) noexcept {
     if (name == "q8")

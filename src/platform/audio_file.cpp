@@ -28,12 +28,27 @@ namespace {
 constexpr UInt32 max_supported_channels = 64;
 constexpr size_t max_read_bytes = 4u * 1024u * 1024u; // caps scratch buffer & prevents UInt32 byte-size overflow
 
+constexpr std::array<unsigned char, 4> fourcc_bytes(OSStatus status) noexcept {
+    const uint32_t u = static_cast<uint32_t>(status);
+    return {static_cast<unsigned char>(u >> 24), static_cast<unsigned char>(u >> 16),
+            static_cast<unsigned char>(u >> 8), static_cast<unsigned char>(u)};
+}
+
+constexpr bool is_printable_fourcc(const std::array<unsigned char, 4> &c) noexcept {
+    for (const unsigned char b : c) {
+        if (b < 0x20u || b >= 0x7fu)
+            return false;
+    }
+    return true;
+}
+
+static_assert(is_printable_fourcc(fourcc_bytes(0x666D743F)) && !is_printable_fourcc(fourcc_bytes(-50)));
+
 std::runtime_error failure(const std::string &path, const char *what, OSStatus status) {
     // Core Audio reports most errors as four printable characters ('typ?', 'fmt?', 'dta?').
     char code[16];
-    const unsigned char c[4] = {static_cast<unsigned char>(status >> 24), static_cast<unsigned char>(status >> 16),
-                                static_cast<unsigned char>(status >> 8), static_cast<unsigned char>(status)};
-    if (std::all_of(c, c + 4, [](unsigned char b) { return b >= 0x20 && b < 0x7f; }))
+    const auto c = fourcc_bytes(status);
+    if (is_printable_fourcc(c))
         std::snprintf(code, sizeof code, "'%c%c%c%c'", c[0], c[1], c[2], c[3]);
     else
         std::snprintf(code, sizeof code, "%d", int(status));

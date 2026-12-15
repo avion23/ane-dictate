@@ -31,6 +31,14 @@ struct RecorderPort {
     OpFn op;
     WaitFn wait_fn;
 
+  private:
+    bool call_op(std::string_view cmd, SampleWindow::Mode mode = SampleWindow::Mode::unbounded, size_t arg = 0,
+                 Recorder::AudioSlice *out_slice = nullptr, std::vector<float> *out_samples = nullptr,
+                 size_t *out_count = nullptr, Recorder::CaptureState *out_state = nullptr) const {
+        return op ? op(cmd, mode, arg, out_slice, out_samples, out_count, out_state) : true;
+    }
+
+  public:
     static RecorderPort from_recorder(Recorder &r) noexcept {
         RecorderPort port;
         port.real = &r;
@@ -42,7 +50,7 @@ struct RecorderPort {
             real->start(mode);
             return;
         }
-        if (op && !op("start", mode, 0, nullptr, nullptr, nullptr, nullptr))
+        if (!call_op("start", mode))
             throw std::runtime_error("test recorder start failed");
     }
 
@@ -50,8 +58,7 @@ struct RecorderPort {
         if (real)
             return real->stop();
         std::vector<float> out;
-        if (op)
-            (void)op("stop", SampleWindow::Mode::unbounded, 0, nullptr, &out, nullptr, nullptr);
+        (void)call_op("stop", SampleWindow::Mode::unbounded, 0, nullptr, &out);
         return out;
     }
 
@@ -60,16 +67,14 @@ struct RecorderPort {
             real->abort();
             return;
         }
-        if (op)
-            (void)op("abort", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, nullptr, nullptr);
+        (void)call_op("abort");
     }
 
     Recorder::AudioSlice freeze_slice_from(size_t from) const {
         if (real)
             return real->freeze_slice_from(from);
         Recorder::AudioSlice slice;
-        if (op)
-            (void)op("freeze_slice_from", SampleWindow::Mode::unbounded, from, &slice, nullptr, nullptr, nullptr);
+        (void)call_op("freeze_slice_from", SampleWindow::Mode::unbounded, from, &slice);
         return slice;
     }
 
@@ -78,16 +83,14 @@ struct RecorderPort {
             real->finish_stop();
             return;
         }
-        if (op)
-            (void)op("finish_stop", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, nullptr, nullptr);
+        (void)call_op("finish_stop");
     }
 
     Recorder::AudioSlice slice_from(size_t from) const {
         if (real)
             return real->slice_from(from);
         Recorder::AudioSlice slice;
-        if (op)
-            (void)op("slice_from", SampleWindow::Mode::unbounded, from, &slice, nullptr, nullptr, nullptr);
+        (void)call_op("slice_from", SampleWindow::Mode::unbounded, from, &slice);
         return slice;
     }
 
@@ -117,8 +120,7 @@ struct RecorderPort {
             real->discard_before(abs_sample);
             return;
         }
-        if (op)
-            (void)op("discard_before", SampleWindow::Mode::unbounded, abs_sample, nullptr, nullptr, nullptr, nullptr);
+        (void)call_op("discard_before", SampleWindow::Mode::unbounded, abs_sample);
     }
 
     Recorder::Wake wait_for(size_t until_sample, Clock::time_point deadline,
@@ -134,7 +136,7 @@ struct RecorderPort {
         if (real)
             return real->peak();
         size_t milli = 0;
-        if (op && op("peak_milli", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &milli, nullptr))
+        if (op && call_op("peak_milli", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &milli))
             return static_cast<float>(milli) / 1000.f;
         return 0.f;
     }
@@ -143,8 +145,7 @@ struct RecorderPort {
         if (real)
             return real->dropped_samples();
         size_t cnt = 0;
-        if (op)
-            (void)op("dropped_samples", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &cnt, nullptr);
+        (void)call_op("dropped_samples", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &cnt);
         return cnt;
     }
 
@@ -152,8 +153,7 @@ struct RecorderPort {
         if (real)
             return real->recovery_count();
         size_t cnt = 0;
-        if (op)
-            (void)op("recovery_count", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &cnt, nullptr);
+        (void)call_op("recovery_count", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, &cnt);
         return cnt;
     }
 
@@ -161,8 +161,7 @@ struct RecorderPort {
         if (real)
             return real->capture_state();
         Recorder::CaptureState st = Recorder::CaptureState::stopped;
-        if (op)
-            (void)op("capture_state", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, nullptr, &st);
+        (void)call_op("capture_state", SampleWindow::Mode::unbounded, 0, nullptr, nullptr, nullptr, &st);
         return st;
     }
 };

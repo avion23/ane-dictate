@@ -21,12 +21,18 @@ using dictate::Clock;
 inline constexpr size_t max_request = 4096, max_reply = 1 << 20;
 inline constexpr timeval io_timeout{2, 0}, reply_timeout{300, 0};
 
+constexpr Clock::duration to_duration(timeval tv) noexcept {
+    return std::chrono::seconds(tv.tv_sec) + std::chrono::microseconds(tv.tv_usec);
+}
+static_assert(to_duration(io_timeout) == std::chrono::seconds(2) &&
+              to_duration(reply_timeout) == std::chrono::seconds(300));
+
 // RAII wrapper for a POSIX file descriptor.
 class Fd {
     int fd_;
 
   public:
-    explicit Fd(int fd) : fd_(fd) {}
+    constexpr explicit Fd(int fd = -1) noexcept : fd_(fd) {}
     Fd(Fd &&other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
     Fd &operator=(Fd &&) = delete;
     ~Fd() {
@@ -67,7 +73,7 @@ class Listener {
     Listener(const Listener &) = delete;
     Listener &operator=(const Listener &) = delete;
     ~Listener();
-    int fd() const { return fd_.get(); }
+    int fd() const noexcept { return fd_.get(); }
 };
 
 struct PeerReply {
@@ -93,16 +99,11 @@ class ClientReactor {
     // Returns an immediate reply string, or std::nullopt to defer completion until complete(request_id, reply).
     using AsyncHandler = std::function<std::optional<std::string>(uint64_t request_id, std::string_view)>;
 
-    ClientReactor(int kq_fd, int listener_fd, Handler handler,
-                  Clock::duration timeout = std::chrono::seconds(io_timeout.tv_sec) +
-                                            std::chrono::microseconds(io_timeout.tv_usec),
+    ClientReactor(int kq_fd, int listener_fd, Handler handler, Clock::duration timeout = to_duration(io_timeout),
                   size_t max_line = max_request, size_t max_out = max_reply);
-    ClientReactor(int kq_fd, int listener_fd, AsyncHandler handler,
-                  Clock::duration timeout = std::chrono::seconds(io_timeout.tv_sec) +
-                                            std::chrono::microseconds(io_timeout.tv_usec),
-                  Clock::duration pending_timeout = std::chrono::seconds(reply_timeout.tv_sec) +
-                                                    std::chrono::microseconds(reply_timeout.tv_usec),
-                  size_t max_line = max_request, size_t max_out = max_reply);
+    ClientReactor(int kq_fd, int listener_fd, AsyncHandler handler, Clock::duration timeout = to_duration(io_timeout),
+                  Clock::duration pending_timeout = to_duration(reply_timeout), size_t max_line = max_request,
+                  size_t max_out = max_reply);
     ClientReactor(const ClientReactor &) = delete;
     ClientReactor &operator=(const ClientReactor &) = delete;
     ~ClientReactor();
@@ -147,6 +148,7 @@ class ClientReactor {
     Slot *find_slot(int fd) noexcept;
     Slot *allocate_slot() noexcept;
     void set_listener_enabled(bool enable) noexcept;
+    bool try_arm_filter(int fd, int16_t filter, uint16_t flags) const noexcept;
     void arm_filter(int fd, int16_t filter, uint16_t flags) const noexcept;
     void close_slot(Slot &slot) noexcept;
     void begin_write(Slot &slot, std::string reply);

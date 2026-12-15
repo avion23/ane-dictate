@@ -26,7 +26,7 @@ std::string json_escape(std::string_view s) {
 
 enum class Mode : uint8_t { batch, live };
 
-const char *mode_name(Mode mode) {
+constexpr const char *mode_name(Mode mode) {
     switch (mode) {
     case Mode::batch:
         return "batch";
@@ -35,6 +35,11 @@ const char *mode_name(Mode mode) {
     }
     throw std::invalid_argument("unknown mode");
 }
+
+constexpr double samples_to_ms(size_t samples) noexcept {
+    return 1000.0 * double(samples) / double(sample_rate);
+}
+static_assert(std::string_view(mode_name(Mode::batch)) == "batch" && samples_to_ms(sample_rate) == 1000.0);
 
 // "batch", "live", "both" (= batch,live) or a comma-separated list of distinct modes, run in the order given.
 std::vector<Mode> parse_modes(std::string_view arg) {
@@ -69,8 +74,8 @@ struct TypedWord {
 TypedWord typed_word(const Word &w, size_t origin, std::optional<double> lag_ms, std::optional<double> commit_ms) {
     if (w.end_sample == 0) // no timestamp: the confidence is a placeholder too
         return {std::nullopt, std::nullopt, commit_ms, std::nullopt, std::nullopt};
-    return {w.confidence, lag_ms, commit_ms, 1000.0 * double(origin + w.start_sample) / double(sample_rate),
-            1000.0 * double(origin + w.end_sample) / double(sample_rate)};
+    return {w.confidence, lag_ms, commit_ms, samples_to_ms(origin + w.start_sample),
+            samples_to_ms(origin + w.end_sample)};
 }
 
 struct EvalResult {
@@ -136,7 +141,7 @@ void trace_typed(EvalResult &r, const std::string &typed, std::initializer_list<
         words.erase(words.begin());
     if (words.empty())
         return;
-    const double commit_ms = 1000.0 * double(commit_at) / double(sample_rate);
+    const double commit_ms = samples_to_ms(commit_at);
     for (const auto &src : sources) {
         const auto from = locate_typed(words, *src.words, held);
         if (!from)
@@ -144,8 +149,7 @@ void trace_typed(EvalResult &r, const std::string &typed, std::initializer_list<
         for (size_t k = 0; k < words.size(); ++k) {
             const Word &w = (*src.words)[*from + k];
             const size_t end = std::min(src.origin + w.end_sample, commit_at);
-            r.words.push_back(
-                typed_word(w, src.origin, 1000.0 * double(commit_at - end) / double(sample_rate), commit_ms));
+            r.words.push_back(typed_word(w, src.origin, samples_to_ms(commit_at - end), commit_ms));
         }
         return;
     }
@@ -254,7 +258,7 @@ LagStats lag_stats(const std::vector<TypedWord> &words) {
 }
 
 void print_row(const std::string &wav, Mode mode, size_t n_samples, const EvalResult &r) {
-    const double audio_ms = 1000.0 * double(n_samples) / double(sample_rate);
+    const double audio_ms = samples_to_ms(n_samples);
     const double duty_pct = audio_ms > 0.0 ? 100.0 * r.encoder_ms / audio_ms : 0.0;
     const LagStats lag = lag_stats(r.words);
     // The share of the encoder's frames that were padding up to the shape bucket.

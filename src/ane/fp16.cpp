@@ -6,12 +6,7 @@
 namespace dictate::ane_io {
 namespace {
 
-constexpr uint32_t f32_exponent_mask = 0x7F800000u;
-constexpr uint32_t f32_abs_mask = 0x7FFFFFFFu;
-constexpr uint32_t f32_f16_overflow_bits = 0x477FF000u; // |x| == 65520.0f in IEEE binary32
-constexpr uint16_t f16_exponent_mask = 0x7C00u;
-
-inline bool non_finite_f32(float v) {
+inline bool non_finite_f32(float v) noexcept {
     uint32_t bits;
     std::memcpy(&bits, &v, sizeof bits);
     return (bits & f32_exponent_mask) == f32_exponent_mask;
@@ -78,7 +73,7 @@ bool to_f16(const float *src, float16_t *dst, size_t n) {
     for (; i < n; ++i) {
         uint32_t bits = 0;
         std::memcpy(&bits, src + i, sizeof bits);
-        finite = finite && ((bits & f32_abs_mask) < f32_f16_overflow_bits);
+        finite = finite && f32_bits_fit_f16(bits);
         dst[i] = float16_t(src[i]);
     }
     return finite;

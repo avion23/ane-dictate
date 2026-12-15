@@ -195,8 +195,11 @@ void sanitize_samples_copy(float *out, const float *src, size_t n) noexcept {
     }
     for (; i + 4 <= n; i += 4)
         vst1q_f32(out + i, sanitize4(vld1q_f32(src + i)));
+    constexpr auto clamp_nan_zero = [](float s) constexpr noexcept {
+        return s >= 1.f ? 1.f : (s <= -1.f ? -1.f : (s == s ? s : 0.f));
+    };
     for (; i < n; ++i)
-        out[i] = src[i] >= 1.f ? 1.f : src[i] <= -1.f ? -1.f : src[i] == src[i] ? src[i] : 0.f;
+        out[i] = clamp_nan_zero(src[i]);
 }
 } // namespace
 
@@ -385,7 +388,7 @@ double cell_variance(const float *samples) {
 
 CellLevels cell_levels(const float *samples, size_t n) {
     constexpr size_t cell = level_cell, run = 6;
-    double ring[run] = {};
+    std::array<double, run> ring{};
     double run_sum = 0.0, total = 0.0, least = std::numeric_limits<double>::infinity();
     size_t cells = 0;
     for (size_t at = 0; samples && at + cell <= n; at += cell, ++cells) {
@@ -487,6 +490,12 @@ constexpr Biquad make_hpf_80hz() noexcept {
     return Biquad{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
 }
 constexpr Biquad hpf_80hz = make_hpf_80hz();
+constexpr double ct_abs(double x) noexcept { return x < 0.0 ? -x : x; }
+// Compile-time proof of 80 Hz Butterworth HPF: exact DC rejection, exact bilinear Nyquist unity gain, and Jury IIR stability.
+static_assert(ct_abs(hpf_80hz.b0 + hpf_80hz.b1 + hpf_80hz.b2) < 1e-15 &&
+              ct_abs((hpf_80hz.b0 - hpf_80hz.b1 + hpf_80hz.b2) / (1.0 - hpf_80hz.a1 + hpf_80hz.a2) - 1.0) < 1e-14 &&
+              ct_abs(hpf_80hz.a2) < 1.0 && (1.0 + hpf_80hz.a1 + hpf_80hz.a2) > 0.0 &&
+              (1.0 - hpf_80hz.a1 + hpf_80hz.a2) > 0.0);
 } // namespace
 
 float HighPassFilter::process(double x) noexcept DICTATE_NONBLOCKING {
