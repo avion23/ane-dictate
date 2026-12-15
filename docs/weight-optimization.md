@@ -1,6 +1,6 @@
 # Parakeet TDT Weight-Optimization Pipeline (`ane_weights`)
 
-This document records the historical offline, stage-gated weight-optimization and quantization pipeline (`python/ane_weights/pipeline.py`, `ane-weights pipeline`) that converted a stock Parakeet TDT 0.6B v3 checkpoint into ANE-calibrated checkpoints and 3-bucket CoreML (`q4` / `q8`) bundles. For the M2/M4 fixed-point MAC accumulator (`±32,768` sticky-`Inf`) and activation LUT hardware model, see [`docs/ane-hardware.md`](ane-hardware.md); for the active Tier-1 Cohere Transcribe 2.0 pipeline, see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md).
+This document records both the active model-agnostic weight-space repair & statistical gating stack ([`python/ane_weights/interp/`](../python/ane_weights/interp/), `ane-weights cohere-trace edit-weights`, `ane-weights eval compare --gate`) and the historical offline, stage-gated Parakeet TDT 0.6B v3 weight-optimization pipeline (`python/ane_weights/pipeline.py`, `ane-weights pipeline`). For the M2/M4 fixed-point MAC accumulator (`±32,768` sticky-`Inf`) and activation LUT hardware model, see [`docs/ane-hardware.md`](ane-hardware.md); for the active Tier-1 Cohere Transcribe 2.0 ANE export pipeline and full `cohere-trace` CLI reference, see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md).
 
 ---
 
@@ -50,6 +50,20 @@ While the legacy Parakeet `pipeline.py` module was retired once Cohere Transcrib
 | Word-aligned punctuation (`aligned_punct_f1_pct`) | `max_punct_f1_margin_pct = 2.0 pp` | Lower 95% BCa bound $\ge -2.0\text{ pp}$ (higher is better) |
 | Confidence calibration (`ECE`) | `max_ece_regression = 0.02` | $\Delta\text{ECE} \le +0.02$; fails if candidate drops calibration metrics present in baseline |
 | Non-speech hallucinations | `0` words | `nonspeech_words_b == 0` and `<= nonspeech_words_a` |
+
+### Active Tier-1 Weight-Space Repair (`python/ane_weights/interp/`, `ane-weights cohere-trace edit-weights`)
+
+For **Cohere Transcribe 2.0 (`2.0B`)**, non-speech hallucination repair runs through the strictly leaf-only, model-agnostic [`python/ane_weights/interp/`](../python/ane_weights/interp/) package (zero imports from `ane_weights.cohere` or `ane_weights.pipeline`, enforced by [`test_coding_rules.py`](../tests/python/test_coding_rules.py)) via `CohereAsrAdapter` ([`cohere/adapter.py`](../python/ane_weights/cohere/adapter.py)) and `ane-weights cohere-trace` ([`cohere/trace_cli.py`](../python/ane_weights/cohere/trace_cli.py)):
+
+* **Sequential exact-VJP nullspace/ridge solver ([`interp/solver.py`](../python/ane_weights/interp/solver.py)):** `solve_sequential_exact_vjp` computes exact per-clip logit-difference VJPs (`logit_diff_vjp`) and solves constrained layer-wise updates with first-class `sample_weights`, a Woodbury/dual fast exact-nullspace path, cached PSD speech covariance (`CovarianceSpec`, optionally augmented with `-18 dB` / `+5 dB` pink noise via `--augment-speech-cov` and `--trailing-silence`), symmetric deployed quantization simulation (`--sim-quant none|bf16|bf16_matrix8`), and full-transcript teacher-forced `mean_kl`/`max_kl` gating (`--max-speech-max-kl`).
+* **End-to-end provenance ([`interp/checkpoint.py`](../python/ane_weights/interp/checkpoint.py), [`cohere/pipeline.py`](../python/ane_weights/cohere/pipeline.py)):** Immutable `model.stock.safetensors` -> `weight_edit_manifest.json` -> `cpu_head.safetensors` metadata -> `cohere_pipeline_report.json` -> `bundle_manifest.json`.
+* **Freshly measured real-ANE `2.0B` repair (`L5, L6, L7 ffn.down_proj`, `lambda_preserve = 500`, `max_rel_frob = 0.08`):**
+  * **`eval_quality_v1 --snr-sweep` (`N = 1,301`, paired bootstrap 95% CI):**
+    * `coreml_q8`: **`4.304% -> 4.304%`** norm & OpenASR WER (`5.76%` raw, `Δ = 0.0%`, `95% CI [0.0, 0.0]`, `118.2` RTFx, `2,150.2 / 2,400 MiB`).
+    * `coreml_q4`: **`4.996% -> 4.996%`** norm & OpenASR WER (`6.46%` raw, `Δ = 0.0%`, `95% CI [0.0, 0.0]`, `115.2` RTFx, `1,275.6 / 1,280 MiB`).
+  * **`eval health-gates` (`coreml_q8`):** **`6/6 PASS`** (`RTF = 0.0132`, `100%` Q-recall, `2.70%` `+5 dB` cafe).
+  * **14-language FLEURS (`28` clips, `N = 848`):** `19.69% -> 19.81%` norm WER (`0` dropped/substituted words).
+  * **126-clip × 8-mode non-speech stress (`1,008` evals, real ANE `q8`):** **`72/1,008 -> 6/1,008` (`-91.7%`)**; held-out all 8 modes **`30/504 -> 3/504` (`-90.0%`)**; held-out clean modes **`12/315 -> 0/315` (`-100%`)**.
 
 ### Historical Parakeet Stage Gates (`pipeline.py`, retired)
 
@@ -107,8 +121,8 @@ Parakeet TDT 0.6B v3 is trained on `~660k h` across 25 European languages plus `
 
 **Measured SNR sweep (`eval quality --snr-sweep`, `131` words/level, `norm_wer_pct`):**
 - **Active Tier-1 Cohere 2.0B `v2` (`batch`, `--lang auto`, `0` non-speech insertions):**
-  - `cohere-coreml:q8_v2`: `0.00%` (`25 dB`), `0.76%` (`10 dB`), `0.76%` (`5 dB`), `3.82%` (`0 dB`), `34.35%` (`-5 dB`); severe (`<= 0 dB`) **`19.08%`** (`67`-clip overall raw `5.76%` / norm `4.30%` / OpenASR `4.30%`, `N = 1,301`, `RTFx = 84.4`).
-  - `cohere-coreml:q4_v2`: `0.00%` (`25 dB`), `1.53%` (`10 dB`), `0.76%` (`5 dB`), `5.34%` (`0 dB`), `35.88%` (`-5 dB`); severe (`<= 0 dB`) **`20.61%`** (`67`-clip overall raw `6.53%` / norm `5.07%` / OpenASR `5.07%`, `N = 1,301`, `RTFx = 112.4`).
+  - `cohere-coreml:q8_v2` *(2026-12-14 sweep)*: `0.00%` (`25 dB`), `0.76%` (`10 dB`), `0.76%` (`5 dB`), `3.82%` (`0 dB`), `34.35%` (`-5 dB`); severe (`<= 0 dB`) **`19.08%`** (`67`-clip overall raw `5.76%` / norm `4.30%` / OpenASR `4.30%`, `N = 1,301`, `RTFx = 84.4`; freshly measured post-repair `coreml_q8`: `4.304% -> 4.304%`, `Δ = 0.0%`, `95% CI [0.0, 0.0]`, `118.2` RTFx).
+  - `cohere-coreml:q4_v2` *(2026-12-14 sweep)*: `0.00%` (`25 dB`), `1.53%` (`10 dB`), `0.76%` (`5 dB`), `5.34%` (`0 dB`), `35.88%` (`-5 dB`); severe (`<= 0 dB`) **`20.61%`** (`67`-clip overall raw `6.53%` / norm `5.07%` / OpenASR `5.07%`, `N = 1,301`, `RTFx = 112.4`; freshly measured post-repair `coreml_q4`: `4.996% -> 4.996%`, `6.46%` raw, `Δ = 0.0%`, `95% CI [0.0, 0.0]`, `115.2` RTFx).
 - **Historical `parakeet-coreml:q4` (`batch / live`):** `0.00% / 0.00%` (`25 dB`), `0.76% / 3.05%` (`10 dB`), `3.05% / 7.63%` (`5 dB`), `12.21% / 22.14%` (`0 dB`), `63.36% / 71.76%` (`-5 dB`).
 
 ### 6.1 Long-Form Audio

@@ -46,7 +46,7 @@ The deployed `v2` bundles (`SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` +
 
 All Cohere re-exports run through [`ane-weights cohere-pipeline`](../python/ane_weights/cohere/pipeline.py) (`CoherePipelineFSM`), staging into a temp directory and atomically promoting `--out` only when all five gates pass:
 
-1. **Immutable Stock Gate (`inspect_cohere_checkpoint`):** Refuses derived checkpoints; resolves `model.stock.safetensors`.
+1. **Immutable Stock Gate & Provenance (`inspect_cohere_checkpoint`):** Refuses unverified derived checkpoints; resolves immutable `model.stock.safetensors` and propagates weight-edit provenance end-to-end (`model.stock.safetensors` -> `weight_edit_manifest.json` -> `cpu_head.safetensors` metadata -> `cohere_pipeline_report.json` -> `bundle_manifest.json`).
 2. **Control-Token Vitality Gate (`validate_control_token_vitality`):** Fails if any of the 20 trained control/language tokens falls below `0.5×` median vocab norm or aligns (`cos > 0.50`) with unused `<|spltoken*|>` rows.
 3. **Outlier / Key-Match / Rank-1 Protection Gate (`build_encoder_q4_protection_plan`):** Fails if `fp8_scales.safetensors` has `0` matches or missing required / partial fused ops, tracks unprofiled `pw2` as `None`, and enforces the §2 `FP16`/`Q8` MAC law (`validate_encoder_op_precision_tiers`).
 4. **Direct MIL / Allowlist / `100%` ANE & Jetsam Byte Budget Gates (`verify_cohere_bundle`, `expected_cpu_head_v2_keys`, `inspect_compute_plan`, `validate_bundle_jetsam_budget`):** Audits exported `.mlmodelc` stages directly from `model.mil` + `weights/weight.bin` (requiring `SWIGLU_DOWN_GAUGE = 16.0`, `PW2_DOWN_GAUGE = 4.0`, uniform gauge basis across every layer/stage/bucket, peak-guarded `RMSNorm`, zero quantized non-layer/RoPE constants, symmetric Q8 scales), supports opt-in `--gptq-w4` calibration through the same atomic promotion FSM, rejects extra/missing `cpu_head.safetensors` tensors or CPU/GPU CoreML fallbacks, and enforces the `1,280 MiB` (`2.0B q4`) / `2,400 MiB` (`2.0B q8`) budgets.
@@ -113,3 +113,61 @@ uv run ane-weights cohere-pipeline \
 | `2.0B q8 pre-pw2 -> q8_v2` | `locked_strat600 auto` (`11,785`) | `+0.03 pp` `[-0.01, +0.14]` | `+0.03 pp` `[-0.01, +0.14]` | `+0.03 pp` `[-0.01, +0.14]` | `0.500` | **PASS** (`595/598` ties) |
 | `2.0B q4 pre-pw2 -> q4_v2` | `locked_strat600 auto` (`11,785`) | `+0.01 pp` `[-0.03, +0.05]` | `+0.01 pp` `[-0.03, +0.05]` | `+0.01 pp` `[-0.03, +0.05]` | `1.000` | **PASS** (`593/598` ties, full gate PASS) |
 | `2.0B q4_v2 -> q8_v2` | `locked_strat600 corpus` (`11,785`) | `-0.06 pp` `[-0.23, +0.12]` | `-0.03 pp` `[-0.20, +0.14]` | `-0.02 pp` `[-0.18, +0.16]` | `0.916` | **PASS** (`p = 1.0e-4`) |
+
+---
+
+## 5. Model-Agnostic Interpretability & Weight-Space Repair (`python/ane_weights/interp/`)
+
+### 5.1 Leaf-Only Architecture & `AsrDecoderAdapter` Contract
+
+[`python/ane_weights/interp/`](../python/ane_weights/interp/) is a strictly leaf-only interpretability and weight-space repair package ([`protocol.py`](../python/ane_weights/interp/protocol.py), [`jacobian.py`](../python/ane_weights/interp/jacobian.py), [`attribution.py`](../python/ane_weights/interp/attribution.py), [`solver.py`](../python/ane_weights/interp/solver.py), [`checkpoint.py`](../python/ane_weights/interp/checkpoint.py), [`report.py`](../python/ane_weights/interp/report.py), pure re-export [`__init__.py`](../python/ane_weights/interp/__init__.py)) mechanically enforced to have **zero imports from `ane_weights.cohere` or `ane_weights.pipeline`** ([`test_coding_rules.py`](../tests/python/test_coding_rules.py)).
+
+Any encoder-decoder or autoregressive ASR model integrates via `AsrDecoderAdapter` (`DecoderSpec`, `ActivationPatch`, `SubblockCotangents`, logit readout + exact `logit_diff_vjp`, linear-input extraction, tensor key resolution, and silence-basin predicates). `CohereAsrAdapter` ([`cohere/adapter.py`](../python/ane_weights/cohere/adapter.py)) is the Tier-1 implementation for Cohere Transcribe 2.0.
+
+### 5.2 Jacobian Lens, Causal Attribution & Exact-VJP Solver
+
+- **Jacobian Lens, step Jacobians & Hutchinson sketch ([`jacobian.py`](../python/ane_weights/interp/jacobian.py)):** Computes cumulative, same-position diagonal, and per-layer step Jacobians $J_{\ell \to \ell+1}$ with full spectral/conditioning diagnostics ($\sigma_1, \sigma_{\min}, \kappa$, effective rank, $r_{90}, r_{99}$, non-normality, cross-position coupling) and linear CKA comparison (`linear_cka`, `compare_jacobian_lenses`). Fast randomized Rademacher/Hutchinson sketching (`fit-lens --sketch-probes 16`) runs in **`13.9 s`** on `2.0B` (vs `~85 s` for the exact lens), with `+0.9%..+5.3%` Frobenius error on `L1–L7` and exact output on `L8`.
+- **Exact sub-block J-DLA, mel occlusion & counterfactual patching ([`attribution.py`](../python/ane_weights/interp/attribution.py), [`report.py`](../python/ane_weights/interp/report.py)):**
+  - Exact intra-layer sub-block J-DLA (`after_self`, `after_cross`, `after_ffn`) + `h_0` embedding attribution achieves step-0 projected telescoping error **`4.1e-7`** on `2.0B`, paired with signed & norm encoder-frame VJP.
+  - Pure-NumPy FFT mel-band and time-bin causal occlusion (`compute_mel_band_occlusion`) pinpoints the `120–900 Hz` breath hallucination trigger on `2.0B` at `[259–614 Hz]` (`+0.645`) and `[0–259 Hz]` (`+0.495`), with all bands `> 1.1 kHz` negative.
+  - Counterfactual `ActivationPatch` sweeps (`patch` subcommand) verify exact J-DLA against real causal restoration: **Pearson `r = 0.945`**, **Spearman `r = 0.939`** (top-10 components), and **`r = 0.974`** across cross-attention heads on `2.0B`.
+  - Standalone zero-dependency Markdown and HTML SVG diagnostic reports are generated via `--report-md` and `--report-html`.
+- **Sequential exact-VJP nullspace/ridge weight-space solver ([`solver.py`](../python/ane_weights/interp/solver.py), [`checkpoint.py`](../python/ane_weights/interp/checkpoint.py)):** `solve_sequential_exact_vjp` solves layer-wise nullspace/ridge updates with first-class `sample_weights`, a Woodbury/dual fast exact-nullspace path, cached PSD `CovarianceSpec`, symmetric deployed quantization simulation (`--sim-quant none|bf16|bf16_matrix8`), and full-transcript teacher-forced `mean_kl`/`max_kl` gating. Approved edits propagate provenance end-to-end: `model.stock.safetensors` (immutable) -> `weight_edit_manifest.json` -> `cpu_head.safetensors` metadata -> `cohere_pipeline_report.json` -> `bundle_manifest.json`.
+
+### 5.3 `ane-weights cohere-trace` CLI Reference ([`trace_cli.py`](../python/ane_weights/cohere/trace_cli.py))
+
+| Subcommand | Purpose | Key Flags |
+|---|---|---|
+| `fit-lens` | Fit decoder `JacobianLens` `.npz` or fast Hutchinson sketch JSON | `--sketch-probes`, `--compute-step-jacobians`, `--fp64-vjp`, `--compute-diag`, `--out` |
+| `trace` | Trace one WAV with Aux-CTC, Logit/J-Lens, exact sub-block J-DLA, VJP & mel occlusion | `--exact-subblock-jdla`, `--mel-occlusion-bands`, `--lens`, `--report-md`, `--report-html` |
+| `patch` | Counterfactual clean-to-corrupt `ActivationPatch` vs exact J-DLA correlation | `--clean-audio`, `--corrupt-audio`, `--components`, `--top-k`, `--report-md`, `--report-html` |
+| `compare` | Diff two checkpoints on text, step-0 margins, full-transcript KL & Jacobian CKA | `--model-a`, `--model-b`, `--lens-a`, `--lens-b`, `--report-md`, `--report-html` |
+| `audit` | Audit non-speech hallucinations and rank causal heads | `--speech-dir`, `--nonspeech-dir`, `--use-trigger-bank`, `--ablate-top-k`, `--fp64-vjp` |
+| `edit-weights` *(alias `edit`)* | Solve & gate weight-space repair and export derived checkpoint | `--solver sequential-vjp\|averaged-lens`, `--multi-prompt`, `--sim-quant bf16_matrix8`, `--verbatim-boost`, `--max-speech-max-kl`, `--trailing-silence`, `--augment-speech-cov`, `--report-md`, `--report-html` |
+
+```sh
+# Fast 16-probe Hutchinson spectral sketch (13.9 s on 2.0B):
+uv run ane-weights cohere-trace fit-lens --model-dir <cohere-dir> --audio-dir <wav-dir> --sketch-probes 16 --out sketch.json
+
+# Exact sub-block J-DLA + FFT mel-band occlusion + HTML/Markdown report:
+uv run ane-weights cohere-trace trace --model-dir <cohere-dir> --wav <clip.wav> --exact-subblock-jdla --mel-occlusion-bands 8 --report-md trace.md --report-html trace.html
+
+# v2 sequential exact-VJP weight-space repair on L5–L7 ffn.down_proj:
+uv run ane-weights cohere-trace edit-weights --model-dir <cohere-dir> --speech-dir <speech-dir> --nonspeech-dir <nonspeech-dir> \
+  --solver sequential-vjp --layers 5,6,7 --lambda-preserve 500 --max-rel-frob 0.08 \
+  --multi-prompt --sim-quant bf16_matrix8 --trailing-silence --augment-speech-cov --out-dir <repaired-dir>
+```
+
+### 5.4 Freshly Measured Real-ANE `2.0B` Weight-Space Repair Results
+
+Evaluated on real Apple Silicon ANE (`v2` sequential exact-VJP on `L5, L6, L7 ffn.down_proj`, `lambda_preserve = 500`, `max_rel_frob = 0.08`):
+
+| Evaluation Suite | Bundle | Before -> After | Notes & Statistical Gate |
+|---|---|---|---|
+| **`eval_quality_v1 --snr-sweep`** (`N = 1,301`) | `coreml_q8` | **`4.304% -> 4.304%`** norm & OpenASR WER (`5.76%` raw) | `Δ = 0.0%`, paired bootstrap 95% CI **`[0.0, 0.0]`**, `118.2` RTFx, `2,150.2 / 2,400 MiB` |
+| **`eval_quality_v1 --snr-sweep`** (`N = 1,301`) | `coreml_q4` | **`4.996% -> 4.996%`** norm & OpenASR WER (`6.46%` raw) | `Δ = 0.0%`, paired bootstrap 95% CI **`[0.0, 0.0]`**, `115.2` RTFx, `1,275.6 / 1,280 MiB` |
+| **`eval health-gates`** | `coreml_q8` | **`6/6 PASS`** | `RTF = 0.0132`, `100%` Q-recall, `2.70%` `+5 dB` cafe |
+| **14-language FLEURS** (`28` clips, `N = 848`) | `coreml_q8` | `19.69% -> 19.81%` norm WER | `0` dropped/substituted words |
+| **126-clip × 8-mode non-speech stress** (`1,008` evals) | `coreml_q8` | **`72/1,008 -> 6/1,008` (`-91.7%`)** | All 8 prompt modes on real ANE `q8` |
+| **Held-out non-speech (all 8 modes, `504` evals)** | `coreml_q8` | **`30/504 -> 3/504` (`-90.0%`)** | Disjoint held-out clips across all 8 modes |
+| **Held-out non-speech (clean modes, `315` evals)** | `coreml_q8` | **`12/315 -> 0/315` (`-100%`)** | Zero hallucinations across held-out clean modes |

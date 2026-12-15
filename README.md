@@ -43,10 +43,10 @@ Apple M4 Max ([`bench/latency.py`](bench/latency.py) warm medians; [`ane-weights
 
 | Backend | `short_en` (`5.6 s`) | `long_en` (`17.9 s`) | Warm Boot | Peak Footprint | `eval_quality_v1` OpenASR WER (`N = 1,301`) | `locked_strat600` OpenASR WER (`N = 11,949`) | GPU |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `cohere-coreml` `2.0B q8` `v2` *(default)* | `46.75 ms` | `131.95 ms` | `261 ms` | `76 MB` | **`4.30%`** batch *(raw `5.76%`, norm `4.30%`)* | **`4.81%`** batch *(raw `5.05%`, norm `4.95%`)* | `0%` |
-| `cohere-coreml` `2.0B q4` `v2` | `46.90 ms` | `136.60 ms` | `239 ms` | `74 MB` | **`5.07%`** batch *(raw `6.53%`, norm `5.07%`)* | **`4.83%`** batch *(raw `5.11%`, norm `4.98%`)* | `0%` |
+| `cohere-coreml` `2.0B q8` `v2` *(default)* | `46.75 ms` | `131.95 ms` | `261 ms` | `76 MB` | **`4.30%`** batch *(raw `5.76%`, norm `4.30%`, `118.2` RTFx)* | **`4.81%`** batch *(raw `5.05%`, norm `4.95%`)* | `0%` |
+| `cohere-coreml` `2.0B q4` `v2` | `46.90 ms` | `136.60 ms` | `239 ms` | `74 MB` | **`5.00%`** batch *(raw `6.46%`, norm `5.00%`, `115.2` RTFx)* | **`4.83%`** batch *(raw `5.11%`, norm `4.98%`)* | `0%` |
 
-Both promoted `v2` bundles (`2.0B q8`/`q4` at `5,583 / 5,583` `100%` ANE ops; `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables) verify **`0` Inf / `0` NaN** on M4 Max ANE and pass zero-exemption `ane-weights cohere-pipeline verify --verify-sha256` + paired-bootstrap 95% BCa non-inferiority gates (`q8_v2` vs `q4_v2` on `locked_strat600`: `-0.02 pp` OpenASR WER, 95% BCa `[-0.18, +0.16]`, `p = 0.92`; see [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)).
+Both promoted `v2` bundles (`2.0B q8`/`q4` at `5,583 / 5,583` `100%` ANE ops; `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables) verify **`0` Inf / `0` NaN** on M4 Max ANE and pass zero-exemption `ane-weights cohere-pipeline verify --verify-sha256`, `eval health-gates` (`6/6 PASS`, `RTF = 0.0132`, `100%` Q-recall, `2.70%` `+5 dB` cafe), and paired-bootstrap 95% BCa non-inferiority gates (`q8_v2` vs `q4_v2` on `locked_strat600`: `-0.02 pp` OpenASR WER, 95% BCa `[-0.18, +0.16]`, `p = 0.92`). With v2 sequential exact-VJP weight-space repair (`ane-weights cohere-trace edit-weights` on `L5–L7 ffn.down_proj`), real-ANE `q8` cuts 126-clip × 8-mode non-speech hallucinations by **`-91.7%`** (`72/1,008 -> 6/1,008`; held-out clean modes **`12/315 -> 0/315`**, `-100%`) at **`0.0%` WER delta** (`95% CI [0.0, 0.0]` on `eval_quality_v1`, `N = 1,301`; see [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)).
 
 <details>
 <summary><strong>Reproduce benchmarks</strong></summary>
@@ -72,6 +72,7 @@ Dependencies flow strictly downward across three module layers:
 - **Overflow-safe ANE numerics ([`docs/ane-hardware.md`](docs/ane-hardware.md)):** M2+ ANE MACs accumulate in 32-bit signed fixed point (`±32,768` sticky `±Inf`), while ANE `INT8` enforces a `16×` input pre-scale cliff at `|x_j| >= 4,096` (`2^12`) and an M4 `INT8` MAC ceiling at `|q @ x| = 2,096,128 = 65,504 × 32`. Peak-guarded `RMSNorm`, exact `SWIGLU_DOWN_GAUGE = 16.0` and `PW2_DOWN_GAUGE = 4.0`, exact FP16 RoPE tables, and selective `FP16`/`Q8`/`W4_LUT` tiering prevent saturation across all 48 layers.
 - **SRAM-bounded chunking & `ANE || CPU` pipelining ([`docs/weight-optimization.md`](docs/weight-optimization.md)):** Fixed `T ∈ {32, 64, 112}` buckets keep attention maps inside on-chip SRAM without DRAM spills, while constant-memory long-audio transcription overlaps piece `k + 1`'s ANE encoder with piece `k`'s P-core GQA decode, cuts near quiet windows, and merges speech seams via timestamped word LCS.
 - **Lock-free streaming, speculative P-core decoding & verified AX injection:** `LiveStream` gates silent pauses to `0%` ANE duty cycle, `CohereDecoder` verifies prior-tick prefix tokens in one batched `gemm8` pass across straggler-free `QOS_CLASS_USER_INTERACTIVE` `LaneTeam` workers with zero mutexes, and text commits inject atomically via verified `AXUIElement` selection edits (with `CGEvent` fallback).
+- **Model-agnostic interpretability & weight-space repair ([`python/ane_weights/interp/`](python/ane_weights/README.md)):** Strictly leaf-only `AsrDecoderAdapter` toolkit (`JacobianLens`, Hutchinson sketches, exact sub-block J-DLA, FFT mel occlusion, counterfactual activation patching, and sequential exact-VJP nullspace/ridge weight-space repair via `ane-weights cohere-trace`) with end-to-end provenance tracking into exported CoreML bundles.
 
 ## Configuration
 
@@ -95,6 +96,7 @@ CLI: `ane-dictate download|serve|doctor|start|stop|abort|status|reload-vocab|tra
 cmake --preset default && cmake --build --preset default -j && ctest --preset default --output-on-failure
 cmake --preset tsan && cmake --build --preset tsan -j && ctest --preset tsan -L unit --output-on-failure
 uv run ane-weights cohere-pipeline --help
+uv run ane-weights cohere-trace --help
 ```
 Requires Apple silicon macOS, Xcode CLT, and CMake ≥ 3.28 (zero external C++ dependencies, zero private ANE frameworks, zero MLX runtime dependency).
 </details>
