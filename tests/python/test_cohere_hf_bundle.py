@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from ane_weights.cohere import (
     COHERE_2B_REPO,
     COHERE_ANE_HF_REPO,
+    CohereAsrAdapter,
     build_cohere_bundle_manifest,
     is_safe_manifest_rel_path,
     is_valid_sha256_hex,
@@ -19,11 +21,34 @@ from ane_weights.cohere import (
     write_cohere_bundle_manifest,
 )
 from ane_weights.cohere.hf_bundle import main as hf_bundle_main
+from ane_weights.safetensors_io import (
+    DERIVED_META_KEY,
+    derived_safetensors_metadata,
+    save_safetensors_numpy,
+)
 
 
-def _make_synthetic_staged_bundle(bundle_dir: Path, *, stages: int = 3) -> Path:
+def _write_synthetic_cpu_head(
+    path: Path,
+    *,
+    payload: float = 1.0,
+    metadata: dict[str, str] | None = None,
+) -> None:
+    save_safetensors_numpy(
+        path,
+        {"dummy": np.array([payload], dtype=np.float32)},
+        metadata=metadata,
+    )
+
+
+def _make_synthetic_staged_bundle(
+    bundle_dir: Path,
+    *,
+    stages: int = 3,
+    head_metadata: dict[str, str] | None = None,
+) -> Path:
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    (bundle_dir / "cpu_head.safetensors").write_bytes(b"head-bytes-payload")
+    _write_synthetic_cpu_head(bundle_dir / "cpu_head.safetensors", payload=1.0, metadata=head_metadata)
     (bundle_dir / "cohere_vocab.json").write_text('{"model_type":"cohere_asr_v2","pieces":["a"]}\n', encoding="utf-8")
     precision = "q4" if bundle_dir.name == "coreml_q4" else "q8"
     (bundle_dir / "plan_report.json").write_text(json.dumps({"precision": precision}), encoding="utf-8")
@@ -39,9 +64,14 @@ def _make_synthetic_staged_bundle(bundle_dir: Path, *, stages: int = 3) -> Path:
     return bundle_dir
 
 
-def _make_synthetic_single_stage_bundle(bundle_dir: Path, *, buckets: tuple[int, ...] = (32, 112)) -> Path:
+def _make_synthetic_single_stage_bundle(
+    bundle_dir: Path,
+    *,
+    buckets: tuple[int, ...] = (32, 112),
+    head_metadata: dict[str, str] | None = None,
+) -> Path:
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    (bundle_dir / "cpu_head.safetensors").write_bytes(b"single-head-payload")
+    _write_synthetic_cpu_head(bundle_dir / "cpu_head.safetensors", payload=2.0, metadata=head_metadata)
     (bundle_dir / "cohere_vocab.json").write_text('{"model_type":"cohere_asr_v2","pieces":["a"]}\n', encoding="utf-8")
     (bundle_dir / "plan_report.json").write_text('{"precision":"q4"}\n', encoding="utf-8")
     for b in buckets:
@@ -248,3 +278,55 @@ def test_manifest_labels_must_match_artifacts(tmp_path: Path) -> None:
     for change in ({'buckets': [112, 113]}, {'encoder_layout': 'invalid'}, {'model_type': 'other'}):
         with pytest.raises(ValueError):
             verify_cohere_bundle_manifest(root, {**manifest, **change})
+
+
+def test_manifest_and_model_card_provenance_stock_vs_derived(tmp_path: Path) -> None:
+    assert CohereAsrAdapter.__name__ == "CohereAsrAdapter"
+
+    stock_dir = _make_synthetic_staged_bundle(
+        tmp_path / "stock" / "coreml_q8",
+        stages=3,
+        head_metadata={"schema_version": "2", "quant_format": "matrix8"},
+    )
+    stock_manifest = write_cohere_bundle_manifest(stock_dir)
+    assert "provenance" not in stock_manifest
+    stock_on_disk = json.loads((stock_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert "provenance" not in stock_on_disk
+    verify_cohere_bundle_manifest(stock_dir, expected_precision="q8")
+
+    stock_card = render_cohere_hf_model_card({"coreml_q8": stock_manifest})
+    assert "Derived weight-space calibration" not in stock_card
+
+    stock_sha = "a" * 64
+    stage = "cohere_weight_edit_nullspace"
+    derived_meta = {"schema_version": "2", "quant_format": "matrix8"}
+    derived_meta.update(derived_safetensors_metadata(stage, stock_sha))
+    derived_dir = _make_synthetic_staged_bundle(
+        tmp_path / "derived" / "coreml_q8",
+        stages=3,
+        head_metadata=derived_meta,
+    )
+    derived_manifest = write_cohere_bundle_manifest(derived_dir)
+    assert derived_manifest["provenance"] == {
+        "derived": True,
+        "source_sha256": stock_sha,
+        "stage": stage,
+    }
+    derived_on_disk = json.loads((derived_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert derived_on_disk["provenance"] == derived_manifest["provenance"]
+    verify_cohere_bundle_manifest(derived_dir, expected_precision="q8")
+
+    derived_card = render_cohere_hf_model_card({"coreml_q8": derived_manifest})
+    assert "Derived weight-space calibration" in derived_card
+    assert stock_sha in derived_card
+    assert stage in derived_card
+
+    # Fail-closed: any presence of ane_weights_derived marks provenance as derived.
+    partial_dir = _make_synthetic_staged_bundle(
+        tmp_path / "partial" / "coreml_q4",
+        stages=3,
+        head_metadata={DERIVED_META_KEY: "0"},
+    )
+    partial_manifest = write_cohere_bundle_manifest(partial_dir)
+    assert partial_manifest["provenance"] == {"derived": True}
+    verify_cohere_bundle_manifest(partial_dir, expected_precision="q4")

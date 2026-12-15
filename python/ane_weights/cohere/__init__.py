@@ -1,5 +1,6 @@
 """Cohere Transcribe 2.0 (`cohere_asr_v2`) mixed-precision specification, reference forward, and healing FSM."""
 
+from ane_weights.cohere.adapter import CohereAsrAdapter
 from ane_weights.cohere.baseline import (
     COHERE_2B_REPO,
     CohereCheckpointAudit,
@@ -112,6 +113,7 @@ __all__ = [
     "COHERE_TRAINED_CONTROL_TOKENS",
     "PW2_DOWN_GAUGE",
     "SWIGLU_DOWN_GAUGE",
+    "CohereAsrAdapter",
     "CohereCheckpointAudit",
     "CohereConfig",
     "CohereJacobianLens",

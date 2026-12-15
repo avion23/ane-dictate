@@ -13,7 +13,13 @@ from typing import Any
 
 from ane_weights.cohere.baseline import COHERE_2B_REPO
 from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES
-from ane_weights.safetensors_io import sha256_file
+from ane_weights.safetensors_io import (
+    DERIVED_META_KEY,
+    SOURCE_SHA_META_KEY,
+    STAGE_META_KEY,
+    read_safetensors_header,
+    sha256_file,
+)
 
 COHERE_ANE_HF_REPO = "avion23/cohere-transcribe-2.0-ane"
 BUNDLE_MANIFEST_SCHEMA_VERSION = 1
@@ -207,7 +213,19 @@ def build_cohere_bundle_manifest(bundle_dir: Path, *, precision: str | None = No
     if not files:
         raise ValueError(f"no files found in bundle directory: {root}")
 
-    return {
+    head_header, _ = read_safetensors_header(root / head_file)
+    head_meta = head_header.get("__metadata__")
+    provenance: dict[str, Any] | None = None
+    if isinstance(head_meta, Mapping) and DERIVED_META_KEY in head_meta:
+        provenance = {"derived": True}
+        src_sha = head_meta.get(SOURCE_SHA_META_KEY)
+        if src_sha is not None and str(src_sha):
+            provenance["source_sha256"] = str(src_sha)
+        stage = head_meta.get(STAGE_META_KEY)
+        if stage is not None and str(stage):
+            provenance["stage"] = str(stage)
+
+    manifest: dict[str, Any] = {
         "schema_version": BUNDLE_MANIFEST_SCHEMA_VERSION,
         "model_family": "cohere",
         "model_type": "cohere_asr_v2",
@@ -219,6 +237,9 @@ def build_cohere_bundle_manifest(bundle_dir: Path, *, precision: str | None = No
         "vocab_file": vocab_file,
         "files": dict(sorted(files.items())),
     }
+    if provenance is not None:
+        manifest["provenance"] = provenance
+    return manifest
 
 
 def write_cohere_bundle_manifest(bundle_dir: Path, *, precision: str | None = None) -> dict[str, Any]:
@@ -330,6 +351,16 @@ def verify_cohere_bundle_manifest(
         raise ValueError("Invalid model_type or encoder_layout")
     if stages != actual_stages or data.get("buckets") != actual_buckets:
         raise ValueError("Manifest stages or buckets disagree with compiled encoder topology")
+    if "provenance" in data:
+        prov = data["provenance"]
+        if not isinstance(prov, Mapping) or not isinstance(prov.get("derived"), bool):
+            raise ValueError(f"invalid provenance metadata: {prov!r}")
+        if "source_sha256" in prov and (
+            not isinstance(prov["source_sha256"], str) or not is_valid_sha256_hex(prov["source_sha256"])
+        ):
+            raise ValueError(f"invalid provenance source_sha256: {prov['source_sha256']!r}")
+        if "stage" in prov and (not isinstance(prov["stage"], str) or not prov["stage"]):
+            raise ValueError(f"invalid provenance stage: {prov['stage']!r}")
     return data
 
 
@@ -381,6 +412,28 @@ def render_cohere_hf_model_card(
 
     rev_2b = f" (revision `{source_2b_revision}`)" if source_2b_revision else ""
 
+    derived_notes: list[str] = []
+    for subdir in ordered_keys:
+        prov = manifests[subdir].get("provenance")
+        if isinstance(prov, Mapping) and prov.get("derived"):
+            details: list[str] = []
+            stage = prov.get("stage")
+            if isinstance(stage, str) and stage:
+                details.append(f"stage `{stage}`")
+            src_sha = prov.get("source_sha256")
+            if isinstance(src_sha, str) and src_sha:
+                details.append(f"stock `source_sha256` `{src_sha}`")
+            suffix = f" ({', '.join(details)})" if details else ""
+            derived_notes.append(f"`{subdir}/`{suffix}")
+
+    derived_provenance_line = ""
+    if derived_notes:
+        derived_provenance_line = (
+            "- **Derived weight-space calibration:** "
+            + "; ".join(derived_notes)
+            + " exported from a calibrated checkpoint derived from the stock weights.\n"
+        )
+
     bundle_table = "\n".join(bundle_rows)
     return (
         "---\n"
@@ -410,6 +463,7 @@ def render_cohere_hf_model_card(
         "## Provenance & License\n\n"
         f"- **Upstream 2.0B weights:** [`{COHERE_2B_REPO}`]"
         f"(https://huggingface.co/{COHERE_2B_REPO}){rev_2b} — Apache-2.0\n"
+        f"{derived_provenance_line}"
         "- **Export & verification tooling:** [`avion23/ane-dictate`]"
         "(https://github.com/avion23/ane-dictate) — Apache-2.0\n"
         "- **License:** Released under the **Apache License 2.0**, matching the upstream Cohere "
