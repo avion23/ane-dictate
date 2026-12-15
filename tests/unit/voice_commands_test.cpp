@@ -1,4 +1,5 @@
 // Unit tests for deterministic bilingual (EN + DE) voice editing & undo with UTF-8/UTF-16 parity verification.
+#include "core/utf8.hpp"
 #include "core/voice_commands.hpp"
 
 #include <cstdio>
@@ -741,7 +742,43 @@ void test_cross_span_prose_space_trim() {
 
 } // namespace
 
+void test_decode_utf8_last_bounded() {
+    size_t n = 99;
+    expect_eq(decode_utf8_last("", n), 0xFFFDu, "empty decode_utf8_last cp");
+    expect_eq(n, 0, "empty decode_utf8_last len");
+
+    expect_eq(decode_utf8_last("Hello!", n), uint32_t('!'), "1-byte ASCII tail");
+    expect_eq(n, 1, "1-byte len");
+
+    expect_eq(decode_utf8_last("Hi\xC2\xBB", n), 0x00BBu, "2-byte guillemet tail");
+    expect_eq(n, 2, "2-byte len");
+
+    expect_eq(decode_utf8_last("Hi\xE2\x80\x94", n), 0x2014u, "3-byte em-dash tail");
+    expect_eq(n, 3, "3-byte len");
+
+    expect_eq(decode_utf8_last("Hi\xF0\x9F\xA6\x8A", n), 0x1F98Au, "4-byte emoji tail");
+    expect_eq(n, 4, "4-byte len");
+
+    // Valid 2-byte scalar followed by 1 orphan continuation byte must report only the 1 malformed trailing byte.
+    expect_eq(decode_utf8_last("Hi\xC2\xBB\x80", n), 0xFFFDu, "orphan continuation behind valid scalar");
+    expect_eq(n, 1, "orphan continuation step is 1");
+
+    // Pathological 64 KiB continuation-byte run decodes in O(1) and preserves VoiceCommandProcessor stability.
+    const std::string malformed_run = "Hello." + std::string(65536, '\x80');
+    expect_eq(decode_utf8_last(malformed_run, n), 0xFFFDu, "64 KiB continuation run returns U+FFFD");
+    expect_eq(n, 1, "64 KiB continuation run step is 1");
+
+    VoiceCommandProcessor proc;
+    const auto act = proc.process(malformed_run, true);
+    expect_eq(act.command, VoiceCommandKind::none, "malformed run passthrough");
+    expect_eq(act.insert_text.size(), malformed_run.size(), "malformed run preserved");
+    const auto undo = proc.process("Scratch that.", true);
+    expect_eq(undo.erase_utf8_chars, 6 + 65536, "malformed run scratch utf8 count");
+    expect_eq(undo.erase_utf16_units, 6 + 65536, "malformed run scratch utf16 count");
+}
+
 int main() {
+    test_decode_utf8_last_bounded();
     test_utf_metrics();
     test_disabled_passthrough();
     test_bilingual_formatting_commands();

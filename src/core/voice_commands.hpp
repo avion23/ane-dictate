@@ -94,6 +94,7 @@ class VoiceCommandProcessor {
         return ring_[(head_ + logical_index) % history_capacity];
     }
 
+    std::string_view consume_prose_prefix(std::string_view piece) noexcept;
     void push_span(std::string text, bool on_screen);
     void pop_span() noexcept;
     void apply_scratch_that(VoiceEditAction &action);

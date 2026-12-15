@@ -1,4 +1,5 @@
 // Checks what `ane-dictate download` takes for a whole file, SHA-256 verification, backup exclusion, and pinned URLs.
+#include "ane/safetensors.hpp"
 #include "cli/download.hpp"
 
 #include <cstdint>
@@ -63,6 +64,17 @@ int main() {
     check(!safetensors_complete(path), "a malformed offset is not");
     check(!safetensors_complete((dir / "missing").string()), "a missing file is not");
     check(!safetensors_complete(dir.string()), "a directory is not");
+    {
+        const std::string min_hdr = R"({"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}})";
+        std::string exact_max = min_hdr;
+        exact_max.append(ane_io::max_safetensors_header_bytes - min_hdr.size(), ' ');
+        write_file(path, safetensors(exact_max, 8));
+        check(safetensors_complete(path), "header at max_safetensors_header_bytes (16 MiB) is accepted");
+        exact_max.push_back(' ');
+        write_file(path, safetensors(exact_max, 8));
+        check(!safetensors_complete(path), "header at max_safetensors_header_bytes + 1 (>16 MiB) is rejected");
+        std::filesystem::remove(path);
+    }
 
     // FIPS 180-4 SHA-256 test vectors ("", "abc", multi-block >64B).
     const auto sha_empty = (dir / "empty.bin").string();

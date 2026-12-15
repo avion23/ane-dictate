@@ -100,12 +100,8 @@ bool ends_at_sentence_boundary(std::string_view text) noexcept {
     if (text.back() == '\n' || text.back() == '\r')
         return true;
     while (!text.empty()) {
-        size_t back = text.size() - 1;
-        while (back > 0 && (static_cast<unsigned char>(text[back]) & 0xc0u) == 0x80u)
-            --back;
         size_t seq_len = 0;
-        const uint32_t cp = decode_utf8(text, back, seq_len);
-        if (back + seq_len != text.size() || !is_closing_wrapper_cp(cp))
+        if (!is_closing_wrapper_cp(decode_utf8_last(text, seq_len)))
             break;
         text.remove_suffix(seq_len);
     }
@@ -121,17 +117,9 @@ bool is_mid_clause_tail(std::string_view text) noexcept {
         text.remove_suffix(1);
     if (text.empty())
         return false;
-    const char last = text.back();
-    if (last == ',' || last == ';' || last == ':' || last == '-')
-        return true;
-    if (text.size() >= 3) {
-        const size_t at = text.size() - 3;
-        size_t seq_len = 0;
-        const uint32_t cp = decode_utf8(text, at, seq_len);
-        if (seq_len == 3 && (cp == 0x2013u || cp == 0x2014u))
-            return true;
-    }
-    return false;
+    size_t seq_len = 0;
+    const uint32_t cp = decode_utf8_last(text, seq_len);
+    return cp == ',' || cp == ';' || cp == ':' || cp == '-' || cp == 0x2013u || cp == 0x2014u;
 }
 
 bool clause_trailing_punct(std::string_view clause, bool &has_comma) noexcept {
@@ -350,6 +338,18 @@ bool contains_any_command_clause(std::string_view text) noexcept {
     return false;
 }
 
+void record_erased_span(VoiceEditAction &action, std::string_view text, UtfMetrics metrics, bool on_screen) {
+    if (on_screen) {
+        action.erase_utf8_chars += metrics.utf8_chars;
+        action.erase_utf16_units += metrics.utf16_units;
+        action.erased_text.insert(0, text.data(), text.size());
+    } else if (action.insert_text.size() >= text.size()) {
+        action.insert_text.resize(action.insert_text.size() - text.size());
+    } else {
+        action.insert_text.clear();
+    }
+}
+
 } // namespace
 
 UtfMetrics count_utf_metrics(std::string_view text) noexcept {
@@ -436,20 +436,23 @@ void VoiceCommandProcessor::pop_span() noexcept {
         head_ = 0;
 }
 
+std::string_view VoiceCommandProcessor::consume_prose_prefix(std::string_view piece) noexcept {
+    if (trim_next_prose_space_) {
+        const bool ring_ends_with_space =
+            count_ > 0 && !ring_at(count_ - 1).text.empty() && is_ascii_space(ring_at(count_ - 1).text.back());
+        if (count_ == 0 || ring_ends_with_space)
+            piece = trim_leading_horizontal_space(piece);
+        trim_next_prose_space_ = false;
+    }
+    return piece;
+}
+
 void VoiceCommandProcessor::apply_scratch_that(VoiceEditAction &action) {
     if (count_ == 0)
         return;
     const auto pop_one = [&] {
         const CommittedSpan &top = ring_at(count_ - 1);
-        if (top.on_screen) {
-            action.erase_utf8_chars += top.utf8_chars;
-            action.erase_utf16_units += top.utf16_units;
-            action.erased_text.insert(0, top.text);
-        } else if (action.insert_text.size() >= top.text.size()) {
-            action.insert_text.resize(action.insert_text.size() - top.text.size());
-        } else {
-            action.insert_text.clear();
-        }
+        record_erased_span(action, top.text, {top.utf8_chars, top.utf16_units}, top.on_screen);
         pop_span();
     };
     const bool glue_only = is_open_tail_punct_glue(ring_at(count_ - 1).text);
@@ -467,16 +470,7 @@ void VoiceCommandProcessor::apply_undo_sentence(VoiceEditAction &action) {
         const size_t split = find_last_internal_sentence_boundary(top.text);
         if (split != std::string_view::npos) {
             const std::string_view tail = std::string_view(top.text).substr(split);
-            const UtfMetrics tail_metrics = count_utf_metrics(tail);
-            if (top.on_screen) {
-                action.erase_utf8_chars += tail_metrics.utf8_chars;
-                action.erase_utf16_units += tail_metrics.utf16_units;
-                action.erased_text.insert(0, tail.data(), tail.size());
-            } else if (action.insert_text.size() >= tail.size()) {
-                action.insert_text.resize(action.insert_text.size() - tail.size());
-            } else {
-                action.insert_text.clear();
-            }
+            record_erased_span(action, tail, count_utf_metrics(tail), top.on_screen);
             top.text.resize(split);
             const UtfMetrics kept_metrics = count_utf_metrics(top.text);
             top.utf8_chars = kept_metrics.utf8_chars;
@@ -486,15 +480,7 @@ void VoiceCommandProcessor::apply_undo_sentence(VoiceEditAction &action) {
         }
 
         const bool span_has_non_ws = has_non_whitespace(top.text);
-        if (top.on_screen) {
-            action.erase_utf8_chars += top.utf8_chars;
-            action.erase_utf16_units += top.utf16_units;
-            action.erased_text.insert(0, top.text);
-        } else if (action.insert_text.size() >= top.text.size()) {
-            action.insert_text.resize(action.insert_text.size() - top.text.size());
-        } else {
-            action.insert_text.clear();
-        }
+        record_erased_span(action, top.text, {top.utf8_chars, top.utf16_units}, top.on_screen);
         pop_span();
         erased_non_ws = erased_non_ws || span_has_non_ws;
 
@@ -514,14 +500,7 @@ VoiceEditAction VoiceCommandProcessor::process(std::string_view committed_text, 
 
     // Fast path: zero commands in any sentence-delimited clause -> pure passthrough + history tracking.
     if (!contains_any_command_clause(committed_text)) {
-        std::string_view piece = committed_text;
-        if (trim_next_prose_space_) {
-            const bool ring_ends_with_space =
-                count_ > 0 && !ring_at(count_ - 1).text.empty() && is_ascii_space(ring_at(count_ - 1).text.back());
-            if (count_ == 0 || ring_ends_with_space)
-                piece = trim_leading_horizontal_space(piece);
-            trim_next_prose_space_ = false;
-        }
+        const std::string_view piece = consume_prose_prefix(committed_text);
         if (!piece.empty()) {
             action.insert_text.assign(piece.data(), piece.size());
             push_span(action.insert_text, true);
@@ -550,14 +529,7 @@ VoiceEditAction VoiceCommandProcessor::process(std::string_view committed_text, 
 
         switch (cmd) {
         case VoiceCommandKind::none: {
-            std::string_view piece = clause;
-            if (trim_next_prose_space_) {
-                const bool ring_ends_with_space =
-                    count_ > 0 && !ring_at(count_ - 1).text.empty() && is_ascii_space(ring_at(count_ - 1).text.back());
-                if (count_ == 0 || ring_ends_with_space)
-                    piece = trim_leading_horizontal_space(piece);
-                trim_next_prose_space_ = false;
-            }
+            const std::string_view piece = consume_prose_prefix(clause);
             if (!piece.empty()) {
                 action.insert_text.append(piece.data(), piece.size());
                 push_span(std::string(piece), false);

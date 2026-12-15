@@ -73,6 +73,31 @@ constexpr uint32_t decode_utf8_advance(std::string_view text, size_t &pos,
     return cp;
 }
 
+// Decodes the trailing Unicode scalar value ending at text.size() in O(1) (stepping back <= 3 continuation bytes)
+// and sets seq_len to the byte width (1..4) of that trailing sequence (0 if text is empty).
+// Malformed trailing bytes set seq_len = 1 and return invalid_cp (default U+FFFD).
+constexpr uint32_t decode_utf8_last(std::string_view text, size_t &seq_len,
+                                    uint32_t invalid_cp = 0xFFFDu) noexcept DICTATE_NONBLOCKING {
+    if (text.empty()) {
+        seq_len = 0u;
+        return invalid_cp;
+    }
+    size_t back = text.size() - 1u;
+    size_t cont = 0u;
+    while (back > 0u && cont < 3u && (static_cast<uint8_t>(text[back]) & 0xC0u) == 0x80u) {
+        --back;
+        ++cont;
+    }
+    size_t step = 0u;
+    const uint32_t cp = decode_utf8(text, back, step, invalid_cp);
+    if (back + step != text.size()) {
+        seq_len = 1u;
+        return invalid_cp;
+    }
+    seq_len = step;
+    return cp;
+}
+
 // Encodes a Unicode scalar value to UTF-8 (out-of-range or surrogate codepoints emit U+FFFD).
 inline void append_utf8(std::string &out, uint32_t cp) {
     if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))

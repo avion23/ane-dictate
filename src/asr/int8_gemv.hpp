@@ -112,6 +112,7 @@ class LaneTeam {
     void park_worker(size_t lane_id, uint64_t expected) noexcept;
     void wake_done(size_t lane_id) noexcept;
     void park_done(size_t lane_id, uint64_t expected) noexcept;
+    void shutdown_workers(size_t started_workers) noexcept;
     void close_fallback_kqs() noexcept;
 
     Task task_{};

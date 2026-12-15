@@ -570,18 +570,16 @@ bool exclude_from_backup(const std::string &path) {
 }
 
 bool safetensors_complete(const std::string &path) {
+    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "safetensors header length requires little-endian host");
     std::error_code ec;
     const auto size = fs::file_size(path, ec);
     std::ifstream file(path, std::ios::binary);
     if (ec || !file || size < 8)
         return false;
-    unsigned char raw[8];
-    if (!file.read(reinterpret_cast<char *>(raw), 8))
-        return false;
     uint64_t header_len = 0;
-    for (int i = 7; i >= 0; --i)
-        header_len = header_len << 8 | raw[i];
-    if (header_len < 2 || header_len > (100u << 20) || header_len > size - 8)
+    if (!file.read(reinterpret_cast<char *>(&header_len), sizeof(header_len)))
+        return false;
+    if (header_len < 2 || header_len > ane_io::max_safetensors_header_bytes || header_len > size - 8)
         return false;
     std::string header(size_t(header_len), '\0');
     if (!file.read(header.data(), std::streamsize(header.size())))

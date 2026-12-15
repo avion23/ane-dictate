@@ -233,34 +233,38 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
 
     std::vector<DpCell> dp((m + 1) * (n + 1));
     const auto at = [&](size_t i, size_t j) -> const DpCell & { return dp[i * (n + 1) + j]; };
+    const auto cand_11 = [&](size_t i, size_t j) -> std::optional<DpCell> {
+        size_t dist = 0;
+        if (!match_11(i, j, dist))
+            return std::nullopt;
+        const DpCell &nxt = at(i + 1, j + 1);
+        return DpCell{nxt.mass + 2u, nxt.dist + dist,
+                      nxt.qual + quantize_conf(tail_a[i].confidence) + quantize_conf(head_b[j].confidence)};
+    };
+    const auto cand_21 = [&](size_t i, size_t j) -> std::optional<DpCell> {
+        size_t dist = 0;
+        if (!match_21(i, j, dist))
+            return std::nullopt;
+        const DpCell &nxt = at(i + 2, j + 1);
+        const uint64_t q = std::min(quantize_conf(tail_a[i].confidence), quantize_conf(tail_a[i + 1].confidence)) +
+                           quantize_conf(head_b[j].confidence);
+        return DpCell{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
+    };
+    const auto cand_12 = [&](size_t i, size_t j) -> std::optional<DpCell> {
+        size_t dist = 0;
+        if (!match_12(i, j, dist))
+            return std::nullopt;
+        const DpCell &nxt = at(i + 1, j + 2);
+        const uint64_t q = quantize_conf(tail_a[i].confidence) +
+                           std::min(quantize_conf(head_b[j].confidence), quantize_conf(head_b[j + 1].confidence));
+        return DpCell{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
+    };
     for (size_t i = m; i-- > 0;) {
         for (size_t j = n; j-- > 0;) {
             DpCell best = dp_better(at(i + 1, j), at(i, j + 1)) ? at(i + 1, j) : at(i, j + 1);
-            size_t dist = 0;
-            if (match_11(i, j, dist)) {
-                const DpCell &nxt = at(i + 1, j + 1);
-                const DpCell cand{nxt.mass + 2u, nxt.dist + dist,
-                                  nxt.qual + quantize_conf(tail_a[i].confidence) + quantize_conf(head_b[j].confidence)};
-                if (dp_better(cand, best))
-                    best = cand;
-            }
-            if (match_21(i, j, dist)) {
-                const DpCell &nxt = at(i + 2, j + 1);
-                const uint64_t q =
-                    std::min(quantize_conf(tail_a[i].confidence), quantize_conf(tail_a[i + 1].confidence)) +
-                    quantize_conf(head_b[j].confidence);
-                const DpCell cand{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
-                if (dp_better(cand, best))
-                    best = cand;
-            }
-            if (match_12(i, j, dist)) {
-                const DpCell &nxt = at(i + 1, j + 2);
-                const uint64_t q =
-                    quantize_conf(tail_a[i].confidence) +
-                    std::min(quantize_conf(head_b[j].confidence), quantize_conf(head_b[j + 1].confidence));
-                const DpCell cand{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
-                if (dp_better(cand, best))
-                    best = cand;
+            for (const auto &cand : {cand_11(i, j), cand_21(i, j), cand_12(i, j)}) {
+                if (cand && dp_better(*cand, best))
+                    best = *cand;
             }
             dp[i * (n + 1) + j] = best;
         }
@@ -325,14 +329,7 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
         return !s.empty() && std::isupper(static_cast<unsigned char>(s.front())) != 0;
     };
     for (size_t i = 0, j = 0; i < m && j < n;) {
-        size_t dist = 0;
-        const bool ok11 = match_11(i, j, dist);
-        const DpCell c11 = ok11
-                               ? DpCell{at(i + 1, j + 1).mass + 2u, at(i + 1, j + 1).dist + dist,
-                                        at(i + 1, j + 1).qual + quantize_conf(tail_a[i].confidence) +
-                                            quantize_conf(head_b[j].confidence)}
-                               : DpCell{};
-        if (ok11 && !dp_better(at(i, j), c11)) {
+        if (const auto c11 = cand_11(i, j); c11 && !dp_better(at(i, j), *c11)) {
             take_unmatched(i, j);
             const float confidence = std::max(tail_a[i].confidence, head_b[j].confidence);
             const float margin = std::max(tail_a[i].margin, head_b[j].margin);
@@ -354,15 +351,7 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             j0 = ++j;
             continue;
         }
-        const bool ok21 = match_21(i, j, dist);
-        const DpCell c21 = ok21
-                               ? DpCell{at(i + 2, j + 1).mass + 3u, at(i + 2, j + 1).dist + dist,
-                                        at(i + 2, j + 1).qual +
-                                            std::min(quantize_conf(tail_a[i].confidence),
-                                                     quantize_conf(tail_a[i + 1].confidence)) +
-                                            quantize_conf(head_b[j].confidence)}
-                               : DpCell{};
-        if (ok21 && !dp_better(at(i, j), c21)) {
+        if (const auto c21 = cand_21(i, j); c21 && !dp_better(at(i, j), *c21)) {
             take_unmatched(i, j);
             Word chosen = head_b[j];
             chosen.confidence =
@@ -379,14 +368,7 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             j0 = j;
             continue;
         }
-        const bool ok12 = match_12(i, j, dist);
-        const DpCell c12 = ok12
-                               ? DpCell{at(i + 1, j + 2).mass + 3u, at(i + 1, j + 2).dist + dist,
-                                        at(i + 1, j + 2).qual + quantize_conf(tail_a[i].confidence) +
-                                            std::min(quantize_conf(head_b[j].confidence),
-                                                     quantize_conf(head_b[j + 1].confidence))}
-                               : DpCell{};
-        if (ok12 && !dp_better(at(i, j), c12)) {
+        if (const auto c12 = cand_12(i, j); c12 && !dp_better(at(i, j), *c12)) {
             take_unmatched(i, j);
             Word chosen = std::move(tail_a[i]);
             chosen.confidence =

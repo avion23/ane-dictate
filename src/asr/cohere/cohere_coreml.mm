@@ -145,37 +145,6 @@ struct CohereBucketChain {
     int last_x_valid_t = 0;
 };
 
-void copy_planar_f16_fallback(MLMultiArray *arr, int enc_hidden, int cap, float16_t *dst_planar) {
-    if (arr.dataType != MLMultiArrayDataTypeFloat16)
-        throw std::runtime_error("cohere-coreml: expected Float16 intermediate stage output");
-    NSArray<NSNumber *> *strides = arr.strides;
-    if (strides.count != 4)
-        throw std::runtime_error("cohere-coreml: unexpected intermediate stage strides rank");
-    const size_t c_stride = size_t(strides[1].integerValue);
-    const size_t w_stride = size_t(strides[3].integerValue);
-    __block const char *failure = nullptr;
-    [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
-        const size_t needed = (size_t(enc_hidden - 1) * c_stride + size_t(cap - 1) * w_stride + 1) * sizeof(float16_t);
-        if (size < 0 || size_t(size) < needed) {
-            failure = "cohere-coreml: intermediate stage output buffer too small";
-            return;
-        }
-        const auto *src = static_cast<const float16_t *>(bytes);
-        for (int c = 0; c < enc_hidden; ++c) {
-            const float16_t *srow = src + size_t(c) * c_stride;
-            float16_t *drow = dst_planar + size_t(c) * size_t(cap);
-            if (w_stride == 1) {
-                std::memcpy(drow, srow, size_t(cap) * sizeof(float16_t));
-            } else {
-                for (int t = 0; t < cap; ++t)
-                    drow[t] = srow[size_t(t) * w_stride];
-            }
-        }
-    }];
-    if (failure)
-        throw std::runtime_error(failure);
-}
-
 MLMultiArray *run_cohere_stages(CohereBucketChain &b, const char *err_prefix) {
     MLMultiArray *final_arr = nil;
     const size_t k_cnt = b.stages.size();
@@ -195,7 +164,8 @@ MLMultiArray *run_cohere_stages(CohereBucketChain &b, const char *err_prefix) {
             throw std::runtime_error(std::string(err_prefix) + " missing 'enc_final' output feature");
         if (k + 1 < k_cnt) {
             if (out_arr != u.expected_out)
-                copy_planar_f16_fallback(out_arr, b.enc_hidden, b.cap, u.expected_out_ptr);
+                coreml::copy_planar_f16_output(out_arr, b.enc_hidden, b.cap, u.expected_out_ptr, kTag,
+                                               "intermediate stage");
         } else {
             final_arr = out_arr;
         }
@@ -328,19 +298,23 @@ void release_chain_io(CohereBucketChain &chain) noexcept {
     chain.last_x_valid_t = 0;
 }
 
+void alloc_chain_backing(CohereBucketChain &chain) {
+    chain.io_bufs.resize(2);
+    chain.io_bufs[0] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
+    chain.io_bufs[1] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
+    chain.in_valid = coreml::make_fp16_array(1, chain.cap, kTag);
+    chain.in_attn = coreml::make_fp16_array(1, chain.cap, kTag);
+    chain.last_mask_t = -1;
+    chain.last_x_valid_t = 0;
+}
+
 void ensure_chain_io(CohereBucketChain &chain) {
     if (chain.io_bufs.size() == 2)
         return;
     try {
-        chain.io_bufs.resize(2);
-        chain.io_bufs[0] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
-        chain.io_bufs[1] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
-        chain.in_valid = coreml::make_fp16_array(1, chain.cap, kTag);
-        chain.in_attn = coreml::make_fp16_array(1, chain.cap, kTag);
+        alloc_chain_backing(chain);
         for (size_t k = 0; k < chain.stages.size(); ++k)
             bind_stage_io(chain.stages[k], chain, k);
-        chain.last_mask_t = -1;
-        chain.last_x_valid_t = 0;
     } catch (...) {
         release_chain_io(chain);
         throw;
@@ -368,11 +342,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.cap = cap;
     chain.enc_hidden = enc_hidden;
     const size_t k_cnt = stage_paths.size();
-    chain.io_bufs.resize(2);
-    chain.io_bufs[0] = coreml::make_fp16_array(enc_hidden, cap, kTag);
-    chain.io_bufs[1] = coreml::make_fp16_array(enc_hidden, cap, kTag);
-    chain.in_valid = coreml::make_fp16_array(1, cap, kTag);
-    chain.in_attn = coreml::make_fp16_array(1, cap, kTag);
+    alloc_chain_backing(chain);
     chain.stages.resize(k_cnt);
 
     // Load stages sequentially inside individual autoreleasepools so iOS ANECompilerService

@@ -511,6 +511,97 @@ void wait_user_kq(int kq) noexcept {
     }
 }
 
+// Three-stage lock-free adaptive wait: cntvct_el0 isb spin -> 32 thread yields -> seq_cst Dekker park.
+template <typename ReadyFn, typename AbortFn, typename ParkFn>
+uint64_t spin_yield_park(const std::atomic<uint64_t> &word, std::atomic<bool> &wait_flag, uint64_t cur,
+                         uint64_t spin_ticks, ReadyFn &&is_ready, AbortFn &&should_abort, ParkFn &&park_fn) noexcept {
+    if (is_ready(cur))
+        return cur;
+    const uint64_t start = read_cntvct();
+    unsigned yields = 0;
+    while (!is_ready(cur)) {
+        if (should_abort(false))
+            return cur;
+        if (read_cntvct() - start < spin_ticks) {
+            asm volatile("isb");
+        } else if (yields < 32u) {
+            ++yields;
+            std::this_thread::yield();
+        } else {
+            wait_flag.store(true, std::memory_order_seq_cst);
+            cur = word.load(std::memory_order_seq_cst);
+            if (!is_ready(cur) && !should_abort(true))
+                park_fn(cur);
+            wait_flag.store(false, std::memory_order_release);
+        }
+        cur = word.load(std::memory_order_acquire);
+    }
+    return cur;
+}
+
+template <typename ParallelFn>
+void gemv8_impl(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t max_lanes_cap,
+                size_t min_parallel_weights, const char *ctx, ParallelFn &&run_parallel) {
+    validate_matrix_shape(m, ctx);
+    if (m.rows == 0)
+        return;
+    if (!y)
+        throw std::invalid_argument(std::string(ctx) + ": null output pointer");
+    if (x_scale == 0.f) {
+        if (m.bias)
+            std::copy_n(m.bias, m.rows, y);
+        else
+            std::fill_n(y, m.rows, 0.f);
+        return;
+    }
+    if (!m.w || !m.scale || !x)
+        throw std::invalid_argument(std::string(ctx) + ": null input pointer");
+    const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && m.rows * m.cols >= min_parallel_weights)
+                               ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
+                               : 1;
+    const size_t chunk = stream_chunk_rows(m.rows, allowed);
+    const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
+    if (eff <= 1) {
+        if (!m.bias)
+            run_rows<false>(m, x, x_scale, y, 0, m.rows);
+        else
+            run_rows<true>(m, x, x_scale, y, 0, m.rows);
+        return;
+    }
+    Job job(m, x, x_scale, y, chunk);
+    run_parallel(eff, !m.bias ? &run_lane<false> : &run_lane<true>, &job);
+}
+
+template <typename ParallelFn>
+void gemm8_impl(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t max_lanes_cap,
+                size_t min_parallel_work, const char *ctx, ParallelFn &&run_parallel) {
+    validate_gemm_shape(m, batch, ctx);
+    if (batch == 0 || m.rows == 0)
+        return;
+    if (!x_scale)
+        throw std::invalid_argument(std::string(ctx) + ": null x_scale pointer");
+    if (batch == 1) {
+        gemv8_impl(m, x, x_scale[0], y, max_lanes_cap, min_parallel_work, ctx, std::forward<ParallelFn>(run_parallel));
+        return;
+    }
+    if (!m.w || !m.scale || !x || !y)
+        throw std::invalid_argument(std::string(ctx) + ": null input or output pointer");
+    const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && batch * m.rows * m.cols >= min_parallel_work)
+                               ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
+                               : 1;
+    const size_t chunk = gemm_chunk_rows(m.rows, batch, allowed);
+    const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
+    if (eff <= 1) {
+        if (!m.bias)
+            run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
+        else
+            run_gemm_rows<true>(m, x, x_scale, batch, y, 0, m.rows);
+        return;
+    }
+    GemmJob job(m, x, x_scale, batch, y, chunk);
+    run_parallel(eff, !m.bias ? &run_gemm_lane<false> : &run_gemm_lane<true>, &job);
+}
+
 } // namespace
 
 float quantize_vec(const float *x, int8_t *q, size_t n) {
@@ -594,67 +685,21 @@ void dequantize_row(Matrix8View m, size_t row, float *out) {
 // Standalone GCD dispatch threshold: waking GCD workers costs ~12-14 us, so matrices below 2 MiB stay inline.
 // Autoregressive decoders amortize barriers via LaneTeam (~0.2 us/barrier), which parallelizes down to 16 KiB.
 constexpr size_t parallel_min_weights = size_t(2) << 20;
+constexpr size_t team_min_weights = 16384;
 constexpr size_t max_lanes = LaneTeam::max_team_lanes;
 
 void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes) {
-    validate_matrix_shape(m, "gemv8");
-    if (m.rows == 0)
-        return;
-    if (!y)
-        throw std::invalid_argument("gemv8: null output pointer");
-    if (x_scale == 0.f) {
-        if (m.bias)
-            std::copy_n(m.bias, m.rows, y);
-        else
-            std::fill_n(y, m.rows, 0.f);
-        return;
-    }
-    if (!m.w || !m.scale || !x)
-        throw std::invalid_argument("gemv8: null input pointer");
-    const size_t weights = m.rows * m.cols;
-    lanes = (weights >= parallel_min_weights && m.rows >= 32) ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
-    const size_t max_eff = std::min(lanes, (m.rows + 31u) / 32u);
-    const size_t chunk = stream_chunk_rows(m.rows, max_eff);
-    const size_t eff_lanes = std::min(max_eff, (m.rows + chunk - 1) / chunk);
-    if (eff_lanes <= 1) {
-        if (!m.bias)
-            run_rows<false>(m, x, x_scale, y, 0, m.rows);
-        else
-            run_rows<true>(m, x, x_scale, y, 0, m.rows);
-        return;
-    }
-    Job job(m, x, x_scale, y, chunk);
-    const auto fn = !m.bias ? &run_lane<false> : &run_lane<true>;
-    dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, fn);
+    gemv8_impl(m, x, x_scale, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemv8",
+               [](size_t eff, void (*fn)(void *, size_t), void *job) {
+                   dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
+               });
 }
 
 void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes) {
-    validate_gemm_shape(m, batch, "gemm8");
-    if (batch == 0 || m.rows == 0)
-        return;
-    if (!x_scale)
-        throw std::invalid_argument("gemm8: null x_scale pointer");
-    if (batch == 1) {
-        gemv8(m, x, x_scale[0], y, lanes);
-        return;
-    }
-    if (!m.w || !m.scale || !x || !y)
-        throw std::invalid_argument("gemm8: null input or output pointer");
-    const size_t work = batch * m.rows * m.cols;
-    lanes = (work >= parallel_min_weights && m.rows >= 32) ? std::clamp<size_t>(lanes, 1, max_lanes) : 1;
-    const size_t max_eff = std::min(lanes, (m.rows + 31u) / 32u);
-    const size_t chunk = gemm_chunk_rows(m.rows, batch, max_eff);
-    const size_t eff_lanes = std::min(max_eff, (m.rows + chunk - 1) / chunk);
-    if (eff_lanes <= 1) {
-        if (!m.bias)
-            run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
-        else
-            run_gemm_rows<true>(m, x, x_scale, batch, y, 0, m.rows);
-        return;
-    }
-    GemmJob job(m, x, x_scale, batch, y, chunk);
-    const auto fn = !m.bias ? &run_gemm_lane<false> : &run_gemm_lane<true>;
-    dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, fn);
+    gemm8_impl(m, x, x_scale, batch, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemm8",
+               [](size_t eff, void (*fn)(void *, size_t), void *job) {
+                   dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
+               });
 }
 
 size_t perf_lanes() {
@@ -701,33 +746,24 @@ LaneTeam::LaneTeam(size_t lanes)
             ++started;
         }
     } catch (...) {
+        shutdown_workers(started);
+        throw;
+    }
+}
+
+LaneTeam::~LaneTeam() { shutdown_workers(n_lanes_ > 1 ? n_lanes_ - 1 : 0); }
+
+void LaneTeam::shutdown_workers(size_t started_workers) noexcept {
+    if (started_workers > 0) {
         stop_.store(true, std::memory_order_release);
         const uint64_t g = ++next_gen_;
-        for (size_t i = 0; i < started; ++i) {
+        for (size_t i = 0; i < started_workers; ++i) {
             const size_t id = i + 1;
             worker_[id].state.store(pack_worker_state(g, kPhaseSkipped), std::memory_order_seq_cst);
             if (worker_[id].parked.load(std::memory_order_seq_cst))
                 wake_worker(id);
         }
-        for (size_t i = 0; i < started; ++i) {
-            if (workers_[i].joinable())
-                workers_[i].join();
-        }
-        close_fallback_kqs();
-        throw;
-    }
-}
-
-LaneTeam::~LaneTeam() {
-    if (n_lanes_ > 1) {
-        stop_.store(true, std::memory_order_release);
-        const uint64_t g = ++next_gen_;
-        for (size_t id = 1; id < n_lanes_; ++id) {
-            worker_[id].state.store(pack_worker_state(g, kPhaseSkipped), std::memory_order_seq_cst);
-            if (worker_[id].parked.load(std::memory_order_seq_cst))
-                wake_worker(id);
-        }
-        for (size_t i = 0; i + 1 < n_lanes_; ++i) {
+        for (size_t i = 0; i < started_workers; ++i) {
             if (workers_[i].joinable())
                 workers_[i].join();
         }
@@ -802,28 +838,13 @@ void LaneTeam::worker_loop(size_t lane_id) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     uint64_t seen_gen = 0;
     for (;;) {
-        uint64_t cur = worker_[lane_id].state.load(std::memory_order_acquire);
-        if (unpack_worker_gen(cur) <= seen_gen) {
-            const uint64_t start = read_cntvct();
-            unsigned yields = 0;
-            while (unpack_worker_gen(cur) <= seen_gen) {
-                if (stop_.load(std::memory_order_acquire))
-                    return;
-                if (read_cntvct() - start < spin_ticks_) {
-                    asm volatile("isb");
-                } else if (yields < 32u) {
-                    ++yields;
-                    std::this_thread::yield();
-                } else {
-                    worker_[lane_id].parked.store(true, std::memory_order_seq_cst);
-                    cur = worker_[lane_id].state.load(std::memory_order_seq_cst);
-                    if (unpack_worker_gen(cur) <= seen_gen && !stop_.load(std::memory_order_seq_cst))
-                        park_worker(lane_id, cur);
-                    worker_[lane_id].parked.store(false, std::memory_order_release);
-                }
-                cur = worker_[lane_id].state.load(std::memory_order_acquire);
-            }
-        }
+        uint64_t cur = spin_yield_park(
+            worker_[lane_id].state, worker_[lane_id].parked, worker_[lane_id].state.load(std::memory_order_acquire),
+            spin_ticks_, [seen_gen](uint64_t v) noexcept { return unpack_worker_gen(v) > seen_gen; },
+            [this](bool seq_cst) noexcept {
+                return stop_.load(seq_cst ? std::memory_order_seq_cst : std::memory_order_acquire);
+            },
+            [this, lane_id](uint64_t expected) noexcept { park_worker(lane_id, expected); });
         if (stop_.load(std::memory_order_acquire))
             return;
         const uint64_t g = unpack_worker_gen(cur);
@@ -886,23 +907,10 @@ void LaneTeam::dispatch_lanes(size_t active_lanes, void (*fn)(void *, size_t), v
             if (cur >= g)
                 continue;
         }
-        const uint64_t start = read_cntvct();
-        unsigned yields = 0;
-        while (cur < g) {
-            if (read_cntvct() - start < spin_ticks_) {
-                asm volatile("isb");
-            } else if (yields < 32u) {
-                ++yields;
-                std::this_thread::yield();
-            } else {
-                done_[id].waiting.store(true, std::memory_order_seq_cst);
-                cur = done_[id].gen.load(std::memory_order_seq_cst);
-                if (cur < g)
-                    park_done(id, cur);
-                done_[id].waiting.store(false, std::memory_order_release);
-            }
-            cur = done_[id].gen.load(std::memory_order_acquire);
-        }
+        (void)spin_yield_park(
+            done_[id].gen, done_[id].waiting, cur, spin_ticks_, [g](uint64_t v) noexcept { return v >= g; },
+            [](bool) noexcept { return false; },
+            [this, id](uint64_t expected) noexcept { park_done(id, expected); });
     }
 }
 
@@ -915,63 +923,12 @@ void LaneTeam::parallel_for_steal(size_t active_lanes, void (*fn)(void *, size_t
 }
 
 void LaneTeam::gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y) {
-    validate_matrix_shape(m, "LaneTeam::gemv8");
-    if (m.rows == 0)
-        return;
-    if (!y)
-        throw std::invalid_argument("LaneTeam::gemv8: null output pointer");
-    if (x_scale == 0.f) {
-        if (m.bias)
-            std::copy_n(m.bias, m.rows, y);
-        else
-            std::fill_n(y, m.rows, 0.f);
-        return;
-    }
-    if (!m.w || !m.scale || !x)
-        throw std::invalid_argument("LaneTeam::gemv8: null input pointer");
-    const size_t max_eff = (n_lanes_ > 1 && m.rows >= 32 && m.rows * m.cols >= 16384)
-                               ? std::min(n_lanes_, (m.rows + 31u) / 32u)
-                               : 1;
-    const size_t chunk = stream_chunk_rows(m.rows, max_eff);
-    const size_t eff = std::min(max_eff, (m.rows + chunk - 1) / chunk);
-    if (eff <= 1) {
-        if (!m.bias)
-            run_rows<false>(m, x, x_scale, y, 0, m.rows);
-        else
-            run_rows<true>(m, x, x_scale, y, 0, m.rows);
-        return;
-    }
-    Job job(m, x, x_scale, y, chunk);
-    const auto fn = !m.bias ? &run_lane<false> : &run_lane<true>;
-    parallel_for_steal(eff, fn, &job);
+    gemv8_impl(m, x, x_scale, y, n_lanes_, team_min_weights, "LaneTeam::gemv8",
+               [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
 }
 
 void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y) {
-    validate_gemm_shape(m, batch, "LaneTeam::gemm8");
-    if (batch == 0 || m.rows == 0)
-        return;
-    if (!x_scale)
-        throw std::invalid_argument("LaneTeam::gemm8: null x_scale pointer");
-    if (batch == 1) {
-        gemv8(m, x, x_scale[0], y);
-        return;
-    }
-    if (!m.w || !m.scale || !x || !y)
-        throw std::invalid_argument("LaneTeam::gemm8: null input or output pointer");
-    const size_t max_eff = (n_lanes_ > 1 && m.rows >= 32 && batch * m.rows * m.cols >= 16384)
-                               ? std::min(n_lanes_, (m.rows + 31u) / 32u)
-                               : 1;
-    const size_t chunk = gemm_chunk_rows(m.rows, batch, max_eff);
-    const size_t eff = std::min(max_eff, (m.rows + chunk - 1) / chunk);
-    if (eff <= 1) {
-        if (!m.bias)
-            run_gemm_rows<false>(m, x, x_scale, batch, y, 0, m.rows);
-        else
-            run_gemm_rows<true>(m, x, x_scale, batch, y, 0, m.rows);
-        return;
-    }
-    GemmJob job(m, x, x_scale, batch, y, chunk);
-    const auto fn = !m.bias ? &run_gemm_lane<false> : &run_gemm_lane<true>;
-    parallel_for_steal(eff, fn, &job);
+    gemm8_impl(m, x, x_scale, batch, y, n_lanes_, team_min_weights, "LaneTeam::gemm8",
+               [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
 }
 } // namespace dictate::simd

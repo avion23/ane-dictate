@@ -144,49 +144,45 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
     info.vocab_path = cohere_vocab.string();
     info.from_manifest = manifest_present;
 
-    if (manifest_stages.has_value()) {
-        if (*manifest_stages == 0)
+    const auto make_single_stage = [&]() -> std::optional<BundleInfo> {
+        if (!has_single_112)
             return std::nullopt;
-        if (*manifest_stages == 1) {
-            if (!has_single_112)
-                return std::nullopt;
-            info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
-            info.stage_count = 1;
-            info.has_t112_bucket = true;
-            info.has_t32_bucket = has_single_32;
-            return info;
-        }
-        if (scan_112.has_gap_or_orphan || scan_112.contiguous != *manifest_stages)
-            return std::nullopt;
-        info.layout = EncoderLayout::staged_chain;
-        info.stage_count = *manifest_stages;
-        info.has_t112_bucket = true;
-        info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == *manifest_stages);
-        return info;
-    }
-    if (scan_112.has_gap_or_orphan)
-        return std::nullopt;
-    if (scan_112.contiguous >= 2) {
-        info.layout = EncoderLayout::staged_chain;
-        info.stage_count = scan_112.contiguous;
-        info.has_t112_bucket = true;
-        info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == scan_112.contiguous);
-        return info;
-    }
-    if (scan_112.contiguous == 1)
-        return std::nullopt; // partial multi-stage bundle (s0 alone without s1)
-    if (has_single_112) {
         info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
         info.stage_count = 1;
         info.has_t112_bucket = true;
         info.has_t32_bucket = has_single_32;
         return info;
+    };
+    const auto make_staged_chain = [&](size_t stages) -> std::optional<BundleInfo> {
+        if (scan_112.has_gap_or_orphan || scan_112.contiguous != stages)
+            return std::nullopt;
+        info.layout = EncoderLayout::staged_chain;
+        info.stage_count = stages;
+        info.has_t112_bucket = true;
+        info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == stages);
+        return info;
+    };
+
+    if (manifest_stages.has_value()) {
+        if (*manifest_stages == 0)
+            return std::nullopt;
+        return *manifest_stages == 1 ? make_single_stage() : make_staged_chain(*manifest_stages);
     }
-    return std::nullopt;
+    if (scan_112.has_gap_or_orphan || scan_112.contiguous == 1)
+        return std::nullopt; // gap/orphan or partial multi-stage bundle (s0 alone without s1)
+    if (scan_112.contiguous >= 2)
+        return make_staged_chain(scan_112.contiguous);
+    return make_single_stage();
 }
 
 class ManifestJsonParser {
     JsonReader jr_;
+
+    static void mark_unique_key(bool &seen, const std::string &desc) {
+        if (seen)
+            throw std::runtime_error("bundle_manifest.json: duplicate " + desc);
+        seen = true;
+    }
 
     std::vector<int> parse_int_array() {
         jr_.expect('[', "at start of buckets array");
@@ -217,15 +213,11 @@ class ManifestJsonParser {
                 const std::string field = jr_.read_string();
                 jr_.expect(':', "after file entry key");
                 if (field == "bytes") {
-                    if (has_bytes)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'bytes' for " + entry.rel_path);
+                    mark_unique_key(has_bytes, "'bytes' for " + entry.rel_path);
                     entry.bytes = jr_.read_u64();
-                    has_bytes = true;
                 } else if (field == "sha256") {
-                    if (has_sha)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'sha256' for " + entry.rel_path);
+                    mark_unique_key(has_sha, "'sha256' for " + entry.rel_path);
                     entry.sha256 = jr_.read_string();
-                    has_sha = true;
                 } else {
                     jr_.skip_value(1);
                 }
@@ -276,62 +268,48 @@ class ManifestJsonParser {
                 const std::string key = jr_.read_string();
                 jr_.expect(':', "after top-level key");
                 if (key == "schema_version") {
-                    if (has_schema)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'schema_version' key");
+                    mark_unique_key(has_schema, "'schema_version' key");
                     const uint64_t ver = jr_.read_u64();
                     if (ver != 1ULL)
                         throw std::runtime_error("bundle_manifest.json: unsupported schema_version " +
                                                  std::to_string(ver));
                     manifest.schema_version = uint32_t(ver);
-                    has_schema = true;
                 } else if (key == "model_family") {
-                    if (has_family)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'model_family' key");
+                    mark_unique_key(has_family, "'model_family' key");
                     const std::string fam = jr_.read_string();
                     if (fam == "cohere" || fam == "cohere_asr_v2") {
                         manifest.family = ModelFamily::cohere;
                     } else {
                         throw std::runtime_error("bundle_manifest.json: unsupported model_family '" + fam + "'");
                     }
-                    has_family = true;
                 } else if (key == "model_type") {
                     manifest.model_type = jr_.read_string();
                 } else if (key == "precision") {
-                    if (has_precision)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'precision' key");
+                    mark_unique_key(has_precision, "'precision' key");
                     const std::string prec = jr_.read_string();
                     const auto parsed_prec = parse_precision(prec);
                     if (!parsed_prec)
                         throw std::runtime_error("bundle_manifest.json: unknown precision '" + prec + "'");
                     manifest.precision = *parsed_prec;
-                    has_precision = true;
                 } else if (key == "encoder_layout") {
                     manifest.encoder_layout = jr_.read_string();
                 } else if (key == "stages") {
-                    if (has_stages)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'stages' key");
+                    mark_unique_key(has_stages, "'stages' key");
                     const uint64_t st = jr_.read_u64();
                     if (st == 0 || st > 32ULL)
                         throw std::runtime_error("bundle_manifest.json: stages out of range [1, 32]");
                     manifest.stages = size_t(st);
-                    has_stages = true;
                 } else if (key == "buckets") {
                     manifest.buckets = parse_int_array();
                 } else if (key == "head_file") {
-                    if (has_head)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'head_file' key");
+                    mark_unique_key(has_head, "'head_file' key");
                     manifest.head_file = jr_.read_string();
-                    has_head = true;
                 } else if (key == "vocab_file") {
-                    if (has_vocab)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'vocab_file' key");
+                    mark_unique_key(has_vocab, "'vocab_file' key");
                     manifest.vocab_file = jr_.read_string();
-                    has_vocab = true;
                 } else if (key == "files") {
-                    if (has_files)
-                        throw std::runtime_error("bundle_manifest.json: duplicate 'files' key");
+                    mark_unique_key(has_files, "'files' key");
                     manifest.files = parse_files_object();
-                    has_files = true;
                 } else {
                     jr_.skip_value(1);
                 }

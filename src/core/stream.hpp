@@ -230,6 +230,7 @@ class LiveStream {
     void apply_trim_cut(size_t cut, size_t window_len, size_t drop_end = 0);
     void trim_if_needed(const float *window, size_t window_len);
     void append_hud_committed(const std::string &newly_typed);
+    void enter_settled_floor(const float *window, size_t window_len, size_t max_rest_since);
     void settle(const float *window, size_t window_len, std::string &settled_text);
     void rest(const float *window, size_t window_len);
     double update_env_floor(const float *window, size_t window_len);

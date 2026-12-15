@@ -110,24 +110,61 @@ inline void write_f16_mask(float16_t *base, int channel, float16_t active_val, f
     std::fill_n(dst + valid_t, cap - valid_t, pad_val);
 }
 
-// Copies the first valid_t frames of planar [channels][cap] output into row-major enc_row [valid_t][channels],
-// throwing unless all output values are finite.
-inline void read_planar_f16_output(MLMultiArray *arr, int channels, int valid_t, std::vector<float> &enc_row,
-                                   const char *tag, const char *feat_name) {
+inline void validate_planar_f16_strides(MLMultiArray *arr, const char *tag, const char *feat_name,
+                                        size_t *out_c_stride, size_t *out_w_stride) {
     if (arr.dataType != MLMultiArrayDataTypeFloat16)
         throw std::runtime_error(std::string(tag) + ": expected Float16 " + feat_name + " output dtype");
     NSArray<NSNumber *> *strides = arr.strides;
     if (strides.count != 4)
         throw std::runtime_error(std::string(tag) + ": unexpected " + feat_name + " output strides rank");
-    const size_t c_stride = size_t(strides[1].integerValue);
-    const size_t w_stride = size_t(strides[3].integerValue);
+    *out_c_stride = size_t(strides[1].integerValue);
+    *out_w_stride = size_t(strides[3].integerValue);
+}
+
+constexpr size_t planar_f16_min_bytes(int channels, int span_t, size_t c_stride, size_t w_stride) noexcept {
+    return (size_t(channels - 1) * c_stride + size_t(span_t - 1) * w_stride + 1) * sizeof(float16_t);
+}
+
+// Copies a [1, channels, 1, cap] Float16 MLMultiArray into contiguous planar FP16 backing [channels][cap].
+inline void copy_planar_f16_output(MLMultiArray *arr, int channels, int cap, float16_t *dst_planar, const char *tag,
+                                   const char *feat_name) {
+    size_t c_stride = 0, w_stride = 0;
+    validate_planar_f16_strides(arr, tag, feat_name, &c_stride, &w_stride);
+    const size_t needed = planar_f16_min_bytes(channels, cap, c_stride, w_stride);
+    __block std::string failure;
+    [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
+        if (size < 0 || size_t(size) < needed) {
+            failure = std::string(tag) + ": " + feat_name + " output buffer too small";
+            return;
+        }
+        const auto *src = static_cast<const float16_t *>(bytes);
+        for (int c = 0; c < channels; ++c) {
+            const float16_t *srow = src + size_t(c) * c_stride;
+            float16_t *drow = dst_planar + size_t(c) * size_t(cap);
+            if (w_stride == 1) {
+                std::memcpy(drow, srow, size_t(cap) * sizeof(float16_t));
+            } else {
+                for (int t = 0; t < cap; ++t)
+                    drow[t] = srow[size_t(t) * w_stride];
+            }
+        }
+    }];
+    if (!failure.empty())
+        throw std::runtime_error(failure);
+}
+
+// Copies the first valid_t frames of planar [channels][cap] output into row-major enc_row [valid_t][channels],
+// throwing unless all output values are finite.
+inline void read_planar_f16_output(MLMultiArray *arr, int channels, int valid_t, std::vector<float> &enc_row,
+                                   const char *tag, const char *feat_name) {
+    size_t c_stride = 0, w_stride = 0;
+    validate_planar_f16_strides(arr, tag, feat_name, &c_stride, &w_stride);
+    const size_t needed = planar_f16_min_bytes(channels, valid_t, c_stride, w_stride);
     enc_row.resize(size_t(valid_t) * size_t(channels));
     float *const dst = enc_row.data();
 
     __block std::string failure;
     [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
-        const size_t needed =
-            (size_t(channels - 1) * c_stride + size_t(valid_t - 1) * w_stride + 1) * sizeof(float16_t);
         if (size < 0 || size_t(size) < needed) {
             failure = std::string(tag) + ": " + feat_name + " output buffer too small";
             return;

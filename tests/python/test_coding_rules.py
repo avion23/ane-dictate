@@ -165,7 +165,7 @@ CPP_DRY_SINGLE_SOURCE_RULES: tuple[tuple[re.Pattern[str], frozenset[str], str], 
 
 REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
     "core/realtime.hpp": ("is_finite_f32", "sanitize_unit_f32", "rms_unit_f32"),
-    "core/utf8.hpp": ("utf8_seq_len", "decode_utf8", "decode_utf8_advance"),
+    "core/utf8.hpp": ("utf8_seq_len", "decode_utf8", "decode_utf8_advance", "decode_utf8_last"),
     "core/audio_io.hpp": ("process", "reset"),
     "core/spsc_queue.hpp": (
         "bounded_cursor_distance",
