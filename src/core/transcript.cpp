@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <ostream>
 #include <stdexcept>
 #include <utility>
@@ -16,6 +17,16 @@ constexpr bool ends_sentence(std::string_view word) noexcept {
         word.remove_suffix(1);
     return !word.empty() && (word.back() == '.' || word.back() == '?' || word.back() == '!');
 }
+
+constexpr float sanitize_confidence(float c) noexcept {
+    return (c >= 0.f && c <= 1.f) ? c : 0.f; // NaN fails >= 0.f and lands on 0.f
+}
+
+static_assert(ends_sentence("done.") && ends_sentence("(done?)") && ends_sentence("\"wow!\"") &&
+              !ends_sentence("hello") && !ends_sentence("()"));
+static_assert(sanitize_confidence(0.75f) == 0.75f && sanitize_confidence(-0.1f) == 0.f &&
+              sanitize_confidence(1.5f) == 0.f &&
+              sanitize_confidence(std::numeric_limits<float>::quiet_NaN()) == 0.f);
 
 // Seconds with millisecond digits, exact: a sample is 1/16 ms.
 std::string seconds(size_t sample) {
@@ -192,8 +203,7 @@ void TranscriptWriter::write(const Segment &segment) {
             const size_t start = std::clamp(w.start_sample, segment.start_sample, segment.end_sample);
             const size_t end = std::clamp(w.end_sample, start, segment.end_sample);
             char confidence[16];
-            const float c = w.confidence >= 0.f && w.confidence <= 1.f ? w.confidence : 0.f; // NaN lands on 0
-            std::snprintf(confidence, sizeof confidence, "%.3f", double(c));
+            std::snprintf(confidence, sizeof confidence, "%.3f", double(sanitize_confidence(w.confidence)));
             out_ << (i ? ", " : "") << "{\"word\": " << json_string(w.text) << ", \"start\": " << seconds(start)
                  << ", \"end\": " << seconds(end) << ", \"confidence\": " << confidence << '}';
         }
@@ -205,19 +215,21 @@ void TranscriptWriter::write(const Segment &segment) {
     ++count_;
 }
 
-void TranscriptWriter::add(const std::vector<Word> &words) {
-    for (const auto &word : words)
-        segmenter_.push(word, ready_);
+void TranscriptWriter::flush_ready() {
     for (const auto &segment : ready_)
         write(segment);
     ready_.clear();
 }
 
+void TranscriptWriter::add(const std::vector<Word> &words) {
+    for (const auto &word : words)
+        segmenter_.push(word, ready_);
+    flush_ready();
+}
+
 void TranscriptWriter::finish(size_t total_samples) {
     segmenter_.finish(ready_);
-    for (const auto &segment : ready_)
-        write(segment);
-    ready_.clear();
+    flush_ready();
     switch (format_) {
     case TranscriptFormat::line:
     case TranscriptFormat::txt:

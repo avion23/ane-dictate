@@ -14,6 +14,12 @@ namespace dictate {
 namespace {
 namespace fs = std::filesystem;
 
+constexpr bool is_cohere_family_tag(std::string_view fam) noexcept {
+    return fam == "cohere" || fam == "cohere_asr_v2";
+}
+static_assert(is_cohere_family_tag("cohere") && is_cohere_family_tag("cohere_asr_v2") &&
+              !is_cohere_family_tag("whisper"));
+
 bool has_compiled_mlmodelc_payload(const fs::path &mlmodelc_dir) {
     std::error_code ec;
     if (!fs::is_directory(mlmodelc_dir, ec))
@@ -74,8 +80,7 @@ std::optional<ManifestHint> read_manifest_hint(std::string_view json_text) {
                         return std::nullopt;
                     hint.stages = static_cast<size_t>(st);
                 } else if (key == "model_family") {
-                    const std::string fam = jr.read_string();
-                    if (fam != "cohere" && fam != "cohere_asr_v2")
+                    if (!is_cohere_family_tag(jr.read_string()))
                         return std::nullopt;
                     hint.present = true;
                 } else {
@@ -277,11 +282,9 @@ class ManifestJsonParser {
                 } else if (key == "model_family") {
                     mark_unique_key(has_family, "'model_family' key");
                     const std::string fam = jr_.read_string();
-                    if (fam == "cohere" || fam == "cohere_asr_v2") {
-                        manifest.family = ModelFamily::cohere;
-                    } else {
+                    if (!is_cohere_family_tag(fam))
                         throw std::runtime_error("bundle_manifest.json: unsupported model_family '" + fam + "'");
-                    }
+                    manifest.family = ModelFamily::cohere;
                 } else if (key == "model_type") {
                     manifest.model_type = jr_.read_string();
                 } else if (key == "precision") {
@@ -344,23 +347,22 @@ class ManifestJsonParser {
             return it != manifest.files.end() && it->rel_path == rel;
         };
 
+        const auto has_encoder_payload = [&](const std::string &prefix) {
+            return has_file(prefix + "model.mil") || has_file(prefix + "coremldata.bin");
+        };
         if (manifest.head_file.empty() || !has_file(manifest.head_file))
             throw std::runtime_error("bundle_manifest.json: missing Cohere head_file in 'files'");
         if (manifest.vocab_file.empty() || !has_file(manifest.vocab_file))
             throw std::runtime_error("bundle_manifest.json: missing Cohere vocab_file in 'files'");
         if (manifest.stages >= 2) {
             for (size_t s = 0; s < manifest.stages; ++s) {
-                const std::string prefix = "encoder_s" + std::to_string(s) + "_t112.mlmodelc/";
-                if (!has_file(prefix + "model.mil") && !has_file(prefix + "coremldata.bin")) {
+                if (!has_encoder_payload("encoder_s" + std::to_string(s) + "_t112.mlmodelc/")) {
                     throw std::runtime_error("bundle_manifest.json: missing staged encoder payload for stage " +
                                              std::to_string(s));
                 }
             }
-        } else {
-            const std::string prefix = "encoder_t112.mlmodelc/";
-            if (!has_file(prefix + "model.mil") && !has_file(prefix + "coremldata.bin")) {
-                throw std::runtime_error("bundle_manifest.json: missing single-stage encoder_t112.mlmodelc payload");
-            }
+        } else if (!has_encoder_payload("encoder_t112.mlmodelc/")) {
+            throw std::runtime_error("bundle_manifest.json: missing single-stage encoder_t112.mlmodelc payload");
         }
 
         return manifest;
@@ -393,7 +395,7 @@ std::optional<BundleInfo> inspect_coreml_bundle(const std::string &directory, st
                 if (!entry.is_directory(ec))
                     continue;
                 const std::string name = entry.path().filename().string();
-                if (name.rfind("coreml_", 0) == 0 || name.rfind(".", 0) == 0)
+                if (starts_with(name, "coreml_") || starts_with(name, "."))
                     continue;
                 children.push_back(entry.path());
             }

@@ -39,16 +39,34 @@ constexpr bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept 
     return true;
 }
 
-bool is_audio_name(const fs::path &path) {
-    const std::string ext_str = path.extension().string();
-    if (ext_str.size() < 2)
-        return false;
-    const std::string_view ext = std::string_view(ext_str).substr(1);
+constexpr bool is_audio_extension(std::string_view ext) noexcept {
     for (const std::string_view known : audio_extensions) {
         if (equals_ascii_ci(ext, known))
             return true;
     }
     return false;
+}
+
+constexpr bool is_single_stream_format(TranscriptFormat format) noexcept {
+    switch (format) {
+    case TranscriptFormat::line:
+    case TranscriptFormat::srt:
+    case TranscriptFormat::vtt:
+    case TranscriptFormat::json:
+        return true;
+    case TranscriptFormat::txt:
+    case TranscriptFormat::md:
+        return false;
+    }
+    return true;
+}
+
+static_assert(is_audio_extension("FLAC") && is_audio_extension("m4a") && !is_audio_extension("txt"));
+static_assert(is_single_stream_format(TranscriptFormat::json) && !is_single_stream_format(TranscriptFormat::txt));
+
+bool is_audio_name(const fs::path &path) {
+    const std::string ext_str = path.extension().string();
+    return ext_str.size() >= 2 && is_audio_extension(std::string_view(ext_str).substr(1));
 }
 
 bool is_hidden_name(const fs::path &path) {
@@ -177,9 +195,7 @@ std::vector<BatchJob> plan_batch(const BatchOptions &options) {
                                      "; use --output-dir for several");
         jobs.front().output = options.output;
     }
-    const bool one_document_only = options.format == TranscriptFormat::srt || options.format == TranscriptFormat::vtt ||
-                                   options.format == TranscriptFormat::json || options.format == TranscriptFormat::line;
-    if (jobs.size() > 1 && jobs.front().output.empty() && one_document_only)
+    if (jobs.size() > 1 && jobs.front().output.empty() && is_single_stream_format(options.format))
         throw std::runtime_error(std::string("standard output takes one ") + transcript_extension(options.format) +
                                  " document, got " + std::to_string(jobs.size()) + " recordings; use --output-dir");
     // No transcript replaces a recording, and no two recordings share one transcript.

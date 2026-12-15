@@ -234,23 +234,24 @@ constexpr dictate_voice_cmd_kind_c to_c_voice_cmd_kind(VoiceCommandKind kind) no
     return DICTATE_VOICE_CMD_NONE;
 }
 
-struct SnapshotGuard {
-    dictate_poll_snapshot_c snap{};
-    ~SnapshotGuard() { dictate_poll_snapshot_free(&snap); }
-    dictate_poll_snapshot_c release() noexcept { return std::exchange(snap, dictate_poll_snapshot_c{}); }
+template <typename T, void (*FreeFn)(T *)>
+struct CStructGuard {
+    T value{};
+    ~CStructGuard() { FreeFn(&value); }
+    T *operator->() noexcept { return &value; }
+    T &operator*() noexcept { return value; }
+    T release() noexcept { return std::exchange(value, T{}); }
 };
 
-struct ManifestGuard {
-    dictate_bundle_manifest_c manifest{};
-    ~ManifestGuard() { dictate_bundle_manifest_free(&manifest); }
-    dictate_bundle_manifest_c release() noexcept { return std::exchange(manifest, dictate_bundle_manifest_c{}); }
-};
+using SnapshotGuard = CStructGuard<dictate_poll_snapshot_c, dictate_poll_snapshot_free>;
+using ManifestGuard = CStructGuard<dictate_bundle_manifest_c, dictate_bundle_manifest_free>;
+using VoiceEditGuard = CStructGuard<dictate_voice_edit_c, dictate_voice_edit_free>;
 
-struct VoiceEditGuard {
-    dictate_voice_edit_c edit{};
-    ~VoiceEditGuard() { dictate_voice_edit_free(&edit); }
-    dictate_voice_edit_c release() noexcept { return std::exchange(edit, dictate_voice_edit_c{}); }
-};
+static_assert(to_precision(DICTATE_PRECISION_Q4) == Precision::q4 &&
+              to_precision(DICTATE_PRECISION_Q8) == Precision::q8);
+static_assert(std::string_view(phase_cstr(LiveStream::Phase::speech)) == "speech" &&
+              to_diag_kind(DICTATE_DIAG_ASR_EVAL) == DiagKind::asr_eval &&
+              to_c_voice_cmd_kind(VoiceCommandKind::scratch_that) == DICTATE_VOICE_CMD_SCRATCH_THAT);
 
 // Populates full file/SHA-256 metadata when bundle_manifest.json exists; returns DICTATE_MANIFEST_OK or
 // DICTATE_MANIFEST_ERR_UNSAFE_PATH (lightweight pre-v1 manifests without a files table still expose has_bundle_info).
@@ -613,10 +614,10 @@ struct alignas(128) dictate_engine_c {
     void fill_snapshot(dictate_poll_snapshot_c &out, bool finished, bool ran_inference, float rms, double audio_sec,
                        std::string_view err) const {
         SnapshotGuard guard;
-        guard.snap.committed_text = dup_cstr(session_committed);
-        guard.snap.tentative_text = dup_cstr(finished ? std::string_view{} : std::string_view(stream.hud_pending()));
-        guard.snap.committed_confidences = dup_floats(session_committed_confs);
-        guard.snap.committed_confidence_count = session_committed_confs.size();
+        guard->committed_text = dup_cstr(session_committed);
+        guard->tentative_text = dup_cstr(finished ? std::string_view{} : std::string_view(stream.hud_pending()));
+        guard->committed_confidences = dup_floats(session_committed_confs);
+        guard->committed_confidence_count = session_committed_confs.size();
 
         if (!finished) {
             const auto hud = stream.hud_snapshot(0);
@@ -626,21 +627,21 @@ struct alignas(128) dictate_engine_c {
                 if (hw.pending)
                     tent.push_back(std::clamp(hw.confidence, 0.f, 1.f));
             }
-            guard.snap.tentative_confidences = dup_floats(tent);
-            guard.snap.tentative_confidence_count = tent.size();
+            guard->tentative_confidences = dup_floats(tent);
+            guard->tentative_confidence_count = tent.size();
         }
-        guard.snap.rms_level = rms;
-        guard.snap.last_encoder_ms = ran_inference ? last_encoder_ms : 0.0;
-        guard.snap.last_decoder_ms = ran_inference ? last_decoder_ms : 0.0;
-        guard.snap.recorded_audio_sec = audio_sec;
-        guard.snap.is_finished = finished;
-        guard.snap.did_run_inference = ran_inference;
-        guard.snap.segment_epoch = active_segment_epoch;
+        guard->rms_level = rms;
+        guard->last_encoder_ms = ran_inference ? last_encoder_ms : 0.0;
+        guard->last_decoder_ms = ran_inference ? last_decoder_ms : 0.0;
+        guard->recorded_audio_sec = audio_sec;
+        guard->is_finished = finished;
+        guard->did_run_inference = ran_inference;
+        guard->segment_epoch = active_segment_epoch;
         const auto ph = stream.phase();
-        guard.snap.is_active_speech = (!finished && ph == LiveStream::Phase::speech);
-        write_str(guard.snap.phase_name, sizeof(guard.snap.phase_name), finished ? "idle" : phase_cstr(ph));
-        write_str(guard.snap.error_message, sizeof(guard.snap.error_message), err);
-        guard.snap.dropped_samples = telemetry.stream_dropped_samples.load(std::memory_order_acquire);
+        guard->is_active_speech = (!finished && ph == LiveStream::Phase::speech);
+        write_str(guard->phase_name, sizeof(guard->phase_name), finished ? "idle" : phase_cstr(ph));
+        write_str(guard->error_message, sizeof(guard->error_message), err);
+        guard->dropped_samples = telemetry.stream_dropped_samples.load(std::memory_order_acquire);
 
         dictate_poll_snapshot_free(&out);
         out = guard.release();
@@ -1529,7 +1530,7 @@ int dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len, dictat
     try {
         ManifestGuard guard;
         const BundleManifest parsed = parse_bundle_manifest(std::string_view(json_utf8, json_len));
-        populate_parsed_manifest(guard.manifest, parsed);
+        populate_parsed_manifest(*guard, parsed);
         *out_manifest = guard.release();
         return DICTATE_MANIFEST_OK;
     } catch (const std::exception &e) {
@@ -1578,23 +1579,20 @@ int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, 
             return int(DICTATE_MANIFEST_ERR_NOT_FOUND);
         }
 
-        guard.manifest.has_bundle_info = true;
-        write_str(guard.manifest.resolved_directory, sizeof(guard.manifest.resolved_directory),
-                  inspected->bundle_dir);
-        write_str(guard.manifest.head_path, sizeof(guard.manifest.head_path), inspected->head_path);
-        write_str(guard.manifest.vocab_path, sizeof(guard.manifest.vocab_path), inspected->vocab_path);
-        write_str(guard.manifest.model_family, sizeof(guard.manifest.model_family),
-                  model_family_name(inspected->family));
-        write_str(guard.manifest.layout_name, sizeof(guard.manifest.layout_name),
-                  encoder_layout_name(inspected->layout));
-        guard.manifest.has_shared_encoder = inspected->has_shared_encoder;
-        guard.manifest.has_t32_bucket = inspected->has_t32_bucket;
-        guard.manifest.has_t112_bucket = inspected->has_t112_bucket;
-        guard.manifest.stage_count = inspected->stage_count;
-        guard.manifest.from_manifest = inspected->from_manifest;
+        guard->has_bundle_info = true;
+        write_str(guard->resolved_directory, sizeof(guard->resolved_directory), inspected->bundle_dir);
+        write_str(guard->head_path, sizeof(guard->head_path), inspected->head_path);
+        write_str(guard->vocab_path, sizeof(guard->vocab_path), inspected->vocab_path);
+        write_str(guard->model_family, sizeof(guard->model_family), model_family_name(inspected->family));
+        write_str(guard->layout_name, sizeof(guard->layout_name), encoder_layout_name(inspected->layout));
+        guard->has_shared_encoder = inspected->has_shared_encoder;
+        guard->has_t32_bucket = inspected->has_t32_bucket;
+        guard->has_t112_bucket = inspected->has_t112_bucket;
+        guard->stage_count = inspected->stage_count;
+        guard->from_manifest = inspected->from_manifest;
 
         const int manifest_rc =
-            try_populate_manifest_json(fs::path(inspected->bundle_dir), guard.manifest, err_buf, err_cap);
+            try_populate_manifest_json(fs::path(inspected->bundle_dir), *guard, err_buf, err_cap);
         if (manifest_rc != DICTATE_MANIFEST_OK)
             return manifest_rc;
 
@@ -1671,10 +1669,10 @@ void dictate_voice_cmd_process(dictate_voice_cmd_c *proc, const char *utf8_text,
     try {
         VoiceEditGuard guard;
         const VoiceEditAction act = proc->processor.process(utf8_text, enabled);
-        guard.edit.erase_utf8_chars = act.erase_utf8_chars;
-        guard.edit.erase_utf16_units = act.erase_utf16_units;
-        guard.edit.insert_text = dup_cstr(act.insert_text);
-        guard.edit.command = to_c_voice_cmd_kind(act.command);
+        guard->erase_utf8_chars = act.erase_utf8_chars;
+        guard->erase_utf16_units = act.erase_utf16_units;
+        guard->insert_text = dup_cstr(act.insert_text);
+        guard->command = to_c_voice_cmd_kind(act.command);
         *out_edit = guard.release();
     } catch (...) {
         *out_edit = {};

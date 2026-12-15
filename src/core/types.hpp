@@ -46,6 +46,16 @@ constexpr std::string_view trim(std::string_view s) noexcept {
         return {};
     return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
 }
+
+constexpr bool starts_with(std::string_view s, std::string_view prefix) noexcept {
+    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+}
+
+constexpr bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+static_assert(starts_with("coreml_q8", "coreml_") && ends_with("model.safetensors", ".safetensors") &&
+              !starts_with("q8", "coreml_") && !ends_with("mil", ".mil"));
 enum class Backend : uint8_t { cohere_coreml };
 enum class Precision : uint8_t { q8, q4 };
 enum class Language : uint8_t {

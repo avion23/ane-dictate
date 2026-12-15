@@ -389,10 +389,6 @@ void fetch_https_file(const std::string &url, const fs::path &part, bool resumab
     }
 }
 
-constexpr bool ends_with(std::string_view s, std::string_view suffix) noexcept {
-    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
-}
-
 constexpr bool is_safe_revision(std::string_view rev) noexcept {
     if (rev.empty() || rev == "." || rev == "..")
         return false;

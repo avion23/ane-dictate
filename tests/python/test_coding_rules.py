@@ -161,6 +161,16 @@ CPP_DRY_SINGLE_SOURCE_RULES: tuple[tuple[re.Pattern[str], frozenset[str], str], 
         frozenset({"src/core/realtime.hpp"}),
         "keep RT float/RMS primitives centralized in src/core/realtime.hpp",
     ),
+    (
+        re.compile(r"\bkAXTrustedCheckOptionPrompt\b"),
+        frozenset({"src/platform/macos.cpp"}),
+        "keep kAXTrustedCheckOptionPrompt inside prompt_accessibility() in src/platform/macos.cpp",
+    ),
+    (
+        re.compile(r"(?<!bool\s)\bprompt_accessibility\s*\("),
+        frozenset({"src/daemon/ports.hpp"}),
+        "call prompt_accessibility() only lazily via LiveOutputPort::prompt_trust() on user dictation intent",
+    ),
 )
 
 REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
@@ -769,6 +779,8 @@ def _classify_brace(prefix: str, objc_expect_ivar: bool) -> str:
         return "ns"
     if clean.startswith(("-", "+")):
         return "fn"
+    if re.match(r"^static_assert\b", clean) or clean.count("(") > clean.count(")"):
+        return "init"
     if _top_level_find(clean, "=") != -1:
         return "init"
     m_type = re.match(
@@ -842,7 +854,8 @@ def _is_direct_init_var(args_str: str) -> bool:
     if not args:
         return False
     return any(
-        re.match(r'^(?:""|\'\'|[+-]?\d|true\b|false\b|nullptr\b)', item) for item in _split_top_level_commas(args)
+        re.match(r'^(?:""|\'\'|[+-]?\d|true\b|false\b|nullptr\b|[A-Za-z_]\w*\s*\{)', item)
+        for item in _split_top_level_commas(args)
     )
 
 
@@ -1632,6 +1645,8 @@ def test_coding_rules_detectors() -> None:
         ("void (*const k_cb)(int) = nullptr;", []),
         ("void f(int x = 0, const char *p = nullptr);", []),
         ('std::string g_s("hello");', [("t.cpp", "g_s")]),
+        ("Foo g_direct(Bar{1});", [("t.cpp", "g_direct")]),
+        ("static_assert(dp_better(DpCell{3, 100, 10}, DpCell{2, 0, 99}));", []),
         ("struct { int a; } g_anon;", [("t.cpp", "g_anon")]),
         ("const struct { int a; } k_anon = {1};", []),
         ("typedef struct { int a; } my_t;", []),
@@ -1814,6 +1829,10 @@ def test_coding_rules_detectors() -> None:
     assert not _find_cpp_dry_regressions(
         "void f(float x, bool ok) { if (detail::is_finite_f32(x) && ok) {} }\n", "src/ffi/dictate_ffi.cpp"
     )
+    assert _find_cpp_dry_regressions("void f() { prompt_accessibility(); }\n", "src/platform/macos.cpp")
+    assert _find_cpp_dry_regressions("void f() { (void)kAXTrustedCheckOptionPrompt; }\n", "src/daemon/server.cpp")
+    assert not _find_cpp_dry_regressions("bool prompt_accessibility() { return true; }\n", "src/platform/macos.cpp")
+    assert not _find_cpp_dry_regressions("void f() { (void)prompt_accessibility(); }\n", "src/daemon/ports.hpp")
     assert _find_unpromoted_std_threads("void f() { std::thread t([]{}); t.join(); }\n", "src/platform/bad.cpp")
     assert _find_unpromoted_std_threads("void f() { std::thread t{[]{}}; t.join(); }\n", "src/platform/bad.cpp")
     # Multi-thread file with 2 spawns and only 1 QoS promotion must fail!

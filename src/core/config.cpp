@@ -59,7 +59,7 @@ std::string parse_value(std::string_view s) {
 }
 
 std::string expand_home(std::string value, const std::string &home) {
-    if (value != "~" && value.rfind("~/", 0) != 0)
+    if (value != "~" && !starts_with(value, "~/"))
         return value;
     if (home.empty())
         throw std::runtime_error("cannot expand '~' without HOME");

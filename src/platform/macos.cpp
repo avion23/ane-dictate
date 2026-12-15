@@ -234,6 +234,8 @@ std::vector<size_t> composed_cluster_u16_starts(std::u16string_view u16, bool sk
 bool accessibility_trusted() { return AXIsProcessTrusted(); }
 
 bool prompt_accessibility() {
+    if (AXIsProcessTrusted())
+        return true;
     const void *keys[] = {kAXTrustedCheckOptionPrompt}, *values[] = {kCFBooleanTrue};
     const Owned<CFDictionaryRef> prompt(CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
                                                            &kCFTypeDictionaryValueCallBacks));
@@ -347,7 +349,7 @@ std::string format_doctor_accessibility_status(const DoctorAccessibilityContext 
     const bool path_mismatch = has_daemon_bin && !ctx.cli_binary_path.empty() && ctx.daemon_binary_path != cli_bin;
     const std::string target_bin = has_daemon_bin ? ctx.daemon_binary_path : cli_bin;
 
-    if (ctx.daemon_status && ctx.daemon_status->rfind("OK", 0) == 0) {
+    if (ctx.daemon_status && starts_with(*ctx.daemon_status, "OK")) {
         const bool daemon_waiting = ctx.daemon_status->find("waiting for Accessibility") != std::string::npos;
         if (!daemon_waiting) {
             std::string msg = ctx.process_trusted
@@ -1030,11 +1032,10 @@ void Hotkeys::run() {
         ~TapScopeGuard() { self.release_tap(); }
     } tap_guard{*this};
 
-    bool prompted = false;
     while (!stop_.load(std::memory_order_seq_cst)) {
-        const bool trusted = prompted ? AXIsProcessTrusted() : prompt_accessibility();
-        prompted = true;
-        if (!trusted)
+        // Never prompt TCC on background daemon/hotkey startup: Carbon fallback handles F18 / Ctrl+Cmd+D without
+        // Accessibility, and EngineActor prompts lazily once only if the user triggers live dictation while untrusted.
+        if (!AXIsProcessTrusted())
             wait_until_trusted_or_tapped();
         if (stop_.load(std::memory_order_seq_cst))
             return;

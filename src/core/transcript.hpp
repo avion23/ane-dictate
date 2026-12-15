@@ -101,9 +101,10 @@ class TranscriptWriter {
     void add(const std::vector<Word> &words);
     // `total_samples` is the length of the recording.
     void finish(size_t total_samples);
-    size_t segments() const { return count_; }
+    size_t segments() const noexcept { return count_; }
 
   private:
+    void flush_ready();
     void write(const Segment &segment);
 
     std::ostream &out_;

@@ -110,23 +110,33 @@ constexpr bool spans_correspond(size_t a_start, size_t a_end, size_t b_start, si
     return true;
 }
 
-bool competing_overlap(const Word &a, const Word &b) {
-    if (a.start_sample >= b.end_sample || b.start_sample >= a.end_sample)
+constexpr bool intervals_compete(size_t a_start, size_t a_end, size_t b_start, size_t b_end) noexcept {
+    if (a_start >= b_end || b_start >= a_end)
         return false;
-    const size_t lo_i = std::max(a.start_sample, b.start_sample);
-    const size_t hi_i = std::min(a.end_sample, b.end_sample);
+    const size_t lo_i = std::max(a_start, b_start);
+    const size_t hi_i = std::min(a_end, b_end);
     const size_t inter = hi_i > lo_i ? hi_i - lo_i : 0;
     if (inter == 0)
         return false;
-    const size_t lo_u = std::min(a.start_sample, b.start_sample);
-    const size_t hi_u = std::max(a.end_sample, b.end_sample);
+    const size_t lo_u = std::min(a_start, b_start);
+    const size_t hi_u = std::max(a_end, b_end);
     const size_t uni = hi_u > lo_u ? hi_u - lo_u : 1;
-    const size_t dur_a = a.end_sample > a.start_sample ? a.end_sample - a.start_sample : 0;
-    const size_t dur_b = b.end_sample > b.start_sample ? b.end_sample - b.start_sample : 0;
+    const size_t dur_a = a_end > a_start ? a_end - a_start : 0;
+    const size_t dur_b = b_end > b_start ? b_end - b_start : 0;
     return (inter * 4 >= uni) ||
-           (b.start_sample >= a.start_sample && inter * 2 >= std::min(dur_a, dur_b) &&
-            dur_b <= 3 * std::max<size_t>(dur_a, 1));
+           (b_start >= a_start && inter * 2 >= std::min(dur_a, dur_b) && dur_b <= 3 * std::max<size_t>(dur_a, 1));
 }
+
+bool competing_overlap(const Word &a, const Word &b) noexcept {
+    return intervals_compete(a.start_sample, a.end_sample, b.start_sample, b.end_sample);
+}
+
+static_assert(span_midpoint(100, 300) == 200 && span_midpoint(300, 100) == 300);
+static_assert(dp_better(DpCell{3, 100, 10}, DpCell{2, 0, 99}) &&
+              dp_better(DpCell{2, 50, 10}, DpCell{2, 80, 99}));
+static_assert(intervals_compete(100, 500, 200, 600) && intervals_compete(0, 1000, 0, 100) &&
+              !intervals_compete(100, 200, 200, 300) && !intervals_compete(0, 100, 0, 1000) &&
+              !intervals_compete(0, 1000, 950, 1950));
 } // namespace
 
 bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overlap) {
