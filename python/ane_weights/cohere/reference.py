@@ -1393,12 +1393,14 @@ class CohereReferenceModel:
         cotangent_h_final: np.ndarray,
         *,
         overlay: WeightOverlay | None = None,
+        compute_enc_grad: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Exact analytical VJP backpropagating `cotangent_h_final` through all decoder layers.
 
         Supports 2D `[T_dec, D_dec]` (B=1, squeezed outputs) or 3D `[B, T_dec, D_dec]` batched cotangents.
         Returns `(grad_h_layers, grad_enc_bridged)` of shapes `([B,] L_dec + 1, T_dec, D_dec)` and
-        `([B,] T_enc, D_dec)`.
+        `([B,] T_enc, D_dec)`. When `compute_enc_grad=False`, skips cross-attention K/V projection backprop
+        and returns zeros for `grad_enc_bridged` (used during decoder Jacobian Lens fitting).
         """
         self._validate_overlay(overlay)
         cfg = self.cfg
@@ -1412,12 +1414,13 @@ class CohereReferenceModel:
 
         if len(trace.layer_caches) != cfg.dec_layers:
             raise ValueError(f"Trace layer_caches length {len(trace.layer_caches)} != dec_layers={cfg.dec_layers}")
-        enc = np.asarray(enc_bridged, dtype=np.float64)
+        enc = np.asarray(enc_bridged, dtype=self.compute_dtype)
         if enc.ndim != 2 or enc.shape[0] < 1 or enc.shape[1] != d_dec:
             raise ValueError(f"Expected enc_bridged [T_enc, {d_dec}], got {enc.shape}")
         t_enc = enc.shape[0]
 
-        cot = np.asarray(cotangent_h_final, dtype=np.float64)
+        work_dt = np.float64 if self.compute_dtype == np.float64 else np.float32
+        cot = np.asarray(cotangent_h_final, dtype=work_dt)
         if not np.all(np.isfinite(cot)):
             raise ValueError("cotangent_h_final contains non-finite values")
         squeezed = False
@@ -1434,8 +1437,8 @@ class CohereReferenceModel:
 
         batch = cot.shape[0]
         out_dtype = np.result_type(self.compute_dtype, np.asarray(cotangent_h_final).dtype)
-        grad_h_layers = np.empty((batch, cfg.dec_layers + 1, t_dec, d_dec), dtype=np.float64)
-        grad_enc_bridged = np.zeros((batch, t_enc, d_dec), dtype=np.float64)
+        grad_h_layers = np.empty((batch, cfg.dec_layers + 1, t_dec, d_dec), dtype=work_dt)
+        grad_enc_bridged = np.zeros((batch, t_enc, d_dec), dtype=work_dt)
 
         g_h = cot.copy()
         grad_h_layers[:, cfg.dec_layers] = g_h
@@ -1445,108 +1448,110 @@ class CohereReferenceModel:
             cache = trace.layer_caches[l_idx]
 
             # 1. SwiGLU FFN VJP
-            w_down = np.asarray(self.get_weight(lp + "ffn.down_proj.weight", overlay=overlay), dtype=np.float64)
-            w_gate = np.asarray(self.get_weight(lp + "ffn.gate_proj.weight", overlay=overlay), dtype=np.float64)
-            w_up = np.asarray(self.get_weight(lp + "ffn.up_proj.weight", overlay=overlay), dtype=np.float64)
+            w_down = np.asarray(self.get_weight(lp + "ffn.down_proj.weight", overlay=overlay), dtype=work_dt)
+            w_gate = np.asarray(self.get_weight(lp + "ffn.gate_proj.weight", overlay=overlay), dtype=work_dt)
+            w_up = np.asarray(self.get_weight(lp + "ffn.up_proj.weight", overlay=overlay), dtype=work_dt)
             w_ffn_norm = np.asarray(self.get_weight(lp + "ffn_norm.weight", overlay=overlay), dtype=np.float64)
 
             g_mid = g_h @ w_down  # [B, T_dec, D_ffn]
             gate64 = np.asarray(cache.ffn_gate, dtype=np.float64)
-            up64 = np.asarray(cache.ffn_up, dtype=np.float64)
-            silu64 = np.asarray(cache.ffn_silu_gate, dtype=np.float64)
             sig64 = _sigmoid_f64(gate64)
-            dsilu = sig64 * (1.0 + gate64 * (1.0 - sig64))
+            dsilu = (sig64 * (1.0 + gate64 * (1.0 - sig64))).astype(work_dt)
+            up_w = np.asarray(cache.ffn_up, dtype=work_dt)
+            silu_w = np.asarray(cache.ffn_silu_gate, dtype=work_dt)
 
-            g_up = g_mid * silu64[None, :, :]
-            g_gate = g_mid * up64[None, :, :] * dsilu[None, :, :]
+            g_up = g_mid * silu_w[None, :, :]
+            g_gate = g_mid * (up_w * dsilu)[None, :, :]
             g_x_ffn_norm = g_gate @ w_gate + g_up @ w_up
-            g_x_ffn_in = rmsnorm_vjp(cache.x_ffn_in, w_ffn_norm, g_x_ffn_norm, cfg.rms_norm_eps)
+            g_x_ffn_in = rmsnorm_vjp(cache.x_ffn_in, w_ffn_norm, g_x_ffn_norm, cfg.rms_norm_eps).astype(work_dt)
             g_h = g_h + g_x_ffn_in
 
-            # 2. Cross-Attention VJP (wrt h_after_self AND enc_bridged)
-            w_co = np.asarray(self.get_weight(lp + "cross_attention.o_proj.weight", overlay=overlay), dtype=np.float64)
-            w_cq = np.asarray(self.get_weight(lp + "cross_attention.q_proj.weight", overlay=overlay), dtype=np.float64)
-            w_ck = np.asarray(self.get_weight(lp + "cross_attention.k_proj.weight", overlay=overlay), dtype=np.float64)
-            w_cv = np.asarray(self.get_weight(lp + "cross_attention.v_proj.weight", overlay=overlay), dtype=np.float64)
+            # 2. Cross-Attention VJP (wrt h_after_self, and optionally enc_bridged)
+            w_co = np.asarray(self.get_weight(lp + "cross_attention.o_proj.weight", overlay=overlay), dtype=work_dt)
+            w_cq = np.asarray(self.get_weight(lp + "cross_attention.q_proj.weight", overlay=overlay), dtype=work_dt)
             w_cqn = np.asarray(self.get_weight(lp + "cross_attention.q_norm.weight", overlay=overlay), dtype=np.float64)
-            w_ckn = np.asarray(self.get_weight(lp + "cross_attention.k_norm.weight", overlay=overlay), dtype=np.float64)
             w_cross_norm = np.asarray(self.get_weight(lp + "cross_norm.weight", overlay=overlay), dtype=np.float64)
 
-            h_ckv = w_ck.shape[0] // hd
+            p_cross = np.asarray(cache.cross_attn_probs, dtype=work_dt)  # [H_q, T_dec, T_enc]
+            ck_n = np.asarray(cache.cross_k_normed, dtype=work_dt)  # [H_ckv, T_enc, hd]
+            cv = np.asarray(cache.cross_v, dtype=work_dt)  # [H_ckv, T_enc, hd]
+            h_ckv = ck_n.shape[0]
             cross_group = h_q // h_ckv
-            p_cross = np.asarray(cache.cross_attn_probs, dtype=np.float64)  # [H_q, T_dec, T_enc]
-            cq_n = np.asarray(cache.cross_q_normed, dtype=np.float64)  # [H_q, T_dec, hd]
-            ck_n = np.asarray(cache.cross_k_normed, dtype=np.float64)  # [H_ckv, T_enc, hd]
-            cv = np.asarray(cache.cross_v, dtype=np.float64)  # [H_ckv, T_enc, hd]
             ck_exp = np.repeat(ck_n, cross_group, axis=0) if cross_group > 1 else ck_n
             cv_exp = np.repeat(cv, cross_group, axis=0) if cross_group > 1 else cv
 
             g_ctx_c = (g_h @ w_co).reshape(batch, t_dec, h_q, hd).transpose(0, 2, 1, 3)  # [B, H_q, T_dec, hd]
-            g_p_cross = np.einsum("bhqd,hkd->bhqk", g_ctx_c, cv_exp)
-            g_cv_exp = np.einsum("hqk,bhqd->bhkd", p_cross, g_ctx_c)
+            g_p_cross = g_ctx_c @ cv_exp.transpose(0, 2, 1)  # [B, H_q, T_dec, T_enc]
             dot_gp_p_c = np.sum(g_p_cross * p_cross[None, :, :, :], axis=-1, keepdims=True)
             g_s_cross = p_cross[None, :, :, :] * (g_p_cross - dot_gp_p_c)
 
-            g_cq_n = np.einsum("bhqk,hkd->bhqd", g_s_cross, ck_exp) * inv_sqrt_hd
-            g_ck_exp = np.einsum("bhqk,hqd->bhkd", g_s_cross, cq_n) * inv_sqrt_hd
-            if cross_group > 1:
-                g_ck_n = g_ck_exp.reshape(batch, h_ckv, cross_group, t_enc, hd).sum(axis=2)
-                g_cv = g_cv_exp.reshape(batch, h_ckv, cross_group, t_enc, hd).sum(axis=2)
-            else:
-                g_ck_n = g_ck_exp
-                g_cv = g_cv_exp
-
-            g_cq_raw = rmsnorm_vjp(cache.cross_q_raw, w_cqn, g_cq_n, cfg.rms_norm_eps)
-            g_ck_raw = rmsnorm_vjp(cache.cross_k_raw, w_ckn, g_ck_n, cfg.rms_norm_eps)
-
+            g_cq_n = (g_s_cross @ ck_exp) * work_dt(inv_sqrt_hd)  # [B, H_q, T_dec, hd]
+            g_cq_raw = rmsnorm_vjp(cache.cross_q_raw, w_cqn, g_cq_n, cfg.rms_norm_eps).astype(work_dt)
             g_cq_flat = g_cq_raw.transpose(0, 2, 1, 3).reshape(batch, t_dec, h_q * hd)
-            g_ck_flat = g_ck_raw.transpose(0, 2, 1, 3).reshape(batch, t_enc, h_ckv * hd)
-            g_cv_flat = g_cv.transpose(0, 2, 1, 3).reshape(batch, t_enc, h_ckv * hd)
-
-            grad_enc_bridged += g_ck_flat @ w_ck + g_cv_flat @ w_cv
             g_x_cross_norm = g_cq_flat @ w_cq
-            g_x_cross_in = rmsnorm_vjp(cache.x_cross_in, w_cross_norm, g_x_cross_norm, cfg.rms_norm_eps)
+            g_x_cross_in = rmsnorm_vjp(cache.x_cross_in, w_cross_norm, g_x_cross_norm, cfg.rms_norm_eps).astype(work_dt)
+
+            if compute_enc_grad:
+                w_ck = np.asarray(self.get_weight(lp + "cross_attention.k_proj.weight", overlay=overlay), dtype=work_dt)
+                w_cv = np.asarray(self.get_weight(lp + "cross_attention.v_proj.weight", overlay=overlay), dtype=work_dt)
+                w_ckn = np.asarray(
+                    self.get_weight(lp + "cross_attention.k_norm.weight", overlay=overlay), dtype=np.float64
+                )
+                cq_n = np.asarray(cache.cross_q_normed, dtype=work_dt)  # [H_q, T_dec, hd]
+                g_cv_exp = p_cross.transpose(0, 2, 1) @ g_ctx_c  # [B, H_q, T_enc, hd]
+                g_ck_exp = (g_s_cross.transpose(0, 1, 3, 2) @ cq_n) * work_dt(inv_sqrt_hd)  # [B, H_q, T_enc, hd]
+                if cross_group > 1:
+                    g_ck_n = g_ck_exp.reshape(batch, h_ckv, cross_group, t_enc, hd).sum(axis=2)
+                    g_cv = g_cv_exp.reshape(batch, h_ckv, cross_group, t_enc, hd).sum(axis=2)
+                else:
+                    g_ck_n = g_ck_exp
+                    g_cv = g_cv_exp
+                g_ck_raw = rmsnorm_vjp(cache.cross_k_raw, w_ckn, g_ck_n, cfg.rms_norm_eps).astype(work_dt)
+                g_ck_flat = g_ck_raw.transpose(0, 2, 1, 3).reshape(batch, t_enc, h_ckv * hd)
+                g_cv_flat = g_cv.transpose(0, 2, 1, 3).reshape(batch, t_enc, h_ckv * hd)
+                grad_enc_bridged += g_ck_flat @ w_ck + g_cv_flat @ w_cv
+
             g_h = g_h + g_x_cross_in
 
             # 3. Causal GQA Self-Attention VJP (QK-RMSNorm + 1D RoPE)
-            w_so = np.asarray(self.get_weight(lp + "self_attention.o_proj.weight", overlay=overlay), dtype=np.float64)
-            w_sq = np.asarray(self.get_weight(lp + "self_attention.q_proj.weight", overlay=overlay), dtype=np.float64)
-            w_sk = np.asarray(self.get_weight(lp + "self_attention.k_proj.weight", overlay=overlay), dtype=np.float64)
-            w_sv = np.asarray(self.get_weight(lp + "self_attention.v_proj.weight", overlay=overlay), dtype=np.float64)
+            w_so = np.asarray(self.get_weight(lp + "self_attention.o_proj.weight", overlay=overlay), dtype=work_dt)
+            w_sq = np.asarray(self.get_weight(lp + "self_attention.q_proj.weight", overlay=overlay), dtype=work_dt)
+            w_sk = np.asarray(self.get_weight(lp + "self_attention.k_proj.weight", overlay=overlay), dtype=work_dt)
+            w_sv = np.asarray(self.get_weight(lp + "self_attention.v_proj.weight", overlay=overlay), dtype=work_dt)
             w_sqn = np.asarray(self.get_weight(lp + "self_attention.q_norm.weight", overlay=overlay), dtype=np.float64)
             w_skn = np.asarray(self.get_weight(lp + "self_attention.k_norm.weight", overlay=overlay), dtype=np.float64)
             w_self_norm = np.asarray(self.get_weight(lp + "self_norm.weight", overlay=overlay), dtype=np.float64)
 
-            p_self = np.asarray(cache.self_attn_probs, dtype=np.float64)  # [H_q, T_dec, T_dec]
-            sq_r = np.asarray(cache.self_q_rope, dtype=np.float64)  # [H_q, T_dec, hd]
-            sk_r = np.asarray(cache.self_k_rope, dtype=np.float64)  # [H_kv, T_dec, hd]
-            sv = np.asarray(cache.self_v, dtype=np.float64)  # [H_kv, T_dec, hd]
+            p_self = np.asarray(cache.self_attn_probs, dtype=work_dt)  # [H_q, T_dec, T_dec]
+            sq_r = np.asarray(cache.self_q_rope, dtype=work_dt)  # [H_q, T_dec, hd]
+            sk_r = np.asarray(cache.self_k_rope, dtype=work_dt)  # [H_kv, T_dec, hd]
+            sv = np.asarray(cache.self_v, dtype=work_dt)  # [H_kv, T_dec, hd]
             sk_exp = np.repeat(sk_r, gqa_group, axis=0)
             sv_exp = np.repeat(sv, gqa_group, axis=0)
 
             g_ctx_s = (g_h @ w_so).reshape(batch, t_dec, h_q, hd).transpose(0, 2, 1, 3)  # [B, H_q, T_dec, hd]
-            g_p_self = np.einsum("bhqd,hkd->bhqk", g_ctx_s, sv_exp)
-            g_sv_exp = np.einsum("hqk,bhqd->bhkd", p_self, g_ctx_s)
+            g_p_self = g_ctx_s @ sv_exp.transpose(0, 2, 1)  # [B, H_q, T_dec, T_dec]
+            g_sv_exp = p_self.transpose(0, 2, 1) @ g_ctx_s  # [B, H_q, T_dec, hd]
             dot_gp_p_s = np.sum(g_p_self * p_self[None, :, :, :], axis=-1, keepdims=True)
             g_s_self = p_self[None, :, :, :] * (g_p_self - dot_gp_p_s)
 
-            g_sq_r = np.einsum("bhqk,hkd->bhqd", g_s_self, sk_exp) * inv_sqrt_hd
-            g_sk_exp = np.einsum("bhqk,hqd->bhkd", g_s_self, sq_r) * inv_sqrt_hd
+            g_sq_r = (g_s_self @ sk_exp) * work_dt(inv_sqrt_hd)
+            g_sk_exp = (g_s_self.transpose(0, 1, 3, 2) @ sq_r) * work_dt(inv_sqrt_hd)
             g_sk_r = g_sk_exp.reshape(batch, h_kv, gqa_group, t_dec, hd).sum(axis=2)
             g_sv = g_sv_exp.reshape(batch, h_kv, gqa_group, t_dec, hd).sum(axis=2)
 
             g_sq_n = apply_rope_1d_vjp(g_sq_r, theta=cfg.rope_theta, offset=0)
             g_sk_n = apply_rope_1d_vjp(g_sk_r, theta=cfg.rope_theta, offset=0)
 
-            g_sq_raw = rmsnorm_vjp(cache.self_q_raw, w_sqn, g_sq_n, cfg.rms_norm_eps)
-            g_sk_raw = rmsnorm_vjp(cache.self_k_raw, w_skn, g_sk_n, cfg.rms_norm_eps)
+            g_sq_raw = rmsnorm_vjp(cache.self_q_raw, w_sqn, g_sq_n, cfg.rms_norm_eps).astype(work_dt)
+            g_sk_raw = rmsnorm_vjp(cache.self_k_raw, w_skn, g_sk_n, cfg.rms_norm_eps).astype(work_dt)
 
             g_sq_flat = g_sq_raw.transpose(0, 2, 1, 3).reshape(batch, t_dec, h_q * hd)
             g_sk_flat = g_sk_raw.transpose(0, 2, 1, 3).reshape(batch, t_dec, h_kv * hd)
             g_sv_flat = g_sv.transpose(0, 2, 1, 3).reshape(batch, t_dec, h_kv * hd)
 
             g_x_self_norm = g_sq_flat @ w_sq + g_sk_flat @ w_sk + g_sv_flat @ w_sv
-            g_x_self_in = rmsnorm_vjp(cache.x_self_in, w_self_norm, g_x_self_norm, cfg.rms_norm_eps)
+            g_x_self_in = rmsnorm_vjp(cache.x_self_in, w_self_norm, g_x_self_norm, cfg.rms_norm_eps).astype(work_dt)
             g_h = g_h + g_x_self_in
             grad_h_layers[:, l_idx] = g_h
 

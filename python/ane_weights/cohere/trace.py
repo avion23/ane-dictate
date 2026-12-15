@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -367,6 +368,10 @@ class CohereJacobianLens:
             valid_mask[valid_idx] = True
             total_positions += int(valid_idx.size)
 
+            vjp_kwargs: dict[str, Any] = {"overlay": overlay}
+            if "compute_enc_grad" in inspect.signature(model.decoder_vjp).parameters:
+                vjp_kwargs["compute_enc_grad"] = False
+
             # Cumulative causal Jacobian in O(D / dim_batch) backward passes per utterance.
             for d0 in range(0, d_dec, dim_batch):
                 d1 = min(d_dec, d0 + dim_batch)
@@ -374,7 +379,7 @@ class CohereJacobianLens:
                 cot = np.zeros((b, t_dec, d_dec), dtype=np.float64)
                 for k in range(b):
                     cot[k, valid_mask, d0 + k] = 1.0
-                grad_h, _ = model.decoder_vjp(trace, enc_bridged, cot, overlay=overlay)
+                grad_h, _ = model.decoder_vjp(trace, enc_bridged, cot, **vjp_kwargs)
                 grad_h64 = np.asarray(grad_h, dtype=np.float64)
                 if grad_h64.shape != (b, n_layers + 1, t_dec, d_dec):
                     raise ValueError(
@@ -395,7 +400,7 @@ class CohereJacobianLens:
                     cot = np.zeros((b, t_dec, d_dec), dtype=np.float64)
                     for k, (p, d) in enumerate(chunk):
                         cot[k, p, d] = 1.0
-                    grad_h_diag, _ = model.decoder_vjp(trace, enc_bridged, cot, overlay=overlay)
+                    grad_h_diag, _ = model.decoder_vjp(trace, enc_bridged, cot, **vjp_kwargs)
                     grad_h_diag64 = np.asarray(grad_h_diag, dtype=np.float64)
                     if not np.all(np.isfinite(grad_h_diag64)):
                         raise ValueError("Non-finite gradient returned by decoder_vjp while fitting diag_jacobians")
@@ -1039,10 +1044,56 @@ class HallucinationAuditReport:
         }
 
 
-def _is_hallucination_step0(gen_ids: Sequence[int], logits0: np.ndarray, eos_id: int) -> bool:
-    if int(np.argmax(logits0)) != eos_id:
+def _silence_token_ids(tokenizer: TokenizerProtocol) -> frozenset[int]:
+    """Returns the dynamic set of tokenizer IDs that represent empty/silence termination (`eos`, `nospeech`, `▁`)."""
+    ids: set[int] = {int(tokenizer.eos_id)}
+    for attr in ("nospeech_id", "space_prefix_id"):
+        val = getattr(tokenizer, attr, -1)
+        if isinstance(val, (int, np.integer)) and int(val) >= 0:
+            ids.add(int(val))
+    return frozenset(ids)
+
+
+def _best_silence_contrast_id(logits0: np.ndarray, tokenizer: TokenizerProtocol) -> int:
+    """Selects the highest-logit silence attractor (`eos_id` or `space_prefix_id`) for step-0 margin contrast."""
+    eos_id = int(tokenizer.eos_id)
+    spc_id = getattr(tokenizer, "space_prefix_id", -1)
+    if isinstance(spc_id, (int, np.integer)) and 0 <= int(spc_id) < logits0.size:
+        if float(logits0[int(spc_id)]) > float(logits0[eos_id]):
+            return int(spc_id)
+    return eos_id
+
+
+def _argmax_excluding_set(logits: np.ndarray, excluded: frozenset[int]) -> int:
+    arr = np.asarray(logits, dtype=np.float64)
+    if arr.ndim != 1 or arr.size < 2:
+        raise ValueError(f"Expected 1D logits with vocab >= 2, got shape {arr.shape}")
+    masked = arr.copy()
+    for tid in excluded:
+        if 0 <= tid < masked.size:
+            masked[tid] = -np.inf
+    if not np.any(np.isfinite(masked)):
+        return _argmax_excluding(arr, next(iter(excluded)))
+    return int(np.argmax(masked))
+
+
+def _is_hallucination_step0(
+    gen_ids: Sequence[int],
+    logits0: np.ndarray,
+    eos_id: int,
+    *,
+    text: str | None = None,
+    silence_ids: frozenset[int] | None = None,
+) -> bool:
+    """Detects true non-speech hallucinations (handling Cohere's natural `['▁', '<|endoftext|>']` empty basin)."""
+    if text is not None and text.strip():
         return True
-    return any(int(tid) != eos_id for tid in gen_ids)
+    s_ids = frozenset({int(eos_id)}) if silence_ids is None else silence_ids
+    if any(int(tid) not in s_ids for tid in gen_ids):
+        return True
+    if not gen_ids and int(np.argmax(logits0)) not in s_ids:
+        return True
+    return False
 
 
 def audit_hallucinations(
@@ -1061,6 +1112,7 @@ def audit_hallucinations(
     d_dec = int(model.cfg.dec_hidden)
     n_heads = _dec_q_heads(model.cfg)
     eos_id = int(model.tokenizer.eos_id)
+    silence_ids = _silence_token_ids(model.tokenizer)
     w_u = np.asarray(model.unembed_matrix(), dtype=np.float64)
     final_norm_w = np.asarray(model.final_norm_weight(), dtype=np.float64)
     eps = float(model.cfg.rms_norm_eps)
@@ -1115,11 +1167,12 @@ def audit_hallucinations(
         gen_ids, text, trace = model.decode_greedy(enc_bridged, prompt, max_new_tokens=max_new_tokens)
         pos = int(trace.prompt_len) - 1
         logits0 = np.asarray(trace.logits[pos], dtype=np.float64)
-        top_non_eos = _argmax_excluding(logits0, eos_id)
-        margin = float(logits0[top_non_eos] - logits0[eos_id])
-        is_hal = _is_hallucination_step0(gen_ids, logits0, eos_id)
+        stop_id = _best_silence_contrast_id(logits0, model.tokenizer)
+        top_non_eos = _argmax_excluding_set(logits0, silence_ids)
+        margin = float(logits0[top_non_eos] - logits0[stop_id])
+        is_hal = _is_hallucination_step0(gen_ids, logits0, eos_id, text=text, silence_ids=silence_ids)
 
-        attrs = compute_component_attributions(model, trace, pos, top_non_eos, eos_id, lens=lens)
+        attrs = compute_component_attributions(model, trace, pos, top_non_eos, stop_id, lens=lens)
         for a in attrs:
             if a.kind == "ffn":
                 if is_hal:
@@ -1147,8 +1200,8 @@ def audit_hallucinations(
                 }
             )
             h_l_pos = np.asarray(trace.hidden_states[-1, pos], dtype=np.float64)
-            g_eos_h_l = rmsnorm_vjp_local(h_l_pos, final_norm_w, w_u[eos_id] - w_u[top_non_eos], eps)
-            target_shift = max(0.0, margin) + 1.0
+            g_eos_h_l = rmsnorm_vjp_local(h_l_pos, final_norm_w, w_u[stop_id] - w_u[top_non_eos], eps)
+            target_shift = max(0.0, margin) + 1.5
             for layer in range(n_layers):
                 ffn_in, space = _extract_ffn_inputs(trace, layer)
                 if ffn_input_space is None:
@@ -1176,12 +1229,13 @@ def audit_hallucinations(
         _gen_ids, _text, trace = model.decode_greedy(enc_bridged, prompt, max_new_tokens=max_new_tokens)
         pos = int(trace.prompt_len) - 1
         logits0 = np.asarray(trace.logits[pos], dtype=np.float64)
-        top_non_eos = _argmax_excluding(logits0, eos_id)
+        stop_id_sp = _best_silence_contrast_id(logits0, model.tokenizer)
+        top_non_eos = _argmax_excluding_set(logits0, silence_ids)
         log_probs0 = _log_softmax(logits0)
         probs0 = np.exp(log_probs0)
         cached_speech_eval.append((enc_bridged, probs0, log_probs0))
 
-        attrs = compute_component_attributions(model, trace, pos, top_non_eos, eos_id, lens=lens)
+        attrs = compute_component_attributions(model, trace, pos, top_non_eos, stop_id_sp, lens=lens)
         for a in attrs:
             if a.kind == "ffn":
                 ffn_speech_jdla[a.layer].append(a.jdla)
@@ -1226,7 +1280,7 @@ def audit_hallucinations(
             ov = _make_head_ablation_overlay(kind, layer, head, overlay_builder)
             abl_hal = 0
             for enc_bridged in cached_nonspeech_enc:
-                abl_ids, _abl_text, abl_trace = model.decode_greedy(
+                abl_ids, abl_text, abl_trace = model.decode_greedy(
                     enc_bridged,
                     prompt,
                     max_new_tokens=max_new_tokens,
@@ -1234,7 +1288,7 @@ def audit_hallucinations(
                 )
                 abl_pos = int(abl_trace.prompt_len) - 1
                 abl_logits0 = np.asarray(abl_trace.logits[abl_pos], dtype=np.float64)
-                if _is_hallucination_step0(abl_ids, abl_logits0, eos_id):
+                if _is_hallucination_step0(abl_ids, abl_logits0, eos_id, text=abl_text, silence_ids=silence_ids):
                     abl_hal += 1
             hr_delta = float(abl_hal / n_nonspeech) - base_hr
 

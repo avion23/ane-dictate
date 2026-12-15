@@ -128,6 +128,12 @@ def _eval_overlay_on_sets(
     max_new_tokens: int = 32,
 ) -> dict[str, Any]:
     eos_id = model.tokenizer.eos_id
+    spc_id = getattr(model.tokenizer, "space_prefix_id", -1)
+    silence_ids = {eos_id}
+    if isinstance(spc_id, int) and spc_id >= 0:
+        silence_ids.add(spc_id)
+    if model.tokenizer.nospeech_id >= 0:
+        silence_ids.add(model.tokenizer.nospeech_id)
     prompt_ids = model.tokenizer.build_prompt_ids(prompt)
     pos0 = len(prompt_ids) - 1
 
@@ -141,13 +147,16 @@ def _eval_overlay_on_sets(
             overlay=overlay,
         )
         logits0 = np.asarray(trace.logits[pos0], dtype=np.float64)
+        stop_id = spc_id if (spc_id >= 0 and logits0[spc_id] > logits0[eos_id]) else eos_id
         masked = logits0.copy()
-        masked[eos_id] = -np.inf
-        top_non_eos = int(np.argmax(masked))
-        margin = float(logits0[top_non_eos] - logits0[eos_id])
+        for sid in silence_ids:
+            if 0 <= sid < masked.size:
+                masked[sid] = -np.inf
+        top_speech = int(np.argmax(masked))
+        margin = float(logits0[top_speech] - logits0[stop_id])
         ns_margins.append(margin)
-        if text.strip() or any(tid != eos_id for tid in gen_ids):
-            ns_hals.append({"clip": name, "text": text, "step0_margin": margin})
+        if text.strip() or any(tid not in silence_ids for tid in gen_ids):
+            ns_hals.append({"name": name, "text": text, "step0_margin": margin})
 
     speech_exact = 0
     speech_kls: list[float] = []
@@ -210,7 +219,7 @@ def run_fit_lens(args: argparse.Namespace) -> int:
     print(f"[fit-lens] saved {saved} (utterances={lens.n_utterances}, positions={lens.n_positions})")
     for row in stats:
         print(
-            f"  L{int(row['layer'])}: frob={row['frobenius_norm']:.3f} "
+            f"  L{int(row['layer'])}: frob={row['frob_norm']:.3f} "
             f"sigma1={row['top_singular_value']:.3f} eff_rank={row['effective_rank']:.1f} "
             f"cos_I={row['identity_cosine']:.4f}"
         )
@@ -265,7 +274,7 @@ def run_audit(args: argparse.Namespace) -> int:
         f"margin_hal={report.mean_step0_margin_hal:+.3f}, margin_quiet={report.mean_step0_margin_quiet:+.3f}"
     )
     for ex in report.hallucinated_examples[:10]:
-        print(f"  HAL {ex['clip']}: {ex['text']!r} (margin={ex['step0_margin']:+.2f})")
+        print(f"  HAL {ex['name']}: {ex['text']!r} (margin={ex['step0_margin']:+.2f})")
     print("Top candidate heads (J-DLA contrast + Calm-Whisper single-head ablation):")
     for hs in report.head_scores[:10]:
         abl_str = (
