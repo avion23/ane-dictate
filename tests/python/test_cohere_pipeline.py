@@ -12,7 +12,10 @@ import pytest
 from safetensors.numpy import save_file
 
 from ane_weights.cli import main as cli_main
+from ane_weights.cohere.baseline import inspect_cohere_checkpoint
 from ane_weights.cohere.pipeline import (
+    _load_exporter_module,
+    _record_file_in_bundle_manifest,
     _RssStageTracker,
     _run_quality_and_bench_gates,
     current_rss_high_water_bytes,
@@ -30,7 +33,14 @@ from ane_weights.cohere.spec import (
     resolve_encoder_op_fp8_scales,
     validate_encoder_op_precision_tiers,
 )
-from ane_weights.safetensors_io import save_safetensors_numpy
+from ane_weights.safetensors_io import (
+    DERIVED_META_KEY,
+    SOURCE_SHA_META_KEY,
+    STAGE_META_KEY,
+    derived_safetensors_metadata,
+    read_safetensors_metadata,
+    save_safetensors_numpy,
+)
 
 
 def _build_milblob_v2(entries: list[tuple[int, bytes, int]]) -> tuple[bytes, list[int]]:
@@ -1345,3 +1355,251 @@ def test_cohere_pipeline_gptq_w4_fail_fast_and_forwarding(
     assert captured_kwargs["gptq_bias_correction"] is True
     assert captured_kwargs["gptq_actorder"] is False
     assert captured_kwargs["gptq_compute_rtn_baseline"] is False
+
+
+def _make_minimal_cohere_checkpoint_dir(root: Path, *, filename: str, metadata: dict[str, str] | None = None) -> Path:
+    rng = np.random.default_rng(20261215)
+    root.mkdir(parents=True, exist_ok=True)
+    hf_cfg = {
+        "model_type": "cohere_asr_v2",
+        "encoder_config": {
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "intermediate_size": 32,
+            "conv_kernel_size": 5,
+            "subsampling_factor": 8,
+            "subsampling_conv_channels": 16,
+            "num_mel_bins": 16,
+            "rms_norm_eps": 2.44140625e-10,
+            "rope_parameters": {"rope_theta": 10000.0},
+        },
+        "decoder_config": {
+            "vocab_size": 64,
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 4,
+            "intermediate_size": 32,
+        },
+        "alignment_head_config": {
+            "word_timestamp_layer": 1,
+            "vocab_size": 48,
+            "word_boundary_layer": 1,
+            "hidden_size": 16,
+            "kernel_size": 3,
+            "word_boundary_dilations": [1, 2, 4, 8],
+        },
+    }
+    (root / "config.json").write_text(json.dumps(hf_cfg), encoding="utf-8")
+    required_controls = [
+        "\u2581",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+    ]
+    vocab = {f"tok_{i}": i for i in range(64)}
+    for idx, tok in enumerate(required_controls):
+        vocab.pop(f"tok_{idx}")
+        vocab[tok] = idx
+    for i in range(48, 56):
+        vocab.pop(f"tok_{i}")
+        vocab[f"<|spltoken{i}|>"] = i
+    (root / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": vocab}, "added_tokens": []}), encoding="utf-8"
+    )
+    emb = rng.normal(0.0, 0.08, size=(64, 16)).astype(np.float32)
+    unused_dir = np.ones((16,), dtype=np.float32) / 4.0
+    for i in range(48, 56):
+        emb[i] = unused_dir * 0.04
+    for idx in range(len(required_controls)):
+        v = rng.normal(0.0, 0.1, size=(16,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        emb[idx] = v / np.linalg.norm(v) * 0.35
+    meta = {"residual_stream_scale": "64"}
+    if metadata:
+        meta.update(metadata)
+    save_safetensors_numpy(
+        root / filename,
+        {"transf_decoder._decoder.embedding.token_embedding.weight": emb},
+        metadata=meta,
+    )
+    return root
+
+
+def test_baseline_fail_closed_derived_detection_and_pipeline_provenance(tmp_path: Path) -> None:
+    stock_dir = _make_minimal_cohere_checkpoint_dir(tmp_path / "stock", filename="model.stock.safetensors")
+    stock_audit = inspect_cohere_checkpoint(stock_dir)
+    assert stock_audit.is_clean_stock is True
+    assert stock_audit.source_sha256 is None
+    assert stock_audit.derived_stage is None
+    assert "source_sha256" not in stock_audit.to_dict()
+    assert "derived_stage" not in stock_audit.to_dict()
+
+    # Fail-closed: ANY value for ane_weights_derived marks checkpoint non-stock (not just "1").
+    spoof_dir = _make_minimal_cohere_checkpoint_dir(
+        tmp_path / "derived_zero",
+        filename="model.stock.safetensors",
+        metadata={DERIVED_META_KEY: "0"},
+    )
+    spoof_audit = inspect_cohere_checkpoint(spoof_dir)
+    assert spoof_audit.is_clean_stock is False
+
+    # Properly stamped derived checkpoint exposes source_sha256 and derived_stage through baseline & pipeline.
+    src_sha = "a" * 64
+    derived_stage = "cohere_weight_edit_nullspace"
+    derived_dir = _make_minimal_cohere_checkpoint_dir(
+        tmp_path / "derived_ok",
+        filename="model.safetensors",
+        metadata=derived_safetensors_metadata(derived_stage, src_sha),
+    )
+    d_audit = inspect_cohere_checkpoint(derived_dir)
+    assert d_audit.is_clean_stock is False
+    assert d_audit.source_sha256 == src_sha
+    assert d_audit.derived_stage == derived_stage
+    assert d_audit.to_dict()["source_sha256"] == src_sha
+    assert d_audit.to_dict()["derived_stage"] == derived_stage
+
+    with pytest.raises(ValueError, match="Refusing non-stock source checkpoint"):
+        run_cohere_pipeline(derived_dir, dry_run=True, allow_missing_fp8_scales=True)
+
+    rep = run_cohere_pipeline(derived_dir, dry_run=True, allow_derived_source=True, allow_missing_fp8_scales=True)
+    assert rep["stock_audit"]["is_clean_stock"] is False
+    assert rep["stock_audit"]["source_sha256"] == src_sha
+    assert rep["stock_audit"]["derived_stage"] == derived_stage
+
+    # verify_cohere_bundle surfaces derived provenance from cpu_head.safetensors without rejecting derived bundles.
+    from safetensors import safe_open
+    from safetensors.numpy import load_file
+
+    bundle = _make_synthetic_cohere_bundle(tmp_path / "verify_prov", precision="q8", buckets=(16,))
+    stock_ver = verify_cohere_bundle(bundle, verify_sha256=False)
+    assert DERIVED_META_KEY not in stock_ver["cpu_head"]
+    assert SOURCE_SHA_META_KEY not in stock_ver["cpu_head"]
+
+    head_path = bundle / "cpu_head.safetensors"
+    with safe_open(head_path, framework="numpy") as fh:
+        head_meta = dict(fh.metadata())
+    head_meta.update(derived_safetensors_metadata(derived_stage, src_sha))
+    save_file(load_file(head_path), str(head_path), metadata=head_meta)
+    _record_file_in_bundle_manifest(bundle, head_path)
+
+    derived_ver = verify_cohere_bundle(bundle, verify_sha256=True)
+    assert derived_ver["passed"] is True
+    assert derived_ver["cpu_head"][DERIVED_META_KEY] == "1"
+    assert derived_ver["cpu_head"][SOURCE_SHA_META_KEY] == src_sha
+    assert derived_ver["cpu_head"][STAGE_META_KEY] == derived_stage
+
+
+def test_export_cpu_head_and_vocab_propagates_derived_provenance_only(tmp_path: Path) -> None:
+    from collections.abc import Iterator, Mapping
+
+    exporter = _load_exporter_module()
+    model_dir = _make_minimal_cohere_checkpoint_dir(tmp_path / "src_model", filename="model.stock.safetensors")
+    cfg = inspect_cohere_checkpoint(model_dir).config
+    rng = np.random.default_rng(42)
+
+    from safetensors.numpy import load_file
+
+    emb = load_file(model_dir / "model.stock.safetensors")[
+        "transf_decoder._decoder.embedding.token_embedding.weight"
+    ]
+    h = cfg.dec_hidden
+    q = cfg.dec_q_heads * cfg.dec_head_dim
+    kv = cfg.dec_kv_heads * cfg.dec_head_dim
+    weights: dict[str, np.ndarray] = {
+        "preprocessor.featurizer.fb": np.ones((cfg.mel_bins, 17), dtype=np.float32),
+        "preprocessor.featurizer.window": np.ones((32,), dtype=np.float32),
+        "encoder.pre_encode.conv.0.weight": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "encoder.pre_encode.conv.0.bias": np.zeros((16,), dtype=np.float32),
+        "encoder.pre_encode.conv.2.weight": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "encoder.pre_encode.conv.2.bias": np.zeros((16,), dtype=np.float32),
+        "encoder.pre_encode.conv.3.weight": np.ones((256, 256, 1, 1), dtype=np.float32),
+        "encoder.pre_encode.conv.3.bias": np.zeros((256,), dtype=np.float32),
+        "encoder.pre_encode.conv.5.weight": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "encoder.pre_encode.conv.5.bias": np.zeros((16,), dtype=np.float32),
+        "encoder.pre_encode.conv.6.weight": np.ones((256, 256, 1, 1), dtype=np.float32),
+        "encoder.pre_encode.conv.6.bias": np.zeros((256,), dtype=np.float32),
+        "encoder.pre_encode.out.weight": np.ones((cfg.enc_hidden, 16), dtype=np.float32),
+        "encoder.pre_encode.out.bias": np.zeros((cfg.enc_hidden,), dtype=np.float32),
+        "transf_decoder._decoder.embedding.token_embedding.weight": emb,
+        "transf_decoder._decoder.encoder_bridge.weight": np.eye(h, cfg.enc_hidden, dtype=np.float32),
+        "transf_decoder._decoder.final_norm.weight": np.ones((h,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_norm.weight": np.ones((h,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.q_proj.weight": rng.normal(0, 0.1, (q, h)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.k_proj.weight": rng.normal(0, 0.1, (kv, h)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.v_proj.weight": rng.normal(0, 0.1, (kv, h)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.o_proj.weight": rng.normal(0, 0.1, (h, q)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.q_norm.weight": np.ones((cfg.dec_head_dim,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.k_norm.weight": np.ones((cfg.dec_head_dim,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.cross_norm.weight": np.ones((h,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.q_proj.weight": rng.normal(0, 0.1, (q, h)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.k_proj.weight": rng.normal(0, 0.1, (q, h)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.v_proj.weight": rng.normal(0, 0.1, (q, h)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.o_proj.weight": rng.normal(0, 0.1, (h, q)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.q_norm.weight": np.ones(
+            (cfg.dec_head_dim,), dtype=np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.k_norm.weight": np.ones(
+            (cfg.dec_head_dim,), dtype=np.float32
+        ),
+        "transf_decoder._decoder.layers.0.ffn_norm.weight": np.ones((h,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.ffn.gate_proj.weight": rng.normal(
+            0, 0.1, (cfg.dec_ffn, h)
+        ).astype(np.float32),
+        "transf_decoder._decoder.layers.0.ffn.up_proj.weight": rng.normal(
+            0, 0.1, (cfg.dec_ffn, h)
+        ).astype(np.float32),
+        "transf_decoder._decoder.layers.0.ffn.down_proj.weight": rng.normal(
+            0, 0.1, (h, cfg.dec_ffn)
+        ).astype(np.float32),
+    }
+
+    # 1. Clean stock export keeps exact base metadata keys unchanged.
+    stock_out = tmp_path / "out_stock"
+    stock_out.mkdir()
+    exporter.export_cpu_head_and_vocab(model_dir, weights, cfg, stock_out, source_meta={"residual_stream_scale": "64"})
+    stock_head_meta = read_safetensors_metadata(stock_out / "cpu_head.safetensors")
+    assert set(stock_head_meta) == {"model_family", "schema_version", "quant_format", "ane_residual_scale"}
+
+    # 2. Explicit derived source_meta propagates provenance keys into cpu_head.safetensors.
+    derived_meta = derived_safetensors_metadata("cohere_weight_edit_combined", "b" * 64)
+    derived_out = tmp_path / "out_derived"
+    derived_out.mkdir()
+    exporter.export_cpu_head_and_vocab(model_dir, weights, cfg, derived_out, source_meta=derived_meta)
+    derived_head_meta = read_safetensors_metadata(derived_out / "cpu_head.safetensors")
+    assert derived_head_meta[DERIVED_META_KEY] == "1"
+    assert derived_head_meta[SOURCE_SHA_META_KEY] == "b" * 64
+    assert derived_head_meta[STAGE_META_KEY] == "cohere_weight_edit_combined"
+    assert derived_head_meta["schema_version"] == "cohere_cpu_head_v2"
+
+    # 3. Fallback to weights.metadata when source_meta is omitted.
+    class _MetaWeights(Mapping[str, np.ndarray]):
+        def __init__(self, data: dict[str, np.ndarray], metadata: dict[str, str]) -> None:
+            self._data = data
+            self.metadata = metadata
+
+        def __getitem__(self, k: str) -> np.ndarray:
+            return self._data[k]
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    attr_out = tmp_path / "out_derived_attr"
+    attr_out.mkdir()
+    exporter.export_cpu_head_and_vocab(model_dir, _MetaWeights(weights, derived_meta), cfg, attr_out)
+    attr_meta = read_safetensors_metadata(attr_out / "cpu_head.safetensors")
+    assert attr_meta[DERIVED_META_KEY] == "1"
+    assert attr_meta[SOURCE_SHA_META_KEY] == "b" * 64
+    assert attr_meta[STAGE_META_KEY] == "cohere_weight_edit_combined"

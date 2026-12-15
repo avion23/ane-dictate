@@ -59,6 +59,9 @@ from ane_weights.cohere.spec import (  # noqa: E402
     validate_encoder_op_precision_tiers,
 )
 from ane_weights.safetensors_io import (  # noqa: E402
+    DERIVED_META_KEY,
+    SOURCE_SHA_META_KEY,
+    STAGE_META_KEY,
     LazySafetensorsF32,  # noqa: F401
     load_fp8_scales_safetensors,
     load_raw_safetensors_f32,  # noqa: F401
@@ -1438,6 +1441,7 @@ def export_cpu_head_and_vocab(
     weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
     out_dir: Path,
+    source_meta: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Writes `cpu_head.safetensors` (v2 Matrix8 I8+F32 + FP32 special embeds) and `cohere_vocab.json`."""
     from safetensors.numpy import save_file
@@ -1572,15 +1576,23 @@ def export_cpu_head_and_vocab(
         if np.issubdtype(tensor.dtype, np.floating) and not np.isfinite(tensor).all():
             raise ValueError(f"Non-finite exported CPU tensor {key}")
     head_path = out_dir / "cpu_head.safetensors"
+    head_meta: dict[str, str] = {
+        "model_family": "cohere_asr_v2",
+        "schema_version": "cohere_cpu_head_v2",
+        "quant_format": "matrix8_i8_f32",
+        "ane_residual_scale": str(res_scale),
+    }
+    effective_meta = source_meta if source_meta is not None else getattr(weights, "metadata", None)
+    if isinstance(effective_meta, Mapping) and DERIVED_META_KEY in effective_meta:
+        head_meta[DERIVED_META_KEY] = str(effective_meta[DERIVED_META_KEY])
+        if SOURCE_SHA_META_KEY in effective_meta:
+            head_meta[SOURCE_SHA_META_KEY] = str(effective_meta[SOURCE_SHA_META_KEY])
+        if STAGE_META_KEY in effective_meta:
+            head_meta[STAGE_META_KEY] = str(effective_meta[STAGE_META_KEY])
     save_file(
         cpu_tensors,
         str(head_path),
-        metadata={
-            "model_family": "cohere_asr_v2",
-            "schema_version": "cohere_cpu_head_v2",
-            "quant_format": "matrix8_i8_f32",
-            "ane_residual_scale": str(res_scale),
-        },
+        metadata=head_meta,
     )
     os.chmod(head_path, 0o644)
 
@@ -1658,7 +1670,7 @@ def export_cohere_bundle(
     stage_ranges = plan_runtime_ane_stages(cfg, max_layers_per_stage=max_layers_per_stage)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    _, vitality = export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir)
+    _, vitality = export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir, source_meta=meta)
     cpu_head_bytes = (out_dir / "cpu_head.safetensors").stat().st_size
 
     q4_plan = build_encoder_q4_protection_plan(

@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from ane_weights.audio import build_acoustic_trigger_bank, read_wav_f32
+from ane_weights.cohere.baseline import inspect_cohere_checkpoint
 from ane_weights.cohere.reference import CohereReferenceModel, WeightOverlay
 from ane_weights.cohere.spec import PromptSpec, TranscriptMode
 from ane_weights.cohere.trace import (
@@ -302,10 +303,14 @@ def run_audit(args: argparse.Namespace) -> int:
 
 
 def run_edit_weights(args: argparse.Namespace) -> int:
+    audit = inspect_cohere_checkpoint(args.model_dir)
+    if not audit.is_clean_stock:
+        raise ValueError(
+            f"Refusing non-stock --model-dir {audit.checkpoint} "
+            "(chained edits on derived checkpoints are disallowed; edit from immutable stock)"
+        )
     fsm = WeightEditFSM()
-    model = CohereReferenceModel.from_dir(args.model_dir)
     prompt = _resolve_prompt(args.lang, args.mode)
-    lens = CohereJacobianLens.load(args.lens) if args.lens else None
     strategy = EditStrategy(args.strategy)
 
     all_nonspeech = _load_nonspeech_clips(
@@ -323,8 +328,10 @@ def run_edit_weights(args: argparse.Namespace) -> int:
         calib_ns = [c for i, c in enumerate(all_nonspeech) if i % 2 == 0]
         heldout_ns = [c for i, c in enumerate(all_nonspeech) if i % 2 == 1]
     else:
-        calib_ns = all_nonspeech
-        heldout_ns = all_nonspeech
+        raise ValueError(
+            f"Need at least 4 non-speech clips for automatic calib/held-out split (got {len(all_nonspeech)}); "
+            "provide --heldout-nonspeech-dir or >= 4 non-speech clips"
+        )
 
     if args.heldout_speech_dir:
         calib_sp = all_speech
@@ -333,8 +340,13 @@ def run_edit_weights(args: argparse.Namespace) -> int:
         calib_sp = [c for i, c in enumerate(all_speech) if i % 2 == 0]
         heldout_sp = [c for i, c in enumerate(all_speech) if i % 2 == 1]
     else:
-        calib_sp = all_speech
-        heldout_sp = all_speech
+        raise ValueError(
+            f"Need at least 4 speech clips for automatic calib/held-out split (got {len(all_speech)}); "
+            "provide --heldout-speech-dir or >= 4 speech clips"
+        )
+
+    model = CohereReferenceModel.from_dir(args.model_dir)
+    lens = CohereJacobianLens.load(args.lens) if args.lens else None
 
     fsm.dispatch(WeightEditEvent.LOAD_CALIBRATION)
     report, pack = audit_hallucinations(
@@ -447,8 +459,15 @@ def run_edit_weights(args: argparse.Namespace) -> int:
         model, ho_ns_enc, ho_sp_enc, prompt, overlay=cand_overlay, max_new_tokens=args.max_new_tokens
     )
 
+    nonspeech_improved = (
+        after_eval["hallucination_rate"] < before_eval["hallucination_rate"]
+        or (
+            after_eval["hallucination_rate"] == before_eval["hallucination_rate"]
+            and after_eval["mean_nonspeech_margin"] < before_eval["mean_nonspeech_margin"] - 1e-3
+        )
+    )
     gate_ok = (
-        after_eval["hallucination_rate"] <= before_eval["hallucination_rate"]
+        nonspeech_improved
         and after_eval["speech_exact_match_rate"] >= args.min_speech_exact_match
         and after_eval["mean_speech_step0_kl"] <= args.max_speech_kl
     )
@@ -473,15 +492,19 @@ def run_edit_weights(args: argparse.Namespace) -> int:
         "gate_passed": gate_ok,
     }
 
+    n_ho_ns = int(after_eval["n_nonspeech"])
+    n_ho_sp = int(after_eval["n_speech"])
+    ns_res_pct = (100.0 / n_ho_ns) if n_ho_ns > 0 else float("inf")
+    sp_res_pct = (100.0 / n_ho_sp) if n_ho_sp > 0 else float("inf")
     print(
         f"[edit] strategy={strategy.value} fsm={fsm.snapshot().state.value} "
-        f"heldout HR: {before_eval['n_hallucinated']}/{before_eval['n_nonspeech']} "
+        f"heldout HR: {before_eval['n_hallucinated']}/{n_ho_ns} "
         f"({100.0 * before_eval['hallucination_rate']:.1f}%) -> "
-        f"{after_eval['n_hallucinated']}/{after_eval['n_nonspeech']} "
-        f"({100.0 * after_eval['hallucination_rate']:.1f}%), "
+        f"{after_eval['n_hallucinated']}/{n_ho_ns} "
+        f"({100.0 * after_eval['hallucination_rate']:.1f}%, N={n_ho_ns}, 100/N={ns_res_pct:.1f}%), "
         f"margin: {before_eval['mean_nonspeech_margin']:+.2f} -> {after_eval['mean_nonspeech_margin']:+.2f}, "
-        f"speech exact: {after_eval['speech_exact_match_count']}/{after_eval['n_speech']} "
-        f"(KL={after_eval['mean_speech_step0_kl']:.4f})"
+        f"speech exact: {after_eval['speech_exact_match_count']}/{n_ho_sp} "
+        f"(N={n_ho_sp}, 100/N={sp_res_pct:.1f}%, KL={after_eval['mean_speech_step0_kl']:.4f})"
     )
 
     if gate_ok and args.out_dir:

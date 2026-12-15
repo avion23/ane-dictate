@@ -76,6 +76,9 @@ from ane_weights.mil_audit import (
     verify_milblob_binding,
 )
 from ane_weights.safetensors_io import (
+    DERIVED_META_KEY,
+    SOURCE_SHA_META_KEY,
+    STAGE_META_KEY,
     STOCK_SAFETENSORS_NAME,
     decode_safetensors_f32_bytes,
     load_fp8_scales_safetensors,
@@ -574,7 +577,7 @@ def _audit_cohere_cpu_head_v2(
     vitality = validate_control_token_vitality(emb, control_ids, pieces=pieces)
     del emb, special_vecs, lm_scale
 
-    return {
+    cpu_head_audit: dict[str, Any] = {
         "bytes": head_path.stat().st_size,
         "schema_version": meta["schema_version"],
         "quant_format": meta["quant_format"],
@@ -585,6 +588,10 @@ def _audit_cohere_cpu_head_v2(
         "max_special_override_q_err": round(max_override_err, 6),
         "vitality": vitality,
     }
+    for prov_key in (DERIVED_META_KEY, SOURCE_SHA_META_KEY, STAGE_META_KEY):
+        if prov_key in meta:
+            cpu_head_audit[prov_key] = str(meta[prov_key])
+    return cpu_head_audit
 
 
 def _audit_cohere_mlmodelc_stage(
@@ -1589,7 +1596,7 @@ def run_cohere_pipeline(
             raise ValueError(
                 f"Refusing non-stock source checkpoint {audit.checkpoint} (pass --allow-derived-source to override)"
             )
-        report["stock_audit"] = {
+        stock_audit: dict[str, Any] = {
             "checkpoint": str(audit.checkpoint),
             "sha256": audit.sha256,
             "is_clean_stock": audit.is_clean_stock,
@@ -1601,6 +1608,10 @@ def run_cohere_pipeline(
             "stage_ranges": [list(r) for r in plan_runtime_ane_stages(audit.config)],
             "estimated_footprint_bytes": estimate_bundle_footprint_bytes(audit.config),
         }
+        if not audit.is_clean_stock:
+            stock_audit["source_sha256"] = audit.source_sha256
+            stock_audit["derived_stage"] = audit.derived_stage
+        report["stock_audit"] = stock_audit
         rss.mark("stock_verified")
         fsm.dispatch(CoherePipelineEvent.STOCK_OK)
 

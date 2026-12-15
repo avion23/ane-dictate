@@ -10,6 +10,8 @@ from typing import Any
 from ane_weights.cohere.spec import CohereConfig, PrecisionTier, TensorRole, classify_tensor_role
 from ane_weights.safetensors_io import (
     DERIVED_META_KEY,
+    SOURCE_SHA_META_KEY,
+    STAGE_META_KEY,
     read_safetensors_header,
     resolve_stock_safetensors_path,
     sha256_file,
@@ -28,9 +30,11 @@ class CohereCheckpointAudit:
     role_counts: dict[str, int]
     tier_counts: dict[str, int]
     is_clean_stock: bool
+    source_sha256: str | None = None
+    derived_stage: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "checkpoint": str(self.checkpoint),
             "sha256": self.sha256,
             "enc_layers": self.config.enc_layers,
@@ -43,6 +47,11 @@ class CohereCheckpointAudit:
             "tier_counts": dict(self.tier_counts),
             "is_clean_stock": self.is_clean_stock,
         }
+        if self.source_sha256 is not None:
+            out["source_sha256"] = self.source_sha256
+        if self.derived_stage is not None:
+            out["derived_stage"] = self.derived_stage
+        return out
 
 
 def inspect_cohere_checkpoint(model_dir: str | Path) -> CohereCheckpointAudit:
@@ -62,7 +71,7 @@ def inspect_cohere_checkpoint(model_dir: str | Path) -> CohereCheckpointAudit:
         role, tier = classify_tensor_role(k, cfg)
         roles[role.value] += 1
         tiers[tier.value] += 1
-    is_clean = meta.get(DERIVED_META_KEY) != "1"
+    is_clean = DERIVED_META_KEY not in meta
     return CohereCheckpointAudit(
         checkpoint=st_path,
         sha256=sha256_file(st_path),
@@ -71,4 +80,6 @@ def inspect_cohere_checkpoint(model_dir: str | Path) -> CohereCheckpointAudit:
         role_counts=roles,
         tier_counts=tiers,
         is_clean_stock=is_clean,
+        source_sha256=meta.get(SOURCE_SHA_META_KEY),
+        derived_stage=meta.get(STAGE_META_KEY),
     )

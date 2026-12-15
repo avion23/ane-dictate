@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import wave
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from ane_weights import cli
 from ane_weights.cohere import (
@@ -19,7 +21,13 @@ from ane_weights.cohere import (
     audit_hallucinations,
     build_head_calming_deltas,
     solve_nullspace_weight_edit,
+    trace_cli,
     trace_transcription,
+)
+from ane_weights.safetensors_io import (
+    DERIVED_META_KEY,
+    derived_safetensors_metadata,
+    save_safetensors_numpy,
 )
 
 
@@ -278,3 +286,198 @@ def test_cli_cohere_trace_subcommands_parse() -> None:
     )
     assert args_ed.trace_action == "edit"
     assert args_ed.strategy == "combined"
+
+
+def _write_test_wav(path: Path, n_samples: int = 3200) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = np.zeros(n_samples, dtype="<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm.tobytes())
+
+
+def _write_tiny_cohere_dir(root: Path, *, filename: str, metadata: dict[str, str] | None = None) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    hf_cfg = {
+        "model_type": "cohere_asr_v2",
+        "encoder_config": {
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "intermediate_size": 32,
+            "conv_kernel_size": 5,
+            "subsampling_factor": 8,
+            "subsampling_conv_channels": 8,
+            "num_mel_bins": 16,
+            "rms_norm_eps": 2.44140625e-10,
+            "rope_parameters": {"rope_theta": 10000.0},
+        },
+        "decoder_config": {
+            "vocab_size": 48,
+            "hidden_size": 16,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "intermediate_size": 32,
+        },
+        "alignment_head_config": {
+            "word_timestamp_layer": 0,
+            "vocab_size": 48,
+            "word_boundary_layer": 0,
+            "hidden_size": 16,
+            "kernel_size": 3,
+            "word_boundary_dilations": [1, 2, 4, 8],
+        },
+    }
+    (root / "config.json").write_text(json.dumps(hf_cfg), encoding="utf-8")
+    save_safetensors_numpy(
+        root / filename,
+        {"encoder.final_norm.weight": np.ones((16,), dtype=np.float32)},
+        metadata=metadata,
+    )
+    return root
+
+
+def test_trace_cli_edit_refuses_derived_model_and_small_unsplit_sets(tmp_path: Path) -> None:
+    parser = cli.build_parser()
+    speech_dir = tmp_path / "speech"
+    nonspeech_dir = tmp_path / "nonspeech"
+    for i in range(3):
+        _write_test_wav(speech_dir / f"sp_{i}.wav")
+        _write_test_wav(nonspeech_dir / f"ns_{i}.wav")
+
+    # 1. Refuses derived --model-dir (both canonical "1" and fail-closed non-"1").
+    for name, meta in (
+        ("derived_canonical", derived_safetensors_metadata("cohere_weight_edit_nullspace", "c" * 64)),
+        ("derived_non_one", {DERIVED_META_KEY: "false"}),
+    ):
+        d_dir = _write_tiny_cohere_dir(tmp_path / name, filename="model.safetensors", metadata=meta)
+        args = parser.parse_args(
+            [
+                "cohere-trace",
+                "edit",
+                "--model-dir",
+                str(d_dir),
+                "--speech-dir",
+                str(speech_dir),
+                "--nonspeech-dir",
+                str(nonspeech_dir),
+            ]
+        )
+        with pytest.raises(ValueError, match="Refusing non-stock --model-dir"):
+            trace_cli.run_cohere_trace_args(args)
+
+    # 2. Refuses < 4 non-speech clips without explicit --heldout-nonspeech-dir.
+    stock_dir = _write_tiny_cohere_dir(tmp_path / "stock", filename="model.stock.safetensors")
+    args_small_ns = parser.parse_args(
+        [
+            "cohere-trace",
+            "edit",
+            "--model-dir",
+            str(stock_dir),
+            "--speech-dir",
+            str(speech_dir),
+            "--nonspeech-dir",
+            str(nonspeech_dir),
+        ]
+    )
+    with pytest.raises(ValueError, match="--heldout-nonspeech-dir"):
+        trace_cli.run_cohere_trace_args(args_small_ns)
+
+    # 3. With 4 non-speech clips, still refuses < 4 speech clips without --heldout-speech-dir.
+    _write_test_wav(nonspeech_dir / "ns_3.wav")
+    args_small_sp = parser.parse_args(
+        [
+            "cohere-trace",
+            "edit",
+            "--model-dir",
+            str(stock_dir),
+            "--speech-dir",
+            str(speech_dir),
+            "--nonspeech-dir",
+            str(nonspeech_dir),
+        ]
+    )
+    with pytest.raises(ValueError, match="--heldout-speech-dir"):
+        trace_cli.run_cohere_trace_args(args_small_sp)
+
+
+def test_trace_cli_edit_gate_requires_strict_nonspeech_improvement_and_prints_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from types import SimpleNamespace
+
+    stock_dir = _write_tiny_cohere_dir(tmp_path / "stock", filename="model.stock.safetensors")
+    speech_dir = tmp_path / "speech"
+    nonspeech_dir = tmp_path / "nonspeech"
+    for i in range(4):
+        _write_test_wav(speech_dir / f"sp_{i}.wav")
+        _write_test_wav(nonspeech_dir / f"ns_{i}.wav")
+
+    synth_model = _make_synthetic_cohere_model(seed=17)
+    monkeypatch.setattr(trace_cli.CohereReferenceModel, "from_dir", classmethod(lambda cls, _d: synth_model))
+
+    ly = synth_model.cfg.dec_layers - 1
+    fake_report = SimpleNamespace(
+        n_nonspeech=2,
+        n_hallucinated=1,
+        hallucination_rate=0.5,
+        head_scores=[],
+    )
+    fake_pack = {
+        "ffn_x_hal": {ly: np.ones((2, synth_model.cfg.dec_ffn), dtype=np.float64)},
+        "delta_y_eos": {ly: np.ones((2, synth_model.cfg.dec_hidden), dtype=np.float64) * 0.05},
+        "ffn_cov_speech": {ly: np.eye(synth_model.cfg.dec_ffn, dtype=np.float64) * 0.01},
+    }
+    monkeypatch.setattr(trace_cli, "audit_hallucinations", lambda *a, **kw: (fake_report, fake_pack))
+
+    def _make_eval(hr: float, n_hal: int, margin: float) -> dict[str, object]:
+        return {
+            "n_nonspeech": 2,
+            "n_hallucinated": n_hal,
+            "hallucination_rate": hr,
+            "mean_nonspeech_margin": margin,
+            "hallucinated_examples": [],
+            "n_speech": 2,
+            "speech_exact_match_count": 2,
+            "speech_exact_match_rate": 1.0,
+            "mean_speech_step0_kl": 0.001,
+            "speech_diffs": [],
+        }
+
+    parser = cli.build_parser()
+    base_argv = [
+        "cohere-trace",
+        "edit",
+        "--model-dir",
+        str(stock_dir),
+        "--speech-dir",
+        str(speech_dir),
+        "--nonspeech-dir",
+        str(nonspeech_dir),
+    ]
+
+    # Case 1: Zero-effect edit (identical HR and margin) MUST FAIL gate.
+    monkeypatch.setattr(
+        trace_cli,
+        "_eval_overlay_on_sets",
+        lambda *_a, overlay=None, **_kw: _make_eval(0.5, 1, 0.20),
+    )
+    rc_zero = trace_cli.run_cohere_trace_args(parser.parse_args(base_argv))
+    out_zero = capsys.readouterr().out
+    assert rc_zero == 1
+    assert "N=2, 100/N=50.0%" in out_zero
+
+    # Case 2: Equal HR with strict margin improvement (> 1e-3 lower) PASSES gate.
+    monkeypatch.setattr(
+        trace_cli,
+        "_eval_overlay_on_sets",
+        lambda *_a, overlay=None, **_kw: _make_eval(0.5, 1, 0.20 if overlay is None else 0.15),
+    )
+    rc_margin = trace_cli.run_cohere_trace_args(parser.parse_args(base_argv))
+    out_margin = capsys.readouterr().out
+    assert rc_margin == 0
+    assert "N=2, 100/N=50.0%" in out_margin
