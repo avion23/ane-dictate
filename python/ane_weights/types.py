@@ -125,6 +125,7 @@ class Command(StrEnum):
     """CLI subcommands."""
 
     COHERE_PIPELINE = "cohere-pipeline"
+    COHERE_TRACE = "cohere-trace"
     VOCAB = "vocab"
     CORPUS_AUDIT = "corpus-audit"
     EVAL = "eval"

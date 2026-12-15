@@ -11,6 +11,7 @@ from types import ModuleType
 
 from ane_weights import corpus_audit, tts_corpus, vocab_learn
 from ane_weights.cohere import pipeline as cohere_pipeline
+from ane_weights.cohere import trace_cli as cohere_trace_cli
 from ane_weights.eval import closed_loop, compare, corpus, health_gates, multilingual, quality
 from ane_weights.types import Command, EvalCommand
 
@@ -38,6 +39,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     cohere_pipeline.add_cohere_pipeline_arguments(
         sub.add_parser(Command.COHERE_PIPELINE.value, help=cohere_pipeline.CLI_DESCRIPTION)
+    )
+    cohere_trace_cli.add_cohere_trace_arguments(
+        sub.add_parser(Command.COHERE_TRACE.value, help=cohere_trace_cli.CLI_DESCRIPTION)
     )
     vocab_learn.add_vocab_arguments(
         sub.add_parser(Command.VOCAB.value, help="Learn custom hotwords and replacements from correction logs.")
@@ -85,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
     match cmd:
         case Command.COHERE_PIPELINE:
             return cohere_pipeline.run_cohere_pipeline_args(args)
+        case Command.COHERE_TRACE:
+            return cohere_trace_cli.run_cohere_trace_args(args)
         case Command.VOCAB:
             return vocab_learn.run_vocab_command(args)
         case Command.TTS_CORPUS:
