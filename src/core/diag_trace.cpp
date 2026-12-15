@@ -16,7 +16,7 @@ void append_int(std::string &out, Int value) {
     }
 }
 
-std::string_view bounded_tag_view(const char (&tag)[32]) noexcept {
+constexpr std::string_view bounded_tag_view(const char (&tag)[32]) noexcept {
     size_t len = 0;
     while (len < sizeof(tag) && tag[len] != '\0') {
         ++len;

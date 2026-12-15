@@ -1,4 +1,5 @@
 #pragma once
+#include "core/utf8.hpp"
 
 #include <array>
 #include <cstddef>
@@ -25,10 +26,10 @@ struct UtfMetrics {
     size_t utf16_units = 0;
 };
 
-inline bool operator==(UtfMetrics a, UtfMetrics b) noexcept {
+constexpr bool operator==(UtfMetrics a, UtfMetrics b) noexcept {
     return a.utf8_chars == b.utf8_chars && a.utf16_units == b.utf16_units;
 }
-inline bool operator!=(UtfMetrics a, UtfMetrics b) noexcept { return !(a == b); }
+constexpr bool operator!=(UtfMetrics a, UtfMetrics b) noexcept { return !(a == b); }
 
 struct VoiceEditAction {
     size_t erase_utf8_chars = 0;
@@ -46,10 +47,41 @@ inline bool operator!=(const VoiceEditAction &a, const VoiceEditAction &b) noexc
 
 // Counts exact Unicode scalar values (UTF-8 codepoints) and UTF-16 code units (BMP = 1, supplementary = 2).
 // Malformed UTF-8 bytes each count as 1 replacement character (1 UTF-8 codepoint, 1 UTF-16 code unit).
-UtfMetrics count_utf_metrics(std::string_view text) noexcept;
+constexpr UtfMetrics count_utf_metrics(std::string_view text) noexcept {
+    UtfMetrics metrics{};
+    for (size_t i = 0; i < text.size();) {
+        const size_t n = utf8_seq_len(text, i);
+        if (n == 0) {
+            ++metrics.utf8_chars;
+            ++metrics.utf16_units;
+            ++i;
+            continue;
+        }
+        ++metrics.utf8_chars;
+        metrics.utf16_units += (n == 4) ? 2 : 1;
+        i += n;
+    }
+    return metrics;
+}
 
 // Stable ASCII name for diagnostics and tests (exhaustive switch over VoiceCommandKind).
-const char *voice_command_name(VoiceCommandKind kind) noexcept;
+constexpr const char *voice_command_name(VoiceCommandKind kind) noexcept {
+    switch (kind) {
+    case VoiceCommandKind::none:
+        return "none";
+    case VoiceCommandKind::new_line:
+        return "new_line";
+    case VoiceCommandKind::new_paragraph:
+        return "new_paragraph";
+    case VoiceCommandKind::scratch_that:
+        return "scratch_that";
+    case VoiceCommandKind::undo_sentence:
+        return "undo_sentence";
+    }
+    return "none";
+}
+
+static_assert(count_utf_metrics("Hi \xF0\x9F\xA6\x8A") == UtfMetrics{4, 5});
 
 // Stateful, single-owner post-processor over committed transcript spans.
 //
@@ -85,6 +117,14 @@ class VoiceCommandProcessor {
         size_t utf16_units = 0;
         bool ends_sentence = false;
         bool on_screen = true;
+
+        void clear() noexcept {
+            text.clear();
+            utf8_chars = 0;
+            utf16_units = 0;
+            ends_sentence = false;
+            on_screen = true;
+        }
     };
 
     CommittedSpan &ring_at(size_t logical_index) noexcept {

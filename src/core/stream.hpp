@@ -177,11 +177,11 @@ class LiveStream {
     Step finish_with(const float *tail, size_t tail_len, const TranscribeSpan &transcribe);
     Step finish_with(const float *tail, size_t tail_len, const Transcribe &transcribe);
 
-    size_t offset() const { return offset_; }
-    Phase phase() const { return phase_; }
-    const Agreement &agreement() const { return agreement_; }
+    size_t offset() const noexcept { return offset_; }
+    Phase phase() const noexcept { return phase_; }
+    const Agreement &agreement() const noexcept { return agreement_; }
     // The transcript held words settle from, in window samples; empty until one aligns and after a long cut.
-    const std::vector<Word> &last_hypothesis() const { return last_words_; }
+    const std::vector<Word> &last_hypothesis() const noexcept { return last_words_; }
     std::string hud_pending() const;
     // The last `max_committed` typed words and the pending words, for the HUD.
     HudSnapshot hud_snapshot(size_t max_committed = 10) const;

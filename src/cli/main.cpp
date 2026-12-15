@@ -103,20 +103,26 @@ struct CohereDownloadPreset {
     const char *default_subdir;
 };
 
-std::optional<CohereDownloadPreset> parse_cohere_download_preset(std::string_view value) {
-    if (value == "cohere")
-        return CohereDownloadPreset{dictate::CohereBundleVariant::full_2b, std::nullopt, "cohere"};
-    if (value == "cohere-q8")
-        return CohereDownloadPreset{dictate::CohereBundleVariant::full_2b, dictate::Precision::q8, "cohere"};
-    if (value == "cohere-q4")
-        return CohereDownloadPreset{dictate::CohereBundleVariant::full_2b, dictate::Precision::q4, "cohere"};
-    if (value == "cohere-nano" || value == "cohere-nano-q4")
-        return CohereDownloadPreset{dictate::CohereBundleVariant::nano, dictate::Precision::q4, "cohere-nano"};
+constexpr std::pair<std::string_view, CohereDownloadPreset> kDownloadPresets[] = {
+    {"cohere", {dictate::CohereBundleVariant::full_2b, std::nullopt, "cohere"}},
+    {"cohere-q8", {dictate::CohereBundleVariant::full_2b, dictate::Precision::q8, "cohere"}},
+    {"cohere-q4", {dictate::CohereBundleVariant::full_2b, dictate::Precision::q4, "cohere"}},
+    {"cohere-nano", {dictate::CohereBundleVariant::nano, dictate::Precision::q4, "cohere-nano"}},
+    {"cohere-nano-q4", {dictate::CohereBundleVariant::nano, dictate::Precision::q4, "cohere-nano"}},
+};
+
+constexpr std::optional<CohereDownloadPreset> parse_cohere_download_preset(std::string_view value) noexcept {
+    for (const auto &[name, preset] : kDownloadPresets) {
+        if (value == name)
+            return preset;
+    }
     return std::nullopt;
 }
 
+static_assert(parse_cohere_download_preset("cohere-nano")->variant == dictate::CohereBundleVariant::nano);
+
 struct Spec {
-    const char *name;
+    std::string_view name;
     Command command;
     unsigned options;
 };
@@ -166,16 +172,16 @@ const char *preferred_cohere_subdir() {
 
 void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
     for (int i = 2; i < argc; ++i) {
-        const std::string arg = argv[i];
+        const std::string_view arg = argv[i];
         const auto allow = [&](Option option) {
             if (!(spec.options & option))
-                throw Usage(arg + " does not apply to '" + spec.name + "'");
+                throw Usage(std::string(arg) + " does not apply to '" + std::string(spec.name) + "'");
         };
         const auto value = [&](Option option) {
             allow(option);
             // An empty value (an unset shell variable, say) must not silently select the default instead.
             if (i + 1 >= argc || !*argv[i + 1])
-                throw Usage(arg + " needs a value");
+                throw Usage(std::string(arg) + " needs a value");
             return std::string(argv[++i]);
         };
         if (arg == "--model") {
@@ -223,9 +229,9 @@ void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
         } else if (arg == "--help" || arg == "-h") {
             throw Usage(usage, true);
         } else if (arg.rfind("-", 0) == 0 || a.command != Command::transcribe) {
-            throw Usage("unexpected argument '" + arg + "'");
+            throw Usage("unexpected argument '" + std::string(arg) + "'");
         } else {
-            a.inputs.push_back(arg);
+            a.inputs.emplace_back(arg);
         }
     }
     if (a.command == Command::transcribe && a.inputs.empty())
@@ -346,20 +352,23 @@ void resolve_default_paths(Args &a, const Spec &spec) {
 Args parse(int argc, char **argv) {
     if (argc < 2)
         throw Usage(usage);
-    if (!std::strcmp(argv[1], "--version") || !std::strcmp(argv[1], "-v")) {
+    const std::string_view cmd_arg = argv[1];
+    if (cmd_arg == "--version" || cmd_arg == "-v") {
         Args a{};
         a.command = Command::version;
         return a;
     }
     const Spec *spec = nullptr;
     for (const auto &s : specs) {
-        if (!std::strcmp(argv[1], s.name))
+        if (cmd_arg == s.name) {
             spec = &s;
+            break;
+        }
     }
-    if (!spec && (!std::strcmp(argv[1], "--help") || !std::strcmp(argv[1], "-h")))
+    if (!spec && (cmd_arg == "--help" || cmd_arg == "-h"))
         throw Usage(usage, true);
     if (!spec)
-        throw Usage("unknown command '" + std::string(argv[1]) + "'\n" + usage);
+        throw Usage("unknown command '" + std::string(cmd_arg) + "'\n" + usage);
 
     Args a{};
     a.command = spec->command;
@@ -523,10 +532,14 @@ int transcribe(const Args &a) {
     // it, and from the warm daemon when the caller did not override backend, precision, model or vocabulary.
     const bool plain = a.inputs.size() == 1 && !a.format && a.output.empty() && a.output_dir.empty() && !a.recursive &&
                        !fs::is_directory(a.inputs.front(), ec);
-    const bool env_override = !env_or("ANE_DICTATE_BACKEND", "").empty() ||
-                              !env_or("ANE_DICTATE_PRECISION", "").empty() ||
-                              !env_or("ANE_DICTATE_MODEL", "").empty() ||
-                              !env_or("ANE_DICTATE_VOCAB", "").empty();
+    bool env_override = false;
+    for (const char *var :
+         {"ANE_DICTATE_BACKEND", "ANE_DICTATE_PRECISION", "ANE_DICTATE_MODEL", "ANE_DICTATE_VOCAB"}) {
+        if (!env_or(var, "").empty()) {
+            env_override = true;
+            break;
+        }
+    }
     const auto mask = *dictate::LanguageMask::parse(lang);
     const bool single_or_auto = lang.find(',') == std::string::npos;
     const bool use_daemon = plain && single_or_auto && !env_override && a.backend_name.empty() &&

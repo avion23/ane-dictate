@@ -100,6 +100,8 @@ class HotkeyFilter {
     static constexpr int64_t kKeyEscape = 0x35;
     static constexpr int64_t kKeyF18 = 0x4F;
     static constexpr uint32_t kCarbonSig = 0x414E4544u; // 'ANED'
+    static constexpr CGEventFlags kRelevantModifiers =
+        kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
 
     enum class EventKind : uint8_t { key_down, key_up, tap_disabled, other };
     enum class Action : uint8_t { pass_through, swallow, swallow_toggle, maybe_cancel, reenable_tap };
@@ -112,12 +114,58 @@ class HotkeyFilter {
     }
 
   public:
-    void reset_swallowed() noexcept { swallowed_mask_ = 0; }
-    uint8_t swallowed_mask() const noexcept { return swallowed_mask_; }
+    constexpr void reset_swallowed() noexcept { swallowed_mask_ = 0; }
+    constexpr uint8_t swallowed_mask() const noexcept { return swallowed_mask_; }
 
-    Action evaluate(EventKind kind, int64_t keycode, uint64_t flags, bool autorepeat, int64_t user_data) noexcept;
-    void mark_swallowed(int64_t keycode) noexcept { swallowed_mask_ |= key_bit(keycode); }
+    constexpr Action evaluate(EventKind kind, int64_t keycode, uint64_t flags, bool autorepeat,
+                              int64_t user_data) noexcept {
+        switch (kind) {
+        case EventKind::tap_disabled:
+            swallowed_mask_ = 0;
+            return Action::reenable_tap;
+        case EventKind::key_up: {
+            if (user_data == int64_t(kCarbonSig))
+                return Action::pass_through;
+            const uint8_t bit = key_bit(keycode);
+            if (bit == 0 || (swallowed_mask_ & bit) == 0)
+                return Action::pass_through;
+            swallowed_mask_ &= static_cast<uint8_t>(~bit);
+            return Action::swallow;
+        }
+        case EventKind::key_down: {
+            if (user_data == int64_t(kCarbonSig))
+                return Action::pass_through;
+            const uint8_t bit = key_bit(keycode);
+            if (autorepeat)
+                return (bit != 0 && (swallowed_mask_ & bit) != 0) ? Action::swallow : Action::pass_through;
+            if (bit != 0)
+                swallowed_mask_ &= static_cast<uint8_t>(~bit);
+            const CGEventFlags masked = CGEventFlags(flags) & kRelevantModifiers;
+            const bool toggle = (keycode == kKeyF18 && masked == 0) ||
+                                (keycode == kKeyD && masked == (kCGEventFlagMaskControl | kCGEventFlagMaskCommand));
+            if (toggle) {
+                swallowed_mask_ |= bit;
+                return Action::swallow_toggle;
+            }
+            if (keycode == kKeyEscape && masked == 0)
+                return Action::maybe_cancel;
+            return Action::pass_through;
+        }
+        case EventKind::other:
+            return Action::pass_through;
+        }
+        return Action::pass_through;
+    }
+
+    constexpr void mark_swallowed(int64_t keycode) noexcept { swallowed_mask_ |= key_bit(keycode); }
 };
+
+static_assert([]() constexpr {
+    HotkeyFilter f;
+    const auto a1 = f.evaluate(HotkeyFilter::EventKind::key_down, HotkeyFilter::kKeyF18, 0, false, 0);
+    const auto a2 = f.evaluate(HotkeyFilter::EventKind::key_up, HotkeyFilter::kKeyF18, 0, false, 0);
+    return a1 == HotkeyFilter::Action::swallow_toggle && a2 == HotkeyFilter::Action::swallow && f.swallowed_mask() == 0;
+}());
 
 // Global hotkey listener on its own CFRunLoop thread plus a zero-permission Carbon RegisterEventHotKey fallback
 // on the Cocoa main loop while Accessibility is not yet granted, so F18 / Ctrl+Cmd+D still start and stop

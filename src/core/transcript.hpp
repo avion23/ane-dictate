@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iosfwd>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,9 +23,42 @@ enum class TranscriptFormat : uint8_t {
 };
 
 // "txt", "srt", "vtt", "json" or "md"; `line` has no name of its own.
-std::optional<TranscriptFormat> parse_transcript_format(std::string_view name);
+constexpr std::optional<TranscriptFormat> parse_transcript_format(std::string_view name) noexcept {
+    if (name == "txt")
+        return TranscriptFormat::txt;
+    if (name == "srt")
+        return TranscriptFormat::srt;
+    if (name == "vtt")
+        return TranscriptFormat::vtt;
+    if (name == "json")
+        return TranscriptFormat::json;
+    if (name == "md")
+        return TranscriptFormat::md;
+    return std::nullopt;
+}
+
 // The file extension of a format, without the dot.
-const char *transcript_extension(TranscriptFormat format);
+constexpr const char *transcript_extension(TranscriptFormat format) {
+    switch (format) {
+    case TranscriptFormat::line:
+    case TranscriptFormat::txt:
+        return "txt";
+    case TranscriptFormat::srt:
+        return "srt";
+    case TranscriptFormat::vtt:
+        return "vtt";
+    case TranscriptFormat::json:
+        return "json";
+    case TranscriptFormat::md:
+        return "md";
+    }
+    throw std::logic_error("unknown transcript format");
+}
+
+static_assert(parse_transcript_format("srt") == TranscriptFormat::srt &&
+              !parse_transcript_format("line").has_value());
+static_assert(std::string_view(transcript_extension(TranscriptFormat::line)) == "txt" &&
+              std::string_view(transcript_extension(TranscriptFormat::vtt)) == "vtt");
 
 // A run of words shown together: one subtitle cue, one JSON segment.
 struct Segment {

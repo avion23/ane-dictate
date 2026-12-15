@@ -83,7 +83,7 @@ NSColor *make_amber_color() { return adaptive_color(1.00, 0.78, 0.28, 0.54, 0.35
 NSColor *make_coral_color() { return adaptive_color(1.00, 0.56, 0.38, 0.72, 0.25, 0.05); }
 
 enum class Certainty : uint8_t { high, medium, low };
-Certainty certainty(float value) {
+constexpr Certainty certainty(float value) noexcept {
     // Written so that NaN counts as low.
     return value >= decided_high ? Certainty::high : value >= decided_low ? Certainty::medium : Certainty::low;
 }
@@ -209,14 +209,19 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         }];
     }
 
+    void set_bars_opacity(float opacity) {
+        for (CALayer *bar : bars)
+            bar.opacity = opacity;
+    }
+
     void reset_bars() {
         env = 0.f;
         idle_phase = 0.f;
         hist = {0.f, 0.f, 0.f};
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        for (size_t i = 0; i < bar_count; ++i)
-            bars[i].bounds = CGRectMake(0, 0, 3.0, bar_min);
+        for (CALayer *bar : bars)
+            bar.bounds = CGRectMake(0, 0, 3.0, bar_min);
         [CATransaction commit];
     }
 
@@ -395,8 +400,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         if (closed.load() || !panel || generation.load() != gen || current_state != HudState::finalizing)
             return;
         icon.hidden = YES;
-        for (size_t i = 0; i < bar_count; ++i)
-            bars[i].opacity = 0.0f; // the spinner takes their place
+        set_bars_opacity(0.0f); // the spinner takes their place
         spinner.hidden = NO;
         [spinner startAnimation:nil];
     }
@@ -438,16 +442,14 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         case HudState::hidden:
             break;
         case HudState::listening:
-            for (size_t i = 0; i < bar_count; ++i)
-                bars[i].opacity = 1.0f;
+            set_bars_opacity(1.0f);
             icon.hidden = YES;
             [spinner stopAnimation:nil];
             spinner.hidden = YES;
             break;
         case HudState::finalizing: {
             // Keep bars softly visible for 100 ms before revealing spinner so fast finishes don't flicker.
-            for (size_t i = 0; i < bar_count; ++i)
-                bars[i].opacity = 0.55f;
+            set_bars_opacity(0.55f);
             icon.hidden = YES;
             auto self = shared_from_this();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -460,8 +462,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         case HudState::committing:
         case HudState::cancelled:
         case HudState::error: {
-            for (size_t i = 0; i < bar_count; ++i)
-                bars[i].opacity = 0.0f;
+            set_bars_opacity(0.0f);
             [spinner stopAnimation:nil];
             spinner.hidden = YES;
             NSString *sym = next == HudState::committing ? @"checkmark.circle.fill"

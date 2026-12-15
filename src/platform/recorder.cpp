@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace dictate {
 namespace {
@@ -24,6 +26,8 @@ constexpr AudioObjectPropertyAddress addr_nominal_rate{
     kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 constexpr AudioObjectPropertyAddress addr_device_alive{
     kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+constexpr AudioObjectPropertyAddress kSystemPropertyAddrs[] = {addr_default_input, addr_service_restarted};
+constexpr AudioObjectPropertyAddress kDevicePropertyAddrs[] = {addr_nominal_rate, addr_device_alive};
 
 void check(OSStatus status, const char *what) {
     if (status != noErr)
@@ -39,20 +43,22 @@ AudioDeviceID current_default_input_device() {
 }
 
 std::string format_route_events(uint32_t bits) {
-    std::string out;
-    const auto add = [&](uint32_t flag, const char *name) {
-        if ((bits & flag) == 0)
-            return;
-        if (!out.empty())
-            out += ',';
-        out += name;
+    constexpr std::pair<uint32_t, std::string_view> kRouteEvents[] = {
+        {Recorder::route_default_device, "default-device"},
+        {Recorder::route_sample_rate, "sample-rate"},
+        {Recorder::route_device_died, "device-disconnected"},
+        {Recorder::route_queue_stopped, "queue-stopped"},
+        {Recorder::route_service_restarted, "coreaudiod-restarted"},
+        {Recorder::route_enqueue_failed, "enqueue-failed"},
     };
-    add(Recorder::route_default_device, "default-device");
-    add(Recorder::route_sample_rate, "sample-rate");
-    add(Recorder::route_device_died, "device-disconnected");
-    add(Recorder::route_queue_stopped, "queue-stopped");
-    add(Recorder::route_service_restarted, "coreaudiod-restarted");
-    add(Recorder::route_enqueue_failed, "enqueue-failed");
+    std::string out;
+    for (const auto &[flag, name] : kRouteEvents) {
+        if ((bits & flag) != 0) {
+            if (!out.empty())
+                out += ',';
+            out.append(name);
+        }
+    }
     return out.empty() ? "unknown" : out;
 }
 
@@ -209,17 +215,16 @@ void Recorder::request_recovery(uint32_t event_bits) noexcept {
 void Recorder::install_system_listeners() {
     if (system_listeners_installed_)
         return;
-    (void)AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr_default_input, &on_system_property, this);
-    (void)AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr_service_restarted, &on_system_property, this);
+    for (const auto &addr : kSystemPropertyAddrs)
+        (void)AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr, &on_system_property, this);
     system_listeners_installed_ = true;
 }
 
 void Recorder::remove_system_listeners() {
     if (!system_listeners_installed_)
         return;
-    (void)AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr_default_input, &on_system_property, this);
-    (void)AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr_service_restarted, &on_system_property,
-                                            this);
+    for (const auto &addr : kSystemPropertyAddrs)
+        (void)AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &addr, &on_system_property, this);
     system_listeners_installed_ = false;
 }
 
@@ -228,16 +233,16 @@ void Recorder::watch_default_device() {
     const AudioDeviceID dev = current_default_input_device();
     if (dev == kAudioObjectUnknown)
         return;
-    (void)AudioObjectAddPropertyListener(dev, &addr_nominal_rate, &on_device_property, this);
-    (void)AudioObjectAddPropertyListener(dev, &addr_device_alive, &on_device_property, this);
+    for (const auto &addr : kDevicePropertyAddrs)
+        (void)AudioObjectAddPropertyListener(dev, &addr, &on_device_property, this);
     watched_device_ = dev;
 }
 
 void Recorder::unwatch_device() {
     if (watched_device_ == kAudioObjectUnknown)
         return;
-    (void)AudioObjectRemovePropertyListener(watched_device_, &addr_nominal_rate, &on_device_property, this);
-    (void)AudioObjectRemovePropertyListener(watched_device_, &addr_device_alive, &on_device_property, this);
+    for (const auto &addr : kDevicePropertyAddrs)
+        (void)AudioObjectRemovePropertyListener(watched_device_, &addr, &on_device_property, this);
     watched_device_ = kAudioObjectUnknown;
 }
 

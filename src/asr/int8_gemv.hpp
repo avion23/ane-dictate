@@ -25,8 +25,9 @@ struct Matrix8View {
     const float *bias = nullptr; // nullptr for bias-free projections
     size_t rows = 0, cols = 0;
 
-    Matrix8View() = default;
-    Matrix8View(const int8_t *w_, const float *scale_, const float *bias_, size_t rows_, size_t cols_) noexcept
+    constexpr Matrix8View() noexcept = default;
+    constexpr Matrix8View(const int8_t *w_, const float *scale_, const float *bias_, size_t rows_,
+                          size_t cols_) noexcept
         : w(w_), scale(scale_), bias(bias_), rows(rows_), cols(cols_) {}
     Matrix8View(const Matrix8 &m) noexcept
         : w(m.w.data()), scale(m.scale.data()), bias(m.bias.empty() ? nullptr : m.bias.data()), rows(m.rows),
@@ -69,7 +70,7 @@ class LaneTeam {
     LaneTeam(LaneTeam &&) = delete;
     LaneTeam &operator=(LaneTeam &&) = delete;
 
-    size_t lanes() const { return n_lanes_; }
+    size_t lanes() const noexcept { return n_lanes_; }
     void parallel_for(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
     // Work-stealing variant where fn(ctx, 0) returns only after 100% of dynamic work items have been claimed;
     // atomically reclaims any preempted worker that has not yet claimed the current generation so XNU P-core

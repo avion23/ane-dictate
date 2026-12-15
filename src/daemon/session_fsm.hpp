@@ -44,70 +44,50 @@ class DaemonSessionFSM {
     uint64_t transitions_ = 0;
     std::optional<SessionEvent> last_event_{};
 
-    static SessionEffects reject(std::string_view error, std::optional<HudState> hud = std::nullopt) {
-        SessionEffects fx{};
-        fx.hud_set = hud;
-        fx.error = error;
-        return fx;
+    static constexpr SessionEffects reject(std::string_view error,
+                                           std::optional<HudState> hud = std::nullopt) noexcept {
+        return {false, false, false, false, false, false, hud, std::nullopt, error};
     }
 
-    void record_transition(SessionState next, SessionEvent event) noexcept {
+    constexpr void record_transition(SessionState next, SessionEvent event) noexcept {
         state_ = next;
         ++transitions_;
-        last_event_ = event;
+        last_event_ = std::optional<SessionEvent>(event);
     }
 
-    SessionEffects abort_to_idle() {
+    constexpr SessionEffects abort_to_idle() noexcept {
         record_transition(SessionState::idle, SessionEvent::abort);
-        SessionEffects fx{};
-        fx.accepted = true;
-        fx.abort_all = true;
-        fx.hud_set = HudState::hidden;
-        fx.hud_session_active = false;
-        return fx;
+        return {true, false, false, false, false, true, HudState::hidden, false, {}};
     }
 
   public:
-    SessionState state() const noexcept { return state_; }
-    uint64_t transitions() const noexcept { return transitions_; }
-    std::optional<SessionEvent> last_event() const noexcept { return last_event_; }
-    bool is_recording() const noexcept { return state_ != SessionState::idle; }
-    bool is_live() const noexcept {
+    constexpr SessionState state() const noexcept { return state_; }
+    constexpr uint64_t transitions() const noexcept { return transitions_; }
+    constexpr std::optional<SessionEvent> last_event() const noexcept { return last_event_; }
+    constexpr bool is_recording() const noexcept { return state_ != SessionState::idle; }
+    constexpr bool is_live() const noexcept {
         return state_ == SessionState::live_active || state_ == SessionState::live_finalizing;
     }
 
-    SessionEffects transition(SessionEvent event) {
+    constexpr SessionEffects transition(SessionEvent event) noexcept {
         switch (state_) {
         case SessionState::idle:
             switch (event) {
-            case SessionEvent::socket_start: {
+            case SessionEvent::socket_start:
                 record_transition(SessionState::socket_recording, event);
-                SessionEffects fx{};
-                fx.accepted = true;
-                fx.start_socket = true;
-                return fx;
-            }
+                return {true, true, false, false, false, false, std::nullopt, std::nullopt, {}};
             case SessionEvent::socket_stop:
                 return reject("not recording");
-            case SessionEvent::live_start: {
+            case SessionEvent::live_start:
                 record_transition(SessionState::live_active, event);
-                SessionEffects fx{};
-                fx.accepted = true;
-                fx.start_live = true;
-                fx.hud_set = HudState::listening;
-                fx.hud_session_active = true;
-                return fx;
-            }
+                return {true, false, false, true, false, false, HudState::listening, true, {}};
             case SessionEvent::live_begin_finalize:
             case SessionEvent::live_cancel:
                 return reject("live dictation is not active");
             case SessionEvent::live_finish_complete:
                 return reject("live dictation is not finalizing");
-            case SessionEvent::abort: {
-                SessionEffects fx{};
-                fx.accepted = true;
-                return fx;
-            }
+            case SessionEvent::abort:
+                return {true, false, false, false, false, false, std::nullopt, std::nullopt, {}};
             }
             break;
 
@@ -115,13 +95,9 @@ class DaemonSessionFSM {
             switch (event) {
             case SessionEvent::socket_start:
                 return reject("already recording");
-            case SessionEvent::socket_stop: {
+            case SessionEvent::socket_stop:
                 record_transition(SessionState::idle, event);
-                SessionEffects fx{};
-                fx.accepted = true;
-                fx.stop_socket = true;
-                return fx;
-            }
+                return {true, false, true, false, false, false, std::nullopt, std::nullopt, {}};
             case SessionEvent::live_start:
                 return reject("Recorder busy", HudState::error);
             case SessionEvent::live_begin_finalize:
@@ -142,25 +118,14 @@ class DaemonSessionFSM {
                 return reject("live dictation is running; stop it with the hotkey");
             case SessionEvent::live_start:
                 return reject("live dictation already active");
-            case SessionEvent::live_begin_finalize: {
+            case SessionEvent::live_begin_finalize:
                 record_transition(SessionState::live_finalizing, event);
-                SessionEffects fx{};
-                fx.accepted = true;
-                fx.stop_live = true;
-                fx.hud_set = HudState::finalizing;
-                return fx;
-            }
+                return {true, false, false, false, true, false, HudState::finalizing, std::nullopt, {}};
             case SessionEvent::live_finish_complete:
                 return reject("live dictation is not finalizing");
-            case SessionEvent::live_cancel: {
+            case SessionEvent::live_cancel:
                 record_transition(SessionState::idle, event);
-                SessionEffects fx{};
-                fx.accepted = true;
-                fx.abort_all = true;
-                fx.hud_set = HudState::cancelled;
-                fx.hud_session_active = false;
-                return fx;
-            }
+                return {true, false, false, false, false, true, HudState::cancelled, false, {}};
             case SessionEvent::abort:
                 return abort_to_idle();
             }
@@ -176,23 +141,12 @@ class DaemonSessionFSM {
                 return reject("live dictation already active");
             case SessionEvent::live_begin_finalize:
                 return reject("live dictation already finalizing");
-            case SessionEvent::live_finish_complete: {
+            case SessionEvent::live_finish_complete:
                 record_transition(SessionState::idle, event);
-                SessionEffects fx{};
-                fx.accepted = true;
-                fx.hud_set = HudState::committing;
-                fx.hud_session_active = false;
-                return fx;
-            }
-            case SessionEvent::live_cancel: {
+                return {true, false, false, false, false, false, HudState::committing, false, {}};
+            case SessionEvent::live_cancel:
                 record_transition(SessionState::idle, event);
-                SessionEffects fx{};
-                fx.accepted = true;
-                fx.abort_all = true;
-                fx.hud_set = HudState::cancelled;
-                fx.hud_session_active = false;
-                return fx;
-            }
+                return {true, false, false, false, false, true, HudState::cancelled, false, {}};
             case SessionEvent::abort:
                 return abort_to_idle();
             }
@@ -201,5 +155,13 @@ class DaemonSessionFSM {
         return reject("invalid session state");
     }
 };
+
+static_assert([]() constexpr {
+    DaemonSessionFSM fsm;
+    const auto s1 = fsm.transition(SessionEvent::live_start);
+    const auto s2 = fsm.transition(SessionEvent::live_begin_finalize);
+    const auto s3 = fsm.transition(SessionEvent::live_finish_complete);
+    return s1.accepted && s2.accepted && s3.accepted && fsm.state() == SessionState::idle && fsm.transitions() == 3;
+}());
 
 } // namespace dictate

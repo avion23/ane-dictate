@@ -343,7 +343,7 @@ template <bool HasBias> void run_lane(void *ctx, size_t /*lane*/) {
 
 // Choose a multiple-of-6 batch block so X_blk + 32 weight rows stay inside the 128 KiB P-core L1D:
 // e.g. cols=1280 -> 48 (60 KiB X + 40 KiB W), cols=768 -> 96 (72 KiB X + 24 KiB W), cols=512 -> 120.
-inline size_t gemm_batch_blk(size_t cols) {
+constexpr size_t gemm_batch_blk(size_t cols) noexcept {
     constexpr size_t l1d_budget = 100u << 10;
     const size_t w_32 = 32u * cols;
     const size_t x_budget = l1d_budget > w_32 ? (l1d_budget - w_32) : size_t(60u << 10);
@@ -351,6 +351,8 @@ inline size_t gemm_batch_blk(size_t cols) {
     const size_t aligned = (raw / 6u) * 6u;
     return std::clamp<size_t>(aligned, 48u, 120u);
 }
+
+static_assert(gemm_batch_blk(3072) == 48 && gemm_batch_blk(1024) >= 48);
 
 template <bool HasBias>
 void run_gemm_rows(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t r_start,
@@ -438,7 +440,7 @@ template <bool HasBias> void run_gemm_lane(void *ctx, size_t /*lane*/) {
 // Balanced 2-row-aligned chunk size for lock-free dynamic stealing: targets >= 3 contiguous chunks per lane
 // (or more when needed to keep chunk <= 512 rows on large vocabularies like 16,384-row lm_head) so chunk counts
 // align cleanly across `lanes` without 6-lane straggler imbalance while matching dot_rows2_r2's 2-row pairing.
-inline size_t stream_chunk_rows(size_t rows, size_t lanes) {
+constexpr size_t stream_chunk_rows(size_t rows, size_t lanes) noexcept {
     const size_t eff = std::max<size_t>(lanes, 1u);
     if (eff == 1u || rows <= 32u)
         return std::max<size_t>(rows, 2u);
@@ -450,7 +452,7 @@ inline size_t stream_chunk_rows(size_t rows, size_t lanes) {
     return std::clamp<size_t>(aligned, min_chunk, size_t(512u));
 }
 
-inline size_t gemm_chunk_rows(size_t rows, size_t batch, size_t lanes) {
+constexpr size_t gemm_chunk_rows(size_t rows, size_t batch, size_t lanes) noexcept {
     return batch <= 12u ? stream_chunk_rows(rows, lanes) : size_t(32);
 }
 
@@ -466,7 +468,7 @@ inline uint64_t read_cntfrq() {
     return f;
 }
 
-inline uint64_t us_to_ticks(uint64_t freq_hz, uint64_t us) {
+constexpr uint64_t us_to_ticks(uint64_t freq_hz, uint64_t us) noexcept {
     const uint64_t eff_freq = freq_hz > 0 ? freq_hz : 24000000ull;
     return (eff_freq * us + 999999ull) / 1000000ull;
 }

@@ -32,7 +32,7 @@ constexpr int conv0_block = 16;
 constexpr int conv0_tile_h2 = 56;
 static_assert(mels == dsp::mel_bands && n_fft == dsp::mel_n_fft && hop == dsp::mel_hop && bins == dsp::mel_bins);
 
-inline size_t align_up_32(size_t n) noexcept { return (n + 31u) & ~size_t(31u); }
+constexpr size_t align_up_32(size_t n) noexcept { return (n + 31u) & ~size_t(31u); }
 
 template <typename Fn> void parallel_stem(size_t lanes, dispatch_queue_t queue, Fn &&fn) {
     if (lanes <= 1) {
@@ -565,23 +565,26 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
 
 // --- Vocabulary, Scratch & Punctuation Helpers ---
 
-int parse_hex_byte(std::string_view piece) noexcept {
+constexpr std::string_view kSentencePieceSpace = "\xE2\x96\x81";
+
+constexpr int parse_hex_byte(std::string_view piece) noexcept {
     if (piece.size() != 6 || piece.substr(0, 3) != "<0x" || piece[5] != '>')
         return -1;
     const int hi = json_hex_nibble(piece[3]), lo = json_hex_nibble(piece[4]);
     return (hi >= 0 && lo >= 0) ? ((hi << 4) | lo) : -1;
 }
 
-std::string decode_vocab_piece(const std::string &piece) {
+static_assert(parse_hex_byte("<0x0A>") == 0x0A && parse_hex_byte("<0xGG>") == -1);
+
+std::string decode_vocab_piece(std::string_view piece) {
     if (const int hex_b = parse_hex_byte(piece); hex_b >= 0)
         return std::string(1, char(uint8_t(hex_b)));
     std::string out;
     out.reserve(piece.size());
     for (size_t i = 0; i < piece.size();) {
-        if (i + 3 <= piece.size() && static_cast<unsigned char>(piece[i]) == 0xE2 &&
-            static_cast<unsigned char>(piece[i + 1]) == 0x96 && static_cast<unsigned char>(piece[i + 2]) == 0x81) {
+        if (piece.compare(i, kSentencePieceSpace.size(), kSentencePieceSpace) == 0) {
             out += ' ';
-            i += 3;
+            i += kSentencePieceSpace.size();
         } else {
             out += piece[i++];
         }
@@ -686,13 +689,15 @@ constexpr bool is_cohere_punct_cp(uint32_t cp) noexcept {
            cp == 0xFF09u || cp == 0xFF0Cu || cp == 0xFF1Au || cp == 0xFF1Bu || cp == 0xFF1Fu;
 }
 
-bool is_punct_only_slice(std::string_view s) noexcept {
+constexpr bool is_punct_only_slice(std::string_view s) noexcept {
     for (size_t pos = 0; pos < s.size();) {
         if (!is_cohere_punct_cp(decode_utf8_advance(s, pos)))
             return false;
     }
     return true;
 }
+
+static_assert(is_punct_only_slice("...\xE2\x80\x9D") && !is_punct_only_slice("a."));
 
 constexpr bool is_word_space_byte(char ch) noexcept {
     return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
@@ -1406,9 +1411,8 @@ std::array<int, 6> CohereVocab::build_prompt(Language language, bool clean, bool
         if (const auto it = control_ids.find(key); it != control_ids.end())
             lang_id = it->second;
     }
-    const char sp_bytes[4] = {char(0xE2), char(0x96), char(0x81), char(0)};
     return {
-        req(std::string(sp_bytes)),
+        req(std::string(kSentencePieceSpace)),
         req("<|startofcontext|>"),
         req("<|startoftranscript|>"),
         req("<|pnc|>"),
@@ -1495,9 +1499,9 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
         if (sid >= 0 && sid < voc.dec_vocab)
             voc.is_special[size_t(sid)] = 1;
     }
-    voc.decoded_bytes.resize(size_t(voc.dec_vocab));
-    for (int idx = 0; idx < voc.dec_vocab; ++idx)
-        voc.decoded_bytes[size_t(idx)] = decode_vocab_piece(voc.raw_pieces[size_t(idx)]);
+    voc.decoded_bytes.reserve(voc.raw_pieces.size());
+    for (const std::string &piece : voc.raw_pieces)
+        voc.decoded_bytes.push_back(decode_vocab_piece(piece));
     (void)voc.build_prompt(Language::detect, true, true);
     return voc;
 }
@@ -1712,12 +1716,14 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     session.precompute_cross_kv(enc_row);
 
     // 2. Batched causal prompt (+ optional self-speculative draft) prefill & greedy verification.
-    for (int p = 0; p < prompt_len; ++p) {
-        sc.history.push_back(prompt[size_t(p)]);
-        lookup_embedding(prompt[size_t(p)], sc.pf_x.data() + size_t(p) * size_t(session.d_dec));
+    float *pf_dst = sc.pf_x.data();
+    for (const int tok : prompt) {
+        sc.history.push_back(tok);
+        lookup_embedding(tok, pf_dst);
+        pf_dst += session.d_dec;
     }
-    for (int d = 0; d < draft_len; ++d)
-        lookup_embedding(draft_ids[d], sc.pf_x.data() + size_t(prompt_len + d) * size_t(session.d_dec));
+    for (int d = 0; d < draft_len; ++d, pf_dst += session.d_dec)
+        lookup_embedding(draft_ids[d], pf_dst);
 
     bool done = session.step_span(/*base_pos=*/0, /*span_len=*/prompt_len + draft_len, /*out_offset=*/prompt_len - 1,
                                   draft_ids, draft_len);

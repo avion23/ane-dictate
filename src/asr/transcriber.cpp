@@ -49,13 +49,13 @@ std::vector<PieceT> plan_pieces(const float *samples, size_t n, size_t limit) {
     return plan;
 }
 
-size_t span_midpoint(size_t start_sample, size_t end_sample) {
+constexpr size_t span_midpoint(size_t start_sample, size_t end_sample) noexcept {
     return end_sample > start_sample ? start_sample + (end_sample - start_sample) / 2 : start_sample;
 }
 
-size_t midpoint(const Word &w) { return span_midpoint(w.start_sample, w.end_sample); }
+inline size_t midpoint(const Word &w) noexcept { return span_midpoint(w.start_sample, w.end_sample); }
 
-size_t scalar_weight(std::string_view text) { return count_utf_metrics(text).utf8_chars + 1; }
+constexpr size_t scalar_weight(std::string_view text) noexcept { return count_utf_metrics(text).utf8_chars + 1; }
 
 // Distributes timestamps across words[begin..end) proportionally by Unicode scalar count over [lo, hi).
 void distribute_by_scalars(std::vector<Word> &words, size_t begin, size_t end, size_t lo, size_t hi) {
@@ -79,7 +79,7 @@ struct DpCell {
     uint64_t qual = 0; // aggregate quantized confidence (maximized)
 };
 
-bool dp_better(const DpCell &a, const DpCell &b) {
+constexpr bool dp_better(const DpCell &a, const DpCell &b) noexcept {
     if (a.mass != b.mass)
         return a.mass > b.mass;
     if (a.dist != b.dist)
@@ -97,8 +97,8 @@ bool has_lexical_content(std::string_view s) {
     return !same_word(s, "");
 }
 
-bool spans_correspond(size_t a_start, size_t a_end, size_t b_start, size_t b_end, size_t seam, size_t max_drift,
-                      size_t &out_dist) {
+constexpr bool spans_correspond(size_t a_start, size_t a_end, size_t b_start, size_t b_end, size_t seam,
+                                size_t max_drift, size_t &out_dist) noexcept {
     const size_t mid_a = span_midpoint(a_start, a_end), mid_b = span_midpoint(b_start, b_end);
     const bool disjoint = a_start >= b_end || b_start >= a_end;
     const size_t mid_diff = mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a;

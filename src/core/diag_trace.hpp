@@ -127,7 +127,7 @@ constexpr size_t diag_log2_pow2(size_t v) noexcept {
     return shift;
 }
 
-inline uint64_t pack_8_bytes(const char *p) noexcept DICTATE_NONBLOCKING {
+constexpr uint64_t pack_8_bytes(const char *p) noexcept DICTATE_NONBLOCKING {
     uint64_t w = 0;
     for (size_t i = 0; i < 8; ++i) {
         w |= static_cast<uint64_t>(static_cast<uint8_t>(p[i])) << (i * 8u);
@@ -135,13 +135,13 @@ inline uint64_t pack_8_bytes(const char *p) noexcept DICTATE_NONBLOCKING {
     return w;
 }
 
-inline void unpack_8_bytes(uint64_t w, char *p) noexcept DICTATE_NONBLOCKING {
+constexpr void unpack_8_bytes(uint64_t w, char *p) noexcept DICTATE_NONBLOCKING {
     for (size_t i = 0; i < 8; ++i) {
         p[i] = static_cast<char>(static_cast<uint8_t>((w >> (i * 8u)) & 0xFFu));
     }
 }
 
-inline void pack_diag_event(const DiagEvent &ev, uint64_t (&words)[kDiagPayloadWords]) noexcept DICTATE_NONBLOCKING {
+constexpr void pack_diag_event(const DiagEvent &ev, uint64_t (&words)[kDiagPayloadWords]) noexcept DICTATE_NONBLOCKING {
     words[0] = ev.timestamp_us;
     words[1] = static_cast<uint64_t>(ev.seq) | (static_cast<uint64_t>(static_cast<uint8_t>(ev.kind)) << 32u) |
                (static_cast<uint64_t>(ev.flags) << 40u) |
@@ -154,7 +154,7 @@ inline void pack_diag_event(const DiagEvent &ev, uint64_t (&words)[kDiagPayloadW
     words[6] = pack_8_bytes(ev.tag + 24);
 }
 
-inline DiagEvent unpack_diag_event(const uint64_t (&words)[kDiagPayloadWords]) noexcept DICTATE_NONBLOCKING {
+constexpr DiagEvent unpack_diag_event(const uint64_t (&words)[kDiagPayloadWords]) noexcept DICTATE_NONBLOCKING {
     DiagEvent ev{};
     ev.timestamp_us = words[0];
     ev.seq = static_cast<uint32_t>(words[1] & 0xFFFFFFFFu);

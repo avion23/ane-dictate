@@ -25,13 +25,30 @@ namespace fs = std::filesystem;
 constexpr std::string_view audio_extensions[] = {"wav", "wave", "aif", "aiff", "aifc", "caf", "m4a", "m4b",
                                                  "mp4", "aac",  "mp3", "flac", "amr",  "3gp", "au"};
 
-bool is_audio_name(const fs::path &path) {
-    std::string ext = path.extension().string();
-    if (ext.size() < 2)
+constexpr char fold_ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+constexpr bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size())
         return false;
-    ext.erase(0, 1);
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    return std::find(std::begin(audio_extensions), std::end(audio_extensions), ext) != std::end(audio_extensions);
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (fold_ascii_lower(a[i]) != fold_ascii_lower(b[i]))
+            return false;
+    }
+    return true;
+}
+
+bool is_audio_name(const fs::path &path) {
+    const std::string ext_str = path.extension().string();
+    if (ext_str.size() < 2)
+        return false;
+    const std::string_view ext = std::string_view(ext_str).substr(1);
+    for (const std::string_view known : audio_extensions) {
+        if (equals_ascii_ci(ext, known))
+            return true;
+    }
+    return false;
 }
 
 bool is_hidden_name(const fs::path &path) {

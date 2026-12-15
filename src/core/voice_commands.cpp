@@ -1,5 +1,6 @@
 #include "core/voice_commands.hpp"
-#include "core/utf8.hpp"
+
+#include <utility>
 
 namespace dictate {
 namespace {
@@ -31,7 +32,7 @@ constexpr bool is_closing_wrapper_cp(uint32_t cp) noexcept {
            cp == 0x300Bu || cp == 0x300Du || cp == 0x300Fu || cp == 0x3011u || cp == 0xFF09u;
 }
 
-std::string_view trim_ascii_whitespace(std::string_view sv) noexcept {
+constexpr std::string_view trim_ascii_whitespace(std::string_view sv) noexcept {
     while (!sv.empty() && is_ascii_space(sv.front()))
         sv.remove_prefix(1);
     while (!sv.empty() && is_ascii_space(sv.back()))
@@ -39,14 +40,14 @@ std::string_view trim_ascii_whitespace(std::string_view sv) noexcept {
     return sv;
 }
 
-std::string_view trim_leading_horizontal_space(std::string_view sv) noexcept {
+constexpr std::string_view trim_leading_horizontal_space(std::string_view sv) noexcept {
     while (!sv.empty() && is_horizontal_space(sv.front()))
         sv.remove_prefix(1);
     return sv;
 }
 
 // True when a span is pure trailing punctuation glued by LiveStream::Agreement::open_tail (e.g. ".", "!", ".\"").
-bool is_open_tail_punct_glue(std::string_view text) noexcept {
+constexpr bool is_open_tail_punct_glue(std::string_view text) noexcept {
     if (text.empty() || is_ascii_space(text.front()))
         return false;
     for (size_t at = 0; at < text.size();) {
@@ -61,8 +62,8 @@ bool is_open_tail_punct_glue(std::string_view text) noexcept {
     return true;
 }
 
-bool has_non_whitespace(std::string_view sv) noexcept {
-    for (char c : sv) {
+constexpr bool has_non_whitespace(std::string_view sv) noexcept {
+    for (const char c : sv) {
         if (!is_ascii_space(c))
             return true;
     }
@@ -71,7 +72,7 @@ bool has_non_whitespace(std::string_view sv) noexcept {
 
 // Detects dot-separated abbreviations like "e.g.", "i.e.", "z.B.", "u.a." so they are not treated as
 // sentence boundaries before a following word. Ellipses ("...") are NOT abbreviations.
-bool is_abbreviation_dot(std::string_view text, size_t dot_pos) noexcept {
+constexpr bool is_abbreviation_dot(std::string_view text, size_t dot_pos) noexcept {
     if (dot_pos == 0 || text[dot_pos] != '.')
         return false;
     // Consecutive dots ("...") end a clause rather than forming an abbreviation.
@@ -92,7 +93,7 @@ bool is_abbreviation_dot(std::string_view text, size_t dot_pos) noexcept {
 
 // Returns true if `text` ends at a sentence or line boundary (ignoring trailing horizontal spaces and
 // closing quotes/brackets behind '.', '!', '?').
-bool ends_at_sentence_boundary(std::string_view text) noexcept {
+constexpr bool ends_at_sentence_boundary(std::string_view text) noexcept {
     while (!text.empty() && is_horizontal_space(text.back()))
         text.remove_suffix(1);
     if (text.empty())
@@ -112,7 +113,7 @@ bool ends_at_sentence_boundary(std::string_view text) noexcept {
     return true;
 }
 
-bool is_mid_clause_tail(std::string_view text) noexcept {
+constexpr bool is_mid_clause_tail(std::string_view text) noexcept {
     while (!text.empty() && is_horizontal_space(text.back()))
         text.remove_suffix(1);
     if (text.empty())
@@ -122,7 +123,7 @@ bool is_mid_clause_tail(std::string_view text) noexcept {
     return cp == ',' || cp == ';' || cp == ':' || cp == '-' || cp == 0x2013u || cp == 0x2014u;
 }
 
-bool clause_trailing_punct(std::string_view clause, bool &has_comma) noexcept {
+constexpr bool clause_trailing_punct(std::string_view clause, bool &has_comma) noexcept {
     has_comma = false;
     while (!clause.empty() && is_ascii_space(clause.back()))
         clause.remove_suffix(1);
@@ -137,7 +138,7 @@ bool clause_trailing_punct(std::string_view clause, bool &has_comma) noexcept {
     return false;
 }
 
-bool first_alpha_is_lower(std::string_view clause) noexcept {
+constexpr bool first_alpha_is_lower(std::string_view clause) noexcept {
     clause = trim_leading_horizontal_space(clause);
     if (clause.empty())
         return false;
@@ -148,7 +149,7 @@ bool first_alpha_is_lower(std::string_view clause) noexcept {
 
 // Advances `pos` across the next sentence-delimited clause in `text`.
 // Concatenating all clauses returned until `pos == text.size()` reproduces `text` verbatim.
-std::string_view next_clause(std::string_view text, size_t &pos) noexcept {
+constexpr std::string_view next_clause(std::string_view text, size_t &pos) noexcept {
     const size_t start = pos;
     for (size_t i = start; i < text.size();) {
         const char c = text[i];
@@ -185,7 +186,7 @@ std::string_view next_clause(std::string_view text, size_t &pos) noexcept {
 
 // Finds the rightmost internal sentence/line boundary `pos` (0 < pos < text.size()) such that
 // `text.substr(pos)` contains at least one non-whitespace character. Returns std::string_view::npos if none.
-size_t find_last_internal_sentence_boundary(std::string_view text) noexcept {
+constexpr size_t find_last_internal_sentence_boundary(std::string_view text) noexcept {
     size_t best = std::string_view::npos;
     size_t pos = 0;
     while (pos < text.size()) {
@@ -200,7 +201,7 @@ size_t find_last_internal_sentence_boundary(std::string_view text) noexcept {
 // "letzten satz löschen" is 21 UTF-8 bytes). Folds ASCII A-Z, German NFC/NFD umlauts (ÄÖÜ -> äöü),
 // and ẞ -> ß, strips at most one trailing '.', ',' or '!', and collapses internal ASCII whitespace to
 // single spaces. Returns false if the candidate cannot match any command (too long or empty).
-bool normalize_command_candidate(std::string_view raw, char (&out)[32], size_t &out_len) noexcept {
+constexpr bool normalize_command_candidate(std::string_view raw, char (&out)[32], size_t &out_len) noexcept {
     std::string_view sv = trim_ascii_whitespace(raw);
     if (sv.empty())
         return false;
@@ -309,26 +310,38 @@ bool normalize_command_candidate(std::string_view raw, char (&out)[32], size_t &
     return out_len > 0;
 }
 
-VoiceCommandKind match_standalone_command(std::string_view clause) noexcept {
-    char buf[32];
+constexpr std::pair<std::string_view, VoiceCommandKind> kCommandTable[] = {
+    {"new line", VoiceCommandKind::new_line},
+    {"neue zeile", VoiceCommandKind::new_line},
+    {"new paragraph", VoiceCommandKind::new_paragraph},
+    {"neuer absatz", VoiceCommandKind::new_paragraph},
+    {"scratch that", VoiceCommandKind::scratch_that},
+    {"l\xc3\xb6sch das", VoiceCommandKind::scratch_that},
+    {"r\xc3\xbc" "ckg\xc3\xa4ngig", VoiceCommandKind::scratch_that},
+    {"streich das", VoiceCommandKind::scratch_that},
+    {"delete last sentence", VoiceCommandKind::undo_sentence},
+    {"letzten satz l\xc3\xb6schen", VoiceCommandKind::undo_sentence},
+};
+
+constexpr VoiceCommandKind match_standalone_command(std::string_view clause) noexcept {
+    char buf[32]{};
     size_t len = 0;
     if (!normalize_command_candidate(clause, buf, len))
         return VoiceCommandKind::none;
 
     const std::string_view norm(buf, len);
-    if (norm == "new line" || norm == "neue zeile")
-        return VoiceCommandKind::new_line;
-    if (norm == "new paragraph" || norm == "neuer absatz")
-        return VoiceCommandKind::new_paragraph;
-    if (norm == "scratch that" || norm == "l\xc3\xb6sch das" || norm == "r\xc3\xbc" "ckg\xc3\xa4ngig" ||
-        norm == "streich das")
-        return VoiceCommandKind::scratch_that;
-    if (norm == "delete last sentence" || norm == "letzten satz l\xc3\xb6schen")
-        return VoiceCommandKind::undo_sentence;
+    for (const auto &[phrase, kind] : kCommandTable) {
+        if (norm == phrase)
+            return kind;
+    }
     return VoiceCommandKind::none;
 }
 
-bool contains_any_command_clause(std::string_view text) noexcept {
+static_assert(match_standalone_command("  Neue Zeile! ") == VoiceCommandKind::new_line);
+static_assert(match_standalone_command("LETZTEN SATZ L\xC3\x96SCHEN.") == VoiceCommandKind::undo_sentence);
+static_assert(match_standalone_command("Scratch that?") == VoiceCommandKind::none);
+
+constexpr bool contains_any_command_clause(std::string_view text) noexcept {
     size_t pos = 0;
     while (pos < text.size()) {
         const std::string_view clause = next_clause(text, pos);
@@ -352,48 +365,9 @@ void record_erased_span(VoiceEditAction &action, std::string_view text, UtfMetri
 
 } // namespace
 
-UtfMetrics count_utf_metrics(std::string_view text) noexcept {
-    UtfMetrics metrics{};
-    for (size_t i = 0; i < text.size();) {
-        const size_t n = utf8_seq_len(text, i);
-        if (n == 0) {
-            // Invalid byte counts as one U+FFFD replacement scalar (1 UTF-8 char, 1 UTF-16 code unit).
-            ++metrics.utf8_chars;
-            ++metrics.utf16_units;
-            ++i;
-            continue;
-        }
-        ++metrics.utf8_chars;
-        metrics.utf16_units += (n == 4) ? 2 : 1;
-        i += n;
-    }
-    return metrics;
-}
-
-const char *voice_command_name(VoiceCommandKind kind) noexcept {
-    switch (kind) {
-    case VoiceCommandKind::none:
-        return "none";
-    case VoiceCommandKind::new_line:
-        return "new_line";
-    case VoiceCommandKind::new_paragraph:
-        return "new_paragraph";
-    case VoiceCommandKind::scratch_that:
-        return "scratch_that";
-    case VoiceCommandKind::undo_sentence:
-        return "undo_sentence";
-    }
-    return "none";
-}
-
 void VoiceCommandProcessor::reset() noexcept {
-    for (auto &slot : ring_) {
-        slot.text.clear();
-        slot.utf8_chars = 0;
-        slot.utf16_units = 0;
-        slot.ends_sentence = false;
-        slot.on_screen = true;
-    }
+    for (CommittedSpan &slot : ring_)
+        slot.clear();
     head_ = 0;
     count_ = 0;
     trim_next_prose_space_ = false;
@@ -425,12 +399,7 @@ void VoiceCommandProcessor::push_span(std::string text, bool on_screen) {
 void VoiceCommandProcessor::pop_span() noexcept {
     if (count_ == 0)
         return;
-    CommittedSpan &top = ring_at(count_ - 1);
-    top.text.clear();
-    top.utf8_chars = 0;
-    top.utf16_units = 0;
-    top.ends_sentence = false;
-    top.on_screen = true;
+    ring_at(count_ - 1).clear();
     --count_;
     if (count_ == 0)
         head_ = 0;

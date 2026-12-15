@@ -364,11 +364,11 @@ void fetch_https_file(const std::string &url, const fs::path &part, bool resumab
     }
 }
 
-bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+constexpr bool ends_with(std::string_view s, std::string_view suffix) noexcept {
     return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
 }
 
-bool is_safe_revision(std::string_view rev) noexcept {
+constexpr bool is_safe_revision(std::string_view rev) noexcept {
     if (rev.empty() || rev == "." || rev == "..")
         return false;
     for (const char ch : rev) {
@@ -378,6 +378,8 @@ bool is_safe_revision(std::string_view rev) noexcept {
     }
     return true;
 }
+
+static_assert(is_safe_revision(cohere_ane_revision) && !is_safe_revision("../evil"));
 
 // Rejects any symlink along `rel_path` strictly inside `root` (does not inspect ancestors above `root`, such as /var).
 bool has_symlink_under_root(const fs::path &root, std::string_view rel_path) {

@@ -22,6 +22,12 @@ void expect(const std::string &got, const std::string &want, const char *what) {
     ++failures;
 }
 void expect(size_t got, size_t want, const char *what) { expect(std::to_string(got), std::to_string(want), what); }
+void expect_true(bool ok, const char *what) {
+    if (ok)
+        return;
+    std::fprintf(stderr, "FAIL %s\n", what);
+    ++failures;
+}
 
 constexpr size_t ms = sample_rate / 1000;
 
@@ -200,13 +206,25 @@ int main() {
                : "nan",
            "zero", "json: a NaN confidence is written as 0");
 
-    expect(parse_transcript_format("srt") == TranscriptFormat::srt && parse_transcript_format("md") == TranscriptFormat::md &&
-                   parse_transcript_format("json") == TranscriptFormat::json && parse_transcript_format("vtt") == TranscriptFormat::vtt &&
-                   parse_transcript_format("txt") == TranscriptFormat::txt && !parse_transcript_format("line") &&
-                   !parse_transcript_format("docx") && !parse_transcript_format("")
-               ? "parsed"
-               : "other",
-           "parsed", "parse_transcript_format: the five formats and nothing else");
+    static_assert(parse_transcript_format("srt") == TranscriptFormat::srt &&
+                  parse_transcript_format("md") == TranscriptFormat::md &&
+                  parse_transcript_format("json") == TranscriptFormat::json &&
+                  parse_transcript_format("vtt") == TranscriptFormat::vtt &&
+                  parse_transcript_format("txt") == TranscriptFormat::txt && !parse_transcript_format("line") &&
+                  !parse_transcript_format("docx") && !parse_transcript_format(""));
+    {
+        const std::pair<std::string_view, std::optional<TranscriptFormat>> cases[] = {
+            {"srt", TranscriptFormat::srt},   {"md", TranscriptFormat::md}, {"json", TranscriptFormat::json},
+            {"vtt", TranscriptFormat::vtt},   {"txt", TranscriptFormat::txt}, {"line", std::nullopt},
+            {"docx", std::nullopt},           {"", std::nullopt},
+        };
+        bool all_ok = true;
+        for (const auto &[name, want] : cases) {
+            const std::string runtime_name(name);
+            all_ok = all_ok && (parse_transcript_format(runtime_name) == want);
+        }
+        expect_true(all_ok, "parse_transcript_format: the five formats and nothing else");
+    }
     expect(std::string(transcript_extension(TranscriptFormat::line)) + transcript_extension(TranscriptFormat::vtt), "txtvtt",
            "transcript_extension");
 

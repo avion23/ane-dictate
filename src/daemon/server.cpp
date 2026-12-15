@@ -55,7 +55,7 @@ constexpr size_t max_untyped_live_bytes = 16384;
 static_assert(stream_rate == audio::sample_rate && window_limit < max_piece_samples);
 
 // Splits "WORD rest" at the first space.
-std::pair<std::string_view, std::string_view> head(std::string_view s) {
+constexpr std::pair<std::string_view, std::string_view> head(std::string_view s) noexcept {
     const auto space = s.find(' ');
     if (space == std::string_view::npos)
         return {s, {}};
@@ -76,7 +76,7 @@ constexpr int32_t clamp_i32(size_t v) noexcept {
     return v > kMax ? std::numeric_limits<int32_t>::max() : static_cast<int32_t>(v);
 }
 
-int32_t clamp_ms_i32(double ms) noexcept {
+constexpr int32_t clamp_ms_i32(double ms) noexcept {
     if (!(ms > 0.0))
         return 0;
     if (ms >= double(std::numeric_limits<int32_t>::max()))
@@ -84,7 +84,7 @@ int32_t clamp_ms_i32(double ms) noexcept {
     return static_cast<int32_t>(ms + 0.5);
 }
 
-std::string_view pass_diag_tag(LiveStream::Pass pass) noexcept {
+constexpr std::string_view pass_diag_tag(LiveStream::Pass pass) noexcept {
     switch (pass) {
     case LiveStream::Pass::tick:
         return "tick";
@@ -1017,12 +1017,12 @@ void run_reactor_loop(int events_fd, int listener_fd, Daemon &daemon,
     };
     if (on_ready)
         on_ready(events_fd, shutdown_event_ident);
-    struct kevent batch[16];
+    std::array<struct kevent, 16> batch{};
     for (;;) {
         flush_completions();
         struct timespec ts {};
         const struct timespec *timeout = reactor.next_timeout(ts);
-        const int n = kevent(events_fd, nullptr, 0, batch, 16, timeout);
+        const int n = kevent(events_fd, nullptr, 0, batch.data(), int(batch.size()), timeout);
         if (n < 0 && errno == EINTR) {
             flush_completions();
             reactor.expire_timed_out();

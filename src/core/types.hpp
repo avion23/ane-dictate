@@ -14,14 +14,14 @@
 namespace dictate {
 using Clock = std::chrono::steady_clock;
 
-inline double ms_between(Clock::time_point a, Clock::time_point b) {
+constexpr double ms_between(Clock::time_point a, Clock::time_point b) noexcept {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
-inline double ms_since(Clock::time_point t) { return ms_between(t, Clock::now()); }
+inline double ms_since(Clock::time_point t) noexcept { return ms_between(t, Clock::now()); }
 
 // Clamps (deadline - now) to [0, 24h] so steady_clock::time_point::max() never overflows int64_t nanosecond casts.
-inline Clock::duration clamp_wait_duration(Clock::time_point now, Clock::time_point deadline) noexcept {
+constexpr Clock::duration clamp_wait_duration(Clock::time_point now, Clock::time_point deadline) noexcept {
     if (deadline <= now)
         return Clock::duration::zero();
     constexpr auto max_slice = std::chrono::hours(24);
@@ -29,7 +29,7 @@ inline Clock::duration clamp_wait_duration(Clock::time_point now, Clock::time_po
     return rem > max_slice ? max_slice : rem;
 }
 
-inline struct timespec clamp_deadline_to_timespec(Clock::time_point now, Clock::time_point deadline) noexcept {
+constexpr struct timespec clamp_deadline_to_timespec(Clock::time_point now, Clock::time_point deadline) noexcept {
     struct timespec ts {};
     const auto rem = clamp_wait_duration(now, deadline);
     if (rem > Clock::duration::zero()) {
@@ -40,7 +40,7 @@ inline struct timespec clamp_deadline_to_timespec(Clock::time_point now, Clock::
     return ts;
 }
 
-inline std::string_view trim(std::string_view s) {
+constexpr std::string_view trim(std::string_view s) noexcept {
     const auto first = s.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos)
         return {};
@@ -74,7 +74,7 @@ struct Word {
     float margin = 1.f;
 };
 
-inline std::optional<Backend> parse_backend(std::string_view name) {
+constexpr std::optional<Backend> parse_backend(std::string_view name) noexcept {
     if (name == "cohere-coreml" || name == "cohere")
         return Backend::cohere_coreml;
     return std::nullopt;
@@ -92,7 +92,7 @@ constexpr const char *precision_name(Precision p) noexcept {
 
 inline std::string coreml_subdir_name(Precision p) { return std::string("coreml_") + precision_name(p); }
 
-inline std::optional<Precision> parse_precision(std::string_view name) {
+constexpr std::optional<Precision> parse_precision(std::string_view name) noexcept {
     if (name == "q8")
         return Precision::q8;
     if (name == "q4")
@@ -100,7 +100,7 @@ inline std::optional<Precision> parse_precision(std::string_view name) {
     return std::nullopt;
 }
 
-inline std::optional<Language> parse_language(std::string_view code) {
+constexpr std::optional<Language> parse_language(std::string_view code) noexcept {
     code = trim(code);
     if (code == "auto")
         return Language::detect;
@@ -156,7 +156,7 @@ struct LanguageMask {
     constexpr bool operator!=(LanguageMask other) const { return bits != other.bits; }
 
     // Parses "auto" or a comma-separated list of supported codes ("de", "en,de,es,pt,ja", "de_DE,en_US").
-    static std::optional<LanguageMask> parse(std::string_view spec) {
+    static constexpr std::optional<LanguageMask> parse(std::string_view spec) noexcept {
         spec = trim(spec);
         if (spec.empty())
             return std::nullopt;
@@ -165,7 +165,8 @@ struct LanguageMask {
         uint32_t acc = 0;
         for (size_t at = 0; at <= spec.size();) {
             const size_t comma = spec.find(',', at);
-            const std::string_view part = trim(spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at));
+            const std::string_view part =
+                trim(spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at));
             if (part.empty())
                 return std::nullopt;
             const auto lang = parse_language(part);
@@ -180,13 +181,14 @@ struct LanguageMask {
     }
 
     // Parses spec strictly when valid, or salvages recognized ISO 639-1 subtags from mixed comma-separated FFI inputs.
-    static std::optional<LanguageMask> parse_lenient(std::string_view spec) {
+    static constexpr std::optional<LanguageMask> parse_lenient(std::string_view spec) noexcept {
         if (const auto exact = parse(spec))
             return exact;
         uint32_t acc = 0;
         for (size_t at = 0; at <= spec.size();) {
             const size_t comma = spec.find(',', at);
-            const std::string_view part = spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at);
+            const std::string_view part =
+                spec.substr(at, comma == std::string_view::npos ? spec.size() - at : comma - at);
             if (const auto lang = parse_language(part); lang && *lang != Language::detect)
                 acc |= from_language(*lang).bits;
             if (comma == std::string_view::npos)
@@ -196,4 +198,12 @@ struct LanguageMask {
         return acc ? std::optional<LanguageMask>(LanguageMask{acc}) : std::nullopt;
     }
 };
+
+static_assert(trim("  hello \n") == "hello");
+static_assert(parse_backend("cohere") == Backend::cohere_coreml && !parse_backend("invalid").has_value());
+static_assert(parse_precision("q8") == Precision::q8 && parse_precision("q4") == Precision::q4);
+static_assert(parse_language("de_DE") == Language::de && parse_language("auto") == Language::detect);
+static_assert(LanguageMask::parse("en, de")->contains(Language::en) &&
+              LanguageMask::parse("en, de")->contains(Language::de));
+static_assert(LanguageMask::parse_lenient("xx,es-419")->single_language() == Language::es);
 } // namespace dictate

@@ -28,8 +28,6 @@ constexpr CGKeyCode key_d = CGKeyCode(HotkeyFilter::kKeyD);
 constexpr CGKeyCode key_f18 = CGKeyCode(HotkeyFilter::kKeyF18);
 constexpr UInt32 carbon_sig = HotkeyFilter::kCarbonSig;
 constexpr size_t max_units = 20; // UTF-16 code units per synthetic key event
-constexpr CGEventFlags modifiers =
-    kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
 constexpr CGEventFlags shortcut_modifiers =
     kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
 
@@ -170,7 +168,7 @@ std::string lowercase_basename_for_pid(pid_t pid) {
     return lower;
 }
 
-bool is_terminal_pty_executable(std::string_view lower_name) noexcept {
+constexpr bool is_terminal_pty_executable(std::string_view lower_name) noexcept {
     // Terminal emulators drive a PTY via key events; mutating AXSelectedText either fails or bypasses PTY stdin.
     constexpr std::string_view kTerminals[] = {
         "terminal", "iterm2", "iterm", "ghostty", "alacritty", "kitty",
@@ -392,46 +390,6 @@ std::string format_accessibility_status(bool process_trusted, const std::optiona
     ctx.daemon_status = daemon_status;
     ctx.cli_binary_path = std::string(binary_path);
     return format_doctor_accessibility_status(ctx);
-}
-
-HotkeyFilter::Action HotkeyFilter::evaluate(EventKind kind, int64_t keycode, uint64_t flags, bool autorepeat,
-                                            int64_t user_data) noexcept {
-    switch (kind) {
-    case EventKind::tap_disabled:
-        swallowed_mask_ = 0;
-        return Action::reenable_tap;
-    case EventKind::key_up: {
-        if (user_data == int64_t(kCarbonSig))
-            return Action::pass_through;
-        const uint8_t bit = key_bit(keycode);
-        if (bit == 0 || (swallowed_mask_ & bit) == 0)
-            return Action::pass_through;
-        swallowed_mask_ &= static_cast<uint8_t>(~bit);
-        return Action::swallow;
-    }
-    case EventKind::key_down: {
-        if (user_data == int64_t(kCarbonSig))
-            return Action::pass_through;
-        const uint8_t bit = key_bit(keycode);
-        if (autorepeat)
-            return (bit != 0 && (swallowed_mask_ & bit) != 0) ? Action::swallow : Action::pass_through;
-        if (bit != 0)
-            swallowed_mask_ &= static_cast<uint8_t>(~bit);
-        const CGEventFlags masked = CGEventFlags(flags) & modifiers;
-        const bool toggle = (keycode == kKeyF18 && masked == 0) ||
-                            (keycode == kKeyD && masked == (kCGEventFlagMaskControl | kCGEventFlagMaskCommand));
-        if (toggle) {
-            swallowed_mask_ |= bit;
-            return Action::swallow_toggle;
-        }
-        if (keycode == kKeyEscape && masked == 0)
-            return Action::maybe_cancel;
-        return Action::pass_through;
-    }
-    case EventKind::other:
-        return Action::pass_through;
-    }
-    return Action::pass_through;
 }
 
 bool try_ax_edit_surface(const AxTextSurface &surface, size_t erase_clusters, std::string_view utf8) {

@@ -52,10 +52,44 @@ struct BundleManifest {
 
 // Returns true iff `rel` is a safe bundle-relative POSIX file path (no traversal, no absolute/backslash/control chars,
 // and not "bundle_manifest.json").
-bool is_safe_manifest_rel_path(std::string_view rel) noexcept;
+constexpr bool is_safe_manifest_rel_path(std::string_view rel) noexcept {
+    if (rel.empty() || rel == "bundle_manifest.json")
+        return false;
+    if (rel.front() == '/' || rel.back() == '/')
+        return false;
+    size_t seg_start = 0;
+    for (size_t idx = 0; idx <= rel.size(); ++idx) {
+        if (idx < rel.size()) {
+            const unsigned char ch = static_cast<unsigned char>(rel[idx]);
+            if (ch < 0x20u || ch == 0x7fu || ch == '\\')
+                return false;
+        }
+        if (idx == rel.size() || rel[idx] == '/') {
+            const std::string_view seg = rel.substr(seg_start, idx - seg_start);
+            if (seg.empty() || seg == "." || seg == "..")
+                return false;
+            seg_start = idx + 1;
+        }
+    }
+    return true;
+}
 
 // Returns true iff `hex` is exactly 64 lowercase hexadecimal digits.
-bool is_valid_sha256_hex(std::string_view hex) noexcept;
+constexpr bool is_valid_sha256_hex(std::string_view hex) noexcept {
+    if (hex.size() != 64)
+        return false;
+    for (const char ch : hex) {
+        const bool digit = (ch >= '0' && ch <= '9');
+        const bool lower_hex = (ch >= 'a' && ch <= 'f');
+        if (!digit && !lower_hex)
+            return false;
+    }
+    return true;
+}
+
+static_assert(is_safe_manifest_rel_path("encoder_s0_t112.mlmodelc/weights/weight.bin"));
+static_assert(!is_safe_manifest_rel_path("../escape") && !is_safe_manifest_rel_path("bundle_manifest.json"));
+static_assert(is_valid_sha256_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
 
 // Strictly parses and validates a downloadable `bundle_manifest.json` payload (schema v1, safe relative paths,
 // non-zero byte counts, lowercase 64-hex SHA-256 digests, and required head/vocab/encoder coverage).
@@ -78,7 +112,20 @@ bool has_valid_coreml_bundle(const std::string &root_dir, Precision precision);
 // that are stale leftovers for an iOS single-large-bucket deployment and safe to delete without harming the active model.
 std::vector<std::string> stale_ios_bundle_entries(const std::string &bundle_dir);
 
-const char *model_family_name(ModelFamily family) noexcept;
-const char *encoder_layout_name(EncoderLayout layout) noexcept;
+constexpr const char *model_family_name(ModelFamily) noexcept { return "cohere"; }
+
+constexpr const char *encoder_layout_name(EncoderLayout layout) noexcept {
+    switch (layout) {
+    case EncoderLayout::single_bucket:
+        return "single_bucket";
+    case EncoderLayout::dual_bucket:
+        return "dual_bucket";
+    case EncoderLayout::shared_enumerated:
+        return "shared_enumerated";
+    case EncoderLayout::staged_chain:
+        return "staged_chain";
+    }
+    return "single_bucket";
+}
 
 } // namespace dictate

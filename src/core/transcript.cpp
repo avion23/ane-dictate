@@ -10,7 +10,7 @@
 
 namespace dictate {
 namespace {
-bool ends_sentence(std::string_view word) {
+constexpr bool ends_sentence(std::string_view word) noexcept {
     // Behind closing quotes and brackets: "done." and (done?) end a sentence too.
     while (!word.empty() && (word.back() == '"' || word.back() == '\'' || word.back() == ')' || word.back() == ']'))
         word.remove_suffix(1);
@@ -42,36 +42,7 @@ std::string vtt_escape(std::string_view text) {
 }
 } // namespace
 
-std::optional<TranscriptFormat> parse_transcript_format(std::string_view name) {
-    if (name == "txt")
-        return TranscriptFormat::txt;
-    if (name == "srt")
-        return TranscriptFormat::srt;
-    if (name == "vtt")
-        return TranscriptFormat::vtt;
-    if (name == "json")
-        return TranscriptFormat::json;
-    if (name == "md")
-        return TranscriptFormat::md;
-    return std::nullopt;
-}
 
-const char *transcript_extension(TranscriptFormat format) {
-    switch (format) {
-    case TranscriptFormat::line:
-    case TranscriptFormat::txt:
-        return "txt";
-    case TranscriptFormat::srt:
-        return "srt";
-    case TranscriptFormat::vtt:
-        return "vtt";
-    case TranscriptFormat::json:
-        return "json";
-    case TranscriptFormat::md:
-        return "md";
-    }
-    throw std::logic_error("unknown transcript format");
-}
 
 std::string join_words(const std::vector<Word> &words) {
     std::string out;

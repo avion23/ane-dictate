@@ -95,7 +95,7 @@ float *dup_floats(const std::vector<float> &v) {
     return p;
 }
 
-Precision to_precision(dictate_precision_c p) noexcept {
+constexpr Precision to_precision(dictate_precision_c p) noexcept {
     return p == DICTATE_PRECISION_Q4 ? Precision::q4 : Precision::q8;
 }
 
@@ -157,7 +157,7 @@ void populate_parsed_manifest(dictate_bundle_manifest_c &out, const BundleManife
     out.total_bytes = total;
 }
 
-const char *phase_cstr(LiveStream::Phase phase) noexcept {
+constexpr const char *phase_cstr(LiveStream::Phase phase) noexcept {
     switch (phase) {
     case LiveStream::Phase::listening:
         return "listening";

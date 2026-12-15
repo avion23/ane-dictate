@@ -24,7 +24,7 @@ static_assert(LiveStream::fast_horizon < LiveStream::right_horizon);
 
 
 
-bool is_edge_punct(uint32_t cp) {
+constexpr bool is_edge_punct(uint32_t cp) noexcept {
     if (cp < 0x80u) {
         return cp == '.' || cp == ',' || cp == '!' || cp == '?' || cp == ';' || cp == ':' || cp == '(' ||
                cp == ')' || cp == '[' || cp == ']' || cp == '"' || cp == '\'';
@@ -34,7 +34,7 @@ bool is_edge_punct(uint32_t cp) {
            cp == 0x3001u || cp == 0x3002u;
 }
 
-uint32_t fold_case_cp(uint32_t cp) {
+constexpr uint32_t fold_case_cp(uint32_t cp) noexcept {
     if (cp >= 'A' && cp <= 'Z')
         return cp + 0x20u;
     if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu))
@@ -56,7 +56,7 @@ uint32_t fold_case_cp(uint32_t cp) {
     return cp;
 }
 
-std::string_view stem(std::string_view word) {
+constexpr std::string_view stem(std::string_view word) noexcept {
     while (!word.empty()) {
         size_t next = 0;
         if (!is_edge_punct(decode_utf8_advance(word, next)))
@@ -303,13 +303,17 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
     return enforce_frontier(res);
 }
 
+static_assert(stem("\xC2\xABHello!\xC2\xBB") == "Hello" && fold_case_cp(0x0152u) == 0x0153u);
+
 // The sentence punctuation a word ends with ("." of "while.", "?!" of "what?!"); none for a word that is nothing else.
-std::string_view trailing_punct(std::string_view word) {
+constexpr std::string_view trailing_punct(std::string_view word) noexcept {
     size_t n = word.size();
     while (n > 0 && std::string_view(".,;:!?").find(word[n - 1]) != std::string_view::npos)
         --n;
     return n == 0 ? std::string_view() : word.substr(n);
 }
+
+static_assert(trailing_punct("what?!") == "?!" && trailing_punct("...").empty());
 
 // What becomes of the punctuation after the last word of a transcript: typed with the word, held back when the word is
 // typed at a word pause (Agreement::open_tail), or typed now because the utterance has ended.
@@ -800,12 +804,12 @@ bool same_word(std::string_view a, std::string_view b) {
         return px == x.size() && py == y.size();
     };
     const auto fold_title = [&](std::string_view s) -> std::string_view {
-        if (eq_ci(s, "mr"))
-            return "mister";
-        if (eq_ci(s, "mrs"))
-            return "missus";
-        if (eq_ci(s, "dr"))
-            return "doctor";
+        constexpr std::pair<std::string_view, std::string_view> kTitleAliases[] = {
+            {"mr", "mister"}, {"mrs", "missus"}, {"dr", "doctor"}};
+        for (const auto &[abbr, full] : kTitleAliases) {
+            if (eq_ci(s, abbr))
+                return full;
+        }
         return s;
     };
     return eq_ci(fold_title(sa), fold_title(sb));
