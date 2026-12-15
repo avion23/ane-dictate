@@ -44,6 +44,37 @@ void write_str(char *dst, size_t cap, std::string_view src) noexcept {
     dst[n] = '\0';
 }
 
+// Hourglass C++ -> C99 exception barriers: translate C++ exceptions into C status codes, null pointers, or no-ops.
+template <typename Fn>
+int ffi_try_code(char *err_buf, size_t err_cap, int err_code, std::string_view unknown_msg, Fn &&fn) noexcept {
+    try {
+        return fn();
+    } catch (const std::exception &e) {
+        write_str(err_buf, err_cap, e.what());
+        return err_code;
+    } catch (...) {
+        write_str(err_buf, err_cap, unknown_msg);
+        return err_code;
+    }
+}
+
+template <typename T, typename Fn>
+T *ffi_try_alloc(Fn &&fn) noexcept {
+    try {
+        return fn();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+template <typename Fn>
+void ffi_try_ignore(Fn &&fn) noexcept {
+    try {
+        fn();
+    } catch (...) {
+    }
+}
+
 char *dup_cstr(std::string_view s) {
     char *p = static_cast<char *>(std::malloc(s.size() + 1));
     if (!p)
@@ -220,6 +251,37 @@ struct VoiceEditGuard {
     ~VoiceEditGuard() { dictate_voice_edit_free(&edit); }
     dictate_voice_edit_c release() noexcept { return std::exchange(edit, dictate_voice_edit_c{}); }
 };
+
+// Populates full file/SHA-256 metadata when bundle_manifest.json exists; returns DICTATE_MANIFEST_OK or
+// DICTATE_MANIFEST_ERR_UNSAFE_PATH (lightweight pre-v1 manifests without a files table still expose has_bundle_info).
+int try_populate_manifest_json(const fs::path &bundle_dir, dictate_bundle_manifest_c &out, char *err_buf,
+                               size_t err_cap) {
+    constexpr uintmax_t kMaxManifestBytes = 4u * 1024u * 1024u;
+    std::error_code ec;
+    const fs::path manifest_path = bundle_dir / "bundle_manifest.json";
+    if (!fs::is_regular_file(manifest_path, ec))
+        return DICTATE_MANIFEST_OK;
+    const uintmax_t file_size = fs::file_size(manifest_path, ec);
+    if (ec || file_size > kMaxManifestBytes)
+        return DICTATE_MANIFEST_OK;
+    std::ifstream f(manifest_path, std::ios::binary);
+    if (!f)
+        return DICTATE_MANIFEST_OK;
+    std::string json_text(static_cast<size_t>(file_size), '\0');
+    if (file_size > 0 && !f.read(json_text.data(), static_cast<std::streamsize>(file_size)))
+        return DICTATE_MANIFEST_OK;
+    try {
+        populate_parsed_manifest(out, parse_bundle_manifest(json_text));
+    } catch (const std::exception &e) {
+        const std::string_view msg(e.what());
+        if (msg.find("unsafe file path") != std::string_view::npos) {
+            write_str(err_buf, err_cap, msg);
+            return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
+        }
+    } catch (...) {
+    }
+    return DICTATE_MANIFEST_OK;
+}
 
 struct alignas(16) SegmentResetState {
     uint64_t epoch{0};
@@ -583,7 +645,55 @@ struct alignas(128) dictate_engine_c {
         dictate_poll_snapshot_free(&out);
         out = guard.release();
     }
+
+    std::vector<Word> transcribe_pass(const float *samples, size_t n, bool &ran) {
+        if (!model || !model->transcriber)
+            return {};
+        Transcriber *tr = model->transcriber.get();
+        ran = true;
+        auto words = tr->words(samples, n, session_language);
+        const auto &tm = tr->timing();
+        last_encoder_ms = tm.encoder_ms;
+        last_decoder_ms = tm.decoder_ms;
+        return words;
+    }
+
+    void write_error_snapshot(dictate_poll_snapshot_c &out, bool finished, bool use_reset_epoch,
+                              std::string_view err) const noexcept {
+        dictate_poll_snapshot_free(&out);
+        out.is_finished = finished;
+        out.segment_epoch =
+            use_reset_epoch ? ctrl.reset_state.load(std::memory_order_acquire).epoch : active_segment_epoch;
+        out.dropped_samples = telemetry.stream_dropped_samples.load(std::memory_order_acquire);
+        write_str(out.phase_name, sizeof(out.phase_name), "idle");
+        write_str(out.error_message, sizeof(out.error_message), err);
+    }
 };
+
+namespace {
+template <typename Fn>
+void run_snapshot_op(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot, bool finished_on_error,
+                     std::string_view internal_err, Fn &&fn) noexcept {
+    if (!out_snapshot)
+        return;
+    *out_snapshot = {};
+    if (!engine)
+        return;
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        engine->write_error_snapshot(*out_snapshot, finished_on_error, /*use_reset_epoch=*/true,
+                                     "Engine is busy trimming scratch memory.");
+        return;
+    }
+    try {
+        fn();
+    } catch (const std::exception &e) {
+        engine->write_error_snapshot(*out_snapshot, finished_on_error, /*use_reset_epoch=*/false, e.what());
+    } catch (...) {
+        engine->write_error_snapshot(*out_snapshot, finished_on_error, /*use_reset_epoch=*/false, internal_err);
+    }
+}
+} // namespace
 static_assert(alignof(dictate_engine_c) >= 128,
               "dictate_engine_c must align to 128 B Apple Silicon cache lines");
 static_assert(offsetof(dictate_engine_c, telemetry) - offsetof(dictate_engine_c, ctrl) >= 128,
@@ -629,13 +739,11 @@ float dictate_hpf_process_block(dictate_hpf_c *hpf, float *samples, size_t count
 dictate_poll_gate_c *dictate_poll_gate_create(size_t hop_samples) {
     if (uint64_t(hop_samples) > dictate_poll_gate_c::kSamplesMask)
         return nullptr;
-    try {
+    return ffi_try_alloc<dictate_poll_gate_c>([&] {
         auto g = std::make_unique<dictate_poll_gate_c>();
         g->core.hop_samples = hop_samples > 1 ? uint64_t(hop_samples) : 1;
         return g.release();
-    } catch (...) {
-        return nullptr;
-    }
+    });
 }
 
 void dictate_poll_gate_destroy(dictate_poll_gate_c *gate) { delete gate; }
@@ -785,11 +893,7 @@ void dictate_poll_gate_close(dictate_poll_gate_c *gate) DICTATE_NONBLOCKING {
 }
 
 dictate_speech_ring_c *dictate_speech_ring_create(void) {
-    try {
-        return std::make_unique<dictate_speech_ring_c>().release();
-    } catch (...) {
-        return nullptr;
-    }
+    return ffi_try_alloc<dictate_speech_ring_c>([] { return std::make_unique<dictate_speech_ring_c>().release(); });
 }
 void dictate_speech_ring_destroy(dictate_speech_ring_c *ring) { delete ring; }
 
@@ -824,23 +928,20 @@ void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING 
 void dictate_release_freed_memory(void) { release_malloc_pages(); }
 
 dictate_engine_c *dictate_engine_create(void) {
-    try {
+    return ffi_try_alloc<dictate_engine_c>([] {
         auto e = std::make_unique<dictate_engine_c>();
         e->reset_session();
         return e.release();
-    } catch (...) {
-        return nullptr;
-    }
+    });
 }
 
 void dictate_engine_destroy(dictate_engine_c *engine) {
     if (!engine)
         return;
-    try {
+    ffi_try_ignore([&] {
         dictate_engine_unload(engine);
         delete engine;
-    } catch (...) {
-    }
+    });
 }
 
 bool dictate_engine_trim_scratch(dictate_engine_c *engine) {
@@ -969,11 +1070,10 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
 void dictate_model_destroy(dictate_loaded_model_c *model) {
     if (!model)
         return;
-    try {
+    ffi_try_ignore([&] {
         delete model;
         release_malloc_pages();
-    } catch (...) {
-    }
+    });
 }
 
 dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c *new_model,
@@ -987,31 +1087,24 @@ dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, 
         write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
         return new_model;
     }
-    try {
+    dictate_loaded_model_c *result = new_model;
+    (void)ffi_try_code(err_buf, err_cap, 1, "Unknown error exchanging model.", [&] {
         engine->reset_session();
         if (new_model && new_model->transcriber && !engine->vocab_path.empty()) {
-            try {
+            (void)ffi_try_code(err_buf, err_cap, 1, "Unknown error applying vocabulary.", [&] {
                 new_model->transcriber->set_vocab(engine->vocab_path);
-            } catch (const std::exception &e) {
-                write_str(err_buf, err_cap, e.what());
-            } catch (...) {
-                write_str(err_buf, err_cap, "Unknown error applying vocabulary.");
-            }
+                return 0;
+            });
         }
-        dictate_loaded_model_c *retired = engine->model.release();
+        result = engine->model.release();
         engine->model.reset(new_model);
         const bool loaded = engine->model && engine->model->transcriber != nullptr;
         engine->ctrl.has_native_clean_punct.store(
             loaded && engine->model->transcriber->has_native_clean_punctuation(), std::memory_order_release);
         engine->ctrl.model_loaded.store(loaded, std::memory_order_release);
-        return retired;
-    } catch (const std::exception &e) {
-        write_str(err_buf, err_cap, e.what());
-        return new_model;
-    } catch (...) {
-        write_str(err_buf, err_cap, "Unknown error exchanging model.");
-        return new_model;
-    }
+        return 0;
+    });
+    return result;
 }
 
 int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate_precision_c precision,
@@ -1029,7 +1122,7 @@ int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate
         write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
         return 5;
     }
-    try {
+    return ffi_try_code(err_buf, err_cap, 5, "Unknown error loading model.", [&] {
         dictate_engine_unload(engine);
         int err_code = 0;
         dictate_loaded_model_c *loaded =
@@ -1039,23 +1132,16 @@ int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate
         dictate_loaded_model_c *retired = dictate_engine_exchange_model(engine, loaded, err_buf, err_cap);
         dictate_model_destroy(retired);
         return 0;
-    } catch (const std::exception &e) {
-        write_str(err_buf, err_cap, e.what());
-        return 5;
-    } catch (...) {
-        write_str(err_buf, err_cap, "Unknown error loading model.");
-        return 5;
-    }
+    });
 }
 
 void dictate_engine_unload(dictate_engine_c *engine) {
     if (!engine)
         return;
-    try {
+    ffi_try_ignore([&] {
         dictate_loaded_model_c *retired = dictate_engine_exchange_model(engine, nullptr, nullptr, 0);
         dictate_model_destroy(retired);
-    } catch (...) {
-    }
+    });
 }
 
 int dictate_engine_set_vocab(dictate_engine_c *engine, const char *vocab_path, char *err_buf, size_t err_cap) {
@@ -1068,19 +1154,13 @@ int dictate_engine_set_vocab(dictate_engine_c *engine, const char *vocab_path, c
         write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
         return 6;
     }
-    try {
+    return ffi_try_code(err_buf, err_cap, 6, "Unknown error setting vocabulary.", [&] {
         const std::string target = (vocab_path && *vocab_path) ? std::string(vocab_path) : std::string{};
         if (engine->model && engine->model->transcriber)
             engine->model->transcriber->set_vocab(target);
         engine->vocab_path = target;
         return 0;
-    } catch (const std::exception &e) {
-        write_str(err_buf, err_cap, e.what());
-        return 6;
-    } catch (...) {
-        write_str(err_buf, err_cap, "Unknown error setting vocabulary.");
-        return 6;
-    }
+    });
 }
 
 int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_code, bool clean_mode, char *err_buf,
@@ -1098,7 +1178,8 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
         write_str(err_buf, err_cap, "No model loaded. Import or sync a CoreML model folder first.");
         return 10;
     }
-    try {
+    bool started = false;
+    const int rc = ffi_try_code(err_buf, err_cap, 10, "Unknown error starting stream.", [&] {
         LanguageMask active_mask = LanguageMask::all_supported();
         if (language_code && *language_code) {
             if (const auto parsed_mask = LanguageMask::parse_lenient(std::string_view(language_code)))
@@ -1112,16 +1193,12 @@ int dictate_engine_start_stream(dictate_engine_c *engine, const char *language_c
         engine->model->transcriber->set_clean_mode(clean_mode);
         engine->session_language = active_mask.primary_or_detect();
         engine->ctrl.stream_state.fetch_or(dictate_engine_c::kStreamingBit, std::memory_order_release);
+        started = true;
         return 0;
-    } catch (const std::exception &e) {
+    });
+    if (!started)
         (void)engine->stop_and_quiesce_producers();
-        write_str(err_buf, err_cap, e.what());
-        return 10;
-    } catch (...) {
-        (void)engine->stop_and_quiesce_producers();
-        write_str(err_buf, err_cap, "Unknown error starting stream.");
-        return 10;
-    }
+    return rc;
 }
 
 size_t dictate_engine_push_audio_checked(dictate_engine_c *engine, const float *samples, size_t count,
@@ -1157,45 +1234,23 @@ void dictate_engine_push_audio(dictate_engine_c *engine, const float *samples, s
 }
 
 void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot) {
-    if (!out_snapshot)
-        return;
-    *out_snapshot = {};
-    if (!engine)
-        return;
-    BusyOpGuard op_guard(engine->ctrl.busy_state);
-    if (!op_guard.acquired()) {
-        out_snapshot->segment_epoch = engine->ctrl.reset_state.load(std::memory_order_acquire).epoch;
-        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
-        write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
-        write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
-                  "Engine is busy trimming scratch memory.");
-        return;
-    }
-    try {
+    run_snapshot_op(engine, out_snapshot, /*finished_on_error=*/false, "Internal error polling stream.", [&] {
         engine->drain_coherent();
         const bool active = engine->is_streaming();
-        const size_t total_samples = engine->audio.end();
-        const double audio_sec = double(total_samples) / double(audio::sample_rate);
+        const double audio_sec = double(engine->audio.end()) / double(audio::sample_rate);
         if (!active || !engine->model || !engine->model->transcriber) {
             engine->fill_snapshot(*out_snapshot, /*finished=*/true, /*ran_inference=*/false, 0.f, audio_sec, {});
             return;
         }
-        Transcriber *tr = engine->model->transcriber.get();
         engine->audio.discard_before(engine->stream.offset());
         const SampleWindow::AudioView view = engine->audio.view_from(engine->stream.offset());
         const float rms = engine->telemetry.latest_rms.load(std::memory_order_relaxed);
         const std::vector<Word> cached_words = engine->stream.last_hypothesis();
         try {
             bool ran = false;
-            const auto step = engine->stream.step(
-                view.data, view.size,
-                [engine, tr, &ran](const float *samples, size_t n, LiveStream::Pass) -> std::vector<Word> {
-                    ran = true;
-                    auto words = tr->words(samples, n, engine->session_language);
-                    const auto &tm = tr->timing();
-                    engine->last_encoder_ms = tm.encoder_ms;
-                    engine->last_decoder_ms = tm.decoder_ms;
-                    return words;
+            const auto step =
+                engine->stream.step(view.data, view.size, [engine, &ran](const float *samples, size_t n, LiveStream::Pass) {
+                    return engine->transcribe_pass(samples, n, ran);
                 });
             engine->audio.discard_before(engine->stream.offset());
             if (!step.settled.empty())
@@ -1211,46 +1266,17 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             engine->fill_snapshot(*out_snapshot, /*finished=*/false, false, rms, audio_sec,
                                   "Unknown error polling stream.");
         }
-    } catch (const std::exception &e) {
-        dictate_poll_snapshot_free(out_snapshot);
-        out_snapshot->segment_epoch = engine->active_segment_epoch;
-        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
-        write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
-        write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message), e.what());
-    } catch (...) {
-        dictate_poll_snapshot_free(out_snapshot);
-        out_snapshot->segment_epoch = engine->active_segment_epoch;
-        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
-        write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
-        write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
-                  "Internal error polling stream.");
-    }
+    });
 }
 
 void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_c *out_snapshot) {
-    if (!out_snapshot)
-        return;
-    *out_snapshot = {};
-    if (!engine)
-        return;
-    BusyOpGuard op_guard(engine->ctrl.busy_state);
-    if (!op_guard.acquired()) {
-        out_snapshot->is_finished = true;
-        out_snapshot->segment_epoch = engine->ctrl.reset_state.load(std::memory_order_acquire).epoch;
-        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
-        write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
-        write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
-                  "Engine is busy trimming scratch memory.");
-        return;
-    }
-    try {
+    run_snapshot_op(engine, out_snapshot, /*finished_on_error=*/true, "Internal error stopping stream.", [&] {
         const bool was_streaming = engine->stop_and_quiesce_producers();
         engine->telemetry.latest_rms.store(0.f, std::memory_order_relaxed);
         if (was_streaming)
             (void)engine->audio_ring.drain(engine->audio);
         engine->apply_pending_segment_reset(/*allow_while_stopping=*/was_streaming);
-        const size_t total_samples = engine->audio.end();
-        const double audio_sec = double(total_samples) / double(audio::sample_rate);
+        const double audio_sec = double(engine->audio.end()) / double(audio::sample_rate);
         // take_from() transfers the window without re-reserving while idle (start_stream() reserves again).
         const std::vector<float> tail = engine->audio.take_from(engine->stream.offset());
         engine->audio_ring.discard_all();
@@ -1260,17 +1286,8 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
         std::string err_msg;
         try {
             const auto step = engine->stream.finish_with(
-                tail.data(), tail.size(),
-                [engine, &ran_final](const float *samples, size_t n, LiveStream::Pass) -> std::vector<Word> {
-                    if (!engine->model || !engine->model->transcriber)
-                        return {};
-                    Transcriber *tr = engine->model->transcriber.get();
-                    ran_final = true;
-                    auto words = tr->words(samples, n, engine->session_language);
-                    const auto &tm = tr->timing();
-                    engine->last_encoder_ms = tm.encoder_ms;
-                    engine->last_decoder_ms = tm.decoder_ms;
-                    return words;
+                tail.data(), tail.size(), [engine, &ran_final](const float *samples, size_t n, LiveStream::Pass) {
+                    return engine->transcribe_pass(samples, n, ran_final);
                 });
             if (!step.words.empty() && step.typed_word_end > step.typed_word_begin) {
                 engine->append_committed(step.text(), step.words, step.typed_word_begin, step.typed_word_end);
@@ -1286,22 +1303,7 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             engine->append_committed(engine->stream.finish(), cached_words);
         }
         engine->fill_snapshot(*out_snapshot, /*finished=*/true, ran_final, 0.f, audio_sec, err_msg);
-    } catch (const std::exception &e) {
-        dictate_poll_snapshot_free(out_snapshot);
-        out_snapshot->is_finished = true;
-        out_snapshot->segment_epoch = engine->active_segment_epoch;
-        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
-        write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
-        write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message), e.what());
-    } catch (...) {
-        dictate_poll_snapshot_free(out_snapshot);
-        out_snapshot->is_finished = true;
-        out_snapshot->segment_epoch = engine->active_segment_epoch;
-        out_snapshot->dropped_samples = engine->telemetry.stream_dropped_samples.load(std::memory_order_acquire);
-        write_str(out_snapshot->phase_name, sizeof(out_snapshot->phase_name), "idle");
-        write_str(out_snapshot->error_message, sizeof(out_snapshot->error_message),
-                  "Internal error stopping stream.");
-    }
+    });
 }
 
 void dictate_engine_abort_stream(dictate_engine_c *engine) {
@@ -1341,10 +1343,7 @@ void dictate_engine_apply_pending_segment_reset(dictate_engine_c *engine) {
     BusyOpGuard op_guard(engine->ctrl.busy_state);
     if (!op_guard.acquired())
         return;
-    try {
-        engine->apply_pending_segment_reset();
-    } catch (...) {
-    }
+    ffi_try_ignore([&] { engine->apply_pending_segment_reset(); });
 }
 
 void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_cursor) {
@@ -1353,7 +1352,7 @@ void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_
     BusyOpGuard op_guard(engine->ctrl.busy_state);
     if (!op_guard.acquired())
         return;
-    try {
+    ffi_try_ignore([&] {
         if (!engine->is_streaming())
             return;
         const uint64_t now_cursor = static_cast<uint64_t>(engine->audio_ring.write_cursor());
@@ -1362,8 +1361,7 @@ void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_
         const uint64_t clamped_cursor = std::min(req_cursor, now_cursor);
         (void)engine->advance_reset_state(clamped_cursor);
         engine->apply_pending_segment_reset();
-    } catch (...) {
-    }
+    });
 }
 
 void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot) {
@@ -1397,7 +1395,7 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
         write_str(err_buf, err_cap, "No model loaded. Import or sync a CoreML model folder first.");
         return 21;
     }
-    try {
+    const int rc = ffi_try_code(err_buf, err_cap, 22, "Unknown error transcribing WAV.", [&] {
         Transcriber *tr = engine->model->transcriber.get();
         const auto samples = read_wav(wav_path);
         const double dur_sec = double(samples.size()) / double(audio::sample_rate);
@@ -1421,17 +1419,10 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
             out_result->chunks = tm.chunks;
         }
         return 0;
-    } catch (const std::exception &e) {
-        if (out_result)
-            dictate_batch_result_free(out_result);
-        write_str(err_buf, err_cap, e.what());
-        return 22;
-    } catch (...) {
-        if (out_result)
-            dictate_batch_result_free(out_result);
-        write_str(err_buf, err_cap, "Unknown error transcribing WAV.");
-        return 22;
-    }
+    });
+    if (rc != 0 && out_result)
+        dictate_batch_result_free(out_result);
+    return rc;
 }
 
 void dictate_batch_result_free(dictate_batch_result_c *result) {
@@ -1557,7 +1548,6 @@ int dictate_parse_bundle_manifest(const char *json_utf8, size_t json_len, dictat
 
 int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, bool allow_nested_children,
                                     dictate_bundle_manifest_c *out_manifest, char *err_buf, size_t err_cap) {
-    constexpr uintmax_t kMaxManifestBytes = 4u * 1024u * 1024u;
     if (out_manifest)
         *out_manifest = {};
     if (!out_manifest || !dir_path || !*dir_path) {
@@ -1574,7 +1564,8 @@ int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, 
         return DICTATE_MANIFEST_ERR_INVALID_ARG;
     }
 
-    try {
+    const int rc = ffi_try_code(err_buf, err_cap, DICTATE_MANIFEST_ERR_INVALID,
+                                "Unknown error inspecting bundle manifest.", [&] {
         ManifestGuard guard;
         const auto inspected = inspect_coreml_bundle(dir_path, prec_opt, allow_nested_children);
         if (!inspected.has_value()) {
@@ -1582,10 +1573,9 @@ int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, 
                 write_str(err_buf, err_cap,
                           "Found uncompiled .mlpackage; compile .mlmodelc on macOS before deploying to iOS.");
             } else {
-                write_str(err_buf, err_cap,
-                          std::string("No valid CoreML bundle found in ") + dir_path);
+                write_str(err_buf, err_cap, std::string("No valid CoreML bundle found in ") + dir_path);
             }
-            return DICTATE_MANIFEST_ERR_NOT_FOUND;
+            return int(DICTATE_MANIFEST_ERR_NOT_FOUND);
         }
 
         guard.manifest.has_bundle_info = true;
@@ -1603,62 +1593,30 @@ int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, 
         guard.manifest.stage_count = inspected->stage_count;
         guard.manifest.from_manifest = inspected->from_manifest;
 
-        std::error_code ec;
-        const fs::path manifest_path = fs::path(inspected->bundle_dir) / "bundle_manifest.json";
-        if (fs::is_regular_file(manifest_path, ec)) {
-            const uintmax_t file_size = fs::file_size(manifest_path, ec);
-            if (!ec && file_size <= kMaxManifestBytes) {
-                std::ifstream f(manifest_path, std::ios::binary);
-                if (f) {
-                    std::string json_text(static_cast<size_t>(file_size), '\0');
-                    if (file_size == 0 || f.read(json_text.data(), static_cast<std::streamsize>(file_size))) {
-                        try {
-                            const BundleManifest parsed = parse_bundle_manifest(json_text);
-                            populate_parsed_manifest(guard.manifest, parsed);
-                        } catch (const std::exception &e) {
-                            const std::string_view msg(e.what());
-                            if (msg.find("unsafe file path") != std::string_view::npos) {
-                                write_str(err_buf, err_cap, msg);
-                                return DICTATE_MANIFEST_ERR_UNSAFE_PATH;
-                            }
-                            /* Lightweight pre-v1 manifests (without full 'files' table) still expose has_bundle_info. */
-                        } catch (...) {
-                            /* Keep lightweight bundle metadata even if optional manifest parse fails unexpectedly. */
-                        }
-                    }
-                }
-            }
-        }
+        const int manifest_rc =
+            try_populate_manifest_json(fs::path(inspected->bundle_dir), guard.manifest, err_buf, err_cap);
+        if (manifest_rc != DICTATE_MANIFEST_OK)
+            return manifest_rc;
+
         *out_manifest = guard.release();
-        return DICTATE_MANIFEST_OK;
-    } catch (const std::exception &e) {
+        return int(DICTATE_MANIFEST_OK);
+    });
+    if (rc != DICTATE_MANIFEST_OK)
         dictate_bundle_manifest_free(out_manifest);
-        write_str(err_buf, err_cap, e.what());
-        return DICTATE_MANIFEST_ERR_INVALID;
-    } catch (...) {
-        dictate_bundle_manifest_free(out_manifest);
-        write_str(err_buf, err_cap, "Unknown error inspecting bundle manifest.");
-        return DICTATE_MANIFEST_ERR_INVALID;
-    }
+    return rc;
 }
 
 void dictate_visit_stale_ios_entries(const char *bundle_dir, dictate_entry_visitor_fn visitor, void *ctx) {
     if (!bundle_dir || !*bundle_dir || !visitor)
         return;
-    try {
-        for (const auto &entry : stale_ios_bundle_entries(bundle_dir)) {
+    ffi_try_ignore([&] {
+        for (const auto &entry : stale_ios_bundle_entries(bundle_dir))
             visitor(entry.c_str(), ctx);
-        }
-    } catch (...) {
-    }
+    });
 }
 
 dictate_diag_trace_c *dictate_diag_trace_create(void) {
-    try {
-        return std::make_unique<dictate_diag_trace_c>().release();
-    } catch (...) {
-        return nullptr;
-    }
+    return ffi_try_alloc<dictate_diag_trace_c>([] { return std::make_unique<dictate_diag_trace_c>().release(); });
 }
 void dictate_diag_trace_destroy(dictate_diag_trace_c *trace) { delete trace; }
 
@@ -1687,31 +1645,20 @@ uint64_t dictate_diag_trace_total_recorded(const dictate_diag_trace_c *trace) DI
 char *dictate_diag_trace_format_json(const dictate_diag_trace_c *trace) {
     if (!trace)
         return nullptr;
-    try {
-        return dup_cstr(trace->ring.format_json());
-    } catch (...) {
-        return nullptr;
-    }
+    return ffi_try_alloc<char>([&] { return dup_cstr(trace->ring.format_json()); });
 }
 
 void dictate_free_string(char *s) { std::free(s); }
 
 dictate_voice_cmd_c *dictate_voice_cmd_create(void) {
-    try {
-        return std::make_unique<dictate_voice_cmd_c>().release();
-    } catch (...) {
-        return nullptr;
-    }
+    return ffi_try_alloc<dictate_voice_cmd_c>([] { return std::make_unique<dictate_voice_cmd_c>().release(); });
 }
 void dictate_voice_cmd_destroy(dictate_voice_cmd_c *proc) { delete proc; }
 
 void dictate_voice_cmd_reset(dictate_voice_cmd_c *proc) {
     if (!proc)
         return;
-    try {
-        proc->processor.reset();
-    } catch (...) {
-    }
+    ffi_try_ignore([&] { proc->processor.reset(); });
 }
 
 void dictate_voice_cmd_process(dictate_voice_cmd_c *proc, const char *utf8_text, bool enabled,
