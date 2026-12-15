@@ -1,0 +1,244 @@
+{
+  "schema": "ane-dictate.bench-results/v1",
+  "model": "CohereLabs/cohere-transcribe-2.0",
+  "parameters": "2.0B",
+  "bundle_revision": "v2",
+  "measured": "2026-12-15",
+  "sources": [
+    "docs/cohere-transcribe-architecture.md §4.1 (bundle footprint, ANE placement, latency)",
+    "docs/cohere-transcribe-architecture.md §4.2 (SNR sweep, locked_strat600, paired-bootstrap gates)",
+    "docs/cohere-transcribe-architecture.md §5.4 (real-ANE weight-space repair)",
+    "bench/README.md (M4 Max measured baseline)"
+  ],
+  "latency": {
+    "protocol": "Warm-daemon medians (2 warmups + 10 runs) over the Unix domain socket; prefix cache active on repeated clips. 100% of encoder ops run on the ANE (0 CPU/GPU encoder ops, 0% GPU); constant weights are mapped in aned, outside the daemon RSS.",
+    "encoder_ops_on_ane": {
+      "m4max": [
+        5583,
+        5583
+      ],
+      "a16": [
+        5535,
+        5535
+      ]
+    },
+    "workloads": [
+      {
+        "id": "m4max_q8_short_en",
+        "platform": "M4 Max",
+        "precision": "q8",
+        "clip": "short_en",
+        "audio_s": 5.63,
+        "total_ms": 47.35,
+        "rtfx": 119,
+        "stages_ms": {
+          "frontend": 1.75,
+          "ane_encoder": 37.5,
+          "cpu_decoder": 7.55
+        },
+        "warm_load_ms": 234,
+        "footprint_mb": [
+          62,
+          73
+        ],
+        "rss_mb": 242,
+        "bundle_mib": 2150.2
+      },
+      {
+        "id": "m4max_q4_short_en",
+        "platform": "M4 Max",
+        "precision": "q4",
+        "clip": "short_en",
+        "audio_s": 5.63,
+        "total_ms": 46.4,
+        "rtfx": 121,
+        "stages_ms": {
+          "frontend": 1.8,
+          "ane_encoder": 37.15,
+          "cpu_decoder": 7.45
+        },
+        "warm_load_ms": 245,
+        "footprint_mb": [
+          71,
+          73
+        ],
+        "rss_mb": 242,
+        "bundle_mib": 1275.6
+      },
+      {
+        "id": "m4max_q8_long_en",
+        "platform": "M4 Max",
+        "precision": "q8",
+        "clip": "long_en",
+        "audio_s": 17.93,
+        "overlap": "ANE||CPU",
+        "total_ms": 131.55,
+        "rtfx": 136
+      },
+      {
+        "id": "m4max_q4_long_en",
+        "platform": "M4 Max",
+        "precision": "q4",
+        "clip": "long_en",
+        "audio_s": 17.93,
+        "overlap": "ANE||CPU",
+        "total_ms": 133.85,
+        "rtfx": 134
+      },
+      {
+        "id": "a16_q4_ios",
+        "platform": "iPhone 14 Pro Max (A16)",
+        "precision": "q4",
+        "capture": "pre-pw2",
+        "audio_s": 5.855,
+        "total_ms": 149.98,
+        "rtfx": 39,
+        "stages_ms": {
+          "frontend": 6.75,
+          "ane_encoder": 56.13,
+          "cpu_decoder": 87.11
+        },
+        "warm_load_ms": 412.7
+      }
+    ]
+  },
+  "snr_sweep": {
+    "suite": "eval_quality_v1",
+    "lang_mode": "auto",
+    "metric": "norm_wer_pct",
+    "n_words_per_level": 131,
+    "levels_db": [
+      25,
+      10,
+      5,
+      0,
+      -5
+    ],
+    "series": {
+      "q8_v2": {
+        "wer_pct": [
+          0,
+          0.76,
+          0.76,
+          3.82,
+          34.35
+        ],
+        "errors": [
+          0,
+          1,
+          1,
+          5,
+          45
+        ]
+      },
+      "q4_v2": {
+        "wer_pct": [
+          0,
+          1.53,
+          0.76,
+          5.34,
+          35.88
+        ],
+        "errors": [
+          0,
+          2,
+          1,
+          7,
+          47
+        ]
+      }
+    }
+  },
+  "corpus_6lang": {
+    "suite": "locked_human_mde050_v1_strat600",
+    "languages": [
+      "de",
+      "en",
+      "es",
+      "fr",
+      "it",
+      "nl"
+    ],
+    "clips": 598,
+    "n_open_asr": 11949,
+    "metric": "open_asr_wer_pct",
+    "ci": "Wilson 95%",
+    "decoder": "gemv8_b64",
+    "results": {
+      "q8_v2_corpus": {
+        "lang_mode": "corpus",
+        "wer_pct": 4.76,
+        "ci95": [
+          4.39,
+          5.16
+        ]
+      },
+      "q4_v2_corpus": {
+        "lang_mode": "corpus",
+        "wer_pct": 4.83,
+        "ci95": [
+          4.46,
+          5.23
+        ]
+      },
+      "q8_v2_auto": {
+        "lang_mode": "auto",
+        "wer_pct": 4.81,
+        "ci95": [
+          4.44,
+          5.21
+        ]
+      },
+      "q4_v2_auto": {
+        "lang_mode": "auto",
+        "wer_pct": 4.85,
+        "ci95": [
+          4.48,
+          5.25
+        ]
+      }
+    }
+  },
+  "hallucination_repair": {
+    "bundle": "coreml_q8 on real Apple Silicon ANE",
+    "method": "sequential exact-VJP weight-space edit of L5, L6, L7 ffn.down_proj (lambda_preserve = 500, max_rel_frob = 0.08)",
+    "suites": [
+      {
+        "id": "all_8_modes",
+        "label": "All 8 modes",
+        "n": 1008,
+        "stock": 72,
+        "repaired": 6
+      },
+      {
+        "id": "heldout_8_modes",
+        "label": "Held-out 8 modes",
+        "n": 504,
+        "stock": 30,
+        "repaired": 3
+      },
+      {
+        "id": "heldout_clean",
+        "label": "Held-out clean modes",
+        "n": 315,
+        "stock": 12,
+        "repaired": 0
+      }
+    ],
+    "speech_preservation": {
+      "suite": "eval_quality_v1",
+      "clips_tied": 69,
+      "clips_total": 69,
+      "n_ref_words": 1301,
+      "wer_norm_pct_before": 4.304,
+      "wer_norm_pct_after": 4.304,
+      "wer_raw_pct_before_after": 5.76,
+      "delta_pp": 0,
+      "ci95_pp": [
+        0,
+        0
+      ],
+      "basis": "paired bootstrap over utterances: every clip has an identical error count before and after the repair (raw, norm and OpenASR WER)"
+    }
+  }
+}

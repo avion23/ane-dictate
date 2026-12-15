@@ -38,6 +38,7 @@ Full multilingual quality (`eval_quality_v1`, `locked_strat600`, paired-bootstra
 python3 bench/latency.py --backend cohere-coreml --precision q8
 python3 bench/latency.py --backend cohere-coreml --precision q4 --json base_q4.json
 python3 bench/latency.py --backend cohere-coreml --precision q8 --baseline base_q8.json --max-regression-pct 10
+uv run bench/render_figs.py --check   # verify assets/perf-*.svg match bench/results/v2_m4_max.json
 ```
 
 ## Constraints & Invariants

@@ -2,19 +2,23 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img alt="ane-dictate — Native local live dictation for Apple silicon" src="assets/logo-light.svg" width="380">
+  <img alt="ane-dictate" src="assets/logo-light.svg" width="300">
 </picture>
+
+<p><strong>Neural Engine speech recognition for Apple silicon &middot; 0% GPU</strong></p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/hud-preview-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/hud-preview-light.svg">
-  <img alt="ane-dictate floating Liquid Glass HUD preview" src="assets/hud-preview-light.svg" width="600">
+  <img alt="ane-dictate floating 300x38 HUD capsule showing live streaming dictation" src="assets/hud-preview-light.svg" width="348">
 </picture>
+<br>
+<sub>Floating 300&times;38 HUD capsule &middot; 20 Hz mic level &middot; committed text vs. pending tail</sub>
 </div>
 
 ---
 
-`ane-dictate` runs local push-to-talk dictation on the Apple Neural Engine, typing words directly at your macOS cursor with zero GPU usage and without touching the clipboard. Powered by **Cohere Transcribe 2.0** (`cohere-coreml`, `2.0B`, 14 languages) on public `CoreML.framework` ANE + a NEON INT8 CPU decoder.
+`ane-dictate` runs local push-to-talk dictation on the Apple Neural Engine, typing words directly at your macOS cursor with zero GPU usage and without touching the clipboard. Powered by **Cohere Transcribe 2.0** (`cohere-coreml`, 2.0B, 14 languages) on public `CoreML.framework` ANE + a NEON INT8 CPU decoder.
 
 ## Quickstart
 
@@ -39,50 +43,65 @@ brew services restart ane-dictate                                  # re-run sign
 
 ## Benchmarks
 
+Measured on Apple M4 Max with weight-repaired `v2` bundles (100% ANE encoder placement, 0% GPU; warm-daemon medians with weights hosted in `aned`; see [`bench/README.md`](bench/README.md) and [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md) for full tables and statistical gates):
+
+| Preset | Short (5.6 s) | Long (17.9 s, ANE \|\| CPU) | Warm Load | Daemon Footprint | 6-Lang OpenASR WER (N = 11,949, 95% CI) | GPU |
+|---|---:|---:|---:|---:|---:|---:|
+| **`cohere-coreml` `q8`** *(default)* | **47.4 ms** (119×) | **131.6 ms** (136×) | 234 ms | 62–73 MB *(242 MB RSS)* | **4.76%** [4.39, 5.16] | 0% |
+| **`cohere-coreml` `q4`** *(compact / iOS)* | **46.4 ms** (121×) | **133.9 ms** (134×) | 245 ms | 71–73 MB *(242 MB RSS)* | **4.83%** [4.46, 5.23] | 0% |
+
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/perf-latency-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/perf-latency-light.svg">
-  <img alt="Apple Silicon latency and ANE CPU overlap benchmark" src="assets/perf-latency-light.svg" width="840">
+  <img alt="Apple Silicon throughput (119x to 136x real-time on M4 Max, 39x on A16) and single-chunk stage share (79% ANE on M4 Max vs 58% CPU decoder on A16)" src="assets/perf-latency-light.svg" width="840">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/perf-accuracy-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/perf-accuracy-light.svg">
-  <img alt="Noise robustness SNR sweep and non-speech hallucination repair benchmark" src="assets/perf-accuracy-light.svg" width="840">
+  <img alt="Noise robustness SNR sweep (+25 to -5 dB with 95% Wilson CIs) and non-speech hallucination repair (72/1008 to 6/1008, held-out clean 12/315 to 0/315)" src="assets/perf-accuracy-light.svg" width="840">
 </picture>
 </div>
-
-Measured on Apple M4 Max with weight-repaired `v2` bundles (`100%` ANE encoder placement, zero GPU, zero non-speech insertions; see [`bench/README.md`](bench/README.md) and [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md) for full tables and statistical gates):
-
-| Preset | Speed (`5.6 s` / `17.9 s`) | Warm Boot | Peak RAM | 6-Lang OpenASR WER (`N = 11,949`) | GPU |
-|---|---:|---:|---:|---:|---:|
-| **`cohere-coreml` `q8`** *(default)* | **`47 ms`** / **`132 ms`** | `234 ms` | `73 MB` | **`4.8%`** | `0%` |
-| **`cohere-coreml` `q4`** *(compact / iOS)* | **`46 ms`** / **`134 ms`** | `245 ms` | `73 MB` | **`4.8%`** | `0%` |
 
 <details>
 <summary><strong>Full metrics (3-WER breakdown, CIs) &amp; reproduce commands</strong></summary>
 
-- **`eval_quality_v1 --snr-sweep` (`N = 1,301`):** `q8` `4.30%` OpenASR & norm WER (`5.76%` raw, `118×` RTFx); `q4` `5.00%` OpenASR & norm WER (`6.46%` raw, `115×` RTFx).
-- **`locked_strat600` (`6` languages, `N = 11,949` OpenASR):** `q8` `4.81%` OpenASR (`4.95%` norm, `5.05%` raw); `q4` `4.83%` OpenASR (`4.98%` norm, `5.11%` raw); paired-bootstrap 95% BCa `[-0.18, +0.16] pp`.
-- **Weight-space hallucination repair (`L5–L7 ffn.down_proj`):** `-91.7%` across `1,008` non-speech stress evals (`72 -> 6`; held-out clean modes `12 -> 0`, `-100%`) at `0.0%` WER delta (`95% CI [0.0, 0.0]`, `N = 1,301`).
+- **`eval_quality_v1 --snr-sweep` (N = 1,301):** `q8` 4.30% OpenASR & norm WER (5.76% raw); `q4` 5.00% OpenASR & norm WER (6.46% raw) on `v2` repaired bundles (`--lang auto`).
+- **`locked_strat600` (6 languages, `gemv8_b64`, N = 11,949 OpenASR / 11,785 norm / 11,763 raw):** `q8` 4.76% [4.39, 5.16] OpenASR (4.90% norm, 5.01% raw); `q4` 4.83% [4.46, 5.23] OpenASR (4.98% norm, 5.11% raw).
+- **Weight-space hallucination repair (`L5–L7 ffn.down_proj`):** 72/1,008 → 6/1,008 (7.1% → 0.6%) across all 8 modes; held-out all 8 modes 30/504 → 3/504 (6.0% → 0.6%); held-out clean modes 12/315 → 0/315 (3.8% → 0.0%, Wilson 95% upper 1.2%). Speech preservation: 69/69 `eval_quality_v1` clips unchanged error counts (Δ 0.00 pp [0.00, 0.00], N = 1,301).
 
 ```sh
 python3 bench/latency.py --backend cohere-coreml --precision q8
 python3 bench/latency.py --backend cohere-coreml --precision q8 --json base.json --baseline base.json --max-regression-pct 10
 uv run ane-weights eval quality --snr-sweep --model "$HOME/Library/Application Support/ane-dictate/cohere" --configs cohere-coreml:q8:batch cohere-coreml:q8:live
+uv run bench/render_figs.py --check
 ```
 </details>
 
 ## Architecture
 
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
-  <img alt="ane-dictate zero-GPU Apple Silicon runtime and weight pipeline architecture" src="assets/architecture-light.svg" width="840">
-</picture>
-</div>
+```mermaid
+flowchart LR
+  subgraph daemon["ane-dictate daemon · 62–73 MB footprint (lock-free C++17)"]
+    cap["CoreAudio 16 kHz<br/>SPSC ring · silence gate"]
+    chk["Chunking<br/>T = 32 / 112 · 1 s overlap"]
+    dec["NEON INT8 Decoder<br/>8L GQA · 159 MiB mmap"]
+    out["Direct Cursor Type<br/>AXUIElement<br/>HUD &amp; iOS FFI"]
+  end
+
+  subgraph aned["aned system service · 0% GPU"]
+    enc["CoreML ANE Encoder<br/>48L · 3 × 16L stages<br/>5,583 / 5,583 ops"]
+  end
+
+  offline["ane-weights offline<br/>Stock 2.0B → VJP Repair<br/>Gauges → 5-Gate Export"]
+
+  cap --> chk
+  chk -->|"chunk N+1"| enc
+  enc -->|"ANE || CPU"| dec
+  dec --> out
+  offline -.->|"ane-dictate download"| enc
+```
 
 Dependencies flow strictly downward across isolated modules ([`CODING_RULES.md`](CODING_RULES.md)):
 
