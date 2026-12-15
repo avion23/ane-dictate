@@ -2227,9 +2227,10 @@ def _assert_leaf_only_inverted_package(pkg_dir: Path) -> None:
 
 
 def test_cohere_package_is_leaf_only_inverted_tree() -> None:
-    """Enforces Step 4.2/4.5 on python/ane_weights/{cohere,eval}/: leaf-only files, pure re-export __init__.py."""
+    """Enforces Step 4.2/4.5 on python/ane_weights/{cohere,eval,interp}/: leaf-only files, pure re-export __init__."""
     _assert_leaf_only_inverted_package(REPO_ROOT / "python" / "ane_weights" / "cohere")
     _assert_leaf_only_inverted_package(REPO_ROOT / "python" / "ane_weights" / "eval")
+    _assert_leaf_only_inverted_package(REPO_ROOT / "python" / "ane_weights" / "interp")
 
 
 def _resolve_import_from(pkg_parts: tuple[str, ...], node: ast.ImportFrom) -> str:
@@ -2242,6 +2243,35 @@ def _resolve_import_from(pkg_parts: tuple[str, ...], node: ast.ImportFrom) -> st
     if mod:
         return ".".join((*base, mod))
     return ".".join(base)
+
+
+def test_interp_package_has_zero_cohere_or_legacy_imports() -> None:
+    """Enforces one-way DAG: `ane_weights.interp` never imports `ane_weights.cohere` or `ane_weights.pipeline`."""
+    interp_dir = REPO_ROOT / "python" / "ane_weights" / "interp"
+    py_root = REPO_ROOT / "python"
+    banned_pkgs = ("ane_weights.cohere", "ane_weights.pipeline")
+    banned_leafs = frozenset({"cohere", "pipeline"})
+    violations: list[str] = []
+    for py_path in sorted(interp_dir.rglob("*.py")):
+        pkg_parts = py_path.parent.relative_to(py_root).parts
+        tree = ast.parse(_CACHE.raw(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(alias.name == b or alias.name.startswith(b + ".") for b in banned_pkgs):
+                        violations.append(f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                resolved = _resolve_import_from(pkg_parts, node)
+                raw_mod = f"{'.' * node.level}{node.module or ''}"
+                if any(resolved == b or resolved.startswith(b + ".") for b in banned_pkgs):
+                    violations.append(f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}: from {raw_mod} import ...")
+                elif resolved == "ane_weights":
+                    for alias in node.names:
+                        if alias.name in banned_leafs:
+                            violations.append(
+                                f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}: from {raw_mod} import {alias.name}"
+                            )
+    assert not violations, "interp package must not depend on cohere or pipeline:\n" + "\n".join(violations)
 
 
 def test_cohere_package_has_zero_legacy_pipeline_imports() -> None:
