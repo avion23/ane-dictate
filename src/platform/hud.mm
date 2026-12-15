@@ -644,7 +644,8 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         using_glass = false;
     }
 
-    void init_panel_and_views(const std::weak_ptr<State> &weak_state) {
+    void init_panel_and_views() {
+        const std::weak_ptr<State> weak_state = weak_from_this();
         const NSRect frame = NSMakeRect(0, 0, pill_width, pill_height);
         panel =
             [[AneHudPanel alloc] initWithContentRect:frame
@@ -748,7 +749,8 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         refresh_accessibility_options();
     }
 
-    void install_observers_and_meter(const std::weak_ptr<State> &weak_state) {
+    void install_observers_and_meter() {
+        const std::weak_ptr<State> weak_state = weak_from_this();
         display_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
             addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
                         object:nil
@@ -807,9 +809,8 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [app finishLaunching];
 
-        const std::weak_ptr<State> weak_state(state_);
-        state_->init_panel_and_views(weak_state);
-        state_->install_observers_and_meter(weak_state);
+        state_->init_panel_and_views();
+        state_->install_observers_and_meter();
     }
 }
 

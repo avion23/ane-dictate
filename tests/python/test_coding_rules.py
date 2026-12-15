@@ -2306,6 +2306,91 @@ def test_cohere_zero_magic_token_ids_gpu_fallbacks_and_stock_mutations() -> None
     )
 
 
+_ESCAPING_OBJC_BLOCK_PREFIX_RE = re.compile(
+    r"(?:"
+    r"dispatch_(?:async|after|group_async|source_set_event_handler)\s*\([^;{]*?,\s*|"
+    r"usingBlock\s*:\s*|"
+    r"completionHandler\s*:\s*|"
+    r"nw_path_monitor_set_update_handler\s*\([^;{]*?,\s*|"
+    r"=\s*"
+    r")\^(?:\s*\([^)]*\))?\s*\{"
+)
+_CPP_FN_DEF_RE = re.compile(
+    r"(?:^|[;{}])\s*(?!if\b|for\b|while\b|switch\b|catch\b|else\b)"
+    r"[A-Za-z_~][\w:<>,*\s&]*?\b([A-Za-z_~]\w*)\s*\(([^;{}]*)\)\s*"
+    r"(?:const\s*)?(?:noexcept(?:\s*\([^)]*\))?\s*)?(?:DICTATE_NONBLOCKING\s*)?\{"
+)
+_CPP_REF_PARAM_RE = re.compile(r"(?:^|,)[^,]*?&+\s*([A-Za-z_]\w*)\s*(?:=[^,]*)?(?=,|$)")
+
+
+def _find_objc_block_ref_captures(source: str, relpath: str) -> list[str]:
+    """Catch Objective-C++ escaping blocks capturing C++ reference parameters by dangling reference."""
+    code = _strip_cpp_comments_and_strings(source)
+    violations: list[str] = []
+    for fn_match in _CPP_FN_DEF_RE.finditer(code):
+        params = fn_match.group(2)
+        if "&" not in params:
+            continue
+        ref_params = [m.group(1) for m in _CPP_REF_PARAM_RE.finditer(params)]
+        if not ref_params:
+            continue
+        body_open = fn_match.end() - 1
+        body_end = _strip_balanced(code, "{", "}", body_open)
+        body = code[body_open:body_end]
+        for blk in _ESCAPING_OBJC_BLOCK_PREFIX_RE.finditer(body):
+            blk_open = blk.end() - 1
+            blk_end = _strip_balanced(body, "{", "}", blk_open)
+            blk_text = body[blk_open:blk_end]
+            for param in ref_params:
+                ident_re = re.compile(rf"(?<!\.)(?<!->)(?<!::)\b{re.escape(param)}\b")
+                hit = ident_re.search(blk_text)
+                if hit is not None:
+                    abs_pos = body_open + blk_open + hit.start()
+                    lineno = code.count("\n", 0, abs_pos) + 1
+                    violations.append(
+                        f"{relpath}:{lineno}: escaping ObjC++ block captures C++ reference parameter "
+                        f"'{param}' by reference (copy to a local value before the block)"
+                    )
+    return violations
+
+
+def test_objc_blocks_never_capture_cpp_reference_parameters() -> None:
+    """Enforces that escaping ObjC++ blocks in src/*.mm never capture C++ reference parameters (dangling stack ref)."""
+    bad_hud = (
+        "void install(const std::weak_ptr<State> &weak_state) {\n"
+        "    dispatch_source_set_event_handler(timer, ^{\n"
+        "        if (auto s = weak_state.lock()) { s->tick(); }\n"
+        "    });\n"
+        "}\n"
+    )
+    bad_async = (
+        "void run_async(const std::string &model_dir) {\n"
+        "    dispatch_async(q, ^{ inspect(model_dir); });\n"
+        "}\n"
+    )
+    good_copy = (
+        "void run_async(const std::string &model_dir) {\n"
+        "    const std::string dir_copy(model_dir);\n"
+        "    dispatch_async(q, ^{ inspect(dir_copy); });\n"
+        "}\n"
+    )
+    good_sync = (
+        "void draw(const Content &payload) {\n"
+        "    [appearance performAsCurrentDrawingAppearance:^{ render(payload); }];\n"
+        "}\n"
+    )
+    assert _find_objc_block_ref_captures(bad_hud, "synthetic/hud.mm")
+    assert _find_objc_block_ref_captures(bad_async, "synthetic/coreml.mm")
+    assert not _find_objc_block_ref_captures(good_copy, "synthetic/coreml.mm")
+    assert not _find_objc_block_ref_captures(good_sync, "synthetic/hud.mm")
+
+    violations: list[str] = []
+    for path in sorted(SRC_ROOT.rglob("*.mm")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_objc_block_ref_captures(_CACHE.raw(path), rel))
+    assert not violations, "Escaping ObjC++ block captures C++ reference parameter:\n" + "\n".join(violations)
+
+
 def _discover_module_tests() -> list[object]:
     return [obj for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
 

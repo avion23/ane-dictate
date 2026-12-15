@@ -836,10 +836,12 @@ CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precisi
 void inspect_cohere_coreml_plan_async(
     const std::string &model_dir, Precision precision, const std::string &bucket,
     std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion) {
+    const std::string model_dir_copy(model_dir);
+    const std::string bucket_copy(bucket);
     auto cb = std::make_shared<std::function<void(std::optional<CoreMLPlanStats>, std::string)>>(std::move(completion));
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         try {
-            CoreMLPlanStats s = inspect_cohere_coreml_plan(model_dir, precision, bucket);
+            CoreMLPlanStats s = inspect_cohere_coreml_plan(model_dir_copy, precision, bucket_copy);
             (*cb)(s, {});
         } catch (const std::exception &e) {
             (*cb)(std::nullopt, e.what());
