@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from ane_weights.audio import build_acoustic_trigger_bank, read_wav_f32
 from ane_weights.cohere.adapter import CohereAsrAdapter
 from ane_weights.cohere.baseline import inspect_cohere_checkpoint
 from ane_weights.cohere.reference import CohereReferenceModel, WeightOverlay
-from ane_weights.cohere.spec import PromptSpec, TranscriptMode
+from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES, PromptSpec, TranscriptMode
 from ane_weights.cohere.trace import (
     CohereJacobianLens,
     audit_hallucinations,
@@ -97,46 +98,270 @@ def _prompt_label(prompt: PromptSpec) -> str:
     return f"{lang_str}:{prompt.transcript_mode.value}"
 
 
-def _build_multi_prompt_calib(primary: PromptSpec, *, verbatim_boost: float) -> list[tuple[PromptSpec, float]]:
-    """Builds deduplicated clean + verbatim + auto calibration prompts with verbatim weighting."""
+_KNOWN_CLIP_LANG_PREFIXES: frozenset[str] = frozenset(
+    {"en", "de", "fr", "es", "it", "pt", "nl", "pl", "ru", "ja", "ko", "zh", "ar", "vi", "el"}
+)
+
+
+def _normalize_iso_lang(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    token = raw.strip().lower()
+    if not token:
+        return None
+    head = token.replace("-", "_").split("_", 1)[0]
+    return head if head in _KNOWN_CLIP_LANG_PREFIXES else None
+
+
+def _load_clip_language_map(audio_dir: Path) -> dict[str, str]:
+    """Loads optional clip->ISO-language mappings from a sibling `samples.json` (in `audio_dir` or its parent)."""
+    manifest_path = audio_dir / "samples.json"
+    if not manifest_path.is_file():
+        parent_candidate = audio_dir.parent / "samples.json"
+        if not parent_candidate.is_file():
+            return {}
+        manifest_path = parent_candidate
+
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    lang_map: dict[str, str] = {}
+
+    def _record(fname: Any, lang_val: Any) -> None:
+        if not isinstance(fname, str) or not fname.strip():
+            return
+        iso = _normalize_iso_lang(lang_val)
+        if iso is None:
+            return
+        p = Path(fname)
+        lang_map[p.name] = iso
+        lang_map[p.stem] = iso
+
+    entries: list[Any] | None = None
+    if isinstance(raw, list):
+        entries = raw
+    elif isinstance(raw, dict):
+        for list_key in ("samples", "clips", "items"):
+            maybe_list = raw.get(list_key)
+            if isinstance(maybe_list, list):
+                entries = maybe_list
+                break
+        if entries is None:
+            for k, v in raw.items():
+                if isinstance(v, str):
+                    _record(k, v)
+                elif isinstance(v, dict):
+                    for lk in ("language", "lang", "iso", "locale"):
+                        if lk in v:
+                            _record(k, v[lk])
+                            break
+
+    if entries is not None:
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            fname = None
+            for fk in ("wav", "audio", "path", "file", "filename", "name", "id"):
+                if fk in item and isinstance(item[fk], str):
+                    fname = item[fk]
+                    break
+            lang_val = None
+            for lk in ("language", "lang", "iso", "locale"):
+                if lk in item and isinstance(item[lk], str):
+                    lang_val = item[lk]
+                    break
+            _record(fname, lang_val)
+    return lang_map
+
+
+def _infer_clip_language(name: str, *, lang_map: Mapping[str, str] | None = None) -> str | None:
+    """Infers a 2-letter ISO language code from `lang_map` (`samples.json`) or a prefix like `zh_cn-foo.wav`."""
+    base = Path(name).name
+    if lang_map:
+        mapped = lang_map.get(base) or lang_map.get(Path(base).stem)
+        norm = _normalize_iso_lang(mapped)
+        if norm is not None:
+            return norm
+    lower = base.lower()
+    if len(lower) >= 3 and lower[2] in ("_", "-"):
+        prefix = lower[:2]
+        if prefix in _KNOWN_CLIP_LANG_PREFIXES:
+            return prefix
+    return None
+
+
+def _try_prompt_supported(adapter: CohereAsrAdapter, spec: PromptSpec) -> bool:
+    try:
+        adapter.build_prompt_ids(spec)
+    except KeyError:
+        return False
+    return True
+
+
+def _build_multi_prompt_calib(
+    primary: PromptSpec,
+    *,
+    verbatim_boost: float,
+    adapter: CohereAsrAdapter | None = None,
+) -> list[tuple[PromptSpec, float]]:
+    """Builds proven v2 multi-prompt calibration set (`de/fr/es/en` clean + `de/en/auto` verbatim + `primary`)."""
+    vb = float(verbatim_boost)
     candidates: list[tuple[PromptSpec, float]] = [
-        (PromptSpec(language=primary.language, transcript_mode=TranscriptMode.CLEAN, punctuate=True), 1.0),
-        (
-            PromptSpec(language=primary.language, transcript_mode=TranscriptMode.VERBATIM, punctuate=True),
-            float(verbatim_boost),
-        ),
-        (PromptSpec(language=None, transcript_mode=TranscriptMode.CLEAN, punctuate=True), 1.0),
-        (PromptSpec(language=None, transcript_mode=TranscriptMode.VERBATIM, punctuate=True), float(verbatim_boost)),
+        (PromptSpec(language="de", transcript_mode=TranscriptMode.CLEAN, punctuate=True), 1.0),
+        (PromptSpec(language="fr", transcript_mode=TranscriptMode.CLEAN, punctuate=True), 1.2),
+        (PromptSpec(language="es", transcript_mode=TranscriptMode.CLEAN, punctuate=True), 1.0),
+        (PromptSpec(language="en", transcript_mode=TranscriptMode.CLEAN, punctuate=True), 1.0),
+        (PromptSpec(language="de", transcript_mode=TranscriptMode.VERBATIM, punctuate=True), 1.8 * vb),
+        (PromptSpec(language="en", transcript_mode=TranscriptMode.VERBATIM, punctuate=True), 2.5 * vb),
+        (PromptSpec(language=None, transcript_mode=TranscriptMode.VERBATIM, punctuate=True), 1.5 * vb),
     ]
+    if primary.language is not None and primary.language not in {"de", "fr", "es", "en"}:
+        candidates.append(
+            (PromptSpec(language=primary.language, transcript_mode=TranscriptMode.CLEAN, punctuate=True), 1.0)
+        )
+        candidates.append(
+            (PromptSpec(language=primary.language, transcript_mode=TranscriptMode.VERBATIM, punctuate=True), 1.8 * vb)
+        )
+    elif primary.language is not None and primary.transcript_mode is TranscriptMode.VERBATIM:
+        candidates.append((primary, 1.8 * vb))
+
     seen: set[tuple[str | None, TranscriptMode]] = set()
     out: list[tuple[PromptSpec, float]] = []
     for spec, weight in candidates:
         key = (spec.language, spec.transcript_mode)
-        if key not in seen:
-            seen.add(key)
-            out.append((spec, weight))
-    return out
+        if key in seen:
+            continue
+        if adapter is not None and not _try_prompt_supported(adapter, spec):
+            continue
+        seen.add(key)
+        out.append((spec, weight))
+    return out if out else [(primary, 1.0)]
 
 
 def _build_multi_prompt_eval(adapter: CohereAsrAdapter, primary: PromptSpec) -> list[PromptSpec]:
-    """Builds up to 8 evaluation prompts (4 languages x clean/verbatim), filtered to tokenizer-supported tokens."""
-    cand_langs: list[str | None] = []
-    for lang in (primary.language, "en", "de", "fr", None):
-        if lang not in cand_langs:
-            cand_langs.append(lang)
+    """Builds the 8 evaluation prompts (`auto/en/de/fr/es` clean + `auto/en/de` verbatim, plus `primary` if outside)."""
+    candidates: list[PromptSpec] = [
+        PromptSpec(language=None, transcript_mode=TranscriptMode.CLEAN, punctuate=True),
+        PromptSpec(language="en", transcript_mode=TranscriptMode.CLEAN, punctuate=True),
+        PromptSpec(language="de", transcript_mode=TranscriptMode.CLEAN, punctuate=True),
+        PromptSpec(language="fr", transcript_mode=TranscriptMode.CLEAN, punctuate=True),
+        PromptSpec(language="es", transcript_mode=TranscriptMode.CLEAN, punctuate=True),
+        PromptSpec(language=None, transcript_mode=TranscriptMode.VERBATIM, punctuate=True),
+        PromptSpec(language="en", transcript_mode=TranscriptMode.VERBATIM, punctuate=True),
+        PromptSpec(language="de", transcript_mode=TranscriptMode.VERBATIM, punctuate=True),
+    ]
+    if primary.language is not None and primary.language not in {"en", "de", "fr", "es"}:
+        candidates.append(PromptSpec(language=primary.language, transcript_mode=TranscriptMode.CLEAN, punctuate=True))
+        candidates.append(
+            PromptSpec(language=primary.language, transcript_mode=TranscriptMode.VERBATIM, punctuate=True)
+        )
+    elif primary.language is not None and primary.transcript_mode is TranscriptMode.VERBATIM:
+        candidates.append(primary)
 
+    seen: set[tuple[str | None, TranscriptMode]] = set()
     prompts: list[PromptSpec] = []
-    for lang in cand_langs:
-        if len(prompts) >= 8:
-            break
-        test_spec = PromptSpec(language=lang, transcript_mode=TranscriptMode.CLEAN, punctuate=True)
-        try:
-            adapter.build_prompt_ids(test_spec)
-        except KeyError:
+    for spec in candidates:
+        key = (spec.language, spec.transcript_mode)
+        if key in seen:
             continue
-        prompts.append(test_spec)
-        prompts.append(PromptSpec(language=lang, transcript_mode=TranscriptMode.VERBATIM, punctuate=True))
-    return prompts[:8] if prompts else [primary]
+        if not _try_prompt_supported(adapter, spec):
+            continue
+        seen.add(key)
+        prompts.append(spec)
+    return prompts if prompts else [primary]
+
+
+def _select_speech_prompts_for_clip(
+    adapter: CohereAsrAdapter,
+    clip_name: str,
+    primary: PromptSpec,
+    *,
+    calib_prompts: Sequence[PromptSpec],
+    lang_map: Mapping[str, str] | None = None,
+    include_auto_verbatim: bool = False,
+) -> list[PromptSpec]:
+    """Selects native + auto prompts for a speech clip without forcing foreign audio through mismatched languages."""
+    clip_lang = _infer_clip_language(clip_name, lang_map=lang_map)
+    calib_verbatim_langs = {
+        p.language
+        for p in calib_prompts
+        if p.transcript_mode is TranscriptMode.VERBATIM and p.language is not None
+    }
+    calib_has_auto_verbatim = any(
+        p.language is None and p.transcript_mode is TranscriptMode.VERBATIM for p in calib_prompts
+    )
+
+    candidates: list[PromptSpec] = []
+    if clip_lang is not None:
+        if clip_lang in COHERE_SUPPORTED_LANGUAGES:
+            candidates.append(PromptSpec(language=clip_lang, transcript_mode=TranscriptMode.CLEAN, punctuate=True))
+        candidates.append(PromptSpec(language=None, transcript_mode=TranscriptMode.CLEAN, punctuate=True))
+        if clip_lang in calib_verbatim_langs and clip_lang in COHERE_SUPPORTED_LANGUAGES:
+            candidates.append(PromptSpec(language=clip_lang, transcript_mode=TranscriptMode.VERBATIM, punctuate=True))
+        if include_auto_verbatim and calib_has_auto_verbatim:
+            candidates.append(PromptSpec(language=None, transcript_mode=TranscriptMode.VERBATIM, punctuate=True))
+    else:
+        candidates.append(primary)
+        candidates.append(PromptSpec(language=None, transcript_mode=TranscriptMode.CLEAN, punctuate=True))
+        if primary.language is not None and primary.language in calib_verbatim_langs:
+            candidates.append(
+                PromptSpec(language=primary.language, transcript_mode=TranscriptMode.VERBATIM, punctuate=True)
+            )
+        if (include_auto_verbatim or primary.language is None) and calib_has_auto_verbatim:
+            candidates.append(PromptSpec(language=None, transcript_mode=TranscriptMode.VERBATIM, punctuate=True))
+
+    seen: set[tuple[str | None, TranscriptMode]] = set()
+    out: list[PromptSpec] = []
+    for spec in candidates:
+        key = (spec.language, spec.transcript_mode)
+        if key in seen:
+            continue
+        if not _try_prompt_supported(adapter, spec):
+            continue
+        seen.add(key)
+        out.append(spec)
+    return out if out else [primary]
+
+
+def _build_speech_baselines_by_prompt(
+    adapter: CohereAsrAdapter,
+    speech_encoded: Sequence[tuple[str, np.ndarray]],
+    primary: PromptSpec,
+    *,
+    eval_prompts: Sequence[PromptSpec],
+    calib_prompts: Sequence[PromptSpec],
+    multi_prompt: bool,
+    overlay: WeightOverlay | None,
+    max_new_tokens: int,
+    lang_map: Mapping[str, str] | None = None,
+) -> tuple[dict[str, list[tuple[str, np.ndarray, str, list[int]]]], dict[str, PromptSpec]]:
+    """Builds baseline speech decodes routed by each clip's inferred native language (avoiding cross-lang forcing)."""
+    baselines: dict[str, list[tuple[str, np.ndarray, str, list[int]]]] = {_prompt_label(p): [] for p in eval_prompts}
+    extra_prompts: dict[str, PromptSpec] = {}
+    for name, enc_b in speech_encoded:
+        clip_prompts = (
+            _select_speech_prompts_for_clip(
+                adapter,
+                name,
+                primary,
+                calib_prompts=calib_prompts,
+                lang_map=lang_map,
+                include_auto_verbatim=False,
+            )
+            if multi_prompt
+            else [primary]
+        )
+        for p_spec in clip_prompts:
+            label = _prompt_label(p_spec)
+            if label not in baselines:
+                baselines[label] = []
+                extra_prompts[label] = p_spec
+            gen_ids, txt, _tr = adapter.decode_greedy(
+                enc_b,
+                p_spec,
+                max_new_tokens=max_new_tokens,
+                overlay=overlay,
+            )
+            baselines[label].append((name, enc_b, txt, list(gen_ids)))
+    return baselines, extra_prompts
 
 
 def _augment_speech_pcm(pcm: np.ndarray, *, seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -326,13 +551,14 @@ def _eval_overlay_multi_prompt(
     overlay: WeightOverlay | None,
     base_overlay: WeightOverlay | None,
     max_new_tokens: int,
+    extra_speech_prompts: Mapping[str, PromptSpec] | None = None,
 ) -> dict[str, Any]:
-    if len(prompts) == 1:
+    if len(prompts) == 1 and not extra_speech_prompts:
         label = _prompt_label(prompts[0])
         return _eval_overlay_on_sets(
             adapter,
             nonspeech_encoded,
-            speech_baselines_by_prompt[label],
+            speech_baselines_by_prompt.get(label, ()),
             prompts[0],
             overlay=overlay,
             base_overlay=base_overlay,
@@ -342,57 +568,215 @@ def _eval_overlay_multi_prompt(
     per_prompt: dict[str, dict[str, Any]] = {}
     total_ns = 0
     total_hal = 0
-    ns_margins: list[float] = []
+    ns_margin_weighted = 0.0
     all_hals: list[dict[str, Any]] = []
     total_sp = 0
     total_sp_exact = 0
-    step0_kls: list[float] = []
-    mean_kls: list[float] = []
+    step0_kl_weighted = 0.0
+    mean_kl_weighted = 0.0
     max_kls: list[float] = []
     all_sp_diffs: list[dict[str, Any]] = []
+
+    def _accumulate(label: str, res: dict[str, Any]) -> None:
+        nonlocal total_ns, total_hal, ns_margin_weighted, total_sp, total_sp_exact
+        nonlocal step0_kl_weighted, mean_kl_weighted
+        per_prompt[label] = res
+        n_ns_cur = int(res["n_nonspeech"])
+        total_ns += n_ns_cur
+        total_hal += int(res["n_hallucinated"])
+        if n_ns_cur > 0:
+            ns_margin_weighted += float(res["mean_nonspeech_margin"]) * float(n_ns_cur)
+        for ex in res["hallucinated_examples"]:
+            all_hals.append({"prompt": label, **ex})
+        n_sp_cur = int(res["n_speech"])
+        total_sp += n_sp_cur
+        total_sp_exact += int(res["speech_exact_match_count"])
+        if n_sp_cur > 0:
+            step0_kl_weighted += float(res["mean_speech_step0_kl"]) * float(n_sp_cur)
+            mean_kl_weighted += float(res["mean_speech_kl"]) * float(n_sp_cur)
+            max_kls.append(float(res["max_speech_kl"]))
+        for df in res["speech_diffs"]:
+            all_sp_diffs.append({"prompt": label, **df})
 
     for p_spec in prompts:
         label = _prompt_label(p_spec)
         res = _eval_overlay_on_sets(
             adapter,
             nonspeech_encoded,
-            speech_baselines_by_prompt[label],
+            speech_baselines_by_prompt.get(label, ()),
             p_spec,
             overlay=overlay,
             base_overlay=base_overlay,
             max_new_tokens=max_new_tokens,
         )
-        per_prompt[label] = res
-        total_ns += int(res["n_nonspeech"])
-        total_hal += int(res["n_hallucinated"])
-        if res["n_nonspeech"] > 0:
-            ns_margins.append(float(res["mean_nonspeech_margin"]))
-        for ex in res["hallucinated_examples"]:
-            all_hals.append({"prompt": label, **ex})
-        total_sp += int(res["n_speech"])
-        total_sp_exact += int(res["speech_exact_match_count"])
-        if res["n_speech"] > 0:
-            step0_kls.append(float(res["mean_speech_step0_kl"]))
-            mean_kls.append(float(res["mean_speech_kl"]))
-            max_kls.append(float(res["max_speech_kl"]))
-        for df in res["speech_diffs"]:
-            all_sp_diffs.append({"prompt": label, **df})
+        _accumulate(label, res)
+
+    if extra_speech_prompts:
+        for label, p_spec in extra_speech_prompts.items():
+            if label in per_prompt:
+                continue
+            sp_rows = speech_baselines_by_prompt.get(label, ())
+            if not sp_rows:
+                continue
+            res = _eval_overlay_on_sets(
+                adapter,
+                (),
+                sp_rows,
+                p_spec,
+                overlay=overlay,
+                base_overlay=base_overlay,
+                max_new_tokens=max_new_tokens,
+            )
+            _accumulate(label, res)
 
     return {
         "n_nonspeech": total_ns,
         "n_hallucinated": total_hal,
         "hallucination_rate": float(total_hal / total_ns) if total_ns > 0 else 0.0,
-        "mean_nonspeech_margin": float(np.mean(ns_margins)) if ns_margins else 0.0,
+        "mean_nonspeech_margin": float(ns_margin_weighted / total_ns) if total_ns > 0 else 0.0,
         "hallucinated_examples": all_hals,
         "n_speech": total_sp,
         "speech_exact_match_count": total_sp_exact,
         "speech_exact_match_rate": float(total_sp_exact / total_sp) if total_sp > 0 else 1.0,
-        "mean_speech_step0_kl": float(np.mean(step0_kls)) if step0_kls else 0.0,
-        "mean_speech_kl": float(np.mean(mean_kls)) if mean_kls else 0.0,
+        "mean_speech_step0_kl": float(step0_kl_weighted / total_sp) if total_sp > 0 else 0.0,
+        "mean_speech_kl": float(mean_kl_weighted / total_sp) if total_sp > 0 else 0.0,
         "max_speech_kl": float(np.max(max_kls)) if max_kls else 0.0,
         "speech_diffs": all_sp_diffs,
         "per_prompt": per_prompt,
     }
+
+
+def _render_multi_prompt_gate_markdown(
+    before_eval: Mapping[str, Any],
+    after_eval: Mapping[str, Any],
+    *,
+    gate_passed: bool,
+    primary_label: str,
+    sim_quant: str,
+) -> str:
+    """Renders the multi-prompt aggregate & per-mode gate table appended to Markdown edit reports."""
+    n_ns = int(after_eval["n_nonspeech"])
+    n_sp = int(after_eval["n_speech"])
+    ns_res = (100.0 / n_ns) if n_ns > 0 else float("inf")
+    sp_res = (100.0 / n_sp) if n_sp > 0 else float("inf")
+    per_after: Mapping[str, Any] = after_eval.get("per_prompt", {})
+    per_before: Mapping[str, Any] = before_eval.get("per_prompt", {})
+    mean_kl = float(after_eval.get("mean_speech_kl", after_eval["mean_speech_step0_kl"]))
+    max_kl = float(after_eval.get("max_speech_kl", after_eval["mean_speech_step0_kl"]))
+
+    lines: list[str] = [
+        "",
+        "## Multi-Prompt Held-Out Gate Summary",
+        "",
+        f"> Per-clip table above reflects `{primary_label}` non-speech and native/primary speech diffs; "
+        f"the held-out gate below aggregates all {len(per_after)} evaluated prompt modes (`sim_quant={sim_quant}`).",
+        "",
+        f"- **Gate status:** `{'PASS' if gate_passed else 'FAIL'}`",
+        f"- **Aggregate Non-Speech HR:** `{before_eval['n_hallucinated']}/{n_ns}` "
+        f"({100.0 * before_eval['hallucination_rate']:.1f}%) -> "
+        f"`{after_eval['n_hallucinated']}/{n_ns}` ({100.0 * after_eval['hallucination_rate']:.1f}%, "
+        f"`N={n_ns}`, `100/N={ns_res:.1f}%`)",
+        f"- **Aggregate Non-Speech Margin:** `{before_eval['mean_nonspeech_margin']:+.3f}` -> "
+        f"`{after_eval['mean_nonspeech_margin']:+.3f}`",
+        f"- **Aggregate Speech Exact Match:** `{after_eval['speech_exact_match_count']}/{n_sp}` "
+        f"({100.0 * after_eval['speech_exact_match_rate']:.1f}%, `N={n_sp}`, `100/N={sp_res:.1f}%`)",
+        f"- **Aggregate Speech KL:** `mean={mean_kl:.5f}` | `max={max_kl:.5f}`",
+        "",
+        "| Prompt Mode | NS HR Before | NS HR After | NS Margin Before | NS Margin After "
+        "| Speech Exact | Mean Speech KL | Max Speech KL |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for mode_label, a_res in per_after.items():
+        b_res = per_before.get(mode_label, a_res)
+        m_ns = int(a_res["n_nonspeech"])
+        m_sp = int(a_res["n_speech"])
+        if m_ns > 0:
+            b_hr = f"{b_res['n_hallucinated']}/{m_ns} ({100.0 * b_res['hallucination_rate']:.1f}%)"
+            a_hr = f"{a_res['n_hallucinated']}/{m_ns} ({100.0 * a_res['hallucination_rate']:.1f}%)"
+            b_mar = f"{b_res['mean_nonspeech_margin']:+.3f}"
+            a_mar = f"{a_res['mean_nonspeech_margin']:+.3f}"
+        else:
+            b_hr = a_hr = b_mar = a_mar = "n/a"
+        if m_sp > 0:
+            sp_ex = f"{a_res['speech_exact_match_count']}/{m_sp}"
+            sp_mkl = f"{float(a_res.get('mean_speech_kl', a_res['mean_speech_step0_kl'])):.5f}"
+            sp_xkl = f"{float(a_res.get('max_speech_kl', a_res['mean_speech_step0_kl'])):.5f}"
+        else:
+            sp_ex = "0/0"
+            sp_mkl = sp_xkl = "n/a"
+        lines.append(
+            f"| `{mode_label}` | {b_hr} | {a_hr} | {b_mar} | {a_mar} | {sp_ex} | {sp_mkl} | {sp_xkl} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _render_multi_prompt_gate_html(
+    before_eval: Mapping[str, Any],
+    after_eval: Mapping[str, Any],
+    *,
+    gate_passed: bool,
+    primary_label: str,
+    sim_quant: str,
+) -> str:
+    """Renders an inline HTML panel matching `_render_multi_prompt_gate_markdown` for zero-JS diff reports."""
+    n_ns = int(after_eval["n_nonspeech"])
+    n_sp = int(after_eval["n_speech"])
+    per_after: Mapping[str, Any] = after_eval.get("per_prompt", {})
+    per_before: Mapping[str, Any] = before_eval.get("per_prompt", {})
+    mean_kl = float(after_eval.get("mean_speech_kl", after_eval["mean_speech_step0_kl"]))
+    max_kl = float(after_eval.get("max_speech_kl", after_eval["mean_speech_step0_kl"]))
+
+    rows: list[str] = []
+    for mode_label, a_res in per_after.items():
+        b_res = per_before.get(mode_label, a_res)
+        m_ns = int(a_res["n_nonspeech"])
+        m_sp = int(a_res["n_speech"])
+        if m_ns > 0:
+            b_hr = f"{b_res['n_hallucinated']}/{m_ns} ({100.0 * b_res['hallucination_rate']:.1f}%)"
+            a_hr = f"{a_res['n_hallucinated']}/{m_ns} ({100.0 * a_res['hallucination_rate']:.1f}%)"
+            b_mar = f"{b_res['mean_nonspeech_margin']:+.3f}"
+            a_mar = f"{a_res['mean_nonspeech_margin']:+.3f}"
+        else:
+            b_hr = a_hr = b_mar = a_mar = "n/a"
+        if m_sp > 0:
+            sp_ex = f"{a_res['speech_exact_match_count']}/{m_sp}"
+            sp_mkl = f"{float(a_res.get('mean_speech_kl', a_res['mean_speech_step0_kl'])):.5f}"
+            sp_xkl = f"{float(a_res.get('max_speech_kl', a_res['mean_speech_step0_kl'])):.5f}"
+        else:
+            sp_ex = "0/0"
+            sp_mkl = sp_xkl = "n/a"
+        rows.append(
+            "<tr>"
+            f"<td><code>{html.escape(str(mode_label))}</code></td>"
+            f"<td>{html.escape(b_hr)}</td><td>{html.escape(a_hr)}</td>"
+            f"<td>{html.escape(b_mar)}</td><td>{html.escape(a_mar)}</td>"
+            f"<td>{html.escape(sp_ex)}</td><td>{html.escape(sp_mkl)}</td><td>{html.escape(sp_xkl)}</td>"
+            "</tr>"
+        )
+    status_txt = "PASS" if gate_passed else "FAIL"
+    return (
+        "<h2>Multi-Prompt Held-Out Gate Summary</h2>"
+        f'<div class="meta">Primary diff prompt: <code>{html.escape(primary_label)}</code> | '
+        f"Evaluated modes: {len(per_after)} | sim_quant: <code>{html.escape(sim_quant)}</code> | "
+        f"Gate: <strong>{status_txt}</strong></div>"
+        '<div class="cards">'
+        f'<div class="card"><div class="label">Aggregate NS HR</div>'
+        f'<div class="value">{before_eval["n_hallucinated"]}/{n_ns} &rarr; '
+        f'{after_eval["n_hallucinated"]}/{n_ns}</div></div>'
+        f'<div class="card"><div class="label">Aggregate NS Margin</div>'
+        f'<div class="value">{before_eval["mean_nonspeech_margin"]:+.2f} &rarr; '
+        f'{after_eval["mean_nonspeech_margin"]:+.2f}</div></div>'
+        f'<div class="card"><div class="label">Speech Exact</div>'
+        f'<div class="value">{after_eval["speech_exact_match_count"]}/{n_sp}</div></div>'
+        f'<div class="card"><div class="label">Speech Mean / Max KL</div>'
+        f'<div class="value">{mean_kl:.4f} / {max_kl:.4f}</div></div>'
+        "</div>"
+        '<div class="panel"><table><thead><tr>'
+        "<th>Prompt Mode</th><th>NS HR Before</th><th>NS HR After</th>"
+        "<th>NS Margin Before</th><th>NS Margin After</th>"
+        "<th>Speech Exact</th><th>Mean Speech KL</th><th>Max Speech KL</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
 
 
 def run_fit_lens(args: argparse.Namespace) -> int:
@@ -669,6 +1053,7 @@ def run_edit_weights(args: argparse.Namespace) -> int:
         max_dir_clips=args.max_nonspeech,
     )
     all_speech = _load_wav_pairs(Path(args.speech_dir), max_clips=args.max_speech)
+    calib_sp_lang_map = _load_clip_language_map(Path(args.speech_dir))
 
     if args.heldout_nonspeech_dir:
         calib_ns = all_nonspeech
@@ -685,9 +1070,11 @@ def run_edit_weights(args: argparse.Namespace) -> int:
     if args.heldout_speech_dir:
         calib_sp = all_speech
         heldout_sp = _load_wav_pairs(Path(args.heldout_speech_dir))
+        heldout_sp_lang_map = _load_clip_language_map(Path(args.heldout_speech_dir))
     elif len(all_speech) >= 4:
         calib_sp = [c for i, c in enumerate(all_speech) if i % 2 == 0]
         heldout_sp = [c for i, c in enumerate(all_speech) if i % 2 == 1]
+        heldout_sp_lang_map = calib_sp_lang_map
     else:
         raise ValueError(
             f"Need at least 4 speech clips for automatic calib/held-out split (got {len(all_speech)}); "
@@ -700,10 +1087,11 @@ def run_edit_weights(args: argparse.Namespace) -> int:
 
     fsm.dispatch(WeightEditEvent.LOAD_CALIBRATION)
     calib_prompts_weighted = (
-        _build_multi_prompt_calib(prompt, verbatim_boost=args.verbatim_boost)
+        _build_multi_prompt_calib(prompt, verbatim_boost=args.verbatim_boost, adapter=adapter)
         if args.multi_prompt
         else [(prompt, 1.0)]
     )
+    calib_prompt_specs = [p for p, _w in calib_prompts_weighted]
     eval_prompts = _build_multi_prompt_eval(adapter, prompt) if args.multi_prompt else [prompt]
 
     default_k = min(2, model.cfg.dec_layers) if solver is EditSolver.SEQUENTIAL_VJP else 1
@@ -739,27 +1127,6 @@ def run_edit_weights(args: argparse.Namespace) -> int:
                     for hs in beneficial[: args.max_calm_heads]
                 }
 
-        speech_items: list[tuple[Any, ...]] = []
-        for idx_sp, (_name, pcm) in enumerate(calib_sp):
-            for p_spec, _pw in calib_prompts_weighted:
-                speech_items.append((pcm, p_spec))
-                if args.augment_speech_cov:
-                    quiet_pcm, noisy_pcm = _augment_speech_pcm(pcm, seed=20261215 + idx_sp)
-                    speech_items.append((quiet_pcm, p_spec))
-                    speech_items.append((noisy_pcm, p_spec))
-
-        speech_covs, total_speech_tokens = collect_speech_covariances(
-            adapter,
-            speech_items,
-            layers,
-            max_new_tokens=args.max_new_tokens,
-            need_eigh=args.use_exact_nullspace,
-        )
-        trigger_encs = [model.encode(pcm, compute_aux=False).enc_bridged for _name, pcm in calib_ns]
-        trailing_items: list[tuple[Any, ...]] | None = None
-        if args.trailing_silence:
-            trailing_items = [(pcm, p_spec) for _name, pcm in calib_sp for p_spec, _pw in calib_prompts_weighted]
-
         seq_cfg = SequentialEditConfig(
             layers=tuple(layers),
             lambda_preserve=args.lambda_preserve,
@@ -772,6 +1139,63 @@ def run_edit_weights(args: argparse.Namespace) -> int:
             use_exact_nullspace=bool(args.use_exact_nullspace),
             nullspace_tol=args.nullspace_rel_tol,
         )
+
+        # Pre-encode every speech WAV (plus optional quiet/noisy & trailing-silence copies) ONCE before prompt pairing.
+        speech_items: list[tuple[Any, ...]] = []
+        trailing_items: list[tuple[Any, ...]] | None = [] if args.trailing_silence else None
+        for idx_sp, (name, pcm) in enumerate(calib_sp):
+            enc_base = model.encode(pcm, compute_aux=False).enc_bridged
+            enc_quiet: np.ndarray | None = None
+            enc_noisy: np.ndarray | None = None
+            if args.augment_speech_cov:
+                quiet_pcm, noisy_pcm = _augment_speech_pcm(pcm, seed=20261215 + idx_sp)
+                enc_quiet = model.encode(quiet_pcm, compute_aux=False).enc_bridged
+                enc_noisy = model.encode(noisy_pcm, compute_aux=False).enc_bridged
+            enc_padded: np.ndarray | None = None
+            if args.trailing_silence:
+                if seq_cfg.trailing_pad_samples > 0:
+                    padded_pcm = np.concatenate(
+                        [pcm, np.zeros((seq_cfg.trailing_pad_samples,), dtype=pcm.dtype)]
+                    )
+                    enc_padded = model.encode(padded_pcm, compute_aux=False).enc_bridged
+                else:
+                    enc_padded = enc_base
+
+            clip_prompts = (
+                _select_speech_prompts_for_clip(
+                    adapter,
+                    name,
+                    prompt,
+                    calib_prompts=calib_prompt_specs,
+                    lang_map=calib_sp_lang_map,
+                    include_auto_verbatim=True,
+                )
+                if args.multi_prompt
+                else [prompt]
+            )
+            for p_spec in clip_prompts:
+                speech_items.append((enc_base, p_spec))
+                if enc_quiet is not None and enc_noisy is not None:
+                    speech_items.append((enc_quiet, p_spec))
+                    speech_items.append((enc_noisy, p_spec))
+                if trailing_items is not None and enc_padded is not None:
+                    ref_gen, _txt, _tr = adapter.decode_greedy(
+                        enc_base,
+                        p_spec,
+                        max_new_tokens=args.max_new_tokens,
+                        overlay=None,
+                    )
+                    trailing_items.append((enc_padded, p_spec, list(ref_gen)))
+
+        speech_covs, total_speech_tokens = collect_speech_covariances(
+            adapter,
+            speech_items,
+            layers,
+            max_new_tokens=args.max_new_tokens,
+            need_eigh=args.use_exact_nullspace,
+        )
+        trigger_encs = [model.encode(pcm, compute_aux=False).enc_bridged for _name, pcm in calib_ns]
+
         deltas, seq_diags = solve_sequential_exact_vjp(
             adapter,
             trigger_encs,
@@ -903,19 +1327,17 @@ def run_edit_weights(args: argparse.Namespace) -> int:
     ho_ns_enc = [(name, model.encode(pcm, compute_aux=False).enc_bridged) for name, pcm in heldout_ns]
     ho_sp_encs = [(name, model.encode(pcm, compute_aux=False).enc_bridged) for name, pcm in heldout_sp]
 
-    speech_baselines_by_prompt: dict[str, list[tuple[str, np.ndarray, str, list[int]]]] = {}
-    for p_spec in eval_prompts:
-        label = _prompt_label(p_spec)
-        rows: list[tuple[str, np.ndarray, str, list[int]]] = []
-        for name, enc_b in ho_sp_encs:
-            gen_ids, txt, _tr = adapter.decode_greedy(
-                enc_b,
-                p_spec,
-                max_new_tokens=args.max_new_tokens,
-                overlay=before_ov,
-            )
-            rows.append((name, enc_b, txt, list(gen_ids)))
-        speech_baselines_by_prompt[label] = rows
+    speech_baselines_by_prompt, extra_speech_prompts = _build_speech_baselines_by_prompt(
+        adapter,
+        ho_sp_encs,
+        prompt,
+        eval_prompts=eval_prompts,
+        calib_prompts=calib_prompt_specs,
+        multi_prompt=bool(args.multi_prompt),
+        overlay=before_ov,
+        max_new_tokens=args.max_new_tokens,
+        lang_map=heldout_sp_lang_map,
+    )
 
     before_eval = _eval_overlay_multi_prompt(
         adapter,
@@ -925,6 +1347,7 @@ def run_edit_weights(args: argparse.Namespace) -> int:
         overlay=before_ov,
         base_overlay=before_ov,
         max_new_tokens=args.max_new_tokens,
+        extra_speech_prompts=extra_speech_prompts,
     )
     after_eval = _eval_overlay_multi_prompt(
         adapter,
@@ -934,6 +1357,7 @@ def run_edit_weights(args: argparse.Namespace) -> int:
         overlay=after_ov,
         base_overlay=before_ov,
         max_new_tokens=args.max_new_tokens,
+        extra_speech_prompts=extra_speech_prompts,
     )
 
     after_mean_kl = float(after_eval.get("mean_speech_kl", after_eval["mean_speech_step0_kl"]))
@@ -963,6 +1387,7 @@ def run_edit_weights(args: argparse.Namespace) -> int:
         "strategy": strategy.value,
         "sim_quant": sim_quant_mode.value,
         "multi_prompt": bool(args.multi_prompt),
+        "calib_prompts": [{"prompt": _prompt_label(p), "weight": float(w)} for p, w in calib_prompts_weighted],
         "eval_prompts": [_prompt_label(p) for p in eval_prompts],
         "prompt": {"lang": args.lang, "mode": args.mode},
         "calib_audit": calib_audit_summary,
@@ -1004,20 +1429,59 @@ def run_edit_weights(args: argparse.Namespace) -> int:
 
     if args.report_md or args.report_html:
         ho_diff_clips = [(f"ns:{n}", e) for n, e in ho_ns_enc] + [(f"sp:{n}", e) for n, e in ho_sp_encs]
+        if args.multi_prompt:
+            sp_diff_prompts = [
+                _select_speech_prompts_for_clip(
+                    adapter,
+                    n,
+                    prompt,
+                    calib_prompts=calib_prompt_specs,
+                    lang_map=heldout_sp_lang_map,
+                    include_auto_verbatim=False,
+                )[0]
+                for n, _e in ho_sp_encs
+            ]
+            diff_prompts: Any = [prompt] * len(ho_ns_enc) + sp_diff_prompts
+        else:
+            diff_prompts = prompt
         diff_res = compare_checkpoints(
             adapter,
             adapter,
             ho_diff_clips,
-            prompt,
+            diff_prompts,
             max_new_tokens=args.max_new_tokens,
             overlay_a=before_ov,
             overlay_b=after_ov,
         )
+        primary_label = _prompt_label(prompt)
         if args.report_md:
-            md_path = _write_text_file(args.report_md, render_diff_markdown(diff_res))
+            md_content = render_diff_markdown(diff_res)
+            if args.multi_prompt:
+                md_content = md_content + _render_multi_prompt_gate_markdown(
+                    before_eval,
+                    after_eval,
+                    gate_passed=gate_ok,
+                    primary_label=primary_label,
+                    sim_quant=sim_quant_mode.value,
+                )
+            md_path = _write_text_file(args.report_md, md_content)
             print(f"[edit] wrote {md_path}")
         if args.report_html:
-            html_path = _write_text_file(args.report_html, render_diff_html(diff_res))
+            html_content = render_diff_html(diff_res)
+            if args.multi_prompt:
+                gate_html = _render_multi_prompt_gate_html(
+                    before_eval,
+                    after_eval,
+                    gate_passed=gate_ok,
+                    primary_label=primary_label,
+                    sim_quant=sim_quant_mode.value,
+                )
+                closing = "</div></body></html>"
+                if closing in html_content:
+                    html_content = html_content.replace(closing, gate_html + "\n" + closing, 1)
+                else:
+                    html_content = html_content + gate_html
+            html_path = _write_text_file(args.report_html, html_content)
             print(f"[edit] wrote {html_path}")
 
     if args.json_out:

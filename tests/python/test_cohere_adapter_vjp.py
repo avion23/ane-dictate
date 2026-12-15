@@ -15,6 +15,7 @@ from ane_weights.cohere.adapter import CohereAsrAdapter
 from ane_weights.cohere.reference import CohereReferenceModel, CohereTokenizer
 from ane_weights.cohere.spec import CohereConfig, PromptSpec, TranscriptMode
 from ane_weights.interp.protocol import ActivationPatch, AsrDecoderAdapter, SubblockCotangents
+from ane_weights.interp.solver import collect_speech_covariances
 from ane_weights.safetensors_io import STOCK_SAFETENSORS_NAME, save_safetensors_numpy
 
 
@@ -22,6 +23,7 @@ def _build_tiny_cohere_parts(
     seed: int = 20261215,
     *,
     compute_dtype: np.dtype = np.float64,
+    extra_vocab: tuple[str, ...] = (),
 ) -> tuple[CohereConfig, dict[str, np.ndarray], CohereTokenizer, list[str]]:
     rng = np.random.default_rng(seed)
     vocab_tokens = [
@@ -45,7 +47,10 @@ def _build_tiny_cohere_parts(
         "\u2581Yeah",
         ".",
     ]
-    while len(vocab_tokens) < 40:
+    for tok_s in extra_vocab:
+        if tok_s not in vocab_tokens:
+            vocab_tokens.append(tok_s)
+    while len(vocab_tokens) < max(40, len(vocab_tokens)):
         vocab_tokens.append(f"\u2581w{len(vocab_tokens)}")
     tok = CohereTokenizer.from_vocab(vocab_tokens)
 
@@ -161,8 +166,13 @@ def _build_tiny_cohere_parts(
     return cfg, weights, tok, vocab_tokens
 
 
-def _make_tiny_model(seed: int = 20261215, *, compute_dtype: np.dtype = np.float64) -> CohereReferenceModel:
-    cfg, weights, tok, _ = _build_tiny_cohere_parts(seed=seed, compute_dtype=compute_dtype)
+def _make_tiny_model(
+    seed: int = 20261215,
+    *,
+    compute_dtype: np.dtype = np.float64,
+    extra_vocab: tuple[str, ...] = (),
+) -> CohereReferenceModel:
+    cfg, weights, tok, _ = _build_tiny_cohere_parts(seed=seed, compute_dtype=compute_dtype, extra_vocab=extra_vocab)
     return CohereReferenceModel.from_synthetic(cfg, weights, tok, compute_dtype=compute_dtype)
 
 
@@ -255,9 +265,13 @@ def test_cohere_asr_adapter_protocol_and_fail_loud_contracts() -> None:
     assert model.tokenizer.nospeech_id in s_ids
     assert model.tokenizer.space_prefix_id in s_ids
     assert adapter.is_empty_output([], "")
+    assert adapter.is_empty_output([model.tokenizer.space_prefix_id], "")
     assert adapter.is_empty_output([model.tokenizer.space_prefix_id, model.tokenizer.eos_id], "")
     hello_id = model.tokenizer.token_to_id("\u2581hello")
     assert not adapter.is_empty_output([hello_id], "hello")
+    # Step-1 hallucination after leading '▁' and non-terminating repeated '▁' must never be masked as empty.
+    assert not adapter.is_empty_output([model.tokenizer.space_prefix_id, hello_id], "hello")
+    assert not adapter.is_empty_output([model.tokenizer.space_prefix_id, model.tokenizer.space_prefix_id], "")
 
     logits = np.full((model.cfg.dec_vocab,), -5.0, dtype=np.float64)
     logits[model.tokenizer.eos_id] = 1.0
@@ -692,4 +706,182 @@ def test_cohere_trace_cli_v2_subcommands_end_to_end(tmp_path: Path) -> None:
     assert "mean_speech_kl" in edit_payload["heldout_after"]
     assert "max_speech_kl" in edit_payload["heldout_after"]
     assert "# ASR Checkpoint Comparison Report" in edit_md.read_text(encoding="utf-8")
-    assert "<svg" in edit_html.read_text(encoding="utf-8")
+    md_text = edit_md.read_text(encoding="utf-8")
+    html_text = edit_html.read_text(encoding="utf-8")
+    assert "## Multi-Prompt Held-Out Gate Summary" in md_text
+    assert "Multi-Prompt Held-Out Gate Summary" in html_text
+    for ev_label in edit_payload["eval_prompts"]:
+        assert f"`{ev_label}`" in md_text
+    assert "<svg" in html_text
+
+
+def test_multi_prompt_calib_covers_all_eval_languages_and_v2_weights() -> None:
+    model_full = _make_tiny_model(
+        seed=601,
+        compute_dtype=np.float64,
+        extra_vocab=("<|es|>", "<|it|>", "<|zh|>"),
+    )
+    adapter_full = CohereAsrAdapter(model_full)
+
+    vb = 1.5
+    for primary in (
+        PromptSpec(language="de", transcript_mode=TranscriptMode.CLEAN),
+        PromptSpec(language="en", transcript_mode=TranscriptMode.CLEAN),
+        PromptSpec(language=None, transcript_mode=TranscriptMode.CLEAN),
+        PromptSpec(language="it", transcript_mode=TranscriptMode.CLEAN),
+    ):
+        calib = trace_cli._build_multi_prompt_calib(primary, verbatim_boost=vb, adapter=adapter_full)
+        ev = trace_cli._build_multi_prompt_eval(adapter_full, primary)
+        calib_langs = {spec.language for spec, _w in calib if spec.language is not None}
+        eval_langs = {spec.language for spec in ev if spec.language is not None}
+        assert eval_langs.issubset(calib_langs), f"Uncalibrated eval langs for {primary}: {eval_langs - calib_langs}"
+
+    # Verify exact proven v2 weights and 8 eval modes for standard primary ("de":clean).
+    de_primary = PromptSpec(language="de", transcript_mode=TranscriptMode.CLEAN)
+    calib_map = {
+        trace_cli._prompt_label(spec): weight
+        for spec, weight in trace_cli._build_multi_prompt_calib(de_primary, verbatim_boost=vb, adapter=adapter_full)
+    }
+    assert calib_map == {
+        "de:clean": pytest.approx(1.0),
+        "fr:clean": pytest.approx(1.2),
+        "es:clean": pytest.approx(1.0),
+        "en:clean": pytest.approx(1.0),
+        "de:verbatim": pytest.approx(1.8 * vb),
+        "en:verbatim": pytest.approx(2.5 * vb),
+        "auto:verbatim": pytest.approx(1.5 * vb),
+    }
+    eval_labels = [trace_cli._prompt_label(p) for p in trace_cli._build_multi_prompt_eval(adapter_full, de_primary)]
+    assert eval_labels == [
+        "auto:clean",
+        "en:clean",
+        "de:clean",
+        "fr:clean",
+        "es:clean",
+        "auto:verbatim",
+        "en:verbatim",
+        "de:verbatim",
+    ]
+
+    # Tiny tokenizer lacking <|es|> still keeps calib and eval aligned with zero KeyError.
+    adapter_tiny = CohereAsrAdapter(_make_tiny_model(seed=602, compute_dtype=np.float64))
+    calib_tiny = trace_cli._build_multi_prompt_calib(de_primary, verbatim_boost=vb, adapter=adapter_tiny)
+    eval_tiny = trace_cli._build_multi_prompt_eval(adapter_tiny, de_primary)
+    assert {p.language for p in eval_tiny if p.language is not None}.issubset(
+        {p.language for p, _w in calib_tiny if p.language is not None}
+    )
+
+
+def test_collect_speech_covariances_accepts_preencoded_2d_without_reencoding() -> None:
+    model = _make_tiny_model(seed=701, compute_dtype=np.float64)
+    adapter = CohereAsrAdapter(model)
+    rng = np.random.default_rng(702)
+    pcm = (rng.standard_normal(3200) * 0.2).astype(np.float32)
+    enc_bridged = model.encode(pcm, compute_aux=False).enc_bridged
+
+    prompts = [
+        PromptSpec(language="en", transcript_mode=TranscriptMode.CLEAN),
+        PromptSpec(language="de", transcript_mode=TranscriptMode.CLEAN),
+        PromptSpec(language="fr", transcript_mode=TranscriptMode.CLEAN),
+        PromptSpec(language=None, transcript_mode=TranscriptMode.VERBATIM),
+    ]
+    ref_covs, ref_toks = collect_speech_covariances(
+        adapter,
+        [(pcm, p) for p in prompts],
+        layers=(0, 1),
+        max_new_tokens=3,
+    )
+
+    encode_calls = 0
+    orig_encode = adapter.encode
+
+    def _counting_encode(audio: np.ndarray, *, compute_aux: bool = False) -> object:
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_encode(audio, compute_aux=compute_aux)
+
+    adapter.encode = _counting_encode  # type: ignore[method-assign]
+    pre_covs, pre_toks = collect_speech_covariances(
+        adapter,
+        [(enc_bridged, p) for p in prompts],
+        layers=(0, 1),
+        max_new_tokens=3,
+    )
+    assert encode_calls == 0
+    assert pre_toks == ref_toks
+    for ly in (0, 1):
+        assert np.allclose(pre_covs[ly].matrix, ref_covs[ly].matrix, atol=1e-12)
+
+
+def test_language_prefix_inference_prevents_cross_language_prompt_forcing(tmp_path: Path) -> None:
+    assert trace_cli._infer_clip_language("zh_cn-foo.wav") == "zh"
+    assert trace_cli._infer_clip_language("de_de-1756.wav") == "de"
+    assert trace_cli._infer_clip_language("en-us_sample.wav") == "en"
+    assert trace_cli._infer_clip_language("sp_0.wav") is None
+
+    # Sibling samples.json overrides unprefixed filenames.
+    samples_json = tmp_path / "samples.json"
+    samples_json.write_text(
+        json.dumps([{"wav": "clip_42.wav", "language": "it_IT"}, {"wav": "clip_99.wav", "lang": "ru"}]),
+        encoding="utf-8",
+    )
+    lang_map = trace_cli._load_clip_language_map(tmp_path)
+    assert trace_cli._infer_clip_language("clip_42.wav", lang_map=lang_map) == "it"
+    assert trace_cli._infer_clip_language("clip_99.wav", lang_map=lang_map) == "ru"
+
+    model = _make_tiny_model(
+        seed=801,
+        compute_dtype=np.float64,
+        extra_vocab=("<|es|>", "<|zh|>", "<|it|>"),
+    )
+    adapter = CohereAsrAdapter(model)
+    primary = PromptSpec(language="de", transcript_mode=TranscriptMode.CLEAN)
+    calib_prompts = [p for p, _w in trace_cli._build_multi_prompt_calib(primary, verbatim_boost=1.5, adapter=adapter)]
+    eval_prompts = trace_cli._build_multi_prompt_eval(adapter, primary)
+
+    rng = np.random.default_rng(802)
+    enc_zh = rng.standard_normal((4, model.cfg.dec_hidden))
+    enc_de = rng.standard_normal((4, model.cfg.dec_hidden))
+    enc_ns = rng.standard_normal((4, model.cfg.dec_hidden))
+
+    baselines, extra_prompts = trace_cli._build_speech_baselines_by_prompt(
+        adapter,
+        [("zh_cn-foo.wav", enc_zh), ("de_de-1756.wav", enc_de)],
+        primary,
+        eval_prompts=eval_prompts,
+        calib_prompts=calib_prompts,
+        multi_prompt=True,
+        overlay=None,
+        max_new_tokens=2,
+    )
+    clips_by_prompt = {label: [row[0] for row in rows] for label, rows in baselines.items()}
+
+    # zh_cn-foo.wav must NEVER be forced through fr/de/en/es prompts!
+    for forbidden in ("de:clean", "fr:clean", "es:clean", "en:clean", "de:verbatim", "en:verbatim", "auto:verbatim"):
+        assert "zh_cn-foo.wav" not in clips_by_prompt.get(forbidden, [])
+    assert clips_by_prompt["zh:clean"] == ["zh_cn-foo.wav"]
+    assert "zh_cn-foo.wav" in clips_by_prompt["auto:clean"]
+    assert "zh:clean" in extra_prompts
+
+    # de_de-1756.wav is evaluated under native de:clean, auto:clean, and calibrated de:verbatim only.
+    assert clips_by_prompt["de:clean"] == ["de_de-1756.wav"]
+    assert clips_by_prompt["de:verbatim"] == ["de_de-1756.wav"]
+    assert "de_de-1756.wav" in clips_by_prompt["auto:clean"]
+    for forbidden in ("fr:clean", "es:clean", "en:clean", "en:verbatim", "zh:clean"):
+        assert "de_de-1756.wav" not in clips_by_prompt.get(forbidden, [])
+
+    # Multi-prompt eval runs all 8 non-speech modes + native zh:clean speech-only bucket cleanly.
+    res = trace_cli._eval_overlay_multi_prompt(
+        adapter,
+        [("ns_0.wav", enc_ns)],
+        baselines,
+        eval_prompts,
+        overlay=None,
+        base_overlay=None,
+        max_new_tokens=2,
+        extra_speech_prompts=extra_prompts,
+    )
+    assert res["n_nonspeech"] == len(eval_prompts)
+    assert res["per_prompt"]["zh:clean"]["n_nonspeech"] == 0
+    assert res["per_prompt"]["zh:clean"]["n_speech"] == 1
+    assert res["n_speech"] == 5  # zh:(zh:clean, auto:clean) + de:(de:clean, auto:clean, de:verbatim)

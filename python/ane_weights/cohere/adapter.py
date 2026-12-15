@@ -68,7 +68,12 @@ def tokenizer_silence_ids(tokenizer: Any) -> frozenset[int]:
 
 
 def tokenizer_contrast_stop_id(logits: np.ndarray, tokenizer: Any) -> int:
-    """Selects the stronger silence-basin attractor (`<|endoftext|>` vs `▁`) for step-0 margin contrast."""
+    """Selects the stronger silence-basin attractor (`<|endoftext|>` vs `▁`) for step-0 margin contrast.
+
+    Cohere Transcribe 2.0 often terminates true silence via the 2-token basin `▁ -> <|endoftext|>`, so step-0
+    margins contrast against `argmax({EOS, ▁})`. Callers pair this with `is_empty_output(gen_ids, text, ...)`
+    so non-empty step-1 hallucinations (e.g. `['▁', '嗯.']`) and repeated `'▁'` loops are never masked.
+    """
     arr = np.asarray(logits, dtype=np.float64)
     if arr.ndim != 1 or arr.size < 2:
         raise ValueError(f"contrast_stop_id expects 1D logits with vocab >= 2, got shape {arr.shape}")
@@ -88,13 +93,23 @@ def tokenizer_is_empty_output(
     text: str,
     silence_ids: frozenset[int],
     logits0: np.ndarray | None = None,
+    *,
+    space_prefix_id: int | None = None,
 ) -> bool:
-    """Returns True iff decoded output lies purely in Cohere's silence basin (`[]`, `['▁']`, `['▁', EOS]`)."""
+    """Returns True iff decoded output lies purely in Cohere's silence basin (`[]`, `['▁']`, `['▁', EOS]`).
+
+    Always returns False when `text.strip()` is non-empty (so step-1 hallucinations like `['▁', '嗯.']` are
+    always flagged) or when `'▁'` repeats without terminating.
+    """
     if text.strip():
         return False
-    if any(int(tid) not in silence_ids for tid in gen_ids):
+    int_ids = [int(tid) for tid in gen_ids]
+    if any(tid not in silence_ids for tid in int_ids):
         return False
-    if not gen_ids and logits0 is not None:
+    if space_prefix_id is not None and space_prefix_id >= 0:
+        if sum(1 for tid in int_ids if tid == int(space_prefix_id)) > 1:
+            return False
+    if not int_ids and logits0 is not None:
         arr = np.asarray(logits0, dtype=np.float64)
         if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)):
             raise ValueError(f"is_empty_output received invalid logits0 with shape {arr.shape}")
@@ -169,7 +184,15 @@ class CohereAsrAdapter:
         logits0: np.ndarray | None = None,
     ) -> bool:
         """Returns True iff decoded output lies purely in Cohere's silence basin (`[]`, `['▁']`, `['▁', EOS]`)."""
-        return tokenizer_is_empty_output(gen_ids, text, self.silence_token_ids(), logits0=logits0)
+        spc_raw = getattr(self.model.tokenizer, "space_prefix_id", -1)
+        spc_id = int(spc_raw) if isinstance(spc_raw, (int, np.integer)) and int(spc_raw) >= 0 else None
+        return tokenizer_is_empty_output(
+            gen_ids,
+            text,
+            self.silence_token_ids(),
+            logits0=logits0,
+            space_prefix_id=spc_id,
+        )
 
     def encode(self, audio: np.ndarray, *, compute_aux: bool = False) -> Any:
         return self.model.encode(audio, compute_aux=compute_aux)

@@ -788,13 +788,20 @@ class SequentialEditConfig:
 
 
 def _to_enc_bridged(adapter: AsrDecoderAdapter, audio_or_enc: np.ndarray) -> np.ndarray:
+    """Resolves either 1D PCM (via `adapter.encode`) or pre-encoded 2D `[T_enc, D_dec]` `enc_bridged` directly."""
     arr = np.asarray(audio_or_enc)
     if arr.ndim == 1:
         enc_res = adapter.encode(arr, compute_aux=False)
-        return np.asarray(enc_res if isinstance(enc_res, np.ndarray) else enc_res.enc_bridged, dtype=np.float64)
-    if arr.ndim == 2:
-        return np.asarray(arr, dtype=np.float64)
-    raise ValueError(f"Expected 1D audio PCM or 2D enc_bridged, got shape {arr.shape}")
+        out = np.asarray(enc_res if isinstance(enc_res, np.ndarray) else enc_res.enc_bridged, dtype=np.float64)
+    elif arr.ndim == 2:
+        out = np.asarray(arr, dtype=np.float64)
+    else:
+        raise ValueError(f"Expected 1D audio PCM or 2D enc_bridged, got shape {arr.shape}")
+    if out.ndim != 2 or out.shape[0] == 0 or out.shape[1] != adapter.spec.dec_hidden:
+        raise ValueError(f"Expected 2D enc_bridged [T_enc >= 1, {adapter.spec.dec_hidden}], got shape {out.shape}")
+    if not np.all(np.isfinite(out)):
+        raise ValueError("enc_bridged contains non-finite values")
+    return out
 
 
 def collect_speech_covariances(
@@ -807,7 +814,11 @@ def collect_speech_covariances(
     target: str = "ffn_down",
     need_eigh: bool = False,
 ) -> tuple[dict[int, CovarianceSpec], int]:
-    """Collects exact per-layer speech input covariance `C_0 = E[x x^T]` over full speech decode traces."""
+    """Collects exact per-layer speech input covariance `C_0 = E[x x^T]` over full speech decode traces.
+
+    Each entry in `speech_items` is `(audio_or_enc, prompt[, ref_ids])`. Pre-encoded 2D `enc_bridged` arrays
+    are consumed directly without calling `adapter.encode()`, avoiding redundant encoder passes across prompts.
+    """
     if not speech_items:
         raise ValueError("speech_items must be non-empty")
     layer_list = tuple(int(layer) for layer in layers)
