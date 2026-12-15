@@ -2,6 +2,7 @@
 
 #include "asr/cohere/cohere_cpu.hpp"
 #include "asr/coreml_runtime.hpp"
+#include "core/audio_io.hpp"
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
@@ -487,6 +488,7 @@ class CohereCoreML final : public CohereBackend {
         CohereBucketChain *chain = nullptr;
         int valid_t = 0;
         double frontend_ms = 0.0;
+        size_t active_samples = 0;
     };
 
     explicit CohereCoreML(LoadedCohereCoreML &&loaded)
@@ -495,8 +497,12 @@ class CohereCoreML final : public CohereBackend {
 
     // Runs CPU mel + 8x Conv2D subsampler and packs FP16 IOSurface inputs/masks while no ANE stage or CPU decoder
     // is in flight (preserving ScratchShareGuard zero-RAM arena sharing and avoiding P-core GCD contention).
-    PreparedPiece prepare_piece_inputs(const float *samples, size_t n) {
-        if (!samples || n < size_t(2 * hop))
+    PreparedPiece prepare_piece_inputs(const float *samples, size_t n, double *running_speech_trimmed = nullptr) {
+        const size_t eff_n = trim_trailing_zero_pad(samples, n);
+        const bool silent = running_speech_trimmed
+                                ? is_piece_silent_or_bleed(samples, eff_n, *running_speech_trimmed)
+                                : is_silent(samples, eff_n);
+        if (!samples || eff_n < size_t(2 * hop) || silent)
             return {};
         const auto t0 = Clock::now();
         int mel_frames = 0;
@@ -529,7 +535,7 @@ class CohereCoreML final : public CohereBackend {
                 b.last_mask_t = valid_t;
             }
         }
-        return {&b, valid_t, fe_ms};
+        return {&b, valid_t, fe_ms, eff_n};
     }
 
     static double run_prepared_ane_stages(CohereBucketChain &b, int valid_t, std::vector<float> &dst_row) {
@@ -629,10 +635,11 @@ class CohereCoreML final : public CohereBackend {
         const auto t_pipe0 = Clock::now();
         std::vector<std::vector<Word>> out(plan.size());
 
+        double running_speech_trimmed = 0.0;
         PreparedPiece curr{};
         {
             ScratchShareGuard share(sub_scratch_, dec_scratch_);
-            curr = prepare_piece_inputs(samples + plan[0].at, plan[0].size);
+            curr = prepare_piece_inputs(samples + plan[0].at, plan[0].size, &running_speech_trimmed);
         }
         timing_.frontend_ms += curr.frontend_ms;
         if (curr.chain && curr.valid_t > 0)
@@ -645,12 +652,13 @@ class CohereCoreML final : public CohereBackend {
             PreparedPiece next{};
             if (k + 1 < plan.size()) {
                 ScratchShareGuard share(sub_scratch_, dec_scratch_);
-                next = prepare_piece_inputs(samples + plan[k + 1].at, plan[k + 1].size);
+                next = prepare_piece_inputs(samples + plan[k + 1].at, plan[k + 1].size, &running_speech_trimmed);
                 timing_.frontend_ms += next.frontend_ms;
             }
             const bool run_curr_dec = (curr.chain != nullptr && curr.valid_t > 0);
             (void)run_overlapped_ane_and_decode(group, queue, next, run_curr_dec, [&] {
-                out[k] = decode_encoded_piece(enc_row_.data(), curr.valid_t, plan[k].size, language);
+                out[k] = decode_encoded_piece(enc_row_.data(), curr.valid_t, plan[k].size, language, nullptr, 0,
+                                              curr.active_samples);
             });
             curr = next;
         }
@@ -679,7 +687,8 @@ class CohereCoreML final : public CohereBackend {
 
         const auto decode_active = [&](const ActiveStreamPiece &act, double &out_dec_ms) -> std::vector<Word> {
             const double dec_before = timing_.decoder_ms;
-            std::vector<Word> words = decode_encoded_piece(enc_row_.data(), act.prep.valid_t, act.size, language);
+            std::vector<Word> words = decode_encoded_piece(enc_row_.data(), act.prep.valid_t, act.size, language,
+                                                           nullptr, 0, act.prep.active_samples);
             out_dec_ms = timing_.decoder_ms - dec_before;
             return words;
         };

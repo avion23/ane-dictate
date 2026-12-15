@@ -55,6 +55,21 @@ struct CohereMatrix8 {
 void silu_fast_inplace(float *buf, size_t len);
 
 inline constexpr int mels = 128, n_fft = 512, win_length = 400, hop = 160, bins = n_fft / 2 + 1;
+
+// Strips synthetic trailing exact-0.0f digital landing pads (>= n_fft = 512 samples, e.g. LiveStream's 240 ms pad)
+// so active-audio silence gates, cold-onset Bayes checks, and PrefixDraftCache see true spoken duration.
+constexpr size_t trim_trailing_zero_pad(const float *samples, size_t n) noexcept {
+    if (!samples || n <= size_t(n_fft))
+        return n;
+    size_t end = n;
+    while (end > 0 && samples[end - 1] == 0.f)
+        --end;
+    if (end == 0)
+        return 0;
+    if (n - end < size_t(n_fft))
+        return n;
+    return end > size_t(2 * hop) ? end : size_t(2 * hop);
+}
 inline constexpr float preemphasis = 0.97f, log_guard = 0x1p-24f, norm_eps = 1e-5f;
 inline constexpr int sub_channels = 256, sub_freq = mels / 8;
 inline constexpr int bucket_small = 32, bucket_large = 112;
@@ -190,7 +205,7 @@ class CohereDecoder {
         std::vector<float> cross_scores; // [q_heads][align_up_32(valid_t)] per-head cross-attn scores
         std::vector<float> cos_tab;      // [head_dim] fallback [cos(hd/2), sin(hd/2)] when rope_cos is empty
         std::vector<int8_t> q_buf;       // [max(pf_cap * max(dec_hidden, dec_ffn), valid_t * enc_hidden)]
-        std::vector<float> pf_s;         // [pf_cap] per-row INT8 quantization scales
+        std::vector<float> pf_s;         // [pf_cap * act_blocks(max(dec_hidden, dec_ffn))] block-64 INT8 scales
         std::vector<float> pf_x;         // [pf_cap * dec_hidden] span residual hidden states
         std::vector<float> attn_cat;     // [pf_cap * dec_hidden] multi-head attention output
         std::vector<float> pf_gu;        // [pf_cap * max(2*dec_ffn, qkv_dim, dec_hidden)] shared intra-layer FP32 buf
@@ -231,7 +246,7 @@ class CohereDecoder {
     // prefix), verifies the draft causally in a single batched Matrix8 gemm8 pass with bit-identical greedy output.
     std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                              bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids = nullptr,
-                             size_t draft_count = 0) const;
+                             size_t draft_count = 0, size_t active_samples = 0) const;
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
@@ -297,7 +312,8 @@ class CohereBackend : public Transcriber {
 
     Language resolve_language(Language language) const noexcept;
     std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language,
-                                           const int *draft_ids = nullptr, size_t draft_count = 0);
+                                           const int *draft_ids = nullptr, size_t draft_count = 0,
+                                           size_t active_samples = 0);
 
     // Encodes samples[0..n) -> row-major [valid_t][enc_hidden] owned by subclass; returns valid_t (0 if too short).
     virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;

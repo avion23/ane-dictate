@@ -1343,6 +1343,7 @@ def test_cohere_pipeline_gptq_w4_fail_fast_and_forwarding(
             "--gptq-bias-correction",
             "--no-gptq-actorder",
             "--gptq-skip-rtn-diag",
+            "--no-gptq-multi-condition",
         ]
     )
     assert rc == 0
@@ -1355,6 +1356,7 @@ def test_cohere_pipeline_gptq_w4_fail_fast_and_forwarding(
     assert captured_kwargs["gptq_bias_correction"] is True
     assert captured_kwargs["gptq_actorder"] is False
     assert captured_kwargs["gptq_compute_rtn_baseline"] is False
+    assert captured_kwargs["gptq_multi_condition"] is False
 
 
 def _make_minimal_cohere_checkpoint_dir(root: Path, *, filename: str, metadata: dict[str, str] | None = None) -> Path:

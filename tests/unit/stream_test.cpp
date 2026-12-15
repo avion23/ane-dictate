@@ -2848,6 +2848,45 @@ int main() {
                "conditioned_window constexpr fade tables match std::cos within <= 1e-7f");
     }
 
+    {
+        // Cold-onset uncertain non-speech retraction: a short breath/click that initially produces an uncertain
+        // (confidence < 0.65) 1-2 word BOS hallucination ("Thank you.") followed by a 300 ms pause must NOT commit at
+        // word_pause before 640 ms of context arrives, and when the expanded window retracts to empty ({}), LiveStream
+        // retracts uncommitted pending cleanly to "" (0 typed words on tick and finish_with) while preserving the
+        // committed-anchor invariant whenever words have already been committed.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 2, 0.f);
+        for (size_t i = 0; i < sr * 25 / 100; ++i)
+            audio[i] = 0.08f * std::sin(2.0f * 3.1415926f * 360.0f * float(i) / float(sr));
+        LiveStream ls;
+        const std::vector<Word> cold_hallucination{
+            {"Thank", 0, sr * 12 / 100, 0.30f, 0.05f},
+            {"you.", sr * 12 / 100, sr * 24 / 100, 0.30f, 0.05f},
+        };
+        std::string typed;
+        // Tick 1 at 320 ms (active) and Tick 2 at 560 ms (320 ms pause >= 300 ms word_pause, still < 640 ms window):
+        // must hold tentative pending without typing "Thank you"!
+        typed += ls.step(audio.data(), sr * 32 / 100,
+                         [&](const std::vector<float> &, LiveStream::Pass) { return cold_hallucination; })
+                     .text();
+        typed += ls.step(audio.data(), sr * 56 / 100,
+                         [&](const std::vector<float> &, LiveStream::Pass) { return cold_hallucination; })
+                     .text();
+        expect(typed, "", "cold uncertain onset: 300 ms post-breath pause before 640 ms does NOT commit 'Thank you'");
+        expect(ls.hud_pending(), "Thank you.", "cold uncertain onset: stays tentative on HUD before retraction");
+
+        // Tick 3 at 640 ms retracts to empty -> clears pending so neither tick nor finish_with types anything!
+        typed += ls.step(audio.data(), sr * 64 / 100,
+                         [&](const std::vector<float> &, LiveStream::Pass) { return std::vector<Word>{}; })
+                     .text();
+        expect(ls.agreement().pending.empty() ? "retracted" : "stuck", "retracted",
+               "cold uncertain onset: empty pass on expanded window retracts uncommitted sub-0.65 pending");
+        typed += ls.finish_with(audio.data(), sr * 72 / 100,
+                                [&](const std::vector<float> &, LiveStream::Pass) { return std::vector<Word>{}; })
+                     .text();
+        expect(typed, "", "cold uncertain onset: 0 hallucinated words typed across entire breath + stop lifecycle");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

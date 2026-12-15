@@ -343,7 +343,8 @@ class LiveStream {
     double speech_rms_ = 0.0; // AC RMS of the last spoken words for noisy-room pause gating
     double env_floor_rms_ = -1.0; // running min-RMS ambient envelope across trims (< 0 until observed)
     size_t env_floor_end_ = 0;    // absolute sample index of last env_floor_rms_ update
-    size_t unaligned_ticks_ = 0; // transcripts in a row without the committed anchor
+    size_t unaligned_ticks_ = 0;       // transcripts in a row without the committed anchor
+    size_t empty_retraction_ticks_ = 0; // consecutive empty passes retracting an uncommitted cold-onset guess
     Phase phase_ = Phase::listening;
     bool active_speech_ = true; // the last planned tick was not in a word pause
     bool tail_dropped_ = false; // the last transcripts lost untyped words: the final pass must run

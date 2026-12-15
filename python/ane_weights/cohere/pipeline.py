@@ -1526,6 +1526,7 @@ def run_cohere_pipeline(
     gptq_moment: str = "uncentered",
     gptq_bias_correction: bool = False,
     gptq_compute_rtn_baseline: bool = True,
+    gptq_multi_condition: bool = True,
     eval_stream_bin: Path | None = None,
     bench_bin: Path | None = None,
     baseline_quality_json: Path | None = None,
@@ -1687,6 +1688,7 @@ def run_cohere_pipeline(
                 gptq_moment_mode=exporter.GptqMomentMode(gptq_moment),
                 gptq_bias_correction=gptq_bias_correction,
                 gptq_compute_rtn_baseline=gptq_compute_rtn_baseline,
+                gptq_multi_condition=gptq_multi_condition,
             )
         export_report = exporter.export_cohere_bundle(
             model_dir,
@@ -1872,6 +1874,11 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Skip diagnostic RTN k-means baseline pass during --gptq-w4.",
     )
+    parser.add_argument(
+        "--no-gptq-multi-condition",
+        action="store_true",
+        help="Disable multi-condition room/cafe/reverb/low-SNR acoustic augmentation on --gptq-w4 calibration clips.",
+    )
     parser.add_argument("--eval-stream", type=Path, default=None, help="Optional eval-stream binary for quality gate.")
     parser.add_argument("--bench-bin", type=Path, default=None, help="Optional ane-dictate binary for latency gate.")
     parser.add_argument(
@@ -1992,6 +1999,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         gptq_moment=str(getattr(args, "gptq_moment", "uncentered")),
         gptq_bias_correction=bool(getattr(args, "gptq_bias_correction", False)),
         gptq_compute_rtn_baseline=not bool(getattr(args, "gptq_skip_rtn_diag", False)),
+        gptq_multi_condition=not bool(getattr(args, "no_gptq_multi_condition", False)),
         eval_stream_bin=args.eval_stream,
         bench_bin=args.bench_bin,
         baseline_quality_json=args.baseline_quality_json,

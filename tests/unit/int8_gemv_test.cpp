@@ -299,11 +299,119 @@ void verify_wide_scale_product() {
         }
     }
 }
+void verify_b64_exactness_and_outlier_isolation() {
+    // 1. Exact bit-parity between gemv8_b64, gemm8_b64, LaneTeam::gemv8_b64, LaneTeam::gemm8_b64, and scalar FP64 ref
+    //    across tail (<64), exact-64, 64+tail, >=1024 r2, and batched L1D-tiled shapes (including zero batch items).
+    for (const size_t cols : {size_t(16), size_t(64), size_t(80), size_t(128), size_t(1024), size_t(1104), size_t(3072)}) {
+        const size_t n_blk = dictate::simd::act_blocks(cols);
+        for (const size_t rows : {size_t(5), size_t(67)}) {
+            for (const bool with_bias : {false, true}) {
+                std::vector<float> wf(rows * cols);
+                std::vector<float> bf(rows, 0.f);
+                for (size_t r = 0; r < rows; ++r) {
+                    if (with_bias)
+                        bf[r] = float(int(r % 5) - 2) * 0.375f;
+                    for (size_t c = 0; c < cols; ++c)
+                        wf[r * cols + c] = std::sin(float((r + 1) * 11 + c * 5) * 0.19f);
+                }
+                const auto m = dictate::simd::quantize_matrix(wf.data(), with_bias ? bf.data() : nullptr, rows, cols);
+                constexpr size_t batch = 9;
+                std::vector<float> xf(batch * cols, 0.f);
+                std::vector<int8_t> xq(batch * cols, 0);
+                std::vector<float> xs(batch * n_blk, 0.f);
+                for (size_t b = 0; b < batch; ++b) {
+                    if (b == 3)
+                        continue; // all-zero item inside batch
+                    for (size_t c = 0; c < cols; ++c) {
+                        const float spike = (c == 7) ? 64.f : 1.f;
+                        xf[b * cols + c] = spike * std::cos(float((b + 1) * 17 + c * 9) * 0.11f);
+                    }
+                    const bool nz = dictate::simd::quantize_vec_b64(xf.data() + b * cols, xq.data() + b * cols,
+                                                                    xs.data() + b * n_blk, cols);
+                    check(nz, "non-zero vector reports non-zero block scales");
+                }
+                check(!dictate::simd::quantize_vec_b64(xf.data() + 3 * cols, xq.data() + 3 * cols,
+                                                       xs.data() + 3 * n_blk, cols),
+                      "all-zero vector reports false from quantize_vec_b64");
+
+                std::vector<float> yg(batch * rows, -999.f), ytg(batch * rows, -999.f);
+                dictate::simd::gemm8_b64(m, xq.data(), xs.data(), batch, yg.data(), 4);
+                dictate::simd::LaneTeam team(4);
+                team.gemm8_b64(m, xq.data(), xs.data(), batch, ytg.data());
+
+                std::vector<float> yv(rows, -999.f), ytv(rows, -999.f);
+                for (size_t b = 0; b < batch; ++b) {
+                    dictate::simd::gemv8_b64(m, xq.data() + b * cols, xs.data() + b * n_blk, yv.data(), 4);
+                    team.gemv8_b64(m, xq.data() + b * cols, xs.data() + b * n_blk, ytv.data());
+                    for (size_t r = 0; r < rows; ++r) {
+                        double acc = 0.0;
+                        for (size_t blk = 0; blk < n_blk; ++blk) {
+                            const size_t c0 = blk * dictate::simd::act_block_size;
+                            const size_t c1 = std::min(cols, c0 + dictate::simd::act_block_size);
+                            int32_t s = 0;
+                            for (size_t c = c0; c < c1; ++c)
+                                s += int32_t(m.w[r * cols + c]) * int32_t(xq[b * cols + c]);
+                            acc += double(s) * double(xs[b * n_blk + blk]);
+                        }
+                        const float expected = float((with_bias ? double(m.bias[r]) : 0.0) + acc * double(m.scale[r]));
+                        check(yv[r] == expected, "gemv8_b64 matches FP64 reference bit-for-bit");
+                        check(ytv[r] == expected, "LaneTeam::gemv8_b64 matches FP64 reference bit-for-bit");
+                        check(yg[b * rows + r] == expected, "gemm8_b64 matches gemv8_b64 bit-for-bit");
+                        check(ytg[b * rows + r] == expected, "LaneTeam::gemm8_b64 matches gemv8_b64 bit-for-bit");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Outlier isolation proof: a 160x channel spike in block 0 (matching Cohere dec.final_norm / SwiGLU) must not
+    //    degrade quantization fidelity in blocks 1..31 (>15x lower output MSE than full-vector quantize_vec).
+    constexpr size_t cols = 2048, rows = 64;
+    std::vector<float> wf(rows * cols), xf(cols);
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_u = [&]() -> float {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const uint64_t z = rng * 2685821657736338717ULL;
+        return float(int32_t(z >> 40)) / float(1 << 23) - 1.f;
+    };
+    for (size_t i = 0; i < wf.size(); ++i)
+        wf[i] = next_u();
+    const auto m = dictate::simd::quantize_matrix(wf.data(), nullptr, rows, cols);
+    for (size_t c = 0; c < cols; ++c)
+        xf[c] = next_u();
+    xf[0] = 160.f; // single high-crest outlier in block 0
+
+    std::vector<float> w_deq(cols), y_exact(rows, 0.f), y_full(rows, 0.f), y_b64(rows, 0.f);
+    for (size_t r = 0; r < rows; ++r) {
+        dictate::simd::dequantize_row(m, r, w_deq.data());
+        double s = 0.0;
+        for (size_t c = 0; c < cols; ++c)
+            s += double(w_deq[c]) * double(xf[c]);
+        y_exact[r] = float(s);
+    }
+    std::vector<int8_t> q_full(cols), q_b64(cols);
+    const float s_full = dictate::simd::quantize_vec(xf.data(), q_full.data(), cols);
+    std::vector<float> s_b64(dictate::simd::act_blocks(cols));
+    (void)dictate::simd::quantize_vec_b64(xf.data(), q_b64.data(), s_b64.data(), cols);
+    dictate::simd::gemv8(m, q_full.data(), s_full, y_full.data(), 1);
+    dictate::simd::gemv8_b64(m, q_b64.data(), s_b64.data(), y_b64.data(), 1);
+    double mse_full = 0.0, mse_b64 = 0.0;
+    for (size_t r = 0; r < rows; ++r) {
+        const double df = double(y_full[r]) - double(y_exact[r]);
+        const double db = double(y_b64[r]) - double(y_exact[r]);
+        mse_full += df * df;
+        mse_b64 += db * db;
+    }
+    check(mse_b64 * 15.0 < mse_full, "block-64 activation quantization isolates channel spike (>15x lower MSE)");
+}
 } // namespace
 
 int main() {
     check(dictate::simd::perf_lanes() >= 1 && dictate::simd::perf_lanes() <= dictate::simd::LaneTeam::max_team_lanes,
           "perf_lanes bounds");
+    verify_b64_exactness_and_outlier_isolation();
     verify_k_contract_and_canary();
     verify_nonfinite_rejection();
     verify_wide_scale_product();

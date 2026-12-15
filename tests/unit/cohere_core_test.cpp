@@ -1269,24 +1269,33 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
         for (size_t i = 0; i < n; ++i)
             out[i] = x[i] * inv * w[i];
     };
-    const auto ref_gemv = [](const dictate::cohere::CohereMatrix8 &m, const int8_t *xq, float xs, float *y) {
+    const auto ref_gemv_b64 = [](const dictate::cohere::CohereMatrix8 &m, const int8_t *xq, const float *xs, float *y) {
         const int8_t *w = m.weights();
         const float *sc = m.scales();
+        const size_t n_blk = dictate::simd::act_blocks(m.cols);
         for (size_t r = 0; r < m.rows; ++r) {
-            int32_t acc = 0;
-            for (size_t c = 0; c < m.cols; ++c)
-                acc += int32_t(w[r * m.cols + c]) * int32_t(xq[c]);
-            y[r] = float(acc) * (sc[r] * xs);
+            double acc = 0.0;
+            for (size_t blk = 0; blk < n_blk; ++blk) {
+                const size_t c0 = blk * dictate::simd::act_block_size;
+                const size_t c1 = std::min(m.cols, c0 + dictate::simd::act_block_size);
+                int32_t b_sum = 0;
+                for (size_t c = c0; c < c1; ++c)
+                    b_sum += int32_t(w[r * m.cols + c]) * int32_t(xq[c]);
+                acc += double(b_sum) * double(xs[blk]);
+            }
+            y[r] = float(acc * double(sc[r]));
         }
     };
     const auto &ref_ly = dec.layers[0];
     std::vector<float> ref_ck(size_t(q_heads) * size_t(valid_t) * size_t(hd), 0.f);
     std::vector<float> ref_cv(size_t(q_heads) * size_t(valid_t) * size_t(hd), 0.f);
     std::vector<int8_t> eq(size_t(d_enc), 0);
+    std::vector<float> es_blk(dictate::simd::act_blocks(size_t(d_enc)), 0.f);
     std::vector<float> kv_row(size_t(2 * d_dec), 0.f);
     for (int t = 0; t < valid_t; ++t) {
-        const float es = dictate::simd::quantize_vec(enc_row.data() + size_t(t) * size_t(d_enc), eq.data(), size_t(d_enc));
-        ref_gemv(ref_ly.cross_kv, eq.data(), es, kv_row.data());
+        (void)dictate::simd::quantize_vec_b64(enc_row.data() + size_t(t) * size_t(d_enc), eq.data(), es_blk.data(),
+                                              size_t(d_enc));
+        ref_gemv_b64(ref_ly.cross_kv, eq.data(), es_blk.data(), kv_row.data());
         for (int qh = 0; qh < q_heads; ++qh) {
             const size_t off = (size_t(qh) * size_t(valid_t) + size_t(t)) * size_t(hd);
             ref_rmsnorm(kv_row.data() + size_t(qh * hd), ref_ly.cross_kn.data(), size_t(hd), ref_ck.data() + off);
@@ -1297,10 +1306,11 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
         attn_out(size_t(d_dec), 0.f);
     std::vector<float> proj_out(size_t(d_dec), 0.f), ref_logits(size_t(n_vocab), 0.f);
     std::vector<int8_t> qbuf(size_t(d_dec), 0);
+    std::vector<float> qscales(dictate::simd::act_blocks(size_t(d_dec)), 0.f);
     dec.lookup_embedding(11, cur_x.data()); // prompt last token for Language::en
     ref_rmsnorm(cur_x.data(), ref_ly.cross_norm.data(), size_t(d_dec), norm_x.data());
-    float qs = dictate::simd::quantize_vec(norm_x.data(), qbuf.data(), size_t(d_dec));
-    ref_gemv(ref_ly.cross_q, qbuf.data(), qs, cq.data());
+    (void)dictate::simd::quantize_vec_b64(norm_x.data(), qbuf.data(), qscales.data(), size_t(d_dec));
+    ref_gemv_b64(ref_ly.cross_q, qbuf.data(), qscales.data(), cq.data());
     const float inv_sqrt_hd = 1.f / std::sqrt(float(hd));
     for (int qh = 0; qh < q_heads; ++qh) {
         ref_rmsnorm(cq.data() + size_t(qh * hd), ref_ly.cross_qn.data(), size_t(hd), cq.data() + size_t(qh * hd));
@@ -1327,13 +1337,13 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
                 attn_out[size_t(qh * hd + j)] += sc_ref[size_t(t)] * v_row[j];
         }
     }
-    qs = dictate::simd::quantize_vec(attn_out.data(), qbuf.data(), size_t(d_dec));
-    ref_gemv(ref_ly.cross_o, qbuf.data(), qs, proj_out.data());
+    (void)dictate::simd::quantize_vec_b64(attn_out.data(), qbuf.data(), qscales.data(), size_t(d_dec));
+    ref_gemv_b64(ref_ly.cross_o, qbuf.data(), qscales.data(), proj_out.data());
     for (size_t i = 0; i < size_t(d_dec); ++i)
         cur_x[i] += proj_out[i];
     ref_rmsnorm(cur_x.data(), dec.final_norm.data(), size_t(d_dec), norm_x.data());
-    qs = dictate::simd::quantize_vec(norm_x.data(), qbuf.data(), size_t(d_dec));
-    ref_gemv(dec.lm_head, qbuf.data(), qs, ref_logits.data());
+    (void)dictate::simd::quantize_vec_b64(norm_x.data(), qbuf.data(), qscales.data(), size_t(d_dec));
+    ref_gemv_b64(dec.lm_head, qbuf.data(), qscales.data(), ref_logits.data());
     for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
         const size_t tid = dec.special_embeds.ids[i];
         double acc = 0.0;
@@ -2508,6 +2518,119 @@ void test_self_speculative_prefix_batch_bit_exactness() {
     }
 }
 
+void test_nonspeech_null_dominance_bos_chain_cap_and_zero_pad_trim() {
+    using namespace dictate::cohere;
+
+    // 1. trim_trailing_zero_pad strips >= 512 trailing exact-0.0f digital pad samples (LiveStream's 3,840-sample pad)
+    //    while keeping short natural zero-crossing tails (< 512) untouched.
+    {
+        std::vector<float> cond(4800 + 3840, 0.f);
+        for (size_t i = 0; i < 4800; ++i)
+            cond[i] = 0.1f * std::sin(float(i + 1) * 0.1f);
+        check(trim_trailing_zero_pad(cond.data(), cond.size()) == 4800,
+              "trim_trailing_zero_pad strips 240 ms conditioned-window zero pad");
+        std::vector<float> short_tail(4800 + 200, 0.f);
+        for (size_t i = 0; i < 4800; ++i)
+            short_tail[i] = 0.1f;
+        check(trim_trailing_zero_pad(short_tail.data(), short_tail.size()) == short_tail.size(),
+              "trim_trailing_zero_pad preserves < 512 trailing zero samples");
+        std::vector<float> all_zero(4096, 0.f);
+        check(trim_trailing_zero_pad(all_zero.data(), all_zero.size()) == 0,
+              "trim_trailing_zero_pad returns 0 on pure digital silence");
+    }
+
+    // 2. Step-0 Bayes null dominance: on short cold snippets (<= 6 active frames, even when valid_t=9 due to 3 frames
+    //    of conditioned-window zero pad), split null mass P(EOS) + P(<|nospeech|>) >= P(top1) abstains immediately
+    //    instead of rolling BOS LM completion ("Thank you."), while > 6 active frames decode normally.
+    {
+        CohereDecoder dec{};
+        dec.vocab.enc_hidden = 16;
+        dec.vocab.dec_hidden = 16;
+        dec.vocab.dec_layers = 1;
+        dec.vocab.dec_q_heads = 2;
+        dec.vocab.dec_kv_heads = 1;
+        dec.vocab.dec_head_dim = 8;
+        dec.vocab.dec_ffn = 16;
+        dec.vocab.dec_vocab = 16;
+        dec.vocab.eos_id = 3;
+        dec.vocab.nospeech_id = 1;
+        dec.vocab.max_length = 16;
+        dec.vocab.control_ids = {
+            {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+            {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+            {"<|verbatim|>", 10}, {"<|en|>", 11},
+        };
+        dec.vocab.is_special.assign(16, 0);
+        for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+            dec.vocab.is_special[size_t(id)] = 1;
+        dec.vocab.decoded_bytes.assign(16, "x");
+        dec.vocab.decoded_bytes[0] = " ";
+        dec.vocab.decoded_bytes[2] = " Thank";
+        dec.vocab.decoded_bytes[6] = " you.";
+
+        const auto zero_m8 = [](size_t rows, size_t cols) {
+            std::vector<float> buf(rows * cols, 0.f);
+            return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+        };
+
+        // At step 0 (prompt id=11 -> e_0, RMSNorm -> [4, 0, ...]):
+        //   logit[2 (" Thank")] = 8.0, logit[3 (EOS)] = 7.8, logit[1 (nospeech)] = 7.8.
+        // Neither EOS nor nospeech beats " Thank" individually, yet exp(-0.2) + exp(-0.2) = 1.637 > 1.0 (P_null > P_1)!
+        std::vector<float> lm(16 * 16, 0.f);
+        lm[2 * 16 + 0] = 2.0f;
+        lm[2 * 16 + 1] = 2.0f; // embedding of token 2 activates axis 1 for step 1 (self-dot = 11.31)
+        lm[6 * 16 + 1] = 6.0f; // step 1 strongly favors token 6 (" you.", dot = 16.97 > 11.31, P > 0.99)
+        lm[6 * 16 + 2] = 2.0f; // embedding of token 6 activates axis 2 for step 2 -> EOS
+        lm[3 * 16 + 2] = 25.0f;
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+
+        dec.special_embeds.ids = {0, 1, 3, 4, 5, 7, 8, 9, 11};
+        dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 16, 0.f);
+        dec.special_embeds.vecs[1 * 16 + 0] = 1.95f; // id=1 (<|nospeech|>): dot = 7.8
+        dec.special_embeds.vecs[2 * 16 + 0] = 1.95f; // id=3 (<|endoftext|>): dot = 7.8 at step 0
+        dec.special_embeds.vecs[2 * 16 + 2] = 25.0f; // step 2 -> EOS (dot = 31.62 > 25.30)
+        dec.special_embeds.vecs[8 * 16 + 0] = 1.0f;  // id=11 (<|en|>) -> e_0
+        dec.final_norm.assign(16, 1.0f);
+        dec.rope_inv_freq.assign(4, 1.0f);
+
+        CohereDecoderLayer ly{};
+        ly.self_norm.assign(16, 1.0f);
+        ly.self_qkv = zero_m8(32, 16);
+        ly.self_o = zero_m8(16, 16);
+        ly.self_qn.assign(8, 1.0f);
+        ly.self_kn.assign(8, 1.0f);
+        ly.cross_norm.assign(16, 1.0f);
+        ly.cross_q = zero_m8(16, 16);
+        ly.cross_kv = zero_m8(32, 16);
+        ly.cross_o = zero_m8(16, 16);
+        ly.cross_qn.assign(8, 1.0f);
+        ly.cross_kn.assign(8, 1.0f);
+        ly.ffn_norm.assign(16, 1.0f);
+        ly.ffn_gu = zero_m8(32, 16);
+        ly.ffn_down = zero_m8(16, 16);
+        dec.layers.push_back(std::move(ly));
+
+        std::vector<float> enc_row(9 * 16, 0.f);
+        CohereDecoder::Scratch sc{};
+        // 5 active frames + 3 zero-pad frames (valid_t=8, active_samples=5*frame_samples) -> abstains!
+        const auto short_words = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc,
+                                            nullptr, 0, 5 * frame_samples);
+        check(short_words.empty() && sc.gen_ids.empty(),
+              "step0_null_dominates: abstains on <= 6 active frames when P(EOS)+P(nospeech) >= P(top1)");
+
+        // 8 active frames (> 6) -> decodes "Thank" (p0 < 0.65) + "you." (raw p1 > 0.99), AND chain-rule BOS cap
+        // bounds word 1 ("you.") confidence to <= sc.gen_probs[0] (< 0.65)!
+        const auto long_words = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc,
+                                           nullptr, 0, 8 * frame_samples);
+        check(long_words.size() == 2 && long_words[0].text == "Thank" && long_words[1].text == "you.",
+              "step0_null_dominates: > 6 active frames decode normally");
+        check(sc.gen_probs.size() == 2 && sc.gen_probs[0] < 0.65f && sc.gen_probs[1] > 0.90f,
+              "BOS chain-rule setup: step 0 is uncertain (< 0.65) while LM continuation step 1 is > 0.90");
+        check(long_words[1].confidence <= sc.gen_probs[0] + 1e-6f,
+              "BOS chain-rule cap: word 1 confidence is bounded by step-0 BOS probability");
+    }
+}
+
 } // namespace
 
 int main() try {
@@ -2525,6 +2648,7 @@ int main() try {
     test_cohere_decoder_eternal_laws();
     test_idle_scratch_reclaim();
     test_self_speculative_prefix_batch_bit_exactness();
+    test_nonspeech_null_dominance_bos_chain_cap_and_zero_pad_trim();
     test_real_cohere_if_installed();
     return 0;
 } catch (const std::exception &e) {

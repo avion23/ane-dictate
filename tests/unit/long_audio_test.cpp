@@ -1,6 +1,7 @@
 // Checks transcribe_long(): a recording of any length is cut into encoder-sized pieces in constant memory, the
 // same pieces Transcriber::words() cuts a recording held whole into, with every word at its place in the recording.
 #include "asr/long_audio.hpp"
+#include "core/audio_io.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -838,6 +839,64 @@ int main() {
               "pipelined stream: piece boundaries, words, and timestamps match serial execution bit-for-bit");
         check(pipe_heard.result.encoder_ms == double(pipe_model.encoded_pieces),
               "pipelined stream: per-piece timings accumulate accurately");
+    }
+
+    {
+        // Causal multi-piece studio-bleed gate (Transcriber::is_piece_silent_or_bleed):
+        // After a loud (-15 dBFS) speech piece, a trailing -48 dBFS unsteady studio-bleed piece (< -43.1 dBFS
+        // ambient_ceiling_rms and > 24 dB below prior speech) is gated as silent so per-piece mel standardization
+        // cannot amplify it into a hallucinated phrase, while -32 dBFS genuine quiet follow-up speech runs normally.
+        class BleedProbeModel final : public Transcriber {
+            size_t limit_;
+
+          public:
+            size_t calls = 0;
+            explicit BleedProbeModel(size_t lim) : limit_(lim) {}
+            const char *encoder_device() const override { return "test"; }
+
+          protected:
+            size_t max_chunk_samples() const override { return limit_; }
+            std::string transcribe(const float *, size_t, Language) override { return {}; }
+            std::vector<Word> transcribe_words(const float *, size_t n, Language) override {
+                ++calls;
+                return {{"piece", 0, n / 2, 0.95f}};
+            }
+        };
+
+        const size_t piece_n = limit;
+        const size_t tail_n = Transcriber::piece_lookahead;
+        std::vector<float> rec_bleed(piece_n + tail_n, 0.f);
+        for (size_t i = 0; i < piece_n - sample_rate / 2; ++i)
+            rec_bleed[i] = 0.25f * std::sin(2.f * 3.1415926f * 340.f * float(i) / float(sample_rate));
+        // Unsteady -48 dBFS bleed bursts in piece 2 (CV > 0.5 so standalone is_silent() is false, yet >30 dB below piece 1).
+        for (size_t i = piece_n; i < piece_n + tail_n; ++i) {
+            const float env = ((i / (sample_rate / 5)) % 2 == 0) ? 0.0055f : 0.0010f;
+            rec_bleed[i] = env * std::sin(2.f * 3.1415926f * 510.f * float(i) / float(sample_rate));
+        }
+        check(!is_silent(rec_bleed.data() + piece_n, tail_n),
+              "bleed setup: unsteady -48 dBFS bleed is not caught by standalone single-piece is_silent()");
+
+        BleedProbeModel batch_m(piece_n), stream_m(piece_n);
+        const auto b_words = batch_m.words(rec_bleed, Language::en);
+        size_t b_pos = 0;
+        const auto s_heard = hear(stream_m, [&](float *dst, size_t max) {
+            const size_t n = std::min(max, rec_bleed.size() - b_pos);
+            std::copy_n(rec_bleed.data() + b_pos, n, dst);
+            b_pos += n;
+            return n;
+        });
+        check(batch_m.calls == 1 && b_words.size() == 1 && stream_m.calls == 1 && s_heard.words.size() == 1 &&
+                  s_heard.result.silent_pieces == 1,
+              "studio-bleed gate: skips -48 dBFS bleed tail piece identically in words() and transcribe_long()");
+
+        // Genuine quiet follow-up speech (-30 dBFS = 0.032 RMS > ambient_ceiling_rms) MUST NOT be skipped!
+        std::vector<float> rec_quiet = rec_bleed;
+        for (size_t i = piece_n + sample_rate / 4; i < piece_n + tail_n - sample_rate / 4; ++i)
+            rec_quiet[i] = 0.045f * std::sin(2.f * 3.1415926f * 340.f * float(i) / float(sample_rate));
+        BleedProbeModel quiet_m(piece_n);
+        const auto q_words = quiet_m.words(rec_quiet, Language::en);
+        check(quiet_m.calls == 2 && q_words.size() == 2,
+              "studio-bleed gate: preserves genuine -30 dBFS quiet follow-up speech");
     }
 
     if (failures)

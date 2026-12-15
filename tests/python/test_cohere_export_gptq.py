@@ -755,3 +755,35 @@ def test_ane_rejects_finite_constant_overflow_before_compile() -> None:
     weights['encoder.layers.0.norm_feed_forward1.weight'][0] = 70000
     with pytest.raises(ValueError, match='FP16'):
         exp.build_stage_mil_program(weights, cfg, layer_start=0, layer_end=1, t_frames=4, include_final_norm=False)
+
+
+def test_gptq_multi_condition_calibration_and_fp16_subblock_guard() -> None:
+    """Multi-condition GPTQ calibration keeps clean clips, adds room+low-SNR copies, and guards FP16."""
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261215)
+    t = np.arange(16000, dtype=np.float32) / 16000.0
+    c0 = (0.25 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+    c1 = (0.20 * np.sin(2.0 * np.pi * 410.0 * t) + 0.08 * np.cos(2.0 * np.pi * 920.0 * t)).astype(np.float32)
+    c2 = (0.22 * np.sin(2.0 * np.pi * 310.0 * t)).astype(np.float32)
+    c3 = (0.18 * rng.standard_normal(16000)).clip(-0.8, 0.8).astype(np.float32)
+
+    aug_a = exp.augment_gptq_calibration_clips([c0, c1, c2, c3], seed=77)
+    aug_b = exp.augment_gptq_calibration_clips([c0, c1, c2, c3], seed=77)
+    # 4 clean + 2 multi_condition_copies(stride=2) + 2 broadband low-SNR copies(stride=3) = 8 deterministic clips.
+    assert len(aug_a) == 8 and len(aug_b) == 8
+    for a, b in zip(aug_a, aug_b, strict=True):
+        assert a.dtype == np.float32 and np.all(np.isfinite(a)) and float(np.max(np.abs(a))) <= 0.980001
+        np.testing.assert_array_equal(a, b)
+    for orig, kept in zip([c0, c1, c2, c3], aug_a[:4], strict=True):
+        np.testing.assert_array_equal(orig, kept)
+
+    # Single-clip input succeeds cleanly via non-babble room conditions + broadband low-SNR copy.
+    single_aug = exp.augment_gptq_calibration_clips([c0], seed=77)
+    assert len(single_aug) == 5 and all(x.size >= 320 and np.all(np.isfinite(x)) for x in single_aug)
+
+    # Subblock FP16 residual rounding catches mid-layer FP16 overflow just like real ANE MIL.
+    cfg_s, w_s = _make_synthetic_cohere_encoder(enc_hidden=32, enc_layers=2, enc_heads=4, enc_ffn=64)
+    w_s["encoder.layers.0.feed_forward1.down_proj.bias"][:] = 40000.0
+    h0 = np.ones((4, 32), dtype=np.float32)
+    with pytest.raises(ValueError, match="FP16"):
+        exp.run_sequential_cohere_gptq_w4(w_s, cfg_s, initial_hidden_states=[h0], q4_plan={})

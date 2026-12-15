@@ -35,7 +35,14 @@ _REPO_PYTHON = Path(__file__).resolve().parents[1] / "python"
 if str(_REPO_PYTHON) not in sys.path:
     sys.path.insert(0, str(_REPO_PYTHON))
 
-from ane_weights.cohere.model import apply_rope_1d, fold_depthwise_bn  # noqa: E402
+from ane_weights.acoustics import (  # noqa: E402
+    AcousticCondition,
+    apply_condition,
+    conditioned_live_window,
+    multi_condition_copies,
+    random_boundary_crop,
+)
+from ane_weights.cohere.model import fold_depthwise_bn  # noqa: E402
 from ane_weights.cohere.spec import (  # noqa: E402
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
@@ -442,6 +449,71 @@ def cohere_subsampling_forward(
     return out
 
 
+def augment_gptq_calibration_clips(
+    clips: Sequence[np.ndarray],
+    *,
+    seed: int = 20261215,
+    broadband_snrs_db: tuple[float, ...] = (0.0, -5.0, 5.0),
+) -> list[np.ndarray]:
+    """Expands clean calibration WAVs with deterministic room, cafe, boundary-crop, and broadband low-SNR copies.
+
+    Preserves 100% of clean input clips first so clean multilingual formant subspaces retain full weight, then appends:
+      1. Room/cafe/reverb/quiet-bandlimited/boundary-crop copies via `acoustics.multi_condition_copies` (or non-babble
+         room conditions when `len(clips) == 1`).
+      2. Broadband Gaussian white-noise copies across `broadband_snrs_db` (with every third copy cropped and wrapped
+         in `conditioned_live_window`) so `StreamingHessian` stays well-conditioned across severe `0 / -5 dB` high-freq
+         noise and live cosine-tapered frontiers rather than amplifying unexcited directions via `H^{-1}`.
+    """
+    if not clips:
+        raise ValueError("augment_gptq_calibration_clips requires at least one audio clip")
+    if not broadband_snrs_db or any(not math.isfinite(s) for s in broadband_snrs_db):
+        raise ValueError(f"broadband_snrs_db must be non-empty finite SNR values, got {broadband_snrs_db}")
+
+    peak_ceiling = 0.98
+    base: list[np.ndarray] = []
+    for idx, raw in enumerate(clips):
+        arr = np.ascontiguousarray(raw, dtype=np.float32)
+        if arr.ndim != 1 or arr.size < 2 * HOP:
+            raise ValueError(f"Calibration clip {idx} needs 1D audio with >= {2 * HOP} samples, got {arr.shape}")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Calibration clip {idx} contains non-finite samples")
+        base.append(arr)
+
+    rng = np.random.default_rng(seed)
+    out: list[np.ndarray] = list(base)
+    if len(base) >= 2:
+        out.extend(multi_condition_copies(rng, base, stride=2))
+    else:
+        for cond in (
+            AcousticCondition.SHOEBOX_REVERB,
+            AcousticCondition.QUIET_BANDLIMITED,
+            AcousticCondition.BOUNDARY_CROP,
+        ):
+            out.append(apply_condition(rng, base[0], cond))
+
+    for k, idx in enumerate(range(0, len(base), 3)):
+        clip = base[idx]
+        sig_rms = float(np.sqrt(np.mean(np.square(clip, dtype=np.float64))))
+        if sig_rms <= 1e-6:
+            continue
+        snr_db = float(broadband_snrs_db[k % len(broadband_snrs_db)])
+        noise = rng.standard_normal(clip.size)
+        noise_unit_rms = float(np.sqrt(np.mean(np.square(noise)) + 1e-30))
+        noise_scale = (sig_rms * (10.0 ** (-snr_db / 20.0))) / noise_unit_rms
+        mix64 = clip.astype(np.float64) + noise * noise_scale
+        peak = float(np.max(np.abs(mix64)))
+        if peak > peak_ceiling:
+            mix64 *= peak_ceiling / peak
+        noisy = mix64.astype(np.float32)
+        if (k % 3) == 2:
+            cropped = random_boundary_crop(rng, noisy)
+            if cropped.size >= 2 * HOP:
+                noisy = conditioned_live_window(cropped, offset_nonzero=bool(k % 2))
+        out.append(np.ascontiguousarray(noisy, dtype=np.float32))
+
+    return out
+
+
 def extract_cohere_calibration_hidden_states(
     weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
@@ -552,7 +624,22 @@ def run_sequential_cohere_gptq_w4(
     att_res_scale = float(res_scale)
     conv_res_scale = float(res_scale)
     pw2_weight_scale = conv_res_scale * float(PW2_DOWN_GAUGE)
-    inv_sqrt_d = 1.0 / math.sqrt(cfg.enc_head_dim)
+    inv_sqrt_d = float(np.float16(1.0 / math.sqrt(cfg.enc_head_dim)))
+    max_t = max(int(hc.shape[0]) for hc in h_clips)
+    cos_full_f16, sin_full_f16 = rope_cos_sin_tables(max_t, cfg.enc_head_dim, cfg.rope_theta)
+    cos_tab_f32 = cos_full_f16[0, 0].T[None, :, :].astype(np.float32)
+    sin_tab_f32 = sin_full_f16[0, 0].T[None, :, :].astype(np.float32)
+    half_d = cfg.enc_head_dim // 2
+
+    def _ane_rope_f16(xh: np.ndarray, t_len: int) -> np.ndarray:
+        xh_f16 = _checked_f16(xh, "qk_rmsnorm").astype(np.float32)
+        c = cos_tab_f32[:, :t_len, :]
+        s = sin_tab_f32[:, :t_len, :]
+        x1 = xh_f16[:, :, :half_d]
+        x2 = xh_f16[:, :, half_d:]
+        r1 = _checked_f16(x1 * c - x2 * s, "rope_r1").astype(np.float32)
+        r2 = _checked_f16(x2 * c + x1 * s, "rope_r2").astype(np.float32)
+        return np.concatenate([r1, r2], axis=-1)
 
     override_linear_ops: dict[str, np.ndarray] = {}
     override_biases: dict[str, np.ndarray] = {}
@@ -604,16 +691,16 @@ def run_sequential_cohere_gptq_w4(
             raise ValueError(f"{op_name}: solve_moment_gptq_w4 produced non-finite RTN MSE")
         if not _is_pre_palettized_q4(w_q, group_size=group_rows, n_centroids=n_centroids):
             raise RuntimeError(f"{op_name}: GPTQ-W4 output exceeded {n_centroids} FP16 centroids per {group_rows} rows")
-        w_q_f16 = np.ascontiguousarray(w_q.astype(np.float16))
+        w_q_f16 = np.ascontiguousarray(_checked_f16(w_q, f"{op_name}.weight"))
         w_q_f32 = w_q_f16.astype(np.float32)
-        b_prop: np.ndarray | None = None if b_f32 is None else b_f32.astype(np.float16).astype(np.float32)
+        b_prop: np.ndarray | None = (
+            None if b_f32 is None else _checked_f16(b_f32, f"{op_name}.bias").astype(np.float32)
+        )
         if b_f32 is not None and bias_correction:
             b_out = gptq_bias_correction(w_f32, w_q_f32, b_f32, mu, weight_scale=1.0)
             if not np.all(np.isfinite(b_out)):
                 raise ValueError(f"{op_name}: bias correction produced non-finite values")
-            b_out_f16 = b_out.astype(np.float16)
-            if not np.all(np.isfinite(b_out_f16)):
-                raise ValueError(f"{op_name}: FP16-rounded bias overflowed to non-finite")
+            b_out_f16 = _checked_f16(b_out, f"{op_name}: FP16-rounded bias overflowed to non-finite")
             override_biases[op_name] = np.ascontiguousarray(b_out, dtype=np.float32)
             b_prop = b_out_f16.astype(np.float32)
         override_linear_ops[op_name] = w_q_f16
@@ -658,19 +745,20 @@ def run_sequential_cohere_gptq_w4(
         if hess_down is not None:
             for hc in h_clips:
                 n_in = cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded)
-                gu = _linear(n_in, w_gu_q, b_gu_q)
-                mid = _silu_np(gu[:, : cfg.enc_ffn]) * (gu[:, cfg.enc_ffn :] * inv_swiglu_gauge)
+                gu = _checked_f16(_linear(n_in, w_gu_q, b_gu_q), f"{op_gu}_out").astype(np.float32)
+                ug = _checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ug").astype(np.float32)
+                mid = _checked_f16(_silu_np(gu[:, : cfg.enc_ffn]) * ug, f"{op_down}_mid").astype(np.float32)
                 hess_down.update(mid)
         w_down_q, b_down_q = _solve_op(op_down, down_w, down_b, hess_down)
         del hess_down
 
         for idx, hc in enumerate(h_clips):
             n_in = cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded)
-            gu = _linear(n_in, w_gu_q, b_gu_q)
-            mid = _silu_np(gu[:, : cfg.enc_ffn]) * (gu[:, cfg.enc_ffn :] * inv_swiglu_gauge)
-            h_clips[idx] = (hc.astype(np.float64) + _linear(mid, w_down_q, b_down_q).astype(np.float64)).astype(
-                np.float32
-            )
+            gu = _checked_f16(_linear(n_in, w_gu_q, b_gu_q), f"{op_gu}_out").astype(np.float32)
+            ug = _checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ug").astype(np.float32)
+            mid = _checked_f16(_silu_np(gu[:, : cfg.enc_ffn]) * ug, f"{op_down}_mid").astype(np.float32)
+            h_next = hc.astype(np.float64) + _linear(mid, w_down_q, b_down_q).astype(np.float64)
+            h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_{ff_tag}_res").astype(np.float32)
 
     for l_idx in range(cfg.enc_layers):
         if progress:
@@ -702,7 +790,7 @@ def run_sequential_cohere_gptq_w4(
         for hc in h_clips:
             na = cohere_ane_rmsnorm(hc, norm_att_w, eps_f16=eps_f16, guarded=guarded)
             t_len = na.shape[0]
-            qkv = _linear(na, w_qkv_q, None)
+            qkv = _checked_f16(_linear(na, w_qkv_q, None), f"{op_qkv}_out").astype(np.float32)
             q = qkv[:, : cfg.enc_hidden].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
             k = (
                 qkv[:, cfg.enc_hidden : 2 * cfg.enc_hidden]
@@ -710,17 +798,15 @@ def run_sequential_cohere_gptq_w4(
                 .transpose(1, 0, 2)
             )
             v = qkv[:, 2 * cfg.enc_hidden :].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
-            qh = apply_rope_1d(
-                cohere_ane_rmsnorm(q, q_norm_w, eps_f16=eps_f16, guarded=False), theta=cfg.rope_theta, offset=0
-            )
-            kh = apply_rope_1d(
-                cohere_ane_rmsnorm(k, k_norm_w, eps_f16=eps_f16, guarded=False), theta=cfg.rope_theta, offset=0
-            )
+            qh = _ane_rope_f16(cohere_ane_rmsnorm(q, q_norm_w, eps_f16=eps_f16, guarded=False), t_len)
+            kh = _ane_rope_f16(cohere_ane_rmsnorm(k, k_norm_w, eps_f16=eps_f16, guarded=False), t_len)
             scores = (qh.astype(np.float64) * inv_sqrt_d) @ kh.astype(np.float64).transpose(0, 2, 1)
             scores -= np.max(scores, axis=-1, keepdims=True)
             exp_s = np.exp(scores)
             probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True)
-            ctx = (probs @ v.astype(np.float64)).transpose(1, 0, 2).reshape(t_len, cfg.enc_hidden).astype(np.float32)
+            ctx = _checked_f16(
+                (probs @ v.astype(np.float64)).transpose(1, 0, 2).reshape(t_len, cfg.enc_hidden), f"l{l_idx}_ctx"
+            ).astype(np.float32)
             if hess_ao is not None:
                 hess_ao.update(ctx)
             ctx_clips.append(ctx)
@@ -729,7 +815,8 @@ def run_sequential_cohere_gptq_w4(
         w_ao_q, b_ao_q = _solve_op(op_ao, ao_w, ao_b, hess_ao)
         del hess_ao
         for idx, (hc, ctx) in enumerate(zip(h_clips, ctx_clips, strict=True)):
-            h_clips[idx] = (hc.astype(np.float64) + _linear(ctx, w_ao_q, b_ao_q).astype(np.float64)).astype(np.float32)
+            h_next = hc.astype(np.float64) + _linear(ctx, w_ao_q, b_ao_q).astype(np.float64)
+            h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_att_res").astype(np.float32)
         del ctx_clips
 
         # 3. Conformer GLU + BN-Folded Depthwise Conv
@@ -765,14 +852,18 @@ def run_sequential_cohere_gptq_w4(
         hess_pw2 = StreamingHessian(cfg.enc_hidden) if op_tiers[op_pw2] is PrecisionTier.W4_LUT else None
         for hc in h_clips:
             nc = cohere_ane_rmsnorm(hc, norm_conv_w, eps_f16=eps_f16, guarded=guarded)
-            pw1_out = _linear(nc, w_pw1_q, b_pw1_q)
-            glu = (pw1_out[:, : cfg.enc_hidden].astype(np.float64) * _sigmoid_np(pw1_out[:, cfg.enc_hidden :]))
+            pw1_out = _checked_f16(_linear(nc, w_pw1_q, b_pw1_q), f"{op_pw1}_out").astype(np.float32)
+            glu = _checked_f16(
+                pw1_out[:, : cfg.enc_hidden].astype(np.float64) * _sigmoid_np(pw1_out[:, cfg.enc_hidden :]),
+                f"l{l_idx}_glu",
+            ).astype(np.float64)
             padded = np.pad(glu, ((pad, pad), (0, 0)), mode="constant")
             t_len = nc.shape[0]
             dw_out = np.broadcast_to(dw_b64[None, :], (t_len, cfg.enc_hidden)).copy()
             for tap in range(k_sz):
                 dw_out += padded[tap : tap + t_len] * dw_w64[:, 0, tap][None, :]
-            z_act = _silu_np(dw_out) * inv_pw2_gauge
+            dw_f16 = _checked_f16(dw_out, f"l{l_idx}_dw_out").astype(np.float32)
+            z_act = _checked_f16(_silu_np(dw_f16) * inv_pw2_gauge, f"{op_pw2}_in").astype(np.float32)
             if hess_pw2 is not None:
                 hess_pw2.update(z_act)
             z_clips.append(z_act)
@@ -781,9 +872,8 @@ def run_sequential_cohere_gptq_w4(
         w_pw2_q, b_pw2_q = _solve_op(op_pw2, pw2_w, pw2_b, hess_pw2)
         del hess_pw2
         for idx, (hc, z_act) in enumerate(zip(h_clips, z_clips, strict=True)):
-            h_clips[idx] = (hc.astype(np.float64) + _linear(z_act, w_pw2_q, b_pw2_q).astype(np.float64)).astype(
-                np.float32
-            )
+            h_next = hc.astype(np.float64) + _linear(z_act, w_pw2_q, b_pw2_q).astype(np.float64)
+            h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_conv_res").astype(np.float32)
         del z_clips
 
         # 4. Macaron SwiGLU FFN 2
@@ -1645,10 +1735,13 @@ def export_cohere_bundle(
     gptq_moment_mode: GptqMomentMode = GptqMomentMode.UNCENTERED,
     gptq_bias_correction: bool = False,
     gptq_compute_rtn_baseline: bool = True,
+    gptq_multi_condition: bool = True,
+    gptq_calib_seed: int = 20261215,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
     # Fail loudly on invalid GPTQ-W4 arguments BEFORE loading multi-GB checkpoints.
     loaded_calib_audio: list[np.ndarray] | None = None
+    raw_calib_count = 0
     if gptq_w4:
         if precision != "q4":
             raise ValueError(f"--gptq-w4 requires precision='q4', got {precision!r}")
@@ -1661,6 +1754,9 @@ def export_cohere_bundle(
             calib_clips=calib_clips,
             allow_tts_synthesis=False,
         )
+        raw_calib_count = len(loaded_calib_audio)
+        if gptq_multi_condition:
+            loaded_calib_audio = augment_gptq_calibration_clips(loaded_calib_audio, seed=gptq_calib_seed)
 
     st_path = resolve_stock_safetensors_path(model_dir)
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
@@ -1710,7 +1806,8 @@ def export_cohere_bundle(
         assert loaded_calib_audio is not None
         print(
             f"[cohere_coreml] Extracting Cohere calibration hidden states from {len(loaded_calib_audio)} clip(s) "
-            f"(max_frames={gptq_max_frames_per_clip}, damp_rel={gptq_damp_rel:g})...",
+            f"(base={raw_calib_count}, multi_condition={gptq_multi_condition}, "
+            f"max_frames={gptq_max_frames_per_clip}, damp_rel={gptq_damp_rel:g})...",
             flush=True,
         )
         calib_h0 = extract_cohere_calibration_hidden_states(
@@ -1731,6 +1828,8 @@ def export_cohere_bundle(
             compute_rtn_baseline=gptq_compute_rtn_baseline,
             progress=True,
         )
+        gptq_report["raw_calib_clips"] = raw_calib_count
+        gptq_report["multi_condition"] = bool(gptq_multi_condition)
         del calib_h0
         gc.collect()
         rtn_str = (
@@ -1967,6 +2066,11 @@ def main() -> None:
         action="store_true",
         help="Skip diagnostic RTN k-means baseline pass during --gptq-w4 to speed up export",
     )
+    ap.add_argument(
+        "--no-gptq-multi-condition",
+        action="store_true",
+        help="Disable multi-condition room/cafe/reverb/low-SNR acoustic augmentation on --gptq-w4 calibration clips",
+    )
     args = ap.parse_args()
     cfg = CohereConfig.cohere_2b()
     if args.print_plan:
@@ -2024,6 +2128,7 @@ def main() -> None:
         gptq_moment_mode=GptqMomentMode(args.gptq_moment),
         gptq_bias_correction=args.gptq_bias_correction,
         gptq_compute_rtn_baseline=not args.gptq_skip_rtn_diag,
+        gptq_multi_condition=not args.no_gptq_multi_condition,
     )
 
 

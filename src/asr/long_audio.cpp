@@ -35,6 +35,7 @@ struct LongAudioPipeline {
         size_t base = 0;
         bool ended = false;
         Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
+        double running_speech_trimmed = 0.0;
         std::array<InFlightPiece, 2> queue{};
         size_t q_head = 0;
         size_t q_count = 0;
@@ -54,8 +55,8 @@ struct LongAudioPipeline {
                 if (held.empty())
                     return false;
                 const size_t size = transcriber.first_piece(held.data(), held.size());
-                // The model turns a piece without speech into a hallucinated phrase.
-                const bool silent = is_silent(held.data(), size);
+                // The model turns a piece without speech (or -24+ dB trailing studio bleed) into a hallucinated phrase.
+                const bool silent = Transcriber::is_piece_silent_or_bleed(held.data(), size, running_speech_trimmed);
                 const bool overlaps_next =
                     !silent && cut_needs_overlap(held.data(), held.size(), size, Transcriber::piece_overlap);
                 const size_t step = overlaps_next ? size - Transcriber::piece_overlap : size;

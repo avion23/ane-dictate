@@ -11,6 +11,12 @@ namespace dictate::simd {
 inline constexpr size_t max_k = (size_t(INT32_MAX) / (128u * 128u)) & ~size_t(15);
 static_assert(max_k == 131056);
 
+// Fine-grained 64-element activation quantization block width (4 NEON int8x16 vectors = half an Apple Silicon cache
+// line), isolating high-kurtosis RMSNorm / quadratic SwiGLU channel spikes without altering Matrix8 weight layout.
+inline constexpr size_t act_block_size = 64;
+constexpr size_t act_blocks(size_t cols) noexcept { return (cols + act_block_size - 1u) / act_block_size; }
+static_assert(act_blocks(16) == 1 && act_blocks(64) == 1 && act_blocks(80) == 2 && act_blocks(3072) == 48);
+
 // Per-row symmetric INT8 matrix [rows][cols] with row dequantization scales and optional per-row bias (cols % 16 == 0).
 struct Matrix8 {
     std::vector<int8_t> w;
@@ -42,6 +48,11 @@ float quantize_finite_with_peak(const float *x, int8_t *q, size_t n, float peak)
 // and all-zero q for a peak magnitude below 2^-100 (in particular all-zero input). Throws on invalid n or non-finite.
 float quantize_vec(const float *x, int8_t *q, size_t n);
 
+// Quantizes float32 x[n] in contiguous 64-element blocks into symmetric int8 q[n] and writes per-block scales into
+// scales[act_blocks(n)] (n > 0, n % 16 == 0, n <= max_k). Blocks with peak < 2^-100 emit scale 0 and all-zero codes;
+// returns true iff at least one block has a non-zero scale. Throws on invalid n, null pointers, or non-finite values.
+bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n);
+
 // Quantizes row-major float32 w[rows][cols] into per-row symmetric INT8 (cols > 0, cols % 16 == 0, cols <= max_k).
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols);
 
@@ -55,6 +66,12 @@ void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes
 // Batched Y[b][r] = (bias[r] +) (scale[r] * x_scale[b]) * (w[r] . x[b]) for b in [0, batch), via cache-blocked
 // NEON SDOT tiles. x is row-major [batch][m.cols], y is row-major [batch][m.rows].
 void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes = 1);
+
+// Block-64 activation-scaled Matrix8 GEMV/GEMM: x_scales has act_blocks(m.cols) floats per vector (row-major
+// [batch][act_blocks(m.cols)] for gemm8_b64), accumulated in exact IEEE-754 FP64 block order so gemv8_b64 and
+// gemm8_b64 agree bit-for-bit across single-token and self-speculative batched verification passes.
+void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t lanes = 1);
+void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes = 1);
 
 // Interactive worker lane count clamped to [1, 8] (engages both P-core L2 clusters on 8P+ M-series Pro/Max/Ultra,
 // or P+E cores with dynamic stealing on 2P+4E iPhone chips).
@@ -82,6 +99,8 @@ class LaneTeam {
     void parallel_for_steal(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
     void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y);
     void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y);
+    void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y);
+    void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y);
 
   private:
     static constexpr uint64_t kPhaseMask = 3ull;

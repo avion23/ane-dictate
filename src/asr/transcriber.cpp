@@ -23,7 +23,8 @@ static_assert(max_piece_samples == 30 * sample_rate);
 
 // The length of the first piece of a clip of n > limit samples.
 size_t split_point(const float *samples, size_t n, size_t limit) {
-    const size_t hi = std::min(limit, n - min_tail);
+    const size_t tail = n > min_tail ? min_tail : n / 2;
+    const size_t hi = std::min(limit, n - tail);
     const size_t search = std::min(max_search, hi / 3);
     return quietest_point(samples, hi - search, hi);
 }
@@ -460,13 +461,45 @@ std::vector<Word> Transcriber::piece_words(const float *samples, size_t n, Langu
     return out;
 }
 
+bool Transcriber::is_piece_silent_or_bleed(const float *piece, size_t size, double &running_speech_trimmed) {
+    if (!piece || is_silent(piece, size))
+        return true;
+    constexpr size_t cell = sample_rate / 100; // 10 ms
+    constexpr double gate_var = audio::speech_gate_rms * audio::speech_gate_rms;
+    const size_t n_cells = size / cell;
+    double active_var_sum = 0.0;
+    size_t active_cells = 0;
+    for (size_t c = 0; c < n_cells; ++c) {
+        const double v = cell_variance_10ms(piece + c * cell);
+        if (v >= gate_var) {
+            active_var_sum += v;
+            ++active_cells;
+        }
+    }
+    const double active_rms = active_cells >= 15 ? std::sqrt(active_var_sum / double(active_cells)) : 0.0;
+    const double trim_rms = trimmed_ac_level(piece, size);
+    if (running_speech_trimmed > 0.0 && trim_rms < audio::ambient_ceiling_rms &&
+        trim_rms * 16.0 < running_speech_trimmed && ac_level(piece, size) * 10.0 < running_speech_trimmed &&
+        active_rms * 8.0 < running_speech_trimmed) {
+        return true;
+    }
+    if (active_rms >= audio::speech_gate_rms)
+        running_speech_trimmed = std::max(running_speech_trimmed, active_rms);
+    return false;
+}
+
 std::vector<std::vector<Word>> Transcriber::transcribe_planned_pieces(const float *samples,
                                                                       const std::vector<PlannedPiece> &plan,
                                                                       Language language) {
     std::vector<std::vector<Word>> pieces;
     pieces.reserve(plan.size());
-    for (const PlannedPiece &p : plan)
-        pieces.push_back(transcribe_words(samples + p.at, p.size, language));
+    double running_speech_trimmed = 0.0;
+    for (const PlannedPiece &p : plan) {
+        if (is_piece_silent_or_bleed(samples + p.at, p.size, running_speech_trimmed))
+            pieces.emplace_back();
+        else
+            pieces.push_back(transcribe_words(samples + p.at, p.size, language));
+    }
     return pieces;
 }
 

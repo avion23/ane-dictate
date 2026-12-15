@@ -1202,6 +1202,9 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
         agreement_.pending.size() == 1 && !agreement_.pending_runs.empty() &&
         same_word(agreement_.pending[0], timed.back().text) && agreement_.pending_runs[0] + 1u >= stuck_tail_runs;
     const bool tail_release = mature_tail_release || stuck_tail_release;
+    const bool cold_uncertain_onset =
+        agreement_.committed.empty() && !agreement_.typed && !agreement_.open_tail && !timed.empty() &&
+        timed.size() <= 2 && !(timed.front().confidence >= uncertain_confidence);
     size_t effective_hold = (model_word_paused || tail_release) ? 0 : hold_words;
     // Cold-onset language-ID & hallucination guard: when silent pre-roll triggered a tick before 320 ms (4 frames) of
     // actual voiced speech from word 0's onset has arrived and word 0+1 are not already high-confidence (`sure(0)`),
@@ -1212,6 +1215,12 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
             timed.front().start_sample > 0 ? timed.front().start_sample : first_voiced_sample(window, window_len);
         if (window_len < speech_onset + onset_speech_span)
             effective_hold = std::max(effective_hold, timed.size());
+    }
+    // Do not let a 300 ms post-breath pause immediately commit a sub-0.65 cold-onset guess before the >= 640 ms
+    // expanded window gets a chance to retract short keyclicks/breaths to empty.
+    if (cold_uncertain_onset && !model_utterance_paused && !tail_release &&
+        window_len < timed.front().start_sample + stream_rate * 64 / 100) {
+        effective_hold = std::max(effective_hold, timed.size());
     }
     if (active_speech_ && !model_word_paused && !stuck_tail_release) {
         size_t tail_words = 0;
@@ -1237,7 +1246,9 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
                           ? Tail::close
                           : ((!active_speech_ || model_word_paused || tail_release) ? Tail::open : Tail::keep);
     const auto word_min_runs = [&](size_t i) -> size_t {
-        if (!active_speech_ || model_word_paused || i >= timed.size())
+        if (i >= timed.size())
+            return fast_agreement;
+        if ((!active_speech_ || model_word_paused) && !cold_uncertain_onset)
             return fast_agreement;
         if (mature_tail_release && i + 1 == timed.size())
             return tail_release_runs;
@@ -1260,6 +1271,26 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
             return fast_agreement;
         return age >= uncertain_decay_start ? fast_agreement : active_agreement;
     };
+    if (timed.empty() && agreement_.committed.empty() && !agreement_.open_tail && !agreement_.pending.empty()) {
+        ++empty_retraction_ticks_;
+        if (decidedness_ < uncertain_confidence || empty_retraction_ticks_ >= 2) {
+            clear_words(agreement_);
+            last_words_.clear();
+            decidedness_ = 1.f;
+            speech_rms_ = 0.0;
+            tail_dropped_ = false;
+            unaligned_ticks_ = 0;
+            empty_retraction_ticks_ = 0;
+            last_eval_end_ = offset_ + window_len;
+            phase_ = !active_speech_ ? Phase::paused : Phase::speech;
+            trim_if_needed(window, window_len);
+            if (out_repaired)
+                *out_repaired = std::move(timed);
+            return {};
+        }
+    } else if (!timed.empty()) {
+        empty_retraction_ticks_ = 0;
+    }
     auto aligned = commit_each(agreement_, TimedWords{timed}, effective_hold, word_min_runs, tail);
     if (!aligned) {
         // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
@@ -1651,6 +1682,14 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
         // re-matching untimed PlainWords (which can falsely drop pending when new_speech is true).
         out.typed = finish(std::nullopt, new_speech);
         return out;
+    }
+    if (agreement_.committed.empty() && !agreement_.open_tail && !agreement_.pending.empty() &&
+        (decidedness_ < uncertain_confidence || empty_retraction_ticks_ >= 1)) {
+        clear_words(agreement_);
+        last_words_.clear();
+        decidedness_ = 1.f;
+        tail_dropped_ = false;
+        empty_retraction_ticks_ = 0;
     }
     out.typed = finish(join_words(out.words), new_speech);
     return out;

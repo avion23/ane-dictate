@@ -437,6 +437,379 @@ template <bool HasBias> void run_gemm_lane(void *ctx, size_t /*lane*/) {
     }
 }
 
+constexpr bool all_zero_scales(const float *scales, size_t n_blocks) noexcept {
+    for (size_t b = 0; b < n_blocks; ++b) {
+        if (!(scales[b] == 0.f))
+            return false;
+    }
+    return true;
+}
+
+template <bool HasBias>
+void dot_row_r1_b64(const int8_t *__restrict__ w, const float *__restrict__ scale, const float *__restrict__ bias,
+                    const int8_t *__restrict__ x, const float *__restrict__ x_scales, size_t cols,
+                    float *__restrict__ y) {
+    double acc = 0.0;
+    size_t c = 0, b = 0;
+    for (; c + 64 <= cols; c += 64, ++b) {
+        const int32x4_t a1 =
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + c), vld1q_s8(x + c)), vld1q_s8(w + c + 16),
+                      vld1q_s8(x + c + 16));
+        const int32x4_t a3 =
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + c + 32), vld1q_s8(x + c + 32)),
+                      vld1q_s8(w + c + 48), vld1q_s8(x + c + 48));
+        acc += double(vaddvq_s32(vaddq_s32(a1, a3))) * double(x_scales[b]);
+    }
+    if (c < cols) {
+        int32x4_t a0 = vdupq_n_s32(0);
+        for (; c < cols; c += 16)
+            a0 = vdotq_s32(a0, vld1q_s8(w + c), vld1q_s8(x + c));
+        acc += double(vaddvq_s32(a0)) * double(x_scales[b]);
+    }
+    const double prod = acc * double(scale[0]);
+    if constexpr (HasBias)
+        y[0] = float(double(bias[0]) + prod);
+    else
+        y[0] = float(prod);
+}
+
+template <bool HasBias>
+void dot_rows2_r2_b64(const int8_t *__restrict__ w, const float *__restrict__ scale, const float *__restrict__ bias,
+                      const int8_t *__restrict__ x, const float *__restrict__ x_scales, size_t cols,
+                      float *__restrict__ y) {
+    float64x2_t acc = vdupq_n_f64(0.0);
+    const int8_t *w0 = w;
+    const int8_t *w1 = w0 + cols;
+    size_t c = 0, b = 0;
+    for (; c + 128 <= cols; c += 128, b += 2) {
+        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
+        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
+        const int32x4_t a1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + c), x0), vld1q_s8(w0 + c + 16), x1);
+        const int32x4_t a3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + c + 32), x2), vld1q_s8(w0 + c + 48), x3);
+        const int32x4_t d1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + c), x0), vld1q_s8(w1 + c + 16), x1);
+        const int32x4_t d3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + c + 32), x2), vld1q_s8(w1 + c + 48), x3);
+        const int32x4_t pa = vpaddq_s32(vaddq_s32(a1, a3), vaddq_s32(d1, d3));
+        const int32x2_t s2a = vget_low_s32(vpaddq_s32(pa, pa));
+        acc = vfmaq_n_f64(acc, vcvtq_f64_s64(vmovl_s32(s2a)), double(x_scales[b]));
+
+        const int8x16_t x4 = vld1q_s8(x + c + 64), x5 = vld1q_s8(x + c + 80);
+        const int8x16_t x6 = vld1q_s8(x + c + 96), x7 = vld1q_s8(x + c + 112);
+        const int32x4_t a5 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + c + 64), x4), vld1q_s8(w0 + c + 80), x5);
+        const int32x4_t a7 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + c + 96), x6), vld1q_s8(w0 + c + 112), x7);
+        const int32x4_t d5 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + c + 64), x4), vld1q_s8(w1 + c + 80), x5);
+        const int32x4_t d7 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + c + 96), x6), vld1q_s8(w1 + c + 112), x7);
+        const int32x4_t pb = vpaddq_s32(vaddq_s32(a5, a7), vaddq_s32(d5, d7));
+        const int32x2_t s2b = vget_low_s32(vpaddq_s32(pb, pb));
+        acc = vfmaq_n_f64(acc, vcvtq_f64_s64(vmovl_s32(s2b)), double(x_scales[b + 1]));
+    }
+    for (; c + 64 <= cols; c += 64, ++b) {
+        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
+        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
+        const int32x4_t a1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + c), x0), vld1q_s8(w0 + c + 16), x1);
+        const int32x4_t a3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + c + 32), x2), vld1q_s8(w0 + c + 48), x3);
+        const int32x4_t d1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + c), x0), vld1q_s8(w1 + c + 16), x1);
+        const int32x4_t d3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + c + 32), x2), vld1q_s8(w1 + c + 48), x3);
+        const int32x4_t p = vpaddq_s32(vaddq_s32(a1, a3), vaddq_s32(d1, d3));
+        const int32x2_t s2 = vget_low_s32(vpaddq_s32(p, p));
+        acc = vfmaq_n_f64(acc, vcvtq_f64_s64(vmovl_s32(s2)), double(x_scales[b]));
+    }
+    if (c < cols) {
+        int32x4_t a0 = vdupq_n_s32(0), d0 = vdupq_n_s32(0);
+        for (; c < cols; c += 16) {
+            const int8x16_t xv = vld1q_s8(x + c);
+            a0 = vdotq_s32(a0, vld1q_s8(w0 + c), xv);
+            d0 = vdotq_s32(d0, vld1q_s8(w1 + c), xv);
+        }
+        const int32x4_t p = vpaddq_s32(a0, d0);
+        const int32x2_t s2 = vget_low_s32(vpaddq_s32(p, p));
+        acc = vfmaq_n_f64(acc, vcvtq_f64_s64(vmovl_s32(s2)), double(x_scales[b]));
+    }
+    float64x2_t out_d = vmulq_f64(acc, vcvt_f64_f32(vld1_f32(scale)));
+    if constexpr (HasBias)
+        out_d = vaddq_f64(vcvt_f64_f32(vld1_f32(bias)), out_d);
+    vst1_f32(y, vcvt_f32_f64(out_d));
+}
+
+template <bool HasBias>
+void dot_rows8_r4_b64(const int8_t *__restrict__ w, const float *__restrict__ scale, const float *__restrict__ bias,
+                      const int8_t *__restrict__ x, const float *__restrict__ x_scales, size_t cols,
+                      float *__restrict__ y) {
+    float64x2_t acc_lo = vdupq_n_f64(0.0), acc_hi = vdupq_n_f64(0.0);
+    const int8_t *w0 = w;
+    const int8_t *w1 = w0 + cols;
+    const int8_t *w2 = w1 + cols;
+    const int8_t *w3 = w2 + cols;
+
+    size_t c = 0, b = 0;
+    for (; c + 64 <= cols; c += 64, ++b) {
+        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
+        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
+        const int32x4_t s0 = vaddq_s32(
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + c), x0), vld1q_s8(w0 + c + 16), x1),
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + c + 32), x2), vld1q_s8(w0 + c + 48), x3));
+        const int32x4_t s1 = vaddq_s32(
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + c), x0), vld1q_s8(w1 + c + 16), x1),
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + c + 32), x2), vld1q_s8(w1 + c + 48), x3));
+        const int32x4_t s2 = vaddq_s32(
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w2 + c), x0), vld1q_s8(w2 + c + 16), x1),
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w2 + c + 32), x2), vld1q_s8(w2 + c + 48), x3));
+        const int32x4_t s3 = vaddq_s32(
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w3 + c), x0), vld1q_s8(w3 + c + 16), x1),
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(w3 + c + 32), x2), vld1q_s8(w3 + c + 48), x3));
+        const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+        const double xs_d = double(x_scales[b]);
+        acc_lo = vfmaq_n_f64(acc_lo, vcvtq_f64_s64(vmovl_s32(vget_low_s32(sum4))), xs_d);
+        acc_hi = vfmaq_n_f64(acc_hi, vcvtq_f64_s64(vmovl_high_s32(sum4)), xs_d);
+    }
+    if (c < cols) {
+        int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0), s2 = vdupq_n_s32(0), s3 = vdupq_n_s32(0);
+        for (; c < cols; c += 16) {
+            const int8x16_t x0 = vld1q_s8(x + c);
+            s0 = vdotq_s32(s0, vld1q_s8(w0 + c), x0);
+            s1 = vdotq_s32(s1, vld1q_s8(w1 + c), x0);
+            s2 = vdotq_s32(s2, vld1q_s8(w2 + c), x0);
+            s3 = vdotq_s32(s3, vld1q_s8(w3 + c), x0);
+        }
+        const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+        const double xs_d = double(x_scales[b]);
+        acc_lo = vfmaq_n_f64(acc_lo, vcvtq_f64_s64(vmovl_s32(vget_low_s32(sum4))), xs_d);
+        acc_hi = vfmaq_n_f64(acc_hi, vcvtq_f64_s64(vmovl_high_s32(sum4)), xs_d);
+    }
+
+    const float32x4_t vscale = vld1q_f32(scale);
+    float64x2_t out_lo = vmulq_f64(acc_lo, vcvt_f64_f32(vget_low_f32(vscale)));
+    float64x2_t out_hi = vmulq_f64(acc_hi, vcvt_high_f64_f32(vscale));
+    if constexpr (HasBias) {
+        const float32x4_t vbias = vld1q_f32(bias);
+        out_lo = vaddq_f64(vcvt_f64_f32(vget_low_f32(vbias)), out_lo);
+        out_hi = vaddq_f64(vcvt_high_f64_f32(vbias), out_hi);
+    }
+    vst1q_f32(y, vcvt_high_f32_f64(vcvt_f32_f64(out_lo), out_hi));
+}
+
+template <size_t T, bool HasBias>
+__attribute__((noinline)) void dot_tile_4xT_b64(const int8_t *__restrict__ w, const float *__restrict__ scale,
+                                                const float *__restrict__ bias, const int8_t *__restrict__ x,
+                                                const float *__restrict__ x_scales, size_t cols, size_t n_blocks,
+                                                size_t y_stride, float *__restrict__ y) {
+    float64x2_t acc_lo[T], acc_hi[T];
+    const int8_t *xp[T];
+    for (size_t t = 0; t < T; ++t) {
+        acc_lo[t] = vdupq_n_f64(0.0);
+        acc_hi[t] = vdupq_n_f64(0.0);
+        xp[t] = x + t * cols;
+    }
+
+    const int8_t *w0 = w;
+    const int8_t *w1 = w0 + cols;
+    const int8_t *w2 = w1 + cols;
+    const int8_t *w3 = w2 + cols;
+
+    for (size_t c = 0, b = 0; c < cols; c += act_block_size, ++b) {
+        const size_t blk_end = std::min(cols, c + act_block_size);
+        int32x4_t s0[T], s1[T], s2[T], s3[T];
+        for (size_t t = 0; t < T; ++t) {
+            s0[t] = vdupq_n_s32(0);
+            s1[t] = vdupq_n_s32(0);
+            s2[t] = vdupq_n_s32(0);
+            s3[t] = vdupq_n_s32(0);
+        }
+        for (size_t cc = c; cc < blk_end; cc += 16) {
+            const int8x16_t vw0 = vld1q_s8(w0 + cc);
+            const int8x16_t vw1 = vld1q_s8(w1 + cc);
+            const int8x16_t vw2 = vld1q_s8(w2 + cc);
+            const int8x16_t vw3 = vld1q_s8(w3 + cc);
+            for (size_t t = 0; t < T; ++t) {
+                const int8x16_t vx = vld1q_s8(xp[t] + cc);
+                s0[t] = vdotq_s32(s0[t], vw0, vx);
+                s1[t] = vdotq_s32(s1[t], vw1, vx);
+                s2[t] = vdotq_s32(s2[t], vw2, vx);
+                s3[t] = vdotq_s32(s3[t], vw3, vx);
+            }
+        }
+        for (size_t t = 0; t < T; ++t) {
+            const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(s0[t], s1[t]), vpaddq_s32(s2[t], s3[t]));
+            const double xs_d = double(x_scales[t * n_blocks + b]);
+            acc_lo[t] = vfmaq_n_f64(acc_lo[t], vcvtq_f64_s64(vmovl_s32(vget_low_s32(sum4))), xs_d);
+            acc_hi[t] = vfmaq_n_f64(acc_hi[t], vcvtq_f64_s64(vmovl_high_s32(sum4)), xs_d);
+        }
+    }
+
+    const float32x4_t vscale = vld1q_f32(scale);
+    const float64x2_t sw_lo = vcvt_f64_f32(vget_low_f32(vscale));
+    const float64x2_t sw_hi = vcvt_high_f64_f32(vscale);
+    float32x4_t vbias = vdupq_n_f32(0.f);
+    float64x2_t vbias_lo = vdupq_n_f64(0.0), vbias_hi = vdupq_n_f64(0.0);
+    if constexpr (HasBias) {
+        vbias = vld1q_f32(bias);
+        vbias_lo = vcvt_f64_f32(vget_low_f32(vbias));
+        vbias_hi = vcvt_high_f64_f32(vbias);
+    }
+
+    for (size_t t = 0; t < T; ++t) {
+        if (all_zero_scales(x_scales + t * n_blocks, n_blocks)) {
+            vst1q_f32(y + t * y_stride, vbias);
+            continue;
+        }
+        float64x2_t out_lo = vmulq_f64(acc_lo[t], sw_lo);
+        float64x2_t out_hi = vmulq_f64(acc_hi[t], sw_hi);
+        if constexpr (HasBias) {
+            out_lo = vaddq_f64(vbias_lo, out_lo);
+            out_hi = vaddq_f64(vbias_hi, out_hi);
+        }
+        vst1q_f32(y + t * y_stride, vcvt_high_f32_f64(vcvt_f32_f64(out_lo), out_hi));
+    }
+}
+
+template <size_t T, bool HasBias>
+__attribute__((noinline)) void dot_tile_1xT_b64(const int8_t *__restrict__ w, const float *__restrict__ scale,
+                                                const float *__restrict__ bias, const int8_t *__restrict__ x,
+                                                const float *__restrict__ x_scales, size_t cols, size_t n_blocks,
+                                                size_t y_stride, float *__restrict__ y) {
+    double acc[T];
+    const int8_t *xp[T];
+    for (size_t t = 0; t < T; ++t) {
+        acc[t] = 0.0;
+        xp[t] = x + t * cols;
+    }
+    for (size_t c = 0, b = 0; c < cols; c += act_block_size, ++b) {
+        const size_t blk_end = std::min(cols, c + act_block_size);
+        int32x4_t s[T];
+        for (size_t t = 0; t < T; ++t)
+            s[t] = vdupq_n_s32(0);
+        for (size_t cc = c; cc < blk_end; cc += 16) {
+            const int8x16_t vw = vld1q_s8(w + cc);
+            for (size_t t = 0; t < T; ++t)
+                s[t] = vdotq_s32(s[t], vw, vld1q_s8(xp[t] + cc));
+        }
+        for (size_t t = 0; t < T; ++t)
+            acc[t] += double(vaddvq_s32(s[t])) * double(x_scales[t * n_blocks + b]);
+    }
+    const double sc = double(scale[0]);
+    const double b0 = HasBias ? double(bias[0]) : 0.0;
+    for (size_t t = 0; t < T; ++t) {
+        if (all_zero_scales(x_scales + t * n_blocks, n_blocks)) {
+            y[t * y_stride] = HasBias ? bias[0] : 0.f;
+            continue;
+        }
+        const double prod = acc[t] * sc;
+        y[t * y_stride] = HasBias ? float(b0 + prod) : float(prod);
+    }
+}
+
+template <bool HasBias>
+void run_rows_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t r_start, size_t r_end) {
+    const float *bias = HasBias ? m.bias : nullptr;
+    size_t r = r_start;
+    if (m.cols >= 1024) {
+        for (; r + 2 <= r_end; r += 2)
+            dot_rows2_r2_b64<HasBias>(m.w + r * m.cols, m.scale + r, HasBias ? bias + r : nullptr, x, x_scales, m.cols,
+                                      y + r);
+        for (; r < r_end; ++r)
+            dot_row_r1_b64<HasBias>(m.w + r * m.cols, m.scale + r, HasBias ? bias + r : nullptr, x, x_scales, m.cols,
+                                    y + r);
+        return;
+    }
+    for (; r + 4 <= r_end; r += 4)
+        dot_rows8_r4_b64<HasBias>(m.w + r * m.cols, m.scale + r, HasBias ? bias + r : nullptr, x, x_scales, m.cols,
+                                  y + r);
+    for (; r < r_end; ++r)
+        dot_row_r1_b64<HasBias>(m.w + r * m.cols, m.scale + r, HasBias ? bias + r : nullptr, x, x_scales, m.cols,
+                                y + r);
+}
+
+struct JobB64 {
+    Matrix8View m;
+    const int8_t *x;
+    const float *x_scales;
+    float *y;
+    size_t chunk_rows;
+    alignas(128) std::atomic<size_t> next_row;
+
+    JobB64(Matrix8View m_, const int8_t *x_, const float *xs_, float *y_, size_t chunk_)
+        : m(m_), x(x_), x_scales(xs_), y(y_), chunk_rows(chunk_), next_row(0) {}
+};
+
+template <bool HasBias> void run_lane_b64(void *ctx, size_t /*lane*/) {
+    auto &p = *static_cast<JobB64 *>(ctx);
+    const Matrix8View m = p.m;
+    for (;;) {
+        const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
+        if (r0 >= m.rows)
+            break;
+        run_rows_b64<HasBias>(m, p.x, p.x_scales, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
+    }
+}
+
+template <bool HasBias>
+void run_gemm_rows_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t r_start,
+                       size_t r_end) {
+    const float *bias = HasBias ? m.bias : nullptr;
+    const size_t n_blocks = act_blocks(m.cols);
+    const size_t batch_blk = gemm_batch_blk(m.cols);
+    const size_t row_blk = batch > batch_blk ? size_t(32) : (r_end - r_start);
+    for (size_t rb0 = r_start; rb0 < r_end; rb0 += row_blk) {
+        const size_t rb1 = std::min(r_end, rb0 + row_blk);
+        for (size_t b0 = 0; b0 < batch; b0 += batch_blk) {
+            const size_t b1 = std::min(batch, b0 + batch_blk);
+            size_t r = rb0;
+            for (; r + 4 <= rb1; r += 4) {
+                const int8_t *wr = m.w + r * m.cols;
+                const float *sr = m.scale + r;
+                const float *br = HasBias ? bias + r : nullptr;
+                size_t b = b0;
+                for (; b + 6 <= b1; b += 6)
+                    dot_tile_4xT_b64<6, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks, m.cols, n_blocks,
+                                                 m.rows, y + b * m.rows + r);
+                for (; b + 4 <= b1; b += 4)
+                    dot_tile_4xT_b64<4, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks, m.cols, n_blocks,
+                                                 m.rows, y + b * m.rows + r);
+                for (; b + 2 <= b1; b += 2)
+                    dot_tile_4xT_b64<2, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks, m.cols, n_blocks,
+                                                 m.rows, y + b * m.rows + r);
+                for (; b < b1; ++b) {
+                    const float *xs = x_scales + b * n_blocks;
+                    if (all_zero_scales(xs, n_blocks)) {
+                        if constexpr (HasBias)
+                            std::copy_n(br, 4, y + b * m.rows + r);
+                        else
+                            std::fill_n(y + b * m.rows + r, 4, 0.f);
+                    } else {
+                        dot_rows8_r4_b64<HasBias>(wr, sr, br, x + b * m.cols, xs, m.cols, y + b * m.rows + r);
+                    }
+                }
+            }
+            for (; r < rb1; ++r) {
+                const int8_t *wr = m.w + r * m.cols;
+                const float *sr = m.scale + r;
+                const float *br = HasBias ? bias + r : nullptr;
+                size_t b = b0;
+                for (; b + 4 <= b1; b += 4)
+                    dot_tile_1xT_b64<4, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks, m.cols, n_blocks,
+                                                 m.rows, y + b * m.rows + r);
+                for (; b < b1; ++b) {
+                    const float *xs = x_scales + b * n_blocks;
+                    if (all_zero_scales(xs, n_blocks))
+                        y[b * m.rows + r] = HasBias ? br[0] : 0.f;
+                    else
+                        dot_row_r1_b64<HasBias>(wr, sr, br, x + b * m.cols, xs, m.cols, y + b * m.rows + r);
+                }
+            }
+        }
+    }
+}
+
+template <bool HasBias> void run_gemm_lane_b64(void *ctx, size_t /*lane*/) {
+    auto &p = *static_cast<GemmJob *>(ctx);
+    const Matrix8View m = p.m;
+    for (;;) {
+        const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
+        if (r0 >= m.rows)
+            break;
+        run_gemm_rows_b64<HasBias>(m, p.x, p.x_scale, p.batch, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
+    }
+}
+
 // Balanced 2-row-aligned chunk size for lock-free dynamic stealing: targets >= 3 contiguous chunks per lane
 // (or more when needed to keep chunk <= 512 rows on large vocabularies like 16,384-row lm_head) so chunk counts
 // align cleanly across `lanes` without 6-lane straggler imbalance while matching dot_rows2_r2's 2-row pairing.
@@ -607,6 +980,71 @@ void gemm8_impl(Matrix8View m, const int8_t *x, const float *x_scale, size_t bat
     run_parallel(eff, !m.bias ? &run_gemm_lane<false> : &run_gemm_lane<true>, &job);
 }
 
+template <typename ParallelFn>
+void gemv8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t max_lanes_cap,
+                    size_t min_parallel_weights, const char *ctx, ParallelFn &&run_parallel) {
+    validate_matrix_shape(m, ctx);
+    if (m.rows == 0)
+        return;
+    if (!y)
+        throw std::invalid_argument(std::string(ctx) + ": null output pointer");
+    if (!x_scales)
+        throw std::invalid_argument(std::string(ctx) + ": null x_scales pointer");
+    if (all_zero_scales(x_scales, act_blocks(m.cols))) {
+        if (m.bias)
+            std::copy_n(m.bias, m.rows, y);
+        else
+            std::fill_n(y, m.rows, 0.f);
+        return;
+    }
+    if (!m.w || !m.scale || !x)
+        throw std::invalid_argument(std::string(ctx) + ": null input pointer");
+    const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && m.rows * m.cols >= min_parallel_weights)
+                               ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
+                               : 1;
+    const size_t chunk = stream_chunk_rows(m.rows, allowed);
+    const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
+    if (eff <= 1) {
+        if (!m.bias)
+            run_rows_b64<false>(m, x, x_scales, y, 0, m.rows);
+        else
+            run_rows_b64<true>(m, x, x_scales, y, 0, m.rows);
+        return;
+    }
+    JobB64 job(m, x, x_scales, y, chunk);
+    run_parallel(eff, !m.bias ? &run_lane_b64<false> : &run_lane_b64<true>, &job);
+}
+
+template <typename ParallelFn>
+void gemm8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t max_lanes_cap,
+                    size_t min_parallel_work, const char *ctx, ParallelFn &&run_parallel) {
+    validate_gemm_shape(m, batch, ctx);
+    if (batch == 0 || m.rows == 0)
+        return;
+    if (!x_scales)
+        throw std::invalid_argument(std::string(ctx) + ": null x_scales pointer");
+    if (batch == 1) {
+        gemv8_b64_impl(m, x, x_scales, y, max_lanes_cap, min_parallel_work, ctx, std::forward<ParallelFn>(run_parallel));
+        return;
+    }
+    if (!m.w || !m.scale || !x || !y)
+        throw std::invalid_argument(std::string(ctx) + ": null input or output pointer");
+    const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && batch * m.rows * m.cols >= min_parallel_work)
+                               ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
+                               : 1;
+    const size_t chunk = gemm_chunk_rows(m.rows, batch, allowed);
+    const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
+    if (eff <= 1) {
+        if (!m.bias)
+            run_gemm_rows_b64<false>(m, x, x_scales, batch, y, 0, m.rows);
+        else
+            run_gemm_rows_b64<true>(m, x, x_scales, batch, y, 0, m.rows);
+        return;
+    }
+    GemmJob job(m, x, x_scales, batch, y, chunk);
+    run_parallel(eff, !m.bias ? &run_gemm_lane_b64<false> : &run_gemm_lane_b64<true>, &job);
+}
+
 } // namespace
 
 float quantize_finite_with_peak(const float *x, int8_t *q, size_t n, float peak) noexcept {
@@ -646,6 +1084,25 @@ float quantize_vec(const float *x, int8_t *q, size_t n) {
     if (!std::isfinite(peak))
         throw std::invalid_argument("non-finite INT8 input");
     return quantize_finite_with_peak(x, q, n, peak);
+}
+
+bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n) {
+    validate_k(n, "quantize_vec_b64");
+    if (!x || !q || !scales)
+        throw std::invalid_argument("quantize_vec_b64: null pointer");
+    bool any_nonzero = false;
+    size_t off = 0, b = 0;
+    for (; off + act_block_size <= n; off += act_block_size, ++b) {
+        const float s = quantize_vec(x + off, q + off, act_block_size);
+        scales[b] = s;
+        any_nonzero = any_nonzero || (s != 0.f);
+    }
+    if (off < n) {
+        const float s = quantize_vec(x + off, q + off, n - off);
+        scales[b] = s;
+        any_nonzero = any_nonzero || (s != 0.f);
+    }
+    return any_nonzero;
 }
 
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols) {
@@ -708,6 +1165,20 @@ void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, f
                [](size_t eff, void (*fn)(void *, size_t), void *job) {
                    dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
                });
+}
+
+void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t lanes) {
+    gemv8_b64_impl(m, x, x_scales, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemv8_b64",
+                   [](size_t eff, void (*fn)(void *, size_t), void *job) {
+                       dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
+                   });
+}
+
+void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes) {
+    gemm8_b64_impl(m, x, x_scales, batch, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemm8_b64",
+                   [](size_t eff, void (*fn)(void *, size_t), void *job) {
+                       dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
+                   });
 }
 
 size_t perf_lanes() {
@@ -942,5 +1413,15 @@ void LaneTeam::gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y) {
 void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y) {
     gemm8_impl(m, x, x_scale, batch, y, n_lanes_, team_min_weights, "LaneTeam::gemm8",
                [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
+}
+
+void LaneTeam::gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y) {
+    gemv8_b64_impl(m, x, x_scales, y, n_lanes_, team_min_weights, "LaneTeam::gemv8_b64",
+                   [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
+}
+
+void LaneTeam::gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y) {
+    gemm8_b64_impl(m, x, x_scales, batch, y, n_lanes_, team_min_weights, "LaneTeam::gemm8_b64",
+                   [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
 }
 } // namespace dictate::simd

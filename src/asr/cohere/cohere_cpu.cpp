@@ -2,6 +2,7 @@
 
 #include "ane/safetensors.hpp"
 #include "asr/dsp_frontend.hpp"
+#include "core/audio_io.hpp"
 #include "core/json.hpp"
 #include "core/stream.hpp"
 #include "core/transcript.hpp"
@@ -178,49 +179,64 @@ float quantize_with_peak_neon(const float *x, int8_t *q, size_t n, float peak) {
     return simd::quantize_finite_with_peak(x, q, n, peak);
 }
 
-float rmsnorm_and_quantize(const float *x, const float *w, size_t dim, float eps, float *norm_out, int8_t *q_out) {
+// Single-pass fused FP64-variance RMSNorm + block-64 symmetric INT8 activation quantization.
+// Each 64-float block sits in stack/register blk_buf when norm_out == nullptr (zero heap scratch roundtrip),
+// isolating outlier gamma channels (e.g. dec.final_norm max=160 vs rms=43.8) to their 64-channel neighborhood.
+void rmsnorm_and_quantize_b64(const float *x, const float *w, size_t dim, float eps, float *norm_out, int8_t *q_out,
+                              float *scales_out) {
     const float32x4_t vinv = vdupq_n_f32(inv_rms_f64_neon(x, dim, eps));
-    float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
-    float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
-    for (size_t i = 0; i < dim; i += 16) {
-        const float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
-        const float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4));
-        const float32x4_t y2 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv), vld1q_f32(w + i + 8));
-        const float32x4_t y3 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv), vld1q_f32(w + i + 12));
-        vst1q_f32(norm_out + i, y0);
-        vst1q_f32(norm_out + i + 4, y1);
-        vst1q_f32(norm_out + i + 8, y2);
-        vst1q_f32(norm_out + i + 12, y3);
-        m0 = vmaxq_f32(m0, vabsq_f32(y0));
-        m1 = vmaxq_f32(m1, vabsq_f32(y1));
-        m2 = vmaxq_f32(m2, vabsq_f32(y2));
-        m3 = vmaxq_f32(m3, vabsq_f32(y3));
+    alignas(64) std::array<float, simd::act_block_size> blk_buf{};
+    size_t i = 0, b = 0;
+    for (; i < dim; i += simd::act_block_size, ++b) {
+        const size_t blk = std::min<size_t>(simd::act_block_size, dim - i);
+        float *dst = norm_out ? (norm_out + i) : blk_buf.data();
+        float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
+        float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
+        for (size_t k = 0; k < blk; k += 16) {
+            const float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + k), vinv), vld1q_f32(w + i + k));
+            const float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + k + 4), vinv), vld1q_f32(w + i + k + 4));
+            const float32x4_t y2 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + k + 8), vinv), vld1q_f32(w + i + k + 8));
+            const float32x4_t y3 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + k + 12), vinv), vld1q_f32(w + i + k + 12));
+            vst1q_f32(dst + k, y0);
+            vst1q_f32(dst + k + 4, y1);
+            vst1q_f32(dst + k + 8, y2);
+            vst1q_f32(dst + k + 12, y3);
+            m0 = vmaxq_f32(m0, vabsq_f32(y0));
+            m1 = vmaxq_f32(m1, vabsq_f32(y1));
+            m2 = vmaxq_f32(m2, vabsq_f32(y2));
+            m3 = vmaxq_f32(m3, vabsq_f32(y3));
+        }
+        const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        scales_out[b] = quantize_with_peak_neon(dst, q_out + i, blk, peak);
     }
-    const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
-    return quantize_with_peak_neon(norm_out, q_out, dim, peak);
 }
 
-// Single-pass in-place NEON SwiGLU (gu[0..d_ffn) = silu(gate) * up) + peak scan + symmetric INT8 quantization.
-float swiglu_and_quantize_inplace(float *gu, size_t d_ffn, int8_t *q_out) {
+// Single-pass NEON SwiGLU (silu(gate) * up) + block-64 symmetric INT8 quantization (zero heap scratch roundtrip).
+void swiglu_and_quantize_b64(const float *gu, size_t d_ffn, int8_t *q_out, float *scales_out) {
     const float *up = gu + d_ffn;
-    float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
-    float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
-    for (size_t i = 0; i < d_ffn; i += 16) {
-        const float32x4_t y0 = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + i)), vld1q_f32(up + i));
-        const float32x4_t y1 = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + i + 4)), vld1q_f32(up + i + 4));
-        const float32x4_t y2 = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + i + 8)), vld1q_f32(up + i + 8));
-        const float32x4_t y3 = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + i + 12)), vld1q_f32(up + i + 12));
-        vst1q_f32(gu + i, y0);
-        vst1q_f32(gu + i + 4, y1);
-        vst1q_f32(gu + i + 8, y2);
-        vst1q_f32(gu + i + 12, y3);
-        m0 = vmaxq_f32(m0, vabsq_f32(y0));
-        m1 = vmaxq_f32(m1, vabsq_f32(y1));
-        m2 = vmaxq_f32(m2, vabsq_f32(y2));
-        m3 = vmaxq_f32(m3, vabsq_f32(y3));
+    alignas(64) std::array<float, simd::act_block_size> blk_buf{};
+    size_t i = 0, b = 0;
+    for (; i < d_ffn; i += simd::act_block_size, ++b) {
+        const size_t blk = std::min<size_t>(simd::act_block_size, d_ffn - i);
+        float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
+        float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
+        for (size_t k = 0; k < blk; k += 16) {
+            const float32x4_t y0 = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + i + k)), vld1q_f32(up + i + k));
+            const float32x4_t y1 = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + i + k + 4)), vld1q_f32(up + i + k + 4));
+            const float32x4_t y2 = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + i + k + 8)), vld1q_f32(up + i + k + 8));
+            const float32x4_t y3 = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + i + k + 12)), vld1q_f32(up + i + k + 12));
+            vst1q_f32(blk_buf.data() + k, y0);
+            vst1q_f32(blk_buf.data() + k + 4, y1);
+            vst1q_f32(blk_buf.data() + k + 8, y2);
+            vst1q_f32(blk_buf.data() + k + 12, y3);
+            m0 = vmaxq_f32(m0, vabsq_f32(y0));
+            m1 = vmaxq_f32(m1, vabsq_f32(y1));
+            m2 = vmaxq_f32(m2, vabsq_f32(y2));
+            m3 = vmaxq_f32(m3, vabsq_f32(y3));
+        }
+        const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        scales_out[b] = quantize_with_peak_neon(blk_buf.data(), q_out + i, blk, peak);
     }
-    const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
-    return quantize_with_peak_neon(gu, q_out, d_ffn, peak);
 }
 
 void add_inplace_neon(float *dst, const float *src, size_t n) noexcept {
@@ -694,6 +710,7 @@ struct DecodeSession {
     simd::LaneTeam &team;
     CohereDecoder::Scratch &sc;
     int valid_t;
+    int active_frames;
     int prompt_len;
     int max_gen;
     bool clean_mode;
@@ -717,10 +734,16 @@ struct DecodeSession {
     float eps = dec.vocab.rms_norm_eps;
     float inv_sqrt_hd = 1.f / std::sqrt(float(hd));
     size_t cross_score_stride = align_up_32(size_t(valid_t));
+    size_t dec_blocks = simd::act_blocks(size_t(d_dec));
+    size_t cq_blocks = simd::act_blocks(size_t(cq_dim));
+    size_t enc_blocks = simd::act_blocks(size_t(d_enc));
+    size_t ffn_blocks = simd::act_blocks(size_t(d_ffn));
+    size_t max_pf_blocks = std::max({dec_blocks, cq_blocks, ffn_blocks});
 
-    DecodeSession(const CohereDecoder &d, simd::LaneTeam &t, CohereDecoder::Scratch &s, int vt, int plen, int mgen,
-                  bool clean) noexcept
-        : dec(d), team(t), sc(s), valid_t(vt), prompt_len(plen), max_gen(mgen), clean_mode(clean) {}
+    DecodeSession(const CohereDecoder &d, simd::LaneTeam &t, CohereDecoder::Scratch &s, int vt, int act_f, int plen,
+                  int mgen, bool clean) noexcept
+        : dec(d), team(t), sc(s), valid_t(vt), active_frames(act_f), prompt_len(plen), max_gen(mgen),
+          clean_mode(clean) {}
 
     void reserve_scratch(int pf_cap, int verif_cap) {
         // Size scratch deterministically from valid_t (never draft_count) so repeated decode() calls with
@@ -728,7 +751,7 @@ struct DecodeSession {
         // Phase-1 cross_kv temporaries alias sc.logits (float) and sc.q_buf (int8_t), while all intra-sublayer
         // FP32 activations (norm, QKV, cross-Q, O/down projections, SwiGLU gate+up) share sc.pf_gu across disjoint
         // liveness intervals, eliminating 20 redundant scratch vectors and > 2.5 MiB of dirty heap RAM.
-        const size_t kv_tmp_floats = size_t(valid_t) * (size_t(2 * q_heads * hd) + 1u);
+        const size_t kv_tmp_floats = size_t(valid_t) * (size_t(2 * q_heads * hd) + enc_blocks);
         const size_t q_buf_bytes =
             std::max(size_t(pf_cap) * size_t(std::max({d_dec, cq_dim, d_ffn})), size_t(valid_t) * size_t(d_enc));
         const size_t work_stride = size_t(std::max({2 * d_ffn, qkv_dim, cq_dim, d_dec}));
@@ -742,7 +765,7 @@ struct DecodeSession {
         dsp::reserve_buf(sc.cross_scores, size_t(q_heads) * cross_score_stride);
         dsp::reserve_buf(sc.cos_tab, size_t(hd));
         dsp::reserve_buf(sc.q_buf, q_buf_bytes);
-        dsp::reserve_buf(sc.pf_s, size_t(pf_cap));
+        dsp::reserve_buf(sc.pf_s, size_t(pf_cap) * max_pf_blocks);
         dsp::reserve_buf(sc.pf_x, size_t(pf_cap) * size_t(d_dec));
         dsp::reserve_buf(sc.attn_cat, size_t(pf_cap) * size_t(std::max(d_dec, cq_dim)));
         dsp::reserve_buf(sc.pf_gu, size_t(pf_cap) * work_stride);
@@ -758,20 +781,20 @@ struct DecodeSession {
         sc.gen_margins.reserve(size_t(max_gen));
     }
 
-    // Selects prefetcher-optimal 2-stream gemv8 for 1-token projections and L1D-tiled gemm8 for multi-token batches.
-    void linear8(simd::Matrix8View m, const int8_t *x, const float *x_scale, int batch, float *y) {
+    // Selects prefetcher-optimal 2-stream gemv8_b64 for 1-token projections and L1D-tiled gemm8_b64 for spans.
+    void linear8_b64(simd::Matrix8View m, const int8_t *x, const float *x_scales, int batch, float *y) {
         if (batch == 1)
-            team.gemv8(m, x, x_scale[0], y);
+            team.gemv8_b64(m, x, x_scales, y);
         else
-            team.gemm8(m, x, x_scale, size_t(batch), y);
+            team.gemm8_b64(m, x, x_scales, size_t(batch), y);
     }
 
-    void quantize_norm_rows(const float *x_rows, const float *norm_w, int rows) {
+    void quantize_norm_rows_b64(const float *x_rows, const float *norm_w, int rows, bool keep_norm = false) {
         for (int i = 0; i < rows; ++i) {
-            sc.pf_s[size_t(i)] =
-                rmsnorm_and_quantize(x_rows + size_t(i) * size_t(d_dec), norm_w, size_t(d_dec), eps,
-                                     sc.pf_gu.data() + size_t(i) * size_t(d_dec),
-                                     sc.q_buf.data() + size_t(i) * size_t(d_dec));
+            float *norm_dst = keep_norm ? (sc.pf_gu.data() + size_t(i) * size_t(d_dec)) : nullptr;
+            rmsnorm_and_quantize_b64(x_rows + size_t(i) * size_t(d_dec), norm_w, size_t(d_dec), eps, norm_dst,
+                                     sc.q_buf.data() + size_t(i) * size_t(d_dec),
+                                     sc.pf_s.data() + size_t(i) * dec_blocks);
         }
     }
 
@@ -799,12 +822,12 @@ struct DecodeSession {
         float *enc_s = kv_tmp + size_t(valid_t) * kv_stride;
 
         for (int t = 0; t < valid_t; ++t) {
-            enc_s[t] =
-                simd::quantize_vec(enc_row + size_t(t) * size_t(d_enc), enc_q + size_t(t) * size_t(d_enc), size_t(d_enc));
+            (void)simd::quantize_vec_b64(enc_row + size_t(t) * size_t(d_enc), enc_q + size_t(t) * size_t(d_enc),
+                                         enc_s + size_t(t) * enc_blocks, size_t(d_enc));
         }
         for (int l = 0; l < n_layers; ++l) {
             const auto &ly = dec.layers[size_t(l)];
-            team.gemm8(ly.cross_kv.view(), enc_q, enc_s, size_t(valid_t), kv_tmp);
+            team.gemm8_b64(ly.cross_kv.view(), enc_q, enc_s, size_t(valid_t), kv_tmp);
             const size_t head_stride = size_t(valid_t) * size_t(hd);
             float16_t *k_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
             float16_t *v_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
@@ -928,6 +951,20 @@ struct DecodeSession {
         return false;
     }
 
+    // Step-0 Bayes null-hypothesis dominance check on short cold-onset snippets (<= 480 ms = 6 active frames):
+    // if H_0 = {<|endoftext|>, <|nospeech|>} carries >= posterior mass than the top lexical token (or <= 400 ms
+    // step-0 lexical mass is < 0.35 while H_0 >= 0.15), abstain rather than rolling BOS LM completion ("Thank you.").
+    bool step0_null_dominates(const float *logits_row, const LogitSummary &ls, float p1) const noexcept {
+        if (active_frames > 6 || ls.z_sum <= 0.0)
+            return false;
+        const float eos_d = logits_row[size_t(dec.vocab.eos_id)] - ls.best_logit;
+        const float ns_d = logits_row[size_t(dec.vocab.nospeech_id)] - ls.best_logit;
+        const double null_mass =
+            (eos_d > -22.f ? double(std::exp(eos_d)) : 0.0) + (ns_d > -22.f ? double(std::exp(ns_d)) : 0.0);
+        const float p_null = float(null_mass / ls.z_sum);
+        return p_null >= p1 || (active_frames <= 5 && p1 < 0.35f && p_null >= 0.15f);
+    }
+
     // Applies exact FP32 special-token logit overrides, selects greedy argmax, and returns true on terminal stop.
     bool commit_step(float *logits_row, const float *norm_row) {
         for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
@@ -942,6 +979,8 @@ struct DecodeSession {
             return true;
 
         const float p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
+        if (sc.gen_ids.empty() && step0_null_dominates(logits_row, ls, p1))
+            return true;
         const float p2 = ls.z_sum > 0.0 ? float(double(std::exp(ls.second_logit - ls.best_logit)) / ls.z_sum) : 0.f;
         sc.gen_ids.push_back(ls.best_id);
         sc.gen_probs.push_back(std::clamp(p1, 0.f, 1.f));
@@ -960,8 +999,8 @@ struct DecodeSession {
             float *x_post = sc.pf_x.data() + size_t(post_off) * size_t(d_dec);
 
             // a) Self-attention: QKV over full span_len (populating causal KV cache), O over active post_cnt tail.
-            quantize_norm_rows(sc.pf_x.data(), ly.self_norm.data(), span_len);
-            linear8(ly.self_qkv.view(), sc.q_buf.data(), sc.pf_s.data(), span_len, work);
+            quantize_norm_rows_b64(sc.pf_x.data(), ly.self_norm.data(), span_len);
+            linear8_b64(ly.self_qkv.view(), sc.q_buf.data(), sc.pf_s.data(), span_len, work);
             for (int i = 0; i < span_len; ++i) {
                 const float *c_tab = nullptr, *s_tab = nullptr;
                 rope_for(base_pos + i, c_tab, s_tab);
@@ -972,15 +1011,15 @@ struct DecodeSession {
                 const int pos = base_pos + post_off + i;
                 float *attn_out = sc.attn_cat.data() + size_t(i) * size_t(d_dec);
                 run_self_attn(l, pos + 1, work + size_t(post_off + i) * size_t(qkv_dim), attn_out);
-                sc.pf_s[size_t(i)] =
-                    simd::quantize_vec(attn_out, sc.q_buf.data() + size_t(i) * size_t(d_dec), size_t(d_dec));
+                (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(i) * size_t(d_dec),
+                                             sc.pf_s.data() + size_t(i) * dec_blocks, size_t(d_dec));
             }
-            linear8(ly.self_o.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            linear8_b64(ly.self_o.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
 
             // b) Cross-attention over active post_cnt tail (leaves sc.attn_cat populated with cross-attn output).
-            quantize_norm_rows(x_post, ly.cross_norm.data(), post_cnt);
-            linear8(ly.cross_q.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            quantize_norm_rows_b64(x_post, ly.cross_norm.data(), post_cnt);
+            linear8_b64(ly.cross_q.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             for (int i = 0; i < post_cnt; ++i) {
                 const int pos = base_pos + post_off + i;
                 float *attn_out = sc.attn_cat.data() + size_t(i) * size_t(d_dec);
@@ -992,27 +1031,28 @@ struct DecodeSession {
                     std::fill_n(align_dst, size_t(valid_t), 0.f);
                 }
                 run_cross_attn(l, align_dst, work + size_t(i) * size_t(cq_dim), ly.cross_qn.data(), attn_out);
-                sc.pf_s[size_t(i)] =
-                    simd::quantize_vec(attn_out, sc.q_buf.data() + size_t(i) * size_t(d_dec), size_t(d_dec));
+                (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(i) * size_t(cq_dim),
+                                             sc.pf_s.data() + size_t(i) * cq_blocks, size_t(cq_dim));
             }
-            linear8(ly.cross_o.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            linear8_b64(ly.cross_o.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
 
             // c) SwiGLU FFN over active post_cnt tail.
-            quantize_norm_rows(x_post, ly.ffn_norm.data(), post_cnt);
-            linear8(ly.ffn_gu.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            quantize_norm_rows_b64(x_post, ly.ffn_norm.data(), post_cnt);
+            linear8_b64(ly.ffn_gu.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             for (int i = 0; i < post_cnt; ++i) {
-                sc.pf_s[size_t(i)] =
-                    swiglu_and_quantize_inplace(work + size_t(i) * size_t(2 * d_ffn), size_t(d_ffn),
-                                                sc.q_buf.data() + size_t(i) * size_t(d_ffn));
+                swiglu_and_quantize_b64(work + size_t(i) * size_t(2 * d_ffn), size_t(d_ffn),
+                                        sc.q_buf.data() + size_t(i) * size_t(d_ffn),
+                                        sc.pf_s.data() + size_t(i) * ffn_blocks);
             }
-            linear8(ly.ffn_down.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            linear8_b64(ly.ffn_down.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
         }
 
         const int verif_len = span_len - out_offset;
-        quantize_norm_rows(sc.pf_x.data() + size_t(out_offset) * size_t(d_dec), dec.final_norm.data(), verif_len);
-        linear8(dec.lm_head.view(), sc.q_buf.data(), sc.pf_s.data(), verif_len, sc.logits.data());
+        quantize_norm_rows_b64(sc.pf_x.data() + size_t(out_offset) * size_t(d_dec), dec.final_norm.data(), verif_len,
+                               /*keep_norm=*/true);
+        linear8_b64(dec.lm_head.view(), sc.q_buf.data(), sc.pf_s.data(), verif_len, sc.logits.data());
         for (int v = 0; v < verif_len; ++v) {
             if (commit_step(sc.logits.data() + size_t(v) * size_t(n_vocab), work + size_t(v) * size_t(d_dec)))
                 return true;
@@ -1124,9 +1164,15 @@ struct DecodeSession {
 
         std::vector<Word> words;
         words.reserve(w_cnt);
+        const bool cap_short_bos_conf =
+            w_cnt <= 2 && !sc.gen_probs.empty() && sc.gen_probs[0] < 0.65f && raw_words[0].onset_step == 0;
         for (size_t wi = 0; wi < w_cnt; ++wi) {
             const auto &rw = raw_words[wi];
-            const float conf = rw.n_toks > 0 ? float(std::exp(rw.log_prob_sum / double(rw.n_toks))) : 1.f;
+            float conf = rw.n_toks > 0 ? float(std::exp(rw.log_prob_sum / double(rw.n_toks))) : 1.f;
+            // By the probability chain rule P(w_0, w_1 | E) = P(w_0 | E) P(w_1 | w_0, E) <= P(w_0 | E):
+            // prevent LM-completed continuations ("you." at 0.998 after "Thank" at 0.25) from inflating BOS confidence.
+            if (cap_short_bos_conf)
+                conf = std::min(conf, sc.gen_probs[0]);
             const size_t start_s = std::min(n_samples, size_t(std::max(0, sc.onset_f[wi])) * frame_samples);
             size_t end_s = n_samples;
             if (wi + 1 < w_cnt) {
@@ -1631,7 +1677,7 @@ void CohereDecoder::lookup_embedding(int tok_id, float *dst) const {
 
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                                         bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids,
-                                        size_t draft_count) const {
+                                        size_t draft_count, size_t active_samples) const {
     if (!enc_row || valid_t <= 0)
         return {};
     if (layers.empty() || int(layers.size()) != vocab.dec_layers)
@@ -1664,7 +1710,11 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     if (!team_ || team_->lanes() != eff_lanes)
         team_ = std::make_unique<simd::LaneTeam>(eff_lanes);
 
-    DecodeSession session(*this, *team_, sc, valid_t, prompt_len, max_gen, clean_mode);
+    const size_t eff_samples = active_samples > 0 ? std::min(active_samples, n_samples) : n_samples;
+    const int active_frames =
+        eff_samples > 0 ? int(std::min<size_t>(size_t(valid_t), (eff_samples + frame_samples - 1) / frame_samples))
+                        : valid_t;
+    DecodeSession session(*this, *team_, sc, valid_t, active_frames, prompt_len, max_gen, clean_mode);
     session.reserve_scratch(pf_cap, verif_cap);
 
     // 1. Precompute binary16 cross-attention K/V across [0..valid_t).
@@ -1763,20 +1813,24 @@ Language CohereBackend::resolve_language(Language language) const noexcept {
 }
 
 std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples,
-                                                      Language language, const int *draft_ids, size_t draft_count) {
+                                                      Language language, const int *draft_ids, size_t draft_count,
+                                                      size_t active_samples) {
     if (valid_t <= 0 || !enc_out)
         return {};
     const Language eff_lang = resolve_language(language);
     const auto t_dec0 = Clock::now();
-    std::vector<Word> words =
-        decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_, draft_ids, draft_count);
+    std::vector<Word> words = decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_,
+                                              draft_ids, draft_count, active_samples);
     timing_.decoder_ms += ms_since(t_dec0);
     return words;
 }
 
 std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n, Language language) {
-    if (!samples || n < size_t(2 * hop))
+    const size_t eff_n = trim_trailing_zero_pad(samples, n);
+    if (!samples || eff_n < size_t(2 * hop) || is_silent(samples, eff_n)) {
+        draft_cache_.clear();
         return {};
+    }
     mel_scratch_.last_prefix_same = 0;
     const float *enc_out = nullptr;
     int valid_t = 0;
@@ -1789,23 +1843,23 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
         return {};
     }
     const Language eff_lang = resolve_language(language);
-    // LiveStream::conditioned_window modifies at most the trailing 25 ms right_fade (400 samples) + 240 ms pad_sil
-    // (3,840 samples) = 4,240 samples of the previous window when extending from the same offset_.
-    constexpr size_t kConditionedTailSlack = 4480;
+    // LiveStream::conditioned_window tapers at most the trailing 25 ms right_fade (400 samples)
+    // of the previous active window (eff_n) before appending 240 ms of exact-zero landing pad.
+    constexpr size_t kConditionedTailSlack = 640;
     const size_t prefix_same = mel_scratch_.last_prefix_same;
     const bool use_draft = !draft_cache_.token_ids.empty() && draft_cache_.language == eff_lang &&
                            draft_cache_.clean_mode == clean_mode_ && prefix_same >= size_t(2 * hop) &&
-                           n + frame_samples >= draft_cache_.prev_samples &&
+                           eff_n + frame_samples >= draft_cache_.prev_samples &&
                            prefix_same + kConditionedTailSlack >= draft_cache_.prev_samples;
     std::vector<Word> words =
         decode_encoded_piece(enc_out, valid_t, n, language,
                              use_draft ? draft_cache_.token_ids.data() : nullptr,
-                             use_draft ? draft_cache_.token_ids.size() : 0);
+                             use_draft ? draft_cache_.token_ids.size() : 0, eff_n);
     draft_cache_.token_ids.reserve(size_t(max_spec_draft_tokens));
     const size_t keep = std::min(dec_scratch_.gen_ids.size(), size_t(max_spec_draft_tokens));
     draft_cache_.token_ids.assign(dec_scratch_.gen_ids.begin(),
                                   dec_scratch_.gen_ids.begin() + std::ptrdiff_t(keep));
-    draft_cache_.prev_samples = n;
+    draft_cache_.prev_samples = eff_n;
     draft_cache_.language = eff_lang;
     draft_cache_.clean_mode = clean_mode_;
     return words;

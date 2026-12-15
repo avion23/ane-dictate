@@ -87,6 +87,10 @@ class Transcriber {
     using PullStreamPiece = std::function<bool(const StreamPieceVisitor &visit)>;
     using EmitStreamPiece = std::function<void(std::vector<Word> &&words, const Timing &piece_timing, bool silent)>;
 
+    // Causal multi-piece silence & trailing studio-bleed gate: skips silent pieces and quiet ambient tails
+    // (< -43.1 dBFS trimmed RMS and > 24 dB below prior speech in the same recording) before per-piece mel scaling.
+    static bool is_piece_silent_or_bleed(const float *piece, size_t size, double &running_speech_trimmed);
+
     // Transcribes pre-planned pieces in order; heterogeneous backends (CohereCoreML) override to overlap piece k+1's
     // pure-ANE encoder stages with piece k's CPU P-core GQA decode when plan.size() >= 2.
     virtual std::vector<std::vector<Word>> transcribe_planned_pieces(const float *samples,
