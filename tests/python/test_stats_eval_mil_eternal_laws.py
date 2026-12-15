@@ -605,7 +605,7 @@ def test_cohere_pipeline_baseline_config_cross_precision_and_homebrew_livecheck(
     assert "strategy :git" in formula_text and "strategy :github_latest" not in formula_text
     assert re.search(r"regex\(/.*\\d", formula_text) is not None
     # Verify CohereConfig import stays sane in test scope
-    assert CohereConfig.cohere_nano().enc_layers == 24
+    assert CohereConfig.cohere_2b().enc_layers == 48
 
 
 def test_rescaling_cannot_turn_changes_into_ties_or_collapse_bca() -> None:

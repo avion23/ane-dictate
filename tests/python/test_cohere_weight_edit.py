@@ -368,7 +368,7 @@ def test_exact_rank1_concept_erasure_law() -> None:
 
 def test_head_calming_exactness_and_bounds_checking() -> None:
     """Eternal Law 5: head calming scales only targeted head slices exactly and rejects invalid specs."""
-    cfg = CohereConfig.cohere_nano()
+    cfg = CohereConfig.cohere_2b()
     rng = np.random.default_rng(505)
     q_dim = cfg.dec_q_heads * cfg.dec_head_dim
     hd = cfg.dec_head_dim

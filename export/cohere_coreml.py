@@ -3,11 +3,10 @@
 # requires-python = ">=3.12,<3.13"
 # dependencies = ["coremltools>=9.0", "mlx>=0.30", "numpy>=2.0", "safetensors>=0.4", "scipy>=1.13"]
 # ///
-"""Export `CohereLabs/cohere-transcribe-2.0` (`2.0B` / `2.0-nano`) bundles to CoreML ANE + CPU safetensors.
+"""Export `CohereLabs/cohere-transcribe-2.0` (`2.0B`) bundles to CoreML ANE + CPU safetensors.
 
-For `2.0-nano` (24 layers, d=768), all 24 FastConformer layers compile into a single `encoder_t112.mlmodelc`
-(plus optional `encoder_t32.mlmodelc` on macOS). For `2.0B` (48 layers, d=1280), `plan_cohere_ane_stages`
-splits the encoder at `wb_layer` (`encoder_s0` + `encoder_s1`).
+For `2.0B` (48 layers, d=1280), `plan_runtime_ane_stages` splits the encoder into `3 × 16L` zero-copy stages
+(`encoder_s0`, `encoder_s1`, `encoder_s2`) for `T=32` and `T=112` buckets.
 
 General body matrices (`L1..L_{N-3}`) are W4 group-32 LUT palettized, while boundary layers (`L0, L_{N-2}, L_{N-1}`)
 are Q8 per-channel quantized and `RMSNorm` scales, BN-folded depthwise convs, and heads remain in FP16/FP32.
@@ -835,7 +834,8 @@ def build_stage_mil_program(
     """Builds a CoreML MIL FP16 program for `layers[layer_start:layer_end]` in 4D `[1, C, 1, T]` ANE layout.
 
     Applies `ane_rmsnorm_exponent_gauge` consistently across the residual stream: when `x` enters scaled by
-    `res_scale = cohere_ane_residual_scale(cfg)` (`2.0` on 48L 2.0B, `64.0` on 24L Nano), every residual-entering
+    `res_scale = cohere_ane_residual_scale(cfg)` (`2.0` on 48L 2.0B, `cfg.residual_stream_scale` on shallower
+    configs), every residual-entering
     projection (`ff1_down`, `att_out`, `pw2`, `ff2_down`) is scaled by `res_scale`, lifting `RMSNorm` epsilon from
     `2^-32` into FP16 normal range while `enc_final_norm` automatically normalizes `enc_final` back to the exact
     `O(1)` unscaled gauge.
@@ -1646,7 +1646,7 @@ def export_cohere_bundle(
     gptq_bias_correction: bool = False,
     gptq_compute_rtn_baseline: bool = True,
 ) -> dict[str, object]:
-    """Exports a complete Cohere Transcribe 2.0 (Nano 24L or Full 2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
+    """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
     # Fail loudly on invalid GPTQ-W4 arguments BEFORE loading multi-GB checkpoints.
     loaded_calib_audio: list[np.ndarray] | None = None
     if gptq_w4:
@@ -1899,7 +1899,7 @@ def export_cohere_bundle(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Plan or export Cohere Transcribe 2.0 CoreML ANE bundles")
-    ap.add_argument("--variant", choices=("2b", "nano"), default="nano")
+    ap.add_argument("--variant", choices=("2b",), default="2b")
     ap.add_argument("--print-plan", action="store_true", help="Print exact stage topology & memory budget JSON")
     ap.add_argument(
         "--model",
@@ -1968,7 +1968,7 @@ def main() -> None:
         help="Skip diagnostic RTN k-means baseline pass during --gptq-w4 to speed up export",
     )
     args = ap.parse_args()
-    cfg = CohereConfig.cohere_2b() if args.variant == "2b" else CohereConfig.cohere_nano()
+    cfg = CohereConfig.cohere_2b()
     if args.print_plan:
         payload = {
             "variant": args.variant,

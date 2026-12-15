@@ -10,7 +10,6 @@ import pytest
 from ane_weights.cohere import (
     COHERE_2B_REPO,
     COHERE_ANE_HF_REPO,
-    COHERE_NANO_REPO,
     build_cohere_bundle_manifest,
     is_safe_manifest_rel_path,
     is_valid_sha256_hex,
@@ -40,9 +39,9 @@ def _make_synthetic_staged_bundle(bundle_dir: Path, *, stages: int = 3) -> Path:
     return bundle_dir
 
 
-def _make_synthetic_nano_bundle(bundle_dir: Path, *, buckets: tuple[int, ...] = (32, 112)) -> Path:
+def _make_synthetic_single_stage_bundle(bundle_dir: Path, *, buckets: tuple[int, ...] = (32, 112)) -> Path:
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    (bundle_dir / "cpu_head.safetensors").write_bytes(b"nano-head-payload")
+    (bundle_dir / "cpu_head.safetensors").write_bytes(b"single-head-payload")
     (bundle_dir / "cohere_vocab.json").write_text('{"model_type":"cohere_asr_v2","pieces":["a"]}\n', encoding="utf-8")
     (bundle_dir / "plan_report.json").write_text('{"precision":"q4"}\n', encoding="utf-8")
     for b in buckets:
@@ -50,7 +49,7 @@ def _make_synthetic_nano_bundle(bundle_dir: Path, *, buckets: tuple[int, ...] = 
         (bdir / "weights").mkdir(parents=True, exist_ok=True)
         (bdir / "model.mil").write_text("program(1.3) { func main<ios18>() {} }\n", encoding="utf-8")
         (bdir / "coremldata.bin").write_bytes(b"coreml-meta")
-        (bdir / "weights" / "weight.bin").write_bytes(f"nano-t{b}-weights".encode())
+        (bdir / "weights" / "weight.bin").write_bytes(f"single-t{b}-weights".encode())
     return bundle_dir
 
 
@@ -77,14 +76,14 @@ def test_path_and_sha256_validators() -> None:
     assert not is_valid_sha256_hex("g" * 64)
 
 
-def test_manifest_roundtrip_staged_and_nano(tmp_path: Path) -> None:
+def test_manifest_roundtrip_staged_and_single_stage(tmp_path: Path) -> None:
     q8_dir = _make_synthetic_staged_bundle(tmp_path / "cohere" / "coreml_q8", stages=3)
     q4_dir = _make_synthetic_staged_bundle(tmp_path / "cohere" / "coreml_q4", stages=3)
-    nano_dir = _make_synthetic_nano_bundle(tmp_path / "cohere-nano" / "coreml_q4", buckets=(32, 112))
+    single_dir = _make_synthetic_single_stage_bundle(tmp_path / "single" / "coreml_q4", buckets=(32, 112))
 
     m_q8 = write_cohere_bundle_manifest(q8_dir)
     m_q4 = write_cohere_bundle_manifest(q4_dir)
-    m_nano = write_cohere_bundle_manifest(nano_dir)
+    m_single = write_cohere_bundle_manifest(single_dir)
 
     assert m_q8["schema_version"] == 1
     assert m_q8["model_family"] == "cohere"
@@ -98,14 +97,14 @@ def test_manifest_roundtrip_staged_and_nano(tmp_path: Path) -> None:
     assert list(m_q8["files"]) == sorted(m_q8["files"])
 
     assert m_q4["precision"] == "q4"
-    assert m_nano["precision"] == "q4"
-    assert m_nano["encoder_layout"] == "dual_bucket"
-    assert m_nano["stages"] == 1
-    assert m_nano["buckets"] == [32, 112]
+    assert m_single["precision"] == "q4"
+    assert m_single["encoder_layout"] == "dual_bucket"
+    assert m_single["stages"] == 1
+    assert m_single["buckets"] == [32, 112]
 
     verify_cohere_bundle_manifest(q8_dir, expected_precision="q8")
     verify_cohere_bundle_manifest(q4_dir, expected_precision="q4")
-    verify_cohere_bundle_manifest(nano_dir, expected_precision="q4")
+    verify_cohere_bundle_manifest(single_dir, expected_precision="q4")
 
     # Precision mismatch fails loudly.
     with pytest.raises(ValueError, match="precision mismatch"):
@@ -196,11 +195,7 @@ def test_manifest_rejects_corruption_missing_traversal_and_symlinks(tmp_path: Pa
 def test_prepare_hf_artifacts_and_apache2_model_card_cli(tmp_path: Path) -> None:
     q8_dir = _make_synthetic_staged_bundle(tmp_path / "cohere" / "coreml_q8", stages=3)
     q4_dir = _make_synthetic_staged_bundle(tmp_path / "cohere" / "coreml_q4", stages=3)
-    nano_dir = _make_synthetic_nano_bundle(tmp_path / "cohere-nano" / "coreml_q4", buckets=(32, 112))
     (tmp_path / "cohere" / "hf_revision.txt").write_text("48365bd792a8542f8a833ee468c261106a9dc80d\n", encoding="utf-8")
-    (tmp_path / "cohere-nano" / "hf_revision.txt").write_text(
-        "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8\n", encoding="utf-8"
-    )
 
     readme_path = tmp_path / "hf_stage" / "README.md"
     summary_path = tmp_path / "hf_stage" / "summary.json"
@@ -210,8 +205,6 @@ def test_prepare_hf_artifacts_and_apache2_model_card_cli(tmp_path: Path) -> None
             str(q8_dir),
             "--q4-dir",
             str(q4_dir),
-            "--nano-q4-dir",
-            str(nano_dir),
             "--write-manifests",
             "--readme",
             str(readme_path),
@@ -222,38 +215,33 @@ def test_prepare_hf_artifacts_and_apache2_model_card_cli(tmp_path: Path) -> None
     assert rc == 0
     assert (q8_dir / "bundle_manifest.json").is_file()
     assert (q4_dir / "bundle_manifest.json").is_file()
-    assert (nano_dir / "bundle_manifest.json").is_file()
     assert readme_path.is_file()
     assert summary_path.is_file()
 
     card = readme_path.read_text(encoding="utf-8")
     assert "license: apache-2.0" in card
     assert COHERE_2B_REPO in card
-    assert COHERE_NANO_REPO in card
     assert COHERE_ANE_HF_REPO in card
     assert "48365bd792a8542f8a833ee468c261106a9dc80d" in card
-    assert "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8" in card
     assert "`coreml_q8/`" in card
     assert "`coreml_q4/`" in card
-    assert "`nano/coreml_q4/`" in card
-    assert "5,583 / 5,583" in card and "2,312 / 2,312" in card
+    assert "5,583 / 5,583" in card
     assert "SWIGLU_DOWN_GAUGE = 16.0" in card and "PW2_DOWN_GAUGE = 4.0" in card
-    assert "4.30%" in card and "5.07%" in card and "6.38%" in card
+    assert "4.30%" in card and "5.07%" in card
     assert "4.81%" in card and "4.83%" in card
     assert "46.75 ms" in card and "131.95 ms" in card
     assert "149.98 ms" in card and "39.0x" in card
     assert "ane-dictate download --model cohere" in card
     assert "ane-dictate download --model cohere-q4" in card
-    assert "ane-dictate download --model cohere-nano" in card
 
     # Direct API call matches rendered output.
-    res = prepare_cohere_hf_artifacts(q8_dir=q8_dir, q4_dir=q4_dir, nano_q4_dir=nano_dir)
-    assert set(res["bundles"]) == {"coreml_q8", "coreml_q4", "nano/coreml_q4"}
+    res = prepare_cohere_hf_artifacts(q8_dir=q8_dir, q4_dir=q4_dir)
+    assert set(res["bundles"]) == {"coreml_q8", "coreml_q4"}
     assert "Apache License 2.0" in render_cohere_hf_model_card(res["manifests"])
 
 
 def test_manifest_labels_must_match_artifacts(tmp_path: Path) -> None:
-    root = _make_synthetic_nano_bundle(tmp_path / 'coreml_q4')
+    root = _make_synthetic_single_stage_bundle(tmp_path / 'coreml_q4')
     with pytest.raises(ValueError, match='precision'):
         build_cohere_bundle_manifest(root, precision='q8')
     manifest = build_cohere_bundle_manifest(root)

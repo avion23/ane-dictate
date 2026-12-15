@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ane_weights.cohere.baseline import COHERE_2B_REPO, COHERE_NANO_REPO
+from ane_weights.cohere.baseline import COHERE_2B_REPO
 from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES
 from ane_weights.safetensors_io import sha256_file
 
@@ -345,7 +345,6 @@ def render_cohere_hf_model_card(
     *,
     repo_id: str = COHERE_ANE_HF_REPO,
     source_2b_revision: str | None = None,
-    source_nano_revision: str | None = None,
 ) -> str:
     """Renders an Apache-2.0 Hugging Face model card (`README.md`) citing upstream provenance and measured runs."""
     if not manifests:
@@ -353,7 +352,7 @@ def render_cohere_hf_model_card(
 
     lang_yaml = "\n".join(f"  - {code}" for code in sorted(COHERE_SUPPORTED_LANGUAGES))
     bundle_rows: list[str] = []
-    bundle_order = ("coreml_q8", "coreml_q4", "nano/coreml_q4")
+    bundle_order = ("coreml_q8", "coreml_q4")
     ordered_keys = [k for k in bundle_order if k in manifests] + [
         k for k in sorted(manifests) if k not in bundle_order
     ]
@@ -361,12 +360,10 @@ def render_cohere_hf_model_card(
     cli_hint = {
         "coreml_q8": "`ane-dictate download --model cohere` (or `--model cohere-q8`)",
         "coreml_q4": "`ane-dictate download --model cohere-q4`",
-        "nano/coreml_q4": "`ane-dictate download --model cohere-nano`",
     }
     target_hint = {
         "coreml_q8": "macOS (Apple silicon, optimal accuracy)",
         "coreml_q4": "iOS (`>= 6 GB` RAM) & macOS",
-        "nano/coreml_q4": "iOS (fast / lower RAM) & macOS",
     }
 
     for subdir in ordered_keys:
@@ -383,7 +380,6 @@ def render_cohere_hf_model_card(
         )
 
     rev_2b = f" (revision `{source_2b_revision}`)" if source_2b_revision else ""
-    rev_nano = f" (revision `{source_nano_revision}`)" if source_nano_revision else ""
 
     bundle_table = "\n".join(bundle_rows)
     return (
@@ -393,7 +389,6 @@ def render_cohere_hf_model_card(
         "pipeline_tag: automatic-speech-recognition\n"
         "base_model:\n"
         f"  - {COHERE_2B_REPO}\n"
-        f"  - {COHERE_NANO_REPO}\n"
         "language:\n"
         f"{lang_yaml}\n"
         "tags:\n"
@@ -410,19 +405,15 @@ def render_cohere_hf_model_card(
         "# Cohere Transcribe 2.0 — Apple Neural Engine (CoreML) Bundles\n\n"
         "Pre-compiled, SHA-256-verified CoreML Apple Neural Engine (ANE) + CPU INT8 (`cohere_cpu_head_v2`) "
         f"deployment bundles for [`{COHERE_2B_REPO}`](https://huggingface.co/{COHERE_2B_REPO}) (`2.0B`, 48-layer "
-        f"FastConformer encoder + 8-layer GQA decoder) and [`{COHERE_NANO_REPO}`]"
-        f"(https://huggingface.co/{COHERE_NANO_REPO}) (`0.45B`, 24-layer FastConformer encoder + 4-layer GQA "
-        "decoder), built for [**ane-dictate**](https://github.com/avion23/ane-dictate) on macOS and iOS "
-        "(`0%` Metal GPU).\n\n"
+        "FastConformer encoder + 8-layer GQA decoder), built for "
+        "[**ane-dictate**](https://github.com/avion23/ane-dictate) on macOS and iOS (`0%` Metal GPU).\n\n"
         "## Provenance & License\n\n"
         f"- **Upstream 2.0B weights:** [`{COHERE_2B_REPO}`]"
         f"(https://huggingface.co/{COHERE_2B_REPO}){rev_2b} — Apache-2.0\n"
-        f"- **Upstream Nano weights:** [`{COHERE_NANO_REPO}`]"
-        f"(https://huggingface.co/{COHERE_NANO_REPO}){rev_nano} — Apache-2.0\n"
         "- **Export & verification tooling:** [`avion23/ane-dictate`]"
         "(https://github.com/avion23/ane-dictate) — Apache-2.0\n"
         "- **License:** Released under the **Apache License 2.0**, matching the upstream Cohere "
-        "Transcribe 2.0 checkpoints.\n\n"
+        "Transcribe 2.0 checkpoint.\n\n"
         "## Hosted Bundles & Manifest Integrity\n\n"
         "Every bundle directory contains a canonical `bundle_manifest.json` (schema v1) listing exact byte "
         "sizes and FIPS 180-4 SHA-256 digests for every file. Both `ane-dictate` (macOS C++17) and iOS "
@@ -437,9 +428,7 @@ def render_cohere_hf_model_card(
         "# macOS optimal (2.0B Q8, 3x16L staged ANE + 8L Matrix8 CPU decoder):\n"
         "ane-dictate download --model cohere\n\n"
         "# Compact 2.0B Q4 (3-tier FP16/Q8/W4_LUT ANE):\n"
-        "ane-dictate download --model cohere-q4\n\n"
-        "# Fast lightweight Nano Q4 (24L single-stage ANE + 4L Matrix8 CPU decoder):\n"
-        "ane-dictate download --model cohere-nano\n"
+        "ane-dictate download --model cohere-q4\n"
         "```\n\n"
         "## Measured Hardware Benchmarks (2026-12-14)\n\n"
         "Reference measurements on Apple silicon via `ane-dictate` "
@@ -458,9 +447,6 @@ def render_cohere_hf_model_card(
         "**`5,583 / 5,583`** (`100%`) | `239 ms` | **`46.90 ms`** | **`136.60 ms`** | `60-74 MB` | "
         "`eval_quality_v1`: **`5.07%`** *(raw `6.53%`, norm `5.07%`)*; "
         "`locked_strat600`: **`4.83%`** *(raw `5.11%`, norm `4.98%`)* |\n"
-        "| **M4 Max — `nano/coreml_q4`** (`0.45B`, `24L`, `FP16=7`, `Q8=23`, `W4=162`) | "
-        "**`2,312 / 2,312`** (`100%`) | `114 ms` | **`13.45 ms`** | **`50.45 ms`** | `52-68 MB` | "
-        "`eval_quality_v1` (`--lang en`): **`6.38%`** *(raw `7.84%`, norm `6.38%`; `6.84%` `--lang auto`)* |\n"
         "| **iPhone 14 Pro Max (`A16`) — `coreml_q4`** (`2.0B`, pre-`pw2`-gauge capture) | "
         "`5,535 / 5,535` (`100%`) | `412.7 ms` | **`149.98 ms`** *(5.855 s clip, `39.0x` RTFx)* | — | "
         "Jetsam-safe (`<= 1,280 MiB`) | `0.0%` on `sample_en` (`N = 17`, `0` crashes) |\n\n"
@@ -485,12 +471,10 @@ def prepare_cohere_hf_artifacts(
     *,
     q8_dir: Path | None = None,
     q4_dir: Path | None = None,
-    nano_q4_dir: Path | None = None,
     readme_out: Path | None = None,
     write_manifests: bool = False,
     repo_id: str = COHERE_ANE_HF_REPO,
     source_2b_revision: str | None = None,
-    source_nano_revision: str | None = None,
 ) -> dict[str, Any]:
     """Generates/verifies `bundle_manifest.json` for each supplied Cohere bundle and renders the HF `README.md`."""
     specs: list[tuple[str, Path, str]] = []
@@ -498,10 +482,8 @@ def prepare_cohere_hf_artifacts(
         specs.append(("coreml_q8", Path(q8_dir), "q8"))
     if q4_dir is not None:
         specs.append(("coreml_q4", Path(q4_dir), "q4"))
-    if nano_q4_dir is not None:
-        specs.append(("nano/coreml_q4", Path(nano_q4_dir), "q4"))
     if not specs:
-        raise ValueError("at least one of q8_dir, q4_dir, or nano_q4_dir must be provided")
+        raise ValueError("at least one of q8_dir or q4_dir must be provided")
 
     manifests: dict[str, dict[str, Any]] = {}
     for remote_subdir, local_dir, prec in specs:
@@ -516,7 +498,6 @@ def prepare_cohere_hf_artifacts(
         manifests,
         repo_id=repo_id,
         source_2b_revision=source_2b_revision,
-        source_nano_revision=source_nano_revision,
     )
     if readme_out is not None:
         out_path = Path(readme_out)
@@ -560,12 +541,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--q8-dir", type=Path, default=None, help="Path to 2.0B coreml_q8 bundle directory.")
     ap.add_argument("--q4-dir", type=Path, default=None, help="Path to 2.0B coreml_q4 bundle directory.")
-    ap.add_argument("--nano-q4-dir", type=Path, default=None, help="Path to Nano coreml_q4 bundle directory.")
     ap.add_argument("--write-manifests", action="store_true", help="Write bundle_manifest.json into each bundle dir.")
     ap.add_argument("--readme", type=Path, default=None, help="Output path for generated Hugging Face README.md.")
     ap.add_argument("--repo-id", default=COHERE_ANE_HF_REPO, help=f"Target HF repo id (default: {COHERE_ANE_HF_REPO}).")
     ap.add_argument("--source-2b-rev", default=None, help="Optional upstream Cohere 2.0B HF commit SHA.")
-    ap.add_argument("--source-nano-rev", default=None, help="Optional upstream Cohere Nano HF commit SHA.")
     ap.add_argument("--json", type=Path, default=None, help="Optional JSON summary output path.")
     return ap
 
@@ -580,19 +559,14 @@ def main(argv: list[str] | None = None) -> int:
                 rev_2b = _read_optional_revision_file(cand.parent / "hf_revision.txt")
                 if rev_2b:
                     break
-    rev_nano = args.source_nano_rev
-    if rev_nano is None and args.nano_q4_dir is not None:
-        rev_nano = _read_optional_revision_file(args.nano_q4_dir.parent / "hf_revision.txt")
 
     res = prepare_cohere_hf_artifacts(
         q8_dir=args.q8_dir,
         q4_dir=args.q4_dir,
-        nano_q4_dir=args.nano_q4_dir,
         readme_out=args.readme,
         write_manifests=args.write_manifests,
         repo_id=args.repo_id,
         source_2b_revision=rev_2b,
-        source_nano_revision=rev_nano,
     )
     for subdir, info in res["bundles"].items():
         print(

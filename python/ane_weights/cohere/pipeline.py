@@ -5,7 +5,7 @@ Drives an explicit, introspectable FSM from an immutable `model.stock.safetensor
   2. Control-token vitality (norm floor + unused `<|spltoken*|>` centroid cosine) and data-driven 3-tier
      `FP16`/`Q8`/`W4_LUT` outlier/kurtosis/rank-1 protection planning (`build_encoder_q4_protection_plan`)
   3. Staged CoreML ANE export enforcing exact `cpu_head_v2` allowlist, 100% ANE placement (`cpu_ops == 0`),
-     and hard iOS Jetsam byte ceilings (`<= 1,280 MiB` for 2.0B, `<= 330 MiB` for Nano)
+     and hard iOS Jetsam byte ceilings (`<= 1,280 MiB` for `q4`, `<= 2,400 MiB` for `q8`)
   4. Optional paired quality (`eval quality` + `eval compare --gate`) and daemon latency (`bench/latency.py --baseline`)
      non-inferiority gates
   5. Atomic promotion to `--out` ONLY when every requested gate passes (existing bundle stays untouched on failure).
@@ -88,7 +88,7 @@ from ane_weights.safetensors_io import (
 )
 
 CLI_DESCRIPTION = (
-    "Repeatable gated Cohere 2.0 (Nano / 2.0B) audit, 3-tier ANE CoreML export, Jetsam & quality/latency promotion"
+    "Repeatable gated Cohere 2.0 audit, 3-tier ANE CoreML export, Jetsam & quality/latency promotion"
 )
 EXPORT_SCRIPT_PATH = Path(__file__).resolve().parents[3] / "export" / "cohere_coreml.py"
 BENCH_SCRIPT_PATH = Path(__file__).resolve().parents[3] / "bench" / "latency.py"
@@ -356,7 +356,7 @@ def _config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:
         raise ValueError(f"Expected cohere_vocab.json model_type 'cohere_asr_v2', got {vocab.get('model_type')!r}")
     enc_layers = int(vocab["enc_layers"])
     enc_hidden = int(vocab["enc_hidden"])
-    base = CohereConfig.cohere_2b() if enc_layers >= 48 else CohereConfig.cohere_nano()
+    base = CohereConfig.cohere_2b()
     default_enc_ffn = base.enc_ffn if enc_hidden == base.enc_hidden else 3 * enc_hidden
     return CohereConfig(
         enc_hidden=enc_hidden,
@@ -1277,7 +1277,7 @@ def verify_cohere_bundle(
         "created_utc": datetime.now(UTC).isoformat(),
         "passed": True,
         "bundle_dir": str(bundle_path),
-        "model_variant": "2.0B" if cfg.enc_layers >= 48 else "nano",
+        "model_variant": "2.0B" if cfg.enc_layers >= 48 else "custom",
         "enc_layers": cfg.enc_layers,
         "enc_hidden": cfg.enc_hidden,
         "dec_layers": cfg.dec_layers,

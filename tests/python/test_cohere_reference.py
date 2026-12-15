@@ -22,8 +22,8 @@ from ane_weights.cohere.spec import CohereConfig, PromptSpec, TranscriptMode
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SAMPLE_EN_WAV = _REPO_ROOT / "tests" / "fixtures" / "sample_en.wav"
-_COHERE_NANO_DIR = Path.home() / "Library" / "Application Support" / "ane-dictate" / "cohere-nano"
-_EXPECTED_SAMPLE_EN = "Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel."
+_COHERE_DIR = Path.home() / "Library" / "Application Support" / "ane-dictate" / "cohere"
+_EXPECTED_SAMPLE_EN = "mister Quilter is the apostle of the middle classes, and we are glad to welcome his gospel."
 
 
 def _make_synthetic_vocab() -> list[str]:
@@ -650,15 +650,15 @@ def test_synthetic_encode_with_aux_heads() -> None:
     assert float(np.max(np.abs(enc_no_aux.enc_bridged - enc_trace.enc_bridged))) == 0.0
 
 
-def test_real_cohere_nano_parity_on_sample_en() -> None:
-    if not (_COHERE_NANO_DIR / "model.stock.safetensors").is_file():
-        pytest.skip(f"Local Cohere Nano checkpoint absent at {_COHERE_NANO_DIR}")
+def test_real_cohere_2b_parity_on_sample_en() -> None:
+    if not (_COHERE_DIR / "model.stock.safetensors").is_file():
+        pytest.skip(f"Local Cohere 2.0B checkpoint absent at {_COHERE_DIR}")
     if not _SAMPLE_EN_WAV.is_file():
         pytest.skip(f"Fixture audio absent at {_SAMPLE_EN_WAV}")
 
-    model = CohereReferenceModel.from_dir(_COHERE_NANO_DIR, compute_dtype=np.float32)
+    model = CohereReferenceModel.from_dir(_COHERE_DIR, compute_dtype=np.float32)
     assert len(model.checkpoint_sha256) == 64
-    assert model.cfg.enc_layers == 24 and model.cfg.dec_layers == 4
+    assert model.cfg.enc_layers == 48 and model.cfg.dec_layers == 8
     assert model.tokenizer.vocab_size == model.cfg.dec_vocab
 
     with wave.open(str(_SAMPLE_EN_WAV), "rb") as wf:

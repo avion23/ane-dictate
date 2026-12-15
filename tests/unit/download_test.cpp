@@ -99,33 +99,20 @@ int main() {
     check(!mil_complete(mil_path), "HTML error response fails mil_complete");
 
     // --- Cohere Transcribe 2.0 HF URLs, revision pinning & manifest verification ---
-    check(cohere_bundle_remote_subdir(CohereBundleVariant::full_2b, Precision::q8) == "coreml_q8",
-          "Cohere 2B q8 remote subdir");
-    check(cohere_bundle_remote_subdir(CohereBundleVariant::full_2b, Precision::q4) == "coreml_q4",
-          "Cohere 2B q4 remote subdir");
-    check(cohere_bundle_remote_subdir(CohereBundleVariant::nano, Precision::q4) == "nano/coreml_q4",
-          "Cohere Nano q4 remote subdir");
-    {
-        bool nano_q8_threw = false;
-        try {
-            (void)cohere_bundle_remote_subdir(CohereBundleVariant::nano, Precision::q8);
-        } catch (const std::invalid_argument &) {
-            nano_q8_threw = true;
-        }
-        check(nano_q8_threw, "Cohere Nano q8 fails loudly as unsupported");
-    }
-    check(cohere_base_url(CohereBundleVariant::full_2b, Precision::q8, "0123456789abcdef0123456789abcdef01234567") ==
+    check(cohere_bundle_remote_subdir(Precision::q8) == "coreml_q8", "Cohere 2B q8 remote subdir");
+    check(cohere_bundle_remote_subdir(Precision::q4) == "coreml_q4", "Cohere 2B q4 remote subdir");
+    check(cohere_base_url(Precision::q8, "0123456789abcdef0123456789abcdef01234567") ==
               "https://huggingface.co/avion23/cohere-transcribe-2.0-ane/resolve/"
               "0123456789abcdef0123456789abcdef01234567/coreml_q8/",
           "cohere_base_url pins explicit commit SHA");
-    check(cohere_base_url(CohereBundleVariant::nano, Precision::q4) ==
+    check(cohere_base_url(Precision::q4) ==
               std::string("https://huggingface.co/") + cohere_ane_repo + "/resolve/" + cohere_ane_revision +
-              "/nano/coreml_q4/",
+              "/coreml_q4/",
           "cohere_base_url defaults to named cohere_ane_revision constant");
     {
         bool bad_rev_threw = false;
         try {
-            (void)cohere_base_url(CohereBundleVariant::full_2b, Precision::q8, "../evil");
+            (void)cohere_base_url(Precision::q8, "../evil");
         } catch (const std::invalid_argument &) {
             bad_rev_threw = true;
         }

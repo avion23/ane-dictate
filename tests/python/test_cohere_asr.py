@@ -11,7 +11,6 @@ import pytest
 
 from ane_weights.cohere import (
     COHERE_2B_REPO,
-    COHERE_NANO_REPO,
     CohereConfig,
     CoherePipelineEffect,
     CoherePipelineEvent,
@@ -60,7 +59,6 @@ def _load_cohere_exporter():
 
 def test_cohere_prompt_spec_and_6_token_control_prefix() -> None:
     assert COHERE_2B_REPO == "CohereLabs/cohere-transcribe-2.0"
-    assert COHERE_NANO_REPO == "CohereLabs/cohere-transcribe-2.0-nano"
     auto_clean = PromptSpec(language=None, transcript_mode=TranscriptMode.CLEAN)
     assert auto_clean.tokens() == (
         "\u2581",
@@ -85,16 +83,14 @@ def test_cohere_prompt_spec_and_6_token_control_prefix() -> None:
         PromptSpec(language="tlh")
 
 
-def test_cohere_2b_and_nano_tensor_partition_and_memory_footprint() -> None:
+def test_cohere_2b_tensor_partition_and_memory_footprint() -> None:
     cfg_2b = CohereConfig.cohere_2b()
-    cfg_nano = CohereConfig.cohere_nano()
     assert (cfg_2b.enc_layers, cfg_2b.enc_hidden, cfg_2b.enc_head_dim, cfg_2b.ane_stage_split_layer) == (
         48,
         1280,
         160,
         24,
     )
-    assert (cfg_nano.enc_layers, cfg_nano.enc_hidden, cfg_nano.enc_head_dim) == (24, 768, 96)
 
     # General body -> W4_LUT; boundary layers -> Q8_CHANNEL; heads & norms -> FP16/Q8.
     assert classify_tensor_role("encoder.pre_encode.out.weight", cfg_2b) == (
@@ -131,11 +127,9 @@ def test_cohere_2b_and_nano_tensor_partition_and_memory_footprint() -> None:
     )
 
     fp_2b = estimate_bundle_footprint_bytes(cfg_2b)
-    fp_nano = estimate_bundle_footprint_bytes(cfg_nano)
-    # 2.0B mixed-precision v2 bundle lands at ~1.16-1.28 GB; Nano lands under 320 MB with 0 stripped CTC/WB head bytes.
+    # 2.0B mixed-precision v2 bundle lands at ~1.16-1.28 GB with 0 stripped CTC/WB head bytes.
     assert 1_000_000_000 <= fp_2b["total_bytes"] <= 1_350_000_000
-    assert 200_000_000 <= fp_nano["total_bytes"] <= 340_000_000
-    assert fp_2b["alignment_and_bridge_heads_bytes"] == 0 and fp_nano["alignment_and_bridge_heads_bytes"] == 0
+    assert fp_2b["alignment_and_bridge_heads_bytes"] == 0
     assert 16_000_000 <= fp_2b["tied_lm_head_bytes"] <= 18_000_000
 
 
@@ -405,10 +399,10 @@ def test_cohere_checkpoint_audit_and_2stage_coreml_mil_builder(tmp_path: Path) -
 
 def test_cohere_eternal_laws_vitality_tiering_qk_lift_and_jetsam_budget() -> None:
     cfg_2b = CohereConfig.cohere_2b()
-    cfg_nano = CohereConfig.cohere_nano()
-    assert plan_runtime_ane_stages(cfg_nano) == [(0, 24)]
+    cfg_small = CohereConfig(enc_layers=8)
+    assert plan_runtime_ane_stages(cfg_small) == [(0, 8)]
     assert plan_runtime_ane_stages(cfg_2b) == [(0, 16), (16, 32), (32, 48)]
-    assert cohere_ane_residual_scale(cfg_2b) == 2.0 and cohere_ane_residual_scale(cfg_nano) == 64.0
+    assert cohere_ane_residual_scale(cfg_2b) == 2.0 and cohere_ane_residual_scale(cfg_small) == 64.0
 
     # Q/K subnormal lift is capped strictly at 16x (never 32x) and preserves RMSNorm up to FP32 rounding.
     rng = np.random.default_rng(123)
@@ -436,7 +430,7 @@ def test_cohere_eternal_laws_vitality_tiering_qk_lift_and_jetsam_budget() -> Non
 
     # Data-driven W4->Q8 protection promotes high-fp8/kurtosis body ops while demoting smooth boundary gu/pw1.
     w_syn: dict[str, np.ndarray] = {}
-    for l_idx in (0, 5, 23):
+    for l_idx in (0, 5, 47):
         p = f"encoder.layers.{l_idx}."
         for k in (
             "feed_forward1.gate_proj.weight",
@@ -455,27 +449,27 @@ def test_cohere_eternal_laws_vitality_tiering_qk_lift_and_jetsam_budget() -> Non
             w_syn[p + k] = rng.normal(0.0, 0.02, size=(32, 32)).astype(np.float32)
     w_syn["encoder.layers.5.conv.pointwise_conv2.weight"][0, 0] = 2.0  # kurtosis spike
     plan = build_encoder_q4_protection_plan(
-        cfg_nano,
+        cfg_2b,
         w_syn,
         {"5.feed_forward1.down_proj": 2500.0},
         layer_start=0,
-        layer_end=24,
+        layer_end=48,
     )
     assert "l5_ff1_down" in plan and plan["l5_ff1_down"][0] is PrecisionTier.FP16 and "fp8=" in plan["l5_ff1_down"][1]
     assert "l5_pw2" in plan and plan["l5_pw2"][0] is PrecisionTier.Q8_CHANNEL and "kurt=" in plan["l5_pw2"][1]
-    assert "l0_ff2_gu" in plan and "l23_ff1_gu" in plan and "l5_ff1_gu" not in plan
+    assert "l0_ff2_gu" in plan and "l47_ff1_gu" in plan and "l5_ff1_gu" not in plan
     # Regression test: precision="q8" MUST promote 150 <= fp8 < 1000 ops to FP16 (unsafe in ANE Q8 x127 MAC),
     # while precision="q4" leaves them safely in FP16-centroid W4_LUT.
     plan_q4_mid = build_encoder_q4_protection_plan(
-        cfg_nano, w_syn, {"5.feed_forward2.down_proj": 500.0}, precision="q4", layer_start=5, layer_end=6
+        cfg_2b, w_syn, {"5.feed_forward2.down_proj": 500.0}, precision="q4", layer_start=5, layer_end=6
     )
     plan_q8_mid = build_encoder_q4_protection_plan(
-        cfg_nano, w_syn, {"5.feed_forward2.down_proj": 500.0}, precision="q8", layer_start=5, layer_end=6
+        cfg_2b, w_syn, {"5.feed_forward2.down_proj": 500.0}, precision="q8", layer_start=5, layer_end=6
     )
     assert "l5_ff2_down" not in plan_q4_mid
     assert "l5_ff2_down" in plan_q8_mid and plan_q8_mid["l5_ff2_down"][0] is PrecisionTier.FP16
     with pytest.raises(ValueError, match="0 matched"):
-        build_encoder_q4_protection_plan(cfg_nano, w_syn, {"wrong.prefix.foo": 999.0}, layer_start=0, layer_end=24)
+        build_encoder_q4_protection_plan(cfg_2b, w_syn, {"wrong.prefix.foo": 999.0}, layer_start=0, layer_end=48)
 
     # Jetsam budget gate rejects stale 2.3 GB ffn_only 2.0B export and accepts ~1.18 GiB 3x16L full-W4 export.
     ok_2b = validate_bundle_jetsam_budget(
@@ -527,7 +521,7 @@ def test_cohere_mechanical_gates_spltoken_cos_rank1_allowlist_and_pipeline_fsm()
         validate_control_token_vitality(emb_aligned, cids, pieces=pieces, required_tokens=tuple(cids))
 
     # 2. Rank-1 spectral spike gate catches isolated rank-1 matrices (e.g. 2B L36.att_out) without kurtosis/fp8.
-    cfg_nano = CohereConfig.cohere_nano()
+    cfg_2b = CohereConfig.cohere_2b()
     w_r1: dict[str, np.ndarray] = {}
     u = rng.normal(size=(32, 1)).astype(np.float32)
     v = rng.normal(size=(1, 32)).astype(np.float32)
@@ -536,18 +530,17 @@ def test_cohere_mechanical_gates_spltoken_cos_rank1_allowlist_and_pipeline_fsm()
     w_r1["encoder.layers.7.self_attn.linear_out.weight"] = spike + rng.normal(0.0, 0.01, size=(32, 32)).astype(
         np.float32
     )
-    plan_r1 = build_encoder_q4_protection_plan(cfg_nano, w_r1, None, layer_start=7, layer_end=8)
+    plan_r1 = build_encoder_q4_protection_plan(cfg_2b, w_r1, None, layer_start=7, layer_end=8)
     assert "l7_att_out" in plan_r1
     assert plan_r1["l7_att_out"][0] is PrecisionTier.Q8_CHANNEL and "r1=" in plan_r1["l7_att_out"][1]
 
     # 3. Exact cpu_head_v2 allowlist has zero dead aux_ctc/duplicate keys and exact layer count.
-    keys_nano = expected_cpu_head_v2_keys(cfg_nano)
-    assert "dec.lm_head.q" in keys_nano and "dec.embed_special.vecs" in keys_nano
-    assert "dec.embed" not in keys_nano and not any("aux_ctc" in k for k in keys_nano)
-    assert len(keys_nano) == 19 + 4 * 21
+    keys_2b = expected_cpu_head_v2_keys(cfg_2b)
+    assert "dec.lm_head.q" in keys_2b and "dec.embed_special.vecs" in keys_2b
+    assert "dec.embed" not in keys_2b and not any("aux_ctc" in k for k in keys_2b)
+    assert len(keys_2b) == 19 + 8 * 21
 
     # 4. Tight 2.0B <= 1,280 MiB (1.25 GiB) Jetsam budget rejects 1,290 MiB and passes 1,275 MiB.
-    cfg_2b = CohereConfig.cohere_2b()
     with pytest.raises(ValueError, match="Jetsam gate FAILED"):
         validate_bundle_jetsam_budget(
             cfg_2b,
@@ -645,9 +638,9 @@ def test_rank1_spike_detection_catches_zero_mean_right_singular_vector() -> None
     w_r1 = u @ v  # zero-mean rows -> W @ 1 == 0, yet true s_0^2 / ||W||_F^2 == 1.0
     assert _top1_singular_energy_ratio(w_r1) == pytest.approx(1.0, abs=1e-5)
 
-    cfg_nano = CohereConfig.cohere_nano()
+    cfg_2b = CohereConfig.cohere_2b()
     plan = build_encoder_q4_protection_plan(
-        cfg_nano,
+        cfg_2b,
         {"encoder.layers.5.self_attn.linear_out.weight": w_r1},
         None,
         layer_start=5,
@@ -655,4 +648,4 @@ def test_rank1_spike_detection_catches_zero_mean_right_singular_vector() -> None
     )
     assert "l5_att_out" in plan and plan["l5_att_out"][0] is PrecisionTier.Q8_CHANNEL and "r1=" in plan["l5_att_out"][1]
     with pytest.raises(ValueError, match="Unsupported Cohere precision"):
-        build_encoder_q4_protection_plan(cfg_nano, {}, None, precision="fp32")
+        build_encoder_q4_protection_plan(cfg_2b, {}, None, precision="fp32")

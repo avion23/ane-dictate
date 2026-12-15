@@ -14,7 +14,7 @@ COHERE_SUPPORTED_LANGUAGES: frozenset[str] = frozenset(
     {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
 )
 
-# Exact 20 trained special/control tokens verified on Cohere Transcribe 2.0 Nano & 2.0B checkpoints
+# Exact 20 trained special/control tokens verified on Cohere Transcribe 2.0 checkpoints
 # (excluding <|unklang|>, which works via dec.0.self_norm RMSNorm despite low raw norm, and <|nopnc|>/<|nospeech|>).
 COHERE_TRAINED_CONTROL_TOKENS: tuple[str, ...] = (
     "<|startofcontext|>",
@@ -82,7 +82,7 @@ SWIGLU_DOWN_GAUGE: float = 16.0
 # runs in ANE Q8 INT8 across all layers of `q8` bundles and boundary/kurtosis-protected layers of `q4`
 # bundles. Scaling `silu(dw)` by `1 / PW2_DOWN_GAUGE` and `pointwise_conv2.weight` by
 # `conv_res_scale * PW2_DOWN_GAUGE` (leaving bias at `conv_res_scale`) preserves symmetric INT8 codes `q`
-# (`s'_c = 4 * s_c`, max `|W'_pw2| = 45.5` on Nano and `2.16` on 2.0B << `65,504`) while lifting both
+# (`s'_c = 4 * s_c`, max `|W'_pw2| = 2.16` on 2.0B << `65,504`) while lifting both
 # ANE's `|x_j| < 4096` input pre-scale cliff (`-> 16,384`) and ANE's running INT8 MAC accumulator
 # envelope (`|q @ z'| = |q @ z| / 4`, `fp8 < 150 -> 600`) by `4x`.
 PW2_DOWN_GAUGE: float = 4.0
@@ -142,7 +142,7 @@ class PromptSpec:
 
 @dataclass(frozen=True)
 class CohereConfig:
-    """Typed structural dimensions of `CohereAsrV2ForConditionalGeneration` (`2.0B` and `2.0-nano`)."""
+    """Typed structural dimensions of `CohereAsrV2ForConditionalGeneration` (`2.0B`)."""
 
     enc_hidden: int = 1280
     enc_layers: int = 48
@@ -182,10 +182,6 @@ class CohereConfig:
     @classmethod
     def cohere_2b(cls) -> CohereConfig:
         return cls()
-
-    @classmethod
-    def cohere_nano(cls) -> CohereConfig:
-        return cls(enc_hidden=768, enc_layers=24, enc_ffn=2304, dec_layers=4, wb_layer=18)
 
     @classmethod
     def from_hf_dict(cls, raw: dict[str, Any], metadata: dict[str, str] | None = None) -> CohereConfig:
@@ -351,7 +347,8 @@ def cohere_ane_residual_scale(cfg: CohereConfig) -> float:
 
     2.0B (48L) unscaled sink frames reach |h| ~ 6,740 (and L45.ff1.down_proj adds ~3,715 unscaled),
     so res_scale = 8.0 pushes Stage 2 (L32..L47) past FP16_MAX (65,504) while res_scale = 2.0 keeps
-    peaks <= ~21,000 (3x margin) and L0 h^2 ~ 0.02 (>300x FP16 min normal). Nano (24L) keeps 64.0.
+    peaks <= ~21,000 (3x margin) and L0 h^2 ~ 0.02 (>300x FP16 min normal). Shallower configs (< 48L) keep
+    `cfg.residual_stream_scale`.
     """
     if cfg.enc_layers >= 48:
         return float(min(cfg.residual_stream_scale, COHERE_ANE_RESIDUAL_SCALE))
@@ -374,7 +371,7 @@ def qk_subnormal_lift_scale(w_q: np.ndarray, w_k: np.ndarray, *, max_lift: float
 
 
 def plan_runtime_ane_stages(cfg: CohereConfig, *, max_layers_per_stage: int = 24) -> list[tuple[int, int]]:
-    """Single-source-of-truth runtime ANE encoder stage ranges (1x24L for Nano, 3x16L for 48L 2.0B)."""
+    """Single-source-of-truth ANE encoder stage ranges (3x16L for 48L 2.0B; 1-stage when <= max_layers_per_stage)."""
     if cfg.enc_layers <= max_layers_per_stage:
         return [(0, cfg.enc_layers)]
     step = 16 if cfg.enc_layers >= 48 else max_layers_per_stage
@@ -842,15 +839,15 @@ def validate_bundle_jetsam_budget(
         raise ValueError(f"Unsupported precision: {precision!r}")
     if type(cpu_head_bytes) is not int or cpu_head_bytes <= 0 or not stage_bytes_by_bucket:
         raise ValueError("Jetsam gate requires measured positive head and encoder sizes")
-    is_2b = cfg.enc_layers >= 48
+    _ = cfg
     if precision == "q4":
-        cpu_head_max = (185 if is_2b else 105) * 1024 * 1024
-        stage_max = (440 if is_2b else 240) * 1024 * 1024
-        single_bucket_max = (1280 if is_2b else 330) * 1024 * 1024
+        cpu_head_max = 185 * 1024 * 1024
+        stage_max = 440 * 1024 * 1024
+        single_bucket_max = 1280 * 1024 * 1024
     else:
-        cpu_head_max = (185 if is_2b else 105) * 1024 * 1024
-        stage_max = (820 if is_2b else 420) * 1024 * 1024
-        single_bucket_max = (2400 if is_2b else 520) * 1024 * 1024
+        cpu_head_max = 185 * 1024 * 1024
+        stage_max = 820 * 1024 * 1024
+        single_bucket_max = 2400 * 1024 * 1024
 
     if cpu_head_bytes > cpu_head_max:
         raise ValueError(

@@ -112,7 +112,7 @@ def test_swiglu_down_gauge_exact_power_of_two_and_math_equivalence() -> None:
     b = rng.normal(0.0, 0.05, size=(64,)).astype(np.float32)
 
     silu_g = g / (1.0 + np.exp(-g))
-    for ff_res_scale in (1.0, 32.0):  # 2.0B (ff_res_scale=1.0) and Nano (ff_res_scale=32.0)
+    for ff_res_scale in (1.0, 32.0):  # 2.0B (ff_res_scale=1.0) and high-scale synthetic (ff_res_scale=32.0)
         # FP32 exact algebraic identity
         y_raw_f32 = (silu_g * u) @ (w * ff_res_scale).T + (b * ff_res_scale)
         mid_g_f32 = silu_g * (u * np.float32(inv))
@@ -145,13 +145,10 @@ def test_swiglu_down_gauge_exact_power_of_two_and_math_equivalence() -> None:
     assert np.isinf(raw_overflow)
     assert np.isfinite(pre_scaled_ok) and float(pre_scaled_ok) == 6400.0
 
-    # Verify weight headroom for both 2.0B (`ff_res_scale=1.0`, max|W| ~ 0.84) and Nano (`ff_res_scale=32.0`, ~ 0.35).
+    # Verify weight headroom for 2.0B (`ff_res_scale=1.0`, max|W| ~ 0.84).
     cfg_2b = CohereConfig.cohere_2b()
-    cfg_nano = CohereConfig.cohere_nano()
     scale_2b = cfg_2b.ffn_residual_scale * cohere_ane_residual_scale(cfg_2b) * SWIGLU_DOWN_GAUGE
-    scale_nano = cfg_nano.ffn_residual_scale * cohere_ane_residual_scale(cfg_nano) * SWIGLU_DOWN_GAUGE
     assert scale_2b == 16.0 and 0.84 * scale_2b < 20.0
-    assert scale_nano == 512.0 and 0.35 * scale_nano < 256.0  # >250x headroom below FP16_MAX=65,504
 
 
 def test_gptq_w4_calibration_threads_swiglu_down_gauge_identically() -> None:
@@ -422,9 +419,7 @@ def test_pw2_down_gauge_exact_power_of_two_q8_code_invariance_and_headroom() -> 
         )
 
     cfg_2b = CohereConfig.cohere_2b()
-    cfg_nano = CohereConfig.cohere_nano()
     assert 0.27 * cohere_ane_residual_scale(cfg_2b) * PW2_DOWN_GAUGE < 4.0
-    assert 0.18 * cohere_ane_residual_scale(cfg_nano) * PW2_DOWN_GAUGE < 64.0
 
 
 def test_gptq_w4_calibration_threads_pw2_down_gauge_identically() -> None:

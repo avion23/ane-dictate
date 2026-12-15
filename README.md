@@ -14,14 +14,14 @@
 
 ---
 
-`ane-dictate` runs local push-to-talk dictation on the Apple Neural Engine, typing words directly at your macOS cursor with zero GPU usage and without touching the clipboard. Powered by **Cohere Transcribe 2.0** (`cohere-coreml`, `2.0B` & `Nano`, 14 languages) on public `CoreML.framework` ANE + a NEON INT8 CPU decoder.
+`ane-dictate` runs local push-to-talk dictation on the Apple Neural Engine, typing words directly at your macOS cursor with zero GPU usage and without touching the clipboard. Powered by **Cohere Transcribe 2.0** (`cohere-coreml`, `2.0B`, 14 languages) on public `CoreML.framework` ANE + a NEON INT8 CPU decoder.
 
 ## Quickstart
 
 ```sh
 brew tap avion23/ane-dictate https://github.com/avion23/ane-dictate
 brew install avion23/ane-dictate/ane-dictate
-ane-dictate download                     # Cohere Transcribe 2.0 Q8 (or --model cohere-q4 | cohere-nano)
+ane-dictate download                     # Cohere Transcribe 2.0 Q8 (or --model cohere-q4)
 brew services start ane-dictate && ane-dictate doctor
 ```
 
@@ -45,9 +45,8 @@ Apple M4 Max ([`bench/latency.py`](bench/latency.py) warm medians; [`ane-weights
 |---|---:|---:|---:|---:|---:|---:|---|
 | `cohere-coreml` `2.0B q8` `v2` *(default)* | `46.75 ms` | `131.95 ms` | `261 ms` | `76 MB` | **`4.30%`** batch *(raw `5.76%`, norm `4.30%`)* | **`4.81%`** batch *(raw `5.05%`, norm `4.95%`)* | `0%` |
 | `cohere-coreml` `2.0B q4` `v2` | `46.90 ms` | `136.60 ms` | `239 ms` | `74 MB` | **`5.07%`** batch *(raw `6.53%`, norm `5.07%`)* | **`4.83%`** batch *(raw `5.11%`, norm `4.98%`)* | `0%` |
-| `cohere-coreml` `Nano q4` `v2` | `13.45 ms` | `50.45 ms` | `114 ms` | `68 MB` | `6.38%` batch *(`--lang en`; `6.84%` `auto`)* | — | `0%` |
 
-All four promoted `v2` bundles (`2.0B q8`/`q4` at `5,583 / 5,583` `100%` ANE ops and `Nano q8`/`q4` at `2,312 / 2,312` `100%` ANE ops; `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables) verify **`0` Inf / `0` NaN** on M4 Max ANE and pass zero-exemption `ane-weights cohere-pipeline verify --verify-sha256` + paired-bootstrap 95% BCa non-inferiority gates (`q8_v2` vs `q4_v2` on `locked_strat600`: `-0.02 pp` OpenASR WER, 95% BCa `[-0.18, +0.16]`, `p = 0.92`; see [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)).
+Both promoted `v2` bundles (`2.0B q8`/`q4` at `5,583 / 5,583` `100%` ANE ops; `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables) verify **`0` Inf / `0` NaN** on M4 Max ANE and pass zero-exemption `ane-weights cohere-pipeline verify --verify-sha256` + paired-bootstrap 95% BCa non-inferiority gates (`q8_v2` vs `q4_v2` on `locked_strat600`: `-0.02 pp` OpenASR WER, 95% BCa `[-0.18, +0.16]`, `p = 0.92`; see [`docs/cohere-transcribe-architecture.md`](docs/cohere-transcribe-architecture.md)).
 
 <details>
 <summary><strong>Reproduce benchmarks</strong></summary>
@@ -80,7 +79,7 @@ Optional `~/.config/ane-dictate/config` (precedence: CLI > `ANE_DICTATE_*` env >
 
 ```ini
 backend        = cohere-coreml                    # cohere-coreml (alias: cohere)
-precision      = q8                               # q8 (2.0B default) | q4 (2.0B q4 / Nano q4)
+precision      = q8                               # q8 (2.0B default) | q4 (2.0B q4)
 lang           = auto                             # auto | comma-separated ISO 639-1 codes (14 langs)
 # vocab        = ~/.config/ane-dictate/vocab.json # auto-discovered vocab.{json,txt} if present
 hotkey         = true                             # true | false

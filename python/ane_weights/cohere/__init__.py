@@ -2,7 +2,6 @@
 
 from ane_weights.cohere.baseline import (
     COHERE_2B_REPO,
-    COHERE_NANO_REPO,
     CohereCheckpointAudit,
     inspect_cohere_checkpoint,
 )
@@ -108,7 +107,6 @@ __all__ = [
     "BUNDLE_MANIFEST_SCHEMA_VERSION",
     "COHERE_2B_REPO",
     "COHERE_ANE_HF_REPO",
-    "COHERE_NANO_REPO",
     "COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS",
     "COHERE_SUPPORTED_LANGUAGES",
     "COHERE_TRAINED_CONTROL_TOKENS",

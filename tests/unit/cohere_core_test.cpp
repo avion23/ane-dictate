@@ -350,7 +350,10 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
     }
     const char *home = std::getenv("HOME");
     if (home) {
-        const fs::path head_dir = fs::path(home) / "Library/Application Support/ane-dictate/cohere-nano/coreml_q4";
+        const fs::path cohere_root = fs::path(home) / "Library/Application Support/ane-dictate/cohere";
+        const fs::path head_dir = fs::is_regular_file(cohere_root / "coreml_q8" / "cpu_head.safetensors")
+                                      ? (cohere_root / "coreml_q8")
+                                      : (cohere_root / "coreml_q4");
         if (fs::is_regular_file(head_dir / "cpu_head.safetensors") &&
             fs::is_regular_file(head_dir / "cohere_vocab.json")) {
             auto voc = dictate::cohere::load_cohere_vocab((head_dir / "cohere_vocab.json").string());
@@ -1390,21 +1393,26 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
     }
 }
 
-void test_real_cohere_nano_if_installed() {
+void test_real_cohere_if_installed() {
     const char *home = std::getenv("HOME");
     if (!home)
         return;
-    const fs::path bundle = fs::path(home) / "Library/Application Support/ane-dictate/cohere-nano";
-    if (!fs::is_directory(bundle / "coreml_q4" / "encoder_t112.mlmodelc"))
+    const fs::path bundle = fs::path(home) / "Library/Application Support/ane-dictate/cohere";
+    std::optional<dictate::Precision> installed_prec;
+    if (fs::is_directory(bundle / "coreml_q8" / "encoder_s0_t112.mlmodelc"))
+        installed_prec = dictate::Precision::q8;
+    else if (fs::is_directory(bundle / "coreml_q4" / "encoder_s0_t112.mlmodelc"))
+        installed_prec = dictate::Precision::q4;
+    if (!installed_prec)
         return;
     const fs::path wav = fs::path(__FILE__).parent_path().parent_path() / "fixtures" / "sample_en.wav";
     if (!fs::is_regular_file(wav))
         return;
 
-    auto tr = dictate::make_cohere_coreml_transcriber(bundle.string(), dictate::Precision::q4);
+    auto tr = dictate::make_cohere_coreml_transcriber(bundle.string(), *installed_prec);
     const auto samples = dictate::read_wav(wav.string());
     const auto words = tr->words(samples, dictate::Language::en);
-    check(!words.empty(), "Cohere Nano transcribed non-empty words on sample_en.wav");
+    check(!words.empty(), "Cohere 2.0B transcribed non-empty words on sample_en.wav");
     std::string text;
     for (size_t i = 0; i < words.size(); ++i) {
         if (i > 0) {
@@ -1418,19 +1426,19 @@ void test_real_cohere_nano_if_installed() {
     std::cout << "cohere-core-test: '" << text << "' (fe=" << tm.frontend_ms << " ms, enc=" << tm.encoder_ms
               << " ms, dec=" << tm.decoder_ms << " ms, words=" << words.size() << ")" << std::endl;
     check(text.find("Quilter") != std::string::npos && text.find("gospel") != std::string::npos,
-          "Cohere Nano CoreML ANE transcript matches Mr. Quilter reference");
+          "Cohere 2.0B CoreML ANE transcript matches Mr. Quilter reference");
 
     // Trim idle scratch while keeping CoreML MLModel stages & mmap cpu_head resident, then verify exact replay.
     tr->trim_idle_scratch();
     const auto words_after = tr->words(samples, dictate::Language::en);
     check(words_after.size() == words.size(),
-          "Cohere Nano CoreML ANE produces identical word count after trim_idle_scratch");
+          "Cohere 2.0B CoreML ANE produces identical word count after trim_idle_scratch");
     for (size_t i = 0; i < words.size(); ++i) {
         check(words_after[i].text == words[i].text && words_after[i].start_sample == words[i].start_sample &&
                   words_after[i].end_sample == words[i].end_sample &&
                   std::fabs(words_after[i].confidence - words[i].confidence) < 1e-6f &&
                   std::fabs(words_after[i].margin - words[i].margin) < 1e-6f,
-              "Cohere Nano CoreML ANE output is identical after trim_idle_scratch");
+              "Cohere 2.0B CoreML ANE output is identical after trim_idle_scratch");
     }
 
     // Multi-chunk (>= 3 pieces) heterogeneous ANE || CPU pipeline bit-exact equivalence against piece-by-piece
@@ -2517,7 +2525,7 @@ int main() try {
     test_cohere_decoder_eternal_laws();
     test_idle_scratch_reclaim();
     test_self_speculative_prefix_batch_bit_exactness();
-    test_real_cohere_nano_if_installed();
+    test_real_cohere_if_installed();
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "cohere-core-test FAILED: " << e.what() << std::endl;

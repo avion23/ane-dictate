@@ -42,7 +42,6 @@ class AneDictate < Formula
       Download a SHA-256-verified Cohere Transcribe 2.0 ANE model once (over unmetered Wi-Fi):
         ane-dictate download --model cohere        # Cohere Transcribe 2.0 2.0B Q8 ANE (default)
         ane-dictate download --model cohere-q4     # Cohere Transcribe 2.0 2.0B Q4 ANE
-        ane-dictate download --model cohere-nano   # Cohere Transcribe 2.0 Nano Q4 ANE
 
       Start the warm daemon and verify setup:
         brew services start ane-dictate

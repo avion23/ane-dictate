@@ -18,7 +18,6 @@ from ane_weights.safetensors_io import (
 )
 
 COHERE_2B_REPO = "CohereLabs/cohere-transcribe-2.0"
-COHERE_NANO_REPO = "CohereLabs/cohere-transcribe-2.0-nano"
 
 
 @dataclass(frozen=True)
@@ -55,7 +54,7 @@ class CohereCheckpointAudit:
 
 
 def inspect_cohere_checkpoint(model_dir: str | Path) -> CohereCheckpointAudit:
-    """Audits a local Cohere Transcribe 2.0 / Nano directory without loading 4 GB of tensor bytes into RAM."""
+    """Audits a local Cohere Transcribe 2.0 directory without loading 4 GB of tensor bytes into RAM."""
     base = Path(model_dir)
     st_path = resolve_stock_safetensors_path(base)
     cfg_dir = base if base.is_dir() else st_path.parent

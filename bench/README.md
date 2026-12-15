@@ -13,7 +13,6 @@ Unit tests alone do not catch warm-boot regressions, ANE fallback to CPU/GPU, RS
 - **Measured Apple M4 Max baseline (see [README](../README.md#benchmarks)):**
   - `cohere-coreml q8` (`2.0B`, default): `46.75 ms` short / `131.95 ms` long (`0.0%` WER), `261 ms` warm load, `60–76 MB` peak (`229–245 MB` RSS).
   - `cohere-coreml q4` (`2.0B`): `46.90 ms` short / `136.60 ms` long (`0.0%` WER), `239 ms` warm load, `60–74 MB` peak (`229–243 MB` RSS).
-  - `cohere-coreml q4` (`Nano`): `13.45 ms` short / `50.45 ms` long (`0.0%` WER), `114 ms` warm load, `52–68 MB` peak (`171–186 MB` RSS).
 
 ## Constraints & Invariants
 - **Prefix-cache caveat:** Repeating identical WAV requests within a single warm daemon warms the autoregressive predictor prefix cache, making decoder times reflect steady-state cached prefixes.

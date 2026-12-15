@@ -548,37 +548,13 @@ void verify_manifest_entries_impl(const std::string &bundle_dir, const BundleMan
 
 } // namespace
 
-namespace {
-constexpr std::optional<std::string_view> cohere_remote_subdir_view(CohereBundleVariant variant,
-                                                                    Precision precision) noexcept {
-    switch (variant) {
-    case CohereBundleVariant::full_2b:
-        return coreml_subdir_name(precision);
-    case CohereBundleVariant::nano:
-        if (precision == Precision::q4)
-            return std::string_view("nano/coreml_q4");
-        return std::nullopt;
-    }
-    return std::nullopt;
-}
-static_assert(cohere_remote_subdir_view(CohereBundleVariant::full_2b, Precision::q8) == "coreml_q8" &&
-              cohere_remote_subdir_view(CohereBundleVariant::nano, Precision::q4) == "nano/coreml_q4" &&
-              !cohere_remote_subdir_view(CohereBundleVariant::nano, Precision::q8).has_value());
-} // namespace
+std::string cohere_bundle_remote_subdir(Precision precision) { return coreml_subdir_name(precision); }
 
-std::string cohere_bundle_remote_subdir(CohereBundleVariant variant, Precision precision) {
-    if (const auto sub = cohere_remote_subdir_view(variant, precision))
-        return std::string(*sub);
-    if (variant == CohereBundleVariant::nano)
-        throw std::invalid_argument("Cohere Transcribe 2.0 Nano is hosted only as q4 (nano/coreml_q4)");
-    throw std::invalid_argument("unknown Cohere bundle variant");
-}
-
-std::string cohere_base_url(CohereBundleVariant variant, Precision precision, std::string_view revision) {
+std::string cohere_base_url(Precision precision, std::string_view revision) {
     if (!is_safe_revision(revision))
         throw std::invalid_argument("invalid Hugging Face revision: '" + std::string(revision) + "'");
     return std::string("https://huggingface.co/") + cohere_ane_repo + "/resolve/" + std::string(revision) + "/" +
-           cohere_bundle_remote_subdir(variant, precision) + "/";
+           cohere_bundle_remote_subdir(precision) + "/";
 }
 
 std::string sha256_file(const std::string &path) {
@@ -728,10 +704,10 @@ void promote_staged_bundle_dir(const std::string &stage_dir_str, const std::stri
     (void)exclude_from_backup(final_dir.string());
 }
 
-void download_cohere_coreml(const std::string &dir_str, CohereBundleVariant variant, Precision precision,
-                            bool allow_metered, std::string_view revision) {
-    const std::string remote_subdir = cohere_bundle_remote_subdir(variant, precision);
-    const std::string base = cohere_base_url(variant, precision, revision);
+void download_cohere_coreml(const std::string &dir_str, Precision precision, bool allow_metered,
+                            std::string_view revision) {
+    const std::string remote_subdir = cohere_bundle_remote_subdir(precision);
+    const std::string base = cohere_base_url(precision, revision);
     const std::string local_subdir = coreml_subdir_name(precision);
     const fs::path root(dir_str);
     const fs::path final_dir = root / local_subdir;

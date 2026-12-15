@@ -90,7 +90,7 @@ def _make_synthetic_cohere_bundle(
     omit_swiglu_gauge: bool = False,
     omit_pw2_gauge: bool = False,
 ) -> Path:
-    """Creates a minimal, structurally authentic Cohere Nano-style `.mlmodelc` + `cpu_head_v2` bundle on disk."""
+    """Creates a minimal, structurally authentic single-stage synthetic `.mlmodelc` + `cpu_head_v2` bundle on disk."""
     rng = np.random.default_rng(20261211)
     cfg = CohereConfig(
         enc_hidden=16,
@@ -472,7 +472,7 @@ def _make_synthetic_cohere_bundle(
 
 
 def test_cohere_spec_fp8_resolution_and_mac_law_enforcement() -> None:
-    cfg = CohereConfig.cohere_nano()
+    cfg = CohereConfig.cohere_2b()
     op_fp8 = resolve_encoder_op_fp8_scales(
         cfg,
         {"5.feed_forward1.down_proj": 1500.0, "6.feed_forward2.down_proj": 250.0, "0.conv.pointwise_conv1": 12.0},
@@ -1092,7 +1092,7 @@ def test_jetsam_requires_positive_measured_bytes_and_known_precision() -> None:
     for prec, size, stages in [('other', 1, {112: [1]}), ('q4', 0, {112: [1]}), ('q8', 1, {}),
                                ('q4', 1, {112: [-1]}), ('q4', 1, {112: []})]:
         with pytest.raises(ValueError):
-            validate_bundle_jetsam_budget(CohereConfig.cohere_nano(), precision=prec, cpu_head_bytes=size,
+            validate_bundle_jetsam_budget(CohereConfig.cohere_2b(), precision=prec, cpu_head_bytes=size,
                                           stage_bytes_by_bucket=stages)
 
 

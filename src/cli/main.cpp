@@ -43,19 +43,19 @@ constexpr char usage[] =
     "  Local live dictation on Apple silicon. 'serve' keeps the speech model warm and records the microphone\n"
     "  between 'start' and 'stop'. Unless --no-hotkey, F18 or Ctrl+Cmd+D toggles live dictation typed at the\n"
     "  cursor (with a non-activating HUD) and Escape cancels it. 'download' fetches SHA-256-verified Cohere\n"
-    "  Transcribe 2.0 CoreML ANE bundles over unmetered Wi-Fi: 2.0B Q8 by default, or --model cohere-q4 /\n"
-    "  cohere-nano (pass --allow-metered for Hotspot/cellular). 'doctor' checks models, daemon, and Accessibility.\n"
+    "  Transcribe 2.0 CoreML ANE bundles over unmetered Wi-Fi: 2.0B Q8 by default, or --model cohere-q4 (pass\n"
+    "  --allow-metered for Hotspot/cellular). 'doctor' checks models, daemon, and Accessibility.\n"
     "  'transcribe' writes the transcript of every recording it is given: WAV, M4A, MP3, FLAC, CAF, AIFF and whatever\n"
     "  else Core Audio decodes, of any length (hours of audio take the memory of seconds), and every audio file of\n"
     "  a directory (-r, --recursive: and of the directories below it). --format: txt (default; a paragraph a line),\n"
     "  srt and vtt (subtitles), json (segments and words with timestamps) or md. The transcript goes to standard\n"
     "  output, to --output FILE (-o; one recording) or to --output-dir DIR as NAME.txt|srt|vtt|json|md; progress\n"
     "  goes to standard error (--quiet, -q: none). One file without --format prints its text on one line.\n"
-    "  B: cohere-coreml (Cohere Transcribe 2.0 2.0B/Nano via CoreML ANE + CPU INT8 GQA, 0% GPU; alias: cohere);\n"
+    "  B: cohere-coreml (Cohere Transcribe 2.0 2.0B via CoreML ANE + CPU INT8 GQA, 0% GPU; alias: cohere);\n"
     "     defaults to $ANE_DICTATE_BACKEND.\n"
     "  P: q8 (default for download and when coreml_q8 exists) or q4; defaults to $ANE_DICTATE_PRECISION.\n"
     "  LANG: auto (default) or comma-separated active codes across 14 languages (ar,de,el,en,es,fr,it,ja,ko,nl,pl,pt,vi,zh).\n"
-    "  --model defaults to $ANE_DICTATE_MODEL, config, or ~/Library/Application Support/ane-dictate/{cohere|cohere-nano}.\n"
+    "  --model defaults to $ANE_DICTATE_MODEL, config, or ~/Library/Application Support/ane-dictate/cohere.\n"
     "  --socket defaults to $ANE_DICTATE_SOCKET, config, or $TMPDIR/ane-dictate.sock.\n"
     "  --vocab defaults to $ANE_DICTATE_VOCAB, config, or ~/.config/ane-dictate/vocab.{json,txt}.\n"
     "  Optional config file: $ANE_DICTATE_CONFIG or ~/.config/ane-dictate/config (key = value:\n"
@@ -93,22 +93,18 @@ struct Args {
     bool allow_metered = false;
     dictate::Backend backend = dictate::Backend::cohere_coreml;
     dictate::Precision precision = dictate::Precision::q8;
-    dictate::CohereBundleVariant cohere_variant = dictate::CohereBundleVariant::full_2b;
     dictate::Config config{};
 };
 
 struct CohereDownloadPreset {
-    dictate::CohereBundleVariant variant;
     std::optional<dictate::Precision> fixed_precision;
     const char *default_subdir;
 };
 
 constexpr std::pair<std::string_view, CohereDownloadPreset> kDownloadPresets[] = {
-    {"cohere", {dictate::CohereBundleVariant::full_2b, std::nullopt, "cohere"}},
-    {"cohere-q8", {dictate::CohereBundleVariant::full_2b, dictate::Precision::q8, "cohere"}},
-    {"cohere-q4", {dictate::CohereBundleVariant::full_2b, dictate::Precision::q4, "cohere"}},
-    {"cohere-nano", {dictate::CohereBundleVariant::nano, dictate::Precision::q4, "cohere-nano"}},
-    {"cohere-nano-q4", {dictate::CohereBundleVariant::nano, dictate::Precision::q4, "cohere-nano"}},
+    {"cohere", {std::nullopt, "cohere"}},
+    {"cohere-q8", {dictate::Precision::q8, "cohere"}},
+    {"cohere-q4", {dictate::Precision::q4, "cohere"}},
 };
 
 constexpr std::optional<CohereDownloadPreset> parse_cohere_download_preset(std::string_view value) noexcept {
@@ -119,7 +115,7 @@ constexpr std::optional<CohereDownloadPreset> parse_cohere_download_preset(std::
     return std::nullopt;
 }
 
-static_assert(parse_cohere_download_preset("cohere-nano")->variant == dictate::CohereBundleVariant::nano);
+static_assert(parse_cohere_download_preset("cohere-q4")->fixed_precision == dictate::Precision::q4);
 
 struct Spec {
     std::string_view name;
@@ -160,15 +156,7 @@ bool has_coreml_bundle(const fs::path &root, dictate::Precision prec) {
     return !root.empty() && dictate::has_valid_coreml_bundle(root.string(), prec);
 }
 
-const char *preferred_cohere_subdir() {
-    if (const auto full_dir = try_default_model_dir("cohere")) {
-        if (has_coreml_bundle(*full_dir, dictate::Precision::q8) ||
-            has_coreml_bundle(*full_dir, dictate::Precision::q4)) {
-            return "cohere";
-        }
-    }
-    return "cohere-nano";
-}
+constexpr const char *preferred_cohere_subdir() noexcept { return "cohere"; }
 
 void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
     for (int i = 2; i < argc; ++i) {
@@ -266,7 +254,6 @@ void apply_download_preset(Args &a, const CohereDownloadPreset &preset) {
     if (!a.backend_name.empty() && !dictate::parse_backend(a.backend_name))
         throw Usage("--backend expects cohere-coreml (alias: cohere)");
     a.backend = dictate::Backend::cohere_coreml;
-    a.cohere_variant = preset.variant;
     if (!a.precision_name.empty()) {
         const auto parsed_prec = dictate::parse_precision(a.precision_name);
         if (!parsed_prec)
@@ -288,10 +275,6 @@ void apply_download_preset(Args &a, const CohereDownloadPreset &preset) {
 }
 
 void resolve_backend_and_precision(Args &a, const Spec &spec) {
-    if (a.command == Command::download && a.explicit_model && a.model == "cohere-nano-q8") {
-        throw Usage("--model cohere-nano-q8 is not available as a prebuilt download; use --model cohere-nano "
-                    "(Nano Q4) or export Nano Q8 locally via export/cohere_coreml.py");
-    }
     if (a.command == Command::download && a.explicit_model) {
         if (const auto preset = parse_cohere_download_preset(a.model)) {
             apply_download_preset(a, *preset);
@@ -424,27 +407,23 @@ int run_doctor_trace(const std::string &socket_path) {
 }
 
 void print_installed_bundles() {
-    for (const auto &[label, sub] :
-         {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
-        const auto root = try_default_model_dir(sub);
-        if (!root) {
-            std::printf("%sunknown (HOME is unset)\n", label);
-            continue;
-        }
-        std::string ready;
-        for (const auto &[tag, prec] :
-             {std::pair{"q4", dictate::Precision::q4}, std::pair{"q8", dictate::Precision::q8}}) {
-            if (has_coreml_bundle(*root, prec)) {
-                if (!ready.empty())
-                    ready += ", ";
-                ready += tag;
-            }
-        }
-        const std::string missing_hint =
-            std::string("not installed — run 'ane-dictate download --model ") + sub + "'";
-        std::printf("%s%s (%s)\n", label,
-                    ready.empty() ? missing_hint.c_str() : ("ready [" + ready + "]").c_str(), root->c_str());
+    constexpr const char *label = "cohere:        ";
+    const auto root = try_default_model_dir("cohere");
+    if (!root) {
+        std::printf("%sunknown (HOME is unset)\n", label);
+        return;
     }
+    std::string ready;
+    for (const auto &[tag, prec] :
+         {std::pair{"q4", dictate::Precision::q4}, std::pair{"q8", dictate::Precision::q8}}) {
+        if (has_coreml_bundle(*root, prec)) {
+            if (!ready.empty())
+                ready += ", ";
+            ready += tag;
+        }
+    }
+    const char *missing_hint = "not installed — run 'ane-dictate download'";
+    std::printf("%s%s (%s)\n", label, ready.empty() ? missing_hint : ("ready [" + ready + "]").c_str(), root->c_str());
 }
 
 int doctor(const Args &a) {
@@ -577,7 +556,7 @@ int main(int argc, char **argv) try {
         std::printf("ane-dictate %s\n", ANE_DICTATE_VERSION);
         return 0;
     case Command::download:
-        dictate::download_cohere_coreml(a.model, a.cohere_variant, a.precision, a.allow_metered);
+        dictate::download_cohere_coreml(a.model, a.precision, a.allow_metered);
         return 0;
     case Command::doctor:
         return doctor(a);
