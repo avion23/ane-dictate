@@ -164,31 +164,14 @@ const char *preferred_cohere_subdir() {
     return "cohere-nano";
 }
 
-Args parse(int argc, char **argv) {
-    if (argc < 2)
-        throw Usage(usage);
-    if (!std::strcmp(argv[1], "--version") || !std::strcmp(argv[1], "-v")) {
-        Args a{};
-        a.command = Command::version;
-        return a;
-    }
-    const Spec *spec = nullptr;
-    for (const auto &s : specs)
-        if (!std::strcmp(argv[1], s.name))
-            spec = &s;
-    if (!spec && (!std::strcmp(argv[1], "--help") || !std::strcmp(argv[1], "-h")))
-        throw Usage(usage, true);
-    if (!spec)
-        throw Usage("unknown command '" + std::string(argv[1]) + "'\n" + usage);
-    Args a{};
-    a.command = spec->command;
+void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
-        auto allow = [&](Option option) {
-            if (!(spec->options & option))
-                throw Usage(arg + " does not apply to '" + spec->name + "'");
+        const auto allow = [&](Option option) {
+            if (!(spec.options & option))
+                throw Usage(arg + " does not apply to '" + spec.name + "'");
         };
-        auto value = [&](Option option) {
+        const auto value = [&](Option option) {
             allow(option);
             // An empty value (an unset shell variable, say) must not silently select the default instead.
             if (i + 1 >= argc || !*argv[i + 1])
@@ -198,15 +181,15 @@ Args parse(int argc, char **argv) {
         if (arg == "--model") {
             a.model = value(model);
             a.explicit_model = true;
-        } else if (arg == "--socket")
+        } else if (arg == "--socket") {
             a.socket = value(socket);
-        else if (arg == "--lang")
+        } else if (arg == "--lang") {
             a.lang = value(lang);
-        else if (arg == "--backend")
+        } else if (arg == "--backend") {
             a.backend_name = value(backend);
-        else if (arg == "--precision")
+        } else if (arg == "--precision") {
             a.precision_name = value(precision);
-        else if (arg == "--vocab") {
+        } else if (arg == "--vocab") {
             a.vocab = value(vocab);
             a.explicit_vocab = true;
         } else if (arg == "--no-hotkey") {
@@ -227,27 +210,31 @@ Args parse(int argc, char **argv) {
             a.format = dictate::parse_transcript_format(value(batch));
             if (!a.format)
                 throw Usage("--format expects txt, srt, vtt, json or md");
-        } else if (arg == "--output" || arg == "-o")
+        } else if (arg == "--output" || arg == "-o") {
             a.output = value(batch);
-        else if (arg == "--output-dir")
+        } else if (arg == "--output-dir") {
             a.output_dir = value(batch);
-        else if (arg == "--recursive" || arg == "-r") {
+        } else if (arg == "--recursive" || arg == "-r") {
             allow(batch);
             a.recursive = true;
         } else if (arg == "--quiet" || arg == "-q") {
             allow(batch);
             a.quiet = true;
-        } else if (arg == "--help" || arg == "-h")
+        } else if (arg == "--help" || arg == "-h") {
             throw Usage(usage, true);
-        else if (arg.rfind("-", 0) == 0 || a.command != Command::transcribe)
+        } else if (arg.rfind("-", 0) == 0 || a.command != Command::transcribe) {
             throw Usage("unexpected argument '" + arg + "'");
-        else
+        } else {
             a.inputs.push_back(arg);
+        }
     }
     if (a.command == Command::transcribe && a.inputs.empty())
         throw Usage("transcribe needs an audio file or a directory of them");
     if (!a.output.empty() && !a.output_dir.empty())
         throw Usage("--output and --output-dir exclude each other");
+}
+
+void apply_and_validate_config(Args &a) {
     a.config = dictate::load_config();
     if (a.config.backend && !dictate::parse_backend(*a.config.backend))
         throw std::runtime_error(a.config.path + ": backend expects cohere-coreml (alias: cohere)");
@@ -255,77 +242,85 @@ Args parse(int argc, char **argv) {
         throw std::runtime_error(a.config.path + ": precision expects q8 or q4");
     if (a.config.lang && !dictate::LanguageMask::parse(*a.config.lang))
         throw std::runtime_error(a.config.path + ": lang expects auto or comma-separated supported ISO 639-1 codes");
+
     if (!a.explicit_no_hotkey && a.config.hotkey)
         a.hotkeys = *a.config.hotkey;
     if (!a.explicit_voice_commands && a.config.voice_commands)
         a.voice_commands = *a.config.voice_commands;
     if (a.lang.empty() && a.command != Command::stop && a.config.lang)
         a.lang = *a.config.lang;
+
     if (a.command == Command::stop && !a.lang.empty() && !dictate::parse_language(a.lang))
         throw Usage("--lang for stop expects auto or a supported ISO 639-1 language code");
     if (!a.lang.empty() && !dictate::LanguageMask::parse(a.lang))
         throw Usage("--lang expects auto or comma-separated supported ISO 639-1 language codes");
+}
+
+void apply_download_preset(Args &a, const CohereDownloadPreset &preset) {
+    if (!a.backend_name.empty() && !dictate::parse_backend(a.backend_name))
+        throw Usage("--backend expects cohere-coreml (alias: cohere)");
+    a.backend = dictate::Backend::cohere_coreml;
+    a.cohere_variant = preset.variant;
+    if (!a.precision_name.empty()) {
+        const auto parsed_prec = dictate::parse_precision(a.precision_name);
+        if (!parsed_prec)
+            throw Usage("--precision expects q8 or q4");
+        if (preset.fixed_precision.has_value() && *parsed_prec != *preset.fixed_precision) {
+            throw Usage("--model " + a.model + " requires --precision " +
+                        dictate::precision_name(*preset.fixed_precision));
+        }
+        a.precision = *parsed_prec;
+    } else if (preset.fixed_precision.has_value()) {
+        a.precision = *preset.fixed_precision;
+    } else {
+        const auto parsed_prec = dictate::parse_precision(env_or("ANE_DICTATE_PRECISION", "q8"));
+        if (!parsed_prec)
+            throw Usage("--precision expects q8 or q4");
+        a.precision = *parsed_prec;
+    }
+    a.model = default_model_dir(preset.default_subdir);
+}
+
+void resolve_backend_and_precision(Args &a, const Spec &spec) {
     if (a.command == Command::download && a.explicit_model && a.model == "cohere-nano-q8") {
         throw Usage("--model cohere-nano-q8 is not available as a prebuilt download; use --model cohere-nano "
                     "(Nano Q4) or export Nano Q8 locally via export/cohere_coreml.py");
     }
-    const auto cohere_download_preset =
-        (a.command == Command::download && a.explicit_model) ? parse_cohere_download_preset(a.model) : std::nullopt;
-    if (cohere_download_preset.has_value()) {
-        if (!a.backend_name.empty()) {
-            const auto explicit_backend = dictate::parse_backend(a.backend_name);
-            if (!explicit_backend)
-                throw Usage("--backend expects cohere-coreml (alias: cohere)");
+    if (a.command == Command::download && a.explicit_model) {
+        if (const auto preset = parse_cohere_download_preset(a.model)) {
+            apply_download_preset(a, *preset);
+            return;
         }
-        a.backend = dictate::Backend::cohere_coreml;
-        a.cohere_variant = cohere_download_preset->variant;
-        if (!a.precision_name.empty()) {
-            const auto parsed_prec = dictate::parse_precision(a.precision_name);
-            if (!parsed_prec)
-                throw Usage("--precision expects q8 or q4");
-            if (cohere_download_preset->fixed_precision.has_value() &&
-                *parsed_prec != *cohere_download_preset->fixed_precision) {
-                throw Usage("--model " + a.model + " requires --precision " +
-                            dictate::precision_name(*cohere_download_preset->fixed_precision));
-            }
-            a.precision = *parsed_prec;
-        } else if (cohere_download_preset->fixed_precision.has_value()) {
-            a.precision = *cohere_download_preset->fixed_precision;
-        } else {
-            const std::string env_prec = env_or("ANE_DICTATE_PRECISION", "q8");
-            const auto parsed_prec = dictate::parse_precision(env_prec);
-            if (!parsed_prec)
-                throw Usage("--precision expects q8 or q4");
-            a.precision = *parsed_prec;
-        }
-        a.model = default_model_dir(cohere_download_preset->default_subdir);
-    } else if (spec->options & backend) {
-        const std::string env_model = env_or("ANE_DICTATE_MODEL", "");
-        const std::string backend_fallback = a.config.backend.value_or("cohere-coreml");
-        const auto backend_choice = dictate::parse_backend(
-            a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
-        if (!backend_choice)
-            throw Usage("--backend expects cohere-coreml (alias: cohere)");
-        a.backend = *backend_choice;
-
-        fs::path cohere_probe = !a.model.empty() ? fs::path(a.model) : fs::path(env_model);
-        if (cohere_probe.empty()) {
-            if (a.config.model)
-                cohere_probe = *a.config.model;
-            else if (const auto d = try_default_model_dir(preferred_cohere_subdir()))
-                cohere_probe = *d;
-        }
-        const bool cohere_has_q8 =
-            !cohere_probe.empty() && has_coreml_bundle(cohere_probe, dictate::Precision::q8);
-        const char *auto_prec = (a.command == Command::download || cohere_has_q8) ? "q8" : "q4";
-        const std::string precision_fallback = a.config.precision.value_or(auto_prec);
-        const auto precision_choice = dictate::parse_precision(
-            a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", precision_fallback) : a.precision_name);
-        if (!precision_choice)
-            throw Usage("--precision expects q8 or q4");
-        a.precision = *precision_choice;
     }
-    if (a.model.empty() && (spec->options & model)) {
+    if (!(spec.options & backend))
+        return;
+
+    const std::string backend_fallback = a.config.backend.value_or("cohere-coreml");
+    const auto backend_choice = dictate::parse_backend(
+        a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
+    if (!backend_choice)
+        throw Usage("--backend expects cohere-coreml (alias: cohere)");
+    a.backend = *backend_choice;
+
+    fs::path probe = !a.model.empty() ? fs::path(a.model) : fs::path(env_or("ANE_DICTATE_MODEL", ""));
+    if (probe.empty()) {
+        if (a.config.model)
+            probe = *a.config.model;
+        else if (const auto d = try_default_model_dir(preferred_cohere_subdir()))
+            probe = *d;
+    }
+    const bool has_q8 = !probe.empty() && has_coreml_bundle(probe, dictate::Precision::q8);
+    const char *auto_prec = (a.command == Command::download || has_q8) ? "q8" : "q4";
+    const std::string precision_fallback = a.config.precision.value_or(auto_prec);
+    const auto precision_choice = dictate::parse_precision(
+        a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", precision_fallback) : a.precision_name);
+    if (!precision_choice)
+        throw Usage("--precision expects q8 or q4");
+    a.precision = *precision_choice;
+}
+
+void resolve_default_paths(Args &a, const Spec &spec) {
+    if (a.model.empty() && (spec.options & model)) {
         a.model = env_or("ANE_DICTATE_MODEL", "");
         if (a.model.empty()) {
             const char *subdir = (a.command == Command::download) ? "cohere" : preferred_cohere_subdir();
@@ -341,10 +336,37 @@ Args parse(int argc, char **argv) {
     }
     if (a.socket.empty())
         a.socket = env_or("ANE_DICTATE_SOCKET", a.config.socket.value_or(dictate::ipc::default_socket()));
-    if (a.vocab.empty() && (spec->options & vocab) && a.command != Command::reload_vocab)
+    if (a.vocab.empty() && (spec.options & vocab) && a.command != Command::reload_vocab)
         a.vocab = env_or("ANE_DICTATE_VOCAB", a.config.vocab.value_or(dictate::default_vocab_path()));
     else if (a.vocab.empty() && a.command == Command::reload_vocab)
         a.vocab = env_or("ANE_DICTATE_VOCAB", a.config.vocab.value_or(""));
+}
+
+// Precedence pipeline: CLI flags > environment variables > config file > local bundle defaults.
+Args parse(int argc, char **argv) {
+    if (argc < 2)
+        throw Usage(usage);
+    if (!std::strcmp(argv[1], "--version") || !std::strcmp(argv[1], "-v")) {
+        Args a{};
+        a.command = Command::version;
+        return a;
+    }
+    const Spec *spec = nullptr;
+    for (const auto &s : specs) {
+        if (!std::strcmp(argv[1], s.name))
+            spec = &s;
+    }
+    if (!spec && (!std::strcmp(argv[1], "--help") || !std::strcmp(argv[1], "-h")))
+        throw Usage(usage, true);
+    if (!spec)
+        throw Usage("unknown command '" + std::string(argv[1]) + "'\n" + usage);
+
+    Args a{};
+    a.command = spec->command;
+    tokenize_cli_args(argc, argv, *spec, a);
+    apply_and_validate_config(a);
+    resolve_backend_and_precision(a, *spec);
+    resolve_default_paths(a, *spec);
     return a;
 }
 
@@ -375,23 +397,51 @@ void print(const std::string &text) {
 
 std::string with_lang(std::string line, const std::string &lang) { return lang.empty() ? line : line + " " + lang; }
 
-int doctor(const Args &a) {
-    if (a.trace) {
-        const auto reply = dictate::ipc::request(a.socket, "TRACE");
-        if (!reply) {
-            std::fprintf(stderr,
-                         "ane-dictate: daemon offline (%s) — run 'ane-dictate serve' or 'brew services start ane-dictate'\n",
-                         a.socket.c_str());
-            return 1;
-        }
-        try {
-            std::printf("%s\n", unwrap_ipc_reply(*reply).c_str());
-            return 0;
-        } catch (const std::exception &e) {
-            std::fprintf(stderr, "ane-dictate: %s\n", e.what());
-            return 1;
-        }
+int run_doctor_trace(const std::string &socket_path) {
+    const auto reply = dictate::ipc::request(socket_path, "TRACE");
+    if (!reply) {
+        std::fprintf(stderr,
+                     "ane-dictate: daemon offline (%s) — run 'ane-dictate serve' or 'brew services start ane-dictate'\n",
+                     socket_path.c_str());
+        return 1;
     }
+    try {
+        std::printf("%s\n", unwrap_ipc_reply(*reply).c_str());
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "ane-dictate: %s\n", e.what());
+        return 1;
+    }
+}
+
+void print_installed_bundles() {
+    for (const auto &[label, sub] :
+         {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
+        const auto root = try_default_model_dir(sub);
+        if (!root) {
+            std::printf("%sunknown (HOME is unset)\n", label);
+            continue;
+        }
+        std::string ready;
+        for (const auto &[tag, prec] :
+             {std::pair{"q4", dictate::Precision::q4}, std::pair{"q8", dictate::Precision::q8}}) {
+            if (has_coreml_bundle(*root, prec)) {
+                if (!ready.empty())
+                    ready += ", ";
+                ready += tag;
+            }
+        }
+        const std::string missing_hint =
+            std::string("not installed — run 'ane-dictate download --model ") + sub + "'";
+        std::printf("%s%s (%s)\n", label,
+                    ready.empty() ? missing_hint.c_str() : ("ready [" + ready + "]").c_str(), root->c_str());
+    }
+}
+
+int doctor(const Args &a) {
+    if (a.trace)
+        return run_doctor_trace(a.socket);
+
     const std::string cli_bin = dictate::executable_path();
     const auto peer = dictate::ipc::request_with_peer(a.socket, "STATUS");
     const std::optional<std::string> reply = peer ? std::optional<std::string>(peer->reply) : std::nullopt;
@@ -418,27 +468,7 @@ int doctor(const Args &a) {
                 a.config.loaded ? "loaded" : "not set, using defaults");
     const char *active_model = a.model.empty() ? "HOME unset" : a.model.c_str();
     std::printf("active:        cohere-coreml [%s] (%s)\n", dictate::precision_name(a.precision), active_model);
-    for (const auto &[label, sub] :
-         {std::pair{"cohere:        ", "cohere"}, std::pair{"cohere-nano:   ", "cohere-nano"}}) {
-        const auto c_root = try_default_model_dir(sub);
-        if (!c_root) {
-            std::printf("%sunknown (HOME is unset)\n", label);
-            continue;
-        }
-        std::string ready;
-        for (const auto &[tag, prec] :
-             {std::pair{"q4", dictate::Precision::q4}, std::pair{"q8", dictate::Precision::q8}}) {
-            if (has_coreml_bundle(*c_root, prec)) {
-                if (!ready.empty())
-                    ready += ", ";
-                ready += tag;
-            }
-        }
-        const std::string missing_hint =
-            std::string("not installed — run 'ane-dictate download --model ") + sub + "'";
-        std::printf("%s%s (%s)\n", label,
-                    ready.empty() ? missing_hint.c_str() : ("ready [" + ready + "]").c_str(), c_root->c_str());
-    }
+    print_installed_bundles();
     std::printf("backends:      cohere-coreml (CoreML ANE + CPU INT8 GQA, 0%% GPU, default)\n");
     if (reply && daemon_pid > 0) {
         std::printf("daemon:        %s (pid %d, %s)\n", reply->c_str(), int(daemon_pid), a.socket.c_str());

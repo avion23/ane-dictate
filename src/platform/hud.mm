@@ -401,41 +401,142 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
         [spinner startAnimation:nil];
     }
 
+    void apply_hide(uint64_t gen) {
+        if (gen != generation.load(std::memory_order_acquire))
+            return;
+        const bool was_visible = current_state != HudState::hidden;
+        current_state = HudState::hidden;
+        state_mirror_.store(HudState::hidden, std::memory_order_release);
+        set_meter_running(false);
+        [spinner stopAnimation:nil];
+        spinner.hidden = YES;
+        locked_screen = nil;
+        if (!was_visible)
+            return; // already hidden: never shift panel.frame upward on redundant ABORT while idle
+        const NSRect cur_frame = panel.frame;
+        const NSRect exit_frame = reduce_motion ? cur_frame : NSOffsetRect(cur_frame, 0.0, 2.0);
+        auto self = shared_from_this();
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = reduce_motion ? 0.0 : 0.09;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.4f :0.0f :1.0f :1.0f];
+            self->panel.animator.alphaValue = 0.0;
+            if (!reduce_motion)
+                [self->panel.animator setFrame:exit_frame display:NO];
+        }
+            completionHandler:^{
+                if (!self->closed.load() && self->generation.load() == gen) {
+                    [self->panel orderOut:nil];
+                    self->reset_bars();
+                }
+            }];
+    }
+
+    void update_status_zone(HudState next, uint64_t gen, bool state_changed, NSString *status) {
+        [CATransaction begin];
+        [CATransaction setAnimationDuration:(reduce_motion ? 0.0 : 0.10)];
+        switch (next) {
+        case HudState::hidden:
+            break;
+        case HudState::listening:
+            for (size_t i = 0; i < bar_count; ++i)
+                bars[i].opacity = 1.0f;
+            icon.hidden = YES;
+            [spinner stopAnimation:nil];
+            spinner.hidden = YES;
+            break;
+        case HudState::finalizing: {
+            // Keep bars softly visible for 100 ms before revealing spinner so fast finishes don't flicker.
+            for (size_t i = 0; i < bar_count; ++i)
+                bars[i].opacity = 0.55f;
+            icon.hidden = YES;
+            auto self = shared_from_this();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    self->reveal_spinner(gen);
+                }
+            });
+            break;
+        }
+        case HudState::committing:
+        case HudState::cancelled:
+        case HudState::error: {
+            for (size_t i = 0; i < bar_count; ++i)
+                bars[i].opacity = 0.0f;
+            [spinner stopAnimation:nil];
+            spinner.hidden = YES;
+            NSString *sym = next == HudState::committing ? @"checkmark.circle.fill"
+                            : next == HudState::error    ? @"exclamationmark.triangle.fill"
+                                                         : @"xmark.circle.fill";
+            NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:status];
+            if (img) {
+                NSImageSymbolConfiguration *cfg =
+                    [NSImageSymbolConfiguration configurationWithPointSize:15.5 weight:NSFontWeightSemibold];
+                icon.image = [img imageWithSymbolConfiguration:cfg];
+                icon.contentTintColor = next == HudState::committing ? [NSColor systemGreenColor]
+                                        : next == HudState::error    ? [NSColor systemOrangeColor]
+                                                                     : [NSColor secondaryLabelColor];
+                icon.hidden = NO;
+                if (next == HudState::committing && state_changed && !reduce_motion && icon.layer) {
+                    CABasicAnimation *pop = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+                    pop.fromValue = @0.80;
+                    pop.toValue = @1.0;
+                    pop.duration = 0.14;
+                    pop.timingFunction =
+                        [CAMediaTimingFunction functionWithControlPoints:0.22f :1.18f :0.36f :1.0f];
+                    [icon.layer addAnimation:pop forKey:@"pop"];
+                }
+            } else {
+                icon.hidden = YES;
+            }
+            break;
+        }
+        }
+        [CATransaction commit];
+    }
+
+    void present_panel(bool was_visible) {
+        if (was_visible) {
+            [panel orderFrontRegardless];
+            return;
+        }
+        const NSPoint origin = origin_for_pill();
+        const NSRect target_frame = NSMakeRect(origin.x, origin.y, pill_width, pill_height);
+        const NSRect start_frame = reduce_motion ? target_frame : NSOffsetRect(target_frame, 0.0, 2.0);
+        const BOOL interrupting_hide = panel.isVisible && panel.alphaValue > 0.02;
+        if (!interrupting_hide) {
+            [panel setFrame:start_frame display:YES];
+            panel.alphaValue = reduce_motion ? 1.0 : 0.55;
+        }
+        [panel orderFrontRegardless];
+        [panel invalidateShadow];
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = reduce_motion ? 0.0 : 0.07;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+            panel.animator.alphaValue = 1.0;
+            if (!reduce_motion)
+                [panel.animator setFrame:target_frame display:YES];
+        }];
+    }
+
+    void post_accessibility_update(HudState next, bool live, NSString *status) {
+        NSString *ax_val = live ? label.stringValue : status;
+        [panel setAccessibilityValue:(ax_val ? ax_val : @"")];
+        if (next == HudState::error && status.length > 0) {
+            NSDictionary *info = @{
+                NSAccessibilityAnnouncementKey : status,
+                NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh),
+            };
+            NSAccessibilityPostNotificationWithUserInfo(NSApp, NSAccessibilityAnnouncementRequestedNotification, info);
+        }
+    }
+
     void apply(HudState next, uint64_t gen, const Content &payload) {
         if (closed.load() || !panel)
             return;
-
         if (next == HudState::listening && gen != generation.load(std::memory_order_acquire))
             return;
-
         if (next == HudState::hidden) {
-            if (gen != generation.load(std::memory_order_acquire))
-                return;
-            const bool was_visible = current_state != HudState::hidden;
-            current_state = HudState::hidden;
-            state_mirror_.store(HudState::hidden, std::memory_order_release);
-            set_meter_running(false);
-            [spinner stopAnimation:nil];
-            spinner.hidden = YES;
-            locked_screen = nil;
-            if (!was_visible)
-                return; // already hidden: never shift panel.frame upward on redundant ABORT while idle
-            const NSRect cur_frame = panel.frame;
-            const NSRect exit_frame = reduce_motion ? cur_frame : NSOffsetRect(cur_frame, 0.0, 2.0);
-            auto self = shared_from_this();
-            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                ctx.duration = reduce_motion ? 0.0 : 0.09;
-                ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.4f :0.0f :1.0f :1.0f];
-                self->panel.animator.alphaValue = 0.0;
-                if (!reduce_motion)
-                    [self->panel.animator setFrame:exit_frame display:NO];
-            }
-                completionHandler:^{
-                    if (!self->closed.load() && self->generation.load() == gen) {
-                        [self->panel orderOut:nil];
-                        self->reset_bars();
-                    }
-                }];
+            apply_hide(gen);
             return;
         }
 
@@ -493,118 +594,59 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                     status_label.animator.alphaValue = live ? 0.0 : 1.0;
                 }];
             }
-
-            [CATransaction begin];
-            [CATransaction setAnimationDuration:(reduce_motion ? 0.0 : 0.10)];
-            switch (next) {
-            case HudState::hidden:
-                break;
-            case HudState::listening:
-                for (size_t i = 0; i < bar_count; ++i)
-                    bars[i].opacity = 1.0f;
-                icon.hidden = YES;
-                [spinner stopAnimation:nil];
-                spinner.hidden = YES;
-                break;
-            case HudState::finalizing: {
-                // Keep bars softly visible for 100 ms before revealing spinner so fast finishes don't flicker.
-                for (size_t i = 0; i < bar_count; ++i)
-                    bars[i].opacity = 0.55f;
-                icon.hidden = YES;
-                auto self = shared_from_this();
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                    @autoreleasepool {
-                        self->reveal_spinner(gen);
-                    }
-                });
-                break;
-            }
-            case HudState::committing:
-            case HudState::cancelled:
-            case HudState::error: {
-                for (size_t i = 0; i < bar_count; ++i)
-                    bars[i].opacity = 0.0f;
-                [spinner stopAnimation:nil];
-                spinner.hidden = YES;
-                NSString *sym = next == HudState::committing ? @"checkmark.circle.fill"
-                                : next == HudState::error    ? @"exclamationmark.triangle.fill"
-                                                             : @"xmark.circle.fill";
-                NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:status];
-                if (img) {
-                    NSImageSymbolConfiguration *cfg =
-                        [NSImageSymbolConfiguration configurationWithPointSize:15.5 weight:NSFontWeightSemibold];
-                    icon.image = [img imageWithSymbolConfiguration:cfg];
-                    icon.contentTintColor = next == HudState::committing ? [NSColor systemGreenColor]
-                                            : next == HudState::error    ? [NSColor systemOrangeColor]
-                                                                         : [NSColor secondaryLabelColor];
-                    icon.hidden = NO;
-                    if (next == HudState::committing && state_changed && !reduce_motion && icon.layer) {
-                        CABasicAnimation *pop = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-                        pop.fromValue = @0.80;
-                        pop.toValue = @1.0;
-                        pop.duration = 0.14;
-                        pop.timingFunction =
-                            [CAMediaTimingFunction functionWithControlPoints:0.22f :1.18f :0.36f :1.0f];
-                        [icon.layer addAnimation:pop forKey:@"pop"];
-                    }
-                } else {
-                    icon.hidden = YES;
-                }
-                break;
-            }
-            }
-            [CATransaction commit];
+            update_status_zone(next, gen, state_changed, status);
         }];
 
-        if (!was_visible) {
-            const NSPoint origin = origin_for_pill();
-            const NSRect target_frame = NSMakeRect(origin.x, origin.y, pill_width, pill_height);
-            const NSRect start_frame =
-                reduce_motion ? target_frame : NSOffsetRect(target_frame, 0.0, 2.0);
-            const BOOL interrupting_hide = panel.isVisible && panel.alphaValue > 0.02;
-            if (!interrupting_hide) {
-                [panel setFrame:start_frame display:YES];
-                panel.alphaValue = reduce_motion ? 1.0 : 0.55;
-            }
-            [panel orderFrontRegardless];
-            [panel invalidateShadow];
-            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-                ctx.duration = reduce_motion ? 0.0 : 0.07;
-                ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
-                panel.animator.alphaValue = 1.0;
-                if (!reduce_motion)
-                    [panel.animator setFrame:target_frame display:YES];
-            }];
-        } else {
-            [panel orderFrontRegardless];
-        }
-
-        if (state_changed) {
-            NSString *ax_val = live ? label.stringValue : status;
-            [panel setAccessibilityValue:(ax_val ? ax_val : @"")];
-            if (next == HudState::error && status.length > 0) {
-                NSDictionary *info = @{
-                    NSAccessibilityAnnouncementKey : status,
-                    NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh),
-                };
-                NSAccessibilityPostNotificationWithUserInfo(NSApp, NSAccessibilityAnnouncementRequestedNotification,
-                                                            info);
-            }
-        }
-
+        present_panel(was_visible);
+        if (state_changed)
+            post_accessibility_update(next, live, status);
         if (next == HudState::listening)
             apply_level(latest_rms.load(std::memory_order_relaxed));
     }
-};
 
-Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
-    @autoreleasepool {
-        NSApplication *app = [NSApplication sharedApplication];
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        [app finishLaunching];
+    void install_backdrop(AneHudPanel *target_panel, AneHudContentView *target_content, NSRect frame) {
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
+        if (@available(macOS 26.0, *)) {
+            NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:frame];
+            glass.style = NSGlassEffectViewStyleRegular;
+            glass.cornerRadius = pill_radius;
+            glass.wantsLayer = YES;
+            glass.contentView = target_content;
+            target_panel.contentView = glass;
+            using_glass = true;
+            return;
+        }
+#endif
+        NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:frame];
+        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        bg.state = NSVisualEffectStateActive;
+        bg.wantsLayer = YES;
+        bg.layer.cornerRadius = pill_radius;
+        bg.layer.cornerCurve = kCACornerCurveContinuous;
+        bg.layer.masksToBounds = YES;
+        [bg addSubview:target_content];
 
+        CAGradientLayer *rim = [CAGradientLayer layer];
+        rim.startPoint = CGPointMake(0.5, 1.0);
+        rim.endPoint = CGPointMake(0.5, 0.0);
+        rim.locations = @[@0.0, @0.45, @1.0];
+        CAShapeLayer *mask = [CAShapeLayer layer];
+        mask.lineWidth = 0.75;
+        mask.fillColor = [NSColor clearColor].CGColor;
+        mask.strokeColor = [NSColor whiteColor].CGColor;
+        rim.mask = mask;
+        [bg.layer addSublayer:rim];
+
+        target_panel.contentView = bg;
+        rim_gradient = rim;
+        rim_mask = mask;
+        using_glass = false;
+    }
+
+    void init_panel_and_views(const std::weak_ptr<State> &weak_state) {
         const NSRect frame = NSMakeRect(0, 0, pill_width, pill_height);
-        AneHudPanel *panel =
+        panel =
             [[AneHudPanel alloc] initWithContentRect:frame
                                            styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                                              backing:NSBackingStoreBuffered
@@ -623,55 +665,14 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
         [panel setAccessibilitySubrole:NSAccessibilityFloatingWindowSubrole];
         [panel setAccessibilityLabel:@"ane-dictate Live Dictation"];
 
-        AneHudContentView *content = [[AneHudContentView alloc] initWithFrame:frame];
+        content = [[AneHudContentView alloc] initWithFrame:frame];
         content.wantsLayer = YES;
         content.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        auto weak_state = std::weak_ptr<State>(state_);
         content.onAppearanceChange = ^{
             if (auto s = weak_state.lock())
                 s->refresh_appearance();
         };
-
-        bool used_glass = false;
-#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
-        if (@available(macOS 26.0, *)) {
-            NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:frame];
-            glass.style = NSGlassEffectViewStyleRegular;
-            glass.cornerRadius = pill_radius;
-            glass.wantsLayer = YES;
-            glass.contentView = content;
-            panel.contentView = glass;
-            state_->using_glass = true;
-            used_glass = true;
-        }
-#endif
-        if (!used_glass) {
-            NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:frame];
-            bg.material = NSVisualEffectMaterialHUDWindow;
-            bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-            bg.state = NSVisualEffectStateActive;
-            bg.wantsLayer = YES;
-            bg.layer.cornerRadius = pill_radius;
-            bg.layer.cornerCurve = kCACornerCurveContinuous;
-            bg.layer.masksToBounds = YES;
-            [bg addSubview:content];
-
-            CAGradientLayer *rim = [CAGradientLayer layer];
-            rim.startPoint = CGPointMake(0.5, 1.0);
-            rim.endPoint = CGPointMake(0.5, 0.0);
-            rim.locations = @[@0.0, @0.45, @1.0];
-            CAShapeLayer *mask = [CAShapeLayer layer];
-            mask.lineWidth = 0.75;
-            mask.fillColor = [NSColor clearColor].CGColor;
-            mask.strokeColor = [NSColor whiteColor].CGColor;
-            rim.mask = mask;
-            [bg.layer addSublayer:rim];
-
-            panel.contentView = bg;
-            state_->rim_gradient = rim;
-            state_->rim_mask = mask;
-            state_->using_glass = false;
-        }
+        install_backdrop(panel, content, frame);
 
         // Zone 1 (x = 17 .. 44, centered at 30.5 x 19): 5 pixel-aligned 3 pt bars, spinner, and state SF Symbol.
         for (size_t i = 0; i < bar_count; ++i) {
@@ -681,17 +682,16 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
             bar.bounds = CGRectMake(0, 0, 3.0, bar_min);
             bar.cornerRadius = 1.5;
             [content.layer addSublayer:bar];
-            state_->bars[i] = bar;
+            bars[i] = bar;
         }
 
-        NSImageView *icon =
-            [[NSImageView alloc] initWithFrame:NSMakeRect(status_x - 9.0, pill_height * 0.5 - 9.0, 18.0, 18.0)];
+        icon = [[NSImageView alloc] initWithFrame:NSMakeRect(status_x - 9.0, pill_height * 0.5 - 9.0, 18.0, 18.0)];
         icon.wantsLayer = YES;
         icon.imageScaling = NSImageScaleProportionallyDown;
         icon.hidden = YES;
         [content addSubview:icon];
 
-        NSProgressIndicator *spinner =
+        spinner =
             [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(status_x - 7.0, pill_height * 0.5 - 7.0, 14.0, 14.0)];
         spinner.style = NSProgressIndicatorStyleSpinning;
         spinner.controlSize = NSControlSizeSmall;
@@ -701,13 +701,15 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
 
         // Zone 2 (fixed 228 pt viewport at x = 56 .. 284): one row of fixed height, so nothing shifts as text comes
         // and goes.
-        NSView *live_group = [[NSView alloc] initWithFrame:NSMakeRect(text_x, 0.0, text_width, pill_height)];
+        live_group = [[NSView alloc] initWithFrame:NSMakeRect(text_x, 0.0, text_width, pill_height)];
         live_group.wantsLayer = YES;
         [content addSubview:live_group];
-        const auto make_label = [](NSRect rect, NSLineBreakMode mode) {
+
+        live_font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+        const auto make_label = [font = live_font](NSRect rect, NSLineBreakMode mode) {
             NSTextField *field = [NSTextField labelWithString:@""];
             field.frame = rect;
-            field.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+            field.font = font;
             field.textColor = [NSColor secondaryLabelColor];
             field.alignment = NSTextAlignmentLeft;
             field.lineBreakMode = mode;
@@ -716,12 +718,12 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
         };
 
         // The live words, with an 18 pt left alpha fade mask on overflow.
-        NSView *clip_container = [[NSView alloc] initWithFrame:NSMakeRect(0.0, primary_y, text_width, primary_height)];
+        clip_container = [[NSView alloc] initWithFrame:NSMakeRect(0.0, primary_y, text_width, primary_height)];
         clip_container.wantsLayer = YES;
         clip_container.layer.masksToBounds = YES;
         [live_group addSubview:clip_container];
 
-        CAGradientLayer *fade_mask = [CAGradientLayer layer];
+        fade_mask = [CAGradientLayer layer];
         fade_mask.startPoint = CGPointMake(0.0, 0.5);
         fade_mask.endPoint = CGPointMake(1.0, 0.5);
         fade_mask.locations = @[@0.0, @(fade_width / text_width), @1.0];
@@ -731,31 +733,23 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
             (__bridge id)[NSColor colorWithWhite:1.0 alpha:1.0].CGColor,
         ];
 
-        NSTextField *label = make_label(NSMakeRect(0.0, 0.0, text_width, primary_height), NSLineBreakByClipping);
+        label = make_label(NSMakeRect(0.0, 0.0, text_width, primary_height), NSLineBreakByClipping);
         label.stringValue = @"Listening";
         [clip_container addSubview:label];
 
-        NSTextField *status_label =
+        status_label =
             make_label(NSMakeRect(text_x, (pill_height - primary_height) * 0.5, text_width, primary_height),
                        NSLineBreakByTruncatingTail);
         status_label.alphaValue = 0.0;
         [content addSubview:status_label];
 
-        state_->panel = panel;
-        state_->content = content;
-        state_->icon = icon;
-        state_->spinner = spinner;
-        state_->live_group = live_group;
-        state_->clip_container = clip_container;
-        state_->fade_mask = fade_mask;
-        state_->label = label;
-        state_->status_label = status_label;
-        state_->amber = make_amber_color();
-        state_->coral = make_coral_color();
-        state_->live_font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
-        state_->refresh_accessibility_options();
+        amber = make_amber_color();
+        coral = make_coral_color();
+        refresh_accessibility_options();
+    }
 
-        state_->display_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+    void install_observers_and_meter(const std::weak_ptr<State> &weak_state) {
+        display_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
             addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
@@ -766,7 +760,7 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
                         }
                     }];
 
-        state_->screen_observer = [[NSNotificationCenter defaultCenter]
+        screen_observer = [[NSNotificationCenter defaultCenter]
             addObserverForName:NSApplicationDidChangeScreenParametersNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
@@ -777,7 +771,7 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
                         }
                     }];
 
-        state_->sleep_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+        sleep_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
             addObserverForName:NSWorkspaceWillSleepNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
@@ -802,8 +796,20 @@ Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
                     }
                 }
             });
-            state_->meter_timer = timer;
+            meter_timer = timer;
         }
+    }
+};
+
+Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [app finishLaunching];
+
+        const std::weak_ptr<State> weak_state(state_);
+        state_->init_panel_and_views(weak_state);
+        state_->install_observers_and_meter(weak_state);
     }
 }
 

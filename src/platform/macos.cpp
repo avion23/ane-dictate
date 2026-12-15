@@ -38,6 +38,27 @@ struct Release {
 };
 template <typename T> using Owned = std::unique_ptr<std::remove_pointer_t<T>, Release>;
 
+template <typename Ref>
+Ref cf_dict_get(CFDictionaryRef dict, const void *key, CFTypeID expected_type) noexcept {
+    const void *raw = dict ? CFDictionaryGetValue(dict, key) : nullptr;
+    if (!raw || CFGetTypeID(raw) != expected_type)
+        return nullptr;
+    return reinterpret_cast<Ref>(const_cast<void *>(raw));
+}
+
+template <typename T, typename Fn>
+void dispatch_main_shared(std::shared_ptr<T> state, Fn fn) {
+    struct Context {
+        std::shared_ptr<T> state;
+        Fn fn;
+    };
+    auto *ctx = new Context{std::move(state), std::move(fn)};
+    dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
+        std::unique_ptr<Context> owned(static_cast<Context *>(raw));
+        owned->fn(owned->state);
+    });
+}
+
 // Wait briefly if Ctrl/Cmd/Option is physically held (e.g., user lifting fingers right after Ctrl+Cmd+D stops
 // dictation) so synthetic key events never collide with apps polling live modifier flags. Strictly bounded; zero
 // polling via WakeSignal triggered by Hotkeys's CGEventTap on kCGEventFlagsChanged.
@@ -251,45 +272,34 @@ BinaryCodeSignInfo inspect_code_signature(std::string_view binary_path) {
     const Owned<CFDictionaryRef> info{raw_info};
 
     out.valid = true;
-    if (const auto flags_num =
-            static_cast<CFNumberRef>(CFDictionaryGetValue(info.get(), kSecCodeInfoFlags))) {
-        if (CFGetTypeID(flags_num) == CFNumberGetTypeID()) {
-            int64_t flags = 0;
-            if (CFNumberGetValue(flags_num, kCFNumberSInt64Type, &flags))
-                out.adhoc = (static_cast<uint64_t>(flags) & uint64_t(kSecCodeSignatureAdhoc)) != 0u;
-        }
+    if (const auto flags_num = cf_dict_get<CFNumberRef>(info.get(), kSecCodeInfoFlags, CFNumberGetTypeID())) {
+        int64_t flags = 0;
+        if (CFNumberGetValue(flags_num, kCFNumberSInt64Type, &flags))
+            out.adhoc = (static_cast<uint64_t>(flags) & uint64_t(kSecCodeSignatureAdhoc)) != 0u;
     }
-    if (const auto id_str =
-            static_cast<CFStringRef>(CFDictionaryGetValue(info.get(), kSecCodeInfoIdentifier))) {
-        if (CFGetTypeID(id_str) == CFStringGetTypeID())
-            out.identifier = cfstring_to_utf8(id_str);
-    }
-    if (const auto unique_data =
-            static_cast<CFDataRef>(CFDictionaryGetValue(info.get(), kSecCodeInfoUnique))) {
-        if (CFGetTypeID(unique_data) == CFDataGetTypeID()) {
-            static constexpr char kHex[] = "0123456789abcdef";
-            const UInt8 *bytes = CFDataGetBytePtr(unique_data);
-            const CFIndex len = std::min<CFIndex>(CFDataGetLength(unique_data), 8);
-            if (bytes && len > 0) {
-                out.cdhash.reserve(static_cast<size_t>(len) * 2u);
-                for (CFIndex i = 0; i < len; ++i) {
-                    out.cdhash.push_back(kHex[(bytes[i] >> 4u) & 0x0Fu]);
-                    out.cdhash.push_back(kHex[bytes[i] & 0x0Fu]);
-                }
+    if (const auto id_str = cf_dict_get<CFStringRef>(info.get(), kSecCodeInfoIdentifier, CFStringGetTypeID()))
+        out.identifier = cfstring_to_utf8(id_str);
+    if (const auto unique_data = cf_dict_get<CFDataRef>(info.get(), kSecCodeInfoUnique, CFDataGetTypeID())) {
+        constexpr char kHex[] = "0123456789abcdef";
+        const UInt8 *bytes = CFDataGetBytePtr(unique_data);
+        const CFIndex len = std::min<CFIndex>(CFDataGetLength(unique_data), 8);
+        if (bytes && len > 0) {
+            out.cdhash.reserve(static_cast<size_t>(len) * 2u);
+            for (CFIndex i = 0; i < len; ++i) {
+                out.cdhash.push_back(kHex[(bytes[i] >> 4u) & 0x0Fu]);
+                out.cdhash.push_back(kHex[bytes[i] & 0x0Fu]);
             }
         }
     }
-    if (const auto certs =
-            static_cast<CFArrayRef>(CFDictionaryGetValue(info.get(), kSecCodeInfoCertificates))) {
-        if (CFGetTypeID(certs) == CFArrayGetTypeID() && CFArrayGetCount(certs) > 0) {
-            const CFTypeRef raw_leaf = CFArrayGetValueAtIndex(certs, 0);
-            if (raw_leaf && CFGetTypeID(raw_leaf) == SecCertificateGetTypeID()) {
-                const auto leaf = reinterpret_cast<SecCertificateRef>(const_cast<void *>(raw_leaf));
-                CFStringRef raw_cn = nullptr;
-                if (SecCertificateCopyCommonName(leaf, &raw_cn) == errSecSuccess && raw_cn) {
-                    const Owned<CFStringRef> cn{raw_cn};
-                    out.authority = cfstring_to_utf8(cn.get());
-                }
+    if (const auto certs = cf_dict_get<CFArrayRef>(info.get(), kSecCodeInfoCertificates, CFArrayGetTypeID());
+        certs && CFArrayGetCount(certs) > 0) {
+        const CFTypeRef raw_leaf = CFArrayGetValueAtIndex(certs, 0);
+        if (raw_leaf && CFGetTypeID(raw_leaf) == SecCertificateGetTypeID()) {
+            const auto leaf = reinterpret_cast<SecCertificateRef>(const_cast<void *>(raw_leaf));
+            CFStringRef raw_cn = nullptr;
+            if (SecCertificateCopyCommonName(leaf, &raw_cn) == errSecSuccess && raw_cn) {
+                const Owned<CFStringRef> cn{raw_cn};
+                out.authority = cfstring_to_utf8(cn.get());
             }
         }
     }
@@ -863,10 +873,7 @@ void Hotkeys::arm_fallback() {
     if (state->destroyed.load(std::memory_order_acquire))
         return;
     state->armed.store(true, std::memory_order_release);
-    auto *ctx = new std::shared_ptr<FallbackState>(std::move(state));
-    dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
-        std::unique_ptr<std::shared_ptr<FallbackState>> owned(static_cast<std::shared_ptr<FallbackState> *>(raw));
-        auto st = *owned;
+    dispatch_main_shared(std::move(state), [](const std::shared_ptr<FallbackState> &st) {
         if (!st->armed.load(std::memory_order_acquire) || st->destroyed.load(std::memory_order_acquire) || st->handler)
             return;
         auto *holder = new std::shared_ptr<FallbackState>(st);
@@ -911,15 +918,146 @@ void Hotkeys::disarm_fallback(bool permanent) {
             state->teardown_on_main();
         return;
     }
-    auto *ctx = new std::shared_ptr<FallbackState>(std::move(state));
-    dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
-        std::unique_ptr<std::shared_ptr<FallbackState>> owned(static_cast<std::shared_ptr<FallbackState> *>(raw));
-        auto st = *owned;
+    dispatch_main_shared(std::move(state), [](const std::shared_ptr<FallbackState> &st) {
         if (st->destroyed.load(std::memory_order_acquire))
             st->teardown_all_on_main();
         else if (!st->armed.load(std::memory_order_acquire))
             st->teardown_on_main();
     });
+}
+
+CFMachPortRef Hotkeys::try_create_tap() noexcept {
+    constexpr CGEventMask mask =
+        CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
+    return CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, on_event, this);
+}
+
+void Hotkeys::release_tap() noexcept {
+    if (!tap_)
+        return;
+    if (CFMachPortIsValid(tap_)) {
+        CGEventTapEnable(tap_, false);
+        CFMachPortInvalidate(tap_);
+    }
+    CFRelease(tap_);
+    tap_ = nullptr;
+}
+
+void Hotkeys::arm_access_observer() {
+    if (fallback_->access_obs || fallback_->destroyed.load(std::memory_order_acquire))
+        return;
+    fallback_->access_obs = std::make_shared<AccessObserver>(wake_, ax_notified_);
+    dispatch_main_shared(fallback_, [](const std::shared_ptr<FallbackState> &st) {
+        if (!st->destroyed.load(std::memory_order_acquire) && st->access_obs)
+            st->access_obs->register_on_main(st->access_obs);
+    });
+}
+
+void Hotkeys::wait_until_trusted_or_tapped() {
+    arm_fallback();
+    arm_access_observer();
+    std::fprintf(stderr,
+                 "ane-dictate: waiting for Accessibility permission for %s in System Settings -> "
+                 "Privacy & Security -> Accessibility (dictation keys still record via Carbon; grant "
+                 "Accessibility to enable typing at the cursor, or sign persistently with sign_local.sh)\n",
+                 executable().c_str());
+    while (!stop_.load(std::memory_order_seq_cst)) {
+        if (AXIsProcessTrusted() || (tap_ = try_create_tap()))
+            break;
+        if (!ax_notified_->exchange(false, std::memory_order_seq_cst))
+            (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+    }
+    if (!stop_.load(std::memory_order_seq_cst))
+        disarm_fallback(false);
+}
+
+void Hotkeys::acquire_tap_with_retry() {
+    // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
+    bool fallback_rearmed = false;
+    for (int attempt = 0; !stop_.load(std::memory_order_seq_cst) && !tap_; ++attempt) {
+        tap_ = try_create_tap();
+        if (tap_)
+            break;
+        if (attempt >= 5) {
+            if (!AXIsProcessTrusted())
+                break; // Accessibility was revoked again; re-arm Carbon fallback in the outer loop
+            if (!fallback_rearmed) {
+                std::fputs("ane-dictate: keyboard event tap still unavailable; enabling Carbon hotkey fallback\n",
+                           stderr);
+                arm_fallback();
+                arm_access_observer();
+                fallback_rearmed = true;
+            }
+        } else if (attempt == 0) {
+            std::fputs("ane-dictate: waiting for keyboard event tap...\n", stderr);
+        }
+        (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    }
+}
+
+void Hotkeys::run_attached_tap(CFRunLoopRef rl) {
+    const auto pause_before_retry = [this] {
+        if (!stop_.load(std::memory_order_seq_cst))
+            (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
+    };
+
+    const Owned<CFRunLoopSourceRef> source(CFMachPortCreateRunLoopSource(nullptr, tap_, 0));
+    if (!source) {
+        std::fputs("ane-dictate: cannot create run loop source for keyboard event tap\n", stderr);
+        release_tap();
+        pause_before_retry();
+        return;
+    }
+    CFRunLoopObserverContext observer_ctx{0, this, nullptr, nullptr, nullptr};
+    const Owned<CFRunLoopObserverRef> entry_observer(CFRunLoopObserverCreate(
+        nullptr, kCFRunLoopEntry, true, 0,
+        [](CFRunLoopObserverRef, CFRunLoopActivity, void *info) {
+            auto *self = static_cast<Hotkeys *>(info);
+            if (self->stop_.load(std::memory_order_acquire))
+                CFRunLoopStop(CFRunLoopGetCurrent());
+        },
+        &observer_ctx));
+    if (!entry_observer) {
+        std::fputs("ane-dictate: cannot create run loop observer for keyboard event tap\n", stderr);
+        CFRunLoopSourceInvalidate(source.get());
+        release_tap();
+        pause_before_retry();
+        return;
+    }
+    const auto detach_runloop = [&] {
+        CFRunLoopRemoveObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
+        CFRunLoopObserverInvalidate(entry_observer.get());
+        CFRunLoopRemoveSource(rl, source.get(), kCFRunLoopCommonModes);
+        CFRunLoopSourceInvalidate(source.get());
+    };
+    CFRunLoopAddSource(rl, source.get(), kCFRunLoopCommonModes);
+    CFRunLoopAddObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
+    if (CFMachPortIsValid(tap_))
+        CGEventTapEnable(tap_, true);
+    if (!CFMachPortIsValid(tap_) || !CGEventTapIsEnabled(tap_)) {
+        std::fputs("ane-dictate: keyboard event tap could not be enabled; enabling Carbon hotkey fallback\n", stderr);
+        detach_runloop();
+        release_tap();
+        arm_fallback();
+        arm_access_observer();
+        pause_before_retry();
+        return;
+    }
+
+    disarm_fallback(false);
+    attached_.store(true, std::memory_order_relaxed);
+    std::fputs("ane-dictate: hotkeys F18 / Ctrl+Cmd+D toggle live dictation, Escape cancels\n", stderr);
+    if (!stop_.load(std::memory_order_seq_cst))
+        CFRunLoopRun();
+
+    // An enabled tap that nobody services stalls every key press until macOS times it out.
+    attached_.store(false, std::memory_order_relaxed);
+    if (tap_ && CFMachPortIsValid(tap_))
+        CGEventTapEnable(tap_, false);
+    detach_runloop();
+    release_tap();
+    filter_.reset_swallowed();
+    pause_before_retry();
 }
 
 void Hotkeys::run() {
@@ -929,153 +1067,27 @@ void Hotkeys::run() {
     CFRetain(rl);
     loop_.store(rl, std::memory_order_release);
 
-    const auto try_tap = [&] {
-        return CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
-                                CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
-                                    CGEventMaskBit(kCGEventFlagsChanged),
-                                on_event, this);
-    };
-    const auto release_tap = [&] {
-        if (!tap_)
-            return;
-        if (CFMachPortIsValid(tap_)) {
-            CGEventTapEnable(tap_, false);
-            CFMachPortInvalidate(tap_);
-        }
-        CFRelease(tap_);
-        tap_ = nullptr;
-    };
     struct TapScopeGuard {
-        const decltype(release_tap) &release;
-        ~TapScopeGuard() { release(); }
-    } tap_guard{release_tap};
-
-    const auto arm_access_observer = [&] {
-        if (fallback_->access_obs || fallback_->destroyed.load(std::memory_order_acquire))
-            return;
-        fallback_->access_obs = std::make_shared<AccessObserver>(wake_, ax_notified_);
-        auto *ctx = new std::shared_ptr<FallbackState>(fallback_);
-        dispatch_async_f(dispatch_get_main_queue(), ctx, [](void *raw) {
-            std::unique_ptr<std::shared_ptr<FallbackState>> owned(
-                static_cast<std::shared_ptr<FallbackState> *>(raw));
-            auto st = *owned;
-            if (st->destroyed.load(std::memory_order_acquire) || !st->access_obs)
-                return;
-            st->access_obs->register_on_main(st->access_obs);
-        });
-    };
+        Hotkeys &self;
+        ~TapScopeGuard() { self.release_tap(); }
+    } tap_guard{*this};
 
     bool prompted = false;
     while (!stop_.load(std::memory_order_seq_cst)) {
         const bool trusted = prompted ? AXIsProcessTrusted() : prompt_accessibility();
         prompted = true;
-        if (!trusted) {
-            arm_fallback();
-            arm_access_observer();
-            std::fprintf(stderr,
-                         "ane-dictate: waiting for Accessibility permission for %s in System Settings -> "
-                         "Privacy & Security -> Accessibility (dictation keys still record via Carbon; grant "
-                         "Accessibility to enable typing at the cursor, or sign persistently with sign_local.sh)\n",
-                         executable().c_str());
-            while (!stop_.load(std::memory_order_seq_cst)) {
-                if (AXIsProcessTrusted() || (tap_ = try_tap()))
-                    break;
-                if (!ax_notified_->exchange(false, std::memory_order_seq_cst))
-                    (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(10));
-            }
-            if (stop_.load(std::memory_order_seq_cst))
-                return;
-            disarm_fallback(false);
-        }
+        if (!trusted)
+            wait_until_trusted_or_tapped();
+        if (stop_.load(std::memory_order_seq_cst))
+            return;
 
-        // After a live grant, WindowServer can take a fraction of a second before accepting an event tap.
-        bool fallback_rearmed = false;
-        for (int attempt = 0; !stop_.load(std::memory_order_seq_cst) && !tap_; ++attempt) {
-            tap_ = try_tap();
-            if (tap_)
-                break;
-            if (attempt >= 5) {
-                if (!AXIsProcessTrusted())
-                    break; // Accessibility was revoked again; re-arm Carbon fallback in the outer loop
-                if (!fallback_rearmed) {
-                    std::fputs("ane-dictate: keyboard event tap still unavailable; enabling Carbon hotkey fallback\n",
-                               stderr);
-                    arm_fallback();
-                    arm_access_observer();
-                    fallback_rearmed = true;
-                }
-            } else if (attempt == 0) {
-                std::fputs("ane-dictate: waiting for keyboard event tap...\n", stderr);
-            }
-            (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(2));
-        }
+        acquire_tap_with_retry();
         if (stop_.load(std::memory_order_seq_cst))
             return;
         if (!tap_)
             continue;
 
-        const Owned<CFRunLoopSourceRef> source(CFMachPortCreateRunLoopSource(nullptr, tap_, 0));
-        if (!source) {
-            std::fputs("ane-dictate: cannot create run loop source for keyboard event tap\n", stderr);
-            release_tap();
-            if (!stop_.load(std::memory_order_seq_cst))
-                (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
-            continue;
-        }
-        CFRunLoopObserverContext observer_ctx{0, this, nullptr, nullptr, nullptr};
-        const Owned<CFRunLoopObserverRef> entry_observer(CFRunLoopObserverCreate(
-            nullptr, kCFRunLoopEntry, true, 0,
-            [](CFRunLoopObserverRef, CFRunLoopActivity, void *info) {
-                auto *self = static_cast<Hotkeys *>(info);
-                if (self->stop_.load(std::memory_order_acquire))
-                    CFRunLoopStop(CFRunLoopGetCurrent());
-            },
-            &observer_ctx));
-        if (!entry_observer) {
-            std::fputs("ane-dictate: cannot create run loop observer for keyboard event tap\n", stderr);
-            CFRunLoopSourceInvalidate(source.get());
-            release_tap();
-            if (!stop_.load(std::memory_order_seq_cst))
-                (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
-            continue;
-        }
-        const auto detach_runloop = [&] {
-            CFRunLoopRemoveObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
-            CFRunLoopObserverInvalidate(entry_observer.get());
-            CFRunLoopRemoveSource(rl, source.get(), kCFRunLoopCommonModes);
-            CFRunLoopSourceInvalidate(source.get());
-        };
-        CFRunLoopAddSource(rl, source.get(), kCFRunLoopCommonModes);
-        CFRunLoopAddObserver(rl, entry_observer.get(), kCFRunLoopCommonModes);
-        if (CFMachPortIsValid(tap_))
-            CGEventTapEnable(tap_, true);
-        if (!CFMachPortIsValid(tap_) || !CGEventTapIsEnabled(tap_)) {
-            std::fputs("ane-dictate: keyboard event tap could not be enabled; enabling Carbon hotkey fallback\n",
-                       stderr);
-            detach_runloop();
-            release_tap();
-            arm_fallback();
-            arm_access_observer();
-            if (!stop_.load(std::memory_order_seq_cst))
-                (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
-            continue;
-        }
-        disarm_fallback(false);
-        attached_.store(true, std::memory_order_relaxed);
-        std::fputs("ane-dictate: hotkeys F18 / Ctrl+Cmd+D toggle live dictation, Escape cancels\n", stderr);
-        if (!stop_.load(std::memory_order_seq_cst))
-            CFRunLoopRun();
-
-        // An enabled tap that nobody services stalls every key press until macOS times it out.
-        attached_.store(false, std::memory_order_relaxed);
-        if (tap_ && CFMachPortIsValid(tap_))
-            CGEventTapEnable(tap_, false);
-        detach_runloop();
-        release_tap();
-        filter_.reset_swallowed();
-
-        if (!stop_.load(std::memory_order_seq_cst))
-            (void)wake_->wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(500));
+        run_attached_tap(rl);
     }
 }
 

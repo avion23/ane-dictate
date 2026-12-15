@@ -90,6 +90,7 @@ class Recorder {
     void unwatch_device();
     void open_queue();
     void teardown_queue();
+    void publish_stopped() noexcept;
     void close();
     void drain_ring() const { (void)ring_.drain(samples_); }
     template <typename Sample, typename ToDouble>

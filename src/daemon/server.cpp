@@ -264,7 +264,22 @@ class EngineActor {
         return abort_seq_.load(std::memory_order_acquire) > handled_abort_seq_.load(std::memory_order_relaxed);
     }
 
+    bool has_pending_work() const noexcept {
+        return !submit_queue_.empty() || mailbox_->requested() || abort_pending();
+    }
+
     bool is_cancelled() const noexcept { return mailbox_->cancelled() || abort_pending(); }
+
+    void apply_hud_effects(const SessionEffects &fx, bool allow_hud_set = true) {
+        if (!hud_)
+            return;
+        if (fx.hud_session_active && *fx.hud_session_active)
+            hud_->set_session_active(true);
+        if (allow_hud_set && fx.hud_set)
+            hud_->set(*fx.hud_set);
+        if (fx.hud_session_active && !*fx.hud_session_active)
+            hud_->set_session_active(false);
+    }
 
     void clear_untyped_commits() noexcept {
         untyped_commits_.clear();
@@ -451,12 +466,7 @@ class EngineActor {
             engine_.recorder.abort();
             engine_.record_diag(DiagKind::mic_stop, 0, 0, "abort");
         }
-        if (hud_) {
-            if (fx.hud_set)
-                hud_->set(*fx.hud_set);
-            if (fx.hud_session_active)
-                hud_->set_session_active(*fx.hud_session_active);
-        }
+        apply_hud_effects(fx);
         handled_abort_seq_.store(target, std::memory_order_release);
     }
 
@@ -529,14 +539,9 @@ class EngineActor {
         if (fx.abort_all)
             engine_.recorder.abort();
         engine_.record_diag(DiagKind::mic_stop, 0, 0, error_msg.empty() ? "live_cancel" : "live_error");
-        if (hud_) {
-            if (!error_msg.empty())
-                hud_->set(HudState::error, {{}, error_msg});
-            else if (fx.hud_set)
-                hud_->set(*fx.hud_set);
-            if (fx.hud_session_active)
-                hud_->set_session_active(*fx.hud_session_active);
-        }
+        if (hud_ && !error_msg.empty())
+            hud_->set(HudState::error, {{}, error_msg});
+        apply_hud_effects(fx, /*allow_hud_set=*/error_msg.empty());
         std::fputs("ane-dictate: live dictation cancelled\n", stderr);
     }
 
@@ -548,11 +553,19 @@ class EngineActor {
         cancel();
     }
 
-    void finish(LiveStream &stream, size_t typed_words, size_t &last_dropped, size_t &last_recoveries) {
+    bool poll_finalize_preempted() {
         if (handle_pending_abort())
+            return true;
+        if (mailbox_->cancelled()) {
+            cancel_on_mailbox_request(mailbox_->take_pending());
+            return true;
+        }
+        return false;
+    }
+
+    void finish(LiveStream &stream, size_t typed_words, size_t &last_dropped, size_t &last_recoveries) {
+        if (poll_finalize_preempted())
             return;
-        if (mailbox_->cancelled())
-            return cancel_on_mailbox_request(mailbox_->take_pending());
         std::vector<float> tail;
         size_t total_samples = 0;
         float peak = 0.f;
@@ -576,10 +589,8 @@ class EngineActor {
             peak = engine_.recorder.peak();
             (void)record_audio_health(last_dropped, last_recoveries);
         }
-        if (handle_pending_abort())
+        if (poll_finalize_preempted())
             return;
-        if (mailbox_->cancelled())
-            return cancel_on_mailbox_request(mailbox_->take_pending());
         const std::string emitted =
             stream.finish_with(tail.data(), tail.size(),
                                [this, &begin_fx](const float *samples, size_t n, LiveStream::Pass pass) {
@@ -590,11 +601,7 @@ class EngineActor {
                                    return engine_.live_words(samples, n, pass);
                                })
                 .text();
-        if (handle_pending_abort())
-            return;
-        if (mailbox_->cancelled())
-            return cancel_on_mailbox_request(mailbox_->take_pending());
-        if (!engine_.is_live())
+        if (poll_finalize_preempted() || !engine_.is_live())
             return;
         const EmitResult typed = emit_live_text(emitted, typed_words, /*record_commits=*/false);
         if (!typed.ok && untyped_bytes_ > 0) {
@@ -603,10 +610,8 @@ class EngineActor {
                          untyped_bytes_);
         }
         clear_untyped_commits();
-        if (handle_pending_abort())
+        if (poll_finalize_preempted())
             return;
-        if (mailbox_->cancelled())
-            return cancel_on_mailbox_request(mailbox_->take_pending());
         engine_.record_diag(DiagKind::final_flush, clamp_i32(typed.delta_words),
                             clamp_i32((total_samples * 1000u) / sample_rate),
                             voice_command_name(typed.action.command), diag_emit_flags(typed.ok, typed.mode));
@@ -620,12 +625,7 @@ class EngineActor {
         const SessionEffects end_fx = engine_.transition(SessionEvent::live_finish_complete);
         if (!end_fx.accepted)
             return;
-        if (hud_) {
-            if (typed.ok && end_fx.hud_set) // otherwise the Accessibility error stays on show
-                hud_->set(*end_fx.hud_set);
-            if (end_fx.hud_session_active)
-                hud_->set_session_active(*end_fx.hud_session_active);
-        }
+        apply_hud_effects(end_fx, /*allow_hud_set=*/typed.ok); // keep Accessibility error visible when !typed.ok
         std::fprintf(stderr, "ane-dictate: live dictation stopped (%.2f s, peak %.4f, %zu word(s))\n",
                      double(total_samples) / sample_rate, double(peak), typed_words);
     }
@@ -638,12 +638,7 @@ class EngineActor {
             std::fputs("ane-dictate: live dictation not started: recording for a socket client\n", stderr);
             return;
         }
-        if (hud_) {
-            if (fx.hud_session_active)
-                hud_->set_session_active(*fx.hud_session_active);
-            if (fx.hud_set)
-                hud_->set(*fx.hud_set);
-        }
+        apply_hud_effects(fx);
         size_t last_dropped = engine_.recorder.dropped_samples();
         size_t last_recoveries = 0;
         try {
@@ -680,9 +675,8 @@ class EngineActor {
         };
         for (size_t wake_at = LiveStream::min_window;;) {
             const auto stall_budget = route_grace ? audio_startup_stall : audio_stall;
-            const auto wake = engine_.recorder.wait_for(
-                wake_at, Clock::now() + stall_budget,
-                [this] { return mailbox_->requested() || !submit_queue_.empty() || abort_pending(); });
+            const auto wake = engine_.recorder.wait_for(wake_at, Clock::now() + stall_budget,
+                                                        [this] { return has_pending_work(); });
             drain_socket_calls();
             switch (mailbox_->take_pending()) {
             case HotkeyRequest::quit:
@@ -759,6 +753,43 @@ class EngineActor {
         }
     }
 
+    void wait_while_socket_recording() {
+        const size_t drained = engine_.recorder.drain();
+        const bool recovered = record_audio_health(socket_start_dropped_, socket_last_recoveries_);
+        socket_route_grace_ = (drained == 0) || recovered;
+        if (has_pending_work())
+            return;
+        const auto stall_budget = socket_route_grace_ ? audio_startup_stall : audio_stall;
+        const Recorder::Wake wake = engine_.recorder.wait_for(drained + sample_rate, Clock::now() + stall_budget,
+                                                              [this] { return has_pending_work(); });
+        switch (wake) {
+        case Recorder::Wake::audio:
+        case Recorder::Wake::interrupted:
+            break;
+        case Recorder::Wake::timeout:
+            engine_.record_diag(DiagKind::error, clamp_i32(drained), 0, "mic_stalled");
+            std::fputs("ane-dictate: socket recording aborted: microphone stopped producing audio\n", stderr);
+            abort_socket_recording(drained, "mic_stalled");
+            break;
+        case Recorder::Wake::stopped:
+            if (!has_pending_work())
+                wake_->wait();
+            break;
+        }
+    }
+
+    void wait_while_idle() {
+        if (has_pending_work())
+            return;
+        if (idle_trim_delay_.count() > 0 && engine_.scratch_dirty()) {
+            const bool woke = wake_->wait_until(Clock::now() + idle_trim_delay_);
+            if (!woke && engine_.session_state() == SessionState::idle && !has_pending_work())
+                engine_.trim_idle_scratch();
+        } else {
+            wake_->wait();
+        }
+    }
+
     void run() {
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         for (;;) {
@@ -785,44 +816,10 @@ class EngineActor {
                 break;
             case HotkeyRequest::none:
             case HotkeyRequest::cancel:
-                if (engine_.session_state() == SessionState::socket_recording) {
-                    const size_t drained = engine_.recorder.drain();
-                    const bool recovered = record_audio_health(socket_start_dropped_, socket_last_recoveries_);
-                    socket_route_grace_ = (drained == 0) || recovered;
-                    if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending()) {
-                        const auto stall_budget = socket_route_grace_ ? audio_startup_stall : audio_stall;
-                        const Recorder::Wake wake = engine_.recorder.wait_for(
-                            drained + sample_rate, Clock::now() + stall_budget,
-                            [this] {
-                                return !submit_queue_.empty() || mailbox_->requested() || abort_pending();
-                            });
-                        switch (wake) {
-                        case Recorder::Wake::audio:
-                        case Recorder::Wake::interrupted:
-                            break;
-                        case Recorder::Wake::timeout:
-                            engine_.record_diag(DiagKind::error, clamp_i32(drained), 0, "mic_stalled");
-                            std::fputs("ane-dictate: socket recording aborted: microphone stopped producing audio\n",
-                                       stderr);
-                            abort_socket_recording(drained, "mic_stalled");
-                            break;
-                        case Recorder::Wake::stopped:
-                            if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending())
-                                wake_->wait();
-                            break;
-                        }
-                    }
-                } else if (submit_queue_.empty() && !mailbox_->requested() && !abort_pending()) {
-                    if (idle_trim_delay_.count() > 0 && engine_.scratch_dirty()) {
-                        const bool woke = wake_->wait_until(Clock::now() + idle_trim_delay_);
-                        if (!woke && engine_.session_state() == SessionState::idle && submit_queue_.empty() &&
-                            !mailbox_->requested() && !abort_pending()) {
-                            engine_.trim_idle_scratch();
-                        }
-                    } else {
-                        wake_->wait();
-                    }
-                }
+                if (engine_.session_state() == SessionState::socket_recording)
+                    wait_while_socket_recording();
+                else
+                    wait_while_idle();
                 break;
             }
         }
@@ -997,6 +994,69 @@ Fd make_server_kqueue(bool install_signal_filters = false) {
     return events;
 }
 
+void arm_nonblocking_listener(int events_fd, int listener_fd) {
+    const int lflags = fcntl(listener_fd, F_GETFL, 0);
+    if (lflags < 0 || fcntl(listener_fd, F_SETFL, lflags | O_NONBLOCK) != 0)
+        throw system_error("fcntl(O_NONBLOCK)");
+    struct kevent change {};
+    EV_SET(&change, listener_fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
+    if (kevent(events_fd, &change, 1, nullptr, 0, nullptr) != 0)
+        throw system_error("kevent");
+}
+
+void run_reactor_loop(int events_fd, int listener_fd, Daemon &daemon,
+                      const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready) {
+    ClientReactor reactor(events_fd, listener_fd,
+                          ClientReactor::AsyncHandler([&](uint64_t request_id, std::string_view line) {
+                              return daemon.handle(request_id, line);
+                          }));
+    const auto flush_completions = [&] {
+        daemon.actor.drain_completions([&](uint64_t req_id, std::string reply) {
+            (void)reactor.complete(req_id, std::move(reply));
+        });
+    };
+    if (on_ready)
+        on_ready(events_fd, shutdown_event_ident);
+    struct kevent batch[16];
+    for (;;) {
+        flush_completions();
+        struct timespec ts {};
+        const struct timespec *timeout = reactor.next_timeout(ts);
+        const int n = kevent(events_fd, nullptr, 0, batch, 16, timeout);
+        if (n < 0 && errno == EINTR) {
+            flush_completions();
+            reactor.expire_timed_out();
+            continue;
+        }
+        if (n < 0)
+            throw system_error("kevent");
+        for (int i = 0; i < n; ++i) {
+            if (batch[i].filter == EVFILT_SIGNAL) {
+                std::fprintf(stderr, "ane-dictate: %s, shutting down\n", strsignal(int(batch[i].ident)));
+                return;
+            }
+            if (batch[i].filter == EVFILT_USER && batch[i].ident == shutdown_event_ident) {
+                std::fputs("ane-dictate: main loop exited, shutting down\n", stderr);
+                return;
+            }
+        }
+        // Reclaim finished SocketCall slots before processing new client requests.
+        flush_completions();
+        bool listener_ready = false;
+        for (int i = 0; i < n; ++i) {
+            if (batch[i].filter == EVFILT_READ && int(batch[i].ident) == listener_fd) {
+                listener_ready = true;
+            } else if (batch[i].filter == EVFILT_READ || batch[i].filter == EVFILT_WRITE) {
+                reactor.handle_event(int(batch[i].ident), batch[i].filter);
+            }
+        }
+        if (listener_ready)
+            reactor.accept_available();
+        flush_completions();
+        reactor.expire_timed_out();
+    }
+}
+
 void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions &options, double load_ms,
                      std::shared_ptr<WakeSignal> wake, RecorderPort recorder_port,
                      const std::function<void(int kq_fd, uintptr_t shutdown_ident)> &on_ready,
@@ -1006,79 +1066,19 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
                      const std::function<void(std::function<void()>)> &on_sleep_control = {}) {
     const ReactorWake completion_wake{events_fd, completion_event_ident};
     Listener listener(options.socket);
-    {
-        const int lflags = fcntl(listener.fd(), F_GETFL, 0);
-        if (lflags < 0 || fcntl(listener.fd(), F_SETFL, lflags | O_NONBLOCK) != 0)
-            throw system_error("fcntl(O_NONBLOCK)");
-    }
-    {
-        struct kevent change {};
-        EV_SET(&change, listener.fd(), EVFILT_READ, EV_ADD, 0, 0, nullptr);
-        if (kevent(events_fd, &change, 1, nullptr, 0, nullptr) != 0)
-            throw system_error("kevent");
-    }
+    arm_nonblocking_listener(events_fd, listener.fd());
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
     Engine engine{transcriber, std::move(recorder_port), options.language, options.vocab};
     engine.set_accessibility_trusted(live_output.is_trusted());
     engine.record_diag(DiagKind::engine_load, clamp_ms_i32(load_ms), options.precision == Precision::q8 ? 8 : 4,
                        "cohere_coreml");
-    const auto run_server = [&](Daemon &daemon) {
-        ClientReactor reactor(events_fd, listener.fd(),
-                              ClientReactor::AsyncHandler([&](uint64_t request_id, std::string_view line) {
-                                  return daemon.handle(request_id, line);
-                              }));
-        const auto flush_completions = [&] {
-            daemon.actor.drain_completions([&](uint64_t req_id, std::string reply) {
-                (void)reactor.complete(req_id, std::move(reply));
-            });
-        };
-        if (on_ready)
-            on_ready(events_fd, shutdown_event_ident);
-        struct kevent batch[16];
-        for (;;) {
-            flush_completions();
-            struct timespec ts {};
-            const struct timespec *timeout = reactor.next_timeout(ts);
-            const int n = kevent(events_fd, nullptr, 0, batch, 16, timeout);
-            if (n < 0 && errno == EINTR) {
-                flush_completions();
-                reactor.expire_timed_out();
-                continue;
-            }
-            if (n < 0)
-                throw system_error("kevent");
-            for (int i = 0; i < n; ++i) {
-                if (batch[i].filter == EVFILT_SIGNAL) {
-                    std::fprintf(stderr, "ane-dictate: %s, shutting down\n", strsignal(int(batch[i].ident)));
-                    return;
-                }
-                if (batch[i].filter == EVFILT_USER && batch[i].ident == shutdown_event_ident) {
-                    std::fputs("ane-dictate: main loop exited, shutting down\n", stderr);
-                    return;
-                }
-            }
-            // Reclaim finished SocketCall slots before processing new client requests.
-            flush_completions();
-            bool listener_ready = false;
-            for (int i = 0; i < n; ++i) {
-                if (batch[i].filter == EVFILT_READ && int(batch[i].ident) == listener.fd()) {
-                    listener_ready = true;
-                } else if (batch[i].filter == EVFILT_READ || batch[i].filter == EVFILT_WRITE) {
-                    reactor.handle_event(int(batch[i].ident), batch[i].filter);
-                }
-            }
-            if (listener_ready)
-                reactor.accept_available();
-            flush_completions();
-            reactor.expire_timed_out();
-        }
-    };
+
     const auto idle_trim_delay = std::chrono::milliseconds(options.idle_trim_ms);
+    const size_t max_samples = size_t(options.max_minutes) * 60 * sample_rate;
     if (!options.hotkeys || !raw_recorder) {
         const bool report_ax = static_cast<bool>(on_live_control);
-        EngineActor actor(engine, nullptr, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
-                          idle_trim_delay, std::move(wake), completion_wake, std::move(on_empty_pop), nullptr,
-                          std::move(live_output));
+        EngineActor actor(engine, nullptr, max_samples, options.voice_commands, idle_trim_delay, std::move(wake),
+                          completion_wake, std::move(on_empty_pop), nullptr, std::move(live_output));
         if (on_live_control) {
             auto mb = actor.mailbox();
             on_live_control([mb](bool cancel_req) {
@@ -1090,9 +1090,10 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
             on_sleep_control([mb] { mb->post(HotkeyRequest::system_sleep); });
         }
         Daemon daemon{engine, actor, nullptr, report_ax};
-        run_server(daemon);
+        run_reactor_loop(events_fd, listener.fd(), daemon, on_ready);
         return;
     }
+
     // Destroyed in reverse: tap stops calling mailbox, actor stops and joins, level callback clears before Hud closes.
     Hud hud;
     struct ClearLevel {
@@ -1109,9 +1110,8 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
         },
         &hud);
     auto modifier_release_wake = std::make_shared<WakeSignal>();
-    EngineActor actor(engine, &hud, size_t(options.max_minutes) * 60 * sample_rate, options.voice_commands,
-                      idle_trim_delay, std::move(wake), completion_wake, std::move(on_empty_pop),
-                      modifier_release_wake);
+    EngineActor actor(engine, &hud, max_samples, options.voice_commands, idle_trim_delay, std::move(wake),
+                      completion_wake, std::move(on_empty_pop), modifier_release_wake);
     hud.set_sleep_callback([mailbox = actor.mailbox()] { mailbox->post(HotkeyRequest::system_sleep); });
     Hotkeys hotkeys(
         [mailbox = actor.mailbox(), &engine](Hotkey key) {
@@ -1134,7 +1134,7 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
         std::thread server_thread([&] {
             (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             try {
-                run_server(daemon);
+                run_reactor_loop(events_fd, listener.fd(), daemon, on_ready);
             } catch (...) {
                 loop_error = std::current_exception();
             }

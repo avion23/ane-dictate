@@ -60,6 +60,12 @@ constexpr bool accepts_recovery_state(Recorder::CaptureState st) noexcept {
     return st == Recorder::CaptureState::running || st == Recorder::CaptureState::starting ||
            st == Recorder::CaptureState::recovering;
 }
+
+std::chrono::steady_clock::time_point steady_deadline_after(std::chrono::steady_clock::duration budget) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    constexpr auto max_tp = std::chrono::steady_clock::time_point::max();
+    return (now >= max_tp - budget) ? max_tp : (now + budget);
+}
 } // namespace
 
 void Recorder::Close::operator()(AudioQueueRef queue) const {
@@ -265,6 +271,13 @@ void Recorder::teardown_queue() {
     queue_.reset();
 }
 
+void Recorder::publish_stopped() noexcept {
+    state_.store(CaptureState::stopped, std::memory_order_seq_cst);
+    stopped_wake_.signal();
+    if (wake_)
+        wake_->signal();
+}
+
 void Recorder::start(SampleWindow::Mode mode) {
     CaptureState expected = CaptureState::stopped;
     if (!state_.compare_exchange_strong(expected, CaptureState::starting, std::memory_order_seq_cst))
@@ -290,10 +303,7 @@ void Recorder::start(SampleWindow::Mode mode) {
             teardown_queue();
             ring_.discard_all();
             (void)samples_.take_from(0);
-            state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-            stopped_wake_.signal();
-            if (wake_)
-                wake_->signal();
+            publish_stopped();
         } else {
             close();
         }
@@ -311,10 +321,7 @@ void Recorder::close() {
             if (state_.compare_exchange_weak(cur, CaptureState::stopping, std::memory_order_seq_cst)) {
                 ring_.discard_all();
                 (void)samples_.take_from(0);
-                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-                stopped_wake_.signal();
-                if (wake_)
-                    wake_->signal();
+                publish_stopped();
                 return;
             }
             break;
@@ -327,10 +334,7 @@ void Recorder::close() {
                 teardown_queue();
                 ring_.discard_all();
                 (void)samples_.take_from(0);
-                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-                stopped_wake_.signal();
-                if (wake_)
-                    wake_->signal();
+                publish_stopped();
                 return;
             }
             break;
@@ -376,10 +380,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
         filter_.reset(); // 20 ms linear fade-in eliminates click/pop on new ADC / Bluetooth HFP link
 
         if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
-            state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-            stopped_wake_.signal();
-            if (wake_)
-                wake_->signal();
+            publish_stopped();
             return Wake::stopped;
         }
         if (interrupted()) {
@@ -388,10 +389,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
             recovery_flags_.fetch_or(reasons ? reasons : route_default_device, std::memory_order_release);
             CaptureState rec = CaptureState::recovering;
             if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
-                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-                stopped_wake_.signal();
-                if (wake_)
-                    wake_->signal();
+                publish_stopped();
                 return Wake::stopped;
             }
             return Wake::interrupted;
@@ -403,10 +401,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
             CaptureState rec = CaptureState::recovering;
             if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
                 teardown_queue();
-                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-                stopped_wake_.signal();
-                if (wake_)
-                    wake_->signal();
+                publish_stopped();
                 return Wake::stopped;
             }
             transitioned_to_running = true;
@@ -425,10 +420,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
             }
             teardown_queue();
             if (state_.load(std::memory_order_seq_cst) != CaptureState::recovering) {
-                state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-                stopped_wake_.signal();
-                if (wake_)
-                    wake_->signal();
+                publish_stopped();
                 return Wake::stopped;
             }
             const auto now = std::chrono::steady_clock::now();
@@ -438,10 +430,7 @@ std::optional<Recorder::Wake> Recorder::recover_route(std::chrono::steady_clock:
                 recovery_flags_.fetch_or(reasons ? reasons : route_default_device, std::memory_order_release);
                 CaptureState rec = CaptureState::recovering;
                 if (!state_.compare_exchange_strong(rec, CaptureState::running, std::memory_order_seq_cst)) {
-                    state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-                    stopped_wake_.signal();
-                    if (wake_)
-                        wake_->signal();
+                    publish_stopped();
                     return Wake::stopped;
                 }
                 return Wake::timeout;
@@ -471,19 +460,13 @@ Recorder::Wake Recorder::wait_for(size_t until_sample, std::chrono::steady_clock
             constexpr auto min_rec_grace =
                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(route_recovery_grace);
             const auto rec_budget = budget >= std::chrono::seconds(1) ? std::max(budget, min_rec_grace) : budget;
-            auto rec_deadline = deadline;
-            if (!unbounded_deadline && rec_budget > std::chrono::steady_clock::duration::zero()) {
-                const auto now = std::chrono::steady_clock::now();
-                constexpr auto max_tp = std::chrono::steady_clock::time_point::max();
-                rec_deadline = (now >= max_tp - rec_budget) ? max_tp : (now + rec_budget);
-            }
+            const bool refresh_deadline =
+                !unbounded_deadline && rec_budget > std::chrono::steady_clock::duration::zero();
+            const auto rec_deadline = refresh_deadline ? steady_deadline_after(rec_budget) : deadline;
             if (const auto terminal = recover_route(rec_deadline, interrupted))
                 return *terminal;
-            if (!unbounded_deadline && rec_budget > std::chrono::steady_clock::duration::zero()) {
-                const auto now = std::chrono::steady_clock::now();
-                constexpr auto max_tp = std::chrono::steady_clock::time_point::max();
-                deadline = (now >= max_tp - rec_budget) ? max_tp : (now + rec_budget);
-            }
+            if (refresh_deadline)
+                deadline = steady_deadline_after(rec_budget);
             continue;
         }
         if (produced_.load(std::memory_order_seq_cst) >= until_sample)
@@ -557,10 +540,7 @@ Recorder::AudioSlice Recorder::stop_slice_from(size_t from) {
     const size_t end = samples_.end();
     AudioSlice slice{samples_.take_from(from), start, end};
     ring_.discard_all();
-    state_.store(CaptureState::stopped, std::memory_order_seq_cst);
-    stopped_wake_.signal();
-    if (wake_)
-        wake_->signal();
+    publish_stopped();
     return slice;
 }
 

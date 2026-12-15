@@ -142,6 +142,12 @@ class Hotkeys {
 
     static CGEventRef on_event(CGEventTapProxy, CGEventType type, CGEventRef event, void *self);
     CGEventRef handle(CGEventType type, CGEventRef event);
+    CFMachPortRef try_create_tap() noexcept;
+    void release_tap() noexcept;
+    void arm_access_observer();
+    void wait_until_trusted_or_tapped();
+    void acquire_tap_with_retry();
+    void run_attached_tap(CFRunLoopRef rl);
     void arm_fallback();
     void disarm_fallback(bool permanent);
     void run();
