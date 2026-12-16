@@ -224,14 +224,15 @@ resolve_developer_id_hash() {
     local want="$1"
     local listing
     listing="$(security find-identity -v -p codesigning 2>/dev/null)" || return 1
-    python3 - "${want}" <<<"${listing}" <<'PY'
+    python3 - "${want}" "${listing}" <<'PY'
 import re
 import sys
 
 want = sys.argv[1].strip()
+listing = sys.argv[2]
 line_re = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"(.*)$')
 unique = {}
-for line in sys.stdin:
+for line in listing.splitlines():
     m = line_re.match(line)
     if not m:
         continue
@@ -305,11 +306,11 @@ if [[ -n "${SIGN_BINARY}" ]]; then
         NOTARY_ZIP="${WORK_DIR}/$(basename "${REAL_BINARY}").zip"
         ditto -c -k --keepParent "${REAL_BINARY}" "${NOTARY_ZIP}"
         NOTARY_JSON="$(xcrun notarytool submit "${NOTARY_ZIP}" --keychain-profile "${NOTARY_PROFILE}" --wait --output-format json)"
-        python3 - <<<"${NOTARY_JSON}" <<'PY'
+        python3 - "${NOTARY_JSON}" <<'PY'
 import json
 import sys
 
-payload = json.load(sys.stdin)
+payload = json.loads(sys.argv[1])
 status = payload.get("status", "")
 submission_id = payload.get("id", "<unknown>")
 if status != "Accepted":

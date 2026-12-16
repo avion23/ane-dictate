@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mechanical enforcement of CODING_RULES.md invariants across src/, export/, python/, tools/, tests/, and scripts/."""
+"""Mechanical enforcement of CODING_RULES.md invariants across C++, Python, shell scripts, and git hooks."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ PYTHON_ROOT = REPO_ROOT / "python"
 TOOLS_ROOT = REPO_ROOT / "tools"
 TESTS_ROOT = REPO_ROOT / "tests"
 SCRIPTS_ROOT = REPO_ROOT / "scripts"
+GITHOOKS_ROOT = REPO_ROOT / ".githooks"
 BENCH_ROOT = REPO_ROOT / "bench"
 
 CPP_EXTENSIONS = frozenset({".hpp", ".h", ".cpp", ".mm", ".c", ".m"})
@@ -94,7 +95,12 @@ FFI_BANNED_CPP_HEADER_PATTERN = re.compile(
 FFI_BANNED_CPP_TOKENS = ("namespace ", "std::", "class ", "template<", "template <", "<vector>", "<string>")
 SILENT_FALLBACK_SHELL_PATTERN = re.compile(r"\|\|\s*(?:true\b|:)|;\s*true\b")
 STRICT_SHELL_HEADER_PATTERN = re.compile(r"^\s*set\s+-euo\s+pipefail\b", re.MULTILINE)
-_SHELL_TOKEN_RE = re.compile(r"""'(?:\\.|[^'])*'|"(?:\\.|[^"\\])*"|#[^\n]*""")
+_SHELL_TOKEN_RE = re.compile(r"""'(?:\\.|[^'])*'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&()]))#[^\n]*""")
+SIGPIPE_GREP_Q_SHELL_PATTERN = re.compile(
+    r"(?<!\|)\|(?:&|(?!\|))\s*(?:command\s+)?grep\b[^|;&]*?(?:\s-[A-Za-z]*q[A-Za-z]*\b|\s--(?:quiet|silent)\b)"
+)
+SIGPIPE_HEAD_SHELL_PATTERN = re.compile(r"(?<!\|)\|(?:&|(?!\|))\s*(?:command\s+)?head\b")
+STATIC_TMP_PATH_PATTERN = re.compile(r"(?<![A-Za-z0-9_./-])(?:/private)?/tmp/([^\s\"'`;|&<>()}]+)")
 
 # Rule 1 violation-identity baseline for file/namespace-scope mutable globals in src/:
 #   {(repo_relpath, symbol): "justification"}
@@ -671,15 +677,118 @@ def _strip_shell_strings_and_comment(line: str) -> str:
     return "".join(out)
 
 
+def _iter_shell_scripts() -> list[Path]:
+    """Return all tracked/present shell scripts under scripts/*.sh and .githooks/*."""
+    paths: list[Path] = []
+    if SCRIPTS_ROOT.is_dir():
+        paths.extend(sorted(SCRIPTS_ROOT.rglob("*.sh")))
+    if GITHOOKS_ROOT.is_dir():
+        paths.extend(
+            p
+            for p in sorted(GITHOOKS_ROOT.iterdir())
+            if p.is_file() and not p.name.startswith(".") and p.suffix in ("", ".sh")
+        )
+    return paths
+
+
+def _find_shellcheck_bin() -> Path:
+    found = shutil.which("shellcheck")
+    if found:
+        return Path(found)
+    brew_path = Path("/opt/homebrew/bin/shellcheck")
+    if brew_path.is_file():
+        return brew_path
+    raise AssertionError(
+        "shellcheck binary is required to enforce shell static gate (install via 'brew install shellcheck')"
+    )
+
+
+def _check_shell_syntax_and_lint(paths: list[Path], *, shellcheck_bin: Path | None = None) -> list[str]:
+    """Run `bash -n` and `shellcheck -s bash -S warning` on every provided shell script."""
+    if not paths:
+        return ["shell static gate: no shell scripts provided"]
+    sc_bin = shellcheck_bin or _find_shellcheck_bin()
+    violations: list[str] = []
+    for path in paths:
+        rel = path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path)
+        proc_bash = subprocess.run(
+            ["bash", "-n", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc_bash.returncode != 0:
+            detail = (proc_bash.stderr or proc_bash.stdout).strip()
+            violations.append(f"{rel}: bash -n syntax check failed:\n{detail}")
+    proc_sc = subprocess.run(
+        [str(sc_bin), "-s", "bash", "-S", "warning", *(str(p) for p in paths)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc_sc.returncode != 0:
+        detail = (proc_sc.stdout or proc_sc.stderr).strip()
+        violations.append(f"shellcheck -s bash -S warning failed:\n{detail}")
+    return violations
+
+
+def _find_static_tmp_paths(raw: str) -> list[str]:
+    """Return unisolated static /tmp/<name> literals on a single shell line (ignoring comments, mktemp, and vars)."""
+    segments: list[tuple[str, bool]] = []
+    pos = 0
+    for match in _SHELL_TOKEN_RE.finditer(raw):
+        tok = match.group(0)
+        if match.start() > pos:
+            segments.append((raw[pos : match.start()], True))
+        if tok.startswith("#"):
+            pos = len(raw)
+            break
+        segments.append((tok, not tok.startswith("'")))
+        pos = match.end()
+    if pos < len(raw):
+        segments.append((raw[pos:], True))
+
+    non_comment = "".join(seg for seg, _ in segments)
+    has_mktemp = bool(re.search(r"\bmktemp\b", non_comment))
+    hits: list[str] = []
+    for seg, expands_vars in segments:
+        for m in STATIC_TMP_PATH_PATTERN.finditer(seg):
+            suffix = m.group(1)
+            if "XXXXXX" in suffix or (has_mktemp and "XXX" in suffix):
+                continue
+            if expands_vars and "$" in suffix:
+                continue
+            hits.append(m.group(0))
+    return hits
+
+
 def _find_shell_violations(text: str, relpath: str) -> list[str]:
     violations: list[str] = []
-    if not STRICT_SHELL_HEADER_PATTERN.search(text):
+    has_strict = bool(STRICT_SHELL_HEADER_PATTERN.search(text))
+    if not has_strict:
         violations.append(f"{relpath}: missing required 'set -euo pipefail'")
     for lineno, raw in enumerate(text.splitlines(), start=1):
         cleaned = _strip_shell_strings_and_comment(raw)
         match = SILENT_FALLBACK_SHELL_PATTERN.search(cleaned)
         if match:
             violations.append(f"{relpath}:{lineno}: forbidden silent fallback '{match.group(0).strip()}'")
+        m_grep = SIGPIPE_GREP_Q_SHELL_PATTERN.search(cleaned)
+        if m_grep:
+            violations.append(
+                f"{relpath}:{lineno}: forbidden SIGPIPE-prone pipeline '{m_grep.group(0).strip()}' "
+                "under 'set -euo pipefail' (capture output to a variable and use <<<\"${VAR}\")"
+            )
+        m_head = SIGPIPE_HEAD_SHELL_PATTERN.search(cleaned)
+        if m_head:
+            violations.append(
+                f"{relpath}:{lineno}: forbidden SIGPIPE-prone pipeline '{m_head.group(0).strip()}' "
+                "under 'set -euo pipefail' (use awk 'NR <= N' or capture output first)"
+            )
+        for bad_tmp in _find_static_tmp_paths(raw):
+            violations.append(
+                f"{relpath}:{lineno}: forbidden unisolated static temp path '{bad_tmp}' "
+                "(use mktemp, \"${TMPDIR:-/tmp}\", or a worktree-hashed/PID-scoped path)"
+            )
     return violations
 
 
@@ -1478,6 +1587,18 @@ def test_scan_completeness_of_production_sources_and_fsms() -> None:
     scanned_scripts = {p.resolve() for p in sorted(SCRIPTS_ROOT.rglob("*.sh"))} if SCRIPTS_ROOT.is_dir() else set()
     violations.extend(_check_scan_completeness(req_scripts, scanned_scripts, "scripts/ shell"))
 
+    req_githooks = _git_tracked_files(REPO_ROOT, ".githooks", frozenset({"", ".sh"}))
+    scanned_githooks = (
+        {
+            p.resolve()
+            for p in sorted(GITHOOKS_ROOT.iterdir())
+            if p.is_file() and not p.name.startswith(".") and p.suffix in ("", ".sh")
+        }
+        if GITHOOKS_ROOT.is_dir()
+        else set()
+    )
+    violations.extend(_check_scan_completeness(req_githooks, scanned_githooks, ".githooks/ shell"))
+
     req_fsms = {p for p in req_src if _is_fsm_filename(p.name)}
     scanned_fsms = {p.resolve() for p in _discover_fsm_files(SRC_ROOT)}
     violations.extend(
@@ -1691,7 +1812,7 @@ def test_coding_rules_detectors() -> None:
     ratchet_hits = _check_mutable_global_ratchet(regressed_findings, baseline_demo)
     assert len(ratchet_hits) == 1 and "g_new" in ratchet_hits[0], ratchet_hits
 
-    # 7. Shell script strictness detector
+    # 7. Shell script strictness, SIGPIPE, /tmp/ hygiene, bash -n, and shellcheck detectors
     for bad_sh in (
         "#!/usr/bin/env bash\necho ok\n",
         "#!/usr/bin/env bash\n# set -euo pipefail\necho ok\n",
@@ -1699,18 +1820,68 @@ def test_coding_rules_detectors() -> None:
         "#!/usr/bin/env bash\nset -euo pipefail\ncmd || :\n",
         "#!/usr/bin/env bash\nset -euo pipefail\ncmd; true\n",
         "#!/usr/bin/env bash\nset -euo pipefail\nif foo; then\n  bar || true\nfi\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\nif [[ $# -gt 0 ]]; then bar || true; fi\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd | grep -q needle\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd | grep -Fq needle\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd | grep -iEq needle\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd | grep --quiet needle\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd |& grep -q needle\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd | head -n 5\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd | head -1\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd | head\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\ncmd |& head -c 16\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\nOUT=/tmp/ane-dictate.log\n",
+        '#!/usr/bin/env bash\nset -euo pipefail\nOUT="/tmp/ane-dictate.log"\n',
+        "#!/usr/bin/env bash\nset -euo pipefail\nOUT='/tmp/ane-dictate.log'\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\nOUT='/tmp/ane-${WORKTREE_HASH}.log'\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\necho hi >/private/tmp/out.txt\n",
     ):
         assert _find_shell_violations(bad_sh, "scripts/bad.sh"), f"shell detector missed:\n{bad_sh}"
     clean_sh = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        "# cmd || true is forbidden\n"
-        'echo "never write || true or ; true"\n'
+        "# cmd || true, cmd | grep -q, cmd | head, and /tmp/static.log are forbidden\n"
+        'echo "never write || true or ; true or | grep -q or | head"\n'
         "echo 'literal || : here'\n"
         "rc=0\n"
         "cmd || rc=$?\n"
+        'out="$(cmd)"\n'
+        'grep -Fq "needle" <<<"${out}"\n'
+        "cmd || grep -q needle file.txt\n"
+        "head -n 5 file.txt\n"
+        "cmd | awk 'NR <= 5'\n"
+        "git rev-parse HEAD\n"
+        'TMP_DIR="$(mktemp -d)"\n'
+        'TMP_TPL="$(mktemp -d /tmp/ane-dictate.XXXXXX)"\n'
+        "TMP_SQ=\"$(mktemp -d '/tmp/ane-dictate.XXXXXX')\"\n"
+        'BASE="${TMPDIR:-/tmp}"\n'
+        'SCOPED="/tmp/ane-dictate-${WORKTREE_HASH}/out.log"\n'
+        'PID_SCOPED="/tmp/ane-dictate-$$.log"\n'
+        "cp build/tmp/out dest\n"
     )
     assert not _find_shell_violations(clean_sh, "scripts/ok.sh"), _find_shell_violations(clean_sh, "scripts/ok.sh")
+
+    sc_bin = _find_shellcheck_bin()
+    assert sc_bin.is_file(), f"resolved shellcheck binary missing: {sc_bin}"
+    with tempfile.TemporaryDirectory() as td:
+        tmp_dir = Path(td)
+        ok_sh = tmp_dir / "ok.sh"
+        ok_sh.write_text('#!/usr/bin/env bash\nset -euo pipefail\necho "ok"\n', encoding="utf-8")
+        assert not _check_shell_syntax_and_lint([ok_sh], shellcheck_bin=sc_bin)
+
+        bad_syntax_sh = tmp_dir / "bad_syntax.sh"
+        bad_syntax_sh.write_text("#!/usr/bin/env bash\nset -euo pipefail\nif true; then\n", encoding="utf-8")
+        syntax_hits = _check_shell_syntax_and_lint([bad_syntax_sh], shellcheck_bin=sc_bin)
+        assert any("bash -n" in h for h in syntax_hits), syntax_hits
+
+        bad_sc_sh = tmp_dir / "bad_sc2261.sh"
+        bad_sc_sh.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            'val="hi"\npython3 - <<<"${val}" <<\'PY\'\nimport sys\nprint(sys.stdin.read())\nPY\n',
+            encoding="utf-8",
+        )
+        sc_hits = _check_shell_syntax_and_lint([bad_sc_sh], shellcheck_bin=sc_bin)
+        assert any("SC2261" in h for h in sc_hits), sc_hits
 
     # 8. Scan completeness detector (empty required, empty scanned, missing file, complete set)
     p1, p2 = Path("/fake/a.cpp"), Path("/fake/b.cpp")
@@ -2001,11 +2172,20 @@ def test_zero_fp32_ane_surface_calls_or_dead_f32_transpose() -> None:
 
 
 def test_zero_silent_or_true_in_shell_scripts() -> None:
+    shell_scripts = _iter_shell_scripts()
+    assert shell_scripts, "shell script file list is empty (expected scripts/*.sh and .githooks/*)"
     violations: list[str] = []
-    if SCRIPTS_ROOT.is_dir():
-        for path in sorted(SCRIPTS_ROOT.rglob("*.sh")):
-            violations.extend(_find_shell_violations(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
-    assert not violations, "Shell script strictness violated:\n" + "\n".join(violations)
+    for path in shell_scripts:
+        violations.extend(_find_shell_violations(_CACHE.raw(path), path.relative_to(REPO_ROOT).as_posix()))
+    assert not violations, "Shell script strictness / SIGPIPE / /tmp hygiene violated:\n" + "\n".join(violations)
+
+
+def test_shell_scripts_pass_bash_n_and_shellcheck() -> None:
+    """Enforces `bash -n` and `shellcheck -s bash -S warning` across all scripts/*.sh and .githooks/*."""
+    shell_scripts = _iter_shell_scripts()
+    assert shell_scripts, "shell script file list is empty (expected scripts/*.sh and .githooks/*)"
+    violations = _check_shell_syntax_and_lint(shell_scripts)
+    assert not violations, "Shell syntax / shellcheck static gate violated:\n" + "\n".join(violations)
 
 
 def _github_heading_slugs(markdown_text: str) -> set[str]:
@@ -2481,7 +2661,7 @@ def _discover_module_tests() -> list[object]:
 
 def main() -> int:
     checks = _discover_module_tests()
-    assert len(checks) >= 23, f"expected >= 23 coding rule tests, discovered {len(checks)}"
+    assert len(checks) >= 24, f"expected >= 24 coding rule tests, discovered {len(checks)}"
     for fn in checks:
         try:
             fn()
