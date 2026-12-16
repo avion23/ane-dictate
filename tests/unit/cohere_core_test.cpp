@@ -2941,10 +2941,123 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
     fs::remove_all(root);
 }
 
+void test_cohere_hotwords_and_replacements() {
+    using namespace dictate::cohere;
+    const auto cfg_json = parse_vocab_config(
+        R"JSON({"boost":3.5,"hotwords":["Silba",{"phrase":"CoreML","boost":4.2}],"replacements":{"core ml":"CoreML","z\u00fcrich":"Z\u00fcrich"}})JSON");
+    check(std::fabs(cfg_json.default_boost - 3.5f) < 1e-6f && cfg_json.hotwords.size() == 2 &&
+              cfg_json.replacements.size() == 2,
+          "hotword JSON: parses boost, string/object hotwords, and Unicode replacements");
+    const auto cfg_txt = parse_vocab_config("# comment\nSilba\t4.0\ncast relics => Kestrelix\n");
+    check(cfg_txt.hotwords.size() == 1 && std::fabs(cfg_txt.hotwords[0].boost - 4.0f) < 1e-6f &&
+              cfg_txt.replacements.size() == 1 && cfg_txt.replacements[0].replacement == "Kestrelix",
+          "hotword plain-text: parses tab boost and => replacement");
+
+    CohereDecoder dec{};
+    dec.vocab.enc_hidden = 16;
+    dec.vocab.dec_hidden = 16;
+    dec.vocab.dec_layers = 1;
+    dec.vocab.dec_q_heads = 2;
+    dec.vocab.dec_kv_heads = 1;
+    dec.vocab.dec_head_dim = 8;
+    dec.vocab.dec_ffn = 16;
+    dec.vocab.dec_vocab = 16;
+    dec.vocab.eos_id = 3;
+    dec.vocab.nospeech_id = 1;
+    dec.vocab.max_length = 16;
+    dec.vocab.control_ids = {
+        {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+        {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+        {"<|verbatim|>", 10}, {"<|en|>", 11},
+    };
+    dec.vocab.is_special.assign(16, 0);
+    for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+        dec.vocab.is_special[size_t(id)] = 1;
+    dec.vocab.decoded_bytes.assign(16, "x");
+    dec.vocab.decoded_bytes[0] = " ";
+    dec.vocab.decoded_bytes[2] = " Silva";
+    dec.vocab.decoded_bytes[6] = " Sil";
+    dec.vocab.decoded_bytes[12] = "va";
+    dec.vocab.decoded_bytes[13] = "ba";
+    dec.vocab.decoded_bytes[14] = " core";
+    dec.vocab.decoded_bytes[15] = " ml.";
+
+    const auto enc_silba = CohereHotwordTrie::encode_phrase("Silba", dec.vocab);
+    check(enc_silba.size() == 2 && enc_silba[0] == 6 && enc_silba[1] == 13,
+          "hotword BPE: encodes 'Silba' to [' Sil', 'ba']");
+
+    const auto zero_m8 = [](size_t rows, size_t cols) {
+        std::vector<float> buf(rows * cols, 0.f);
+        return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+    };
+    std::vector<float> lm(16 * 16, 0.f);
+    lm[2 * 16 + 0] = 2.0f;  // ' Silva': dot = 8.0 on axis 0
+    lm[2 * 16 + 2] = 2.0f;  // ' Silva' embed activates axis 2 -> EOS
+    lm[6 * 16 + 0] = 1.8f;  // ' Sil': dot = 7.2 on axis 0 (within 5.0 acoustic gate)
+    lm[6 * 16 + 1] = 2.0f;  // ' Sil' embed activates axis 1
+    lm[12 * 16 + 1] = 4.0f; // 'va' rival on axis 1
+    lm[13 * 16 + 1] = 3.5f; // 'ba' target on axis 1 (boosted past 'va')
+    lm[13 * 16 + 2] = 2.0f; // 'ba' embed activates axis 2 -> EOS
+    lm[3 * 16 + 2] = 20.0f;
+    dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+    dec.special_embeds.ids = {0, 1, 3, 4, 5, 7, 8, 9, 11};
+    dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 16, 0.f);
+    dec.special_embeds.vecs[2 * 16 + 2] = 20.0f; // EOS on axis 2
+    dec.special_embeds.vecs[8 * 16 + 0] = 1.0f;  // <|en|> -> axis 0
+    dec.final_norm.assign(16, 1.0f);
+    dec.rope_inv_freq.assign(4, 1.0f);
+
+    CohereDecoderLayer ly{};
+    ly.self_norm.assign(16, 1.0f);
+    ly.self_qkv = zero_m8(32, 16);
+    ly.self_o = zero_m8(16, 16);
+    ly.self_qn.assign(8, 1.0f);
+    ly.self_kn.assign(8, 1.0f);
+    ly.cross_norm.assign(16, 1.0f);
+    ly.cross_q = zero_m8(16, 16);
+    ly.cross_kv = zero_m8(32, 16);
+    ly.cross_o = zero_m8(16, 16);
+    ly.cross_qn.assign(8, 1.0f);
+    ly.cross_kn.assign(8, 1.0f);
+    ly.ffn_norm.assign(16, 1.0f);
+    ly.ffn_gu = zero_m8(32, 16);
+    ly.ffn_down = zero_m8(16, 16);
+    dec.layers.push_back(std::move(ly));
+
+    std::vector<float> enc_row(8 * 16, 0.f);
+    CohereDecoder::Scratch sc{};
+    const auto w_unbiased = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc);
+    check(w_unbiased.size() == 1 && w_unbiased[0].text == "Silva", "hotword baseline: decodes 'Silva' without trie");
+
+    CohereHotwordTrie trie(cfg_json, dec.vocab);
+    const auto w_biased =
+        dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc, nullptr, 0, 0, &trie);
+    check(w_biased.size() == 1 && w_biased[0].text == "Silba",
+          "hotword shallow fusion: biases acoustically plausible 'Sil' + 'ba' over 'Silva'");
+
+    const std::array<int, 1> wrong_draft = {2};
+    const auto w_spec = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc,
+                                   wrong_draft.data(), wrong_draft.size(), 0, &trie);
+    check(w_spec.size() == 1 && w_spec[0].text == "Silba",
+          "hotword speculative parity: draft verification rejects unboosted draft and matches greedy 'Silba'");
+
+    std::vector<dictate::Word> rep_words{
+        {"Use", 0, 1600, 0.95f, 0.9f},
+        {"\"core", 1600, 3200, 0.90f, 0.8f},
+        {"ML\",", 3200, 4800, 0.85f, 0.7f},
+        {"z\xC3\xBCrich!", 4800, 6400, 0.92f, 0.8f},
+    };
+    trie.apply_replacements(rep_words);
+    check(rep_words.size() == 3 && rep_words[1].text == "\"CoreML\"," && rep_words[1].start_sample == 1600 &&
+              rep_words[1].end_sample == 4800 && rep_words[2].text == "Z\xC3\xBCrich!",
+          "hotword replacements: multi-word & Unicode case-insensitive replacement preserves edge punctuation");
+}
+
 } // namespace
 
 int main() try {
     test_vocab_and_prompt();
+    test_cohere_hotwords_and_replacements();
     test_dequantize_row_and_special_embed();
     test_decoder_memory_amplification_and_zero_alloc_scratch();
     test_decoder_bounds_rep_cjk_nan_and_validation();

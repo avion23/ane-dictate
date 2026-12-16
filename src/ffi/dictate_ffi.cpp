@@ -8,6 +8,7 @@
 #include "core/sample_window.hpp"
 #include "core/spsc_queue.hpp"
 #include "core/stream.hpp"
+#include "core/transcript.hpp"
 #include "core/types.hpp"
 #include "core/voice_commands.hpp"
 
@@ -1298,8 +1299,9 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             (void)engine->audio_ring.drain(engine->audio);
         engine->apply_pending_segment_reset(/*allow_while_stopping=*/was_streaming);
         const double audio_sec = double(engine->audio.end()) / double(audio::sample_rate);
+        const size_t offset_before = engine->stream.offset();
         // take_from() transfers the window without re-reserving while idle (start_stream() reserves again).
-        const std::vector<float> tail = engine->audio.take_from(engine->stream.offset());
+        const std::vector<float> tail = engine->audio.take_from(offset_before);
         engine->audio_ring.discard_all();
 
         const std::vector<Word> cached_words = engine->stream.last_hypothesis();
@@ -1315,6 +1317,18 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             } else {
                 const auto &src = step.words.empty() ? cached_words : step.words;
                 engine->append_committed(step.text(), src);
+            }
+            // Zero-cost single-window full-context reconciliation: when the entire session stayed within one untrimmed
+            // window (offset_before == 0, <= ~8.4 s), the whole-window hypothesis (step.words, or cached_words when no
+            // unheard audio arrived after the last live evaluation) saw 100% bidirectional context, upgrading any early
+            // partial-context live commit ('principle' -> 'principles,') to full batch accuracy.
+            const auto &full_words = !step.words.empty() ? step.words : cached_words;
+            if (offset_before == 0 && !full_words.empty() && full_words.front().end_sample > 0 &&
+                full_words.size() + 1 >= engine->session_committed_confs.size()) {
+                engine->session_committed = join_words(full_words);
+                engine->session_committed_confs.resize(full_words.size());
+                for (size_t i = 0; i < full_words.size(); ++i)
+                    engine->session_committed_confs[i] = std::clamp(full_words[i].confidence, 0.f, 1.f);
             }
         } catch (const std::exception &e) {
             err_msg = e.what();

@@ -214,15 +214,79 @@ struct CohereVocab {
     int max_length = 512;
 
     std::unordered_map<std::string, int> control_ids;
-    std::vector<uint8_t> is_special;  // [dec_vocab], 1 if special token
-    PackedStringTable raw_pieces;     // transient validation table (freed after load_cohere_vocab)
-    PackedStringTable decoded_bytes;  // [dec_vocab], contiguous UTF-8 byte arena (<0xNN> -> raw byte, U+2581 -> ' ')
+    std::vector<uint8_t> is_special;         // [dec_vocab], 1 if special token
+    std::array<int, 256> byte_fallback_ids;  // token ID of <0xNN> byte piece, or -1
+    PackedStringTable raw_pieces;            // transient validation table (freed after load_cohere_vocab)
+    PackedStringTable decoded_bytes;         // [dec_vocab], contiguous UTF-8 byte arena (<0xNN> -> raw byte, U+2581 -> ' ')
+
+    CohereVocab() { byte_fallback_ids.fill(-1); }
 
     // Builds the deterministic 6-token CohereAsrV2Processor prompt prefix.
     std::array<int, 6> build_prompt(Language language, bool clean = true, bool punctuate = true) const;
 };
 
 CohereVocab load_cohere_vocab(const std::string &json_path);
+
+struct HotwordEntry {
+    std::string phrase;
+    float boost = 0.f; // <= 0 uses VocabConfig::default_boost
+};
+
+struct ReplacementRule {
+    std::vector<std::string> pattern;
+    std::string replacement;
+};
+
+struct VocabConfig {
+    float default_boost = 3.0f;
+    std::vector<HotwordEntry> hotwords;
+    std::vector<ReplacementRule> replacements;
+
+    bool empty() const noexcept { return hotwords.empty() && replacements.empty(); }
+};
+
+VocabConfig parse_vocab_config(std::string_view content, std::string_view origin = "vocab");
+VocabConfig load_vocab_config(const std::string &path);
+
+// Aho-Corasick token-level shallow-fusion hotword trie + Unicode spoken->canonical phrase replacement table.
+class CohereHotwordTrie {
+  public:
+    struct Boost {
+        int token_id = 0;
+        float delta = 0.f;
+    };
+
+    CohereHotwordTrie() = default;
+    CohereHotwordTrie(const VocabConfig &cfg, const CohereVocab &vocab);
+
+    bool empty() const noexcept { return nodes_.size() <= 1 && replacements_.empty(); }
+    bool has_trie() const noexcept { return nodes_.size() > 1; }
+    size_t pattern_count() const noexcept { return pattern_count_; }
+    size_t replacement_count() const noexcept { return replacements_.size(); }
+
+    size_t collect_boosts(int state, Boost *out, size_t cap) const noexcept;
+    int advance(int state, int token_id) const noexcept;
+    void apply_replacements(std::vector<Word> &words) const;
+
+    static std::vector<int> encode_phrase(std::string_view phrase, const CohereVocab &vocab);
+
+  private:
+    struct Edge {
+        int token_id = 0;
+        int next_state = 0;
+    };
+    struct Node {
+        std::vector<Edge> edges;
+        int fail = 0;
+        float step_boost = 0.f;
+        uint16_t depth = 0;
+        bool terminal = false;
+    };
+
+    std::vector<Node> nodes_;
+    std::vector<ReplacementRule> replacements_;
+    size_t pattern_count_ = 0;
+};
 
 struct CohereMelScratch {
     std::vector<float> padded;
@@ -362,7 +426,8 @@ class CohereDecoder {
     // prefix), verifies the draft causally in a single batched Matrix8 gemm8 pass with bit-identical greedy output.
     std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                              bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids = nullptr,
-                             size_t draft_count = 0, size_t active_samples = 0) const;
+                             size_t draft_count = 0, size_t active_samples = 0,
+                             const CohereHotwordTrie *hotwords = nullptr) const;
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
@@ -384,6 +449,7 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
 
 class CohereBackend : public Transcriber {
   public:
+    void set_vocab(const std::string &vocab_path) override;
     void set_active_languages(LanguageMask mask) final;
     void set_clean_mode(bool clean) final { clean_mode_ = clean; }
     void trim_idle_scratch() override;
@@ -445,6 +511,7 @@ class CohereBackend : public Transcriber {
     CohereSubsampling::Scratch sub_scratch_;
     CohereDecoder::Scratch dec_scratch_;
     PrefixDraftCache draft_cache_{};
+    CohereHotwordTrie hotwords_{};
     LanguageMask active_languages_ = LanguageMask::all_supported();
     bool clean_mode_ = true;
     size_t lanes_ = 1;

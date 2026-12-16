@@ -1524,6 +1524,57 @@ int main() {
     test_atomic_segment_reset_audio_conservation_and_exception_safety();
     test_idle_scratch_reclaim_ffi();
     test_ffi_confidence_attribution_and_future_cursor_reset_guard();
+    {
+        class ReconcilingMockTranscriber final : public dictate::Transcriber {
+          public:
+            const char *encoder_device() const override { return "RecMock"; }
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+            std::vector<dictate::Word> transcribe_words(const float *, size_t n, dictate::Language) override {
+                constexpr size_t kPad = dictate::sample_rate * 240 / 1000;
+                const size_t len = n > kPad ? (n - kPad) : n;
+                if (len < 20000) {
+                    return {
+                        {"first", 1600, 6400, 0.92f, 0.8f},
+                        {"principle", 6400, 12800, 0.61f, 0.2f},
+                        {"every", 12800, 16000, 0.90f, 0.7f},
+                    };
+                }
+                return {
+                    {"first", 1600, 6400, 0.97f, 0.9f},
+                    {"principles,", 6400, 12800, 0.96f, 0.9f},
+                    {"every", 12800, 16000, 0.95f, 0.9f},
+                    {"boundary.", 16000, 22400, 0.98f, 0.9f},
+                };
+            }
+        };
+        auto tr = std::make_unique<ReconcilingMockTranscriber>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for stop reconcile");
+        std::vector<float> chunk(1280);
+        for (size_t i = 0; i < chunk.size(); ++i)
+            chunk[i] = (i & 1u) ? 0.2f : -0.2f;
+        for (size_t t = 0; t < 15; ++t) {
+            dictate_engine_push_audio(eng, chunk.data(), chunk.size(), 0.2f);
+            dictate_poll_snapshot_c snap{};
+            dictate_engine_poll_stream(eng, &snap);
+            dictate_poll_snapshot_free(&snap);
+        }
+        for (size_t t = 0; t < 5; ++t)
+            dictate_engine_push_audio(eng, chunk.data(), chunk.size(), 0.2f);
+        dictate_poll_snapshot_c fin{};
+        dictate_engine_stop_stream(eng, &fin);
+        check(fin.committed_text &&
+                  std::strcmp(fin.committed_text, "first principles, every boundary.") == 0 &&
+                  fin.committed_confidence_count == 4u &&
+                  std::fabs(fin.committed_confidences[1] - 0.96f) < 1e-5f,
+              "stop_stream reconciles single-window partial commit to full-context words + confidences");
+        dictate_poll_snapshot_free(&fin);
+        dictate_engine_destroy(eng);
+    }
     test_ffi_stream_dropped_samples_propagation();
     test_ffi_concurrent_push_boundary_fence_stress();
     if (failures == 0)

@@ -390,9 +390,14 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             const float margin = std::max(tail_a[i].margin, head_b[j].margin);
             const bool prefer_a = midpoint(tail_a[i]) <= seam;
             Word chosen = prefer_a ? std::move(tail_a[i]) : head_b[j];
-            // A chunk cut through speech induces spurious terminal punctuation on tail_a's final word and spurious
-            // sentence-initial capitalization on head_b's first word; prefer the interior hearing's orthography.
-            if (prefer_a && i + 1 == m && j + 1 < n && ends_with_sentence_terminator(chosen.text) &&
+            // A chunk cut through speech induces spurious terminal punctuation on tail_a's final/seam-crossing word
+            // and spurious sentence-initial capitalization on head_b's first word; prefer the interior hearing's
+            // orthography whenever head_b continues in lowercase across the seam.
+            const bool a_at_seam_edge =
+                (i + 1 == m) ||
+                (j + 1 < n && midpoint(tail_a[i + 1]) > seam && !head_b[j + 1].text.empty() &&
+                 head_b[j + 1].text.front() >= 'a' && head_b[j + 1].text.front() <= 'z');
+            if (prefer_a && a_at_seam_edge && j + 1 < n && ends_with_sentence_terminator(chosen.text) &&
                 !ends_with_sentence_terminator(head_b[j].text) && !starts_ascii_upper(head_b[j].text)) {
                 chosen.text = head_b[j].text;
             } else if (!prefer_a && j == 0 && i > 0 && starts_ascii_upper(chosen.text) &&

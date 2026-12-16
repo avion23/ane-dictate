@@ -925,6 +925,22 @@ int main() {
         stitch_piece(echo_seam, p2, 310080, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
         check(join_words(p1) == "scelta di negozi." && join_words(p2) == "Si",
               "overlap_start release-tail echo: drops duplicate when earlier piece heard empty overlap window");
+
+        // (4) Seam-crossing spurious period when tail_a has trailing words past seam ('all.' -> 'all' before 'and').
+        std::vector<Word> seam_dot_a{
+            {"after", 70000, 74000, 0.95f, 0.9f},
+            {"all.", 74000, 78000, 0.92f, 0.8f},
+            {"And", 81000, 85000, 0.70f, 0.4f},
+        };
+        const std::vector<Word> seam_dot_b{
+            {"after", 70000, 74000, 0.95f, 0.9f},
+            {"all", 74000, 78000, 0.96f, 0.9f},
+            {"and", 81000, 85000, 0.97f, 0.9f},
+            {"can", 85000, 89000, 0.98f, 0.9f},
+        };
+        merge_overlap_words(seam_dot_a, seam_dot_b, 72000, 88000);
+        check(join_words(seam_dot_a) == "after all and can",
+              "seam-crossing spurious period: drops tail_a period when head_b continues lowercase across seam");
     }
 
     if (failures)

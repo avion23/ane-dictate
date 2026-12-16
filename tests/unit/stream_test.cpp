@@ -2897,6 +2897,76 @@ int main() {
         expect(typed, "", "cold uncertain onset: 0 hallucinated words typed across entire breath + stop lifecycle");
     }
 
+    {
+        // iPhone near-field quiet-dropoff, right-edge end_sample shrinkage, noisy trailing syllable, and post-settle
+        // sentence-initial capitalization regressions:
+        const size_t sr = stream_rate;
+
+        // (1) Quiet-voice mid-sentence dropoff (-16 dBFS -> -34 dBFS syllable-modulated speech over -56 dBFS room):
+        //     sustained_ac_level() must NOT mistake syllable-modulated -34 dBFS speech for ambient noise.
+        {
+            uint32_t seed = 424242u;
+            std::vector<float> audio(sr * 5, 0.f);
+            for (float &x : audio) {
+                seed = seed * 1664525u + 1013904223u;
+                x = 0.0012f * 1.7320508f * (float(seed >> 8) / 8388608.f - 1.f);
+            }
+            for (size_t i = sr * 2 / 10; i < sr * 14 / 10; ++i)
+                audio[i] += 0.22f * std::sin(2.0f * 3.1415926f * 310.0f * float(i) / float(sr));
+            for (size_t i = sr * 17 / 10; i < sr * 38 / 10; ++i) {
+                const bool voiced_syllable = ((i / (sr * 9 / 100)) % 2) == 0;
+                const float amp = voiced_syllable ? 0.034f : 0.003f;
+                audio[i] += amp * std::sin(2.0f * 3.1415926f * 330.0f * float(i) / float(sr));
+            }
+            LiveStream ls;
+            std::string settled;
+            const std::vector<Word> first_clause{
+                {"First", sr * 2 / 10, sr * 8 / 10, 0.96f, 0.90f},
+                {"principle", sr * 8 / 10, sr * 14 / 10, 0.96f, 0.90f},
+            };
+            for (size_t len = sr * 15 / 10; len <= sr * 26 / 10; len += sr * 16 / 100) {
+                const auto plan = ls.plan_tick(audio.data(), len, settled);
+                expect(settled, "", "quiet dropoff syllables: never settles mid-sentence on -34 dBFS syllables");
+                expect(ls.phase() == LiveStream::Phase::speech ? "speech" : "other", "speech",
+                       "quiet dropoff syllables: stays in Phase::speech across -34 dBFS continuation");
+                (void)ls.apply_words(audio.data(), len, first_clause, plan.hold_words);
+            }
+        }
+
+        // (2) Right-edge end_sample shrinkage (replays reverb_rt60_450ms/ls_03 'really' -> 'Greek'):
+        {
+            Agreement st;
+            const std::vector<Word> tick1{
+                {"was", 40000, 44800, 0.95f},
+                {"a", 44800, 46400, 0.95f},
+                {"really", 46400, 54400, 0.95f},
+                {"great", 54400, 58000, 0.95f},
+            };
+            (void)commit(st, tick1, 1, 2);
+            expect(commit(st, tick1, 1, 2), "was a really", "shrinkage setup: commits 'was a really' at 54400");
+            const std::vector<Word> tick2{
+                {"was", 40000, 44800, 0.95f},
+                {"a", 44800, 46400, 0.95f},
+                {"really", 46400, 52800, 0.95f},
+                {"Greek", 52800, 54400, 0.95f},
+                {"philosopher.", 54400, 62000, 0.95f},
+            };
+            (void)commit(st, tick2, 0, 2);
+            expect(commit(st, tick2, 0, 2), " Greek philosopher.",
+                   "right-edge shrinkage: 'Greek' inside [new_anchor_end, old_frontier] is preserved, never deleted");
+        }
+
+        // (3) Post-settle sentence-initial capitalization ('right.' settled, model later hears 'right, while'):
+        {
+            Agreement st;
+            (void)commit(st, "That feels right.", true);
+            expect(commit(st, "That feels right.", true), "That feels right.", "post-settle cap: settled sentence 1");
+            (void)commit(st, "That feels right, while the rest", true);
+            expect(commit(st, "That feels right, while the rest", true), " While the rest",
+                   "post-settle cap: capitalizes 'while' after already-typed period when model revised '.' to ','");
+        }
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");

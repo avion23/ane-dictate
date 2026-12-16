@@ -740,10 +740,13 @@ struct DecodeSession {
     size_t ffn_blocks = simd::act_blocks(size_t(d_ffn));
     size_t max_pf_blocks = std::max({dec_blocks, cq_blocks, ffn_blocks});
 
+    const CohereHotwordTrie *hotwords = nullptr;
+    int hw_state = 0;
+
     DecodeSession(const CohereDecoder &d, simd::LaneTeam &t, CohereDecoder::Scratch &s, int vt, int act_f, int plen,
-                  int mgen, bool clean) noexcept
+                  int mgen, bool clean, const CohereHotwordTrie *hw = nullptr) noexcept
         : dec(d), team(t), sc(s), valid_t(vt), active_frames(act_f), prompt_len(plen), max_gen(mgen),
-          clean_mode(clean) {}
+          clean_mode(clean), hotwords(hw) {}
 
     void reserve_scratch(int pf_cap, int verif_cap) {
         // Size scratch deterministically from valid_t (never draft_count) so repeated decode() calls with
@@ -965,22 +968,47 @@ struct DecodeSession {
         return p_null >= p1 || (active_frames <= 5 && p1 < 0.35f && p_null >= 0.15f);
     }
 
-    // Applies exact FP32 special-token logit overrides, selects greedy argmax, and returns true on terminal stop.
+    // Applies exact FP32 special-token logit overrides, optional acoustically gated Aho-Corasick hotword shallow
+    // fusion, selects greedy argmax, and returns true on terminal stop.
     bool commit_step(float *logits_row, const float *norm_row) {
         for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
             const int tid = int(dec.special_embeds.ids[i]);
             if (tid < n_vocab && std::isfinite(logits_row[size_t(tid)]))
                 logits_row[size_t(tid)] = dot_neon(norm_row, dec.special_embeds.vecs.data() + i * size_t(d_dec), d_dec);
         }
-        const LogitSummary ls = summarize_logits_neon(logits_row, n_vocab);
+        LogitSummary ls = summarize_logits_neon(logits_row, n_vocab);
         if (!std::isfinite(ls.best_logit))
             throw std::runtime_error("cohere: non-finite decoder logits");
         if (ls.best_id == dec.vocab.eos_id || ls.best_id == dec.vocab.nospeech_id)
             return true;
 
-        const float p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
+        float p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
         if (sc.gen_ids.empty() && step0_null_dominates(logits_row, ls, p1))
             return true;
+
+        if (hotwords && hotwords->has_trie()) {
+            std::array<CohereHotwordTrie::Boost, 64> boosts{};
+            const size_t nb = hotwords->collect_boosts(hw_state, boosts.data(), boosts.size());
+            const float gate_margin = hw_state == 0 ? 5.0f : 8.0f;
+            const float floor_logit = ls.best_logit - gate_margin;
+            bool modified = false;
+            for (size_t b = 0; b < nb; ++b) {
+                const int tid = boosts[b].token_id;
+                if (tid >= 0 && tid < n_vocab && !dec.vocab.is_special[size_t(tid)] &&
+                    logits_row[size_t(tid)] >= floor_logit) {
+                    logits_row[size_t(tid)] += boosts[b].delta;
+                    modified = true;
+                }
+            }
+            if (modified) {
+                ls = summarize_logits_neon(logits_row, n_vocab);
+                if (ls.best_id == dec.vocab.eos_id || ls.best_id == dec.vocab.nospeech_id)
+                    return true;
+                p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
+            }
+            hw_state = hotwords->advance(hw_state, ls.best_id);
+        }
+
         const float p2 = ls.z_sum > 0.0 ? float(double(std::exp(ls.second_logit - ls.best_logit)) / ls.z_sum) : 0.f;
         sc.gen_ids.push_back(ls.best_id);
         sc.gen_probs.push_back(std::clamp(p1, 0.f, 1.f));
@@ -1538,12 +1566,458 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
         if (sid >= 0 && sid < voc.dec_vocab)
             voc.is_special[size_t(sid)] = 1;
     }
+    voc.byte_fallback_ids.fill(-1);
     voc.decoded_bytes.reserve(voc.raw_pieces.size(), voc.raw_pieces.arena_bytes());
-    for (size_t i = 0; i < voc.raw_pieces.size(); ++i)
-        voc.decoded_bytes.push_back(decode_vocab_piece(voc.raw_pieces.view(i)));
+    for (size_t i = 0; i < voc.raw_pieces.size(); ++i) {
+        const std::string_view raw_p = voc.raw_pieces.view(i);
+        if (const int hb = parse_hex_byte(raw_p); hb >= 0)
+            voc.byte_fallback_ids[size_t(hb)] = static_cast<int>(i);
+        voc.decoded_bytes.push_back(decode_vocab_piece(raw_p));
+    }
     voc.raw_pieces.clear();
     (void)voc.build_prompt(Language::detect, true, true);
     return voc;
+}
+
+namespace {
+
+constexpr std::string_view trim_ascii_ws(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+        s.remove_suffix(1);
+    return s;
+}
+
+void add_replacement_entry(VocabConfig &cfg, std::string_view spoken, std::string_view canonical) {
+    const std::string_view rhs = trim_ascii_ws(canonical);
+    auto pat = split_words(spoken);
+    for (auto &tok : pat) {
+        const std::string_view st = detail::stem(tok);
+        if (!st.empty())
+            tok.assign(st);
+    }
+    pat.erase(std::remove_if(pat.begin(), pat.end(), [](const std::string &w) { return w.empty(); }), pat.end());
+    if (!pat.empty() && !rhs.empty())
+        cfg.replacements.push_back(ReplacementRule{std::move(pat), std::string(rhs)});
+}
+
+void add_hotword_entry(VocabConfig &cfg, std::string_view phrase, float boost) {
+    const std::string_view clean = trim_ascii_ws(phrase);
+    if (clean.empty())
+        return;
+    if (!std::isfinite(boost) || boost < 0.f || boost > 20.f)
+        throw std::runtime_error("cohere: hotword boost must be finite in [0, 20]");
+    cfg.hotwords.push_back(HotwordEntry{std::string(clean), boost});
+}
+
+} // namespace
+
+VocabConfig parse_vocab_config(std::string_view content, std::string_view origin) {
+    VocabConfig cfg{};
+    const std::string_view trimmed = trim_ascii_ws(content);
+    if (trimmed.empty())
+        return cfg;
+
+    if (trimmed.front() == '{') {
+        JsonReader r(trimmed, origin);
+        r.for_each_member([&](std::string_view key) {
+            if (key == "boost") {
+                const float b = float(r.read_double());
+                if (!std::isfinite(b) || b <= 0.f || b > 20.f)
+                    throw std::runtime_error(std::string(origin) + ": root boost must be finite in (0, 20]");
+                cfg.default_boost = b;
+            } else if (key == "hotwords") {
+                r.for_each_element([&] {
+                    if (r.peek() == '{') {
+                        std::string phrase;
+                        float boost = 0.f;
+                        r.for_each_member([&](std::string_view hkey) {
+                            if (hkey == "phrase" || hkey == "word" || hkey == "term")
+                                phrase = r.read_string();
+                            else if (hkey == "boost")
+                                boost = float(r.read_double());
+                            else
+                                r.skip_value();
+                        });
+                        add_hotword_entry(cfg, phrase, boost);
+                    } else {
+                        add_hotword_entry(cfg, r.read_string(), 0.f);
+                    }
+                });
+            } else if (key == "replacements") {
+                r.for_each_member([&](std::string spoken) {
+                    const std::string canonical = r.read_string();
+                    add_replacement_entry(cfg, spoken, canonical);
+                });
+            } else {
+                r.skip_value();
+            }
+        });
+        r.expect_eof();
+        return cfg;
+    }
+
+    size_t pos = 0;
+    while (pos < content.size()) {
+        const size_t eol = std::min(content.find('\n', pos), content.size());
+        std::string_view line = trim_ascii_ws(content.substr(pos, eol - pos));
+        pos = eol < content.size() ? (eol + 1) : content.size();
+        if (line.empty() || line.front() == '#')
+            continue;
+        if (const size_t arrow = line.find("=>"); arrow != std::string_view::npos) {
+            add_replacement_entry(cfg, line.substr(0, arrow), line.substr(arrow + 2));
+            continue;
+        }
+        if (const size_t tab = line.rfind('\t'); tab != std::string_view::npos) {
+            const std::string_view rhs = trim_ascii_ws(line.substr(tab + 1));
+            if (!rhs.empty() && ((rhs.front() >= '0' && rhs.front() <= '9') || rhs.front() == '.')) {
+                JsonReader num_reader(rhs, origin);
+                const float b = float(num_reader.read_double());
+                if (num_reader.at_end()) {
+                    add_hotword_entry(cfg, line.substr(0, tab), b);
+                    continue;
+                }
+            }
+        }
+        add_hotword_entry(cfg, line, 0.f);
+    }
+    return cfg;
+}
+
+VocabConfig load_vocab_config(const std::string &path) {
+    if (path.empty())
+        return {};
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in)
+        throw std::runtime_error("cohere: cannot open vocabulary file " + path);
+    const std::streampos end_pos = in.tellg();
+    if (end_pos < 0)
+        throw std::runtime_error("cohere: failed to stat vocabulary file " + path);
+    if (end_pos > std::streampos(4 * 1024 * 1024))
+        throw std::runtime_error("cohere: vocabulary file exceeds 4 MiB limit: " + path);
+    std::string raw(static_cast<size_t>(end_pos), char(0));
+    in.seekg(0, std::ios::beg);
+    if (!raw.empty() && !in.read(raw.data(), static_cast<std::streamsize>(raw.size())))
+        throw std::runtime_error("cohere: failed to read vocabulary file " + path);
+    return parse_vocab_config(raw, path);
+}
+
+std::vector<int> CohereHotwordTrie::encode_phrase(std::string_view phrase, const CohereVocab &vocab) {
+    const auto words = split_words(phrase);
+    if (words.empty() || vocab.dec_vocab <= 0 || int(vocab.decoded_bytes.size()) < vocab.dec_vocab)
+        return {};
+    std::string normalized;
+    for (const auto &w : words) {
+        const std::string_view clean = trim_ascii_ws(w);
+        if (!clean.empty()) {
+            normalized.push_back(' ');
+            normalized.append(clean);
+        }
+    }
+    if (normalized.empty())
+        return {};
+
+    std::unordered_map<std::string_view, int> piece_to_id;
+    piece_to_id.reserve(size_t(vocab.dec_vocab));
+    size_t max_piece_bytes = 1;
+    for (int id = 0; id < vocab.dec_vocab; ++id) {
+        if (id < int(vocab.is_special.size()) && vocab.is_special[size_t(id)])
+            continue;
+        const std::string_view db = vocab.decoded_bytes[size_t(id)];
+        if (db.empty())
+            continue;
+        const bool is_hex_fb = (db.size() == 1 && vocab.byte_fallback_ids[static_cast<uint8_t>(db[0])] == id);
+        if (is_hex_fb)
+            continue;
+        max_piece_bytes = std::max(max_piece_bytes, db.size());
+        if (auto it = piece_to_id.find(db); it == piece_to_id.end())
+            piece_to_id.emplace(db, id);
+    }
+
+    const auto single_byte_id = [&](uint8_t b) noexcept -> int {
+        const char ch = static_cast<char>(b);
+        if (auto it = piece_to_id.find(std::string_view(&ch, 1)); it != piece_to_id.end())
+            return it->second;
+        return vocab.byte_fallback_ids[b];
+    };
+
+    if (auto it = piece_to_id.find(normalized); it != piece_to_id.end())
+        return {it->second};
+
+    std::vector<std::pair<size_t, size_t>> spans;
+    spans.reserve(normalized.size());
+    for (size_t at = 0; at < normalized.size();) {
+        const size_t n = std::max<size_t>(1u, utf8_seq_len(normalized, at));
+        const std::string_view cp_sv(normalized.data() + at, n);
+        if (n == 1u || piece_to_id.find(cp_sv) != piece_to_id.end()) {
+            spans.emplace_back(at, n);
+        } else {
+            for (size_t k = 0; k < n; ++k)
+                spans.emplace_back(at + k, 1u);
+        }
+        at += n;
+    }
+
+    while (spans.size() >= 2) {
+        int best_id = std::numeric_limits<int>::max();
+        size_t best_idx = spans.size();
+        for (size_t i = 0; i + 1 < spans.size(); ++i) {
+            const std::string_view merged(normalized.data() + spans[i].first, spans[i].second + spans[i + 1].second);
+            if (auto it = piece_to_id.find(merged); it != piece_to_id.end() && it->second < best_id) {
+                best_id = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx >= spans.size())
+            break;
+        spans[best_idx].second += spans[best_idx + 1].second;
+        spans.erase(spans.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+    }
+
+    std::vector<int> ids;
+    ids.reserve(spans.size());
+    bool all_ok = true;
+    for (const auto &[off, len] : spans) {
+        const std::string_view sv(normalized.data() + off, len);
+        if (auto it = piece_to_id.find(sv); it != piece_to_id.end()) {
+            ids.push_back(it->second);
+        } else if (len == 1u) {
+            const int bid = single_byte_id(static_cast<uint8_t>(sv[0]));
+            if (bid >= 0)
+                ids.push_back(bid);
+            else
+                all_ok = false;
+        } else {
+            all_ok = false;
+        }
+    }
+    if (all_ok && !ids.empty() && ids.size() < normalized.size())
+        return ids;
+
+    std::vector<int> greedy;
+    greedy.reserve(spans.size());
+    for (size_t at = 0; at < normalized.size();) {
+        int matched_id = -1;
+        size_t matched_len = 0;
+        const size_t cap = std::min(max_piece_bytes, normalized.size() - at);
+        for (size_t len = cap; len >= 1; --len) {
+            const std::string_view cand(normalized.data() + at, len);
+            if (auto it = piece_to_id.find(cand); it != piece_to_id.end()) {
+                matched_id = it->second;
+                matched_len = len;
+                break;
+            }
+        }
+        if (matched_id < 0) {
+            matched_id = single_byte_id(static_cast<uint8_t>(normalized[at]));
+            matched_len = 1;
+        }
+        if (matched_id < 0)
+            return all_ok ? ids : std::vector<int>{};
+        greedy.push_back(matched_id);
+        at += matched_len;
+    }
+    if (!all_ok || (!greedy.empty() && greedy.size() < ids.size()))
+        return greedy;
+    return ids;
+}
+
+CohereHotwordTrie::CohereHotwordTrie(const VocabConfig &cfg, const CohereVocab &vocab) {
+    nodes_.emplace_back();
+    replacements_ = cfg.replacements;
+    std::stable_sort(replacements_.begin(), replacements_.end(),
+                     [](const ReplacementRule &a, const ReplacementRule &b) {
+                         return a.pattern.size() > b.pattern.size();
+                     });
+
+    for (const auto &entry : cfg.hotwords) {
+        const float raw_boost = entry.boost > 0.f ? entry.boost : cfg.default_boost;
+        if (!(raw_boost > 0.f))
+            continue;
+        const auto seq = encode_phrase(entry.phrase, vocab);
+        if (seq.empty() || seq.size() > 24)
+            continue;
+        int cur = 0;
+        for (size_t d = 0; d < seq.size(); ++d) {
+            const int tid = seq[d];
+            int nxt = -1;
+            for (const auto &e : nodes_[size_t(cur)].edges) {
+                if (e.token_id == tid) {
+                    nxt = e.next_state;
+                    break;
+                }
+            }
+            if (nxt < 0) {
+                nxt = static_cast<int>(nodes_.size());
+                nodes_[size_t(cur)].edges.push_back(Edge{tid, nxt});
+                Node child{};
+                child.depth = static_cast<uint16_t>(d + 1);
+                nodes_.push_back(std::move(child));
+            }
+            const bool is_last = (d + 1 == seq.size());
+            const float step_b = (d == 0 && !is_last) ? (0.70f * raw_boost) : raw_boost;
+            nodes_[size_t(nxt)].step_boost = std::max(nodes_[size_t(nxt)].step_boost, step_b);
+            if (is_last)
+                nodes_[size_t(nxt)].terminal = true;
+            cur = nxt;
+        }
+        ++pattern_count_;
+    }
+
+    if (nodes_.size() > 1) {
+        std::vector<int> q;
+        q.reserve(nodes_.size());
+        for (const auto &e : nodes_[0].edges) {
+            nodes_[size_t(e.next_state)].fail = 0;
+            q.push_back(e.next_state);
+        }
+        for (size_t qi = 0; qi < q.size(); ++qi) {
+            const int u = q[qi];
+            const size_t deg = nodes_[size_t(u)].edges.size();
+            for (size_t ei = 0; ei < deg; ++ei) {
+                const Edge edge = nodes_[size_t(u)].edges[ei];
+                int f = nodes_[size_t(u)].fail;
+                int target = 0;
+                for (;;) {
+                    for (const auto &fe : nodes_[size_t(f)].edges) {
+                        if (fe.token_id == edge.token_id) {
+                            target = fe.next_state;
+                            break;
+                        }
+                    }
+                    if (target != 0 || f == 0)
+                        break;
+                    f = nodes_[size_t(f)].fail;
+                }
+                nodes_[size_t(edge.next_state)].fail = target;
+                nodes_[size_t(edge.next_state)].step_boost =
+                    std::max(nodes_[size_t(edge.next_state)].step_boost, nodes_[size_t(target)].step_boost);
+                q.push_back(edge.next_state);
+            }
+        }
+    }
+}
+
+size_t CohereHotwordTrie::collect_boosts(int state, Boost *out, size_t cap) const noexcept {
+    if (!out || cap == 0 || nodes_.size() <= 1)
+        return 0;
+    int cur = (state >= 0 && size_t(state) < nodes_.size()) ? state : 0;
+    size_t count = 0;
+    for (;;) {
+        for (const auto &e : nodes_[size_t(cur)].edges) {
+            const float delta = nodes_[size_t(e.next_state)].step_boost;
+            if (!(delta > 0.f))
+                continue;
+            bool found = false;
+            for (size_t k = 0; k < count; ++k) {
+                if (out[k].token_id == e.token_id) {
+                    out[k].delta = std::max(out[k].delta, delta);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && count < cap)
+                out[count++] = Boost{e.token_id, delta};
+        }
+        if (cur == 0)
+            break;
+        cur = nodes_[size_t(cur)].fail;
+    }
+    return count;
+}
+
+int CohereHotwordTrie::advance(int state, int token_id) const noexcept {
+    if (nodes_.size() <= 1)
+        return 0;
+    int cur = (state >= 0 && size_t(state) < nodes_.size()) ? state : 0;
+    for (;;) {
+        for (const auto &e : nodes_[size_t(cur)].edges) {
+            if (e.token_id == token_id) {
+                const int nxt = e.next_state;
+                return nodes_[size_t(nxt)].edges.empty() ? nodes_[size_t(nxt)].fail : nxt;
+            }
+        }
+        if (cur == 0)
+            return 0;
+        cur = nodes_[size_t(cur)].fail;
+    }
+}
+
+void CohereHotwordTrie::apply_replacements(std::vector<Word> &words) const {
+    if (replacements_.empty() || words.empty())
+        return;
+    const auto has_sentence_stop = [](std::string_view w) noexcept {
+        while (!w.empty() && (w.back() == '"' || w.back() == '\'' || w.back() == ')' || w.back() == ']'))
+            w.remove_suffix(1);
+        return !w.empty() && (w.back() == '.' || w.back() == '!' || w.back() == '?');
+    };
+    std::vector<Word> out;
+    out.reserve(words.size());
+    for (size_t i = 0; i < words.size();) {
+        const ReplacementRule *matched = nullptr;
+        for (const auto &rule : replacements_) {
+            const size_t plen = rule.pattern.size();
+            if (plen == 0 || i + plen > words.size())
+                continue;
+            bool ok = true;
+            for (size_t k = 0; k < plen; ++k) {
+                if (k + 1 < plen && has_sentence_stop(words[i + k].text)) {
+                    ok = false;
+                    break;
+                }
+                if (!detail::eq_utf8_ci(detail::stem(words[i + k].text), rule.pattern[k])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                matched = &rule;
+                break;
+            }
+        }
+        if (!matched) {
+            out.push_back(std::move(words[i]));
+            ++i;
+            continue;
+        }
+        const size_t plen = matched->pattern.size();
+        const std::string_view first_raw = words[i].text;
+        const std::string_view first_st = detail::stem(first_raw);
+        const size_t lead_len = first_st.empty() ? 0 : size_t(first_st.data() - first_raw.data());
+        const std::string_view lead_punct = first_raw.substr(0, lead_len);
+
+        const std::string_view last_raw = words[i + plen - 1].text;
+        const std::string_view last_st = detail::stem(last_raw);
+        const size_t tail_off =
+            last_st.empty() ? last_raw.size() : size_t((last_st.data() - last_raw.data()) + last_st.size());
+        const std::string_view tail_punct = last_raw.substr(tail_off);
+
+        const size_t s0 = words[i].start_sample;
+        const size_t e1 = words[i + plen - 1].end_sample;
+        float conf = words[i].confidence;
+        float marg = words[i].margin;
+        for (size_t k = 1; k < plen; ++k) {
+            conf = std::min(conf, words[i + k].confidence);
+            marg = std::min(marg, words[i + k].margin);
+        }
+        auto rep_parts = split_words(matched->replacement);
+        if (rep_parts.empty()) {
+            out.push_back(std::move(words[i]));
+            ++i;
+            continue;
+        }
+        rep_parts.front().insert(0, lead_punct);
+        rep_parts.back().append(tail_punct);
+        const size_t span = e1 > s0 ? (e1 - s0) : 0;
+        for (size_t r = 0; r < rep_parts.size(); ++r) {
+            const size_t ws = s0 + (span * r) / rep_parts.size();
+            const size_t we = (r + 1 == rep_parts.size()) ? e1 : (s0 + (span * (r + 1)) / rep_parts.size());
+            out.push_back(Word{std::move(rep_parts[r]), ws, we, conf, marg});
+        }
+        i += plen;
+    }
+    words = std::move(out);
 }
 
 CohereMelFrontend::CohereMelFrontend(std::vector<float> fb, const std::vector<float> &win400)
@@ -1716,7 +2190,8 @@ void CohereDecoder::lookup_embedding(int tok_id, float *dst) const {
 
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                                         bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids,
-                                        size_t draft_count, size_t active_samples) const {
+                                        size_t draft_count, size_t active_samples,
+                                        const CohereHotwordTrie *hotwords) const {
     if (!enc_row || valid_t <= 0)
         return {};
     if (layers.empty() || int(layers.size()) != vocab.dec_layers)
@@ -1753,7 +2228,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     const int active_frames =
         eff_samples > 0 ? int(std::min<size_t>(size_t(valid_t), (eff_samples + frame_samples - 1) / frame_samples))
                         : valid_t;
-    DecodeSession session(*this, *team_, sc, valid_t, active_frames, prompt_len, max_gen, clean_mode);
+    DecodeSession session(*this, *team_, sc, valid_t, active_frames, prompt_len, max_gen, clean_mode, hotwords);
     session.reserve_scratch(pf_cap, verif_cap);
 
     // 1. Precompute binary16 cross-attention K/V across [0..valid_t).
@@ -1826,6 +2301,17 @@ CohereBackend::CohereBackend(CohereCpuHead &&head)
     : mel_(std::move(head.mel)), sub_(std::move(head.sub)), decoder_(std::move(head.decoder)),
       lanes_(simd::perf_lanes()) {}
 
+void CohereBackend::set_vocab(const std::string &vocab_path) {
+    if (vocab_path.empty()) {
+        hotwords_ = CohereHotwordTrie{};
+        draft_cache_.clear();
+        return;
+    }
+    const VocabConfig cfg = load_vocab_config(vocab_path);
+    hotwords_ = CohereHotwordTrie(cfg, decoder_.vocab);
+    draft_cache_.clear();
+}
+
 void CohereBackend::set_active_languages(LanguageMask mask) {
     active_languages_ = mask.empty() ? LanguageMask::all_supported() : mask;
 }
@@ -1858,8 +2344,10 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
         return {};
     const Language eff_lang = resolve_language(language);
     const auto t_dec0 = Clock::now();
-    std::vector<Word> words = decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_,
-                                              draft_ids, draft_count, active_samples);
+    std::vector<Word> words =
+        decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_, draft_ids,
+                        draft_count, active_samples, hotwords_.empty() ? nullptr : &hotwords_);
+    hotwords_.apply_replacements(words);
     timing_.decoder_ms += ms_since(t_dec0);
     return words;
 }
