@@ -1,5 +1,6 @@
 #include "asr/cohere/cohere_coreml.hpp"
 #include "asr/cohere/cohere_cpu.hpp"
+#include "asr/cohere/e5rt_cache.hpp"
 #include "asr/long_audio.hpp"
 #include "core/audio_io.hpp"
 #include "core/stream.hpp"
@@ -16,6 +17,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <vector>
 
 namespace {
@@ -2632,6 +2635,216 @@ void test_nonspeech_null_dominance_bos_chain_cap_and_zero_pad_trim() {
     }
 }
 
+void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
+    namespace e5rt = dictate::cohere::e5rt;
+    const fs::path root = fs::temp_directory_path() / "cohere_e5rt_cache_unit_test";
+    fs::remove_all(root);
+    fs::create_directories(root);
+
+    const auto write_bytes = [](const fs::path &p, std::string_view data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(data.data(), std::streamsize(data.size()));
+    };
+
+    // 1. Hollow .bundle pruning, analytics.mil reclamation, active .tmp. preservation,
+    //    and valid vs self-hashed vs dangling model.milhash alias handling.
+    {
+        const fs::path os_dir = root / "os_23A341";
+        fs::create_directories(os_dir);
+
+        // Valid iOS 27 ~3 KB descriptor bundle (H15.e5 + main/main_ane/model.anehash).
+        const std::string valid_hash = "1111111111111111111111111111111111111111";
+        write_bytes(os_dir / valid_hash / "H15.bundle" / "H15.e5", std::string(3072, 'E'));
+        write_bytes(os_dir / valid_hash / "H15.bundle" / "main" / "main_ane" / "model.anehash", std::string(129, 'H'));
+
+        // Analytics sub-bundle alongside valid bundle: must be reclaimed while valid H15.bundle survives.
+        write_bytes(os_dir / valid_hash / "analytics.bundle" / "analytics.mil", "mil");
+        write_bytes(os_dir / valid_hash / "analytics.bundle" / "H15.e5", "e5");
+
+        // Hollow .bundle dirs: (a) missing .e5, (b) 0-byte .e5, (c) main_ane present without model.anehash.
+        const std::string hollow_no_e5 = "2222222222222222222222222222222222222222";
+        write_bytes(os_dir / hollow_no_e5 / "H15.bundle" / "main" / "main_ane" / "model.anehash", "hash");
+        const std::string hollow_zero_e5 = "3333333333333333333333333333333333333333";
+        write_bytes(os_dir / hollow_zero_e5 / "H15.bundle" / "H15.e5", "");
+        const std::string hollow_no_anehash = "4444444444444444444444444444444444444444";
+        write_bytes(os_dir / hollow_no_anehash / "H15.bundle" / "H15.e5", "e5data");
+        fs::create_directories(os_dir / hollow_no_anehash / "H15.bundle" / "main" / "main_ane");
+
+        // Active compiler .tmp. bundles (both top-level and nested) must survive untouched.
+        write_bytes(os_dir / ".tmp.top_compile.bundle" / "partial.bin", "wip");
+        const std::string active_parent = "5555555555555555555555555555555555555555";
+        write_bytes(os_dir / active_parent / "H15.tmp.99.bundle" / "partial.bin", "wip");
+
+        // Valid cross-dir alias with whitespace/newline -> preserved.
+        const std::string alias_ok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        write_bytes(os_dir / alias_ok / "model.milhash", "  " + valid_hash + "\r\n");
+
+        // Self-hashed alias -> deleted.
+        const std::string alias_self = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        write_bytes(os_dir / alias_self / "model.milhash", alias_self + "\n");
+
+        // Dangling alias pointing to pruned/missing dir -> deleted.
+        const std::string alias_dangling = "cccccccccccccccccccccccccccccccccccccccc";
+        write_bytes(os_dir / alias_dangling / "model.milhash", hollow_no_e5 + "\n");
+
+        // Dir that had a hollow .bundle AND a valid model.milhash -> deleted (saw_sub_bundle == true).
+        const std::string alias_hollow = "dddddddddddddddddddddddddddddddddddddddd";
+        write_bytes(os_dir / alias_hollow / "model.milhash", valid_hash + "\n");
+        write_bytes(os_dir / alias_hollow / "H15.bundle" / "H15.e5", "");
+
+        check(e5rt::count_compiled_e5_bundles(os_dir) == 1, "e5rt: counts only complete non-analytics .e5 hash dirs");
+        e5rt::sanitize_e5_bundle_cache(os_dir, /*reset_if_no_e5=*/true);
+
+        check(fs::is_directory(os_dir / valid_hash / "H15.bundle"), "e5rt: valid H15.bundle survives");
+        check(!fs::exists(os_dir / valid_hash / "analytics.bundle"), "e5rt: analytics.mil sub-bundle reclaimed");
+        check(!fs::exists(os_dir / hollow_no_e5), "e5rt: hollow bundle missing .e5 deleted");
+        check(!fs::exists(os_dir / hollow_zero_e5), "e5rt: hollow bundle with 0-byte .e5 deleted");
+        check(!fs::exists(os_dir / hollow_no_anehash), "e5rt: hollow bundle missing model.anehash deleted");
+        check(fs::is_directory(os_dir / ".tmp.top_compile.bundle"), "e5rt: top-level .tmp. bundle preserved");
+        check(fs::is_directory(os_dir / active_parent / "H15.tmp.99.bundle"), "e5rt: nested .tmp. bundle preserved");
+        check(fs::is_directory(os_dir / alias_ok), "e5rt: valid cross-dir model.milhash alias preserved");
+        check(!fs::exists(os_dir / alias_self), "e5rt: self-hashed model.milhash alias deleted");
+        check(!fs::exists(os_dir / alias_dangling), "e5rt: dangling model.milhash alias deleted");
+        check(!fs::exists(os_dir / alias_hollow), "e5rt: alias dir with hollow .bundle deleted");
+        check(e5rt::count_compiled_e5_bundles(os_dir) == 1, "e5rt: valid bundle count unchanged after sanitize");
+    }
+
+    // 2. Child-only reset_if_no_e5: keeps os_dir inode alive while removing stray children,
+    //    unless an active .tmp. compile is in flight.
+    {
+        const fs::path os_dir = root / "os_reset";
+        fs::create_directories(os_dir);
+        struct stat before_st {};
+        check(::stat(os_dir.c_str(), &before_st) == 0, "e5rt: stat os_dir before reset");
+
+        // Active .tmp. blocks reset_if_no_e5 from wiping stray dot-entries.
+        write_bytes(os_dir / ".tmp.live.bundle" / "wip", "x");
+        write_bytes(os_dir / ".stray_dot" / "keep", "k");
+        e5rt::sanitize_e5_bundle_cache(os_dir, /*reset_if_no_e5=*/true);
+        check(fs::exists(os_dir / ".tmp.live.bundle") && fs::exists(os_dir / ".stray_dot"),
+              "e5rt: active .tmp. prevents reset_if_no_e5 wipe");
+
+        // Once .tmp. finishes/disappears and 0 valid .e5 exist, reset_if_no_e5 wipes children but preserves os_dir.
+        fs::remove_all(os_dir / ".tmp.live.bundle");
+        write_bytes(os_dir / "stray_file.txt", "stale");
+        e5rt::sanitize_e5_bundle_cache(os_dir, /*reset_if_no_e5=*/true);
+        check(fs::is_directory(os_dir), "e5rt: reset_if_no_e5 keeps os_dir alive");
+        struct stat after_st {};
+        check(::stat(os_dir.c_str(), &after_st) == 0 && after_st.st_ino == before_st.st_ino,
+              "e5rt: reset_if_no_e5 preserves os_dir inode");
+        check(fs::is_empty(os_dir), "e5rt: reset_if_no_e5 clears all stale children inside os_dir");
+    }
+
+    // 3. Atomic warm-stamp & plan-cache roundtrip + stale sibling GC.
+    {
+        const fs::path caches = root / "caches";
+        fs::create_directories(caches);
+        const std::string fp1 = "v2;os=23A1;k=1;s=coreml_q4/encoder_s0_t112.mlmodelc";
+        const std::string fp2 = "v2;os=23A2;k=1;s=coreml_q4/encoder_s0_t112.mlmodelc";
+        const fs::path stamp1 = e5rt::warm_stamp_path(caches, fp1);
+        const fs::path stamp2 = e5rt::warm_stamp_path(caches, fp2);
+        const fs::path unrelated = caches / "keep-me.stamp";
+        write_bytes(unrelated, "unrelated");
+
+        check(!e5rt::has_warm_stamp(stamp1, fp1), "e5rt: missing warm stamp returns false");
+        e5rt::write_warm_stamp(stamp1, fp1);
+        check(e5rt::has_warm_stamp(stamp1, fp1), "e5rt: written warm stamp matches exact fingerprint");
+        check(!e5rt::has_warm_stamp(stamp1, fp2), "e5rt: warm stamp rejects mismatched fingerprint");
+
+        e5rt::write_warm_stamp(stamp2, fp2);
+        check(e5rt::has_warm_stamp(stamp2, fp2), "e5rt: new warm stamp matches");
+        check(!fs::exists(stamp1), "e5rt: writing new warm stamp GCs stale sibling warm stamps");
+        check(fs::is_regular_file(unrelated), "e5rt: warm stamp GC preserves unrelated files");
+
+        const fs::path plan1 = e5rt::plan_cache_path(caches, fp1, "encoder_t112");
+        const fs::path plan2 = e5rt::plan_cache_path(caches, fp2, "encoder_t112");
+        const dictate::CoreMLPlanStats s_in{5583, 5583, 0, 0, 16};
+        check(!e5rt::read_cached_plan_stats(plan1, fp1).has_value(), "e5rt: missing plan cache returns nullopt");
+        e5rt::write_cached_plan_stats(plan1, fp1, s_in);
+        const auto s_got = e5rt::read_cached_plan_stats(plan1, fp1);
+        check(s_got.has_value() && s_got->total_ops == 5583 && s_got->ane_ops == 5583 && s_got->ane_cores == 16,
+              "e5rt: plan cache roundtrips exact CoreMLPlanStats");
+        check(!e5rt::read_cached_plan_stats(plan1, fp2).has_value(), "e5rt: plan cache rejects wrong fingerprint");
+
+        // Zero total_ops is ignored; corrupt sum > total_ops is rejected.
+        const fs::path plan_zero = caches / "ane-dictate-plan-zero.cache";
+        e5rt::write_cached_plan_stats(plan_zero, fp1, dictate::CoreMLPlanStats{0, 0, 0, 0, 0});
+        check(!fs::exists(plan_zero), "e5rt: write_cached_plan_stats ignores total_ops == 0");
+        const fs::path plan_bad = caches / "ane-dictate-plan-bad.cache";
+        write_bytes(plan_bad, fp1 + "\n10 8 4 0 16\n");
+        check(!e5rt::read_cached_plan_stats(plan_bad, fp1).has_value(), "e5rt: rejects corrupt op sums > total_ops");
+
+        e5rt::write_cached_plan_stats(plan2, fp2, s_in);
+        check(e5rt::read_cached_plan_stats(plan2, fp2).has_value(), "e5rt: new plan cache readable");
+        check(!fs::exists(plan1) && !fs::exists(plan_bad), "e5rt: writing new plan cache GCs stale sibling caches");
+    }
+
+    // 4. stage_cache_fingerprint container-UUID invariance & sensitivity to OS build / weight size changes.
+    {
+        const fs::path stage_a = root / "Container-UUID-AAAA" / "coreml_q4" / "encoder_s0_t112.mlmodelc";
+        const fs::path stage_b = root / "Container-UUID-BBBB" / "coreml_q4" / "encoder_s0_t112.mlmodelc";
+        const struct timeval fixed_tv[2] = {{1700000000, 0}, {1700000000, 0}};
+        for (const fs::path &sp : {stage_a, stage_b}) {
+            write_bytes(sp / "coremldata.bin", "meta-1234");
+            write_bytes(sp / "model.mil", "program(1.3){}");
+            write_bytes(sp / "weights" / "weight.bin", std::string(1024, 'W'));
+            for (const char *rel : {"coremldata.bin", "model.mil", "weights/weight.bin"}) {
+                const fs::path f = sp / rel;
+                check(::utimes(f.c_str(), fixed_tv) == 0, "e5rt: set deterministic mtime");
+            }
+        }
+        const std::string fp_a = e5rt::stage_cache_fingerprint({stage_a}, "23A341");
+        const std::string fp_b = e5rt::stage_cache_fingerprint({stage_b}, "23A341");
+        check(fp_a == fp_b, "e5rt: stage_cache_fingerprint is invariant to iOS Data-container UUID rotation");
+        check(e5rt::stage_cache_fingerprint({stage_a}, "23A342") != fp_a,
+              "e5rt: stage_cache_fingerprint changes when OS build changes");
+        write_bytes(stage_b / "weights" / "weight.bin", std::string(2048, 'W'));
+        check(e5rt::stage_cache_fingerprint({stage_b}, "23A341") != fp_a,
+              "e5rt: stage_cache_fingerprint changes when weight.bin size changes");
+    }
+
+    // 5. Cold storage preflight threshold checks & CPU fallback footprint detector.
+    {
+        const fs::path st0 = root / "preflight" / "encoder_s0_t112.mlmodelc";
+        const fs::path st1 = root / "preflight" / "encoder_s1_t112.mlmodelc";
+        write_bytes(st0 / "weights" / "weight.bin", std::string(2ULL << 20, 'a'));
+        write_bytes(st1 / "weights" / "weight.bin", std::string(4ULL << 20, 'b'));
+        const std::vector<fs::path> stages{st0, st1};
+
+        const uint64_t expected_req = (4ULL << 20) + e5rt::kColdCompileHeadroomBytes; // 100 MiB
+        check(e5rt::required_cold_e5_storage_bytes(stages) == expected_req,
+              "e5rt: cold preflight requires max(weight.bin) + 96 MiB headroom");
+
+        // Warm cache (compiled_e5 >= stages.size()) skips preflight even when avail_bytes == 0.
+        e5rt::verify_cold_e5_storage_or_throw(stages, 2, 0);
+        // Unknown free bytes (UINT64_MAX) and exact threshold pass.
+        e5rt::verify_cold_e5_storage_or_throw(stages, 0, UINT64_MAX);
+        e5rt::verify_cold_e5_storage_or_throw(stages, 0, expected_req);
+
+        bool threw = false;
+        std::string msg;
+        try {
+            e5rt::verify_cold_e5_storage_or_throw(stages, 1, expected_req - 1);
+        } catch (const std::runtime_error &e) {
+            threw = true;
+            msg = e.what();
+        }
+        check(threw && msg.find("Not enough free iPhone storage") != std::string::npos &&
+                  msg.find("100 MB needed") != std::string::npos,
+              "e5rt: cold preflight throws clear storage error below threshold");
+
+        check(e5rt::did_stage_fall_back_to_cpu(0, 0, 100ULL << 20, 110ULL << 20), "e5rt: 0 total .e5 -> CPU fallback");
+        check(!e5rt::did_stage_fall_back_to_cpu(0, 1, 100ULL << 20, 900ULL << 20), "e5rt: new .e5 written -> ANE ok");
+        check(!e5rt::did_stage_fall_back_to_cpu(1, 1, 100ULL << 20, 200ULL << 20),
+              "e5rt: unchanged .e5 + <320 MiB delta -> ANE in-place re-JIT ok");
+        check(e5rt::did_stage_fall_back_to_cpu(1, 1, 100ULL << 20, 500ULL << 20),
+              "e5rt: unchanged .e5 + >320 MiB delta -> CPU fallback detected");
+    }
+
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() try {
@@ -2650,6 +2863,7 @@ int main() try {
     test_idle_scratch_reclaim();
     test_self_speculative_prefix_batch_bit_exactness();
     test_nonspeech_null_dominance_bos_chain_cap_and_zero_pad_trim();
+    test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight();
     test_real_cohere_if_installed();
     return 0;
 } catch (const std::exception &e) {

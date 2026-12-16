@@ -54,9 +54,8 @@ SUITE_MANIFEST = "suite.json"
 HUMAN_CLIPS = 8
 DEFAULT_HUMAN = str(default_cache_dir() / "librispeech_human")
 DEFAULT_CONFIGS: tuple[str, ...] = (
-    "parakeet-ane:q8:batch",
-    "parakeet-ane:q8:live",
-    "parakeet-mlx:q8:batch",
+    "cohere-coreml:q8:batch",
+    "cohere-coreml:q8:live",
 )
 # The SNR levels of arXiv:2509.14128v2 section 6.1.3, Table 6, below its clean 100 dB and 50 dB columns.
 SNRS_TABLE6: tuple[float, ...] = (25.0, 10.0, 5.0, 0.0, -5.0)
@@ -414,8 +413,8 @@ def build_suite(tmp_dir: pathlib.Path, human_dir: pathlib.Path | None, *, snr_sw
 
 
 def default_model_dir_for_backend(backend: str) -> pathlib.Path:
-    """Default model directory matching the backend ('cohere' for cohere-coreml, else 'parakeet')."""
-    return default_model_dir("cohere" if backend == "cohere-coreml" else "parakeet")
+    """Default model directory matching the backend ('cohere' for cohere-* backends, else 'parakeet')."""
+    return default_model_dir("cohere" if backend.startswith("cohere") else "parakeet")
 
 
 _RESCORED_COUNT_KEYS: tuple[str, ...] = (

@@ -115,6 +115,7 @@ def evaluate_gate_metrics(
     nonspeech_words: int,
     batch_rtf: float,
     sticky_inf_events: int | None = None,
+    mil_audit: dict[str, Any] | None = None,
     question_recall_pct: float | None = None,
     thresholds: GateThresholds = GateThresholds(),
 ) -> dict[str, Any]:
@@ -184,20 +185,35 @@ def evaluate_gate_metrics(
         )
     )
 
-    # Gate 5: Hardware RTF & M2 ANE accumulator safety
+    # Gate 5: Hardware RTF, optional measured sticky-Inf events, and static CoreML MIL/MILBlob v2 integrity
     g5_failures: list[str] = []
     if not (np.isfinite(batch_rtf) and 0.0 < batch_rtf <= thresholds.max_batch_rtf):
         g5_failures.append(f"batch_rtf={batch_rtf:.5f} > {thresholds.max_batch_rtf:.5f}")
     if sticky_inf_events is not None and sticky_inf_events > thresholds.max_sticky_inf_events:
         g5_failures.append(f"sticky_inf_events={sticky_inf_events} > {thresholds.max_sticky_inf_events}")
+    g5_metrics: dict[str, Any] = {
+        "batch_rtf": float(batch_rtf),
+        "sticky_inf_events": None if sticky_inf_events is None else int(sticky_inf_events),
+    }
+    if mil_audit is not None:
+        models_audited = mil_audit.get("models_audited")
+        blob_records = mil_audit.get("blob_records")
+        if (
+            not isinstance(models_audited, list)
+            or not models_audited
+            or isinstance(blob_records, bool)
+            or not isinstance(blob_records, int)
+            or blob_records <= 0
+        ):
+            g5_failures.append("mil_audit reported empty models or zero MILBlob records")
+        else:
+            g5_metrics["mil_audit_models"] = len(models_audited)
+            g5_metrics["mil_audit_blob_records"] = blob_records
     gates.append(
         GateVerdict(
             name="5_latency_and_accumulator",
             passed=len(g5_failures) == 0,
-            metrics={
-                "batch_rtf": float(batch_rtf),
-                "sticky_inf_events": None if sticky_inf_events is None else int(sticky_inf_events),
-            },
+            metrics=g5_metrics,
             reason="; ".join(g5_failures),
         )
     )
@@ -253,20 +269,18 @@ def _run_eval_stream_jsonl(
     return rows
 
 
-def _audit_m2_sticky_inf(model_dir: Path, backend: str, precision: str) -> int | None:
+def _audit_coreml_bundle_mil(model_dir: Path, backend: str, precision: str) -> dict[str, Any]:
     """Audits compiled CoreML MIL / MILBlob v2 bundles directly via `ane_weights.mil_audit`.
 
+    Verifies finite MIL scalars, finite MILBlob v2 weights, valid BLOBFILE bindings, and finite
+    `cpu_head.safetensors`. Never fabricates runtime M2 sticky-Inf counts (`sticky_inf_count` remains None).
     Raises `FileNotFoundError` loudly if the required CoreML bundle is missing and `ValueError` for non-CoreML backends.
     """
     if backend in ("cohere-coreml", "parakeet-coreml"):
         sub = model_dir / f"coreml_{precision}"
         bundle_dir = sub if sub.is_dir() else model_dir
-        audit_res = audit_coreml_bundle_mil(bundle_dir)
-        count = audit_res.get("sticky_inf_count")
-        if count is None:
-            raise ValueError("--audit-m2 requires measured sticky-Inf events; static MIL audit cannot measure them")
-        return int(count)
-    raise ValueError(f"--audit-m2 is unsupported for backend {backend!r}")
+        return audit_coreml_bundle_mil(bundle_dir)
+    raise ValueError(f"--audit-mil is unsupported for backend {backend!r}")
 
 
 def run_live_health_gates(
@@ -277,7 +291,7 @@ def run_live_health_gates(
     backend: str = "cohere-coreml",
     precision: str = "q4",
     seed: int = 20261208,
-    audit_m2_safetensors: bool = False,
+    audit_mil: bool = False,
     thresholds: GateThresholds = GateThresholds(),
 ) -> dict[str, Any]:
     """Synthesizes multi-condition probes, executes C++ runtime binaries, and evaluates all 5 health gates."""
@@ -288,7 +302,7 @@ def run_live_health_gates(
     missing = [lang for lang in GATE_MULTILINGUAL_SENTENCES if not picked_voices.get(lang)]
     if missing:
         raise ValueError(f"Missing voices for required health-gate languages: {missing}")
-    sticky_inf = _audit_m2_sticky_inf(model_dir, backend, precision) if audit_m2_safetensors else None
+    mil_audit = _audit_coreml_bundle_mil(model_dir, backend, precision) if audit_mil else None
     with tempfile.TemporaryDirectory(prefix="ane-health-gates-") as tmp_str:
         tmp = Path(tmp_str)
 
@@ -456,7 +470,8 @@ def run_live_health_gates(
             multipiece_missing_clauses=missing_clauses,
             nonspeech_words=nonspeech_words,
             batch_rtf=batch_rtf,
-            sticky_inf_events=sticky_inf,
+            sticky_inf_events=None,
+            mil_audit=mil_audit,
             question_recall_pct=q_recall,
             thresholds=thresholds,
         )
@@ -471,22 +486,35 @@ def add_health_gates_arguments(ap: argparse.ArgumentParser) -> None:
     default_bin = Path(__file__).resolve().parents[3] / "build" / "eval-stream"
     ap.add_argument("--eval-stream", default=str(default_bin), help="Path to built eval-stream binary")
     ap.add_argument("--ane-dictate", default=None, help="Optional path to built ane-dictate CLI binary")
-    ap.add_argument("--model", default=str(default_model_dir()), help="Model directory")
+    ap.add_argument(
+        "--model",
+        default=None,
+        help="Model directory (default: cohere for cohere-* backends, parakeet otherwise)",
+    )
     ap.add_argument("--backend", default="cohere-coreml", choices=("cohere-coreml", "cohere-cpu", "parakeet-coreml"))
     ap.add_argument("--precision", default="q4", choices=("q4", "q8"))
-    ap.add_argument("--audit-m2", action="store_true", help="Also run M2 ANE sticky-Inf accumulator audit")
+    ap.add_argument(
+        "--audit-mil",
+        action="store_true",
+        help="Audit compiled CoreML model.mil & weights/weight.bin integrity via mil_audit",
+    )
     ap.add_argument("--json", default=None, help="Optional output JSON path")
 
 
 def run_health_gates_args(args: argparse.Namespace) -> int:
     """CLI handler for `ane-weights eval health-gates`."""
+    resolved_model = (
+        Path(args.model).expanduser().resolve()
+        if args.model
+        else default_model_dir("cohere" if str(args.backend).startswith("cohere") else "parakeet")
+    )
     verdict = run_live_health_gates(
         eval_stream_bin=Path(args.eval_stream).expanduser().resolve(),
         ane_dictate_bin=Path(args.ane_dictate).expanduser().resolve() if args.ane_dictate else None,
-        model_dir=Path(args.model).expanduser().resolve(),
+        model_dir=resolved_model,
         backend=args.backend,
         precision=args.precision,
-        audit_m2_safetensors=bool(args.audit_m2),
+        audit_mil=bool(args.audit_mil),
     )
     for g in verdict["gates"]:
         tag = "PASS" if g["passed"] else "FAIL"

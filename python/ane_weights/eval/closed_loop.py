@@ -50,7 +50,7 @@ from ane_weights.types import RATE
 
 CLI_DESCRIPTION = "Build and evaluate the 64-clip held-out Neural-TTS closed-loop benchmark with eval-stream"
 DEFAULT_TEST_DIR = str(default_cache_dir() / "neural_tts_test")
-DEFAULT_CONFIGS: tuple[str, ...] = ("parakeet-coreml:q8:batch", "parakeet-coreml:q8:live")
+DEFAULT_CONFIGS: tuple[str, ...] = ("cohere-coreml:q8:batch", "cohere-coreml:q8:live")
 
 
 def spoken_test_prompt_digest() -> str:
@@ -304,7 +304,11 @@ def add_closed_loop_arguments(parser: argparse.ArgumentParser) -> None:
     """Arguments of `ane-weights eval closed-loop`."""
     parser.add_argument("--test-dir", default=DEFAULT_TEST_DIR, help="Test set directory (clips/ and manifest.json)")
     parser.add_argument("--binary", default="./build/eval-stream", help="Path to eval-stream binary")
-    parser.add_argument("--model", default=str(default_model_dir()), help="Parakeet model directory")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Model directory (default: cohere for cohere-* backends, parakeet otherwise)",
+    )
     parser.add_argument(
         "--configs", nargs="+", default=list(DEFAULT_CONFIGS), help="backend:precision:mode triples to evaluate"
     )
@@ -338,7 +342,12 @@ def run_closed_loop_args(args: argparse.Namespace) -> int:
     scored: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for cfg, backend, precision, mode in configs:
         if (backend, precision, mode) not in scored:  # the first config of a model runs all of its modes
-            by_mode = run_eval_stream(args.binary, args.model, backend, precision, runs[backend, precision], items)
+            resolved_model = (
+                args.model
+                if args.model
+                else str(default_model_dir("cohere" if backend.startswith("cohere") else "parakeet"))
+            )
+            by_mode = run_eval_stream(args.binary, resolved_model, backend, precision, runs[backend, precision], items)
             scored.update({(backend, precision, m): rows for m, rows in by_mode.items()})
         rows = scored[backend, precision, mode]
         summary = asr_metrics.summarize(

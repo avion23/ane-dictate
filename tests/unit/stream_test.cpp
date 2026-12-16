@@ -718,6 +718,16 @@ int main() {
         expect(LiveStream::fast_horizon, stream_rate * 16 / 100, "fast horizon is 160 ms");
         expect(LiveStream::active_agreement, 3, "active speech needs three transcripts for non-sure words");
         expect(LiveStream::fast_agreement, 2, "a sure word needs two transcripts");
+        expect(LiveStream::fast_confidence == 0.90f ? "0.90" : std::to_string(LiveStream::fast_confidence), "0.90",
+               "fast confidence is 0.90");
+        expect(LiveStream::fast_margin == 0.35f ? "0.35" : std::to_string(LiveStream::fast_margin), "0.35",
+               "fast margin is 0.35");
+        expect(LiveStream::follower_confidence == 0.90f ? "0.90" : std::to_string(LiveStream::follower_confidence),
+               "0.90", "follower confidence is 0.90");
+        expect(LiveStream::timed_context, stream_rate * 22 / 10, "timed context is 2.2 s");
+        expect(LiveStream::min_bucket_context, stream_rate * 18 / 10, "min bucket context is 1.8 s");
+        expect(LiveStream::tail_release_age, stream_rate * 56 / 100, "tail release age is 560 ms");
+        expect(LiveStream::tail_release_runs, 5, "tail release runs is 5");
         const size_t len = stream_rate * 3; // right from 41600, fast from 45440
         std::vector<float> audio(len + stream_rate, 0.f);
         for (size_t i = 0; i < len; ++i)

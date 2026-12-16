@@ -404,7 +404,7 @@ def test_cli_end_to_end_json_report_and_compare(tmp_path: Path, capsys: pytest.C
         "max_clips": 4,
         "cache_dir": str(tmp_path / "cache" / "unit__corpus__default__test"),
     }
-    batch = report["parakeet-coreml:q4:batch"]
+    batch = report["cohere-coreml:q4:batch"]
     for key in (
         "wer_pct",
         "norm_wer_pct",
@@ -418,7 +418,7 @@ def test_cli_end_to_end_json_report_and_compare(tmp_path: Path, capsys: pytest.C
         "leaked_fillers",
         "rtfx",
     ):
-        assert key in batch and key in report["parakeet-coreml:q4:live"]
+        assert key in batch and key in report["cohere-coreml:q4:live"]
     assert (batch["clips"], batch["open_asr_errors"]) == (4, 2) and len(batch["items"]) == 4
 
     # A second run with one error fixed, compared with the first: paired by clip, the delta is that one word.
@@ -430,18 +430,18 @@ def test_cli_end_to_end_json_report_and_compare(tmp_path: Path, capsys: pytest.C
     assert "Paired bootstrap vs baseline.json" in out
     compared = json.loads(candidate.read_text(encoding="utf-8"))["compare"]
     assert compared["baseline"] == str(baseline)
-    open_asr = compared["configs"]["parakeet-coreml:q4:batch"]["open_asr"]
+    open_asr = compared["configs"]["cohere-coreml:q4:batch"]["open_asr"]
     words = sum(len(ref.split()) for ref in REFS[:4])
     assert (open_asr["utterances"], open_asr["ref_words"]) == (4, words)
     assert (open_asr["wins"], open_asr["losses"], open_asr["ties"]) == (1, 0, 3)
     assert open_asr["delta_wer_pct"] == pytest.approx(-100.0 / words)
-    assert set(compared["configs"]) == {"parakeet-coreml:q4:batch", "parakeet-coreml:q4:live"}
+    assert set(compared["configs"]) == {"cohere-coreml:q4:batch", "cohere-coreml:q4:live"}
 
     # A baseline over other clips or other configs cannot be paired: a usage error, not a number.
     assert main(_cli(tmp_path, "--mode", "both", "--max-clips", "3", "--compare", str(baseline))) == 2
     assert "different utterances" in capsys.readouterr().err
     assert main(_cli(tmp_path, "--precision", "q8", "--max-clips", "4", "--compare", str(baseline))) == 2
-    assert "has no results for parakeet-coreml:q8:batch" in capsys.readouterr().err
+    assert "has no results for cohere-coreml:q8:batch" in capsys.readouterr().err
 
 
 def test_http_get_retries_429_honoring_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -554,7 +554,7 @@ def test_locked_manifest_sha256_verification_and_multilingual_slices(
     assert rc == 0
     capsys.readouterr()
     report = json.loads(out_json.read_text(encoding="utf-8"))
-    live = report["parakeet-coreml:q4:live"]
+    live = report["cohere-coreml:q4:live"]
     slices = live["slices"]
     assert set(slices["by_language"]) == {"en", "it", "de+en"}
     assert slices["overall_questions"]["question_ref"] == 2
@@ -581,7 +581,7 @@ def test_cli_long_form_scores_ane_dictate_transcribe(tmp_path: Path, capsys: pyt
         "import json, pathlib, sys\n"
         "args = sys.argv[1:]\n"
         "assert args[0] == 'transcribe' and args[args.index('--format') + 1] == 'json' and '--quiet' in args\n"
-        "assert args[args.index('--backend') + 1] == 'parakeet-coreml'\n"
+        "assert args[args.index('--backend') + 1] == 'cohere-coreml'\n"
         "assert args[args.index('--precision') + 1] == 'q4'\n"
         "out = pathlib.Path(args[args.index('--output-dir') + 1])\n"
         "for wav in (a for a in args if a.endswith('.wav')):\n"
@@ -594,10 +594,10 @@ def test_cli_long_form_scores_ane_dictate_transcribe(tmp_path: Path, capsys: pyt
     report_path = tmp_path / "long.json"
     argv = _cli(tmp_path, "--mode", "none", "--long-form", "--cli-binary", str(cli_binary), "--max-clips", "2")
     assert main([*argv, "--json", str(report_path)]) == 0
-    assert "`parakeet-coreml:q4:transcribe`" in capsys.readouterr().out
+    assert "`cohere-coreml:q4:transcribe`" in capsys.readouterr().out
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert [key for key in report if key != "corpus"] == ["parakeet-coreml:q4:transcribe"]
-    result = report["parakeet-coreml:q4:transcribe"]
+    assert [key for key in report if key != "corpus"] == ["cohere-coreml:q4:transcribe"]
+    result = report["cohere-coreml:q4:transcribe"]
     assert [row["open_asr_sub"] + row["open_asr_del"] + row["open_asr_ins"] for row in result["items"]] == [0, 6]
     assert result["open_asr_wer_pct"] == round(100 * 6 / 9, 2) and result["audio_s"] == pytest.approx(1.1)
     # What transcribe does not measure is absent, not zero; its real-time factor is over the whole process.

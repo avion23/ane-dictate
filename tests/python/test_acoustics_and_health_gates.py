@@ -210,30 +210,95 @@ def test_mems_mic_profile_and_retraining_quota_planner() -> None:
     assert plan_05["total_interrogative_clips"] >= int(0.18 * plan_05["total_eval_clips"])
 
 
-def test_audit_m2_sticky_inf_dispatches_cleanly_and_fails_loudly_when_missing(
+def test_audit_coreml_bundle_mil_dispatches_cleanly_and_fails_loudly_when_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import argparse
+
+    from ane_weights.eval import closed_loop, corpus, multilingual, quality
+
     # Missing CoreML bundle raises FileNotFoundError loudly (never silent 0); non-CoreML backends raise ValueError.
     empty = tmp_path / "empty_model"
     empty.mkdir()
     with pytest.raises(FileNotFoundError):
-        hg_mod._audit_m2_sticky_inf(empty, "cohere-coreml", "q4")
+        hg_mod._audit_coreml_bundle_mil(empty, "cohere-coreml", "q4")
     with pytest.raises(FileNotFoundError):
-        hg_mod._audit_m2_sticky_inf(empty, "parakeet-coreml", "q4")
+        hg_mod._audit_coreml_bundle_mil(empty, "parakeet-coreml", "q4")
     with pytest.raises(ValueError, match="unsupported for backend"):
-        hg_mod._audit_m2_sticky_inf(empty, "cohere-cpu", "q4")
+        hg_mod._audit_coreml_bundle_mil(empty, "cohere-cpu", "q4")
     with pytest.raises(ValueError, match="unsupported for backend"):
-        hg_mod._audit_m2_sticky_inf(empty, "whistle", "q4")
+        hg_mod._audit_coreml_bundle_mil(empty, "whistle", "q4")
 
-    # CoreML backends dispatch directly to ane_weights.mil_audit.audit_coreml_bundle_mil on coreml_<precision>.
+    # CoreML backends dispatch directly to ane_weights.mil_audit.audit_coreml_bundle_mil on coreml_<precision>
+    # without crashing or fabricating sticky_inf_events=0.
     coreml_dir = empty / "coreml_q4"
     coreml_dir.mkdir()
     seen_bundle: list[Path] = []
+    stub_audit = {
+        "bundle_dir": str(coreml_dir),
+        "models_audited": ["encoder_t112.mlmodelc"],
+        "blob_records": 42,
+        "sticky_inf_count": None,
+        "sticky_inf_measured": False,
+    }
     monkeypatch.setattr(
         hg_mod,
         "audit_coreml_bundle_mil",
-        lambda bdir: seen_bundle.append(Path(bdir)) or {"sticky_inf_count": 3},
+        lambda bdir: seen_bundle.append(Path(bdir)) or stub_audit,
     )
-    assert hg_mod._audit_m2_sticky_inf(empty, "cohere-coreml", "q4") == 3
-    assert hg_mod._audit_m2_sticky_inf(empty, "parakeet-coreml", "q4") == 3
+    res_cohere = hg_mod._audit_coreml_bundle_mil(empty, "cohere-coreml", "q4")
+    res_pk = hg_mod._audit_coreml_bundle_mil(empty, "parakeet-coreml", "q4")
+    assert res_cohere["sticky_inf_count"] is None and res_cohere["blob_records"] == 42
+    assert res_pk["models_audited"] == ["encoder_t112.mlmodelc"]
     assert seen_bundle == [coreml_dir, coreml_dir]
+
+    # Gate 5 accepts static mil_audit cleanly while keeping sticky_inf_events=None, and rejects empty mil_audit.
+    ok_g5 = evaluate_gate_metrics(
+        clean_wer_by_lang={"en": 2.0},
+        cafe_live_wer_pct=10.0,
+        cafe_blank_blackouts=0,
+        multipiece_missing_clauses=0,
+        nonspeech_words=0,
+        batch_rtf=0.005,
+        sticky_inf_events=None,
+        mil_audit=stub_audit,
+    )
+    assert ok_g5["passed"] is True
+    assert ok_g5["gates"][4]["metrics"]["sticky_inf_events"] is None
+    assert ok_g5["gates"][4]["metrics"]["mil_audit_blob_records"] == 42
+
+    bad_g5 = evaluate_gate_metrics(
+        clean_wer_by_lang={"en": 2.0},
+        cafe_live_wer_pct=10.0,
+        cafe_blank_blackouts=0,
+        multipiece_missing_clauses=0,
+        nonspeech_words=0,
+        batch_rtf=0.005,
+        sticky_inf_events=None,
+        mil_audit={"models_audited": [], "blob_records": 0},
+    )
+    assert bad_g5["passed"] is False and bad_g5["gates"][4]["passed"] is False
+
+    # Tier-1 Cohere CLI defaults across eval/ modules.
+    ap_ml = argparse.ArgumentParser()
+    multilingual.add_multilingual_arguments(ap_ml)
+    ml_args = ap_ml.parse_args([])
+    assert ml_args.backend == "cohere-coreml"
+    assert ap_ml.parse_args(["--backend", "cohere-coreml"]).backend == "cohere-coreml"
+
+    ap_q = argparse.ArgumentParser()
+    quality.add_quality_arguments(ap_q)
+    assert all(cfg.startswith("cohere-coreml:") for cfg in ap_q.parse_args([]).configs)
+
+    ap_cl = argparse.ArgumentParser()
+    closed_loop.add_closed_loop_arguments(ap_cl)
+    assert all(cfg.startswith("cohere-coreml:") for cfg in ap_cl.parse_args([]).configs)
+
+    ap_corp = argparse.ArgumentParser()
+    corpus.add_corpus_arguments(ap_corp)
+    assert ap_corp.parse_args([]).backend == "cohere-coreml"
+
+    ap_hg = argparse.ArgumentParser()
+    hg_mod.add_health_gates_arguments(ap_hg)
+    hg_args = ap_hg.parse_args(["--audit-mil"])
+    assert hg_args.backend == "cohere-coreml" and hg_args.audit_mil is True

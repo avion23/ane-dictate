@@ -399,6 +399,123 @@ def test_eval_compare_eternal_laws_missing_metrics_protected_slices_and_symmetry
     with pytest.raises(ValueError, match="missing clip identifier"):
         eval_compare.compare_scored_items([{"ref": "hi", "hyp": "hi"}], [{"ref": "hi", "hyp": "hi"}], n_resamples=200)
 
+    # 7. Adjacent-duplicate (stutter) regression fails the gate even when overall WER margin is generous.
+    stutter_base = [
+        {"id": f"st{i}", "category": "clean", "ref": "one two three four", "hyp": "one two three four"}
+        for i in range(6)
+    ]
+    stutter_cand = [
+        {**r, "hyp": "one two two three four"} if i == 0 else dict(r) for i, r in enumerate(stutter_base)
+    ]
+    rep_stutter = eval_compare.compare_scored_items(
+        stutter_base, stutter_cand, max_norm_wer_margin_pct=20.0, n_resamples=300
+    )
+    assert rep_stutter["gate"]["norm_wer_non_inferiority"]["passed"] is True
+    assert rep_stutter["gate"]["adjacent_duplicates_no_regression"]["passed"] is False
+    assert rep_stutter["gate"]["adjacent_duplicates_no_regression"]["candidate"] == 1
+    assert rep_stutter["gate"]["passed"] is False
+    assert any("adjacent_duplicates" in reason for reason in rep_stutter["gate"]["failure_reasons"])
+
+    # 8. Leaked-filler regression fails the gate even when overall WER margin is generous.
+    filler_cand = [
+        {**r, "hyp": "one um two three four"} if i == 0 else dict(r) for i, r in enumerate(stutter_base)
+    ]
+    rep_filler = eval_compare.compare_scored_items(
+        stutter_base, filler_cand, max_norm_wer_margin_pct=20.0, n_resamples=300
+    )
+    assert rep_filler["gate"]["norm_wer_non_inferiority"]["passed"] is True
+    assert rep_filler["gate"]["leaked_fillers_no_regression"]["passed"] is False
+    assert rep_filler["gate"]["leaked_fillers_no_regression"]["candidate"] == 1
+    assert rep_filler["gate"]["passed"] is False
+    assert any("leaked_fillers" in reason for reason in rep_filler["gate"]["failure_reasons"])
+
+    # 9. open_asr_wer_pct TOST regression fails the gate even when norm_wer_pct stays identical (delta == 0).
+    #    German ß->ss is 1 error in diacritic-preserving norm_wer_pct but 0 errors in open_asr_wer_pct.
+    oasr_base = [
+        {
+            "id": f"oa{i}",
+            "category": "clean",
+            "language": "de",
+            "ref": "Die Straße ist lang",
+            "hyp": "Die Strasse ist lang",
+        }
+        for i in range(6)
+    ]
+    oasr_cand = [
+        {
+            "id": f"oa{i}",
+            "category": "clean",
+            "language": "de",
+            "ref": "Die Straße ist lang",
+            "hyp": "Die Straße ist kurz",
+        }
+        for i in range(6)
+    ]
+    rep_oasr = eval_compare.compare_scored_items(oasr_base, oasr_cand, max_norm_wer_margin_pct=0.50, n_resamples=300)
+    assert rep_oasr["metrics"]["norm_wer_pct"]["delta"] == pytest.approx(0.0, abs=1e-12)
+    assert rep_oasr["gate"]["norm_wer_non_inferiority"]["passed"] is True
+    assert rep_oasr["metrics"]["open_asr_wer_pct"]["delta"] > 10.0
+    assert rep_oasr["gate"]["open_asr_wer_non_inferiority"]["passed"] is False
+    assert rep_oasr["gate"]["passed"] is False
+    assert any("open_asr_wer_non_inferiority" in reason for reason in rep_oasr["gate"]["failure_reasons"])
+
+    # 10. Multilingual dataset protects `language:en` so English cannot regress behind non-English gains.
+    multi_a = [
+        *[
+            {
+                "id": f"de{i}",
+                "category": "speech",
+                "language": "de",
+                "ref": "das haus ist groß",
+                "hyp": "falsch falsch falsch falsch",
+            }
+            for i in range(10)
+        ],
+        *[
+            {
+                "id": f"en{i}",
+                "category": "speech",
+                "language": "en",
+                "ref": "hello world today",
+                "hyp": "hello world today",
+            }
+            for i in range(4)
+        ],
+    ]
+    multi_b = [
+        *[
+            {
+                "id": f"de{i}",
+                "category": "speech",
+                "language": "de",
+                "ref": "das haus ist groß",
+                "hyp": "das haus ist groß",
+            }
+            for i in range(10)
+        ],
+        *[
+            {
+                "id": f"en{i}",
+                "category": "speech",
+                "language": "en",
+                "ref": "hello world today",
+                "hyp": "hello wrong today",
+            }
+            for i in range(4)
+        ],
+    ]
+    rep_multi = eval_compare.compare_scored_items(multi_a, multi_b, n_resamples=400)
+    assert rep_multi["metrics"]["norm_wer_pct"]["delta"] < -20.0
+    assert "language:en" in rep_multi["gate"]["protected_slices"]
+    assert rep_multi["gate"]["protected_slices"]["language:en"]["passed"] is False
+    assert rep_multi["gate"]["protected_slices_ok"] is False
+    assert rep_multi["gate"]["passed"] is False
+
+    # Monolingual English suite does not duplicate an unnecessary `language:en` protected slice.
+    mono_en = eval_compare.compare_scored_items(stutter_base, stutter_base, n_resamples=200)
+    assert "language:en" not in mono_en["gate"]["protected_slices"]
+    assert mono_en["gate"]["passed"] is True
+
 
 # --- 3. MIL audit, Matrix8 bounds, SwiGLU gauge enforcement, GPTQ PSD & Q8 parity ---
 

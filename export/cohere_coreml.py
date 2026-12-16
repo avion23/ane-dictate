@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import hashlib
 import json
 import math
 import os
@@ -41,6 +40,10 @@ from ane_weights.acoustics import (  # noqa: E402
     conditioned_live_window,
     multi_condition_copies,
     random_boundary_crop,
+)
+from ane_weights.cohere.hf_bundle import (  # noqa: E402
+    verify_cohere_bundle_manifest,
+    write_cohere_bundle_manifest,
 )
 from ane_weights.cohere.model import fold_depthwise_bn  # noqa: E402
 from ane_weights.cohere.spec import (  # noqa: E402
@@ -1966,33 +1969,8 @@ def export_cohere_bundle(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
     )
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    manifest_files: dict[str, dict[str, object]] = {}
-    for fpath in sorted(p for p in out_dir.rglob("*") if p.is_file() and p.name != "bundle_manifest.json"):
-        rel = fpath.relative_to(out_dir).as_posix()
-        h = hashlib.sha256()
-        with fpath.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        manifest_files[rel] = {"bytes": fpath.stat().st_size, "sha256": h.hexdigest()}
-    if len(stage_ranges) > 1:
-        encoder_layout = "staged_chain"
-    elif len(buckets) > 1:
-        encoder_layout = "dual_bucket"
-    else:
-        encoder_layout = "single_bucket"
-    bundle_manifest = {
-        "schema_version": 1,
-        "model_family": "cohere",
-        "model_type": "cohere_asr_v2",
-        "precision": precision,
-        "encoder_layout": encoder_layout,
-        "stages": len(stage_ranges),
-        "buckets": list(buckets),
-        "head_file": "cpu_head.safetensors",
-        "vocab_file": "cohere_vocab.json",
-        "files": manifest_files,
-    }
-    (out_dir / "bundle_manifest.json").write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
+    write_cohere_bundle_manifest(out_dir, precision=precision)
+    verify_cohere_bundle_manifest(out_dir, expected_precision=precision)
     return report
 
 

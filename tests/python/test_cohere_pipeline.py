@@ -629,12 +629,15 @@ def test_verify_cohere_bundle_catches_every_eternal_law_violation(tmp_path: Path
     with pytest.raises(ValueError, match="sha256 mismatch"):
         verify_cohere_bundle(b_sha, verify_sha256=True)
 
-    # 11. Missing bundle_manifest.json fails loudly when verify_sha256=True.
+    # 11. Missing bundle_manifest.json fails closed by default (even when verify_sha256=False);
+    #     explicit require_manifest=False opts out only when verify_sha256=False.
     b_noman = _make_synthetic_cohere_bundle(tmp_path / "no_manifest", precision="q4")
     (b_noman / "bundle_manifest.json").unlink()
     with pytest.raises(FileNotFoundError, match="missing bundle_manifest.json"):
         verify_cohere_bundle(b_noman, verify_sha256=True)
-    assert verify_cohere_bundle(b_noman, verify_sha256=False)["manifest"] == {"present": False}
+    with pytest.raises(FileNotFoundError, match="missing bundle_manifest.json"):
+        verify_cohere_bundle(b_noman, verify_sha256=False)
+    assert verify_cohere_bundle(b_noman, verify_sha256=False, require_manifest=False)["manifest"] == {"present": False}
 
     # 12. Manifest rejects path traversal, invalid sha256 hex, symlinks, bool fields, duplicate keys & untracked files.
     b_sec = _make_synthetic_cohere_bundle(tmp_path / "bad_sec", precision="q4")
@@ -1331,6 +1334,7 @@ def test_cohere_pipeline_gptq_w4_fail_fast_and_forwarding(
             "--buckets",
             "112",
             "--allow-missing-fp8-scales",
+            "--skip-eval-gates",
             "--gptq-w4",
             "--calib-clips",
             str(clip_wav),
@@ -1605,3 +1609,173 @@ def test_export_cpu_head_and_vocab_propagates_derived_provenance_only(tmp_path: 
     assert attr_meta[DERIVED_META_KEY] == "1"
     assert attr_meta[SOURCE_SHA_META_KEY] == "b" * 64
     assert attr_meta[STAGE_META_KEY] == "cohere_weight_edit_combined"
+
+
+def test_cohere_pipeline_fail_closed_promotion_standalone_quality_and_vocab_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    from ane_weights import asr_metrics as am
+    from ane_weights.cohere import pipeline as cohere_pipeline
+
+    # 1. Omitting both --eval-stream and --skip-eval-gates fails closed without promoting.
+    model_dir = _make_minimal_cohere_checkpoint_dir(tmp_path / "fc_model", filename="model.stock.safetensors")
+    out_bundle = tmp_path / "should_not_promote"
+    with pytest.raises(ValueError, match="--skip-eval-gates"):
+        run_cohere_pipeline(model_dir, out_bundle, precision="q4", buckets=(112,), allow_missing_fp8_scales=True)
+    assert not out_bundle.exists()
+
+    # Explicitly opting in with skip_eval_gates=True promotes cleanly.
+    def _fake_export(_m_dir: Path, st_bundle: Path, **_kwargs: object) -> dict[str, object]:
+        _make_synthetic_cohere_bundle(st_bundle.parent, precision="q4", buckets=(112,), write_fp8_scales=False)
+        return {"precision": "q4"}
+
+    monkeypatch.setattr(
+        cohere_pipeline,
+        "_load_exporter_module",
+        lambda: SimpleNamespace(export_cohere_bundle=_fake_export, GptqMomentMode=lambda m: f"mode:{m}"),
+    )
+    rep_skip = run_cohere_pipeline(
+        model_dir,
+        out_bundle,
+        precision="q4",
+        buckets=(112,),
+        allow_missing_fp8_scales=True,
+        skip_eval_gates=True,
+    )
+    assert rep_skip["passed"] is True and rep_skip["promoted"] is True
+    assert rep_skip["gates"] == {"skipped": True, "skip_eval_gates": True}
+    assert out_bundle.is_dir()
+
+    # 2. Standalone quality gate (eval_stream without baseline_quality_json) fails closed on bad exports.
+    def _run_standalone(
+        summary_payload: dict[str, object], *, eval_mode: str = "batch"
+    ) -> tuple[bool, dict[str, object]]:
+        def _fake_sub(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            out_path = Path(cmd[cmd.index("--json") + 1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg = cmd[cmd.index("--configs") + 1]
+            out_path.write_text(json.dumps({cfg: summary_payload}), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", _fake_sub)
+        return _run_quality_and_bench_gates(
+            staging_model_root=tmp_path,
+            precision="q4",
+            eval_stream_bin=tmp_path / "eval-stream",
+            bench_bin=None,
+            baseline_quality_json=None,
+            baseline_bench_json=None,
+            lang="en",
+            snr_sweep=False,
+            eval_mode=eval_mode,
+            artifacts_dir=tmp_path / f"standalone_{eval_mode}",
+        )
+
+    def _row(cat: str, ref: str, hyp: str) -> dict[str, object]:
+        return am.score_row(
+            {"id": f"{cat}_{len(ref)}", "category": cat, "wav": "/t/a.wav", "ref": ref},
+            {
+                "wav": "/t/a.wav",
+                "text": hyp,
+                "eval_count": 1,
+                "encoder_ms": 4.0,
+                "total_ms": 6.0,
+                "audio_s": 1.0,
+                "duty_pct": 0.4,
+            },
+        )
+
+    good_summary = am.summarize([_row("clean", "hello world today", "hello world today"), _row("nonspeech", "", "")])
+    good_summary["severe_noise_norm_wer_pct"] = 12.5
+    ok_pass, ok_rep = _run_standalone(good_summary, eval_mode="live")
+    assert ok_pass is True and ok_rep["quality"]["passed"] is True
+    assert ok_rep["quality"]["standalone_gate"]["passed"] is True
+
+    # 2a. Non-speech hallucination fails standalone gate.
+    halluc_summary = am.summarize(
+        [_row("clean", "hello world today", "hello world today"), _row("nonspeech", "", "thank you")]
+    )
+    h_pass, h_rep = _run_standalone(halluc_summary, eval_mode="batch")
+    assert h_pass is False and h_rep["quality"]["passed"] is False
+    assert any("nonspeech_hallucinated_words" in r for r in h_rep["quality"]["standalone_gate"]["failure_reasons"])
+
+    # 2b. Live adjacent duplicate stutter fails standalone gate.
+    stutter_summary = am.summarize([_row("clean", "hello world today", "hello hello world today")])
+    s_pass, s_rep = _run_standalone(stutter_summary, eval_mode="live")
+    assert s_pass is False and s_rep["quality"]["passed"] is False
+    assert any("adjacent_duplicates" in r for r in s_rep["quality"]["standalone_gate"]["failure_reasons"])
+
+    # 2c. 100% WER export fails standalone gate.
+    bad_wer_summary = am.summarize([_row("clean", "hello world today", "completely wrong garbage")])
+    w_pass, w_rep = _run_standalone(bad_wer_summary, eval_mode="batch")
+    assert w_pass is False and w_rep["quality"]["passed"] is False
+    assert any("normalized_speech_wer_pct" in r for r in w_rep["quality"]["standalone_gate"]["failure_reasons"])
+
+    # 2d. NaN WER or NaN severe_noise_norm_wer_pct fails standalone gate.
+    nan_summary = {**good_summary, "severe_noise_norm_wer_pct": float("nan")}
+    n_pass, n_rep = _run_standalone(nan_summary, eval_mode="batch")
+    assert n_pass is False and any(
+        "severe_noise_norm_wer_pct" in r for r in n_rep["quality"]["standalone_gate"]["failure_reasons"]
+    )
+
+    # 3. CLI `cohere-pipeline verify` defaults to verify_sha256=True and supports --no-verify-sha256 opt-out.
+    b_cli = _make_synthetic_cohere_bundle(tmp_path / "cli_sha_default", precision="q4", buckets=(16,))
+    (b_cli / "encoder_t16.mlmodelc" / "metadata.json").write_text("  ", encoding="utf-8")
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        cli_main(["cohere-pipeline", "verify", "--bundle", str(b_cli)])
+    assert cli_main(["cohere-pipeline", "verify", "--bundle", str(b_cli), "--no-verify-sha256"]) == 0
+
+    # 4. Tightened cohere_vocab.json validation: special_ids invariants and <0xHH> byte-piece round-trip.
+    b_voc = _make_synthetic_cohere_bundle(tmp_path / "vocab_checks", precision="q4", buckets=(16,))
+    voc_path = b_voc / "cohere_vocab.json"
+    orig_voc = json.loads(voc_path.read_text(encoding="utf-8"))
+
+    # Valid <0xHH> byte fallback pieces pass.
+    ok_bytes_voc = json.loads(json.dumps(orig_voc))
+    ok_bytes_voc["pieces"][40] = "<0x41>"
+    ok_bytes_voc["pieces"][41] = "<0xC3>"
+    ok_bytes_voc["pieces"][42] = "<0xA9>"
+    voc_path.write_text(json.dumps(ok_bytes_voc), encoding="utf-8")
+    assert verify_cohere_bundle(b_voc, verify_sha256=False)["passed"] is True
+
+    # Unsorted / duplicate / out-of-range / incomplete special_ids rejected.
+    bad_special_cases = [
+        ("unsorted", list(reversed(orig_voc["special_ids"])), "strictly sorted"),
+        ("duplicate", orig_voc["special_ids"] + [orig_voc["special_ids"][-1]], "strictly sorted"),
+        ("out_of_range", orig_voc["special_ids"] + [999], "out of range"),
+        (
+            "missing_control",
+            [sid for sid in orig_voc["special_ids"] if sid != orig_voc["eos_id"]],
+            "missing required control",
+        ),
+    ]
+    for _label, bad_sids, err_pat in bad_special_cases:
+        v_bad = json.loads(json.dumps(orig_voc))
+        v_bad["special_ids"] = bad_sids
+        voc_path.write_text(json.dumps(v_bad), encoding="utf-8")
+        with pytest.raises(ValueError, match=err_pat):
+            verify_cohere_bundle(b_voc, verify_sha256=False)
+
+    # Malformed <0xGG>, duplicate byte piece, and byte piece inside special_ids all rejected.
+    v_mal = json.loads(json.dumps(orig_voc))
+    v_mal["pieces"][40] = "<0xGG>"
+    voc_path.write_text(json.dumps(v_mal), encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed <0xHH>"):
+        verify_cohere_bundle(b_voc, verify_sha256=False)
+
+    v_dup = json.loads(json.dumps(orig_voc))
+    v_dup["pieces"][40] = "<0x41>"
+    v_dup["pieces"][41] = "<0x41>"
+    voc_path.write_text(json.dumps(v_dup), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate <0xHH>"):
+        verify_cohere_bundle(b_voc, verify_sha256=False)
+
+    v_sp_byte = json.loads(json.dumps(orig_voc))
+    v_sp_byte["pieces"][40] = "<0x41>"
+    v_sp_byte["special_ids"] = sorted([*v_sp_byte["special_ids"], 40])
+    voc_path.write_text(json.dumps(v_sp_byte), encoding="utf-8")
+    with pytest.raises(ValueError, match="must not be in special_ids"):
+        verify_cohere_bundle(b_voc, verify_sha256=False)

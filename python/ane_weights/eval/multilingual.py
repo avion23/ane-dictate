@@ -600,7 +600,7 @@ def evaluate_multilingual(
     *,
     binary: str | Path,
     model: str | Path,
-    backend: str = "parakeet-coreml",
+    backend: str = "cohere-coreml",
     precision: str = "q8",
     mode: str = "both",
     vocab_path: str | Path,
@@ -709,12 +709,16 @@ def evaluate_multilingual(
 def add_multilingual_arguments(parser: argparse.ArgumentParser) -> None:
     """Registers CLI arguments for ``eval-multilingual``."""
     parser.add_argument("--binary", default="./build/eval-stream", help="Path to eval-stream binary.")
-    parser.add_argument("--model", default=str(default_model_dir()), help="Parakeet model directory.")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Model directory (default: cohere for cohere-* backends, parakeet otherwise).",
+    )
     parser.add_argument(
         "--backend",
-        default="parakeet-coreml",
-        choices=("parakeet-ane", "parakeet-coreml", "parakeet-mlx", "whistle"),
-        help="ASR backend passed to eval-stream.",
+        default="cohere-coreml",
+        choices=("cohere-coreml", "cohere-cpu", "parakeet-ane", "parakeet-coreml", "parakeet-mlx", "whistle"),
+        help="ASR backend passed to eval-stream (default: cohere-coreml).",
     )
     parser.add_argument("--precision", default="q8", choices=("q8", "q4"), help="Quantization precision.")
     parser.add_argument(
@@ -806,10 +810,15 @@ def run_multilingual(args: argparse.Namespace) -> int:
         binary = Path(args.binary)
         if not binary.is_file():
             raise FileNotFoundError(f"eval-stream binary not found: {binary}")
+        resolved_model = (
+            args.model
+            if args.model
+            else str(default_model_dir("cohere" if str(args.backend).startswith("cohere") else "parakeet"))
+        )
         payload = evaluate_multilingual(
             manifest,
             binary=binary,
-            model=args.model,
+            model=resolved_model,
             backend=args.backend,
             precision=args.precision,
             mode=args.mode,

@@ -230,6 +230,8 @@ _MIL_PARAM_RE = re.compile(r"tensor<(?P<dtype>\w+),\s*\[(?P<shape>[^\]]*)\]>\s+(
 _SINGLE_STAGE_ENC_RE = re.compile(r"^encoder_t(?P<cap>\d+)\.mlmodelc$")
 _MULTI_STAGE_ENC_RE = re.compile(r"^encoder_s(?P<stage>\d+)_t(?P<cap>\d+)\.mlmodelc$")
 _COHERE_MIL_RMSNORM_SITES: tuple[str, ...] = ("n1", "na", "nc", "n2")
+_BYTE_PIECE_RE = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
+_STANDALONE_MAX_WER_PCT: float = 25.0
 
 
 def current_rss_high_water_bytes(*, who: int = resource.RUSAGE_SELF) -> int:
@@ -1010,14 +1012,16 @@ def _audit_bundle_manifest(
     buckets: Sequence[int],
     stage_dirs: Sequence[Path],
     verify_sha256: bool,
+    require_manifest: bool = True,
 ) -> dict[str, Any]:
     manifest_path = bundle_dir / "bundle_manifest.json"
     if manifest_path.is_symlink():
         raise ValueError(f"{manifest_path}: symlink not permitted for bundle_manifest.json")
     if not manifest_path.is_file():
-        if verify_sha256:
+        if verify_sha256 or require_manifest:
             raise FileNotFoundError(
-                f"{manifest_path}: missing bundle_manifest.json (required when verify_sha256=True)"
+                f"{manifest_path}: missing bundle_manifest.json "
+                "(pass require_manifest=False / --allow-missing-manifest to explicitly opt out)"
             )
         return {"present": False}
     man = load_strict_json_object(manifest_path)
@@ -1098,6 +1102,82 @@ def _audit_bundle_manifest(
     }
 
 
+def _validate_cohere_vocab(
+    vocab: Mapping[str, Any],
+    cfg: CohereConfig,
+    vocab_path: Path,
+) -> tuple[list[str], dict[str, int]]:
+    """Validates pieces, control_ids round-trip, special_ids invariants, and `<0xHH>` byte-piece round-trip."""
+    pieces = vocab.get("pieces")
+    control_ids = vocab.get("control_ids")
+    if not isinstance(pieces, list) or len(pieces) != cfg.dec_vocab or any(not isinstance(p, str) for p in pieces):
+        got_len = len(pieces) if isinstance(pieces, list) else None
+        raise ValueError(f"{vocab_path}: expected {cfg.dec_vocab} string vocab pieces, got {got_len}")
+    if not isinstance(control_ids, dict):
+        raise ValueError(f"{vocab_path}: missing control_ids mapping")
+
+    required_controls = (*COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS, "<|nospeech|>", "<|nopnc|>")
+    for token in required_controls:
+        tid = control_ids.get(token)
+        if type(tid) is not int or not 0 <= tid < len(pieces) or pieces[tid] != token:
+            raise ValueError(f"{vocab_path}: control token {token!r} fails vocabulary round trip")
+    for key, token in (("eos_id", "<|endoftext|>"), ("nospeech_id", "<|nospeech|>")):
+        if type(vocab.get(key)) is not int or vocab[key] != control_ids[token]:
+            raise ValueError(f"{vocab_path}: {key} does not match {token}")
+
+    raw_special_ids = vocab.get("special_ids")
+    if not isinstance(raw_special_ids, list) or not raw_special_ids:
+        raise ValueError(f"{vocab_path}: missing or empty special_ids list")
+    prev_sid = -1
+    special_id_set: set[int] = set()
+    for sid in raw_special_ids:
+        if type(sid) is not int or not 0 <= sid < len(pieces):
+            raise ValueError(f"{vocab_path}: special_ids entry {sid!r} out of range [0, {len(pieces)})")
+        if sid <= prev_sid:
+            raise ValueError(
+                f"{vocab_path}: special_ids must be strictly sorted and unique (found {sid} after {prev_sid})"
+            )
+        prev_sid = sid
+        special_id_set.add(sid)
+
+    missing_special_controls = sorted(
+        tok for tok in required_controls if tok != "\u2581" and control_ids[tok] not in special_id_set
+    )
+    if missing_special_controls:
+        raise ValueError(f"{vocab_path}: special_ids missing required control token IDs: {missing_special_controls}")
+
+    byte_pieces: dict[int, int] = {}
+    for tid, piece in enumerate(pieces):
+        if piece.startswith("<0x") and piece.endswith(">"):
+            m_hex = _BYTE_PIECE_RE.match(piece)
+            if m_hex is None:
+                raise ValueError(f"{vocab_path}: malformed <0xHH> byte piece {piece!r} at id {tid}")
+            if tid in special_id_set:
+                raise ValueError(f"{vocab_path}: byte piece {piece!r} (id {tid}) must not be in special_ids")
+            bval = int(m_hex.group(1), 16)
+            if bval in byte_pieces:
+                raise ValueError(
+                    f"{vocab_path}: duplicate <0xHH> byte piece for 0x{bval:02X} at ids {byte_pieces[bval]} and {tid}"
+                )
+            if bytes([bval])[0] != bval or int(pieces[tid][3:5], 16) != bval:
+                raise ValueError(f"{vocab_path}: byte piece {piece!r} failed round-trip decode")
+            byte_pieces[bval] = tid
+
+    if byte_pieces:
+        if 0x41 in byte_pieces and bytes([int(pieces[byte_pieces[0x41]][3:5], 16)]).decode("ascii") != "A":
+            raise ValueError(f"{vocab_path}: <0x41> byte piece failed ASCII round-trip")
+        if 0xC3 in byte_pieces and 0xA9 in byte_pieces:
+            decoded_e_acute = bytes(
+                [int(pieces[byte_pieces[0xC3]][3:5], 16), int(pieces[byte_pieces[0xA9]][3:5], 16)]
+            ).decode("utf-8")
+            if decoded_e_acute != "\u00e9":
+                raise ValueError(f"{vocab_path}: <0xC3><0xA9> byte pieces failed UTF-8 round-trip")
+        if len(pieces) >= 512 and len(byte_pieces) != 256:
+            raise ValueError(f"{vocab_path}: incomplete <0xHH> byte-fallback table ({len(byte_pieces)}/256)")
+
+    return pieces, control_ids
+
+
 def verify_cohere_bundle(
     bundle_dir: Path,
     *,
@@ -1106,6 +1186,7 @@ def verify_cohere_bundle(
     allow_missing_fp8_scales: bool = False,
     allow_legacy_ungauged: bool = False,
     verify_sha256: bool = False,
+    require_manifest: bool = True,
     report_json: Path | None = None,
 ) -> dict[str, Any]:
     """Audits an exported Cohere `.mlmodelc` + `cpu_head_v2` bundle directly from disk (fast, low-RAM, no re-export).
@@ -1118,7 +1199,7 @@ def verify_cohere_bundle(
          FP16 depthwise convs, masked attention, zero chained CPU-fallback weight ops, cross-bucket tier parity.
       3. ANE `Q8` `fp8 < 150` MAC law and massive-activation `fp8 >= 1000` FP16 law against `fp8_scales.safetensors`.
       4. Hard iOS Jetsam & ANECompilerService XPC byte budgets (`validate_bundle_jetsam_budget`).
-      5. `bundle_manifest.json` schema and file completeness (with optional full SHA-256 verification).
+      5. `bundle_manifest.json` schema and file completeness (required by default; optional full SHA-256 verification).
     """
     t_start = time.time()
     rss = _RssStageTracker(tag="cohere-pipeline:verify", t_start=t_start)
@@ -1134,21 +1215,7 @@ def verify_cohere_bundle(
         raise FileNotFoundError(f"Missing {vocab_path}")
     vocab = load_strict_json_object(vocab_path)
     cfg = _config_from_cohere_vocab(vocab)
-    pieces = vocab.get("pieces")
-    control_ids = vocab.get("control_ids")
-    if not isinstance(pieces, list) or len(pieces) != cfg.dec_vocab:
-        got_len = len(pieces) if isinstance(pieces, list) else None
-        raise ValueError(f"{vocab_path}: expected {cfg.dec_vocab} vocab pieces, got {got_len}")
-    if not isinstance(control_ids, dict):
-        raise ValueError(f"{vocab_path}: missing control_ids mapping")
-
-    for token in (*COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS, "<|nospeech|>", "<|nopnc|>"):
-        tid = control_ids.get(token)
-        if type(tid) is not int or not 0 <= tid < len(pieces) or pieces[tid] != token:
-            raise ValueError(f"{vocab_path}: control token {token!r} fails vocabulary round trip")
-    for key, token in (("eos_id", "<|endoftext|>"), ("nospeech_id", "<|nospeech|>")):
-        if type(vocab.get(key)) is not int or vocab[key] != control_ids[token]:
-            raise ValueError(f"{vocab_path}: {key} does not match {token}")
+    pieces, control_ids = _validate_cohere_vocab(vocab, cfg, vocab_path)
 
     # 1. cpu_head_v2 allowlist, dtypes, shapes, finiteness, and control-token vitality.
     cpu_head_report = _audit_cohere_cpu_head_v2(bundle_path / "cpu_head.safetensors", cfg, control_ids, pieces)
@@ -1261,7 +1328,7 @@ def verify_cohere_bundle(
         stage_bytes_by_bucket=stage_bytes_by_bucket,
     )
 
-    # 5. Bundle manifest integrity gate (when present).
+    # 5. Bundle manifest integrity gate (required by default unless require_manifest=False).
     manifest_report = _audit_bundle_manifest(
         bundle_path,
         precision=resolved_precision,
@@ -1269,6 +1336,7 @@ def verify_cohere_bundle(
         buckets=sorted(stages_by_bucket),
         stage_dirs=all_stage_dirs,
         verify_sha256=verify_sha256,
+        require_manifest=require_manifest,
     )
     rss.mark("done")
 
@@ -1373,6 +1441,82 @@ def _atomic_promote_dir(staging_bundle: Path, target_bundle: Path) -> None:
             shutil.rmtree(backup)
 
 
+def _is_finite_number(val: object) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def _evaluate_standalone_quality_gate(
+    cfg_entry: Mapping[str, Any],
+    *,
+    eval_mode: str,
+    max_norm_wer_pct: float = _STANDALONE_MAX_WER_PCT,
+    max_open_asr_wer_pct: float = _STANDALONE_MAX_WER_PCT,
+) -> dict[str, Any]:
+    """Fail-closed standalone quality invariants when `--eval-stream` runs without `--baseline-quality-json`."""
+    failures: list[str] = []
+    items = cfg_entry.get("items")
+    if not isinstance(items, list) or not items:
+        failures.append("scored items list is empty")
+        items = []
+
+    raw_ns = cfg_entry.get("nonspeech_hallucinated_words")
+    if raw_ns is None:
+        ns_words = sum(
+            int(r.get("hyp_words", 0))
+            for r in items
+            if isinstance(r, Mapping) and int(r.get("ref_words", 0)) == 0 and int(r.get("norm_ref_words", 0)) == 0
+        )
+    elif isinstance(raw_ns, bool) or not isinstance(raw_ns, int):
+        failures.append(f"invalid nonspeech_hallucinated_words={raw_ns!r}")
+        ns_words = -1
+    else:
+        ns_words = raw_ns
+    if ns_words != 0:
+        failures.append(f"nonspeech_hallucinated_words={ns_words} != 0")
+
+    raw_adj = cfg_entry.get("adjacent_duplicates")
+    adj_dups: int | None
+    if raw_adj is not None:
+        if isinstance(raw_adj, bool) or not isinstance(raw_adj, int):
+            failures.append(f"invalid adjacent_duplicates={raw_adj!r}")
+            adj_dups = -1
+        else:
+            adj_dups = raw_adj
+    elif items and any(isinstance(r, Mapping) and "adjacent_duplicates" in r for r in items):
+        adj_dups = sum(int(r.get("adjacent_duplicates", 0)) for r in items if isinstance(r, Mapping))
+    else:
+        adj_dups = None
+    if eval_mode == "live" and adj_dups is not None and adj_dups != 0:
+        failures.append(f"live adjacent_duplicates={adj_dups} != 0")
+
+    norm_wer = cfg_entry.get("normalized_speech_wer_pct")
+    if not _is_finite_number(norm_wer) or not (0.0 <= float(norm_wer) <= max_norm_wer_pct):
+        failures.append(f"normalized_speech_wer_pct={norm_wer!r} outside [0.0, {max_norm_wer_pct}]")
+
+    open_wer = cfg_entry.get("open_asr_speech_wer_pct")
+    if open_wer is None:
+        open_wer = cfg_entry.get("open_asr_wer_pct")
+    if not _is_finite_number(open_wer) or not (0.0 <= float(open_wer) <= max_open_asr_wer_pct):
+        failures.append(f"open_asr_wer_pct={open_wer!r} outside [0.0, {max_open_asr_wer_pct}]")
+
+    severe_wer = cfg_entry.get("severe_noise_norm_wer_pct")
+    if severe_wer is not None and (not _is_finite_number(severe_wer) or float(severe_wer) < 0.0):
+        failures.append(f"severe_noise_norm_wer_pct={severe_wer!r} is non-finite or negative")
+
+    return {
+        "passed": len(failures) == 0,
+        "eval_mode": eval_mode,
+        "nonspeech_hallucinated_words": ns_words,
+        "adjacent_duplicates": adj_dups,
+        "normalized_speech_wer_pct": float(norm_wer) if _is_finite_number(norm_wer) else None,
+        "open_asr_wer_pct": float(open_wer) if _is_finite_number(open_wer) else None,
+        "severe_noise_norm_wer_pct": float(severe_wer) if _is_finite_number(severe_wer) else None,
+        "max_norm_wer_pct": max_norm_wer_pct,
+        "max_open_asr_wer_pct": max_open_asr_wer_pct,
+        "failure_reasons": failures,
+    }
+
+
 def _run_quality_and_bench_gates(
     *,
     staging_model_root: Path,
@@ -1431,11 +1575,19 @@ def _run_quality_and_bench_gates(
         if not isinstance(cfg_entry, dict) or not isinstance(cfg_entry.get("items"), list):
             raise ValueError(f"{cand_q_json}: missing scored config {cfg_spec!r}")
         q_summary = {k: v for k, v in cfg_entry.items() if k != "items"}
+        standalone_gate: dict[str, Any] | None = None
+        q_passed = True
+        if baseline_quality_json is None:
+            standalone_gate = _evaluate_standalone_quality_gate(cfg_entry, eval_mode=eval_mode)
+            q_passed = bool(standalone_gate["passed"])
+            if not q_passed:
+                all_passed = False
         gate_report["quality"] = {
-            "passed": True,
+            "passed": q_passed,
             "config": cfg_spec,
             "report_path": str(cand_q_json),
             "summary": q_summary,
+            "standalone_gate": standalone_gate,
         }
 
         if baseline_quality_json is not None:
@@ -1532,6 +1684,7 @@ def run_cohere_pipeline(
     baseline_quality_json: Path | None = None,
     baseline_bench_json: Path | None = None,
     baseline_quality_config: str | None = None,
+    skip_eval_gates: bool = False,
     lang: str = "en",
     snr_sweep: bool = True,
     eval_mode: str = "batch",
@@ -1576,6 +1729,11 @@ def run_cohere_pipeline(
             raise ValueError("Report must not overlap the bundle or overwrite model inputs")
     if 112 not in buckets:
         raise ValueError("Runtime promotion requires the T112 bucket")
+    if not dry_run and eval_stream_bin is None and not skip_eval_gates:
+        raise ValueError(
+            "Promotion without --eval-stream is blocked by default "
+            "(pass --eval-stream <bin> or explicitly opt out with --skip-eval-gates)"
+        )
     staging_parent: Path | None = None
 
     report: dict[str, Any] = {
@@ -1714,11 +1872,13 @@ def run_cohere_pipeline(
         rss.mark("bundle_verified")
         fsm.dispatch(CoherePipelineEvent.EXPORT_OK)
 
-        # Step 4: Optional paired quality & latency non-inferiority gates.
+        # Step 4: Quality & latency gates (promotion without --eval-stream requires explicit --skip-eval-gates).
         if eval_stream_bin is None and bench_bin is None:
+            if not skip_eval_gates:
+                raise ValueError("Cannot skip evaluation gates without skip_eval_gates=True")
             fsm.dispatch(CoherePipelineEvent.EVAL_SKIPPED)
             gates_passed = True
-            report["gates"] = {"skipped": True}
+            report["gates"] = {"skipped": True, "skip_eval_gates": True}
         else:
             artifacts_dir = staging_parent / "gate_artifacts"
             artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -1879,7 +2039,12 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Disable multi-condition room/cafe/reverb/low-SNR acoustic augmentation on --gptq-w4 calibration clips.",
     )
-    parser.add_argument("--eval-stream", type=Path, default=None, help="Optional eval-stream binary for quality gate.")
+    parser.add_argument("--eval-stream", type=Path, default=None, help="eval-stream binary for quality gate.")
+    parser.add_argument(
+        "--skip-eval-gates",
+        action="store_true",
+        help="Explicitly allow promotion without --eval-stream quality gates (default: fail closed).",
+    )
     parser.add_argument("--bench-bin", type=Path, default=None, help="Optional ane-dictate binary for latency gate.")
     parser.add_argument(
         "--baseline-quality-json",
@@ -1934,10 +2099,24 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Explicitly permit auditing legacy bundles built without SwiGLU down / Conformer pw2 input gauges.",
     )
-    p_ver.add_argument(
+    sha_group = p_ver.add_mutually_exclusive_group()
+    sha_group.add_argument(
         "--verify-sha256",
+        dest="verify_sha256",
         action="store_true",
-        help="Verify full SHA-256 digests for every file listed in bundle_manifest.json.",
+        default=True,
+        help="Verify full SHA-256 digests for every file listed in bundle_manifest.json (default).",
+    )
+    sha_group.add_argument(
+        "--no-verify-sha256",
+        dest="verify_sha256",
+        action="store_false",
+        help="Skip full SHA-256 digest verification (schema & size checks still run).",
+    )
+    p_ver.add_argument(
+        "--allow-missing-manifest",
+        action="store_true",
+        help="Explicitly permit auditing a bundle without bundle_manifest.json (requires --no-verify-sha256).",
     )
     p_ver.add_argument("--json", type=Path, default=None, help="Optional output JSON report path.")
 
@@ -1954,6 +2133,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
                     allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),
                     allow_legacy_ungauged=bool(getattr(args, "allow_legacy_ungauged", False)),
                     verify_sha256=bool(args.verify_sha256),
+                    require_manifest=not bool(getattr(args, "allow_missing_manifest", False)),
                     report_json=args.json,
                 )
                 ml = res["mac_law"]
@@ -2005,6 +2185,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         baseline_quality_json=args.baseline_quality_json,
         baseline_bench_json=args.baseline_bench_json,
         baseline_quality_config=args.baseline_config,
+        skip_eval_gates=bool(getattr(args, "skip_eval_gates", False)),
         lang=str(args.lang),
         snr_sweep=not bool(args.no_snr_sweep),
         eval_mode=str(args.eval_mode),

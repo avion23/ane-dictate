@@ -524,9 +524,13 @@ def test_health_probes_do_not_reward_self_babble_dropped_tail_or_stray_question(
     del voices['nl']
     with pytest.raises(ValueError, match='nl'):
         hg.run_live_health_gates(eval_stream_bin=tmp_path, model_dir=tmp_path)
-    monkeypatch.setattr(hg, 'audit_coreml_bundle_mil', lambda path: {'sticky_inf_count': None})
-    with pytest.raises(ValueError, match='measured'):
-        hg._audit_m2_sticky_inf(tmp_path, 'cohere-coreml', 'q8')
+    monkeypatch.setattr(
+        hg,
+        'audit_coreml_bundle_mil',
+        lambda path: {'models_audited': ['encoder_t112.mlmodelc'], 'blob_records': 10, 'sticky_inf_count': None},
+    )
+    mil_res = hg._audit_coreml_bundle_mil(tmp_path, 'cohere-coreml', 'q8')
+    assert mil_res['sticky_inf_count'] is None and mil_res['blob_records'] == 10
 
 
 def test_held_out_manifest_roles_and_wrapped_prompt_overlap(tmp_path: Path) -> None:

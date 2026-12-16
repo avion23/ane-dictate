@@ -536,8 +536,11 @@ def compare_scored_items(
                 _format_protected_slice_failure("protected slice 'severe_noise'", boot_sev, s_gate)
             )
 
-    # Per-language protected slice checks for all explicit non-English/non-auto languages.
-    lang_names = sorted({am.resolve_item_language(r).lower() for r in sp_a} - {"en", "auto"})
+    # Per-language protected slice checks: protect every explicit non-auto language, including 'en'
+    # whenever the speech set is multilingual (> 1 distinct speech language) so English cannot regress
+    # behind non-English gains.
+    speech_langs = sorted({am.resolve_item_language(r).lower() for r in sp_a} - {"auto"})
+    lang_names = speech_langs if len(speech_langs) > 1 else [lg for lg in speech_langs if lg != "en"]
     for l_idx, lg in enumerate(lang_names):
         l_pos = [i for i, r in enumerate(sp_a) if am.resolve_item_language(r).lower() == lg]
         boot_l = st.paired_ratio_bootstrap(
@@ -599,6 +602,12 @@ def compare_scored_items(
     )
     if not wer_ni["passed"]:
         failure_reasons.append("norm_wer_non_inferiority failed")
+
+    open_asr_wer_ni = st.tost_non_inferiority(
+        metrics["open_asr_wer_pct"], margin=max_norm_wer_margin_pct, higher_is_better=False, alpha=alpha
+    )
+    if not open_asr_wer_ni["passed"]:
+        failure_reasons.append("open_asr_wer_non_inferiority failed")
 
     latency_measurements_complete = not bool(missing_candidate_lat_clips) and (
         baseline_lat_count == 0 or latency is not None
@@ -690,7 +699,41 @@ def compare_scored_items(
     if not nonspeech_ok:
         failure_reasons.append("nonspeech hallucinations present")
 
-    gate_passed = bool(wer_ni["passed"]) and latency_ok and protected_ok and punct_ok and ece_ok and nonspeech_ok
+    adj_dup_a = int(sum(int(r["adjacent_duplicates"]) for r in sp_a))
+    adj_dup_b = int(sum(int(r["adjacent_duplicates"]) for r in sp_b))
+    adjacent_duplicates_ok = adj_dup_b <= adj_dup_a
+    adjacent_duplicates_gate = {
+        "passed": adjacent_duplicates_ok,
+        "baseline": adj_dup_a,
+        "candidate": adj_dup_b,
+        "delta": adj_dup_b - adj_dup_a,
+    }
+    if not adjacent_duplicates_ok:
+        failure_reasons.append(f"adjacent_duplicates regressed ({adj_dup_a} -> {adj_dup_b})")
+
+    fillers_a = int(sum(int(r["leaked_fillers"]) for r in sp_a))
+    fillers_b = int(sum(int(r["leaked_fillers"]) for r in sp_b))
+    leaked_fillers_ok = fillers_b <= fillers_a
+    leaked_fillers_gate = {
+        "passed": leaked_fillers_ok,
+        "baseline": fillers_a,
+        "candidate": fillers_b,
+        "delta": fillers_b - fillers_a,
+    }
+    if not leaked_fillers_ok:
+        failure_reasons.append(f"leaked_fillers regressed ({fillers_a} -> {fillers_b})")
+
+    gate_passed = (
+        bool(wer_ni["passed"])
+        and bool(open_asr_wer_ni["passed"])
+        and latency_ok
+        and protected_ok
+        and punct_ok
+        and ece_ok
+        and nonspeech_ok
+        and adjacent_duplicates_ok
+        and leaked_fillers_ok
+    )
 
     compact_metrics = {m_name: _strip_internal(m_val) for m_name, m_val in metrics.items()}
     compact_latency: dict[str, Any] | None = None
@@ -717,6 +760,10 @@ def compare_scored_items(
         },
         "latency": compact_latency,
         "nonspeech": nonspeech,
+        "fluency": {
+            "adjacent_duplicates": {"baseline": adj_dup_a, "candidate": adj_dup_b, "delta": adj_dup_b - adj_dup_a},
+            "leaked_fillers": {"baseline": fillers_a, "candidate": fillers_b, "delta": fillers_b - fillers_a},
+        },
         "calibration": {
             "baseline": cal_a,
             "candidate": cal_b,
@@ -729,6 +776,7 @@ def compare_scored_items(
         "gate": {
             "passed": gate_passed,
             "norm_wer_non_inferiority": wer_ni,
+            "open_asr_wer_non_inferiority": open_asr_wer_ni,
             "mean_lag_non_inferiority": lag_ni,
             "p90_lag_non_inferiority": p90_lag_ni,
             "latency_measurements_complete": latency_measurements_complete,
@@ -738,6 +786,8 @@ def compare_scored_items(
             "aligned_punct_f1_non_inferiority": punct_ni,
             "ece_gate": ece_gate,
             "nonspeech_zero_hallucinations": nonspeech_ok,
+            "adjacent_duplicates_no_regression": adjacent_duplicates_gate,
+            "leaked_fillers_no_regression": leaked_fillers_gate,
             "failure_reasons": failure_reasons,
         },
         "top_utterance_drivers": utt_drivers[:10],
@@ -852,6 +902,15 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
                 f"{_sd(s['delta_pct'], 2, '%')} | "
                 f"{_f(s['p_value'], 4)} | {_f(s['bh_q_value'], 4)} | {_f(s['holm_p_value'], 4)} |"
             )
+
+    fluency = report.get("fluency")
+    if isinstance(fluency, dict):
+        ad = fluency.get("adjacent_duplicates") or {}
+        lf = fluency.get("leaked_fillers") or {}
+        lines.append(
+            f"  [Fluency] Adjacent duplicates: {ad.get('baseline', 0)} -> {ad.get('candidate', 0)} | "
+            f"Leaked fillers: {lf.get('baseline', 0)} -> {lf.get('candidate', 0)}"
+        )
 
     failures = report["gate"].get("failure_reasons") or []
     if failures:
