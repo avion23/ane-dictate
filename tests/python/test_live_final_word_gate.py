@@ -263,10 +263,9 @@ def _resolve_eval_stream_and_model() -> tuple[Path, Path, str]:
         if not model_dir.is_dir():
             pytest.skip(f"Cohere model directory absent at {model_dir} (bare CI)")
 
-    for precision in ("q8", "q4"):
-        if (model_dir / f"coreml_{precision}" / "bundle_manifest.json").is_file():
-            return binary, model_dir, precision
-    pytest.skip(f"Cohere CoreML bundle (coreml_q8 or coreml_q4) absent under {model_dir}")
+    if (model_dir / "coreml_q4" / "bundle_manifest.json").is_file():
+        return binary, model_dir, "q4"
+    pytest.skip(f"Cohere CoreML Q4 bundle (coreml_q4) absent under {model_dir}")
 
 
 def _run_cohere_live(binary: Path, model_dir: Path, precision: str, wavs: list[Path]) -> list[dict[str, Any]]:

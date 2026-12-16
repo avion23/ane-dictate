@@ -96,7 +96,19 @@ float *dup_floats(const std::vector<float> &v) {
 }
 
 constexpr Precision to_precision(dictate_precision_c p) noexcept {
-    return p == DICTATE_PRECISION_Q4 ? Precision::q4 : Precision::q8;
+    switch (p) {
+    case DICTATE_PRECISION_Q4:
+        return Precision::q4;
+    }
+    return Precision::q4;
+}
+
+constexpr dictate_precision_c to_c_precision(Precision p) noexcept {
+    switch (p) {
+    case Precision::q4:
+        return DICTATE_PRECISION_Q4;
+    }
+    return DICTATE_PRECISION_Q4;
 }
 
 void populate_parsed_manifest(dictate_bundle_manifest_c &out, const BundleManifest &parsed) {
@@ -144,7 +156,7 @@ void populate_parsed_manifest(dictate_bundle_manifest_c &out, const BundleManife
     out.schema_version = parsed.schema_version;
     write_str(out.model_family, sizeof(out.model_family), model_family_name(parsed.family));
     write_str(out.model_type, sizeof(out.model_type), parsed.model_type);
-    out.precision = (parsed.precision == Precision::q4) ? DICTATE_PRECISION_Q4 : DICTATE_PRECISION_Q8;
+    out.precision = to_c_precision(parsed.precision);
     write_str(out.precision_name, sizeof(out.precision_name), precision_name(parsed.precision));
     write_str(out.encoder_layout, sizeof(out.encoder_layout), parsed.encoder_layout);
     out.stages = parsed.stages;
@@ -248,7 +260,7 @@ using ManifestGuard = CStructGuard<dictate_bundle_manifest_c, dictate_bundle_man
 using VoiceEditGuard = CStructGuard<dictate_voice_edit_c, dictate_voice_edit_free>;
 
 static_assert(to_precision(DICTATE_PRECISION_Q4) == Precision::q4 &&
-              to_precision(DICTATE_PRECISION_Q8) == Precision::q8);
+              to_c_precision(Precision::q4) == DICTATE_PRECISION_Q4);
 static_assert(std::string_view(phase_cstr(LiveStream::Phase::speech)) == "speech" &&
               to_diag_kind(DICTATE_DIAG_ASR_EVAL) == DiagKind::asr_eval &&
               to_c_voice_cmd_kind(VoiceCommandKind::scratch_that) == DICTATE_VOICE_CMD_SCRATCH_THAT);
@@ -400,7 +412,7 @@ static_assert(offsetof(dictate_speech_ring_c, latest_rms) >= sizeof(SpscSampleRi
 struct dictate_loaded_model_c {
     std::unique_ptr<Transcriber> transcriber;
     std::string loaded_dir;
-    Precision loaded_precision{Precision::q8};
+    Precision loaded_precision{Precision::q4};
     ModelFamily loaded_family{ModelFamily::cohere};
     bool loaded_has_shared{false};
 };
@@ -1015,6 +1027,9 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
     if (!directory || !*directory)
         return fail(1, "Model directory path is empty.");
 
+    if (int(precision) != int(DICTATE_PRECISION_Q4))
+        return fail(1, "Invalid precision; expected Q4 (0).");
+
     try {
         const Precision prec = to_precision(precision);
         const auto prep_start = Clock::now();
@@ -1559,10 +1574,8 @@ int dictate_inspect_bundle_manifest(const char *dir_path, int precision_filter, 
     std::optional<Precision> prec_opt;
     if (precision_filter == int(DICTATE_PRECISION_Q4)) {
         prec_opt = Precision::q4;
-    } else if (precision_filter == int(DICTATE_PRECISION_Q8)) {
-        prec_opt = Precision::q8;
     } else if (precision_filter != -1) {
-        write_str(err_buf, err_cap, "Invalid precision_filter; expected -1, Q4 (0), or Q8 (1).");
+        write_str(err_buf, err_cap, "Invalid precision_filter; expected -1 or Q4 (0).");
         return DICTATE_MANIFEST_ERR_INVALID_ARG;
     }
 
@@ -1694,7 +1707,7 @@ namespace dictate::detail {
     auto loaded = std::make_unique<::dictate_loaded_model_c>();
     loaded->transcriber = std::move(tr);
     loaded->loaded_dir = "test_model";
-    loaded->loaded_precision = Precision::q8;
+    loaded->loaded_precision = Precision::q4;
     loaded->loaded_family = ModelFamily::cohere;
     loaded->loaded_has_shared = false;
     return loaded.release();

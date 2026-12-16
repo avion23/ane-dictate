@@ -580,6 +580,12 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
         "\"cohere_vocab.json\": {\"bytes\": 4.5, \"sha256\": \"" + valid_sha + "\"}, "
         "\"cpu_head.safetensors\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
         "\"encoder_t112.mlmodelc/model.mil\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}}}",
+        // retired q8 precision rejected
+        "{\"schema_version\": 1, \"model_family\": \"cohere\", \"precision\": \"q8\", \"stages\": 1, "
+        "\"head_file\": \"cpu_head.safetensors\", \"vocab_file\": \"cohere_vocab.json\", \"files\": {"
+        "\"cohere_vocab.json\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"cpu_head.safetensors\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}, "
+        "\"encoder_t112.mlmodelc/model.mil\": {\"bytes\": 4, \"sha256\": \"" + valid_sha + "\"}}}",
         // trailing garbage rejected
         strict_3stage_json + " trailing",
     };
@@ -614,19 +620,33 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
     dictate_bundle_manifest_free(&insp);
 
     // On-disk lightweight manifest (no 'files' table) populates has_bundle_info with has_parsed_manifest=false.
-    const fs::path lite_bundle = base / "lite_q8" / "coreml_q8";
+    const fs::path lite_bundle = base / "lite_q4" / "coreml_q4";
     make_mock_mlmodelc(lite_bundle / "encoder_t112.mlmodelc");
     make_mock_mlmodelc(lite_bundle / "encoder_t32.mlmodelc");
     touch_file(lite_bundle / "cpu_head.safetensors", "head");
     touch_file(lite_bundle / "cohere_vocab.json", "{}");
     touch_file(lite_bundle / "bundle_manifest.json",
                "{\"schema_version\": 1, \"model_family\": \"cohere\", \"stages\": 1}");
-    check(dictate_inspect_bundle_manifest((base / "lite_q8").string().c_str(), int(DICTATE_PRECISION_Q8), false, &insp,
+    check(dictate_inspect_bundle_manifest((base / "lite_q4").string().c_str(), int(DICTATE_PRECISION_Q4), false, &insp,
                                           mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_OK &&
               insp.has_bundle_info && !insp.has_parsed_manifest && insp.has_t112_bucket && insp.has_t32_bucket &&
               std::strcmp(insp.layout_name, "dual_bucket") == 0 && insp.stage_count == 1u && insp.from_manifest,
           "dictate_inspect_bundle_manifest handles lightweight pre-v1 manifest cleanly");
     dictate_bundle_manifest_free(&insp);
+
+    // On-disk retired q8 manifest is rejected cleanly by dictate_inspect_bundle_manifest.
+    const fs::path retired_q8_bundle = base / "retired_q8" / "coreml_q4";
+    make_mock_mlmodelc(retired_q8_bundle / "encoder_t112.mlmodelc");
+    touch_file(retired_q8_bundle / "cpu_head.safetensors", "head");
+    touch_file(retired_q8_bundle / "cohere_vocab.json", "{}");
+    touch_file(retired_q8_bundle / "bundle_manifest.json",
+               "{\"schema_version\": 1, \"model_family\": \"cohere\", \"precision\": \"q8\", \"stages\": 1}");
+    check(dictate_inspect_bundle_manifest((base / "retired_q8").string().c_str(), -1, false, &insp, mf_err,
+                                          sizeof(mf_err)) == DICTATE_MANIFEST_ERR_NOT_FOUND,
+          "dictate_inspect_bundle_manifest rejects on-disk retired q8 manifest");
+    check(dictate_inspect_bundle_manifest((base / "retired_q8").string().c_str(), int(DICTATE_PRECISION_Q4), false,
+                                          &insp, mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_ERR_NOT_FOUND,
+          "dictate_inspect_bundle_manifest rejects on-disk retired q8 manifest under Q4 filter");
 
     // On-disk uncompiled .mlpackage fails closed with descriptive error.
     mf_err[0] = '\0';
@@ -634,13 +654,28 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
                                           &insp, mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_ERR_NOT_FOUND &&
               std::strstr(mf_err, "uncompiled .mlpackage") != nullptr,
           "dictate_inspect_bundle_manifest rejects uncompiled .mlpackage with clear diagnostic");
+    mf_err[0] = '\0';
+    check(dictate_inspect_bundle_manifest(strict_root.string().c_str(), 1, true, &insp, mf_err, sizeof(mf_err)) ==
+                  DICTATE_MANIFEST_ERR_INVALID_ARG &&
+              std::strcmp(mf_err, "Invalid precision_filter; expected -1 or Q4 (0).") == 0,
+          "dictate_inspect_bundle_manifest rejects retired Q8 precision_filter=1 with clear error");
     check(dictate_inspect_bundle_manifest(strict_root.string().c_str(), 99, true, &insp, mf_err, sizeof(mf_err)) ==
               DICTATE_MANIFEST_ERR_INVALID_ARG,
           "dictate_inspect_bundle_manifest rejects invalid precision_filter");
 
+    // dictate_model_load rejects retired Q8 enum value (1).
+    {
+        int load_rc = 0;
+        mf_err[0] = '\0';
+        auto *bad_loaded = dictate_model_load(strict_root.string().c_str(), static_cast<dictate_precision_c>(1), false,
+                                              nullptr, mf_err, sizeof(mf_err), &load_rc);
+        check(bad_loaded == nullptr && load_rc == 1 && std::strstr(mf_err, "Q4 (0)") != nullptr,
+              "dictate_model_load rejects retired Q8 precision value (1)");
+    }
+
     // On-disk manifest with unsafe traversal fails closed even if directory files exist.
     touch_file(lite_bundle / "bundle_manifest.json", escaped_traversal_json.c_str());
-    check(dictate_inspect_bundle_manifest((base / "lite_q8").string().c_str(), int(DICTATE_PRECISION_Q8), false, &insp,
+    check(dictate_inspect_bundle_manifest((base / "lite_q4").string().c_str(), int(DICTATE_PRECISION_Q4), false, &insp,
                                           mf_err, sizeof(mf_err)) == DICTATE_MANIFEST_ERR_UNSAFE_PATH,
           "dictate_inspect_bundle_manifest fails closed on on-disk manifest with unsafe traversal path");
 

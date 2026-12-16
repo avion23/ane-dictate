@@ -15,7 +15,7 @@ namespace dictate {
 inline constexpr char cohere_ane_repo[] = "avion23/cohere-transcribe-2.0-ane";
 inline constexpr char cohere_ane_revision[] = "d416fe9df5351ea237ec02ffd2b19f2a71d931cb";
 
-// Returns the remote bundle prefix inside `cohere_ane_repo` ("coreml_q8" or "coreml_q4").
+// Returns the remote bundle prefix inside `cohere_ane_repo` ("coreml_q4").
 std::string cohere_bundle_remote_subdir(Precision precision);
 
 // Returns the Hugging Face resolve base URL for the requested Cohere ANE bundle (with trailing '/').
@@ -36,10 +36,10 @@ void verify_bundle_against_manifest(const std::string &bundle_dir, const BundleM
 // Atomically promotes `stage_dir` to `final_dir`, rolling back any existing `final_dir` if the rename fails.
 void promote_staged_bundle_dir(const std::string &stage_dir, const std::string &final_dir);
 
-// Fetches a Cohere Transcribe 2.0 CoreML ANE bundle (`coreml_q8` or `coreml_q4`) into
+// Fetches the unified Cohere Transcribe 2.0 CoreML ANE bundle (`coreml_q4`) into
 // `<dir>/coreml_<precision>` via an atomic staging directory, fetching `bundle_manifest.json` and verifying exact
 // byte sizes, structural integrity, and FIPS 180-4 SHA-256 digests on every listed file.
-void download_cohere_coreml(const std::string &dir, Precision precision = Precision::q8, bool allow_metered = false,
+void download_cohere_coreml(const std::string &dir, Precision precision = Precision::q4, bool allow_metered = false,
                             std::string_view revision = cohere_ane_revision);
 
 // True for a whole safetensors file: an 8-byte header length, a JSON header of that length, and exactly the bytes

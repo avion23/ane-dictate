@@ -171,7 +171,7 @@ int main() {
 
     ServeOptions opts{};
     opts.backend = Backend::cohere_coreml;
-    opts.precision = Precision::q8;
+    opts.precision = Precision::q4;
     opts.socket = sock_path;
     opts.language = Language::en;
     opts.hotkeys = false;
@@ -511,7 +511,7 @@ int main() {
 
         ServeOptions topts{};
         topts.backend = Backend::cohere_coreml;
-        topts.precision = Precision::q8;
+        topts.precision = Precision::q4;
         topts.socket = test_sock;
         topts.language = Language::en;
         topts.hotkeys = false;
@@ -1010,7 +1010,7 @@ int main() {
 
         ServeOptions lopts{};
         lopts.backend = Backend::cohere_coreml;
-        lopts.precision = Precision::q8;
+        lopts.precision = Precision::q4;
         lopts.socket = live_sock;
         lopts.language = Language::en;
         lopts.voice_commands = true;

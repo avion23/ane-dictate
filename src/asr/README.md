@@ -9,7 +9,7 @@ Keeps the single-owner `Transcriber` interface cleanly separated from CoreML ANE
 ## How
 - **Public CoreML ANE (`cohere-coreml`):** `CoreML.framework` (`MLComputeUnitsCPUAndNeuralEngine`, `0%` GPU), supporting K-stage zero-copy `IOSurface`-chained `encoder_s{0..K-1}_t{32,112}.mlmodelc` (`48L` 2.0B `3 × 16L`, `5,583/5,583` ANE ops, with sequential cold-compile release on iOS) as well as single-stage `encoder_t{32,112}.mlmodelc` layouts, paired with a fused `8L` `8Q/4KV` GQA SwiGLU NEON INT8 decoder, Viterbi `L2` cross-attention word timestamps, and 6-token `<|clean|>` / `<|pnc|>` / `<|unklang|>` prompt control.
 - **Heterogeneous `ANE || CPU` pipelining (`transcriber.cpp` + `long_audio.cpp` + `cohere/cohere_coreml.mm`):** Both in-memory `Transcriber::words()` and constant-memory streaming `transcribe_long()` overlap piece `k + 1`'s 100%-ANE encoder stages with piece `k`'s 8-P-core `Matrix8` GQA decode while holding at most one piece + lookahead of PCM in RAM.
-- **Precision contract:** `Precision` supports **`q8` and `q4` only**.
+- **Precision contract:** `Precision` supports **`q4` only** (unified Cohere Transcribe 2.0 Q4 bundle with internal op-level `FP16`/`Q8_CHANNEL`/`W4_LUT` protection).
 - **NEON SDOT INT8 decoder (`int8_gemv.cpp` + `cohere/cohere_cpu.cpp`):** Zero-copy `mmap` per-row symmetric INT8 `gemv8`/`gemm8` (`Matrix8View`), bit-exact self-speculative live prefix batching (`max_spec_draft_tokens = 42`), and straggler-free `LaneTeam::parallel_for_steal` `QOS_CLASS_USER_INTERACTIVE` P-core workers.
 
 ## Constraints & Invariants

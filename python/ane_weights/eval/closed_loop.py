@@ -50,7 +50,7 @@ from ane_weights.types import RATE
 
 CLI_DESCRIPTION = "Build and evaluate the 64-clip held-out Neural-TTS closed-loop benchmark with eval-stream"
 DEFAULT_TEST_DIR = str(default_cache_dir() / "neural_tts_test")
-DEFAULT_CONFIGS: tuple[str, ...] = ("cohere-coreml:q8:batch", "cohere-coreml:q8:live")
+DEFAULT_CONFIGS: tuple[str, ...] = ("cohere-coreml:q4:batch", "cohere-coreml:q4:live")
 
 
 def spoken_test_prompt_digest() -> str:

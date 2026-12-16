@@ -263,12 +263,10 @@ def main() -> int:
     args = ap.parse_args()
 
     model = pathlib.Path(args.model)
-    if any((model / "coreml_q8" / name).is_dir() for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")):
-        backend, precision = "cohere-coreml", "q8"
-    elif any((model / "coreml_q4" / name).is_dir() for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")):
+    if any((model / "coreml_q4" / name).is_dir() for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")):
         backend, precision = "cohere-coreml", "q4"
     else:
-        print(f"skipped: no Cohere CoreML model in {model}")
+        print(f"skipped: no Cohere CoreML Q4 model in {model}")
         return SKIPPED
     if not all(pathlib.Path(tool).is_file() for tool in ("/usr/bin/say", "/usr/bin/afconvert")):
         print("skipped: /usr/bin/say and /usr/bin/afconvert are needed to synthesize speech")

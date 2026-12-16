@@ -10,7 +10,7 @@ Concise engineering laws for `ane-dictate`. Mechanically enforced DAG, lock-free
 5. **Reality-verified proof:** Prove every change with real builds, real inputs, and failing-before / passing-after tests.
 
 ## Scope, Engine Tier & Branch Discipline
-- **Cohere Transcribe 2.0 is the sole runtime engine:** `cohere-coreml` (`src/asr/cohere/`, `export/cohere_coreml.py`, `python/ane_weights/cohere/`) is the active Tier-1 engine across macOS and `dictate_ffi` / iOS. Retired legacy exporters are historical-only and never shipped.
+- **Cohere Transcribe 2.0 (`q4`) is the sole runtime engine & bundle:** `cohere-coreml` (`src/asr/cohere/`, `export/cohere_coreml.py`, `python/ane_weights/cohere/`) ships one unified `q4` (`coreml_q4`) bundle across macOS and `dictate_ffi` / iOS. Retired legacy exporters and separate `q8` bundle shipping are historical-only and never shipped.
 - **1 defect = 1 minimal branch:** Never bundle speculative P2 polish or refactors into P0 fix branches. Commit shared interface contracts first before spawning parallel workers.
 
 ## C++17 & Concurrency
@@ -31,7 +31,7 @@ Concise engineering laws for `ane-dictate`. Mechanically enforced DAG, lock-free
 
 ## CoreML / ANE Weight Pipelines
 - **Vocab-verified token IDs:** Ban magic hardcoded token indices in `export/` and `src/asr/cohere/`; resolve every special/punctuation token ID from the bundle's tokenizer/vocab and verify round-trip decoding.
-- **Precisions & surfaces:** Encoder export supports `q4` (4-bit LUT) and `q8` (INT8) only; all ANE IOSurfaces run in planar binary16 (`write_f16` / `read_f16`). Cohere `cohere_cpu_head_v2` stores pre-quantized per-row `Matrix8` (`I8` + `F32` scales) + exact `F32` `SpecialEmbedTable` (and `FP16` `sub.out.w` zero-copy `mmap` views). Never reintroduce `FP32` `cpu_head` or `FP32` ANE copies.
+- **Precisions & surfaces:** Runtime/FFI/shipped bundle precision is unified on `q4` (`coreml_q4`, with internal op-level 3-tier `FP16`/`Q8_CHANNEL`/`W4_LUT` protection across macOS and iOS; separate `q8` bundle shipping was retired). All ANE IOSurfaces run in planar binary16 (`write_f16` / `read_f16`). Cohere `cohere_cpu_head_v2` stores pre-quantized per-row `Matrix8` (`I8` + `F32` scales) + exact `F32` `SpecialEmbedTable` (and `FP16` `sub.out.w` zero-copy `mmap` views). Never reintroduce `FP32` `cpu_head` or `FP32` ANE copies.
 - **Parity & gates:** Match GPTQ calibration to deployed `RMSNorm` / `LnGuard` scales, audit exported `.mlmodelc` directly from `model.mil` + `weights/weight.bin` (`python/ane_weights/mil_audit.py`), and gate Cohere re-exports through `ane-weights cohere-pipeline` (ANE `Q8` `fp8 < 150` MAC law, vitality, allowlist, Jetsam budget).
 
 ## Docs & Benchmarks

@@ -130,7 +130,7 @@ def test_api_key_never_leaked_in_http_tls_network_errors_or_saved_reports(tmp_pa
         "metadata": {
             "timestamp": "2026-12-11_235959",
             "backend": "cohere-coreml",
-            "precision": "q8",
+            "precision": "q4",
             "modes": ["batch"],
             "reference_source": "gemini",
             "gemini_model": "gemini-2.5-pro",
@@ -405,8 +405,8 @@ def test_offline_end_to_end_cli_on_sample_en_wav(tmp_path: Path, capsys: pytest.
     model_dir = Path(os.environ.get("ANE_DICTATE_COHERE_MODEL", str(DEFAULT_MODEL_DIR)))
     if not model_dir.is_dir():
         pytest.skip(f"Cohere model directory absent at {model_dir} (bare CI)")
-    if not any((model_dir / f"coreml_{p}" / "bundle_manifest.json").is_file() for p in ("q8", "q4")):
-        pytest.skip(f"Cohere CoreML bundle absent under {model_dir} (bare CI)")
+    if not (model_dir / "coreml_q4" / "bundle_manifest.json").is_file():
+        pytest.skip(f"Cohere CoreML Q4 bundle absent under {model_dir} (bare CI)")
 
     rc = vc.main(
         [
@@ -510,3 +510,13 @@ def test_gemini_and_local_use_one_audio_snapshot(tmp_path: Path, monkeypatch: py
     assert report['metadata']['clean_mode'] is False
     rendered = vc.render_markdown_report(report)
     assert '2/3/3' in rendered and 'unverified' in rendered
+
+
+def test_resolve_precision_rejects_retired_q8(tmp_path: Path) -> None:
+    (tmp_path / "coreml_q4").mkdir()
+    (tmp_path / "coreml_q4" / "bundle_manifest.json").write_text("{}", encoding="utf-8")
+    assert vc.resolve_precision(tmp_path, "cohere-coreml", None) == "q4"
+    assert vc.resolve_precision(tmp_path, "cohere-coreml", "q4") == "q4"
+    with pytest.raises(vc.EvalStreamError, match="retired"):
+        vc.resolve_precision(tmp_path, "cohere-coreml", "q8")
+

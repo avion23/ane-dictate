@@ -651,24 +651,23 @@ def transcribe_with_gemini(
 
 
 def resolve_precision(model_dir: Path, backend: str, requested_precision: str | None) -> str:
-    """Resolves encoder precision (`q8` or `q4`) and verifies CoreML bundle presence loudly."""
+    """Resolves unified encoder precision (`q4`) and verifies CoreML Q4 bundle presence loudly."""
     is_coreml = backend.endswith("-coreml")
     if requested_precision is not None:
         prec = requested_precision.strip().lower()
-        if prec not in ("q8", "q4"):
-            raise EvalStreamError(f"unsupported precision {requested_precision!r}; expected 'q8' or 'q4'")
-        if is_coreml:
-            manifest = model_dir / f"coreml_{prec}" / "bundle_manifest.json"
-            if not manifest.is_file():
-                raise EvalStreamError(f"CoreML bundle manifest not found for {prec}: {manifest}")
-        return prec
+        if prec != "q4":
+            raise EvalStreamError(
+                f"unsupported precision {requested_precision!r}; expected 'q4' "
+                "(unified Cohere Transcribe 2.0 Q4; q8 bundle precision was retired)"
+            )
+    else:
+        prec = "q4"
 
     if is_coreml:
-        for cand in ("q8", "q4"):
-            if (model_dir / f"coreml_{cand}" / "bundle_manifest.json").is_file():
-                return cand
-        raise EvalStreamError(f"no CoreML bundle (coreml_q8 or coreml_q4) found under {model_dir}")
-    return "q8"
+        manifest = model_dir / "coreml_q4" / "bundle_manifest.json"
+        if not manifest.is_file():
+            raise EvalStreamError(f"CoreML Q4 bundle manifest not found: {manifest}")
+    return prec
 
 
 def resolve_modes(mode: str) -> tuple[str, ...]:
@@ -1122,8 +1121,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--precision",
         default=None,
-        choices=("q8", "q4"),
-        help="Encoder precision (default: auto-detect q8 then q4 for CoreML).",
+        choices=("q4",),
+        help="Encoder precision (default: q4; unified Cohere Transcribe 2.0 Q4).",
     )
     parser.add_argument(
         "--mode",

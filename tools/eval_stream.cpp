@@ -292,7 +292,7 @@ int main(int argc, char **argv) {
     try {
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         Backend backend = Backend::cohere_coreml;
-        Precision precision = Precision::q8;
+        Precision precision = Precision::q4;
         std::string model_dir, vocab_path;
         std::vector<Mode> modes{Mode::live};
         Language lang = Language::detect;
@@ -310,7 +310,8 @@ int main(int argc, char **argv) {
             } else if (arg == "--precision" && i + 1 < argc) {
                 const auto p = parse_precision(argv[++i]);
                 if (!p)
-                    throw std::invalid_argument("unknown precision");
+                    throw std::invalid_argument(
+                        "precision expects q4 (unified Cohere Transcribe 2.0 Q4; q8 bundle precision was retired)");
                 precision = *p;
             } else if (arg == "--model" && i + 1 < argc) {
                 model_dir = argv[++i];

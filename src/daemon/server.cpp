@@ -1072,7 +1072,7 @@ void serve_with_port(int events_fd, Transcriber &transcriber, const ServeOptions
     std::fprintf(stderr, "ane-dictate: serving on %s\n", options.socket.c_str());
     Engine engine{transcriber, std::move(recorder_port), options.language, options.vocab};
     engine.set_accessibility_trusted(live_output.is_trusted());
-    engine.record_diag(DiagKind::engine_load, clamp_ms_i32(load_ms), options.precision == Precision::q8 ? 8 : 4,
+    engine.record_diag(DiagKind::engine_load, clamp_ms_i32(load_ms), options.precision == Precision::q4 ? 4 : 0,
                        "cohere_coreml");
 
     const auto idle_trim_delay = std::chrono::milliseconds(options.idle_trim_ms);

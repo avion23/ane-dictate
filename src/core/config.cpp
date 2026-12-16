@@ -44,7 +44,7 @@ constexpr bool is_all_digits(std::string_view s) noexcept {
     return true;
 }
 
-static_assert(unquote_config_value("q8 # inline comment").first == "q8" &&
+static_assert(unquote_config_value("q4 # inline comment").first == "q4" &&
               unquote_config_value("'a # b' # ok").first == "a # b" &&
               unquote_config_value("'unterminated").second != nullptr &&
               unquote_config_value("\"ok\" trailing").second != nullptr);

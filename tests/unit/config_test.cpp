@@ -65,7 +65,7 @@ int main() try {
     check_throws("model = \"/a\" /b\n", "test.conf:1: unexpected text after the closing quote");
     check_throws("model = \"\"\n", "test.conf:1: empty key or value");
     check_throws("model = # nothing\n", "test.conf:1: empty key or value");
-    check_throws(" = q8\n", "test.conf:1: empty key or value");
+    check_throws(" = q4\n", "test.conf:1: empty key or value");
     // Without a home directory "~/" cannot be expanded and must not become a directory literally named "~".
     check_throws("socket = ~/run/dictate.sock\n", "test.conf:1: cannot expand '~' without HOME", "");
     check_throws("vocab = ~/vocab.txt\n", "test.conf:1: cannot expand '~' without HOME", "");
@@ -173,7 +173,7 @@ int main() try {
     check(dictate::parse_backend("cohere") == dictate::Backend::cohere_coreml, "parse cohere alias");
     for (const char *legacy : {"parakeet-ane", "parakeet", "parakeet-coreml", "parakeet-mlx", "whistle", "unknown"})
         check(!dictate::parse_backend(legacy).has_value(), "reject removed/unknown backend");
-    check(dictate::parse_precision("q8") == dictate::Precision::q8, "parse q8");
+    check(!dictate::parse_precision("q8").has_value(), "reject retired q8 bundle precision");
     check(!dictate::parse_precision("fp16").has_value(), "fp16 is not a precision to choose");
     check(dictate::parse_precision("q4") == dictate::Precision::q4, "parse q4");
     check(!dictate::parse_precision("int8").has_value(), "reject unknown precision");

@@ -13,7 +13,6 @@ extern "C" {
 
 typedef enum dictate_precision_c {
     DICTATE_PRECISION_Q4 = 0,
-    DICTATE_PRECISION_Q8 = 1,
 } dictate_precision_c;
 
 typedef struct dictate_load_info_c {

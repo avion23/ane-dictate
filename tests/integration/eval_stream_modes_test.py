@@ -85,12 +85,10 @@ def check_schema(row: dict) -> None:
 
 def test_modes(binary: str, speech_wav: str, model_dir: pathlib.Path) -> int:
     enc_names = ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
-    if any((model_dir / "coreml_q8" / name).is_dir() for name in enc_names):
-        backend, precision = "cohere-coreml", "q8"
-    elif any((model_dir / "coreml_q4" / name).is_dir() for name in enc_names):
+    if any((model_dir / "coreml_q4" / name).is_dir() for name in enc_names):
         backend, precision = "cohere-coreml", "q4"
     else:
-        print(f"skipped: no Cohere CoreML model in {model_dir}")
+        print(f"skipped: no Cohere CoreML Q4 model in {model_dir}")
         return SKIPPED
     with tempfile.TemporaryDirectory() as tmp:
         noise = pathlib.Path(tmp) / "noise.wav"

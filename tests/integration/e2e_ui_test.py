@@ -34,8 +34,7 @@ def main() -> int:
 
     model = pathlib.Path(args.model)
     has_coreml = any(
-        (model / sub / name).is_dir()
-        for sub in ("coreml_q8", "coreml_q4")
+        (model / "coreml_q4" / name).is_dir()
         for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
     )
     if not has_coreml:

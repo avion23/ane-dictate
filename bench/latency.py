@@ -11,7 +11,7 @@ Standard library only, so it runs without the ane_weights package; `ane-weights 
 
 Usage:
   python3 bench/latency.py [--binary PATH] [--backend cohere-coreml]
-                           [--precision q8|q4] [--runs 10] [--multilingual] [--json FILE]
+                           [--precision q4] [--runs 10] [--multilingual] [--json FILE]
                            [--baseline FILE [--max-regression-pct PCT]]
 """
 import argparse
@@ -301,7 +301,7 @@ def add_bench_arguments(ap):
         choices=["cohere-coreml"],
         default="cohere-coreml",
     )
-    ap.add_argument("--precision", choices=["q8", "q4"], default="q8")
+    ap.add_argument("--precision", choices=["q4"], default="q4")
     ap.add_argument("--model", default=None)
     ap.add_argument("--warmups", type=int, default=2)
     ap.add_argument("--runs", type=int, default=10)

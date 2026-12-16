@@ -99,15 +99,15 @@ constexpr bool for_each_comma_token(std::string_view spec, Fn &&fn) noexcept(noe
     return true;
 }
 
-static_assert(starts_with("coreml_q8", "coreml_") && ends_with("model.safetensors", ".safetensors") &&
-              !starts_with("q8", "coreml_") && !ends_with("mil", ".mil"));
+static_assert(starts_with("coreml_q4", "coreml_") && ends_with("model.safetensors", ".safetensors") &&
+              !starts_with("q4", "coreml_") && !ends_with("mil", ".mil"));
 static_assert(fold_ascii_lower('Z') == 'z' && fold_ascii_lower('9') == '9' &&
               starts_ascii_upper("Cohere") && !starts_ascii_upper("cohere") &&
               ends_with_sentence_terminator("done?") && !ends_with_sentence_terminator("done") &&
               equals_ascii_ci(".WAV", ".wav") && !equals_ascii_ci(".wav", ".mp3") &&
               byte_to_hex(0xAFu)[0] == 'a' && byte_to_hex(0xAFu)[1] == 'f');
 enum class Backend : uint8_t { cohere_coreml };
-enum class Precision : uint8_t { q8, q4 };
+enum class Precision : uint8_t { q4 };
 enum class Language : uint8_t {
     ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh,
     detect
@@ -142,8 +142,6 @@ constexpr std::optional<Backend> parse_backend(std::string_view name) noexcept {
 
 constexpr const char *precision_name(Precision p) noexcept {
     switch (p) {
-    case Precision::q8:
-        return "q8";
     case Precision::q4:
         return "q4";
     }
@@ -152,8 +150,6 @@ constexpr const char *precision_name(Precision p) noexcept {
 
 constexpr const char *coreml_subdir_name(Precision p) noexcept {
     switch (p) {
-    case Precision::q8:
-        return "coreml_q8";
     case Precision::q4:
         return "coreml_q4";
     }
@@ -161,8 +157,6 @@ constexpr const char *coreml_subdir_name(Precision p) noexcept {
 }
 
 constexpr std::optional<Precision> parse_precision(std::string_view name) noexcept {
-    if (name == "q8")
-        return Precision::q8;
     if (name == "q4")
         return Precision::q4;
     return std::nullopt;
@@ -260,7 +254,9 @@ struct LanguageMask {
 
 static_assert(trim("  hello \n") == "hello");
 static_assert(parse_backend("cohere") == Backend::cohere_coreml && !parse_backend("invalid").has_value());
-static_assert(parse_precision("q8") == Precision::q8 && parse_precision("q4") == Precision::q4);
+static_assert(parse_precision("q4") == Precision::q4 && !parse_precision("q8").has_value() &&
+              std::string_view(precision_name(Precision::q4)) == "q4" &&
+              std::string_view(coreml_subdir_name(Precision::q4)) == "coreml_q4");
 static_assert(parse_language("de_DE") == Language::de && parse_language("auto") == Language::detect);
 static_assert(LanguageMask::parse("en, de")->contains(Language::en) &&
               LanguageMask::parse("en, de")->contains(Language::de));

@@ -62,8 +62,9 @@ struct ManifestHint {
     std::optional<size_t> stages;
 };
 
-// Reads top-level 'model_family' and 'stages' from bundle_manifest.json via JsonReader; returns std::nullopt on
-// malformed JSON or unsupported model_family so broken manifests never silently masquerade as valid bundles.
+// Reads top-level 'model_family', 'precision', and 'stages' from bundle_manifest.json via JsonReader; returns
+// std::nullopt on malformed JSON, unsupported model_family, or retired/unknown precision so invalid manifests never
+// silently masquerade as valid bundles.
 std::optional<ManifestHint> read_manifest_hint(std::string_view json_text) {
     ManifestHint hint{};
     try {
@@ -78,6 +79,9 @@ std::optional<ManifestHint> read_manifest_hint(std::string_view json_text) {
                 if (!is_cohere_family_tag(jr.read_string()))
                     throw std::runtime_error("unsupported model_family");
                 hint.present = true;
+            } else if (key == "precision") {
+                if (!parse_precision(jr.read_string()).has_value())
+                    throw std::runtime_error("unsupported precision");
             } else {
                 jr.skip_value(1);
             }

@@ -54,8 +54,8 @@ SUITE_MANIFEST = "suite.json"
 HUMAN_CLIPS = 8
 DEFAULT_HUMAN = str(default_cache_dir() / "librispeech_human")
 DEFAULT_CONFIGS: tuple[str, ...] = (
-    "cohere-coreml:q8:batch",
-    "cohere-coreml:q8:live",
+    "cohere-coreml:q4:batch",
+    "cohere-coreml:q4:live",
 )
 # The SNR levels of arXiv:2509.14128v2 section 6.1.3, Table 6, below its clean 100 dB and 50 dB columns.
 SNRS_TABLE6: tuple[float, ...] = (25.0, 10.0, 5.0, 0.0, -5.0)

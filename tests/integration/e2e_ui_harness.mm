@@ -126,9 +126,7 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
     if (samples.empty())
         throw std::runtime_error("WAV file has zero samples: " + wav_path);
 
-    const bool has_q8 = has_valid_coreml_bundle(model_dir, Precision::q8);
-    const auto transcriber =
-        make_transcriber(Backend::cohere_coreml, model_dir, has_q8 ? Precision::q8 : Precision::q4);
+    const auto transcriber = make_transcriber(Backend::cohere_coreml, model_dir, Precision::q4);
     if (!vocab_path.empty())
         transcriber->set_vocab(vocab_path);
 

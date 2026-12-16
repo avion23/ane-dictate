@@ -18,6 +18,7 @@ Exits 77 (skipped) without a Cohere CoreML model in --model, or without say/afco
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -105,25 +106,27 @@ def main() -> int:
     ap.add_argument("--keep", default=None, help="Keep the audio and the transcripts in this directory")
     args = ap.parse_args()
     model = pathlib.Path(args.model)
-    coreml_q8 = any((model / "coreml_q8" / n).is_dir() for n in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc"))
     coreml_q4 = any((model / "coreml_q4" / n).is_dir() for n in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc"))
-    if not (coreml_q8 or coreml_q4):
-        print(f"skipped: no Cohere CoreML model in {model}")
+    if not coreml_q4:
+        print(f"skipped: no Cohere CoreML Q4 model in {model}")
         return SKIPPED
     if not all(pathlib.Path(p).exists() for p in ("/usr/bin/say", "/usr/bin/afconvert")):
         print("skipped: needs /usr/bin/say and /usr/bin/afconvert")
         return SKIPPED
     backend = "cohere-coreml"
-    precision = "q8" if coreml_q8 else "q4"
+    precision = "q4"
     base = [args.ane_dictate, "transcribe", "--backend", backend, "--precision", precision, "--model", str(model)]
-
-    def run(*extra: str, time_it: bool = False) -> subprocess.CompletedProcess:
-        cmd = (["/usr/bin/time", "-l"] if time_it else []) + base + [str(e) for e in extra]
-        return subprocess.run(cmd, capture_output=True, text=True)
 
     check = Checks()
     tmp = pathlib.Path(args.keep) if args.keep else pathlib.Path(tempfile.mkdtemp(prefix="ane-transcribe-test-"))
     tmp.mkdir(parents=True, exist_ok=True)
+    # Isolate subprocess from host user config/env (~/.config/ane-dictate/config, ANE_DICTATE_*).
+    run_env = {k: v for k, v in os.environ.items() if not k.startswith("ANE_DICTATE_")}
+    run_env["XDG_CONFIG_HOME"] = str(tmp / "xdg")
+
+    def run(*extra: str, time_it: bool = False) -> subprocess.CompletedProcess:
+        cmd = (["/usr/bin/time", "-l"] if time_it else []) + base + [str(e) for e in extra]
+        return subprocess.run(cmd, capture_output=True, text=True, env=run_env)
     try:
         speech = [say_pcm(tmp, s) for s in SENTENCES]
         gap = b"\0\0" * int(0.6 * SR)

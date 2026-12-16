@@ -601,7 +601,7 @@ def evaluate_multilingual(
     binary: str | Path,
     model: str | Path,
     backend: str = "cohere-coreml",
-    precision: str = "q8",
+    precision: str = "q4",
     mode: str = "both",
     vocab_path: str | Path,
 ) -> dict[str, Any]:
@@ -720,7 +720,7 @@ def add_multilingual_arguments(parser: argparse.ArgumentParser) -> None:
         choices=("cohere-coreml", "cohere-cpu", "parakeet-ane", "parakeet-coreml", "parakeet-mlx", "whistle"),
         help="ASR backend passed to eval-stream (default: cohere-coreml).",
     )
-    parser.add_argument("--precision", default="q8", choices=("q8", "q4"), help="Quantization precision.")
+    parser.add_argument("--precision", default="q4", choices=("q4",), help="Quantization precision (unified q4).")
     parser.add_argument(
         "--mode",
         default="both",

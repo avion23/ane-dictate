@@ -8,16 +8,16 @@ This document specifies the first-principles integration of **`CohereLabs/cohere
 
 `CohereAsrV2ForConditionalGeneration` separates `~92%` of its parameters into a parallel `80 ms`-frame FastConformer encoder (`48L`, `d=1280`; `SwiGLU`, `RMSNorm`, per-head `q_norm`/`k_norm`, 1D `RoPE`) and `~8%` into an `8L` `d=1024` GQA (`8Q/4KV`) decoder.
 
-The deployed `v2` bundles (`SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables) ship **zero dead `aux_ctc` weights** and **zero duplicate FP16 embeddings**:
+The unified shipped `v2` bundle (`coreml_q4`, shared across macOS and iOS; separate `coreml_q8` bundle shipping was retired) uses `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables, keeps internal 3-tier op-level `FP16`/`Q8_CHANNEL`/`W4_LUT` protection, and ships **zero dead `aux_ctc` weights** and **zero duplicate FP16 embeddings**:
 
-| Subsystem (`python/ane_weights/cohere/spec.py`) | Precision Tier | Deployed `2.0B q4` / `2.0B q8` |
+| Subsystem (`python/ane_weights/cohere/spec.py`) | Precision Tier | Unified Deployed `2.0B q4` (`coreml_q4`) |
 |---|---|---|
-| `encoder` general body (`L1..L_{N-3}`) | **`W4_LUT`** (`group_size=32`, `enable_per_channel_scale=False`) / **`Q8_CHANNEL`** (`q8`) | `1,116.5 MiB` / `1,991.0 MiB` |
-| `encoder` boundary (`L0, L_{N-2}, L_{N-1}`), `kurt >= 20`, rank-1 spikes (`fp8 < 150`; all non-FP16 ops in `q8`) | **`Q8_CHANNEL`** | `34` ops / `361` ops |
-| `encoder` massive-activation ops (`fp8 >= 1000`, or protected/`q8` ops with `fp8 >= 150`) | **`FP16`** | `15` ops / `23` ops |
+| `encoder` general body (`L1..L_{N-3}`) | **`W4_LUT`** (`group_size=32`, `enable_per_channel_scale=False`) | `1,116.5 MiB` (`335` ops) |
+| `encoder` boundary (`L0, L_{N-2}, L_{N-1}`), `kurt >= 20`, rank-1 spikes (`fp8 < 150`) | **`Q8_CHANNEL`** (internal op-level INT8) | `34` ops |
+| `encoder` massive-activation ops (`fp8 >= 1000`, or protected ops with `fp8 >= 150`) | **`FP16`** | `15` ops |
 | `RMSNorm`, `q_norm`/`k_norm`, BN-folded `depthwise_conv`, RoPE `cos_tbl`/`sin_tbl` | **`FP16`** (exact `const`) | Included above |
-| `cpu_head.safetensors` (`cohere_cpu_head_v2`, `22`-token `SpecialEmbedTable`) | **Matrix8 (`I8`+`F32`)** + `F32` overrides (CPU Accelerate + NEON) | **`159.1 MiB`** / **`159.1 MiB`** *(-48% vs v1 F16)* |
-| **Single-Bucket Jetsam Footprint (`T=112`, `0` CPU/GPU encoder ops)** | **ANE + NEON CPU head** | **`1,275.6 MiB`** *(≤ 1,280 MiB)* / **`2,150.2 MiB`** *(≤ 2,400 MiB)* |
+| `cpu_head.safetensors` (`cohere_cpu_head_v2`, `22`-token `SpecialEmbedTable`) | **Matrix8 (`I8`+`F32`)** + `F32` overrides (CPU Accelerate + NEON) | **`159.1 MiB`** *(-48% vs v1 F16)* |
+| **Single-Bucket Jetsam Footprint (`T=112`, `0` CPU/GPU encoder ops)** | **ANE + NEON CPU head** | **`1,275.6 MiB`** *(≤ 1,280 MiB; macOS & iOS)* |
 
 * **Mandatory `enable_per_channel_scale=False` ([`cohere_coreml.py`](../export/cohere_coreml.py)):** Setting it to `True` emits `constexpr_blockwise_shift_scale` ops that fall back `100%` to CPU (`0/24` ANE ops, `3×` larger, `7.9×` slower).
 
@@ -53,15 +53,14 @@ All Cohere re-exports run through [`ane-weights cohere-pipeline`](../python/ane_
 5. **Memory, Zero-Alloc Scratch & Statistical Non-Inferiority Gates (`tests/unit/cohere_core_test.cpp`, `eval compare --gate`, `bench/latency.py --baseline`):** Asserts `CohereDecoder::total_weight_bytes() <= 1.15 × quantized_weight_bytes()`, zero scratch reallocation across `decode()`, and paired-bootstrap BCa TOST (`norm_wer_pct`, protected slices, `aligned_punct_f1_pct`, `ECE`, live `mean`/`p90` lag, `0` non-speech hallucinations) + latency gating when baselines are supplied.
 
 ```sh
-# Download pre-compiled SHA-256-verified bundles:
-ane-dictate download --model cohere        # 2.0B Q8 (Mac optimal)
-ane-dictate download --model cohere-q4     # 2.0B Q4 (compact / iOS-parity)
+# Download the pre-compiled SHA-256-verified unified bundle:
+ane-dictate download --model cohere        # 2.0B Q4 (unified macOS & iOS bundle; alias: cohere-q4)
 
 # Fast audit only (1–6 s, no CoreML compile):
 uv run ane-weights cohere-pipeline --model <source-cohere-dir> --dry-run
 
 # Direct MIL + MILBlob v2 + SHA-256 verification of an exported bundle:
-uv run ane-weights cohere-pipeline verify --bundle <path/to/coreml_q8>
+uv run ane-weights cohere-pipeline verify --bundle <path/to/coreml_q4>
 
 # Full gated rebuild + atomic promotion:
 uv run ane-weights cohere-pipeline \
@@ -81,8 +80,8 @@ uv run ane-weights cohere-pipeline \
 
 | Platform & Model | Single-Bucket Footprint | `cpu_head_v2` | ANE Ops (`MLComputePlan`) | Warm Load | Inference Latency & M4 ANE Stress Verification |
 |---|---:|---:|---:|---:|---|
-| **M4 Max — `cohere` `2.0B q4` `v2`** (`48L`, `3×16L`, `FP16=15`, `Q8=34`, `W4=335`) | `1,275.6 MiB` | `159.1 MiB` | **`5,583 / 5,583`** (`100%`) | `245 ms` | `short_en` **`46.40 ms`** (`fe 1.80`, `enc 37.15`, `dec 7.45`), `long_en` **`133.85 ms`** (`ANE \|\| CPU`), `Peak 71–73 MB`, **`0` Inf / `0` NaN** |
-| **M4 Max — `cohere` `2.0B q8` `v2`** (`48L`, `3×16L`, `FP16=23`, `Q8=361`, Mac optimal) | `2,150.2 MiB` | ↓ | **`5,583 / 5,583`** (`100%`) | `234 ms` | `short_en` **`47.35 ms`** (`fe 1.75`, `enc 37.50`, `dec 7.55`), `long_en` **`131.55 ms`** (`ANE \|\| CPU`), `Peak 62–73 MB`, **`0` Inf / `0` NaN** |
+| **M4 Max — `cohere` `2.0B q4` `v2`** (`48L`, `3×16L`, `FP16=15`, `Q8=34`, `W4=335`, unified macOS & iOS) | `1,275.6 MiB` | `159.1 MiB` | **`5,583 / 5,583`** (`100%`) | `245 ms` | `short_en` **`46.40 ms`** (`fe 1.80`, `enc 37.15`, `dec 7.45`), `long_en` **`133.85 ms`** (`ANE \|\| CPU`), `Peak 71–73 MB`, **`0` Inf / `0` NaN** |
+| M4 Max — `cohere` `2.0B q8` `v2` *(retired historical ref.)* | `2,150.2 MiB` | ↓ | `5,583 / 5,583` (`100%`) | `234 ms` | `short_en` `47.35 ms` (`fe 1.75`, `enc 37.50`, `dec 7.55`), `long_en` `131.55 ms` (`ANE \|\| CPU`), `Peak 62–73 MB`, `0` Inf / `0` NaN |
 | **iPhone 14 Pro Max (`A16`) — `cohere` `2.0B q4` `v2`** *(pre-`pw2`-gauge capture)* | `1,275.6 MiB` | ↓ | **`5,535 / 5,535`** (`100%` ANE) | **`412.7 ms`** | `5.855 s` clip in **`149.98 ms`** (**`39.0×`** RTFx: frontend `6.75 ms`, 3-stage ANE `56.13 ms`, NEON INT8 dec `87.11 ms`; `0.0%` WER at `N = 17`, `0` Jetsam crashes) |
 
 ### 4.2 Freshly Verified `v2` Quality & Paired-Bootstrap 95% BCa Comparisons (`batch`)

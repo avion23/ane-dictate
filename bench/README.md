@@ -24,8 +24,8 @@ Unit tests alone do not catch warm-boot regressions, ANE fallback to CPU/GPU, RS
 
 | Preset | `short_en` (`5.6 s`) | `long_en` (`17.9 s`, `ANE \|\| CPU`) | Warm Load | Peak Footprint | Room Noise |
 |---|---:|---:|---:|---:|---|
-| **`cohere-coreml` `q8`** *(default)* | **`47.4 ms`** (`119×`) | **`131.6 ms`** (`136×`) | `234 ms` | `62–73 MB` (`242 MB` RSS) | PASS (`0` words) |
-| **`cohere-coreml` `q4`** *(compact)* | **`46.4 ms`** (`121×`) | **`133.9 ms`** (`134×`) | `245 ms` | `71–73 MB` (`242 MB` RSS) | PASS (`0` words) |
+| **`cohere-coreml` `q4`** *(unified macOS & iOS)* | **`46.4 ms`** (`121×`) | **`133.9 ms`** (`134×`) | `245 ms` | `71–73 MB` (`242 MB` RSS) | PASS (`0` words) |
+| `cohere-coreml` `q8` *(retired historical ref.)* | `47.4 ms` (`119×`) | `131.6 ms` (`136×`) | `234 ms` | `62–73 MB` (`242 MB` RSS) | PASS (`0` words) |
 
 Full multilingual quality (`eval_quality_v1`, `locked_strat600`, paired-bootstrap 95% BCa CIs) and real-ANE weight-repair telemetry live in [`docs/cohere-transcribe-architecture.md`](../docs/cohere-transcribe-architecture.md#4-measured-hardware-results-v2-swiglu_down_gauge--160--pw2_down_gauge--40-2026-12-15).
 
@@ -35,9 +35,9 @@ Full multilingual quality (`eval_quality_v1`, `locked_strat600`, paired-bootstra
 - **`--multilingual`:** Tests English, German (`say_de`), and French (`say_fr`) phrases against installed system voices, failing loudly if requested voices are missing.
 
 ```sh
-python3 bench/latency.py --backend cohere-coreml --precision q8
+python3 bench/latency.py --backend cohere-coreml --precision q4
 python3 bench/latency.py --backend cohere-coreml --precision q4 --json base_q4.json
-python3 bench/latency.py --backend cohere-coreml --precision q8 --baseline base_q8.json --max-regression-pct 10
+python3 bench/latency.py --backend cohere-coreml --precision q4 --baseline base_q4.json --max-regression-pct 10
 uv run bench/render_figs.py --check   # verify assets/perf-*.svg match bench/results/v2_m4_max.json
 ```
 

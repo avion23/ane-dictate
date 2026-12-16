@@ -356,9 +356,7 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
     const char *home = std::getenv("HOME");
     if (home) {
         const fs::path cohere_root = fs::path(home) / "Library/Application Support/ane-dictate/cohere";
-        const fs::path head_dir = fs::is_regular_file(cohere_root / "coreml_q8" / "cpu_head.safetensors")
-                                      ? (cohere_root / "coreml_q8")
-                                      : (cohere_root / "coreml_q4");
+        const fs::path head_dir = cohere_root / "coreml_q4";
         if (fs::is_regular_file(head_dir / "cpu_head.safetensors") &&
             fs::is_regular_file(head_dir / "cohere_vocab.json")) {
             auto voc = dictate::cohere::load_cohere_vocab((head_dir / "cohere_vocab.json").string());
@@ -1414,18 +1412,13 @@ void test_real_cohere_if_installed() {
     if (!home)
         return;
     const fs::path bundle = fs::path(home) / "Library/Application Support/ane-dictate/cohere";
-    std::optional<dictate::Precision> installed_prec;
-    if (fs::is_directory(bundle / "coreml_q8" / "encoder_s0_t112.mlmodelc"))
-        installed_prec = dictate::Precision::q8;
-    else if (fs::is_directory(bundle / "coreml_q4" / "encoder_s0_t112.mlmodelc"))
-        installed_prec = dictate::Precision::q4;
-    if (!installed_prec)
+    if (!fs::is_directory(bundle / "coreml_q4" / "encoder_s0_t112.mlmodelc"))
         return;
     const fs::path wav = fs::path(__FILE__).parent_path().parent_path() / "fixtures" / "sample_en.wav";
     if (!fs::is_regular_file(wav))
         return;
 
-    auto tr = dictate::make_cohere_coreml_transcriber(bundle.string(), *installed_prec);
+    auto tr = dictate::make_cohere_coreml_transcriber(bundle.string(), dictate::Precision::q4);
     const auto samples = dictate::read_wav(wav.string());
     const auto words = tr->words(samples, dictate::Language::en);
     check(!words.empty(), "Cohere 2.0B transcribed non-empty words on sample_en.wav");
@@ -1619,7 +1612,7 @@ void test_dsp_frontend_eternal_laws() {
 
         const char *home = std::getenv("HOME");
         if (home) {
-            const fs::path head_dir = fs::path(home) / "Library/Application Support/ane-dictate/cohere/coreml_q8";
+            const fs::path head_dir = fs::path(home) / "Library/Application Support/ane-dictate/cohere/coreml_q4";
             if (fs::is_regular_file(head_dir / "cpu_head.safetensors") &&
                 fs::is_regular_file(head_dir / "cohere_vocab.json")) {
                 auto voc = load_cohere_vocab((head_dir / "cohere_vocab.json").string());

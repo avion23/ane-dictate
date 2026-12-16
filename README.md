@@ -25,7 +25,7 @@
 ```sh
 brew tap avion23/ane-dictate https://github.com/avion23/ane-dictate
 brew install avion23/ane-dictate/ane-dictate
-ane-dictate download                     # Cohere Transcribe 2.0 Q8 (or --model cohere-q4)
+ane-dictate download                     # Cohere Transcribe 2.0 Q4 (unified macOS & iOS bundle)
 brew services start ane-dictate && ane-dictate doctor
 ```
 
@@ -47,8 +47,8 @@ Measured on Apple M4 Max with weight-repaired `v2` bundles (100% ANE encoder pla
 
 | Preset | Short (5.6 s) | Long (17.9 s, ANE \|\| CPU) | Warm Load | Daemon Footprint | 6-Lang OpenASR WER (N = 11,949, 95% CI) | GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| **`cohere-coreml` `q8`** *(default)* | **47.4 ms** (119×) | **131.6 ms** (136×) | 234 ms | 62–73 MB *(242 MB RSS)* | **4.76%** [4.39, 5.16] | 0% |
-| **`cohere-coreml` `q4`** *(compact / iOS)* | **46.4 ms** (121×) | **133.9 ms** (134×) | 245 ms | 71–73 MB *(242 MB RSS)* | **4.83%** [4.46, 5.23] | 0% |
+| **`cohere-coreml` `q4`** *(unified macOS & iOS)* | **46.4 ms** (121×) | **133.9 ms** (134×) | 245 ms | 71–73 MB *(242 MB RSS)* | **4.83%** [4.46, 5.23] | 0% |
+| `cohere-coreml` `q8` *(retired historical ref.)* | 47.4 ms (119×) | 131.6 ms (136×) | 234 ms | 62–73 MB *(242 MB RSS)* | 4.76% [4.39, 5.16] | 0% |
 
 <div align="center">
 <picture>
@@ -72,9 +72,9 @@ Measured on Apple M4 Max with weight-repaired `v2` bundles (100% ANE encoder pla
 - **Weight-space hallucination repair (`L5–L7 ffn.down_proj`):** 72/1,008 → 6/1,008 (7.1% → 0.6%) across all 8 modes; held-out all 8 modes 30/504 → 3/504 (6.0% → 0.6%); held-out clean modes 12/315 → 0/315 (3.8% → 0.0%, Wilson 95% upper 1.2%). Speech preservation: 69/69 `eval_quality_v1` clips unchanged error counts (Δ 0.00 pp [0.00, 0.00], N = 1,301).
 
 ```sh
-python3 bench/latency.py --backend cohere-coreml --precision q8
-python3 bench/latency.py --backend cohere-coreml --precision q8 --json base.json --baseline base.json --max-regression-pct 10
-uv run ane-weights eval quality --snr-sweep --model "$HOME/Library/Application Support/ane-dictate/cohere" --configs cohere-coreml:q8:batch cohere-coreml:q8:live
+python3 bench/latency.py --backend cohere-coreml --precision q4
+python3 bench/latency.py --backend cohere-coreml --precision q4 --json base.json --baseline base.json --max-regression-pct 10
+uv run ane-weights eval quality --snr-sweep --model "$HOME/Library/Application Support/ane-dictate/cohere" --configs cohere-coreml:q4:batch cohere-coreml:q4:live
 uv run bench/render_figs.py --check
 ```
 </details>
@@ -115,7 +115,7 @@ Optional `~/.config/ane-dictate/config` (precedence: CLI > `ANE_DICTATE_*` env >
 
 ```ini
 backend        = cohere-coreml                    # cohere-coreml (alias: cohere)
-precision      = q8                               # q8 (2.0B default) | q4 (2.0B q4)
+precision      = q4                               # q4 (unified 2.0B Q4 across macOS & iOS)
 lang           = auto                             # auto | comma-separated ISO 639-1 codes (14 langs)
 # vocab        = ~/.config/ane-dictate/vocab.json # auto-discovered vocab.{json,txt} if present
 hotkey         = true                             # true | false
