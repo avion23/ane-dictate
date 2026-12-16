@@ -121,8 +121,18 @@ inline MelCacheKey make_mel_cache_key(const float *filterbank, const float *hann
     return key;
 }
 
+inline void apply_preemphasis(const float *prev, const float *cur, float *dst, size_t count,
+                              float minus_preemphasis) noexcept {
+    const float32x4_t k = vdupq_n_f32(minus_preemphasis);
+    size_t i = 0;
+    for (; i + 4 <= count; i += 4)
+        vst1q_f32(dst + i, vfmaq_f32(vld1q_f32(cur + i), vld1q_f32(prev + i), k));
+    for (; i < count; ++i)
+        dst[i] = std::fma(prev[i], minus_preemphasis, cur[i]);
+}
+
 // Shared 512-point STFT + 128-band log-mel frontend with NEON bit-identical incremental prefix reuse,
-// multi-lane GCD STFT, AMX-parity sgemm projection, and FP64 NEON per-bin standardization.
+// multi-lane fused STFT + deterministic NEON mel projection, and FP64 NEON per-bin standardization.
 template <typename ScratchT>
 inline const std::vector<float> &compute_log_mel_512(const float *samples, int n, int frames, const float *filterbank,
                                                      const float *hann, const MelSpec &spec, ScratchT &sc,
@@ -179,7 +189,7 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
     const float minus_preemphasis = -spec.preemphasis;
     if (reusable == 0) {
         x[0] = samples[0];
-        vDSP_vsma(samples, 1, &minus_preemphasis, samples + 1, 1, x + 1, 1, size_t(n - 1));
+        apply_preemphasis(samples, samples + 1, x + 1, size_t(n - 1), minus_preemphasis);
         if (spec.pad_mode == PadMode::reflect) {
             for (int i = 1; i <= pad; ++i)
                 x[-i] = x[i];
@@ -187,7 +197,7 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
             std::fill_n(padded_base, size_t(pad), 0.f);
         }
     } else if (same < size_t(n)) {
-        vDSP_vsma(samples + same - 1, 1, &minus_preemphasis, samples + same, 1, x + same, 1, size_t(n) - same);
+        apply_preemphasis(samples + same - 1, samples + same, x + same, size_t(n) - same, minus_preemphasis);
     }
     if (reusable < count) {
         if (spec.pad_mode == PadMode::reflect) {
@@ -199,7 +209,6 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
         }
     }
 
-    float *power = reserve_buf(sc.power, count * size_t(mel_bins));
     const size_t total = count * size_t(mel_bands);
     float *logmel = reserve_buf(sc.mel_mf, total);
     const size_t dirty = count - reusable;
@@ -211,8 +220,10 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
         struct StftJob {
             const float *padded;
             const float *hann;
-            float *power;
+            const float *filterbank;
+            float *logmel;
             FFTSetup setup;
+            float log_guard;
             size_t base;
             size_t count;
             size_t share;
@@ -224,44 +235,59 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
             if (begin >= end)
                 return;
             alignas(64) std::array<float, mel_n_fft + 4> split_buf{};
+            alignas(64) std::array<float, mel_bins + 3> power_buf{};
             DSPSplitComplex split{split_buf.data(), split_buf.data() + mel_half + 4};
             constexpr float quarter = 0.25f;
+            const int n_bands = mel_bands;
             for (size_t f = begin; f < end; ++f) {
                 const float *xp = j.padded + f * size_t(mel_hop);
                 vDSP_vmul(xp, 2, j.hann, 2, split.realp, 1, mel_half);
                 vDSP_vmul(xp + 1, 2, j.hann + 1, 2, split.imagp, 1, mel_half);
                 vDSP_fft_zrip(j.setup, &split, 1, 9, kFFTDirection_Forward);
                 const float dc = 0.5f * split.realp[0], nyquist = 0.5f * split.imagp[0];
-                float *row = j.power + f * size_t(mel_bins);
+                float *row = power_buf.data();
                 vDSP_zvmags(&split, 1, row, 1, mel_half);
                 vDSP_vsmul(row, 1, &quarter, row, 1, mel_half);
                 row[0] = dc * dc;
                 row[mel_half] = nyquist * nyquist;
+
+                // Row-independent deterministic NEON mel projection + log: guarantees bit-exact
+                // incremental prefix reuse across all frame counts, Apple Silicon generations, and
+                // macOS Accelerate versions (cblas_sgemm changes reduction kernels with M).
+                float *lm_row = j.logmel + f * size_t(mel_bands);
+                const float p_nyq = row[mel_half];
+                for (int m = 0; m < mel_bands; m += 4) {
+                    const float *fb0 = j.filterbank + size_t(m) * size_t(mel_bins);
+                    const float *fb1 = fb0 + size_t(mel_bins);
+                    const float *fb2 = fb1 + size_t(mel_bins);
+                    const float *fb3 = fb2 + size_t(mel_bins);
+                    float32x4_t a0 = vdupq_n_f32(0.f);
+                    float32x4_t a1 = vdupq_n_f32(0.f);
+                    float32x4_t a2 = vdupq_n_f32(0.f);
+                    float32x4_t a3 = vdupq_n_f32(0.f);
+                    for (int k = 0; k < mel_half; k += 4) {
+                        const float32x4_t p = vld1q_f32(row + k);
+                        a0 = vfmaq_f32(a0, p, vld1q_f32(fb0 + k));
+                        a1 = vfmaq_f32(a1, p, vld1q_f32(fb1 + k));
+                        a2 = vfmaq_f32(a2, p, vld1q_f32(fb2 + k));
+                        a3 = vfmaq_f32(a3, p, vld1q_f32(fb3 + k));
+                    }
+                    lm_row[m + 0] = (vaddvq_f32(a0) + p_nyq * fb0[mel_half]) + j.log_guard;
+                    lm_row[m + 1] = (vaddvq_f32(a1) + p_nyq * fb1[mel_half]) + j.log_guard;
+                    lm_row[m + 2] = (vaddvq_f32(a2) + p_nyq * fb2[mel_half]) + j.log_guard;
+                    lm_row[m + 3] = (vaddvq_f32(a3) + p_nyq * fb3[mel_half]) + j.log_guard;
+                }
+                vvlogf(lm_row, lm_row, &n_bands);
             }
         };
         if (eff_lanes > 1 && dirty >= 160) {
-            StftJob job{padded_base, hann, power, setup, reusable, count, (dirty + eff_lanes - 1) / eff_lanes};
+            StftJob job{padded_base, hann,  filterbank, logmel,
+                        setup,       spec.log_guard, reusable, count, (dirty + eff_lanes - 1) / eff_lanes};
             dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
                              run_stft_range);
         } else {
-            StftJob job{padded_base, hann, power, setup, reusable, count, dirty};
+            StftJob job{padded_base, hann, filterbank, logmel, setup, spec.log_guard, reusable, count, dirty};
             run_stft_range(&job, 0);
-        }
-
-        // Keep M >= 2 so Accelerate stays on the same AMX sgemm reduction kernel as full calls (M=1 dispatches to
-        // sgemv), preserving bit-exact incremental prefix reuse.
-        const size_t gemm_begin = (dirty == 1 && reusable > 0) ? reusable - 1 : reusable;
-        const size_t gemm_dirty = count - gemm_begin;
-        float *lm_dirty = logmel + gemm_begin * size_t(mel_bands);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, int(gemm_dirty), mel_bands, mel_bins, 1.f,
-                    power + gemm_begin * size_t(mel_bins), mel_bins, filterbank, mel_bins, 0.f, lm_dirty, mel_bands);
-        const size_t dirty_elems = gemm_dirty * size_t(mel_bands);
-        const float guard = spec.log_guard;
-        vDSP_vsadd(lm_dirty, 1, &guard, lm_dirty, 1, dirty_elems);
-        for (size_t off = 0; off < dirty_elems;) {
-            const int chunk = int(std::min<size_t>(dirty_elems - off, size_t(std::numeric_limits<int>::max())));
-            vvlogf(lm_dirty + off, lm_dirty + off, &chunk);
-            off += size_t(chunk);
         }
     }
 

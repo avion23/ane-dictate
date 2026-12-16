@@ -109,7 +109,6 @@ CohereVocab load_cohere_vocab(const std::string &json_path);
 
 struct CohereMelScratch {
     std::vector<float> padded;
-    std::vector<float> power;
     std::vector<float> mel_mf;
     std::vector<float> mel;
     std::vector<float> prev_samples;

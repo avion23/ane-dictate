@@ -231,6 +231,8 @@ if(Python3_Interpreter_FOUND)
             --harness $<TARGET_FILE:e2e-ui-harness>
             --wav ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/sample_en.wav)
   set_tests_properties(e2e_ui PROPERTIES LABELS "integration;model" SKIP_RETURN_CODE 77 TIMEOUT 600)
+else()
+  message(WARNING "Python3 >= 3.11 not found: coding_rules and Python-driven integration CTests are not registered")
 endif()
 
 # The pytest suite of the offline tooling (python/ane_weights, export/, bench/), in the project environment uv

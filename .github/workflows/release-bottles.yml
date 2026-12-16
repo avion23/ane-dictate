@@ -160,42 +160,17 @@ jobs:
             --root-url="https://ghcr.io/v2/${GITHUB_REPOSITORY_OWNER}/${TAP_REPO_NAME}"
 
       - name: Generate Sigstore build-provenance attestation (Homebrew 7.0)
-        id: attest
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: "bottles/*.bottle*.tar.gz"
 
-      - name: Package attestation bundle JSONL for brew pr-upload
-        run: |
-          set -euo pipefail
-          BUNDLE_PATH="${{ steps.attest.outputs.bundle-path }}"
-          if [[ -z "${BUNDLE_PATH}" || ! -f "${BUNDLE_PATH}" ]]; then
-            echo "Attestation bundle missing: ${BUNDLE_PATH}" >&2
-            exit 1
-          fi
-          python3 -c '
-          import json, pathlib, sys
-          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()
-          lines = []
-          try:
-              lines.append(json.dumps(json.loads(raw), separators=(",", ":")))
-          except json.JSONDecodeError:
-              for line in raw.splitlines():
-                  if line.strip():
-                      lines.append(json.dumps(json.loads(line), separators=(",", ":")))
-          if not lines:
-              sys.exit("Empty attestation bundle")
-          pathlib.Path(sys.argv[2]).write_text("\n".join(lines) + "\n", encoding="utf-8")
-          ' "${BUNDLE_PATH}" "${GITHUB_WORKSPACE}/bottles/attestation-${{ matrix.bottle_tag }}.jsonl"
-
-      - name: Upload bottle and attestation artifacts
+      - name: Upload bottle artifacts
         uses: actions/upload-artifact@v4
         with:
           name: bottles-${{ matrix.bottle_tag }}
           path: |
             bottles/*.bottle*.tar.gz
             bottles/*.bottle.json
-            bottles/attestation-${{ matrix.bottle_tag }}.jsonl
           if-no-files-found: error
 
   publish-bottles:
@@ -246,18 +221,7 @@ jobs:
           merge-multiple: true
           path: bottles
 
-      - name: Combine Sigstore attestation JSONL bundles
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          bundles=("${GITHUB_WORKSPACE}"/bottles/attestation-*.jsonl)
-          if [[ "${#bundles[@]}" -eq 0 ]]; then
-            echo "No attestation bundles found to publish" >&2
-            exit 1
-          fi
-          cat "${bundles[@]}" > "${GITHUB_WORKSPACE}/bottles/attestations.jsonl"
-
-      - name: Ensure Homebrew 7.0+ for attestation upload
+      - name: Ensure Homebrew 7.0+ for bottle upload
         run: |
           set -euo pipefail
           brew update

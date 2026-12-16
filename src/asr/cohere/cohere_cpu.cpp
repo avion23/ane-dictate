@@ -1383,13 +1383,12 @@ CohereDecoder load_decoder_weights(ane_io::SafetensorsFile &st, const std::share
 // --- Public Method & Loader Implementations ---
 
 size_t CohereMelScratch::capacity_bytes() const noexcept {
-    return vec_capacity_bytes(padded) + vec_capacity_bytes(power) + vec_capacity_bytes(mel_mf) +
-           vec_capacity_bytes(mel) + vec_capacity_bytes(prev_samples);
+    return vec_capacity_bytes(padded) + vec_capacity_bytes(mel_mf) + vec_capacity_bytes(mel) +
+           vec_capacity_bytes(prev_samples);
 }
 
 void CohereMelScratch::trim() noexcept {
     release_vector(padded);
-    release_vector(power);
     release_vector(mel_mf);
     release_vector(mel);
     release_vector(prev_samples);

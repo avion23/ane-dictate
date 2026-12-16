@@ -718,6 +718,7 @@ void test_mel_frontend() {
     for (size_t i = 0; i < m_inc.size(); ++i)
         max_diff = std::max(max_diff, std::fabs(m_inc[i] - m_fresh[i]));
     check(max_diff < 1e-5f, "incremental cached mel matches fresh mel within 1e-5");
+    check(max_diff == 0.f, "incremental cached mel is bit-identical to fresh mel");
 }
 
 void test_fast_neon_silu_accuracy() {
@@ -2254,7 +2255,7 @@ void test_idle_scratch_reclaim() {
                   << " MiB, sub=" << (double(sub_b) / (1024.0 * 1024.0))
                   << " MiB, dec+shared=" << (double(dec_b) / (1024.0 * 1024.0))
                   << " MiB, enc_row=" << (double(enc_b) / (1024.0 * 1024.0)) << " MiB)" << std::endl;
-        check(mel_b > 2u * 1024u * 1024u, "mel scratch exceeds 2 MiB on full 8.96 s chunk");
+        check(mel_b > 1900u * 1024u, "mel scratch exceeds 1.9 MiB on full 8.96 s chunk");
         check(sub_b > 300u * 1024u, "subsampling planar scratch exceeds 300 KiB on full 8.96 s chunk");
         check(dec_b > 12u * 1024u * 1024u, "decoder + ScratchShareGuard arenas exceed 12 MiB on full 8.96 s chunk");
         check(enc_b >= size_t(bucket_large) * 768u * sizeof(float), "enc_row holds full [112][768] float output");

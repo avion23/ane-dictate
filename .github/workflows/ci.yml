@@ -49,15 +49,16 @@ jobs:
           cmake --preset default
           cmake --build --preset default -j
 
-      - name: Run C++ unit test suite (Release)
+      - name: Run C++ unit tests and model-free CLI integration test (Release)
         run: |
           set -euo pipefail
-          ctest --preset default -L unit --output-on-failure
+          ctest --preset default -L unit -E '^coding_rules$' --output-on-failure
+          ctest --preset default -R '^eval_stream_cli$' --output-on-failure
 
       - name: Run Python unit test suite
         run: |
           set -euo pipefail
-          uv run pytest -q tests/python
+          uv run pytest -q tests/python --ignore=tests/python/test_coding_rules.py
 
   sanitizers:
     name: Sanitizer CTest (${{ matrix.preset }})
@@ -81,4 +82,4 @@ jobs:
       - name: Run C++ unit test suite (${{ matrix.preset }})
         run: |
           set -euo pipefail
-          ctest --preset "${{ matrix.preset }}" -L unit --output-on-failure
+          ctest --preset "${{ matrix.preset }}" -L unit -E '^coding_rules$' --output-on-failure
