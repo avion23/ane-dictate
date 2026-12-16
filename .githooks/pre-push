@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast (<2s) opt-in pre-push gate. Enable with:
+#   git config core.hooksPath .githooks
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+    PATH="${REPO_ROOT}/.venv/bin:${PATH}" "${REPO_ROOT}/.venv/bin/python" tests/python/test_coding_rules.py
+elif command -v uv >/dev/null 2>&1; then
+    uv run python tests/python/test_coding_rules.py
+else
+    python3 tests/python/test_coding_rules.py
+fi

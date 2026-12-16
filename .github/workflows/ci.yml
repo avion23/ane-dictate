@@ -37,6 +37,13 @@ jobs:
           set -euo pipefail
           uv sync --frozen --extra coreml
 
+      - name: Ensure shellcheck is installed
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+
       - name: Enforce CODING_RULES and Ruff lint gates
         run: |
           set -euo pipefail

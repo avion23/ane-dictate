@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast (<2s) opt-in pre-commit gate. Enable with:
+#   git config core.hooksPath .githooks
+
+branch=""
+if current_branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)"; then
+    branch="${current_branch}"
+fi
+if [[ "${branch}" == "main" && "${ALLOW_MAIN_COMMIT:-0}" != "1" ]]; then
+    cat >&2 <<'EOF'
+ERROR: Direct commits to 'main' are blocked by .githooks/pre-commit.
+Work in a dedicated git worktree branch instead:
+  git worktree add -b feat/<name> ../worktrees/<name> main
+To override intentionally (e.g. release bump):
+  ALLOW_MAIN_COMMIT=1 git commit ...
+EOF
+    exit 1
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+sh_files=()
+py_files=()
+while IFS= read -r -d '' path; do
+    if [[ ! -f "${path}" ]]; then
+        continue
+    fi
+    case "${path}" in
+        *.sh|.githooks/*)
+            sh_files+=("${path}")
+            ;;
+        *.py)
+            py_files+=("${path}")
+            ;;
+    esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+if [[ "${#sh_files[@]}" -gt 0 ]]; then
+    for sh_file in "${sh_files[@]}"; do
+        bash -n "${sh_file}"
+    done
+    shellcheck_bin=""
+    if command -v shellcheck >/dev/null 2>&1; then
+        shellcheck_bin="$(command -v shellcheck)"
+    elif [[ -x /opt/homebrew/bin/shellcheck ]]; then
+        shellcheck_bin="/opt/homebrew/bin/shellcheck"
+    else
+        echo "ERROR: shellcheck not found (install via 'brew install shellcheck')." >&2
+        exit 1
+    fi
+    "${shellcheck_bin}" -s bash -S warning "${sh_files[@]}"
+fi
+
+if [[ "${#py_files[@]}" -gt 0 ]]; then
+    if [[ -x "${REPO_ROOT}/.venv/bin/ruff" ]]; then
+        "${REPO_ROOT}/.venv/bin/ruff" check "${py_files[@]}"
+    elif command -v ruff >/dev/null 2>&1; then
+        ruff check "${py_files[@]}"
+    elif [[ -x /opt/homebrew/bin/ruff ]]; then
+        /opt/homebrew/bin/ruff check "${py_files[@]}"
+    elif command -v uv >/dev/null 2>&1; then
+        uv run ruff check "${py_files[@]}"
+    else
+        echo "ERROR: ruff not found (run 'uv sync' or 'brew install ruff')." >&2
+        exit 1
+    fi
+fi
