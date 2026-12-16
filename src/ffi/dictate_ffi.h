@@ -147,6 +147,9 @@ void dictate_model_destroy(dictate_loaded_model_c *model);
 /* Returns freed CoreML / heap pages from malloc magazines back to the OS (Jetsam relief). */
 void dictate_release_freed_memory(void);
 
+/* Sanitizes CoreML E5BundleCache and mirrors all live ANE descriptors + model.milhash indices into iOS e5vault. */
+void dictate_sync_e5_cache_vault(void);
+
 dictate_engine_c *dictate_engine_create(void);
 void dictate_engine_destroy(dictate_engine_c *engine);
 

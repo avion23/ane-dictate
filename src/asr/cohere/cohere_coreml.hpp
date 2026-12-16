@@ -22,4 +22,8 @@ void inspect_cohere_coreml_plan_async(
     const std::string &model_dir, Precision precision, const std::string &bucket,
     std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion);
 
+// Sanitizes E5BundleCache to the bounded oldest-first LRU cap and mirrors all live compiled E5 descriptors +
+// model.milhash indices (including companion ANE models such as SilbaTouchHot) into the non-purgeable iOS e5vault.
+void sync_cohere_e5_cache_vault();
+
 } // namespace dictate

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -26,6 +27,7 @@ inline constexpr uint64_t kDefaultStageWeightBytes = (350ULL << 20);
 inline constexpr uint64_t kColdCompileHeadroomBytes = (96ULL << 20);
 inline constexpr uint64_t kCpuFallbackFootprintDeltaBytes = (320ULL << 20);
 inline constexpr uint64_t kMaxVaultSubBundleBytes = (4ULL << 20);
+inline constexpr size_t kDefaultMaxE5Entries = 16;
 
 constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
     uint64_t h = 14695981039346656037ULL;
@@ -63,12 +65,36 @@ constexpr bool is_compiler_tmp_bundle_name(std::string_view name) noexcept {
 static_assert(is_compiler_tmp_bundle_name(".tmp.abc.bundle") && is_compiler_tmp_bundle_name("H15.tmp.123.bundle") &&
               !is_compiler_tmp_bundle_name("H15.bundle") && !is_compiler_tmp_bundle_name(".tmp.notbundle"));
 
+inline int64_t path_mtime_ns(const std::filesystem::path &p) noexcept {
+    struct stat st {};
+    if (::stat(p.c_str(), &st) != 0)
+        return 0;
+#if defined(__APPLE__)
+    return int64_t(st.st_mtimespec.tv_sec) * 1000000000LL + int64_t(st.st_mtimespec.tv_nsec);
+#else
+    return int64_t(st.st_mtim.tv_sec) * 1000000000LL + int64_t(st.st_mtim.tv_nsec);
+#endif
+}
+
+inline void copy_path_mtime(const std::filesystem::path &src, const std::filesystem::path &dst) noexcept {
+    struct stat st {};
+    if (::stat(src.c_str(), &st) != 0)
+        return;
+#if defined(__APPLE__)
+    const struct timespec ts[2] = {st.st_atimespec, st.st_mtimespec};
+#else
+    const struct timespec ts[2] = {st.st_atim, st.st_mtim};
+#endif
+    (void)::utimensat(AT_FDCWD, dst.c_str(), ts, AT_SYMLINK_NOFOLLOW);
+}
+
 struct E5SubBundleInspection {
     bool has_analytics = false;
     bool has_e5 = false;
     bool has_anehash = false;
     bool saw_main_ane_dir = false;
     uint64_t total_bytes = 0;
+    int64_t newest_e5_mtime_ns = 0;
 };
 
 inline E5SubBundleInspection inspect_e5_sub_bundle(const std::filesystem::path &sub_bundle) {
@@ -92,8 +118,10 @@ inline E5SubBundleInspection inspect_e5_sub_bundle(const std::filesystem::path &
             res.has_analytics = true;
         else if (fname == "model.anehash" && sz > 0)
             res.has_anehash = true;
-        else if (it->path().extension() == ".e5" && sz > 0)
+        else if (it->path().extension() == ".e5" && sz > 0) {
             res.has_e5 = true;
+            res.newest_e5_mtime_ns = std::max(res.newest_e5_mtime_ns, path_mtime_ns(it->path()));
+        }
     }
     return res;
 }
@@ -178,38 +206,33 @@ inline size_t count_compiled_e5_bundles(const std::filesystem::path &os_dir) {
     return count_e5_cache_entries(os_dir).e5_bundles;
 }
 
-inline int64_t path_mtime_ns(const std::filesystem::path &p) noexcept {
-    struct stat st {};
-    if (::stat(p.c_str(), &st) != 0)
-        return 0;
-#if defined(__APPLE__)
-    return int64_t(st.st_mtimespec.tv_sec) * 1000000000LL + int64_t(st.st_mtimespec.tv_nsec);
-#else
-    return int64_t(st.st_mtim.tv_sec) * 1000000000LL + int64_t(st.st_mtim.tv_nsec);
-#endif
-}
-
-// Reclaims ~450 MB MLComputePlan analytics.mil sub-bundles and heals iOS CacheDelete partial purges (hollow H15.bundle
-// dirs missing .e5 or dangling/excess self-hashed <urlHash> dirs whose .bundle was purged, which otherwise cause
-// E5RT error 11 or false cold compiles). On iOS 27+, CoreML writes one self-hashed <H_mil>/model.milhash index dir
-// alongside each compiled <H_e5>/<subHash>.bundle; paired self-hashed entries (milhash_dirs <= surviving_e5_dirs) are
-// preserved, while excess self-hashed entries are evicted oldest-first.
+// Reclaims ~450 MB MLComputePlan analytics.mil sub-bundles, enforces oldest-first max_e5_entries LRU eviction by
+// compiled .e5 file mtime, and heals iOS CacheDelete partial purges (hollow H15.bundle dirs missing .e5 or
+// dangling/excess self-hashed <urlHash> dirs whose .bundle was purged, which otherwise cause E5RT error 11 or false
+// cold compiles). On iOS 27+, CoreML writes one self-hashed <H_mil>/model.milhash index dir alongside each compiled
+// <H_e5>/<subHash>.bundle; paired self-hashed entries (milhash_dirs <= surviving_e5_dirs) are preserved, while excess
+// self-hashed entries are evicted oldest-first.
 inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool reset_if_no_e5,
-                                     size_t min_coherent_entries = 0) {
+                                     size_t min_coherent_entries = 0,
+                                     size_t max_e5_entries = kDefaultMaxE5Entries) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (os_dir.empty() || !fs::is_directory(os_dir, ec))
         return;
 
+    struct ValidE5Dir {
+        fs::path path;
+        std::string name;
+        int64_t mtime_ns = 0;
+    };
     struct MilhashCandidate {
         fs::path path;
         std::string name;
         bool saw_sub_bundle = false;
     };
 
-    std::unordered_set<std::string> valid_e5_dirs;
+    std::vector<ValidE5Dir> valid_e5_list;
     std::vector<MilhashCandidate> candidates;
-    size_t surviving_e5_dirs = 0;
     bool any_active_tmp = false;
 
     // Pass 1: prune analytics.mil / hollow .bundle subdirs and collect all surviving valid .e5 hash dirs.
@@ -225,6 +248,7 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
             continue;
         bool saw_sub_bundle = false;
         size_t kept_e5_bundles = 0;
+        int64_t newest_e5_ns = 0;
         bool has_tmp_sub = false;
         std::error_code sub_ec;
         for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
@@ -244,17 +268,39 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
                 fs::remove_all(sub_it->path(), rm_ec);
             } else {
                 ++kept_e5_bundles;
+                newest_e5_ns = std::max(newest_e5_ns, info.newest_e5_mtime_ns);
             }
         }
         if (kept_e5_bundles > 0) {
-            valid_e5_dirs.insert(hname);
-            ++surviving_e5_dirs;
+            if (newest_e5_ns == 0)
+                newest_e5_ns = path_mtime_ns(it->path());
+            valid_e5_list.push_back(ValidE5Dir{it->path(), hname, newest_e5_ns});
             continue;
         }
         if (has_tmp_sub)
             continue;
         candidates.push_back(MilhashCandidate{it->path(), hname, saw_sub_bundle});
     }
+
+    if (!any_active_tmp && max_e5_entries > 0 && valid_e5_list.size() > max_e5_entries) {
+        std::sort(valid_e5_list.begin(), valid_e5_list.end(), [](const ValidE5Dir &a, const ValidE5Dir &b) {
+            if (a.mtime_ns != b.mtime_ns)
+                return a.mtime_ns < b.mtime_ns;
+            return a.name < b.name;
+        });
+        const size_t evict_cnt = valid_e5_list.size() - max_e5_entries;
+        for (size_t i = 0; i < evict_cnt; ++i) {
+            std::error_code rm_ec;
+            fs::remove_all(valid_e5_list[i].path, rm_ec);
+        }
+        valid_e5_list.erase(valid_e5_list.begin(), valid_e5_list.begin() + static_cast<std::ptrdiff_t>(evict_cnt));
+    }
+
+    std::unordered_set<std::string> valid_e5_dirs;
+    valid_e5_dirs.reserve(valid_e5_list.size());
+    for (const ValidE5Dir &entry : valid_e5_list)
+        valid_e5_dirs.insert(entry.name);
+    const size_t surviving_e5_dirs = valid_e5_list.size();
 
     // Pass 2: delete hollow/dangling model.milhash dirs; preserve paired iOS 27 self-hashed <H_mil>/model.milhash
     // index dirs and evict only excess self-hashed dirs oldest-first when valid_milhash_dirs > surviving_e5_dirs.
@@ -319,6 +365,8 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
     }
 }
 
+// Atomically copies src_dir -> dst_dir while preserving nanosecond file and directory mtimes so vault restore/snapshot
+// never stamps older entries with newer copy mtimes (preventing LRU age inversion against live builds).
 inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std::filesystem::path &dst_dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -334,6 +382,21 @@ inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std
         fs::remove_all(tmp_dir, ec);
         return false;
     }
+    std::vector<std::pair<fs::path, fs::path>> dir_pairs;
+    for (fs::recursive_directory_iterator it(src_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path rel = fs::relative(it->path(), src_dir, ec);
+        if (ec || rel.empty())
+            continue;
+        const fs::path dst_entry = tmp_dir / rel;
+        if (it->is_directory(ec))
+            dir_pairs.emplace_back(it->path(), dst_entry);
+        else
+            copy_path_mtime(it->path(), dst_entry);
+    }
+    for (auto rit = dir_pairs.rbegin(); rit != dir_pairs.rend(); ++rit)
+        copy_path_mtime(rit->first, rit->second);
+    copy_path_mtime(src_dir, tmp_dir);
+
     fs::remove_all(dst_dir, ec);
     fs::rename(tmp_dir, dst_dir, ec);
     if (ec) {
@@ -344,10 +407,12 @@ inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std
 }
 
 // Restores missing compiled H15.e5 + model.anehash + model.milhash descriptors (~26 KB total) from the non-purgeable
-// e5vault into os_dir if iOS CacheDelete cleared Library/Caches, and GCs obsolete OS-build subdirectories in vault_root.
+// e5vault into os_dir if iOS CacheDelete cleared Library/Caches, enforces max_e5_entries LRU on vault_os so pruned
+// legacy entries never resurrect as zombies, and GCs obsolete OS-build subdirectories in vault_root.
 inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_root,
                                         std::string_view os_ver, size_t min_coherent_entries,
-                                        bool reset_if_incomplete) {
+                                        bool reset_if_incomplete,
+                                        size_t max_e5_entries = kDefaultMaxE5Entries) {
     namespace fs = std::filesystem;
     if (vault_root.empty() || os_dir.empty() || os_ver.empty())
         return;
@@ -365,6 +430,7 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
     const fs::path vault_os = vault_root / std::string(os_ver);
     if (!fs::is_directory(vault_os, ec))
         return;
+    sanitize_e5_bundle_cache(vault_os, /*reset_if_no_e5=*/false, /*min_coherent_entries=*/0, max_e5_entries);
     const E5CacheCounts v_counts = count_e5_cache_entries(vault_os);
     if (is_coherent_warm_cache(v_counts, std::max<size_t>(1, min_coherent_entries))) {
         for (fs::directory_iterator hit(vault_os, ec), hend; !ec && hit != hend; hit.increment(ec)) {
@@ -381,8 +447,10 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
                 if (!is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sit->path())))
                     continue;
                 const fs::path dst_sub = os_dir / hname / sit->path().filename();
-                if (!fs::is_directory(dst_sub, ec) || !is_complete_e5_sub_bundle(inspect_e5_sub_bundle(dst_sub)))
-                    (void)atomic_copy_dir_tree(sit->path(), dst_sub);
+                if (!fs::is_directory(dst_sub, ec) || !is_complete_e5_sub_bundle(inspect_e5_sub_bundle(dst_sub))) {
+                    if (atomic_copy_dir_tree(sit->path(), dst_sub))
+                        copy_path_mtime(hit->path(), os_dir / hname);
+                }
             }
             if (!vault_has_bundle) {
                 const std::string target = read_trimmed_milhash_target(hit->path() / "model.milhash");
@@ -395,12 +463,15 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
     }
 }
 
-// Mirrors coherent small (< 4 MiB per sub-bundle) compiled E5 descriptors and model.milhash indices into vault_os.
-inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_os) {
+// Sanitizes os_dir to <= max_e5_entries coherent pairs and mirrors small (< 4 MiB per sub-bundle) compiled E5
+// descriptors and model.milhash indices into vault_os with preserved file mtimes.
+inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_os,
+                                       size_t max_e5_entries = kDefaultMaxE5Entries) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (os_dir.empty() || vault_os.empty() || !fs::is_directory(os_dir, ec))
         return;
+    sanitize_e5_bundle_cache(os_dir, /*reset_if_no_e5=*/false, /*min_coherent_entries=*/0, max_e5_entries);
     const E5CacheCounts live_counts = count_e5_cache_entries(os_dir);
     if (!is_coherent_warm_cache(live_counts, 1))
         return;
@@ -431,7 +502,8 @@ inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, cons
             const fs::path vault_sub = vault_os / hname / sname;
             if (fs::is_directory(vault_sub, ec) && is_complete_e5_sub_bundle(inspect_e5_sub_bundle(vault_sub)))
                 continue;
-            (void)atomic_copy_dir_tree(sub_it->path(), vault_sub);
+            if (atomic_copy_dir_tree(sub_it->path(), vault_sub))
+                copy_path_mtime(it->path(), vault_os / hname);
         }
         if (copied_bundle) {
             live_names.insert(hname);

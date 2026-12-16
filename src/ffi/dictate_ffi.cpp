@@ -940,6 +940,10 @@ void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING 
 
 void dictate_release_freed_memory(void) { release_malloc_pages(); }
 
+void dictate_sync_e5_cache_vault(void) {
+    ffi_try_ignore([] { dictate::sync_cohere_e5_cache_vault(); });
+}
+
 dictate_engine_c *dictate_engine_create(void) {
     return ffi_try_alloc<dictate_engine_c>([] {
         auto e = std::make_unique<dictate_engine_c>();

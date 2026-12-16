@@ -1161,6 +1161,13 @@ CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precisi
     return total;
 }
 
+void sync_cohere_e5_cache_vault() {
+#if TARGET_OS_IPHONE
+    reap_dead_compiler_tmp_bundles(e5_bundle_cache_root_dir(), e5_bundle_cache_os_dir());
+    snapshot_e5_cache_to_vault();
+#endif
+}
+
 void inspect_cohere_coreml_plan_async(
     const std::string &model_dir, Precision precision, const std::string &bucket,
     std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion) {

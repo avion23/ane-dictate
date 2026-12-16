@@ -2735,21 +2735,75 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         check(c_restored.e5_bundles == 4 && c_restored.milhash_dirs == 4,
               "e5rt: e5vault restores all 4 .e5 bundles and 4 self-hashed model.milhash dirs after CacheDelete wipe");
 
-        // Partial eviction of 2 .e5 dirs without vault: oldest 2 self-hashed model.milhash ('a', 'b') evicted,
-        // newest 2 ('c', 'd') preserved!
+        // Partial eviction of 2 .e5 dirs without manual utimes reset: proves snapshot + restore preserved exact
+        // ordered mtimes across vault roundtrip, so oldest 2 ('a', 'b') evict first and newest 2 ('c', 'd') survive!
         fs::remove_all(os_ios27 / std::string(40, '1'));
         fs::remove_all(os_ios27 / std::string(40, '2'));
-        for (int i = 0; i < 4; ++i) {
-            const fs::path mf = os_ios27 / std::string(40, char('a' + i)) / "model.milhash";
-            const struct timeval tv[2] = {{1700000100 + i * 10, 0}, {1700000100 + i * 10, 0}};
-            check(::utimes(mf.c_str(), tv) == 0, "e5rt: restore ordered mtimes before partial-eviction sanitize");
-        }
         e5rt::sanitize_e5_bundle_cache(os_ios27, /*reset_if_no_e5=*/false);
         check(!fs::exists(os_ios27 / std::string(40, 'a')) && !fs::exists(os_ios27 / std::string(40, 'b')),
-              "e5rt: oldest excess self-hashed model.milhash dirs evicted first");
+              "e5rt: oldest excess self-hashed model.milhash dirs evicted first via preserved vault mtimes");
         check(fs::is_regular_file(os_ios27 / std::string(40, 'c') / "model.milhash") &&
                   fs::is_regular_file(os_ios27 / std::string(40, 'd') / "model.milhash"),
               "e5rt: newest paired self-hashed model.milhash dirs preserved on partial LRU eviction");
+
+        // 1c. Zombie-resurrection & mtime-inversion regression test (20 legacy entries in e5vault, max_e5_entries=16):
+        //     restore_e5_cache_from_vault must sanitize vault_os oldest-first by .e5/model.milhash file mtime and
+        //     preserve mtimes when restoring, never evicting the newest 4 live build pairs!
+        const fs::path os_zombie = root / "os_zombie_24B156";
+        const fs::path vault_zombie = root / "e5vault_zombie";
+        const auto hex40 = [](int idx, char prefix) {
+            char buf[41];
+            std::snprintf(buf, sizeof(buf), "%c%039d", prefix, idx);
+            return std::string(buf);
+        };
+        for (int i = 0; i < 20; ++i) {
+            const std::string eh = hex40(i, 'e');
+            const std::string mh = hex40(i, 'f');
+            const fs::path e5_file = vault_zombie / "24B156" / eh / "sub.bundle" / "H15.e5";
+            const fs::path ane_file = vault_zombie / "24B156" / eh / "sub.bundle" / "main" / "main_ane" / "model.anehash";
+            const fs::path mil_file = vault_zombie / "24B156" / mh / "model.milhash";
+            write_bytes(e5_file, std::string(3072, 'E'));
+            write_bytes(ane_file, std::string(129, 'H'));
+            write_bytes(mil_file, mh + "\n");
+            const struct timeval tv[2] = {{1700010000 + i * 60, 0}, {1700010000 + i * 60, 0}};
+            check(::utimes(e5_file.c_str(), tv) == 0 && ::utimes(mil_file.c_str(), tv) == 0,
+                  "e5rt: set monotonic mtimes on 20 vault entries");
+            if (i >= 16) {
+                // Live os_dir currently holds only the 4 newest entries [16..19] with their original mtimes.
+                const fs::path live_e5 = os_zombie / eh / "sub.bundle" / "H15.e5";
+                const fs::path live_ane = os_zombie / eh / "sub.bundle" / "main" / "main_ane" / "model.anehash";
+                const fs::path live_mil = os_zombie / mh / "model.milhash";
+                write_bytes(live_e5, std::string(3072, 'E'));
+                write_bytes(live_ane, std::string(129, 'H'));
+                write_bytes(live_mil, mh + "\n");
+                check(::utimes(live_e5.c_str(), tv) == 0 && ::utimes(live_mil.c_str(), tv) == 0,
+                      "e5rt: set live mtimes on newest 4 os_dir entries");
+            }
+        }
+        e5rt::restore_e5_cache_from_vault(os_zombie, vault_zombie, "24B156", /*min_coherent_entries=*/3,
+                                          /*reset_if_incomplete=*/true, /*max_e5_entries=*/16);
+        e5rt::sanitize_e5_bundle_cache(os_zombie, /*reset_if_no_e5=*/true, /*min_coherent_entries=*/3,
+                                       /*max_e5_entries=*/16);
+        e5rt::snapshot_e5_cache_to_vault(os_zombie, vault_zombie / "24B156", /*max_e5_entries=*/16);
+        const e5rt::E5CacheCounts cz_live = e5rt::count_e5_cache_entries(os_zombie);
+        const e5rt::E5CacheCounts cz_vault = e5rt::count_e5_cache_entries(vault_zombie / "24B156");
+        check(cz_live.e5_bundles == 16 && cz_live.milhash_dirs == 16 && cz_vault.e5_bundles == 16 &&
+                  cz_vault.milhash_dirs == 16,
+              "e5rt: both os_dir and e5vault converge to exact 16:16 bounded LRU cap");
+        for (int i = 0; i < 4; ++i) {
+            check(!fs::exists(os_zombie / hex40(i, 'e')) && !fs::exists(os_zombie / hex40(i, 'f')) &&
+                      !fs::exists(vault_zombie / "24B156" / hex40(i, 'e')) &&
+                      !fs::exists(vault_zombie / "24B156" / hex40(i, 'f')),
+                  "e5rt: oldest 4 zombies permanently evicted from both os_dir and e5vault");
+        }
+        for (int i = 16; i < 20; ++i) {
+            const fs::path live_e5 = os_zombie / hex40(i, 'e') / "sub.bundle" / "H15.e5";
+            const fs::path live_mil = os_zombie / hex40(i, 'f') / "model.milhash";
+            check(fs::is_regular_file(live_e5) && fs::is_regular_file(live_mil),
+                  "e5rt: newest 4 live build pairs survive restore+prune without mtime inversion");
+            check(e5rt::path_mtime_ns(live_e5) == int64_t(1700010000 + i * 60) * 1000000000LL,
+                  "e5rt: live .e5 mtime_ns preserved identically");
+        }
     }
 
     // 2. Child-only reset_if_no_e5: keeps os_dir inode alive while removing stray children,
