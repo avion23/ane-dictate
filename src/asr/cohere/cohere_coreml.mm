@@ -569,7 +569,6 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     size_t max_parallel_stages = allow_parallel_warm ? k_cnt : 1;
 #if TARGET_OS_IPHONE
     const e5rt::E5CacheCounts e5_counts = count_e5_cache_entries();
-    const size_t compiled_e5 = e5_counts.e5_bundles;
     const std::string stamp_fp = stage_cache_fingerprint(stage_paths);
     const fs::path stamp_file = warm_stamp_path(stamp_fp);
     const bool had_stamp = e5rt::has_warm_stamp(stamp_file, stamp_fp);
@@ -660,7 +659,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
 #if !TARGET_OS_SIMULATOR
             const size_t after_par_e5 = count_compiled_e5_bundles();
             const uint64_t after_par_fp = current_phys_footprint_bytes();
-            if (e5rt::did_stage_fall_back_to_cpu(compiled_e5, after_par_e5, before_par_fp, after_par_fp)) {
+            if (e5rt::did_stage_fall_back_to_cpu(e5_counts.e5_bundles, after_par_e5, before_par_fp, after_par_fp)) {
                 std::error_code rm_ec;
                 fs::remove(stamp_file, rm_ec);
                 @autoreleasepool {
