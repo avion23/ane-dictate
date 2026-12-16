@@ -43,6 +43,13 @@ struct Agreement {
     bool open_tail = false;
 };
 
+struct VoicedSpan {
+    size_t first = 0; // 0 when no distinct onset stands out (e.g. severe 0 dB noise)
+    size_t last = 0;  // 0 when no distinct offset stands out (caller keeps window_len)
+};
+
+VoicedSpan voiced_span(const float *window, size_t n);
+
 std::vector<std::string> split_words(std::string_view text);
 // Incremental word delta for newly emitted live text (punct-glue spans without a leading space attach to the prior word).
 inline size_t count_typed_words(std::string_view text, size_t before) {

@@ -198,13 +198,15 @@ def stop_daemon(proc):
 def bench_one(binary, backend, precision, model, wav, warmups, runs, lang="auto"):
     with tempfile.TemporaryDirectory() as tmp:
         sock, log_path = os.path.join(tmp, "s.sock"), os.path.join(tmp, "log")
+        run_env = {k: v for k, v in os.environ.items() if not k.startswith("ANE_DICTATE_")}
+        run_env["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg")
         cmd = ["/usr/bin/time", "-l", binary, "serve", "--no-hotkey", "--backend", backend, "--socket", sock]
         if backend != "whistle":
             cmd += ["--precision", precision]
         if model:
             cmd += ["--model", model]
         with open(log_path, "w") as log:
-            proc = subprocess.Popen(cmd, stderr=log, stdout=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stderr=log, stdout=subprocess.DEVNULL, env=run_env)
         try:
             deadline = time.monotonic() + STARTUP_TIMEOUT_S
             while not os.path.exists(sock):

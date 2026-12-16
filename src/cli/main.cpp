@@ -229,21 +229,18 @@ void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
         throw Usage("--output and --output-dir exclude each other");
 }
 
-void apply_and_validate_config(Args &a) {
+void apply_and_validate_config(Args &a, const Spec &spec) {
     a.config = dictate::load_config();
-    if (a.config.backend && !dictate::parse_backend(*a.config.backend))
-        throw std::runtime_error(a.config.path + ": backend expects cohere-coreml (alias: cohere)");
-    if (a.config.precision && !dictate::parse_precision(*a.config.precision))
-        throw std::runtime_error(a.config.path + ": " + kPrecisionErr);
-    if (a.config.lang && !dictate::LanguageMask::parse(*a.config.lang))
-        throw std::runtime_error(a.config.path + ": lang expects auto or comma-separated supported ISO 639-1 codes");
 
     if (!a.explicit_no_hotkey && a.config.hotkey)
         a.hotkeys = *a.config.hotkey;
     if (!a.explicit_voice_commands && a.config.voice_commands)
         a.voice_commands = *a.config.voice_commands;
-    if (a.lang.empty() && a.command != Command::stop && a.config.lang)
+    if ((spec.options & lang) && a.lang.empty() && a.command != Command::stop && a.config.lang) {
+        if (!dictate::LanguageMask::parse(*a.config.lang))
+            throw std::runtime_error(a.config.path + ": lang expects auto or comma-separated supported ISO 639-1 codes");
         a.lang = *a.config.lang;
+    }
 
     if (a.command == Command::stop && !a.lang.empty() && !dictate::parse_language(a.lang))
         throw Usage("--lang for stop expects auto or a supported ISO 639-1 language code");
@@ -285,19 +282,41 @@ void resolve_backend_and_precision(Args &a, const Spec &spec) {
     if (!(spec.options & backend))
         return;
 
-    const std::string backend_fallback = a.config.backend.value_or("cohere-coreml");
-    const auto backend_choice = dictate::parse_backend(
-        a.backend_name.empty() ? env_or("ANE_DICTATE_BACKEND", backend_fallback) : a.backend_name);
-    if (!backend_choice)
-        throw Usage("--backend expects cohere-coreml (alias: cohere)");
-    a.backend = *backend_choice;
+    const std::string env_backend = env_or("ANE_DICTATE_BACKEND", "");
+    if (!a.backend_name.empty()) {
+        const auto backend_choice = dictate::parse_backend(a.backend_name);
+        if (!backend_choice)
+            throw Usage("--backend expects cohere-coreml (alias: cohere)");
+        a.backend = *backend_choice;
+    } else if (!env_backend.empty()) {
+        const auto backend_choice = dictate::parse_backend(env_backend);
+        if (!backend_choice)
+            throw Usage("--backend expects cohere-coreml (alias: cohere)");
+        a.backend = *backend_choice;
+    } else if (a.config.backend) {
+        const auto backend_choice = dictate::parse_backend(*a.config.backend);
+        if (!backend_choice)
+            throw std::runtime_error(a.config.path + ": backend expects cohere-coreml (alias: cohere)");
+        a.backend = *backend_choice;
+    }
 
-    const std::string precision_fallback = a.config.precision.value_or("q4");
-    const auto precision_choice = dictate::parse_precision(
-        a.precision_name.empty() ? env_or("ANE_DICTATE_PRECISION", precision_fallback) : a.precision_name);
-    if (!precision_choice)
-        throw Usage(std::string("--") + kPrecisionErr);
-    a.precision = *precision_choice;
+    const std::string env_precision = env_or("ANE_DICTATE_PRECISION", "");
+    if (!a.precision_name.empty()) {
+        const auto precision_choice = dictate::parse_precision(a.precision_name);
+        if (!precision_choice)
+            throw Usage(std::string("--") + kPrecisionErr);
+        a.precision = *precision_choice;
+    } else if (!env_precision.empty()) {
+        const auto precision_choice = dictate::parse_precision(env_precision);
+        if (!precision_choice)
+            throw Usage(std::string("--") + kPrecisionErr);
+        a.precision = *precision_choice;
+    } else if (a.config.precision) {
+        const auto precision_choice = dictate::parse_precision(*a.config.precision);
+        if (!precision_choice)
+            throw std::runtime_error(a.config.path + ": " + kPrecisionErr);
+        a.precision = *precision_choice;
+    }
 }
 
 void resolve_default_paths(Args &a, const Spec &spec) {
@@ -348,7 +367,7 @@ Args parse(int argc, char **argv) {
     Args a{};
     a.command = spec->command;
     tokenize_cli_args(argc, argv, *spec, a);
-    apply_and_validate_config(a);
+    apply_and_validate_config(a, *spec);
     resolve_backend_and_precision(a, *spec);
     resolve_default_paths(a, *spec);
     return a;

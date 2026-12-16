@@ -1,4 +1,5 @@
 #pragma once
+#include "core/stream.hpp"
 #include "core/types.hpp"
 
 #include <algorithm>
@@ -117,7 +118,7 @@ void place_untimed(std::vector<Word> &words, size_t size);
 // Canonical piece-word timestamp finalization shared by Transcriber::words() and transcribe_long():
 // places untimed/collapsed-prefix words within [0, size], clamps end/start to [0, size] with start <= end,
 // and shifts into recording coordinates by `base`.
-void finalize_piece_timestamps(std::vector<Word> &words, size_t base, size_t size);
+void finalize_piece_timestamps(std::vector<Word> &words, size_t base, size_t size, VoicedSpan voiced = {});
 
 // Merges what two overlapping pieces heard in the samples [overlap_start, overlap_end) both hold: `tail_a`, the
 // words of the earlier piece that end after overlap_start, and `head_b`, the words of the later piece that start
@@ -136,6 +137,8 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
 struct Seam {
     std::vector<Word> pending; // the words of the earlier piece that end inside the overlap
     size_t overlap_end = 0;    // where the earlier piece ends; 0: the piece before was cut in silence
+    std::string prev_tail_text;
+    size_t prev_tail_end = 0;
 };
 
 // Passes the words of the piece that ends at `piece_end` (timestamps in the recording) through `seam`: merges the
@@ -143,7 +146,7 @@ struct Seam {
 // (`overlaps_next`), holds back its words that end in its last Transcriber::piece_overlap samples. `words` is left
 // with the words that are final; a piece without any word leaves the pending words as they are. Returns whether two
 // pieces were merged.
-bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next);
+bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next, bool has_model_timestamps = true);
 
 // Throws if the backend is unknown or `model_dir` does not hold a valid CoreML bundle.
 std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string &model_dir, Precision precision);

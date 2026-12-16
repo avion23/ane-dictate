@@ -899,6 +899,34 @@ int main() {
               "studio-bleed gate: preserves genuine -30 dBFS quiet follow-up speech");
     }
 
+    {
+        // Three real multi-piece seam regressions uncovered on locked_human_mde050_v1:
+        // (1) Hyphenated compound truncation across overlap ('Jong' + 'Jong-Un.' -> 'Jong-Un.').
+        std::vector<Word> hy_a{{"Kim", 85760, 90880, 1.0f, 0.9f}, {"Jong", 90880, 94720, 0.99f, 0.9f}};
+        const std::vector<Word> hy_b{{"Kim", 85760, 90880, 1.0f, 0.9f},
+                                     {"Jong-Un.", 94720, 109760, 0.87f, 0.8f},
+                                     {"The", 109760, 111040, 1.0f, 0.9f}};
+        merge_overlap_words(hy_a, hy_b, 86400, 102400);
+        check(join_words(hy_a) == "Kim Jong-Un. The",
+              "hyphenated compound seam: truncated prefix before full hyphenated token merges once");
+
+        // (2) 1-word leading-silence frame-0 attention-sink collapse ([0, 3840] when voiced speech begins at 81920)
+        // shifts to voiced.first identically in finalize_piece_timestamps().
+        std::vector<Word> sink_one{{"Angel.", 0, 3840, 0.60f, 0.4f}};
+        finalize_piece_timestamps(sink_one, 0, 96000, VoicedSpan{81920, 94000});
+        check(sink_one[0].start_sample == 81920 && sink_one[0].end_sample == 85760,
+              "1-word leading-silence sink: moves causally impossible frame-0 span to voiced.first");
+
+        // (3) Boundary release-tail echo across overlap_start when earlier piece heard zero words in [overlap_start, overlap_end).
+        Seam echo_seam;
+        std::vector<Word> p1{{"scelta", 192320, 203840, 1.0f}, {"di", 203840, 206400, 1.0f}, {"negozi.", 206400, 208960, 0.99f}};
+        stitch_piece(echo_seam, p1, 225552, /*overlaps_next=*/true, /*has_model_timestamps=*/true);
+        std::vector<Word> p2{{"Negozi.", 209600, 230880, 0.85f}, {"Si", 230880, 239040, 1.0f}};
+        stitch_piece(echo_seam, p2, 310080, /*overlaps_next=*/false, /*has_model_timestamps=*/true);
+        check(join_words(p1) == "scelta di negozi." && join_words(p2) == "Si",
+              "overlap_start release-tail echo: drops duplicate when earlier piece heard empty overlap window");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("long-audio-test: all passed");

@@ -509,10 +509,7 @@ size_t leading_mute_offset(const float *window, size_t n) {
     return lead;
 }
 
-struct VoicedSpan {
-    size_t first = 0; // 0 when no distinct onset stands out (e.g. severe 0 dB noise)
-    size_t last = 0;  // 0 when no distinct offset stands out (caller keeps window_len)
-};
+} // namespace
 
 // Symmetric first/last sustained speech-level boundaries in window[0, n) (pure, zero-alloc, single statistics pass).
 // `first`: start of the first >= 20 ms sustained speech span above speech gate, onset_ratio * room_floor, and
@@ -588,6 +585,7 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     return out;
 }
 
+namespace {
 size_t first_voiced_sample(const float *window, size_t n) { return voiced_span(window, n).first; }
 
 // Repairs physically impossible frame-0 attention-sink collapses where >= 2 leading words all claim start_sample == 0

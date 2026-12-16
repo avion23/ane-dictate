@@ -18,6 +18,7 @@ struct InFlightPiece {
     size_t base = 0;
     size_t size = 0;
     size_t next_base = 0;
+    VoicedSpan voiced{};
     bool silent = false;
     bool overlaps_next = false;
 };
@@ -62,8 +63,9 @@ struct LongAudioPipeline {
                 const size_t step = overlaps_next ? size - Transcriber::piece_overlap : size;
                 if (q_count >= queue.size())
                     throw std::logic_error("transcribe_long: in-flight piece queue overflow");
+                const VoicedSpan voiced = silent ? VoicedSpan{} : voiced_span(held.data(), size);
                 queue[(q_head + q_count) % queue.size()] =
-                    InFlightPiece{base, size, base + step, silent, overlaps_next};
+                    InFlightPiece{base, size, base + step, voiced, silent, overlaps_next};
                 ++q_count;
                 visit(Transcriber::StreamPieceView{held.data(), size, silent});
                 held.erase(held.begin(), held.begin() + std::ptrdiff_t(step));
@@ -77,16 +79,18 @@ struct LongAudioPipeline {
                 const InFlightPiece meta = queue[q_head];
                 q_head = (q_head + 1) % queue.size();
                 --q_count;
+                bool has_model_ts = false;
                 if (silent || meta.silent) {
                     ++result.silent_pieces;
                     words.clear();
                 } else {
+                    has_model_ts = !words.empty() && words.front().end_sample != 0 && words.back().end_sample != 0;
                     result.frontend_ms += timing.frontend_ms;
                     result.encoder_ms += timing.encoder_ms;
                     result.decoder_ms += timing.decoder_ms;
-                    finalize_piece_timestamps(words, meta.base, meta.size);
+                    finalize_piece_timestamps(words, meta.base, meta.size, has_model_ts ? meta.voiced : VoicedSpan{});
                 }
-                if (stitch_piece(seam, words, meta.base + meta.size, meta.overlaps_next))
+                if (stitch_piece(seam, words, meta.base + meta.size, meta.overlaps_next, has_model_ts))
                     ++result.overlap_merges;
                 ++result.pieces;
                 on_piece(std::move(words), meta.next_base);

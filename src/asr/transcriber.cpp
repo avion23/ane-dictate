@@ -102,13 +102,30 @@ constexpr bool spans_correspond(size_t a_start, size_t a_end, size_t b_start, si
                                 size_t max_drift, size_t &out_dist) noexcept {
     const size_t mid_a = span_midpoint(a_start, a_end), mid_b = span_midpoint(b_start, b_end);
     const bool disjoint = a_start >= b_end || b_start >= a_end;
+    const size_t gap = a_start >= b_end ? (a_start - b_end) : (b_start >= a_end ? (b_start - a_end) : 0);
     const size_t mid_diff = mid_a > mid_b ? mid_a - mid_b : mid_b - mid_a;
     const size_t start_diff = a_start > b_start ? a_start - b_start : b_start - a_start;
-    const bool time_aligned = mid_diff <= max_drift || (!disjoint && start_diff <= max_drift);
+    const bool time_aligned =
+        mid_diff <= max_drift || ((!disjoint || gap <= max_drift / 2) && start_diff <= max_drift);
     if (!time_aligned || (disjoint && mid_a > seam && mid_b <= seam))
         return false;
-    out_dist = disjoint ? mid_diff : std::min(mid_diff, start_diff);
+    out_dist = (disjoint && gap > max_drift / 2) ? mid_diff : std::min(mid_diff, start_diff);
     return true;
+}
+
+// True when 'whole' (after stripping edge punctuation) is a hyphenated compound whose leading ('prefix == true',
+// e.g. "Jong-Un." vs "Jong") or trailing ('prefix == false', e.g. "Jong-Un" vs "Un.") segment equals 'part' CI.
+constexpr bool hyphen_compound_subsumes(std::string_view whole, std::string_view part, bool prefix) noexcept {
+    const std::string_view sw = detail::stem(whole);
+    const std::string_view sp = detail::stem(part);
+    if (sp.empty() || sw.size() <= sp.size() + 1)
+        return false;
+    if (prefix) {
+        return sw[sp.size()] == '-' && detail::eq_utf8_ci(sw.substr(0, sp.size()), sp) &&
+               has_lexical_content(sw.substr(sp.size() + 1));
+    }
+    const size_t sep = sw.size() - sp.size() - 1;
+    return sw[sep] == '-' && detail::eq_utf8_ci(sw.substr(sep + 1), sp) && has_lexical_content(sw.substr(0, sep));
 }
 
 constexpr bool intervals_compete(size_t a_start, size_t a_end, size_t b_start, size_t b_end) noexcept {
@@ -147,6 +164,9 @@ static_assert([]() constexpr {
 static_assert(intervals_compete(100, 500, 200, 600) && intervals_compete(0, 1000, 0, 100) &&
               !intervals_compete(100, 200, 200, 300) && !intervals_compete(0, 100, 0, 1000) &&
               !intervals_compete(0, 1000, 950, 1950));
+static_assert(hyphen_compound_subsumes("Jong-Un.", "Jong", true) &&
+              hyphen_compound_subsumes("Jong-Un.", "un.", false) &&
+              !hyphen_compound_subsumes("Jong-Un.", "Jon", true));
 } // namespace
 
 bool cut_needs_overlap(const float *samples, size_t n, size_t cut, size_t overlap) {
@@ -205,7 +225,16 @@ void place_untimed(std::vector<Word> &words, size_t size) {
     }
 }
 
-void finalize_piece_timestamps(std::vector<Word> &words, size_t base, size_t size) {
+void finalize_piece_timestamps(std::vector<Word> &words, size_t base, size_t size, VoicedSpan voiced) {
+    // Repair causal violation on 1-word leading-silence pieces where frame-0 attention sink pins the sole word
+    // completely before the first sustained voiced audio in the piece (e.g. [0.00, 0.24 s] when speech starts at 5.12 s).
+    if (words.size() == 1 && words[0].start_sample == 0 && words[0].end_sample > 0 &&
+        voiced.first >= words[0].end_sample && voiced.first < size) {
+        const size_t dur = words[0].end_sample;
+        const size_t hi = voiced.last > voiced.first ? std::min(size, voiced.last) : size;
+        words[0].start_sample = voiced.first;
+        words[0].end_sample = std::max(words[0].start_sample + 1, std::min(hi, voiced.first + dur));
+    }
     place_untimed(words, size);
     for (auto &w : words) {
         w.end_sample = base + std::min(w.end_sample, size);
@@ -334,6 +363,18 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
                 else
                     a_keep.pop_back();
             }
+            while (!a_keep.empty() && !b_keep.empty()) {
+                const Word &wa = tail_a[a_keep.back()];
+                const Word &wb = head_b[b_keep.front()];
+                if (wb.start_sample > wa.end_sample + max_drift / 2 || wa.start_sample > wb.end_sample + max_drift / 2)
+                    break;
+                if (hyphen_compound_subsumes(wb.text, wa.text, /*prefix=*/true))
+                    a_keep.pop_back();
+                else if (hyphen_compound_subsumes(wa.text, wb.text, /*prefix=*/false))
+                    b_keep.erase(b_keep.begin());
+                else
+                    break;
+            }
         }
         for (const size_t k : a_keep)
             merged.push_back(std::move(tail_a[k]));
@@ -414,28 +455,57 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
     tail_a = std::move(merged);
 }
 
-bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next) {
+bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next, bool has_model_timestamps) {
+    constexpr size_t cut_echo_window = sample_rate * 12 / 100; // 120 ms (~1.5 FastConformer 80 ms frames)
     bool merged = false;
     if (seam.overlap_end != 0) {
+        const size_t overlap_start = seam.overlap_end - Transcriber::piece_overlap;
+        const bool pending_was_empty = seam.pending.empty();
         if (!words.empty()) {
             const auto head_end = std::find_if(words.begin(), words.end(),
                                                [&](const Word &w) { return w.start_sample >= seam.overlap_end; });
             const std::vector<Word> head(std::make_move_iterator(words.begin()), std::make_move_iterator(head_end));
             words.erase(words.begin(), head_end);
-            merge_overlap_words(seam.pending, head, seam.overlap_end - Transcriber::piece_overlap, seam.overlap_end);
+            const bool head_unheard_tail =
+                !seam.pending.empty() &&
+                (head.empty() || head.back().end_sample <= seam.pending.back().start_sample + sample_rate * 4 / 100);
+            merge_overlap_words(seam.pending, head, overlap_start, seam.overlap_end);
+            if (has_model_timestamps && head_unheard_tail && !seam.pending.empty() && !words.empty() &&
+                seam.pending.back().end_sample + cut_echo_window >= seam.overlap_end &&
+                words.front().start_sample <= seam.overlap_end + cut_echo_window &&
+                words.front().start_sample <= seam.pending.back().end_sample + cut_echo_window &&
+                same_word(seam.pending.back().text, words.front().text)) {
+                words.erase(words.begin());
+            }
             merged = true;
         }
         words.insert(words.begin(), std::make_move_iterator(seam.pending.begin()),
                      std::make_move_iterator(seam.pending.end()));
+        // When the earlier piece heard a word end just before overlap_start and heard zero words across the entire
+        // [overlap_start, overlap_end) window, a matching word starting right at overlap_start in the later piece
+        // (which lacks left context at overlap_start) is a boundary release-tail echo rather than a second utterance.
+        if (has_model_timestamps && pending_was_empty && !seam.prev_tail_text.empty() && !words.empty() &&
+            seam.prev_tail_end + cut_echo_window >= overlap_start &&
+            words.front().start_sample <= overlap_start + cut_echo_window &&
+            words.front().start_sample <= seam.prev_tail_end + cut_echo_window &&
+            same_word(seam.prev_tail_text, words.front().text)) {
+            words.erase(words.begin());
+        }
         seam.pending.clear();
         seam.overlap_end = 0;
     }
+    seam.prev_tail_text.clear();
+    seam.prev_tail_end = 0;
     if (overlaps_next) {
         const size_t overlap_start = piece_end - Transcriber::piece_overlap;
         const auto tail = std::find_if(words.begin(), words.end(),
                                        [&](const Word &w) { return w.end_sample > overlap_start; });
         seam.pending.assign(std::make_move_iterator(tail), std::make_move_iterator(words.end()));
         words.erase(tail, words.end());
+        if (has_model_timestamps && !words.empty()) {
+            seam.prev_tail_text = words.back().text;
+            seam.prev_tail_end = words.back().end_sample;
+        }
         seam.overlap_end = piece_end;
     }
     return merged;
@@ -535,11 +605,11 @@ std::vector<Word> Transcriber::words(const float *samples, size_t n, Language la
     for (size_t idx = 0; idx < plan.size(); ++idx) {
         const PlannedPiece &p = plan[idx];
         auto &piece = piece_words[idx];
-        // A piece that shares samples with a neighbour is merged with it by the place of its words.
-        const bool seamed = p.overlaps_next || seam.overlap_end != 0;
-        finalize_piece_timestamps(piece, p.at, p.size);
-        if (seamed)
-            stitch_piece(seam, piece, p.at + p.size, p.overlaps_next);
+        const bool has_model_ts = !piece.empty() && piece.front().end_sample != 0 && piece.back().end_sample != 0;
+        const VoicedSpan v = (has_model_ts && piece.size() == 1) ? voiced_span(samples + p.at, p.size) : VoicedSpan{};
+        finalize_piece_timestamps(piece, p.at, p.size, v);
+        if (plan.size() > 1)
+            stitch_piece(seam, piece, p.at + p.size, p.overlaps_next, has_model_ts);
         out.insert(out.end(), std::make_move_iterator(piece.begin()), std::make_move_iterator(piece.end()));
     }
     timing_.chunks = plan.size();

@@ -390,7 +390,13 @@ def test_bench_rejects_nan_timings_standalone(monkeypatch: pytest.MonkeyPatch, t
         returncode = 0
         def poll(self): return None
         def wait(self, timeout=None): return 0
-    monkeypatch.setattr(bench.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    captured_env: dict[str, str] = {}
+    def _fake_popen(*a, **kw):
+        captured_env.update(kw.get("env") or {})
+        return _FakeProc()
+    monkeypatch.setenv("ANE_DICTATE_CONFIG", "/tmp/stale.conf")
+    monkeypatch.setenv("ANE_DICTATE_PRECISION", "q8")
+    monkeypatch.setattr(bench.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(bench.os.path, "exists", lambda p: True)
     monkeypatch.setattr(bench, "ask", lambda sock, line: "OK hello")
     monkeypatch.setattr(bench, "stop_daemon", lambda proc: None)
@@ -403,6 +409,9 @@ def test_bench_rejects_nan_timings_standalone(monkeypatch: pytest.MonkeyPatch, t
     monkeypatch.setattr("builtins.open", _fake_open)
     with pytest.raises(RuntimeError, match="non-finite"):
         bench.bench_one(str(fake_bin), "parakeet-ane", "q8", None, "/tmp/x.wav", 0, 1)
+    assert "ANE_DICTATE_CONFIG" not in captured_env
+    assert "ANE_DICTATE_PRECISION" not in captured_env
+    assert captured_env.get("XDG_CONFIG_HOME", "").endswith("/xdg")
 
 
 def test_bench_arguments_and_usage_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
