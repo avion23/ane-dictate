@@ -26,6 +26,7 @@
 #include <string>
 #if TARGET_OS_IPHONE
 #if !TARGET_OS_SIMULATOR
+#include <mach/mach.h>
 #include <sys/statvfs.h>
 #endif
 #include <unordered_set>
@@ -275,7 +276,8 @@ bool is_compiler_tmp_bundle_name(std::string_view name) noexcept {
 struct E5SubBundleInspection {
     bool has_analytics = false;
     bool has_e5 = false;
-    bool has_regular_file = false;
+    bool has_anehash = false;
+    bool saw_main_ane_dir = false;
     uint64_t total_bytes = 0;
 };
 
@@ -283,23 +285,35 @@ E5SubBundleInspection inspect_e5_sub_bundle(const fs::path &sub_bundle) {
     E5SubBundleInspection res{};
     std::error_code ec;
     for (fs::recursive_directory_iterator it(sub_bundle, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string fname = it->path().filename().string();
+        if (it->is_directory(ec)) {
+            if (fname == "main_ane")
+                res.saw_main_ane_dir = true;
+            continue;
+        }
         if (!it->is_regular_file(ec))
             continue;
-        res.has_regular_file = true;
         std::error_code sz_ec;
         const uintmax_t fsz = it->file_size(sz_ec);
-        if (!sz_ec && fsz != static_cast<uintmax_t>(-1))
-            res.total_bytes += static_cast<uint64_t>(fsz);
-        const std::string fname = it->path().filename().string();
+        const uint64_t sz = (!sz_ec && fsz != static_cast<uintmax_t>(-1)) ? static_cast<uint64_t>(fsz) : 0ULL;
+        res.total_bytes += sz;
         if (fname == "analytics.mil")
             res.has_analytics = true;
-        else if (it->path().extension() == ".e5")
+        else if (fname == "model.anehash" && sz > 0)
+            res.has_anehash = true;
+        else if (it->path().extension() == ".e5" && sz > 0)
             res.has_e5 = true;
     }
     return res;
 }
 
-size_t count_compiled_e5_bundles(uint64_t min_sub_bundle_bytes = 0) {
+// On iOS 27+, a compiled ANE E5BundleCache entry in the app sandbox stores only H15.e5 (~3 KB) +
+// main/main_ane/model.anehash (129 B) while aned retains the hardware binary in its system daemon cache.
+constexpr bool is_complete_e5_sub_bundle(const E5SubBundleInspection &info) noexcept {
+    return !info.has_analytics && info.has_e5 && (!info.saw_main_ane_dir || info.has_anehash);
+}
+
+size_t count_compiled_e5_bundles() {
     const fs::path os_dir = e5_bundle_cache_os_dir();
     std::error_code ec;
     if (os_dir.empty() || !fs::is_directory(os_dir, ec))
@@ -320,8 +334,7 @@ size_t count_compiled_e5_bundles(uint64_t min_sub_bundle_bytes = 0) {
             const std::string sname = sub_it->path().filename().string();
             if (sub_it->path().extension() != ".bundle" || is_compiler_tmp_bundle_name(sname))
                 continue;
-            const E5SubBundleInspection info = inspect_e5_sub_bundle(sub_it->path());
-            if (!info.has_analytics && info.has_e5 && info.total_bytes >= min_sub_bundle_bytes) {
+            if (is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sub_it->path()))) {
                 dir_has_e5 = true;
                 break;
             }
@@ -330,19 +343,6 @@ size_t count_compiled_e5_bundles(uint64_t min_sub_bundle_bytes = 0) {
             ++valid_hash_dirs;
     }
     return valid_hash_dirs;
-}
-
-uint64_t min_stage_e5_bundle_bytes(const std::vector<fs::path> &stage_paths) {
-    uint64_t min_weight = UINT64_MAX;
-    for (const fs::path &sp : stage_paths) {
-        std::error_code ec;
-        const uintmax_t sz = fs::file_size(sp / "weights" / "weight.bin", ec);
-        if (!ec && sz != static_cast<uintmax_t>(-1))
-            min_weight = std::min(min_weight, static_cast<uint64_t>(sz));
-    }
-    if (min_weight != UINT64_MAX && min_weight >= (64ULL << 20))
-        return (32ULL << 20);
-    return 1ULL;
 }
 
 constexpr bool is_ascii_ws(char ch) noexcept {
@@ -385,13 +385,41 @@ uint64_t unreserved_caches_free_bytes() noexcept {
     return static_cast<uint64_t>(svfs.f_bavail) * block_sz;
 }
 
+uint64_t current_phys_footprint_bytes() noexcept {
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (::task_info(::mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) != KERN_SUCCESS)
+        return 0;
+    return static_cast<uint64_t>(vm_info.phys_footprint);
+}
+
+// An ANE-backed Cohere stage holds only an E5RT program handle (< 40 MiB footprint delta), whereas a silent
+// CoreML CPU Espresso/BNNSGraph fallback unpacks ~900-1,100 MiB of CPU plan buffers per stage and writes zero
+// new .e5 bundles. Requiring both no new .e5 bundle and a >= 320 MiB footprint jump (or 0 total .e5 bundles)
+// avoids false positives on iOS 27 ~3 KB .e5 descriptors and in-place aned daemon re-JITs.
+constexpr uint64_t kCpuFallbackFootprintDeltaBytes = (320ULL << 20);
+constexpr bool did_stage_fall_back_to_cpu(size_t before_e5, size_t after_e5, uint64_t before_fp,
+                                          uint64_t loaded_fp) noexcept {
+    if (after_e5 == 0)
+        return true;
+    if (after_e5 > before_e5)
+        return false;
+    return before_fp > 0 && loaded_fp > before_fp + kCpuFallbackFootprintDeltaBytes;
+}
+
 [[noreturn]] void throw_ane_cpu_fallback_error() {
     const uint64_t avail = unreserved_caches_free_bytes();
+    if (avail != UINT64_MAX && avail < (1024ULL << 20)) {
+        throw std::runtime_error(
+            "cohere-coreml: Neural Engine compilation could not write its cache (" + std::to_string(avail >> 20) +
+            " MB immediately free storage) and CoreML fell back to CPU. Free ~1-2 GB in iOS Settings > General > "
+            "iPhone Storage, then tap Retry.");
+    }
     const std::string free_note =
-        (avail != UINT64_MAX) ? (" (" + std::to_string(avail >> 20) + " MB immediately free storage)") : "";
+        (avail != UINT64_MAX) ? (" (" + std::to_string(avail >> 20) + " MB free)") : "";
     throw std::runtime_error(
-        "cohere-coreml: Neural Engine compilation could not write its cache" + free_note +
-        " and CoreML fell back to CPU. Free ~2 GB in iOS Settings > General > iPhone Storage, then tap Retry.");
+        "cohere-coreml: Neural Engine compilation fell back to CPU" + free_note +
+        ". Tap Retry to rebuild the Neural Engine cache.");
 }
 #endif
 
@@ -407,10 +435,9 @@ void verify_cold_e5_storage_or_throw(const std::vector<fs::path> &stage_paths, s
         weight_sizes.push_back((!ec && sz != static_cast<uintmax_t>(-1)) ? static_cast<uint64_t>(sz) : (350ULL << 20));
     }
     std::sort(weight_sizes.begin(), weight_sizes.end(), std::greater<uint64_t>());
-    const size_t missing = stage_paths.size() - compiled_e5;
-    uint64_t required_bytes = (96ULL << 20);
-    for (size_t i = 0; i < missing && i < weight_sizes.size(); ++i)
-        required_bytes += weight_sizes[i];
+    // Sequential cold compilation stages one temporary weight copy at a time (~410 MB max) plus 96 MB headroom.
+    const uint64_t max_single_stage = weight_sizes.empty() ? (350ULL << 20) : weight_sizes.front();
+    const uint64_t required_bytes = max_single_stage + (96ULL << 20);
     const uint64_t avail = unreserved_caches_free_bytes();
     if (avail != UINT64_MAX && avail < required_bytes) {
         const uint64_t avail_mb = avail >> 20;
@@ -418,7 +445,7 @@ void verify_cold_e5_storage_or_throw(const std::vector<fs::path> &stage_paths, s
         throw std::runtime_error(
             "cohere-coreml: Not enough free iPhone storage to prepare the Neural Engine voice model (" +
             std::to_string(avail_mb) + " MB immediately free; " + std::to_string(req_mb) +
-            " MB needed after iOS cleared its cache). Free ~2 GB in iOS Settings > General > iPhone Storage, then tap Retry.");
+            " MB needed after iOS cleared its cache). Free ~1 GB in iOS Settings > General > iPhone Storage, then tap Retry.");
     }
 #else
     (void)stage_paths;
@@ -474,7 +501,7 @@ void sanitize_e5_bundle_cache(bool reset_if_no_e5) {
                 continue;
             }
             const E5SubBundleInspection info = inspect_e5_sub_bundle(sub_it->path());
-            if (info.has_analytics || !info.has_e5) {
+            if (!is_complete_e5_sub_bundle(info)) {
                 std::error_code rm_ec;
                 fs::remove_all(sub_it->path(), rm_ec);
             } else {
@@ -612,28 +639,27 @@ void write_cached_plan_stats(const fs::path &cache_file, const std::string &fing
     }
 }
 
-void probe_compile_stages(const std::vector<fs::path> &stage_paths, size_t start_idx, size_t end_idx,
-                          uint64_t min_e5_bytes) {
+void probe_compile_stages(const std::vector<fs::path> &stage_paths, size_t start_idx, size_t end_idx) {
     for (size_t j = start_idx; j < end_idx; ++j) {
 #if !TARGET_OS_SIMULATOR
-        const size_t before_e5 = count_compiled_e5_bundles(min_e5_bytes);
+        const size_t before_e5 = count_compiled_e5_bundles();
+        const uint64_t before_fp = current_phys_footprint_bytes();
+        uint64_t loaded_fp = 0;
 #endif
-        double stage_ms = 0.0;
         @autoreleasepool {
-            const auto t0 = Clock::now();
             MLModel *warm = coreml::load_model(stage_paths[j], kTag);
-            stage_ms = ms_since(t0);
+#if !TARGET_OS_SIMULATOR
+            loaded_fp = current_phys_footprint_bytes();
+#endif
             (void)warm;
         }
         malloc_zone_pressure_relief(nullptr, 0);
 #if !TARGET_OS_SIMULATOR
-        if ((before_e5 == 0 || (before_e5 < stage_paths.size() && stage_ms >= kColdCompileThresholdMs)) &&
-            count_compiled_e5_bundles(min_e5_bytes) <= before_e5) {
+        const size_t after_e5 = count_compiled_e5_bundles();
+        if (did_stage_fall_back_to_cpu(before_e5, after_e5, before_fp, loaded_fp)) {
+            sanitize_e5_bundle_cache(/*reset_if_no_e5=*/false);
             throw_ane_cpu_fallback_error();
         }
-#else
-        (void)min_e5_bytes;
-        (void)stage_ms;
 #endif
     }
 }
@@ -717,8 +743,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.stages.resize(k_cnt);
 
 #if TARGET_OS_IPHONE
-    const uint64_t min_e5_bytes = min_stage_e5_bundle_bytes(stage_paths);
-    const size_t compiled_e5 = count_compiled_e5_bundles(min_e5_bytes);
+    const size_t compiled_e5 = count_compiled_e5_bundles();
     const std::string stamp_fp = stage_cache_fingerprint(stage_paths);
     const fs::path stamp_file = warm_stamp_path(stamp_fp);
     const bool had_stamp = has_warm_stamp(stamp_file, stamp_fp);
@@ -730,30 +755,28 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
 
     if (!keep_all_in_ram) {
         if (k_cnt > 1)
-            probe_compile_stages(stage_paths, 0, k_cnt - 1, min_e5_bytes);
+            probe_compile_stages(stage_paths, 0, k_cnt - 1);
 #if !TARGET_OS_SIMULATOR
-        const size_t before_last_e5 = count_compiled_e5_bundles(min_e5_bytes);
+        const size_t before_last_e5 = count_compiled_e5_bundles();
+        const uint64_t before_last_fp = current_phys_footprint_bytes();
 #endif
-        double last_stage_ms = 0.0;
         @autoreleasepool {
-            const auto t0 = Clock::now();
             MLModel *last_model = coreml::load_model(stage_paths[k_cnt - 1], kTag);
-            last_stage_ms = ms_since(t0);
             chain.stages[k_cnt - 1] = make_stage_unit(last_model, chain, k_cnt - 1);
         }
         malloc_zone_pressure_relief(nullptr, 0);
 #if !TARGET_OS_SIMULATOR
-        if ((before_last_e5 == 0 || (before_last_e5 < k_cnt && last_stage_ms >= kColdCompileThresholdMs)) &&
-            count_compiled_e5_bundles(min_e5_bytes) <= before_last_e5) {
+        const size_t after_last_e5 = count_compiled_e5_bundles();
+        const uint64_t loaded_last_fp = current_phys_footprint_bytes();
+        if (did_stage_fall_back_to_cpu(before_last_e5, after_last_e5, before_last_fp, loaded_last_fp)) {
             @autoreleasepool {
                 chain.stages.clear();
                 release_chain_io(chain);
             }
             malloc_zone_pressure_relief(nullptr, 0);
+            sanitize_e5_bundle_cache(/*reset_if_no_e5=*/false);
             throw_ane_cpu_fallback_error();
         }
-#else
-        (void)last_stage_ms;
 #endif
         for (size_t k = 0; k + 1 < k_cnt; ++k) {
             @autoreleasepool {
@@ -766,7 +789,8 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
         bool did_cold_compile = false;
         for (size_t k = 0; k < k_cnt; ++k) {
 #if !TARGET_OS_SIMULATOR
-            const size_t before_e5 = count_compiled_e5_bundles(min_e5_bytes);
+            const size_t before_e5 = count_compiled_e5_bundles();
+            const uint64_t before_fp = current_phys_footprint_bytes();
 #endif
             double stage_ms = 0.0;
             @autoreleasepool {
@@ -778,20 +802,22 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
             if (stage_ms >= kColdCompileThresholdMs) {
                 did_cold_compile = true;
                 malloc_zone_pressure_relief(nullptr, 0);
-#if !TARGET_OS_SIMULATOR
-                const size_t after_e5 = count_compiled_e5_bundles(min_e5_bytes);
-                if (after_e5 < k_cnt && after_e5 <= before_e5) {
-                    std::error_code rm_ec;
-                    fs::remove(stamp_file, rm_ec);
-                    @autoreleasepool {
-                        chain.stages.clear();
-                        release_chain_io(chain);
-                    }
-                    malloc_zone_pressure_relief(nullptr, 0);
-                    throw_ane_cpu_fallback_error();
-                }
-#endif
             }
+#if !TARGET_OS_SIMULATOR
+            const size_t after_e5 = count_compiled_e5_bundles();
+            const uint64_t loaded_fp = current_phys_footprint_bytes();
+            if (did_stage_fall_back_to_cpu(before_e5, after_e5, before_fp, loaded_fp)) {
+                std::error_code rm_ec;
+                fs::remove(stamp_file, rm_ec);
+                @autoreleasepool {
+                    chain.stages.clear();
+                    release_chain_io(chain);
+                }
+                malloc_zone_pressure_relief(nullptr, 0);
+                sanitize_e5_bundle_cache(/*reset_if_no_e5=*/false);
+                throw_ane_cpu_fallback_error();
+            }
+#endif
         }
         if (did_cold_compile)
             malloc_zone_pressure_relief(nullptr, 0);
