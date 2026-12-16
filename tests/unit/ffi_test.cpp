@@ -324,6 +324,7 @@ void test_concurrent_spsc_and_poll_gate_under_tsan() {
     std::atomic<size_t> pushed_total{0};
     std::atomic<size_t> drained_total{0};
     std::atomic<size_t> polls_triggered{0};
+    std::atomic<size_t> polls_handled{0};
 
     std::thread producer([&] {
         float chunk[chunk_len];
@@ -339,7 +340,7 @@ void test_concurrent_spsc_and_poll_gate_under_tsan() {
             }
             pushed_total.fetch_add(chunk_len, std::memory_order_relaxed);
             if (dictate_poll_gate_audio_arrived(gate, chunk_len))
-                polls_triggered.fetch_add(1, std::memory_order_relaxed);
+                polls_triggered.fetch_add(1, std::memory_order_release);
         }
         producer_done.store(true, std::memory_order_release);
     });
@@ -349,14 +350,19 @@ void test_concurrent_spsc_and_poll_gate_under_tsan() {
         float rms = 0.f;
         for (;;) {
             const bool done = producer_done.load(std::memory_order_acquire);
-            (void)dictate_consume_pending_samples(gate, nullptr);
+            const size_t scheduled = polls_triggered.load(std::memory_order_acquire);
+            const size_t handled = polls_handled.load(std::memory_order_relaxed);
+            if (scheduled > handled) {
+                (void)dictate_consume_pending_samples(gate, nullptr);
+                polls_handled.store(handled + 1, std::memory_order_relaxed);
+                if (dictate_poll_gate_poll_finished(gate))
+                    polls_triggered.fetch_add(1, std::memory_order_release);
+            }
             const size_t got = dictate_speech_ring_drain(ring, dst, 256, &rms);
             drained_total.fetch_add(got, std::memory_order_relaxed);
-            if (got > 0)
-                (void)dictate_poll_gate_poll_finished(gate);
-            if (done && got == 0)
+            if (done && got == 0 && polls_triggered.load(std::memory_order_acquire) == polls_handled.load(std::memory_order_relaxed))
                 break;
-            if (got == 0)
+            if (got == 0 && scheduled == handled)
                 std::this_thread::yield();
         }
     });
