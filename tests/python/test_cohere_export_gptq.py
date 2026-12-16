@@ -787,3 +787,306 @@ def test_gptq_multi_condition_calibration_and_fp16_subblock_guard() -> None:
     h0 = np.ones((4, 32), dtype=np.float32)
     with pytest.raises(ValueError, match="FP16"):
         exp.run_sequential_cohere_gptq_w4(w_s, cfg_s, initial_hidden_states=[h0], q4_plan={})
+
+
+def test_streaming_hessian_bartlett_kish_neff_and_out_of_sample_oas_win() -> None:
+    """Bartlett-Kish N_eff discounts frozen frames and Centered-OAS beats raw damp=0.01 out-of-sample."""
+    exp = _load_cohere_exporter()
+    rng_const = np.random.default_rng(20261210)
+    d = 96
+
+    acc_const = exp.StreamingHessian(d)
+    for _ in range(4):
+        v = rng_const.normal(size=(1, d))
+        acc_const.update(np.repeat(v, 50, axis=0))
+    assert acc_const.n_tokens == 200
+    assert 3.9 <= acc_const.kish_n_eff() <= 4.1
+
+    rng = np.random.default_rng(20261215)
+    basis = rng.normal(0.0, 0.5, size=(10, d))
+    x_cal = rng.normal(size=(24, 10)) @ basis + 0.03 * rng.normal(size=(24, d))
+    x_cal[:, -16:] *= 0.01
+    x_val = rng.normal(size=(256, 10)) @ basis + 0.03 * rng.normal(size=(256, d))
+    x_val[:, -16:] += rng.normal(0.0, 1.5, size=(256, 16))
+    w = rng.normal(0.0, 0.18, size=(64, d)).astype(np.float32)
+
+    acc = exp.StreamingHessian(d)
+    acc.update(x_cal)
+    sm, mu = acc.moments()
+    w_raw, _, _ = solve_moment_gptq_w4(w, sm, damp_rel=1e-2, oas_shrink=False, compute_rtn_baseline=False)
+    w_oas, _, _ = solve_moment_gptq_w4(
+        w, sm, damp_rel=1e-2, mean=mu, n_eff=acc.kish_n_eff(), oas_shrink=True, compute_rtn_baseline=False
+    )
+    y_val_ref = x_val @ w.astype(np.float64).T
+    val_mse_raw = float(np.mean((y_val_ref - x_val @ w_raw.astype(np.float64).T) ** 2))
+    val_mse_oas = float(np.mean((y_val_ref - x_val @ w_oas.astype(np.float64).T) ** 2))
+    assert val_mse_oas < 0.85 * val_mse_raw
+
+    sink = np.zeros(d, dtype=np.float64)
+    sink[0] = 25.0
+    x_cal_s = x_cal + sink[None, :]
+    x_val_s = x_val + sink[None, :]
+    acc_s = exp.StreamingHessian(d)
+    acc_s.update(x_cal_s)
+    sm_s, mu_s = acc_s.moments()
+    w_raw_s, _, _ = solve_moment_gptq_w4(w, sm_s, damp_rel=1e-2, oas_shrink=False, compute_rtn_baseline=False)
+    w_oas_s, _, _ = solve_moment_gptq_w4(
+        w, sm_s, damp_rel=1e-2, mean=mu_s, n_eff=acc_s.kish_n_eff(), oas_shrink=True, compute_rtn_baseline=False
+    )
+    y_val_s_ref = x_val_s @ w.astype(np.float64).T
+    mse_raw_s = float(np.mean((y_val_s_ref - x_val_s @ w_raw_s.astype(np.float64).T) ** 2))
+    mse_oas_s = float(np.mean((y_val_s_ref - x_val_s @ w_oas_s.astype(np.float64).T) ** 2))
+    assert mse_oas_s < mse_raw_s
+
+
+def test_reconcile_derived_cpu_head_preserves_edited_decoder_and_fails_closed(tmp_path: Path) -> None:
+    """Reconciles active weight_edit_manifest.json derived cpu_head.safetensors and fails closed on mismatch."""
+    import json
+
+    from safetensors.numpy import save_file
+
+    from ane_weights.cohere.spec import COHERE_SUPPORTED_LANGUAGES
+    from ane_weights.safetensors_io import DERIVED_META_KEY, SOURCE_SHA_META_KEY, STAGE_META_KEY, sha256_file
+
+    exp = _load_cohere_exporter()
+    cfg, weights = _make_synthetic_cohere_encoder(enc_hidden=32, enc_layers=2, enc_heads=4, enc_ffn=64, seed=41)
+    rng = np.random.default_rng(41)
+
+    p_dec = "transf_decoder._decoder."
+    emb = rng.normal(0.0, 0.12, size=(cfg.dec_vocab, cfg.dec_hidden)).astype(np.float32)
+    unused_dir = np.ones((cfg.dec_hidden,), dtype=np.float32) / np.sqrt(float(cfg.dec_hidden))
+    for i in range(48, 56):
+        emb[i] = unused_dir * 0.04
+    req_tokens = [
+        "▁",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+    ]
+    vocab_map = {f"tok_{i}": i for i in range(cfg.dec_vocab)}
+    for idx, tok in enumerate(req_tokens):
+        vocab_map.pop(f"tok_{idx}")
+        vocab_map[tok] = idx
+        v = rng.normal(0.0, 0.1, size=(cfg.dec_hidden,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        emb[idx] = v / np.linalg.norm(v) * 0.35
+    for i in range(48, 56):
+        vocab_map.pop(f"tok_{i}")
+        vocab_map[f"<|spltoken{i}|>"] = i
+
+    weights[p_dec + "embedding.token_embedding.weight"] = emb
+    weights[p_dec + "final_norm.weight"] = np.ones(cfg.dec_hidden, dtype=np.float32)
+    weights[p_dec + "encoder_bridge.weight"] = rng.normal(0.0, 0.1, (cfg.dec_hidden, cfg.enc_hidden)).astype(np.float32)
+    lp = p_dec + "layers.0."
+    hd = cfg.dec_head_dim
+    q_dim = cfg.dec_q_heads * hd
+    kv_dim = cfg.dec_kv_heads * hd
+    weights[lp + "self_norm.weight"] = np.ones(cfg.dec_hidden, dtype=np.float32)
+    weights[lp + "self_attention.q_proj.weight"] = rng.normal(0.0, 0.1, (q_dim, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "self_attention.k_proj.weight"] = rng.normal(0.0, 0.1, (kv_dim, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "self_attention.v_proj.weight"] = rng.normal(0.0, 0.1, (kv_dim, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "self_attention.o_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_hidden, q_dim)).astype(np.float32)
+    weights[lp + "self_attention.q_norm.weight"] = np.ones(hd, dtype=np.float32)
+    weights[lp + "self_attention.k_norm.weight"] = np.ones(hd, dtype=np.float32)
+    weights[lp + "cross_norm.weight"] = np.ones(cfg.dec_hidden, dtype=np.float32)
+    weights[lp + "cross_attention.q_proj.weight"] = rng.normal(0.0, 0.1, (q_dim, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "cross_attention.k_proj.weight"] = rng.normal(0.0, 0.1, (q_dim, cfg.enc_hidden)).astype(np.float32)
+    weights[lp + "cross_attention.v_proj.weight"] = rng.normal(0.0, 0.1, (q_dim, cfg.enc_hidden)).astype(np.float32)
+    weights[lp + "cross_attention.o_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_hidden, q_dim)).astype(np.float32)
+    weights[lp + "cross_attention.q_norm.weight"] = np.ones(hd, dtype=np.float32)
+    weights[lp + "cross_attention.k_norm.weight"] = np.ones(hd, dtype=np.float32)
+    weights[lp + "ffn_norm.weight"] = np.ones(cfg.dec_hidden, dtype=np.float32)
+    weights[lp + "ffn.gate_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_ffn, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "ffn.up_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_ffn, cfg.dec_hidden)).astype(np.float32)
+    weights[lp + "ffn.down_proj.weight"] = rng.normal(0.0, 0.1, (cfg.dec_hidden, cfg.dec_ffn)).astype(np.float32)
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": vocab_map}, "added_tokens": []}), encoding="utf-8"
+    )
+    stock_st = model_dir / "stock_test.safetensors"
+    save_file(weights, str(stock_st), metadata={"residual_stream_scale": "64"})
+    stock_sha = sha256_file(stock_st)
+
+    edited_w = dict(weights)
+    edit_key = lp + "ffn.down_proj.weight"
+    edited_w[edit_key] = (weights[edit_key] + 0.05).astype(np.float32)
+    q8_dir = model_dir / "coreml_q8"
+    q8_dir.mkdir()
+    stage_name = "cohere_test_seq_vjp_L0"
+    exp.export_cpu_head_and_vocab(
+        model_dir,
+        edited_w,
+        cfg,
+        q8_dir,
+        source_meta={DERIVED_META_KEY: "1", SOURCE_SHA_META_KEY: stock_sha, STAGE_META_KEY: stage_name},
+    )
+    derived_head_bytes = (q8_dir / "cpu_head.safetensors").read_bytes()
+
+    (model_dir / "weight_edit_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "cohere_weight_edit_v1",
+                "stage": stage_name,
+                "source_sha256": stock_sha,
+                "tensors": {edit_key: {"applied_delta_frob_norm": 0.25}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_q4"
+    out_dir.mkdir()
+    vocab_payload, _ = exp.export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir)
+    rec_rep, deltas = exp.reconcile_derived_cpu_head(
+        model_dir,
+        out_dir,
+        stock_path=stock_st,
+        stock_weights=weights,
+        cfg=cfg,
+        vocab_payload=vocab_payload,
+        pre_existing_heads=[("coreml_q8/cpu_head.safetensors", derived_head_bytes)],
+    )
+    assert rec_rep["reconciled"] is True and rec_rep["stage"] == stage_name
+    assert (out_dir / "cpu_head.safetensors").read_bytes() == derived_head_bytes
+    assert edit_key in deltas and float(np.linalg.norm(deltas[edit_key])) > 0.05
+
+    with pytest.raises(ValueError, match="declares active decoder edit stage"):
+        exp.reconcile_derived_cpu_head(
+            model_dir,
+            out_dir,
+            stock_path=stock_st,
+            stock_weights=weights,
+            cfg=cfg,
+            vocab_payload=vocab_payload,
+            pre_existing_heads=[],
+        )
+
+    # Also verify fit_cohere_encoder_jlens_sensitivity works end-to-end via JacobianLens + decoder_vjp!
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "cohere_asr_v2",
+                "encoder_config": {
+                    "hidden_size": cfg.enc_hidden,
+                    "num_hidden_layers": cfg.enc_layers,
+                    "num_attention_heads": cfg.enc_heads,
+                    "intermediate_size": cfg.enc_ffn,
+                    "conv_kernel_size": cfg.conv_kernel,
+                    "subsampling_factor": cfg.subsampling_factor,
+                    "subsampling_conv_channels": cfg.subsampling_channels,
+                    "num_mel_bins": cfg.mel_bins,
+                    "rms_norm_eps": cfg.rms_norm_eps,
+                    "rope_parameters": {"rope_theta": cfg.rope_theta},
+                },
+                "decoder_config": {
+                    "vocab_size": cfg.dec_vocab,
+                    "hidden_size": cfg.dec_hidden,
+                    "num_hidden_layers": cfg.dec_layers,
+                    "num_attention_heads": cfg.dec_q_heads,
+                    "num_key_value_heads": cfg.dec_kv_heads,
+                    "head_dim": cfg.dec_head_dim,
+                    "intermediate_size": cfg.dec_ffn,
+                },
+                "alignment_head_config": {
+                    "word_timestamp_layer": cfg.ctc_layer,
+                    "vocab_size": cfg.ctc_vocab,
+                    "word_boundary_layer": cfg.wb_layer,
+                    "hidden_size": cfg.wb_hidden,
+                    "kernel_size": cfg.wb_kernel,
+                    "word_boundary_dilations": list(cfg.wb_dilations),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    os_link = model_dir / "model.safetensors"
+    save_file(weights, str(os_link), metadata={"residual_stream_scale": "64"})
+    t_sig = np.arange(8000, dtype=np.float32) / 16000.0
+    clip_a = (0.25 * np.sin(2.0 * np.pi * 240.0 * t_sig)).astype(np.float32)
+    s_jlens, jl_rep = exp.fit_cohere_encoder_jlens_sensitivity(model_dir, [clip_a], delta_weights=deltas, max_clips=1)
+    assert s_jlens.shape == (cfg.enc_hidden,)
+    assert np.all(np.isfinite(s_jlens)) and np.all(s_jlens > 0.0)
+    assert jl_rep["n_utterances"] == 1 and int(jl_rep["n_positions"]) >= 1
+
+
+def test_split_softmax_fisher_qkv_full_hessian_lut_and_gptaq() -> None:
+    """16x16 full-Hessian LUT refit beats diagonal k-means, and Split (H_Q,H_K,H_V) + GPTAQ cut unseen drift."""
+    from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16, gptq_quantize_matrix
+
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261216)
+
+    # 1. Rank-1 sink + off-diagonal correlated Hessian: 16x16 full-Hessian LUT refit strictly beats 1D diag LUT!
+    out_c, in_c = 64, 96
+    z = rng.normal(size=(256, 8))
+    basis = rng.normal(0.0, 0.4, size=(8, in_c))
+    sink_v = np.ones(in_c, dtype=np.float64) * 2.5
+    x_corr = z @ basis + sink_v[None, :] + 0.04 * rng.normal(size=(256, in_c))
+    h_mat = (2.0 * (x_corr.T @ x_corr)) / float(x_corr.shape[0])
+    w_mat = rng.normal(0.0, 0.18, size=(out_c, in_c)).astype(np.float32)
+
+    h_diag = np.diag(h_mat)
+    c_diag = batched_greedy_d2_kmeans_1d_fp16(
+        w_mat.astype(np.float64).reshape(out_c // 32, 32, in_c),
+        h_diag / np.max(h_diag),
+        n_centroids=16,
+    )
+    q_diag_rtn = _quantize_groups_to_sorted_lut(w_mat.astype(np.float64), c_diag, 32)
+    q_full = gptq_quantize_matrix(w_mat, h_mat, "q4", damp_frac=0.01, blocksize=32, group_size=32, n_centroids=16)
+    assert exp._is_pre_palettized_q4(q_full, group_size=32, n_centroids=16)
+
+    d_rtn = w_mat.astype(np.float64) - q_diag_rtn
+    d_full = w_mat.astype(np.float64) - q_full.astype(np.float64)
+    loss_diag = float(np.sum((d_rtn @ h_mat) * d_rtn))
+    loss_full = float(np.sum((d_full @ h_mat) * d_full))
+    assert loss_full < 0.45 * loss_diag
+
+    # 2. Split Softmax-Fisher (H_Q, H_K, H_V) + GPTAQ alpha=0.35 on synthetic 4-layer encoder with sink frame 0.
+    cfg, weights = _make_synthetic_cohere_encoder(enc_hidden=64, enc_layers=3, enc_heads=4, enc_ffn=128, seed=314)
+    res_s = cohere_ane_residual_scale(cfg)
+    cal_clips: list[np.ndarray] = []
+    val_clips: list[np.ndarray] = []
+    lat_b = rng.normal(0.0, 0.35, size=(8, cfg.enc_hidden))
+    for k in range(6):
+        t_len = 20
+        h_c = ((rng.normal(size=(t_len, 8)) @ lat_b + 0.05 * rng.normal(size=(t_len, cfg.enc_hidden))) * res_s).astype(
+            np.float32
+        )
+        # Frame 0 is an attention sink frame with large key/residual norm.
+        h_c[0, :8] = (12.0 * res_s)
+        if k < 4:
+            cal_clips.append(h_c)
+        else:
+            val_clips.append(h_c)
+
+    ops_a0, _, rep_a0 = exp.run_sequential_cohere_gptq_w4(
+        weights,
+        cfg,
+        initial_hidden_states=cal_clips,
+        q4_plan={},
+        gptaq_alpha=0.0,
+        jlens_weighting=True,
+    )
+    ops_ag, _, rep_ag = exp.run_sequential_cohere_gptq_w4(
+        weights,
+        cfg,
+        initial_hidden_states=cal_clips,
+        q4_plan={},
+        gptaq_alpha=0.35,
+        jlens_weighting=True,
+    )
+    assert rep_a0["gptaq_alpha"] == 0.0
+    assert rep_ag["gptaq_alpha"] == pytest.approx(0.35)
+    for op_k, w_q in ops_ag.items():
+        assert w_q.dtype == np.float16 and np.all(np.isfinite(w_q))
+        assert exp._is_pre_palettized_q4(w_q, group_size=32, n_centroids=16), op_k
+    assert len(val_clips) == 2

@@ -283,3 +283,82 @@ def test_kl_invariant_to_logit_origin_and_q8_narrowing() -> None:
     assert teacher_student_kl_loss(t + 1e15, s + 1e15, temperature=1) == pytest.approx(kl)
     with pytest.raises(ValueError):
         gptq_quantize_matrix(np.array([[1e10, 1e9]]), np.eye(2), 'q8')
+
+
+def test_oas_uncentered_moment_buckingham_pi_scale_equivariance_and_sink_preservation() -> None:
+    """Centered-OAS preserves rank-1 sink mean mu*mu^T and obeys degree-2 scale equivariance."""
+    from ane_weights.gptq import oas_uncentered_moment
+
+    rng = np.random.default_rng(20261215)
+    d = 64
+    n_samples = 16
+    sink_mu = np.zeros(d, dtype=np.float64)
+    sink_mu[0] = 50.0
+    sink_mu[1:5] = np.array([4.0, -3.5, 2.5, -2.0])
+    z = rng.normal(size=(n_samples, 8)) @ rng.normal(0.0, 0.4, size=(8, d))
+    x = z + sink_mu[None, :]
+    s_raw = (x.T @ x) / float(n_samples)
+    mu_raw = np.mean(x, axis=0)
+
+    s_oas = oas_uncentered_moment(s_raw, mu_raw, n_eff=12.0)
+    assert s_oas.shape == (d, d)
+    assert np.allclose(s_oas, s_oas.T, atol=1e-12)
+    eigs = np.linalg.eigvalsh(s_oas)
+    assert float(eigs[0]) > 0.0
+
+    for j in range(1, 5):
+        assert abs(s_oas[0, j] - mu_raw[0] * mu_raw[j]) < 0.25 * abs(mu_raw[0] * mu_raw[j])
+
+    for c in (1e-6, 37.5, 1e5):
+        scaled = oas_uncentered_moment((c * c) * s_raw, c * mu_raw, n_eff=12.0)
+        assert np.allclose(scaled, (c * c) * s_oas, rtol=1e-11, atol=1e-11 * c * c)
+
+
+def test_greedy_d2_beats_uniform_quantile_on_heavy_tails_and_monotonic_group_gate() -> None:
+    """Greedy-D2 + 1D Lloyd-Max slashes heavy-tail max|err| vs quantile seeding and enforces group non-inferiority."""
+    from ane_weights.cohere.healing import _lloyd_1d_centroids
+    from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
+
+    rng = np.random.default_rng(20261216)
+    core = rng.normal(0.0, 0.05, size=(4, 32, 256))
+    spikes = rng.choice([0.0, 1.0], size=(4, 32, 256), p=[0.992, 0.008]) * rng.normal(0.0, 0.65, size=(4, 32, 256))
+    w_heavy = (core + spikes).astype(np.float32)
+
+    ones = np.ones(256, dtype=np.float64)
+    c_d2 = batched_greedy_d2_kmeans_1d_fp16(w_heavy, ones, n_centroids=16)
+    q_d2 = _quantize_groups_to_sorted_lut(w_heavy.reshape(128, 256).astype(np.float64), c_d2, 32)
+
+    q_quant = np.empty_like(q_d2)
+    w2d = w_heavy.reshape(128, 256).astype(np.float64)
+    for g in range(4):
+        grp = w2d[g * 32 : (g + 1) * 32]
+        c_q = _lloyd_1d_centroids(grp, n_centroids=16, iters=20)
+        idx = np.argmin(np.abs(grp[..., None] - c_q[None, None, :]), axis=-1)
+        q_quant[g * 32 : (g + 1) * 32] = c_q[idx]
+
+    max_err_d2 = float(np.max(np.abs(w2d - q_d2)))
+    max_err_quant = float(np.max(np.abs(w2d - q_quant)))
+    mse_d2 = float(np.mean((w2d - q_d2) ** 2))
+    mse_quant = float(np.mean((w2d - q_quant) ** 2))
+    assert max_err_d2 < 0.55 * max_err_quant
+    assert mse_d2 < mse_quant
+
+    z = rng.normal(size=(96, 16)) @ rng.normal(size=(16, 256))
+    h = (2.0 / 96.0) * (z.T @ z) + 0.02 * np.eye(256)
+    rw = rng.uniform(0.4, 2.5, size=(128,))
+    w_gptq = gptq_quantize_matrix(w_heavy.reshape(128, 256), h, "q4", group_size=32, row_weights=rw)
+
+    h_diag = np.diag(h)
+    col_imp = np.maximum(h_diag / np.max(h_diag), 1e-12)
+    rw_norm = rw / np.max(rw)
+    c_init = batched_greedy_d2_kmeans_1d_fp16(
+        w2d.reshape(4, 32, 256), col_imp, row_weights=rw_norm.reshape(4, 32), n_centroids=16
+    )
+    q_rtn0 = _quantize_groups_to_sorted_lut(w2d, c_init, 32).astype(np.float16).astype(np.float64)
+    for g in range(4):
+        sl = slice(g * 32, (g + 1) * 32)
+        dg = w2d[sl] - w_gptq[sl].astype(np.float64)
+        dr = w2d[sl] - q_rtn0[sl]
+        lg = float(np.sum(rw_norm[sl] * np.sum((dg @ h) * dg, axis=1)))
+        lr = float(np.sum(rw_norm[sl] * np.sum((dr @ h) * dr, axis=1)))
+        assert lg <= lr + 1e-10 * max(lr, 1.0)

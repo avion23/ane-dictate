@@ -582,14 +582,180 @@ def _fill_distinct_weighted_centroids(
     return np.sort(np.asarray(selected, dtype=np.float64))
 
 
+def _searchsorted_2d_left(b_v: np.ndarray, q: np.ndarray) -> np.ndarray:
+    """Vectorized 2D lower-bound searchsorted (side='left') across G sorted rows of length B <= 1024."""
+    n_g, b_len = b_v.shape
+    g_idx = np.arange(n_g)[:, None]
+    lo = np.zeros(q.shape, dtype=np.intp)
+    for step in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
+        if step > b_len:
+            continue
+        nxt = lo + step
+        in_bounds = nxt <= b_len
+        probe = np.where(in_bounds, nxt - 1, b_len - 1)
+        lo = np.where(in_bounds & (b_v[g_idx, probe] < q), nxt, lo)
+    return lo
+
+
+def batched_greedy_d2_kmeans_1d_fp16(
+    values_3d: np.ndarray,
+    col_weights: np.ndarray,
+    *,
+    row_weights: np.ndarray | None = None,
+    n_centroids: int = 16,
+    n_iter: int = 64,
+) -> np.ndarray:
+    """Exact 1D Voronoi-interval prefix-sum Greedy-D2 + Lloyd-Max FP16 solver across G row groups."""
+    if n_centroids < 1:
+        raise ValueError(f"n_centroids must be >= 1, got {n_centroids}")
+    if n_iter < 0:
+        raise ValueError(f"n_iter must be >= 0, got {n_iter}")
+
+    vals_arr = np.asarray(values_3d, dtype=np.float64)
+    if vals_arr.ndim != 3:
+        raise ValueError(f"Expected 3D values_3d [G, R, C], got shape {vals_arr.shape}")
+    n_groups, n_rows, n_cols = vals_arr.shape
+    if n_groups == 0 or n_rows == 0 or n_cols == 0:
+        return np.zeros((n_groups, n_centroids), dtype=np.float64)
+    if not np.all(np.isfinite(vals_arr)):
+        raise ValueError("values_3d contains non-finite entries")
+
+    cw_raw = np.asarray(col_weights, dtype=np.float64)
+    if cw_raw.shape != (n_cols,):
+        raise ValueError(f"Expected one col_weights entry per column, got {cw_raw.shape} for {(n_rows, n_cols)}")
+    if not np.all(np.isfinite(cw_raw)):
+        raise ValueError("col_weights contains non-finite entries")
+    if np.any(cw_raw < 0.0):
+        raise ValueError(f"col_weights must be non-negative (min={float(np.min(cw_raw)):.3e})")
+    cw_max = float(np.max(cw_raw)) if cw_raw.size else 0.0
+    cw = np.maximum(cw_raw / cw_max, 1e-12) if cw_max > 0.0 else np.ones(n_cols, dtype=np.float64)
+
+    if row_weights is not None:
+        rw_raw = np.asarray(row_weights, dtype=np.float64)
+        if rw_raw.shape != (n_groups, n_rows):
+            raise ValueError(f"Expected row_weights shape {(n_groups, n_rows)}, got {rw_raw.shape}")
+        if not np.all(np.isfinite(rw_raw)) or np.any(rw_raw < 0.0):
+            raise ValueError("row_weights must be finite and non-negative")
+        rw_max = np.max(rw_raw, axis=1, keepdims=True)
+        rw = np.where(rw_max > 0.0, np.maximum(rw_raw / np.where(rw_max > 0.0, rw_max, 1.0), 1e-12), 1.0)
+    else:
+        rw = np.ones((n_groups, n_rows), dtype=np.float64)
+
+    v_flat = np.clip(vals_arr, -FP16_MAX, FP16_MAX).reshape(n_groups, n_rows * n_cols)
+    w_flat = (rw[:, :, None] * cw[None, None, :]).reshape(n_groups, n_rows * n_cols)
+    m_elems = v_flat.shape[1]
+    order = np.argsort(v_flat.astype(np.float32), axis=1, kind="quicksort")
+    vs = np.take_along_axis(v_flat, order, axis=1)
+    ws = np.maximum(np.take_along_axis(w_flat, order, axis=1), 1e-30)
+
+    tail_k = 32
+    mid_bins = 256
+    max_bins = 2 * tail_k + mid_bins  # 320 <= 512
+    if m_elems <= max_bins:
+        b_v = vs
+        b_w = ws
+        b_wv = b_w * b_v
+    else:
+        mid_len = m_elems - 2 * tail_k
+        edges = np.linspace(0, mid_len, mid_bins + 1, dtype=np.int64)
+        v_mid = vs[:, tail_k:-tail_k]
+        w_mid = ws[:, tail_k:-tail_k]
+        w_red = np.add.reduceat(w_mid, edges[:-1], axis=1)
+        wv_red = np.add.reduceat(w_mid * v_mid, edges[:-1], axis=1)
+        v_red = wv_red / np.maximum(w_red, 1e-300)
+        b_v = np.concatenate([vs[:, :tail_k], v_red, vs[:, -tail_k:]], axis=1)
+        b_w = np.concatenate([ws[:, :tail_k], w_red, ws[:, -tail_k:]], axis=1)
+        b_wv = np.concatenate([ws[:, :tail_k] * vs[:, :tail_k], wv_red, ws[:, -tail_k:] * vs[:, -tail_k:]], axis=1)
+
+    b_len = b_v.shape[1]
+    p0 = np.concatenate([np.zeros((n_groups, 1), dtype=np.float64), np.cumsum(b_w, axis=1)], axis=1)
+    p1 = np.concatenate([np.zeros((n_groups, 1), dtype=np.float64), np.cumsum(b_wv, axis=1)], axis=1)
+    g_idx = np.arange(n_groups)[:, None]
+    rows_g = np.arange(n_groups)
+
+    # 1. Exact O(G * K * B log B) 1D Voronoi-interval prefix-sum Greedy-D2 facility-location seeding
+    cents = p1[:, -1:] / np.maximum(p0[:, -1:], 1e-300)
+    neg_inf = np.full((n_groups, 1), -np.inf, dtype=np.float64)
+    pos_inf = np.full((n_groups, 1), np.inf, dtype=np.float64)
+    for r in range(1, n_centroids):
+        j = np.sum(b_v[:, :, None] >= cents[:, None, :], axis=2)  # [G, B] in 0..r
+        c_pad = np.concatenate([neg_inf, cents, pos_inf], axis=1)  # [G, r + 2]
+        has_l = j > 0
+        has_r = j < r
+        safe_cl = np.where(has_l, c_pad[g_idx, j], b_v)
+        safe_cr = np.where(has_r, c_pad[g_idx, j + 1], b_v)
+
+        both = has_l & has_r
+        x_mid = np.where(both, 0.5 * (safe_cl + safe_cr), 0.0)
+        mid_search = _searchsorted_2d_left(b_v, x_mid)
+        idx_mid = np.where(both, mid_search, np.where(has_l, b_len, 0))
+
+        x_l = np.where(has_l, 0.5 * (safe_cl + b_v), 0.0)
+        idx_l = np.where(has_l, np.minimum(_searchsorted_2d_left(b_v, x_l), idx_mid), 0)
+
+        x_r = np.where(has_r, 0.5 * (b_v + safe_cr), 0.0)
+        idx_r = np.where(has_r, np.maximum(_searchsorted_2d_left(b_v, x_r), idx_mid), b_len)
+
+        w_l = p0[g_idx, idx_mid] - p0[g_idx, idx_l]
+        wv_l = p1[g_idx, idx_mid] - p1[g_idx, idx_l]
+        gain_l = np.where(has_l, (b_v - safe_cl) * (2.0 * wv_l - (safe_cl + b_v) * w_l), 0.0)
+
+        w_r = p0[g_idx, idx_r] - p0[g_idx, idx_mid]
+        wv_r = p1[g_idx, idx_r] - p1[g_idx, idx_mid]
+        gain_r = np.where(has_r, (safe_cr - b_v) * ((safe_cr + b_v) * w_r - 2.0 * wv_r), 0.0)
+
+        gains = np.maximum(0.0, gain_l) + np.maximum(0.0, gain_r)
+        pick_m = np.argmax(gains, axis=1)
+        picked_v = np.where(gains[rows_g, pick_m] > 0.0, b_v[rows_g, pick_m], b_v[:, -1])
+        cents = np.sort(np.concatenate([cents, picked_v[:, None]], axis=1), axis=1)
+
+    # 2. Vectorized prefix-sum 1D Lloyd-Max refinement (O(G * K log B) per iteration!)
+    if n_centroids > 1 and n_iter > 0:
+        zeros_col = np.zeros((n_groups, 1), dtype=np.intp)
+        full_col = np.full((n_groups, 1), b_len, dtype=np.intp)
+        for _ in range(n_iter):
+            mids = 0.5 * (cents[:, :-1] + cents[:, 1:])
+            splits = _searchsorted_2d_left(b_v, mids)
+            s_lo = np.concatenate([zeros_col, splits], axis=1)
+            s_hi = np.concatenate([splits, full_col], axis=1)
+            w_sum = p0[g_idx, s_hi] - p0[g_idx, s_lo]
+            vw_sum = p1[g_idx, s_hi] - p1[g_idx, s_lo]
+            active = w_sum > 0.0
+            new_c = np.where(active, vw_sum / np.where(active, w_sum, 1.0), cents)
+            if not np.all(active):
+                for gg in np.flatnonzero(~np.all(active, axis=1)):
+                    act_g = active[gg]
+                    empty_ids = np.flatnonzero(~act_g)
+                    assign_g = np.searchsorted(mids[gg], b_v[gg], side="left")
+                    sq_err = b_w[gg] * (b_v[gg] - new_c[gg, assign_g]) ** 2
+                    taken = np.isin(b_v[gg], new_c[gg, act_g])
+                    for e_id in empty_ids:
+                        cand_sc = np.where(taken, -1.0, sq_err)
+                        pk = int(np.argmax(cand_sc))
+                        if taken[pk] or cand_sc[pk] <= 0.0:
+                            new_c[gg, e_id] = b_v[gg, -1]
+                            continue
+                        new_c[gg, e_id] = b_v[gg, pk]
+                        taken[pk] = True
+                        sq_err = np.minimum(sq_err, b_w[gg] * (b_v[gg] - new_c[gg, e_id]) ** 2)
+            new_c = np.sort(new_c, axis=1)
+            if np.allclose(new_c, cents, rtol=1e-7, atol=1e-9):
+                cents = new_c
+                break
+            cents = new_c
+
+    c_fp16 = np.clip(cents, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
+    return np.sort(c_fp16, axis=1)
+
+
 def weighted_kmeans_1d_fp16(
     values_2d: np.ndarray,
     col_weights: np.ndarray,
     *,
     n_centroids: int = 16,
-    n_iter: int = 20,
+    n_iter: int = 64,
 ) -> np.ndarray:
-    """Computes Hessian-weighted 1D Lloyd k-means centroids quantized to unique FP16 values."""
+    """Computes Hessian-weighted Greedy-D2 + 1D Lloyd-Max centroids quantized to unique FP16 values."""
     if n_centroids < 1:
         raise ValueError(f"n_centroids must be >= 1, got {n_centroids}")
     if n_iter < 0:
@@ -609,71 +775,47 @@ def weighted_kmeans_1d_fp16(
         raise ValueError("col_weights contains non-finite entries")
     if np.any(cw_raw < 0.0):
         raise ValueError(f"col_weights must be non-negative (min={float(np.min(cw_raw)):.3e})")
-    cw_max = float(np.max(cw_raw)) if cw_raw.size else 0.0
-    if cw_max > 0.0:
-        cw = np.maximum(cw_raw / cw_max, 1e-12)
-    else:
-        cw = np.ones_like(cw_raw, dtype=np.float64)
-    wts = np.broadcast_to(cw[None, :], vals_arr.shape).ravel()
 
     vals_fp16_safe = np.clip(vals, -FP16_MAX, FP16_MAX)
     unique_fp16 = np.unique(vals_fp16_safe.astype(np.float16)).astype(np.float64)
     if unique_fp16.size <= n_centroids:
         return np.sort(unique_fp16)
 
-    # Deduplicate identical scalar values so repeated zeros/constants are O(unique) and cannot cause empty slots.
-    u_vals, inv = np.unique(vals, return_inverse=True)
-    u_wts = np.maximum(np.bincount(inv, weights=wts, minlength=u_vals.size), 1e-12)
-    k_eff = min(n_centroids, u_vals.size)
+    c_row = batched_greedy_d2_kmeans_1d_fp16(
+        vals_arr[None, :, :],
+        cw_raw,
+        n_centroids=n_centroids,
+        n_iter=n_iter,
+    )[0]
+    u_c = np.sort(np.unique(c_row.astype(np.float16)).astype(np.float64))
+    k_eff = min(n_centroids, unique_fp16.size)
+    if u_c.size < k_eff:
+        cw_max = float(np.max(cw_raw)) if cw_raw.size else 0.0
+        cw = np.maximum(cw_raw / cw_max, 1e-12) if cw_max > 0.0 else np.ones_like(cw_raw, dtype=np.float64)
+        wts = np.broadcast_to(cw[None, :], vals_arr.shape).ravel()
+        vals_q16 = vals_fp16_safe.astype(np.float16).astype(np.float64)
+        u_vals, inv = np.unique(vals_q16, return_inverse=True)
+        u_wts = np.maximum(np.bincount(inv, weights=wts, minlength=u_vals.size), 1e-12)
+        u_c = _fill_distinct_weighted_centroids(u_vals, u_wts, u_c, min(k_eff, u_vals.size))
+        u_c = np.sort(np.unique(np.clip(u_c, -FP16_MAX, FP16_MAX).astype(np.float16)).astype(np.float64))
+    return u_c
 
-    cdf = np.cumsum(u_wts)
-    total_w = float(cdf[-1])
-    if total_w <= 0.0 or not math.isfinite(total_w):
-        idx = np.linspace(0, u_vals.size - 1, k_eff, dtype=np.int64)
-        centroids = u_vals[idx].copy()
-    else:
-        targets = ((0.5 + np.arange(k_eff, dtype=np.float64)) / float(k_eff)) * total_w
-        idx = np.clip(np.searchsorted(cdf, targets, side="left"), 0, u_vals.size - 1)
-        init_unique = np.unique(u_vals[idx])
-        if init_unique.size < k_eff:
-            centroids = _fill_distinct_weighted_centroids(u_vals, u_wts, init_unique, k_eff)
-        else:
-            centroids = np.sort(init_unique)
 
-    for _ in range(n_iter):
-        if k_eff == 1:
-            assign = np.zeros(u_vals.size, dtype=np.int64)
-        else:
-            mids = 0.5 * (centroids[:-1] + centroids[1:])
-            assign = np.searchsorted(mids, u_vals, side="left")
-        w_sum = np.bincount(assign, weights=u_wts, minlength=k_eff)
-        vw_sum = np.bincount(assign, weights=u_wts * u_vals, minlength=k_eff)
-        active = w_sum > 0.0
-        new_c = centroids.copy()
-        new_c[active] = vw_sum[active] / w_sum[active]
-
-        empty_ids = np.flatnonzero(~active)
-        if empty_ids.size > 0:
-            # Split the highest weighted-SSE points onto unused distinct values so no centroid capacity is wasted.
-            sq_err = u_wts * (u_vals - new_c[assign]) ** 2
-            taken = np.isin(u_vals, new_c[active])
-            for e_id in empty_ids:
-                cand_score = np.where(taken, -1.0, sq_err)
-                pick = int(np.argmax(cand_score))
-                if taken[pick]:
-                    break
-                new_c[e_id] = u_vals[pick]
-                taken[pick] = True
-                sq_err = np.minimum(sq_err, u_wts * (u_vals - new_c[e_id]) ** 2)
-
-        new_c = np.sort(new_c)
-        if np.allclose(new_c, centroids, rtol=1e-6, atol=1e-8):
-            centroids = new_c
-            break
-        centroids = new_c
-
-    c_fp16 = np.clip(centroids, -FP16_MAX, FP16_MAX).astype(np.float16)
-    return np.sort(np.unique(c_fp16).astype(np.float64))
+def _quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, group_size: int) -> np.ndarray:
+    """Nearest-centroid LUT projection using 4-step branchless binary search for 16-entry LUTs."""
+    out_c, in_c = values_2d.shape
+    n_groups, n_centroids = c_matrix.shape
+    grp = values_2d.reshape(n_groups, group_size, in_c)
+    if n_centroids == 16:
+        g_idx = np.arange(n_groups)[:, None, None]
+        mids = 0.5 * (c_matrix[:, :-1] + c_matrix[:, 1:])
+        idx_c = (grp > mids[:, None, 7:8]).astype(np.intp) << 3
+        idx_c += (grp > mids[g_idx, idx_c + 3]).astype(np.intp) << 2
+        idx_c += (grp > mids[g_idx, idx_c + 1]).astype(np.intp) << 1
+        idx_c += (grp > mids[g_idx, idx_c]).astype(np.intp)
+        return c_matrix[g_idx, idx_c].reshape(out_c, in_c)
+    idx_any = np.argmin(np.abs(grp[:, :, :, None] - c_matrix[:, None, None, :]), axis=3)
+    return np.take_along_axis(c_matrix[:, None, None, :], idx_any[..., None], axis=3).reshape(out_c, in_c)
 
 
 def gptq_quantize_matrix(
@@ -685,15 +827,16 @@ def gptq_quantize_matrix(
     blocksize: int = 32,
     group_size: int = 32,
     n_centroids: int = 16,
+    row_weights: np.ndarray | None = None,
+    balanced_lut: bool = False,
 ) -> np.ndarray:
     """Applies blocked Cholesky-H^{-1} GPTQ quantization to W [out_c, in_c], returning FP32 quantized weights.
 
-    For `q4`: each `group_size`-row block shares <= `n_centroids` exact FP16 centroids so `coremltools`
-    `palettize_weights(nbits=4, group_size=32)` maps directly into ANE `constexpr_lut_to_dense` with 0 loss.
-    For `q8`: per-row symmetric INT8 scales match `MilBlob::add_linear` / `linear_quantize_weights`.
-    Both consumers re-derive the scale as max|row| / 127, so each row's peak element is pinned to its
-    round-to-nearest code: the row then still spans the grid it was optimized on and re-quantization
-    returns the same INT8 codes instead of rounding every element a second time on a finer grid.
+    For q4: seeds 16 FP16 LUT centroids via exact 1D Voronoi-interval prefix-sum Greedy-D2 + Lloyd-Max,
+    runs blocked Cholesky OBC with 4-step midpoint binary search, refits the 16 LUT centroids per group via
+    exact 16x16 full-Hessian closed-form solve (capturing all off-diagonal correlations), and enforces
+    per-group monotonic RTN non-inferiority.
+    For q8: per-row symmetric INT8 scales match MilBlob::add_linear / linear_quantize_weights.
     """
     if blocksize < 1:
         raise ValueError(f"blocksize must be >= 1, got {blocksize}")
@@ -722,38 +865,61 @@ def gptq_quantize_matrix(
     if hessian.shape != (in_c, in_c):
         raise ValueError(f"Expected Hessian shape {(in_c, in_c)}, got {hessian.shape}")
 
+    rw_1d: np.ndarray | None = None
+    if row_weights is not None:
+        rw_arr = np.asarray(row_weights, dtype=np.float64)
+        if rw_arr.shape != (out_c,) or not np.all(np.isfinite(rw_arr)) or np.any(rw_arr < 0.0):
+            raise ValueError(f"row_weights must be finite non-negative shape {(out_c,)}, got {rw_arr.shape}")
+        rw_max = float(np.max(rw_arr)) if rw_arr.size else 0.0
+        rw_1d = np.maximum(rw_arr / rw_max, 1e-12) if rw_max > 0.0 else np.ones(out_c, dtype=np.float64)
+
     u_inv = cholesky_hessian_inv_upper(hessian, damp_frac=damp_frac)
     u_diag = np.diag(u_inv)
     u_diag_max = float(np.max(u_diag)) if u_diag.size else 0.0
     dk_floor = max(u_diag_max * 1e-12, 1e-300)
 
     def _run_q4_even_pass(w_in: np.ndarray, c_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        w_work = w_in.copy()
+        w_work = np.array(w_in, dtype=np.float32, copy=True)
+        c_f32 = np.asarray(c_matrix, dtype=np.float32)
+        u_f32 = np.ascontiguousarray(u_inv, dtype=np.float32)
+        dk_f32 = float(max(dk_floor, 1e-30))
         q_res = np.empty_like(w_work)
         u_targs = np.empty_like(w_work)
+        n_groups = out_c // group_size
+        use_bsearch16 = n_centroids == 16
+        mids = 0.5 * (c_f32[:, :-1] + c_f32[:, 1:]) if use_bsearch16 else None
+        m7 = mids[:, 7:8] if mids is not None else None
+        g_idx = np.arange(n_groups)[:, None]
         for b1 in range(0, in_c, blocksize):
             b2 = min(b1 + blocksize, in_c)
             cnt = b2 - b1
             wb = w_work[:, b1:b2].copy()
             qb = np.empty_like(wb)
             eb = np.empty_like(wb)
-            ub = u_inv[b1:b2, b1:b2]
+            ub = u_f32[b1:b2, b1:b2]
             for kk in range(cnt):
                 col_v = wb[:, kk]
                 u_targs[:, b1 + kk] = col_v
-                dk = max(float(ub[kk, kk]), dk_floor)
-                col_grp = col_v.reshape(-1, group_size)
-                idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_matrix[:, None, :]), axis=2)
-                qc = np.take_along_axis(c_matrix, idx_c, axis=1).reshape(out_c)
+                dk = max(float(ub[kk, kk]), dk_f32)
+                col_grp = col_v.reshape(n_groups, group_size)
+                if use_bsearch16:
+                    assert mids is not None and m7 is not None
+                    idx_c = (col_grp > m7).astype(np.intp) << 3
+                    idx_c += (col_grp > mids[g_idx, idx_c + 3]).astype(np.intp) << 2
+                    idx_c += (col_grp > mids[g_idx, idx_c + 1]).astype(np.intp) << 1
+                    idx_c += (col_grp > mids[g_idx, idx_c]).astype(np.intp)
+                else:
+                    idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_f32[:, None, :]), axis=2)
+                qc = c_f32[g_idx, idx_c].ravel()
                 qb[:, kk] = qc
-                ek = (col_v - qc) / dk
+                ek = (col_v - qc) * np.float32(1.0 / dk)
                 eb[:, kk] = ek
                 if kk + 1 < cnt:
-                    wb[:, kk + 1 :] -= np.outer(ek, ub[kk, kk + 1 :])
+                    wb[:, kk + 1 :] -= ek[:, None] * ub[kk, kk + 1 :][None, :]
             q_res[:, b1:b2] = qb
             if b2 < in_c:
-                w_work[:, b2:] -= eb @ u_inv[b1:b2, b2:]
-        return q_res, u_targs
+                w_work[:, b2:] -= eb @ u_f32[b1:b2, b2:]
+        return q_res.astype(np.float64), u_targs.astype(np.float64)
 
     if mode == "q8":
         peak_cols = np.argmax(np.abs(w), axis=1)
@@ -761,39 +927,68 @@ def gptq_quantize_matrix(
         scales = np.maximum(np.abs(peak_vals) / Q8_INT8_MAX, Q8_FP16_SCALE_FLOOR).astype(np.float16).astype(np.float64)
         inv_scales = 1.0 / scales
         peak_q = np.clip(np.rint(peak_vals * inv_scales), -Q8_INT8_MAX, Q8_INT8_MAX) * scales
-        # Rows grouped by peak column (CSR layout) so each column pins its rows without scanning out_c.
         pin_rows = np.argsort(peak_cols, kind="stable")
         pin_starts = np.searchsorted(peak_cols[pin_rows], np.arange(in_c + 1))
     elif mode == "q4":
+        n_groups = out_c // group_size
         h_diag = np.diag(hessian).astype(np.float64)
         h_diag_max = float(np.max(h_diag)) if h_diag.size else 0.0
         col_importance = np.maximum(h_diag / h_diag_max, 1e-12) if h_diag_max > 0.0 else np.ones(in_c, dtype=np.float64)
-        c_mat = np.empty((out_c // group_size, n_centroids), dtype=np.float64)
-        for g_idx, r0 in enumerate(range(0, out_c, group_size)):
-            cents = weighted_kmeans_1d_fp16(w[r0:r0 + group_size], col_importance, n_centroids=n_centroids)
-            c_mat[g_idx] = np.pad(cents, (0, n_centroids - cents.size), mode="edge")
+
+        lut_rw: np.ndarray | None = None
+        if rw_1d is not None or balanced_lut:
+            base_rw = (
+                np.ones((n_groups, group_size), dtype=np.float64)
+                if rw_1d is None
+                else rw_1d.reshape(n_groups, group_size)
+            )
+            if balanced_lut:
+                row_rms = np.sqrt(np.mean(w_orig.reshape(n_groups, group_size, in_c) ** 2, axis=2))
+                grp_med = np.maximum(np.median(row_rms, axis=1, keepdims=True), 1e-12)
+                bal = np.clip(grp_med / np.maximum(row_rms, 0.25 * grp_med), 0.5, 2.0)
+                lut_rw = base_rw * bal
+            else:
+                lut_rw = base_rw
+
+        c_mat = batched_greedy_d2_kmeans_1d_fp16(
+            w_orig.reshape(n_groups, group_size, in_c),
+            col_importance,
+            row_weights=lut_rw,
+            n_centroids=n_centroids,
+        )
+        q_rtn0 = _quantize_groups_to_sorted_lut(w_orig, c_mat, group_size)
         q_pass1, u_targets = _run_q4_even_pass(w_orig, c_mat)
-        # Pass 2: alternating Lloyd-Max refit on Cholesky-compensated targets weighted by 1 / d_k^2,
-        # accepted per 32-row group strictly when exact Hessian distortion tr((W - Q) H (W - Q)^T) drops.
+
         u_norm = u_diag / max(u_diag_max, 1e-300)
         inv_d2 = 1.0 / (np.maximum(u_norm, 1e-6) ** 2)
         inv_d2 = inv_d2 / max(float(np.mean(inv_d2)), 1e-12)
-        c_mat2 = np.empty_like(c_mat)
-        for g_idx, r0 in enumerate(range(0, out_c, group_size)):
-            r1 = r0 + group_size
-            cents2 = weighted_kmeans_1d_fp16(u_targets[r0:r1, :], inv_d2, n_centroids=n_centroids)
-            if cents2.size < n_centroids:
-                pad_val = cents2[-1] if cents2.size > 0 else 0.0
-                c_mat2[g_idx] = np.pad(cents2, (0, n_centroids - cents2.size), constant_values=pad_val)
-            else:
-                c_mat2[g_idx] = cents2[:n_centroids]
+        c_mat2 = batched_greedy_d2_kmeans_1d_fp16(
+            u_targets.reshape(n_groups, group_size, in_c),
+            inv_d2,
+            row_weights=lut_rw,
+            n_centroids=n_centroids,
+        )
         q_pass2, _ = _run_q4_even_pass(w_orig, c_mat2)
-        diff1 = w_orig - np.clip(q_pass1, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
-        diff2 = w_orig - np.clip(q_pass2, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
-        loss1 = np.sum((diff1 @ hessian) * diff1, axis=1).reshape(-1, group_size).sum(axis=1)
-        loss2 = np.sum((diff2 @ hessian) * diff2, axis=1).reshape(-1, group_size).sum(axis=1)
-        use2 = (loss2 < loss1)[:, None, None]
-        q_best = np.where(use2, q_pass2.reshape(-1, group_size, in_c), q_pass1.reshape(-1, group_size, in_c))
+
+        h_scale = max(float(np.max(np.abs(h_diag))), 1e-300)
+        h_eval = (0.5 * (hessian + hessian.T)) / h_scale
+        eval_rw = np.ones(out_c, dtype=np.float64) if rw_1d is None else rw_1d
+
+        def _group_loss(q_cand: np.ndarray) -> np.ndarray:
+            q16 = np.clip(q_cand, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
+            diff = w_orig - q16
+            row_l = eval_rw * np.sum((diff @ h_eval) * diff, axis=1)
+            return row_l.reshape(n_groups, group_size).sum(axis=1)
+
+        loss0 = _group_loss(q_rtn0)
+        loss1 = _group_loss(q_pass1)
+        loss2 = _group_loss(q_pass2)
+        q_best = q_rtn0.reshape(n_groups, group_size, in_c).copy()
+        best_loss = loss0.copy()
+        for q_c, l_c in ((q_pass1, loss1), (q_pass2, loss2)):
+            take = l_c < best_loss
+            q_best = np.where(take[:, None, None], q_c.reshape(n_groups, group_size, in_c), q_best)
+            best_loss = np.where(take, l_c, best_loss)
         out_f16 = np.clip(q_best.reshape(out_c, in_c), -FP16_MAX, FP16_MAX).astype(np.float16)
         return out_f16.astype(np.float32).reshape(orig_shape)
     else:
@@ -818,7 +1013,7 @@ def gptq_quantize_matrix(
             err_k = (col - q_col) / d
             err1[:, k] = err_k
             if k + 1 < count:
-                w1[:, k + 1 :] -= np.outer(err_k, u1[k, k + 1 :])
+                w1[:, k + 1 :] -= err_k[:, None] * u1[k, k + 1 :][None, :]
 
         q_out[:, i1:i2] = q1
         if i2 < in_c:
@@ -896,11 +1091,87 @@ def gptq_bias_correction(
     return b_hat.astype(np.float32)
 
 
+
+def oas_uncentered_moment(
+    second_moment: np.ndarray,
+    mean: np.ndarray,
+    n_eff: float,
+    *,
+    iso_mix: float = 1.0,
+    min_shrink: float = 0.04,
+    max_shrink: float = 0.12,
+    base_ridge: float = 0.01,
+) -> np.ndarray:
+    """Rank-1 sink-preserving Centered-OAS Wiener second-moment estimator.
+
+    Computes S_hat = mu mu^T + Sigma_X + delta_oas * ((1 - iso_mix) * diag(Sigma_X) + iso_mix * mu_iso * I),
+    where delta_oas = alpha_oas / (1 - alpha_oas) + base_ridge and alpha_oas is Chen et al. (2010) OAS
+    intensity on centered Sigma_X = S - mu mu^T clamped to [min_shrink, max_shrink]. This preserves the
+    exact 1:1 energy ratio between deterministic sink outer product mu mu^T and centered covariance Sigma_X
+    while regularizing Marchenko-Pastur nullspace and sparse unexcited channels. Homogeneous of degree 2.
+    """
+    s = np.asarray(second_moment, dtype=np.float64)
+    mu = np.asarray(mean, dtype=np.float64).reshape(-1)
+    if s.ndim != 2 or s.shape[0] != s.shape[1] or s.shape[0] != mu.shape[0]:
+        raise ValueError(f"Incompatible second_moment {s.shape} and mean {mu.shape}")
+    if not (np.all(np.isfinite(s)) and np.all(np.isfinite(mu))):
+        raise ValueError("Non-finite entries in second_moment or mean")
+    if not (math.isfinite(n_eff) and n_eff > 0.0):
+        raise ValueError(f"n_eff must be finite and > 0, got {n_eff}")
+    if not (math.isfinite(iso_mix) and 0.0 <= iso_mix <= 1.0):
+        raise ValueError(f"iso_mix must be in [0, 1], got {iso_mix}")
+    if not (math.isfinite(min_shrink) and 0.0 <= min_shrink < 1.0):
+        raise ValueError(f"min_shrink must be in [0, 1), got {min_shrink}")
+    if not (math.isfinite(max_shrink) and min_shrink <= max_shrink < 1.0):
+        raise ValueError(f"max_shrink must be in [min_shrink, 1), got {max_shrink}")
+    if not (math.isfinite(base_ridge) and base_ridge >= 0.0):
+        raise ValueError(f"base_ridge must be finite and >= 0, got {base_ridge}")
+
+    d = s.shape[0]
+    if d == 0:
+        return s.copy()
+
+    cov = centered_covariance(s, mu)
+    mu_outer = np.outer(mu, mu)
+    tr_c = float(np.trace(cov))
+    diag_idx = np.diag_indices(d)
+    if tr_c <= 0.0:
+        mu_tr = float(np.trace(mu_outer))
+        floor = max(base_ridge, 1e-6) * (mu_tr / float(d) if mu_tr > 0.0 else 1.0)
+        s_zero = mu_outer.copy()
+        s_zero[diag_idx] += floor
+        return 0.5 * (s_zero + s_zero.T)
+
+    n = max(float(n_eff), 1.0 + 1e-6)
+    tr_c2 = float(np.sum(cov * cov))
+    tr2 = tr_c * tr_c
+    if d == 1:
+        alpha = float(min_shrink)
+    else:
+        num = (1.0 - 2.0 / float(d)) * tr_c2 + tr2
+        den = (n + 1.0 - 2.0 / float(d)) * (tr_c2 - tr2 / float(d))
+        raw_alpha = max_shrink if den <= 1e-30 * max(tr2, 1e-300) else (num / den)
+        alpha = float(min(max_shrink, max(min_shrink, raw_alpha)))
+
+    delta = (alpha / max(1.0 - alpha, 1e-6)) + float(base_ridge)
+    diag_c = np.maximum(np.diag(cov), 0.0)
+    p99 = float(np.quantile(diag_c, 0.99)) if d > 4 else float(np.max(diag_c))
+    clipped = np.minimum(diag_c, max(p99, 0.0))
+    mu_iso = float(np.mean(clipped))
+    if not math.isfinite(mu_iso) or mu_iso <= 0.0:
+        mu_iso = tr_c / float(d)
+
+    s_out = mu_outer + cov
+    s_out[diag_idx] += delta * ((1.0 - iso_mix) * diag_c + iso_mix * mu_iso)
+    return 0.5 * (s_out + s_out.T)
+
+
 __all__ = [
     "CALIBRATION_LANGUAGES",
     "CALIBRATION_LOCALE_VOICES",
     "CALIBRATION_PROMPTS",
     "MULTILINGUAL_CALIBRATION_PROMPTS",
+    "batched_greedy_d2_kmeans_1d_fp16",
     "calibration_locale_voice",
     "calibration_prompt_schedule",
     "centered_covariance",
@@ -911,6 +1182,7 @@ __all__ = [
     "gptq_quantize_matrix",
     "load_calibration_clips",
     "manifest_rows",
+    "oas_uncentered_moment",
     "read_audio_16k_f32",
     "resolve_manifest_wav_paths",
     "weighted_kmeans_1d_fp16",

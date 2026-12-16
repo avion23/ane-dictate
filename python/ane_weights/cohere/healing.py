@@ -8,7 +8,12 @@ from enum import StrEnum
 
 import numpy as np
 
-from ane_weights.gptq import gptq_quantize_matrix, weighted_kmeans_1d_fp16
+from ane_weights.gptq import (
+    _quantize_groups_to_sorted_lut,
+    batched_greedy_d2_kmeans_1d_fp16,
+    gptq_quantize_matrix,
+    oas_uncentered_moment,
+)
 
 
 class HealingState(StrEnum):
@@ -163,6 +168,20 @@ def _lloyd_1d_centroids(values: np.ndarray, n_centroids: int = 16, iters: int = 
     return np.sort(cents)
 
 
+def _estimate_spectral_top_eig(sym_pd: np.ndarray, *, n_steps: int = 16) -> float:
+    d = sym_pd.shape[0]
+    v = np.full(d, 1.0 / math.sqrt(float(d)), dtype=np.float64)
+    rayleigh = float(np.max(np.diag(sym_pd)))
+    for _ in range(n_steps):
+        mv = sym_pd @ v
+        nrm = float(np.linalg.norm(mv))
+        if nrm <= 1e-300:
+            break
+        v = mv / nrm
+        rayleigh = max(rayleigh, float(v @ (sym_pd @ v)))
+    return max(rayleigh, 1e-300)
+
+
 def solve_moment_gptq_w4(
     weight: np.ndarray,
     moment: np.ndarray,
@@ -170,18 +189,23 @@ def solve_moment_gptq_w4(
     group_rows: int = 32,
     n_centroids: int = 16,
     damp_rel: float = 1e-2,
-    block_cols: int = 64,
+    block_cols: int = 128,
     actorder: bool = True,
     compute_rtn_baseline: bool = True,
+    mean: np.ndarray | None = None,
+    n_eff: float | None = None,
+    oas_shrink: bool = False,
+    oas_iso_mix: float = 1.0,
+    oas_min_shrink: float = 0.04,
+    oas_base_ridge: float = 0.01,
+    row_weights: np.ndarray | None = None,
+    balanced_lut: bool = False,
 ) -> tuple[np.ndarray, float, float]:
-    """Moment-native Cholesky `Sigma_X`-GPTQ 4-bit LUT solver minimizing `tr((W - W_hat) M (W - W_hat)^T) / out_c`.
+    """Moment-native Cholesky Sigma_X-GPTQ 4-bit LUT solver minimizing tr((W - W_hat) M (W - W_hat)^T) / out_c.
 
-    Accepts the `[in_c, in_c]` PSD second-moment / covariance matrix `moment` directly (avoiding `psd_gram_factor`
-    and redundant `X^T X` reconstruction). When `actorder=True`, columns are stably permuted by descending
-    `diag(moment)` before Cholesky GPTQ and unpermuted afterward: mathematically equivariant in objective,
-    zero runtime cost, and preserves exact per-`group_rows` 16-entry FP16 LUT cardinality.
-
-    Returns `(quantized_weight_f32, gptq_output_mse, naive_rtn_output_mse)`.
+    Uses an O(d^3/3) Cholesky positive-definiteness fast path (falling back to eigendecomposition only on
+    rank-deficient or indefinite inputs), optional rank-1 sink-preserving Centered-OAS regularization,
+    and optional J-Lens output Fisher row weights.
     """
     w = np.asarray(weight, dtype=np.float64)
     m = np.asarray(moment, dtype=np.float64)
@@ -198,25 +222,55 @@ def solve_moment_gptq_w4(
     trace = float(np.trace(m))
     if not math.isfinite(trace) or trace <= 0.0:
         raise ValueError(f"moment matrix has zero or non-positive trace: {trace}")
-    eigvals = np.linalg.eigvalsh(m)
-    max_eig = float(eigvals[-1])
-    min_eig = float(eigvals[0])
-    if not (math.isfinite(max_eig) and math.isfinite(min_eig)):
-        raise ValueError("moment matrix eigenvalues are non-finite")
-    if max_eig <= 0.0:
-        raise ValueError(f"moment matrix has zero or non-positive max eigenvalue: {max_eig}")
-    psd_tol = 1e-10 * float(in_c) * max_eig
-    if min_eig < -psd_tol:
-        raise ValueError(
-            f"moment matrix is indefinite (min_eig={min_eig:.3e} < -{psd_tol:.3e}, max_eig={max_eig:.3e})"
-        )
-    if min_eig < 0.0:
-        e_vals, e_vecs = np.linalg.eigh(m)
-        e_vals = np.maximum(e_vals, 0.0)
-        m = (e_vecs * e_vals) @ e_vecs.T
-        m = 0.5 * (m + m.T)
 
-    hess = 2.0 * m
+    chol_l: np.ndarray | None = None
+    max_eig = _estimate_spectral_top_eig(m)
+    try:
+        chol_l = np.linalg.cholesky(m)
+    except np.linalg.LinAlgError:
+        psd_probe = 0.25 * 1e-10 * float(in_c) * max_eig
+        try:
+            if psd_probe > 0.0:
+                np.linalg.cholesky(m + psd_probe * np.eye(in_c, dtype=np.float64))
+                m = m + psd_probe * np.eye(in_c, dtype=np.float64)
+            else:
+                raise np.linalg.LinAlgError("non-positive probe")
+        except np.linalg.LinAlgError:
+            eigvals = np.linalg.eigvalsh(m)
+            max_eig = float(eigvals[-1])
+            min_eig = float(eigvals[0])
+            if not (math.isfinite(max_eig) and math.isfinite(min_eig)):
+                raise ValueError("moment matrix eigenvalues are non-finite") from None
+            if max_eig <= 0.0:
+                raise ValueError(f"moment matrix has zero or non-positive max eigenvalue: {max_eig}") from None
+            psd_tol = 1e-10 * float(in_c) * max_eig
+            if min_eig < -psd_tol:
+                raise ValueError(
+                    f"moment matrix is indefinite (min_eig={min_eig:.3e} < -{psd_tol:.3e}, max_eig={max_eig:.3e})"
+                ) from None
+            if min_eig < 0.0:
+                e_vals, e_vecs = np.linalg.eigh(m)
+                e_vals = np.maximum(e_vals, 0.0)
+                m = (e_vecs * e_vals) @ e_vecs.T
+                m = 0.5 * (m + m.T)
+
+    if oas_shrink:
+        eff_n = float(in_c) if n_eff is None else float(n_eff)
+        mu_vec = np.zeros(in_c, dtype=np.float64) if mean is None else np.asarray(mean, dtype=np.float64)
+        m_solve = oas_uncentered_moment(
+            m,
+            mu_vec,
+            eff_n,
+            iso_mix=oas_iso_mix,
+            min_shrink=oas_min_shrink,
+            base_ridge=oas_base_ridge,
+        )
+        eff_damp = min(float(damp_rel), 1e-4)
+    else:
+        m_solve = m
+        eff_damp = float(damp_rel)
+
+    hess = 2.0 * m_solve
     if actorder:
         perm = np.argsort(-np.diag(hess), kind="stable")
         inv_perm = np.argsort(perm)
@@ -226,10 +280,12 @@ def solve_moment_gptq_w4(
             w_p,
             h_p,
             "q4",
-            damp_frac=damp_rel,
+            damp_frac=eff_damp,
             blocksize=block_cols,
             group_size=group_rows,
             n_centroids=n_centroids,
+            row_weights=row_weights,
+            balanced_lut=balanced_lut,
         )
         w_gptq = np.ascontiguousarray(w_gptq_p[:, inv_perm], dtype=np.float32)
     else:
@@ -237,14 +293,20 @@ def solve_moment_gptq_w4(
             w.astype(np.float32),
             hess,
             "q4",
-            damp_frac=damp_rel,
+            damp_frac=eff_damp,
             blocksize=block_cols,
             group_size=group_rows,
             n_centroids=n_centroids,
+            row_weights=row_weights,
+            balanced_lut=balanced_lut,
         )
 
     def _checked_quadratic_mse(diff: np.ndarray, label: str) -> float:
-        raw_mse = float(np.sum((diff @ m) * diff) / float(out_c))
+        if chol_l is not None:
+            ql = diff @ chol_l
+            raw_mse = float(np.sum(ql * ql) / float(out_c))
+        else:
+            raw_mse = float(np.sum((diff @ m) * diff) / float(out_c))
         if not math.isfinite(raw_mse):
             raise ValueError(f"solve_moment_gptq_w4 produced non-finite {label} distortion: {raw_mse}")
         frob2 = float(np.sum(diff * diff) / float(out_c))
@@ -259,13 +321,10 @@ def solve_moment_gptq_w4(
     mse_gptq = _checked_quadratic_mse(diff_g, "GPTQ")
 
     if compute_rtn_baseline:
-        w_rtn = np.empty_like(w)
         ones = np.ones(in_c, dtype=np.float64)
-        for r0 in range(0, out_c, group_rows):
-            grp = w[r0 : r0 + group_rows]
-            cents = weighted_kmeans_1d_fp16(grp, ones, n_centroids=n_centroids)
-            nearest = np.argmin(np.abs(grp[..., None] - cents[None, None, :]), axis=-1)
-            w_rtn[r0 : r0 + group_rows] = cents[nearest]
+        n_groups = out_c // group_rows
+        c_rtn = batched_greedy_d2_kmeans_1d_fp16(w.reshape(n_groups, group_rows, in_c), ones, n_centroids=n_centroids)
+        w_rtn = _quantize_groups_to_sorted_lut(w, c_rtn, group_rows)
         diff_r = w - w_rtn
         mse_rtn = _checked_quadratic_mse(diff_r, "RTN")
     else:
@@ -280,7 +339,7 @@ def solve_block_gptq_w4(
     group_rows: int = 32,
     n_centroids: int = 16,
     damp_rel: float = 1e-2,
-    block_cols: int = 64,
+    block_cols: int = 128,
     actorder: bool = True,
 ) -> tuple[np.ndarray, float, float]:
     """Cholesky `Sigma_X`-GPTQ 4-bit LUT solver minimizing `||W X^T - W_hat X^T||_F^2`.

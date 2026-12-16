@@ -75,7 +75,9 @@ from ane_weights.safetensors_io import (  # noqa: E402
     load_fp8_scales_safetensors,
     load_raw_safetensors_f32,  # noqa: F401
     open_lazy_safetensors_f32,
+    read_safetensors_header,
     resolve_stock_safetensors_path,
+    sha256_file,
 )
 from ane_weights.types import HOP  # noqa: E402
 
@@ -167,7 +169,7 @@ def _exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 class StreamingHessian:
-    """Streaming FP64 Chan-Golub-LeVeque covariance and mean accumulator (`O(in_c^2)` fixed RAM)."""
+    """Streaming FP64 weighted West/Chan-Golub-LeVeque covariance + Bartlett-Kish effective sample size."""
 
     def __init__(self, in_c: int) -> None:
         if in_c < 1:
@@ -176,8 +178,10 @@ class StreamingHessian:
         self._centered_ss = np.zeros((self.in_c, self.in_c), dtype=np.float64)
         self._mean = np.zeros((self.in_c,), dtype=np.float64)
         self.n_tokens = 0
+        self._w_sum = 0.0
+        self._cluster_w2_sum = 0.0
 
-    def update(self, acts: np.ndarray) -> None:
+    def update(self, acts: np.ndarray, *, sample_weights: np.ndarray | float | None = None) -> None:
         arr = np.asarray(acts, dtype=np.float64)
         if arr.ndim < 1 or arr.shape[-1] != self.in_c:
             raise ValueError(f"Expected trailing dim {self.in_c}, got shape {arr.shape}")
@@ -187,21 +191,161 @@ class StreamingHessian:
             raise ValueError("StreamingHessian.update received zero tokens")
         if not np.all(np.isfinite(a2d)):
             raise ValueError("StreamingHessian.update received non-finite activations")
-        mu_b = np.mean(a2d, axis=0, dtype=np.float64)
-        centered_b = a2d - mu_b[None, :]
-        css_b = centered_b.T @ centered_b
+
+        if sample_weights is None:
+            w_b = float(n_b)
+            n_b_kish = float(n_b)
+            mu_b = np.mean(a2d, axis=0, dtype=np.float64)
+            centered_b = a2d - mu_b[None, :]
+            css_b = centered_b.T @ centered_b
+        elif isinstance(sample_weights, (int, float, np.floating)):
+            sw_f = float(sample_weights)
+            if not (math.isfinite(sw_f) and sw_f > 0.0):
+                raise ValueError(f"sample_weights scalar must be finite and > 0, got {sample_weights}")
+            w_b = sw_f * float(n_b)
+            n_b_kish = float(n_b)
+            mu_b = np.mean(a2d, axis=0, dtype=np.float64)
+            centered_b = a2d - mu_b[None, :]
+            css_b = sw_f * (centered_b.T @ centered_b)
+        else:
+            sw = np.asarray(sample_weights, dtype=np.float64).reshape(-1)
+            if sw.shape != (n_b,) or not np.all(np.isfinite(sw)) or np.any(sw <= 0.0):
+                raise ValueError(f"sample_weights must be finite > 0 of shape {(n_b,)}, got {sw.shape}")
+            w_b = float(np.sum(sw))
+            n_b_kish = (w_b * w_b) / max(float(np.sum(sw * sw)), 1e-300)
+            mu_b = (sw @ a2d) / w_b
+            centered_b = a2d - mu_b[None, :]
+            css_b = (centered_b * sw[:, None]).T @ centered_b
+
+        if n_b < 3:
+            t_eff = max(1.0, n_b_kish)
+        else:
+            var_tot = float(np.sum(centered_b * centered_b))
+            if var_tot <= 1e-30:
+                t_eff = 1.0
+            else:
+                lag1 = float(np.sum(centered_b[:-1] * centered_b[1:]))
+                denom = var_tot * (float(n_b - 1) / float(n_b))
+                rho1 = float(np.clip(lag1 / max(denom, 1e-30), 0.0, 0.98))
+                t_eff = max(1.0, n_b_kish * ((1.0 - rho1) / (1.0 + rho1)))
+
+        cluster_w2 = (w_b * w_b) / t_eff
         if self.n_tokens == 0:
             self._mean = mu_b
             self._centered_ss = css_b
             self.n_tokens = n_b
+            self._w_sum = w_b
+            self._cluster_w2_sum = cluster_w2
             return
-        n_a = self.n_tokens
-        n_total = n_a + n_b
+        w_a = self._w_sum
+        w_total = w_a + w_b
         delta = mu_b - self._mean
-        weight = (float(n_a) * float(n_b)) / float(n_total)
+        weight = (w_a * w_b) / w_total
         self._centered_ss += css_b + weight * np.outer(delta, delta)
-        self._mean += (float(n_b) / float(n_total)) * delta
-        self.n_tokens = n_total
+        self._mean += (w_b / w_total) * delta
+        self.n_tokens += n_b
+        self._w_sum = w_total
+        self._cluster_w2_sum += cluster_w2
+
+    def update_batch(
+        self,
+        clips: Sequence[np.ndarray],
+        sample_weights_list: Sequence[np.ndarray | float] | None = None,
+    ) -> None:
+        """Exact single-pass batched Chan-Golub-LeVeque update eliminating O(N_clips * d^2) page faults."""
+        if not clips:
+            raise ValueError("StreamingHessian.update_batch received empty clips sequence")
+        if sample_weights_list is not None and len(sample_weights_list) != len(clips):
+            raise ValueError("sample_weights_list length mismatch in update_batch")
+
+        arrs: list[np.ndarray] = []
+        sws: list[np.ndarray] = []
+        w_batch = 0.0
+        n_batch = 0
+        cw2_batch = 0.0
+        weighted_sum = np.zeros(self.in_c, dtype=np.float64)
+
+        for idx, acts in enumerate(clips):
+            arr = np.asarray(acts, dtype=np.float64)
+            if arr.ndim < 1 or arr.shape[-1] != self.in_c:
+                raise ValueError(f"Expected trailing dim {self.in_c}, got shape {arr.shape}")
+            a2d = arr.reshape(-1, self.in_c)
+            n_b = int(a2d.shape[0])
+            if n_b == 0:
+                raise ValueError("StreamingHessian.update_batch received zero-token clip")
+            if not np.all(np.isfinite(a2d)):
+                raise ValueError("StreamingHessian.update_batch received non-finite activations")
+            raw_sw = None if sample_weights_list is None else sample_weights_list[idx]
+            if raw_sw is None:
+                sw = np.ones(n_b, dtype=np.float64)
+                w_b = float(n_b)
+                n_b_kish = float(n_b)
+                mu_b = np.mean(a2d, axis=0, dtype=np.float64)
+                weighted_sum += mu_b * w_b
+            elif isinstance(raw_sw, (int, float, np.floating)):
+                sw_f = float(raw_sw)
+                if not (math.isfinite(sw_f) and sw_f > 0.0):
+                    raise ValueError(f"sample_weights scalar must be finite and > 0, got {raw_sw}")
+                sw = np.full(n_b, sw_f, dtype=np.float64)
+                w_b = sw_f * float(n_b)
+                n_b_kish = float(n_b)
+                mu_b = np.mean(a2d, axis=0, dtype=np.float64)
+                weighted_sum += mu_b * w_b
+            else:
+                sw = np.asarray(raw_sw, dtype=np.float64).reshape(-1)
+                if sw.shape != (n_b,) or not np.all(np.isfinite(sw)) or np.any(sw <= 0.0):
+                    raise ValueError(f"sample_weights must be finite > 0 of shape {(n_b,)}, got {sw.shape}")
+                w_b = float(np.sum(sw))
+                n_b_kish = (w_b * w_b) / max(float(np.sum(sw * sw)), 1e-300)
+                ws_clip = sw @ a2d
+                mu_b = ws_clip / w_b
+                weighted_sum += ws_clip
+
+            centered_b = a2d - mu_b[None, :]
+            if n_b < 3:
+                t_eff = max(1.0, n_b_kish)
+            else:
+                var_tot = float(np.sum(centered_b * centered_b))
+                if var_tot <= 1e-30:
+                    t_eff = 1.0
+                else:
+                    lag1 = float(np.sum(centered_b[:-1] * centered_b[1:]))
+                    denom = var_tot * (float(n_b - 1) / float(n_b))
+                    rho1 = float(np.clip(lag1 / max(denom, 1e-30), 0.0, 0.98))
+                    t_eff = max(1.0, n_b_kish * ((1.0 - rho1) / (1.0 + rho1)))
+
+            w_batch += w_b
+            n_batch += n_b
+            cw2_batch += (w_b * w_b) / t_eff
+            arrs.append(a2d)
+            sws.append(sw)
+
+        mu_batch = weighted_sum / w_batch
+        x_all = np.concatenate(arrs, axis=0)
+        sqrt_w = np.sqrt(np.concatenate(sws, axis=0))[:, None]
+        css_batch = np.zeros((self.in_c, self.in_c), dtype=np.float64)
+        row_step = 4096
+        for r0 in range(0, x_all.shape[0], row_step):
+            r1 = min(x_all.shape[0], r0 + row_step)
+            yc = (x_all[r0:r1] - mu_batch[None, :]) * sqrt_w[r0:r1]
+            css_batch += yc.T @ yc
+
+        if self.n_tokens == 0:
+            self._mean = mu_batch
+            self._centered_ss = css_batch
+            self.n_tokens = n_batch
+            self._w_sum = w_batch
+            self._cluster_w2_sum = cw2_batch
+            return
+        w_a = self._w_sum
+        w_total = w_a + w_batch
+        delta = mu_batch - self._mean
+        weight = (w_a * w_batch) / w_total
+        self._centered_ss += css_batch + weight * np.outer(delta, delta)
+        self._mean += (w_batch / w_total) * delta
+        self.n_tokens += n_batch
+        self._w_sum = w_total
+        self._cluster_w2_sum += cw2_batch
 
     def merge(self, other: StreamingHessian) -> None:
         if other.in_c != self.in_c:
@@ -212,19 +356,28 @@ class StreamingHessian:
             self._centered_ss = other._centered_ss.copy()
             self._mean = other._mean.copy()
             self.n_tokens = other.n_tokens
+            self._w_sum = other._w_sum
+            self._cluster_w2_sum = other._cluster_w2_sum
             return
-        n_a, n_b = self.n_tokens, other.n_tokens
-        n_total = n_a + n_b
+        w_a, w_b = self._w_sum, other._w_sum
+        w_total = w_a + w_b
         delta = other._mean - self._mean
-        weight = (float(n_a) * float(n_b)) / float(n_total)
+        weight = (w_a * w_b) / w_total
         self._centered_ss += other._centered_ss + weight * np.outer(delta, delta)
-        self._mean += (float(n_b) / float(n_total)) * delta
-        self.n_tokens = n_total
+        self._mean += (w_b / w_total) * delta
+        self.n_tokens += other.n_tokens
+        self._w_sum = w_total
+        self._cluster_w2_sum += other._cluster_w2_sum
+
+    def kish_n_eff(self) -> float:
+        if self.n_tokens == 0 or self._w_sum <= 0.0:
+            raise ValueError("StreamingHessian accumulated zero tokens")
+        return float((self._w_sum * self._w_sum) / max(self._cluster_w2_sum, 1e-300))
 
     def covariance(self) -> np.ndarray:
-        if self.n_tokens == 0:
+        if self.n_tokens == 0 or self._w_sum <= 0.0:
             raise ValueError("StreamingHessian accumulated zero tokens")
-        cov = self._centered_ss / float(self.n_tokens)
+        cov = self._centered_ss / self._w_sum
         cov = 0.5 * (cov + cov.T)
         if not np.all(np.isfinite(cov)):
             raise ValueError("StreamingHessian covariance contains non-finite entries")
@@ -517,6 +670,63 @@ def augment_gptq_calibration_clips(
     return out
 
 
+def augment_gptq_calibration_clips_weighted(
+    clips: Sequence[np.ndarray],
+    *,
+    seed: int = 20261215,
+    broadband_snrs_db: tuple[float, ...] = (0.0, -5.0, 5.0),
+    clean_weight: float = 1.0,
+    augmented_weight: float = 0.20,
+) -> tuple[list[np.ndarray], list[float]]:
+    """Returns multi-condition augmented calibration clips paired with prior weights (1.0 clean, 0.20 noisy)."""
+    if not (math.isfinite(clean_weight) and clean_weight > 0.0):
+        raise ValueError(f"clean_weight must be finite and > 0, got {clean_weight}")
+    if not (math.isfinite(augmented_weight) and augmented_weight > 0.0):
+        raise ValueError(f"augmented_weight must be finite and > 0, got {augmented_weight}")
+    aug = augment_gptq_calibration_clips(clips, seed=seed, broadband_snrs_db=broadband_snrs_db)
+    n_clean = len(clips)
+    n_aug = len(aug) - n_clean
+    weights = [float(clean_weight)] * n_clean + [float(augmented_weight)] * n_aug
+    return aug, weights
+
+
+def extract_cohere_calibration_chunks(
+    weights: Mapping[str, np.ndarray],
+    cfg: CohereConfig,
+    clips: Sequence[np.ndarray],
+    *,
+    max_frames_per_clip: int = 112,
+    clip_weights: Sequence[float] | None = None,
+) -> tuple[list[np.ndarray], list[float]]:
+    """Converts 16 kHz mono WAV calibration clips into chunked subsampler states and aligned chunk prior weights."""
+    if not clips:
+        raise ValueError("Calibration requires at least one audio clip")
+    if max_frames_per_clip < 1:
+        raise ValueError(f"max_frames_per_clip must be >= 1, got {max_frames_per_clip}")
+    if clip_weights is not None and len(clip_weights) != len(clips):
+        raise ValueError(f"clip_weights length {len(clip_weights)} != clips length {len(clips)}")
+    fb = np.asarray(weights["preprocessor.featurizer.fb"], dtype=np.float32).reshape(cfg.mel_bins, -1)
+    win = np.asarray(weights["preprocessor.featurizer.window"], dtype=np.float32).reshape(-1)
+    hidden_states: list[np.ndarray] = []
+    chunk_weights: list[float] = []
+    limit = max_frames_per_clip * HOP * cfg.subsampling_factor
+    for c_idx, clip in enumerate(clips):
+        if clip.size < 2 * HOP:
+            raise ValueError("Calibration clip needs at least two mel frames")
+        cw = 1.0 if clip_weights is None else float(clip_weights[c_idx])
+        if not (math.isfinite(cw) and cw > 0.0):
+            raise ValueError(f"clip_weights[{c_idx}] must be finite and > 0, got {cw}")
+        for start in range(0, clip.size, limit):
+            piece = clip[start : start + limit]
+            if piece.size < 2 * HOP:
+                piece = clip[-2 * HOP :]
+            mel = cohere_mel_spectrogram(piece, fb, win)
+            h0 = cohere_subsampling_forward(mel, weights, cfg)
+            hidden_states.append(_checked_f16(h0, "encoder input").astype(np.float32))
+            chunk_weights.append(cw)
+    return hidden_states, chunk_weights
+
+
 def extract_cohere_calibration_hidden_states(
     weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
@@ -524,27 +734,189 @@ def extract_cohere_calibration_hidden_states(
     *,
     max_frames_per_clip: int = 112,
 ) -> list[np.ndarray]:
-    """Converts 16 kHz mono WAV calibration clips into chunked `[T <= max_frames, enc_hidden]` subsampler states."""
-    if not clips:
-        raise ValueError("Calibration requires at least one audio clip")
-    if max_frames_per_clip < 1:
-        raise ValueError(f"max_frames_per_clip must be >= 1, got {max_frames_per_clip}")
-    fb = np.asarray(weights["preprocessor.featurizer.fb"], dtype=np.float32).reshape(cfg.mel_bins, -1)
-    win = np.asarray(weights["preprocessor.featurizer.window"], dtype=np.float32).reshape(-1)
-    hidden_states: list[np.ndarray] = []
-    # Fixed calibration windows: later audio must not affect an earlier window's mel statistics.
-    limit = max_frames_per_clip * HOP * cfg.subsampling_factor
-    for clip in clips:
-        if clip.size < 2 * HOP:
-            raise ValueError("Calibration clip needs at least two mel frames")
-        for start in range(0, clip.size, limit):
-            piece = clip[start:start + limit]
-            if piece.size < 2 * HOP:
-                piece = clip[-2 * HOP:]
-            mel = cohere_mel_spectrogram(piece, fb, win)
-            h0 = cohere_subsampling_forward(mel, weights, cfg)
-            hidden_states.append(_checked_f16(h0, "encoder input").astype(np.float32))
-    return hidden_states
+    """Converts 16 kHz mono WAV calibration clips into chunked [T <= max_frames, enc_hidden] subsampler states."""
+    states, _ = extract_cohere_calibration_chunks(weights, cfg, clips, max_frames_per_clip=max_frames_per_clip)
+    return states
+
+
+def fit_cohere_encoder_jlens_sensitivity(
+    model_dir: Path,
+    clean_clips: Sequence[np.ndarray],
+    *,
+    delta_weights: Mapping[str, np.ndarray] | None = None,
+    max_clips: int = 4,
+    max_seconds: float = 4.0,
+    n_probes: int = 16,
+    seed: int = 20261215,
+) -> tuple[np.ndarray, dict[str, object]]:
+    """Fits O(n_probes) Rademacher JacobianLens sketch and pulls logit probes to encoder channels."""
+    from ane_weights.cohere.adapter import CohereAsrAdapter
+    from ane_weights.cohere.reference import CohereReferenceModel, WeightOverlay, rmsnorm_vjp
+    from ane_weights.interp.jacobian import estimate_jacobian_sketch
+
+    if not clean_clips:
+        raise ValueError("fit_cohere_encoder_jlens_sensitivity requires at least one clean clip")
+    ref_model = CohereReferenceModel.from_dir(model_dir, compute_dtype=np.float32)
+    adapter = CohereAsrAdapter(ref_model)
+    overlay = (
+        WeightOverlay(delta_weights={k: np.asarray(v, dtype=np.float32) for k, v in delta_weights.items()})
+        if delta_weights
+        else None
+    )
+
+    n_pick = min(max(1, int(max_clips)), len(clean_clips))
+    pick_indices = np.linspace(0, len(clean_clips) - 1, n_pick, dtype=np.int64).tolist()
+    max_samples = max(4 * HOP * ref_model.cfg.subsampling_factor, int(round(max_seconds * 16000.0)))
+
+    utterances: list[tuple[np.ndarray, list[int], int]] = []
+    traces_and_enc: list[tuple[object, np.ndarray, np.ndarray]] = []
+    prompt_ids = adapter.build_prompt_ids(None)
+    prompt_len = len(prompt_ids)
+
+    for idx in pick_indices:
+        pcm = np.asarray(clean_clips[idx][:max_samples], dtype=np.float32)
+        if pcm.size < 2 * HOP:
+            continue
+        enc_tr = ref_model.encode(pcm, overlay=overlay, compute_aux=False)
+        gen_ids, _, dec_tr = adapter.decode_greedy(
+            enc_tr.enc_bridged,
+            None,
+            max_new_tokens=16,
+            overlay=overlay,
+        )
+        full_ids = prompt_ids + list(gen_ids)
+        utterances.append((enc_tr.enc_bridged, full_ids, prompt_len))
+        traces_and_enc.append((dec_tr, enc_tr.enc_bridged, enc_tr.enc_out))
+
+    if not utterances:
+        raise ValueError("No valid calibration clips available for JacobianLens sketch")
+
+    sketch = estimate_jacobian_sketch(
+        adapter,
+        utterances,
+        n_probes=n_probes,
+        seed=seed,
+        overlay=overlay,
+        accumulate_fp64=True,
+    )
+    layers_rep = sketch["layers"]
+
+    rng = np.random.default_rng(seed + 1)
+    d_dec = ref_model.cfg.dec_hidden
+    d_enc = ref_model.cfg.enc_hidden
+    omega = rng.choice(np.array([-1.0, 1.0], dtype=np.float64), size=(n_probes, d_dec))
+    w_final_norm = np.asarray(ref_model.final_norm_weight(overlay=overlay), dtype=np.float64)
+    w_bridge = np.asarray(
+        ref_model.get_weight("transf_decoder._decoder.encoder_bridge.weight", overlay=overlay),
+        dtype=np.float64,
+    )
+    w_enc_norm = np.asarray(ref_model.get_weight("encoder.final_norm.weight", overlay=overlay), dtype=np.float64)
+    eps = float(ref_model.cfg.rms_norm_eps)
+
+    chan_sq_acc = np.zeros(d_enc, dtype=np.float64)
+    total_enc_frames = 0
+    for dec_tr, enc_bridged, enc_out in traces_and_enc:
+        h_final = np.asarray(dec_tr.hidden_states[-1], dtype=np.float64)
+        t_dec = h_final.shape[0]
+        lo = prompt_len if t_dec > prompt_len else max(0, t_dec - 1)
+        hi = max(lo + 1, t_dec - 1 if t_dec > lo + 1 else t_dec)
+        cot_norm = np.zeros((n_probes, t_dec, d_dec), dtype=np.float64)
+        cot_norm[:, lo:hi, :] = omega[:, None, :]
+        cot_h = rmsnorm_vjp(h_final, w_final_norm, cot_norm, eps)
+        _, grad_enc_bridged = adapter.decoder_vjp(
+            dec_tr,
+            enc_bridged,
+            cot_h,
+            overlay=overlay,
+            compute_enc_grad=True,
+            accumulate_fp64=True,
+        )
+        grad_enc_out = np.asarray(grad_enc_bridged, dtype=np.float64) @ w_bridge
+        enc_pre_proxy = np.asarray(enc_out, dtype=np.float64) / np.maximum(np.abs(w_enc_norm), 1e-3)[None, :]
+        grad_h_enc = rmsnorm_vjp(enc_pre_proxy, w_enc_norm, grad_enc_out, eps)
+        chan_sq_acc += np.sum(grad_h_enc * grad_h_enc, axis=(0, 1)) / float(n_probes)
+        total_enc_frames += int(enc_out.shape[0])
+
+    root_fisher = np.sqrt(np.maximum(chan_sq_acc / float(max(1, total_enc_frames)), 1e-30))
+    mean_rf = float(np.mean(root_fisher))
+    s_jlens = (
+        np.clip(root_fisher / mean_rf, 0.5, 2.5)
+        if (math.isfinite(mean_rf) and mean_rf > 0.0)
+        else np.ones(d_enc, dtype=np.float64)
+    )
+    s_jlens = s_jlens / max(float(np.mean(s_jlens)), 1e-12)
+
+    l0 = layers_rep[0]
+    l_mid = layers_rep[len(layers_rep) // 2]
+    summary = {
+        "n_utterances": int(sketch["n_utterances"]),
+        "n_positions": int(sketch["n_positions"]),
+        "n_probes": int(n_probes),
+        "enc_frames_probed": int(total_enc_frames),
+        "dec_l0_effective_rank": round(float(l0["effective_rank_proxy"]), 2),
+        "dec_l0_top_sv": round(float(l0["top_singular_value_lb"]), 4),
+        "dec_l0_identity_cosine": round(float(l0["identity_cosine"]), 4),
+        "dec_mid_effective_rank": round(float(l_mid["effective_rank_proxy"]), 2),
+        "enc_channel_weight_min": round(float(np.min(s_jlens)), 4),
+        "enc_channel_weight_max": round(float(np.max(s_jlens)), 4),
+    }
+    return s_jlens.astype(np.float64), summary
+
+
+def _normalize_bounded_row_weights(
+    raw_w: np.ndarray,
+    *,
+    lo: float = 0.35,
+    hi: float = 3.0,
+) -> np.ndarray:
+    arr = np.asarray(raw_w, dtype=np.float64).reshape(-1)
+    arr = np.where(np.isfinite(arr) & (arr > 0.0), arr, 0.0)
+    med = float(np.median(arr[arr > 0.0])) if np.any(arr > 0.0) else 1.0
+    if not math.isfinite(med) or med <= 0.0:
+        return np.ones_like(arr, dtype=np.float64)
+    clipped = np.clip(arr / med, lo, hi)
+    return clipped / max(float(np.mean(clipped)), 1e-12)
+
+
+def _inv_residual_frame_weights(hc: np.ndarray, clip_weight: float) -> np.ndarray:
+    ms = np.mean(np.asarray(hc, dtype=np.float64) ** 2, axis=-1)
+    med = max(float(np.median(ms)), 1e-12)
+    inv_rms = np.clip(np.sqrt(med / np.maximum(ms, 0.0625 * med)), 0.25, 4.0)
+    return float(clip_weight) * inv_rms
+
+
+def _apply_gptaq_teacher_shift(
+    w_base: np.ndarray,
+    cross_rx_mean: np.ndarray,
+    hess_acc: StreamingHessian,
+    *,
+    alpha: float,
+    max_rel_row_norm: float = 0.08,
+) -> np.ndarray:
+    """Closed-form Wiener-regularized GPTAQ weight target W* = W + alpha * E[r x^T] (S_oas + ridge I)^{-1}."""
+    from scipy.linalg import cho_factor, cho_solve
+
+    from ane_weights.gptq import oas_uncentered_moment
+    from ane_weights.policy import FP16_MAX
+
+    if alpha <= 0.0:
+        return w_base
+    sm, mu = hess_acc.moments()
+    n_eff = hess_acc.kish_n_eff()
+    s_reg = oas_uncentered_moment(sm, mu, n_eff, iso_mix=1.0, min_shrink=0.08, max_shrink=0.25, base_ridge=0.05)
+    tr_mean = max(float(np.trace(s_reg)) / float(s_reg.shape[0]), 1e-12)
+    s_reg = s_reg + (0.10 * tr_mean) * np.eye(s_reg.shape[0], dtype=np.float64)
+    c_fac = cho_factor(s_reg, lower=True, check_finite=False)
+    delta_t = cho_solve(c_fac, cross_rx_mean.T, check_finite=False)
+    delta_w = float(alpha) * delta_t.T
+
+    w64 = np.asarray(w_base, dtype=np.float64)
+    row_nrm = np.maximum(np.linalg.norm(w64, axis=1, keepdims=True), 1e-12)
+    d_nrm = np.maximum(np.linalg.norm(delta_w, axis=1, keepdims=True), 1e-30)
+    cap = float(max_rel_row_norm) * row_nrm
+    scale = np.minimum(1.0, cap / d_nrm)
+    w_star = np.clip(w64 + delta_w * scale, -0.98 * FP16_MAX, 0.98 * FP16_MAX)
+    return w_star.astype(np.float32)
 
 
 def run_sequential_cohere_gptq_w4(
@@ -555,7 +927,7 @@ def run_sequential_cohere_gptq_w4(
     q4_plan: Mapping[str, tuple[PrecisionTier, str]],
     fp8_scales: Mapping[str, float] | None = None,
     damp_rel: float = 1e-2,
-    block_cols: int = 64,
+    block_cols: int = 128,
     group_rows: int = 32,
     n_centroids: int = 16,
     actorder: bool = True,
@@ -563,17 +935,21 @@ def run_sequential_cohere_gptq_w4(
     bias_correction: bool = False,
     compute_rtn_baseline: bool = True,
     use_peak_guard: bool | None = None,
+    clip_weights: Sequence[float] | None = None,
+    oas_shrink: bool = True,
+    jlens_weighting: bool = True,
+    residual_channel_weights: np.ndarray | None = None,
+    balanced_lut: bool = False,
+    split_qkv_fisher: bool = True,
+    wk_obc: bool = False,
+    wk_use_col_weights: bool = False,
+    gptaq_alpha: float = 0.15,
+    layer_start: int = 0,
+    layer_end: int | None = None,
+    initial_teacher_states: Sequence[np.ndarray] | None = None,
     progress: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, object]]:
-    """Streaming per-layer moment-native Sigma_X-GPTQ W4 solver for Cohere `W4_LUT` encoder ops.
-
-    Matches deployed ANE `res_scale`, `SWIGLU_DOWN_GAUGE`, `PW2_DOWN_GAUGE`, `qk_subnormal_lift_scale`, lifted FP16
-    `RMSNorm` epsilon, FP16-rounded biases, and peak-guarded `RMSNorm` (`enc_layers >= 48`). Strictly preserves
-    `FP16` and `Q8_CHANNEL` (`fp8 < 150`) protected ops, uses activation-ordered (`actorder=True`) column
-    permutation and uncentered second-moment `S = E[x x^T]` by default so massive-activation sink directions are
-    protected directly in `W_q` without brittle OOD static bias shifts, and bounds transient RAM to one clip + one
-    `[in_c, in_c]` Hessian at a time.
-    """
+    """Streaming per-layer J-Lens + Split Softmax-Fisher (H_Q,H_K,H_V) + Full-Hessian 16x16 LUT + GPTAQ W4 solver."""
     from ane_weights.cohere.healing import solve_moment_gptq_w4
     from ane_weights.gptq import centered_covariance, gptq_bias_correction
 
@@ -583,12 +959,34 @@ def run_sequential_cohere_gptq_w4(
 
     if not initial_hidden_states:
         raise ValueError("run_sequential_cohere_gptq_w4 requires non-empty initial_hidden_states")
+    if clip_weights is not None and len(clip_weights) != len(initial_hidden_states):
+        raise ValueError(
+            f"clip_weights length {len(clip_weights)} != initial_hidden_states length {len(initial_hidden_states)}"
+        )
     if not (math.isfinite(damp_rel) and damp_rel >= 0.0):
         raise ValueError(f"damp_rel must be finite and >= 0, got {damp_rel}")
+    if not (math.isfinite(gptaq_alpha) and 0.0 <= gptaq_alpha <= 1.0):
+        raise ValueError(f"gptaq_alpha must be in [0, 1], got {gptaq_alpha}")
     if block_cols < 1 or group_rows < 1 or n_centroids < 1:
         raise ValueError(f"Invalid GPTQ block/group/centroid config: {block_cols}, {group_rows}, {n_centroids}")
 
+    l_hi = cfg.enc_layers if layer_end is None else int(layer_end)
+    l_lo = int(layer_start)
+    if not (0 <= l_lo <= l_hi <= cfg.enc_layers):
+        raise ValueError(f"Invalid layer range [{l_lo}, {l_hi}) for enc_layers={cfg.enc_layers}")
+
+    if residual_channel_weights is not None:
+        res_chan_w = np.asarray(residual_channel_weights, dtype=np.float64).reshape(-1)
+        if res_chan_w.shape != (cfg.enc_hidden,) or not np.all(np.isfinite(res_chan_w)) or np.any(res_chan_w <= 0.0):
+            raise ValueError(
+                f"residual_channel_weights must be finite > 0 shape {(cfg.enc_hidden,)}, got {res_chan_w.shape}"
+            )
+        res_chan_w = _normalize_bounded_row_weights(res_chan_w, lo=0.5, hi=2.5)
+    else:
+        res_chan_w = np.ones(cfg.enc_hidden, dtype=np.float64)
+
     h_clips: list[np.ndarray] = []
+    c_priors: list[float] = []
     total_frames = 0
     for idx, h in enumerate(initial_hidden_states):
         arr = np.asarray(h, dtype=np.float32)
@@ -598,12 +996,29 @@ def run_sequential_cohere_gptq_w4(
             )
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"initial_hidden_states[{idx}] contains non-finite activations")
+        pw = 1.0 if clip_weights is None else float(clip_weights[idx])
+        if not (math.isfinite(pw) and pw > 0.0):
+            raise ValueError(f"clip_weights[{idx}] must be finite and > 0, got {pw}")
         h_clips.append(_checked_f16(arr, "encoder input").astype(np.float32))
+        c_priors.append(pw)
         total_frames += int(arr.shape[0])
 
-    # Mechanically verify ANE Q8 fp8 < 150 MAC law and FP16 massive-activation law before quantizing.
+    use_gptaq = gptaq_alpha > 0.0 and mode is GptqMomentMode.UNCENTERED and not bias_correction
+    if use_gptaq:
+        if initial_teacher_states is not None:
+            if len(initial_teacher_states) != len(h_clips):
+                raise ValueError("initial_teacher_states length mismatch")
+            h_teacher = [
+                _checked_f16(np.asarray(ht, dtype=np.float32), "teacher input").astype(np.float32)
+                for ht in initial_teacher_states
+            ]
+        else:
+            h_teacher = [hc.copy() for hc in h_clips]
+    else:
+        h_teacher = []
+
     op_tiers: dict[str, PrecisionTier] = {}
-    for l_idx in range(cfg.enc_layers):
+    for l_idx in range(l_lo, l_hi):
         for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
             op = f"l{l_idx}_{suffix}"
             op_tiers[op] = q4_plan[op][0] if op in q4_plan else PrecisionTier.W4_LUT
@@ -611,8 +1026,8 @@ def run_sequential_cohere_gptq_w4(
         resolved_fp8 = resolve_encoder_op_fp8_scales(
             cfg,
             fp8_scales,
-            layer_start=0,
-            layer_end=cfg.enc_layers,
+            layer_start=l_lo,
+            layer_end=l_hi,
             include_unprofiled=True,
         )
         validate_encoder_op_precision_tiers(op_tiers, resolved_fp8, precision="q4")
@@ -648,11 +1063,56 @@ def run_sequential_cohere_gptq_w4(
     override_biases: dict[str, np.ndarray] = {}
     op_reports: dict[str, dict[str, float | int]] = {}
 
+    def _solve_w4_matrix(
+        op_label: str,
+        w_f32: np.ndarray,
+        hess_acc: StreamingHessian,
+        *,
+        has_bias: bool,
+        row_weights: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, float, float, np.ndarray]:
+        n_eff = hess_acc.kish_n_eff()
+        use_oas = bool(oas_shrink) and not (mode is GptqMomentMode.CENTERED and has_bias)
+        if mode is GptqMomentMode.CENTERED and has_bias:
+            cov_raw = hess_acc.covariance()
+            _, mu = hess_acc.moments()
+            moment = centered_covariance(cov_raw, np.zeros_like(mu))
+            mu_for_oas: np.ndarray | None = None
+        else:
+            second_moment, mu = hess_acc.moments()
+            moment = 0.5 * (second_moment + second_moment.T)
+            mu_for_oas = mu
+
+        eff_rw = row_weights if jlens_weighting else None
+        w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(
+            w_f32,
+            moment,
+            group_rows=group_rows,
+            n_centroids=n_centroids,
+            damp_rel=damp_rel,
+            block_cols=block_cols,
+            actorder=actorder,
+            compute_rtn_baseline=compute_rtn_baseline,
+            mean=mu_for_oas,
+            n_eff=n_eff,
+            oas_shrink=use_oas,
+            row_weights=eff_rw,
+            balanced_lut=balanced_lut,
+        )
+        if not (np.all(np.isfinite(w_q)) and math.isfinite(mse_gptq)):
+            raise ValueError(f"{op_label}: solve_moment_gptq_w4 produced non-finite output or MSE")
+        if compute_rtn_baseline and not math.isfinite(mse_rtn):
+            raise ValueError(f"{op_label}: solve_moment_gptq_w4 produced non-finite RTN MSE")
+        return w_q, mse_gptq, mse_rtn, mu
+
     def _solve_op(
         op_name: str,
         w_mat: np.ndarray,
         b_mat: np.ndarray | None,
         hess_acc: StreamingHessian | None,
+        *,
+        row_weights: np.ndarray | None = None,
+        target_w_override: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None]:
         tier = op_tiers[op_name]
         w_f32 = np.asarray(w_mat, dtype=np.float32).reshape(w_mat.shape[0], -1)
@@ -671,32 +1131,19 @@ def run_sequential_cohere_gptq_w4(
 
         if hess_acc is None:
             raise RuntimeError(f"{op_name}: missing StreamingHessian for W4_LUT op")
-        if mode is GptqMomentMode.CENTERED and b_f32 is not None:
-            cov_raw = hess_acc.covariance()
-            _, mu = hess_acc.moments()
-            moment = centered_covariance(cov_raw, np.zeros_like(mu))
-        else:
-            second_moment, mu = hess_acc.moments()
-            moment = 0.5 * (second_moment + second_moment.T)
-        w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(
-            w_f32,
-            moment,
-            group_rows=group_rows,
-            n_centroids=n_centroids,
-            damp_rel=damp_rel,
-            block_cols=block_cols,
-            actorder=actorder,
-            compute_rtn_baseline=compute_rtn_baseline,
+        w_solve = w_f32 if target_w_override is None else np.asarray(target_w_override, dtype=np.float32)
+        w_q, mse_gptq, mse_rtn, mu = _solve_w4_matrix(
+            op_name,
+            w_solve,
+            hess_acc,
+            has_bias=(b_f32 is not None),
+            row_weights=row_weights,
         )
-        if not (np.all(np.isfinite(w_q)) and math.isfinite(mse_gptq)):
-            raise ValueError(f"{op_name}: solve_moment_gptq_w4 produced non-finite output or MSE")
-        if compute_rtn_baseline and not math.isfinite(mse_rtn):
-            raise ValueError(f"{op_name}: solve_moment_gptq_w4 produced non-finite RTN MSE")
         if not _is_pre_palettized_q4(w_q, group_size=group_rows, n_centroids=n_centroids):
             raise RuntimeError(f"{op_name}: GPTQ-W4 output exceeded {n_centroids} FP16 centroids per {group_rows} rows")
         w_q_f16 = np.ascontiguousarray(_checked_f16(w_q, f"{op_name}.weight"))
         w_q_f32 = w_q_f16.astype(np.float32)
-        b_prop: np.ndarray | None = (
+        b_prop = (
             None if b_f32 is None else _checked_f16(b_f32, f"{op_name}.bias").astype(np.float32)
         )
         if b_f32 is not None and bias_correction:
@@ -710,6 +1157,7 @@ def run_sequential_cohere_gptq_w4(
         op_rep: dict[str, float | int] = {
             "mse_gptq": float(mse_gptq),
             "tokens": int(hess_acc.n_tokens),
+            "kish_n_eff": round(float(hess_acc.kish_n_eff()), 2),
         }
         if compute_rtn_baseline:
             op_rep["mse_rtn"] = float(mse_rtn)
@@ -723,6 +1171,32 @@ def run_sequential_cohere_gptq_w4(
             y = y + b.astype(np.float32)[None, :]
         return y
 
+    def _attn_forward_ctx(
+        na: np.ndarray,
+        wqkv_mat: np.ndarray,
+        q_norm_w: np.ndarray,
+        k_norm_w: np.ndarray,
+        tag: str,
+    ) -> np.ndarray:
+        t_len = na.shape[0]
+        qkv = _checked_f16(_linear(na, wqkv_mat, None), f"{tag}_qkv").astype(np.float32)
+        q = qkv[:, : cfg.enc_hidden].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
+        k = (
+            qkv[:, cfg.enc_hidden : 2 * cfg.enc_hidden]
+            .reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
+            .transpose(1, 0, 2)
+        )
+        v = qkv[:, 2 * cfg.enc_hidden :].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
+        qh = _ane_rope_f16(cohere_ane_rmsnorm(q, q_norm_w, eps_f16=eps_f16, guarded=False), t_len)
+        kh = _ane_rope_f16(cohere_ane_rmsnorm(k, k_norm_w, eps_f16=eps_f16, guarded=False), t_len)
+        scores = (qh.astype(np.float64) * inv_sqrt_d) @ kh.astype(np.float64).transpose(0, 2, 1)
+        scores -= np.max(scores, axis=-1, keepdims=True)
+        exp_s = np.exp(scores)
+        probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True)
+        return _checked_f16(
+            (probs @ v.astype(np.float64)).transpose(1, 0, 2).reshape(t_len, cfg.enc_hidden), f"{tag}_ctx"
+        ).astype(np.float32)
+
     def _run_swiglu_subblock(l_idx: int, ff_tag: str, norm_key: str, ff_key: str) -> None:
         p = f"encoder.layers.{l_idx}."
         op_gu = f"l{l_idx}_{ff_tag}_gu"
@@ -735,88 +1209,340 @@ def run_sequential_cohere_gptq_w4(
         gu_b = np.concatenate(
             [weights[p + f"{ff_key}.gate_proj.bias"], weights[p + f"{ff_key}.up_proj.bias"]], axis=0
         )
-        hess_gu = StreamingHessian(cfg.enc_hidden) if op_tiers[op_gu] is PrecisionTier.W4_LUT else None
-        if hess_gu is not None:
-            for hc in h_clips:
-                hess_gu.update(cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded))
-        w_gu_q, b_gu_q = _solve_op(op_gu, gu_w, gu_b, hess_gu)
-        del hess_gu
-
         down_w = weights[p + f"{ff_key}.down_proj.weight"] * ff_down_weight_scale
         down_b = weights[p + f"{ff_key}.down_proj.bias"] * ff_res_scale
-        hess_down = StreamingHessian(cfg.enc_ffn) if op_tiers[op_down] is PrecisionTier.W4_LUT else None
-        if hess_down is not None:
-            for hc in h_clips:
-                n_in = cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded)
-                gu = _checked_f16(_linear(n_in, w_gu_q, b_gu_q), f"{op_gu}_out").astype(np.float32)
-                ug = _checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ug").astype(np.float32)
-                mid = _checked_f16(_silu_np(gu[:, : cfg.enc_ffn]) * ug, f"{op_down}_mid").astype(np.float32)
-                hess_down.update(mid)
-        w_down_q, b_down_q = _solve_op(op_down, down_w, down_b, hess_down)
-        del hess_down
+        gu_w_f16 = _checked_f16(gu_w, f"{op_gu}.weight").astype(np.float32)
+        gu_b_f16 = _checked_f16(gu_b, f"{op_gu}.bias").astype(np.float32)
+        down_w_f16 = _checked_f16(down_w, f"{op_down}.weight").astype(np.float32)
+        down_b_f16 = _checked_f16(down_b, f"{op_down}.bias").astype(np.float32)
 
-        for idx, hc in enumerate(h_clips):
-            n_in = cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded)
+        n_in_clips = [cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded) for hc in h_clips]
+        fw_clips = [
+            _inv_residual_frame_weights(hc, cw) if jlens_weighting else np.full(hc.shape[0], cw, dtype=np.float64)
+            for hc, cw in zip(h_clips, c_priors, strict=True)
+        ]
+
+        hess_gu = StreamingHessian(cfg.enc_hidden) if op_tiers[op_gu] is PrecisionTier.W4_LUT else None
+        rw_gu: np.ndarray | None = None
+        if hess_gu is not None:
+            down_col_e = np.sum((res_chan_w[:, None] ** 2) * (down_w.astype(np.float64) ** 2), axis=0)
+            gate_j_acc = np.zeros(cfg.enc_ffn, dtype=np.float64)
+            up_j_acc = np.zeros(cfg.enc_ffn, dtype=np.float64)
+            w_tot = 0.0
+            hess_gu.update_batch(n_in_clips, fw_clips)
+            for n_in, fw_arr in zip(n_in_clips, fw_clips, strict=True):
+                if jlens_weighting:
+                    gu_pre = _linear(n_in, gu_w_f16, gu_b_f16).astype(np.float64)
+                    g_pre = np.clip(gu_pre[:, : cfg.enc_ffn], -60.0, 60.0)
+                    u_pre = gu_pre[:, cfg.enc_ffn :] * float(inv_swiglu_gauge)
+                    sig_g = 1.0 / (1.0 + np.exp(-g_pre))
+                    silu_g = g_pre * sig_g
+                    dsilu_g = sig_g * (1.0 + g_pre * (1.0 - sig_g))
+                    gate_j_acc += fw_arr @ ((dsilu_g * u_pre) ** 2)
+                    up_j_acc += fw_arr @ ((silu_g * float(inv_swiglu_gauge)) ** 2)
+                    w_tot += float(np.sum(fw_arr))
+            if jlens_weighting and w_tot > 0.0:
+                rw_gate = _normalize_bounded_row_weights(np.sqrt((gate_j_acc / w_tot) * down_col_e))
+                rw_up = _normalize_bounded_row_weights(np.sqrt((up_j_acc / w_tot) * down_col_e))
+                rw_gu = np.concatenate([rw_gate, rw_up], axis=0)
+        w_gu_q, b_gu_q = _solve_op(op_gu, gu_w, gu_b, hess_gu, row_weights=rw_gu)
+        del hess_gu
+
+        mid_clips: list[np.ndarray] = []
+        hess_down = StreamingHessian(cfg.enc_ffn) if op_tiers[op_down] is PrecisionTier.W4_LUT else None
+        cross_rx = (
+            np.zeros((cfg.enc_hidden, cfg.enc_ffn), dtype=np.float64)
+            if (hess_down is not None and use_gptaq)
+            else None
+        )
+        cross_w_tot = 0.0
+        for idx, (n_in, fw_arr) in enumerate(zip(n_in_clips, fw_clips, strict=True)):
             gu = _checked_f16(_linear(n_in, w_gu_q, b_gu_q), f"{op_gu}_out").astype(np.float32)
             ug = _checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ug").astype(np.float32)
             mid = _checked_f16(_silu_np(gu[:, : cfg.enc_ffn]) * ug, f"{op_down}_mid").astype(np.float32)
+            mid_clips.append(mid)
+            if use_gptaq:
+                nt_in = cohere_ane_rmsnorm(h_teacher[idx], norm_w, eps_f16=eps_f16, guarded=guarded)
+                gu_t = _checked_f16(_linear(nt_in, gu_w_f16, gu_b_f16), f"{op_gu}_t").astype(np.float32)
+                ug_t = _checked_f16(gu_t[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ugt").astype(np.float32)
+                mid_t = _checked_f16(_silu_np(gu_t[:, : cfg.enc_ffn]) * ug_t, f"{op_down}_midt").astype(np.float32)
+                dy_t = _linear(mid_t, down_w_f16, down_b_f16).astype(np.float64)
+                if cross_rx is not None:
+                    dy_s0 = _linear(mid, down_w, down_b_f16).astype(np.float64)
+                    h_diff = h_teacher[idx].astype(np.float64) - h_clips[idx].astype(np.float64)
+                    res_err = (dy_t - dy_s0) + 0.20 * h_diff
+                    cross_rx += (res_err * fw_arr[:, None]).T @ mid.astype(np.float64)
+                    cross_w_tot += float(np.sum(fw_arr))
+                h_teacher[idx] = _checked_f16(
+                    h_teacher[idx].astype(np.float64) + dy_t, f"{op_down}_tres"
+                ).astype(np.float32)
+
+        if hess_down is not None:
+            hess_down.update_batch(mid_clips, fw_clips)
+        down_target = (
+            _apply_gptaq_teacher_shift(down_w, cross_rx / max(cross_w_tot, 1e-30), hess_down, alpha=gptaq_alpha)
+            if (hess_down is not None and cross_rx is not None and cross_w_tot > 0.0)
+            else None
+        )
+        w_down_q, b_down_q = _solve_op(
+            op_down, down_w, down_b, hess_down, row_weights=res_chan_w, target_w_override=down_target
+        )
+        del hess_down, n_in_clips
+
+        for idx, (hc, mid) in enumerate(zip(h_clips, mid_clips, strict=True)):
             h_next = hc.astype(np.float64) + _linear(mid, w_down_q, b_down_q).astype(np.float64)
             h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_{ff_tag}_res").astype(np.float32)
 
-    for l_idx in range(cfg.enc_layers):
+    for l_idx in range(l_lo, l_hi):
         if progress:
-            print(f"[cohere_coreml] GPTQ-W4 layer {l_idx:02d}/{cfg.enc_layers - 1} ...", flush=True)
+            print(f"[cohere_coreml] GPTQ-W4 layer {l_idx:02d}/{l_hi - 1} ...", flush=True)
         p = f"encoder.layers.{l_idx}."
 
         # 1. Macaron SwiGLU FFN 1
         _run_swiglu_subblock(l_idx, "ff1", "norm_feed_forward1.weight", "feed_forward1")
 
-        # 2. QK-RMSNorm + 1D RoPE Multi-Head Self-Attention
+        # 2. QK-RMSNorm + 1D RoPE Multi-Head Self-Attention (Split Softmax-Fisher H_Q, H_K, H_V)
         op_qkv = f"l{l_idx}_qkv"
         op_ao = f"l{l_idx}_att_out"
         norm_att_w = weights[p + "norm_self_att.weight"]
         w_q = weights[p + "self_attn.linear_q.weight"]
         w_k = weights[p + "self_attn.linear_k.weight"]
+        w_v = weights[p + "self_attn.linear_v.weight"]
         qk_lift = qk_subnormal_lift_scale(w_q, w_k)
-        qkv_w = np.concatenate([w_q * qk_lift, w_k * qk_lift, weights[p + "self_attn.linear_v.weight"]], axis=0)
-        hess_qkv = StreamingHessian(cfg.enc_hidden) if op_tiers[op_qkv] is PrecisionTier.W4_LUT else None
-        if hess_qkv is not None:
-            for hc in h_clips:
-                hess_qkv.update(cohere_ane_rmsnorm(hc, norm_att_w, eps_f16=eps_f16, guarded=guarded))
-        w_qkv_q, _ = _solve_op(op_qkv, qkv_w, None, hess_qkv)
-        del hess_qkv
-
+        wq_lifted = (w_q * qk_lift).astype(np.float32)
+        wk_lifted = (w_k * qk_lift).astype(np.float32)
+        wv_f32 = w_v.astype(np.float32)
+        qkv_w = np.concatenate([wq_lifted, wk_lifted, wv_f32], axis=0)
+        qkv_w_f16 = _checked_f16(qkv_w, f"{op_qkv}.weight").astype(np.float32)
         q_norm_w = weights[p + "self_attn.q_norm.weight"]
         k_norm_w = weights[p + "self_attn.k_norm.weight"]
-        ctx_clips: list[np.ndarray] = []
-        hess_ao = StreamingHessian(cfg.enc_hidden) if op_tiers[op_ao] is PrecisionTier.W4_LUT else None
-        for hc in h_clips:
-            na = cohere_ane_rmsnorm(hc, norm_att_w, eps_f16=eps_f16, guarded=guarded)
-            t_len = na.shape[0]
-            qkv = _checked_f16(_linear(na, w_qkv_q, None), f"{op_qkv}_out").astype(np.float32)
-            q = qkv[:, : cfg.enc_hidden].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
-            k = (
-                qkv[:, cfg.enc_hidden : 2 * cfg.enc_hidden]
-                .reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
-                .transpose(1, 0, 2)
-            )
-            v = qkv[:, 2 * cfg.enc_hidden :].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
-            qh = _ane_rope_f16(cohere_ane_rmsnorm(q, q_norm_w, eps_f16=eps_f16, guarded=False), t_len)
-            kh = _ane_rope_f16(cohere_ane_rmsnorm(k, k_norm_w, eps_f16=eps_f16, guarded=False), t_len)
-            scores = (qh.astype(np.float64) * inv_sqrt_d) @ kh.astype(np.float64).transpose(0, 2, 1)
-            scores -= np.max(scores, axis=-1, keepdims=True)
-            exp_s = np.exp(scores)
-            probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True)
-            ctx = _checked_f16(
-                (probs @ v.astype(np.float64)).transpose(1, 0, 2).reshape(t_len, cfg.enc_hidden), f"l{l_idx}_ctx"
-            ).astype(np.float32)
-            if hess_ao is not None:
-                hess_ao.update(ctx)
-            ctx_clips.append(ctx)
         ao_w = weights[p + "self_attn.linear_out.weight"] * att_res_scale
         ao_b = weights[p + "self_attn.linear_out.bias"] * att_res_scale
-        w_ao_q, b_ao_q = _solve_op(op_ao, ao_w, ao_b, hess_ao)
-        del hess_ao
+        ao_w_f16 = _checked_f16(ao_w, f"{op_ao}.weight").astype(np.float32)
+        ao_b_f16 = _checked_f16(ao_b, f"{op_ao}.bias").astype(np.float32)
+
+        na_clips = [cohere_ane_rmsnorm(hc, norm_att_w, eps_f16=eps_f16, guarded=guarded) for hc in h_clips]
+        fw_att_clips = [
+            _inv_residual_frame_weights(hc, cw) if jlens_weighting else np.full(hc.shape[0], cw, dtype=np.float64)
+            for hc, cw in zip(h_clips, c_priors, strict=True)
+        ]
+
+        if (
+            op_tiers[op_qkv] is PrecisionTier.W4_LUT
+            and jlens_weighting
+            and split_qkv_fisher
+            and (cfg.enc_hidden % group_rows == 0)
+        ):
+            wq_list: list[np.ndarray] = []
+            wk_list: list[np.ndarray] = []
+            wv_list: list[np.ndarray] = []
+            hess_q = StreamingHessian(cfg.enc_hidden)
+            hess_k = StreamingHessian(cfg.enc_hidden)
+            hess_v = StreamingHessian(cfg.enc_hidden)
+            q_head_curv = np.zeros(cfg.enc_heads, dtype=np.float64)
+            k_head_curv = np.zeros(cfg.enc_heads, dtype=np.float64)
+            w_q_tot = 0.0
+            w_k_tot = 0.0
+            wq64 = wq_lifted.astype(np.float64)
+            wk64 = wk_lifted.astype(np.float64)
+            for na, hc, cw in zip(na_clips, h_clips, c_priors, strict=True):
+                t_len = na.shape[0]
+                na64 = na.astype(np.float64)
+                psi = _inv_residual_frame_weights(hc, 1.0)
+                q_pre = (na64 @ wq64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
+                k_pre = (na64 @ wk64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
+                ms_q = np.mean(q_pre * q_pre, axis=-1) + eps_f16  # [T, H]
+                ms_k = np.mean(k_pre * k_pre, axis=-1) + eps_f16  # [T, H]
+
+                qh = _ane_rope_f16(
+                    cohere_ane_rmsnorm(q_pre.transpose(1, 0, 2), q_norm_w, eps_f16=eps_f16, guarded=False), t_len
+                ).astype(np.float64)
+                kh = _ane_rope_f16(
+                    cohere_ane_rmsnorm(k_pre.transpose(1, 0, 2), k_norm_w, eps_f16=eps_f16, guarded=False), t_len
+                ).astype(np.float64)
+                scores = (qh * inv_sqrt_d) @ kh.transpose(0, 2, 1)
+                scores -= np.max(scores, axis=-1, keepdims=True)
+                exp_s = np.exp(scores)
+                probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True)  # [H, T, T]
+
+                kn2 = np.mean(kh * kh, axis=-1)  # [H, T]
+                k_bar = probs @ kh  # [H, T, hd]
+                tau_q = np.maximum(1e-4, np.sum(probs * kn2[:, None, :], axis=-1) - np.mean(k_bar * k_bar, axis=-1))
+                fq_th = psi[:, None] * (tau_q.T / ms_q)  # [T, H]
+                fq_raw = np.mean(fq_th, axis=-1)
+                fq_med = max(float(np.median(fq_raw)), 1e-12)
+                wq_frames = float(cw) * np.clip(fq_raw / fq_med, 0.15, 6.0)
+                wq_list.append(wq_frames)
+                q_head_curv += np.sum(fq_th, axis=0) * float(cw)
+                w_q_tot += float(t_len) * float(cw)
+
+                qn2 = np.mean(qh * qh, axis=-1)  # [H, T]
+                p_var = probs * (1.0 - probs)  # [H, T, T]
+                q_sens = qn2 * psi[None, :]  # [H, T]
+                sk_hu = (q_sens[:, None, :] @ p_var)[:, 0, :]  # [H, T] BLAS GEMV instead of einsum
+                fk_uh = np.maximum(sk_hu.T, 1e-6) / ms_k  # [T, H]
+                fk_raw = np.mean(fk_uh, axis=-1)
+                fk_med = max(float(np.median(fk_raw)), 1e-12)
+                wk_frames = float(cw) * np.clip(fk_raw / fk_med, 1e-4, 8.0)
+                wk_list.append(wk_frames)
+                k_head_curv += np.sum(fk_uh, axis=0) * float(cw)
+                w_k_tot += float(t_len) * float(cw)
+
+                p_sq = probs * probs
+                fv_hu = np.sum(psi[None, :, None] * p_sq, axis=1)  # [H, T]
+                fv_raw = np.maximum(np.mean(fv_hu, axis=0), 1e-5)
+                fv_med = max(float(np.median(fv_raw)), 1e-12)
+                wv_frames = float(cw) * np.clip(fv_raw / fv_med, 0.20, 8.0)
+                wv_list.append(wv_frames)
+
+            hess_q.update_batch(na_clips, wq_list)
+            hess_k.update_batch(na_clips, wk_list)
+            hess_v.update_batch(na_clips, wv_list)
+
+            qn_abs = np.abs(q_norm_w.astype(np.float64))
+            kn_abs = np.abs(k_norm_w.astype(np.float64))
+            rw_q = _normalize_bounded_row_weights(
+                (np.sqrt(q_head_curv / max(w_q_tot, 1e-12))[:, None] * qn_abs[None, :]).reshape(cfg.enc_hidden)
+            )
+            rw_k = _normalize_bounded_row_weights(
+                (np.sqrt(k_head_curv / max(w_k_tot, 1e-12))[:, None] * kn_abs[None, :]).reshape(cfg.enc_hidden)
+            )
+            rw_v = _normalize_bounded_row_weights(
+                np.sqrt(np.sum((res_chan_w[:, None] ** 2) * (ao_w.astype(np.float64) ** 2), axis=0))
+            )
+
+            wq_q, mse_gq, mse_rq, _ = _solve_w4_matrix(
+                f"{op_qkv}.q", wq_lifted, hess_q, has_bias=False, row_weights=rw_q
+            )
+            if wk_obc:
+                wk_q, mse_gk, mse_rk, _ = _solve_w4_matrix(
+                    f"{op_qkv}.k", wk_lifted, hess_k, has_bias=False, row_weights=rw_k
+                )
+            else:
+                from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
+
+                sm_k, _ = hess_k.moments()
+                sm_k = 0.5 * (sm_k + sm_k.T)
+                wk64_mat = wk_lifted.astype(np.float64)
+                n_grp_k = cfg.enc_hidden // group_rows
+                if wk_use_col_weights:
+                    dk_diag = np.maximum(np.diag(sm_k), 0.0)
+                    dk_max = float(np.max(dk_diag)) if dk_diag.size else 0.0
+                    cw_k = np.maximum(dk_diag / dk_max, 1e-12) if dk_max > 0.0 else np.ones(cfg.enc_hidden)
+                    rw_k_2d = rw_k.reshape(n_grp_k, group_rows) if jlens_weighting else None
+                else:
+                    cw_k = np.ones(cfg.enc_hidden, dtype=np.float64)
+                    rw_k_2d = None
+                c_wk = batched_greedy_d2_kmeans_1d_fp16(
+                    wk64_mat.reshape(n_grp_k, group_rows, cfg.enc_hidden),
+                    cw_k,
+                    row_weights=rw_k_2d,
+                    n_centroids=n_centroids,
+                )
+                wk_q64 = _quantize_groups_to_sorted_lut(wk64_mat, c_wk, group_rows)
+                wk_q = wk_q64.astype(np.float16).astype(np.float32)
+                diff_gk = wk64_mat - wk_q.astype(np.float64)
+                mse_gk = float(max(0.0, np.sum((diff_gk @ sm_k) * diff_gk) / float(cfg.enc_hidden)))
+                if compute_rtn_baseline:
+                    c_rk = batched_greedy_d2_kmeans_1d_fp16(
+                        wk64_mat.reshape(n_grp_k, group_rows, cfg.enc_hidden),
+                        np.ones(cfg.enc_hidden, dtype=np.float64),
+                        n_centroids=n_centroids,
+                    )
+                    diff_rk = wk64_mat - _quantize_groups_to_sorted_lut(wk64_mat, c_rk, group_rows)
+                    mse_rk = float(max(0.0, np.sum((diff_rk @ sm_k) * diff_rk) / float(cfg.enc_hidden)))
+                else:
+                    mse_rk = float("nan")
+            wv_q, mse_gv, mse_rv, _ = _solve_w4_matrix(
+                f"{op_qkv}.v", wv_f32, hess_v, has_bias=False, row_weights=rw_v
+            )
+            w_qkv_raw = np.concatenate([wq_q, wk_q, wv_q], axis=0)
+            if not _is_pre_palettized_q4(w_qkv_raw, group_size=group_rows, n_centroids=n_centroids):
+                raise RuntimeError(f"{op_qkv}: split QKV GPTQ-W4 exceeded {n_centroids} FP16 centroids")
+            w_qkv_f16 = np.ascontiguousarray(_checked_f16(w_qkv_raw, f"{op_qkv}.weight"))
+            override_linear_ops[op_qkv] = w_qkv_f16
+            w_qkv_q = w_qkv_f16.astype(np.float32)
+            mse_gptq_avg = float((mse_gq + mse_gk + mse_gv) / 3.0)
+            op_rep_qkv: dict[str, float | int] = {
+                "mse_gptq": mse_gptq_avg,
+                "tokens": int(hess_q.n_tokens),
+                "kish_n_eff": round(float(min(hess_q.kish_n_eff(), hess_k.kish_n_eff(), hess_v.kish_n_eff())), 2),
+            }
+            if compute_rtn_baseline:
+                mse_rtn_avg = float((mse_rq + mse_rk + mse_rv) / 3.0)
+                op_rep_qkv["mse_rtn"] = mse_rtn_avg
+                op_rep_qkv["mse_ratio"] = float(mse_gptq_avg / max(mse_rtn_avg, 1e-30))
+            op_reports[op_qkv] = op_rep_qkv
+            del hess_q, hess_k, hess_v
+        else:
+            hess_qkv = StreamingHessian(cfg.enc_hidden) if op_tiers[op_qkv] is PrecisionTier.W4_LUT else None
+            rw_qkv: np.ndarray | None = None
+            if hess_qkv is not None:
+                hess_qkv.update_batch(na_clips, fw_att_clips)
+                if jlens_weighting:
+                    inv_ms_q_acc = np.zeros(cfg.enc_heads, dtype=np.float64)
+                    inv_ms_k_acc = np.zeros(cfg.enc_heads, dtype=np.float64)
+                    w_tot_qkv = 0.0
+                    wq64 = wq_lifted.astype(np.float64)
+                    wk64 = wk_lifted.astype(np.float64)
+                    for na, fw_arr in zip(na_clips, fw_att_clips, strict=True):
+                        t_len = na.shape[0]
+                        na64 = na.astype(np.float64)
+                        qp = (na64 @ wq64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
+                        kp = (na64 @ wk64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
+                        inv_ms_q_acc += fw_arr @ (1.0 / (np.mean(qp * qp, axis=-1) + eps_f16))
+                        inv_ms_k_acc += fw_arr @ (1.0 / (np.mean(kp * kp, axis=-1) + eps_f16))
+                        w_tot_qkv += float(np.sum(fw_arr))
+                    if w_tot_qkv > 0.0:
+                        qn_abs = np.abs(q_norm_w.astype(np.float64))
+                        kn_abs = np.abs(k_norm_w.astype(np.float64))
+                        rw_q = _normalize_bounded_row_weights(
+                            (np.sqrt(inv_ms_q_acc / w_tot_qkv)[:, None] * qn_abs[None, :]).reshape(cfg.enc_hidden)
+                        )
+                        rw_k = _normalize_bounded_row_weights(
+                            (np.sqrt(inv_ms_k_acc / w_tot_qkv)[:, None] * kn_abs[None, :]).reshape(cfg.enc_hidden)
+                        )
+                        rw_v = _normalize_bounded_row_weights(
+                            np.sqrt(np.sum((res_chan_w[:, None] ** 2) * (ao_w.astype(np.float64) ** 2), axis=0))
+                        )
+                        rw_qkv = np.concatenate([rw_q, rw_k, rw_v], axis=0)
+            w_qkv_q, _ = _solve_op(op_qkv, qkv_w, None, hess_qkv, row_weights=rw_qkv)
+            del hess_qkv
+
+        ctx_clips: list[np.ndarray] = []
+        hess_ao = StreamingHessian(cfg.enc_hidden) if op_tiers[op_ao] is PrecisionTier.W4_LUT else None
+        cross_ao = (
+            np.zeros((cfg.enc_hidden, cfg.enc_hidden), dtype=np.float64)
+            if (hess_ao is not None and use_gptaq)
+            else None
+        )
+        cross_ao_wtot = 0.0
+        for idx, (na, fw_arr) in enumerate(zip(na_clips, fw_att_clips, strict=True)):
+            ctx = _attn_forward_ctx(na, w_qkv_q, q_norm_w, k_norm_w, f"l{l_idx}")
+            ctx_clips.append(ctx)
+            if use_gptaq:
+                na_t = cohere_ane_rmsnorm(h_teacher[idx], norm_att_w, eps_f16=eps_f16, guarded=guarded)
+                ctx_t = _attn_forward_ctx(na_t, qkv_w_f16, q_norm_w, k_norm_w, f"l{l_idx}_t")
+                dy_t = _linear(ctx_t, ao_w_f16, ao_b_f16).astype(np.float64)
+                if cross_ao is not None:
+                    dy_s0 = _linear(ctx, ao_w, ao_b_f16).astype(np.float64)
+                    h_diff = h_teacher[idx].astype(np.float64) - h_clips[idx].astype(np.float64)
+                    res_err = (dy_t - dy_s0) + 0.20 * h_diff
+                    cross_ao += (res_err * fw_arr[:, None]).T @ ctx.astype(np.float64)
+                    cross_ao_wtot += float(np.sum(fw_arr))
+                h_teacher[idx] = _checked_f16(
+                    h_teacher[idx].astype(np.float64) + dy_t, f"l{l_idx}_att_tres"
+                ).astype(np.float32)
+
+        if hess_ao is not None:
+            hess_ao.update_batch(ctx_clips, fw_att_clips)
+        ao_target = (
+            _apply_gptaq_teacher_shift(ao_w, cross_ao / max(cross_ao_wtot, 1e-30), hess_ao, alpha=gptaq_alpha)
+            if (hess_ao is not None and cross_ao is not None and cross_ao_wtot > 0.0)
+            else None
+        )
+        w_ao_q, b_ao_q = _solve_op(op_ao, ao_w, ao_b, hess_ao, row_weights=res_chan_w, target_w_override=ao_target)
+        del hess_ao, na_clips
         for idx, (hc, ctx) in enumerate(zip(h_clips, ctx_clips, strict=True)):
             h_next = hc.astype(np.float64) + _linear(ctx, w_ao_q, b_ao_q).astype(np.float64)
             h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_att_res").astype(np.float32)
@@ -828,13 +1554,8 @@ def run_sequential_cohere_gptq_w4(
         norm_conv_w = weights[p + "norm_conv.weight"]
         pw1_w = weights[p + "conv.pointwise_conv1.weight"].reshape(2 * cfg.enc_hidden, cfg.enc_hidden)
         pw1_b = weights[p + "conv.pointwise_conv1.bias"]
-        hess_pw1 = StreamingHessian(cfg.enc_hidden) if op_tiers[op_pw1] is PrecisionTier.W4_LUT else None
-        if hess_pw1 is not None:
-            for hc in h_clips:
-                hess_pw1.update(cohere_ane_rmsnorm(hc, norm_conv_w, eps_f16=eps_f16, guarded=guarded))
-        w_pw1_q, b_pw1_q = _solve_op(op_pw1, pw1_w, pw1_b, hess_pw1)
-        del hess_pw1
-
+        pw1_w_f16 = _checked_f16(pw1_w, f"{op_pw1}.weight").astype(np.float32)
+        pw1_b_f16 = _checked_f16(pw1_b, f"{op_pw1}.bias").astype(np.float32)
         dw_w, dw_b = fold_depthwise_bn(
             weights[p + "conv.depthwise_conv.weight"],
             weights.get(p + "conv.depthwise_conv.bias"),
@@ -849,31 +1570,105 @@ def run_sequential_cohere_gptq_w4(
             raise ValueError(f"l{l_idx}_dw weight/bias overflowed FP16")
         dw_w64 = dw_w_f16.astype(np.float64)
         dw_b64 = dw_b_f16.astype(np.float64)
-        k_sz = cfg.conv_kernel
-        pad = k_sz // 2
-        z_clips: list[np.ndarray] = []
-        hess_pw2 = StreamingHessian(cfg.enc_hidden) if op_tiers[op_pw2] is PrecisionTier.W4_LUT else None
-        for hc in h_clips:
-            nc = cohere_ane_rmsnorm(hc, norm_conv_w, eps_f16=eps_f16, guarded=guarded)
-            pw1_out = _checked_f16(_linear(nc, w_pw1_q, b_pw1_q), f"{op_pw1}_out").astype(np.float32)
-            glu = _checked_f16(
-                pw1_out[:, : cfg.enc_hidden].astype(np.float64) * _sigmoid_np(pw1_out[:, cfg.enc_hidden :]),
-                f"l{l_idx}_glu",
-            ).astype(np.float64)
-            padded = np.pad(glu, ((pad, pad), (0, 0)), mode="constant")
-            t_len = nc.shape[0]
-            dw_out = np.broadcast_to(dw_b64[None, :], (t_len, cfg.enc_hidden)).copy()
-            for tap in range(k_sz):
-                dw_out += padded[tap : tap + t_len] * dw_w64[:, 0, tap][None, :]
-            dw_f16 = _checked_f16(dw_out, f"l{l_idx}_dw_out").astype(np.float32)
-            z_act = _checked_f16(_silu_np(dw_f16) * inv_pw2_gauge, f"{op_pw2}_in").astype(np.float32)
-            if hess_pw2 is not None:
-                hess_pw2.update(z_act)
-            z_clips.append(z_act)
         pw2_w = weights[p + "conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden) * pw2_weight_scale
         pw2_b = weights[p + "conv.pointwise_conv2.bias"] * conv_res_scale
-        w_pw2_q, b_pw2_q = _solve_op(op_pw2, pw2_w, pw2_b, hess_pw2)
-        del hess_pw2
+        pw2_w_f16 = _checked_f16(pw2_w, f"{op_pw2}.weight").astype(np.float32)
+        pw2_b_f16 = _checked_f16(pw2_b, f"{op_pw2}.bias").astype(np.float32)
+
+        nc_clips = [cohere_ane_rmsnorm(hc, norm_conv_w, eps_f16=eps_f16, guarded=guarded) for hc in h_clips]
+        fw_conv_clips = [
+            _inv_residual_frame_weights(hc, cw) if jlens_weighting else np.full(hc.shape[0], cw, dtype=np.float64)
+            for hc, cw in zip(h_clips, c_priors, strict=True)
+        ]
+
+        hess_pw1 = StreamingHessian(cfg.enc_hidden) if op_tiers[op_pw1] is PrecisionTier.W4_LUT else None
+        rw_pw1: np.ndarray | None = None
+        if hess_pw1 is not None:
+            dw_energy = np.sum(dw_w64[:, 0, :] ** 2, axis=-1)
+            pw2_col_e = np.sum((res_chan_w[:, None] ** 2) * (pw2_w.astype(np.float64) ** 2), axis=0)
+            chan_e = dw_energy * pw2_col_e
+            glu_a_acc = np.zeros(cfg.enc_hidden, dtype=np.float64)
+            glu_b_acc = np.zeros(cfg.enc_hidden, dtype=np.float64)
+            w_tot_pw1 = 0.0
+            hess_pw1.update_batch(nc_clips, fw_conv_clips)
+            for nc, fw_arr in zip(nc_clips, fw_conv_clips, strict=True):
+                if jlens_weighting:
+                    pw1_pre = _linear(nc, pw1_w_f16, pw1_b_f16).astype(np.float64)
+                    a_pre = pw1_pre[:, : cfg.enc_hidden]
+                    sig_b = 1.0 / (1.0 + np.exp(-np.clip(pw1_pre[:, cfg.enc_hidden :], -60.0, 60.0)))
+                    glu_a_acc += fw_arr @ (sig_b * sig_b)
+                    glu_b_acc += fw_arr @ ((a_pre * sig_b * (1.0 - sig_b)) ** 2)
+                    w_tot_pw1 += float(np.sum(fw_arr))
+            if jlens_weighting and w_tot_pw1 > 0.0:
+                rw_a = _normalize_bounded_row_weights(np.sqrt((glu_a_acc / w_tot_pw1) * chan_e))
+                rw_b = _normalize_bounded_row_weights(np.sqrt((glu_b_acc / w_tot_pw1) * chan_e))
+                rw_pw1 = np.concatenate([rw_a, rw_b], axis=0)
+        w_pw1_q, b_pw1_q = _solve_op(op_pw1, pw1_w, pw1_b, hess_pw1, row_weights=rw_pw1)
+        del hess_pw1
+
+        k_sz = cfg.conv_kernel
+        pad = k_sz // 2
+
+        def _conv_mid_forward(
+            nc_in: np.ndarray,
+            w1: np.ndarray,
+            b1: np.ndarray | None,
+            tag: str,
+            *,
+            _pad: int = pad,
+            _k_sz: int = k_sz,
+            _dw_w64: np.ndarray = dw_w64,
+            _dw_b64: np.ndarray = dw_b64,
+        ) -> np.ndarray:
+            pw1_out = _checked_f16(_linear(nc_in, w1, b1), f"{tag}_pw1").astype(np.float32)
+            glu = _checked_f16(
+                pw1_out[:, : cfg.enc_hidden].astype(np.float64) * _sigmoid_np(pw1_out[:, cfg.enc_hidden :]),
+                f"{tag}_glu",
+            ).astype(np.float64)
+            padded = np.pad(glu, ((_pad, _pad), (0, 0)), mode="constant")
+            t_len = nc_in.shape[0]
+            dw_out = np.broadcast_to(_dw_b64[None, :], (t_len, cfg.enc_hidden)).copy()
+            for tap in range(_k_sz):
+                dw_out += padded[tap : tap + t_len] * _dw_w64[:, 0, tap][None, :]
+            dw_f16 = _checked_f16(dw_out, f"{tag}_dw").astype(np.float32)
+            return _checked_f16(_silu_np(dw_f16) * inv_pw2_gauge, f"{tag}_z").astype(np.float32)
+
+        z_clips: list[np.ndarray] = []
+        hess_pw2 = StreamingHessian(cfg.enc_hidden) if op_tiers[op_pw2] is PrecisionTier.W4_LUT else None
+        cross_pw2 = (
+            np.zeros((cfg.enc_hidden, cfg.enc_hidden), dtype=np.float64)
+            if (hess_pw2 is not None and use_gptaq)
+            else None
+        )
+        cross_pw2_wtot = 0.0
+        for idx, (nc, fw_arr) in enumerate(zip(nc_clips, fw_conv_clips, strict=True)):
+            z_act = _conv_mid_forward(nc, w_pw1_q, b_pw1_q, f"l{l_idx}")
+            z_clips.append(z_act)
+            if use_gptaq:
+                nc_t = cohere_ane_rmsnorm(h_teacher[idx], norm_conv_w, eps_f16=eps_f16, guarded=guarded)
+                z_t = _conv_mid_forward(nc_t, pw1_w_f16, pw1_b_f16, f"l{l_idx}_t")
+                dy_t = _linear(z_t, pw2_w_f16, pw2_b_f16).astype(np.float64)
+                if cross_pw2 is not None:
+                    dy_s0 = _linear(z_act, pw2_w, pw2_b_f16).astype(np.float64)
+                    h_diff = h_teacher[idx].astype(np.float64) - h_clips[idx].astype(np.float64)
+                    res_err = (dy_t - dy_s0) + 0.20 * h_diff
+                    cross_pw2 += (res_err * fw_arr[:, None]).T @ z_act.astype(np.float64)
+                    cross_pw2_wtot += float(np.sum(fw_arr))
+                h_teacher[idx] = _checked_f16(
+                    h_teacher[idx].astype(np.float64) + dy_t, f"l{l_idx}_conv_tres"
+                ).astype(np.float32)
+
+        if hess_pw2 is not None:
+            hess_pw2.update_batch(z_clips, fw_conv_clips)
+        pw2_target = (
+            _apply_gptaq_teacher_shift(pw2_w, cross_pw2 / max(cross_pw2_wtot, 1e-30), hess_pw2, alpha=gptaq_alpha)
+            if (hess_pw2 is not None and cross_pw2 is not None and cross_pw2_wtot > 0.0)
+            else None
+        )
+        w_pw2_q, b_pw2_q = _solve_op(
+            op_pw2, pw2_w, pw2_b, hess_pw2, row_weights=res_chan_w, target_w_override=pw2_target
+        )
+        del hess_pw2, nc_clips
         for idx, (hc, z_act) in enumerate(zip(h_clips, z_clips, strict=True)):
             h_next = hc.astype(np.float64) + _linear(z_act, w_pw2_q, b_pw2_q).astype(np.float64)
             h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_conv_res").astype(np.float32)
@@ -898,6 +1693,10 @@ def run_sequential_cohere_gptq_w4(
         "actorder": bool(actorder),
         "moment_mode": mode.value,
         "bias_correction": bool(bias_correction),
+        "oas_shrink": bool(oas_shrink),
+        "jlens_weighting": bool(jlens_weighting),
+        "gptaq_alpha": float(gptaq_alpha) if use_gptaq else 0.0,
+        "balanced_lut": bool(balanced_lut),
         "used_peak_guard": guarded,
         "res_scale": float(res_scale),
         "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
@@ -1597,13 +2396,13 @@ def export_cpu_head_and_vocab(
     cpu_tensors["sub.dw1.w"] = np.ascontiguousarray(weights[p_sub + "conv.2.weight"].astype(np.float32))
     cpu_tensors["sub.dw1.b"] = np.ascontiguousarray(weights[p_sub + "conv.2.bias"].astype(np.float32))
     cpu_tensors["sub.pw1.w"] = np.ascontiguousarray(
-        weights[p_sub + "conv.3.weight"].reshape(256, 256).astype(np.float16)
+        weights[p_sub + "conv.3.weight"].reshape(weights[p_sub + "conv.3.weight"].shape[0], -1).astype(np.float16)
     )
     cpu_tensors["sub.pw1.b"] = np.ascontiguousarray(weights[p_sub + "conv.3.bias"].astype(np.float32))
     cpu_tensors["sub.dw2.w"] = np.ascontiguousarray(weights[p_sub + "conv.5.weight"].astype(np.float32))
     cpu_tensors["sub.dw2.b"] = np.ascontiguousarray(weights[p_sub + "conv.5.bias"].astype(np.float32))
     cpu_tensors["sub.pw2.w"] = np.ascontiguousarray(
-        weights[p_sub + "conv.6.weight"].reshape(256, 256).astype(np.float16)
+        weights[p_sub + "conv.6.weight"].reshape(weights[p_sub + "conv.6.weight"].shape[0], -1).astype(np.float16)
     )
     cpu_tensors["sub.pw2.b"] = np.ascontiguousarray(weights[p_sub + "conv.6.bias"].astype(np.float32))
     cpu_tensors["sub.out.w"] = np.ascontiguousarray((weights[p_sub + "out.weight"] * res_scale).astype(np.float16))
@@ -1721,6 +2520,252 @@ def export_cpu_head_and_vocab(
     return vocab_payload, vitality
 
 
+def _map_hf_decoder_key_to_cpu_head_keys(hf_key: str, cfg: CohereConfig) -> tuple[str, ...]:
+    prefix = "transf_decoder._decoder."
+    if not hf_key.startswith(prefix):
+        raise ValueError(
+            f"weight_edit_manifest.json modifies non-decoder tensor {hf_key!r}; "
+            "cannot reconcile against unedited stock encoder export"
+        )
+    sub = hf_key[len(prefix) :]
+    if sub == "embedding.token_embedding.weight":
+        return ("dec.lm_head.q", "dec.lm_head.scale", "dec.embed_special.vecs")
+    if sub == "final_norm.weight":
+        return ("dec.final_norm",)
+    if sub == "encoder_bridge.weight":
+        return tuple(
+            k for i in range(cfg.dec_layers) for k in (f"dec.{i}.cross.kv.q", f"dec.{i}.cross.kv.scale")
+        )
+    parts = sub.split(".")
+    if len(parts) >= 4 and parts[0] == "layers" and parts[1].isdigit():
+        li = int(parts[1])
+        if not (0 <= li < cfg.dec_layers):
+            raise ValueError(f"Decoder layer index {li} out of range [0, {cfg.dec_layers}) in {hf_key!r}")
+        tail = ".".join(parts[2:])
+        table: dict[str, tuple[str, ...]] = {
+            "self_norm.weight": (f"dec.{li}.self_norm",),
+            "self_attention.q_proj.weight": (f"dec.{li}.self.qkv.q", f"dec.{li}.self.qkv.scale"),
+            "self_attention.k_proj.weight": (f"dec.{li}.self.qkv.q", f"dec.{li}.self.qkv.scale"),
+            "self_attention.v_proj.weight": (f"dec.{li}.self.qkv.q", f"dec.{li}.self.qkv.scale"),
+            "self_attention.o_proj.weight": (f"dec.{li}.self.o.q", f"dec.{li}.self.o.scale"),
+            "self_attention.q_norm.weight": (f"dec.{li}.self.qn",),
+            "self_attention.k_norm.weight": (f"dec.{li}.self.kn",),
+            "cross_norm.weight": (f"dec.{li}.cross_norm",),
+            "cross_attention.q_proj.weight": (f"dec.{li}.cross.q.q", f"dec.{li}.cross.q.scale"),
+            "cross_attention.k_proj.weight": (f"dec.{li}.cross.kv.q", f"dec.{li}.cross.kv.scale"),
+            "cross_attention.v_proj.weight": (f"dec.{li}.cross.kv.q", f"dec.{li}.cross.kv.scale"),
+            "cross_attention.o_proj.weight": (f"dec.{li}.cross.o.q", f"dec.{li}.cross.o.scale"),
+            "cross_attention.q_norm.weight": (f"dec.{li}.cross.qn",),
+            "cross_attention.k_norm.weight": (f"dec.{li}.cross.kn",),
+            "ffn_norm.weight": (f"dec.{li}.ffn_norm",),
+            "ffn.gate_proj.weight": (f"dec.{li}.ffn.gu.q", f"dec.{li}.ffn.gu.scale"),
+            "ffn.up_proj.weight": (f"dec.{li}.ffn.gu.q", f"dec.{li}.ffn.gu.scale"),
+            "ffn.down_proj.weight": (f"dec.{li}.ffn.down.q", f"dec.{li}.ffn.down.scale"),
+        }
+        if tail in table:
+            return table[tail]
+    raise ValueError(f"Unsupported decoder tensor {hf_key!r} in weight_edit_manifest.json")
+
+
+def _verify_and_extract_derived_head_deltas(
+    stock_head_path: Path,
+    cand_head_bytes: bytes,
+    *,
+    cfg: CohereConfig,
+    vocab_payload: Mapping[str, object],
+    stock_weights: Mapping[str, np.ndarray],
+    stock_sha256: str,
+    stage: str,
+    edited_tensors: Mapping[str, object],
+    allowed_diff_keys: frozenset[str],
+) -> dict[str, np.ndarray]:
+    """Verifies candidate derived cpu_head.safetensors byte-for-byte against stock on all unedited keys."""
+    from safetensors import safe_open
+
+    from ane_weights.cohere.pipeline import _audit_cohere_cpu_head_v2
+
+    with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as tf:
+        tf.write(cand_head_bytes)
+        tmp_cand = Path(tf.name)
+    try:
+        cand_hdr, cand_off = read_safetensors_header(tmp_cand)
+        raw_meta = cand_hdr.get("__metadata__")
+        c_meta = {str(k): str(v) for k, v in raw_meta.items()} if isinstance(raw_meta, dict) else {}
+        if (
+            c_meta.get(DERIVED_META_KEY) != "1"
+            or c_meta.get(SOURCE_SHA_META_KEY) != stock_sha256
+            or c_meta.get(STAGE_META_KEY) != stage
+        ):
+            raise ValueError(f"Candidate cpu_head provenance mismatch: {c_meta}")
+
+        control_ids = vocab_payload["control_ids"]
+        pieces = vocab_payload["pieces"]
+        assert isinstance(control_ids, Mapping) and isinstance(pieces, Sequence)
+        _audit_cohere_cpu_head_v2(tmp_cand, cfg, control_ids, pieces)
+
+        stock_hdr, stock_off = read_safetensors_header(stock_head_path)
+        stock_bytes = stock_head_path.read_bytes()
+        expected_keys = expected_cpu_head_v2_keys(cfg)
+        for key in sorted(expected_keys):
+            s_info = stock_hdr[key]
+            c_info = cand_hdr[key]
+            if s_info["dtype"] != c_info["dtype"] or s_info["shape"] != c_info["shape"]:
+                raise ValueError(f"Derived cpu_head tensor {key!r} dtype/shape mismatch vs stock")
+            s_s, s_e = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
+            c_s, c_e = int(c_info["data_offsets"][0]), int(c_info["data_offsets"][1])
+            s_slice = memoryview(stock_bytes)[stock_off + s_s : stock_off + s_e]
+            c_slice = memoryview(cand_head_bytes)[cand_off + c_s : cand_off + c_e]
+            if key not in allowed_diff_keys and s_slice != c_slice:
+                raise ValueError(f"Derived cpu_head modified undeclared tensor {key!r} outside manifest {stage!r}")
+
+        deltas: dict[str, np.ndarray] = {}
+        with (
+            safe_open(str(tmp_cand), framework="numpy") as c_sf,
+            safe_open(str(stock_head_path), framework="numpy") as s_sf,
+        ):
+            for hf_key, t_stat in edited_tensors.items():
+                mapped = _map_hf_decoder_key_to_cpu_head_keys(hf_key, cfg)
+                req_norm = (
+                    float(t_stat.get("applied_delta_frob_norm", 0.0))
+                    if isinstance(t_stat, Mapping)
+                    else 0.0
+                )
+                if req_norm > 0.0:
+                    if all(np.array_equal(c_sf.get_tensor(mk), s_sf.get_tensor(mk)) for mk in mapped):
+                        raise ValueError(
+                            f"Derived cpu_head carries stage {stage!r} metadata but tensor {hf_key!r} is unedited stock"
+                        )
+                if len(mapped) == 2 and mapped[0].endswith(".q") and mapped[1].endswith(".scale"):
+                    base_name = mapped[0][:-2]
+                    if base_name.endswith((".ffn.down", ".self.o", ".cross.o", ".cross.q")):
+                        mq = c_sf.get_tensor(mapped[0]).astype(np.float32)
+                        ms = c_sf.get_tensor(mapped[1]).astype(np.float32)
+                        w_deq = mq * ms[:, None]
+                        w_stk = np.asarray(stock_weights[hf_key], dtype=np.float32)
+                        if w_deq.shape == w_stk.shape:
+                            deltas[hf_key] = w_deq - w_stk
+        return deltas
+    finally:
+        if tmp_cand.exists():
+            tmp_cand.unlink()
+
+
+def reconcile_derived_cpu_head(
+    model_dir: Path,
+    out_dir: Path,
+    *,
+    stock_path: Path,
+    stock_weights: Mapping[str, np.ndarray],
+    cfg: CohereConfig,
+    vocab_payload: Mapping[str, object],
+    pre_existing_heads: Sequence[tuple[str, bytes]],
+    ignore_manifest: bool = False,
+) -> tuple[dict[str, object], dict[str, np.ndarray]]:
+    """Fail-closed authoritative reconciliation of cpu_head.safetensors against weight_edit_manifest.json."""
+    manifest_path = model_dir / "weight_edit_manifest.json"
+    if ignore_manifest or not manifest_path.is_file():
+        return {"reconciled": False, "source": "stock"}, {}
+
+    raw_man = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_man, dict):
+        raise ValueError(f"{manifest_path}: expected JSON object")
+    stock_sha = sha256_file(stock_path)
+    man_src_sha = str(raw_man.get("source_sha256", "")).strip()
+    if man_src_sha != stock_sha:
+        raise ValueError(
+            f"{manifest_path}: source_sha256 {man_src_sha!r} != stock checkpoint sha256 {stock_sha!r}"
+        )
+    stage = str(raw_man.get("stage", "")).strip()
+    if not stage:
+        raise ValueError(f"{manifest_path}: missing non-empty stage name")
+    tensors = raw_man.get("tensors")
+    if not isinstance(tensors, Mapping):
+        raise ValueError(f"{manifest_path}: missing 'tensors' mapping")
+    if not tensors:
+        return {"reconciled": False, "source": "manifest_empty", "stage": stage}, {}
+
+    allowed_diff: set[str] = set()
+    for hf_key in tensors:
+        allowed_diff.update(_map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg))
+    allowed_diff_fz = frozenset(allowed_diff)
+
+    ckpt_candidates: list[Path] = [model_dir / "model.safetensors"]
+    out_ckpt_raw = raw_man.get("output_checkpoint")
+    if isinstance(out_ckpt_raw, str) and out_ckpt_raw.strip():
+        ckpt_candidates.append(Path(out_ckpt_raw))
+    expected_out_sha = str(raw_man.get("output_sha256", "")).strip()
+    for cand_ckpt in ckpt_candidates:
+        if not cand_ckpt.is_file():
+            continue
+        c_hdr, _ = read_safetensors_header(cand_ckpt)
+        raw_m = c_hdr.get("__metadata__")
+        c_meta = {str(k): str(v) for k, v in raw_m.items()} if isinstance(raw_m, dict) else {}
+        if (
+            c_meta.get(DERIVED_META_KEY) == "1"
+            and c_meta.get(SOURCE_SHA_META_KEY) == stock_sha
+            and c_meta.get(STAGE_META_KEY) == stage
+        ):
+            if expected_out_sha and sha256_file(cand_ckpt) != expected_out_sha:
+                raise ValueError(f"{cand_ckpt}: sha256 disagrees with {manifest_path} output_sha256")
+            derived_w, derived_m = open_lazy_safetensors_f32(cand_ckpt)
+            export_cpu_head_and_vocab(model_dir, derived_w, cfg, out_dir, source_meta=derived_m)
+            deltas = {
+                str(k): np.asarray(derived_w[str(k)], dtype=np.float32)
+                - np.asarray(stock_weights[str(k)], dtype=np.float32)
+                for k in tensors
+            }
+            return {
+                "reconciled": True,
+                "source": str(cand_ckpt),
+                "stage": stage,
+                "edited_keys": sorted(str(k) for k in tensors),
+            }, deltas
+
+    stock_head_path = out_dir / "cpu_head.safetensors"
+    verified_payload: bytes | None = None
+    verified_label: str | None = None
+    verified_deltas: dict[str, np.ndarray] = {}
+    errors: list[str] = []
+    for label, head_bytes in pre_existing_heads:
+        try:
+            deltas = _verify_and_extract_derived_head_deltas(
+                stock_head_path,
+                head_bytes,
+                cfg=cfg,
+                vocab_payload=vocab_payload,
+                stock_weights=stock_weights,
+                stock_sha256=stock_sha,
+                stage=stage,
+                edited_tensors=tensors,
+                allowed_diff_keys=allowed_diff_fz,
+            )
+        except ValueError as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        if verified_payload is None:
+            verified_payload = head_bytes
+            verified_label = label
+            verified_deltas = deltas
+
+    if verified_payload is not None and verified_label is not None:
+        tmp_out = out_dir / ".cpu_head.reconciled.tmp"
+        tmp_out.write_bytes(verified_payload)
+        os.chmod(tmp_out, 0o644)
+        os.replace(tmp_out, stock_head_path)
+        return {
+            "reconciled": True,
+            "source": verified_label,
+            "stage": stage,
+            "edited_keys": sorted(str(k) for k in tensors),
+        }, verified_deltas
+
+    detail = f" ({'; '.join(errors)})" if errors else ""
+    raise ValueError(
+        f"{manifest_path} declares active decoder edit stage {stage!r}, but no matching derived "
+        f"model.safetensors or verified cpu_head.safetensors was found in {model_dir}{detail}"
+    )
+
+
 def export_cohere_bundle(
     model_dir: Path,
     out_dir: Path,
@@ -1732,7 +2777,7 @@ def export_cohere_bundle(
     calib_dir: Path | None = None,
     calib_clips: Sequence[Path] | None = None,
     gptq_damp_rel: float = 1e-2,
-    gptq_block_cols: int = 64,
+    gptq_block_cols: int = 128,
     gptq_max_frames_per_clip: int = 112,
     gptq_actorder: bool = True,
     gptq_moment_mode: GptqMomentMode = GptqMomentMode.UNCENTERED,
@@ -1740,10 +2785,18 @@ def export_cohere_bundle(
     gptq_compute_rtn_baseline: bool = True,
     gptq_multi_condition: bool = True,
     gptq_calib_seed: int = 20261215,
+    gptq_oas_shrink: bool = True,
+    gptq_jlens: bool = True,
+    gptq_split_qkv_fisher: bool = True,
+    gptq_wk_obc: bool = False,
+    gptq_wk_use_col_weights: bool = False,
+    gptq_gptaq_alpha: float = 0.15,
+    ignore_weight_edit_manifest: bool = False,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
-    # Fail loudly on invalid GPTQ-W4 arguments BEFORE loading multi-GB checkpoints.
+    clean_calib_audio: list[np.ndarray] | None = None
     loaded_calib_audio: list[np.ndarray] | None = None
+    calib_clip_weights: list[float] | None = None
     raw_calib_count = 0
     if gptq_w4:
         if precision != "q4":
@@ -1752,14 +2805,22 @@ def export_cohere_bundle(
             raise FileNotFoundError("Calibration corpus required for --gptq-w4 (pass --calib-dir or --calib-clips)")
         from ane_weights.gptq import load_calibration_clips
 
-        loaded_calib_audio = load_calibration_clips(
+        clean_calib_audio = load_calibration_clips(
             calib_dir=calib_dir,
             calib_clips=calib_clips,
             allow_tts_synthesis=False,
         )
-        raw_calib_count = len(loaded_calib_audio)
+        raw_calib_count = len(clean_calib_audio)
         if gptq_multi_condition:
-            loaded_calib_audio = augment_gptq_calibration_clips(loaded_calib_audio, seed=gptq_calib_seed)
+            loaded_calib_audio, calib_clip_weights = augment_gptq_calibration_clips_weighted(
+                clean_calib_audio,
+                seed=gptq_calib_seed,
+                clean_weight=1.0,
+                augmented_weight=0.20,
+            )
+        else:
+            loaded_calib_audio = list(clean_calib_audio)
+            calib_clip_weights = [1.0] * len(clean_calib_audio)
 
     st_path = resolve_stock_safetensors_path(model_dir)
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
@@ -1768,8 +2829,42 @@ def export_cohere_bundle(
     cfg = CohereConfig.from_hf_dict(cfg_raw, metadata=meta)
     stage_ranges = plan_runtime_ane_stages(cfg, max_layers_per_stage=max_layers_per_stage)
 
+    pre_existing_heads: list[tuple[str, bytes]] = []
+    if (
+        DERIVED_META_KEY not in meta
+        and not ignore_weight_edit_manifest
+        and (model_dir / "weight_edit_manifest.json").is_file()
+    ):
+        for sub_b in ("coreml_q8", "coreml_q4"):
+            cand_h = model_dir / sub_b / "cpu_head.safetensors"
+            if cand_h.is_file():
+                pre_existing_heads.append((f"{sub_b}/cpu_head.safetensors", cand_h.read_bytes()))
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    _, vitality = export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir, source_meta=meta)
+    vocab_payload, vitality = export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir, source_meta=meta)
+    reconcile_report: dict[str, object] = {
+        "reconciled": False,
+        "source": "derived_checkpoint" if DERIVED_META_KEY in meta else "stock",
+    }
+    reconciled_deltas: dict[str, np.ndarray] = {}
+    if DERIVED_META_KEY not in meta:
+        reconcile_report, reconciled_deltas = reconcile_derived_cpu_head(
+            model_dir,
+            out_dir,
+            stock_path=st_path,
+            stock_weights=weights,
+            cfg=cfg,
+            vocab_payload=vocab_payload,
+            pre_existing_heads=pre_existing_heads,
+            ignore_manifest=ignore_weight_edit_manifest,
+        )
+        if reconcile_report.get("reconciled"):
+            print(
+                f"[cohere_coreml] Reconciled derived cpu_head.safetensors from {reconcile_report['source']} "
+                f"(stage={reconcile_report['stage']})",
+                flush=True,
+            )
+    del pre_existing_heads
     cpu_head_bytes = (out_dir / "cpu_head.safetensors").stat().st_size
 
     q4_plan = build_encoder_q4_protection_plan(
@@ -1806,15 +2901,38 @@ def export_cohere_bundle(
     override_biases: dict[str, np.ndarray] | None = None
     gptq_report: dict[str, object] | None = None
     if gptq_w4:
-        assert loaded_calib_audio is not None
+        assert loaded_calib_audio is not None and clean_calib_audio is not None
+        jlens_chan_w: np.ndarray | None = None
+        jlens_report: dict[str, object] | None = None
+        if gptq_jlens:
+            t_jl = time.time()
+            jlens_chan_w, jlens_report = fit_cohere_encoder_jlens_sensitivity(
+                model_dir,
+                clean_calib_audio,
+                delta_weights=reconciled_deltas if reconciled_deltas else None,
+                seed=gptq_calib_seed,
+            )
+            print(
+                f"[cohere_coreml] Fitted decoder JacobianLens ({jlens_report['n_utterances']} utts, "
+                f"{jlens_report['n_positions']} pos, L0_eff_rank={jlens_report['dec_l0_effective_rank']}, "
+                f"enc_w=[{jlens_report['enc_channel_weight_min']}, {jlens_report['enc_channel_weight_max']}]) "
+                f"in {time.time() - t_jl:.2f}s",
+                flush=True,
+            )
+        del clean_calib_audio
+
         print(
             f"[cohere_coreml] Extracting Cohere calibration hidden states from {len(loaded_calib_audio)} clip(s) "
             f"(base={raw_calib_count}, multi_condition={gptq_multi_condition}, "
-            f"max_frames={gptq_max_frames_per_clip}, damp_rel={gptq_damp_rel:g})...",
+            f"max_frames={gptq_max_frames_per_clip}, damp_rel={gptq_damp_rel:g}, oas={gptq_oas_shrink})...",
             flush=True,
         )
-        calib_h0 = extract_cohere_calibration_hidden_states(
-            weights, cfg, loaded_calib_audio, max_frames_per_clip=gptq_max_frames_per_clip
+        calib_h0, chunk_weights = extract_cohere_calibration_chunks(
+            weights,
+            cfg,
+            loaded_calib_audio,
+            max_frames_per_clip=gptq_max_frames_per_clip,
+            clip_weights=calib_clip_weights,
         )
         del loaded_calib_audio
         override_linear_ops, override_biases, gptq_report = run_sequential_cohere_gptq_w4(
@@ -1829,10 +2947,20 @@ def export_cohere_bundle(
             moment_mode=gptq_moment_mode,
             bias_correction=gptq_bias_correction,
             compute_rtn_baseline=gptq_compute_rtn_baseline,
+            clip_weights=chunk_weights,
+            oas_shrink=gptq_oas_shrink,
+            jlens_weighting=gptq_jlens,
+            residual_channel_weights=jlens_chan_w,
+            split_qkv_fisher=gptq_split_qkv_fisher,
+            wk_obc=gptq_wk_obc,
+            wk_use_col_weights=gptq_wk_use_col_weights,
+            gptaq_alpha=gptq_gptaq_alpha,
             progress=True,
         )
         gptq_report["raw_calib_clips"] = raw_calib_count
         gptq_report["multi_condition"] = bool(gptq_multi_condition)
+        if jlens_report is not None:
+            gptq_report["jacobian_lens"] = jlens_report
         del calib_h0
         gc.collect()
         rtn_str = (
@@ -1842,8 +2970,9 @@ def export_cohere_bundle(
         )
         print(
             f"[cohere_coreml] GPTQ-W4 quantized {gptq_report['quantized_ops']} ops "
-            f"(moment={gptq_report['moment_mode']}, bias_corrected={gptq_report['bias_corrected_ops']}, "
-            f"actorder={gptq_report['actorder']}, mean_mse={float(gptq_report['mean_mse_gptq']):.4e}{rtn_str})",
+            f"(moment={gptq_report['moment_mode']}, oas={gptq_oas_shrink}, jlens={gptq_jlens}, "
+            f"bias_corrected={gptq_report['bias_corrected_ops']}, actorder={gptq_report['actorder']}, "
+            f"mean_mse={float(gptq_report['mean_mse_gptq']):.4e}{rtn_str})",
             flush=True,
         )
 
@@ -1860,6 +2989,7 @@ def export_cohere_bundle(
         "model_type": "cohere_asr_v2",
         "cpu_head_schema": "cohere_cpu_head_v2",
         "cpu_head_bytes": cpu_head_bytes,
+        "cpu_head_reconciliation": reconcile_report,
         "ane_residual_scale": cohere_ane_residual_scale(cfg),
         "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
         "pw2_down_gauge": float(PW2_DOWN_GAUGE),
@@ -1879,7 +3009,7 @@ def export_cohere_bundle(
         stage_bytes_by_bucket[t_cap] = []
         for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
             t0 = time.time()
-            is_last = (s_idx + 1 == len(stage_ranges))
+            is_last = s_idx + 1 == len(stage_ranges)
             stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
             stage_fp16_ops = {
                 op
@@ -2014,8 +3144,19 @@ def main() -> None:
     ap.add_argument(
         "--gptq-block-cols",
         type=int,
-        default=64,
+        default=128,
         help="Column block size for --gptq-w4 Cholesky error compensation",
+    )
+    ap.add_argument(
+        "--no-gptq-split-qkv",
+        action="store_true",
+        help="Use unified QKV input moment instead of split Softmax-Fisher (H_Q, H_K, H_V) in --gptq-w4",
+    )
+    ap.add_argument(
+        "--gptq-gptaq-alpha",
+        type=float,
+        default=0.15,
+        help="Teacher-student GPTAQ residual error cancellation gain in [0, 1] for --gptq-w4",
     )
     ap.add_argument(
         "--gptq-max-frames-per-clip",
@@ -2107,6 +3248,8 @@ def main() -> None:
         gptq_bias_correction=args.gptq_bias_correction,
         gptq_compute_rtn_baseline=not args.gptq_skip_rtn_diag,
         gptq_multi_condition=not args.no_gptq_multi_condition,
+        gptq_split_qkv_fisher=not args.no_gptq_split_qkv,
+        gptq_gptaq_alpha=args.gptq_gptaq_alpha,
     )
 
 
