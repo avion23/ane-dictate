@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
@@ -24,6 +25,7 @@ namespace dictate::cohere::e5rt {
 inline constexpr uint64_t kDefaultStageWeightBytes = (350ULL << 20);
 inline constexpr uint64_t kColdCompileHeadroomBytes = (96ULL << 20);
 inline constexpr uint64_t kCpuFallbackFootprintDeltaBytes = (320ULL << 20);
+inline constexpr uint64_t kMaxVaultSubBundleBytes = (4ULL << 20);
 
 constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
     uint64_t h = 14695981039346656037ULL;
@@ -38,6 +40,18 @@ static_assert(fnv1a_64("") == 14695981039346656037ULL && fnv1a_64("abc") == 0xE7
 
 constexpr bool is_ascii_ws(char ch) noexcept {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+constexpr bool is_valid_milhash_token(std::string_view s) noexcept {
+    if (s.size() < 32 || s.size() > 128)
+        return false;
+    for (const char ch : s) {
+        const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f') ||
+                        ch == '_' || ch == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
 }
 
 constexpr bool is_compiler_tmp_bundle_name(std::string_view name) noexcept {
@@ -90,38 +104,6 @@ constexpr bool is_complete_e5_sub_bundle(const E5SubBundleInspection &info) noex
     return !info.has_analytics && info.has_e5 && (!info.saw_main_ane_dir || info.has_anehash);
 }
 
-inline size_t count_compiled_e5_bundles(const std::filesystem::path &os_dir) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (os_dir.empty() || !fs::is_directory(os_dir, ec))
-        return 0;
-    size_t valid_hash_dirs = 0;
-    for (fs::directory_iterator it(os_dir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_directory(ec))
-            continue;
-        const std::string hname = it->path().filename().string();
-        if (starts_with(hname, ".") || is_compiler_tmp_bundle_name(hname))
-            continue;
-        bool dir_has_e5 = false;
-        std::error_code sub_ec;
-        for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
-             sub_it.increment(sub_ec)) {
-            if (!sub_it->is_directory(sub_ec))
-                continue;
-            const std::string sname = sub_it->path().filename().string();
-            if (sub_it->path().extension() != ".bundle" || is_compiler_tmp_bundle_name(sname))
-                continue;
-            if (is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sub_it->path()))) {
-                dir_has_e5 = true;
-                break;
-            }
-        }
-        if (dir_has_e5)
-            ++valid_hash_dirs;
-    }
-    return valid_hash_dirs;
-}
-
 inline std::string read_trimmed_milhash_target(const std::filesystem::path &milhash_file) {
     namespace fs = std::filesystem;
     std::error_code st_ec;
@@ -144,14 +126,76 @@ inline std::string read_trimmed_milhash_target(const std::filesystem::path &milh
     size_t hi = target.size();
     while (hi > lo && is_ascii_ws(target[hi - 1]))
         --hi;
-    return target.substr(lo, hi - lo);
+    std::string out = target.substr(lo, hi - lo);
+    return is_valid_milhash_token(out) ? out : std::string{};
+}
+
+struct E5CacheCounts {
+    size_t e5_bundles = 0;
+    size_t milhash_dirs = 0;
+};
+
+constexpr bool is_coherent_warm_cache(const E5CacheCounts &c, size_t min_entries) noexcept {
+    return c.e5_bundles >= min_entries && c.milhash_dirs >= min_entries && c.e5_bundles >= c.milhash_dirs;
+}
+
+inline E5CacheCounts count_e5_cache_entries(const std::filesystem::path &os_dir) {
+    namespace fs = std::filesystem;
+    E5CacheCounts counts{};
+    std::error_code ec;
+    if (os_dir.empty() || !fs::is_directory(os_dir, ec))
+        return counts;
+    for (fs::directory_iterator it(os_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_directory(ec))
+            continue;
+        const std::string hname = it->path().filename().string();
+        if (starts_with(hname, ".") || is_compiler_tmp_bundle_name(hname))
+            continue;
+        bool saw_sub_bundle = false;
+        bool dir_has_e5 = false;
+        std::error_code sub_ec;
+        for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
+             sub_it.increment(sub_ec)) {
+            if (!sub_it->is_directory(sub_ec) || sub_it->path().extension() != ".bundle")
+                continue;
+            saw_sub_bundle = true;
+            if (is_compiler_tmp_bundle_name(sub_it->path().filename().string()))
+                continue;
+            if (is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sub_it->path()))) {
+                dir_has_e5 = true;
+                break;
+            }
+        }
+        if (dir_has_e5)
+            ++counts.e5_bundles;
+        else if (!saw_sub_bundle && !read_trimmed_milhash_target(it->path() / "model.milhash").empty())
+            ++counts.milhash_dirs;
+    }
+    return counts;
+}
+
+inline size_t count_compiled_e5_bundles(const std::filesystem::path &os_dir) {
+    return count_e5_cache_entries(os_dir).e5_bundles;
+}
+
+inline int64_t path_mtime_ns(const std::filesystem::path &p) noexcept {
+    struct stat st {};
+    if (::stat(p.c_str(), &st) != 0)
+        return 0;
+#if defined(__APPLE__)
+    return int64_t(st.st_mtimespec.tv_sec) * 1000000000LL + int64_t(st.st_mtimespec.tv_nsec);
+#else
+    return int64_t(st.st_mtim.tv_sec) * 1000000000LL + int64_t(st.st_mtim.tv_nsec);
+#endif
 }
 
 // Reclaims ~450 MB MLComputePlan analytics.mil sub-bundles and heals iOS CacheDelete partial purges (hollow H15.bundle
-// dirs missing .e5 or dangling/self-hashed <urlHash> dirs whose model.milhash no longer points at a surviving .e5
-// directory, which otherwise cause E5RT error 11 and force CoreML onto the 3.4 GB Espresso fallback). If zero valid
-// .e5 bundles remain and no active .tmp compile is in flight, clears os_dir children without unlinking os_dir itself.
-inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool reset_if_no_e5) {
+// dirs missing .e5 or dangling/excess self-hashed <urlHash> dirs whose .bundle was purged, which otherwise cause
+// E5RT error 11 or false cold compiles). On iOS 27+, CoreML writes one self-hashed <H_mil>/model.milhash index dir
+// alongside each compiled <H_e5>/<subHash>.bundle; paired self-hashed entries (milhash_dirs <= surviving_e5_dirs) are
+// preserved, while excess self-hashed entries are evicted oldest-first.
+inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool reset_if_no_e5,
+                                     size_t min_coherent_entries = 0) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (os_dir.empty() || !fs::is_directory(os_dir, ec))
@@ -212,11 +256,13 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
         candidates.push_back(MilhashCandidate{it->path(), hname, saw_sub_bundle});
     }
 
-    // Pass 2: validate model.milhash dirs. Always delete dangling cross-dir aliases; preserve iOS 27 self-hashed
-    // <H_mil>/model.milhash index dirs when paired <= surviving_e5_dirs, pruning excess self-hashes on partial purge.
+    // Pass 2: delete hollow/dangling model.milhash dirs; preserve paired iOS 27 self-hashed <H_mil>/model.milhash
+    // index dirs and evict only excess self-hashed dirs oldest-first when valid_milhash_dirs > surviving_e5_dirs.
     struct ValidMilhashDir {
         fs::path path;
+        std::string name;
         bool is_self_hash = false;
+        int64_t mtime_ns = 0;
     };
     std::vector<ValidMilhashDir> valid_milhash_dirs;
     for (const MilhashCandidate &cand : candidates) {
@@ -225,7 +271,8 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
             fs::remove_all(cand.path, rm_ec);
             continue;
         }
-        const std::string target = read_trimmed_milhash_target(cand.path / "model.milhash");
+        const fs::path mf = cand.path / "model.milhash";
+        const std::string target = read_trimmed_milhash_target(mf);
         const bool is_self = (!target.empty() && target == cand.name);
         const bool is_valid_cross = (!target.empty() && target != cand.name && valid_e5_dirs.count(target) > 0);
         if (!is_self && !is_valid_cross) {
@@ -233,24 +280,177 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
             fs::remove_all(cand.path, rm_ec);
             continue;
         }
-        valid_milhash_dirs.push_back(ValidMilhashDir{cand.path, is_self});
+        valid_milhash_dirs.push_back(ValidMilhashDir{cand.path, cand.name, is_self, path_mtime_ns(mf)});
     }
+
+    size_t surviving_milhash_dirs = valid_milhash_dirs.size();
     if (valid_milhash_dirs.size() > surviving_e5_dirs) {
-        for (const ValidMilhashDir &entry : valid_milhash_dirs) {
-            if (entry.is_self_hash) {
-                std::error_code rm_ec;
-                fs::remove_all(entry.path, rm_ec);
-            }
+        size_t excess = valid_milhash_dirs.size() - surviving_e5_dirs;
+        std::vector<size_t> self_indices;
+        for (size_t idx = 0; idx < valid_milhash_dirs.size(); ++idx) {
+            if (valid_milhash_dirs[idx].is_self_hash)
+                self_indices.push_back(idx);
+        }
+        std::sort(self_indices.begin(), self_indices.end(), [&](size_t a, size_t b) {
+            if (valid_milhash_dirs[a].mtime_ns != valid_milhash_dirs[b].mtime_ns)
+                return valid_milhash_dirs[a].mtime_ns < valid_milhash_dirs[b].mtime_ns;
+            return valid_milhash_dirs[a].name < valid_milhash_dirs[b].name;
+        });
+        for (size_t k = 0; k < self_indices.size() && excess > 0; ++k, --excess) {
+            std::error_code rm_ec;
+            fs::remove_all(valid_milhash_dirs[self_indices[k]].path, rm_ec);
+            --surviving_milhash_dirs;
         }
     }
 
-    if (reset_if_no_e5 && surviving_e5_dirs == 0 && !any_active_tmp) {
+    const bool should_reset =
+        reset_if_no_e5 && !any_active_tmp &&
+        (surviving_e5_dirs == 0 ||
+         (min_coherent_entries > 0 &&
+          !is_coherent_warm_cache(E5CacheCounts{surviving_e5_dirs, surviving_milhash_dirs}, min_coherent_entries)));
+    if (should_reset) {
         // Remove stale child entries inside os_dir without unlinking os_dir itself while CoreML's singleton holds it.
         std::error_code child_ec;
         for (fs::directory_iterator child_it(os_dir, child_ec), child_end; !child_ec && child_it != child_end;
              child_it.increment(child_ec)) {
             std::error_code rm_ec;
             fs::remove_all(child_it->path(), rm_ec);
+        }
+    }
+}
+
+inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std::filesystem::path &dst_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(dst_dir.parent_path(), ec);
+    if (ec)
+        return false;
+    const fs::path tmp_dir =
+        dst_dir.parent_path() / (".vault_tmp_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+                                 dst_dir.filename().string());
+    fs::remove_all(tmp_dir, ec);
+    fs::copy(src_dir, tmp_dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        fs::remove_all(tmp_dir, ec);
+        return false;
+    }
+    fs::remove_all(dst_dir, ec);
+    fs::rename(tmp_dir, dst_dir, ec);
+    if (ec) {
+        fs::remove_all(tmp_dir, ec);
+        return false;
+    }
+    return true;
+}
+
+// Restores missing compiled H15.e5 + model.anehash + model.milhash descriptors (~26 KB total) from the non-purgeable
+// e5vault into os_dir if iOS CacheDelete cleared Library/Caches, and GCs obsolete OS-build subdirectories in vault_root.
+inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_root,
+                                        std::string_view os_ver, size_t min_coherent_entries,
+                                        bool reset_if_incomplete) {
+    namespace fs = std::filesystem;
+    if (vault_root.empty() || os_dir.empty() || os_ver.empty())
+        return;
+    std::error_code ec;
+    if (!fs::is_directory(vault_root, ec))
+        return;
+    for (fs::directory_iterator vit(vault_root, ec), vend; !ec && vit != vend; vit.increment(ec)) {
+        if (!vit->is_directory(ec))
+            continue;
+        if (vit->path().filename().string() != os_ver) {
+            std::error_code rm_ec;
+            fs::remove_all(vit->path(), rm_ec);
+        }
+    }
+    const fs::path vault_os = vault_root / std::string(os_ver);
+    if (!fs::is_directory(vault_os, ec))
+        return;
+    const E5CacheCounts v_counts = count_e5_cache_entries(vault_os);
+    if (is_coherent_warm_cache(v_counts, std::max<size_t>(1, min_coherent_entries))) {
+        for (fs::directory_iterator hit(vault_os, ec), hend; !ec && hit != hend; hit.increment(ec)) {
+            if (!hit->is_directory(ec))
+                continue;
+            const std::string hname = hit->path().filename().string();
+            if (starts_with(hname, "."))
+                continue;
+            bool vault_has_bundle = false;
+            for (fs::directory_iterator sit(hit->path(), ec), send; !ec && sit != send; sit.increment(ec)) {
+                if (!sit->is_directory(ec) || sit->path().extension() != ".bundle")
+                    continue;
+                vault_has_bundle = true;
+                if (!is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sit->path())))
+                    continue;
+                const fs::path dst_sub = os_dir / hname / sit->path().filename();
+                if (!fs::is_directory(dst_sub, ec) || !is_complete_e5_sub_bundle(inspect_e5_sub_bundle(dst_sub)))
+                    (void)atomic_copy_dir_tree(sit->path(), dst_sub);
+            }
+            if (!vault_has_bundle) {
+                const std::string target = read_trimmed_milhash_target(hit->path() / "model.milhash");
+                if (!target.empty() && read_trimmed_milhash_target(os_dir / hname / "model.milhash") != target)
+                    (void)atomic_copy_dir_tree(hit->path(), os_dir / hname);
+            }
+        }
+    } else if (reset_if_incomplete) {
+        fs::remove_all(vault_os, ec);
+    }
+}
+
+// Mirrors coherent small (< 4 MiB per sub-bundle) compiled E5 descriptors and model.milhash indices into vault_os.
+inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_os) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (os_dir.empty() || vault_os.empty() || !fs::is_directory(os_dir, ec))
+        return;
+    const E5CacheCounts live_counts = count_e5_cache_entries(os_dir);
+    if (!is_coherent_warm_cache(live_counts, 1))
+        return;
+    fs::create_directories(vault_os, ec);
+    if (ec)
+        return;
+
+    std::unordered_set<std::string> live_names;
+    for (fs::directory_iterator it(os_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_directory(ec))
+            continue;
+        const std::string hname = it->path().filename().string();
+        if (starts_with(hname, ".") || is_compiler_tmp_bundle_name(hname))
+            continue;
+        bool copied_bundle = false;
+        bool saw_bundle = false;
+        for (fs::directory_iterator sub_it(it->path(), ec), sub_end; !ec && sub_it != sub_end; sub_it.increment(ec)) {
+            if (!sub_it->is_directory(ec) || sub_it->path().extension() != ".bundle")
+                continue;
+            saw_bundle = true;
+            const std::string sname = sub_it->path().filename().string();
+            if (is_compiler_tmp_bundle_name(sname))
+                continue;
+            const E5SubBundleInspection info = inspect_e5_sub_bundle(sub_it->path());
+            if (!is_complete_e5_sub_bundle(info) || info.total_bytes > kMaxVaultSubBundleBytes)
+                continue;
+            copied_bundle = true;
+            const fs::path vault_sub = vault_os / hname / sname;
+            if (fs::is_directory(vault_sub, ec) && is_complete_e5_sub_bundle(inspect_e5_sub_bundle(vault_sub)))
+                continue;
+            (void)atomic_copy_dir_tree(sub_it->path(), vault_sub);
+        }
+        if (copied_bundle) {
+            live_names.insert(hname);
+            continue;
+        }
+        if (!saw_bundle) {
+            const std::string target = read_trimmed_milhash_target(it->path() / "model.milhash");
+            if (!target.empty()) {
+                live_names.insert(hname);
+                if (read_trimmed_milhash_target(vault_os / hname / "model.milhash") != target)
+                    (void)atomic_copy_dir_tree(it->path(), vault_os / hname);
+            }
+        }
+    }
+    for (fs::directory_iterator vit(vault_os, ec), vend; !ec && vit != vend; vit.increment(ec)) {
+        const std::string vname = vit->path().filename().string();
+        if (starts_with(vname, ".") || live_names.count(vname) == 0) {
+            std::error_code rm_ec;
+            fs::remove_all(vit->path(), rm_ec);
         }
     }
 }

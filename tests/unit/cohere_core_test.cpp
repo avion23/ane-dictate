@@ -2711,21 +2711,52 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         check(!fs::exists(os_dir / alias_hollow), "e5rt: alias dir with hollow .bundle deleted");
         check(e5rt::count_compiled_e5_bundles(os_dir) == 1, "e5rt: valid bundle count unchanged after sanitize");
 
-        // 1b. Coherent iOS 27 1:1 self-hashed <H_mil>/model.milhash pairing (milhash_dirs <= surviving_e5_dirs): preserved.
+        // 1b. Coherent iOS 27 1:1 self-hashed <H_mil>/model.milhash pairing + e5vault snapshot/CacheDelete restore
+        //     + oldest-first excess self-hash eviction on partial eviction.
         const fs::path os_ios27 = root / "os_24B156";
-        for (int i = 0; i < 3; ++i) {
+        const fs::path vault_root = root / "e5vault";
+        for (int i = 0; i < 4; ++i) {
             const std::string e5_h(40, char('1' + i));
             const std::string mil_h(40, char('a' + i));
             write_bytes(os_ios27 / e5_h / "sub.bundle" / "H15.e5", std::string(3072, 'E'));
             write_bytes(os_ios27 / e5_h / "sub.bundle" / "main" / "main_ane" / "model.anehash", std::string(129, 'H'));
-            write_bytes(os_ios27 / mil_h / "model.milhash", mil_h + "\n");
+            const fs::path mf = os_ios27 / mil_h / "model.milhash";
+            write_bytes(mf, mil_h + "\n");
+            const struct timeval tv[2] = {{1700000100 + i * 10, 0}, {1700000100 + i * 10, 0}};
+            check(::utimes(mf.c_str(), tv) == 0, "e5rt: set ordered mtimes on self-hashed model.milhash");
         }
-        e5rt::sanitize_e5_bundle_cache(os_ios27, /*reset_if_no_e5=*/true);
-        for (int i = 0; i < 3; ++i) {
-            const std::string mil_h(40, char('a' + i));
-            check(fs::is_regular_file(os_ios27 / mil_h / "model.milhash"),
-                  "e5rt: coherent iOS 27 self-hashed <H_mil>/model.milhash preserved when paired 1:1 with .e5 bundles");
+        e5rt::sanitize_e5_bundle_cache(os_ios27, /*reset_if_no_e5=*/true, /*min_coherent_entries=*/3);
+        const e5rt::E5CacheCounts c4 = e5rt::count_e5_cache_entries(os_ios27);
+        check(c4.e5_bundles == 4 && c4.milhash_dirs == 4 && e5rt::is_coherent_warm_cache(c4, 3),
+              "e5rt: all 4 iOS 27 self-hashed <H_mil>/model.milhash dirs survive when paired 1:1 with 4 .e5 bundles");
+
+        // Snapshot to e5vault, simulate full CacheDelete wipe of os_ios27, and verify instant coherent restore.
+        write_bytes(vault_root / "23A999" / "obsolete" / "old.bin", "stale_os");
+        e5rt::snapshot_e5_cache_to_vault(os_ios27, vault_root / "24B156");
+        fs::remove_all(os_ios27);
+        fs::create_directories(os_ios27);
+        e5rt::restore_e5_cache_from_vault(os_ios27, vault_root, "24B156", /*min_coherent_entries=*/3,
+                                          /*reset_if_incomplete=*/true);
+        check(!fs::exists(vault_root / "23A999"), "e5rt: vault restore GCs obsolete OS-build subdirectories");
+        const e5rt::E5CacheCounts c_restored = e5rt::count_e5_cache_entries(os_ios27);
+        check(c_restored.e5_bundles == 4 && c_restored.milhash_dirs == 4,
+              "e5rt: e5vault restores all 4 .e5 bundles and 4 self-hashed model.milhash dirs after CacheDelete wipe");
+
+        // Partial eviction of 2 .e5 dirs without vault: oldest 2 self-hashed model.milhash ('a', 'b') evicted,
+        // newest 2 ('c', 'd') preserved!
+        fs::remove_all(os_ios27 / std::string(40, '1'));
+        fs::remove_all(os_ios27 / std::string(40, '2'));
+        for (int i = 0; i < 4; ++i) {
+            const fs::path mf = os_ios27 / std::string(40, char('a' + i)) / "model.milhash";
+            const struct timeval tv[2] = {{1700000100 + i * 10, 0}, {1700000100 + i * 10, 0}};
+            check(::utimes(mf.c_str(), tv) == 0, "e5rt: restore ordered mtimes before partial-eviction sanitize");
         }
+        e5rt::sanitize_e5_bundle_cache(os_ios27, /*reset_if_no_e5=*/false);
+        check(!fs::exists(os_ios27 / std::string(40, 'a')) && !fs::exists(os_ios27 / std::string(40, 'b')),
+              "e5rt: oldest excess self-hashed model.milhash dirs evicted first");
+        check(fs::is_regular_file(os_ios27 / std::string(40, 'c') / "model.milhash") &&
+                  fs::is_regular_file(os_ios27 / std::string(40, 'd') / "model.milhash"),
+              "e5rt: newest paired self-hashed model.milhash dirs preserved on partial LRU eviction");
     }
 
     // 2. Child-only reset_if_no_e5: keeps os_dir inode alive while removing stray children,
