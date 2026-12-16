@@ -212,16 +212,35 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
         candidates.push_back(MilhashCandidate{it->path(), hname, saw_sub_bundle});
     }
 
-    // Pass 2: preserve alias dirs only when model.milhash points to a distinct surviving valid .e5 hash dir.
+    // Pass 2: validate model.milhash dirs. Always delete dangling cross-dir aliases; preserve iOS 27 self-hashed
+    // <H_mil>/model.milhash index dirs when paired <= surviving_e5_dirs, pruning excess self-hashes on partial purge.
+    struct ValidMilhashDir {
+        fs::path path;
+        bool is_self_hash = false;
+    };
+    std::vector<ValidMilhashDir> valid_milhash_dirs;
     for (const MilhashCandidate &cand : candidates) {
-        bool preserve = false;
-        if (!cand.saw_sub_bundle) {
-            const std::string target = read_trimmed_milhash_target(cand.path / "model.milhash");
-            preserve = !target.empty() && target != cand.name && valid_e5_dirs.count(target) > 0;
-        }
-        if (!preserve) {
+        if (cand.saw_sub_bundle) {
             std::error_code rm_ec;
             fs::remove_all(cand.path, rm_ec);
+            continue;
+        }
+        const std::string target = read_trimmed_milhash_target(cand.path / "model.milhash");
+        const bool is_self = (!target.empty() && target == cand.name);
+        const bool is_valid_cross = (!target.empty() && target != cand.name && valid_e5_dirs.count(target) > 0);
+        if (!is_self && !is_valid_cross) {
+            std::error_code rm_ec;
+            fs::remove_all(cand.path, rm_ec);
+            continue;
+        }
+        valid_milhash_dirs.push_back(ValidMilhashDir{cand.path, is_self});
+    }
+    if (valid_milhash_dirs.size() > surviving_e5_dirs) {
+        for (const ValidMilhashDir &entry : valid_milhash_dirs) {
+            if (entry.is_self_hash) {
+                std::error_code rm_ec;
+                fs::remove_all(entry.path, rm_ec);
+            }
         }
     }
 

@@ -9,8 +9,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -79,6 +83,119 @@ inline constexpr int max_spec_draft_tokens = 42;
 inline constexpr size_t frame_samples = size_t(hop) * 8; // 80 ms = 1,280 samples per 8x subsampled encoder frame
 inline constexpr size_t ane_max_chunk_samples = size_t(bucket_large) * frame_samples; // 143,360 samples = 8.96 s
 
+// Data-oriented flat string table: packs all token slices into one contiguous byte arena + uint32_t offset array
+// (2 heap allocations instead of N std::string headers/allocations, cache-line contiguous during decode, O(1) free).
+class PackedStringTable {
+    std::vector<char> bytes_;
+    std::vector<uint32_t> offsets_;
+
+  public:
+    struct EntryRef {
+        PackedStringTable *table = nullptr;
+        size_t idx = 0;
+
+        operator std::string_view() const noexcept { return table->view(idx); }
+        EntryRef &operator=(std::string_view sv) {
+            table->set(idx, sv);
+            return *this;
+        }
+        EntryRef &operator=(const EntryRef &o) {
+            if (this != &o)
+                table->set(idx, std::string_view(o));
+            return *this;
+        }
+        size_t size() const noexcept { return table->view(idx).size(); }
+        bool empty() const noexcept { return table->view(idx).empty(); }
+        const char *data() const noexcept { return table->view(idx).data(); }
+        char operator[](size_t i) const noexcept { return table->view(idx)[i]; }
+
+        friend bool operator==(EntryRef a, std::string_view b) noexcept { return std::string_view(a) == b; }
+        friend bool operator==(std::string_view a, EntryRef b) noexcept { return a == std::string_view(b); }
+        friend bool operator!=(EntryRef a, std::string_view b) noexcept { return std::string_view(a) != b; }
+        friend bool operator!=(std::string_view a, EntryRef b) noexcept { return a != std::string_view(b); }
+    };
+
+    size_t size() const noexcept { return offsets_.empty() ? 0 : (offsets_.size() - 1); }
+    bool empty() const noexcept { return size() == 0; }
+    size_t arena_bytes() const noexcept { return bytes_.size(); }
+
+    void clear() noexcept {
+        std::vector<char>().swap(bytes_);
+        std::vector<uint32_t>().swap(offsets_);
+    }
+
+    void reserve(size_t count, size_t byte_cap) {
+        offsets_.reserve(count + 1);
+        bytes_.reserve(byte_cap);
+    }
+
+    void push_back(std::string_view sv) {
+        if (offsets_.empty())
+            offsets_.push_back(0);
+        if (sv.size() > size_t(std::numeric_limits<uint32_t>::max()) - bytes_.size())
+            throw std::overflow_error("cohere: PackedStringTable arena exceeds 4 GiB");
+        bytes_.insert(bytes_.end(), sv.data(), sv.data() + sv.size());
+        offsets_.push_back(static_cast<uint32_t>(bytes_.size()));
+    }
+
+    void assign(size_t count, std::string_view sv) {
+        bytes_.clear();
+        offsets_.clear();
+        if (count == 0)
+            return;
+        if (sv.size() > size_t(std::numeric_limits<uint32_t>::max()) / count)
+            throw std::overflow_error("cohere: PackedStringTable assign exceeds 4 GiB");
+        const size_t total = count * sv.size();
+        bytes_.resize(total);
+        offsets_.resize(count + 1);
+        offsets_[0] = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!sv.empty())
+                std::memcpy(bytes_.data() + i * sv.size(), sv.data(), sv.size());
+            offsets_[i + 1] = static_cast<uint32_t>((i + 1) * sv.size());
+        }
+    }
+
+    std::string_view view(size_t idx) const noexcept {
+        const uint32_t b = offsets_[idx];
+        const uint32_t e = offsets_[idx + 1];
+        return std::string_view(bytes_.data() + b, size_t(e - b));
+    }
+
+    void set(size_t idx, std::string_view sv) {
+        if (idx >= size())
+            throw std::out_of_range("cohere: PackedStringTable index out of range");
+        const uint32_t b = offsets_[idx];
+        const uint32_t e = offsets_[idx + 1];
+        const size_t old_len = size_t(e - b);
+        const size_t new_len = sv.size();
+        if (new_len == old_len) {
+            if (new_len > 0)
+                std::memcpy(bytes_.data() + b, sv.data(), new_len);
+            return;
+        }
+        if (new_len > old_len) {
+            const size_t delta = new_len - old_len;
+            if (delta > size_t(std::numeric_limits<uint32_t>::max()) - bytes_.size())
+                throw std::overflow_error("cohere: PackedStringTable set exceeds 4 GiB");
+            bytes_.insert(bytes_.begin() + std::ptrdiff_t(e), delta, char(0));
+            std::memcpy(bytes_.data() + b, sv.data(), new_len);
+            for (size_t k = idx + 1; k < offsets_.size(); ++k)
+                offsets_[k] += static_cast<uint32_t>(delta);
+        } else {
+            const size_t delta = old_len - new_len;
+            if (new_len > 0)
+                std::memcpy(bytes_.data() + b, sv.data(), new_len);
+            bytes_.erase(bytes_.begin() + std::ptrdiff_t(b + new_len), bytes_.begin() + std::ptrdiff_t(e));
+            for (size_t k = idx + 1; k < offsets_.size(); ++k)
+                offsets_[k] -= static_cast<uint32_t>(delta);
+        }
+    }
+
+    std::string_view operator[](size_t idx) const noexcept { return view(idx); }
+    EntryRef operator[](size_t idx) noexcept { return EntryRef{this, idx}; }
+};
+
 struct CohereVocab {
     int enc_hidden = 768;
     int enc_layers = 24;
@@ -97,9 +214,9 @@ struct CohereVocab {
     int max_length = 512;
 
     std::unordered_map<std::string, int> control_ids;
-    std::vector<uint8_t> is_special;        // [dec_vocab], 1 if special token
-    std::vector<std::string> raw_pieces;    // [dec_vocab], original piece string
-    std::vector<std::string> decoded_bytes; // [dec_vocab], UTF-8 bytes (<0xNN> -> raw byte, U+2581 -> ' ')
+    std::vector<uint8_t> is_special;  // [dec_vocab], 1 if special token
+    PackedStringTable raw_pieces;     // transient validation table (freed after load_cohere_vocab)
+    PackedStringTable decoded_bytes;  // [dec_vocab], contiguous UTF-8 byte arena (<0xNN> -> raw byte, U+2581 -> ' ')
 
     // Builds the deterministic 6-token CohereAsrV2Processor prompt prefix.
     std::array<int, 6> build_prompt(Language language, bool clean = true, bool punctuate = true) const;

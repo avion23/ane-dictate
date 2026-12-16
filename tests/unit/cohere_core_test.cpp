@@ -70,6 +70,8 @@ void test_vocab_and_prompt() {
     }
     const auto voc = dictate::cohere::load_cohere_vocab(tmp.string());
     fs::remove(tmp);
+    check(voc.raw_pieces.empty(), "transient raw_pieces arena freed after load_cohere_vocab validation");
+    check(voc.decoded_bytes.size() == 12 && voc.decoded_bytes.arena_bytes() > 0, "decoded_bytes packed into flat arena");
     check(voc.decoded_bytes[0] == " ", "U+2581 decodes to space");
     check(voc.decoded_bytes[2] == "A", "<0x41> decodes to ASCII A");
     const auto p_auto = voc.build_prompt(dictate::Language::detect, true, true);
@@ -2708,6 +2710,22 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         check(!fs::exists(os_dir / alias_dangling), "e5rt: dangling model.milhash alias deleted");
         check(!fs::exists(os_dir / alias_hollow), "e5rt: alias dir with hollow .bundle deleted");
         check(e5rt::count_compiled_e5_bundles(os_dir) == 1, "e5rt: valid bundle count unchanged after sanitize");
+
+        // 1b. Coherent iOS 27 1:1 self-hashed <H_mil>/model.milhash pairing (milhash_dirs <= surviving_e5_dirs): preserved.
+        const fs::path os_ios27 = root / "os_24B156";
+        for (int i = 0; i < 3; ++i) {
+            const std::string e5_h(40, char('1' + i));
+            const std::string mil_h(40, char('a' + i));
+            write_bytes(os_ios27 / e5_h / "sub.bundle" / "H15.e5", std::string(3072, 'E'));
+            write_bytes(os_ios27 / e5_h / "sub.bundle" / "main" / "main_ane" / "model.anehash", std::string(129, 'H'));
+            write_bytes(os_ios27 / mil_h / "model.milhash", mil_h + "\n");
+        }
+        e5rt::sanitize_e5_bundle_cache(os_ios27, /*reset_if_no_e5=*/true);
+        for (int i = 0; i < 3; ++i) {
+            const std::string mil_h(40, char('a' + i));
+            check(fs::is_regular_file(os_ios27 / mil_h / "model.milhash"),
+                  "e5rt: coherent iOS 27 self-hashed <H_mil>/model.milhash preserved when paired 1:1 with .e5 bundles");
+        }
     }
 
     // 2. Child-only reset_if_no_e5: keeps os_dir inode alive while removing stray children,
