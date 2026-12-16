@@ -1057,7 +1057,8 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
             info_tmp.stage_count = inspected->stage_count;
             *out_info = info_tmp;
         }
-        release_malloc_pages();
+        if (load_ms >= 1500.0)
+            release_malloc_pages();
         return loaded.release();
     } catch (const std::exception &e) {
         release_malloc_pages();

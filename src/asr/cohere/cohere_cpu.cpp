@@ -1275,8 +1275,15 @@ void precompute_rope_tables(CohereDecoder &dec, int hd, int max_length, float ro
         float *s_row = dec.rope_sin.data() + size_t(p) * size_t(half_hd);
         for (int j = 0; j < half_hd; ++j) {
             const double angle = double(p) / rope_denom_d[size_t(j)];
+#if defined(__APPLE__)
+            double s_val = 0.0, c_val = 0.0;
+            ::__sincos(angle, &s_val, &c_val);
+            c_row[j] = float(c_val);
+            s_row[j] = float(s_val);
+#else
             c_row[j] = float(std::cos(angle));
             s_row[j] = float(std::sin(angle));
+#endif
         }
     }
 }
