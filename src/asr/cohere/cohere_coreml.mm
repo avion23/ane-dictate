@@ -269,7 +269,9 @@ fs::path plan_cache_path(const std::string &fingerprint, const std::string &buck
 }
 
 e5rt::E5CacheCounts count_e5_cache_entries() { return e5rt::count_e5_cache_entries(e5_bundle_cache_os_dir()); }
+#if !TARGET_OS_SIMULATOR
 size_t count_compiled_e5_bundles() { return count_e5_cache_entries().e5_bundles; }
+#endif
 
 bool is_dead_pid_compiler_tmp_bundle(std::string_view name) noexcept {
     if (!e5rt::is_compiler_tmp_bundle_name(name))
