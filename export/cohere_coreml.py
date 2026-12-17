@@ -2405,7 +2405,8 @@ def export_cpu_head_and_vocab(
     *,
     decoder_q4: bool = False,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Writes `cpu_head.safetensors` (v2 Matrix8 or v3 Matrix4 layers + Matrix8 lm_head + FP32 special embeds) and `cohere_vocab.json`."""
+    """Writes `cpu_head.safetensors` (v2 Matrix8 or v3 Matrix4 layers + Matrix8 lm_head + FP32 special embeds)
+    and `cohere_vocab.json`."""
     from safetensors.numpy import save_file
 
     # 1. Parse tokenizer.json -> cohere_vocab.json and verify control-token vitality BEFORE exporting.
@@ -3297,7 +3298,10 @@ def main() -> None:
     ap.add_argument(
         "--multifunction",
         action="store_true",
-        help="Merge multiple --buckets (e.g. '32,112') into shared-weight MultiFunction .mlmodelc files (macOS 15+/iOS 18+, 1x disk size)",
+        help=(
+            "Merge multiple --buckets (e.g. '32,112') into shared-weight MultiFunction "
+            ".mlmodelc files (macOS 15+/iOS 18+, 1x disk size)"
+        ),
     )
     ap.add_argument(
         "--decoder-q4",
