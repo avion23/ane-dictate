@@ -127,7 +127,7 @@ struct Engine {
   private:
     DaemonSessionFSM fsm_;
     bool scratch_dirty_ = false; // EngineActor thread only
-    std::atomic<SessionState> state_mirror_{SessionState::idle};
+    alignas(128) std::atomic<SessionState> state_mirror_{SessionState::idle};
     std::atomic<bool> ax_trusted_{false};
     DiagTraceRing<256> diag_trace_;
 
@@ -260,8 +260,8 @@ class EngineActor {
     uint64_t reactor_abort_seq_ = 0;                    // reactor thread only
     SpscRing<uint8_t, max_pending_calls> submit_queue_;
     SpscRing<uint8_t, max_pending_calls> complete_queue_;
-    std::atomic<uint64_t> abort_seq_{0};
-    std::atomic<uint64_t> handled_abort_seq_{0};
+    alignas(128) std::atomic<uint64_t> abort_seq_{0};
+    alignas(128) std::atomic<uint64_t> handled_abort_seq_{0};
     std::function<void()> on_empty_pop_;
     std::thread thread_;
 

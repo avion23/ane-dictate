@@ -14,8 +14,8 @@ enum class HotkeyRequest : uint8_t { none, toggle, cancel, system_sleep, quit };
 // Lock-free priority mailbox shared via shared_ptr between hotkey/sleep callbacks and EngineActor.
 // Concurrent requests coalesce monotonically toward the highest-priority pending request without blocking.
 struct HotkeyMailbox {
-    std::atomic<uint8_t> pending{0};
-    std::shared_ptr<WakeSignal> wake;
+    alignas(128) std::atomic<uint8_t> pending{0};
+    alignas(128) std::shared_ptr<WakeSignal> wake;
 
     explicit HotkeyMailbox(std::shared_ptr<WakeSignal> w = nullptr) : wake(std::move(w)) {}
 

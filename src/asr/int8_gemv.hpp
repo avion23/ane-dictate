@@ -185,6 +185,7 @@ class LaneTeam {
     std::array<DoneSlot, max_team_lanes> done_{};
     uint64_t next_gen_ = 0;
     size_t n_lanes_ = 1;
+    size_t gemv_lanes_ = 1;
     uint64_t spin_ticks_ = 0;
     bool use_wait_on_addr_ = false;
     std::array<int, max_team_lanes - 1> worker_kq_{};

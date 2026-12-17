@@ -370,10 +370,21 @@ std::optional<CommitResult> commit_each(Agreement &state, const Transcript &word
     auto text = emit(state, words, from, from + agreed, tail);
     const size_t first = from + agreed;
     // A repeated word that stays pending keeps its run; one that is new or follows a changed word starts at 1.
-    std::vector<uint32_t> runs(words.size() - std::min(first, words.size()), 1u);
-    for (size_t i = agreed; i < matched; ++i)
-        runs[i - agreed] = run(i);
-    state.pending_runs = std::move(runs);
+    // Reuse state.pending_runs storage in-place (agreed + k >= k prevents overwriting unread entries).
+    const size_t new_pending = words.size() - std::min(first, words.size());
+    const size_t keep_runs = matched > agreed ? (matched - agreed) : 0;
+    const size_t old_runs_sz = state.pending_runs.size();
+    if (old_runs_sz < new_pending)
+        state.pending_runs.resize(new_pending, 1u);
+    for (size_t k = 0; k < keep_runs; ++k) {
+        const size_t src = agreed + k;
+        state.pending_runs[k] = (src < old_runs_sz ? state.pending_runs[src] : 1u) + 1u;
+    }
+    if (new_pending > keep_runs) {
+        std::fill(state.pending_runs.begin() + std::ptrdiff_t(keep_runs),
+                  state.pending_runs.begin() + std::ptrdiff_t(new_pending), 1u);
+    }
+    state.pending_runs.resize(new_pending);
     // Assigned word by word, so the strings already held keep their storage.
     state.pending.resize(words.size() - first);
     for (size_t i = first; i < words.size(); ++i)

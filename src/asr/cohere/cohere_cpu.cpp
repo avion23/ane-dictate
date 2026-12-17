@@ -185,9 +185,40 @@ float quantize_with_peak_neon(const float *x, int8_t *q, size_t n, float peak) {
     return simd::quantize_finite_with_peak(x, q, n, peak);
 }
 
+// Single-pass register-resident peak + INT8 quantization for a full 64-element activation block (zero stack roundtrip).
+inline float quantize_block64_regs(const float32x4_t (&y)[16], int8_t *q_out) {
+    const float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(y[0]), vabsq_f32(y[1])),
+                                     vmaxq_f32(vabsq_f32(y[2]), vabsq_f32(y[3])));
+    const float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(y[4]), vabsq_f32(y[5])),
+                                     vmaxq_f32(vabsq_f32(y[6]), vabsq_f32(y[7])));
+    const float32x4_t m2 = vmaxq_f32(vmaxq_f32(vabsq_f32(y[8]), vabsq_f32(y[9])),
+                                     vmaxq_f32(vabsq_f32(y[10]), vabsq_f32(y[11])));
+    const float32x4_t m3 = vmaxq_f32(vmaxq_f32(vabsq_f32(y[12]), vabsq_f32(y[13])),
+                                     vmaxq_f32(vabsq_f32(y[14]), vabsq_f32(y[15])));
+    const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    if (!std::isfinite(peak))
+        throw std::runtime_error("cohere: non-finite activation during quantization");
+    if (peak < 0x1p-100f) {
+        std::memset(q_out, 0, simd::act_block_size);
+        return 0.f;
+    }
+    const float32x4_t vinv = vdupq_n_f32(127.f / peak);
+    const auto pack16 = [&](int idx) noexcept {
+        const int16x8_t p0 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[idx + 0], vinv))),
+                                          vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[idx + 1], vinv))));
+        const int16x8_t p1 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[idx + 2], vinv))),
+                                          vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(y[idx + 3], vinv))));
+        return vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1));
+    };
+    vst1q_s8(q_out + 0, pack16(0));
+    vst1q_s8(q_out + 16, pack16(4));
+    vst1q_s8(q_out + 32, pack16(8));
+    vst1q_s8(q_out + 48, pack16(12));
+    return peak / 127.f;
+}
+
 // Single-pass fused FP64-variance RMSNorm + block-64 symmetric INT8 activation quantization.
-// Each 64-float block sits in stack/register blk_buf when norm_out == nullptr (zero heap scratch roundtrip),
-// isolating outlier gamma channels (e.g. dec.final_norm max=160 vs rms=43.8) to their 64-channel neighborhood.
+// Full 64-element blocks stay strictly in NEON registers when norm_out == nullptr (zero stack/heap roundtrip).
 void rmsnorm_and_quantize_b64(const float *x, const float *w, size_t dim, float eps, float *norm_out, int8_t *q_out,
                               float *scales_out) {
     const float32x4_t vinv = vdupq_n_f32(inv_rms_f64_neon(x, dim, eps));
@@ -195,6 +226,15 @@ void rmsnorm_and_quantize_b64(const float *x, const float *w, size_t dim, float 
     size_t i = 0, b = 0;
     for (; i < dim; i += simd::act_block_size, ++b) {
         const size_t blk = std::min<size_t>(simd::act_block_size, dim - i);
+        if (!norm_out && blk == simd::act_block_size) {
+            float32x4_t y[16];
+            for (int g = 0; g < 16; ++g) {
+                const size_t off = i + size_t(g) * 4u;
+                y[g] = vmulq_f32(vmulq_f32(vld1q_f32(x + off), vinv), vld1q_f32(w + off));
+            }
+            scales_out[b] = quantize_block64_regs(y, q_out + i);
+            continue;
+        }
         float *dst = norm_out ? (norm_out + i) : blk_buf.data();
         float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
         float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
@@ -217,13 +257,22 @@ void rmsnorm_and_quantize_b64(const float *x, const float *w, size_t dim, float 
     }
 }
 
-// Single-pass NEON SwiGLU (silu(gate) * up) + block-64 symmetric INT8 quantization (zero heap scratch roundtrip).
+// Single-pass register-resident NEON SwiGLU (silu(gate) * up) + block-64 INT8 quantization.
 void swiglu_and_quantize_b64(const float *gu, size_t d_ffn, int8_t *q_out, float *scales_out) {
     const float *up = gu + d_ffn;
     alignas(64) std::array<float, simd::act_block_size> blk_buf{};
     size_t i = 0, b = 0;
     for (; i < d_ffn; i += simd::act_block_size, ++b) {
         const size_t blk = std::min<size_t>(simd::act_block_size, d_ffn - i);
+        if (blk == simd::act_block_size) {
+            float32x4_t y[16];
+            for (int g = 0; g < 16; ++g) {
+                const size_t off = i + size_t(g) * 4u;
+                y[g] = vmulq_f32(fast_silu_f32x4(vld1q_f32(gu + off)), vld1q_f32(up + off));
+            }
+            scales_out[b] = quantize_block64_regs(y, q_out + i);
+            continue;
+        }
         float32x4_t m0 = vdupq_n_f32(0.f), m1 = vdupq_n_f32(0.f);
         float32x4_t m2 = vdupq_n_f32(0.f), m3 = vdupq_n_f32(0.f);
         for (size_t k = 0; k < blk; k += 16) {
@@ -259,22 +308,28 @@ void add_inplace_neon(float *dst, const float *src, size_t n) noexcept {
         dst[i] += src[i];
 }
 
-void apply_rope_1d_vec(float *vec, const float *cos_tab, const float *sin_tab, int head_dim) noexcept {
+// Fused single-pass RMSNorm + 1D half-split RoPE (reads vec once after inv_rms, writes dst once).
+void rmsnorm_and_rope_vec(const float *src, float *dst, const float *w, const float *cos_tab, const float *sin_tab,
+                          int head_dim, float eps) noexcept {
+    const float inv_rms = inv_rms_f64_neon(src, size_t(head_dim), eps);
+    const float32x4_t vinv = vdupq_n_f32(inv_rms);
     const int half = head_dim / 2;
-    float *hi = vec + half;
+    const float *src_hi = src + half, *w_hi = w + half;
+    float *dst_hi = dst + half;
     int j = 0;
     for (; j + 4 <= half; j += 4) {
-        const float32x4_t x1 = vld1q_f32(vec + j);
-        const float32x4_t x2 = vld1q_f32(hi + j);
+        const float32x4_t x1 = vmulq_f32(vmulq_f32(vld1q_f32(src + j), vinv), vld1q_f32(w + j));
+        const float32x4_t x2 = vmulq_f32(vmulq_f32(vld1q_f32(src_hi + j), vinv), vld1q_f32(w_hi + j));
         const float32x4_t c = vld1q_f32(cos_tab + j);
         const float32x4_t s = vld1q_f32(sin_tab + j);
-        vst1q_f32(vec + j, vfmsq_f32(vmulq_f32(x1, c), x2, s));
-        vst1q_f32(hi + j, vfmaq_f32(vmulq_f32(x2, c), x1, s));
+        vst1q_f32(dst + j, vfmsq_f32(vmulq_f32(x1, c), x2, s));
+        vst1q_f32(dst_hi + j, vfmaq_f32(vmulq_f32(x2, c), x1, s));
     }
     for (; j < half; ++j) {
-        const float x1 = vec[j], x2 = hi[j];
-        vec[j] = x1 * cos_tab[j] - x2 * sin_tab[j];
-        hi[j] = x2 * cos_tab[j] + x1 * sin_tab[j];
+        const float x1 = (src[j] * inv_rms) * w[j];
+        const float x2 = (src_hi[j] * inv_rms) * w_hi[j];
+        dst[j] = x1 * cos_tab[j] - x2 * sin_tab[j];
+        dst_hi[j] = x2 * cos_tab[j] + x1 * sin_tab[j];
     }
 }
 
@@ -345,6 +400,77 @@ void attn_scores_neon(const float *q, const T *k_rows, int n_rows, int hd, float
     }
     for (; t < n_rows; ++t)
         scores[t] = dot_neon(q, k_rows + size_t(t) * size_t(hd), hd) * scale;
+}
+
+// GQA-2 paired attention scores: reads each FP32 K row once into registers while matching attn_scores_neon FP32 order.
+void attn_scores_gqa2_neon(const float *q0, const float *q1, const float *k_rows, int n_rows, int hd, float scale,
+                           float *scores0, float *scores1) noexcept {
+    const float32x4_t vscale = vdupq_n_f32(scale);
+    int t = 0;
+    for (; t + 4 <= n_rows; t += 4) {
+        const float *k0 = k_rows + size_t(t) * size_t(hd);
+        const float *k1 = k0 + hd, *k2 = k1 + hd, *k3 = k2 + hd;
+        float32x4_t ae0 = vdupq_n_f32(0.f), ao0 = ae0, ae1 = ae0, ao1 = ae0;
+        float32x4_t ae2 = ae0, ao2 = ae0, ae3 = ae0, ao3 = ae0;
+        float32x4_t be0 = ae0, bo0 = ae0, be1 = ae0, bo1 = ae0;
+        float32x4_t be2 = ae0, bo2 = ae0, be3 = ae0, bo3 = ae0;
+        int j = 0;
+        for (; j + 8 <= hd; j += 8) {
+            const float32x4_t qa0 = vld1q_f32(q0 + j), qa1 = vld1q_f32(q0 + j + 4);
+            const float32x4_t qb0 = vld1q_f32(q1 + j), qb1 = vld1q_f32(q1 + j + 4);
+            const float32x4_t k00 = vld1q_f32(k0 + j), k01 = vld1q_f32(k0 + j + 4);
+            const float32x4_t k10 = vld1q_f32(k1 + j), k11 = vld1q_f32(k1 + j + 4);
+            ae0 = vfmaq_f32(ae0, qa0, k00); ao0 = vfmaq_f32(ao0, qa1, k01);
+            ae1 = vfmaq_f32(ae1, qa0, k10); ao1 = vfmaq_f32(ao1, qa1, k11);
+            be0 = vfmaq_f32(be0, qb0, k00); bo0 = vfmaq_f32(bo0, qb1, k01);
+            be1 = vfmaq_f32(be1, qb0, k10); bo1 = vfmaq_f32(bo1, qb1, k11);
+            const float32x4_t k20 = vld1q_f32(k2 + j), k21 = vld1q_f32(k2 + j + 4);
+            const float32x4_t k30 = vld1q_f32(k3 + j), k31 = vld1q_f32(k3 + j + 4);
+            ae2 = vfmaq_f32(ae2, qa0, k20); ao2 = vfmaq_f32(ao2, qa1, k21);
+            ae3 = vfmaq_f32(ae3, qa0, k30); ao3 = vfmaq_f32(ao3, qa1, k31);
+            be2 = vfmaq_f32(be2, qb0, k20); bo2 = vfmaq_f32(bo2, qb1, k21);
+            be3 = vfmaq_f32(be3, qb0, k30); bo3 = vfmaq_f32(bo3, qb1, k31);
+        }
+        const float32x4_t sa0 = vaddq_f32(ae0, ao0), sa1 = vaddq_f32(ae1, ao1);
+        const float32x4_t sa2 = vaddq_f32(ae2, ao2), sa3 = vaddq_f32(ae3, ao3);
+        const float32x4_t sb0 = vaddq_f32(be0, bo0), sb1 = vaddq_f32(be1, bo1);
+        const float32x4_t sb2 = vaddq_f32(be2, bo2), sb3 = vaddq_f32(be3, bo3);
+        vst1q_f32(scores0 + t, vmulq_f32(vpaddq_f32(vpaddq_f32(sa0, sa1), vpaddq_f32(sa2, sa3)), vscale));
+        vst1q_f32(scores1 + t, vmulq_f32(vpaddq_f32(vpaddq_f32(sb0, sb1), vpaddq_f32(sb2, sb3)), vscale));
+        if (j < hd) {
+            for (int r = 0; r < 4; ++r) {
+                float t0 = 0.f, t1 = 0.f;
+                const float *kr = k_rows + size_t(t + r) * size_t(hd);
+                for (int jj = j; jj < hd; ++jj) {
+                    const float kv = kr[jj];
+                    t0 += q0[jj] * kv;
+                    t1 += q1[jj] * kv;
+                }
+                scores0[t + r] += t0 * scale;
+                scores1[t + r] += t1 * scale;
+            }
+        }
+    }
+    for (; t < n_rows; ++t) {
+        const float *k = k_rows + size_t(t) * size_t(hd);
+        float32x4_t ae = vdupq_n_f32(0.f), ao = ae, be = ae, bo = ae;
+        int j = 0;
+        for (; j + 8 <= hd; j += 8) {
+            const float32x4_t k0 = vld1q_f32(k + j), k1 = vld1q_f32(k + j + 4);
+            ae = vfmaq_f32(ae, vld1q_f32(q0 + j), k0);
+            ao = vfmaq_f32(ao, vld1q_f32(q0 + j + 4), k1);
+            be = vfmaq_f32(be, vld1q_f32(q1 + j), k0);
+            bo = vfmaq_f32(bo, vld1q_f32(q1 + j + 4), k1);
+        }
+        float s0 = vaddvq_f32(vaddq_f32(ae, ao)), s1 = vaddvq_f32(vaddq_f32(be, bo));
+        for (; j < hd; ++j) {
+            const float kv = k[j];
+            s0 += q0[j] * kv;
+            s1 += q1[j] * kv;
+        }
+        scores0[t] = s0 * scale;
+        scores1[t] = s1 * scale;
+    }
 }
 
 // Fast vectorized NEON exp(x) for non-positive x <= 0 (softmax shifted logits) using degree-6 Horner polynomial.
@@ -484,6 +610,67 @@ void weighted_sum_rows_neon(const float *probs, const T *rows, int n_rows, int h
     }
 }
 
+// GQA-2 paired weighted sum: reads each FP32 V row once into registers and accumulates two head outputs across 32-float tiles.
+void weighted_sum_gqa2_neon(const float *probs0, const float *probs1, const float *rows, int n_rows, int head_dim,
+                            float *out0, float *out1) noexcept {
+    int j = 0;
+    for (; j + 32 <= head_dim; j += 32) {
+        float32x4_t aa0 = vdupq_n_f32(0.f), aa1 = aa0, aa2 = aa0, aa3 = aa0;
+        float32x4_t aa4 = aa0, aa5 = aa0, aa6 = aa0, aa7 = aa0;
+        float32x4_t bb0 = aa0, bb1 = aa0, bb2 = aa0, bb3 = aa0;
+        float32x4_t bb4 = aa0, bb5 = aa0, bb6 = aa0, bb7 = aa0;
+        for (int t = 0; t < n_rows; ++t) {
+            const float p0 = probs0[t], p1 = probs1[t];
+            if (p0 == 0.f && p1 == 0.f)
+                continue;
+            const float *v = rows + size_t(t) * size_t(head_dim) + j;
+            const float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
+            const float32x4_t v0 = vld1q_f32(v + 0),  v1 = vld1q_f32(v + 4);
+            const float32x4_t v2 = vld1q_f32(v + 8),  v3 = vld1q_f32(v + 12);
+            aa0 = vfmaq_f32(aa0, v0, vp0); bb0 = vfmaq_f32(bb0, v0, vp1);
+            aa1 = vfmaq_f32(aa1, v1, vp0); bb1 = vfmaq_f32(bb1, v1, vp1);
+            aa2 = vfmaq_f32(aa2, v2, vp0); bb2 = vfmaq_f32(bb2, v2, vp1);
+            aa3 = vfmaq_f32(aa3, v3, vp0); bb3 = vfmaq_f32(bb3, v3, vp1);
+            const float32x4_t v4 = vld1q_f32(v + 16), v5 = vld1q_f32(v + 20);
+            const float32x4_t v6 = vld1q_f32(v + 24), v7 = vld1q_f32(v + 28);
+            aa4 = vfmaq_f32(aa4, v4, vp0); bb4 = vfmaq_f32(bb4, v4, vp1);
+            aa5 = vfmaq_f32(aa5, v5, vp0); bb5 = vfmaq_f32(bb5, v5, vp1);
+            aa6 = vfmaq_f32(aa6, v6, vp0); bb6 = vfmaq_f32(bb6, v6, vp1);
+            aa7 = vfmaq_f32(aa7, v7, vp0); bb7 = vfmaq_f32(bb7, v7, vp1);
+        }
+        vst1q_f32(out0 + j + 0, aa0);  vst1q_f32(out1 + j + 0, bb0);
+        vst1q_f32(out0 + j + 4, aa1);  vst1q_f32(out1 + j + 4, bb1);
+        vst1q_f32(out0 + j + 8, aa2);  vst1q_f32(out1 + j + 8, bb2);
+        vst1q_f32(out0 + j + 12, aa3); vst1q_f32(out1 + j + 12, bb3);
+        vst1q_f32(out0 + j + 16, aa4); vst1q_f32(out1 + j + 16, bb4);
+        vst1q_f32(out0 + j + 20, aa5); vst1q_f32(out1 + j + 20, bb5);
+        vst1q_f32(out0 + j + 24, aa6); vst1q_f32(out1 + j + 24, bb6);
+        vst1q_f32(out0 + j + 28, aa7); vst1q_f32(out1 + j + 28, bb7);
+    }
+    if (j < head_dim) {
+        std::fill_n(out0 + j, size_t(head_dim - j), 0.f);
+        std::fill_n(out1 + j, size_t(head_dim - j), 0.f);
+        for (int t = 0; t < n_rows; ++t) {
+            const float p0 = probs0[t], p1 = probs1[t];
+            if (p0 == 0.f && p1 == 0.f)
+                continue;
+            const float *v_row = rows + size_t(t) * size_t(head_dim);
+            const float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
+            int jj = j;
+            for (; jj + 4 <= head_dim; jj += 4) {
+                const float32x4_t vv = vld1q_f32(v_row + jj);
+                vst1q_f32(out0 + jj, vfmaq_f32(vld1q_f32(out0 + jj), vv, vp0));
+                vst1q_f32(out1 + jj, vfmaq_f32(vld1q_f32(out1 + jj), vv, vp1));
+            }
+            for (; jj < head_dim; ++jj) {
+                const float vv = v_row[jj];
+                out0[jj] += p0 * vv;
+                out1[jj] += p1 * vv;
+            }
+        }
+    }
+}
+
 template <typename Fn> void parallel_for_heads(simd::LaneTeam &team, int n_heads, bool enable_parallel, Fn &&fn) {
     if (enable_parallel && team.lanes() > 1 && n_heads > 1) {
         struct HeadJob {
@@ -493,20 +680,54 @@ template <typename Fn> void parallel_for_heads(simd::LaneTeam &team, int n_heads
             HeadJob(Fn *f, size_t n) : func(f), count(n) {}
         };
         HeadJob job(&fn, size_t(n_heads));
-        const auto worker = [](void *ctx, size_t /*lane*/) {
+        const auto worker = [](void *ctx, size_t lane_id) {
             auto &j = *static_cast<HeadJob *>(ctx);
             for (;;) {
                 const size_t qh = j.next.fetch_add(1, std::memory_order_relaxed);
                 if (qh >= j.count)
                     break;
-                (*j.func)(int(qh));
+                if constexpr (std::is_invocable_v<Fn &, int, size_t>)
+                    (*j.func)(int(qh), lane_id);
+                else
+                    (*j.func)(int(qh));
             }
         };
         team.parallel_for_steal(std::min(size_t(n_heads), team.lanes()), worker, &job);
     } else {
-        for (int qh = 0; qh < n_heads; ++qh)
-            fn(qh);
+        for (int qh = 0; qh < n_heads; ++qh) {
+            if constexpr (std::is_invocable_v<Fn &, int, size_t>)
+                fn(qh, size_t(0));
+            else
+                fn(qh);
+        }
     }
+}
+
+// Runs `fn(idx[, lane_id])` sequentially or across LaneTeam workers, propagating failures uniformly.
+template <typename Fn>
+void parallel_for_checked(simd::LaneTeam &team, int count, bool enable_parallel, const char *err_msg, Fn &&fn) {
+    if (!enable_parallel || team.lanes() <= 1 || count <= 1) {
+        for (int i = 0; i < count; ++i) {
+            if constexpr (std::is_invocable_v<Fn &, int, size_t>)
+                fn(i, size_t(0));
+            else
+                fn(i);
+        }
+        return;
+    }
+    std::atomic<bool> ok{true};
+    parallel_for_heads(team, count, true, [&](int idx, size_t lane_id) {
+        try {
+            if constexpr (std::is_invocable_v<Fn &, int, size_t>)
+                fn(idx, lane_id);
+            else
+                fn(idx);
+        } catch (...) {
+            ok.store(false, std::memory_order_relaxed);
+        }
+    });
+    if (!ok.load(std::memory_order_relaxed))
+        throw std::runtime_error(err_msg);
 }
 
 struct LogitSummary {
@@ -516,7 +737,8 @@ struct LogitSummary {
     double z_sum = 0.0;
 };
 
-// NEON 16-wide top-1/top-2 + tail-pruned partition sum (diff > -22.f), exact on ties and non-finite edge cases.
+// Hybrid NEON 16-wide top-1/top-2 + tail-pruned partition sum (diff > -22.f): fast-skips blocks completely below
+// cutoff and vectorizes active blocks via fast_exp_nonpos_f32x4 without scalar std::exp loops.
 LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
     LogitSummary out{};
     if (n_vocab <= 0)
@@ -545,54 +767,75 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
     }
 
     int best_id = -1;
-    float second_logit = -std::numeric_limits<float>::infinity();
-    double z_sum = 0.0;
     const float32x4_t vbest = vdupq_n_f32(best_logit);
     const float32x4_t vcut = vdupq_n_f32(-22.f);
-    float32x4_t s0 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
-    float32x4_t s1 = s0, s2 = s0, s3 = s0;
+    const float32x4_t vneg_inf = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+    float32x4_t s0 = vneg_inf, s1 = vneg_inf, s2 = vneg_inf, s3 = vneg_inf;
+    uint32x4_t neg_eq_cnt = vdupq_n_u32(0u);
+    float64x2_t z0 = vdupq_n_f64(0.0), z1 = vdupq_n_f64(0.0);
 
     for (v = 0; v + 16 <= n_vocab; v += 16) {
         const float32x4_t a0 = vld1q_f32(logits + v), a1 = vld1q_f32(logits + v + 4);
         const float32x4_t a2 = vld1q_f32(logits + v + 8), a3 = vld1q_f32(logits + v + 12);
-        const uint32x4_t mask = vorrq_u32(
-            vorrq_u32(vcgtq_f32(vsubq_f32(a0, vbest), vcut), vcgtq_f32(vsubq_f32(a1, vbest), vcut)),
-            vorrq_u32(vcgtq_f32(vsubq_f32(a2, vbest), vcut), vcgtq_f32(vsubq_f32(a3, vbest), vcut)));
-        if (vmaxvq_u32(mask) == 0u) {
+        const float32x4_t d0 = vsubq_f32(a0, vbest), d1 = vsubq_f32(a1, vbest);
+        const float32x4_t d2 = vsubq_f32(a2, vbest), d3 = vsubq_f32(a3, vbest);
+        const uint32x4_t g0 = vcgtq_f32(d0, vcut), g1 = vcgtq_f32(d1, vcut);
+        const uint32x4_t g2 = vcgtq_f32(d2, vcut), g3 = vcgtq_f32(d3, vcut);
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(g0, g1), vorrq_u32(g2, g3))) == 0u) {
             s0 = vmaxq_f32(s0, a0);
             s1 = vmaxq_f32(s1, a1);
             s2 = vmaxq_f32(s2, a2);
             s3 = vmaxq_f32(s3, a3);
             continue;
         }
-        for (int k = 0; k < 16; ++k) {
-            const float lg = logits[v + k];
-            if (best_id < 0 && lg == best_logit)
-                best_id = v + k;
-            else if (lg > second_logit)
-                second_logit = lg;
-            const float diff = lg - best_logit;
-            if (diff > -22.f)
-                z_sum += double(std::exp(diff));
+        const uint32x4_t b0 = vceqq_f32(a0, vbest), b1 = vceqq_f32(a1, vbest);
+        const uint32x4_t b2 = vceqq_f32(a2, vbest), b3 = vceqq_f32(a3, vbest);
+        if (best_id < 0 && vmaxvq_u32(vorrq_u32(vorrq_u32(b0, b1), vorrq_u32(b2, b3))) != 0u) {
+            for (int k = 0; k < 16; ++k) {
+                if (logits[v + k] == best_logit) {
+                    best_id = v + k;
+                    break;
+                }
+            }
         }
+        neg_eq_cnt = vaddq_u32(neg_eq_cnt, vaddq_u32(vaddq_u32(b0, b1), vaddq_u32(b2, b3)));
+        s0 = vmaxq_f32(s0, vbslq_f32(b0, vneg_inf, a0));
+        s1 = vmaxq_f32(s1, vbslq_f32(b1, vneg_inf, a1));
+        s2 = vmaxq_f32(s2, vbslq_f32(b2, vneg_inf, a2));
+        s3 = vmaxq_f32(s3, vbslq_f32(b3, vneg_inf, a3));
+
+        const float32x4_t e0 = vreinterpretq_f32_u32(vandq_u32(g0, vreinterpretq_u32_f32(fast_exp_nonpos_f32x4(d0))));
+        const float32x4_t e1 = vreinterpretq_f32_u32(vandq_u32(g1, vreinterpretq_u32_f32(fast_exp_nonpos_f32x4(d1))));
+        const float32x4_t e2 = vreinterpretq_f32_u32(vandq_u32(g2, vreinterpretq_u32_f32(fast_exp_nonpos_f32x4(d2))));
+        const float32x4_t e3 = vreinterpretq_f32_u32(vandq_u32(g3, vreinterpretq_u32_f32(fast_exp_nonpos_f32x4(d3))));
+        const float32x4_t e = vaddq_f32(vaddq_f32(e0, e1), vaddq_f32(e2, e3));
+        z0 = vaddq_f64(z0, vcvt_f64_f32(vget_low_f32(e)));
+        z1 = vaddq_f64(z1, vcvt_high_f64_f32(e));
     }
+    double z_sum = vaddvq_f64(vaddq_f64(z0, z1));
+    float second_logit = vmaxvq_f32(vmaxq_f32(vmaxq_f32(s0, s1), vmaxq_f32(s2, s3)));
+    uint32_t eq_total = uint32_t(0) - vaddvq_u32(neg_eq_cnt);
     for (; v < n_vocab; ++v) {
         const float lg = logits[v];
-        if (best_id < 0 && lg == best_logit)
-            best_id = v;
-        else if (lg > second_logit)
+        if (lg == best_logit) {
+            if (best_id < 0)
+                best_id = v;
+            ++eq_total;
+        } else if (lg > second_logit) {
             second_logit = lg;
+        }
         const float diff = lg - best_logit;
         if (diff > -22.f)
             z_sum += double(std::exp(diff));
     }
-    const float sec_vec = vmaxvq_f32(vmaxq_f32(vmaxq_f32(s0, s1), vmaxq_f32(s2, s3)));
+    if (eq_total >= 2u)
+        second_logit = best_logit;
     assert(best_id >= 0 && z_sum >= 1.0);
     if (best_id < 0 || !(z_sum >= 1.0))
         throw std::runtime_error("cohere: invalid logit summary");
     out.best_id = best_id;
     out.best_logit = best_logit;
-    out.second_logit = std::max(second_logit, sec_vec);
+    out.second_logit = second_logit;
     out.z_sum = z_sum;
     return out;
 }
@@ -796,9 +1039,13 @@ struct DecodeSession {
         dsp::reserve_buf(sc.cross_v, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
         dsp::reserve_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
         dsp::reserve_buf(sc.self_v, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
+        const size_t cross_score_slots =
+            (valid_t > 128 && team.lanes() > 1) ? std::max<size_t>(team.lanes(), size_t(1)) * size_t(q_heads)
+                                                : size_t(q_heads);
+        const size_t sa_score_slots = (gqa_group == 2 && (q_heads % 2) == 0) ? 2u : 1u;
         dsp::reserve_buf(sc.logits, std::max(size_t(verif_cap) * size_t(n_vocab), kv_tmp_floats));
-        dsp::reserve_buf(sc.scores, size_t(max_pos));
-        dsp::reserve_buf(sc.cross_scores, size_t(q_heads) * cross_score_stride);
+        dsp::reserve_buf(sc.scores, sa_score_slots * align_up_32(size_t(max_pos)));
+        dsp::reserve_buf(sc.cross_scores, cross_score_slots * cross_score_stride);
         dsp::reserve_buf(sc.cos_tab, size_t(hd));
         dsp::reserve_buf(sc.q_buf, q_buf_bytes);
         dsp::reserve_buf(sc.pf_s, size_t(pf_cap) * max_pf_blocks);
@@ -840,12 +1087,14 @@ struct DecodeSession {
     }
 
     void quantize_norm_rows_b64(const float *x_rows, const float *norm_w, int rows, bool keep_norm = false) {
-        for (int i = 0; i < rows; ++i) {
-            float *norm_dst = keep_norm ? (sc.pf_gu.data() + size_t(i) * size_t(d_dec)) : nullptr;
-            rmsnorm_and_quantize_b64(x_rows + size_t(i) * size_t(d_dec), norm_w, size_t(d_dec), eps, norm_dst,
-                                     sc.q_buf.data() + size_t(i) * size_t(d_dec),
-                                     sc.pf_s.data() + size_t(i) * dec_blocks);
-        }
+        parallel_for_checked(
+            team, rows, !keep_norm && rows >= 4, "cohere: non-finite activation during RMSNorm quantization",
+            [&](int row_i) {
+                float *norm_dst = keep_norm ? (sc.pf_gu.data() + size_t(row_i) * size_t(d_dec)) : nullptr;
+                rmsnorm_and_quantize_b64(x_rows + size_t(row_i) * size_t(d_dec), norm_w, size_t(d_dec), eps, norm_dst,
+                                         sc.q_buf.data() + size_t(row_i) * size_t(d_dec),
+                                         sc.pf_s.data() + size_t(row_i) * dec_blocks);
+            });
     }
 
     void rope_for(int pos, const float *&c_ptr, const float *&s_ptr) {
@@ -871,24 +1120,12 @@ struct DecodeSession {
         float *kv_tmp = sc.logits.data();
         float *enc_s = kv_tmp + size_t(valid_t) * kv_stride;
 
-        if (valid_t >= 32 && team.lanes() > 1) {
-            std::atomic<bool> q_ok{true};
-            parallel_for_heads(team, valid_t, true, [&](int t) {
-                try {
-                    (void)simd::quantize_vec_b64(enc_row + size_t(t) * size_t(d_enc), enc_q + size_t(t) * size_t(d_enc),
-                                                 enc_s + size_t(t) * enc_blocks, size_t(d_enc));
-                } catch (...) {
-                    q_ok.store(false, std::memory_order_relaxed);
-                }
-            });
-            if (!q_ok.load(std::memory_order_relaxed))
-                throw std::runtime_error("cohere: non-finite encoder activation during cross-KV quantization");
-        } else {
-            for (int t = 0; t < valid_t; ++t) {
+        parallel_for_checked(
+            team, valid_t, valid_t >= 32, "cohere: non-finite encoder activation during cross-KV quantization",
+            [&](int t) {
                 (void)simd::quantize_vec_b64(enc_row + size_t(t) * size_t(d_enc), enc_q + size_t(t) * size_t(d_enc),
                                              enc_s + size_t(t) * enc_blocks, size_t(d_enc));
-            }
-        }
+            });
         for (int l = 0; l < n_layers; ++l) {
             const auto &ly = dec.layers[size_t(l)];
             linear_b64(ly.cross_kv, enc_q, enc_s, valid_t, kv_tmp);
@@ -924,61 +1161,102 @@ struct DecodeSession {
         if (norm_q) {
             for (int qh = 0; qh < q_heads; ++qh) {
                 float *qh_vec = q_ptr + size_t(qh * hd);
-                rmsnorm_inplace(qh_vec, ly.self_qn.data(), size_t(hd), eps);
-                apply_rope_1d_vec(qh_vec, c_tab, s_tab, hd);
+                rmsnorm_and_rope_vec(qh_vec, qh_vec, ly.self_qn.data(), c_tab, s_tab, hd, eps);
             }
         }
         for (int kh = 0; kh < kv_heads; ++kh) {
-            float *kh_vec = k_ptr + size_t(kh * hd);
-            rmsnorm_inplace(kh_vec, ly.self_kn.data(), size_t(hd), eps);
-            apply_rope_1d_vec(kh_vec, c_tab, s_tab, hd);
+            const float *kh_vec = k_ptr + size_t(kh * hd);
             const size_t cache_off =
                 ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(pos)) * size_t(hd);
-            std::copy_n(kh_vec, hd, sc.self_k.data() + cache_off);
+            rmsnorm_and_rope_vec(kh_vec, sc.self_k.data() + cache_off, ly.self_kn.data(), c_tab, s_tab, hd, eps);
             std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
         }
     }
 
-    void run_self_attn(int l, int seq_len, const float *q_ptr, float *attn_out) {
-        float *scores = sc.scores.data();
+    void run_self_attn(int l, int seq_len, const float *q_ptr, float *attn_out, float *scores_buf) {
+        if (gqa_group == 2 && (q_heads % 2) == 0) {
+            const size_t pair_stride = align_up_32(size_t(seq_len));
+            float *s0 = scores_buf;
+            float *s1 = scores_buf + pair_stride;
+            for (int kh = 0; kh < kv_heads; ++kh) {
+                const int qh = 2 * kh;
+                const size_t kv_off = (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
+                const float *q0 = q_ptr + size_t(qh * hd);
+                const float *q1 = q0 + hd;
+                attn_scores_gqa2_neon(q0, q1, sc.self_k.data() + kv_off, seq_len, hd, inv_sqrt_hd, s0, s1);
+                if (!softmax_inplace(s0, seq_len) || !softmax_inplace(s1, seq_len))
+                    throw std::runtime_error("cohere: non-finite self-attention scores");
+                float *o0 = attn_out + size_t(qh * hd);
+                float *o1 = o0 + hd;
+                weighted_sum_gqa2_neon(s0, s1, sc.self_v.data() + kv_off, seq_len, hd, o0, o1);
+            }
+            return;
+        }
         for (int qh = 0; qh < q_heads; ++qh) {
             const int kh = qh / gqa_group;
             const size_t kv_off = (size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) * size_t(hd);
-            attn_scores_neon(q_ptr + size_t(qh * hd), sc.self_k.data() + kv_off, seq_len, hd, inv_sqrt_hd, scores);
-            if (!softmax_inplace(scores, seq_len))
+            attn_scores_neon(q_ptr + size_t(qh * hd), sc.self_k.data() + kv_off, seq_len, hd, inv_sqrt_hd, scores_buf);
+            if (!softmax_inplace(scores_buf, seq_len))
                 throw std::runtime_error("cohere: non-finite self-attention scores");
-            weighted_sum_rows_neon(scores, sc.self_v.data() + kv_off, seq_len, hd, attn_out + size_t(qh * hd));
+            weighted_sum_rows_neon(scores_buf, sc.self_v.data() + kv_off, seq_len, hd, attn_out + size_t(qh * hd));
         }
     }
 
     void run_cross_attn_with_buf(int l, float *align_dst, float *cq_ptr, const float *cross_qn, float *attn_out,
-                                 float *scores_buf, size_t score_stride) {
+                                 float *scores_buf, size_t score_stride, bool parallel_heads = false) {
         const size_t head_stride = size_t(valid_t) * size_t(hd);
         const float16_t *ck_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
         const float16_t *cv_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
+        const bool per_head_scores = parallel_heads || (align_dst != nullptr);
 
-        for (int qh = 0; qh < q_heads; ++qh) {
+        std::atomic<bool> head_ok{true};
+        parallel_for_heads(team, q_heads, parallel_heads, [&](int qh) {
             float *cq_vec = cq_ptr + size_t(qh * hd);
             rmsnorm_inplace(cq_vec, cross_qn, size_t(hd), eps);
-            float *h_scores = scores_buf + (align_dst ? size_t(qh) * score_stride : 0u);
+            float *h_scores = scores_buf + (per_head_scores ? size_t(qh) * score_stride : 0u);
             attn_scores_neon(cq_vec, ck_layer + size_t(qh) * head_stride, valid_t, hd, inv_sqrt_hd, h_scores);
-            if (!softmax_inplace(h_scores, valid_t))
-                throw std::runtime_error("cohere: non-finite cross-attention scores");
+            if (!softmax_inplace(h_scores, valid_t)) {
+                head_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
             weighted_sum_rows_neon(h_scores, cv_layer + size_t(qh) * head_stride, valid_t, hd,
                                    attn_out + size_t(qh * hd));
-        }
+        });
+        if (!head_ok.load(std::memory_order_relaxed))
+            throw std::runtime_error("cohere: non-finite cross-attention scores");
         if (align_dst) {
             const float inv_qh = 1.f / float(q_heads);
-            for (int qh = 0; qh < q_heads; ++qh) {
-                const float *h_scores = scores_buf + size_t(qh) * score_stride;
-                for (int t = 0; t < valid_t; ++t)
-                    align_dst[size_t(t)] += h_scores[t] * inv_qh;
+            if (q_heads == 8) {
+                const float *s0 = scores_buf + 0u * score_stride, *s1 = scores_buf + 1u * score_stride;
+                const float *s2 = scores_buf + 2u * score_stride, *s3 = scores_buf + 3u * score_stride;
+                const float *s4 = scores_buf + 4u * score_stride, *s5 = scores_buf + 5u * score_stride;
+                const float *s6 = scores_buf + 6u * score_stride, *s7 = scores_buf + 7u * score_stride;
+                const float32x4_t vinv = vdupq_n_f32(inv_qh);
+                int t = 0;
+                for (; t + 4 <= valid_t; t += 4) {
+                    const float32x4_t sum0 = vaddq_f32(vaddq_f32(vld1q_f32(s0 + t), vld1q_f32(s1 + t)),
+                                                       vaddq_f32(vld1q_f32(s2 + t), vld1q_f32(s3 + t)));
+                    const float32x4_t sum1 = vaddq_f32(vaddq_f32(vld1q_f32(s4 + t), vld1q_f32(s5 + t)),
+                                                       vaddq_f32(vld1q_f32(s6 + t), vld1q_f32(s7 + t)));
+                    vst1q_f32(align_dst + t, vfmaq_f32(vld1q_f32(align_dst + t), vaddq_f32(sum0, sum1), vinv));
+                }
+                for (; t < valid_t; ++t) {
+                    align_dst[t] += (s0[t] + s1[t] + s2[t] + s3[t] + s4[t] + s5[t] + s6[t] + s7[t]) * inv_qh;
+                }
+            } else {
+                for (int qh = 0; qh < q_heads; ++qh) {
+                    const float *h_scores = scores_buf + size_t(qh) * score_stride;
+                    for (int t = 0; t < valid_t; ++t)
+                        align_dst[size_t(t)] += h_scores[t] * inv_qh;
+                }
             }
         }
     }
 
-    void run_cross_attn(int l, float *align_dst, float *cq_ptr, const float *cross_qn, float *attn_out) {
-        run_cross_attn_with_buf(l, align_dst, cq_ptr, cross_qn, attn_out, sc.cross_scores.data(), cross_score_stride);
+    void run_cross_attn(int l, float *align_dst, float *cq_ptr, const float *cross_qn, float *attn_out,
+                        bool parallel_heads) {
+        run_cross_attn_with_buf(l, align_dst, cq_ptr, cross_qn, attn_out, sc.cross_scores.data(), cross_score_stride,
+                                parallel_heads);
     }
 
     // Guard against degenerate periodic repetition loops (periods 1..8) within generated tokens.
@@ -1099,47 +1377,40 @@ struct DecodeSession {
                 apply_qk_rope_and_cache(l, base_pos + i, work + size_t(i) * size_t(qkv_dim),
                                         /*norm_q=*/i >= post_off, c_tab, s_tab);
             }
-            for (int i = 0; i < post_cnt; ++i) {
-                const int pos = base_pos + post_off + i;
-                float *attn_out = sc.attn_cat.data() + size_t(i) * size_t(d_dec);
-                run_self_attn(l, pos + 1, work + size_t(post_off + i) * size_t(qkv_dim), attn_out);
-                (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(i) * size_t(d_dec),
-                                             sc.pf_s.data() + size_t(i) * dec_blocks, size_t(d_dec));
-            }
+            const size_t sa_score_slots = (gqa_group == 2 && (q_heads % 2) == 0) ? 2u : 1u;
+            const bool par_sa = (post_cnt >= 4 && team.lanes() > 1 && sa_score_slots * align_up_32(size_t(max_pos)) <= 2048u);
+            parallel_for_checked(team, post_cnt, par_sa, "cohere: non-finite self-attention scores", [&](int row_i) {
+                alignas(128) std::array<float, 2048> local_sa_scores{};
+                const int pos = base_pos + post_off + row_i;
+                float *attn_out = sc.attn_cat.data() + size_t(row_i) * size_t(d_dec);
+                run_self_attn(l, pos + 1, work + size_t(post_off + row_i) * size_t(qkv_dim), attn_out,
+                              par_sa ? local_sa_scores.data() : sc.scores.data());
+                (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(row_i) * size_t(d_dec),
+                                             sc.pf_s.data() + size_t(row_i) * dec_blocks, size_t(d_dec));
+            });
             linear_b64(ly.self_o, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
 
             // b) Cross-attention over active post_cnt tail (leaves sc.attn_cat populated with cross-attn output).
             quantize_norm_rows_b64(x_post, ly.cross_norm.data(), post_cnt);
             linear_b64(ly.cross_q, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
-            if (post_cnt >= 4 && team.lanes() > 1 && valid_t <= 128 && q_heads <= 16) {
-                std::atomic<bool> ca_ok{true};
-                parallel_for_heads(team, post_cnt, true, [&](int i) {
-                    try {
-                        alignas(64) std::array<float, 16 * 128> local_scores{};
-                        const int pos = base_pos + post_off + i;
-                        float *attn_out = sc.attn_cat.data() + size_t(i) * size_t(d_dec);
-                        float *align_dst = nullptr;
-                        if (l == align_layer && pos >= prompt_len - 1) {
-                            const size_t step_idx = size_t(pos - (prompt_len - 1));
-                            assert(step_idx < size_t(max_gen));
-                            align_dst = sc.token_attn.data() + step_idx * size_t(valid_t);
-                            std::fill_n(align_dst, size_t(valid_t), 0.f);
+            const bool par_ca_rows = (post_cnt >= 4 && team.lanes() > 1 && q_heads <= 16);
+            const bool par_ca_heads = (!par_ca_rows && team.lanes() > 1 && valid_t >= 32 && q_heads > 1);
+            parallel_for_checked(
+                team, post_cnt, par_ca_rows, "cohere: non-finite cross-attention scores", [&](int row_i, size_t lane_id) {
+                    alignas(128) std::array<float, 16 * 128> local_scores{};
+                    float *s_buf = sc.cross_scores.data();
+                    size_t s_stride = cross_score_stride;
+                    if (par_ca_rows) {
+                        if (valid_t <= 128) {
+                            s_buf = local_scores.data();
+                            s_stride = 128u;
+                        } else {
+                            s_buf = sc.cross_scores.data() + lane_id * size_t(q_heads) * s_stride;
                         }
-                        run_cross_attn_with_buf(l, align_dst, work + size_t(i) * size_t(cq_dim), ly.cross_qn.data(),
-                                                attn_out, local_scores.data(), 128u);
-                        (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(i) * size_t(cq_dim),
-                                                     sc.pf_s.data() + size_t(i) * cq_blocks, size_t(cq_dim));
-                    } catch (...) {
-                        ca_ok.store(false, std::memory_order_relaxed);
                     }
-                });
-                if (!ca_ok.load(std::memory_order_relaxed))
-                    throw std::runtime_error("cohere: non-finite cross-attention scores");
-            } else {
-                for (int i = 0; i < post_cnt; ++i) {
-                    const int pos = base_pos + post_off + i;
-                    float *attn_out = sc.attn_cat.data() + size_t(i) * size_t(d_dec);
+                    const int pos = base_pos + post_off + row_i;
+                    float *attn_out = sc.attn_cat.data() + size_t(row_i) * size_t(d_dec);
                     float *align_dst = nullptr;
                     if (l == align_layer && pos >= prompt_len - 1) {
                         const size_t step_idx = size_t(pos - (prompt_len - 1));
@@ -1147,22 +1418,23 @@ struct DecodeSession {
                         align_dst = sc.token_attn.data() + step_idx * size_t(valid_t);
                         std::fill_n(align_dst, size_t(valid_t), 0.f);
                     }
-                    run_cross_attn(l, align_dst, work + size_t(i) * size_t(cq_dim), ly.cross_qn.data(), attn_out);
-                    (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(i) * size_t(cq_dim),
-                                                 sc.pf_s.data() + size_t(i) * cq_blocks, size_t(cq_dim));
-                }
-            }
+                    run_cross_attn_with_buf(l, align_dst, work + size_t(row_i) * size_t(cq_dim), ly.cross_qn.data(),
+                                            attn_out, s_buf, s_stride, par_ca_heads);
+                    (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(row_i) * size_t(cq_dim),
+                                                 sc.pf_s.data() + size_t(row_i) * cq_blocks, size_t(cq_dim));
+                });
             linear_b64(ly.cross_o, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
 
             // c) SwiGLU FFN over active post_cnt tail.
             quantize_norm_rows_b64(x_post, ly.ffn_norm.data(), post_cnt);
             linear_b64(ly.ffn_gu, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
-            for (int i = 0; i < post_cnt; ++i) {
-                swiglu_and_quantize_b64(work + size_t(i) * size_t(2 * d_ffn), size_t(d_ffn),
-                                        sc.q_buf.data() + size_t(i) * size_t(d_ffn),
-                                        sc.pf_s.data() + size_t(i) * ffn_blocks);
-            }
+            parallel_for_checked(
+                team, post_cnt, post_cnt >= 4, "cohere: non-finite activation during SwiGLU quantization", [&](int row_i) {
+                    swiglu_and_quantize_b64(work + size_t(row_i) * size_t(2 * d_ffn), size_t(d_ffn),
+                                            sc.q_buf.data() + size_t(row_i) * size_t(d_ffn),
+                                            sc.pf_s.data() + size_t(row_i) * ffn_blocks);
+                });
             linear_b64(ly.ffn_down, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
         }

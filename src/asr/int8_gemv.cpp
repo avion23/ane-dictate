@@ -342,17 +342,19 @@ template <bool HasBias> void run_lane(void *ctx, size_t /*lane*/) {
 }
 
 // Choose a multiple-of-12 batch block (divisible by both 4x6 gemm8 and 4x4 gemm8_b64 tiles) so X_blk + 32 weight
-// rows stay inside the 128 KiB P-core L1D: e.g. cols=1280 -> 48, cols=768 -> 96, cols=512 -> 120.
-constexpr size_t gemm_batch_blk(size_t cols) noexcept {
+// rows stay inside the 128 KiB P-core L1D: e.g. cols=1280 -> 48 (60 for 4-bit Matrix4), cols=1024 -> 60 (84 for Q4).
+constexpr size_t gemm_batch_blk_for(size_t cols, size_t w_32_bytes) noexcept {
     constexpr size_t l1d_budget = 100u << 10;
-    const size_t w_32 = 32u * cols;
-    const size_t x_budget = l1d_budget > w_32 ? (l1d_budget - w_32) : size_t(60u << 10);
+    const size_t x_budget = l1d_budget > w_32_bytes ? (l1d_budget - w_32_bytes) : size_t(60u << 10);
     const size_t raw = cols > 0 ? (x_budget / cols) : size_t(48);
     const size_t aligned = (raw / 12u) * 12u;
     return std::clamp<size_t>(aligned, 48u, 120u);
 }
 
-static_assert(gemm_batch_blk(3072) == 48 && gemm_batch_blk(1024) >= 48);
+constexpr size_t gemm_batch_blk(size_t cols) noexcept { return gemm_batch_blk_for(cols, 32u * cols); }
+constexpr size_t gemm4_batch_blk(size_t cols) noexcept { return gemm_batch_blk_for(cols, 16u * cols); }
+
+static_assert(gemm_batch_blk(3072) == 48 && gemm_batch_blk(1024) >= 48 && gemm4_batch_blk(1280) == 60);
 
 template <bool HasBias>
 void run_gemm_rows(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t r_start,
@@ -1335,7 +1337,7 @@ void run_gemm_rows_q4_b64(Matrix4View m, const int8_t *x, const float *x_scales,
     const float *bias = HasBias ? m.bias : nullptr;
     const size_t stride = m.cols >> 1;
     const size_t n_blocks = m.cols / q4_block_size;
-    const size_t batch_blk = gemm_batch_blk(m.cols);
+    const size_t batch_blk = gemm4_batch_blk(m.cols);
     const size_t row_blk = batch > batch_blk ? size_t(32) : (r_end - r_start);
     for (size_t rb0 = r_start; rb0 < r_end; rb0 += row_blk) {
         const size_t rb1 = std::min(r_end, rb0 + row_blk);
@@ -1534,12 +1536,49 @@ bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n) {
     validate_k(n, "quantize_vec_b64");
     if (!x || !q || !scales)
         throw std::invalid_argument("quantize_vec_b64: null pointer");
+    constexpr float min_peak = 0x1p-100f;
     bool any_nonzero = false;
     size_t off = 0, b = 0;
     for (; off + act_block_size <= n; off += act_block_size, ++b) {
-        const float s = quantize_vec(x + off, q + off, act_block_size);
-        scales[b] = s;
-        any_nonzero = any_nonzero || (s != 0.f);
+        const float *xb = x + off;
+        const float32x4_t x0 = vld1q_f32(xb), x1 = vld1q_f32(xb + 4);
+        const float32x4_t x2 = vld1q_f32(xb + 8), x3 = vld1q_f32(xb + 12);
+        const float32x4_t x4 = vld1q_f32(xb + 16), x5 = vld1q_f32(xb + 20);
+        const float32x4_t x6 = vld1q_f32(xb + 24), x7 = vld1q_f32(xb + 28);
+        const float32x4_t x8 = vld1q_f32(xb + 32), x9 = vld1q_f32(xb + 36);
+        const float32x4_t x10 = vld1q_f32(xb + 40), x11 = vld1q_f32(xb + 44);
+        const float32x4_t x12 = vld1q_f32(xb + 48), x13 = vld1q_f32(xb + 52);
+        const float32x4_t x14 = vld1q_f32(xb + 56), x15 = vld1q_f32(xb + 60);
+        const float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(x0), vabsq_f32(x1)),
+                                         vmaxq_f32(vabsq_f32(x2), vabsq_f32(x3)));
+        const float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(x4), vabsq_f32(x5)),
+                                         vmaxq_f32(vabsq_f32(x6), vabsq_f32(x7)));
+        const float32x4_t m2 = vmaxq_f32(vmaxq_f32(vabsq_f32(x8), vabsq_f32(x9)),
+                                         vmaxq_f32(vabsq_f32(x10), vabsq_f32(x11)));
+        const float32x4_t m3 = vmaxq_f32(vmaxq_f32(vabsq_f32(x12), vabsq_f32(x13)),
+                                         vmaxq_f32(vabsq_f32(x14), vabsq_f32(x15)));
+        const float peak = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        if (!std::isfinite(peak))
+            throw std::invalid_argument("non-finite INT8 input");
+        if (peak < min_peak) {
+            std::memset(q + off, 0, act_block_size);
+            scales[b] = 0.f;
+            continue;
+        }
+        any_nonzero = true;
+        const float32x4_t vinv = vdupq_n_f32(127.f / peak);
+        const auto pack16 = [&](float32x4_t v0, float32x4_t v1, float32x4_t v2, float32x4_t v3) noexcept {
+            const int16x8_t p0 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(v0, vinv))),
+                                              vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(v1, vinv))));
+            const int16x8_t p1 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(v2, vinv))),
+                                              vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(v3, vinv))));
+            return vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1));
+        };
+        vst1q_s8(q + off + 0, pack16(x0, x1, x2, x3));
+        vst1q_s8(q + off + 16, pack16(x4, x5, x6, x7));
+        vst1q_s8(q + off + 32, pack16(x8, x9, x10, x11));
+        vst1q_s8(q + off + 48, pack16(x12, x13, x14, x15));
+        scales[b] = peak / 127.f;
     }
     if (off < n) {
         const float s = quantize_vec(x + off, q + off, n - off);
@@ -1697,6 +1736,8 @@ void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t bat
                    });
 }
 
+// Interactive worker lane count clamped to [1, 8]: uses all P-cores on multi-cluster M-series for compute-bound GEMM,
+// while P+E cores share dynamic stealing on 2P+4E iPhones.
 size_t perf_lanes() {
     uint32_t p_cores = 0;
     size_t sz = sizeof p_cores;
@@ -1714,6 +1755,23 @@ size_t perf_lanes() {
     return std::clamp<size_t>(total, 1, max_lanes);
 }
 
+// Single-token GEMV runs dozens of tiny projections per step; on multi-cluster M-series Pro/Max/Ultra where one L2
+// cluster holds >= 6 P-cores (e.g., M3/M4 Max 12P cpusperl2=6), keeping single-token GEMV inside one shared 16 MiB
+// L2 cluster eliminates cross-cluster barrier & L2 snoop latency while leaving all `n_lanes` active for batched GEMM.
+size_t cluster_gemv_lanes(size_t n_lanes) noexcept {
+    uint32_t p_cores = 0;
+    size_t sz = sizeof p_cores;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, nullptr, 0) == 0 && p_cores >= 4) {
+        uint32_t cpus_per_l2 = 0;
+        sz = sizeof cpus_per_l2;
+        if (sysctlbyname("hw.perflevel0.cpusperl2", &cpus_per_l2, &sz, nullptr, 0) == 0 && cpus_per_l2 >= 6 &&
+            n_lanes > cpus_per_l2) {
+            return size_t(cpus_per_l2);
+        }
+    }
+    return n_lanes;
+}
+
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "LaneTeam requires lock-free atomic uint64_t");
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "LaneTeam requires lock-free atomic uint32_t");
 static_assert(std::atomic<size_t>::is_always_lock_free, "LaneTeam requires lock-free atomic size_t");
@@ -1723,6 +1781,7 @@ static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) && alignof(std::
 
 LaneTeam::LaneTeam(size_t lanes)
     : n_lanes_(std::clamp<size_t>(lanes, 1, max_team_lanes)),
+      gemv_lanes_(cluster_gemv_lanes(n_lanes_)),
       spin_ticks_(us_to_ticks(read_cntfrq(), 100)) {
     worker_kq_.fill(-1);
     done_kq_.fill(-1);
@@ -1922,7 +1981,7 @@ void LaneTeam::parallel_for_steal(size_t active_lanes, void (*fn)(void *, size_t
 }
 
 void LaneTeam::gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y) {
-    gemv8_impl(m, x, x_scale, y, n_lanes_, team_min_weights, "LaneTeam::gemv8",
+    gemv8_impl(m, x, x_scale, y, gemv_lanes_, team_min_weights, "LaneTeam::gemv8",
                [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
 }
 
@@ -1932,7 +1991,7 @@ void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_
 }
 
 void LaneTeam::gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y) {
-    gemv8_b64_impl(m, x, x_scales, y, n_lanes_, team_min_weights, "LaneTeam::gemv8_b64",
+    gemv8_b64_impl(m, x, x_scales, y, gemv_lanes_, team_min_weights, "LaneTeam::gemv8_b64",
                    [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
 }
 
@@ -1942,7 +2001,7 @@ void LaneTeam::gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, 
 }
 
 void LaneTeam::gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y) {
-    gemv4_b64_impl(m, x, x_scales, y, n_lanes_, team_min_weights, "LaneTeam::gemv4_b64",
+    gemv4_b64_impl(m, x, x_scales, y, gemv_lanes_, team_min_weights, "LaneTeam::gemv4_b64",
                    [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
 }
 
