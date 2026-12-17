@@ -3027,18 +3027,23 @@ void test_cohere_hotwords_and_replacements() {
     std::vector<float> enc_row(8 * 16, 0.f);
     CohereDecoder::Scratch sc{};
     const auto w_unbiased = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc);
-    check(w_unbiased.size() == 1 && w_unbiased[0].text == "Silva", "hotword baseline: decodes 'Silva' without trie");
+    check(w_unbiased.size() == 1 && w_unbiased[0].text == "Silva" && sc.hotword_hits == 0u,
+          "hotword baseline: decodes 'Silva' without trie (0 hotword_hits)");
 
     CohereHotwordTrie trie(cfg_json, dec.vocab);
+    const std::array<int, 2> partial_prefix = {6, 12}; // ' Sil' + 'va' -> incomplete prefix, 0 terminal matches
+    check(trie.count_matches(partial_prefix.data(), partial_prefix.size()) == 0u,
+          "hotword count_matches: partial prefix collision yields 0 false-positive hits");
+
     const auto w_biased =
         dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc, nullptr, 0, 0, &trie);
-    check(w_biased.size() == 1 && w_biased[0].text == "Silba",
-          "hotword shallow fusion: biases acoustically plausible 'Sil' + 'ba' over 'Silva'");
+    check(w_biased.size() == 1 && w_biased[0].text == "Silba" && sc.hotword_hits == 1u,
+          "hotword shallow fusion: biases acoustically plausible 'Sil' + 'ba' over 'Silva' (1 hotword_hit)");
 
     const std::array<int, 1> wrong_draft = {2};
     const auto w_spec = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc,
                                    wrong_draft.data(), wrong_draft.size(), 0, &trie);
-    check(w_spec.size() == 1 && w_spec[0].text == "Silba",
+    check(w_spec.size() == 1 && w_spec[0].text == "Silba" && sc.hotword_hits == 1u,
           "hotword speculative parity: draft verification rejects unboosted draft and matches greedy 'Silba'");
 
     std::vector<dictate::Word> rep_words{
@@ -3047,9 +3052,10 @@ void test_cohere_hotwords_and_replacements() {
         {"ML\",", 3200, 4800, 0.85f, 0.7f},
         {"z\xC3\xBCrich!", 4800, 6400, 0.92f, 0.8f},
     };
-    trie.apply_replacements(rep_words);
-    check(rep_words.size() == 3 && rep_words[1].text == "\"CoreML\"," && rep_words[1].start_sample == 1600 &&
-              rep_words[1].end_sample == 4800 && rep_words[2].text == "Z\xC3\xBCrich!",
+    const size_t rep_applied = trie.apply_replacements(rep_words);
+    check(rep_applied == 2u && rep_words.size() == 3 && rep_words[1].text == "\"CoreML\"," &&
+              rep_words[1].start_sample == 1600 && rep_words[1].end_sample == 4800 &&
+              rep_words[2].text == "Z\xC3\xBCrich!",
           "hotword replacements: multi-word & Unicode case-insensitive replacement preserves edge punctuation");
 }
 

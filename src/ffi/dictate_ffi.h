@@ -56,6 +56,9 @@ typedef struct dictate_poll_snapshot_c {
     char phase_name[16];
     char error_message[512];
     uint64_t dropped_samples;
+    uint64_t last_hotword_hits;
+    uint64_t stream_hotword_hits;
+    uint64_t stop_reconciled_words;
 } dictate_poll_snapshot_c;
 
 typedef struct dictate_batch_result_c {
@@ -67,6 +70,7 @@ typedef struct dictate_batch_result_c {
     double audio_duration_sec;
     double rtf;
     size_t chunks;
+    size_t hotword_hits;
 } dictate_batch_result_c;
 
 /* Audio constants & tick scheduling (pure, real-time safe). */

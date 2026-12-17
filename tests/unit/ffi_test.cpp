@@ -1575,12 +1575,14 @@ int main() {
                 constexpr size_t kPad = dictate::sample_rate * 240 / 1000;
                 const size_t len = n > kPad ? (n - kPad) : n;
                 if (len < 20000) {
+                    timing_.hotword_hits = 1u;
                     return {
                         {"first", 1600, 6400, 0.92f, 0.8f},
                         {"principle", 6400, 12800, 0.61f, 0.2f},
                         {"every", 12800, 16000, 0.90f, 0.7f},
                     };
                 }
+                timing_.hotword_hits = 2u;
                 return {
                     {"first", 1600, 6400, 0.97f, 0.9f},
                     {"principles,", 6400, 12800, 0.96f, 0.9f},
@@ -1611,8 +1613,11 @@ int main() {
         check(fin.committed_text &&
                   std::strcmp(fin.committed_text, "first principles, every boundary.") == 0 &&
                   fin.committed_confidence_count == 4u &&
-                  std::fabs(fin.committed_confidences[1] - 0.96f) < 1e-5f,
-              "stop_stream reconciles single-window partial commit to full-context words + confidences");
+                  std::fabs(fin.committed_confidences[1] - 0.96f) < 1e-5f &&
+                  fin.stop_reconciled_words == 1u &&
+                  fin.last_hotword_hits == 2u &&
+                  fin.stream_hotword_hits == 2u,
+              "stop_stream reconciles single-window partial commit, counts 1 rewritten word, and conserves hotword hits");
         dictate_poll_snapshot_free(&fin);
         dictate_engine_destroy(eng);
     }

@@ -347,7 +347,8 @@ class CohereHotwordTrie {
 
     size_t collect_boosts(int state, Boost *out, size_t cap) const noexcept;
     int advance(int state, int token_id) const noexcept;
-    void apply_replacements(std::vector<Word> &words) const;
+    size_t count_matches(const int *token_ids, size_t count) const noexcept;
+    size_t apply_replacements(std::vector<Word> &words) const;
 
     static std::vector<int> encode_phrase(std::string_view phrase, const CohereVocab &vocab);
 
@@ -478,6 +479,7 @@ class CohereDecoder {
         std::vector<double> dp;          // [words * f_cap]
         std::vector<int> back;           // [words * f_cap]
         std::vector<int> onset_f;        // [words]
+        size_t hotword_hits = 0;         // terminal hotword trie matches in finalized gen_ids
 
         size_t capacity_bytes() const noexcept;
         void trim() noexcept;
