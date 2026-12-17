@@ -1942,6 +1942,8 @@ def run_cohere_pipeline(
             export_kwargs["multifunction"] = True
         if decoder_q4:
             export_kwargs["decoder_q4"] = True
+        if allow_missing_fp8_scales:
+            export_kwargs["allow_missing_fp8_scales"] = True
         if gptq_w4:
             export_kwargs.update(
                 gptq_w4=True,

@@ -355,5 +355,6 @@ class LiveStream {
     Phase phase_ = Phase::listening;
     bool active_speech_ = true; // the last planned tick was not in a word pause
     bool tail_dropped_ = false; // the last transcripts lost untyped words: the final pass must run
+    bool punct_pass_attempted_ = false; // one-shot utterance-pause pass already ran for open_tail
 };
 } // namespace dictate

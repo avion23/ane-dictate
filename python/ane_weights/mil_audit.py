@@ -23,6 +23,14 @@ MIL_BLOB_RE = re.compile(
     r"offset\s*=\s*(?:tensor<uint64,\s*\[\]>|uint64)\((?P<offset>\d+)\)\)\)"
 )
 MIL_SCALAR_RE = re.compile(r"\bval\s*=\s*(?:tensor<(?P<tdtype>\w+),\s*\[\]>|(?P<sdtype>\w+))\((?P<val>[^)]+)\)")
+MIL_TENSOR_LITERAL_RE = re.compile(
+    r"\btensor<(?P<dtype>fp16|fp32|fp64),\s*\[(?P<shape>[^\]]*)\]>\((?!\s*BLOBFILE\b)(?P<vals>[^)]+)\)"
+)
+MIL_FLOAT_CALL_RE = re.compile(r"\b(?P<dtype>fp16|fp32|fp64)\((?P<val>[^)]+)\)")
+MIL_NONFINITE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[+-]?(?:nan|inf|infinity)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 MIL_KV_RE = re.compile(r"\b(\w+)\s*=\s*(\w+)\b")
 
 _MIL_DTYPE_TO_BLOB: dict[str, tuple[int, int]] = {
@@ -178,6 +186,13 @@ MIL_FUNC_HEADER_RE = re.compile(r"^\s*func\s+(?P<name>\w+)\b[^\{]*\((?P<params>[
 MIL_FUNC_RETURN_RE = re.compile(r"^\s*\}\s*->\s*\((?P<outputs>[^)]*)\)\s*;\s*$")
 
 
+def _check_mil_float_value(mil_path: Path, op_name: str, dtype: str, token: str, kind: str) -> None:
+    """Verifies a MIL floating-point literal token is finite and within `dtype` range."""
+    value = parse_mil_float(token)
+    if not math.isfinite(value) or abs(value) > float(np.finfo("float" + dtype[2:]).max):
+        raise ValueError(f"{mil_path}: {op_name} has non-finite or overflowing {dtype} {kind}")
+
+
 def parse_mil_functions(
     mil_path: Path,
 ) -> dict[str, tuple[str, dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]], str | None]]:
@@ -207,21 +222,28 @@ def parse_mil_functions(
             vars_by_name = {}
             continue
         rm = MIL_FUNC_RETURN_RE.match(line)
-        if rm is not None and cur_name is not None:
+        if rm is not None:
+            if cur_name is None:
+                raise ValueError(f"{mil_path}: unexpected MIL function return outside function")
             outs = [tok.strip() for tok in rm.group("outputs").split(",") if tok.strip()]
             ret_var = outs[0] if len(outs) == 1 else None
             if not ops_by_name:
                 raise ValueError(f"{mil_path}: MIL function {cur_name!r} has no parsed operations")
             functions[cur_name] = (cur_params, ops_by_name, vars_by_name, ret_var)
             cur_name = None
+            cur_params = ""
+            ops_by_name = {}
+            vars_by_name = {}
             continue
         m = MIL_STMT_RE.match(line)
         if m is None:
             if "BLOBFILE" in line:
                 raise ValueError(f"{mil_path}: unparsed BLOBFILE statement")
+            if MIL_NONFINITE_TOKEN_RE.search(line):
+                raise ValueError(f"{mil_path}: unparsed MIL line contains non-finite literal: {line.strip()}")
             continue
         if cur_name is None:
-            cur_name = "main"
+            raise ValueError(f"{mil_path}: MIL statement outside function: {line.strip()}")
         var, op, args, attrs = m.group("var", "op", "args", "attrs")
         nm = MIL_NAME_RE.search(attrs)
         op_name = nm.group(1) if nm is not None else var
@@ -230,14 +252,27 @@ def parse_mil_functions(
         for sm in MIL_SCALAR_RE.finditer(attrs):
             dtype = sm.group("tdtype") or sm.group("sdtype")
             if dtype in ("fp16", "fp32", "fp64"):
-                value = parse_mil_float(sm.group("val"))
-                if not math.isfinite(value) or abs(value) > float(np.finfo("float" + dtype[2:]).max):
-                    raise ValueError(f"{mil_path}: {op_name} has non-finite or overflowing {dtype} scalar")
+                _check_mil_float_value(mil_path, op_name, dtype, sm.group("val"), "scalar")
+        args_and_attrs = f"{args}, {attrs}"
+        for fm in MIL_FLOAT_CALL_RE.finditer(args_and_attrs):
+            _check_mil_float_value(mil_path, op_name, fm.group("dtype"), fm.group("val"), "scalar")
+        for tm in MIL_TENSOR_LITERAL_RE.finditer(args_and_attrs):
+            dtype = tm.group("dtype")
+            raw_vals = tm.group("vals").replace("[", " ").replace("]", " ")
+            if not raw_vals.strip():
+                shape_dims = [s.strip() for s in tm.group("shape").split(",") if s.strip()]
+                if not shape_dims or all(d != "0" for d in shape_dims):
+                    raise ValueError(
+                        f"{mil_path}: {op_name} has empty {dtype} tensor literal for shape [{tm.group('shape')}]"
+                    )
+                continue
+            for tok in raw_vals.split(","):
+                _check_mil_float_value(mil_path, op_name, dtype, tok, "tensor literal")
         ops_by_name[op_name] = (op, var, args, attrs)
         vars_by_name[var] = (op, op_name, args, attrs)
 
-    if cur_name is not None and ops_by_name:
-        functions[cur_name] = (cur_params, ops_by_name, vars_by_name, None)
+    if cur_name is not None:
+        raise ValueError(f"{mil_path}: unclosed or truncated MIL function {cur_name!r}")
     if not functions:
         raise ValueError(f"{mil_path}: no parsed MIL operations")
     return functions
@@ -344,12 +379,15 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
 
 __all__ = [
     "MIL_BLOB_RE",
+    "MIL_FLOAT_CALL_RE",
     "MIL_FUNC_HEADER_RE",
     "MIL_FUNC_RETURN_RE",
     "MIL_KV_RE",
     "MIL_NAME_RE",
+    "MIL_NONFINITE_TOKEN_RE",
     "MIL_SCALAR_RE",
     "MIL_STMT_RE",
+    "MIL_TENSOR_LITERAL_RE",
     "audit_coreml_bundle_mil",
     "decode_milblob_tensor",
     "index_milblob_v2",

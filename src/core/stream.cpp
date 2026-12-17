@@ -999,18 +999,23 @@ bool LiveStream::unheard_quiet(const float *window, size_t window_len) const {
 void LiveStream::enter_settled_floor(const float *window, size_t window_len, size_t max_rest_since) {
     decidedness_ = 1.f;
     speech_rms_ = 0.0;
+    punct_pass_attempted_ = false;
     phase_ = Phase::settled;
     const size_t tail = std::min(window_len, utterance_pause);
     judged_end_ = offset_ + window_len;
     rest_since_ = std::min(judged_end_ - tail, max_rest_since);
-    if (const auto amb = ambient_level(window + (window_len - tail), tail)) {
-        floor_rms_ = *amb;
+    if (tail > 0 && window) {
+        if (const auto amb = ambient_level(window + (window_len - tail), tail)) {
+            floor_rms_ = *amb;
+        } else {
+            const double trimmed_tail = trimmed_ac_level(window + (window_len - tail), tail);
+            floor_rms_ = env_floor_rms_ > 0.0
+                             ? std::min(trimmed_tail,
+                                        audio::floor_headroom * std::max(env_floor_rms_, audio::speech_gate_rms))
+                             : trimmed_tail;
+        }
     } else {
-        const double trimmed_tail = trimmed_ac_level(window + (window_len - tail), tail);
-        floor_rms_ = env_floor_rms_ > 0.0
-                         ? std::min(trimmed_tail,
-                                    audio::floor_headroom * std::max(env_floor_rms_, audio::speech_gate_rms))
-                         : trimmed_tail;
+        floor_rms_ = 0.0;
     }
     floor_cap_ = audio::floor_headroom * floor_rms_;
     env_floor_rms_ = floor_rms_;
@@ -1082,6 +1087,7 @@ void LiveStream::rest(const float *window, size_t window_len) {
         decidedness_ = 1.f;
         speech_rms_ = 0.0;
         tail_dropped_ = false;
+        punct_pass_attempted_ = false;
         phase_ = Phase::idle;
     }
     if (phase_ != Phase::idle)
@@ -1122,6 +1128,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
         // An onset is speech until a transcript and the pause after it say otherwise.
         phase_ = Phase::speech;
         active_speech_ = true;
+        punct_pass_attempted_ = false;
     } else {
         // A pause counts from the last transcript on: audio no transcript has seen is a pause only as a whole.
         const size_t eval_rel = last_eval_end_ > offset_ ? std::min(window_len, last_eval_end_ - offset_) : 0;
@@ -1147,7 +1154,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
         // If a word pause opened the tail before terminal punctuation (.?!) resolved, run one final pass on the
         // full utterance pause before settling so trailing '?' or '.' is never lost.
         const bool need_punct_pass =
-            agreement_.open_tail &&
+            !punct_pass_attempted_ && agreement_.open_tail &&
             (last_words_.empty() || trailing_punct(last_words_.back().text).empty()) &&
             window_len >= eval_rel + stream_rate / 5;
         const auto paused_for = [&](size_t pause) { return trailing_silence(window, window_len, std::max(pause, unheard)); };
@@ -1156,6 +1163,7 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
                 settle(window, window_len, settled_text);
                 return {};
             }
+            punct_pass_attempted_ = true;
             active_speech_ = false;
             return {Action::run_words, 0, 0, false};
         }
@@ -1174,12 +1182,14 @@ LiveStream::TickPlan LiveStream::plan_tick(const float *window, size_t window_le
                     settle(window, window_len, settled_text);
                     return {};
                 }
+                punct_pass_attempted_ = true;
                 active_speech_ = false;
                 return {Action::run_words, 0, 0, false};
             }
             if (paused_for(word_pause) || dropped_below_speech(word_pause))
                 return {};
             phase_ = Phase::speech;
+            punct_pass_attempted_ = false;
         }
         active_speech_ = !trailing_silence(window, window_len, word_pause);
         // Freeze redundant pre-word-pause ANE ticks (`150..299 ms` silence) once at most active_hold words remain
@@ -1208,6 +1218,7 @@ void LiveStream::rebase(size_t new_offset) {
     offset_ = new_offset;
     seen_len_ = 0;
     last_eval_end_ = new_offset;
+    punct_pass_attempted_ = false;
 }
 
 void LiveStream::conditioned_window_into(std::vector<float> &out, const float *window, size_t window_len) const {
@@ -1241,6 +1252,12 @@ std::string LiveStream::apply_words(const float *window, size_t window_len, std:
 std::string LiveStream::apply_words_impl(const float *window, size_t window_len, std::vector<Word> timed,
                                          size_t hold_words, std::vector<Word> *out_repaired, size_t *out_begin,
                                          size_t *out_end) {
+    if (window_len == 0 || !window) {
+        for (auto &w : timed) {
+            w.start_sample = 0;
+            w.end_sample = 0;
+        }
+    }
     clamp_and_repair_timestamps(timed, window, window_len);
 
     // A word the model is confident of (with clear rival-token lead), followed by a plausible onset word.
@@ -1261,10 +1278,12 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
     // spoken words' AC RMS and <= onset_ratio above room_floor) tell when speech has stopped for >= word_pause (300 ms)
     // or >= utterance_pause (900 ms), without mistaking ongoing quieter mid-sentence speech for a pause.
     double speech_rms = 0.0;
-    for (size_t k = timed.size(); k-- > 0 && timed.size() - k <= 2;) {
-        if (timed[k].end_sample > timed[k].start_sample + stream_rate / 25)
-            speech_rms = std::max(speech_rms,
-                                  ac_level(window + timed[k].start_sample, timed[k].end_sample - timed[k].start_sample));
+    if (window && window_len > 0) {
+        for (size_t k = timed.size(); k-- > 0 && timed.size() - k <= 2;) {
+            if (timed[k].end_sample <= window_len && timed[k].end_sample > timed[k].start_sample + stream_rate / 25)
+                speech_rms = std::max(
+                    speech_rms, ac_level(window + timed[k].start_sample, timed[k].end_sample - timed[k].start_sample));
+        }
     }
     if (speech_rms > 0.0)
         speech_rms_ = speech_rms;
@@ -1381,6 +1400,7 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
             tail_dropped_ = false;
             unaligned_ticks_ = 0;
             empty_retraction_ticks_ = 0;
+            punct_pass_attempted_ = false;
             last_eval_end_ = offset_ + window_len;
             phase_ = !active_speech_ ? Phase::paused : Phase::speech;
             trim_if_needed(window, window_len);
@@ -1393,6 +1413,16 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
     }
     auto aligned = commit_each(agreement_, TimedWords{timed}, effective_hold, word_min_runs, tail);
     if (!aligned) {
+        if (punct_pass_attempted_ && timed.empty()) {
+            agreement_.open_tail = false;
+            punct_pass_attempted_ = false;
+            last_eval_end_ = offset_ + window_len;
+            phase_ = !active_speech_ ? Phase::paused : Phase::speech;
+            trim_if_needed(window, window_len);
+            if (out_repaired)
+                *out_repaired = std::move(timed);
+            return {};
+        }
         // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
         // the settle cache and leave the pause gates open: the next tick retries instead of settling on this one.
         phase_ = Phase::speech;
@@ -1435,6 +1465,13 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
         tail_dropped_ = true;
     else if (!agreement_.pending.empty())
         tail_dropped_ = false;
+    if (emitted_count > 0 || !agreement_.pending.empty() || !agreement_.open_tail) {
+        punct_pass_attempted_ = false;
+    } else if (punct_pass_attempted_ &&
+               (last_words_.empty() || trailing_punct(last_words_.back().text).empty())) {
+        agreement_.open_tail = false;
+        punct_pass_attempted_ = false;
+    }
     // A word pause is over for the model once its transcript is typed; an utterance pause (>= 900 ms wordless tail)
     // with all words and trailing punctuation committed enters Phase::settled so loud ambient rooms stop polling ANE.
     // Freeze ANE ticks in Phase::paused/settled only on a `gated` pause (SNR >= +5.95 dB or acoustic trailing_silence),
@@ -1499,6 +1536,7 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
     clear_words(agreement_);
     last_words_.clear();
     decidedness_ = 1.f;
+    punct_pass_attempted_ = false;
     offset_ += cut;
     seen_len_ = window_len - cut;
     last_eval_end_ = offset_;
@@ -1611,6 +1649,7 @@ std::string LiveStream::apply_long_cut(std::string_view head_text, size_t cut_at
     append_hud_committed(typed);
     last_words_.clear();
     decidedness_ = 1.f;
+    punct_pass_attempted_ = false;
     offset_ += cut_at;
     seen_len_ = 0;
     last_eval_end_ = offset_;
@@ -1676,6 +1715,7 @@ std::string LiveStream::finish(std::optional<std::string_view> final_text, bool 
     append_hud_committed(typed);
     last_words_.clear();
     decidedness_ = 1.f;
+    punct_pass_attempted_ = false;
     return typed;
 }
 
@@ -1739,6 +1779,7 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
             append_hud_committed(out.typed);
             last_words_.clear();
             decidedness_ = 1.f;
+            punct_pass_attempted_ = false;
         };
         const bool held = !agreement_.pending.empty() && !last_words_.empty();
         if ((held || agreement_.open_tail) && matches_words_suffix(last_words_, agreement_.pending) &&
@@ -1790,6 +1831,7 @@ LiveStream::Step LiveStream::finish_with(const float *tail, size_t tail_len, con
         decidedness_ = 1.f;
         tail_dropped_ = false;
         empty_retraction_ticks_ = 0;
+        punct_pass_attempted_ = false;
     }
     out.typed = finish(join_words(out.words), new_speech);
     return out;

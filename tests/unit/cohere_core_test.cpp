@@ -19,6 +19,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1600,6 +1601,46 @@ void test_dsp_frontend_eternal_laws() {
         check(raw_hit == raw_ref, "P2.7: raw compute_log_mel_512 detects in-place Hann mutation");
     }
 
+    // 2b. PadMode::reflect with n <= mel_half (256) clamps reflection indices into [0, n-1] without reading
+    //     uninitialized/stale sc.padded[n..256], and memcmp prefix reuse handles -0.0f/+0.0f cleanly.
+    {
+        std::vector<float> fb(size_t(mels) * size_t(bins), 0.01f);
+        std::vector<float> hann(size_t(n_fft), 1.0f);
+        constexpr dictate::dsp::MelSpec reflect_spec{preemphasis, log_guard, norm_eps, dictate::dsp::PadMode::reflect,
+                                                     true,        2 * hop,   "non-finite"};
+        const dictate::dsp::FftSetup512 fft;
+        for (const int n_short : {1, 17, 160, 256}) {
+            CohereMelScratch sc_dirty, sc_fresh;
+            // Poison sc_dirty.padded with NaNs first (simulating stale buffer reuse).
+            sc_dirty.padded.assign(4096, std::numeric_limits<float>::quiet_NaN());
+            std::vector<float> xs(size_t(n_short), 0.1f);
+            xs[0] = -0.25f;
+            if (n_short > 1)
+                xs.back() = 0.35f;
+            const auto &got = dictate::dsp::compute_log_mel_512(xs.data(), n_short, 2, fb.data(), hann.data(),
+                                                                reflect_spec, sc_dirty, fft.setup, 1);
+            const auto &ref = dictate::dsp::compute_log_mel_512(xs.data(), n_short, 2, fb.data(), hann.data(),
+                                                                reflect_spec, sc_fresh, fft.setup, 1);
+            check(got == ref, "dsp: PadMode::reflect n <= 256 matches fresh scratch with NaN-poisoned prior buffer");
+            for (float v : got)
+                check(std::isfinite(v), "dsp: PadMode::reflect n <= 256 produces finite log-mel");
+        }
+        // Prefix comparison bit-exactness (-0.0f vs +0.0f) without strict-aliasing UB.
+        CohereMelScratch sc_sign;
+        std::vector<float> x_pos(640, 0.f);
+        x_pos[10] = 0.2f;
+        (void)dictate::dsp::compute_log_mel_512(x_pos.data(), int(x_pos.size()), 4, fb.data(), hann.data(),
+                                                reflect_spec, sc_sign, fft.setup, 1);
+        check(sc_sign.last_prefix_same == 0, "dsp: first call prefix_same == 0");
+        x_pos[0] = -0.0f;
+        (void)dictate::dsp::compute_log_mel_512(x_pos.data(), int(x_pos.size()), 4, fb.data(), hann.data(),
+                                                reflect_spec, sc_sign, fft.setup, 1);
+        check(sc_sign.last_prefix_same == 0, "dsp: memcmp distinguishes -0.0f from +0.0f at index 0");
+        (void)dictate::dsp::compute_log_mel_512(x_pos.data(), int(x_pos.size()), 4, fb.data(), hann.data(),
+                                                reflect_spec, sc_sign, fft.setup, 1);
+        check(sc_sign.last_prefix_same == x_pos.size(), "dsp: exact -0.0f repeat reuses full prefix");
+    }
+
     // 3. P1.1: Unconditional synthetic 1-ULP centering symmetry test + deployed-tensor parity check when installed.
     {
         std::vector<float> fb(size_t(mels) * size_t(bins), 0.f);
@@ -3010,6 +3051,84 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: unchanged .e5 + <320 MiB delta -> ANE in-place re-JIT ok");
         check(e5rt::did_stage_fall_back_to_cpu(1, 1, 100ULL << 20, 500ULL << 20),
               "e5rt: unchanged .e5 + >320 MiB delta -> CPU fallback detected");
+    }
+
+    // 6. Concurrent atomic_copy_dir_tree in same PID, 3-entry t112 restore survival, and error_code isolation.
+    {
+        const fs::path src_sub = root / "conc_src" / "H15.bundle";
+        write_bytes(src_sub / "H15.e5", std::string(1024, 'C'));
+        write_bytes(src_sub / "main" / "main_ane" / "model.anehash", std::string(129, 'A'));
+        const fs::path conc_parent = root / "conc_dst";
+        std::array<bool, 4> ok_distinct{};
+        std::vector<std::thread> workers;
+        for (size_t t = 0; t < ok_distinct.size(); ++t) {
+            workers.emplace_back([&, t] {
+                ok_distinct[t] =
+                    e5rt::atomic_copy_dir_tree(src_sub, conc_parent / ("H15_" + std::to_string(t) + ".bundle"));
+            });
+        }
+        for (auto &w : workers)
+            w.join();
+        for (size_t t = 0; t < ok_distinct.size(); ++t) {
+            check(ok_distinct[t], "e5rt: concurrent atomic_copy_dir_tree to distinct targets in same parent succeeds");
+            check(e5rt::is_complete_e5_sub_bundle(
+                      e5rt::inspect_e5_sub_bundle(conc_parent / ("H15_" + std::to_string(t) + ".bundle"))),
+                  "e5rt: concurrent atomic_copy_dir_tree target is complete");
+        }
+        // Same-target concurrent race: tmp_dir never collides, at least one thread wins rename, dst stays complete,
+        // and zero .vault_tmp_* leftovers remain.
+        const fs::path dst_same = conc_parent / "H15_same.bundle";
+        std::array<bool, 4> ok_same{};
+        workers.clear();
+        for (size_t t = 0; t < ok_same.size(); ++t)
+            workers.emplace_back([&, t] { ok_same[t] = e5rt::atomic_copy_dir_tree(src_sub, dst_same); });
+        for (auto &w : workers)
+            w.join();
+        check(std::any_of(ok_same.begin(), ok_same.end(), [](bool b) { return b; }),
+              "e5rt: same-target concurrent atomic_copy_dir_tree has >= 1 winner");
+        check(e5rt::is_complete_e5_sub_bundle(e5rt::inspect_e5_sub_bundle(dst_same)),
+              "e5rt: same-target concurrent atomic_copy_dir_tree leaves complete sub-bundle");
+        for (const auto &entry : fs::directory_iterator(conc_parent)) {
+            check(entry.path().filename().string().find(".vault_tmp_") == std::string::npos,
+                  "e5rt: zero .vault_tmp_ leftovers after concurrent atomic_copy_dir_tree");
+        }
+
+        // Error-code isolation in restore_e5_cache_from_vault and snapshot_e5_cache_to_vault:
+        // a 3-entry vault survives min_coherent_entries=3, and an unreadable dir does not abort outer loops or pruning.
+        const fs::path os_iso = root / "os_iso";
+        const fs::path vault_iso = root / "vault_iso";
+        const fs::path vault_os = vault_iso / "24C100";
+        for (int i = 0; i < 3; ++i) {
+            const std::string eh(40, char('1' + i));
+            const std::string mh(40, char('a' + i));
+            write_bytes(os_iso / eh / "H15.bundle" / "H15.e5", std::string(512, 'E'));
+            write_bytes(os_iso / eh / "H15.bundle" / "main" / "main_ane" / "model.anehash", std::string(129, 'H'));
+            write_bytes(os_iso / mh / "model.milhash", mh + "\n");
+        }
+        // Stale entry in vault_os must be pruned even if os_iso has an unreadable subdirectory.
+        write_bytes(vault_os / std::string(40, 'z') / "H15.bundle" / "H15.e5", "stale");
+        const fs::path unreadable = os_iso / "0000000000000000000000000000000000000000";
+        fs::create_directories(unreadable);
+        ::chmod(unreadable.c_str(), 0000);
+        e5rt::snapshot_e5_cache_to_vault(os_iso, vault_os);
+        ::chmod(unreadable.c_str(), 0755);
+        check(!fs::exists(vault_os / std::string(40, 'z')),
+              "e5rt: snapshot_e5_cache_to_vault still prunes stale vault entries after inner error");
+        const e5rt::E5CacheCounts vc = e5rt::count_e5_cache_entries(vault_os);
+        check(vc.e5_bundles == 3 && vc.milhash_dirs == 3,
+              "e5rt: snapshot_e5_cache_to_vault preserved all 3 valid entries alongside unreadable dir");
+
+        fs::remove_all(os_iso);
+        fs::create_directories(os_iso);
+        const fs::path v_unreadable = vault_os / "0000000000000000000000000000000000000000";
+        fs::create_directories(v_unreadable);
+        ::chmod(v_unreadable.c_str(), 0000);
+        e5rt::restore_e5_cache_from_vault(os_iso, vault_iso, "24C100", /*min_coherent_entries=*/3,
+                                          /*reset_if_incomplete=*/true);
+        ::chmod(v_unreadable.c_str(), 0755);
+        const e5rt::E5CacheCounts rc = e5rt::count_e5_cache_entries(os_iso);
+        check(rc.e5_bundles == 3 && rc.milhash_dirs == 3,
+              "e5rt: restore_e5_cache_from_vault restores 3-entry t112 cache and isolates inner ec errors");
     }
 
     fs::remove_all(root);
