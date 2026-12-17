@@ -4,20 +4,20 @@ This document specifies the first-principles integration of **`CohereLabs/cohere
 
 ---
 
-## 1. Deployed Mixed-Precision Layout (`3-Tier ANE` + `cohere_cpu_head_v2` Matrix8)
+## 1. Deployed Mixed-Precision Layout (`3-Tier ANE` + `cohere_cpu_head_v2/v3` NEON Decoder)
 
 `CohereAsrV2ForConditionalGeneration` separates `~92%` of its parameters into a parallel `80 ms`-frame FastConformer encoder (`48L`, `d=1280`; `SwiGLU`, `RMSNorm`, per-head `q_norm`/`k_norm`, 1D `RoPE`) and `~8%` into an `8L` `d=1024` GQA (`8Q/4KV`) decoder.
 
-The unified shipped `v2` bundle (`coreml_q4`, shared across macOS and iOS; separate `coreml_q8` bundle shipping was retired) uses `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables, keeps internal 3-tier op-level `FP16`/`Q8_CHANNEL`/`W4_LUT` protection, and ships **zero dead `aux_ctc` weights** and **zero duplicate FP16 embeddings**:
+The unified shipped bundle (`coreml_q4`, shared across macOS and iOS; separate `coreml_q8` bundle shipping was retired) uses `SWIGLU_DOWN_GAUGE = 16.0` + `PW2_DOWN_GAUGE = 4.0` + exact FP16 RoPE tables, keeps internal 3-tier op-level `FP16`/`Q8_CHANNEL`/`W4_LUT` protection, and ships **zero dead `aux_ctc` weights** and **zero duplicate FP16 embeddings**. With `--buckets 32,112 --multifunction --decoder-q4` (macOS 15+ / iOS 18+), all three encoder stages share `1×` weights across both `T=32` and `T=112` via CoreML `MultiFunctionDescriptor`, and decoder layer weights pack into zero-`vsub` block-64 `Q4_b64` (`Matrix4`, `cohere_cpu_head_v3`) while keeping `dec.lm_head` at `Matrix8` and `SpecialEmbedTable` in exact `FP32`:
 
-| Subsystem (`python/ane_weights/cohere/spec.py`) | Precision Tier | Unified Deployed `2.0B q4` (`coreml_q4`) |
+| Subsystem (`python/ane_weights/cohere/spec.py`) | Precision Tier | Deployed `2.0B q4` (`v2` `T=112` / `v3` MultiFunction `T=32+112`) |
 |---|---|---|
-| `encoder` general body (`L1..L_{N-3}`) | **`W4_LUT`** (`group_size=32`, `enable_per_channel_scale=False`) | `1,116.5 MiB` (`335` ops) |
+| `encoder` general body (`L1..L_{N-3}`) | **`W4_LUT`** (`group_size=32`, `enable_per_channel_scale=False`) | `1,116.5 MiB` (`T=112`) / **`1,118.4 MiB`** (`T=32+112` shared, `335` ops) |
 | `encoder` boundary (`L0, L_{N-2}, L_{N-1}`), `kurt >= 20`, rank-1 spikes (`fp8 < 150`) | **`Q8_CHANNEL`** (internal op-level INT8) | `34` ops |
 | `encoder` massive-activation ops (`fp8 >= 1000`, or protected ops with `fp8 >= 150`) | **`FP16`** | `15` ops |
 | `RMSNorm`, `q_norm`/`k_norm`, BN-folded `depthwise_conv`, RoPE `cos_tbl`/`sin_tbl` | **`FP16`** (exact `const`) | Included above |
-| `cpu_head.safetensors` (`cohere_cpu_head_v2`, `22`-token `SpecialEmbedTable`) | **Matrix8 (`I8`+`F32`)** + `F32` overrides (CPU Accelerate + NEON) | **`159.1 MiB`** *(-48% vs v1 F16)* |
-| **Single-Bucket Jetsam Footprint (`T=112`, `0` CPU/GPU encoder ops)** | **ANE + NEON CPU head** | **`1,275.6 MiB`** *(≤ 1,280 MiB; macOS & iOS)* |
+| `cpu_head.safetensors` (`v2` Matrix8 / **`v3` `Q4_b64` Matrix4** + `Matrix8` `lm_head` + `22`-token `FP32` `SpecialEmbedTable`) | NEON `vdotq_s32` (zero-`vsub` `Q4_b64` + zero-spill `4×4` `I8`) | `159.1 MiB` (`v2`) / **`96.8 MiB`** (`v3`, *-39.2%*) |
+| **Bundle Jetsam Footprint (`0` CPU/GPU encoder ops)** | **ANE + NEON CPU head** | `1,275.6 MiB` (`v2` single-bucket) / **`1,215.2 MiB`** (`v3` dual-bucket `T=32+112`, *≤ 1,280 MiB*) |
 
 * **Mandatory `enable_per_channel_scale=False` ([`cohere_coreml.py`](../export/cohere_coreml.py)):** Setting it to `True` emits `constexpr_blockwise_shift_scale` ops that fall back `100%` to CPU (`0/24` ANE ops, `3×` larger, `7.9×` slower).
 
@@ -49,7 +49,7 @@ All Cohere re-exports run through [`ane-weights cohere-pipeline`](../python/ane_
 1. **Immutable Stock Gate & Provenance (`inspect_cohere_checkpoint`):** Refuses unverified derived checkpoints; resolves immutable `model.stock.safetensors` and propagates weight-edit provenance end-to-end (`model.stock.safetensors` -> `weight_edit_manifest.json` -> `cpu_head.safetensors` metadata -> `cohere_pipeline_report.json` -> `bundle_manifest.json`).
 2. **Control-Token Vitality Gate (`validate_control_token_vitality`):** Fails if any of the 20 trained control/language tokens falls below `0.5×` median vocab norm or aligns (`cos > 0.50`) with unused `<|spltoken*|>` rows.
 3. **Outlier / Key-Match / Rank-1 Protection Gate (`build_encoder_q4_protection_plan`):** Fails if `fp8_scales.safetensors` has `0` matches or missing required / partial fused ops, tracks unprofiled `pw2` as `None`, and enforces the §2 `FP16`/`Q8` MAC law (`validate_encoder_op_precision_tiers`).
-4. **Direct MIL / Allowlist / `100%` ANE & Jetsam Byte Budget Gates (`verify_cohere_bundle`, `expected_cpu_head_v2_keys`, `inspect_compute_plan`, `validate_bundle_jetsam_budget`):** Audits exported `.mlmodelc` stages directly from `model.mil` + `weights/weight.bin` (requiring `SWIGLU_DOWN_GAUGE = 16.0`, `PW2_DOWN_GAUGE = 4.0`, uniform gauge basis across every layer/stage/bucket, peak-guarded `RMSNorm`, zero quantized non-layer/RoPE constants, symmetric Q8 scales), supports opt-in `--gptq-w4` calibration through the same atomic promotion FSM, rejects extra/missing `cpu_head.safetensors` tensors or CPU/GPU CoreML fallbacks, and enforces the `1,280 MiB` (`2.0B q4`) / `2,400 MiB` (`2.0B q8`) budgets.
+4. **Direct MIL / Allowlist / `100%` ANE & Jetsam Byte Budget Gates (`verify_cohere_bundle`, `expected_cpu_head_v2_keys`/`v3`, `inspect_compute_plan`, `validate_bundle_jetsam_budget`):** Audits exported single-function or MultiFunction (`encoder_s{0..2}.mlmodelc`) `.mlmodelc` stages directly from `model.mil` (`parse_mil_functions`) + `weights/weight.bin` (requiring `SWIGLU_DOWN_GAUGE = 16.0`, `PW2_DOWN_GAUGE = 4.0`, uniform gauge basis across every layer/stage/bucket, peak-guarded `RMSNorm`, zero quantized non-layer/RoPE constants, symmetric Q8 scales), supports `--gptq-w4`, `--multifunction`, and `--decoder-q4` (`cohere_cpu_head_v3` with automatic provenance-preserving reconciliation from repaired `v2` heads) through the same atomic promotion FSM, rejects extra/missing `cpu_head.safetensors` tensors, forbidden `Q4_b64` nibble `0` (`-8`), or CPU/GPU CoreML fallbacks, and enforces the `1,280 MiB` (`2.0B q4`) / `2,400 MiB` (`2.0B q8`) budgets.
 5. **Memory, Zero-Alloc Scratch & Statistical Non-Inferiority Gates (`tests/unit/cohere_core_test.cpp`, `eval compare --gate`, `bench/latency.py --baseline`):** Asserts `CohereDecoder::total_weight_bytes() <= 1.15 × quantized_weight_bytes()`, zero scratch reallocation across `decode()`, and paired-bootstrap BCa TOST (`norm_wer_pct`, protected slices, `aligned_punct_f1_pct`, `ECE`, live `mean`/`p90` lag, `0` non-speech hallucinations) + latency gating when baselines are supplied.
 
 ```sh
@@ -59,13 +59,14 @@ ane-dictate download --model cohere        # 2.0B Q4 (unified macOS & iOS bundle
 # Fast audit only (1–6 s, no CoreML compile):
 uv run ane-weights cohere-pipeline --model <source-cohere-dir> --dry-run
 
-# Direct MIL + MILBlob v2 + SHA-256 verification of an exported bundle:
+# Direct MIL + MILBlob v2 + SHA-256 verification of an exported bundle (v2 or v3 MultiFunction):
 uv run ane-weights cohere-pipeline verify --bundle <path/to/coreml_q4>
 
-# Full gated rebuild + atomic promotion:
-uv run ane-weights cohere-pipeline \
+# Full streamlined gated rebuild (GPTQ-W4 + shared MultiFunction t32+t112 + v3 Q4_b64 decoder):
+uv run --extra coreml ane-weights cohere-pipeline \
   --model <source-cohere-dir> \
-  --buckets 112 \
+  --buckets 32,112 --multifunction --decoder-q4 \
+  --gptq-w4 --calib-dir <calib-wav-dir> --gptq-block-cols 128 --gptq-skip-rtn-diag \
   --eval-stream ./build/eval-stream \
   --bench-bin ./build/ane-dictate \
   --baseline-quality-json base_quality.json \
@@ -112,6 +113,19 @@ uv run ane-weights cohere-pipeline \
 | `2.0B q8 pre-pw2 -> q8_v2` | `locked_strat600 auto` (`11,785`) | `+0.03 pp` `[-0.01, +0.14]` | `+0.03 pp` `[-0.01, +0.14]` | `+0.03 pp` `[-0.01, +0.14]` | `0.500` | **PASS** (`595/598` ties) |
 | `2.0B q4 pre-pw2 -> q4_v2` | `locked_strat600 auto` (`11,785`) | `+0.01 pp` `[-0.03, +0.05]` | `+0.01 pp` `[-0.03, +0.05]` | `+0.01 pp` `[-0.03, +0.05]` | `1.000` | **PASS** (`593/598` ties, full gate PASS) |
 | `2.0B q4_v2 -> q8_v2` | `locked_strat600 corpus` (`11,785`) | `-0.06 pp` `[-0.23, +0.12]` | `-0.03 pp` `[-0.20, +0.14]` | `-0.02 pp` `[-0.18, +0.16]` | `0.916` | **PASS** (`p = 1.0e-4`) |
+
+### 4.3 First-Principles Runtime, `v3 Q4_b64` Decoder & Shared MultiFunction Benchmarks (M4 Max AC, 2026-12-17)
+
+Back-to-back AC-power runs (`runs=10`) evaluating page-cache prefault/advice + eager `LaneTeam` warmup + zero-spill `4×4` `gemm8_b64` + fused Horner NEON softmax + parallel cross-attention (**Runtime Opts**), `cohere_cpu_head_v3` zero-`vsub` `Q4_b64` decoder layers (**`v3 Q4_b64`**), and full 48-layer CoreML MultiFunction `t32 + t112` export (`5,583 / 5,583` `100%` ANE ops on both `t32` and `t112`, `410.8 + 315.5 + 392.1 = 1,118.4 MiB` shared + `96.8 MiB` `cpu_head` = **`1,215.2 MiB`** total dual-bucket bundle):
+
+| Configuration | `cpu_head` | `short_2s` (1.91s, `T=32`) Cold1st / Warm | `short_en` (5.63s, `T=112`) Cold1st / Warm | `long_en` (17.93s, `ANE \|\| CPU`) Warm Dec / Total (`RTFx`) | Live (`63` ticks) Dec / Wall | RSS (`short` / `long`) |
+|---|---:|---|---|---|---|---|
+| **Baseline `main`** (`v2 I8`, GPTQ-W4 `coreml_q4`) | `159.1 MiB` | `28.5` (Dec `9.8`) / `21.55 ms` (Dec `3.25`) | `67.9` (Dec `26.3`) / `48.20 ms` (Dec `9.20`) | `63.85` / `135.60 ms` (`132.2×`) | `535.2` / `2523.7 ms` | `255` / `270 MB` |
+| **Runtime Opts** (`v2 I8`) | `159.1 MiB` | `28.1` (Dec `7.1`) / `21.05 ms` (Dec `2.90`) | `63.2` (Dec `22.1`) / **`46.10 ms`** (Dec **`7.30`**) | `61.90` / `134.40 ms` (`133.4×`) | `478.1` / `2466.6 ms` | `254` / `274 MB` |
+| **Runtime Opts + `v3 Q4_b64`** | **`96.8 MiB`** | **`25.5`** (Dec **`5.9`**) / **`21.00 ms`** (Dec **`2.90`**) | **`59.7`** (Dec **`18.4`**) / `46.60 ms` (Dec `7.70`) | **`54.50`** / **`133.45 ms`** (**`134.4×`**) | **`447.6`** / **`2435.6 ms`** | **`198` / `209 MB`** |
+
+- **Quality gate (`v2 I8 -> v3 Q4_b64` on identical GPTQ-W4 encoders, `eval_quality_v1 --snr-sweep`, `N = 1,301`):** **`PASS`** (`4.38% -> 4.46%` norm & OpenASR WER, `+0.08 pp`, 95% BCa CI `[+0.00%, +0.42%]`, `66/67` exact ties, Sign `p = 1.000`, `0` non-speech words, `ECE 0.0193 -> 0.0177`, `Aligned PunctF1 55.06 -> 55.37`).
+- **Full 48L streamlined re-export (`--buckets 32,112 --multifunction --decoder-q4 --gptq-w4`, 28 disjoint 14-language FLEURS calib clips, `1,215.2 MiB` dual-bucket):** **`4.30%` norm & OpenASR WER (`5.76%` raw, `N = 1,301`, `0` non-speech words, `ECE 0.0164`, `120.8×` RTFx)**; daemon `bench/latency.py`: `short_en 46.60 ms` (`120.8×`), `long_en 133.75 ms` (`134.1×`, Dec `54.85 ms`). *(Physical iPhone A16 timing for `v3 Q4_b64` + MultiFunction is unverified; cutting per-token weight traffic `128 -> 75.5 MiB` projects ~1.6–1.7× faster decode at `51 GB/s` LPDDR5.)*
 
 ---
 

@@ -24,7 +24,8 @@ Unit tests alone do not catch warm-boot regressions, ANE fallback to CPU/GPU, RS
 
 | Preset | `short_en` (`5.6 s`) | `long_en` (`17.9 s`, `ANE \|\| CPU`) | Warm Load | Peak Footprint | Room Noise |
 |---|---:|---:|---:|---:|---|
-| **`cohere-coreml` `q4`** *(unified macOS & iOS)* | **`46.4 ms`** (`121×`) | **`133.9 ms`** (`134×`) | `245 ms` | `71–73 MB` (`242 MB` RSS) | PASS (`0` words) |
+| **`cohere-coreml` `q4`** *(unified macOS & iOS, `v2`)* | **`46.4 ms`** (`121×`) | **`133.9 ms`** (`134×`) | `245 ms` | `71–73 MB` (`242 MB` RSS) | PASS (`0` words) |
+| **`cohere-coreml` `q4` `v3`** *(MultiFunction `T=32+112` + `Q4_b64` dec)* | **`46.6 ms`** (`121×`) | **`133.5 ms`** (`134×`, Dec `54.5 ms`) | `501 ms` | `102–113 MB` (`198–209 MB` RSS) | PASS (`0` words) |
 | `cohere-coreml` `q8` *(retired historical ref.)* | `47.4 ms` (`119×`) | `131.6 ms` (`136×`) | `234 ms` | `62–73 MB` (`242 MB` RSS) | PASS (`0` words) |
 
 Full multilingual quality (`eval_quality_v1`, `locked_strat600`, paired-bootstrap 95% BCa CIs) and real-ANE weight-repair telemetry live in [`docs/cohere-transcribe-architecture.md`](../docs/cohere-transcribe-architecture.md#4-measured-hardware-results-v2-swiglu_down_gauge--160--pw2_down_gauge--40-2026-12-15).

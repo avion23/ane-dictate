@@ -59,7 +59,8 @@ For **Cohere Transcribe 2.0 (`2.0B`)**, non-speech hallucination repair runs thr
 * **End-to-end provenance ([`interp/checkpoint.py`](../python/ane_weights/interp/checkpoint.py), [`cohere/pipeline.py`](../python/ane_weights/cohere/pipeline.py)):** Immutable `model.stock.safetensors` -> `weight_edit_manifest.json` -> `cpu_head.safetensors` metadata -> `cohere_pipeline_report.json` -> `bundle_manifest.json`.
 * **Freshly measured real-ANE `2.0B` repair (`L5, L6, L7 ffn.down_proj`, `lambda_preserve = 500`, `max_rel_frob = 0.08`):**
   * **`eval_quality_v1 --snr-sweep` (`N = 1,301`, paired bootstrap 95% CI):**
-    * `coreml_q4` *(unified macOS & iOS shipped bundle)*: **`4.996% -> 4.996%`** norm & OpenASR WER (`6.46%` raw, `Δ = 0.0%`, `95% CI [0.0, 0.0]`, `115.2` RTFx, `1,275.6 / 1,280 MiB`).
+    * `coreml_q4` *(unified macOS & iOS shipped bundle, RTN `v2`)*: **`4.996% -> 4.996%`** norm & OpenASR WER (`6.46%` raw, `Δ = 0.0%`, `95% CI [0.0, 0.0]`, `115.2` RTFx, `1,275.6 / 1,280 MiB`).
+    * `coreml_q4` *(GPTQ-W4 + `cohere_cpu_head_v3` `Q4_b64` decoder, 2026-12-17)*: **`4.38% -> 4.46%`** norm & OpenASR WER (`+0.08 pp`, `95% BCa CI [+0.00%, +0.42%]`, `66/67` exact ties, TOST **`PASS`**, `0` non-speech words, `ECE 0.0193 -> 0.0177`, `cpu_head 159.1 -> 96.8 MiB`); full 48L streamlined re-export (`--buckets 32,112 --multifunction --decoder-q4 --gptq-w4`, 28 disjoint FLEURS clips): **`4.30%`** norm & OpenASR WER (`5.76%` raw, `ECE 0.0164`, `0` non-speech words, `120.8×` RTFx, **`1,215.2 MiB`** dual-bucket).
     * `coreml_q8` *(retired historical ref.)*: **`4.304% -> 4.304%`** norm & OpenASR WER (`5.76%` raw, `Δ = 0.0%`, `95% CI [0.0, 0.0]`, `118.2` RTFx, `2,150.2 / 2,400 MiB`).
   * **`eval health-gates` (`coreml_q8`):** **`6/6 PASS`** (`RTF = 0.0132`, `100%` Q-recall, `2.70%` `+5 dB` cafe).
   * **14-language FLEURS (`28` clips, `N = 848`):** `19.69% -> 19.81%` norm WER (`0` dropped/substituted words).

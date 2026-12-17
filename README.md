@@ -18,7 +18,7 @@
 
 ---
 
-`ane-dictate` runs local push-to-talk dictation on the Apple Neural Engine, typing words directly at your macOS cursor with zero GPU usage and without touching the clipboard. Powered by **Cohere Transcribe 2.0** (`cohere-coreml`, 2.0B, 14 languages) on public `CoreML.framework` ANE + a NEON INT8 CPU decoder.
+`ane-dictate` runs local push-to-talk dictation on the Apple Neural Engine, typing words directly at your macOS cursor with zero GPU usage and without touching the clipboard. Powered by **Cohere Transcribe 2.0** (`cohere-coreml`, 2.0B, 14 languages) on public `CoreML.framework` ANE + a NEON INT8/Q4 CPU decoder.
 
 ## Quickstart
 
@@ -67,7 +67,8 @@ Measured on Apple M4 Max with weight-repaired `v2` bundles (100% ANE encoder pla
 <details>
 <summary><strong>Full metrics (3-WER breakdown, CIs) &amp; reproduce commands</strong></summary>
 
-- **`eval_quality_v1 --snr-sweep` (N = 1,301):** `q8` 4.30% OpenASR & norm WER (5.76% raw); `q4` 5.00% OpenASR & norm WER (6.46% raw) on `v2` repaired bundles (`--lang auto`).
+- **`eval_quality_v1 --snr-sweep` (N = 1,301):** `q8` 4.30% OpenASR & norm WER (5.76% raw); `q4` 5.00% OpenASR & norm WER (6.46% raw) on `v2` RTN bundles, `4.38%` (`4.46%` with `v3 Q4_b64` decoder, `66/67` ties, 95% BCa `[+0.00%, +0.42%]` TOST PASS) on GPTQ-W4 `coreml_q4`, and `4.30%` OpenASR & norm WER (`5.76%` raw, `ECE 0.0164`, `120.8×` RTFx, `1,215.2 MiB` dual-bucket `T=32+112`) on full 48L GPTQ-W4 MultiFunction + `v3 Q4_b64` (`--lang auto`).
+- **First-principles runtime + `v3 Q4_b64` decoder (M4 Max AC, `runs=10`):** `short_2s` (`T=32`) cold 1st `28.5 → 25.5 ms` (Dec `9.8 → 5.9 ms`, `-40%`), `long_en` warm Dec `63.85 → 54.50 ms` (`-14.6%`, `133.5 ms` total, `134.4×` RTFx), 63-tick live Dec `535.2 → 447.6 ms` (`-16.4%`), `cpu_head` `159.1 → 96.8 MiB` (`-39.2%`), process RSS `-57` to `-63 MB`.
 - **`locked_strat600` (6 languages, `gemv8_b64`, N = 11,949 OpenASR / 11,785 norm / 11,763 raw):** `q8` 4.76% [4.39, 5.16] OpenASR (4.90% norm, 5.01% raw); `q4` 4.83% [4.46, 5.23] OpenASR (4.98% norm, 5.11% raw).
 - **Weight-space hallucination repair (`L5–L7 ffn.down_proj`):** 72/1,008 → 6/1,008 (7.1% → 0.6%) across all 8 modes; held-out all 8 modes 30/504 → 3/504 (6.0% → 0.6%); held-out clean modes 12/315 → 0/315 (3.8% → 0.0%, Wilson 95% upper 1.2%). Speech preservation: 69/69 `eval_quality_v1` clips unchanged error counts (Δ 0.00 pp [0.00, 0.00], N = 1,301).
 
@@ -85,8 +86,8 @@ uv run bench/render_figs.py --check
 flowchart LR
   subgraph daemon["ane-dictate daemon · 62–73 MB footprint (lock-free C++17)"]
     cap["CoreAudio 16 kHz<br/>SPSC ring · silence gate"]
-    chk["Chunking<br/>T = 32 / 112 · 1 s overlap"]
-    dec["NEON INT8 Decoder<br/>8L GQA · 159 MiB mmap"]
+    chk["Chunking<br/>T = 32 / 112 MultiFunction · 1 s overlap"]
+    dec["NEON INT8 / Q4_b64 Decoder<br/>8L GQA · 96.8–159 MiB mmap"]
     out["Direct Cursor Type<br/>AXUIElement<br/>HUD &amp; iOS FFI"]
   end
 
