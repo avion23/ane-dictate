@@ -2268,44 +2268,80 @@ def compress_cohere_encoder(
 
 
 def inspect_compute_plan(mlmodelc_dir: Path, *, function_name: str | None = None) -> dict[str, object]:
-    import coremltools as ct
-
     # CoreML Python MLComputePlan exposes functions by name on multi-function models when loaded with default config,
     # and we verify exact function placement via Swift/CoreML MLModelConfiguration.functionName when specified.
     if function_name is not None:
         swift_src = (
             "import CoreML\nimport Foundation\n"
-            f'let url = URL(fileURLWithPath: "{mlmodelc_dir}")\n'
+            f"let url = URL(fileURLWithPath: {json.dumps(str(mlmodelc_dir))})\n"
             "let cfg = MLModelConfiguration()\n"
             "cfg.computeUnits = .cpuAndNeuralEngine\n"
-            f'cfg.functionName = "{function_name}"\n'
+            f"cfg.functionName = {json.dumps(function_name)}\n"
             "let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)\n"
-            'guard case let .program(prog) = plan.modelStructure, let fn = prog.functions["'
-            + function_name
-            + '"] else { fatalError("missing function") }\n'
+            f"guard case let .program(prog) = plan.modelStructure,\n"
+            f"      let fn = prog.functions[{json.dumps(function_name)}] else {{\n"
+            '  fputs("Missing function in compiled model\\n", stderr)\n'
+            "  exit(1)\n"
+            "}\n"
             "var total = 0, ane = 0, cpu = 0, gpu = 0\n"
-            "for op in fn.block.operations {\n"
-            "  if let u = plan.deviceUsage(for: op) {\n"
-            "    total += 1\n"
-            "    switch u.preferred {\n"
-            "    case .neuralEngine: ane += 1\n"
-            "    case .cpu: cpu += 1\n"
-            "    case .gpu: gpu += 1\n"
-            "    @unknown default: break\n"
+            "var nonAne: [(String, String)] = []\n"
+            "func walk(_ block: MLModelStructure.Program.Block) {\n"
+            "  for op in block.operations {\n"
+            "    let name = op.operatorName\n"
+            '    let kind = name.split(separator: ".").last.map(String.init) ?? name\n'
+            "    let u = plan.deviceUsage(for: op)\n"
+            '    if u == nil && kind != "const" && !kind.hasPrefix("constexpr_") {\n'
+            '      fputs("Missing compute placement for \\(name)\\n", stderr)\n'
+            "      exit(1)\n"
+            "    }\n"
+            "    if let u = u {\n"
+            "      total += 1\n"
+            "      switch u.preferred {\n"
+            "      case .neuralEngine: ane += 1\n"
+            "      case .cpu:\n"
+            "        cpu += 1\n"
+            '        nonAne.append(("CPU", name))\n'
+            "      case .gpu:\n"
+            "        gpu += 1\n"
+            '        nonAne.append(("GPU", name))\n'
+            "      @unknown default:\n"
+            '        fputs("Unknown compute placement for \\(name)\\n", stderr)\n'
+            "        exit(1)\n"
+            "      }\n"
+            "    }\n"
+            "    for sub in op.blocks {\n"
+            "      walk(sub)\n"
             "    }\n"
             "  }\n"
             "}\n"
-            'print("\\(total) \\(ane) \\(cpu) \\(gpu)")\n'
+            "walk(fn.block)\n"
+            "for (dev, opName) in nonAne {\n"
+            '  print("NON_ANE\\t\\(dev)\\t\\(opName)")\n'
+            "}\n"
+            'print("TOTAL\\t\\(total)\\t\\(ane)\\t\\(cpu)\\t\\(gpu)")\n'
         )
         with tempfile.TemporaryDirectory(prefix="cohere_mf_plan_") as td:
             sf = Path(td) / "plan.swift"
             sf.write_text(swift_src, encoding="utf-8")
-            proc = subprocess.run(["swift", str(sf)], capture_output=True, text=True, check=True)
-        parts = proc.stdout.strip().splitlines()[-1].split()
-        total, ane, cpu, gpu = (int(x) for x in parts[:4])
-        if not total:
+            proc = subprocess.run(["swift", str(sf)], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+            raise RuntimeError(f"MultiFunction compute placement failed for {function_name}: {detail}")
+        total = ane = cpu = gpu = 0
+        non_ane_ops: list[dict[str, str]] = []
+        found_total = False
+        for line in proc.stdout.strip().splitlines():
+            cols = line.split("\t")
+            if cols[0] == "NON_ANE" and len(cols) >= 3:
+                non_ane_ops.append({"op": cols[2], "device": cols[1]})
+            elif cols[0] == "TOTAL" and len(cols) == 5:
+                total, ane, cpu, gpu = (int(x) for x in cols[1:5])
+                found_total = True
+        if not found_total or not total:
             raise RuntimeError(f"No compute placement evidence for compiled model function {function_name}")
-        return {"total_ops": total, "ane_ops": ane, "cpu_ops": cpu, "gpu_ops": gpu, "non_ane_ops": []}
+        return {"total_ops": total, "ane_ops": ane, "cpu_ops": cpu, "gpu_ops": gpu, "non_ane_ops": non_ane_ops}
+
+    import coremltools as ct
 
     plan = ct.models.compute_plan.MLComputePlan.load_from_path(
         str(mlmodelc_dir),
@@ -2386,14 +2422,6 @@ def quantize_matrix8_i8(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     inv = np.where(active, np.float32(127.0) / np.maximum(peaks, min_peak), np.float32(0.0)).astype(np.float32)
     q = np.clip(np.rint(arr * inv[:, None]), -127.0, 127.0).astype(np.int8)
     return np.ascontiguousarray(q), np.ascontiguousarray(scales)
-
-
-def load_optional_fp8_scales(model_dir: Path) -> dict[str, float]:
-    """Loads scalar activation scales from `fp8_scales.safetensors` if present in `model_dir`."""
-    p = model_dir / "fp8_scales.safetensors"
-    if not p.is_file():
-        return {}
-    return load_fp8_scales_safetensors(p)
 
 
 def export_cpu_head_and_vocab(
@@ -2970,8 +2998,17 @@ def export_cohere_bundle(
     decoder_q4: bool = False,
     multifunction: bool = False,
     ignore_weight_edit_manifest: bool = False,
+    allow_missing_fp8_scales: bool = False,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
+    buckets = tuple(int(b) for b in buckets)
+    if not buckets or any(b <= 0 for b in buckets):
+        raise ValueError(f"buckets must contain positive integers, got {buckets!r}")
+    if len(buckets) != len(set(buckets)):
+        raise ValueError(f"Duplicate bucket capacities are not allowed: {buckets!r}")
+    if multifunction and len(buckets) < 2:
+        raise ValueError(f"multifunction=True requires at least 2 distinct buckets, got {buckets!r}")
+
     clean_calib_audio: list[np.ndarray] | None = None
     loaded_calib_audio: list[np.ndarray] | None = None
     calib_clip_weights: list[float] | None = None
@@ -3003,7 +3040,14 @@ def export_cohere_bundle(
     st_path = resolve_stock_safetensors_path(model_dir)
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     weights, meta = open_lazy_safetensors_f32(st_path)
-    fp8_scales = load_optional_fp8_scales(model_dir)
+    fp8_file = model_dir / "fp8_scales.safetensors"
+    if not fp8_file.is_file() and not allow_missing_fp8_scales:
+        raise FileNotFoundError(
+            f"fp8_scales.safetensors not found in {model_dir} "
+            "(required to enforce the ANE Q8 fp8 < 150 MAC law; pass allow_missing_fp8_scales=True / "
+            "--allow-missing-fp8-scales to opt out)"
+        )
+    fp8_scales = load_fp8_scales_safetensors(fp8_file) if fp8_file.is_file() else {}
     cfg = CohereConfig.from_hf_dict(cfg_raw, metadata=meta)
     stage_ranges = plan_runtime_ane_stages(cfg, max_layers_per_stage=max_layers_per_stage)
 
@@ -3172,7 +3216,7 @@ def export_cohere_bundle(
         "model_type": "cohere_asr_v2",
         "cpu_head_schema": cpu_head_schema,
         "decoder_q4": bool(decoder_q4),
-        "multifunction": bool(multifunction and len(buckets) >= 2),
+        "multifunction": bool(multifunction),
         "cpu_head_bytes": cpu_head_bytes,
         "cpu_head_reconciliation": reconcile_report,
         "ane_residual_scale": cohere_ane_residual_scale(cfg),
@@ -3190,7 +3234,7 @@ def export_cohere_bundle(
     if gptq_report is not None:
         report["gptq_w4"] = gptq_report
     stage_bytes_by_bucket: dict[int, list[int]] = {t_cap: [] for t_cap in buckets}
-    if multifunction and len(buckets) >= 2:
+    if multifunction:
         import coremltools as ct
 
         sorted_buckets = tuple(sorted(buckets))
@@ -3482,6 +3526,11 @@ def main() -> None:
         action="store_true",
         help="Disable multi-condition room/cafe/reverb/low-SNR acoustic augmentation on --gptq-w4 calibration clips",
     )
+    ap.add_argument(
+        "--allow-missing-fp8-scales",
+        action="store_true",
+        help="Explicitly allow exporting without fp8_scales.safetensors (skips fp8 MAC law checks).",
+    )
     args = ap.parse_args()
     cfg = CohereConfig.cohere_2b()
     if args.print_plan:
@@ -3544,6 +3593,7 @@ def main() -> None:
         gptq_gptaq_alpha=args.gptq_gptaq_alpha,
         decoder_q4=args.decoder_q4,
         multifunction=args.multifunction,
+        allow_missing_fp8_scales=args.allow_missing_fp8_scales,
     )
 
 
