@@ -1922,7 +1922,7 @@ def test_verify_cohere_bundle_v3_matrix4_and_multifunction(tmp_path: Path) -> No
     v3_meta = {
         "model_family": "cohere_asr_v2",
         "schema_version": "cohere_cpu_head_v3",
-        "quant_format": "matrix4_b64_u8_f16_lm8",
+        "quant_format": "matrix4_b64_layers_matrix8_lm_head",
         "ane_residual_scale": str(res_scale),
     }
     save_file(cpu_tensors, str(bundle / "cpu_head.safetensors"), metadata=v3_meta)

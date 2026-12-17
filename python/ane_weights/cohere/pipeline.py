@@ -415,7 +415,7 @@ def _audit_cohere_cpu_head_v2(
     is_v3 = schema_version == "cohere_cpu_head_v3"
     if meta.get("model_family") != "cohere_asr_v2":
         raise ValueError(f"{head_path}: expected model_family='cohere_asr_v2', got {meta.get('model_family')!r}")
-    expected_qfmt = "matrix4_b64_u8_f16_lm8" if is_v3 else "matrix8_i8_f32"
+    expected_qfmt = "matrix4_b64_layers_matrix8_lm_head" if is_v3 else "matrix8_i8_f32"
     if meta.get("quant_format") != expected_qfmt:
         raise ValueError(
             f"{head_path}: expected quant_format={expected_qfmt!r}, got {meta.get('quant_format')!r}"
