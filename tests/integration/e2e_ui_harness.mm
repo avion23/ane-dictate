@@ -51,6 +51,8 @@ bool contains_label_text(NSView *view, NSString *target) {
 struct HudInspection {
     bool found_panel = false;
     bool visible = false;
+    bool app_active = false;
+    double alpha = 1.0;
     double width = 0.0;
     double height = 0.0;
     bool has_cancelled_label = false;
@@ -61,10 +63,12 @@ HudInspection inspect_hud_on_main() {
     HudInspection *out_ptr = &out;
     dispatch_sync(dispatch_get_main_queue(), ^{
         @autoreleasepool {
+            out_ptr->app_active = [NSApp isActive] == YES;
             for (NSWindow *win in [NSApp windows]) {
                 if ([NSStringFromClass([win class]) isEqualToString:@"AneHudPanel"]) {
                     out_ptr->found_panel = true;
                     out_ptr->visible = win.isVisible == YES;
+                    out_ptr->alpha = double(win.alphaValue);
                     const NSRect frame = win.frame;
                     out_ptr->width = double(frame.size.width);
                     out_ptr->height = double(frame.size.height);
@@ -83,6 +87,10 @@ void assert_hud_geometry(const HudInspection &insp, const char *phase) {
         throw std::runtime_error(std::string(phase) + ": AneHudPanel not found in [NSApp windows]");
     if (!insp.visible)
         throw std::runtime_error(std::string(phase) + ": AneHudPanel is not visible");
+    if (insp.app_active)
+        throw std::runtime_error(std::string(phase) + ": background HUD unexpectedly activated NSApplication");
+    if (insp.alpha != 0.0)
+        throw std::runtime_error(std::string(phase) + ": background HUD panel alphaValue is non-zero");
     if (insp.width != kExpectedHudWidth || insp.height != kExpectedHudHeight) {
         char buf[160];
         std::snprintf(buf, sizeof(buf), "%s: unexpected HUD frame %.1f x %.1f (expected %.1f x %.1f)", phase, insp.width,
@@ -132,7 +140,7 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
 
     verify_recorder_wait_for();
 
-    Hud hud;
+    Hud hud(HudPresentation::background);
     std::string full_text;
     size_t ticks = 0;
     size_t word_commits = 0;
@@ -241,26 +249,91 @@ int run_e2e_hud(const std::string &model_dir, const std::string &wav_path, const
     return 0;
 }
 
-void pump_appkit(double max_seconds, BOOL (^stop_when)(void)) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:max_seconds];
-    for (;;) {
-        if (stop_when && stop_when())
-            return;
-        NSDate *now = [NSDate date];
-        if ([now compare:deadline] != NSOrderedAscending)
-            return;
-        NSDate *slice_end = [now dateByAddingTimeInterval:0.02];
-        if ([slice_end compare:deadline] == NSOrderedDescending)
-            slice_end = deadline;
-        while (NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                                  untilDate:slice_end
-                                                     inMode:NSDefaultRunLoopMode
-                                                    dequeue:YES]) {
-            [NSApp sendEvent:event];
-            slice_end = [NSDate date];
+struct SyntheticTapCapture {
+    // Owned exclusively by the tap CFRunLoop thread until the thread joins.
+    CFMachPortRef tap = nullptr;
+    CFRunLoopRef loop = nullptr;
+    std::u16string expected_u16;
+    std::u16string captured_u16;
+    size_t key_down_count = 0;
+    size_t key_up_count = 0;
+    bool saw_nonzero_flags = false;
+    bool saw_split_surrogate = false;
+    std::atomic<bool> ready{false};
+    std::atomic<bool> tap_created{false};
+    WakeSignal ready_wake;
+    WakeSignal done_wake;
+
+    static CGEventRef on_event(CGEventTapProxy, CGEventType type, CGEventRef event, void *refcon) {
+        auto *self = static_cast<SyntheticTapCapture *>(refcon);
+        if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+            if (self->tap)
+                CGEventTapEnable(self->tap, true);
+            return event;
         }
-        [NSApp updateWindows];
+        if (type != kCGEventKeyDown && type != kCGEventKeyUp)
+            return event;
+        if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) != int64_t(HotkeyFilter::kCarbonSig))
+            return event; // Pass user keystrokes straight through untouched.
+
+        if ((CGEventGetFlags(event) & HotkeyFilter::kRelevantModifiers) != 0)
+            self->saw_nonzero_flags = true;
+
+        if (type == kCGEventKeyDown) {
+            ++self->key_down_count;
+            const int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            UniChar buf[64]{};
+            UniCharCount actual = 0;
+            CGEventKeyboardGetUnicodeString(event, 64, &actual, buf);
+            if (keycode == 36 && (actual == 0 || (actual == 1 && buf[0] == u'\r'))) {
+                self->captured_u16.push_back(u'\n');
+            } else if (actual > 0) {
+                const bool starts_low = CFStringIsSurrogateLowCharacter(buf[0]);
+                const bool ends_high = CFStringIsSurrogateHighCharacter(buf[actual - 1]);
+                if (starts_low || ends_high)
+                    self->saw_split_surrogate = true;
+                self->captured_u16.append(reinterpret_cast<const char16_t *>(buf), static_cast<size_t>(actual));
+            }
+        } else {
+            ++self->key_up_count;
+            if (self->captured_u16 == self->expected_u16 && self->key_up_count >= self->key_down_count) {
+                self->done_wake.signal();
+                if (self->loop)
+                    CFRunLoopStop(self->loop);
+            }
+        }
+        return nullptr; // Swallow synthetic test keystrokes so nothing reaches the focused app.
     }
+};
+
+std::u16string utf8_to_u16(std::string_view utf8) {
+    CFStringRef cf = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(utf8.data()),
+                                             CFIndex(utf8.size()), kCFStringEncodingUTF8, false);
+    if (!cf)
+        return {};
+    const CFIndex len = CFStringGetLength(cf);
+    std::u16string out(static_cast<size_t>(len), u'\0');
+    if (len > 0)
+        CFStringGetCharacters(cf, CFRangeMake(0, len), reinterpret_cast<UniChar *>(out.data()));
+    CFRelease(cf);
+    return out;
+}
+
+std::string u16_to_utf8(std::u16string_view u16) {
+    CFStringRef cf = CFStringCreateWithCharacters(nullptr, reinterpret_cast<const UniChar *>(u16.data()),
+                                                  CFIndex(u16.size()));
+    if (!cf)
+        return {};
+    const CFIndex max_bytes = CFStringGetMaximumSizeForEncoding(CFStringGetLength(cf), kCFStringEncodingUTF8) + 1;
+    std::string out(static_cast<size_t>(max_bytes), '\0');
+    CFIndex used = 0;
+    const CFIndex ok = CFStringGetBytes(cf, CFRangeMake(0, CFStringGetLength(cf)), kCFStringEncodingUTF8, 0, false,
+                                        reinterpret_cast<UInt8 *>(out.data()), max_bytes, &used);
+    CFRelease(cf);
+    if (ok <= 0)
+        return {};
+    out.resize(static_cast<size_t>(used));
+    return out;
 }
 
 int run_accessibility_test() {
@@ -283,78 +356,73 @@ int run_accessibility_test() {
         return kSkippedReturnCode;
     }
 
-    @autoreleasepool {
-        NSApplication *app = [NSApplication sharedApplication];
-        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
-        [app finishLaunching];
+    // Intercept and swallow type_text()'s synthetic CGEvent keystrokes on a session-level CGEventTap so we verify
+    // real Accessibility CGEventPost + UTF-16 chunking completely in the background: zero windows, zero Dock icon,
+    // zero focus switch, and zero keystrokes leaked to the user's active application.
+    const std::string payload = "Hello, Cohere — Café 🚀 line1\nline2";
+    SyntheticTapCapture capture;
+    capture.expected_u16 = utf8_to_u16(payload);
 
-        NSRunningApplication *prev_app = [[NSWorkspace sharedWorkspace] frontmostApplication];
-
-        const NSRect frame = NSMakeRect(-10000.0, -10000.0, 400.0, 120.0);
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
-                                                       styleMask:NSWindowStyleMaskTitled
-                                                         backing:NSBackingStoreBuffered
-                                                           defer:NO];
-        window.releasedWhenClosed = NO;
-
-        NSTextView *text_view = [[NSTextView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 400.0, 120.0)];
-        text_view.editable = YES;
-        text_view.selectable = YES;
-        text_view.automaticQuoteSubstitutionEnabled = NO;
-        text_view.automaticDashSubstitutionEnabled = NO;
-        text_view.automaticTextReplacementEnabled = NO;
-        text_view.automaticSpellingCorrectionEnabled = NO;
-        window.contentView = text_view;
-
-        [window makeKeyAndOrderFront:nil];
-        [window makeFirstResponder:text_view];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [app activateIgnoringOtherApps:YES];
-#pragma clang diagnostic pop
-
-        pump_appkit(0.5, ^BOOL {
-            return app.isActive && window.isKeyWindow;
-        });
-
-        if (!(app.isActive && window.isKeyWindow)) {
-            [window orderOut:nil];
-            [window close];
-            if (prev_app && ![prev_app isEqual:[NSRunningApplication currentApplication]])
-                [prev_app activateWithOptions:0];
-            std::printf("e2e-ui-harness: skipped (--accessibility): background process denied key focus "
-                        "(active=%d key=%d)\n",
-                        int(app.isActive), int(window.isKeyWindow));
-            std::fflush(stdout);
-            return kSkippedReturnCode;
+    std::atomic<CFRunLoopRef> tap_loop{nullptr};
+    std::thread tap_thread([&] {
+        const CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+        CFMachPortRef tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask,
+                                             &SyntheticTapCapture::on_event, &capture);
+        if (!tap) {
+            capture.ready_wake.signal();
+            return;
         }
+        CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+        CFRunLoopRef loop = CFRunLoopGetCurrent();
+        capture.tap = tap;
+        capture.loop = loop;
+        tap_loop.store(loop, std::memory_order_release);
+        CFRunLoopAddSource(loop, source, kCFRunLoopCommonModes);
+        CGEventTapEnable(tap, true);
+        capture.tap_created.store(true, std::memory_order_release);
 
-        const std::string payload = "Hello, Cohere — Café 🚀 line1\nline2";
-        type_text(payload);
-
-        NSString *expected = @"Hello, Cohere — Café 🚀 line1\nline2";
-        pump_appkit(1.5, ^BOOL {
-            return [text_view.string isEqualToString:expected];
+        CFRunLoopPerformBlock(loop, kCFRunLoopCommonModes, ^{
+            capture.ready.store(true, std::memory_order_release);
+            capture.ready_wake.signal();
         });
+        CFRunLoopWakeUp(loop);
+        CFRunLoopRun();
 
-        NSString *actual = [text_view.string copy];
-        const BOOL was_active = app.isActive;
-        const BOOL was_key = window.isKeyWindow;
-        [window orderOut:nil];
-        [window close];
-        if (prev_app && ![prev_app isEqual:[NSRunningApplication currentApplication]])
-            [prev_app activateWithOptions:0];
+        CGEventTapEnable(tap, false);
+        CFRunLoopRemoveSource(loop, source, kCFRunLoopCommonModes);
+        CFMachPortInvalidate(tap);
+        CFRelease(source);
+        CFRelease(tap);
+        capture.tap = nullptr;
+        capture.loop = nullptr;
+    });
 
-        if (![actual isEqualToString:expected]) {
-            std::fprintf(stderr,
-                         "e2e-ui-harness: accessibility type_text mismatch (active=%d key=%d):\n"
-                         "  expected: %s\n  actual:   %s\n",
-                         int(was_active), int(was_key), expected.UTF8String, actual ? actual.UTF8String : "(null)");
-            return 1;
-        }
-        std::puts("e2e-ui-harness: accessibility type_text passed");
-        return 0;
+    (void)capture.ready_wake.wait_until(Clock::now() + std::chrono::seconds(2));
+    if (!capture.tap_created.load(std::memory_order_acquire) || !capture.ready.load(std::memory_order_acquire)) {
+        if (CFRunLoopRef rl = tap_loop.load(std::memory_order_acquire))
+            CFRunLoopStop(rl);
+        tap_thread.join();
+        std::puts("e2e-ui-harness: skipped (--accessibility): CGEventTapCreate unavailable in current session");
+        return kSkippedReturnCode;
     }
+
+    type_text(payload);
+    (void)capture.done_wake.wait_until(Clock::now() + std::chrono::milliseconds(1500));
+    if (CFRunLoopRef rl = tap_loop.load(std::memory_order_acquire))
+        CFRunLoopStop(rl);
+    tap_thread.join();
+
+    if (capture.captured_u16 != capture.expected_u16 || capture.key_down_count == 0 ||
+        capture.key_down_count != capture.key_up_count || capture.saw_nonzero_flags || capture.saw_split_surrogate) {
+        std::fprintf(stderr,
+                     "e2e-ui-harness: accessibility type_text mismatch (down=%zu up=%zu flags_bad=%d split_surr=%d):\n"
+                     "  expected: %s\n  actual:   %s\n",
+                     capture.key_down_count, capture.key_up_count, int(capture.saw_nonzero_flags),
+                     int(capture.saw_split_surrogate), payload.c_str(), u16_to_utf8(capture.captured_u16).c_str());
+        return 1;
+    }
+    std::puts("e2e-ui-harness: accessibility type_text passed (background tap, zero focus switch)");
+    return 0;
 }
 
 void print_usage() {

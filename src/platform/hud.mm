@@ -138,6 +138,7 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     bool high_contrast = false; // main thread only, refreshed via NSWorkspace observer
 
     HudState current_state = HudState::hidden;
+    HudPresentation presentation = HudPresentation::onscreen;
     float env = 0.f;
     float idle_phase = 0.f;
     std::array<float, 3> hist{0.f, 0.f, 0.f};
@@ -296,6 +297,8 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     }
 
     NSPoint origin_for_pill() {
+        if (presentation == HudPresentation::background)
+            return NSMakePoint(-10000.0, -10000.0);
         NSArray<NSScreen *> *screens = [NSScreen screens];
         // Re-validate cached screen in case an external display disconnected or slept.
         if (locked_screen && ![screens containsObject:locked_screen])
@@ -496,6 +499,14 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     }
 
     void present_panel(bool was_visible) {
+        if (presentation == HudPresentation::background) {
+            const NSPoint origin = origin_for_pill();
+            [panel setFrame:NSMakeRect(origin.x, origin.y, pill_width, pill_height) display:NO];
+            panel.alphaValue = 0.0;
+            if (!was_visible)
+                [panel orderBack:nil];
+            return;
+        }
         if (was_visible) {
             [panel orderFrontRegardless];
             return;
@@ -522,6 +533,8 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     void post_accessibility_update(HudState next, bool live, NSString *status) {
         NSString *ax_val = live ? label.stringValue : status;
         [panel setAccessibilityValue:(ax_val ? ax_val : @"")];
+        if (presentation == HudPresentation::background)
+            return;
         if (next == HudState::error && status.length > 0) {
             NSDictionary *info = @{
                 NSAccessibilityAnnouncementKey : status,
@@ -653,13 +666,15 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
                                            styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                                              backing:NSBackingStoreBuffered
                                                defer:NO];
-        panel.level = NSStatusWindowLevel;
+        panel.level = presentation == HudPresentation::background ? kCGMinimumWindowLevel : NSStatusWindowLevel;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
                                    NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
         panel.opaque = NO;
         panel.backgroundColor = [NSColor clearColor];
-        panel.hasShadow = YES;
+        panel.hasShadow = presentation == HudPresentation::background ? NO : YES;
+        if (presentation == HudPresentation::background)
+            panel.alphaValue = 0.0;
         panel.ignoresMouseEvents = YES;
         panel.hidesOnDeactivate = NO;
         panel.releasedWhenClosed = NO;
@@ -804,10 +819,13 @@ struct Hud::State : std::enable_shared_from_this<Hud::State> {
     }
 };
 
-Hud::Hud() : state_(std::make_shared<State>()), raw_state_(state_.get()) {
+Hud::Hud(HudPresentation presentation) : state_(std::make_shared<State>()), raw_state_(state_.get()) {
+    state_->presentation = presentation;
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [app setActivationPolicy:(presentation == HudPresentation::background
+                                      ? NSApplicationActivationPolicyProhibited
+                                      : NSApplicationActivationPolicyAccessory)];
         [app finishLaunching];
 
         state_->init_panel_and_views();

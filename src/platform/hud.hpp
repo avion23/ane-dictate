@@ -27,6 +27,11 @@ struct HudUpdate {
     const HudSnapshot *live = nullptr;
 };
 
+enum class HudPresentation : uint8_t {
+    onscreen,   // Normal floating non-activating capsule at top-center of active display
+    background, // Offscreen, 0-alpha, non-activating panel for background tests (zero visual/focus disruption)
+};
+
 // Native macOS non-activating floating HUD backed by an accessory NSApplication on the main thread: a fixed
 // 300 x 38 pt capsule with a level/status zone on the left and one text row that never moves (typed and pending words).
 // Must be constructed, run(), and destroyed on the main thread; all setters and stop() are thread-safe.
@@ -36,7 +41,7 @@ class Hud {
     std::atomic<State *> raw_state_{nullptr};
 
   public:
-    Hud();
+    explicit Hud(HudPresentation presentation = HudPresentation::onscreen);
     Hud(const Hud &) = delete;
     Hud &operator=(const Hud &) = delete;
     ~Hud();
