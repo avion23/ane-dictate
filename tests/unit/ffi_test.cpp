@@ -25,6 +25,8 @@ extern "C" int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING;
 extern "C" int dictate_c11_abi_cold_check(void);
 
 namespace dictate::detail {
+dictate_load_info_c make_load_info(const BundleInfo &inspected, Precision prec, const Transcriber &tr, double load_ms,
+                                   double prep_ms) noexcept;
 ::dictate_loaded_model_c *create_test_loaded_model(std::unique_ptr<Transcriber> tr);
 } // namespace dictate::detail
 
@@ -463,6 +465,26 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
               mf_info->layout == dictate::EncoderLayout::staged_chain && mf_info->stage_count == 3 &&
               mf_info->has_t112_bucket && mf_info->has_t32_bucket,
           "inspect_coreml_bundle resolves shared-weight MultiFunction 3-stage Cohere bundle with both buckets");
+    if (mf_info.has_value()) {
+        class BucketMockTranscriber final : public dictate::Transcriber {
+            bool has_t32_ = false;
+          public:
+            explicit BucketMockTranscriber(bool has_t32) : has_t32_(has_t32) {}
+            const char *encoder_device() const override { return "test"; }
+            bool has_t32_bucket() const noexcept override { return has_t32_; }
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+        };
+        const BucketMockTranscriber gated_tr(false);
+        const BucketMockTranscriber dual_tr(true);
+        const dictate_load_info_c gated_info =
+            dictate::detail::make_load_info(*mf_info, dictate::Precision::q4, gated_tr, 10.0, 2.0);
+        const dictate_load_info_c dual_info =
+            dictate::detail::make_load_info(*mf_info, dictate::Precision::q4, dual_tr, 12.0, 2.0);
+        check(!gated_info.has_t32_bucket && gated_info.has_t112_bucket && dual_info.has_t32_bucket &&
+                  dual_info.has_t112_bucket,
+              "dictate_load_info_c::has_t32_bucket reflects actual loaded small_ bucket rather than disk presence");
+    }
 
     // Adversarial: gapped stage chain (s0 + s2 without s1, no manifest) MUST fail closed!
     const fs::path gapped = base / "gapped" / "coreml_q4";

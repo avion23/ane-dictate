@@ -65,6 +65,8 @@ class Transcriber {
     bool has_native_clean_punctuation() const noexcept { return true; }
     // Where the encoder runs: "ANE" or "GPU".
     virtual const char *encoder_device() const = 0;
+    // True when the loaded backend holds an active small (t32) encoder bucket in memory.
+    virtual bool has_t32_bucket() const noexcept { return false; }
 
   protected:
     struct PlannedPiece {

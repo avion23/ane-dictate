@@ -21,6 +21,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #if TARGET_OS_IPHONE
 #include <cerrno>
 #include <csignal>
@@ -308,8 +309,10 @@ fs::path ensure_e5_vault_root_dir() {
     return root;
 }
 
-std::string stage_cache_fingerprint(const std::vector<fs::path> &stage_paths) {
-    return e5rt::stage_cache_fingerprint(stage_paths, os_build_version());
+std::string stage_cache_fingerprint(const std::vector<fs::path> &stage_paths, const char *function_name = nullptr) {
+    const std::string_view fn =
+        (function_name && function_name[0] != '\0') ? std::string_view(function_name) : std::string_view{};
+    return e5rt::stage_cache_fingerprint(stage_paths, os_build_version(), fn);
 }
 
 fs::path warm_stamp_path(const std::string &fingerprint) {
@@ -611,7 +614,8 @@ void load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 }
 
 CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, int cap, int enc_hidden,
-                                    bool allow_parallel_warm = true, const char *function_name = nullptr) {
+                                    bool allow_parallel_warm = true, const char *function_name = nullptr,
+                                    size_t min_coherent_entries = 0) {
     if (stage_paths.empty())
         throw std::invalid_argument("cohere-coreml: empty stage_paths");
     CohereBucketChain chain{};
@@ -624,10 +628,11 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     size_t max_parallel_stages = allow_parallel_warm ? k_cnt : 1;
 #if TARGET_OS_IPHONE
     const e5rt::E5CacheCounts e5_counts = count_e5_cache_entries();
-    const std::string stamp_fp = stage_cache_fingerprint(stage_paths);
+    const std::string stamp_fp = stage_cache_fingerprint(stage_paths, function_name);
     const fs::path stamp_file = warm_stamp_path(stamp_fp);
     const bool had_stamp = e5rt::has_warm_stamp(stamp_file, stamp_fp);
-    const bool e5_warm = e5rt::is_coherent_warm_cache(e5_counts, k_cnt);
+    const size_t min_entries = std::max(k_cnt, min_coherent_entries);
+    const bool e5_warm = e5rt::is_coherent_warm_cache(e5_counts, min_entries);
     verify_cold_e5_storage_or_throw(stage_paths, e5_warm);
     const size_t avail_bytes = os_proc_available_memory();
     if (allow_parallel_warm && e5_warm && avail_bytes >= (1024ULL << 20)) {
@@ -635,6 +640,8 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     } else {
         max_parallel_stages = 1;
     }
+#else
+    (void)min_coherent_entries;
 #endif
 
     if (k_cnt == 1 || max_parallel_stages <= 1) {
@@ -753,25 +760,33 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, buckets);
         CohereVocab voc = load_cohere_vocab(paths.vocab_path.string());
         validate_stage_dirs(paths.t112_stages, voc.enc_layers, bucket_large, paths.multifunction);
-        if (!paths.t32_stages.empty())
+#if TARGET_OS_IPHONE
+        const size_t avail_bytes = os_proc_available_memory();
+        const bool load_small = e5rt::should_enable_ios_small_bucket(!paths.t32_stages.empty(), paths.multifunction,
+                                                                     static_cast<uint64_t>(avail_bytes));
+#else
+        const bool load_small = !paths.t32_stages.empty();
+#endif
+        if (load_small)
             validate_stage_dirs(paths.t32_stages, voc.enc_layers, bucket_small, paths.multifunction);
         const int enc_hidden = voc.enc_hidden;
         const char *const fn_large = paths.multifunction ? "t112" : nullptr;
         const char *const fn_small = paths.multifunction ? "t32" : nullptr;
 
         bool parallel_warm = true;
+        const size_t expected_e5_entries = paths.t112_stages.size() + (load_small ? paths.t32_stages.size() : 0);
 #if TARGET_OS_IPHONE
-        sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, paths.t112_stages.size());
+        sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, expected_e5_entries);
         const e5rt::E5CacheCounts e5_counts = count_e5_cache_entries();
-        const size_t avail_bytes = os_proc_available_memory();
-        parallel_warm = e5rt::is_coherent_warm_cache(e5_counts, paths.t112_stages.size()) && (avail_bytes >= (1024ULL << 20));
+        parallel_warm =
+            e5rt::is_coherent_warm_cache(e5_counts, expected_e5_entries) && (avail_bytes >= (1024ULL << 20));
         if (!parallel_warm) {
-            CohereBucketChain large =
-                make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, /*allow_parallel_warm=*/false, fn_large);
+            CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden,
+                                                        /*allow_parallel_warm=*/false, fn_large, expected_e5_entries);
             std::optional<CohereBucketChain> small;
-            if (!paths.t32_stages.empty())
+            if (load_small)
                 small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false,
-                                          fn_small);
+                                          fn_small, expected_e5_entries);
             malloc_zone_pressure_relief(nullptr, 0);
             CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
             return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
@@ -808,16 +823,18 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             const std::vector<fs::path> *stages;
             int enc_hidden;
             const char *fn_name;
+            size_t expected_e5;
             std::optional<CohereBucketChain> *out;
             std::exception_ptr *err;
-        } small_ctx{&paths.t32_stages, enc_hidden, fn_small, &small, &errors[1]};
+        } small_ctx{&paths.t32_stages, enc_hidden, fn_small, expected_e5_entries, &small, &errors[1]};
 
-        if (!paths.t32_stages.empty() && paths.t112_stages.size() == 1) {
+        if (load_small && paths.t112_stages.size() == 1) {
             dispatch_group_async_f(group, queue, &small_ctx, [](void *raw) {
                 auto &c = *static_cast<SmallChainCtx *>(raw);
                 @autoreleasepool {
                     try {
-                        *c.out = make_cohere_chain(*c.stages, bucket_small, c.enc_hidden, true, c.fn_name);
+                        *c.out = make_cohere_chain(*c.stages, bucket_small, c.enc_hidden, true, c.fn_name,
+                                                   c.expected_e5);
                     } catch (...) {
                         *c.err = std::current_exception();
                     }
@@ -826,9 +843,11 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         }
 
         try {
-            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, parallel_warm, fn_large);
-            if (!paths.t32_stages.empty() && paths.t112_stages.size() > 1)
-                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, false, fn_small);
+            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, parallel_warm, fn_large,
+                                      expected_e5_entries);
+            if (load_small && paths.t112_stages.size() > 1)
+                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, false, fn_small,
+                                          expected_e5_entries);
         } catch (...) {
             errors[0] = std::current_exception();
         }
@@ -1146,6 +1165,7 @@ class CohereCoreML final : public CohereBackend {
         : CohereCoreML(load_cohere_coreml(model_dir, precision, buckets)) {}
 
     const char *encoder_device() const override { return "ANE (CoreML)"; }
+    bool has_t32_bucket() const noexcept override { return small_.has_value(); }
 
     void trim_idle_scratch() override {
         CohereBackend::trim_idle_scratch();
@@ -1181,7 +1201,7 @@ CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precisi
                         paths.multifunction);
     const char *const plan_fn = paths.multifunction ? (bucket == "encoder_t32" ? "t32" : "t112") : nullptr;
 #if TARGET_OS_IPHONE
-    const std::string plan_fp = stage_cache_fingerprint(stages);
+    const std::string plan_fp = stage_cache_fingerprint(stages, plan_fn);
     const fs::path plan_file = plan_cache_path(plan_fp, bucket);
     if (const auto cached = e5rt::read_cached_plan_stats(plan_file, plan_fp))
         return *cached;

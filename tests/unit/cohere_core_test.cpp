@@ -2832,12 +2832,12 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         check(fs::is_empty(os_dir), "e5rt: reset_if_no_e5 clears all stale children inside os_dir");
     }
 
-    // 3. Atomic warm-stamp & plan-cache roundtrip + stale sibling GC.
+    // 3. Atomic warm-stamp & plan-cache roundtrip + dual-bucket sibling preservation + bounded LRU GC.
     {
         const fs::path caches = root / "caches";
         fs::create_directories(caches);
-        const std::string fp1 = "v2;os=23A1;k=1;s=coreml_q4/encoder_s0_t112.mlmodelc";
-        const std::string fp2 = "v2;os=23A2;k=1;s=coreml_q4/encoder_s0_t112.mlmodelc";
+        const std::string fp1 = "v2;os=23A1;k=1;fn=t112;s=coreml_q4/encoder_s0.mlmodelc";
+        const std::string fp2 = "v2;os=23A1;k=1;fn=t32;s=coreml_q4/encoder_s0.mlmodelc";
         const fs::path stamp1 = e5rt::warm_stamp_path(caches, fp1);
         const fs::path stamp2 = e5rt::warm_stamp_path(caches, fp2);
         const fs::path unrelated = caches / "keep-me.stamp";
@@ -2850,12 +2850,14 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
 
         e5rt::write_warm_stamp(stamp2, fp2);
         check(e5rt::has_warm_stamp(stamp2, fp2), "e5rt: new warm stamp matches");
-        check(!fs::exists(stamp1), "e5rt: writing new warm stamp GCs stale sibling warm stamps");
+        check(e5rt::has_warm_stamp(stamp1, fp1),
+              "e5rt: writing t32 warm stamp preserves sibling t112 warm stamp");
         check(fs::is_regular_file(unrelated), "e5rt: warm stamp GC preserves unrelated files");
 
         const fs::path plan1 = e5rt::plan_cache_path(caches, fp1, "encoder_t112");
-        const fs::path plan2 = e5rt::plan_cache_path(caches, fp2, "encoder_t112");
+        const fs::path plan2 = e5rt::plan_cache_path(caches, fp2, "encoder_t32");
         const dictate::CoreMLPlanStats s_in{5583, 5583, 0, 0, 16};
+        const dictate::CoreMLPlanStats s_t32{5583, 5583, 0, 0, 16};
         check(!e5rt::read_cached_plan_stats(plan1, fp1).has_value(), "e5rt: missing plan cache returns nullopt");
         e5rt::write_cached_plan_stats(plan1, fp1, s_in);
         const auto s_got = e5rt::read_cached_plan_stats(plan1, fp1);
@@ -2871,15 +2873,46 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         write_bytes(plan_bad, fp1 + "\n10 8 4 0 16\n");
         check(!e5rt::read_cached_plan_stats(plan_bad, fp1).has_value(), "e5rt: rejects corrupt op sums > total_ops");
 
-        e5rt::write_cached_plan_stats(plan2, fp2, s_in);
-        check(e5rt::read_cached_plan_stats(plan2, fp2).has_value(), "e5rt: new plan cache readable");
-        check(!fs::exists(plan1) && !fs::exists(plan_bad), "e5rt: writing new plan cache GCs stale sibling caches");
+        e5rt::write_cached_plan_stats(plan2, fp2, s_t32);
+        check(e5rt::read_cached_plan_stats(plan2, fp2).has_value(), "e5rt: new t32 plan cache readable");
+        check(e5rt::read_cached_plan_stats(plan1, fp1).has_value(),
+              "e5rt: write_cached_plan_stats preserves sibling t112 plan cache alongside t32");
+
+        // Bounded LRU cap (8) evicts only the oldest files beyond the cap while keeping the newest 8.
+        const struct timeval old_tv[2] = {{1700000000, 0}, {1700000000, 0}};
+        check(::utimes(stamp1.c_str(), old_tv) == 0 && ::utimes(stamp2.c_str(), old_tv) == 0 &&
+                  ::utimes(plan1.c_str(), old_tv) == 0 && ::utimes(plan2.c_str(), old_tv) == 0 &&
+                  ::utimes(plan_bad.c_str(), old_tv) == 0,
+              "e5rt: set baseline old mtimes for bounded LRU check");
+        std::vector<fs::path> extra_stamps;
+        std::vector<fs::path> extra_plans;
+        for (int idx = 0; idx < 8; ++idx) {
+            const std::string fp_n = "v2;os=23B" + std::to_string(idx) + ";k=1;fn=t112;s=coreml_q4/encoder_s0.mlmodelc";
+            const fs::path st_n = e5rt::warm_stamp_path(caches, fp_n);
+            const fs::path pl_n = e5rt::plan_cache_path(caches, fp_n, "encoder_t112");
+            const struct timeval tv_n[2] = {{1700001000 + idx * 10, 0}, {1700001000 + idx * 10, 0}};
+            e5rt::write_warm_stamp(st_n, fp_n);
+            e5rt::write_cached_plan_stats(pl_n, fp_n, s_in);
+            check(::utimes(st_n.c_str(), tv_n) == 0 && ::utimes(pl_n.c_str(), tv_n) == 0,
+                  "e5rt: set ordered mtime on LRU entry");
+            extra_stamps.push_back(st_n);
+            extra_plans.push_back(pl_n);
+        }
+        check(!fs::exists(stamp1) && !fs::exists(stamp2),
+              "e5rt: write_warm_stamp evicts oldest warm stamps beyond LRU cap 8");
+        check(!fs::exists(plan1) && !fs::exists(plan2) && !fs::exists(plan_bad),
+              "e5rt: write_cached_plan_stats evicts oldest stale plan caches beyond LRU cap 8");
+        for (size_t idx = 0; idx < extra_stamps.size(); ++idx) {
+            check(fs::exists(extra_stamps[idx]) && fs::exists(extra_plans[idx]),
+                  "e5rt: newest 8 warm stamps and 8 plan caches survive LRU cap");
+        }
+        check(fs::is_regular_file(unrelated), "e5rt: LRU eviction preserves unrelated files");
     }
 
-    // 4. stage_cache_fingerprint container-UUID invariance & sensitivity to OS build / weight size changes.
+    // 4. stage_cache_fingerprint container-UUID invariance, MultiFunction function_name isolation & sensitivity.
     {
-        const fs::path stage_a = root / "Container-UUID-AAAA" / "coreml_q4" / "encoder_s0_t112.mlmodelc";
-        const fs::path stage_b = root / "Container-UUID-BBBB" / "coreml_q4" / "encoder_s0_t112.mlmodelc";
+        const fs::path stage_a = root / "Container-UUID-AAAA" / "coreml_q4" / "encoder_s0.mlmodelc";
+        const fs::path stage_b = root / "Container-UUID-BBBB" / "coreml_q4" / "encoder_s0.mlmodelc";
         const struct timeval fixed_tv[2] = {{1700000000, 0}, {1700000000, 0}};
         for (const fs::path &sp : {stage_a, stage_b}) {
             write_bytes(sp / "coremldata.bin", "meta-1234");
@@ -2893,11 +2926,47 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         const std::string fp_a = e5rt::stage_cache_fingerprint({stage_a}, "23A341");
         const std::string fp_b = e5rt::stage_cache_fingerprint({stage_b}, "23A341");
         check(fp_a == fp_b, "e5rt: stage_cache_fingerprint is invariant to iOS Data-container UUID rotation");
+        check(e5rt::stage_cache_fingerprint({stage_a}, "23A341", "") == fp_a,
+              "e5rt: empty function_name preserves base fingerprint format");
         check(e5rt::stage_cache_fingerprint({stage_a}, "23A342") != fp_a,
               "e5rt: stage_cache_fingerprint changes when OS build changes");
+
+        const std::string fp_t32_a = e5rt::stage_cache_fingerprint({stage_a}, "23A341", "t32");
+        const std::string fp_t32_b = e5rt::stage_cache_fingerprint({stage_b}, "23A341", "t32");
+        const std::string fp_t112_a = e5rt::stage_cache_fingerprint({stage_a}, "23A341", "t112");
+        check(fp_t32_a == fp_t32_b,
+              "e5rt: MultiFunction stage_cache_fingerprint remains invariant to container UUID rotation");
+        check(fp_t32_a != fp_t112_a && fp_t32_a != fp_a && fp_t112_a != fp_a,
+              "e5rt: stage_cache_fingerprint differs between t32, t112, and legacy on identical stage paths");
+        check(e5rt::warm_stamp_path(root, fp_t32_a) != e5rt::warm_stamp_path(root, fp_t112_a),
+              "e5rt: MultiFunction t32 and t112 produce distinct warm stamp paths");
+
         write_bytes(stage_b / "weights" / "weight.bin", std::string(2048, 'W'));
         check(e5rt::stage_cache_fingerprint({stage_b}, "23A341") != fp_a,
               "e5rt: stage_cache_fingerprint changes when weight.bin size changes");
+    }
+
+    // 4b. iOS MultiFunction dual-bucket safety gate & dual-bucket E5 warm coherence.
+    {
+        check(e5rt::should_enable_ios_small_bucket(true, true, 512ULL << 20),
+              "e5rt: iOS dual-bucket enabled for MultiFunction at >= 512 MiB available memory");
+        check(!e5rt::should_enable_ios_small_bucket(true, true, (512ULL << 20) - 1),
+              "e5rt: iOS dual-bucket gated off below 512 MiB (low-RAM extensions)");
+        check(!e5rt::should_enable_ios_small_bucket(true, true, 0),
+              "e5rt: iOS dual-bucket gated off when available memory is 0");
+        check(!e5rt::should_enable_ios_small_bucket(true, false, 4ULL << 30),
+              "e5rt: iOS dual-bucket gated off for legacy separate-weight _t32.mlmodelc bundles");
+        check(!e5rt::should_enable_ios_small_bucket(false, true, 4ULL << 30),
+              "e5rt: iOS dual-bucket gated off when t32 is disabled or absent");
+
+        const e5rt::E5CacheCounts large_only{3, 3};
+        const e5rt::E5CacheCounts dual_warm{6, 6};
+        check(e5rt::is_coherent_warm_cache(large_only, 3),
+              "e5rt: 3 entries satisfies single-bucket (3-stage) warm coherence");
+        check(!e5rt::is_coherent_warm_cache(large_only, 6),
+              "e5rt: 3 large entries does NOT satisfy dual-bucket (6-entry) warm coherence for cold t32");
+        check(e5rt::is_coherent_warm_cache(dual_warm, 6) && e5rt::is_coherent_warm_cache(dual_warm, 3),
+              "e5rt: 6 entries satisfies both dual-bucket and single-bucket warm coherence");
     }
 
     // 5. Cold storage preflight threshold checks & CPU fallback footprint detector.

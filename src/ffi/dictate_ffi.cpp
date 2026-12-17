@@ -713,6 +713,23 @@ static_assert(alignof(dictate_engine_c) >= 128,
 static_assert(offsetof(dictate_engine_c, telemetry) - offsetof(dictate_engine_c, ctrl) >= 128,
               "dictate_engine_c::telemetry must not share a 128 B cache line with ctrl");
 
+namespace dictate::detail {
+dictate_load_info_c make_load_info(const BundleInfo &inspected, Precision prec, const Transcriber &tr, double load_ms,
+                                   double prep_ms) noexcept {
+    dictate_load_info_c info_tmp{};
+    write_str(info_tmp.resolved_directory, sizeof(info_tmp.resolved_directory), inspected.bundle_dir);
+    write_str(info_tmp.precision_name, sizeof(info_tmp.precision_name), precision_name(prec));
+    write_str(info_tmp.model_family, sizeof(info_tmp.model_family), model_family_name(inspected.family));
+    info_tmp.load_ms = load_ms;
+    info_tmp.prepare_ms = prep_ms;
+    info_tmp.has_shared_encoder = inspected.has_shared_encoder;
+    info_tmp.has_t32_bucket = tr.has_t32_bucket();
+    info_tmp.has_t112_bucket = !inspected.has_shared_encoder && inspected.has_t112_bucket;
+    info_tmp.stage_count = inspected.stage_count;
+    return info_tmp;
+}
+} // namespace dictate::detail
+
 extern "C" {
 
 size_t dictate_sample_rate(void) DICTATE_NONBLOCKING { return dictate::audio::sample_rate; }
@@ -1064,19 +1081,8 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
         loaded->loaded_family = inspected->family;
         loaded->loaded_has_shared = inspected->has_shared_encoder;
 
-        if (out_info) {
-            dictate_load_info_c info_tmp{};
-            write_str(info_tmp.resolved_directory, sizeof(info_tmp.resolved_directory), inspected->bundle_dir);
-            write_str(info_tmp.precision_name, sizeof(info_tmp.precision_name), precision_name(prec));
-            write_str(info_tmp.model_family, sizeof(info_tmp.model_family), model_family_name(inspected->family));
-            info_tmp.load_ms = load_ms;
-            info_tmp.prepare_ms = prep_ms;
-            info_tmp.has_shared_encoder = inspected->has_shared_encoder;
-            info_tmp.has_t32_bucket = allow_dual_buckets && inspected->has_t32_bucket && !inspected->has_shared_encoder;
-            info_tmp.has_t112_bucket = !inspected->has_shared_encoder && inspected->has_t112_bucket;
-            info_tmp.stage_count = inspected->stage_count;
-            *out_info = info_tmp;
-        }
+        if (out_info)
+            *out_info = detail::make_load_info(*inspected, prec, *loaded->transcriber, load_ms, prep_ms);
         if (load_ms >= 1500.0)
             release_malloc_pages();
         return loaded.release();

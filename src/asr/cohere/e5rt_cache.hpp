@@ -28,6 +28,22 @@ inline constexpr uint64_t kColdCompileHeadroomBytes = (96ULL << 20);
 inline constexpr uint64_t kCpuFallbackFootprintDeltaBytes = (320ULL << 20);
 inline constexpr uint64_t kMaxVaultSubBundleBytes = (4ULL << 20);
 inline constexpr size_t kDefaultMaxE5Entries = 16;
+inline constexpr uint64_t kIosDualBucketMinAvailBytes = (512ULL << 20);
+inline constexpr size_t kDefaultMaxPlanCacheFiles = 8;
+inline constexpr size_t kDefaultMaxWarmStampFiles = 8;
+
+// On iOS, secondary t32 loading is safe only for shared-weight MultiFunction stages when
+// os_proc_available_memory() has >= 512 MiB headroom (preventing Jetsam OOM in low-RAM extensions
+// and double-loading legacy separate-weight _t32.mlmodelc bundles).
+constexpr bool should_enable_ios_small_bucket(bool has_t32_stages, bool is_multifunction,
+                                              uint64_t avail_bytes) noexcept {
+    return has_t32_stages && is_multifunction && avail_bytes >= kIosDualBucketMinAvailBytes;
+}
+
+static_assert(should_enable_ios_small_bucket(true, true, kIosDualBucketMinAvailBytes));
+static_assert(!should_enable_ios_small_bucket(true, true, kIosDualBucketMinAvailBytes - 1));
+static_assert(!should_enable_ios_small_bucket(true, false, 4ULL << 30));
+static_assert(!should_enable_ios_small_bucket(false, true, 4ULL << 30));
 
 constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
     uint64_t h = 14695981039346656037ULL;
@@ -527,14 +543,16 @@ inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, cons
     }
 }
 
-// Container-UUID-invariant stage cache fingerprint: hashes OS build + canonical relative bundle/stage names +
-// coremldata.bin/model.mil/weight.bin byte sizes and mtimes so iOS Data-container UUID rotation never forces
-// false cold-probe passes.
+// Container-UUID-invariant stage cache fingerprint: hashes OS build + optional MultiFunction entrypoint + canonical
+// relative bundle/stage names + coremldata.bin/model.mil/weight.bin byte sizes and mtimes so iOS Data-container
+// UUID rotation never forces false cold-probe passes and MultiFunction buckets (t32 vs t112) stay distinct.
 inline std::string stage_cache_fingerprint(const std::vector<std::filesystem::path> &stage_paths,
-                                           std::string_view os_build) {
+                                           std::string_view os_build, std::string_view function_name = {}) {
     namespace fs = std::filesystem;
     std::ostringstream oss;
     oss << "v2;os=" << os_build << ";k=" << stage_paths.size();
+    if (!function_name.empty())
+        oss << ";fn=" << function_name;
     for (const fs::path &sp : stage_paths) {
         oss << ";s=" << sp.parent_path().filename().string() << "/" << sp.filename().string();
         for (const char *rel : {"coremldata.bin", "model.mil", "weights/weight.bin"}) {
@@ -545,6 +563,43 @@ inline std::string stage_cache_fingerprint(const std::vector<std::filesystem::pa
         }
     }
     return oss.str();
+}
+
+// Keeps `keep_name` plus up to `(max_keep - 1)` newest matching sibling files in `parent`, evicting older siblings
+// oldest-first by mtime (tiebreaking by filename) so dual-bucket warm stamps and plan caches coexist cleanly.
+inline void prune_sibling_cache_files(const std::filesystem::path &parent, std::string_view keep_name,
+                                      std::string_view prefix, std::string_view ext, size_t max_keep) {
+    namespace fs = std::filesystem;
+    if (parent.empty() || max_keep == 0)
+        return;
+    struct SiblingFile {
+        fs::path path;
+        std::string name;
+        int64_t mtime_ns = 0;
+    };
+    std::vector<SiblingFile> siblings;
+    std::error_code ec;
+    for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->is_directory(ec))
+            continue;
+        const std::string name = it->path().filename().string();
+        if (name != keep_name && starts_with(name, prefix) && it->path().extension() == ext) {
+            siblings.push_back(SiblingFile{it->path(), name, path_mtime_ns(it->path())});
+        }
+    }
+    const size_t max_siblings = max_keep - 1;
+    if (siblings.size() <= max_siblings)
+        return;
+    std::sort(siblings.begin(), siblings.end(), [](const SiblingFile &a, const SiblingFile &b) {
+        if (a.mtime_ns != b.mtime_ns)
+            return a.mtime_ns < b.mtime_ns;
+        return a.name < b.name;
+    });
+    const size_t evict_cnt = siblings.size() - max_siblings;
+    for (size_t i = 0; i < evict_cnt; ++i) {
+        std::error_code rm_ec;
+        fs::remove(siblings[i].path, rm_ec);
+    }
 }
 
 inline std::filesystem::path warm_stamp_path(const std::filesystem::path &caches_dir, std::string_view fingerprint) {
@@ -565,7 +620,8 @@ inline bool has_warm_stamp(const std::filesystem::path &stamp_path, std::string_
     return got == fingerprint;
 }
 
-inline void write_warm_stamp(const std::filesystem::path &stamp_path, std::string_view fingerprint) {
+inline void write_warm_stamp(const std::filesystem::path &stamp_path, std::string_view fingerprint,
+                             size_t max_stamps = kDefaultMaxWarmStampFiles) {
     namespace fs = std::filesystem;
     if (stamp_path.empty())
         return;
@@ -584,15 +640,8 @@ inline void write_warm_stamp(const std::filesystem::path &stamp_path, std::strin
         fs::remove(tmp, ec);
         return;
     }
-    const fs::path parent = stamp_path.parent_path();
-    const std::string keep_name = stamp_path.filename().string();
-    for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = it->path().filename().string();
-        if (name != keep_name && starts_with(name, "ane-dictate-e5rt-warm-") && it->path().extension() == ".stamp") {
-            std::error_code rm_ec;
-            fs::remove(it->path(), rm_ec);
-        }
-    }
+    prune_sibling_cache_files(stamp_path.parent_path(), stamp_path.filename().string(), "ane-dictate-e5rt-warm-",
+                              ".stamp", max_stamps);
 }
 
 inline std::filesystem::path plan_cache_path(const std::filesystem::path &caches_dir, std::string_view fingerprint,
@@ -628,7 +677,8 @@ inline std::optional<CoreMLPlanStats> read_cached_plan_stats(const std::filesyst
 }
 
 inline void write_cached_plan_stats(const std::filesystem::path &cache_file, std::string_view fingerprint,
-                                    const CoreMLPlanStats &stats) {
+                                    const CoreMLPlanStats &stats,
+                                    size_t max_caches = kDefaultMaxPlanCacheFiles) {
     namespace fs = std::filesystem;
     if (cache_file.empty() || stats.total_ops == 0)
         return;
@@ -649,15 +699,8 @@ inline void write_cached_plan_stats(const std::filesystem::path &cache_file, std
         fs::remove(tmp, ec);
         return;
     }
-    const fs::path parent = cache_file.parent_path();
-    const std::string keep_name = cache_file.filename().string();
-    for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = it->path().filename().string();
-        if (name != keep_name && starts_with(name, "ane-dictate-plan-") && it->path().extension() == ".cache") {
-            std::error_code rm_ec;
-            fs::remove(it->path(), rm_ec);
-        }
-    }
+    prune_sibling_cache_files(cache_file.parent_path(), cache_file.filename().string(), "ane-dictate-plan-", ".cache",
+                              max_caches);
 }
 
 // An ANE-backed Cohere stage holds only an E5RT program handle (< 40 MiB footprint delta), whereas a silent
