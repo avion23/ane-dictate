@@ -76,6 +76,46 @@ MappedFile &MappedFile::operator=(MappedFile &&o) noexcept {
     return *this;
 }
 
+namespace {
+void apply_madvise(const uint8_t *base, size_t total, size_t offset, size_t length, int advice) noexcept {
+    if (!base || total == 0 || offset >= total)
+        return;
+    const size_t raw_len = (length == 0 || length > total - offset) ? (total - offset) : length;
+    const long ps_raw = ::sysconf(_SC_PAGESIZE);
+    const size_t ps = ps_raw > 0 ? size_t(ps_raw) : size_t(4096);
+    const uintptr_t start_addr = reinterpret_cast<uintptr_t>(base + offset) & ~(ps - 1u);
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t clamped_start = start_addr < base_addr ? base_addr : start_addr;
+    const uintptr_t end_addr = reinterpret_cast<uintptr_t>(base + offset + raw_len);
+    const size_t len = end_addr > clamped_start ? size_t(end_addr - clamped_start) : 0;
+    if (len > 0)
+        (void)::madvise(reinterpret_cast<void *>(clamped_start), len, advice);
+}
+} // namespace
+
+void MappedFile::advise_willneed(size_t offset, size_t length) const noexcept {
+    apply_madvise(data_, size_, offset, length, MADV_WILLNEED);
+}
+
+void MappedFile::prefault_pages(size_t offset, size_t length) const noexcept {
+    if (!data_ || size_ == 0 || offset >= size_)
+        return;
+    const size_t raw_len = (length == 0 || length > size_ - offset) ? (size_ - offset) : length;
+    advise_willneed(offset, raw_len);
+    const long ps_raw = ::sysconf(_SC_PAGESIZE);
+    const size_t ps = ps_raw > 0 ? size_t(ps_raw) : size_t(4096);
+    const size_t end = offset + raw_len;
+    volatile uint8_t sink = 0;
+    for (size_t pos = offset; pos < end; pos += ps)
+        sink = static_cast<uint8_t>(sink ^ data_[pos]);
+    sink = static_cast<uint8_t>(sink ^ data_[end - 1]);
+    (void)sink;
+}
+
+void MappedFile::advise_dontneed(size_t offset, size_t length) const noexcept {
+    apply_madvise(data_, size_, offset, length, MADV_DONTNEED);
+}
+
 size_t safetensors_elem_count(const std::vector<int64_t> &shape, const std::string &path, const std::string &name) {
     size_t elems = 1;
     for (const int64_t d : shape) {

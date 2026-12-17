@@ -431,6 +431,8 @@ class CohereDecoder {
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
+    // Pre-spawns the lock-free worker team off the first-utterance critical path.
+    void warm_team(size_t lanes) const;
     // Releases idle worker threads (~2.5 MB thread stacks); lazily recreated on next decode().
     void trim_team() noexcept { team_.reset(); }
 

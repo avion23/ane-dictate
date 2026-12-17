@@ -2188,6 +2188,12 @@ void CohereDecoder::lookup_embedding(int tok_id, float *dst) const {
     simd::dequantize_row(lm_head.view(), size_t(tok_id), dst);
 }
 
+void CohereDecoder::warm_team(size_t lanes) const {
+    const size_t eff_lanes = std::clamp<size_t>(lanes, 1, simd::LaneTeam::max_team_lanes);
+    if (!team_ || team_->lanes() != eff_lanes)
+        team_ = std::make_unique<simd::LaneTeam>(eff_lanes);
+}
+
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                                         bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids,
                                         size_t draft_count, size_t active_samples,
@@ -2294,12 +2300,16 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     st.check_consumed();
 
     std::shared_ptr<const MappedFile> head_map = (sub.mapped_file || dec.mapped_file) ? mapped : nullptr;
+    if (head_map)
+        head_map->prefault_pages();
     return CohereCpuHead{std::move(head_map), std::move(mel), std::move(sub), std::move(dec)};
 }
 
 CohereBackend::CohereBackend(CohereCpuHead &&head)
     : mel_(std::move(head.mel)), sub_(std::move(head.sub)), decoder_(std::move(head.decoder)),
-      lanes_(simd::perf_lanes()) {}
+      lanes_(simd::perf_lanes()) {
+    decoder_.warm_team(lanes_);
+}
 
 void CohereBackend::set_vocab(const std::string &vocab_path) {
     if (vocab_path.empty()) {
@@ -2322,6 +2332,8 @@ void CohereBackend::trim_idle_scratch() {
     dec_scratch_.trim();
     draft_cache_.trim();
     decoder_.trim_team();
+    if (decoder_.mapped_file)
+        decoder_.mapped_file->advise_dontneed();
 }
 
 size_t CohereBackend::scratch_capacity_bytes() const noexcept {

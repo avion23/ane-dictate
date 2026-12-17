@@ -452,8 +452,34 @@ void test_safetensors_zero_copy_views() {
     std::filesystem::remove(tmp);
 }
 
+void test_mapped_file_page_advice() {
+    dictate::ane_io::MappedFile empty_map;
+    empty_map.advise_willneed();
+    empty_map.prefault_pages();
+    empty_map.advise_dontneed();
+
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "ane_io_madvise_test.bin";
+    {
+        std::ofstream out(tmp, std::ios::binary);
+        std::vector<uint8_t> buf(40960, 0x5Au);
+        out.write(reinterpret_cast<const char *>(buf.data()), std::streamsize(buf.size()));
+    }
+    dictate::ane_io::MappedFile mf(tmp.string());
+    mf.advise_willneed();
+    mf.prefault_pages();
+    mf.prefault_pages(123, 8192);
+    mf.prefault_pages(mf.size() + 16, 64); // out-of-range is a safe no-op
+    check(mf.data()[0] == 0x5Au && mf.data()[mf.size() - 1] == 0x5Au, "prefault_pages preserves mapped content");
+    mf.advise_dontneed();
+    mf.advise_dontneed(123, 8192);
+    mf.advise_dontneed(mf.size() + 16, 64);
+    check(mf.data()[0] == 0x5Au && mf.data()[mf.size() - 1] == 0x5Au, "advise_dontneed preserves readable file content");
+    std::filesystem::remove(tmp);
+}
+
 int main() try {
     test_json_reader_strictness();
+    test_mapped_file_page_advice();
     test_safetensors_zero_copy_views();
     test_safetensors();
     test_safetensors_nonfinite();

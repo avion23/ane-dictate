@@ -31,6 +31,12 @@ class MappedFile {
     const uint8_t *data() const noexcept { return data_; }
     size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return data_ == nullptr || size_ == 0; }
+
+    // Page-cache lifecycle hints: prefaults hot resident decoder weights off the critical path (WILLNEED + PTE fault)
+    // and releases clean resident pages on idle / memory-pressure trim without unmapping views (DONTNEED).
+    void advise_willneed(size_t offset = 0, size_t length = 0) const noexcept;
+    void prefault_pages(size_t offset = 0, size_t length = 0) const noexcept;
+    void advise_dontneed(size_t offset = 0, size_t length = 0) const noexcept;
 };
 
 struct SafetensorsEntry {
