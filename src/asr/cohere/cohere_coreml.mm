@@ -1078,14 +1078,17 @@ class CohereCoreML final : public CohereBackend {
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
-        const auto decode_active = [&](const ActiveStreamPiece &act, double &out_dec_ms) -> std::vector<Word> {
+        const auto decode_active = [&](const ActiveStreamPiece &act, double &out_dec_ms,
+                                       size_t &out_hw_hits) -> std::vector<Word> {
             const double dec_before = timing_.decoder_ms;
+            const size_t hw_before = timing_.hotword_hits;
             std::vector<Word> words = decode_encoded_piece(enc_row_.data(), act.prep.valid_t, act.size, language,
                                                            nullptr, 0, act.prep.active_samples);
             out_dec_ms = timing_.decoder_ms - dec_before;
+            out_hw_hits = timing_.hotword_hits - hw_before;
             return words;
         };
-        const auto make_piece_timing = [](const ActiveStreamPiece &act, double dec_ms) -> Timing {
+        const auto make_piece_timing = [](const ActiveStreamPiece &act, double dec_ms, size_t hw_hits) -> Timing {
             Timing tm{};
             tm.frontend_ms = act.prep.frontend_ms;
             tm.encoder_ms = act.encoder_ms;
@@ -1093,15 +1096,17 @@ class CohereCoreML final : public CohereBackend {
             tm.chunks = 1;
             tm.valid_frames = act.prep.valid_t > 0 ? size_t(act.prep.valid_t) : 0;
             tm.bucket_frames = (act.prep.chain && act.prep.valid_t > 0) ? size_t(act.prep.chain->cap) : 0;
+            tm.hotword_hits = hw_hits;
             return tm;
         };
         const auto flush_curr = [&]() {
             if (!curr.has_value())
                 return;
             double dec_ms = 0.0;
-            std::vector<Word> words = decode_active(*curr, dec_ms);
+            size_t hw_hits = 0;
+            std::vector<Word> words = decode_active(*curr, dec_ms, hw_hits);
             ++timing_.chunks;
-            const Timing tm = make_piece_timing(*curr, dec_ms);
+            const Timing tm = make_piece_timing(*curr, dec_ms, hw_hits);
             curr.reset();
             emit_piece(std::move(words), tm, false);
         };
@@ -1152,12 +1157,13 @@ class CohereCoreML final : public CohereBackend {
 
             std::vector<Word> curr_words;
             double curr_dec_ms = 0.0;
+            size_t curr_hw_hits = 0;
             const double next_enc_ms = run_overlapped_ane_and_decode(
                 group, queue, pulled_prep, /*run_curr_dec=*/true,
-                [&] { curr_words = decode_active(*curr, curr_dec_ms); });
+                [&] { curr_words = decode_active(*curr, curr_dec_ms, curr_hw_hits); });
 
             ++timing_.chunks;
-            const Timing curr_tm = make_piece_timing(*curr, curr_dec_ms);
+            const Timing curr_tm = make_piece_timing(*curr, curr_dec_ms, curr_hw_hits);
             curr = ActiveStreamPiece{pulled_prep, pulled_size, next_enc_ms};
             emit_piece(std::move(curr_words), curr_tm, false);
         }

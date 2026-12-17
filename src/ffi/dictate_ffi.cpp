@@ -457,6 +457,11 @@ struct alignas(128) dictate_engine_c {
     std::vector<float> session_committed_confs;
     double last_encoder_ms{0.0};
     double last_decoder_ms{0.0};
+    size_t last_hotword_offset{0};
+    uint64_t last_hotword_hits{0};
+    uint64_t window_hotword_hits{0};
+    uint64_t banked_hotword_hits{0};
+    uint64_t stop_reconciled_words{0};
     std::string vocab_path;
 
     bool is_streaming() const noexcept DICTATE_NONBLOCKING {
@@ -516,6 +521,11 @@ struct alignas(128) dictate_engine_c {
         telemetry.stream_dropped_samples.store(0u, std::memory_order_release);
         last_encoder_ms = 0.0;
         last_decoder_ms = 0.0;
+        last_hotword_offset = 0;
+        last_hotword_hits = 0;
+        window_hotword_hits = 0;
+        banked_hotword_hits = 0;
+        stop_reconciled_words = 0;
         const SegmentResetState st = ctrl.reset_state.load(std::memory_order_acquire);
         active_segment_epoch = st.epoch;
     }
@@ -552,6 +562,11 @@ struct alignas(128) dictate_engine_c {
                 stream = LiveStream{};
                 session_committed.clear();
                 session_committed_confs.clear();
+                last_hotword_offset = 0;
+                last_hotword_hits = 0;
+                window_hotword_hits = 0;
+                banked_hotword_hits = 0;
+                stop_reconciled_words = 0;
             }
             active_segment_epoch = rs.epoch;
         }
@@ -656,6 +671,9 @@ struct alignas(128) dictate_engine_c {
         write_str(guard->phase_name, sizeof(guard->phase_name), finished ? "idle" : phase_cstr(ph));
         write_str(guard->error_message, sizeof(guard->error_message), err);
         guard->dropped_samples = telemetry.stream_dropped_samples.load(std::memory_order_acquire);
+        guard->last_hotword_hits = ran_inference ? last_hotword_hits : 0u;
+        guard->stream_hotword_hits = banked_hotword_hits + window_hotword_hits;
+        guard->stop_reconciled_words = finished ? stop_reconciled_words : 0u;
 
         dictate_poll_snapshot_free(&out);
         out = guard.release();
@@ -666,10 +684,17 @@ struct alignas(128) dictate_engine_c {
             return {};
         Transcriber *tr = model->transcriber.get();
         ran = true;
+        const size_t cur_offset = stream.offset();
         auto words = tr->words(samples, n, session_language);
         const auto &tm = tr->timing();
         last_encoder_ms = tm.encoder_ms;
         last_decoder_ms = tm.decoder_ms;
+        const uint64_t pass_hits = uint64_t(tm.hotword_hits);
+        if (cur_offset > last_hotword_offset && window_hotword_hits > pass_hits)
+            banked_hotword_hits += (window_hotword_hits - pass_hits);
+        last_hotword_offset = cur_offset;
+        window_hotword_hits = pass_hits;
+        last_hotword_hits = pass_hits;
         return words;
     }
 
@@ -1329,10 +1354,25 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             // window (offset_before == 0, <= ~8.4 s), the whole-window hypothesis (step.words, or cached_words when no
             // unheard audio arrived after the last live evaluation) saw 100% bidirectional context, upgrading any early
             // partial-context live commit ('principle' -> 'principles,') to full batch accuracy.
+            engine->stop_reconciled_words = 0;
             const auto &full_words = !step.words.empty() ? step.words : cached_words;
             if (offset_before == 0 && !full_words.empty() && full_words.front().end_sample > 0 &&
                 full_words.size() + 1 >= engine->session_committed_confs.size()) {
-                engine->session_committed = join_words(full_words);
+                const std::string full_joined = join_words(full_words);
+                if (full_joined != engine->session_committed) {
+                    const auto prev_words = split_words(engine->session_committed);
+                    const size_t min_n = std::min(prev_words.size(), full_words.size());
+                    size_t pref = 0;
+                    while (pref < min_n && prev_words[pref] == full_words[pref].text)
+                        ++pref;
+                    size_t suff = 0;
+                    while (suff < (min_n - pref) &&
+                           prev_words[prev_words.size() - 1 - suff] == full_words[full_words.size() - 1 - suff].text)
+                        ++suff;
+                    engine->stop_reconciled_words =
+                        uint64_t(std::max(prev_words.size() - pref - suff, full_words.size() - pref - suff));
+                    engine->session_committed = full_joined;
+                }
                 engine->session_committed_confs.resize(full_words.size());
                 for (size_t i = 0; i < full_words.size(); ++i)
                     engine->session_committed_confs[i] = std::clamp(full_words[i].confidence, 0.f, 1.f);
@@ -1459,6 +1499,7 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
             out_result->audio_duration_sec = dur_sec;
             out_result->rtf = rtf;
             out_result->chunks = tm.chunks;
+            out_result->hotword_hits = tm.hotword_hits;
         }
         return 0;
     });

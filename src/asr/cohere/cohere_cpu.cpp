@@ -1062,6 +1062,7 @@ struct DecodeSession {
         sc.gen_probs.reserve(size_t(max_gen));
         sc.gen_margins.clear();
         sc.gen_margins.reserve(size_t(max_gen));
+        sc.hotword_hits = 0;
     }
 
     // Selects prefetcher-optimal single-token GEMV or L1D-tiled GEMM for both Matrix8 and Q4_b64 Matrix4 projections.
@@ -2285,6 +2286,8 @@ CohereHotwordTrie::CohereHotwordTrie(const VocabConfig &cfg, const CohereVocab &
                 nodes_[size_t(edge.next_state)].fail = target;
                 nodes_[size_t(edge.next_state)].step_boost =
                     std::max(nodes_[size_t(edge.next_state)].step_boost, nodes_[size_t(target)].step_boost);
+                nodes_[size_t(edge.next_state)].terminal =
+                    nodes_[size_t(edge.next_state)].terminal || nodes_[size_t(target)].terminal;
                 q.push_back(edge.next_state);
             }
         }
@@ -2336,9 +2339,39 @@ int CohereHotwordTrie::advance(int state, int token_id) const noexcept {
     }
 }
 
-void CohereHotwordTrie::apply_replacements(std::vector<Word> &words) const {
+size_t CohereHotwordTrie::count_matches(const int *token_ids, size_t count) const noexcept {
+    if (!token_ids || count == 0 || nodes_.size() <= 1)
+        return 0;
+    size_t hits = 0;
+    int cur = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const int tid = token_ids[i];
+        for (;;) {
+            int matched_next = -1;
+            for (const auto &e : nodes_[size_t(cur)].edges) {
+                if (e.token_id == tid) {
+                    matched_next = e.next_state;
+                    break;
+                }
+            }
+            if (matched_next >= 0) {
+                if (nodes_[size_t(matched_next)].terminal)
+                    ++hits;
+                cur = nodes_[size_t(matched_next)].edges.empty() ? nodes_[size_t(matched_next)].fail : matched_next;
+                break;
+            }
+            if (cur == 0)
+                break;
+            cur = nodes_[size_t(cur)].fail;
+        }
+    }
+    return hits;
+}
+
+size_t CohereHotwordTrie::apply_replacements(std::vector<Word> &words) const {
     if (replacements_.empty() || words.empty())
-        return;
+        return 0;
+    size_t applied = 0;
     const auto has_sentence_stop = [](std::string_view w) noexcept {
         while (!w.empty() && (w.back() == '"' || w.back() == '\'' || w.back() == ')' || w.back() == ']'))
             w.remove_suffix(1);
@@ -2407,9 +2440,11 @@ void CohereHotwordTrie::apply_replacements(std::vector<Word> &words) const {
             const size_t we = (r + 1 == rep_parts.size()) ? e1 : (s0 + (span * (r + 1)) / rep_parts.size());
             out.push_back(Word{std::move(rep_parts[r]), ws, we, conf, marg});
         }
+        ++applied;
         i += plen;
     }
     words = std::move(out);
+    return applied;
 }
 
 CohereMelFrontend::CohereMelFrontend(std::vector<float> fb, const std::vector<float> &win400)
@@ -2657,6 +2692,9 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         done = session.step_span(/*base_pos=*/pos, /*span_len=*/1, /*out_offset=*/0, nullptr, 0);
     }
 
+    sc.hotword_hits =
+        (hotwords && hotwords->has_trie()) ? hotwords->count_matches(sc.gen_ids.data(), sc.gen_ids.size()) : 0;
+
     // 4. Subword-to-word grouping & monotonic Viterbi onset alignment.
     return session.align_words_viterbi(session.group_words(), n_samples);
 }
@@ -2778,7 +2816,8 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
     std::vector<Word> words =
         decoder_.decode(enc_out, valid_t, n_samples, eff_lang, clean_mode_, lanes_, dec_scratch_, draft_ids,
                         draft_count, active_samples, hotwords_.empty() ? nullptr : &hotwords_);
-    hotwords_.apply_replacements(words);
+    const size_t rep_hits = hotwords_.apply_replacements(words);
+    timing_.hotword_hits += dec_scratch_.hotword_hits + rep_hits;
     timing_.decoder_ms += ms_since(t_dec0);
     return words;
 }
