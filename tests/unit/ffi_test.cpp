@@ -451,6 +451,19 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
     check(!dictate::has_valid_coreml_bundle((base / "cohere2b").string(), dictate::Precision::q4),
           "truncated 3-stage bundle missing encoder_s2_t112 fails closed against manifest stages=3");
 
+    // Shared-weight MultiFunction 3-stage bundle (encoder_s0..s2.mlmodelc) resolves with both t32 and t112 buckets.
+    const fs::path cmf = base / "cohere2b_mf" / "coreml_q4";
+    make_mock_mlmodelc(cmf / "encoder_s0.mlmodelc");
+    make_mock_mlmodelc(cmf / "encoder_s1.mlmodelc");
+    make_mock_mlmodelc(cmf / "encoder_s2.mlmodelc");
+    touch_file(cmf / "cpu_head.safetensors", "head");
+    touch_file(cmf / "cohere_vocab.json", "{}");
+    const auto mf_info = dictate::inspect_coreml_bundle((base / "cohere2b_mf").string(), dictate::Precision::q4, true);
+    check(mf_info.has_value() && mf_info->family == dictate::ModelFamily::cohere &&
+              mf_info->layout == dictate::EncoderLayout::staged_chain && mf_info->stage_count == 3 &&
+              mf_info->has_t112_bucket && mf_info->has_t32_bucket,
+          "inspect_coreml_bundle resolves shared-weight MultiFunction 3-stage Cohere bundle with both buckets");
+
     // Adversarial: gapped stage chain (s0 + s2 without s1, no manifest) MUST fail closed!
     const fs::path gapped = base / "gapped" / "coreml_q4";
     make_mock_mlmodelc(gapped / "encoder_s0_t112.mlmodelc");

@@ -49,6 +49,7 @@ struct CohereResolvedPaths {
     std::vector<fs::path> t112_stages;
     fs::path weights_path;
     fs::path vocab_path;
+    bool multifunction = false;
 };
 
 constexpr size_t expected_stage_count_or_zero(int enc_layers) noexcept {
@@ -90,7 +91,25 @@ std::vector<fs::path> find_stage_dirs(const fs::path &dir, int cap) {
     return {};
 }
 
-void validate_stage_dirs(const std::vector<fs::path> &stages, int enc_layers, int cap) {
+std::vector<fs::path> find_multifunc_stage_dirs(const fs::path &dir) {
+    std::error_code ec;
+    if (fs::is_directory(dir / "encoder_s0.mlmodelc", ec)) {
+        std::vector<fs::path> stages;
+        for (int s = 0;; ++s) {
+            const fs::path cand = dir / ("encoder_s" + std::to_string(s) + ".mlmodelc");
+            if (!fs::is_directory(cand, ec))
+                break;
+            stages.push_back(cand);
+        }
+        return stages;
+    }
+    const fs::path single = dir / "encoder.mlmodelc";
+    if (fs::is_directory(single, ec))
+        return {single};
+    return {};
+}
+
+void validate_stage_dirs(const std::vector<fs::path> &stages, int enc_layers, int cap, bool multifunction = false) {
     const size_t want = expected_stage_count(enc_layers);
     if (stages.size() != want) {
         throw std::runtime_error("cohere-coreml: expected " + std::to_string(want) + " encoder stage(s) for " +
@@ -98,7 +117,7 @@ void validate_stage_dirs(const std::vector<fs::path> &stages, int enc_layers, in
                                  std::to_string(stages.size()));
     }
     if (want == 1) {
-        const std::string want_name = "encoder_t" + std::to_string(cap) + ".mlmodelc";
+        const std::string want_name = multifunction ? "encoder.mlmodelc" : ("encoder_t" + std::to_string(cap) + ".mlmodelc");
         if (stages[0].filename().string() != want_name) {
             throw std::runtime_error("cohere-coreml: expected single-stage " + want_name + " for " +
                                      std::to_string(enc_layers) + " layers, found " + stages[0].filename().string());
@@ -121,29 +140,46 @@ CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision
     const fs::path sub = root / coreml_subdir_name(precision);
 
     fs::path bundle_dir = sub;
+    bool multifunction = false;
     std::vector<fs::path> t112 = find_stage_dirs(bundle_dir, bucket_large);
+    if (t112.empty()) {
+        t112 = find_multifunc_stage_dirs(bundle_dir);
+        if (!t112.empty())
+            multifunction = true;
+    }
     if (t112.empty()) {
         t112 = find_stage_dirs(root, bucket_large);
         if (!t112.empty()) {
             bundle_dir = root;
         } else {
-            throw std::runtime_error(
-                "cohere-coreml: missing " + (sub / "encoder_t112.mlmodelc").string() +
-                " (or encoder_s0_t112.mlmodelc); export with: uv run --script export/cohere_coreml.py --precision " +
-                tag + " --buckets 112 --model \"" + model_dir + "\"");
+            t112 = find_multifunc_stage_dirs(root);
+            if (!t112.empty()) {
+                bundle_dir = root;
+                multifunction = true;
+            } else {
+                throw std::runtime_error(
+                    "cohere-coreml: missing " + (sub / "encoder_t112.mlmodelc").string() +
+                    " (or encoder_s0_t112.mlmodelc / encoder_s0.mlmodelc); export with: uv run --script "
+                    "export/cohere_coreml.py --precision " +
+                    tag + " --buckets 112 --model \"" + model_dir + "\"");
+            }
         }
     }
 
     std::vector<fs::path> t32;
     if (buckets == CoreMLBuckets::both) {
-        t32 = find_stage_dirs(bundle_dir, bucket_small);
-        if (t32.size() != t112.size())
-            t32.clear();
+        if (multifunction) {
+            t32 = t112;
+        } else {
+            t32 = find_stage_dirs(bundle_dir, bucket_small);
+            if (t32.size() != t112.size())
+                t32.clear();
+        }
     }
 
     fs::path weights_path = require_bundle_file(bundle_dir, root, "cpu_head.safetensors");
     fs::path vocab_path = require_bundle_file(bundle_dir, root, "cohere_vocab.json");
-    return {std::move(t32), std::move(t112), std::move(weights_path), std::move(vocab_path)};
+    return {std::move(t32), std::move(t112), std::move(weights_path), std::move(vocab_path), multifunction};
 }
 
 struct CohereStageUnit {
@@ -510,7 +546,8 @@ CohereStageUnit make_stage_unit(MLModel *model, CohereBucketChain &chain, size_t
     return u;
 }
 
-void load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBucketChain &chain) {
+void load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBucketChain &chain,
+                            const char *function_name = nullptr) {
     const size_t k_cnt = stage_paths.size();
     bool did_cold_compile = false;
     for (size_t k = 0; k < k_cnt; ++k) {
@@ -525,7 +562,7 @@ void load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
         double stage_ms = 0.0;
         @autoreleasepool {
             const auto t0 = Clock::now();
-            MLModel *model = coreml::load_model(stage_paths[k], kTag);
+            MLModel *model = coreml::load_model(stage_paths[k], kTag, function_name);
             stage_ms = ms_since(t0);
             chain.stages[k] = make_stage_unit(model, chain, k);
         }
@@ -558,7 +595,7 @@ void load_stages_sequential(const std::vector<fs::path> &stage_paths, CohereBuck
 }
 
 CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, int cap, int enc_hidden,
-                                    bool allow_parallel_warm = true) {
+                                    bool allow_parallel_warm = true, const char *function_name = nullptr) {
     if (stage_paths.empty())
         throw std::invalid_argument("cohere-coreml: empty stage_paths");
     CohereBucketChain chain{};
@@ -585,7 +622,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
 #endif
 
     if (k_cnt == 1 || max_parallel_stages <= 1) {
-        load_stages_sequential(stage_paths, chain);
+        load_stages_sequential(stage_paths, chain, function_name);
     } else {
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
         const uint64_t before_par_fp = current_phys_footprint_bytes();
@@ -605,8 +642,9 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
             std::atomic<bool> *did_cold;
             size_t count;
             double cold_threshold_ms;
+            const char *fn_name;
         } ctx{&stage_paths, loaded_models.data(), stage_errors.data(), &next_slot,
-              &failed,      &did_cold_compile,    k_cnt,               kColdCompileThresholdMs};
+              &failed,      &did_cold_compile,    k_cnt,               kColdCompileThresholdMs, function_name};
 
         // Longest-Processing-Time-First (LPT) dispatch: s2 (~480 ms) starts first, then s1 (~395 ms), then s0 (~100 ms).
         dispatch_apply_f(k_cnt, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
@@ -622,7 +660,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                                  @autoreleasepool {
                                      try {
                                          const auto t0 = Clock::now();
-                                         c.models[k] = coreml::load_model((*c.paths)[k], kTag);
+                                         c.models[k] = coreml::load_model((*c.paths)[k], kTag, c.fn_name);
                                          if (ms_since(t0) >= c.cold_threshold_ms)
                                              c.did_cold->store(true, std::memory_order_relaxed);
                                      } catch (...) {
@@ -647,7 +685,7 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                 loaded_models[k] = nil;
             clear_e5_cache_and_vault_for_current_os();
             verify_cold_e5_storage_or_throw(stage_paths, false);
-            load_stages_sequential(stage_paths, chain);
+            load_stages_sequential(stage_paths, chain, function_name);
 #else
             std::rethrow_exception(first_err);
 #endif
@@ -698,10 +736,12 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
     @autoreleasepool {
         const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, buckets);
         CohereVocab voc = load_cohere_vocab(paths.vocab_path.string());
-        validate_stage_dirs(paths.t112_stages, voc.enc_layers, bucket_large);
+        validate_stage_dirs(paths.t112_stages, voc.enc_layers, bucket_large, paths.multifunction);
         if (!paths.t32_stages.empty())
-            validate_stage_dirs(paths.t32_stages, voc.enc_layers, bucket_small);
+            validate_stage_dirs(paths.t32_stages, voc.enc_layers, bucket_small, paths.multifunction);
         const int enc_hidden = voc.enc_hidden;
+        const char *const fn_large = paths.multifunction ? "t112" : nullptr;
+        const char *const fn_small = paths.multifunction ? "t32" : nullptr;
 
         bool parallel_warm = true;
 #if TARGET_OS_IPHONE
@@ -710,10 +750,12 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const size_t avail_bytes = os_proc_available_memory();
         parallel_warm = e5rt::is_coherent_warm_cache(e5_counts, paths.t112_stages.size()) && (avail_bytes >= (1024ULL << 20));
         if (!parallel_warm) {
-            CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, /*allow_parallel_warm=*/false);
+            CohereBucketChain large =
+                make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, /*allow_parallel_warm=*/false, fn_large);
             std::optional<CohereBucketChain> small;
             if (!paths.t32_stages.empty())
-                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false);
+                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false,
+                                          fn_small);
             malloc_zone_pressure_relief(nullptr, 0);
             CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
             return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
@@ -749,16 +791,17 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         struct SmallChainCtx {
             const std::vector<fs::path> *stages;
             int enc_hidden;
+            const char *fn_name;
             std::optional<CohereBucketChain> *out;
             std::exception_ptr *err;
-        } small_ctx{&paths.t32_stages, enc_hidden, &small, &errors[1]};
+        } small_ctx{&paths.t32_stages, enc_hidden, fn_small, &small, &errors[1]};
 
         if (!paths.t32_stages.empty() && paths.t112_stages.size() == 1) {
             dispatch_group_async_f(group, queue, &small_ctx, [](void *raw) {
                 auto &c = *static_cast<SmallChainCtx *>(raw);
                 @autoreleasepool {
                     try {
-                        *c.out = make_cohere_chain(*c.stages, bucket_small, c.enc_hidden, true);
+                        *c.out = make_cohere_chain(*c.stages, bucket_small, c.enc_hidden, true, c.fn_name);
                     } catch (...) {
                         *c.err = std::current_exception();
                     }
@@ -767,9 +810,9 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         }
 
         try {
-            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, parallel_warm);
+            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, parallel_warm, fn_large);
             if (!paths.t32_stages.empty() && paths.t112_stages.size() > 1)
-                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, false);
+                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, false, fn_small);
         } catch (...) {
             errors[0] = std::current_exception();
         }
@@ -1114,7 +1157,9 @@ CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precisi
     const std::vector<fs::path> &stages = (bucket == "encoder_t32") ? paths.t32_stages : paths.t112_stages;
     if (stages.empty())
         throw std::runtime_error("cohere-coreml: no compiled stages for " + bucket);
-    validate_stage_dirs(stages, voc.enc_layers, bucket == "encoder_t32" ? bucket_small : bucket_large);
+    validate_stage_dirs(stages, voc.enc_layers, bucket == "encoder_t32" ? bucket_small : bucket_large,
+                        paths.multifunction);
+    const char *const plan_fn = paths.multifunction ? (bucket == "encoder_t32" ? "t32" : "t112") : nullptr;
 #if TARGET_OS_IPHONE
     const std::string plan_fp = stage_cache_fingerprint(stages);
     const fs::path plan_file = plan_cache_path(plan_fp, bucket);
@@ -1133,7 +1178,7 @@ CoreMLPlanStats inspect_cohere_coreml_plan(const std::string &model_dir, Precisi
     CoreMLPlanStats total{};
     for (const fs::path &st : stages) {
         @autoreleasepool {
-            const CoreMLPlanStats s = coreml::inspect_mlmodelc_plan_sync(st, kTag, 120, st.string());
+            const CoreMLPlanStats s = coreml::inspect_mlmodelc_plan_sync(st, kTag, 120, st.string(), plan_fn);
             total.total_ops += s.total_ops;
             total.ane_ops += s.ane_ops;
             total.cpu_ops += s.cpu_ops;

@@ -79,11 +79,19 @@ inline Fp16Backing make_fp16_array(int channels, int cap, const char *tag) {
     return {arr, static_cast<float16_t *>(ptr)};
 }
 
-inline MLModel *load_model(const std::filesystem::path &mlmodelc_path, const char *tag) {
+inline MLModel *load_model(const std::filesystem::path &mlmodelc_path, const char *tag,
+                           const char *function_name = nullptr) {
     NSString *ns_path = [NSString stringWithUTF8String:mlmodelc_path.c_str()];
     NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
     MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
     cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+    if (function_name && function_name[0] != '\0') {
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            cfg.functionName = [NSString stringWithUTF8String:function_name];
+        } else {
+            throw std::runtime_error(std::string(tag) + ": multi-function CoreML model requires macOS 15.0+ or iOS 18.0+");
+        }
+    }
     NSError *err = nil;
     MLModel *model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
     if (!model)
@@ -192,17 +200,26 @@ inline void read_planar_f16_output(MLMultiArray *arr, int channels, int valid_t,
 }
 
 inline void inspect_mlmodelc_plan_async(const std::filesystem::path &mlmodelc, const char *tag,
-                                        std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion) {
+                                        std::function<void(std::optional<CoreMLPlanStats>, std::string)> completion,
+                                        const char *function_name = nullptr) {
     if (@available(macOS 14.4, iOS 17.4, *)) {
         if (!std::filesystem::is_regular_file(mlmodelc / "coremldata.bin"))
             throw std::runtime_error(std::string(tag) + ": failed to load " + mlmodelc.string() +
                                      " (missing coremldata.bin)");
         const std::string tag_str(tag);
         const std::string path_label = mlmodelc.string();
+        const std::string fn_str = (function_name && function_name[0] != '\0') ? std::string(function_name) : "main";
         NSString *ns_path = [NSString stringWithUTF8String:path_label.c_str()];
         NSURL *url = [NSURL fileURLWithPath:ns_path isDirectory:YES];
         MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
         cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+        if (function_name && function_name[0] != '\0') {
+            if (@available(macOS 15.0, iOS 18.0, *)) {
+                cfg.functionName = [NSString stringWithUTF8String:function_name];
+            } else {
+                throw std::runtime_error(tag_str + ": multi-function MLComputePlan requires macOS 15.0+ or iOS 18.0+");
+            }
+        }
         auto cb = std::make_shared<std::function<void(std::optional<CoreMLPlanStats>, std::string)>>(
             std::move(completion));
         [MLComputePlan loadContentsOfURL:url
@@ -218,9 +235,10 @@ inline void inspect_mlmodelc_plan_async(const std::filesystem::path &mlmodelc, c
                                (*cb)(std::nullopt, tag_str + ": expected MLProgram model structure");
                                return;
                            }
-                           MLModelStructureProgramFunction *main_fn = program.functions[@"main"];
+                           NSString *fn_key = [NSString stringWithUTF8String:fn_str.c_str()];
+                           MLModelStructureProgramFunction *main_fn = program.functions[fn_key];
                            if (!main_fn) {
-                               (*cb)(std::nullopt, tag_str + ": missing main function in MLProgram");
+                               (*cb)(std::nullopt, tag_str + ": missing function '" + fn_str + "' in MLProgram");
                                return;
                            }
                            CoreMLPlanStats stats{};
@@ -255,7 +273,8 @@ inline void inspect_mlmodelc_plan_async(const std::filesystem::path &mlmodelc, c
 }
 
 inline CoreMLPlanStats inspect_mlmodelc_plan_sync(const std::filesystem::path &mlmodelc, const char *tag,
-                                                  int64_t timeout_sec, const std::string &timeout_label) {
+                                                  int64_t timeout_sec, const std::string &timeout_label,
+                                                  const char *function_name = nullptr) {
     struct Outcome {
         std::atomic<bool> claimed{false};
         std::optional<CoreMLPlanStats> stats;
@@ -272,7 +291,8 @@ inline CoreMLPlanStats inspect_mlmodelc_plan_sync(const std::filesystem::path &m
                                             box->error = std::move(err);
                                         }
                                         dispatch_group_leave(group);
-                                    });
+                                    },
+                                    function_name);
     } catch (...) {
         dispatch_group_leave(group);
         throw;

@@ -32,9 +32,8 @@ struct StageScan {
     bool has_gap_or_orphan = false;
 };
 
-StageScan scan_stages(const fs::path &dir, int cap) {
+StageScan scan_stages_suffix(const fs::path &dir, const std::string &suffix) {
     StageScan res{};
-    const std::string suffix = "_t" + std::to_string(cap) + ".mlmodelc";
     bool ended = false;
     for (size_t s = 0; s < 32; ++s) {
         const fs::path stage_dir = dir / ("encoder_s" + std::to_string(s) + suffix);
@@ -56,6 +55,12 @@ StageScan scan_stages(const fs::path &dir, int cap) {
     }
     return res;
 }
+
+StageScan scan_stages(const fs::path &dir, int cap) {
+    return scan_stages_suffix(dir, "_t" + std::to_string(cap) + ".mlmodelc");
+}
+
+StageScan scan_multifunc_stages(const fs::path &dir) { return scan_stages_suffix(dir, ".mlmodelc"); }
 
 struct ManifestHint {
     bool present = false;
@@ -131,6 +136,7 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
 
     const StageScan scan_112 = scan_stages(bundle_dir, 112);
     const StageScan scan_32 = scan_stages(bundle_dir, 32);
+    const StageScan scan_mf = scan_multifunc_stages(bundle_dir);
     const bool has_single_112 = has_compiled_mlmodelc_payload(bundle_dir / "encoder_t112.mlmodelc");
     const bool has_single_32 = has_compiled_mlmodelc_payload(bundle_dir / "encoder_t32.mlmodelc");
 
@@ -154,13 +160,21 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
         return info;
     };
     const auto make_staged_chain = [&](size_t stages) -> std::optional<BundleInfo> {
-        if (scan_112.has_gap_or_orphan || scan_112.contiguous != stages)
-            return std::nullopt;
-        info.layout = EncoderLayout::staged_chain;
-        info.stage_count = stages;
-        info.has_t112_bucket = true;
-        info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == stages);
-        return info;
+        if (!scan_112.has_gap_or_orphan && scan_112.contiguous == stages) {
+            info.layout = EncoderLayout::staged_chain;
+            info.stage_count = stages;
+            info.has_t112_bucket = true;
+            info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == stages);
+            return info;
+        }
+        if (!scan_mf.has_gap_or_orphan && scan_mf.contiguous == stages) {
+            info.layout = EncoderLayout::staged_chain;
+            info.stage_count = stages;
+            info.has_t112_bucket = true;
+            info.has_t32_bucket = true;
+            return info;
+        }
+        return std::nullopt;
     };
 
     if (manifest_stages.has_value()) {
@@ -172,6 +186,8 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
         return std::nullopt; // gap/orphan or partial multi-stage bundle (s0 alone without s1)
     if (scan_112.contiguous >= 2)
         return make_staged_chain(scan_112.contiguous);
+    if (!scan_mf.has_gap_or_orphan && scan_mf.contiguous >= 2)
+        return make_staged_chain(scan_mf.contiguous);
     return make_single_stage();
 }
 

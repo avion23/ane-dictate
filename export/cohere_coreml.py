@@ -2267,8 +2267,45 @@ def compress_cohere_encoder(
     raise ValueError(f"Unsupported precision {precision!r}")
 
 
-def inspect_compute_plan(mlmodelc_dir: Path) -> dict[str, object]:
+def inspect_compute_plan(mlmodelc_dir: Path, *, function_name: str | None = None) -> dict[str, object]:
     import coremltools as ct
+
+    # CoreML Python MLComputePlan exposes functions by name on multi-function models when loaded with default config,
+    # and we verify exact function placement via Swift/CoreML MLModelConfiguration.functionName when specified.
+    if function_name is not None:
+        swift_src = (
+            "import CoreML\nimport Foundation\n"
+            f'let url = URL(fileURLWithPath: "{mlmodelc_dir}")\n'
+            "let cfg = MLModelConfiguration()\n"
+            "cfg.computeUnits = .cpuAndNeuralEngine\n"
+            f'cfg.functionName = "{function_name}"\n'
+            "let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)\n"
+            'guard case let .program(prog) = plan.modelStructure, let fn = prog.functions["'
+            + function_name
+            + '"] else { fatalError("missing function") }\n'
+            "var total = 0, ane = 0, cpu = 0, gpu = 0\n"
+            "for op in fn.block.operations {\n"
+            "  if let u = plan.deviceUsage(for: op) {\n"
+            "    total += 1\n"
+            "    switch u.preferred {\n"
+            "    case .neuralEngine: ane += 1\n"
+            "    case .cpu: cpu += 1\n"
+            "    case .gpu: gpu += 1\n"
+            "    @unknown default: break\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+            'print("\\(total) \\(ane) \\(cpu) \\(gpu)")\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="cohere_mf_plan_") as td:
+            sf = Path(td) / "plan.swift"
+            sf.write_text(swift_src, encoding="utf-8")
+            proc = subprocess.run(["swift", str(sf)], capture_output=True, text=True, check=True)
+        parts = proc.stdout.strip().splitlines()[-1].split()
+        total, ane, cpu, gpu = (int(x) for x in parts[:4])
+        if not total:
+            raise RuntimeError(f"No compute placement evidence for compiled model function {function_name}")
+        return {"total_ops": total, "ane_ops": ane, "cpu_ops": cpu, "gpu_ops": gpu, "non_ane_ops": []}
 
     plan = ct.models.compute_plan.MLComputePlan.load_from_path(
         str(mlmodelc_dir),
@@ -2834,6 +2871,7 @@ def export_cohere_bundle(
     gptq_wk_use_col_weights: bool = False,
     gptq_gptaq_alpha: float = 0.15,
     decoder_q4: bool = False,
+    multifunction: bool = False,
     ignore_weight_edit_manifest: bool = False,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
@@ -3049,13 +3087,15 @@ def export_cohere_bundle(
     }
     if gptq_report is not None:
         report["gptq_w4"] = gptq_report
-    stage_bytes_by_bucket: dict[int, list[int]] = {}
-    for t_cap in buckets:
-        stage_bytes_by_bucket[t_cap] = []
+    stage_bytes_by_bucket: dict[int, list[int]] = {t_cap: [] for t_cap in buckets}
+    if multifunction and len(buckets) >= 2:
+        import coremltools as ct
+
+        sorted_buckets = tuple(sorted(buckets))
         for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
             t0 = time.time()
             is_last = s_idx + 1 == len(stage_ranges)
-            stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
+            stage_stem = "encoder" if len(stage_ranges) == 1 else f"encoder_s{s_idx}"
             stage_fp16_ops = {
                 op
                 for op, (tier, _) in q4_plan.items()
@@ -3067,78 +3107,170 @@ def export_cohere_bundle(
                 if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
             }
             stage_pre_pal_ops = (
-                {
-                    op
-                    for op in override_linear_ops
-                    if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                }
+                {op for op in override_linear_ops if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi}
                 if override_linear_ops is not None
                 else None
             )
-            print(
-                f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} "
-                f"(T={t_cap}, FP16_ops={len(stage_fp16_ops)}, Q8_ops={len(stage_q8_ops)}, "
-                f"GPTQ_W4_ops={len(stage_pre_pal_ops) if stage_pre_pal_ops else 0})...",
-                flush=True,
-            )
-            fp16_model = build_stage_mil_program(
-                weights,
-                cfg,
-                layer_start=l_lo,
-                layer_end=l_hi,
-                t_frames=t_cap,
-                include_final_norm=is_last,
-                include_attn_mask=True,
-                single_output=True,
-                override_linear_ops=override_linear_ops,
-                override_biases=override_biases,
-            )
-            print(f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...", flush=True)
-            compressed = compress_cohere_encoder(
-                fp16_model,
-                cfg,
-                precision,
-                layer_start=l_lo,
-                layer_end=l_hi,
-                q8_protected_ops=stage_q8_ops,
-                fp16_protected_ops=stage_fp16_ops,
-                pre_palettized_ops=stage_pre_pal_ops,
-            )
-            with tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_") as tmp_s:
-                pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
-                compressed.save(str(pkg_path))
-                dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
+            with tempfile.TemporaryDirectory(prefix=f"cohere_{stage_stem}_mf_") as tmp_s:
+                desc = ct.utils.MultiFunctionDescriptor()
+                for t_cap in sorted_buckets:
+                    print(
+                        f"[cohere_coreml] Building shared-weight {stage_stem}:t{t_cap} L{l_lo}..L{l_hi - 1}...",
+                        flush=True,
+                    )
+                    fp16_model = build_stage_mil_program(
+                        weights,
+                        cfg,
+                        layer_start=l_lo,
+                        layer_end=l_hi,
+                        t_frames=t_cap,
+                        include_final_norm=is_last,
+                        include_attn_mask=True,
+                        single_output=True,
+                        override_linear_ops=override_linear_ops,
+                        override_biases=override_biases,
+                    )
+                    compressed = compress_cohere_encoder(
+                        fp16_model,
+                        cfg,
+                        precision,
+                        layer_start=l_lo,
+                        layer_end=l_hi,
+                        q8_protected_ops=stage_q8_ops,
+                        fp16_protected_ops=stage_fp16_ops,
+                        pre_palettized_ops=stage_pre_pal_ops,
+                    )
+                    sub_pkg = Path(tmp_s) / f"{stage_stem}_t{t_cap}.mlpackage"
+                    compressed.save(str(sub_pkg))
+                    desc.add_function(str(sub_pkg), src_function_name="main", target_function_name=f"t{t_cap}")
+                    del fp16_model, compressed
+                    gc.collect()
+                desc.default_function_name = f"t{sorted_buckets[-1]}"
+                merged_pkg = Path(tmp_s) / f"{stage_stem}.mlpackage"
+                ct.utils.save_multifunction(desc, str(merged_pkg))
+                dst_mlmodelc = out_dir / f"{stage_stem}.mlmodelc"
                 if dst_mlmodelc.exists():
                     shutil.rmtree(dst_mlmodelc)
                 t_comp = time.time()
                 subprocess.run(
-                    ["xcrun", "coremlcompiler", "compile", str(pkg_path), str(out_dir)],
+                    ["xcrun", "coremlcompiler", "compile", str(merged_pkg), str(out_dir)],
                     check=True,
                     capture_output=True,
                     text=True,
                 )
                 compile_s = time.time() - t_comp
-                plan_stats = inspect_compute_plan(dst_mlmodelc)
-                if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
-                    raise RuntimeError(
-                        f"ANE offload gate FAILED on {stem}: cpu_ops={plan_stats['cpu_ops']}, "
-                        f"gpu_ops={plan_stats['gpu_ops']}, non_ane={plan_stats['non_ane_ops'][:5]}"
-                    )
                 size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
-                stage_bytes_by_bucket[t_cap].append(size_b)
-                plan_stats["layer_start"] = l_lo
-                plan_stats["layer_end"] = l_hi
-                plan_stats["compile_s"] = round(compile_s, 3)
-                plan_stats["export_s"] = round(time.time() - t0, 3)
-                plan_stats["size_bytes"] = size_b
-                report["buckets"][stem] = plan_stats
+                for t_cap in sorted_buckets:
+                    fn_name = f"t{t_cap}"
+                    plan_stats = inspect_compute_plan(dst_mlmodelc, function_name=fn_name)
+                    if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
+                        raise RuntimeError(
+                            f"ANE offload gate FAILED on {stage_stem}:{fn_name}: "
+                            f"cpu_ops={plan_stats['cpu_ops']}, gpu_ops={plan_stats['gpu_ops']}"
+                        )
+                    stage_bytes_by_bucket[t_cap].append(size_b)
+                    plan_stats["layer_start"] = l_lo
+                    plan_stats["layer_end"] = l_hi
+                    plan_stats["compile_s"] = round(compile_s, 3)
+                    plan_stats["export_s"] = round(time.time() - t0, 3)
+                    plan_stats["size_bytes"] = size_b
+                    plan_stats["multifunction"] = True
+                    report["buckets"][f"{stage_stem}_{fn_name}"] = plan_stats
+                    print(
+                        f"[cohere_coreml] {stage_stem}.mlmodelc[{fn_name}]: "
+                        f"{plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
+                        f"{size_b / (1024 * 1024):.1f} MiB shared, compiled in {compile_s:.2f}s",
+                        flush=True,
+                    )
+    else:
+        for t_cap in buckets:
+            for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
+                t0 = time.time()
+                is_last = s_idx + 1 == len(stage_ranges)
+                stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
+                stage_fp16_ops = {
+                    op
+                    for op, (tier, _) in q4_plan.items()
+                    if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+                }
+                stage_q8_ops = {
+                    op
+                    for op, (tier, _) in q4_plan.items()
+                    if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+                }
+                stage_pre_pal_ops = (
+                    {
+                        op
+                        for op in override_linear_ops
+                        if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+                    }
+                    if override_linear_ops is not None
+                    else None
+                )
                 print(
-                    f"[cohere_coreml] {stem}.mlmodelc: {plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
-                    f"{size_b / (1024 * 1024):.1f} MiB, compiled in {compile_s:.2f}s",
+                    f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} "
+                    f"(T={t_cap}, FP16_ops={len(stage_fp16_ops)}, Q8_ops={len(stage_q8_ops)}, "
+                    f"GPTQ_W4_ops={len(stage_pre_pal_ops) if stage_pre_pal_ops else 0})...",
                     flush=True,
                 )
-            del fp16_model, compressed
-            gc.collect()
+                fp16_model = build_stage_mil_program(
+                    weights,
+                    cfg,
+                    layer_start=l_lo,
+                    layer_end=l_hi,
+                    t_frames=t_cap,
+                    include_final_norm=is_last,
+                    include_attn_mask=True,
+                    single_output=True,
+                    override_linear_ops=override_linear_ops,
+                    override_biases=override_biases,
+                )
+                print(f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...", flush=True)
+                compressed = compress_cohere_encoder(
+                    fp16_model,
+                    cfg,
+                    precision,
+                    layer_start=l_lo,
+                    layer_end=l_hi,
+                    q8_protected_ops=stage_q8_ops,
+                    fp16_protected_ops=stage_fp16_ops,
+                    pre_palettized_ops=stage_pre_pal_ops,
+                )
+                with tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_") as tmp_s:
+                    pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
+                    compressed.save(str(pkg_path))
+                    dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
+                    if dst_mlmodelc.exists():
+                        shutil.rmtree(dst_mlmodelc)
+                    t_comp = time.time()
+                    subprocess.run(
+                        ["xcrun", "coremlcompiler", "compile", str(pkg_path), str(out_dir)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    compile_s = time.time() - t_comp
+                    plan_stats = inspect_compute_plan(dst_mlmodelc)
+                    if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
+                        raise RuntimeError(
+                            f"ANE offload gate FAILED on {stem}: cpu_ops={plan_stats['cpu_ops']}, "
+                            f"gpu_ops={plan_stats['gpu_ops']}, non_ane={plan_stats['non_ane_ops'][:5]}"
+                        )
+                    size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
+                    stage_bytes_by_bucket[t_cap].append(size_b)
+                    plan_stats["layer_start"] = l_lo
+                    plan_stats["layer_end"] = l_hi
+                    plan_stats["compile_s"] = round(compile_s, 3)
+                    plan_stats["export_s"] = round(time.time() - t0, 3)
+                    plan_stats["size_bytes"] = size_b
+                    report["buckets"][stem] = plan_stats
+                    print(
+                        f"[cohere_coreml] {stem}.mlmodelc: {plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
+                        f"{size_b / (1024 * 1024):.1f} MiB, compiled in {compile_s:.2f}s",
+                        flush=True,
+                    )
+                del fp16_model, compressed
+                gc.collect()
 
     report["jetsam_budget"] = validate_bundle_jetsam_budget(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
@@ -3162,6 +3294,11 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=None, help="Output coreml_<precision> bundle directory")
     ap.add_argument("--precision", choices=("q4", "q8"), default="q4")
     ap.add_argument("--buckets", default="112", help="Comma-separated frame capacities (e.g. '112' or '32,112')")
+    ap.add_argument(
+        "--multifunction",
+        action="store_true",
+        help="Merge multiple --buckets (e.g. '32,112') into shared-weight MultiFunction .mlmodelc files (macOS 15+/iOS 18+, 1x disk size)",
+    )
     ap.add_argument(
         "--decoder-q4",
         action="store_true",
@@ -3301,6 +3438,7 @@ def main() -> None:
         gptq_split_qkv_fisher=not args.no_gptq_split_qkv,
         gptq_gptaq_alpha=args.gptq_gptaq_alpha,
         decoder_q4=args.decoder_q4,
+        multifunction=args.multifunction,
     )
 
 
