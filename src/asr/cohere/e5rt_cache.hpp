@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <optional>
+#include <pthread.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -385,26 +386,39 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
 // never stamps older entries with newer copy mtimes (preventing LRU age inversion against live builds).
 inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std::filesystem::path &dst_dir) {
     namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::create_directories(dst_dir.parent_path(), ec);
-    if (ec)
+    std::error_code mk_ec;
+    fs::create_directories(dst_dir.parent_path(), mk_ec);
+    if (mk_ec)
         return false;
+    uint64_t tid = 0;
+#if defined(__APPLE__)
+    if (::pthread_threadid_np(nullptr, &tid) != 0)
+        tid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(::pthread_self()));
+#else
+    tid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(::pthread_self()));
+#endif
     const fs::path tmp_dir =
         dst_dir.parent_path() / (".vault_tmp_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+                                 std::to_string(static_cast<unsigned long long>(tid)) + "_" +
                                  dst_dir.filename().string());
-    fs::remove_all(tmp_dir, ec);
-    fs::copy(src_dir, tmp_dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-    if (ec) {
-        fs::remove_all(tmp_dir, ec);
+    std::error_code rm_ec;
+    fs::remove_all(tmp_dir, rm_ec);
+    std::error_code cp_ec;
+    fs::copy(src_dir, tmp_dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, cp_ec);
+    if (cp_ec) {
+        fs::remove_all(tmp_dir, rm_ec);
         return false;
     }
     std::vector<std::pair<fs::path, fs::path>> dir_pairs;
-    for (fs::recursive_directory_iterator it(src_dir, ec), end; !ec && it != end; it.increment(ec)) {
-        const fs::path rel = fs::relative(it->path(), src_dir, ec);
-        if (ec || rel.empty())
+    std::error_code it_ec;
+    for (fs::recursive_directory_iterator it(src_dir, it_ec), end; !it_ec && it != end; it.increment(it_ec)) {
+        std::error_code rel_ec;
+        const fs::path rel = fs::relative(it->path(), src_dir, rel_ec);
+        if (rel_ec || rel.empty())
             continue;
         const fs::path dst_entry = tmp_dir / rel;
-        if (it->is_directory(ec))
+        std::error_code dir_ec;
+        if (it->is_directory(dir_ec))
             dir_pairs.emplace_back(it->path(), dst_entry);
         else
             copy_path_mtime(it->path(), dst_entry);
@@ -413,10 +427,11 @@ inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std
         copy_path_mtime(rit->first, rit->second);
     copy_path_mtime(src_dir, tmp_dir);
 
-    fs::remove_all(dst_dir, ec);
-    fs::rename(tmp_dir, dst_dir, ec);
-    if (ec) {
-        fs::remove_all(tmp_dir, ec);
+    fs::remove_all(dst_dir, rm_ec);
+    std::error_code mv_ec;
+    fs::rename(tmp_dir, dst_dir, mv_ec);
+    if (mv_ec) {
+        fs::remove_all(tmp_dir, rm_ec);
         return false;
     }
     return true;
@@ -432,11 +447,13 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
     namespace fs = std::filesystem;
     if (vault_root.empty() || os_dir.empty() || os_ver.empty())
         return;
-    std::error_code ec;
-    if (!fs::is_directory(vault_root, ec))
+    std::error_code root_ec;
+    if (!fs::is_directory(vault_root, root_ec))
         return;
-    for (fs::directory_iterator vit(vault_root, ec), vend; !ec && vit != vend; vit.increment(ec)) {
-        if (!vit->is_directory(ec))
+    std::error_code vit_ec;
+    for (fs::directory_iterator vit(vault_root, vit_ec), vend; !vit_ec && vit != vend; vit.increment(vit_ec)) {
+        std::error_code vdir_ec;
+        if (!vit->is_directory(vdir_ec))
             continue;
         if (vit->path().filename().string() != os_ver) {
             std::error_code rm_ec;
@@ -444,26 +461,32 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
         }
     }
     const fs::path vault_os = vault_root / std::string(os_ver);
-    if (!fs::is_directory(vault_os, ec))
+    std::error_code vos_ec;
+    if (!fs::is_directory(vault_os, vos_ec))
         return;
     sanitize_e5_bundle_cache(vault_os, /*reset_if_no_e5=*/false, /*min_coherent_entries=*/0, max_e5_entries);
     const E5CacheCounts v_counts = count_e5_cache_entries(vault_os);
     if (is_coherent_warm_cache(v_counts, std::max<size_t>(1, min_coherent_entries))) {
-        for (fs::directory_iterator hit(vault_os, ec), hend; !ec && hit != hend; hit.increment(ec)) {
-            if (!hit->is_directory(ec))
+        std::error_code hit_ec;
+        for (fs::directory_iterator hit(vault_os, hit_ec), hend; !hit_ec && hit != hend; hit.increment(hit_ec)) {
+            std::error_code hdir_ec;
+            if (!hit->is_directory(hdir_ec))
                 continue;
             const std::string hname = hit->path().filename().string();
             if (starts_with(hname, "."))
                 continue;
             bool vault_has_bundle = false;
-            for (fs::directory_iterator sit(hit->path(), ec), send; !ec && sit != send; sit.increment(ec)) {
-                if (!sit->is_directory(ec) || sit->path().extension() != ".bundle")
+            std::error_code sit_ec;
+            for (fs::directory_iterator sit(hit->path(), sit_ec), send; !sit_ec && sit != send; sit.increment(sit_ec)) {
+                std::error_code sdir_ec;
+                if (!sit->is_directory(sdir_ec) || sit->path().extension() != ".bundle")
                     continue;
                 vault_has_bundle = true;
                 if (!is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sit->path())))
                     continue;
                 const fs::path dst_sub = os_dir / hname / sit->path().filename();
-                if (!fs::is_directory(dst_sub, ec) || !is_complete_e5_sub_bundle(inspect_e5_sub_bundle(dst_sub))) {
+                std::error_code dst_ec;
+                if (!fs::is_directory(dst_sub, dst_ec) || !is_complete_e5_sub_bundle(inspect_e5_sub_bundle(dst_sub))) {
                     if (atomic_copy_dir_tree(sit->path(), dst_sub))
                         copy_path_mtime(hit->path(), os_dir / hname);
                 }
@@ -475,7 +498,8 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
             }
         }
     } else if (reset_if_incomplete) {
-        fs::remove_all(vault_os, ec);
+        std::error_code rm_ec;
+        fs::remove_all(vault_os, rm_ec);
     }
 }
 
@@ -484,28 +508,34 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
 inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, const std::filesystem::path &vault_os,
                                        size_t max_e5_entries = kDefaultMaxE5Entries) {
     namespace fs = std::filesystem;
-    std::error_code ec;
-    if (os_dir.empty() || vault_os.empty() || !fs::is_directory(os_dir, ec))
+    std::error_code os_ec;
+    if (os_dir.empty() || vault_os.empty() || !fs::is_directory(os_dir, os_ec))
         return;
     sanitize_e5_bundle_cache(os_dir, /*reset_if_no_e5=*/false, /*min_coherent_entries=*/0, max_e5_entries);
     const E5CacheCounts live_counts = count_e5_cache_entries(os_dir);
     if (!is_coherent_warm_cache(live_counts, 1))
         return;
-    fs::create_directories(vault_os, ec);
-    if (ec)
+    std::error_code mk_ec;
+    fs::create_directories(vault_os, mk_ec);
+    if (mk_ec)
         return;
 
     std::unordered_set<std::string> live_names;
-    for (fs::directory_iterator it(os_dir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_directory(ec))
+    std::error_code it_ec;
+    for (fs::directory_iterator it(os_dir, it_ec), end; !it_ec && it != end; it.increment(it_ec)) {
+        std::error_code dir_ec;
+        if (!it->is_directory(dir_ec))
             continue;
         const std::string hname = it->path().filename().string();
         if (starts_with(hname, ".") || is_compiler_tmp_bundle_name(hname))
             continue;
         bool copied_bundle = false;
         bool saw_bundle = false;
-        for (fs::directory_iterator sub_it(it->path(), ec), sub_end; !ec && sub_it != sub_end; sub_it.increment(ec)) {
-            if (!sub_it->is_directory(ec) || sub_it->path().extension() != ".bundle")
+        std::error_code sub_ec;
+        for (fs::directory_iterator sub_it(it->path(), sub_ec), sub_end; !sub_ec && sub_it != sub_end;
+             sub_it.increment(sub_ec)) {
+            std::error_code sdir_ec;
+            if (!sub_it->is_directory(sdir_ec) || sub_it->path().extension() != ".bundle")
                 continue;
             saw_bundle = true;
             const std::string sname = sub_it->path().filename().string();
@@ -516,7 +546,8 @@ inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, cons
                 continue;
             copied_bundle = true;
             const fs::path vault_sub = vault_os / hname / sname;
-            if (fs::is_directory(vault_sub, ec) && is_complete_e5_sub_bundle(inspect_e5_sub_bundle(vault_sub)))
+            std::error_code vsub_ec;
+            if (fs::is_directory(vault_sub, vsub_ec) && is_complete_e5_sub_bundle(inspect_e5_sub_bundle(vault_sub)))
                 continue;
             if (atomic_copy_dir_tree(sub_it->path(), vault_sub))
                 copy_path_mtime(it->path(), vault_os / hname);
@@ -534,7 +565,8 @@ inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, cons
             }
         }
     }
-    for (fs::directory_iterator vit(vault_os, ec), vend; !ec && vit != vend; vit.increment(ec)) {
+    std::error_code vit_ec;
+    for (fs::directory_iterator vit(vault_os, vit_ec), vend; !vit_ec && vit != vend; vit.increment(vit_ec)) {
         const std::string vname = vit->path().filename().string();
         if (starts_with(vname, ".") || live_names.count(vname) == 0) {
             std::error_code rm_ec;
@@ -632,8 +664,12 @@ inline void write_warm_stamp(const std::filesystem::path &stamp_path, std::strin
         if (!out)
             return;
         out.write(fingerprint.data(), std::streamsize(fingerprint.size()));
-        if (!out.good())
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp, ec);
             return;
+        }
     }
     fs::rename(tmp, stamp_path, ec);
     if (ec) {
@@ -691,8 +727,12 @@ inline void write_cached_plan_stats(const std::filesystem::path &cache_file, std
         out << fingerprint << "\n"
             << stats.total_ops << " " << stats.ane_ops << " " << stats.cpu_ops << " " << stats.gpu_ops << " "
             << stats.ane_cores << "\n";
-        if (!out.good())
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp, ec);
             return;
+        }
     }
     fs::rename(tmp, cache_file, ec);
     if (ec) {

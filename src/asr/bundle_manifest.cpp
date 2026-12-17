@@ -139,6 +139,7 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
     const StageScan scan_mf = scan_multifunc_stages(bundle_dir);
     const bool has_single_112 = has_compiled_mlmodelc_payload(bundle_dir / "encoder_t112.mlmodelc");
     const bool has_single_32 = has_compiled_mlmodelc_payload(bundle_dir / "encoder_t32.mlmodelc");
+    const bool has_single_mf = has_compiled_mlmodelc_payload(bundle_dir / "encoder.mlmodelc");
 
     if (head.empty() || cohere_vocab.empty())
         return std::nullopt;
@@ -151,13 +152,21 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
     info.from_manifest = manifest_present;
 
     const auto make_single_stage = [&]() -> std::optional<BundleInfo> {
-        if (!has_single_112)
-            return std::nullopt;
-        info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
-        info.stage_count = 1;
-        info.has_t112_bucket = true;
-        info.has_t32_bucket = has_single_32;
-        return info;
+        if (has_single_112) {
+            info.layout = has_single_32 ? EncoderLayout::dual_bucket : EncoderLayout::single_bucket;
+            info.stage_count = 1;
+            info.has_t112_bucket = true;
+            info.has_t32_bucket = has_single_32;
+            return info;
+        }
+        if (has_single_mf) {
+            info.layout = EncoderLayout::dual_bucket;
+            info.stage_count = 1;
+            info.has_t112_bucket = true;
+            info.has_t32_bucket = true;
+            return info;
+        }
+        return std::nullopt;
     };
     const auto make_staged_chain = [&](size_t stages) -> std::optional<BundleInfo> {
         if (!scan_112.has_gap_or_orphan && scan_112.contiguous == stages) {
@@ -186,7 +195,9 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
         return std::nullopt; // gap/orphan or partial multi-stage bundle (s0 alone without s1)
     if (scan_112.contiguous >= 2)
         return make_staged_chain(scan_112.contiguous);
-    if (!scan_mf.has_gap_or_orphan && scan_mf.contiguous >= 2)
+    if (scan_mf.has_gap_or_orphan || scan_mf.contiguous == 1)
+        return std::nullopt; // gap/orphan or partial MultiFunction multi-stage bundle (s0 alone without s1)
+    if (scan_mf.contiguous >= 2)
         return make_staged_chain(scan_mf.contiguous);
     return make_single_stage();
 }
@@ -424,8 +435,12 @@ std::vector<std::string> stale_ios_bundle_entries(const std::string &bundle_dir)
     if (!info.has_value())
         return {}; // never delete entries from an incomplete or invalid bundle
 
+    const bool single_mf_active =
+        info->stage_count == 1 && !has_compiled_mlmodelc_payload(dir / "encoder_t112.mlmodelc") &&
+        has_compiled_mlmodelc_payload(dir / "encoder.mlmodelc");
     std::vector<std::string> candidates;
-    candidates.push_back("encoder.mlmodelc");
+    if (!single_mf_active)
+        candidates.push_back("encoder.mlmodelc");
     candidates.push_back("encoder_t32.mlmodelc");
     candidates.push_back("tokenizer.vocab");
     if (info->layout == EncoderLayout::staged_chain) {

@@ -152,15 +152,14 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
         std::memcpy(&prev_key, sc.prev_samples.data() + size_t(sc.prev_len), sizeof(prev_key));
         if (std::memcmp(&prev_key, &cur_key, sizeof(prev_key)) == 0) {
             const size_t lim = std::min(size_t(n), size_t(sc.prev_len));
-            const auto *cur_bits = reinterpret_cast<const uint32_t *>(samples);
-            const auto *prev_bits = reinterpret_cast<const uint32_t *>(sc.prev_samples.data());
-            while (same + 4 <= lim) {
-                const uint32x4_t eq = vceqq_u32(vld1q_u32(cur_bits + same), vld1q_u32(prev_bits + same));
-                if (vminvq_u32(eq) == 0u)
-                    break;
+            const float *prev_ptr = sc.prev_samples.data();
+            constexpr size_t kCmpChunk = 64;
+            while (same + kCmpChunk <= lim &&
+                   std::memcmp(samples + same, prev_ptr + same, kCmpChunk * sizeof(float)) == 0)
+                same += kCmpChunk;
+            while (same + 4 <= lim && std::memcmp(samples + same, prev_ptr + same, 4 * sizeof(float)) == 0)
                 same += 4;
-            }
-            while (same < lim && cur_bits[same] == prev_bits[same])
+            while (same < lim && std::memcmp(samples + same, prev_ptr + same, sizeof(float)) == 0)
                 ++same;
         }
     }
@@ -192,7 +191,7 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
         apply_preemphasis(samples, samples + 1, x + 1, size_t(n - 1), minus_preemphasis);
         if (spec.pad_mode == PadMode::reflect) {
             for (int i = 1; i <= pad; ++i)
-                x[-i] = x[i];
+                x[-i] = x[std::min(i, n - 1)];
         } else {
             std::fill_n(padded_base, size_t(pad), 0.f);
         }
@@ -202,7 +201,7 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
     if (reusable < count) {
         if (spec.pad_mode == PadMode::reflect) {
             for (int i = 1; i <= pad; ++i)
-                x[n - 1 + i] = x[n - 1 - i];
+                x[n - 1 + i] = x[std::max(0, n - 1 - i)];
             std::fill(padded_base + signal, padded_base + total_pad, 0.f);
         } else {
             std::fill(padded_base + size_t(pad + n), padded_base + total_pad, 0.f);

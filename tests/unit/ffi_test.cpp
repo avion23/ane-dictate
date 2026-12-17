@@ -486,6 +486,37 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
               "dictate_load_info_c::has_t32_bucket reflects actual loaded small_ bucket rather than disk presence");
     }
 
+    // Single-stage MultiFunction bundle (encoder.mlmodelc) resolves as dual_bucket with stage_count == 1
+    // and is NOT marked stale by stale_ios_bundle_entries(); stale encoder_t32/tokenizer.vocab still are.
+    const fs::path cmf1 = base / "cohere_mf_1stage" / "coreml_q4";
+    make_mock_mlmodelc(cmf1 / "encoder.mlmodelc");
+    make_mock_mlmodelc(cmf1 / "encoder_t32.mlmodelc");
+    touch_file(cmf1 / "cpu_head.safetensors", "head");
+    touch_file(cmf1 / "cohere_vocab.json", "{}");
+    touch_file(cmf1 / "tokenizer.vocab", "stale");
+    const auto mf1_info =
+        dictate::inspect_coreml_bundle((base / "cohere_mf_1stage").string(), dictate::Precision::q4, true);
+    check(mf1_info.has_value() && mf1_info->layout == dictate::EncoderLayout::dual_bucket &&
+              mf1_info->stage_count == 1 && mf1_info->has_t112_bucket && mf1_info->has_t32_bucket &&
+              !mf1_info->has_shared_encoder,
+          "inspect_coreml_bundle resolves single-stage MultiFunction encoder.mlmodelc as dual_bucket");
+    std::set<std::string> mf1_stale;
+    dictate_visit_stale_ios_entries(
+        cmf1.string().c_str(),
+        +[](const char *name, void *ctx) { static_cast<std::set<std::string> *>(ctx)->insert(name); }, &mf1_stale);
+    check(mf1_stale.count("encoder.mlmodelc") == 0 && mf1_stale.count("encoder_t32.mlmodelc") == 1 &&
+              mf1_stale.count("tokenizer.vocab") == 1,
+          "stale_ios_bundle_entries protects active single-stage encoder.mlmodelc while purging stale leftovers");
+
+    // When encoder_t112.mlmodelc IS present alongside encoder.mlmodelc, encoder_t112 is active and encoder.mlmodelc is stale.
+    make_mock_mlmodelc(cmf1 / "encoder_t112.mlmodelc");
+    std::set<std::string> legacy_stale;
+    dictate_visit_stale_ios_entries(
+        cmf1.string().c_str(),
+        +[](const char *name, void *ctx) { static_cast<std::set<std::string> *>(ctx)->insert(name); }, &legacy_stale);
+    check(legacy_stale.count("encoder.mlmodelc") == 1 && legacy_stale.count("encoder_t112.mlmodelc") == 0,
+          "stale_ios_bundle_entries flags encoder.mlmodelc when encoder_t112.mlmodelc is active");
+
     // Adversarial: gapped stage chain (s0 + s2 without s1, no manifest) MUST fail closed!
     const fs::path gapped = base / "gapped" / "coreml_q4";
     make_mock_mlmodelc(gapped / "encoder_s0_t112.mlmodelc");

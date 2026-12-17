@@ -2967,6 +2967,58 @@ int main() {
         }
     }
 
+    {
+        // Regression 1: apply_words() with window_len == 0 / nullptr must not perform pointer arithmetic on
+        // window + timed[k].start_sample.
+        LiveStream ls;
+        std::vector<Word> timed{{"tiny", 1600, 4800, 0.95f, 0.8f}};
+        expect(ls.apply_words(nullptr, 0, timed, 0), "", "zero-length window apply_words handles unclamped words safely");
+    }
+
+    {
+        // Regression 2: steady -50 dBFS (-60..-43 dBFS) noise with <= 40 ms final word (speech_rms == 0.0) and
+        // no terminal punctuation must run at most one need_punct_pass, clear open_tail when zero new words and
+        // no terminal punctuation arrive, and settle cleanly to Phase::idle instead of looping forever.
+        const size_t sr = stream_rate;
+        const std::vector<Word> spoken{
+            {"Hi", sr * 20 / 100, sr * 24 / 100, 0.96f, 0.90f}, // 40 ms == stream_rate/25 -> speech_rms == 0.0
+        };
+        const auto audio = record(spoken, sr * 5, 0.00316f); // -50 dBFS stationary noise
+        const auto model = [&](size_t off, size_t end) { return heard(spoken, off, end); };
+        LiveStream ls;
+        const auto wp = drive(ls, audio, 0, sr * 8 / 10, model);
+        expect(wp.typed, "Hi", "short <=40ms word in -50dBFS noise commits at word pause");
+        expect(ls.agreement().open_tail ? "open" : "closed", "open",
+               "short <=40ms word in -50dBFS noise opens tail before utterance pause");
+
+        // Drive past utterance_pause (0.8s..1.4s): exactly 1 punct pass runs, produces no new words/punct, and clears open_tail.
+        const auto up = drive(ls, audio, sr * 8 / 10, sr * 18 / 10, model);
+        expect(up.evals, 1, "need_punct_pass runs at most once when speech_rms == 0.0");
+        expect(ls.phase() == LiveStream::Phase::settled ? "settled" : "other", "settled",
+               "need_punct_pass clears open_tail and settles when punct pass adds zero words/punct");
+
+        // Continued -50 dBFS noise [1.8s..5.0s) compacts to Phase::idle with zero further model evals.
+        const auto rest = drive(ls, audio, sr * 18 / 10, audio.size(), model);
+        expect(rest.evals, 0, "settled short <=40ms utterance compacts to idle with zero re-eval loop");
+        expect(ls.phase() == LiveStream::Phase::idle ? "idle" : "other", "idle",
+               "short <=40ms utterance reaches Phase::idle cleanly");
+
+        // Positive control: if that one punct pass DOES add '.', '.' is emitted and settles cleanly.
+        LiveStream ls_punct;
+        (void)drive(ls_punct, audio, 0, sr * 8 / 10, model);
+        const auto punct_model = [&](size_t off, size_t end) {
+            auto w = heard(spoken, off, end);
+            if (!w.empty() && end >= sr * 11 / 10)
+                w.back().text = "Hi.";
+            return w;
+        };
+        const auto up_punct = drive(ls_punct, audio, sr * 8 / 10, sr * 18 / 10, punct_model);
+        expect(up_punct.typed, ".", "short <=40ms punct pass still emits '.' when model supplies it");
+        expect(up_punct.evals, 1, "short <=40ms punct pass with '.' still runs once");
+        expect(ls_punct.phase() == LiveStream::Phase::settled ? "settled" : "other", "settled",
+               "short <=40ms punct pass with '.' enters Phase::settled");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");
