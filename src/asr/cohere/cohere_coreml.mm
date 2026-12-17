@@ -273,11 +273,27 @@ fs::path e5_bundle_cache_os_dir() {
 // untouched by iOS CacheDelete) mirroring compiled H15.e5 + model.anehash + model.milhash descriptors, warm stamps,
 // and 48-byte MLComputePlan caches so low-disk CacheDelete sweeps never force 30-45s recompiles.
 fs::path ensure_e5_vault_root_dir() {
-    NSArray<NSString *> *dirs =
-        NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
-    if (dirs.count == 0)
-        return {};
-    const fs::path root = fs::path(dirs.firstObject.UTF8String) / "dev.anedictate.e5vault";
+    fs::path base_dir;
+    id raw_group = [NSBundle.mainBundle objectForInfoDictionaryKey:@"AneDictateAppGroup"];
+    if ([raw_group isKindOfClass:[NSString class]]) {
+        NSString *trimmed = [(NSString *)raw_group
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length > 0 && [trimmed rangeOfString:@"$("].location == NSNotFound) {
+            NSURL *container =
+                [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:trimmed];
+            if (container.path.length > 0) {
+                base_dir = fs::path(container.path.UTF8String) / "Library" / "Application Support";
+            }
+        }
+    }
+    if (base_dir.empty()) {
+        NSArray<NSString *> *dirs =
+            NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        if (dirs.count == 0)
+            return {};
+        base_dir = fs::path(dirs.firstObject.UTF8String);
+    }
+    const fs::path root = base_dir / "dev.anedictate.e5vault";
     std::error_code ec;
     if (!fs::is_directory(root, ec)) {
         fs::create_directories(root, ec);
@@ -962,7 +978,11 @@ class CohereCoreML final : public CohereBackend {
 
   protected:
     int encode_piece(const float *samples, size_t n, const float *&enc_out) override {
-        const PreparedPiece prep = prepare_piece_inputs(samples, n);
+        PreparedPiece prep{};
+        {
+            ScratchShareGuard share(sub_scratch_, dec_scratch_);
+            prep = prepare_piece_inputs(samples, n);
+        }
         timing_.frontend_ms += prep.frontend_ms;
         if (!prep.chain || prep.valid_t <= 0)
             return 0;

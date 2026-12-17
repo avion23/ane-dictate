@@ -24,6 +24,12 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+#include <os/proc.h>
+#endif
+#endif
 
 namespace dictate::cohere {
 namespace {
@@ -2319,7 +2325,12 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
 
     const auto prompt = vocab.build_prompt(language, clean_mode, true);
     const int prompt_len = int(prompt.size());
-    const int max_gen = std::min(vocab.max_length - prompt_len, std::max(32, valid_t * 4));
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    const int tok_per_frame_cap = (os_proc_available_memory() < (128ULL << 20)) ? 2 : 4;
+#else
+    constexpr int tok_per_frame_cap = 4;
+#endif
+    const int max_gen = std::min(vocab.max_length - prompt_len, std::max(32, valid_t * tok_per_frame_cap));
     if (max_gen <= 0)
         return {};
 
@@ -2428,8 +2439,16 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     st.check_consumed();
 
     std::shared_ptr<const MappedFile> head_map = (sub.mapped_file || dec.mapped_file) ? mapped : nullptr;
-    if (head_map)
+    if (head_map) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+        if (os_proc_available_memory() < (128ULL << 20))
+            head_map->advise_willneed();
+        else
+            head_map->prefault_pages();
+#else
         head_map->prefault_pages();
+#endif
+    }
     return CohereCpuHead{std::move(head_map), std::move(mel), std::move(sub), std::move(dec)};
 }
 
