@@ -35,7 +35,7 @@ def main() -> int:
     model = pathlib.Path(args.model)
     has_coreml = any(
         (model / "coreml_q4" / name).is_dir()
-        for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
+        for name in ("encoder_s0.mlmodelc", "encoder.mlmodelc", "encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
     )
     if not has_coreml:
         print(f"skipped: no Cohere CoreML model in {model}")

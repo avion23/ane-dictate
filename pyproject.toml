@@ -44,7 +44,7 @@ pythonpath = ["python", "export"]
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-src = ["python"]
+src = ["python", "export", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

@@ -1,6 +1,6 @@
-# Parakeet TDT Weight-Optimization Pipeline (`ane_weights`)
+# Weight-Optimization & Statistical Gating Pipeline (`ane_weights`)
 
-This document records both the active model-agnostic weight-space repair & statistical gating stack ([`python/ane_weights/interp/`](../python/ane_weights/interp/), `ane-weights cohere-trace edit-weights`, `ane-weights eval compare --gate`) and the historical offline, stage-gated Parakeet TDT 0.6B v3 weight-optimization pipeline (`python/ane_weights/pipeline.py`, `ane-weights pipeline`). For the M2/M4 fixed-point MAC accumulator (`±32,768` sticky-`Inf`) and activation LUT hardware model, see [`docs/ane-hardware.md`](ane-hardware.md); for the active Tier-1 Cohere Transcribe 2.0 ANE export pipeline and full `cohere-trace` CLI reference, see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md).
+This document records both the active model-agnostic weight-space repair & statistical gating stack ([`python/ane_weights/interp/`](../python/ane_weights/interp/), `ane-weights cohere-trace edit-weights`, `ane-weights eval compare --gate`) and the historical archive of the retired offline, stage-gated Parakeet TDT 0.6B v3 pipeline (`python/ane_weights/pipeline.py`, `ane-weights pipeline`, `T ∈ {32, 64, 112}`). **Cohere Transcribe 2.0 (`T ∈ {32, 112}`, `ane-weights cohere-pipeline`) is the sole active runtime pipeline**; Parakeet sections below are preserved as historical archive. For the M2/M4 fixed-point MAC accumulator (`±32,768` sticky-`Inf`) and activation LUT hardware model, see [`docs/ane-hardware.md`](ane-hardware.md); for the active Tier-1 Cohere Transcribe 2.0 ANE export pipeline and full `cohere-trace` CLI reference, see [`docs/cohere-transcribe-architecture.md`](cohere-transcribe-architecture.md).
 
 ---
 
@@ -128,7 +128,7 @@ Parakeet TDT 0.6B v3 is trained on `~660k h` across 25 European languages plus `
 
 ### 6.1 Long-Form Audio
 
-Because ANE buckets are fixed at `T ∈ {32, 64, 112}` (`<= 8.96 s`, avoiding the `T = 264` SRAM cliff in [`docs/ane-hardware.md`](ane-hardware.md#attention-map-sram-residency-t--112-vs-t--264)), [`Transcriber`](../src/asr/transcriber.cpp) and [`transcribe_long`](../src/asr/long_audio.cpp) cut audio at the quietest `100 ms` window near `8.8 s`. Only cuts landing inside speech (`>= 150 ms` non-silent) trigger a `1.0 s` overlap (`Transcriber::piece_overlap`). Overlapping seams either carry predictor state forward across pieces (historical `ParakeetBackend::resume` in `src/asr/parakeet/common.cpp` + `join_resumed` in [`transcriber.cpp`](../src/asr/transcriber.cpp)) or merge via timestamp-anchored word LCS (`merge_overlap_words`).
+Because active Cohere ANE buckets are fixed at `T ∈ {32, 112}` (`<= 8.96 s`; historically `T ∈ {32, 64, 112}` for Parakeet, avoiding the `T = 264` SRAM cliff in [`docs/ane-hardware.md`](ane-hardware.md#attention-map-sram-residency-t--112-vs-t--264)), [`Transcriber`](../src/asr/transcriber.cpp) and [`transcribe_long`](../src/asr/long_audio.cpp) cut audio at the quietest `100 ms` window near `8.8 s`. Only cuts landing inside speech (`>= 150 ms` non-silent) trigger a `1.0 s` overlap (`Transcriber::piece_overlap`). Overlapping seams merge via timestamp-anchored word LCS (`merge_overlap_words`, or carried predictor state in historical `ParakeetBackend::resume` + `join_resumed`).
 
 **Controlled public-corpus verification ([`eval/corpus.py`](../python/ane_weights/eval/corpus.py), `parakeet-coreml:q4`, `1.0 s` overlap + predictor handoff vs. zero-overlap `v0.9.1`, `314–354×` RTFx):**
 

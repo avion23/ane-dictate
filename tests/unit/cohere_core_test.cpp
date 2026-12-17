@@ -1412,7 +1412,12 @@ void test_real_cohere_if_installed() {
     if (!home)
         return;
     const fs::path bundle = fs::path(home) / "Library/Application Support/ane-dictate/cohere";
-    if (!fs::is_directory(bundle / "coreml_q4" / "encoder_s0_t112.mlmodelc"))
+    const fs::path q4_dir = bundle / "coreml_q4";
+    const bool has_q4_bundle = fs::is_directory(q4_dir / "encoder_s0.mlmodelc") ||
+                               fs::is_directory(q4_dir / "encoder.mlmodelc") ||
+                               fs::is_directory(q4_dir / "encoder_s0_t112.mlmodelc") ||
+                               fs::is_directory(q4_dir / "encoder_t112.mlmodelc");
+    if (!has_q4_bundle)
         return;
     const fs::path wav = fs::path(__FILE__).parent_path().parent_path() / "fixtures" / "sample_en.wav";
     if (!fs::is_regular_file(wav))

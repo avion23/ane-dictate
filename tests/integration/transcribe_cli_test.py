@@ -106,7 +106,8 @@ def main() -> int:
     ap.add_argument("--keep", default=None, help="Keep the audio and the transcripts in this directory")
     args = ap.parse_args()
     model = pathlib.Path(args.model)
-    coreml_q4 = any((model / "coreml_q4" / n).is_dir() for n in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc"))
+    enc_names = ("encoder_s0.mlmodelc", "encoder.mlmodelc", "encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
+    coreml_q4 = any((model / "coreml_q4" / n).is_dir() for n in enc_names)
     if not coreml_q4:
         print(f"skipped: no Cohere CoreML Q4 model in {model}")
         return SKIPPED

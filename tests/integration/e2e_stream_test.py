@@ -263,7 +263,8 @@ def main() -> int:
     args = ap.parse_args()
 
     model = pathlib.Path(args.model)
-    if any((model / "coreml_q4" / name).is_dir() for name in ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")):
+    enc_names = ("encoder_s0.mlmodelc", "encoder.mlmodelc", "encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
+    if any((model / "coreml_q4" / name).is_dir() for name in enc_names):
         backend, precision = "cohere-coreml", "q4"
     else:
         print(f"skipped: no Cohere CoreML Q4 model in {model}")

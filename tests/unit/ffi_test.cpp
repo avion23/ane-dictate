@@ -515,6 +515,16 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
                            sizeof(err), &err_code);
     check(m == nullptr && err_code == 2 && std::strstr(err, "uncompiled .mlpackage") != nullptr,
           "dictate_model_load rejects uncompiled .mlpackage with code 2");
+
+    const fs::path uncomp_mf = base / "uncompiled_mf" / "coreml_q4";
+    fs::create_directories(uncomp_mf / "encoder_s0.mlpackage");
+    std::memset(err, 0, sizeof(err));
+    err_code = 0;
+    dictate_loaded_model_c *m_mf =
+        dictate_model_load((base / "uncompiled_mf").string().c_str(), DICTATE_PRECISION_Q4, false, nullptr, err,
+                           sizeof(err), &err_code);
+    check(m_mf == nullptr && err_code == 2 && std::strstr(err, "uncompiled .mlpackage") != nullptr,
+          "dictate_model_load rejects uncompiled MultiFunction encoder_s0.mlpackage with code 2");
     dictate_engine_destroy(eng);
 
     // Full C99 FFI manifest parser & directory inspector parity checks (replaces duplicated Swift JSON parser).

@@ -21,6 +21,18 @@ The unified shipped bundle (`coreml_q4`, shared across macOS and iOS; separate `
 
 * **Mandatory `enable_per_channel_scale=False` ([`cohere_coreml.py`](../export/cohere_coreml.py)):** Setting it to `True` emits `constexpr_blockwise_shift_scale` ops that fall back `100%` to CPU (`0/24` ANE ops, `3×` larger, `7.9×` slower).
 
+### 1.1 Runtime Memory, Cache-Line Alignment & iOS MultiFunction Isolation
+
+- **iOS Dual-Bucket Gate & Isolated E5RT Caches (`75d73b1`, `b662747`, [`e5rt_cache.hpp`](../src/asr/cohere/e5rt_cache.hpp), [`cohere_coreml.mm`](../src/asr/cohere/cohere_coreml.mm)):**
+  - `e5rt::should_enable_ios_small_bucket` enables secondary `t32` loading on iOS only for shared-weight MultiFunction stages when `os_proc_available_memory() >= 512 MiB`, falling back to `t112`-only on low-RAM extensions and never double-loading legacy separate-weight `_t32.mlmodelc` bundles (`dictate_load_info_c::has_t32_bucket` reports the actually loaded `small_` bucket).
+  - `stage_cache_fingerprint(..., function_name)` isolates `t32` and `t112` E5RT warm stamps (`kDefaultMaxWarmStampFiles = 8`), `is_coherent_warm_cache` requires `>= 6` E5 entries for dual-bucket vs `>= 3` for `t112`-only, and `prune_sibling_cache_files` retains up to `8` (`kDefaultMaxPlanCacheFiles = 8`) sibling `ane-dictate-plan-*.cache` files.
+  - `ensure_e5_vault_root_dir` persists `dev.anedictate.e5vault` inside the configured App Group container (`AneDictateAppGroup` `Info.plist` key, falling back to `NSApplicationSupportDirectory`).
+  - `ScratchShareGuard` (`src/asr/cohere/cohere_cpu.hpp`, `cohere_cpu.cpp`, `cohere_coreml.mm`) aliases `CohereSubsampling::Scratch::{a, block}` with `CohereDecoder::Scratch::{self_k, self_v}` via `O(1)` RAII `std::swap` during disjoint CPU frontend execution; below `128 MiB` available RAM on iOS devices, `CohereDecoder` caps `tok_per_frame_cap = 2` (vs `4`) and `MappedFile::advise_willneed()` replaces eager `prefault_pages()`.
+- **Apple Silicon `128 B` Alignment & Fused NEON Decode Kernels (`a1266eb`, [`int8_gemv.cpp`](../src/asr/int8_gemv.cpp), [`cohere_cpu.cpp`](../src/asr/cohere/cohere_cpu.cpp)):**
+  - Cross-thread atomics and worker/stack hot buffers enforce `alignas(128)` cache-line isolation across `LaneTeam`, `dictate_engine_c`, `dictate_poll_gate_c`, `HotkeyMailbox`, `EngineActor`, and `cohere_cpu.cpp`.
+  - `LaneTeam` splits `perf_lanes()` (clamped `1..8`) into `gemv_lanes_` (`6` P-cores inside one `16 MiB` shared L2 cluster via `cluster_gemv_lanes` / `hw.perflevel0.cpusperl2` for single-token GEMV) vs `n_lanes_` (`8` across both P-core clusters for batched GEMM).
+  - `gemm4_batch_blk` tiles 4-bit batch blocks inside the `128 KiB` P-core L1D (`60` at `cols=1280` vs `48` for INT8), `quantize_block64_regs` keeps full 64-element RMSNorm/SwiGLU blocks in NEON registers without stack roundtrips, `rmsnorm_and_rope_vec` fuses per-head norm + 1D half-split RoPE in a single pass, `attn_scores_gqa2_neon` / `weighted_sum_gqa2_neon` pair GQA-2 self-attention heads per K/V row load, and `summarize_logits_neon` combines 16-wide top-1/top-2 with tail-pruned (`diff > -22.f`) `fast_exp_nonpos_f32x4` partition sums.
+
 ---
 
 ## 2. Apple Silicon ANE Hardware Laws & Numerical Invariants
@@ -83,7 +95,7 @@ uv run --extra coreml ane-weights cohere-pipeline \
 |---|---:|---:|---:|---:|---|
 | **M4 Max — `cohere` `2.0B q4` `v2`** (`48L`, `3×16L`, `FP16=15`, `Q8=34`, `W4=335`, unified macOS & iOS) | `1,275.6 MiB` | `159.1 MiB` | **`5,583 / 5,583`** (`100%`) | `245 ms` | `short_en` **`46.40 ms`** (`fe 1.80`, `enc 37.15`, `dec 7.45`), `long_en` **`133.85 ms`** (`ANE \|\| CPU`), `Peak 71–73 MB`, **`0` Inf / `0` NaN** |
 | M4 Max — `cohere` `2.0B q8` `v2` *(retired historical ref.)* | `2,150.2 MiB` | ↓ | `5,583 / 5,583` (`100%`) | `234 ms` | `short_en` `47.35 ms` (`fe 1.75`, `enc 37.50`, `dec 7.55`), `long_en` `131.55 ms` (`ANE \|\| CPU`), `Peak 62–73 MB`, `0` Inf / `0` NaN |
-| **iPhone 14 Pro Max (`A16`) — `cohere` `2.0B q4` `v2`** *(pre-`pw2`-gauge capture)* | `1,275.6 MiB` | ↓ | **`5,535 / 5,535`** (`100%` ANE) | **`412.7 ms`** | `5.855 s` clip in **`149.98 ms`** (**`39.0×`** RTFx: frontend `6.75 ms`, 3-stage ANE `56.13 ms`, NEON INT8 dec `87.11 ms`; `0.0%` WER at `N = 17`, `0` Jetsam crashes) |
+| **iPhone 14 Pro Max (`A16`) — `cohere` `2.0B q4` `v2`** *(pre-`pw2`-gauge capture; current `PW2_DOWN_GAUGE = 4.0` exports place `5,583 / 5,583` `100%` ANE ops)* | `1,275.6 MiB` | ↓ | **`5,535 / 5,535`** (`100%` ANE, pre-`pw2`) | **`412.7 ms`** | `5.855 s` clip in **`149.98 ms`** (**`39.0×`** RTFx: frontend `6.75 ms`, 3-stage ANE `56.13 ms`, NEON INT8 dec `87.11 ms`; `0.0%` WER at `N = 17`, `0` Jetsam crashes) |
 
 ### 4.2 Freshly Verified `v2` Quality & Paired-Bootstrap 95% BCa Comparisons (`batch`)
 
@@ -126,6 +138,7 @@ Back-to-back AC-power runs (`runs=10`) evaluating page-cache prefault/advice + e
 
 - **Quality gate (`v2 I8 -> v3 Q4_b64` on identical GPTQ-W4 encoders, `eval_quality_v1 --snr-sweep`, `N = 1,301`):** **`PASS`** (`4.38% -> 4.46%` norm & OpenASR WER, `+0.08 pp`, 95% BCa CI `[+0.00%, +0.42%]`, `66/67` exact ties, Sign `p = 1.000`, `0` non-speech words, `ECE 0.0193 -> 0.0177`, `Aligned PunctF1 55.06 -> 55.37`).
 - **Full 48L streamlined re-export (`--buckets 32,112 --multifunction --decoder-q4 --gptq-w4`, 28 disjoint 14-language FLEURS calib clips, `1,215.2 MiB` dual-bucket):** **`4.30%` norm & OpenASR WER (`5.76%` raw, `N = 1,301`, `0` non-speech words, `ECE 0.0164`, `120.8×` RTFx)**; daemon `bench/latency.py`: `short_en 46.60 ms` (`120.8×`), `long_en 133.75 ms` (`134.1×`, Dec `54.85 ms`). *(Physical iPhone A16 timing for `v3 Q4_b64` + MultiFunction is unverified; cutting per-token weight traffic `128 -> 75.5 MiB` projects ~1.6–1.7× faster decode at `51 GB/s` LPDDR5.)*
+- **`a1266eb` lockstep A/B (`128 B` alignment, split `6L GEMV / 8L GEMM` cluster lanes, `gemm4_batch_blk` L1D tiling, `quantize_block64_regs`, `rmsnorm_and_rope_vec`, paired GQA-2 self-attention, `summarize_logits_neon` on M4 Max):** `sample_en` decoder `7.50 -> 6.60 ms` (**`1.14×`**), live stream decoder **`-27.8%`**.
 
 ---
 

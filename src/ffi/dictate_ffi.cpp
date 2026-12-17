@@ -194,6 +194,7 @@ bool dir_contains_uncompiled_mlpackage(const std::string &directory, Precision p
         if (!fs::is_directory(cand, ec))
             continue;
         if (fs::is_directory(cand / "encoder.mlpackage", ec) ||
+            fs::is_directory(cand / "encoder_s0.mlpackage", ec) ||
             fs::is_directory(cand / "encoder_t112.mlpackage", ec) ||
             fs::is_directory(cand / "encoder_s0_t112.mlpackage", ec))
             return true;
@@ -1062,7 +1063,7 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
                 return fail(2, "Found uncompiled .mlpackage; compile .mlmodelc on macOS before deploying to iOS.");
             }
             const std::string msg = std::string("Missing CoreML encoder_t112.mlmodelc (or encoder.mlmodelc / "
-                                                "encoder_s0_t112.mlmodelc) in ") +
+                                                "encoder_s0.mlmodelc / encoder_s0_t112.mlmodelc) in ") +
                                     directory + " or " + directory + "/" + coreml_subdir_name(prec);
             return fail(2, msg);
         }

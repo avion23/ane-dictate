@@ -84,7 +84,7 @@ def check_schema(row: dict) -> None:
 
 
 def test_modes(binary: str, speech_wav: str, model_dir: pathlib.Path) -> int:
-    enc_names = ("encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
+    enc_names = ("encoder_s0.mlmodelc", "encoder.mlmodelc", "encoder_t112.mlmodelc", "encoder_s0_t112.mlmodelc")
     if any((model_dir / "coreml_q4" / name).is_dir() for name in enc_names):
         backend, precision = "cohere-coreml", "q4"
     else:

@@ -67,7 +67,7 @@ Every ANE dispatch incurs a fixed software/firmware round-trip floor of **`~0.19
 
 **Architecture implication in `ane-dictate`:**
 * **Fused Encoder on ANE:** All `24` FastConformer encoder blocks (`9`-tap depthwise convolution, `KERNEL = 9` + RelPos MHA + Macaron SiLU FFNs + LayerNorms) plus the encoder projection **`joint.enc`** (`Linear(1024 -> 640)`) are fused into a **single monolithic ANE dispatch** per audio window (`T ∈ {32, 64, 112}` in `parakeet-coreml`, `{32, 112}` in `parakeet-ane`). One dispatch pays the `~0.19 ms` overhead once instead of per-layer (`24 × ~0.19 ms` would add `~4.6 ms` of empty firmware overhead before touching a single MAC).
-* **Autoregressive Decoder on P-Core L2 NEON (`int8_gemv.cpp`):** The autoregressive decoder (`Cohere` 8L GQA `d=1024`, `vocab=16,384`; historically Parakeet's 2-layer TDT LSTM predictor) runs step-by-step at `batch = 1` (plus `K <= 42` prefix-draft verification). CoreML cannot execute autoregressive state loops on ANE without host synchronization + `~0.19 ms` ANE re-entry per token, and `M = 1` decode is DRAM/cache-bandwidth bound rather than compute-bound. Instead, [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) executes zero-spill `4×4` `Matrix8` (`vdotq_s32`) and zero-`vsub` block-64 `Matrix4` (`Q4_b64`, `cohere_cpu_head_v3`) across `1..6` P-core threads (`hw.perflevel0.physicalcpu`), paired with `MappedFile` page-cache prefault/advice and fused Horner NEON softmax.
+* **Autoregressive Decoder on P-Core L2 NEON (`int8_gemv.cpp`):** The autoregressive decoder (`Cohere` 8L GQA `d=1024`, `vocab=16,384`; historically Parakeet's 2-layer TDT LSTM predictor) runs step-by-step at `batch = 1` (plus `K <= 42` prefix-draft verification). CoreML cannot execute autoregressive state loops on ANE without host synchronization + `~0.19 ms` ANE re-entry per token, and `M = 1` decode is DRAM/cache-bandwidth bound rather than compute-bound. Instead, [`src/asr/int8_gemv.cpp`](../src/asr/int8_gemv.cpp) executes zero-spill `4×4` `Matrix8` (`vdotq_s32`) and zero-`vsub` block-64 `Matrix4` (`Q4_b64`, `cohere_cpu_head_v3`) using `perf_lanes()` clamped `1..8` split inside `LaneTeam` into `gemv_lanes_` (`6` P-cores inside one `16 MiB` shared L2 cluster via `hw.perflevel0.cpusperl2` for single-token GEMV, eliminating cross-cluster barrier/snoop latency) vs `n_lanes_` (`8` across both P-core clusters for batched GEMM), paired with `MappedFile` page-cache prefault/advice and fused Horner NEON softmax.
 
 ---
 
@@ -313,7 +313,7 @@ Historically, `ane-dictate` benchmarked both a public App-Store-legal CoreML bac
 
 ### 5.2 iOS / iPadOS Memory Limits & Extension Architecture
 
-Although CoreML `q4` keeps host-app inference memory low via `aned` weight sharing (`164.4 MB` steady inference footprint on iPhone 14 Pro Max `A16` for `parakeet-coreml:q4`, `0` Jetsam crashes for `cohere-coreml` `2.0B q4` with sequential cold-compile stage release), iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process.
+Although CoreML `q4` keeps host-app inference memory low via `aned` weight sharing (`164.4 MB` steady inference footprint on iPhone 14 Pro Max `A16` for `parakeet-coreml:q4`, `0` Jetsam crashes for `cohere-coreml` `2.0B q4` with sequential cold-compile stage release), iOS **Keyboard Extensions** are subject to a strict `~60–80 MB` Jetsam termination ceiling. CoreML model loading and ANE inference therefore **must run inside the iOS host application**, with the keyboard extension communicating over App Group IPC rather than loading the encoder inside the extension process. For shared-weight MultiFunction `encoder_s{0,1,2}.mlmodelc` (`t32 + t112`), iOS gates secondary `t32` loading behind `e5rt::should_enable_ios_small_bucket` (`is_multifunction && os_proc_available_memory() >= 512 MiB`, falling back to `t112`-only on low-RAM extensions or legacy separate-weight `_t32.mlmodelc` bundles), while persisting `dev.anedictate.e5vault` inside the configured App Group container (`AneDictateAppGroup`).
 
 ### 5.3 ANE Sharing Etiquette & QoS Scheduling
 
@@ -362,7 +362,7 @@ uv run --python 3.12 --script export/cohere_coreml.py \
   --precision q4 --buckets 112 --out <path/to/out/coreml_q4>
 ```
 
-*(Note: on macOS and iOS, fixed-shape `T = 112` `encoder_s{0,1,2}_t112.mlmodelc` stages avoid runtime shape-switch recompiles and stay inside iPhone `A16` Jetsam cold-compile limits; legacy `export/parakeet_coreml.py` was retired in favor of `export/cohere_coreml.py`.)*
+*(Note: on macOS and iOS, shared-weight MultiFunction `encoder_s{0,1,2}.mlmodelc` (`--buckets 32,112 --multifunction`, exposing `t32` and `t112` over one weight blob) and legacy fixed-shape `T = 112` `encoder_s{0,1,2}_t112.mlmodelc` stages avoid runtime shape-switch recompiles and stay inside iPhone `A16` Jetsam cold-compile limits; iOS gates `t32` loading via `e5rt::should_enable_ios_small_bucket` at `is_multifunction && os_proc_available_memory() >= 512 MiB`, falling back to `t112`-only on low-RAM extensions. Legacy `export/parakeet_coreml.py` was retired in favor of `export/cohere_coreml.py`.)*
 
 ### 6.4 Upstream Pin
 
