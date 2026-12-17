@@ -811,12 +811,26 @@ struct DecodeSession {
         sc.gen_margins.reserve(size_t(max_gen));
     }
 
-    // Selects prefetcher-optimal 2-stream gemv8_b64 for 1-token projections and L1D-tiled gemm8_b64 for spans.
+    // Selects prefetcher-optimal single-token GEMV or L1D-tiled GEMM for both Matrix8 and Q4_b64 Matrix4 projections.
     void linear8_b64(simd::Matrix8View m, const int8_t *x, const float *x_scales, int batch, float *y) {
         if (batch == 1)
             team.gemv8_b64(m, x, x_scales, y);
         else
             team.gemm8_b64(m, x, x_scales, size_t(batch), y);
+    }
+
+    void linear_b64(const CohereLinear &m, const int8_t *x, const float *x_scales, int batch, float *y) {
+        switch (m.kind) {
+        case CohereLinear::Kind::i8:
+            linear8_b64(m.m8.view(), x, x_scales, batch, y);
+            return;
+        case CohereLinear::Kind::q4:
+            if (batch == 1)
+                team.gemv4_b64(m.m4.view(), x, x_scales, y);
+            else
+                team.gemm4_b64(m.m4.view(), x, x_scales, size_t(batch), y);
+            return;
+        }
     }
 
     void quantize_norm_rows_b64(const float *x_rows, const float *norm_w, int rows, bool keep_norm = false) {
@@ -871,7 +885,7 @@ struct DecodeSession {
         }
         for (int l = 0; l < n_layers; ++l) {
             const auto &ly = dec.layers[size_t(l)];
-            team.gemm8_b64(ly.cross_kv.view(), enc_q, enc_s, size_t(valid_t), kv_tmp);
+            linear_b64(ly.cross_kv, enc_q, enc_s, valid_t, kv_tmp);
             const size_t head_stride = size_t(valid_t) * size_t(hd);
             float16_t *k_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
             float16_t *v_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
@@ -1072,7 +1086,7 @@ struct DecodeSession {
 
             // a) Self-attention: QKV over full span_len (populating causal KV cache), O over active post_cnt tail.
             quantize_norm_rows_b64(sc.pf_x.data(), ly.self_norm.data(), span_len);
-            linear8_b64(ly.self_qkv.view(), sc.q_buf.data(), sc.pf_s.data(), span_len, work);
+            linear_b64(ly.self_qkv, sc.q_buf.data(), sc.pf_s.data(), span_len, work);
             for (int i = 0; i < span_len; ++i) {
                 const float *c_tab = nullptr, *s_tab = nullptr;
                 rope_for(base_pos + i, c_tab, s_tab);
@@ -1086,12 +1100,12 @@ struct DecodeSession {
                 (void)simd::quantize_vec_b64(attn_out, sc.q_buf.data() + size_t(i) * size_t(d_dec),
                                              sc.pf_s.data() + size_t(i) * dec_blocks, size_t(d_dec));
             }
-            linear8_b64(ly.self_o.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            linear_b64(ly.self_o, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
 
             // b) Cross-attention over active post_cnt tail (leaves sc.attn_cat populated with cross-attn output).
             quantize_norm_rows_b64(x_post, ly.cross_norm.data(), post_cnt);
-            linear8_b64(ly.cross_q.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            linear_b64(ly.cross_q, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             if (post_cnt >= 4 && team.lanes() > 1 && valid_t <= 128 && q_heads <= 16) {
                 std::atomic<bool> ca_ok{true};
                 parallel_for_heads(team, post_cnt, true, [&](int i) {
@@ -1132,18 +1146,18 @@ struct DecodeSession {
                                                  sc.pf_s.data() + size_t(i) * cq_blocks, size_t(cq_dim));
                 }
             }
-            linear8_b64(ly.cross_o.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            linear_b64(ly.cross_o, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
 
             // c) SwiGLU FFN over active post_cnt tail.
             quantize_norm_rows_b64(x_post, ly.ffn_norm.data(), post_cnt);
-            linear8_b64(ly.ffn_gu.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            linear_b64(ly.ffn_gu, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             for (int i = 0; i < post_cnt; ++i) {
                 swiglu_and_quantize_b64(work + size_t(i) * size_t(2 * d_ffn), size_t(d_ffn),
                                         sc.q_buf.data() + size_t(i) * size_t(d_ffn),
                                         sc.pf_s.data() + size_t(i) * ffn_blocks);
             }
-            linear8_b64(ly.ffn_down.view(), sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
+            linear_b64(ly.ffn_down, sc.q_buf.data(), sc.pf_s.data(), post_cnt, work);
             add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
         }
 
@@ -1305,12 +1319,21 @@ struct DecodeSession {
 
 // --- Weight Accounting & CPU Head Loader Helpers ---
 
-template <typename MatrixBytesFn> size_t sum_matrix_bytes(const CohereDecoder &dec, MatrixBytesFn &&fn) {
-    size_t total = fn(dec.lm_head);
+template <typename Matrix8BytesFn, typename Matrix4BytesFn>
+size_t sum_decoder_matrix_bytes(const CohereDecoder &dec, Matrix8BytesFn &&fn8, Matrix4BytesFn &&fn4) {
+    const auto add_lin = [&](const CohereLinear &lin) -> size_t {
+        switch (lin.kind) {
+        case CohereLinear::Kind::i8:
+            return fn8(lin.m8);
+        case CohereLinear::Kind::q4:
+            return fn4(lin.m4);
+        }
+    };
+    size_t total = fn8(dec.lm_head);
     for (const auto &ly : dec.layers) {
-        total += fn(ly.self_qkv) + fn(ly.self_o);
-        total += fn(ly.cross_q) + fn(ly.cross_kv) + fn(ly.cross_o);
-        total += fn(ly.ffn_gu) + fn(ly.ffn_down);
+        total += add_lin(ly.self_qkv) + add_lin(ly.self_o);
+        total += add_lin(ly.cross_q) + add_lin(ly.cross_kv) + add_lin(ly.cross_o);
+        total += add_lin(ly.ffn_gu) + add_lin(ly.ffn_down);
     }
     return total;
 }
@@ -1436,6 +1459,27 @@ CohereDecoder load_decoder_weights(ane_io::SafetensorsFile &st, const std::share
         return CohereMatrix8(simd::quantize_matrix(w.data(), nullptr, size_t(rows), size_t(cols)));
     };
 
+    const auto take_linear = [&](const std::string &base, int rows, int cols) -> CohereLinear {
+        if (st.contains(base + ".q4")) {
+            if (rows <= 0 || cols <= 0 || cols % int(simd::q4_block_size) != 0)
+                throw std::runtime_error("cohere: invalid Matrix4 shape for " + base);
+            CohereMatrix4 m{};
+            m.rows = size_t(rows);
+            m.cols = size_t(cols);
+            m.w_ptr = st.take_u8_view(base + ".q4", {rows, cols / 2});
+            const int n_blk = cols / int(simd::q4_block_size);
+            m.scale_ptr = st.take_f16_view(base + ".s4", {rows, n_blk}, m.scale);
+            const float16_t *sc_ptr = m.scales();
+            const size_t total_sc = size_t(rows) * size_t(n_blk);
+            for (size_t i = 0; i < total_sc; ++i) {
+                if (float(sc_ptr[i]) < 0.f)
+                    throw std::runtime_error("cohere: negative Matrix4 scale in " + base);
+            }
+            return CohereLinear(std::move(m));
+        }
+        return CohereLinear(take_matrix8(base, rows, cols));
+    };
+
     if (is_v2) {
         dec.lm_head = take_matrix8("dec.lm_head", n_voc, d_dec);
         const auto &id_shape = st.shape_of("dec.embed_special.ids");
@@ -1478,21 +1522,21 @@ CohereDecoder load_decoder_weights(ane_io::SafetensorsFile &st, const std::share
         auto &ly = dec.layers[size_t(l)];
 
         ly.self_norm = st.take_f32(p + "self_norm", {d_dec});
-        ly.self_qkv = take_matrix8(p + "self.qkv", (qh + 2 * kvh) * hd, d_dec);
-        ly.self_o = take_matrix8(p + "self.o", d_dec, qh * hd);
+        ly.self_qkv = take_linear(p + "self.qkv", (qh + 2 * kvh) * hd, d_dec);
+        ly.self_o = take_linear(p + "self.o", d_dec, qh * hd);
         ly.self_qn = st.take_f32(p + "self.qn", {hd});
         ly.self_kn = st.take_f32(p + "self.kn", {hd});
 
         ly.cross_norm = st.take_f32(p + "cross_norm", {d_dec});
-        ly.cross_q = take_matrix8(p + "cross.q", qh * hd, d_dec);
-        ly.cross_kv = take_matrix8(p + "cross.kv", 2 * qh * hd, d_enc);
-        ly.cross_o = take_matrix8(p + "cross.o", d_dec, qh * hd);
+        ly.cross_q = take_linear(p + "cross.q", qh * hd, d_dec);
+        ly.cross_kv = take_linear(p + "cross.kv", 2 * qh * hd, d_enc);
+        ly.cross_o = take_linear(p + "cross.o", d_dec, qh * hd);
         ly.cross_qn = st.take_f32(p + "cross.qn", {hd});
         ly.cross_kn = st.take_f32(p + "cross.kn", {hd});
 
         ly.ffn_norm = st.take_f32(p + "ffn_norm", {d_dec});
-        ly.ffn_gu = take_matrix8(p + "ffn.gu", 2 * ffn, d_dec);
-        ly.ffn_down = take_matrix8(p + "ffn.down", d_dec, ffn);
+        ly.ffn_gu = take_linear(p + "ffn.gu", 2 * ffn, d_dec);
+        ly.ffn_down = take_linear(p + "ffn.down", d_dec, ffn);
     }
 
     precompute_rope_tables(dec, hd, vocab.max_length, vocab.rope_theta);
@@ -2335,17 +2379,31 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
 }
 
 size_t CohereDecoder::quantized_weight_bytes() const {
-    return sum_matrix_bytes(*this, [](const CohereMatrix8 &m) -> size_t {
-        return (m.weights() ? m.rows * m.cols * sizeof(int8_t) : 0) + (m.scales() ? m.rows * sizeof(float) : 0);
-    });
+    return sum_decoder_matrix_bytes(
+        *this,
+        [](const CohereMatrix8 &m) -> size_t {
+            return (m.weights() ? m.rows * m.cols * sizeof(int8_t) : 0) + (m.scales() ? m.rows * sizeof(float) : 0);
+        },
+        [](const CohereMatrix4 &m) -> size_t {
+            const size_t n_blk = m.cols / simd::q4_block_size;
+            return (m.weights() ? m.rows * (m.cols >> 1) * sizeof(uint8_t) : 0) +
+                   (m.scales() ? m.rows * n_blk * sizeof(float16_t) : 0);
+        });
 }
 
 size_t CohereDecoder::total_weight_bytes() const { return quantized_weight_bytes() + unquantized_weight_bytes(*this); }
 
 size_t CohereDecoder::heap_weight_bytes() const {
-    return sum_matrix_bytes(*this, [](const CohereMatrix8 &m) -> size_t {
-               return m.owned_w.size() * sizeof(int8_t) + m.scale.size() * sizeof(float) + m.bias.size() * sizeof(float);
-           }) +
+    return sum_decoder_matrix_bytes(
+               *this,
+               [](const CohereMatrix8 &m) -> size_t {
+                   return m.owned_w.size() * sizeof(int8_t) + m.scale.size() * sizeof(float) +
+                          m.bias.size() * sizeof(float);
+               },
+               [](const CohereMatrix4 &m) -> size_t {
+                   return m.owned_w.size() * sizeof(uint8_t) + m.scale.size() * sizeof(float16_t) +
+                          m.bias.size() * sizeof(float);
+               }) +
            unquantized_weight_bytes(*this);
 }
 

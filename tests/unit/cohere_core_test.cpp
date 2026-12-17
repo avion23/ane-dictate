@@ -1299,7 +1299,7 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
     for (int t = 0; t < valid_t; ++t) {
         (void)dictate::simd::quantize_vec_b64(enc_row.data() + size_t(t) * size_t(d_enc), eq.data(), es_blk.data(),
                                               size_t(d_enc));
-        ref_gemv_b64(ref_ly.cross_kv, eq.data(), es_blk.data(), kv_row.data());
+        ref_gemv_b64(ref_ly.cross_kv.m8, eq.data(), es_blk.data(), kv_row.data());
         for (int qh = 0; qh < q_heads; ++qh) {
             const size_t off = (size_t(qh) * size_t(valid_t) + size_t(t)) * size_t(hd);
             ref_rmsnorm(kv_row.data() + size_t(qh * hd), ref_ly.cross_kn.data(), size_t(hd), ref_ck.data() + off);
@@ -1314,7 +1314,7 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
     dec.lookup_embedding(11, cur_x.data()); // prompt last token for Language::en
     ref_rmsnorm(cur_x.data(), ref_ly.cross_norm.data(), size_t(d_dec), norm_x.data());
     (void)dictate::simd::quantize_vec_b64(norm_x.data(), qbuf.data(), qscales.data(), size_t(d_dec));
-    ref_gemv_b64(ref_ly.cross_q, qbuf.data(), qscales.data(), cq.data());
+    ref_gemv_b64(ref_ly.cross_q.m8, qbuf.data(), qscales.data(), cq.data());
     const float inv_sqrt_hd = 1.f / std::sqrt(float(hd));
     for (int qh = 0; qh < q_heads; ++qh) {
         ref_rmsnorm(cq.data() + size_t(qh * hd), ref_ly.cross_qn.data(), size_t(hd), cq.data() + size_t(qh * hd));
@@ -1342,7 +1342,7 @@ void test_fp16_cross_kv_parity_and_persistent_team_reuse() {
         }
     }
     (void)dictate::simd::quantize_vec_b64(attn_out.data(), qbuf.data(), qscales.data(), size_t(d_dec));
-    ref_gemv_b64(ref_ly.cross_o, qbuf.data(), qscales.data(), proj_out.data());
+    ref_gemv_b64(ref_ly.cross_o.m8, qbuf.data(), qscales.data(), proj_out.data());
     for (size_t i = 0; i < size_t(d_dec); ++i)
         cur_x[i] += proj_out[i];
     ref_rmsnorm(cur_x.data(), dec.final_norm.data(), size_t(d_dec), norm_x.data());
@@ -3053,6 +3053,98 @@ void test_cohere_hotwords_and_replacements() {
           "hotword replacements: multi-word & Unicode case-insensitive replacement preserves edge punctuation");
 }
 
+void test_decoder_q4_b64_parity() {
+    using namespace dictate::cohere;
+    CohereDecoder dec{};
+    dec.vocab.enc_hidden = 128;
+    dec.vocab.dec_hidden = 128;
+    dec.vocab.dec_layers = 2;
+    dec.vocab.dec_q_heads = 2;
+    dec.vocab.dec_kv_heads = 1;
+    dec.vocab.dec_head_dim = 64;
+    dec.vocab.dec_ffn = 256;
+    dec.vocab.dec_vocab = 64;
+    dec.vocab.eos_id = 3;
+    dec.vocab.nospeech_id = 1;
+    dec.vocab.max_length = 32;
+    dec.vocab.control_ids = {
+        {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+        {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+        {"<|verbatim|>", 10}, {"<|en|>", 11},
+    };
+    dec.vocab.is_special.assign(64, 0);
+    for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+        dec.vocab.is_special[size_t(id)] = 1;
+    dec.vocab.decoded_bytes.assign(64, "a");
+    dec.vocab.decoded_bytes[0] = " ";
+    dec.vocab.decoded_bytes[2] = " hi";
+    dec.vocab.decoded_bytes[12] = " ok";
+
+    const auto make_sin_q4 = [](size_t rows, size_t cols, float phase) {
+        std::vector<float> buf(rows * cols);
+        for (size_t i = 0; i < buf.size(); ++i)
+            buf[i] = 0.03f * std::sin(float(i + 1) * 0.13f + phase);
+        return dictate::simd::quantize_matrix4_b64(buf.data(), nullptr, rows, cols);
+    };
+    {
+        std::vector<float> lm(64 * 128, 0.01f);
+        for (size_t r = 0; r < 64; ++r)
+            for (size_t c = 0; c < 128; ++c)
+                lm[r * 128 + c] = 0.02f * std::cos(float((r + 1) * 7 + c * 3) * 0.11f);
+        for (size_t c = 0; c < 128; ++c)
+            lm[3 * 128 + c] = 0.35f;
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 64, 128);
+    }
+    dec.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
+    dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * 128, 0.04f);
+    std::fill_n(dec.special_embeds.vecs.data() + 1 * 128, 128, 0.35f);
+    dec.final_norm.assign(128, 1.0f);
+    dec.rope_inv_freq.resize(32);
+    for (int j = 0; j < 32; ++j)
+        dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(10000.0, double(2 * j) / 64.0));
+    for (int l = 0; l < 2; ++l) {
+        CohereDecoderLayer ly{};
+        ly.self_norm.assign(128, 1.0f);
+        ly.self_qkv = make_sin_q4(256, 128, float(l) + 0.1f);
+        ly.self_o = make_sin_q4(128, 128, float(l) + 0.2f);
+        ly.self_qn.assign(64, 1.0f);
+        ly.self_kn.assign(64, 1.0f);
+        ly.cross_norm.assign(128, 1.0f);
+        ly.cross_q = make_sin_q4(128, 128, float(l) + 0.3f);
+        ly.cross_kv = make_sin_q4(256, 128, float(l) + 0.4f);
+        ly.cross_o = make_sin_q4(128, 128, float(l) + 0.5f);
+        ly.cross_qn.assign(64, 1.0f);
+        ly.cross_kn.assign(64, 1.0f);
+        ly.ffn_norm.assign(128, 1.0f);
+        ly.ffn_gu = make_sin_q4(512, 128, float(l) + 0.6f);
+        ly.ffn_down = make_sin_q4(128, 256, float(l) + 0.7f);
+        dec.layers.push_back(std::move(ly));
+    }
+
+    check(dec.quantized_weight_bytes() > 0 && double(dec.total_weight_bytes()) <= 1.25 * double(dec.quantized_weight_bytes()),
+          "Q4_b64 CohereDecoder quantized weight accounting");
+    std::vector<float> enc_row(12 * 128);
+    for (size_t i = 0; i < enc_row.size(); ++i)
+        enc_row[i] = 0.2f * std::sin(float(i) * 0.07f);
+    CohereDecoder::Scratch sc1{}, sc4{};
+    const auto w1 = dec.decode(enc_row.data(), 12, 24000, dictate::Language::en, true, 1, sc1);
+    const auto w4 = dec.decode(enc_row.data(), 12, 24000, dictate::Language::en, true, 4, sc4);
+    check(w1.size() == w4.size(), "Q4_b64 CohereDecoder 1-lane and 4-lane word count parity");
+    for (size_t i = 0; i < w1.size(); ++i)
+        check(w1[i].text == w4[i].text && w1[i].start_sample == w4[i].start_sample &&
+                  std::fabs(w1[i].confidence - w4[i].confidence) < 1e-5f,
+              "Q4_b64 CohereDecoder 1-lane and 4-lane exact output parity");
+
+    // Self-speculative draft verification parity under Q4_b64 layers.
+    const std::array<int, 2> draft = {2, 12};
+    CohereDecoder::Scratch sc_draft{};
+    const auto wd =
+        dec.decode(enc_row.data(), 12, 24000, dictate::Language::en, true, 4, sc_draft, draft.data(), draft.size());
+    check(wd.size() == w4.size(), "Q4_b64 speculative draft verification matches greedy word count");
+    for (size_t i = 0; i < wd.size(); ++i)
+        check(wd[i].text == w4[i].text, "Q4_b64 speculative draft verification matches greedy text");
+}
+
 } // namespace
 
 int main() try {
@@ -3060,6 +3152,7 @@ int main() try {
     test_cohere_hotwords_and_replacements();
     test_dequantize_row_and_special_embed();
     test_decoder_memory_amplification_and_zero_alloc_scratch();
+    test_decoder_q4_b64_parity();
     test_decoder_bounds_rep_cjk_nan_and_validation();
     test_dynamic_row_stealing_gemv_parity();
     test_fp16_cross_kv_parity_and_persistent_team_reuse();

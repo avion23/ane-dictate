@@ -233,6 +233,14 @@ const int8_t *SafetensorsFile::take_i8_view(const std::string &name, const std::
     return ptr;
 }
 
+const uint8_t *SafetensorsFile::take_u8_view(const std::string &name, const std::vector<int64_t> &shape) {
+    size_t elems = 0;
+    const auto it = find_checked(name, shape, "U8", sizeof(uint8_t), elems);
+    const uint8_t *ptr = file_->data() + data_offset_ + it->second.begin;
+    entries_.erase(it);
+    return ptr;
+}
+
 const float *SafetensorsFile::take_f32_scale_view(const std::string &name, const std::vector<int64_t> &shape,
                                                   std::vector<float> &owned_fallback) {
     size_t elems = 0;

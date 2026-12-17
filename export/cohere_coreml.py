@@ -60,6 +60,7 @@ from ane_weights.cohere.spec import (  # noqa: E402
     cohere_ane_residual_scale,
     estimate_bundle_footprint_bytes,
     expected_cpu_head_v2_keys,
+    expected_cpu_head_v3_keys,
     plan_runtime_ane_stages,
     qk_subnormal_lift_scale,
     resolve_encoder_op_fp8_scales,
@@ -2304,6 +2305,36 @@ def inspect_compute_plan(mlmodelc_dir: Path) -> dict[str, object]:
     return stats
 
 
+def quantize_matrix4_b64(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-block-64 symmetric Q4 quantization matching `src/asr/int8_gemv.cpp::quantize_matrix4_b64`.
+
+    Returns `(q4_u8 [R, C/2], scale_f16 [R, C/64])` where each 64-weight block packs 32 bytes:
+    low nibble of byte[j] = u4[j] (w[0..31] + 8), high nibble = u4[j+32] (w[32..63] + 8), q in [-7, +7].
+    """
+    arr = np.ascontiguousarray(w, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] % 64 != 0:
+        raise ValueError(f"Matrix4 requires 2D [R, C] with C % 64 == 0, got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Matrix4 input contains non-finite values")
+    rows, cols = arr.shape
+    n_blocks = cols // 64
+    g = arr.reshape(rows, n_blocks, 64)
+    min_peak = np.float32(2.0**-100)
+    peaks = np.max(np.abs(g), axis=2)
+    raw_s = np.where(peaks >= min_peak, peaks / np.float32(7.0), np.float32(0.0)).astype(np.float32)
+    if np.any(raw_s >= np.float32(65520.0)):
+        raise ValueError("Matrix4 block scale overflows FP16")
+    scales_f16 = raw_s.astype(np.float16)
+    scales_eff = scales_f16.astype(np.float32)
+    active = scales_eff > np.float32(0.0)
+    inv = np.where(active, np.float32(1.0) / np.where(active, scales_eff, np.float32(1.0)), np.float32(0.0))
+    q = np.clip(np.rint(g * inv[:, :, None]), -7.0, 7.0).astype(np.int16)
+    q = np.where(active[:, :, None], q, np.int16(0))
+    u4 = (q + np.int16(8)).astype(np.uint8)
+    packed = (u4[:, :, :32] | (u4[:, :, 32:] << np.uint8(4))).reshape(rows, cols // 2)
+    return np.ascontiguousarray(packed), np.ascontiguousarray(scales_f16)
+
+
 def quantize_matrix8_i8(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Per-row symmetric INT8 quantization matching `src/asr/int8_gemv.cpp::quantize_vec` (vcvtnq_s32_f32)."""
     arr = np.ascontiguousarray(w, dtype=np.float32)
@@ -2334,8 +2365,10 @@ def export_cpu_head_and_vocab(
     cfg: CohereConfig,
     out_dir: Path,
     source_meta: Mapping[str, str] | None = None,
+    *,
+    decoder_q4: bool = False,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Writes `cpu_head.safetensors` (v2 Matrix8 I8+F32 + FP32 special embeds) and `cohere_vocab.json`."""
+    """Writes `cpu_head.safetensors` (v2 Matrix8 or v3 Matrix4 layers + Matrix8 lm_head + FP32 special embeds) and `cohere_vocab.json`."""
     from safetensors.numpy import save_file
 
     # 1. Parse tokenizer.json -> cohere_vocab.json and verify control-token vitality BEFORE exporting.
@@ -2383,6 +2416,14 @@ def export_cpu_head_and_vocab(
         cpu_tensors[base + ".q"] = q
         cpu_tensors[base + ".scale"] = sc
 
+    def put_layer_linear(base: str, mat: np.ndarray) -> None:
+        if decoder_q4:
+            q4, s4 = quantize_matrix4_b64(mat)
+            cpu_tensors[base + ".q4"] = q4
+            cpu_tensors[base + ".s4"] = s4
+        else:
+            put_matrix8(base, mat)
+
     # 2. Mel filterbank [128, 257] and Hann window [400] in FP32
     fb = weights["preprocessor.featurizer.fb"].reshape(cfg.mel_bins, -1).astype(np.float32)
     win = weights["preprocessor.featurizer.window"].reshape(-1).astype(np.float32)
@@ -2428,8 +2469,8 @@ def export_cpu_head_and_vocab(
             ],
             axis=0,
         )
-        put_matrix8(op + "self.qkv", qkv)
-        put_matrix8(op + "self.o", weights[lp + "self_attention.o_proj.weight"])
+        put_layer_linear(op + "self.qkv", qkv)
+        put_layer_linear(op + "self.o", weights[lp + "self_attention.o_proj.weight"])
         cpu_tensors[op + "self.qn"] = np.ascontiguousarray(
             weights[lp + "self_attention.q_norm.weight"].astype(np.float32)
         )
@@ -2438,11 +2479,11 @@ def export_cpu_head_and_vocab(
         )
 
         cpu_tensors[op + "cross_norm"] = np.ascontiguousarray(weights[lp + "cross_norm.weight"].astype(np.float32))
-        put_matrix8(op + "cross.q", weights[lp + "cross_attention.q_proj.weight"])
+        put_layer_linear(op + "cross.q", weights[lp + "cross_attention.q_proj.weight"])
         ck = (weights[lp + "cross_attention.k_proj.weight"].astype(np.float64) @ bridge).astype(np.float32)
         cv = (weights[lp + "cross_attention.v_proj.weight"].astype(np.float64) @ bridge).astype(np.float32)
-        put_matrix8(op + "cross.kv", np.concatenate([ck, cv], axis=0))
-        put_matrix8(op + "cross.o", weights[lp + "cross_attention.o_proj.weight"])
+        put_layer_linear(op + "cross.kv", np.concatenate([ck, cv], axis=0))
+        put_layer_linear(op + "cross.o", weights[lp + "cross_attention.o_proj.weight"])
         cpu_tensors[op + "cross.qn"] = np.ascontiguousarray(
             weights[lp + "cross_attention.q_norm.weight"].astype(np.float32)
         )
@@ -2452,16 +2493,17 @@ def export_cpu_head_and_vocab(
 
         cpu_tensors[op + "ffn_norm"] = np.ascontiguousarray(weights[lp + "ffn_norm.weight"].astype(np.float32))
         gu = np.concatenate([weights[lp + "ffn.gate_proj.weight"], weights[lp + "ffn.up_proj.weight"]], axis=0)
-        put_matrix8(op + "ffn.gu", gu)
-        put_matrix8(op + "ffn.down", weights[lp + "ffn.down_proj.weight"])
+        put_layer_linear(op + "ffn.gu", gu)
+        put_layer_linear(op + "ffn.down", weights[lp + "ffn.down_proj.weight"])
 
-    expected_keys = expected_cpu_head_v2_keys(cfg)
+    expected_keys = expected_cpu_head_v3_keys(cfg) if decoder_q4 else expected_cpu_head_v2_keys(cfg)
     actual_keys = frozenset(cpu_tensors.keys())
     if actual_keys != expected_keys:
         extra = sorted(actual_keys - expected_keys)
         missing = sorted(expected_keys - actual_keys)
+        tag = "cpu_head_v3" if decoder_q4 else "cpu_head_v2"
         raise ValueError(
-            f"cpu_head_v2 dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
+            f"{tag} dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
         )
 
     for key, tensor in cpu_tensors.items():
@@ -2470,8 +2512,8 @@ def export_cpu_head_and_vocab(
     head_path = out_dir / "cpu_head.safetensors"
     head_meta: dict[str, str] = {
         "model_family": "cohere_asr_v2",
-        "schema_version": "cohere_cpu_head_v2",
-        "quant_format": "matrix8_i8_f32",
+        "schema_version": "cohere_cpu_head_v3" if decoder_q4 else "cohere_cpu_head_v2",
+        "quant_format": "matrix4_b64_layers_matrix8_lm_head" if decoder_q4 else "matrix8_i8_f32",
         "ane_residual_scale": str(res_scale),
     }
     effective_meta = source_meta if source_meta is not None else getattr(weights, "metadata", None)
@@ -2791,6 +2833,7 @@ def export_cohere_bundle(
     gptq_wk_obc: bool = False,
     gptq_wk_use_col_weights: bool = False,
     gptq_gptaq_alpha: float = 0.15,
+    decoder_q4: bool = False,
     ignore_weight_edit_manifest: bool = False,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
@@ -2841,7 +2884,9 @@ def export_cohere_bundle(
                 pre_existing_heads.append((f"{sub_b}/cpu_head.safetensors", cand_h.read_bytes()))
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    vocab_payload, vitality = export_cpu_head_and_vocab(model_dir, weights, cfg, out_dir, source_meta=meta)
+    vocab_payload, vitality = export_cpu_head_and_vocab(
+        model_dir, weights, cfg, out_dir, source_meta=meta, decoder_q4=decoder_q4
+    )
     reconcile_report: dict[str, object] = {
         "reconciled": False,
         "source": "derived_checkpoint" if DERIVED_META_KEY in meta else "stock",
@@ -3118,6 +3163,11 @@ def main() -> None:
     ap.add_argument("--precision", choices=("q4", "q8"), default="q4")
     ap.add_argument("--buckets", default="112", help="Comma-separated frame capacities (e.g. '112' or '32,112')")
     ap.add_argument(
+        "--decoder-q4",
+        action="store_true",
+        help="Quantize decoder layer projections to block-64 Q4 (Matrix4, -39%% cpu_head size), keeping lm_head Q8",
+    )
+    ap.add_argument(
         "--gptq-w4",
         action="store_true",
         help="Opt-in Sigma_X-GPTQ W4 quantization for W4_LUT body ops using activation Hessian calibration",
@@ -3250,6 +3300,7 @@ def main() -> None:
         gptq_multi_condition=not args.no_gptq_multi_condition,
         gptq_split_qkv_fisher=not args.no_gptq_split_qkv,
         gptq_gptaq_alpha=args.gptq_gptaq_alpha,
+        decoder_q4=args.decoder_q4,
     )
 
 

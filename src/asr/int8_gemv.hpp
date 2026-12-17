@@ -1,4 +1,5 @@
 #pragma once
+#include <arm_neon.h>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -73,6 +74,43 @@ void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, f
 void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t lanes = 1);
 void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes = 1);
 
+// Per-block-64 symmetric 4-bit matrix [rows][cols] (cols % 64 == 0, cols <= max_k).
+// Each 64-weight block packs 32 bytes: low nibble of byte[j] = u4[j] (w[0..31] + 8), high nibble = u4[j+32] (w[32..63]
+// + 8), where q in [-7, +7] -> u4 in [1, 15]. Scales are [rows][cols / 64] IEEE binary16.
+// Enables zero-vsub on-the-fly NEON nibble unpack directly into vdotq_s32: dot(u4 - 8, x) = dot(u4, x) - 8 * sum(x).
+inline constexpr size_t q4_block_size = 64;
+static_assert(q4_block_size == act_block_size);
+
+struct Matrix4 {
+    std::vector<uint8_t> w;       // [rows * (cols / 2)]
+    std::vector<float16_t> scale; // [rows * (cols / 64)]
+    std::vector<float> bias;      // optional [rows]
+    size_t rows = 0, cols = 0;
+};
+
+struct Matrix4View {
+    const uint8_t *w = nullptr;
+    const float16_t *scale = nullptr;
+    const float *bias = nullptr;
+    size_t rows = 0, cols = 0;
+
+    constexpr Matrix4View() noexcept = default;
+    constexpr Matrix4View(const uint8_t *w_, const float16_t *scale_, const float *bias_, size_t rows_,
+                          size_t cols_) noexcept
+        : w(w_), scale(scale_), bias(bias_), rows(rows_), cols(cols_) {}
+    Matrix4View(const Matrix4 &m) noexcept
+        : w(m.w.data()), scale(m.scale.data()), bias(m.bias.empty() ? nullptr : m.bias.data()), rows(m.rows),
+          cols(m.cols) {}
+};
+
+// Quantizes row-major float32 w[rows][cols] into block-64 symmetric Q4 (cols > 0, cols % 64 == 0, cols <= max_k).
+Matrix4 quantize_matrix4_b64(const float *w, const float *bias, size_t rows, size_t cols);
+
+// Block-64 activation-scaled Matrix4 GEMV/GEMM with on-the-fly NEON nibble unpack into SDOT and deterministic FP32
+// block-64 accumulation (gemv4_b64 and gemm4_b64 agree bit-for-bit across single-token and batched passes).
+void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y, size_t lanes = 1);
+void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes = 1);
+
 // Interactive worker lane count clamped to [1, 8] (engages both P-core L2 clusters on 8P+ M-series Pro/Max/Ultra,
 // or P+E cores with dynamic stealing on 2P+4E iPhone chips).
 size_t perf_lanes();
@@ -101,6 +139,8 @@ class LaneTeam {
     void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y);
     void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y);
     void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y);
+    void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y);
+    void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y);
 
   private:
     static constexpr uint64_t kPhaseMask = 3ull;

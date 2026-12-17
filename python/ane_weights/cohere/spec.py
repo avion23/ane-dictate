@@ -498,6 +498,20 @@ def expected_cpu_head_v2_keys(cfg: CohereConfig) -> frozenset[str]:
     return frozenset(keys)
 
 
+def expected_cpu_head_v3_keys(cfg: CohereConfig) -> frozenset[str]:
+    """Exact tensor allowlist for v3 Q4_b64 decoder layers + Matrix8 lm_head (`cpu_head.safetensors`)."""
+    v2 = expected_cpu_head_v2_keys(cfg)
+    out: set[str] = set()
+    for k in v2:
+        if k.startswith("dec.") and not k.startswith("dec.lm_head.") and k.endswith(".q"):
+            out.add(k[:-2] + ".q4")
+        elif k.startswith("dec.") and not k.startswith("dec.lm_head.") and k.endswith(".scale"):
+            out.add(k[:-6] + ".s4")
+        else:
+            out.add(k)
+    return frozenset(out)
+
+
 def resolve_encoder_op_fp8_scales(
     cfg: CohereConfig,
     fp8_scales: Mapping[str, float],

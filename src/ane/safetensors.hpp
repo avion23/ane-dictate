@@ -83,6 +83,7 @@ class SafetensorsFile {
 
     // Zero-copy views into mapped_file() when aligned (populating owned_fallback and returning nullptr if unaligned).
     const int8_t *take_i8_view(const std::string &name, const std::vector<int64_t> &shape);
+    const uint8_t *take_u8_view(const std::string &name, const std::vector<int64_t> &shape);
     const float *take_f32_scale_view(const std::string &name, const std::vector<int64_t> &shape,
                                      std::vector<float> &owned_fallback);
     const float16_t *take_f16_view(const std::string &name, const std::vector<int64_t> &shape,

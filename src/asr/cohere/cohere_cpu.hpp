@@ -55,6 +55,87 @@ struct CohereMatrix8 {
     }
 };
 
+// Per-block-64 symmetric 4-bit matrix [rows][cols] supporting both zero-copy mmap views (owned_w empty, w_ptr into
+// MappedFile) and heap-owned matrices. Scales are IEEE binary16 [rows][cols / 64].
+struct CohereMatrix4 {
+    std::vector<uint8_t> owned_w;
+    const uint8_t *w_ptr = nullptr;
+    std::vector<float16_t> scale;
+    const float16_t *scale_ptr = nullptr;
+    std::vector<float> bias;
+    size_t rows = 0, cols = 0;
+
+    CohereMatrix4() = default;
+    CohereMatrix4(simd::Matrix4 m)
+        : owned_w(std::move(m.w)), w_ptr(nullptr), scale(std::move(m.scale)), scale_ptr(nullptr),
+          bias(std::move(m.bias)), rows(m.rows), cols(m.cols) {}
+    CohereMatrix4 &operator=(simd::Matrix4 m) {
+        owned_w = std::move(m.w);
+        w_ptr = nullptr;
+        scale = std::move(m.scale);
+        scale_ptr = nullptr;
+        bias = std::move(m.bias);
+        rows = m.rows;
+        cols = m.cols;
+        return *this;
+    }
+
+    const uint8_t *weights() const noexcept { return owned_w.empty() ? w_ptr : owned_w.data(); }
+    const float16_t *scales() const noexcept { return scale.empty() ? scale_ptr : scale.data(); }
+    bool is_mapped_weights() const noexcept { return owned_w.empty() && w_ptr != nullptr; }
+    simd::Matrix4View view() const noexcept {
+        return simd::Matrix4View(weights(), scales(), bias.empty() ? nullptr : bias.data(), rows, cols);
+    }
+};
+
+// Exhaustive tagged linear weight matrix (I8 per-row or Q4 block-64) with zero virtual dispatch.
+struct CohereLinear {
+    enum class Kind : uint8_t { i8, q4 };
+    Kind kind = Kind::i8;
+    CohereMatrix8 m8;
+    CohereMatrix4 m4;
+
+    CohereLinear() = default;
+    CohereLinear(CohereMatrix8 m) : kind(Kind::i8), m8(std::move(m)) {}
+    CohereLinear(simd::Matrix8 m) : kind(Kind::i8), m8(std::move(m)) {}
+    CohereLinear(CohereMatrix4 m) : kind(Kind::q4), m4(std::move(m)) {}
+    CohereLinear(simd::Matrix4 m) : kind(Kind::q4), m4(std::move(m)) {}
+
+    CohereLinear &operator=(CohereMatrix8 m) {
+        kind = Kind::i8;
+        m8 = std::move(m);
+        m4 = CohereMatrix4{};
+        return *this;
+    }
+    CohereLinear &operator=(simd::Matrix8 m) {
+        kind = Kind::i8;
+        m8 = std::move(m);
+        m4 = CohereMatrix4{};
+        return *this;
+    }
+    CohereLinear &operator=(CohereMatrix4 m) {
+        kind = Kind::q4;
+        m4 = std::move(m);
+        m8 = CohereMatrix8{};
+        return *this;
+    }
+    CohereLinear &operator=(simd::Matrix4 m) {
+        kind = Kind::q4;
+        m4 = std::move(m);
+        m8 = CohereMatrix8{};
+        return *this;
+    }
+
+    bool is_mapped_weights() const noexcept {
+        switch (kind) {
+        case Kind::i8:
+            return m8.is_mapped_weights();
+        case Kind::q4:
+            return m4.is_mapped_weights();
+        }
+    }
+};
+
 // Fast vectorized NEON SiLU activation: x / (1 + exp(-x)) with < 2e-6 max error across finite inputs, NaN-preserving.
 void silu_fast_inplace(float *buf, size_t len);
 
@@ -351,21 +432,21 @@ struct CohereSubsampling {
 
 struct CohereDecoderLayer {
     std::vector<float> self_norm; // [dec_hidden]
-    CohereMatrix8 self_qkv;       // [(q_heads + 2 * kv_heads) * head_dim, dec_hidden]
-    CohereMatrix8 self_o;         // [dec_hidden, q_heads * head_dim]
+    CohereLinear self_qkv;        // [(q_heads + 2 * kv_heads) * head_dim, dec_hidden]
+    CohereLinear self_o;          // [dec_hidden, q_heads * head_dim]
     std::vector<float> self_qn;   // [head_dim]
     std::vector<float> self_kn;   // [head_dim]
 
     std::vector<float> cross_norm; // [dec_hidden]
-    CohereMatrix8 cross_q;         // [q_heads * head_dim, dec_hidden]
-    CohereMatrix8 cross_kv;        // [2 * q_heads * head_dim, enc_hidden] (absorbs encoder_bridge)
-    CohereMatrix8 cross_o;         // [dec_hidden, q_heads * head_dim]
+    CohereLinear cross_q;          // [q_heads * head_dim, dec_hidden]
+    CohereLinear cross_kv;         // [2 * q_heads * head_dim, enc_hidden] (absorbs encoder_bridge)
+    CohereLinear cross_o;          // [dec_hidden, q_heads * head_dim]
     std::vector<float> cross_qn;   // [head_dim]
     std::vector<float> cross_kn;   // [head_dim]
 
     std::vector<float> ffn_norm; // [dec_hidden]
-    CohereMatrix8 ffn_gu;        // [2 * dec_ffn, dec_hidden]
-    CohereMatrix8 ffn_down;      // [dec_hidden, dec_ffn]
+    CohereLinear ffn_gu;         // [2 * dec_ffn, dec_hidden]
+    CohereLinear ffn_down;       // [dec_hidden, dec_ffn]
 };
 
 class CohereDecoder {

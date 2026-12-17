@@ -406,12 +406,101 @@ void verify_b64_exactness_and_outlier_isolation() {
     }
     check(mse_b64 * 15.0 < mse_full, "block-64 activation quantization isolates channel spike (>15x lower MSE)");
 }
+void verify_q4_b64_exactness() {
+    // Bit-for-bit parity between gemv4_b64, LaneTeam::gemv4_b64, gemm4_b64, LaneTeam::gemm4_b64, and scalar FP32
+    // block-64 reference across multiple shapes, row remainders, bias on/off, and zero-scale batch items.
+    for (const size_t cols : {size_t(64), size_t(128), size_t(1024), size_t(1280)}) {
+        const size_t n_blk = cols / dictate::simd::q4_block_size;
+        for (const size_t rows : {size_t(5), size_t(67)}) {
+            for (const bool with_bias : {false, true}) {
+                std::vector<float> wf(rows * cols);
+                std::vector<float> bf(rows, 0.f);
+                for (size_t r = 0; r < rows; ++r) {
+                    if (with_bias)
+                        bf[r] = float(int(r % 5) - 2) * 0.375f;
+                    for (size_t c = 0; c < cols; ++c)
+                        wf[r * cols + c] = std::sin(float((r + 1) * 11 + c * 5) * 0.19f);
+                }
+                // Include an all-zero block to verify zero-scale Q4 handling.
+                std::fill_n(wf.data(), 64, 0.f);
+                const auto m = dictate::simd::quantize_matrix4_b64(wf.data(), with_bias ? bf.data() : nullptr, rows, cols);
+
+                constexpr size_t batch = 9;
+                std::vector<float> xf(batch * cols, 0.f);
+                std::vector<int8_t> xq(batch * cols, 0);
+                std::vector<float> xs(batch * n_blk, 0.f);
+                for (size_t b = 0; b < batch; ++b) {
+                    if (b == 3)
+                        continue; // all-zero item inside batch
+                    for (size_t c = 0; c < cols; ++c)
+                        xf[b * cols + c] = std::cos(float((b + 1) * 17 + c * 9) * 0.11f);
+                    (void)dictate::simd::quantize_vec_b64(xf.data() + b * cols, xq.data() + b * cols,
+                                                          xs.data() + b * n_blk, cols);
+                }
+
+                std::vector<float> yg(batch * rows, -999.f), ytg(batch * rows, -999.f);
+                dictate::simd::gemm4_b64(m, xq.data(), xs.data(), batch, yg.data(), 4);
+                dictate::simd::LaneTeam team(4);
+                team.gemm4_b64(m, xq.data(), xs.data(), batch, ytg.data());
+
+                std::vector<float> yv(rows, -999.f), ytv(rows, -999.f);
+                const size_t stride = cols >> 1;
+                for (size_t b = 0; b < batch; ++b) {
+                    dictate::simd::gemv4_b64(m, xq.data() + b * cols, xs.data() + b * n_blk, yv.data(), 4);
+                    team.gemv4_b64(m, xq.data() + b * cols, xs.data() + b * n_blk, ytv.data());
+                    for (size_t r = 0; r < rows; ++r) {
+                        float acc = 0.f;
+                        for (size_t blk = 0; blk < n_blk; ++blk) {
+                            const uint8_t *bp = m.w.data() + r * stride + blk * 32u;
+                            int32_t s = 0;
+                            for (size_t j = 0; j < 32u; ++j) {
+                                const int q_lo = int(bp[j] & 0x0Fu) - 8;
+                                const int q_hi = int(bp[j] >> 4u) - 8;
+                                s += q_lo * int32_t(xq[b * cols + blk * 64u + j]);
+                                s += q_hi * int32_t(xq[b * cols + blk * 64u + 32u + j]);
+                            }
+                            const float eff_s = float(m.scale[r * n_blk + blk]) * xs[b * n_blk + blk];
+                            acc = std::fma(float(s), eff_s, acc);
+                        }
+                        const float expected = with_bias ? (m.bias[r] + acc) : acc;
+                        check(yv[r] == expected, "gemv4_b64 matches scalar reference bit-for-bit");
+                        check(ytv[r] == expected, "LaneTeam::gemv4_b64 matches scalar reference bit-for-bit");
+                        check(yg[b * rows + r] == expected, "gemm4_b64 matches gemv4_b64 bit-for-bit");
+                        check(ytg[b * rows + r] == expected, "LaneTeam::gemm4_b64 matches gemv4_b64 bit-for-bit");
+                    }
+                }
+            }
+        }
+    }
+
+    // Reject invalid K (not multiple of 64) and non-finite weights loudly.
+    std::array<float, 64> bad{};
+    bad.fill(1.f);
+    for (const size_t bad_k : {size_t(0), size_t(16), size_t(32), size_t(48)}) {
+        bool threw = false;
+        try {
+            (void)dictate::simd::quantize_matrix4_b64(bad.data(), nullptr, 1, bad_k);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        check(threw, "quantize_matrix4_b64 rejects K not multiple of 64");
+    }
+    bad[5] = std::numeric_limits<float>::quiet_NaN();
+    bool threw_nan = false;
+    try {
+        (void)dictate::simd::quantize_matrix4_b64(bad.data(), nullptr, 1, 64);
+    } catch (const std::invalid_argument &) {
+        threw_nan = true;
+    }
+    check(threw_nan, "quantize_matrix4_b64 rejects NaN weights");
+}
 } // namespace
 
 int main() {
     check(dictate::simd::perf_lanes() >= 1 && dictate::simd::perf_lanes() <= dictate::simd::LaneTeam::max_team_lanes,
           "perf_lanes bounds");
     verify_b64_exactness_and_outlier_isolation();
+    verify_q4_b64_exactness();
     verify_k_contract_and_canary();
     verify_nonfinite_rejection();
     verify_wide_scale_product();
