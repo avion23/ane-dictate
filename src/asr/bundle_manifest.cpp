@@ -344,12 +344,14 @@ class ManifestJsonParser {
             throw std::runtime_error("bundle_manifest.json: missing Cohere vocab_file in 'files'");
         if (manifest.stages >= 2) {
             for (size_t s = 0; s < manifest.stages; ++s) {
-                if (!has_encoder_payload("encoder_s" + std::to_string(s) + "_t112.mlmodelc/")) {
+                const std::string p_t112 = "encoder_s" + std::to_string(s) + "_t112.mlmodelc/";
+                const std::string p_mf = "encoder_s" + std::to_string(s) + ".mlmodelc/";
+                if (!has_encoder_payload(p_t112) && !has_encoder_payload(p_mf)) {
                     throw std::runtime_error("bundle_manifest.json: missing staged encoder payload for stage " +
                                              std::to_string(s));
                 }
             }
-        } else if (!has_encoder_payload("encoder_t112.mlmodelc/")) {
+        } else if (!has_encoder_payload("encoder_t112.mlmodelc/") && !has_encoder_payload("encoder.mlmodelc/")) {
             throw std::runtime_error("bundle_manifest.json: missing single-stage encoder_t112.mlmodelc payload");
         }
 

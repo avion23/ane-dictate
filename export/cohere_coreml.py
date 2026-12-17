@@ -3062,8 +3062,10 @@ def export_cohere_bundle(
 
     n_fp16_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.FP16)
     n_q8_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.Q8_CHANNEL)
+    cpu_head_schema = "cohere_cpu_head_v3" if decoder_q4 else "cohere_cpu_head_v2"
+    cpu_head_label = "v3 Matrix4+Matrix8" if decoder_q4 else "v2 Matrix8"
     print(
-        f"[cohere_coreml] cpu_head.safetensors (v2 Matrix8): {cpu_head_bytes / (1024 * 1024):.1f} MiB | "
+        f"[cohere_coreml] cpu_head.safetensors ({cpu_head_label}): {cpu_head_bytes / (1024 * 1024):.1f} MiB | "
         f"fp8_scales={len(fp8_scales)} | res_scale={cohere_ane_residual_scale(cfg)} | "
         f"protected ops: FP16={n_fp16_ops}, Q8={n_q8_ops}",
         flush=True,
@@ -3071,7 +3073,9 @@ def export_cohere_bundle(
 
     report: dict[str, object] = {
         "model_type": "cohere_asr_v2",
-        "cpu_head_schema": "cohere_cpu_head_v2",
+        "cpu_head_schema": cpu_head_schema,
+        "decoder_q4": bool(decoder_q4),
+        "multifunction": bool(multifunction and len(buckets) >= 2),
         "cpu_head_bytes": cpu_head_bytes,
         "cpu_head_reconciliation": reconcile_report,
         "ane_residual_scale": cohere_ane_residual_scale(cfg),

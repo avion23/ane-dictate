@@ -1779,3 +1779,344 @@ def test_cohere_pipeline_fail_closed_promotion_standalone_quality_and_vocab_gate
     voc_path.write_text(json.dumps(v_sp_byte), encoding="utf-8")
     with pytest.raises(ValueError, match="must not be in special_ids"):
         verify_cohere_bundle(b_voc, verify_sha256=False)
+
+
+def test_verify_cohere_bundle_v3_matrix4_and_multifunction(tmp_path: Path) -> None:
+    """Verifies cohere_cpu_head_v3 (Q4_b64) + MultiFunction MIL/manifest audit and fail-closed guards."""
+    from ane_weights.cohere.hf_bundle import verify_cohere_bundle_manifest, write_cohere_bundle_manifest
+    from ane_weights.cohere.spec import PW2_DOWN_GAUGE, SWIGLU_DOWN_GAUGE
+    from ane_weights.mil_audit import audit_coreml_bundle_mil
+
+    # 1. Start from a valid v2 dual-bucket bundle with dec_hidden=64 / enc_hidden=64 (divisible by 64 for Q4_b64).
+    root = tmp_path / "mf_v3"
+    bundle = root / "coreml_q4"
+    bundle.mkdir(parents=True)
+    cfg = CohereConfig(
+        enc_hidden=64,
+        enc_layers=2,
+        enc_heads=4,
+        enc_ffn=128,
+        conv_kernel=5,
+        subsampling_factor=8,
+        subsampling_channels=16,
+        mel_bins=16,
+        dec_vocab=64,
+        dec_hidden=64,
+        dec_layers=1,
+        dec_q_heads=4,
+        dec_kv_heads=2,
+        dec_head_dim=16,
+        dec_ffn=128,
+        ctc_layer=1,
+        ctc_vocab=32,
+        wb_layer=1,
+        wb_hidden=16,
+        wb_kernel=3,
+        wb_dilations=(1,),
+    )
+    control_tokens = [
+        "\u2581",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *[f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)],
+    ]
+    pieces = [f"tok{i}" for i in range(cfg.dec_vocab)]
+    control_ids: dict[str, int] = {}
+    for idx, tok in enumerate(control_tokens):
+        pieces[idx] = tok
+        control_ids[tok] = idx
+    pieces[cfg.dec_vocab - 2] = "<|spltoken0|>"
+    pieces[cfg.dec_vocab - 1] = "<|spltoken1|>"
+    special_ids = sorted(i for i, p in enumerate(pieces) if p.startswith("<|"))
+    (bundle / "cohere_vocab.json").write_text(
+        json.dumps(
+            {
+                "model_type": "cohere_asr_v2",
+                "enc_layers": cfg.enc_layers,
+                "enc_hidden": cfg.enc_hidden,
+                "enc_heads": cfg.enc_heads,
+                "enc_ffn": cfg.enc_ffn,
+                "dec_vocab": cfg.dec_vocab,
+                "dec_hidden": cfg.dec_hidden,
+                "dec_layers": cfg.dec_layers,
+                "dec_q_heads": cfg.dec_q_heads,
+                "dec_kv_heads": cfg.dec_kv_heads,
+                "dec_head_dim": cfg.dec_head_dim,
+                "dec_ffn": cfg.dec_ffn,
+                "eos_id": control_ids["<|endoftext|>"],
+                "nospeech_id": control_ids["<|nospeech|>"],
+                "control_ids": control_ids,
+                "special_ids": special_ids,
+                "pieces": pieces,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    rng = np.random.default_rng(7)
+    emb = rng.normal(0.0, 1.0, (cfg.dec_vocab, cfg.dec_hidden)).astype(np.float32)
+    emb[cfg.dec_vocab - 2] = np.linspace(1.0, 2.0, cfg.dec_hidden, dtype=np.float32)
+    emb[cfg.dec_vocab - 1] = np.linspace(1.0, 2.0, cfg.dec_hidden, dtype=np.float32)
+
+    def quant_q4(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        r, c = mat.shape
+        g = mat.reshape(r, c // 64, 64)
+        sc = (np.max(np.abs(g), axis=2) / 7.0).astype(np.float16)
+        sf = sc.astype(np.float32)
+        q = np.where(sf[:, :, None] > 0, np.clip(np.rint(g / np.maximum(sf[:, :, None], 1e-12)), -7, 7), 0)
+        u4 = (q.astype(np.int16) + 8).astype(np.uint8)
+        return np.ascontiguousarray((u4[:, :, :32] | (u4[:, :, 32:] << 4)).reshape(r, c // 2)), np.ascontiguousarray(sc)
+
+    lm_q, lm_sc = _quantize_matrix8(emb)
+    override_ids = sorted({control_ids[tok] for tok in COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS})
+    cpu_tensors: dict[str, np.ndarray] = {
+        "mel.filters": np.ones((16, 17), dtype=np.float32),
+        "mel.window": np.ones((32,), dtype=np.float32),
+        "sub.conv0.w": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "sub.conv0.b": np.zeros((16,), dtype=np.float32),
+        "sub.dw1.w": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "sub.dw1.b": np.zeros((16,), dtype=np.float32),
+        "sub.pw1.w": np.ones((16, 16), dtype=np.float16),
+        "sub.pw1.b": np.zeros((16,), dtype=np.float32),
+        "sub.dw2.w": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "sub.dw2.b": np.zeros((16,), dtype=np.float32),
+        "sub.pw2.w": np.ones((16, 16), dtype=np.float16),
+        "sub.pw2.b": np.zeros((16,), dtype=np.float32),
+        "sub.out.w": np.ones((64, 64), dtype=np.float16),
+        "sub.out.b": np.zeros((64,), dtype=np.float32),
+        "dec.final_norm": np.ones((64,), dtype=np.float32),
+        "dec.lm_head.q": lm_q,
+        "dec.lm_head.scale": lm_sc,
+        "dec.embed_special.ids": np.ascontiguousarray(np.array(override_ids, dtype=np.uint16)),
+        "dec.embed_special.vecs": np.ascontiguousarray(emb[override_ids].astype(np.float32)),
+        "dec.0.self_norm": np.ones((64,), dtype=np.float32),
+        "dec.0.self.qn": np.ones((16,), dtype=np.float32),
+        "dec.0.self.kn": np.ones((16,), dtype=np.float32),
+        "dec.0.cross_norm": np.ones((64,), dtype=np.float32),
+        "dec.0.cross.qn": np.ones((16,), dtype=np.float32),
+        "dec.0.cross.kn": np.ones((16,), dtype=np.float32),
+        "dec.0.ffn_norm": np.ones((64,), dtype=np.float32),
+    }
+    for name, shape in (
+        ("dec.0.self.qkv", (128, 64)),
+        ("dec.0.self.o", (64, 64)),
+        ("dec.0.cross.q", (64, 64)),
+        ("dec.0.cross.kv", (128, 64)),
+        ("dec.0.cross.o", (64, 64)),
+        ("dec.0.ffn.gu", (256, 64)),
+        ("dec.0.ffn.down", (64, 128)),
+    ):
+        q4, s4 = quant_q4(rng.normal(0.0, 0.1, shape).astype(np.float32))
+        cpu_tensors[name + ".q4"] = q4
+        cpu_tensors[name + ".s4"] = s4
+
+    res_scale = cohere_ane_residual_scale(cfg)
+    v3_meta = {
+        "model_family": "cohere_asr_v2",
+        "schema_version": "cohere_cpu_head_v3",
+        "quant_format": "matrix4_b64_u8_f16_lm8",
+        "ane_residual_scale": str(res_scale),
+    }
+    save_file(cpu_tensors, str(bundle / "cpu_head.safetensors"), metadata=v3_meta)
+
+    fp8_tensors = {
+        f"{l_idx}.{base}": np.array([12.0], dtype=np.float32)
+        for l_idx in range(cfg.enc_layers)
+        for base in (
+            "feed_forward1.gate_proj",
+            "feed_forward1.up_proj",
+            "feed_forward1.down_proj",
+            "self_attn.qkv_proj",
+            "self_attn.o_proj",
+            "conv.pointwise_conv1",
+            "conv.pointwise_conv2",
+            "feed_forward2.gate_proj",
+            "feed_forward2.up_proj",
+            "feed_forward2.down_proj",
+        )
+    }
+    save_file(fp8_tensors, str(root / "fp8_scales.safetensors"))
+
+    # 2. Build one shared-weight MultiFunction `encoder.mlmodelc` exposing `func t32` and `func t112`.
+    enc_dir = bundle / "encoder.mlmodelc"
+    (enc_dir / "weights").mkdir(parents=True)
+    (enc_dir / "coremldata.bin").write_bytes(b"coreml")
+    (enc_dir / "metadata.json").write_text("{}", encoding="utf-8")
+    _, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, res_scale)
+    eps_hex = float(np.float16(max(lifted_eps, 9.536743e-7))).hex()
+    blob_bytes, offs = _build_milblob_v2(
+        [
+            (1, np.ones((1, 64, 1, 1), dtype=np.float16).tobytes(), 0),
+            (11, np.zeros((64 * 64 // 2,), dtype=np.uint8).tobytes(), 0),
+            (1, np.ones((1, 2, 1, 1, 16, 1), dtype=np.float16).tobytes(), 0),
+            (1, np.ones((64, 1, 1, 5), dtype=np.float16).tobytes(), 0),
+        ]
+    )
+    (enc_dir / "weights" / "weight.bin").write_bytes(blob_bytes)
+    bf = "@model_path/weights/weight.bin"
+    inv_swiglu_hex = float(np.float16(1.0 / SWIGLU_DOWN_GAUGE)).hex()
+    inv_pw2_hex = float(np.float16(1.0 / PW2_DOWN_GAUGE)).hex()
+    mil_lines = ["program(1.3)", "{"]
+    for cap in (32, 112):
+        mil_lines.append(
+            f"    func t{cap}<ios18>(tensor<fp16, [1, 1, 1, {cap}]> attn_mask, "
+            f"tensor<fp16, [1, 1, 1, {cap}]> valid_mask, tensor<fp16, [1, 64, 1, {cap}]> x) {{"
+        )
+
+        def emit_norm(prefix: str, in_var: str, t_cap: int = cap) -> None:
+            mil_lines.extend(
+                [
+                    (
+                        f"        tensor<fp16, [1, 64, 1, {t_cap}]> {prefix}_x2 = "
+                        f'mul(x={in_var}, y={in_var})[name=string("{prefix}_x2")];'
+                    ),
+                    f'        fp16 {prefix}_eps_c = const()[name=string("{prefix}_eps_c"), val=fp16({eps_hex})];',
+                    (
+                        f"        tensor<fp16, [1, 1, 1, {t_cap}]> {prefix}_eps = "
+                        f'add(x={prefix}_x2, y={prefix}_eps_c)[name=string("{prefix}_eps")];'
+                    ),
+                    (
+                        f"        tensor<fp16, [1, 64, 1, 1]> {prefix}_g = "
+                        f'const()[name=string("{prefix}_g"), val=tensor<fp16, [1, 64, 1, 1]>'
+                        f'(BLOBFILE(path=string("{bf}"), offset=uint64({offs[0]})))];'
+                    ),
+                    (
+                        f"        tensor<fp16, [1, 64, 1, {t_cap}]> {prefix}_out = "
+                        f'mul(x={in_var}, y={prefix}_g)[name=string("{prefix}_out")];'
+                    ),
+                ]
+            )
+
+        cur = "x"
+        for l_idx in range(cfg.enc_layers):
+            for site in ("n1", "na", "nc", "n2"):
+                emit_norm(f"l{l_idx}_{site}", cur)
+            for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES:
+                op = f"l{l_idx}_{suffix}"
+                in_x = cur
+                if suffix in ("ff1_down", "ff2_down"):
+                    ff_tag = suffix.split("_", 1)[0]
+                    mil_lines.extend(
+                        [
+                            (
+                                f"        fp16 l{l_idx}_{ff_tag}_ug_c = "
+                                f'const()[name=string("l{l_idx}_{ff_tag}_ug_c"), val=fp16({inv_swiglu_hex})];'
+                            ),
+                            (
+                                f"        tensor<fp16, [1, 64, 1, {cap}]> l{l_idx}_{ff_tag}_u_gauge = "
+                                f"mul(x={cur}, y=l{l_idx}_{ff_tag}_ug_c)"
+                                f'[name=string("l{l_idx}_{ff_tag}_u_gauge")];'
+                            ),
+                            (
+                                f"        tensor<fp16, [1, 64, 1, {cap}]> l{l_idx}_{ff_tag}_mid = "
+                                f"mul(x=l{l_idx}_{ff_tag}_u_gauge, y={cur})"
+                                f'[name=string("l{l_idx}_{ff_tag}_mid")];'
+                            ),
+                        ]
+                    )
+                    in_x = f"l{l_idx}_{ff_tag}_mid"
+                elif suffix == "pw2":
+                    mil_lines.extend(
+                        [
+                            (
+                                f"        tensor<fp16, [64, 1, 1, 5]> l{l_idx}_dw_w = "
+                                f'const()[name=string("l{l_idx}_dw_w"), val=tensor<fp16, [64, 1, 1, 5]>'
+                                f'(BLOBFILE(path=string("{bf}"), offset=uint64({offs[3]})))];'
+                            ),
+                            (
+                                f"        tensor<fp16, [1, 64, 1, {cap}]> l{l_idx}_dw = "
+                                f'conv(weight=l{l_idx}_dw_w, x={cur})[name=string("l{l_idx}_dw")];'
+                            ),
+                            (
+                                f"        tensor<fp16, [1, 64, 1, {cap}]> l{l_idx}_pw2_silu = "
+                                f'silu(x=l{l_idx}_dw)[name=string("l{l_idx}_pw2_silu")];'
+                            ),
+                            (
+                                f"        fp16 l{l_idx}_pw2_gc = "
+                                f'const()[name=string("l{l_idx}_pw2_gc"), val=fp16({inv_pw2_hex})];'
+                            ),
+                            (
+                                f"        tensor<fp16, [1, 64, 1, {cap}]> l{l_idx}_pw2_gauge = "
+                                f"mul(x=l{l_idx}_pw2_silu, y=l{l_idx}_pw2_gc)"
+                                f'[name=string("l{l_idx}_pw2_gauge")];'
+                            ),
+                        ]
+                    )
+                    in_x = f"l{l_idx}_pw2_gauge"
+                mil_lines.extend(
+                    [
+                        (
+                            f"        tensor<fp16, [64, 64, 1, 1]> {op}_w = constexpr_lut_to_dense("
+                            f"indices=tensor<uint4, [64, 64, 1, 1]>"
+                            f'(BLOBFILE(path=string("{bf}"), offset=uint64({offs[1]}))), '
+                            f"lut=tensor<fp16, [1, 2, 1, 1, 16, 1]>"
+                            f'(BLOBFILE(path=string("{bf}"), offset=uint64({offs[2]}))))'
+                            f'[name=string("{op}_w")];'
+                        ),
+                        (
+                            f"        tensor<fp16, [1, 64, 1, {cap}]> {op} = "
+                            f'conv(weight={op}_w, x={in_x})[name=string("{op}")];'
+                        ),
+                    ]
+                )
+            mil_lines.extend(
+                [
+                    (
+                        f"        tensor<fp16, [1, 4, {cap}, {cap}]> l{l_idx}_scores = "
+                        f'add(x={cur}, y=attn_mask)[name=string("l{l_idx}_scores")];'
+                    ),
+                    (
+                        f"        tensor<fp16, [1, 4, {cap}, {cap}]> l{l_idx}_probs = "
+                        f'softmax(x=l{l_idx}_scores)[name=string("l{l_idx}_probs")];'
+                    ),
+                ]
+            )
+        emit_norm("enc_final_norm", cur)
+        mil_lines.append(
+            f"        tensor<fp16, [1, 64, 1, {cap}]> enc_final_masked = "
+            f'mul(x=enc_final_norm_out, y=valid_mask)[name=string("enc_final_masked")];'
+        )
+        mil_lines.append("    } -> (enc_final_masked);")
+    mil_lines.append("}")
+    (enc_dir / "model.mil").write_text("\n".join(mil_lines) + "\n", encoding="utf-8")
+
+    man = write_cohere_bundle_manifest(bundle, precision="q4")
+    assert man["encoder_layout"] == "dual_bucket" and man["stages"] == 1 and man["buckets"] == [32, 112]
+    verify_cohere_bundle_manifest(bundle, expected_precision="q4")
+    mil_rep = audit_coreml_bundle_mil(bundle)
+    assert mil_rep["models_audited"] == ["encoder.mlmodelc"]
+
+    rep = verify_cohere_bundle(bundle, verify_sha256=True)
+    assert rep["passed"] is True
+    assert rep["buckets"] == [32, 112]
+    assert rep["cpu_head"]["schema_version"] == "cohere_cpu_head_v3"
+    assert rep["cpu_head"]["matrix4_count"] == 7
+    assert rep["cpu_head"]["matrix8_count"] == 1
+    assert set(rep["stages"]) == {"encoder.mlmodelc[t32]", "encoder.mlmodelc[t112]"}
+
+    # 3. Fail-closed Q4_b64 invariants: forbidden nibble 0 (-8) and negative scale must fail.
+    bad_q4 = dict(cpu_tensors)
+    bad_q4["dec.0.self.o.q4"] = bad_q4["dec.0.self.o.q4"].copy()
+    bad_q4["dec.0.self.o.q4"][0, 0] = np.uint8(0x80)
+    save_file(bad_q4, str(bundle / "cpu_head.safetensors"), metadata=v3_meta)
+    with pytest.raises(ValueError, match="forbidden nibble 0"):
+        verify_cohere_bundle(bundle, verify_sha256=False)
+
+    bad_s4 = dict(cpu_tensors)
+    bad_s4["dec.0.self.o.s4"] = bad_s4["dec.0.self.o.s4"].copy()
+    bad_s4["dec.0.self.o.s4"][0, 0] = np.float16(-0.1)
+    save_file(bad_s4, str(bundle / "cpu_head.safetensors"), metadata=v3_meta)
+    with pytest.raises(ValueError, match="negative scale"):
+        verify_cohere_bundle(bundle, verify_sha256=False)
+
+    # 4. --multifunction requires >= 2 distinct buckets.
+    with pytest.raises(ValueError, match="--multifunction requires at least 2"):
+        run_cohere_pipeline(root, buckets=(112,), multifunction=True, dry_run=True)

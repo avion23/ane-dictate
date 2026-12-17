@@ -174,23 +174,59 @@ def decode_milblob_tensor(
     return arr.reshape(shape)
 
 
-def parse_mil_program(
+MIL_FUNC_HEADER_RE = re.compile(r"^\s*func\s+(?P<name>\w+)\b[^\{]*\((?P<params>[^)]*)\)\s*\{")
+MIL_FUNC_RETURN_RE = re.compile(r"^\s*\}\s*->\s*\((?P<outputs>[^)]*)\)\s*;\s*$")
+
+
+def parse_mil_functions(
     mil_path: Path,
-) -> tuple[dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]]]:
-    """Parses statements in a CoreML `model.mil` program into `(ops_by_name, vars_by_name)` maps."""
+) -> dict[str, tuple[str, dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]], str | None]]:
+    """Parses every `func <name>(...) { ... } -> (...);` block in a CoreML `model.mil` program.
+
+    Returns `{func_name: (params_str, ops_by_name, vars_by_name, return_var)}`, supporting both single-function
+    (`main`) and MultiFunction (`t32`, `t112`, ...) MIL programs without cross-function symbol collisions.
+    """
+    functions: dict[
+        str, tuple[str, dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]], str | None]
+    ] = {}
+    cur_name: str | None = None
+    cur_params = ""
     ops_by_name: dict[str, tuple[str, str, str, str]] = {}
     vars_by_name: dict[str, tuple[str, str, str, str]] = {}
+
     for line in mil_path.read_text(encoding="utf-8").splitlines():
+        hm = MIL_FUNC_HEADER_RE.match(line)
+        if hm is not None:
+            if cur_name is not None:
+                raise ValueError(f"{mil_path}: nested or unclosed MIL function {cur_name!r}")
+            cur_name = hm.group("name")
+            if cur_name in functions:
+                raise ValueError(f"{mil_path}: duplicate MIL function {cur_name!r}")
+            cur_params = hm.group("params")
+            ops_by_name = {}
+            vars_by_name = {}
+            continue
+        rm = MIL_FUNC_RETURN_RE.match(line)
+        if rm is not None and cur_name is not None:
+            outs = [tok.strip() for tok in rm.group("outputs").split(",") if tok.strip()]
+            ret_var = outs[0] if len(outs) == 1 else None
+            if not ops_by_name:
+                raise ValueError(f"{mil_path}: MIL function {cur_name!r} has no parsed operations")
+            functions[cur_name] = (cur_params, ops_by_name, vars_by_name, ret_var)
+            cur_name = None
+            continue
         m = MIL_STMT_RE.match(line)
         if m is None:
             if "BLOBFILE" in line:
                 raise ValueError(f"{mil_path}: unparsed BLOBFILE statement")
             continue
+        if cur_name is None:
+            cur_name = "main"
         var, op, args, attrs = m.group("var", "op", "args", "attrs")
         nm = MIL_NAME_RE.search(attrs)
         op_name = nm.group(1) if nm is not None else var
         if op_name in ops_by_name or var in vars_by_name:
-            raise ValueError(f"{mil_path}: duplicate MIL definition {op_name!r} or {var!r}")
+            raise ValueError(f"{mil_path}: duplicate MIL definition {op_name!r} or {var!r} in func {cur_name!r}")
         for sm in MIL_SCALAR_RE.finditer(attrs):
             dtype = sm.group("tdtype") or sm.group("sdtype")
             if dtype in ("fp16", "fp32", "fp64"):
@@ -199,9 +235,37 @@ def parse_mil_program(
                     raise ValueError(f"{mil_path}: {op_name} has non-finite or overflowing {dtype} scalar")
         ops_by_name[op_name] = (op, var, args, attrs)
         vars_by_name[var] = (op, op_name, args, attrs)
-    if not ops_by_name:
+
+    if cur_name is not None and ops_by_name:
+        functions[cur_name] = (cur_params, ops_by_name, vars_by_name, None)
+    if not functions:
         raise ValueError(f"{mil_path}: no parsed MIL operations")
-    return ops_by_name, vars_by_name
+    return functions
+
+
+def parse_mil_program(
+    mil_path: Path,
+    *,
+    function_name: str | None = None,
+) -> tuple[dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]]]:
+    """Parses statements in a CoreML `model.mil` function into `(ops_by_name, vars_by_name)` maps."""
+    functions = parse_mil_functions(mil_path)
+    if function_name is not None:
+        if function_name not in functions:
+            raise ValueError(
+                f"{mil_path}: function {function_name!r} not found (available: {sorted(functions)})"
+            )
+        _, ops_by_name, vars_by_name, _ = functions[function_name]
+        return ops_by_name, vars_by_name
+    if "main" in functions:
+        _, ops_by_name, vars_by_name, _ = functions["main"]
+        return ops_by_name, vars_by_name
+    if len(functions) == 1:
+        _, ops_by_name, vars_by_name, _ = next(iter(functions.values()))
+        return ops_by_name, vars_by_name
+    raise ValueError(
+        f"{mil_path}: MultiFunction MIL program ({sorted(functions)}) requires explicit function_name"
+    )
 
 
 def mil_blob_args(text: str) -> dict[str, tuple[str, tuple[int, ...], int]]:
@@ -245,18 +309,19 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
             raise FileNotFoundError(f"{model_dir}: missing model.mil")
         if not blob_path.is_file():
             raise FileNotFoundError(f"{model_dir}: missing weights/weight.bin")
-        ops_by_name, _ = parse_mil_program(mil_path)
+        functions = parse_mil_functions(mil_path)
         with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             records = index_milblob_v2(mm, blob_path)
-        for op_name, (_, _, args, attrs) in ops_by_name.items():
-            for key, (m_dtype, m_shape, off) in mil_blob_args(args + ", " + attrs).items():
-                verify_milblob_binding(
-                    records,
-                    m_dtype,
-                    m_shape,
-                    off,
-                    f"{model_dir.name}: {op_name}.{key}",
-                )
+        for fn_name, (_, ops_by_name, _, _) in functions.items():
+            for op_name, (_, _, args, attrs) in ops_by_name.items():
+                for key, (m_dtype, m_shape, off) in mil_blob_args(args + ", " + attrs).items():
+                    verify_milblob_binding(
+                        records,
+                        m_dtype,
+                        m_shape,
+                        off,
+                        f"{model_dir.name}[{fn_name}]: {op_name}.{key}",
+                    )
         models_audited.append(model_dir.name)
         total_records += len(records)
 
@@ -279,6 +344,8 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
 
 __all__ = [
     "MIL_BLOB_RE",
+    "MIL_FUNC_HEADER_RE",
+    "MIL_FUNC_RETURN_RE",
     "MIL_KV_RE",
     "MIL_NAME_RE",
     "MIL_SCALAR_RE",
@@ -289,6 +356,7 @@ __all__ = [
     "mil_arg_vars",
     "mil_blob_args",
     "parse_mil_float",
+    "parse_mil_functions",
     "parse_mil_program",
     "verify_milblob_binding",
 ]

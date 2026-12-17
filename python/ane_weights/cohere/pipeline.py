@@ -58,6 +58,7 @@ from ane_weights.cohere.spec import (
     cohere_ane_residual_scale,
     estimate_bundle_footprint_bytes,
     expected_cpu_head_v2_keys,
+    expected_cpu_head_v3_keys,
     plan_runtime_ane_stages,
     resolve_encoder_op_fp8_scales,
     validate_bundle_jetsam_budget,
@@ -72,7 +73,7 @@ from ane_weights.mil_audit import (
     mil_arg_vars,
     mil_blob_args,
     parse_mil_float,
-    parse_mil_program,
+    parse_mil_functions,
     verify_milblob_binding,
 )
 from ane_weights.safetensors_io import (
@@ -225,10 +226,12 @@ class CoherePipelineSubcommand(StrEnum):
     VERIFY = "verify"
 
 
-_MIL_MAIN_SIG_RE = re.compile(r"^\s*func\s+main\b[^\{]*\((?P<params>[^)]*)\)", re.MULTILINE)
 _MIL_PARAM_RE = re.compile(r"tensor<(?P<dtype>\w+),\s*\[(?P<shape>[^\]]*)\]>\s+(?P<name>\w+)")
 _SINGLE_STAGE_ENC_RE = re.compile(r"^encoder_t(?P<cap>\d+)\.mlmodelc$")
 _MULTI_STAGE_ENC_RE = re.compile(r"^encoder_s(?P<stage>\d+)_t(?P<cap>\d+)\.mlmodelc$")
+_MULTIFUNC_SINGLE_ENC_RE = re.compile(r"^encoder\.mlmodelc$")
+_MULTIFUNC_MULTI_ENC_RE = re.compile(r"^encoder_s(?P<stage>\d+)\.mlmodelc$")
+_MIL_FUNC_BUCKET_RE = re.compile(r"^t(?P<cap>\d+)$")
 _COHERE_MIL_RMSNORM_SITES: tuple[str, ...] = ("n1", "na", "nc", "n2")
 _BYTE_PIECE_RE = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
 _STANDALONE_MAX_WER_PCT: float = 25.0
@@ -403,14 +406,20 @@ def _audit_cohere_cpu_head_v2(
     if not isinstance(meta, dict):
         raise ValueError(f"{head_path}: missing CPU head metadata")
 
-    if meta.get("schema_version") != "cohere_cpu_head_v2":
+    schema_version = meta.get("schema_version")
+    if schema_version not in ("cohere_cpu_head_v2", "cohere_cpu_head_v3"):
         raise ValueError(
-            f"{head_path}: expected schema_version='cohere_cpu_head_v2', got {meta.get('schema_version')!r}"
+            f"{head_path}: expected schema_version in ('cohere_cpu_head_v2', 'cohere_cpu_head_v3'), "
+            f"got {schema_version!r}"
         )
+    is_v3 = schema_version == "cohere_cpu_head_v3"
     if meta.get("model_family") != "cohere_asr_v2":
         raise ValueError(f"{head_path}: expected model_family='cohere_asr_v2', got {meta.get('model_family')!r}")
-    if meta.get("quant_format") != "matrix8_i8_f32":
-        raise ValueError(f"{head_path}: expected quant_format='matrix8_i8_f32', got {meta.get('quant_format')!r}")
+    expected_qfmt = "matrix4_b64_u8_f16_lm8" if is_v3 else "matrix8_i8_f32"
+    if meta.get("quant_format") != expected_qfmt:
+        raise ValueError(
+            f"{head_path}: expected quant_format={expected_qfmt!r}, got {meta.get('quant_format')!r}"
+        )
     expected_res_scale = cohere_ane_residual_scale(cfg)
     raw_res_scale = meta.get("ane_residual_scale")
     if raw_res_scale is None or not math.isclose(float(raw_res_scale), expected_res_scale, rel_tol=0.0, abs_tol=1e-6):
@@ -419,26 +428,41 @@ def _audit_cohere_cpu_head_v2(
         )
 
     actual_keys = frozenset(k for k in header if k != "__metadata__")
-    expected_keys = expected_cpu_head_v2_keys(cfg)
+    expected_keys = expected_cpu_head_v3_keys(cfg) if is_v3 else expected_cpu_head_v2_keys(cfg)
     if actual_keys != expected_keys:
         extra = sorted(actual_keys - expected_keys)
         missing = sorted(expected_keys - actual_keys)
         raise ValueError(
-            f"{head_path}: cpu_head_v2 allowlist FAILED (extra={extra[:5]}, missing={missing[:5]})"
+            f"{head_path}: {schema_version} allowlist FAILED (extra={extra[:5]}, missing={missing[:5]})"
         )
 
     # Dtype & shape checks on every tensor in the allowlist.
     hidden = cfg.dec_hidden
     q = cfg.dec_q_heads * cfg.dec_head_dim
     kv = cfg.dec_kv_heads * cfg.dec_head_dim
-    decoder_shapes = {
-        "self.qkv.q": (q + 2 * kv, hidden), "self.o.q": (hidden, q),
-        "cross.q.q": (q, hidden), "cross.kv.q": (2 * q, cfg.enc_hidden), "cross.o.q": (hidden, q),
-        "ffn.gu.q": (2 * cfg.dec_ffn, hidden), "ffn.down.q": (hidden, cfg.dec_ffn),
-        "self_norm": (hidden,), "cross_norm": (hidden,), "ffn_norm": (hidden,),
+    layer_dims = {
+        "self.qkv": (q + 2 * kv, hidden),
+        "self.o": (hidden, q),
+        "cross.q": (q, hidden),
+        "cross.kv": (2 * q, cfg.enc_hidden),
+        "cross.o": (hidden, q),
+        "ffn.gu": (2 * cfg.dec_ffn, hidden),
+        "ffn.down": (hidden, cfg.dec_ffn),
+    }
+    decoder_shapes: dict[str, tuple[int, ...]] = {
+        "self_norm": (hidden,),
+        "cross_norm": (hidden,),
+        "ffn_norm": (hidden,),
         **{f"{site}.{key}": (cfg.dec_head_dim,) for site in ("self", "cross") for key in ("qn", "kn")},
     }
+    for site, (rows, cols) in layer_dims.items():
+        if is_v3:
+            decoder_shapes[f"{site}.q4"] = (rows, cols // 2)
+            decoder_shapes[f"{site}.s4"] = (rows, cols // 64)
+        else:
+            decoder_shapes[f"{site}.q"] = (rows, cols)
     matrix8_bases: set[str] = set()
+    matrix4_bases: set[str] = set()
     for key in sorted(actual_keys):
         info = header[key]
         dtype = str(info["dtype"])
@@ -446,7 +470,16 @@ def _audit_cohere_cpu_head_v2(
         expected_shape = decoder_shapes.get(key.split(".", 2)[-1]) if key.startswith("dec.") else None
         if expected_shape is not None and shape != expected_shape:
             raise ValueError(f"{head_path}: {key} shape {shape} != expected {expected_shape}")
-        if key.endswith(".q"):
+        if key.endswith(".q4"):
+            if dtype != "U8" or len(shape) != 2 or shape[1] % 32 != 0:
+                raise ValueError(
+                    f"{head_path}: Matrix4 {key} must be 2D U8 with packed C/2 % 32 == 0, got {dtype} {shape}"
+                )
+            matrix4_bases.add(key[:-3])
+        elif key.endswith(".s4"):
+            if dtype != "F16" or len(shape) != 2:
+                raise ValueError(f"{head_path}: Matrix4 scale {key} must be 2D F16, got {dtype} {shape}")
+        elif key.endswith(".q"):
             if dtype != "I8" or len(shape) != 2 or shape[1] % 16 != 0:
                 raise ValueError(f"{head_path}: Matrix8 {key} must be 2D I8 with C%16==0, got {dtype} {shape}")
             matrix8_bases.add(key[:-2])
@@ -473,6 +506,11 @@ def _audit_cohere_cpu_head_v2(
         s_shape = tuple(int(d) for d in header[base + ".scale"]["shape"])
         if s_shape != (q_shape[0],):
             raise ValueError(f"{head_path}: Matrix8 shape mismatch {base}.q={q_shape} vs .scale={s_shape}")
+    for base in sorted(matrix4_bases):
+        q4_shape = tuple(int(d) for d in header[base + ".q4"]["shape"])
+        s4_shape = tuple(int(d) for d in header[base + ".s4"]["shape"])
+        if s4_shape != (q4_shape[0], q4_shape[1] // 32):
+            raise ValueError(f"{head_path}: Matrix4 shape mismatch {base}.q4={q4_shape} vs .s4={s4_shape}")
 
     lm_q_shape = tuple(int(d) for d in header["dec.lm_head.q"]["shape"])
     if lm_q_shape != (cfg.dec_vocab, cfg.dec_hidden):
@@ -550,6 +588,30 @@ def _audit_cohere_cpu_head_v2(
             if err_msg is not None:
                 raise ValueError(err_msg)
 
+        for base in sorted(matrix4_bases):
+            q4_info = header[base + ".q4"]
+            s4_info = header[base + ".s4"]
+            qs, qe = int(q4_info["data_offsets"][0]), int(q4_info["data_offsets"][1])
+            ss, se = int(s4_info["data_offsets"][0]), int(s4_info["data_offsets"][1])
+            q4_shape = tuple(int(d) for d in q4_info["shape"])
+            s4_shape = tuple(int(d) for d in s4_info["shape"])
+            mq4 = np.frombuffer(mm, dtype=np.uint8, count=(qe - qs), offset=data_offset + qs).reshape(
+                q4_shape[0], s4_shape[1], 32
+            )
+            ms4 = np.frombuffer(mm, dtype="<f2", count=(se - ss) // 2, offset=data_offset + ss).reshape(s4_shape)
+            err_msg4: str | None = None
+            if np.any(ms4 < 0.0):
+                err_msg4 = f"{head_path}: Matrix4 {base}.s4 contains negative scale ({float(np.min(ms4)):.6g})"
+            elif np.any((mq4 & np.uint8(0x0F)) == 0) or np.any((mq4 >> np.uint8(4)) == 0):
+                err_msg4 = f"{head_path}: Matrix4 {base}.q4 contains forbidden nibble 0 (signed -8)"
+            else:
+                zero_blks = ms4 == 0.0
+                if np.any(zero_blks) and np.any(mq4[zero_blks] != np.uint8(0x88)):
+                    err_msg4 = f"{head_path}: Matrix4 {base}.q4 has non-zero codes in zero-scale block(s)"
+            del mq4, ms4
+            if err_msg4 is not None:
+                raise ValueError(err_msg4)
+
     if np.any(special_ids >= cfg.dec_vocab):
         raise ValueError(f"{head_path}: dec.embed_special.ids contains out-of-range id >= {cfg.dec_vocab}")
     if np.any(special_ids[1:] <= special_ids[:-1]):
@@ -586,6 +648,7 @@ def _audit_cohere_cpu_head_v2(
         "ane_residual_scale": expected_res_scale,
         "tensor_count": len(actual_keys),
         "matrix8_count": len(matrix8_bases),
+        "matrix4_count": len(matrix4_bases),
         "special_override_count": int(special_ids.size),
         "max_special_override_q_err": round(max_override_err, 6),
         "vitality": vitality,
@@ -604,6 +667,7 @@ def _audit_cohere_mlmodelc_stage(
     layer_end: int,
     t_cap: int,
     is_last_stage: bool,
+    function_name: str = "main",
     allow_legacy_ungauged: bool = False,
 ) -> dict[str, Any]:
     """Audits one compiled Cohere `.mlmodelc` stage directly from `model.mil` + `weights/weight.bin`."""
@@ -614,12 +678,13 @@ def _audit_cohere_mlmodelc_stage(
     if not blob_path.is_file():
         raise FileNotFoundError(f"Missing {blob_path}")
 
-    mil_text = mil_path.read_text(encoding="utf-8")
-    sig_m = _MIL_MAIN_SIG_RE.search(mil_text)
-    if sig_m is None:
-        raise ValueError(f"{mlmodelc_dir.name}: missing `func main(...)` signature in model.mil")
+    stage_label = mlmodelc_dir.name if function_name == "main" else f"{mlmodelc_dir.name}[{function_name}]"
+    functions = parse_mil_functions(mil_path)
+    if function_name not in functions:
+        raise ValueError(f"{stage_label}: missing `func {function_name}(...)` signature in model.mil")
+    params_str, ops_by_name, vars_by_name, ret_var = functions[function_name]
     params: dict[str, tuple[str, tuple[int, ...]]] = {}
-    for pm in _MIL_PARAM_RE.finditer(sig_m.group("params")):
+    for pm in _MIL_PARAM_RE.finditer(params_str):
         shape = tuple(int(s.strip()) for s in pm.group("shape").split(",") if s.strip())
         params[pm.group("name")] = (pm.group("dtype"), shape)
     expected_params = {
@@ -630,10 +695,8 @@ def _audit_cohere_mlmodelc_stage(
     for pname, (pdtype, pshape) in expected_params.items():
         if params.get(pname) != (pdtype, pshape):
             raise ValueError(
-                f"{mlmodelc_dir.name}: input {pname!r} is {params.get(pname)}, expected {(pdtype, pshape)}"
+                f"{stage_label}: input {pname!r} is {params.get(pname)}, expected {(pdtype, pshape)}"
             )
-
-    ops_by_name, vars_by_name = parse_mil_program(mil_path)
     _, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     expected_eps = float(np.float16(max(lifted_eps, 9.536743e-7)))
     expected_inv_gauge = float(np.float16(1.0 / SWIGLU_DOWN_GAUGE))
@@ -929,12 +992,11 @@ def _audit_cohere_mlmodelc_stage(
             if {m_args.get("x"), m_args.get("y")} != {"valid_mask", ops_by_name["enc_final_norm_out"][1]}:
                 raise ValueError(f"{mlmodelc_dir.name}: enc_final_masked does not apply valid_mask")
 
-            output = re.search(r"\}\s*->\s*\(\s*(\w+)\s*\)\s*;", mil_text)
-            output_var = output.group(1) if output else None
+            output_var = ret_var
             if output_var in vars_by_name and vars_by_name[output_var][0] == "identity":
                 output_var = mil_arg_vars(vars_by_name[output_var][2]).get("x")
             if output_var != ops_by_name["enc_final_masked"][1]:
-                raise ValueError(f"{mlmodelc_dir.name}: final output bypasses enc_final_masked")
+                raise ValueError(f"{stage_label}: final output bypasses enc_final_masked")
 
         # Eternal Law: zero non-layer constants (RoPE cos_tbl/sin_tbl mul_*_y, norms, biases) may be quantized.
         for var_name, (prod_op, _op_name, prod_args, prod_attrs) in sorted(vars_by_name.items()):
@@ -948,7 +1010,8 @@ def _audit_cohere_mlmodelc_stage(
 
     size_bytes = sum(p.stat().st_size for p in mlmodelc_dir.rglob("*") if p.is_file())
     return {
-        "name": mlmodelc_dir.name,
+        "name": stage_label,
+        "function_name": function_name,
         "layer_start": layer_start,
         "layer_end": layer_end,
         "bucket": t_cap,
@@ -966,33 +1029,61 @@ def _audit_cohere_mlmodelc_stage(
 def _discover_cohere_bundle_stages(
     bundle_dir: Path,
     stage_ranges: Sequence[tuple[int, int]],
-) -> dict[int, list[tuple[int, tuple[int, int], Path]]]:
-    """Discovers `.mlmodelc` stage directories per frame bucket and validates exact stage topology."""
+) -> dict[int, list[tuple[int, tuple[int, int], Path, str]]]:
+    """Discovers `.mlmodelc` stage directories per frame bucket (single-function or MultiFunction)."""
     n_stages = len(stage_ranges)
-    found: dict[int, dict[int, Path]] = {}
+    found: dict[int, dict[int, tuple[Path, str]]] = {}
+    has_single_fn = False
+    has_multi_fn = False
     for entry in sorted(bundle_dir.iterdir()):
         if not entry.is_dir() or not entry.name.endswith(".mlmodelc"):
             continue
         m_single = _SINGLE_STAGE_ENC_RE.match(entry.name)
         m_multi = _MULTI_STAGE_ENC_RE.match(entry.name)
+        m_mf_single = _MULTIFUNC_SINGLE_ENC_RE.match(entry.name)
+        m_mf_multi = _MULTIFUNC_MULTI_ENC_RE.match(entry.name)
         if m_single is not None:
             if n_stages != 1:
                 raise ValueError(
                     f"{bundle_dir}: found single-stage {entry.name} but config requires {n_stages} stages"
                 )
+            has_single_fn = True
             cap = int(m_single.group("cap"))
-            found.setdefault(cap, {})[0] = entry
+            found.setdefault(cap, {})[0] = (entry, "main")
         elif m_multi is not None:
             if n_stages == 1:
                 raise ValueError(
                     f"{bundle_dir}: found multi-stage {entry.name} but config requires 1 stage"
                 )
+            has_single_fn = True
             s_idx = int(m_multi.group("stage"))
             cap = int(m_multi.group("cap"))
-            found.setdefault(cap, {})[s_idx] = entry
+            found.setdefault(cap, {})[s_idx] = (entry, "main")
+        elif m_mf_single is not None or m_mf_multi is not None:
+            if m_mf_single is not None and n_stages != 1:
+                raise ValueError(
+                    f"{bundle_dir}: found single-stage {entry.name} but config requires {n_stages} stages"
+                )
+            if m_mf_multi is not None and n_stages == 1:
+                raise ValueError(
+                    f"{bundle_dir}: found multi-stage {entry.name} but config requires 1 stage"
+                )
+            has_multi_fn = True
+            s_idx = 0 if m_mf_single is not None else int(m_mf_multi.group("stage"))
+            mil_path = entry / "model.mil"
+            if not mil_path.is_file():
+                raise FileNotFoundError(f"Missing {mil_path}")
+            fn_names = sorted(parse_mil_functions(mil_path))
+            bucket_fns = [(int(m.group("cap")), fn) for fn in fn_names if (m := _MIL_FUNC_BUCKET_RE.match(fn))]
+            if not bucket_fns:
+                raise ValueError(f"{entry}: MultiFunction model.mil defines no t<N> functions (found {fn_names})")
+            for cap, fn in bucket_fns:
+                found.setdefault(cap, {})[s_idx] = (entry, fn)
+    if has_single_fn and has_multi_fn:
+        raise ValueError(f"{bundle_dir}: mixed per-bucket and MultiFunction encoder*.mlmodelc directories")
     if not found:
         raise FileNotFoundError(f"{bundle_dir}: no Cohere encoder*.mlmodelc directories found")
-    by_bucket: dict[int, list[tuple[int, tuple[int, int], Path]]] = {}
+    by_bucket: dict[int, list[tuple[int, tuple[int, int], Path, str]]] = {}
     for cap in sorted(found):
         stages_map = found[cap]
         expected_indices = list(range(n_stages))
@@ -1000,7 +1091,9 @@ def _discover_cohere_bundle_stages(
             raise ValueError(
                 f"{bundle_dir}: bucket T={cap} has stages {sorted(stages_map)}, expected {expected_indices}"
             )
-        by_bucket[cap] = [(idx, stage_ranges[idx], stages_map[idx]) for idx in expected_indices]
+        by_bucket[cap] = [
+            (idx, stage_ranges[idx], stages_map[idx][0], stages_map[idx][1]) for idx in expected_indices
+        ]
     return by_bucket
 
 
@@ -1228,13 +1321,16 @@ def verify_cohere_bundle(
     stage_bytes_by_bucket: dict[int, list[int]] = {}
     bucket_op_tiers: dict[int, dict[str, PrecisionTier]] = {}
     gauge_basis_by_stage: dict[str, tuple[bool, bool]] = {}
+    all_stage_dirs_seen: set[Path] = set()
     all_stage_dirs: list[Path] = []
 
     for cap, stage_list in stages_by_bucket.items():
         stage_bytes_by_bucket[cap] = []
         merged_tiers: dict[str, PrecisionTier] = {}
-        for s_idx, (l_lo, l_hi), s_dir in stage_list:
-            all_stage_dirs.append(s_dir)
+        for s_idx, (l_lo, l_hi), s_dir, fn_name in stage_list:
+            if s_dir not in all_stage_dirs_seen:
+                all_stage_dirs_seen.add(s_dir)
+                all_stage_dirs.append(s_dir)
             s_rep = _audit_cohere_mlmodelc_stage(
                 s_dir,
                 cfg,
@@ -1242,15 +1338,17 @@ def verify_cohere_bundle(
                 layer_end=l_hi,
                 t_cap=cap,
                 is_last_stage=(s_idx + 1 == len(stage_list)),
+                function_name=fn_name,
                 allow_legacy_ungauged=allow_legacy_ungauged,
             )
+            stage_key = str(s_rep["name"])
             merged_tiers.update(s_rep["op_tiers"])
             stage_bytes_by_bucket[cap].append(int(s_rep["size_bytes"]))
-            gauge_basis_by_stage[s_dir.name] = (
+            gauge_basis_by_stage[stage_key] = (
                 int(s_rep["swiglu_gauged_ops"]) > 0,
                 int(s_rep["pw2_gauged_ops"]) > 0,
             )
-            stage_reports[s_dir.name] = {k: v for k, v in s_rep.items() if k != "op_tiers"}
+            stage_reports[stage_key] = {k: v for k, v in s_rep.items() if k != "op_tiers"}
         bucket_op_tiers[cap] = merged_tiers
     if len(set(gauge_basis_by_stage.values())) > 1:
         raise ValueError(f"{bundle_path}: mixed gauge basis across bundle stages: {gauge_basis_by_stage}")
@@ -1665,6 +1763,8 @@ def run_cohere_pipeline(
     *,
     precision: str = "q4",
     buckets: tuple[int, ...] = (112,),
+    multifunction: bool = False,
+    decoder_q4: bool = False,
     dry_run: bool = False,
     allow_derived_source: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -1729,6 +1829,8 @@ def run_cohere_pipeline(
             raise ValueError("Report must not overlap the bundle or overwrite model inputs")
     if 112 not in buckets:
         raise ValueError("Runtime promotion requires the T112 bucket")
+    if multifunction and len(set(buckets)) < 2:
+        raise ValueError("--multifunction requires at least 2 distinct --buckets (e.g. --buckets 32,112)")
     if not dry_run and eval_stream_bin is None and not skip_eval_gates:
         raise ValueError(
             "Promotion without --eval-stream is blocked by default "
@@ -1743,6 +1845,8 @@ def run_cohere_pipeline(
         "target_out_dir": str(resolved_out),
         "precision": precision,
         "buckets": list(buckets),
+        "multifunction": bool(multifunction),
+        "decoder_q4": bool(decoder_q4),
         "gptq_w4": bool(gptq_w4),
         "dry_run": dry_run,
         "promoted": False,
@@ -1834,6 +1938,10 @@ def run_cohere_pipeline(
             "precision": precision,
             "buckets": buckets,
         }
+        if multifunction:
+            export_kwargs["multifunction"] = True
+        if decoder_q4:
+            export_kwargs["decoder_q4"] = True
         if gptq_w4:
             export_kwargs.update(
                 gptq_w4=True,
@@ -1961,6 +2069,19 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         "--buckets",
         default="112",
         help="Comma-separated encoder frame capacities (e.g. '112' or '32,112').",
+    )
+    parser.add_argument(
+        "--multifunction",
+        action="store_true",
+        help=(
+            "Merge multiple --buckets (e.g. '32,112') into shared-weight MultiFunction "
+            ".mlmodelc stages (macOS 15+/iOS 18+, 1x disk size)."
+        ),
+    )
+    parser.add_argument(
+        "--decoder-q4",
+        action="store_true",
+        help="Quantize decoder layer projections to block-64 Q4 (Matrix4 v3, -39%% cpu_head), keeping lm_head Q8.",
     )
     parser.add_argument(
         "--dry-run",
@@ -2166,6 +2287,8 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         args.out,
         precision=args.precision,
         buckets=buckets,
+        multifunction=bool(getattr(args, "multifunction", False)),
+        decoder_q4=bool(getattr(args, "decoder_q4", False)),
         dry_run=bool(args.dry_run),
         allow_derived_source=bool(args.allow_derived_source),
         allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),

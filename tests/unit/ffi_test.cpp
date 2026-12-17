@@ -541,6 +541,34 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
     dictate_bundle_manifest_free(&parsed);
     dictate_bundle_manifest_free(&parsed); // idempotent double-free
 
+    // Shared-weight 3-stage MultiFunction manifest (encoder_s{0,1,2}.mlmodelc, buckets [32, 112]).
+    const std::string strict_3stage_mf_json = std::string(
+        "{"
+        "\"schema_version\": 1,"
+        "\"model_family\": \"cohere\","
+        "\"model_type\": \"cohere_asr_v2\","
+        "\"precision\": \"q4\","
+        "\"encoder_layout\": \"staged_chain\","
+        "\"stages\": 3,"
+        "\"buckets\": [32, 112],"
+        "\"head_file\": \"cpu_head.safetensors\","
+        "\"vocab_file\": \"cohere_vocab.json\","
+        "\"files\": {"
+        "  \"cohere_vocab.json\": {\"bytes\": 100, \"sha256\": \"" + valid_sha + "\"},"
+        "  \"cpu_head.safetensors\": {\"bytes\": 200, \"sha256\": \"" + valid_sha + "\"},"
+        "  \"encoder_s0.mlmodelc/model.mil\": {\"bytes\": 400, \"sha256\": \"" + valid_sha + "\"},"
+        "  \"encoder_s1.mlmodelc/model.mil\": {\"bytes\": 500, \"sha256\": \"" + valid_sha + "\"},"
+        "  \"encoder_s2.mlmodelc/model.mil\": {\"bytes\": 300, \"sha256\": \"" + valid_sha + "\"}"
+        "}"
+        "}");
+    const int mf_parse_rc = dictate_parse_bundle_manifest(
+        strict_3stage_mf_json.data(), strict_3stage_mf_json.size(), &parsed, mf_err, sizeof(mf_err));
+    check(mf_parse_rc == DICTATE_MANIFEST_OK && parsed.has_parsed_manifest && parsed.stages == 3u &&
+              parsed.bucket_count == 2u && parsed.buckets != nullptr && parsed.buckets[0] == 32 &&
+              parsed.buckets[1] == 112 && parsed.file_count == 5u,
+          "dictate_parse_bundle_manifest accepts shared-weight 3-stage MultiFunction manifest");
+    dictate_bundle_manifest_free(&parsed);
+
     // Path safety & SHA-256 hex helpers.
     const char *bad_paths[] = {"", "bundle_manifest.json", "/etc/passwd", "../escape", "a/../../b",
                                "./cpu_head.safetensors", "a//b", "a\\b", "dir/", "bad\afile"};

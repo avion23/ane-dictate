@@ -26,6 +26,10 @@ BUNDLE_MANIFEST_SCHEMA_VERSION = 1
 
 _STAGED_ENCODER_RE = re.compile(r"^encoder_s(\d+)_t(\d+)\.mlmodelc$")
 _SINGLE_ENCODER_RE = re.compile(r"^encoder_t(\d+)\.mlmodelc$")
+_MULTIFUNC_STAGED_RE = re.compile(r"^encoder_s(\d+)\.mlmodelc$")
+_MULTIFUNC_SINGLE_RE = re.compile(r"^encoder\.mlmodelc$")
+_MIL_FUNC_BUCKET_RE = re.compile(r"^\s*func\s+t(\d+)\b", re.MULTILINE)
+_META_FUNC_BUCKET_RE = re.compile(r"^t(\d+)$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _IGNORED_BUNDLE_FILES = frozenset({"bundle_manifest.json", ".DS_Store"})
 
@@ -115,10 +119,37 @@ def _has_compiled_payload(mlmodelc_dir: Path) -> bool:
     return (mlmodelc_dir / "model.mil").is_file() or (mlmodelc_dir / "coremldata.bin").is_file()
 
 
+def _multifunc_buckets(mlmodelc_dir: Path) -> set[int]:
+    """Extracts exposed `t<N>` bucket capacities from a MultiFunction `.mlmodelc` directory."""
+    mil_path = mlmodelc_dir / "model.mil"
+    if mil_path.is_file():
+        buckets = {int(m) for m in _MIL_FUNC_BUCKET_RE.findall(mil_path.read_text(encoding="utf-8"))}
+        if buckets:
+            return buckets
+    meta_path = mlmodelc_dir / "metadata.json"
+    if meta_path.is_file():
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        entries = raw if isinstance(raw, list) else [raw]
+        buckets = set()
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            for fn in entry.get("functions", []):
+                if isinstance(fn, Mapping):
+                    m = _META_FUNC_BUCKET_RE.match(str(fn.get("name", "")))
+                    if m:
+                        buckets.add(int(m.group(1)))
+        if buckets:
+            return buckets
+    raise ValueError(f"MultiFunction encoder bundle {mlmodelc_dir.name} exposes no t<N> functions")
+
+
 def _detect_encoder_topology(bundle_dir: Path) -> tuple[str, int, list[int]]:
     """Detects `(encoder_layout, stages, buckets)` from `.mlmodelc` subdirs; fails loudly on gaps/orphans."""
     staged_by_bucket: dict[int, set[int]] = {}
+    multifunc_staged: dict[int, set[int]] = {}
     single_buckets: set[int] = set()
+    multifunc_single_buckets: set[int] = set()
 
     for child in sorted(bundle_dir.iterdir()):
         if not child.is_dir():
@@ -133,15 +164,49 @@ def _detect_encoder_topology(bundle_dir: Path) -> tuple[str, int, list[int]]:
                 raise ValueError(f"incomplete staged encoder bundle (missing model.mil/coremldata.bin): {child.name}")
             staged_by_bucket.setdefault(bucket, set()).add(stage_idx)
             continue
+        m_mf_staged = _MULTIFUNC_STAGED_RE.match(child.name)
+        if m_mf_staged:
+            stage_idx = int(m_mf_staged.group(1))
+            if not _has_compiled_payload(child):
+                raise ValueError(
+                    f"incomplete MultiFunction staged encoder bundle (missing model.mil/coremldata.bin): {child.name}"
+                )
+            multifunc_staged[stage_idx] = _multifunc_buckets(child)
+            continue
         m_single = _SINGLE_ENCODER_RE.match(child.name)
         if m_single:
             bucket = int(m_single.group(1))
             if not _has_compiled_payload(child):
                 raise ValueError(f"incomplete encoder bundle (missing model.mil/coremldata.bin): {child.name}")
             single_buckets.add(bucket)
+            continue
+        if _MULTIFUNC_SINGLE_RE.match(child.name):
+            if not _has_compiled_payload(child):
+                raise ValueError(
+                    f"incomplete MultiFunction encoder bundle (missing model.mil/coremldata.bin): {child.name}"
+                )
+            multifunc_single_buckets.update(_multifunc_buckets(child))
 
-    if staged_by_bucket and single_buckets:
-        raise ValueError(f"mixed staged and single-stage encoders in {bundle_dir}")
+    modes_present = sum(bool(x) for x in (staged_by_bucket, multifunc_staged, single_buckets, multifunc_single_buckets))
+    if modes_present > 1:
+        raise ValueError(f"mixed staged/single/MultiFunction encoders in {bundle_dir}")
+
+    if multifunc_staged:
+        expected_stages = set(range(len(multifunc_staged)))
+        if len(expected_stages) < 2 or set(multifunc_staged) != expected_stages:
+            raise ValueError(
+                f"MultiFunction staged Cohere bundle in {bundle_dir} has non-contiguous stages: "
+                f"{sorted(multifunc_staged)}"
+            )
+        ref_buckets = multifunc_staged[0]
+        if 112 not in ref_buckets:
+            raise ValueError(f"MultiFunction staged Cohere bundle in {bundle_dir} is missing required t112 function")
+        for s_idx, bset in multifunc_staged.items():
+            if bset != ref_buckets:
+                raise ValueError(
+                    f"MultiFunction stage {s_idx} buckets {sorted(bset)} differ from stage 0 {sorted(ref_buckets)}"
+                )
+        return "staged_chain", len(expected_stages), sorted(ref_buckets)
 
     if staged_by_bucket:
         if 112 not in staged_by_bucket:
@@ -159,6 +224,12 @@ def _detect_encoder_topology(bundle_dir: Path) -> tuple[str, int, list[int]]:
                     f"{sorted(stages)} vs {sorted(expected_stages)}"
                 )
         return "staged_chain", len(expected_stages), sorted(staged_by_bucket)
+
+    if multifunc_single_buckets:
+        if 112 not in multifunc_single_buckets:
+            raise ValueError(f"MultiFunction Cohere bundle in {bundle_dir} is missing required t112 function")
+        layout = "dual_bucket" if len(multifunc_single_buckets) > 1 else "single_bucket"
+        return layout, 1, sorted(multifunc_single_buckets)
 
     if 112 not in single_buckets:
         raise ValueError(f"Cohere bundle in {bundle_dir} is missing required encoder_t112.mlmodelc")
@@ -307,12 +378,14 @@ def verify_cohere_bundle_manifest(
             or any(isinstance(b, bool) or not isinstance(b, int) or b <= 0 for b in buckets)
         ):
             raise ValueError(f"invalid buckets list: {buckets!r}")
+    def _has_payload(prefix: str) -> bool:
+        return f"{prefix}model.mil" in files or f"{prefix}coremldata.bin" in files
+
     if stages >= 2:
         for s in range(stages):
-            prefix = f"encoder_s{s}_t112.mlmodelc/"
-            if f"{prefix}model.mil" not in files and f"{prefix}coremldata.bin" not in files:
+            if not _has_payload(f"encoder_s{s}_t112.mlmodelc/") and not _has_payload(f"encoder_s{s}.mlmodelc/"):
                 raise ValueError(f"missing staged encoder payload for stage {s}")
-    elif "encoder_t112.mlmodelc/model.mil" not in files and "encoder_t112.mlmodelc/coremldata.bin" not in files:
+    elif not _has_payload("encoder_t112.mlmodelc/") and not _has_payload("encoder.mlmodelc/"):
         raise ValueError("missing single-stage encoder_t112.mlmodelc payload")
 
     for rel_path, meta in files.items():
