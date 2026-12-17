@@ -341,14 +341,14 @@ template <bool HasBias> void run_lane(void *ctx, size_t /*lane*/) {
     }
 }
 
-// Choose a multiple-of-6 batch block so X_blk + 32 weight rows stay inside the 128 KiB P-core L1D:
-// e.g. cols=1280 -> 48 (60 KiB X + 40 KiB W), cols=768 -> 96 (72 KiB X + 24 KiB W), cols=512 -> 120.
+// Choose a multiple-of-12 batch block (divisible by both 4x6 gemm8 and 4x4 gemm8_b64 tiles) so X_blk + 32 weight
+// rows stay inside the 128 KiB P-core L1D: e.g. cols=1280 -> 48, cols=768 -> 96, cols=512 -> 120.
 constexpr size_t gemm_batch_blk(size_t cols) noexcept {
     constexpr size_t l1d_budget = 100u << 10;
     const size_t w_32 = 32u * cols;
     const size_t x_budget = l1d_budget > w_32 ? (l1d_budget - w_32) : size_t(60u << 10);
     const size_t raw = cols > 0 ? (x_budget / cols) : size_t(48);
-    const size_t aligned = (raw / 6u) * 6u;
+    const size_t aligned = (raw / 12u) * 12u;
     return std::clamp<size_t>(aligned, 48u, 120u);
 }
 
@@ -592,6 +592,7 @@ __attribute__((noinline)) void dot_tile_4xT_b64(const int8_t *__restrict__ w, co
                                                 const float *__restrict__ bias, const int8_t *__restrict__ x,
                                                 const float *__restrict__ x_scales, size_t cols, size_t n_blocks,
                                                 size_t y_stride, float *__restrict__ y) {
+    // Register-clean 4xT block-64 FP64 tile (T <= 4 keeps 2*T acc + 4*T s + 4 w + 1 x <= 29/32 NEON regs, 0 spills).
     float64x2_t acc_lo[T], acc_hi[T];
     const int8_t *xp[T];
     for (size_t t = 0; t < T; ++t) {
@@ -605,8 +606,8 @@ __attribute__((noinline)) void dot_tile_4xT_b64(const int8_t *__restrict__ w, co
     const int8_t *w2 = w1 + cols;
     const int8_t *w3 = w2 + cols;
 
-    for (size_t c = 0, b = 0; c < cols; c += act_block_size, ++b) {
-        const size_t blk_end = std::min(cols, c + act_block_size);
+    size_t c = 0, b = 0;
+    for (; c + act_block_size <= cols; c += act_block_size, ++b) {
         int32x4_t s0[T], s1[T], s2[T], s3[T];
         for (size_t t = 0; t < T; ++t) {
             s0[t] = vdupq_n_s32(0);
@@ -614,7 +615,35 @@ __attribute__((noinline)) void dot_tile_4xT_b64(const int8_t *__restrict__ w, co
             s2[t] = vdupq_n_s32(0);
             s3[t] = vdupq_n_s32(0);
         }
-        for (size_t cc = c; cc < blk_end; cc += 16) {
+        for (size_t cc = 0; cc < act_block_size; cc += 16) {
+            const int8x16_t vw0 = vld1q_s8(w0 + c + cc);
+            const int8x16_t vw1 = vld1q_s8(w1 + c + cc);
+            const int8x16_t vw2 = vld1q_s8(w2 + c + cc);
+            const int8x16_t vw3 = vld1q_s8(w3 + c + cc);
+            for (size_t t = 0; t < T; ++t) {
+                const int8x16_t vx = vld1q_s8(xp[t] + c + cc);
+                s0[t] = vdotq_s32(s0[t], vw0, vx);
+                s1[t] = vdotq_s32(s1[t], vw1, vx);
+                s2[t] = vdotq_s32(s2[t], vw2, vx);
+                s3[t] = vdotq_s32(s3[t], vw3, vx);
+            }
+        }
+        for (size_t t = 0; t < T; ++t) {
+            const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(s0[t], s1[t]), vpaddq_s32(s2[t], s3[t]));
+            const double xs_d = double(x_scales[t * n_blocks + b]);
+            acc_lo[t] = vfmaq_n_f64(acc_lo[t], vcvtq_f64_s64(vmovl_s32(vget_low_s32(sum4))), xs_d);
+            acc_hi[t] = vfmaq_n_f64(acc_hi[t], vcvtq_f64_s64(vmovl_high_s32(sum4)), xs_d);
+        }
+    }
+    if (c < cols) {
+        int32x4_t s0[T], s1[T], s2[T], s3[T];
+        for (size_t t = 0; t < T; ++t) {
+            s0[t] = vdupq_n_s32(0);
+            s1[t] = vdupq_n_s32(0);
+            s2[t] = vdupq_n_s32(0);
+            s3[t] = vdupq_n_s32(0);
+        }
+        for (size_t cc = c; cc < cols; cc += 16) {
             const int8x16_t vw0 = vld1q_s8(w0 + cc);
             const int8x16_t vw1 = vld1q_s8(w1 + cc);
             const int8x16_t vw2 = vld1q_s8(w2 + cc);
@@ -638,19 +667,14 @@ __attribute__((noinline)) void dot_tile_4xT_b64(const int8_t *__restrict__ w, co
     const float32x4_t vscale = vld1q_f32(scale);
     const float64x2_t sw_lo = vcvt_f64_f32(vget_low_f32(vscale));
     const float64x2_t sw_hi = vcvt_high_f64_f32(vscale);
-    float32x4_t vbias = vdupq_n_f32(0.f);
     float64x2_t vbias_lo = vdupq_n_f64(0.0), vbias_hi = vdupq_n_f64(0.0);
     if constexpr (HasBias) {
-        vbias = vld1q_f32(bias);
+        const float32x4_t vbias = vld1q_f32(bias);
         vbias_lo = vcvt_f64_f32(vget_low_f32(vbias));
         vbias_hi = vcvt_high_f64_f32(vbias);
     }
 
     for (size_t t = 0; t < T; ++t) {
-        if (all_zero_scales(x_scales + t * n_blocks, n_blocks)) {
-            vst1q_f32(y + t * y_stride, vbias);
-            continue;
-        }
         float64x2_t out_lo = vmulq_f64(acc_lo[t], sw_lo);
         float64x2_t out_hi = vmulq_f64(acc_hi[t], sw_hi);
         if constexpr (HasBias) {
@@ -758,9 +782,6 @@ void run_gemm_rows_b64(Matrix8View m, const int8_t *x, const float *x_scales, si
                 const float *sr = m.scale + r;
                 const float *br = HasBias ? bias + r : nullptr;
                 size_t b = b0;
-                for (; b + 6 <= b1; b += 6)
-                    dot_tile_4xT_b64<6, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks, m.cols, n_blocks,
-                                                 m.rows, y + b * m.rows + r);
                 for (; b + 4 <= b1; b += 4)
                     dot_tile_4xT_b64<4, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks, m.cols, n_blocks,
                                                  m.rows, y + b * m.rows + r);
