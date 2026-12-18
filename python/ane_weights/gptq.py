@@ -584,17 +584,11 @@ def _fill_distinct_weighted_centroids(
 
 def _searchsorted_2d_left(b_v: np.ndarray, q: np.ndarray) -> np.ndarray:
     """Vectorized 2D lower-bound searchsorted (side='left') across G sorted rows of length B <= 1024."""
-    n_g, b_len = b_v.shape
-    g_idx = np.arange(n_g)[:, None]
-    lo = np.zeros(q.shape, dtype=np.intp)
-    for step in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
-        if step > b_len:
-            continue
-        nxt = lo + step
-        in_bounds = nxt <= b_len
-        probe = np.where(in_bounds, nxt - 1, b_len - 1)
-        lo = np.where(in_bounds & (b_v[g_idx, probe] < q), nxt, lo)
-    return lo
+    n_g = b_v.shape[0]
+    out = np.empty(q.shape, dtype=np.intp)
+    for g in range(n_g):
+        out[g] = np.searchsorted(b_v[g], q[g], side="left")
+    return out
 
 
 def batched_greedy_d2_kmeans_1d_fp16(

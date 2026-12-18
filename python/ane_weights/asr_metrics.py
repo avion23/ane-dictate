@@ -220,12 +220,31 @@ _WER_METRIC_KEYS: dict[str, tuple[str, str, str, str]] = {
 _KEEP_OPEN_ASR_MARKS: frozenset[str] = frozenset({"\u3099", "\u309a"})
 
 
+_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9']+")
+_WORD_CHAR_OK_CACHE: dict[str, bool] = {
+    chr(c): (chr(c) == "'" or unicodedata.category(chr(c))[0] in ("L", "M", "N"))
+    for c in range(256)
+}
+
+
 def _extract_word_tokens(text: str, *, strip_edge_apostrophe: bool = True) -> list[str]:
     """Splits text into word tokens keeping Unicode letters (L), marks (M), numbers (N), and inner apostrophes."""
+    if text.isascii():
+        raw = _ASCII_WORD_RE.findall(text)
+        if not strip_edge_apostrophe:
+            return raw
+        return [t for tok in raw if (t := tok.strip("'"))]
     tokens: list[str] = []
     buf: list[str] = []
+    cache = _WORD_CHAR_OK_CACHE
+    cat_fn = unicodedata.category
     for ch in text:
-        if ch == "'" or unicodedata.category(ch)[0] in ("L", "M", "N"):
+        ok = cache.get(ch)
+        if ok is None:
+            ok = cat_fn(ch)[0] in ("L", "M", "N")
+            if len(cache) < 4096:
+                cache[ch] = ok
+        if ok:
             buf.append(ch)
         elif buf:
             tok = "".join(buf)
@@ -1168,6 +1187,42 @@ def wer_counts(ref_text: str, hyp_text: str, *, language: str | None = "en") -> 
     return out
 
 
+_ALIGN_BITS = 20
+_ALIGN_MASK = (1 << _ALIGN_BITS) - 1
+_ALIGN_LIMIT = 1 << (_ALIGN_BITS - 1)
+_STEP_SUB = (1 << (3 * _ALIGN_BITS)) | (1 << (2 * _ALIGN_BITS))
+_STEP_DEL = (1 << (3 * _ALIGN_BITS)) | (1 << _ALIGN_BITS)
+_STEP_INS = (1 << (3 * _ALIGN_BITS)) | 1
+
+
+def _alignment_rows_packed(ref: Sequence[str], hyp: Sequence[str]) -> list[list[int]]:
+    """Bit-packed Wagner-Fischer table for canonical `(cost, subs, dels, ins)` lexicographic alignment."""
+    n_hyp = len(hyp)
+    step_sub = _STEP_SUB
+    step_del = _STEP_DEL
+    step_ins = _STEP_INS
+    prev = [j * step_ins for j in range(n_hyp + 1)]
+    rows = [prev]
+    for i, ref_word in enumerate(ref, 1):
+        cur_val = i * step_del
+        curr = [cur_val] * (n_hyp + 1)
+        prev_diag = prev[0]
+        for j, hyp_word in enumerate(hyp, 1):
+            prev_j = prev[j]
+            diag = prev_diag if ref_word == hyp_word else prev_diag + step_sub
+            delete = prev_j + step_del
+            insert = cur_val + step_ins
+            best = diag if diag <= delete else delete
+            if insert < best:
+                best = insert
+            curr[j] = best
+            cur_val = best
+            prev_diag = prev_j
+        rows.append(curr)
+        prev = curr
+    return rows
+
+
 def _alignment_rows(ref: Sequence[str], hyp: Sequence[str]) -> Iterable[list[tuple[int, int, int, int]]]:
     """Rows of the Wagner-Fischer table of the canonical optimal alignment: row i aligns ref[:i] with hyp[:j].
 
@@ -1199,6 +1254,35 @@ def edit_ops(ref: Sequence[str], hyp: Sequence[str]) -> tuple[int, int, int]:
     with the most matched words (hits = len(ref) - S - D and S + 2 D is fixed by the distance) and is unique.
     Only the newest row is kept: O(len(hyp)) memory.
     """
+    n_ref = len(ref)
+    n_hyp = len(hyp)
+    if n_ref == 0:
+        return 0, 0, n_hyp
+    if n_hyp == 0:
+        return 0, n_ref, 0
+    if n_ref + n_hyp < _ALIGN_LIMIT:
+        step_sub = _STEP_SUB
+        step_del = _STEP_DEL
+        step_ins = _STEP_INS
+        prev = [j * step_ins for j in range(n_hyp + 1)]
+        for i, ref_word in enumerate(ref, 1):
+            cur_val = i * step_del
+            prev_diag = prev[0]
+            prev[0] = cur_val
+            for j, hyp_word in enumerate(hyp, 1):
+                prev_j = prev[j]
+                diag = prev_diag if ref_word == hyp_word else prev_diag + step_sub
+                delete = prev_j + step_del
+                insert = cur_val + step_ins
+                best = diag if diag <= delete else delete
+                if insert < best:
+                    best = insert
+                prev[j] = best
+                cur_val = best
+                prev_diag = prev_j
+        cell = prev[-1]
+        mask = _ALIGN_MASK
+        return (cell >> (2 * _ALIGN_BITS)) & mask, (cell >> _ALIGN_BITS) & mask, cell & mask
     (last,) = deque(_alignment_rows(ref, hyp), maxlen=1)
     _, subs, dels, ins = last[-1]
     return subs, dels, ins
@@ -1210,16 +1294,37 @@ def hyp_word_hits(ref: Sequence[str], hyp: Sequence[str]) -> list[bool]:
     There are len(ref) - S - D of them. Where several alignments share those counts, the one traced back from
     the end of both texts with the diagonal step preferred is taken.
     """
-    table = list(_alignment_rows(ref, hyp))
-    hits = [False] * len(hyp)
-    i, j = len(ref), len(hyp)
+    n_ref = len(ref)
+    n_hyp = len(hyp)
+    hits = [False] * n_hyp
+    if n_ref == 0 or n_hyp == 0:
+        return hits
+    if n_ref + n_hyp < _ALIGN_LIMIT:
+        table = _alignment_rows_packed(ref, hyp)
+        step_sub = _STEP_SUB
+        step_del = _STEP_DEL
+        i, j = n_ref, n_hyp
+        while i > 0 and j > 0:
+            cell = table[i][j]
+            same = ref[i - 1] == hyp[j - 1]
+            if table[i - 1][j - 1] == (cell if same else cell - step_sub):
+                hits[j - 1] = same
+                i -= 1
+                j -= 1
+            elif table[i - 1][j] == cell - step_del:
+                i -= 1
+            else:
+                j -= 1
+        return hits
+    table_t = list(_alignment_rows(ref, hyp))
+    i, j = n_ref, n_hyp
     while i > 0 and j > 0:
-        cost, subs, dels, ins = table[i][j]
+        cost, subs, dels, ins = table_t[i][j]
         same = ref[i - 1] == hyp[j - 1]
-        if table[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
+        if table_t[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
             hits[j - 1] = same
             i, j = i - 1, j - 1
-        elif table[i - 1][j] == (cost - 1, subs, dels - 1, ins):
+        elif table_t[i - 1][j] == (cost - 1, subs, dels - 1, ins):
             i -= 1
         else:
             j -= 1
@@ -1233,6 +1338,24 @@ def char_distance(ref: str, hyp: str) -> int:
     the vertical +1 / -1 deltas in two integers, so one character of `hyp` costs a constant number of big-integer
     operations instead of len(ref) cell updates: O(len(hyp) * ceil(len(ref) / w)) for word size w.
     """
+    if ref == hyp:
+        return 0
+    if not ref or not hyp:
+        return len(ref) + len(hyp)
+    # Exact common prefix/suffix stripping preserves Levenshtein distance identically.
+    lo = 0
+    n_ref = len(ref)
+    n_hyp = len(hyp)
+    lim = n_ref if n_ref < n_hyp else n_hyp
+    while lo < lim and ref[lo] == hyp[lo]:
+        lo += 1
+    hi_r = n_ref
+    hi_h = n_hyp
+    while hi_r > lo and hi_h > lo and ref[hi_r - 1] == hyp[hi_h - 1]:
+        hi_r -= 1
+        hi_h -= 1
+    ref = ref[lo:hi_r]
+    hyp = hyp[lo:hi_h]
     if not ref or not hyp:
         return len(ref) + len(hyp)
     positions: dict[str, int] = {}
