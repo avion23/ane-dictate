@@ -294,7 +294,11 @@ fs::path ensure_e5_vault_root_dir() {
             return {};
         base_dir = fs::path(dirs.firstObject.UTF8String);
     }
-    const fs::path root = base_dir / "dev.anedictate.e5vault";
+    NSString *bundle_path = NSBundle.mainBundle.bundlePath;
+    const bool is_appex = bundle_path.length > 0 && [bundle_path hasSuffix:@".appex"];
+    NSString *bundle_id = NSBundle.mainBundle.bundleIdentifier;
+    const std::string_view bid = bundle_id.length > 0 ? std::string_view(bundle_id.UTF8String) : std::string_view{};
+    const fs::path root = base_dir / e5rt::vault_dir_name_for_bundle(bid, is_appex);
     std::error_code ec;
     if (!fs::is_directory(root, ec)) {
         fs::create_directories(root, ec);
@@ -776,10 +780,10 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const size_t min_e5_entries = paths.t112_stages.size();
 
 #if TARGET_OS_IPHONE
+        sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, min_e5_entries);
         const e5rt::E5CacheCounts e5_counts = count_e5_cache_entries();
         const bool parallel_warm =
             e5rt::is_coherent_warm_cache(e5_counts, min_e5_entries) && (avail_bytes >= (1024ULL << 20));
-        sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, min_e5_entries);
         if (!parallel_warm) {
             CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden,
                                                         /*allow_parallel_warm=*/false, fn_large, min_e5_entries);
