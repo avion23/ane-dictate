@@ -903,11 +903,11 @@ void validate_cohere_vocab(const CohereVocab &v) {
     }
 }
 
-template <typename T> inline size_t vec_capacity_bytes(const std::vector<T> &v) noexcept {
-    return v.capacity() * sizeof(T);
+template <typename Vec> inline size_t vec_capacity_bytes(const Vec &v) noexcept {
+    return v.capacity() * sizeof(typename Vec::value_type);
 }
 
-template <typename T> inline void release_vector(std::vector<T> &v) noexcept { std::vector<T>().swap(v); }
+template <typename Vec> inline void release_vector(Vec &v) noexcept { Vec().swap(v); }
 
 template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(ScratchT &sc, Fn &&fn) noexcept {
     fn(sc.cross_k);
@@ -1035,24 +1035,24 @@ struct DecodeSession {
             std::max(size_t(pf_cap) * size_t(std::max({d_dec, cq_dim, d_ffn})), size_t(valid_t) * size_t(d_enc));
         const size_t work_stride = size_t(std::max({2 * d_ffn, qkv_dim, cq_dim, d_dec}));
 
-        dsp::reserve_buf(sc.cross_k, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
-        dsp::reserve_buf(sc.cross_v, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
-        dsp::reserve_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
-        dsp::reserve_buf(sc.self_v, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
+        dsp::reset_buf(sc.cross_k, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
+        dsp::reset_buf(sc.cross_v, size_t(n_layers) * size_t(q_heads) * size_t(valid_t) * size_t(hd));
+        dsp::reset_buf(sc.self_k, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
+        dsp::reset_buf(sc.self_v, size_t(n_layers) * size_t(kv_heads) * size_t(max_pos) * size_t(hd));
         const size_t cross_score_slots =
             (valid_t > 128 && team.lanes() > 1) ? std::max<size_t>(team.lanes(), size_t(1)) * size_t(q_heads)
                                                 : size_t(q_heads);
         const size_t sa_score_slots = (gqa_group == 2 && (q_heads % 2) == 0) ? 2u : 1u;
-        dsp::reserve_buf(sc.logits, std::max(size_t(verif_cap) * size_t(n_vocab), kv_tmp_floats));
-        dsp::reserve_buf(sc.scores, sa_score_slots * align_up_32(size_t(max_pos)));
-        dsp::reserve_buf(sc.cross_scores, cross_score_slots * cross_score_stride);
-        dsp::reserve_buf(sc.cos_tab, size_t(hd));
-        dsp::reserve_buf(sc.q_buf, q_buf_bytes);
-        dsp::reserve_buf(sc.pf_s, size_t(pf_cap) * max_pf_blocks);
-        dsp::reserve_buf(sc.pf_x, size_t(pf_cap) * size_t(d_dec));
-        dsp::reserve_buf(sc.attn_cat, size_t(pf_cap) * size_t(std::max(d_dec, cq_dim)));
-        dsp::reserve_buf(sc.pf_gu, size_t(pf_cap) * work_stride);
-        dsp::reserve_buf(sc.token_attn, size_t(max_gen) * size_t(valid_t));
+        dsp::reset_buf(sc.logits, std::max(size_t(verif_cap) * size_t(n_vocab), kv_tmp_floats));
+        dsp::reset_buf(sc.scores, sa_score_slots * align_up_32(size_t(max_pos)));
+        dsp::reset_buf(sc.cross_scores, cross_score_slots * cross_score_stride);
+        dsp::reset_buf(sc.cos_tab, size_t(hd));
+        dsp::reset_buf(sc.q_buf, q_buf_bytes);
+        dsp::reset_buf(sc.pf_s, size_t(pf_cap) * max_pf_blocks);
+        dsp::reset_buf(sc.pf_x, size_t(pf_cap) * size_t(d_dec));
+        dsp::reset_buf(sc.attn_cat, size_t(pf_cap) * size_t(std::max(d_dec, cq_dim)));
+        dsp::reset_buf(sc.pf_gu, size_t(pf_cap) * work_stride);
+        dsp::reset_buf(sc.token_attn, size_t(max_gen) * size_t(valid_t));
 
         sc.history.clear();
         sc.history.reserve(size_t(max_pos));
@@ -2498,7 +2498,7 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
     // Pre-size sc.a [max(256*hw2, 4096*h3)] and sc.block once for all fused stages (zero mid-run reallocs).
-    float *x2 = dsp::reserve_buf(sc.a, std::max(size_t(sub_channels) * size_t(hw2), size_t(feat_dim) * size_t(h3)));
+    float *x2 = dsp::reset_buf(sc.a, std::max(size_t(sub_channels) * size_t(hw2), size_t(feat_dim) * size_t(h3)));
 
     const int max_tile_h1 = std::min(h1, 2 * conv0_tile_h2 + 1);
     const size_t max_tile_hw1 = size_t(max_tile_h1) * size_t(w1);
@@ -2510,7 +2510,7 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     constexpr int out_row_tile = 32;
     const size_t out_lane_stride = align_up_32(size_t(out_row_tile) * size_t(feat_dim));
 
-    float *blk = dsp::reserve_buf(
+    float *blk = dsp::reset_buf(
         sc.block, std::max({conv0_need, x5_floats + eff_lanes * pw1_lane_stride,
                             x5_floats + eff_lanes * pw2_lane_stride, eff_lanes * out_lane_stride}));
 
