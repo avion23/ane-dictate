@@ -117,9 +117,9 @@ bool transpose_planar_f16_to_row_checked(const float16_t *src, size_t stride, si
     for (; t < t8; t += 8) {
         float *d0 = dst + t * channels, *d1 = d0 + channels, *d2 = d1 + channels, *d3 = d2 + channels;
         float *d4 = d3 + channels, *d5 = d4 + channels, *d6 = d5 + channels, *d7 = d6 + channels;
-        const float16_t *col = src + t;
         size_t c = 0;
-        for (; c < c8; c += 8, col += 8 * stride) {
+        for (; c < c8; c += 8) {
+            const float16_t *col = src + c * stride + t;
             const float16x8_t h0 = vld1q_f16(col);
             const float16x8_t h1 = vld1q_f16(col + stride);
             const float16x8_t h2 = vld1q_f16(col + 2 * stride);
@@ -148,7 +148,8 @@ bool transpose_planar_f16_to_row_checked(const float16_t *src, size_t stride, si
             finish_row(q02_a.val[1], q46_a.val[1], true, d6 + c);
             finish_row(q02_b.val[1], q46_b.val[1], true, d7 + c);
         }
-        for (; c < channels; ++c, col += stride) {
+        for (; c < channels; ++c) {
+            const float16_t *col = src + c * stride + t;
             for (size_t k = 0; k < 8; ++k) {
                 const float v = float(col[k]);
                 scalar_bad |= non_finite_f32(v);

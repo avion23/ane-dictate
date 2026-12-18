@@ -637,10 +637,11 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     const bool had_stamp = e5rt::has_warm_stamp(stamp_file, stamp_fp);
     const size_t min_entries = std::max(k_cnt, min_coherent_entries);
     const bool cache_coherent = e5rt::is_coherent_warm_cache(e5_counts, min_entries);
-    const bool e5_warm = (cap == bucket_small) ? (cache_coherent && had_stamp) : cache_coherent;
+    const bool e5_warm = cache_coherent && had_stamp;
     verify_cold_e5_storage_or_throw(stage_paths, e5_warm);
     const size_t avail_bytes = os_proc_available_memory();
-    if (allow_parallel_warm && e5_warm && avail_bytes >= (1024ULL << 20)) {
+    if (allow_parallel_warm &&
+        e5rt::should_use_parallel_warm_load(e5_counts, min_entries, had_stamp, static_cast<uint64_t>(avail_bytes))) {
         max_parallel_stages = k_cnt;
     } else {
         max_parallel_stages = 1;
@@ -735,8 +736,13 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                     release_chain_io(chain);
                 }
                 malloc_zone_pressure_relief(nullptr, 0);
+                // Parallel warm load encountered an unexpected E5 cache miss / plan build fallback (e.g. different
+                // filesystem path with a matching stamp). Retry once sequentially; `load_stages_sequential` still
+                // fails loud via `throw_ane_cpu_fallback_error()` if ANE compilation genuinely falls back to CPU.
                 sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false);
-                throw_ane_cpu_fallback_error();
+                alloc_chain_backing(chain);
+                chain.stages.resize(k_cnt);
+                load_stages_sequential(stage_paths, chain, function_name);
             }
 #endif
 #endif
@@ -783,10 +789,14 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, min_e5_entries);
         const e5rt::E5CacheCounts e5_counts = count_e5_cache_entries();
         const bool high_headroom = (avail_bytes >= (1024ULL << 20));
-        const bool parallel_warm = e5rt::is_coherent_warm_cache(e5_counts, min_e5_entries) && high_headroom;
+        const std::string large_stamp_fp = stage_cache_fingerprint(paths.t112_stages, fn_large);
+        const bool had_large_stamp = e5rt::has_warm_stamp(warm_stamp_path(large_stamp_fp), large_stamp_fp);
+        const bool parallel_warm = e5rt::should_use_parallel_warm_load(
+            e5_counts, min_e5_entries, had_large_stamp, static_cast<uint64_t>(avail_bytes));
         // Low-RAM app extensions (< 1 GiB headroom) serialize ANE stage load + malloc pressure relief
         // strictly before mapping cpu_head.safetensors; high-headroom host app overlaps cpu_head with
-        // out-of-process anecompilerd compilation even on cold CDHash loads.
+        // out-of-process anecompilerd compilation even on cold CDHash loads while gating parallel stage
+        // dispatch strictly on `parallel_warm` (warm stamp + coherent E5 cache).
         if (!high_headroom) {
             CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden,
                                                         /*allow_parallel_warm=*/false, fn_large, min_e5_entries);

@@ -185,6 +185,16 @@ constexpr bool is_coherent_warm_cache(const E5CacheCounts &c, size_t min_entries
     return c.e5_bundles >= min_entries && c.milhash_dirs >= min_entries && c.e5_bundles >= c.milhash_dirs;
 }
 
+constexpr uint64_t kIosParallelWarmMinAvailBytes = 1024ULL << 20;
+
+// Parallel multi-stage ANE loading is only safe on iOS when BOTH the E5 cache has enough coherent bundles
+// AND a matching warm stamp exists for the exact stage fingerprint being loaded (preventing concurrent cold
+// E5 compiles when an older/different model path already populated the cache) with >= 1 GiB headroom.
+constexpr bool should_use_parallel_warm_load(const E5CacheCounts &c, size_t min_entries, bool had_stamp,
+                                             uint64_t avail_bytes) noexcept {
+    return is_coherent_warm_cache(c, min_entries) && had_stamp && avail_bytes >= kIosParallelWarmMinAvailBytes;
+}
+
 inline E5CacheCounts count_e5_cache_entries(const std::filesystem::path &os_dir) {
     namespace fs = std::filesystem;
     E5CacheCounts counts{};
@@ -383,6 +393,17 @@ inline void sanitize_e5_bundle_cache(const std::filesystem::path &os_dir, bool r
     }
 }
 
+inline std::string current_pid_tid_tag() {
+    uint64_t tid = 0;
+#if defined(__APPLE__)
+    if (::pthread_threadid_np(nullptr, &tid) != 0)
+        tid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(::pthread_self()));
+#else
+    tid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(::pthread_self()));
+#endif
+    return std::to_string(static_cast<long>(::getpid())) + "_" + std::to_string(static_cast<unsigned long long>(tid));
+}
+
 // Atomically copies src_dir -> dst_dir while preserving nanosecond file and directory mtimes so vault restore/snapshot
 // never stamps older entries with newer copy mtimes (preventing LRU age inversion against live builds).
 inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std::filesystem::path &dst_dir) {
@@ -391,19 +412,14 @@ inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std
     fs::create_directories(dst_dir.parent_path(), mk_ec);
     if (mk_ec)
         return false;
-    uint64_t tid = 0;
-#if defined(__APPLE__)
-    if (::pthread_threadid_np(nullptr, &tid) != 0)
-        tid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(::pthread_self()));
-#else
-    tid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(::pthread_self()));
-#endif
+    const std::string tag = current_pid_tid_tag();
     const fs::path tmp_dir =
-        dst_dir.parent_path() / (".vault_tmp_" + std::to_string(static_cast<long>(::getpid())) + "_" +
-                                 std::to_string(static_cast<unsigned long long>(tid)) + "_" +
-                                 dst_dir.filename().string());
+        dst_dir.parent_path() / (".vault_tmp_" + tag + "_" + dst_dir.filename().string() + ".staging");
+    const fs::path old_dir =
+        dst_dir.parent_path() / (".vault_old_" + tag + "_" + dst_dir.filename().string() + ".staging");
     std::error_code rm_ec;
     fs::remove_all(tmp_dir, rm_ec);
+    fs::remove_all(old_dir, rm_ec);
     std::error_code cp_ec;
     fs::copy(src_dir, tmp_dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, cp_ec);
     if (cp_ec) {
@@ -428,13 +444,29 @@ inline bool atomic_copy_dir_tree(const std::filesystem::path &src_dir, const std
         copy_path_mtime(rit->first, rit->second);
     copy_path_mtime(src_dir, tmp_dir);
 
-    fs::remove_all(dst_dir, rm_ec);
+    bool moved_old = false;
+    std::error_code ex_ec;
+    if (fs::exists(dst_dir, ex_ec)) {
+        std::error_code old_mv_ec;
+        fs::rename(dst_dir, old_dir, old_mv_ec);
+        if (old_mv_ec) {
+            fs::remove_all(dst_dir, rm_ec);
+        } else {
+            moved_old = true;
+        }
+    }
     std::error_code mv_ec;
     fs::rename(tmp_dir, dst_dir, mv_ec);
     if (mv_ec) {
+        if (moved_old) {
+            std::error_code restore_ec;
+            fs::rename(old_dir, dst_dir, restore_ec);
+        }
         fs::remove_all(tmp_dir, rm_ec);
         return false;
     }
+    if (moved_old)
+        fs::remove_all(old_dir, rm_ec);
     return true;
 }
 
@@ -659,7 +691,7 @@ inline void write_warm_stamp(const std::filesystem::path &stamp_path, std::strin
     if (stamp_path.empty())
         return;
     std::error_code ec;
-    const fs::path tmp = stamp_path.string() + ".tmp";
+    const fs::path tmp = stamp_path.string() + ".tmp." + current_pid_tid_tag();
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out)
@@ -720,7 +752,7 @@ inline void write_cached_plan_stats(const std::filesystem::path &cache_file, std
     if (cache_file.empty() || stats.total_ops == 0)
         return;
     std::error_code ec;
-    const fs::path tmp = cache_file.string() + ".tmp";
+    const fs::path tmp = cache_file.string() + ".tmp." + current_pid_tid_tag();
     {
         std::ofstream out(tmp, std::ios::trunc);
         if (!out)
@@ -790,7 +822,7 @@ inline void verify_cold_e5_storage_or_throw(const std::vector<std::filesystem::p
 }
 
 inline std::string vault_dir_name_for_bundle(std::string_view bundle_id, bool is_appex) {
-    if (!is_appex || bundle_id.empty())
+    if (!is_appex)
         return "dev.anedictate.e5vault";
     std::string safe;
     safe.reserve(bundle_id.size());

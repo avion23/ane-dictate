@@ -557,7 +557,8 @@ size_t leading_mute_offset(const float *window, size_t n) {
 
 } // namespace
 
-// Symmetric first/last sustained speech-level boundaries in window[0, n) (pure, zero-alloc, single statistics pass).
+// Symmetric first/last sustained speech-level boundaries in window[0, n) (pure, zero-alloc for <= 10.24 s, single
+// statistics pass).
 // `first`: start of the first >= 20 ms sustained speech span above speech gate, onset_ratio * room_floor, and
 // ambient_tail_ratio * window RMS (falling back to leading_mute_offset when window[lead, n) is uniformly audible).
 // `last`: end of the last >= 30 ms sustained speech span above speech gate, onset_ratio * 1.10 * room_floor (Martin

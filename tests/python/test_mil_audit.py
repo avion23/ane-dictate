@@ -335,3 +335,39 @@ def test_multifunction_inspect_compute_plan_recurses_and_fails_on_missing_placem
         "gpu_ops": 0,
         "non_ane_ops": [{"op": "l0_qkv", "device": "CPU"}],
     }
+
+
+def test_parse_mil_functions_tab_header_and_trailing_tokens(tmp_path: Path) -> None:
+    from ane_weights.mil_audit import parse_mil_functions
+
+    tab_mil = tmp_path / "tab.mil"
+    tab_mil.write_text(
+        'program(1.3)\n{\n  func\tmain<ios18>(tensor<fp16, [1]> x) {\n'
+        '    tensor<fp16, [1]> y = identity(x = x)[name = string("y")];\n'
+        '  } -> (y);\n}\n',
+        encoding="utf-8",
+    )
+    funcs = parse_mil_functions(tab_mil)
+    assert list(funcs.keys()) == ["main"]
+
+    nested_mil = tmp_path / "nested.mil"
+    nested_mil.write_text(
+        'program(1.3)\n{\n  func main<ios18>(tensor<fp16, [1]> x) {\n'
+        '    tensor<fp16, [1]> a = identity(x = x)[name = string("a")];\n'
+        '  func\trogue<ios18>(tensor<fp16, [1]> z) {\n'
+        '    tensor<fp16, [1]> b = identity(x = a)[name = string("b")];\n'
+        '  } -> (b);\n}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="nested or unclosed"):
+        parse_mil_functions(nested_mil)
+
+    inline_mil = tmp_path / "inline.mil"
+    inline_mil.write_text(
+        "program(1.3)\n{\n"
+        '  func main<ios18>(tensor<fp16, [1]> x) { tensor<fp16, [1]> y = identity(x = x)[name = string("y")];\n'
+        "  } -> (y);\n}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="outside function|unclosed"):
+        parse_mil_functions(inline_mil)
