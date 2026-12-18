@@ -89,25 +89,41 @@ def parse_mil_float(token: str) -> float:
 _FINITE_CHUNK_ELEMS = 262_144
 
 
-def _is_fp16_buffer_all_finite(mm: mmap.mmap, data_start: int, count: int) -> bool:
-    """Exact IEEE-754 binary16 finiteness check across every element in bounded chunks (zero float upcast)."""
+def _is_fp16_buffer_all_finite(
+    mm: mmap.mmap,
+    data_start: int,
+    count: int,
+    scratch: np.ndarray,
+) -> bool:
+    """Exact IEEE-754 binary16 finiteness check across every element via single-pass abs-bits max."""
     pos = 0
+    mask = np.uint16(0x7FFF)
     while pos < count:
         take = min(_FINITE_CHUNK_ELEMS, count - pos)
         u16 = np.frombuffer(mm, dtype="<u2", count=take, offset=data_start + pos * 2)
-        if bool(np.any((u16 & np.uint16(0x7C00)) == np.uint16(0x7C00))):
+        buf = scratch[:take]
+        np.bitwise_and(u16, mask, out=buf)
+        if int(buf.max()) >= 0x7C00:
             return False
         pos += take
     return True
 
 
-def _is_fp32_buffer_all_finite(mm: mmap.mmap, data_start: int, count: int) -> bool:
-    """Exact IEEE-754 binary32 finiteness check across every element in bounded chunks."""
+def _is_fp32_buffer_all_finite(
+    mm: mmap.mmap,
+    data_start: int,
+    count: int,
+    scratch: np.ndarray,
+) -> bool:
+    """Exact IEEE-754 binary32 finiteness check across every element via single-pass abs-bits max."""
     pos = 0
+    mask = np.uint32(0x7FFFFFFF)
     while pos < count:
         take = min(_FINITE_CHUNK_ELEMS, count - pos)
         u32 = np.frombuffer(mm, dtype="<u4", count=take, offset=data_start + pos * 4)
-        if bool(np.any((u32 & np.uint32(0x7F800000)) == np.uint32(0x7F800000))):
+        buf = scratch[:take]
+        np.bitwise_and(u32, mask, out=buf)
+        if int(buf.max()) >= 0x7F800000:
             return False
         pos += take
     return True
@@ -126,6 +142,8 @@ def index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int
     records: dict[int, tuple[int, int, int, int]] = {}
     off = 64
     last_end = 64
+    scratch_u16: np.ndarray | None = None
+    scratch_u32: np.ndarray | None = None
     for idx in range(count):
         if off + 64 > size:
             raise ValueError(f"{blob_path}: truncated record {idx} metadata at offset {off}")
@@ -142,12 +160,16 @@ def index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int
         if dtype == 1:
             if payload_bytes % 2 != 0:
                 raise ValueError(f"{blob_path}: misaligned FP16 record at offset {off}")
-            if not _is_fp16_buffer_all_finite(mm, data_start, payload_bytes // 2):
+            if scratch_u16 is None:
+                scratch_u16 = np.empty(_FINITE_CHUNK_ELEMS, dtype=np.uint16)
+            if not _is_fp16_buffer_all_finite(mm, data_start, payload_bytes // 2, scratch_u16):
                 raise ValueError(f"{blob_path}: non-finite FP16 weight record at offset {off}")
         elif dtype == 2:
             if payload_bytes % 4 != 0:
                 raise ValueError(f"{blob_path}: misaligned FP32 record at offset {off}")
-            if not _is_fp32_buffer_all_finite(mm, data_start, payload_bytes // 4):
+            if scratch_u32 is None:
+                scratch_u32 = np.empty(_FINITE_CHUNK_ELEMS, dtype=np.uint32)
+            if not _is_fp32_buffer_all_finite(mm, data_start, payload_bytes // 4, scratch_u32):
                 raise ValueError(f"{blob_path}: non-finite FP32 weight record at offset {off}")
         elif dtype in (8, 11):
             if padding_bits >= 8 or padding_bits % 4 != 0 or payload_bytes * 8 <= padding_bits:

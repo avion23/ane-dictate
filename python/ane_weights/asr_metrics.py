@@ -9,6 +9,7 @@ purely on strings, token lists, and in-memory utterance dictionaries.
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import unicodedata
@@ -262,9 +263,14 @@ def _extract_word_tokens(text: str, *, strip_edge_apostrophe: bool = True) -> li
     return tokens
 
 
+def _fold_chars(text: str) -> str:
+    return text if (text.isascii() and "`" not in text) else text.translate(_CHAR_FOLD)
+
+
 def normalize_words(text: str) -> list[str]:
     """Raw lowercase NFC words: marks/diacritics preserved, punctuation dropped, typographic apostrophes folded."""
-    composed = unicodedata.normalize("NFC", text.lower().translate(_CHAR_FOLD))
+    low = _fold_chars(text).lower()
+    composed = low if low.isascii() else unicodedata.normalize("NFC", low)
     return _extract_word_tokens(composed, strip_edge_apostrophe=True)
 
 
@@ -445,14 +451,19 @@ def _fold_spoken_numbers(tokens: Sequence[str]) -> list[str]:
     return out
 
 
+@functools.lru_cache(maxsize=64)
 def _language_code(language: str | None) -> str | None:
     """Lower-case primary subtag of a language code (``de_DE`` and ``de-AT`` are ``de``); None stays None."""
     if language is None:
         return None
-    code = re.split(r"[-_]", language.strip().lower(), maxsplit=1)[0]
-    if not code:
+    s = language.strip().lower()
+    for sep in ("-", "_"):
+        idx = s.find(sep)
+        if idx != -1:
+            s = s[:idx]
+    if not s:
         raise ValueError(f"empty language code: {language!r}")
-    return code
+    return s
 
 
 def is_english_language(language: str | None) -> bool:
@@ -1261,6 +1272,24 @@ def edit_ops(ref: Sequence[str], hyp: Sequence[str]) -> tuple[int, int, int]:
         return 0, 0, n_hyp
     if n_hyp == 0:
         return 0, n_ref, 0
+    # Strip exact common prefix & suffix (preserves canonical (S, D, I) identically).
+    lo = 0
+    lim = n_ref if n_ref < n_hyp else n_hyp
+    while lo < lim and ref[lo] == hyp[lo]:
+        lo += 1
+    hi_r = n_ref
+    hi_h = n_hyp
+    while hi_r > lo and hi_h > lo and ref[hi_r - 1] == hyp[hi_h - 1]:
+        hi_r -= 1
+        hi_h -= 1
+    if lo == hi_r:
+        return 0, 0, hi_h - lo
+    if lo == hi_h:
+        return 0, hi_r - lo, 0
+    ref = ref[lo:hi_r]
+    hyp = hyp[lo:hi_h]
+    n_ref = len(ref)
+    n_hyp = len(hyp)
     if n_ref + n_hyp < _ALIGN_LIMIT:
         step_sub = _STEP_SUB
         step_del = _STEP_DEL
@@ -1487,20 +1516,39 @@ def aligned_punct_counts(
     ref_words = [w for w, _ in ref_wp]
     hyp_words = [w for w, _ in hyp_wp]
 
-    table = list(_alignment_rows(ref_words, hyp_words))
-    i, j = len(ref_words), len(hyp_words)
     aligned_pairs: list[tuple[int, int]] = []
-    while i > 0 and j > 0:
-        cost, subs, dels, ins = table[i][j]
-        same = ref_words[i - 1] == hyp_words[j - 1]
-        if table[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
-            aligned_pairs.append((i - 1, j - 1))
-            i -= 1
-            j -= 1
-        elif table[i - 1][j] == (cost - 1, subs, dels - 1, ins):
-            i -= 1
-        else:
-            j -= 1
+    n_ref_w = len(ref_words)
+    n_hyp_w = len(hyp_words)
+    if n_ref_w + n_hyp_w < _ALIGN_LIMIT:
+        table_p = _alignment_rows_packed(ref_words, hyp_words)
+        step_sub = _STEP_SUB
+        step_del = _STEP_DEL
+        i, j = n_ref_w, n_hyp_w
+        while i > 0 and j > 0:
+            cell = table_p[i][j]
+            same = ref_words[i - 1] == hyp_words[j - 1]
+            if table_p[i - 1][j - 1] == (cell if same else cell - step_sub):
+                aligned_pairs.append((i - 1, j - 1))
+                i -= 1
+                j -= 1
+            elif table_p[i - 1][j] == cell - step_del:
+                i -= 1
+            else:
+                j -= 1
+    else:
+        table = list(_alignment_rows(ref_words, hyp_words))
+        i, j = n_ref_w, n_hyp_w
+        while i > 0 and j > 0:
+            cost, subs, dels, ins = table[i][j]
+            same = ref_words[i - 1] == hyp_words[j - 1]
+            if table[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
+                aligned_pairs.append((i - 1, j - 1))
+                i -= 1
+                j -= 1
+            elif table[i - 1][j] == (cost - 1, subs, dels - 1, ins):
+                i -= 1
+            else:
+                j -= 1
 
     tp_by_mark: Counter[str] = Counter()
     for ri, hj in aligned_pairs:
