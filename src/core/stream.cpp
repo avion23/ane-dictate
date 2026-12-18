@@ -574,12 +574,20 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     if (lead + 2 * cell > n)
         return {};
     const size_t cells = (n - lead) / cell;
+    std::array<double, 1024> stack_vars;
+    std::vector<double> heap_vars;
+    double *vars = stack_vars.data();
+    if (cells > stack_vars.size()) {
+        heap_vars.resize(cells);
+        vars = heap_vars.data();
+    }
     double ring[run] = {};
     double run_sum = 0.0, total = 0.0;
     double min_run = std::numeric_limits<double>::infinity();
     double max_run = 0.0;
     for (size_t c = 0; c < cells; ++c) {
         const double var = cell_variance_10ms(window + lead + c * cell);
+        vars[c] = var;
         total += var;
         run_sum += var - ring[c % run];
         ring[c % run] = var;
@@ -600,7 +608,7 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     const double first_min_var = first_thresh * first_thresh;
     bool prev_loud = false;
     for (size_t c = 0; c < cells; ++c) {
-        const bool loud = cell_variance_10ms(window + lead + c * cell) >= first_min_var;
+        const bool loud = vars[c] >= first_min_var;
         if (prev_loud && loud) {
             out.first = lead + (c - 1) * cell;
             break;
@@ -618,7 +626,7 @@ VoicedSpan voiced_span(const float *window, size_t n) {
     const size_t need_run = cells >= 3 ? 3 : 2;
     size_t loud_run = 0;
     for (size_t c = cells; c-- > 0;) {
-        if (cell_variance_10ms(window + lead + c * cell) >= last_min_var) {
+        if (vars[c] >= last_min_var) {
             if (++loud_run >= need_run) {
                 const size_t end_cell = c + need_run;
                 out.last = end_cell == cells ? n : (lead + end_cell * cell);
@@ -1573,17 +1581,20 @@ void LiveStream::trim_if_needed(const float *window, size_t window_len) {
     // Unsteady wordless room/desk noise (CV >= 0.5 so ambient_level never idles, while ASR finds 0 words):
     // compact at a quietest point once window_len > timed_context (2.8 s), keeping >= min_bucket_context (1.8 s)
     // inside single-pass small encoder buckets instead of drifting to 22 s run_long_cut passes.
-    const bool sparse_noise = sparse_wordless_noise(window, window_len);
-    const size_t wordless_cap =
-        sparse_noise ? std::max(timed_context, stream_rate + min_bucket_context) : single_bucket_limit;
-    const size_t wordless_keep = sparse_noise ? min_bucket_context : (timed_window_limit - stream_rate);
-    if (window_len > wordless_cap && !tail_dropped_ && last_words_.empty() && agreement_.committed.empty() &&
-        agreement_.pending.empty()) {
-        const size_t lo = std::max(stream_rate, window_len - wordless_cap);
-        const size_t cut = quietest_point(window, lo, window_len - wordless_keep);
-        if (cut >= stream_rate && window_len - cut >= wordless_keep)
-            apply_trim_cut(cut, window_len);
-        return;
+    if (!tail_dropped_ && last_words_.empty() && agreement_.committed.empty() && agreement_.pending.empty()) {
+        const size_t fast_cap = std::max(timed_context, stream_rate + min_bucket_context);
+        if (window_len > fast_cap) {
+            const bool sparse_noise = sparse_wordless_noise(window, window_len);
+            const size_t wordless_cap = sparse_noise ? fast_cap : single_bucket_limit;
+            const size_t wordless_keep = sparse_noise ? min_bucket_context : (timed_window_limit - stream_rate);
+            if (window_len > wordless_cap) {
+                const size_t lo = std::max(stream_rate, window_len - wordless_cap);
+                const size_t cut = quietest_point(window, lo, window_len - wordless_keep);
+                if (cut >= stream_rate && window_len - cut >= wordless_keep)
+                    apply_trim_cut(cut, window_len);
+                return;
+            }
+        }
     }
 
     if (window_len <= timed_window_limit)

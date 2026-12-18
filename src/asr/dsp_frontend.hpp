@@ -23,7 +23,7 @@ inline constexpr int mel_bins = mel_half + 1;
 inline constexpr int mel_bands = 128;
 inline constexpr int mel_hop = 160;
 inline constexpr int conv0_taps = 10; // 3x3 taps + bias
-inline constexpr size_t max_stem_lanes = 6;
+inline constexpr size_t max_stem_lanes = 8;
 
 template <typename Vec> inline typename Vec::value_type *reserve_buf(Vec &v, size_t count) {
     if (v.size() < count)

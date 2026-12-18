@@ -96,39 +96,67 @@ void f16_to_f32(const float16_t *src, float *dst, size_t n) {
 
 bool transpose_planar_f16_to_row_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
                                          float *dst) {
-    const size_t c4 = channels & ~size_t(3), t4 = valid_t & ~size_t(3);
+    const size_t c8 = channels & ~size_t(7), t8 = valid_t & ~size_t(7);
     const uint32x4_t mask = vdupq_n_u32(f32_exponent_mask);
     uint32x4_t bad = vdupq_n_u32(0);
+    const auto exponent_set = [&](float32x4_t v) noexcept {
+        return vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), mask), mask);
+    };
+    const auto finish_row = [&](float32x4_t a, float32x4_t b, bool high_half, float *out) noexcept {
+        const float16x8_t hv = vreinterpretq_f16_f32(
+            high_half ? vcombine_f32(vget_high_f32(a), vget_high_f32(b))
+                      : vcombine_f32(vget_low_f32(a), vget_low_f32(b)));
+        const float32x4_t f0 = vcvt_f32_f16(vget_low_f16(hv));
+        const float32x4_t f1 = vcvt_high_f32_f16(hv);
+        bad = vorrq_u32(bad, vorrq_u32(exponent_set(f0), exponent_set(f1)));
+        vst1q_f32(out, f0);
+        vst1q_f32(out + 4, f1);
+    };
     bool scalar_bad = false;
-    for (size_t t = 0; t < t4; t += 4) {
+    size_t t = 0;
+    for (; t < t8; t += 8) {
         float *d0 = dst + t * channels, *d1 = d0 + channels, *d2 = d1 + channels, *d3 = d2 + channels;
+        float *d4 = d3 + channels, *d5 = d4 + channels, *d6 = d5 + channels, *d7 = d6 + channels;
         const float16_t *col = src + t;
         size_t c = 0;
-        for (; c < c4; c += 4, col += 4 * stride) {
-            const float32x4_t r0 = vcvt_f32_f16(vld1_f16(col));
-            const float32x4_t r1 = vcvt_f32_f16(vld1_f16(col + stride));
-            const float32x4_t r2 = vcvt_f32_f16(vld1_f16(col + 2 * stride));
-            const float32x4_t r3 = vcvt_f32_f16(vld1_f16(col + 3 * stride));
-            const auto exponent_set = [&](float32x4_t v) {
-                return vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), mask), mask);
-            };
-            bad = vorrq_u32(vorrq_u32(bad, vorrq_u32(exponent_set(r0), exponent_set(r1))),
-                            vorrq_u32(exponent_set(r2), exponent_set(r3)));
-            const float32x4x2_t a = vtrnq_f32(r0, r1), b = vtrnq_f32(r2, r3);
-            vst1q_f32(d0 + c, vcombine_f32(vget_low_f32(a.val[0]), vget_low_f32(b.val[0])));
-            vst1q_f32(d1 + c, vcombine_f32(vget_low_f32(a.val[1]), vget_low_f32(b.val[1])));
-            vst1q_f32(d2 + c, vcombine_f32(vget_high_f32(a.val[0]), vget_high_f32(b.val[0])));
-            vst1q_f32(d3 + c, vcombine_f32(vget_high_f32(a.val[1]), vget_high_f32(b.val[1])));
+        for (; c < c8; c += 8, col += 8 * stride) {
+            const float16x8_t h0 = vld1q_f16(col);
+            const float16x8_t h1 = vld1q_f16(col + stride);
+            const float16x8_t h2 = vld1q_f16(col + 2 * stride);
+            const float16x8_t h3 = vld1q_f16(col + 3 * stride);
+            const float16x8_t h4 = vld1q_f16(col + 4 * stride);
+            const float16x8_t h5 = vld1q_f16(col + 5 * stride);
+            const float16x8_t h6 = vld1q_f16(col + 6 * stride);
+            const float16x8_t h7 = vld1q_f16(col + 7 * stride);
+
+            const float16x8x2_t p01 = vtrnq_f16(h0, h1);
+            const float16x8x2_t p23 = vtrnq_f16(h2, h3);
+            const float16x8x2_t p45 = vtrnq_f16(h4, h5);
+            const float16x8x2_t p67 = vtrnq_f16(h6, h7);
+
+            const float32x4x2_t q02_a = vtrnq_f32(vreinterpretq_f32_f16(p01.val[0]), vreinterpretq_f32_f16(p23.val[0]));
+            const float32x4x2_t q02_b = vtrnq_f32(vreinterpretq_f32_f16(p01.val[1]), vreinterpretq_f32_f16(p23.val[1]));
+            const float32x4x2_t q46_a = vtrnq_f32(vreinterpretq_f32_f16(p45.val[0]), vreinterpretq_f32_f16(p67.val[0]));
+            const float32x4x2_t q46_b = vtrnq_f32(vreinterpretq_f32_f16(p45.val[1]), vreinterpretq_f32_f16(p67.val[1]));
+
+            finish_row(q02_a.val[0], q46_a.val[0], false, d0 + c);
+            finish_row(q02_b.val[0], q46_b.val[0], false, d1 + c);
+            finish_row(q02_a.val[1], q46_a.val[1], false, d2 + c);
+            finish_row(q02_b.val[1], q46_b.val[1], false, d3 + c);
+            finish_row(q02_a.val[0], q46_a.val[0], true, d4 + c);
+            finish_row(q02_b.val[0], q46_b.val[0], true, d5 + c);
+            finish_row(q02_a.val[1], q46_a.val[1], true, d6 + c);
+            finish_row(q02_b.val[1], q46_b.val[1], true, d7 + c);
         }
         for (; c < channels; ++c, col += stride) {
-            for (size_t k = 0; k < 4; ++k) {
+            for (size_t k = 0; k < 8; ++k) {
                 const float v = float(col[k]);
                 scalar_bad |= non_finite_f32(v);
                 dst[(t + k) * channels + c] = v;
             }
         }
     }
-    for (size_t t = t4; t < valid_t; ++t) {
+    for (; t < valid_t; ++t) {
         float *row = dst + t * channels;
         for (size_t c = 0; c < channels; ++c) {
             const float v = float(src[c * stride + t]);
