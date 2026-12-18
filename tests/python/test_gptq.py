@@ -362,3 +362,23 @@ def test_greedy_d2_beats_uniform_quantile_on_heavy_tails_and_monotonic_group_gat
         lg = float(np.sum(rw_norm[sl] * np.sum((dg @ h) * dg, axis=1)))
         lr = float(np.sum(rw_norm[sl] * np.sum((dr @ h) * dr, axis=1)))
         assert lg <= lr + 1e-10 * max(lr, 1.0)
+
+
+def test_greedy_d2_constant_plateau_preserves_monotonic_bins() -> None:
+    """Repeated non-power-of-two plateaus (e.g., 0.3f32) must not trigger -1 ULP bin inversions in searchsorted."""
+    from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16
+
+    rng = np.random.default_rng(777)
+    w = np.full((4, 32, 32), np.float32(0.3), dtype=np.float32)
+    mask = rng.random(w.shape) < 0.05
+    w[mask] = rng.normal(0.0, 2.0, size=int(mask.sum())).astype(np.float32)
+    col_w = rng.uniform(0.01, 10.0, size=(32,)).astype(np.float64)
+
+    c_f32 = batched_greedy_d2_kmeans_1d_fp16(w, col_w, n_centroids=16)
+    c_f64 = batched_greedy_d2_kmeans_1d_fp16(w.astype(np.float64), col_w, n_centroids=16)
+    assert np.all(np.isfinite(c_f32))
+    assert np.all(np.diff(c_f32, axis=1) >= 0.0)
+    assert np.allclose(c_f32, c_f64, atol=1e-2)
+    # Plateau value 0.3 must be accurately represented in every group's LUT.
+    for g in range(4):
+        assert float(np.min(np.abs(c_f32[g] - 0.3))) < 1e-2

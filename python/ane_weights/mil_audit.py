@@ -225,7 +225,7 @@ def decode_milblob_tensor(
     return arr.reshape(shape)
 
 
-MIL_FUNC_HEADER_RE = re.compile(r"^\s*func\s+(?P<name>\w+)\b[^\{]*\((?P<params>[^)]*)\)\s*\{")
+MIL_FUNC_HEADER_RE = re.compile(r"^\s*func\s+(?P<name>\w+)\b[^\{]*\((?P<params>[^)]*)\)\s*\{\s*$")
 MIL_FUNC_RETURN_RE = re.compile(r"^\s*\}\s*->\s*\((?P<outputs>[^)]*)\)\s*;\s*$")
 
 
@@ -262,7 +262,7 @@ def parse_mil_functions(
     with mil_path.open("r", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.rstrip("\r\n")
-            if "func " in line:
+            if "func" in line:
                 hm = MIL_FUNC_HEADER_RE.match(line)
                 if hm is not None:
                     if cur_name is not None:

@@ -1101,7 +1101,7 @@ def paired_wer_bootstrap(
     ``prob_improved`` is the share of resamples with a negative delta, ``statistically_significant_95`` whether the
     95 % interval excludes zero. ``wins`` / ``losses`` / ``ties`` count utterances with fewer / more / as many
     errors, and ``sign_test_p_value`` is the exact two-sided binomial test of wins against losses.
-    O(n_boot * utterances) time, at most 256 resamples in memory at once.
+    O(n_boot * utterances) time, at most 64 resamples in memory at once.
     """
     if metric not in _WER_METRIC_KEYS:
         raise ValueError(f"unknown metric {metric!r}: expected one of {tuple(_WER_METRIC_KEYS)}")

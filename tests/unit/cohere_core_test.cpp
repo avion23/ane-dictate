@@ -3140,6 +3140,10 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: appex gets disjoint bundle-scoped vault name");
         check(e5rt::vault_dir_name_for_bundle("../bad/path", true) == "dev.anedictate.e5vault...badpath",
               "e5rt: vault_dir_name_for_bundle strips path separators");
+        check(e5rt::vault_dir_name_for_bundle("", true) == "dev.anedictate.e5vault.appex",
+              "e5rt: empty appex bundle_id stays isolated from host vault");
+        check(e5rt::vault_dir_name_for_bundle("/", true) == "dev.anedictate.e5vault.appex",
+              "e5rt: sanitized-empty appex bundle_id stays isolated from host vault");
         const fs::path multi_base = root / "multi_app_group";
         const fs::path host_os = root / "host_os";
         const fs::path worker_os = root / "worker_os";

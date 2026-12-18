@@ -640,7 +640,7 @@ def batched_greedy_d2_kmeans_1d_fp16(
     v_flat = np.clip(v_work, -FP16_MAX, FP16_MAX).reshape(n_groups, n_rows * n_cols)
     del v_work
     m_elems = v_flat.shape[1]
-    order = np.argsort(v_flat if use_f32_sort else v_flat.astype(np.float32), axis=1, kind="quicksort")
+    order = np.argsort(v_flat, axis=1, kind="quicksort")
     vs = np.take_along_axis(v_flat, order, axis=1)
     del v_flat
     if rw is None:
@@ -668,6 +668,11 @@ def batched_greedy_d2_kmeans_1d_fp16(
         w_red = np.add.reduceat(w_mid, edges[:-1], axis=1)
         wv_red = np.add.reduceat(w_mid * v_mid, edges[:-1], axis=1)
         v_red = wv_red / np.maximum(w_red, 1e-300)
+        # Clamp each reduced bin mean to its exact sorted bin interval [lo, hi] so float64 rounding never creates
+        # -1 ULP inversions in b_v across constant plateaus (required for exact np.searchsorted).
+        v_lo_bin = v_mid[:, edges[:-1]].astype(np.float64, copy=False)
+        v_hi_bin = v_mid[:, edges[1:] - 1].astype(np.float64, copy=False)
+        v_red = np.clip(v_red, v_lo_bin, v_hi_bin)
         v_lo = vs[:, :tail_k].astype(np.float64, copy=False)
         v_hi = vs[:, -tail_k:].astype(np.float64, copy=False)
         b_v = np.concatenate([v_lo, v_red, v_hi], axis=1)

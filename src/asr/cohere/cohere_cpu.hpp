@@ -376,6 +376,9 @@ class CohereHotwordTrie {
 // Uninitialized mmap-backed allocator (>= 256 KiB via MAP_ANON, unmapped immediately on deallocate) so large
 // transient Cohere scratch arenas neither trigger MALLOC_LARGE cache retention nor fault untouched tail pages.
 template <typename T> struct ScratchAllocator {
+    static_assert(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T> &&
+                      alignof(T) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                  "ScratchAllocator requires trivial types with default-new alignment");
     using value_type = T;
     static constexpr size_t mmap_threshold_bytes = size_t(256) << 10;
 
