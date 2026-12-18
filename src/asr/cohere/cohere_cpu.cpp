@@ -1381,7 +1381,7 @@ struct DecodeSession {
             const size_t sa_score_slots = (gqa_group == 2 && (q_heads % 2) == 0) ? 2u : 1u;
             const bool par_sa = (post_cnt >= 4 && team.lanes() > 1 && sa_score_slots * align_up_32(size_t(max_pos)) <= 2048u);
             parallel_for_checked(team, post_cnt, par_sa, "cohere: non-finite self-attention scores", [&](int row_i) {
-                alignas(128) std::array<float, 2048> local_sa_scores{};
+                alignas(128) std::array<float, 2048> local_sa_scores;
                 const int pos = base_pos + post_off + row_i;
                 float *attn_out = sc.attn_cat.data() + size_t(row_i) * size_t(d_dec);
                 run_self_attn(l, pos + 1, work + size_t(post_off + row_i) * size_t(qkv_dim), attn_out,
@@ -1399,7 +1399,7 @@ struct DecodeSession {
             const bool par_ca_heads = (!par_ca_rows && team.lanes() > 1 && valid_t >= 32 && q_heads > 1);
             parallel_for_checked(
                 team, post_cnt, par_ca_rows, "cohere: non-finite cross-attention scores", [&](int row_i, size_t lane_id) {
-                    alignas(128) std::array<float, 16 * 128> local_scores{};
+                    alignas(128) std::array<float, 16 * 128> local_scores;
                     float *s_buf = sc.cross_scores.data();
                     size_t s_stride = cross_score_stride;
                     if (par_ca_rows) {
