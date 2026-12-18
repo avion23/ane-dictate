@@ -1133,8 +1133,9 @@ def paired_wer_bootstrap(
     if n < len(refs):
         ref_arr = np.array([ref_arr[pos].sum() for pos in clusters.values()])
         diff_arr = np.array([diff_arr[pos].sum() for pos in clusters.values()])
-    for start in range(0, n_boot, _BOOTSTRAP_CHUNK):
-        draw = rng.integers(0, n, size=(min(_BOOTSTRAP_CHUNK, n_boot - start), n))
+    boot_chunk = min(_BOOTSTRAP_CHUNK, 64)
+    for start in range(0, n_boot, boot_chunk):
+        draw = rng.integers(0, n, size=(min(boot_chunk, n_boot - start), n))
         deltas[start : start + len(draw)] = 100.0 * diff_arr[draw].sum(axis=1) / ref_arr[draw].sum(axis=1)
     low, high = (float(q) for q in np.percentile(deltas, [2.5, 97.5]))
     return {

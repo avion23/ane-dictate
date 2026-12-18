@@ -86,6 +86,33 @@ def parse_mil_float(token: str) -> float:
     return float.fromhex(s) if s.startswith(("0x", "+0x", "-0x")) else float(s)
 
 
+_FINITE_CHUNK_ELEMS = 262_144
+
+
+def _is_fp16_buffer_all_finite(mm: mmap.mmap, data_start: int, count: int) -> bool:
+    """Exact IEEE-754 binary16 finiteness check across every element in bounded chunks (zero float upcast)."""
+    pos = 0
+    while pos < count:
+        take = min(_FINITE_CHUNK_ELEMS, count - pos)
+        u16 = np.frombuffer(mm, dtype="<u2", count=take, offset=data_start + pos * 2)
+        if bool(np.any((u16 & np.uint16(0x7C00)) == np.uint16(0x7C00))):
+            return False
+        pos += take
+    return True
+
+
+def _is_fp32_buffer_all_finite(mm: mmap.mmap, data_start: int, count: int) -> bool:
+    """Exact IEEE-754 binary32 finiteness check across every element in bounded chunks."""
+    pos = 0
+    while pos < count:
+        take = min(_FINITE_CHUNK_ELEMS, count - pos)
+        u32 = np.frombuffer(mm, dtype="<u4", count=take, offset=data_start + pos * 4)
+        if bool(np.any((u32 & np.uint32(0x7F800000)) == np.uint32(0x7F800000))):
+            return False
+        pos += take
+    return True
+
+
 def index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int, int, int]]:
     """Parses MILBlob v2 descriptors and verifies every FP16/FP32 record is finite."""
     size = len(mm)
@@ -115,18 +142,12 @@ def index_milblob_v2(mm: mmap.mmap, blob_path: Path) -> dict[int, tuple[int, int
         if dtype == 1:
             if payload_bytes % 2 != 0:
                 raise ValueError(f"{blob_path}: misaligned FP16 record at offset {off}")
-            arr = np.frombuffer(mm, dtype="<f2", count=payload_bytes // 2, offset=data_start)
-            all_finite = bool(np.all(np.isfinite(arr)))
-            del arr
-            if not all_finite:
+            if not _is_fp16_buffer_all_finite(mm, data_start, payload_bytes // 2):
                 raise ValueError(f"{blob_path}: non-finite FP16 weight record at offset {off}")
         elif dtype == 2:
             if payload_bytes % 4 != 0:
                 raise ValueError(f"{blob_path}: misaligned FP32 record at offset {off}")
-            arr = np.frombuffer(mm, dtype="<f4", count=payload_bytes // 4, offset=data_start)
-            all_finite = bool(np.all(np.isfinite(arr)))
-            del arr
-            if not all_finite:
+            if not _is_fp32_buffer_all_finite(mm, data_start, payload_bytes // 4):
                 raise ValueError(f"{blob_path}: non-finite FP32 weight record at offset {off}")
         elif dtype in (8, 11):
             if padding_bits >= 8 or padding_bits % 4 != 0 or payload_bytes * 8 <= padding_bits:
@@ -216,77 +237,79 @@ def parse_mil_functions(
     ops_by_name: dict[str, tuple[str, str, str, str]] = {}
     vars_by_name: dict[str, tuple[str, str, str, str]] = {}
 
-    for line in mil_path.read_text(encoding="utf-8").splitlines():
-        if "func " in line:
-            hm = MIL_FUNC_HEADER_RE.match(line)
-            if hm is not None:
-                if cur_name is not None:
-                    raise ValueError(f"{mil_path}: nested or unclosed MIL function {cur_name!r}")
-                cur_name = hm.group("name")
-                if cur_name in functions:
-                    raise ValueError(f"{mil_path}: duplicate MIL function {cur_name!r}")
-                cur_params = hm.group("params")
-                ops_by_name = {}
-                vars_by_name = {}
+    with mil_path.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.rstrip("\r\n")
+            if "func " in line:
+                hm = MIL_FUNC_HEADER_RE.match(line)
+                if hm is not None:
+                    if cur_name is not None:
+                        raise ValueError(f"{mil_path}: nested or unclosed MIL function {cur_name!r}")
+                    cur_name = hm.group("name")
+                    if cur_name in functions:
+                        raise ValueError(f"{mil_path}: duplicate MIL function {cur_name!r}")
+                    cur_params = hm.group("params")
+                    ops_by_name = {}
+                    vars_by_name = {}
+                    continue
+            if "->" in line:
+                rm = MIL_FUNC_RETURN_RE.match(line)
+                if rm is not None:
+                    if cur_name is None:
+                        raise ValueError(f"{mil_path}: unexpected MIL function return outside function")
+                    outs = [tok.strip() for tok in rm.group("outputs").split(",") if tok.strip()]
+                    ret_var = outs[0] if len(outs) == 1 else None
+                    if not ops_by_name:
+                        raise ValueError(f"{mil_path}: MIL function {cur_name!r} has no parsed operations")
+                    functions[cur_name] = (cur_params, ops_by_name, vars_by_name, ret_var)
+                    cur_name = None
+                    cur_params = ""
+                    ops_by_name = {}
+                    vars_by_name = {}
+                    continue
+            m = MIL_STMT_RE.match(line) if "=" in line else None
+            if m is None:
+                if "BLOBFILE" in line:
+                    raise ValueError(f"{mil_path}: unparsed BLOBFILE statement")
+                if MIL_NONFINITE_TOKEN_RE.search(line):
+                    raise ValueError(f"{mil_path}: unparsed MIL line contains non-finite literal: {line.strip()}")
                 continue
-        if "->" in line:
-            rm = MIL_FUNC_RETURN_RE.match(line)
-            if rm is not None:
-                if cur_name is None:
-                    raise ValueError(f"{mil_path}: unexpected MIL function return outside function")
-                outs = [tok.strip() for tok in rm.group("outputs").split(",") if tok.strip()]
-                ret_var = outs[0] if len(outs) == 1 else None
-                if not ops_by_name:
-                    raise ValueError(f"{mil_path}: MIL function {cur_name!r} has no parsed operations")
-                functions[cur_name] = (cur_params, ops_by_name, vars_by_name, ret_var)
-                cur_name = None
-                cur_params = ""
-                ops_by_name = {}
-                vars_by_name = {}
-                continue
-        m = MIL_STMT_RE.match(line) if "=" in line else None
-        if m is None:
-            if "BLOBFILE" in line:
-                raise ValueError(f"{mil_path}: unparsed BLOBFILE statement")
-            if MIL_NONFINITE_TOKEN_RE.search(line):
-                raise ValueError(f"{mil_path}: unparsed MIL line contains non-finite literal: {line.strip()}")
-            continue
-        if cur_name is None:
-            raise ValueError(f"{mil_path}: MIL statement outside function: {line.strip()}")
-        var, op, args, attrs = m.group("var", "op", "args", "attrs")
-        if "name" in attrs:
-            nm = MIL_NAME_RE.search(attrs)
-            op_name = nm.group(1) if nm is not None else var
-        else:
-            op_name = var
-        if op_name in ops_by_name or var in vars_by_name:
-            raise ValueError(f"{mil_path}: duplicate MIL definition {op_name!r} or {var!r} in func {cur_name!r}")
-        has_fp_attrs = "fp" in attrs
-        if has_fp_attrs and "val" in attrs:
-            for sm in MIL_SCALAR_RE.finditer(attrs):
-                dtype = sm.group("tdtype") or sm.group("sdtype")
-                if dtype in ("fp16", "fp32", "fp64"):
-                    _check_mil_float_value(mil_path, op_name, dtype, sm.group("val"), "scalar")
-        if has_fp_attrs or "fp" in args:
-            args_and_attrs = f"{args}, {attrs}"
-            for fm in MIL_FLOAT_CALL_RE.finditer(args_and_attrs):
-                _check_mil_float_value(mil_path, op_name, fm.group("dtype"), fm.group("val"), "scalar")
-            if "tensor<" in args_and_attrs:
-                for tm in MIL_TENSOR_LITERAL_RE.finditer(args_and_attrs):
-                    dtype = tm.group("dtype")
-                    raw_vals = tm.group("vals").replace("[", " ").replace("]", " ")
-                    if not raw_vals.strip():
-                        shape_dims = [s.strip() for s in tm.group("shape").split(",") if s.strip()]
-                        if not shape_dims or all(d != "0" for d in shape_dims):
-                            shape_txt = tm.group("shape")
-                            raise ValueError(
-                                f"{mil_path}: {op_name} has empty {dtype} tensor literal for shape [{shape_txt}]"
-                            )
-                        continue
-                    for tok in raw_vals.split(","):
-                        _check_mil_float_value(mil_path, op_name, dtype, tok, "tensor literal")
-        ops_by_name[op_name] = (op, var, args, attrs)
-        vars_by_name[var] = (op, op_name, args, attrs)
+            if cur_name is None:
+                raise ValueError(f"{mil_path}: MIL statement outside function: {line.strip()}")
+            var, op, args, attrs = m.group("var", "op", "args", "attrs")
+            if "name" in attrs:
+                nm = MIL_NAME_RE.search(attrs)
+                op_name = nm.group(1) if nm is not None else var
+            else:
+                op_name = var
+            if op_name in ops_by_name or var in vars_by_name:
+                raise ValueError(f"{mil_path}: duplicate MIL definition {op_name!r} or {var!r} in func {cur_name!r}")
+            has_fp_attrs = "fp" in attrs
+            if has_fp_attrs and "val" in attrs:
+                for sm in MIL_SCALAR_RE.finditer(attrs):
+                    dtype = sm.group("tdtype") or sm.group("sdtype")
+                    if dtype in ("fp16", "fp32", "fp64"):
+                        _check_mil_float_value(mil_path, op_name, dtype, sm.group("val"), "scalar")
+            if has_fp_attrs or "fp" in args:
+                args_and_attrs = f"{args}, {attrs}"
+                for fm in MIL_FLOAT_CALL_RE.finditer(args_and_attrs):
+                    _check_mil_float_value(mil_path, op_name, fm.group("dtype"), fm.group("val"), "scalar")
+                if "tensor<" in args_and_attrs:
+                    for tm in MIL_TENSOR_LITERAL_RE.finditer(args_and_attrs):
+                        dtype = tm.group("dtype")
+                        raw_vals = tm.group("vals").replace("[", " ").replace("]", " ")
+                        if not raw_vals.strip():
+                            shape_dims = [s.strip() for s in tm.group("shape").split(",") if s.strip()]
+                            if not shape_dims or all(d != "0" for d in shape_dims):
+                                shape_txt = tm.group("shape")
+                                raise ValueError(
+                                    f"{mil_path}: {op_name} has empty {dtype} tensor literal for shape [{shape_txt}]"
+                                )
+                            continue
+                        for tok in raw_vals.split(","):
+                            _check_mil_float_value(mil_path, op_name, dtype, tok, "tensor literal")
+            ops_by_name[op_name] = (op, var, args, attrs)
+            vars_by_name[var] = (op, op_name, args, attrs)
 
     if cur_name is not None:
         raise ValueError(f"{mil_path}: unclosed or truncated MIL function {cur_name!r}")

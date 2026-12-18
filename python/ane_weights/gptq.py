@@ -636,11 +636,18 @@ def batched_greedy_d2_kmeans_1d_fp16(
         rw = np.ones((n_groups, n_rows), dtype=np.float64)
 
     v_flat = np.clip(vals_arr, -FP16_MAX, FP16_MAX).reshape(n_groups, n_rows * n_cols)
-    w_flat = (rw[:, :, None] * cw[None, None, :]).reshape(n_groups, n_rows * n_cols)
+    del vals_arr
     m_elems = v_flat.shape[1]
     order = np.argsort(v_flat.astype(np.float32), axis=1, kind="quicksort")
     vs = np.take_along_axis(v_flat, order, axis=1)
-    ws = np.maximum(np.take_along_axis(w_flat, order, axis=1), 1e-30)
+    del v_flat
+    if row_weights is None:
+        ws = np.maximum(cw[order % n_cols], 1e-30)
+    else:
+        w_flat = (rw[:, :, None] * cw[None, None, :]).reshape(n_groups, n_rows * n_cols)
+        ws = np.maximum(np.take_along_axis(w_flat, order, axis=1), 1e-30)
+        del w_flat
+    del order
 
     tail_k = 32
     mid_bins = 256
