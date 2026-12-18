@@ -3129,6 +3129,32 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         const e5rt::E5CacheCounts rc = e5rt::count_e5_cache_entries(os_iso);
         check(rc.e5_bundles == 3 && rc.milhash_dirs == 3,
               "e5rt: restore_e5_cache_from_vault restores 3-entry t112 cache and isolates inner ec errors");
+
+        const std::string host_vault = e5rt::vault_dir_name_for_bundle("dev.anedictate.AneDictate", false);
+        const std::string worker_vault =
+            e5rt::vault_dir_name_for_bundle("dev.anedictate.AneDictate.speechworker", true);
+        check(host_vault == "dev.anedictate.e5vault", "e5rt: host app uses canonical dev.anedictate.e5vault");
+        check(worker_vault == "dev.anedictate.e5vault.dev.anedictate.AneDictate.speechworker",
+              "e5rt: appex gets disjoint bundle-scoped vault name");
+        check(e5rt::vault_dir_name_for_bundle("../bad/path", true) == "dev.anedictate.e5vault...badpath",
+              "e5rt: vault_dir_name_for_bundle strips path separators");
+        const fs::path multi_base = root / "multi_app_group";
+        const fs::path host_os = root / "host_os";
+        const fs::path worker_os = root / "worker_os";
+        const std::string h_eh(40, '7'), h_mh(40, '8');
+        const std::string w_eh(40, '9'), w_mh(40, 'a');
+        write_bytes(host_os / h_eh / "H15.bundle" / "H15.e5", std::string(512, 'H'));
+        write_bytes(host_os / h_eh / "H15.bundle" / "main" / "main_ane" / "model.anehash", std::string(129, 'H'));
+        write_bytes(host_os / h_mh / "model.milhash", h_mh + "\n");
+        write_bytes(worker_os / w_eh / "H15.bundle" / "H15.e5", std::string(512, 'W'));
+        write_bytes(worker_os / w_eh / "H15.bundle" / "main" / "main_ane" / "model.anehash", std::string(129, 'W'));
+        write_bytes(worker_os / w_mh / "model.milhash", w_mh + "\n");
+        e5rt::snapshot_e5_cache_to_vault(worker_os, multi_base / worker_vault / "24C69");
+        e5rt::snapshot_e5_cache_to_vault(host_os, multi_base / host_vault / "24C69");
+        check(fs::exists(multi_base / worker_vault / "24C69" / w_eh / "H15.bundle" / "H15.e5"),
+              "e5rt: host sync preserves worker appex vault entries");
+        check(fs::exists(multi_base / host_vault / "24C69" / h_eh / "H15.bundle" / "H15.e5"),
+              "e5rt: worker sync preserves host app vault entries");
     }
 
     fs::remove_all(root);

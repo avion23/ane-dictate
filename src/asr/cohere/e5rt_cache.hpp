@@ -789,4 +789,20 @@ inline void verify_cold_e5_storage_or_throw(const std::vector<std::filesystem::p
     }
 }
 
+inline std::string vault_dir_name_for_bundle(std::string_view bundle_id, bool is_appex) {
+    if (!is_appex || bundle_id.empty())
+        return "dev.anedictate.e5vault";
+    std::string safe;
+    safe.reserve(bundle_id.size());
+    for (const char ch : bundle_id) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                        ch == '.' || ch == '-' || ch == '_';
+        if (ok)
+            safe.push_back(ch);
+    }
+    if (safe.empty() || safe == "." || safe == "..")
+        return "dev.anedictate.e5vault.appex";
+    return "dev.anedictate.e5vault." + safe;
+}
+
 } // namespace dictate::cohere::e5rt
