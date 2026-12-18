@@ -3013,6 +3013,12 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: 3 large entries does NOT satisfy dual-bucket (6-entry) warm coherence for cold t32");
         check(e5rt::is_coherent_warm_cache(dual_warm, 6) && e5rt::is_coherent_warm_cache(dual_warm, 3),
               "e5rt: 6 entries satisfies both dual-bucket and single-bucket warm coherence");
+        check(!e5rt::should_use_parallel_warm_load(large_only, 3, /*had_stamp=*/false, 2048ULL << 20),
+              "e5rt: parallel warm load MUST be disabled when warm stamp is missing (prevents parallel cold compile)");
+        check(!e5rt::should_use_parallel_warm_load(large_only, 3, /*had_stamp=*/true, (1024ULL << 20) - 1),
+              "e5rt: parallel warm load disabled below 1 GiB available memory");
+        check(e5rt::should_use_parallel_warm_load(large_only, 3, /*had_stamp=*/true, 1024ULL << 20),
+              "e5rt: parallel warm load enabled only with coherent cache + matching stamp + >= 1 GiB");
     }
 
     // 5. Cold storage preflight threshold checks & CPU fallback footprint detector.

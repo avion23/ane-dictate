@@ -184,6 +184,16 @@ constexpr bool is_coherent_warm_cache(const E5CacheCounts &c, size_t min_entries
     return c.e5_bundles >= min_entries && c.milhash_dirs >= min_entries && c.e5_bundles >= c.milhash_dirs;
 }
 
+constexpr uint64_t kIosParallelWarmMinAvailBytes = 1024ULL << 20;
+
+// Parallel multi-stage ANE loading is only safe on iOS when BOTH the E5 cache has enough coherent bundles
+// AND a matching warm stamp exists for the exact stage fingerprint being loaded (preventing concurrent cold
+// E5 compiles when an older/different model path already populated the cache) with >= 1 GiB headroom.
+constexpr bool should_use_parallel_warm_load(const E5CacheCounts &c, size_t min_entries, bool had_stamp,
+                                             uint64_t avail_bytes) noexcept {
+    return is_coherent_warm_cache(c, min_entries) && had_stamp && avail_bytes >= kIosParallelWarmMinAvailBytes;
+}
+
 inline E5CacheCounts count_e5_cache_entries(const std::filesystem::path &os_dir) {
     namespace fs = std::filesystem;
     E5CacheCounts counts{};
