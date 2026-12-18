@@ -324,15 +324,22 @@ struct Job {
     float x_scale;
     float *y;
     size_t chunk_rows;
+    bool static_split;
     alignas(128) std::atomic<size_t> next_row;
 
-    Job(Matrix8View m_, const int8_t *x_, float xs_, float *y_, size_t chunk_)
-        : m(m_), x(x_), x_scale(xs_), y(y_), chunk_rows(chunk_), next_row(0) {}
+    Job(Matrix8View m_, const int8_t *x_, float xs_, float *y_, size_t chunk_, bool static_split_ = false)
+        : m(m_), x(x_), x_scale(xs_), y(y_), chunk_rows(chunk_), static_split(static_split_), next_row(0) {}
 };
 
-template <bool HasBias> void run_lane(void *ctx, size_t /*lane*/) {
+template <bool HasBias> void run_lane(void *ctx, size_t lane) {
     auto &p = *static_cast<Job *>(ctx);
     const Matrix8View m = p.m;
+    if (p.static_split) {
+        const size_t r0 = lane * p.chunk_rows;
+        if (r0 < m.rows)
+            run_rows<HasBias>(m, p.x, p.x_scale, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
+        return;
+    }
     for (;;) {
         const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
         if (r0 >= m.rows)
@@ -750,15 +757,22 @@ struct JobB64 {
     const float *x_scales;
     float *y;
     size_t chunk_rows;
+    bool static_split;
     alignas(128) std::atomic<size_t> next_row;
 
-    JobB64(Matrix8View m_, const int8_t *x_, const float *xs_, float *y_, size_t chunk_)
-        : m(m_), x(x_), x_scales(xs_), y(y_), chunk_rows(chunk_), next_row(0) {}
+    JobB64(Matrix8View m_, const int8_t *x_, const float *xs_, float *y_, size_t chunk_, bool static_split_ = false)
+        : m(m_), x(x_), x_scales(xs_), y(y_), chunk_rows(chunk_), static_split(static_split_), next_row(0) {}
 };
 
-template <bool HasBias> void run_lane_b64(void *ctx, size_t /*lane*/) {
+template <bool HasBias> void run_lane_b64(void *ctx, size_t lane) {
     auto &p = *static_cast<JobB64 *>(ctx);
     const Matrix8View m = p.m;
+    if (p.static_split) {
+        const size_t r0 = lane * p.chunk_rows;
+        if (r0 < m.rows)
+            run_rows_b64<HasBias>(m, p.x, p.x_scales, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
+        return;
+    }
     for (;;) {
         const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
         if (r0 >= m.rows)
@@ -940,9 +954,15 @@ uint64_t spin_yield_park(const std::atomic<uint64_t> &word, std::atomic<bool> &w
     return cur;
 }
 
+constexpr size_t static_chunk_rows(size_t rows, size_t lanes, size_t align) noexcept {
+    const size_t eff = std::max<size_t>(lanes, 1u);
+    const size_t per = (rows + eff - 1u) / eff;
+    return ((per + align - 1u) / align) * align;
+}
+
 template <typename ParallelFn>
 void gemv8_impl(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t max_lanes_cap,
-                size_t min_parallel_weights, const char *ctx, ParallelFn &&run_parallel) {
+                size_t min_parallel_weights, bool static_split, const char *ctx, ParallelFn &&run_parallel) {
     validate_matrix_shape(m, ctx);
     if (m.rows == 0)
         return;
@@ -960,7 +980,8 @@ void gemv8_impl(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t 
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && m.rows * m.cols >= min_parallel_weights)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
                                : 1;
-    const size_t chunk = stream_chunk_rows(m.rows, allowed);
+    const size_t chunk =
+        static_split ? static_chunk_rows(m.rows, allowed, m.cols >= 1024 ? 2u : 4u) : stream_chunk_rows(m.rows, allowed);
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
@@ -969,7 +990,7 @@ void gemv8_impl(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t 
             run_rows<true>(m, x, x_scale, y, 0, m.rows);
         return;
     }
-    Job job(m, x, x_scale, y, chunk);
+    Job job(m, x, x_scale, y, chunk, static_split);
     run_parallel(eff, !m.bias ? &run_lane<false> : &run_lane<true>, &job);
 }
 
@@ -982,7 +1003,8 @@ void gemm8_impl(Matrix8View m, const int8_t *x, const float *x_scale, size_t bat
     if (!x_scale)
         throw std::invalid_argument(std::string(ctx) + ": null x_scale pointer");
     if (batch == 1) {
-        gemv8_impl(m, x, x_scale[0], y, max_lanes_cap, min_parallel_work, ctx, std::forward<ParallelFn>(run_parallel));
+        gemv8_impl(m, x, x_scale[0], y, max_lanes_cap, min_parallel_work, /*static_split=*/false, ctx,
+                   std::forward<ParallelFn>(run_parallel));
         return;
     }
     if (!m.w || !m.scale || !x || !y)
@@ -1005,7 +1027,7 @@ void gemm8_impl(Matrix8View m, const int8_t *x, const float *x_scale, size_t bat
 
 template <typename ParallelFn>
 void gemv8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t max_lanes_cap,
-                    size_t min_parallel_weights, const char *ctx, ParallelFn &&run_parallel) {
+                    size_t min_parallel_weights, bool static_split, const char *ctx, ParallelFn &&run_parallel) {
     validate_matrix_shape(m, ctx);
     if (m.rows == 0)
         return;
@@ -1025,7 +1047,8 @@ void gemv8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, float
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && m.rows * m.cols >= min_parallel_weights)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
                                : 1;
-    const size_t chunk = stream_chunk_rows(m.rows, allowed);
+    const size_t chunk =
+        static_split ? static_chunk_rows(m.rows, allowed, m.cols >= 1024 ? 2u : 4u) : stream_chunk_rows(m.rows, allowed);
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
@@ -1034,7 +1057,7 @@ void gemv8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, float
             run_rows_b64<true>(m, x, x_scales, y, 0, m.rows);
         return;
     }
-    JobB64 job(m, x, x_scales, y, chunk);
+    JobB64 job(m, x, x_scales, y, chunk, static_split);
     run_parallel(eff, !m.bias ? &run_lane_b64<false> : &run_lane_b64<true>, &job);
 }
 
@@ -1047,7 +1070,8 @@ void gemm8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, size_
     if (!x_scales)
         throw std::invalid_argument(std::string(ctx) + ": null x_scales pointer");
     if (batch == 1) {
-        gemv8_b64_impl(m, x, x_scales, y, max_lanes_cap, min_parallel_work, ctx, std::forward<ParallelFn>(run_parallel));
+        gemv8_b64_impl(m, x, x_scales, y, max_lanes_cap, min_parallel_work, /*static_split=*/false, ctx,
+                       std::forward<ParallelFn>(run_parallel));
         return;
     }
     if (!m.w || !m.scale || !x || !y)
@@ -1125,6 +1149,51 @@ void dot_row_r1_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restric
         acc = std::fma(float(adj), eff_s, acc);
     }
     y[0] = HasBias ? (bias[0] + acc) : acc;
+}
+
+// 2-row x 128-col unrolled zero-vsub Q4_b64 NEON SDOT kernel for wide matrices (cols >= 1024):
+// caps active memory streams per core at 4 (2 weights + 2 scales) so M-series L2/DRAM stream prefetchers stay locked
+// across cold 2.0B decoder weights while keeping exact sequential block-64 FMA order.
+template <bool HasBias>
+void dot_rows2_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restrict__ sw,
+                      const float *__restrict__ bias, const int8_t *__restrict__ x, const float *__restrict__ x_scales,
+                      const int32_t *__restrict__ x_bias8, size_t cols, float *__restrict__ y) {
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
+    const size_t stride = cols >> 1;
+    const size_t nb = cols / q4_block_size;
+    const uint8_t *p0 = w, *p1 = p0 + stride;
+    const float16_t *sw0 = sw, *sw1 = sw0 + nb;
+    float32x2_t acc = vdup_n_f32(0.f);
+    const auto step64 = [&](size_t c, size_t b) noexcept {
+        const size_t o = c >> 1;
+        const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
+        const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
+        const uint8x16_t r0a = vld1q_u8(p0 + o), r0b = vld1q_u8(p0 + o + 16);
+        const uint8x16_t r1a = vld1q_u8(p1 + o), r1b = vld1q_u8(p1 + o + 16);
+        const int32x4_t a0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(r0a, mask_lo)), x0),
+                                       vreinterpretq_s8_u8(vandq_u8(r0b, mask_lo)), x1);
+        const int32x4_t b0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vshrq_n_u8(r0a, 4)), x2),
+                                       vreinterpretq_s8_u8(vshrq_n_u8(r0b, 4)), x3);
+        const int32x4_t a1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vandq_u8(r1a, mask_lo)), x0),
+                                       vreinterpretq_s8_u8(vandq_u8(r1b, mask_lo)), x1);
+        const int32x4_t b1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vshrq_n_u8(r1a, 4)), x2),
+                                       vreinterpretq_s8_u8(vshrq_n_u8(r1b, 4)), x3);
+        const int32x4_t p = vpaddq_s32(vaddq_s32(a0, b0), vaddq_s32(a1, b1));
+        const int32x2_t sum2 = vget_low_s32(vpaddq_s32(p, p));
+        const int32x2_t adj = vsub_s32(sum2, vdup_n_s32(x_bias8[b]));
+        const float32x2_t sw_f = {float(sw0[b]), float(sw1[b])};
+        acc = vfma_f32(acc, vcvt_f32_s32(adj), vmul_n_f32(sw_f, x_scales[b]));
+    };
+    size_t c = 0, b = 0;
+    for (; c + 128 <= cols; c += 128, b += 2) {
+        step64(c, b);
+        step64(c + 64, b + 1);
+    }
+    for (; c < cols; c += q4_block_size, ++b)
+        step64(c, b);
+    if constexpr (HasBias)
+        acc = vadd_f32(vld1_f32(bias), acc);
+    vst1_f32(y, acc);
 }
 
 // 4-row zero-vsub Q4_b64 NEON SDOT kernel: unpacks 4-bit nibbles directly in registers into SDOT (0 DRAM expansion).
@@ -1299,6 +1368,15 @@ void run_rows_q4_b64(Matrix4View m, const int8_t *x, const float *x_scales, cons
     const size_t stride = m.cols >> 1;
     const size_t nb = m.cols / q4_block_size;
     size_t r = r_start;
+    if (m.cols >= 1024) {
+        for (; r + 2 <= r_end; r += 2)
+            dot_rows2_q4_b64<HasBias>(m.w + r * stride, m.scale + r * nb, HasBias ? bias + r : nullptr, x, x_scales,
+                                      x_bias8, m.cols, y + r);
+        for (; r < r_end; ++r)
+            dot_row_r1_q4_b64<HasBias>(m.w + r * stride, m.scale + r * nb, HasBias ? bias + r : nullptr, x, x_scales,
+                                       x_bias8, m.cols, y + r);
+        return;
+    }
     for (; r + 4 <= r_end; r += 4)
         dot_rows4_q4_b64<HasBias>(m.w + r * stride, m.scale + r * nb, HasBias ? bias + r : nullptr, x, x_scales,
                                   x_bias8, m.cols, y + r);
@@ -1314,15 +1392,24 @@ struct JobQ4B64 {
     const int32_t *x_bias8;
     float *y;
     size_t chunk_rows;
+    bool static_split;
     alignas(128) std::atomic<size_t> next_row;
 
-    JobQ4B64(Matrix4View m_, const int8_t *x_, const float *xs_, const int32_t *xb_, float *y_, size_t chunk_)
-        : m(m_), x(x_), x_scales(xs_), x_bias8(xb_), y(y_), chunk_rows(chunk_), next_row(0) {}
+    JobQ4B64(Matrix4View m_, const int8_t *x_, const float *xs_, const int32_t *xb_, float *y_, size_t chunk_,
+             bool static_split_ = false)
+        : m(m_), x(x_), x_scales(xs_), x_bias8(xb_), y(y_), chunk_rows(chunk_), static_split(static_split_), next_row(0) {
+    }
 };
 
-template <bool HasBias> void run_lane_q4_b64(void *ctx, size_t /*lane*/) {
+template <bool HasBias> void run_lane_q4_b64(void *ctx, size_t lane) {
     auto &p = *static_cast<JobQ4B64 *>(ctx);
     const Matrix4View m = p.m;
+    if (p.static_split) {
+        const size_t r0 = lane * p.chunk_rows;
+        if (r0 < m.rows)
+            run_rows_q4_b64<HasBias>(m, p.x, p.x_scales, p.x_bias8, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
+        return;
+    }
     for (;;) {
         const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
         if (r0 >= m.rows)
@@ -1407,7 +1494,7 @@ template <bool HasBias> void run_gemm_lane_q4_b64(void *ctx, size_t /*lane*/) {
 
 template <typename ParallelFn>
 void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, float *y, size_t max_lanes_cap,
-                    size_t min_parallel_weights, const char *ctx, ParallelFn &&run_parallel) {
+                    size_t min_parallel_weights, bool static_split, const char *ctx, ParallelFn &&run_parallel) {
     validate_matrix4_shape(m, ctx);
     if (m.rows == 0)
         return;
@@ -1437,7 +1524,9 @@ void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, float
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && m.rows * m.cols >= min_parallel_weights)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
                                : 1;
-    const size_t chunk = (stream_chunk_rows(m.rows, allowed) + 3u) & ~size_t(3u);
+    const size_t row_align = m.cols >= 1024 ? size_t(2u) : size_t(4u);
+    const size_t chunk = static_split ? static_chunk_rows(m.rows, allowed, row_align)
+                                      : ((stream_chunk_rows(m.rows, allowed) + row_align - 1u) & ~(row_align - 1u));
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
@@ -1446,7 +1535,7 @@ void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, float
             run_rows_q4_b64<true>(m, x, x_scales, xb_ptr, y, 0, m.rows);
         return;
     }
-    JobQ4B64 job(m, x, x_scales, xb_ptr, y, chunk);
+    JobQ4B64 job(m, x, x_scales, xb_ptr, y, chunk, static_split);
     run_parallel(eff, !m.bias ? &run_lane_q4_b64<false> : &run_lane_q4_b64<true>, &job);
 }
 
@@ -1459,7 +1548,8 @@ void gemm4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, size_
     if (!x_scales)
         throw std::invalid_argument(std::string(ctx) + ": null x_scales pointer");
     if (batch == 1) {
-        gemv4_b64_impl(m, x, x_scales, y, max_lanes_cap, min_parallel_work, ctx, std::forward<ParallelFn>(run_parallel));
+        gemv4_b64_impl(m, x, x_scales, y, max_lanes_cap, min_parallel_work, /*static_split=*/false, ctx,
+                       std::forward<ParallelFn>(run_parallel));
         return;
     }
     if (!m.w || !m.scale || !x || !y)
@@ -1695,8 +1785,8 @@ constexpr size_t team_min_weights = 16384;
 constexpr size_t max_lanes = LaneTeam::max_team_lanes;
 
 void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes) {
-    gemv8_impl(m, x, x_scale, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemv8",
-               [](size_t eff, void (*fn)(void *, size_t), void *job) {
+    gemv8_impl(m, x, x_scale, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights,
+               /*static_split=*/false, "gemv8", [](size_t eff, void (*fn)(void *, size_t), void *job) {
                    dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
                });
 }
@@ -1709,8 +1799,8 @@ void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, f
 }
 
 void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t lanes) {
-    gemv8_b64_impl(m, x, x_scales, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemv8_b64",
-                   [](size_t eff, void (*fn)(void *, size_t), void *job) {
+    gemv8_b64_impl(m, x, x_scales, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights,
+                   /*static_split=*/false, "gemv8_b64", [](size_t eff, void (*fn)(void *, size_t), void *job) {
                        dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
                    });
 }
@@ -1723,8 +1813,8 @@ void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t bat
 }
 
 void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y, size_t lanes) {
-    gemv4_b64_impl(m, x, x_scales, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemv4_b64",
-                   [](size_t eff, void (*fn)(void *, size_t), void *job) {
+    gemv4_b64_impl(m, x, x_scales, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights,
+                   /*static_split=*/false, "gemv4_b64", [](size_t eff, void (*fn)(void *, size_t), void *job) {
                        dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
                    });
 }
@@ -1736,40 +1826,30 @@ void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t bat
                    });
 }
 
-// Interactive worker lane count clamped to [1, 8]: uses all P-cores on multi-cluster M-series for compute-bound GEMM,
-// while P+E cores share dynamic stealing on 2P+4E iPhones.
-size_t perf_lanes() {
+namespace {
+uint32_t read_p_cores() noexcept {
     uint32_t p_cores = 0;
     size_t sz = sizeof p_cores;
     if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, nullptr, 0) != 0 || p_cores == 0)
         p_cores = 1;
+    return p_cores;
+}
+} // namespace
+
+// Interactive worker lane count clamped to [1, 8]: uses all P-cores on multi-cluster M-series for full DRAM bandwidth,
+// while P+E cores share dynamic stealing on 2P+4E iPhones.
+size_t perf_lanes() {
+    const uint32_t p_cores = read_p_cores();
     uint32_t total = p_cores;
     // On 2P+4E Apple Silicon (iPhone A15-A18), P-cores alone under-utilize memory bandwidth; dynamic row stealing
     // lets P+E cores cooperate cleanly without straggler stalls while keeping M-series (4P+) strictly on P-cores.
     if (p_cores < 4) {
         uint32_t e_cores = 0;
-        sz = sizeof e_cores;
+        size_t sz = sizeof e_cores;
         if (sysctlbyname("hw.perflevel1.physicalcpu", &e_cores, &sz, nullptr, 0) == 0)
             total += e_cores;
     }
     return std::clamp<size_t>(total, 1, max_lanes);
-}
-
-// Single-token GEMV runs dozens of tiny projections per step; on multi-cluster M-series Pro/Max/Ultra where one L2
-// cluster holds >= 6 P-cores (e.g., M3/M4 Max 12P cpusperl2=6), keeping single-token GEMV inside one shared 16 MiB
-// L2 cluster eliminates cross-cluster barrier & L2 snoop latency while leaving all `n_lanes` active for batched GEMM.
-size_t cluster_gemv_lanes(size_t n_lanes) noexcept {
-    uint32_t p_cores = 0;
-    size_t sz = sizeof p_cores;
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, nullptr, 0) == 0 && p_cores >= 4) {
-        uint32_t cpus_per_l2 = 0;
-        sz = sizeof cpus_per_l2;
-        if (sysctlbyname("hw.perflevel0.cpusperl2", &cpus_per_l2, &sz, nullptr, 0) == 0 && cpus_per_l2 >= 6 &&
-            n_lanes > cpus_per_l2) {
-            return size_t(cpus_per_l2);
-        }
-    }
-    return n_lanes;
 }
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "LaneTeam requires lock-free atomic uint64_t");
@@ -1779,9 +1859,11 @@ static_assert(std::atomic<bool>::is_always_lock_free, "LaneTeam requires lock-fr
 static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) && alignof(std::atomic<uint64_t>) >= sizeof(uint64_t),
               "LaneTeam requires 8-byte layout-compatible atomic<uint64_t> for os_sync_wait_on_address");
 
+// On homogeneous P-core M-series (p_cores >= 4 and lanes <= p_cores), single contiguous static row slices avoid
+// cross-cluster atomic fetch_add bouncing and L2 stream-prefetcher breaks across all active P-cores.
 LaneTeam::LaneTeam(size_t lanes)
     : n_lanes_(std::clamp<size_t>(lanes, 1, max_team_lanes)),
-      gemv_lanes_(cluster_gemv_lanes(n_lanes_)),
+      static_gemv_(read_p_cores() >= 4u && n_lanes_ <= size_t(read_p_cores())),
       spin_ticks_(us_to_ticks(read_cntfrq(), 100)) {
     worker_kq_.fill(-1);
     done_kq_.fill(-1);
@@ -1981,8 +2063,13 @@ void LaneTeam::parallel_for_steal(size_t active_lanes, void (*fn)(void *, size_t
 }
 
 void LaneTeam::gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y) {
-    gemv8_impl(m, x, x_scale, y, gemv_lanes_, team_min_weights, "LaneTeam::gemv8",
-               [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
+    auto dispatch_fn = [this](size_t eff, void (*fn)(void *, size_t), void *job) {
+        if (static_gemv_)
+            parallel_for(eff, fn, job);
+        else
+            parallel_for_steal(eff, fn, job);
+    };
+    gemv8_impl(m, x, x_scale, y, n_lanes_, team_min_weights, static_gemv_, "LaneTeam::gemv8", dispatch_fn);
 }
 
 void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y) {
@@ -1991,8 +2078,13 @@ void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_
 }
 
 void LaneTeam::gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y) {
-    gemv8_b64_impl(m, x, x_scales, y, gemv_lanes_, team_min_weights, "LaneTeam::gemv8_b64",
-                   [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
+    auto dispatch_fn = [this](size_t eff, void (*fn)(void *, size_t), void *job) {
+        if (static_gemv_)
+            parallel_for(eff, fn, job);
+        else
+            parallel_for_steal(eff, fn, job);
+    };
+    gemv8_b64_impl(m, x, x_scales, y, n_lanes_, team_min_weights, static_gemv_, "LaneTeam::gemv8_b64", dispatch_fn);
 }
 
 void LaneTeam::gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y) {
@@ -2001,8 +2093,13 @@ void LaneTeam::gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, 
 }
 
 void LaneTeam::gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y) {
-    gemv4_b64_impl(m, x, x_scales, y, gemv_lanes_, team_min_weights, "LaneTeam::gemv4_b64",
-                   [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
+    auto dispatch_fn = [this](size_t eff, void (*fn)(void *, size_t), void *job) {
+        if (static_gemv_)
+            parallel_for(eff, fn, job);
+        else
+            parallel_for_steal(eff, fn, job);
+    };
+    gemv4_b64_impl(m, x, x_scales, y, n_lanes_, team_min_weights, static_gemv_, "LaneTeam::gemv4_b64", dispatch_fn);
 }
 
 void LaneTeam::gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y) {

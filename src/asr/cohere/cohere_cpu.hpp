@@ -12,10 +12,13 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace dictate::cohere {
@@ -370,6 +373,66 @@ class CohereHotwordTrie {
     size_t pattern_count_ = 0;
 };
 
+// Uninitialized mmap-backed allocator (>= 256 KiB via MAP_ANON, unmapped immediately on deallocate) so large
+// transient Cohere scratch arenas neither trigger MALLOC_LARGE cache retention nor fault untouched tail pages.
+template <typename T> struct ScratchAllocator {
+    using value_type = T;
+    static constexpr size_t mmap_threshold_bytes = size_t(256) << 10;
+
+    ScratchAllocator() noexcept = default;
+    template <typename U> ScratchAllocator(const ScratchAllocator<U> &) noexcept {}
+
+    static constexpr bool use_mmap_for(size_t bytes) noexcept {
+#if defined(__SANITIZE_ADDRESS__)
+        (void)bytes;
+        return false;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+        (void)bytes;
+        return false;
+#else
+        return bytes >= mmap_threshold_bytes;
+#endif
+#else
+        return bytes >= mmap_threshold_bytes;
+#endif
+    }
+
+    T *allocate(size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T))
+            throw std::bad_alloc();
+        const size_t bytes = n * sizeof(T);
+        if (use_mmap_for(bytes)) {
+            void *p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED)
+                throw std::bad_alloc();
+            return static_cast<T *>(p);
+        }
+        return static_cast<T *>(::operator new(bytes));
+    }
+
+    void deallocate(T *p, size_t n) noexcept {
+        if (!p)
+            return;
+        const size_t bytes = n * sizeof(T);
+        if (use_mmap_for(bytes)) {
+            ::munmap(p, bytes);
+            return;
+        }
+        ::operator delete(p);
+    }
+
+    template <typename U> void construct(U *) noexcept {}
+    template <typename U, typename... Args> void construct(U *p, Args &&...args) {
+        ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...);
+    }
+
+    template <typename U> bool operator==(const ScratchAllocator<U> &) const noexcept { return true; }
+    template <typename U> bool operator!=(const ScratchAllocator<U> &) const noexcept { return false; }
+};
+
+template <typename T> using ScratchVec = std::vector<T, ScratchAllocator<T>>;
+
 struct CohereMelScratch {
     std::vector<float> padded;
     std::vector<float> mel_mf;
@@ -405,8 +468,8 @@ struct CohereMelFrontend {
 
 struct CohereSubsampling {
     struct Scratch {
-        std::vector<float> a;      // [256 * hw2] (x2) and reused for feat [4096 * h3]
-        std::vector<float> block;  // tiled col / per-lane L2-hot blocks / x5 / FP16->FP32 out_w tile
+        ScratchVec<float> a;       // [256 * hw2] (x2) and reused for feat [4096 * h3]
+        ScratchVec<float> block;   // tiled col / per-lane L2-hot blocks / x5 / FP16->FP32 out_w tile
         std::vector<float> planar; // [enc_hidden][out_t]
 
         size_t capacity_bytes() const noexcept;
@@ -458,20 +521,20 @@ class CohereDecoder {
     };
 
     struct Scratch {
-        std::vector<float16_t> cross_k;  // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
-        std::vector<float16_t> cross_v;  // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
-        std::vector<float> self_k;       // [layers][kv_heads][max_pos][head_dim]
-        std::vector<float> self_v;       // [layers][kv_heads][max_pos][head_dim]
-        std::vector<float> logits;       // [verif_cap * dec_vocab] (reused in Phase 1 as cross_kv workspace)
+        ScratchVec<float16_t> cross_k;   // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        ScratchVec<float16_t> cross_v;   // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        ScratchVec<float> self_k;        // [layers][kv_heads][max_pos][head_dim]
+        ScratchVec<float> self_v;        // [layers][kv_heads][max_pos][head_dim]
+        ScratchVec<float> logits;        // [verif_cap * dec_vocab] (reused in Phase 1 as cross_kv workspace)
         std::vector<float> scores;       // [max_pos] self-attention score slice
         std::vector<float> cross_scores; // [q_heads][align_up_32(valid_t)] per-head cross-attn scores
         std::vector<float> cos_tab;      // [head_dim] fallback [cos(hd/2), sin(hd/2)] when rope_cos is empty
-        std::vector<int8_t> q_buf;       // [max(pf_cap * max(dec_hidden, dec_ffn), valid_t * enc_hidden)]
+        ScratchVec<int8_t> q_buf;        // [max(pf_cap * max(dec_hidden, dec_ffn), valid_t * enc_hidden)]
         std::vector<float> pf_s;         // [pf_cap * act_blocks(max(dec_hidden, dec_ffn))] block-64 INT8 scales
         std::vector<float> pf_x;         // [pf_cap * dec_hidden] span residual hidden states
         std::vector<float> attn_cat;     // [pf_cap * dec_hidden] multi-head attention output
-        std::vector<float> pf_gu;        // [pf_cap * max(2*dec_ffn, qkv_dim, dec_hidden)] shared intra-layer FP32 buf
-        std::vector<float> token_attn;   // [max_gen * valid_t] flat SoA L2 cross-attention per generated step
+        ScratchVec<float> pf_gu;         // [pf_cap * max(2*dec_ffn, qkv_dim, dec_hidden)] shared intra-layer FP32 buf
+        ScratchVec<float> token_attn;    // [max_gen * valid_t] flat SoA L2 cross-attention per generated step
         std::vector<int> history;        // [max_pos]
         std::vector<int> gen_ids;        // [max_gen]
         std::vector<float> gen_probs;    // [max_gen]
@@ -546,7 +609,7 @@ class CohereBackend : public Transcriber {
     // Shares sub_scratch_.{a,block} with dec_scratch_.{self_k,self_v} during CPU frontend execution (disjoint from
     // decoder_.decode()) via RAII O(1) std::swap with zero extra heap allocation.
     struct ScratchShareGuard {
-        std::vector<float> &a, &blk, &sk, &sv;
+        ScratchVec<float> &a, &blk, &sk, &sv;
         ScratchShareGuard(CohereSubsampling::Scratch &sub_sc, CohereDecoder::Scratch &dec_sc) noexcept
             : a(sub_sc.a), blk(sub_sc.block), sk(dec_sc.self_k), sv(dec_sc.self_v) {
             std::swap(a, sk);

@@ -777,14 +777,13 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const int enc_hidden = voc.enc_hidden;
         const char *const fn_large = paths.multifunction ? "t112" : nullptr;
         const char *const fn_small = paths.multifunction ? "t32" : nullptr;
-
-        bool parallel_warm = true;
         const size_t min_e5_entries = paths.t112_stages.size();
+
 #if TARGET_OS_IPHONE
         sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, min_e5_entries);
         const e5rt::E5CacheCounts e5_counts = count_e5_cache_entries();
         const bool high_headroom = (avail_bytes >= (1024ULL << 20));
-        parallel_warm = e5rt::is_coherent_warm_cache(e5_counts, min_e5_entries) && high_headroom;
+        const bool parallel_warm = e5rt::is_coherent_warm_cache(e5_counts, min_e5_entries) && high_headroom;
         // Low-RAM app extensions (< 1 GiB headroom) serialize ANE stage load + malloc pressure relief
         // strictly before mapping cpu_head.safetensors; high-headroom host app overlaps cpu_head with
         // out-of-process anecompilerd compilation even on cold CDHash loads.
@@ -799,7 +798,6 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
             return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
         }
-#endif
 
         std::optional<CohereCpuHead> head_opt;
         std::optional<CohereBucketChain> small;
@@ -827,42 +825,12 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             }
         });
 
-#if !TARGET_OS_IPHONE
-        struct SmallChainCtx {
-            const std::vector<fs::path> *stages;
-            int enc_hidden;
-            const char *fn_name;
-            size_t min_e5;
-            std::optional<CohereBucketChain> *out;
-            std::exception_ptr *err;
-        } small_ctx{&paths.t32_stages, enc_hidden, fn_small, paths.t32_stages.size(), &small, &errors[1]};
-
-        if (load_small && paths.t112_stages.size() == 1) {
-            dispatch_group_async_f(group, queue, &small_ctx, [](void *raw) {
-                auto &c = *static_cast<SmallChainCtx *>(raw);
-                @autoreleasepool {
-                    try {
-                        *c.out = make_cohere_chain(*c.stages, bucket_small, c.enc_hidden, true, c.fn_name, c.min_e5);
-                    } catch (...) {
-                        *c.err = std::current_exception();
-                    }
-                }
-            });
-        }
-#endif
-
         try {
             large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, parallel_warm, fn_large,
                                       min_e5_entries);
-#if TARGET_OS_IPHONE
             if (load_small)
                 small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, false, fn_small,
                                           paths.t32_stages.size());
-#else
-            if (load_small && paths.t112_stages.size() > 1)
-                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, false, fn_small,
-                                          paths.t32_stages.size());
-#endif
         } catch (...) {
             errors[0] = std::current_exception();
         }
@@ -874,6 +842,18 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         }
 
         return LoadedCohereCoreML{std::move(*head_opt), std::move(small), std::move(large)};
+#else
+        // Sequential load avoids 3-way CoreML E5 temporary heap spikes and per-thread malloc magazine fragmentation
+        // (~52 MiB lower load peak and ~60-70 MiB lower resident memory on macOS).
+        CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
+        CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden,
+                                                    /*allow_parallel_warm=*/false, fn_large, min_e5_entries);
+        std::optional<CohereBucketChain> small;
+        if (load_small)
+            small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false,
+                                      fn_small, paths.t32_stages.size());
+        return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
+#endif
     }
 }
 

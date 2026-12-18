@@ -23,9 +23,20 @@ inline constexpr int mel_bins = mel_half + 1;
 inline constexpr int mel_bands = 128;
 inline constexpr int mel_hop = 160;
 inline constexpr int conv0_taps = 10; // 3x3 taps + bias
-inline constexpr size_t max_stem_lanes = 6;
+inline constexpr size_t max_stem_lanes = 8;
 
-template <typename T> inline T *reserve_buf(std::vector<T> &v, size_t count) {
+template <typename Vec> inline typename Vec::value_type *reserve_buf(Vec &v, size_t count) {
+    if (v.size() < count)
+        v.resize(count);
+    return v.data();
+}
+
+// Reserves capacity for transient scratch arenas without copying stale contents on capacity growth.
+template <typename Vec> inline typename Vec::value_type *reset_buf(Vec &v, size_t count) {
+    if (v.capacity() < count) {
+        v.clear();
+        v.reserve(count);
+    }
     if (v.size() < count)
         v.resize(count);
     return v.data();

@@ -3130,11 +3130,13 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         check(rc.e5_bundles == 3 && rc.milhash_dirs == 3,
               "e5rt: restore_e5_cache_from_vault restores 3-entry t112 cache and isolates inner ec errors");
 
+        // Multi-process vault namespace isolation: host app keeps legacy dev.anedictate.e5vault while
+        // app extensions (.appex) get a disjoint bundle-scoped vault so host sync never wipes worker E5 entries.
         const std::string host_vault = e5rt::vault_dir_name_for_bundle("dev.anedictate.AneDictate", false);
         const std::string worker_vault =
-            e5rt::vault_dir_name_for_bundle("dev.anedictate.AneDictate.speechworker", true);
+            e5rt::vault_dir_name_for_bundle("dev.anedictate.AneDictate.SilbaSpeechWorker", true);
         check(host_vault == "dev.anedictate.e5vault", "e5rt: host app uses canonical dev.anedictate.e5vault");
-        check(worker_vault == "dev.anedictate.e5vault.dev.anedictate.AneDictate.speechworker",
+        check(worker_vault == "dev.anedictate.e5vault.dev.anedictate.AneDictate.SilbaSpeechWorker",
               "e5rt: appex gets disjoint bundle-scoped vault name");
         check(e5rt::vault_dir_name_for_bundle("../bad/path", true) == "dev.anedictate.e5vault...badpath",
               "e5rt: vault_dir_name_for_bundle strips path separators");

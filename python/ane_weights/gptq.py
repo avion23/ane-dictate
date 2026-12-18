@@ -584,17 +584,11 @@ def _fill_distinct_weighted_centroids(
 
 def _searchsorted_2d_left(b_v: np.ndarray, q: np.ndarray) -> np.ndarray:
     """Vectorized 2D lower-bound searchsorted (side='left') across G sorted rows of length B <= 1024."""
-    n_g, b_len = b_v.shape
-    g_idx = np.arange(n_g)[:, None]
-    lo = np.zeros(q.shape, dtype=np.intp)
-    for step in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
-        if step > b_len:
-            continue
-        nxt = lo + step
-        in_bounds = nxt <= b_len
-        probe = np.where(in_bounds, nxt - 1, b_len - 1)
-        lo = np.where(in_bounds & (b_v[g_idx, probe] < q), nxt, lo)
-    return lo
+    n_g = b_v.shape[0]
+    out = np.empty(q.shape, dtype=np.intp)
+    for g in range(n_g):
+        out[g] = np.searchsorted(b_v[g], q[g], side="left")
+    return out
 
 
 def batched_greedy_d2_kmeans_1d_fp16(
@@ -611,13 +605,13 @@ def batched_greedy_d2_kmeans_1d_fp16(
     if n_iter < 0:
         raise ValueError(f"n_iter must be >= 0, got {n_iter}")
 
-    vals_arr = np.asarray(values_3d, dtype=np.float64)
-    if vals_arr.ndim != 3:
-        raise ValueError(f"Expected 3D values_3d [G, R, C], got shape {vals_arr.shape}")
-    n_groups, n_rows, n_cols = vals_arr.shape
+    raw_arr = np.asarray(values_3d)
+    if raw_arr.ndim != 3:
+        raise ValueError(f"Expected 3D values_3d [G, R, C], got shape {raw_arr.shape}")
+    n_groups, n_rows, n_cols = raw_arr.shape
     if n_groups == 0 or n_rows == 0 or n_cols == 0:
         return np.zeros((n_groups, n_centroids), dtype=np.float64)
-    if not np.all(np.isfinite(vals_arr)):
+    if not np.all(np.isfinite(raw_arr)):
         raise ValueError("values_3d contains non-finite entries")
 
     cw_raw = np.asarray(col_weights, dtype=np.float64)
@@ -639,20 +633,31 @@ def batched_greedy_d2_kmeans_1d_fp16(
         rw_max = np.max(rw_raw, axis=1, keepdims=True)
         rw = np.where(rw_max > 0.0, np.maximum(rw_raw / np.where(rw_max > 0.0, rw_max, 1.0), 1e-12), 1.0)
     else:
-        rw = np.ones((n_groups, n_rows), dtype=np.float64)
+        rw = None
 
-    v_flat = np.clip(vals_arr, -FP16_MAX, FP16_MAX).reshape(n_groups, n_rows * n_cols)
-    w_flat = (rw[:, :, None] * cw[None, None, :]).reshape(n_groups, n_rows * n_cols)
+    use_f32_sort = raw_arr.dtype in (np.float16, np.float32)
+    v_work = raw_arr.astype(np.float32, copy=False) if use_f32_sort else raw_arr.astype(np.float64, copy=False)
+    v_flat = np.clip(v_work, -FP16_MAX, FP16_MAX).reshape(n_groups, n_rows * n_cols)
+    del v_work
     m_elems = v_flat.shape[1]
-    order = np.argsort(v_flat.astype(np.float32), axis=1, kind="quicksort")
+    order = np.argsort(v_flat if use_f32_sort else v_flat.astype(np.float32), axis=1, kind="quicksort")
     vs = np.take_along_axis(v_flat, order, axis=1)
-    ws = np.maximum(np.take_along_axis(w_flat, order, axis=1), 1e-30)
+    del v_flat
+    if rw is None:
+        col_idx = (order & (n_cols - 1)) if (n_cols & (n_cols - 1)) == 0 else (order % n_cols)
+        ws = np.maximum(cw[col_idx], 1e-30)
+        del col_idx
+    else:
+        w_flat = (rw[:, :, None] * cw[None, None, :]).reshape(n_groups, n_rows * n_cols)
+        ws = np.maximum(np.take_along_axis(w_flat, order, axis=1), 1e-30)
+        del w_flat
+    del order
 
     tail_k = 32
     mid_bins = 256
     max_bins = 2 * tail_k + mid_bins  # 320 <= 512
     if m_elems <= max_bins:
-        b_v = vs
+        b_v = vs.astype(np.float64, copy=False)
         b_w = ws
         b_wv = b_w * b_v
     else:
@@ -663,9 +668,11 @@ def batched_greedy_d2_kmeans_1d_fp16(
         w_red = np.add.reduceat(w_mid, edges[:-1], axis=1)
         wv_red = np.add.reduceat(w_mid * v_mid, edges[:-1], axis=1)
         v_red = wv_red / np.maximum(w_red, 1e-300)
-        b_v = np.concatenate([vs[:, :tail_k], v_red, vs[:, -tail_k:]], axis=1)
+        v_lo = vs[:, :tail_k].astype(np.float64, copy=False)
+        v_hi = vs[:, -tail_k:].astype(np.float64, copy=False)
+        b_v = np.concatenate([v_lo, v_red, v_hi], axis=1)
         b_w = np.concatenate([ws[:, :tail_k], w_red, ws[:, -tail_k:]], axis=1)
-        b_wv = np.concatenate([ws[:, :tail_k] * vs[:, :tail_k], wv_red, ws[:, -tail_k:] * vs[:, -tail_k:]], axis=1)
+        b_wv = np.concatenate([ws[:, :tail_k] * v_lo, wv_red, ws[:, -tail_k:] * v_hi], axis=1)
 
     b_len = b_v.shape[1]
     p0 = np.concatenate([np.zeros((n_groups, 1), dtype=np.float64), np.cumsum(b_w, axis=1)], axis=1)
