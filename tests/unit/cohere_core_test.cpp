@@ -230,8 +230,8 @@ void test_decoder_memory_amplification_and_zero_alloc_scratch() {
     const float16_t *ck_ptr = sc.cross_k.data();
     const float16_t *cv_ptr = sc.cross_v.data();
     const float *cs_ptr = sc.cross_scores.data();
-    const float *sk_ptr = sc.self_k.data();
-    const float *sv_ptr = sc.self_v.data();
+    const float16_t *sk_ptr = sc.self_k.data();
+    const float16_t *sv_ptr = sc.self_v.data();
     const float *lg_ptr = sc.logits.data();
     const float *ac_ptr = sc.attn_cat.data();
     const int8_t *qb_ptr = sc.q_buf.data();
@@ -2539,7 +2539,7 @@ void test_self_speculative_prefix_batch_bit_exactness() {
         const float *pfx_ptr = reuse_sc.pf_x.data();
         const float *pfgu_ptr = reuse_sc.pf_gu.data();
         const float *lg_ptr = reuse_sc.logits.data();
-        const float *sk_ptr = reuse_sc.self_k.data();
+        const float16_t *sk_ptr = reuse_sc.self_k.data();
         const float *ta_ptr = reuse_sc.token_attn.data();
 
         for (size_t lanes : {size_t(1), size_t(4)}) {
@@ -3471,6 +3471,279 @@ void test_decoder_q4_b64_parity() {
         check(wd[i].text == w4[i].text, "Q4_b64 speculative draft verification matches greedy text");
 }
 
+void test_fp16_self_kv_and_chunked_logit_summary_parity() {
+    using namespace dictate::cohere;
+
+    // 1. Chunked monoid LogitSummary exact parity vs single-pass summarize_logits across normal, cross-chunk ties,
+    //    huge finite logits (2^30), near-cutoff boundaries, -Inf/all--Inf, +Inf, and NaN poisoning.
+    {
+        constexpr int n_vocab = 16384;
+        std::vector<float> logits(static_cast<size_t>(n_vocab));
+        for (int i = 0; i < n_vocab; ++i)
+            logits[size_t(i)] = -8.f + 12.f * std::sin(float(i * 17 + 3) * 0.013f);
+        logits[3123] = 9.5f;
+        logits[12007] = 9.1f;
+        const auto ref = summarize_logits(logits.data(), n_vocab);
+        for (const int chunk : {16, 128, 456, 2048, 2732, 16384}) {
+            const auto got = summarize_logits_chunked(logits.data(), n_vocab, chunk);
+            check(got.valid && got.best_id == ref.best_id && got.best_logit == ref.best_logit &&
+                      got.second_logit == ref.second_logit,
+                  "chunked LogitSummary matches best_id/best_logit/second_logit exactly");
+            const float ref_p1 = float(1.0 / ref.z_sum);
+            const float got_p1 = float(1.0 / got.z_sum);
+            const float ref_m = ref_p1 - float(std::exp(double(ref.second_logit - ref.best_logit)) / ref.z_sum);
+            const float got_m = got_p1 - float(std::exp(double(got.second_logit - got.best_logit)) / got.z_sum);
+            check(std::fabs(got_p1 - ref_p1) < 1e-6f && std::fabs(got_m - ref_m) < 1e-6f,
+                  "chunked LogitSummary matches p1 and margin within 1e-6");
+        }
+
+        // Cross-chunk exact tie: smallest best_id wins and second_logit == best_logit.
+        logits[12007] = 9.5f;
+        const auto tie_ref = summarize_logits(logits.data(), n_vocab);
+        const auto tie_got = summarize_logits_chunked(logits.data(), n_vocab, 456);
+        check(tie_ref.best_id == 3123 && tie_got.best_id == 3123 && tie_got.second_logit == 9.5f &&
+                  std::fabs(float(1.0 / tie_got.z_sum) - float(1.0 / tie_ref.z_sum)) < 1e-6f,
+              "chunked LogitSummary handles cross-chunk ties identically");
+
+        // Huge finite logit (m - 22 == m in FP32) and -Inf elements.
+        logits.assign(size_t(n_vocab), -std::numeric_limits<float>::infinity());
+        logits[500] = 0x1p26f;
+        logits[9000] = 0x1p26f - 1024.f;
+        const auto huge_ref = summarize_logits(logits.data(), n_vocab);
+        const auto huge_got = summarize_logits_chunked(logits.data(), n_vocab, 128);
+        check(huge_got.best_id == huge_ref.best_id && huge_got.best_logit == huge_ref.best_logit &&
+                  huge_got.second_logit == huge_ref.second_logit,
+              "chunked LogitSummary handles huge finite logits and -Inf chunks");
+
+        // Non-finite propagation: +Inf and NaN across chunks.
+        logits[14000] = std::numeric_limits<float>::infinity();
+        check(std::isinf(summarize_logits_chunked(logits.data(), n_vocab, 128).best_logit),
+              "chunked LogitSummary propagates +Inf across chunks");
+        logits[120] = std::numeric_limits<float>::quiet_NaN();
+        check(std::isnan(summarize_logits_chunked(logits.data(), n_vocab, 128).best_logit),
+              "chunked LogitSummary propagates NaN across chunks");
+    }
+
+    // 2. FP16 self_k / self_v numerical parity vs an independent FP32 self-attention reference (multi-step GQA-2).
+    {
+        constexpr int d_enc = 128, d_dec = 256, q_heads = 4, kv_heads = 2, hd = 64, d_ffn = 256, n_vocab = 32;
+        constexpr int valid_t = 12;
+        CohereDecoder dec{};
+        dec.vocab.enc_hidden = d_enc;
+        dec.vocab.dec_hidden = d_dec;
+        dec.vocab.dec_layers = 1;
+        dec.vocab.dec_q_heads = q_heads;
+        dec.vocab.dec_kv_heads = kv_heads;
+        dec.vocab.dec_head_dim = hd;
+        dec.vocab.dec_ffn = d_ffn;
+        dec.vocab.dec_vocab = n_vocab;
+        dec.vocab.eos_id = 3;
+        dec.vocab.nospeech_id = 1;
+        dec.vocab.max_length = 24;
+        dec.vocab.control_ids = {
+            {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+            {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+            {"<|verbatim|>", 10}, {"<|en|>", 11},
+        };
+        dec.vocab.is_special.assign(size_t(n_vocab), 0);
+        for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+            dec.vocab.is_special[size_t(id)] = 1;
+        dec.vocab.decoded_bytes.assign(size_t(n_vocab), "a");
+        dec.vocab.decoded_bytes[0] = " ";
+
+        const auto make_zero_m8 = [](size_t rows, size_t cols) {
+            std::vector<float> buf(rows * cols, 0.f);
+            return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+        };
+        const auto make_sin_m8 = [](size_t rows, size_t cols, float scale, float phase) {
+            std::vector<float> buf(rows * cols);
+            for (size_t i = 0; i < buf.size(); ++i)
+                buf[i] = scale * std::sin(float(i + 1) * 0.059f + phase);
+            return dictate::simd::quantize_matrix(buf.data(), nullptr, rows, cols);
+        };
+        {
+            std::vector<float> lm(size_t(n_vocab) * size_t(d_dec));
+            for (size_t r = 0; r < size_t(n_vocab); ++r)
+                for (size_t c = 0; c < size_t(d_dec); ++c)
+                    lm[r * size_t(d_dec) + c] = 0.03f * std::cos(float((r + 1) * 11 + c * 5) * 0.07f);
+            for (size_t c = 0; c < size_t(d_dec); ++c)
+                lm[3 * size_t(d_dec) + c] = 0.4f;
+            dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, size_t(n_vocab), size_t(d_dec));
+        }
+        dec.special_embeds.ids = {0, 3, 4, 5, 7, 8, 9, 11};
+        dec.special_embeds.vecs.resize(dec.special_embeds.ids.size() * size_t(d_dec));
+        for (size_t i = 0; i < dec.special_embeds.vecs.size(); ++i)
+            dec.special_embeds.vecs[i] = 0.15f + 0.06f * std::sin(float(i) * 0.17f);
+        std::fill_n(dec.special_embeds.vecs.data() + size_t(d_dec), size_t(d_dec), 0.4f);
+        dec.final_norm.assign(size_t(d_dec), 1.0f);
+        dec.rope_inv_freq.resize(size_t(hd / 2));
+        for (int j = 0; j < hd / 2; ++j)
+            dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(10000.0, double(2 * j) / double(hd)));
+
+        CohereDecoderLayer ly{};
+        ly.self_norm.assign(size_t(d_dec), 1.0f);
+        ly.self_qkv = make_sin_m8(size_t((q_heads + 2 * kv_heads) * hd), size_t(d_dec), 0.08f, 0.2f);
+        ly.self_o = make_sin_m8(size_t(d_dec), size_t(d_dec), 0.06f, 0.5f);
+        ly.self_qn.assign(size_t(hd), 1.0f);
+        ly.self_kn.assign(size_t(hd), 1.0f);
+        ly.cross_norm.assign(size_t(d_dec), 1.0f);
+        ly.cross_q = make_zero_m8(size_t(d_dec), size_t(d_dec));
+        ly.cross_kv = make_zero_m8(size_t(2 * d_dec), size_t(d_enc));
+        ly.cross_o = make_zero_m8(size_t(d_dec), size_t(d_dec));
+        ly.cross_qn.assign(size_t(hd), 1.0f);
+        ly.cross_kn.assign(size_t(hd), 1.0f);
+        ly.ffn_norm.assign(size_t(d_dec), 1.0f);
+        ly.ffn_gu = make_zero_m8(size_t(2 * d_ffn), size_t(d_dec));
+        ly.ffn_down = make_zero_m8(size_t(d_dec), size_t(d_ffn));
+        dec.layers.push_back(std::move(ly));
+
+        const auto ref_rmsnorm = [&](const float *x, const float *w, size_t n, float *out) {
+            double ss = 0.0;
+            for (size_t i = 0; i < n; ++i)
+                ss += double(x[i]) * double(x[i]);
+            const float inv = float(1.0 / std::sqrt(ss / double(n) + double(dec.vocab.rms_norm_eps)));
+            for (size_t i = 0; i < n; ++i)
+                out[i] = x[i] * inv * w[i];
+        };
+        const auto ref_rope = [&](float *v, int pos) {
+            const int half = hd / 2;
+            for (int j = 0; j < half; ++j) {
+                const double ang = double(pos) * double(dec.rope_inv_freq[size_t(j)]);
+                const float c = float(std::cos(ang)), s = float(std::sin(ang));
+                const float x1 = v[j], x2 = v[j + half];
+                v[j] = x1 * c - x2 * s;
+                v[j + half] = x2 * c + x1 * s;
+            }
+        };
+        const auto ref_gemv_b64 = [](const CohereMatrix8 &m, const int8_t *xq, const float *xs, float *y) {
+            const size_t n_blk = dictate::simd::act_blocks(m.cols);
+            for (size_t r = 0; r < m.rows; ++r) {
+                double acc = 0.0;
+                for (size_t blk = 0; blk < n_blk; ++blk) {
+                    const size_t c0 = blk * dictate::simd::act_block_size;
+                    const size_t c1 = std::min(m.cols, c0 + dictate::simd::act_block_size);
+                    int32_t bs = 0;
+                    for (size_t c = c0; c < c1; ++c)
+                        bs += int32_t(m.weights()[r * m.cols + c]) * int32_t(xq[c]);
+                    acc += double(bs) * double(xs[blk]);
+                }
+                y[r] = float(acc * double(m.scales()[r]));
+            }
+        };
+
+        const auto prompt = dec.vocab.build_prompt(dictate::Language::en, true, true);
+        const int plen = int(prompt.size());
+        const auto &rly = dec.layers[0];
+        const int qkv_dim = (q_heads + 2 * kv_heads) * hd;
+        std::vector<float> ref_sk(size_t(kv_heads) * size_t(plen) * size_t(hd), 0.f);
+        std::vector<float> ref_sv(size_t(kv_heads) * size_t(plen) * size_t(hd), 0.f);
+        std::vector<float> last_x(static_cast<size_t>(d_dec)), last_qkv(static_cast<size_t>(qkv_dim));
+        std::vector<float> tmp_n(static_cast<size_t>(d_dec)), tmp_qkv(static_cast<size_t>(qkv_dim));
+        std::vector<int8_t> qb(static_cast<size_t>(d_dec));
+        std::vector<float> qs(dictate::simd::act_blocks(size_t(d_dec)));
+        for (int p = 0; p < plen; ++p) {
+            std::vector<float> xp(static_cast<size_t>(d_dec));
+            dec.lookup_embedding(prompt[size_t(p)], xp.data());
+            ref_rmsnorm(xp.data(), rly.self_norm.data(), size_t(d_dec), tmp_n.data());
+            (void)dictate::simd::quantize_vec_b64(tmp_n.data(), qb.data(), qs.data(), size_t(d_dec));
+            ref_gemv_b64(rly.self_qkv.m8, qb.data(), qs.data(), tmp_qkv.data());
+            for (int kh = 0; kh < kv_heads; ++kh) {
+                float *k_dst = ref_sk.data() + (size_t(kh) * size_t(plen) + size_t(p)) * size_t(hd);
+                float *v_dst = ref_sv.data() + (size_t(kh) * size_t(plen) + size_t(p)) * size_t(hd);
+                ref_rmsnorm(tmp_qkv.data() + size_t((q_heads + kh) * hd), rly.self_kn.data(), size_t(hd), k_dst);
+                ref_rope(k_dst, p);
+                std::copy_n(tmp_qkv.data() + size_t((q_heads + kv_heads + kh) * hd), size_t(hd), v_dst);
+            }
+            if (p == plen - 1) {
+                last_x = xp;
+                last_qkv = tmp_qkv;
+            }
+        }
+        std::vector<float> attn_out(size_t(d_dec), 0.f);
+        const float inv_sqrt_hd = 1.f / std::sqrt(float(hd));
+        for (int qh = 0; qh < q_heads; ++qh) {
+            const int kh = qh / (q_heads / kv_heads);
+            float *qv = last_qkv.data() + size_t(qh * hd);
+            ref_rmsnorm(qv, rly.self_qn.data(), size_t(hd), qv);
+            ref_rope(qv, plen - 1);
+            std::vector<float> sc_ref(static_cast<size_t>(plen));
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int t = 0; t < plen; ++t) {
+                const float *kr = ref_sk.data() + (size_t(kh) * size_t(plen) + size_t(t)) * size_t(hd);
+                float d = 0.f;
+                for (int j = 0; j < hd; ++j)
+                    d += qv[j] * kr[j];
+                sc_ref[size_t(t)] = d * inv_sqrt_hd;
+                mx = std::max(mx, sc_ref[size_t(t)]);
+            }
+            double z = 0.0;
+            for (int t = 0; t < plen; ++t) {
+                sc_ref[size_t(t)] = std::exp(sc_ref[size_t(t)] - mx);
+                z += double(sc_ref[size_t(t)]);
+            }
+            for (int t = 0; t < plen; ++t) {
+                const float pr = float(double(sc_ref[size_t(t)]) / z);
+                const float *vr = ref_sv.data() + (size_t(kh) * size_t(plen) + size_t(t)) * size_t(hd);
+                for (int j = 0; j < hd; ++j)
+                    attn_out[size_t(qh * hd + j)] += pr * vr[j];
+            }
+        }
+        (void)dictate::simd::quantize_vec_b64(attn_out.data(), qb.data(), qs.data(), size_t(d_dec));
+        std::vector<float> proj_out(static_cast<size_t>(d_dec)), ref_logits(static_cast<size_t>(n_vocab));
+        ref_gemv_b64(rly.self_o.m8, qb.data(), qs.data(), proj_out.data());
+        for (size_t i = 0; i < size_t(d_dec); ++i)
+            last_x[i] += proj_out[i];
+        ref_rmsnorm(last_x.data(), dec.final_norm.data(), size_t(d_dec), tmp_n.data());
+        (void)dictate::simd::quantize_vec_b64(tmp_n.data(), qb.data(), qs.data(), size_t(d_dec));
+        ref_gemv_b64(dec.lm_head, qb.data(), qs.data(), ref_logits.data());
+        for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
+            const size_t tid = dec.special_embeds.ids[i];
+            double acc = 0.0;
+            for (size_t c = 0; c < size_t(d_dec); ++c)
+                acc += double(tmp_n[c]) * double(dec.special_embeds.vecs[i * size_t(d_dec) + c]);
+            ref_logits[tid] = float(acc);
+        }
+
+        std::vector<float> enc_row(size_t(valid_t) * size_t(d_enc), 0.f);
+        CohereDecoder::Scratch sc1{}, sc4{};
+        (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::en, true, 1, sc1);
+        (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::en, true, 4, sc4);
+        float max_kv_err = 0.f, max_logit_diff = 0.f, max_ref_logit = 0.f;
+        for (size_t kh = 0; kh < size_t(kv_heads); ++kh) {
+            for (int p = 0; p < plen; ++p) {
+                for (int j = 0; j < hd; ++j) {
+                    const size_t cache_off = (kh * size_t(sc1.self_k.size() / (size_t(kv_heads) * size_t(hd))) + size_t(p)) * size_t(hd) + size_t(j);
+                    const size_t ref_off = (kh * size_t(plen) + size_t(p)) * size_t(hd) + size_t(j);
+                    max_kv_err = std::max(max_kv_err, std::fabs(float(sc1.self_k[cache_off]) - ref_sk[ref_off]));
+                    max_kv_err = std::max(max_kv_err, std::fabs(float(sc1.self_v[cache_off]) - ref_sv[ref_off]));
+                }
+            }
+        }
+        for (size_t i = 0; i < size_t(n_vocab); ++i) {
+            max_logit_diff = std::max(max_logit_diff, std::fabs(sc1.logits[i] - ref_logits[i]));
+            max_ref_logit = std::max(max_ref_logit, std::fabs(ref_logits[i]));
+            check(sc1.logits[i] == sc4.logits[i], "FP16 self-KV 1-lane and 4-lane logits match bit-for-bit");
+        }
+        std::cout << "fp16-self-kv-parity: gen_ids=" << sc1.gen_ids.size() << " max_kv_err=" << max_kv_err
+                  << " max_logit_diff=" << max_logit_diff << " max_ref_logit=" << max_ref_logit
+                  << " rel=" << (max_logit_diff / (1.f + max_ref_logit)) << std::endl;
+        check(max_kv_err < 2e-3f, "FP16 self_k and self_v match FP32 reference within binary16 precision");
+        check(max_logit_diff < 5e-3f * (1.f + max_ref_logit),
+              "FP16 self-KV relative logit diff vs FP32 reference < 5e-3");
+
+        // Non-finite self_kn fails closed via rmsnorm_and_rope_to_f16.
+        dec.layers[0].self_kn[0] = std::numeric_limits<float>::quiet_NaN();
+        bool threw = false;
+        try {
+            (void)dec.decode(enc_row.data(), valid_t, size_t(valid_t) * frame_samples, dictate::Language::en, true, 1,
+                             sc1);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        check(threw, "FP16 self-KV rejects NaN self_kn loudly");
+    }
+}
+
 } // namespace
 
 namespace dictate::test_support {
@@ -3487,6 +3760,7 @@ int main() try {
     test_decoder_bounds_rep_cjk_nan_and_validation();
     test_dynamic_row_stealing_gemv_parity();
     test_fp16_cross_kv_parity_and_persistent_team_reuse();
+    test_fp16_self_kv_and_chunked_logit_summary_parity();
     test_mel_frontend();
     test_fast_neon_silu_accuracy();
     test_subsampling_fused_neon_and_fp16_out_parity();
