@@ -12,6 +12,12 @@ int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
     dictate_hpf_reset(&hpf);
     float buf[4] = {0.25f, -0.25f, 0.5f, -0.5f};
     const float rms = dictate_hpf_process_block(&hpf, buf, 4u);
+    const uint8_t pcm16[8] = {0x00u, 0x20u, 0x00u, 0xE0u, 0x00u, 0x40u, 0x00u, 0xC0u};
+    float pcm_out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    dictate_hpf_reset(&hpf);
+    const float pcm_rms = dictate_hpf_process_pcm16le_block(&hpf, pcm16, pcm_out, 4u);
+    if (!(pcm_rms >= 0.0f && pcm_rms <= 1.0f))
+        return 14;
     if (dictate_speech_ring_dropped(NULL) != 0u)
         return 4;
     if (dictate_diag_trace_total_recorded(NULL) != 0u)

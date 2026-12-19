@@ -922,6 +922,15 @@ std::string LiveStream::hud_pending() const {
     return out;
 }
 
+void LiveStream::pending_confidences_into(std::vector<float> &out) const {
+    const auto &pending = agreement_.pending;
+    out.resize(pending.size());
+    const bool timed = pending.size() <= last_words_.size();
+    const size_t tail = timed ? (last_words_.size() - pending.size()) : 0;
+    for (size_t i = 0; i < pending.size(); ++i)
+        out[i] = timed ? std::clamp(last_words_[tail + i].confidence, 0.f, 1.f) : 1.f;
+}
+
 HudSnapshot LiveStream::hud_snapshot(size_t max_committed) const {
     HudSnapshot snap;
     const size_t first = hud_committed_.size() > max_committed ? hud_committed_.size() - max_committed : 0;

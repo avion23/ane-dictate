@@ -276,6 +276,8 @@ class LiveStream {
     // The transcript held words settle from, in window samples; empty until one aligns and after a long cut.
     const std::vector<Word> &last_hypothesis() const noexcept { return last_words_; }
     std::string hud_pending() const;
+    // Writes clamped [0, 1] confidences parallel to agreement().pending into `out` with 0 string allocations.
+    void pending_confidences_into(std::vector<float> &out) const;
     // The last `max_committed` typed words and the pending words, for the HUD.
     HudSnapshot hud_snapshot(size_t max_committed = 10) const;
 

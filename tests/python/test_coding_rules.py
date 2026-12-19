@@ -244,6 +244,7 @@ REQUIRED_NONBLOCKING_SIGNATURES: dict[str, tuple[str, ...]] = {
         "dictate_next_tick_sample",
         "dictate_hpf_reset",
         "dictate_hpf_process_block",
+        "dictate_hpf_process_pcm16le_block",
         "dictate_poll_gate_is_open",
         "dictate_poll_gate_audio_arrived",
         "dictate_poll_gate_telemetry",

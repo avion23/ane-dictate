@@ -90,6 +90,9 @@ typedef struct dictate_hpf_c {
 
 void dictate_hpf_reset(dictate_hpf_c *hpf) DICTATE_NONBLOCKING;
 float dictate_hpf_process_block(dictate_hpf_c *hpf, float *samples, size_t count) DICTATE_NONBLOCKING;
+/* Single-pass alignment-safe little-endian PCM16 -> normalized Float32 + 80 Hz Butterworth HPF + 20 ms fade-in + RMS. */
+float dictate_hpf_process_pcm16le_block(dictate_hpf_c *hpf, const void *pcm16le, float *dst_samples,
+                                        size_t sample_count) DICTATE_NONBLOCKING;
 
 /* Wait-free causal coalescing poll gate for real-time audio taps (128 B cache-line separated).
  * Conserves exact sub-hop sample remainders across 48->16 kHz tap boundaries and separates the

@@ -80,6 +80,31 @@ void test_c11_and_realtime_primitives() {
     }
     check(samples_match, "FFI HPF sample outputs match C++ HighPassFilter bit-for-bit");
 
+    // Verify unaligned fused PCM16LE -> Float32 + HPF matches separate PCM16LE decode + dictate_hpf_process_block.
+    std::vector<uint8_t> unaligned_pcm(1 + 400 * 2, 0u);
+    std::vector<float> ref_pcm_f32(400, 0.f);
+    for (size_t i = 0; i < 400; ++i) {
+        const auto s = static_cast<int16_t>((int(i * 173) % 65536) - 32768);
+        const auto u = static_cast<uint16_t>(s);
+        unaligned_pcm[1 + 2 * i] = uint8_t(u & 0xFFu);
+        unaligned_pcm[1 + 2 * i + 1] = uint8_t((u >> 8u) & 0xFFu);
+        ref_pcm_f32[i] = float(double(s) / 32768.0);
+    }
+    dictate_hpf_c hpf_ref{}, hpf_fused{};
+    dictate_hpf_reset(&hpf_ref);
+    dictate_hpf_reset(&hpf_fused);
+    const float ref_pcm_rms = dictate_hpf_process_block(&hpf_ref, ref_pcm_f32.data(), ref_pcm_f32.size());
+    std::vector<float> fused_pcm_f32(400, 0.f);
+    const float fused_pcm_rms = dictate_hpf_process_pcm16le_block(&hpf_fused, unaligned_pcm.data() + 1,
+                                                                  fused_pcm_f32.data(), fused_pcm_f32.size());
+    check(std::fabs(ref_pcm_rms - fused_pcm_rms) < 1e-6f, "Fused unaligned PCM16LE HPF RMS matches reference");
+    bool pcm_samples_match = true;
+    for (size_t i = 0; i < ref_pcm_f32.size(); ++i) {
+        if (std::fabs(ref_pcm_f32[i] - fused_pcm_f32[i]) > 1e-6f)
+            pcm_samples_match = false;
+    }
+    check(pcm_samples_match, "Fused unaligned PCM16LE HPF samples match reference");
+
     dictate_poll_gate_c *gate = dictate_poll_gate_create(1280);
     check(gate != nullptr && (reinterpret_cast<uintptr_t>(gate) % 128u) == 0u,
           "poll gate heap allocation is 128 B Apple Silicon cache-line aligned");

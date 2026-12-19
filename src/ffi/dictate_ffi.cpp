@@ -648,14 +648,9 @@ struct alignas(128) dictate_engine_c {
         guard->committed_confidences = dup_floats(session_committed_confs);
         guard->committed_confidence_count = session_committed_confs.size();
 
-        if (!finished) {
-            const auto hud = stream.hud_snapshot(0);
+        if (!finished && !stream.agreement().pending.empty()) {
             std::vector<float> tent;
-            tent.reserve(hud.words.size());
-            for (const auto &hw : hud.words) {
-                if (hw.pending)
-                    tent.push_back(std::clamp(hw.confidence, 0.f, 1.f));
-            }
+            stream.pending_confidences_into(tent);
             guard->tentative_confidences = dup_floats(tent);
             guard->tentative_confidence_count = tent.size();
         }
@@ -791,6 +786,27 @@ float dictate_hpf_process_block(dictate_hpf_c *hpf, float *samples, size_t count
     hpf->z2 = cpp_hpf.z2();
     hpf->seen = cpp_hpf.seen();
     return float(__builtin_sqrt(sum_sq / double(count)));
+}
+
+float dictate_hpf_process_pcm16le_block(dictate_hpf_c *hpf, const void *pcm16le, float *dst_samples,
+                                        size_t sample_count) DICTATE_NONBLOCKING {
+    if (!hpf || !pcm16le || !dst_samples || sample_count == 0)
+        return 0.f;
+    dictate::HighPassFilter cpp_hpf(hpf->z1, hpf->z2, hpf->seen);
+    const auto *bytes = static_cast<const uint8_t *>(pcm16le);
+    constexpr double kInv32768 = 1.0 / 32768.0;
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < sample_count; ++i) {
+        const uint16_t u = uint16_t(bytes[2u * i]) | uint16_t(uint16_t(bytes[2u * i + 1u]) << 8u);
+        const auto s = static_cast<int16_t>(u);
+        const float filtered = cpp_hpf.process(double(s) * kInv32768);
+        dst_samples[i] = filtered;
+        sum_sq += double(filtered) * double(filtered);
+    }
+    hpf->z1 = cpp_hpf.z1();
+    hpf->z2 = cpp_hpf.z2();
+    hpf->seen = cpp_hpf.seen();
+    return float(__builtin_sqrt(sum_sq / double(sample_count)));
 }
 
 dictate_poll_gate_c *dictate_poll_gate_create(size_t hop_samples) {
@@ -1334,16 +1350,17 @@ void dictate_engine_poll_stream(dictate_engine_c *engine, dictate_poll_snapshot_
         engine->audio.discard_before(engine->stream.offset());
         const SampleWindow::AudioView view = engine->audio.view_from(engine->stream.offset());
         const float rms = engine->telemetry.latest_rms.load(std::memory_order_relaxed);
-        const std::vector<Word> cached_words = engine->stream.last_hypothesis();
         try {
             bool ran = false;
+            // plan_tick() only populates step.settled on utterance-pause settle(), which returns Action::skip
+            // immediately without mutating stream.last_hypothesis(), so zero per-tick vector<Word> copy is needed.
             const auto step =
                 engine->stream.step(view.data, view.size, [engine, &ran](const float *samples, size_t n, LiveStream::Pass) {
                     return engine->transcribe_pass(samples, n, ran);
                 });
             engine->audio.discard_before(engine->stream.offset());
             if (!step.settled.empty())
-                engine->append_committed(step.settled, cached_words);
+                engine->append_committed(step.settled, engine->stream.last_hypothesis());
             if (!step.typed.empty()) {
                 const auto &src = step.words.empty() ? engine->stream.last_hypothesis() : step.words;
                 engine->append_committed(step.typed, src, step.typed_word_begin, step.typed_word_end);
