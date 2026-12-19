@@ -7,8 +7,10 @@
 #include "core/voice_commands.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -242,6 +244,22 @@ void finalize_piece_timestamps(std::vector<Word> &words, size_t base, size_t siz
     }
 }
 
+bool same_word_concat(std::string_view s0, std::string_view s1, std::string_view target) {
+    const size_t total = s0.size() + s1.size();
+    std::array<char, 256> buf;
+    if (total <= buf.size()) {
+        if (!s0.empty())
+            std::memcpy(buf.data(), s0.data(), s0.size());
+        if (!s1.empty())
+            std::memcpy(buf.data() + s0.size(), s1.data(), s1.size());
+        return same_word(std::string_view(buf.data(), total), target);
+    }
+    std::string heap;
+    heap.reserve(total);
+    heap.append(s0).append(s1);
+    return same_word(heap, target);
+}
+
 void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &head_b, size_t overlap_start,
                          size_t overlap_end) {
     constexpr size_t max_drift = sample_rate * 64 / 100; // 640 ms
@@ -250,11 +268,10 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
 
     const auto match_11 = [&](size_t i, size_t j, size_t &dist) -> bool {
         const Word &a = tail_a[i], &b = head_b[j];
-        return same_word(a.text, b.text) &&
-               spans_correspond(a.start_sample, a.end_sample, b.start_sample, b.end_sample, seam, max_drift, dist);
+        return spans_correspond(a.start_sample, a.end_sample, b.start_sample, b.end_sample, seam, max_drift, dist) &&
+               same_word(a.text, b.text);
     };
-    const auto compound_span = [&](const std::vector<Word> &v, size_t idx, std::string &cat, size_t &s0,
-                                   size_t &e1) -> bool {
+    const auto compound_span = [&](const std::vector<Word> &v, size_t idx, size_t &s0, size_t &e1) -> bool {
         if (idx + 1 >= v.size())
             return false;
         const Word &w0 = v[idx], &w1 = v[idx + 1];
@@ -262,60 +279,74 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             return false;
         if (w1.start_sample > w0.end_sample && w1.start_sample - w0.end_sample > max_drift)
             return false;
-        cat = w0.text + w1.text;
         s0 = w0.start_sample;
         e1 = std::max(w0.end_sample, w1.end_sample);
         return true;
     };
     const auto match_21 = [&](size_t i, size_t j, size_t &dist) -> bool {
-        std::string cat;
         size_t s0 = 0, e1 = 0;
-        return compound_span(tail_a, i, cat, s0, e1) && same_word(cat, head_b[j].text) &&
-               spans_correspond(s0, e1, head_b[j].start_sample, head_b[j].end_sample, seam, max_drift, dist);
+        return compound_span(tail_a, i, s0, e1) &&
+               spans_correspond(s0, e1, head_b[j].start_sample, head_b[j].end_sample, seam, max_drift, dist) &&
+               same_word_concat(tail_a[i].text, tail_a[i + 1].text, head_b[j].text);
     };
     const auto match_12 = [&](size_t i, size_t j, size_t &dist) -> bool {
-        std::string cat;
         size_t s0 = 0, e1 = 0;
-        return compound_span(head_b, j, cat, s0, e1) && same_word(tail_a[i].text, cat) &&
-               spans_correspond(tail_a[i].start_sample, tail_a[i].end_sample, s0, e1, seam, max_drift, dist);
+        return compound_span(head_b, j, s0, e1) &&
+               spans_correspond(tail_a[i].start_sample, tail_a[i].end_sample, s0, e1, seam, max_drift, dist) &&
+               same_word_concat(head_b[j].text, head_b[j + 1].text, tail_a[i].text);
     };
 
-    std::vector<DpCell> dp((m + 1) * (n + 1));
-    const auto at = [&](size_t i, size_t j) -> const DpCell & { return dp[i * (n + 1) + j]; };
-    const auto cand_11 = [&](size_t i, size_t j) -> std::optional<DpCell> {
-        size_t dist = 0;
-        if (!match_11(i, j, dist))
-            return std::nullopt;
-        const DpCell &nxt = at(i + 1, j + 1);
-        return DpCell{nxt.mass + 2u, nxt.dist + dist,
-                      nxt.qual + quantize_conf(tail_a[i].confidence) + quantize_conf(head_b[j].confidence)};
-    };
-    const auto cand_21 = [&](size_t i, size_t j) -> std::optional<DpCell> {
-        size_t dist = 0;
-        if (!match_21(i, j, dist))
-            return std::nullopt;
-        const DpCell &nxt = at(i + 2, j + 1);
-        const uint64_t q = std::min(quantize_conf(tail_a[i].confidence), quantize_conf(tail_a[i + 1].confidence)) +
-                           quantize_conf(head_b[j].confidence);
-        return DpCell{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
-    };
-    const auto cand_12 = [&](size_t i, size_t j) -> std::optional<DpCell> {
-        size_t dist = 0;
-        if (!match_12(i, j, dist))
-            return std::nullopt;
-        const DpCell &nxt = at(i + 1, j + 2);
-        const uint64_t q = quantize_conf(tail_a[i].confidence) +
-                           std::min(quantize_conf(head_b[j].confidence), quantize_conf(head_b[j + 1].confidence));
-        return DpCell{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
-    };
+    enum class DpChoice : uint8_t { skip_a, skip_b, match_11, match_21, match_12 };
+    const size_t stride = n + 1;
+    std::vector<DpCell> dp(3 * stride);
+    std::vector<DpChoice> choice(m * n, DpChoice::skip_a);
+    const auto dp_row = [&](size_t i) noexcept -> DpCell * { return dp.data() + (i % 3u) * stride; };
     for (size_t i = m; i-- > 0;) {
+        DpCell *cur = dp_row(i);
+        const DpCell *nxt1 = dp_row(i + 1);
+        const DpCell *nxt2 = dp_row(i + 2);
+        cur[n] = DpCell{};
         for (size_t j = n; j-- > 0;) {
-            DpCell best = dp_better(at(i + 1, j), at(i, j + 1)) ? at(i + 1, j) : at(i, j + 1);
-            for (const auto &cand : {cand_11(i, j), cand_21(i, j), cand_12(i, j)}) {
-                if (cand && dp_better(*cand, best))
-                    best = *cand;
+            DpCell best = nxt1[j];
+            DpChoice ch = DpChoice::skip_a;
+            if (dp_better(cur[j + 1], best)) {
+                best = cur[j + 1];
+                ch = DpChoice::skip_b;
             }
-            dp[i * (n + 1) + j] = best;
+            // Evaluate matches in reverse tie-break priority (12 < 21 < 11) with !dp_better(best, cand)
+            // so exact ties pick match_11 over match_21 over match_12 over skip_a over skip_b.
+            size_t dist = 0;
+            if (match_12(i, j, dist)) {
+                const DpCell &nxt = nxt1[j + 2];
+                const uint64_t q = quantize_conf(tail_a[i].confidence) +
+                                   std::min(quantize_conf(head_b[j].confidence), quantize_conf(head_b[j + 1].confidence));
+                const DpCell c12{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
+                if (!dp_better(best, c12)) {
+                    best = c12;
+                    ch = DpChoice::match_12;
+                }
+            }
+            if (match_21(i, j, dist)) {
+                const DpCell &nxt = nxt2[j + 1];
+                const uint64_t q = std::min(quantize_conf(tail_a[i].confidence), quantize_conf(tail_a[i + 1].confidence)) +
+                                   quantize_conf(head_b[j].confidence);
+                const DpCell c21{nxt.mass + 3u, nxt.dist + dist, nxt.qual + q};
+                if (!dp_better(best, c21)) {
+                    best = c21;
+                    ch = DpChoice::match_21;
+                }
+            }
+            if (match_11(i, j, dist)) {
+                const DpCell &nxt = nxt1[j + 1];
+                const DpCell c11{nxt.mass + 2u, nxt.dist + dist,
+                                 nxt.qual + quantize_conf(tail_a[i].confidence) + quantize_conf(head_b[j].confidence)};
+                if (!dp_better(best, c11)) {
+                    best = c11;
+                    ch = DpChoice::match_11;
+                }
+            }
+            cur[j] = best;
+            choice[i * n + j] = ch;
         }
     }
 
@@ -384,7 +415,8 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
         j0 = j1;
     };
     for (size_t i = 0, j = 0; i < m && j < n;) {
-        if (const auto c11 = cand_11(i, j); c11 && !dp_better(at(i, j), *c11)) {
+        switch (choice[i * n + j]) {
+        case DpChoice::match_11: {
             take_unmatched(i, j);
             const float confidence = std::max(tail_a[i].confidence, head_b[j].confidence);
             const float margin = std::max(tail_a[i].margin, head_b[j].margin);
@@ -409,9 +441,9 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             merged.push_back(std::move(chosen));
             i0 = ++i;
             j0 = ++j;
-            continue;
+            break;
         }
-        if (const auto c21 = cand_21(i, j); c21 && !dp_better(at(i, j), *c21)) {
+        case DpChoice::match_21: {
             take_unmatched(i, j);
             Word chosen = head_b[j];
             chosen.confidence =
@@ -426,9 +458,9 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             j += 1;
             i0 = i;
             j0 = j;
-            continue;
+            break;
         }
-        if (const auto c12 = cand_12(i, j); c12 && !dp_better(at(i, j), *c12)) {
+        case DpChoice::match_12: {
             take_unmatched(i, j);
             Word chosen = std::move(tail_a[i]);
             chosen.confidence =
@@ -436,19 +468,22 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             chosen.margin = std::max(chosen.margin, std::min(head_b[j].margin, head_b[j + 1].margin));
             if (i + 1 == m && j + 2 < n && ends_with_sentence_terminator(chosen.text) &&
                 !ends_with_sentence_terminator(head_b[j + 1].text) && !starts_ascii_upper(head_b[j + 1].text)) {
-                chosen.text.pop_back();
+                const std::string_view trimmed = trim_trailing_sentence_terminator(chosen.text);
+                chosen.text.resize(trimmed.size());
             }
             merged.push_back(std::move(chosen));
             i += 1;
             j += 2;
             i0 = i;
             j0 = j;
-            continue;
+            break;
         }
-        if (!dp_better(at(i, j + 1), at(i + 1, j))) {
+        case DpChoice::skip_a:
             ++i;
-        } else {
+            break;
+        case DpChoice::skip_b:
             ++j;
+            break;
         }
     }
     take_unmatched(m, n);
@@ -469,23 +504,39 @@ bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool o
         if (!words.empty()) {
             const auto head_end = std::find_if(words.begin(), words.end(),
                                                [&](const Word &w) { return w.start_sample >= seam.overlap_end; });
+            const size_t head_count = static_cast<size_t>(head_end - words.begin());
             const std::vector<Word> head(std::make_move_iterator(words.begin()), std::make_move_iterator(head_end));
-            words.erase(words.begin(), head_end);
             const bool head_unheard_tail =
                 !seam.pending.empty() &&
                 (head.empty() || head.back().end_sample <= seam.pending.back().start_sample + sample_rate * 4 / 100);
             merge_overlap_words(seam.pending, head, overlap_start, seam.overlap_end);
-            if (has_model_timestamps && head_unheard_tail && !seam.pending.empty() && !words.empty() &&
+            size_t tail_begin = head_count;
+            if (has_model_timestamps && head_unheard_tail && !seam.pending.empty() && tail_begin < words.size() &&
                 seam.pending.back().end_sample + cut_echo_window >= seam.overlap_end &&
-                words.front().start_sample <= seam.overlap_end + cut_echo_window &&
-                words.front().start_sample <= seam.pending.back().end_sample + cut_echo_window &&
-                same_word(seam.pending.back().text, words.front().text)) {
-                words.erase(words.begin());
+                words[tail_begin].start_sample <= seam.overlap_end + cut_echo_window &&
+                words[tail_begin].start_sample <= seam.pending.back().end_sample + cut_echo_window &&
+                same_word(seam.pending.back().text, words[tail_begin].text)) {
+                ++tail_begin;
+            }
+            const size_t tail_count = words.size() - tail_begin;
+            if (seam.pending.size() <= tail_begin) {
+                std::move(seam.pending.begin(), seam.pending.end(), words.begin());
+                if (tail_count > 0 && seam.pending.size() != tail_begin) {
+                    std::move(words.begin() + std::ptrdiff_t(tail_begin), words.end(),
+                              words.begin() + std::ptrdiff_t(seam.pending.size()));
+                }
+                words.resize(seam.pending.size() + tail_count);
+            } else {
+                seam.pending.reserve(seam.pending.size() + tail_count);
+                seam.pending.insert(seam.pending.end(),
+                                    std::make_move_iterator(words.begin() + std::ptrdiff_t(tail_begin)),
+                                    std::make_move_iterator(words.end()));
+                words.swap(seam.pending);
             }
             merged = true;
+        } else {
+            words = std::move(seam.pending);
         }
-        words.insert(words.begin(), std::make_move_iterator(seam.pending.begin()),
-                     std::make_move_iterator(seam.pending.end()));
         // When the earlier piece heard a word end just before overlap_start and heard zero words across the entire
         // [overlap_start, overlap_end) window, a matching word starting right at overlap_start in the later piece
         // (which lacks left context at overlap_start) is a boundary release-tail echo rather than a second utterance.

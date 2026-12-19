@@ -462,6 +462,10 @@ struct alignas(128) dictate_engine_c {
     uint64_t window_hotword_hits{0};
     uint64_t banked_hotword_hits{0};
     uint64_t stop_reconciled_words{0};
+    uint64_t last_draft_offered{0};
+    uint64_t last_draft_accepted{0};
+    uint64_t stream_draft_offered{0};
+    uint64_t stream_draft_accepted{0};
     std::string vocab_path;
 
     bool is_streaming() const noexcept DICTATE_NONBLOCKING {
@@ -526,6 +530,10 @@ struct alignas(128) dictate_engine_c {
         window_hotword_hits = 0;
         banked_hotword_hits = 0;
         stop_reconciled_words = 0;
+        last_draft_offered = 0;
+        last_draft_accepted = 0;
+        stream_draft_offered = 0;
+        stream_draft_accepted = 0;
         const SegmentResetState st = ctrl.reset_state.load(std::memory_order_acquire);
         active_segment_epoch = st.epoch;
     }
@@ -567,6 +575,10 @@ struct alignas(128) dictate_engine_c {
                 window_hotword_hits = 0;
                 banked_hotword_hits = 0;
                 stop_reconciled_words = 0;
+                last_draft_offered = 0;
+                last_draft_accepted = 0;
+                stream_draft_offered = 0;
+                stream_draft_accepted = 0;
             }
             active_segment_epoch = rs.epoch;
         }
@@ -669,6 +681,10 @@ struct alignas(128) dictate_engine_c {
         guard->last_hotword_hits = ran_inference ? last_hotword_hits : 0u;
         guard->stream_hotword_hits = banked_hotword_hits + window_hotword_hits;
         guard->stop_reconciled_words = finished ? stop_reconciled_words : 0u;
+        guard->last_draft_offered = ran_inference ? last_draft_offered : 0u;
+        guard->last_draft_accepted = ran_inference ? last_draft_accepted : 0u;
+        guard->stream_draft_offered = stream_draft_offered;
+        guard->stream_draft_accepted = stream_draft_accepted;
 
         dictate_poll_snapshot_free(&out);
         out = guard.release();
@@ -690,6 +706,10 @@ struct alignas(128) dictate_engine_c {
         last_hotword_offset = cur_offset;
         window_hotword_hits = pass_hits;
         last_hotword_hits = pass_hits;
+        last_draft_offered = uint64_t(tm.draft_offered);
+        last_draft_accepted = uint64_t(tm.draft_accepted);
+        stream_draft_offered += last_draft_offered;
+        stream_draft_accepted += last_draft_accepted;
         return words;
     }
 
@@ -1146,7 +1166,8 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
 
         const CoreMLBuckets buckets = allow_dual_buckets ? CoreMLBuckets::both : CoreMLBuckets::large_only;
         const auto load_start = Clock::now();
-        std::unique_ptr<Transcriber> tr = make_cohere_coreml_transcriber(inspected->bundle_dir, prec, buckets);
+        std::unique_ptr<Transcriber> tr =
+            make_cohere_coreml_transcriber(inspected->bundle_dir, prec, buckets, &*inspected);
         const double load_ms = ms_since(load_start);
         if (!tr)
             return fail(5, "Backend factory returned null Transcriber.");

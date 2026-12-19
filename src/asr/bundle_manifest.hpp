@@ -29,6 +29,7 @@ struct BundleInfo {
     bool has_t112_bucket = false;
     size_t stage_count = 1;
     bool from_manifest = false;
+    bool is_multifunction = false;
 };
 
 struct ManifestFileEntry {

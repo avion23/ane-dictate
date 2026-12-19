@@ -371,3 +371,23 @@ def test_parse_mil_functions_tab_header_and_trailing_tokens(tmp_path: Path) -> N
     )
     with pytest.raises(ValueError, match="outside function|unclosed"):
         parse_mil_functions(inline_mil)
+
+
+def test_audit_mil_file_streaming_rejects_duplicate_blob_key_across_args_and_attrs(tmp_path: Path) -> None:
+    from ane_weights.mil_audit import audit_mil_file_streaming
+
+    mil_path = tmp_path / "dup_blob.mil"
+    blob_ref = (
+        'weight = tensor<fp16, [1]>(BLOBFILE('
+        'path = string("@model_path/weights/weight.bin"), offset = uint64(64)))'
+    )
+    mil_path.write_text(
+        "program(1.3)\n{\n"
+        "  func main<ios18>(tensor<fp16, [1]> x) {\n"
+        f'    tensor<fp16, [1]> y = add(x = x, {blob_ref})[name = string("y"), {blob_ref}];\n'
+        "  } -> (y);\n}\n",
+        encoding="utf-8",
+    )
+    records = {64: (1, 2, 128, 0)}
+    with pytest.raises(ValueError, match="duplicate BLOBFILE key"):
+        audit_mil_file_streaming(mil_path, records, "dup.mlmodelc")

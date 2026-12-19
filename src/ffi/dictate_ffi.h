@@ -59,6 +59,10 @@ typedef struct dictate_poll_snapshot_c {
     uint64_t last_hotword_hits;
     uint64_t stream_hotword_hits;
     uint64_t stop_reconciled_words;
+    uint64_t last_draft_offered;
+    uint64_t last_draft_accepted;
+    uint64_t stream_draft_offered;
+    uint64_t stream_draft_accepted;
 } dictate_poll_snapshot_c;
 
 typedef struct dictate_batch_result_c {

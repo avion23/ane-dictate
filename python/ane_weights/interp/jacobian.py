@@ -16,6 +16,19 @@ from ane_weights.interp.protocol import AsrDecoderAdapter
 
 _LENS_SCHEMA_VERSION = 2
 _VALID_LENS_MODES = frozenset({"full", "diag", "logit_lens"})
+_MERGE_CONFIG_KEYS = (
+    "model_family",
+    "dec_layers",
+    "dec_hidden",
+    "dec_q_heads",
+    "dec_head_dim",
+    "dec_ffn",
+    "dec_vocab",
+    "skip_prompt",
+    "skip_last",
+    "has_diag",
+    "has_step",
+)
 
 
 def _valid_position_indices(
@@ -61,8 +74,17 @@ def _vjp_kwargs(
     return kwargs
 
 
-def estimate_step_jacobians(jacobians: np.ndarray, *, rcond: float = 1e-8) -> np.ndarray:
-    """Estimates per-layer step Jacobians `J_{l -> l+1}` solving `J_{l+1} @ S_l ~= J_l` in FP64."""
+def estimate_step_jacobians(
+    jacobians: np.ndarray,
+    *,
+    rcond: float = 1e-8,
+    return_diagnostics: bool = False,
+) -> np.ndarray | tuple[np.ndarray, tuple[float, ...], tuple[float, ...]]:
+    """Estimates per-layer step Jacobians `J_{l -> l+1}` solving `J_{l+1} @ S_l ~= J_l` in FP64.
+
+    When `return_diagnostics=True`, also returns `(step_condition_numbers, step_relative_residuals)`,
+    reporting `math.inf` for any rank-deficient `J_{l+1}`.
+    """
     jac64 = np.asarray(jacobians, dtype=np.float64)
     if jac64.ndim != 3 or jac64.shape[0] < 2 or jac64.shape[1] != jac64.shape[2]:
         raise ValueError(f"Expected cumulative jacobians [L+1, D, D] with L >= 1, got {jac64.shape}")
@@ -71,14 +93,28 @@ def estimate_step_jacobians(jacobians: np.ndarray, *, rcond: float = 1e-8) -> np
     n_layers = jac64.shape[0] - 1
     d = jac64.shape[1]
     steps = np.empty((n_layers, d, d), dtype=np.float64)
+    conds: list[float] = []
+    rel_resids: list[float] = []
+    eye = np.eye(d, dtype=np.float64)
     for layer in range(n_layers):
         j_cur = jac64[layer]
         j_next = jac64[layer + 1]
-        if layer == n_layers - 1 and float(np.max(np.abs(j_next - np.eye(d, dtype=np.float64)))) <= 1e-12:
+        if layer == n_layers - 1 and float(np.max(np.abs(j_next - eye))) <= 1e-12:
             steps[layer] = j_cur
+            conds.append(1.0)
+            rel_resids.append(0.0)
         else:
-            sol, _, _, _ = np.linalg.lstsq(j_next, j_cur, rcond=rcond)
+            sol, _, rank, sv = np.linalg.lstsq(j_next, j_cur, rcond=rcond)
             steps[layer] = sol
+            if rank < d or sv.size < d or sv[-1] <= 0.0 or sv[-1] <= rcond * max(float(sv[0]), 0.0):
+                conds.append(math.inf)
+            else:
+                conds.append(float(sv[0] / sv[-1]))
+            denom = float(np.linalg.norm(j_cur, ord="fro"))
+            resid = float(np.linalg.norm(j_next @ sol - j_cur, ord="fro"))
+            rel_resids.append((resid / denom) if denom > 0.0 else (0.0 if resid == 0.0 else math.inf))
+    if return_diagnostics:
+        return steps, tuple(conds), tuple(rel_resids)
     return steps
 
 
@@ -114,6 +150,8 @@ class JacobianLens:
     n_utterances: int
     model_sha256: str
     config_summary: dict[str, Any]
+    step_condition_numbers: tuple[float, ...] = ()
+    step_relative_residuals: tuple[float, ...] = ()
 
     @classmethod
     def fit(
@@ -161,10 +199,12 @@ class JacobianLens:
             valid_mask[valid_idx] = True
             total_positions += int(valid_idx.size)
 
+            cot_buf = np.zeros((dim_batch, t_dec, d_dec), dtype=np.float64)
             for d0 in range(0, d_dec, dim_batch):
                 d1 = min(d_dec, d0 + dim_batch)
                 b = d1 - d0
-                cot = np.zeros((b, t_dec, d_dec), dtype=np.float64)
+                cot = cot_buf[:b]
+                cot.fill(0.0)
                 for k in range(b):
                     cot[k, valid_mask, d0 + k] = 1.0
                 vjp_out = adapter.decoder_vjp(trace, enc_bridged, cot, **vjp_kw)
@@ -184,7 +224,8 @@ class JacobianLens:
                 for start in range(0, len(tasks), dim_batch):
                     chunk = tasks[start : start + dim_batch]
                     b = len(chunk)
-                    cot = np.zeros((b, t_dec, d_dec), dtype=np.float64)
+                    cot = cot_buf[:b]
+                    cot.fill(0.0)
                     for k, (p, d) in enumerate(chunk):
                         cot[k, p, d] = 1.0
                     vjp_out_diag = adapter.decoder_vjp(trace, enc_bridged, cot, **vjp_kw)
@@ -215,9 +256,12 @@ class JacobianLens:
         else:
             diag_jacobians = np.empty((0, 0, 0), dtype=np.float64)
 
-        step_jacobians = (
-            estimate_step_jacobians(jacobians) if compute_step else np.empty((0, 0, 0), dtype=np.float64)
-        )
+        if compute_step:
+            step_jacobians, step_conds, step_resids = estimate_step_jacobians(jacobians, return_diagnostics=True)
+        else:
+            step_jacobians = np.empty((0, 0, 0), dtype=np.float64)
+            step_conds = ()
+            step_resids = ()
 
         config_summary: dict[str, Any] = {
             "model_family": spec.model_family,
@@ -240,6 +284,8 @@ class JacobianLens:
             n_utterances=len(utterances),
             model_sha256=str(getattr(adapter, "checkpoint_sha256", "")),
             config_summary=config_summary,
+            step_condition_numbers=step_conds,
+            step_relative_residuals=step_resids,
         )
 
     @classmethod
@@ -278,6 +324,16 @@ class JacobianLens:
                 raise ValueError(
                     f"Lens {idx} diag_jacobians shape {lens.diag_jacobians.shape} does not match {ref_shape}"
                 )
+            lens_has_step = lens.step_jacobians.size > 0
+            if lens_has_step != has_step:
+                raise ValueError(f"Lens {idx} step_jacobians presence ({lens_has_step}) mismatches lens 0 ({has_step})")
+            for key in _MERGE_CONFIG_KEYS:
+                if key in first.config_summary or key in lens.config_summary:
+                    if first.config_summary.get(key) != lens.config_summary.get(key):
+                        raise ValueError(
+                            f"Lens {idx} config_summary[{key!r}]={lens.config_summary.get(key)!r} "
+                            f"does not match lens 0 value {first.config_summary.get(key)!r}"
+                        )
 
             w = float(lens.n_positions)
             jac_acc += np.asarray(lens.jacobians, dtype=np.float64) * w
@@ -296,7 +352,12 @@ class JacobianLens:
         else:
             merged_diag = np.empty((0, 0, 0), dtype=np.float64)
 
-        merged_step = estimate_step_jacobians(merged_jac) if has_step else np.empty((0, 0, 0), dtype=np.float64)
+        if has_step:
+            merged_step, merged_conds, merged_resids = estimate_step_jacobians(merged_jac, return_diagnostics=True)
+        else:
+            merged_step = np.empty((0, 0, 0), dtype=np.float64)
+            merged_conds = ()
+            merged_resids = ()
         summary = dict(first.config_summary)
         summary["has_diag"] = has_diag
         summary["has_step"] = has_step
@@ -308,6 +369,8 @@ class JacobianLens:
             n_utterances=total_utterances,
             model_sha256=ref_sha,
             config_summary=summary,
+            step_condition_numbers=merged_conds,
+            step_relative_residuals=merged_resids,
         )
 
     def _select_matrix(self, layer_idx: int, *, mode: str) -> np.ndarray | None:
@@ -375,12 +438,17 @@ class JacobianLens:
         """Saves this lens bit-exactly as `.npz` (`jacobians`, `diag_jacobians`, `step_jacobians`, `meta_json`)."""
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        def _encode_floats(vals: tuple[float, ...]) -> list[float | str]:
+            return [float(v) if math.isfinite(v) else ("inf" if v > 0 else "-inf") for v in vals]
+
         meta = {
             "schema_version": _LENS_SCHEMA_VERSION,
             "n_positions": int(self.n_positions),
             "n_utterances": int(self.n_utterances),
             "model_sha256": str(self.model_sha256),
             "config_summary": self.config_summary,
+            "step_condition_numbers": _encode_floats(self.step_condition_numbers),
+            "step_relative_residuals": _encode_floats(self.step_relative_residuals),
         }
         meta_bytes = np.frombuffer(json.dumps(meta, sort_keys=True).encode("utf-8"), dtype=np.uint8)
         with out_path.open("wb") as fh:
@@ -422,6 +490,11 @@ class JacobianLens:
         meta = json.loads(meta_str)
         if not isinstance(meta, dict):
             raise ValueError(f"{in_path}: metadata must decode to a JSON object")
+        def _decode_floats(raw: Any) -> tuple[float, ...]:
+            if not raw:
+                return ()
+            return tuple(float(v) for v in raw)
+
         return cls(
             jacobians=jacobians,
             diag_jacobians=diag_jacobians,
@@ -430,6 +503,8 @@ class JacobianLens:
             n_utterances=int(meta["n_utterances"]),
             model_sha256=str(meta["model_sha256"]),
             config_summary=dict(meta.get("config_summary", {})),
+            step_condition_numbers=_decode_floats(meta.get("step_condition_numbers")),
+            step_relative_residuals=_decode_floats(meta.get("step_relative_residuals")),
         )
 
     def layer_spectral_stats(self) -> list[dict[str, float]]:
@@ -445,7 +520,7 @@ class JacobianLens:
             frob = float(np.linalg.norm(j_mat, ord="fro"))
             top_sv = float(sv[0]) if sv.size > 0 else 0.0
             min_sv = float(sv[-1]) if sv.size > 0 else 0.0
-            cond = top_sv / max(min_sv, 1e-12)
+            cond = math.inf if (top_sv <= 0.0 or min_sv <= 1e-12 * top_sv) else (top_sv / min_sv)
             eff_rank = _effective_rank_from_sv(sv)
             rank_90 = _energy_rank_threshold(sv, 0.90)
             rank_99 = _energy_rank_threshold(sv, 0.99)

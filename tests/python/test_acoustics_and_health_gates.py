@@ -302,3 +302,29 @@ def test_audit_coreml_bundle_mil_dispatches_cleanly_and_fails_loudly_when_missin
     hg_mod.add_health_gates_arguments(ap_hg)
     hg_args = ap_hg.parse_args(["--audit-mil"])
     assert hg_args.backend == "cohere-coreml" and hg_args.audit_mil is True
+
+
+def test_loop_crossfade_suppresses_wrap_click_and_condition_pair_scales_jointly() -> None:
+    from ane_weights.acoustics import AcousticCondition, _loop_with_crossfade
+
+    # Sawtooth-like clip has a huge discontinuity (-0.8 -> +0.8) if wrapped hard.
+    clip = np.linspace(-0.8, 0.8, 1600, dtype=np.float32)
+    hard = np.resize(np.roll(clip, -800), 3200)
+    smooth = _loop_with_crossfade(clip, 800, 3200, xfade=240)
+    assert smooth.shape == (3200,)
+    assert float(np.max(np.abs(np.diff(hard)))) > 1.5
+    assert float(np.max(np.abs(np.diff(smooth)))) < 0.05
+
+    # Loud clip exceeding 0.98 is scaled jointly (zero flat-top hard clipping, ratio preserved).
+    t = np.arange(8000, dtype=np.float32) / float(RATE)
+    loud = (1.5 * np.sin(2.0 * math.pi * 220.0 * t)).astype(np.float32)
+    student, teacher = apply_condition_pair(
+        np.random.default_rng(7), loud, AcousticCondition.BOUNDARY_CROP, ()
+    )
+    assert float(np.max(np.abs(student))) <= 0.98 + 1e-6
+    assert float(np.max(np.abs(teacher))) <= 0.98 + 1e-6
+    # Student and teacher remain proportional with sine crest factor sqrt(2) (no hard-clip flat-topping).
+    assert np.allclose(student, teacher, atol=1e-6)
+    rms_s = float(np.sqrt(np.mean(np.square(student, dtype=np.float64))))
+    crest = float(np.max(np.abs(student))) / rms_s
+    assert crest == pytest.approx(math.sqrt(2.0), rel=0.02)

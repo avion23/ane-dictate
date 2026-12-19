@@ -7,6 +7,7 @@
 #include "core/types.hpp"
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -436,6 +437,53 @@ template <typename T> struct ScratchAllocator {
 
 template <typename T> using ScratchVec = std::vector<T, ScratchAllocator<T>>;
 
+// Typed view over mmap/new byte storage allowing zero-copy O(1) std::swap aliasing across disjoint phases
+// with distinct element widths (e.g. FP32 subsampling arenas shared with FP16 decoder self-KV cache).
+template <typename T> struct SharedScratchVec {
+    static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                  "SharedScratchVec requires trivially copyable types within default-new alignment");
+    using value_type = T;
+    ScratchVec<uint8_t> raw;
+
+    T *data() noexcept {
+        assert(raw.empty() || (reinterpret_cast<uintptr_t>(raw.data()) % alignof(T)) == 0);
+        return reinterpret_cast<T *>(raw.data());
+    }
+    const T *data() const noexcept {
+        assert(raw.empty() || (reinterpret_cast<uintptr_t>(raw.data()) % alignof(T)) == 0);
+        return reinterpret_cast<const T *>(raw.data());
+    }
+    T &operator[](size_t i) noexcept { return data()[i]; }
+    const T &operator[](size_t i) const noexcept { return data()[i]; }
+    size_t size() const noexcept { return raw.size() / sizeof(T); }
+    size_t capacity() const noexcept { return raw.capacity() / sizeof(T); }
+    size_t capacity_bytes() const noexcept { return raw.capacity(); }
+    bool empty() const noexcept { return size() == 0; }
+    void clear() noexcept { raw.clear(); }
+    void reserve(size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T))
+            throw std::bad_alloc();
+        raw.reserve(n * sizeof(T));
+    }
+    void resize(size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T))
+            throw std::bad_alloc();
+        raw.resize(n * sizeof(T));
+    }
+};
+
+struct LogitSummary {
+    double z_sum = 0.0;
+    int best_id = 0;
+    float best_logit = -std::numeric_limits<float>::infinity();
+    float second_logit = -std::numeric_limits<float>::infinity();
+    bool valid = false;
+};
+
+// Single-pass NEON logit summary and chunked monoid reduction (exposed for parity tests & microbenchmarks).
+LogitSummary summarize_logits(const float *logits, int n_vocab);
+LogitSummary summarize_logits_chunked(const float *logits, int n_vocab, int chunk_size);
+
 struct CohereMelScratch {
     std::vector<float> padded;
     std::vector<float> mel_mf;
@@ -467,13 +515,14 @@ struct CohereMelFrontend {
     std::shared_ptr<const dsp::FftSetup512> fft_setup_;
     size_t stft_lanes_ = 1;
     dsp::MelCacheKey cache_key_{};  // precomputed once at construction (immutable weights)
+    std::array<dsp::MelBandSpan, dsp::mel_bands> band_spans_{}; // precomputed nonzero 4-bin spans per mel band
 };
 
 struct CohereSubsampling {
     struct Scratch {
-        ScratchVec<float> a;       // [256 * hw2] (x2) and reused for feat [4096 * h3]
-        ScratchVec<float> block;   // tiled col / per-lane L2-hot blocks / x5 / FP16->FP32 out_w tile
-        std::vector<float> planar; // [enc_hidden][out_t]
+        SharedScratchVec<float> a;     // [256 * hw2] (x2) and reused for feat [4096 * h3]
+        SharedScratchVec<float> block; // tiled col / per-lane L2-hot blocks / x5 / FP16->FP32 out_w tile
+        std::vector<float> planar;     // [enc_hidden][out_t]
 
         size_t capacity_bytes() const noexcept;
         void trim() noexcept;
@@ -494,7 +543,8 @@ struct CohereSubsampling {
     const float16_t *out_weights_f16() const noexcept { return out_w_f16.empty() ? out_w_f16_ptr : out_w_f16.data(); }
     size_t heap_weight_bytes() const noexcept;
 
-    const std::vector<float> &run(const float *mel, int frames, Scratch &sc, int &out_t) const;
+    const std::vector<float> &run(const float *mel, int frames, Scratch &sc, int &out_t,
+                                  simd::LaneTeam *team = nullptr) const;
 };
 
 struct CohereDecoderLayer {
@@ -524,16 +574,17 @@ class CohereDecoder {
     };
 
     struct Scratch {
-        ScratchVec<float16_t> cross_k;   // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
-        ScratchVec<float16_t> cross_v;   // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
-        ScratchVec<float> self_k;        // [layers][kv_heads][max_pos][head_dim]
-        ScratchVec<float> self_v;        // [layers][kv_heads][max_pos][head_dim]
+        ScratchVec<float16_t> cross_k;       // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        ScratchVec<float16_t> cross_v;       // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        SharedScratchVec<float16_t> self_k;  // [layers][kv_heads][max_pos][head_dim] (IEEE binary16)
+        SharedScratchVec<float16_t> self_v;  // [layers][kv_heads][max_pos][head_dim] (IEEE binary16)
         ScratchVec<float> logits;        // [verif_cap * dec_vocab] (reused in Phase 1 as cross_kv workspace)
         std::vector<float> scores;       // [max_pos] self-attention score slice
         std::vector<float> cross_scores; // [q_heads][align_up_32(valid_t)] per-head cross-attn scores
         std::vector<float> cos_tab;      // [head_dim] fallback [cos(hd/2), sin(hd/2)] when rope_cos is empty
         ScratchVec<int8_t> q_buf;        // [max(pf_cap * max(dec_hidden, dec_ffn), valid_t * enc_hidden)]
         std::vector<float> pf_s;         // [pf_cap * act_blocks(max(dec_hidden, dec_ffn))] block-64 INT8 scales
+        std::vector<int32_t> pf_b8;      // [max(pf_cap * max_pf_blocks, valid_t * enc_blocks)] block-64 Q4 x_bias8
         std::vector<float> pf_x;         // [pf_cap * dec_hidden] span residual hidden states
         std::vector<float> attn_cat;     // [pf_cap * dec_hidden] multi-head attention output
         ScratchVec<float> pf_gu;         // [pf_cap * max(2*dec_ffn, qkv_dim, dec_hidden)] shared intra-layer FP32 buf
@@ -545,7 +596,19 @@ class CohereDecoder {
         std::vector<double> dp;          // [words * f_cap]
         std::vector<int> back;           // [words * f_cap]
         std::vector<int> onset_f;        // [words]
+        std::vector<float> l0_prompt_x;     // [6 * dec_hidden] cached post-L0 self-attn 6-token prompt residual
+        std::vector<float16_t> l0_prompt_k; // [kv_heads][6][head_dim] cached post-RoPE L0 prompt self-attn K (FP16)
+        std::vector<float16_t> l0_prompt_v; // [kv_heads][6][head_dim] cached L0 prompt self-attn V (FP16)
+        std::vector<LogitSummary> logit_tiles; // [n_logit_tiles * verif_cap] canonical 128-row tile summaries
+        const CohereDecoder *cached_cross_kv_owner = nullptr;
+        uint64_t cached_cross_kv_epoch = 0;
+        int cached_cross_kv_valid_t = 0;
+        const CohereDecoder *cached_l0_prompt_owner = nullptr;
+        std::array<int, 6> cached_l0_prompt_ids{{-1, -1, -1, -1, -1, -1}};
+        bool has_cached_l0_prompt = false;
         size_t hotword_hits = 0;         // terminal hotword trie matches in finalized gen_ids
+        size_t draft_offered = 0;        // speculative draft tokens offered in batched prefill
+        size_t draft_accepted = 0;       // speculative draft tokens matching greedy argmax
 
         size_t capacity_bytes() const noexcept;
         void trim() noexcept;
@@ -576,12 +639,14 @@ class CohereDecoder {
     std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                              bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids = nullptr,
                              size_t draft_count = 0, size_t active_samples = 0,
-                             const CohereHotwordTrie *hotwords = nullptr) const;
+                             const CohereHotwordTrie *hotwords = nullptr, uint64_t enc_epoch = 0) const;
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
     // Pre-spawns the lock-free worker team off the first-utterance critical path.
     void warm_team(size_t lanes) const;
+    // Ensures and returns the persistent worker team for shared frontend/decoder execution.
+    simd::LaneTeam *mutable_team(size_t lanes) const;
     // Releases idle worker threads (~2.5 MB thread stacks); lazily recreated on next decode().
     void trim_team() noexcept { team_.reset(); }
 
@@ -609,18 +674,19 @@ class CohereBackend : public Transcriber {
   protected:
     explicit CohereBackend(CohereCpuHead &&head);
 
-    // Shares sub_scratch_.{a,block} with dec_scratch_.{self_k,self_v} during CPU frontend execution (disjoint from
-    // decoder_.decode()) via RAII O(1) std::swap with zero extra heap allocation.
+    // Shares sub_scratch_.{a,block} (FP32) with dec_scratch_.{self_k,self_v} (FP16) during CPU frontend execution
+    // (disjoint from decoder_.decode()) via RAII O(1) raw byte-storage swap with zero extra heap allocation.
     struct ScratchShareGuard {
-        ScratchVec<float> &a, &blk, &sk, &sv;
+        SharedScratchVec<float> &a, &blk;
+        SharedScratchVec<float16_t> &sk, &sv;
         ScratchShareGuard(CohereSubsampling::Scratch &sub_sc, CohereDecoder::Scratch &dec_sc) noexcept
             : a(sub_sc.a), blk(sub_sc.block), sk(dec_sc.self_k), sv(dec_sc.self_v) {
-            std::swap(a, sk);
-            std::swap(blk, sv);
+            std::swap(a.raw, sk.raw);
+            std::swap(blk.raw, sv.raw);
         }
         ~ScratchShareGuard() noexcept {
-            std::swap(a, sk);
-            std::swap(blk, sv);
+            std::swap(a.raw, sk.raw);
+            std::swap(blk.raw, sv.raw);
         }
         ScratchShareGuard(const ScratchShareGuard &) = delete;
         ScratchShareGuard &operator=(const ScratchShareGuard &) = delete;
@@ -646,7 +712,7 @@ class CohereBackend : public Transcriber {
     Language resolve_language(Language language) const noexcept;
     std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language,
                                            const int *draft_ids = nullptr, size_t draft_count = 0,
-                                           size_t active_samples = 0);
+                                           size_t active_samples = 0, uint64_t enc_epoch = 0);
 
     // Encodes samples[0..n) -> row-major [valid_t][enc_hidden] owned by subclass; returns valid_t (0 if too short).
     virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;
@@ -666,6 +732,7 @@ class CohereBackend : public Transcriber {
     LanguageMask active_languages_ = LanguageMask::all_supported();
     bool clean_mode_ = true;
     size_t lanes_ = 1;
+    uint64_t enc_epoch_ = 0;
 };
 
 } // namespace dictate::cohere

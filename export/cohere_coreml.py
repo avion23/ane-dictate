@@ -18,13 +18,16 @@ import argparse
 import gc
 import json
 import math
+import mmap
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from enum import StrEnum
 from pathlib import Path
 
@@ -42,6 +45,7 @@ from ane_weights.acoustics import (  # noqa: E402
     random_boundary_crop,
 )
 from ane_weights.cohere.hf_bundle import (  # noqa: E402
+    is_valid_sha256_hex,
     verify_cohere_bundle_manifest,
     write_cohere_bundle_manifest,
 )
@@ -53,16 +57,19 @@ from ane_weights.cohere.spec import (  # noqa: E402
     PW2_DOWN_GAUGE,
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
+    DecoderQ4Policy,
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
     build_encoder_q4_protection_plan,
     classify_tensor_role,
     cohere_ane_residual_scale,
+    cpu_head_schema_for_policy,
+    decoder_q4_policy_for_schema,
     estimate_bundle_footprint_bytes,
-    expected_cpu_head_v2_keys,
-    expected_cpu_head_v3_keys,
+    expected_cpu_head_keys_for_policy,
     plan_runtime_ane_stages,
     qk_subnormal_lift_scale,
+    resolve_decoder_q4_policy,
     resolve_encoder_op_fp8_scales,
     validate_bundle_jetsam_budget,
     validate_control_token_vitality,
@@ -149,24 +156,120 @@ def _is_pre_palettized_q4(w: np.ndarray, *, group_size: int = 32, n_centroids: i
     out_c = arr.shape[0]
     if out_c == 0 or (out_c % group_size) != 0:
         return False
-    w_f16 = arr.astype(np.float16)
-    for r0 in range(0, out_c, group_size):
-        if np.unique(w_f16[r0 : r0 + group_size]).size > n_centroids:
-            return False
+    n_groups = out_c // group_size
+    grp = arr.astype(np.float16).reshape(n_groups, -1)
+    if grp.shape[1] <= n_centroids:
+        return True
+    u = grp.view(np.uint16)
+    for g in range(n_groups):
+        sg = np.sort(u[g])
+        cnt = 1 + int(np.count_nonzero(sg[1:] != sg[:-1]))
+        if cnt > n_centroids:
+            # uint16 distinguishes -0.0 from +0.0 and NaN payloads; confirm with np.unique on boundary.
+            if cnt == n_centroids + 1 or np.isnan(grp[g]).any():
+                if np.unique(grp[g]).size > n_centroids:
+                    return False
+            else:
+                return False
     return True
 
 
 def _exact_q4_lut_fn(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Extracts a zero-loss 16-entry FP16 LUT and uint8 indices from a pre-palettized weight group."""
+    """Extracts a zero-loss sorted 16-entry FP16 LUT and uint8 indices from a pre-palettized weight group."""
     flat = group_weight.reshape(-1)
-    uniq, inv = np.unique(flat, return_inverse=True)
-    if uniq.size > 16:
-        raise ValueError(f"Expected <= 16 unique FP16 values per group, got {uniq.size}")
-    lut = np.empty(16, dtype=group_weight.dtype)
-    lut[: uniq.size] = uniq
-    if uniq.size < 16:
-        lut[uniq.size :] = uniq[-1] if uniq.size > 0 else group_weight.dtype.type(0)
-    return lut, inv.astype(np.uint8)
+    if flat.size == 0:
+        return np.zeros(16, dtype=group_weight.dtype), np.empty(0, dtype=np.uint8)
+    if flat.dtype != np.float16 or np.isnan(flat).any():
+        uniq, inv = np.unique(flat, return_inverse=True)
+        if uniq.size > 16:
+            raise ValueError(f"Expected <= 16 unique FP16 values per group, got {uniq.size}")
+        lut = np.empty(16, dtype=group_weight.dtype)
+        lut[: uniq.size] = uniq
+        if uniq.size < 16:
+            lut[uniq.size :] = uniq[-1] if uniq.size > 0 else group_weight.dtype.type(0)
+        return lut, inv.astype(np.uint8)
+    # O(N) 64 KB L1-resident direct bitset/table over the finite uint16 FP16 domain (0 sort / 0 argsort).
+    u = flat.view(np.uint16)
+    seen = np.zeros(65536, dtype=np.bool_)
+    seen[u] = True
+    if seen[0x8000]:
+        seen[0] = True
+        seen[0x8000] = False
+    raw = np.flatnonzero(seen).astype(np.uint16)
+    k = int(raw.size)
+    if k > 16:
+        raise ValueError(f"Expected <= 16 unique FP16 values per group, got {k}")
+    f_vals = np.sort(raw.view(np.float16))
+    table = np.zeros(65536, dtype=np.uint8)
+    table[f_vals.view(np.uint16)] = np.arange(k, dtype=np.uint8)
+    table[0x8000] = table[0]
+    inv = table[u]
+    lut = np.empty(16, dtype=np.float16)
+    lut[:k] = f_vals
+    if k < 16:
+        lut[k:] = f_vals[-1]
+    return lut, inv
+
+
+def _pack_q4_lut_tensor(
+    w_f16: np.ndarray, *, group_size: int = 32, n_centroids: int = 16
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int], int]:
+    """Packs a pre-palettized 2D FP16 matrix into `(lut_f16 [G, 16], packed_u4 [(numel+1)//2], shape, group_size)`."""
+    if w_f16.dtype != np.float16 or w_f16.ndim != 2:
+        raise ValueError(f"Expected 2D float16 pre-palettized weight, got {w_f16.dtype} {w_f16.shape}")
+    out_c, in_c = w_f16.shape
+    if out_c == 0 or (out_c % group_size) != 0:
+        raise ValueError(f"out_c={out_c} must be non-zero and divisible by group_size={group_size}")
+    if n_centroids > 16:
+        raise ValueError(f"Q4 LUTs support at most 16 centroids, got {n_centroids}")
+    n_groups = out_c // group_size
+    lut_f16 = np.empty((n_groups, 16), dtype=np.float16)
+    idx_u8 = np.empty((n_groups, group_size * in_c), dtype=np.uint8)
+    for g in range(n_groups):
+        grp = w_f16[g * group_size : (g + 1) * group_size].ravel()
+        uniq, inv = np.unique(grp, return_inverse=True)
+        if uniq.size > n_centroids:
+            raise RuntimeError(f"GPTQ-W4 output exceeded {n_centroids} FP16 centroids per {group_size} rows")
+        lut_f16[g, : uniq.size] = uniq
+        if uniq.size < 16:
+            lut_f16[g, uniq.size :] = uniq[-1] if uniq.size > 0 else np.float16(0.0)
+        idx_u8[g] = inv.astype(np.uint8)
+    flat_idx = idx_u8.ravel()
+    if flat_idx.size & 1:
+        flat_idx = np.concatenate([flat_idx, np.zeros(1, dtype=np.uint8)])
+    packed_u4 = np.ascontiguousarray((flat_idx[0::2] | (flat_idx[1::2] << np.uint8(4))).astype(np.uint8))
+    return np.ascontiguousarray(lut_f16), packed_u4, (out_c, in_c), group_size
+
+
+class _PackedQ4Weights(Mapping[str, np.ndarray]):
+    """Compact uint4+FP16-LUT Mapping[str, np.ndarray] (~4x smaller than retaining dense FP16 across 48L)."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int], int]] = {}
+
+    def set_packed(self, op_name: str, w_f16: np.ndarray, *, group_size: int = 32, n_centroids: int = 16) -> None:
+        self._entries[op_name] = _pack_q4_lut_tensor(w_f16, group_size=group_size, n_centroids=n_centroids)
+
+    def __getitem__(self, op_name: str) -> np.ndarray:
+        lut_f16, packed_u4, shape, group_size = self._entries[op_name]
+        out_c, in_c = shape
+        n_groups = out_c // group_size
+        n_elems = out_c * in_c
+        unpacked = np.empty(packed_u4.size * 2, dtype=np.uint8)
+        unpacked[0::2] = packed_u4 & np.uint8(0x0F)
+        unpacked[1::2] = packed_u4 >> np.uint8(4)
+        idx = unpacked[:n_elems].reshape(n_groups, group_size * in_c)
+        g_idx = np.arange(n_groups)[:, None]
+        return np.ascontiguousarray(lut_f16[g_idx, idx].reshape(shape))
+
+    def __contains__(self, op_name: object) -> bool:
+        return op_name in self._entries
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 class StreamingHessian:
@@ -253,45 +356,46 @@ class StreamingHessian:
         clips: Sequence[np.ndarray],
         sample_weights_list: Sequence[np.ndarray | float] | None = None,
     ) -> None:
-        """Exact single-pass batched Chan-Golub-LeVeque update eliminating O(N_clips * d^2) page faults."""
+        """Exact streaming two-pass batched Chan-Golub-LeVeque update without concatenating `x_all` in RAM."""
         if not clips:
             raise ValueError("StreamingHessian.update_batch received empty clips sequence")
         if sample_weights_list is not None and len(sample_weights_list) != len(clips):
             raise ValueError("sample_weights_list length mismatch in update_batch")
 
-        arrs: list[np.ndarray] = []
-        sws: list[np.ndarray] = []
+        row_step = 4096
         w_batch = 0.0
         n_batch = 0
         cw2_batch = 0.0
         weighted_sum = np.zeros(self.in_c, dtype=np.float64)
+        norm_sws: list[np.ndarray | float | None] = []
 
         for idx, acts in enumerate(clips):
-            arr = np.asarray(acts, dtype=np.float64)
+            arr = np.asarray(acts)
             if arr.ndim < 1 or arr.shape[-1] != self.in_c:
                 raise ValueError(f"Expected trailing dim {self.in_c}, got shape {arr.shape}")
-            a2d = arr.reshape(-1, self.in_c)
-            n_b = int(a2d.shape[0])
+            a2d_raw = arr.reshape(-1, self.in_c)
+            n_b = int(a2d_raw.shape[0])
             if n_b == 0:
                 raise ValueError("StreamingHessian.update_batch received zero-token clip")
+            a2d = a2d_raw if a2d_raw.dtype == np.float64 else a2d_raw.astype(np.float64)
             if not np.all(np.isfinite(a2d)):
                 raise ValueError("StreamingHessian.update_batch received non-finite activations")
             raw_sw = None if sample_weights_list is None else sample_weights_list[idx]
             if raw_sw is None:
-                sw = np.ones(n_b, dtype=np.float64)
                 w_b = float(n_b)
                 n_b_kish = float(n_b)
                 mu_b = np.mean(a2d, axis=0, dtype=np.float64)
                 weighted_sum += mu_b * w_b
+                norm_sws.append(None)
             elif isinstance(raw_sw, (int, float, np.floating)):
                 sw_f = float(raw_sw)
                 if not (math.isfinite(sw_f) and sw_f > 0.0):
                     raise ValueError(f"sample_weights scalar must be finite and > 0, got {raw_sw}")
-                sw = np.full(n_b, sw_f, dtype=np.float64)
                 w_b = sw_f * float(n_b)
                 n_b_kish = float(n_b)
                 mu_b = np.mean(a2d, axis=0, dtype=np.float64)
                 weighted_sum += mu_b * w_b
+                norm_sws.append(sw_f)
             else:
                 sw = np.asarray(raw_sw, dtype=np.float64).reshape(-1)
                 if sw.shape != (n_b,) or not np.all(np.isfinite(sw)) or np.any(sw <= 0.0):
@@ -301,6 +405,7 @@ class StreamingHessian:
                 ws_clip = sw @ a2d
                 mu_b = ws_clip / w_b
                 weighted_sum += ws_clip
+                norm_sws.append(sw)
 
             centered_b = a2d - mu_b[None, :]
             if n_b < 3:
@@ -318,18 +423,24 @@ class StreamingHessian:
             w_batch += w_b
             n_batch += n_b
             cw2_batch += (w_b * w_b) / t_eff
-            arrs.append(a2d)
-            sws.append(sw)
 
         mu_batch = weighted_sum / w_batch
-        x_all = np.concatenate(arrs, axis=0)
-        sqrt_w = np.sqrt(np.concatenate(sws, axis=0))[:, None]
         css_batch = np.zeros((self.in_c, self.in_c), dtype=np.float64)
-        row_step = 4096
-        for r0 in range(0, x_all.shape[0], row_step):
-            r1 = min(x_all.shape[0], r0 + row_step)
-            yc = (x_all[r0:r1] - mu_batch[None, :]) * sqrt_w[r0:r1]
-            css_batch += yc.T @ yc
+        for acts, norm_sw in zip(clips, norm_sws, strict=True):
+            a2d_raw = np.asarray(acts).reshape(-1, self.in_c)
+            n_b = int(a2d_raw.shape[0])
+            for r0 in range(0, n_b, row_step):
+                r1 = min(n_b, r0 + row_step)
+                chunk = a2d_raw[r0:r1]
+                yc = (chunk if chunk.dtype == np.float64 else chunk.astype(np.float64)) - mu_batch[None, :]
+                if norm_sw is None:
+                    css_batch += yc.T @ yc
+                elif isinstance(norm_sw, float):
+                    yc *= math.sqrt(norm_sw)
+                    css_batch += yc.T @ yc
+                else:
+                    yc *= np.sqrt(norm_sw[r0:r1])[:, None]
+                    css_batch += yc.T @ yc
 
         if self.n_tokens == 0:
             self._mean = mu_batch
@@ -374,6 +485,14 @@ class StreamingHessian:
         if self.n_tokens == 0 or self._w_sum <= 0.0:
             raise ValueError("StreamingHessian accumulated zero tokens")
         return float((self._w_sum * self._w_sum) / max(self._cluster_w2_sum, 1e-300))
+
+    def mean(self) -> np.ndarray:
+        if self.n_tokens == 0 or self._w_sum <= 0.0:
+            raise ValueError("StreamingHessian accumulated zero tokens")
+        mu = self._mean.copy()
+        if not np.all(np.isfinite(mu)):
+            raise ValueError("StreamingHessian mean contains non-finite entries")
+        return mu
 
     def covariance(self) -> np.ndarray:
         if self.n_tokens == 0 or self._w_sum <= 0.0:
@@ -787,7 +906,9 @@ def fit_cohere_encoder_jlens_sensitivity(
         )
         full_ids = prompt_ids + list(gen_ids)
         utterances.append((enc_tr.enc_bridged, full_ids, prompt_len))
-        traces_and_enc.append((dec_tr, enc_tr.enc_bridged, enc_tr.enc_out))
+        if enc_tr.enc_pre_norm is None:
+            raise RuntimeError("CohereReferenceModel.encode did not populate enc_pre_norm")
+        traces_and_enc.append((dec_tr, enc_tr.enc_bridged, enc_tr.enc_out, enc_tr.enc_pre_norm))
 
     if not utterances:
         raise ValueError("No valid calibration clips available for JacobianLens sketch")
@@ -816,7 +937,7 @@ def fit_cohere_encoder_jlens_sensitivity(
 
     chan_sq_acc = np.zeros(d_enc, dtype=np.float64)
     total_enc_frames = 0
-    for dec_tr, enc_bridged, enc_out in traces_and_enc:
+    for dec_tr, enc_bridged, enc_out, enc_pre_norm in traces_and_enc:
         h_final = np.asarray(dec_tr.hidden_states[-1], dtype=np.float64)
         t_dec = h_final.shape[0]
         lo = prompt_len if t_dec > prompt_len else max(0, t_dec - 1)
@@ -833,8 +954,7 @@ def fit_cohere_encoder_jlens_sensitivity(
             accumulate_fp64=True,
         )
         grad_enc_out = np.asarray(grad_enc_bridged, dtype=np.float64) @ w_bridge
-        enc_pre_proxy = np.asarray(enc_out, dtype=np.float64) / np.maximum(np.abs(w_enc_norm), 1e-3)[None, :]
-        grad_h_enc = rmsnorm_vjp(enc_pre_proxy, w_enc_norm, grad_enc_out, eps)
+        grad_h_enc = rmsnorm_vjp(np.asarray(enc_pre_norm, dtype=np.float64), w_enc_norm, grad_enc_out, eps)
         chan_sq_acc += np.sum(grad_h_enc * grad_h_enc, axis=(0, 1)) / float(n_probes)
         total_enc_frames += int(enc_out.shape[0])
 
@@ -893,6 +1013,10 @@ def _apply_gptaq_teacher_shift(
     *,
     alpha: float,
     max_rel_row_norm: float = 0.08,
+    cov_raw: np.ndarray | None = None,
+    mu: np.ndarray | None = None,
+    n_eff: float | None = None,
+    cov_is_psd: bool = False,
 ) -> np.ndarray:
     """Closed-form Wiener-regularized GPTAQ weight target W* = W + alpha * E[r x^T] (S_oas + ridge I)^{-1}."""
     from scipy.linalg import cho_factor, cho_solve
@@ -902,13 +1026,25 @@ def _apply_gptaq_teacher_shift(
 
     if alpha <= 0.0:
         return w_base
-    sm, mu = hess_acc.moments()
-    n_eff = hess_acc.kish_n_eff()
-    s_reg = oas_uncentered_moment(sm, mu, n_eff, iso_mix=1.0, min_shrink=0.08, max_shrink=0.25, base_ridge=0.05)
+    cov_use = hess_acc.covariance() if cov_raw is None else cov_raw
+    mu_use = hess_acc.mean() if mu is None else mu
+    neff_use = hess_acc.kish_n_eff() if n_eff is None else n_eff
+    s_reg = oas_uncentered_moment(
+        cov_use,
+        mu_use,
+        neff_use,
+        covariance=cov_use,
+        assume_psd=cov_is_psd,
+        iso_mix=1.0,
+        min_shrink=0.08,
+        max_shrink=0.25,
+        base_ridge=0.05,
+    )
     tr_mean = max(float(np.trace(s_reg)) / float(s_reg.shape[0]), 1e-12)
-    s_reg = s_reg + (0.10 * tr_mean) * np.eye(s_reg.shape[0], dtype=np.float64)
+    s_reg[np.diag_indices(s_reg.shape[0])] += 0.10 * tr_mean
     c_fac = cho_factor(s_reg, lower=True, check_finite=False)
     delta_t = cho_solve(c_fac, cross_rx_mean.T, check_finite=False)
+    del c_fac, s_reg
     delta_w = float(alpha) * delta_t.T
 
     w64 = np.asarray(w_base, dtype=np.float64)
@@ -952,7 +1088,7 @@ def run_sequential_cohere_gptq_w4(
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, object]]:
     """Streaming per-layer J-Lens + Split Softmax-Fisher (H_Q,H_K,H_V) + Full-Hessian 16x16 LUT + GPTAQ W4 solver."""
     from ane_weights.cohere.healing import solve_moment_gptq_w4
-    from ane_weights.gptq import centered_covariance, gptq_bias_correction
+    from ane_weights.gptq import _project_psd_symmetric, centered_covariance, gptq_bias_correction
 
     mode = GptqMomentMode(moment_mode)
     if mode is GptqMomentMode.CENTERED and not bias_correction:
@@ -1060,7 +1196,7 @@ def run_sequential_cohere_gptq_w4(
         r2 = _checked_f16(x2 * c + x1 * s, "rope_r2").astype(np.float32)
         return np.concatenate([r1, r2], axis=-1)
 
-    override_linear_ops: dict[str, np.ndarray] = {}
+    override_linear_ops = _PackedQ4Weights()
     override_biases: dict[str, np.ndarray] = {}
     op_reports: dict[str, dict[str, float | int]] = {}
 
@@ -1071,18 +1207,28 @@ def run_sequential_cohere_gptq_w4(
         *,
         has_bias: bool,
         row_weights: np.ndarray | None = None,
+        precomputed_moments: tuple[np.ndarray, np.ndarray, float, bool] | None = None,
     ) -> tuple[np.ndarray, float, float, np.ndarray]:
-        n_eff = hess_acc.kish_n_eff()
-        use_oas = bool(oas_shrink) and not (mode is GptqMomentMode.CENTERED and has_bias)
-        if mode is GptqMomentMode.CENTERED and has_bias:
+        if precomputed_moments is not None:
+            cov_raw, mu, n_eff, cov_is_psd = precomputed_moments
+        else:
+            n_eff = hess_acc.kish_n_eff()
             cov_raw = hess_acc.covariance()
-            _, mu = hess_acc.moments()
+            mu = hess_acc.mean()
+            cov_is_psd = False
+        use_oas = bool(oas_shrink) and not (mode is GptqMomentMode.CENTERED and has_bias)
+        if use_oas and not cov_is_psd:
+            cov_raw = _project_psd_symmetric(cov_raw, copy=False)
+            cov_is_psd = True
+        if mode is GptqMomentMode.CENTERED and has_bias:
             moment = centered_covariance(cov_raw, np.zeros_like(mu))
             mu_for_oas: np.ndarray | None = None
+            cov_for_oas: np.ndarray | None = None
         else:
-            second_moment, mu = hess_acc.moments()
-            moment = 0.5 * (second_moment + second_moment.T)
+            sm = cov_raw + np.outer(mu, mu)
+            moment = 0.5 * (sm + sm.T)
             mu_for_oas = mu
+            cov_for_oas = cov_raw
 
         eff_rw = row_weights if jlens_weighting else None
         w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(
@@ -1095,6 +1241,8 @@ def run_sequential_cohere_gptq_w4(
             actorder=actorder,
             compute_rtn_baseline=compute_rtn_baseline,
             mean=mu_for_oas,
+            covariance=cov_for_oas,
+            covariance_is_psd=cov_is_psd,
             n_eff=n_eff,
             oas_shrink=use_oas,
             row_weights=eff_rw,
@@ -1114,6 +1262,7 @@ def run_sequential_cohere_gptq_w4(
         *,
         row_weights: np.ndarray | None = None,
         target_w_override: np.ndarray | None = None,
+        precomputed_moments: tuple[np.ndarray, np.ndarray, float, bool] | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None]:
         tier = op_tiers[op_name]
         w_f32 = np.asarray(w_mat, dtype=np.float32).reshape(w_mat.shape[0], -1)
@@ -1139,10 +1288,10 @@ def run_sequential_cohere_gptq_w4(
             hess_acc,
             has_bias=(b_f32 is not None),
             row_weights=row_weights,
+            precomputed_moments=precomputed_moments,
         )
-        if not _is_pre_palettized_q4(w_q, group_size=group_rows, n_centroids=n_centroids):
-            raise RuntimeError(f"{op_name}: GPTQ-W4 output exceeded {n_centroids} FP16 centroids per {group_rows} rows")
         w_q_f16 = np.ascontiguousarray(_checked_f16(w_q, f"{op_name}.weight"))
+        override_linear_ops.set_packed(op_name, w_q_f16, group_size=group_rows, n_centroids=n_centroids)
         w_q_f32 = w_q_f16.astype(np.float32)
         b_prop = (
             None if b_f32 is None else _checked_f16(b_f32, f"{op_name}.bias").astype(np.float32)
@@ -1154,7 +1303,6 @@ def run_sequential_cohere_gptq_w4(
             b_out_f16 = _checked_f16(b_out, f"{op_name}: FP16-rounded bias overflowed to non-finite")
             override_biases[op_name] = np.ascontiguousarray(b_out, dtype=np.float32)
             b_prop = b_out_f16.astype(np.float32)
-        override_linear_ops[op_name] = w_q_f16
         op_rep: dict[str, float | int] = {
             "mse_gptq": float(mse_gptq),
             "tokens": int(hess_acc.n_tokens),
@@ -1278,17 +1426,36 @@ def run_sequential_cohere_gptq_w4(
                     h_teacher[idx].astype(np.float64) + dy_t, f"{op_down}_tres"
                 ).astype(np.float32)
 
+        down_moments: tuple[np.ndarray, np.ndarray, float, bool] | None = None
         if hess_down is not None:
             hess_down.update_batch(mid_clips, fw_clips)
-        down_target = (
-            _apply_gptaq_teacher_shift(down_w, cross_rx / max(cross_w_tot, 1e-30), hess_down, alpha=gptaq_alpha)
-            if (hess_down is not None and cross_rx is not None and cross_w_tot > 0.0)
-            else None
-        )
+        if hess_down is not None and cross_rx is not None and cross_w_tot > 0.0:
+            cov_d = _project_psd_symmetric(hess_down.covariance(), copy=False)
+            mu_d = hess_down.mean()
+            neff_d = hess_down.kish_n_eff()
+            down_moments = (cov_d, mu_d, neff_d, True)
+            down_target = _apply_gptaq_teacher_shift(
+                down_w,
+                cross_rx / max(cross_w_tot, 1e-30),
+                hess_down,
+                alpha=gptaq_alpha,
+                cov_raw=cov_d,
+                mu=mu_d,
+                n_eff=neff_d,
+                cov_is_psd=True,
+            )
+        else:
+            down_target = None
         w_down_q, b_down_q = _solve_op(
-            op_down, down_w, down_b, hess_down, row_weights=res_chan_w, target_w_override=down_target
+            op_down,
+            down_w,
+            down_b,
+            hess_down,
+            row_weights=res_chan_w,
+            target_w_override=down_target,
+            precomputed_moments=down_moments,
         )
-        del hess_down, n_in_clips
+        del hess_down, n_in_clips, down_moments
 
         for idx, (hc, mid) in enumerate(zip(h_clips, mid_clips, strict=True)):
             h_next = hc.astype(np.float64) + _linear(mid, w_down_q, b_down_q).astype(np.float64)
@@ -1334,11 +1501,12 @@ def run_sequential_cohere_gptq_w4(
             and split_qkv_fisher
             and (cfg.enc_hidden % group_rows == 0)
         ):
+            need_hess_k = bool(wk_obc or wk_use_col_weights or compute_rtn_baseline)
             wq_list: list[np.ndarray] = []
             wk_list: list[np.ndarray] = []
             wv_list: list[np.ndarray] = []
             hess_q = StreamingHessian(cfg.enc_hidden)
-            hess_k = StreamingHessian(cfg.enc_hidden)
+            hess_k = StreamingHessian(cfg.enc_hidden) if need_hess_k else None
             hess_v = StreamingHessian(cfg.enc_hidden)
             q_head_curv = np.zeros(cfg.enc_heads, dtype=np.float64)
             k_head_curv = np.zeros(cfg.enc_heads, dtype=np.float64)
@@ -1353,7 +1521,6 @@ def run_sequential_cohere_gptq_w4(
                 q_pre = (na64 @ wq64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
                 k_pre = (na64 @ wk64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
                 ms_q = np.mean(q_pre * q_pre, axis=-1) + eps_f16  # [T, H]
-                ms_k = np.mean(k_pre * k_pre, axis=-1) + eps_f16  # [T, H]
 
                 qh = _ane_rope_f16(
                     cohere_ane_rmsnorm(q_pre.transpose(1, 0, 2), q_norm_w, eps_f16=eps_f16, guarded=False), t_len
@@ -1377,17 +1544,19 @@ def run_sequential_cohere_gptq_w4(
                 q_head_curv += np.sum(fq_th, axis=0) * float(cw)
                 w_q_tot += float(t_len) * float(cw)
 
-                qn2 = np.mean(qh * qh, axis=-1)  # [H, T]
-                p_var = probs * (1.0 - probs)  # [H, T, T]
-                q_sens = qn2 * psi[None, :]  # [H, T]
-                sk_hu = (q_sens[:, None, :] @ p_var)[:, 0, :]  # [H, T] BLAS GEMV instead of einsum
-                fk_uh = np.maximum(sk_hu.T, 1e-6) / ms_k  # [T, H]
-                fk_raw = np.mean(fk_uh, axis=-1)
-                fk_med = max(float(np.median(fk_raw)), 1e-12)
-                wk_frames = float(cw) * np.clip(fk_raw / fk_med, 1e-4, 8.0)
-                wk_list.append(wk_frames)
-                k_head_curv += np.sum(fk_uh, axis=0) * float(cw)
-                w_k_tot += float(t_len) * float(cw)
+                if hess_k is not None:
+                    ms_k = np.mean(k_pre * k_pre, axis=-1) + eps_f16  # [T, H]
+                    qn2 = np.mean(qh * qh, axis=-1)  # [H, T]
+                    p_var = probs * (1.0 - probs)  # [H, T, T]
+                    q_sens = qn2 * psi[None, :]  # [H, T]
+                    sk_hu = (q_sens[:, None, :] @ p_var)[:, 0, :]  # [H, T] BLAS GEMV instead of einsum
+                    fk_uh = np.maximum(sk_hu.T, 1e-6) / ms_k  # [T, H]
+                    fk_raw = np.mean(fk_uh, axis=-1)
+                    fk_med = max(float(np.median(fk_raw)), 1e-12)
+                    wk_frames = float(cw) * np.clip(fk_raw / fk_med, 1e-4, 8.0)
+                    wk_list.append(wk_frames)
+                    k_head_curv += np.sum(fk_uh, axis=0) * float(cw)
+                    w_k_tot += float(t_len) * float(cw)
 
                 p_sq = probs * probs
                 fv_hu = np.sum(psi[None, :, None] * p_sq, axis=1)  # [H, T]
@@ -1397,7 +1566,8 @@ def run_sequential_cohere_gptq_w4(
                 wv_list.append(wv_frames)
 
             hess_q.update_batch(na_clips, wq_list)
-            hess_k.update_batch(na_clips, wk_list)
+            if hess_k is not None:
+                hess_k.update_batch(na_clips, wk_list)
             hess_v.update_batch(na_clips, wv_list)
 
             qn_abs = np.abs(q_norm_w.astype(np.float64))
@@ -1405,8 +1575,12 @@ def run_sequential_cohere_gptq_w4(
             rw_q = _normalize_bounded_row_weights(
                 (np.sqrt(q_head_curv / max(w_q_tot, 1e-12))[:, None] * qn_abs[None, :]).reshape(cfg.enc_hidden)
             )
-            rw_k = _normalize_bounded_row_weights(
-                (np.sqrt(k_head_curv / max(w_k_tot, 1e-12))[:, None] * kn_abs[None, :]).reshape(cfg.enc_hidden)
+            rw_k = (
+                _normalize_bounded_row_weights(
+                    (np.sqrt(k_head_curv / max(w_k_tot, 1e-12))[:, None] * kn_abs[None, :]).reshape(cfg.enc_hidden)
+                )
+                if hess_k is not None
+                else None
             )
             rw_v = _normalize_bounded_row_weights(
                 np.sqrt(np.sum((res_chan_w[:, None] ** 2) * (ao_w.astype(np.float64) ** 2), axis=0))
@@ -1416,17 +1590,21 @@ def run_sequential_cohere_gptq_w4(
                 f"{op_qkv}.q", wq_lifted, hess_q, has_bias=False, row_weights=rw_q
             )
             if wk_obc:
+                assert hess_k is not None
                 wk_q, mse_gk, mse_rk, _ = _solve_w4_matrix(
                     f"{op_qkv}.k", wk_lifted, hess_k, has_bias=False, row_weights=rw_k
                 )
             else:
                 from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
 
-                sm_k, _ = hess_k.moments()
-                sm_k = 0.5 * (sm_k + sm_k.T)
+                sm_k: np.ndarray | None = None
+                if hess_k is not None:
+                    sm_k, _ = hess_k.moments()
+                    sm_k = 0.5 * (sm_k + sm_k.T)
                 wk64_mat = wk_lifted.astype(np.float64)
                 n_grp_k = cfg.enc_hidden // group_rows
                 if wk_use_col_weights:
+                    assert sm_k is not None and rw_k is not None
                     dk_diag = np.maximum(np.diag(sm_k), 0.0)
                     dk_max = float(np.max(dk_diag)) if dk_diag.size else 0.0
                     cw_k = np.maximum(dk_diag / dk_max, 1e-12) if dk_max > 0.0 else np.ones(cfg.enc_hidden)
@@ -1442,9 +1620,13 @@ def run_sequential_cohere_gptq_w4(
                 )
                 wk_q64 = _quantize_groups_to_sorted_lut(wk64_mat, c_wk, group_rows)
                 wk_q = wk_q64.astype(np.float16).astype(np.float32)
-                diff_gk = wk64_mat - wk_q.astype(np.float64)
-                mse_gk = float(max(0.0, np.sum((diff_gk @ sm_k) * diff_gk) / float(cfg.enc_hidden)))
+                if sm_k is not None:
+                    diff_gk = wk64_mat - wk_q.astype(np.float64)
+                    mse_gk = float(max(0.0, np.sum((diff_gk @ sm_k) * diff_gk) / float(cfg.enc_hidden)))
+                else:
+                    mse_gk = float("nan")
                 if compute_rtn_baseline:
+                    assert sm_k is not None
                     c_rk = batched_greedy_d2_kmeans_1d_fp16(
                         wk64_mat.reshape(n_grp_k, group_rows, cfg.enc_hidden),
                         np.ones(cfg.enc_hidden, dtype=np.float64),
@@ -1458,17 +1640,22 @@ def run_sequential_cohere_gptq_w4(
                 f"{op_qkv}.v", wv_f32, hess_v, has_bias=False, row_weights=rw_v
             )
             w_qkv_raw = np.concatenate([wq_q, wk_q, wv_q], axis=0)
-            if not _is_pre_palettized_q4(w_qkv_raw, group_size=group_rows, n_centroids=n_centroids):
-                raise RuntimeError(f"{op_qkv}: split QKV GPTQ-W4 exceeded {n_centroids} FP16 centroids")
             w_qkv_f16 = np.ascontiguousarray(_checked_f16(w_qkv_raw, f"{op_qkv}.weight"))
-            override_linear_ops[op_qkv] = w_qkv_f16
+            override_linear_ops.set_packed(op_qkv, w_qkv_f16, group_size=group_rows, n_centroids=n_centroids)
             w_qkv_q = w_qkv_f16.astype(np.float32)
-            mse_gptq_avg = float((mse_gq + mse_gk + mse_gv) / 3.0)
+            if hess_k is not None:
+                mse_gptq_avg = float((mse_gq + mse_gk + mse_gv) / 3.0)
+                min_kish = float(min(hess_q.kish_n_eff(), hess_k.kish_n_eff(), hess_v.kish_n_eff()))
+            else:
+                mse_gptq_avg = float((mse_gq + mse_gv) / 2.0)
+                min_kish = float(min(hess_q.kish_n_eff(), hess_v.kish_n_eff()))
             op_rep_qkv: dict[str, float | int] = {
                 "mse_gptq": mse_gptq_avg,
                 "tokens": int(hess_q.n_tokens),
-                "kish_n_eff": round(float(min(hess_q.kish_n_eff(), hess_k.kish_n_eff(), hess_v.kish_n_eff())), 2),
+                "kish_n_eff": round(min_kish, 2),
             }
+            if hess_k is None:
+                op_rep_qkv["wk_hessian_skipped"] = True
             if compute_rtn_baseline:
                 mse_rtn_avg = float((mse_rq + mse_rk + mse_rv) / 3.0)
                 op_rep_qkv["mse_rtn"] = mse_rtn_avg
@@ -1535,15 +1722,36 @@ def run_sequential_cohere_gptq_w4(
                     h_teacher[idx].astype(np.float64) + dy_t, f"l{l_idx}_att_tres"
                 ).astype(np.float32)
 
+        ao_moments: tuple[np.ndarray, np.ndarray, float, bool] | None = None
         if hess_ao is not None:
             hess_ao.update_batch(ctx_clips, fw_att_clips)
-        ao_target = (
-            _apply_gptaq_teacher_shift(ao_w, cross_ao / max(cross_ao_wtot, 1e-30), hess_ao, alpha=gptaq_alpha)
-            if (hess_ao is not None and cross_ao is not None and cross_ao_wtot > 0.0)
-            else None
+        if hess_ao is not None and cross_ao is not None and cross_ao_wtot > 0.0:
+            cov_ao = _project_psd_symmetric(hess_ao.covariance(), copy=False)
+            mu_ao = hess_ao.mean()
+            neff_ao = hess_ao.kish_n_eff()
+            ao_moments = (cov_ao, mu_ao, neff_ao, True)
+            ao_target = _apply_gptaq_teacher_shift(
+                ao_w,
+                cross_ao / max(cross_ao_wtot, 1e-30),
+                hess_ao,
+                alpha=gptaq_alpha,
+                cov_raw=cov_ao,
+                mu=mu_ao,
+                n_eff=neff_ao,
+                cov_is_psd=True,
+            )
+        else:
+            ao_target = None
+        w_ao_q, b_ao_q = _solve_op(
+            op_ao,
+            ao_w,
+            ao_b,
+            hess_ao,
+            row_weights=res_chan_w,
+            target_w_override=ao_target,
+            precomputed_moments=ao_moments,
         )
-        w_ao_q, b_ao_q = _solve_op(op_ao, ao_w, ao_b, hess_ao, row_weights=res_chan_w, target_w_override=ao_target)
-        del hess_ao, na_clips
+        del hess_ao, na_clips, ao_moments
         for idx, (hc, ctx) in enumerate(zip(h_clips, ctx_clips, strict=True)):
             h_next = hc.astype(np.float64) + _linear(ctx, w_ao_q, b_ao_q).astype(np.float64)
             h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_att_res").astype(np.float32)
@@ -1659,17 +1867,36 @@ def run_sequential_cohere_gptq_w4(
                     h_teacher[idx].astype(np.float64) + dy_t, f"l{l_idx}_conv_tres"
                 ).astype(np.float32)
 
+        pw2_moments: tuple[np.ndarray, np.ndarray, float, bool] | None = None
         if hess_pw2 is not None:
             hess_pw2.update_batch(z_clips, fw_conv_clips)
-        pw2_target = (
-            _apply_gptaq_teacher_shift(pw2_w, cross_pw2 / max(cross_pw2_wtot, 1e-30), hess_pw2, alpha=gptaq_alpha)
-            if (hess_pw2 is not None and cross_pw2 is not None and cross_pw2_wtot > 0.0)
-            else None
-        )
+        if hess_pw2 is not None and cross_pw2 is not None and cross_pw2_wtot > 0.0:
+            cov_pw2 = _project_psd_symmetric(hess_pw2.covariance(), copy=False)
+            mu_pw2 = hess_pw2.mean()
+            neff_pw2 = hess_pw2.kish_n_eff()
+            pw2_moments = (cov_pw2, mu_pw2, neff_pw2, True)
+            pw2_target = _apply_gptaq_teacher_shift(
+                pw2_w,
+                cross_pw2 / max(cross_pw2_wtot, 1e-30),
+                hess_pw2,
+                alpha=gptaq_alpha,
+                cov_raw=cov_pw2,
+                mu=mu_pw2,
+                n_eff=neff_pw2,
+                cov_is_psd=True,
+            )
+        else:
+            pw2_target = None
         w_pw2_q, b_pw2_q = _solve_op(
-            op_pw2, pw2_w, pw2_b, hess_pw2, row_weights=res_chan_w, target_w_override=pw2_target
+            op_pw2,
+            pw2_w,
+            pw2_b,
+            hess_pw2,
+            row_weights=res_chan_w,
+            target_w_override=pw2_target,
+            precomputed_moments=pw2_moments,
         )
-        del hess_pw2, nc_clips
+        del hess_pw2, nc_clips, pw2_moments
         for idx, (hc, z_act) in enumerate(zip(h_clips, z_clips, strict=True)):
             h_next = hc.astype(np.float64) + _linear(z_act, w_pw2_q, b_pw2_q).astype(np.float64)
             h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_conv_res").astype(np.float32)
@@ -1723,6 +1950,10 @@ def build_stage_mil_program(
     single_output: bool = False,
     override_linear_ops: Mapping[str, np.ndarray] | None = None,
     override_biases: Mapping[str, np.ndarray] | None = None,
+    fold_qnorm_scale: bool = False,
+    use_rcp_guard: bool = False,
+    use_split: bool = True,
+    use_sdpa: bool = False,
 ) -> object:
     """Builds a CoreML MIL FP16 program for `layers[layer_start:layer_end]` in 4D `[1, C, 1, T]` ANE layout.
 
@@ -1747,6 +1978,11 @@ def build_stage_mil_program(
     import coremltools as ct
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
+
+    if use_sdpa and fold_qnorm_scale:
+        raise ValueError(
+            "use_sdpa=True already applies 1/sqrt(head_dim) scaling and cannot be combined with fold_qnorm_scale=True"
+        )
 
     res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     eps_f16 = np.float16(max(lifted_eps, 9.536743e-7))
@@ -1775,14 +2011,19 @@ def build_stage_mil_program(
     def resolve_weight_4d(op_name: str, default_w: np.ndarray) -> np.ndarray:
         expected_2d = np.asarray(default_w, dtype=np.float32).reshape(default_w.shape[0], -1)
         if override_linear_ops is not None and op_name in override_linear_ops:
-            cand = np.asarray(override_linear_ops[op_name], dtype=np.float32)
+            raw_cand = override_linear_ops[op_name]
+            cand = raw_cand if raw_cand.dtype == np.float16 else np.asarray(raw_cand, dtype=np.float32)
             if cand.ndim < 2 or cand.shape[0] != expected_2d.shape[0] or cand.size != expected_2d.size:
                 raise ValueError(
                     f"{op_name}: override weight shape {cand.shape} incompatible with expected {expected_2d.shape}"
                 )
             if not np.all(np.isfinite(cand)):
                 raise ValueError(f"{op_name}: override weight contains non-finite entries")
-            w_f16 = cand.reshape(expected_2d.shape).astype(np.float16)
+            w_f16 = (
+                cand.reshape(expected_2d.shape)
+                if cand.dtype == np.float16
+                else cand.reshape(expected_2d.shape).astype(np.float16)
+            )
         else:
             w_f16 = expected_2d.astype(np.float16)
         if not np.all(np.isfinite(w_f16)):
@@ -1814,7 +2055,11 @@ def build_stage_mil_program(
             guard = mb.maximum(
                 x=mb.mul(x=peak, y=np.float16(0.25), name=f"{prefix}_p4"), y=np.float16(1.0), name=f"{prefix}_guard"
             )
-            xs = mb.real_div(x=x, y=guard, name=f"{prefix}_scaled")
+            if use_rcp_guard:
+                inv_guard = mb.real_div(x=np.float16(1.0), y=guard, name=f"{prefix}_rcp_guard")
+                xs = mb.mul(x=x, y=inv_guard, name=f"{prefix}_scaled")
+            else:
+                xs = mb.real_div(x=x, y=guard, name=f"{prefix}_scaled")
         else:
             xs = x
         x2 = mb.mul(x=xs, y=xs, name=f"{prefix}_x2")
@@ -1833,10 +2078,15 @@ def build_stage_mil_program(
         return mb.mul(x=mb.mul(x=qh, y=inv), y=g, name=f"{prefix}_out")
 
     def mil_rope(qh, prefix: str):
-        q1 = mb.slice_by_index(x=qh, begin=[0, 0, 0, 0], end=[1, cfg.enc_heads, half_d, t_frames], name=f"{prefix}_1")
-        q2 = mb.slice_by_index(
-            x=qh, begin=[0, 0, half_d, 0], end=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames], name=f"{prefix}_2"
-        )
+        if use_split:
+            q1, q2 = mb.split(x=qh, num_splits=2, axis=2, name=f"{prefix}_split")
+        else:
+            q1 = mb.slice_by_index(
+                x=qh, begin=[0, 0, 0, 0], end=[1, cfg.enc_heads, half_d, t_frames], name=f"{prefix}_1"
+            )
+            q2 = mb.slice_by_index(
+                x=qh, begin=[0, 0, half_d, 0], end=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames], name=f"{prefix}_2"
+            )
         r1 = mb.sub(x=mb.mul(x=q1, y=cos_tbl), y=mb.mul(x=q2, y=sin_tbl), name=f"{prefix}_r1")
         r2 = mb.add(x=mb.mul(x=q2, y=cos_tbl), y=mb.mul(x=q1, y=sin_tbl), name=f"{prefix}_r2")
         return mb.concat(values=[r1, r2], axis=2, name=f"{prefix}_rot")
@@ -1862,8 +2112,11 @@ def build_stage_mil_program(
                 ),
             )
             gu1 = mb.conv(x=n1, weight=gu1_w, bias=gu1_b, name=f"l{l_idx}_ff1_gu")
-            g1 = mb.slice_by_index(x=gu1, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
-            u1 = mb.slice_by_index(x=gu1, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
+            if use_split:
+                g1, u1 = mb.split(x=gu1, num_splits=2, axis=1, name=f"l{l_idx}_ff1_split")
+            else:
+                g1 = mb.slice_by_index(x=gu1, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
+                u1 = mb.slice_by_index(x=gu1, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
             mid1 = mb.mul(
                 x=mb.silu(x=g1),
                 y=mb.mul(x=u1, y=inv_swiglu_gauge, name=f"l{l_idx}_ff1_u_gauge"),
@@ -1896,13 +2149,21 @@ def build_stage_mil_program(
                 ),
             )
             qkv = mb.conv(x=na, weight=qkv_w, name=f"l{l_idx}_qkv")
-            q = mb.slice_by_index(x=qkv, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
-            k = mb.slice_by_index(x=qkv, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames])
-            v = mb.slice_by_index(x=qkv, begin=[0, 2 * cfg.enc_hidden, 0, 0], end=[1, 3 * cfg.enc_hidden, 1, t_frames])
+            if use_split:
+                q, k, v = mb.split(x=qkv, num_splits=3, axis=1, name=f"l{l_idx}_qkv_split")
+            else:
+                q = mb.slice_by_index(x=qkv, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
+                k = mb.slice_by_index(x=qkv, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames])
+                v = mb.slice_by_index(
+                    x=qkv, begin=[0, 2 * cfg.enc_hidden, 0, 0], end=[1, 3 * cfg.enc_hidden, 1, t_frames]
+                )
+            q_norm_w = weights[p + "self_attn.q_norm.weight"]
+            if fold_qnorm_scale:
+                q_norm_w = (np.asarray(q_norm_w, dtype=np.float64) * float(inv_sqrt_d)).astype(np.float32)
             qh = mil_rope(
                 mil_head_rmsnorm(
                     mb.reshape(x=q, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames]),
-                    weights[p + "self_attn.q_norm.weight"],
+                    q_norm_w,
                     f"l{l_idx}_qn",
                 ),
                 f"l{l_idx}_qr",
@@ -1916,12 +2177,29 @@ def build_stage_mil_program(
                 f"l{l_idx}_kr",
             )
             vh = mb.reshape(x=v, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames])
-            qt = mb.transpose(x=mb.mul(x=qh, y=inv_sqrt_d), perm=[0, 1, 3, 2])
-            scores = mb.matmul(x=qt, y=kh, name=f"l{l_idx}_scores_raw")
-            if attn_mask is not None:
-                scores = mb.add(x=scores, y=attn_mask, name=f"l{l_idx}_scores")
-            probs = mb.softmax(x=scores, axis=-1, name=f"l{l_idx}_probs")
-            ctx = mb.matmul(x=vh, y=mb.transpose(x=probs, perm=[0, 1, 3, 2]), name=f"l{l_idx}_ctx")
+            if use_sdpa:
+                # Experimental opt-in only: on real 16L Cohere 2.0B masked inputs (t32_masked_24, sink ch=1276 ~11,312),
+                # iOS 18 scaled_dot_product_attention diverges on ANE vs CPU (max=232.0, p99=0.2798 vs 0.0067 on CPU)
+                # and adds zero net op reduction after the 4 layout transposes. Keep default False.
+                q_sdpa = mb.transpose(x=qh, perm=[0, 1, 3, 2], name=f"l{l_idx}_q_sdpa")
+                k_sdpa = mb.transpose(x=kh, perm=[0, 1, 3, 2], name=f"l{l_idx}_k_sdpa")
+                v_sdpa = mb.transpose(x=vh, perm=[0, 1, 3, 2], name=f"l{l_idx}_v_sdpa")
+                if attn_mask is not None:
+                    ctx_sdpa = mb.scaled_dot_product_attention(
+                        query=q_sdpa, key=k_sdpa, value=v_sdpa, attn_mask=attn_mask, name=f"l{l_idx}_sdpa"
+                    )
+                else:
+                    ctx_sdpa = mb.scaled_dot_product_attention(
+                        query=q_sdpa, key=k_sdpa, value=v_sdpa, name=f"l{l_idx}_sdpa"
+                    )
+                ctx = mb.transpose(x=ctx_sdpa, perm=[0, 1, 3, 2], name=f"l{l_idx}_ctx")
+            else:
+                qh_attn = qh if fold_qnorm_scale else mb.mul(x=qh, y=inv_sqrt_d)
+                scores = mb.matmul(x=qh_attn, y=kh, transpose_x=True, name=f"l{l_idx}_scores_raw")
+                if attn_mask is not None:
+                    scores = mb.add(x=scores, y=attn_mask, name=f"l{l_idx}_scores")
+                probs = mb.softmax(x=scores, axis=-1, name=f"l{l_idx}_probs")
+                ctx = mb.matmul(x=vh, y=probs, transpose_y=True, name=f"l{l_idx}_ctx")
             ctx_flat = mb.reshape(x=ctx, shape=[1, cfg.enc_hidden, 1, t_frames])
             ao = mb.conv(
                 x=ctx_flat,
@@ -1941,10 +2219,13 @@ def build_stage_mil_program(
                 bias=resolve_bias_1d(f"l{l_idx}_pw1", weights[p + "conv.pointwise_conv1.bias"]),
                 name=f"l{l_idx}_pw1",
             )
-            pw1_a = mb.slice_by_index(x=pw1, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
-            pw1_b = mb.slice_by_index(
-                x=pw1, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames]
-            )
+            if use_split:
+                pw1_a, pw1_b = mb.split(x=pw1, num_splits=2, axis=1, name=f"l{l_idx}_pw1_split")
+            else:
+                pw1_a = mb.slice_by_index(x=pw1, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
+                pw1_b = mb.slice_by_index(
+                    x=pw1, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames]
+                )
             glu = mb.mul(x=mb.mul(x=pw1_a, y=mb.sigmoid(x=pw1_b)), y=valid_mask)
             dw_w, dw_b = fold_depthwise_bn(
                 weights[p + "conv.depthwise_conv.weight"],
@@ -1992,8 +2273,11 @@ def build_stage_mil_program(
                 ),
             )
             gu2 = mb.conv(x=n2, weight=gu2_w, bias=gu2_b, name=f"l{l_idx}_ff2_gu")
-            g2 = mb.slice_by_index(x=gu2, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
-            u2 = mb.slice_by_index(x=gu2, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
+            if use_split:
+                g2, u2 = mb.split(x=gu2, num_splits=2, axis=1, name=f"l{l_idx}_ff2_split")
+            else:
+                g2 = mb.slice_by_index(x=gu2, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
+                u2 = mb.slice_by_index(x=gu2, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
             mid2 = mb.mul(
                 x=mb.silu(x=g2),
                 y=mb.mul(x=u2, y=inv_swiglu_gauge, name=f"l{l_idx}_ff2_u_gauge"),
@@ -2127,6 +2411,42 @@ def audit_compressed_encoder_mil(
     }
 
 
+def extract_compressed_q4_luts(mlmodel) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Extracts exact `(lut_mat [G, 16], idx_mat [G, R*C])` pairs from compressed Q4 ops for reuse across buckets."""
+    luts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for op in mlmodel._mil_program.functions["main"].operations:
+        if op.op_type == "conv" and op.name:
+            wp = op.inputs["weight"].op
+            if wp is not None and wp.op_type == "constexpr_lut_to_dense":
+                lut = wp.inputs["lut"].val
+                idx = wp.inputs["indices"].val
+                n_g = int(lut.shape[0])
+                luts[str(op.name)] = (
+                    np.ascontiguousarray(lut.reshape(n_g, 16)),
+                    np.ascontiguousarray(idx.reshape(n_g, -1).astype(np.uint8)),
+                )
+    return luts
+
+
+def _make_replay_q4_lut_fn(op_name: str, lut_mat: np.ndarray, idx_mat: np.ndarray):
+    cursor = [0]
+    n_groups = int(lut_mat.shape[0])
+
+    def _replay(group_weight: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        g = cursor[0]
+        if g >= n_groups:
+            raise ValueError(f"Cached Q4 LUT replay exhausted for {op_name}: group {g} >= {n_groups}")
+        if group_weight.size != idx_mat.shape[1]:
+            raise ValueError(
+                f"Cached Q4 LUT size mismatch for {op_name} group {g}: "
+                f"got {group_weight.size}, expected {idx_mat.shape[1]}"
+            )
+        cursor[0] = g + 1
+        return lut_mat[g], idx_mat[g]
+
+    return _replay
+
+
 def compress_cohere_encoder(
     mlmodel,
     cfg: CohereConfig,
@@ -2137,6 +2457,7 @@ def compress_cohere_encoder(
     q8_protected_ops: set[str] | None = None,
     fp16_protected_ops: set[str] | None = None,
     pre_palettized_ops: set[str] | None = None,
+    cached_q4_luts: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
 ):
     """Applies W4 group-32 palettization to general body ops, Q8 to low-activation protected ops, and FP16 to
     high-activation ops (`fp8_scale >= 150`) so ANE INT8 convs obey both the `|x_j| < 4096.0` (`2^12`, 16x
@@ -2224,7 +2545,18 @@ def compress_cohere_encoder(
         for op_name in stage_linear_ops:
             if op_name in fp16_ops or op_name in q8_ops:
                 continue
-            pal_configs[op_name] = custom_cfg if op_name in pre_pal_ops else kmeans_cfg
+            if cached_q4_luts is not None and op_name in cached_q4_luts:
+                lm, im = cached_q4_luts[op_name]
+                pal_configs[op_name] = ct.optimize.coreml.OpPalettizerConfig(
+                    mode="custom",
+                    lut_function=_make_replay_q4_lut_fn(op_name, lm, im),
+                    granularity="per_grouped_channel",
+                    group_size=32,
+                    enable_per_channel_scale=False,
+                    weight_threshold=2048,
+                )
+            else:
+                pal_configs[op_name] = custom_cfg if op_name in pre_pal_ops else kmeans_cfg
         if pal_configs:
             pal_cfg = ct.optimize.coreml.OptimizationConfig(
                 global_config=None,
@@ -2378,13 +2710,113 @@ def inspect_compute_plan(mlmodelc_dir: Path, *, function_name: str | None = None
     return stats
 
 
+def inspect_compute_plans_batch(targets: Sequence[tuple[Path, str | None]]) -> list[dict[str, object]]:
+    """Checks MLComputePlan placement for multiple targets, batching multifunction checks into one `swift` run."""
+    if not targets:
+        return []
+    if len(targets) == 1 or all(fn_name is None for _, fn_name in targets):
+        return [inspect_compute_plan(path, function_name=fn_name) for path, fn_name in targets]
+
+    entries_swift = ",\n".join(
+        f"  ({json.dumps(str(path))}, {json.dumps(fn_name) if fn_name is not None else 'nil'})"
+        for path, fn_name in targets
+    )
+    swift_src = (
+        "import CoreML\nimport Foundation\n"
+        f"let targets: [(String, String?)] = [\n{entries_swift}\n]\n"
+        "for (idx, item) in targets.enumerated() {\n"
+        "  let url = URL(fileURLWithPath: item.0)\n"
+        "  let cfg = MLModelConfiguration()\n"
+        "  cfg.computeUnits = .cpuAndNeuralEngine\n"
+        "  if let fnName = item.1 { cfg.functionName = fnName }\n"
+        "  let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)\n"
+        '  let fnKey = item.1 ?? "main"\n'
+        "  guard case let .program(prog) = plan.modelStructure,\n"
+        "        let fn = prog.functions[fnKey] else {\n"
+        '    fputs("Missing function \\(fnKey) in \\(item.0)\\n", stderr)\n'
+        "    exit(1)\n"
+        "  }\n"
+        "  var total = 0, ane = 0, cpu = 0, gpu = 0\n"
+        "  var nonAne: [(String, String)] = []\n"
+        "  func walk(_ block: MLModelStructure.Program.Block) {\n"
+        "    for op in block.operations {\n"
+        "      let name = op.operatorName\n"
+        '      let kind = name.split(separator: ".").last.map(String.init) ?? name\n'
+        "      let u = plan.deviceUsage(for: op)\n"
+        '      if u == nil && kind != "const" && !kind.hasPrefix("constexpr_") {\n'
+        '        fputs("Missing compute placement for \\(name)\\n", stderr)\n'
+        "        exit(1)\n"
+        "      }\n"
+        "      if let u = u {\n"
+        "        total += 1\n"
+        "        switch u.preferred {\n"
+        "        case .neuralEngine: ane += 1\n"
+        "        case .cpu:\n"
+        "          cpu += 1\n"
+        '          nonAne.append(("CPU", name))\n'
+        "        case .gpu:\n"
+        "          gpu += 1\n"
+        '          nonAne.append(("GPU", name))\n'
+        "        @unknown default:\n"
+        '          fputs("Unknown compute placement for \\(name)\\n", stderr)\n'
+        "          exit(1)\n"
+        "        }\n"
+        "      }\n"
+        "      for sub in op.blocks { walk(sub) }\n"
+        "    }\n"
+        "  }\n"
+        "  walk(fn.block)\n"
+        "  for (dev, opName) in nonAne {\n"
+        '    print("NON_ANE\\t\\(idx)\\t\\(dev)\\t\\(opName)")\n'
+        "  }\n"
+        '  print("TOTAL\\t\\(idx)\\t\\(total)\\t\\(ane)\\t\\(cpu)\\t\\(gpu)")\n'
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="cohere_mf_plan_batch_") as td:
+        sf = Path(td) / "plan_batch.swift"
+        sf.write_text(swift_src, encoding="utf-8")
+        proc = subprocess.run(["swift", str(sf)], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"Batched MultiFunction compute placement failed: {detail}")
+
+    results: list[dict[str, object] | None] = [None] * len(targets)
+    non_ane_by_idx: list[list[dict[str, str]]] = [[] for _ in targets]
+    for line in proc.stdout.strip().splitlines():
+        cols = line.split("\t")
+        if cols[0] == "NON_ANE" and len(cols) >= 4:
+            non_ane_by_idx[int(cols[1])].append({"op": cols[3], "device": cols[2]})
+        elif cols[0] == "TOTAL" and len(cols) == 6:
+            idx = int(cols[1])
+            total, ane, cpu, gpu = (int(x) for x in cols[2:6])
+            if not total:
+                raise RuntimeError(f"No compute placement evidence for {targets[idx]}")
+            results[idx] = {
+                "total_ops": total,
+                "ane_ops": ane,
+                "cpu_ops": cpu,
+                "gpu_ops": gpu,
+                "non_ane_ops": non_ane_by_idx[idx],
+            }
+    if any(r is None for r in results):
+        missing = [i for i, r in enumerate(results) if r is None]
+        raise RuntimeError(f"Missing batched MLComputePlan output for target indices {missing}")
+    return [r for r in results if r is not None]
+
+
 def quantize_matrix4_b64(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Per-block-64 symmetric Q4 quantization matching `src/asr/int8_gemv.cpp::quantize_matrix4_b64`.
 
     Returns `(q4_u8 [R, C/2], scale_f16 [R, C/64])` where each 64-weight block packs 32 bytes:
     low nibble of byte[j] = u4[j] (w[0..31] + 8), high nibble = u4[j+32] (w[32..63] + 8), q in [-7, +7].
     """
-    arr = np.ascontiguousarray(w, dtype=np.float32)
+    raw_arr = np.asarray(w)
+    if np.issubdtype(raw_arr.dtype, np.integer) or np.issubdtype(raw_arr.dtype, np.bool_):
+        raise ValueError(
+            f"Refusing to quantize integer/pre-quantized tensor (dtype={raw_arr.dtype}) to Matrix4; "
+            "export directly from floating-point source weights"
+        )
+    arr = np.ascontiguousarray(raw_arr, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] % 64 != 0:
         raise ValueError(f"Matrix4 requires 2D [R, C] with C % 64 == 0, got {arr.shape}")
     if not np.all(np.isfinite(arr)):
@@ -2410,7 +2842,13 @@ def quantize_matrix4_b64(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def quantize_matrix8_i8(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Per-row symmetric INT8 quantization matching `src/asr/int8_gemv.cpp::quantize_vec` (vcvtnq_s32_f32)."""
-    arr = np.ascontiguousarray(w, dtype=np.float32)
+    raw_arr = np.asarray(w)
+    if np.issubdtype(raw_arr.dtype, np.integer) or np.issubdtype(raw_arr.dtype, np.bool_):
+        raise ValueError(
+            f"Refusing to quantize integer/pre-quantized tensor (dtype={raw_arr.dtype}) to Matrix8; "
+            "export directly from floating-point source weights"
+        )
+    arr = np.ascontiguousarray(raw_arr, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] % 16 != 0:
         raise ValueError(f"Matrix8 requires 2D [R, C] with C % 16 == 0, got {arr.shape}")
     if not np.all(np.isfinite(arr)):
@@ -2432,10 +2870,15 @@ def export_cpu_head_and_vocab(
     source_meta: Mapping[str, str] | None = None,
     *,
     decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Writes `cpu_head.safetensors` (v2 Matrix8 or v3 Matrix4 layers + Matrix8 lm_head + FP32 special embeds)
+    """Writes `cpu_head.safetensors` (v2, v3, or v3_hybrid + Matrix8 lm_head + FP32 special embeds)
     and `cohere_vocab.json`."""
     from safetensors.numpy import save_file
+
+    policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
+    if "dec.lm_head.q" in weights:
+        raise ValueError("Refusing to export cpu_head from an already-quantized cpu_head mapping")
 
     # 1. Parse tokenizer.json -> cohere_vocab.json and verify control-token vitality BEFORE exporting.
     tok_raw = json.loads((model_dir / "tokenizer.json").read_text(encoding="utf-8"))
@@ -2483,7 +2926,10 @@ def export_cpu_head_and_vocab(
         cpu_tensors[base + ".scale"] = sc
 
     def put_layer_linear(base: str, mat: np.ndarray) -> None:
-        if decoder_q4:
+        use_q4 = policy is DecoderQ4Policy.ALL or (
+            policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and not base.endswith(".ffn.down")
+        )
+        if use_q4:
             q4, s4 = quantize_matrix4_b64(mat)
             cpu_tensors[base + ".q4"] = q4
             cpu_tensors[base + ".s4"] = s4
@@ -2562,14 +3008,14 @@ def export_cpu_head_and_vocab(
         put_layer_linear(op + "ffn.gu", gu)
         put_layer_linear(op + "ffn.down", weights[lp + "ffn.down_proj.weight"])
 
-    expected_keys = expected_cpu_head_v3_keys(cfg) if decoder_q4 else expected_cpu_head_v2_keys(cfg)
+    schema_version, quant_format = cpu_head_schema_for_policy(policy)
+    expected_keys = expected_cpu_head_keys_for_policy(cfg, policy)
     actual_keys = frozenset(cpu_tensors.keys())
     if actual_keys != expected_keys:
         extra = sorted(actual_keys - expected_keys)
         missing = sorted(expected_keys - actual_keys)
-        tag = "cpu_head_v3" if decoder_q4 else "cpu_head_v2"
         raise ValueError(
-            f"{tag} dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
+            f"{schema_version} dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
         )
 
     for key, tensor in cpu_tensors.items():
@@ -2578,8 +3024,8 @@ def export_cpu_head_and_vocab(
     head_path = out_dir / "cpu_head.safetensors"
     head_meta: dict[str, str] = {
         "model_family": "cohere_asr_v2",
-        "schema_version": "cohere_cpu_head_v3" if decoder_q4 else "cohere_cpu_head_v2",
-        "quant_format": "matrix4_b64_layers_matrix8_lm_head" if decoder_q4 else "matrix8_i8_f32",
+        "schema_version": schema_version,
+        "quant_format": quant_format,
         "ane_residual_scale": str(res_scale),
     }
     effective_meta = source_meta if source_meta is not None else getattr(weights, "metadata", None)
@@ -2666,6 +3112,7 @@ def _map_hf_decoder_key_to_cpu_head_keys(
     cfg: CohereConfig,
     *,
     is_v3: bool = False,
+    policy: DecoderQ4Policy | None = None,
 ) -> tuple[str, ...]:
     prefix = "transf_decoder._decoder."
     if not hf_key.startswith(prefix):
@@ -2673,7 +3120,10 @@ def _map_hf_decoder_key_to_cpu_head_keys(
             f"weight_edit_manifest.json modifies non-decoder tensor {hf_key!r}; "
             "cannot reconcile against unedited stock encoder export"
         )
-    q_suf, s_suf = (".q4", ".s4") if is_v3 else (".q", ".scale")
+    eff_policy = policy if policy is not None else (DecoderQ4Policy.ALL if is_v3 else DecoderQ4Policy.NONE)
+    use_q4 = eff_policy is not DecoderQ4Policy.NONE
+    q_suf, s_suf = (".q4", ".s4") if use_q4 else (".q", ".scale")
+    down_q_suf, down_s_suf = (".q4", ".s4") if eff_policy is DecoderQ4Policy.ALL else (".q", ".scale")
     sub = hf_key[len(prefix) :]
     if sub == "embedding.token_embedding.weight":
         return ("dec.lm_head.q", "dec.lm_head.scale", "dec.embed_special.vecs")
@@ -2707,7 +3157,7 @@ def _map_hf_decoder_key_to_cpu_head_keys(
             "ffn_norm.weight": (f"dec.{li}.ffn_norm",),
             "ffn.gate_proj.weight": (f"dec.{li}.ffn.gu{q_suf}", f"dec.{li}.ffn.gu{s_suf}"),
             "ffn.up_proj.weight": (f"dec.{li}.ffn.gu{q_suf}", f"dec.{li}.ffn.gu{s_suf}"),
-            "ffn.down_proj.weight": (f"dec.{li}.ffn.down{q_suf}", f"dec.{li}.ffn.down{s_suf}"),
+            "ffn.down_proj.weight": (f"dec.{li}.ffn.down{down_q_suf}", f"dec.{li}.ffn.down{down_s_suf}"),
         }
         if tail in table:
             return table[tail]
@@ -2716,7 +3166,7 @@ def _map_hf_decoder_key_to_cpu_head_keys(
 
 def _verify_and_extract_derived_head_deltas(
     stock_head_path: Path,
-    cand_head_bytes: bytes,
+    cand_head: bytes | Path,
     *,
     model_dir: Path,
     cfg: CohereConfig,
@@ -2731,9 +3181,13 @@ def _verify_and_extract_derived_head_deltas(
 
     from ane_weights.cohere.pipeline import _audit_cohere_cpu_head_v2
 
-    with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as tf:
-        tf.write(cand_head_bytes)
-        tmp_cand = Path(tf.name)
+    owns_tmp_cand = not isinstance(cand_head, Path)
+    if owns_tmp_cand:
+        with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as tf:
+            tf.write(cand_head)
+            tmp_cand = Path(tf.name)
+    else:
+        tmp_cand = cand_head
     tmp_ref_dir: Path | None = None
     try:
         cand_hdr, cand_off = read_safetensors_header(tmp_cand)
@@ -2747,7 +3201,7 @@ def _verify_and_extract_derived_head_deltas(
             raise ValueError(f"Candidate cpu_head provenance mismatch: {c_meta}")
 
         cand_schema = c_meta.get("schema_version", "cohere_cpu_head_v2")
-        cand_is_v3 = cand_schema == "cohere_cpu_head_v3"
+        cand_policy = decoder_q4_policy_for_schema(cand_schema)
         control_ids = vocab_payload["control_ids"]
         pieces = vocab_payload["pieces"]
         assert isinstance(control_ids, Mapping) and isinstance(pieces, Sequence)
@@ -2758,28 +3212,66 @@ def _verify_and_extract_derived_head_deltas(
         stock_meta = stock_hdr.get("__metadata__") or {}
         if stock_meta.get("schema_version") != cand_schema:
             tmp_ref_dir = Path(tempfile.mkdtemp(prefix="cohere_stock_ref_"))
-            export_cpu_head_and_vocab(model_dir, stock_weights, cfg, tmp_ref_dir, decoder_q4=cand_is_v3)
+            export_cpu_head_and_vocab(
+                model_dir, stock_weights, cfg, tmp_ref_dir, decoder_q4_policy=cand_policy
+            )
             ref_head_path = tmp_ref_dir / "cpu_head.safetensors"
             stock_hdr, stock_off = read_safetensors_header(ref_head_path)
 
         allowed_diff_keys = frozenset(
             k
             for hf_key in edited_tensors
-            for k in _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, is_v3=cand_is_v3)
+            for k in _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=cand_policy)
         )
-        stock_bytes = ref_head_path.read_bytes()
-        expected_keys = expected_cpu_head_v3_keys(cfg) if cand_is_v3 else expected_cpu_head_v2_keys(cfg)
-        for key in sorted(expected_keys):
-            s_info = stock_hdr[key]
-            c_info = cand_hdr[key]
-            if s_info["dtype"] != c_info["dtype"] or s_info["shape"] != c_info["shape"]:
-                raise ValueError(f"Derived cpu_head tensor {key!r} dtype/shape mismatch vs stock")
-            s_s, s_e = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
-            c_s, c_e = int(c_info["data_offsets"][0]), int(c_info["data_offsets"][1])
-            s_slice = memoryview(stock_bytes)[stock_off + s_s : stock_off + s_e]
-            c_slice = memoryview(cand_head_bytes)[cand_off + c_s : cand_off + c_e]
-            if key not in allowed_diff_keys and s_slice != c_slice:
-                raise ValueError(f"Derived cpu_head modified undeclared tensor {key!r} outside manifest {stage!r}")
+        expected_keys = expected_cpu_head_keys_for_policy(cfg, cand_policy)
+        with ref_head_path.open("rb") as sf, mmap.mmap(sf.fileno(), 0, access=mmap.ACCESS_READ) as stock_mm:
+            stock_mv = memoryview(stock_mm)
+            try:
+                if owns_tmp_cand:
+                    assert isinstance(cand_head, bytes)
+                    cand_mv = memoryview(cand_head)
+                    try:
+                        for key in sorted(expected_keys):
+                            s_info = stock_hdr[key]
+                            c_info = cand_hdr[key]
+                            if s_info["dtype"] != c_info["dtype"] or s_info["shape"] != c_info["shape"]:
+                                raise ValueError(f"Derived cpu_head tensor {key!r} dtype/shape mismatch vs stock")
+                            s_s, s_e = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
+                            c_s, c_e = int(c_info["data_offsets"][0]), int(c_info["data_offsets"][1])
+                            if (
+                                key not in allowed_diff_keys
+                                and stock_mv[stock_off + s_s : stock_off + s_e]
+                                != cand_mv[cand_off + c_s : cand_off + c_e]
+                            ):
+                                raise ValueError(
+                                    f"Derived cpu_head modified undeclared tensor {key!r} outside manifest {stage!r}"
+                                )
+                    finally:
+                        cand_mv.release()
+                else:
+                    with tmp_cand.open("rb") as cf, mmap.mmap(cf.fileno(), 0, access=mmap.ACCESS_READ) as cand_mm:
+                        cand_mv = memoryview(cand_mm)
+                        try:
+                            for key in sorted(expected_keys):
+                                s_info = stock_hdr[key]
+                                c_info = cand_hdr[key]
+                                if s_info["dtype"] != c_info["dtype"] or s_info["shape"] != c_info["shape"]:
+                                    raise ValueError(f"Derived cpu_head tensor {key!r} dtype/shape mismatch vs stock")
+                                s_s, s_e = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
+                                c_s, c_e = int(c_info["data_offsets"][0]), int(c_info["data_offsets"][1])
+                                if (
+                                    key not in allowed_diff_keys
+                                    and stock_mv[stock_off + s_s : stock_off + s_e]
+                                    != cand_mv[cand_off + c_s : cand_off + c_e]
+                                ):
+                                    raise ValueError(
+                                        f"Derived cpu_head modified undeclared tensor {key!r} "
+                                        f"outside manifest {stage!r}"
+                                    )
+                        finally:
+                            cand_mv.release()
+            finally:
+                stock_mv.release()
 
         deltas: dict[str, np.ndarray] = {}
         with (
@@ -2787,7 +3279,7 @@ def _verify_and_extract_derived_head_deltas(
             safe_open(str(ref_head_path), framework="numpy") as s_sf,
         ):
             for hf_key, t_stat in edited_tensors.items():
-                mapped = _map_hf_decoder_key_to_cpu_head_keys(hf_key, cfg, is_v3=cand_is_v3)
+                mapped = _map_hf_decoder_key_to_cpu_head_keys(hf_key, cfg, policy=cand_policy)
                 req_norm = (
                     float(t_stat.get("applied_delta_frob_norm", 0.0))
                     if isinstance(t_stat, Mapping)
@@ -2816,7 +3308,7 @@ def _verify_and_extract_derived_head_deltas(
                             deltas[hf_key] = w_deq - w_stk
         return deltas, cand_schema, c_meta
     finally:
-        if tmp_cand.exists():
+        if owns_tmp_cand and tmp_cand.exists():
             tmp_cand.unlink()
         if tmp_ref_dir is not None and tmp_ref_dir.exists():
             shutil.rmtree(tmp_ref_dir, ignore_errors=True)
@@ -2830,11 +3322,14 @@ def reconcile_derived_cpu_head(
     stock_weights: Mapping[str, np.ndarray],
     cfg: CohereConfig,
     vocab_payload: Mapping[str, object],
-    pre_existing_heads: Sequence[tuple[str, bytes]],
+    pre_existing_heads: Sequence[tuple[str, bytes | Path]],
     decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
     ignore_manifest: bool = False,
+    stock_sha256: str | None = None,
 ) -> tuple[dict[str, object], dict[str, np.ndarray]]:
     """Fail-closed authoritative reconciliation of cpu_head.safetensors against weight_edit_manifest.json."""
+    policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
     manifest_path = model_dir / "weight_edit_manifest.json"
     if ignore_manifest or not manifest_path.is_file():
         return {"reconciled": False, "source": "stock"}, {}
@@ -2842,7 +3337,12 @@ def reconcile_derived_cpu_head(
     raw_man = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(raw_man, dict):
         raise ValueError(f"{manifest_path}: expected JSON object")
-    stock_sha = sha256_file(stock_path)
+    if stock_sha256 is not None:
+        if not is_valid_sha256_hex(stock_sha256):
+            raise ValueError(f"Invalid precomputed stock_sha256: {stock_sha256!r}")
+        stock_sha = stock_sha256
+    else:
+        stock_sha = sha256_file(stock_path)
     man_src_sha = str(raw_man.get("source_sha256", "")).strip()
     if man_src_sha != stock_sha:
         raise ValueError(
@@ -2858,7 +3358,7 @@ def reconcile_derived_cpu_head(
         return {"reconciled": False, "source": "manifest_empty", "stage": stage}, {}
 
     for hf_key in tensors:
-        _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, is_v3=decoder_q4)
+        _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=policy)
 
     ckpt_candidates: list[Path] = [model_dir / "model.safetensors"]
     out_ckpt_raw = raw_man.get("output_checkpoint")
@@ -2879,14 +3379,17 @@ def reconcile_derived_cpu_head(
             if expected_out_sha and sha256_file(cand_ckpt) != expected_out_sha:
                 raise ValueError(f"{cand_ckpt}: sha256 disagrees with {manifest_path} output_sha256")
             derived_w, derived_m = open_lazy_safetensors_f32(cand_ckpt)
-            export_cpu_head_and_vocab(
-                model_dir, derived_w, cfg, out_dir, source_meta=derived_m, decoder_q4=decoder_q4
-            )
-            deltas = {
-                str(k): np.asarray(derived_w[str(k)], dtype=np.float32)
-                - np.asarray(stock_weights[str(k)], dtype=np.float32)
-                for k in tensors
-            }
+            try:
+                export_cpu_head_and_vocab(
+                    model_dir, derived_w, cfg, out_dir, source_meta=derived_m, decoder_q4_policy=policy
+                )
+                deltas = {
+                    str(k): np.asarray(derived_w[str(k)], dtype=np.float32)
+                    - np.asarray(stock_weights[str(k)], dtype=np.float32)
+                    for k in tensors
+                }
+            finally:
+                derived_w.close()
             return {
                 "reconciled": True,
                 "source": str(cand_ckpt),
@@ -2894,19 +3397,19 @@ def reconcile_derived_cpu_head(
                 "edited_keys": sorted(str(k) for k in tensors),
             }, deltas
 
-    target_schema = "cohere_cpu_head_v3" if decoder_q4 else "cohere_cpu_head_v2"
+    target_schema, _ = cpu_head_schema_for_policy(policy)
     stock_head_path = out_dir / "cpu_head.safetensors"
-    verified_payload: bytes | None = None
+    verified_payload: bytes | Path | None = None
     verified_label: str | None = None
     verified_schema: str | None = None
     verified_meta: dict[str, str] = {}
     verified_deltas: dict[str, np.ndarray] = {}
     errors: list[str] = []
-    for label, head_bytes in pre_existing_heads:
+    for label, head_src in pre_existing_heads:
         try:
             deltas, cand_schema, cand_meta = _verify_and_extract_derived_head_deltas(
                 stock_head_path,
-                head_bytes,
+                head_src,
                 model_dir=model_dir,
                 cfg=cfg,
                 vocab_payload=vocab_payload,
@@ -2919,7 +3422,7 @@ def reconcile_derived_cpu_head(
             errors.append(f"{label}: {exc}")
             continue
         if verified_payload is None:
-            verified_payload = head_bytes
+            verified_payload = head_src
             verified_label = label
             verified_schema = cand_schema
             verified_meta = cand_meta
@@ -2928,7 +3431,10 @@ def reconcile_derived_cpu_head(
     if verified_payload is not None and verified_label is not None:
         if verified_schema == target_schema:
             tmp_out = out_dir / ".cpu_head.reconciled.tmp"
-            tmp_out.write_bytes(verified_payload)
+            if isinstance(verified_payload, Path):
+                shutil.copyfile(verified_payload, tmp_out)
+            else:
+                tmp_out.write_bytes(verified_payload)
             os.chmod(tmp_out, 0o644)
             os.replace(tmp_out, stock_head_path)
         else:
@@ -2952,7 +3458,7 @@ def reconcile_derived_cpu_head(
                 cfg,
                 out_dir,
                 source_meta=prov_meta,
-                decoder_q4=decoder_q4,
+                decoder_q4_policy=policy,
             )
         return {
             "reconciled": True,
@@ -2981,7 +3487,7 @@ def export_cohere_bundle(
     calib_dir: Path | None = None,
     calib_clips: Sequence[Path] | None = None,
     gptq_damp_rel: float = 1e-2,
-    gptq_block_cols: int = 128,
+    gptq_block_cols: int = 64,
     gptq_max_frames_per_clip: int = 112,
     gptq_actorder: bool = True,
     gptq_moment_mode: GptqMomentMode = GptqMomentMode.UNCENTERED,
@@ -2996,9 +3502,13 @@ def export_cohere_bundle(
     gptq_wk_use_col_weights: bool = False,
     gptq_gptaq_alpha: float = 0.15,
     decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
     multifunction: bool = False,
     ignore_weight_edit_manifest: bool = False,
     allow_missing_fp8_scales: bool = False,
+    q4_plan: Mapping[str, tuple[PrecisionTier, str]] | None = None,
+    stock_sha256: str | None = None,
+    verify_manifest_sha256: bool = True,
 ) -> dict[str, object]:
     """Exports a complete Cohere Transcribe 2.0 (2.0B 48L) CoreML ANE bundle + CPU Matrix8 head."""
     buckets = tuple(int(b) for b in buckets)
@@ -3040,390 +3550,452 @@ def export_cohere_bundle(
     st_path = resolve_stock_safetensors_path(model_dir)
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     weights, meta = open_lazy_safetensors_f32(st_path)
-    fp8_file = model_dir / "fp8_scales.safetensors"
-    if not fp8_file.is_file() and not allow_missing_fp8_scales:
-        raise FileNotFoundError(
-            f"fp8_scales.safetensors not found in {model_dir} "
-            "(required to enforce the ANE Q8 fp8 < 150 MAC law; pass allow_missing_fp8_scales=True / "
-            "--allow-missing-fp8-scales to opt out)"
-        )
-    fp8_scales = load_fp8_scales_safetensors(fp8_file) if fp8_file.is_file() else {}
-    cfg = CohereConfig.from_hf_dict(cfg_raw, metadata=meta)
-    stage_ranges = plan_runtime_ane_stages(cfg, max_layers_per_stage=max_layers_per_stage)
-
-    pre_existing_heads: list[tuple[str, bytes]] = []
-    if (
-        DERIVED_META_KEY not in meta
-        and not ignore_weight_edit_manifest
-        and (model_dir / "weight_edit_manifest.json").is_file()
-    ):
-        for sub_b in ("coreml_q8", "coreml_q4"):
-            cand_h = model_dir / sub_b / "cpu_head.safetensors"
-            if cand_h.is_file():
-                pre_existing_heads.append((f"{sub_b}/cpu_head.safetensors", cand_h.read_bytes()))
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    vocab_payload, vitality = export_cpu_head_and_vocab(
-        model_dir, weights, cfg, out_dir, source_meta=meta, decoder_q4=decoder_q4
-    )
-    reconcile_report: dict[str, object] = {
-        "reconciled": False,
-        "source": "derived_checkpoint" if DERIVED_META_KEY in meta else "stock",
-    }
-    reconciled_deltas: dict[str, np.ndarray] = {}
-    if DERIVED_META_KEY not in meta:
-        reconcile_report, reconciled_deltas = reconcile_derived_cpu_head(
-            model_dir,
-            out_dir,
-            stock_path=st_path,
-            stock_weights=weights,
-            cfg=cfg,
-            vocab_payload=vocab_payload,
-            pre_existing_heads=pre_existing_heads,
-            decoder_q4=decoder_q4,
-            ignore_manifest=ignore_weight_edit_manifest,
-        )
-        if reconcile_report.get("reconciled"):
-            print(
-                f"[cohere_coreml] Reconciled derived cpu_head.safetensors from {reconcile_report['source']} "
-                f"(stage={reconcile_report['stage']})",
-                flush=True,
+    try:
+        fp8_file = model_dir / "fp8_scales.safetensors"
+        if not fp8_file.is_file() and not allow_missing_fp8_scales:
+            raise FileNotFoundError(
+                f"fp8_scales.safetensors not found in {model_dir} "
+                "(required to enforce the ANE Q8 fp8 < 150 MAC law; pass allow_missing_fp8_scales=True / "
+                "--allow-missing-fp8-scales to opt out)"
             )
-    del pre_existing_heads
-    cpu_head_bytes = (out_dir / "cpu_head.safetensors").stat().st_size
+        fp8_scales = load_fp8_scales_safetensors(fp8_file) if fp8_file.is_file() else {}
+        cfg = CohereConfig.from_hf_dict(cfg_raw, metadata=meta)
+        stage_ranges = plan_runtime_ane_stages(cfg, max_layers_per_stage=max_layers_per_stage)
 
-    q4_plan = build_encoder_q4_protection_plan(
-        cfg,
-        weights,
-        fp8_scales,
-        precision=precision,
-        layer_start=0,
-        layer_end=cfg.enc_layers,
-        require_complete_fp8=bool(fp8_scales),
-    )
-    unprofiled_fp8_ops: list[str] = []
-    if fp8_scales:
-        default_tier = PrecisionTier.W4_LUT if precision == "q4" else PrecisionTier.Q8_CHANNEL
-        op_tiers = {
-            f"l{l_idx}_{suffix}": (
-                q4_plan[f"l{l_idx}_{suffix}"][0] if f"l{l_idx}_{suffix}" in q4_plan else default_tier
-            )
-            for l_idx in range(cfg.enc_layers)
-            for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+        pre_existing_heads: list[tuple[str, bytes | Path]] = []
+        if (
+            DERIVED_META_KEY not in meta
+            and not ignore_weight_edit_manifest
+            and (model_dir / "weight_edit_manifest.json").is_file()
+        ):
+            target_head_resolved = (out_dir / "cpu_head.safetensors").resolve()
+            for sub_b in ("coreml_q8", "coreml_q4"):
+                cand_h = model_dir / sub_b / "cpu_head.safetensors"
+                if cand_h.is_file():
+                    head_src: bytes | Path = (
+                        cand_h.read_bytes() if cand_h.resolve() == target_head_resolved else cand_h
+                    )
+                    pre_existing_heads.append((f"{sub_b}/cpu_head.safetensors", head_src))
+
+        policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        vocab_payload, vitality = export_cpu_head_and_vocab(
+            model_dir, weights, cfg, out_dir, source_meta=meta, decoder_q4_policy=policy
+        )
+        reconcile_report: dict[str, object] = {
+            "reconciled": False,
+            "source": "derived_checkpoint" if DERIVED_META_KEY in meta else "stock",
         }
-        resolved_fp8 = resolve_encoder_op_fp8_scales(
-            cfg,
-            fp8_scales,
-            layer_start=0,
-            layer_end=cfg.enc_layers,
-            require_complete=True,
-            include_unprofiled=True,
-        )
-        mac_audit = validate_encoder_op_precision_tiers(op_tiers, resolved_fp8, precision=precision)
-        unprofiled_fp8_ops = list(mac_audit["unprofiled_fp8_ops"])
-
-    override_linear_ops: dict[str, np.ndarray] | None = None
-    override_biases: dict[str, np.ndarray] | None = None
-    gptq_report: dict[str, object] | None = None
-    if gptq_w4:
-        assert loaded_calib_audio is not None and clean_calib_audio is not None
-        jlens_chan_w: np.ndarray | None = None
-        jlens_report: dict[str, object] | None = None
-        if gptq_jlens:
-            t_jl = time.time()
-            jlens_chan_w, jlens_report = fit_cohere_encoder_jlens_sensitivity(
+        reconciled_deltas: dict[str, np.ndarray] = {}
+        if DERIVED_META_KEY not in meta:
+            reconcile_report, reconciled_deltas = reconcile_derived_cpu_head(
                 model_dir,
-                clean_calib_audio,
-                delta_weights=reconciled_deltas if reconciled_deltas else None,
-                seed=gptq_calib_seed,
+                out_dir,
+                stock_path=st_path,
+                stock_weights=weights,
+                cfg=cfg,
+                vocab_payload=vocab_payload,
+                pre_existing_heads=pre_existing_heads,
+                decoder_q4_policy=policy,
+                ignore_manifest=ignore_weight_edit_manifest,
+                stock_sha256=stock_sha256,
             )
-            print(
-                f"[cohere_coreml] Fitted decoder JacobianLens ({jlens_report['n_utterances']} utts, "
-                f"{jlens_report['n_positions']} pos, L0_eff_rank={jlens_report['dec_l0_effective_rank']}, "
-                f"enc_w=[{jlens_report['enc_channel_weight_min']}, {jlens_report['enc_channel_weight_max']}]) "
-                f"in {time.time() - t_jl:.2f}s",
-                flush=True,
-            )
-        del clean_calib_audio
-
-        print(
-            f"[cohere_coreml] Extracting Cohere calibration hidden states from {len(loaded_calib_audio)} clip(s) "
-            f"(base={raw_calib_count}, multi_condition={gptq_multi_condition}, "
-            f"max_frames={gptq_max_frames_per_clip}, damp_rel={gptq_damp_rel:g}, oas={gptq_oas_shrink})...",
-            flush=True,
-        )
-        calib_h0, chunk_weights = extract_cohere_calibration_chunks(
-            weights,
-            cfg,
-            loaded_calib_audio,
-            max_frames_per_clip=gptq_max_frames_per_clip,
-            clip_weights=calib_clip_weights,
-        )
-        del loaded_calib_audio
-        override_linear_ops, override_biases, gptq_report = run_sequential_cohere_gptq_w4(
-            weights,
-            cfg,
-            initial_hidden_states=calib_h0,
-            q4_plan=q4_plan,
-            fp8_scales=fp8_scales,
-            damp_rel=gptq_damp_rel,
-            block_cols=gptq_block_cols,
-            actorder=gptq_actorder,
-            moment_mode=gptq_moment_mode,
-            bias_correction=gptq_bias_correction,
-            compute_rtn_baseline=gptq_compute_rtn_baseline,
-            clip_weights=chunk_weights,
-            oas_shrink=gptq_oas_shrink,
-            jlens_weighting=gptq_jlens,
-            residual_channel_weights=jlens_chan_w,
-            split_qkv_fisher=gptq_split_qkv_fisher,
-            wk_obc=gptq_wk_obc,
-            wk_use_col_weights=gptq_wk_use_col_weights,
-            gptaq_alpha=gptq_gptaq_alpha,
-            progress=True,
-        )
-        gptq_report["raw_calib_clips"] = raw_calib_count
-        gptq_report["multi_condition"] = bool(gptq_multi_condition)
-        if jlens_report is not None:
-            gptq_report["jacobian_lens"] = jlens_report
-        del calib_h0
-        gc.collect()
-        rtn_str = (
-            f" vs rtn={float(gptq_report['mean_mse_rtn']):.4e}, ratio={float(gptq_report['mse_ratio']):.3f}"
-            if gptq_report["mean_mse_rtn"] is not None
-            else ""
-        )
-        print(
-            f"[cohere_coreml] GPTQ-W4 quantized {gptq_report['quantized_ops']} ops "
-            f"(moment={gptq_report['moment_mode']}, oas={gptq_oas_shrink}, jlens={gptq_jlens}, "
-            f"bias_corrected={gptq_report['bias_corrected_ops']}, actorder={gptq_report['actorder']}, "
-            f"mean_mse={float(gptq_report['mean_mse_gptq']):.4e}{rtn_str})",
-            flush=True,
-        )
-
-    n_fp16_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.FP16)
-    n_q8_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.Q8_CHANNEL)
-    cpu_head_schema = "cohere_cpu_head_v3" if decoder_q4 else "cohere_cpu_head_v2"
-    cpu_head_label = "v3 Matrix4+Matrix8" if decoder_q4 else "v2 Matrix8"
-    print(
-        f"[cohere_coreml] cpu_head.safetensors ({cpu_head_label}): {cpu_head_bytes / (1024 * 1024):.1f} MiB | "
-        f"fp8_scales={len(fp8_scales)} | res_scale={cohere_ane_residual_scale(cfg)} | "
-        f"protected ops: FP16={n_fp16_ops}, Q8={n_q8_ops}",
-        flush=True,
-    )
-
-    report: dict[str, object] = {
-        "model_type": "cohere_asr_v2",
-        "cpu_head_schema": cpu_head_schema,
-        "decoder_q4": bool(decoder_q4),
-        "multifunction": bool(multifunction),
-        "cpu_head_bytes": cpu_head_bytes,
-        "cpu_head_reconciliation": reconcile_report,
-        "ane_residual_scale": cohere_ane_residual_scale(cfg),
-        "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
-        "pw2_down_gauge": float(PW2_DOWN_GAUGE),
-        "fp8_scales_loaded": len(fp8_scales),
-        "unprofiled_fp8_ops": unprofiled_fp8_ops,
-        "q4_protected_ops": {op: f"{tier.value}:{reason}" for op, (tier, reason) in q4_plan.items()},
-        "control_token_vitality": vitality,
-        "enc_layers": cfg.enc_layers,
-        "stages": len(stage_ranges),
-        "precision": precision,
-        "buckets": {},
-    }
-    if gptq_report is not None:
-        report["gptq_w4"] = gptq_report
-    stage_bytes_by_bucket: dict[int, list[int]] = {t_cap: [] for t_cap in buckets}
-    if multifunction:
-        import coremltools as ct
-
-        sorted_buckets = tuple(sorted(buckets))
-        for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
-            t0 = time.time()
-            is_last = s_idx + 1 == len(stage_ranges)
-            stage_stem = "encoder" if len(stage_ranges) == 1 else f"encoder_s{s_idx}"
-            stage_fp16_ops = {
-                op
-                for op, (tier, _) in q4_plan.items()
-                if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-            }
-            stage_q8_ops = {
-                op
-                for op, (tier, _) in q4_plan.items()
-                if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-            }
-            stage_pre_pal_ops = (
-                {op for op in override_linear_ops if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi}
-                if override_linear_ops is not None
-                else None
-            )
-            with tempfile.TemporaryDirectory(prefix=f"cohere_{stage_stem}_mf_") as tmp_s:
-                desc = ct.utils.MultiFunctionDescriptor()
-                for t_cap in sorted_buckets:
-                    print(
-                        f"[cohere_coreml] Building shared-weight {stage_stem}:t{t_cap} L{l_lo}..L{l_hi - 1}...",
-                        flush=True,
-                    )
-                    fp16_model = build_stage_mil_program(
-                        weights,
-                        cfg,
-                        layer_start=l_lo,
-                        layer_end=l_hi,
-                        t_frames=t_cap,
-                        include_final_norm=is_last,
-                        include_attn_mask=True,
-                        single_output=True,
-                        override_linear_ops=override_linear_ops,
-                        override_biases=override_biases,
-                    )
-                    compressed = compress_cohere_encoder(
-                        fp16_model,
-                        cfg,
-                        precision,
-                        layer_start=l_lo,
-                        layer_end=l_hi,
-                        q8_protected_ops=stage_q8_ops,
-                        fp16_protected_ops=stage_fp16_ops,
-                        pre_palettized_ops=stage_pre_pal_ops,
-                    )
-                    sub_pkg = Path(tmp_s) / f"{stage_stem}_t{t_cap}.mlpackage"
-                    compressed.save(str(sub_pkg))
-                    desc.add_function(str(sub_pkg), src_function_name="main", target_function_name=f"t{t_cap}")
-                    del fp16_model, compressed
-                    gc.collect()
-                desc.default_function_name = f"t{sorted_buckets[-1]}"
-                merged_pkg = Path(tmp_s) / f"{stage_stem}.mlpackage"
-                ct.utils.save_multifunction(desc, str(merged_pkg))
-                dst_mlmodelc = out_dir / f"{stage_stem}.mlmodelc"
-                if dst_mlmodelc.exists():
-                    shutil.rmtree(dst_mlmodelc)
-                t_comp = time.time()
-                subprocess.run(
-                    ["xcrun", "coremlcompiler", "compile", str(merged_pkg), str(out_dir)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                compile_s = time.time() - t_comp
-                size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
-                for t_cap in sorted_buckets:
-                    fn_name = f"t{t_cap}"
-                    plan_stats = inspect_compute_plan(dst_mlmodelc, function_name=fn_name)
-                    if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
-                        raise RuntimeError(
-                            f"ANE offload gate FAILED on {stage_stem}:{fn_name}: "
-                            f"cpu_ops={plan_stats['cpu_ops']}, gpu_ops={plan_stats['gpu_ops']}"
-                        )
-                    stage_bytes_by_bucket[t_cap].append(size_b)
-                    plan_stats["layer_start"] = l_lo
-                    plan_stats["layer_end"] = l_hi
-                    plan_stats["compile_s"] = round(compile_s, 3)
-                    plan_stats["export_s"] = round(time.time() - t0, 3)
-                    plan_stats["size_bytes"] = size_b
-                    plan_stats["multifunction"] = True
-                    report["buckets"][f"{stage_stem}_{fn_name}"] = plan_stats
-                    print(
-                        f"[cohere_coreml] {stage_stem}.mlmodelc[{fn_name}]: "
-                        f"{plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
-                        f"{size_b / (1024 * 1024):.1f} MiB shared, compiled in {compile_s:.2f}s",
-                        flush=True,
-                    )
-    else:
-        for t_cap in buckets:
-            for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
-                t0 = time.time()
-                is_last = s_idx + 1 == len(stage_ranges)
-                stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
-                stage_fp16_ops = {
-                    op
-                    for op, (tier, _) in q4_plan.items()
-                    if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                }
-                stage_q8_ops = {
-                    op
-                    for op, (tier, _) in q4_plan.items()
-                    if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                }
-                stage_pre_pal_ops = (
-                    {
-                        op
-                        for op in override_linear_ops
-                        if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
-                    }
-                    if override_linear_ops is not None
-                    else None
-                )
+            if reconcile_report.get("reconciled"):
                 print(
-                    f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} "
-                    f"(T={t_cap}, FP16_ops={len(stage_fp16_ops)}, Q8_ops={len(stage_q8_ops)}, "
-                    f"GPTQ_W4_ops={len(stage_pre_pal_ops) if stage_pre_pal_ops else 0})...",
+                    f"[cohere_coreml] Reconciled derived cpu_head.safetensors from {reconcile_report['source']} "
+                    f"(stage={reconcile_report['stage']})",
                     flush=True,
                 )
-                fp16_model = build_stage_mil_program(
-                    weights,
-                    cfg,
-                    layer_start=l_lo,
-                    layer_end=l_hi,
-                    t_frames=t_cap,
-                    include_final_norm=is_last,
-                    include_attn_mask=True,
-                    single_output=True,
-                    override_linear_ops=override_linear_ops,
-                    override_biases=override_biases,
+        del pre_existing_heads
+        cpu_head_bytes = (out_dir / "cpu_head.safetensors").stat().st_size
+
+        if q4_plan is None:
+            q4_plan_use = build_encoder_q4_protection_plan(
+                cfg,
+                weights,
+                fp8_scales,
+                precision=precision,
+                layer_start=0,
+                layer_end=cfg.enc_layers,
+                require_complete_fp8=bool(fp8_scales),
+            )
+        else:
+            valid_ops = _expected_encoder_linear_ops(cfg)
+            unknown_plan_ops = sorted(set(q4_plan) - valid_ops)
+            if unknown_plan_ops:
+                raise ValueError(f"Precomputed q4_plan contains unknown op(s): {unknown_plan_ops[:5]}")
+            q4_plan_use = dict(q4_plan)
+        unprofiled_fp8_ops: list[str] = []
+        if fp8_scales:
+            default_tier = PrecisionTier.W4_LUT if precision == "q4" else PrecisionTier.Q8_CHANNEL
+            op_tiers = {
+                f"l{l_idx}_{suffix}": (
+                    q4_plan_use[f"l{l_idx}_{suffix}"][0] if f"l{l_idx}_{suffix}" in q4_plan_use else default_tier
                 )
-                print(f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...", flush=True)
-                compressed = compress_cohere_encoder(
-                    fp16_model,
-                    cfg,
-                    precision,
-                    layer_start=l_lo,
-                    layer_end=l_hi,
-                    q8_protected_ops=stage_q8_ops,
-                    fp16_protected_ops=stage_fp16_ops,
-                    pre_palettized_ops=stage_pre_pal_ops,
+                for l_idx in range(cfg.enc_layers)
+                for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+            }
+            resolved_fp8 = resolve_encoder_op_fp8_scales(
+                cfg,
+                fp8_scales,
+                layer_start=0,
+                layer_end=cfg.enc_layers,
+                require_complete=True,
+                include_unprofiled=True,
+            )
+            mac_audit = validate_encoder_op_precision_tiers(op_tiers, resolved_fp8, precision=precision)
+            unprofiled_fp8_ops = list(mac_audit["unprofiled_fp8_ops"])
+
+        override_linear_ops: Mapping[str, np.ndarray] | None = None
+        override_biases: dict[str, np.ndarray] | None = None
+        gptq_report: dict[str, object] | None = None
+        if gptq_w4:
+            assert loaded_calib_audio is not None and clean_calib_audio is not None
+            jlens_chan_w: np.ndarray | None = None
+            jlens_report: dict[str, object] | None = None
+            if gptq_jlens:
+                t_jl = time.time()
+                jlens_chan_w, jlens_report = fit_cohere_encoder_jlens_sensitivity(
+                    model_dir,
+                    clean_calib_audio,
+                    delta_weights=reconciled_deltas if reconciled_deltas else None,
+                    seed=gptq_calib_seed,
                 )
-                with tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_") as tmp_s:
-                    pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
-                    compressed.save(str(pkg_path))
-                    dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
+                print(
+                    f"[cohere_coreml] Fitted decoder JacobianLens ({jlens_report['n_utterances']} utts, "
+                    f"{jlens_report['n_positions']} pos, L0_eff_rank={jlens_report['dec_l0_effective_rank']}, "
+                    f"enc_w=[{jlens_report['enc_channel_weight_min']}, {jlens_report['enc_channel_weight_max']}]) "
+                    f"in {time.time() - t_jl:.2f}s",
+                    flush=True,
+                )
+            del clean_calib_audio
+
+            print(
+                f"[cohere_coreml] Extracting Cohere calibration hidden states from {len(loaded_calib_audio)} clip(s) "
+                f"(base={raw_calib_count}, multi_condition={gptq_multi_condition}, "
+                f"max_frames={gptq_max_frames_per_clip}, damp_rel={gptq_damp_rel:g}, oas={gptq_oas_shrink})...",
+                flush=True,
+            )
+            calib_h0, chunk_weights = extract_cohere_calibration_chunks(
+                weights,
+                cfg,
+                loaded_calib_audio,
+                max_frames_per_clip=gptq_max_frames_per_clip,
+                clip_weights=calib_clip_weights,
+            )
+            del loaded_calib_audio
+            override_linear_ops, override_biases, gptq_report = run_sequential_cohere_gptq_w4(
+                weights,
+                cfg,
+                initial_hidden_states=calib_h0,
+                q4_plan=q4_plan_use,
+                fp8_scales=fp8_scales,
+                damp_rel=gptq_damp_rel,
+                block_cols=gptq_block_cols,
+                actorder=gptq_actorder,
+                moment_mode=gptq_moment_mode,
+                bias_correction=gptq_bias_correction,
+                compute_rtn_baseline=gptq_compute_rtn_baseline,
+                clip_weights=chunk_weights,
+                oas_shrink=gptq_oas_shrink,
+                jlens_weighting=gptq_jlens,
+                residual_channel_weights=jlens_chan_w,
+                split_qkv_fisher=gptq_split_qkv_fisher,
+                wk_obc=gptq_wk_obc,
+                wk_use_col_weights=gptq_wk_use_col_weights,
+                gptaq_alpha=gptq_gptaq_alpha,
+                progress=True,
+            )
+            gptq_report["raw_calib_clips"] = raw_calib_count
+            gptq_report["multi_condition"] = bool(gptq_multi_condition)
+            if jlens_report is not None:
+                gptq_report["jacobian_lens"] = jlens_report
+            del calib_h0
+            gc.collect()
+            rtn_str = (
+                f" vs rtn={float(gptq_report['mean_mse_rtn']):.4e}, ratio={float(gptq_report['mse_ratio']):.3f}"
+                if gptq_report["mean_mse_rtn"] is not None
+                else ""
+            )
+            print(
+                f"[cohere_coreml] GPTQ-W4 quantized {gptq_report['quantized_ops']} ops "
+                f"(moment={gptq_report['moment_mode']}, oas={gptq_oas_shrink}, jlens={gptq_jlens}, "
+                f"bias_corrected={gptq_report['bias_corrected_ops']}, actorder={gptq_report['actorder']}, "
+                f"mean_mse={float(gptq_report['mean_mse_gptq']):.4e}{rtn_str})",
+                flush=True,
+            )
+
+        n_fp16_ops = sum(1 for tier, _ in q4_plan_use.values() if tier is PrecisionTier.FP16)
+        n_q8_ops = sum(1 for tier, _ in q4_plan_use.values() if tier is PrecisionTier.Q8_CHANNEL)
+        cpu_head_schema, _ = cpu_head_schema_for_policy(policy)
+        cpu_head_label = (
+            "v3_hybrid Matrix4+ffn.down/lm_head Matrix8"
+            if policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8
+            else ("v3 Matrix4+Matrix8" if policy is DecoderQ4Policy.ALL else "v2 Matrix8")
+        )
+        print(
+            f"[cohere_coreml] cpu_head.safetensors ({cpu_head_label}): {cpu_head_bytes / (1024 * 1024):.1f} MiB | "
+            f"fp8_scales={len(fp8_scales)} | res_scale={cohere_ane_residual_scale(cfg)} | "
+            f"protected ops: FP16={n_fp16_ops}, Q8={n_q8_ops}",
+            flush=True,
+        )
+
+        report: dict[str, object] = {
+            "model_type": "cohere_asr_v2",
+            "cpu_head_schema": cpu_head_schema,
+            "decoder_q4": policy is not DecoderQ4Policy.NONE,
+            "decoder_q4_policy": policy.value,
+            "multifunction": bool(multifunction),
+            "cpu_head_bytes": cpu_head_bytes,
+            "cpu_head_reconciliation": reconcile_report,
+            "ane_residual_scale": cohere_ane_residual_scale(cfg),
+            "swiglu_down_gauge": float(SWIGLU_DOWN_GAUGE),
+            "pw2_down_gauge": float(PW2_DOWN_GAUGE),
+            "fp8_scales_loaded": len(fp8_scales),
+            "unprofiled_fp8_ops": unprofiled_fp8_ops,
+            "q4_protected_ops": {op: f"{tier.value}:{reason}" for op, (tier, reason) in q4_plan_use.items()},
+            "control_token_vitality": vitality,
+            "enc_layers": cfg.enc_layers,
+            "stages": len(stage_ranges),
+            "precision": precision,
+            "buckets": {},
+        }
+        if gptq_report is not None:
+            report["gptq_w4"] = gptq_report
+        stage_bytes_by_bucket: dict[int, list[int]] = {t_cap: [] for t_cap in buckets}
+        if multifunction:
+            import coremltools as ct
+
+            sorted_buckets = tuple(sorted(buckets))
+            stage_meta: list[tuple[str, int, int, float, Path]] = []
+            with ExitStack() as tmp_stack:
+                for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
+                    t0 = time.time()
+                    is_last = s_idx + 1 == len(stage_ranges)
+                    stage_stem = "encoder" if len(stage_ranges) == 1 else f"encoder_s{s_idx}"
+                    stage_fp16_ops = {
+                        op
+                        for op, (tier, _) in q4_plan_use.items()
+                        if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+                    }
+                    stage_q8_ops = {
+                        op
+                        for op, (tier, _) in q4_plan_use.items()
+                        if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+                    }
+                    stage_pre_pal_ops = (
+                        {op for op in override_linear_ops if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi}
+                        if override_linear_ops is not None
+                        else None
+                    )
+                    tmp_s = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cohere_{stage_stem}_mf_"))
+                    desc = ct.utils.MultiFunctionDescriptor()
+                    cached_luts: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
+                    for b_idx, t_cap in enumerate(sorted_buckets):
+                        print(
+                            f"[cohere_coreml] Building shared-weight {stage_stem}:t{t_cap} L{l_lo}..L{l_hi - 1}...",
+                            flush=True,
+                        )
+                        fp16_model = build_stage_mil_program(
+                            weights,
+                            cfg,
+                            layer_start=l_lo,
+                            layer_end=l_hi,
+                            t_frames=t_cap,
+                            include_final_norm=is_last,
+                            include_attn_mask=True,
+                            single_output=True,
+                            override_linear_ops=override_linear_ops,
+                            override_biases=override_biases,
+                        )
+                        compressed = compress_cohere_encoder(
+                            fp16_model,
+                            cfg,
+                            precision,
+                            layer_start=l_lo,
+                            layer_end=l_hi,
+                            q8_protected_ops=stage_q8_ops,
+                            fp16_protected_ops=stage_fp16_ops,
+                            pre_palettized_ops=stage_pre_pal_ops,
+                            cached_q4_luts=cached_luts,
+                        )
+                        if b_idx == 0 and precision == "q4":
+                            cached_luts = extract_compressed_q4_luts(compressed)
+                        sub_pkg = Path(tmp_s) / f"{stage_stem}_t{t_cap}.mlpackage"
+                        compressed.save(str(sub_pkg))
+                        desc.add_function(str(sub_pkg), src_function_name="main", target_function_name=f"t{t_cap}")
+                        del fp16_model, compressed
+                        gc.collect()
+                    del cached_luts
+                    desc.default_function_name = f"t{sorted_buckets[-1]}"
+                    merged_pkg = Path(tmp_s) / f"{stage_stem}.mlpackage"
+                    ct.utils.save_multifunction(desc, str(merged_pkg))
+                    dst_mlmodelc = out_dir / f"{stage_stem}.mlmodelc"
                     if dst_mlmodelc.exists():
                         shutil.rmtree(dst_mlmodelc)
-                    t_comp = time.time()
+                    stage_meta.append((stage_stem, l_lo, l_hi, t0, merged_pkg))
+
+                def _compile_pkg(pkg_p: Path) -> float:
+                    tc = time.time()
                     subprocess.run(
-                        ["xcrun", "coremlcompiler", "compile", str(pkg_path), str(out_dir)],
+                        ["xcrun", "coremlcompiler", "compile", str(pkg_p), str(out_dir)],
                         check=True,
                         capture_output=True,
                         text=True,
                     )
-                    compile_s = time.time() - t_comp
-                    plan_stats = inspect_compute_plan(dst_mlmodelc)
-                    if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
-                        raise RuntimeError(
-                            f"ANE offload gate FAILED on {stem}: cpu_ops={plan_stats['cpu_ops']}, "
-                            f"gpu_ops={plan_stats['gpu_ops']}, non_ane={plan_stats['non_ane_ops'][:5]}"
-                        )
-                    size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
-                    stage_bytes_by_bucket[t_cap].append(size_b)
-                    plan_stats["layer_start"] = l_lo
-                    plan_stats["layer_end"] = l_hi
-                    plan_stats["compile_s"] = round(compile_s, 3)
-                    plan_stats["export_s"] = round(time.time() - t0, 3)
-                    plan_stats["size_bytes"] = size_b
-                    report["buckets"][stem] = plan_stats
-                    print(
-                        f"[cohere_coreml] {stem}.mlmodelc: {plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
-                        f"{size_b / (1024 * 1024):.1f} MiB, compiled in {compile_s:.2f}s",
-                        flush=True,
+                    return time.time() - tc
+
+                max_workers = max(1, min(len(stage_meta), min((os.cpu_count() or 2) // 2, 3)))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    compile_times = list(pool.map(_compile_pkg, [m[4] for m in stage_meta]))
+
+            plan_targets: list[tuple[Path, str | None]] = []
+            plan_meta: list[tuple[str, int, int, int, float, float, int]] = []
+            for (stage_stem, l_lo, l_hi, t0, _), compile_s in zip(stage_meta, compile_times, strict=True):
+                dst_mlmodelc = out_dir / f"{stage_stem}.mlmodelc"
+                size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
+                for t_cap in sorted_buckets:
+                    plan_targets.append((dst_mlmodelc, f"t{t_cap}"))
+                    plan_meta.append((stage_stem, l_lo, l_hi, t_cap, t0, compile_s, size_b))
+
+            all_plans = inspect_compute_plans_batch(plan_targets)
+            for (stage_stem, l_lo, l_hi, t_cap, t0, compile_s, size_b), plan_stats in zip(
+                plan_meta, all_plans, strict=True
+            ):
+                fn_name = f"t{t_cap}"
+                if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
+                    raise RuntimeError(
+                        f"ANE offload gate FAILED on {stage_stem}:{fn_name}: "
+                        f"cpu_ops={plan_stats['cpu_ops']}, gpu_ops={plan_stats['gpu_ops']}"
                     )
-                del fp16_model, compressed
-                gc.collect()
+                stage_bytes_by_bucket[t_cap].append(size_b)
+                plan_stats["layer_start"] = l_lo
+                plan_stats["layer_end"] = l_hi
+                plan_stats["compile_s"] = round(compile_s, 3)
+                plan_stats["export_s"] = round(time.time() - t0, 3)
+                plan_stats["size_bytes"] = size_b
+                plan_stats["multifunction"] = True
+                report["buckets"][f"{stage_stem}_{fn_name}"] = plan_stats
+                print(
+                    f"[cohere_coreml] {stage_stem}.mlmodelc[{fn_name}]: "
+                    f"{plan_stats['ane_ops']}/{plan_stats['total_ops']} ANE ops, "
+                    f"{size_b / (1024 * 1024):.1f} MiB shared, compiled in {compile_s:.2f}s",
+                    flush=True,
+                )
+        else:
+            job_meta: list[tuple[str, int, int, int, float, Path]] = []
+            with ExitStack() as tmp_stack:
+                for t_cap in buckets:
+                    for s_idx, (l_lo, l_hi) in enumerate(stage_ranges):
+                        t0 = time.time()
+                        is_last = s_idx + 1 == len(stage_ranges)
+                        stem = f"encoder_t{t_cap}" if len(stage_ranges) == 1 else f"encoder_s{s_idx}_t{t_cap}"
+                        stage_fp16_ops = {
+                            op
+                            for op, (tier, _) in q4_plan_use.items()
+                            if tier is PrecisionTier.FP16 and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+                        }
+                        stage_q8_ops = {
+                            op
+                            for op, (tier, _) in q4_plan_use.items()
+                            if tier is PrecisionTier.Q8_CHANNEL and l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+                        }
+                        stage_pre_pal_ops = (
+                            {
+                                op
+                                for op in override_linear_ops
+                                if l_lo <= int(op.split("_", 1)[0][1:]) < l_hi
+                            }
+                            if override_linear_ops is not None
+                            else None
+                        )
+                        print(
+                            f"[cohere_coreml] Building {stem} L{l_lo}..L{l_hi - 1} "
+                            f"(T={t_cap}, FP16_ops={len(stage_fp16_ops)}, Q8_ops={len(stage_q8_ops)}, "
+                            f"GPTQ_W4_ops={len(stage_pre_pal_ops) if stage_pre_pal_ops else 0})...",
+                            flush=True,
+                        )
+                        fp16_model = build_stage_mil_program(
+                            weights,
+                            cfg,
+                            layer_start=l_lo,
+                            layer_end=l_hi,
+                            t_frames=t_cap,
+                            include_final_norm=is_last,
+                            include_attn_mask=True,
+                            single_output=True,
+                            override_linear_ops=override_linear_ops,
+                            override_biases=override_biases,
+                        )
+                        print(
+                            f"[cohere_coreml] Compressing {stem} (precision={precision}, T={t_cap})...",
+                            flush=True,
+                        )
+                        compressed = compress_cohere_encoder(
+                            fp16_model,
+                            cfg,
+                            precision,
+                            layer_start=l_lo,
+                            layer_end=l_hi,
+                            q8_protected_ops=stage_q8_ops,
+                            fp16_protected_ops=stage_fp16_ops,
+                            pre_palettized_ops=stage_pre_pal_ops,
+                        )
+                        tmp_s = tmp_stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cohere_{stem}_"))
+                        pkg_path = Path(tmp_s) / f"{stem}.mlpackage"
+                        compressed.save(str(pkg_path))
+                        dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
+                        if dst_mlmodelc.exists():
+                            shutil.rmtree(dst_mlmodelc)
+                        del fp16_model, compressed
+                        gc.collect()
+                        job_meta.append((stem, l_lo, l_hi, t_cap, t0, pkg_path))
+
+                def _compile_stage(pkg_p: Path) -> float:
+                    tc = time.time()
+                    subprocess.run(
+                        ["xcrun", "coremlcompiler", "compile", str(pkg_p), str(out_dir)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    return time.time() - tc
+
+                max_workers = max(1, min(len(job_meta), min((os.cpu_count() or 2) // 2, 3)))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    compile_times = list(pool.map(_compile_stage, [m[5] for m in job_meta]))
+
+            for (stem, l_lo, l_hi, t_cap, t0, _), compile_s in zip(job_meta, compile_times, strict=True):
+                dst_mlmodelc = out_dir / f"{stem}.mlmodelc"
+                plan_stats = inspect_compute_plan(dst_mlmodelc)
+                if not plan_stats["ane_ops"] or plan_stats["ane_ops"] != plan_stats["total_ops"]:
+                    raise RuntimeError(
+                        f"ANE offload gate FAILED on {stem}: cpu_ops={plan_stats['cpu_ops']}, "
+                        f"gpu_ops={plan_stats['gpu_ops']}, non_ane={plan_stats['non_ane_ops'][:5]}"
+                    )
+                size_b = sum(p.stat().st_size for p in dst_mlmodelc.rglob("*") if p.is_file())
+                stage_bytes_by_bucket[t_cap].append(size_b)
+                plan_stats["layer_start"] = l_lo
+                plan_stats["layer_end"] = l_hi
+                plan_stats["compile_s"] = round(compile_s, 3)
+                plan_stats["export_s"] = round(time.time() - t0, 3)
+                plan_stats["size_bytes"] = size_b
+                report["buckets"][stem] = plan_stats
+                print(
+                    f"[cohere_coreml] {stem}.mlmodelc: {plan_stats['ane_ops']}/{plan_stats['total_ops']} "
+                    f"ANE ops, {size_b / (1024 * 1024):.1f} MiB, compiled in {compile_s:.2f}s",
+                    flush=True,
+                )
+    finally:
+        weights.close()
 
     report["jetsam_budget"] = validate_bundle_jetsam_budget(
         cfg, precision=precision, cpu_head_bytes=cpu_head_bytes, stage_bytes_by_bucket=stage_bytes_by_bucket
     )
     (out_dir / "plan_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     write_cohere_bundle_manifest(out_dir, precision=precision)
-    verify_cohere_bundle_manifest(out_dir, expected_precision=precision)
+    if verify_manifest_sha256:
+        verify_cohere_bundle_manifest(out_dir, expected_precision=precision)
     return report
 
 
@@ -3454,6 +4026,12 @@ def main() -> None:
         help="Quantize decoder layer projections to block-64 Q4 (Matrix4, -39%% cpu_head size), keeping lm_head Q8",
     )
     ap.add_argument(
+        "--decoder-q4-policy",
+        choices=("none", "all", "keep_ffn_down_i8"),
+        default=None,
+        help="Decoder quantization policy: none (v2 I8), all (v3 Q4), or keep_ffn_down_i8 (v3_hybrid Q4 + ffn.down I8)",
+    )
+    ap.add_argument(
         "--gptq-w4",
         action="store_true",
         help="Opt-in Sigma_X-GPTQ W4 quantization for W4_LUT body ops using activation Hessian calibration",
@@ -3480,8 +4058,28 @@ def main() -> None:
     ap.add_argument(
         "--gptq-block-cols",
         type=int,
-        default=128,
+        default=64,
         help="Column block size for --gptq-w4 Cholesky error compensation",
+    )
+    ap.add_argument(
+        "--no-gptq-oas-shrink",
+        action="store_true",
+        help="Disable Centered-OAS covariance shrinkage in --gptq-w4",
+    )
+    ap.add_argument(
+        "--no-gptq-jlens",
+        action="store_true",
+        help="Disable J-Lens Fisher row/frame weighting in --gptq-w4",
+    )
+    ap.add_argument(
+        "--gptq-wk-obc",
+        action="store_true",
+        help="Run full OBC Cholesky compensation on K projection in split QKV --gptq-w4",
+    )
+    ap.add_argument(
+        "--gptq-wk-use-col-weights",
+        action="store_true",
+        help="Weight K-projection LUT clustering by Hessian diagonal in split QKV --gptq-w4",
     )
     ap.add_argument(
         "--no-gptq-split-qkv",
@@ -3589,9 +4187,14 @@ def main() -> None:
         gptq_bias_correction=args.gptq_bias_correction,
         gptq_compute_rtn_baseline=not args.gptq_skip_rtn_diag,
         gptq_multi_condition=not args.no_gptq_multi_condition,
+        gptq_oas_shrink=not args.no_gptq_oas_shrink,
+        gptq_jlens=not args.no_gptq_jlens,
         gptq_split_qkv_fisher=not args.no_gptq_split_qkv,
+        gptq_wk_obc=args.gptq_wk_obc,
+        gptq_wk_use_col_weights=args.gptq_wk_use_col_weights,
         gptq_gptaq_alpha=args.gptq_gptaq_alpha,
         decoder_q4=args.decoder_q4,
+        decoder_q4_policy=args.decoder_q4_policy,
         multifunction=args.multifunction,
         allow_missing_fp8_scales=args.allow_missing_fp8_scales,
     )

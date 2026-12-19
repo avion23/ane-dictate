@@ -382,3 +382,99 @@ def test_greedy_d2_constant_plateau_preserves_monotonic_bins() -> None:
     # Plateau value 0.3 must be accurately represented in every group's LUT.
     for g in range(4):
         assert float(np.min(np.abs(c_f32[g] - 0.3))) < 1e-2
+
+
+def test_oas_direct_covariance_avoids_sink_cancellation_and_unified_block_default() -> None:
+    import inspect
+
+    from ane_weights.cohere.healing import solve_block_gptq_w4, solve_moment_gptq_w4
+    from ane_weights.gptq import oas_uncentered_moment
+
+    assert inspect.signature(gptq_quantize_matrix).parameters["blocksize"].default == 64
+    assert inspect.signature(solve_moment_gptq_w4).parameters["block_cols"].default == 64
+    assert inspect.signature(solve_block_gptq_w4).parameters["block_cols"].default == 64
+
+    # mu_0 = 1e6 -> mu_0^2 = 1e12, while true variance is 1.0 (subtractive S - mu*mu^T loses ~40 bits of precision).
+    d = 16
+    rng = np.random.default_rng(101)
+    cov_true = np.eye(d, dtype=np.float64)
+    z = rng.standard_normal((d, d))
+    cov_true = cov_true + 0.05 * (z @ z.T)
+    mu = np.zeros(d, dtype=np.float64)
+    mu[0] = 1e6
+    mu[1] = 1e4
+    s_lossy = cov_true + np.outer(mu, mu)
+
+    s_direct = oas_uncentered_moment(s_lossy, mu, n_eff=32.0, covariance=cov_true, base_ridge=0.0, min_shrink=0.04)
+    # Compare exact shift invariance: s_direct - np.outer(mu, mu) == s_zero_mu on off-sink channels.
+    s_zero_mu = oas_uncentered_moment(cov_true, np.zeros(d), n_eff=32.0, base_ridge=0.0, min_shrink=0.04)
+    np.testing.assert_allclose(s_direct[2:, 2:], s_zero_mu[2:, 2:], rtol=1e-12, atol=1e-12)
+    # Confirm mu^2 diagonal on sink channel is preserved to float64 rounding, never negative variance.
+    assert s_direct[0, 0] > mu[0] ** 2
+    with pytest.raises(ValueError, match="covariance"):
+        oas_uncentered_moment(s_lossy, mu, n_eff=32.0, covariance=np.eye(d - 1))
+
+
+def test_q4_full_hessian_lut_refit_monotonic_and_improves_correlated_mse() -> None:
+    from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
+
+    rng = np.random.default_rng(20261219)
+    out_c, in_c = 64, 128
+    w = rng.normal(0.0, 0.12, size=(out_c, in_c)).astype(np.float32)
+    z = rng.normal(size=(160, 8))
+    basis = rng.normal(0.0, 0.6, size=(8, in_c))
+    x = z @ basis + 2.0 + 0.05 * rng.normal(size=(160, in_c))
+    h = (2.0 * (x.T @ x)) / float(x.shape[0])
+
+    q_out = gptq_quantize_matrix(w, h, "q4", damp_frac=0.01, blocksize=64, group_size=32, n_centroids=16)
+    q_f16 = q_out.astype(np.float16)
+    for g in range(out_c // 32):
+        assert np.unique(q_f16[g * 32 : (g + 1) * 32]).size <= 16
+
+    h_diag = np.diag(h)
+    col_imp = np.maximum(h_diag / np.max(h_diag), 1e-12)
+    c_init = batched_greedy_d2_kmeans_1d_fp16(
+        w.astype(np.float64).reshape(out_c // 32, 32, in_c), col_imp, n_centroids=16
+    )
+    q_rtn = _quantize_groups_to_sorted_lut(w.astype(np.float64), c_init, 32).astype(np.float16).astype(np.float64)
+    d_q = w.astype(np.float64) - q_out.astype(np.float64)
+    d_r = w.astype(np.float64) - q_rtn
+    for g in range(out_c // 32):
+        sl = slice(g * 32, (g + 1) * 32)
+        lg = float(np.sum((d_q[sl] @ h) * d_q[sl]))
+        lr = float(np.sum((d_r[sl] @ h) * d_r[sl]))
+        assert lg <= lr + 1e-12 * max(lr, 1.0)
+    assert float(np.sum((d_q @ h) * d_q)) < float(np.sum((d_r @ h) * d_r))
+
+
+def test_searchsorted_2d_left_branchless_matches_numpy_exact() -> None:
+    from ane_weights.gptq import _searchsorted_2d_left, batched_greedy_d2_kmeans_1d_fp16
+
+    rng = np.random.default_rng(20261220)
+    for b_len in (0, 1, 2, 3, 4, 5, 6, 15, 16, 17, 319, 320, 321):
+        b_v = np.sort(rng.normal(size=(7, b_len)), axis=1)
+        if b_len >= 4:
+            # Inject constant plateaus and duplicate boundary values.
+            b_v[:, 1:3] = b_v[:, 1:2]
+            b_v[:, -2:] = b_v[:, -2:-1]
+        q = rng.normal(size=(7, max(4, b_len // 2 + 3)))
+        if b_len > 0:
+            q[:, 0] = b_v[:, 0] - 1.0
+            q[:, 1] = b_v[:, 0]
+            q[:, 2] = b_v[:, -1]
+            q[:, 3] = b_v[:, -1] + 1.0
+        got = _searchsorted_2d_left(b_v, q)
+        ref = np.stack([np.searchsorted(b_v[g], q[g], side="left") for g in range(b_v.shape[0])], axis=0)
+        assert np.array_equal(got, ref), f"mismatch at b_len={b_len}"
+
+    # Verify incremental j update handles duplicate centroids identically to broadcast sum.
+    vals = np.zeros((3, 32, 64), dtype=np.float32)
+    vals[0, :, :32] = -0.5
+    vals[0, :, 32:] = 0.5
+    vals[1] = rng.normal(0.0, 0.05, size=(32, 64)).astype(np.float32)
+    vals[2] = rng.normal(0.0, 1.0, size=(32, 64)).astype(np.float32)
+    cw = rng.uniform(0.1, 2.0, size=64)
+    cents = batched_greedy_d2_kmeans_1d_fp16(vals, cw, n_centroids=16)
+    assert cents.shape == (3, 16)
+    assert np.all(np.isfinite(cents))
+    assert np.all(cents[:, 1:] >= cents[:, :-1])

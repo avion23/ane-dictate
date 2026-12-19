@@ -4,13 +4,16 @@
 #include "core/types.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <pthread.h>
 #include <sstream>
@@ -46,6 +49,74 @@ static_assert(should_enable_ios_small_bucket(true, true, kIosDualBucketMinAvailB
 static_assert(!should_enable_ios_small_bucket(true, true, kIosDualBucketMinAvailBytes - 1));
 static_assert(!should_enable_ios_small_bucket(true, false, 4ULL << 30));
 static_assert(!should_enable_ios_small_bucket(false, true, 4ULL << 30));
+
+struct E5CacheCounts {
+    size_t e5_bundles = 0;
+    size_t milhash_dirs = 0;
+};
+
+constexpr bool is_coherent_warm_cache(const E5CacheCounts &c, size_t min_entries) noexcept {
+    return c.e5_bundles >= min_entries && c.milhash_dirs >= min_entries && c.e5_bundles >= c.milhash_dirs;
+}
+
+// During a cold t112 load (!large_e5_warm), only load t32 synchronously if t32 itself is already warm
+// (matching warm stamp AND coherent E5 cache covering t112 + t32); otherwise skip t32 on the critical path.
+constexpr bool should_load_ios_small_bucket_on_cold_start(bool load_small_enabled, bool had_small_stamp,
+                                                          const E5CacheCounts &c,
+                                                          size_t min_dual_entries) noexcept {
+    return load_small_enabled && had_small_stamp && is_coherent_warm_cache(c, min_dual_entries);
+}
+
+static_assert(should_load_ios_small_bucket_on_cold_start(true, true, E5CacheCounts{6, 6}, 6));
+static_assert(!should_load_ios_small_bucket_on_cold_start(true, false, E5CacheCounts{6, 6}, 6));
+static_assert(!should_load_ios_small_bucket_on_cold_start(true, true, E5CacheCounts{3, 3}, 6));
+static_assert(!should_load_ios_small_bucket_on_cold_start(false, true, E5CacheCounts{6, 6}, 6));
+
+// During a cold load, overlap vocab + cpu_head + LaneTeam behind the final stage s_{K-1} only when available
+// memory has >= 512 MiB headroom (keeping low-RAM appex workers strictly serialized).
+constexpr bool should_overlap_head_on_cold_final_stage(bool large_e5_warm, size_t stage_count,
+                                                       uint64_t avail_bytes) noexcept {
+    return !large_e5_warm && stage_count > 0 && avail_bytes >= kIosDualBucketMinAvailBytes;
+}
+
+static_assert(should_overlap_head_on_cold_final_stage(false, 3, kIosDualBucketMinAvailBytes));
+static_assert(should_overlap_head_on_cold_final_stage(false, 1, kIosDualBucketMinAvailBytes));
+static_assert(!should_overlap_head_on_cold_final_stage(false, 3, kIosDualBucketMinAvailBytes - 1));
+static_assert(!should_overlap_head_on_cold_final_stage(true, 3, 4ULL << 30));
+static_assert(!should_overlap_head_on_cold_final_stage(false, 0, 4ULL << 30));
+
+// Issues non-blocking kernel read-ahead (Darwin F_RDADVISE) for a single regular file. Fails soft on missing
+// files, directories, special files, or unsupported filesystems.
+inline bool advise_file_readahead(const std::filesystem::path &path) noexcept {
+#if defined(F_RDADVISE)
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    bool ok = false;
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        constexpr uint64_t kMaxChunk = static_cast<uint64_t>(std::numeric_limits<int>::max());
+        struct radvisory ra {};
+        ra.ra_offset = 0;
+        ra.ra_count = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(st.st_size), kMaxChunk));
+        ok = (::fcntl(fd, F_RDADVISE, &ra) == 0);
+    }
+    ::close(fd);
+    return ok;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+inline size_t advise_stage_readahead(const std::filesystem::path &stage_dir) noexcept {
+    size_t advised = 0;
+    if (advise_file_readahead(stage_dir / "model.mil"))
+        ++advised;
+    if (advise_file_readahead(stage_dir / "weights" / "weight.bin"))
+        ++advised;
+    return advised;
+}
 
 constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
     uint64_t h = 14695981039346656037ULL;
@@ -150,39 +221,68 @@ constexpr bool is_complete_e5_sub_bundle(const E5SubBundleInspection &info) noex
     return !info.has_analytics && info.has_e5 && (!info.saw_main_ane_dir || info.has_anehash);
 }
 
-inline std::string read_trimmed_milhash_target(const std::filesystem::path &milhash_file) {
+// Lightweight completeness predicate skipping stat/mtime and unused byte summation (early-exits on analytics.mil).
+inline bool has_complete_e5_sub_bundle(const std::filesystem::path &sub_bundle) {
     namespace fs = std::filesystem;
-    std::error_code st_ec;
-    if (!fs::is_regular_file(milhash_file, st_ec) || st_ec)
-        return {};
-    const uintmax_t fsz = fs::file_size(milhash_file, st_ec);
-    if (st_ec || fsz < 32 || fsz > 256)
-        return {};
-    std::ifstream in(milhash_file, std::ios::binary);
-    if (!in)
-        return {};
-    std::string target(static_cast<size_t>(fsz), '\0');
-    in.read(target.data(), static_cast<std::streamsize>(target.size()));
-    if (in.gcount() <= 0)
-        return {};
-    target.resize(static_cast<size_t>(in.gcount()));
-    size_t lo = 0;
-    while (lo < target.size() && is_ascii_ws(target[lo]))
-        ++lo;
-    size_t hi = target.size();
-    while (hi > lo && is_ascii_ws(target[hi - 1]))
-        --hi;
-    std::string out = target.substr(lo, hi - lo);
-    return is_valid_milhash_token(out) ? out : std::string{};
+    bool has_e5 = false;
+    bool has_anehash = false;
+    bool saw_main_ane_dir = false;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(sub_bundle, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string fname = it->path().filename().string();
+        if (it->is_directory(ec)) {
+            if (fname == "main_ane")
+                saw_main_ane_dir = true;
+            continue;
+        }
+        if (!it->is_regular_file(ec))
+            continue;
+        if (fname == "analytics.mil")
+            return false;
+        if (!has_anehash && fname == "model.anehash") {
+            std::error_code sz_ec;
+            const uintmax_t fsz = it->file_size(sz_ec);
+            if (!sz_ec && fsz != static_cast<uintmax_t>(-1) && fsz > 0)
+                has_anehash = true;
+        } else if (!has_e5 && it->path().extension() == ".e5") {
+            std::error_code sz_ec;
+            const uintmax_t fsz = it->file_size(sz_ec);
+            if (!sz_ec && fsz != static_cast<uintmax_t>(-1) && fsz > 0)
+                has_e5 = true;
+        }
+    }
+    return has_e5 && (!saw_main_ane_dir || has_anehash);
 }
 
-struct E5CacheCounts {
-    size_t e5_bundles = 0;
-    size_t milhash_dirs = 0;
-};
-
-constexpr bool is_coherent_warm_cache(const E5CacheCounts &c, size_t min_entries) noexcept {
-    return c.e5_bundles >= min_entries && c.milhash_dirs >= min_entries && c.e5_bundles >= c.milhash_dirs;
+inline std::string read_trimmed_milhash_target(const std::filesystem::path &milhash_file) {
+    const int fd = ::open(milhash_file.c_str(), O_RDONLY);
+    if (fd < 0)
+        return {};
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32 || st.st_size > 256) {
+        ::close(fd);
+        return {};
+    }
+    char buf[256];
+    const size_t want = static_cast<size_t>(st.st_size);
+    size_t got = 0;
+    while (got < want) {
+        const ssize_t n = ::read(fd, buf + got, want - got);
+        if (n <= 0)
+            break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    if (got == 0)
+        return {};
+    size_t lo = 0;
+    while (lo < got && is_ascii_ws(buf[lo]))
+        ++lo;
+    size_t hi = got;
+    while (hi > lo && is_ascii_ws(buf[hi - 1]))
+        --hi;
+    const std::string_view sv(buf + lo, hi - lo);
+    return is_valid_milhash_token(sv) ? std::string(sv) : std::string{};
 }
 
 constexpr uint64_t kIosParallelWarmMinAvailBytes = 1024ULL << 20;
@@ -217,7 +317,7 @@ inline E5CacheCounts count_e5_cache_entries(const std::filesystem::path &os_dir)
             saw_sub_bundle = true;
             if (is_compiler_tmp_bundle_name(sub_it->path().filename().string()))
                 continue;
-            if (is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sub_it->path()))) {
+            if (has_complete_e5_sub_bundle(sub_it->path())) {
                 dir_has_e5 = true;
                 break;
             }
@@ -515,11 +615,11 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
                 if (!sit->is_directory(sdir_ec) || sit->path().extension() != ".bundle")
                     continue;
                 vault_has_bundle = true;
-                if (!is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sit->path())))
+                if (!has_complete_e5_sub_bundle(sit->path()))
                     continue;
                 const fs::path dst_sub = os_dir / hname / sit->path().filename();
                 std::error_code dst_ec;
-                if (!fs::is_directory(dst_sub, dst_ec) || !is_complete_e5_sub_bundle(inspect_e5_sub_bundle(dst_sub))) {
+                if (!fs::is_directory(dst_sub, dst_ec) || !has_complete_e5_sub_bundle(dst_sub)) {
                     if (atomic_copy_dir_tree(sit->path(), dst_sub))
                         copy_path_mtime(hit->path(), os_dir / hname);
                 }
@@ -580,7 +680,7 @@ inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, cons
             copied_bundle = true;
             const fs::path vault_sub = vault_os / hname / sname;
             std::error_code vsub_ec;
-            if (fs::is_directory(vault_sub, vsub_ec) && is_complete_e5_sub_bundle(inspect_e5_sub_bundle(vault_sub)))
+            if (fs::is_directory(vault_sub, vsub_ec) && has_complete_e5_sub_bundle(vault_sub))
                 continue;
             if (atomic_copy_dir_tree(sub_it->path(), vault_sub))
                 copy_path_mtime(it->path(), vault_os / hname);
@@ -793,6 +893,26 @@ constexpr bool did_stage_fall_back_to_cpu(size_t before_e5, size_t after_e5, uin
     return before_fp > 0 && loaded_fp > before_fp + kCpuFallbackFootprintDeltaBytes;
 }
 
+// Chain-level CPU fallback check comparing E5 counts once before stage 0 vs after stage K-1 (eliminating
+// redundant per-stage directory walks). Flags fallback if zero .e5 bundles exist, if any single stage jumped
+// > 320 MiB without every stage producing a new .e5 bundle, or if cumulative footprint jumped without any new .e5.
+constexpr bool did_chain_fall_back_to_cpu(size_t initial_e5, size_t final_e5, size_t stage_count, uint64_t initial_fp,
+                                          uint64_t final_fp, bool any_stage_fp_jump) noexcept {
+    if (final_e5 == 0)
+        return true;
+    if (any_stage_fp_jump && (final_e5 < initial_e5 || (final_e5 - initial_e5) < stage_count))
+        return true;
+    return did_stage_fall_back_to_cpu(initial_e5, final_e5, initial_fp, final_fp);
+}
+
+static_assert(did_chain_fall_back_to_cpu(0, 0, 3, 100ULL << 20, 110ULL << 20, false));
+static_assert(did_chain_fall_back_to_cpu(0, 2, 3, 100ULL << 20, 900ULL << 20, true));
+static_assert(!did_chain_fall_back_to_cpu(0, 3, 3, 100ULL << 20, 900ULL << 20, true));
+static_assert(!did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 160ULL << 20, false));
+static_assert(did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 500ULL << 20, false));
+static_assert(!did_chain_fall_back_to_cpu(3, 6, 3, 100ULL << 20, 900ULL << 20, true));
+static_assert(did_chain_fall_back_to_cpu(5, 3, 3, 100ULL << 20, 500ULL << 20, true));
+
 inline uint64_t required_cold_e5_storage_bytes(const std::vector<std::filesystem::path> &stage_paths) {
     namespace fs = std::filesystem;
     std::vector<uint64_t> weight_sizes;
@@ -823,6 +943,147 @@ inline void verify_cold_e5_storage_or_throw(const std::vector<std::filesystem::p
             " MB needed after iOS cleared its cache). Free ~1 GB in iOS Settings > General > iPhone Storage, then tap "
             "Retry.");
     }
+}
+
+inline constexpr std::string_view kVaultLeaseFileName = ".e5vault.lock";
+
+// Advisory POSIX flock(2) file lease serializing vault/E5BundleCache restore, async post-load snapshot, and
+// self-healing purge across concurrent GCD tasks and extensions without process-local mutexes or globals.
+class VaultFileLease {
+    int fd_ = -1;
+
+  public:
+    explicit VaultFileLease(const std::filesystem::path &lock_dir) noexcept {
+        if (lock_dir.empty())
+            return;
+        std::error_code ec;
+        std::filesystem::create_directories(lock_dir, ec);
+        if (ec)
+            return;
+        const std::filesystem::path lock_file = lock_dir / std::string(kVaultLeaseFileName);
+        fd_ = ::open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ < 0)
+            return;
+        while (::flock(fd_, LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                (void)::close(fd_);
+                fd_ = -1;
+                break;
+            }
+        }
+    }
+    ~VaultFileLease() noexcept {
+        if (fd_ >= 0) {
+            (void)::flock(fd_, LOCK_UN);
+            (void)::close(fd_);
+        }
+    }
+    bool acquired() const noexcept { return fd_ >= 0; }
+    VaultFileLease(const VaultFileLease &) = delete;
+    VaultFileLease &operator=(const VaultFileLease &) = delete;
+};
+
+// Atomically snapshots os_dir -> vault_root/os_ver under VaultFileLease only if expected_stamp_file still matches
+// expected_stamp_fp (preventing a queued async post-load snapshot from resurrecting artifacts after a self-heal purge).
+inline bool snapshot_e5_cache_to_vault_if_stamped(const std::filesystem::path &os_dir,
+                                                  const std::filesystem::path &vault_root, std::string_view os_ver,
+                                                  const std::filesystem::path &expected_stamp_file,
+                                                  std::string_view expected_stamp_fp,
+                                                  size_t max_e5_entries = kDefaultMaxE5Entries) {
+    if (os_dir.empty() || vault_root.empty() || os_ver.empty())
+        return false;
+    VaultFileLease lease(vault_root);
+    if (!expected_stamp_file.empty() && !has_warm_stamp(expected_stamp_file, expected_stamp_fp))
+        return false;
+    snapshot_e5_cache_to_vault(os_dir, vault_root / std::string(os_ver), max_e5_entries);
+    return true;
+}
+
+inline bool is_e5_vault_metadata_file_name(std::string_view name) noexcept {
+    return starts_with(name, "ane-dictate-e5rt-warm-") || starts_with(name, "ane-dictate-plan-");
+}
+
+// Returns true iff prior compiled E5BundleCache entries, e5vault descriptors, warm stamps, or plan caches exist on
+// disk (gating at-most-once self-healing cold retry so genuinely empty cold installs never double-fail on bad inputs).
+inline bool has_any_e5_cache_or_vault_artifacts(const std::filesystem::path &os_dir,
+                                                const std::filesystem::path &vault_root = {},
+                                                std::string_view os_ver = {}) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!os_dir.empty() && fs::is_directory(os_dir, ec)) {
+        for (fs::directory_iterator it(os_dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (!starts_with(name, ".") || is_compiler_tmp_bundle_name(name))
+                return true;
+        }
+    }
+    if (!vault_root.empty() && fs::is_directory(vault_root, ec)) {
+        if (!os_ver.empty()) {
+            const fs::path vault_os = vault_root / std::string(os_ver);
+            std::error_code vos_ec;
+            if (fs::is_directory(vault_os, vos_ec)) {
+                for (fs::directory_iterator vit(vault_os, vos_ec), vend; !vos_ec && vit != vend; vit.increment(vos_ec)) {
+                    if (!starts_with(vit->path().filename().string(), "."))
+                        return true;
+                }
+            }
+        }
+        std::error_code rit_ec;
+        for (fs::directory_iterator rit(vault_root, rit_ec), rend; !rit_ec && rit != rend; rit.increment(rit_ec)) {
+            std::error_code dir_ec;
+            const std::string name = rit->path().filename().string();
+            if (!rit->is_directory(dir_ec) && is_e5_vault_metadata_file_name(name))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Purges corrupted E5BundleCache children (without unlinking os_dir itself while CoreML holds its directory fd),
+// e5vault OS directories, and all ane-dictate-e5rt-warm-*.stamp / ane-dictate-plan-*.cache files in vault_root.
+inline size_t purge_e5_cache_vault_and_stamps(const std::filesystem::path &os_dir,
+                                              const std::filesystem::path &vault_root = {},
+                                              std::string_view os_ver = {}) {
+    namespace fs = std::filesystem;
+    size_t removed = 0;
+    std::error_code ec;
+    if (!os_dir.empty() && fs::is_directory(os_dir, ec)) {
+        for (fs::directory_iterator child_it(os_dir, ec), child_end; !ec && child_it != child_end;
+             child_it.increment(ec)) {
+            if (child_it->path().filename().string() == kVaultLeaseFileName)
+                continue;
+            std::error_code rm_ec;
+            const uintmax_t n = fs::remove_all(child_it->path(), rm_ec);
+            if (!rm_ec && n != static_cast<uintmax_t>(-1))
+                removed += static_cast<size_t>(n);
+        }
+    }
+    if (!vault_root.empty() && fs::is_directory(vault_root, ec)) {
+        if (!os_ver.empty()) {
+            std::error_code rm_ec;
+            const uintmax_t n = fs::remove_all(vault_root / std::string(os_ver), rm_ec);
+            if (!rm_ec && n != static_cast<uintmax_t>(-1))
+                removed += static_cast<size_t>(n);
+        }
+        std::error_code rit_ec;
+        for (fs::directory_iterator rit(vault_root, rit_ec), rend; !rit_ec && rit != rend; rit.increment(rit_ec)) {
+            std::error_code dir_ec;
+            const std::string name = rit->path().filename().string();
+            if (rit->is_directory(dir_ec)) {
+                if (!starts_with(name, ".") && (os_ver.empty() || name != os_ver)) {
+                    std::error_code rm_ec;
+                    const uintmax_t n = fs::remove_all(rit->path(), rm_ec);
+                    if (!rm_ec && n != static_cast<uintmax_t>(-1))
+                        removed += static_cast<size_t>(n);
+                }
+            } else if (is_e5_vault_metadata_file_name(name)) {
+                std::error_code rm_ec;
+                if (fs::remove(rit->path(), rm_ec) && !rm_ec)
+                    ++removed;
+            }
+        }
+    }
+    return removed;
 }
 
 inline std::string vault_dir_name_for_bundle(std::string_view bundle_id, bool is_appex) {

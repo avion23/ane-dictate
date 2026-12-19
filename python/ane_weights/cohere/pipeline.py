@@ -52,14 +52,17 @@ from ane_weights.cohere.spec import (
     PW2_DOWN_GAUGE,
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
+    DecoderQ4Policy,
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
     build_encoder_q4_protection_plan,
     cohere_ane_residual_scale,
+    cpu_head_schema_for_policy,
+    decoder_q4_policy_for_schema,
     estimate_bundle_footprint_bytes,
-    expected_cpu_head_v2_keys,
-    expected_cpu_head_v3_keys,
+    expected_cpu_head_keys_for_policy,
     plan_runtime_ane_stages,
+    resolve_decoder_q4_policy,
     resolve_encoder_op_fp8_scales,
     validate_bundle_jetsam_budget,
     validate_control_token_vitality,
@@ -407,15 +410,13 @@ def _audit_cohere_cpu_head_v2(
         raise ValueError(f"{head_path}: missing CPU head metadata")
 
     schema_version = meta.get("schema_version")
-    if schema_version not in ("cohere_cpu_head_v2", "cohere_cpu_head_v3"):
-        raise ValueError(
-            f"{head_path}: expected schema_version in ('cohere_cpu_head_v2', 'cohere_cpu_head_v3'), "
-            f"got {schema_version!r}"
-        )
-    is_v3 = schema_version == "cohere_cpu_head_v3"
+    try:
+        dec_policy = decoder_q4_policy_for_schema(str(schema_version))
+    except ValueError as exc:
+        raise ValueError(f"{head_path}: {exc}") from exc
     if meta.get("model_family") != "cohere_asr_v2":
         raise ValueError(f"{head_path}: expected model_family='cohere_asr_v2', got {meta.get('model_family')!r}")
-    expected_qfmt = "matrix4_b64_layers_matrix8_lm_head" if is_v3 else "matrix8_i8_f32"
+    _, expected_qfmt = cpu_head_schema_for_policy(dec_policy)
     if meta.get("quant_format") != expected_qfmt:
         raise ValueError(
             f"{head_path}: expected quant_format={expected_qfmt!r}, got {meta.get('quant_format')!r}"
@@ -428,7 +429,7 @@ def _audit_cohere_cpu_head_v2(
         )
 
     actual_keys = frozenset(k for k in header if k != "__metadata__")
-    expected_keys = expected_cpu_head_v3_keys(cfg) if is_v3 else expected_cpu_head_v2_keys(cfg)
+    expected_keys = expected_cpu_head_keys_for_policy(cfg, dec_policy)
     if actual_keys != expected_keys:
         extra = sorted(actual_keys - expected_keys)
         missing = sorted(expected_keys - actual_keys)
@@ -456,7 +457,10 @@ def _audit_cohere_cpu_head_v2(
         **{f"{site}.{key}": (cfg.dec_head_dim,) for site in ("self", "cross") for key in ("qn", "kn")},
     }
     for site, (rows, cols) in layer_dims.items():
-        if is_v3:
+        use_q4_site = dec_policy is DecoderQ4Policy.ALL or (
+            dec_policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and site != "ffn.down"
+        )
+        if use_q4_site:
             decoder_shapes[f"{site}.q4"] = (rows, cols // 2)
             decoder_shapes[f"{site}.s4"] = (rows, cols // 64)
         else:
@@ -546,100 +550,111 @@ def _audit_cohere_cpu_head_v2(
                 if not ok:
                     raise ValueError(f"{head_path}: non-finite F16 values in {key}")
 
-        def read_tensor(name: str, np_dtype: str) -> np.ndarray:
+        def read_tensor_view(name: str, np_dtype: str) -> np.ndarray:
             info = header[name]
             s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
             shape = tuple(int(d) for d in info["shape"])
-            return np.array(
-                np.frombuffer(mm, dtype=np_dtype, count=(e - s) // np.dtype(np_dtype).itemsize, offset=data_offset + s)
-                .reshape(shape),
-                copy=True,
-            )
+            return np.frombuffer(
+                mm, dtype=np_dtype, count=(e - s) // np.dtype(np_dtype).itemsize, offset=data_offset + s
+            ).reshape(shape)
 
-        special_ids = read_tensor("dec.embed_special.ids", "<u2")
-        special_vecs = read_tensor("dec.embed_special.vecs", "<f4")
-        lm_q = read_tensor("dec.lm_head.q", "<i1")
-        lm_scale = read_tensor("dec.lm_head.scale", "<f4")
+        special_ids: np.ndarray | None = None
+        special_vecs: np.ndarray | None = None
+        lm_q: np.ndarray | None = None
+        lm_scale: np.ndarray | None = None
+        try:
+            special_ids = read_tensor_view("dec.embed_special.ids", "<u2")
+            special_vecs = read_tensor_view("dec.embed_special.vecs", "<f4")
+            lm_q = read_tensor_view("dec.lm_head.q", "<i1")
+            lm_scale = read_tensor_view("dec.lm_head.scale", "<f4")
 
-        for base in sorted(matrix8_bases):
-            if base == "dec.lm_head":
-                mq, ms = lm_q, lm_scale
-            else:
-                q_info = header[base + ".q"]
-                s_info = header[base + ".scale"]
-                qs, qe = int(q_info["data_offsets"][0]), int(q_info["data_offsets"][1])
-                ss, se = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
-                mq = np.frombuffer(mm, dtype="<i1", count=(qe - qs), offset=data_offset + qs).reshape(
-                    tuple(int(d) for d in q_info["shape"])
+            for base in sorted(matrix8_bases):
+                if base == "dec.lm_head":
+                    mq, ms = lm_q, lm_scale
+                else:
+                    q_info = header[base + ".q"]
+                    s_info = header[base + ".scale"]
+                    qs, qe = int(q_info["data_offsets"][0]), int(q_info["data_offsets"][1])
+                    ss, se = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
+                    mq = np.frombuffer(mm, dtype="<i1", count=(qe - qs), offset=data_offset + qs).reshape(
+                        tuple(int(d) for d in q_info["shape"])
+                    )
+                    ms = np.frombuffer(mm, dtype="<f4", count=(se - ss) // 4, offset=data_offset + ss).reshape(
+                        tuple(int(d) for d in s_info["shape"])
+                    )
+                err_msg: str | None = None
+                if np.any(ms < 0.0):
+                    err_msg = f"{head_path}: Matrix8 {base}.scale contains negative scale ({float(np.min(ms)):.6g})"
+                elif np.any(mq == -128):
+                    err_msg = f"{head_path}: Matrix8 {base}.q contains forbidden int8 code -128"
+                else:
+                    zero_rows = ms == 0.0
+                    if np.any(zero_rows) and np.any(mq[zero_rows] != 0):
+                        err_msg = f"{head_path}: Matrix8 {base}.q has non-zero codes in zero-scale row(s)"
+                del mq, ms
+                if err_msg is not None:
+                    raise ValueError(err_msg)
+
+            for base in sorted(matrix4_bases):
+                q4_info = header[base + ".q4"]
+                s4_info = header[base + ".s4"]
+                qs, qe = int(q4_info["data_offsets"][0]), int(q4_info["data_offsets"][1])
+                ss, se = int(s4_info["data_offsets"][0]), int(s4_info["data_offsets"][1])
+                q4_shape = tuple(int(d) for d in q4_info["shape"])
+                s4_shape = tuple(int(d) for d in s4_info["shape"])
+                mq4 = np.frombuffer(mm, dtype=np.uint8, count=(qe - qs), offset=data_offset + qs).reshape(
+                    q4_shape[0], s4_shape[1], 32
                 )
-                ms = np.frombuffer(mm, dtype="<f4", count=(se - ss) // 4, offset=data_offset + ss).reshape(
-                    tuple(int(d) for d in s_info["shape"])
+                ms4 = np.frombuffer(mm, dtype="<f2", count=(se - ss) // 2, offset=data_offset + ss).reshape(s4_shape)
+                err_msg4: str | None = None
+                if np.any(ms4 < 0.0):
+                    err_msg4 = f"{head_path}: Matrix4 {base}.s4 contains negative scale ({float(np.min(ms4)):.6g})"
+                elif np.any((mq4 & np.uint8(0x0F)) == 0) or np.any((mq4 >> np.uint8(4)) == 0):
+                    err_msg4 = f"{head_path}: Matrix4 {base}.q4 contains forbidden nibble 0 (signed -8)"
+                else:
+                    zero_blks = ms4 == 0.0
+                    if np.any(zero_blks) and np.any(mq4[zero_blks] != np.uint8(0x88)):
+                        err_msg4 = f"{head_path}: Matrix4 {base}.q4 has non-zero codes in zero-scale block(s)"
+                del mq4, ms4
+                if err_msg4 is not None:
+                    raise ValueError(err_msg4)
+
+            if np.any(special_ids >= cfg.dec_vocab):
+                raise ValueError(f"{head_path}: dec.embed_special.ids contains out-of-range id >= {cfg.dec_vocab}")
+            if np.any(special_ids[1:] <= special_ids[:-1]):
+                raise ValueError(f"{head_path}: dec.embed_special.ids must be strictly increasing")
+            special_id_set = {int(i) for i in special_ids.tolist()}
+            required_override_ids = {
+                tok: int(control_ids[tok]) for tok in COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS if tok in control_ids
+            }
+            missing_overrides = sorted(tok for tok, tid in required_override_ids.items() if tid not in special_id_set)
+            if missing_overrides:
+                raise ValueError(
+                    f"{head_path}: dec.embed_special.ids missing required control tokens: {missing_overrides}"
                 )
-            err_msg: str | None = None
-            if np.any(ms < 0.0):
-                err_msg = f"{head_path}: Matrix8 {base}.scale contains negative scale ({float(np.min(ms)):.6g})"
-            elif np.any(mq == -128):
-                err_msg = f"{head_path}: Matrix8 {base}.q contains forbidden int8 code -128"
-            else:
-                zero_rows = ms == 0.0
-                if np.any(zero_rows) and np.any(mq[zero_rows] != 0):
-                    err_msg = f"{head_path}: Matrix8 {base}.q has non-zero codes in zero-scale row(s)"
-            del mq, ms
-            if err_msg is not None:
-                raise ValueError(err_msg)
 
-        for base in sorted(matrix4_bases):
-            q4_info = header[base + ".q4"]
-            s4_info = header[base + ".s4"]
-            qs, qe = int(q4_info["data_offsets"][0]), int(q4_info["data_offsets"][1])
-            ss, se = int(s4_info["data_offsets"][0]), int(s4_info["data_offsets"][1])
-            q4_shape = tuple(int(d) for d in q4_info["shape"])
-            s4_shape = tuple(int(d) for d in s4_info["shape"])
-            mq4 = np.frombuffer(mm, dtype=np.uint8, count=(qe - qs), offset=data_offset + qs).reshape(
-                q4_shape[0], s4_shape[1], 32
-            )
-            ms4 = np.frombuffer(mm, dtype="<f2", count=(se - ss) // 2, offset=data_offset + ss).reshape(s4_shape)
-            err_msg4: str | None = None
-            if np.any(ms4 < 0.0):
-                err_msg4 = f"{head_path}: Matrix4 {base}.s4 contains negative scale ({float(np.min(ms4)):.6g})"
-            elif np.any((mq4 & np.uint8(0x0F)) == 0) or np.any((mq4 >> np.uint8(4)) == 0):
-                err_msg4 = f"{head_path}: Matrix4 {base}.q4 contains forbidden nibble 0 (signed -8)"
-            else:
-                zero_blks = ms4 == 0.0
-                if np.any(zero_blks) and np.any(mq4[zero_blks] != np.uint8(0x88)):
-                    err_msg4 = f"{head_path}: Matrix4 {base}.q4 has non-zero codes in zero-scale block(s)"
-            del mq4, ms4
-            if err_msg4 is not None:
-                raise ValueError(err_msg4)
-
-    if np.any(special_ids >= cfg.dec_vocab):
-        raise ValueError(f"{head_path}: dec.embed_special.ids contains out-of-range id >= {cfg.dec_vocab}")
-    if np.any(special_ids[1:] <= special_ids[:-1]):
-        raise ValueError(f"{head_path}: dec.embed_special.ids must be strictly increasing")
-    special_id_set = {int(i) for i in special_ids.tolist()}
-    required_override_ids = {
-        tok: int(control_ids[tok]) for tok in COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS if tok in control_ids
-    }
-    missing_overrides = sorted(tok for tok, tid in required_override_ids.items() if tid not in special_id_set)
-    if missing_overrides:
-        raise ValueError(f"{head_path}: dec.embed_special.ids missing required control tokens: {missing_overrides}")
-
-    # Reconstruct runtime embedding matrix (Matrix8 lm_head + exact FP32 special overrides) and verify consistency.
-    emb = lm_q.astype(np.float32) * lm_scale[:, None]
-    del lm_q
-    max_override_err = 0.0
-    for row_idx, tid in enumerate(special_ids.tolist()):
-        diff = float(np.max(np.abs(special_vecs[row_idx] - emb[tid])))
-        max_override_err = max(max_override_err, diff)
-        bound = 0.52 * float(lm_scale[tid]) + 1e-5
-        if diff > bound:
-            raise ValueError(
-                f"{head_path}: dec.embed_special.vecs row for token id {tid} diverges from Matrix8 dec.lm_head "
-                f"(max_abs={diff:.6f} > quant_bound={bound:.6f})"
-            )
-    emb[special_ids] = special_vecs
-    vitality = validate_control_token_vitality(emb, control_ids, pieces=pieces)
-    del emb, special_vecs, lm_scale
+            # Reconstruct runtime embedding matrix (Matrix8 lm_head + exact FP32 special overrides).
+            emb = lm_q.astype(np.float32) * lm_scale[:, None]
+            lm_q = None
+            max_override_err = 0.0
+            for row_idx, tid in enumerate(special_ids.tolist()):
+                diff = float(np.max(np.abs(special_vecs[row_idx] - emb[tid])))
+                max_override_err = max(max_override_err, diff)
+                bound = 0.52 * float(lm_scale[tid]) + 1e-5
+                if diff > bound:
+                    raise ValueError(
+                        f"{head_path}: dec.embed_special.vecs row for token id {tid} diverges from Matrix8 dec.lm_head "
+                        f"(max_abs={diff:.6f} > quant_bound={bound:.6f})"
+                    )
+            special_override_count = int(special_ids.size)
+            emb[special_ids] = special_vecs
+            vitality = validate_control_token_vitality(emb, control_ids, pieces=pieces)
+            del emb
+        finally:
+            special_ids = None
+            special_vecs = None
+            lm_q = None
+            lm_scale = None
 
     cpu_head_audit: dict[str, Any] = {
         "bytes": head_path.stat().st_size,
@@ -649,7 +664,7 @@ def _audit_cohere_cpu_head_v2(
         "tensor_count": len(actual_keys),
         "matrix8_count": len(matrix8_bases),
         "matrix4_count": len(matrix4_bases),
-        "special_override_count": int(special_ids.size),
+        "special_override_count": special_override_count,
         "max_special_override_q_err": round(max_override_err, 6),
         "vitality": vitality,
     }
@@ -1504,7 +1519,7 @@ def _parse_tokenizer_control_ids(model_dir: Path, cfg: CohereConfig) -> tuple[li
 
 
 def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
-    """Keeps `bundle_manifest.json` 100% complete after writing post-export reports inside `bundle_dir`."""
+    """Atomically updates `bundle_manifest.json` after writing post-export reports inside `bundle_dir`."""
     manifest_path = bundle_dir / "bundle_manifest.json"
     if not manifest_path.is_file():
         return
@@ -1516,7 +1531,26 @@ def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
     digest = sha256_file(file_path)
     files[rel] = {"bytes": file_path.stat().st_size, "sha256": digest}
     manifest["files"] = dict(sorted(files.items()))
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(manifest, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=manifest_path.parent,
+            prefix=f".{manifest_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, manifest_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_promote_dir(staging_bundle: Path, target_bundle: Path) -> None:
@@ -1765,6 +1799,7 @@ def run_cohere_pipeline(
     buckets: tuple[int, ...] = (112,),
     multifunction: bool = False,
     decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
     dry_run: bool = False,
     allow_derived_source: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -1779,6 +1814,12 @@ def run_cohere_pipeline(
     gptq_bias_correction: bool = False,
     gptq_compute_rtn_baseline: bool = True,
     gptq_multi_condition: bool = True,
+    gptq_oas_shrink: bool = True,
+    gptq_jlens: bool = True,
+    gptq_split_qkv_fisher: bool = True,
+    gptq_wk_obc: bool = False,
+    gptq_wk_use_col_weights: bool = False,
+    gptq_gptaq_alpha: float = 0.15,
     eval_stream_bin: Path | None = None,
     bench_bin: Path | None = None,
     baseline_quality_json: Path | None = None,
@@ -1810,6 +1851,12 @@ def run_cohere_pipeline(
             raise ValueError(f"--gptq-block-cols must be > 0, got {gptq_block_cols!r}")
         if isinstance(gptq_max_frames_per_clip, bool) or gptq_max_frames_per_clip <= 0:
             raise ValueError(f"--gptq-max-frames-per-clip must be > 0, got {gptq_max_frames_per_clip!r}")
+        if (
+            isinstance(gptq_gptaq_alpha, bool)
+            or not math.isfinite(gptq_gptaq_alpha)
+            or not 0.0 <= gptq_gptaq_alpha <= 1.0
+        ):
+            raise ValueError(f"--gptq-gptaq-alpha must be finite in [0, 1], got {gptq_gptaq_alpha!r}")
 
     t_start = time.time()
     rss = _RssStageTracker(tag="cohere-pipeline", t_start=t_start)
@@ -1838,6 +1885,7 @@ def run_cohere_pipeline(
         )
     staging_parent: Path | None = None
 
+    eff_dec_policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
     report: dict[str, Any] = {
         "schema": "cohere_pipeline_report_v1",
         "created_utc": datetime.now(UTC).isoformat(),
@@ -1846,7 +1894,8 @@ def run_cohere_pipeline(
         "precision": precision,
         "buckets": list(buckets),
         "multifunction": bool(multifunction),
-        "decoder_q4": bool(decoder_q4),
+        "decoder_q4": eff_dec_policy is not DecoderQ4Policy.NONE,
+        "decoder_q4_policy": eff_dec_policy.value,
         "gptq_w4": bool(gptq_w4),
         "dry_run": dry_run,
         "promoted": False,
@@ -1937,11 +1986,14 @@ def run_cohere_pipeline(
         export_kwargs: dict[str, Any] = {
             "precision": precision,
             "buckets": buckets,
+            "q4_plan": q4_plan,
+            "stock_sha256": audit.sha256,
+            "verify_manifest_sha256": False,
         }
         if multifunction:
             export_kwargs["multifunction"] = True
-        if decoder_q4:
-            export_kwargs["decoder_q4"] = True
+        if eff_dec_policy is not DecoderQ4Policy.NONE:
+            export_kwargs["decoder_q4_policy"] = eff_dec_policy.value
         if allow_missing_fp8_scales:
             export_kwargs["allow_missing_fp8_scales"] = True
         if gptq_w4:
@@ -1957,6 +2009,12 @@ def run_cohere_pipeline(
                 gptq_bias_correction=gptq_bias_correction,
                 gptq_compute_rtn_baseline=gptq_compute_rtn_baseline,
                 gptq_multi_condition=gptq_multi_condition,
+                gptq_oas_shrink=gptq_oas_shrink,
+                gptq_jlens=gptq_jlens,
+                gptq_split_qkv_fisher=gptq_split_qkv_fisher,
+                gptq_wk_obc=gptq_wk_obc,
+                gptq_wk_use_col_weights=gptq_wk_use_col_weights,
+                gptq_gptaq_alpha=gptq_gptaq_alpha,
             )
         export_report = exporter.export_cohere_bundle(
             model_dir,
@@ -2086,6 +2144,15 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         help="Quantize decoder layer projections to block-64 Q4 (Matrix4 v3, -39%% cpu_head), keeping lm_head Q8.",
     )
     parser.add_argument(
+        "--decoder-q4-policy",
+        choices=("none", "all", "keep_ffn_down_i8"),
+        default=None,
+        help=(
+            "Decoder quantization policy: 'none' (v2 Matrix8), 'all' (v3 Q4_b64 layers + Matrix8 lm_head), or "
+            "'keep_ffn_down_i8' (v3_hybrid Q4_b64 layers keeping SwiGLU ffn.down + lm_head in Matrix8 INT8)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Run immutable stock + token vitality + 3-tier outlier/rank-1 audit without CoreML compilation.",
@@ -2161,6 +2228,37 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         "--no-gptq-multi-condition",
         action="store_true",
         help="Disable multi-condition room/cafe/reverb/low-SNR acoustic augmentation on --gptq-w4 calibration clips.",
+    )
+    parser.add_argument(
+        "--no-gptq-oas-shrink",
+        action="store_true",
+        help="Disable Centered-OAS covariance shrinkage in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--no-gptq-jlens",
+        action="store_true",
+        help="Disable J-Lens Fisher row/frame weighting in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--no-gptq-split-qkv",
+        action="store_true",
+        help="Use unified QKV input moment instead of split Softmax-Fisher (H_Q, H_K, H_V) in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-wk-obc",
+        action="store_true",
+        help="Run full OBC Cholesky compensation on K projection in split QKV --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-wk-use-col-weights",
+        action="store_true",
+        help="Weight K-projection LUT clustering by Hessian diagonal in split QKV --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-gptaq-alpha",
+        type=float,
+        default=0.15,
+        help="Teacher-student GPTAQ residual error cancellation gain in [0, 1] for --gptq-w4.",
     )
     parser.add_argument("--eval-stream", type=Path, default=None, help="eval-stream binary for quality gate.")
     parser.add_argument(
@@ -2291,6 +2389,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         buckets=buckets,
         multifunction=bool(getattr(args, "multifunction", False)),
         decoder_q4=bool(getattr(args, "decoder_q4", False)),
+        decoder_q4_policy=getattr(args, "decoder_q4_policy", None),
         dry_run=bool(args.dry_run),
         allow_derived_source=bool(args.allow_derived_source),
         allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),
@@ -2305,6 +2404,12 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         gptq_bias_correction=bool(getattr(args, "gptq_bias_correction", False)),
         gptq_compute_rtn_baseline=not bool(getattr(args, "gptq_skip_rtn_diag", False)),
         gptq_multi_condition=not bool(getattr(args, "no_gptq_multi_condition", False)),
+        gptq_oas_shrink=not bool(getattr(args, "no_gptq_oas_shrink", False)),
+        gptq_jlens=not bool(getattr(args, "no_gptq_jlens", False)),
+        gptq_split_qkv_fisher=not bool(getattr(args, "no_gptq_split_qkv", False)),
+        gptq_wk_obc=bool(getattr(args, "gptq_wk_obc", False)),
+        gptq_wk_use_col_weights=bool(getattr(args, "gptq_wk_use_col_weights", False)),
+        gptq_gptaq_alpha=float(getattr(args, "gptq_gptaq_alpha", 0.15)),
         eval_stream_bin=args.eval_stream,
         bench_bin=args.bench_bin,
         baseline_quality_json=args.baseline_quality_json,

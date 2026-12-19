@@ -53,6 +53,9 @@ float quantize_vec(const float *x, int8_t *q, size_t n);
 // scales[act_blocks(n)] (n > 0, n % 16 == 0, n <= max_k). Blocks with peak < 2^-100 emit scale 0 and all-zero codes;
 // returns true iff at least one block has a non-zero scale. Throws on invalid n, null pointers, or non-finite values.
 bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n);
+// Overload emitting per-block `x_bias8[b] = 8 * sum(q[b*64..b*64+64))` in NEON registers during quantization
+// so Q4_b64 GEMV/GEMM skips the redundant standalone x-sum pass (`x_bias8` may be null to skip emitting sums).
+bool quantize_vec_b64(const float *x, int8_t *q, float *scales, int32_t *x_bias8, size_t n);
 
 // Quantizes row-major float32 w[rows][cols] into per-row symmetric INT8 (cols > 0, cols % 16 == 0, cols <= max_k).
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols);
@@ -67,6 +70,19 @@ void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y, size_t lanes
 // Batched Y[b][r] = (bias[r] +) (scale[r] * x_scale[b]) * (w[r] . x[b]) for b in [0, batch), via cache-blocked
 // NEON SDOT tiles. x is row-major [batch][m.cols], y is row-major [batch][m.rows].
 void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y, size_t lanes = 1);
+
+// Runtime ISA selector for batched block-64 GEMM kernels (enables exact 0-ULP parity tests and shape microbenchmarks).
+enum class GemmIsa : uint8_t { auto_dispatch, sdot, i8mm };
+
+// Queries hw.optional.arm.FEAT_I8MM without static/global state (zero __cxa_guard_acquire).
+bool cpu_has_i8mm() noexcept;
+
+// Canonical row-tile granularity guaranteed when a non-null RowChunkHook is supplied: every dispatched [r_start, r_end)
+// chunk has r_start % hook_row_tile == 0 and (r_end == m.rows || r_end % hook_row_tile == 0) across GEMV and GEMM.
+inline constexpr size_t hook_row_tile = 128u;
+
+// Optional per-row-chunk post-write callback invoked on the owning worker lane while output rows remain L1/L2-hot.
+using RowChunkHook = void (*)(void *ctx, size_t lane, size_t r_start, size_t r_end);
 
 // Block-64 activation-scaled Matrix8 GEMV/GEMM: x_scales has act_blocks(m.cols) floats per vector (row-major
 // [batch][act_blocks(m.cols)] for gemm8_b64), accumulated in exact IEEE-754 FP64 block order so gemv8_b64 and
@@ -110,6 +126,14 @@ Matrix4 quantize_matrix4_b64(const float *w, const float *bias, size_t rows, siz
 // block-64 accumulation (gemv4_b64 and gemm4_b64 agree bit-for-bit across single-token and batched passes).
 void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y, size_t lanes = 1);
 void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes = 1);
+// Precomputed `x_bias8` overloads (`x_bias8[t * (cols / 64) + b] = 8 * sum(x[t][b*64..b*64+64))`).
+// Passing non-null `x_bias8` eliminates the standalone reduction pass and stack buffer initialization.
+void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y,
+               size_t lanes = 1);
+void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch, float *y,
+               size_t lanes = 1);
+void gemm4_b64_isa(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                   float *y, size_t lanes, GemmIsa isa);
 
 // Interactive worker lane count clamped to [1, 8] (engages both P-core L2 clusters on 8P+ M-series Pro/Max/Ultra,
 // or P+E cores with dynamic stealing on 2P+4E iPhone chips).
@@ -130,6 +154,7 @@ class LaneTeam {
     LaneTeam &operator=(LaneTeam &&) = delete;
 
     size_t lanes() const noexcept { return n_lanes_; }
+    bool has_i8mm() const noexcept { return has_i8mm_; }
     void parallel_for(size_t active_lanes, void (*fn)(void *, size_t), void *ctx);
     // Work-stealing variant where fn(ctx, 0) returns only after 100% of dynamic work items have been claimed;
     // atomically reclaims any preempted worker that has not yet claimed the current generation so XNU P-core
@@ -138,9 +163,17 @@ class LaneTeam {
     void gemv8(Matrix8View m, const int8_t *x, float x_scale, float *y);
     void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, float *y);
     void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y);
+    void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, RowChunkHook hook, void *hook_ctx);
     void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y);
+    void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, RowChunkHook hook,
+                   void *hook_ctx);
     void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y);
     void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y);
+    void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y);
+    void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                   float *y);
+    void gemm4_b64_isa(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                       float *y, GemmIsa isa);
 
   private:
     static constexpr uint64_t kPhaseMask = 3ull;
@@ -186,6 +219,7 @@ class LaneTeam {
     uint64_t next_gen_ = 0;
     size_t n_lanes_ = 1;
     bool static_gemv_ = false;
+    bool has_i8mm_ = false;
     uint64_t spin_ticks_ = 0;
     bool use_wait_on_addr_ = false;
     std::array<int, max_team_lanes - 1> worker_kq_{};

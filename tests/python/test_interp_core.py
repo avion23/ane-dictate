@@ -1082,3 +1082,154 @@ def test_checkpoint_export_verify_diff_and_fsm(tmp_path: Path) -> None:
     lg = np.array([1.0, 2.0, -0.5])
     assert kl_divergence_from_logits_f64(lg, lg) == pytest.approx(0.0, abs=1e-15)
     assert kl_divergence_from_logits_f64(lg, lg + np.array([0.0, -1.0, 1.0])) > 0.0
+
+    # Masked (-inf) logits produce exact finite KL with zero NaN and zero RuntimeWarning.
+    import warnings
+
+    lp_mask = np.array([1.0, 2.0, -np.inf])
+    lq_mask = np.array([1.5, 1.0, -np.inf])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert kl_divergence_from_logits_f64(lp_mask, lp_mask) == pytest.approx(0.0, abs=1e-15)
+        kl_m = kl_divergence_from_logits_f64(lp_mask, lq_mask)
+        assert kl_m > 0.0 and np.isfinite(kl_m)
+    assert not caught
+    # Support mismatch (P > 0 where Q == 0) must still fail loudly.
+    with pytest.raises(ValueError, match="Non-finite KL"):
+        kl_divergence_from_logits_f64(np.array([1.0, 2.0, 0.0]), lq_mask)
+
+
+def test_round3_solver_jacobian_attribution_conditioning_and_parity() -> None:
+    import math
+    from dataclasses import replace
+
+    from ane_weights.interp.jacobian import estimate_step_jacobians
+    from ane_weights.interp.solver import _solve_spd_or_lstsq, solve_sequential_exact_vjp
+
+    # 1. _solve_spd_or_lstsq reports cholesky_fallback_used and condition_number accurately.
+    mat_spd = np.diag([4.0, 1.0, 2.0])
+    rhs = np.array([8.0, 1.0, 4.0])
+    sol_spd, fb_spd, cond_spd = _solve_spd_or_lstsq(mat_spd, rhs, strict_spd=True)
+    assert fb_spd is False
+    assert np.allclose(sol_spd, [2.0, 1.0, 2.0])
+    assert cond_spd == pytest.approx(4.0, rel=1e-6)
+
+    mat_indef = np.diag([1.0, -1.0, 0.0])
+    _, fb_indef, cond_indef = _solve_spd_or_lstsq(mat_indef, np.array([1.0, 1.0, 0.0]), strict_spd=True)
+    assert fb_indef is True
+    assert math.isinf(cond_indef)
+
+    # 2. solve_rank1_concept_erasure spectral-norm scaling is invariant to zero-padding / dimension growth.
+    rng = np.random.default_rng(31)
+    w_small = rng.normal(size=(4, 6))
+    d_vec = rng.normal(size=(4,))
+    c_small = np.diag([10.0, 1.0, 0.5, 0.2, 0.1, 0.05])
+    w_big = np.concatenate([w_small, np.zeros((4, 10))], axis=1)
+    c_big = np.diag([10.0, 1.0, 0.5, 0.2, 0.1, 0.05] + [1e-4] * 10)
+    sol_s = solve_rank1_concept_erasure(
+        w_small, d_vec, c_small, strength=1.0, use_exact_nullspace=False, max_rel_frob_norm=10.0
+    )
+    sol_b = solve_rank1_concept_erasure(
+        w_big, d_vec, c_big, strength=1.0, use_exact_nullspace=False, max_rel_frob_norm=10.0
+    )
+    assert np.allclose(sol_s.delta_w, sol_b.delta_w[:, :6], atol=1e-12)
+    assert sol_s.cholesky_fallback_used is False
+    assert sol_s.condition_number is not None and sol_s.condition_number > 1.0
+
+    # 3. SequentialEditConfig validates lm_damping and caps tiny-gradient dy.
+    cfg_lm = SequentialEditConfig(layers=(0,), lm_damping=1.0)
+    assert cfg_lm.lm_damping == 1.0
+    with pytest.raises(ValueError, match="lm_damping"):
+        SequentialEditConfig(layers=(0,), lm_damping=-0.1)
+
+    adapter = ToyLayerNormAsrAdapter(seed=9)
+    enc = rng.normal(size=(4, adapter.spec.dec_hidden))
+    covs = {0: np.eye(adapter.spec.dec_ffn)}
+    dw_uncap, _ = solve_sequential_exact_vjp(
+        adapter, [enc], [("en", 1.0)], covs, SequentialEditConfig(layers=(0,), lm_damping=0.0, max_rel_frob=10.0)
+    )
+    dw_cap, _ = solve_sequential_exact_vjp(
+        adapter, [enc], [("en", 1.0)], covs, SequentialEditConfig(layers=(0,), lm_damping=100.0, max_rel_frob=10.0)
+    )
+    if dw_uncap and dw_cap:
+        k0 = next(iter(dw_cap))
+        assert float(np.linalg.norm(dw_cap[k0])) <= float(np.linalg.norm(dw_uncap[k0]))
+
+    # 4. estimate_step_jacobians diagnostics + inf for rank-deficient + merge config_summary check.
+    jacs = np.stack([np.diag([2.0, 0.5, 1.0]), np.diag([1.0, 0.0, 1.0]), np.eye(3)], axis=0)
+    steps, conds, resids = estimate_step_jacobians(jacs, return_diagnostics=True)
+    assert steps.shape == (2, 3, 3)
+    assert math.isinf(conds[0])
+    assert conds[1] == pytest.approx(1.0)
+    assert resids[1] == pytest.approx(0.0)
+
+    lens_ok = JacobianLens(
+        jacobians=jacs,
+        diag_jacobians=np.empty((0, 0, 0)),
+        step_jacobians=steps,
+        n_positions=5,
+        n_utterances=1,
+        model_sha256="abc",
+        config_summary={"model_family": "toy", "skip_prompt": True},
+        step_condition_numbers=conds,
+        step_relative_residuals=resids,
+    )
+    stats_rank_def = lens_ok.layer_spectral_stats()
+    assert math.isinf(stats_rank_def[1]["condition_number"])
+    lens_bad = replace(lens_ok, config_summary={"model_family": "toy", "skip_prompt": False})
+    with pytest.raises(ValueError, match="config_summary"):
+        JacobianLens.merge([lens_ok, lens_bad])
+
+    # 5. compare_checkpoints catches vocab/tokenizer mismatch loudly.
+    bad_spec = replace(adapter.spec, dec_vocab=adapter.spec.dec_vocab + 1)
+
+    class _BadVocabAdapter:
+        def __init__(self, inner, spec):
+            self._inner = inner
+            self.spec = spec
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    with pytest.raises(ValueError, match="vocab size mismatch"):
+        compare_checkpoints(adapter, _BadVocabAdapter(adapter, bad_spec), [("c0", enc)], "en")
+
+    class _RenamedTokAdapter:
+        def __init__(self, inner):
+            self._inner = inner
+            self.spec = inner.spec
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def token_str(self, tid: int) -> str:
+            return f"alt_{self._inner.token_str(tid)}"
+
+    with pytest.raises(ValueError, match="Tokenizer string mismatch"):
+        compare_checkpoints(adapter, _RenamedTokAdapter(adapter), [("c0", enc)], "en")
+
+    # 6. compute_mel_band_occlusion uses smooth raised-cosine tapers (no brick-wall zero edge at interior bins).
+    seen_pcms: list[np.ndarray] = []
+
+    class _CaptureAdapter:
+        def __init__(self, inner):
+            self._inner = inner
+            self.spec = inner.spec
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def encode(self, pcm, compute_aux=False):
+            arr = np.asarray(pcm, dtype=np.float64)
+            seen_pcms.append(arr.copy())
+            return np.ones((4, self._inner.spec.dec_hidden), dtype=np.float64) * float(np.mean(np.abs(arr)))
+
+    cap = _CaptureAdapter(adapter)
+    ones_pcm = np.ones(1600, dtype=np.float64)
+    compute_mel_band_occlusion(cap, ones_pcm, "en", n_freq_bands=4, n_time_bins=4, sample_rate=16000)
+    # seen_pcms: [0] baseline, [1..4] freq bands, [5..8] time bins -> inspect interior time bin 1 ([400:800]).
+    mid_bin = seen_pcms[6]
+    assert mid_bin[600] == 0.0  # center fully occluded
+    assert 0.0 < mid_bin[400] < 1.0  # smooth cosine taper at interior left edge
+    assert 0.0 < mid_bin[799] < 1.0  # smooth cosine taper at interior right edge
+    assert mid_bin[400] > 0.9  # starts just below 1.0, zero brick-wall jump

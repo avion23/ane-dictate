@@ -703,6 +703,13 @@ def test_open_lazy_safetensors_f32_matches_eager_and_rejects_nonfinite(tmp_path:
     bad_lazy, _ = exporter.open_lazy_safetensors_f32(bad_path)
     with pytest.raises(ValueError, match="Non-finite"):
         _ = bad_lazy["bad"]
+    bad_lazy.close()
+    with pytest.raises(ValueError, match="closed"):
+        _ = bad_lazy["bad"]
+    with lazy:
+        assert np.array_equal(lazy["t_bf16"], eager["t_bf16"])
+    with pytest.raises(ValueError, match="closed"):
+        _ = lazy["t_bf16"]
 
 
 def test_calibration_chunks_before_standardization_and_checks_f16_inputs() -> None:
@@ -1090,3 +1097,299 @@ def test_split_softmax_fisher_qkv_full_hessian_lut_and_gptaq() -> None:
         assert w_q.dtype == np.float16 and np.all(np.isfinite(w_q))
         assert exp._is_pre_palettized_q4(w_q, group_size=32, n_centroids=16), op_k
     assert len(val_clips) == 2
+
+    # 3. Verify skipped hess_k when wk_obc=False, wk_use_col_weights=False, compute_rtn_baseline=False.
+    _, _, rep_skip_k = exp.run_sequential_cohere_gptq_w4(
+        weights,
+        cfg,
+        initial_hidden_states=cal_clips,
+        q4_plan={},
+        compute_rtn_baseline=False,
+        wk_obc=False,
+        wk_use_col_weights=False,
+        jlens_weighting=True,
+        split_qkv_fisher=True,
+    )
+    assert rep_skip_k["ops"]["l0_qkv"]["wk_hessian_skipped"] is True
+    assert np.isfinite(rep_skip_k["ops"]["l0_qkv"]["mse_gptq"])
+
+
+def test_packed_q4_weights_and_streaming_hessian_update_batch_parity() -> None:
+    from collections.abc import Mapping
+
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261219)
+    # 1. Packed uint4 + FP16 LUT container round-trips bit-for-bit at ~4x smaller footprint.
+    n_groups, grp_sz, in_c = 4, 32, 128
+    lut = rng.normal(0.0, 0.1, size=(n_groups, 16)).astype(np.float16)
+    idx = rng.integers(0, 16, size=(n_groups, grp_sz, in_c))
+    w_f16 = np.take_along_axis(lut[:, None, :], idx.reshape(n_groups, grp_sz * in_c, 1), axis=2).reshape(
+        n_groups * grp_sz, in_c
+    )
+    packed = exp._PackedQ4Weights()
+    packed.set_packed("l1_ff1_down", w_f16, group_size=grp_sz, n_centroids=16)
+    assert isinstance(packed, Mapping)
+    assert "l1_ff1_down" in packed and list(packed.keys()) == ["l1_ff1_down"]
+    recovered = packed["l1_ff1_down"]
+    assert recovered.dtype == np.float16
+    assert np.array_equal(recovered, w_f16)
+    _, packed_u4, _, _ = packed._entries["l1_ff1_down"]
+    assert packed_u4.nbytes * 4 == w_f16.nbytes
+
+    # 2. Streaming update_batch (chunked without x_all concat) matches sequential update() across mixed dtypes.
+    clips = [rng.normal(0.0, 1.0, size=(130, 32)).astype(np.float32), rng.normal(0.5, 2.0, size=(95, 32))]
+    sws = [rng.uniform(0.2, 2.5, size=(130,)), 0.7]
+    acc_seq = exp.StreamingHessian(32)
+    acc_bat = exp.StreamingHessian(32)
+    for c, sw in zip(clips, sws, strict=True):
+        acc_seq.update(c, sample_weights=sw)
+    acc_bat.update_batch(clips, sws)
+    np.testing.assert_allclose(acc_bat.mean(), acc_seq.mean(), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(acc_bat.covariance(), acc_seq.covariance(), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(acc_bat.kish_n_eff(), acc_seq.kish_n_eff(), rtol=1e-12, atol=1e-12)
+
+
+def test_vectorized_palettize_helpers_batched_plan_and_e3_mil_flags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import subprocess
+    import types as py_types
+
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261221)
+
+    # 1. Vectorized _is_pre_palettized_q4 and _exact_q4_lut_fn match np.unique reference (including -0.0 & <16 uniques).
+    lut = rng.normal(0.0, 0.2, size=(4, 16)).astype(np.float16)
+    lut[0, 0] = np.float16(-0.0)
+    lut[0, 1] = np.float16(0.0)
+    idx = rng.integers(0, 16, size=(4, 32, 64))
+    w_pal = np.take_along_axis(lut[:, None, :], idx.reshape(4, 32 * 64, 1), axis=2).reshape(128, 64)
+    assert exp._is_pre_palettized_q4(w_pal, group_size=32, n_centroids=16) is True
+    w_dense = rng.normal(0.0, 0.1, size=(128, 64)).astype(np.float32)
+    assert exp._is_pre_palettized_q4(w_dense, group_size=32, n_centroids=16) is False
+    for g in range(4):
+        grp = w_pal[g * 32 : (g + 1) * 32]
+        got_lut, got_inv = exp._exact_q4_lut_fn(grp)
+        ref_u, ref_i = np.unique(grp.reshape(-1), return_inverse=True)
+        assert got_lut.shape == (16,) and got_inv.dtype == np.uint8
+        assert np.array_equal(got_lut[got_inv], grp.reshape(-1))
+        assert np.array_equal(got_lut[: ref_u.size], ref_u)
+        assert np.array_equal(got_inv, ref_i.astype(np.uint8))
+    with pytest.raises(ValueError, match="<= 16 unique FP16"):
+        exp._exact_q4_lut_fn(w_dense[:32].astype(np.float16))
+
+    # 2. Batched inspect_compute_plans_batch invokes swift once across multiple multifunction targets.
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        calls.append(list(cmd))
+        out = (
+            "TOTAL\t0\t12\t12\t0\t0\n"
+            "NON_ANE\t1\tCPU\tios18.foo\n"
+            "TOTAL\t1\t10\t9\t1\t0\n"
+        )
+        return py_types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    res_batch = exp.inspect_compute_plans_batch(
+        [(tmp_path / "s0.mlmodelc", "t32"), (tmp_path / "s0.mlmodelc", "t112")]
+    )
+    assert len(calls) == 1 and calls[0][0] == "swift"
+    assert res_batch[0] == {"total_ops": 12, "ane_ops": 12, "cpu_ops": 0, "gpu_ops": 0, "non_ane_ops": []}
+    assert res_batch[1]["cpu_ops"] == 1 and res_batch[1]["non_ane_ops"] == [{"op": "ios18.foo", "device": "CPU"}]
+    monkeypatch.undo()
+
+    # 3. E3 MIL flags: fold_qnorm_scale removes 1 mul/layer with parity; use_rcp_guard shrinks real_div to [1,1,1,T].
+    ct = pytest.importorskip("coremltools")
+    from dataclasses import replace
+
+    cfg_2l, weights = _make_synthetic_cohere_encoder(
+        enc_hidden=128, enc_layers=2, enc_heads=4, enc_ffn=256, conv_kernel=5, sub_channels=32, mel_bins=64, seed=55
+    )
+    cfg_e3 = replace(cfg_2l, enc_layers=48)
+    m_base = exp.build_stage_mil_program(
+        weights,
+        cfg_e3,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+    )
+    m_fold = exp.build_stage_mil_program(
+        weights,
+        cfg_e3,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        fold_qnorm_scale=True,
+    )
+    m_rcp = exp.build_stage_mil_program(
+        weights,
+        cfg_e3,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        fold_qnorm_scale=True,
+        use_rcp_guard=True,
+    )
+
+    def _op_counts(m):
+        ops = list(m._mil_program.functions["main"].operations)
+        return (
+            sum(1 for o in ops if o.op_type != "const"),
+            sum(1 for o in ops if o.op_type == "mul"),
+            sum(1 for o in ops if o.op_type == "transpose"),
+        )
+
+    nc_base, mul_base, tr_base = _op_counts(m_base)
+    nc_fold, mul_fold, tr_fold = _op_counts(m_fold)
+    nc_rcp, mul_rcp, tr_rcp = _op_counts(m_rcp)
+    assert tr_base == 0 and tr_fold == 0 and tr_rcp == 0
+    assert nc_fold == nc_base - 2 and mul_fold == mul_base - 2
+    assert nc_rcp > nc_fold and mul_rcp > mul_fold
+
+    if shutil.which("xcrun") is not None:
+        outs = {}
+        x_in = rng.standard_normal((1, cfg_e3.enc_hidden, 1, 32)).astype(np.float16)
+        am_in = np.zeros((1, 1, 1, 32), dtype=np.float16)
+        vm_in = np.ones((1, 1, 1, 32), dtype=np.float16)
+        for tag, model in (("base", m_base), ("fold", m_fold), ("rcp", m_rcp)):
+            pkg = tmp_path / f"e3_{tag}.mlpackage"
+            model.save(str(pkg))
+            subprocess.run(
+                ["xcrun", "coremlcompiler", "compile", str(pkg), str(tmp_path)],
+                check=True,
+                capture_output=True,
+            )
+            cm = ct.models.CompiledMLModel(
+                str(tmp_path / f"e3_{tag}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_ONLY
+            )
+            outs[tag] = cm.predict({"x": x_in, "attn_mask": am_in, "valid_mask": vm_in})["enc_final"]
+        diff_fold = np.abs(outs["fold"].astype(np.float32) - outs["base"].astype(np.float32))
+        diff_rcp = np.abs(outs["rcp"].astype(np.float32) - outs["base"].astype(np.float32))
+        b_f = outs["base"].astype(np.float32).ravel()
+        f_f = outs["fold"].astype(np.float32).ravel()
+        cos_fold = float(np.dot(b_f, f_f) / (np.linalg.norm(b_f) * np.linalg.norm(f_f)))
+        assert cos_fold >= 0.9999 and float(diff_fold.mean()) <= 1e-2, f"fold_qnorm_scale drifted: cos={cos_fold}"
+        assert float(diff_rcp.mean()) <= 1e-2 and float(diff_rcp.max()) <= 0.05, (
+            f"use_rcp_guard drifted: max={float(diff_rcp.max())}"
+        )
+
+
+def test_build_stage_mil_use_split_and_use_sdpa(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    from dataclasses import replace
+
+    ct = pytest.importorskip("coremltools")
+
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261222)
+    cfg_2l, weights = _make_synthetic_cohere_encoder(
+        enc_hidden=128, enc_layers=2, enc_heads=4, enc_ffn=256, conv_kernel=5, sub_channels=32, mel_bins=64, seed=77
+    )
+    cfg_48 = replace(cfg_2l, enc_layers=48)
+
+    with pytest.raises(ValueError, match="fold_qnorm_scale"):
+        exp.build_stage_mil_program(
+            weights,
+            cfg_48,
+            layer_start=0,
+            layer_end=2,
+            t_frames=32,
+            include_final_norm=True,
+            include_attn_mask=True,
+            single_output=True,
+            use_sdpa=True,
+            fold_qnorm_scale=True,
+        )
+
+    m_base = exp.build_stage_mil_program(
+        weights,
+        cfg_48,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        use_split=False,
+    )
+    m_split = exp.build_stage_mil_program(
+        weights,
+        cfg_48,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        use_split=True,
+    )
+    m_sdpa = exp.build_stage_mil_program(
+        weights,
+        cfg_48,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        use_split=True,
+        use_sdpa=True,
+    )
+
+    def _hist(m):
+        ops = list(m._mil_program.functions["main"].operations)
+        return {
+            "non_const": sum(1 for o in ops if o.op_type != "const"),
+            "slice_by_index": sum(1 for o in ops if o.op_type == "slice_by_index"),
+            "split": sum(1 for o in ops if o.op_type == "split"),
+            "sdpa": sum(1 for o in ops if o.op_type == "scaled_dot_product_attention"),
+            "matmul": sum(1 for o in ops if o.op_type == "matmul"),
+            "softmax": sum(1 for o in ops if o.op_type == "softmax"),
+        }
+
+    h_base = _hist(m_base)
+    h_split = _hist(m_split)
+    h_sdpa = _hist(m_sdpa)
+    # 2 layers * (13 slices -> 6 splits) = -14 non-const ops (14 slices + 0 splits vs 0 slices + 12 splits;
+    # exact const-stripped count drops by 7 ops per layer = 14 ops for 2L).
+    assert h_base["slice_by_index"] == 26 and h_base["split"] == 0 and h_base["sdpa"] == 0
+    assert h_split["slice_by_index"] == 0 and h_split["split"] == 12
+    assert h_split["non_const"] == h_base["non_const"] - 14
+    assert h_sdpa["sdpa"] == 2 and h_sdpa["matmul"] == 0 and h_sdpa["softmax"] == 0
+
+    if shutil.which("xcrun") is not None:
+        outs = {}
+        x_in = rng.standard_normal((1, cfg_48.enc_hidden, 1, 32)).astype(np.float16)
+        am_in = np.zeros((1, 1, 1, 32), dtype=np.float16)
+        am_in[0, 0, 0, 24:] = np.float16(-1e4)
+        vm_in = np.ones((1, 1, 1, 32), dtype=np.float16)
+        vm_in[0, 0, 0, 24:] = np.float16(0.0)
+        for tag, model in (("base", m_base), ("split", m_split), ("sdpa", m_sdpa)):
+            pkg = tmp_path / f"e3_opt_{tag}.mlpackage"
+            model.save(str(pkg))
+            subprocess.run(
+                ["xcrun", "coremlcompiler", "compile", str(pkg), str(tmp_path)],
+                check=True,
+                capture_output=True,
+            )
+            cm = ct.models.CompiledMLModel(
+                str(tmp_path / f"e3_opt_{tag}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_ONLY
+            )
+            outs[tag] = cm.predict({"x": x_in, "attn_mask": am_in, "valid_mask": vm_in})["enc_final"]
+        assert np.array_equal(outs["split"][..., :24], outs["base"][..., :24])
+        diff_sdpa = np.abs(outs["sdpa"][..., :24].astype(np.float32) - outs["base"][..., :24].astype(np.float32))
+        assert float(diff_sdpa.mean()) <= 1e-2 and float(diff_sdpa.max()) <= 0.05, (
+            f"use_sdpa drifted on CPU: max={float(diff_sdpa.max())}"
+        )

@@ -142,13 +142,44 @@ inline void apply_preemphasis(const float *prev, const float *cur, float *dst, s
         dst[i] = std::fma(prev[i], minus_preemphasis, cur[i]);
 }
 
+// Nonzero bin span [lo4, hi4) for a single mel band, aligned to 4-float NEON vectors inside [0, mel_half).
+struct MelBandSpan {
+    uint16_t lo4 = 0;
+    uint16_t hi4 = 0;
+};
+
+inline std::array<MelBandSpan, mel_bands> compute_mel_band_spans(const float *filterbank, bool require_nonneg) {
+    std::array<MelBandSpan, mel_bands> spans{};
+    for (int m = 0; m < mel_bands; ++m) {
+        const float *row = filterbank + size_t(m) * size_t(mel_bins);
+        int first_nz = mel_half;
+        int last_nz = -1;
+        for (int k = 0; k < mel_bins; ++k) {
+            const float v = row[k];
+            if (require_nonneg && (!std::isfinite(v) || v < 0.f))
+                throw std::invalid_argument("mel filterbank weights must be finite and non-negative");
+            if (k < mel_half && v != 0.f) {
+                if (k < first_nz)
+                    first_nz = k;
+                last_nz = k;
+            }
+        }
+        if (last_nz >= 0) {
+            spans[size_t(m)].lo4 = static_cast<uint16_t>(first_nz & ~3);
+            spans[size_t(m)].hi4 = static_cast<uint16_t>(std::min(mel_half, (last_nz + 4) & ~3));
+        }
+    }
+    return spans;
+}
+
 // Shared 512-point STFT + 128-band log-mel frontend with NEON bit-identical incremental prefix reuse,
 // multi-lane fused STFT + deterministic NEON mel projection, and FP64 NEON per-bin standardization.
 template <typename ScratchT>
 inline const std::vector<float> &compute_log_mel_512(const float *samples, int n, int frames, const float *filterbank,
                                                      const float *hann, const MelSpec &spec, ScratchT &sc,
                                                      FFTSetup fft_setup, size_t stft_lanes,
-                                                     const MelCacheKey *precomputed_key = nullptr) {
+                                                     const MelCacheKey *precomputed_key = nullptr,
+                                                     const MelBandSpan *precomputed_spans = nullptr) {
     if (!samples || !filterbank || !hann || !fft_setup || n <= 0 || frames <= 0)
         throw std::invalid_argument("invalid mel frontend arguments");
     constexpr int pad = mel_half;
@@ -231,6 +262,7 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
             const float *padded;
             const float *hann;
             const float *filterbank;
+            const MelBandSpan *spans;
             float *logmel;
             FFTSetup setup;
             float log_guard;
@@ -248,7 +280,6 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
             alignas(64) std::array<float, mel_bins + 3> power_buf{};
             DSPSplitComplex split{split_buf.data(), split_buf.data() + mel_half + 4};
             constexpr float quarter = 0.25f;
-            const int n_bands = mel_bands;
             for (size_t f = begin; f < end; ++f) {
                 const float *xp = j.padded + f * size_t(mel_hop);
                 vDSP_vmul(xp, 2, j.hann, 2, split.realp, 1, mel_half);
@@ -261,108 +292,149 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
                 row[0] = dc * dc;
                 row[mel_half] = nyquist * nyquist;
 
-                // Row-independent deterministic NEON mel projection + log: guarantees bit-exact
+                // Row-independent deterministic NEON mel projection + batched log: guarantees bit-exact
                 // incremental prefix reuse across all frame counts, Apple Silicon generations, and
                 // macOS Accelerate versions (cblas_sgemm changes reduction kernels with M).
                 float *lm_row = j.logmel + f * size_t(mel_bands);
                 const float p_nyq = row[mel_half];
-                for (int m = 0; m < mel_bands; m += 4) {
-                    const float *fb0 = j.filterbank + size_t(m) * size_t(mel_bins);
-                    const float *fb1 = fb0 + size_t(mel_bins);
-                    const float *fb2 = fb1 + size_t(mel_bins);
-                    const float *fb3 = fb2 + size_t(mel_bins);
-                    float32x4_t a0 = vdupq_n_f32(0.f);
-                    float32x4_t a1 = vdupq_n_f32(0.f);
-                    float32x4_t a2 = vdupq_n_f32(0.f);
-                    float32x4_t a3 = vdupq_n_f32(0.f);
-                    for (int k = 0; k < mel_half; k += 4) {
-                        const float32x4_t p = vld1q_f32(row + k);
-                        a0 = vfmaq_f32(a0, p, vld1q_f32(fb0 + k));
-                        a1 = vfmaq_f32(a1, p, vld1q_f32(fb1 + k));
-                        a2 = vfmaq_f32(a2, p, vld1q_f32(fb2 + k));
-                        a3 = vfmaq_f32(a3, p, vld1q_f32(fb3 + k));
+                if (j.spans) {
+                    for (int m = 0; m < mel_bands; ++m) {
+                        const float *fb = j.filterbank + size_t(m) * size_t(mel_bins);
+                        const MelBandSpan sp = j.spans[size_t(m)];
+                        float32x4_t a = vdupq_n_f32(0.f);
+                        for (int k = int(sp.lo4); k < int(sp.hi4); k += 4)
+                            a = vfmaq_f32(a, vld1q_f32(row + k), vld1q_f32(fb + k));
+                        lm_row[m] = (vaddvq_f32(a) + p_nyq * fb[mel_half]) + j.log_guard;
                     }
-                    lm_row[m + 0] = (vaddvq_f32(a0) + p_nyq * fb0[mel_half]) + j.log_guard;
-                    lm_row[m + 1] = (vaddvq_f32(a1) + p_nyq * fb1[mel_half]) + j.log_guard;
-                    lm_row[m + 2] = (vaddvq_f32(a2) + p_nyq * fb2[mel_half]) + j.log_guard;
-                    lm_row[m + 3] = (vaddvq_f32(a3) + p_nyq * fb3[mel_half]) + j.log_guard;
+                } else {
+                    for (int m = 0; m < mel_bands; m += 4) {
+                        const float *fb0 = j.filterbank + size_t(m) * size_t(mel_bins);
+                        const float *fb1 = fb0 + size_t(mel_bins);
+                        const float *fb2 = fb1 + size_t(mel_bins);
+                        const float *fb3 = fb2 + size_t(mel_bins);
+                        float32x4_t a0 = vdupq_n_f32(0.f);
+                        float32x4_t a1 = vdupq_n_f32(0.f);
+                        float32x4_t a2 = vdupq_n_f32(0.f);
+                        float32x4_t a3 = vdupq_n_f32(0.f);
+                        for (int k = 0; k < mel_half; k += 4) {
+                            const float32x4_t p = vld1q_f32(row + k);
+                            a0 = vfmaq_f32(a0, p, vld1q_f32(fb0 + k));
+                            a1 = vfmaq_f32(a1, p, vld1q_f32(fb1 + k));
+                            a2 = vfmaq_f32(a2, p, vld1q_f32(fb2 + k));
+                            a3 = vfmaq_f32(a3, p, vld1q_f32(fb3 + k));
+                        }
+                        lm_row[m + 0] = (vaddvq_f32(a0) + p_nyq * fb0[mel_half]) + j.log_guard;
+                        lm_row[m + 1] = (vaddvq_f32(a1) + p_nyq * fb1[mel_half]) + j.log_guard;
+                        lm_row[m + 2] = (vaddvq_f32(a2) + p_nyq * fb2[mel_half]) + j.log_guard;
+                        lm_row[m + 3] = (vaddvq_f32(a3) + p_nyq * fb3[mel_half]) + j.log_guard;
+                    }
                 }
-                vvlogf(lm_row, lm_row, &n_bands);
+            }
+            const size_t slice_elems = (end - begin) * size_t(mel_bands);
+            float *slice_ptr = j.logmel + begin * size_t(mel_bands);
+            for (size_t off = 0; off < slice_elems;) {
+                const int chunk = int(std::min<size_t>(slice_elems - off, size_t(std::numeric_limits<int>::max())));
+                vvlogf(slice_ptr + off, slice_ptr + off, &chunk);
+                off += size_t(chunk);
             }
         };
         if (eff_lanes > 1 && dirty >= 160) {
-            StftJob job{padded_base, hann,  filterbank, logmel,
+            StftJob job{padded_base, hann,  filterbank, precomputed_spans, logmel,
                         setup,       spec.log_guard, reusable, count, (dirty + eff_lanes - 1) / eff_lanes};
             dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
                              run_stft_range);
         } else {
-            StftJob job{padded_base, hann, filterbank, logmel, setup, spec.log_guard, reusable, count, dirty};
+            StftJob job{padded_base, hann, filterbank, precomputed_spans, logmel, setup, spec.log_guard, reusable, count,
+                        dirty};
             run_stft_range(&job, 0);
         }
     }
 
-    // Per-mel-bin mean/std normalization directly on [frames][128] -> sc.mel with FP64 NEON accumulation.
-    alignas(64) double sum_d[mel_bands]{};
-    alignas(64) double sq_d[mel_bands]{};
-    for (size_t f = 0; f < count; ++f) {
-        const float *row = logmel + f * size_t(mel_bands);
-        for (int m = 0; m < mel_bands; m += 8) {
-            const float32x4_t v0 = vld1q_f32(row + m);
-            const float32x4_t v1 = vld1q_f32(row + m + 4);
-            vst1q_f64(sum_d + m, vaddq_f64(vld1q_f64(sum_d + m), vcvt_f64_f32(vget_low_f32(v0))));
-            vst1q_f64(sum_d + m + 2, vaddq_f64(vld1q_f64(sum_d + m + 2), vcvt_high_f64_f32(v0)));
-            vst1q_f64(sum_d + m + 4, vaddq_f64(vld1q_f64(sum_d + m + 4), vcvt_f64_f32(vget_low_f32(v1))));
-            vst1q_f64(sum_d + m + 6, vaddq_f64(vld1q_f64(sum_d + m + 6), vcvt_high_f64_f32(v1)));
-        }
-    }
-    alignas(64) double mean_d[mel_bands];
-    for (int m = 0; m < mel_bands; ++m)
-        mean_d[m] = sum_d[m] / double(frames);
-
-    for (size_t f = 0; f < count; ++f) {
-        const float *row = logmel + f * size_t(mel_bands);
-        for (int m = 0; m < mel_bands; m += 8) {
-            const float32x4_t v0 = vld1q_f32(row + m);
-            const float32x4_t v1 = vld1q_f32(row + m + 4);
-            const float64x2_t d0l = vsubq_f64(vcvt_f64_f32(vget_low_f32(v0)), vld1q_f64(mean_d + m));
-            const float64x2_t d0h = vsubq_f64(vcvt_high_f64_f32(v0), vld1q_f64(mean_d + m + 2));
-            const float64x2_t d1l = vsubq_f64(vcvt_f64_f32(vget_low_f32(v1)), vld1q_f64(mean_d + m + 4));
-            const float64x2_t d1h = vsubq_f64(vcvt_high_f64_f32(v1), vld1q_f64(mean_d + m + 6));
-            vst1q_f64(sq_d + m, vfmaq_f64(vld1q_f64(sq_d + m), d0l, d0l));
-            vst1q_f64(sq_d + m + 2, vfmaq_f64(vld1q_f64(sq_d + m + 2), d0h, d0h));
-            vst1q_f64(sq_d + m + 4, vfmaq_f64(vld1q_f64(sq_d + m + 4), d1l, d1l));
-            vst1q_f64(sq_d + m + 6, vfmaq_f64(vld1q_f64(sq_d + m + 6), d1h, d1h));
-        }
-    }
-    alignas(64) double inv_std_d[mel_bands];
-    const double var_denom = double(spec.bessel_dof ? std::max(1, frames - 1) : frames);
-    for (int m = 0; m < mel_bands; ++m)
-        inv_std_d[m] = 1.0 / (std::sqrt(sq_d[m] / var_denom) + double(spec.norm_eps));
-
+    // Per-mel-bin mean/std normalization directly on [frames][128] -> sc.mel with m outer-tiled in 16-band NEON
+    // register tiles (zero inner-loop stack reloads/stores, 0-ULP identical FP64 accumulation order).
+    const float64x2_t vdenom = vdupq_n_f64(double(frames));
+    const float64x2_t vvdenom = vdupq_n_f64(double(spec.bessel_dof ? std::max(1, frames - 1) : frames));
+    const float64x2_t veps = vdupq_n_f64(double(spec.norm_eps));
+    const float64x2_t vone = vdupq_n_f64(1.0);
     sc.mel.resize(total);
     float *out = sc.mel.data();
     const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
     uint32x4_t bad = vdupq_n_u32(0u);
-    for (size_t f = 0; f < count; ++f) {
-        const float *row = logmel + f * size_t(mel_bands);
-        float *dst = out + f * size_t(mel_bands);
-        for (int m = 0; m < mel_bands; m += 8) {
-            const float32x4_t v0 = vld1q_f32(row + m);
-            const float32x4_t v1 = vld1q_f32(row + m + 4);
-            const float64x2_t z0l = vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v0)), vld1q_f64(mean_d + m)),
-                                              vld1q_f64(inv_std_d + m));
-            const float64x2_t z0h = vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v0), vld1q_f64(mean_d + m + 2)),
-                                              vld1q_f64(inv_std_d + m + 2));
-            const float64x2_t z1l = vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v1)), vld1q_f64(mean_d + m + 4)),
-                                              vld1q_f64(inv_std_d + m + 4));
-            const float64x2_t z1h = vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v1), vld1q_f64(mean_d + m + 6)),
-                                              vld1q_f64(inv_std_d + m + 6));
-            const float32x4_t y0 = vcvt_high_f32_f64(vcvt_f32_f64(z0l), z0h);
-            const float32x4_t y1 = vcvt_high_f32_f64(vcvt_f32_f64(z1l), z1h);
-            vst1q_f32(dst + m, y0);
-            vst1q_f32(dst + m + 4, y1);
+    const auto inv_std_vec = [&](float64x2_t q) noexcept {
+        return vdivq_f64(vone, vaddq_f64(vsqrtq_f64(vdivq_f64(q, vvdenom)), veps));
+    };
+    for (int m = 0; m < mel_bands; m += 16) {
+        float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0), s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+        float64x2_t s4 = vdupq_n_f64(0.0), s5 = vdupq_n_f64(0.0), s6 = vdupq_n_f64(0.0), s7 = vdupq_n_f64(0.0);
+        const float *col = logmel + m;
+        for (size_t f = 0; f < count; ++f, col += mel_bands) {
+            const float32x4_t v0 = vld1q_f32(col), v1 = vld1q_f32(col + 4);
+            const float32x4_t v2 = vld1q_f32(col + 8), v3 = vld1q_f32(col + 12);
+            s0 = vaddq_f64(s0, vcvt_f64_f32(vget_low_f32(v0)));
+            s1 = vaddq_f64(s1, vcvt_high_f64_f32(v0));
+            s2 = vaddq_f64(s2, vcvt_f64_f32(vget_low_f32(v1)));
+            s3 = vaddq_f64(s3, vcvt_high_f64_f32(v1));
+            s4 = vaddq_f64(s4, vcvt_f64_f32(vget_low_f32(v2)));
+            s5 = vaddq_f64(s5, vcvt_high_f64_f32(v2));
+            s6 = vaddq_f64(s6, vcvt_f64_f32(vget_low_f32(v3)));
+            s7 = vaddq_f64(s7, vcvt_high_f64_f32(v3));
+        }
+        const float64x2_t m0 = vdivq_f64(s0, vdenom), m1 = vdivq_f64(s1, vdenom);
+        const float64x2_t m2 = vdivq_f64(s2, vdenom), m3 = vdivq_f64(s3, vdenom);
+        const float64x2_t m4 = vdivq_f64(s4, vdenom), m5 = vdivq_f64(s5, vdenom);
+        const float64x2_t m6 = vdivq_f64(s6, vdenom), m7 = vdivq_f64(s7, vdenom);
+
+        float64x2_t q0 = vdupq_n_f64(0.0), q1 = vdupq_n_f64(0.0), q2 = vdupq_n_f64(0.0), q3 = vdupq_n_f64(0.0);
+        float64x2_t q4 = vdupq_n_f64(0.0), q5 = vdupq_n_f64(0.0), q6 = vdupq_n_f64(0.0), q7 = vdupq_n_f64(0.0);
+        col = logmel + m;
+        for (size_t f = 0; f < count; ++f, col += mel_bands) {
+            const float32x4_t v0 = vld1q_f32(col), v1 = vld1q_f32(col + 4);
+            const float32x4_t v2 = vld1q_f32(col + 8), v3 = vld1q_f32(col + 12);
+            const float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(v0)), m0);
+            const float64x2_t d1 = vsubq_f64(vcvt_high_f64_f32(v0), m1);
+            const float64x2_t d2 = vsubq_f64(vcvt_f64_f32(vget_low_f32(v1)), m2);
+            const float64x2_t d3 = vsubq_f64(vcvt_high_f64_f32(v1), m3);
+            const float64x2_t d4 = vsubq_f64(vcvt_f64_f32(vget_low_f32(v2)), m4);
+            const float64x2_t d5 = vsubq_f64(vcvt_high_f64_f32(v2), m5);
+            const float64x2_t d6 = vsubq_f64(vcvt_f64_f32(vget_low_f32(v3)), m6);
+            const float64x2_t d7 = vsubq_f64(vcvt_high_f64_f32(v3), m7);
+            q0 = vfmaq_f64(q0, d0, d0);
+            q1 = vfmaq_f64(q1, d1, d1);
+            q2 = vfmaq_f64(q2, d2, d2);
+            q3 = vfmaq_f64(q3, d3, d3);
+            q4 = vfmaq_f64(q4, d4, d4);
+            q5 = vfmaq_f64(q5, d5, d5);
+            q6 = vfmaq_f64(q6, d6, d6);
+            q7 = vfmaq_f64(q7, d7, d7);
+        }
+        const float64x2_t i0 = inv_std_vec(q0), i1 = inv_std_vec(q1), i2 = inv_std_vec(q2), i3 = inv_std_vec(q3);
+        const float64x2_t i4 = inv_std_vec(q4), i5 = inv_std_vec(q5), i6 = inv_std_vec(q6), i7 = inv_std_vec(q7);
+
+        col = logmel + m;
+        float *dst = out + m;
+        for (size_t f = 0; f < count; ++f, col += mel_bands, dst += mel_bands) {
+            const float32x4_t v0 = vld1q_f32(col), v1 = vld1q_f32(col + 4);
+            const float32x4_t v2 = vld1q_f32(col + 8), v3 = vld1q_f32(col + 12);
+            const float32x4_t y0 = vcvt_high_f32_f64(
+                vcvt_f32_f64(vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v0)), m0), i0)),
+                vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v0), m1), i1));
+            const float32x4_t y1 = vcvt_high_f32_f64(
+                vcvt_f32_f64(vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v1)), m2), i2)),
+                vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v1), m3), i3));
+            const float32x4_t y2 = vcvt_high_f32_f64(
+                vcvt_f32_f64(vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v2)), m4), i4)),
+                vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v2), m5), i5));
+            const float32x4_t y3 = vcvt_high_f32_f64(
+                vcvt_f32_f64(vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v3)), m6), i6)),
+                vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v3), m7), i7));
+            vst1q_f32(dst, y0);
+            vst1q_f32(dst + 4, y1);
+            vst1q_f32(dst + 8, y2);
+            vst1q_f32(dst + 12, y3);
             bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y0), exp_mask), exp_mask));
             bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y1), exp_mask), exp_mask));
+            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y2), exp_mask), exp_mask));
+            bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(y3), exp_mask), exp_mask));
         }
     }
     if (vmaxvq_u32(bad) != 0u)
@@ -466,7 +538,7 @@ inline float dw_pixel_tile(const float *src, int h_in_total, int ih_lo, int w_in
 template <DwInputAct Act>
 inline void depthwise_3x3_s2_tile(const float *in, int channels, int tile_h_in, int w_in, int h_in_total, int ih_lo,
                                   int oh_begin, int tile_h_out, int h_out_total, const float *weight, const float *bias,
-                                  const float *bias_in, float *out) {
+                                  const float *bias_in, float *out, int out_row_offset = 0) {
     const int w_out = (w_in + 1) / 2;
     const bool fast_w = (w_in >= 8 && (w_in % 8) == 0);
     const float32x4_t vz = vdupq_n_f32(0.f);
@@ -480,7 +552,7 @@ inline void depthwise_3x3_s2_tile(const float *in, int channels, int tile_h_in, 
             for (int l = 0; l < tile_h_out; ++l) {
                 const int oh = oh_begin + l;
                 for (int ow = 0; ow < w_out; ++ow)
-                    dst[size_t(oh) * size_t(w_out) + size_t(ow)] =
+                    dst[size_t(oh - out_row_offset) * size_t(w_out) + size_t(ow)] =
                         dw_pixel_tile<Act>(src, h_in_total, ih_lo, w_in, k, b_val, bi, oh, ow);
             }
             continue;
@@ -504,7 +576,7 @@ inline void depthwise_3x3_s2_tile(const float *in, int channels, int tile_h_in, 
         const float k6 = k[6], k7 = k[7], k8 = k[8];
         for (int l = 0; l < tile_h_out; ++l) {
             const int oh = oh_begin + l;
-            float *drow = dst + size_t(oh) * size_t(w_out);
+            float *drow = dst + size_t(oh - out_row_offset) * size_t(w_out);
             const int ih0 = oh * 2 - 1, ih1 = oh * 2, ih2 = oh * 2 + 1;
             const bool has0 = (ih0 >= 0), has2 = (ih2 < h_in_total);
             const float *r0 = has0 ? src + size_t(ih0 - ih_lo) * size_t(w_in) : nullptr;

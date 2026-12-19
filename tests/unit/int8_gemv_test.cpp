@@ -429,25 +429,51 @@ void verify_q4_b64_exactness() {
                 std::vector<float> xf(batch * cols, 0.f);
                 std::vector<int8_t> xq(batch * cols, 0);
                 std::vector<float> xs(batch * n_blk, 0.f);
+                std::vector<int32_t> xb(batch * n_blk, -123456);
                 for (size_t b = 0; b < batch; ++b) {
-                    if (b == 3)
+                    if (b == 3) {
+                        std::fill_n(xb.data() + b * n_blk, n_blk, 0);
                         continue; // all-zero item inside batch
+                    }
                     for (size_t c = 0; c < cols; ++c)
                         xf[b * cols + c] = std::cos(float((b + 1) * 17 + c * 9) * 0.11f);
                     (void)dictate::simd::quantize_vec_b64(xf.data() + b * cols, xq.data() + b * cols,
-                                                          xs.data() + b * n_blk, cols);
+                                                          xs.data() + b * n_blk, xb.data() + b * n_blk, cols);
+                    for (size_t blk = 0; blk < n_blk; ++blk) {
+                        int32_t sum = 0;
+                        for (size_t j = 0; j < 64u; ++j)
+                            sum += int32_t(xq[b * cols + blk * 64u + j]);
+                        check(xb[b * n_blk + blk] == sum * 8, "quantize_vec_b64 fused x_bias8 matches 8*sum(q)");
+                    }
                 }
 
                 std::vector<float> yg(batch * rows, -999.f), ytg(batch * rows, -999.f);
+                std::vector<float> ygp(batch * rows, -999.f), ytgp(batch * rows, -999.f);
+                std::vector<float> yg_sdot(batch * rows, -999.f), yg_i8mm(batch * rows, -999.f);
+                std::vector<float> ytg_sdot(batch * rows, -999.f), ytg_i8mm(batch * rows, -999.f);
                 dictate::simd::gemm4_b64(m, xq.data(), xs.data(), batch, yg.data(), 4);
+                dictate::simd::gemm4_b64(m, xq.data(), xs.data(), xb.data(), batch, ygp.data(), 4);
+                dictate::simd::gemm4_b64_isa(m, xq.data(), xs.data(), xb.data(), batch, yg_sdot.data(), 4,
+                                             dictate::simd::GemmIsa::sdot);
+                dictate::simd::gemm4_b64_isa(m, xq.data(), xs.data(), xb.data(), batch, yg_i8mm.data(), 4,
+                                             dictate::simd::GemmIsa::i8mm);
                 dictate::simd::LaneTeam team(4);
                 team.gemm4_b64(m, xq.data(), xs.data(), batch, ytg.data());
+                team.gemm4_b64(m, xq.data(), xs.data(), xb.data(), batch, ytgp.data());
+                team.gemm4_b64_isa(m, xq.data(), xs.data(), xb.data(), batch, ytg_sdot.data(),
+                                   dictate::simd::GemmIsa::sdot);
+                team.gemm4_b64_isa(m, xq.data(), xs.data(), xb.data(), batch, ytg_i8mm.data(),
+                                   dictate::simd::GemmIsa::i8mm);
 
                 std::vector<float> yv(rows, -999.f), ytv(rows, -999.f);
+                std::vector<float> yvp(rows, -999.f), ytvp(rows, -999.f);
                 const size_t stride = cols >> 1;
                 for (size_t b = 0; b < batch; ++b) {
                     dictate::simd::gemv4_b64(m, xq.data() + b * cols, xs.data() + b * n_blk, yv.data(), 4);
+                    dictate::simd::gemv4_b64(m, xq.data() + b * cols, xs.data() + b * n_blk, xb.data() + b * n_blk,
+                                             yvp.data(), 4);
                     team.gemv4_b64(m, xq.data() + b * cols, xs.data() + b * n_blk, ytv.data());
+                    team.gemv4_b64(m, xq.data() + b * cols, xs.data() + b * n_blk, xb.data() + b * n_blk, ytvp.data());
                     for (size_t r = 0; r < rows; ++r) {
                         float acc = 0.f;
                         for (size_t blk = 0; blk < n_blk; ++blk) {
@@ -464,9 +490,18 @@ void verify_q4_b64_exactness() {
                         }
                         const float expected = with_bias ? (m.bias[r] + acc) : acc;
                         check(yv[r] == expected, "gemv4_b64 matches scalar reference bit-for-bit");
+                        check(yvp[r] == expected, "gemv4_b64(x_bias8) matches scalar reference bit-for-bit");
                         check(ytv[r] == expected, "LaneTeam::gemv4_b64 matches scalar reference bit-for-bit");
+                        check(ytvp[r] == expected, "LaneTeam::gemv4_b64(x_bias8) matches scalar reference bit-for-bit");
                         check(yg[b * rows + r] == expected, "gemm4_b64 matches gemv4_b64 bit-for-bit");
+                        check(ygp[b * rows + r] == expected, "gemm4_b64(x_bias8) matches gemv4_b64 bit-for-bit");
+                        check(yg_sdot[b * rows + r] == expected, "gemm4_b64 sdot matches scalar ref 0-ULP");
+                        check(yg_i8mm[b * rows + r] == yg_sdot[b * rows + r], "gemm4_b64 i8mm matches sdot 0-ULP");
                         check(ytg[b * rows + r] == expected, "LaneTeam::gemm4_b64 matches gemv4_b64 bit-for-bit");
+                        check(ytgp[b * rows + r] == expected, "LaneTeam::gemm4_b64(x_bias8) matches gemv4_b64 bit-for-bit");
+                        check(ytg_sdot[b * rows + r] == expected, "LaneTeam::gemm4_b64 sdot matches scalar ref 0-ULP");
+                        check(ytg_i8mm[b * rows + r] == ytg_sdot[b * rows + r],
+                              "LaneTeam::gemm4_b64 i8mm matches sdot 0-ULP");
                     }
                 }
             }
@@ -494,6 +529,33 @@ void verify_q4_b64_exactness() {
     }
     check(threw_nan, "quantize_matrix4_b64 rejects NaN weights");
 }
+void verify_i8mm_batch15_q4_extremes() {
+    // Exercise 4x8 x-packed i8mm + 4x4/4x2/1 sdot tails (batch = 15, non-mult-of-4 rows = 13) with extreme INT8 inputs.
+    constexpr size_t rows = 13, cols = 128, batch = 15;
+    std::vector<int8_t> x8(batch * cols);
+    std::vector<float> wf(rows * cols), xs(batch * (cols / 64u), 1.f), bias(rows, 0.5f);
+    for (size_t i = 0; i < x8.size(); ++i)
+        x8[i] = static_cast<int8_t>((int(i * 53u + 7u) % 255) - 127);
+    x8[0] = -128;
+    for (size_t i = 0; i < wf.size(); ++i)
+        wf[i] = std::sin(float(i + 1) * 0.21f);
+    const auto m4 = dictate::simd::quantize_matrix4_b64(wf.data(), bias.data(), rows, cols);
+    std::vector<int32_t> xb(batch * (cols / 64u), 0);
+    for (size_t t = 0; t < batch; ++t) {
+        for (size_t b = 0; b < cols / 64u; ++b) {
+            int32_t sum = 0;
+            for (size_t j = 0; j < 64u; ++j)
+                sum += int32_t(x8[t * cols + b * 64u + j]);
+            xb[t * (cols / 64u) + b] = sum * 8;
+        }
+    }
+    std::vector<float> y_sdot(batch * rows), y_i8mm(batch * rows);
+    dictate::simd::LaneTeam team(2);
+    team.gemm4_b64_isa(m4, x8.data(), xs.data(), xb.data(), batch, y_sdot.data(), dictate::simd::GemmIsa::sdot);
+    team.gemm4_b64_isa(m4, x8.data(), xs.data(), xb.data(), batch, y_i8mm.data(), dictate::simd::GemmIsa::i8mm);
+    for (size_t i = 0; i < y_sdot.size(); ++i)
+        check(y_i8mm[i] == y_sdot[i], "i8mm Q4_b64 batch=15 extreme INT8 matches sdot 0-ULP");
+}
 } // namespace
 
 int main() {
@@ -501,6 +563,7 @@ int main() {
           "perf_lanes bounds");
     verify_b64_exactness_and_outlier_isolation();
     verify_q4_b64_exactness();
+    verify_i8mm_batch15_q4_extremes();
     verify_k_contract_and_canary();
     verify_nonfinite_rejection();
     verify_wide_scale_product();

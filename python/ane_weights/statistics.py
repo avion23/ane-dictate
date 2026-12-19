@@ -211,6 +211,14 @@ def _bca_quantile_probs(z0: float, acc: float, alpha: float, n_boot: int) -> tup
     )
 
 
+def _row_sums_exact(arr_i: np.ndarray, v_idx: np.ndarray, *, safe_int64: bool) -> np.ndarray:
+    """Computes row sums over `arr_i[v_idx]` without int64 wraparound when `u_cnt * max|arr_i|` exceeds 2^62."""
+    if safe_int64:
+        return np.sum(arr_i[v_idx], axis=1)
+    py_vals = arr_i.tolist()
+    return np.array([sum(py_vals[k] for k in row) for row in v_idx.tolist()], dtype=object)
+
+
 def _exact_int_tie_counts_same_den(
     s_diff: np.ndarray,
     s_den: np.ndarray,
@@ -221,14 +229,15 @@ def _exact_int_tie_counts_same_den(
     """Counts exact `<` and `==` bootstrap draws against observed `scale * obs_diff / obs_den` via cross-products."""
     if scale == 0.0:
         return 0, int(s_diff.size)
-    max_d = int(np.max(np.abs(s_diff))) if s_diff.size else 0
-    max_n = int(np.max(s_den)) if s_den.size else 0
-    if max(max_d, 1) * max(obs_den, 1) < (1 << 61) and max(abs(obs_diff), 1) * max(max_n, 1) < (1 << 61):
-        lhs = s_diff.astype(np.int64) * np.int64(obs_den)
-        rhs = np.int64(obs_diff) * s_den.astype(np.int64)
-        eq = int(np.sum(lhs == rhs))
-        lt = int(np.sum(lhs < rhs if scale > 0.0 else lhs > rhs))
-        return lt, eq
+    if s_diff.dtype != object and s_den.dtype != object:
+        max_d = int(np.max(np.abs(s_diff))) if s_diff.size else 0
+        max_n = int(np.max(s_den)) if s_den.size else 0
+        if max(max_d, 1) * max(obs_den, 1) < (1 << 61) and max(abs(obs_diff), 1) * max(max_n, 1) < (1 << 61):
+            lhs = s_diff.astype(np.int64) * np.int64(obs_den)
+            rhs = np.int64(obs_diff) * s_den.astype(np.int64)
+            eq = int(np.sum(lhs == rhs))
+            lt = int(np.sum(lhs < rhs if scale > 0.0 else lhs > rhs))
+            return lt, eq
     lt = 0
     eq = 0
     pos_scale = scale > 0.0
@@ -393,8 +402,29 @@ def paired_ratio_bootstrap(
         obs_da_i = int(sum(int(v) for v in da_i))
         obs_nb_i = int(sum(int(v) for v in nb_i))
         obs_db_i = int(sum(int(v) for v in db_i))
-        diff_i = nb_i - na_i
-        int_counts = (na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, diff_i)
+        # Guard int64 addition/summation BEFORE `nb_i - na_i` and `np.sum(arr[v_idx], axis=1)`.
+        max_na = int(np.max(np.abs(na_i))) if na_i.size else 0
+        max_da = int(np.max(np.abs(da_i))) if da_i.size else 0
+        max_nb = int(np.max(np.abs(nb_i))) if nb_i.size else 0
+        max_db = int(np.max(np.abs(db_i))) if db_i.size else 0
+        safe_diff_sub = (max_na + max_nb) < (1 << 62)
+        diff_i = (nb_i - na_i) if safe_diff_sub else np.array(
+            [int(b) - int(a) for a, b in zip(na_i.tolist(), nb_i.tolist(), strict=True)],
+            dtype=object,
+        )
+        max_diff = (
+            int(np.max(np.abs(diff_i)))
+            if (safe_diff_sub and diff_i.size)
+            else max((abs(int(v)) for v in diff_i.tolist()), default=0)
+        )
+        safe_sums = {
+            "diff": safe_diff_sub and (u_cnt * max_diff < (1 << 62)),
+            "na": u_cnt * max_na < (1 << 62),
+            "da": u_cnt * max_da < (1 << 62),
+            "nb": u_cnt * max_nb < (1 << 62),
+            "db": u_cnt * max_db < (1 << 62),
+        }
+        int_counts = (na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, diff_i, safe_sums)
 
     sym_tol = 1e-12 * max(abs(est_a) + abs(est_b), abs(delta_hat), 0.0)
     rng = np.random.default_rng(seed)
@@ -416,10 +446,10 @@ def paired_ratio_bootstrap(
                 chunk_d = scale * (s_diff / s_dv)
                 deltas_list.append(chunk_d)
                 if int_counts is not None:
-                    _, da_i, _, _, obs_na_i, obs_da_i, obs_nb_i, _, diff_i = int_counts
+                    _, da_i, _, _, obs_na_i, obs_da_i, obs_nb_i, _, diff_i, safe_sums = int_counts
                     obs_diff_i = obs_nb_i - obs_na_i
-                    s_d_i = np.sum(diff_i[v_idx], axis=1)
-                    s_n_i = np.sum(da_i[v_idx], axis=1)
+                    s_d_i = _row_sums_exact(diff_i, v_idx, safe_int64=safe_sums["diff"])
+                    s_n_i = _row_sums_exact(da_i, v_idx, safe_int64=safe_sums["da"])
                     lt_c, eq_c = _exact_int_tie_counts_same_den(s_d_i, s_n_i, obs_diff_i, obs_da_i, scale)
                 elif sym_tol == 0.0:
                     lt_c = int(np.sum(chunk_d < delta_hat))
@@ -440,12 +470,12 @@ def paired_ratio_bootstrap(
                 chunk_d = scale * (s_nb / s_dbv - s_na / s_dav)
                 deltas_list.append(chunk_d)
                 if int_counts is not None:
-                    na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, _ = int_counts
+                    na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, _, safe_sums = int_counts
                     lt_c, eq_c = _exact_int_tie_counts_diff_den(
-                        np.sum(na_i[v_idx], axis=1),
-                        np.sum(da_i[v_idx], axis=1),
-                        np.sum(nb_i[v_idx], axis=1),
-                        np.sum(db_i[v_idx], axis=1),
+                        _row_sums_exact(na_i, v_idx, safe_int64=safe_sums["na"]),
+                        _row_sums_exact(da_i, v_idx, safe_int64=safe_sums["da"]),
+                        _row_sums_exact(nb_i, v_idx, safe_int64=safe_sums["nb"]),
+                        _row_sums_exact(db_i, v_idx, safe_int64=safe_sums["db"]),
                         obs_na_i,
                         obs_da_i,
                         obs_nb_i,
@@ -665,60 +695,144 @@ def paired_latency_test(
 
     pool_a = np.concatenate(clusters_a)
     pool_b = np.concatenate(clusters_b)
-    p90_a = float(np.quantile(pool_a, 0.90, method="inverted_cdf"))
-    p90_b = float(np.quantile(pool_b, 0.90, method="inverted_cdf"))
+
+    def _p90_inverted_cdf_idx(n_elems: int) -> int:
+        return max(0, int(math.ceil(0.90 * n_elems)) - 1)
+
+    def _p90_1d(arr: np.ndarray) -> float:
+        k = _p90_inverted_cdf_idx(int(arr.size))
+        return float(np.partition(arr, k)[k])
+
+    p90_a = _p90_1d(pool_a)
+    p90_b = _p90_1d(pool_b)
     p90_delta = p90_b - p90_a
+
+    lens_a = np.array([c.size for c in clusters_a], dtype=np.intp)
+    lens_b = np.array([c.size for c in clusters_b], dtype=np.intp)
+    same_len_a = bool(np.all(lens_a == lens_a[0]))
+    same_len_b = bool(np.all(lens_b == lens_b[0]))
+
+    def _csr_p90_rows(
+        flat: np.ndarray,
+        offs: np.ndarray,
+        lens: np.ndarray,
+        idx_mat: np.ndarray,
+    ) -> np.ndarray:
+        n_rows = int(idx_mat.shape[0])
+        out = np.empty(n_rows, dtype=np.float64)
+        for r_i in range(n_rows):
+            pick = idx_mat[r_i]
+            ls = lens[pick]
+            total = int(np.sum(ls))
+            cum = np.cumsum(ls)
+            starts = cum - ls
+            gather = np.arange(total, dtype=np.intp) - np.repeat(starts, ls) + np.repeat(offs[pick], ls)
+            buf = flat[gather]
+            k = _p90_inverted_cdf_idx(total)
+            buf.partition(k)
+            out[r_i] = float(buf[k])
+        return out
+
+    offs_a = np.zeros(u_cnt, dtype=np.intp)
+    offs_a[1:] = np.cumsum(lens_a[:-1])
+    offs_b = np.zeros(u_cnt, dtype=np.intp)
+    offs_b[1:] = np.cumsum(lens_b[:-1])
 
     q_reps = min(n_resamples, 4000)
     rng = np.random.default_rng(seed + 7)
+    picks = rng.integers(0, u_cnt, size=(q_reps, u_cnt))
     p90_deltas = np.empty(q_reps, dtype=np.float64)
-    for r_i in range(q_reps):
-        pick = rng.integers(0, u_cnt, size=u_cnt)
-        sa = np.concatenate([clusters_a[int(k)] for k in pick])
-        sb = np.concatenate([clusters_b[int(k)] for k in pick])
-        qa = float(np.quantile(sa, 0.90, method="inverted_cdf"))
-        qb = float(np.quantile(sb, 0.90, method="inverted_cdf"))
-        p90_deltas[r_i] = qb - qa
+    chunk_sz = 512
+
+    if same_len_a and same_len_b:
+        mat_a = np.stack(clusters_a, axis=0)
+        mat_b = np.stack(clusters_b, axis=0)
+        tot_a = u_cnt * int(lens_a[0])
+        tot_b = u_cnt * int(lens_b[0])
+        k_a = _p90_inverted_cdf_idx(tot_a)
+        k_b = _p90_inverted_cdf_idx(tot_b)
+        for s0 in range(0, q_reps, chunk_sz):
+            s1 = min(q_reps, s0 + chunk_sz)
+            pk = picks[s0:s1]
+            sa = mat_a[pk].reshape(s1 - s0, tot_a)
+            sb = mat_b[pk].reshape(s1 - s0, tot_b)
+            sa.partition(k_a, axis=1)
+            sb.partition(k_b, axis=1)
+            p90_deltas[s0:s1] = sb[:, k_b] - sa[:, k_a]
+    else:
+        qa_arr = _csr_p90_rows(pool_a, offs_a, lens_a, picks)
+        qb_arr = _csr_p90_rows(pool_b, offs_b, lens_b, picks)
+        p90_deltas[:] = qb_arr - qa_arr
 
     lo_q, hi_q = alpha / 2.0, 1.0 - alpha / 2.0
     p90_ci = [float(np.quantile(p90_deltas, lo_q)), float(np.quantile(p90_deltas, hi_q))]
 
     obs_abs = abs(p90_delta)
     tol = max(1e-12, 1e-11 * max(abs(p90_a), abs(p90_b), obs_abs))
+    thresh = obs_abs - tol
+
+    def _eval_swap_matrix(swaps: np.ndarray, *, weight: int) -> int:
+        n_rows = int(swaps.shape[0])
+        if same_len_a and same_len_b and int(lens_a[0]) == int(lens_b[0]):
+            mat_ab = np.stack([np.stack(clusters_a, axis=0), np.stack(clusters_b, axis=0)], axis=0)
+            tot = u_cnt * int(lens_a[0])
+            k_ab = _p90_inverted_cdf_idx(tot)
+            col_idx = np.arange(u_cnt, dtype=np.intp)[None, :]
+            ext = 0
+            for s0 in range(0, n_rows, chunk_sz):
+                s1 = min(n_rows, s0 + chunk_sz)
+                sw = swaps[s0:s1]
+                pa = mat_ab[sw, col_idx].reshape(s1 - s0, tot)
+                pb = mat_ab[1 - sw, col_idx].reshape(s1 - s0, tot)
+                pa.partition(k_ab, axis=1)
+                pb.partition(k_ab, axis=1)
+                ext += int(np.count_nonzero(np.abs(pb[:, k_ab] - pa[:, k_ab]) >= thresh))
+            return ext * weight
+
+        pool_ab = np.concatenate([pool_a, pool_b])
+        offs_ab = np.stack([offs_a, offs_b + pool_a.size], axis=0)
+        lens_ab = np.stack([lens_a, lens_b], axis=0)
+        ext = 0
+        for r_i in range(n_rows):
+            sw = swaps[r_i]
+            cols = np.arange(u_cnt, dtype=np.intp)
+            la = lens_ab[sw, cols]
+            lb = lens_ab[1 - sw, cols]
+            oa = offs_ab[sw, cols]
+            ob = offs_ab[1 - sw, cols]
+            ta = int(np.sum(la))
+            tb = int(np.sum(lb))
+            ca = np.cumsum(la)
+            cb = np.cumsum(lb)
+            ga = np.arange(ta, dtype=np.intp) - np.repeat(ca - la, la) + np.repeat(oa, la)
+            gb = np.arange(tb, dtype=np.intp) - np.repeat(cb - lb, lb) + np.repeat(ob, lb)
+            ba = pool_ab[ga]
+            bb = pool_ab[gb]
+            ka = _p90_inverted_cdf_idx(ta)
+            kb = _p90_inverted_cdf_idx(tb)
+            ba.partition(ka)
+            bb.partition(kb)
+            if abs(float(bb[kb]) - float(ba[ka])) >= thresh:
+                ext += weight
+        return ext
+
     if obs_abs <= 1e-12:
         p90_p_value = 1.0
         p90_exact = True
     elif u_cnt <= 12:
         half_states = 1 << (u_cnt - 1)
-        extreme = 0
-        for mask in range(half_states):
-            pa_list = [clusters_a[0]]
-            pb_list = [clusters_b[0]]
-            for c_i in range(1, u_cnt):
-                if (mask >> (c_i - 1)) & 1:
-                    pa_list.append(clusters_b[c_i])
-                    pb_list.append(clusters_a[c_i])
-                else:
-                    pa_list.append(clusters_a[c_i])
-                    pb_list.append(clusters_b[c_i])
-            qa = float(np.quantile(np.concatenate(pa_list), 0.90, method="inverted_cdf"))
-            qb = float(np.quantile(np.concatenate(pb_list), 0.90, method="inverted_cdf"))
-            if abs(qb - qa) >= obs_abs - tol:
-                extreme += 2
+        swaps = np.zeros((half_states, u_cnt), dtype=np.intp)
+        if u_cnt > 1:
+            masks = np.arange(half_states, dtype=np.int64)[:, None]
+            swaps[:, 1:] = (masks >> np.arange(u_cnt - 1, dtype=np.int64)) & 1
+        extreme = _eval_swap_matrix(swaps, weight=2)
         p90_p_value = float(extreme / float(1 << u_cnt))
         p90_exact = True
     else:
         q_perm = max(2000, min(n_resamples, 10000))
         rng_p = np.random.default_rng(seed + 13)
-        extreme = 0
-        for _ in range(q_perm):
-            swaps = rng_p.integers(0, 2, size=u_cnt)
-            pa_list = [clusters_b[c_i] if swaps[c_i] else clusters_a[c_i] for c_i in range(u_cnt)]
-            pb_list = [clusters_a[c_i] if swaps[c_i] else clusters_b[c_i] for c_i in range(u_cnt)]
-            qa = float(np.quantile(np.concatenate(pa_list), 0.90, method="inverted_cdf"))
-            qb = float(np.quantile(np.concatenate(pb_list), 0.90, method="inverted_cdf"))
-            if abs(qb - qa) >= obs_abs - tol:
-                extreme += 1
+        swaps = rng_p.integers(0, 2, size=(q_perm, u_cnt))
+        extreme = _eval_swap_matrix(swaps, weight=1)
         p90_p_value = float((1 + extreme) / (1 + q_perm))
         p90_exact = False
 
@@ -1003,12 +1117,15 @@ def calibration_diagnostics(
     *,
     target_risk: float = 0.02,
     confidence_level: float = 0.95,
+    ucb_cap: float | None = None,
 ) -> dict[str, Any]:
     """Proper scoring rules (ECE, MCE, Brier, NLL) + tie-unbiased AURC and exact-boundary fast_confidence tau*."""
     if len(confidences) != len(correct):
         raise ValueError(f"{len(confidences)} confidences for {len(correct)} correctness flags")
     if not 0 <= target_risk <= 1 or not 0 < confidence_level < 1:
         raise ValueError("target_risk must be in [0, 1] and confidence_level in (0, 1)")
+    if ucb_cap is not None and (not math.isfinite(ucb_cap) or not 0.0 <= ucb_cap <= 1.0):
+        raise ValueError(f"ucb_cap must be finite and in [0, 1], got {ucb_cap!r}")
     flags = _binary_flags(correct, "correct")
     pairs = [(float(c), ok) for c, ok in zip(confidences, flags, strict=True) if c is not None]
     if not pairs:
@@ -1063,7 +1180,7 @@ def calibration_diagnostics(
     oracle_aurc = float(np.mean(np.cumsum(oracle_errors) / ks))
     e_aurc = float(max(0.0, aurc - oracle_aurc))
 
-    ucb_cap = max(2.0 * target_risk, 0.05)
+    eff_ucb_cap = min(1.0, 2.0 * target_risk) if ucb_cap is None else float(ucb_cap)
     alpha_cp = 1.0 - confidence_level
     best_tau: float | None = None
     best_cov = 0.0
@@ -1082,7 +1199,7 @@ def calibration_diagnostics(
             ucb = 1.0
         else:
             ucb = float(beta_dist.ppf(1.0 - alpha_cp, err_k + 1, k - err_k))
-        if ucb <= ucb_cap:
+        if ucb <= eff_ucb_cap:
             best_tau = float(sorted_confs[k - 1])
             best_cov = 100.0 * k / float(n_words)
             best_emp_risk = emp_r
@@ -1101,6 +1218,7 @@ def calibration_diagnostics(
         "oracle_aurc": round(oracle_aurc, 5),
         "e_aurc": round(e_aurc, 5),
         "target_risk": target_risk,
+        "ucb_cap": eff_ucb_cap,
         "recommended_fast_confidence": best_tau,
         "fast_commit_coverage_pct": round(best_cov, 2) if best_tau is not None else 0.0,
         "fast_commit_empirical_risk": round(best_emp_risk, 5) if best_emp_risk is not None else None,

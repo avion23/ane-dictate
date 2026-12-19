@@ -1710,6 +1710,55 @@ int main() {
         dictate_engine_destroy(eng);
     }
     {
+        class DraftTelemetryMockTranscriber final : public dictate::Transcriber {
+            uint64_t call_idx_ = 0;
+          public:
+            const char *encoder_device() const override { return "DraftMock"; }
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return ""; }
+            std::vector<dictate::Word> transcribe_words(const float *, size_t n, dictate::Language) override {
+                ++call_idx_;
+                timing_.draft_offered = call_idx_ * 4u;
+                timing_.draft_accepted = call_idx_ * 3u;
+                return {{"ok", 0, n, 0.99f, 0.9f}};
+            }
+        };
+        auto tr = std::make_unique<DraftTelemetryMockTranscriber>();
+        dictate_engine_c *eng = dictate_engine_create();
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream for draft telemetry");
+        std::vector<float> speech(6400);
+        for (size_t i = 0; i < speech.size(); ++i)
+            speech[i] = (i & 1u) ? 0.25f : -0.25f;
+        dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.25f);
+        dictate_poll_snapshot_c s1{};
+        dictate_engine_poll_stream(eng, &s1);
+        check(s1.last_draft_offered == 4u && s1.last_draft_accepted == 3u && s1.stream_draft_offered == 4u &&
+                  s1.stream_draft_accepted == 3u,
+              "poll_stream propagates per-pass and cumulative draft_offered/draft_accepted");
+        dictate_poll_snapshot_free(&s1);
+
+        (void)dictate_reset_segment(eng);
+        dictate_engine_apply_pending_segment_reset(eng);
+        dictate_poll_snapshot_c s_rst{};
+        dictate_engine_poll_stream(eng, &s_rst);
+        check(s_rst.last_draft_offered == 0u && s_rst.last_draft_accepted == 0u &&
+                  s_rst.stream_draft_offered == 0u && s_rst.stream_draft_accepted == 0u,
+              "segment reset zeroes last and stream draft telemetry counters");
+        dictate_poll_snapshot_free(&s_rst);
+
+        dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.25f);
+        dictate_poll_snapshot_c s_fin{};
+        dictate_engine_stop_stream(eng, &s_fin);
+        check(s_fin.last_draft_offered == 8u && s_fin.last_draft_accepted == 6u &&
+                  s_fin.stream_draft_offered == 8u && s_fin.stream_draft_accepted == 6u,
+              "post-reset stop_stream accumulates fresh segment draft telemetry");
+        dictate_poll_snapshot_free(&s_fin);
+        dictate_engine_destroy(eng);
+    }
+    {
         char pre_err[256]{};
         double pre_ms = -1.0;
         check(dictate_prewarm_e5(nullptr, DICTATE_PRECISION_Q4, &pre_ms, pre_err, sizeof(pre_err)) == 1 &&

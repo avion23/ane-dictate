@@ -751,6 +751,40 @@ void run_rows_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *
                                 y + r);
 }
 
+bool probe_i8mm() noexcept {
+#if defined(__APPLE__)
+    int val = 0;
+    size_t sz = sizeof(val);
+    return sysctlbyname("hw.optional.arm.FEAT_I8MM", &val, &sz, nullptr, 0) == 0 && val == 1;
+#else
+    return false;
+#endif
+}
+
+__attribute__((target("i8mm"))) inline int8x16_t i8mm_pair_lo(int8x16_t a, int8x16_t b) noexcept {
+    return vcombine_s8(vget_low_s8(a), vget_low_s8(b));
+}
+
+__attribute__((target("i8mm"))) inline int8x16_t i8mm_pair_hi(int8x16_t a, int8x16_t b) noexcept {
+    return vcombine_s8(vget_high_s8(a), vget_high_s8(b));
+}
+
+__attribute__((target("i8mm"))) inline void pack_x8_panel(const int8_t *__restrict__ x, size_t cols,
+                                                         int8_t *__restrict__ out) noexcept {
+    const size_t pstride = cols * 2u;
+    for (size_t p = 0; p < 4u; ++p) {
+        const int8_t *x0 = x + (2u * p) * cols;
+        const int8_t *x1 = x0 + cols;
+        int8_t *dst = out + p * pstride;
+        for (size_t c = 0; c < cols; c += 16u) {
+            const int8x16_t a = vld1q_s8(x0 + c);
+            const int8x16_t b = vld1q_s8(x1 + c);
+            vst1q_s8(dst + 2u * c, i8mm_pair_lo(a, b));
+            vst1q_s8(dst + 2u * c + 16u, i8mm_pair_hi(a, b));
+        }
+    }
+}
+
 struct JobB64 {
     Matrix8View m;
     const int8_t *x;
@@ -758,10 +792,14 @@ struct JobB64 {
     float *y;
     size_t chunk_rows;
     bool static_split;
+    RowChunkHook hook;
+    void *hook_ctx;
     alignas(128) std::atomic<size_t> next_row;
 
-    JobB64(Matrix8View m_, const int8_t *x_, const float *xs_, float *y_, size_t chunk_, bool static_split_ = false)
-        : m(m_), x(x_), x_scales(xs_), y(y_), chunk_rows(chunk_), static_split(static_split_), next_row(0) {}
+    JobB64(Matrix8View m_, const int8_t *x_, const float *xs_, float *y_, size_t chunk_, bool static_split_ = false,
+           RowChunkHook hook_ = nullptr, void *hook_ctx_ = nullptr)
+        : m(m_), x(x_), x_scales(xs_), y(y_), chunk_rows(chunk_), static_split(static_split_), hook(hook_),
+          hook_ctx(hook_ctx_), next_row(0) {}
 };
 
 template <bool HasBias> void run_lane_b64(void *ctx, size_t lane) {
@@ -769,17 +807,41 @@ template <bool HasBias> void run_lane_b64(void *ctx, size_t lane) {
     const Matrix8View m = p.m;
     if (p.static_split) {
         const size_t r0 = lane * p.chunk_rows;
-        if (r0 < m.rows)
-            run_rows_b64<HasBias>(m, p.x, p.x_scales, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
+        if (r0 < m.rows) {
+            const size_t r1 = std::min(m.rows, r0 + p.chunk_rows);
+            run_rows_b64<HasBias>(m, p.x, p.x_scales, p.y, r0, r1);
+            if (p.hook)
+                p.hook(p.hook_ctx, lane, r0, r1);
+        }
         return;
     }
     for (;;) {
         const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
         if (r0 >= m.rows)
             break;
-        run_rows_b64<HasBias>(m, p.x, p.x_scales, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
+        const size_t r1 = std::min(m.rows, r0 + p.chunk_rows);
+        run_rows_b64<HasBias>(m, p.x, p.x_scales, p.y, r0, r1);
+        if (p.hook)
+            p.hook(p.hook_ctx, lane, r0, r1);
     }
 }
+
+struct GemmJobB64 {
+    Matrix8View m;
+    const int8_t *x;
+    const float *x_scale;
+    size_t batch;
+    float *y;
+    size_t chunk_rows;
+    RowChunkHook hook;
+    void *hook_ctx;
+    alignas(128) std::atomic<size_t> next_row;
+
+    GemmJobB64(Matrix8View m_, const int8_t *x_, const float *xs_, size_t batch_, float *y_, size_t chunk_,
+               RowChunkHook hook_ = nullptr, void *hook_ctx_ = nullptr)
+        : m(m_), x(x_), x_scale(xs_), batch(batch_), y(y_), chunk_rows(chunk_), hook(hook_), hook_ctx(hook_ctx_),
+          next_row(0) {}
+};
 
 template <bool HasBias>
 void run_gemm_rows_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t r_start,
@@ -836,14 +898,17 @@ void run_gemm_rows_b64(Matrix8View m, const int8_t *x, const float *x_scales, si
     }
 }
 
-template <bool HasBias> void run_gemm_lane_b64(void *ctx, size_t /*lane*/) {
-    auto &p = *static_cast<GemmJob *>(ctx);
+template <bool HasBias> void run_gemm_lane_b64(void *ctx, size_t lane) {
+    auto &p = *static_cast<GemmJobB64 *>(ctx);
     const Matrix8View m = p.m;
     for (;;) {
         const size_t r0 = p.next_row.fetch_add(p.chunk_rows, std::memory_order_relaxed);
         if (r0 >= m.rows)
             break;
-        run_gemm_rows_b64<HasBias>(m, p.x, p.x_scale, p.batch, p.y, r0, std::min(m.rows, r0 + p.chunk_rows));
+        const size_t r1 = std::min(m.rows, r0 + p.chunk_rows);
+        run_gemm_rows_b64<HasBias>(m, p.x, p.x_scale, p.batch, p.y, r0, r1);
+        if (p.hook)
+            p.hook(p.hook_ctx, lane, r0, r1);
     }
 }
 
@@ -863,7 +928,16 @@ constexpr size_t stream_chunk_rows(size_t rows, size_t lanes) noexcept {
 }
 
 constexpr size_t gemm_chunk_rows(size_t rows, size_t batch, size_t lanes) noexcept {
-    return batch <= 12u ? stream_chunk_rows(rows, lanes) : size_t(32);
+    if (batch <= 12u)
+        return stream_chunk_rows(rows, lanes);
+    if (rows >= 8192u) {
+        const size_t eff = std::max<size_t>(lanes, 1u);
+        if (eff == 1u)
+            return rows;
+        const size_t target = (rows / (eff * 16u)) & ~size_t(31u);
+        return std::clamp<size_t>(target, size_t(64u), size_t(128u));
+    }
+    return size_t(32u);
 }
 
 inline uint64_t read_cntvct() {
@@ -883,7 +957,8 @@ constexpr uint64_t us_to_ticks(uint64_t freq_hz, uint64_t us) noexcept {
     return (eff_freq * us + 999999ull) / 1000000ull;
 }
 
-static_assert(stream_chunk_rows(16384, 6) == 456 && gemm_chunk_rows(16384, 48, 6) == 32 &&
+static_assert(stream_chunk_rows(16384, 6) == 456 && gemm_chunk_rows(16384, 48, 6) == 128 &&
+              gemm_chunk_rows(16384, 48, 8) == 128 && gemm_chunk_rows(6144, 48, 8) == 32 &&
               us_to_ticks(24000000, 100) == 2400);
 
 constexpr uintptr_t kLaneWakeIdent = 1;
@@ -1025,9 +1100,26 @@ void gemm8_impl(Matrix8View m, const int8_t *x, const float *x_scale, size_t bat
     run_parallel(eff, !m.bias ? &run_gemm_lane<false> : &run_gemm_lane<true>, &job);
 }
 
+constexpr size_t kI8mmMaxCols = 3072u;
+
+// On Apple Silicon (M4 Max measured: SDOT 4/cyc 3-cyc lat vs SMMLA 2/cyc 6-cyc lat, equal 64 MAC/cyc peak),
+// SMMLA beats SDOT strictly on x-packed 4x8 Q4_b64 where it halves nibble unpacks and weight loads.
+constexpr bool resolve_use_i8mm_q4(GemmIsa isa, bool hw_has_i8mm, size_t rows, size_t cols, size_t batch) noexcept {
+    if (!hw_has_i8mm || batch < 8u || rows < 4u || cols > kI8mmMaxCols)
+        return false;
+    switch (isa) {
+    case GemmIsa::sdot:
+        return false;
+    case GemmIsa::i8mm:
+    case GemmIsa::auto_dispatch:
+        return true;
+    }
+}
+
 template <typename ParallelFn>
 void gemv8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t max_lanes_cap,
-                    size_t min_parallel_weights, bool static_split, const char *ctx, ParallelFn &&run_parallel) {
+                    size_t min_parallel_weights, bool static_split, RowChunkHook hook, void *hook_ctx,
+                    const char *ctx, ParallelFn &&run_parallel) {
     validate_matrix_shape(m, ctx);
     if (m.rows == 0)
         return;
@@ -1040,6 +1132,8 @@ void gemv8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, float
             std::copy_n(m.bias, m.rows, y);
         else
             std::fill_n(y, m.rows, 0.f);
+        if (hook)
+            hook(hook_ctx, 0, 0, m.rows);
         return;
     }
     if (!m.w || !m.scale || !x)
@@ -1047,31 +1141,43 @@ void gemv8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, float
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && m.rows * m.cols >= min_parallel_weights)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
                                : 1;
-    const size_t chunk =
-        static_split ? static_chunk_rows(m.rows, allowed, m.cols >= 1024 ? 2u : 4u) : stream_chunk_rows(m.rows, allowed);
+    const size_t chunk = [&]() noexcept -> size_t {
+        if (!hook)
+            return static_split ? static_chunk_rows(m.rows, allowed, m.cols >= 1024 ? 2u : 4u)
+                                : stream_chunk_rows(m.rows, allowed);
+        if (m.rows <= hook_row_tile)
+            return m.rows;
+        if (static_split)
+            return static_chunk_rows(m.rows, allowed, hook_row_tile);
+        const size_t raw = stream_chunk_rows(m.rows, allowed);
+        return std::clamp<size_t>((raw + (hook_row_tile - 1u)) & ~(hook_row_tile - 1u), hook_row_tile, size_t(512u));
+    }();
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
             run_rows_b64<false>(m, x, x_scales, y, 0, m.rows);
         else
             run_rows_b64<true>(m, x, x_scales, y, 0, m.rows);
+        if (hook)
+            hook(hook_ctx, 0, 0, m.rows);
         return;
     }
-    JobB64 job(m, x, x_scales, y, chunk, static_split);
+    JobB64 job(m, x, x_scales, y, chunk, static_split, hook, hook_ctx);
     run_parallel(eff, !m.bias ? &run_lane_b64<false> : &run_lane_b64<true>, &job);
 }
 
 template <typename ParallelFn>
 void gemm8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t max_lanes_cap,
-                    size_t min_parallel_work, const char *ctx, ParallelFn &&run_parallel) {
+                    size_t min_parallel_work, RowChunkHook hook, void *hook_ctx, const char *ctx,
+                    ParallelFn &&run_parallel) {
     validate_gemm_shape(m, batch, ctx);
     if (batch == 0 || m.rows == 0)
         return;
     if (!x_scales)
         throw std::invalid_argument(std::string(ctx) + ": null x_scales pointer");
     if (batch == 1) {
-        gemv8_b64_impl(m, x, x_scales, y, max_lanes_cap, min_parallel_work, /*static_split=*/false, ctx,
-                       std::forward<ParallelFn>(run_parallel));
+        gemv8_b64_impl(m, x, x_scales, y, max_lanes_cap, min_parallel_work, /*static_split=*/false, hook, hook_ctx,
+                       ctx, std::forward<ParallelFn>(run_parallel));
         return;
     }
     if (!m.w || !m.scale || !x || !y)
@@ -1079,16 +1185,25 @@ void gemm8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, size_
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && batch * m.rows * m.cols >= min_parallel_work)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
                                : 1;
-    const size_t chunk = gemm_chunk_rows(m.rows, batch, allowed);
+    const size_t chunk = [&]() noexcept -> size_t {
+        if (!hook)
+            return gemm_chunk_rows(m.rows, batch, allowed);
+        if (m.rows <= hook_row_tile)
+            return m.rows;
+        const size_t raw = gemm_chunk_rows(m.rows, batch, allowed);
+        return std::clamp<size_t>((raw + (hook_row_tile - 1u)) & ~(hook_row_tile - 1u), hook_row_tile, size_t(512u));
+    }();
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
             run_gemm_rows_b64<false>(m, x, x_scales, batch, y, 0, m.rows);
         else
             run_gemm_rows_b64<true>(m, x, x_scales, batch, y, 0, m.rows);
+        if (hook)
+            hook(hook_ctx, 0, 0, m.rows);
         return;
     }
-    GemmJob job(m, x, x_scales, batch, y, chunk);
+    GemmJobB64 job(m, x, x_scales, batch, y, chunk, hook, hook_ctx);
     run_parallel(eff, !m.bias ? &run_gemm_lane_b64<false> : &run_gemm_lane_b64<true>, &job);
 }
 
@@ -1151,6 +1266,23 @@ void dot_row_r1_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restric
     y[0] = HasBias ? (bias[0] + acc) : acc;
 }
 
+// Batch-loads 8 FP16 block scales per row via vld1q_f16 and transposes into block-major float16x8_t.
+inline void load_sw4x8_f16(const float16_t *sw0, const float16_t *sw1, const float16_t *sw2, const float16_t *sw3,
+                           size_t b, float16x8_t (&out)[4]) noexcept {
+    const float16x8_t h0 = vld1q_f16(sw0 + b);
+    const float16x8_t h1 = vld1q_f16(sw1 + b);
+    const float16x8_t h2 = vld1q_f16(sw2 + b);
+    const float16x8_t h3 = vld1q_f16(sw3 + b);
+    const float16x8_t t01_lo = vzip1q_f16(h0, h1);
+    const float16x8_t t01_hi = vzip2q_f16(h0, h1);
+    const float16x8_t t23_lo = vzip1q_f16(h2, h3);
+    const float16x8_t t23_hi = vzip2q_f16(h2, h3);
+    out[0] = vreinterpretq_f16_u32(vzip1q_u32(vreinterpretq_u32_f16(t01_lo), vreinterpretq_u32_f16(t23_lo)));
+    out[1] = vreinterpretq_f16_u32(vzip2q_u32(vreinterpretq_u32_f16(t01_lo), vreinterpretq_u32_f16(t23_lo)));
+    out[2] = vreinterpretq_f16_u32(vzip1q_u32(vreinterpretq_u32_f16(t01_hi), vreinterpretq_u32_f16(t23_hi)));
+    out[3] = vreinterpretq_f16_u32(vzip2q_u32(vreinterpretq_u32_f16(t01_hi), vreinterpretq_u32_f16(t23_hi)));
+}
+
 // 2-row x 128-col unrolled zero-vsub Q4_b64 NEON SDOT kernel for wide matrices (cols >= 1024):
 // caps active memory streams per core at 4 (2 weights + 2 scales) so M-series L2/DRAM stream prefetchers stay locked
 // across cold 2.0B decoder weights while keeping exact sequential block-64 FMA order.
@@ -1164,7 +1296,7 @@ void dot_rows2_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restrict
     const uint8_t *p0 = w, *p1 = p0 + stride;
     const float16_t *sw0 = sw, *sw1 = sw0 + nb;
     float32x2_t acc = vdup_n_f32(0.f);
-    const auto step64 = [&](size_t c, size_t b) noexcept {
+    const auto step64 = [&](size_t c, size_t b, float32x2_t sw_f) noexcept {
         const size_t o = c >> 1;
         const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
         const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
@@ -1181,16 +1313,15 @@ void dot_rows2_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restrict
         const int32x4_t p = vpaddq_s32(vaddq_s32(a0, b0), vaddq_s32(a1, b1));
         const int32x2_t sum2 = vget_low_s32(vpaddq_s32(p, p));
         const int32x2_t adj = vsub_s32(sum2, vdup_n_s32(x_bias8[b]));
-        const float32x2_t sw_f = {float(sw0[b]), float(sw1[b])};
         acc = vfma_f32(acc, vcvt_f32_s32(adj), vmul_n_f32(sw_f, x_scales[b]));
     };
     size_t c = 0, b = 0;
     for (; c + 128 <= cols; c += 128, b += 2) {
-        step64(c, b);
-        step64(c + 64, b + 1);
+        step64(c, b, float32x2_t{float(sw0[b]), float(sw1[b])});
+        step64(c + 64, b + 1, float32x2_t{float(sw0[b + 1]), float(sw1[b + 1])});
     }
     for (; c < cols; c += q4_block_size, ++b)
-        step64(c, b);
+        step64(c, b, float32x2_t{float(sw0[b]), float(sw1[b])});
     if constexpr (HasBias)
         acc = vadd_f32(vld1_f32(bias), acc);
     vst1_f32(y, acc);
@@ -1207,7 +1338,7 @@ void dot_rows4_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restrict
     const uint8_t *p0 = w, *p1 = p0 + stride, *p2 = p1 + stride, *p3 = p2 + stride;
     const float16_t *sw0 = sw, *sw1 = sw0 + nb, *sw2 = sw1 + nb, *sw3 = sw2 + nb;
     float32x4_t acc = vdupq_n_f32(0.f);
-    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b) {
+    const auto step64 = [&](size_t c, size_t b, float32x4_t sw_f) noexcept {
         const size_t o = c >> 1;
         const int8x16_t x0 = vld1q_s8(x + c), x1 = vld1q_s8(x + c + 16);
         const int8x16_t x2 = vld1q_s8(x + c + 32), x3 = vld1q_s8(x + c + 48);
@@ -1240,9 +1371,28 @@ void dot_rows4_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restrict
         const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(vaddq_s32(a0, b0), vaddq_s32(a1, b1)),
                                           vpaddq_s32(vaddq_s32(a2, b2), vaddq_s32(a3, b3)));
         const int32x4_t adj = vsubq_s32(sum4, vdupq_n_s32(x_bias8[b]));
-        const float32x4_t sw_f = {float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
         const float32x4_t eff_s = vmulq_n_f32(sw_f, x_scales[b]);
         acc = vfmaq_f32(acc, vcvtq_f32_s32(adj), eff_s);
+    };
+    alignas(16) float16x4_t sw_buf[8];
+    const size_t nb8 = nb & ~size_t(7u);
+    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b) {
+        float32x4_t sw_f;
+        if (b < nb8) {
+            const size_t k = b & 7u;
+            if (k == 0u) {
+                float16x8_t sw_h[4];
+                load_sw4x8_f16(sw0, sw1, sw2, sw3, b, sw_h);
+                for (int i = 0; i < 4; ++i) {
+                    sw_buf[2 * i] = vget_low_f16(sw_h[i]);
+                    sw_buf[2 * i + 1] = vget_high_f16(sw_h[i]);
+                }
+            }
+            sw_f = vcvt_f32_f16(sw_buf[k]);
+        } else {
+            sw_f = float32x4_t{float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
+        }
+        step64(c, b, sw_f);
     }
     if constexpr (HasBias)
         acc = vaddq_f32(vld1q_f32(bias), acc);
@@ -1267,7 +1417,7 @@ __attribute__((noinline)) void dot_tile_4xT_q4_b64(const uint8_t *__restrict__ w
     const uint8_t *p0 = w, *p1 = p0 + stride, *p2 = p1 + stride, *p3 = p2 + stride;
     const float16_t *sw0 = sw, *sw1 = sw0 + n_blocks, *sw2 = sw1 + n_blocks, *sw3 = sw2 + n_blocks;
 
-    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b) {
+    const auto step64 = [&](size_t c, size_t b, float32x4_t sw_f) noexcept {
         int32x4_t s0[T], s1[T], s2[T], s3[T];
         for (size_t t = 0; t < T; ++t) {
             s0[t] = vdupq_n_s32(0);
@@ -1307,13 +1457,32 @@ __attribute__((noinline)) void dot_tile_4xT_q4_b64(const uint8_t *__restrict__ w
                 s3[t] = vdotq_s32(s3[t], hi3, vx);
             }
         }
-        const float32x4_t sw_f = {float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
         for (size_t t = 0; t < T; ++t) {
             const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(s0[t], s1[t]), vpaddq_s32(s2[t], s3[t]));
             const int32x4_t adj = vsubq_s32(sum4, vdupq_n_s32(x_bias8[t * n_blocks + b]));
             const float32x4_t eff_s = vmulq_n_f32(sw_f, x_scales[t * n_blocks + b]);
             acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(adj), eff_s);
         }
+    };
+    alignas(16) float16x4_t sw_buf[8];
+    const size_t nb8 = n_blocks & ~size_t(7u);
+    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b) {
+        float32x4_t sw_f;
+        if (b < nb8) {
+            const size_t k = b & 7u;
+            if (k == 0u) {
+                float16x8_t sw_h[4];
+                load_sw4x8_f16(sw0, sw1, sw2, sw3, b, sw_h);
+                for (int i = 0; i < 4; ++i) {
+                    sw_buf[2 * i] = vget_low_f16(sw_h[i]);
+                    sw_buf[2 * i + 1] = vget_high_f16(sw_h[i]);
+                }
+            }
+            sw_f = vcvt_f32_f16(sw_buf[k]);
+        } else {
+            sw_f = float32x4_t{float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
+        }
+        step64(c, b, sw_f);
     }
     float32x4_t vbias = vdupq_n_f32(0.f);
     if constexpr (HasBias)
@@ -1418,9 +1587,110 @@ template <bool HasBias> void run_lane_q4_b64(void *ctx, size_t lane) {
     }
 }
 
+// FEAT_I8MM 4x8 zero-vsub Q4_b64 microkernel consuming pre-packed 2x8 activation panels (pack_x8_panel):
+// halves nibble unpacks and weight loads vs 4x4 SDOT while keeping all accumulators and operands spill-free.
+template <bool HasBias>
+__attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
+    const uint8_t *__restrict__ w, const float16_t *__restrict__ sw, const float *__restrict__ bias,
+    const int8_t *__restrict__ xp_pack, const float *__restrict__ x_scales, const int32_t *__restrict__ x_bias8,
+    size_t cols, size_t n_blocks, size_t y_stride, float *__restrict__ y) {
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
+    float32x4_t acc[8];
+    for (size_t t = 0; t < 8u; ++t)
+        acc[t] = vdupq_n_f32(0.f);
+    const size_t stride = cols >> 1;
+    const size_t pstride = cols * 2u;
+    const uint8_t *p0 = w, *p1 = p0 + stride, *p2 = p1 + stride, *p3 = p2 + stride;
+    const float16_t *sw0 = sw, *sw1 = sw0 + n_blocks, *sw2 = sw1 + n_blocks, *sw3 = sw2 + n_blocks;
+
+    alignas(16) float16x4_t sw_buf[8];
+    const size_t nb8 = n_blocks & ~size_t(7u);
+    for (size_t c = 0, b = 0; c < cols; c += q4_block_size, ++b) {
+        float32x4_t sw_f;
+        if (b < nb8) {
+            const size_t k = b & 7u;
+            if (k == 0u) {
+                float16x8_t sw_h[4];
+                load_sw4x8_f16(sw0, sw1, sw2, sw3, b, sw_h);
+                for (int i = 0; i < 4; ++i) {
+                    sw_buf[2 * i] = vget_low_f16(sw_h[i]);
+                    sw_buf[2 * i + 1] = vget_high_f16(sw_h[i]);
+                }
+            }
+            sw_f = vcvt_f32_f16(sw_buf[k]);
+        } else {
+            sw_f = float32x4_t{float(sw0[b]), float(sw1[b]), float(sw2[b]), float(sw3[b])};
+        }
+        int32x4_t c0[4], c1[4];
+        for (size_t p = 0; p < 4u; ++p) {
+            c0[p] = vdupq_n_s32(0);
+            c1[p] = vdupq_n_s32(0);
+        }
+        const size_t o = c >> 1;
+        for (size_t half = 0; half < 2u; ++half) {
+            const uint8x16_t r0 = vld1q_u8(p0 + o + half * 16u);
+            const uint8x16_t r1 = vld1q_u8(p1 + o + half * 16u);
+            const uint8x16_t r2 = vld1q_u8(p2 + o + half * 16u);
+            const uint8x16_t r3 = vld1q_u8(p3 + o + half * 16u);
+            const size_t off_lo = (c + half * 16u) * 2u;
+            {
+                const int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(r0, mask_lo));
+                const int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(r1, mask_lo));
+                const int8x16_t lo2 = vreinterpretq_s8_u8(vandq_u8(r2, mask_lo));
+                const int8x16_t lo3 = vreinterpretq_s8_u8(vandq_u8(r3, mask_lo));
+                const int8x16_t w01_a = i8mm_pair_lo(lo0, lo1);
+                const int8x16_t w01_b = i8mm_pair_hi(lo0, lo1);
+                const int8x16_t w23_a = i8mm_pair_lo(lo2, lo3);
+                const int8x16_t w23_b = i8mm_pair_hi(lo2, lo3);
+                for (size_t p = 0; p < 4u; ++p) {
+                    const int8x16_t xa = vld1q_s8(xp_pack + p * pstride + off_lo);
+                    const int8x16_t xb_v = vld1q_s8(xp_pack + p * pstride + off_lo + 16u);
+                    c0[p] = vmmlaq_s32(c0[p], w01_a, xa);
+                    c0[p] = vmmlaq_s32(c0[p], w01_b, xb_v);
+                    c1[p] = vmmlaq_s32(c1[p], w23_a, xa);
+                    c1[p] = vmmlaq_s32(c1[p], w23_b, xb_v);
+                }
+            }
+            const size_t off_hi = (c + 32u + half * 16u) * 2u;
+            {
+                const int8x16_t hi0 = vreinterpretq_s8_u8(vshrq_n_u8(r0, 4));
+                const int8x16_t hi1 = vreinterpretq_s8_u8(vshrq_n_u8(r1, 4));
+                const int8x16_t hi2 = vreinterpretq_s8_u8(vshrq_n_u8(r2, 4));
+                const int8x16_t hi3 = vreinterpretq_s8_u8(vshrq_n_u8(r3, 4));
+                const int8x16_t w01_a = i8mm_pair_lo(hi0, hi1);
+                const int8x16_t w01_b = i8mm_pair_hi(hi0, hi1);
+                const int8x16_t w23_a = i8mm_pair_lo(hi2, hi3);
+                const int8x16_t w23_b = i8mm_pair_hi(hi2, hi3);
+                for (size_t p = 0; p < 4u; ++p) {
+                    const int8x16_t xa = vld1q_s8(xp_pack + p * pstride + off_hi);
+                    const int8x16_t xb_v = vld1q_s8(xp_pack + p * pstride + off_hi + 16u);
+                    c0[p] = vmmlaq_s32(c0[p], w01_a, xa);
+                    c0[p] = vmmlaq_s32(c0[p], w01_b, xb_v);
+                    c1[p] = vmmlaq_s32(c1[p], w23_a, xa);
+                    c1[p] = vmmlaq_s32(c1[p], w23_b, xb_v);
+                }
+            }
+        }
+        for (size_t p = 0; p < 4u; ++p) {
+            const int32x4_t s_even = vuzp1q_s32(c0[p], c1[p]);
+            const int32x4_t s_odd = vuzp2q_s32(c0[p], c1[p]);
+            const size_t t0 = 2u * p, t1 = 2u * p + 1u;
+            const int32x4_t adj0 = vsubq_s32(s_even, vdupq_n_s32(x_bias8[t0 * n_blocks + b]));
+            const int32x4_t adj1 = vsubq_s32(s_odd, vdupq_n_s32(x_bias8[t1 * n_blocks + b]));
+            acc[t0] = vfmaq_f32(acc[t0], vcvtq_f32_s32(adj0), vmulq_n_f32(sw_f, x_scales[t0 * n_blocks + b]));
+            acc[t1] = vfmaq_f32(acc[t1], vcvtq_f32_s32(adj1), vmulq_n_f32(sw_f, x_scales[t1 * n_blocks + b]));
+        }
+    }
+    float32x4_t vbias = vdupq_n_f32(0.f);
+    if constexpr (HasBias)
+        vbias = vld1q_f32(bias);
+    for (size_t t = 0; t < 8u; ++t)
+        vst1q_f32(y + t * y_stride, HasBias ? vaddq_f32(vbias, acc[t]) : acc[t]);
+}
+
 template <bool HasBias>
 void run_gemm_rows_q4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
-                          float *y, size_t r_start, size_t r_end) {
+                          float *y, size_t r_start, size_t r_end, bool use_i8mm) {
     const float *bias = HasBias ? m.bias : nullptr;
     const size_t stride = m.cols >> 1;
     const size_t n_blocks = m.cols / q4_block_size;
@@ -1428,27 +1698,42 @@ void run_gemm_rows_q4_b64(Matrix4View m, const int8_t *x, const float *x_scales,
     const size_t row_blk = batch > batch_blk ? size_t(32) : (r_end - r_start);
     for (size_t rb0 = r_start; rb0 < r_end; rb0 += row_blk) {
         const size_t rb1 = std::min(r_end, rb0 + row_blk);
+        const size_t rb4_end = rb0 + ((rb1 - rb0) & ~size_t(3u));
         for (size_t b0 = 0; b0 < batch; b0 += batch_blk) {
             const size_t b1 = std::min(batch, b0 + batch_blk);
-            size_t r = rb0;
-            for (; r + 4 <= rb1; r += 4) {
-                const uint8_t *wr = m.w + r * stride;
-                const float16_t *sr = m.scale + r * n_blocks;
-                const float *br = HasBias ? bias + r : nullptr;
-                size_t b = b0;
-                for (; b + 4 <= b1; b += 4)
-                    dot_tile_4xT_q4_b64<4, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks,
-                                                    x_bias8 + b * n_blocks, m.cols, n_blocks, m.rows,
-                                                    y + b * m.rows + r);
-                for (; b + 2 <= b1; b += 2)
-                    dot_tile_4xT_q4_b64<2, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks,
-                                                    x_bias8 + b * n_blocks, m.cols, n_blocks, m.rows,
-                                                    y + b * m.rows + r);
-                for (; b < b1; ++b)
-                    dot_rows4_q4_b64<HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks,
-                                              x_bias8 + b * n_blocks, m.cols, y + b * m.rows + r);
+            size_t b_tail = b0;
+            if (use_i8mm && rb4_end > rb0 && b0 + 8u <= b1 && m.cols <= kI8mmMaxCols) {
+                alignas(128) int8_t xp_buf[8u * kI8mmMaxCols];
+                for (; b_tail + 8u <= b1; b_tail += 8u) {
+                    pack_x8_panel(x + b_tail * m.cols, m.cols, xp_buf);
+                    for (size_t r = rb0; r < rb4_end; r += 4u) {
+                        dot_tile_4x8_q4_b64_i8mm_xp<HasBias>(m.w + r * stride, m.scale + r * n_blocks,
+                                                             HasBias ? bias + r : nullptr, xp_buf,
+                                                             x_scales + b_tail * n_blocks, x_bias8 + b_tail * n_blocks,
+                                                             m.cols, n_blocks, m.rows, y + b_tail * m.rows + r);
+                    }
+                }
             }
-            for (; r < rb1; ++r) {
+            if (b_tail < b1) {
+                for (size_t r = rb0; r < rb4_end; r += 4u) {
+                    const uint8_t *wr = m.w + r * stride;
+                    const float16_t *sr = m.scale + r * n_blocks;
+                    const float *br = HasBias ? bias + r : nullptr;
+                    size_t b = b_tail;
+                    for (; b + 4 <= b1; b += 4)
+                        dot_tile_4xT_q4_b64<4, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks,
+                                                        x_bias8 + b * n_blocks, m.cols, n_blocks, m.rows,
+                                                        y + b * m.rows + r);
+                    for (; b + 2 <= b1; b += 2)
+                        dot_tile_4xT_q4_b64<2, HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks,
+                                                        x_bias8 + b * n_blocks, m.cols, n_blocks, m.rows,
+                                                        y + b * m.rows + r);
+                    for (; b < b1; ++b)
+                        dot_rows4_q4_b64<HasBias>(wr, sr, br, x + b * m.cols, x_scales + b * n_blocks,
+                                                  x_bias8 + b * n_blocks, m.cols, y + b * m.rows + r);
+                }
+            }
+            for (size_t r = rb4_end; r < rb1; ++r) {
                 const uint8_t *wr = m.w + r * stride;
                 const float16_t *sr = m.scale + r * n_blocks;
                 const float *br = HasBias ? bias + r : nullptr;
@@ -1473,11 +1758,13 @@ struct GemmJobQ4 {
     size_t batch;
     float *y;
     size_t chunk_rows;
+    bool use_i8mm;
     alignas(128) std::atomic<size_t> next_row;
 
     GemmJobQ4(Matrix4View m_, const int8_t *x_, const float *xs_, const int32_t *xb_, size_t batch_, float *y_,
-              size_t chunk_)
-        : m(m_), x(x_), x_scales(xs_), x_bias8(xb_), batch(batch_), y(y_), chunk_rows(chunk_), next_row(0) {}
+              size_t chunk_, bool use_i8mm_)
+        : m(m_), x(x_), x_scales(xs_), x_bias8(xb_), batch(batch_), y(y_), chunk_rows(chunk_), use_i8mm(use_i8mm_),
+          next_row(0) {}
 };
 
 template <bool HasBias> void run_gemm_lane_q4_b64(void *ctx, size_t /*lane*/) {
@@ -1488,13 +1775,14 @@ template <bool HasBias> void run_gemm_lane_q4_b64(void *ctx, size_t /*lane*/) {
         if (r0 >= m.rows)
             break;
         run_gemm_rows_q4_b64<HasBias>(m, p.x, p.x_scales, p.x_bias8, p.batch, p.y, r0,
-                                      std::min(m.rows, r0 + p.chunk_rows));
+                                      std::min(m.rows, r0 + p.chunk_rows), p.use_i8mm);
     }
 }
 
 template <typename ParallelFn>
-void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, float *y, size_t max_lanes_cap,
-                    size_t min_parallel_weights, bool static_split, const char *ctx, ParallelFn &&run_parallel) {
+void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y,
+                    size_t max_lanes_cap, size_t min_parallel_weights, bool static_split, const char *ctx,
+                    ParallelFn &&run_parallel) {
     validate_matrix4_shape(m, ctx);
     if (m.rows == 0)
         return;
@@ -1512,14 +1800,18 @@ void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, float
     }
     if (!m.w || !m.scale || !x)
         throw std::invalid_argument(std::string(ctx) + ": null input pointer");
-    std::array<int32_t, 64> stack_bias{};
+    std::array<int32_t, 64> stack_bias;
     std::vector<int32_t> heap_bias;
-    int32_t *xb_ptr = stack_bias.data();
-    if (n_blocks > stack_bias.size()) {
-        heap_bias.resize(n_blocks);
-        xb_ptr = heap_bias.data();
+    const int32_t *xb_ptr = x_bias8;
+    if (!xb_ptr) {
+        int32_t *dst = stack_bias.data();
+        if (n_blocks > stack_bias.size()) {
+            heap_bias.resize(n_blocks);
+            dst = heap_bias.data();
+        }
+        compute_x_bias8_b64_rows(x, 1, m.cols, dst);
+        xb_ptr = dst;
     }
-    compute_x_bias8_b64_rows(x, 1, m.cols, xb_ptr);
 
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && m.rows * m.cols >= min_parallel_weights)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
@@ -1540,30 +1832,36 @@ void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, float
 }
 
 template <typename ParallelFn>
-void gemm4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t max_lanes_cap,
-                    size_t min_parallel_work, const char *ctx, ParallelFn &&run_parallel) {
+void gemm4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                    float *y, size_t max_lanes_cap, size_t min_parallel_work, bool hw_has_i8mm, GemmIsa isa,
+                    const char *ctx, ParallelFn &&run_parallel) {
     validate_gemm4_shape(m, batch, ctx);
     if (batch == 0 || m.rows == 0)
         return;
     if (!x_scales)
         throw std::invalid_argument(std::string(ctx) + ": null x_scales pointer");
     if (batch == 1) {
-        gemv4_b64_impl(m, x, x_scales, y, max_lanes_cap, min_parallel_work, /*static_split=*/false, ctx,
+        gemv4_b64_impl(m, x, x_scales, x_bias8, y, max_lanes_cap, min_parallel_work, /*static_split=*/false, ctx,
                        std::forward<ParallelFn>(run_parallel));
         return;
     }
     if (!m.w || !m.scale || !x || !y)
         throw std::invalid_argument(std::string(ctx) + ": null input or output pointer");
+    const bool use_i8mm = resolve_use_i8mm_q4(isa, hw_has_i8mm, m.rows, m.cols, batch);
     const size_t n_blocks = m.cols / q4_block_size;
     const size_t total_blocks = batch * n_blocks;
-    std::array<int32_t, 4096> stack_bias{};
+    std::array<int32_t, 4096> stack_bias;
     std::vector<int32_t> heap_bias;
-    int32_t *xb_ptr = stack_bias.data();
-    if (total_blocks > stack_bias.size()) {
-        heap_bias.resize(total_blocks);
-        xb_ptr = heap_bias.data();
+    const int32_t *xb_ptr = x_bias8;
+    if (!xb_ptr) {
+        int32_t *dst = stack_bias.data();
+        if (total_blocks > stack_bias.size()) {
+            heap_bias.resize(total_blocks);
+            dst = heap_bias.data();
+        }
+        compute_x_bias8_b64_rows(x, batch, m.cols, dst);
+        xb_ptr = dst;
     }
-    compute_x_bias8_b64_rows(x, batch, m.cols, xb_ptr);
 
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && batch * m.rows * m.cols >= min_parallel_work)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
@@ -1572,12 +1870,12 @@ void gemm4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, size_
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
-            run_gemm_rows_q4_b64<false>(m, x, x_scales, xb_ptr, batch, y, 0, m.rows);
+            run_gemm_rows_q4_b64<false>(m, x, x_scales, xb_ptr, batch, y, 0, m.rows, use_i8mm);
         else
-            run_gemm_rows_q4_b64<true>(m, x, x_scales, xb_ptr, batch, y, 0, m.rows);
+            run_gemm_rows_q4_b64<true>(m, x, x_scales, xb_ptr, batch, y, 0, m.rows, use_i8mm);
         return;
     }
-    GemmJobQ4 job(m, x, x_scales, xb_ptr, batch, y, chunk);
+    GemmJobQ4 job(m, x, x_scales, xb_ptr, batch, y, chunk, use_i8mm);
     run_parallel(eff, !m.bias ? &run_gemm_lane_q4_b64<false> : &run_gemm_lane_q4_b64<true>, &job);
 }
 
@@ -1622,7 +1920,7 @@ float quantize_vec(const float *x, int8_t *q, size_t n) {
     return quantize_finite_with_peak(x, q, n, peak);
 }
 
-bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n) {
+bool quantize_vec_b64(const float *x, int8_t *q, float *scales, int32_t *x_bias8, size_t n) {
     validate_k(n, "quantize_vec_b64");
     if (!x || !q || !scales)
         throw std::invalid_argument("quantize_vec_b64: null pointer");
@@ -1653,6 +1951,8 @@ bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n) {
         if (peak < min_peak) {
             std::memset(q + off, 0, act_block_size);
             scales[b] = 0.f;
+            if (x_bias8)
+                x_bias8[b] = 0;
             continue;
         }
         any_nonzero = true;
@@ -1664,18 +1964,37 @@ bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n) {
                                               vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(v3, vinv))));
             return vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1));
         };
-        vst1q_s8(q + off + 0, pack16(x0, x1, x2, x3));
-        vst1q_s8(q + off + 16, pack16(x4, x5, x6, x7));
-        vst1q_s8(q + off + 32, pack16(x8, x9, x10, x11));
-        vst1q_s8(q + off + 48, pack16(x12, x13, x14, x15));
+        const int8x16_t q0 = pack16(x0, x1, x2, x3);
+        const int8x16_t q1 = pack16(x4, x5, x6, x7);
+        const int8x16_t q2 = pack16(x8, x9, x10, x11);
+        const int8x16_t q3 = pack16(x12, x13, x14, x15);
+        vst1q_s8(q + off + 0, q0);
+        vst1q_s8(q + off + 16, q1);
+        vst1q_s8(q + off + 32, q2);
+        vst1q_s8(q + off + 48, q3);
+        if (x_bias8) {
+            const int16x8_t s01 = vaddq_s16(vpaddlq_s8(q0), vpaddlq_s8(q1));
+            const int16x8_t s23 = vaddq_s16(vpaddlq_s8(q2), vpaddlq_s8(q3));
+            x_bias8[b] = int32_t(vaddlvq_s16(vaddq_s16(s01, s23))) * 8;
+        }
         scales[b] = peak / 127.f;
     }
     if (off < n) {
         const float s = quantize_vec(x + off, q + off, n - off);
         scales[b] = s;
+        if (x_bias8) {
+            int32_t sum = 0;
+            for (size_t k = off; k < n; k += 16u)
+                sum += int32_t(vaddlvq_s8(vld1q_s8(q + k)));
+            x_bias8[b] = sum * 8;
+        }
         any_nonzero = any_nonzero || (s != 0.f);
     }
     return any_nonzero;
+}
+
+bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n) {
+    return quantize_vec_b64(x, q, scales, nullptr, n);
 }
 
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols) {
@@ -1798,32 +2117,51 @@ void gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_t batch, f
                });
 }
 
+bool cpu_has_i8mm() noexcept { return probe_i8mm(); }
+
 void gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, size_t lanes) {
     gemv8_b64_impl(m, x, x_scales, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights,
-                   /*static_split=*/false, "gemv8_b64", [](size_t eff, void (*fn)(void *, size_t), void *job) {
+                   /*static_split=*/false, nullptr, nullptr, "gemv8_b64",
+                   [](size_t eff, void (*fn)(void *, size_t), void *job) {
                        dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
                    });
 }
 
 void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes) {
-    gemm8_b64_impl(m, x, x_scales, batch, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemm8_b64",
-                   [](size_t eff, void (*fn)(void *, size_t), void *job) {
+    gemm8_b64_impl(m, x, x_scales, batch, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, nullptr,
+                   nullptr, "gemm8_b64", [](size_t eff, void (*fn)(void *, size_t), void *job) {
                        dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
                    });
 }
 
-void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y, size_t lanes) {
-    gemv4_b64_impl(m, x, x_scales, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights,
+void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y,
+               size_t lanes) {
+    gemv4_b64_impl(m, x, x_scales, x_bias8, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights,
                    /*static_split=*/false, "gemv4_b64", [](size_t eff, void (*fn)(void *, size_t), void *job) {
                        dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
                    });
 }
 
-void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes) {
-    gemm4_b64_impl(m, x, x_scales, batch, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights, "gemm4_b64",
-                   [](size_t eff, void (*fn)(void *, size_t), void *job) {
+void gemm4_b64_isa(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                   float *y, size_t lanes, GemmIsa isa) {
+    const bool hw_i8mm = (isa == GemmIsa::sdot) ? false : ((batch >= 4u && m.rows >= 4u) && probe_i8mm());
+    gemm4_b64_impl(m, x, x_scales, x_bias8, batch, y, std::clamp<size_t>(lanes, 1, max_lanes), parallel_min_weights,
+                   hw_i8mm, isa, "gemm4_b64", [](size_t eff, void (*fn)(void *, size_t), void *job) {
                        dispatch_apply_f(eff, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), job, fn);
                    });
+}
+
+void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch, float *y,
+               size_t lanes) {
+    gemm4_b64_isa(m, x, x_scales, x_bias8, batch, y, lanes, GemmIsa::auto_dispatch);
+}
+
+void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y, size_t lanes) {
+    gemv4_b64(m, x, x_scales, nullptr, y, lanes);
+}
+
+void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes) {
+    gemm4_b64(m, x, x_scales, nullptr, batch, y, lanes);
 }
 
 namespace {
@@ -1833,6 +2171,11 @@ uint32_t read_p_cores() noexcept {
     if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &sz, nullptr, 0) != 0 || p_cores == 0)
         p_cores = 1;
     return p_cores;
+}
+
+bool is_homogeneous_pcore_team(size_t n_lanes) noexcept {
+    const uint32_t p_cores = read_p_cores();
+    return p_cores >= 4u && n_lanes <= size_t(p_cores);
 }
 } // namespace
 
@@ -1863,7 +2206,8 @@ static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t) && alignof(std::
 // cross-cluster atomic fetch_add bouncing and L2 stream-prefetcher breaks across all active P-cores.
 LaneTeam::LaneTeam(size_t lanes)
     : n_lanes_(std::clamp<size_t>(lanes, 1, max_team_lanes)),
-      static_gemv_(read_p_cores() >= 4u && n_lanes_ <= size_t(read_p_cores())),
+      static_gemv_(is_homogeneous_pcore_team(n_lanes_)),
+      has_i8mm_(probe_i8mm()),
       spin_ticks_(us_to_ticks(read_cntfrq(), 100)) {
     worker_kq_.fill(-1);
     done_kq_.fill(-1);
@@ -2077,33 +2421,59 @@ void LaneTeam::gemm8(Matrix8View m, const int8_t *x, const float *x_scale, size_
                [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
 }
 
-void LaneTeam::gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y) {
+void LaneTeam::gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y, RowChunkHook hook,
+                         void *hook_ctx) {
     auto dispatch_fn = [this](size_t eff, void (*fn)(void *, size_t), void *job) {
         if (static_gemv_)
             parallel_for(eff, fn, job);
         else
             parallel_for_steal(eff, fn, job);
     };
-    gemv8_b64_impl(m, x, x_scales, y, n_lanes_, team_min_weights, static_gemv_, "LaneTeam::gemv8_b64", dispatch_fn);
+    gemv8_b64_impl(m, x, x_scales, y, n_lanes_, team_min_weights, static_gemv_, hook, hook_ctx, "LaneTeam::gemv8_b64",
+                   dispatch_fn);
+}
+
+void LaneTeam::gemv8_b64(Matrix8View m, const int8_t *x, const float *x_scales, float *y) {
+    gemv8_b64(m, x, x_scales, y, nullptr, nullptr);
+}
+
+void LaneTeam::gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y,
+                         RowChunkHook hook, void *hook_ctx) {
+    gemm8_b64_impl(m, x, x_scales, batch, y, n_lanes_, team_min_weights, hook, hook_ctx, "LaneTeam::gemm8_b64",
+                   [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
 }
 
 void LaneTeam::gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y) {
-    gemm8_b64_impl(m, x, x_scales, batch, y, n_lanes_, team_min_weights, "LaneTeam::gemm8_b64",
-                   [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
+    gemm8_b64(m, x, x_scales, batch, y, nullptr, nullptr);
 }
 
-void LaneTeam::gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y) {
+void LaneTeam::gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y) {
     auto dispatch_fn = [this](size_t eff, void (*fn)(void *, size_t), void *job) {
         if (static_gemv_)
             parallel_for(eff, fn, job);
         else
             parallel_for_steal(eff, fn, job);
     };
-    gemv4_b64_impl(m, x, x_scales, y, n_lanes_, team_min_weights, static_gemv_, "LaneTeam::gemv4_b64", dispatch_fn);
+    gemv4_b64_impl(m, x, x_scales, x_bias8, y, n_lanes_, team_min_weights, static_gemv_, "LaneTeam::gemv4_b64",
+                   dispatch_fn);
+}
+
+void LaneTeam::gemm4_b64_isa(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8,
+                             size_t batch, float *y, GemmIsa isa) {
+    gemm4_b64_impl(m, x, x_scales, x_bias8, batch, y, n_lanes_, team_min_weights, has_i8mm_, isa, "LaneTeam::gemm4_b64",
+                   [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
+}
+
+void LaneTeam::gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                         float *y) {
+    gemm4_b64_isa(m, x, x_scales, x_bias8, batch, y, GemmIsa::auto_dispatch);
+}
+
+void LaneTeam::gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y) {
+    gemv4_b64(m, x, x_scales, nullptr, y);
 }
 
 void LaneTeam::gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y) {
-    gemm4_b64_impl(m, x, x_scales, batch, y, n_lanes_, team_min_weights, "LaneTeam::gemm4_b64",
-                   [this](size_t eff, void (*fn)(void *, size_t), void *job) { parallel_for_steal(eff, fn, job); });
+    gemm4_b64(m, x, x_scales, nullptr, batch, y);
 }
 } // namespace dictate::simd

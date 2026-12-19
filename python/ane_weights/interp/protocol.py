@@ -317,7 +317,12 @@ def kl_divergence_from_logits_f64(logits_p: np.ndarray, logits_q: np.ndarray) ->
     log_p = log_softmax_f64(p_arr)
     log_q = log_softmax_f64(q_arr)
     probs_p = np.exp(log_p)
-    kl_per_pos = np.sum(probs_p * (log_p - log_q), axis=-1)
+    # Masked logits (-inf) give probs_p == 0 and log_p == -inf; mask log terms before subtraction
+    # so 0 * (-inf - -inf) produces exact 0.0 without NaN or RuntimeWarning, while P > 0 & Q == 0 raises.
+    support = probs_p > 0.0
+    safe_log_p = np.where(support, log_p, 0.0)
+    safe_log_q = np.where(support, log_q, 0.0)
+    kl_per_pos = np.sum(np.where(support, probs_p * (safe_log_p - safe_log_q), 0.0), axis=-1)
     mean_kl = float(np.mean(kl_per_pos))
     if not math.isfinite(mean_kl):
         raise ValueError(f"Non-finite KL divergence: {mean_kl}")

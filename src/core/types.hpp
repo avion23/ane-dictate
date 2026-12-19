@@ -1,5 +1,6 @@
 #pragma once
 #include "core/audio_constants.hpp"
+#include "core/utf8.hpp"
 
 #include <array>
 #include <chrono>
@@ -65,8 +66,38 @@ constexpr bool starts_ascii_upper(std::string_view s) noexcept {
 
 constexpr bool is_sentence_terminator(char c) noexcept { return c == '.' || c == '!' || c == '?'; }
 
+constexpr bool is_sentence_terminator_cp(uint32_t cp) noexcept {
+    return cp == '.' || cp == '!' || cp == '?' ||
+           cp == 0x061Fu || // Arabic ؟
+           cp == 0x3002u || // CJK 。
+           cp == 0xFF01u || // Fullwidth ！
+           cp == 0xFF1Fu;   // Fullwidth ？
+}
+
+constexpr bool is_trailing_punct_cp(uint32_t cp) noexcept {
+    return is_sentence_terminator_cp(cp) || cp == ',' || cp == ';' || cp == ':' ||
+           cp == 0x060Cu || // Arabic ،
+           cp == 0x061Bu || // Arabic ؛
+           cp == 0x3001u || // CJK 、
+           cp == 0xFF0Cu || // Fullwidth ，
+           cp == 0xFF1Bu || // Fullwidth ；
+           cp == 0xFF1Au;   // Fullwidth ：
+}
+
 constexpr bool ends_with_sentence_terminator(std::string_view s) noexcept {
-    return !s.empty() && is_sentence_terminator(s.back());
+    if (s.empty())
+        return false;
+    size_t seq_len = 0;
+    return is_sentence_terminator_cp(decode_utf8_last(s, seq_len));
+}
+
+constexpr std::string_view trim_trailing_sentence_terminator(std::string_view s) noexcept {
+    if (s.empty())
+        return s;
+    size_t seq_len = 0;
+    if (is_sentence_terminator_cp(decode_utf8_last(s, seq_len)))
+        s.remove_suffix(seq_len);
+    return s;
 }
 
 constexpr bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
@@ -103,7 +134,12 @@ static_assert(starts_with("coreml_q4", "coreml_") && ends_with("model.safetensor
               !starts_with("q4", "coreml_") && !ends_with("mil", ".mil"));
 static_assert(fold_ascii_lower('Z') == 'z' && fold_ascii_lower('9') == '9' &&
               starts_ascii_upper("Cohere") && !starts_ascii_upper("cohere") &&
-              ends_with_sentence_terminator("done?") && !ends_with_sentence_terminator("done") &&
+              ends_with_sentence_terminator("done?") && ends_with_sentence_terminator("\xE3\x80\x82") &&
+              ends_with_sentence_terminator("\xEF\xBC\x81") && ends_with_sentence_terminator("\xEF\xBC\x9F") &&
+              ends_with_sentence_terminator("\xD8\x9F") && !ends_with_sentence_terminator("done") &&
+              !ends_with_sentence_terminator("\xEF\xBC\x8C") && !ends_with_sentence_terminator("\xE3\x80\x81") &&
+              trim_trailing_sentence_terminator("ok\xE3\x80\x82") == "ok" &&
+              trim_trailing_sentence_terminator("ok\xD8\x9F") == "ok" &&
               equals_ascii_ci(".WAV", ".wav") && !equals_ascii_ci(".wav", ".mp3") &&
               byte_to_hex(0xAFu)[0] == 'a' && byte_to_hex(0xAFu)[1] == 'f');
 enum class Backend : uint8_t { cohere_coreml };

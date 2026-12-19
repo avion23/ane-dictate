@@ -99,6 +99,12 @@ class PrecisionTier(StrEnum):
     FP16 = "fp16"
 
 
+class DecoderQ4Policy(StrEnum):
+    NONE = "none"
+    ALL = "all"
+    KEEP_FFN_DOWN_I8 = "keep_ffn_down_i8"
+
+
 class TensorRole(StrEnum):
     FRONTEND_HEAD = "frontend_head"
     ENCODER_BODY = "encoder_body"
@@ -275,10 +281,52 @@ def classify_tensor_role(name: str, cfg: CohereConfig) -> tuple[TensorRole, Prec
     raise KeyError(f"Unrecognized CohereAsrV2 tensor key: {name!r}")
 
 
+def resolve_decoder_q4_policy(
+    *,
+    decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
+) -> DecoderQ4Policy:
+    """Canonical resolver for --decoder-q4 / --decoder-q4-policy (fail-closed on conflicts)."""
+    if decoder_q4_policy is None:
+        return DecoderQ4Policy.ALL if decoder_q4 else DecoderQ4Policy.NONE
+    policy = DecoderQ4Policy(decoder_q4_policy)
+    if decoder_q4 and policy is DecoderQ4Policy.NONE:
+        raise ValueError("Conflicting decoder_q4=True with decoder_q4_policy='none'")
+    return policy
+
+
+def cpu_head_schema_for_policy(policy: DecoderQ4Policy) -> tuple[str, str]:
+    """Returns (schema_version, quant_format) for cpu_head.safetensors under policy."""
+    match policy:
+        case DecoderQ4Policy.NONE:
+            return ("cohere_cpu_head_v2", "matrix8_i8_f32")
+        case DecoderQ4Policy.ALL:
+            return ("cohere_cpu_head_v3", "matrix4_b64_layers_matrix8_lm_head")
+        case DecoderQ4Policy.KEEP_FFN_DOWN_I8:
+            return ("cohere_cpu_head_v3_hybrid", "matrix4_b64_layers_matrix8_ffn_down_lm_head")
+
+
+def decoder_q4_policy_for_schema(schema_version: str) -> DecoderQ4Policy:
+    """Maps a cpu_head.safetensors schema_version string back to its DecoderQ4Policy."""
+    match schema_version:
+        case "cohere_cpu_head_v2":
+            return DecoderQ4Policy.NONE
+        case "cohere_cpu_head_v3":
+            return DecoderQ4Policy.ALL
+        case "cohere_cpu_head_v3_hybrid":
+            return DecoderQ4Policy.KEEP_FFN_DOWN_I8
+        case _:
+            raise ValueError(
+                "Expected schema_version in ('cohere_cpu_head_v2', 'cohere_cpu_head_v3', "
+                f"'cohere_cpu_head_v3_hybrid'), got {schema_version!r}"
+            )
+
+
 def estimate_bundle_footprint_bytes(
     cfg: CohereConfig,
     *,
     decoder_tier: PrecisionTier = PrecisionTier.Q8_CHANNEL,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
 ) -> dict[str, int]:
     """Closed-form byte footprint of a `cohere_cpu_head_v2` + mixed-precision CoreML ANE bundle."""
     # Per encoder layer linear weights: 2 * 3 * (H * F) [two SwiGLU FFNs] + 4 * (H * H) [QKVO] + 3 * (H * H) [PW1/2]
@@ -312,7 +360,29 @@ def estimate_bundle_footprint_bytes(
     dec_norm_floats_per_layer = 3 * dh + 4 * cfg.dec_head_dim
     dec_total_linear = cfg.dec_layers * dec_linear_per_layer
     dec_meta_bytes = cfg.dec_layers * (dec_scale_rows_per_layer + dec_norm_floats_per_layer) * 4
-    if decoder_tier is PrecisionTier.W4_LUT:
+    if decoder_q4_policy is not None:
+        pol = DecoderQ4Policy(decoder_q4_policy)
+        norm_bytes = cfg.dec_layers * dec_norm_floats_per_layer * 4
+        q4_sites = [
+            ((q_dim + 2 * kv_dim), dh),
+            (dh, q_dim),
+            (q_dim, dh),
+            (2 * q_dim, h),
+            (dh, q_dim),
+            (2 * df, dh),
+        ]
+        down_site = (dh, df)
+        if pol is DecoderQ4Policy.NONE:
+            dec_body_bytes = dec_total_linear + dec_meta_bytes
+        elif pol is DecoderQ4Policy.ALL:
+            per_layer_q4 = sum((r * c) // 2 + r * (c // 64) * 2 for r, c in (*q4_sites, down_site))
+            dec_body_bytes = cfg.dec_layers * per_layer_q4 + norm_bytes
+        else:
+            per_layer_q4 = sum((r * c) // 2 + r * (c // 64) * 2 for r, c in q4_sites)
+            per_layer_down_i8 = down_site[0] * down_site[1] + down_site[0] * 4
+            dec_body_bytes = cfg.dec_layers * (per_layer_q4 + per_layer_down_i8) + norm_bytes
+        tied_lm_head_bytes = cfg.dec_vocab * dh + cfg.dec_vocab * 4
+    elif decoder_tier is PrecisionTier.W4_LUT:
         dec_body_bytes = dec_total_linear // 2 + (dec_total_linear // (32 * dh)) * 32 + dec_meta_bytes
         tied_lm_head_bytes = (cfg.dec_vocab * dh) // 2 + ((cfg.dec_vocab * dh) // (32 * dh)) * 32
     else:
@@ -510,6 +580,32 @@ def expected_cpu_head_v3_keys(cfg: CohereConfig) -> frozenset[str]:
         else:
             out.add(k)
     return frozenset(out)
+
+
+def expected_cpu_head_v3_hybrid_keys(cfg: CohereConfig) -> frozenset[str]:
+    """Exact tensor allowlist for v3_hybrid Q4_b64 decoder layers keeping ffn.down and lm_head in Matrix8 INT8."""
+    v2 = expected_cpu_head_v2_keys(cfg)
+    out: set[str] = set()
+    for k in v2:
+        is_i8_site = k.startswith("dec.lm_head.") or ".ffn.down." in k
+        if k.startswith("dec.") and not is_i8_site and k.endswith(".q"):
+            out.add(k[:-2] + ".q4")
+        elif k.startswith("dec.") and not is_i8_site and k.endswith(".scale"):
+            out.add(k[:-6] + ".s4")
+        else:
+            out.add(k)
+    return frozenset(out)
+
+
+def expected_cpu_head_keys_for_policy(cfg: CohereConfig, policy: DecoderQ4Policy) -> frozenset[str]:
+    """Returns the exact cpu_head.safetensors tensor allowlist for policy."""
+    match policy:
+        case DecoderQ4Policy.NONE:
+            return expected_cpu_head_v2_keys(cfg)
+        case DecoderQ4Policy.ALL:
+            return expected_cpu_head_v3_keys(cfg)
+        case DecoderQ4Policy.KEEP_FFN_DOWN_I8:
+            return expected_cpu_head_v3_hybrid_keys(cfg)
 
 
 def resolve_encoder_op_fp8_scales(
@@ -740,17 +836,18 @@ def build_encoder_q4_protection_plan(
                     reasons.append(f"fp8={max_fp8:.0f}")
                 elif precision == "q8" and max_fp8 >= q8_max_safe_fp8:
                     reasons.append(f"fp8_q8_unsafe={max_fp8:.0f}")
-            present_w = [weights[k] for k in w_keys if k in weights]
-            if present_w:
-                max_kurt = max(_excess_kurtosis(w) for w in present_w)
-                if max_kurt >= kurtosis_threshold:
-                    reasons.append(f"kurt={max_kurt:.1f}")
-                max_r1 = max(_top1_singular_energy_ratio(w) for w in present_w)
-                min_dim = min(min(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
-                max_dim = max(max(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
-                mp_edge = ((1.0 + math.sqrt(min_dim / max(max_dim, 1))) ** 2) / max(min_dim, 1)
-                if max_r1 >= max(rank1_energy_threshold, 3.0 * mp_edge):
-                    reasons.append(f"r1={max_r1:.3f}")
+            if precision == "q4":
+                present_w = [weights[k] for k in w_keys if k in weights]
+                if present_w:
+                    max_kurt = max(_excess_kurtosis(w) for w in present_w)
+                    if max_kurt >= kurtosis_threshold:
+                        reasons.append(f"kurt={max_kurt:.1f}")
+                    max_r1 = max(_top1_singular_energy_ratio(w) for w in present_w)
+                    min_dim = min(min(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
+                    max_dim = max(max(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
+                    mp_edge = ((1.0 + math.sqrt(min_dim / max(max_dim, 1))) ** 2) / max(min_dim, 1)
+                    if max_r1 >= max(rank1_energy_threshold, 3.0 * mp_edge):
+                        reasons.append(f"r1={max_r1:.3f}")
             if l_idx in (0, cfg.enc_layers - 2, cfg.enc_layers - 1):
                 reasons.append("boundary")
             if not reasons:

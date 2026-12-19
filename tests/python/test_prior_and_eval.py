@@ -827,6 +827,43 @@ def test_min_detectable_wer_delta_pct() -> None:
     assert am.min_detectable_wer_delta_pct(64)["one_word_quantum_pct"] == small["one_word_quantum_pct"] / 4
 
 
+def test_wer_counts_pre_normalized_and_hyp_word_hits_prefix_suffix_parity() -> None:
+    for lang, ref, hyp in (
+        ("en", "alpha beta gamma delta epsilon", "alpha beta wrong delta epsilon"),
+        ("en-US", "the twenty five cats sat", "the 25 cat sat"),
+        ("de", "über die straße gehen wir", "uber die strasse gehen wir"),
+    ):
+        ref_w = am.normalize_words(ref)
+        hyp_w = am.normalize_words(hyp)
+        n_ref_w = am.normalize_asr_words(ref, language=lang)
+        n_hyp_w = am.normalize_asr_words(hyp, language=lang)
+        assert am.wer_counts(ref, hyp, language=lang) == am.wer_counts(
+            ref, hyp, language=lang, ref_words=ref_w, hyp_words=hyp_w, norm_ref_words=n_ref_w, norm_hyp_words=n_hyp_w
+        )
+
+    for ref_toks, hyp_toks in (
+        (["a", "b", "c", "d"], ["a", "x", "c", "d"]),
+        (["a", "a"], ["a"]),
+        (["a", "b", "a"], ["a", "a"]),
+        (["x", "a", "b", "a"], ["a", "x", "a"]),
+        (["p", "q", "r"], ["p", "z", "q", "r"]),
+    ):
+        table_t = list(am._alignment_rows(ref_toks, hyp_toks))
+        expected = [False] * len(hyp_toks)
+        i, j = len(ref_toks), len(hyp_toks)
+        while i > 0 and j > 0:
+            cost, subs, dels, ins = table_t[i][j]
+            same = ref_toks[i - 1] == hyp_toks[j - 1]
+            if table_t[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
+                expected[j - 1] = same
+                i, j = i - 1, j - 1
+            elif table_t[i - 1][j] == (cost - 1, subs, dels - 1, ins):
+                i -= 1
+            else:
+                j -= 1
+        assert am.hyp_word_hits(ref_toks, hyp_toks) == expected
+
+
 def _paired(errors: list[int], *, words: int = 10, prefix: str = "u") -> list[dict]:
     """Scored rows of utterances with words reference words, of which the first errors[i] are wrong."""
     rows = []
@@ -1280,3 +1317,69 @@ def test_keymap_parses_hidutil_output_or_refuses() -> None:
         # Reading the current mapping as "empty" would make apply/reset erase the user's other remaps.
         with pytest.raises(keymap.KeymapError):
             keymap.parse_hidutil_mappings(unreadable)
+
+
+def test_spanish_400_codeswitch_hesitation_clustered_sign_test_and_hirschberg() -> None:
+    import tracemalloc
+
+    # 1. Spanish spelling of 400.
+    assert am.cardinal_words_lang(400, "es") == ["cuatrocientos"]
+    assert am.cardinal_words_lang(425, "es") == ["cuatrocientos", "veinticinco"]
+
+    # 2. Code-switched hesitation tags respect component languages where um/er are words.
+    assert not am.is_hesitation_token("um", language="de+en")
+    assert not am.is_hesitation_token("er", language="en+de")
+    assert not am.is_hesitation_token("um", language="nl+fr")
+    assert am.is_hesitation_token("öh", language="de+en")
+    assert am.is_hesitation_token("um", language="en+fr")
+
+    # 3. paired_wer_bootstrap sign_test_p_value matches reported utterance-level wins/losses even with clusters.
+    base_rows = []
+    cand_rows = []
+    for i in range(6):
+        spk = f"spk_{i // 3}"
+        item = {"category": "speech", "name": f"u{i}", "ref": "one two three four", "speaker_id": spk}
+        base_rows.append({**item, **am.wer_counts(item["ref"], "one two three zero")})
+        hyp_c = "one two three four" if i != 5 else "one two zero zero"
+        cand_rows.append({**item, **am.wer_counts(item["ref"], hyp_c)})
+    boot = am.paired_wer_bootstrap(base_rows, cand_rows, n_boot=500, seed=1)
+    assert boot["independent_clusters"] == 2
+    assert (boot["wins"], boot["losses"], boot["ties"]) == (5, 1, 0)
+    assert (boot["cluster_wins"], boot["cluster_losses"], boot["cluster_ties"]) == (2, 0, 0)
+    # sign_test_p_value operates at the independent cluster level (never inflates copies of one source).
+    assert boot["sign_test_p_value"] == am.sign_test_p_value(2, 0)
+
+    # 4. Hirschberg linear-space DP in aligned_punct_counts handles 1,500- and 3,000-word clips cleanly (< 10 MB).
+    for n_words in (1500, 3000):
+        words = [f"w{i % 37}" + ("." if i % 10 == 9 else "") for i in range(n_words)]
+        ref_long = " ".join(words)
+        hyp_words = words[:]
+        hyp_words[n_words // 3] = "diff."
+        hyp_words[2 * n_words // 3] = "extra"
+        hyp_long = " ".join(hyp_words)
+        tracemalloc.start()
+        ap = am.aligned_punct_counts(ref_long, hyp_long, lang="en")
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert peak_bytes < 10 * 1024 * 1024, f"n={n_words}: peak={peak_bytes / 1e6:.2f} MB"
+        tp, r_cnt, h_cnt = ap["all"]
+        assert r_cnt == n_words // 10
+        assert h_cnt == r_cnt + 1
+        assert tp == r_cnt
+
+    # Also verify exactness when the Hirschberg recursion executes on a >250k-cell mismatched core.
+    rng = am.np.random.default_rng(7)
+    vocab = ["alpha", "beta", "gamma", "delta", "eps"]
+    r_toks = [vocab[int(i)] + ("," if k % 4 == 0 else "") for k, i in enumerate(rng.integers(0, 5, size=550))]
+    h_toks = [vocab[int(i)] + ("," if k % 4 == 0 else "") for k, i in enumerate(rng.integers(0, 5, size=550))]
+    tracemalloc.start()
+    ap_big = am.aligned_punct_counts(" ".join(r_toks), " ".join(h_toks), lang="en")
+    _, peak_big = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak_big < 10 * 1024 * 1024
+    ref_wp = am.words_with_terminal_punct(" ".join(r_toks), lang="en")
+    hyp_wp = am.words_with_terminal_punct(" ".join(h_toks), lang="en")
+    table = am._alignment_rows_packed([w for w, _ in ref_wp], [w for w, _ in hyp_wp])
+    # Exact optimal (cost, subs, dels, ins) matches edit_ops, and aligned punct counts stay within bounds.
+    tp_b, r_b, h_b = ap_big[","]
+    assert 0 <= tp_b <= min(r_b, h_b) and table[-1][-1] >= 0

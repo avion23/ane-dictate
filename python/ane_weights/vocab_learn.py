@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -353,11 +354,14 @@ def heuristic_extract_vocab(
         if count >= min_count
     ]
 
+    hotwords_cf = {h.casefold() for h in hotwords}
     replacements: dict[str, str] = {}
     for (wrong_phrase, right_phrase), count in rep_counts.items():
         if count >= min_count and wrong_phrase not in replacements:
             replacements[wrong_phrase] = right_phrase
-            if right_phrase.casefold() not in {h.casefold() for h in hotwords}:
+            cf = right_phrase.casefold()
+            if cf not in hotwords_cf:
+                hotwords_cf.add(cf)
                 hotwords.append(right_phrase)
 
     return {
@@ -452,7 +456,8 @@ def _invoke_claude(prompt: str, *, claude_bin: str, default_boost: float) -> dic
     if not resolved or not Path(resolved).is_file():
         raise RuntimeError(f"Claude CLI not found: {claude_bin}")
     proc = subprocess.run(
-        [resolved, "-p", "--settings", _CLAUDE_SETTINGS_JSON, prompt],
+        [resolved, "-p", "--settings", _CLAUDE_SETTINGS_JSON],
+        input=prompt,
         capture_output=True,
         text=True,
         timeout=60,
@@ -505,26 +510,36 @@ def llm_extract_vocab(
     mode = LearnBackend(backend)
     boost = _validate_boost(default_boost, field="default_boost")
     if not records:
-        return {"boost": boost, "hotwords": [], "replacements": {}}
+        return {"boost": boost, "hotwords": [], "replacements": {}, "backend_used": mode.value}
     if mode is LearnBackend.HEURISTIC:
-        return heuristic_extract_vocab(records, default_boost=boost)
+        return {**heuristic_extract_vocab(records, default_boost=boost), "backend_used": LearnBackend.HEURISTIC.value}
 
     prompt = _build_llm_prompt(records)
     if mode is LearnBackend.CLAUDE:
-        return _invoke_claude(prompt, claude_bin=claude_bin, default_boost=boost)
+        return {
+            **_invoke_claude(prompt, claude_bin=claude_bin, default_boost=boost),
+            "backend_used": LearnBackend.CLAUDE.value,
+        }
     if mode is LearnBackend.OLLAMA:
-        return _invoke_ollama(prompt, ollama_url=ollama_url, ollama_model=ollama_model, default_boost=boost)
+        return {
+            **_invoke_ollama(prompt, ollama_url=ollama_url, ollama_model=ollama_model, default_boost=boost),
+            "backend_used": LearnBackend.OLLAMA.value,
+        }
 
-    # AUTO: prefer Claude CLI if available, then local Ollama, falling back cleanly to heuristic.
-    for attempt in (
-        lambda: _invoke_claude(prompt, claude_bin=claude_bin, default_boost=boost),
-        lambda: _invoke_ollama(prompt, ollama_url=ollama_url, ollama_model=ollama_model, default_boost=boost),
+    # AUTO: prefer Claude CLI if available, then local Ollama, falling back explicitly to heuristic.
+    for cand_name, attempt in (
+        (LearnBackend.CLAUDE.value, lambda: _invoke_claude(prompt, claude_bin=claude_bin, default_boost=boost)),
+        (
+            LearnBackend.OLLAMA.value,
+            lambda: _invoke_ollama(prompt, ollama_url=ollama_url, ollama_model=ollama_model, default_boost=boost),
+        ),
     ):
         try:
-            return attempt()
-        except (RuntimeError, ValueError, subprocess.SubprocessError):
+            return {**attempt(), "backend_used": cand_name}
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"[vocab-learn] auto: {cand_name} unavailable ({exc}); trying next backend", file=sys.stderr)
             continue
-    return heuristic_extract_vocab(records, default_boost=boost)
+    return {**heuristic_extract_vocab(records, default_boost=boost), "backend_used": LearnBackend.HEURISTIC.value}
 
 
 def _normalize_hotword_entry(entry: Any) -> tuple[str, float | None]:
@@ -718,7 +733,10 @@ def run_vocab_command(args: argparse.Namespace) -> int:
     min_count = int(getattr(args, "min_count", 1))
 
     if backend is LearnBackend.HEURISTIC:
-        learned = heuristic_extract_vocab(records, min_count=min_count, default_boost=boost)
+        learned = {
+            **heuristic_extract_vocab(records, min_count=min_count, default_boost=boost),
+            "backend_used": LearnBackend.HEURISTIC.value,
+        }
     else:
         learned = llm_extract_vocab(
             records,
@@ -727,6 +745,7 @@ def run_vocab_command(args: argparse.Namespace) -> int:
             ollama_model=getattr(args, "ollama_model", DEFAULT_OLLAMA_MODEL),
             ollama_url=getattr(args, "ollama_url", DEFAULT_OLLAMA_URL),
         )
+    backend_used = str(learned.get("backend_used", backend.value))
 
     vocab_path = Path(args.vocab)
     existing = _load_existing_vocab(vocab_path)
@@ -741,6 +760,7 @@ def run_vocab_command(args: argparse.Namespace) -> int:
         "input": str(args.input),
         "vocab": str(vocab_path),
         "backend": backend.value,
+        "backend_used": backend_used,
         "applied": should_apply,
         "records_count": len(records),
         "learned_hotwords": len(learned["hotwords"]),
@@ -758,10 +778,11 @@ def run_vocab_command(args: argparse.Namespace) -> int:
         print(f"[vocab-learn] Wrote JSON -> {out_p}")
     else:
         action = "wrote" if should_apply else "dry-run"
+        via = backend_used if backend_used == backend.value else f"{backend.value}->{backend_used}"
         print(
             f"[vocab-learn] {action} {vocab_path}: "
             f"{len(merged['hotwords'])} hotwords, {len(merged['replacements'])} replacements "
-            f"(from {len(records)} records via {backend.value})"
+            f"(from {len(records)} records via {via})"
         )
     return 0
 

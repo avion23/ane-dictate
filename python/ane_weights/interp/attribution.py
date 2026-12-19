@@ -533,33 +533,63 @@ def compute_mel_band_occlusion(
     target_id = argmax_excluding_set(logits_base, silence_ids) if pred_id in silence_ids else pred_id
     baseline_margin = float(logits_base[target_id] - logits_base[contrast_id])
 
-    # Frequency-band occlusion via real FFT band-stop (works for any ASR frontend).
+    # Frequency-band occlusion via raised-cosine (Tukey) tapered FFT band-stop (partition-of-unity edges).
     spec = np.fft.rfft(pcm)
     freqs = np.fft.rfftfreq(pcm.size, d=1.0 / float(sample_rate))
     freq_edges = _mel_spaced_edges_hz(0.0, 0.5 * float(sample_rate), n_freq_bands)
     freq_deltas: list[float] = []
     for idx, (f_lo, f_hi) in enumerate(freq_edges):
-        masked_spec = spec.copy()
+        bw = max(f_hi - f_lo, 0.0)
+        tw_l = 0.0 if idx == 0 else min(0.25 * bw, 0.25 * max(freq_edges[idx - 1][1] - freq_edges[idx - 1][0], 0.0))
+        tw_r = (
+            0.0
+            if idx == n_freq_bands - 1
+            else min(0.25 * bw, 0.25 * max(freq_edges[idx + 1][1] - freq_edges[idx + 1][0], 0.0))
+        )
+        weight = np.zeros_like(freqs, dtype=np.float64)
+        core_lo = f_lo + tw_l
+        core_hi = f_hi - tw_r
         if idx == n_freq_bands - 1:
-            band_mask = (freqs >= f_lo) & (freqs <= f_hi)
+            weight[(freqs >= core_lo) & (freqs <= core_hi)] = 1.0
         else:
-            band_mask = (freqs >= f_lo) & (freqs < f_hi)
-        masked_spec[band_mask] = 0.0
+            weight[(freqs >= core_lo) & (freqs < core_hi)] = 1.0
+        if tw_l > 0.0:
+            left_mask = (freqs >= f_lo - tw_l) & (freqs < core_lo)
+            if np.any(left_mask):
+                u_l = (freqs[left_mask] - (f_lo - tw_l)) / (2.0 * tw_l)
+                weight[left_mask] = 0.5 * (1.0 - np.cos(np.pi * u_l))
+        if tw_r > 0.0:
+            right_mask = (freqs >= core_hi) & (freqs <= f_hi + tw_r)
+            if np.any(right_mask):
+                u_r = (freqs[right_mask] - core_hi) / (2.0 * tw_r)
+                weight[right_mask] = 0.5 * (1.0 + np.cos(np.pi * u_r))
+        masked_spec = spec * (1.0 - weight)
         occl_pcm = np.fft.irfft(masked_spec, n=pcm.size).astype(audio_pcm.dtype, copy=False)
         enc_occ, _, _ = _extract_enc_bridged(adapter, occl_pcm, compute_aux=False)
         tr_occ = adapter.forward_decoder(token_ids, enc_occ, prompt_len=prompt_len, overlay=overlay)
         lg = np.asarray(tr_occ.logits[pos], dtype=np.float64)
         freq_deltas.append(float(lg[target_id] - lg[contrast_id]) - baseline_margin)
 
-    # Time-segment occlusion via uniform sample-window attenuation.
+    # Time-segment occlusion with raised-cosine (Hann) edge tapers to suppress boundary click artifacts.
     bin_bounds = np.linspace(0, pcm.size, n_time_bins + 1, dtype=np.int64)
     time_edges: list[tuple[float, float]] = []
     time_deltas: list[float] = []
+    max_taper = int(round(0.010 * sample_rate))
     for b_idx in range(n_time_bins):
         s0, s1 = int(bin_bounds[b_idx]), int(bin_bounds[b_idx + 1])
         time_edges.append((s0 / float(sample_rate), s1 / float(sample_rate)))
         occl_pcm = pcm.copy()
-        occl_pcm[s0:s1] = 0.0
+        seg_len = s1 - s0
+        if seg_len > 0:
+            gain = np.zeros(seg_len, dtype=np.float64)
+            taper = min(seg_len // 4, max_taper)
+            if taper > 0:
+                ramp = (np.arange(taper, dtype=np.float64) + 0.5) / float(taper)
+                if b_idx > 0:
+                    gain[:taper] = 0.5 * (1.0 + np.cos(np.pi * ramp))
+                if b_idx < n_time_bins - 1:
+                    gain[seg_len - taper :] = 0.5 * (1.0 - np.cos(np.pi * ramp))
+            occl_pcm[s0:s1] *= gain
         enc_occ, _, _ = _extract_enc_bridged(
             adapter,
             occl_pcm.astype(audio_pcm.dtype, copy=False),
@@ -1068,6 +1098,15 @@ def compare_checkpoints(
     """Compares two checkpoints/adapters on identical clips (text diff, margin shift, full-transcript KL, lens CKA)."""
     if not clips:
         raise ValueError("clips must be non-empty")
+    if adapter_a.spec.dec_vocab != adapter_b.spec.dec_vocab:
+        raise ValueError(
+            f"Tokenizer/vocab size mismatch: adapter_a has {adapter_a.spec.dec_vocab}, "
+            f"adapter_b has {adapter_b.spec.dec_vocab}"
+        )
+    silence_a = adapter_a.silence_token_ids()
+    silence_b = adapter_b.silence_token_ids()
+    if silence_a != silence_b:
+        raise ValueError(f"Silence token ID mismatch: adapter_a={sorted(silence_a)} vs adapter_b={sorted(silence_b)}")
     if isinstance(prompts, Sequence) and not isinstance(prompts, (str, bytes)) and len(prompts) == len(clips):
         prompt_list = list(prompts)
     else:
@@ -1095,15 +1134,25 @@ def compare_checkpoints(
 
         prompt_ids_a = adapter_a.build_prompt_ids(prompt)
         prompt_ids_b = adapter_b.build_prompt_ids(prompt)
+        if list(prompt_ids_a) != list(prompt_ids_b):
+            raise ValueError(
+                f"Prompt token ID mismatch for clip {clip_name!r}: {list(prompt_ids_a)} vs {list(prompt_ids_b)}"
+            )
         pos_a = len(prompt_ids_a) - 1
         pos_b = len(prompt_ids_b) - 1
         logits0_a = np.asarray(trace_a.logits[pos_a], dtype=np.float64)
         logits0_b = np.asarray(trace_b.logits[pos_b], dtype=np.float64)
 
-        silence_a = adapter_a.silence_token_ids()
         contrast_id = int(adapter_a.contrast_stop_id(logits0_a))
         pred_a = int(np.argmax(logits0_a))
         target_id = argmax_excluding_set(logits0_a, silence_a) if pred_a in silence_a else pred_a
+        for tid in sorted({int(t) for t in prompt_ids_a} | {int(t) for t in gen_a} | {target_id, contrast_id}):
+            tok_a = adapter_a.token_str(tid)
+            tok_b = adapter_b.token_str(tid)
+            if tok_a != tok_b:
+                raise ValueError(
+                    f"Tokenizer string mismatch for token ID {tid} on clip {clip_name!r}: {tok_a!r} vs {tok_b!r}"
+                )
 
         margin_a = float(logits0_a[target_id] - logits0_a[contrast_id])
         margin_b = float(logits0_b[target_id] - logits0_b[contrast_id])
