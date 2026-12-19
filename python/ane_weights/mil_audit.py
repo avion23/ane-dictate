@@ -382,6 +382,130 @@ def mil_arg_vars(args: str) -> dict[str, str]:
     return dict(MIL_KV_RE.findall(args))
 
 
+def audit_mil_file_streaming(
+    mil_path: Path,
+    records: Mapping[int, tuple[int, int, int, int]],
+    model_label: str,
+) -> tuple[list[str], int, int]:
+    """Single-pass streaming CoreML `model.mil` validator verifying syntax, duplicates, literals & BLOBFILE bindings.
+
+    Validates every line on the fly while retaining only per-function `seen_ops`/`seen_vars` name sets instead of
+    materializing full `(op, var, args, attrs)` tuples in `ops_by_name` and `vars_by_name` dictionaries.
+    """
+    fn_names: list[str] = []
+    seen_fns: set[str] = set()
+    cur_name: str | None = None
+    seen_ops: set[str] = set()
+    seen_vars: set[str] = set()
+    cur_op_count = 0
+    total_ops = 0
+    total_blobs = 0
+
+    with mil_path.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.rstrip("\r\n")
+            if "func" in line:
+                hm = MIL_FUNC_HEADER_RE.match(line)
+                if hm is not None:
+                    if cur_name is not None:
+                        raise ValueError(f"{mil_path}: nested or unclosed MIL function {cur_name!r}")
+                    cur_name = hm.group("name")
+                    if cur_name in seen_fns:
+                        raise ValueError(f"{mil_path}: duplicate MIL function {cur_name!r}")
+                    seen_fns.add(cur_name)
+                    seen_ops.clear()
+                    seen_vars.clear()
+                    cur_op_count = 0
+                    continue
+            if "->" in line:
+                rm = MIL_FUNC_RETURN_RE.match(line)
+                if rm is not None:
+                    if cur_name is None:
+                        raise ValueError(f"{mil_path}: unexpected MIL function return outside function")
+                    if cur_op_count == 0:
+                        raise ValueError(f"{mil_path}: MIL function {cur_name!r} has no parsed operations")
+                    fn_names.append(cur_name)
+                    cur_name = None
+                    seen_ops.clear()
+                    seen_vars.clear()
+                    cur_op_count = 0
+                    continue
+            m = MIL_STMT_RE.match(line) if "=" in line else None
+            if m is None:
+                if "BLOBFILE" in line:
+                    raise ValueError(f"{mil_path}: unparsed BLOBFILE statement")
+                if MIL_NONFINITE_TOKEN_RE.search(line):
+                    raise ValueError(f"{mil_path}: unparsed MIL line contains non-finite literal: {line.strip()}")
+                continue
+            if cur_name is None:
+                raise ValueError(f"{mil_path}: MIL statement outside function: {line.strip()}")
+            var, args, attrs = m.group("var", "args", "attrs")
+            if "name" in attrs:
+                nm = MIL_NAME_RE.search(attrs)
+                op_name = nm.group(1) if nm is not None else var
+            else:
+                op_name = var
+            if op_name in seen_ops or var in seen_vars:
+                raise ValueError(f"{mil_path}: duplicate MIL definition {op_name!r} or {var!r} in func {cur_name!r}")
+            seen_ops.add(op_name)
+            seen_vars.add(var)
+            has_fp_attrs = "fp" in attrs
+            if has_fp_attrs and "val" in attrs:
+                for sm in MIL_SCALAR_RE.finditer(attrs):
+                    dtype = sm.group("tdtype") or sm.group("sdtype")
+                    if dtype in ("fp16", "fp32", "fp64"):
+                        _check_mil_float_value(mil_path, op_name, dtype, sm.group("val"), "scalar")
+            if has_fp_attrs or "fp" in args:
+                for text_part in (args, attrs):
+                    if "fp" not in text_part:
+                        continue
+                    for fm in MIL_FLOAT_CALL_RE.finditer(text_part):
+                        _check_mil_float_value(mil_path, op_name, fm.group("dtype"), fm.group("val"), "scalar")
+                    if "tensor<" in text_part:
+                        for tm in MIL_TENSOR_LITERAL_RE.finditer(text_part):
+                            dtype = tm.group("dtype")
+                            raw_vals = tm.group("vals").replace("[", " ").replace("]", " ")
+                            if not raw_vals.strip():
+                                shape_dims = [s.strip() for s in tm.group("shape").split(",") if s.strip()]
+                                if not shape_dims or all(d != "0" for d in shape_dims):
+                                    shape_txt = tm.group("shape")
+                                    raise ValueError(
+                                        f"{mil_path}: {op_name} has empty {dtype} tensor literal "
+                                        f"for shape [{shape_txt}]"
+                                    )
+                                continue
+                            for tok in raw_vals.split(","):
+                                _check_mil_float_value(mil_path, op_name, dtype, tok, "tensor literal")
+            if "BLOBFILE" in args or "BLOBFILE" in attrs:
+                seen_blob_keys: set[str] | None = set() if ("BLOBFILE" in args and "BLOBFILE" in attrs) else None
+                for text_part in (args, attrs):
+                    if "BLOBFILE" not in text_part:
+                        continue
+                    for key, (m_dtype, m_shape, off) in mil_blob_args(text_part).items():
+                        if seen_blob_keys is not None:
+                            if key in seen_blob_keys:
+                                raise ValueError(
+                                    f"{mil_path}: duplicate BLOBFILE key {key!r} in {op_name} ({cur_name})"
+                                )
+                            seen_blob_keys.add(key)
+                        verify_milblob_binding(
+                            records,
+                            m_dtype,
+                            m_shape,
+                            off,
+                            f"{model_label}[{cur_name}]: {op_name}.{key}",
+                        )
+                        total_blobs += 1
+            cur_op_count += 1
+            total_ops += 1
+
+    if cur_name is not None:
+        raise ValueError(f"{mil_path}: unclosed or truncated MIL function {cur_name!r}")
+    if not fn_names:
+        raise ValueError(f"{mil_path}: no parsed MIL operations")
+    return fn_names, total_ops, total_blobs
+
+
 def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
     """Audits every compiled `.mlmodelc` in `bundle_dir` directly from `model.mil` and `weights/weight.bin`.
 
@@ -406,29 +530,57 @@ def audit_coreml_bundle_mil(bundle_dir: Path) -> dict[str, Any]:
             raise FileNotFoundError(f"{model_dir}: missing model.mil")
         if not blob_path.is_file():
             raise FileNotFoundError(f"{model_dir}: missing weights/weight.bin")
-        functions = parse_mil_functions(mil_path)
         with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             records = index_milblob_v2(mm, blob_path)
-        for fn_name, (_, ops_by_name, _, _) in functions.items():
-            for op_name, (_, _, args, attrs) in ops_by_name.items():
-                for key, (m_dtype, m_shape, off) in mil_blob_args(args + ", " + attrs).items():
-                    verify_milblob_binding(
-                        records,
-                        m_dtype,
-                        m_shape,
-                        off,
-                        f"{model_dir.name}[{fn_name}]: {op_name}.{key}",
-                    )
+        audit_mil_file_streaming(mil_path, records, model_dir.name)
         models_audited.append(model_dir.name)
         total_records += len(records)
 
     cpu_head_path = bundle_path / "cpu_head.safetensors"
     if cpu_head_path.is_file():
-        with safe_open(str(cpu_head_path), framework="numpy") as f:
-            for k in f.keys():
-                arr = np.asarray(f.get_tensor(k))
-                if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
-                    raise ValueError(f"{cpu_head_path}: non-finite tensor {k}")
+        import json as _json
+
+        with cpu_head_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            file_size = len(mm)
+            if file_size < 8:
+                raise ValueError(f"{cpu_head_path}: truncated safetensors file ({file_size} bytes)")
+            header_len = struct.unpack_from("<Q", mm, 0)[0]
+            if header_len > file_size - 8:
+                raise ValueError(f"{cpu_head_path}: safetensors header exceeds file size")
+            header = _json.loads(mm[8 : 8 + header_len].decode("utf-8"))
+            data_offset = 8 + header_len
+            scratch_u16: np.ndarray | None = None
+            scratch_u32: np.ndarray | None = None
+            other_fp_keys: list[str] = []
+            for k, info in header.items():
+                if k == "__metadata__" or not isinstance(info, dict):
+                    continue
+                dtype = str(info["dtype"])
+                s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+                if s < 0 or e < s or data_offset + e > file_size:
+                    raise ValueError(f"{cpu_head_path}: invalid data_offsets [{s}, {e}] for {k}")
+                if dtype == "F16":
+                    if (e - s) % 2 != 0:
+                        raise ValueError(f"{cpu_head_path}: misaligned F16 tensor {k}")
+                    if scratch_u16 is None:
+                        scratch_u16 = np.empty(_FINITE_CHUNK_ELEMS, dtype=np.uint16)
+                    if not _is_fp16_buffer_all_finite(mm, data_offset + s, (e - s) // 2, scratch_u16):
+                        raise ValueError(f"{cpu_head_path}: non-finite tensor {k}")
+                elif dtype == "F32":
+                    if (e - s) % 4 != 0:
+                        raise ValueError(f"{cpu_head_path}: misaligned F32 tensor {k}")
+                    if scratch_u32 is None:
+                        scratch_u32 = np.empty(_FINITE_CHUNK_ELEMS, dtype=np.uint32)
+                    if not _is_fp32_buffer_all_finite(mm, data_offset + s, (e - s) // 4, scratch_u32):
+                        raise ValueError(f"{cpu_head_path}: non-finite tensor {k}")
+                elif dtype in ("BF16", "F64"):
+                    other_fp_keys.append(k)
+        if other_fp_keys:
+            with safe_open(str(cpu_head_path), framework="numpy") as f:
+                for k in other_fp_keys:
+                    arr = np.asarray(f.get_tensor(k))
+                    if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+                        raise ValueError(f"{cpu_head_path}: non-finite tensor {k}")
 
     return {
         "bundle_dir": str(bundle_path),
@@ -451,6 +603,7 @@ __all__ = [
     "MIL_STMT_RE",
     "MIL_TENSOR_LITERAL_RE",
     "audit_coreml_bundle_mil",
+    "audit_mil_file_streaming",
     "decode_milblob_tensor",
     "index_milblob_v2",
     "mil_arg_vars",

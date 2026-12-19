@@ -827,6 +827,43 @@ def test_min_detectable_wer_delta_pct() -> None:
     assert am.min_detectable_wer_delta_pct(64)["one_word_quantum_pct"] == small["one_word_quantum_pct"] / 4
 
 
+def test_wer_counts_pre_normalized_and_hyp_word_hits_prefix_suffix_parity() -> None:
+    for lang, ref, hyp in (
+        ("en", "alpha beta gamma delta epsilon", "alpha beta wrong delta epsilon"),
+        ("en-US", "the twenty five cats sat", "the 25 cat sat"),
+        ("de", "über die straße gehen wir", "uber die strasse gehen wir"),
+    ):
+        ref_w = am.normalize_words(ref)
+        hyp_w = am.normalize_words(hyp)
+        n_ref_w = am.normalize_asr_words(ref, language=lang)
+        n_hyp_w = am.normalize_asr_words(hyp, language=lang)
+        assert am.wer_counts(ref, hyp, language=lang) == am.wer_counts(
+            ref, hyp, language=lang, ref_words=ref_w, hyp_words=hyp_w, norm_ref_words=n_ref_w, norm_hyp_words=n_hyp_w
+        )
+
+    for ref_toks, hyp_toks in (
+        (["a", "b", "c", "d"], ["a", "x", "c", "d"]),
+        (["a", "a"], ["a"]),
+        (["a", "b", "a"], ["a", "a"]),
+        (["x", "a", "b", "a"], ["a", "x", "a"]),
+        (["p", "q", "r"], ["p", "z", "q", "r"]),
+    ):
+        table_t = list(am._alignment_rows(ref_toks, hyp_toks))
+        expected = [False] * len(hyp_toks)
+        i, j = len(ref_toks), len(hyp_toks)
+        while i > 0 and j > 0:
+            cost, subs, dels, ins = table_t[i][j]
+            same = ref_toks[i - 1] == hyp_toks[j - 1]
+            if table_t[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
+                expected[j - 1] = same
+                i, j = i - 1, j - 1
+            elif table_t[i - 1][j] == (cost - 1, subs, dels - 1, ins):
+                i -= 1
+            else:
+                j -= 1
+        assert am.hyp_word_hits(ref_toks, hyp_toks) == expected
+
+
 def _paired(errors: list[int], *, words: int = 10, prefix: str = "u") -> list[dict]:
     """Scored rows of utterances with words reference words, of which the first errors[i] are wrong."""
     rows = []

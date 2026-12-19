@@ -740,17 +740,18 @@ def build_encoder_q4_protection_plan(
                     reasons.append(f"fp8={max_fp8:.0f}")
                 elif precision == "q8" and max_fp8 >= q8_max_safe_fp8:
                     reasons.append(f"fp8_q8_unsafe={max_fp8:.0f}")
-            present_w = [weights[k] for k in w_keys if k in weights]
-            if present_w:
-                max_kurt = max(_excess_kurtosis(w) for w in present_w)
-                if max_kurt >= kurtosis_threshold:
-                    reasons.append(f"kurt={max_kurt:.1f}")
-                max_r1 = max(_top1_singular_energy_ratio(w) for w in present_w)
-                min_dim = min(min(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
-                max_dim = max(max(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
-                mp_edge = ((1.0 + math.sqrt(min_dim / max(max_dim, 1))) ** 2) / max(min_dim, 1)
-                if max_r1 >= max(rank1_energy_threshold, 3.0 * mp_edge):
-                    reasons.append(f"r1={max_r1:.3f}")
+            if precision == "q4":
+                present_w = [weights[k] for k in w_keys if k in weights]
+                if present_w:
+                    max_kurt = max(_excess_kurtosis(w) for w in present_w)
+                    if max_kurt >= kurtosis_threshold:
+                        reasons.append(f"kurt={max_kurt:.1f}")
+                    max_r1 = max(_top1_singular_energy_ratio(w) for w in present_w)
+                    min_dim = min(min(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
+                    max_dim = max(max(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
+                    mp_edge = ((1.0 + math.sqrt(min_dim / max(max_dim, 1))) ** 2) / max(min_dim, 1)
+                    if max_r1 >= max(rank1_energy_threshold, 3.0 * mp_edge):
+                        reasons.append(f"r1={max_r1:.3f}")
             if l_idx in (0, cfg.enc_layers - 2, cfg.enc_layers - 1):
                 reasons.append("boundary")
             if not reasons:

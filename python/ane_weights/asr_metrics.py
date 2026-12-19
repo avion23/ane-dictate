@@ -1188,31 +1188,55 @@ def paired_wer_bootstrap(
     }
 
 
-def wer_counts(ref_text: str, hyp_text: str, *, language: str | None = "en") -> dict[str, int]:
+def wer_counts(
+    ref_text: str,
+    hyp_text: str,
+    *,
+    language: str | None = "en",
+    ref_words: Sequence[str] | None = None,
+    hyp_words: Sequence[str] | None = None,
+    norm_ref_words: Sequence[str] | None = None,
+    norm_hyp_words: Sequence[str] | None = None,
+) -> dict[str, int]:
     """Word error counts of one utterance under the three normalizers, keyed as `score_row` keys them.
 
     ``ref_words``, ``hyp_words``, ``sub``, ``del``, ``ins`` on raw words; the same with the prefix ``norm_`` on the
     canonical words of `language` and with ``open_asr_`` on the OpenASR leaderboard words. A function of the two
     texts alone, so two saved reports can be rescored with one normalizer version before they are compared.
     """
-    out: dict[str, int] = {}
-    for prefix, normalize in (
-        ("", normalize_words),
-        ("norm_", lambda text: normalize_asr_words(text, language=language)),
-        ("open_asr_", lambda text: normalize_open_asr_words(text, language=language)),
-    ):
-        ref_w, hyp_w = normalize(ref_text), normalize(hyp_text)
-        subs, dels, ins = edit_ops(ref_w, hyp_w)
-        out.update(
-            {
-                f"{prefix}ref_words": len(ref_w),
-                f"{prefix}hyp_words": len(hyp_w),
-                f"{prefix}sub": subs,
-                f"{prefix}del": dels,
-                f"{prefix}ins": ins,
-            }
-        )
-    return out
+    raw_ref = normalize_words(ref_text) if ref_words is None else ref_words
+    raw_hyp = normalize_words(hyp_text) if hyp_words is None else hyp_words
+    raw_sub, raw_del, raw_ins = edit_ops(raw_ref, raw_hyp)
+
+    norm_ref = normalize_asr_words(ref_text, language=language) if norm_ref_words is None else norm_ref_words
+    norm_hyp = normalize_asr_words(hyp_text, language=language) if norm_hyp_words is None else norm_hyp_words
+    norm_sub, norm_del, norm_ins = edit_ops(norm_ref, norm_hyp)
+
+    if _language_code(language) in _ENGLISH_LANGUAGES:
+        open_ref, open_hyp = norm_ref, norm_hyp
+        open_sub, open_del, open_ins = norm_sub, norm_del, norm_ins
+    else:
+        open_ref = normalize_open_asr_words(ref_text, language=language)
+        open_hyp = normalize_open_asr_words(hyp_text, language=language)
+        open_sub, open_del, open_ins = edit_ops(open_ref, open_hyp)
+
+    return {
+        "ref_words": len(raw_ref),
+        "hyp_words": len(raw_hyp),
+        "sub": raw_sub,
+        "del": raw_del,
+        "ins": raw_ins,
+        "norm_ref_words": len(norm_ref),
+        "norm_hyp_words": len(norm_hyp),
+        "norm_sub": norm_sub,
+        "norm_del": norm_del,
+        "norm_ins": norm_ins,
+        "open_asr_ref_words": len(open_ref),
+        "open_asr_hyp_words": len(open_hyp),
+        "open_asr_sub": open_sub,
+        "open_asr_del": open_del,
+        "open_asr_ins": open_ins,
+    }
 
 
 _ALIGN_BITS = 20
@@ -1345,16 +1369,34 @@ def hyp_word_hits(ref: Sequence[str], hyp: Sequence[str]) -> list[bool]:
     hits = [False] * n_hyp
     if n_ref == 0 or n_hyp == 0:
         return hits
-    if n_ref + n_hyp < _ALIGN_LIMIT:
-        table = _alignment_rows_packed(ref, hyp)
+    # Strip exact common prefix & suffix (preserves end-to-start diagonal-preferred traceback identically).
+    lo = 0
+    lim = n_ref if n_ref < n_hyp else n_hyp
+    while lo < lim and ref[lo] == hyp[lo]:
+        hits[lo] = True
+        lo += 1
+    hi_r = n_ref
+    hi_h = n_hyp
+    while hi_r > lo and hi_h > lo and ref[hi_r - 1] == hyp[hi_h - 1]:
+        hi_r -= 1
+        hi_h -= 1
+        hits[hi_h] = True
+    if lo == hi_r or lo == hi_h:
+        return hits
+    mid_ref = ref[lo:hi_r]
+    mid_hyp = hyp[lo:hi_h]
+    m_ref = len(mid_ref)
+    m_hyp = len(mid_hyp)
+    if m_ref + m_hyp < _ALIGN_LIMIT:
+        table = _alignment_rows_packed(mid_ref, mid_hyp)
         step_sub = _STEP_SUB
         step_del = _STEP_DEL
-        i, j = n_ref, n_hyp
+        i, j = m_ref, m_hyp
         while i > 0 and j > 0:
             cell = table[i][j]
-            same = ref[i - 1] == hyp[j - 1]
+            same = mid_ref[i - 1] == mid_hyp[j - 1]
             if table[i - 1][j - 1] == (cell if same else cell - step_sub):
-                hits[j - 1] = same
+                hits[lo + j - 1] = same
                 i -= 1
                 j -= 1
             elif table[i - 1][j] == cell - step_del:
@@ -1362,13 +1404,13 @@ def hyp_word_hits(ref: Sequence[str], hyp: Sequence[str]) -> list[bool]:
             else:
                 j -= 1
         return hits
-    table_t = list(_alignment_rows(ref, hyp))
-    i, j = n_ref, n_hyp
+    table_t = list(_alignment_rows(mid_ref, mid_hyp))
+    i, j = m_ref, m_hyp
     while i > 0 and j > 0:
         cost, subs, dels, ins = table_t[i][j]
-        same = ref[i - 1] == hyp[j - 1]
+        same = mid_ref[i - 1] == mid_hyp[j - 1]
         if table_t[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
-            hits[j - 1] = same
+            hits[lo + j - 1] = same
             i, j = i - 1, j - 1
         elif table_t[i - 1][j] == (cost - 1, subs, dels - 1, ins):
             i -= 1
@@ -1884,7 +1926,15 @@ def score_row(
     hyp_w = normalize_words(hyp_text)
     norm_ref_w = normalize_asr_words(ref_text, language=lang)
     norm_hyp_w = normalize_asr_words(hyp_text, language=lang)
-    counts = wer_counts(ref_text, hyp_text, language=lang)
+    counts = wer_counts(
+        ref_text,
+        hyp_text,
+        language=lang,
+        ref_words=ref_w,
+        hyp_words=hyp_w,
+        norm_ref_words=norm_ref_w,
+        norm_hyp_words=norm_hyp_w,
+    )
     ref_chars, norm_ref_chars = " ".join(ref_w), " ".join(norm_ref_w)
     char_errors = char_distance(ref_chars, " ".join(hyp_w))
     norm_char_errors = char_distance(norm_ref_chars, " ".join(norm_hyp_w))
