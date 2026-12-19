@@ -1283,3 +1283,113 @@ def test_vectorized_palettize_helpers_batched_plan_and_e3_mil_flags(
         assert float(diff_rcp.mean()) <= 1e-2 and float(diff_rcp.max()) <= 0.05, (
             f"use_rcp_guard drifted: max={float(diff_rcp.max())}"
         )
+
+
+def test_build_stage_mil_use_split_and_use_sdpa(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    from dataclasses import replace
+
+    import coremltools as ct
+
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261222)
+    cfg_2l, weights = _make_synthetic_cohere_encoder(
+        enc_hidden=128, enc_layers=2, enc_heads=4, enc_ffn=256, conv_kernel=5, sub_channels=32, mel_bins=64, seed=77
+    )
+    cfg_48 = replace(cfg_2l, enc_layers=48)
+
+    with pytest.raises(ValueError, match="fold_qnorm_scale"):
+        exp.build_stage_mil_program(
+            weights,
+            cfg_48,
+            layer_start=0,
+            layer_end=2,
+            t_frames=32,
+            include_final_norm=True,
+            include_attn_mask=True,
+            single_output=True,
+            use_sdpa=True,
+            fold_qnorm_scale=True,
+        )
+
+    m_base = exp.build_stage_mil_program(
+        weights,
+        cfg_48,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        use_split=False,
+    )
+    m_split = exp.build_stage_mil_program(
+        weights,
+        cfg_48,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        use_split=True,
+    )
+    m_sdpa = exp.build_stage_mil_program(
+        weights,
+        cfg_48,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        use_split=True,
+        use_sdpa=True,
+    )
+
+    def _hist(m):
+        ops = list(m._mil_program.functions["main"].operations)
+        return {
+            "non_const": sum(1 for o in ops if o.op_type != "const"),
+            "slice_by_index": sum(1 for o in ops if o.op_type == "slice_by_index"),
+            "split": sum(1 for o in ops if o.op_type == "split"),
+            "sdpa": sum(1 for o in ops if o.op_type == "scaled_dot_product_attention"),
+            "matmul": sum(1 for o in ops if o.op_type == "matmul"),
+            "softmax": sum(1 for o in ops if o.op_type == "softmax"),
+        }
+
+    h_base = _hist(m_base)
+    h_split = _hist(m_split)
+    h_sdpa = _hist(m_sdpa)
+    # 2 layers * (13 slices -> 6 splits) = -14 non-const ops (14 slices + 0 splits vs 0 slices + 12 splits;
+    # exact const-stripped count drops by 7 ops per layer = 14 ops for 2L).
+    assert h_base["slice_by_index"] == 26 and h_base["split"] == 0 and h_base["sdpa"] == 0
+    assert h_split["slice_by_index"] == 0 and h_split["split"] == 12
+    assert h_split["non_const"] == h_base["non_const"] - 14
+    assert h_sdpa["sdpa"] == 2 and h_sdpa["matmul"] == 0 and h_sdpa["softmax"] == 0
+
+    if shutil.which("xcrun") is not None:
+        outs = {}
+        x_in = rng.standard_normal((1, cfg_48.enc_hidden, 1, 32)).astype(np.float16)
+        am_in = np.zeros((1, 1, 1, 32), dtype=np.float16)
+        am_in[0, 0, 0, 24:] = np.float16(-1e4)
+        vm_in = np.ones((1, 1, 1, 32), dtype=np.float16)
+        vm_in[0, 0, 0, 24:] = np.float16(0.0)
+        for tag, model in (("base", m_base), ("split", m_split), ("sdpa", m_sdpa)):
+            pkg = tmp_path / f"e3_opt_{tag}.mlpackage"
+            model.save(str(pkg))
+            subprocess.run(
+                ["xcrun", "coremlcompiler", "compile", str(pkg), str(tmp_path)],
+                check=True,
+                capture_output=True,
+            )
+            cm = ct.models.CompiledMLModel(
+                str(tmp_path / f"e3_opt_{tag}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_ONLY
+            )
+            outs[tag] = cm.predict({"x": x_in, "attn_mask": am_in, "valid_mask": vm_in})["enc_final"]
+        assert np.array_equal(outs["split"][..., :24], outs["base"][..., :24])
+        diff_sdpa = np.abs(outs["sdpa"][..., :24].astype(np.float32) - outs["base"][..., :24].astype(np.float32))
+        assert float(diff_sdpa.mean()) <= 1e-2 and float(diff_sdpa.max()) <= 0.05, (
+            f"use_sdpa drifted on CPU: max={float(diff_sdpa.max())}"
+        )

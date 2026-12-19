@@ -1949,6 +1949,8 @@ def build_stage_mil_program(
     override_biases: Mapping[str, np.ndarray] | None = None,
     fold_qnorm_scale: bool = False,
     use_rcp_guard: bool = False,
+    use_split: bool = True,
+    use_sdpa: bool = False,
 ) -> object:
     """Builds a CoreML MIL FP16 program for `layers[layer_start:layer_end]` in 4D `[1, C, 1, T]` ANE layout.
 
@@ -1973,6 +1975,11 @@ def build_stage_mil_program(
     import coremltools as ct
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
+
+    if use_sdpa and fold_qnorm_scale:
+        raise ValueError(
+            "use_sdpa=True already applies 1/sqrt(head_dim) scaling and cannot be combined with fold_qnorm_scale=True"
+        )
 
     res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
     eps_f16 = np.float16(max(lifted_eps, 9.536743e-7))
@@ -2068,10 +2075,15 @@ def build_stage_mil_program(
         return mb.mul(x=mb.mul(x=qh, y=inv), y=g, name=f"{prefix}_out")
 
     def mil_rope(qh, prefix: str):
-        q1 = mb.slice_by_index(x=qh, begin=[0, 0, 0, 0], end=[1, cfg.enc_heads, half_d, t_frames], name=f"{prefix}_1")
-        q2 = mb.slice_by_index(
-            x=qh, begin=[0, 0, half_d, 0], end=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames], name=f"{prefix}_2"
-        )
+        if use_split:
+            q1, q2 = mb.split(x=qh, num_splits=2, axis=2, name=f"{prefix}_split")
+        else:
+            q1 = mb.slice_by_index(
+                x=qh, begin=[0, 0, 0, 0], end=[1, cfg.enc_heads, half_d, t_frames], name=f"{prefix}_1"
+            )
+            q2 = mb.slice_by_index(
+                x=qh, begin=[0, 0, half_d, 0], end=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames], name=f"{prefix}_2"
+            )
         r1 = mb.sub(x=mb.mul(x=q1, y=cos_tbl), y=mb.mul(x=q2, y=sin_tbl), name=f"{prefix}_r1")
         r2 = mb.add(x=mb.mul(x=q2, y=cos_tbl), y=mb.mul(x=q1, y=sin_tbl), name=f"{prefix}_r2")
         return mb.concat(values=[r1, r2], axis=2, name=f"{prefix}_rot")
@@ -2097,8 +2109,11 @@ def build_stage_mil_program(
                 ),
             )
             gu1 = mb.conv(x=n1, weight=gu1_w, bias=gu1_b, name=f"l{l_idx}_ff1_gu")
-            g1 = mb.slice_by_index(x=gu1, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
-            u1 = mb.slice_by_index(x=gu1, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
+            if use_split:
+                g1, u1 = mb.split(x=gu1, num_splits=2, axis=1, name=f"l{l_idx}_ff1_split")
+            else:
+                g1 = mb.slice_by_index(x=gu1, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
+                u1 = mb.slice_by_index(x=gu1, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
             mid1 = mb.mul(
                 x=mb.silu(x=g1),
                 y=mb.mul(x=u1, y=inv_swiglu_gauge, name=f"l{l_idx}_ff1_u_gauge"),
@@ -2131,9 +2146,14 @@ def build_stage_mil_program(
                 ),
             )
             qkv = mb.conv(x=na, weight=qkv_w, name=f"l{l_idx}_qkv")
-            q = mb.slice_by_index(x=qkv, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
-            k = mb.slice_by_index(x=qkv, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames])
-            v = mb.slice_by_index(x=qkv, begin=[0, 2 * cfg.enc_hidden, 0, 0], end=[1, 3 * cfg.enc_hidden, 1, t_frames])
+            if use_split:
+                q, k, v = mb.split(x=qkv, num_splits=3, axis=1, name=f"l{l_idx}_qkv_split")
+            else:
+                q = mb.slice_by_index(x=qkv, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
+                k = mb.slice_by_index(x=qkv, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames])
+                v = mb.slice_by_index(
+                    x=qkv, begin=[0, 2 * cfg.enc_hidden, 0, 0], end=[1, 3 * cfg.enc_hidden, 1, t_frames]
+                )
             q_norm_w = weights[p + "self_attn.q_norm.weight"]
             if fold_qnorm_scale:
                 q_norm_w = (np.asarray(q_norm_w, dtype=np.float64) * float(inv_sqrt_d)).astype(np.float32)
@@ -2154,12 +2174,29 @@ def build_stage_mil_program(
                 f"l{l_idx}_kr",
             )
             vh = mb.reshape(x=v, shape=[1, cfg.enc_heads, cfg.enc_head_dim, t_frames])
-            qh_attn = qh if fold_qnorm_scale else mb.mul(x=qh, y=inv_sqrt_d)
-            scores = mb.matmul(x=qh_attn, y=kh, transpose_x=True, name=f"l{l_idx}_scores_raw")
-            if attn_mask is not None:
-                scores = mb.add(x=scores, y=attn_mask, name=f"l{l_idx}_scores")
-            probs = mb.softmax(x=scores, axis=-1, name=f"l{l_idx}_probs")
-            ctx = mb.matmul(x=vh, y=probs, transpose_y=True, name=f"l{l_idx}_ctx")
+            if use_sdpa:
+                # Experimental opt-in only: on real 16L Cohere 2.0B masked inputs (t32_masked_24, sink ch=1276 ~11,312),
+                # iOS 18 scaled_dot_product_attention diverges on ANE vs CPU (max=232.0, p99=0.2798 vs 0.0067 on CPU)
+                # and adds zero net op reduction after the 4 layout transposes. Keep default False.
+                q_sdpa = mb.transpose(x=qh, perm=[0, 1, 3, 2], name=f"l{l_idx}_q_sdpa")
+                k_sdpa = mb.transpose(x=kh, perm=[0, 1, 3, 2], name=f"l{l_idx}_k_sdpa")
+                v_sdpa = mb.transpose(x=vh, perm=[0, 1, 3, 2], name=f"l{l_idx}_v_sdpa")
+                if attn_mask is not None:
+                    ctx_sdpa = mb.scaled_dot_product_attention(
+                        query=q_sdpa, key=k_sdpa, value=v_sdpa, attn_mask=attn_mask, name=f"l{l_idx}_sdpa"
+                    )
+                else:
+                    ctx_sdpa = mb.scaled_dot_product_attention(
+                        query=q_sdpa, key=k_sdpa, value=v_sdpa, name=f"l{l_idx}_sdpa"
+                    )
+                ctx = mb.transpose(x=ctx_sdpa, perm=[0, 1, 3, 2], name=f"l{l_idx}_ctx")
+            else:
+                qh_attn = qh if fold_qnorm_scale else mb.mul(x=qh, y=inv_sqrt_d)
+                scores = mb.matmul(x=qh_attn, y=kh, transpose_x=True, name=f"l{l_idx}_scores_raw")
+                if attn_mask is not None:
+                    scores = mb.add(x=scores, y=attn_mask, name=f"l{l_idx}_scores")
+                probs = mb.softmax(x=scores, axis=-1, name=f"l{l_idx}_probs")
+                ctx = mb.matmul(x=vh, y=probs, transpose_y=True, name=f"l{l_idx}_ctx")
             ctx_flat = mb.reshape(x=ctx, shape=[1, cfg.enc_hidden, 1, t_frames])
             ao = mb.conv(
                 x=ctx_flat,
@@ -2179,10 +2216,13 @@ def build_stage_mil_program(
                 bias=resolve_bias_1d(f"l{l_idx}_pw1", weights[p + "conv.pointwise_conv1.bias"]),
                 name=f"l{l_idx}_pw1",
             )
-            pw1_a = mb.slice_by_index(x=pw1, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
-            pw1_b = mb.slice_by_index(
-                x=pw1, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames]
-            )
+            if use_split:
+                pw1_a, pw1_b = mb.split(x=pw1, num_splits=2, axis=1, name=f"l{l_idx}_pw1_split")
+            else:
+                pw1_a = mb.slice_by_index(x=pw1, begin=[0, 0, 0, 0], end=[1, cfg.enc_hidden, 1, t_frames])
+                pw1_b = mb.slice_by_index(
+                    x=pw1, begin=[0, cfg.enc_hidden, 0, 0], end=[1, 2 * cfg.enc_hidden, 1, t_frames]
+                )
             glu = mb.mul(x=mb.mul(x=pw1_a, y=mb.sigmoid(x=pw1_b)), y=valid_mask)
             dw_w, dw_b = fold_depthwise_bn(
                 weights[p + "conv.depthwise_conv.weight"],
@@ -2230,8 +2270,11 @@ def build_stage_mil_program(
                 ),
             )
             gu2 = mb.conv(x=n2, weight=gu2_w, bias=gu2_b, name=f"l{l_idx}_ff2_gu")
-            g2 = mb.slice_by_index(x=gu2, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
-            u2 = mb.slice_by_index(x=gu2, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
+            if use_split:
+                g2, u2 = mb.split(x=gu2, num_splits=2, axis=1, name=f"l{l_idx}_ff2_split")
+            else:
+                g2 = mb.slice_by_index(x=gu2, begin=[0, 0, 0, 0], end=[1, cfg.enc_ffn, 1, t_frames])
+                u2 = mb.slice_by_index(x=gu2, begin=[0, cfg.enc_ffn, 0, 0], end=[1, 2 * cfg.enc_ffn, 1, t_frames])
             mid2 = mb.mul(
                 x=mb.silu(x=g2),
                 y=mb.mul(x=u2, y=inv_swiglu_gauge, name=f"l{l_idx}_ff2_u_gauge"),
