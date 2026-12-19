@@ -494,7 +494,8 @@ struct CohereSubsampling {
     const float16_t *out_weights_f16() const noexcept { return out_w_f16.empty() ? out_w_f16_ptr : out_w_f16.data(); }
     size_t heap_weight_bytes() const noexcept;
 
-    const std::vector<float> &run(const float *mel, int frames, Scratch &sc, int &out_t) const;
+    const std::vector<float> &run(const float *mel, int frames, Scratch &sc, int &out_t,
+                                  simd::LaneTeam *team = nullptr) const;
 };
 
 struct CohereDecoderLayer {
@@ -582,6 +583,8 @@ class CohereDecoder {
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
     // Pre-spawns the lock-free worker team off the first-utterance critical path.
     void warm_team(size_t lanes) const;
+    // Ensures and returns the persistent worker team for shared frontend/decoder execution.
+    simd::LaneTeam *mutable_team(size_t lanes) const;
     // Releases idle worker threads (~2.5 MB thread stacks); lazily recreated on next decode().
     void trim_team() noexcept { team_.reset(); }
 

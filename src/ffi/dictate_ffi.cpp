@@ -1146,7 +1146,8 @@ dictate_loaded_model_c *dictate_model_load(const char *directory, dictate_precis
 
         const CoreMLBuckets buckets = allow_dual_buckets ? CoreMLBuckets::both : CoreMLBuckets::large_only;
         const auto load_start = Clock::now();
-        std::unique_ptr<Transcriber> tr = make_cohere_coreml_transcriber(inspected->bundle_dir, prec, buckets);
+        std::unique_ptr<Transcriber> tr =
+            make_cohere_coreml_transcriber(inspected->bundle_dir, prec, buckets, &*inspected);
         const double load_ms = ms_since(load_start);
         if (!tr)
             return fail(5, "Backend factory returned null Transcriber.");

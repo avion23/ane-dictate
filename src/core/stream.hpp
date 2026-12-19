@@ -58,13 +58,12 @@ inline size_t count_typed_words(std::string_view text, size_t before) {
 }
 namespace detail {
 constexpr bool is_edge_punct(uint32_t cp) noexcept {
-    if (cp < 0x80u) {
-        return cp == '.' || cp == ',' || cp == '!' || cp == '?' || cp == ';' || cp == ':' || cp == '(' ||
-               cp == ')' || cp == '[' || cp == ']' || cp == '"' || cp == '\'';
-    }
+    if (is_trailing_punct_cp(cp))
+        return true;
+    if (cp < 0x80u)
+        return cp == '(' || cp == ')' || cp == '[' || cp == ']' || cp == '"' || cp == '\'';
     return cp == 0x00A1u || cp == 0x00ABu || cp == 0x00BBu || cp == 0x00BFu ||
-           (cp >= 0x2018u && cp <= 0x201Fu) || cp == 0x2026u || cp == 0x2039u || cp == 0x203Au ||
-           cp == 0x3001u || cp == 0x3002u;
+           (cp >= 0x2018u && cp <= 0x201Fu) || cp == 0x2026u || cp == 0x2039u || cp == 0x203Au;
 }
 
 constexpr uint32_t fold_case_cp(uint32_t cp) noexcept {
@@ -82,10 +81,26 @@ constexpr uint32_t fold_case_cp(uint32_t cp) noexcept {
         if (((cp >= 0x0139u && cp <= 0x0147u) || (cp >= 0x0179u && cp <= 0x017Du)) && (cp & 1u) == 1u)
             return cp + 1u;
     }
+    if (cp == 0x01A0u || cp == 0x01AFu) // Vietnamese Ơ -> ơ, Ư -> ư
+        return cp + 1u;
+    if (cp == 0x0386u) // Greek Ά -> ά
+        return 0x03ACu;
+    if (cp >= 0x0388u && cp <= 0x038Au) // Greek ΈΉΊ -> έήί
+        return cp + 0x25u;
+    if (cp == 0x038Cu) // Greek Ό -> ό
+        return 0x03CCu;
+    if (cp == 0x038Eu || cp == 0x038Fu) // Greek ΎΏ -> ύώ
+        return cp + 0x3Fu;
+    if ((cp >= 0x0391u && cp <= 0x03A1u) || (cp >= 0x03A3u && cp <= 0x03ABu)) // Greek Α-Ρ, Σ-Ϋ -> α-ρ, σ-ϋ
+        return cp + 0x20u;
+    if (cp == 0x03C2u) // Greek final sigma ς -> σ
+        return 0x03C3u;
     if (cp >= 0x0410u && cp <= 0x042Fu) // Cyrillic А-Я -> а-я
         return cp + 0x20u;
     if (cp == 0x0401u) // Ё -> ё
         return 0x0451u;
+    if (cp >= 0x1EA0u && cp <= 0x1EF8u && (cp & 1u) == 0u) // Vietnamese Latin Extended Additional
+        return cp + 1u;
     return cp;
 }
 
@@ -131,7 +146,7 @@ constexpr std::string_view fold_title_alias(std::string_view s) noexcept {
 }
 } // namespace detail
 
-// Equal up to Unicode Latin/Cyrillic case, title aliases, and leading/trailing punctuation, so "Bad" and "bad?" agree.
+// Equal up to Unicode Latin/Vietnamese/Greek/Cyrillic case, title aliases, and leading/trailing punctuation.
 constexpr bool same_word(std::string_view a, std::string_view b) noexcept {
     const auto sa = detail::stem(a), sb = detail::stem(b);
     if (sa.empty() && sb.empty())
@@ -139,7 +154,11 @@ constexpr bool same_word(std::string_view a, std::string_view b) noexcept {
     return detail::eq_utf8_ci(detail::fold_title_alias(sa), detail::fold_title_alias(sb));
 }
 
-static_assert(detail::stem("\xC2\xABHello!\xC2\xBB") == "Hello" && detail::fold_case_cp(0x0152u) == 0x0153u);
+static_assert(detail::stem("\xC2\xABHello!\xC2\xBB") == "Hello" && detail::fold_case_cp(0x0152u) == 0x0153u &&
+              detail::fold_case_cp(0x0391u) == 0x03B1u && detail::fold_case_cp(0x0386u) == 0x03ACu &&
+              detail::fold_case_cp(0x038Fu) == 0x03CEu && detail::fold_case_cp(0x03C2u) == 0x03C3u &&
+              detail::fold_case_cp(0x01A0u) == 0x01A1u && detail::fold_case_cp(0x01AFu) == 0x01B0u &&
+              detail::fold_case_cp(0x1EC0u) == 0x1EC1u && detail::fold_case_cp(0x1EF8u) == 0x1EF9u);
 static_assert(same_word("Bad", "bad?") && same_word("Mr.", "mister") && same_word("Dr.", "DOCTOR") &&
               same_word("\xC2\xAB\xC3\x9C" "ber!\xC2\xBB", "\xC3\xBC" "ber") && same_word("...", "...") &&
               !same_word("...", "?!") && !same_word("bad", ""));

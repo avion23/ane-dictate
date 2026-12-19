@@ -466,7 +466,7 @@ inline float dw_pixel_tile(const float *src, int h_in_total, int ih_lo, int w_in
 template <DwInputAct Act>
 inline void depthwise_3x3_s2_tile(const float *in, int channels, int tile_h_in, int w_in, int h_in_total, int ih_lo,
                                   int oh_begin, int tile_h_out, int h_out_total, const float *weight, const float *bias,
-                                  const float *bias_in, float *out) {
+                                  const float *bias_in, float *out, int out_row_offset = 0) {
     const int w_out = (w_in + 1) / 2;
     const bool fast_w = (w_in >= 8 && (w_in % 8) == 0);
     const float32x4_t vz = vdupq_n_f32(0.f);
@@ -480,7 +480,7 @@ inline void depthwise_3x3_s2_tile(const float *in, int channels, int tile_h_in, 
             for (int l = 0; l < tile_h_out; ++l) {
                 const int oh = oh_begin + l;
                 for (int ow = 0; ow < w_out; ++ow)
-                    dst[size_t(oh) * size_t(w_out) + size_t(ow)] =
+                    dst[size_t(oh - out_row_offset) * size_t(w_out) + size_t(ow)] =
                         dw_pixel_tile<Act>(src, h_in_total, ih_lo, w_in, k, b_val, bi, oh, ow);
             }
             continue;
@@ -504,7 +504,7 @@ inline void depthwise_3x3_s2_tile(const float *in, int channels, int tile_h_in, 
         const float k6 = k[6], k7 = k[7], k8 = k[8];
         for (int l = 0; l < tile_h_out; ++l) {
             const int oh = oh_begin + l;
-            float *drow = dst + size_t(oh) * size_t(w_out);
+            float *drow = dst + size_t(oh - out_row_offset) * size_t(w_out);
             const int ih0 = oh * 2 - 1, ih1 = oh * 2, ih2 = oh * 2 + 1;
             const bool has0 = (ih0 >= 0), has2 = (ih2 < h_in_total);
             const float *r0 = has0 ? src + size_t(ih0 - ih_lo) * size_t(w_in) : nullptr;
