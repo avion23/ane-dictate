@@ -26,6 +26,7 @@
 #if TARGET_OS_IPHONE
 #include <cerrno>
 #include <csignal>
+#include <mach-o/ldsyms.h>
 #include <mach-o/loader.h>
 #include <os/proc.h>
 #if !TARGET_OS_SIMULATOR
@@ -247,13 +248,11 @@ void warmup_cohere_chain(CohereBucketChain &b) {
 }
 
 #if TARGET_OS_IPHONE
-extern "C" const struct mach_header_64 __dso_handle;
-
 // Reads the active Mach-O image's 16-byte LC_UUID directly from in-memory load commands (zero globals/statics).
 // Tying warm stamps to LC_UUID prevents a freshly built/re-signed binary (new CDHash -> CoreML exists=0) from
 // mistaking the prior binary's stamp for warm and launching 3 contended cold compile threads.
 std::string current_binary_uuid_hex() {
-    const struct mach_header_64 *hdr = &__dso_handle;
+    const auto *hdr = reinterpret_cast<const struct mach_header_64 *>(&__dso_handle);
     if (hdr->magic != MH_MAGIC_64 || hdr->ncmds == 0 || hdr->sizeofcmds > (1u << 20))
         return {};
     const uint8_t *cmd_ptr = reinterpret_cast<const uint8_t *>(hdr + 1);
