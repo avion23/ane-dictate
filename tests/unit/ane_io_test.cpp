@@ -453,6 +453,8 @@ void test_safetensors_zero_copy_views() {
 }
 
 void test_mapped_file_page_advice() {
+    dictate::ane_io::readahead_file("");
+    dictate::ane_io::readahead_file("/nonexistent/ane_io_readahead_missing.bin");
     dictate::ane_io::MappedFile empty_map;
     empty_map.advise_willneed();
     empty_map.prefault_pages();
@@ -464,6 +466,7 @@ void test_mapped_file_page_advice() {
         std::vector<uint8_t> buf(40960, 0x5Au);
         out.write(reinterpret_cast<const char *>(buf.data()), std::streamsize(buf.size()));
     }
+    dictate::ane_io::readahead_file(tmp.string());
     dictate::ane_io::MappedFile mf(tmp.string());
     mf.advise_willneed();
     mf.prefault_pages();

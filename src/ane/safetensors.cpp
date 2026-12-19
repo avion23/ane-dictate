@@ -32,7 +32,38 @@ const T *aligned_view_or_copy(const uint8_t *raw, size_t elems, std::vector<T> &
     return nullptr;
 }
 
+void issue_fd_readahead(int fd, size_t len) noexcept {
+#if defined(F_RDADVISE)
+    constexpr size_t kMaxChunk = 256ULL << 20;
+    size_t off = 0;
+    while (off < len) {
+        const size_t step = std::min(kMaxChunk, len - off);
+        struct radvisory ra {};
+        ra.ra_offset = static_cast<off_t>(off);
+        ra.ra_count = static_cast<int>(step);
+        if (::fcntl(fd, F_RDADVISE, &ra) != 0)
+            break;
+        off += step;
+    }
+#else
+    (void)fd;
+    (void)len;
+#endif
+}
+
 } // namespace
+
+void readahead_file(const std::string &path) noexcept {
+    if (path.empty())
+        return;
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0)
+        return;
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+        issue_fd_readahead(fd, static_cast<size_t>(st.st_size));
+    ::close(fd);
+}
 
 MappedFile::MappedFile(const std::string &path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -49,6 +80,7 @@ MappedFile::MappedFile(const std::string &path) {
         throw std::runtime_error(path + ": not a non-empty regular file");
     }
     const size_t len = size_t(st.st_size);
+    issue_fd_readahead(fd, len);
     void *ptr = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
     const int mmap_err = errno;
     ::close(fd);

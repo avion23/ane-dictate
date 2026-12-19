@@ -39,6 +39,9 @@ class MappedFile {
     void advise_dontneed(size_t offset = 0, size_t length = 0) const noexcept;
 };
 
+// Issues asynchronous kernel file-cache read-ahead (F_RDADVISE on Darwin) without mapping pages into address space.
+void readahead_file(const std::string &path) noexcept;
+
 struct SafetensorsEntry {
     std::string dtype;
     std::vector<int64_t> shape;

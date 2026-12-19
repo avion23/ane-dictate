@@ -62,6 +62,9 @@ int dictate_c11_abi_cold_check(void) {
     dictate_engine_apply_pending_segment_reset(NULL);
     if (dictate_engine_trim_scratch(NULL))
         return 8;
+    double prewarm_ms = 99.0;
+    if (dictate_prewarm_e5("", DICTATE_PRECISION_Q4, &prewarm_ms, err, sizeof(err)) != 1 || prewarm_ms != 0.0)
+        return 9;
     dictate_release_freed_memory();
     return 0;
 }

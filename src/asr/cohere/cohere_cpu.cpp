@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <unistd.h>
 #include <utility>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -2749,15 +2750,43 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     st.check_consumed();
 
     std::shared_ptr<const MappedFile> head_map = (sub.mapped_file || dec.mapped_file) ? mapped : nullptr;
-    if (head_map) {
+    if (head_map && !head_map->empty()) {
+        const size_t total_bytes = head_map->size();
 #if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-        if (os_proc_available_memory() < (128ULL << 20))
-            head_map->advise_willneed();
-        else
-            head_map->prefault_pages();
+        const size_t avail_mem = os_proc_available_memory();
+        const bool low_mem_willneed_only = (avail_mem < (128ULL << 20));
+        const bool allow_parallel_prefault = (avail_mem >= (256ULL << 20));
 #else
-        head_map->prefault_pages();
+        constexpr bool low_mem_willneed_only = false;
+        constexpr bool allow_parallel_prefault = true;
 #endif
+        if (low_mem_willneed_only) {
+            head_map->advise_willneed();
+        } else {
+            constexpr size_t kMinParallelPrefaultBytes = 16ULL << 20;
+            constexpr size_t kPrefaultLanes = 4;
+            if (!allow_parallel_prefault || total_bytes < kMinParallelPrefaultBytes) {
+                head_map->prefault_pages();
+            } else {
+                head_map->advise_willneed();
+                const long ps_raw = ::sysconf(_SC_PAGESIZE);
+                const size_t ps = ps_raw > 0 ? size_t(ps_raw) : size_t(4096);
+                const size_t slice = ((total_bytes / kPrefaultLanes) + ps - 1u) & ~(ps - 1u);
+                struct PrefaultSliceCtx {
+                    const MappedFile *mf;
+                    size_t total;
+                    size_t slice_bytes;
+                } pf_ctx{head_map.get(), total_bytes, slice};
+                dispatch_apply_f(kPrefaultLanes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &pf_ctx,
+                                 [](void *raw, size_t lane) {
+                                     const auto &c = *static_cast<const PrefaultSliceCtx *>(raw);
+                                     const size_t off = lane * c.slice_bytes;
+                                     if (off >= c.total)
+                                         return;
+                                     c.mf->prefault_pages(off, std::min(c.slice_bytes, c.total - off));
+                                 });
+            }
+        }
     }
     return CohereCpuHead{std::move(head_map), std::move(mel), std::move(sub), std::move(dec)};
 }

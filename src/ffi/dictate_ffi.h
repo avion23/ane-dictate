@@ -151,6 +151,13 @@ void dictate_model_destroy(dictate_loaded_model_c *model);
 /* Returns freed CoreML / heap pages from malloc magazines back to the OS (Jetsam relief). */
 void dictate_release_freed_memory(void);
 
+/* Pre-compiles and vaults CoreML ANE E5BundleCache stages one at a time without retaining MLModel handles,
+ * slab buffers, vocabulary tables, or cpu_head.safetensors (< 18 MiB peak footprint for 35 MiB iOS appex workers).
+ * Fast no-op when the current binary UUID + OS build + model stage fingerprint is already warm.
+ * Returns 0 on success (writing elapsed milliseconds to *out_prewarm_ms if non-NULL), or non-zero error code. */
+int dictate_prewarm_e5(const char *directory, dictate_precision_c precision, double *out_prewarm_ms, char *err_buf,
+                       size_t err_cap);
+
 /* Sanitizes CoreML E5BundleCache and mirrors all live ANE descriptors + model.milhash indices into iOS e5vault. */
 void dictate_sync_e5_cache_vault(void);
 

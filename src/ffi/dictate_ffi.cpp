@@ -984,6 +984,41 @@ void dictate_speech_ring_reset(dictate_speech_ring_c *ring) DICTATE_NONBLOCKING 
 
 void dictate_release_freed_memory(void) { release_malloc_pages(); }
 
+int dictate_prewarm_e5(const char *directory, dictate_precision_c precision, double *out_prewarm_ms, char *err_buf,
+                       size_t err_cap) {
+    if (out_prewarm_ms)
+        *out_prewarm_ms = 0.0;
+    if (!directory || !*directory) {
+        write_str(err_buf, err_cap, "Model directory path is empty.");
+        return 1;
+    }
+    if (int(precision) != int(DICTATE_PRECISION_Q4)) {
+        write_str(err_buf, err_cap, "Invalid precision; expected Q4 (0).");
+        return 1;
+    }
+    return ffi_try_code(err_buf, err_cap, 5, "Unknown C++ exception prewarming CoreML E5 cache.", [&] {
+        const Precision prec = to_precision(precision);
+        const auto inspected = inspect_coreml_bundle(directory, prec, /*allow_nested_children=*/true);
+        if (!inspected.has_value()) {
+            if (dir_contains_uncompiled_mlpackage(directory, prec)) {
+                write_str(err_buf, err_cap,
+                          "Found uncompiled .mlpackage; compile .mlmodelc on macOS before deploying to iOS.");
+                return 2;
+            }
+            const std::string msg = std::string("Missing CoreML encoder_t112.mlmodelc (or encoder.mlmodelc / "
+                                                "encoder_s0.mlmodelc / encoder_s0_t112.mlmodelc) in ") +
+                                    directory + " or " + directory + "/" + coreml_subdir_name(prec);
+            write_str(err_buf, err_cap, msg);
+            return 2;
+        }
+        const double elapsed_ms = dictate::prewarm_cohere_e5_cache(inspected->bundle_dir, prec);
+        if (out_prewarm_ms)
+            *out_prewarm_ms = elapsed_ms;
+        release_malloc_pages();
+        return 0;
+    });
+}
+
 void dictate_sync_e5_cache_vault(void) {
     ffi_try_ignore([] { dictate::sync_cohere_e5_cache_vault(); });
 }

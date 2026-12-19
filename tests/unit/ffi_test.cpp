@@ -1684,6 +1684,22 @@ int main() {
         dictate_poll_snapshot_free(&fin);
         dictate_engine_destroy(eng);
     }
+    {
+        char pre_err[256]{};
+        double pre_ms = -1.0;
+        check(dictate_prewarm_e5(nullptr, DICTATE_PRECISION_Q4, &pre_ms, pre_err, sizeof(pre_err)) == 1 &&
+                  pre_ms == 0.0 && std::strlen(pre_err) > 0,
+              "dictate_prewarm_e5 rejects null/empty directory with error 1");
+        const fs::path bad_dir = fs::temp_directory_path() / "dictate_ffi_prewarm_missing_test";
+        std::error_code pre_ec;
+        fs::remove_all(bad_dir, pre_ec);
+        fs::create_directories(bad_dir / "encoder_s0_t112.mlpackage", pre_ec);
+        pre_err[0] = '\0';
+        check(dictate_prewarm_e5(bad_dir.c_str(), DICTATE_PRECISION_Q4, &pre_ms, pre_err, sizeof(pre_err)) == 2 &&
+                  std::strstr(pre_err, "uncompiled .mlpackage") != nullptr,
+              "dictate_prewarm_e5 reports uncompiled .mlpackage cleanly with error 2");
+        fs::remove_all(bad_dir, pre_ec);
+    }
     test_ffi_stream_dropped_samples_propagation();
     test_ffi_concurrent_push_boundary_fence_stress();
     if (failures == 0)

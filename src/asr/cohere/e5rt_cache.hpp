@@ -608,16 +608,20 @@ inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, cons
     }
 }
 
-// Container-UUID-invariant stage cache fingerprint: hashes OS build + optional MultiFunction entrypoint + canonical
+// Container-UUID-invariant stage cache fingerprint: hashes OS build + optional MultiFunction entrypoint + optional
+// signed Mach-O LC_UUID (isolating warm stamps across re-signed/re-linked binaries whose CDHash changed) + canonical
 // relative bundle/stage names + coremldata.bin/model.mil/weight.bin byte sizes and mtimes so iOS Data-container
 // UUID rotation never forces false cold-probe passes and MultiFunction buckets (t32 vs t112) stay distinct.
 inline std::string stage_cache_fingerprint(const std::vector<std::filesystem::path> &stage_paths,
-                                           std::string_view os_build, std::string_view function_name = {}) {
+                                           std::string_view os_build, std::string_view function_name = {},
+                                           std::string_view binary_uuid = {}) {
     namespace fs = std::filesystem;
     std::ostringstream oss;
     oss << "v2;os=" << os_build << ";k=" << stage_paths.size();
     if (!function_name.empty())
         oss << ";fn=" << function_name;
+    if (!binary_uuid.empty())
+        oss << ";bin=" << binary_uuid;
     for (const fs::path &sp : stage_paths) {
         oss << ";s=" << sp.parent_path().filename().string() << "/" << sp.filename().string();
         for (const char *rel : {"coremldata.bin", "model.mil", "weights/weight.bin"}) {

@@ -2986,6 +2986,15 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: stage_cache_fingerprint differs between t32, t112, and legacy on identical stage paths");
         check(e5rt::warm_stamp_path(root, fp_t32_a) != e5rt::warm_stamp_path(root, fp_t112_a),
               "e5rt: MultiFunction t32 and t112 produce distinct warm stamp paths");
+        const std::string fp_bin1 =
+            e5rt::stage_cache_fingerprint({stage_a}, "23A341", "t112", "00112233445566778899aabbccddeeff");
+        const std::string fp_bin2 =
+            e5rt::stage_cache_fingerprint({stage_a}, "23A341", "t112", "ffeeddccbbaa99887766554433221100");
+        check(e5rt::stage_cache_fingerprint({stage_a}, "23A341", "t112", "") == fp_t112_a,
+              "e5rt: empty binary_uuid preserves backward-compatible fingerprint");
+        check(fp_bin1 != fp_t112_a && fp_bin1 != fp_bin2 &&
+                  e5rt::warm_stamp_path(root, fp_bin1) != e5rt::warm_stamp_path(root, fp_bin2),
+              "e5rt: binary_uuid isolates warm stamps across re-linked/re-signed Mach-O builds");
 
         write_bytes(stage_b / "weights" / "weight.bin", std::string(2048, 'W'));
         check(e5rt::stage_cache_fingerprint({stage_b}, "23A341") != fp_a,
