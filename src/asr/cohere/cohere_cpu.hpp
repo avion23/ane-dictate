@@ -596,7 +596,7 @@ struct CohereCpuHead {
     CohereDecoder decoder;
 };
 
-CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVocab vocab);
+CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVocab vocab, bool prewarm_team = false);
 
 class CohereBackend : public Transcriber {
   public:

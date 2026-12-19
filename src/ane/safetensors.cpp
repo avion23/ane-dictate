@@ -2,6 +2,7 @@
 #include "core/json.hpp"
 
 #include <algorithm>
+#include <arm_neon.h>
 #include <array>
 #include <cerrno>
 #include <cmath>
@@ -129,11 +130,10 @@ void MappedFile::advise_willneed(size_t offset, size_t length) const noexcept {
     apply_madvise(data_, size_, offset, length, MADV_WILLNEED);
 }
 
-void MappedFile::prefault_pages(size_t offset, size_t length) const noexcept {
+void MappedFile::fault_pages_only(size_t offset, size_t length) const noexcept {
     if (!data_ || size_ == 0 || offset >= size_)
         return;
     const size_t raw_len = (length == 0 || length > size_ - offset) ? (size_ - offset) : length;
-    advise_willneed(offset, raw_len);
     const long ps_raw = ::sysconf(_SC_PAGESIZE);
     const size_t ps = ps_raw > 0 ? size_t(ps_raw) : size_t(4096);
     const size_t end = offset + raw_len;
@@ -142,6 +142,14 @@ void MappedFile::prefault_pages(size_t offset, size_t length) const noexcept {
         sink = static_cast<uint8_t>(sink ^ data_[pos]);
     sink = static_cast<uint8_t>(sink ^ data_[end - 1]);
     (void)sink;
+}
+
+void MappedFile::prefault_pages(size_t offset, size_t length) const noexcept {
+    if (!data_ || size_ == 0 || offset >= size_)
+        return;
+    const size_t raw_len = (length == 0 || length > size_ - offset) ? (size_ - offset) : length;
+    advise_willneed(offset, raw_len);
+    fault_pages_only(offset, raw_len);
 }
 
 void MappedFile::advise_dontneed(size_t offset, size_t length) const noexcept {
@@ -273,6 +281,41 @@ const uint8_t *SafetensorsFile::take_u8_view(const std::string &name, const std:
     return ptr;
 }
 
+namespace {
+// Exact IEEE-754 binary32 check for (std::isfinite(x) && !(x < 0.f)):
+// accepts +0.0f..FLT_MAX (0x00000000..0x7F7FFFFF) and -0.0f (0x80000000); rejects all negative values, +-Inf, and NaNs.
+constexpr bool is_finite_nonneg_f32_bits(uint32_t bits) noexcept {
+    return bits < f32_exponent_mask || bits == 0x80000000u;
+}
+static_assert(is_finite_nonneg_f32_bits(0x00000000u) && is_finite_nonneg_f32_bits(0x80000000u) &&
+              is_finite_nonneg_f32_bits(0x7F7FFFFFu) && !is_finite_nonneg_f32_bits(0x7F800000u) &&
+              !is_finite_nonneg_f32_bits(0x7FC00000u) && !is_finite_nonneg_f32_bits(0x80000001u) &&
+              !is_finite_nonneg_f32_bits(0xBF800000u) && !is_finite_nonneg_f32_bits(0xFF800000u));
+
+bool all_finite_nonneg_f32(const float *x, size_t n) noexcept {
+    if (n == 0)
+        return true;
+    const uint32x4_t exp_lim = vdupq_n_u32(f32_exponent_mask);
+    const uint32x4_t neg_zero = vdupq_n_u32(0x80000000u);
+    uint32x4_t all_ok = vdupq_n_u32(0xFFFFFFFFu);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const uint32x4_t v = vreinterpretq_u32_f32(vld1q_f32(x + i));
+        const uint32x4_t ok = vorrq_u32(vcltq_u32(v, exp_lim), vceqq_u32(v, neg_zero));
+        all_ok = vandq_u32(all_ok, ok);
+    }
+    if (vminvq_u32(all_ok) != 0xFFFFFFFFu)
+        return false;
+    for (; i < n; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, x + i, sizeof(bits));
+        if (!is_finite_nonneg_f32_bits(bits))
+            return false;
+    }
+    return true;
+}
+} // namespace
+
 const float *SafetensorsFile::take_f32_scale_view(const std::string &name, const std::vector<int64_t> &shape,
                                                   std::vector<float> &owned_fallback) {
     size_t elems = 0;
@@ -280,10 +323,8 @@ const float *SafetensorsFile::take_f32_scale_view(const std::string &name, const
     const float *check_ptr = nullptr;
     const float *view_ptr =
         aligned_view_or_copy(file_->data() + data_offset_ + it->second.begin, elems, owned_fallback, check_ptr);
-    for (size_t i = 0; i < elems; ++i) {
-        if (!std::isfinite(check_ptr[i]) || check_ptr[i] < 0.f)
-            throw std::runtime_error(path_ + ": invalid Matrix8 scale in " + name);
-    }
+    if (!all_finite_nonneg_f32(check_ptr, elems))
+        throw std::runtime_error(path_ + ": invalid Matrix8 scale in " + name);
     entries_.erase(it);
     return view_ptr;
 }

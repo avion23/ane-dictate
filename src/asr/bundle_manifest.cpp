@@ -32,23 +32,20 @@ struct StageScan {
     bool has_gap_or_orphan = false;
 };
 
-StageScan scan_stages_suffix(const fs::path &dir, const std::string &suffix) {
+constexpr StageScan summarize_stage_masks(uint32_t present_mask, uint32_t valid_mask) noexcept {
     StageScan res{};
     bool ended = false;
     for (size_t s = 0; s < 32; ++s) {
-        const fs::path stage_dir = dir / ("encoder_s" + std::to_string(s) + suffix);
-        std::error_code ec;
-        const bool exists = fs::exists(stage_dir, ec);
-        const bool valid = exists && has_compiled_mlmodelc_payload(stage_dir);
-        if (exists && !valid) {
+        const uint32_t bit = (uint32_t(1) << s);
+        const bool exists = (present_mask & bit) != 0;
+        const bool valid = (valid_mask & bit) != 0;
+        if (exists && !valid)
             res.has_gap_or_orphan = true;
-        }
         if (!ended) {
-            if (valid) {
+            if (valid)
                 ++res.contiguous;
-            } else {
+            else
                 ended = true;
-            }
         } else if (exists) {
             res.has_gap_or_orphan = true;
         }
@@ -56,11 +53,126 @@ StageScan scan_stages_suffix(const fs::path &dir, const std::string &suffix) {
     return res;
 }
 
-StageScan scan_stages(const fs::path &dir, int cap) {
-    return scan_stages_suffix(dir, "_t" + std::to_string(cap) + ".mlmodelc");
+static_assert(summarize_stage_masks(0b111u, 0b111u).contiguous == 3 &&
+              !summarize_stage_masks(0b111u, 0b111u).has_gap_or_orphan);
+static_assert(summarize_stage_masks(0b101u, 0b101u).contiguous == 1 &&
+              summarize_stage_masks(0b101u, 0b101u).has_gap_or_orphan);
+static_assert(summarize_stage_masks(0b111u, 0b011u).contiguous == 2 &&
+              summarize_stage_masks(0b111u, 0b011u).has_gap_or_orphan);
+static_assert(summarize_stage_masks(0b010u, 0b010u).contiguous == 0 &&
+              summarize_stage_masks(0b010u, 0b010u).has_gap_or_orphan);
+
+constexpr int parse_stage_index_under_32(std::string_view digits) noexcept {
+    if (digits.empty() || digits.size() > 2)
+        return -1;
+    if (digits.size() == 2 && digits[0] == '0')
+        return -1;
+    int val = 0;
+    for (char ch : digits) {
+        if (ch < '0' || ch > '9')
+            return -1;
+        val = val * 10 + (ch - '0');
+    }
+    return val < 32 ? val : -1;
 }
 
-StageScan scan_multifunc_stages(const fs::path &dir) { return scan_stages_suffix(dir, ".mlmodelc"); }
+static_assert(parse_stage_index_under_32("0") == 0 && parse_stage_index_under_32("31") == 31 &&
+              parse_stage_index_under_32("32") == -1 && parse_stage_index_under_32("01") == -1 &&
+              parse_stage_index_under_32("") == -1);
+
+struct SinglePassDirScan {
+    StageScan scan_112{};
+    StageScan scan_32{};
+    StageScan scan_mf{};
+    bool has_single_112 = false;
+    bool has_single_32 = false;
+    bool has_single_mf = false;
+    bool has_manifest_file = false;
+    bool has_vocab_file = false;
+    bool has_cpu_head_file = false;
+    bool has_model_st_file = false;
+};
+
+// Single getdirentries pass over bundle_dir: collapses 102 XNU sandboxed stat() probes per load/prewarm down to
+// 1 readdir + payload checks solely on .mlmodelc entries that actually exist.
+SinglePassDirScan scan_bundle_dir_once(const fs::path &dir) {
+    SinglePassDirScan out{};
+    uint32_t pres_112 = 0, val_112 = 0;
+    uint32_t pres_32 = 0, val_32 = 0;
+    uint32_t pres_mf = 0, val_mf = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path &entry_path = it->path();
+        const std::string fname = entry_path.filename().string();
+        const std::string_view sv(fname);
+        if (sv == "bundle_manifest.json") {
+            std::error_code reg_ec;
+            out.has_manifest_file = fs::is_regular_file(entry_path, reg_ec);
+            continue;
+        }
+        if (sv == "cohere_vocab.json") {
+            std::error_code reg_ec;
+            out.has_vocab_file = fs::is_regular_file(entry_path, reg_ec);
+            continue;
+        }
+        if (sv == "cpu_head.safetensors") {
+            std::error_code reg_ec;
+            out.has_cpu_head_file = fs::is_regular_file(entry_path, reg_ec);
+            continue;
+        }
+        if (sv == "model.safetensors") {
+            std::error_code reg_ec;
+            out.has_model_st_file = fs::is_regular_file(entry_path, reg_ec);
+            continue;
+        }
+        if (!ends_with(sv, ".mlmodelc"))
+            continue;
+        if (sv == "encoder_t112.mlmodelc") {
+            out.has_single_112 = has_compiled_mlmodelc_payload(entry_path);
+            continue;
+        }
+        if (sv == "encoder_t32.mlmodelc") {
+            out.has_single_32 = has_compiled_mlmodelc_payload(entry_path);
+            continue;
+        }
+        if (sv == "encoder.mlmodelc") {
+            out.has_single_mf = has_compiled_mlmodelc_payload(entry_path);
+            continue;
+        }
+        if (!starts_with(sv, "encoder_s"))
+            continue;
+        const std::string_view mid = sv.substr(9, sv.size() - 18); // between "encoder_s" and ".mlmodelc"
+        uint32_t *pres_dst = nullptr;
+        uint32_t *val_dst = nullptr;
+        int stage_idx = -1;
+        if (ends_with(mid, "_t112")) {
+            stage_idx = parse_stage_index_under_32(mid.substr(0, mid.size() - 5));
+            pres_dst = &pres_112;
+            val_dst = &val_112;
+        } else if (ends_with(mid, "_t32")) {
+            stage_idx = parse_stage_index_under_32(mid.substr(0, mid.size() - 4));
+            pres_dst = &pres_32;
+            val_dst = &val_32;
+        } else {
+            stage_idx = parse_stage_index_under_32(mid);
+            pres_dst = &pres_mf;
+            val_dst = &val_mf;
+        }
+        if (stage_idx < 0)
+            continue;
+        std::error_code ex_ec;
+        if (!fs::exists(entry_path, ex_ec))
+            continue;
+        const uint32_t bit = (uint32_t(1) << static_cast<uint32_t>(stage_idx));
+        *pres_dst |= bit;
+        if (has_compiled_mlmodelc_payload(entry_path))
+            *val_dst |= bit;
+    }
+    out.scan_112 = summarize_stage_masks(pres_112, val_112);
+    out.scan_32 = summarize_stage_masks(pres_32, val_32);
+    out.scan_mf = summarize_stage_masks(pres_mf, val_mf);
+    return out;
+}
 
 struct ManifestHint {
     bool present = false;
@@ -115,11 +227,12 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
     if (!fs::is_directory(bundle_dir, ec))
         return std::nullopt;
 
+    const SinglePassDirScan dir_scan = scan_bundle_dir_once(bundle_dir);
+
     bool manifest_present = false;
     std::optional<size_t> manifest_stages;
-    const fs::path manifest_path = bundle_dir / "bundle_manifest.json";
-    if (fs::is_regular_file(manifest_path, ec)) {
-        std::ifstream f(manifest_path);
+    if (dir_scan.has_manifest_file) {
+        std::ifstream f(bundle_dir / "bundle_manifest.json");
         if (!f)
             return std::nullopt;
         const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -130,16 +243,27 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
         manifest_stages = hint->stages;
     }
 
-    const fs::path cohere_vocab = find_file_in_bundle_or_parent(bundle_dir, root_dir, {"cohere_vocab.json"});
-    const fs::path head =
-        find_file_in_bundle_or_parent(bundle_dir, root_dir, {"cpu_head.safetensors", "model.safetensors"});
+    fs::path cohere_vocab = dir_scan.has_vocab_file ? (bundle_dir / "cohere_vocab.json") : fs::path{};
+    if (cohere_vocab.empty() && root_dir != bundle_dir)
+        cohere_vocab = find_file_in_bundle_or_parent(root_dir, root_dir, {"cohere_vocab.json"});
 
-    const StageScan scan_112 = scan_stages(bundle_dir, 112);
-    const StageScan scan_32 = scan_stages(bundle_dir, 32);
-    const StageScan scan_mf = scan_multifunc_stages(bundle_dir);
-    const bool has_single_112 = has_compiled_mlmodelc_payload(bundle_dir / "encoder_t112.mlmodelc");
-    const bool has_single_32 = has_compiled_mlmodelc_payload(bundle_dir / "encoder_t32.mlmodelc");
-    const bool has_single_mf = has_compiled_mlmodelc_payload(bundle_dir / "encoder.mlmodelc");
+    fs::path head;
+    if (dir_scan.has_cpu_head_file) {
+        head = bundle_dir / "cpu_head.safetensors";
+    } else if (root_dir != bundle_dir && fs::is_regular_file(root_dir / "cpu_head.safetensors", ec)) {
+        head = root_dir / "cpu_head.safetensors";
+    } else if (dir_scan.has_model_st_file) {
+        head = bundle_dir / "model.safetensors";
+    } else if (root_dir != bundle_dir && fs::is_regular_file(root_dir / "model.safetensors", ec)) {
+        head = root_dir / "model.safetensors";
+    }
+
+    const StageScan scan_112 = dir_scan.scan_112;
+    const StageScan scan_32 = dir_scan.scan_32;
+    const StageScan scan_mf = dir_scan.scan_mf;
+    const bool has_single_112 = dir_scan.has_single_112;
+    const bool has_single_32 = dir_scan.has_single_32;
+    const bool has_single_mf = dir_scan.has_single_mf;
 
     if (head.empty() || cohere_vocab.empty())
         return std::nullopt;

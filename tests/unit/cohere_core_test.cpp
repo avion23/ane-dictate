@@ -693,6 +693,21 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
         }
         check(err.find("expected 1 encoder stage") != std::string::npos,
               "P2 stage mismatch: 2 stages for 24L fails loudly");
+
+        // Reordered JSON where "pieces" precedes "enc_hidden"/"enc_layers" still falls back cleanly from
+        // peek_cohere_encoder_dims() to load_cohere_vocab() and enforces stage count identically.
+        {
+            std::ofstream out(sub / "cohere_vocab.json");
+            out << R"JSON({"pieces":["▁","<|nospeech|>","a","<|endoftext|>","<|startoftranscript|>","<|pnc|>","b","<|startofcontext|>","<|unklang|>","<|clean|>"],"enc_hidden":1280,"enc_layers":48,"enc_heads":16,"dec_hidden":1024,"dec_layers":8,"dec_q_heads":8,"dec_kv_heads":4,"dec_head_dim":128,"dec_ffn":3072,"dec_vocab":10,"eos_id":3,"nospeech_id":1,"control_ids":{"▁":0,"<|nospeech|>":1,"<|endoftext|>":3,"<|startoftranscript|>":4,"<|pnc|>":5,"<|startofcontext|>":7,"<|unklang|>":8,"<|clean|>":9},"special_ids":[1,3,4,5,7,8,9]})JSON";
+        }
+        err.clear();
+        try {
+            (void)dictate::make_cohere_coreml_transcriber(root.string(), dictate::Precision::q4);
+        } catch (const std::runtime_error &e) {
+            err = e.what();
+        }
+        check(err.find("expected 3 encoder stage") != std::string::npos,
+              "reordered cohere_vocab.json falls back cleanly and rejects partial stages");
         fs::remove_all(root);
     }
 }

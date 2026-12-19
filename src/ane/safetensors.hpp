@@ -35,6 +35,7 @@ class MappedFile {
     // Page-cache lifecycle hints: prefaults hot resident decoder weights off the critical path (WILLNEED + PTE fault)
     // and releases clean resident pages on idle / memory-pressure trim without unmapping views (DONTNEED).
     void advise_willneed(size_t offset = 0, size_t length = 0) const noexcept;
+    void fault_pages_only(size_t offset = 0, size_t length = 0) const noexcept;
     void prefault_pages(size_t offset = 0, size_t length = 0) const noexcept;
     void advise_dontneed(size_t offset = 0, size_t length = 0) const noexcept;
 };

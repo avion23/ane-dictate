@@ -102,6 +102,35 @@ void test_safetensors_nonfinite() {
         io::SafetensorsFile st(tmp.string());
         check(st.take_f32("a", {4}).size() == 4, "extreme finite tensor loads");
     }
+
+    // Vectorized Matrix8 scale view check: accepts +0.0f, -0.0f, denormals, and FLT_MAX across NEON + tail;
+    // rejects negative values, +-Inf, and NaNs at any lane.
+    const std::string hdr9 = R"({"s":{"dtype":"F32","shape":[9],"data_offsets":[0,36]}})";
+    const std::vector<float> good_scales{0.f, -0.f, 1.f, 0.25f, std::numeric_limits<float>::denorm_min(),
+                                         std::numeric_limits<float>::max(), 2.5f, 0.f, -0.f};
+    write_safetensors(tmp, hdr9, good_scales);
+    {
+        io::SafetensorsFile st(tmp.string());
+        st.mapped_file()->fault_pages_only();
+        std::vector<float> fallback;
+        const float *ptr = st.take_f32_scale_view("s", {9}, fallback);
+        const float *eff = ptr ? ptr : fallback.data();
+        check(eff != nullptr && eff[2] == 1.f, "valid non-negative Matrix8 scales load across NEON + tail");
+        st.check_consumed();
+    }
+    for (size_t lane = 0; lane < good_scales.size(); ++lane) {
+        for (const float bad : {-std::numeric_limits<float>::denorm_min(), -1e-6f, -1.f,
+                                std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::quiet_NaN(),
+                                std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+            auto poisoned = good_scales;
+            poisoned[lane] = bad;
+            write_safetensors(tmp, hdr9, poisoned);
+            io::SafetensorsFile st(tmp.string());
+            std::vector<float> fallback;
+            check(throws<std::runtime_error>([&] { (void)st.take_f32_scale_view("s", {9}, fallback); }),
+                  "negative or non-finite Matrix8 scale throws at every NEON/tail lane");
+        }
+    }
     std::filesystem::remove(tmp);
 }
 

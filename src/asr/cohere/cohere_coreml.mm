@@ -5,6 +5,7 @@
 #include "asr/cohere/e5rt_cache.hpp"
 #include "asr/coreml_runtime.hpp"
 #include "core/audio_io.hpp"
+#include "core/json.hpp"
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
@@ -138,15 +139,66 @@ fs::path require_bundle_file(const fs::path &bundle_dir, const fs::path &root, c
     throw std::runtime_error("cohere-coreml: missing " + (bundle_dir / filename).string());
 }
 
+struct PeekedEncoderDims {
+    int enc_hidden = 0;
+    int enc_layers = 0;
+};
+
+// Fast zero-heap header peek over the first 4 KiB of cohere_vocab.json (where exported bundles emit enc_hidden and
+// enc_layers ahead of pieces), allowing CoreML stage loading to dispatch immediately while full vocabulary parsing
+// overlaps on the CPU-head worker thread. Falls back cleanly to full load_cohere_vocab if keys are absent or later.
+std::optional<PeekedEncoderDims> peek_cohere_encoder_dims(const fs::path &vocab_path) noexcept {
+    const int fd = ::open(vocab_path.c_str(), O_RDONLY);
+    if (fd < 0)
+        return std::nullopt;
+    char buf[4096];
+    const ssize_t n = ::pread(fd, buf, sizeof(buf), 0);
+    ::close(fd);
+    if (n <= 2)
+        return std::nullopt;
+    try {
+        JsonReader r(std::string_view(buf, static_cast<size_t>(n)), "cohere_vocab.json");
+        r.expect('{');
+        if (r.try_consume('}'))
+            return std::nullopt;
+        PeekedEncoderDims dims{};
+        bool saw_hidden = false;
+        bool saw_layers = false;
+        for (;;) {
+            const std::string key = r.read_string();
+            r.expect(':');
+            if (key == "enc_hidden") {
+                dims.enc_hidden = r.read_int();
+                saw_hidden = true;
+            } else if (key == "enc_layers") {
+                dims.enc_layers = r.read_int();
+                saw_layers = true;
+            } else {
+                r.skip_value();
+            }
+            if (saw_hidden && saw_layers)
+                return (dims.enc_hidden > 0 && dims.enc_layers > 0) ? std::optional<PeekedEncoderDims>(dims)
+                                                                    : std::nullopt;
+            if (r.try_consume('}'))
+                return std::nullopt;
+            r.expect(',');
+        }
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 CohereResolvedPaths resolve_cohere_paths(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
     const char *tag = precision_name(precision);
     const fs::path root(model_dir);
     const fs::path sub = root / coreml_subdir_name(precision);
 
-    fs::path bundle_dir = sub;
+    std::error_code sub_ec;
+    const bool has_sub = fs::is_directory(sub, sub_ec);
+    fs::path bundle_dir = has_sub ? sub : root;
     bool multifunction = false;
-    std::vector<fs::path> t112 = find_stage_dirs(bundle_dir, bucket_large);
-    if (t112.empty()) {
+    std::vector<fs::path> t112 = has_sub ? find_stage_dirs(bundle_dir, bucket_large) : std::vector<fs::path>{};
+    if (has_sub && t112.empty()) {
         t112 = find_multifunc_stage_dirs(bundle_dir);
         if (!t112.empty())
             multifunction = true;
@@ -234,18 +286,9 @@ MLMultiArray *run_cohere_stages(CohereBucketChain &b, const char *err_prefix) {
     return final_arr;
 }
 
-// Lightweight 1-shot ANE warmup pass at load so the first user utterance pays steady-state ANE latency instead of
-// first-dispatch E5RT/ANE wake overhead. Uses existing IOSurface-backed ping-pong buffers (0 extra RAM).
-void warmup_cohere_chain(CohereBucketChain &b) {
-    @autoreleasepool {
-        if (b.any_attn_mask && b.in_attn.array != nil)
-            coreml::write_f16_mask(b.in_attn.array, float16_t(0.f), float16_t(-1e4f), 1, b.cap, kTag, "attn_mask");
-        coreml::write_f16_mask(b.in_valid.array, float16_t(1.f), float16_t(0.f), 1, b.cap, kTag, "valid_mask");
-        b.last_mask_t = 1;
-        b.last_x_valid_t = 0;
-        (void)run_cohere_stages(b, "cohere-coreml: warmup");
-    }
-}
+// Note: alloc_chain_backing() already faults and zeros all 4 IOSurface-backed MLMultiArray buffers at load time, and
+// prepare_piece_inputs() writes exact attn_mask / valid_mask values on first use (last_mask_t == -1), avoiding a ~51 ms
+// synchronous dummy 48-layer ANE inference pass on the load critical path.
 
 #if TARGET_OS_IPHONE
 // Reads the active Mach-O image's 16-byte LC_UUID directly from in-memory load commands (zero globals/statics).
@@ -782,7 +825,6 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
         e5rt::write_warm_stamp(stamp_file, stamp_fp);
 #endif
 
-    warmup_cohere_chain(chain);
     return chain;
 }
 
@@ -795,8 +837,18 @@ struct LoadedCohereCoreML {
 LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision precision, CoreMLBuckets buckets) {
     @autoreleasepool {
         const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, buckets);
-        CohereVocab voc = load_cohere_vocab(paths.vocab_path.string());
-        validate_stage_dirs(paths.t112_stages, voc.enc_layers, bucket_large, paths.multifunction);
+        std::optional<CohereVocab> preloaded_voc;
+        int enc_hidden = 0;
+        int enc_layers = 0;
+        if (const auto dims = peek_cohere_encoder_dims(paths.vocab_path)) {
+            enc_hidden = dims->enc_hidden;
+            enc_layers = dims->enc_layers;
+        } else {
+            preloaded_voc = load_cohere_vocab(paths.vocab_path.string());
+            enc_hidden = preloaded_voc->enc_hidden;
+            enc_layers = preloaded_voc->enc_layers;
+        }
+        validate_stage_dirs(paths.t112_stages, enc_layers, bucket_large, paths.multifunction);
 #if TARGET_OS_IPHONE
         const size_t avail_bytes = os_proc_available_memory();
         const bool load_small = e5rt::should_enable_ios_small_bucket(!paths.t32_stages.empty(), paths.multifunction,
@@ -805,8 +857,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const bool load_small = !paths.t32_stages.empty();
 #endif
         if (load_small)
-            validate_stage_dirs(paths.t32_stages, voc.enc_layers, bucket_small, paths.multifunction);
-        const int enc_hidden = voc.enc_hidden;
+            validate_stage_dirs(paths.t32_stages, enc_layers, bucket_small, paths.multifunction);
         const char *const fn_large = paths.multifunction ? "t112" : nullptr;
         const char *const fn_small = paths.multifunction ? "t32" : nullptr;
         const size_t min_e5_entries = paths.t112_stages.size();
@@ -825,13 +876,12 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const bool high_headroom = (avail_bytes >= (1024ULL << 20));
         const bool parallel_warm = e5rt::should_use_parallel_warm_load(
             e5_counts, min_e5_entries, had_large_stamp, static_cast<uint64_t>(avail_bytes));
-        // Low-RAM app extensions (< 1 GiB headroom) and cold CDHash compilations (!parallel_warm) serialize ANE stage
-        // load strictly before mapping cpu_head.safetensors: extensions stay well below the 35 MiB Jetsam ceiling
-        // (overlapping zero-footprint XNU F_RDADVISE DMA into UBC when warm), while cold compilations leave 100% of
-        // NVMe bandwidth uncontended for ANECompilerService weight.bin staging.
-        if (!high_headroom || !parallel_warm) {
-            if (!high_headroom && large_e5_warm)
-                ane_io::readahead_file(paths.weights_path.string());
+        // Cold CDHash compilations (!large_e5_warm) and ultra-tight (< 12 MiB headroom) environments serialize ANE
+        // stage compilation strictly before mapping cpu_head.safetensors so ANECompilerService gets 100% uncontended
+        // NVMe bandwidth and cold appex prewarms stay below Jetsam. When E5BundleCache is warm (large_e5_warm), even
+        // 35 MiB SpeechWorker appex overlaps CohereVocab + clean-mmap CohereCpuHead (~1.6 MiB dirty) behind sequential
+        // 1-at-a-time aned XPC stage loading, while high-headroom .app overlaps 3-way LPT stage loading + LaneTeam.
+        if (!large_e5_warm || avail_bytes < (12ULL << 20)) {
             CohereBucketChain large =
                 make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, /*allow_parallel_warm=*/false, fn_large,
                                   min_e5_entries, &prechecked_large);
@@ -840,30 +890,37 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
                 small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false,
                                           fn_small, paths.t32_stages.size());
             malloc_zone_pressure_relief(nullptr, 0);
-            CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
+            CohereVocab voc =
+                preloaded_voc ? std::move(*preloaded_voc) : load_cohere_vocab(paths.vocab_path.string());
+            CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc), high_headroom);
             return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
         }
 
         std::optional<CohereCpuHead> head_opt;
         std::optional<CohereBucketChain> small;
         CohereBucketChain large;
-        std::array<std::exception_ptr, 3> errors{};
+        std::array<std::exception_ptr, 2> errors{};
 
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
         struct HeadLoadCtx {
             std::string weights_path;
-            CohereVocab *vocab;
+            std::string vocab_path;
+            std::optional<CohereVocab> *preloaded_vocab;
+            bool prewarm_team;
             std::optional<CohereCpuHead> *out;
             std::exception_ptr *err;
-        } head_ctx{paths.weights_path.string(), &voc, &head_opt, &errors[2]};
+        } head_ctx{paths.weights_path.string(), paths.vocab_path.string(), &preloaded_voc,
+                   high_headroom,               &head_opt,                 &errors[1]};
 
         dispatch_group_async_f(group, queue, &head_ctx, [](void *raw) {
             auto &c = *static_cast<HeadLoadCtx *>(raw);
             @autoreleasepool {
                 try {
-                    *c.out = load_cohere_cpu_head(c.weights_path, std::move(*c.vocab));
+                    CohereVocab voc =
+                        c.preloaded_vocab->has_value() ? std::move(**c.preloaded_vocab) : load_cohere_vocab(c.vocab_path);
+                    *c.out = load_cohere_cpu_head(c.weights_path, std::move(voc), c.prewarm_team);
                 } catch (...) {
                     *c.err = std::current_exception();
                 }
@@ -871,7 +928,8 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         });
 
         try {
-            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, parallel_warm, fn_large,
+            const bool allow_parallel_stages = high_headroom && parallel_warm;
+            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, allow_parallel_stages, fn_large,
                                       min_e5_entries, &prechecked_large);
             if (load_small)
                 small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, false, fn_small,
@@ -888,16 +946,53 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
 
         return LoadedCohereCoreML{std::move(*head_opt), std::move(small), std::move(large)};
 #else
-        // Sequential load avoids 3-way CoreML E5 temporary heap spikes and per-thread malloc magazine fragmentation
-        // (~52 MiB lower load peak and ~60-70 MiB lower resident memory on macOS).
-        CohereCpuHead head = load_cohere_cpu_head(paths.weights_path.string(), std::move(voc));
-        CohereBucketChain large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden,
-                                                    /*allow_parallel_warm=*/false, fn_large, min_e5_entries);
+        // Sequential CoreML stage load avoids 3-way E5 temporary heap spikes on macOS while still overlapping
+        // vocabulary + cpu_head.safetensors prefaulting + LaneTeam creation on a concurrent P-core.
+        std::optional<CohereCpuHead> head_opt;
+        CohereBucketChain large;
         std::optional<CohereBucketChain> small;
-        if (load_small)
-            small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false,
-                                      fn_small, paths.t32_stages.size());
-        return LoadedCohereCoreML{std::move(head), std::move(small), std::move(large)};
+        std::array<std::exception_ptr, 2> errors{};
+
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+        struct HeadLoadCtx {
+            std::string weights_path;
+            std::string vocab_path;
+            std::optional<CohereVocab> *preloaded_vocab;
+            std::optional<CohereCpuHead> *out;
+            std::exception_ptr *err;
+        } head_ctx{paths.weights_path.string(), paths.vocab_path.string(), &preloaded_voc, &head_opt, &errors[1]};
+
+        dispatch_group_async_f(group, queue, &head_ctx, [](void *raw) {
+            auto &c = *static_cast<HeadLoadCtx *>(raw);
+            @autoreleasepool {
+                try {
+                    CohereVocab voc =
+                        c.preloaded_vocab->has_value() ? std::move(**c.preloaded_vocab) : load_cohere_vocab(c.vocab_path);
+                    *c.out = load_cohere_cpu_head(c.weights_path, std::move(voc), /*prewarm_team=*/true);
+                } catch (...) {
+                    *c.err = std::current_exception();
+                }
+            }
+        });
+
+        try {
+            large = make_cohere_chain(paths.t112_stages, bucket_large, enc_hidden, /*allow_parallel_warm=*/false,
+                                      fn_large, min_e5_entries);
+            if (load_small)
+                small = make_cohere_chain(paths.t32_stages, bucket_small, enc_hidden, /*allow_parallel_warm=*/false,
+                                          fn_small, paths.t32_stages.size());
+        } catch (...) {
+            errors[0] = std::current_exception();
+        }
+
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        for (const auto &e : errors) {
+            if (e)
+                std::rethrow_exception(e);
+        }
+        return LoadedCohereCoreML{std::move(*head_opt), std::move(small), std::move(large)};
 #endif
     }
 }
@@ -1297,8 +1392,14 @@ double prewarm_cohere_e5_cache(const std::string &model_dir, Precision precision
     @autoreleasepool {
         const CohereResolvedPaths paths = resolve_cohere_paths(model_dir, precision, CoreMLBuckets::large_only);
         {
-            const CohereVocab voc = load_cohere_vocab(paths.vocab_path.string());
-            validate_stage_dirs(paths.t112_stages, voc.enc_layers, bucket_large, paths.multifunction);
+            int enc_layers = 0;
+            if (const auto dims = peek_cohere_encoder_dims(paths.vocab_path)) {
+                enc_layers = dims->enc_layers;
+            } else {
+                const CohereVocab voc = load_cohere_vocab(paths.vocab_path.string());
+                enc_layers = voc.enc_layers;
+            }
+            validate_stage_dirs(paths.t112_stages, enc_layers, bucket_large, paths.multifunction);
         }
         malloc_zone_pressure_relief(nullptr, 0);
         const char *const fn_large = paths.multifunction ? "t112" : nullptr;

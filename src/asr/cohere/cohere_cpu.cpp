@@ -1751,10 +1751,23 @@ CohereDecoder load_decoder_weights(ane_io::SafetensorsFile &st, const std::share
             m.scale_ptr = st.take_f16_view(base + ".s4", {rows, n_blk}, m.scale);
             const float16_t *sc_ptr = m.scales();
             const size_t total_sc = size_t(rows) * size_t(n_blk);
-            for (size_t i = 0; i < total_sc; ++i) {
-                if (float(sc_ptr[i]) < 0.f)
-                    throw std::runtime_error("cohere: negative Matrix4 scale in " + base);
+            // take_f16_view already verified all_finite_f16; for finite IEEE-754 binary16, x < 0.f iff bits > 0x8000u.
+            const uint16x8_t neg_zero_f16 = vdupq_n_u16(0x8000u);
+            uint16x8_t neg_bad = vdupq_n_u16(0);
+            size_t i = 0;
+            for (; i + 8 <= total_sc; i += 8) {
+                const uint16x8_t v = vreinterpretq_u16_f16(vld1q_f16(sc_ptr + i));
+                neg_bad = vorrq_u16(neg_bad, vcgtq_u16(v, neg_zero_f16));
             }
+            bool any_neg = (vmaxvq_u16(neg_bad) != 0);
+            for (; !any_neg && i < total_sc; ++i) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, sc_ptr + i, sizeof(bits));
+                if (bits > 0x8000u)
+                    any_neg = true;
+            }
+            if (any_neg)
+                throw std::runtime_error("cohere: negative Matrix4 scale in " + base);
             return CohereLinear(std::move(m));
         }
         return CohereLinear(take_matrix8(base, rows, cols));
@@ -2729,7 +2742,7 @@ size_t CohereDecoder::heap_weight_bytes() const {
            unquantized_weight_bytes(*this);
 }
 
-CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVocab vocab) {
+CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVocab vocab, bool prewarm_team) {
     const int d_dec = vocab.dec_hidden, d_enc = vocab.enc_hidden, ffn = vocab.dec_ffn;
     const int qh = vocab.dec_q_heads, kvh = vocab.dec_kv_heads, hd = vocab.dec_head_dim;
 
@@ -2744,57 +2757,72 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     ane_io::SafetensorsFile st(safetensors_path);
     const auto &mapped = st.mapped_file();
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    const size_t avail_mem = os_proc_available_memory();
+    const bool low_mem_willneed_only = (avail_mem < (128ULL << 20));
+    const bool allow_parallel_prefault = (avail_mem >= (256ULL << 20));
+#else
+    constexpr bool low_mem_willneed_only = false;
+    constexpr bool allow_parallel_prefault = true;
+#endif
+    constexpr size_t kMinParallelPrefaultBytes = 16ULL << 20;
+    constexpr size_t kPrefaultLanes = 4;
+    bool prefaulted_upfront = false;
+    if (mapped && !mapped->empty() && mapped->size() >= kMinParallelPrefaultBytes) {
+        const size_t total_bytes = mapped->size();
+        if (low_mem_willneed_only) {
+            mapped->advise_willneed();
+            prefaulted_upfront = true;
+        } else if (allow_parallel_prefault) {
+            // Stream contiguous 4-lane sequential NVMe sweeps into RAM BEFORE scattered tensor copies/scale scans
+            // so sub.out.w / LayerNorms / Matrix4 .s4 scales hit warm memory with zero single-threaded page faults.
+            mapped->advise_willneed();
+            const long ps_raw = ::sysconf(_SC_PAGESIZE);
+            const size_t ps = ps_raw > 0 ? size_t(ps_raw) : size_t(4096);
+            const size_t slice = ((total_bytes / kPrefaultLanes) + ps - 1u) & ~(ps - 1u);
+            struct PrefaultSliceCtx {
+                const MappedFile *mf;
+                size_t total;
+                size_t slice_bytes;
+            } pf_ctx{mapped.get(), total_bytes, slice};
+            dispatch_apply_f(kPrefaultLanes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &pf_ctx,
+                             [](void *raw, size_t lane) {
+                                 const auto &c = *static_cast<const PrefaultSliceCtx *>(raw);
+                                 const size_t off = lane * c.slice_bytes;
+                                 if (off >= c.total)
+                                     return;
+                                 c.mf->fault_pages_only(off, std::min(c.slice_bytes, c.total - off));
+                             });
+            prefaulted_upfront = true;
+        }
+    }
+
     CohereMelFrontend mel(st.take_f32("mel.filters", {mels, bins}), st.take_f32("mel.window", {win_length}));
     CohereSubsampling sub = load_subsampling_weights(st, mapped, vocab.enc_hidden);
     CohereDecoder dec = load_decoder_weights(st, mapped, std::move(vocab));
     st.check_consumed();
 
     std::shared_ptr<const MappedFile> head_map = (sub.mapped_file || dec.mapped_file) ? mapped : nullptr;
-    if (head_map && !head_map->empty()) {
-        const size_t total_bytes = head_map->size();
-#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-        const size_t avail_mem = os_proc_available_memory();
-        const bool low_mem_willneed_only = (avail_mem < (128ULL << 20));
-        const bool allow_parallel_prefault = (avail_mem >= (256ULL << 20));
-#else
-        constexpr bool low_mem_willneed_only = false;
-        constexpr bool allow_parallel_prefault = true;
-#endif
-        if (low_mem_willneed_only) {
+    if (!prefaulted_upfront && head_map && !head_map->empty()) {
+        if (low_mem_willneed_only)
             head_map->advise_willneed();
-        } else {
-            constexpr size_t kMinParallelPrefaultBytes = 16ULL << 20;
-            constexpr size_t kPrefaultLanes = 4;
-            if (!allow_parallel_prefault || total_bytes < kMinParallelPrefaultBytes) {
-                head_map->prefault_pages();
-            } else {
-                head_map->advise_willneed();
-                const long ps_raw = ::sysconf(_SC_PAGESIZE);
-                const size_t ps = ps_raw > 0 ? size_t(ps_raw) : size_t(4096);
-                const size_t slice = ((total_bytes / kPrefaultLanes) + ps - 1u) & ~(ps - 1u);
-                struct PrefaultSliceCtx {
-                    const MappedFile *mf;
-                    size_t total;
-                    size_t slice_bytes;
-                } pf_ctx{head_map.get(), total_bytes, slice};
-                dispatch_apply_f(kPrefaultLanes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &pf_ctx,
-                                 [](void *raw, size_t lane) {
-                                     const auto &c = *static_cast<const PrefaultSliceCtx *>(raw);
-                                     const size_t off = lane * c.slice_bytes;
-                                     if (off >= c.total)
-                                         return;
-                                     c.mf->prefault_pages(off, std::min(c.slice_bytes, c.total - off));
-                                 });
-            }
-        }
+        else
+            head_map->prefault_pages();
     }
+    if (prewarm_team)
+        dec.warm_team(simd::perf_lanes());
     return CohereCpuHead{std::move(head_map), std::move(mel), std::move(sub), std::move(dec)};
 }
 
 CohereBackend::CohereBackend(CohereCpuHead &&head)
     : mel_(std::move(head.mel)), sub_(std::move(head.sub)), decoder_(std::move(head.decoder)),
       lanes_(simd::perf_lanes()) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    if (os_proc_available_memory() >= (64ULL << 20))
+        decoder_.warm_team(lanes_);
+#else
     decoder_.warm_team(lanes_);
+#endif
 }
 
 void CohereBackend::set_vocab(const std::string &vocab_path) {
