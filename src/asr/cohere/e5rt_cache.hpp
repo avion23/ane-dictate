@@ -4,10 +4,12 @@
 #include "core/types.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -941,6 +943,147 @@ inline void verify_cold_e5_storage_or_throw(const std::vector<std::filesystem::p
             " MB needed after iOS cleared its cache). Free ~1 GB in iOS Settings > General > iPhone Storage, then tap "
             "Retry.");
     }
+}
+
+inline constexpr std::string_view kVaultLeaseFileName = ".e5vault.lock";
+
+// Advisory POSIX flock(2) file lease serializing vault/E5BundleCache restore, async post-load snapshot, and
+// self-healing purge across concurrent GCD tasks and extensions without process-local mutexes or globals.
+class VaultFileLease {
+    int fd_ = -1;
+
+  public:
+    explicit VaultFileLease(const std::filesystem::path &lock_dir) noexcept {
+        if (lock_dir.empty())
+            return;
+        std::error_code ec;
+        std::filesystem::create_directories(lock_dir, ec);
+        if (ec)
+            return;
+        const std::filesystem::path lock_file = lock_dir / std::string(kVaultLeaseFileName);
+        fd_ = ::open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ < 0)
+            return;
+        while (::flock(fd_, LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                (void)::close(fd_);
+                fd_ = -1;
+                break;
+            }
+        }
+    }
+    ~VaultFileLease() noexcept {
+        if (fd_ >= 0) {
+            (void)::flock(fd_, LOCK_UN);
+            (void)::close(fd_);
+        }
+    }
+    bool acquired() const noexcept { return fd_ >= 0; }
+    VaultFileLease(const VaultFileLease &) = delete;
+    VaultFileLease &operator=(const VaultFileLease &) = delete;
+};
+
+// Atomically snapshots os_dir -> vault_root/os_ver under VaultFileLease only if expected_stamp_file still matches
+// expected_stamp_fp (preventing a queued async post-load snapshot from resurrecting artifacts after a self-heal purge).
+inline bool snapshot_e5_cache_to_vault_if_stamped(const std::filesystem::path &os_dir,
+                                                  const std::filesystem::path &vault_root, std::string_view os_ver,
+                                                  const std::filesystem::path &expected_stamp_file,
+                                                  std::string_view expected_stamp_fp,
+                                                  size_t max_e5_entries = kDefaultMaxE5Entries) {
+    if (os_dir.empty() || vault_root.empty() || os_ver.empty())
+        return false;
+    VaultFileLease lease(vault_root);
+    if (!expected_stamp_file.empty() && !has_warm_stamp(expected_stamp_file, expected_stamp_fp))
+        return false;
+    snapshot_e5_cache_to_vault(os_dir, vault_root / std::string(os_ver), max_e5_entries);
+    return true;
+}
+
+inline bool is_e5_vault_metadata_file_name(std::string_view name) noexcept {
+    return starts_with(name, "ane-dictate-e5rt-warm-") || starts_with(name, "ane-dictate-plan-");
+}
+
+// Returns true iff prior compiled E5BundleCache entries, e5vault descriptors, warm stamps, or plan caches exist on
+// disk (gating at-most-once self-healing cold retry so genuinely empty cold installs never double-fail on bad inputs).
+inline bool has_any_e5_cache_or_vault_artifacts(const std::filesystem::path &os_dir,
+                                                const std::filesystem::path &vault_root = {},
+                                                std::string_view os_ver = {}) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!os_dir.empty() && fs::is_directory(os_dir, ec)) {
+        for (fs::directory_iterator it(os_dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (!starts_with(name, ".") || is_compiler_tmp_bundle_name(name))
+                return true;
+        }
+    }
+    if (!vault_root.empty() && fs::is_directory(vault_root, ec)) {
+        if (!os_ver.empty()) {
+            const fs::path vault_os = vault_root / std::string(os_ver);
+            std::error_code vos_ec;
+            if (fs::is_directory(vault_os, vos_ec)) {
+                for (fs::directory_iterator vit(vault_os, vos_ec), vend; !vos_ec && vit != vend; vit.increment(vos_ec)) {
+                    if (!starts_with(vit->path().filename().string(), "."))
+                        return true;
+                }
+            }
+        }
+        std::error_code rit_ec;
+        for (fs::directory_iterator rit(vault_root, rit_ec), rend; !rit_ec && rit != rend; rit.increment(rit_ec)) {
+            std::error_code dir_ec;
+            const std::string name = rit->path().filename().string();
+            if (!rit->is_directory(dir_ec) && is_e5_vault_metadata_file_name(name))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Purges corrupted E5BundleCache children (without unlinking os_dir itself while CoreML holds its directory fd),
+// e5vault OS directories, and all ane-dictate-e5rt-warm-*.stamp / ane-dictate-plan-*.cache files in vault_root.
+inline size_t purge_e5_cache_vault_and_stamps(const std::filesystem::path &os_dir,
+                                              const std::filesystem::path &vault_root = {},
+                                              std::string_view os_ver = {}) {
+    namespace fs = std::filesystem;
+    size_t removed = 0;
+    std::error_code ec;
+    if (!os_dir.empty() && fs::is_directory(os_dir, ec)) {
+        for (fs::directory_iterator child_it(os_dir, ec), child_end; !ec && child_it != child_end;
+             child_it.increment(ec)) {
+            if (child_it->path().filename().string() == kVaultLeaseFileName)
+                continue;
+            std::error_code rm_ec;
+            const uintmax_t n = fs::remove_all(child_it->path(), rm_ec);
+            if (!rm_ec && n != static_cast<uintmax_t>(-1))
+                removed += static_cast<size_t>(n);
+        }
+    }
+    if (!vault_root.empty() && fs::is_directory(vault_root, ec)) {
+        if (!os_ver.empty()) {
+            std::error_code rm_ec;
+            const uintmax_t n = fs::remove_all(vault_root / std::string(os_ver), rm_ec);
+            if (!rm_ec && n != static_cast<uintmax_t>(-1))
+                removed += static_cast<size_t>(n);
+        }
+        std::error_code rit_ec;
+        for (fs::directory_iterator rit(vault_root, rit_ec), rend; !rit_ec && rit != rend; rit.increment(rit_ec)) {
+            std::error_code dir_ec;
+            const std::string name = rit->path().filename().string();
+            if (rit->is_directory(dir_ec)) {
+                if (!starts_with(name, ".") && (os_ver.empty() || name != os_ver)) {
+                    std::error_code rm_ec;
+                    const uintmax_t n = fs::remove_all(rit->path(), rm_ec);
+                    if (!rm_ec && n != static_cast<uintmax_t>(-1))
+                        removed += static_cast<size_t>(n);
+                }
+            } else if (is_e5_vault_metadata_file_name(name)) {
+                std::error_code rm_ec;
+                if (fs::remove(rit->path(), rm_ec) && !rm_ec)
+                    ++removed;
+            }
+        }
+    }
+    return removed;
 }
 
 inline std::string vault_dir_name_for_bundle(std::string_view bundle_id, bool is_appex) {

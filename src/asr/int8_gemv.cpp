@@ -1141,8 +1141,17 @@ void gemv8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, float
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && m.rows * m.cols >= min_parallel_weights)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
                                : 1;
-    const size_t chunk =
-        static_split ? static_chunk_rows(m.rows, allowed, m.cols >= 1024 ? 2u : 4u) : stream_chunk_rows(m.rows, allowed);
+    const size_t chunk = [&]() noexcept -> size_t {
+        if (!hook)
+            return static_split ? static_chunk_rows(m.rows, allowed, m.cols >= 1024 ? 2u : 4u)
+                                : stream_chunk_rows(m.rows, allowed);
+        if (m.rows <= hook_row_tile)
+            return m.rows;
+        if (static_split)
+            return static_chunk_rows(m.rows, allowed, hook_row_tile);
+        const size_t raw = stream_chunk_rows(m.rows, allowed);
+        return std::clamp<size_t>((raw + (hook_row_tile - 1u)) & ~(hook_row_tile - 1u), hook_row_tile, size_t(512u));
+    }();
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
@@ -1176,7 +1185,14 @@ void gemm8_b64_impl(Matrix8View m, const int8_t *x, const float *x_scales, size_
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && batch * m.rows * m.cols >= min_parallel_work)
                                ? std::min(max_lanes_cap, (m.rows + 31u) / 32u)
                                : 1;
-    const size_t chunk = gemm_chunk_rows(m.rows, batch, allowed);
+    const size_t chunk = [&]() noexcept -> size_t {
+        if (!hook)
+            return gemm_chunk_rows(m.rows, batch, allowed);
+        if (m.rows <= hook_row_tile)
+            return m.rows;
+        const size_t raw = gemm_chunk_rows(m.rows, batch, allowed);
+        return std::clamp<size_t>((raw + (hook_row_tile - 1u)) & ~(hook_row_tile - 1u), hook_row_tile, size_t(512u));
+    }();
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
