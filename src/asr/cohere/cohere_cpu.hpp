@@ -467,6 +467,7 @@ struct CohereMelFrontend {
     std::shared_ptr<const dsp::FftSetup512> fft_setup_;
     size_t stft_lanes_ = 1;
     dsp::MelCacheKey cache_key_{};  // precomputed once at construction (immutable weights)
+    std::array<dsp::MelBandSpan, dsp::mel_bands> band_spans_{}; // precomputed nonzero 4-bin spans per mel band
 };
 
 struct CohereSubsampling {
@@ -535,6 +536,7 @@ class CohereDecoder {
         std::vector<float> cos_tab;      // [head_dim] fallback [cos(hd/2), sin(hd/2)] when rope_cos is empty
         ScratchVec<int8_t> q_buf;        // [max(pf_cap * max(dec_hidden, dec_ffn), valid_t * enc_hidden)]
         std::vector<float> pf_s;         // [pf_cap * act_blocks(max(dec_hidden, dec_ffn))] block-64 INT8 scales
+        std::vector<int32_t> pf_b8;      // [max(pf_cap * max_pf_blocks, valid_t * enc_blocks)] block-64 Q4 x_bias8
         std::vector<float> pf_x;         // [pf_cap * dec_hidden] span residual hidden states
         std::vector<float> attn_cat;     // [pf_cap * dec_hidden] multi-head attention output
         ScratchVec<float> pf_gu;         // [pf_cap * max(2*dec_ffn, qkv_dim, dec_hidden)] shared intra-layer FP32 buf
