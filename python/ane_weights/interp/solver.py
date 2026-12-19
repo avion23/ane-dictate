@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 from scipy.linalg import LinAlgError, cho_factor, cho_solve
+from scipy.linalg.lapack import dpocon
 
 from ane_weights.interp.protocol import AsrDecoderAdapter, DecoderSpec, argmax_excluding_set
 
@@ -138,6 +139,8 @@ class WeightEditSolution:
     preserve_rel_drift: float
     nullspace_rank: int
     trust_region_scale: float
+    cholesky_fallback_used: bool = False
+    condition_number: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -148,6 +151,8 @@ class WeightEditSolution:
             "preserve_rel_drift": float(self.preserve_rel_drift),
             "nullspace_rank": int(self.nullspace_rank),
             "trust_region_scale": float(self.trust_region_scale),
+            "cholesky_fallback_used": bool(self.cholesky_fallback_used),
+            "condition_number": None if self.condition_number is None else float(self.condition_number),
         }
 
 
@@ -318,16 +323,33 @@ def compute_nullspace_projector(
     return p0, nullspace_rank, preserved_energy_ratio
 
 
-def _solve_spd_or_lstsq(mat: np.ndarray, rhs: np.ndarray, *, strict_spd: bool) -> np.ndarray:
-    """Solves `mat @ X = rhs` via Cholesky when SPD, falling back to minimum-norm `lstsq` when singular."""
+def _solve_spd_or_lstsq(mat: np.ndarray, rhs: np.ndarray, *, strict_spd: bool) -> tuple[np.ndarray, bool, float]:
+    """Solves `mat @ X = rhs` via Cholesky when SPD, else minimum-norm `lstsq`.
+
+    Returns `(solution, cholesky_fallback_used, condition_number)` using LAPACK `dpocon`
+    (O(n^2) 1-norm condition estimate) on the Cholesky fast path and SVD singular values on `lstsq`.
+    """
+    cholesky_fallback_used = False
     if strict_spd:
         try:
             factor = cho_factor(mat, lower=True, overwrite_a=False, check_finite=False)
-            return np.asarray(cho_solve(factor, rhs, overwrite_b=False, check_finite=False), dtype=np.float64)
+            sol = np.asarray(cho_solve(factor, rhs, overwrite_b=False, check_finite=False), dtype=np.float64)
+            anorm = float(np.linalg.norm(mat, ord=1))
+            if anorm > 0.0 and math.isfinite(anorm):
+                rcond, info = dpocon(factor[0], anorm, uplo="L")
+                cond = (1.0 / float(rcond)) if (info == 0 and rcond > 0.0 and math.isfinite(rcond)) else math.inf
+            else:
+                cond = math.inf
+            return sol, False, cond
         except LinAlgError:
-            pass
-    sol, _, _, _ = np.linalg.lstsq(mat, rhs, rcond=1e-12)
-    return np.asarray(sol, dtype=np.float64)
+            cholesky_fallback_used = True
+    sol, _, rank, sv = np.linalg.lstsq(mat, rhs, rcond=1e-12)
+    n_dim = min(mat.shape)
+    if rank < n_dim or sv.size < n_dim or sv[-1] <= 0.0:
+        cond = math.inf
+    else:
+        cond = float(sv[0] / sv[-1])
+    return np.asarray(sol, dtype=np.float64), cholesky_fallback_used, cond
 
 
 def _psd_quadratic_trace(mat: np.ndarray, cov_spec: CovarianceSpec, *, label: str) -> float:
@@ -417,6 +439,8 @@ def solve_nullspace_weight_edit(
         xw = x1
         yw = dy1
 
+    cholesky_fallback_used = False
+    condition_number: float | None = 1.0
     if use_exact_nullspace:
         u_null, cov_spec, nullspace_rank, _ = _decompose_nullspace_basis(
             c_preserve,
@@ -434,18 +458,25 @@ def solve_nullspace_weight_edit(
                 dual_gram = zw @ zw.T
                 dual_gram = 0.5 * (dual_gram + dual_gram.T)
                 dual_gram[np.diag_indices(n_edit)] += lambda_reg
-                alpha = _solve_spd_or_lstsq(dual_gram, yw, strict_spd=True)  # [N_edit, out_c]
+                alpha, cholesky_fallback_used, condition_number = _solve_spd_or_lstsq(
+                    dual_gram, yw, strict_spd=True
+                )  # [N_edit, out_c]
                 delta_w = (alpha.T @ zw) @ u_null.T
             elif lambda_reg > 0.0:
                 primal_gram = zw.T @ zw
                 primal_gram = 0.5 * (primal_gram + primal_gram.T)
                 primal_gram[np.diag_indices(nullspace_rank)] += lambda_reg
                 rhs = zw.T @ yw
-                delta_z_t = _solve_spd_or_lstsq(primal_gram, rhs, strict_spd=True)
+                delta_z_t, cholesky_fallback_used, condition_number = _solve_spd_or_lstsq(
+                    primal_gram, rhs, strict_spd=True
+                )
                 delta_w = delta_z_t.T @ u_null.T
             else:
                 # Minimum-norm exact least squares when lambda_reg == 0.0.
-                delta_z_t, _, _, _ = np.linalg.lstsq(zw, yw, rcond=1e-12)
+                delta_z_t, _, rank_z, sv_z = np.linalg.lstsq(zw, yw, rcond=1e-12)
+                n_min = min(zw.shape)
+                full_rank = rank_z == n_min and sv_z.size == n_min and sv_z[-1] > 0.0
+                condition_number = float(sv_z[0] / sv_z[-1]) if full_rank else math.inf
                 delta_w = delta_z_t.T @ u_null.T
     else:
         cov_spec = prepare_covariance(c_preserve, need_eigh=False, name="c_preserve")
@@ -457,7 +488,9 @@ def solve_nullspace_weight_edit(
         if lambda_reg > 0.0:
             gram[np.diag_indices(in_c)] += lambda_reg
         rhs = xw.T @ yw
-        delta_w_t = _solve_spd_or_lstsq(gram, rhs, strict_spd=lambda_reg > 0.0)
+        delta_w_t, cholesky_fallback_used, condition_number = _solve_spd_or_lstsq(
+            gram, rhs, strict_spd=lambda_reg > 0.0
+        )
         delta_w = delta_w_t.T
 
     if not np.all(np.isfinite(delta_w)):
@@ -485,6 +518,8 @@ def solve_nullspace_weight_edit(
         preserve_rel_drift=preserve_rel_drift,
         nullspace_rank=nullspace_rank,
         trust_region_scale=trust_region_scale,
+        cholesky_fallback_used=cholesky_fallback_used,
+        condition_number=condition_number,
     )
 
 
@@ -531,6 +566,8 @@ def solve_rank1_concept_erasure(
     v_row = u @ w
 
     cov_spec: CovarianceSpec | None = None
+    cholesky_fallback_used = False
+    condition_number: float | None = 1.0
     if cov_preserve is None:
         nullspace_rank = -1
         delta_w = -strength * np.outer(u, v_row)
@@ -545,15 +582,17 @@ def solve_rank1_concept_erasure(
         v_proj = np.zeros_like(v_row) if nullspace_rank == 0 else (v_row @ u_null) @ u_null.T
         delta_w = -strength * np.outer(u, v_proj)
     else:
-        cov_spec = prepare_covariance(cov_preserve, need_eigh=False, name="cov_preserve")
+        cov_spec = prepare_covariance(cov_preserve, need_eigh=True, name="cov_preserve")
         if cov_spec.dim != in_c:
             raise ValueError(f"cov_preserve must have shape {(in_c, in_c)}, got {cov_spec.matrix.shape}")
         nullspace_rank = -1
-        tr_c0 = float(np.trace(cov_spec.matrix))
-        if tr_c0 > 0.0 and strength > 0.0:
-            damp = np.eye(in_c, dtype=np.float64) + (strength / tr_c0) * cov_spec.matrix
+        assert cov_spec.eigvals is not None
+        # Spectral-norm scaling (strength / lambda_max) keeps peak penalty eigenvalue == strength independently of d.
+        max_eig = float(cov_spec.eigvals[-1])
+        if max_eig > 0.0 and strength > 0.0:
+            damp = np.eye(in_c, dtype=np.float64) + (strength / max_eig) * cov_spec.matrix
             damp = 0.5 * (damp + damp.T)
-            v_damped = _solve_spd_or_lstsq(damp, v_row, strict_spd=True)
+            v_damped, cholesky_fallback_used, condition_number = _solve_spd_or_lstsq(damp, v_row, strict_spd=True)
         else:
             v_damped = v_row
         delta_w = -strength * np.outer(u, v_damped)
@@ -592,6 +631,8 @@ def solve_rank1_concept_erasure(
         preserve_rel_drift=preserve_rel_drift,
         nullspace_rank=nullspace_rank,
         trust_region_scale=trust_region_scale,
+        cholesky_fallback_used=cholesky_fallback_used,
+        condition_number=condition_number,
     )
 
 
@@ -770,6 +811,7 @@ class SequentialEditConfig:
     use_exact_nullspace: bool = False
     nullspace_tol: float = 1e-6
     target: str = "ffn_down"
+    lm_damping: float = 1e-6
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "layers", tuple(int(layer) for layer in self.layers))
@@ -785,6 +827,8 @@ class SequentialEditConfig:
             raise ValueError(f"margin_buffer must be finite, got {self.margin_buffer}")
         if self.trailing_pad_samples < 0:
             raise ValueError(f"trailing_pad_samples must be >= 0, got {self.trailing_pad_samples}")
+        if not (math.isfinite(self.lm_damping) and self.lm_damping >= 0.0):
+            raise ValueError(f"lm_damping must be finite and >= 0, got {self.lm_damping}")
 
 
 def _to_enc_bridged(adapter: AsrDecoderAdapter, audio_or_enc: np.ndarray) -> np.ndarray:
@@ -1027,7 +1071,7 @@ def solve_sequential_exact_vjp(
         g_norm_sq = float(np.dot(g_layer, g_layer))
         if g_norm_sq <= 1e-24:
             return None
-        dy = (layer_shift / g_norm_sq) * g_layer
+        dy = (layer_shift / (g_norm_sq + config.lm_damping)) * g_layer
         x_in = np.asarray(adapter.extract_linear_inputs(trace, layer, target=config.target), dtype=np.float64)
         return x_in[pos].copy(), dy, row_weight, margin
 

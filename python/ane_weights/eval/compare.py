@@ -188,6 +188,23 @@ def _refresh_item_metrics(item: dict[str, Any]) -> dict[str, Any]:
     return {**item, **{k: scored[k] for k in _REFRESHED_SCORE_KEYS}}
 
 
+def _item_calibration_bins(item: dict[str, Any]) -> np.ndarray | None:
+    """Returns per-utterance `[CALIBRATION_BINS, 3]` `[count, sum_conf, sum_hits]` array, or None if absent."""
+    wc, wh = item.get("scored_word_confs"), item.get("scored_word_hits")
+    if wc is not None or wh is not None:
+        if not isinstance(wc, list) or not isinstance(wh, list) or len(wc) != len(wh):
+            raise ValueError(f"Invalid word calibration pairs for {_clip_key(item)}")
+        return np.asarray(am.calibration_bins(wc, wh), dtype=np.float64) if wc else None
+    if item.get("calibration_bins") is not None:
+        bins = np.asarray(item["calibration_bins"], dtype=np.float64)
+        if bins.shape != (am.CALIBRATION_BINS, 3) or not np.isfinite(bins).all() or np.any(bins < 0):
+            raise ValueError(f"Invalid calibration bins for {_clip_key(item)}")
+        if np.any(bins[:, 1:] > bins[:, :1]) or np.any(bins[:, ::2] != np.trunc(bins[:, ::2])):
+            raise ValueError(f"Invalid calibration counts for {_clip_key(item)}")
+        return bins if bins[:, 0].sum() > 0 else None
+    return None
+
+
 def _calibration_from_items(items: list[dict[str, Any]]) -> tuple[dict[str, Any], set[int]]:
     confs: list[float] = []
     hits: list[bool] = []
@@ -203,21 +220,105 @@ def _calibration_from_items(items: list[dict[str, Any]]) -> tuple[dict[str, Any]
                 confs.extend(wc)
                 hits.extend(wh)
             continue
-        if it.get("calibration_bins") is not None:
-            bins = np.asarray(it["calibration_bins"], dtype=float)
-            if bins.shape != legacy.shape or not np.isfinite(bins).all() or np.any(bins < 0):
-                raise ValueError(f"Invalid calibration bins for {_clip_key(it)}")
-            if np.any(bins[:, 1:] > bins[:, :1]) or np.any(bins[:, ::2] != np.trunc(bins[:, ::2])):
-                raise ValueError(f"Invalid calibration counts for {_clip_key(it)}")
-            if bins[:, 0].sum():
-                measured.add(i)
-                legacy += bins
+        bins = _item_calibration_bins(it)
+        if bins is not None:
+            measured.add(i)
+            legacy += bins
     diagnostics = st.calibration_diagnostics(confs, hits)
     if legacy.any():
         # Mixed reports have only bins in common; never drop the legacy clips from ECE.
         legacy += am.calibration_bins(confs, hits)
         diagnostics = st.calibration_diagnostics_from_bins(legacy.tolist())
     return diagnostics, measured
+
+
+def _paired_ece_bootstrap(
+    items_a: list[dict[str, Any]],
+    items_b: list[dict[str, Any]],
+    cluster_ids: list[Any],
+    *,
+    alpha: float,
+    n_resamples: int,
+    seed: int,
+) -> dict[str, Any] | None:
+    """Utterance-clustered paired bootstrap for ECE delta using exact sufficient-statistic bin sums."""
+    grouped_a: dict[Any, np.ndarray] = {}
+    grouped_b: dict[Any, np.ndarray] = {}
+    n_utts = 0
+    for it_a, it_b, cid in zip(items_a, items_b, cluster_ids, strict=True):
+        ba = _item_calibration_bins(it_a)
+        bb = _item_calibration_bins(it_b)
+        if ba is None or bb is None:
+            continue
+        n_utts += 1
+        if cid in grouped_a:
+            grouped_a[cid] += ba
+            grouped_b[cid] += bb
+        else:
+            grouped_a[cid] = ba.copy()
+            grouped_b[cid] = bb.copy()
+    if n_utts == 0:
+        return None
+    keys = sorted(grouped_a, key=lambda k: (type(k).__qualname__, repr(k)))
+    bins_a = np.stack([grouped_a[k] for k in keys], axis=0)  # [U, B, 3]
+    bins_b = np.stack([grouped_b[k] for k in keys], axis=0)
+    u_cnt = int(bins_a.shape[0])
+    n_bins = am.CALIBRATION_BINS
+
+    def _ece_from_sum(mat: np.ndarray) -> float:
+        tot = float(np.sum(mat[:, 0]))
+        return float(np.sum(np.abs(mat[:, 2] - mat[:, 1])) / tot) if tot > 0.0 else 0.0
+
+    ece_a = _ece_from_sum(np.sum(bins_a, axis=0))
+    ece_b = _ece_from_sum(np.sum(bins_b, axis=0))
+    delta_hat = ece_b - ece_a
+    if u_cnt < 2:
+        return {
+            "n_utterances": n_utts,
+            "independent_clusters": u_cnt,
+            "inference_available": False,
+            "ece_a": ece_a,
+            "ece_b": ece_b,
+            "delta": delta_hat,
+            "se": None,
+            "ci_percentile": [None, None],
+            "p_value": None,
+        }
+
+    flat_a = bins_a.reshape(u_cnt, n_bins * 3)
+    flat_b = bins_b.reshape(u_cnt, n_bins * 3)
+    rng = np.random.default_rng(seed)
+    boot_deltas = np.empty(n_resamples, dtype=np.float64)
+    chunk = 1024
+    for s0 in range(0, n_resamples, chunk):
+        s1 = min(n_resamples, s0 + chunk)
+        b_cur = s1 - s0
+        idx = rng.integers(0, u_cnt, size=(b_cur, u_cnt))
+        mult = np.zeros((b_cur, u_cnt), dtype=np.float64)
+        np.add.at(mult, (np.arange(b_cur)[:, None], idx), 1.0)
+        sa = (mult @ flat_a).reshape(b_cur, n_bins, 3)
+        sb = (mult @ flat_b).reshape(b_cur, n_bins, 3)
+        ta = np.maximum(np.sum(sa[:, :, 0], axis=1), 1e-300)
+        tb = np.maximum(np.sum(sb[:, :, 0], axis=1), 1e-300)
+        ea = np.sum(np.abs(sa[:, :, 2] - sa[:, :, 1]), axis=1) / ta
+        eb = np.sum(np.abs(sb[:, :, 2] - sb[:, :, 1]), axis=1) / tb
+        boot_deltas[s0:s1] = eb - ea
+
+    lo_q, hi_q = alpha / 2.0, 1.0 - alpha / 2.0
+    le0 = int(np.count_nonzero(boot_deltas <= 0.0))
+    ge0 = int(np.count_nonzero(boot_deltas >= 0.0))
+    p_two = float(min(1.0, 2.0 * (1 + min(le0, ge0)) / (1 + n_resamples)))
+    return {
+        "n_utterances": n_utts,
+        "independent_clusters": u_cnt,
+        "inference_available": True,
+        "ece_a": ece_a,
+        "ece_b": ece_b,
+        "delta": delta_hat,
+        "se": float(np.std(boot_deltas, ddof=1)),
+        "ci_percentile": [float(np.quantile(boot_deltas, lo_q)), float(np.quantile(boot_deltas, hi_q))],
+        "p_value": p_two,
+    }
 
 
 def _keyed_items(items: list[dict[str, Any]], label: str) -> dict[str, dict[str, Any]]:
@@ -541,6 +642,8 @@ def compare_scored_items(
     # behind non-English gains.
     speech_langs = sorted({am.resolve_item_language(r).lower() for r in sp_a} - {"auto"})
     lang_names = speech_langs if len(speech_langs) > 1 else [lg for lg in speech_langs if lg != "en"]
+    language_slices_raw: list[dict[str, Any]] = []
+    lang_pvals: list[float | None] = []
     for l_idx, lg in enumerate(lang_names):
         l_pos = [i for i, r in enumerate(sp_a) if am.resolve_item_language(r).lower() == lg]
         boot_l = st.paired_ratio_bootstrap(
@@ -553,6 +656,11 @@ def compare_scored_items(
             n_resamples=min(n_resamples, 5000),
             seed=seed + 700 + l_idx,
         )
+        raw_ref_l = int(np.sum(raw_ref_a[l_pos]))
+        norm_ref_l = int(np.sum(norm_ref_a[l_pos]))
+        oasr_ref_l = int(np.sum(oasr_ref_a[l_pos]))
+        p_l = boot_l["p_value"]
+        lang_pvals.append(p_l)
         s_key = f"language:{lg}"
         s_ok, s_gate = _evaluate_protected_slice(boot_l, margin=max_norm_wer_margin_pct, alpha=alpha)
         protected_results[s_key] = s_gate
@@ -561,12 +669,39 @@ def compare_scored_items(
             failure_reasons.append(
                 _format_protected_slice_failure(f"protected language slice {lg!r}", boot_l, s_gate)
             )
+        language_slices_raw.append(
+            {
+                "slice": s_key,
+                "protected": True,
+                "n_utterances": len(l_pos),
+                "independent_clusters": boot_l["independent_clusters"],
+                "inference_available": boot_l["inference_available"],
+                "ref_words": raw_ref_l,
+                "wer_a_pct": (100.0 * float(np.sum(raw_err_a[l_pos])) / raw_ref_l) if raw_ref_l else None,
+                "wer_b_pct": (100.0 * float(np.sum(raw_err_b[l_pos])) / raw_ref_l) if raw_ref_l else None,
+                "norm_ref_words": norm_ref_l,
+                "norm_wer_a_pct": boot_l["estimate_a"],
+                "norm_wer_b_pct": boot_l["estimate_b"],
+                "open_asr_ref_words": oasr_ref_l,
+                "open_asr_wer_a_pct": (100.0 * float(np.sum(oasr_err_a[l_pos])) / oasr_ref_l) if oasr_ref_l else None,
+                "open_asr_wer_b_pct": (100.0 * float(np.sum(oasr_err_b[l_pos])) / oasr_ref_l) if oasr_ref_l else None,
+                "delta_pct": boot_l["delta"],
+                "ci_bca": boot_l["ci_bca"],
+                "p_value": p_l,
+            }
+        )
 
     bh_q = st.benjamini_hochberg_fdr(slice_pvals)
     holm_p = st.holm_bonferroni(slice_pvals)
     for row_s, q_v, h_v in zip(slices_raw, bh_q, holm_p, strict=True):
         row_s["bh_q_value"] = q_v
         row_s["holm_p_value"] = h_v
+
+    lang_bh_q = st.benjamini_hochberg_fdr(lang_pvals)
+    lang_holm_p = st.holm_bonferroni(lang_pvals)
+    for row_l, q_v, h_v in zip(language_slices_raw, lang_bh_q, lang_holm_p, strict=True):
+        row_l["bh_q_value"] = q_v
+        row_l["holm_p_value"] = h_v
 
     power_audit = st.minimum_detectable_effect(
         norm_err_a, norm_ref_a, norm_err_b, norm_ref_b, cluster_ids=sp_clusters, alpha=alpha, power=0.80
@@ -670,6 +805,18 @@ def compare_scored_items(
 
     cal_a, measured_a = _calibration_from_items(sp_a)
     cal_b, measured_b = _calibration_from_items(sp_b)
+    ece_boot = (
+        _paired_ece_bootstrap(
+            sp_a,
+            sp_b,
+            sp_clusters,
+            alpha=alpha,
+            n_resamples=min(n_resamples, 5000),
+            seed=seed + 900,
+        )
+        if (measured_a and measured_b)
+        else None
+    )
     ece_gate: dict[str, Any] | None = None
     if cal_a.get("ece") is not None:
         if measured_a - measured_b:
@@ -679,6 +826,7 @@ def compare_scored_items(
                 "ece_b": cal_b.get("ece"),
                 "delta": None,
                 "max_regression": float(max_ece_regression),
+                "bootstrap": ece_boot,
                 "reason": "candidate missing calibration diagnostics present in baseline",
             }
         else:
@@ -690,6 +838,7 @@ def compare_scored_items(
                 "ece_b": cal_b["ece"],
                 "delta": ece_delta,
                 "max_regression": float(max_ece_regression),
+                "bootstrap": ece_boot,
             }
         if not ece_gate["passed"]:
             failure_reasons.append("calibration ECE regression failed")
@@ -767,8 +916,10 @@ def compare_scored_items(
         "calibration": {
             "baseline": cal_a,
             "candidate": cal_b,
+            "paired_ece_delta": ece_boot,
         },
         "slices": slices_raw,
+        "language_slices": language_slices_raw,
         "power_analysis": {
             "paired_norm_wer": power_audit,
             "single_checkpoint_design_effect": single_suite_power,
@@ -874,34 +1025,46 @@ def format_comparison_markdown(report: dict[str, Any]) -> str:
         )
 
     cal_a, cal_b = report["calibration"]["baseline"], report["calibration"]["candidate"]
+    ece_boot = report["calibration"].get("paired_ece_delta")
     if cal_a.get("ece") is not None or cal_b.get("ece") is not None:
+        ece_ci_note = ""
+        if isinstance(ece_boot, dict) and ece_boot.get("inference_available"):
+            ece_ci_note = (
+                f" (delta={_sd(ece_boot.get('delta'), 4)}, "
+                f"CI={_ci(ece_boot.get('ci_percentile') or [None, None], 4)}, "
+                f"p={_f(ece_boot.get('p_value'), 4)})"
+            )
         lines.append(
-            f"  [Calibration] ECE: {_f(cal_a.get('ece'), 4)} -> {_f(cal_b.get('ece'), 4)} | "
+            f"  [Calibration] ECE: {_f(cal_a.get('ece'), 4)} -> {_f(cal_b.get('ece'), 4)}{ece_ci_note} | "
             f"Brier: {_f(cal_a.get('brier'), 5)} -> {_f(cal_b.get('brier'), 5)} | "
             f"AURC: {_f(cal_a.get('aurc'), 5)} -> {_f(cal_b.get('aurc'), 5)} | "
             f"tau*(empirical risk <=2%, pointwise upper bound <=5%): {cal_b.get('recommended_fast_confidence')} "
             f"({cal_b.get('fast_commit_coverage_pct')}% cov)"
         )
 
-    if report["slices"]:
-        lines.append("  [Slices with Benjamini-Hochberg FDR]")
-        lines.append(
-            "  | Slice | Clips | RefW raw/norm/open | RawWER A/B | NormWER A | NormWER B | OpenASR A/B | "
-            "Delta | raw p | BH q | Holm p |"
-        )
-        lines.append("  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-        for s in report["slices"]:
-            if s["norm_wer_a_pct"] is None:
-                continue
-            raw_pair = f"{_f(s.get('wer_a_pct'), 2, '%')}/{_f(s.get('wer_b_pct'), 2, '%')}"
-            oasr_pair = f"{_f(s.get('open_asr_wer_a_pct'), 2, '%')}/{_f(s.get('open_asr_wer_b_pct'), 2, '%')}"
+    for heading, slice_rows in (
+        ("Slices with Benjamini-Hochberg FDR", report["slices"]),
+        ("Language Slices with Benjamini-Hochberg FDR", report.get("language_slices") or []),
+    ):
+        if slice_rows:
+            lines.append(f"  [{heading}]")
             lines.append(
-                f"  | {s['slice']} | {s['n_utterances']} | "
-                f"{s['ref_words']}/{s['norm_ref_words']}/{s['open_asr_ref_words']} | {raw_pair} | "
-                f"{_f(s['norm_wer_a_pct'], 2, '%')} | {_f(s['norm_wer_b_pct'], 2, '%')} | {oasr_pair} | "
-                f"{_sd(s['delta_pct'], 2, '%')} | "
-                f"{_f(s['p_value'], 4)} | {_f(s['bh_q_value'], 4)} | {_f(s['holm_p_value'], 4)} |"
+                "  | Slice | Clips | RefW raw/norm/open | RawWER A/B | NormWER A | NormWER B | OpenASR A/B | "
+                "Delta | raw p | BH q | Holm p |"
             )
+            lines.append("  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+            for s in slice_rows:
+                if s["norm_wer_a_pct"] is None:
+                    continue
+                raw_pair = f"{_f(s.get('wer_a_pct'), 2, '%')}/{_f(s.get('wer_b_pct'), 2, '%')}"
+                oasr_pair = f"{_f(s.get('open_asr_wer_a_pct'), 2, '%')}/{_f(s.get('open_asr_wer_b_pct'), 2, '%')}"
+                lines.append(
+                    f"  | {s['slice']} | {s['n_utterances']} | "
+                    f"{s['ref_words']}/{s['norm_ref_words']}/{s['open_asr_ref_words']} | {raw_pair} | "
+                    f"{_f(s['norm_wer_a_pct'], 2, '%')} | {_f(s['norm_wer_b_pct'], 2, '%')} | {oasr_pair} | "
+                    f"{_sd(s['delta_pct'], 2, '%')} | "
+                    f"{_f(s['p_value'], 4)} | {_f(s['bh_q_value'], 4)} | {_f(s['holm_p_value'], 4)} |"
+                )
 
     fluency = report.get("fluency")
     if isinstance(fluency, dict):

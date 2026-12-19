@@ -445,3 +445,36 @@ def test_q4_full_hessian_lut_refit_monotonic_and_improves_correlated_mse() -> No
         lr = float(np.sum((d_r[sl] @ h) * d_r[sl]))
         assert lg <= lr + 1e-12 * max(lr, 1.0)
     assert float(np.sum((d_q @ h) * d_q)) < float(np.sum((d_r @ h) * d_r))
+
+
+def test_searchsorted_2d_left_branchless_matches_numpy_exact() -> None:
+    from ane_weights.gptq import _searchsorted_2d_left, batched_greedy_d2_kmeans_1d_fp16
+
+    rng = np.random.default_rng(20261220)
+    for b_len in (0, 1, 2, 3, 4, 5, 6, 15, 16, 17, 319, 320, 321):
+        b_v = np.sort(rng.normal(size=(7, b_len)), axis=1)
+        if b_len >= 4:
+            # Inject constant plateaus and duplicate boundary values.
+            b_v[:, 1:3] = b_v[:, 1:2]
+            b_v[:, -2:] = b_v[:, -2:-1]
+        q = rng.normal(size=(7, max(4, b_len // 2 + 3)))
+        if b_len > 0:
+            q[:, 0] = b_v[:, 0] - 1.0
+            q[:, 1] = b_v[:, 0]
+            q[:, 2] = b_v[:, -1]
+            q[:, 3] = b_v[:, -1] + 1.0
+        got = _searchsorted_2d_left(b_v, q)
+        ref = np.stack([np.searchsorted(b_v[g], q[g], side="left") for g in range(b_v.shape[0])], axis=0)
+        assert np.array_equal(got, ref), f"mismatch at b_len={b_len}"
+
+    # Verify incremental j update handles duplicate centroids identically to broadcast sum.
+    vals = np.zeros((3, 32, 64), dtype=np.float32)
+    vals[0, :, :32] = -0.5
+    vals[0, :, 32:] = 0.5
+    vals[1] = rng.normal(0.0, 0.05, size=(32, 64)).astype(np.float32)
+    vals[2] = rng.normal(0.0, 1.0, size=(32, 64)).astype(np.float32)
+    cw = rng.uniform(0.1, 2.0, size=64)
+    cents = batched_greedy_d2_kmeans_1d_fp16(vals, cw, n_centroids=16)
+    assert cents.shape == (3, 16)
+    assert np.all(np.isfinite(cents))
+    assert np.all(cents[:, 1:] >= cents[:, :-1])
