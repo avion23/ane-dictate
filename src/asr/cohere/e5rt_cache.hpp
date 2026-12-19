@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <pthread.h>
 #include <sstream>
@@ -46,6 +47,74 @@ static_assert(should_enable_ios_small_bucket(true, true, kIosDualBucketMinAvailB
 static_assert(!should_enable_ios_small_bucket(true, true, kIosDualBucketMinAvailBytes - 1));
 static_assert(!should_enable_ios_small_bucket(true, false, 4ULL << 30));
 static_assert(!should_enable_ios_small_bucket(false, true, 4ULL << 30));
+
+struct E5CacheCounts {
+    size_t e5_bundles = 0;
+    size_t milhash_dirs = 0;
+};
+
+constexpr bool is_coherent_warm_cache(const E5CacheCounts &c, size_t min_entries) noexcept {
+    return c.e5_bundles >= min_entries && c.milhash_dirs >= min_entries && c.e5_bundles >= c.milhash_dirs;
+}
+
+// During a cold t112 load (!large_e5_warm), only load t32 synchronously if t32 itself is already warm
+// (matching warm stamp AND coherent E5 cache covering t112 + t32); otherwise skip t32 on the critical path.
+constexpr bool should_load_ios_small_bucket_on_cold_start(bool load_small_enabled, bool had_small_stamp,
+                                                          const E5CacheCounts &c,
+                                                          size_t min_dual_entries) noexcept {
+    return load_small_enabled && had_small_stamp && is_coherent_warm_cache(c, min_dual_entries);
+}
+
+static_assert(should_load_ios_small_bucket_on_cold_start(true, true, E5CacheCounts{6, 6}, 6));
+static_assert(!should_load_ios_small_bucket_on_cold_start(true, false, E5CacheCounts{6, 6}, 6));
+static_assert(!should_load_ios_small_bucket_on_cold_start(true, true, E5CacheCounts{3, 3}, 6));
+static_assert(!should_load_ios_small_bucket_on_cold_start(false, true, E5CacheCounts{6, 6}, 6));
+
+// During a cold load, overlap vocab + cpu_head + LaneTeam behind the final stage s_{K-1} only when available
+// memory has >= 512 MiB headroom (keeping low-RAM appex workers strictly serialized).
+constexpr bool should_overlap_head_on_cold_final_stage(bool large_e5_warm, size_t stage_count,
+                                                       uint64_t avail_bytes) noexcept {
+    return !large_e5_warm && stage_count > 0 && avail_bytes >= kIosDualBucketMinAvailBytes;
+}
+
+static_assert(should_overlap_head_on_cold_final_stage(false, 3, kIosDualBucketMinAvailBytes));
+static_assert(should_overlap_head_on_cold_final_stage(false, 1, kIosDualBucketMinAvailBytes));
+static_assert(!should_overlap_head_on_cold_final_stage(false, 3, kIosDualBucketMinAvailBytes - 1));
+static_assert(!should_overlap_head_on_cold_final_stage(true, 3, 4ULL << 30));
+static_assert(!should_overlap_head_on_cold_final_stage(false, 0, 4ULL << 30));
+
+// Issues non-blocking kernel read-ahead (Darwin F_RDADVISE) for a single regular file. Fails soft on missing
+// files, directories, special files, or unsupported filesystems.
+inline bool advise_file_readahead(const std::filesystem::path &path) noexcept {
+#if defined(F_RDADVISE)
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    bool ok = false;
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        constexpr uint64_t kMaxChunk = static_cast<uint64_t>(std::numeric_limits<int>::max());
+        struct radvisory ra {};
+        ra.ra_offset = 0;
+        ra.ra_count = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(st.st_size), kMaxChunk));
+        ok = (::fcntl(fd, F_RDADVISE, &ra) == 0);
+    }
+    ::close(fd);
+    return ok;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+inline size_t advise_stage_readahead(const std::filesystem::path &stage_dir) noexcept {
+    size_t advised = 0;
+    if (advise_file_readahead(stage_dir / "model.mil"))
+        ++advised;
+    if (advise_file_readahead(stage_dir / "weights" / "weight.bin"))
+        ++advised;
+    return advised;
+}
 
 constexpr uint64_t fnv1a_64(std::string_view s) noexcept {
     uint64_t h = 14695981039346656037ULL;
@@ -212,15 +281,6 @@ inline std::string read_trimmed_milhash_target(const std::filesystem::path &milh
         --hi;
     const std::string_view sv(buf + lo, hi - lo);
     return is_valid_milhash_token(sv) ? std::string(sv) : std::string{};
-}
-
-struct E5CacheCounts {
-    size_t e5_bundles = 0;
-    size_t milhash_dirs = 0;
-};
-
-constexpr bool is_coherent_warm_cache(const E5CacheCounts &c, size_t min_entries) noexcept {
-    return c.e5_bundles >= min_entries && c.milhash_dirs >= min_entries && c.e5_bundles >= c.milhash_dirs;
 }
 
 constexpr uint64_t kIosParallelWarmMinAvailBytes = 1024ULL << 20;
@@ -830,6 +890,26 @@ constexpr bool did_stage_fall_back_to_cpu(size_t before_e5, size_t after_e5, uin
         return false;
     return before_fp > 0 && loaded_fp > before_fp + kCpuFallbackFootprintDeltaBytes;
 }
+
+// Chain-level CPU fallback check comparing E5 counts once before stage 0 vs after stage K-1 (eliminating
+// redundant per-stage directory walks). Flags fallback if zero .e5 bundles exist, if any single stage jumped
+// > 320 MiB without every stage producing a new .e5 bundle, or if cumulative footprint jumped without any new .e5.
+constexpr bool did_chain_fall_back_to_cpu(size_t initial_e5, size_t final_e5, size_t stage_count, uint64_t initial_fp,
+                                          uint64_t final_fp, bool any_stage_fp_jump) noexcept {
+    if (final_e5 == 0)
+        return true;
+    if (any_stage_fp_jump && (final_e5 < initial_e5 || (final_e5 - initial_e5) < stage_count))
+        return true;
+    return did_stage_fall_back_to_cpu(initial_e5, final_e5, initial_fp, final_fp);
+}
+
+static_assert(did_chain_fall_back_to_cpu(0, 0, 3, 100ULL << 20, 110ULL << 20, false));
+static_assert(did_chain_fall_back_to_cpu(0, 2, 3, 100ULL << 20, 900ULL << 20, true));
+static_assert(!did_chain_fall_back_to_cpu(0, 3, 3, 100ULL << 20, 900ULL << 20, true));
+static_assert(!did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 160ULL << 20, false));
+static_assert(did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 500ULL << 20, false));
+static_assert(!did_chain_fall_back_to_cpu(3, 6, 3, 100ULL << 20, 900ULL << 20, true));
+static_assert(did_chain_fall_back_to_cpu(5, 3, 3, 100ULL << 20, 500ULL << 20, true));
 
 inline uint64_t required_cold_e5_storage_bytes(const std::vector<std::filesystem::path> &stage_paths) {
     namespace fs = std::filesystem;

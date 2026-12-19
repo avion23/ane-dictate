@@ -29,6 +29,12 @@ void inspect_cohere_coreml_plan_async(
 // Fast no-op when the current Mach-O binary UUID + OS build + model stage fingerprint is already warm.
 double prewarm_cohere_e5_cache(const std::string &model_dir, Precision precision);
 
+// Pre-compiles and vaults CoreML ANE E5BundleCache stages for the secondary MultiFunction t32 bucket (0..2.56 s)
+// during idle background time without retaining MLModel objects, slab buffers, vocabulary tables, or
+// cpu_head.safetensors. Fast no-op when not MultiFunction, lacking t32 stages, below 512 MiB iOS headroom, or
+// already coherently warm with a matching warm stamp.
+double prewarm_cohere_small_bucket_e5_cache(const std::string &model_dir, Precision precision);
+
 // Sanitizes E5BundleCache to the bounded oldest-first LRU cap and mirrors all live compiled E5 descriptors +
 // model.milhash indices (including companion ANE models such as SilbaTouchHot) into the non-purgeable iOS e5vault.
 void sync_cohere_e5_cache_vault();
