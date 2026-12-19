@@ -1082,3 +1082,18 @@ def test_checkpoint_export_verify_diff_and_fsm(tmp_path: Path) -> None:
     lg = np.array([1.0, 2.0, -0.5])
     assert kl_divergence_from_logits_f64(lg, lg) == pytest.approx(0.0, abs=1e-15)
     assert kl_divergence_from_logits_f64(lg, lg + np.array([0.0, -1.0, 1.0])) > 0.0
+
+    # Masked (-inf) logits produce exact finite KL with zero NaN and zero RuntimeWarning.
+    import warnings
+
+    lp_mask = np.array([1.0, 2.0, -np.inf])
+    lq_mask = np.array([1.5, 1.0, -np.inf])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert kl_divergence_from_logits_f64(lp_mask, lp_mask) == pytest.approx(0.0, abs=1e-15)
+        kl_m = kl_divergence_from_logits_f64(lp_mask, lq_mask)
+        assert kl_m > 0.0 and np.isfinite(kl_m)
+    assert not caught
+    # Support mismatch (P > 0 where Q == 0) must still fail loudly.
+    with pytest.raises(ValueError, match="Non-finite KL"):
+        kl_divergence_from_logits_f64(np.array([1.0, 2.0, 0.0]), lq_mask)

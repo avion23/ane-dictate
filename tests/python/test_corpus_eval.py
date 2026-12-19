@@ -621,3 +621,89 @@ def test_load_corpus_manifest_preserves_non_eu_language_codes(tmp_path: Path) ->
     items, _ = corpus.load_locked_manifest_items(man_path, verify_sha256=False)
     assert [it["language"] for it in items] == list(non_eu_langs)
     assert [it["lang"] for it in items] == list(non_eu_langs)
+
+
+def test_download_shard_retry_streaming_sha_and_unique_transcribe_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import io
+    import urllib.error
+    import wave
+
+    # 1. download_shard retries transient 503 and short reads, removing .part cleanly.
+    payload = b"PAR1hello-shard"
+    attempts = {"n": 0}
+
+    class _Resp(io.BytesIO):
+        def __init__(self, body: bytes, expected_len: int) -> None:
+            super().__init__(body)
+            self.headers = {"Content-Length": str(expected_len)}
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def _fake_urlopen(_url: str, timeout: float = 0.0) -> _Resp:
+        assert timeout > 0.0
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise urllib.error.HTTPError(_url, 503, "busy", hdrs=None, fp=None)  # type: ignore[arg-type]
+        if attempts["n"] == 2:
+            return _Resp(payload[:4], len(payload))
+        return _Resp(payload, len(payload))
+
+    monkeypatch.setattr(corpus.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(corpus.time, "sleep", lambda _s: None)
+    dst = tmp_path / "shard.parquet"
+    corpus.download_shard("https://example.invalid/shard.parquet", dst)
+    assert attempts["n"] == 3
+    assert dst.read_bytes() == payload
+    assert not dst.with_name(dst.name + ".part").exists()
+
+    # 2. load_locked_manifest_items streams SHA-256 verification via file_digest.
+    wav_a = tmp_path / "dir_a" / "same.wav"
+    wav_b = tmp_path / "dir_b" / "same.wav"
+    for p, val in ((wav_a, b"\x01\x00" * 16), (wav_b, b"\x02\x00" * 16)):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(val)
+    man = tmp_path / "manifest.json"
+    sha_a = hashlib.sha256(wav_a.read_bytes()).hexdigest()
+    sha_b = hashlib.sha256(wav_b.read_bytes()).hexdigest()
+    man.write_text(
+        json.dumps(
+            {
+                "clips": [
+                    {"id": "a", "wav": str(wav_a), "ref": "alpha", "wav_sha256": sha_a},
+                    {"id": "b", "wav": str(wav_b), "ref": "beta", "wav_sha256": sha_b},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    items, _ = corpus.load_locked_manifest_items(man, verify_sha256=True)
+    assert len(items) == 2
+
+    # 3. run_transcribe_cli stages unique index-keyed names so identical basenames never collide.
+    fake_cli = tmp_path / "fake_cli.py"
+    fake_cli.write_text(
+        "#!/opt/homebrew/bin/python3.13\n"
+        "import json, pathlib, sys\n"
+        "out_dir = pathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1])\n"
+        "wavs = [a for a in sys.argv if a.endswith('.wav')]\n"
+        "for w in wavs:\n"
+        "    p = pathlib.Path(w)\n"
+        "    txt = 'alpha' if p.stem == '000000' else 'beta'\n"
+        "    (out_dir / f'{p.stem}.json').write_text(json.dumps({'text': txt}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+    rows, wall_ms = corpus.run_transcribe_cli(str(fake_cli), "m", "cohere-coreml", "q4", items)
+    assert wall_ms >= 0.0
+    assert [r["hyp"] for r in rows] == ["alpha", "beta"]

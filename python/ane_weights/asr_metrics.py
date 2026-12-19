@@ -517,7 +517,7 @@ _ES_TWENTIES = (
 ).split()
 _ES_TENS = ("", "", "veinte", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa")
 _ES_HUNDREDS = (
-    "", "ciento", "doscientos", "trescientos", "cuatroscientos", "quinientos",
+    "", "ciento", "doscientos", "trescientos", "cuatrocientos", "quinientos",
     "seiscientos", "setecientos", "ochocientos", "novecientos",
 )
 _IT_ONES = (
@@ -958,10 +958,21 @@ def is_hesitation_token(
     stem = word.lower()
     if after_digit and stem == "mm":
         return False
-    code = _language_code(language)
+    if language is None:
+        code: str | None = None
+        subcodes: frozenset[str] = frozenset()
+    elif "+" in language:
+        parts = [_language_code(p) for p in language.split("+")]
+        subcodes = frozenset(p for p in parts if p is not None)
+        code = next(iter(subcodes), None)
+    else:
+        code = _language_code(language)
+        subcodes = frozenset({code}) if code is not None else frozenset()
     if stem in _UM_ER:
-        return code not in _UM_ER_WORD_LANGUAGES
-    return stem in _UNIVERSAL_HESITATIONS or stem in _LANGUAGE_HESITATIONS.get(code or "", frozenset())
+        return not bool(subcodes & _UM_ER_WORD_LANGUAGES)
+    return stem in _UNIVERSAL_HESITATIONS or any(
+        stem in _LANGUAGE_HESITATIONS.get(c, frozenset()) for c in subcodes
+    )
 
 
 def _hesitation_counts(text: str, language: str | None) -> Counter[str]:
@@ -1139,11 +1150,13 @@ def paired_wer_bootstrap(
     rng = np.random.default_rng(seed)
     deltas = np.empty(n_boot, dtype=np.float64)
     n = len(clusters)
-    wins = int(np.sum(diff_arr < 0))
-    losses = int(np.sum(diff_arr > 0))
+    utt_wins = int(np.sum(diff_arr < 0))
+    utt_losses = int(np.sum(diff_arr > 0))
     if n < len(refs):
         ref_arr = np.array([ref_arr[pos].sum() for pos in clusters.values()])
         diff_arr = np.array([diff_arr[pos].sum() for pos in clusters.values()])
+    cluster_wins = int(np.sum(diff_arr < 0))
+    cluster_losses = int(np.sum(diff_arr > 0))
     boot_chunk = min(_BOOTSTRAP_CHUNK, 64)
     for start in range(0, n_boot, boot_chunk):
         draw = rng.integers(0, n, size=(min(boot_chunk, n_boot - start), n))
@@ -1162,10 +1175,13 @@ def paired_wer_bootstrap(
         "ci95_high_pct": high,
         "prob_improved": float(np.mean(deltas < 0.0)),
         "statistically_significant_95": n >= 2 and bool(high < 0.0 or low > 0.0),
-        "wins": wins,
-        "losses": losses,
-        "ties": len(refs) - wins - losses,
-        "sign_test_p_value": sign_test_p_value(int(np.sum(diff_arr < 0)), int(np.sum(diff_arr > 0))),
+        "wins": utt_wins,
+        "losses": utt_losses,
+        "ties": len(refs) - utt_wins - utt_losses,
+        "cluster_wins": cluster_wins,
+        "cluster_losses": cluster_losses,
+        "cluster_ties": n - cluster_wins - cluster_losses,
+        "sign_test_p_value": sign_test_p_value(cluster_wins, cluster_losses),
         "one_word_quantum_pct": 100.0 / total_ref,
         "n_boot": n_boot,
         "seed": seed,
@@ -1504,6 +1520,145 @@ def words_with_terminal_punct(text: str, *, lang: str = "en") -> list[tuple[str,
     return out
 
 
+def _align_last_row_packed(ref: Sequence[str], hyp: Sequence[str]) -> list[int]:
+    """Final DP row of bit-packed `(cost, subs, dels, ins)` alignment in `O(len(hyp))` memory."""
+    step_sub = _STEP_SUB
+    step_del = _STEP_DEL
+    step_ins = _STEP_INS
+    prev = [j * step_ins for j in range(len(hyp) + 1)]
+    for i, ref_word in enumerate(ref, 1):
+        cur_val = i * step_del
+        prev_diag = prev[0]
+        prev[0] = cur_val
+        for j, hyp_word in enumerate(hyp, 1):
+            prev_j = prev[j]
+            diag = prev_diag if ref_word == hyp_word else prev_diag + step_sub
+            delete = prev_j + step_del
+            insert = cur_val + step_ins
+            best = diag if diag <= delete else delete
+            if insert < best:
+                best = insert
+            prev[j] = best
+            cur_val = best
+            prev_diag = prev_j
+    return prev
+
+
+def _align_last_row_tuples(
+    ref: Sequence[str], hyp: Sequence[str]
+) -> list[tuple[int, int, int, int]]:
+    """Final DP row of tuple `(cost, subs, dels, ins)` alignment in `O(len(hyp))` memory."""
+    prev = [(j, 0, 0, j) for j in range(len(hyp) + 1)]
+    for i, ref_word in enumerate(ref, 1):
+        cur_val = (i, 0, i, 0)
+        prev_diag = prev[0]
+        prev[0] = cur_val
+        for j, hyp_word in enumerate(hyp, 1):
+            prev_j = prev[j]
+            c, s, d, ins = prev_diag
+            diag = (c, s, d, ins) if ref_word == hyp_word else (c + 1, s + 1, d, ins)
+            c, s, d, ins = prev_j
+            delete = (c + 1, s, d + 1, ins)
+            c, s, d, ins = cur_val
+            insert = (c + 1, s, d, ins + 1)
+            best = diag if diag <= delete else delete
+            if insert < best:
+                best = insert
+            prev[j] = best
+            cur_val = best
+            prev_diag = prev_j
+    return prev
+
+
+_HIRSCHBERG_BASE_CELLS = 16_384
+
+
+def _hirschberg_aligned_pairs(
+    r_off: int,
+    ref: Sequence[str],
+    h_off: int,
+    hyp: Sequence[str],
+    out: list[tuple[int, int]],
+    *,
+    packed: bool,
+) -> None:
+    """Exact linear-space Hirschberg alignment emitting diagonal `(ref_idx, hyp_idx)` pairs."""
+    nr = len(ref)
+    nh = len(hyp)
+    if nr == 0 or nh == 0:
+        return
+    if nr == 1:
+        rw = ref[0]
+        for j in range(nh - 1, -1, -1):
+            if hyp[j] == rw:
+                out.append((r_off, h_off + j))
+                return
+        out.append((r_off, h_off + nh - 1))
+        return
+    if nr * nh <= _HIRSCHBERG_BASE_CELLS:
+        if packed:
+            table_p = _alignment_rows_packed(ref, hyp)
+            step_sub = _STEP_SUB
+            step_del = _STEP_DEL
+            i, j = nr, nh
+            local: list[tuple[int, int]] = []
+            while i > 0 and j > 0:
+                cell = table_p[i][j]
+                same = ref[i - 1] == hyp[j - 1]
+                if table_p[i - 1][j - 1] == (cell if same else cell - step_sub):
+                    local.append((r_off + i - 1, h_off + j - 1))
+                    i -= 1
+                    j -= 1
+                elif table_p[i - 1][j] == cell - step_del:
+                    i -= 1
+                else:
+                    j -= 1
+        else:
+            table = list(_alignment_rows(ref, hyp))
+            i, j = nr, nh
+            local = []
+            while i > 0 and j > 0:
+                cost, subs, dels, ins = table[i][j]
+                same = ref[i - 1] == hyp[j - 1]
+                if table[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
+                    local.append((r_off + i - 1, h_off + j - 1))
+                    i -= 1
+                    j -= 1
+                elif table[i - 1][j] == (cost - 1, subs, dels - 1, ins):
+                    i -= 1
+                else:
+                    j -= 1
+        local.reverse()
+        out.extend(local)
+        return
+
+    mid = nr // 2
+    if packed:
+        fwd = _align_last_row_packed(ref[:mid], hyp)
+        bwd = _align_last_row_packed(ref[mid:][::-1], hyp[::-1])
+        split = 0
+        best_cost = fwd[0] + bwd[nh]
+        for j in range(1, nh + 1):
+            cand = fwd[j] + bwd[nh - j]
+            if cand <= best_cost:
+                best_cost = cand
+                split = j
+    else:
+        fwd_t = _align_last_row_tuples(ref[:mid], hyp)
+        bwd_t = _align_last_row_tuples(ref[mid:][::-1], hyp[::-1])
+        split = 0
+        fa, ba = fwd_t[0], bwd_t[nh]
+        best_t = (fa[0] + ba[0], fa[1] + ba[1], fa[2] + ba[2], fa[3] + ba[3])
+        for j in range(1, nh + 1):
+            fa, ba = fwd_t[j], bwd_t[nh - j]
+            cand_t = (fa[0] + ba[0], fa[1] + ba[1], fa[2] + ba[2], fa[3] + ba[3])
+            if cand_t <= best_t:
+                best_t = cand_t
+                split = j
+    _hirschberg_aligned_pairs(r_off, ref[:mid], h_off, hyp[:split], out, packed=packed)
+    _hirschberg_aligned_pairs(r_off + mid, ref[mid:], h_off + split, hyp[split:], out, packed=packed)
+
+
 def aligned_punct_counts(
     ref_text: str,
     hyp_text: str,
@@ -1516,39 +1671,33 @@ def aligned_punct_counts(
     ref_words = [w for w, _ in ref_wp]
     hyp_words = [w for w, _ in hyp_wp]
 
-    aligned_pairs: list[tuple[int, int]] = []
     n_ref_w = len(ref_words)
     n_hyp_w = len(hyp_words)
-    if n_ref_w + n_hyp_w < _ALIGN_LIMIT:
-        table_p = _alignment_rows_packed(ref_words, hyp_words)
-        step_sub = _STEP_SUB
-        step_del = _STEP_DEL
-        i, j = n_ref_w, n_hyp_w
-        while i > 0 and j > 0:
-            cell = table_p[i][j]
-            same = ref_words[i - 1] == hyp_words[j - 1]
-            if table_p[i - 1][j - 1] == (cell if same else cell - step_sub):
-                aligned_pairs.append((i - 1, j - 1))
-                i -= 1
-                j -= 1
-            elif table_p[i - 1][j] == cell - step_del:
-                i -= 1
-            else:
-                j -= 1
-    else:
-        table = list(_alignment_rows(ref_words, hyp_words))
-        i, j = n_ref_w, n_hyp_w
-        while i > 0 and j > 0:
-            cost, subs, dels, ins = table[i][j]
-            same = ref_words[i - 1] == hyp_words[j - 1]
-            if table[i - 1][j - 1] == (cost - (not same), subs - (not same), dels, ins):
-                aligned_pairs.append((i - 1, j - 1))
-                i -= 1
-                j -= 1
-            elif table[i - 1][j] == (cost - 1, subs, dels - 1, ins):
-                i -= 1
-            else:
-                j -= 1
+    # Strip exact common prefix & suffix (preserves optimal (cost, S, D, I) in O(N) for near-matching transcripts).
+    lo = 0
+    lim = n_ref_w if n_ref_w < n_hyp_w else n_hyp_w
+    while lo < lim and ref_words[lo] == hyp_words[lo]:
+        lo += 1
+    hi_r = n_ref_w
+    hi_h = n_hyp_w
+    while hi_r > lo and hi_h > lo and ref_words[hi_r - 1] == hyp_words[hi_h - 1]:
+        hi_r -= 1
+        hi_h -= 1
+
+    aligned_pairs: list[tuple[int, int]] = [(k, k) for k in range(lo)]
+    mid_r = ref_words[lo:hi_r]
+    mid_h = hyp_words[lo:hi_h]
+    _hirschberg_aligned_pairs(
+        lo,
+        mid_r,
+        lo,
+        mid_h,
+        aligned_pairs,
+        packed=(len(mid_r) + len(mid_h) < _ALIGN_LIMIT),
+    )
+    tail_len = n_ref_w - hi_r
+    for k in range(tail_len):
+        aligned_pairs.append((hi_r + k, hi_h + k))
 
     tp_by_mark: Counter[str] = Counter()
     for ri, hj in aligned_pairs:

@@ -158,28 +158,36 @@ def make_click(rng: np.random.Generator, dur_s: float = 0.015, peak: float = 0.0
 
 
 def apply_snr_noise_dc(rng: np.random.Generator, x: np.ndarray, snr_db: float = 12.0, dc: float = 0.015) -> np.ndarray:
-    sig_rms = float(np.sqrt(np.mean(x**2) + 1e-12))
-    t = np.arange(len(x), dtype=np.float32) / RATE
-    n = 0.85 * pink_noise(rng, len(x)) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t).astype(np.float32)
-    n_rms = float(np.sqrt(np.mean(n**2) + 1e-12))
+    x64 = np.asarray(x, dtype=np.float64)
+    nz = np.flatnonzero(x64 != 0.0)
+    active = x64[int(nz[0]) : int(nz[-1]) + 1] if nz.size else x64
+    sig_rms = float(np.sqrt(np.mean(np.square(active, dtype=np.float64)) + 1e-12)) if active.size else 0.0
+    t = np.arange(len(x64), dtype=np.float64) / RATE
+    n = 0.85 * pink_noise(rng, len(x64)).astype(np.float64) + 0.15 * np.sin(2.0 * math.pi * 60.0 * t)
+    n_rms = float(np.sqrt(np.mean(np.square(n, dtype=np.float64)) + 1e-12))
     target_n_rms = sig_rms / (10.0 ** (snr_db / 20.0))
-    y = x + n * (target_n_rms / n_rms) + dc
-    return np.clip(y, -0.98, 0.98).astype(np.float32)
+    y = x64 + n * (target_n_rms / n_rms) + float(dc)
+    peak = float(np.max(np.abs(y))) if y.size else 0.0
+    return (y * min(1.0, 0.98 / peak)).astype(np.float32) if peak > 0.0 else y.astype(np.float32)
 
 
 def apply_reverb(rng: np.random.Generator, x: np.ndarray, rt60: float = 0.45) -> np.ndarray:
+    x64 = np.asarray(x, dtype=np.float64)
     n_ir = int(rt60 * RATE)
-    t = np.arange(n_ir, dtype=np.float32) / RATE
-    ir = np.zeros(n_ir, dtype=np.float32)
+    t = np.arange(n_ir, dtype=np.float64) / RATE
+    ir = np.zeros(n_ir, dtype=np.float64)
     ir[0] = 1.0
     for delay_ms, amp in ((11, 0.35), (23, 0.24), (37, 0.16), (53, 0.11)):
         ir[int(delay_ms * RATE / 1000)] += amp
-    decay = np.exp(-6.9078 * t / rt60).astype(np.float32)
+    decay = np.exp(-6.9078 * t / rt60)
     tail_idx = int(0.02 * RATE)
-    ir[tail_idx:] += 0.14 * rng.standard_normal(n_ir - tail_idx).astype(np.float32) * decay[tail_idx:]
-    y = fftconvolve(x, ir, mode="full")[: len(x)].astype(np.float32)
-    y *= float(np.sqrt(np.mean(x**2) + 1e-12) / np.sqrt(np.mean(y**2) + 1e-12))
-    return np.clip(y, -0.98, 0.98).astype(np.float32)
+    ir[tail_idx:] += 0.14 * rng.standard_normal(n_ir - tail_idx) * decay[tail_idx:]
+    y = fftconvolve(x64, ir, mode="full")[: len(x64)]
+    in_rms = float(np.sqrt(np.mean(np.square(x64, dtype=np.float64)) + 1e-12)) if x64.size else 0.0
+    out_rms = float(np.sqrt(np.mean(np.square(y, dtype=np.float64)) + 1e-12)) if y.size else 1.0
+    y = y * (in_rms / out_rms)
+    peak = float(np.max(np.abs(y))) if y.size else 0.0
+    return (y * min(1.0, 0.98 / peak)).astype(np.float32) if peak > 0.0 else y.astype(np.float32)
 
 
 def snr_category(snr_db: float) -> str:

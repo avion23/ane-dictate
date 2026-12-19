@@ -1348,6 +1348,13 @@ def test_cohere_pipeline_gptq_w4_fail_fast_and_forwarding(
             "--no-gptq-actorder",
             "--gptq-skip-rtn-diag",
             "--no-gptq-multi-condition",
+            "--no-gptq-oas-shrink",
+            "--no-gptq-jlens",
+            "--no-gptq-split-qkv",
+            "--gptq-wk-obc",
+            "--gptq-wk-use-col-weights",
+            "--gptq-gptaq-alpha",
+            "0.25",
         ]
     )
     assert rc == 0
@@ -1361,6 +1368,13 @@ def test_cohere_pipeline_gptq_w4_fail_fast_and_forwarding(
     assert captured_kwargs["gptq_actorder"] is False
     assert captured_kwargs["gptq_compute_rtn_baseline"] is False
     assert captured_kwargs["gptq_multi_condition"] is False
+    assert captured_kwargs["gptq_oas_shrink"] is False
+    assert captured_kwargs["gptq_jlens"] is False
+    assert captured_kwargs["gptq_split_qkv_fisher"] is False
+    assert captured_kwargs["gptq_wk_obc"] is True
+    assert captured_kwargs["gptq_wk_use_col_weights"] is True
+    assert captured_kwargs["gptq_gptaq_alpha"] == pytest.approx(0.25)
+    assert not list(out_bundle.glob(".*.tmp"))
 
 
 def _make_minimal_cohere_checkpoint_dir(root: Path, *, filename: str, metadata: dict[str, str] | None = None) -> Path:

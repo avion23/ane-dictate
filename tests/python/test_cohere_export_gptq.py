@@ -1090,3 +1090,18 @@ def test_split_softmax_fisher_qkv_full_hessian_lut_and_gptaq() -> None:
         assert w_q.dtype == np.float16 and np.all(np.isfinite(w_q))
         assert exp._is_pre_palettized_q4(w_q, group_size=32, n_centroids=16), op_k
     assert len(val_clips) == 2
+
+    # 3. Verify skipped hess_k when wk_obc=False, wk_use_col_weights=False, compute_rtn_baseline=False.
+    _, _, rep_skip_k = exp.run_sequential_cohere_gptq_w4(
+        weights,
+        cfg,
+        initial_hidden_states=cal_clips,
+        q4_plan={},
+        compute_rtn_baseline=False,
+        wk_obc=False,
+        wk_use_col_weights=False,
+        jlens_weighting=True,
+        split_qkv_fisher=True,
+    )
+    assert rep_skip_k["ops"]["l0_qkv"]["wk_hessian_skipped"] is True
+    assert np.isfinite(rep_skip_k["ops"]["l0_qkv"]["mse_gptq"])

@@ -111,13 +111,15 @@ def test_llm_extract_vocab_backends_and_auto_fallback(tmp_path: Path) -> None:
     assert heur["replacements"]["cast relics"] == "Kestrelix"
     assert "Parakeet" in heur["hotwords"]
 
-    # 2. Explicit claude backend via executable script verifying flags
+    # 2. Explicit claude backend via executable script verifying flags and stdin prompt delivery
     args_log = tmp_path / "claude_args.json"
+    stdin_log = tmp_path / "claude_stdin.txt"
     fake_claude = tmp_path / "claude"
     fake_claude.write_text(
         "#!/usr/bin/env python3\n"
         "import json, sys\n"
         f"open({str(args_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        f"open({str(stdin_log)!r}, 'w').write(sys.stdin.read())\n"
         "print('```json\\n{\"hotwords\": [\"Parakeet\", \"Kestrelix\"], "
         "\"replacements\": {\"cast relics\": \"Kestrelix\"}}\\n```')\n",
         encoding="utf-8",
@@ -126,7 +128,9 @@ def test_llm_extract_vocab_backends_and_auto_fallback(tmp_path: Path) -> None:
 
     res_claude = vl.llm_extract_vocab(records, backend="claude", claude_bin=str(fake_claude))
     invoked_args = json.loads(args_log.read_text(encoding="utf-8"))
-    assert invoked_args[:3] == ["-p", "--settings", '{"env":{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"1"}}']
+    assert invoked_args == ["-p", "--settings", '{"env":{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"1"}}']
+    assert "Kestrelix uses Parakeet" in stdin_log.read_text(encoding="utf-8")
+    assert res_claude["backend_used"] == "claude"
     assert res_claude["hotwords"] == ["Parakeet", "Kestrelix"]
     assert res_claude["replacements"] == {"cast relics": "Kestrelix"}
 
@@ -191,6 +195,7 @@ def test_llm_extract_vocab_backends_and_auto_fallback(tmp_path: Path) -> None:
         claude_bin=str(tmp_path / "missing_claude"),
         ollama_url=unreachable,
     )
+    assert auto_fallback["backend_used"] == "heuristic"
     assert auto_fallback["replacements"]["cast relics"] == "Kestrelix"
     assert "Parakeet" in auto_fallback["hotwords"]
 

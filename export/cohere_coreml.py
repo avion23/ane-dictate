@@ -375,6 +375,14 @@ class StreamingHessian:
             raise ValueError("StreamingHessian accumulated zero tokens")
         return float((self._w_sum * self._w_sum) / max(self._cluster_w2_sum, 1e-300))
 
+    def mean(self) -> np.ndarray:
+        if self.n_tokens == 0 or self._w_sum <= 0.0:
+            raise ValueError("StreamingHessian accumulated zero tokens")
+        mu = self._mean.copy()
+        if not np.all(np.isfinite(mu)):
+            raise ValueError("StreamingHessian mean contains non-finite entries")
+        return mu
+
     def covariance(self) -> np.ndarray:
         if self.n_tokens == 0 or self._w_sum <= 0.0:
             raise ValueError("StreamingHessian accumulated zero tokens")
@@ -787,7 +795,9 @@ def fit_cohere_encoder_jlens_sensitivity(
         )
         full_ids = prompt_ids + list(gen_ids)
         utterances.append((enc_tr.enc_bridged, full_ids, prompt_len))
-        traces_and_enc.append((dec_tr, enc_tr.enc_bridged, enc_tr.enc_out))
+        if enc_tr.enc_pre_norm is None:
+            raise RuntimeError("CohereReferenceModel.encode did not populate enc_pre_norm")
+        traces_and_enc.append((dec_tr, enc_tr.enc_bridged, enc_tr.enc_out, enc_tr.enc_pre_norm))
 
     if not utterances:
         raise ValueError("No valid calibration clips available for JacobianLens sketch")
@@ -816,7 +826,7 @@ def fit_cohere_encoder_jlens_sensitivity(
 
     chan_sq_acc = np.zeros(d_enc, dtype=np.float64)
     total_enc_frames = 0
-    for dec_tr, enc_bridged, enc_out in traces_and_enc:
+    for dec_tr, enc_bridged, enc_out, enc_pre_norm in traces_and_enc:
         h_final = np.asarray(dec_tr.hidden_states[-1], dtype=np.float64)
         t_dec = h_final.shape[0]
         lo = prompt_len if t_dec > prompt_len else max(0, t_dec - 1)
@@ -833,8 +843,7 @@ def fit_cohere_encoder_jlens_sensitivity(
             accumulate_fp64=True,
         )
         grad_enc_out = np.asarray(grad_enc_bridged, dtype=np.float64) @ w_bridge
-        enc_pre_proxy = np.asarray(enc_out, dtype=np.float64) / np.maximum(np.abs(w_enc_norm), 1e-3)[None, :]
-        grad_h_enc = rmsnorm_vjp(enc_pre_proxy, w_enc_norm, grad_enc_out, eps)
+        grad_h_enc = rmsnorm_vjp(np.asarray(enc_pre_norm, dtype=np.float64), w_enc_norm, grad_enc_out, eps)
         chan_sq_acc += np.sum(grad_h_enc * grad_h_enc, axis=(0, 1)) / float(n_probes)
         total_enc_frames += int(enc_out.shape[0])
 
@@ -902,9 +911,12 @@ def _apply_gptaq_teacher_shift(
 
     if alpha <= 0.0:
         return w_base
-    sm, mu = hess_acc.moments()
+    cov_raw = hess_acc.covariance()
+    mu = hess_acc.mean()
     n_eff = hess_acc.kish_n_eff()
-    s_reg = oas_uncentered_moment(sm, mu, n_eff, iso_mix=1.0, min_shrink=0.08, max_shrink=0.25, base_ridge=0.05)
+    s_reg = oas_uncentered_moment(
+        cov_raw, mu, n_eff, covariance=cov_raw, iso_mix=1.0, min_shrink=0.08, max_shrink=0.25, base_ridge=0.05
+    )
     tr_mean = max(float(np.trace(s_reg)) / float(s_reg.shape[0]), 1e-12)
     s_reg = s_reg + (0.10 * tr_mean) * np.eye(s_reg.shape[0], dtype=np.float64)
     c_fac = cho_factor(s_reg, lower=True, check_finite=False)
@@ -1074,15 +1086,17 @@ def run_sequential_cohere_gptq_w4(
     ) -> tuple[np.ndarray, float, float, np.ndarray]:
         n_eff = hess_acc.kish_n_eff()
         use_oas = bool(oas_shrink) and not (mode is GptqMomentMode.CENTERED and has_bias)
+        cov_raw = hess_acc.covariance()
+        mu = hess_acc.mean()
         if mode is GptqMomentMode.CENTERED and has_bias:
-            cov_raw = hess_acc.covariance()
-            _, mu = hess_acc.moments()
             moment = centered_covariance(cov_raw, np.zeros_like(mu))
             mu_for_oas: np.ndarray | None = None
+            cov_for_oas: np.ndarray | None = None
         else:
-            second_moment, mu = hess_acc.moments()
-            moment = 0.5 * (second_moment + second_moment.T)
+            sm = cov_raw + np.outer(mu, mu)
+            moment = 0.5 * (sm + sm.T)
             mu_for_oas = mu
+            cov_for_oas = cov_raw
 
         eff_rw = row_weights if jlens_weighting else None
         w_q, mse_gptq, mse_rtn = solve_moment_gptq_w4(
@@ -1095,6 +1109,7 @@ def run_sequential_cohere_gptq_w4(
             actorder=actorder,
             compute_rtn_baseline=compute_rtn_baseline,
             mean=mu_for_oas,
+            covariance=cov_for_oas,
             n_eff=n_eff,
             oas_shrink=use_oas,
             row_weights=eff_rw,
@@ -1334,11 +1349,12 @@ def run_sequential_cohere_gptq_w4(
             and split_qkv_fisher
             and (cfg.enc_hidden % group_rows == 0)
         ):
+            need_hess_k = bool(wk_obc or wk_use_col_weights or compute_rtn_baseline)
             wq_list: list[np.ndarray] = []
             wk_list: list[np.ndarray] = []
             wv_list: list[np.ndarray] = []
             hess_q = StreamingHessian(cfg.enc_hidden)
-            hess_k = StreamingHessian(cfg.enc_hidden)
+            hess_k = StreamingHessian(cfg.enc_hidden) if need_hess_k else None
             hess_v = StreamingHessian(cfg.enc_hidden)
             q_head_curv = np.zeros(cfg.enc_heads, dtype=np.float64)
             k_head_curv = np.zeros(cfg.enc_heads, dtype=np.float64)
@@ -1353,7 +1369,6 @@ def run_sequential_cohere_gptq_w4(
                 q_pre = (na64 @ wq64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
                 k_pre = (na64 @ wk64.T).reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
                 ms_q = np.mean(q_pre * q_pre, axis=-1) + eps_f16  # [T, H]
-                ms_k = np.mean(k_pre * k_pre, axis=-1) + eps_f16  # [T, H]
 
                 qh = _ane_rope_f16(
                     cohere_ane_rmsnorm(q_pre.transpose(1, 0, 2), q_norm_w, eps_f16=eps_f16, guarded=False), t_len
@@ -1377,17 +1392,19 @@ def run_sequential_cohere_gptq_w4(
                 q_head_curv += np.sum(fq_th, axis=0) * float(cw)
                 w_q_tot += float(t_len) * float(cw)
 
-                qn2 = np.mean(qh * qh, axis=-1)  # [H, T]
-                p_var = probs * (1.0 - probs)  # [H, T, T]
-                q_sens = qn2 * psi[None, :]  # [H, T]
-                sk_hu = (q_sens[:, None, :] @ p_var)[:, 0, :]  # [H, T] BLAS GEMV instead of einsum
-                fk_uh = np.maximum(sk_hu.T, 1e-6) / ms_k  # [T, H]
-                fk_raw = np.mean(fk_uh, axis=-1)
-                fk_med = max(float(np.median(fk_raw)), 1e-12)
-                wk_frames = float(cw) * np.clip(fk_raw / fk_med, 1e-4, 8.0)
-                wk_list.append(wk_frames)
-                k_head_curv += np.sum(fk_uh, axis=0) * float(cw)
-                w_k_tot += float(t_len) * float(cw)
+                if hess_k is not None:
+                    ms_k = np.mean(k_pre * k_pre, axis=-1) + eps_f16  # [T, H]
+                    qn2 = np.mean(qh * qh, axis=-1)  # [H, T]
+                    p_var = probs * (1.0 - probs)  # [H, T, T]
+                    q_sens = qn2 * psi[None, :]  # [H, T]
+                    sk_hu = (q_sens[:, None, :] @ p_var)[:, 0, :]  # [H, T] BLAS GEMV instead of einsum
+                    fk_uh = np.maximum(sk_hu.T, 1e-6) / ms_k  # [T, H]
+                    fk_raw = np.mean(fk_uh, axis=-1)
+                    fk_med = max(float(np.median(fk_raw)), 1e-12)
+                    wk_frames = float(cw) * np.clip(fk_raw / fk_med, 1e-4, 8.0)
+                    wk_list.append(wk_frames)
+                    k_head_curv += np.sum(fk_uh, axis=0) * float(cw)
+                    w_k_tot += float(t_len) * float(cw)
 
                 p_sq = probs * probs
                 fv_hu = np.sum(psi[None, :, None] * p_sq, axis=1)  # [H, T]
@@ -1397,7 +1414,8 @@ def run_sequential_cohere_gptq_w4(
                 wv_list.append(wv_frames)
 
             hess_q.update_batch(na_clips, wq_list)
-            hess_k.update_batch(na_clips, wk_list)
+            if hess_k is not None:
+                hess_k.update_batch(na_clips, wk_list)
             hess_v.update_batch(na_clips, wv_list)
 
             qn_abs = np.abs(q_norm_w.astype(np.float64))
@@ -1405,8 +1423,12 @@ def run_sequential_cohere_gptq_w4(
             rw_q = _normalize_bounded_row_weights(
                 (np.sqrt(q_head_curv / max(w_q_tot, 1e-12))[:, None] * qn_abs[None, :]).reshape(cfg.enc_hidden)
             )
-            rw_k = _normalize_bounded_row_weights(
-                (np.sqrt(k_head_curv / max(w_k_tot, 1e-12))[:, None] * kn_abs[None, :]).reshape(cfg.enc_hidden)
+            rw_k = (
+                _normalize_bounded_row_weights(
+                    (np.sqrt(k_head_curv / max(w_k_tot, 1e-12))[:, None] * kn_abs[None, :]).reshape(cfg.enc_hidden)
+                )
+                if hess_k is not None
+                else None
             )
             rw_v = _normalize_bounded_row_weights(
                 np.sqrt(np.sum((res_chan_w[:, None] ** 2) * (ao_w.astype(np.float64) ** 2), axis=0))
@@ -1416,17 +1438,21 @@ def run_sequential_cohere_gptq_w4(
                 f"{op_qkv}.q", wq_lifted, hess_q, has_bias=False, row_weights=rw_q
             )
             if wk_obc:
+                assert hess_k is not None
                 wk_q, mse_gk, mse_rk, _ = _solve_w4_matrix(
                     f"{op_qkv}.k", wk_lifted, hess_k, has_bias=False, row_weights=rw_k
                 )
             else:
                 from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
 
-                sm_k, _ = hess_k.moments()
-                sm_k = 0.5 * (sm_k + sm_k.T)
+                sm_k: np.ndarray | None = None
+                if hess_k is not None:
+                    sm_k, _ = hess_k.moments()
+                    sm_k = 0.5 * (sm_k + sm_k.T)
                 wk64_mat = wk_lifted.astype(np.float64)
                 n_grp_k = cfg.enc_hidden // group_rows
                 if wk_use_col_weights:
+                    assert sm_k is not None and rw_k is not None
                     dk_diag = np.maximum(np.diag(sm_k), 0.0)
                     dk_max = float(np.max(dk_diag)) if dk_diag.size else 0.0
                     cw_k = np.maximum(dk_diag / dk_max, 1e-12) if dk_max > 0.0 else np.ones(cfg.enc_hidden)
@@ -1442,9 +1468,13 @@ def run_sequential_cohere_gptq_w4(
                 )
                 wk_q64 = _quantize_groups_to_sorted_lut(wk64_mat, c_wk, group_rows)
                 wk_q = wk_q64.astype(np.float16).astype(np.float32)
-                diff_gk = wk64_mat - wk_q.astype(np.float64)
-                mse_gk = float(max(0.0, np.sum((diff_gk @ sm_k) * diff_gk) / float(cfg.enc_hidden)))
+                if sm_k is not None:
+                    diff_gk = wk64_mat - wk_q.astype(np.float64)
+                    mse_gk = float(max(0.0, np.sum((diff_gk @ sm_k) * diff_gk) / float(cfg.enc_hidden)))
+                else:
+                    mse_gk = float("nan")
                 if compute_rtn_baseline:
+                    assert sm_k is not None
                     c_rk = batched_greedy_d2_kmeans_1d_fp16(
                         wk64_mat.reshape(n_grp_k, group_rows, cfg.enc_hidden),
                         np.ones(cfg.enc_hidden, dtype=np.float64),
@@ -1463,12 +1493,19 @@ def run_sequential_cohere_gptq_w4(
             w_qkv_f16 = np.ascontiguousarray(_checked_f16(w_qkv_raw, f"{op_qkv}.weight"))
             override_linear_ops[op_qkv] = w_qkv_f16
             w_qkv_q = w_qkv_f16.astype(np.float32)
-            mse_gptq_avg = float((mse_gq + mse_gk + mse_gv) / 3.0)
+            if hess_k is not None:
+                mse_gptq_avg = float((mse_gq + mse_gk + mse_gv) / 3.0)
+                min_kish = float(min(hess_q.kish_n_eff(), hess_k.kish_n_eff(), hess_v.kish_n_eff()))
+            else:
+                mse_gptq_avg = float((mse_gq + mse_gv) / 2.0)
+                min_kish = float(min(hess_q.kish_n_eff(), hess_v.kish_n_eff()))
             op_rep_qkv: dict[str, float | int] = {
                 "mse_gptq": mse_gptq_avg,
                 "tokens": int(hess_q.n_tokens),
-                "kish_n_eff": round(float(min(hess_q.kish_n_eff(), hess_k.kish_n_eff(), hess_v.kish_n_eff())), 2),
+                "kish_n_eff": round(min_kish, 2),
             }
+            if hess_k is None:
+                op_rep_qkv["wk_hessian_skipped"] = True
             if compute_rtn_baseline:
                 mse_rtn_avg = float((mse_rq + mse_rk + mse_rv) / 3.0)
                 op_rep_qkv["mse_rtn"] = mse_rtn_avg
@@ -2981,7 +3018,7 @@ def export_cohere_bundle(
     calib_dir: Path | None = None,
     calib_clips: Sequence[Path] | None = None,
     gptq_damp_rel: float = 1e-2,
-    gptq_block_cols: int = 128,
+    gptq_block_cols: int = 64,
     gptq_max_frames_per_clip: int = 112,
     gptq_actorder: bool = True,
     gptq_moment_mode: GptqMomentMode = GptqMomentMode.UNCENTERED,
@@ -3480,8 +3517,28 @@ def main() -> None:
     ap.add_argument(
         "--gptq-block-cols",
         type=int,
-        default=128,
+        default=64,
         help="Column block size for --gptq-w4 Cholesky error compensation",
+    )
+    ap.add_argument(
+        "--no-gptq-oas-shrink",
+        action="store_true",
+        help="Disable Centered-OAS covariance shrinkage in --gptq-w4",
+    )
+    ap.add_argument(
+        "--no-gptq-jlens",
+        action="store_true",
+        help="Disable J-Lens Fisher row/frame weighting in --gptq-w4",
+    )
+    ap.add_argument(
+        "--gptq-wk-obc",
+        action="store_true",
+        help="Run full OBC Cholesky compensation on K projection in split QKV --gptq-w4",
+    )
+    ap.add_argument(
+        "--gptq-wk-use-col-weights",
+        action="store_true",
+        help="Weight K-projection LUT clustering by Hessian diagonal in split QKV --gptq-w4",
     )
     ap.add_argument(
         "--no-gptq-split-qkv",
@@ -3589,7 +3646,11 @@ def main() -> None:
         gptq_bias_correction=args.gptq_bias_correction,
         gptq_compute_rtn_baseline=not args.gptq_skip_rtn_diag,
         gptq_multi_condition=not args.no_gptq_multi_condition,
+        gptq_oas_shrink=not args.no_gptq_oas_shrink,
+        gptq_jlens=not args.no_gptq_jlens,
         gptq_split_qkv_fisher=not args.no_gptq_split_qkv,
+        gptq_wk_obc=args.gptq_wk_obc,
+        gptq_wk_use_col_weights=args.gptq_wk_use_col_weights,
         gptq_gptaq_alpha=args.gptq_gptaq_alpha,
         decoder_q4=args.decoder_q4,
         multifunction=args.multifunction,

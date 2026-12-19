@@ -488,6 +488,7 @@ class EncoderTrace:
     ctc_tokens: tuple[tuple[int, int, str, float], ...]
     boundary_probs: np.ndarray | None
     layer_rms: np.ndarray
+    enc_pre_norm: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -1008,6 +1009,7 @@ class CohereReferenceModel:
             ctc_tokens=ctc_tokens,
             boundary_probs=boundary_probs,
             layer_rms=layer_rms.astype(dt),
+            enc_pre_norm=h,
         )
 
     def _decoder_spec(self) -> DecoderSpec:

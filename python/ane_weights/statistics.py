@@ -211,6 +211,14 @@ def _bca_quantile_probs(z0: float, acc: float, alpha: float, n_boot: int) -> tup
     )
 
 
+def _row_sums_exact(arr_i: np.ndarray, v_idx: np.ndarray, *, safe_int64: bool) -> np.ndarray:
+    """Computes row sums over `arr_i[v_idx]` without int64 wraparound when `u_cnt * max|arr_i|` exceeds 2^62."""
+    if safe_int64:
+        return np.sum(arr_i[v_idx], axis=1)
+    py_vals = arr_i.tolist()
+    return np.array([sum(py_vals[k] for k in row) for row in v_idx.tolist()], dtype=object)
+
+
 def _exact_int_tie_counts_same_den(
     s_diff: np.ndarray,
     s_den: np.ndarray,
@@ -221,14 +229,15 @@ def _exact_int_tie_counts_same_den(
     """Counts exact `<` and `==` bootstrap draws against observed `scale * obs_diff / obs_den` via cross-products."""
     if scale == 0.0:
         return 0, int(s_diff.size)
-    max_d = int(np.max(np.abs(s_diff))) if s_diff.size else 0
-    max_n = int(np.max(s_den)) if s_den.size else 0
-    if max(max_d, 1) * max(obs_den, 1) < (1 << 61) and max(abs(obs_diff), 1) * max(max_n, 1) < (1 << 61):
-        lhs = s_diff.astype(np.int64) * np.int64(obs_den)
-        rhs = np.int64(obs_diff) * s_den.astype(np.int64)
-        eq = int(np.sum(lhs == rhs))
-        lt = int(np.sum(lhs < rhs if scale > 0.0 else lhs > rhs))
-        return lt, eq
+    if s_diff.dtype != object and s_den.dtype != object:
+        max_d = int(np.max(np.abs(s_diff))) if s_diff.size else 0
+        max_n = int(np.max(s_den)) if s_den.size else 0
+        if max(max_d, 1) * max(obs_den, 1) < (1 << 61) and max(abs(obs_diff), 1) * max(max_n, 1) < (1 << 61):
+            lhs = s_diff.astype(np.int64) * np.int64(obs_den)
+            rhs = np.int64(obs_diff) * s_den.astype(np.int64)
+            eq = int(np.sum(lhs == rhs))
+            lt = int(np.sum(lhs < rhs if scale > 0.0 else lhs > rhs))
+            return lt, eq
     lt = 0
     eq = 0
     pos_scale = scale > 0.0
@@ -393,8 +402,29 @@ def paired_ratio_bootstrap(
         obs_da_i = int(sum(int(v) for v in da_i))
         obs_nb_i = int(sum(int(v) for v in nb_i))
         obs_db_i = int(sum(int(v) for v in db_i))
-        diff_i = nb_i - na_i
-        int_counts = (na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, diff_i)
+        # Guard int64 addition/summation BEFORE `nb_i - na_i` and `np.sum(arr[v_idx], axis=1)`.
+        max_na = int(np.max(np.abs(na_i))) if na_i.size else 0
+        max_da = int(np.max(np.abs(da_i))) if da_i.size else 0
+        max_nb = int(np.max(np.abs(nb_i))) if nb_i.size else 0
+        max_db = int(np.max(np.abs(db_i))) if db_i.size else 0
+        safe_diff_sub = (max_na + max_nb) < (1 << 62)
+        diff_i = (nb_i - na_i) if safe_diff_sub else np.array(
+            [int(b) - int(a) for a, b in zip(na_i.tolist(), nb_i.tolist(), strict=True)],
+            dtype=object,
+        )
+        max_diff = (
+            int(np.max(np.abs(diff_i)))
+            if (safe_diff_sub and diff_i.size)
+            else max((abs(int(v)) for v in diff_i.tolist()), default=0)
+        )
+        safe_sums = {
+            "diff": safe_diff_sub and (u_cnt * max_diff < (1 << 62)),
+            "na": u_cnt * max_na < (1 << 62),
+            "da": u_cnt * max_da < (1 << 62),
+            "nb": u_cnt * max_nb < (1 << 62),
+            "db": u_cnt * max_db < (1 << 62),
+        }
+        int_counts = (na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, diff_i, safe_sums)
 
     sym_tol = 1e-12 * max(abs(est_a) + abs(est_b), abs(delta_hat), 0.0)
     rng = np.random.default_rng(seed)
@@ -416,10 +446,10 @@ def paired_ratio_bootstrap(
                 chunk_d = scale * (s_diff / s_dv)
                 deltas_list.append(chunk_d)
                 if int_counts is not None:
-                    _, da_i, _, _, obs_na_i, obs_da_i, obs_nb_i, _, diff_i = int_counts
+                    _, da_i, _, _, obs_na_i, obs_da_i, obs_nb_i, _, diff_i, safe_sums = int_counts
                     obs_diff_i = obs_nb_i - obs_na_i
-                    s_d_i = np.sum(diff_i[v_idx], axis=1)
-                    s_n_i = np.sum(da_i[v_idx], axis=1)
+                    s_d_i = _row_sums_exact(diff_i, v_idx, safe_int64=safe_sums["diff"])
+                    s_n_i = _row_sums_exact(da_i, v_idx, safe_int64=safe_sums["da"])
                     lt_c, eq_c = _exact_int_tie_counts_same_den(s_d_i, s_n_i, obs_diff_i, obs_da_i, scale)
                 elif sym_tol == 0.0:
                     lt_c = int(np.sum(chunk_d < delta_hat))
@@ -440,12 +470,12 @@ def paired_ratio_bootstrap(
                 chunk_d = scale * (s_nb / s_dbv - s_na / s_dav)
                 deltas_list.append(chunk_d)
                 if int_counts is not None:
-                    na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, _ = int_counts
+                    na_i, da_i, nb_i, db_i, obs_na_i, obs_da_i, obs_nb_i, obs_db_i, _, safe_sums = int_counts
                     lt_c, eq_c = _exact_int_tie_counts_diff_den(
-                        np.sum(na_i[v_idx], axis=1),
-                        np.sum(da_i[v_idx], axis=1),
-                        np.sum(nb_i[v_idx], axis=1),
-                        np.sum(db_i[v_idx], axis=1),
+                        _row_sums_exact(na_i, v_idx, safe_int64=safe_sums["na"]),
+                        _row_sums_exact(da_i, v_idx, safe_int64=safe_sums["da"]),
+                        _row_sums_exact(nb_i, v_idx, safe_int64=safe_sums["nb"]),
+                        _row_sums_exact(db_i, v_idx, safe_int64=safe_sums["db"]),
                         obs_na_i,
                         obs_da_i,
                         obs_nb_i,
@@ -1003,12 +1033,15 @@ def calibration_diagnostics(
     *,
     target_risk: float = 0.02,
     confidence_level: float = 0.95,
+    ucb_cap: float | None = None,
 ) -> dict[str, Any]:
     """Proper scoring rules (ECE, MCE, Brier, NLL) + tie-unbiased AURC and exact-boundary fast_confidence tau*."""
     if len(confidences) != len(correct):
         raise ValueError(f"{len(confidences)} confidences for {len(correct)} correctness flags")
     if not 0 <= target_risk <= 1 or not 0 < confidence_level < 1:
         raise ValueError("target_risk must be in [0, 1] and confidence_level in (0, 1)")
+    if ucb_cap is not None and (not math.isfinite(ucb_cap) or not 0.0 <= ucb_cap <= 1.0):
+        raise ValueError(f"ucb_cap must be finite and in [0, 1], got {ucb_cap!r}")
     flags = _binary_flags(correct, "correct")
     pairs = [(float(c), ok) for c, ok in zip(confidences, flags, strict=True) if c is not None]
     if not pairs:
@@ -1063,7 +1096,7 @@ def calibration_diagnostics(
     oracle_aurc = float(np.mean(np.cumsum(oracle_errors) / ks))
     e_aurc = float(max(0.0, aurc - oracle_aurc))
 
-    ucb_cap = max(2.0 * target_risk, 0.05)
+    eff_ucb_cap = min(1.0, 2.0 * target_risk) if ucb_cap is None else float(ucb_cap)
     alpha_cp = 1.0 - confidence_level
     best_tau: float | None = None
     best_cov = 0.0
@@ -1082,7 +1115,7 @@ def calibration_diagnostics(
             ucb = 1.0
         else:
             ucb = float(beta_dist.ppf(1.0 - alpha_cp, err_k + 1, k - err_k))
-        if ucb <= ucb_cap:
+        if ucb <= eff_ucb_cap:
             best_tau = float(sorted_confs[k - 1])
             best_cov = 100.0 * k / float(n_words)
             best_emp_risk = emp_r
@@ -1101,6 +1134,7 @@ def calibration_diagnostics(
         "oracle_aurc": round(oracle_aurc, 5),
         "e_aurc": round(e_aurc, 5),
         "target_risk": target_risk,
+        "ucb_cap": eff_ucb_cap,
         "recommended_fast_confidence": best_tau,
         "fast_commit_coverage_pct": round(best_cov, 2) if best_tau is not None else 0.0,
         "fast_commit_empirical_risk": round(best_emp_risk, 5) if best_emp_risk is not None else None,

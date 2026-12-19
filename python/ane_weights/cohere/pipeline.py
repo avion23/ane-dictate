@@ -1504,7 +1504,7 @@ def _parse_tokenizer_control_ids(model_dir: Path, cfg: CohereConfig) -> tuple[li
 
 
 def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
-    """Keeps `bundle_manifest.json` 100% complete after writing post-export reports inside `bundle_dir`."""
+    """Atomically updates `bundle_manifest.json` after writing post-export reports inside `bundle_dir`."""
     manifest_path = bundle_dir / "bundle_manifest.json"
     if not manifest_path.is_file():
         return
@@ -1516,7 +1516,26 @@ def _record_file_in_bundle_manifest(bundle_dir: Path, file_path: Path) -> None:
     digest = sha256_file(file_path)
     files[rel] = {"bytes": file_path.stat().st_size, "sha256": digest}
     manifest["files"] = dict(sorted(files.items()))
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(manifest, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=manifest_path.parent,
+            prefix=f".{manifest_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, manifest_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_promote_dir(staging_bundle: Path, target_bundle: Path) -> None:
@@ -1779,6 +1798,12 @@ def run_cohere_pipeline(
     gptq_bias_correction: bool = False,
     gptq_compute_rtn_baseline: bool = True,
     gptq_multi_condition: bool = True,
+    gptq_oas_shrink: bool = True,
+    gptq_jlens: bool = True,
+    gptq_split_qkv_fisher: bool = True,
+    gptq_wk_obc: bool = False,
+    gptq_wk_use_col_weights: bool = False,
+    gptq_gptaq_alpha: float = 0.15,
     eval_stream_bin: Path | None = None,
     bench_bin: Path | None = None,
     baseline_quality_json: Path | None = None,
@@ -1810,6 +1835,12 @@ def run_cohere_pipeline(
             raise ValueError(f"--gptq-block-cols must be > 0, got {gptq_block_cols!r}")
         if isinstance(gptq_max_frames_per_clip, bool) or gptq_max_frames_per_clip <= 0:
             raise ValueError(f"--gptq-max-frames-per-clip must be > 0, got {gptq_max_frames_per_clip!r}")
+        if (
+            isinstance(gptq_gptaq_alpha, bool)
+            or not math.isfinite(gptq_gptaq_alpha)
+            or not 0.0 <= gptq_gptaq_alpha <= 1.0
+        ):
+            raise ValueError(f"--gptq-gptaq-alpha must be finite in [0, 1], got {gptq_gptaq_alpha!r}")
 
     t_start = time.time()
     rss = _RssStageTracker(tag="cohere-pipeline", t_start=t_start)
@@ -1957,6 +1988,12 @@ def run_cohere_pipeline(
                 gptq_bias_correction=gptq_bias_correction,
                 gptq_compute_rtn_baseline=gptq_compute_rtn_baseline,
                 gptq_multi_condition=gptq_multi_condition,
+                gptq_oas_shrink=gptq_oas_shrink,
+                gptq_jlens=gptq_jlens,
+                gptq_split_qkv_fisher=gptq_split_qkv_fisher,
+                gptq_wk_obc=gptq_wk_obc,
+                gptq_wk_use_col_weights=gptq_wk_use_col_weights,
+                gptq_gptaq_alpha=gptq_gptaq_alpha,
             )
         export_report = exporter.export_cohere_bundle(
             model_dir,
@@ -2162,6 +2199,37 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Disable multi-condition room/cafe/reverb/low-SNR acoustic augmentation on --gptq-w4 calibration clips.",
     )
+    parser.add_argument(
+        "--no-gptq-oas-shrink",
+        action="store_true",
+        help="Disable Centered-OAS covariance shrinkage in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--no-gptq-jlens",
+        action="store_true",
+        help="Disable J-Lens Fisher row/frame weighting in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--no-gptq-split-qkv",
+        action="store_true",
+        help="Use unified QKV input moment instead of split Softmax-Fisher (H_Q, H_K, H_V) in --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-wk-obc",
+        action="store_true",
+        help="Run full OBC Cholesky compensation on K projection in split QKV --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-wk-use-col-weights",
+        action="store_true",
+        help="Weight K-projection LUT clustering by Hessian diagonal in split QKV --gptq-w4.",
+    )
+    parser.add_argument(
+        "--gptq-gptaq-alpha",
+        type=float,
+        default=0.15,
+        help="Teacher-student GPTAQ residual error cancellation gain in [0, 1] for --gptq-w4.",
+    )
     parser.add_argument("--eval-stream", type=Path, default=None, help="eval-stream binary for quality gate.")
     parser.add_argument(
         "--skip-eval-gates",
@@ -2305,6 +2373,12 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         gptq_bias_correction=bool(getattr(args, "gptq_bias_correction", False)),
         gptq_compute_rtn_baseline=not bool(getattr(args, "gptq_skip_rtn_diag", False)),
         gptq_multi_condition=not bool(getattr(args, "no_gptq_multi_condition", False)),
+        gptq_oas_shrink=not bool(getattr(args, "no_gptq_oas_shrink", False)),
+        gptq_jlens=not bool(getattr(args, "no_gptq_jlens", False)),
+        gptq_split_qkv_fisher=not bool(getattr(args, "no_gptq_split_qkv", False)),
+        gptq_wk_obc=bool(getattr(args, "gptq_wk_obc", False)),
+        gptq_wk_use_col_weights=bool(getattr(args, "gptq_wk_use_col_weights", False)),
+        gptq_gptaq_alpha=float(getattr(args, "gptq_gptaq_alpha", 0.15)),
         eval_stream_bin=args.eval_stream,
         bench_bin=args.bench_bin,
         baseline_quality_json=args.baseline_quality_json,

@@ -557,3 +557,59 @@ def test_summary_lag_is_not_a_p90_sample_and_hash_aliases_must_agree() -> None:
     b = [dict(id=str(i), ref='a', hyp='a', audio_sha256='bbb') for i in range(2)]
     with pytest.raises(ValueError, match='Audio hash'):
         compare_scored_items(a, b, n_resamples=200)
+
+
+def test_calibration_ucb_cap_no_silent_floor_and_bootstrap_int64_overflow_guard() -> None:
+    # 1. Tight target_risk=0.005 must NOT be widened to silent 0.05 floor.
+    confs = [0.99] * 80 + [0.20] * 20
+    hits = [True] * 80 + [False] * 20
+    tight = st.calibration_diagnostics(confs, hits, target_risk=0.005, confidence_level=0.95)
+    assert tight["ucb_cap"] == pytest.approx(0.01)
+    # With k=80, err=0, CP-95% UCB is ~0.03676 > 0.01 -> must NOT recommend 0.99.
+    assert tight["recommended_fast_confidence"] is None
+    explicit = st.calibration_diagnostics(confs, hits, target_risk=0.005, ucb_cap=0.05)
+    assert explicit["recommended_fast_confidence"] == pytest.approx(0.99)
+    with pytest.raises(ValueError, match="ucb_cap"):
+        st.calibration_diagnostics(confs, hits, ucb_cap=1.5)
+
+    # 2. Exact-int sums exceeding int64 (u_cnt * 2^52 > 2^63) must not wrap around.
+    big = float(1 << 52)
+    u_cnt = 600
+    na = np.full(u_cnt, big, dtype=np.float64)
+    da = np.full(u_cnt, big, dtype=np.float64)
+    nb = np.full(u_cnt, big, dtype=np.float64)
+    nb[: u_cnt // 2] = big - 1.0
+    res_same = st.paired_ratio_bootstrap(na, da, nb, da, scale=100.0, n_resamples=200, seed=9)
+    assert res_same["inference_available"] is True
+    assert np.isfinite(res_same["delta"]) and res_same["delta"] < 0.0
+    db = np.full(u_cnt, big + 1.0, dtype=np.float64)
+    res_diff = st.paired_ratio_bootstrap(na, da, nb, db, scale=100.0, n_resamples=200, seed=9)
+    assert res_diff["inference_available"] is True
+    assert np.isfinite(res_diff["delta"])
+
+
+def test_quality_active_rms_and_peak_scaling_no_hard_clip() -> None:
+    from ane_weights.eval import quality
+
+    rng = np.random.default_rng(123)
+    t = np.arange(16000, dtype=np.float32) / 16000.0
+    speech = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    pad = np.zeros(16000, dtype=np.float32)
+    noisy_unpadded = quality.apply_snr_noise_dc(np.random.default_rng(7), speech, snr_db=12.0, dc=0.015)
+    noisy_padded = quality.apply_snr_noise_dc(
+        np.random.default_rng(7), np.concatenate([pad, speech, pad]), snr_db=12.0, dc=0.015
+    )
+    # Noise RMS on padded clip must reflect active speech RMS, not diluted total length.
+    pad_rms_unpadded = float(np.std(noisy_unpadded - speech))
+    pad_rms_padded = float(np.std(noisy_padded[:16000]))
+    assert pad_rms_padded == pytest.approx(pad_rms_unpadded, rel=0.10)
+
+    loud = (0.95 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.float32)
+    noisy_loud = quality.apply_snr_noise_dc(rng, loud, snr_db=0.0, dc=0.05)
+    assert float(np.max(np.abs(noisy_loud))) <= 0.98 + 1e-6
+    # Scaling preserves waveform shape without flat-topping at exactly 0.98.
+    assert int(np.sum(np.isclose(np.abs(noisy_loud), 0.98, atol=1e-6))) <= 2
+
+    rev_loud = quality.apply_reverb(rng, loud, rt60=0.45)
+    assert float(np.max(np.abs(rev_loud))) <= 0.98 + 1e-6
+    assert int(np.sum(np.isclose(np.abs(rev_loud), 0.98, atol=1e-6))) <= 2

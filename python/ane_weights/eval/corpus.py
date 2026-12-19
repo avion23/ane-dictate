@@ -287,22 +287,37 @@ def resolve_parquet_urls(repo: str, config: str, split: str) -> list[str]:
 
 
 def download_shard(url: str, dst: pathlib.Path) -> None:
-    """Downloads one shard to `dst` through a ``.part`` file renamed into place; a shard already there is kept."""
+    """Downloads one shard to `dst` through a ``.part`` file renamed into place, with retry/backoff."""
     if dst.is_file():
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_name(dst.name + ".part")
-    try:
-        with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_S) as response, part.open("wb") as out:
-            shutil.copyfileobj(response, out, length=1 << 20)
-            expected = response.headers.get("Content-Length")
-        if expected is not None and part.stat().st_size != int(expected):
-            raise RuntimeError(f"GET {url}: {part.stat().st_size} of {expected} bytes arrived")
-        os.replace(part, dst)
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as error:
-        raise RuntimeError(f"GET {url}: {error}") from error
-    finally:
-        part.unlink(missing_ok=True)
+    for attempt in range(1, HTTP_ATTEMPTS + 1):
+        retry_after: str | None = None
+        try:
+            with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_S) as response, part.open("wb") as out:
+                shutil.copyfileobj(response, out, length=1 << 20)
+                expected = response.headers.get("Content-Length")
+            if expected is not None and part.stat().st_size != int(expected):
+                actual = part.stat().st_size
+                raise ConnectionError(f"{actual} of {expected} bytes arrived")
+            os.replace(part, dst)
+            return
+        except urllib.error.HTTPError as error:
+            part.unlink(missing_ok=True)
+            retryable = error.code >= 500 or error.code in (408, 429)
+            if not retryable or attempt == HTTP_ATTEMPTS:
+                raise RuntimeError(f"GET {url}: HTTP {error.code} {error.reason}") from error
+            retry_after = error.headers.get("Retry-After") if error.headers is not None else None
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as error:
+            part.unlink(missing_ok=True)
+            if attempt == HTTP_ATTEMPTS:
+                raise RuntimeError(f"GET {url}: {error}") from error
+        finally:
+            if part.exists():
+                part.unlink(missing_ok=True)
+        time.sleep(_retry_delay_seconds(attempt, retry_after))
+    raise AssertionError("unreachable: the last attempt returns or raises")
 
 
 # --- Parquet -----------------------------------------------------------------------------------------------------
@@ -722,7 +737,8 @@ def load_locked_manifest_items(
             raise FileNotFoundError(f"{target}: missing WAV {wav_path}")
         expected_sha = clip.get("wav_sha256") or clip.get("sha256")
         if verify_sha256 and expected_sha:
-            actual_sha = hashlib.sha256(wav_path.read_bytes()).hexdigest()
+            with wav_path.open("rb") as fh:
+                actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
             if actual_sha != str(expected_sha).lower():
                 raise ValueError(
                     f"{target}: SHA-256 mismatch for {wav_path.name}: expected {expected_sha}, got {actual_sha}"
@@ -860,16 +876,28 @@ def run_transcribe_cli(
     of eval-stream do not exist here and stay None.
     """
     with tempfile.TemporaryDirectory(prefix="ane-corpus-cli-") as tmp:
-        cmd = [cli_binary, "transcribe", "--format", "json", "--output-dir", tmp, "--quiet"]
-        cmd += ["--backend", backend, "--precision", precision, "--model", model, *(item["wav"] for item in items)]
+        tmp_root = pathlib.Path(tmp)
+        in_dir = tmp_root / "in"
+        out_dir = tmp_root / "out"
+        in_dir.mkdir()
+        out_dir.mkdir()
+        staged_inputs: list[str] = []
+        for idx, item in enumerate(items):
+            src_wav = pathlib.Path(item["wav"]).resolve()
+            suffix = src_wav.suffix or ".wav"
+            link = in_dir / f"{idx:06d}{suffix}"
+            os.symlink(src_wav, link)
+            staged_inputs.append(str(link))
+        cmd = [cli_binary, "transcribe", "--format", "json", "--output-dir", str(out_dir), "--quiet"]
+        cmd += ["--backend", backend, "--precision", precision, "--model", model, *staged_inputs]
         start = time.monotonic()
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         wall_ms = 1000.0 * (time.monotonic() - start)
         if proc.returncode != 0:
             raise RuntimeError(f"{cli_binary} transcribe failed ({proc.returncode}): {proc.stderr.strip()}")
         rows = []
-        for item in items:
-            out = pathlib.Path(tmp) / f"{pathlib.Path(item['wav']).stem}.json"
+        for idx, item in enumerate(items):
+            out = out_dir / f"{idx:06d}.json"
             if not out.is_file():
                 raise RuntimeError(f"{cli_binary} transcribe wrote no transcript for {item['wav']}")
             document = json.loads(out.read_text(encoding="utf-8"))

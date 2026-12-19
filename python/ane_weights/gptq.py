@@ -836,7 +836,7 @@ def gptq_quantize_matrix(
     mode: Literal["q4", "q8"],
     *,
     damp_frac: float = 0.01,
-    blocksize: int = 32,
+    blocksize: int = 64,
     group_size: int = 32,
     n_centroids: int = 16,
     row_weights: np.ndarray | None = None,
@@ -845,9 +845,9 @@ def gptq_quantize_matrix(
     """Applies blocked Cholesky-H^{-1} GPTQ quantization to W [out_c, in_c], returning FP32 quantized weights.
 
     For q4: seeds 16 FP16 LUT centroids via exact 1D Voronoi-interval prefix-sum Greedy-D2 + Lloyd-Max,
-    runs blocked Cholesky OBC with 4-step midpoint binary search, refits the 16 LUT centroids per group via
-    exact 16x16 full-Hessian closed-form solve (capturing all off-diagonal correlations), and enforces
-    per-group monotonic RTN non-inferiority.
+    runs blocked Cholesky OBC with 4-step midpoint binary search, refits the winning pass's LUT centroids
+    per group via exact KxK full-Hessian closed-form solve (G_g + lambda I) c = b_g (capturing all
+    off-diagonal correlations), and enforces per-group monotonic argmin over {rtn0, pass1, pass2, refit}.
     For q8: per-row symmetric INT8 scales match MilBlob::add_linear / linear_quantize_weights.
     """
     if blocksize < 1:
@@ -985,6 +985,7 @@ def gptq_quantize_matrix(
         h_scale = max(float(np.max(np.abs(h_diag))), 1e-300)
         h_eval = (0.5 * (hessian + hessian.T)) / h_scale
         eval_rw = np.ones(out_c, dtype=np.float64) if rw_1d is None else rw_1d
+        w_h = w_orig @ h_eval
 
         def _group_loss(q_cand: np.ndarray) -> np.ndarray:
             q16 = np.clip(q_cand, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
@@ -995,9 +996,63 @@ def gptq_quantize_matrix(
         loss0 = _group_loss(q_rtn0)
         loss1 = _group_loss(q_pass1)
         loss2 = _group_loss(q_pass2)
+
+        # Pick best GPTQ pass per group, then apply exact KxK full-Hessian closed-form LUT refit (G_g + λI) c = b_g.
+        take_p2 = loss2 < loss1
+        q_pass_best = np.where(
+            take_p2[:, None, None],
+            q_pass2.reshape(n_groups, group_size, in_c),
+            q_pass1.reshape(n_groups, group_size, in_c),
+        ).reshape(out_c, in_c)
+        q_pass_f16 = np.clip(q_pass_best, -FP16_MAX, FP16_MAX).astype(np.float16)
+        q_refit = np.empty_like(w_orig)
+        chunk_rows_max = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 8))
+        cols_idx = np.arange(in_c)[None, :]
+        for g in range(n_groups):
+            r0, r1 = g * group_size, (g + 1) * group_size
+            qg = q_pass_f16[r0:r1]
+            cents_u, inv_flat = np.unique(qg, return_inverse=True)
+            k_eff = int(cents_u.size)
+            inv_g = inv_flat.reshape(group_size, in_c)
+            rw_g = eval_rw[r0:r1]
+            wh_g = w_h[r0:r1]
+            g_mat = np.zeros((k_eff, k_eff), dtype=np.float64)
+            b_vec = np.zeros(k_eff, dtype=np.float64)
+            for c0 in range(0, group_size, chunk_rows_max):
+                c1 = min(group_size, c0 + chunk_rows_max)
+                cnt_r = c1 - c0
+                inv_c = inv_g[c0:c1]
+                rw_c = rw_g[c0:c1]
+                wh_c = wh_g[c0:c1]
+                b_vec += np.bincount(
+                    inv_c.ravel(),
+                    weights=(wh_c * rw_c[:, None]).ravel(),
+                    minlength=k_eff,
+                )
+                m_c = np.zeros((cnt_r, k_eff, in_c), dtype=np.float64)
+                m_c[np.arange(cnt_r)[:, None], inv_c, cols_idx] = 1.0
+                t_c = (m_c.reshape(cnt_r * k_eff, in_c) @ h_eval).reshape(cnt_r, k_eff, in_c)
+                t_w = (t_c * rw_c[:, None, None]).transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
+                m_f = m_c.transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
+                g_mat += t_w @ m_f.T
+            g_mat = 0.5 * (g_mat + g_mat.T)
+            lam = 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
+            g_mat[np.diag_indices(k_eff)] += lam
+            try:
+                c_refit = np.linalg.solve(g_mat, b_vec)
+            except np.linalg.LinAlgError:
+                q_refit[r0:r1] = qg.astype(np.float64)
+                continue
+            if not np.all(np.isfinite(c_refit)):
+                q_refit[r0:r1] = qg.astype(np.float64)
+                continue
+            c_refit_f16 = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
+            q_refit[r0:r1] = c_refit_f16[inv_g]
+
+        loss_refit = _group_loss(q_refit)
         q_best = q_rtn0.reshape(n_groups, group_size, in_c).copy()
         best_loss = loss0.copy()
-        for q_c, l_c in ((q_pass1, loss1), (q_pass2, loss2)):
+        for q_c, l_c in ((q_pass1, loss1), (q_pass2, loss2), (q_refit, loss_refit)):
             take = l_c < best_loss
             q_best = np.where(take[:, None, None], q_c.reshape(n_groups, group_size, in_c), q_best)
             best_loss = np.where(take, l_c, best_loss)
@@ -1035,19 +1090,12 @@ def gptq_quantize_matrix(
     return out_f16.astype(np.float32).reshape(orig_shape)
 
 
-def centered_covariance(second_moment: np.ndarray, mean: np.ndarray) -> np.ndarray:
-    """Forms Sigma_X = S - mu^T mu, symmetrized and clamped positive semidefinite."""
-    s = np.asarray(second_moment, dtype=np.float64)
-    mu = np.asarray(mean, dtype=np.float64).reshape(-1)
-    if s.ndim != 2 or s.shape[0] != s.shape[1] or s.shape[0] != mu.shape[0]:
-        raise ValueError(f"Incompatible second_moment {s.shape} and mean {mu.shape}")
-    if not (np.all(np.isfinite(s)) and np.all(np.isfinite(mu))):
-        raise ValueError("Non-finite entries in second_moment or mean")
-    if s.shape[0] == 0:
-        return s.copy()
-
-    cov = s - np.outer(mu, mu)
-    cov = 0.5 * (cov + cov.T)
+def _project_psd_symmetric(mat: np.ndarray, *, copy: bool = True) -> np.ndarray:
+    """Symmetrizes a finite square matrix, clamps negative diagonal entries to zero, and projects PSD if needed."""
+    cov = mat + mat.T
+    cov *= 0.5
+    if not copy:
+        del mat
     diag = np.diag(cov)
     if np.any(diag < 0.0):
         np.fill_diagonal(cov, np.maximum(diag, 0.0))
@@ -1072,6 +1120,20 @@ def centered_covariance(second_moment: np.ndarray, mean: np.ndarray) -> np.ndarr
         cov = 0.5 * (cov + cov.T)
         np.fill_diagonal(cov, np.maximum(np.diag(cov), 0.0))
     return cov
+
+
+def centered_covariance(second_moment: np.ndarray, mean: np.ndarray) -> np.ndarray:
+    """Forms Sigma_X = S - mu^T mu, symmetrized and clamped positive semidefinite."""
+    s = np.asarray(second_moment, dtype=np.float64)
+    mu = np.asarray(mean, dtype=np.float64).reshape(-1)
+    if s.ndim != 2 or s.shape[0] != s.shape[1] or s.shape[0] != mu.shape[0]:
+        raise ValueError(f"Incompatible second_moment {s.shape} and mean {mu.shape}")
+    if not (np.all(np.isfinite(s)) and np.all(np.isfinite(mu))):
+        raise ValueError("Non-finite entries in second_moment or mean")
+    if s.shape[0] == 0:
+        return s.copy()
+
+    return _project_psd_symmetric(s - np.outer(mu, mu), copy=False)
 
 
 def gptq_bias_correction(
@@ -1109,6 +1171,7 @@ def oas_uncentered_moment(
     mean: np.ndarray,
     n_eff: float,
     *,
+    covariance: np.ndarray | None = None,
     iso_mix: float = 1.0,
     min_shrink: float = 0.04,
     max_shrink: float = 0.12,
@@ -1118,16 +1181,27 @@ def oas_uncentered_moment(
 
     Computes S_hat = mu mu^T + Sigma_X + delta_oas * ((1 - iso_mix) * diag(Sigma_X) + iso_mix * mu_iso * I),
     where delta_oas = alpha_oas / (1 - alpha_oas) + base_ridge and alpha_oas is Chen et al. (2010) OAS
-    intensity on centered Sigma_X = S - mu mu^T clamped to [min_shrink, max_shrink]. This preserves the
-    exact 1:1 energy ratio between deterministic sink outer product mu mu^T and centered covariance Sigma_X
-    while regularizing Marchenko-Pastur nullspace and sparse unexcited channels. Homogeneous of degree 2.
+    intensity on centered Sigma_X (passed directly via `covariance=` to avoid catastrophic cancellation on
+    sink channels, or derived as S - mu mu^T otherwise) clamped to [min_shrink, max_shrink]. Homogeneous of degree 2.
     """
-    s = np.asarray(second_moment, dtype=np.float64)
     mu = np.asarray(mean, dtype=np.float64).reshape(-1)
-    if s.ndim != 2 or s.shape[0] != s.shape[1] or s.shape[0] != mu.shape[0]:
-        raise ValueError(f"Incompatible second_moment {s.shape} and mean {mu.shape}")
-    if not (np.all(np.isfinite(s)) and np.all(np.isfinite(mu))):
-        raise ValueError("Non-finite entries in second_moment or mean")
+    d = mu.shape[0]
+    if covariance is not None:
+        cov_in = np.asarray(covariance, dtype=np.float64)
+        if cov_in.ndim != 2 or cov_in.shape != (d, d):
+            raise ValueError(f"Incompatible covariance {cov_in.shape} and mean {mu.shape}")
+        if not (np.all(np.isfinite(cov_in)) and np.all(np.isfinite(mu))):
+            raise ValueError("Non-finite entries in covariance or mean")
+        if d == 0:
+            return cov_in.copy()
+    else:
+        s = np.asarray(second_moment, dtype=np.float64)
+        if s.ndim != 2 or s.shape != (d, d):
+            raise ValueError(f"Incompatible second_moment {s.shape} and mean {mu.shape}")
+        if not (np.all(np.isfinite(s)) and np.all(np.isfinite(mu))):
+            raise ValueError("Non-finite entries in second_moment or mean")
+        if d == 0:
+            return s.copy()
     if not (math.isfinite(n_eff) and n_eff > 0.0):
         raise ValueError(f"n_eff must be finite and > 0, got {n_eff}")
     if not (math.isfinite(iso_mix) and 0.0 <= iso_mix <= 1.0):
@@ -1139,11 +1213,7 @@ def oas_uncentered_moment(
     if not (math.isfinite(base_ridge) and base_ridge >= 0.0):
         raise ValueError(f"base_ridge must be finite and >= 0, got {base_ridge}")
 
-    d = s.shape[0]
-    if d == 0:
-        return s.copy()
-
-    cov = centered_covariance(s, mu)
+    cov = _project_psd_symmetric(cov_in) if covariance is not None else centered_covariance(s, mu)
     mu_outer = np.outer(mu, mu)
     tr_c = float(np.trace(cov))
     diag_idx = np.diag_indices(d)
