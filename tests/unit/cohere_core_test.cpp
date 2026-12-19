@@ -3102,6 +3102,26 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: parallel warm load disabled below 1 GiB available memory");
         check(e5rt::should_use_parallel_warm_load(large_only, 3, /*had_stamp=*/true, 1024ULL << 20),
               "e5rt: parallel warm load enabled only with coherent cache + matching stamp + >= 1 GiB");
+
+        // Round E1: cold t112 skips cold t32, and cold cpu_head overlaps only with >= 512 MiB headroom.
+        check(e5rt::should_load_ios_small_bucket_on_cold_start(true, true, dual_warm, 6),
+              "e5rt: cold t112 loads t32 only when t32 stamp exists and cache covers t112 + t32");
+        check(!e5rt::should_load_ios_small_bucket_on_cold_start(true, false, dual_warm, 6),
+              "e5rt: cold t112 skips t32 when t32 warm stamp is missing");
+        check(!e5rt::should_load_ios_small_bucket_on_cold_start(true, true, large_only, 6),
+              "e5rt: cold t112 skips t32 when cache only covers 3 large entries");
+        check(!e5rt::should_load_ios_small_bucket_on_cold_start(false, true, dual_warm, 6),
+              "e5rt: cold t112 skips t32 when small bucket is disabled");
+        check(e5rt::should_overlap_head_on_cold_final_stage(false, 3, 512ULL << 20),
+              "e5rt: cold cpu_head overlaps final stage at >= 512 MiB available memory");
+        check(e5rt::should_overlap_head_on_cold_final_stage(false, 1, 512ULL << 20),
+              "e5rt: cold cpu_head overlaps single-stage encoder at >= 512 MiB available memory");
+        check(!e5rt::should_overlap_head_on_cold_final_stage(false, 3, (512ULL << 20) - 1),
+              "e5rt: cold cpu_head stays serialized below 512 MiB (low-RAM appex)");
+        check(!e5rt::should_overlap_head_on_cold_final_stage(true, 3, 4ULL << 30),
+              "e5rt: warm load uses dedicated full-overlap path, not cold final-stage hook");
+        check(!e5rt::should_overlap_head_on_cold_final_stage(false, 0, 4ULL << 30),
+              "e5rt: zero-stage cold load never overlaps head");
     }
 
     // 5. Cold storage preflight threshold checks & CPU fallback footprint detector.
@@ -3140,6 +3160,44 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: unchanged .e5 + <320 MiB delta -> ANE in-place re-JIT ok");
         check(e5rt::did_stage_fall_back_to_cpu(1, 1, 100ULL << 20, 500ULL << 20),
               "e5rt: unchanged .e5 + >320 MiB delta -> CPU fallback detected");
+        check(e5rt::did_chain_fall_back_to_cpu(0, 0, 3, 100ULL << 20, 110ULL << 20, false),
+              "e5rt: chain fallback detects 0 total .e5");
+        check(e5rt::did_chain_fall_back_to_cpu(0, 2, 3, 100ULL << 20, 900ULL << 20, true),
+              "e5rt: chain fallback detects single-stage >320 MiB jump when fewer than K new .e5 exist");
+        check(!e5rt::did_chain_fall_back_to_cpu(0, 3, 3, 100ULL << 20, 900ULL << 20, true),
+              "e5rt: chain fallback accepts K new .e5 bundles even after transient compile spike");
+        check(!e5rt::did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 160ULL << 20, false),
+              "e5rt: chain fallback allows in-place ANE re-JIT without >320 MiB jump");
+        check(e5rt::did_chain_fall_back_to_cpu(3, 3, 3, 100ULL << 20, 500ULL << 20, false),
+              "e5rt: chain fallback detects cumulative >320 MiB jump with unchanged .e5");
+        check(!e5rt::did_chain_fall_back_to_cpu(3, 6, 3, 100ULL << 20, 900ULL << 20, true),
+              "e5rt: chain fallback accepts cold t32 adding 3 .e5 bundles on top of warm t112");
+        check(e5rt::did_chain_fall_back_to_cpu(5, 3, 3, 100ULL << 20, 500ULL << 20, true),
+              "e5rt: chain fallback handles final_e5 < initial_e5 without unsigned underflow");
+
+        // Round E1: F_RDADVISE lookahead fails soft on missing/empty/directory paths and advises regular stage files.
+        const fs::path ra_stage = root / "rdadvise_stage";
+        const fs::path ra_empty = root / "rdadvise_empty.bin";
+        write_bytes(ra_stage / "model.mil", std::string(4096, 'M'));
+        write_bytes(ra_stage / "weights" / "weight.bin", std::string(8192, 'W'));
+        write_bytes(ra_empty, "");
+        check(!e5rt::advise_file_readahead(root / "does_not_exist.bin"),
+              "e5rt: advise_file_readahead fails soft on missing file");
+        check(!e5rt::advise_file_readahead(ra_empty),
+              "e5rt: advise_file_readahead fails soft on empty file");
+        check(!e5rt::advise_file_readahead(ra_stage),
+              "e5rt: advise_file_readahead fails soft on directory");
+        check(e5rt::advise_stage_readahead(root / "missing_stage") == 0,
+              "e5rt: advise_stage_readahead fails soft on missing stage directory");
+#if defined(F_RDADVISE)
+        check(e5rt::advise_file_readahead(ra_stage / "model.mil"),
+              "e5rt: advise_file_readahead succeeds on non-empty regular file");
+        check(e5rt::advise_stage_readahead(ra_stage) == 2,
+              "e5rt: advise_stage_readahead advises both model.mil and weights/weight.bin");
+        fs::remove(ra_stage / "weights" / "weight.bin");
+        check(e5rt::advise_stage_readahead(ra_stage) == 1,
+              "e5rt: advise_stage_readahead advises model.mil even when weight.bin is absent");
+#endif
     }
 
     // 6. Concurrent atomic_copy_dir_tree in same PID, 3-entry t112 restore survival, and error_code isolation.
