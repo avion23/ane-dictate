@@ -1258,6 +1258,9 @@ struct DecodeSession {
         sc.hotword_hits = 0;
         sc.draft_offered = 0;
         sc.draft_accepted = 0;
+        sc.decoder_steps = 0;
+        sc.cross_kv_reuses = 0;
+        sc.l0_prompt_reuses = 0;
     }
 
     // Selects prefetcher-optimal single-token GEMV or L1D-tiled GEMM for both Matrix8 and Q4_b64 Matrix4 projections.
@@ -1582,6 +1585,7 @@ struct DecodeSession {
 
     // Unified causal transformer forward + greedy verification for both multi-token prefill/draft spans and 1-token steps.
     bool step_span(int base_pos, int span_len, int out_offset, const int *draft_ids, int draft_len) {
+        ++sc.decoder_steps;
         float *work = sc.pf_gu.data();
         for (int l = 0; l < n_layers; ++l) {
             const auto &ly = dec.layers[size_t(l)];
@@ -1608,6 +1612,7 @@ struct DecodeSession {
                 sc.l0_prompt_k.size() >= prompt_kv_elems && sc.l0_prompt_v.size() >= prompt_kv_elems;
 
             if (hit_l0_prompt) {
+                ++sc.l0_prompt_reuses;
                 std::copy_n(sc.l0_prompt_x.data(), prompt_x_elems, sc.pf_x.data());
                 for (int kh = 0; kh < kv_heads; ++kh) {
                     const size_t cache_off = size_t(kh) * size_t(max_pos) * size_t(hd);
@@ -2253,6 +2258,9 @@ void CohereDecoder::Scratch::trim() noexcept {
     hotword_hits = 0;
     draft_offered = 0;
     draft_accepted = 0;
+    decoder_steps = 0;
+    cross_kv_reuses = 0;
+    l0_prompt_reuses = 0;
 }
 
 void silu_fast_inplace(float *buf, size_t len) { silu_apply_inplace<false>(buf, len); }
@@ -3164,6 +3172,7 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         sc.cross_v.size() >= cross_kv_elems;
     session.reserve_scratch(pf_cap, verif_cap, reuse_cross_kv);
     sc.draft_offered = size_t(draft_len);
+    sc.cross_kv_reuses = reuse_cross_kv ? 1u : 0u;
 
     // 1. Precompute binary16 cross-attention K/V across [0..valid_t) unless enc_epoch matches cached cross_k/v.
     if (!reuse_cross_kv) {
@@ -3329,6 +3338,10 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
     timing_.hotword_hits += dec_scratch_.hotword_hits + rep_hits;
     timing_.draft_offered += dec_scratch_.draft_offered;
     timing_.draft_accepted += dec_scratch_.draft_accepted;
+    timing_.generated_tokens += dec_scratch_.gen_ids.size();
+    timing_.decoder_steps += dec_scratch_.decoder_steps;
+    timing_.cross_kv_reuses += dec_scratch_.cross_kv_reuses;
+    timing_.l0_prompt_reuses += dec_scratch_.l0_prompt_reuses;
     timing_.decoder_ms += ms_since(t_dec0);
     return words;
 }

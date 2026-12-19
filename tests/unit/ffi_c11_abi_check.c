@@ -47,8 +47,13 @@ int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
 
 int dictate_c11_abi_cold_check(void) {
     dictate_poll_snapshot_c snap = {0};
+    dictate_load_info_c linfo = {.load_ms = 0.0};
+    dictate_batch_result_c bres = {0};
     if (snap.segment_epoch != 0u || snap.dropped_samples != 0u || snap.last_draft_offered != 0u ||
-        snap.last_draft_accepted != 0u || snap.stream_draft_offered != 0u || snap.stream_draft_accepted != 0u)
+        snap.last_draft_accepted != 0u || snap.stream_draft_offered != 0u || snap.stream_draft_accepted != 0u ||
+        snap.stream_generated_tokens != 0u || snap.stream_decoder_steps != 0u || snap.stream_exact_window_hits != 0u ||
+        snap.stream_cross_kv_reuses != 0u || snap.stream_l0_prompt_reuses != 0u ||
+        linfo.stage_ms_count != 0u || bres.generated_tokens != 0u || bres.decoder_steps != 0u)
         return 1;
     if (!dictate_is_safe_manifest_rel_path("cpu_head.safetensors"))
         return 2;

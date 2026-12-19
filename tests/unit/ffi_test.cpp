@@ -494,7 +494,23 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
         class BucketMockTranscriber final : public dictate::Transcriber {
             bool has_t32_ = false;
           public:
-            explicit BucketMockTranscriber(bool has_t32) : has_t32_(has_t32) {}
+            explicit BucketMockTranscriber(bool has_t32) : has_t32_(has_t32) {
+                std::memcpy(load_timing_.mode, "parallel_warm", 14);
+                load_timing_.e5_warm = true;
+                load_timing_.head_overlapped = true;
+                load_timing_.t32_skipped_cold = !has_t32;
+                load_timing_.e5_hk_ms = 12.5;
+                load_timing_.rdadvise_ms = 4.0;
+                load_timing_.t112_ms = 1600.0;
+                load_timing_.stage_ms[0] = 350.0;
+                load_timing_.stage_ms[1] = 600.0;
+                load_timing_.stage_ms[2] = 650.0;
+                load_timing_.stage_ms_count = 3;
+                load_timing_.head_ms = 180.0;
+                load_timing_.overlap_ms = 1620.0;
+                load_timing_.avail_mb = 4096.0;
+                load_timing_.footprint_mb = 55.5;
+            }
             const char *encoder_device() const override { return "test"; }
             bool has_t32_bucket() const noexcept override { return has_t32_; }
           protected:
@@ -509,6 +525,12 @@ void test_bundle_manifest_and_staged_cohere_resolution() {
         check(!gated_info.has_t32_bucket && gated_info.has_t112_bucket && dual_info.has_t32_bucket &&
                   dual_info.has_t112_bucket,
               "dictate_load_info_c::has_t32_bucket reflects actual loaded small_ bucket rather than disk presence");
+        check(std::strcmp(gated_info.load_mode, "parallel_warm") == 0 && gated_info.e5_warm &&
+                  gated_info.head_overlapped && gated_info.t32_skipped_cold && gated_info.stage_ms_count == 3u &&
+                  std::fabs(gated_info.stage_ms[2] - 650.0) < 1e-6 &&
+                  std::fabs(gated_info.cpu_head_ms - 180.0) < 1e-6 &&
+                  std::fabs(gated_info.footprint_mb - 55.5) < 1e-6,
+              "dictate_load_info_c propagates structured per-stage LoadTiming fields losslessly");
     }
 
     // Single-stage MultiFunction bundle (encoder.mlmodelc) resolves as dual_bucket with stage_count == 1
@@ -1720,6 +1742,13 @@ int main() {
                 ++call_idx_;
                 timing_.draft_offered = call_idx_ * 4u;
                 timing_.draft_accepted = call_idx_ * 3u;
+                timing_.valid_frames = 40u;
+                timing_.bucket_frames = 112u;
+                timing_.generated_tokens = call_idx_ * 5u;
+                timing_.decoder_steps = call_idx_ * 2u;
+                timing_.exact_window_hits = (call_idx_ > 1u) ? 1u : 0u;
+                timing_.cross_kv_reuses = (call_idx_ > 1u) ? 1u : 0u;
+                timing_.l0_prompt_reuses = 1u;
                 return {{"ok", 0, n, 0.99f, 0.9f}};
             }
         };
@@ -1736,8 +1765,10 @@ int main() {
         dictate_poll_snapshot_c s1{};
         dictate_engine_poll_stream(eng, &s1);
         check(s1.last_draft_offered == 4u && s1.last_draft_accepted == 3u && s1.stream_draft_offered == 4u &&
-                  s1.stream_draft_accepted == 3u,
-              "poll_stream propagates per-pass and cumulative draft_offered/draft_accepted");
+                  s1.stream_draft_accepted == 3u && s1.last_valid_frames == 40u && s1.last_bucket_frames == 112u &&
+                  s1.last_generated_tokens == 5u && s1.last_decoder_steps == 2u &&
+                  s1.stream_l0_prompt_reuses == 1u,
+              "poll_stream propagates per-pass and cumulative draft, frame, token, step, and cache telemetry");
         dictate_poll_snapshot_free(&s1);
 
         (void)dictate_reset_segment(eng);
@@ -1745,16 +1776,21 @@ int main() {
         dictate_poll_snapshot_c s_rst{};
         dictate_engine_poll_stream(eng, &s_rst);
         check(s_rst.last_draft_offered == 0u && s_rst.last_draft_accepted == 0u &&
-                  s_rst.stream_draft_offered == 0u && s_rst.stream_draft_accepted == 0u,
-              "segment reset zeroes last and stream draft telemetry counters");
+                  s_rst.stream_draft_offered == 0u && s_rst.stream_draft_accepted == 0u &&
+                  s_rst.stream_generated_tokens == 0u && s_rst.stream_decoder_steps == 0u &&
+                  s_rst.stream_valid_frames == 0u && s_rst.stream_l0_prompt_reuses == 0u,
+              "segment reset zeroes last and stream draft/token/cache telemetry counters");
         dictate_poll_snapshot_free(&s_rst);
 
         dictate_engine_push_audio(eng, speech.data(), speech.size(), 0.25f);
         dictate_poll_snapshot_c s_fin{};
         dictate_engine_stop_stream(eng, &s_fin);
         check(s_fin.last_draft_offered == 8u && s_fin.last_draft_accepted == 6u &&
-                  s_fin.stream_draft_offered == 8u && s_fin.stream_draft_accepted == 6u,
-              "post-reset stop_stream accumulates fresh segment draft telemetry");
+                  s_fin.stream_draft_offered == 8u && s_fin.stream_draft_accepted == 6u &&
+                  s_fin.stream_generated_tokens == 10u && s_fin.stream_decoder_steps == 4u &&
+                  s_fin.last_exact_window_hits == 1u && s_fin.stream_exact_window_hits == 1u &&
+                  s_fin.stream_cross_kv_reuses == 1u && s_fin.stream_l0_prompt_reuses == 1u,
+              "post-reset stop_stream accumulates fresh segment draft, token, exact-window, and KV reuse telemetry");
         dictate_poll_snapshot_free(&s_fin);
         dictate_engine_destroy(eng);
     }

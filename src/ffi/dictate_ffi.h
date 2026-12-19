@@ -25,6 +25,20 @@ typedef struct dictate_load_info_c {
     bool has_t32_bucket;
     bool has_t112_bucket;
     size_t stage_count;
+    char load_mode[24];
+    bool e5_warm;
+    bool head_overlapped;
+    bool t32_skipped_cold;
+    double e5_hk_ms;
+    double rdadvise_ms;
+    double t112_ms;
+    double stage_ms[4];
+    size_t stage_ms_count;
+    double t32_ms;
+    double cpu_head_ms;
+    double overlap_ms;
+    double avail_mb;
+    double footprint_mb;
 } dictate_load_info_c;
 
 typedef struct dictate_plan_stats_c {
@@ -63,6 +77,18 @@ typedef struct dictate_poll_snapshot_c {
     uint64_t last_draft_accepted;
     uint64_t stream_draft_offered;
     uint64_t stream_draft_accepted;
+    uint64_t last_valid_frames;
+    uint64_t last_bucket_frames;
+    uint64_t stream_valid_frames;
+    uint64_t stream_bucket_frames;
+    uint64_t last_generated_tokens;
+    uint64_t last_decoder_steps;
+    uint64_t stream_generated_tokens;
+    uint64_t stream_decoder_steps;
+    uint64_t last_exact_window_hits;
+    uint64_t stream_exact_window_hits;
+    uint64_t stream_cross_kv_reuses;
+    uint64_t stream_l0_prompt_reuses;
 } dictate_poll_snapshot_c;
 
 typedef struct dictate_batch_result_c {
@@ -75,6 +101,15 @@ typedef struct dictate_batch_result_c {
     double rtf;
     size_t chunks;
     size_t hotword_hits;
+    size_t valid_frames;
+    size_t bucket_frames;
+    size_t generated_tokens;
+    size_t decoder_steps;
+    size_t exact_window_hits;
+    size_t cross_kv_reuses;
+    size_t l0_prompt_reuses;
+    size_t draft_offered;
+    size_t draft_accepted;
 } dictate_batch_result_c;
 
 /* Audio constants & tick scheduling (pure, real-time safe). */

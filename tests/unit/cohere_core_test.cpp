@@ -4069,12 +4069,14 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
         CohereDecoder::Scratch fresh_ref{}, sc{};
         const auto ref_words =
             dec.decode(enc_row.data(), valid_t, n_samples, dictate::Language::en, true, 4, fresh_ref);
-        check(fresh_ref.gen_ids.size() == 5 && fresh_ref.draft_offered == 0 && fresh_ref.draft_accepted == 0,
-              "cold decode baseline generates 5 tokens with 0/0 draft telemetry");
+        check(fresh_ref.gen_ids.size() == 5 && fresh_ref.draft_offered == 0 && fresh_ref.draft_accepted == 0 &&
+                  fresh_ref.decoder_steps == 6 && fresh_ref.cross_kv_reuses == 0 && fresh_ref.l0_prompt_reuses == 0,
+              "cold decode baseline generates 5 tokens in 6 step_span calls with 0 cache reuses");
 
         (void)dec.decode(enc_row.data(), valid_t, n_samples, dictate::Language::en, true, 4, sc, nullptr,
                          0, 0, nullptr, 777);
-        check(sc.cached_cross_kv_epoch == 777 && sc.cached_cross_kv_valid_t == valid_t && sc.has_cached_l0_prompt,
+        check(sc.cached_cross_kv_epoch == 777 && sc.cached_cross_kv_valid_t == valid_t && sc.has_cached_l0_prompt &&
+                  sc.cross_kv_reuses == 0 && sc.l0_prompt_reuses == 0,
               "decode populates cross_kv epoch=777 and L0 prompt self-attention cache");
         check(sc.gen_ids == fresh_ref.gen_ids && sc.gen_probs == fresh_ref.gen_probs &&
                   sc.gen_margins == fresh_ref.gen_margins,
@@ -4092,10 +4094,11 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
 
         const auto w_hit_full = dec.decode(nan_enc.data(), valid_t, n_samples, dictate::Language::en, true, 4, sc,
                                            full_draft.data(), full_draft.size(), 0, nullptr, 777);
-        check(sc.draft_offered == 5 && sc.draft_accepted == 5 && sc.gen_ids == fresh_ref.gen_ids &&
+        check(sc.draft_offered == 5 && sc.draft_accepted == 5 && sc.decoder_steps == 1 &&
+                  sc.cross_kv_reuses == 1 && sc.l0_prompt_reuses == 1 && sc.gen_ids == fresh_ref.gen_ids &&
                   sc.gen_probs == fresh_ref.gen_probs && sc.gen_margins == fresh_ref.gen_margins &&
                   w_hit_full.size() == ref_words.size(),
-              "cross_kv epoch hit + L0 prompt hit (full draft 5/5) is 0-ULP bit-identical");
+              "cross_kv epoch hit + L0 prompt hit (full draft 5/5) completes in 1 step_span with 0-ULP parity");
 
         (void)dec.decode(nan_enc.data(), valid_t, n_samples, dictate::Language::en, true, 4, sc,
                          partial_mismatch_draft.data(), partial_mismatch_draft.size(), 0, nullptr, 777);

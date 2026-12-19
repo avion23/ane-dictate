@@ -29,8 +29,31 @@ class Transcriber {
         // Self-speculative prefix draft verification counts (0 <= draft_accepted <= draft_offered).
         size_t draft_offered = 0;
         size_t draft_accepted = 0;
+        // Decoder autoregressive token & forward-pass step counts, plus encoder/KV cache reuse hits.
+        size_t generated_tokens = 0;
+        size_t decoder_steps = 0;
+        size_t exact_window_hits = 0;
+        size_t cross_kv_reuses = 0;
+        size_t l0_prompt_reuses = 0;
         // Overlapped wall-clock duration when a heterogeneous backend pipelines ANE and CPU across chunks (0 = serial).
         double elapsed_ms = 0.0;
+    };
+
+    struct LoadTiming {
+        char mode[24]{};
+        bool e5_warm = false;
+        bool head_overlapped = false;
+        bool t32_skipped_cold = false;
+        double e5_hk_ms = 0.0;
+        double rdadvise_ms = 0.0;
+        double t112_ms = 0.0;
+        double stage_ms[4]{};
+        size_t stage_ms_count = 0;
+        double t32_ms = 0.0;
+        double head_ms = 0.0;
+        double overlap_ms = 0.0;
+        double avail_mb = 0.0;
+        double footprint_mb = 0.0;
     };
 
     virtual ~Transcriber() = default;
@@ -45,6 +68,7 @@ class Transcriber {
     // chunk_limit() samples. timing() is of this piece alone.
     std::vector<Word> piece_words(const float *samples, size_t n, Language language);
     const Timing &timing() const { return timing_; }
+    const LoadTiming &load_timing() const noexcept { return load_timing_; }
     // The most samples of one piece.
     size_t chunk_limit() const { return std::min(max_chunk_samples(), max_piece_samples); }
     // The length of the first piece operator() and words() cut from samples[0, n): all of them up to chunk_limit(),
@@ -110,6 +134,7 @@ class Transcriber {
     virtual void transcribe_piece_stream(const PullStreamPiece &pull_piece, Language language,
                                          const EmitStreamPiece &emit_piece);
     Timing timing_{};
+    LoadTiming load_timing_{};
 };
 
 // Whether the piece samples[0, cut) of samples[0, n) ends inside speech, so that the next piece has to start

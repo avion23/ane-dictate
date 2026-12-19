@@ -609,6 +609,9 @@ class CohereDecoder {
         size_t hotword_hits = 0;         // terminal hotword trie matches in finalized gen_ids
         size_t draft_offered = 0;        // speculative draft tokens offered in batched prefill
         size_t draft_accepted = 0;       // speculative draft tokens matching greedy argmax
+        size_t decoder_steps = 0;        // forward step_span invocations (1 prefill/verify + autoregressive steps)
+        size_t cross_kv_reuses = 0;      // 1 when precomputed cross_k/cross_v matched enc_epoch
+        size_t l0_prompt_reuses = 0;     // 1 when L0 fixed-prompt self-attention K/V cache hit
 
         size_t capacity_bytes() const noexcept;
         void trim() noexcept;

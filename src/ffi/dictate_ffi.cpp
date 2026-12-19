@@ -466,6 +466,18 @@ struct alignas(128) dictate_engine_c {
     uint64_t last_draft_accepted{0};
     uint64_t stream_draft_offered{0};
     uint64_t stream_draft_accepted{0};
+    uint64_t last_valid_frames{0};
+    uint64_t last_bucket_frames{0};
+    uint64_t stream_valid_frames{0};
+    uint64_t stream_bucket_frames{0};
+    uint64_t last_generated_tokens{0};
+    uint64_t last_decoder_steps{0};
+    uint64_t stream_generated_tokens{0};
+    uint64_t stream_decoder_steps{0};
+    uint64_t last_exact_window_hits{0};
+    uint64_t stream_exact_window_hits{0};
+    uint64_t stream_cross_kv_reuses{0};
+    uint64_t stream_l0_prompt_reuses{0};
     std::string vocab_path;
 
     bool is_streaming() const noexcept DICTATE_NONBLOCKING {
@@ -534,6 +546,18 @@ struct alignas(128) dictate_engine_c {
         last_draft_accepted = 0;
         stream_draft_offered = 0;
         stream_draft_accepted = 0;
+        last_valid_frames = 0;
+        last_bucket_frames = 0;
+        stream_valid_frames = 0;
+        stream_bucket_frames = 0;
+        last_generated_tokens = 0;
+        last_decoder_steps = 0;
+        stream_generated_tokens = 0;
+        stream_decoder_steps = 0;
+        last_exact_window_hits = 0;
+        stream_exact_window_hits = 0;
+        stream_cross_kv_reuses = 0;
+        stream_l0_prompt_reuses = 0;
         const SegmentResetState st = ctrl.reset_state.load(std::memory_order_acquire);
         active_segment_epoch = st.epoch;
     }
@@ -579,6 +603,18 @@ struct alignas(128) dictate_engine_c {
                 last_draft_accepted = 0;
                 stream_draft_offered = 0;
                 stream_draft_accepted = 0;
+                last_valid_frames = 0;
+                last_bucket_frames = 0;
+                stream_valid_frames = 0;
+                stream_bucket_frames = 0;
+                last_generated_tokens = 0;
+                last_decoder_steps = 0;
+                stream_generated_tokens = 0;
+                stream_decoder_steps = 0;
+                last_exact_window_hits = 0;
+                stream_exact_window_hits = 0;
+                stream_cross_kv_reuses = 0;
+                stream_l0_prompt_reuses = 0;
             }
             active_segment_epoch = rs.epoch;
         }
@@ -685,6 +721,18 @@ struct alignas(128) dictate_engine_c {
         guard->last_draft_accepted = ran_inference ? last_draft_accepted : 0u;
         guard->stream_draft_offered = stream_draft_offered;
         guard->stream_draft_accepted = stream_draft_accepted;
+        guard->last_valid_frames = ran_inference ? last_valid_frames : 0u;
+        guard->last_bucket_frames = ran_inference ? last_bucket_frames : 0u;
+        guard->stream_valid_frames = stream_valid_frames;
+        guard->stream_bucket_frames = stream_bucket_frames;
+        guard->last_generated_tokens = ran_inference ? last_generated_tokens : 0u;
+        guard->last_decoder_steps = ran_inference ? last_decoder_steps : 0u;
+        guard->stream_generated_tokens = stream_generated_tokens;
+        guard->stream_decoder_steps = stream_decoder_steps;
+        guard->last_exact_window_hits = ran_inference ? last_exact_window_hits : 0u;
+        guard->stream_exact_window_hits = stream_exact_window_hits;
+        guard->stream_cross_kv_reuses = stream_cross_kv_reuses;
+        guard->stream_l0_prompt_reuses = stream_l0_prompt_reuses;
 
         dictate_poll_snapshot_free(&out);
         out = guard.release();
@@ -710,6 +758,18 @@ struct alignas(128) dictate_engine_c {
         last_draft_accepted = uint64_t(tm.draft_accepted);
         stream_draft_offered += last_draft_offered;
         stream_draft_accepted += last_draft_accepted;
+        last_valid_frames = uint64_t(tm.valid_frames);
+        last_bucket_frames = uint64_t(tm.bucket_frames);
+        stream_valid_frames += last_valid_frames;
+        stream_bucket_frames += last_bucket_frames;
+        last_generated_tokens = uint64_t(tm.generated_tokens);
+        last_decoder_steps = uint64_t(tm.decoder_steps);
+        stream_generated_tokens += last_generated_tokens;
+        stream_decoder_steps += last_decoder_steps;
+        last_exact_window_hits = uint64_t(tm.exact_window_hits);
+        stream_exact_window_hits += last_exact_window_hits;
+        stream_cross_kv_reuses += uint64_t(tm.cross_kv_reuses);
+        stream_l0_prompt_reuses += uint64_t(tm.l0_prompt_reuses);
         return words;
     }
 
@@ -767,6 +827,23 @@ dictate_load_info_c make_load_info(const BundleInfo &inspected, Precision prec, 
     info_tmp.has_t32_bucket = tr.has_t32_bucket();
     info_tmp.has_t112_bucket = !inspected.has_shared_encoder && inspected.has_t112_bucket;
     info_tmp.stage_count = inspected.stage_count;
+    const Transcriber::LoadTiming &lt = tr.load_timing();
+    write_str(info_tmp.load_mode, sizeof(info_tmp.load_mode), lt.mode);
+    info_tmp.e5_warm = lt.e5_warm;
+    info_tmp.head_overlapped = lt.head_overlapped;
+    info_tmp.t32_skipped_cold = lt.t32_skipped_cold;
+    info_tmp.e5_hk_ms = lt.e5_hk_ms;
+    info_tmp.rdadvise_ms = lt.rdadvise_ms;
+    info_tmp.t112_ms = lt.t112_ms;
+    const size_t n_stages = std::min<size_t>(4u, lt.stage_ms_count);
+    info_tmp.stage_ms_count = n_stages;
+    for (size_t i = 0; i < n_stages; ++i)
+        info_tmp.stage_ms[i] = lt.stage_ms[i];
+    info_tmp.t32_ms = lt.t32_ms;
+    info_tmp.cpu_head_ms = lt.head_ms;
+    info_tmp.overlap_ms = lt.overlap_ms;
+    info_tmp.avail_mb = lt.avail_mb;
+    info_tmp.footprint_mb = lt.footprint_mb;
     return info_tmp;
 }
 } // namespace dictate::detail
@@ -1573,6 +1650,15 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
             out_result->rtf = rtf;
             out_result->chunks = tm.chunks;
             out_result->hotword_hits = tm.hotword_hits;
+            out_result->valid_frames = tm.valid_frames;
+            out_result->bucket_frames = tm.bucket_frames;
+            out_result->generated_tokens = tm.generated_tokens;
+            out_result->decoder_steps = tm.decoder_steps;
+            out_result->exact_window_hits = tm.exact_window_hits;
+            out_result->cross_kv_reuses = tm.cross_kv_reuses;
+            out_result->l0_prompt_reuses = tm.l0_prompt_reuses;
+            out_result->draft_offered = tm.draft_offered;
+            out_result->draft_accepted = tm.draft_accepted;
         }
         return 0;
     });
