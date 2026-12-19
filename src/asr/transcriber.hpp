@@ -26,6 +26,9 @@ class Transcriber {
         size_t bucket_frames = 0;
         // Exact Aho-Corasick hotword shallow-fusion phrase matches + spoken->canonical replacement hits in this pass.
         size_t hotword_hits = 0;
+        // Self-speculative prefix draft verification counts (0 <= draft_accepted <= draft_offered).
+        size_t draft_offered = 0;
+        size_t draft_accepted = 0;
         // Overlapped wall-clock duration when a heterogeneous backend pipelines ANE and CPU across chunks (0 = serial).
         double elapsed_ms = 0.0;
     };

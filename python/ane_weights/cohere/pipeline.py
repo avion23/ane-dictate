@@ -52,14 +52,17 @@ from ane_weights.cohere.spec import (
     PW2_DOWN_GAUGE,
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
+    DecoderQ4Policy,
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
     build_encoder_q4_protection_plan,
     cohere_ane_residual_scale,
+    cpu_head_schema_for_policy,
+    decoder_q4_policy_for_schema,
     estimate_bundle_footprint_bytes,
-    expected_cpu_head_v2_keys,
-    expected_cpu_head_v3_keys,
+    expected_cpu_head_keys_for_policy,
     plan_runtime_ane_stages,
+    resolve_decoder_q4_policy,
     resolve_encoder_op_fp8_scales,
     validate_bundle_jetsam_budget,
     validate_control_token_vitality,
@@ -407,15 +410,13 @@ def _audit_cohere_cpu_head_v2(
         raise ValueError(f"{head_path}: missing CPU head metadata")
 
     schema_version = meta.get("schema_version")
-    if schema_version not in ("cohere_cpu_head_v2", "cohere_cpu_head_v3"):
-        raise ValueError(
-            f"{head_path}: expected schema_version in ('cohere_cpu_head_v2', 'cohere_cpu_head_v3'), "
-            f"got {schema_version!r}"
-        )
-    is_v3 = schema_version == "cohere_cpu_head_v3"
+    try:
+        dec_policy = decoder_q4_policy_for_schema(str(schema_version))
+    except ValueError as exc:
+        raise ValueError(f"{head_path}: {exc}") from exc
     if meta.get("model_family") != "cohere_asr_v2":
         raise ValueError(f"{head_path}: expected model_family='cohere_asr_v2', got {meta.get('model_family')!r}")
-    expected_qfmt = "matrix4_b64_layers_matrix8_lm_head" if is_v3 else "matrix8_i8_f32"
+    _, expected_qfmt = cpu_head_schema_for_policy(dec_policy)
     if meta.get("quant_format") != expected_qfmt:
         raise ValueError(
             f"{head_path}: expected quant_format={expected_qfmt!r}, got {meta.get('quant_format')!r}"
@@ -428,7 +429,7 @@ def _audit_cohere_cpu_head_v2(
         )
 
     actual_keys = frozenset(k for k in header if k != "__metadata__")
-    expected_keys = expected_cpu_head_v3_keys(cfg) if is_v3 else expected_cpu_head_v2_keys(cfg)
+    expected_keys = expected_cpu_head_keys_for_policy(cfg, dec_policy)
     if actual_keys != expected_keys:
         extra = sorted(actual_keys - expected_keys)
         missing = sorted(expected_keys - actual_keys)
@@ -456,7 +457,10 @@ def _audit_cohere_cpu_head_v2(
         **{f"{site}.{key}": (cfg.dec_head_dim,) for site in ("self", "cross") for key in ("qn", "kn")},
     }
     for site, (rows, cols) in layer_dims.items():
-        if is_v3:
+        use_q4_site = dec_policy is DecoderQ4Policy.ALL or (
+            dec_policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and site != "ffn.down"
+        )
+        if use_q4_site:
             decoder_shapes[f"{site}.q4"] = (rows, cols // 2)
             decoder_shapes[f"{site}.s4"] = (rows, cols // 64)
         else:
@@ -1765,6 +1769,7 @@ def run_cohere_pipeline(
     buckets: tuple[int, ...] = (112,),
     multifunction: bool = False,
     decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
     dry_run: bool = False,
     allow_derived_source: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -1838,6 +1843,7 @@ def run_cohere_pipeline(
         )
     staging_parent: Path | None = None
 
+    eff_dec_policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
     report: dict[str, Any] = {
         "schema": "cohere_pipeline_report_v1",
         "created_utc": datetime.now(UTC).isoformat(),
@@ -1846,7 +1852,8 @@ def run_cohere_pipeline(
         "precision": precision,
         "buckets": list(buckets),
         "multifunction": bool(multifunction),
-        "decoder_q4": bool(decoder_q4),
+        "decoder_q4": eff_dec_policy is not DecoderQ4Policy.NONE,
+        "decoder_q4_policy": eff_dec_policy.value,
         "gptq_w4": bool(gptq_w4),
         "dry_run": dry_run,
         "promoted": False,
@@ -1940,8 +1947,8 @@ def run_cohere_pipeline(
         }
         if multifunction:
             export_kwargs["multifunction"] = True
-        if decoder_q4:
-            export_kwargs["decoder_q4"] = True
+        if eff_dec_policy is not DecoderQ4Policy.NONE:
+            export_kwargs["decoder_q4_policy"] = eff_dec_policy.value
         if allow_missing_fp8_scales:
             export_kwargs["allow_missing_fp8_scales"] = True
         if gptq_w4:
@@ -2084,6 +2091,15 @@ def add_cohere_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
         "--decoder-q4",
         action="store_true",
         help="Quantize decoder layer projections to block-64 Q4 (Matrix4 v3, -39%% cpu_head), keeping lm_head Q8.",
+    )
+    parser.add_argument(
+        "--decoder-q4-policy",
+        choices=("none", "all", "keep_ffn_down_i8"),
+        default=None,
+        help=(
+            "Decoder quantization policy: 'none' (v2 Matrix8), 'all' (v3 Q4_b64 layers + Matrix8 lm_head), or "
+            "'keep_ffn_down_i8' (v3_hybrid Q4_b64 layers keeping SwiGLU ffn.down + lm_head in Matrix8 INT8)."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -2291,6 +2307,7 @@ def run_cohere_pipeline_args(args: argparse.Namespace) -> int:
         buckets=buckets,
         multifunction=bool(getattr(args, "multifunction", False)),
         decoder_q4=bool(getattr(args, "decoder_q4", False)),
+        decoder_q4_policy=getattr(args, "decoder_q4_policy", None),
         dry_run=bool(args.dry_run),
         allow_derived_source=bool(args.allow_derived_source),
         allow_missing_fp8_scales=bool(args.allow_missing_fp8_scales),

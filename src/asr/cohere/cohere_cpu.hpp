@@ -545,7 +545,18 @@ class CohereDecoder {
         std::vector<double> dp;          // [words * f_cap]
         std::vector<int> back;           // [words * f_cap]
         std::vector<int> onset_f;        // [words]
+        std::vector<float> l0_prompt_x;  // [6 * dec_hidden] cached post-L0 self-attn 6-token prompt residual
+        std::vector<float> l0_prompt_k;  // [kv_heads][6][head_dim] cached post-RoPE L0 prompt self-attn K
+        std::vector<float> l0_prompt_v;  // [kv_heads][6][head_dim] cached L0 prompt self-attn V
+        const CohereDecoder *cached_cross_kv_owner = nullptr;
+        uint64_t cached_cross_kv_epoch = 0;
+        int cached_cross_kv_valid_t = 0;
+        const CohereDecoder *cached_l0_prompt_owner = nullptr;
+        std::array<int, 6> cached_l0_prompt_ids{{-1, -1, -1, -1, -1, -1}};
+        bool has_cached_l0_prompt = false;
         size_t hotword_hits = 0;         // terminal hotword trie matches in finalized gen_ids
+        size_t draft_offered = 0;        // speculative draft tokens offered in batched prefill
+        size_t draft_accepted = 0;       // speculative draft tokens matching greedy argmax
 
         size_t capacity_bytes() const noexcept;
         void trim() noexcept;
@@ -576,7 +587,7 @@ class CohereDecoder {
     std::vector<Word> decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
                              bool clean_mode, size_t lanes, Scratch &sc, const int *draft_ids = nullptr,
                              size_t draft_count = 0, size_t active_samples = 0,
-                             const CohereHotwordTrie *hotwords = nullptr) const;
+                             const CohereHotwordTrie *hotwords = nullptr, uint64_t enc_epoch = 0) const;
 
     // Read-only introspection for verifying RAII worker-team reuse across repeated decodes.
     const simd::LaneTeam *persistent_team() const { return team_.get(); }
@@ -646,7 +657,7 @@ class CohereBackend : public Transcriber {
     Language resolve_language(Language language) const noexcept;
     std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language,
                                            const int *draft_ids = nullptr, size_t draft_count = 0,
-                                           size_t active_samples = 0);
+                                           size_t active_samples = 0, uint64_t enc_epoch = 0);
 
     // Encodes samples[0..n) -> row-major [valid_t][enc_hidden] owned by subclass; returns valid_t (0 if too short).
     virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;
@@ -666,6 +677,7 @@ class CohereBackend : public Transcriber {
     LanguageMask active_languages_ = LanguageMask::all_supported();
     bool clean_mode_ = true;
     size_t lanes_ = 1;
+    uint64_t enc_epoch_ = 0;
 };
 
 } // namespace dictate::cohere

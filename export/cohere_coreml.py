@@ -53,16 +53,19 @@ from ane_weights.cohere.spec import (  # noqa: E402
     PW2_DOWN_GAUGE,
     SWIGLU_DOWN_GAUGE,
     CohereConfig,
+    DecoderQ4Policy,
     PrecisionTier,
     ane_rmsnorm_exponent_gauge,
     build_encoder_q4_protection_plan,
     classify_tensor_role,
     cohere_ane_residual_scale,
+    cpu_head_schema_for_policy,
+    decoder_q4_policy_for_schema,
     estimate_bundle_footprint_bytes,
-    expected_cpu_head_v2_keys,
-    expected_cpu_head_v3_keys,
+    expected_cpu_head_keys_for_policy,
     plan_runtime_ane_stages,
     qk_subnormal_lift_scale,
+    resolve_decoder_q4_policy,
     resolve_encoder_op_fp8_scales,
     validate_bundle_jetsam_budget,
     validate_control_token_vitality,
@@ -2384,7 +2387,13 @@ def quantize_matrix4_b64(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     Returns `(q4_u8 [R, C/2], scale_f16 [R, C/64])` where each 64-weight block packs 32 bytes:
     low nibble of byte[j] = u4[j] (w[0..31] + 8), high nibble = u4[j+32] (w[32..63] + 8), q in [-7, +7].
     """
-    arr = np.ascontiguousarray(w, dtype=np.float32)
+    raw_arr = np.asarray(w)
+    if np.issubdtype(raw_arr.dtype, np.integer) or np.issubdtype(raw_arr.dtype, np.bool_):
+        raise ValueError(
+            f"Refusing to quantize integer/pre-quantized tensor (dtype={raw_arr.dtype}) to Matrix4; "
+            "export directly from floating-point source weights"
+        )
+    arr = np.ascontiguousarray(raw_arr, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] % 64 != 0:
         raise ValueError(f"Matrix4 requires 2D [R, C] with C % 64 == 0, got {arr.shape}")
     if not np.all(np.isfinite(arr)):
@@ -2410,7 +2419,13 @@ def quantize_matrix4_b64(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def quantize_matrix8_i8(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Per-row symmetric INT8 quantization matching `src/asr/int8_gemv.cpp::quantize_vec` (vcvtnq_s32_f32)."""
-    arr = np.ascontiguousarray(w, dtype=np.float32)
+    raw_arr = np.asarray(w)
+    if np.issubdtype(raw_arr.dtype, np.integer) or np.issubdtype(raw_arr.dtype, np.bool_):
+        raise ValueError(
+            f"Refusing to quantize integer/pre-quantized tensor (dtype={raw_arr.dtype}) to Matrix8; "
+            "export directly from floating-point source weights"
+        )
+    arr = np.ascontiguousarray(raw_arr, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] % 16 != 0:
         raise ValueError(f"Matrix8 requires 2D [R, C] with C % 16 == 0, got {arr.shape}")
     if not np.all(np.isfinite(arr)):
@@ -2432,10 +2447,15 @@ def export_cpu_head_and_vocab(
     source_meta: Mapping[str, str] | None = None,
     *,
     decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
-    """Writes `cpu_head.safetensors` (v2 Matrix8 or v3 Matrix4 layers + Matrix8 lm_head + FP32 special embeds)
+    """Writes `cpu_head.safetensors` (v2, v3, or v3_hybrid + Matrix8 lm_head + FP32 special embeds)
     and `cohere_vocab.json`."""
     from safetensors.numpy import save_file
+
+    policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
+    if "dec.lm_head.q" in weights:
+        raise ValueError("Refusing to export cpu_head from an already-quantized cpu_head mapping")
 
     # 1. Parse tokenizer.json -> cohere_vocab.json and verify control-token vitality BEFORE exporting.
     tok_raw = json.loads((model_dir / "tokenizer.json").read_text(encoding="utf-8"))
@@ -2483,7 +2503,10 @@ def export_cpu_head_and_vocab(
         cpu_tensors[base + ".scale"] = sc
 
     def put_layer_linear(base: str, mat: np.ndarray) -> None:
-        if decoder_q4:
+        use_q4 = policy is DecoderQ4Policy.ALL or (
+            policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8 and not base.endswith(".ffn.down")
+        )
+        if use_q4:
             q4, s4 = quantize_matrix4_b64(mat)
             cpu_tensors[base + ".q4"] = q4
             cpu_tensors[base + ".s4"] = s4
@@ -2562,14 +2585,14 @@ def export_cpu_head_and_vocab(
         put_layer_linear(op + "ffn.gu", gu)
         put_layer_linear(op + "ffn.down", weights[lp + "ffn.down_proj.weight"])
 
-    expected_keys = expected_cpu_head_v3_keys(cfg) if decoder_q4 else expected_cpu_head_v2_keys(cfg)
+    schema_version, quant_format = cpu_head_schema_for_policy(policy)
+    expected_keys = expected_cpu_head_keys_for_policy(cfg, policy)
     actual_keys = frozenset(cpu_tensors.keys())
     if actual_keys != expected_keys:
         extra = sorted(actual_keys - expected_keys)
         missing = sorted(expected_keys - actual_keys)
-        tag = "cpu_head_v3" if decoder_q4 else "cpu_head_v2"
         raise ValueError(
-            f"{tag} dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
+            f"{schema_version} dead-tensor allowlist gate FAILED: extra={extra[:5]}, missing={missing[:5]}"
         )
 
     for key, tensor in cpu_tensors.items():
@@ -2578,8 +2601,8 @@ def export_cpu_head_and_vocab(
     head_path = out_dir / "cpu_head.safetensors"
     head_meta: dict[str, str] = {
         "model_family": "cohere_asr_v2",
-        "schema_version": "cohere_cpu_head_v3" if decoder_q4 else "cohere_cpu_head_v2",
-        "quant_format": "matrix4_b64_layers_matrix8_lm_head" if decoder_q4 else "matrix8_i8_f32",
+        "schema_version": schema_version,
+        "quant_format": quant_format,
         "ane_residual_scale": str(res_scale),
     }
     effective_meta = source_meta if source_meta is not None else getattr(weights, "metadata", None)
@@ -2666,6 +2689,7 @@ def _map_hf_decoder_key_to_cpu_head_keys(
     cfg: CohereConfig,
     *,
     is_v3: bool = False,
+    policy: DecoderQ4Policy | None = None,
 ) -> tuple[str, ...]:
     prefix = "transf_decoder._decoder."
     if not hf_key.startswith(prefix):
@@ -2673,7 +2697,10 @@ def _map_hf_decoder_key_to_cpu_head_keys(
             f"weight_edit_manifest.json modifies non-decoder tensor {hf_key!r}; "
             "cannot reconcile against unedited stock encoder export"
         )
-    q_suf, s_suf = (".q4", ".s4") if is_v3 else (".q", ".scale")
+    eff_policy = policy if policy is not None else (DecoderQ4Policy.ALL if is_v3 else DecoderQ4Policy.NONE)
+    use_q4 = eff_policy is not DecoderQ4Policy.NONE
+    q_suf, s_suf = (".q4", ".s4") if use_q4 else (".q", ".scale")
+    down_q_suf, down_s_suf = (".q4", ".s4") if eff_policy is DecoderQ4Policy.ALL else (".q", ".scale")
     sub = hf_key[len(prefix) :]
     if sub == "embedding.token_embedding.weight":
         return ("dec.lm_head.q", "dec.lm_head.scale", "dec.embed_special.vecs")
@@ -2707,7 +2734,7 @@ def _map_hf_decoder_key_to_cpu_head_keys(
             "ffn_norm.weight": (f"dec.{li}.ffn_norm",),
             "ffn.gate_proj.weight": (f"dec.{li}.ffn.gu{q_suf}", f"dec.{li}.ffn.gu{s_suf}"),
             "ffn.up_proj.weight": (f"dec.{li}.ffn.gu{q_suf}", f"dec.{li}.ffn.gu{s_suf}"),
-            "ffn.down_proj.weight": (f"dec.{li}.ffn.down{q_suf}", f"dec.{li}.ffn.down{s_suf}"),
+            "ffn.down_proj.weight": (f"dec.{li}.ffn.down{down_q_suf}", f"dec.{li}.ffn.down{down_s_suf}"),
         }
         if tail in table:
             return table[tail]
@@ -2747,7 +2774,7 @@ def _verify_and_extract_derived_head_deltas(
             raise ValueError(f"Candidate cpu_head provenance mismatch: {c_meta}")
 
         cand_schema = c_meta.get("schema_version", "cohere_cpu_head_v2")
-        cand_is_v3 = cand_schema == "cohere_cpu_head_v3"
+        cand_policy = decoder_q4_policy_for_schema(cand_schema)
         control_ids = vocab_payload["control_ids"]
         pieces = vocab_payload["pieces"]
         assert isinstance(control_ids, Mapping) and isinstance(pieces, Sequence)
@@ -2758,17 +2785,19 @@ def _verify_and_extract_derived_head_deltas(
         stock_meta = stock_hdr.get("__metadata__") or {}
         if stock_meta.get("schema_version") != cand_schema:
             tmp_ref_dir = Path(tempfile.mkdtemp(prefix="cohere_stock_ref_"))
-            export_cpu_head_and_vocab(model_dir, stock_weights, cfg, tmp_ref_dir, decoder_q4=cand_is_v3)
+            export_cpu_head_and_vocab(
+                model_dir, stock_weights, cfg, tmp_ref_dir, decoder_q4_policy=cand_policy
+            )
             ref_head_path = tmp_ref_dir / "cpu_head.safetensors"
             stock_hdr, stock_off = read_safetensors_header(ref_head_path)
 
         allowed_diff_keys = frozenset(
             k
             for hf_key in edited_tensors
-            for k in _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, is_v3=cand_is_v3)
+            for k in _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=cand_policy)
         )
         stock_bytes = ref_head_path.read_bytes()
-        expected_keys = expected_cpu_head_v3_keys(cfg) if cand_is_v3 else expected_cpu_head_v2_keys(cfg)
+        expected_keys = expected_cpu_head_keys_for_policy(cfg, cand_policy)
         for key in sorted(expected_keys):
             s_info = stock_hdr[key]
             c_info = cand_hdr[key]
@@ -2787,7 +2816,7 @@ def _verify_and_extract_derived_head_deltas(
             safe_open(str(ref_head_path), framework="numpy") as s_sf,
         ):
             for hf_key, t_stat in edited_tensors.items():
-                mapped = _map_hf_decoder_key_to_cpu_head_keys(hf_key, cfg, is_v3=cand_is_v3)
+                mapped = _map_hf_decoder_key_to_cpu_head_keys(hf_key, cfg, policy=cand_policy)
                 req_norm = (
                     float(t_stat.get("applied_delta_frob_norm", 0.0))
                     if isinstance(t_stat, Mapping)
@@ -2832,9 +2861,11 @@ def reconcile_derived_cpu_head(
     vocab_payload: Mapping[str, object],
     pre_existing_heads: Sequence[tuple[str, bytes]],
     decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
     ignore_manifest: bool = False,
 ) -> tuple[dict[str, object], dict[str, np.ndarray]]:
     """Fail-closed authoritative reconciliation of cpu_head.safetensors against weight_edit_manifest.json."""
+    policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
     manifest_path = model_dir / "weight_edit_manifest.json"
     if ignore_manifest or not manifest_path.is_file():
         return {"reconciled": False, "source": "stock"}, {}
@@ -2858,7 +2889,7 @@ def reconcile_derived_cpu_head(
         return {"reconciled": False, "source": "manifest_empty", "stage": stage}, {}
 
     for hf_key in tensors:
-        _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, is_v3=decoder_q4)
+        _map_hf_decoder_key_to_cpu_head_keys(str(hf_key), cfg, policy=policy)
 
     ckpt_candidates: list[Path] = [model_dir / "model.safetensors"]
     out_ckpt_raw = raw_man.get("output_checkpoint")
@@ -2880,7 +2911,7 @@ def reconcile_derived_cpu_head(
                 raise ValueError(f"{cand_ckpt}: sha256 disagrees with {manifest_path} output_sha256")
             derived_w, derived_m = open_lazy_safetensors_f32(cand_ckpt)
             export_cpu_head_and_vocab(
-                model_dir, derived_w, cfg, out_dir, source_meta=derived_m, decoder_q4=decoder_q4
+                model_dir, derived_w, cfg, out_dir, source_meta=derived_m, decoder_q4_policy=policy
             )
             deltas = {
                 str(k): np.asarray(derived_w[str(k)], dtype=np.float32)
@@ -2894,7 +2925,7 @@ def reconcile_derived_cpu_head(
                 "edited_keys": sorted(str(k) for k in tensors),
             }, deltas
 
-    target_schema = "cohere_cpu_head_v3" if decoder_q4 else "cohere_cpu_head_v2"
+    target_schema, _ = cpu_head_schema_for_policy(policy)
     stock_head_path = out_dir / "cpu_head.safetensors"
     verified_payload: bytes | None = None
     verified_label: str | None = None
@@ -2952,7 +2983,7 @@ def reconcile_derived_cpu_head(
                 cfg,
                 out_dir,
                 source_meta=prov_meta,
-                decoder_q4=decoder_q4,
+                decoder_q4_policy=policy,
             )
         return {
             "reconciled": True,
@@ -2996,6 +3027,7 @@ def export_cohere_bundle(
     gptq_wk_use_col_weights: bool = False,
     gptq_gptaq_alpha: float = 0.15,
     decoder_q4: bool = False,
+    decoder_q4_policy: DecoderQ4Policy | str | None = None,
     multifunction: bool = False,
     ignore_weight_edit_manifest: bool = False,
     allow_missing_fp8_scales: bool = False,
@@ -3062,9 +3094,10 @@ def export_cohere_bundle(
             if cand_h.is_file():
                 pre_existing_heads.append((f"{sub_b}/cpu_head.safetensors", cand_h.read_bytes()))
 
+    policy = resolve_decoder_q4_policy(decoder_q4=decoder_q4, decoder_q4_policy=decoder_q4_policy)
     out_dir.mkdir(parents=True, exist_ok=True)
     vocab_payload, vitality = export_cpu_head_and_vocab(
-        model_dir, weights, cfg, out_dir, source_meta=meta, decoder_q4=decoder_q4
+        model_dir, weights, cfg, out_dir, source_meta=meta, decoder_q4_policy=policy
     )
     reconcile_report: dict[str, object] = {
         "reconciled": False,
@@ -3080,7 +3113,7 @@ def export_cohere_bundle(
             cfg=cfg,
             vocab_payload=vocab_payload,
             pre_existing_heads=pre_existing_heads,
-            decoder_q4=decoder_q4,
+            decoder_q4_policy=policy,
             ignore_manifest=ignore_weight_edit_manifest,
         )
         if reconcile_report.get("reconciled"):
@@ -3203,8 +3236,12 @@ def export_cohere_bundle(
 
     n_fp16_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.FP16)
     n_q8_ops = sum(1 for tier, _ in q4_plan.values() if tier is PrecisionTier.Q8_CHANNEL)
-    cpu_head_schema = "cohere_cpu_head_v3" if decoder_q4 else "cohere_cpu_head_v2"
-    cpu_head_label = "v3 Matrix4+Matrix8" if decoder_q4 else "v2 Matrix8"
+    cpu_head_schema, _ = cpu_head_schema_for_policy(policy)
+    cpu_head_label = (
+        "v3_hybrid Matrix4+ffn.down/lm_head Matrix8"
+        if policy is DecoderQ4Policy.KEEP_FFN_DOWN_I8
+        else ("v3 Matrix4+Matrix8" if policy is DecoderQ4Policy.ALL else "v2 Matrix8")
+    )
     print(
         f"[cohere_coreml] cpu_head.safetensors ({cpu_head_label}): {cpu_head_bytes / (1024 * 1024):.1f} MiB | "
         f"fp8_scales={len(fp8_scales)} | res_scale={cohere_ane_residual_scale(cfg)} | "
@@ -3215,7 +3252,8 @@ def export_cohere_bundle(
     report: dict[str, object] = {
         "model_type": "cohere_asr_v2",
         "cpu_head_schema": cpu_head_schema,
-        "decoder_q4": bool(decoder_q4),
+        "decoder_q4": policy is not DecoderQ4Policy.NONE,
+        "decoder_q4_policy": policy.value,
         "multifunction": bool(multifunction),
         "cpu_head_bytes": cpu_head_bytes,
         "cpu_head_reconciliation": reconcile_report,
@@ -3454,6 +3492,12 @@ def main() -> None:
         help="Quantize decoder layer projections to block-64 Q4 (Matrix4, -39%% cpu_head size), keeping lm_head Q8",
     )
     ap.add_argument(
+        "--decoder-q4-policy",
+        choices=("none", "all", "keep_ffn_down_i8"),
+        default=None,
+        help="Decoder quantization policy: none (v2 I8), all (v3 Q4), or keep_ffn_down_i8 (v3_hybrid Q4 + ffn.down I8)",
+    )
+    ap.add_argument(
         "--gptq-w4",
         action="store_true",
         help="Opt-in Sigma_X-GPTQ W4 quantization for W4_LUT body ops using activation Hessian calibration",
@@ -3592,6 +3636,7 @@ def main() -> None:
         gptq_split_qkv_fisher=not args.no_gptq_split_qkv,
         gptq_gptaq_alpha=args.gptq_gptaq_alpha,
         decoder_q4=args.decoder_q4,
+        decoder_q4_policy=args.decoder_q4_policy,
         multifunction=args.multifunction,
         allow_missing_fp8_scales=args.allow_missing_fp8_scales,
     )

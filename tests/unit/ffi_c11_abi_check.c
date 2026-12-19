@@ -47,7 +47,8 @@ int dictate_c11_abi_smoke_check(void) DICTATE_NONBLOCKING {
 
 int dictate_c11_abi_cold_check(void) {
     dictate_poll_snapshot_c snap = {0};
-    if (snap.segment_epoch != 0u || snap.dropped_samples != 0u)
+    if (snap.segment_epoch != 0u || snap.dropped_samples != 0u || snap.last_draft_offered != 0u ||
+        snap.last_draft_accepted != 0u || snap.stream_draft_offered != 0u || snap.stream_draft_accepted != 0u)
         return 1;
     if (!dictate_is_safe_manifest_rel_path("cpu_head.safetensors"))
         return 2;

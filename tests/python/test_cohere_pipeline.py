@@ -2120,3 +2120,184 @@ def test_verify_cohere_bundle_v3_matrix4_and_multifunction(tmp_path: Path) -> No
     # 4. --multifunction requires >= 2 distinct buckets.
     with pytest.raises(ValueError, match="--multifunction requires at least 2"):
         run_cohere_pipeline(root, buckets=(112,), multifunction=True, dry_run=True)
+
+
+def test_cohere_v3_hybrid_keep_ffn_down_i8_and_double_quant_guard(tmp_path: Path) -> None:
+    """Verifies Luoke-inspired v3_hybrid (keep_ffn_down_i8) export + verify + fail-closed double-quant guard."""
+    from safetensors import safe_open
+
+    from ane_weights.cohere.pipeline import _audit_cohere_cpu_head_v2
+    from ane_weights.cohere.spec import (
+        DecoderQ4Policy,
+        expected_cpu_head_v3_hybrid_keys,
+        resolve_decoder_q4_policy,
+    )
+
+    assert resolve_decoder_q4_policy(decoder_q4=False) is DecoderQ4Policy.NONE
+    assert resolve_decoder_q4_policy(decoder_q4=True) is DecoderQ4Policy.ALL
+    assert resolve_decoder_q4_policy(decoder_q4_policy="keep_ffn_down_i8") is DecoderQ4Policy.KEEP_FFN_DOWN_I8
+    with pytest.raises(ValueError, match="Conflicting decoder_q4=True"):
+        resolve_decoder_q4_policy(decoder_q4=True, decoder_q4_policy="none")
+    with pytest.raises(ValueError, match="is not a valid DecoderQ4Policy"):
+        resolve_decoder_q4_policy(decoder_q4_policy="bogus_policy")
+
+    exporter = _load_exporter_module()
+
+    with pytest.raises(ValueError, match="Refusing to quantize integer/pre-quantized tensor"):
+        exporter.quantize_matrix8_i8(np.ones((4, 64), dtype=np.int8))
+    with pytest.raises(ValueError, match="Refusing to quantize integer/pre-quantized tensor"):
+        exporter.quantize_matrix4_b64(np.ones((4, 64), dtype=np.uint8))
+
+    rng = np.random.default_rng(20261218)
+    model_dir = tmp_path / "hybrid_src"
+    model_dir.mkdir()
+    hf_cfg = {
+        "model_type": "cohere_asr_v2",
+        "encoder_config": {
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "intermediate_size": 128,
+            "conv_kernel_size": 5,
+            "subsampling_factor": 8,
+            "subsampling_conv_channels": 16,
+            "num_mel_bins": 16,
+            "rms_norm_eps": 2.44140625e-10,
+            "rope_parameters": {"rope_theta": 10000.0},
+        },
+        "decoder_config": {
+            "vocab_size": 64,
+            "hidden_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "intermediate_size": 128,
+        },
+        "alignment_head_config": {
+            "word_timestamp_layer": 1,
+            "vocab_size": 48,
+            "word_boundary_layer": 1,
+            "hidden_size": 16,
+            "kernel_size": 3,
+            "word_boundary_dilations": [1],
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(hf_cfg), encoding="utf-8")
+    required_controls = [
+        "\u2581",
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|endoftext|>",
+        "<|nospeech|>",
+        "<|pnc|>",
+        "<|nopnc|>",
+        "<|clean|>",
+        "<|verbatim|>",
+        "<|unklang|>",
+        *(f"<|{lang}|>" for lang in sorted(COHERE_SUPPORTED_LANGUAGES)),
+    ]
+    vocab = {f"tok_{i}": i for i in range(64)}
+    for idx, tok in enumerate(required_controls):
+        vocab.pop(f"tok_{idx}")
+        vocab[tok] = idx
+    for i in range(48, 56):
+        vocab.pop(f"tok_{i}")
+        vocab[f"<|spltoken{i}|>"] = i
+    (model_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": vocab}, "added_tokens": []}), encoding="utf-8"
+    )
+    emb = rng.normal(0.0, 0.12, size=(64, 64)).astype(np.float32)
+    unused_dir = np.ones((64,), dtype=np.float32) / 8.0
+    for i in range(48, 56):
+        emb[i] = unused_dir * 0.04
+    for idx in range(len(required_controls)):
+        v = rng.normal(0.0, 0.1, size=(64,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        emb[idx] = v / np.linalg.norm(v) * 0.35
+
+    weights: dict[str, np.ndarray] = {
+        "preprocessor.featurizer.fb": np.ones((16, 17), dtype=np.float32),
+        "preprocessor.featurizer.window": np.ones((32,), dtype=np.float32),
+        "encoder.pre_encode.conv.0.weight": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "encoder.pre_encode.conv.0.bias": np.zeros((16,), dtype=np.float32),
+        "encoder.pre_encode.conv.2.weight": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "encoder.pre_encode.conv.2.bias": np.zeros((16,), dtype=np.float32),
+        "encoder.pre_encode.conv.3.weight": np.ones((16, 16, 1, 1), dtype=np.float32),
+        "encoder.pre_encode.conv.3.bias": np.zeros((16,), dtype=np.float32),
+        "encoder.pre_encode.conv.5.weight": np.ones((16, 1, 3, 3), dtype=np.float32),
+        "encoder.pre_encode.conv.5.bias": np.zeros((16,), dtype=np.float32),
+        "encoder.pre_encode.conv.6.weight": np.ones((16, 16, 1, 1), dtype=np.float32),
+        "encoder.pre_encode.conv.6.bias": np.zeros((16,), dtype=np.float32),
+        "encoder.pre_encode.out.weight": np.ones((64, 32), dtype=np.float32),
+        "encoder.pre_encode.out.bias": np.zeros((64,), dtype=np.float32),
+        "transf_decoder._decoder.embedding.token_embedding.weight": emb,
+        "transf_decoder._decoder.encoder_bridge.weight": np.eye(64, dtype=np.float32),
+        "transf_decoder._decoder.final_norm.weight": np.ones((64,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_norm.weight": np.ones((64,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.q_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.self_attention.k_proj.weight": rng.normal(0, 0.1, (32, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.self_attention.v_proj.weight": rng.normal(0, 0.1, (32, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.self_attention.o_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.self_attention.q_norm.weight": np.ones((16,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.self_attention.k_norm.weight": np.ones((16,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.cross_norm.weight": np.ones((64,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.q_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.k_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.v_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.o_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(
+            np.float32
+        ),
+        "transf_decoder._decoder.layers.0.cross_attention.q_norm.weight": np.ones((16,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.cross_attention.k_norm.weight": np.ones((16,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.ffn_norm.weight": np.ones((64,), dtype=np.float32),
+        "transf_decoder._decoder.layers.0.ffn.gate_proj.weight": rng.normal(0, 0.1, (128, 64)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.ffn.up_proj.weight": rng.normal(0, 0.1, (128, 64)).astype(np.float32),
+        "transf_decoder._decoder.layers.0.ffn.down_proj.weight": rng.normal(0, 0.25, (64, 128)).astype(np.float32),
+    }
+    save_safetensors_numpy(model_dir / "model.stock.safetensors", weights, metadata={"residual_stream_scale": "64"})
+    cfg = inspect_cohere_checkpoint(model_dir).config
+
+    out_hybrid = tmp_path / "out_hybrid"
+    out_hybrid.mkdir()
+    exporter.export_cpu_head_and_vocab(
+        model_dir,
+        weights,
+        cfg,
+        out_hybrid,
+        source_meta={"residual_stream_scale": "64"},
+        decoder_q4_policy=DecoderQ4Policy.KEEP_FFN_DOWN_I8,
+    )
+    meta = read_safetensors_metadata(out_hybrid / "cpu_head.safetensors")
+    assert meta["schema_version"] == "cohere_cpu_head_v3_hybrid"
+    assert meta["quant_format"] == "matrix4_b64_layers_matrix8_ffn_down_lm_head"
+
+    with safe_open(out_hybrid / "cpu_head.safetensors", framework="numpy") as fh:
+        assert frozenset(fh.keys()) == expected_cpu_head_v3_hybrid_keys(cfg)
+        assert "dec.0.ffn.down.q" in fh.keys() and "dec.0.ffn.down.scale" in fh.keys()
+        assert "dec.0.ffn.gu.q4" in fh.keys() and "dec.0.self.qkv.q4" in fh.keys()
+    vocab_payload = json.loads((out_hybrid / "cohere_vocab.json").read_text(encoding="utf-8"))
+    head_rep = _audit_cohere_cpu_head_v2(
+        out_hybrid / "cpu_head.safetensors",
+        cfg,
+        vocab_payload["control_ids"],
+        vocab_payload["pieces"],
+    )
+    assert head_rep["schema_version"] == "cohere_cpu_head_v3_hybrid"
+    assert head_rep["quant_format"] == "matrix4_b64_layers_matrix8_ffn_down_lm_head"
+    assert head_rep["matrix4_count"] == 6
+    assert head_rep["matrix8_count"] == 2
