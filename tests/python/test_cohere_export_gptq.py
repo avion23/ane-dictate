@@ -1156,8 +1156,6 @@ def test_vectorized_palettize_helpers_batched_plan_and_e3_mil_flags(
     import subprocess
     import types as py_types
 
-    import coremltools as ct
-
     exp = _load_cohere_exporter()
     rng = np.random.default_rng(20261221)
 
@@ -1203,6 +1201,7 @@ def test_vectorized_palettize_helpers_batched_plan_and_e3_mil_flags(
     monkeypatch.undo()
 
     # 3. E3 MIL flags: fold_qnorm_scale removes 1 mul/layer with parity; use_rcp_guard shrinks real_div to [1,1,1,T].
+    ct = pytest.importorskip("coremltools")
     from dataclasses import replace
 
     cfg_2l, weights = _make_synthetic_cohere_encoder(
