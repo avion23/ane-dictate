@@ -7,6 +7,7 @@
 #include "core/types.hpp"
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -436,6 +437,53 @@ template <typename T> struct ScratchAllocator {
 
 template <typename T> using ScratchVec = std::vector<T, ScratchAllocator<T>>;
 
+// Typed view over mmap/new byte storage allowing zero-copy O(1) std::swap aliasing across disjoint phases
+// with distinct element widths (e.g. FP32 subsampling arenas shared with FP16 decoder self-KV cache).
+template <typename T> struct SharedScratchVec {
+    static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                  "SharedScratchVec requires trivially copyable types within default-new alignment");
+    using value_type = T;
+    ScratchVec<uint8_t> raw;
+
+    T *data() noexcept {
+        assert(raw.empty() || (reinterpret_cast<uintptr_t>(raw.data()) % alignof(T)) == 0);
+        return reinterpret_cast<T *>(raw.data());
+    }
+    const T *data() const noexcept {
+        assert(raw.empty() || (reinterpret_cast<uintptr_t>(raw.data()) % alignof(T)) == 0);
+        return reinterpret_cast<const T *>(raw.data());
+    }
+    T &operator[](size_t i) noexcept { return data()[i]; }
+    const T &operator[](size_t i) const noexcept { return data()[i]; }
+    size_t size() const noexcept { return raw.size() / sizeof(T); }
+    size_t capacity() const noexcept { return raw.capacity() / sizeof(T); }
+    size_t capacity_bytes() const noexcept { return raw.capacity(); }
+    bool empty() const noexcept { return size() == 0; }
+    void clear() noexcept { raw.clear(); }
+    void reserve(size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T))
+            throw std::bad_alloc();
+        raw.reserve(n * sizeof(T));
+    }
+    void resize(size_t n) {
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T))
+            throw std::bad_alloc();
+        raw.resize(n * sizeof(T));
+    }
+};
+
+struct LogitSummary {
+    double z_sum = 0.0;
+    int best_id = 0;
+    float best_logit = -std::numeric_limits<float>::infinity();
+    float second_logit = -std::numeric_limits<float>::infinity();
+    bool valid = false;
+};
+
+// Single-pass NEON logit summary and chunked monoid reduction (exposed for parity tests & microbenchmarks).
+LogitSummary summarize_logits(const float *logits, int n_vocab);
+LogitSummary summarize_logits_chunked(const float *logits, int n_vocab, int chunk_size);
+
 struct CohereMelScratch {
     std::vector<float> padded;
     std::vector<float> mel_mf;
@@ -472,9 +520,9 @@ struct CohereMelFrontend {
 
 struct CohereSubsampling {
     struct Scratch {
-        ScratchVec<float> a;       // [256 * hw2] (x2) and reused for feat [4096 * h3]
-        ScratchVec<float> block;   // tiled col / per-lane L2-hot blocks / x5 / FP16->FP32 out_w tile
-        std::vector<float> planar; // [enc_hidden][out_t]
+        SharedScratchVec<float> a;     // [256 * hw2] (x2) and reused for feat [4096 * h3]
+        SharedScratchVec<float> block; // tiled col / per-lane L2-hot blocks / x5 / FP16->FP32 out_w tile
+        std::vector<float> planar;     // [enc_hidden][out_t]
 
         size_t capacity_bytes() const noexcept;
         void trim() noexcept;
@@ -526,10 +574,10 @@ class CohereDecoder {
     };
 
     struct Scratch {
-        ScratchVec<float16_t> cross_k;   // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
-        ScratchVec<float16_t> cross_v;   // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
-        ScratchVec<float> self_k;        // [layers][kv_heads][max_pos][head_dim]
-        ScratchVec<float> self_v;        // [layers][kv_heads][max_pos][head_dim]
+        ScratchVec<float16_t> cross_k;       // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        ScratchVec<float16_t> cross_v;       // [layers][q_heads][valid_t][head_dim] (IEEE binary16)
+        SharedScratchVec<float16_t> self_k;  // [layers][kv_heads][max_pos][head_dim] (IEEE binary16)
+        SharedScratchVec<float16_t> self_v;  // [layers][kv_heads][max_pos][head_dim] (IEEE binary16)
         ScratchVec<float> logits;        // [verif_cap * dec_vocab] (reused in Phase 1 as cross_kv workspace)
         std::vector<float> scores;       // [max_pos] self-attention score slice
         std::vector<float> cross_scores; // [q_heads][align_up_32(valid_t)] per-head cross-attn scores
@@ -614,18 +662,19 @@ class CohereBackend : public Transcriber {
   protected:
     explicit CohereBackend(CohereCpuHead &&head);
 
-    // Shares sub_scratch_.{a,block} with dec_scratch_.{self_k,self_v} during CPU frontend execution (disjoint from
-    // decoder_.decode()) via RAII O(1) std::swap with zero extra heap allocation.
+    // Shares sub_scratch_.{a,block} (FP32) with dec_scratch_.{self_k,self_v} (FP16) during CPU frontend execution
+    // (disjoint from decoder_.decode()) via RAII O(1) raw byte-storage swap with zero extra heap allocation.
     struct ScratchShareGuard {
-        ScratchVec<float> &a, &blk, &sk, &sv;
+        SharedScratchVec<float> &a, &blk;
+        SharedScratchVec<float16_t> &sk, &sv;
         ScratchShareGuard(CohereSubsampling::Scratch &sub_sc, CohereDecoder::Scratch &dec_sc) noexcept
             : a(sub_sc.a), blk(sub_sc.block), sk(dec_sc.self_k), sv(dec_sc.self_v) {
-            std::swap(a, sk);
-            std::swap(blk, sv);
+            std::swap(a.raw, sk.raw);
+            std::swap(blk.raw, sv.raw);
         }
         ~ScratchShareGuard() noexcept {
-            std::swap(a, sk);
-            std::swap(blk, sv);
+            std::swap(a.raw, sk.raw);
+            std::swap(blk.raw, sv.raw);
         }
         ScratchShareGuard(const ScratchShareGuard &) = delete;
         ScratchShareGuard &operator=(const ScratchShareGuard &) = delete;

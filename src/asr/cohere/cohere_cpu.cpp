@@ -375,6 +375,69 @@ void rmsnorm_and_rope_vec(const float *src, float *dst, const float *w, const fl
     }
 }
 
+// Fused single-pass RMSNorm + 1D half-split RoPE storing IEEE binary16 with Inf/NaN/overflow detection.
+[[nodiscard]] bool rmsnorm_and_rope_to_f16(const float *src, float16_t *dst, const float *w, const float *cos_tab,
+                                           const float *sin_tab, int head_dim, float eps) noexcept {
+    const float inv_rms = inv_rms_f64_neon(src, size_t(head_dim), eps);
+    const float32x4_t vinv = vdupq_n_f32(inv_rms);
+    const uint32x4_t abs_mask = vdupq_n_u32(ane_io::f32_abs_mask);
+    const uint32x4_t limit = vdupq_n_u32(ane_io::f32_f16_overflow_bits);
+    uint32x4_t any_bad = vdupq_n_u32(0);
+    const int half = head_dim / 2;
+    const float *src_hi = src + half, *w_hi = w + half;
+    float16_t *dst_hi = dst + half;
+    int j = 0;
+    for (; j + 8 <= half; j += 8) {
+        const float32x4_t x1a = vmulq_f32(vmulq_f32(vld1q_f32(src + j), vinv), vld1q_f32(w + j));
+        const float32x4_t x2a = vmulq_f32(vmulq_f32(vld1q_f32(src_hi + j), vinv), vld1q_f32(w_hi + j));
+        const float32x4_t ca = vld1q_f32(cos_tab + j);
+        const float32x4_t sa = vld1q_f32(sin_tab + j);
+        const float32x4_t y1a = vfmsq_f32(vmulq_f32(x1a, ca), x2a, sa);
+        const float32x4_t y2a = vfmaq_f32(vmulq_f32(x2a, ca), x1a, sa);
+
+        const float32x4_t x1b = vmulq_f32(vmulq_f32(vld1q_f32(src + j + 4), vinv), vld1q_f32(w + j + 4));
+        const float32x4_t x2b = vmulq_f32(vmulq_f32(vld1q_f32(src_hi + j + 4), vinv), vld1q_f32(w_hi + j + 4));
+        const float32x4_t cb = vld1q_f32(cos_tab + j + 4);
+        const float32x4_t sb = vld1q_f32(sin_tab + j + 4);
+        const float32x4_t y1b = vfmsq_f32(vmulq_f32(x1b, cb), x2b, sb);
+        const float32x4_t y2b = vfmaq_f32(vmulq_f32(x2b, cb), x1b, sb);
+
+        any_bad = vorrq_u32(any_bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y1a), abs_mask), limit));
+        any_bad = vorrq_u32(any_bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y2a), abs_mask), limit));
+        any_bad = vorrq_u32(any_bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y1b), abs_mask), limit));
+        any_bad = vorrq_u32(any_bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y2b), abs_mask), limit));
+        vst1q_f16(dst + j, vcombine_f16(vcvt_f16_f32(y1a), vcvt_f16_f32(y1b)));
+        vst1q_f16(dst_hi + j, vcombine_f16(vcvt_f16_f32(y2a), vcvt_f16_f32(y2b)));
+    }
+    for (; j + 4 <= half; j += 4) {
+        const float32x4_t x1 = vmulq_f32(vmulq_f32(vld1q_f32(src + j), vinv), vld1q_f32(w + j));
+        const float32x4_t x2 = vmulq_f32(vmulq_f32(vld1q_f32(src_hi + j), vinv), vld1q_f32(w_hi + j));
+        const float32x4_t c = vld1q_f32(cos_tab + j);
+        const float32x4_t s = vld1q_f32(sin_tab + j);
+        const float32x4_t y1 = vfmsq_f32(vmulq_f32(x1, c), x2, s);
+        const float32x4_t y2 = vfmaq_f32(vmulq_f32(x2, c), x1, s);
+        any_bad = vorrq_u32(any_bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y1), abs_mask), limit));
+        any_bad = vorrq_u32(any_bad, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y2), abs_mask), limit));
+        vst1_f16(dst + j, vcvt_f16_f32(y1));
+        vst1_f16(dst_hi + j, vcvt_f16_f32(y2));
+    }
+    bool ok = vmaxvq_u32(any_bad) == 0u;
+    for (; j < half; ++j) {
+        const float x1 = (src[j] * inv_rms) * w[j];
+        const float x2 = (src_hi[j] * inv_rms) * w_hi[j];
+        const float y1 = x1 * cos_tab[j] - x2 * sin_tab[j];
+        const float y2 = x2 * cos_tab[j] + x1 * sin_tab[j];
+        uint32_t b1 = 0, b2 = 0;
+        std::memcpy(&b1, &y1, sizeof b1);
+        std::memcpy(&b2, &y2, sizeof b2);
+        if (!ane_io::f32_bits_fit_f16(b1) || !ane_io::f32_bits_fit_f16(b2))
+            ok = false;
+        dst[j] = static_cast<float16_t>(y1);
+        dst_hi[j] = static_cast<float16_t>(y2);
+    }
+    return ok;
+}
+
 template <typename T> inline void load_f32x8(const T *p, float32x4_t &lo, float32x4_t &hi) noexcept {
     if constexpr (std::is_same_v<T, float16_t>) {
         const float16x8_t h = vld1q_f16(p);
@@ -444,14 +507,15 @@ void attn_scores_neon(const float *q, const T *k_rows, int n_rows, int hd, float
         scores[t] = dot_neon(q, k_rows + size_t(t) * size_t(hd), hd) * scale;
 }
 
-// GQA-2 paired attention scores: reads each FP32 K row once into registers while matching attn_scores_neon FP32 order.
-void attn_scores_gqa2_neon(const float *q0, const float *q1, const float *k_rows, int n_rows, int hd, float scale,
+// GQA-2 paired attention scores over FP32 or FP16 K rows: reads each K row once into registers while widening to FP32.
+template <typename T>
+void attn_scores_gqa2_neon(const float *q0, const float *q1, const T *k_rows, int n_rows, int hd, float scale,
                            float *scores0, float *scores1) noexcept {
     const float32x4_t vscale = vdupq_n_f32(scale);
     int t = 0;
     for (; t + 4 <= n_rows; t += 4) {
-        const float *k0 = k_rows + size_t(t) * size_t(hd);
-        const float *k1 = k0 + hd, *k2 = k1 + hd, *k3 = k2 + hd;
+        const T *k0 = k_rows + size_t(t) * size_t(hd);
+        const T *k1 = k0 + hd, *k2 = k1 + hd, *k3 = k2 + hd;
         float32x4_t ae0 = vdupq_n_f32(0.f), ao0 = ae0, ae1 = ae0, ao1 = ae0;
         float32x4_t ae2 = ae0, ao2 = ae0, ae3 = ae0, ao3 = ae0;
         float32x4_t be0 = ae0, bo0 = ae0, be1 = ae0, bo1 = ae0;
@@ -460,14 +524,16 @@ void attn_scores_gqa2_neon(const float *q0, const float *q1, const float *k_rows
         for (; j + 8 <= hd; j += 8) {
             const float32x4_t qa0 = vld1q_f32(q0 + j), qa1 = vld1q_f32(q0 + j + 4);
             const float32x4_t qb0 = vld1q_f32(q1 + j), qb1 = vld1q_f32(q1 + j + 4);
-            const float32x4_t k00 = vld1q_f32(k0 + j), k01 = vld1q_f32(k0 + j + 4);
-            const float32x4_t k10 = vld1q_f32(k1 + j), k11 = vld1q_f32(k1 + j + 4);
+            float32x4_t k00, k01, k10, k11;
+            load_f32x8(k0 + j, k00, k01);
+            load_f32x8(k1 + j, k10, k11);
             ae0 = vfmaq_f32(ae0, qa0, k00); ao0 = vfmaq_f32(ao0, qa1, k01);
             ae1 = vfmaq_f32(ae1, qa0, k10); ao1 = vfmaq_f32(ao1, qa1, k11);
             be0 = vfmaq_f32(be0, qb0, k00); bo0 = vfmaq_f32(bo0, qb1, k01);
             be1 = vfmaq_f32(be1, qb0, k10); bo1 = vfmaq_f32(bo1, qb1, k11);
-            const float32x4_t k20 = vld1q_f32(k2 + j), k21 = vld1q_f32(k2 + j + 4);
-            const float32x4_t k30 = vld1q_f32(k3 + j), k31 = vld1q_f32(k3 + j + 4);
+            float32x4_t k20, k21, k30, k31;
+            load_f32x8(k2 + j, k20, k21);
+            load_f32x8(k3 + j, k30, k31);
             ae2 = vfmaq_f32(ae2, qa0, k20); ao2 = vfmaq_f32(ao2, qa1, k21);
             ae3 = vfmaq_f32(ae3, qa0, k30); ao3 = vfmaq_f32(ao3, qa1, k31);
             be2 = vfmaq_f32(be2, qb0, k20); bo2 = vfmaq_f32(bo2, qb1, k21);
@@ -482,9 +548,9 @@ void attn_scores_gqa2_neon(const float *q0, const float *q1, const float *k_rows
         if (j < hd) {
             for (int r = 0; r < 4; ++r) {
                 float t0 = 0.f, t1 = 0.f;
-                const float *kr = k_rows + size_t(t + r) * size_t(hd);
+                const T *kr = k_rows + size_t(t + r) * size_t(hd);
                 for (int jj = j; jj < hd; ++jj) {
-                    const float kv = kr[jj];
+                    const float kv = float(kr[jj]);
                     t0 += q0[jj] * kv;
                     t1 += q1[jj] * kv;
                 }
@@ -494,11 +560,12 @@ void attn_scores_gqa2_neon(const float *q0, const float *q1, const float *k_rows
         }
     }
     for (; t < n_rows; ++t) {
-        const float *k = k_rows + size_t(t) * size_t(hd);
+        const T *k = k_rows + size_t(t) * size_t(hd);
         float32x4_t ae = vdupq_n_f32(0.f), ao = ae, be = ae, bo = ae;
         int j = 0;
         for (; j + 8 <= hd; j += 8) {
-            const float32x4_t k0 = vld1q_f32(k + j), k1 = vld1q_f32(k + j + 4);
+            float32x4_t k0, k1;
+            load_f32x8(k + j, k0, k1);
             ae = vfmaq_f32(ae, vld1q_f32(q0 + j), k0);
             ao = vfmaq_f32(ao, vld1q_f32(q0 + j + 4), k1);
             be = vfmaq_f32(be, vld1q_f32(q1 + j), k0);
@@ -506,7 +573,7 @@ void attn_scores_gqa2_neon(const float *q0, const float *q1, const float *k_rows
         }
         float s0 = vaddvq_f32(vaddq_f32(ae, ao)), s1 = vaddvq_f32(vaddq_f32(be, bo));
         for (; j < hd; ++j) {
-            const float kv = k[j];
+            const float kv = float(k[j]);
             s0 += q0[j] * kv;
             s1 += q1[j] * kv;
         }
@@ -652,8 +719,9 @@ void weighted_sum_rows_neon(const float *probs, const T *rows, int n_rows, int h
     }
 }
 
-// GQA-2 paired weighted sum: reads each FP32 V row once into registers and accumulates two head outputs across 32-float tiles.
-void weighted_sum_gqa2_neon(const float *probs0, const float *probs1, const float *rows, int n_rows, int head_dim,
+// GQA-2 paired weighted sum over FP32 or FP16 V rows: reads each V row once into registers across 32-float tiles.
+template <typename T>
+void weighted_sum_gqa2_neon(const float *probs0, const float *probs1, const T *rows, int n_rows, int head_dim,
                             float *out0, float *out1) noexcept {
     int j = 0;
     for (; j + 32 <= head_dim; j += 32) {
@@ -665,20 +733,21 @@ void weighted_sum_gqa2_neon(const float *probs0, const float *probs1, const floa
             const float p0 = probs0[t], p1 = probs1[t];
             if (p0 == 0.f && p1 == 0.f)
                 continue;
-            const float *v = rows + size_t(t) * size_t(head_dim) + j;
+            const T *v = rows + size_t(t) * size_t(head_dim) + j;
             const float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
-            const float32x4_t v0 = vld1q_f32(v + 0),  v1 = vld1q_f32(v + 4);
-            const float32x4_t v2 = vld1q_f32(v + 8),  v3 = vld1q_f32(v + 12);
-            aa0 = vfmaq_f32(aa0, v0, vp0); bb0 = vfmaq_f32(bb0, v0, vp1);
-            aa1 = vfmaq_f32(aa1, v1, vp0); bb1 = vfmaq_f32(bb1, v1, vp1);
-            aa2 = vfmaq_f32(aa2, v2, vp0); bb2 = vfmaq_f32(bb2, v2, vp1);
-            aa3 = vfmaq_f32(aa3, v3, vp0); bb3 = vfmaq_f32(bb3, v3, vp1);
-            const float32x4_t v4 = vld1q_f32(v + 16), v5 = vld1q_f32(v + 20);
-            const float32x4_t v6 = vld1q_f32(v + 24), v7 = vld1q_f32(v + 28);
-            aa4 = vfmaq_f32(aa4, v4, vp0); bb4 = vfmaq_f32(bb4, v4, vp1);
-            aa5 = vfmaq_f32(aa5, v5, vp0); bb5 = vfmaq_f32(bb5, v5, vp1);
-            aa6 = vfmaq_f32(aa6, v6, vp0); bb6 = vfmaq_f32(bb6, v6, vp1);
-            aa7 = vfmaq_f32(aa7, v7, vp0); bb7 = vfmaq_f32(bb7, v7, vp1);
+            float32x4_t lo, hi;
+            load_f32x8(v + 0, lo, hi);
+            aa0 = vfmaq_f32(aa0, lo, vp0); bb0 = vfmaq_f32(bb0, lo, vp1);
+            aa1 = vfmaq_f32(aa1, hi, vp0); bb1 = vfmaq_f32(bb1, hi, vp1);
+            load_f32x8(v + 8, lo, hi);
+            aa2 = vfmaq_f32(aa2, lo, vp0); bb2 = vfmaq_f32(bb2, lo, vp1);
+            aa3 = vfmaq_f32(aa3, hi, vp0); bb3 = vfmaq_f32(bb3, hi, vp1);
+            load_f32x8(v + 16, lo, hi);
+            aa4 = vfmaq_f32(aa4, lo, vp0); bb4 = vfmaq_f32(bb4, lo, vp1);
+            aa5 = vfmaq_f32(aa5, hi, vp0); bb5 = vfmaq_f32(bb5, hi, vp1);
+            load_f32x8(v + 24, lo, hi);
+            aa6 = vfmaq_f32(aa6, lo, vp0); bb6 = vfmaq_f32(bb6, lo, vp1);
+            aa7 = vfmaq_f32(aa7, hi, vp0); bb7 = vfmaq_f32(bb7, hi, vp1);
         }
         vst1q_f32(out0 + j + 0, aa0);  vst1q_f32(out1 + j + 0, bb0);
         vst1q_f32(out0 + j + 4, aa1);  vst1q_f32(out1 + j + 4, bb1);
@@ -696,16 +765,20 @@ void weighted_sum_gqa2_neon(const float *probs0, const float *probs1, const floa
             const float p0 = probs0[t], p1 = probs1[t];
             if (p0 == 0.f && p1 == 0.f)
                 continue;
-            const float *v_row = rows + size_t(t) * size_t(head_dim);
+            const T *v_row = rows + size_t(t) * size_t(head_dim);
             const float32x4_t vp0 = vdupq_n_f32(p0), vp1 = vdupq_n_f32(p1);
             int jj = j;
             for (; jj + 4 <= head_dim; jj += 4) {
-                const float32x4_t vv = vld1q_f32(v_row + jj);
+                float32x4_t vv;
+                if constexpr (std::is_same_v<T, float16_t>)
+                    vv = vcvt_f32_f16(vld1_f16(v_row + jj));
+                else
+                    vv = vld1q_f32(v_row + jj);
                 vst1q_f32(out0 + jj, vfmaq_f32(vld1q_f32(out0 + jj), vv, vp0));
                 vst1q_f32(out1 + jj, vfmaq_f32(vld1q_f32(out1 + jj), vv, vp1));
             }
             for (; jj < head_dim; ++jj) {
-                const float vv = v_row[jj];
+                const float vv = float(v_row[jj]);
                 out0[jj] += p0 * vv;
                 out1[jj] += p1 * vv;
             }
@@ -772,26 +845,20 @@ void parallel_for_checked(simd::LaneTeam &team, int count, bool enable_parallel,
         throw std::runtime_error(err_msg);
 }
 
-struct LogitSummary {
-    int best_id = 0;
-    float best_logit = -std::numeric_limits<float>::infinity();
-    float second_logit = -std::numeric_limits<float>::infinity();
-    double z_sum = 0.0;
-};
-
-// Hybrid NEON 16-wide top-1/top-2 + tail-pruned partition sum (diff > -22.f): fast-skips blocks completely below
-// cutoff and vectorizes active blocks via fast_exp_nonpos_f32x4 without scalar std::exp loops.
-LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
+// Hybrid NEON 16-wide top-1/top-2 + tail-pruned partition sum (diff > -22.f) over a contiguous logit chunk.
+// Associative/commutative merge enables zero-barrier reduction inside lm_head worker lanes while logits stay L1/L2-hot.
+LogitSummary summarize_logits_chunk_neon(const float *logits, int len, int base_offset) noexcept {
     LogitSummary out{};
-    if (n_vocab <= 0)
+    if (len <= 0)
         return out;
+    out.valid = true;
 
     float best_logit = logits[0];
     int v = 0;
-    if (n_vocab >= 16) {
+    if (len >= 16) {
         float32x4_t m0 = vld1q_f32(logits), m1 = vld1q_f32(logits + 4);
         float32x4_t m2 = vld1q_f32(logits + 8), m3 = vld1q_f32(logits + 12);
-        for (v = 16; v + 16 <= n_vocab; v += 16) {
+        for (v = 16; v + 16 <= len; v += 16) {
             m0 = vmaxq_f32(m0, vld1q_f32(logits + v));
             m1 = vmaxq_f32(m1, vld1q_f32(logits + v + 4));
             m2 = vmaxq_f32(m2, vld1q_f32(logits + v + 8));
@@ -799,11 +866,12 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
         }
         best_logit = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
     }
-    for (; v < n_vocab; ++v) {
+    for (; v < len; ++v) {
         if (std::isnan(logits[v]) || logits[v] > best_logit)
             best_logit = logits[v];
     }
     if (!std::isfinite(best_logit)) {
+        out.best_id = base_offset;
         out.best_logit = best_logit;
         return out;
     }
@@ -816,7 +884,7 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
     uint32x4_t neg_eq_cnt = vdupq_n_u32(0u);
     float64x2_t z0 = vdupq_n_f64(0.0), z1 = vdupq_n_f64(0.0);
 
-    for (v = 0; v + 16 <= n_vocab; v += 16) {
+    for (v = 0; v + 16 <= len; v += 16) {
         const float32x4_t a0 = vld1q_f32(logits + v), a1 = vld1q_f32(logits + v + 4);
         const float32x4_t a2 = vld1q_f32(logits + v + 8), a3 = vld1q_f32(logits + v + 12);
         const float32x4_t d0 = vsubq_f32(a0, vbest), d1 = vsubq_f32(a1, vbest);
@@ -857,7 +925,7 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
     double z_sum = vaddvq_f64(vaddq_f64(z0, z1));
     float second_logit = vmaxvq_f32(vmaxq_f32(vmaxq_f32(s0, s1), vmaxq_f32(s2, s3)));
     uint32_t eq_total = uint32_t(0) - vaddvq_u32(neg_eq_cnt);
-    for (; v < n_vocab; ++v) {
+    for (; v < len; ++v) {
         const float lg = logits[v];
         if (lg == best_logit) {
             if (best_id < 0)
@@ -872,13 +940,61 @@ LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
     }
     if (eq_total >= 2u)
         second_logit = best_logit;
-    assert(best_id >= 0 && z_sum >= 1.0);
-    if (best_id < 0 || !(z_sum >= 1.0))
-        throw std::runtime_error("cohere: invalid logit summary");
-    out.best_id = best_id;
+    out.best_id = best_id >= 0 ? (base_offset + best_id) : -1;
     out.best_logit = best_logit;
     out.second_logit = second_logit;
     out.z_sum = z_sum;
+    return out;
+}
+
+LogitSummary merge_logit_summary(LogitSummary a, LogitSummary b) noexcept {
+    if (!a.valid)
+        return b;
+    if (!b.valid)
+        return a;
+    if (std::isnan(a.best_logit) || std::isnan(b.best_logit)) {
+        LogitSummary r{};
+        r.valid = true;
+        r.best_logit = std::numeric_limits<float>::quiet_NaN();
+        return r;
+    }
+    const float pos_inf = std::numeric_limits<float>::infinity();
+    if (a.best_logit == pos_inf || b.best_logit == pos_inf) {
+        LogitSummary r{};
+        r.valid = true;
+        r.best_logit = pos_inf;
+        return r;
+    }
+    if (a.best_logit == -pos_inf)
+        return b;
+    if (b.best_logit == -pos_inf)
+        return a;
+    LogitSummary out{};
+    out.valid = true;
+    if (a.best_logit == b.best_logit) {
+        out.best_id = std::min(a.best_id, b.best_id);
+        out.best_logit = a.best_logit;
+        out.second_logit = a.best_logit;
+        out.z_sum = a.z_sum + b.z_sum;
+        return out;
+    }
+    const LogitSummary &hi = a.best_logit > b.best_logit ? a : b;
+    const LogitSummary &lo = a.best_logit > b.best_logit ? b : a;
+    out.best_id = hi.best_id;
+    out.best_logit = hi.best_logit;
+    out.second_logit = std::max(hi.second_logit, lo.best_logit);
+    const float delta = lo.best_logit - hi.best_logit;
+    out.z_sum = delta > -22.f ? (hi.z_sum + lo.z_sum * std::exp(double(delta))) : hi.z_sum;
+    return out;
+}
+
+LogitSummary summarize_logits_neon(const float *logits, int n_vocab) {
+    LogitSummary out = summarize_logits_chunk_neon(logits, n_vocab, 0);
+    if (n_vocab <= 0 || !std::isfinite(out.best_logit))
+        return out;
+    assert(out.best_id >= 0 && out.z_sum >= 1.0);
+    if (out.best_id < 0 || !(out.z_sum >= 1.0))
+        throw std::runtime_error("cohere: invalid logit summary");
     return out;
 }
 
@@ -954,7 +1070,15 @@ template <typename Vec> inline size_t vec_capacity_bytes(const Vec &v) noexcept 
     return v.capacity() * sizeof(typename Vec::value_type);
 }
 
+template <typename T> inline size_t vec_capacity_bytes(const SharedScratchVec<T> &v) noexcept {
+    return v.capacity_bytes();
+}
+
 template <typename Vec> inline void release_vector(Vec &v) noexcept { Vec().swap(v); }
+
+template <typename T> inline void release_vector(SharedScratchVec<T> &v) noexcept {
+    ScratchVec<uint8_t>().swap(v.raw);
+}
 
 template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(ScratchT &sc, Fn &&fn) noexcept {
     fn(sc.cross_k);
@@ -1226,8 +1350,12 @@ struct DecodeSession {
             const float *kh_vec = k_ptr + size_t(kh * hd);
             const size_t cache_off =
                 ((size_t(l) * size_t(kv_heads) + size_t(kh)) * size_t(max_pos) + size_t(pos)) * size_t(hd);
-            rmsnorm_and_rope_vec(kh_vec, sc.self_k.data() + cache_off, ly.self_kn.data(), c_tab, s_tab, hd, eps);
-            std::copy_n(v_ptr + size_t(kh * hd), hd, sc.self_v.data() + cache_off);
+            if (!rmsnorm_and_rope_to_f16(kh_vec, sc.self_k.data() + cache_off, ly.self_kn.data(), c_tab, s_tab, hd,
+                                         eps)) {
+                throw std::runtime_error("cohere: non-finite or out-of-range self-attention K");
+            }
+            if (!ane_io::to_f16(v_ptr + size_t(kh * hd), sc.self_v.data() + cache_off, size_t(hd)))
+                throw std::runtime_error("cohere: non-finite or out-of-range self-attention V");
         }
     }
 
@@ -1373,17 +1501,29 @@ struct DecodeSession {
         return p_null >= p1 || (active_frames <= 5 && p1 < 0.35f && p_null >= 0.15f);
     }
 
-    // Applies exact FP32 special-token logit overrides, optional acoustically gated Aho-Corasick hotword shallow
-    // fusion, selects greedy argmax, and returns true on terminal stop.
-    bool commit_step(float *logits_row, const float *norm_row) {
-        for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
-            const int tid = int(dec.special_embeds.ids[i]);
-            if (tid < n_vocab && std::isfinite(logits_row[size_t(tid)]))
-                logits_row[size_t(tid)] = dot_neon(norm_row, dec.special_embeds.vecs.data() + i * size_t(d_dec), d_dec);
+    // Applies exact FP32 special-token logit overrides (or consumes fused worker-lane summaries), optional
+    // acoustically gated Aho-Corasick hotword shallow fusion, selects greedy argmax, and returns true on terminal stop.
+    bool commit_step(float *logits_row, const float *norm_row, const LogitSummary *precomputed = nullptr) {
+        LogitSummary ls{};
+        if (precomputed) {
+            ls = *precomputed;
+            if (!ls.valid || !std::isfinite(ls.best_logit))
+                throw std::runtime_error("cohere: non-finite decoder logits");
+            assert(ls.best_id >= 0 && ls.z_sum >= 1.0);
+            if (ls.best_id < 0 || !(ls.z_sum >= 1.0))
+                throw std::runtime_error("cohere: invalid logit summary");
+        } else {
+            for (size_t i = 0; i < dec.special_embeds.ids.size(); ++i) {
+                const int tid = int(dec.special_embeds.ids[i]);
+                if (tid < n_vocab && std::isfinite(logits_row[size_t(tid)])) {
+                    logits_row[size_t(tid)] =
+                        dot_neon(norm_row, dec.special_embeds.vecs.data() + i * size_t(d_dec), d_dec);
+                }
+            }
+            ls = summarize_logits_neon(logits_row, n_vocab);
+            if (!std::isfinite(ls.best_logit))
+                throw std::runtime_error("cohere: non-finite decoder logits");
         }
-        LogitSummary ls = summarize_logits_neon(logits_row, n_vocab);
-        if (!std::isfinite(ls.best_logit))
-            throw std::runtime_error("cohere: non-finite decoder logits");
         if (ls.best_id == dec.vocab.eos_id || ls.best_id == dec.vocab.nospeech_id)
             return true;
 
@@ -1505,11 +1645,69 @@ struct DecodeSession {
         }
 
         const int verif_len = span_len - out_offset;
+        assert(verif_len >= 1 && verif_len <= 1 + max_spec_draft_tokens);
         quantize_norm_rows_b64(sc.pf_x.data() + size_t(out_offset) * size_t(d_dec), dec.final_norm.data(), verif_len,
                                /*keep_norm=*/true, /*emit_bias8=*/false);
-        linear8_b64(dec.lm_head.view(), sc.q_buf.data(), sc.pf_s.data(), verif_len, sc.logits.data());
+
+        // Fuse special_embeds override + chunked LogitSummary reduction directly inside lm_head worker lanes
+        // while each chunk's logits remain hot in L1/L2, avoiding 2 single-threaded full passes post-barrier.
+        struct alignas(128) LaneLogitSummaries {
+            std::array<LogitSummary, 1 + max_spec_draft_tokens> s{};
+        };
+        std::array<LaneLogitSummaries, simd::LaneTeam::max_team_lanes> lane_sums;
+        const size_t active_slots = std::min(team.lanes(), simd::LaneTeam::max_team_lanes);
+        for (size_t l_i = 0; l_i < active_slots; ++l_i) {
+            for (int v = 0; v < verif_len; ++v)
+                lane_sums[l_i].s[size_t(v)] = LogitSummary{};
+        }
+        struct LmHeadHookCtx {
+            const CohereDecoder *dec;
+            const float *norm_rows;
+            float *logits;
+            int d_dec;
+            int n_vocab;
+            int verif_len;
+            std::array<LaneLogitSummaries, simd::LaneTeam::max_team_lanes> *lane_sums;
+        } hook_ctx{&dec, work, sc.logits.data(), d_dec, n_vocab, verif_len, &lane_sums};
+        const auto lm_hook = [](void *raw, size_t lane, size_t r0, size_t r1) {
+            auto &c = *static_cast<LmHeadHookCtx *>(raw);
+            if (r1 <= r0 || lane >= simd::LaneTeam::max_team_lanes)
+                return;
+            const auto &sp_ids = c.dec->special_embeds.ids;
+            const auto *sp_begin = sp_ids.data();
+            const auto *sp_end = sp_begin + sp_ids.size();
+            const auto *it_lo =
+                r0 <= size_t(0xFFFFu) ? std::lower_bound(sp_begin, sp_end, static_cast<uint16_t>(r0)) : sp_end;
+            const auto *it_hi =
+                r1 <= size_t(0xFFFFu) ? std::lower_bound(it_lo, sp_end, static_cast<uint16_t>(r1)) : sp_end;
+            const size_t chunk_len = r1 - r0;
+            for (int v = 0; v < c.verif_len; ++v) {
+                float *row = c.logits + size_t(v) * size_t(c.n_vocab);
+                const float *nrow = c.norm_rows + size_t(v) * size_t(c.d_dec);
+                for (const uint16_t *it = it_lo; it < it_hi; ++it) {
+                    const size_t sp_idx = size_t(it - sp_begin);
+                    const int tid = int(*it);
+                    if (tid < c.n_vocab && std::isfinite(row[size_t(tid)])) {
+                        row[size_t(tid)] =
+                            dot_neon(nrow, c.dec->special_embeds.vecs.data() + sp_idx * size_t(c.d_dec), c.d_dec);
+                    }
+                }
+                const LogitSummary chunk = summarize_logits_chunk_neon(row + r0, int(chunk_len), int(r0));
+                auto &dst = (*c.lane_sums)[lane].s[size_t(v)];
+                dst = merge_logit_summary(dst, chunk);
+            }
+        };
+        if (verif_len == 1)
+            team.gemv8_b64(dec.lm_head.view(), sc.q_buf.data(), sc.pf_s.data(), sc.logits.data(), lm_hook, &hook_ctx);
+        else
+            team.gemm8_b64(dec.lm_head.view(), sc.q_buf.data(), sc.pf_s.data(), size_t(verif_len), sc.logits.data(),
+                           lm_hook, &hook_ctx);
+
         for (int v = 0; v < verif_len; ++v) {
-            if (commit_step(sc.logits.data() + size_t(v) * size_t(n_vocab), work + size_t(v) * size_t(d_dec)))
+            LogitSummary merged{};
+            for (size_t l_i = 0; l_i < active_slots; ++l_i)
+                merged = merge_logit_summary(merged, lane_sums[l_i].s[size_t(v)]);
+            if (commit_step(sc.logits.data() + size_t(v) * size_t(n_vocab), work + size_t(v) * size_t(d_dec), &merged))
                 return true;
             if (v < draft_len && sc.gen_ids.back() != draft_ids[v])
                 return false;
@@ -1959,6 +2157,24 @@ void CohereDecoder::Scratch::trim() noexcept {
 }
 
 void silu_fast_inplace(float *buf, size_t len) { silu_apply_inplace<false>(buf, len); }
+
+LogitSummary summarize_logits(const float *logits, int n_vocab) { return summarize_logits_neon(logits, n_vocab); }
+
+LogitSummary summarize_logits_chunked(const float *logits, int n_vocab, int chunk_size) {
+    if (n_vocab <= 0 || chunk_size <= 0)
+        return summarize_logits_neon(logits, n_vocab);
+    LogitSummary merged{};
+    for (int off = 0; off < n_vocab; off += chunk_size) {
+        const int len = std::min(chunk_size, n_vocab - off);
+        merged = merge_logit_summary(merged, summarize_logits_chunk_neon(logits + off, len, off));
+    }
+    if (!merged.valid || !std::isfinite(merged.best_logit))
+        return merged;
+    assert(merged.best_id >= 0 && merged.z_sum >= 1.0);
+    if (merged.best_id < 0 || !(merged.z_sum >= 1.0))
+        throw std::runtime_error("cohere: invalid logit summary");
+    return merged;
+}
 
 std::array<int, 6> CohereVocab::build_prompt(Language language, bool clean, bool punctuate) const {
     if (!punctuate)
@@ -2652,8 +2868,8 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     const size_t eff_lanes = (team && team->lanes() > 1) ? std::min(base_lanes, team->lanes()) : size_t(1);
 
     // Pre-size sc.a so tiled x2 [256*max_tile_hw2] and final feat [4096*h3] alias (disjoint phases) ahead of x5
-    // [256*hw3]: 3.50 MiB at h3=112 (fits inside decoder self_k 3.55 MiB, down from 7.00 MiB).
-    // sc.block holds only transient single-stage per-lane tiles: 2.26 MiB at h3=112 (fits inside self_v 3.55 MiB).
+    // [256*hw3]: 3.50 MiB at h3=112 (aliased with decoder FP16 self_k 1.77 MiB via SharedScratchVec).
+    // sc.block holds only transient single-stage per-lane tiles: 2.26 MiB at h3=112 (aliased with FP16 self_v 1.77 MiB).
     out_t = h3;
     const size_t t_len = size_t(out_t);
     const int max_tile_h2 = std::min(h2, 2 * sub_tile_h3 + 1);
