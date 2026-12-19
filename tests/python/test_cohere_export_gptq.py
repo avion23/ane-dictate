@@ -1290,7 +1290,7 @@ def test_build_stage_mil_use_split_and_use_sdpa(tmp_path: Path) -> None:
     import subprocess
     from dataclasses import replace
 
-    import coremltools as ct
+    ct = pytest.importorskip("coremltools")
 
     exp = _load_cohere_exporter()
     rng = np.random.default_rng(20261222)
