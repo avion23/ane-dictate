@@ -53,6 +53,9 @@ float quantize_vec(const float *x, int8_t *q, size_t n);
 // scales[act_blocks(n)] (n > 0, n % 16 == 0, n <= max_k). Blocks with peak < 2^-100 emit scale 0 and all-zero codes;
 // returns true iff at least one block has a non-zero scale. Throws on invalid n, null pointers, or non-finite values.
 bool quantize_vec_b64(const float *x, int8_t *q, float *scales, size_t n);
+// Overload emitting per-block `x_bias8[b] = 8 * sum(q[b*64..b*64+64))` in NEON registers during quantization
+// so Q4_b64 GEMV/GEMM skips the redundant standalone x-sum pass (`x_bias8` may be null to skip emitting sums).
+bool quantize_vec_b64(const float *x, int8_t *q, float *scales, int32_t *x_bias8, size_t n);
 
 // Quantizes row-major float32 w[rows][cols] into per-row symmetric INT8 (cols > 0, cols % 16 == 0, cols <= max_k).
 Matrix8 quantize_matrix(const float *w, const float *bias, size_t rows, size_t cols);
@@ -110,6 +113,12 @@ Matrix4 quantize_matrix4_b64(const float *w, const float *bias, size_t rows, siz
 // block-64 accumulation (gemv4_b64 and gemm4_b64 agree bit-for-bit across single-token and batched passes).
 void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y, size_t lanes = 1);
 void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y, size_t lanes = 1);
+// Precomputed `x_bias8` overloads (`x_bias8[t * (cols / 64) + b] = 8 * sum(x[t][b*64..b*64+64))`).
+// Passing non-null `x_bias8` eliminates the standalone reduction pass and stack buffer initialization.
+void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y,
+               size_t lanes = 1);
+void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch, float *y,
+               size_t lanes = 1);
 
 // Interactive worker lane count clamped to [1, 8] (engages both P-core L2 clusters on 8P+ M-series Pro/Max/Ultra,
 // or P+E cores with dynamic stealing on 2P+4E iPhone chips).
@@ -141,6 +150,9 @@ class LaneTeam {
     void gemm8_b64(Matrix8View m, const int8_t *x, const float *x_scales, size_t batch, float *y);
     void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, float *y);
     void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, size_t batch, float *y);
+    void gemv4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y);
+    void gemm4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
+                   float *y);
 
   private:
     static constexpr uint64_t kPhaseMask = 3ull;

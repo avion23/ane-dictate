@@ -738,6 +738,42 @@ void test_mel_frontend() {
         max_diff = std::max(max_diff, std::fabs(m_inc[i] - m_fresh[i]));
     check(max_diff < 1e-5f, "incremental cached mel matches fresh mel within 1e-5");
     check(max_diff == 0.f, "incremental cached mel is bit-identical to fresh mel");
+
+    // Sparse [lo4, hi4) CohereMelFrontend must match dense compute_log_mel_512(..., nullptr) 0-ULP bit-for-bit,
+    // and reject negative filterbank weights loudly.
+    {
+        std::vector<float> sparse_fb(size_t(dictate::cohere::mels) * size_t(dictate::cohere::bins), 0.f);
+        for (int m_idx = 0; m_idx < dictate::cohere::mels; ++m_idx) {
+            const int center = 1 + (m_idx * 2) % (dictate::cohere::bins - 2);
+            sparse_fb[size_t(m_idx) * size_t(dictate::cohere::bins) + size_t(center - 1)] = 0.25f;
+            sparse_fb[size_t(m_idx) * size_t(dictate::cohere::bins) + size_t(center)] = 0.5f;
+            sparse_fb[size_t(m_idx) * size_t(dictate::cohere::bins) + size_t(center + 1)] = 0.25f;
+        }
+        sparse_fb[127 * size_t(dictate::cohere::bins) + size_t(dictate::cohere::bins - 1)] = 0.125f; // Nyquist nonzero
+        dictate::cohere::CohereMelFrontend sparse_mel(sparse_fb, win);
+        dictate::cohere::CohereMelScratch sc_sparse, sc_dense;
+        int f_sp = 0;
+        const auto &m_sp = sparse_mel.compute(audio.data(), int(audio.size()), f_sp, sc_sparse);
+        constexpr dictate::dsp::MelSpec spec{dictate::cohere::preemphasis, dictate::cohere::log_guard,
+                                             dictate::cohere::norm_eps,    dictate::dsp::PadMode::zero,
+                                             true,                         2 * dictate::cohere::hop,
+                                             "non-finite"};
+        const dictate::dsp::FftSetup512 fft;
+        const auto &m_dn = dictate::dsp::compute_log_mel_512(
+            audio.data(), int(audio.size()), f_sp, sparse_mel.filterbank().data(), sparse_mel.hann512().data(), spec,
+            sc_dense, fft.setup, 1, nullptr, nullptr);
+        check(m_sp.size() == m_dn.size() && std::memcmp(m_sp.data(), m_dn.data(), m_sp.size() * sizeof(float)) == 0,
+              "sparse mel filterbank matches dense compute_log_mel_512 0-ULP bit-for-bit");
+
+        sparse_fb[10] = -0.01f;
+        bool threw_neg = false;
+        try {
+            (void)dictate::cohere::CohereMelFrontend(sparse_fb, win);
+        } catch (const std::invalid_argument &) {
+            threw_neg = true;
+        }
+        check(threw_neg, "CohereMelFrontend rejects negative filterbank weight loudly");
+    }
 }
 
 void test_fast_neon_silu_accuracy() {
