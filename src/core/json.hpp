@@ -188,19 +188,21 @@ class JsonReader {
             fail("trailing bytes after JSON root");
     }
 
-    std::string read_string() {
+    void read_string_into(std::string &out) {
         expect('"');
-        std::string out;
+        out.clear();
+        size_t chunk_start = pos_;
         while (pos_ < src_.size()) {
             const char ch = src_[pos_++];
-            if (ch == '"')
-                return out;
+            if (ch == '"') {
+                out.append(src_.data() + chunk_start, (pos_ - 1u) - chunk_start);
+                return;
+            }
             if (static_cast<unsigned char>(ch) < 0x20u)
                 fail("unescaped control character in string");
-            if (ch != '\\') {
-                out.push_back(ch);
+            if (ch != '\\')
                 continue;
-            }
+            out.append(src_.data() + chunk_start, (pos_ - 1u) - chunk_start);
             if (pos_ >= src_.size())
                 fail("truncated string escape");
             const char esc = src_[pos_++];
@@ -223,8 +225,15 @@ class JsonReader {
             } else {
                 fail("invalid string escape");
             }
+            chunk_start = pos_;
         }
         fail("unterminated string");
+    }
+
+    std::string read_string() {
+        std::string out;
+        read_string_into(out);
+        return out;
     }
 
     uint64_t read_u64() {

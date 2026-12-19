@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <fstream>
@@ -37,17 +38,35 @@ namespace {
 
 constexpr int feat_dim = sub_channels * sub_freq; // 4096
 constexpr int conv0_block = 16;
-constexpr int conv0_tile_h2 = 56;
+constexpr int sub_tile_h3 = 16;
 static_assert(mels == dsp::mel_bands && n_fft == dsp::mel_n_fft && hop == dsp::mel_hop && bins == dsp::mel_bins);
 
 constexpr size_t align_up_32(size_t n) noexcept { return (n + 31u) & ~size_t(31u); }
 
-template <typename Fn> void parallel_stem(size_t lanes, dispatch_queue_t queue, Fn &&fn) {
-    if (lanes <= 1) {
-        fn(size_t(0));
+template <typename Fn> void parallel_stem_steal(size_t lanes, size_t n_tasks, simd::LaneTeam *team, Fn &&fn) {
+    if (lanes <= 1 || !team || team->lanes() <= 1 || n_tasks <= 1) {
+        for (size_t task = 0; task < n_tasks; ++task)
+            fn(size_t(0), task);
         return;
     }
-    dispatch_apply_f(lanes, queue, &fn, [](void *ctx, size_t lane) { (*static_cast<Fn *>(ctx))(lane); });
+    struct StemStealCtx {
+        std::remove_reference_t<Fn> *func;
+        size_t count;
+        alignas(128) std::atomic<size_t> next{0};
+        StemStealCtx(std::remove_reference_t<Fn> *f, size_t n) : func(f), count(n) {}
+    } ctx(&fn, n_tasks);
+    team->parallel_for_steal(
+        std::min(lanes, team->lanes()),
+        [](void *raw, size_t lane_id) {
+            auto &c = *static_cast<StemStealCtx *>(raw);
+            for (;;) {
+                const size_t task = c.next.fetch_add(1, std::memory_order_relaxed);
+                if (task >= c.count)
+                    break;
+                (*c.func)(lane_id, task);
+            }
+        },
+        &ctx);
 }
 
 // --- NEON Activations, RMSNorm, RoPE & Attention Microkernels ---
@@ -854,20 +873,25 @@ constexpr int parse_hex_byte(std::string_view piece) noexcept {
 
 static_assert(parse_hex_byte("<0x0A>") == 0x0A && parse_hex_byte("<0xGG>") == -1);
 
-std::string decode_vocab_piece(std::string_view piece) {
-    if (const int hex_b = parse_hex_byte(piece); hex_b >= 0)
-        return std::string(1, char(uint8_t(hex_b)));
-    std::string out;
-    out.reserve(piece.size());
-    for (size_t i = 0; i < piece.size();) {
-        if (piece.compare(i, kSentencePieceSpace.size(), kSentencePieceSpace) == 0) {
-            out += ' ';
-            i += kSentencePieceSpace.size();
-        } else {
-            out += piece[i++];
-        }
+void decode_vocab_piece_into(std::string_view piece, std::string &out) {
+    out.clear();
+    if (const int hex_b = parse_hex_byte(piece); hex_b >= 0) {
+        out.push_back(char(uint8_t(hex_b)));
+        return;
     }
-    return out;
+    out.reserve(piece.size());
+    size_t i = 0;
+    while (i < piece.size()) {
+        const size_t hit = piece.find(kSentencePieceSpace, i);
+        if (hit == std::string_view::npos) {
+            out.append(piece.data() + i, piece.size() - i);
+            break;
+        }
+        if (hit > i)
+            out.append(piece.data() + i, hit - i);
+        out.push_back(' ');
+        i = hit + kSentencePieceSpace.size();
+    }
 }
 
 void validate_cohere_vocab(const CohereVocab &v) {
@@ -977,6 +1001,9 @@ struct RawWord {
     size_t n_toks = 0;
     size_t lexical_toks = 0;
     float min_margin = 1.f;
+    double punct_log_prob_sum = 0.0;
+    size_t punct_n_toks = 0;
+    float punct_min_margin = 1.f;
     int onset_step = -1;
     int last_step = -1;
     int last_lexical_step = -1;
@@ -1262,11 +1289,9 @@ struct DecodeSession {
     }
 
     // Guard against degenerate periodic repetition loops (periods 1..8) within generated tokens.
-    // Verbatim mode (!clean_mode) preserves intentional repetitions, and clean mode preserves repetitions
-    // whenever the L2 cross-attention acoustic centroid is strictly advancing across the period.
+    // Clean mode trims at 4x (p<=4) / 3x (p>4); verbatim mode preserves intentional repetitions up to an emergency
+    // 6x cap. Both require non-advancing mean L2 cross-attention centroid across the full period.
     bool trim_repetition_loop() {
-        if (!clean_mode)
-            return false;
         const size_t g_sz = sc.gen_ids.size();
         const auto step_centroid = [&](size_t step_idx) noexcept -> double {
             const float *attn = sc.token_attn.data() + step_idx * size_t(valid_t);
@@ -1275,8 +1300,14 @@ struct DecodeSession {
                 num += double(t) * double(attn[t]);
             return num;
         };
+        const auto period_mean_centroid = [&](size_t end_excl, size_t p) noexcept -> double {
+            double sum = 0.0;
+            for (size_t k = end_excl - p; k < end_excl; ++k)
+                sum += step_centroid(k);
+            return sum / double(p);
+        };
         for (size_t p = 1; p <= 8; ++p) {
-            const size_t reps = p <= 4 ? 4 : 3;
+            const size_t reps = clean_mode ? (p <= 4 ? 4u : 3u) : 6u;
             if (g_sz < reps * p)
                 continue;
             const size_t cmp = (reps - 1) * p;
@@ -1287,11 +1318,12 @@ struct DecodeSession {
                     break;
                 }
             }
-            if (match && step_centroid(g_sz - 1) <= step_centroid(g_sz - 1 - p)) {
+            if (match && period_mean_centroid(g_sz, p) <= period_mean_centroid(g_sz - p, p)) {
                 const size_t trimmed = g_sz - cmp;
                 sc.gen_ids.resize(trimmed);
                 sc.gen_probs.resize(trimmed);
                 sc.gen_margins.resize(trimmed);
+                sc.history.resize(size_t(prompt_len) + trimmed);
                 return true;
             }
         }
@@ -1326,8 +1358,9 @@ struct DecodeSession {
         if (ls.best_id == dec.vocab.eos_id || ls.best_id == dec.vocab.nospeech_id)
             return true;
 
-        float p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
-        if (sc.gen_ids.empty() && step0_null_dominates(logits_row, ls, p1))
+        const float raw_p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
+        const float raw_p2 = ls.z_sum > 0.0 ? float(double(std::exp(ls.second_logit - ls.best_logit)) / ls.z_sum) : 0.f;
+        if (sc.gen_ids.empty() && step0_null_dominates(logits_row, ls, raw_p1))
             return true;
 
         if (hotwords && hotwords->has_trie()) {
@@ -1348,15 +1381,13 @@ struct DecodeSession {
                 ls = summarize_logits_neon(logits_row, n_vocab);
                 if (ls.best_id == dec.vocab.eos_id || ls.best_id == dec.vocab.nospeech_id)
                     return true;
-                p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
             }
             hw_state = hotwords->advance(hw_state, ls.best_id);
         }
 
-        const float p2 = ls.z_sum > 0.0 ? float(double(std::exp(ls.second_logit - ls.best_logit)) / ls.z_sum) : 0.f;
         sc.gen_ids.push_back(ls.best_id);
-        sc.gen_probs.push_back(std::clamp(p1, 0.f, 1.f));
-        sc.gen_margins.push_back(std::clamp(p1 - p2, 0.f, 1.f));
+        sc.gen_probs.push_back(std::clamp(raw_p1, 0.f, 1.f));
+        sc.gen_margins.push_back(std::clamp(raw_p1 - raw_p2, 0.f, 1.f));
         sc.history.push_back(ls.best_id);
         return trim_repetition_loop();
     }
@@ -1461,8 +1492,14 @@ struct DecodeSession {
         RawWord cur{};
         bool in_word = false;
         const auto flush = [&]() {
-            if (in_word && !cur.text.empty())
+            if (in_word && !cur.text.empty()) {
+                if (cur.n_toks == 0 && cur.punct_n_toks > 0) {
+                    cur.log_prob_sum = cur.punct_log_prob_sum;
+                    cur.n_toks = cur.punct_n_toks;
+                    cur.min_margin = cur.punct_min_margin;
+                }
                 raw_words.push_back(std::move(cur));
+            }
             cur = RawWord{};
             in_word = false;
         };
@@ -1473,8 +1510,10 @@ struct DecodeSession {
                 continue;
             const float gprob = sc.gen_probs[step];
             const float gmargin = sc.gen_margins[step];
+            const double glp = std::log(double(std::max(gprob, 1e-6f)));
             const std::string_view bytes = dec.vocab.decoded_bytes[size_t(gid)];
-            bool tok_recorded = false;
+            bool lex_recorded = false;
+            bool punct_recorded = false;
             for (size_t bi = 0; bi < bytes.size();) {
                 if (is_word_space_byte(bytes[bi])) {
                     flush();
@@ -1490,16 +1529,24 @@ struct DecodeSession {
                     cur.onset_step = int(step);
                 }
                 cur.last_step = int(step);
-                if (!is_punct_only_slice(slice)) {
+                const bool is_punct = is_punct_only_slice(slice);
+                if (!is_punct) {
                     cur.last_lexical_step = int(step);
                     cur.lexical_toks += 1;
                 }
                 cur.text.append(slice);
-                if (!tok_recorded) {
-                    cur.log_prob_sum += std::log(double(std::max(gprob, 1e-6f)));
+                if (is_punct) {
+                    if (!punct_recorded) {
+                        cur.punct_log_prob_sum += glp;
+                        cur.punct_n_toks += 1;
+                        cur.punct_min_margin = std::min(cur.punct_min_margin, gmargin);
+                        punct_recorded = true;
+                    }
+                } else if (!lex_recorded) {
+                    cur.log_prob_sum += glp;
                     cur.n_toks += 1;
                     cur.min_margin = std::min(cur.min_margin, gmargin);
-                    tok_recorded = true;
+                    lex_recorded = true;
                 }
                 bi = bj;
             }
@@ -1751,23 +1798,24 @@ CohereDecoder load_decoder_weights(ane_io::SafetensorsFile &st, const std::share
             m.scale_ptr = st.take_f16_view(base + ".s4", {rows, n_blk}, m.scale);
             const float16_t *sc_ptr = m.scales();
             const size_t total_sc = size_t(rows) * size_t(n_blk);
-            // take_f16_view already verified all_finite_f16; for finite IEEE-754 binary16, x < 0.f iff bits > 0x8000u.
+            // Fused IEEE-754 binary16 finite + non-negative check: accepts +0.0..65504 (< 0x7C00) and -0.0 (0x8000).
+            const uint16x8_t exp_lim_f16 = vdupq_n_u16(0x7C00u);
             const uint16x8_t neg_zero_f16 = vdupq_n_u16(0x8000u);
-            uint16x8_t neg_bad = vdupq_n_u16(0);
+            uint16x8_t all_ok = vdupq_n_u16(0xFFFFu);
             size_t i = 0;
             for (; i + 8 <= total_sc; i += 8) {
                 const uint16x8_t v = vreinterpretq_u16_f16(vld1q_f16(sc_ptr + i));
-                neg_bad = vorrq_u16(neg_bad, vcgtq_u16(v, neg_zero_f16));
+                all_ok = vandq_u16(all_ok, vorrq_u16(vcltq_u16(v, exp_lim_f16), vceqq_u16(v, neg_zero_f16)));
             }
-            bool any_neg = (vmaxvq_u16(neg_bad) != 0);
-            for (; !any_neg && i < total_sc; ++i) {
+            bool ok = (vminvq_u16(all_ok) == 0xFFFFu);
+            for (; ok && i < total_sc; ++i) {
                 uint16_t bits = 0;
                 std::memcpy(&bits, sc_ptr + i, sizeof(bits));
-                if (bits > 0x8000u)
-                    any_neg = true;
+                if (!(bits < 0x7C00u || bits == 0x8000u))
+                    ok = false;
             }
-            if (any_neg)
-                throw std::runtime_error("cohere: negative Matrix4 scale in " + base);
+            if (!ok)
+                throw std::runtime_error("cohere: invalid Matrix4 scale in " + base);
             return CohereLinear(std::move(m));
         }
         return CohereLinear(take_matrix8(base, rows, cols));
@@ -1919,6 +1967,13 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
     JsonReader r(raw, json_path);
     CohereVocab voc{};
     std::vector<int> special_list;
+    std::unordered_map<int, std::string> tracked_raw;
+    std::string piece_buf;
+    std::string decoded_buf;
+    bool saw_eos = false;
+    bool saw_nospeech = false;
+    bool saw_controls = false;
+    bool used_direct_decode = false;
 
     r.for_each_member([&](std::string_view key) {
         if (key == "enc_hidden")
@@ -1945,43 +2000,94 @@ CohereVocab load_cohere_vocab(const std::string &json_path) {
             voc.rms_norm_eps = float(r.read_double());
         else if (key == "rope_theta")
             voc.rope_theta = float(r.read_double());
-        else if (key == "eos_id")
+        else if (key == "eos_id") {
             voc.eos_id = r.read_int();
-        else if (key == "nospeech_id")
+            saw_eos = true;
+        } else if (key == "nospeech_id") {
             voc.nospeech_id = r.read_int();
-        else if (key == "max_length")
+            saw_nospeech = true;
+        } else if (key == "max_length")
             voc.max_length = r.read_int();
         else if (key == "control_ids") {
             r.for_each_member([&](std::string ckey) { voc.control_ids[std::move(ckey)] = r.read_int(); });
+            saw_controls = true;
         } else if (key == "special_ids") {
             r.for_each_element([&] { special_list.push_back(r.read_int()); });
         } else if (key == "pieces") {
             const size_t est = (voc.dec_vocab > 0 && voc.dec_vocab <= 65536) ? size_t(voc.dec_vocab) : 16384u;
-            voc.raw_pieces.reserve(est, est * 8u);
-            r.for_each_element([&] { voc.raw_pieces.push_back(r.read_string()); });
+            if (saw_eos && saw_nospeech && saw_controls && voc.dec_vocab > 0 && voc.dec_vocab <= 65536) {
+                used_direct_decode = true;
+                std::vector<uint8_t> track(size_t(voc.dec_vocab), 0);
+                if (voc.eos_id >= 0 && voc.eos_id < voc.dec_vocab)
+                    track[size_t(voc.eos_id)] = 1;
+                if (voc.nospeech_id >= 0 && voc.nospeech_id < voc.dec_vocab)
+                    track[size_t(voc.nospeech_id)] = 1;
+                for (const auto &[tok, tid] : voc.control_ids) {
+                    (void)tok;
+                    if (tid >= 0 && tid < voc.dec_vocab)
+                        track[size_t(tid)] = 1;
+                }
+                voc.byte_fallback_ids.fill(-1);
+                voc.decoded_bytes.reserve(est, est * 8u);
+                size_t pidx = 0;
+                r.for_each_element([&] {
+                    r.read_string_into(piece_buf);
+                    if (pidx < track.size() && track[pidx])
+                        tracked_raw.emplace(static_cast<int>(pidx), piece_buf);
+                    if (const int hb = parse_hex_byte(piece_buf); hb >= 0) {
+                        voc.byte_fallback_ids[size_t(hb)] = static_cast<int>(pidx);
+                        const char ch = char(uint8_t(hb));
+                        voc.decoded_bytes.push_back(std::string_view(&ch, 1));
+                    } else {
+                        decode_vocab_piece_into(piece_buf, decoded_buf);
+                        voc.decoded_bytes.push_back(decoded_buf);
+                    }
+                    ++pidx;
+                });
+            } else {
+                voc.raw_pieces.reserve(est, est * 8u);
+                r.for_each_element([&] {
+                    r.read_string_into(piece_buf);
+                    voc.raw_pieces.push_back(piece_buf);
+                });
+            }
         } else {
             r.skip_value();
         }
     });
     r.expect_eof();
 
-    if (voc.dec_vocab <= 0 || voc.dec_vocab > 65536 || int(voc.raw_pieces.size()) != voc.dec_vocab)
+    const size_t piece_count = used_direct_decode ? voc.decoded_bytes.size() : voc.raw_pieces.size();
+    if (voc.dec_vocab <= 0 || voc.dec_vocab > 65536 || int(piece_count) != voc.dec_vocab)
         throw std::runtime_error("cohere: invalid pieces count in " + json_path);
     validate_cohere_vocab(voc);
+    if (used_direct_decode) {
+        for (const auto &[tok, tid] : voc.control_ids) {
+            const auto it = tracked_raw.find(tid);
+            if (it == tracked_raw.end() || it->second != tok)
+                throw std::runtime_error("cohere: control_ids mismatch against vocabulary piece for " + tok);
+        }
+        if (const auto it = tracked_raw.find(voc.eos_id); it == tracked_raw.end() || it->second != "<|endoftext|>")
+            throw std::runtime_error("cohere: vocabulary piece at eos_id is not <|endoftext|>");
+        if (const auto it = tracked_raw.find(voc.nospeech_id); it == tracked_raw.end() || it->second != "<|nospeech|>")
+            throw std::runtime_error("cohere: vocabulary piece at nospeech_id is not <|nospeech|>");
+    } else {
+        voc.byte_fallback_ids.fill(-1);
+        voc.decoded_bytes.reserve(voc.raw_pieces.size(), voc.raw_pieces.arena_bytes());
+        for (size_t i = 0; i < voc.raw_pieces.size(); ++i) {
+            const std::string_view raw_p = voc.raw_pieces.view(i);
+            if (const int hb = parse_hex_byte(raw_p); hb >= 0)
+                voc.byte_fallback_ids[size_t(hb)] = static_cast<int>(i);
+            decode_vocab_piece_into(raw_p, decoded_buf);
+            voc.decoded_bytes.push_back(decoded_buf);
+        }
+        voc.raw_pieces.clear();
+    }
     voc.is_special.assign(size_t(voc.dec_vocab), 0);
     for (int sid : special_list) {
         if (sid >= 0 && sid < voc.dec_vocab)
             voc.is_special[size_t(sid)] = 1;
     }
-    voc.byte_fallback_ids.fill(-1);
-    voc.decoded_bytes.reserve(voc.raw_pieces.size(), voc.raw_pieces.arena_bytes());
-    for (size_t i = 0; i < voc.raw_pieces.size(); ++i) {
-        const std::string_view raw_p = voc.raw_pieces.view(i);
-        if (const int hb = parse_hex_byte(raw_p); hb >= 0)
-            voc.byte_fallback_ids[size_t(hb)] = static_cast<int>(i);
-        voc.decoded_bytes.push_back(decode_vocab_piece(raw_p));
-    }
-    voc.raw_pieces.clear();
     (void)voc.build_prompt(Language::detect, true, true);
     return voc;
 }
@@ -2496,7 +2602,8 @@ size_t CohereSubsampling::heap_weight_bytes() const noexcept {
     return total;
 }
 
-const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, Scratch &sc, int &out_t) const {
+const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, Scratch &sc, int &out_t,
+                                                 simd::LaneTeam *team) const {
     if (frames <= 0 || !mel) {
         out_t = 0;
         sc.planar.clear();
@@ -2505,90 +2612,98 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
     const int h1 = (frames + 1) / 2, w1 = mels / 2; // 64
     const int h2 = (h1 + 1) / 2, w2 = w1 / 2;       // 32
     const int h3 = (h2 + 1) / 2, w3 = w2 / 2;       // 16
-    const int hw2 = h2 * w2, hw3 = h3 * w3;
+    const int hw3 = h3 * w3;
 
-    const size_t eff_lanes =
+    const size_t base_lanes =
         std::min<size_t>(this->stem_lanes > 0 ? this->stem_lanes : simd::perf_lanes(), dsp::max_stem_lanes);
-    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    const size_t eff_lanes = (team && team->lanes() > 1) ? std::min(base_lanes, team->lanes()) : size_t(1);
 
-    // Pre-size sc.a [max(256*hw2, 4096*h3)] and sc.block once for all fused stages (zero mid-run reallocs).
-    float *x2 = dsp::reset_buf(sc.a, std::max(size_t(sub_channels) * size_t(hw2), size_t(feat_dim) * size_t(h3)));
-
-    const int max_tile_h1 = std::min(h1, 2 * conv0_tile_h2 + 1);
+    // Pre-size sc.a so tiled x2 [256*max_tile_hw2] and final feat [4096*h3] alias (disjoint phases) ahead of x5
+    // [256*hw3]: 3.50 MiB at h3=112 (fits inside decoder self_k 3.55 MiB, down from 7.00 MiB).
+    // sc.block holds only transient single-stage per-lane tiles: 2.26 MiB at h3=112 (fits inside self_v 3.55 MiB).
+    out_t = h3;
+    const size_t t_len = size_t(out_t);
+    const int max_tile_h2 = std::min(h2, 2 * sub_tile_h3 + 1);
+    const int max_tile_h1 = std::min(h1, 2 * max_tile_h2 + 1);
+    const size_t max_tile_hw2 = size_t(max_tile_h2) * size_t(w2);
     const size_t max_tile_hw1 = size_t(max_tile_h1) * size_t(w1);
+    const size_t x2_or_feat = align_up_32(std::max(size_t(sub_channels) * max_tile_hw2, size_t(feat_dim) * t_len));
+    const size_t x5_floats = align_up_32(size_t(sub_channels) * size_t(hw3));
+    float *sc_a = dsp::reset_buf(sc.a, x2_or_feat + x5_floats);
+    float *x2_tile = sc_a;
+    float *x5 = sc_a + x2_or_feat;
+
     const size_t conv0_need =
         align_up_32(size_t(dsp::conv0_taps) * max_tile_hw1) + eff_lanes * align_up_32(size_t(conv0_block) * max_tile_hw1);
-    const size_t x5_floats = align_up_32(size_t(sub_channels) * size_t(hw3));
-    const size_t pw1_lane_stride = align_up_32(size_t(conv0_block) * size_t(hw2));
-    const size_t pw2_lane_stride = align_up_32(size_t(conv0_block) * size_t(hw3));
-    constexpr int out_row_tile = 32;
+    const size_t pw1_need = eff_lanes * align_up_32(size_t(conv0_block) * max_tile_hw2);
+    const size_t pw2_need = eff_lanes * align_up_32(size_t(conv0_block) * size_t(hw3));
+    constexpr int out_row_tile = 16;
     const size_t out_lane_stride = align_up_32(size_t(out_row_tile) * size_t(feat_dim));
+    float *blk = dsp::reset_buf(sc.block, std::max({conv0_need, pw1_need, pw2_need, eff_lanes * out_lane_stride}));
 
-    float *blk = dsp::reset_buf(
-        sc.block, std::max({conv0_need, x5_floats + eff_lanes * pw1_lane_stride,
-                            x5_floats + eff_lanes * pw2_lane_stride, eff_lanes * out_lane_stride}));
+    const size_t n_cblk = size_t(sub_channels / conv0_block);
 
-    // 1. Height-tiled Conv0 (NEON im2col + sgemm + fast NEON SiLU) fused with DW1 into x2 [256][hw2].
-    for (int h2_0 = 0; h2_0 < h2; h2_0 += conv0_tile_h2) {
-        const int h2_1 = std::min(h2, h2_0 + conv0_tile_h2);
-        const int ih1_lo = std::max(0, 2 * h2_0 - 1);
-        const int tile_h1 = std::min(h1, 2 * h2_1) - ih1_lo;
-        const int tile_hw1 = tile_h1 * w1;
-        const int tile_h2 = h2_1 - h2_0;
-        const size_t lane_stride = align_up_32(size_t(conv0_block) * size_t(tile_hw1));
+    // 1. Fuse Conv0 + DW1 + PW1 + DW2 over h3 height tiles (tile_h3 = 16, conv0_block = 16) via work-stealing
+    // LaneTeam (0 GCD wakes, straggler-free across M-series clusters and iOS P+E cores).
+    for (int h3_0 = 0; h3_0 < h3; h3_0 += sub_tile_h3) {
+        const int h3_1 = std::min(h3, h3_0 + sub_tile_h3);
+        const int t_h3 = h3_1 - h3_0;
+        const int ih2_lo = std::max(0, 2 * h3_0 - 1);
+        const int ih2_hi = std::min(h2, 2 * h3_1);
+        const int t_h2 = ih2_hi - ih2_lo;
+        const int t_hw2 = t_h2 * w2;
+        const int ih1_lo = std::max(0, 2 * ih2_lo - 1);
+        const int ih1_hi = std::min(h1, 2 * ih2_hi);
+        const int t_h1 = ih1_hi - ih1_lo;
+        const int t_hw1 = t_h1 * w1;
+
+        const size_t x1_lane_stride = align_up_32(size_t(conv0_block) * size_t(t_hw1));
+        const size_t x3_lane_stride = align_up_32(size_t(conv0_block) * size_t(t_hw2));
         float *col = blk;
-        float *x1_lanes = blk + align_up_32(size_t(dsp::conv0_taps) * size_t(tile_hw1));
+        float *x1_lanes = blk + align_up_32(size_t(dsp::conv0_taps) * size_t(t_hw1));
 
-        dsp::im2col_3x3_s2_mel(mel, frames, w1, ih1_lo, tile_h1, col);
-        parallel_stem(eff_lanes, q, [&](size_t lane) {
-            float *x1 = x1_lanes + lane * lane_stride;
-            for (int c = int(lane) * conv0_block; c < sub_channels; c += int(eff_lanes) * conv0_block) {
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, tile_hw1, dsp::conv0_taps, 1.f,
-                            c0_wb.data() + size_t(c) * dsp::conv0_taps, dsp::conv0_taps, col, tile_hw1, 0.f, x1,
-                            tile_hw1);
-                silu_fast_inplace(x1, size_t(conv0_block) * size_t(tile_hw1));
-                dsp::depthwise_3x3_s2_tile<dsp::DwInputAct::none>(
-                    x1, conv0_block, tile_h1, w1, h1, ih1_lo, h2_0, tile_h2, h2, dw1_w.data() + size_t(c) * 9,
-                    dw1_b.data() + c, nullptr, x2 + size_t(c) * size_t(hw2));
-            }
+        dsp::im2col_3x3_s2_mel(mel, frames, w1, ih1_lo, t_h1, col);
+        parallel_stem_steal(eff_lanes, n_cblk, team, [&](size_t lane, size_t bi) {
+            const int c = int(bi) * conv0_block;
+            float *x1 = x1_lanes + lane * x1_lane_stride;
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, t_hw1, dsp::conv0_taps, 1.f,
+                        c0_wb.data() + size_t(c) * dsp::conv0_taps, dsp::conv0_taps, col, t_hw1, 0.f, x1, t_hw1);
+            silu_fast_inplace(x1, size_t(conv0_block) * size_t(t_hw1));
+            dsp::depthwise_3x3_s2_tile<dsp::DwInputAct::none>(
+                x1, conv0_block, t_h1, w1, h1, ih1_lo, ih2_lo, t_h2, t_h2, dw1_w.data() + size_t(c) * 9,
+                dw1_b.data() + c, nullptr, x2_tile + size_t(c) * size_t(t_hw2), ih2_lo);
+        });
+
+        parallel_stem_steal(eff_lanes, n_cblk, team, [&](size_t lane, size_t bi) {
+            const int c = int(bi) * conv0_block;
+            float *x3 = blk + lane * x3_lane_stride;
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, t_hw2, sub_channels, 1.f,
+                        pw1_w.data() + size_t(c) * size_t(sub_channels), sub_channels, x2_tile, t_hw2, 0.f, x3,
+                        t_hw2);
+            for (int k = 0; k < conv0_block; ++k)
+                silu_apply_inplace<true>(x3 + size_t(k) * size_t(t_hw2), size_t(t_hw2), pw1_b[size_t(c + k)]);
+            dsp::depthwise_3x3_s2_tile<dsp::DwInputAct::none>(
+                x3, conv0_block, t_h2, w2, h2, ih2_lo, h3_0, t_h3, h3, dw2_w.data() + size_t(c) * 9,
+                dw2_b.data() + c, nullptr, x5 + size_t(c) * size_t(hw3), 0);
         });
     }
 
-    // 2. Fused PW1 (1x1 + bias + fast NEON SiLU) + DW2 (3x3 stride 2) in L2-resident 16-ch blocks -> x5 [256][hw3].
-    float *x5 = blk;
-    float *pw1_tmp = blk + x5_floats;
-    parallel_stem(eff_lanes, q, [&](size_t lane) {
-        float *x3 = pw1_tmp + lane * pw1_lane_stride;
-        for (int c = int(lane) * conv0_block; c < sub_channels; c += int(eff_lanes) * conv0_block) {
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, hw2, sub_channels, 1.f,
-                        pw1_w.data() + size_t(c) * size_t(sub_channels), sub_channels, x2, hw2, 0.f, x3, hw2);
-            for (int k = 0; k < conv0_block; ++k)
-                silu_apply_inplace<true>(x3 + size_t(k) * size_t(hw2), size_t(hw2), pw1_b[size_t(c + k)]);
-            dsp::depthwise_3x3_s2_tile<dsp::DwInputAct::none>(x3, conv0_block, h2, w2, h2, 0, 0, h3, h3,
-                                                              dw2_w.data() + size_t(c) * 9, dw2_b.data() + c, nullptr,
-                                                              x5 + size_t(c) * size_t(hw3));
+    // 2. Fused PW2 (1x1 + bias + fast NEON SiLU) + repack [256][h3][16] -> feat [4096][h3] reusing dead x2_tile region.
+    float *feat = sc_a;
+    const size_t pw2_lane_stride = align_up_32(size_t(conv0_block) * size_t(hw3));
+    parallel_stem_steal(eff_lanes, n_cblk, team, [&](size_t lane, size_t bi) {
+        const int c = int(bi) * conv0_block;
+        float *x6 = blk + lane * pw2_lane_stride;
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, hw3, sub_channels, 1.f,
+                    pw2_w.data() + size_t(c) * size_t(sub_channels), sub_channels, x5, hw3, 0.f, x6, hw3);
+        for (int k = 0; k < conv0_block; ++k) {
+            float *src = x6 + size_t(k) * size_t(hw3);
+            silu_apply_inplace<true>(src, size_t(hw3), pw2_b[size_t(c + k)]);
+            vDSP_mtrans(src, 1, feat + size_t((c + k) * sub_freq) * t_len, 1, size_t(sub_freq), t_len);
         }
     });
 
-    // 3. Fused PW2 (1x1 + bias + fast NEON SiLU) + repack [256][h3][16] -> feat [4096][h3] in sc.a.
-    out_t = h3;
-    const size_t t_len = size_t(out_t);
-    float *feat = sc.a.data();
-    float *pw2_tmp = blk + x5_floats;
-    parallel_stem(eff_lanes, q, [&](size_t lane) {
-        float *x6 = pw2_tmp + lane * pw2_lane_stride;
-        for (int c = int(lane) * conv0_block; c < sub_channels; c += int(eff_lanes) * conv0_block) {
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, conv0_block, hw3, sub_channels, 1.f,
-                        pw2_w.data() + size_t(c) * size_t(sub_channels), sub_channels, x5, hw3, 0.f, x6, hw3);
-            for (int k = 0; k < conv0_block; ++k) {
-                float *src = x6 + size_t(k) * size_t(hw3);
-                silu_apply_inplace<true>(src, size_t(hw3), pw2_b[size_t(c + k)]);
-                vDSP_mtrans(src, 1, feat + size_t((c + k) * sub_freq) * size_t(h3), 1, size_t(sub_freq), size_t(h3));
-            }
-        }
-    });
-
-    // 4. Final linear projection planar = out_w * feat + out_b (widening 32-row L2-hot FP16 tiles on the fly).
+    // 3. Final linear projection planar = out_w * feat + out_b (widening 16-row L2-hot FP16 tiles on the fly).
     sc.planar.resize(size_t(enc_hidden) * t_len);
     const auto add_out_bias = [&](int r0, int r_cnt) {
         for (int k = 0; k < r_cnt; ++k) {
@@ -2597,15 +2712,15 @@ const std::vector<float> &CohereSubsampling::run(const float *mel, int frames, S
         }
     };
     if (const float16_t *w_f16 = out_weights_f16()) {
-        parallel_stem(eff_lanes, q, [&](size_t lane) {
+        const size_t n_oblk = size_t((enc_hidden + out_row_tile - 1) / out_row_tile);
+        parallel_stem_steal(eff_lanes, n_oblk, team, [&](size_t lane, size_t oi) {
+            const int r0 = int(oi) * out_row_tile;
+            const int r_cnt = std::min(out_row_tile, enc_hidden - r0);
             float *w_tile = blk + lane * out_lane_stride;
-            for (int r0 = int(lane) * out_row_tile; r0 < enc_hidden; r0 += int(eff_lanes) * out_row_tile) {
-                const int r_cnt = std::min(out_row_tile, enc_hidden - r0);
-                ane_io::f16_to_f32(w_f16 + size_t(r0) * size_t(feat_dim), w_tile, size_t(r_cnt) * size_t(feat_dim));
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, r_cnt, out_t, feat_dim, 1.f, w_tile, feat_dim,
-                            feat, out_t, 0.f, sc.planar.data() + size_t(r0) * t_len, out_t);
-                add_out_bias(r0, r_cnt);
-            }
+            ane_io::f16_to_f32(w_f16 + size_t(r0) * size_t(feat_dim), w_tile, size_t(r_cnt) * size_t(feat_dim));
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, r_cnt, out_t, feat_dim, 1.f, w_tile, feat_dim,
+                        feat, out_t, 0.f, sc.planar.data() + size_t(r0) * t_len, out_t);
+            add_out_bias(r0, r_cnt);
         });
     } else {
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, enc_hidden, out_t, feat_dim, 1.f, out_w.data(), feat_dim,
@@ -2633,6 +2748,11 @@ void CohereDecoder::warm_team(size_t lanes) const {
     const size_t eff_lanes = std::clamp<size_t>(lanes, 1, simd::LaneTeam::max_team_lanes);
     if (!team_ || team_->lanes() != eff_lanes)
         team_ = std::make_unique<simd::LaneTeam>(eff_lanes);
+}
+
+simd::LaneTeam *CohereDecoder::mutable_team(size_t lanes) const {
+    warm_team(lanes);
+    return team_.get();
 }
 
 std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_t n_samples, Language language,
@@ -2705,6 +2825,10 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
         lookup_embedding(sc.history.back(), sc.pf_x.data());
         done = session.step_span(/*base_pos=*/pos, /*span_len=*/1, /*out_offset=*/0, nullptr, 0);
     }
+    if (!done && int(sc.history.size()) >= session.max_pos) {
+        std::fprintf(stderr, "ane-dictate: cohere decoder truncated at max_gen=%d (valid_t=%d, tok_per_frame_cap=%d)\n",
+                     max_gen, valid_t, tok_per_frame_cap);
+    }
 
     sc.hotword_hits =
         (hotwords && hotwords->has_trie()) ? hotwords->count_matches(sc.gen_ids.data(), sc.gen_ids.size()) : 0;
@@ -2757,58 +2881,15 @@ CohereCpuHead load_cohere_cpu_head(const std::string &safetensors_path, CohereVo
     ane_io::SafetensorsFile st(safetensors_path);
     const auto &mapped = st.mapped_file();
 
-#if defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-    const size_t avail_mem = os_proc_available_memory();
-    const bool low_mem_willneed_only = (avail_mem < (128ULL << 20));
-    const bool allow_parallel_prefault = (avail_mem >= (256ULL << 20));
-#else
-    constexpr bool low_mem_willneed_only = false;
-    constexpr bool allow_parallel_prefault = true;
-#endif
-    constexpr size_t kMinParallelPrefaultBytes = 16ULL << 20;
-    constexpr size_t kPrefaultLanes = 4;
-    bool prefaulted_upfront = false;
-    if (mapped && !mapped->empty() && mapped->size() >= kMinParallelPrefaultBytes) {
-        const size_t total_bytes = mapped->size();
-        if (low_mem_willneed_only) {
-            mapped->advise_willneed();
-            prefaulted_upfront = true;
-        } else if (allow_parallel_prefault) {
-            // Stream contiguous 4-lane sequential NVMe sweeps into RAM BEFORE scattered tensor copies/scale scans
-            // so sub.out.w / LayerNorms / Matrix4 .s4 scales hit warm memory with zero single-threaded page faults.
-            mapped->advise_willneed();
-            const long ps_raw = ::sysconf(_SC_PAGESIZE);
-            const size_t ps = ps_raw > 0 ? size_t(ps_raw) : size_t(4096);
-            const size_t slice = ((total_bytes / kPrefaultLanes) + ps - 1u) & ~(ps - 1u);
-            struct PrefaultSliceCtx {
-                const MappedFile *mf;
-                size_t total;
-                size_t slice_bytes;
-            } pf_ctx{mapped.get(), total_bytes, slice};
-            dispatch_apply_f(kPrefaultLanes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &pf_ctx,
-                             [](void *raw, size_t lane) {
-                                 const auto &c = *static_cast<const PrefaultSliceCtx *>(raw);
-                                 const size_t off = lane * c.slice_bytes;
-                                 if (off >= c.total)
-                                     return;
-                                 c.mf->fault_pages_only(off, std::min(c.slice_bytes, c.total - off));
-                             });
-            prefaulted_upfront = true;
-        }
-    }
-
+    // MappedFile already issued F_RDADVISE across the file on Darwin; avoid duplicate MADV_WILLNEED and skip
+    // synchronously faulting untouched .q/.q4 pages (82 MiB). Tensor extraction below faults only metadata,
+    // norms, special embeds, sub.out.w, and .s4 scales.
     CohereMelFrontend mel(st.take_f32("mel.filters", {mels, bins}), st.take_f32("mel.window", {win_length}));
     CohereSubsampling sub = load_subsampling_weights(st, mapped, vocab.enc_hidden);
     CohereDecoder dec = load_decoder_weights(st, mapped, std::move(vocab));
     st.check_consumed();
 
     std::shared_ptr<const MappedFile> head_map = (sub.mapped_file || dec.mapped_file) ? mapped : nullptr;
-    if (!prefaulted_upfront && head_map && !head_map->empty()) {
-        if (low_mem_willneed_only)
-            head_map->advise_willneed();
-        else
-            head_map->prefault_pages();
-    }
     if (prewarm_team)
         dec.warm_team(simd::perf_lanes());
     return CohereCpuHead{std::move(head_map), std::move(mel), std::move(sub), std::move(dec)};

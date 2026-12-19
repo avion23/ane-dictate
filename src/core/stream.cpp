@@ -279,12 +279,21 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
 // The sentence punctuation a word ends with ("." of "while.", "?!" of "what?!"); none for a word that is nothing else.
 constexpr std::string_view trailing_punct(std::string_view word) noexcept {
     size_t n = word.size();
-    while (n > 0 && std::string_view(".,;:!?").find(word[n - 1]) != std::string_view::npos)
-        --n;
+    while (n > 0) {
+        size_t seq_len = 0;
+        const uint32_t cp = decode_utf8_last(word.substr(0, n), seq_len);
+        if (!is_trailing_punct_cp(cp))
+            break;
+        n -= seq_len;
+    }
     return n == 0 ? std::string_view() : word.substr(n);
 }
 
-static_assert(trailing_punct("what?!") == "?!" && trailing_punct("...").empty());
+static_assert(trailing_punct("what?!") == "?!" && trailing_punct("...").empty() &&
+              trailing_punct("ok\xE3\x80\x82") == "\xE3\x80\x82" &&
+              trailing_punct("ok\xEF\xBC\x8C") == "\xEF\xBC\x8C" &&
+              trailing_punct("ok\xE3\x80\x81") == "\xE3\x80\x81" &&
+              trailing_punct("ok\xD8\x9F") == "\xD8\x9F");
 
 // What becomes of the punctuation after the last word of a transcript: typed with the word, held back when the word is
 // typed at a word pause (Agreement::open_tail), or typed now because the utterance has ended.
@@ -293,7 +302,7 @@ enum class Tail : uint8_t { keep, open, close };
 constexpr bool ends_with_sentence_stop(std::string_view word) noexcept {
     while (!word.empty() && (word.back() == '"' || word.back() == '\'' || word.back() == ')' || word.back() == ']'))
         word.remove_suffix(1);
-    return !word.empty() && (word.back() == '.' || word.back() == '!' || word.back() == '?');
+    return ends_with_sentence_terminator(word);
 }
 
 // Types words[from, to) and appends them (with their start/end timestamps) to the committed words. Punctuation held

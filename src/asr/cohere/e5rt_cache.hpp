@@ -150,30 +150,68 @@ constexpr bool is_complete_e5_sub_bundle(const E5SubBundleInspection &info) noex
     return !info.has_analytics && info.has_e5 && (!info.saw_main_ane_dir || info.has_anehash);
 }
 
-inline std::string read_trimmed_milhash_target(const std::filesystem::path &milhash_file) {
+// Lightweight completeness predicate skipping stat/mtime and unused byte summation (early-exits on analytics.mil).
+inline bool has_complete_e5_sub_bundle(const std::filesystem::path &sub_bundle) {
     namespace fs = std::filesystem;
-    std::error_code st_ec;
-    if (!fs::is_regular_file(milhash_file, st_ec) || st_ec)
+    bool has_e5 = false;
+    bool has_anehash = false;
+    bool saw_main_ane_dir = false;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(sub_bundle, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string fname = it->path().filename().string();
+        if (it->is_directory(ec)) {
+            if (fname == "main_ane")
+                saw_main_ane_dir = true;
+            continue;
+        }
+        if (!it->is_regular_file(ec))
+            continue;
+        if (fname == "analytics.mil")
+            return false;
+        if (!has_anehash && fname == "model.anehash") {
+            std::error_code sz_ec;
+            const uintmax_t fsz = it->file_size(sz_ec);
+            if (!sz_ec && fsz != static_cast<uintmax_t>(-1) && fsz > 0)
+                has_anehash = true;
+        } else if (!has_e5 && it->path().extension() == ".e5") {
+            std::error_code sz_ec;
+            const uintmax_t fsz = it->file_size(sz_ec);
+            if (!sz_ec && fsz != static_cast<uintmax_t>(-1) && fsz > 0)
+                has_e5 = true;
+        }
+    }
+    return has_e5 && (!saw_main_ane_dir || has_anehash);
+}
+
+inline std::string read_trimmed_milhash_target(const std::filesystem::path &milhash_file) {
+    const int fd = ::open(milhash_file.c_str(), O_RDONLY);
+    if (fd < 0)
         return {};
-    const uintmax_t fsz = fs::file_size(milhash_file, st_ec);
-    if (st_ec || fsz < 32 || fsz > 256)
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32 || st.st_size > 256) {
+        ::close(fd);
         return {};
-    std::ifstream in(milhash_file, std::ios::binary);
-    if (!in)
+    }
+    char buf[256];
+    const size_t want = static_cast<size_t>(st.st_size);
+    size_t got = 0;
+    while (got < want) {
+        const ssize_t n = ::read(fd, buf + got, want - got);
+        if (n <= 0)
+            break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    if (got == 0)
         return {};
-    std::string target(static_cast<size_t>(fsz), '\0');
-    in.read(target.data(), static_cast<std::streamsize>(target.size()));
-    if (in.gcount() <= 0)
-        return {};
-    target.resize(static_cast<size_t>(in.gcount()));
     size_t lo = 0;
-    while (lo < target.size() && is_ascii_ws(target[lo]))
+    while (lo < got && is_ascii_ws(buf[lo]))
         ++lo;
-    size_t hi = target.size();
-    while (hi > lo && is_ascii_ws(target[hi - 1]))
+    size_t hi = got;
+    while (hi > lo && is_ascii_ws(buf[hi - 1]))
         --hi;
-    std::string out = target.substr(lo, hi - lo);
-    return is_valid_milhash_token(out) ? out : std::string{};
+    const std::string_view sv(buf + lo, hi - lo);
+    return is_valid_milhash_token(sv) ? std::string(sv) : std::string{};
 }
 
 struct E5CacheCounts {
@@ -217,7 +255,7 @@ inline E5CacheCounts count_e5_cache_entries(const std::filesystem::path &os_dir)
             saw_sub_bundle = true;
             if (is_compiler_tmp_bundle_name(sub_it->path().filename().string()))
                 continue;
-            if (is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sub_it->path()))) {
+            if (has_complete_e5_sub_bundle(sub_it->path())) {
                 dir_has_e5 = true;
                 break;
             }
@@ -515,11 +553,11 @@ inline void restore_e5_cache_from_vault(const std::filesystem::path &os_dir, con
                 if (!sit->is_directory(sdir_ec) || sit->path().extension() != ".bundle")
                     continue;
                 vault_has_bundle = true;
-                if (!is_complete_e5_sub_bundle(inspect_e5_sub_bundle(sit->path())))
+                if (!has_complete_e5_sub_bundle(sit->path()))
                     continue;
                 const fs::path dst_sub = os_dir / hname / sit->path().filename();
                 std::error_code dst_ec;
-                if (!fs::is_directory(dst_sub, dst_ec) || !is_complete_e5_sub_bundle(inspect_e5_sub_bundle(dst_sub))) {
+                if (!fs::is_directory(dst_sub, dst_ec) || !has_complete_e5_sub_bundle(dst_sub)) {
                     if (atomic_copy_dir_tree(sit->path(), dst_sub))
                         copy_path_mtime(hit->path(), os_dir / hname);
                 }
@@ -580,7 +618,7 @@ inline void snapshot_e5_cache_to_vault(const std::filesystem::path &os_dir, cons
             copied_bundle = true;
             const fs::path vault_sub = vault_os / hname / sname;
             std::error_code vsub_ec;
-            if (fs::is_directory(vault_sub, vsub_ec) && is_complete_e5_sub_bundle(inspect_e5_sub_bundle(vault_sub)))
+            if (fs::is_directory(vault_sub, vsub_ec) && has_complete_e5_sub_bundle(vault_sub))
                 continue;
             if (atomic_copy_dir_tree(sub_it->path(), vault_sub))
                 copy_path_mtime(it->path(), vault_os / hname);

@@ -436,7 +436,8 @@ void merge_overlap_words(std::vector<Word> &tail_a, const std::vector<Word> &hea
             chosen.margin = std::max(chosen.margin, std::min(head_b[j].margin, head_b[j + 1].margin));
             if (i + 1 == m && j + 2 < n && ends_with_sentence_terminator(chosen.text) &&
                 !ends_with_sentence_terminator(head_b[j + 1].text) && !starts_ascii_upper(head_b[j + 1].text)) {
-                chosen.text.pop_back();
+                const std::string_view trimmed = trim_trailing_sentence_terminator(chosen.text);
+                chosen.text.resize(trimmed.size());
             }
             merged.push_back(std::move(chosen));
             i += 1;

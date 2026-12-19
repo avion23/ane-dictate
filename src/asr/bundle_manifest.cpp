@@ -2,12 +2,13 @@
 #include "core/json.hpp"
 
 #include <algorithm>
+#include <fcntl.h>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace dictate {
 namespace {
@@ -84,14 +85,45 @@ struct SinglePassDirScan {
     StageScan scan_112{};
     StageScan scan_32{};
     StageScan scan_mf{};
+    uint32_t present_112 = 0;
+    uint32_t present_32 = 0;
     bool has_single_112 = false;
     bool has_single_32 = false;
     bool has_single_mf = false;
+    bool exists_single_112 = false;
+    bool exists_single_32 = false;
+    bool exists_single_mf = false;
+    bool exists_tokenizer_vocab = false;
     bool has_manifest_file = false;
     bool has_vocab_file = false;
     bool has_cpu_head_file = false;
     bool has_model_st_file = false;
 };
+
+std::optional<std::string> read_small_file(const fs::path &path, size_t max_bytes = 16ULL << 20) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0)
+        return std::nullopt;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) > max_bytes) {
+        ::close(fd);
+        return std::nullopt;
+    }
+    const size_t total = static_cast<size_t>(st.st_size);
+    std::string out(total, '\0');
+    size_t got = 0;
+    while (got < total) {
+        const ssize_t n = ::read(fd, out.data() + got, total - got);
+        if (n <= 0) {
+            ::close(fd);
+            return std::nullopt;
+        }
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return out;
+}
 
 // Single getdirentries pass over bundle_dir: collapses 102 XNU sandboxed stat() probes per load/prewarm down to
 // 1 readdir + payload checks solely on .mlmodelc entries that actually exist.
@@ -115,6 +147,10 @@ SinglePassDirScan scan_bundle_dir_once(const fs::path &dir) {
             out.has_vocab_file = fs::is_regular_file(entry_path, reg_ec);
             continue;
         }
+        if (sv == "tokenizer.vocab") {
+            out.exists_tokenizer_vocab = true;
+            continue;
+        }
         if (sv == "cpu_head.safetensors") {
             std::error_code reg_ec;
             out.has_cpu_head_file = fs::is_regular_file(entry_path, reg_ec);
@@ -128,14 +164,17 @@ SinglePassDirScan scan_bundle_dir_once(const fs::path &dir) {
         if (!ends_with(sv, ".mlmodelc"))
             continue;
         if (sv == "encoder_t112.mlmodelc") {
+            out.exists_single_112 = true;
             out.has_single_112 = has_compiled_mlmodelc_payload(entry_path);
             continue;
         }
         if (sv == "encoder_t32.mlmodelc") {
+            out.exists_single_32 = true;
             out.has_single_32 = has_compiled_mlmodelc_payload(entry_path);
             continue;
         }
         if (sv == "encoder.mlmodelc") {
+            out.exists_single_mf = true;
             out.has_single_mf = has_compiled_mlmodelc_payload(entry_path);
             continue;
         }
@@ -160,14 +199,13 @@ SinglePassDirScan scan_bundle_dir_once(const fs::path &dir) {
         }
         if (stage_idx < 0)
             continue;
-        std::error_code ex_ec;
-        if (!fs::exists(entry_path, ex_ec))
-            continue;
         const uint32_t bit = (uint32_t(1) << static_cast<uint32_t>(stage_idx));
         *pres_dst |= bit;
         if (has_compiled_mlmodelc_payload(entry_path))
             *val_dst |= bit;
     }
+    out.present_112 = pres_112;
+    out.present_32 = pres_32;
     out.scan_112 = summarize_stage_masks(pres_112, val_112);
     out.scan_32 = summarize_stage_masks(pres_32, val_32);
     out.scan_mf = summarize_stage_masks(pres_mf, val_mf);
@@ -222,21 +260,16 @@ fs::path find_file_in_bundle_or_parent(const fs::path &bundle_dir, const fs::pat
     return {};
 }
 
-std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const fs::path &root_dir) {
+std::optional<BundleInfo> inspect_single_dir_with_scan(const fs::path &bundle_dir, const fs::path &root_dir,
+                                                     const SinglePassDirScan &dir_scan) {
     std::error_code ec;
-    if (!fs::is_directory(bundle_dir, ec))
-        return std::nullopt;
-
-    const SinglePassDirScan dir_scan = scan_bundle_dir_once(bundle_dir);
-
     bool manifest_present = false;
     std::optional<size_t> manifest_stages;
     if (dir_scan.has_manifest_file) {
-        std::ifstream f(bundle_dir / "bundle_manifest.json");
-        if (!f)
+        const auto text = read_small_file(bundle_dir / "bundle_manifest.json");
+        if (!text.has_value())
             return std::nullopt;
-        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        const auto hint = read_manifest_hint(text);
+        const auto hint = read_manifest_hint(*text);
         if (!hint.has_value())
             return std::nullopt;
         manifest_present = hint->present;
@@ -281,6 +314,7 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
             info.stage_count = 1;
             info.has_t112_bucket = true;
             info.has_t32_bucket = has_single_32;
+            info.is_multifunction = false;
             return info;
         }
         if (has_single_mf) {
@@ -288,6 +322,7 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
             info.stage_count = 1;
             info.has_t112_bucket = true;
             info.has_t32_bucket = true;
+            info.is_multifunction = true;
             return info;
         }
         return std::nullopt;
@@ -298,6 +333,7 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
             info.stage_count = stages;
             info.has_t112_bucket = true;
             info.has_t32_bucket = (!scan_32.has_gap_or_orphan && scan_32.contiguous == stages);
+            info.is_multifunction = false;
             return info;
         }
         if (!scan_mf.has_gap_or_orphan && scan_mf.contiguous == stages) {
@@ -305,6 +341,7 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
             info.stage_count = stages;
             info.has_t112_bucket = true;
             info.has_t32_bucket = true;
+            info.is_multifunction = true;
             return info;
         }
         return std::nullopt;
@@ -324,6 +361,13 @@ std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const f
     if (scan_mf.contiguous >= 2)
         return make_staged_chain(scan_mf.contiguous);
     return make_single_stage();
+}
+
+std::optional<BundleInfo> inspect_single_dir(const fs::path &bundle_dir, const fs::path &root_dir) {
+    std::error_code ec;
+    if (!fs::is_directory(bundle_dir, ec))
+        return std::nullopt;
+    return inspect_single_dir_with_scan(bundle_dir, root_dir, scan_bundle_dir_once(bundle_dir));
 }
 
 class ManifestJsonParser {
@@ -506,35 +550,34 @@ std::optional<BundleInfo> inspect_coreml_bundle(const std::string &directory, st
     if (directory.empty())
         return std::nullopt;
     const fs::path root(directory);
-    std::vector<std::pair<fs::path, fs::path>> candidates;
     if (precision.has_value()) {
-        candidates.emplace_back(root / coreml_subdir_name(*precision), root);
+        if (auto info = inspect_single_dir(root / coreml_subdir_name(*precision), root))
+            return info;
     }
-    candidates.emplace_back(root, root);
+    if (auto info = inspect_single_dir(root, root))
+        return info;
+    if (!allow_nested_children)
+        return std::nullopt;
 
-    if (allow_nested_children) {
-        std::error_code ec;
-        std::vector<fs::path> children;
-        if (fs::is_directory(root, ec)) {
-            for (const auto &entry : fs::directory_iterator(root, ec)) {
-                if (!entry.is_directory(ec))
-                    continue;
-                const std::string name = entry.path().filename().string();
-                if (starts_with(name, "coreml_") || starts_with(name, "."))
-                    continue;
-                children.push_back(entry.path());
-            }
-        }
-        std::sort(children.begin(), children.end());
-        for (const auto &child : children) {
-            if (precision.has_value())
-                candidates.emplace_back(child / coreml_subdir_name(*precision), child);
-            candidates.emplace_back(child, child);
+    std::error_code ec;
+    std::vector<fs::path> children;
+    if (fs::is_directory(root, ec)) {
+        for (const auto &entry : fs::directory_iterator(root, ec)) {
+            if (!entry.is_directory(ec))
+                continue;
+            const std::string name = entry.path().filename().string();
+            if (starts_with(name, "coreml_") || starts_with(name, "."))
+                continue;
+            children.push_back(entry.path());
         }
     }
-
-    for (const auto &[cand, parent_root] : candidates) {
-        if (auto info = inspect_single_dir(cand, parent_root))
+    std::sort(children.begin(), children.end());
+    for (const auto &child : children) {
+        if (precision.has_value()) {
+            if (auto info = inspect_single_dir(child / coreml_subdir_name(*precision), child))
+                return info;
+        }
+        if (auto info = inspect_single_dir(child, child))
             return info;
     }
     return std::nullopt;
@@ -554,37 +597,38 @@ std::vector<std::string> stale_ios_bundle_entries(const std::string &bundle_dir)
     if (!fs::is_directory(dir, ec))
         return {};
 
+    const SinglePassDirScan dir_scan = scan_bundle_dir_once(dir);
     const fs::path parent = dir.parent_path();
-    const auto info = inspect_single_dir(dir, parent.empty() ? dir : parent);
+    const auto info = inspect_single_dir_with_scan(dir, parent.empty() ? dir : parent, dir_scan);
     if (!info.has_value())
         return {}; // never delete entries from an incomplete or invalid bundle
 
-    const bool single_mf_active =
-        info->stage_count == 1 && !has_compiled_mlmodelc_payload(dir / "encoder_t112.mlmodelc") &&
-        has_compiled_mlmodelc_payload(dir / "encoder.mlmodelc");
-    std::vector<std::string> candidates;
-    if (!single_mf_active)
-        candidates.push_back("encoder.mlmodelc");
-    candidates.push_back("encoder_t32.mlmodelc");
-    candidates.push_back("tokenizer.vocab");
+    const bool single_mf_active = info->stage_count == 1 && !dir_scan.has_single_112 && dir_scan.has_single_mf;
+    std::vector<std::string> existing;
+    if (!single_mf_active && dir_scan.exists_single_mf)
+        existing.push_back("encoder.mlmodelc");
+    if (dir_scan.exists_single_32)
+        existing.push_back("encoder_t32.mlmodelc");
+    if (dir_scan.exists_tokenizer_vocab)
+        existing.push_back("tokenizer.vocab");
     if (info->layout == EncoderLayout::staged_chain) {
-        candidates.push_back("encoder_t112.mlmodelc");
+        if (dir_scan.exists_single_112)
+            existing.push_back("encoder_t112.mlmodelc");
         for (size_t s = 0; s < 32; ++s) {
-            candidates.push_back("encoder_s" + std::to_string(s) + "_t32.mlmodelc");
-            if (s >= info->stage_count)
-                candidates.push_back("encoder_s" + std::to_string(s) + "_t112.mlmodelc");
+            const uint32_t bit = (uint32_t(1) << static_cast<uint32_t>(s));
+            if ((dir_scan.present_32 & bit) != 0)
+                existing.push_back("encoder_s" + std::to_string(s) + "_t32.mlmodelc");
+            if (s >= info->stage_count && (dir_scan.present_112 & bit) != 0)
+                existing.push_back("encoder_s" + std::to_string(s) + "_t112.mlmodelc");
         }
     } else {
         for (size_t s = 0; s < 32; ++s) {
-            candidates.push_back("encoder_s" + std::to_string(s) + "_t32.mlmodelc");
-            candidates.push_back("encoder_s" + std::to_string(s) + "_t112.mlmodelc");
+            const uint32_t bit = (uint32_t(1) << static_cast<uint32_t>(s));
+            if ((dir_scan.present_32 & bit) != 0)
+                existing.push_back("encoder_s" + std::to_string(s) + "_t32.mlmodelc");
+            if ((dir_scan.present_112 & bit) != 0)
+                existing.push_back("encoder_s" + std::to_string(s) + "_t112.mlmodelc");
         }
-    }
-
-    std::vector<std::string> existing;
-    for (const auto &name : candidates) {
-        if (fs::exists(dir / name, ec))
-            existing.push_back(name);
     }
     return existing;
 }

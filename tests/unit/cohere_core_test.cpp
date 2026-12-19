@@ -893,19 +893,26 @@ void test_subsampling_fused_neon_and_fp16_out_parity() {
     };
 
     CohereSubsampling::Scratch sc{};
-    // Test edge small frames (1, 3, 17) AND multi-height-tile frame count (260 -> h2=65 > conv0_tile_h2=56!).
+    dictate::simd::LaneTeam stem_team(4);
+    // Test edge small frames (1, 3, 17) AND multi-height-tile frame count (260 -> h2=65, h3=33 > sub_tile_h3=16!).
     for (int frames : {1, 3, 17, 260}) {
         std::vector<float> mel(size_t(frames) * size_t(mels));
         for (size_t i = 0; i < mel.size(); ++i)
             mel[i] = 0.6f * std::sin(float(i + 1) * 0.017f) - 0.2f * std::cos(float(i) * 0.043f);
-        int out_t = 0, ref_t = 0;
-        const auto &got = sub.run(mel.data(), frames, sc, out_t);
+        int out_t = 0, out_t_par = 0, ref_t = 0;
+        const auto got_1l = sub.run(mel.data(), frames, sc, out_t);
+        const auto &got = sub.run(mel.data(), frames, sc, out_t_par, &stem_team);
         const auto ref = scalar_ref(mel, frames, ref_t);
-        check(out_t == ref_t && got.size() == ref.size(), "fused subsampler output shape matches scalar reference");
+        check(out_t == ref_t && out_t_par == ref_t && got.size() == ref.size() && got_1l.size() == ref.size(),
+              "fused subsampler output shape matches scalar reference");
         float max_err = 0.f;
-        for (size_t i = 0; i < got.size(); ++i)
+        float max_par_err = 0.f;
+        for (size_t i = 0; i < got.size(); ++i) {
             max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
-        check(max_err < 1e-4f, "height-tiled + fused NEON SiLU + FP16 out_w subsampler matches scalar reference");
+            max_par_err = std::max(max_par_err, std::fabs(got[i] - got_1l[i]));
+        }
+        check(max_err < 1e-4f && max_par_err < 1e-5f,
+              "height-tiled LaneTeam + fused NEON SiLU + FP16 out_w subsampler matches scalar & 1-lane references");
     }
 }
 
@@ -1774,21 +1781,30 @@ void test_cohere_decoder_eternal_laws() {
               "P1.1: exact FP32 SpecialEmbedTable LM-head scoring prevents premature Matrix8 EOS flip");
     }
 
-    // 2. P1.2: Verbatim mode (!clean_mode) does not terminate on repetition, AND clean mode does not terminate
-    //    legitimate repetitions when the acoustic cross-attention centroid strictly advances.
+    // 2. P1.2: Verbatim mode (!clean_mode) preserves up to 5 repetitions, caps stuck loops at reps >= 6 (keeping
+    //    sc.history trimmed), AND clean mode does not terminate repetitions when cross-attention centroid advances.
     {
-        auto dec = make_minimal_dec(16, 16, 48);
+        auto dec5 = make_minimal_dec(16, 16, 11); // prompt(6) + max_gen(5)
         std::vector<float> lm(16 * 16, 0.f);
         for (size_t c = 0; c < 16; ++c)
             lm[2 * 16 + c] = 1.0f;
+        dec5.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        for (size_t c = 0; c < 16; ++c)
+            dec5.special_embeds.vecs[7 * 16 + c] = 1.0f;
+        std::vector<float> enc_row(8 * 16, 0.f);
+        CohereDecoder::Scratch sc5{};
+        const auto words5 = dec5.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, false, 1, sc5);
+        check(sc5.gen_ids.size() == 5 && sc5.history.size() == 11 && !words5.empty(),
+              "P1.2: verbatim mode preserves repetitions below emergency cap (5 < 6)");
+
+        auto dec = make_minimal_dec(16, 16, 48);
         dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
         for (size_t c = 0; c < 16; ++c)
             dec.special_embeds.vecs[7 * 16 + c] = 1.0f;
-        std::vector<float> enc_row(8 * 16, 0.f);
         CohereDecoder::Scratch sc{};
         const auto words = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, false, 1, sc);
-        check(sc.gen_ids.size() == 32 && !words.empty(),
-              "P1.2: verbatim repetition alone must not terminate decoding");
+        check(sc.gen_ids.size() == 1 && sc.history.size() == 7 && !words.empty(),
+              "P1.2: verbatim emergency loop cap trims stuck reps >= 6 and keeps sc.history trimmed");
     }
     {
         // Clean mode with strictly advancing cross-attention centroid:
@@ -2316,9 +2332,11 @@ void test_idle_scratch_reclaim() {
                   << " MiB, enc_row=" << (double(enc_b) / (1024.0 * 1024.0)) << " MiB)" << std::endl;
         check(mel_b > 1900u * 1024u, "mel scratch exceeds 1.9 MiB on full 8.96 s chunk");
         check(sub_b > 300u * 1024u, "subsampling planar scratch exceeds 300 KiB on full 8.96 s chunk");
-        check(dec_b > 12u * 1024u * 1024u, "decoder + ScratchShareGuard arenas exceed 12 MiB on full 8.96 s chunk");
+        check(dec_b > 8u * 1024u * 1024u && dec_b < 13u * 1024u * 1024u,
+              "decoder + height-tiled ScratchShareGuard arenas stay bounded in (8, 13) MiB on full 8.96 s chunk");
         check(enc_b >= size_t(bucket_large) * 768u * sizeof(float), "enc_row holds full [112][768] float output");
-        check(peak_scratch > 16u * 1024u * 1024u, "total CohereBackend scratch exceeds 16 MiB before trim");
+        check(peak_scratch > 12u * 1024u * 1024u && peak_scratch < 16u * 1024u * 1024u,
+              "total CohereBackend scratch stays bounded in (12, 16) MiB before trim");
 
         // Reclaim idle scratch and verify EVERY scratch vector drops to 0 bytes, LaneTeam releases idle worker
         // stacks, and all loaded weights stay intact.
@@ -2749,6 +2767,11 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         write_bytes(os_dir / alias_hollow / "model.milhash", valid_hash + "\n");
         write_bytes(os_dir / alias_hollow / "H15.bundle" / "H15.e5", "");
 
+        check(e5rt::has_complete_e5_sub_bundle(os_dir / valid_hash / "H15.bundle") &&
+                  !e5rt::has_complete_e5_sub_bundle(os_dir / valid_hash / "analytics.bundle") &&
+                  !e5rt::has_complete_e5_sub_bundle(os_dir / hollow_no_anehash / "H15.bundle") &&
+                  e5rt::read_trimmed_milhash_target(os_dir / alias_ok / "model.milhash") == valid_hash,
+              "e5rt: lightweight has_complete_e5_sub_bundle and POSIX read_trimmed_milhash_target match");
         check(e5rt::count_compiled_e5_bundles(os_dir) == 1, "e5rt: counts only complete non-analytics .e5 hash dirs");
         e5rt::sanitize_e5_bundle_cache(os_dir, /*reset_if_no_e5=*/true);
 
@@ -3280,9 +3303,10 @@ void test_cohere_hotwords_and_replacements() {
     dec.layers.push_back(std::move(ly));
 
     std::vector<float> enc_row(8 * 16, 0.f);
-    CohereDecoder::Scratch sc{};
-    const auto w_unbiased = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc);
-    check(w_unbiased.size() == 1 && w_unbiased[0].text == "Silva" && sc.hotword_hits == 0u,
+    CohereDecoder::Scratch sc_unbiased{};
+    const auto w_unbiased =
+        dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc_unbiased);
+    check(w_unbiased.size() == 1 && w_unbiased[0].text == "Silva" && sc_unbiased.hotword_hits == 0u,
           "hotword baseline: decodes 'Silva' without trie (0 hotword_hits)");
 
     CohereHotwordTrie trie(cfg_json, dec.vocab);
@@ -3290,10 +3314,15 @@ void test_cohere_hotwords_and_replacements() {
     check(trie.count_matches(partial_prefix.data(), partial_prefix.size()) == 0u,
           "hotword count_matches: partial prefix collision yields 0 false-positive hits");
 
+    CohereDecoder::Scratch sc{};
     const auto w_biased =
         dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc, nullptr, 0, 0, &trie);
     check(w_biased.size() == 1 && w_biased[0].text == "Silba" && sc.hotword_hits == 1u,
           "hotword shallow fusion: biases acoustically plausible 'Sil' + 'ba' over 'Silva' (1 hotword_hit)");
+    check(!sc.gen_probs.empty() && !sc_unbiased.gen_probs.empty() &&
+              std::fabs(sc.gen_probs[0] - sc_unbiased.gen_probs[0]) < 1e-6f &&
+              std::fabs(sc.gen_margins[0] - sc_unbiased.gen_margins[0]) < 1e-6f,
+          "hotword shallow fusion: step-0 prob and margin preserve pre-boost acoustic posteriors");
 
     const std::array<int, 1> wrong_draft = {2};
     const auto w_spec = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc,
