@@ -155,9 +155,13 @@ void dictate_model_destroy(dictate_loaded_model_c *model);
 void dictate_release_freed_memory(void);
 
 /* Pre-compiles and vaults CoreML ANE E5BundleCache stages one at a time without retaining MLModel handles,
- * slab buffers, vocabulary tables, or cpu_head.safetensors (< 18 MiB peak footprint for 35 MiB iOS appex workers).
+ * slab buffers, vocabulary tables, or cpu_head.safetensors.
  * Fast no-op when the current binary UUID + OS build + model stage fingerprint is already warm.
- * Returns 0 on success (writing elapsed milliseconds to *out_prewarm_ms if non-NULL), or non-zero error code. */
+ * On low-RAM (< 64 MiB) iOS app extensions, yields early after persisting 1 newly compiled cold stage by writing
+ * negative elapsed milliseconds (-ms) to *out_prewarm_ms so the host recycles the worker process between cold
+ * stages without exceeding RunningBoard's 35 MiB per-process Jetsam ceiling.
+ * Returns 0 on success (writing >= 0 elapsed ms when all stages are warm, or < 0 elapsed ms when 1 cold stage was
+ * compiled and another worker pass is needed), or non-zero error code. */
 int dictate_prewarm_e5(const char *directory, dictate_precision_c precision, double *out_prewarm_ms, char *err_buf,
                        size_t err_cap);
 

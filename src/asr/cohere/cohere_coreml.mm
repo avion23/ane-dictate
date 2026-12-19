@@ -868,7 +868,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         const bool had_large_stamp = e5rt::has_warm_stamp(large_stamp_file, large_stamp_fp);
         e5rt::E5CacheCounts e5_counts = count_e5_cache_entries();
         if (!(had_large_stamp && e5rt::is_coherent_warm_cache(e5_counts, min_e5_entries))) {
-            sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, min_e5_entries);
+            sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, had_large_stamp ? min_e5_entries : 1);
             e5_counts = count_e5_cache_entries();
         }
         const PrecheckedIosE5State prechecked_large{e5_counts, large_stamp_fp, large_stamp_file, had_large_stamp};
@@ -1411,7 +1411,7 @@ double prewarm_cohere_e5_cache(const std::string &model_dir, Precision precision
         e5rt::E5CacheCounts e5_counts = count_e5_cache_entries();
         if (had_stamp && e5rt::is_coherent_warm_cache(e5_counts, k_cnt))
             return ms_since(t0);
-        sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, k_cnt);
+        sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/true, had_stamp ? k_cnt : 1);
         e5_counts = count_e5_cache_entries();
         if (had_stamp && e5rt::is_coherent_warm_cache(e5_counts, k_cnt))
             return ms_since(t0);
@@ -1427,6 +1427,7 @@ double prewarm_cohere_e5_cache(const std::string &model_dir, Precision precision
 #endif
 #endif
             bool fell_back = false;
+            bool did_cold_compile = false;
             @autoreleasepool {
                 MLModel *model = coreml::load_model(paths.t112_stages[k], kTag, fn_large);
                 (void)model;
@@ -1435,6 +1436,7 @@ double prewarm_cohere_e5_cache(const std::string &model_dir, Precision precision
 #if !TARGET_OS_SIMULATOR
                 const size_t after_e5 = count_compiled_e5_bundles();
                 const uint64_t loaded_fp = current_phys_footprint_bytes();
+                did_cold_compile = (after_e5 > before_e5);
                 fell_back = e5rt::did_stage_fall_back_to_cpu(before_e5, after_e5, before_fp, loaded_fp);
 #endif
 #endif
@@ -1446,8 +1448,16 @@ double prewarm_cohere_e5_cache(const std::string &model_dir, Precision precision
                 sanitize_and_restore_e5_cache(/*reset_if_incomplete=*/false);
                 throw_ane_cpu_fallback_error();
             }
+            if (did_cold_compile && (k + 1) < k_cnt && os_proc_available_memory() < (32ULL << 20)) {
+                // Low-RAM (< 64 MiB) iOS app extensions retain ~5-8 MiB of CoreML/MIL compiler singletons per cold
+                // stage compile (~27 MiB peak against RunningBoard's 35 MiB per-process Jetsam ceiling). Yield
+                // cleanly after persisting 1 newly compiled stage so the host recycles the AppExtensionProcess and
+                // compiles the next stage from a fresh ~3 MiB heap with zero per-process-limit(7) kills.
+                return -ms_since(t0);
+            }
 #else
             (void)fell_back;
+            (void)did_cold_compile;
 #endif
         }
 #if TARGET_OS_IPHONE

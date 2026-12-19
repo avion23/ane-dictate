@@ -3191,6 +3191,31 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: host sync preserves worker appex vault entries");
         check(fs::exists(multi_base / host_vault / "24C69" / h_eh / "H15.bundle" / "H15.e5"),
               "e5rt: worker sync preserves host app vault entries");
+
+        // Incremental 1-stage-at-a-time appex cold prewarm preservation across process recycles:
+        // When had_stamp == false (min_coherent_entries = 1), 1:1 and 2:2 coherent stage pairs must survive
+        // restore + sanitize across worker respawns instead of being wiped for < 3 entries, while 0:1 dangling
+        // milhash entries still reset cleanly.
+        const fs::path inc_os = root / "inc_worker_os";
+        const fs::path inc_vault = root / "inc_worker_vault";
+        write_bytes(inc_os / std::string(40, 'b') / "model.milhash", std::string(40, 'b') + "\n");
+        e5rt::sanitize_e5_bundle_cache(inc_os, /*reset_if_no_e5=*/true, /*min_coherent_entries=*/1);
+        check(e5rt::count_e5_cache_entries(inc_os).milhash_dirs == 0,
+              "e5rt: min_coherent_entries=1 still resets 0:1 dangling milhash entries");
+
+        const std::string s0_eh(40, '1'), s0_mh(40, '2');
+        write_bytes(inc_os / s0_eh / "H15.bundle" / "H15.e5", std::string(512, '0'));
+        write_bytes(inc_os / s0_eh / "H15.bundle" / "main" / "main_ane" / "model.anehash", std::string(129, '0'));
+        write_bytes(inc_os / s0_mh / "model.milhash", s0_mh + "\n");
+        e5rt::snapshot_e5_cache_to_vault(inc_os, inc_vault / "24C69");
+        fs::remove_all(inc_os);
+        fs::create_directories(inc_os);
+        e5rt::restore_e5_cache_from_vault(inc_os, inc_vault, "24C69", /*min_coherent_entries=*/1,
+                                          /*reset_if_incomplete=*/true);
+        e5rt::sanitize_e5_bundle_cache(inc_os, /*reset_if_no_e5=*/true, /*min_coherent_entries=*/1);
+        const e5rt::E5CacheCounts inc1 = e5rt::count_e5_cache_entries(inc_os);
+        check(inc1.e5_bundles == 1 && inc1.milhash_dirs == 1,
+              "e5rt: incremental 1:1 prewarm stage survives worker process recycle");
     }
 
     fs::remove_all(root);
