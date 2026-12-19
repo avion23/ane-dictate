@@ -188,7 +188,6 @@ struct CohereStageUnit {
     MLDictionaryFeatureProvider *inputs = nil;
     MLPredictionOptions *options = nil;
     MLMultiArray *expected_out = nil;
-    float16_t *expected_out_ptr = nullptr;
     bool has_attn_mask = true;
 };
 
@@ -223,7 +222,7 @@ MLMultiArray *run_cohere_stages(CohereBucketChain &b, const char *err_prefix) {
             throw std::runtime_error(std::string(err_prefix) + " missing 'enc_final' output feature");
         if (k + 1 < k_cnt) {
             if (out_arr != u.expected_out)
-                coreml::copy_planar_f16_output(out_arr, b.enc_hidden, b.cap, u.expected_out_ptr, kTag,
+                coreml::copy_planar_f16_output(out_arr, b.enc_hidden, b.cap, u.expected_out, kTag,
                                                "intermediate stage");
         } else {
             final_arr = out_arr;
@@ -233,12 +232,12 @@ MLMultiArray *run_cohere_stages(CohereBucketChain &b, const char *err_prefix) {
 }
 
 // Lightweight 1-shot ANE warmup pass at load so the first user utterance pays steady-state ANE latency instead of
-// first-dispatch E5RT/ANE wake overhead. Uses existing ping-pong buffers (0 extra RAM).
+// first-dispatch E5RT/ANE wake overhead. Uses existing IOSurface-backed ping-pong buffers (0 extra RAM).
 void warmup_cohere_chain(CohereBucketChain &b) {
     @autoreleasepool {
-        if (b.any_attn_mask && b.in_attn.ptr)
-            coreml::write_f16_mask(b.in_attn.ptr, 0, float16_t(0.f), float16_t(-1e4f), 1, b.cap);
-        coreml::write_f16_mask(b.in_valid.ptr, 0, float16_t(1.f), float16_t(0.f), 1, b.cap);
+        if (b.any_attn_mask && b.in_attn.array != nil)
+            coreml::write_f16_mask(b.in_attn.array, float16_t(0.f), float16_t(-1e4f), 1, b.cap, kTag, "attn_mask");
+        coreml::write_f16_mask(b.in_valid.array, float16_t(1.f), float16_t(0.f), 1, b.cap, kTag, "valid_mask");
         b.last_mask_t = 1;
         b.last_x_valid_t = 0;
         (void)run_cohere_stages(b, "cohere-coreml: warmup");
@@ -476,7 +475,6 @@ void bind_stage_io(CohereStageUnit &u, CohereBucketChain &chain, size_t k) {
     if (!u.inputs)
         throw std::runtime_error("cohere-coreml: failed to create feature provider: " + coreml::ns_error_str(err));
     u.expected_out = chain.io_bufs[(k + 1) % 2].array;
-    u.expected_out_ptr = chain.io_bufs[(k + 1) % 2].ptr;
     u.options = [[MLPredictionOptions alloc] init];
     u.options.outputBackings = @{@"enc_final" : u.expected_out};
 }
@@ -486,7 +484,6 @@ void release_chain_io(CohereBucketChain &chain) noexcept {
         u.inputs = nil;
         u.options = nil;
         u.expected_out = nil;
-        u.expected_out_ptr = nullptr;
     }
     std::vector<coreml::Fp16Backing>().swap(chain.io_bufs);
     chain.in_attn = {};
@@ -495,49 +492,12 @@ void release_chain_io(CohereBucketChain &chain) noexcept {
     chain.last_x_valid_t = 0;
 }
 
-struct CohereChainSlab {
-    void *base = nullptr;
-    explicit CohereChainSlab(size_t bytes) {
-        const size_t ps = size_t(vm_page_size);
-        if (::posix_memalign(&base, ps, bytes) != 0 || !base)
-            throw std::runtime_error(std::string(kTag) + ": slab posix_memalign failed");
-        std::memset(base, 0, bytes);
-    }
-    ~CohereChainSlab() { std::free(base); }
-    CohereChainSlab(const CohereChainSlab &) = delete;
-    CohereChainSlab &operator=(const CohereChainSlab &) = delete;
-};
-
-coreml::Fp16Backing make_slab_fp16_slice(const std::shared_ptr<CohereChainSlab> &slab, size_t byte_offset,
-                                         int channels, int cap) {
-    void *ptr = static_cast<char *>(slab->base) + byte_offset;
-    NSArray<NSNumber *> *shape = @[@1, @(channels), @1, @(cap)];
-    NSArray<NSNumber *> *strides = @[@(channels * cap), @(cap), @(cap), @1];
-    std::shared_ptr<CohereChainSlab> keep = slab;
-    NSError *err = nil;
-    MLMultiArray *arr = [[MLMultiArray alloc] initWithDataPointer:ptr
-                                                            shape:shape
-                                                         dataType:MLMultiArrayDataTypeFloat16
-                                                          strides:strides
-                                                      deallocator:^(void *) {
-                                                          (void)keep;
-                                                      }
-                                                            error:&err];
-    if (!arr)
-        throw std::runtime_error(std::string(kTag) + ": failed to create slab MLMultiArray: " + coreml::ns_error_str(err));
-    return {arr, static_cast<float16_t *>(ptr)};
-}
-
 void alloc_chain_backing(CohereBucketChain &chain) {
-    const size_t ps = size_t(vm_page_size);
-    const size_t io_bytes = coreml::align_up_pow2(size_t(chain.enc_hidden) * size_t(chain.cap) * sizeof(float16_t), ps);
-    const size_t mask_bytes = coreml::align_up_pow2(size_t(chain.cap) * sizeof(float16_t), ps);
-    auto slab = std::make_shared<CohereChainSlab>(2 * io_bytes + 2 * mask_bytes);
     chain.io_bufs.resize(2);
-    chain.io_bufs[0] = make_slab_fp16_slice(slab, 0, chain.enc_hidden, chain.cap);
-    chain.io_bufs[1] = make_slab_fp16_slice(slab, io_bytes, chain.enc_hidden, chain.cap);
-    chain.in_valid = make_slab_fp16_slice(slab, 2 * io_bytes, 1, chain.cap);
-    chain.in_attn = make_slab_fp16_slice(slab, 2 * io_bytes + mask_bytes, 1, chain.cap);
+    chain.io_bufs[0] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
+    chain.io_bufs[1] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
+    chain.in_valid = coreml::make_fp16_array(1, chain.cap, kTag);
+    chain.in_attn = coreml::make_fp16_array(1, chain.cap, kTag);
     chain.last_mask_t = -1;
     chain.last_x_valid_t = 0;
 }
@@ -913,14 +873,16 @@ class CohereCoreML final : public CohereBackend {
             ensure_chain_io(b);
             const int dirty_t = std::max(valid_t, b.last_x_valid_t);
             b.last_x_valid_t = dirty_t;
-            coreml::write_planar_f16_input(b.io_bufs[0].ptr, planar_x.data(), d_enc, valid_t, dirty_t, b.cap,
+            coreml::write_planar_f16_input(b.io_bufs[0].array, planar_x.data(), d_enc, valid_t, dirty_t, b.cap, kTag,
                                            "cohere-coreml: subsampler activation overflows FP16");
             b.last_x_valid_t = valid_t;
             if (valid_t != b.last_mask_t) {
                 b.last_mask_t = -1;
-                if (b.any_attn_mask && b.in_attn.ptr)
-                    coreml::write_f16_mask(b.in_attn.ptr, 0, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap);
-                coreml::write_f16_mask(b.in_valid.ptr, 0, float16_t(1.f), float16_t(0.f), valid_t, b.cap);
+                if (b.any_attn_mask && b.in_attn.array != nil)
+                    coreml::write_f16_mask(b.in_attn.array, float16_t(0.f), float16_t(-1e4f), valid_t, b.cap, kTag,
+                                           "attn_mask");
+                coreml::write_f16_mask(b.in_valid.array, float16_t(1.f), float16_t(0.f), valid_t, b.cap, kTag,
+                                       "valid_mask");
                 b.last_mask_t = valid_t;
             }
         }
@@ -932,15 +894,7 @@ class CohereCoreML final : public CohereBackend {
         const int d_enc = b.enc_hidden;
         @autoreleasepool {
             MLMultiArray *final_arr = run_cohere_stages(b, "cohere-coreml:");
-            CohereStageUnit &last_u = b.stages.back();
-            if (final_arr == last_u.expected_out && last_u.expected_out_ptr != nullptr) {
-                dst_row.resize(size_t(valid_t) * size_t(d_enc));
-                if (!ane_io::transpose_planar_f16_to_row_checked(last_u.expected_out_ptr, size_t(b.cap), size_t(d_enc),
-                                                                 size_t(valid_t), dst_row.data()))
-                    throw std::runtime_error("cohere-coreml: non-finite CoreML ANE encoder output");
-            } else {
-                coreml::read_planar_f16_output(final_arr, d_enc, valid_t, dst_row, kTag, "enc_final");
-            }
+            coreml::read_planar_f16_output(final_arr, d_enc, valid_t, dst_row, kTag, "enc_final");
         }
         return ms_since(t_ane);
     }

@@ -3384,7 +3384,12 @@ void test_decoder_q4_b64_parity() {
 
 } // namespace
 
+namespace dictate::test_support {
+void test_coreml_strided_iosurface_runtime();
+}
+
 int main() try {
+    dictate::test_support::test_coreml_strided_iosurface_runtime();
     test_vocab_and_prompt();
     test_cohere_hotwords_and_replacements();
     test_dequantize_row_and_special_embed();

@@ -52,31 +52,29 @@ constexpr size_t align_up_pow2(size_t bytes, size_t align) noexcept { return (by
 
 struct Fp16Backing {
     MLMultiArray *array = nil;
-    float16_t *ptr = nullptr;
 };
 
 inline Fp16Backing make_fp16_array(int channels, int cap, const char *tag) {
+    if (channels <= 0 || cap <= 0)
+        throw std::runtime_error(std::string(tag) + ": invalid MLMultiArray shape");
     NSArray<NSNumber *> *shape = @[@1, @(channels), @1, @(cap)];
-    NSArray<NSNumber *> *strides = @[@(channels * cap), @(cap), @(cap), @1];
-    const size_t raw_bytes = size_t(channels) * size_t(cap) * sizeof(float16_t);
-    const size_t ps = size_t(vm_page_size);
-    const size_t alloc_bytes = align_up_pow2(raw_bytes, ps);
-    void *ptr = nullptr;
-    if (::posix_memalign(&ptr, ps, alloc_bytes) != 0 || !ptr)
-        throw std::runtime_error(std::string(tag) + ": posix_memalign failed");
-    std::memset(ptr, 0, alloc_bytes);
     NSError *err = nil;
-    MLMultiArray *arr = [[MLMultiArray alloc] initWithDataPointer:ptr
-                                                            shape:shape
-                                                         dataType:MLMultiArrayDataTypeFloat16
-                                                          strides:strides
-                                                      deallocator:^(void *bytes) { std::free(bytes); }
-                                                            error:&err];
-    if (!arr) {
-        std::free(ptr);
+    MLMultiArray *arr = [[MLMultiArray alloc] initWithShape:shape
+                                                   dataType:MLMultiArrayDataTypeFloat16
+                                                      error:&err];
+    if (!arr)
         throw std::runtime_error(std::string(tag) + ": failed to create MLMultiArray: " + ns_error_str(err));
-    }
-    return {arr, static_cast<float16_t *>(ptr)};
+    __block bool zeroed = false;
+    [arr getMutableBytesWithHandler:^(void *mutableBytes, NSInteger size, NSArray<NSNumber *> *strides) {
+        (void)strides;
+        if (mutableBytes && size > 0) {
+            std::memset(mutableBytes, 0, size_t(size));
+            zeroed = true;
+        }
+    }];
+    if (!zeroed)
+        throw std::runtime_error(std::string(tag) + ": failed to lock MLMultiArray mutable bytes");
+    return {arr};
 }
 
 inline MLModel *load_model(const std::filesystem::path &mlmodelc_path, const char *tag,
@@ -100,68 +98,168 @@ inline MLModel *load_model(const std::filesystem::path &mlmodelc_path, const cha
     return model;
 }
 
-// Writes planar_x [channels][valid_t] into contiguous page-aligned [channels][cap] backing memory, zeroing stale tail.
-inline void write_planar_f16_input(float16_t *dst, const float *planar_x, int channels, int valid_t, int dirty_t,
-                                   int cap, const char *overflow_msg) {
-    const size_t c_stride = size_t(cap);
-    for (int c = 0; c < channels; ++c) {
-        float16_t *row = dst + size_t(c) * c_stride;
-        if (!ane_io::to_f16(planar_x + size_t(c) * size_t(valid_t), row, size_t(valid_t)))
-            throw std::runtime_error(overflow_msg);
-        if (valid_t < dirty_t)
-            std::memset(row + valid_t, 0, sizeof(float16_t) * size_t(dirty_t - valid_t));
-    }
-}
-
-inline void write_f16_mask(float16_t *base, int channel, float16_t active_val, float16_t pad_val, int valid_t,
-                           int cap) {
-    float16_t *dst = base + size_t(channel) * size_t(cap);
-    std::fill_n(dst, valid_t, active_val);
-    std::fill_n(dst + valid_t, cap - valid_t, pad_val);
-}
-
-inline void validate_planar_f16_strides(MLMultiArray *arr, const char *tag, const char *feat_name,
-                                        size_t *out_c_stride, size_t *out_w_stride) {
-    if (arr.dataType != MLMultiArrayDataTypeFloat16)
-        throw std::runtime_error(std::string(tag) + ": expected Float16 " + feat_name + " output dtype");
-    NSArray<NSNumber *> *strides = arr.strides;
-    if (strides.count != 4)
-        throw std::runtime_error(std::string(tag) + ": unexpected " + feat_name + " output strides rank");
-    *out_c_stride = size_t(strides[1].integerValue);
-    *out_w_stride = size_t(strides[3].integerValue);
-}
-
 constexpr size_t planar_f16_min_bytes(int channels, int span_t, size_t c_stride, size_t w_stride) noexcept {
     return (size_t(channels - 1) * c_stride + size_t(span_t - 1) * w_stride + 1) * sizeof(float16_t);
 }
 static_assert(align_up_pow2(1, 16384) == 16384 && planar_f16_min_bytes(768, 112, 112, 1) == 768u * 112u * 2u);
 
-// Copies a [1, channels, 1, cap] Float16 MLMultiArray into contiguous planar FP16 backing [channels][cap].
-inline void copy_planar_f16_output(MLMultiArray *arr, int channels, int cap, float16_t *dst_planar, const char *tag,
-                                   const char *feat_name) {
-    size_t c_stride = 0, w_stride = 0;
-    validate_planar_f16_strides(arr, tag, feat_name, &c_stride, &w_stride);
-    const size_t needed = planar_f16_min_bytes(channels, cap, c_stride, w_stride);
+// Stride-encapsulated mutable view over a locked [1, channels, 1, cap] Float16 IOSurface-backed MLMultiArray.
+// Constructible strictly inside with_mutable_planar_f16() so unlocked pointer access and c_stride != cap bugs
+// (e.g. T=112 -> 128 FP16 elements due to 64-byte IOSurface row alignment) fail to compile.
+class StridedPlanarF16MutView {
+  public:
+    float16_t *row(int c) const noexcept { return base_ + size_t(c) * c_stride_; }
+    int channels() const noexcept { return channels_; }
+    int cap() const noexcept { return cap_; }
+    size_t c_stride() const noexcept { return c_stride_; }
+
+  private:
+    float16_t *base_ = nullptr;
+    int channels_ = 0;
+    int cap_ = 0;
+    size_t c_stride_ = 0;
+
+    constexpr StridedPlanarF16MutView(float16_t *base, int channels, int cap, size_t c_stride) noexcept
+        : base_(base), channels_(channels), cap_(cap), c_stride_(c_stride) {}
+
+    template <typename Fn>
+    friend void with_mutable_planar_f16(MLMultiArray *arr, int channels, int cap, const char *tag,
+                                        const char *feat_name, Fn &&fn);
+};
+
+template <typename Fn>
+inline void with_mutable_planar_f16(MLMultiArray *arr, int channels, int cap, const char *tag, const char *feat_name,
+                                    Fn &&fn) {
+    if (!arr)
+        throw std::runtime_error(std::string(tag) + ": null " + feat_name + " MLMultiArray");
+    if (channels <= 0 || cap <= 0)
+        throw std::runtime_error(std::string(tag) + ": invalid " + feat_name + " planar dimensions");
+    if (arr.dataType != MLMultiArrayDataTypeFloat16)
+        throw std::runtime_error(std::string(tag) + ": expected Float16 " + feat_name + " dtype");
+
+    auto *fn_ptr = &fn;
+    __block bool invoked = false;
     __block std::string failure;
-    [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
-        if (size < 0 || size_t(size) < needed) {
-            failure = std::string(tag) + ": " + feat_name + " output buffer too small";
+    __block std::exception_ptr callback_err;
+    [arr getMutableBytesWithHandler:^(void *mutableBytes, NSInteger size, NSArray<NSNumber *> *strides) {
+        invoked = true;
+        if (!mutableBytes || !strides || strides.count != 4) {
+            failure = std::string(tag) + ": unexpected " + feat_name + " mutable strides rank";
             return;
         }
-        const auto *src = static_cast<const float16_t *>(bytes);
-        for (int c = 0; c < channels; ++c) {
-            const float16_t *srow = src + size_t(c) * c_stride;
-            float16_t *drow = dst_planar + size_t(c) * size_t(cap);
-            if (w_stride == 1) {
-                std::memcpy(drow, srow, size_t(cap) * sizeof(float16_t));
-            } else {
-                for (int t = 0; t < cap; ++t)
-                    drow[t] = srow[size_t(t) * w_stride];
-            }
+        const NSInteger raw_c = strides[1].integerValue;
+        const NSInteger raw_w = strides[3].integerValue;
+        if (raw_w != 1 || raw_c < NSInteger(cap)) {
+            failure = std::string(tag) + ": invalid " + feat_name + " planar strides";
+            return;
+        }
+        const size_t c_stride = size_t(raw_c);
+        const size_t needed = planar_f16_min_bytes(channels, cap, c_stride, 1);
+        if (size < 0 || size_t(size) < needed) {
+            failure = std::string(tag) + ": " + feat_name + " mutable buffer too small";
+            return;
+        }
+        const StridedPlanarF16MutView view(static_cast<float16_t *>(mutableBytes), channels, cap, c_stride);
+        try {
+            (*fn_ptr)(view);
+        } catch (...) {
+            callback_err = std::current_exception();
         }
     }];
+    if (callback_err)
+        std::rethrow_exception(callback_err);
     if (!failure.empty())
         throw std::runtime_error(failure);
+    if (!invoked)
+        throw std::runtime_error(std::string(tag) + ": failed to lock " + feat_name + " mutable bytes");
+}
+
+// Writes planar_x [channels][valid_t] into an IOSurface-backed [1, channels, 1, cap] MLMultiArray using live c_stride,
+// zeroing [valid_t..dirty_t) while leaving [cap..c_stride) row-alignment padding untouched.
+inline void write_planar_f16_input(MLMultiArray *dst_arr, const float *planar_x, int channels, int valid_t,
+                                   int dirty_t, int cap, const char *tag, const char *overflow_msg) {
+    if (valid_t < 0 || dirty_t < valid_t || dirty_t > cap)
+        throw std::runtime_error(std::string(tag) + ": invalid planar write window");
+    with_mutable_planar_f16(dst_arr, channels, cap, tag, "x",
+                            [planar_x, channels, valid_t, dirty_t, overflow_msg](StridedPlanarF16MutView dst) {
+                                for (int c = 0; c < channels; ++c) {
+                                    float16_t *row = dst.row(c);
+                                    if (valid_t > 0 &&
+                                        !ane_io::to_f16(planar_x + size_t(c) * size_t(valid_t), row, size_t(valid_t)))
+                                        throw std::runtime_error(overflow_msg);
+                                    if (valid_t < dirty_t)
+                                        std::memset(row + valid_t, 0, sizeof(float16_t) * size_t(dirty_t - valid_t));
+                                }
+                            });
+}
+
+inline void write_f16_mask(MLMultiArray *mask_arr, float16_t active_val, float16_t pad_val, int valid_t, int cap,
+                           const char *tag, const char *feat_name) {
+    if (valid_t < 0 || valid_t > cap)
+        throw std::runtime_error(std::string(tag) + ": invalid " + feat_name + " mask valid_t");
+    with_mutable_planar_f16(mask_arr, 1, cap, tag, feat_name,
+                            [active_val, pad_val, valid_t, cap](StridedPlanarF16MutView dst) {
+                                float16_t *row = dst.row(0);
+                                std::fill_n(row, valid_t, active_val);
+                                std::fill_n(row + valid_t, cap - valid_t, pad_val);
+                            });
+}
+
+inline void validate_planar_f16_strides(MLMultiArray *arr, const char *tag, const char *feat_name,
+                                        size_t *out_c_stride, size_t *out_w_stride) {
+    if (!arr)
+        throw std::runtime_error(std::string(tag) + ": null " + feat_name + " MLMultiArray");
+    if (arr.dataType != MLMultiArrayDataTypeFloat16)
+        throw std::runtime_error(std::string(tag) + ": expected Float16 " + feat_name + " output dtype");
+    NSArray<NSNumber *> *strides = arr.strides;
+    if (strides.count != 4)
+        throw std::runtime_error(std::string(tag) + ": unexpected " + feat_name + " output strides rank");
+    const NSInteger raw_c = strides[1].integerValue;
+    const NSInteger raw_w = strides[3].integerValue;
+    if (raw_c <= 0 || raw_w <= 0)
+        throw std::runtime_error(std::string(tag) + ": non-positive " + feat_name + " output strides");
+    *out_c_stride = size_t(raw_c);
+    *out_w_stride = size_t(raw_w);
+}
+
+// Copies a [1, channels, 1, cap] Float16 MLMultiArray into a destination [1, channels, 1, cap] MLMultiArray,
+// locking both buffers and honoring each buffer's live IOSurface row stride.
+inline void copy_planar_f16_output(MLMultiArray *src_arr, int channels, int cap, MLMultiArray *dst_arr,
+                                   const char *tag, const char *feat_name) {
+    if (src_arr == dst_arr)
+        return;
+    size_t src_c_stride = 0, src_w_stride = 0;
+    validate_planar_f16_strides(src_arr, tag, feat_name, &src_c_stride, &src_w_stride);
+    const size_t src_needed = planar_f16_min_bytes(channels, cap, src_c_stride, src_w_stride);
+    with_mutable_planar_f16(dst_arr, channels, cap, tag, feat_name,
+                            [src_arr, channels, cap, tag, feat_name, src_c_stride, src_w_stride,
+                             src_needed](StridedPlanarF16MutView dst) {
+                                __block bool src_invoked = false;
+                                __block std::string failure;
+                                [src_arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
+                                    src_invoked = true;
+                                    if (!bytes || size < 0 || size_t(size) < src_needed) {
+                                        failure = std::string(tag) + ": " + feat_name + " output buffer too small";
+                                        return;
+                                    }
+                                    const auto *src = static_cast<const float16_t *>(bytes);
+                                    for (int c = 0; c < channels; ++c) {
+                                        const float16_t *srow = src + size_t(c) * src_c_stride;
+                                        float16_t *drow = dst.row(c);
+                                        if (src_w_stride == 1) {
+                                            std::memcpy(drow, srow, size_t(cap) * sizeof(float16_t));
+                                        } else {
+                                            for (int t = 0; t < cap; ++t)
+                                                drow[t] = srow[size_t(t) * src_w_stride];
+                                        }
+                                    }
+                                }];
+                                if (!failure.empty())
+                                    throw std::runtime_error(failure);
+                                if (!src_invoked)
+                                    throw std::runtime_error(std::string(tag) + ": failed to lock " + feat_name +
+                                                             " output bytes");
+                            });
 }
 
 // Copies the first valid_t frames of planar [channels][cap] output into row-major enc_row [valid_t][channels],

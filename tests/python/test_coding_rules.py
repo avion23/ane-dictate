@@ -2655,6 +2655,39 @@ def test_objc_blocks_never_capture_cpp_reference_parameters() -> None:
     assert not violations, "Escaping ObjC++ block captures C++ reference parameter:\n" + "\n".join(violations)
 
 
+def _find_non_iosurface_mlmultiarray_allocs(text: str, relpath: str) -> list[str]:
+    stripped = _strip_cpp_comments_and_strings(text)
+    violations: list[str] = []
+    for match in re.finditer(r"\binitWithDataPointer\s*:", stripped):
+        lineno = stripped.count("\n", 0, match.start()) + 1
+        violations.append(
+            f"{relpath}:{lineno}: initWithDataPointer: disables CoreML IOSurface ANE backing; "
+            "use initWithShape:dataType:error: + StridedPlanarF16MutView (getMutableBytesWithHandler:)"
+        )
+    return violations
+
+
+def test_asr_coreml_uses_iosurface_backed_strided_mlmultiarray() -> None:
+    """Forbids initWithDataPointer: in src/asr/ so ANE MLMultiArrays stay IOSurface-backed and stride-locked."""
+    bad_src = (
+        "MLMultiArray *a = [[MLMultiArray alloc] initWithDataPointer:p shape:s "
+        "dataType:d strides:st deallocator:nil error:&e];\n"
+    )
+    good_src = (
+        "MLMultiArray *a = [[MLMultiArray alloc] initWithShape:s "
+        "dataType:MLMultiArrayDataTypeFloat16 error:&e];\n"
+    )
+    assert _find_non_iosurface_mlmultiarray_allocs(bad_src, "src/asr/bad.mm")
+    assert not _find_non_iosurface_mlmultiarray_allocs(good_src, "src/asr/good.mm")
+
+    violations: list[str] = []
+    for path in sorted((SRC_ROOT / "asr").rglob("*")):
+        if path.is_file() and path.suffix in CPP_EXTENSIONS:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(_find_non_iosurface_mlmultiarray_allocs(_CACHE.raw(path), rel))
+    assert not violations, "Non-IOSurface MLMultiArray allocation in src/asr/:\n" + "\n".join(violations)
+
+
 def _discover_module_tests() -> list[object]:
     return [obj for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
 

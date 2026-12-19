@@ -182,8 +182,10 @@ add_dictate_unit_test(TARGET ane-io-test           TEST ane_io           SOURCES
 add_dictate_unit_test(TARGET session-fsm-test      TEST session_fsm      SOURCES tests/unit/session_fsm_test.cpp INCLUDES src)
 add_dictate_unit_test(TARGET spsc-queue-test       TEST spsc_queue       SOURCES tests/unit/spsc_queue_test.cpp LIBS dictate_core)
 add_dictate_unit_test(TARGET long-audio-test       TEST long_audio       SOURCES tests/unit/long_audio_test.cpp LIBS dictate_asr)
-add_dictate_unit_test(TARGET cohere-core-test      TEST cohere_core      SOURCES tests/unit/cohere_core_test.cpp
-  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_asr $<COMPILE_ONLY:dictate_cohere_core>)
+add_dictate_unit_test(TARGET cohere-core-test      TEST cohere_core
+  SOURCES tests/unit/cohere_core_test.cpp tests/unit/coreml_runtime_check.mm
+  INCLUDES src
+  DEFS ACCELERATE_NEW_LAPACK LIBS dictate_asr $<COMPILE_ONLY:dictate_cohere_core> "-framework CoreML" "-framework Foundation")
 # Real-bundle 2.0B Cohere decode passes exceed 60 s under ThreadSanitizer -j4 contention.
 set_tests_properties(long_audio cohere_core PROPERTIES TIMEOUT 180)
 add_dictate_unit_test(TARGET cohere-sanitizer-test TEST cohere_sanitizer SOURCES tests/unit/cohere_sanitizer_test.cpp
