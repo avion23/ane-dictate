@@ -718,6 +718,15 @@ struct IosE5Env {
     fs::path vault_root;
 };
 
+void emit_ios_load_timing_log(const char *line) noexcept {
+    if (!line)
+        return;
+    os_log_t log = os_log_create("dev.anedictate", "LoadTiming");
+    os_log(log, "%{public}s", line);
+    std::fprintf(stdout, "%s\n", line);
+    std::fflush(stdout);
+}
+
 struct PrecheckedIosE5State {
     e5rt::E5CacheCounts counts{};
     std::string stamp_fp;
@@ -1284,12 +1293,20 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             const double s0 = t112_ms.size() > 0 ? t112_ms[0] : -1.0;
             const double s1 = t112_ms.size() > 1 ? t112_ms[1] : -1.0;
             const double s2 = t112_ms.size() > 2 ? t112_ms[2] : -1.0;
-            NSLog(@"SILBA_LOAD_TIMING mode=serial warm=%d load_small=%d t32_skipped_cold=%d overlap_head=%d "
-                  @"avail_mb=%.1f e5_hk_ms=%.1f rdadvise_ms=%.1f "
-                  @"t112_ms=%.1f [s0=%.1f s1=%.1f s2=%.1f] t32_ms=%.1f head_ms=%.1f total_ms=%.1f",
-                  large_e5_warm ? 1 : 0, load_small_now ? 1 : 0, t32_skipped_cold ? 1 : 0, overlap_head ? 1 : 0,
-                  double(avail_bytes) / double(1ULL << 20), e5_hk_ms, rdadvise_ms, t112_total_ms, s0, s1, s2,
-                  t32_total_ms, head_ms, total_ms);
+#if !TARGET_OS_SIMULATOR
+            const double fp_mb = double(current_phys_footprint_bytes()) / double(1ULL << 20);
+#else
+            const double fp_mb = -1.0;
+#endif
+            char line[384];
+            std::snprintf(line, sizeof(line),
+                          "SILBA_LOAD_TIMING mode=serial warm=%d load_small=%d t32_skipped_cold=%d overlap_head=%d "
+                          "avail_mb=%.1f fp_mb=%.1f e5_hk_ms=%.1f rdadvise_ms=%.1f "
+                          "t112_ms=%.1f [s0=%.1f s1=%.1f s2=%.1f] t32_ms=%.1f head_ms=%.1f total_ms=%.1f",
+                          large_e5_warm ? 1 : 0, load_small_now ? 1 : 0, t32_skipped_cold ? 1 : 0, overlap_head ? 1 : 0,
+                          double(avail_bytes) / double(1ULL << 20), fp_mb, e5_hk_ms, rdadvise_ms, t112_total_ms, s0, s1,
+                          s2, t32_total_ms, head_ms, total_ms);
+            emit_ios_load_timing_log(line);
             return LoadedCohereCoreML{std::move(*head_opt), std::move(small), std::move(large)};
         }
 
@@ -1301,18 +1318,20 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
+        double head_ms = 0.0;
         struct HeadLoadCtx {
             std::string weights_path;
             std::string vocab_path;
             std::optional<CohereVocab> *preloaded_vocab;
             bool prewarm_team;
             std::optional<CohereCpuHead> *out;
+            double *head_ms_out;
             std::exception_ptr *err;
         } head_ctx{paths.weights_path.string(), paths.vocab_path.string(), &preloaded_voc,
-                   prewarm_team,                &head_opt,                 &errors[1]};
+                   prewarm_team,                &head_opt,                 &head_ms,
+                   &errors[1]};
 
         const auto t_par0 = Clock::now();
-        __block double head_ms = 0.0;
         dispatch_group_async_f(group, queue, &head_ctx, [](void *raw) {
             auto &c = *static_cast<HeadLoadCtx *>(raw);
             @autoreleasepool {
@@ -1321,7 +1340,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
                     CohereVocab voc =
                         c.preloaded_vocab->has_value() ? std::move(**c.preloaded_vocab) : load_cohere_vocab(c.vocab_path);
                     *c.out = load_cohere_cpu_head(c.weights_path, std::move(voc), c.prewarm_team);
-                    (void)th0;
+                    *c.head_ms_out = ms_since(th0);
                 } catch (...) {
                     *c.err = std::current_exception();
                 }
@@ -1358,12 +1377,19 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
         if (need_large_snap || need_small_snap)
             schedule_async_e5_vault_snapshot(ios_env.os_ver, ios_env.vault_root, large_stamp_file, large_stamp_fp);
         const double total_ms = ms_since(t_load_all0);
-        (void)head_ms;
-        NSLog(@"SILBA_LOAD_TIMING mode=%s warm=1 load_small=%d avail_mb=%.1f e5_hk_ms=%.1f "
-              @"t112_ms=%.1f t32_ms=%.1f overlap_ms=%.1f total_ms=%.1f",
-              (high_headroom && parallel_warm) ? "parallel_warm" : "serial_warm", load_small ? 1 : 0,
-              double(avail_bytes) / double(1ULL << 20), e5_hk_ms, t112_total_ms, t32_total_ms,
-              ms_since(t_par0), total_ms);
+#if !TARGET_OS_SIMULATOR
+        const double fp_mb = double(current_phys_footprint_bytes()) / double(1ULL << 20);
+#else
+        const double fp_mb = -1.0;
+#endif
+        char line[384];
+        std::snprintf(line, sizeof(line),
+                      "SILBA_LOAD_TIMING mode=%s warm=1 load_small=%d avail_mb=%.1f fp_mb=%.1f e5_hk_ms=%.1f "
+                      "t112_ms=%.1f t32_ms=%.1f head_ms=%.1f overlap_ms=%.1f total_ms=%.1f",
+                      (high_headroom && parallel_warm) ? "parallel_warm" : "serial_warm", load_small ? 1 : 0,
+                      double(avail_bytes) / double(1ULL << 20), fp_mb, e5_hk_ms, t112_total_ms, t32_total_ms, head_ms,
+                      ms_since(t_par0), total_ms);
+        emit_ios_load_timing_log(line);
 
         return LoadedCohereCoreML{std::move(*head_opt), std::move(small), std::move(large)};
 #else
