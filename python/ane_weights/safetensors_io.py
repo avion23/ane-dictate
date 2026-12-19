@@ -115,11 +115,13 @@ def decode_safetensors_f32_bytes(
     """Decodes raw little-endian BF16/F16/F32 safetensors bytes into a finite FP32 NumPy tensor."""
     if dtype == "BF16":
         u16 = np.frombuffer(buf, dtype="<u2")
-        arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape).copy()
+        out_u32 = u16.astype(np.uint32)
+        out_u32 <<= 16
+        arr = out_u32.view(np.float32).reshape(shape)
     elif dtype == "F16":
         arr = np.frombuffer(buf, dtype="<f2").astype(np.float32).reshape(shape)
     elif dtype == "F32":
-        arr = np.frombuffer(buf, dtype="<f4").astype(np.float32).reshape(shape).copy()
+        arr = np.frombuffer(buf, dtype="<f4").astype(np.float32, copy=True).reshape(shape)
     else:
         raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
     if not np.all(np.isfinite(arr)):
@@ -136,14 +138,31 @@ class LazySafetensorsF32(Mapping[str, np.ndarray]):
         raw_meta = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
         self.metadata: dict[str, str] = {str(k): str(v) for k, v in raw_meta.items()}
         self._data_offset = data_offset
-        self._mm = np.memmap(p, dtype=np.uint8, mode="r")
+        self._mm: np.memmap | None = np.memmap(p, dtype=np.uint8, mode="r")
         self._entries: dict[str, dict[str, Any]] = {
             str(k): v
             for k, v in header.items()
             if k != "__metadata__" and isinstance(v, dict) and str(v.get("dtype")) != "I64"
         }
 
+    def close(self) -> None:
+        """Closes the underlying read-only memory map immediately instead of waiting for GC."""
+        mm = getattr(self, "_mm", None)
+        if mm is not None:
+            base = getattr(mm, "_mmap", None)
+            if base is not None:
+                base.close()
+            self._mm = None
+
+    def __enter__(self) -> LazySafetensorsF32:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
     def __getitem__(self, key: str) -> np.ndarray:
+        if self._mm is None:
+            raise ValueError("LazySafetensorsF32 is closed")
         info = self._entries[key]
         dtype = str(info["dtype"])
         shape = tuple(int(d) for d in info["shape"])
@@ -167,7 +186,10 @@ def open_lazy_safetensors_f32(st_path: str | Path) -> tuple[LazySafetensorsF32, 
 def load_raw_safetensors_f32(st_path: str | Path) -> tuple[dict[str, np.ndarray], dict[str, str]]:
     """Loads F16/BF16/F32 tensors from a safetensors file directly into FP32 numpy arrays without PyTorch."""
     view, meta = open_lazy_safetensors_f32(st_path)
-    return {key: view[key] for key in view}, meta
+    try:
+        return {key: view[key] for key in view}, meta
+    finally:
+        view.close()
 
 
 def load_fp8_scales_safetensors(path: Path) -> dict[str, float]:

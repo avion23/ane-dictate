@@ -703,6 +703,13 @@ def test_open_lazy_safetensors_f32_matches_eager_and_rejects_nonfinite(tmp_path:
     bad_lazy, _ = exporter.open_lazy_safetensors_f32(bad_path)
     with pytest.raises(ValueError, match="Non-finite"):
         _ = bad_lazy["bad"]
+    bad_lazy.close()
+    with pytest.raises(ValueError, match="closed"):
+        _ = bad_lazy["bad"]
+    with lazy:
+        assert np.array_equal(lazy["t_bf16"], eager["t_bf16"])
+    with pytest.raises(ValueError, match="closed"):
+        _ = lazy["t_bf16"]
 
 
 def test_calibration_chunks_before_standardization_and_checks_f16_inputs() -> None:
@@ -1105,3 +1112,38 @@ def test_split_softmax_fisher_qkv_full_hessian_lut_and_gptaq() -> None:
     )
     assert rep_skip_k["ops"]["l0_qkv"]["wk_hessian_skipped"] is True
     assert np.isfinite(rep_skip_k["ops"]["l0_qkv"]["mse_gptq"])
+
+
+def test_packed_q4_weights_and_streaming_hessian_update_batch_parity() -> None:
+    from collections.abc import Mapping
+
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261219)
+    # 1. Packed uint4 + FP16 LUT container round-trips bit-for-bit at ~4x smaller footprint.
+    n_groups, grp_sz, in_c = 4, 32, 128
+    lut = rng.normal(0.0, 0.1, size=(n_groups, 16)).astype(np.float16)
+    idx = rng.integers(0, 16, size=(n_groups, grp_sz, in_c))
+    w_f16 = np.take_along_axis(lut[:, None, :], idx.reshape(n_groups, grp_sz * in_c, 1), axis=2).reshape(
+        n_groups * grp_sz, in_c
+    )
+    packed = exp._PackedQ4Weights()
+    packed.set_packed("l1_ff1_down", w_f16, group_size=grp_sz, n_centroids=16)
+    assert isinstance(packed, Mapping)
+    assert "l1_ff1_down" in packed and list(packed.keys()) == ["l1_ff1_down"]
+    recovered = packed["l1_ff1_down"]
+    assert recovered.dtype == np.float16
+    assert np.array_equal(recovered, w_f16)
+    _, packed_u4, _, _ = packed._entries["l1_ff1_down"]
+    assert packed_u4.nbytes * 4 == w_f16.nbytes
+
+    # 2. Streaming update_batch (chunked without x_all concat) matches sequential update() across mixed dtypes.
+    clips = [rng.normal(0.0, 1.0, size=(130, 32)).astype(np.float32), rng.normal(0.5, 2.0, size=(95, 32))]
+    sws = [rng.uniform(0.2, 2.5, size=(130,)), 0.7]
+    acc_seq = exp.StreamingHessian(32)
+    acc_bat = exp.StreamingHessian(32)
+    for c, sw in zip(clips, sws, strict=True):
+        acc_seq.update(c, sample_weights=sw)
+    acc_bat.update_batch(clips, sws)
+    np.testing.assert_allclose(acc_bat.mean(), acc_seq.mean(), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(acc_bat.covariance(), acc_seq.covariance(), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(acc_bat.kish_n_eff(), acc_seq.kish_n_eff(), rtol=1e-12, atol=1e-12)

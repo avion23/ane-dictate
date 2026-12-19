@@ -423,18 +423,14 @@ def load_calibration_clips(
     return generate_calibration_clips(calib_dir=calib_dir, num_clips=num_clips)
 
 
-def cholesky_hessian_inv_upper(
+def _cholesky_hessian_inv_and_factor(
     hessian: np.ndarray,
     damp_frac: float = 0.01,
     *,
     diagnostics: dict[str, Any] | None = None,
-) -> np.ndarray:
-    """Computes upper Cholesky factor U of regularized H^{-1} (so H^{-1} = U.T @ U).
-
-    Uses reversed-permutation Cholesky (H_rev = L_rev @ L_rev.T -> U = J @ L_rev^{-1} @ J) to obtain
-    U directly in sqrt(cond(H)) conditioning without squaring through explicit H^{-1} formation.
-    Warns and populates `diagnostics` whenever damping escalation, eigendecomposition, or diagonal fallback occurs.
-    """
+    need_factor: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any]]:
+    """Computes upper Cholesky U of H_reg^{-1} (H_reg^{-1} = U.T @ U) and optional factor F (H_reg = F @ F.T)."""
     h = np.array(hessian, dtype=np.float64, copy=True)
     if h.ndim != 2 or h.shape[0] != h.shape[1]:
         raise ValueError(f"Expected square Hessian, got {h.shape}")
@@ -442,21 +438,22 @@ def cholesky_hessian_inv_upper(
         raise ValueError(f"damp_frac must be finite and >= 0, got {damp_frac}")
     dim = h.shape[0]
     if dim == 0:
+        info: dict[str, Any] = {
+            "method": "cholesky",
+            "damp_attempts": 0,
+            "damp_used": 0.0,
+            "dead_diagonal_count": 0,
+            "fallback_used": False,
+        }
         if diagnostics is not None:
-            diagnostics.update(
-                {
-                    "method": "cholesky",
-                    "damp_attempts": 0,
-                    "damp_used": 0.0,
-                    "dead_diagonal_count": 0,
-                    "fallback_used": False,
-                }
-            )
-        return np.zeros((0, 0), dtype=np.float64)
+            diagnostics.update(info)
+        z = np.zeros((0, 0), dtype=np.float64)
+        return z, (z.copy() if need_factor else None), info
     if not np.all(np.isfinite(h)):
         raise ValueError("Hessian contains non-finite entries")
 
-    h = 0.5 * (h + h.T)
+    h += h.T
+    h *= 0.5
     diag = np.diag(h)
     diag_abs_max = float(np.max(np.abs(diag))) if diag.size else 1.0
     if float(np.min(diag)) < -1e-12 * max(diag_abs_max, 1.0):
@@ -480,14 +477,20 @@ def cholesky_hessian_inv_upper(
     else:
         damps = [0.0] + [1e-6 * m * mean_diag for m in (1.0, 10.0, 100.0, 1000.0, 1e4, 1e5)]
 
+    prev_damp = 0.0
+    h_reg = h
     for attempt, damp in enumerate(damps):
         try:
-            h_reg = h.copy()
-            h_reg[diag_idx] += damp
-            # Reverse order so lower Cholesky inverse reverses back into exact upper Cholesky of H_reg^{-1}.
+            delta_damp = damp - prev_damp
+            if delta_damp != 0.0:
+                h_reg[diag_idx] += delta_damp
+                prev_damp = damp
+            # Reverse order so lower Cholesky inverse reverses back into exact upper Cholesky of H_reg^{-1},
+            # and reversing l_rev directly yields upper R with R @ R.T == H_reg without a second Cholesky.
             l_rev = np.linalg.cholesky(h_reg[::-1, ::-1])
             l_rev_inv = solve_triangular(l_rev, eye, lower=True, check_finite=False)
             u_inv = np.triu(l_rev_inv[::-1, ::-1])
+            del l_rev_inv
             if np.all(np.isfinite(u_inv)) and np.all(np.diag(u_inv) > 0.0):
                 escalated = attempt > 0
                 if escalated:
@@ -495,28 +498,32 @@ def cholesky_hessian_inv_upper(
                         f"cholesky_hessian_inv_upper escalated damping to {damp:.3e} "
                         f"(attempt {attempt + 1}/{len(damps)})",
                         RuntimeWarning,
-                        stacklevel=2,
+                        stacklevel=3,
                     )
+                info = {
+                    "method": "cholesky_escalated" if escalated else "cholesky",
+                    "damp_attempts": attempt + 1,
+                    "damp_used": float(damp),
+                    "dead_diagonal_count": dead_count,
+                    "fallback_used": escalated,
+                }
                 if diagnostics is not None:
-                    diagnostics.update(
-                        {
-                            "method": "cholesky_escalated" if escalated else "cholesky",
-                            "damp_attempts": attempt + 1,
-                            "damp_used": float(damp),
-                            "dead_diagonal_count": dead_count,
-                            "fallback_used": escalated,
-                        }
-                    )
-                return u_inv
+                    diagnostics.update(info)
+                f_reg = np.ascontiguousarray(np.triu(l_rev[::-1, ::-1])) if need_factor else None
+                return u_inv, f_reg, info
         except np.linalg.LinAlgError:
             continue
+
+    if prev_damp != 0.0:
+        h[diag_idx] -= prev_damp
 
     # Indefinite/severely corrupted fallback: spectral PSD projection + QR preserves off-diagonal structure.
     floor = max(damp_frac, 1e-6) * mean_diag
     try:
         eigvals, eigvecs = np.linalg.eigh(h)
         eigvals_psd = np.maximum(eigvals, floor)
-        inv_sqrt = 1.0 / np.sqrt(eigvals_psd)
+        sqrt_e = np.sqrt(eigvals_psd)
+        inv_sqrt = 1.0 / sqrt_e
         factor = inv_sqrt[:, None] * eigvecs.T
         _, r = np.linalg.qr(factor, mode="reduced")
         signs = np.where(np.diag(r) < 0.0, -1.0, 1.0)
@@ -525,39 +532,60 @@ def cholesky_hessian_inv_upper(
             warnings.warn(
                 f"cholesky_hessian_inv_upper fell back to eigh+QR PSD projection (floor={floor:.3e})",
                 RuntimeWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
+            info = {
+                "method": "eigh_qr",
+                "damp_attempts": len(damps),
+                "damp_used": float(floor),
+                "dead_diagonal_count": dead_count,
+                "fallback_used": True,
+            }
             if diagnostics is not None:
-                diagnostics.update(
-                    {
-                        "method": "eigh_qr",
-                        "damp_attempts": len(damps),
-                        "damp_used": float(floor),
-                        "dead_diagonal_count": dead_count,
-                        "fallback_used": True,
-                    }
-                )
-            return u_inv
+                diagnostics.update(info)
+            f_reg = None
+            if need_factor:
+                _, r_fwd = np.linalg.qr(sqrt_e[:, None] * eigvecs.T, mode="reduced")
+                f_reg = np.ascontiguousarray(r_fwd.T)
+            return u_inv, f_reg, info
     except np.linalg.LinAlgError:
         pass
 
     warnings.warn(
         f"cholesky_hessian_inv_upper fell back to diagonal inverse (floor={floor:.3e})",
         RuntimeWarning,
-        stacklevel=2,
+        stacklevel=3,
     )
+    info = {
+        "method": "diagonal",
+        "damp_attempts": len(damps),
+        "damp_used": float(floor),
+        "dead_diagonal_count": dead_count,
+        "fallback_used": True,
+    }
     if diagnostics is not None:
-        diagnostics.update(
-            {
-                "method": "diagonal",
-                "damp_attempts": len(damps),
-                "damp_used": float(floor),
-                "dead_diagonal_count": dead_count,
-                "fallback_used": True,
-            }
-        )
-    inv_diag = 1.0 / np.maximum(np.diag(h) + floor, max(floor, 1e-300))
-    return np.diag(np.sqrt(inv_diag))
+        diagnostics.update(info)
+    diag_psd = np.maximum(np.diag(h) + floor, max(floor, 1e-300))
+    f_reg = np.diag(np.sqrt(diag_psd)) if need_factor else None
+    return np.diag(1.0 / np.sqrt(diag_psd)), f_reg, info
+
+
+def cholesky_hessian_inv_upper(
+    hessian: np.ndarray,
+    damp_frac: float = 0.01,
+    *,
+    diagnostics: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """Computes upper Cholesky factor U of regularized H^{-1} (so H^{-1} = U.T @ U).
+
+    Uses reversed-permutation Cholesky (H_rev = L_rev @ L_rev.T -> U = J @ L_rev^{-1} @ J) to obtain
+    U directly in sqrt(cond(H)) conditioning without squaring through explicit H^{-1} formation.
+    Warns and populates `diagnostics` whenever damping escalation, eigendecomposition, or diagonal fallback occurs.
+    """
+    u_inv, _, _ = _cholesky_hessian_inv_and_factor(
+        hessian, damp_frac=damp_frac, diagnostics=diagnostics, need_factor=False
+    )
+    return u_inv
 
 
 def _fill_distinct_weighted_centroids(
@@ -858,16 +886,15 @@ def gptq_quantize_matrix(
         raise ValueError(f"n_centroids must be >= 1, got {n_centroids}")
 
     orig_shape = w_f32.shape
-    w_raw = np.asarray(w_f32, dtype=np.float64)
-    if not np.all(np.isfinite(w_raw)):
-        raise ValueError("Weight matrix contains non-finite entries")
-    if np.any(np.abs(w_raw) > FP16_MAX):
-        raise ValueError("Weight matrix exceeds FP16 range")
-    if w_raw.ndim == 0:
+    w_in = np.asarray(w_f32)
+    if w_in.ndim == 0:
         raise ValueError("Expected weight matrix with ndim >= 1")
-    w_orig = np.array(w_raw, dtype=np.float64, copy=True).reshape(orig_shape[0], -1)
-    w = w_orig.copy()
-    out_c, in_c = w.shape
+    w_orig = np.asarray(w_in, dtype=np.float64).reshape(orig_shape[0], -1)
+    if not np.all(np.isfinite(w_orig)):
+        raise ValueError("Weight matrix contains non-finite entries")
+    if np.any(np.abs(w_orig) > FP16_MAX):
+        raise ValueError("Weight matrix exceeds FP16 range")
+    out_c, in_c = w_orig.shape
     if out_c == 0 or in_c == 0:
         return np.asarray(w_f32, dtype=np.float32).copy()
     if mode == "q4" and out_c % group_size:
@@ -885,55 +912,74 @@ def gptq_quantize_matrix(
         rw_max = float(np.max(rw_arr)) if rw_arr.size else 0.0
         rw_1d = np.maximum(rw_arr / rw_max, 1e-12) if rw_max > 0.0 else np.ones(out_c, dtype=np.float64)
 
-    u_inv = cholesky_hessian_inv_upper(hessian, damp_frac=damp_frac)
-    u_diag = np.diag(u_inv)
+    chol_info: dict[str, Any] = {}
+    u_inv, r_reg, chol_info = _cholesky_hessian_inv_and_factor(
+        hessian, damp_frac=damp_frac, diagnostics=chol_info, need_factor=(mode == "q4")
+    )
+    u_diag = np.diag(u_inv).copy()
     u_diag_max = float(np.max(u_diag)) if u_diag.size else 0.0
     dk_floor = max(u_diag_max * 1e-12, 1e-300)
 
-    def _run_q4_even_pass(w_in: np.ndarray, c_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        w_work = np.array(w_in, dtype=np.float32, copy=True)
+    def _run_q4_even_pass(
+        w_sort_in: np.ndarray, c_matrix: np.ndarray, u_f32: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        w_work = np.array(w_sort_in, dtype=np.float32, copy=True)
         c_f32 = np.asarray(c_matrix, dtype=np.float32)
-        u_f32 = np.ascontiguousarray(u_inv, dtype=np.float32)
         dk_f32 = float(max(dk_floor, 1e-30))
-        q_res = np.empty_like(w_work)
-        u_targs = np.empty_like(w_work)
+        q_res_f16 = np.empty_like(w_work, dtype=np.float16)
+        u_targs_f32 = np.empty_like(w_work)
+        idx_res_u8 = np.empty_like(w_work, dtype=np.uint8)
         n_groups = out_c // group_size
         use_bsearch16 = n_centroids == 16
-        mids = 0.5 * (c_f32[:, :-1] + c_f32[:, 1:]) if use_bsearch16 else None
-        m7 = mids[:, 7:8] if mids is not None else None
-        g_idx = np.arange(n_groups)[:, None]
+        c_flat = c_f32.ravel()
+        g_c_off = (np.arange(n_groups, dtype=np.int32) * c_f32.shape[1])[:, None]
+        if use_bsearch16:
+            mids_flat = np.ascontiguousarray(0.5 * (c_f32[:, :-1] + c_f32[:, 1:])).ravel()
+            m7 = np.ascontiguousarray(0.5 * (c_f32[:, 7:8] + c_f32[:, 8:9]))
+            g_m_off = (np.arange(n_groups, dtype=np.int32) * 15)[:, None]
+        else:
+            mids_flat = None
+            m7 = None
+            g_m_off = None
+        upd = np.empty((out_c, blocksize), dtype=np.float32)
         for b1 in range(0, in_c, blocksize):
             b2 = min(b1 + blocksize, in_c)
             cnt = b2 - b1
             wb = w_work[:, b1:b2].copy()
             qb = np.empty_like(wb)
             eb = np.empty_like(wb)
+            ib = np.empty((out_c, cnt), dtype=np.uint8)
             ub = u_f32[b1:b2, b1:b2]
             for kk in range(cnt):
                 col_v = wb[:, kk]
-                u_targs[:, b1 + kk] = col_v
+                u_targs_f32[:, b1 + kk] = col_v
                 dk = max(float(ub[kk, kk]), dk_f32)
                 col_grp = col_v.reshape(n_groups, group_size)
                 if use_bsearch16:
-                    assert mids is not None and m7 is not None
-                    idx_c = (col_grp > m7).astype(np.intp) << 3
-                    idx_c += (col_grp > mids[g_idx, idx_c + 3]).astype(np.intp) << 2
-                    idx_c += (col_grp > mids[g_idx, idx_c + 1]).astype(np.intp) << 1
-                    idx_c += (col_grp > mids[g_idx, idx_c]).astype(np.intp)
+                    assert mids_flat is not None and m7 is not None and g_m_off is not None
+                    idx_c = (col_grp > m7).astype(np.int32) << 3
+                    idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 3)]).astype(np.int32) << 2
+                    idx_c += (col_grp > mids_flat[g_m_off + (idx_c + 1)]).astype(np.int32) << 1
+                    idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
                 else:
-                    idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_f32[:, None, :]), axis=2)
-                qc = c_f32[g_idx, idx_c].ravel()
+                    idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_f32[:, None, :]), axis=2).astype(np.int32)
+                ib[:, kk] = idx_c.astype(np.uint8).ravel()
+                qc = c_flat[g_c_off + idx_c].ravel()
                 qb[:, kk] = qc
                 ek = (col_v - qc) * np.float32(1.0 / dk)
                 eb[:, kk] = ek
                 if kk + 1 < cnt:
-                    wb[:, kk + 1 :] -= ek[:, None] * ub[kk, kk + 1 :][None, :]
-            q_res[:, b1:b2] = qb
+                    tail_upd = upd[:, kk + 1 : cnt]
+                    np.multiply(ek[:, None], ub[kk, kk + 1 :][None, :], out=tail_upd)
+                    wb[:, kk + 1 :] -= tail_upd
+            q_res_f16[:, b1:b2] = qb.astype(np.float16)
+            idx_res_u8[:, b1:b2] = ib
             if b2 < in_c:
                 w_work[:, b2:] -= eb @ u_f32[b1:b2, b2:]
-        return q_res.astype(np.float64), u_targs.astype(np.float64)
+        return q_res_f16, u_targs_f32, idx_res_u8
 
     if mode == "q8":
+        w = w_orig.copy()
         peak_cols = np.argmax(np.abs(w), axis=1)
         peak_vals = w[np.arange(out_c), peak_cols]
         scales = np.maximum(np.abs(peak_vals) / Q8_INT8_MAX, Q8_FP16_SCALE_FLOOR).astype(np.float16).astype(np.float64)
@@ -942,6 +988,8 @@ def gptq_quantize_matrix(
         pin_rows = np.argsort(peak_cols, kind="stable")
         pin_starts = np.searchsorted(peak_cols[pin_rows], np.arange(in_c + 1))
     elif mode == "q4":
+        u_f32 = np.ascontiguousarray(u_inv, dtype=np.float32)
+        del u_inv
         n_groups = out_c // group_size
         h_diag = np.diag(hessian).astype(np.float64)
         h_diag_max = float(np.max(h_diag)) if h_diag.size else 0.0
@@ -962,36 +1010,72 @@ def gptq_quantize_matrix(
             else:
                 lut_rw = base_rw
 
+        w_sort = (
+            w_in.reshape(out_c, in_c)
+            if w_in.dtype in (np.float16, np.float32)
+            else w_orig
+        )
         c_mat = batched_greedy_d2_kmeans_1d_fp16(
-            w_orig.reshape(n_groups, group_size, in_c),
+            w_sort.reshape(n_groups, group_size, in_c),
             col_importance,
             row_weights=lut_rw,
             n_centroids=n_centroids,
         )
-        q_rtn0 = _quantize_groups_to_sorted_lut(w_orig, c_mat, group_size)
-        q_pass1, u_targets = _run_q4_even_pass(w_orig, c_mat)
+        q_rtn0 = _quantize_groups_to_sorted_lut(w_orig, c_mat, group_size).astype(np.float16)
+        q_pass1, u_targets_f32, idx_pass1 = _run_q4_even_pass(w_sort, c_mat, u_f32)
 
         u_norm = u_diag / max(u_diag_max, 1e-300)
         inv_d2 = 1.0 / (np.maximum(u_norm, 1e-6) ** 2)
         inv_d2 = inv_d2 / max(float(np.mean(inv_d2)), 1e-12)
         c_mat2 = batched_greedy_d2_kmeans_1d_fp16(
-            u_targets.reshape(n_groups, group_size, in_c),
+            u_targets_f32.reshape(n_groups, group_size, in_c),
             inv_d2,
             row_weights=lut_rw,
             n_centroids=n_centroids,
         )
-        q_pass2, _ = _run_q4_even_pass(w_orig, c_mat2)
+        del u_targets_f32
+        q_pass2, _, idx_pass2 = _run_q4_even_pass(w_sort, c_mat2, u_f32)
+        del u_f32
 
         h_scale = max(float(np.max(np.abs(h_diag))), 1e-300)
-        h_eval = (0.5 * (hessian + hessian.T)) / h_scale
         eval_rw = np.ones(out_c, dtype=np.float64) if rw_1d is None else rw_1d
-        w_h = w_orig @ h_eval
+        use_r_eval = (
+            r_reg is not None
+            and chol_info["dead_diagonal_count"] == 0
+            and chol_info["method"] in ("cholesky", "cholesky_escalated")
+        )
+        if use_r_eval:
+            assert r_reg is not None
+            r_scaled = r_reg
+            r_scaled *= 1.0 / math.sqrt(h_scale)
+            damp_scaled = float(chol_info["damp_used"]) / h_scale
+            h_eval: np.ndarray | None = None
+            w_r = w_orig @ r_scaled
+            w_h = w_r @ r_scaled.T
+            if damp_scaled != 0.0:
+                w_h -= damp_scaled * w_orig
+            del w_r
 
-        def _group_loss(q_cand: np.ndarray) -> np.ndarray:
-            q16 = np.clip(q_cand, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
-            diff = w_orig - q16
-            row_l = eval_rw * np.sum((diff @ h_eval) * diff, axis=1)
-            return row_l.reshape(n_groups, group_size).sum(axis=1)
+            def _group_loss(q_cand_f16: np.ndarray) -> np.ndarray:
+                diff = w_orig - q_cand_f16.astype(np.float64)
+                dr = diff @ r_scaled
+                quad = np.sum(dr * dr, axis=1)
+                if damp_scaled != 0.0:
+                    quad -= damp_scaled * np.sum(diff * diff, axis=1)
+                row_l = eval_rw * quad
+                return row_l.reshape(n_groups, group_size).sum(axis=1)
+        else:
+            del r_reg
+            h_eval = (0.5 * (hessian + hessian.T)) / h_scale
+            damp_scaled = 0.0
+            r_scaled = None
+            w_h = w_orig @ h_eval
+
+            def _group_loss(q_cand_f16: np.ndarray) -> np.ndarray:
+                assert h_eval is not None
+                diff = w_orig - q_cand_f16.astype(np.float64)
+                row_l = eval_rw * np.sum((diff @ h_eval) * diff, axis=1)
+                return row_l.reshape(n_groups, group_size).sum(axis=1)
 
         loss0 = _group_loss(q_rtn0)
         loss1 = _group_loss(q_pass1)
@@ -999,21 +1083,36 @@ def gptq_quantize_matrix(
 
         # Pick best GPTQ pass per group, then apply exact KxK full-Hessian closed-form LUT refit (G_g + λI) c = b_g.
         take_p2 = loss2 < loss1
-        q_pass_best = np.where(
+        q_pass_f16 = np.where(
             take_p2[:, None, None],
             q_pass2.reshape(n_groups, group_size, in_c),
             q_pass1.reshape(n_groups, group_size, in_c),
         ).reshape(out_c, in_c)
-        q_pass_f16 = np.clip(q_pass_best, -FP16_MAX, FP16_MAX).astype(np.float16)
-        q_refit = np.empty_like(w_orig)
+        idx_pass_best = np.where(
+            take_p2[:, None, None],
+            idx_pass2.reshape(n_groups, group_size, in_c),
+            idx_pass1.reshape(n_groups, group_size, in_c),
+        ).reshape(out_c, in_c)
+        del idx_pass1, idx_pass2
+        c_pass_best = np.where(take_p2[:, None], c_mat2, c_mat).astype(np.float16)
+
+        q_refit_f16 = np.empty_like(q_pass_f16)
         chunk_rows_max = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 8))
         cols_idx = np.arange(in_c)[None, :]
         for g in range(n_groups):
             r0, r1 = g * group_size, (g + 1) * group_size
             qg = q_pass_f16[r0:r1]
-            cents_u, inv_flat = np.unique(qg, return_inverse=True)
-            k_eff = int(cents_u.size)
-            inv_g = inv_flat.reshape(group_size, in_c)
+            raw_idx_g = idx_pass_best[r0:r1]
+            c_g = c_pass_best[g]
+            # Map from <=16 LUT entries (O(16)) instead of sorting all group_size * in_c weights.
+            uniq_c, remap_c = np.unique(c_g, return_inverse=True)
+            mapped_g = remap_c[raw_idx_g]
+            used_counts = np.bincount(mapped_g.ravel(), minlength=uniq_c.size)
+            used_mask = used_counts > 0
+            k_eff = int(np.sum(used_mask))
+            compact = np.full(uniq_c.size, -1, dtype=np.intp)
+            compact[used_mask] = np.arange(k_eff, dtype=np.intp)
+            inv_g = compact[mapped_g]
             rw_g = eval_rw[r0:r1]
             wh_g = w_h[r0:r1]
             g_mat = np.zeros((k_eff, k_eff), dtype=np.float64)
@@ -1031,33 +1130,48 @@ def gptq_quantize_matrix(
                 )
                 m_c = np.zeros((cnt_r, k_eff, in_c), dtype=np.float64)
                 m_c[np.arange(cnt_r)[:, None], inv_c, cols_idx] = 1.0
-                t_c = (m_c.reshape(cnt_r * k_eff, in_c) @ h_eval).reshape(cnt_r, k_eff, in_c)
-                t_w = (t_c * rw_c[:, None, None]).transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
-                m_f = m_c.transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
-                g_mat += t_w @ m_f.T
+                if use_r_eval:
+                    assert r_scaled is not None
+                    s_c = (m_c.reshape(cnt_r * k_eff, in_c) @ r_scaled).reshape(cnt_r, k_eff, in_c)
+                    s_w = (s_c * rw_c[:, None, None]).transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
+                    s_f = s_c.transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
+                    g_mat += s_w @ s_f.T
+                    if damp_scaled != 0.0:
+                        w_counts = np.bincount(
+                            inv_c.ravel(),
+                            weights=np.broadcast_to(rw_c[:, None], inv_c.shape).ravel(),
+                            minlength=k_eff,
+                        )
+                        g_mat[np.diag_indices(k_eff)] -= damp_scaled * w_counts
+                else:
+                    assert h_eval is not None
+                    t_c = (m_c.reshape(cnt_r * k_eff, in_c) @ h_eval).reshape(cnt_r, k_eff, in_c)
+                    t_w = (t_c * rw_c[:, None, None]).transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
+                    m_f = m_c.transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
+                    g_mat += t_w @ m_f.T
             g_mat = 0.5 * (g_mat + g_mat.T)
             lam = 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
             g_mat[np.diag_indices(k_eff)] += lam
             try:
                 c_refit = np.linalg.solve(g_mat, b_vec)
             except np.linalg.LinAlgError:
-                q_refit[r0:r1] = qg.astype(np.float64)
+                q_refit_f16[r0:r1] = qg
                 continue
             if not np.all(np.isfinite(c_refit)):
-                q_refit[r0:r1] = qg.astype(np.float64)
+                q_refit_f16[r0:r1] = qg
                 continue
-            c_refit_f16 = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16).astype(np.float64)
-            q_refit[r0:r1] = c_refit_f16[inv_g]
+            c_refit_f16 = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16)
+            q_refit_f16[r0:r1] = c_refit_f16[inv_g]
+        del idx_pass_best, w_h
 
-        loss_refit = _group_loss(q_refit)
-        q_best = q_rtn0.reshape(n_groups, group_size, in_c).copy()
+        loss_refit = _group_loss(q_refit_f16)
+        q_best_f16 = q_rtn0.reshape(n_groups, group_size, in_c).copy()
         best_loss = loss0.copy()
-        for q_c, l_c in ((q_pass1, loss1), (q_pass2, loss2), (q_refit, loss_refit)):
+        for q_c, l_c in ((q_pass1, loss1), (q_pass2, loss2), (q_refit_f16, loss_refit)):
             take = l_c < best_loss
-            q_best = np.where(take[:, None, None], q_c.reshape(n_groups, group_size, in_c), q_best)
+            q_best_f16 = np.where(take[:, None, None], q_c.reshape(n_groups, group_size, in_c), q_best_f16)
             best_loss = np.where(take, l_c, best_loss)
-        out_f16 = np.clip(q_best.reshape(out_c, in_c), -FP16_MAX, FP16_MAX).astype(np.float16)
-        return out_f16.astype(np.float32).reshape(orig_shape)
+        return q_best_f16.astype(np.float32).reshape(orig_shape)
     else:
         raise ValueError(f"unsupported GPTQ mode: {mode}")
 
@@ -1172,6 +1286,7 @@ def oas_uncentered_moment(
     n_eff: float,
     *,
     covariance: np.ndarray | None = None,
+    assume_psd: bool = False,
     iso_mix: float = 1.0,
     min_shrink: float = 0.04,
     max_shrink: float = 0.12,
@@ -1183,6 +1298,7 @@ def oas_uncentered_moment(
     where delta_oas = alpha_oas / (1 - alpha_oas) + base_ridge and alpha_oas is Chen et al. (2010) OAS
     intensity on centered Sigma_X (passed directly via `covariance=` to avoid catastrophic cancellation on
     sink channels, or derived as S - mu mu^T otherwise) clamped to [min_shrink, max_shrink]. Homogeneous of degree 2.
+    Set `assume_psd=True` only when `covariance` was already symmetrized and PSD-projected by the caller.
     """
     mu = np.asarray(mean, dtype=np.float64).reshape(-1)
     d = mu.shape[0]
@@ -1213,7 +1329,10 @@ def oas_uncentered_moment(
     if not (math.isfinite(base_ridge) and base_ridge >= 0.0):
         raise ValueError(f"base_ridge must be finite and >= 0, got {base_ridge}")
 
-    cov = _project_psd_symmetric(cov_in) if covariance is not None else centered_covariance(s, mu)
+    if covariance is not None:
+        cov = cov_in if assume_psd else _project_psd_symmetric(cov_in)
+    else:
+        cov = centered_covariance(s, mu)
     mu_outer = np.outer(mu, mu)
     tr_c = float(np.trace(cov))
     diag_idx = np.diag_indices(d)

@@ -546,100 +546,111 @@ def _audit_cohere_cpu_head_v2(
                 if not ok:
                     raise ValueError(f"{head_path}: non-finite F16 values in {key}")
 
-        def read_tensor(name: str, np_dtype: str) -> np.ndarray:
+        def read_tensor_view(name: str, np_dtype: str) -> np.ndarray:
             info = header[name]
             s, e = int(info["data_offsets"][0]), int(info["data_offsets"][1])
             shape = tuple(int(d) for d in info["shape"])
-            return np.array(
-                np.frombuffer(mm, dtype=np_dtype, count=(e - s) // np.dtype(np_dtype).itemsize, offset=data_offset + s)
-                .reshape(shape),
-                copy=True,
-            )
+            return np.frombuffer(
+                mm, dtype=np_dtype, count=(e - s) // np.dtype(np_dtype).itemsize, offset=data_offset + s
+            ).reshape(shape)
 
-        special_ids = read_tensor("dec.embed_special.ids", "<u2")
-        special_vecs = read_tensor("dec.embed_special.vecs", "<f4")
-        lm_q = read_tensor("dec.lm_head.q", "<i1")
-        lm_scale = read_tensor("dec.lm_head.scale", "<f4")
+        special_ids: np.ndarray | None = None
+        special_vecs: np.ndarray | None = None
+        lm_q: np.ndarray | None = None
+        lm_scale: np.ndarray | None = None
+        try:
+            special_ids = read_tensor_view("dec.embed_special.ids", "<u2")
+            special_vecs = read_tensor_view("dec.embed_special.vecs", "<f4")
+            lm_q = read_tensor_view("dec.lm_head.q", "<i1")
+            lm_scale = read_tensor_view("dec.lm_head.scale", "<f4")
 
-        for base in sorted(matrix8_bases):
-            if base == "dec.lm_head":
-                mq, ms = lm_q, lm_scale
-            else:
-                q_info = header[base + ".q"]
-                s_info = header[base + ".scale"]
-                qs, qe = int(q_info["data_offsets"][0]), int(q_info["data_offsets"][1])
-                ss, se = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
-                mq = np.frombuffer(mm, dtype="<i1", count=(qe - qs), offset=data_offset + qs).reshape(
-                    tuple(int(d) for d in q_info["shape"])
+            for base in sorted(matrix8_bases):
+                if base == "dec.lm_head":
+                    mq, ms = lm_q, lm_scale
+                else:
+                    q_info = header[base + ".q"]
+                    s_info = header[base + ".scale"]
+                    qs, qe = int(q_info["data_offsets"][0]), int(q_info["data_offsets"][1])
+                    ss, se = int(s_info["data_offsets"][0]), int(s_info["data_offsets"][1])
+                    mq = np.frombuffer(mm, dtype="<i1", count=(qe - qs), offset=data_offset + qs).reshape(
+                        tuple(int(d) for d in q_info["shape"])
+                    )
+                    ms = np.frombuffer(mm, dtype="<f4", count=(se - ss) // 4, offset=data_offset + ss).reshape(
+                        tuple(int(d) for d in s_info["shape"])
+                    )
+                err_msg: str | None = None
+                if np.any(ms < 0.0):
+                    err_msg = f"{head_path}: Matrix8 {base}.scale contains negative scale ({float(np.min(ms)):.6g})"
+                elif np.any(mq == -128):
+                    err_msg = f"{head_path}: Matrix8 {base}.q contains forbidden int8 code -128"
+                else:
+                    zero_rows = ms == 0.0
+                    if np.any(zero_rows) and np.any(mq[zero_rows] != 0):
+                        err_msg = f"{head_path}: Matrix8 {base}.q has non-zero codes in zero-scale row(s)"
+                del mq, ms
+                if err_msg is not None:
+                    raise ValueError(err_msg)
+
+            for base in sorted(matrix4_bases):
+                q4_info = header[base + ".q4"]
+                s4_info = header[base + ".s4"]
+                qs, qe = int(q4_info["data_offsets"][0]), int(q4_info["data_offsets"][1])
+                ss, se = int(s4_info["data_offsets"][0]), int(s4_info["data_offsets"][1])
+                q4_shape = tuple(int(d) for d in q4_info["shape"])
+                s4_shape = tuple(int(d) for d in s4_info["shape"])
+                mq4 = np.frombuffer(mm, dtype=np.uint8, count=(qe - qs), offset=data_offset + qs).reshape(
+                    q4_shape[0], s4_shape[1], 32
                 )
-                ms = np.frombuffer(mm, dtype="<f4", count=(se - ss) // 4, offset=data_offset + ss).reshape(
-                    tuple(int(d) for d in s_info["shape"])
+                ms4 = np.frombuffer(mm, dtype="<f2", count=(se - ss) // 2, offset=data_offset + ss).reshape(s4_shape)
+                err_msg4: str | None = None
+                if np.any(ms4 < 0.0):
+                    err_msg4 = f"{head_path}: Matrix4 {base}.s4 contains negative scale ({float(np.min(ms4)):.6g})"
+                elif np.any((mq4 & np.uint8(0x0F)) == 0) or np.any((mq4 >> np.uint8(4)) == 0):
+                    err_msg4 = f"{head_path}: Matrix4 {base}.q4 contains forbidden nibble 0 (signed -8)"
+                else:
+                    zero_blks = ms4 == 0.0
+                    if np.any(zero_blks) and np.any(mq4[zero_blks] != np.uint8(0x88)):
+                        err_msg4 = f"{head_path}: Matrix4 {base}.q4 has non-zero codes in zero-scale block(s)"
+                del mq4, ms4
+                if err_msg4 is not None:
+                    raise ValueError(err_msg4)
+
+            if np.any(special_ids >= cfg.dec_vocab):
+                raise ValueError(f"{head_path}: dec.embed_special.ids contains out-of-range id >= {cfg.dec_vocab}")
+            if np.any(special_ids[1:] <= special_ids[:-1]):
+                raise ValueError(f"{head_path}: dec.embed_special.ids must be strictly increasing")
+            special_id_set = {int(i) for i in special_ids.tolist()}
+            required_override_ids = {
+                tok: int(control_ids[tok]) for tok in COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS if tok in control_ids
+            }
+            missing_overrides = sorted(tok for tok, tid in required_override_ids.items() if tid not in special_id_set)
+            if missing_overrides:
+                raise ValueError(
+                    f"{head_path}: dec.embed_special.ids missing required control tokens: {missing_overrides}"
                 )
-            err_msg: str | None = None
-            if np.any(ms < 0.0):
-                err_msg = f"{head_path}: Matrix8 {base}.scale contains negative scale ({float(np.min(ms)):.6g})"
-            elif np.any(mq == -128):
-                err_msg = f"{head_path}: Matrix8 {base}.q contains forbidden int8 code -128"
-            else:
-                zero_rows = ms == 0.0
-                if np.any(zero_rows) and np.any(mq[zero_rows] != 0):
-                    err_msg = f"{head_path}: Matrix8 {base}.q has non-zero codes in zero-scale row(s)"
-            del mq, ms
-            if err_msg is not None:
-                raise ValueError(err_msg)
 
-        for base in sorted(matrix4_bases):
-            q4_info = header[base + ".q4"]
-            s4_info = header[base + ".s4"]
-            qs, qe = int(q4_info["data_offsets"][0]), int(q4_info["data_offsets"][1])
-            ss, se = int(s4_info["data_offsets"][0]), int(s4_info["data_offsets"][1])
-            q4_shape = tuple(int(d) for d in q4_info["shape"])
-            s4_shape = tuple(int(d) for d in s4_info["shape"])
-            mq4 = np.frombuffer(mm, dtype=np.uint8, count=(qe - qs), offset=data_offset + qs).reshape(
-                q4_shape[0], s4_shape[1], 32
-            )
-            ms4 = np.frombuffer(mm, dtype="<f2", count=(se - ss) // 2, offset=data_offset + ss).reshape(s4_shape)
-            err_msg4: str | None = None
-            if np.any(ms4 < 0.0):
-                err_msg4 = f"{head_path}: Matrix4 {base}.s4 contains negative scale ({float(np.min(ms4)):.6g})"
-            elif np.any((mq4 & np.uint8(0x0F)) == 0) or np.any((mq4 >> np.uint8(4)) == 0):
-                err_msg4 = f"{head_path}: Matrix4 {base}.q4 contains forbidden nibble 0 (signed -8)"
-            else:
-                zero_blks = ms4 == 0.0
-                if np.any(zero_blks) and np.any(mq4[zero_blks] != np.uint8(0x88)):
-                    err_msg4 = f"{head_path}: Matrix4 {base}.q4 has non-zero codes in zero-scale block(s)"
-            del mq4, ms4
-            if err_msg4 is not None:
-                raise ValueError(err_msg4)
-
-    if np.any(special_ids >= cfg.dec_vocab):
-        raise ValueError(f"{head_path}: dec.embed_special.ids contains out-of-range id >= {cfg.dec_vocab}")
-    if np.any(special_ids[1:] <= special_ids[:-1]):
-        raise ValueError(f"{head_path}: dec.embed_special.ids must be strictly increasing")
-    special_id_set = {int(i) for i in special_ids.tolist()}
-    required_override_ids = {
-        tok: int(control_ids[tok]) for tok in COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS if tok in control_ids
-    }
-    missing_overrides = sorted(tok for tok, tid in required_override_ids.items() if tid not in special_id_set)
-    if missing_overrides:
-        raise ValueError(f"{head_path}: dec.embed_special.ids missing required control tokens: {missing_overrides}")
-
-    # Reconstruct runtime embedding matrix (Matrix8 lm_head + exact FP32 special overrides) and verify consistency.
-    emb = lm_q.astype(np.float32) * lm_scale[:, None]
-    del lm_q
-    max_override_err = 0.0
-    for row_idx, tid in enumerate(special_ids.tolist()):
-        diff = float(np.max(np.abs(special_vecs[row_idx] - emb[tid])))
-        max_override_err = max(max_override_err, diff)
-        bound = 0.52 * float(lm_scale[tid]) + 1e-5
-        if diff > bound:
-            raise ValueError(
-                f"{head_path}: dec.embed_special.vecs row for token id {tid} diverges from Matrix8 dec.lm_head "
-                f"(max_abs={diff:.6f} > quant_bound={bound:.6f})"
-            )
-    emb[special_ids] = special_vecs
-    vitality = validate_control_token_vitality(emb, control_ids, pieces=pieces)
-    del emb, special_vecs, lm_scale
+            # Reconstruct runtime embedding matrix (Matrix8 lm_head + exact FP32 special overrides).
+            emb = lm_q.astype(np.float32) * lm_scale[:, None]
+            lm_q = None
+            max_override_err = 0.0
+            for row_idx, tid in enumerate(special_ids.tolist()):
+                diff = float(np.max(np.abs(special_vecs[row_idx] - emb[tid])))
+                max_override_err = max(max_override_err, diff)
+                bound = 0.52 * float(lm_scale[tid]) + 1e-5
+                if diff > bound:
+                    raise ValueError(
+                        f"{head_path}: dec.embed_special.vecs row for token id {tid} diverges from Matrix8 dec.lm_head "
+                        f"(max_abs={diff:.6f} > quant_bound={bound:.6f})"
+                    )
+            special_override_count = int(special_ids.size)
+            emb[special_ids] = special_vecs
+            vitality = validate_control_token_vitality(emb, control_ids, pieces=pieces)
+            del emb
+        finally:
+            special_ids = None
+            special_vecs = None
+            lm_q = None
+            lm_scale = None
 
     cpu_head_audit: dict[str, Any] = {
         "bytes": head_path.stat().st_size,
@@ -649,7 +660,7 @@ def _audit_cohere_cpu_head_v2(
         "tensor_count": len(actual_keys),
         "matrix8_count": len(matrix8_bases),
         "matrix4_count": len(matrix4_bases),
-        "special_override_count": int(special_ids.size),
+        "special_override_count": special_override_count,
         "max_special_override_q_err": round(max_override_err, 6),
         "vitality": vitality,
     }
@@ -1968,6 +1979,9 @@ def run_cohere_pipeline(
         export_kwargs: dict[str, Any] = {
             "precision": precision,
             "buckets": buckets,
+            "q4_plan": q4_plan,
+            "stock_sha256": audit.sha256,
+            "verify_manifest_sha256": False,
         }
         if multifunction:
             export_kwargs["multifunction"] = True

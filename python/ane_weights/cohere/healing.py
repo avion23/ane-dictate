@@ -199,6 +199,7 @@ def solve_moment_gptq_w4(
     oas_iso_mix: float = 1.0,
     oas_min_shrink: float = 0.04,
     oas_base_ridge: float = 0.01,
+    covariance_is_psd: bool = False,
     row_weights: np.ndarray | None = None,
     balanced_lut: bool = False,
 ) -> tuple[np.ndarray, float, float]:
@@ -263,21 +264,30 @@ def solve_moment_gptq_w4(
             mu_vec,
             eff_n,
             covariance=covariance,
+            assume_psd=covariance_is_psd,
             iso_mix=oas_iso_mix,
             min_shrink=oas_min_shrink,
             base_ridge=oas_base_ridge,
         )
         eff_damp = min(float(damp_rel), 1e-4)
+        if chol_l is not None:
+            del m
+            m = None
     else:
         m_solve = m
         eff_damp = float(damp_rel)
 
-    hess = 2.0 * m_solve
     if actorder:
-        perm = np.argsort(-np.diag(hess), kind="stable")
+        perm = np.argsort(-np.diag(m_solve), kind="stable")
         inv_perm = np.argsort(perm)
         w_p = np.ascontiguousarray(w[:, perm], dtype=np.float32)
-        h_p = np.ascontiguousarray(hess[np.ix_(perm, perm)], dtype=np.float64)
+        h_p = np.ascontiguousarray(m_solve[np.ix_(perm, perm)], dtype=np.float64)
+        h_p *= 2.0
+        if oas_shrink or chol_l is not None:
+            del m_solve
+            if chol_l is not None and m is not None:
+                del m
+                m = None
         w_gptq_p = gptq_quantize_matrix(
             w_p,
             h_p,
@@ -289,8 +299,19 @@ def solve_moment_gptq_w4(
             row_weights=row_weights,
             balanced_lut=balanced_lut,
         )
+        del h_p, w_p
         w_gptq = np.ascontiguousarray(w_gptq_p[:, inv_perm], dtype=np.float32)
+        del w_gptq_p
     else:
+        if oas_shrink:
+            hess = m_solve
+            hess *= 2.0
+        else:
+            hess = 2.0 * m_solve
+        del m_solve
+        if chol_l is not None and m is not None:
+            del m
+            m = None
         w_gptq = gptq_quantize_matrix(
             w.astype(np.float32),
             hess,
@@ -302,12 +323,14 @@ def solve_moment_gptq_w4(
             row_weights=row_weights,
             balanced_lut=balanced_lut,
         )
+        del hess
 
     def _checked_quadratic_mse(diff: np.ndarray, label: str) -> float:
         if chol_l is not None:
             ql = diff @ chol_l
             raw_mse = float(np.sum(ql * ql) / float(out_c))
         else:
+            assert m is not None
             raw_mse = float(np.sum((diff @ m) * diff) / float(out_c))
         if not math.isfinite(raw_mse):
             raise ValueError(f"solve_moment_gptq_w4 produced non-finite {label} distortion: {raw_mse}")

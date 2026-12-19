@@ -201,7 +201,7 @@ def summarize_split(
                 continue
             audio_checked += 1
             samples = read_audio_16k_f32(e.wav_path)
-            if pcm_hashes is not None:
+            if pcm_hashes is not None and e.wav_path not in pcm_hashes:
                 pcm_hashes[e.wav_path] = hashlib.sha256(samples).hexdigest()
             peak = float(np.max(np.abs(samples)))
             dc = float(np.mean(samples, dtype=np.float64))
