@@ -613,3 +613,134 @@ def test_quality_active_rms_and_peak_scaling_no_hard_clip() -> None:
     rev_loud = quality.apply_reverb(rng, loud, rt60=0.45)
     assert float(np.max(np.abs(rev_loud))) <= 0.98 + 1e-6
     assert int(np.sum(np.isclose(np.abs(rev_loud), 0.98, atol=1e-6))) <= 2
+
+
+def test_paired_latency_vectorized_exact_equivalence_and_inverted_cdf() -> None:
+    import math
+
+    # Verify exact inverted_cdf index formula across lengths 1..1000.
+    for n in range(1, 1001):
+        arr = np.arange(n, dtype=np.float64)
+        ref = int(np.quantile(arr, 0.90, method="inverted_cdf"))
+        got = max(0, int(math.ceil(0.90 * n)) - 1)
+        assert got == ref, f"n={n}: got={got}, ref={ref}"
+
+    def _ref_p90(la, lb, n_resamples=300, seed=42):
+        ca = [np.asarray(a, dtype=np.float64) for a in la]
+        cb = [np.asarray(b, dtype=np.float64) for b in lb]
+        u = len(ca)
+        p90_a = float(np.quantile(np.concatenate(ca), 0.90, method="inverted_cdf"))
+        p90_b = float(np.quantile(np.concatenate(cb), 0.90, method="inverted_cdf"))
+        obs_abs = abs(p90_b - p90_a)
+        tol = max(1e-12, 1e-11 * max(abs(p90_a), abs(p90_b), obs_abs))
+        rng = np.random.default_rng(seed + 7)
+        ds = np.empty(n_resamples, dtype=np.float64)
+        for i in range(n_resamples):
+            pk = rng.integers(0, u, size=u)
+            qa = float(np.quantile(np.concatenate([ca[int(k)] for k in pk]), 0.90, method="inverted_cdf"))
+            qb = float(np.quantile(np.concatenate([cb[int(k)] for k in pk]), 0.90, method="inverted_cdf"))
+            ds[i] = qb - qa
+        if obs_abs <= 1e-12:
+            pv = 1.0
+        elif u <= 12:
+            half = 1 << (u - 1)
+            ext = 0
+            for mask in range(half):
+                pa = [ca[0]]
+                pb = [cb[0]]
+                for c in range(1, u):
+                    if (mask >> (c - 1)) & 1:
+                        pa.append(cb[c])
+                        pb.append(ca[c])
+                    else:
+                        pa.append(ca[c])
+                        pb.append(cb[c])
+                qa = float(np.quantile(np.concatenate(pa), 0.90, method="inverted_cdf"))
+                qb = float(np.quantile(np.concatenate(pb), 0.90, method="inverted_cdf"))
+                if abs(qb - qa) >= obs_abs - tol:
+                    ext += 2
+            pv = float(ext / float(1 << u))
+        else:
+            qp = max(2000, min(n_resamples, 10000))
+            rng_p = np.random.default_rng(seed + 13)
+            ext = 0
+            for _ in range(qp):
+                sw = rng_p.integers(0, 2, size=u)
+                pa = [cb[c] if sw[c] else ca[c] for c in range(u)]
+                pb = [ca[c] if sw[c] else cb[c] for c in range(u)]
+                qa = float(np.quantile(np.concatenate(pa), 0.90, method="inverted_cdf"))
+                qb = float(np.quantile(np.concatenate(pb), 0.90, method="inverted_cdf"))
+                if abs(qb - qa) >= obs_abs - tol:
+                    ext += 1
+            pv = float((1 + ext) / (1 + qp))
+        return p90_a, p90_b, np.sort(ds), pv
+
+    rng = np.random.default_rng(7)
+    cases = [
+        (
+            [rng.uniform(50.0, 300.0, size=10).tolist() for _ in range(16)],
+            lambda a: (np.asarray(a) + rng.normal(-5.0, 15.0, size=10)).tolist(),
+        ),
+        (
+            [rng.uniform(50.0, 300.0, size=int(rng.integers(3, 14))).tolist() for _ in range(16)],
+            lambda a: (np.asarray(a) + rng.normal(-4.0, 12.0, size=len(a))).tolist(),
+        ),
+        (
+            [rng.uniform(50.0, 300.0, size=6).tolist() for _ in range(6)],
+            lambda a: (np.asarray(a) + rng.normal(-12.0, 10.0, size=6)).tolist(),
+        ),
+        (
+            [rng.uniform(50.0, 300.0, size=int(rng.integers(2, 9))).tolist() for _ in range(6)],
+            lambda a: (np.asarray(a) + rng.normal(-10.0, 8.0, size=len(a))).tolist(),
+        ),
+    ]
+    for idx, (la, mk_b) in enumerate(cases):
+        lb = [mk_b(a) for a in la]
+        res = st.paired_latency_test(la, lb, n_resamples=300, seed=42 + idx)["p90_ms"]
+        ra, rb, rds, rp = _ref_p90(la, lb, n_resamples=300, seed=42 + idx)
+        assert res["estimate_a"] == pytest.approx(ra, abs=1e-12)
+        assert res["estimate_b"] == pytest.approx(rb, abs=1e-12)
+        assert np.array_equal(np.asarray(res["_boot_sorted"]), rds)
+        assert res["p_value"] == pytest.approx(rp, abs=1e-15)
+
+
+def test_compare_language_slice_fdr_and_paired_ece_bootstrap() -> None:
+    from ane_weights.eval import compare as cmp_mod
+
+    def _row(cid: str, lang: str, cat: str, ref: str, hyp: str, confs: list[float], hits: list[bool]) -> dict:
+        return {
+            "id": cid,
+            "language": lang,
+            "category": cat,
+            "ref": ref,
+            "hyp": hyp,
+            "scored_word_confs": confs,
+            "scored_word_hits": hits,
+        }
+
+    items_a = []
+    items_b = []
+    for i in range(6):
+        en_ok = ("hello world today", "hello world today")
+        de_ok = ("guten tag freund", "guten tag freund")
+        hits = [True, True, True]
+        items_a.append(_row(f"en_{i}", "en", "clean", *en_ok, [0.95, 0.9, 0.85], hits))
+        items_b.append(_row(f"en_{i}", "en", "clean", *en_ok, [0.60, 0.60, 0.60], hits))
+        items_a.append(_row(f"de_{i}", "de", "clean", *de_ok, [0.90, 0.90, 0.90], hits))
+        items_b.append(_row(f"de_{i}", "de", "clean", *de_ok, [0.90, 0.90, 0.90], hits))
+
+    rep = cmp_mod.compare_scored_items(items_a, items_b, n_resamples=300, seed=11, max_ece_regression=0.50)
+    lang_slices = rep["language_slices"]
+    assert {r["slice"] for r in lang_slices} == {"language:en", "language:de"}
+    for r in lang_slices:
+        assert 0.0 <= r["bh_q_value"] <= 1.0
+        assert 0.0 <= r["holm_p_value"] <= 1.0
+    ece_boot = rep["calibration"]["paired_ece_delta"]
+    assert ece_boot is not None and ece_boot["inference_available"] is True
+    assert ece_boot["delta"] > 0.0
+    lo, hi = ece_boot["ci_percentile"]
+    assert lo <= ece_boot["delta"] <= hi
+    assert rep["gate"]["ece_gate"]["bootstrap"] == ece_boot
+    md = cmp_mod.format_comparison_markdown(rep)
+    assert "Language Slices with Benjamini-Hochberg FDR" in md
+    assert "delta=" in md

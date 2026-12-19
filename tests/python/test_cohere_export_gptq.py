@@ -1147,3 +1147,140 @@ def test_packed_q4_weights_and_streaming_hessian_update_batch_parity() -> None:
     np.testing.assert_allclose(acc_bat.mean(), acc_seq.mean(), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(acc_bat.covariance(), acc_seq.covariance(), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(acc_bat.kish_n_eff(), acc_seq.kish_n_eff(), rtol=1e-12, atol=1e-12)
+
+
+def test_vectorized_palettize_helpers_batched_plan_and_e3_mil_flags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import subprocess
+    import types as py_types
+
+    import coremltools as ct
+
+    exp = _load_cohere_exporter()
+    rng = np.random.default_rng(20261221)
+
+    # 1. Vectorized _is_pre_palettized_q4 and _exact_q4_lut_fn match np.unique reference (including -0.0 & <16 uniques).
+    lut = rng.normal(0.0, 0.2, size=(4, 16)).astype(np.float16)
+    lut[0, 0] = np.float16(-0.0)
+    lut[0, 1] = np.float16(0.0)
+    idx = rng.integers(0, 16, size=(4, 32, 64))
+    w_pal = np.take_along_axis(lut[:, None, :], idx.reshape(4, 32 * 64, 1), axis=2).reshape(128, 64)
+    assert exp._is_pre_palettized_q4(w_pal, group_size=32, n_centroids=16) is True
+    w_dense = rng.normal(0.0, 0.1, size=(128, 64)).astype(np.float32)
+    assert exp._is_pre_palettized_q4(w_dense, group_size=32, n_centroids=16) is False
+    for g in range(4):
+        grp = w_pal[g * 32 : (g + 1) * 32]
+        got_lut, got_inv = exp._exact_q4_lut_fn(grp)
+        ref_u, ref_i = np.unique(grp.reshape(-1), return_inverse=True)
+        assert got_lut.shape == (16,) and got_inv.dtype == np.uint8
+        assert np.array_equal(got_lut[got_inv], grp.reshape(-1))
+        assert np.array_equal(got_lut[: ref_u.size], ref_u)
+        assert np.array_equal(got_inv, ref_i.astype(np.uint8))
+    with pytest.raises(ValueError, match="<= 16 unique FP16"):
+        exp._exact_q4_lut_fn(w_dense[:32].astype(np.float16))
+
+    # 2. Batched inspect_compute_plans_batch invokes swift once across multiple multifunction targets.
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        calls.append(list(cmd))
+        out = (
+            "TOTAL\t0\t12\t12\t0\t0\n"
+            "NON_ANE\t1\tCPU\tios18.foo\n"
+            "TOTAL\t1\t10\t9\t1\t0\n"
+        )
+        return py_types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    res_batch = exp.inspect_compute_plans_batch(
+        [(tmp_path / "s0.mlmodelc", "t32"), (tmp_path / "s0.mlmodelc", "t112")]
+    )
+    assert len(calls) == 1 and calls[0][0] == "swift"
+    assert res_batch[0] == {"total_ops": 12, "ane_ops": 12, "cpu_ops": 0, "gpu_ops": 0, "non_ane_ops": []}
+    assert res_batch[1]["cpu_ops"] == 1 and res_batch[1]["non_ane_ops"] == [{"op": "ios18.foo", "device": "CPU"}]
+    monkeypatch.undo()
+
+    # 3. E3 MIL flags: fold_qnorm_scale removes 1 mul/layer with parity; use_rcp_guard shrinks real_div to [1,1,1,T].
+    from dataclasses import replace
+
+    cfg_2l, weights = _make_synthetic_cohere_encoder(
+        enc_hidden=128, enc_layers=2, enc_heads=4, enc_ffn=256, conv_kernel=5, sub_channels=32, mel_bins=64, seed=55
+    )
+    cfg_e3 = replace(cfg_2l, enc_layers=48)
+    m_base = exp.build_stage_mil_program(
+        weights,
+        cfg_e3,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+    )
+    m_fold = exp.build_stage_mil_program(
+        weights,
+        cfg_e3,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        fold_qnorm_scale=True,
+    )
+    m_rcp = exp.build_stage_mil_program(
+        weights,
+        cfg_e3,
+        layer_start=0,
+        layer_end=2,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        fold_qnorm_scale=True,
+        use_rcp_guard=True,
+    )
+
+    def _op_counts(m):
+        ops = list(m._mil_program.functions["main"].operations)
+        return (
+            sum(1 for o in ops if o.op_type != "const"),
+            sum(1 for o in ops if o.op_type == "mul"),
+            sum(1 for o in ops if o.op_type == "transpose"),
+        )
+
+    nc_base, mul_base, tr_base = _op_counts(m_base)
+    nc_fold, mul_fold, tr_fold = _op_counts(m_fold)
+    nc_rcp, mul_rcp, tr_rcp = _op_counts(m_rcp)
+    assert tr_base == 0 and tr_fold == 0 and tr_rcp == 0
+    assert nc_fold == nc_base - 2 and mul_fold == mul_base - 2
+    assert nc_rcp > nc_fold and mul_rcp > mul_fold
+
+    if shutil.which("xcrun") is not None:
+        outs = {}
+        x_in = rng.standard_normal((1, cfg_e3.enc_hidden, 1, 32)).astype(np.float16)
+        am_in = np.zeros((1, 1, 1, 32), dtype=np.float16)
+        vm_in = np.ones((1, 1, 1, 32), dtype=np.float16)
+        for tag, model in (("base", m_base), ("fold", m_fold), ("rcp", m_rcp)):
+            pkg = tmp_path / f"e3_{tag}.mlpackage"
+            model.save(str(pkg))
+            subprocess.run(
+                ["xcrun", "coremlcompiler", "compile", str(pkg), str(tmp_path)],
+                check=True,
+                capture_output=True,
+            )
+            cm = ct.models.CompiledMLModel(
+                str(tmp_path / f"e3_{tag}.mlmodelc"), compute_units=ct.ComputeUnit.CPU_ONLY
+            )
+            outs[tag] = cm.predict({"x": x_in, "attn_mask": am_in, "valid_mask": vm_in})["enc_final"]
+        diff_fold = np.abs(outs["fold"].astype(np.float32) - outs["base"].astype(np.float32))
+        diff_rcp = np.abs(outs["rcp"].astype(np.float32) - outs["base"].astype(np.float32))
+        b_f = outs["base"].astype(np.float32).ravel()
+        f_f = outs["fold"].astype(np.float32).ravel()
+        cos_fold = float(np.dot(b_f, f_f) / (np.linalg.norm(b_f) * np.linalg.norm(f_f)))
+        assert cos_fold >= 0.9999 and float(diff_fold.mean()) <= 1e-2, f"fold_qnorm_scale drifted: cos={cos_fold}"
+        assert float(diff_rcp.mean()) <= 1e-2 and float(diff_rcp.max()) <= 0.05, (
+            f"use_rcp_guard drifted: max={float(diff_rcp.max())}"
+        )

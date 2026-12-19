@@ -260,6 +260,33 @@ def _position_at(
     raise ValueError(f"no position {lo_m}..{hi_m} m from {tuple(center)} fits in a room of {tuple(room)} m")
 
 
+def _loop_with_crossfade(clip: np.ndarray, start: int, length: int, *, xfade: int) -> np.ndarray:
+    """Loops `clip` starting at `start` to `length` samples with raised-cosine crossfades across wrap seams."""
+    c_len = int(clip.size)
+    if length <= 0 or c_len == 0:
+        return np.zeros(max(0, length), dtype=np.float32)
+    xf = min(max(0, int(xfade)), c_len // 4)
+    if xf < 2:
+        return np.resize(np.roll(clip, -start), length).astype(np.float32, copy=False)
+    fade_in = 0.5 * (1.0 - np.cos(np.pi * (np.arange(xf, dtype=np.float64) + 0.5) / float(xf)))
+    fade_out = 1.0 - fade_in
+    clip64 = clip.astype(np.float64, copy=False)
+    out = np.empty(length, dtype=np.float64)
+    first_take = min(c_len - start, length)
+    out[:first_take] = clip64[start : start + first_take]
+    pos = first_take
+    while pos < length:
+        ov = min(xf, pos, c_len)
+        out[pos - ov : pos] = out[pos - ov : pos] * fade_out[:ov] + clip64[:ov] * fade_in[:ov]
+        take = min(c_len - ov, length - pos)
+        if take > 0:
+            out[pos : pos + take] = clip64[ov : ov + take]
+            pos += take
+        else:
+            break
+    return out.astype(np.float32)
+
+
 def cafe_babble_mix(
     rng: np.random.Generator,
     target_speech: np.ndarray,
@@ -308,11 +335,12 @@ def cafe_babble_mix(
         raise ValueError("target_speech is silent: it has no level to set the room against")
 
     farthest = 0.5 * float(np.hypot(room[0], room[1])) - 0.5
+    xfade_samples = max(0, int(round(0.015 * fs)))
     voices = np.zeros(n, dtype=np.float64)
     for _ in range(n_talkers):
         clip = pool[int(rng.integers(len(pool)))]
         start = int(rng.integers(clip.size))
-        talk = np.resize(np.roll(clip, -start), n)
+        talk = _loop_with_crossfade(clip, start, n, xfade=xfade_samples)
         far = _position_at(rng, room, mic, 2.0, max(farthest, 2.2))
         wet = convolve_reverb(talk, shoebox_rir(rng, room, far, mic, rt60_s, fs, position_jitter_m=0.0))
         wet_rms = _rms(wet)
@@ -438,8 +466,16 @@ def apply_condition_pair(
                 out = cafe_babble_mix(rng, cropped, babble_pool, snr_db=float(rng.uniform(*CAFE_SNR_DB_RANGE)), fs=fs)
             else:
                 out = cropped
-    student = np.clip(out, -_PEAK_CEILING, _PEAK_CEILING).astype(np.float32)
-    teacher = np.clip(clean_ref, -_PEAK_CEILING, _PEAK_CEILING).astype(np.float32)
+    out64 = np.asarray(out, dtype=np.float64)
+    ref64 = np.asarray(clean_ref, dtype=np.float64)
+    ceiling_f32 = float(np.float32(_PEAK_CEILING))
+    peak = max(float(np.max(np.abs(out64))), float(np.max(np.abs(ref64))))
+    if peak > ceiling_f32:
+        scale = ceiling_f32 / peak
+        out64 = out64 * scale
+        ref64 = ref64 * scale
+    student = out64.astype(np.float32)
+    teacher = ref64.astype(np.float32)
     return student, teacher
 
 

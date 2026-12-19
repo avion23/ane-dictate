@@ -611,12 +611,19 @@ def _fill_distinct_weighted_centroids(
 
 
 def _searchsorted_2d_left(b_v: np.ndarray, q: np.ndarray) -> np.ndarray:
-    """Vectorized 2D lower-bound searchsorted (side='left') across G sorted rows of length B <= 1024."""
-    n_g = b_v.shape[0]
-    out = np.empty(q.shape, dtype=np.intp)
-    for g in range(n_g):
-        out[g] = np.searchsorted(b_v[g], q[g], side="left")
-    return out
+    """Vectorized branchless flat-indexed 2D lower-bound searchsorted (side='left') across G sorted rows."""
+    n_g, b_len = b_v.shape
+    if b_len == 0 or q.size == 0:
+        return np.zeros(q.shape, dtype=np.intp)
+    b_flat = np.ascontiguousarray(b_v).ravel()
+    offsets = (np.arange(n_g, dtype=np.intp) * b_len)[:, None]
+    idx = np.zeros(q.shape, dtype=np.intp)
+    step = 1 << (int(b_len).bit_length() - 1)
+    while step > 0:
+        cand = np.minimum(idx + step, b_len)
+        idx = np.where(b_flat[offsets + cand - 1] < q, cand, idx)
+        step >>= 1
+    return idx
 
 
 def batched_greedy_d2_kmeans_1d_fp16(
@@ -715,20 +722,24 @@ def batched_greedy_d2_kmeans_1d_fp16(
 
     # 1. Exact O(G * K * B log B) 1D Voronoi-interval prefix-sum Greedy-D2 facility-location seeding
     cents = p1[:, -1:] / np.maximum(p0[:, -1:], 1e-300)
+    j = (b_v >= cents).astype(np.intp)  # [G, B] in 0..r; updated incrementally in O(G * B) per centroid
     neg_inf = np.full((n_groups, 1), -np.inf, dtype=np.float64)
     pos_inf = np.full((n_groups, 1), np.inf, dtype=np.float64)
+    zeros_col = np.zeros((n_groups, 1), dtype=np.intp)
+    full_col = np.full((n_groups, 1), b_len, dtype=np.intp)
     for r in range(1, n_centroids):
-        j = np.sum(b_v[:, :, None] >= cents[:, None, :], axis=2)  # [G, B] in 0..r
         c_pad = np.concatenate([neg_inf, cents, pos_inf], axis=1)  # [G, r + 2]
         has_l = j > 0
         has_r = j < r
         safe_cl = np.where(has_l, c_pad[g_idx, j], b_v)
         safe_cr = np.where(has_r, c_pad[g_idx, j + 1], b_v)
 
-        both = has_l & has_r
-        x_mid = np.where(both, 0.5 * (safe_cl + safe_cr), 0.0)
-        mid_search = _searchsorted_2d_left(b_v, x_mid)
-        idx_mid = np.where(both, mid_search, np.where(has_l, b_len, 0))
+        if r == 1:
+            idx_mid = np.where(has_l, b_len, 0)
+        else:
+            c_mids = 0.5 * (cents[:, :-1] + cents[:, 1:])  # [G, r - 1]
+            mid_pad = np.concatenate([zeros_col, _searchsorted_2d_left(b_v, c_mids), full_col], axis=1)
+            idx_mid = mid_pad[g_idx, j]
 
         x_l = np.where(has_l, 0.5 * (safe_cl + b_v), 0.0)
         idx_l = np.where(has_l, np.minimum(_searchsorted_2d_left(b_v, x_l), idx_mid), 0)
@@ -747,12 +758,11 @@ def batched_greedy_d2_kmeans_1d_fp16(
         gains = np.maximum(0.0, gain_l) + np.maximum(0.0, gain_r)
         pick_m = np.argmax(gains, axis=1)
         picked_v = np.where(gains[rows_g, pick_m] > 0.0, b_v[rows_g, pick_m], b_v[:, -1])
+        j += b_v >= picked_v[:, None]
         cents = np.sort(np.concatenate([cents, picked_v[:, None]], axis=1), axis=1)
 
     # 2. Vectorized prefix-sum 1D Lloyd-Max refinement (O(G * K log B) per iteration!)
     if n_centroids > 1 and n_iter > 0:
-        zeros_col = np.zeros((n_groups, 1), dtype=np.intp)
-        full_col = np.full((n_groups, 1), b_len, dtype=np.intp)
         for _ in range(n_iter):
             mids = 0.5 * (cents[:, :-1] + cents[:, 1:])
             splits = _searchsorted_2d_left(b_v, mids)

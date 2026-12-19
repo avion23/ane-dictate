@@ -695,60 +695,144 @@ def paired_latency_test(
 
     pool_a = np.concatenate(clusters_a)
     pool_b = np.concatenate(clusters_b)
-    p90_a = float(np.quantile(pool_a, 0.90, method="inverted_cdf"))
-    p90_b = float(np.quantile(pool_b, 0.90, method="inverted_cdf"))
+
+    def _p90_inverted_cdf_idx(n_elems: int) -> int:
+        return max(0, int(math.ceil(0.90 * n_elems)) - 1)
+
+    def _p90_1d(arr: np.ndarray) -> float:
+        k = _p90_inverted_cdf_idx(int(arr.size))
+        return float(np.partition(arr, k)[k])
+
+    p90_a = _p90_1d(pool_a)
+    p90_b = _p90_1d(pool_b)
     p90_delta = p90_b - p90_a
+
+    lens_a = np.array([c.size for c in clusters_a], dtype=np.intp)
+    lens_b = np.array([c.size for c in clusters_b], dtype=np.intp)
+    same_len_a = bool(np.all(lens_a == lens_a[0]))
+    same_len_b = bool(np.all(lens_b == lens_b[0]))
+
+    def _csr_p90_rows(
+        flat: np.ndarray,
+        offs: np.ndarray,
+        lens: np.ndarray,
+        idx_mat: np.ndarray,
+    ) -> np.ndarray:
+        n_rows = int(idx_mat.shape[0])
+        out = np.empty(n_rows, dtype=np.float64)
+        for r_i in range(n_rows):
+            pick = idx_mat[r_i]
+            ls = lens[pick]
+            total = int(np.sum(ls))
+            cum = np.cumsum(ls)
+            starts = cum - ls
+            gather = np.arange(total, dtype=np.intp) - np.repeat(starts, ls) + np.repeat(offs[pick], ls)
+            buf = flat[gather]
+            k = _p90_inverted_cdf_idx(total)
+            buf.partition(k)
+            out[r_i] = float(buf[k])
+        return out
+
+    offs_a = np.zeros(u_cnt, dtype=np.intp)
+    offs_a[1:] = np.cumsum(lens_a[:-1])
+    offs_b = np.zeros(u_cnt, dtype=np.intp)
+    offs_b[1:] = np.cumsum(lens_b[:-1])
 
     q_reps = min(n_resamples, 4000)
     rng = np.random.default_rng(seed + 7)
+    picks = rng.integers(0, u_cnt, size=(q_reps, u_cnt))
     p90_deltas = np.empty(q_reps, dtype=np.float64)
-    for r_i in range(q_reps):
-        pick = rng.integers(0, u_cnt, size=u_cnt)
-        sa = np.concatenate([clusters_a[int(k)] for k in pick])
-        sb = np.concatenate([clusters_b[int(k)] for k in pick])
-        qa = float(np.quantile(sa, 0.90, method="inverted_cdf"))
-        qb = float(np.quantile(sb, 0.90, method="inverted_cdf"))
-        p90_deltas[r_i] = qb - qa
+    chunk_sz = 512
+
+    if same_len_a and same_len_b:
+        mat_a = np.stack(clusters_a, axis=0)
+        mat_b = np.stack(clusters_b, axis=0)
+        tot_a = u_cnt * int(lens_a[0])
+        tot_b = u_cnt * int(lens_b[0])
+        k_a = _p90_inverted_cdf_idx(tot_a)
+        k_b = _p90_inverted_cdf_idx(tot_b)
+        for s0 in range(0, q_reps, chunk_sz):
+            s1 = min(q_reps, s0 + chunk_sz)
+            pk = picks[s0:s1]
+            sa = mat_a[pk].reshape(s1 - s0, tot_a)
+            sb = mat_b[pk].reshape(s1 - s0, tot_b)
+            sa.partition(k_a, axis=1)
+            sb.partition(k_b, axis=1)
+            p90_deltas[s0:s1] = sb[:, k_b] - sa[:, k_a]
+    else:
+        qa_arr = _csr_p90_rows(pool_a, offs_a, lens_a, picks)
+        qb_arr = _csr_p90_rows(pool_b, offs_b, lens_b, picks)
+        p90_deltas[:] = qb_arr - qa_arr
 
     lo_q, hi_q = alpha / 2.0, 1.0 - alpha / 2.0
     p90_ci = [float(np.quantile(p90_deltas, lo_q)), float(np.quantile(p90_deltas, hi_q))]
 
     obs_abs = abs(p90_delta)
     tol = max(1e-12, 1e-11 * max(abs(p90_a), abs(p90_b), obs_abs))
+    thresh = obs_abs - tol
+
+    def _eval_swap_matrix(swaps: np.ndarray, *, weight: int) -> int:
+        n_rows = int(swaps.shape[0])
+        if same_len_a and same_len_b and int(lens_a[0]) == int(lens_b[0]):
+            mat_ab = np.stack([np.stack(clusters_a, axis=0), np.stack(clusters_b, axis=0)], axis=0)
+            tot = u_cnt * int(lens_a[0])
+            k_ab = _p90_inverted_cdf_idx(tot)
+            col_idx = np.arange(u_cnt, dtype=np.intp)[None, :]
+            ext = 0
+            for s0 in range(0, n_rows, chunk_sz):
+                s1 = min(n_rows, s0 + chunk_sz)
+                sw = swaps[s0:s1]
+                pa = mat_ab[sw, col_idx].reshape(s1 - s0, tot)
+                pb = mat_ab[1 - sw, col_idx].reshape(s1 - s0, tot)
+                pa.partition(k_ab, axis=1)
+                pb.partition(k_ab, axis=1)
+                ext += int(np.count_nonzero(np.abs(pb[:, k_ab] - pa[:, k_ab]) >= thresh))
+            return ext * weight
+
+        pool_ab = np.concatenate([pool_a, pool_b])
+        offs_ab = np.stack([offs_a, offs_b + pool_a.size], axis=0)
+        lens_ab = np.stack([lens_a, lens_b], axis=0)
+        ext = 0
+        for r_i in range(n_rows):
+            sw = swaps[r_i]
+            cols = np.arange(u_cnt, dtype=np.intp)
+            la = lens_ab[sw, cols]
+            lb = lens_ab[1 - sw, cols]
+            oa = offs_ab[sw, cols]
+            ob = offs_ab[1 - sw, cols]
+            ta = int(np.sum(la))
+            tb = int(np.sum(lb))
+            ca = np.cumsum(la)
+            cb = np.cumsum(lb)
+            ga = np.arange(ta, dtype=np.intp) - np.repeat(ca - la, la) + np.repeat(oa, la)
+            gb = np.arange(tb, dtype=np.intp) - np.repeat(cb - lb, lb) + np.repeat(ob, lb)
+            ba = pool_ab[ga]
+            bb = pool_ab[gb]
+            ka = _p90_inverted_cdf_idx(ta)
+            kb = _p90_inverted_cdf_idx(tb)
+            ba.partition(ka)
+            bb.partition(kb)
+            if abs(float(bb[kb]) - float(ba[ka])) >= thresh:
+                ext += weight
+        return ext
+
     if obs_abs <= 1e-12:
         p90_p_value = 1.0
         p90_exact = True
     elif u_cnt <= 12:
         half_states = 1 << (u_cnt - 1)
-        extreme = 0
-        for mask in range(half_states):
-            pa_list = [clusters_a[0]]
-            pb_list = [clusters_b[0]]
-            for c_i in range(1, u_cnt):
-                if (mask >> (c_i - 1)) & 1:
-                    pa_list.append(clusters_b[c_i])
-                    pb_list.append(clusters_a[c_i])
-                else:
-                    pa_list.append(clusters_a[c_i])
-                    pb_list.append(clusters_b[c_i])
-            qa = float(np.quantile(np.concatenate(pa_list), 0.90, method="inverted_cdf"))
-            qb = float(np.quantile(np.concatenate(pb_list), 0.90, method="inverted_cdf"))
-            if abs(qb - qa) >= obs_abs - tol:
-                extreme += 2
+        swaps = np.zeros((half_states, u_cnt), dtype=np.intp)
+        if u_cnt > 1:
+            masks = np.arange(half_states, dtype=np.int64)[:, None]
+            swaps[:, 1:] = (masks >> np.arange(u_cnt - 1, dtype=np.int64)) & 1
+        extreme = _eval_swap_matrix(swaps, weight=2)
         p90_p_value = float(extreme / float(1 << u_cnt))
         p90_exact = True
     else:
         q_perm = max(2000, min(n_resamples, 10000))
         rng_p = np.random.default_rng(seed + 13)
-        extreme = 0
-        for _ in range(q_perm):
-            swaps = rng_p.integers(0, 2, size=u_cnt)
-            pa_list = [clusters_b[c_i] if swaps[c_i] else clusters_a[c_i] for c_i in range(u_cnt)]
-            pb_list = [clusters_a[c_i] if swaps[c_i] else clusters_b[c_i] for c_i in range(u_cnt)]
-            qa = float(np.quantile(np.concatenate(pa_list), 0.90, method="inverted_cdf"))
-            qb = float(np.quantile(np.concatenate(pb_list), 0.90, method="inverted_cdf"))
-            if abs(qb - qa) >= obs_abs - tol:
-                extreme += 1
+        swaps = rng_p.integers(0, 2, size=(q_perm, u_cnt))
+        extreme = _eval_swap_matrix(swaps, weight=1)
         p90_p_value = float((1 + extreme) / (1 + q_perm))
         p90_exact = False
 
