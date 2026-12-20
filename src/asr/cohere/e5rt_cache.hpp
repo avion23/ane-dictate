@@ -989,10 +989,11 @@ inline bool snapshot_e5_cache_to_vault_if_stamped(const std::filesystem::path &o
                                                   const std::filesystem::path &vault_root, std::string_view os_ver,
                                                   const std::filesystem::path &expected_stamp_file,
                                                   std::string_view expected_stamp_fp,
-                                                  size_t max_e5_entries = kDefaultMaxE5Entries) {
+                                                  size_t max_e5_entries = kDefaultMaxE5Entries,
+                                                  const std::filesystem::path &lock_dir = {}) {
     if (os_dir.empty() || vault_root.empty() || os_ver.empty())
         return false;
-    VaultFileLease lease(vault_root);
+    VaultFileLease lease(lock_dir.empty() ? vault_root : lock_dir);
     if (!expected_stamp_file.empty() && !has_warm_stamp(expected_stamp_file, expected_stamp_fp))
         return false;
     snapshot_e5_cache_to_vault(os_dir, vault_root / std::string(os_ver), max_e5_entries);

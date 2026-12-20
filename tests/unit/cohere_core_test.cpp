@@ -3093,6 +3093,13 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
         check(fp_bin1 != fp_t112_a && fp_bin1 != fp_bin2 &&
                   e5rt::warm_stamp_path(root, fp_bin1) != e5rt::warm_stamp_path(root, fp_bin2),
               "e5rt: binary_uuid isolates warm stamps across re-linked/re-signed Mach-O builds");
+        const std::string fp_sig1 = e5rt::stage_cache_fingerprint(
+            {stage_a}, "23A341", "t112", "00112233445566778899aabbccddeeff:aaaabbbbccccdddd0000111122223333");
+        const std::string fp_sig2 = e5rt::stage_cache_fingerprint(
+            {stage_a}, "23A341", "t112", "00112233445566778899aabbccddeeff:ffff0000eeee1111dddd2222cccc3333");
+        check(fp_sig1 != fp_sig2 &&
+                  e5rt::warm_stamp_path(root, fp_sig1) != e5rt::warm_stamp_path(root, fp_sig2),
+              "e5rt: identical LC_UUID with distinct code-signature digests produce distinct warm stamps");
 
         write_bytes(stage_b / "weights" / "weight.bin", std::string(2048, 'W'));
         check(e5rt::stage_cache_fingerprint({stage_b}, "23A341") != fp_a,
@@ -3426,6 +3433,22 @@ void test_e5rt_cache_sanitizer_stamps_fingerprint_and_storage_preflight() {
               "e5rt: stale async snapshot aborts in O(1) after self-heal purge removed its warm stamp");
         check(!fs::exists(heal_vault / "24C69"),
               "e5rt: aborted stale snapshot leaves purged vault untouched");
+
+        // 7c. Separate lock_dir keeps .e5vault.lock out of shared App Group vault_root (0xdead10cc prevention).
+        const fs::path sep_vault = root / "sep_vault";
+        const fs::path sep_lock_dir = root / "sep_private_lock";
+        fs::create_directories(sep_vault);
+        const fs::path sep_stamp = e5rt::warm_stamp_path(sep_vault, "fp_stamp_sep");
+        e5rt::write_warm_stamp(sep_stamp, "fp_stamp_sep");
+        check(e5rt::snapshot_e5_cache_to_vault_if_stamped(heal_os, sep_vault, "24C69", sep_stamp, "fp_stamp_sep",
+                                                           e5rt::kDefaultMaxE5Entries, sep_lock_dir),
+              "e5rt: stamped snapshot with separate lock_dir succeeds");
+        check(fs::exists(sep_lock_dir / std::string(e5rt::kVaultLeaseFileName)),
+              "e5rt: separate lock_dir holds .e5vault.lock");
+        check(!fs::exists(sep_vault / std::string(e5rt::kVaultLeaseFileName)),
+              "e5rt: shared vault_root contains no .e5vault.lock file");
+        check(fs::is_regular_file(sep_vault / "24C69" / h1 / "H15.bundle" / "H15.e5"),
+              "e5rt: separate lock_dir snapshot still copies .e5 descriptor into vault_root");
     }
 
     fs::remove_all(root);

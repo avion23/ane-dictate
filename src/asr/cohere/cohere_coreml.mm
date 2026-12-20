@@ -30,6 +30,7 @@
 #include <string_view>
 #include <mach/mach.h>
 #if TARGET_OS_IPHONE
+#include <CommonCrypto/CommonDigest.h>
 #include <cerrno>
 #include <csignal>
 #include <mach-o/ldsyms.h>
@@ -347,13 +348,17 @@ MLMultiArray *run_cohere_stages(CohereBucketChain &b, const char *err_prefix) {
 // synchronous dummy 48-layer ANE inference pass on the load critical path.
 
 #if TARGET_OS_IPHONE
-// Reads the active Mach-O image's 16-byte LC_UUID directly from in-memory load commands (zero globals/statics).
-// Tying warm stamps to LC_UUID prevents a freshly built/re-signed binary (new CDHash -> CoreML exists=0) from
-// mistaking the prior binary's stamp for warm and launching 3 contended cold compile threads.
-std::string current_binary_uuid_hex() {
+// Reads the active Mach-O image's 16-byte LC_UUID and hashes its LC_CODE_SIGNATURE blob via SHA-256 (first 16 bytes)
+// directly from the executable on disk (zero globals/statics, zero heap alloc in hash loop).
+// Tying warm stamps to both LC_UUID and code signature prevents a freshly built OR re-signed binary (same LC_UUID,
+// new CDHash -> CoreML exists=0) from mistaking the prior binary's stamp for warm and launching 3 contended cold compiles.
+std::string current_binary_identity_hex() {
     const auto *hdr = reinterpret_cast<const struct mach_header_64 *>(&__dso_handle);
     if (hdr->magic != MH_MAGIC_64 || hdr->ncmds == 0 || hdr->sizeofcmds > (1u << 20))
         return {};
+    std::string uuid_hex;
+    uint32_t cs_off = 0;
+    uint32_t cs_size = 0;
     const uint8_t *cmd_ptr = reinterpret_cast<const uint8_t *>(hdr + 1);
     const uint8_t *const cmd_end = cmd_ptr + hdr->sizeofcmds;
     for (uint32_t i = 0; i < hdr->ncmds && cmd_ptr + sizeof(struct load_command) <= cmd_end; ++i) {
@@ -362,18 +367,64 @@ std::string current_binary_uuid_hex() {
             break;
         if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
             const auto *uc = reinterpret_cast<const struct uuid_command *>(cmd_ptr);
-            std::string hex;
-            hex.reserve(32);
+            uuid_hex.reserve(65);
             for (size_t b = 0; b < 16; ++b) {
                 const auto pair = byte_to_hex(uc->uuid[b]);
-                hex.push_back(pair[0]);
-                hex.push_back(pair[1]);
+                uuid_hex.push_back(pair[0]);
+                uuid_hex.push_back(pair[1]);
             }
-            return hex;
+        } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+            const auto *ldc = reinterpret_cast<const struct linkedit_data_command *>(cmd_ptr);
+            cs_off = ldc->dataoff;
+            cs_size = ldc->datasize;
         }
         cmd_ptr += lc->cmdsize;
     }
-    return {};
+    if (cs_size > 0 && cs_size <= (16u << 20)) {
+        NSString *exec_path = NSBundle.mainBundle.executablePath;
+        if (exec_path.length > 0) {
+            const int fd = ::open(exec_path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                uint32_t file_magic = 0;
+                if (::pread(fd, &file_magic, sizeof(file_magic), 0) == static_cast<ssize_t>(sizeof(file_magic)) &&
+                    file_magic == MH_MAGIC_64) {
+                    CC_SHA256_CTX sha_ctx{};
+                    CC_SHA256_Init(&sha_ctx);
+                    uint8_t buf[8192];
+                    uint32_t total = 0;
+                    bool ok = true;
+                    while (total < cs_size) {
+                        const size_t want = std::min<size_t>(sizeof(buf), cs_size - total);
+                        const ssize_t n = ::pread(fd, buf, want, static_cast<off_t>(cs_off) + static_cast<off_t>(total));
+                        if (n < 0) {
+                            if (errno == EINTR)
+                                continue;
+                            ok = false;
+                            break;
+                        }
+                        if (n == 0) {
+                            ok = false;
+                            break;
+                        }
+                        CC_SHA256_Update(&sha_ctx, buf, static_cast<CC_LONG>(n));
+                        total += static_cast<uint32_t>(n);
+                    }
+                    if (ok && total == cs_size) {
+                        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+                        CC_SHA256_Final(digest, &sha_ctx);
+                        uuid_hex.push_back(':');
+                        for (size_t b = 0; b < 16; ++b) {
+                            const auto pair = byte_to_hex(digest[b]);
+                            uuid_hex.push_back(pair[0]);
+                            uuid_hex.push_back(pair[1]);
+                        }
+                    }
+                }
+                (void)::close(fd);
+            }
+        }
+    }
+    return uuid_hex;
 }
 
 std::string os_build_version() {
@@ -399,6 +450,10 @@ fs::path e5_bundle_cache_os_dir(const std::string &os_ver) {
     const fs::path root = e5_bundle_cache_root_dir();
     return root.empty() ? fs::path{} : (root / os_ver);
 }
+
+// Keep flock(2) lease files inside the process-private Caches directory, never in the shared App Group container,
+// so RunningBoard suspension during a vault snapshot cannot kill the app or extension with 0xdead10cc.
+fs::path e5_vault_lock_dir() { return e5_bundle_cache_root_dir(); }
 
 // Non-purgeable ~26 KB vault in Library/Application Support/dev.anedictate.e5vault (excluded from iCloud backup,
 // untouched by iOS CacheDelete) mirroring compiled H15.e5 + model.anehash + model.milhash descriptors, warm stamps,
@@ -454,7 +509,7 @@ std::string stage_cache_fingerprint_for_binary(const std::vector<fs::path> &stag
                                                const char *function_name = nullptr) {
     const std::string_view fn =
         (function_name && function_name[0] != '\0') ? std::string_view(function_name) : std::string_view{};
-    return e5rt::stage_cache_fingerprint(stage_paths, os_ver, fn, current_binary_uuid_hex());
+    return e5rt::stage_cache_fingerprint(stage_paths, os_ver, fn, current_binary_identity_hex());
 }
 
 fs::path warm_stamp_path(const fs::path &vault_root, const std::string &fingerprint) {
@@ -530,7 +585,7 @@ void sanitize_and_restore_e5_cache(bool reset_if_incomplete, const std::string &
                                    size_t min_coherent_entries = 1) {
     const fs::path cache_root = e5_bundle_cache_root_dir();
     const fs::path os_dir = cache_root.empty() ? fs::path{} : (cache_root / os_ver);
-    e5rt::VaultFileLease lease(vault_root.empty() ? os_dir : vault_root);
+    e5rt::VaultFileLease lease(cache_root.empty() ? vault_root : cache_root);
     reap_dead_compiler_tmp_bundles(cache_root, os_dir);
     e5rt::restore_e5_cache_from_vault(os_dir, vault_root, os_ver, min_coherent_entries, reset_if_incomplete);
     e5rt::sanitize_e5_bundle_cache(os_dir, reset_if_incomplete, reset_if_incomplete ? min_coherent_entries : 0);
@@ -539,7 +594,8 @@ void sanitize_and_restore_e5_cache(bool reset_if_incomplete, const std::string &
 void snapshot_e5_cache_to_vault(const std::string &os_ver, const fs::path &vault_root) {
     if (vault_root.empty())
         return;
-    e5rt::VaultFileLease lease(vault_root);
+    const fs::path lock_dir = e5_vault_lock_dir();
+    e5rt::VaultFileLease lease(lock_dir.empty() ? vault_root : lock_dir);
     e5rt::snapshot_e5_cache_to_vault(e5_bundle_cache_os_dir(os_ver), vault_root / os_ver);
 }
 
@@ -551,17 +607,20 @@ void schedule_async_e5_vault_snapshot(const std::string &os_ver, const fs::path 
     const fs::path vault_root_copy(vault_root);
     const fs::path stamp_file_copy(stamp_file);
     const std::string stamp_fp_copy(stamp_fp);
+    const fs::path lock_dir_copy(e5_vault_lock_dir());
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             (void)e5rt::snapshot_e5_cache_to_vault_if_stamped(
-                e5_bundle_cache_os_dir(os_ver_copy), vault_root_copy, os_ver_copy, stamp_file_copy, stamp_fp_copy);
+                e5_bundle_cache_os_dir(os_ver_copy), vault_root_copy, os_ver_copy, stamp_file_copy, stamp_fp_copy,
+                e5rt::kDefaultMaxE5Entries, lock_dir_copy);
         }
     });
 }
 
 bool has_prior_e5_artifacts_for_current_os(const std::string &os_ver, const fs::path &vault_root) {
     const fs::path os_dir = e5_bundle_cache_os_dir(os_ver);
-    e5rt::VaultFileLease lease(vault_root.empty() ? os_dir : vault_root);
+    const fs::path lock_dir = e5_vault_lock_dir();
+    e5rt::VaultFileLease lease(lock_dir.empty() ? vault_root : lock_dir);
     return e5rt::has_any_e5_cache_or_vault_artifacts(os_dir, vault_root, os_ver);
 }
 
@@ -569,7 +628,8 @@ void purge_e5_cache_vault_and_stamps_for_current_os(const std::string &os_ver, c
                                                     const char *reason) {
     const fs::path os_dir = e5_bundle_cache_os_dir(os_ver);
     {
-        e5rt::VaultFileLease lease(vault_root.empty() ? os_dir : vault_root);
+        const fs::path lock_dir = e5_vault_lock_dir();
+        e5rt::VaultFileLease lease(lock_dir.empty() ? vault_root : lock_dir);
         (void)e5rt::purge_e5_cache_vault_and_stamps(os_dir, vault_root, os_ver);
     }
     const char *msg = (reason && reason[0] != '\0') ? reason : "CoreML load failure";
