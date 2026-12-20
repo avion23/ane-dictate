@@ -645,7 +645,25 @@ void verify_q4_b64_prepacked_multiblock_and_hooks() {
             for (size_t r = 0; r < rows; ++r)
                 check(hctx.seen[r].load(std::memory_order_relaxed) == 1u, "gemm4_b64 hook visits every row once");
 
-            // Also verify 64-row sub-head hook_tile (used by fused Q4_b64 precompute_cross_kv) preserves 0-ULP parity.
+            // Also verify 32-row & 64-row sub-head hook_tiles (used by fused Q4_b64 precompute_cross_kv) preserve 0-ULP parity.
+            std::vector<float> y_sc32(batch * rows, -5.f);
+            HookCheckCtx hctx32{};
+            hctx32.total_rows = rows;
+            const auto row_hook32 = [](void *raw, size_t /*lane*/, size_t r0, size_t r1) {
+                auto &c = *static_cast<HookCheckCtx *>(raw);
+                if ((r0 % 32u) != 0u || (r1 != c.total_rows && (r1 % 32u) != 0u))
+                    c.aligned_ok.store(false, std::memory_order_relaxed);
+                for (size_t r = r0; r < r1; ++r)
+                    c.seen[r].fetch_add(1u, std::memory_order_relaxed);
+            };
+            dictate::simd::team_gemm4_b64_scratch(team, m4, xq.data(), xs.data(), xb.data(), batch, y_sc32.data(),
+                                                  xp_arena.data(), xp_arena.size(), row_hook32, &hctx32,
+                                                  dictate::simd::GemmIsa::i8mm, 32u);
+            check(hctx32.aligned_ok.load(std::memory_order_relaxed), "gemm4_b64 32-row hook chunks align to 32");
+            for (size_t r = 0; r < rows; ++r)
+                check(hctx32.seen[r].load(std::memory_order_relaxed) == 1u, "gemm4_b64 32-row hook visits every row once");
+            check(y_sc32 == y_sc, "gemm4_b64 32-row hook_tile matches 128-row hook_tile 0-ULP");
+
             std::vector<float> y_sc64(batch * rows, -4.f);
             HookCheckCtx hctx64{};
             hctx64.total_rows = rows;
@@ -691,6 +709,38 @@ void verify_q4_b64_prepacked_multiblock_and_hooks() {
                 }
             }
         }
+    }
+
+    // 3. Wide cols = 4096 (> 3072) 128B-linear FEAT_I8MM 4x8 prepack + GEMM 0-ULP parity vs SDOT & gemv4_b64.
+    {
+        constexpr size_t wide_rows = 64, wide_cols = 4096, wide_batch = 16;
+        constexpr size_t wide_blk = wide_cols / dictate::simd::q4_block_size;
+        std::vector<float> ww(wide_rows * wide_cols);
+        for (size_t i = 0; i < ww.size(); ++i)
+            ww[i] = 0.05f * std::sin(float(i + 3) * 0.029f);
+        const auto wm4 = dictate::simd::quantize_matrix4_b64(ww.data(), nullptr, wide_rows, wide_cols);
+        std::vector<float> wxf(wide_batch * wide_cols), wxs(wide_batch * wide_blk);
+        std::vector<int8_t> wxq(wide_batch * wide_cols);
+        std::vector<int32_t> wxb(wide_batch * wide_blk);
+        for (size_t b = 0; b < wide_batch; ++b) {
+            for (size_t c = 0; c < wide_cols; ++c)
+                wxf[b * wide_cols + c] = std::cos(float((b + 1) * 13 + c * 7) * 0.05f);
+            (void)dictate::simd::quantize_vec_b64(wxf.data() + b * wide_cols, wxq.data() + b * wide_cols,
+                                                  wxs.data() + b * wide_blk, wxb.data() + b * wide_blk, wide_cols);
+        }
+        dictate::simd::LaneTeam wteam(4);
+        std::vector<int8_t> wxp(wide_batch * wide_cols + 256u);
+        const int8_t *wpre = dictate::simd::prepack_gemm4_x_panels(
+            wteam, wide_cols, wxq.data(), wide_batch, wxp.data() + 11, wxp.size() - 11u, dictate::simd::GemmIsa::i8mm);
+        if (wteam.has_i8mm())
+            check(wpre != nullptr, "prepack_gemm4_x_panels supports wide cols=4096 (> 3072)");
+        std::vector<float> wy_sdot(wide_batch * wide_rows, -1.f), wy_i8mm(wide_batch * wide_rows, -2.f);
+        wteam.gemm4_b64_isa(wm4, wxq.data(), wxs.data(), wxb.data(), wide_batch, wy_sdot.data(),
+                            dictate::simd::GemmIsa::sdot);
+        dictate::simd::team_gemm4_b64_scratch(wteam, wm4, wxq.data(), wxs.data(), wxb.data(), wide_batch,
+                                              wy_i8mm.data(), nullptr, 0, nullptr, nullptr,
+                                              dictate::simd::GemmIsa::i8mm, dictate::simd::hook_row_tile, wpre);
+        check(wy_sdot == wy_i8mm, "wide cols=4096 128B-linear FEAT_I8MM 4x8 matches SDOT 0-ULP");
     }
 }
 } // namespace

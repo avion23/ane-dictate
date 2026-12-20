@@ -771,19 +771,28 @@ __attribute__((target("i8mm"))) inline int8x16_t i8mm_pair_hi(int8x16_t a, int8x
     return vcombine_s8(vget_high_s8(a), vget_high_s8(b));
 }
 
+// Packs 8 batch vectors in 128 B cacheline-contiguous 16-column slices (4 paired 2x8 SMMLA sub-panels per 16 cols),
+// turning inner-loop activation loads into a single linear stream of 4 contiguous 32 B LDP pairs for any cols <= max_k.
 __attribute__((target("i8mm"))) inline void pack_x8_panel(const int8_t *__restrict__ x, size_t cols,
                                                          int8_t *__restrict__ out) noexcept {
-    const size_t pstride = cols * 2u;
-    for (size_t p = 0; p < 4u; ++p) {
-        const int8_t *x0 = x + (2u * p) * cols;
-        const int8_t *x1 = x0 + cols;
-        int8_t *dst = out + p * pstride;
-        for (size_t c = 0; c < cols; c += 16u) {
-            const int8x16_t a = vld1q_s8(x0 + c);
-            const int8x16_t b = vld1q_s8(x1 + c);
-            vst1q_s8(dst + 2u * c, i8mm_pair_lo(a, b));
-            vst1q_s8(dst + 2u * c + 16u, i8mm_pair_hi(a, b));
-        }
+    const int8_t *x0 = x + 0u * cols, *x1 = x + 1u * cols;
+    const int8_t *x2 = x + 2u * cols, *x3 = x + 3u * cols;
+    const int8_t *x4 = x + 4u * cols, *x5 = x + 5u * cols;
+    const int8_t *x6 = x + 6u * cols, *x7 = x + 7u * cols;
+    int8_t *dst = out;
+    for (size_t c = 0; c < cols; c += 16u, dst += 128u) {
+        const int8x16_t a0 = vld1q_s8(x0 + c), b0 = vld1q_s8(x1 + c);
+        const int8x16_t a1 = vld1q_s8(x2 + c), b1 = vld1q_s8(x3 + c);
+        const int8x16_t a2 = vld1q_s8(x4 + c), b2 = vld1q_s8(x5 + c);
+        const int8x16_t a3 = vld1q_s8(x6 + c), b3 = vld1q_s8(x7 + c);
+        vst1q_s8(dst + 0u, i8mm_pair_lo(a0, b0));
+        vst1q_s8(dst + 16u, i8mm_pair_hi(a0, b0));
+        vst1q_s8(dst + 32u, i8mm_pair_lo(a1, b1));
+        vst1q_s8(dst + 48u, i8mm_pair_hi(a1, b1));
+        vst1q_s8(dst + 64u, i8mm_pair_lo(a2, b2));
+        vst1q_s8(dst + 80u, i8mm_pair_hi(a2, b2));
+        vst1q_s8(dst + 96u, i8mm_pair_lo(a3, b3));
+        vst1q_s8(dst + 112u, i8mm_pair_hi(a3, b3));
     }
 }
 
@@ -1124,12 +1133,10 @@ void gemm8_impl(Matrix8View m, const int8_t *x, const float *x_scale, size_t bat
     run_parallel(eff, !m.bias ? &run_gemm_lane<false> : &run_gemm_lane<true>, &job);
 }
 
-constexpr size_t kI8mmMaxCols = 3072u;
-
 // On Apple Silicon (M4 Max measured: SDOT 4/cyc 3-cyc lat vs SMMLA 2/cyc 6-cyc lat, equal 64 MAC/cyc peak),
-// SMMLA beats SDOT strictly on x-packed 4x8 Q4_b64 where it halves nibble unpacks and weight loads.
+// SMMLA beats SDOT strictly on 128 B-linear x-packed 4x8 Q4_b64 where it halves nibble unpacks and weight loads.
 constexpr bool resolve_use_i8mm_q4(GemmIsa isa, bool hw_has_i8mm, size_t rows, size_t cols, size_t batch) noexcept {
-    if (!hw_has_i8mm || batch < 8u || rows < 4u || cols > kI8mmMaxCols)
+    if (!hw_has_i8mm || batch < 8u || rows < 4u || cols == 0 || cols > max_k)
         return false;
     switch (isa) {
     case GemmIsa::sdot:
@@ -1646,7 +1653,6 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
     for (size_t t = 0; t < 8u; ++t)
         acc[t] = vdupq_n_f32(0.f);
     const size_t stride = cols >> 1;
-    const size_t pstride = cols * 2u;
     const uint8_t *p0 = w, *p1 = p0 + stride, *p2 = p1 + stride, *p3 = p2 + stride;
     const float16_t *sw0 = sw, *sw1 = sw0 + n_blocks, *sw2 = sw1 + n_blocks, *sw3 = sw2 + n_blocks;
 
@@ -1679,7 +1685,7 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
             const uint8x16_t r1 = vld1q_u8(p1 + o + half * 16u);
             const uint8x16_t r2 = vld1q_u8(p2 + o + half * 16u);
             const uint8x16_t r3 = vld1q_u8(p3 + o + half * 16u);
-            const size_t off_lo = (c + half * 16u) * 2u;
+            const int8_t *xp_lo = xp_pack + (c + half * 16u) * 8u;
             {
                 const int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(r0, mask_lo));
                 const int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(r1, mask_lo));
@@ -1690,15 +1696,13 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
                 const int8x16_t w23_a = i8mm_pair_lo(lo2, lo3);
                 const int8x16_t w23_b = i8mm_pair_hi(lo2, lo3);
                 for (size_t p = 0; p < 4u; ++p) {
-                    const int8x16_t xa = vld1q_s8(xp_pack + p * pstride + off_lo);
-                    const int8x16_t xb_v = vld1q_s8(xp_pack + p * pstride + off_lo + 16u);
-                    c0[p] = vmmlaq_s32(c0[p], w01_a, xa);
-                    c0[p] = vmmlaq_s32(c0[p], w01_b, xb_v);
-                    c1[p] = vmmlaq_s32(c1[p], w23_a, xa);
-                    c1[p] = vmmlaq_s32(c1[p], w23_b, xb_v);
+                    const int8x16_t xa = vld1q_s8(xp_lo + p * 32u);
+                    const int8x16_t xb_v = vld1q_s8(xp_lo + p * 32u + 16u);
+                    c0[p] = vmmlaq_s32(vmmlaq_s32(c0[p], w01_a, xa), w01_b, xb_v);
+                    c1[p] = vmmlaq_s32(vmmlaq_s32(c1[p], w23_a, xa), w23_b, xb_v);
                 }
             }
-            const size_t off_hi = (c + 32u + half * 16u) * 2u;
+            const int8_t *xp_hi = xp_lo + 256u;
             {
                 const int8x16_t hi0 = vreinterpretq_s8_u8(vshrq_n_u8(r0, 4));
                 const int8x16_t hi1 = vreinterpretq_s8_u8(vshrq_n_u8(r1, 4));
@@ -1709,12 +1713,10 @@ __attribute__((noinline, target("i8mm"))) void dot_tile_4x8_q4_b64_i8mm_xp(
                 const int8x16_t w23_a = i8mm_pair_lo(hi2, hi3);
                 const int8x16_t w23_b = i8mm_pair_hi(hi2, hi3);
                 for (size_t p = 0; p < 4u; ++p) {
-                    const int8x16_t xa = vld1q_s8(xp_pack + p * pstride + off_hi);
-                    const int8x16_t xb_v = vld1q_s8(xp_pack + p * pstride + off_hi + 16u);
-                    c0[p] = vmmlaq_s32(c0[p], w01_a, xa);
-                    c0[p] = vmmlaq_s32(c0[p], w01_b, xb_v);
-                    c1[p] = vmmlaq_s32(c1[p], w23_a, xa);
-                    c1[p] = vmmlaq_s32(c1[p], w23_b, xb_v);
+                    const int8x16_t xa = vld1q_s8(xp_hi + p * 32u);
+                    const int8x16_t xb_v = vld1q_s8(xp_hi + p * 32u + 16u);
+                    c0[p] = vmmlaq_s32(vmmlaq_s32(c0[p], w01_a, xa), w01_b, xb_v);
+                    c1[p] = vmmlaq_s32(vmmlaq_s32(c1[p], w23_a, xa), w23_b, xb_v);
                 }
             }
         }
@@ -2601,7 +2603,7 @@ void team_gemv4_b64_hook(LaneTeam &team, Matrix4View m, const int8_t *x, const f
 
 const int8_t *prepack_gemm4_x_panels(const LaneTeam &team, size_t cols, const int8_t *x, size_t batch,
                                      int8_t *xp_scratch, size_t xp_scratch_bytes, GemmIsa isa) noexcept {
-    if (!x || cols == 0 || (cols % q4_block_size) != 0 || cols > kI8mmMaxCols || batch < 8u)
+    if (!x || cols == 0 || (cols % q4_block_size) != 0 || cols > max_k || batch < 8u)
         return nullptr;
     if (isa == GemmIsa::sdot)
         return nullptr;

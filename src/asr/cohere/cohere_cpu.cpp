@@ -156,6 +156,36 @@ inline float inv_rms_f64_neon(const float *x, size_t dim, float eps) noexcept {
     return float(1.0 / std::sqrt(sum_sq_f64_neon(x, dim) / double(dim) + double(eps)));
 }
 
+// Single-pass fused residual add (x[i] += delta[i]) + exact FP64 sum-of-squares (0-ULP identical to add_inplace_neon +
+// sum_sq_f64_neon, eliminating an entire read/write pass over x before RMSNorm).
+double add_and_sum_sq_f64_neon(float *x, const float *delta, size_t dim) noexcept {
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+    float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+    size_t i = 0;
+    for (; i + 8 <= dim; i += 8) {
+        const float32x4_t v0 = vaddq_f32(vld1q_f32(x + i), vld1q_f32(delta + i));
+        const float32x4_t v1 = vaddq_f32(vld1q_f32(x + i + 4), vld1q_f32(delta + i + 4));
+        vst1q_f32(x + i, v0);
+        vst1q_f32(x + i + 4, v1);
+        const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(v0));
+        const float64x2_t d1 = vcvt_high_f64_f32(v0);
+        const float64x2_t d2 = vcvt_f64_f32(vget_low_f32(v1));
+        const float64x2_t d3 = vcvt_high_f64_f32(v1);
+        s0 = vfmaq_f64(s0, d0, d0);
+        s1 = vfmaq_f64(s1, d1, d1);
+        s2 = vfmaq_f64(s2, d2, d2);
+        s3 = vfmaq_f64(s3, d3, d3);
+    }
+    double sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+    for (; i < dim; ++i) {
+        const float s = x[i] + delta[i];
+        x[i] = s;
+        const double v = double(s);
+        sum += v * v;
+    }
+    return sum;
+}
+
 void rmsnorm_inplace(float *x, const float *w, size_t dim, float eps) noexcept {
     const float inv_rms = inv_rms_f64_neon(x, dim, eps);
     const float32x4_t vinv = vdupq_n_f32(inv_rms);
@@ -178,8 +208,21 @@ bool rmsnorm_to_f16(const float *x, const float *w, size_t dim, float eps, float
     const float32x4_t vinv = vdupq_n_f32(inv_rms);
     const uint32x4_t abs_mask = vdupq_n_u32(ane_io::f32_abs_mask);
     const uint32x4_t limit = vdupq_n_u32(ane_io::f32_f16_overflow_bits);
-    uint32x4_t any_bad = vdupq_n_u32(0);
+    uint32x4_t any_bad0 = vdupq_n_u32(0), any_bad1 = vdupq_n_u32(0);
     size_t i = 0;
+    for (; i + 16 <= dim; i += 16) {
+        const float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
+        const float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4));
+        const float32x4_t y2 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv), vld1q_f32(w + i + 8));
+        const float32x4_t y3 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv), vld1q_f32(w + i + 12));
+        any_bad0 = vorrq_u32(any_bad0, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y0), abs_mask), limit));
+        any_bad1 = vorrq_u32(any_bad1, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y1), abs_mask), limit));
+        any_bad0 = vorrq_u32(any_bad0, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y2), abs_mask), limit));
+        any_bad1 = vorrq_u32(any_bad1, vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(y3), abs_mask), limit));
+        vst1q_f16(out + i, vcombine_f16(vcvt_f16_f32(y0), vcvt_f16_f32(y1)));
+        vst1q_f16(out + i + 8, vcombine_f16(vcvt_f16_f32(y2), vcvt_f16_f32(y3)));
+    }
+    uint32x4_t any_bad = vorrq_u32(any_bad0, any_bad1);
     for (; i + 8 <= dim; i += 8) {
         const float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
         const float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4));
@@ -257,9 +300,9 @@ inline int32_t sum_i8_bias8(const int8_t *q, size_t n) noexcept {
 
 // Single-pass fused FP64-variance RMSNorm + block-64 symmetric INT8 activation quantization (+ optional x_bias8).
 // Full 64-element blocks stay strictly in NEON registers when norm_out == nullptr (zero stack/heap roundtrip).
-void rmsnorm_and_quantize_b64(const float *x, const float *w, size_t dim, float eps, float *norm_out, int8_t *q_out,
-                              float *scales_out, int32_t *bias8_out) {
-    const float32x4_t vinv = vdupq_n_f32(inv_rms_f64_neon(x, dim, eps));
+void rmsnorm_quantize_with_inv_rms_b64(const float *x, const float *w, size_t dim, float inv_rms, float *norm_out,
+                                       int8_t *q_out, float *scales_out, int32_t *bias8_out) {
+    const float32x4_t vinv = vdupq_n_f32(inv_rms);
     alignas(64) std::array<float, simd::act_block_size> blk_buf{};
     size_t i = 0, b = 0;
     for (; i < dim; i += simd::act_block_size, ++b) {
@@ -295,6 +338,17 @@ void rmsnorm_and_quantize_b64(const float *x, const float *w, size_t dim, float 
         if (bias8_out)
             bias8_out[b] = sum_i8_bias8(q_out + i, blk);
     }
+}
+
+void rmsnorm_and_quantize_b64(const float *x, const float *w, size_t dim, float eps, float *norm_out, int8_t *q_out,
+                              float *scales_out, int32_t *bias8_out) {
+    rmsnorm_quantize_with_inv_rms_b64(x, w, dim, inv_rms_f64_neon(x, dim, eps), norm_out, q_out, scales_out, bias8_out);
+}
+
+void add_rmsnorm_and_quantize_b64(float *x, const float *delta, const float *w, size_t dim, float eps, float *norm_out,
+                                  int8_t *q_out, float *scales_out, int32_t *bias8_out) {
+    const float inv_rms = float(1.0 / std::sqrt(add_and_sum_sq_f64_neon(x, delta, dim) / double(dim) + double(eps)));
+    rmsnorm_quantize_with_inv_rms_b64(x, w, dim, inv_rms, norm_out, q_out, scales_out, bias8_out);
 }
 
 // Single-pass register-resident NEON SwiGLU (silu(gate) * up) + block-64 INT8 quantization (+ optional x_bias8).
@@ -1334,13 +1388,27 @@ struct DecodeSession {
     void quantize_norm_rows_b64(const float *x_rows, const float *norm_w, int rows, bool keep_norm = false,
                                 bool emit_bias8 = true) {
         parallel_for_checked(
-            team, rows, !keep_norm && rows >= 4, "cohere: non-finite activation during RMSNorm quantization",
-            [&](int row_i) {
+            team, rows, (!keep_norm && rows >= 4) || rows >= 16,
+            "cohere: non-finite activation during RMSNorm quantization", [&](int row_i) {
                 float *norm_dst = keep_norm ? (sc.pf_gu.data() + size_t(row_i) * size_t(d_dec)) : nullptr;
                 int32_t *b8_dst = emit_bias8 ? (sc.pf_b8.data() + size_t(row_i) * dec_blocks) : nullptr;
                 rmsnorm_and_quantize_b64(x_rows + size_t(row_i) * size_t(d_dec), norm_w, size_t(d_dec), eps, norm_dst,
                                          sc.q_buf.data() + size_t(row_i) * size_t(d_dec),
                                          sc.pf_s.data() + size_t(row_i) * dec_blocks, b8_dst);
+            });
+    }
+
+    void add_quantize_norm_rows_b64(float *x_rows, const float *delta_rows, const float *norm_w, int rows,
+                                    bool keep_norm = false, bool emit_bias8 = true) {
+        parallel_for_checked(
+            team, rows, (!keep_norm && rows >= 4) || rows >= 16,
+            "cohere: non-finite activation during RMSNorm quantization", [&](int row_i) {
+                float *norm_dst = keep_norm ? (sc.pf_gu.data() + size_t(row_i) * size_t(d_dec)) : nullptr;
+                int32_t *b8_dst = emit_bias8 ? (sc.pf_b8.data() + size_t(row_i) * dec_blocks) : nullptr;
+                add_rmsnorm_and_quantize_b64(x_rows + size_t(row_i) * size_t(d_dec),
+                                             delta_rows + size_t(row_i) * size_t(d_dec), norm_w, size_t(d_dec), eps,
+                                             norm_dst, sc.q_buf.data() + size_t(row_i) * size_t(d_dec),
+                                             sc.pf_s.data() + size_t(row_i) * dec_blocks, b8_dst);
             });
     }
 
@@ -1460,9 +1528,7 @@ struct DecodeSession {
             const bool use_subhead_q4_tile =
                 ly.cross_kv.kind == CohereLinear::Kind::q4 && valid_t > 1 && size_t(q_heads) <= kMaxLatchedHeads &&
                 hd >= 32 && (size_t(hd) % 32u) == 0u;
-            const size_t q4_tile =
-                use_subhead_q4_tile ? (valid_t > 56 ? size_t(32u) : (hd >= 64 && (size_t(hd) % 64u) == 0u ? size_t(64u) : size_t(32u)))
-                                    : simd::hook_row_tile;
+            const size_t q4_tile = use_subhead_q4_tile ? size_t(32u) : simd::hook_row_tile;
             const bool can_fuse_kv =
                 hd > 0 && (use_subhead_q4_tile || (simd::hook_row_tile % size_t(hd)) == 0u ||
                            kv_stride <= simd::hook_row_tile);
@@ -1734,7 +1800,10 @@ struct DecodeSession {
     bool step_span(int base_pos, int span_len, int out_offset, const int *draft_ids, int draft_len) {
         ++sc.decoder_steps;
         float *work = sc.pf_gu.data();
+        bool self_norm_ready = false;
+        bool final_norm_ready = false;
         for (int l = 0; l < n_layers; ++l) {
+            bool cross_norm_ready = false;
             const auto &ly = dec.layers[size_t(l)];
             const int post_off = (l == n_layers - 1) ? out_offset : 0;
             const int post_cnt = span_len - post_off;
@@ -1796,7 +1865,9 @@ struct DecodeSession {
                     add_inplace_neon(x_tail, work, size_t(tail_cnt) * size_t(d_dec));
                 }
             } else {
-                quantize_norm_rows_b64(sc.pf_x.data(), ly.self_norm.data(), span_len);
+                if (!self_norm_ready)
+                    quantize_norm_rows_b64(sc.pf_x.data(), ly.self_norm.data(), span_len);
+                self_norm_ready = false;
                 linear_b64(ly.self_qkv, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), span_len, work);
                 for (int i = 0; i < span_len; ++i) {
                     const float *c_tab = nullptr, *s_tab = nullptr;
@@ -1817,9 +1888,8 @@ struct DecodeSession {
                                                  sc.pf_b8.data() + size_t(row_i) * dec_blocks, size_t(d_dec));
                 });
                 linear_b64(ly.self_o, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
-                add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
-
                 if (can_cache_l0_prompt) {
+                    add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
                     sc.has_cached_l0_prompt = false;
                     std::copy_n(sc.pf_x.data(), prompt_x_elems, sc.l0_prompt_x.data());
                     for (int kh = 0; kh < kv_heads; ++kh) {
@@ -1831,11 +1901,15 @@ struct DecodeSession {
                     sc.cached_l0_prompt_owner = &dec;
                     sc.cached_l0_prompt_ids = *prompt_ids;
                     sc.has_cached_l0_prompt = true;
+                } else {
+                    add_quantize_norm_rows_b64(x_post, work, ly.cross_norm.data(), post_cnt);
+                    cross_norm_ready = true;
                 }
             }
 
             // b) Cross-attention over active post_cnt tail (leaves sc.attn_cat populated with cross-attn output).
-            quantize_norm_rows_b64(x_post, ly.cross_norm.data(), post_cnt);
+            if (!cross_norm_ready)
+                quantize_norm_rows_b64(x_post, ly.cross_norm.data(), post_cnt);
             linear_b64(ly.cross_q, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
             const bool par_ca_rows = (post_cnt >= 4 && team.lanes() > 1 && q_heads <= 16);
             const bool par_ca_heads = (!par_ca_rows && team.lanes() > 1 && valid_t >= 32 && q_heads > 1);
@@ -1868,10 +1942,9 @@ struct DecodeSession {
                                                  sc.pf_b8.data() + size_t(row_i) * cq_blocks, size_t(cq_dim));
                 });
             linear_b64(ly.cross_o, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
-            add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
 
-            // c) SwiGLU FFN over active post_cnt tail.
-            quantize_norm_rows_b64(x_post, ly.ffn_norm.data(), post_cnt);
+            // c) SwiGLU FFN over active post_cnt tail (fusing cross_o residual add + ffn_norm).
+            add_quantize_norm_rows_b64(x_post, work, ly.ffn_norm.data(), post_cnt);
             linear_b64(ly.ffn_gu, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
             parallel_for_checked(
                 team, post_cnt, post_cnt >= 4, "cohere: non-finite activation during SwiGLU quantization", [&](int row_i) {
@@ -1881,13 +1954,22 @@ struct DecodeSession {
                                             sc.pf_b8.data() + size_t(row_i) * ffn_blocks);
                 });
             linear_b64(ly.ffn_down, sc.q_buf.data(), sc.pf_s.data(), sc.pf_b8.data(), post_cnt, work);
-            add_inplace_neon(x_post, work, size_t(post_cnt) * size_t(d_dec));
+            if (l + 1 < n_layers) {
+                add_quantize_norm_rows_b64(x_post, work, dec.layers[size_t(l + 1)].self_norm.data(), post_cnt);
+                self_norm_ready = true;
+            } else {
+                add_quantize_norm_rows_b64(x_post, work, dec.final_norm.data(), post_cnt, /*keep_norm=*/true,
+                                           /*emit_bias8=*/false);
+                final_norm_ready = true;
+            }
         }
 
         const int verif_len = span_len - out_offset;
         assert(verif_len >= 1 && verif_len <= 1 + max_spec_draft_tokens);
-        quantize_norm_rows_b64(sc.pf_x.data() + size_t(out_offset) * size_t(d_dec), dec.final_norm.data(), verif_len,
-                               /*keep_norm=*/true, /*emit_bias8=*/false);
+        if (!final_norm_ready) {
+            quantize_norm_rows_b64(sc.pf_x.data() + size_t(out_offset) * size_t(d_dec), dec.final_norm.data(),
+                                   verif_len, /*keep_norm=*/true, /*emit_bias8=*/false);
+        }
 
         // Fuse special_embeds override + canonical 128-row tile LogitSummary computation directly inside lm_head
         // worker lanes while each chunk's logits remain L1/L2-hot, then reduce tiles 0..n_logit_tiles-1 in ascending
@@ -3301,9 +3383,9 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     // summaries) instead of overshooting to verif_len = 43 (5,504 tile summaries), while keeping >= 0.42 unthrottled so
     // clean sliding-window boundary revisions never lose speculative batching steps.
     const auto adaptive_draft_cap = [](float accept_ema, int max_cap) noexcept -> int {
-        if (max_cap <= 3 || !(accept_ema < 0.42f))
+        if (max_cap <= 3 || !(accept_ema < 0.52f))
             return max_cap;
-        const float norm = accept_ema <= 0.10f ? 0.f : ((accept_ema - 0.10f) / 0.32f);
+        const float norm = accept_ema <= 0.18f ? 0.f : ((accept_ema - 0.18f) / 0.34f);
         const int raw_cap = 3 + int(norm * float(max_cap - 3) + 0.5f);
         const int tile4_cap = ((raw_cap + 3) & ~3) - 1;
         return std::clamp(tile4_cap, 3, max_cap);
@@ -3373,9 +3455,17 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
 
     sc.draft_accepted = std::min({sc.draft_accepted, sc.draft_offered, sc.gen_ids.size()});
     if (sc.draft_offered > 0) {
-        const float obs_rate = std::clamp(float(sc.draft_accepted) / float(sc.draft_offered), 0.f, 1.f);
-        const float down_scale = std::clamp(float(draft_count) / 12.f, 0.25f, 1.0f);
-        const float ema_alpha = obs_rate < sc.draft_accept_ema ? (0.60f * down_scale) : 0.50f;
+        // Credit up to 3 right-edge boundary tokens on non-empty prefix matches (normal sliding-window right-fade
+        // growth), weight downward decay by offered length, and recover fast (0.65) on 100%-matched censored probes.
+        const size_t eff_acc =
+            sc.draft_accepted > 0 ? std::min(sc.draft_offered, sc.draft_accepted + 3u) : size_t(0);
+        const float obs_rate = std::clamp(float(eff_acc) / float(sc.draft_offered), 0.f, 1.f);
+        const float down_alpha =
+            sc.draft_accepted == 0
+                ? (0.50f * std::clamp(float(sc.draft_offered) / 8.f, 0.20f, 1.0f))
+                : (0.32f * std::clamp(float(sc.draft_offered) / 16.f, 0.15f, 1.0f));
+        const float up_alpha = (sc.draft_accepted == sc.draft_offered) ? 0.65f : 0.50f;
+        const float ema_alpha = obs_rate < sc.draft_accept_ema ? down_alpha : up_alpha;
         sc.draft_accept_ema = std::clamp((1.f - ema_alpha) * sc.draft_accept_ema + ema_alpha * obs_rate, 0.f, 1.f);
     } else {
         sc.draft_accept_ema = 1.0f;
