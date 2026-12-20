@@ -22,6 +22,15 @@
 #include <utility>
 #include <vector>
 
+namespace dictate::simd {
+void team_gemv4_b64_hook(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
+                         const int32_t *x_bias8, float *y, RowChunkHook hook = nullptr, void *hook_ctx = nullptr);
+void team_gemm4_b64_scratch(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
+                            const int32_t *x_bias8, size_t batch, float *y, int8_t *xp_scratch = nullptr,
+                            size_t xp_scratch_bytes = 0, RowChunkHook hook = nullptr, void *hook_ctx = nullptr,
+                            GemmIsa isa = GemmIsa::auto_dispatch, size_t hook_tile = hook_row_tile);
+} // namespace dictate::simd
+
 namespace dictate::cohere {
 
 using MappedFile = ane_io::MappedFile;
@@ -583,6 +592,7 @@ class CohereDecoder {
         std::vector<float> cross_scores; // [q_heads][align_up_32(valid_t)] per-head cross-attn scores
         std::vector<float> cos_tab;      // [head_dim] fallback [cos(hd/2), sin(hd/2)] when rope_cos is empty
         ScratchVec<int8_t> q_buf;        // [max(pf_cap * max(dec_hidden, dec_ffn), valid_t * enc_hidden)]
+        ScratchVec<int8_t> xp_buf;       // 128 B-aligned caller scratch for pre-packed FEAT_I8MM 2x8 Q4_b64 x panels
         std::vector<float> pf_s;         // [pf_cap * act_blocks(max(dec_hidden, dec_ffn))] block-64 INT8 scales
         std::vector<int32_t> pf_b8;      // [max(pf_cap * max_pf_blocks, valid_t * enc_blocks)] block-64 Q4 x_bias8
         std::vector<float> pf_x;         // [pf_cap * dec_hidden] span residual hidden states
@@ -609,6 +619,7 @@ class CohereDecoder {
         size_t hotword_hits = 0;         // terminal hotword trie matches in finalized gen_ids
         size_t draft_offered = 0;        // speculative draft tokens offered in batched prefill
         size_t draft_accepted = 0;       // speculative draft tokens matching greedy argmax
+        float draft_accept_ema = 1.0f;   // EMA of recent draft_accepted / draft_offered for adaptive draft_len cap
         size_t decoder_steps = 0;        // forward step_span invocations (1 prefill/verify + autoregressive steps)
         size_t cross_kv_reuses = 0;      // 1 when precomputed cross_k/cross_v matched enc_epoch
         size_t l0_prompt_reuses = 0;     // 1 when L0 fixed-prompt self-attention K/V cache hit
