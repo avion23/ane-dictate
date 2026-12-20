@@ -201,13 +201,18 @@ def synthesize_say(
     `voice` and `rate_wpm` (words per minute) default to the system voice and its own rate.
     """
     out_path = Path(out_wav)
+    if not str(out_path):
+        raise ValueError("synthesize_say requires a non-empty out_wav file path (audible speaker output is forbidden)")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    safe_text = f" {text}" if text.startswith("-") else text
     cmd = [SAY_BIN, "-o", str(out_path), f"--data-format=LEI16@{RATE}"]
     if voice:
         cmd.extend(["-v", voice])
     if rate_wpm is not None:
         cmd.extend(["-r", str(rate_wpm)])
-    cmd.append(text)
+    cmd.append(safe_text)
+    if "-o" not in cmd:
+        raise RuntimeError("audible /usr/bin/say invocation without -o is forbidden")
     subprocess.run(cmd, check=True)
     return read_wav_f32(out_path)
 

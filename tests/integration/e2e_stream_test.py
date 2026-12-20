@@ -71,7 +71,8 @@ SPEECH_THRESHOLD = 0.005
 def say(tmp: pathlib.Path, voice: str, text: str) -> list[float]:
     """The speech of 'text' at 16 kHz, cut to 20 ms around its first and last audible sample."""
     aiff, wav = tmp / "_say.aiff", tmp / "_say.wav"
-    subprocess.run(["/usr/bin/say", "-v", voice, "-o", str(aiff), text], check=True)
+    safe_text = f" {text}" if text.startswith("-") else text
+    subprocess.run(["/usr/bin/say", "-v", voice, "-o", str(aiff), safe_text], check=True)
     subprocess.run(
         ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav)], check=True
     )

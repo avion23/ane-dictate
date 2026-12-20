@@ -123,11 +123,16 @@ def find_say_voices():
 
 
 def synth_wav(path, text, voice=None):
+    if not path:
+        raise ValueError("synth_wav requires a non-empty output path (audible speaker output is forbidden)")
     aiff = path + ".aiff"
-    cmd = ["/usr/bin/say"]
+    safe_text = f" {text}" if text.startswith("-") else text
+    cmd = ["/usr/bin/say", "-o", aiff]
     if voice:
         cmd += ["-v", voice]
-    cmd += ["-o", aiff, text]
+    cmd.append(safe_text)
+    if "-o" not in cmd:
+        raise RuntimeError("audible /usr/bin/say invocation without -o is forbidden")
     subprocess.run(cmd, check=True)
     subprocess.run(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff, path], check=True)
     os.remove(aiff)

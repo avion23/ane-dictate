@@ -21,6 +21,7 @@ Concise engineering laws for `ane-dictate`. Mechanically enforced DAG, lock-free
 - **Mandatory log-first verification:** Never diagnose live daemon, audio, or IPC bugs by guessing from source alone; inspect real runtime logs first (`ane-dictate doctor --trace`, `/opt/homebrew/var/log/ane-dictate.log`, macOS unified logs via `/usr/bin/log show`) and prove zero errors/drops before and after fixing.
 - **Zero silent fallbacks:** Missing LUTs, manifests, binaries, non-finite (`NaN`/`Inf`) metrics, or invalid group divisibility must fail loudly unless explicitly opted in.
 - **Never weaken tests:** Never relax assertions, widen tolerances, or turn errors/skips into `exit 0` / fake `exit 77` without user approval.
+- **Zero audible MacBook output:** Never invoke `afplay`, `ffplay`, `say` without `-o <file>` / `-v ?`, or any macOS speech/sound playback API during tests, benchmarks, or live-mic checks.
 
 ## Evaluation & Statistical Gating
 - **`LiveStream` threshold gate:** Before changing `word_pause`, `right_horizon`, `fast_horizon`, `fast_confidence`, `active_agreement`, `timed_context`, or `live_tick_ms`, attach `ane-weights eval compare` paired-bootstrap 95% CI on `eval_quality_v1` AND pass `tests/python/test_live_final_word_gate.py`.

@@ -50,7 +50,8 @@ def norm(text: str) -> list[str]:
 def say_pcm(tmp: pathlib.Path, text: str) -> bytes:
     """The speech of 'text' as mono 16 kHz PCM16."""
     aiff, wav = tmp / "_say.aiff", tmp / "_say.wav"
-    subprocess.run(["/usr/bin/say", "-v", "Samantha", "-o", str(aiff), text], check=True)
+    safe_text = f" {text}" if text.startswith("-") else text
+    subprocess.run(["/usr/bin/say", "-v", "Samantha", "-o", str(aiff), safe_text], check=True)
     subprocess.run(
         ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav)], check=True
     )

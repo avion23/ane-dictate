@@ -359,6 +359,20 @@ void rmsnorm_and_rope_vec(const float *src, float *dst, const float *w, const fl
     const float *src_hi = src + half, *w_hi = w + half;
     float *dst_hi = dst + half;
     int j = 0;
+    for (; j + 8 <= half; j += 8) {
+        const float32x4_t x1a = vmulq_f32(vmulq_f32(vld1q_f32(src + j), vinv), vld1q_f32(w + j));
+        const float32x4_t x2a = vmulq_f32(vmulq_f32(vld1q_f32(src_hi + j), vinv), vld1q_f32(w_hi + j));
+        const float32x4_t ca = vld1q_f32(cos_tab + j);
+        const float32x4_t sa = vld1q_f32(sin_tab + j);
+        const float32x4_t x1b = vmulq_f32(vmulq_f32(vld1q_f32(src + j + 4), vinv), vld1q_f32(w + j + 4));
+        const float32x4_t x2b = vmulq_f32(vmulq_f32(vld1q_f32(src_hi + j + 4), vinv), vld1q_f32(w_hi + j + 4));
+        const float32x4_t cb = vld1q_f32(cos_tab + j + 4);
+        const float32x4_t sb = vld1q_f32(sin_tab + j + 4);
+        vst1q_f32(dst + j, vfmsq_f32(vmulq_f32(x1a, ca), x2a, sa));
+        vst1q_f32(dst_hi + j, vfmaq_f32(vmulq_f32(x2a, ca), x1a, sa));
+        vst1q_f32(dst + j + 4, vfmsq_f32(vmulq_f32(x1b, cb), x2b, sb));
+        vst1q_f32(dst_hi + j + 4, vfmaq_f32(vmulq_f32(x2b, cb), x1b, sb));
+    }
     for (; j + 4 <= half; j += 4) {
         const float32x4_t x1 = vmulq_f32(vmulq_f32(vld1q_f32(src + j), vinv), vld1q_f32(w + j));
         const float32x4_t x2 = vmulq_f32(vmulq_f32(vld1q_f32(src_hi + j), vinv), vld1q_f32(w_hi + j));
@@ -621,11 +635,21 @@ inline float32x4_t fast_exp_nonpos_f32x4(float32x4_t x) noexcept {
     }
     float max_v = scores[0];
     int i = 0;
-    if (len >= 4) {
-        float32x4_t vmax = vld1q_f32(scores);
-        for (i = 4; i + 4 <= len; i += 4)
-            vmax = vmaxq_f32(vmax, vld1q_f32(scores + i));
-        max_v = vmaxvq_f32(vmax);
+    if (len >= 8) {
+        float32x4_t vmax0 = vld1q_f32(scores);
+        float32x4_t vmax1 = vld1q_f32(scores + 4);
+        for (i = 8; i + 8 <= len; i += 8) {
+            vmax0 = vmaxq_f32(vmax0, vld1q_f32(scores + i));
+            vmax1 = vmaxq_f32(vmax1, vld1q_f32(scores + i + 4));
+        }
+        if (i + 4 <= len) {
+            vmax0 = vmaxq_f32(vmax0, vld1q_f32(scores + i));
+            i += 4;
+        }
+        max_v = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+    } else if (len >= 4) {
+        max_v = vmaxvq_f32(vld1q_f32(scores));
+        i = 4;
     }
     for (; i < len; ++i) {
         if (std::isnan(scores[i]) || scores[i] > max_v)
@@ -634,10 +658,21 @@ inline float32x4_t fast_exp_nonpos_f32x4(float32x4_t x) noexcept {
     if (!std::isfinite(max_v))
         return false;
 
-    // Single-pass fused shift + inline NEON exp + FP64 partition sum (eliminates vvexpf call + 2 memory passes).
+    // Dual-pipeline fused shift + inline NEON exp + exact sequential FP64 partition sum: overlaps two independent
+    // 7-step Horner FMA chains across NEON SIMD pipes while preserving 0-ULP FP64 accumulation order.
     const float32x4_t vmax_v = vdupq_n_f32(max_v);
     float64x2_t d0 = vdupq_n_f64(0.0), d1 = vdupq_n_f64(0.0);
-    for (i = 0; i + 4 <= len; i += 4) {
+    for (i = 0; i + 8 <= len; i += 8) {
+        const float32x4_t ev0 = fast_exp_nonpos_f32x4(vsubq_f32(vld1q_f32(scores + i), vmax_v));
+        const float32x4_t ev1 = fast_exp_nonpos_f32x4(vsubq_f32(vld1q_f32(scores + i + 4), vmax_v));
+        vst1q_f32(scores + i, ev0);
+        vst1q_f32(scores + i + 4, ev1);
+        d0 = vaddq_f64(d0, vcvt_f64_f32(vget_low_f32(ev0)));
+        d1 = vaddq_f64(d1, vcvt_high_f64_f32(ev0));
+        d0 = vaddq_f64(d0, vcvt_f64_f32(vget_low_f32(ev1)));
+        d1 = vaddq_f64(d1, vcvt_high_f64_f32(ev1));
+    }
+    for (; i + 4 <= len; i += 4) {
         const float32x4_t ev = fast_exp_nonpos_f32x4(vsubq_f32(vld1q_f32(scores + i), vmax_v));
         vst1q_f32(scores + i, ev);
         d0 = vaddq_f64(d0, vcvt_f64_f32(vget_low_f32(ev)));
@@ -655,7 +690,11 @@ inline float32x4_t fast_exp_nonpos_f32x4(float32x4_t x) noexcept {
 
     const float inv = float(1.0 / sum);
     const float32x4_t vinv = vdupq_n_f32(inv);
-    for (i = 0; i + 4 <= len; i += 4)
+    for (i = 0; i + 8 <= len; i += 8) {
+        vst1q_f32(scores + i, vmulq_f32(vld1q_f32(scores + i), vinv));
+        vst1q_f32(scores + i + 4, vmulq_f32(vld1q_f32(scores + i + 4), vinv));
+    }
+    for (; i + 4 <= len; i += 4)
         vst1q_f32(scores + i, vmulq_f32(vld1q_f32(scores + i), vinv));
     for (; i < len; ++i)
         scores[i] *= inv;
@@ -3364,9 +3403,10 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
         return {};
     }
     const Language eff_lang = resolve_language(language);
-    // LiveStream::conditioned_window tapers at most the trailing 25 ms right_fade (400 samples)
-    // of the previous active window (eff_n) before appending 240 ms of exact-zero landing pad.
-    constexpr size_t kConditionedTailSlack = 640;
+    // LiveStream::conditioned_window tapers the trailing 25 ms right_fade (400 samples) while the STFT
+    // 400-sample Hann window + 160-sample hop spans an additional 560 samples; 960 samples (60 ms) preserves
+    // self-speculative prefix drafts across frame-boundary right-fade shifts with 0-ULP greedy verification.
+    constexpr size_t kConditionedTailSlack = 960;
     const size_t prefix_same = mel_scratch_.last_prefix_same;
     const bool use_draft = !draft_cache_.token_ids.empty() && draft_cache_.language == eff_lang &&
                            draft_cache_.clean_mode == clean_mode_ && prefix_same >= size_t(2 * hop) &&

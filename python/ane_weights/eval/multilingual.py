@@ -239,10 +239,9 @@ def select_voices_by_language(
 
 def probe_say_voices(languages: Sequence[str] = TARGET_LANGUAGES) -> dict[str, str | None]:
     """Probes ``/usr/bin/say -v '?'`` and returns ``{lang: voice_or_None}``."""
-    say_bin = Path(SAY_BIN)
-    if not say_bin.is_file():
+    if not Path(SAY_BIN).is_file():
         return {lang: None for lang in languages}
-    proc = subprocess.run([str(say_bin), "-v", "?"], capture_output=True, text=True, check=False)
+    proc = subprocess.run([SAY_BIN, "-v", "?"], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         return {lang: None for lang in languages}
     return select_voices_by_language(parse_say_voice_table(proc.stdout), languages=languages)

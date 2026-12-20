@@ -2101,6 +2101,71 @@ def test_coding_rules_detectors() -> None:
     )
     assert not _find_silent_broad_excepts(clean_py_exc, "ok.py")
 
+    # 16. Silent host execution detector (zero afplay/ffplay/speaker APIs or say without -o / -v ?)
+    for bad_py_audio in (
+        'import subprocess\nsubprocess.run(["afplay", "sample.wav"])\n',
+        'import subprocess\nsubprocess.run(["/usr/bin/afplay", "sample.wav"])\n',
+        'import subprocess\nsubprocess.run(["ffplay", "-nodisp", "sample.wav"])\n',
+        'import subprocess\nsubprocess.run(["/usr/bin/say", "hello world"])\n',
+        'import subprocess\nsubprocess.run([SAY_BIN, "-v", "Samantha", "hello world"])\n',
+        'import subprocess\ncmd = ["/usr/bin/say", "hello"]\nsubprocess.run(cmd)\n',
+        'import subprocess\nsubprocess.run(["say", "hello"])\n',
+        'import os\nos.system("afplay sample.wav")\n',
+        'import os\nos.system("/usr/bin/say hello")\n',
+        's = AVSpeechSynthesizer()\n',
+        'NSBeep()\n',
+    ):
+        assert _find_audible_speaker_violations(bad_py_audio, "bad_audio.py", kind="python"), (
+            f"missed Python audible speaker violation: {bad_py_audio}"
+        )
+    clean_py_audio = (
+        'import subprocess\n'
+        'from pathlib import Path\n'
+        'SAY_BIN = "/usr/bin/say"\n'
+        'if Path(SAY_BIN).is_file():\n'
+        '    subprocess.run([SAY_BIN, "-v", "?"], check=False)\n'
+        '    cmd = [SAY_BIN, "-o", "out.wav", "--data-format=LEI16@16000"]\n'
+        '    subprocess.run(cmd, check=True)\n'
+        '    subprocess.run(["/usr/bin/say", "-v", "Daniel", "-o", "out.aiff", "hello"], check=True)\n'
+    )
+    assert not _find_audible_speaker_violations(clean_py_audio, "ok_audio.py", kind="python"), (
+        _find_audible_speaker_violations(clean_py_audio, "ok_audio.py", kind="python")
+    )
+
+    for bad_sh_audio in (
+        "#!/usr/bin/env bash\nset -euo pipefail\nafplay tests/fixtures/sample_en.wav\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\n/usr/bin/say 'hello from macbook'\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\nsay -v Samantha 'hello'\n",
+    ):
+        assert _find_audible_speaker_violations(bad_sh_audio, "scripts/bad.sh", kind="shell"), (
+            f"missed shell audible speaker violation: {bad_sh_audio}"
+        )
+    clean_sh_audio = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "# Never run afplay or say without -o\n"
+        "/usr/bin/say -v '?' >/dev/null\n"
+        "/usr/bin/say -o /tmp/ane-$$.aiff 'offline only'\n"
+    )
+    assert not _find_audible_speaker_violations(clean_sh_audio, "scripts/ok.sh", kind="shell"), (
+        _find_audible_speaker_violations(clean_sh_audio, "scripts/ok.sh", kind="shell")
+    )
+
+    for bad_cpp_audio in (
+        'void f() { NSBeep(); }\n',
+        'void f() { id s = [[NSSpeechSynthesizer alloc] init]; (void)s; }\n',
+        'void f() { AudioServicesPlaySystemSound(1000); }\n',
+        'void f() { system("afplay sample.wav"); }\n',
+    ):
+        assert _find_audible_speaker_violations(bad_cpp_audio, "src/bad.mm", kind="cpp"), (
+            f"missed C++/ObjC++ audible speaker violation: {bad_cpp_audio}"
+        )
+    clean_cpp_audio = (
+        '// Never call NSBeep() or afplay\n'
+        'void f() { int say_count = 0; (void)say_count; }\n'
+    )
+    assert not _find_audible_speaker_violations(clean_cpp_audio, "src/ok.mm", kind="cpp")
+
 
 def test_zero_mutexes_or_blocking_primitives_in_src_tools_and_tests() -> None:
     violations: list[str] = []
@@ -2687,6 +2752,175 @@ def test_asr_coreml_uses_iosurface_backed_strided_mlmultiarray() -> None:
             rel = path.relative_to(REPO_ROOT).as_posix()
             violations.extend(_find_non_iosurface_mlmultiarray_allocs(_CACHE.raw(path), rel))
     assert not violations, "Non-IOSurface MLMultiArray allocation in src/asr/:\n" + "\n".join(violations)
+
+
+_FORBIDDEN_SPEAKER_APIS = frozenset({
+    "NSSpeechSynthesizer",
+    "AVSpeechSynthesizer",
+    "NSSound",
+    "NSBeep",
+    "AudioServicesPlaySystemSound",
+    "AudioServicesPlayAlertSound",
+})
+_FORBIDDEN_CPP_SPEAKER_RE = re.compile(
+    r"\b(?:"
+    r"NSSpeechSynthesizer|AVSpeechSynthesizer|NSSound|NSBeep|"
+    r"AudioServicesPlaySystemSound|AudioServicesPlayAlertSound"
+    r")\b"
+    r'|"(?:[^"\\]*/)?(?:afplay|ffplay)(?:\s|")'
+    r'|"/usr/bin/say(?:\s|")'
+)
+_SHELL_UNQUOTED_COMMENT_RE = re.compile(r"""'(?:\\.|[^'])*'|"(?:\\.|[^"\\])*"|(#[^\n]*)""")
+_SHELL_BANNED_PLAYER_RE = re.compile(r"(?:^|[\s;|&()])(?:/usr/bin/)?(?:afplay|ffplay)\b")
+_SHELL_SAY_CMD_RE = re.compile(r"(?:^|[\s;|&()])(?:/usr/bin/)?say\b([^;&|\n]*)")
+_PY_BANNED_PLAYER_STR_RE = re.compile(r"(?:^|[\s/])(?:afplay|ffplay)(?:$|[\s\"'])")
+_PY_SHELL_SAY_STR_RE = re.compile(r"(?:^|[\s;|&()])(?:/usr/bin/)?say\b")
+
+
+def _strip_unquoted_shell_comment(line: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        return "" if m.group(1) is not None else m.group(0)
+
+    return _SHELL_UNQUOTED_COMMENT_RE.sub(_repl, line)
+
+
+def _is_py_say_prog(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name) and node.id == "SAY_BIN":
+        return True
+    if isinstance(node, ast.Attribute) and node.attr == "SAY_BIN":
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        val = node.value.strip()
+        return val in ("say", "/usr/bin/say")
+    return False
+
+
+def _is_py_banned_player_prog(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        val = node.value.strip()
+        return val in ("afplay", "/usr/bin/afplay", "ffplay", "/opt/homebrew/bin/ffplay")
+    return False
+
+
+def _say_seq_is_silent(elts: list[ast.AST]) -> bool:
+    str_args = [
+        e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None
+        for e in elts[1:]
+    ]
+    for idx, val in enumerate(str_args):
+        if val in ("-o", "--output-file") and idx + 1 < len(str_args):
+            return True
+        if isinstance(val, str) and (val.startswith("-o=") or val.startswith("--output-file=")):
+            return True
+        if val == "-v" and idx + 1 < len(str_args) and str_args[idx + 1] == "?":
+            return True
+    return False
+
+
+def _find_audible_speaker_violations(source: str, relpath: str, *, kind: str) -> list[str]:
+    """Forbid audible MacBook speaker playback (afplay, ffplay, speaker APIs, or say without -o / -v ?)."""
+    violations: list[str] = []
+    if kind == "cpp":
+        no_comments = _strip_cpp_comments(source)
+        for m in _FORBIDDEN_CPP_SPEAKER_RE.finditer(no_comments):
+            lineno = no_comments.count("\n", 0, m.start()) + 1
+            violations.append(f"{relpath}:{lineno}: forbidden audible host speaker API/command {m.group(0)!r}")
+        return violations
+
+    if kind == "shell":
+        for lineno, line in enumerate(source.splitlines(), start=1):
+            active = _strip_unquoted_shell_comment(line)
+            if _SHELL_BANNED_PLAYER_RE.search(active):
+                violations.append(f"{relpath}:{lineno}: forbidden audible speaker player (afplay/ffplay)")
+            for m in _SHELL_SAY_CMD_RE.finditer(active):
+                tail = m.group(1)
+                has_out = bool(re.search(r"(?:^|\s)(?:-o|--output-file)(?:\s|=)", tail))
+                has_voice_query = bool(re.search(r"(?:^|\s)-v\s*(?:\?|'\?'|\"\?\")(?:\s|$)", tail))
+                if not (has_out or has_voice_query):
+                    violations.append(
+                        f"{relpath}:{lineno}: forbidden audible say without -o <file> or -v ?"
+                    )
+        return violations
+
+    tree = ast.parse(source, filename=relpath)
+    iter_seq_ids = {
+        id(n.iter)
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension))
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_SPEAKER_APIS:
+            violations.append(f"{relpath}:{node.lineno}: forbidden audible speaker API '{node.id}'")
+        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_SPEAKER_APIS:
+            violations.append(f"{relpath}:{node.lineno}: forbidden audible speaker API '{node.attr}'")
+        elif isinstance(node, (ast.List, ast.Tuple)) and node.elts and id(node) not in iter_seq_ids:
+            first = node.elts[0]
+            if _is_py_banned_player_prog(first):
+                violations.append(
+                    f"{relpath}:{node.lineno}: forbidden audible speaker player in command sequence"
+                )
+            elif _is_py_say_prog(first) and not _say_seq_is_silent(node.elts):
+                violations.append(
+                    f"{relpath}:{node.lineno}: /usr/bin/say command list must include -o <path> or -v ? "
+                    "in its initial literal so speaker playback is impossible"
+                )
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if fn_name in {
+                "run",
+                "Popen",
+                "call",
+                "check_call",
+                "check_output",
+                "system",
+                "popen",
+                "create_subprocess_exec",
+                "create_subprocess_shell",
+                "which",
+            }:
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        s = arg.value
+                        if _PY_BANNED_PLAYER_STR_RE.search(s):
+                            violations.append(
+                                f"{relpath}:{node.lineno}: forbidden audible speaker player {s!r} in {fn_name}()"
+                            )
+                        elif (
+                            fn_name in {"system", "popen", "create_subprocess_shell"}
+                            and _PY_SHELL_SAY_STR_RE.search(s)
+                        ):
+                            violations.append(
+                                f"{relpath}:{node.lineno}: forbidden shell say invocation {s!r} in {fn_name}()"
+                            )
+                        elif fn_name == "create_subprocess_exec" and s.strip() in ("say", "/usr/bin/say"):
+                            if not _say_seq_is_silent(node.args):
+                                violations.append(
+                                    f"{relpath}:{node.lineno}: create_subprocess_exec(say) missing -o or -v ?"
+                                )
+    return violations
+
+
+def test_zero_audible_macbook_speaker_output() -> None:
+    """Enforces Rule 6.4: zero afplay/ffplay/speaker APIs and zero say calls without -o or -v ? across repo."""
+    self_resolved = Path(__file__).resolve()
+    violations: list[str] = []
+    for root in (SRC_ROOT, TOOLS_ROOT, TESTS_ROOT):
+        for path in _iter_cpp_files(root):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(_find_audible_speaker_violations(_CACHE.raw(path), rel, kind="cpp"))
+    for root in (EXPORT_ROOT, PYTHON_ROOT / "ane_weights", TESTS_ROOT, BENCH_ROOT, SCRIPTS_ROOT):
+        if not root.is_dir():
+            continue
+        for path in _iter_py_files(root):
+            if path.resolve() == self_resolved:
+                continue
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(_find_audible_speaker_violations(_CACHE.raw(path), rel, kind="python"))
+    for path in _iter_shell_scripts():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        violations.extend(_find_audible_speaker_violations(_CACHE.raw(path), rel, kind="shell"))
+    assert not violations, "Rule 6.4 Silent Host Execution violated:\n" + "\n".join(violations)
 
 
 def _discover_module_tests() -> list[object]:

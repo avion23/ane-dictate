@@ -627,8 +627,11 @@ void bind_stage_io(CohereStageUnit &u, CohereBucketChain &chain, size_t k) {
     NSMutableDictionary<NSString *, id> *feat_dict = [NSMutableDictionary dictionaryWithCapacity:3];
     feat_dict[@"x"] = chain.io_bufs[k % 2].array;
     feat_dict[@"valid_mask"] = chain.in_valid.array;
-    if (u.has_attn_mask)
+    if (u.has_attn_mask) {
+        if (!chain.in_attn.array)
+            chain.in_attn = coreml::make_fp16_array(1, chain.cap, kTag);
         feat_dict[@"attn_mask"] = chain.in_attn.array;
+    }
     NSError *err = nil;
     u.inputs = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feat_dict error:&err];
     if (!u.inputs)
@@ -656,7 +659,10 @@ void alloc_chain_backing(CohereBucketChain &chain) {
     chain.io_bufs[0] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
     chain.io_bufs[1] = coreml::make_fp16_array(chain.enc_hidden, chain.cap, kTag);
     chain.in_valid = coreml::make_fp16_array(1, chain.cap, kTag);
-    chain.in_attn = coreml::make_fp16_array(1, chain.cap, kTag);
+    if (chain.any_attn_mask)
+        chain.in_attn = coreml::make_fp16_array(1, chain.cap, kTag);
+    else
+        chain.in_attn = {};
     chain.last_mask_t = -1;
     chain.last_x_valid_t = 0;
 }
@@ -914,8 +920,10 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     chain.cap = cap;
     chain.enc_hidden = enc_hidden;
     const size_t k_cnt = stage_paths.size();
-    alloc_chain_backing(chain);
     chain.stages.resize(k_cnt);
+    // For parallel warm E5 loads, overlap IOSurface backing allocation concurrently with LPT MLModel stage loads
+    // on the calling thread instead of serializing 3-4 IOSurface kernel allocations on the critical path ahead of aned.
+    bool deferred_backing_alloc = false;
 
     size_t max_parallel_stages = allow_parallel_warm ? k_cnt : 1;
 #if TARGET_OS_IPHONE
@@ -943,6 +951,11 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     (void)min_coherent_entries;
 #endif
 
+    if (k_cnt == 1 || max_parallel_stages <= 1) {
+        alloc_chain_backing(chain);
+    } else {
+        deferred_backing_alloc = true;
+    }
     bool seq_purged_e5 = false;
     if (k_cnt == 1 || max_parallel_stages <= 1) {
         (void)load_stages_sequential(stage_paths, chain, function_name, e5_warm, /*allow_self_heal=*/true,
@@ -993,7 +1006,20 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
               kColdCompileThresholdMs,
               function_name};
 
-        // Longest-Processing-Time-First (LPT) dispatch: s2 (~480 ms) starts first, then s1 (~395 ms), then s0 (~100 ms).
+        // Longest-Processing-Time-First (LPT) dispatch: slot 0 allocates IOSurface backings in parallel with s2..s0 loads.
+        CohereBucketChain *chain_ptr = deferred_backing_alloc ? &chain : nullptr;
+        std::exception_ptr backing_err;
+        dispatch_group_t io_grp = dispatch_group_create();
+        if (chain_ptr) {
+            std::exception_ptr *berr_ptr = &backing_err;
+            dispatch_group_async(io_grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                try {
+                    alloc_chain_backing(*chain_ptr);
+                } catch (...) {
+                    *berr_ptr = std::current_exception();
+                }
+            });
+        }
         dispatch_apply_f(k_cnt, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
                          [](void *raw, size_t) {
                              auto &c = *static_cast<StageLoadCtx *>(raw);
@@ -1022,7 +1048,9 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
                              }
                          });
 
-        std::exception_ptr first_err;
+        dispatch_group_wait(io_grp, DISPATCH_TIME_FOREVER);
+        std::exception_ptr first_err = backing_err;
+        if (!first_err)
         for (const auto &err : stage_errors) {
             if (err) {
                 first_err = err;

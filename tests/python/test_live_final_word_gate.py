@@ -117,7 +117,8 @@ def write_short_say_room_noise_wav(
         return None
     aiff = dst.with_suffix(".aiff")
     raw_wav = dst.with_suffix(".raw.wav")
-    subprocess.run(["/usr/bin/say", "-v", voice, "-o", str(aiff), phrase], check=True)
+    safe_phrase = f" {phrase}" if phrase.startswith("-") else phrase
+    subprocess.run(["/usr/bin/say", "-v", voice, "-o", str(aiff), safe_phrase], check=True)
     subprocess.run(
         ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(raw_wav)],
         check=True,

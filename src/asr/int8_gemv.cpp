@@ -1315,10 +1315,24 @@ void dot_rows2_q4_b64(const uint8_t *__restrict__ w, const float16_t *__restrict
         const int32x2_t adj = vsub_s32(sum2, vdup_n_s32(x_bias8[b]));
         acc = vfma_f32(acc, vcvt_f32_s32(adj), vmul_n_f32(sw_f, x_scales[b]));
     };
+    alignas(16) float16x4_t sw_pairs[4];
+    const size_t nb8 = nb & ~size_t(7u);
     size_t c = 0, b = 0;
-    for (; c + 128 <= cols; c += 128, b += 2) {
-        step64(c, b, float32x2_t{float(sw0[b]), float(sw1[b])});
-        step64(c + 64, b + 1, float32x2_t{float(sw0[b + 1]), float(sw1[b + 1])});
+    for (; b < nb8; c += 128, b += 2) {
+        const size_t k2 = (b & 7u) >> 1;
+        if (k2 == 0u) {
+            const float16x8_t h0 = vld1q_f16(sw0 + b);
+            const float16x8_t h1 = vld1q_f16(sw1 + b);
+            const float16x8_t z0 = vzip1q_f16(h0, h1);
+            const float16x8_t z1 = vzip2q_f16(h0, h1);
+            sw_pairs[0] = vget_low_f16(z0);
+            sw_pairs[1] = vget_high_f16(z0);
+            sw_pairs[2] = vget_low_f16(z1);
+            sw_pairs[3] = vget_high_f16(z1);
+        }
+        const float32x4_t sw4 = vcvt_f32_f16(sw_pairs[k2]);
+        step64(c, b, vget_low_f32(sw4));
+        step64(c + 64, b + 1, vget_high_f32(sw4));
     }
     for (; c < cols; c += q4_block_size, ++b)
         step64(c, b, float32x2_t{float(sw0[b]), float(sw1[b])});
@@ -1532,12 +1546,12 @@ __attribute__((noinline)) void dot_tile_1xT_q4_b64(const uint8_t *__restrict__ w
 
 template <bool HasBias>
 void run_rows_q4_b64(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, float *y,
-                     size_t r_start, size_t r_end) {
+                     size_t r_start, size_t r_end, bool single_lane = false) {
     const float *bias = HasBias ? m.bias : nullptr;
     const size_t stride = m.cols >> 1;
     const size_t nb = m.cols / q4_block_size;
     size_t r = r_start;
-    if (m.cols >= 1024) {
+    if (!single_lane && m.cols >= 1024) {
         for (; r + 2 <= r_end; r += 2)
             dot_rows2_q4_b64<HasBias>(m.w + r * stride, m.scale + r * nb, HasBias ? bias + r : nullptr, x, x_scales,
                                       x_bias8, m.cols, y + r);
@@ -1822,9 +1836,9 @@ void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, const
     const size_t eff = std::min(allowed, (m.rows + chunk - 1) / chunk);
     if (eff <= 1) {
         if (!m.bias)
-            run_rows_q4_b64<false>(m, x, x_scales, xb_ptr, y, 0, m.rows);
+            run_rows_q4_b64<false>(m, x, x_scales, xb_ptr, y, 0, m.rows, /*single_lane=*/true);
         else
-            run_rows_q4_b64<true>(m, x, x_scales, xb_ptr, y, 0, m.rows);
+            run_rows_q4_b64<true>(m, x, x_scales, xb_ptr, y, 0, m.rows, /*single_lane=*/true);
         return;
     }
     JobQ4B64 job(m, x, x_scales, xb_ptr, y, chunk, static_split);
