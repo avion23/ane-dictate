@@ -35,7 +35,6 @@ from types import ModuleType
 from typing import Any, BinaryIO
 
 import numpy as np
-from safetensors import safe_open
 
 from ane_weights.cohere.baseline import inspect_cohere_checkpoint
 from ane_weights.cohere.hf_bundle import (
@@ -335,12 +334,11 @@ class _RssStageTracker:
 
 
 class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
-    """Lazy, zero-cache single-tensor `Mapping[str, np.ndarray]` over a safetensors checkpoint.
+    """Zero-mmap, reusable-buffer single-tensor `Mapping[str, np.ndarray]` over a safetensors checkpoint.
 
-    Reads only header metadata on open; each ``weights[key]`` materializes a single FP32 tensor (via
-    ``safetensors.safe_open`` for native NumPy dtypes and bounded byte-slice seeks for BF16) and drops it
-    as soon as the caller releases the reference, bounding Step 2 RAM to O(largest single op) (~40-64 MiB)
-    instead of loading an entire 2.0B checkpoint (~8-12 GiB in FP32).
+    Reads only header metadata on open; each ``weights[key]`` fills one reusable scratch ``bytearray`` via
+    ``readinto`` (avoiding both 4+ GiB ``mmap`` page-table ``ru_maxrss`` growth on macOS and 3.9 GiB of per-tensor
+    ``bytes`` allocations), bounding Step 2 peak RSS to O(largest single op) (~40-64 MiB).
     """
 
     def __init__(self, path: Path) -> None:
@@ -360,21 +358,18 @@ class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
             if s < 0 or e < s or data_offset + e > file_size:
                 raise ValueError(f"{self._path}: invalid data_offsets [{s}, {e}] for tensor {key}")
             self._entries[key] = (dtype, shape, s, e)
-        self._safe_handle: Any = None
         self._raw_file: BinaryIO | None = None
+        self._buf = bytearray()
 
     def __enter__(self) -> _StreamingSafetensorsF32:
-        self._safe_handle = safe_open(str(self._path), framework="numpy")
         self._raw_file = self._path.open("rb")
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        self._buf = bytearray()
         if self._raw_file is not None:
             self._raw_file.close()
             self._raw_file = None
-        if self._safe_handle is not None:
-            self._safe_handle.__exit__(None, None, None)
-            self._safe_handle = None
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -386,21 +381,18 @@ class _StreamingSafetensorsF32(Mapping[str, np.ndarray]):
         return key in self._entries
 
     def __getitem__(self, key: str) -> np.ndarray:
-        if self._safe_handle is None or self._raw_file is None:
+        if self._raw_file is None:
             raise RuntimeError("_StreamingSafetensorsF32 must be entered as a context manager before reading tensors")
         dtype, shape, s, e = self._entries[key]
-        if dtype == "BF16":
-            self._raw_file.seek(self._data_offset + s)
-            raw = self._raw_file.read(e - s)
-            if len(raw) != e - s:
-                raise ValueError(f"{self._path}: short read for BF16 tensor {key}")
-            return decode_safetensors_f32_bytes(raw, dtype, shape, key=key)
-        if dtype in ("F16", "F32"):
-            arr = np.asarray(self._safe_handle.get_tensor(key), dtype=np.float32)
-            if not np.all(np.isfinite(arr)):
-                raise ValueError(f"Non-finite values in checkpoint tensor {key}")
-            return arr
-        raise ValueError(f"Unsupported dtype {dtype} for tensor {key}")
+        n_bytes = e - s
+        if len(self._buf) < n_bytes:
+            self._buf = bytearray(n_bytes)
+        self._raw_file.seek(self._data_offset + s)
+        with memoryview(self._buf)[:n_bytes] as slice_mv:
+            got = self._raw_file.readinto(slice_mv)
+            if got != n_bytes:
+                raise ValueError(f"{self._path}: short read ({got}/{n_bytes} B) for tensor {key}")
+            return decode_safetensors_f32_bytes(slice_mv, dtype, shape, key=key)
 
 
 def _config_from_cohere_vocab(vocab: Mapping[str, Any]) -> CohereConfig:

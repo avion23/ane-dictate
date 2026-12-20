@@ -672,51 +672,117 @@ def batched_greedy_d2_kmeans_1d_fp16(
     else:
         rw = None
 
-    use_f32_sort = raw_arr.dtype in (np.float16, np.float32)
-    v_work = raw_arr.astype(np.float32, copy=False) if use_f32_sort else raw_arr.astype(np.float64, copy=False)
-    v_flat = np.clip(v_work, -FP16_MAX, FP16_MAX).reshape(n_groups, n_rows * n_cols)
-    del v_work
-    m_elems = v_flat.shape[1]
-    order = np.argsort(v_flat, axis=1, kind="quicksort")
-    vs = np.take_along_axis(v_flat, order, axis=1)
-    del v_flat
-    if rw is None:
-        col_idx = (order & (n_cols - 1)) if (n_cols & (n_cols - 1)) == 0 else (order % n_cols)
-        ws = np.maximum(cw[col_idx], 1e-30)
-        del col_idx
-    else:
-        w_flat = (rw[:, :, None] * cw[None, None, :]).reshape(n_groups, n_rows * n_cols)
-        ws = np.maximum(np.take_along_axis(w_flat, order, axis=1), 1e-30)
-        del w_flat
-    del order
-
+    m_elems = n_rows * n_cols
     tail_k = 32
     mid_bins = 256
     max_bins = 2 * tail_k + mid_bins  # 320 <= 512
-    if m_elems <= max_bins:
-        b_v = vs.astype(np.float64, copy=False)
-        b_w = ws
-        b_wv = b_w * b_v
-    else:
-        mid_len = m_elems - 2 * tail_k
-        edges = np.linspace(0, mid_len, mid_bins + 1, dtype=np.int64)
-        v_mid = vs[:, tail_k:-tail_k]
-        w_mid = ws[:, tail_k:-tail_k]
-        w_red = np.add.reduceat(w_mid, edges[:-1], axis=1)
-        wv_red = np.add.reduceat(w_mid * v_mid, edges[:-1], axis=1)
-        v_red = wv_red / np.maximum(w_red, 1e-300)
-        # Clamp each reduced bin mean to its exact sorted bin interval [lo, hi] so float64 rounding never creates
-        # -1 ULP inversions in b_v across constant plateaus (required for exact np.searchsorted).
-        v_lo_bin = v_mid[:, edges[:-1]].astype(np.float64, copy=False)
-        v_hi_bin = v_mid[:, edges[1:] - 1].astype(np.float64, copy=False)
-        v_red = np.clip(v_red, v_lo_bin, v_hi_bin)
-        v_lo = vs[:, :tail_k].astype(np.float64, copy=False)
-        v_hi = vs[:, -tail_k:].astype(np.float64, copy=False)
-        b_v = np.concatenate([v_lo, v_red, v_hi], axis=1)
-        b_w = np.concatenate([ws[:, :tail_k], w_red, ws[:, -tail_k:]], axis=1)
-        b_wv = np.concatenate([ws[:, :tail_k] * v_lo, wv_red, ws[:, -tail_k:] * v_hi], axis=1)
+    b_len = m_elems if m_elems <= max_bins else max_bins
+    b_v = np.empty((n_groups, b_len), dtype=np.float64)
+    b_w = np.empty((n_groups, b_len), dtype=np.float64)
+    b_wv = np.empty((n_groups, b_len), dtype=np.float64)
 
-    b_len = b_v.shape[1]
+    uniform_weights = rw is None and float(np.min(cw)) == float(np.max(cw))
+    edges = np.linspace(0, m_elems - 2 * tail_k, mid_bins + 1, dtype=np.int64) if m_elems > max_bins else None
+    unif_w_val = max(float(cw[0]), 1e-30) if uniform_weights else 1.0
+    unif_w_red = (
+        (np.diff(edges).astype(np.float64) * unif_w_val)[None, :]
+        if (uniform_weights and edges is not None)
+        else None
+    )
+    use_u64_key_sort = (not uniform_weights) and m_elems <= np.iinfo(np.uint32).max
+    idx_u64 = np.arange(m_elems, dtype=np.uint64)[None, :] if use_u64_key_sort else None
+    pow2_cols = (n_cols & (n_cols - 1)) == 0
+    tile_g = max(1, min(n_groups, max(1, (4 * 1024 * 1024) // max(1, m_elems * 8)) * 8))
+
+    for g0 in range(0, n_groups, tile_g):
+        g1 = min(n_groups, g0 + tile_g)
+        tg = g1 - g0
+        if uniform_weights:
+            vs_t = np.clip(raw_arr[g0:g1], -FP16_MAX, FP16_MAX).astype(np.float32, copy=True).reshape(tg, m_elems)
+            vs_t.sort(axis=1)
+            if m_elems <= max_bins:
+                v64 = vs_t.astype(np.float64)
+                b_v[g0:g1] = v64
+                b_w[g0:g1] = unif_w_val
+                b_wv[g0:g1] = v64 * unif_w_val
+            else:
+                assert edges is not None and unif_w_red is not None
+                v_mid = vs_t[:, tail_k:-tail_k].astype(np.float64)
+                wv_red = np.add.reduceat(v_mid, edges[:-1], axis=1) * unif_w_val
+                v_red = np.clip(
+                    wv_red / np.maximum(unif_w_red, 1e-300), v_mid[:, edges[:-1]], v_mid[:, edges[1:] - 1]
+                )
+                v_lo = vs_t[:, :tail_k].astype(np.float64)
+                v_hi = vs_t[:, -tail_k:].astype(np.float64)
+                b_v[g0:g1, :tail_k] = v_lo
+                b_v[g0:g1, tail_k:-tail_k] = v_red
+                b_v[g0:g1, -tail_k:] = v_hi
+                b_w[g0:g1, :tail_k] = unif_w_val
+                b_w[g0:g1, tail_k:-tail_k] = unif_w_red
+                b_w[g0:g1, -tail_k:] = unif_w_val
+                b_wv[g0:g1, :tail_k] = v_lo * unif_w_val
+                b_wv[g0:g1, tail_k:-tail_k] = wv_red
+                b_wv[g0:g1, -tail_k:] = v_hi * unif_w_val
+            continue
+
+        if use_u64_key_sort:
+            assert idx_u64 is not None
+            vt = np.clip(raw_arr[g0:g1], -FP16_MAX, FP16_MAX).astype(np.float32, copy=True).reshape(tg, m_elems)
+            u32 = vt.view(np.uint32)
+            u32[u32 == np.uint32(0x80000000)] = np.uint32(0)
+            sgn = u32 >> np.uint32(31)
+            u32 ^= (-sgn.astype(np.int32)).view(np.uint32) | np.uint32(0x80000000)
+            pk = (u32.astype(np.uint64) << np.uint64(32)) | idx_u64
+            del vt, u32, sgn
+            pk.sort(axis=1)
+            ks = (pk >> np.uint64(32)).astype(np.uint32)
+            isgn = (ks >> np.uint32(31)) ^ np.uint32(1)
+            ks ^= (-isgn.astype(np.int32)).view(np.uint32) | np.uint32(0x80000000)
+            vs_f = ks.view(np.float32)
+            ord_i = (pk & np.uint64(0xFFFFFFFF)).astype(np.intp)
+            del pk, isgn
+        else:
+            vf = np.clip(raw_arr[g0:g1].astype(np.float64, copy=False), -FP16_MAX, FP16_MAX).reshape(tg, m_elems)
+            ord_i = np.argsort(vf, axis=1, kind="quicksort")
+            vs_f = np.take_along_axis(vf, ord_i, axis=1)
+
+        if rw is None:
+            col_idx = (ord_i & (n_cols - 1)) if pow2_cols else (ord_i % n_cols)
+            ws_t = np.maximum(cw[col_idx], 1e-30)
+            del col_idx
+        else:
+            wf_1d = (rw[g0:g1, :, None] * cw[None, None, :]).ravel()
+            roff = (np.arange(tg, dtype=np.intp) * m_elems)[:, None]
+            ws_t = np.maximum(wf_1d[roff + ord_i], 1e-30)
+            del wf_1d
+        del ord_i
+
+        if m_elems <= max_bins:
+            v64 = vs_f.astype(np.float64, copy=False)
+            b_v[g0:g1] = v64
+            b_w[g0:g1] = ws_t
+            b_wv[g0:g1] = ws_t * v64
+        else:
+            assert edges is not None
+            v_mid = vs_f[:, tail_k:-tail_k].astype(np.float64, copy=False)
+            w_mid = ws_t[:, tail_k:-tail_k]
+            w_red = np.add.reduceat(w_mid, edges[:-1], axis=1)
+            wv_red = np.add.reduceat(w_mid * v_mid, edges[:-1], axis=1)
+            # Clamp each reduced bin mean to its exact sorted bin interval [lo, hi] so float64 rounding never creates
+            # -1 ULP inversions in b_v across constant plateaus (required for exact np.searchsorted).
+            v_red = np.clip(wv_red / np.maximum(w_red, 1e-300), v_mid[:, edges[:-1]], v_mid[:, edges[1:] - 1])
+            v_lo = vs_f[:, :tail_k].astype(np.float64, copy=False)
+            v_hi = vs_f[:, -tail_k:].astype(np.float64, copy=False)
+            b_v[g0:g1, :tail_k] = v_lo
+            b_v[g0:g1, tail_k:-tail_k] = v_red
+            b_v[g0:g1, -tail_k:] = v_hi
+            b_w[g0:g1, :tail_k] = ws_t[:, :tail_k]
+            b_w[g0:g1, tail_k:-tail_k] = w_red
+            b_w[g0:g1, -tail_k:] = ws_t[:, -tail_k:]
+            b_wv[g0:g1, :tail_k] = ws_t[:, :tail_k] * v_lo
+            b_wv[g0:g1, tail_k:-tail_k] = wv_red
+            b_wv[g0:g1, -tail_k:] = ws_t[:, -tail_k:] * v_hi
+
     p0 = np.concatenate([np.zeros((n_groups, 1), dtype=np.float64), np.cumsum(b_w, axis=1)], axis=1)
     p1 = np.concatenate([np.zeros((n_groups, 1), dtype=np.float64), np.cumsum(b_wv, axis=1)], axis=1)
     g_idx = np.arange(n_groups)[:, None]
@@ -725,12 +791,14 @@ def batched_greedy_d2_kmeans_1d_fp16(
     # 1. Exact O(G * K * B log B) 1D Voronoi-interval prefix-sum Greedy-D2 facility-location seeding
     cents = p1[:, -1:] / np.maximum(p0[:, -1:], 1e-300)
     j = (b_v >= cents).astype(np.intp)  # [G, B] in 0..r; updated incrementally in O(G * B) per centroid
-    neg_inf = np.full((n_groups, 1), -np.inf, dtype=np.float64)
-    pos_inf = np.full((n_groups, 1), np.inf, dtype=np.float64)
+    c_pad_buf = np.empty((n_groups, n_centroids + 2), dtype=np.float64)
+    c_pad_buf[:, 0] = -np.inf
     zeros_col = np.zeros((n_groups, 1), dtype=np.intp)
     full_col = np.full((n_groups, 1), b_len, dtype=np.intp)
     for r in range(1, n_centroids):
-        c_pad = np.concatenate([neg_inf, cents, pos_inf], axis=1)  # [G, r + 2]
+        c_pad_buf[:, 1 : r + 1] = cents
+        c_pad_buf[:, r + 1] = np.inf
+        c_pad = c_pad_buf[:, : r + 2]
         has_l = j > 0
         has_r = j < r
         safe_cl = np.where(has_l, c_pad[g_idx, j], b_v)
@@ -1321,152 +1389,122 @@ def gptq_quantize_matrix(
         del idx_pass1, idx_pass2
         c_pass_best = np.where(take_p2[:, None], c_mat2, c_mat).astype(np.float16)
 
+        # Vectorized active-centroid compaction across all G groups + zero-transpose [bg, K, R, C] AMX refit.
+        c_norm = np.where(c_pass_best == np.float16(0.0), np.float16(0.0), c_pass_best)
+        is_new = np.ones((n_groups, n_centroids), dtype=bool)
+        if n_centroids > 1:
+            is_new[:, 1:] = c_norm[:, 1:] != c_norm[:, :-1]
+        remap_gk = np.cumsum(is_new, axis=1, dtype=np.int32) - np.int32(1)
+        grp_elems = group_size * in_c
+        g_off_k = (np.arange(n_groups, dtype=np.int32) * n_centroids)[:, None]
+        mapped_2d = remap_gk.ravel()[g_off_k + idx_pass_best.reshape(n_groups, grp_elems)]
+        del idx_pass_best
+        used_gk = (
+            np.bincount((g_off_k + mapped_2d).ravel(), minlength=n_groups * n_centroids).reshape(n_groups, n_centroids)
+            > 0
+        )
+        keff_all = np.sum(used_gk, axis=1, dtype=np.int32)
+        compact_gk = np.cumsum(used_gk, axis=1, dtype=np.int32) - np.int32(1)
+        inv_2d = compact_gk.ravel()[g_off_k + mapped_2d]
+        del mapped_2d
+        flat_bins = (g_off_k + inv_2d).ravel()
+        b_all = np.bincount(
+            flat_bins, weights=(w_h * eval_rw[:, None]).ravel(), minlength=n_groups * n_centroids
+        ).reshape(n_groups, n_centroids)
+        wcnt_all = (
+            np.bincount(
+                flat_bins,
+                weights=np.broadcast_to(eval_rw[:, None], (out_c, in_c)).ravel(),
+                minlength=n_groups * n_centroids,
+            ).reshape(n_groups, n_centroids)
+            if (use_r_eval and damp_scaled != 0.0)
+            else None
+        )
+        del flat_bins
+
         q_refit_f16 = np.empty_like(q_pass_f16)
-        if use_r_eval and group_size <= max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 4)):
+        max_r_f32 = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 4))
+        if use_r_eval and group_size <= max_r_f32:
             assert r_scaled_f32 is not None
-            # Batched multi-group AMX sgemm refit: packs up to 16 groups per GEMM while preserving exact k_eff lambda.
-            batch_g = max(1, min(n_groups, (32 * 1024 * 1024) // max(1, group_size * n_centroids * in_c * 4)))
-            m_batch = np.zeros((batch_g, group_size, n_centroids, in_c), dtype=np.float32)
-            cols_b = np.arange(in_c)[None, None, :]
-            rows_b = np.arange(group_size)[None, :, None]
+            batch_g = max(1, min(n_groups, (32 * 1024 * 1024) // max(1, n_centroids * grp_elems * 4)))
+            m_batch = np.empty((batch_g, n_centroids, group_size, in_c), dtype=np.float32)
+            rc_idx = np.arange(grp_elems, dtype=np.int64)[None, :]
             sqrt_eval_rw = np.sqrt(eval_rw).astype(np.float32)
-            wh_weighted = w_h * eval_rw[:, None]
             for g0 in range(0, n_groups, batch_g):
                 g1 = min(n_groups, g0 + batch_g)
                 bg = g1 - g0
                 mb = m_batch[:bg]
                 mb.fill(0.0)
-                inv_list: list[np.ndarray] = []
-                keff_list: list[int] = []
-                b_vecs: list[np.ndarray] = []
-                w_cnts: list[np.ndarray] = []
-                for gi in range(bg):
-                    g = g0 + gi
-                    r0, r1 = g * group_size, (g + 1) * group_size
-                    raw_idx_g = idx_pass_best[r0:r1]
-                    uniq_c, remap_c = np.unique(c_pass_best[g], return_inverse=True)
-                    mapped_g = remap_c[raw_idx_g]
-                    used_mask = np.bincount(mapped_g.ravel(), minlength=uniq_c.size) > 0
-                    k_eff = int(np.sum(used_mask))
-                    compact = np.full(uniq_c.size, -1, dtype=np.intp)
-                    compact[used_mask] = np.arange(k_eff, dtype=np.intp)
-                    inv_g = compact[mapped_g]
-                    inv_list.append(inv_g)
-                    keff_list.append(k_eff)
-                    b_vecs.append(
-                        np.bincount(inv_g.ravel(), weights=wh_weighted[r0:r1].ravel(), minlength=k_eff)
-                    )
-                    if damp_scaled != 0.0:
-                        w_cnts.append(
-                            np.bincount(
-                                inv_g.ravel(),
-                                weights=np.broadcast_to(eval_rw[r0:r1, None], inv_g.shape).ravel(),
-                                minlength=k_eff,
-                            )
-                        )
-                inv_stack = np.stack(inv_list, axis=0)
-                grp_b = np.arange(bg)[:, None, None]
-                mb[grp_b, rows_b, inv_stack, cols_b] = sqrt_eval_rw[g0 * group_size : g1 * group_size].reshape(
-                    bg, group_size, 1
-                )
-                s_all = (mb.reshape(bg * group_size * n_centroids, in_c) @ r_scaled_f32).reshape(
-                    bg, group_size, n_centroids, in_c
+                gi_off = (np.arange(bg, dtype=np.int64) * n_centroids)[:, None]
+                flat_pos = (gi_off + inv_2d[g0:g1].astype(np.int64)) * grp_elems + rc_idx
+                mb.ravel()[flat_pos.ravel()] = np.repeat(sqrt_eval_rw[g0 * group_size : g1 * group_size], in_c)
+                s_all = (mb.reshape(bg * n_centroids * group_size, in_c) @ r_scaled_f32).reshape(
+                    bg, n_centroids, grp_elems
                 )
                 for gi in range(bg):
                     g = g0 + gi
                     r0, r1 = g * group_size, (g + 1) * group_size
-                    qg = q_pass_f16[r0:r1]
-                    k_eff = keff_list[gi]
-                    inv_g = inv_list[gi]
-                    s_f = np.ascontiguousarray(s_all[gi, :, :k_eff, :].transpose(1, 0, 2)).reshape(
-                        k_eff, group_size * in_c
-                    )
+                    k_eff = int(keff_all[g])
+                    s_f = s_all[gi, :k_eff]
                     g_mat = (s_f @ s_f.T).astype(np.float64)
-                    if damp_scaled != 0.0:
-                        g_mat[np.diag_indices(k_eff)] -= damp_scaled * w_cnts[gi]
+                    if wcnt_all is not None:
+                        g_mat[np.diag_indices(k_eff)] -= damp_scaled * wcnt_all[g, :k_eff]
                     g_mat = 0.5 * (g_mat + g_mat.T)
-                    lam = 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
-                    g_mat[np.diag_indices(k_eff)] += lam
+                    g_mat[np.diag_indices(k_eff)] += 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
                     try:
-                        c_refit = np.linalg.solve(g_mat, b_vecs[gi])
+                        c_refit = np.linalg.solve(g_mat, b_all[g, :k_eff])
                     except np.linalg.LinAlgError:
-                        q_refit_f16[r0:r1] = qg
+                        q_refit_f16[r0:r1] = q_pass_f16[r0:r1]
                         continue
                     if not np.all(np.isfinite(c_refit)):
-                        q_refit_f16[r0:r1] = qg
+                        q_refit_f16[r0:r1] = q_pass_f16[r0:r1]
                         continue
                     c_refit_f16 = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16)
-                    q_refit_f16[r0:r1] = c_refit_f16[inv_g]
+                    q_refit_f16[r0:r1] = c_refit_f16[inv_2d[g].reshape(group_size, in_c)]
             del m_batch
         else:
-            chunk_rows_max = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 8))
-            max_chunk_r = min(group_size, chunk_rows_max)
-            cols_idx = np.arange(in_c)[None, :]
-            rows_idx = np.arange(max_chunk_r)[:, None]
+            elem_bytes = 4 if use_r_eval else 8
+            chunk_rows_max = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * elem_bytes))
             for g in range(n_groups):
                 r0, r1 = g * group_size, (g + 1) * group_size
-                qg = q_pass_f16[r0:r1]
-                raw_idx_g = idx_pass_best[r0:r1]
-                c_g = c_pass_best[g]
-                uniq_c, remap_c = np.unique(c_g, return_inverse=True)
-                mapped_g = remap_c[raw_idx_g]
-                used_counts = np.bincount(mapped_g.ravel(), minlength=uniq_c.size)
-                used_mask = used_counts > 0
-                k_eff = int(np.sum(used_mask))
-                compact = np.full(uniq_c.size, -1, dtype=np.intp)
-                compact[used_mask] = np.arange(k_eff, dtype=np.intp)
-                inv_g = compact[mapped_g]
+                k_eff = int(keff_all[g])
+                inv_g = inv_2d[g].reshape(group_size, in_c)
                 rw_g = eval_rw[r0:r1]
-                wh_g = w_h[r0:r1]
                 g_mat = np.zeros((k_eff, k_eff), dtype=np.float64)
-                b_vec = np.zeros(k_eff, dtype=np.float64)
                 for c0 in range(0, group_size, chunk_rows_max):
                     c1 = min(group_size, c0 + chunk_rows_max)
                     cnt_r = c1 - c0
                     inv_c = inv_g[c0:c1]
                     rw_c = rw_g[c0:c1]
-                    wh_c = wh_g[c0:c1]
-                    b_vec += np.bincount(
-                        inv_c.ravel(),
-                        weights=(wh_c * rw_c[:, None]).ravel(),
-                        minlength=k_eff,
-                    )
+                    rc_c = np.arange(cnt_r * in_c, dtype=np.int64)
                     if use_r_eval:
                         assert r_scaled_f32 is not None
-                        m_c32 = np.zeros((cnt_r, k_eff, in_c), dtype=np.float32)
-                        m_c32[rows_idx[:cnt_r], inv_c, cols_idx] = np.sqrt(rw_c).astype(np.float32)[:, None]
-                        s_c = (m_c32.reshape(cnt_r * k_eff, in_c) @ r_scaled_f32).reshape(cnt_r, k_eff, in_c)
-                        s_f = np.ascontiguousarray(s_c.transpose(1, 0, 2)).reshape(k_eff, cnt_r * in_c)
+                        m_c32 = np.zeros((k_eff, cnt_r * in_c), dtype=np.float32)
+                        m_c32.ravel()[inv_c.ravel().astype(np.int64) * (cnt_r * in_c) + rc_c] = np.repeat(
+                            np.sqrt(rw_c).astype(np.float32), in_c
+                        )
+                        s_f = (m_c32.reshape(k_eff * cnt_r, in_c) @ r_scaled_f32).reshape(k_eff, cnt_r * in_c)
                         g_mat += (s_f @ s_f.T).astype(np.float64)
-                        if damp_scaled != 0.0:
-                            w_counts = np.bincount(
-                                inv_c.ravel(),
-                                weights=np.broadcast_to(rw_c[:, None], inv_c.shape).ravel(),
-                                minlength=k_eff,
-                            )
-                            g_mat[np.diag_indices(k_eff)] -= damp_scaled * w_counts
                     else:
                         assert h_eval is not None
-                        m_c = np.zeros((cnt_r, k_eff, in_c), dtype=np.float64)
-                        m_c[rows_idx[:cnt_r], inv_c, cols_idx] = 1.0
-                        t_c = (m_c.reshape(cnt_r * k_eff, in_c) @ h_eval).reshape(cnt_r, k_eff, in_c)
-                        t_w = (t_c * rw_c[:, None, None]).transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
-                        m_f = m_c.transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
-                        g_mat += t_w @ m_f.T
+                        m_c = np.zeros((k_eff, cnt_r * in_c), dtype=np.float64)
+                        m_c.ravel()[inv_c.ravel().astype(np.int64) * (cnt_r * in_c) + rc_c] = 1.0
+                        t_c = (m_c.reshape(k_eff * cnt_r, in_c) @ h_eval).reshape(k_eff, cnt_r, in_c)
+                        g_mat += (t_c * rw_c[None, :, None]).reshape(k_eff, cnt_r * in_c) @ m_c.T
+                if wcnt_all is not None:
+                    g_mat[np.diag_indices(k_eff)] -= damp_scaled * wcnt_all[g, :k_eff]
                 g_mat = 0.5 * (g_mat + g_mat.T)
-                lam = 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
-                g_mat[np.diag_indices(k_eff)] += lam
+                g_mat[np.diag_indices(k_eff)] += 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
                 try:
-                    c_refit = np.linalg.solve(g_mat, b_vec)
+                    c_refit = np.linalg.solve(g_mat, b_all[g, :k_eff])
                 except np.linalg.LinAlgError:
-                    q_refit_f16[r0:r1] = qg
+                    q_refit_f16[r0:r1] = q_pass_f16[r0:r1]
                     continue
                 if not np.all(np.isfinite(c_refit)):
-                    q_refit_f16[r0:r1] = qg
+                    q_refit_f16[r0:r1] = q_pass_f16[r0:r1]
                     continue
-                c_refit_f16 = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16)
-                q_refit_f16[r0:r1] = c_refit_f16[inv_g]
-        del idx_pass_best
+                q_refit_f16[r0:r1] = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16)[inv_g]
+        del inv_2d
 
         loss_refit = _group_loss(q_refit_f16)
         q_best_f16 = q_rtn0.reshape(n_groups, group_size, in_c).copy()

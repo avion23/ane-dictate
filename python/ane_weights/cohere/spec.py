@@ -450,15 +450,16 @@ def plan_runtime_ane_stages(cfg: CohereConfig, *, max_layers_per_stage: int = 24
 
 
 def _excess_kurtosis(arr: np.ndarray) -> float:
-    flat = np.asarray(arr, dtype=np.float64).ravel()
-    if flat.size < 16:
+    raw = np.asarray(arr)
+    if raw.size < 16:
         return 0.0
-    mean = float(np.mean(flat))
-    diff = flat - mean
-    var = float(np.mean(diff * diff))
+    sq = np.array(raw, dtype=np.float64, copy=True).ravel()
+    sq -= float(np.mean(sq))
+    sq *= sq
+    var = float(np.mean(sq))
     if var <= 1e-24:
         return 0.0
-    m4 = float(np.mean((diff * diff) ** 2))
+    m4 = float(np.dot(sq, sq)) / float(sq.size)
     return m4 / (var * var) - 3.0
 
 
@@ -471,44 +472,35 @@ def _top1_singular_energy_ratio(arr: np.ndarray, *, n_iters: int = 16) -> float:
     n_rows, n_cols = mat2.shape
     if min(n_rows, n_cols) < 2:
         return 0.0
-    frob2 = float(np.sum(mat2 * mat2, dtype=np.float64))
+    row_sq = np.sum(mat2 * mat2, axis=1, dtype=np.float64)
+    frob2 = float(np.sum(row_sq))
     if not math.isfinite(frob2) or frob2 <= 1e-24:
         return 0.0
     k = min(4, n_rows, n_cols)
-    rng = np.random.default_rng(20261208)
-    basis_cols: list[np.ndarray] = []
-    row_sq = np.sum(mat2 * mat2, axis=1, dtype=np.float64)
-    best_row = int(np.argmax(row_sq))
-    basis_cols.append(mat2[best_row].astype(np.float32, copy=True))
+    v = np.empty((n_cols, k), dtype=np.float32)
+    v[:, 0] = mat2[int(np.argmax(row_sq))]
     if k >= 2:
-        basis_cols.append(np.ones(n_cols, dtype=np.float32))
+        v[:, 1] = 1.0
     if k >= 3:
-        alt = np.ones(n_cols, dtype=np.float32)
-        alt[1::2] = -1.0
-        basis_cols.append(alt)
-    while len(basis_cols) < k:
-        basis_cols.append(rng.normal(size=(n_cols,)).astype(np.float32))
-    v = np.stack(basis_cols, axis=1)
+        v[0::2, 2] = 1.0
+        v[1::2, 2] = -1.0
+    if k >= 4:
+        rng = np.random.default_rng(20261208)
+        for col_i in range(3, k):
+            v[:, col_i] = rng.normal(size=(n_cols,)).astype(np.float32)
     q_v, _ = np.linalg.qr(v, mode="reduced")
-    k_eff = q_v.shape[1]
-    if k_eff == 0:
+    if q_v.shape[1] == 0:
         return 0.0
-    q_u: np.ndarray | None = None
     for _ in range(n_iters):
         u = mat2 @ q_v
-        q_u, _ = np.linalg.qr(u, mode="reduced")
-        if q_u.shape[1] == 0:
+        u_nrm = np.linalg.norm(u, axis=0, keepdims=True)
+        if not np.any(u_nrm > 0.0):
             return 0.0
-        v_next = mat2.T @ q_u
-        q_v, _ = np.linalg.qr(v_next, mode="reduced")
+        u *= np.where(u_nrm > 0.0, 1.0 / np.maximum(u_nrm, 1e-30), 0.0).astype(np.float32)
+        q_v, _ = np.linalg.qr(mat2.T @ u, mode="reduced")
         if q_v.shape[1] == 0:
             return 0.0
-    core = mat2 @ q_v
-    if q_u is not None and q_u.shape[1] > 0:
-        proj = q_u.T @ core
-        s0 = float(np.linalg.norm(proj, 2))
-    else:
-        s0 = float(np.linalg.norm(core, 2))
+    s0 = float(np.linalg.norm(mat2 @ q_v, 2))
     return float(min(1.0, (s0 * s0) / frob2))
 
 

@@ -557,3 +557,81 @@ def test_gptq_sweep_cache_reuses_c_mat_and_r_scaled_bit_identically_across_grid(
     assert tiny_cache.stats()["lut_hits"] == 0 and len(tiny_cache._lut_cache) == 0
     with pytest.raises(ValueError, match="max_entries"):
         GptqSweepCache(max_entries=0)
+
+
+def test_greedy_d2_l2_tiled_uniform_and_u64_key_sort_edge_cases() -> None:
+    from ane_weights.gptq import batched_greedy_d2_kmeans_1d_fp16
+
+    rng = np.random.default_rng(20261221)
+    for n_groups, n_rows, n_cols in ((19, 8, 24), (140, 32, 96)):
+        vals = rng.normal(0.0, 1.25, size=(n_groups, n_rows, n_cols)).astype(np.float32)
+        # Inject IEEE-754 signed zeros, exact duplicates, and +-FP16_MAX saturation values.
+        vals[:, 0, 0] = np.float32(-0.0)
+        vals[:, 0, 1] = np.float32(+0.0)
+        vals[:, 0, 2] = np.float32(-70000.0)
+        vals[:, 0, 3] = np.float32(70000.0)
+        vals[:, 1, :6] = np.float32(-0.375)
+
+        # 1. Uniform-weight in-place float32.sort fast-path must match perturbed non-uniform u64 sort to FP16 precision.
+        cw_unif = np.full(n_cols, 2.5, dtype=np.float64)
+        cw_near = cw_unif.copy()
+        cw_near[-1] = np.nextafter(2.5, 3.0)
+        c_unif = batched_greedy_d2_kmeans_1d_fp16(vals, cw_unif, n_centroids=16)
+        c_near = batched_greedy_d2_kmeans_1d_fp16(vals, cw_near, n_centroids=16)
+        assert c_unif.shape == (n_groups, 16)
+        assert np.all(np.isfinite(c_unif))
+        assert np.all(np.diff(c_unif, axis=1) >= 0.0)
+        np.testing.assert_allclose(c_unif, c_near, rtol=1e-4, atol=1e-3)
+
+        # 2. Non-uniform col_weights + row_weights u64 packed (key32 << 32) | idx32 path.
+        cw = rng.uniform(0.05, 8.0, size=(n_cols,)).astype(np.float64)
+        rw = rng.uniform(0.2, 4.0, size=(n_groups, n_rows)).astype(np.float64)
+        c_rw = batched_greedy_d2_kmeans_1d_fp16(vals, cw, row_weights=rw, n_centroids=16)
+        assert np.all(np.isfinite(c_rw))
+        assert np.all(np.diff(c_rw, axis=1) >= 0.0)
+        assert np.all(np.abs(c_rw) <= 65504.0)
+
+
+def test_q4_zero_transpose_lut_refit_covers_duplicate_centroids_and_semidefinite_fallback() -> None:
+    import warnings
+
+    from ane_weights.gptq import _quantize_groups_to_sorted_lut, batched_greedy_d2_kmeans_1d_fp16
+
+    rng = np.random.default_rng(20261222)
+    # 20 groups (> default batch_g) with a bimodal sparse group that collapses k_eff < 16.
+    out_c, in_c = 20 * 16, 64
+    w = rng.normal(0.0, 0.14, size=(out_c, in_c)).astype(np.float32)
+    w[:16] = rng.choice(np.array([-0.25, 0.0, 0.25], dtype=np.float32), size=(16, in_c))
+    rw = rng.uniform(0.5, 2.0, size=(out_c,)).astype(np.float64)
+
+    # Rank-deficient zero-damped Hessian exercises eigh_qr (use_r_eval=False) refit branch.
+    z = rng.normal(size=(96, 12)) @ rng.normal(0.0, 0.5, size=(12, in_c))
+    h_semidef = (2.0 / 96.0) * (z.T @ z)
+    for damp in (0.0, 0.015):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            q = gptq_quantize_matrix(
+                w, h_semidef, "q4", damp_frac=damp, blocksize=32, group_size=16, n_centroids=16, row_weights=rw
+            )
+        assert q.shape == (out_c, in_c)
+        assert np.all(np.isfinite(q))
+        for g in range(out_c // 16):
+            assert np.unique(q[g * 16 : (g + 1) * 16].astype(np.float16)).size <= 16
+        h_eval = h_semidef
+        h_diag = np.maximum(np.diag(h_eval), 0.0)
+        col_imp = np.maximum(h_diag / max(float(np.max(h_diag)), 1e-30), 1e-12)
+        rw_n = rw / np.max(rw)
+        c_init = batched_greedy_d2_kmeans_1d_fp16(
+            w.astype(np.float64).reshape(out_c // 16, 16, in_c),
+            col_imp,
+            row_weights=rw_n.reshape(out_c // 16, 16),
+            n_centroids=16,
+        )
+        q_rtn = _quantize_groups_to_sorted_lut(w.astype(np.float64), c_init, 16).astype(np.float16).astype(np.float64)
+        dq = w.astype(np.float64) - q.astype(np.float64)
+        dr = w.astype(np.float64) - q_rtn
+        for g in range(out_c // 16):
+            sl = slice(g * 16, (g + 1) * 16)
+            lg = float(np.sum(rw_n[sl] * np.sum((dq[sl] @ h_eval) * dq[sl], axis=1)))
+            lr = float(np.sum(rw_n[sl] * np.sum((dr[sl] @ h_eval) * dr[sl], axis=1)))
+            assert lg <= lr + 1e-10 * max(lr, 1.0)
