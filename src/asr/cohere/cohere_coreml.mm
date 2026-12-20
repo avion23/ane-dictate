@@ -594,13 +594,6 @@ std::string stage_cache_fingerprint(const std::vector<fs::path> &stage_paths, co
     return e5rt::stage_cache_fingerprint(stage_paths, os_ver, fn);
 }
 
-std::string stage_cache_fingerprint_for_binary(const std::vector<fs::path> &stage_paths, const std::string &os_ver,
-                                               const char *function_name = nullptr) {
-    const std::string_view fn =
-        (function_name && function_name[0] != '\0') ? std::string_view(function_name) : std::string_view{};
-    return e5rt::stage_cache_fingerprint(stage_paths, os_ver, fn, current_binary_identity_hex());
-}
-
 fs::path warm_stamp_path(const fs::path &vault_root, const std::string &fingerprint) {
     return e5rt::warm_stamp_path(vault_root, fingerprint);
 }
