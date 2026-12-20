@@ -1886,6 +1886,168 @@ int main() {
               "dictate_prewarm_e5 reports uncompiled .mlpackage cleanly with error 2");
         fs::remove_all(bad_dir, pre_ec);
     }
+    // 0-ULP bit-for-bit parity proof for dictate_hpf_process_block & dictate_hpf_process_pcm16le_block
+    // across 20 ms fade-in (0..319), steady-state (320..2047), multi-block continuation, NaN/+-Inf/-0.0f, and int16 extremes.
+    {
+        constexpr size_t kN = 2048;
+        std::vector<float> f_in(kN);
+        std::vector<uint8_t> pcm_in(2 * kN);
+        for (size_t i = 0; i < kN; ++i) {
+            float v = 0.65f * std::sin(0.173f * float(i)) + 0.45f * std::cos(0.011f * float(i)) + 0.22f;
+            if (i == 17 || i == 611)
+                v = std::numeric_limits<float>::quiet_NaN();
+            else if (i == 83 || i == 905)
+                v = std::numeric_limits<float>::infinity();
+            else if (i == 149 || i == 1337)
+                v = -std::numeric_limits<float>::infinity();
+            else if (i == 320 || i == 1024)
+                v = -0.0f;
+            else if (i == 500)
+                v = 4.5f;
+            else if (i == 501)
+                v = -4.5f;
+            f_in[i] = v;
+
+            int16_t s = static_cast<int16_t>(std::clamp(
+                std::lround(30000.0 * std::sin(0.137 * double(i)) + 8000.0 * std::cos(0.009 * double(i))),
+                -32768L, 32767L));
+            if (i == 0 || i == 400)
+                s = -32768;
+            else if (i == 1 || i == 401)
+                s = 32767;
+            const auto u = static_cast<uint16_t>(s);
+            pcm_in[2 * i] = static_cast<uint8_t>(u & 0xFFu);
+            pcm_in[2 * i + 1] = static_cast<uint8_t>((u >> 8u) & 0xFFu);
+        }
+
+        const std::array<size_t, 5> cuts = {{0, 127, 320, 833, kN}};
+        std::vector<float> got_f = f_in;
+        std::vector<float> ref_f = f_in;
+        dictate_hpf_c ffi_hpf_f{};
+        dictate_hpf_reset(&ffi_hpf_f);
+        dictate::HighPassFilter cpp_hpf_f;
+        bool float_exact = true;
+        for (size_t b = 0; b + 1 < cuts.size(); ++b) {
+            const size_t off = cuts[b];
+            const size_t len = cuts[b + 1] - off;
+            const float got_rms = dictate_hpf_process_block(&ffi_hpf_f, got_f.data() + off, len);
+            double sum_sq = 0.0;
+            for (size_t i = 0; i < len; ++i) {
+                const float raw = ref_f[off + i];
+                const double x = dictate::detail::is_finite_f32(raw) ? double(raw) : 0.0;
+                const float y = cpp_hpf_f.process(x);
+                ref_f[off + i] = y;
+                sum_sq += double(y) * double(y);
+            }
+            const float ref_rms = float(std::sqrt(sum_sq / double(len)));
+            const double rz1 = cpp_hpf_f.z1(), rz2 = cpp_hpf_f.z2();
+            if (std::memcmp(&got_rms, &ref_rms, sizeof(float)) != 0 ||
+                std::memcmp(got_f.data() + off, ref_f.data() + off, len * sizeof(float)) != 0 ||
+                std::memcmp(&ffi_hpf_f.z1, &rz1, sizeof(double)) != 0 ||
+                std::memcmp(&ffi_hpf_f.z2, &rz2, sizeof(double)) != 0 ||
+                ffi_hpf_f.seen != cpp_hpf_f.seen()) {
+                float_exact = false;
+            }
+        }
+        check(float_exact, "dictate_hpf_process_block matches HighPassFilter::process 0-ULP bit-for-bit across fade & steady state");
+
+        std::vector<float> got_p(kN, -9.f);
+        std::vector<float> ref_p(kN, -7.f);
+        dictate_hpf_c ffi_hpf_p{};
+        dictate_hpf_reset(&ffi_hpf_p);
+        dictate::HighPassFilter cpp_hpf_p;
+        bool pcm_exact = true;
+        for (size_t b = 0; b + 1 < cuts.size(); ++b) {
+            const size_t off = cuts[b];
+            const size_t len = cuts[b + 1] - off;
+            const float got_rms =
+                dictate_hpf_process_pcm16le_block(&ffi_hpf_p, pcm_in.data() + 2 * off, got_p.data() + off, len);
+            double sum_sq = 0.0;
+            for (size_t i = 0; i < len; ++i) {
+                const uint16_t u =
+                    uint16_t(pcm_in[2 * (off + i)]) | uint16_t(uint16_t(pcm_in[2 * (off + i) + 1]) << 8u);
+                const auto s = static_cast<int16_t>(u);
+                const float y = cpp_hpf_p.process(double(s) * (1.0 / 32768.0));
+                ref_p[off + i] = y;
+                sum_sq += double(y) * double(y);
+            }
+            const float ref_rms = float(std::sqrt(sum_sq / double(len)));
+            const double rz1 = cpp_hpf_p.z1(), rz2 = cpp_hpf_p.z2();
+            if (std::memcmp(&got_rms, &ref_rms, sizeof(float)) != 0 ||
+                std::memcmp(got_p.data() + off, ref_p.data() + off, len * sizeof(float)) != 0 ||
+                std::memcmp(&ffi_hpf_p.z1, &rz1, sizeof(double)) != 0 ||
+                std::memcmp(&ffi_hpf_p.z2, &rz2, sizeof(double)) != 0 ||
+                ffi_hpf_p.seen != cpp_hpf_p.seen()) {
+                pcm_exact = false;
+            }
+        }
+        check(pcm_exact, "dictate_hpf_process_pcm16le_block matches HighPassFilter::process 0-ULP bit-for-bit across fade & steady state");
+    }
+
+    // dictate_engine_inspect_plan BusyOpGuard interlock against dictate_engine_trim_scratch (TrimGuard):
+    // 1. While trim_scratch holds TrimGuard (kBusyTrimming), inspect_plan MUST reject with error 32 cleanly.
+    // 2. While another reader holds BusyOpGuard (transcribe_wav), inspect_plan acquires shared BusyOpGuard (rc == 31 on bad bucket).
+    {
+        class InspectBusyProbeTranscriber final : public dictate::Transcriber {
+          public:
+            dictate_engine_c *engine = nullptr;
+            int inspect_rc_during_trim = -1;
+            std::string inspect_err_during_trim;
+            int inspect_rc_during_op = -1;
+            bool trim_during_inspect_op = true;
+
+            const char *encoder_device() const override { return "mock"; }
+            void trim_idle_scratch() override {
+                if (!engine)
+                    return;
+                dictate_plan_stats_c st{};
+                char ebuf[256]{};
+                inspect_rc_during_trim = dictate_engine_inspect_plan(engine, nullptr, &st, ebuf, sizeof(ebuf));
+                inspect_err_during_trim = ebuf;
+            }
+
+          protected:
+            std::string transcribe(const float *, size_t, dictate::Language) override { return "ok"; }
+            std::vector<dictate::Word> transcribe_words(const float *, size_t n, dictate::Language) override {
+                if (engine) {
+                    dictate_plan_stats_c st{};
+                    char ebuf[256]{};
+                    inspect_rc_during_op = dictate_engine_inspect_plan(engine, "bad_bucket", &st, ebuf, sizeof(ebuf));
+                    trim_during_inspect_op = dictate_engine_trim_scratch(engine);
+                }
+                return {{"ok", 0, n, 0.99f, 0.9f}};
+            }
+        };
+
+        auto probe_up = std::make_unique<InspectBusyProbeTranscriber>();
+        InspectBusyProbeTranscriber *probe = probe_up.get();
+        dictate_engine_c *eng = dictate_engine_create();
+        probe->engine = eng;
+        char err[256]{};
+        dictate_loaded_model_c *m = dictate::detail::create_test_loaded_model(std::move(probe_up));
+        dictate_model_destroy(dictate_engine_exchange_model(eng, m, err, sizeof(err)));
+
+        check(dictate_engine_trim_scratch(eng), "trim_scratch runs InspectBusyProbeTranscriber::trim_idle_scratch");
+        check(probe->inspect_rc_during_trim == 32 &&
+                  probe->inspect_err_during_trim.find("busy trimming") != std::string::npos,
+              "dictate_engine_inspect_plan rejects concurrent TrimGuard with rc == 32 instead of racing engine->model");
+
+        const fs::path wav_path = fs::temp_directory_path() / "dictate_ffi_inspect_busy_test.wav";
+        std::vector<float> speech(6400);
+        for (size_t i = 0; i < speech.size(); ++i)
+            speech[i] = (i & 1u) ? 0.25f : -0.25f;
+        write_test_wav_pcm16(wav_path, speech);
+        dictate_batch_result_c bres{};
+        check(dictate_engine_transcribe_wav(eng, wav_path.c_str(), &bres, err, sizeof(err)) == 0,
+              "transcribe_wav runs shared BusyOpGuard inspect_plan probe");
+        dictate_batch_result_free(&bres);
+        std::error_code rm_ec;
+        fs::remove(wav_path, rm_ec);
+        check(probe->inspect_rc_during_op == 31 && !probe->trim_during_inspect_op,
+              "dictate_engine_inspect_plan acquires shared BusyOpGuard alongside active op while blocking trim_scratch");
+        dictate_engine_destroy(eng);
+    }
+
     test_ffi_stream_dropped_samples_propagation();
     test_ffi_concurrent_push_boundary_fence_stress();
     if (failures == 0)

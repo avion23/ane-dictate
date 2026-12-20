@@ -66,6 +66,7 @@ from ane_weights.cohere.spec import (
     validate_bundle_jetsam_budget,
     validate_control_token_vitality,
     validate_encoder_op_precision_tiers,
+    validate_matrix8_control_token_vitality,
 )
 from ane_weights.eval import compare as eval_compare
 from ane_weights.mil_audit import (
@@ -669,12 +670,11 @@ def _audit_cohere_cpu_head_v2(
                     f"{head_path}: dec.embed_special.ids missing required control tokens: {missing_overrides}"
                 )
 
-            # Reconstruct runtime embedding matrix (Matrix8 lm_head + exact FP32 special overrides).
-            emb = lm_q.astype(np.float32) * lm_scale[:, None]
-            lm_q = None
+            # Verify special override rows and full-vocab vitality directly from mmap views (0 full-vocab FP32 copy).
+            emb_sp = lm_q[special_ids].astype(np.float32) * lm_scale[special_ids, None]
             max_override_err = 0.0
             for row_idx, tid in enumerate(special_ids.tolist()):
-                diff = float(np.max(np.abs(special_vecs[row_idx] - emb[tid])))
+                diff = float(np.max(np.abs(special_vecs[row_idx] - emb_sp[row_idx])))
                 max_override_err = max(max_override_err, diff)
                 bound = 0.52 * float(lm_scale[tid]) + 1e-5
                 if diff > bound:
@@ -682,10 +682,11 @@ def _audit_cohere_cpu_head_v2(
                         f"{head_path}: dec.embed_special.vecs row for token id {tid} diverges from Matrix8 dec.lm_head "
                         f"(max_abs={diff:.6f} > quant_bound={bound:.6f})"
                     )
+            del emb_sp
             special_override_count = int(special_ids.size)
-            emb[special_ids] = special_vecs
-            vitality = validate_control_token_vitality(emb, control_ids, pieces=pieces)
-            del emb
+            vitality = validate_matrix8_control_token_vitality(
+                lm_q, lm_scale, special_ids, special_vecs, control_ids, pieces=pieces
+            )
         finally:
             special_ids = None
             special_vecs = None
@@ -720,6 +721,7 @@ def _audit_cohere_mlmodelc_stage(
     is_last_stage: bool,
     function_name: str = "main",
     allow_legacy_ungauged: bool = False,
+    _stage_cache: dict[Path, tuple[dict[str, Any], dict[int, tuple[int, int, int, int]], int]] | None = None,
 ) -> dict[str, Any]:
     """Audits one compiled Cohere `.mlmodelc` stage directly from `model.mil` + `weights/weight.bin`."""
     mil_path = mlmodelc_dir / "model.mil"
@@ -730,8 +732,14 @@ def _audit_cohere_mlmodelc_stage(
         raise FileNotFoundError(f"Missing {blob_path}")
 
     stage_label = mlmodelc_dir.name if function_name == "main" else f"{mlmodelc_dir.name}[{function_name}]"
-    functions = parse_mil_functions(mil_path)
-    _augment_multi_output_mil_statements(mil_path, functions)
+    cached_stage = _stage_cache.get(mlmodelc_dir) if _stage_cache is not None else None
+    if cached_stage is not None:
+        functions, cached_records, cached_size_bytes = cached_stage
+    else:
+        functions = parse_mil_functions(mil_path)
+        _augment_multi_output_mil_statements(mil_path, functions)
+        cached_records = None
+        cached_size_bytes = None
     if function_name not in functions:
         raise ValueError(f"{stage_label}: missing `func {function_name}(...)` signature in model.mil")
     params_str, ops_by_name, vars_by_name, ret_var = functions[function_name]
@@ -757,6 +765,7 @@ def _audit_cohere_mlmodelc_stage(
 
     op_tiers: dict[str, PrecisionTier] = {}
     verified_linear_weight_vars: set[str] = set()
+    verified_blob_bindings: set[tuple[str, tuple[int, ...], int]] = set()
     tier_counts = {tier.value: 0 for tier in PrecisionTier}
     peak_guarded_rms_norms = 0
     total_rms_norms = 0
@@ -764,7 +773,7 @@ def _audit_cohere_mlmodelc_stage(
     pw2_gauged_ops = 0
 
     with blob_path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-        records = index_milblob_v2(mm, blob_path)
+        records = cached_records if cached_records is not None else index_milblob_v2(mm, blob_path)
 
         def check_blob(
             blobs: Mapping[str, tuple[str, tuple[int, ...], int]],
@@ -777,7 +786,10 @@ def _audit_cohere_mlmodelc_stage(
             dtype, shape, off = blobs[key]
             if dtype not in expected_dtypes:
                 raise ValueError(f"{mlmodelc_dir.name}: {what}.{key} dtype {dtype!r} not in {expected_dtypes}")
-            verify_milblob_binding(records, dtype, shape, off, f"{mlmodelc_dir.name}: {what}.{key}")
+            b_sig = (dtype, shape, off)
+            if b_sig not in verified_blob_bindings:
+                verify_milblob_binding(records, dtype, shape, off, f"{mlmodelc_dir.name}: {what}.{key}")
+                verified_blob_bindings.add(b_sig)
             return dtype, shape, off
 
         def check_scalar_const(var_name: str | None, what: str) -> float:
@@ -1057,10 +1069,21 @@ def _audit_cohere_mlmodelc_stage(
                     f"{mlmodelc_dir.name}: non-layer constant {var_name!r} was quantized via {prod_op!r} "
                     "(RoPE tables and non-layer constants must remain FP16 const)"
                 )
+            if var_name in verified_linear_weight_vars:
+                continue
             for key, (b_dtype, b_shape, b_off) in mil_blob_args(prod_args + ", " + prod_attrs).items():
-                verify_milblob_binding(records, b_dtype, b_shape, b_off, f"{mlmodelc_dir.name}: {var_name}.{key}")
+                b_sig = (b_dtype, b_shape, b_off)
+                if b_sig not in verified_blob_bindings:
+                    verify_milblob_binding(records, b_dtype, b_shape, b_off, f"{mlmodelc_dir.name}: {var_name}.{key}")
+                    verified_blob_bindings.add(b_sig)
 
-    size_bytes = sum(p.stat().st_size for p in mlmodelc_dir.rglob("*") if p.is_file())
+    size_bytes = (
+        cached_size_bytes
+        if cached_size_bytes is not None
+        else sum(p.stat().st_size for p in mlmodelc_dir.rglob("*") if p.is_file())
+    )
+    if _stage_cache is not None and cached_stage is None:
+        _stage_cache[mlmodelc_dir] = (functions, records, size_bytes)
     return {
         "name": stage_label,
         "function_name": function_name,
@@ -1375,6 +1398,7 @@ def verify_cohere_bundle(
     gauge_basis_by_stage: dict[str, tuple[bool, bool]] = {}
     all_stage_dirs_seen: set[Path] = set()
     all_stage_dirs: list[Path] = []
+    stage_parse_cache: dict[Path, tuple[dict[str, Any], dict[int, tuple[int, int, int, int]], int]] = {}
 
     for cap, stage_list in stages_by_bucket.items():
         stage_bytes_by_bucket[cap] = []
@@ -1392,6 +1416,7 @@ def verify_cohere_bundle(
                 is_last_stage=(s_idx + 1 == len(stage_list)),
                 function_name=fn_name,
                 allow_legacy_ungauged=allow_legacy_ungauged,
+                _stage_cache=stage_parse_cache,
             )
             stage_key = str(s_rep["name"])
             merged_tiers.update(s_rep["op_tiers"])

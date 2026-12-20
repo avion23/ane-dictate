@@ -635,3 +635,36 @@ def test_q4_zero_transpose_lut_refit_covers_duplicate_centroids_and_semidefinite
             lg = float(np.sum(rw_n[sl] * np.sum((dq[sl] @ h_eval) * dq[sl], axis=1)))
             lr = float(np.sum(rw_n[sl] * np.sum((dr[sl] @ h_eval) * dr[sl], axis=1)))
             assert lg <= lr + 1e-10 * max(lr, 1.0)
+
+
+def test_dtrtri_cholesky_inv_and_l2_tiled_lut16_projection_exact_parity() -> None:
+    from scipy.linalg import solve_triangular
+
+    from ane_weights.gptq import _quantize_groups_to_sorted_lut, cholesky_hessian_inv_upper
+
+    rng = np.random.default_rng(20261223)
+    dim = 96
+    z = rng.normal(size=(192, dim))
+    h = (z.T @ z) / 192.0
+    u_got = cholesky_hessian_inv_upper(h, damp_frac=0.01)
+    h_sym = 0.5 * (h + h.T)
+    h_reg = h_sym + 0.01 * float(np.mean(np.diag(h_sym))) * np.eye(dim)
+    l_rev = np.linalg.cholesky(h_reg[::-1, ::-1])
+    u_ref = np.triu(solve_triangular(l_rev, np.eye(dim), lower=True, check_finite=False)[::-1, ::-1])
+    np.testing.assert_allclose(u_got, u_ref, rtol=1e-12, atol=1e-13)
+
+    # Multi-tile stride-16 1D LUT binary search must match 3D argmin across >2 MiB tiles and duplicate centroids.
+    n_groups, group_size, in_c = 35, 32, 1024
+    vals = rng.normal(0.0, 0.5, size=(n_groups * group_size, in_c)).astype(np.float64)
+    c_mat = np.sort(rng.normal(0.0, 0.5, size=(n_groups, 16)), axis=1)
+    c_mat[0, 3:7] = c_mat[0, 3]
+    mids = 0.5 * (c_mat[:, :-1] + c_mat[:, 1:])
+    grp = vals.reshape(n_groups, group_size, in_c)
+    g_idx = np.arange(n_groups)[:, None, None]
+    idx_ref = (grp > mids[:, None, 7:8]).astype(np.intp) << 3
+    idx_ref += (grp > mids[g_idx, idx_ref + 3]).astype(np.intp) << 2
+    idx_ref += (grp > mids[g_idx, idx_ref + 1]).astype(np.intp) << 1
+    idx_ref += (grp > mids[g_idx, idx_ref]).astype(np.intp)
+    q_ref = c_mat[g_idx, idx_ref].reshape(n_groups * group_size, in_c)
+    q_got = _quantize_groups_to_sorted_lut(vals, c_mat, group_size)
+    np.testing.assert_array_equal(q_got, q_ref)

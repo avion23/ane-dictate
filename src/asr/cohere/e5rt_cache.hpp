@@ -233,10 +233,13 @@ constexpr bool is_complete_e5_sub_bundle(const E5SubBundleInspection &info) noex
 // Lightweight completeness predicate skipping stat/mtime and unused byte summation (early-exits on analytics.mil).
 inline bool has_complete_e5_sub_bundle(const std::filesystem::path &sub_bundle) {
     namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::is_regular_file(sub_bundle / "analytics.mil", ec))
+        return false;
     bool has_e5 = false;
     bool has_anehash = false;
     bool saw_main_ane_dir = false;
-    std::error_code ec;
+    ec.clear();
     for (fs::recursive_directory_iterator it(sub_bundle, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string fname = it->path().filename().string();
         if (it->is_directory(ec)) {

@@ -690,7 +690,21 @@ std::vector<Word> Transcriber::words(const float *samples, size_t n, Language la
     std::vector<Word> out;
     if (!samples || n < sample_rate / 100)
         return out;
-    const auto plan = plan_pieces<PlannedPiece>(samples, n, chunk_limit());
+    const size_t limit = chunk_limit();
+    if (n <= limit) {
+        // Fast path for 100% of live streaming ticks and single-chunk clips: skip plan_pieces + nested vector
+        // wrapper allocations and skip is_piece_silent_or_bleed()'s full-window 10 ms cell_variance scan (which
+        // cannot trigger studio-bleed gating on chunk 0 because running_speech_trimmed == 0.0).
+        if (!is_silent(samples, n)) {
+            out = transcribe_words(samples, n, language);
+            const bool has_model_ts = !out.empty() && out.front().end_sample != 0 && out.back().end_sample != 0;
+            const VoicedSpan v = (has_model_ts && out.size() == 1) ? voiced_span(samples, n) : VoicedSpan{};
+            finalize_piece_timestamps(out, 0, n, v);
+        }
+        timing_.chunks = 1;
+        return out;
+    }
+    const auto plan = plan_pieces<PlannedPiece>(samples, n, limit);
     auto piece_words = transcribe_planned_pieces(samples, plan, language);
     if (piece_words.size() != plan.size())
         throw std::logic_error("transcribe_planned_pieces count mismatch");

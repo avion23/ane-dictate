@@ -594,6 +594,36 @@ void test_e5rt_fast_stamp_and_fingerprint() {
     check(!e5rt::has_warm_stamp(stamp, tail_corrupt),
           "has_warm_stamp rejects 1-byte mismatch in final >1024 B chunk");
     check(!e5rt::has_warm_stamp(root, long_fp), "has_warm_stamp rejects directory path");
+
+    // has_complete_e5_sub_bundle completeness & 1-stat analytics.mil fast-reject checks:
+    const fs::path sb = root / "sub_bundle";
+    fs::create_directories(sb / "main" / "main_ane", ec);
+    {
+        std::ofstream e5f(sb / "H15.e5", std::ios::binary);
+        e5f << "compiled_e5_descriptor";
+    }
+    check(!e5rt::has_complete_e5_sub_bundle(sb),
+          "has_complete_e5_sub_bundle rejects main_ane directory missing model.anehash");
+    {
+        std::ofstream ah(sb / "main" / "main_ane" / "model.anehash", std::ios::binary);
+        ah << "0123456789abcdef";
+    }
+    check(e5rt::has_complete_e5_sub_bundle(sb),
+          "has_complete_e5_sub_bundle accepts complete H15.e5 + main/main_ane/model.anehash sub-bundle");
+    {
+        std::ofstream top_an(sb / "analytics.mil", std::ios::binary);
+        top_an << "incomplete";
+    }
+    check(!e5rt::has_complete_e5_sub_bundle(sb),
+          "has_complete_e5_sub_bundle fast-rejects top-level analytics.mil");
+    fs::remove(sb / "analytics.mil", ec);
+    {
+        std::ofstream nested_an(sb / "main" / "analytics.mil", std::ios::binary);
+        nested_an << "incomplete";
+    }
+    check(!e5rt::has_complete_e5_sub_bundle(sb),
+          "has_complete_e5_sub_bundle rejects nested main/analytics.mil");
+
     fs::remove_all(root, ec);
 }
 

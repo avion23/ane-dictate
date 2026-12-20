@@ -86,6 +86,34 @@ char *dup_cstr(std::string_view s) {
     return p;
 }
 
+char *dup_joined_words(const std::vector<std::string> &words) {
+    size_t total = 0;
+    bool has_bytes = false;
+    for (const auto &w : words) {
+        const size_t sep = has_bytes ? 1u : 0u;
+        if (w.size() > std::numeric_limits<size_t>::max() - 1u - sep - total)
+            throw std::bad_alloc();
+        total += sep + w.size();
+        has_bytes = has_bytes || !w.empty();
+    }
+    char *p = static_cast<char *>(std::malloc(total + 1u));
+    if (!p)
+        throw std::bad_alloc();
+    char *dst = p;
+    bool wrote_bytes = false;
+    for (const auto &w : words) {
+        if (wrote_bytes)
+            *dst++ = ' ';
+        if (!w.empty()) {
+            std::memcpy(dst, w.data(), w.size());
+            dst += w.size();
+            wrote_bytes = true;
+        }
+    }
+    *dst = '\0';
+    return p;
+}
+
 float *dup_floats(const std::vector<float> &v) {
     if (v.empty())
         return nullptr;
@@ -95,6 +123,43 @@ float *dup_floats(const std::vector<float> &v) {
     std::memcpy(p, v.data(), v.size() * sizeof(float));
     return p;
 }
+
+// Steady-state 2nd-order 80 Hz Butterworth high-pass coefficients (Q = 1/sqrt(2), fs = 16 kHz, transposed DF-II),
+// bit-identical to dictate::HighPassFilter::process() once the initial 20 ms (320-sample) fade-in completes.
+struct FfiHpfBiquad {
+    double b0, b1, b2, a1, a2;
+};
+constexpr double ffi_ct_cos(double x) noexcept {
+    const double x2 = x * x;
+    return 1.0 - x2 * (1.0 / 2.0 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))));
+}
+constexpr double ffi_ct_sin(double x) noexcept {
+    const double x2 = x * x;
+    return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
+}
+constexpr double ffi_ct_sqrt(double v) noexcept {
+    double x = v;
+    for (int i = 0; i < 16; ++i)
+        x = 0.5 * (x + v / x);
+    return x;
+}
+constexpr FfiHpfBiquad make_ffi_hpf_80hz() noexcept {
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double w0 = 2.0 * pi * 80.0 / double(audio::sample_rate);
+    constexpr double cos_w0 = ffi_ct_cos(w0);
+    constexpr double alpha = ffi_ct_sin(w0) / ffi_ct_sqrt(2.0);
+    constexpr double inv_a0 = 1.0 / (1.0 + alpha);
+    constexpr double b0 = 0.5 * (1.0 + cos_w0) * inv_a0;
+    return FfiHpfBiquad{b0, -(1.0 + cos_w0) * inv_a0, b0, -2.0 * cos_w0 * inv_a0, (1.0 - alpha) * inv_a0};
+}
+constexpr FfiHpfBiquad kFfiHpf80Hz = make_ffi_hpf_80hz();
+constexpr double ffi_ct_abs(double x) noexcept { return x < 0.0 ? -x : x; }
+static_assert(ffi_ct_abs(kFfiHpf80Hz.b0 + kFfiHpf80Hz.b1 + kFfiHpf80Hz.b2) < 1e-15 &&
+              ffi_ct_abs((kFfiHpf80Hz.b0 - kFfiHpf80Hz.b1 + kFfiHpf80Hz.b2) /
+                             (1.0 - kFfiHpf80Hz.a1 + kFfiHpf80Hz.a2) -
+                         1.0) < 1e-14 &&
+              ffi_ct_abs(kFfiHpf80Hz.a2) < 1.0 && (1.0 + kFfiHpf80Hz.a1 + kFfiHpf80Hz.a2) > 0.0 &&
+              (1.0 - kFfiHpf80Hz.a1 + kFfiHpf80Hz.a2) > 0.0);
 
 constexpr Precision to_precision(dictate_precision_c p) noexcept {
     switch (p) {
@@ -422,7 +487,7 @@ struct dictate_loaded_model_c {
 struct alignas(128) EngineControlLine {
     std::atomic<bool> model_loaded{false};
     std::atomic<bool> has_native_clean_punct{false};
-    std::atomic<uint32_t> busy_state{0};
+    mutable std::atomic<uint32_t> busy_state{0};
     // Packed wait-free stream fence: bit 63 = streaming active, bits [62:0] = active push_audio_checked producers.
     std::atomic<uint64_t> stream_state{0};
     alignas(16) std::atomic<SegmentResetState> reset_state{SegmentResetState{}};
@@ -668,12 +733,14 @@ struct alignas(128) dictate_engine_c {
     void fill_snapshot(dictate_poll_snapshot_c &out, bool finished, bool ran_inference, float rms, double audio_sec,
                        std::string_view err) {
         SnapshotGuard guard;
+        const auto &pending_words = stream.agreement().pending;
+        const bool has_pending = !finished && !pending_words.empty();
         guard->committed_text = dup_cstr(session_committed);
-        guard->tentative_text = dup_cstr(finished ? std::string_view{} : std::string_view(stream.hud_pending()));
+        guard->tentative_text = has_pending ? dup_joined_words(pending_words) : dup_cstr(std::string_view{});
         guard->committed_confidences = dup_floats(session_committed_confs);
         guard->committed_confidence_count = session_committed_confs.size();
 
-        if (!finished && !stream.agreement().pending.empty()) {
+        if (has_pending) {
             stream.pending_confidences_into(tent_confs_scratch);
             guard->tentative_confidences = dup_floats(tent_confs_scratch);
             guard->tentative_confidence_count = tent_confs_scratch.size();
@@ -846,18 +913,40 @@ void dictate_hpf_reset(dictate_hpf_c *hpf) DICTATE_NONBLOCKING {
 float dictate_hpf_process_block(dictate_hpf_c *hpf, float *samples, size_t count) DICTATE_NONBLOCKING {
     if (!hpf || !samples || count == 0)
         return 0.f;
-    dictate::HighPassFilter cpp_hpf(hpf->z1, hpf->z2, hpf->seen);
+    double z1 = hpf->z1;
+    double z2 = hpf->z2;
+    size_t seen = hpf->seen;
     double sum_sq = 0.0;
-    for (size_t i = 0; i < count; ++i) {
+    size_t i = 0;
+    if (seen < dictate::HighPassFilter::fade_in_samples) {
+        const size_t fade_end = std::min(count, dictate::HighPassFilter::fade_in_samples - seen);
+        dictate::HighPassFilter cpp_hpf(z1, z2, seen);
+        for (; i < fade_end; ++i) {
+            const float raw = samples[i];
+            const double x = dictate::detail::is_finite_f32(raw) ? double(raw) : 0.0;
+            const float filtered = cpp_hpf.process(x);
+            samples[i] = filtered;
+            sum_sq += double(filtered) * double(filtered);
+        }
+        z1 = cpp_hpf.z1();
+        z2 = cpp_hpf.z2();
+        seen = cpp_hpf.seen();
+    }
+    const FfiHpfBiquad c = kFfiHpf80Hz;
+    for (; i < count; ++i) {
         const float raw = samples[i];
         const double x = dictate::detail::is_finite_f32(raw) ? double(raw) : 0.0;
-        const float filtered = cpp_hpf.process(x);
+        const double y = c.b0 * x + z1;
+        z1 = c.b1 * x - c.a1 * y + z2;
+        z2 = c.b2 * x - c.a2 * y;
+        const double clamped = y < -1.0 ? -1.0 : (y > 1.0 ? 1.0 : y);
+        const float filtered = float(clamped);
         samples[i] = filtered;
         sum_sq += double(filtered) * double(filtered);
     }
-    hpf->z1 = cpp_hpf.z1();
-    hpf->z2 = cpp_hpf.z2();
-    hpf->seen = cpp_hpf.seen();
+    hpf->z1 = z1;
+    hpf->z2 = z2;
+    hpf->seen = seen;
     return float(__builtin_sqrt(sum_sq / double(count)));
 }
 
@@ -865,20 +954,43 @@ float dictate_hpf_process_pcm16le_block(dictate_hpf_c *hpf, const void *pcm16le,
                                         size_t sample_count) DICTATE_NONBLOCKING {
     if (!hpf || !pcm16le || !dst_samples || sample_count == 0)
         return 0.f;
-    dictate::HighPassFilter cpp_hpf(hpf->z1, hpf->z2, hpf->seen);
     const auto *bytes = static_cast<const uint8_t *>(pcm16le);
     constexpr double kInv32768 = 1.0 / 32768.0;
+    double z1 = hpf->z1;
+    double z2 = hpf->z2;
+    size_t seen = hpf->seen;
     double sum_sq = 0.0;
-    for (size_t i = 0; i < sample_count; ++i) {
+    size_t i = 0;
+    if (seen < dictate::HighPassFilter::fade_in_samples) {
+        const size_t fade_end = std::min(sample_count, dictate::HighPassFilter::fade_in_samples - seen);
+        dictate::HighPassFilter cpp_hpf(z1, z2, seen);
+        for (; i < fade_end; ++i) {
+            const uint16_t u = uint16_t(bytes[2u * i]) | uint16_t(uint16_t(bytes[2u * i + 1u]) << 8u);
+            const auto s = static_cast<int16_t>(u);
+            const float filtered = cpp_hpf.process(double(s) * kInv32768);
+            dst_samples[i] = filtered;
+            sum_sq += double(filtered) * double(filtered);
+        }
+        z1 = cpp_hpf.z1();
+        z2 = cpp_hpf.z2();
+        seen = cpp_hpf.seen();
+    }
+    const FfiHpfBiquad c = kFfiHpf80Hz;
+    for (; i < sample_count; ++i) {
         const uint16_t u = uint16_t(bytes[2u * i]) | uint16_t(uint16_t(bytes[2u * i + 1u]) << 8u);
         const auto s = static_cast<int16_t>(u);
-        const float filtered = cpp_hpf.process(double(s) * kInv32768);
+        const double x = double(s) * kInv32768;
+        const double y = c.b0 * x + z1;
+        z1 = c.b1 * x - c.a1 * y + z2;
+        z2 = c.b2 * x - c.a2 * y;
+        const double clamped = y < -1.0 ? -1.0 : (y > 1.0 ? 1.0 : y);
+        const float filtered = float(clamped);
         dst_samples[i] = filtered;
         sum_sq += double(filtered) * double(filtered);
     }
-    hpf->z1 = cpp_hpf.z1();
-    hpf->z2 = cpp_hpf.z2();
-    hpf->seen = cpp_hpf.seen();
+    hpf->z1 = z1;
+    hpf->z2 = z2;
+    hpf->seen = seen;
     return float(__builtin_sqrt(sum_sq / double(sample_count)));
 }
 
@@ -1697,7 +1809,16 @@ int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *buck
                                 dictate_plan_stats_c *out_stats, char *err_buf, size_t err_cap) {
     if (out_stats)
         *out_stats = {};
-    if (!engine || !engine->model || !engine->model->transcriber || engine->model->loaded_dir.empty()) {
+    if (!engine) {
+        write_str(err_buf, err_cap, "No CoreML model loaded to inspect.");
+        return 30;
+    }
+    BusyOpGuard op_guard(engine->ctrl.busy_state);
+    if (!op_guard.acquired()) {
+        write_str(err_buf, err_cap, "Engine is busy trimming scratch memory.");
+        return 32;
+    }
+    if (!engine->model || !engine->model->transcriber || engine->model->loaded_dir.empty()) {
         write_str(err_buf, err_cap, "No CoreML model loaded to inspect.");
         return 30;
     }

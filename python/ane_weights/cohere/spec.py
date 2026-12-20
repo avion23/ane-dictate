@@ -883,58 +883,65 @@ def build_encoder_q4_protection_plan(
     return protected
 
 
-def validate_control_token_vitality(
-    embed_weight: np.ndarray,
+def _resolve_vitality_subset_ids(
+    n_vocab: int,
     control_ids: Mapping[str, int],
-    *,
-    pieces: Sequence[str] | None = None,
-    required_tokens: Sequence[str] = COHERE_TRAINED_CONTROL_TOKENS,
-    min_norm_ratio: float = 0.50,
-    max_unused_centroid_cos: float = 0.50,
-) -> dict[str, object]:
-    """Eternal Law: verifies every trained prompt/language control token sits above the untrained embedding floor
-    AND stays geometrically separated from the unused `<|spltoken*|>` init centroid.
+    pieces: Sequence[str] | None,
+    required_tokens: Sequence[str],
+) -> tuple[list[int], list[str], list[int]]:
+    unused_ids = (
+        [
+            idx
+            for idx, piece in enumerate(pieces)
+            if idx < n_vocab and piece.startswith("<|spltoken") and piece.endswith("|>")
+        ]
+        if pieces is not None
+        else []
+    )
+    req_list = list(required_tokens)
+    req_ids: list[int] = []
+    for tok in req_list:
+        if tok not in control_ids:
+            raise KeyError(f"Missing required control token {tok!r} in control_ids")
+        req_ids.append(int(control_ids[tok]))
+    return unused_ids, req_list, req_ids
 
-    `<|unklang|>` is intentionally omitted from `required_tokens` because Cohere's official auto-LID works via
-    `dec.0.self_norm` RMSNorm direction even though its raw embedding norm is near the init floor.
-    """
-    emb = np.asarray(embed_weight, dtype=np.float32)
-    if emb.ndim != 2 or emb.shape[0] < 16:
-        raise ValueError(f"Expected 2D embedding weight [V, D], got {emb.shape}")
-    row_norms = np.linalg.norm(emb, axis=1)
+
+def _finish_control_token_vitality(
+    row_norms: np.ndarray,
+    unused_ids: Sequence[int],
+    unused_rows_f64: np.ndarray | None,
+    req_list: Sequence[str],
+    req_ids: Sequence[int],
+    req_rows_f64: np.ndarray | None,
+    *,
+    min_norm_ratio: float,
+    max_unused_centroid_cos: float,
+) -> dict[str, object]:
     median_norm = float(np.median(row_norms))
     if not (math.isfinite(median_norm) and median_norm > 0.0):
         raise ValueError(f"Non-finite or zero median embedding norm: {median_norm}")
     floor = min_norm_ratio * median_norm
 
     unused_centroid: np.ndarray | None = None
-    unused_ids: list[int] = []
-    if pieces is not None:
-        unused_ids = [
-            idx
-            for idx, piece in enumerate(pieces)
-            if idx < emb.shape[0] and piece.startswith("<|spltoken") and piece.endswith("|>")
-        ]
-        if len(unused_ids) >= 4:
-            centroid = np.mean(emb[unused_ids].astype(np.float64), axis=0)
-            c_norm = float(np.linalg.norm(centroid))
-            if math.isfinite(c_norm) and c_norm > 1e-12:
-                unused_centroid = (centroid / c_norm).astype(np.float64)
+    if unused_rows_f64 is not None and len(unused_ids) >= 4:
+        centroid = np.mean(unused_rows_f64, axis=0)
+        c_norm = float(np.linalg.norm(centroid))
+        if math.isfinite(c_norm) and c_norm > 1e-12:
+            unused_centroid = (centroid / c_norm).astype(np.float64)
 
     weak: dict[str, float] = {}
     collapsed_cos: dict[str, float] = {}
     checked: dict[str, float] = {}
     max_cos_seen = 0.0
-    for tok in required_tokens:
-        if tok not in control_ids:
-            raise KeyError(f"Missing required control token {tok!r} in control_ids")
-        tid = int(control_ids[tok])
+    for idx_t, tok in enumerate(req_list):
+        tid = req_ids[idx_t]
         n = float(row_norms[tid])
         checked[tok] = round(n, 6)
         if not math.isfinite(n) or n < floor:
             weak[tok] = round(n, 6)
-        if unused_centroid is not None and math.isfinite(n) and n > 1e-12:
-            cos = float(np.dot(emb[tid].astype(np.float64), unused_centroid) / n)
+        if unused_centroid is not None and req_rows_f64 is not None and math.isfinite(n) and n > 1e-12:
+            cos = float(np.dot(req_rows_f64[idx_t], unused_centroid) / n)
             max_cos_seen = max(max_cos_seen, cos)
             if not math.isfinite(cos) or cos > max_unused_centroid_cos:
                 collapsed_cos[tok] = round(cos, 4)
@@ -956,6 +963,101 @@ def validate_control_token_vitality(
         "unused_spltoken_count": len(unused_ids),
         "max_unused_centroid_cos": round(max_cos_seen, 4) if unused_centroid is not None else None,
     }
+
+
+def validate_control_token_vitality(
+    embed_weight: np.ndarray,
+    control_ids: Mapping[str, int],
+    *,
+    pieces: Sequence[str] | None = None,
+    required_tokens: Sequence[str] = COHERE_TRAINED_CONTROL_TOKENS,
+    min_norm_ratio: float = 0.50,
+    max_unused_centroid_cos: float = 0.50,
+) -> dict[str, object]:
+    """Eternal Law: verifies every trained prompt/language control token sits above the untrained embedding floor
+    AND stays geometrically separated from the unused `<|spltoken*|>` init centroid.
+
+    `<|unklang|>` is intentionally omitted from `required_tokens` because Cohere's official auto-LID works via
+    `dec.0.self_norm` RMSNorm direction even though its raw embedding norm is near the init floor.
+    """
+    raw = np.asarray(embed_weight)
+    if raw.ndim != 2 or raw.shape[0] < 16:
+        raise ValueError(f"Expected 2D embedding weight [V, D], got {raw.shape}")
+    n_vocab = int(raw.shape[0])
+    row_norms = np.empty(n_vocab, dtype=np.float32)
+    for r0 in range(0, n_vocab, 8192):
+        r1 = min(n_vocab, r0 + 8192)
+        blk = np.asarray(raw[r0:r1], dtype=np.float32)
+        row_norms[r0:r1] = np.sqrt(np.einsum("ij,ij->i", blk, blk))
+    unused_ids, req_list, req_ids = _resolve_vitality_subset_ids(n_vocab, control_ids, pieces, required_tokens)
+    unused_rows = np.array(raw[unused_ids], dtype=np.float64, copy=True) if len(unused_ids) >= 4 else None
+    req_rows = np.array(raw[req_ids], dtype=np.float64, copy=True) if (unused_rows is not None and req_ids) else None
+    del raw, embed_weight
+    return _finish_control_token_vitality(
+        row_norms,
+        unused_ids,
+        unused_rows,
+        req_list,
+        req_ids,
+        req_rows,
+        min_norm_ratio=min_norm_ratio,
+        max_unused_centroid_cos=max_unused_centroid_cos,
+    )
+
+
+def validate_matrix8_control_token_vitality(
+    lm_q: np.ndarray,
+    lm_scale: np.ndarray,
+    special_ids: np.ndarray,
+    special_vecs: np.ndarray,
+    control_ids: Mapping[str, int],
+    *,
+    pieces: Sequence[str] | None = None,
+    required_tokens: Sequence[str] = COHERE_TRAINED_CONTROL_TOKENS,
+    min_norm_ratio: float = 0.50,
+    max_unused_centroid_cos: float = 0.50,
+) -> dict[str, object]:
+    """Zero-materialization Matrix8 `dec.lm_head` + FP32 `dec.embed_special` vitality check (~20 MiB vs 1.3 GiB)."""
+    if lm_q.ndim != 2 or lm_q.shape[0] < 16 or lm_scale.shape != (lm_q.shape[0],):
+        raise ValueError(f"Incompatible Matrix8 lm_head shapes: q={lm_q.shape}, scale={lm_scale.shape}")
+    n_vocab = int(lm_q.shape[0])
+    row_norms = np.empty(n_vocab, dtype=np.float32)
+    for r0 in range(0, n_vocab, 8192):
+        r1 = min(n_vocab, r0 + 8192)
+        blk = lm_q[r0:r1].astype(np.float32)
+        row_norms[r0:r1] = np.abs(lm_scale[r0:r1]) * np.sqrt(np.einsum("ij,ij->i", blk, blk))
+    row_norms[special_ids] = np.linalg.norm(special_vecs.astype(np.float32, copy=False), axis=1)
+    sp_map = {int(tid): idx_s for idx_s, tid in enumerate(special_ids.tolist())}
+    unused_ids, req_list, req_ids = _resolve_vitality_subset_ids(n_vocab, control_ids, pieces, required_tokens)
+
+    def _copy_rows(
+        ids_seq: Sequence[int],
+        q_mat: np.ndarray,
+        scale_vec: np.ndarray,
+        sp_vecs: np.ndarray,
+    ) -> np.ndarray:
+        arr_ids = np.asarray(ids_seq, dtype=np.int64)
+        rows = (q_mat[arr_ids].astype(np.float32) * scale_vec[arr_ids, None]).astype(np.float64)
+        for out_i, tid in enumerate(ids_seq):
+            ov_i = sp_map.get(int(tid))
+            if ov_i is not None:
+                rows[out_i] = sp_vecs[ov_i].astype(np.float64)
+        return rows
+
+    unused_rows = _copy_rows(unused_ids, lm_q, lm_scale, special_vecs) if len(unused_ids) >= 4 else None
+    req_rows = _copy_rows(req_ids, lm_q, lm_scale, special_vecs) if (unused_rows is not None and req_ids) else None
+    # Release all caller mmap views before raising any validation error so exception tracebacks never pin mmap buffers.
+    del lm_q, lm_scale, special_ids, special_vecs
+    return _finish_control_token_vitality(
+        row_norms,
+        unused_ids,
+        unused_rows,
+        req_list,
+        req_ids,
+        req_rows,
+        min_norm_ratio=min_norm_ratio,
+        max_unused_centroid_cos=max_unused_centroid_cos,
+    )
 
 
 def validate_bundle_jetsam_budget(

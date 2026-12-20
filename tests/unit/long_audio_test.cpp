@@ -1012,6 +1012,44 @@ int main() {
         merge_overlap_words(big_a, big_b, ov_start, ov_end);
         check(big_a.size() == kBigWords && big_a.front().text == "w0" && big_a.back().text == "w71",
               "merge_overlap_words heap-spill fallback (>64 overlap words) preserves exact 1:1 alignment");
+
+        // Single-piece (n <= chunk_limit()) fast path in Transcriber::words():
+        // 1. Silent single piece skips transcribe_words() and sets timing().chunks == 1.
+        // 2. 1-word leading-silence attention-sink piece repairs frame-0 timestamp via voiced_span identically to transcribe_long().
+        class SinglePieceFastPathModel final : public Transcriber {
+          public:
+            size_t calls = 0;
+            const char *encoder_device() const override { return "test"; }
+
+          protected:
+            size_t max_chunk_samples() const override { return 8 * sample_rate; }
+            std::string transcribe(const float *, size_t, Language) override { return {}; }
+            std::vector<Word> transcribe_words(const float *, size_t, Language) override {
+                ++calls;
+                return {{"Hello.", 0, 3200, 0.92f, 0.8f}};
+            }
+        };
+        SinglePieceFastPathModel sp_model;
+        std::vector<float> silent_single(2 * sample_rate, 0.f);
+        const auto sp_silent = sp_model.words(silent_single, Language::en);
+        check(sp_silent.empty() && sp_model.calls == 0 && sp_model.timing().chunks == 1,
+              "single-piece fast path: skips silent clip without invoking transcribe_words and sets chunks == 1");
+
+        std::vector<float> late_voice(4 * sample_rate, 0.f);
+        for (size_t i = 2 * sample_rate; i < 3 * sample_rate; ++i)
+            late_voice[i] = spoken_sample(i);
+        const auto sp_voiced = sp_model.words(late_voice, Language::en);
+        SinglePieceFastPathModel sp_stream_model;
+        size_t sp_pos = 0;
+        const auto sp_streamed = hear(sp_stream_model, [&](float *dst, size_t max) {
+            const size_t n = std::min(max, late_voice.size() - sp_pos);
+            std::copy_n(late_voice.data() + sp_pos, n, dst);
+            sp_pos += n;
+            return n;
+        });
+        check(sp_model.calls == 1 && sp_voiced.size() == 1 && sp_voiced[0].start_sample >= sample_rate &&
+                  same_words(sp_voiced, sp_streamed.words) && sp_model.timing().chunks == 1,
+              "single-piece fast path: repairs 1-word frame-0 attention-sink timestamp identically to transcribe_long()");
     }
 
     if (failures)

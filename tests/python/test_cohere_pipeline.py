@@ -2360,3 +2360,64 @@ def test_audit_cohere_mlmodelc_stage_accepts_multi_output_mb_split(tmp_path: Pat
     )
     assert rep["swiglu_gauged_ops"] == 2
     assert rep["pw2_gauged_ops"] == 1
+
+
+def test_matrix8_zero_materialization_vitality_and_l1_bitset_q4_lut_packer() -> None:
+    """validate_matrix8_control_token_vitality matches dense float32 vitality and _pack_q4_lut_tensor handles +-0."""
+    from ane_weights.cohere.spec import (
+        COHERE_TRAINED_CONTROL_TOKENS,
+        validate_control_token_vitality,
+        validate_matrix8_control_token_vitality,
+    )
+
+    exporter = _load_exporter_module()
+    rng = np.random.default_rng(20261224)
+    n_vocab, d_hid = 96, 32
+    emb = rng.normal(0.0, 0.12, size=(n_vocab, d_hid)).astype(np.float32)
+    unused_dir = np.ones(d_hid, dtype=np.float32) / np.sqrt(float(d_hid))
+    pieces = [f"tok_{i}" for i in range(n_vocab)]
+    for i in range(72, 84):
+        pieces[i] = f"<|spltoken{i}|>"
+        emb[i] = unused_dir * np.float32(0.03)
+    control_ids: dict[str, int] = {}
+    for idx, tok in enumerate(COHERE_TRAINED_CONTROL_TOKENS):
+        control_ids[tok] = idx
+        pieces[idx] = tok
+        v = rng.normal(0.0, 0.2, size=(d_hid,)).astype(np.float32)
+        v -= np.dot(v, unused_dir) * unused_dir
+        emb[idx] = (v / np.linalg.norm(v)) * np.float32(0.45)
+
+    lm_q, lm_scale = exporter.quantize_matrix8_i8(emb)
+    sp_ids = np.array(sorted(control_ids.values()), dtype=np.uint16)
+    sp_vecs = emb[sp_ids].copy()
+    dense_emb = lm_q.astype(np.float32) * lm_scale[:, None]
+    dense_emb[sp_ids] = sp_vecs
+
+    vit_dense = validate_control_token_vitality(dense_emb, control_ids, pieces=pieces)
+    vit_mat8 = validate_matrix8_control_token_vitality(lm_q, lm_scale, sp_ids, sp_vecs, control_ids, pieces=pieces)
+    assert vit_mat8 == vit_dense
+
+    bad_sp_vecs = sp_vecs.copy()
+    bad_sp_vecs[0] = unused_dir * np.float32(0.45)
+    with pytest.raises(ValueError, match="aligned with unused"):
+        validate_matrix8_control_token_vitality(lm_q, lm_scale, sp_ids, bad_sp_vecs, control_ids, pieces=pieces)
+
+    # L1-resident uint16 Q4 LUT packer canonicalizes -0.0/+0.0, round-trips via _PackedQ4Weights, and rejects >16.
+    palette = np.linspace(-1.5, 1.5, 12, dtype=np.float16)
+    palette[5] = np.float16(0.0)
+    w_f16 = rng.choice(palette, size=(64, 32))
+    w_f16[0, 0] = np.float16(-0.0)
+    w_f16[0, 1] = np.float16(+0.0)
+    w_f16[32:, :] = np.float16(-0.25)
+    store = exporter._PackedQ4Weights()
+    store.set_packed("op0", w_f16, group_size=32, n_centroids=16)
+    roundtrip = store["op0"]
+    np.testing.assert_array_equal(roundtrip, np.where(w_f16 == np.float16(0.0), np.float16(0.0), w_f16))
+
+    too_many = np.tile(np.linspace(-1.0, 1.0, 17, dtype=np.float16), 64)[: 32 * 32].reshape(32, 32)
+    with pytest.raises(RuntimeError, match="exceeded 16 FP16 centroids"):
+        exporter._pack_q4_lut_tensor(too_many, group_size=32, n_centroids=16)
+    nan_w = w_f16.copy()
+    nan_w[0, 0] = np.float16(np.nan)
+    with pytest.raises(ValueError, match="NaN"):
+        exporter._pack_q4_lut_tensor(nan_w, group_size=32, n_centroids=16)

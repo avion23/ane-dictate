@@ -885,7 +885,21 @@ void purge_e5_cache_vault_and_stamps_for_current_os(const char *reason) {
 struct IosE5Env {
     std::string os_ver;
     fs::path vault_root;
+    std::string bin_id;
 };
+
+IosE5Env make_ios_e5_env() {
+    return IosE5Env{os_build_version(), ensure_e5_vault_root_dir(), current_binary_identity_hex()};
+}
+
+std::string stage_cache_fingerprint_for_env(const std::vector<fs::path> &stage_paths, const IosE5Env &env,
+                                            const char *function_name = nullptr) {
+    const std::string_view fn =
+        (function_name && function_name[0] != '\0') ? std::string_view(function_name) : std::string_view{};
+    if (!env.bin_id.empty())
+        return e5rt::stage_cache_fingerprint(stage_paths, env.os_ver, fn, env.bin_id);
+    return e5rt::stage_cache_fingerprint(stage_paths, env.os_ver, fn, current_binary_identity_hex());
+}
 
 void emit_ios_load_timing_log(const char *line) noexcept {
     if (!line)
@@ -1076,11 +1090,11 @@ CohereBucketChain make_cohere_chain(const std::vector<fs::path> &stage_paths, in
     size_t max_parallel_stages = allow_parallel_warm ? k_cnt : 1;
 #if TARGET_OS_IPHONE
     bool needs_vault_snapshot = false;
-    const IosE5Env local_env = ios_env ? *ios_env : IosE5Env{os_build_version(), ensure_e5_vault_root_dir()};
+    const IosE5Env local_env = ios_env ? *ios_env : make_ios_e5_env();
     const e5rt::E5CacheCounts e5_counts = prechecked ? prechecked->counts : count_e5_cache_entries(local_env.os_ver);
     const std::string stamp_fp =
         prechecked ? prechecked->stamp_fp
-                   : stage_cache_fingerprint_for_binary(stage_paths, local_env.os_ver, function_name);
+                   : stage_cache_fingerprint_for_env(stage_paths, local_env, function_name);
     const fs::path stamp_file = prechecked ? prechecked->stamp_file : warm_stamp_path(local_env.vault_root, stamp_fp);
     bool had_stamp = prechecked ? prechecked->had_stamp : e5rt::has_warm_stamp(stamp_file, stamp_fp);
     const size_t min_entries = std::max(k_cnt, min_coherent_entries);
@@ -1373,9 +1387,9 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
 #if TARGET_OS_IPHONE
         const auto t_load_all0 = Clock::now();
         const auto t_e5_0 = Clock::now();
-        const IosE5Env ios_env{os_build_version(), ensure_e5_vault_root_dir()};
+        const IosE5Env ios_env = make_ios_e5_env();
         const std::string large_stamp_fp =
-            stage_cache_fingerprint_for_binary(paths.t112_stages, ios_env.os_ver, fn_large);
+            stage_cache_fingerprint_for_env(paths.t112_stages, ios_env, fn_large);
         const fs::path large_stamp_file = warm_stamp_path(ios_env.vault_root, large_stamp_fp);
         const bool had_large_stamp = e5rt::has_warm_stamp(large_stamp_file, large_stamp_fp);
         e5rt::E5CacheCounts e5_counts = count_e5_cache_entries(ios_env.os_ver);
@@ -1404,7 +1418,7 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
             std::optional<PrecheckedIosE5State> prechecked_small;
             if (!large_e5_warm && load_small) {
                 const std::string small_stamp_fp =
-                    stage_cache_fingerprint_for_binary(paths.t32_stages, ios_env.os_ver, fn_small);
+                    stage_cache_fingerprint_for_env(paths.t32_stages, ios_env, fn_small);
                 const fs::path small_stamp_file = warm_stamp_path(ios_env.vault_root, small_stamp_fp);
                 const bool had_small_stamp = e5rt::has_warm_stamp(small_stamp_file, small_stamp_fp);
                 const size_t min_dual_entries = min_e5_entries + paths.t32_stages.size();
@@ -1748,12 +1762,14 @@ class CohereCoreML final : public CohereBackend {
     int cached_enc_mel_frames_ = 0;
     int cached_enc_valid_t_ = 0;
     int cached_enc_bucket_cap_ = 0;
+    uint64_t cached_planar_epoch_ = 0;
 
     void invalidate_cached_encode() noexcept {
         cached_enc_eff_n_ = 0;
         cached_enc_mel_frames_ = 0;
         cached_enc_valid_t_ = 0;
         cached_enc_bucket_cap_ = 0;
+        cached_planar_epoch_ = 0;
     }
 
     uint64_t next_enc_epoch() noexcept {
@@ -1765,13 +1781,18 @@ class CohereCoreML final : public CohereBackend {
 
     // Widens row-major FP16 `src_f16` [valid_t][d_enc] (280 KiB max) into the idle `sub_scratch_.planar` FP32 buffer
     // (already sized to [d_enc][valid_t] by subsampling during frontend preparation and unused throughout decode),
-    // achieving 0-ULP bit-exact FP16->FP32 handoff with zero extra scratch allocation (-573 KiB peak RSS).
-    const float *widen_enc_row_to_planar(const ScratchVec<float16_t> &src_f16, int valid_t, int d_enc) {
+    // achieving 0-ULP bit-exact FP16->FP32 handoff with zero extra scratch allocation (-573 KiB peak RSS), and
+    // reusing `sub_scratch_.planar` in O(1) when `epoch` matches `cached_planar_epoch_` on exact-window cache hits.
+    const float *widen_enc_row_to_planar(const ScratchVec<float16_t> &src_f16, int valid_t, int d_enc,
+                                         uint64_t epoch = 0) {
         const size_t n_elem = size_t(valid_t) * size_t(d_enc);
+        if (epoch != 0 && cached_planar_epoch_ == epoch && sub_scratch_.planar.size() >= n_elem)
+            return sub_scratch_.planar.data();
         if (src_f16.size() < n_elem)
             throw std::logic_error("cohere-coreml: FP16 encoder handoff buffer smaller than valid_t * enc_hidden");
         float *dst_f32 = dsp::reset_buf(sub_scratch_.planar, n_elem);
         ane_io::f16_to_f32(src_f16.data(), dst_f32, n_elem);
+        cached_planar_epoch_ = epoch;
         return dst_f32;
     }
 
@@ -1805,6 +1826,7 @@ class CohereCoreML final : public CohereBackend {
         const auto &mel = mel_.compute(samples, int(n), mel_frames, mel_scratch_);
         if (mel_frames <= 0)
             return {nullptr, 0, ms_since(t0)};
+        cached_planar_epoch_ = 0;
         int valid_t = 0;
         const auto &planar_x = sub_.run(mel.data(), mel_frames, sub_scratch_, valid_t, decoder_.mutable_team(lanes_));
         const auto t1 = Clock::now();
@@ -1926,7 +1948,7 @@ class CohereCoreML final : public CohereBackend {
             ++timing_.exact_window_hits;
             timing_.valid_frames += size_t(cached_enc_valid_t_);
             timing_.bucket_frames += size_t(cached_enc_bucket_cap_);
-            enc_out = widen_enc_row_to_planar(enc_row_, cached_enc_valid_t_, large_.enc_hidden);
+            enc_out = widen_enc_row_to_planar(enc_row_, cached_enc_valid_t_, large_.enc_hidden, enc_epoch_);
             return cached_enc_valid_t_;
         }
 
@@ -1938,12 +1960,12 @@ class CohereCoreML final : public CohereBackend {
         if (!prep.chain || prep.valid_t <= 0)
             return 0;
         record_encoder_timing(prep, run_prepared_ane_stages(*prep.chain, prep.valid_t, enc_row_));
-        (void)next_enc_epoch();
+        const uint64_t ep = next_enc_epoch();
         cached_enc_eff_n_ = eff_n;
         cached_enc_mel_frames_ = mel_frames;
         cached_enc_valid_t_ = prep.valid_t;
         cached_enc_bucket_cap_ = prep.chain->cap;
-        enc_out = widen_enc_row_to_planar(enc_row_, prep.valid_t, prep.chain->enc_hidden);
+        enc_out = widen_enc_row_to_planar(enc_row_, prep.valid_t, prep.chain->enc_hidden, ep);
         return prep.valid_t;
     }
 
@@ -1994,7 +2016,8 @@ class CohereCoreML final : public CohereBackend {
             const size_t curr_sz = plan[k].size;
             const int curr_vt = curr.valid_t;
             (void)run_overlapped_ane_and_decode(group, queue, next, run_curr_dec, [&] {
-                const float *enc_f32 = widen_enc_row_to_planar(enc_row_, curr_vt, curr.chain->enc_hidden);
+                const float *enc_f32 =
+                    widen_enc_row_to_planar(enc_row_, curr_vt, curr.chain->enc_hidden, enc_epoch_);
                 out[k] = decode_encoded_piece(enc_f32, curr_vt, curr_sz, language, nullptr, 0,
                                               curr.active_samples, enc_epoch_);
             });
@@ -2062,7 +2085,8 @@ class CohereCoreML final : public CohereBackend {
 
         const auto decode_active = [&](const ActiveStreamPiece &act, Timing &tm) -> std::vector<Word> {
             const Timing before = timing_;
-            const float *enc_f32 = widen_enc_row_to_planar(enc_row_, act.prep.valid_t, act.prep.chain->enc_hidden);
+            const float *enc_f32 =
+                widen_enc_row_to_planar(enc_row_, act.prep.valid_t, act.prep.chain->enc_hidden, enc_epoch_);
             std::vector<Word> words = decode_encoded_piece(enc_f32, act.prep.valid_t, act.size, language,
                                                            nullptr, 0, act.prep.active_samples, enc_epoch_);
             tm = {};
@@ -2193,8 +2217,8 @@ bool prewarm_cohere_stages(const std::vector<fs::path> &stage_paths, const char 
     if (k_cnt == 0)
         return false;
 #if TARGET_OS_IPHONE
-    const IosE5Env ios_env{os_build_version(), ensure_e5_vault_root_dir()};
-    const std::string stamp_fp = stage_cache_fingerprint_for_binary(stage_paths, ios_env.os_ver, fn_name);
+    const IosE5Env ios_env = make_ios_e5_env();
+    const std::string stamp_fp = stage_cache_fingerprint_for_env(stage_paths, ios_env, fn_name);
     const fs::path stamp_file = warm_stamp_path(ios_env.vault_root, stamp_fp);
     bool had_stamp = e5rt::has_warm_stamp(stamp_file, stamp_fp);
     e5rt::E5CacheCounts e5_counts = count_e5_cache_entries(ios_env.os_ver);

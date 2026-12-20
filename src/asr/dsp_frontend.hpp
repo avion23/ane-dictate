@@ -142,10 +142,16 @@ inline void apply_preemphasis(const float *prev, const float *cur, float *dst, s
         dst[i] = std::fma(prev[i], minus_preemphasis, cur[i]);
 }
 
-// Nonzero bin span [lo4, hi4) for a single mel band, aligned to 4-float NEON vectors inside [0, mel_half).
-struct MelBandSpan {
+// Nonzero bin span [lo4, hi4) for a single mel band, aligned to 4-float NEON vectors inside [0, mel_half),
+// with L1D-resident 16-byte-aligned packed weights when (hi4 - lo4) <= max_packed_bins (eliminating odd-stride
+// 257-float unaligned loads across 131.6 KiB on every mel frame while falling back transparently for wide bands).
+struct alignas(16) MelBandSpan {
+    static constexpr uint16_t max_packed_bins = 48;
+    alignas(16) std::array<float, max_packed_bins> packed_w{};
+    float nyq_w = 0.f;
     uint16_t lo4 = 0;
     uint16_t hi4 = 0;
+    uint8_t packed = 0;
 };
 
 inline std::array<MelBandSpan, mel_bands> compute_mel_band_spans(const float *filterbank, bool require_nonneg) {
@@ -164,9 +170,18 @@ inline std::array<MelBandSpan, mel_bands> compute_mel_band_spans(const float *fi
                 last_nz = k;
             }
         }
+        MelBandSpan &sp = spans[size_t(m)];
+        sp.nyq_w = row[mel_half];
         if (last_nz >= 0) {
-            spans[size_t(m)].lo4 = static_cast<uint16_t>(first_nz & ~3);
-            spans[size_t(m)].hi4 = static_cast<uint16_t>(std::min(mel_half, (last_nz + 4) & ~3));
+            sp.lo4 = static_cast<uint16_t>(first_nz & ~3);
+            sp.hi4 = static_cast<uint16_t>(std::min(mel_half, (last_nz + 4) & ~3));
+            const uint16_t span_len = static_cast<uint16_t>(sp.hi4 - sp.lo4);
+            if (span_len <= MelBandSpan::max_packed_bins) {
+                std::copy_n(row + sp.lo4, size_t(span_len), sp.packed_w.data());
+                sp.packed = 1;
+            }
+        } else {
+            sp.packed = 1;
         }
     }
     return spans;
@@ -282,13 +297,23 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
             constexpr float quarter = 0.25f;
             for (size_t f = begin; f < end; ++f) {
                 const float *xp = j.padded + f * size_t(mel_hop);
-                vDSP_vmul(xp, 2, j.hann, 2, split.realp, 1, mel_half);
-                vDSP_vmul(xp + 1, 2, j.hann + 1, 2, split.imagp, 1, mel_half);
+                for (int k = 0; k < mel_half; k += 4) {
+                    const float32x4x2_t x2 = vld2q_f32(xp + size_t(k) * 2);
+                    const float32x4x2_t h2 = vld2q_f32(j.hann + size_t(k) * 2);
+                    vst1q_f32(split.realp + k, vmulq_f32(x2.val[0], h2.val[0]));
+                    vst1q_f32(split.imagp + k, vmulq_f32(x2.val[1], h2.val[1]));
+                }
                 vDSP_fft_zrip(j.setup, &split, 1, 9, kFFTDirection_Forward);
                 const float dc = 0.5f * split.realp[0], nyquist = 0.5f * split.imagp[0];
                 float *row = power_buf.data();
-                vDSP_zvmags(&split, 1, row, 1, mel_half);
-                vDSP_vsmul(row, 1, &quarter, row, 1, mel_half);
+                for (int k = 0; k < mel_half; k += 8) {
+                    const float32x4_t r0 = vld1q_f32(split.realp + k);
+                    const float32x4_t m0 = vld1q_f32(split.imagp + k);
+                    const float32x4_t r1 = vld1q_f32(split.realp + k + 4);
+                    const float32x4_t m1 = vld1q_f32(split.imagp + k + 4);
+                    vst1q_f32(row + k, vmulq_n_f32(vaddq_f32(vmulq_f32(r0, r0), vmulq_f32(m0, m0)), quarter));
+                    vst1q_f32(row + k + 4, vmulq_n_f32(vaddq_f32(vmulq_f32(r1, r1), vmulq_f32(m1, m1)), quarter));
+                }
                 row[0] = dc * dc;
                 row[mel_half] = nyquist * nyquist;
 
@@ -299,12 +324,21 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
                 const float p_nyq = row[mel_half];
                 if (j.spans) {
                     for (int m = 0; m < mel_bands; ++m) {
-                        const float *fb = j.filterbank + size_t(m) * size_t(mel_bins);
-                        const MelBandSpan sp = j.spans[size_t(m)];
+                        const MelBandSpan &sp = j.spans[size_t(m)];
                         float32x4_t a = vdupq_n_f32(0.f);
-                        for (int k = int(sp.lo4); k < int(sp.hi4); k += 4)
-                            a = vfmaq_f32(a, vld1q_f32(row + k), vld1q_f32(fb + k));
-                        lm_row[m] = (vaddvq_f32(a) + p_nyq * fb[mel_half]) + j.log_guard;
+                        if (sp.packed) {
+                            const float *rp = row + sp.lo4;
+                            const float *wp = sp.packed_w.data();
+                            const int span_len = int(sp.hi4 - sp.lo4);
+                            for (int k = 0; k < span_len; k += 4)
+                                a = vfmaq_f32(a, vld1q_f32(rp + k), vld1q_f32(wp + k));
+                            lm_row[m] = (vaddvq_f32(a) + p_nyq * sp.nyq_w) + j.log_guard;
+                        } else {
+                            const float *fb = j.filterbank + size_t(m) * size_t(mel_bins);
+                            for (int k = int(sp.lo4); k < int(sp.hi4); k += 4)
+                                a = vfmaq_f32(a, vld1q_f32(row + k), vld1q_f32(fb + k));
+                            lm_row[m] = (vaddvq_f32(a) + p_nyq * fb[mel_half]) + j.log_guard;
+                        }
                     }
                 } else {
                     for (int m = 0; m < mel_bands; m += 4) {

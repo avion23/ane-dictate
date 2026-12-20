@@ -765,6 +765,25 @@ void test_mel_frontend() {
         check(m_sp.size() == m_dn.size() && std::memcmp(m_sp.data(), m_dn.data(), m_sp.size() * sizeof(float)) == 0,
               "sparse mel filterbank matches dense compute_log_mel_512 0-ULP bit-for-bit");
 
+        // Mixed packed (<=48-bin) + unpacked (>48-bin) + all-zero mel bands match dense 0-ULP across multi-lane STFT.
+        std::vector<float> mixed_fb = sparse_fb;
+        for (int k = 8; k < 92; ++k)
+            mixed_fb[3 * size_t(dictate::cohere::bins) + size_t(k)] = 0.03125f; // 84-bin wide band (> max_packed_bins)
+        std::fill_n(mixed_fb.data() + 7 * size_t(dictate::cohere::bins), size_t(dictate::cohere::bins), 0.f);
+        const auto mixed_spans = dictate::dsp::compute_mel_band_spans(mixed_fb.data(), true);
+        check(mixed_spans[0].packed == 1 && mixed_spans[3].packed == 0 && mixed_spans[7].packed == 1,
+              "MelBandSpan classifies narrow, wide (>48), and zero bands accurately");
+        dictate::cohere::CohereMelScratch sc_mix_sp, sc_mix_dn;
+        const auto &m_mix_sp = dictate::dsp::compute_log_mel_512(
+            audio.data(), int(audio.size()), f_sp, mixed_fb.data(), sparse_mel.hann512().data(), spec,
+            sc_mix_sp, fft.setup, 4, nullptr, mixed_spans.data());
+        const auto &m_mix_dn = dictate::dsp::compute_log_mel_512(
+            audio.data(), int(audio.size()), f_sp, mixed_fb.data(), sparse_mel.hann512().data(), spec,
+            sc_mix_dn, fft.setup, 1, nullptr, nullptr);
+        check(m_mix_sp.size() == m_mix_dn.size() &&
+                  std::memcmp(m_mix_sp.data(), m_mix_dn.data(), m_mix_sp.size() * sizeof(float)) == 0,
+              "mixed packed+wide multi-lane mel filterbank matches dense single-lane 0-ULP bit-for-bit");
+
         sparse_fb[10] = -0.01f;
         bool threw_neg = false;
         try {

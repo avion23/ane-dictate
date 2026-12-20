@@ -224,18 +224,39 @@ def _pack_q4_lut_tensor(
         raise ValueError(f"out_c={out_c} must be non-zero and divisible by group_size={group_size}")
     if n_centroids > 16:
         raise ValueError(f"Q4 LUTs support at most 16 centroids, got {n_centroids}")
+    if np.isnan(w_f16).any():
+        raise ValueError("Cannot pack non-finite NaN values into Q4 LUT tensor")
     n_groups = out_c // group_size
+    grp_elems = group_size * in_c
+    u_all = np.ascontiguousarray(w_f16).view(np.uint16).reshape(n_groups, grp_elems)
     lut_f16 = np.empty((n_groups, 16), dtype=np.float16)
-    idx_u8 = np.empty((n_groups, group_size * in_c), dtype=np.uint8)
+    idx_u8 = np.empty((n_groups, grp_elems), dtype=np.uint8)
+    # Reusable 128 KiB L1-resident uint16 bitset + LUT index map (O(N) 0-sort packing across all groups).
+    seen = np.zeros(65536, dtype=np.bool_)
+    table = np.zeros(65536, dtype=np.uint8)
+    ar16 = np.arange(16, dtype=np.uint8)
     for g in range(n_groups):
-        grp = w_f16[g * group_size : (g + 1) * group_size].ravel()
-        uniq, inv = np.unique(grp, return_inverse=True)
-        if uniq.size > n_centroids:
+        u = u_all[g]
+        seen[u] = True
+        if seen[0x8000]:
+            seen[0] = True
+            seen[0x8000] = False
+        raw = np.flatnonzero(seen).astype(np.uint16)
+        seen[raw] = False
+        k = int(raw.size)
+        if k > n_centroids:
             raise RuntimeError(f"GPTQ-W4 output exceeded {n_centroids} FP16 centroids per {group_size} rows")
-        lut_f16[g, : uniq.size] = uniq
-        if uniq.size < 16:
-            lut_f16[g, uniq.size :] = uniq[-1] if uniq.size > 0 else np.float16(0.0)
-        idx_u8[g] = inv.astype(np.uint8)
+        if k == 0:
+            lut_f16[g] = np.float16(0.0)
+            idx_u8[g] = np.uint8(0)
+            continue
+        uniq = np.sort(raw.view(np.float16))
+        table[uniq.view(np.uint16)] = ar16[:k]
+        table[0x8000] = table[0]
+        idx_u8[g] = table[u]
+        lut_f16[g, :k] = uniq
+        if k < 16:
+            lut_f16[g, k:] = uniq[-1]
     flat_idx = idx_u8.ravel()
     if flat_idx.size & 1:
         flat_idx = np.concatenate([flat_idx, np.zeros(1, dtype=np.uint8)])
