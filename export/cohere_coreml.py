@@ -52,6 +52,7 @@ from ane_weights.cohere.hf_bundle import (  # noqa: E402
 from ane_weights.cohere.model import fold_depthwise_bn  # noqa: E402
 from ane_weights.cohere.spec import (  # noqa: E402
     COHERE_ENCODER_MIL_LINEAR_SUFFIXES,
+    COHERE_Q8_MAX_SAFE_FP8_SCALE,
     COHERE_SPECIAL_EMBED_OVERRIDE_TOKENS,
     COHERE_SUPPORTED_LANGUAGES,
     PW2_DOWN_GAUGE,
@@ -426,21 +427,31 @@ class StreamingHessian:
 
         mu_batch = weighted_sum / w_batch
         css_batch = np.zeros((self.in_c, self.in_c), dtype=np.float64)
+        slab_rows = min(row_step, max(1, n_batch))
+        slab = np.empty((slab_rows, self.in_c), dtype=np.float64)
+        filled = 0
         for acts, norm_sw in zip(clips, norm_sws, strict=True):
             a2d_raw = np.asarray(acts).reshape(-1, self.in_c)
             n_b = int(a2d_raw.shape[0])
-            for r0 in range(0, n_b, row_step):
-                r1 = min(n_b, r0 + row_step)
-                chunk = a2d_raw[r0:r1]
-                yc = (chunk if chunk.dtype == np.float64 else chunk.astype(np.float64)) - mu_batch[None, :]
-                if norm_sw is None:
-                    css_batch += yc.T @ yc
-                elif isinstance(norm_sw, float):
-                    yc *= math.sqrt(norm_sw)
-                    css_batch += yc.T @ yc
-                else:
-                    yc *= np.sqrt(norm_sw[r0:r1])[:, None]
-                    css_batch += yc.T @ yc
+            pos = 0
+            while pos < n_b:
+                take = min(n_b - pos, slab_rows - filled)
+                chunk = a2d_raw[pos : pos + take]
+                dst = slab[filled : filled + take]
+                np.subtract(chunk, mu_batch[None, :], out=dst, casting="unsafe")
+                if isinstance(norm_sw, float):
+                    dst *= math.sqrt(norm_sw)
+                elif norm_sw is not None:
+                    dst *= np.sqrt(norm_sw[pos : pos + take])[:, None]
+                filled += take
+                pos += take
+                if filled == slab_rows:
+                    css_batch += slab.T @ slab
+                    filled = 0
+        if filled > 0:
+            active_slab = slab[:filled]
+            css_batch += active_slab.T @ active_slab
+        del slab
 
         if self.n_tokens == 0:
             self._mean = mu_batch
@@ -1064,7 +1075,7 @@ def run_sequential_cohere_gptq_w4(
     q4_plan: Mapping[str, tuple[PrecisionTier, str]],
     fp8_scales: Mapping[str, float] | None = None,
     damp_rel: float = 1e-2,
-    block_cols: int = 128,
+    block_cols: int = 64,
     group_rows: int = 32,
     n_centroids: int = 16,
     actorder: bool = True,
@@ -1199,6 +1210,9 @@ def run_sequential_cohere_gptq_w4(
     override_linear_ops = _PackedQ4Weights()
     override_biases: dict[str, np.ndarray] = {}
     op_reports: dict[str, dict[str, float | int]] = {}
+    pw2_fp8_scales: dict[str, float] = {}
+    pw2_w4_rel_act_errors: dict[str, float] = {}
+    pw2_profile_ops: dict[str, dict[str, float | str]] = {}
 
     def _solve_w4_matrix(
         op_label: str,
@@ -1346,6 +1360,16 @@ def run_sequential_cohere_gptq_w4(
             (probs @ v.astype(np.float64)).transpose(1, 0, 2).reshape(t_len, cfg.enc_hidden), f"{tag}_ctx"
         ).astype(np.float32)
 
+    clip_bounds: list[tuple[int, int]] = []
+    _cur = 0
+    for _hc in h_clips:
+        _nxt = _cur + int(_hc.shape[0])
+        clip_bounds.append((_cur, _nxt))
+        _cur = _nxt
+
+    def _slice_clips(mat_all: np.ndarray) -> list[np.ndarray]:
+        return [mat_all[s:e] for s, e in clip_bounds]
+
     def _run_swiglu_subblock(l_idx: int, ff_tag: str, norm_key: str, ff_key: str) -> None:
         p = f"encoder.layers.{l_idx}."
         op_gu = f"l{l_idx}_{ff_tag}_gu"
@@ -1365,66 +1389,68 @@ def run_sequential_cohere_gptq_w4(
         down_w_f16 = _checked_f16(down_w, f"{op_down}.weight").astype(np.float32)
         down_b_f16 = _checked_f16(down_b, f"{op_down}.bias").astype(np.float32)
 
-        n_in_clips = [cohere_ane_rmsnorm(hc, norm_w, eps_f16=eps_f16, guarded=guarded) for hc in h_clips]
+        h_all = np.concatenate(h_clips, axis=0)
+        n_in_all = cohere_ane_rmsnorm(h_all, norm_w, eps_f16=eps_f16, guarded=guarded)
+        n_in_clips = _slice_clips(n_in_all)
         fw_clips = [
             _inv_residual_frame_weights(hc, cw) if jlens_weighting else np.full(hc.shape[0], cw, dtype=np.float64)
             for hc, cw in zip(h_clips, c_priors, strict=True)
         ]
+        fw_all = np.concatenate(fw_clips, axis=0)
 
         hess_gu = StreamingHessian(cfg.enc_hidden) if op_tiers[op_gu] is PrecisionTier.W4_LUT else None
         rw_gu: np.ndarray | None = None
         if hess_gu is not None:
             down_col_e = np.sum((res_chan_w[:, None] ** 2) * (down_w.astype(np.float64) ** 2), axis=0)
-            gate_j_acc = np.zeros(cfg.enc_ffn, dtype=np.float64)
-            up_j_acc = np.zeros(cfg.enc_ffn, dtype=np.float64)
-            w_tot = 0.0
             hess_gu.update_batch(n_in_clips, fw_clips)
-            for n_in, fw_arr in zip(n_in_clips, fw_clips, strict=True):
-                if jlens_weighting:
-                    gu_pre = _linear(n_in, gu_w_f16, gu_b_f16).astype(np.float64)
+            if jlens_weighting:
+                w_tot = float(np.sum(fw_all))
+                if w_tot > 0.0:
+                    gu_pre = _linear(n_in_all, gu_w_f16, gu_b_f16).astype(np.float64)
                     g_pre = np.clip(gu_pre[:, : cfg.enc_ffn], -60.0, 60.0)
                     u_pre = gu_pre[:, cfg.enc_ffn :] * float(inv_swiglu_gauge)
                     sig_g = 1.0 / (1.0 + np.exp(-g_pre))
                     silu_g = g_pre * sig_g
                     dsilu_g = sig_g * (1.0 + g_pre * (1.0 - sig_g))
-                    gate_j_acc += fw_arr @ ((dsilu_g * u_pre) ** 2)
-                    up_j_acc += fw_arr @ ((silu_g * float(inv_swiglu_gauge)) ** 2)
-                    w_tot += float(np.sum(fw_arr))
-            if jlens_weighting and w_tot > 0.0:
-                rw_gate = _normalize_bounded_row_weights(np.sqrt((gate_j_acc / w_tot) * down_col_e))
-                rw_up = _normalize_bounded_row_weights(np.sqrt((up_j_acc / w_tot) * down_col_e))
-                rw_gu = np.concatenate([rw_gate, rw_up], axis=0)
+                    gate_j_acc = fw_all @ ((dsilu_g * u_pre) ** 2)
+                    up_j_acc = fw_all @ ((silu_g * float(inv_swiglu_gauge)) ** 2)
+                    del gu_pre, g_pre, u_pre, sig_g, silu_g, dsilu_g
+                    rw_gate = _normalize_bounded_row_weights(np.sqrt((gate_j_acc / w_tot) * down_col_e))
+                    rw_up = _normalize_bounded_row_weights(np.sqrt((up_j_acc / w_tot) * down_col_e))
+                    rw_gu = np.concatenate([rw_gate, rw_up], axis=0)
         w_gu_q, b_gu_q = _solve_op(op_gu, gu_w, gu_b, hess_gu, row_weights=rw_gu)
         del hess_gu
 
-        mid_clips: list[np.ndarray] = []
+        gu_all = _checked_f16(_linear(n_in_all, w_gu_q, b_gu_q), f"{op_gu}_out").astype(np.float32)
+        ug_all = _checked_f16(gu_all[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ug").astype(np.float32)
+        mid_all = _checked_f16(_silu_np(gu_all[:, : cfg.enc_ffn]) * ug_all, f"{op_down}_mid").astype(np.float32)
+        del gu_all, ug_all
+        mid_clips = _slice_clips(mid_all)
+
         hess_down = StreamingHessian(cfg.enc_ffn) if op_tiers[op_down] is PrecisionTier.W4_LUT else None
-        cross_rx = (
-            np.zeros((cfg.enc_hidden, cfg.enc_ffn), dtype=np.float64)
-            if (hess_down is not None and use_gptaq)
-            else None
-        )
+        cross_rx: np.ndarray | None = None
         cross_w_tot = 0.0
-        for idx, (n_in, fw_arr) in enumerate(zip(n_in_clips, fw_clips, strict=True)):
-            gu = _checked_f16(_linear(n_in, w_gu_q, b_gu_q), f"{op_gu}_out").astype(np.float32)
-            ug = _checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ug").astype(np.float32)
-            mid = _checked_f16(_silu_np(gu[:, : cfg.enc_ffn]) * ug, f"{op_down}_mid").astype(np.float32)
-            mid_clips.append(mid)
-            if use_gptaq:
-                nt_in = cohere_ane_rmsnorm(h_teacher[idx], norm_w, eps_f16=eps_f16, guarded=guarded)
-                gu_t = _checked_f16(_linear(nt_in, gu_w_f16, gu_b_f16), f"{op_gu}_t").astype(np.float32)
-                ug_t = _checked_f16(gu_t[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ugt").astype(np.float32)
-                mid_t = _checked_f16(_silu_np(gu_t[:, : cfg.enc_ffn]) * ug_t, f"{op_down}_midt").astype(np.float32)
-                dy_t = _linear(mid_t, down_w_f16, down_b_f16).astype(np.float64)
-                if cross_rx is not None:
-                    dy_s0 = _linear(mid, down_w, down_b_f16).astype(np.float64)
-                    h_diff = h_teacher[idx].astype(np.float64) - h_clips[idx].astype(np.float64)
-                    res_err = (dy_t - dy_s0) + 0.20 * h_diff
-                    cross_rx += (res_err * fw_arr[:, None]).T @ mid.astype(np.float64)
-                    cross_w_tot += float(np.sum(fw_arr))
-                h_teacher[idx] = _checked_f16(
-                    h_teacher[idx].astype(np.float64) + dy_t, f"{op_down}_tres"
-                ).astype(np.float32)
+        if use_gptaq:
+            ht_all = np.concatenate(h_teacher, axis=0)
+            nt_in_all = cohere_ane_rmsnorm(ht_all, norm_w, eps_f16=eps_f16, guarded=guarded)
+            gu_t_all = _checked_f16(_linear(nt_in_all, gu_w_f16, gu_b_f16), f"{op_gu}_t").astype(np.float32)
+            ug_t_all = _checked_f16(gu_t_all[:, cfg.enc_ffn :] * inv_swiglu_gauge, f"{op_down}_ugt").astype(np.float32)
+            mid_t_all = _checked_f16(_silu_np(gu_t_all[:, : cfg.enc_ffn]) * ug_t_all, f"{op_down}_midt").astype(
+                np.float32
+            )
+            del nt_in_all, gu_t_all, ug_t_all
+            dy_t_all = _linear(mid_t_all, down_w_f16, down_b_f16).astype(np.float64)
+            del mid_t_all
+            if hess_down is not None:
+                dy_s0_all = _linear(mid_all, down_w, down_b_f16).astype(np.float64)
+                res_err_all = (dy_t_all - dy_s0_all) + 0.20 * (ht_all.astype(np.float64) - h_all.astype(np.float64))
+                cross_rx = (res_err_all * fw_all[:, None]).T @ mid_all.astype(np.float64)
+                cross_w_tot = float(np.sum(fw_all))
+                del dy_s0_all, res_err_all
+            ht_next_all = _checked_f16(ht_all.astype(np.float64) + dy_t_all, f"{op_down}_tres").astype(np.float32)
+            del ht_all, dy_t_all
+            for idx, (s, e) in enumerate(clip_bounds):
+                h_teacher[idx] = ht_next_all[s:e]
 
         down_moments: tuple[np.ndarray, np.ndarray, float, bool] | None = None
         if hess_down is not None:
@@ -1457,9 +1483,13 @@ def run_sequential_cohere_gptq_w4(
         )
         del hess_down, n_in_clips, down_moments
 
-        for idx, (hc, mid) in enumerate(zip(h_clips, mid_clips, strict=True)):
-            h_next = hc.astype(np.float64) + _linear(mid, w_down_q, b_down_q).astype(np.float64)
-            h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_{ff_tag}_res").astype(np.float32)
+        h_next_all = _checked_f16(
+            h_all.astype(np.float64) + _linear(mid_all, w_down_q, b_down_q).astype(np.float64),
+            f"l{l_idx}_{ff_tag}_res",
+        ).astype(np.float32)
+        del h_all, mid_all, mid_clips
+        for idx, (s, e) in enumerate(clip_bounds):
+            h_clips[idx] = h_next_all[s:e]
 
     for l_idx in range(l_lo, l_hi):
         if progress:
@@ -1489,7 +1519,9 @@ def run_sequential_cohere_gptq_w4(
         ao_w_f16 = _checked_f16(ao_w, f"{op_ao}.weight").astype(np.float32)
         ao_b_f16 = _checked_f16(ao_b, f"{op_ao}.bias").astype(np.float32)
 
-        na_clips = [cohere_ane_rmsnorm(hc, norm_att_w, eps_f16=eps_f16, guarded=guarded) for hc in h_clips]
+        h_att_all = np.concatenate(h_clips, axis=0)
+        na_all = cohere_ane_rmsnorm(h_att_all, norm_att_w, eps_f16=eps_f16, guarded=guarded)
+        na_clips = _slice_clips(na_all)
         fw_att_clips = [
             _inv_residual_frame_weights(hc, cw) if jlens_weighting else np.full(hc.shape[0], cw, dtype=np.float64)
             for hc, cw in zip(h_clips, c_priors, strict=True)
@@ -1751,11 +1783,15 @@ def run_sequential_cohere_gptq_w4(
             target_w_override=ao_target,
             precomputed_moments=ao_moments,
         )
-        del hess_ao, na_clips, ao_moments
-        for idx, (hc, ctx) in enumerate(zip(h_clips, ctx_clips, strict=True)):
-            h_next = hc.astype(np.float64) + _linear(ctx, w_ao_q, b_ao_q).astype(np.float64)
-            h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_att_res").astype(np.float32)
-        del ctx_clips
+        del hess_ao, na_clips, na_all, ao_moments
+        ctx_all = np.concatenate(ctx_clips, axis=0)
+        h_after_att_all = _checked_f16(
+            h_att_all.astype(np.float64) + _linear(ctx_all, w_ao_q, b_ao_q).astype(np.float64),
+            f"l{l_idx}_att_res",
+        ).astype(np.float32)
+        del h_att_all, ctx_all, ctx_clips
+        for idx, (s, e) in enumerate(clip_bounds):
+            h_clips[idx] = h_after_att_all[s:e]
 
         # 3. Conformer GLU + BN-Folded Depthwise Conv
         op_pw1 = f"l{l_idx}_pw1"
@@ -1784,11 +1820,14 @@ def run_sequential_cohere_gptq_w4(
         pw2_w_f16 = _checked_f16(pw2_w, f"{op_pw2}.weight").astype(np.float32)
         pw2_b_f16 = _checked_f16(pw2_b, f"{op_pw2}.bias").astype(np.float32)
 
-        nc_clips = [cohere_ane_rmsnorm(hc, norm_conv_w, eps_f16=eps_f16, guarded=guarded) for hc in h_clips]
+        h_conv_all = np.concatenate(h_clips, axis=0)
+        nc_all = cohere_ane_rmsnorm(h_conv_all, norm_conv_w, eps_f16=eps_f16, guarded=guarded)
+        nc_clips = _slice_clips(nc_all)
         fw_conv_clips = [
             _inv_residual_frame_weights(hc, cw) if jlens_weighting else np.full(hc.shape[0], cw, dtype=np.float64)
             for hc, cw in zip(h_clips, c_priors, strict=True)
         ]
+        fw_conv_all = np.concatenate(fw_conv_clips, axis=0)
 
         hess_pw1 = StreamingHessian(cfg.enc_hidden) if op_tiers[op_pw1] is PrecisionTier.W4_LUT else None
         rw_pw1: np.ndarray | None = None
@@ -1796,22 +1835,19 @@ def run_sequential_cohere_gptq_w4(
             dw_energy = np.sum(dw_w64[:, 0, :] ** 2, axis=-1)
             pw2_col_e = np.sum((res_chan_w[:, None] ** 2) * (pw2_w.astype(np.float64) ** 2), axis=0)
             chan_e = dw_energy * pw2_col_e
-            glu_a_acc = np.zeros(cfg.enc_hidden, dtype=np.float64)
-            glu_b_acc = np.zeros(cfg.enc_hidden, dtype=np.float64)
-            w_tot_pw1 = 0.0
             hess_pw1.update_batch(nc_clips, fw_conv_clips)
-            for nc, fw_arr in zip(nc_clips, fw_conv_clips, strict=True):
-                if jlens_weighting:
-                    pw1_pre = _linear(nc, pw1_w_f16, pw1_b_f16).astype(np.float64)
+            if jlens_weighting:
+                w_tot_pw1 = float(np.sum(fw_conv_all))
+                if w_tot_pw1 > 0.0:
+                    pw1_pre = _linear(nc_all, pw1_w_f16, pw1_b_f16).astype(np.float64)
                     a_pre = pw1_pre[:, : cfg.enc_hidden]
                     sig_b = 1.0 / (1.0 + np.exp(-np.clip(pw1_pre[:, cfg.enc_hidden :], -60.0, 60.0)))
-                    glu_a_acc += fw_arr @ (sig_b * sig_b)
-                    glu_b_acc += fw_arr @ ((a_pre * sig_b * (1.0 - sig_b)) ** 2)
-                    w_tot_pw1 += float(np.sum(fw_arr))
-            if jlens_weighting and w_tot_pw1 > 0.0:
-                rw_a = _normalize_bounded_row_weights(np.sqrt((glu_a_acc / w_tot_pw1) * chan_e))
-                rw_b = _normalize_bounded_row_weights(np.sqrt((glu_b_acc / w_tot_pw1) * chan_e))
-                rw_pw1 = np.concatenate([rw_a, rw_b], axis=0)
+                    glu_a_acc = fw_conv_all @ (sig_b * sig_b)
+                    glu_b_acc = fw_conv_all @ ((a_pre * sig_b * (1.0 - sig_b)) ** 2)
+                    del pw1_pre, a_pre, sig_b
+                    rw_a = _normalize_bounded_row_weights(np.sqrt((glu_a_acc / w_tot_pw1) * chan_e))
+                    rw_b = _normalize_bounded_row_weights(np.sqrt((glu_b_acc / w_tot_pw1) * chan_e))
+                    rw_pw1 = np.concatenate([rw_a, rw_b], axis=0)
         w_pw1_q, b_pw1_q = _solve_op(op_pw1, pw1_w, pw1_b, hess_pw1, row_weights=rw_pw1)
         del hess_pw1
 
@@ -1887,6 +1923,26 @@ def run_sequential_cohere_gptq_w4(
             )
         else:
             pw2_target = None
+        gauged_pw2_fp8 = max(float(np.max(np.abs(z_act))) for z_act in z_clips)
+        raw_pw2_fp8 = float(gauged_pw2_fp8 * float(PW2_DOWN_GAUGE))
+        if op_tiers[op_pw2] is PrecisionTier.Q8_CHANNEL and gauged_pw2_fp8 >= COHERE_Q8_MAX_SAFE_FP8_SCALE:
+            raise ValueError(
+                f"ANE Q8 MAC law VIOLATED on calibrated {op_pw2}: gauged_fp8_scale={gauged_pw2_fp8:.2f} "
+                f">= {COHERE_Q8_MAX_SAFE_FP8_SCALE:g}"
+            )
+        pw2_f16_mat = pw2_w.astype(np.float16)
+        pw2_peaks = np.max(np.abs(pw2_f16_mat), axis=1, keepdims=True)
+        pw2_scales = ((pw2_peaks - (-pw2_peaks)).astype(np.float16) / np.float16(254.0)).astype(np.float16)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            pw2_q_codes = np.where(
+                pw2_scales > np.float16(0.0),
+                np.clip(np.rint(pw2_f16_mat / pw2_scales), np.float16(-127.0), np.float16(127.0)),
+                np.float16(0.0),
+            ).astype(np.float32)
+        max_pw2_q8_mac = max(float(np.max(np.abs(z_act @ pw2_q_codes.T))) for z_act in z_clips)
+        del pw2_f16_mat, pw2_peaks, pw2_scales, pw2_q_codes
+        pw2_fp8_scales[f"{l_idx}.conv.pointwise_conv2"] = gauged_pw2_fp8
+
         w_pw2_q, b_pw2_q = _solve_op(
             op_pw2,
             pw2_w,
@@ -1897,9 +1953,27 @@ def run_sequential_cohere_gptq_w4(
             precomputed_moments=pw2_moments,
         )
         del hess_pw2, nc_clips, pw2_moments
+        pw2_err_sq = 0.0
+        pw2_ref_sq = 0.0
         for idx, (hc, z_act) in enumerate(zip(h_clips, z_clips, strict=True)):
-            h_next = hc.astype(np.float64) + _linear(z_act, w_pw2_q, b_pw2_q).astype(np.float64)
+            dy_fp16 = _linear(z_act, pw2_w_f16, pw2_b_f16).astype(np.float64)
+            dy_q = _linear(z_act, w_pw2_q, b_pw2_q).astype(np.float64)
+            diff_dy = dy_fp16 - dy_q
+            h_ref_c = hc.astype(np.float64) + dy_fp16
+            pw2_err_sq += float(np.sum(diff_dy * diff_dy))
+            pw2_ref_sq += float(np.sum(h_ref_c * h_ref_c))
+            h_next = hc.astype(np.float64) + dy_q
             h_clips[idx] = _checked_f16(h_next, f"l{l_idx}_conv_res").astype(np.float32)
+        pw2_rel_err = math.sqrt(pw2_err_sq / max(pw2_ref_sq, 1e-30))
+        if op_tiers[op_pw2] is PrecisionTier.W4_LUT:
+            pw2_w4_rel_act_errors[op_pw2] = pw2_rel_err
+        pw2_profile_ops[op_pw2] = {
+            "tier": op_tiers[op_pw2].value,
+            "gauged_fp8_scale": round(gauged_pw2_fp8, 4),
+            "raw_fp8_scale": round(raw_pw2_fp8, 4),
+            "max_q8_int8_mac": round(max_pw2_q8_mac, 2),
+            "rel_residual_err": round(pw2_rel_err, 6),
+        }
         del z_clips
 
         # 4. Macaron SwiGLU FFN 2
@@ -1933,9 +2007,244 @@ def run_sequential_cohere_gptq_w4(
         "mean_mse_gptq": mean_mse_gptq,
         "mean_mse_rtn": mean_mse_rtn,
         "mse_ratio": float(mean_mse_gptq / max(mean_mse_rtn, 1e-30)) if mean_mse_rtn is not None else None,
+        "pw2_fp8_scales": pw2_fp8_scales,
+        "pw2_w4_rel_act_errors": pw2_w4_rel_act_errors,
+        "pw2_profile": {
+            "profiled_ops": len(pw2_profile_ops),
+            "max_gauged_fp8_scale": round(max(pw2_fp8_scales.values(), default=0.0), 4),
+            "max_raw_fp8_scale": round(max(pw2_fp8_scales.values(), default=0.0) * float(PW2_DOWN_GAUGE), 4),
+            "max_w4_rel_residual_err": round(max(pw2_w4_rel_act_errors.values(), default=0.0), 6),
+            "ops": pw2_profile_ops,
+        },
         "ops": op_reports,
     }
     return override_linear_ops, override_biases, summary
+
+
+def profile_cohere_pw2_fp8_scales(
+    weights: Mapping[str, np.ndarray],
+    cfg: CohereConfig,
+    initial_hidden_states: Sequence[np.ndarray],
+    *,
+    layer_start: int = 0,
+    layer_end: int | None = None,
+    use_peak_guard: bool | None = None,
+) -> dict[str, object]:
+    """Profiles real deployed FP16-reference `pw2` (`silu(dw) / PW2_DOWN_GAUGE`) `fp8_scales` and INT8 MAC peaks."""
+    if not initial_hidden_states:
+        raise ValueError("profile_cohere_pw2_fp8_scales requires non-empty initial_hidden_states")
+    l_hi = cfg.enc_layers if layer_end is None else int(layer_end)
+    l_lo = int(layer_start)
+    if not (0 <= l_lo <= l_hi <= cfg.enc_layers):
+        raise ValueError(f"Invalid layer range [{l_lo}, {l_hi}) for enc_layers={cfg.enc_layers}")
+
+    h_clips: list[np.ndarray] = []
+    for idx, h in enumerate(initial_hidden_states):
+        arr = np.asarray(h, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != cfg.enc_hidden:
+            raise ValueError(
+                f"initial_hidden_states[{idx}] shape {arr.shape} incompatible with enc_hidden={cfg.enc_hidden}"
+            )
+        h_clips.append(_checked_f16(arr, "encoder input").astype(np.float32))
+
+    res_scale, lifted_eps = ane_rmsnorm_exponent_gauge(cfg.rms_norm_eps, cohere_ane_residual_scale(cfg))
+    eps_f16 = float(np.float16(max(lifted_eps, 9.536743e-7)))
+    guarded = (cfg.enc_layers >= 48) if use_peak_guard is None else bool(use_peak_guard)
+    inv_swiglu_gauge = np.float32(1.0 / SWIGLU_DOWN_GAUGE)
+    inv_pw2_gauge = np.float32(1.0 / PW2_DOWN_GAUGE)
+    ff_res_scale = float(cfg.ffn_residual_scale) * float(res_scale)
+    ff_down_weight_scale = ff_res_scale * float(SWIGLU_DOWN_GAUGE)
+    att_res_scale = float(res_scale)
+    conv_res_scale = float(res_scale)
+    pw2_weight_scale = conv_res_scale * float(PW2_DOWN_GAUGE)
+    inv_sqrt_d = float(np.float16(1.0 / math.sqrt(cfg.enc_head_dim)))
+    max_t = max(int(hc.shape[0]) for hc in h_clips)
+    cos_full_f16, sin_full_f16 = rope_cos_sin_tables(max_t, cfg.enc_head_dim, cfg.rope_theta)
+    cos_tab_f32 = cos_full_f16[0, 0].T[None, :, :].astype(np.float32)
+    sin_tab_f32 = sin_full_f16[0, 0].T[None, :, :].astype(np.float32)
+    half_d = cfg.enc_head_dim // 2
+
+    def _lin(x: np.ndarray, w: np.ndarray, b: np.ndarray | None) -> np.ndarray:
+        y = x.astype(np.float32) @ w.astype(np.float32).T
+        return y if b is None else (y + b.astype(np.float32)[None, :])
+
+    def _rope(xh: np.ndarray, t_len: int) -> np.ndarray:
+        xh_f16 = _checked_f16(xh, "qk_rmsnorm").astype(np.float32)
+        c = cos_tab_f32[:, :t_len, :]
+        s = sin_tab_f32[:, :t_len, :]
+        x1, x2 = xh_f16[:, :, :half_d], xh_f16[:, :, half_d:]
+        r1 = _checked_f16(x1 * c - x2 * s, "rope_r1").astype(np.float32)
+        r2 = _checked_f16(x2 * c + x1 * s, "rope_r2").astype(np.float32)
+        return np.concatenate([r1, r2], axis=-1)
+
+    gauged_scales: dict[str, float] = {}
+    raw_scales: dict[str, float] = {}
+    max_macs: dict[str, float] = {}
+    k_sz = cfg.conv_kernel
+    pad = k_sz // 2
+
+    for l_idx in range(l_lo, l_hi):
+        p = f"encoder.layers.{l_idx}."
+        # 1. FFN1
+        n1_w = weights[p + "norm_feed_forward1.weight"]
+        gu1_w = _checked_f16(
+            np.concatenate(
+                [weights[p + "feed_forward1.gate_proj.weight"], weights[p + "feed_forward1.up_proj.weight"]], axis=0
+            ),
+            f"l{l_idx}_ff1_gu.w",
+        ).astype(np.float32)
+        gu1_b = _checked_f16(
+            np.concatenate(
+                [weights[p + "feed_forward1.gate_proj.bias"], weights[p + "feed_forward1.up_proj.bias"]], axis=0
+            ),
+            f"l{l_idx}_ff1_gu.b",
+        ).astype(np.float32)
+        d1_w = _checked_f16(
+            weights[p + "feed_forward1.down_proj.weight"] * ff_down_weight_scale, f"l{l_idx}_ff1_down.w"
+        ).astype(np.float32)
+        d1_b = _checked_f16(weights[p + "feed_forward1.down_proj.bias"] * ff_res_scale, f"l{l_idx}_ff1_down.b").astype(
+            np.float32
+        )
+        for idx, hc in enumerate(h_clips):
+            n1 = cohere_ane_rmsnorm(hc, n1_w, eps_f16=eps_f16, guarded=guarded)
+            gu = _checked_f16(_lin(n1, gu1_w, gu1_b), "ff1_gu").astype(np.float32)
+            ug = _checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, "ff1_ug").astype(np.float32)
+            mid = _checked_f16(_silu_np(gu[:, : cfg.enc_ffn]) * ug, "ff1_mid").astype(np.float32)
+            h_clips[idx] = _checked_f16(hc.astype(np.float64) + _lin(mid, d1_w, d1_b), "ff1_res").astype(np.float32)
+
+        # 2. Self-Attention
+        na_w = weights[p + "norm_self_att.weight"]
+        w_q = weights[p + "self_attn.linear_q.weight"]
+        w_k = weights[p + "self_attn.linear_k.weight"]
+        lift = qk_subnormal_lift_scale(w_q, w_k)
+        qkv_w = _checked_f16(
+            np.concatenate([w_q * lift, w_k * lift, weights[p + "self_attn.linear_v.weight"]], axis=0),
+            f"l{l_idx}_qkv.w",
+        ).astype(np.float32)
+        qn_w = weights[p + "self_attn.q_norm.weight"]
+        kn_w = weights[p + "self_attn.k_norm.weight"]
+        ao_w = _checked_f16(weights[p + "self_attn.linear_out.weight"] * att_res_scale, f"l{l_idx}_ao.w").astype(
+            np.float32
+        )
+        ao_b = _checked_f16(weights[p + "self_attn.linear_out.bias"] * att_res_scale, f"l{l_idx}_ao.b").astype(
+            np.float32
+        )
+        for idx, hc in enumerate(h_clips):
+            na = cohere_ane_rmsnorm(hc, na_w, eps_f16=eps_f16, guarded=guarded)
+            t_len = na.shape[0]
+            qkv = _checked_f16(_lin(na, qkv_w, None), "qkv").astype(np.float32)
+            q = qkv[:, : cfg.enc_hidden].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
+            k = (
+                qkv[:, cfg.enc_hidden : 2 * cfg.enc_hidden]
+                .reshape(t_len, cfg.enc_heads, cfg.enc_head_dim)
+                .transpose(1, 0, 2)
+            )
+            v = qkv[:, 2 * cfg.enc_hidden :].reshape(t_len, cfg.enc_heads, cfg.enc_head_dim).transpose(1, 0, 2)
+            qh = _rope(cohere_ane_rmsnorm(q, qn_w, eps_f16=eps_f16, guarded=False), t_len)
+            kh = _rope(cohere_ane_rmsnorm(k, kn_w, eps_f16=eps_f16, guarded=False), t_len)
+            scores = (qh.astype(np.float64) * inv_sqrt_d) @ kh.astype(np.float64).transpose(0, 2, 1)
+            scores -= np.max(scores, axis=-1, keepdims=True)
+            exp_s = np.exp(scores)
+            probs = exp_s / np.sum(exp_s, axis=-1, keepdims=True)
+            ctx = _checked_f16(
+                (probs @ v.astype(np.float64)).transpose(1, 0, 2).reshape(t_len, cfg.enc_hidden), "ctx"
+            ).astype(np.float32)
+            h_clips[idx] = _checked_f16(hc.astype(np.float64) + _lin(ctx, ao_w, ao_b), "att_res").astype(np.float32)
+
+        # 3. Conformer Conv + pw2 fp8_scale measurement
+        nc_w = weights[p + "norm_conv.weight"]
+        pw1_w = _checked_f16(
+            weights[p + "conv.pointwise_conv1.weight"].reshape(2 * cfg.enc_hidden, cfg.enc_hidden), f"l{l_idx}_pw1.w"
+        ).astype(np.float32)
+        pw1_b = _checked_f16(weights[p + "conv.pointwise_conv1.bias"], f"l{l_idx}_pw1.b").astype(np.float32)
+        dw_w, dw_b = fold_depthwise_bn(
+            weights[p + "conv.depthwise_conv.weight"],
+            weights.get(p + "conv.depthwise_conv.bias"),
+            weights[p + "conv.batch_norm.weight"],
+            weights[p + "conv.batch_norm.bias"],
+            weights[p + "conv.batch_norm.running_mean"],
+            weights[p + "conv.batch_norm.running_var"],
+        )
+        dw_w64 = _checked_f16(dw_w, f"l{l_idx}_dw.w").astype(np.float64)
+        dw_b64 = _checked_f16(dw_b, f"l{l_idx}_dw.b").astype(np.float64)
+        pw2_f16 = _checked_f16(
+            weights[p + "conv.pointwise_conv2.weight"].reshape(cfg.enc_hidden, cfg.enc_hidden) * pw2_weight_scale,
+            f"l{l_idx}_pw2.w",
+        )
+        pw2_w = pw2_f16.astype(np.float32)
+        pw2_b = _checked_f16(weights[p + "conv.pointwise_conv2.bias"] * conv_res_scale, f"l{l_idx}_pw2.b").astype(
+            np.float32
+        )
+        pw2_peaks = np.max(np.abs(pw2_f16), axis=1, keepdims=True)
+        pw2_sc = ((pw2_peaks - (-pw2_peaks)).astype(np.float16) / np.float16(254.0)).astype(np.float16)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            q_codes = np.where(
+                pw2_sc > np.float16(0.0),
+                np.clip(np.rint(pw2_f16 / pw2_sc), np.float16(-127.0), np.float16(127.0)),
+                np.float16(0.0),
+            ).astype(np.float32)
+
+        peak_z = 0.0
+        peak_mac = 0.0
+        for idx, hc in enumerate(h_clips):
+            nc = cohere_ane_rmsnorm(hc, nc_w, eps_f16=eps_f16, guarded=guarded)
+            pw1_out = _checked_f16(_lin(nc, pw1_w, pw1_b), "pw1").astype(np.float32)
+            glu = _checked_f16(
+                pw1_out[:, : cfg.enc_hidden].astype(np.float64) * _sigmoid_np(pw1_out[:, cfg.enc_hidden :]), "glu"
+            ).astype(np.float64)
+            padded = np.pad(glu, ((pad, pad), (0, 0)), mode="constant")
+            t_len = nc.shape[0]
+            dw_out = np.broadcast_to(dw_b64[None, :], (t_len, cfg.enc_hidden)).copy()
+            for tap in range(k_sz):
+                dw_out += padded[tap : tap + t_len] * dw_w64[:, 0, tap][None, :]
+            dw_f16 = _checked_f16(dw_out, "dw").astype(np.float32)
+            z_act = _checked_f16(_silu_np(dw_f16) * inv_pw2_gauge, "z_pw2").astype(np.float32)
+            peak_z = max(peak_z, float(np.max(np.abs(z_act))))
+            peak_mac = max(peak_mac, float(np.max(np.abs(z_act @ q_codes.T))))
+            h_clips[idx] = _checked_f16(hc.astype(np.float64) + _lin(z_act, pw2_w, pw2_b), "conv_res").astype(
+                np.float32
+            )
+        key = f"{l_idx}.conv.pointwise_conv2"
+        gauged_scales[key] = peak_z
+        raw_scales[key] = float(peak_z * float(PW2_DOWN_GAUGE))
+        max_macs[f"l{l_idx}_pw2"] = peak_mac
+
+        # 4. FFN2
+        n2_w = weights[p + "norm_feed_forward2.weight"]
+        gu2_w = _checked_f16(
+            np.concatenate(
+                [weights[p + "feed_forward2.gate_proj.weight"], weights[p + "feed_forward2.up_proj.weight"]], axis=0
+            ),
+            f"l{l_idx}_ff2_gu.w",
+        ).astype(np.float32)
+        gu2_b = _checked_f16(
+            np.concatenate(
+                [weights[p + "feed_forward2.gate_proj.bias"], weights[p + "feed_forward2.up_proj.bias"]], axis=0
+            ),
+            f"l{l_idx}_ff2_gu.b",
+        ).astype(np.float32)
+        d2_w = _checked_f16(
+            weights[p + "feed_forward2.down_proj.weight"] * ff_down_weight_scale, f"l{l_idx}_ff2_down.w"
+        ).astype(np.float32)
+        d2_b = _checked_f16(weights[p + "feed_forward2.down_proj.bias"] * ff_res_scale, f"l{l_idx}_ff2_down.b").astype(
+            np.float32
+        )
+        for idx, hc in enumerate(h_clips):
+            n2 = cohere_ane_rmsnorm(hc, n2_w, eps_f16=eps_f16, guarded=guarded)
+            gu = _checked_f16(_lin(n2, gu2_w, gu2_b), "ff2_gu").astype(np.float32)
+            ug = _checked_f16(gu[:, cfg.enc_ffn :] * inv_swiglu_gauge, "ff2_ug").astype(np.float32)
+            mid = _checked_f16(_silu_np(gu[:, : cfg.enc_ffn]) * ug, "ff2_mid").astype(np.float32)
+            h_clips[idx] = _checked_f16(hc.astype(np.float64) + _lin(mid, d2_w, d2_b), "ff2_res").astype(np.float32)
+
+    return {
+        "pw2_down_gauge": float(PW2_DOWN_GAUGE),
+        "gauged_fp8_scales": gauged_scales,
+        "raw_fp8_scales": raw_scales,
+        "max_gauged_fp8_scale": max(gauged_scales.values(), default=0.0),
+        "max_raw_fp8_scale": max(raw_scales.values(), default=0.0),
+        "max_q8_int8_mac": max(max_macs.values(), default=0.0),
+        "op_max_q8_int8_mac": max_macs,
+    }
 
 
 def build_stage_mil_program(
@@ -3710,6 +4019,73 @@ def export_cohere_bundle(
             gptq_report["multi_condition"] = bool(gptq_multi_condition)
             if jlens_report is not None:
                 gptq_report["jacobian_lens"] = jlens_report
+            calib_pw2_fp8 = gptq_report.get("pw2_fp8_scales")
+            calib_pw2_w4_err = gptq_report.get("pw2_w4_rel_act_errors")
+            if isinstance(calib_pw2_fp8, Mapping) and calib_pw2_fp8:
+                eff_fp8 = {**fp8_scales, **{str(k): float(v) for k, v in calib_pw2_fp8.items()}}
+                if q4_plan is None and isinstance(calib_pw2_w4_err, Mapping):
+                    rechecked_plan = build_encoder_q4_protection_plan(
+                        cfg,
+                        weights,
+                        eff_fp8,
+                        precision=precision,
+                        layer_start=0,
+                        layer_end=cfg.enc_layers,
+                        w4_rel_act_errors={str(k): float(v) for k, v in calib_pw2_w4_err.items()},
+                        require_complete_fp8=bool(fp8_scales),
+                    )
+                    prev_tiers = {op: t for op, (t, _) in q4_plan_use.items()}
+                    next_tiers = {op: t for op, (t, _) in rechecked_plan.items()}
+                    q4_plan_use = rechecked_plan
+                    if next_tiers != prev_tiers:
+                        override_linear_ops, override_biases, gptq_report = run_sequential_cohere_gptq_w4(
+                            weights,
+                            cfg,
+                            initial_hidden_states=calib_h0,
+                            q4_plan=q4_plan_use,
+                            fp8_scales=eff_fp8,
+                            damp_rel=gptq_damp_rel,
+                            block_cols=gptq_block_cols,
+                            actorder=gptq_actorder,
+                            moment_mode=gptq_moment_mode,
+                            bias_correction=gptq_bias_correction,
+                            compute_rtn_baseline=gptq_compute_rtn_baseline,
+                            clip_weights=chunk_weights,
+                            oas_shrink=gptq_oas_shrink,
+                            jlens_weighting=gptq_jlens,
+                            residual_channel_weights=jlens_chan_w,
+                            split_qkv_fisher=gptq_split_qkv_fisher,
+                            wk_obc=gptq_wk_obc,
+                            wk_use_col_weights=gptq_wk_use_col_weights,
+                            gptaq_alpha=gptq_gptaq_alpha,
+                            progress=True,
+                        )
+                        gptq_report["raw_calib_clips"] = raw_calib_count
+                        gptq_report["multi_condition"] = bool(gptq_multi_condition)
+                        if jlens_report is not None:
+                            gptq_report["jacobian_lens"] = jlens_report
+                op_tiers_cal = {
+                    f"l{l_idx}_{suffix}": (
+                        q4_plan_use[f"l{l_idx}_{suffix}"][0]
+                        if f"l{l_idx}_{suffix}" in q4_plan_use
+                        else PrecisionTier.W4_LUT
+                    )
+                    for l_idx in range(cfg.enc_layers)
+                    for suffix in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+                }
+                resolved_cal_fp8 = resolve_encoder_op_fp8_scales(
+                    cfg,
+                    eff_fp8,
+                    layer_start=0,
+                    layer_end=cfg.enc_layers,
+                    require_complete=bool(fp8_scales),
+                    allow_unprofiled_suffixes=frozenset(),
+                    include_unprofiled=True,
+                )
+                cal_mac_audit = validate_encoder_op_precision_tiers(
+                    op_tiers_cal, resolved_cal_fp8, precision=precision
+                )
+                unprofiled_fp8_ops = list(cal_mac_audit["unprofiled_fp8_ops"])
             del calib_h0
             gc.collect()
             rtn_str = (

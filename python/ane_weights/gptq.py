@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import tempfile
 import warnings
 import wave
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -868,6 +870,95 @@ def _quantize_groups_to_sorted_lut(values_2d: np.ndarray, c_matrix: np.ndarray, 
     return np.take_along_axis(c_matrix[:, None, None, :], idx_any[..., None], axis=3).reshape(out_c, in_c)
 
 
+def _array_content_key(arr: np.ndarray | None) -> tuple[tuple[int, ...], str, bytes] | None:
+    """128-bit BLAKE2b content key preventing stale-pointer collisions on mutated numpy buffers."""
+    if arr is None:
+        return None
+    contig = np.ascontiguousarray(arr)
+    digest = hashlib.blake2b(contig.view(np.uint8).data, digest_size=16).digest()
+    return (contig.shape, contig.dtype.str, digest)
+
+
+@dataclass(frozen=True)
+class _CachedLutEntry:
+    c_mat: np.ndarray
+    q_rtn0: np.ndarray
+
+
+@dataclass(frozen=True)
+class _CachedCholEntry:
+    u_inv: np.ndarray | None
+    u_f32: np.ndarray | None
+    u_f32_t: np.ndarray | None
+    u_diag: np.ndarray
+    u_diag_max: float
+    dk_floor: float
+    h_scale: float
+    use_r_eval: bool
+    r_scaled: np.ndarray | None
+    r_scaled_f32: np.ndarray | None
+    damp_scaled: float
+    h_eval: np.ndarray | None
+    chol_info: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _CachedEvalEntry:
+    w_h: np.ndarray
+    loss0: np.ndarray
+
+
+class GptqSweepCache:
+    """Explicit single-owner cache reusing `c_mat`, `r_scaled`, and Cholesky factors across GPTQ sweeps.
+
+    Decouples three invariant levels keyed by exact 128-bit BLAKE2b array digests:
+      1. `lut` (`c_mat`, `q_rtn0`): invariant across both `blocksize` and `damp_frac`.
+      2. `chol` (`u_f32`, `u_f32_t`, `r_scaled`, `r_scaled_f32`, `damp_scaled`, `h_eval`): invariant across
+         `blocksize`, `row_weights`, `balanced_lut`, and distinct weights sharing `(hessian, damp_frac)`.
+      3. `eval` (`w_h`, `loss0`): invariant across `blocksize`.
+    """
+
+    def __init__(self, *, max_entries: int = 8) -> None:
+        if max_entries < 1:
+            raise ValueError(f"max_entries must be >= 1, got {max_entries}")
+        self._max_entries = int(max_entries)
+        self._lut_cache: dict[tuple[Any, ...], _CachedLutEntry] = {}
+        self._chol_cache: dict[tuple[Any, ...], _CachedCholEntry] = {}
+        self._eval_cache: dict[tuple[Any, ...], _CachedEvalEntry] = {}
+        self.lut_hits = 0
+        self.lut_misses = 0
+        self.chol_hits = 0
+        self.chol_misses = 0
+        self.eval_hits = 0
+        self.eval_misses = 0
+
+    def _put_bounded(self, table: dict[tuple[Any, ...], Any], key: tuple[Any, ...], value: Any) -> None:
+        if key not in table and len(table) >= self._max_entries:
+            table.pop(next(iter(table)))
+        table[key] = value
+
+    def clear(self) -> None:
+        self._lut_cache.clear()
+        self._chol_cache.clear()
+        self._eval_cache.clear()
+        self.lut_hits = 0
+        self.lut_misses = 0
+        self.chol_hits = 0
+        self.chol_misses = 0
+        self.eval_hits = 0
+        self.eval_misses = 0
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "lut_hits": self.lut_hits,
+            "lut_misses": self.lut_misses,
+            "chol_hits": self.chol_hits,
+            "chol_misses": self.chol_misses,
+            "eval_hits": self.eval_hits,
+            "eval_misses": self.eval_misses,
+        }
+
+
 def gptq_quantize_matrix(
     w_f32: np.ndarray,
     hessian: np.ndarray,
@@ -879,13 +970,16 @@ def gptq_quantize_matrix(
     n_centroids: int = 16,
     row_weights: np.ndarray | None = None,
     balanced_lut: bool = False,
+    sweep_cache: GptqSweepCache | None = None,
 ) -> np.ndarray:
     """Applies blocked Cholesky-H^{-1} GPTQ quantization to W [out_c, in_c], returning FP32 quantized weights.
 
     For q4: seeds 16 FP16 LUT centroids via exact 1D Voronoi-interval prefix-sum Greedy-D2 + Lloyd-Max,
-    runs blocked Cholesky OBC with 4-step midpoint binary search, refits the winning pass's LUT centroids
-    per group via exact KxK full-Hessian closed-form solve (G_g + lambda I) c = b_g (capturing all
-    off-diagonal correlations), and enforces per-group monotonic argmin over {rtn0, pass1, pass2, refit}.
+    runs transposed contiguous blocked Cholesky OBC with 4-step midpoint binary search, refits the winning
+    pass's LUT centroids per group via exact KxK full-Hessian closed-form solve (G_g + lambda I) c = b_g
+    (capturing all off-diagonal correlations), and enforces per-group monotonic argmin over
+    {rtn0, pass1, pass2, refit}. Pass an explicit `GptqSweepCache` to reuse `c_mat` and `r_scaled` across
+    `(blocksize, damp_frac)` calibration sweeps.
     For q8: per-row symmetric INT8 scales match MilBlob::add_linear / linear_quantize_weights.
     """
     if blocksize < 1:
@@ -911,6 +1005,8 @@ def gptq_quantize_matrix(
         raise ValueError(f"out_c={out_c} must be divisible by group_size={group_size}")
     if mode == "q4" and n_centroids > 16:
         raise ValueError("Q4 LUTs support at most 16 centroids")
+    if mode not in ("q4", "q8"):
+        raise ValueError(f"unsupported GPTQ mode: {mode}")
     if hessian.shape != (in_c, in_c):
         raise ValueError(f"Expected Hessian shape {(in_c, in_c)}, got {hessian.shape}")
 
@@ -922,23 +1018,96 @@ def gptq_quantize_matrix(
         rw_max = float(np.max(rw_arr)) if rw_arr.size else 0.0
         rw_1d = np.maximum(rw_arr / rw_max, 1e-12) if rw_max > 0.0 else np.ones(out_c, dtype=np.float64)
 
-    chol_info: dict[str, Any] = {}
-    u_inv, r_reg, chol_info = _cholesky_hessian_inv_and_factor(
-        hessian, damp_frac=damp_frac, diagnostics=chol_info, need_factor=(mode == "q4")
-    )
-    u_diag = np.diag(u_inv).copy()
-    u_diag_max = float(np.max(u_diag)) if u_diag.size else 0.0
-    dk_floor = max(u_diag_max * 1e-12, 1e-300)
+    h_diag = np.diag(hessian).astype(np.float64)
+    h_key = _array_content_key(hessian) if sweep_cache is not None else None
+    chol_key = (mode, h_key, float(damp_frac)) if sweep_cache is not None else None
+    chol_entry = sweep_cache._chol_cache.get(chol_key) if (sweep_cache is not None and chol_key is not None) else None
+    if chol_entry is not None:
+        assert sweep_cache is not None
+        sweep_cache.chol_hits += 1
+    else:
+        if sweep_cache is not None:
+            sweep_cache.chol_misses += 1
+        chol_info: dict[str, Any] = {}
+        u_inv_raw, r_reg, chol_info = _cholesky_hessian_inv_and_factor(
+            hessian, damp_frac=damp_frac, diagnostics=chol_info, need_factor=(mode == "q4")
+        )
+        u_diag_arr = np.diag(u_inv_raw).copy()
+        u_diag_max_v = float(np.max(u_diag_arr)) if u_diag_arr.size else 0.0
+        dk_floor_v = max(u_diag_max_v * 1e-12, 1e-300)
+        h_scale_v = max(float(np.max(np.abs(h_diag))), 1e-300)
+        if mode == "q4":
+            u_f32_arr = np.ascontiguousarray(u_inv_raw, dtype=np.float32)
+            u_f32_t_arr = np.ascontiguousarray(u_f32_arr.T)
+            del u_inv_raw
+            use_r = (
+                r_reg is not None
+                and chol_info["dead_diagonal_count"] == 0
+                and chol_info["method"] in ("cholesky", "cholesky_escalated")
+            )
+            if use_r:
+                assert r_reg is not None
+                r_sc = r_reg
+                r_sc *= 1.0 / math.sqrt(h_scale_v)
+                r_sc_f32 = np.ascontiguousarray(r_sc, dtype=np.float32)
+                d_sc = float(chol_info["damp_used"]) / h_scale_v
+                h_ev: np.ndarray | None = None
+            else:
+                del r_reg
+                r_sc = None
+                r_sc_f32 = None
+                d_sc = 0.0
+                h_ev = (0.5 * (hessian + hessian.T)) / h_scale_v
+            chol_entry = _CachedCholEntry(
+                u_inv=None,
+                u_f32=u_f32_arr,
+                u_f32_t=u_f32_t_arr,
+                u_diag=u_diag_arr,
+                u_diag_max=u_diag_max_v,
+                dk_floor=dk_floor_v,
+                h_scale=h_scale_v,
+                use_r_eval=use_r,
+                r_scaled=r_sc,
+                r_scaled_f32=r_sc_f32,
+                damp_scaled=d_sc,
+                h_eval=h_ev,
+                chol_info=chol_info,
+            )
+        else:
+            chol_entry = _CachedCholEntry(
+                u_inv=u_inv_raw,
+                u_f32=None,
+                u_f32_t=None,
+                u_diag=u_diag_arr,
+                u_diag_max=u_diag_max_v,
+                dk_floor=dk_floor_v,
+                h_scale=h_scale_v,
+                use_r_eval=False,
+                r_scaled=None,
+                r_scaled_f32=None,
+                damp_scaled=0.0,
+                h_eval=None,
+                chol_info=chol_info,
+            )
+        if sweep_cache is not None and chol_key is not None:
+            sweep_cache._put_bounded(sweep_cache._chol_cache, chol_key, chol_entry)
+
+    u_diag = chol_entry.u_diag
+    u_diag_max = chol_entry.u_diag_max
+    dk_floor = chol_entry.dk_floor
 
     def _run_q4_even_pass(
-        w_sort_in: np.ndarray, c_matrix: np.ndarray, u_f32: np.ndarray
+        w_sort_t_in: np.ndarray,
+        c_matrix: np.ndarray,
+        u_f32_mat: np.ndarray,
+        u_f32_t_mat: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        w_work = np.array(w_sort_in, dtype=np.float32, copy=True)
+        w_t = w_sort_t_in.copy()
         c_f32 = np.asarray(c_matrix, dtype=np.float32)
         dk_f32 = float(max(dk_floor, 1e-30))
-        q_res_f16 = np.empty_like(w_work, dtype=np.float16)
-        u_targs_f32 = np.empty_like(w_work)
-        idx_res_u8 = np.empty_like(w_work, dtype=np.uint8)
+        q_res_t_f16 = np.empty_like(w_t, dtype=np.float16)
+        u_targs_t_f32 = np.empty_like(w_t)
+        idx_res_t_u8 = np.empty_like(w_t, dtype=np.uint8)
         n_groups = out_c // group_size
         use_bsearch16 = n_centroids == 16
         c_flat = c_f32.ravel()
@@ -951,18 +1120,18 @@ def gptq_quantize_matrix(
             mids_flat = None
             m7 = None
             g_m_off = None
-        upd = np.empty((out_c, blocksize), dtype=np.float32)
+        upd_t = np.empty((blocksize, out_c), dtype=np.float32)
         for b1 in range(0, in_c, blocksize):
             b2 = min(b1 + blocksize, in_c)
             cnt = b2 - b1
-            wb = w_work[:, b1:b2].copy()
-            qb = np.empty_like(wb)
-            eb = np.empty_like(wb)
-            ib = np.empty((out_c, cnt), dtype=np.uint8)
-            ub = u_f32[b1:b2, b1:b2]
+            wb_t = w_t[b1:b2].copy()
+            qb_t = np.empty_like(wb_t)
+            eb_t = np.empty_like(wb_t)
+            ib_t = np.empty((cnt, out_c), dtype=np.uint8)
+            ub = u_f32_mat[b1:b2, b1:b2]
             for kk in range(cnt):
-                col_v = wb[:, kk]
-                u_targs_f32[:, b1 + kk] = col_v
+                col_v = wb_t[kk]
+                u_targs_t_f32[b1 + kk] = col_v
                 dk = max(float(ub[kk, kk]), dk_f32)
                 col_grp = col_v.reshape(n_groups, group_size)
                 if use_bsearch16:
@@ -973,22 +1142,29 @@ def gptq_quantize_matrix(
                     idx_c += (col_grp > mids_flat[g_m_off + idx_c]).astype(np.int32)
                 else:
                     idx_c = np.argmin(np.abs(col_grp[:, :, None] - c_f32[:, None, :]), axis=2).astype(np.int32)
-                ib[:, kk] = idx_c.astype(np.uint8).ravel()
+                ib_t[kk] = idx_c.astype(np.uint8).ravel()
                 qc = c_flat[g_c_off + idx_c].ravel()
-                qb[:, kk] = qc
+                qb_t[kk] = qc
                 ek = (col_v - qc) * np.float32(1.0 / dk)
-                eb[:, kk] = ek
+                eb_t[kk] = ek
                 if kk + 1 < cnt:
-                    tail_upd = upd[:, kk + 1 : cnt]
-                    np.multiply(ek[:, None], ub[kk, kk + 1 :][None, :], out=tail_upd)
-                    wb[:, kk + 1 :] -= tail_upd
-            q_res_f16[:, b1:b2] = qb.astype(np.float16)
-            idx_res_u8[:, b1:b2] = ib
+                    tail_len = cnt - (kk + 1)
+                    tail_upd = upd_t[:tail_len]
+                    np.multiply(ub[kk, kk + 1 :][:, None], ek[None, :], out=tail_upd)
+                    wb_t[kk + 1 :] -= tail_upd
+            q_res_t_f16[b1:b2] = qb_t.astype(np.float16)
+            idx_res_t_u8[b1:b2] = ib_t
             if b2 < in_c:
-                w_work[:, b2:] -= eb @ u_f32[b1:b2, b2:]
-        return q_res_f16, u_targs_f32, idx_res_u8
+                w_t[b2:] -= u_f32_t_mat[b2:, b1:b2] @ eb_t
+        return (
+            np.ascontiguousarray(q_res_t_f16.T),
+            np.ascontiguousarray(u_targs_t_f32.T),
+            np.ascontiguousarray(idx_res_t_u8.T),
+        )
 
     if mode == "q8":
+        assert chol_entry.u_inv is not None
+        u_inv = chol_entry.u_inv
         w = w_orig.copy()
         peak_cols = np.argmax(np.abs(w), axis=1)
         peak_vals = w[np.arange(out_c), peak_cols]
@@ -997,11 +1173,11 @@ def gptq_quantize_matrix(
         peak_q = np.clip(np.rint(peak_vals * inv_scales), -Q8_INT8_MAX, Q8_INT8_MAX) * scales
         pin_rows = np.argsort(peak_cols, kind="stable")
         pin_starts = np.searchsorted(peak_cols[pin_rows], np.arange(in_c + 1))
-    elif mode == "q4":
-        u_f32 = np.ascontiguousarray(u_inv, dtype=np.float32)
-        del u_inv
+    else:
+        assert chol_entry.u_f32 is not None and chol_entry.u_f32_t is not None
+        u_f32 = chol_entry.u_f32
+        u_f32_t = chol_entry.u_f32_t
         n_groups = out_c // group_size
-        h_diag = np.diag(hessian).astype(np.float64)
         h_diag_max = float(np.max(h_diag)) if h_diag.size else 0.0
         col_importance = np.maximum(h_diag / h_diag_max, 1e-12) if h_diag_max > 0.0 else np.ones(in_c, dtype=np.float64)
 
@@ -1020,19 +1196,35 @@ def gptq_quantize_matrix(
             else:
                 lut_rw = base_rw
 
-        w_sort = (
-            w_in.reshape(out_c, in_c)
-            if w_in.dtype in (np.float16, np.float32)
-            else w_orig
+        w_sort = w_in.reshape(out_c, in_c) if w_in.dtype in (np.float16, np.float32) else w_orig
+        w_key = _array_content_key(w_sort) if sweep_cache is not None else None
+        lut_rw_key = _array_content_key(lut_rw) if sweep_cache is not None else None
+        lut_key = (
+            (w_key, _array_content_key(col_importance), lut_rw_key, int(group_size), int(n_centroids))
+            if sweep_cache is not None
+            else None
         )
-        c_mat = batched_greedy_d2_kmeans_1d_fp16(
-            w_sort.reshape(n_groups, group_size, in_c),
-            col_importance,
-            row_weights=lut_rw,
-            n_centroids=n_centroids,
-        )
-        q_rtn0 = _quantize_groups_to_sorted_lut(w_orig, c_mat, group_size).astype(np.float16)
-        q_pass1, u_targets_f32, idx_pass1 = _run_q4_even_pass(w_sort, c_mat, u_f32)
+        lut_entry = sweep_cache._lut_cache.get(lut_key) if (sweep_cache is not None and lut_key is not None) else None
+        if lut_entry is not None:
+            assert sweep_cache is not None
+            sweep_cache.lut_hits += 1
+            c_mat = lut_entry.c_mat
+            q_rtn0 = lut_entry.q_rtn0
+        else:
+            if sweep_cache is not None:
+                sweep_cache.lut_misses += 1
+            c_mat = batched_greedy_d2_kmeans_1d_fp16(
+                w_sort.reshape(n_groups, group_size, in_c),
+                col_importance,
+                row_weights=lut_rw,
+                n_centroids=n_centroids,
+            )
+            q_rtn0 = _quantize_groups_to_sorted_lut(w_orig, c_mat, group_size).astype(np.float16)
+            if sweep_cache is not None and lut_key is not None:
+                sweep_cache._put_bounded(sweep_cache._lut_cache, lut_key, _CachedLutEntry(c_mat=c_mat, q_rtn0=q_rtn0))
+
+        w_sort_t = np.ascontiguousarray(w_sort.T, dtype=np.float32)
+        q_pass1, u_targets_f32, idx_pass1 = _run_q4_even_pass(w_sort_t, c_mat, u_f32, u_f32_t)
 
         u_norm = u_diag / max(u_diag_max, 1e-300)
         inv_d2 = 1.0 / (np.maximum(u_norm, 1e-6) ** 2)
@@ -1044,27 +1236,18 @@ def gptq_quantize_matrix(
             n_centroids=n_centroids,
         )
         del u_targets_f32
-        q_pass2, _, idx_pass2 = _run_q4_even_pass(w_sort, c_mat2, u_f32)
-        del u_f32
+        q_pass2, _, idx_pass2 = _run_q4_even_pass(w_sort_t, c_mat2, u_f32, u_f32_t)
+        del w_sort_t
 
-        h_scale = max(float(np.max(np.abs(h_diag))), 1e-300)
         eval_rw = np.ones(out_c, dtype=np.float64) if rw_1d is None else rw_1d
-        use_r_eval = (
-            r_reg is not None
-            and chol_info["dead_diagonal_count"] == 0
-            and chol_info["method"] in ("cholesky", "cholesky_escalated")
-        )
+        use_r_eval = chol_entry.use_r_eval
+        r_scaled = chol_entry.r_scaled
+        r_scaled_f32 = chol_entry.r_scaled_f32
+        damp_scaled = chol_entry.damp_scaled
+        h_eval = chol_entry.h_eval
+
         if use_r_eval:
-            assert r_reg is not None
-            r_scaled = r_reg
-            r_scaled *= 1.0 / math.sqrt(h_scale)
-            damp_scaled = float(chol_info["damp_used"]) / h_scale
-            h_eval: np.ndarray | None = None
-            w_r = w_orig @ r_scaled
-            w_h = w_r @ r_scaled.T
-            if damp_scaled != 0.0:
-                w_h -= damp_scaled * w_orig
-            del w_r
+            assert r_scaled is not None
 
             def _group_loss(q_cand_f16: np.ndarray) -> np.ndarray:
                 diff = w_orig - q_cand_f16.astype(np.float64)
@@ -1075,19 +1258,51 @@ def gptq_quantize_matrix(
                 row_l = eval_rw * quad
                 return row_l.reshape(n_groups, group_size).sum(axis=1)
         else:
-            del r_reg
-            h_eval = (0.5 * (hessian + hessian.T)) / h_scale
-            damp_scaled = 0.0
-            r_scaled = None
-            w_h = w_orig @ h_eval
+            assert h_eval is not None
 
             def _group_loss(q_cand_f16: np.ndarray) -> np.ndarray:
-                assert h_eval is not None
                 diff = w_orig - q_cand_f16.astype(np.float64)
                 row_l = eval_rw * np.sum((diff @ h_eval) * diff, axis=1)
                 return row_l.reshape(n_groups, group_size).sum(axis=1)
 
-        loss0 = _group_loss(q_rtn0)
+        eval_key = (
+            (
+                w_key,
+                h_key,
+                float(damp_frac),
+                _array_content_key(rw_1d),
+                bool(balanced_lut),
+                int(group_size),
+                int(n_centroids),
+            )
+            if sweep_cache is not None
+            else None
+        )
+        eval_entry = (
+            sweep_cache._eval_cache.get(eval_key) if (sweep_cache is not None and eval_key is not None) else None
+        )
+        if eval_entry is not None:
+            assert sweep_cache is not None
+            sweep_cache.eval_hits += 1
+            w_h = eval_entry.w_h
+            loss0 = eval_entry.loss0
+        else:
+            if sweep_cache is not None:
+                sweep_cache.eval_misses += 1
+            if use_r_eval:
+                assert r_scaled is not None
+                w_r = w_orig @ r_scaled
+                w_h = w_r @ r_scaled.T
+                if damp_scaled != 0.0:
+                    w_h -= damp_scaled * w_orig
+                del w_r
+            else:
+                assert h_eval is not None
+                w_h = w_orig @ h_eval
+            loss0 = _group_loss(q_rtn0)
+            if sweep_cache is not None and eval_key is not None:
+                sweep_cache._put_bounded(sweep_cache._eval_cache, eval_key, _CachedEvalEntry(w_h=w_h, loss0=loss0))
+
         loss1 = _group_loss(q_pass1)
         loss2 = _group_loss(q_pass2)
 
@@ -1107,72 +1322,151 @@ def gptq_quantize_matrix(
         c_pass_best = np.where(take_p2[:, None], c_mat2, c_mat).astype(np.float16)
 
         q_refit_f16 = np.empty_like(q_pass_f16)
-        chunk_rows_max = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 8))
-        cols_idx = np.arange(in_c)[None, :]
-        for g in range(n_groups):
-            r0, r1 = g * group_size, (g + 1) * group_size
-            qg = q_pass_f16[r0:r1]
-            raw_idx_g = idx_pass_best[r0:r1]
-            c_g = c_pass_best[g]
-            # Map from <=16 LUT entries (O(16)) instead of sorting all group_size * in_c weights.
-            uniq_c, remap_c = np.unique(c_g, return_inverse=True)
-            mapped_g = remap_c[raw_idx_g]
-            used_counts = np.bincount(mapped_g.ravel(), minlength=uniq_c.size)
-            used_mask = used_counts > 0
-            k_eff = int(np.sum(used_mask))
-            compact = np.full(uniq_c.size, -1, dtype=np.intp)
-            compact[used_mask] = np.arange(k_eff, dtype=np.intp)
-            inv_g = compact[mapped_g]
-            rw_g = eval_rw[r0:r1]
-            wh_g = w_h[r0:r1]
-            g_mat = np.zeros((k_eff, k_eff), dtype=np.float64)
-            b_vec = np.zeros(k_eff, dtype=np.float64)
-            for c0 in range(0, group_size, chunk_rows_max):
-                c1 = min(group_size, c0 + chunk_rows_max)
-                cnt_r = c1 - c0
-                inv_c = inv_g[c0:c1]
-                rw_c = rw_g[c0:c1]
-                wh_c = wh_g[c0:c1]
-                b_vec += np.bincount(
-                    inv_c.ravel(),
-                    weights=(wh_c * rw_c[:, None]).ravel(),
-                    minlength=k_eff,
-                )
-                m_c = np.zeros((cnt_r, k_eff, in_c), dtype=np.float64)
-                m_c[np.arange(cnt_r)[:, None], inv_c, cols_idx] = 1.0
-                if use_r_eval:
-                    assert r_scaled is not None
-                    s_c = (m_c.reshape(cnt_r * k_eff, in_c) @ r_scaled).reshape(cnt_r, k_eff, in_c)
-                    s_w = (s_c * rw_c[:, None, None]).transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
-                    s_f = s_c.transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
-                    g_mat += s_w @ s_f.T
+        if use_r_eval and group_size <= max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 4)):
+            assert r_scaled_f32 is not None
+            # Batched multi-group AMX sgemm refit: packs up to 16 groups per GEMM while preserving exact k_eff lambda.
+            batch_g = max(1, min(n_groups, (32 * 1024 * 1024) // max(1, group_size * n_centroids * in_c * 4)))
+            m_batch = np.zeros((batch_g, group_size, n_centroids, in_c), dtype=np.float32)
+            cols_b = np.arange(in_c)[None, None, :]
+            rows_b = np.arange(group_size)[None, :, None]
+            sqrt_eval_rw = np.sqrt(eval_rw).astype(np.float32)
+            wh_weighted = w_h * eval_rw[:, None]
+            for g0 in range(0, n_groups, batch_g):
+                g1 = min(n_groups, g0 + batch_g)
+                bg = g1 - g0
+                mb = m_batch[:bg]
+                mb.fill(0.0)
+                inv_list: list[np.ndarray] = []
+                keff_list: list[int] = []
+                b_vecs: list[np.ndarray] = []
+                w_cnts: list[np.ndarray] = []
+                for gi in range(bg):
+                    g = g0 + gi
+                    r0, r1 = g * group_size, (g + 1) * group_size
+                    raw_idx_g = idx_pass_best[r0:r1]
+                    uniq_c, remap_c = np.unique(c_pass_best[g], return_inverse=True)
+                    mapped_g = remap_c[raw_idx_g]
+                    used_mask = np.bincount(mapped_g.ravel(), minlength=uniq_c.size) > 0
+                    k_eff = int(np.sum(used_mask))
+                    compact = np.full(uniq_c.size, -1, dtype=np.intp)
+                    compact[used_mask] = np.arange(k_eff, dtype=np.intp)
+                    inv_g = compact[mapped_g]
+                    inv_list.append(inv_g)
+                    keff_list.append(k_eff)
+                    b_vecs.append(
+                        np.bincount(inv_g.ravel(), weights=wh_weighted[r0:r1].ravel(), minlength=k_eff)
+                    )
                     if damp_scaled != 0.0:
-                        w_counts = np.bincount(
-                            inv_c.ravel(),
-                            weights=np.broadcast_to(rw_c[:, None], inv_c.shape).ravel(),
-                            minlength=k_eff,
+                        w_cnts.append(
+                            np.bincount(
+                                inv_g.ravel(),
+                                weights=np.broadcast_to(eval_rw[r0:r1, None], inv_g.shape).ravel(),
+                                minlength=k_eff,
+                            )
                         )
-                        g_mat[np.diag_indices(k_eff)] -= damp_scaled * w_counts
-                else:
-                    assert h_eval is not None
-                    t_c = (m_c.reshape(cnt_r * k_eff, in_c) @ h_eval).reshape(cnt_r, k_eff, in_c)
-                    t_w = (t_c * rw_c[:, None, None]).transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
-                    m_f = m_c.transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
-                    g_mat += t_w @ m_f.T
-            g_mat = 0.5 * (g_mat + g_mat.T)
-            lam = 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
-            g_mat[np.diag_indices(k_eff)] += lam
-            try:
-                c_refit = np.linalg.solve(g_mat, b_vec)
-            except np.linalg.LinAlgError:
-                q_refit_f16[r0:r1] = qg
-                continue
-            if not np.all(np.isfinite(c_refit)):
-                q_refit_f16[r0:r1] = qg
-                continue
-            c_refit_f16 = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16)
-            q_refit_f16[r0:r1] = c_refit_f16[inv_g]
-        del idx_pass_best, w_h
+                inv_stack = np.stack(inv_list, axis=0)
+                grp_b = np.arange(bg)[:, None, None]
+                mb[grp_b, rows_b, inv_stack, cols_b] = sqrt_eval_rw[g0 * group_size : g1 * group_size].reshape(
+                    bg, group_size, 1
+                )
+                s_all = (mb.reshape(bg * group_size * n_centroids, in_c) @ r_scaled_f32).reshape(
+                    bg, group_size, n_centroids, in_c
+                )
+                for gi in range(bg):
+                    g = g0 + gi
+                    r0, r1 = g * group_size, (g + 1) * group_size
+                    qg = q_pass_f16[r0:r1]
+                    k_eff = keff_list[gi]
+                    inv_g = inv_list[gi]
+                    s_f = np.ascontiguousarray(s_all[gi, :, :k_eff, :].transpose(1, 0, 2)).reshape(
+                        k_eff, group_size * in_c
+                    )
+                    g_mat = (s_f @ s_f.T).astype(np.float64)
+                    if damp_scaled != 0.0:
+                        g_mat[np.diag_indices(k_eff)] -= damp_scaled * w_cnts[gi]
+                    g_mat = 0.5 * (g_mat + g_mat.T)
+                    lam = 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
+                    g_mat[np.diag_indices(k_eff)] += lam
+                    try:
+                        c_refit = np.linalg.solve(g_mat, b_vecs[gi])
+                    except np.linalg.LinAlgError:
+                        q_refit_f16[r0:r1] = qg
+                        continue
+                    if not np.all(np.isfinite(c_refit)):
+                        q_refit_f16[r0:r1] = qg
+                        continue
+                    c_refit_f16 = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16)
+                    q_refit_f16[r0:r1] = c_refit_f16[inv_g]
+            del m_batch
+        else:
+            chunk_rows_max = max(1, (16 * 1024 * 1024) // max(1, n_centroids * in_c * 8))
+            max_chunk_r = min(group_size, chunk_rows_max)
+            cols_idx = np.arange(in_c)[None, :]
+            rows_idx = np.arange(max_chunk_r)[:, None]
+            for g in range(n_groups):
+                r0, r1 = g * group_size, (g + 1) * group_size
+                qg = q_pass_f16[r0:r1]
+                raw_idx_g = idx_pass_best[r0:r1]
+                c_g = c_pass_best[g]
+                uniq_c, remap_c = np.unique(c_g, return_inverse=True)
+                mapped_g = remap_c[raw_idx_g]
+                used_counts = np.bincount(mapped_g.ravel(), minlength=uniq_c.size)
+                used_mask = used_counts > 0
+                k_eff = int(np.sum(used_mask))
+                compact = np.full(uniq_c.size, -1, dtype=np.intp)
+                compact[used_mask] = np.arange(k_eff, dtype=np.intp)
+                inv_g = compact[mapped_g]
+                rw_g = eval_rw[r0:r1]
+                wh_g = w_h[r0:r1]
+                g_mat = np.zeros((k_eff, k_eff), dtype=np.float64)
+                b_vec = np.zeros(k_eff, dtype=np.float64)
+                for c0 in range(0, group_size, chunk_rows_max):
+                    c1 = min(group_size, c0 + chunk_rows_max)
+                    cnt_r = c1 - c0
+                    inv_c = inv_g[c0:c1]
+                    rw_c = rw_g[c0:c1]
+                    wh_c = wh_g[c0:c1]
+                    b_vec += np.bincount(
+                        inv_c.ravel(),
+                        weights=(wh_c * rw_c[:, None]).ravel(),
+                        minlength=k_eff,
+                    )
+                    if use_r_eval:
+                        assert r_scaled_f32 is not None
+                        m_c32 = np.zeros((cnt_r, k_eff, in_c), dtype=np.float32)
+                        m_c32[rows_idx[:cnt_r], inv_c, cols_idx] = np.sqrt(rw_c).astype(np.float32)[:, None]
+                        s_c = (m_c32.reshape(cnt_r * k_eff, in_c) @ r_scaled_f32).reshape(cnt_r, k_eff, in_c)
+                        s_f = np.ascontiguousarray(s_c.transpose(1, 0, 2)).reshape(k_eff, cnt_r * in_c)
+                        g_mat += (s_f @ s_f.T).astype(np.float64)
+                        if damp_scaled != 0.0:
+                            w_counts = np.bincount(
+                                inv_c.ravel(),
+                                weights=np.broadcast_to(rw_c[:, None], inv_c.shape).ravel(),
+                                minlength=k_eff,
+                            )
+                            g_mat[np.diag_indices(k_eff)] -= damp_scaled * w_counts
+                    else:
+                        assert h_eval is not None
+                        m_c = np.zeros((cnt_r, k_eff, in_c), dtype=np.float64)
+                        m_c[rows_idx[:cnt_r], inv_c, cols_idx] = 1.0
+                        t_c = (m_c.reshape(cnt_r * k_eff, in_c) @ h_eval).reshape(cnt_r, k_eff, in_c)
+                        t_w = (t_c * rw_c[:, None, None]).transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
+                        m_f = m_c.transpose(1, 0, 2).reshape(k_eff, cnt_r * in_c)
+                        g_mat += t_w @ m_f.T
+                g_mat = 0.5 * (g_mat + g_mat.T)
+                lam = 1e-8 * max(float(np.mean(np.diag(g_mat))), 1e-30)
+                g_mat[np.diag_indices(k_eff)] += lam
+                try:
+                    c_refit = np.linalg.solve(g_mat, b_vec)
+                except np.linalg.LinAlgError:
+                    q_refit_f16[r0:r1] = qg
+                    continue
+                if not np.all(np.isfinite(c_refit)):
+                    q_refit_f16[r0:r1] = qg
+                    continue
+                c_refit_f16 = np.clip(c_refit, -FP16_MAX, FP16_MAX).astype(np.float16)
+                q_refit_f16[r0:r1] = c_refit_f16[inv_g]
+        del idx_pass_best
 
         loss_refit = _group_loss(q_refit_f16)
         q_best_f16 = q_rtn0.reshape(n_groups, group_size, in_c).copy()
@@ -1182,8 +1476,6 @@ def gptq_quantize_matrix(
             q_best_f16 = np.where(take[:, None, None], q_c.reshape(n_groups, group_size, in_c), q_best_f16)
             best_loss = np.where(take, l_c, best_loss)
         return q_best_f16.astype(np.float32).reshape(orig_shape)
-    else:
-        raise ValueError(f"unsupported GPTQ mode: {mode}")
 
     q_out = np.empty_like(w)
     for i1 in range(0, in_c, blocksize):
@@ -1381,6 +1673,7 @@ __all__ = [
     "CALIBRATION_LANGUAGES",
     "CALIBRATION_LOCALE_VOICES",
     "CALIBRATION_PROMPTS",
+    "GptqSweepCache",
     "MULTILINGUAL_CALIBRATION_PROMPTS",
     "batched_greedy_d2_kmeans_1d_fp16",
     "calibration_locale_voice",

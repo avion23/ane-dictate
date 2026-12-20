@@ -14,6 +14,7 @@ from ane_weights.cohere.spec import (
     COHERE_ENCODER_OP_FP8_KEYS,
     COHERE_ENCODER_OPTIONAL_FP8_SUFFIXES,
     COHERE_ENCODER_REQUIRED_FP8_SUFFIXES,
+    PW2_DOWN_GAUGE,
     CohereConfig,
     PrecisionTier,
     build_encoder_q4_protection_plan,
@@ -372,3 +373,81 @@ def test_protection_plan_validator_and_bundle_verify_handle_unprofiled_pw2_clean
     save_file(up_2l, str(fp8_path))
     with pytest.raises(ValueError, match="missing 1 required profiled encoder op.*l1_ff1_down"):
         verify_cohere_bundle(b_ok, verify_sha256=False)
+
+
+def test_pw2_gauge_headroom_and_calibrated_pw2_fp8_profiling() -> None:
+    """Smooth body pw2 ops (20 <= kurt < 80) stay W4_LUT via 4x PW2_DOWN_GAUGE; high w4_act_err/kurt promotes."""
+    exp_test_path = Path(__file__).resolve().parent / "test_cohere_export_gptq.py"
+    exp_test_spec = importlib.util.spec_from_file_location("cohere_export_gptq_helpers", exp_test_path)
+    assert exp_test_spec is not None and exp_test_spec.loader is not None
+    exp_test_mod = importlib.util.module_from_spec(exp_test_spec)
+    exp_test_spec.loader.exec_module(exp_test_mod)
+    _make_synthetic_cohere_encoder = exp_test_mod._make_synthetic_cohere_encoder
+
+    exporter = _load_cohere_exporter()
+    cfg, weights = _make_synthetic_cohere_encoder(enc_hidden=32, enc_layers=5, enc_heads=4, enc_ffn=64, seed=20261219)
+    rng = np.random.default_rng(20261219)
+
+    # Layer 1 (body): moderate kurtosis (~40, i.e. >= 20 but < 20 * PW2_DOWN_GAUGE = 80) -> stays W4_LUT!
+    w_mod = rng.normal(0.0, 0.02, (32, 32, 1)).astype(np.float32)
+    w_mod[0, :4, 0] = np.array([0.21, -0.21, 0.20, -0.20], dtype=np.float32)
+    weights["encoder.layers.1.conv.pointwise_conv2.weight"] = w_mod
+
+    # Layer 2 (body): extreme kurtosis (> 200 >= 80) -> stays Q8_CHANNEL!
+    w_ext = rng.normal(0.0, 0.02, (32, 32, 1)).astype(np.float32)
+    w_ext[0, 0, 0] = 2.5
+    weights["encoder.layers.2.conv.pointwise_conv2.weight"] = w_ext
+
+    upstream = _make_upstream_fp8_scales(5, include_pw2=False)
+    plan = build_encoder_q4_protection_plan(
+        cfg, weights, upstream, precision="q4", layer_start=0, layer_end=5, require_complete_fp8=True
+    )
+    assert PW2_DOWN_GAUGE == 4.0
+    assert "l1_pw2" not in plan, "Smooth body pw2 with kurt < 80 must stay W4_LUT under 4x PW2_DOWN_GAUGE"
+    assert plan["l2_pw2"][0] is PrecisionTier.Q8_CHANNEL and "kurt=" in plan["l2_pw2"][1]
+    assert plan["l0_pw2"][0] is PrecisionTier.Q8_CHANNEL and "boundary" in plan["l0_pw2"][1]
+
+    # Measured post-W4 relative activation error >= threshold promotes to Q8_CHANNEL (fp8 < 150) or FP16 (fp8 >= 150).
+    plan_sens_q8 = build_encoder_q4_protection_plan(
+        cfg,
+        weights,
+        {**upstream, "1.conv.pointwise_conv2": 48.0},
+        precision="q4",
+        layer_start=0,
+        layer_end=5,
+        w4_rel_act_errors={"l1_pw2": 0.08},
+        w4_rel_act_err_threshold=0.05,
+        require_complete_fp8=True,
+    )
+    assert plan_sens_q8["l1_pw2"][0] is PrecisionTier.Q8_CHANNEL
+    assert "w4_act_err=0.0800" in plan_sens_q8["l1_pw2"][1]
+    assert "fp8=unprofiled" not in plan_sens_q8["l1_pw2"][1]
+
+    plan_sens_fp16 = build_encoder_q4_protection_plan(
+        cfg,
+        weights,
+        {**upstream, "1.conv.pointwise_conv2": 180.0},
+        precision="q4",
+        layer_start=0,
+        layer_end=5,
+        w4_rel_act_errors={"l1_pw2": 0.08},
+        w4_rel_act_err_threshold=0.05,
+        require_complete_fp8=True,
+    )
+    assert plan_sens_fp16["l1_pw2"][0] is PrecisionTier.FP16
+
+    # Standalone profile_cohere_pw2_fp8_scales & run_sequential_cohere_gptq_w4 profile all 5 layers cleanly.
+    h0 = [rng.normal(0.0, 0.5, size=(16, cfg.enc_hidden)).astype(np.float32) for _ in range(2)]
+    pw2_prof = exporter.profile_cohere_pw2_fp8_scales(weights, cfg, h0)
+    assert len(pw2_prof["gauged_fp8_scales"]) == 5
+    for l_idx in range(5):
+        k = f"{l_idx}.conv.pointwise_conv2"
+        assert pw2_prof["raw_fp8_scales"][k] == pytest.approx(pw2_prof["gauged_fp8_scales"][k] * 4.0)
+        assert 0.0 < pw2_prof["gauged_fp8_scales"][k] < 150.0
+
+    _, _, gptq_rep = exporter.run_sequential_cohere_gptq_w4(
+        weights, cfg, initial_hidden_states=h0, q4_plan=plan, fp8_scales=upstream
+    )
+    assert len(gptq_rep["pw2_fp8_scales"]) == 5
+    assert "l1_pw2" in gptq_rep["pw2_w4_rel_act_errors"]
+    assert "l2_pw2" not in gptq_rep["pw2_w4_rel_act_errors"]

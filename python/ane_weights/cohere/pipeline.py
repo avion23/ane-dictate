@@ -70,6 +70,9 @@ from ane_weights.cohere.spec import (
 )
 from ane_weights.eval import compare as eval_compare
 from ane_weights.mil_audit import (
+    MIL_FUNC_HEADER_RE,
+    MIL_FUNC_RETURN_RE,
+    MIL_NAME_RE,
     MIL_SCALAR_RE,
     decode_milblob_tensor,
     index_milblob_v2,
@@ -230,6 +233,47 @@ class CoherePipelineSubcommand(StrEnum):
 
 
 _MIL_PARAM_RE = re.compile(r"tensor<(?P<dtype>\w+),\s*\[(?P<shape>[^\]]*)\]>\s+(?P<name>\w+)")
+_MIL_MULTI_OUT_STMT_RE = re.compile(
+    r"^\s*\(?(?P<lhs>(?:(?:tensor<[^>]+>|\w+)\s+\w+\s*,\s*)+(?:tensor<[^>]+>|\w+)\s+\w+)\)?\s*=\s*"
+    r"(?P<op>\w+)\((?P<args>.*)\)\[(?P<attrs>.*)\];\s*$"
+)
+_MIL_LHS_VAR_RE = re.compile(r"(?:tensor<[^>]+>|\w+)\s+(?P<var>\w+)")
+
+
+def _augment_multi_output_mil_statements(
+    mil_path: Path,
+    functions: dict[
+        str, tuple[str, dict[str, tuple[str, str, str, str]], dict[str, tuple[str, str, str, str]], str | None]
+    ],
+) -> None:
+    """Registers multi-output MIL tuple ops (e.g. `mb.split`) skipped by single-LHS `parse_mil_functions`."""
+    cur_name: str | None = None
+    with mil_path.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.rstrip("\r\n")
+            if "func" in line and (hm := MIL_FUNC_HEADER_RE.match(line)) is not None:
+                cur_name = hm.group("name")
+                continue
+            if "->" in line and MIL_FUNC_RETURN_RE.match(line) is not None:
+                cur_name = None
+                continue
+            if cur_name is None or "=" not in line or "," not in line:
+                continue
+            mm = _MIL_MULTI_OUT_STMT_RE.match(line)
+            if mm is None:
+                continue
+            out_vars = [vm.group("var") for vm in _MIL_LHS_VAR_RE.finditer(mm.group("lhs"))]
+            if len(out_vars) < 2:
+                continue
+            op, args, attrs = mm.group("op", "args", "attrs")
+            nm = MIL_NAME_RE.search(attrs) if "name" in attrs else None
+            op_name = nm.group(1) if nm is not None else out_vars[0]
+            _, ops_by_name, vars_by_name, _ = functions[cur_name]
+            if op_name in ops_by_name or any(v in vars_by_name for v in out_vars):
+                raise ValueError(f"{mil_path}: duplicate multi-output MIL definition {op_name!r} in func {cur_name!r}")
+            ops_by_name[op_name] = (op, out_vars[0], args, attrs)
+            for v in out_vars:
+                vars_by_name[v] = (op, op_name, args, attrs)
 _SINGLE_STAGE_ENC_RE = re.compile(r"^encoder_t(?P<cap>\d+)\.mlmodelc$")
 _MULTI_STAGE_ENC_RE = re.compile(r"^encoder_s(?P<stage>\d+)_t(?P<cap>\d+)\.mlmodelc$")
 _MULTIFUNC_SINGLE_ENC_RE = re.compile(r"^encoder\.mlmodelc$")
@@ -695,6 +739,7 @@ def _audit_cohere_mlmodelc_stage(
 
     stage_label = mlmodelc_dir.name if function_name == "main" else f"{mlmodelc_dir.name}[{function_name}]"
     functions = parse_mil_functions(mil_path)
+    _augment_multi_output_mil_statements(mil_path, functions)
     if function_name not in functions:
         raise ValueError(f"{stage_label}: missing `func {function_name}(...)` signature in model.mil")
     params_str, ops_by_name, vars_by_name, ret_var = functions[function_name]
@@ -1986,7 +2031,7 @@ def run_cohere_pipeline(
         export_kwargs: dict[str, Any] = {
             "precision": precision,
             "buckets": buckets,
-            "q4_plan": q4_plan,
+            "q4_plan": None if gptq_w4 else q4_plan,
             "stock_sha256": audit.sha256,
             "verify_manifest_sha256": False,
         }
