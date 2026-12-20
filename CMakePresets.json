@@ -16,6 +16,16 @@
       }
     },
     {
+      "name": "fast",
+      "displayName": "Release (Ninja fast loop)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-fast",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
       "name": "tsan",
       "displayName": "ThreadSanitizer",
       "binaryDir": "${sourceDir}/build-tsan",
@@ -49,6 +59,10 @@
       "configurePreset": "default"
     },
     {
+      "name": "fast",
+      "configurePreset": "fast"
+    },
+    {
       "name": "tsan",
       "configurePreset": "tsan"
     },
@@ -61,6 +75,10 @@
     {
       "name": "default",
       "configurePreset": "default"
+    },
+    {
+      "name": "fast",
+      "configurePreset": "fast"
     },
     {
       "name": "tsan",
