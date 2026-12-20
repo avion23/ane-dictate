@@ -1790,11 +1790,14 @@ class CohereCoreML final : public CohereBackend {
     // Runs CPU mel + 8x Conv2D subsampler and packs FP16 IOSurface inputs/masks while no ANE stage or CPU decoder
     // is in flight (preserving ScratchShareGuard zero-RAM arena sharing and avoiding P-core GCD contention).
     PreparedPiece prepare_piece_inputs(const float *samples, size_t n, double *running_speech_trimmed = nullptr,
-                                       bool known_non_silent = false) {
-        const size_t eff_n = trim_trailing_zero_pad(samples, n);
+                                       bool known_non_silent = false, size_t pretrimmed_eff_n = 0,
+                                       bool known_trimmed_non_silent = false) {
+        const size_t eff_n = pretrimmed_eff_n > 0 ? pretrimmed_eff_n : trim_trailing_zero_pad(samples, n);
         const bool silent = running_speech_trimmed
                                 ? is_piece_silent_or_bleed(samples, eff_n, *running_speech_trimmed)
-                                : ((known_non_silent && eff_n == n) ? false : is_silent(samples, eff_n));
+                                : ((known_trimmed_non_silent || (known_non_silent && eff_n == n))
+                                       ? false
+                                       : is_silent(samples, eff_n));
         if (!samples || eff_n < size_t(2 * hop) || silent)
             return {};
         const auto t0 = Clock::now();
@@ -1928,8 +1931,9 @@ class CohereCoreML final : public CohereBackend {
         }
 
         invalidate_cached_encode();
-        // CohereBackend::transcribe_words already holds ScratchShareGuard around encode_piece().
-        const PreparedPiece prep = prepare_piece_inputs(samples, n);
+        // CohereBackend::transcribe_words already verified !is_silent(samples, eff_n) and holds ScratchShareGuard.
+        const PreparedPiece prep =
+            prepare_piece_inputs(samples, n, nullptr, /*known_non_silent=*/false, eff_n, /*known_trimmed_non_silent=*/true);
         timing_.frontend_ms += prep.frontend_ms;
         if (!prep.chain || prep.valid_t <= 0)
             return 0;

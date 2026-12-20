@@ -22,15 +22,6 @@
 #include <utility>
 #include <vector>
 
-namespace dictate::simd {
-void team_gemv4_b64_hook(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
-                         const int32_t *x_bias8, float *y, RowChunkHook hook = nullptr, void *hook_ctx = nullptr);
-void team_gemm4_b64_scratch(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
-                            const int32_t *x_bias8, size_t batch, float *y, int8_t *xp_scratch = nullptr,
-                            size_t xp_scratch_bytes = 0, RowChunkHook hook = nullptr, void *hook_ctx = nullptr,
-                            GemmIsa isa = GemmIsa::auto_dispatch, size_t hook_tile = hook_row_tile);
-} // namespace dictate::simd
-
 namespace dictate::cohere {
 
 using MappedFile = ane_io::MappedFile;

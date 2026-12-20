@@ -338,10 +338,14 @@ inline const std::vector<float> &compute_log_mel_512(const float *samples, int n
                 off += size_t(chunk);
             }
         };
-        if (eff_lanes > 1 && dirty >= 160) {
-            StftJob job{padded_base, hann,  filterbank, precomputed_spans, logmel,
-                        setup,       spec.log_guard, reusable, count, (dirty + eff_lanes - 1) / eff_lanes};
-            dispatch_apply_f(eff_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
+        // Parallelize TTFW cold-onset and post-cut STFT bursts (dirty >= 48 mel frames = 480 ms, >= 16 frames/lane)
+        // while keeping 80 ms incremental streaming ticks (dirty ~ 11-13 frames) single-lane with 0 GCD overhead.
+        const size_t active_stft_lanes = (eff_lanes > 1 && dirty >= 48) ? std::min(eff_lanes, dirty / 16u) : 1u;
+        if (active_stft_lanes > 1) {
+            StftJob job{padded_base,    hann,           filterbank, precomputed_spans, logmel,
+                        setup,          spec.log_guard, reusable,   count,
+                        (dirty + active_stft_lanes - 1) / active_stft_lanes};
+            dispatch_apply_f(active_stft_lanes, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
                              run_stft_range);
         } else {
             StftJob job{padded_base, hann, filterbank, precomputed_spans, logmel, setup, spec.log_guard, reusable, count,

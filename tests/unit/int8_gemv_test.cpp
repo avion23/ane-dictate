@@ -10,15 +10,6 @@
 #include <string>
 #include <vector>
 
-namespace dictate::simd {
-void team_gemv4_b64_hook(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
-                         const int32_t *x_bias8, float *y, RowChunkHook hook = nullptr, void *hook_ctx = nullptr);
-void team_gemm4_b64_scratch(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
-                            const int32_t *x_bias8, size_t batch, float *y, int8_t *xp_scratch = nullptr,
-                            size_t xp_scratch_bytes = 0, RowChunkHook hook = nullptr, void *hook_ctx = nullptr,
-                            GemmIsa isa = GemmIsa::auto_dispatch, size_t hook_tile = hook_row_tile);
-} // namespace dictate::simd
-
 namespace {
 void check(bool ok, const char *what) {
     if (!ok)
@@ -672,6 +663,22 @@ void verify_q4_b64_prepacked_multiblock_and_hooks() {
             for (size_t r = 0; r < rows; ++r)
                 check(hctx64.seen[r].load(std::memory_order_relaxed) == 1u, "gemm4_b64 64-row hook visits every row once");
             check(y_sc64 == y_sc, "gemm4_b64 64-row hook_tile matches 128-row hook_tile 0-ULP");
+
+            // Verify once-per-tick prepack_gemm4_x_panels + prepacked_xp reuse matches per-layer packing 0-ULP.
+            const int8_t *prepacked = dictate::simd::prepack_gemm4_x_panels(
+                team, cols, xq.data(), batch, xp_arena.data() + 19, xp_arena.size() - 19u,
+                dictate::simd::GemmIsa::i8mm);
+            if (team.has_i8mm()) {
+                check(prepacked != nullptr && (reinterpret_cast<uintptr_t>(prepacked) & 127u) == 0u,
+                      "prepack_gemm4_x_panels returns 128B-aligned packed pointer on FEAT_I8MM");
+                std::vector<float> y_pre(batch * rows, -5.f);
+                HookCheckCtx hctx_pre{};
+                hctx_pre.total_rows = rows;
+                dictate::simd::team_gemm4_b64_scratch(team, m4, xq.data(), xs.data(), xb.data(), batch, y_pre.data(),
+                                                      nullptr, 0, row_hook64, &hctx_pre,
+                                                      dictate::simd::GemmIsa::i8mm, 64u, prepacked);
+                check(y_pre == y_sc, "prepacked_xp multi-layer reuse matches gemm4_b64 0-ULP");
+            }
 
             std::vector<float> y_v(rows);
             for (size_t b = 0; b < batch; ++b) {

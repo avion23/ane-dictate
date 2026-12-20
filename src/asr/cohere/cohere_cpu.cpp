@@ -1315,7 +1315,7 @@ struct DecodeSession {
 
     void linear_b64(const CohereLinear &m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, int batch,
                     float *y, simd::RowChunkHook hook = nullptr, void *hook_ctx = nullptr,
-                    size_t q4_hook_tile = simd::hook_row_tile) {
+                    size_t q4_hook_tile = simd::hook_row_tile, const int8_t *prepacked_xp = nullptr) {
         switch (m.kind) {
         case CohereLinear::Kind::i8:
             linear8_b64(m.m8.view(), x, x_scales, batch, y, hook, hook_ctx);
@@ -1326,7 +1326,7 @@ struct DecodeSession {
             else
                 simd::team_gemm4_b64_scratch(team, m.m4.view(), x, x_scales, x_bias8, size_t(batch), y,
                                              sc.xp_buf.data(), sc.xp_buf.size(), hook, hook_ctx,
-                                             simd::GemmIsa::auto_dispatch, q4_hook_tile);
+                                             simd::GemmIsa::auto_dispatch, q4_hook_tile, prepacked_xp);
             return;
         }
     }
@@ -1439,6 +1439,20 @@ struct DecodeSession {
                 c.kv_ok.store(false, std::memory_order_relaxed);
         };
 
+        bool any_q4_cross_kv = false;
+        for (int l = 0; l < n_layers; ++l) {
+            if (dec.layers[size_t(l)].cross_kv.kind == CohereLinear::Kind::q4) {
+                any_q4_cross_kv = true;
+                break;
+            }
+        }
+        // Pre-pack immutable enc_q [valid_t, d_enc] FEAT_I8MM 2x8 panels once across all 48 decoder layers (-97.9% packs).
+        const int8_t *const enc_xp_packed =
+            (any_q4_cross_kv && valid_t >= 8)
+                ? simd::prepack_gemm4_x_panels(team, size_t(d_enc), enc_q, size_t(valid_t), sc.xp_buf.data(),
+                                               sc.xp_buf.size())
+                : nullptr;
+
         for (int l = 0; l < n_layers; ++l) {
             const auto &ly = dec.layers[size_t(l)];
             float16_t *k_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
@@ -1455,12 +1469,14 @@ struct DecodeSession {
             if (can_fuse_kv) {
                 CrossKvHookCtx hook_ctx{kv_tmp,     ly.cross_kn.data(), k_layer, v_layer, kv_stride,
                                         head_stride, valid_t,           q_heads, hd,      eps};
-                linear_b64(ly.cross_kv, enc_q, enc_s, enc_b8, valid_t, kv_tmp, cross_kv_hook, &hook_ctx, q4_tile);
+                linear_b64(ly.cross_kv, enc_q, enc_s, enc_b8, valid_t, kv_tmp, cross_kv_hook, &hook_ctx, q4_tile,
+                           enc_xp_packed);
                 if (!hook_ctx.kv_ok.load(std::memory_order_relaxed))
                     throw std::runtime_error("cohere: non-finite or out-of-range cross-attention KV");
                 continue;
             }
-            linear_b64(ly.cross_kv, enc_q, enc_s, enc_b8, valid_t, kv_tmp);
+            linear_b64(ly.cross_kv, enc_q, enc_s, enc_b8, valid_t, kv_tmp, nullptr, nullptr, simd::hook_row_tile,
+                       enc_xp_packed);
             std::atomic<bool> kv_ok{true};
             parallel_for_heads(team, q_heads, valid_t >= 8, [&](int qh) {
                 float16_t *k_head = k_layer + size_t(qh) * head_stride;

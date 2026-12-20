@@ -1897,11 +1897,20 @@ void gemv4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, const
     run_parallel(eff, !m.bias ? &run_lane_q4_b64<false> : &run_lane_q4_b64<true>, &job);
 }
 
+inline int8_t *align128_xp_scratch(int8_t *xp_scratch, size_t xp_scratch_bytes, size_t xp_bytes) noexcept {
+    if (!xp_scratch || xp_scratch_bytes < xp_bytes)
+        return nullptr;
+    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(xp_scratch);
+    const uintptr_t aligned_addr = (raw_addr + 127u) & ~uintptr_t(127u);
+    const size_t pad_bytes = size_t(aligned_addr - raw_addr);
+    return (xp_scratch_bytes - pad_bytes >= xp_bytes) ? reinterpret_cast<int8_t *>(aligned_addr) : nullptr;
+}
+
 template <typename ParallelFn>
 void gemm4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, size_t batch,
                     float *y, size_t max_lanes_cap, size_t min_parallel_work, bool hw_has_i8mm, GemmIsa isa,
                     int8_t *xp_scratch, size_t xp_scratch_bytes, RowChunkHook hook, void *hook_ctx, size_t hook_tile,
-                    const char *ctx, ParallelFn &&run_parallel) {
+                    const char *ctx, ParallelFn &&run_parallel, const int8_t *prepacked_xp = nullptr) {
     validate_gemm4_shape(m, batch, ctx);
     if (batch == 0 || m.rows == 0)
         return;
@@ -1937,20 +1946,17 @@ void gemm4_b64_impl(Matrix4View m, const int8_t *x, const float *x_scales, const
     Aligned128Buf owned_xp;
     const int8_t *xp_packed = nullptr;
     if (use_i8mm && n_panels > 0) {
-        int8_t *xp_dst = nullptr;
-        if (xp_scratch && xp_scratch_bytes >= xp_bytes) {
-            const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(xp_scratch);
-            const uintptr_t aligned_addr = (raw_addr + 127u) & ~uintptr_t(127u);
-            const size_t pad_bytes = size_t(aligned_addr - raw_addr);
-            if (xp_scratch_bytes - pad_bytes >= xp_bytes)
-                xp_dst = reinterpret_cast<int8_t *>(aligned_addr);
+        if (prepacked_xp) {
+            xp_packed = prepacked_xp;
+        } else {
+            int8_t *xp_dst = align128_xp_scratch(xp_scratch, xp_scratch_bytes, xp_bytes);
+            if (!xp_dst) {
+                owned_xp = alloc_aligned128(xp_bytes);
+                xp_dst = owned_xp.get();
+            }
+            pack_x8_panels(x, m.cols, n_panels, xp_dst);
+            xp_packed = xp_dst;
         }
-        if (!xp_dst) {
-            owned_xp = alloc_aligned128(xp_bytes);
-            xp_dst = owned_xp.get();
-        }
-        pack_x8_panels(x, m.cols, n_panels, xp_dst);
-        xp_packed = xp_dst;
     }
 
     const size_t allowed = (max_lanes_cap > 1 && m.rows >= 32 && batch * m.rows * m.cols >= min_parallel_work)
@@ -2593,14 +2599,31 @@ void team_gemv4_b64_hook(LaneTeam &team, Matrix4View m, const int8_t *x, const f
                    hook_row_tile, "LaneTeam::gemv4_b64", dispatch_fn);
 }
 
+const int8_t *prepack_gemm4_x_panels(const LaneTeam &team, size_t cols, const int8_t *x, size_t batch,
+                                     int8_t *xp_scratch, size_t xp_scratch_bytes, GemmIsa isa) noexcept {
+    if (!x || cols == 0 || (cols % q4_block_size) != 0 || cols > kI8mmMaxCols || batch < 8u)
+        return nullptr;
+    if (isa == GemmIsa::sdot)
+        return nullptr;
+    const bool can_i8mm = (isa == GemmIsa::i8mm) ? probe_i8mm() : team.has_i8mm();
+    if (!can_i8mm)
+        return nullptr;
+    const size_t n_panels = batch / 8u;
+    int8_t *xp_dst = align128_xp_scratch(xp_scratch, xp_scratch_bytes, n_panels * 8u * cols);
+    if (!xp_dst)
+        return nullptr;
+    pack_x8_panels(x, cols, n_panels, xp_dst);
+    return xp_dst;
+}
+
 void team_gemm4_b64_scratch(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
                             const int32_t *x_bias8, size_t batch, float *y, int8_t *xp_scratch,
                             size_t xp_scratch_bytes, RowChunkHook hook, void *hook_ctx, GemmIsa isa,
-                            size_t hook_tile) {
-    gemm4_b64_impl(m, x, x_scales, x_bias8, batch, y, team.lanes(), team_min_weights, team.has_i8mm(), isa, xp_scratch,
-                   xp_scratch_bytes, hook, hook_ctx, hook_tile, "LaneTeam::gemm4_b64",
-                   [&team](size_t eff, void (*fn)(void *, size_t), void *job) {
-                       team.parallel_for_steal(eff, fn, job);
-                   });
+                            size_t hook_tile, const int8_t *prepacked_xp) {
+    gemm4_b64_impl(
+        m, x, x_scales, x_bias8, batch, y, team.lanes(), team_min_weights, team.has_i8mm(), isa, xp_scratch,
+        xp_scratch_bytes, hook, hook_ctx, hook_tile, "LaneTeam::gemm4_b64",
+        [&team](size_t eff, void (*fn)(void *, size_t), void *job) { team.parallel_for_steal(eff, fn, job); },
+        prepacked_xp);
 }
 } // namespace dictate::simd
