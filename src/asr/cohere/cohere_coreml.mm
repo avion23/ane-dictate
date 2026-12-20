@@ -1999,6 +1999,10 @@ class CohereCoreML final : public CohereBackend {
         }
 
         timing_.elapsed_ms += ms_since(t_pipe0);
+        for (size_t k = 0; k < plan.size(); ++k) {
+            if (!out[k].empty() && might_need_speech_coverage_recovery(out[k], plan[k].size))
+                (void)recover_uncovered_speech(samples + plan[k].at, plan[k].size, plan[k].size, language, out[k]);
+        }
         return out;
     }
 
@@ -2011,6 +2015,7 @@ class CohereCoreML final : public CohereBackend {
             PreparedPiece prep{};
             size_t size = 0;
             double encoder_ms = 0.0;
+            int pcm_slot = 0;
         };
 
         ScopedNextRowRelease release_next{enc_row_next_};
@@ -2019,8 +2024,28 @@ class CohereCoreML final : public CohereBackend {
         draft_cache_.clear();
         const auto t_pipe0 = Clock::now();
         std::optional<ActiveStreamPiece> curr;
+        std::array<std::vector<float>, 2> stream_pcm;
+        int next_pcm_slot = 0;
         dispatch_group_t group = dispatch_group_create();
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+
+        const auto run_stream_coverage_recovery = [&](const ActiveStreamPiece &act, std::vector<Word> &words,
+                                                      bool preserve_next_enc) {
+            const auto &pcm = stream_pcm[size_t(act.pcm_slot)];
+            if (pcm.empty() || !might_need_speech_coverage_recovery(words, act.size))
+                return;
+            ScratchVec<float16_t> saved_enc;
+            const uint64_t saved_epoch = enc_epoch_;
+            if (preserve_next_enc)
+                std::swap(saved_enc, enc_row_);
+            const bool changed = recover_uncovered_speech(pcm.data(), pcm.size(), act.size, language, words);
+            if (preserve_next_enc) {
+                std::swap(saved_enc, enc_row_);
+                enc_epoch_ = saved_epoch;
+            }
+            if (changed)
+                invalidate_cached_encode();
+        };
 
         const auto decode_active = [&](const ActiveStreamPiece &act, Timing &tm) -> std::vector<Word> {
             const Timing before = timing_;
@@ -2048,6 +2073,7 @@ class CohereCoreML final : public CohereBackend {
                 return;
             Timing tm{};
             std::vector<Word> words = decode_active(*curr, tm);
+            run_stream_coverage_recovery(*curr, words, /*preserve_next_enc=*/false);
             ++timing_.chunks;
             curr.reset();
             emit_piece(std::move(words), tm, false);
@@ -2057,14 +2083,18 @@ class CohereCoreML final : public CohereBackend {
             bool pulled_silent = false;
             size_t pulled_size = 0;
             PreparedPiece pulled_prep{};
+            const int pulled_slot = next_pcm_slot;
             const bool has_next = pull_piece([&](const StreamPieceView &piece) {
                 if (piece.size > chunk_limit())
                     throw std::invalid_argument("a piece is longer than the model's chunk limit");
                 pulled_silent = piece.silent;
                 pulled_size = piece.size;
                 if (!pulled_silent && piece.size >= sample_rate / 100) {
+                    stream_pcm[size_t(pulled_slot)].assign(piece.samples, piece.samples + piece.size);
                     ScratchShareGuard share(sub_scratch_, dec_scratch_);
                     pulled_prep = prepare_piece_inputs(piece.samples, piece.size, nullptr, /*known_non_silent=*/true);
+                } else {
+                    stream_pcm[size_t(pulled_slot)].clear();
                 }
             });
 
@@ -2090,22 +2120,25 @@ class CohereCoreML final : public CohereBackend {
                 continue;
             }
 
+            next_pcm_slot = pulled_slot ^ 1;
             if (!curr.has_value()) {
                 const double enc_ms = run_prepared_ane_stages(*pulled_prep.chain, pulled_prep.valid_t, enc_row_);
                 record_encoder_timing(pulled_prep, enc_ms);
                 (void)next_enc_epoch();
-                curr = ActiveStreamPiece{pulled_prep, pulled_size, enc_ms};
+                curr = ActiveStreamPiece{pulled_prep, pulled_size, enc_ms, pulled_slot};
                 continue;
             }
 
             std::vector<Word> curr_words;
             Timing curr_tm{};
+            const ActiveStreamPiece finished_curr = *curr;
             const double next_enc_ms = run_overlapped_ane_and_decode(
                 group, queue, pulled_prep, /*run_curr_dec=*/true,
-                [&] { curr_words = decode_active(*curr, curr_tm); });
+                [&] { curr_words = decode_active(finished_curr, curr_tm); });
+            run_stream_coverage_recovery(finished_curr, curr_words, /*preserve_next_enc=*/true);
 
             ++timing_.chunks;
-            curr = ActiveStreamPiece{pulled_prep, pulled_size, next_enc_ms};
+            curr = ActiveStreamPiece{pulled_prep, pulled_size, next_enc_ms, pulled_slot};
             emit_piece(std::move(curr_words), curr_tm, false);
         }
 

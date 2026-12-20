@@ -718,6 +718,9 @@ class CohereBackend : public Transcriber {
     std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language,
                                            const int *draft_ids = nullptr, size_t draft_count = 0,
                                            size_t active_samples = 0, uint64_t enc_epoch = 0);
+    static bool might_need_speech_coverage_recovery(const std::vector<Word> &words, size_t eff_n) noexcept;
+    bool recover_uncovered_speech(const float *samples, size_t n, size_t eff_n, Language language,
+                                  std::vector<Word> &words);
 
     // Encodes samples[0..n) -> row-major [valid_t][enc_hidden] owned by subclass; returns valid_t (0 if too short).
     virtual int encode_piece(const float *samples, size_t n, const float *&enc_out) = 0;

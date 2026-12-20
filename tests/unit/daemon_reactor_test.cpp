@@ -231,7 +231,7 @@ int main() {
         for (const Fd &c : queued)
             write_all(c.get(), "TRANSCRIBE " + wav_path + " en\n");
         // Give the reactor one brief slice + STATUS round-trip so all 3 lines are read and submitted.
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         const auto mid_status = request(sock_path, "STATUS");
         check(mid_status && mid_status->rfind("OK idle", 0) == 0, "STATUS succeeds while all 4 async slots are full");
 
@@ -263,7 +263,7 @@ int main() {
         {
             const Fd vanishing(raw_connect(sock_path));
             write_all(vanishing.get(), "TRANSCRIBE " + wav_path + " en\n");
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             (void)request(sock_path, "STATUS");
         } // vanishing client closes while pending
         model.release.signal();
@@ -271,9 +271,9 @@ int main() {
         check(holder_reply && *holder_reply == "OK hello from test", "holder completed despite sibling disconnect");
         const auto wait_deadline = Clock::now() + std::chrono::seconds(2);
         while (model.calls.load(std::memory_order_acquire) < before_calls + 2 && Clock::now() < wait_deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         check(model.calls.load(std::memory_order_acquire) >= before_calls + 2, "vanished job finished on actor");
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
         // Refill all 4 slots to prove the vanished client's slot was reclaimed.
         model.hold_next.store(true, std::memory_order_release);
@@ -324,7 +324,7 @@ int main() {
 
         const Fd start_client(raw_connect(sock_path));
         write_all(start_client.get(), "START\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         (void)request(sock_path, "STATUS");
 
         const auto ab_reply = request(sock_path, "ABORT");
@@ -353,7 +353,7 @@ int main() {
         check(pre_trim && *pre_trim == "OK hello from test", "TRANSCRIBE dirties scratch before idle trim check");
         const auto trim_dl = Clock::now() + std::chrono::milliseconds(600);
         while (model.trim_calls.load(std::memory_order_acquire) <= before_trims && Clock::now() < trim_dl)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         const int after_first = model.trim_calls.load(std::memory_order_acquire);
         check(after_first == before_trims + 1, "EngineActor trimmed idle ASR scratch after quiet window");
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -553,7 +553,7 @@ int main() {
 
             const Fd start_c(raw_connect(test_sock));
             write_all(start_c.get(), "START\n");
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             (void)request(test_sock, "STATUS");
             check(*request(test_sock, "ABORT") == "OK", "ABORT succeeds immediately at empty cut");
 
@@ -571,7 +571,7 @@ int main() {
 
             const Fd stop_c(raw_connect(test_sock));
             write_all(stop_c.get(), "STOP\n");
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             const auto st_mid = request(test_sock, "STATUS");
             check(st_mid && st_mid->rfind("OK recording (abort_requested)", 0) == 0,
                   "STATUS reports OK recording (abort_requested) while actor still physically recording");
@@ -603,7 +603,7 @@ int main() {
                 st_done = request(test_sock, "STATUS");
                 if (st_done && *st_done == "OK idle")
                     break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             check(st_done && *st_done == "OK idle", "STATUS reports OK idle once physically stopped");
         }
@@ -648,7 +648,7 @@ int main() {
                         write_all(c.get(), seq[size_t(i)] == Cmd::start ? "START\n" : "STOP\n");
                         pendings.push_back({seq[size_t(i)], std::move(c)});
                         // Ensure reactor reads and assigns monotonic seq/watermark in exact loop order.
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
                         (void)request(test_sock, "STATUS");
                     }
                 }
@@ -764,7 +764,7 @@ int main() {
             check(pause_actor_at_empty_cut("START"), "START enters recording before queued STOP+ABORT");
             const Fd stop_c(raw_connect(test_sock));
             write_all(stop_c.get(), "STOP\n");
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             (void)request(test_sock, "STATUS");
             check(*request(test_sock, "ABORT") == "OK", "ABORT after queued STOP succeeds immediately");
             resume_actor_from_empty_cut();
@@ -782,7 +782,7 @@ int main() {
             write_all(sat[1].get(), "TRANSCRIBE " + wav_path + " en\n");
             write_all(sat[2].get(), "START\n");
             write_all(sat[3].get(), "STOP\n");
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             (void)request(test_sock, "STATUS");
             check(*request(test_sock, "ABORT") == "OK", "ABORT succeeds while all 4 pool slots are queued");
             resume_actor_from_empty_cut();
@@ -802,7 +802,7 @@ int main() {
             check(pause_actor_at_empty_cut("RELOAD_VOCAB"), "pause actor before queued TRANSCRIBE+ABORT");
             const Fd tr_c(raw_connect(test_sock));
             write_all(tr_c.get(), "TRANSCRIBE " + wav_path + " en\n");
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             (void)request(test_sock, "STATUS");
             check(*request(test_sock, "ABORT") == "OK", "ABORT after queued TRANSCRIBE succeeds immediately");
             resume_actor_from_empty_cut();
@@ -816,7 +816,7 @@ int main() {
             check(*request(test_sock, "ABORT") == "OK", "ABORT before STOP succeeds");
             const Fd stop_after(raw_connect(test_sock));
             write_all(stop_after.get(), "STOP\n");
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             (void)request(test_sock, "STATUS");
             resume_actor_from_empty_cut();
             const auto stop_after_r = read_line(stop_after.get(), max_reply, Clock::now() + std::chrono::seconds(2));
@@ -835,7 +835,7 @@ int main() {
                 st = request(test_sock, "STATUS");
                 if (st && *st == "OK idle")
                     break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             check(st && *st == "OK idle" && rec.state.load() == Recorder::CaptureState::stopped &&
                       rec.abort_count.load() > aborts_before,

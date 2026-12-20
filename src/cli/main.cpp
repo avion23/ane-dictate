@@ -10,7 +10,9 @@
 #include "daemon/server.hpp"
 #include "platform/macos.hpp"
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdio>
@@ -29,7 +31,8 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char usage[] =
-    "usage: ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey] [--voice-commands]\n"
+    "usage: ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey] [--no-hud] [--voice-commands]\n"
+    "       ane-dictate bench [--repeat N] [--warmup N] [--backend B] [--precision P] [--model DIR] [--lang LANG] [--vocab PATH] FILE...\n"
     "       ane-dictate download [--backend B] [--precision P] [--allow-metered] [--model TARGET|DIR]\n"
     "       ane-dictate doctor [--socket PATH] [--trace]\n"
     "       ane-dictate start|abort|status [--socket PATH]\n"
@@ -65,7 +68,7 @@ struct Usage : std::runtime_error {
     explicit Usage(const std::string &message, bool help = false) : std::runtime_error(message), help(help) {}
 };
 
-enum class Command { serve, download, doctor, start, stop, abort, status, reload_vocab, transcribe, version };
+enum class Command { serve, bench, download, doctor, start, stop, abort, status, reload_vocab, transcribe, version };
 enum Option : unsigned {
     model = 1,
     socket = 2,
@@ -78,6 +81,9 @@ enum Option : unsigned {
     allow_metered = 256,  // opt-in download over Personal Hotspot / cellular / Low Data Mode
     voice_commands = 512, // opt-in bilingual voice editing commands ("new line", "scratch that", ...)
     trace = 1024,         // doctor --trace: dump live daemon's recent diagnostic ring JSON
+    no_hud = 2048,        // serve --no-hud: headless daemon without AppKit HUD
+    repeat_opt = 4096,    // bench --repeat N
+    warmup_opt = 8192,    // bench --warmup N
 };
 
 struct Args {
@@ -87,9 +93,11 @@ struct Args {
     std::string output, output_dir;
     bool recursive = false, quiet = false;
     std::optional<dictate::TranscriptFormat> format; // of --format; unset: txt, or the one line of a single file
-    bool hotkeys = true, explicit_model = false, explicit_no_hotkey = false, explicit_vocab = false;
+    bool hotkeys = true, no_hud = false, explicit_model = false, explicit_no_hotkey = false, explicit_vocab = false;
     bool voice_commands = false, explicit_voice_commands = false, trace = false;
     bool allow_metered = false;
+    int repeat = 1;
+    int warmup = 1;
     dictate::Backend backend = dictate::Backend::cohere_coreml;
     dictate::Precision precision = dictate::Precision::q4;
     dictate::Config config{};
@@ -124,7 +132,8 @@ struct Spec {
     unsigned options;
 };
 constexpr Spec specs[] = {
-    {"serve", Command::serve, model | socket | lang | no_hotkey | backend | precision | vocab | voice_commands},
+    {"serve", Command::serve, model | socket | lang | no_hotkey | no_hud | backend | precision | vocab | voice_commands},
+    {"bench", Command::bench, model | lang | backend | precision | vocab | repeat_opt | warmup_opt},
     {"download", Command::download, model | backend | precision | allow_metered},
     {"doctor", Command::doctor, model | socket | backend | precision | trace},
     {"start", Command::start, socket},
@@ -191,6 +200,23 @@ void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
             allow(no_hotkey);
             a.hotkeys = false;
             a.explicit_no_hotkey = true;
+        } else if (arg == "--no-hud") {
+            allow(no_hud);
+            a.no_hud = true;
+        } else if (arg == "--repeat") {
+            const std::string raw = value(repeat_opt);
+            char *end = nullptr;
+            const long v = std::strtol(raw.c_str(), &end, 10);
+            if (!end || *end != '\0' || v <= 0 || v > 1000)
+                throw Usage("--repeat expects an integer between 1 and 1000");
+            a.repeat = int(v);
+        } else if (arg == "--warmup") {
+            const std::string raw = value(warmup_opt);
+            char *end = nullptr;
+            const long v = std::strtol(raw.c_str(), &end, 10);
+            if (!end || *end != '\0' || v < 0 || v > 100)
+                throw Usage("--warmup expects an integer between 0 and 100");
+            a.warmup = int(v);
         } else if (arg == "--voice-commands") {
             allow(voice_commands);
             a.voice_commands = true;
@@ -217,7 +243,7 @@ void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
             a.quiet = true;
         } else if (arg == "--help" || arg == "-h") {
             throw Usage(usage, true);
-        } else if (dictate::starts_with(arg, "-") || a.command != Command::transcribe) {
+        } else if (dictate::starts_with(arg, "-") || (a.command != Command::transcribe && a.command != Command::bench)) {
             throw Usage("unexpected argument '" + std::string(arg) + "'");
         } else {
             a.inputs.emplace_back(arg);
@@ -225,6 +251,8 @@ void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
     }
     if (a.command == Command::transcribe && a.inputs.empty())
         throw Usage("transcribe needs an audio file or a directory of them");
+    if (a.command == Command::bench && a.inputs.empty())
+        throw Usage("bench needs at least one audio file");
     if (!a.output.empty() && !a.output_dir.empty())
         throw Usage("--output and --output-dir exclude each other");
 }
@@ -547,6 +575,64 @@ int transcribe(const Args &a) {
         transcriber->set_vocab(a.vocab);
     return dictate::run_batch(options, jobs, *transcriber);
 }
+int bench(const Args &a) {
+    const auto mask = *dictate::LanguageMask::parse(a.lang.empty() ? "auto" : a.lang);
+    const dictate::Language lang = mask.primary_or_detect();
+    struct LoadedClip {
+        std::vector<float> samples;
+        double audio_sec = 0.0;
+    };
+    std::vector<LoadedClip> clips;
+    clips.reserve(a.inputs.size());
+    for (const std::string &path : a.inputs) {
+        auto audio = dictate::read_wav(path);
+        const double sec = double(audio.size()) / double(dictate::audio::sample_rate);
+        clips.push_back({std::move(audio), sec});
+    }
+    const auto transcriber = dictate::make_transcriber(a.backend, a.model, a.precision);
+    transcriber->set_active_languages(mask);
+    if (!a.vocab.empty())
+        transcriber->set_vocab(a.vocab);
+
+    for (int w = 0; w < a.warmup; ++w) {
+        for (const auto &clip : clips)
+            (void)transcriber->words(clip.samples.data(), clip.samples.size(), lang);
+    }
+
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> clip_ms;
+    clip_ms.reserve(clips.size() * size_t(a.repeat));
+    double total_audio_sec = 0.0;
+    size_t total_words = 0;
+    const auto t_wall0 = Clock::now();
+    for (int r = 0; r < a.repeat; ++r) {
+        for (const auto &clip : clips) {
+            const auto t0 = Clock::now();
+            const auto words = transcriber->words(clip.samples.data(), clip.samples.size(), lang);
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            clip_ms.push_back(ms);
+            total_audio_sec += clip.audio_sec;
+            total_words += words.size();
+        }
+    }
+    const double wall_sec = std::chrono::duration<double>(Clock::now() - t_wall0).count();
+    std::sort(clip_ms.begin(), clip_ms.end());
+    const auto pct = [&](double p) -> double {
+        if (clip_ms.empty())
+            return 0.0;
+        const size_t idx = size_t(p * double(clip_ms.size() - 1) + 0.5);
+        return clip_ms[std::min(idx, clip_ms.size() - 1)];
+    };
+    const double rtfx = wall_sec > 0.0 ? total_audio_sec / wall_sec : 0.0;
+    const double wps = wall_sec > 0.0 ? double(total_words) / wall_sec : 0.0;
+    std::printf(
+        "{\"clips\":%zu,\"repeat\":%d,\"warmup\":%d,\"total_audio_sec\":%.3f,\"total_words\":%zu,"
+        "\"wall_sec\":%.4f,\"steady_state_rtfx\":%.2f,\"words_per_sec\":%.2f,"
+        "\"p50_ms\":%.2f,\"p99_ms\":%.2f,\"min_ms\":%.2f,\"max_ms\":%.2f}\n",
+        clips.size(), a.repeat, a.warmup, total_audio_sec, total_words, wall_sec, rtfx, wps, pct(0.50), pct(0.99),
+        clip_ms.empty() ? 0.0 : clip_ms.front(), clip_ms.empty() ? 0.0 : clip_ms.back());
+    return 0;
+}
 } // namespace
 
 int main(int argc, char **argv) try {
@@ -564,9 +650,11 @@ int main(int argc, char **argv) try {
     case Command::serve: {
         const auto mask = *dictate::LanguageMask::parse(a.lang.empty() ? "auto" : a.lang);
         dictate::serve({a.backend, a.precision, a.model, a.socket, mask.primary_or_detect(), a.hotkeys,
-                        a.config.max_minutes.value_or(0), a.vocab, mask, a.voice_commands});
+                        a.config.max_minutes.value_or(0), a.vocab, mask, a.voice_commands, 30000, a.no_hud});
         return 0;
     }
+    case Command::bench:
+        return bench(a);
     case Command::start:
         call(a, "START");
         return 0;

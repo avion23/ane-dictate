@@ -451,7 +451,7 @@ void test_decoder_bounds_rep_cjk_nan_and_validation() {
             dec.special_embeds.vecs[7 * 16 + c] = 1.0f;
         std::vector<float> enc_row(8 * 16, 0.f);
         dictate::cohere::CohereDecoder::Scratch sc{};
-        const auto words = dec.decode(enc_row.data(), 8, 8 * dictate::cohere::frame_samples, dictate::Language::en, true, 1, sc);
+        const auto words = dec.decode(enc_row.data(), 8, 8 * dictate::cohere::frame_samples, dictate::Language::en, false, 1, sc);
         check(sc.gen_ids.size() == 2, "P0 loop bound: never generates more than max_gen tokens");
         check(sc.token_attn.size() == 2 * 8, "P0 loop bound: sc.token_attn size matches max_gen * valid_t");
         check(sc.history.size() == 8, "P0 loop bound: history stays within max_pos");
@@ -1867,6 +1867,59 @@ void test_cohere_decoder_eternal_laws() {
               "P1.2: verbatim emergency loop cap trims stuck reps >= 6 and keeps sc.history trimmed");
     }
     {
+        // 2x acoustic-stutter guard (clean_mode=true, p=1..4):
+        // (a) Non-advancing centroid (enc_row = 0 -> delta = 0.0 <= 0.0 frames) trims 2x repetition to 1 copy.
+        auto dec_stutter = make_minimal_dec(16, 16, 14);
+        std::vector<float> lm(16 * 16, 0.f);
+        for (size_t c = 0; c < 16; ++c)
+            lm[2 * 16 + c] = 1.0f;
+        dec_stutter.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        for (size_t c = 0; c < 16; ++c)
+            dec_stutter.special_embeds.vecs[7 * 16 + c] = 1.0f;
+        std::vector<float> enc_flat(8 * 16, 0.f);
+        CohereDecoder::Scratch sc_flat{};
+        const auto w_flat = dec_stutter.decode(enc_flat.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1,
+                                               sc_flat);
+        check(sc_flat.gen_ids.size() == 1 && !w_flat.empty(),
+              "2x stutter guard: clean mode trims 2x period-1 repetition when centroid does not advance (<= 0.0)");
+
+        // (b) Strongly advancing centroid (> 0.5 frames between step 0 and step 1) preserves both tokens.
+        auto dec_adv = make_minimal_dec(16, 16, 8); // prompt(6) + max_gen(2)
+        std::vector<float> lm_adv(16 * 16, 0.f);
+        lm_adv[2 * 16 + 0] = 1.0f;
+        lm_adv[2 * 16 + 8] = 1.0f;
+        dec_adv.lm_head = dictate::simd::quantize_matrix(lm_adv.data(), nullptr, 16, 16);
+        dec_adv.special_embeds.vecs[7 * 16 + 0] = 1.0f;
+        std::vector<float> sqkv(32 * 16, 0.f), so(16 * 16, 0.f);
+        sqkv[24 * 16 + 0] = 1.0f;
+        sqkv[25 * 16 + 8] = 8.0f;
+        so[10 * 16 + 0] = 1.0f;
+        so[9 * 16 + 1] = 1.0f;
+        dec_adv.layers[0].self_qkv = dictate::simd::quantize_matrix(sqkv.data(), nullptr, 32, 16);
+        dec_adv.layers[0].self_o = dictate::simd::quantize_matrix(so.data(), nullptr, 16, 16);
+        std::vector<float> cq(16 * 16, 0.f), ckv(32 * 16, 0.f);
+        cq[0 * 16 + 9] = 1.0f;
+        cq[1 * 16 + 10] = 1.0f;
+        cq[8 * 16 + 9] = 1.0f;
+        cq[9 * 16 + 10] = 1.0f;
+        for (int h = 0; h < 2; ++h) {
+            ckv[size_t(h * 8 + 0) * 16 + 0] = 1.0f;
+            ckv[size_t(h * 8 + 1) * 16 + 1] = 1.0f;
+        }
+        dec_adv.layers[0].cross_q = dictate::simd::quantize_matrix(cq.data(), nullptr, 16, 16);
+        dec_adv.layers[0].cross_kv = dictate::simd::quantize_matrix(ckv.data(), nullptr, 32, 16);
+        std::vector<float> enc_adv(8 * 16, 0.f);
+        for (int t = 0; t < 8; ++t) {
+            const float th = float(t) * 0.25f;
+            enc_adv[size_t(t) * 16 + 0] = 6.0f * std::sin(th);
+            enc_adv[size_t(t) * 16 + 1] = 6.0f * std::cos(th);
+        }
+        CohereDecoder::Scratch sc_adv{};
+        (void)dec_adv.decode(enc_adv.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc_adv);
+        check(sc_adv.gen_ids.size() == 2,
+              "2x stutter guard: clean mode preserves 2x repetition when centroid advances strictly (> 0.5)");
+    }
+    {
         // Clean mode with strictly advancing cross-attention centroid:
         // Prompt last token (11) = e_0; token 2 = e_0 + e_8. Self-attention uniform over history puts k / (6 + k)
         // along axis 9 (vs constant along axis 10), steering cross-attention across frames 0..7 monotonically.
@@ -1931,7 +1984,7 @@ void test_cohere_decoder_eternal_laws() {
 
         std::vector<float> enc_row(4 * 16, 0.f);
         CohereDecoder::Scratch sc{};
-        const auto words = dec.decode(enc_row.data(), 4, 4 * frame_samples, dictate::Language::en, true, 1, sc);
+        const auto words = dec.decode(enc_row.data(), 4, 4 * frame_samples, dictate::Language::en, false, 1, sc);
         check(sc.gen_ids.size() == 2 && sc.gen_ids[0] == 7,
               "P2.6: huge finite logit (m - 22 == m) preserves argmax at index 7");
         check(std::isfinite(sc.gen_probs[0]) && sc.gen_probs[0] > 0.99f && !words.empty(),

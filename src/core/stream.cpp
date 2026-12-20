@@ -273,7 +273,16 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
         from = covered;
     }
     const size_t res = held ? std::min(from, *held) : from;
-    return enforce_frontier(res);
+    size_t out = enforce_frontier(res);
+    if (has_times && words.has_starts() && out < words.size() && !state.committed.empty() &&
+        same_word(words.text(out), state.committed.back())) {
+        const size_t last_start = state.committed_starts.empty() ? 0 : state.committed_starts.back();
+        const size_t ws = words.start(out);
+        const size_t we = words.end(out);
+        if (ws >= last_start && ws <= frontier + anchor_time_slack && (ws + we) / 2 <= frontier + frontier_slack)
+            ++out;
+    }
+    return out;
 }
 
 // The sentence punctuation a word ends with ("." of "while.", "?!" of "what?!"); none for a word that is nothing else.
@@ -1462,6 +1471,29 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
         // The hypothesis lost the committed anchor, so `pending` still belongs to the previous one. Keep that one as
         // the settle cache and leave the pause gates open: the next tick retries instead of settling on this one.
         phase_ = Phase::speech;
+        const size_t frontier =
+            std::max(agreement_.typed_end, agreement_.committed_ends.empty() ? size_t(0) : agreement_.committed_ends.back());
+        const bool has_tail_speech = !agreement_.committed.empty() && window_len > frontier + stream_rate * 3 / 2 &&
+                                     !is_silent(window + frontier, window_len - frontier);
+        // Code-switch prefix-drop guard: when the decode dropped the committed prefix and starts after frontier while
+        // active speech continues beyond frontier, trim behind frontier immediately so the next tick decodes L2 cleanly.
+        if (has_tail_speech && !timed.empty() && timed.front().start_sample > frontier) {
+            const size_t lo = std::min(frontier, window_len);
+            const size_t hi = std::clamp(timed.front().start_sample, lo, window_len);
+            const size_t cut = quietest_point(window, std::max(lo, hi - std::min(hi, pre_roll)), hi);
+            clear_words(agreement_);
+            last_words_.clear();
+            decidedness_ = 1.f;
+            punct_pass_attempted_ = false;
+            unaligned_ticks_ = 0;
+            stalled_tail_ticks_ = 0;
+            offset_ += cut;
+            seen_len_ = window_len - cut;
+            last_eval_end_ = offset_;
+            if (out_repaired)
+                *out_repaired = std::move(timed);
+            return {};
+        }
         // A transcript without any word (the model returns none for some windows of clear speech) rewrites nothing.
         const bool lost = !timed.empty() && ++unaligned_ticks_ >= anchor_patience;
         if (lost && recover_anchor(window, window_len, timed))
@@ -1523,6 +1555,29 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
                      : Phase::speech;
     }
     append_hud_committed(typed);
+    // Code-switch stall guard: when committed speech is followed by >1.5 s of active speech energy beyond frontier
+    // and 2 consecutive active ticks stop at/before frontier (yielding 0 new words), trim behind frontier so the next
+    // tick decodes cleanly in the new language.
+    const size_t stall_frontier =
+        std::max(agreement_.typed_end, agreement_.committed_ends.empty() ? size_t(0) : agreement_.committed_ends.back());
+    if (emitted_count == 0 && active_speech_ && !agreement_.committed.empty() &&
+        window_len > stall_frontier + stream_rate * 3 / 2 && !last_words_.empty() &&
+        last_words_.back().end_sample <= stall_frontier + frontier_slack &&
+        !is_silent(window + stall_frontier, window_len - stall_frontier)) {
+        if (++stalled_tail_ticks_ >= 2) {
+            stalled_tail_ticks_ = 0;
+            const size_t hi = std::min(stall_frontier, window_len);
+            const size_t lo = hi > pre_roll ? hi - pre_roll : 0;
+            const size_t cut = lo < hi ? quietest_point(window, lo, hi) : hi;
+            if (cut > 0) {
+                apply_trim_cut(cut, window_len, stall_frontier);
+                last_eval_end_ = offset_;
+                return typed;
+            }
+        }
+    } else {
+        stalled_tail_ticks_ = 0;
+    }
 
     trim_if_needed(window, window_len);
     return typed;
@@ -1530,6 +1585,7 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
 
 bool LiveStream::recover_anchor(const float *window, size_t window_len, const std::vector<Word> &timed) {
     unaligned_ticks_ = 0;
+    stalled_tail_ticks_ = 0;
     const size_t frontier =
         std::max(agreement_.typed_end, agreement_.committed_ends.empty() ? size_t(0) : agreement_.committed_ends.back());
     // The words of the transcript that lie in the typed audio: those whose middle does (timestamps this far from the
@@ -1539,10 +1595,17 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
     if (frontier > 0) {
         while (covered < timed.size() && (timed[covered].start_sample + timed[covered].end_sample) / 2 <= frontier)
             ++covered;
-        if (covered < timed.size() && !agreement_.committed.empty() && timed[covered].start_sample < frontier &&
-            same_word(timed[covered].text, agreement_.committed.back()) && covered + 1 < timed.size() &&
-            timed[covered].end_sample == timed[covered + 1].start_sample) {
-            ++covered;
+        if (covered < timed.size() && !agreement_.committed.empty() &&
+            same_word(timed[covered].text, agreement_.committed.back())) {
+            const size_t last_start =
+                agreement_.committed_starts.empty() ? 0 : agreement_.committed_starts.back();
+            const size_t ws = timed[covered].start_sample;
+            const size_t we = timed[covered].end_sample;
+            const bool adj_dup = ws < frontier && covered + 1 < timed.size() && we == timed[covered + 1].start_sample;
+            const bool overlap_dup =
+                ws >= last_start && ws <= frontier + anchor_time_slack && (ws + we) / 2 <= frontier + frontier_slack;
+            if (adj_dup || overlap_dup)
+                ++covered;
         }
     } else
         covered = std::min(agreement_.committed.size(), timed.size());
@@ -1582,6 +1645,7 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
 void LiveStream::apply_trim_cut(size_t cut, size_t window_len, size_t drop_end) {
     const size_t retired_end = std::max(cut, drop_end);
     (void)trim_committed(agreement_, cut, drop_end);
+    stalled_tail_ticks_ = 0;
 
     offset_ += cut;
     seen_len_ = window_len - cut;

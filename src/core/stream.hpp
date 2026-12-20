@@ -372,6 +372,7 @@ class LiveStream {
     double env_floor_rms_ = -1.0; // running min-RMS ambient envelope across trims (< 0 until observed)
     size_t env_floor_end_ = 0;    // absolute sample index of last env_floor_rms_ update
     size_t unaligned_ticks_ = 0;       // transcripts in a row without the committed anchor
+    size_t stalled_tail_ticks_ = 0;    // consecutive active ticks stopping at/before frontier with tail speech
     size_t empty_retraction_ticks_ = 0; // consecutive empty passes retracting an uncommitted cold-onset guess
     Phase phase_ = Phase::listening;
     bool active_speech_ = true; // the last planned tick was not in a word pause

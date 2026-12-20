@@ -165,7 +165,7 @@ void socket_file_checks() {
 
             std::thread delayed_client([&] {
                 const Fd c(raw_connect(path));
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 write_all(c.get(), "STATUS\n");
             });
             // Wait via kqueue for the connection, accept non-blocking, clear inherited O_NONBLOCK, then read_line().
@@ -197,7 +197,7 @@ void socket_file_checks() {
                 const int n = kevent(kq.get(), nullptr, 0, &out, 1, nullptr);
                 woke_by_user = (n == 1 && out.filter == EVFILT_USER && out.ident == kShutdownId);
             });
-            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
             struct kevent trig {};
             EV_SET(&trig, kShutdownId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
             check(kevent(kq.get(), &trig, 1, nullptr, 0, nullptr) == 0, "trigger EVFILT_USER shutdown wake");
@@ -303,7 +303,7 @@ void reactor_checks() {
     // 1. Stalled client does NOT block a healthy STATUS client.
     {
         const Fd stalled(raw_connect(path));
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         const auto t0 = Clock::now();
         const auto reply = request(path, "STATUS");
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
@@ -321,7 +321,7 @@ void reactor_checks() {
     {
         const Fd partial(raw_connect(path));
         write_all(partial.get(), "STA");
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         // Concurrent request succeeds while partial client is mid-line.
         const auto fast = request(path, "STATUS");
         check(fast && *fast == "OK idle", "concurrent client succeeds during partial read");
@@ -332,7 +332,7 @@ void reactor_checks() {
         // Oversized line split across two chunks (> kTestMaxLine bytes without newline) returns ERR.
         const Fd over(raw_connect(path));
         write_all(over.get(), std::string(kTestMaxLine / 2, 'x'));
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         write_all(over.get(), std::string(kTestMaxLine / 2 + 10, 'y'));
         const auto err = read_line(over.get(), 256, Clock::now() + std::chrono::milliseconds(500));
         check(err && err->rfind("ERR line longer than", 0) == 0, "oversized split line is rejected cleanly");
@@ -350,7 +350,7 @@ void reactor_checks() {
 
         const Fd slow_reader(raw_connect(path));
         write_all(slow_reader.get(), "BIG\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         const auto t0 = Clock::now();
         const auto fast = request(path, "STATUS");
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
@@ -366,7 +366,7 @@ void reactor_checks() {
             Fd(raw_connect(path)), Fd(raw_connect(path)), Fd(raw_connect(path)), Fd(raw_connect(path)),
         };
         (void)fillers;
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         const auto ninth = request(path, "STATUS");
         check(ninth && *ninth == "OK idle", "9th client is served cleanly after max_clients stalled slots expire");
     }
@@ -374,7 +374,7 @@ void reactor_checks() {
     // 5. EVFILT_USER shutdown wakes reactor immediately even while a stalled client is connected.
     {
         const Fd stalled_at_exit(raw_connect(path));
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         const auto t0 = Clock::now();
         struct kevent trig {};
         EV_SET(&trig, kShutdownId, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);

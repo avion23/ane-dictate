@@ -1507,23 +1507,28 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
             if (offset_before == 0 && !full_words.empty() && full_words.front().end_sample > 0 &&
                 full_words.size() + 1 >= engine->session_committed_confs.size()) {
                 const std::string full_joined = join_words(full_words);
-                if (full_joined != engine->session_committed) {
-                    const auto prev_words = split_words(engine->session_committed);
-                    const size_t min_n = std::min(prev_words.size(), full_words.size());
-                    size_t pref = 0;
-                    while (pref < min_n && prev_words[pref] == full_words[pref].text)
-                        ++pref;
-                    size_t suff = 0;
-                    while (suff < (min_n - pref) &&
-                           prev_words[prev_words.size() - 1 - suff] == full_words[full_words.size() - 1 - suff].text)
-                        ++suff;
-                    engine->metrics.stop_reconciled_words =
-                        uint64_t(std::max(prev_words.size() - pref - suff, full_words.size() - pref - suff));
-                    engine->session_committed = full_joined;
+                const auto prev_words = split_words(engine->session_committed);
+                // Conservation guard: never replace a non-empty committed transcript with one covering < 50% of the
+                // committed word count (e.g. a mid-sentence code-switch pass that dropped L1 or L2).
+                const bool shrinks_severely = !prev_words.empty() && full_words.size() * 2 < prev_words.size();
+                if (!shrinks_severely) {
+                    if (full_joined != engine->session_committed) {
+                        const size_t min_n = std::min(prev_words.size(), full_words.size());
+                        size_t pref = 0;
+                        while (pref < min_n && prev_words[pref] == full_words[pref].text)
+                            ++pref;
+                        size_t suff = 0;
+                        while (suff < (min_n - pref) &&
+                               prev_words[prev_words.size() - 1 - suff] == full_words[full_words.size() - 1 - suff].text)
+                            ++suff;
+                        engine->metrics.stop_reconciled_words =
+                            uint64_t(std::max(prev_words.size() - pref - suff, full_words.size() - pref - suff));
+                        engine->session_committed = full_joined;
+                    }
+                    engine->session_committed_confs.resize(full_words.size());
+                    for (size_t i = 0; i < full_words.size(); ++i)
+                        engine->session_committed_confs[i] = std::clamp(full_words[i].confidence, 0.f, 1.f);
                 }
-                engine->session_committed_confs.resize(full_words.size());
-                for (size_t i = 0; i < full_words.size(); ++i)
-                    engine->session_committed_confs[i] = std::clamp(full_words[i].confidence, 0.f, 1.f);
             }
         } catch (const std::exception &e) {
             err_msg = e.what();

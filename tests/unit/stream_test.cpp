@@ -3019,6 +3019,35 @@ int main() {
                "short <=40ms punct pass with '.' enters Phase::settled");
     }
 
+    {
+        // Boundary duplicate-word suppression after anchor drift (loc.tail == false):
+        // Committed ["alpha", "principles"] ends at 16000; next decode changes "alpha" -> "beta" and shifts
+        // "principles" to [16000, 22400] (midpoint 19200 <= frontier 16000 + frontier_slack 8000).
+        // Must NOT re-emit "principles", and must emit "works." cleanly.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 3, 0.f);
+        for (size_t i = 2000; i < sr * 2; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+        LiveStream ls;
+        const std::vector<Word> init{
+            {"alpha", 2000, 8000, 0.96f, 0.90f},
+            {"principles", 8000, 16000, 0.96f, 0.90f},
+        };
+        const std::vector<Word> drifted{
+            {"beta", 2000, 10000, 0.96f, 0.90f},
+            {"principles", 16000, 22400, 0.96f, 0.90f},
+            {"works.", 22400, 28800, 0.96f, 0.90f},
+        };
+        std::string typed;
+        typed += ls.step(audio.data(), 22400, [&](const std::vector<float> &, LiveStream::Pass) { return init; }).text();
+        typed += ls.step(audio.data(), 24000, [&](const std::vector<float> &, LiveStream::Pass) { return init; }).text();
+        for (const size_t n : {size_t(32000), size_t(33600), size_t(35200), size_t(36800)})
+            typed += ls.step(audio.data(), n, [&](const std::vector<float> &, LiveStream::Pass) { return drifted; }).text();
+        typed += ls.finish_with(audio.data(), 38400, [&](const std::vector<float> &, LiveStream::Pass) { return drifted; }).text();
+        expect(typed, "alpha principles works.",
+               "boundary dup: non-tail anchor drift skips overlapping duplicate committed.back()");
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("stream-test: all passed");
