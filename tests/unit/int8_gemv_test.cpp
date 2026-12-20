@@ -10,6 +10,15 @@
 #include <string>
 #include <vector>
 
+namespace dictate::simd {
+void team_gemv4_b64_hook(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
+                         const int32_t *x_bias8, float *y, RowChunkHook hook = nullptr, void *hook_ctx = nullptr);
+void team_gemm4_b64_scratch(LaneTeam &team, Matrix4View m, const int8_t *x, const float *x_scales,
+                            const int32_t *x_bias8, size_t batch, float *y, int8_t *xp_scratch = nullptr,
+                            size_t xp_scratch_bytes = 0, RowChunkHook hook = nullptr, void *hook_ctx = nullptr,
+                            GemmIsa isa = GemmIsa::auto_dispatch, size_t hook_tile = hook_row_tile);
+} // namespace dictate::simd
+
 namespace {
 void check(bool ok, const char *what) {
     if (!ok)
@@ -556,6 +565,127 @@ void verify_i8mm_batch15_q4_extremes() {
     for (size_t i = 0; i < y_sdot.size(); ++i)
         check(y_i8mm[i] == y_sdot[i], "i8mm Q4_b64 batch=15 extreme INT8 matches sdot 0-ULP");
 }
+
+void verify_q4_b64_prepacked_multiblock_and_hooks() {
+    // Exercises hoisted pre-packed x8 panels across multi-row_blk (rows = 384 > 32) and multi-batch_blk
+    // (cols = 1280 -> raw batch_blk = 60 -> i8mm batch_blk = 56 across batch in {32, 60, 63, 112}),
+    // unaligned caller xp_scratch offsets, and RowChunkHook tile-alignment invariants on gemv4_b64 + gemm4_b64.
+    constexpr size_t rows = 384, cols = 1280;
+    const size_t n_blk = cols / dictate::simd::q4_block_size;
+    std::vector<float> wf(rows * cols), bias(rows);
+    for (size_t r = 0; r < rows; ++r) {
+        bias[r] = float(int(r % 9) - 4) * 0.125f;
+        for (size_t c = 0; c < cols; ++c)
+            wf[r * cols + c] = std::sin(float((r + 3) * 13 + c * 7) * 0.09f);
+    }
+    const auto m4 = dictate::simd::quantize_matrix4_b64(wf.data(), bias.data(), rows, cols);
+
+    constexpr size_t max_batch = 112;
+    std::vector<float> xf(max_batch * cols);
+    std::vector<int8_t> xq(max_batch * cols);
+    std::vector<float> xs(max_batch * n_blk);
+    std::vector<int32_t> xb(max_batch * n_blk);
+    for (size_t b = 0; b < max_batch; ++b) {
+        for (size_t c = 0; c < cols; ++c)
+            xf[b * cols + c] = std::cos(float((b + 1) * 19 + c * 11) * 0.07f);
+        (void)dictate::simd::quantize_vec_b64(xf.data() + b * cols, xq.data() + b * cols, xs.data() + b * n_blk,
+                                              xb.data() + b * n_blk, cols);
+    }
+
+    struct HookCheckCtx {
+        size_t total_rows = 0;
+        std::array<std::atomic<uint32_t>, rows> seen{};
+        std::atomic<bool> aligned_ok{true};
+    };
+    const auto row_hook = [](void *raw, size_t /*lane*/, size_t r0, size_t r1) {
+        auto &c = *static_cast<HookCheckCtx *>(raw);
+        if ((r0 % dictate::simd::hook_row_tile) != 0u ||
+            (r1 != c.total_rows && (r1 % dictate::simd::hook_row_tile) != 0u)) {
+            c.aligned_ok.store(false, std::memory_order_relaxed);
+        }
+        for (size_t r = r0; r < r1; ++r)
+            c.seen[r].fetch_add(1u, std::memory_order_relaxed);
+    };
+
+    for (const size_t lanes : {size_t(1), size_t(8)}) {
+        dictate::simd::LaneTeam team(lanes);
+        // 1. gemv4_b64 RowChunkHook on non-zero and all-zero x_scales.
+        {
+            HookCheckCtx hctx{};
+            hctx.total_rows = rows;
+            std::vector<float> y_hook(rows, -999.f), y_ref(rows, -777.f);
+            dictate::simd::team_gemv4_b64_hook(team, m4, xq.data(), xs.data(), xb.data(), y_hook.data(), row_hook,
+                                               &hctx);
+            team.gemv4_b64(m4, xq.data(), xs.data(), xb.data(), y_ref.data());
+            check(hctx.aligned_ok.load(std::memory_order_relaxed), "gemv4_b64 hook chunks align to hook_row_tile");
+            for (size_t r = 0; r < rows; ++r) {
+                check(hctx.seen[r].load(std::memory_order_relaxed) == 1u, "gemv4_b64 hook visits every row once");
+                check(y_hook[r] == y_ref[r], "gemv4_b64 hook preserves 0-ULP output parity");
+            }
+
+            HookCheckCtx zctx{};
+            zctx.total_rows = rows;
+            std::vector<float> z_scales(n_blk, 0.f);
+            dictate::simd::team_gemv4_b64_hook(team, m4, xq.data(), z_scales.data(), nullptr, y_hook.data(), row_hook,
+                                               &zctx);
+            for (size_t r = 0; r < rows; ++r) {
+                check(zctx.seen[r].load(std::memory_order_relaxed) == 1u,
+                      "gemv4_b64 all-zero fast path invokes RowChunkHook");
+                check(y_hook[r] == bias[r], "gemv4_b64 all-zero fast path returns exact bias");
+            }
+        }
+
+        // 2. Multi-batch_blk + multi-row_blk 0-ULP parity across sdot, i8mm, caller xp_scratch, and gemv4_b64.
+        std::vector<int8_t> xp_arena(max_batch * cols + 256u, int8_t(0x5A));
+        for (const size_t batch : {size_t(32), size_t(60), size_t(63), size_t(112)}) {
+            std::vector<float> y_sdot(batch * rows, -1.f), y_i8mm(batch * rows, -2.f), y_sc(batch * rows, -3.f);
+            team.gemm4_b64_isa(m4, xq.data(), xs.data(), xb.data(), batch, y_sdot.data(),
+                               dictate::simd::GemmIsa::sdot);
+            team.gemm4_b64_isa(m4, xq.data(), xs.data(), xb.data(), batch, y_i8mm.data(),
+                               dictate::simd::GemmIsa::i8mm);
+
+            HookCheckCtx hctx{};
+            hctx.total_rows = rows;
+            // Deliberately pass misaligned (+37 B) scratch base to verify internal 128 B alignment up-rounding.
+            dictate::simd::team_gemm4_b64_scratch(team, m4, xq.data(), xs.data(), xb.data(), batch, y_sc.data(),
+                                                  xp_arena.data() + 37, xp_arena.size() - 37u, row_hook, &hctx,
+                                                  dictate::simd::GemmIsa::i8mm);
+            check(hctx.aligned_ok.load(std::memory_order_relaxed), "gemm4_b64 hook chunks align to hook_row_tile");
+            for (size_t r = 0; r < rows; ++r)
+                check(hctx.seen[r].load(std::memory_order_relaxed) == 1u, "gemm4_b64 hook visits every row once");
+
+            // Also verify 64-row sub-head hook_tile (used by fused Q4_b64 precompute_cross_kv) preserves 0-ULP parity.
+            std::vector<float> y_sc64(batch * rows, -4.f);
+            HookCheckCtx hctx64{};
+            hctx64.total_rows = rows;
+            const auto row_hook64 = [](void *raw, size_t /*lane*/, size_t r0, size_t r1) {
+                auto &c = *static_cast<HookCheckCtx *>(raw);
+                if ((r0 % 64u) != 0u || (r1 != c.total_rows && (r1 % 64u) != 0u))
+                    c.aligned_ok.store(false, std::memory_order_relaxed);
+                for (size_t r = r0; r < r1; ++r)
+                    c.seen[r].fetch_add(1u, std::memory_order_relaxed);
+            };
+            dictate::simd::team_gemm4_b64_scratch(team, m4, xq.data(), xs.data(), xb.data(), batch, y_sc64.data(),
+                                                  xp_arena.data(), xp_arena.size(), row_hook64, &hctx64,
+                                                  dictate::simd::GemmIsa::i8mm, 64u);
+            check(hctx64.aligned_ok.load(std::memory_order_relaxed), "gemm4_b64 64-row hook chunks align to 64");
+            for (size_t r = 0; r < rows; ++r)
+                check(hctx64.seen[r].load(std::memory_order_relaxed) == 1u, "gemm4_b64 64-row hook visits every row once");
+            check(y_sc64 == y_sc, "gemm4_b64 64-row hook_tile matches 128-row hook_tile 0-ULP");
+
+            std::vector<float> y_v(rows);
+            for (size_t b = 0; b < batch; ++b) {
+                team.gemv4_b64(m4, xq.data() + b * cols, xs.data() + b * n_blk, xb.data() + b * n_blk, y_v.data());
+                for (size_t r = 0; r < rows; ++r) {
+                    const float ref = y_v[r];
+                    check(y_sdot[b * rows + r] == ref, "multi-block gemm4_b64 sdot matches gemv4_b64 0-ULP");
+                    check(y_i8mm[b * rows + r] == ref, "multi-block prepacked gemm4_b64 i8mm matches gemv4_b64 0-ULP");
+                    check(y_sc[b * rows + r] == ref, "caller-scratch hooked gemm4_b64 i8mm matches gemv4_b64 0-ULP");
+                }
+            }
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -564,6 +694,7 @@ int main() {
     verify_b64_exactness_and_outlier_isolation();
     verify_q4_b64_exactness();
     verify_i8mm_batch15_q4_extremes();
+    verify_q4_b64_prepacked_multiblock_and_hooks();
     verify_k_contract_and_canary();
     verify_nonfinite_rejection();
     verify_wide_scale_product();

@@ -3554,10 +3554,67 @@ void test_cohere_hotwords_and_replacements() {
         dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc, nullptr, 0, 0, &trie);
     check(w_biased.size() == 1 && w_biased[0].text == "Silba" && sc.hotword_hits == 1u,
           "hotword shallow fusion: biases acoustically plausible 'Sil' + 'ba' over 'Silva' (1 hotword_hit)");
-    check(!sc.gen_probs.empty() && !sc_unbiased.gen_probs.empty() &&
-              std::fabs(sc.gen_probs[0] - sc_unbiased.gen_probs[0]) < 1e-6f &&
-              std::fabs(sc.gen_margins[0] - sc_unbiased.gen_margins[0]) < 1e-6f,
-          "hotword shallow fusion: step-0 prob and margin preserve pre-boost acoustic posteriors");
+    // Step 0 (' Sil' boosted +2.45 to 9.65 past ' Silva' 8.0) jumps from pre-boost p1=0.688/margin=0.379 to
+    // post-boost p1=0.838/margin=0.677; Step 1 ('ba' boosted +3.5 to 13.91 vs AC fail-link ' Sil' 13.21 & 'va' 11.89)
+    // records post-boost p1=0.612/margin=0.306 (vs pre-boost raw_p1=0.646/raw_margin=0.437).
+    check(sc.gen_probs.size() == 2 && !sc_unbiased.gen_probs.empty() &&
+              sc.gen_probs[0] > sc_unbiased.gen_probs[0] + 0.12f &&
+              sc.gen_margins[0] > sc_unbiased.gen_margins[0] + 0.25f &&
+              sc.gen_probs[1] > 0.58f && sc.gen_probs[1] < 0.64f &&
+              sc.gen_margins[1] > 0.28f && sc.gen_margins[1] < 0.34f &&
+              w_biased[0].confidence > 0.70f && w_biased[0].margin > 0.28f,
+          "hotword shallow fusion: flipped steps recompute post-boost gen_probs, gen_margins, and Word confidence/margin");
+
+    // Near-tie hotword flip + cold-onset step0_null_dominates silence protection regression test:
+    // Rival ' Silva' (logit ~ 8.00) vs target ' Sil' (logit ~ 7.96) has pre-boost margin < 0.02 (raw_p1 ~ 0.50);
+    // hotword boost (+4.5 -> +3.15 at depth 1) flips best_id to ' Sil' with post-boost p1 > 0.95 & margin > 0.90,
+    // while <= 6 active frames with dominant raw null mass P_raw(EOS)+P_raw(nospeech) >= raw_p1 still abstain pre-boost.
+    {
+        CohereDecoder tie_dec = std::move(dec);
+        std::vector<float> tie_lm(16 * 16, 0.f);
+        tie_lm[2 * 16 + 0] = 2.00f;  // ' Silva': dot = 8.00 on axis 0
+        tie_lm[2 * 16 + 2] = 2.00f;
+        tie_lm[6 * 16 + 0] = 1.99f;  // ' Sil': dot ~ 7.96 on axis 0 (near-tie pre-boost!)
+        tie_lm[6 * 16 + 1] = 2.00f;
+        tie_lm[12 * 16 + 1] = 4.00f; // 'va' rival
+        tie_lm[13 * 16 + 1] = 3.98f; // 'ba' target (near-tie pre-boost on step 1 too!)
+        tie_lm[13 * 16 + 2] = 2.00f;
+        tie_lm[3 * 16 + 2] = 20.00f;
+        tie_dec.lm_head = dictate::simd::quantize_matrix(tie_lm.data(), nullptr, 16, 16);
+
+        const auto tie_cfg = parse_vocab_config(R"JSON({"boost":5.0,"hotwords":["Silba"]})JSON");
+        const CohereHotwordTrie tie_trie(tie_cfg, tie_dec.vocab);
+
+        CohereDecoder::Scratch sc_tie_raw{}, sc_tie_boost{};
+        (void)tie_dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc_tie_raw);
+        check(!sc_tie_raw.gen_ids.empty() && sc_tie_raw.gen_ids[0] == 2 && sc_tie_raw.gen_margins[0] < 0.05f,
+              "hotword flip setup: unboosted near-tie picks ' Silva' with tiny pre-boost margin < 0.05");
+
+        const auto w_flip = tie_dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1,
+                                           sc_tie_boost, nullptr, 0, 0, &tie_trie);
+        check(w_flip.size() == 1 && w_flip[0].text == "Silba" && sc_tie_boost.gen_ids.size() == 2 &&
+                  sc_tie_boost.gen_ids[0] == 6 && sc_tie_boost.gen_ids[1] == 13,
+              "hotword flip: shallow fusion flips both step 0 and step 1 to 'Silba'");
+        check(sc_tie_boost.gen_probs[0] > 0.95f && sc_tie_boost.gen_margins[0] > 0.90f &&
+                  sc_tie_boost.gen_probs[1] > 0.78f && sc_tie_boost.gen_margins[1] > 0.58f &&
+                  w_flip[0].confidence > 0.85f && w_flip[0].margin > 0.58f,
+              "hotword flip: post-boost probabilities and margins reflect boosted winner instead of pre-boost near-tie");
+
+        // Now raise raw <|nospeech|> (id=1) and <|endoftext|> (id=3) on axis 0 to 1.95 each (7.80 + 7.80 -> null dominates
+        // raw_p1 on <= 6 active frames) and verify hotword boost does NOT bypass step0_null_dominates!
+        tie_dec.special_embeds.vecs[1 * 16 + 0] = 1.95f;
+        tie_dec.special_embeds.vecs[2 * 16 + 0] = 1.95f;
+        CohereDecoder::Scratch sc_null{};
+        const auto w_null = tie_dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1,
+                                           sc_null, nullptr, 0, 5 * frame_samples, &tie_trie);
+        check(w_null.empty() && sc_null.gen_ids.empty(),
+              "hotword flip: step0_null_dominates uses pre-boost raw_p1 so cold-onset silence still abstains");
+
+        // Restore dec for subsequent checks in this test function.
+        tie_dec.special_embeds.vecs[1 * 16 + 0] = 0.f;
+        tie_dec.special_embeds.vecs[2 * 16 + 0] = 0.f;
+        dec = std::move(tie_dec);
+    }
 
     const std::array<int, 1> wrong_draft = {2};
     const auto w_spec = dec.decode(enc_row.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc,
@@ -4321,6 +4378,195 @@ void test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3() {
 
 } // namespace
 
+void test_adaptive_spec_draft_cap_and_fused_q4_cross_kv() {
+    using namespace dictate::cohere;
+
+    // 1. Adaptive draft_len EMA cap on noisy live ticks + fast recovery + 0-ULP greedy invariance + fused Q4 cross_kv
+    //    at both t32 (valid_t = 32) and t112 (valid_t = 112) with hd = 64 and hd = 128!
+    for (const int hd : {64, 128}) {
+        const int q_heads = 2;
+        const int kv_heads = 1;
+        const int d_dec = q_heads * hd; // 128 or 256 (both multiples of 64 for Q4_b64)
+        const int d_enc = 128;
+        const int d_ffn = 128;
+        const int n_vocab = 64;
+
+        CohereDecoder dec{};
+        dec.vocab.enc_hidden = d_enc;
+        dec.vocab.dec_hidden = d_dec;
+        dec.vocab.dec_layers = 2;
+        dec.vocab.dec_q_heads = q_heads;
+        dec.vocab.dec_kv_heads = kv_heads;
+        dec.vocab.dec_head_dim = hd;
+        dec.vocab.dec_ffn = d_ffn;
+        dec.vocab.dec_vocab = n_vocab;
+        dec.vocab.eos_id = 3;
+        dec.vocab.nospeech_id = 1;
+        dec.vocab.max_length = 40;
+        dec.vocab.control_ids = {
+            {"\xE2\x96\x81", 0}, {"<|nospeech|>", 1}, {"<|endoftext|>", 3}, {"<|startoftranscript|>", 4},
+            {"<|pnc|>", 5},      {"<|startofcontext|>", 7}, {"<|unklang|>", 8}, {"<|clean|>", 9},
+            {"<|verbatim|>", 10}, {"<|en|>", 11},
+        };
+        dec.vocab.is_special.assign(size_t(n_vocab), 0);
+        for (int id : {1, 3, 4, 5, 7, 8, 9, 10, 11})
+            dec.vocab.is_special[size_t(id)] = 1;
+        dec.vocab.decoded_bytes.assign(size_t(n_vocab), "a");
+        dec.vocab.decoded_bytes[0] = " ";
+        constexpr int kSeqLen = 20;
+        std::array<int, kSeqLen> seq_toks{};
+        for (int i = 0; i < kSeqLen; ++i) {
+            seq_toks[size_t(i)] = 12 + i;
+            dec.vocab.decoded_bytes[size_t(12 + i)] = (i % 2 == 0) ? " tok" : "x";
+        }
+
+        const auto make_sin_q4 = [](size_t rows, size_t cols, float scale, float phase) {
+            std::vector<float> buf(rows * cols);
+            for (size_t i = 0; i < buf.size(); ++i)
+                buf[i] = scale * std::sin(float(i + 1) * 0.061f + phase);
+            return dictate::simd::quantize_matrix4_b64(buf.data(), nullptr, rows, cols);
+        };
+
+        std::vector<float> lm(size_t(n_vocab) * size_t(d_dec), 0.f);
+        for (int i = 0; i < kSeqLen; ++i)
+            lm[size_t(seq_toks[size_t(i)]) * size_t(d_dec) + size_t(i + 1)] = 1.0f;
+        lm[3 * size_t(d_dec) + size_t(kSeqLen + 1)] = 1.0f; // step kSeqLen -> EOS
+        dec.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, size_t(n_vocab), size_t(d_dec));
+
+        dec.special_embeds.ids = {0, 1, 3, 4, 5, 7, 8, 9, 10, 11};
+        dec.special_embeds.vecs.assign(dec.special_embeds.ids.size() * size_t(d_dec), 0.f);
+        dec.special_embeds.vecs[2 * size_t(d_dec) + size_t(kSeqLen + 1)] = 1.0f; // EOS override
+        dec.special_embeds.vecs[9 * size_t(d_dec) + 0] = 1.0f;                   // <|en|> -> axis 0
+        dec.final_norm.assign(size_t(d_dec), 1.0f);
+        dec.rope_inv_freq.resize(size_t(hd / 2));
+        for (int j = 0; j < hd / 2; ++j)
+            dec.rope_inv_freq[size_t(j)] = float(1.0 / std::pow(10000.0, double(2 * j) / double(hd)));
+
+        for (int l = 0; l < 2; ++l) {
+            CohereDecoderLayer ly{};
+            ly.self_norm.assign(size_t(d_dec), 1.0f);
+            ly.self_qkv = make_sin_q4(size_t((q_heads + 2 * kv_heads) * hd), size_t(d_dec), 0.01f, float(l) + 0.1f);
+            ly.self_o = make_sin_q4(size_t(d_dec), size_t(d_dec), 0.004f, float(l) + 0.2f);
+            ly.self_qn.assign(size_t(hd), 1.0f);
+            ly.self_kn.assign(size_t(hd), 1.0f);
+            ly.cross_norm.assign(size_t(d_dec), 1.0f);
+            ly.cross_q = make_sin_q4(size_t(d_dec), size_t(d_dec), 0.015f, float(l) + 0.3f);
+            ly.cross_kv = make_sin_q4(size_t(2 * d_dec), size_t(d_enc), 0.025f, float(l) + 0.4f);
+            ly.cross_o = make_sin_q4(size_t(d_dec), size_t(d_dec), 0.004f, float(l) + 0.5f);
+            ly.cross_qn.assign(size_t(hd), 1.0f);
+            ly.cross_kn.assign(size_t(hd), 1.0f);
+            ly.ffn_norm.assign(size_t(d_dec), 1.0f);
+            if (l == 0) {
+                std::vector<float> gu(size_t(2 * d_ffn) * size_t(d_dec), 0.f);
+                std::vector<float> down(size_t(d_dec) * size_t(d_ffn), 0.f);
+                for (size_t k = 0; k <= size_t(kSeqLen); ++k) {
+                    gu[k * size_t(d_dec) + k] = 1.0f;
+                    gu[(size_t(d_ffn) + k) * size_t(d_dec) + k] = 1.0f;
+                    down[(k + 1) * size_t(d_ffn) + k] = 14.0f;
+                }
+                ly.ffn_gu = dictate::simd::quantize_matrix4_b64(gu.data(), nullptr, size_t(2 * d_ffn), size_t(d_dec));
+                ly.ffn_down = dictate::simd::quantize_matrix4_b64(down.data(), nullptr, size_t(d_dec), size_t(d_ffn));
+            } else {
+                ly.ffn_gu = make_sin_q4(size_t(2 * d_ffn), size_t(d_dec), 0.003f, 1.6f);
+                ly.ffn_down = make_sin_q4(size_t(d_dec), size_t(d_ffn), 0.003f, 1.7f);
+            }
+            dec.layers.push_back(std::move(ly));
+        }
+
+        // Verify fused RowChunkHook Q4_b64 precompute_cross_kv 0-ULP parity (1-lane vs 6-lane) at t1, t32, and t112!
+        for (const int vt : {1, 32, 112}) {
+            std::vector<float> enc_row(size_t(vt) * size_t(d_enc));
+            for (size_t i = 0; i < enc_row.size(); ++i)
+                enc_row[i] = 0.3f * std::sin(float(i + 1) * 0.043f);
+            CohereDecoder::Scratch sc1{}, sc6{};
+            const auto w1 =
+                dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 1, sc1);
+            const auto w6 =
+                dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6, sc6);
+            check(sc1.gen_ids.size() == size_t(kSeqLen) && sc1.gen_ids == sc6.gen_ids &&
+                      sc1.gen_probs == sc6.gen_probs && sc1.gen_margins == sc6.gen_margins && w1.size() == w6.size(),
+                  "fused RowChunkHook Q4_b64 cross_kv: 1-lane and 6-lane match 0-ULP across t1, t32, and t112");
+            check(std::memcmp(sc1.cross_k.data(), sc6.cross_k.data(), sc1.cross_k.size() * sizeof(float16_t)) == 0 &&
+                      std::memcmp(sc1.cross_v.data(), sc6.cross_v.data(), sc1.cross_v.size() * sizeof(float16_t)) == 0,
+                  "fused RowChunkHook Q4_b64 cross_kv: binary16 cross_k/cross_v tensors are bit-for-bit identical");
+
+            if (vt == 32 && hd == 128) {
+                // Simulate noisy/unstable live ticks offering 20 mismatched draft tokens:
+                // Tick 1 probes all 20 (0/20 accepted), Tick 2 caps below 20, Tick 3-4 cap down to floor=3 (verif_len=4),
+                // then clean matching drafts ramp cap back up to full 20/20 in 2 ticks — all 0-ULP identical to sc6!
+                std::vector<int> bad_draft(size_t(kSeqLen), 45);
+                CohereDecoder::Scratch live_sc{};
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc);
+                check(live_sc.draft_accept_ema == 1.0f, "non-drafted decode initializes draft_accept_ema to 1.0");
+                const int8_t *xp_ptr = live_sc.xp_buf.data();
+
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, bad_draft.data(), bad_draft.size());
+                check(live_sc.draft_offered == size_t(kSeqLen) && live_sc.draft_accepted == 0 &&
+                          live_sc.gen_ids == sc6.gen_ids && live_sc.gen_probs == sc6.gen_probs,
+                      "noisy tick 1: initial probe offers 20, accepts 0, preserves 0-ULP greedy output");
+
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, bad_draft.data(), bad_draft.size());
+                const size_t cap_tick2 = live_sc.draft_offered;
+                check(cap_tick2 < size_t(kSeqLen) && cap_tick2 >= 3u && ((cap_tick2 + 1u) % 4u) == 0u &&
+                          live_sc.gen_ids == sc6.gen_ids,
+                      "noisy tick 2: adaptive EMA cap throttles draft_len to 4x4 lm_head tile boundary");
+
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, bad_draft.data(), bad_draft.size());
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, bad_draft.data(), bad_draft.size());
+                check(live_sc.draft_offered == 3u && live_sc.gen_ids == sc6.gen_ids &&
+                          live_sc.gen_probs == sc6.gen_probs && live_sc.gen_margins == sc6.gen_margins,
+                      "sustained noisy ticks clamp draft_len to floor=3 (verif_len=4) with 0-ULP parity");
+
+                // Exact-window enc_epoch hit bypasses adaptive cap immediately even when EMA was low!
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, bad_draft.data(), bad_draft.size(), 0, nullptr, 555);
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, sc6.gen_ids.data(), sc6.gen_ids.size(), 0, nullptr, 555);
+                check(live_sc.cross_kv_reuses == 1u && live_sc.draft_offered == size_t(kSeqLen) &&
+                          live_sc.draft_accepted == size_t(kSeqLen) && live_sc.decoder_steps == 1u,
+                      "exact-window cross_kv reuse bypasses noisy EMA cap and accepts 20/20 in 1 step");
+
+                // Drive EMA back down on non-cached ticks, then verify clean recovery on non-cached ticks in 2 steps!
+                for (int k = 0; k < 4; ++k) {
+                    (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                     live_sc, bad_draft.data(), bad_draft.size());
+                }
+                check(live_sc.draft_offered == 3u, "non-cached noisy ticks return to floor=3");
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, sc6.gen_ids.data(), sc6.gen_ids.size());
+                check(live_sc.draft_offered == 3u && live_sc.draft_accepted == 3u,
+                      "recovery tick 1: accepts 3/3 probe");
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, sc6.gen_ids.data(), sc6.gen_ids.size());
+                check(live_sc.draft_offered > 3u && live_sc.draft_accepted == live_sc.draft_offered,
+                      "recovery tick 2: EMA expands draft cap immediately");
+                (void)dec.decode(enc_row.data(), vt, size_t(vt) * frame_samples, dictate::Language::en, true, 6,
+                                 live_sc, sc6.gen_ids.data(), sc6.gen_ids.size());
+                check(live_sc.draft_offered == size_t(kSeqLen) && live_sc.draft_accepted == size_t(kSeqLen) &&
+                          live_sc.decoder_steps == 1u && live_sc.xp_buf.data() == xp_ptr,
+                      "recovery tick 3: full 20/20 draft capacity restored in 1 step with zero xp_buf reallocations");
+            }
+        }
+
+        // Fail-closed check: NaN in cross_kn propagates out of fused CrossKvHookCtx across worker threads cleanly.
+        dec.layers[0].cross_kn[0] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> enc_row(32 * size_t(d_enc), 0.2f);
+        CohereDecoder::Scratch bad_sc{};
+        bool threw_nan = false;
+        try {
+            (void)dec.decode(enc_row.data(), 32, 32 * frame_samples, dictate::Language::en, true, 6, bad_sc);
+        } catch (const std::runtime_error &) {
+            threw_nan = true;
+        }
+        check(threw_nan, "fused RowChunkHook Q4_b64 cross_kv fails closed on non-finite cross_kn");
+    }
+}
+
 namespace dictate::test_support {
 void test_coreml_strided_iosurface_runtime();
 }
@@ -4332,6 +4578,7 @@ int main() try {
     test_dequantize_row_and_special_embed();
     test_decoder_memory_amplification_and_zero_alloc_scratch();
     test_decoder_q4_b64_parity();
+    test_adaptive_spec_draft_cap_and_fused_q4_cross_kv();
     test_luoke_cross_kv_l0_prompt_receptive_field_and_hybrid_v3();
     test_decoder_bounds_rep_cjk_nan_and_validation();
     test_dynamic_row_stealing_gemv_parity();

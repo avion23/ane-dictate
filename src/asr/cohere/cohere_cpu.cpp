@@ -1129,6 +1129,7 @@ template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(Scra
     fn(sc.cross_scores);
     fn(sc.cos_tab);
     fn(sc.q_buf);
+    fn(sc.xp_buf);
     fn(sc.pf_s);
     fn(sc.pf_b8);
     fn(sc.pf_x);
@@ -1279,6 +1280,7 @@ struct DecodeSession {
         dsp::reset_buf(sc.cross_scores, cross_score_slots * cross_score_stride);
         dsp::reset_buf(sc.cos_tab, size_t(hd));
         dsp::reset_buf(sc.q_buf, q_buf_bytes);
+        dsp::reset_buf(sc.xp_buf, q_buf_bytes + 128u);
         dsp::reset_buf(sc.pf_s, size_t(pf_cap) * max_pf_blocks);
         dsp::reset_buf(sc.pf_b8, std::max(size_t(pf_cap) * max_pf_blocks, size_t(valid_t) * enc_blocks));
         dsp::reset_buf(sc.pf_x, size_t(pf_cap) * size_t(d_dec));
@@ -1303,24 +1305,28 @@ struct DecodeSession {
     }
 
     // Selects prefetcher-optimal single-token GEMV or L1D-tiled GEMM for both Matrix8 and Q4_b64 Matrix4 projections.
-    void linear8_b64(simd::Matrix8View m, const int8_t *x, const float *x_scales, int batch, float *y) {
+    void linear8_b64(simd::Matrix8View m, const int8_t *x, const float *x_scales, int batch, float *y,
+                     simd::RowChunkHook hook = nullptr, void *hook_ctx = nullptr) {
         if (batch == 1)
-            team.gemv8_b64(m, x, x_scales, y);
+            team.gemv8_b64(m, x, x_scales, y, hook, hook_ctx);
         else
-            team.gemm8_b64(m, x, x_scales, size_t(batch), y);
+            team.gemm8_b64(m, x, x_scales, size_t(batch), y, hook, hook_ctx);
     }
 
     void linear_b64(const CohereLinear &m, const int8_t *x, const float *x_scales, const int32_t *x_bias8, int batch,
-                    float *y) {
+                    float *y, simd::RowChunkHook hook = nullptr, void *hook_ctx = nullptr,
+                    size_t q4_hook_tile = simd::hook_row_tile) {
         switch (m.kind) {
         case CohereLinear::Kind::i8:
-            linear8_b64(m.m8.view(), x, x_scales, batch, y);
+            linear8_b64(m.m8.view(), x, x_scales, batch, y, hook, hook_ctx);
             return;
         case CohereLinear::Kind::q4:
             if (batch == 1)
-                team.gemv4_b64(m.m4.view(), x, x_scales, x_bias8, y);
+                simd::team_gemv4_b64_hook(team, m.m4.view(), x, x_scales, x_bias8, y, hook, hook_ctx);
             else
-                team.gemm4_b64(m.m4.view(), x, x_scales, x_bias8, size_t(batch), y);
+                simd::team_gemm4_b64_scratch(team, m.m4.view(), x, x_scales, x_bias8, size_t(batch), y,
+                                             sc.xp_buf.data(), sc.xp_buf.size(), hook, hook_ctx,
+                                             simd::GemmIsa::auto_dispatch, q4_hook_tile);
             return;
         }
     }
@@ -1369,12 +1375,92 @@ struct DecodeSession {
                                              enc_s + size_t(t) * enc_blocks, enc_b8 + size_t(t) * enc_blocks,
                                              size_t(d_enc));
             });
+        const size_t head_stride = size_t(valid_t) * size_t(hd);
+        constexpr size_t kMaxLatchedHeads = 32u;
+        struct alignas(128) HeadLatch {
+            std::atomic<uint32_t> ready_rows{0};
+        };
+        struct CrossKvHookCtx {
+            const float *kv_buf;
+            const float *kn_w;
+            float16_t *k_dst;
+            float16_t *v_dst;
+            size_t row_stride;
+            size_t h_stride;
+            int n_frames;
+            int n_qh;
+            int head_d;
+            float norm_eps_v;
+            alignas(128) std::atomic<bool> kv_ok{true};
+            std::array<HeadLatch, kMaxLatchedHeads> k_latches{};
+        };
+        const auto cross_kv_hook = [](void *raw, size_t /*lane*/, size_t r0, size_t r1) {
+            auto &c = *static_cast<CrossKvHookCtx *>(raw);
+            if (r1 <= r0)
+                return;
+            const size_t hd_sz = size_t(c.head_d);
+            const size_t qh_cnt = size_t(c.n_qh);
+            bool ok = true;
+            for (size_t s0 = r0; s0 < r1;) {
+                const size_t h = s0 / hd_sz;
+                const size_t h_base = h * hd_sz;
+                const size_t s1 = std::min(r1, h_base + hd_sz);
+                const size_t seg_len = s1 - s0;
+                if (h < qh_cnt) {
+                    assert(seg_len == hd_sz || h < kMaxLatchedHeads);
+                    const bool head_complete =
+                        (seg_len == hd_sz) ||
+                        (c.k_latches[h].ready_rows.fetch_add(uint32_t(seg_len), std::memory_order_acq_rel) +
+                             uint32_t(seg_len) ==
+                         uint32_t(hd_sz));
+                    if (head_complete) {
+                        float16_t *k_head = c.k_dst + h * c.h_stride;
+                        for (int t = 0; t < c.n_frames; ++t) {
+                            if (!rmsnorm_to_f16(c.kv_buf + size_t(t) * c.row_stride + h_base, c.kn_w, hd_sz,
+                                                c.norm_eps_v, k_head + size_t(t) * hd_sz)) {
+                                ok = false;
+                            }
+                        }
+                    }
+                } else {
+                    const size_t vh = h - qh_cnt;
+                    const size_t col_off = s0 - h_base;
+                    float16_t *v_head = c.v_dst + vh * c.h_stride + col_off;
+                    for (int t = 0; t < c.n_frames; ++t) {
+                        if (!ane_io::to_f16(c.kv_buf + size_t(t) * c.row_stride + s0, v_head + size_t(t) * hd_sz,
+                                            seg_len)) {
+                            ok = false;
+                        }
+                    }
+                }
+                s0 = s1;
+            }
+            if (!ok)
+                c.kv_ok.store(false, std::memory_order_relaxed);
+        };
+
         for (int l = 0; l < n_layers; ++l) {
             const auto &ly = dec.layers[size_t(l)];
-            linear_b64(ly.cross_kv, enc_q, enc_s, enc_b8, valid_t, kv_tmp);
-            const size_t head_stride = size_t(valid_t) * size_t(hd);
             float16_t *k_layer = sc.cross_k.data() + size_t(l) * size_t(q_heads) * head_stride;
             float16_t *v_layer = sc.cross_v.data() + size_t(l) * size_t(q_heads) * head_stride;
+            const bool use_subhead_q4_tile =
+                ly.cross_kv.kind == CohereLinear::Kind::q4 && valid_t > 1 && size_t(q_heads) <= kMaxLatchedHeads &&
+                hd >= 32 && (size_t(hd) % 32u) == 0u;
+            const size_t q4_tile =
+                use_subhead_q4_tile ? (valid_t > 56 ? size_t(32u) : (hd >= 64 && (size_t(hd) % 64u) == 0u ? size_t(64u) : size_t(32u)))
+                                    : simd::hook_row_tile;
+            const bool can_fuse_kv =
+                hd > 0 && (use_subhead_q4_tile || (simd::hook_row_tile % size_t(hd)) == 0u ||
+                           kv_stride <= simd::hook_row_tile);
+            if (can_fuse_kv) {
+                CrossKvHookCtx hook_ctx{kv_tmp,     ly.cross_kn.data(), k_layer, v_layer, kv_stride,
+                                        head_stride, valid_t,           q_heads, hd,      eps};
+                linear_b64(ly.cross_kv, enc_q, enc_s, enc_b8, valid_t, kv_tmp, cross_kv_hook, &hook_ctx, q4_tile);
+                if (!hook_ctx.kv_ok.load(std::memory_order_relaxed))
+                    throw std::runtime_error("cohere: non-finite or out-of-range cross-attention KV");
+                continue;
+            }
+            linear_b64(ly.cross_kv, enc_q, enc_s, enc_b8, valid_t, kv_tmp);
             std::atomic<bool> kv_ok{true};
             parallel_for_heads(team, q_heads, valid_t >= 8, [&](int qh) {
                 float16_t *k_head = k_layer + size_t(qh) * head_stride;
@@ -1593,6 +1679,8 @@ struct DecodeSession {
         if (sc.gen_ids.empty() && step0_null_dominates(logits_row, ls, raw_p1))
             return true;
 
+        float p1 = raw_p1;
+        float p2 = raw_p2;
         if (hotwords && hotwords->has_trie()) {
             std::array<CohereHotwordTrie::Boost, 64> boosts{};
             const size_t nb = hotwords->collect_boosts(hw_state, boosts.data(), boosts.size());
@@ -1609,15 +1697,19 @@ struct DecodeSession {
             }
             if (modified) {
                 ls = summarize_logits_chunked(logits_row, n_vocab, int(simd::hook_row_tile));
+                if (!std::isfinite(ls.best_logit))
+                    throw std::runtime_error("cohere: non-finite decoder logits");
                 if (ls.best_id == dec.vocab.eos_id || ls.best_id == dec.vocab.nospeech_id)
                     return true;
+                p1 = ls.z_sum > 0.0 ? float(1.0 / ls.z_sum) : 1.f;
+                p2 = ls.z_sum > 0.0 ? float(double(std::exp(ls.second_logit - ls.best_logit)) / ls.z_sum) : 0.f;
             }
             hw_state = hotwords->advance(hw_state, ls.best_id);
         }
 
         sc.gen_ids.push_back(ls.best_id);
-        sc.gen_probs.push_back(std::clamp(raw_p1, 0.f, 1.f));
-        sc.gen_margins.push_back(std::clamp(raw_p1 - raw_p2, 0.f, 1.f));
+        sc.gen_probs.push_back(std::clamp(p1, 0.f, 1.f));
+        sc.gen_margins.push_back(std::clamp(p1 - p2, 0.f, 1.f));
         sc.history.push_back(ls.best_id);
         return trim_repetition_loop();
     }
@@ -2297,6 +2389,7 @@ void CohereDecoder::Scratch::trim() noexcept {
     hotword_hits = 0;
     draft_offered = 0;
     draft_accepted = 0;
+    draft_accept_ema = 1.0f;
     decoder_steps = 0;
     cross_kv_reuses = 0;
     l0_prompt_reuses = 0;
@@ -3180,10 +3273,31 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     const int pf_cap = prompt_len + max_draft_cap;
     const int verif_cap = 1 + max_draft_cap;
 
+    const size_t cross_kv_elems =
+        size_t(vocab.dec_layers) * size_t(vocab.dec_q_heads) * size_t(valid_t) * size_t(vocab.dec_head_dim);
+    const bool reuse_cross_kv =
+        enc_epoch != 0 && sc.cached_cross_kv_owner == this && sc.cached_cross_kv_epoch == enc_epoch &&
+        sc.cached_cross_kv_valid_t == valid_t && sc.cross_k.size() >= cross_kv_elems &&
+        sc.cross_v.size() >= cross_kv_elems;
+
+    // Adaptively cap draft_len from recent draft_accepted / draft_offered EMA on non-exact live ticks so noisy/unstable
+    // windows snap verif_len = 1 + draft_len down to 4x4 lm_head tiles (floor draft_len = 3 -> verif_len = 4, 512 tile
+    // summaries) instead of overshooting to verif_len = 43 (5,504 tile summaries), while keeping >= 0.42 unthrottled so
+    // clean sliding-window boundary revisions never lose speculative batching steps.
+    const auto adaptive_draft_cap = [](float accept_ema, int max_cap) noexcept -> int {
+        if (max_cap <= 3 || !(accept_ema < 0.42f))
+            return max_cap;
+        const float norm = accept_ema <= 0.10f ? 0.f : ((accept_ema - 0.10f) / 0.32f);
+        const int raw_cap = 3 + int(norm * float(max_cap - 3) + 0.5f);
+        const int tile4_cap = ((raw_cap + 3) & ~3) - 1;
+        return std::clamp(tile4_cap, 3, max_cap);
+    };
+
     int draft_len = 0;
     if (draft_ids && draft_count > 0 && max_draft_cap > 0) {
-        const int max_allowed = std::min(max_draft_cap, std::max(12, valid_t));
-        draft_len = int(std::min<size_t>(draft_count, size_t(max_allowed)));
+        const int base_allowed = std::min(max_draft_cap, std::max(12, valid_t));
+        const int req_draft = int(std::min<size_t>(draft_count, size_t(base_allowed)));
+        draft_len = reuse_cross_kv ? req_draft : adaptive_draft_cap(sc.draft_accept_ema, req_draft);
         for (int i = 0; i < draft_len; ++i) {
             const int tid = draft_ids[i];
             if (tid < 0 || tid >= vocab.dec_vocab || tid == vocab.eos_id || tid == vocab.nospeech_id) {
@@ -3203,12 +3317,6 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
                         : valid_t;
     DecodeSession session(*this, *team_, sc, valid_t, active_frames, prompt_len, max_gen, clean_mode, hotwords,
                           &prompt);
-    const size_t cross_kv_elems =
-        size_t(session.n_layers) * size_t(session.q_heads) * size_t(valid_t) * size_t(session.hd);
-    const bool reuse_cross_kv =
-        enc_epoch != 0 && sc.cached_cross_kv_owner == this && sc.cached_cross_kv_epoch == enc_epoch &&
-        sc.cached_cross_kv_valid_t == valid_t && sc.cross_k.size() >= cross_kv_elems &&
-        sc.cross_v.size() >= cross_kv_elems;
     session.reserve_scratch(pf_cap, verif_cap, reuse_cross_kv);
     sc.draft_offered = size_t(draft_len);
     sc.cross_kv_reuses = reuse_cross_kv ? 1u : 0u;
@@ -3248,6 +3356,14 @@ std::vector<Word> CohereDecoder::decode(const float *enc_row, int valid_t, size_
     }
 
     sc.draft_accepted = std::min({sc.draft_accepted, sc.draft_offered, sc.gen_ids.size()});
+    if (sc.draft_offered > 0) {
+        const float obs_rate = std::clamp(float(sc.draft_accepted) / float(sc.draft_offered), 0.f, 1.f);
+        const float down_scale = std::clamp(float(draft_count) / 12.f, 0.25f, 1.0f);
+        const float ema_alpha = obs_rate < sc.draft_accept_ema ? (0.60f * down_scale) : 0.50f;
+        sc.draft_accept_ema = std::clamp((1.f - ema_alpha) * sc.draft_accept_ema + ema_alpha * obs_rate, 0.f, 1.f);
+    } else {
+        sc.draft_accept_ema = 1.0f;
+    }
     sc.hotword_hits =
         (hotwords && hotwords->has_trie()) ? hotwords->count_matches(sc.gen_ids.data(), sc.gen_ids.size()) : 0;
 
