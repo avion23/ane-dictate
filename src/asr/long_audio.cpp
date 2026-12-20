@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -23,6 +24,64 @@ struct InFlightPiece {
     bool overlaps_next = false;
 };
 
+// Contiguous uninitialized float arena with an O(1) read cursor and lazy remainder compaction.
+// Eliminates per-read std::vector::resize zero-fills (64 KiB/read) and per-chunk vector::erase memmoves:
+// consuming `step` samples is an O(1) cursor advance (resetting to 0 in O(1) whenever drained), and only
+// the minimal post-consume lookahead/overlap remainder is compacted when refilling toward `want`.
+class CompactingSampleArena {
+    std::unique_ptr<float[]> buf_;
+    size_t cap_ = 0;
+    size_t head_ = 0;
+    size_t tail_ = 0;
+
+  public:
+    explicit CompactingSampleArena(size_t capacity)
+        : buf_(capacity > 0 ? new float[capacity] : nullptr), cap_(capacity) {}
+
+    const float *data() const noexcept { return buf_.get() + head_; }
+    size_t size() const noexcept { return tail_ - head_; }
+    bool empty() const noexcept { return head_ == tail_; }
+
+    void compact_if_needed_for(size_t target_size) noexcept {
+        if (head_ == 0)
+            return;
+        if (head_ >= tail_) {
+            head_ = 0;
+            tail_ = 0;
+            return;
+        }
+        if (head_ + target_size > cap_) {
+            const size_t rem = tail_ - head_;
+            std::memmove(buf_.get(), buf_.get() + head_, rem * sizeof(float));
+            head_ = 0;
+            tail_ = rem;
+        }
+    }
+
+    float *prepare_write(size_t need) noexcept {
+        if (head_ >= tail_) {
+            head_ = 0;
+            tail_ = 0;
+        } else if (head_ > 0 && cap_ - tail_ < need) {
+            const size_t rem = tail_ - head_;
+            std::memmove(buf_.get(), buf_.get() + head_, rem * sizeof(float));
+            head_ = 0;
+            tail_ = rem;
+        }
+        return buf_.get() + tail_;
+    }
+
+    void commit_write(size_t n) noexcept { tail_ += n; }
+
+    void consume(size_t step) noexcept {
+        head_ += step;
+        if (head_ >= tail_) {
+            head_ = 0;
+            tail_ = 0;
+        }
+    }
+};
+
 } // namespace
 
 struct LongAudioPipeline {
@@ -31,8 +90,7 @@ struct LongAudioPipeline {
         const size_t limit = transcriber.chunk_limit();
         const size_t want = limit + Transcriber::piece_lookahead; // what first_piece() reads at most
         LongAudioResult result;
-        std::vector<float> held; // held[0] is sample `base` of the recording
-        held.reserve(want + read_block);
+        CompactingSampleArena held(want + read_block); // held.data()[0] is sample `base` of the recording
         size_t base = 0;
         bool ended = false;
         Seam seam; // the words of a piece cut through speech that wait for the next piece: under a second of them
@@ -43,13 +101,14 @@ struct LongAudioPipeline {
 
         transcriber.transcribe_piece_stream(
             [&](const Transcriber::StreamPieceVisitor &visit) -> bool {
+                if (!ended && held.size() < want)
+                    held.compact_if_needed_for(want);
                 while (!ended && held.size() < want) {
-                    const size_t at = held.size();
-                    held.resize(at + read_block);
-                    const size_t got = std::min(source(held.data() + at, read_block), read_block);
+                    float *dst = held.prepare_write(read_block);
+                    const size_t got = std::min(source(dst, read_block), read_block);
                     // What a decoder hands over is not trusted to be audio: NaN becomes 0, rest clamped to [-1, 1].
-                    sanitize_samples_inplace(held.data() + at, got);
-                    held.resize(at + got);
+                    sanitize_samples_inplace(dst, got);
+                    held.commit_write(got);
                     ended = got == 0;
                 }
                 result.peak_buffered = std::max(result.peak_buffered, held.size());
@@ -68,7 +127,7 @@ struct LongAudioPipeline {
                     InFlightPiece{base, size, base + step, voiced, silent, overlaps_next};
                 ++q_count;
                 visit(Transcriber::StreamPieceView{held.data(), size, silent});
-                held.erase(held.begin(), held.begin() + std::ptrdiff_t(step));
+                held.consume(step);
                 base += step;
                 return true;
             },

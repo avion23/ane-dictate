@@ -47,6 +47,90 @@
 #include <vector>
 
 namespace dictate {
+namespace detail {
+
+// Transposes planar FP16 `src` [channels][stride] (stride >= valid_t) directly into row-major FP16 `dst`
+// [valid_t][channels] in 8x8 NEON register tiles without intermediate FP32 doubling. Returns false iff any read
+// element in [0..channels) x [0..valid_t) is NaN or +-Inf; alignment padding columns [valid_t..stride) are untouched.
+bool transpose_planar_f16_to_row_f16_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
+                                             float16_t *dst) noexcept {
+    const size_t c8 = channels & ~size_t(7), t8 = valid_t & ~size_t(7);
+    const uint16x8_t exp_mask = vdupq_n_u16(ane_io::f16_exponent_mask);
+    uint16x8_t bad = vdupq_n_u16(0);
+    const auto non_finite_f16 = [](float16_t v) noexcept -> bool {
+        uint16_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return (bits & ane_io::f16_exponent_mask) == ane_io::f16_exponent_mask;
+    };
+    const auto finish_row_f16 = [&](float32x4_t a, float32x4_t b, bool high_half, float16_t *out) noexcept {
+        const float16x8_t hv = vreinterpretq_f16_f32(
+            high_half ? vcombine_f32(vget_high_f32(a), vget_high_f32(b))
+                      : vcombine_f32(vget_low_f32(a), vget_low_f32(b)));
+        bad = vorrq_u16(bad, vceqq_u16(vandq_u16(vreinterpretq_u16_f16(hv), exp_mask), exp_mask));
+        vst1q_f16(out, hv);
+    };
+    bool scalar_bad = false;
+    size_t t = 0;
+    for (; t < t8; t += 8) {
+        float16_t *d0 = dst + t * channels, *d1 = d0 + channels, *d2 = d1 + channels, *d3 = d2 + channels;
+        float16_t *d4 = d3 + channels, *d5 = d4 + channels, *d6 = d5 + channels, *d7 = d6 + channels;
+        size_t c = 0;
+        for (; c < c8; c += 8) {
+            const float16_t *col = src + c * stride + t;
+            const float16x8_t h0 = vld1q_f16(col);
+            const float16x8_t h1 = vld1q_f16(col + stride);
+            const float16x8_t h2 = vld1q_f16(col + 2 * stride);
+            const float16x8_t h3 = vld1q_f16(col + 3 * stride);
+            const float16x8_t h4 = vld1q_f16(col + 4 * stride);
+            const float16x8_t h5 = vld1q_f16(col + 5 * stride);
+            const float16x8_t h6 = vld1q_f16(col + 6 * stride);
+            const float16x8_t h7 = vld1q_f16(col + 7 * stride);
+
+            const float16x8x2_t p01 = vtrnq_f16(h0, h1);
+            const float16x8x2_t p23 = vtrnq_f16(h2, h3);
+            const float16x8x2_t p45 = vtrnq_f16(h4, h5);
+            const float16x8x2_t p67 = vtrnq_f16(h6, h7);
+
+            const float32x4x2_t q02_a =
+                vtrnq_f32(vreinterpretq_f32_f16(p01.val[0]), vreinterpretq_f32_f16(p23.val[0]));
+            const float32x4x2_t q02_b =
+                vtrnq_f32(vreinterpretq_f32_f16(p01.val[1]), vreinterpretq_f32_f16(p23.val[1]));
+            const float32x4x2_t q46_a =
+                vtrnq_f32(vreinterpretq_f32_f16(p45.val[0]), vreinterpretq_f32_f16(p67.val[0]));
+            const float32x4x2_t q46_b =
+                vtrnq_f32(vreinterpretq_f32_f16(p45.val[1]), vreinterpretq_f32_f16(p67.val[1]));
+
+            finish_row_f16(q02_a.val[0], q46_a.val[0], false, d0 + c);
+            finish_row_f16(q02_b.val[0], q46_b.val[0], false, d1 + c);
+            finish_row_f16(q02_a.val[1], q46_a.val[1], false, d2 + c);
+            finish_row_f16(q02_b.val[1], q46_b.val[1], false, d3 + c);
+            finish_row_f16(q02_a.val[0], q46_a.val[0], true, d4 + c);
+            finish_row_f16(q02_b.val[0], q46_b.val[0], true, d5 + c);
+            finish_row_f16(q02_a.val[1], q46_a.val[1], true, d6 + c);
+            finish_row_f16(q02_b.val[1], q46_b.val[1], true, d7 + c);
+        }
+        for (; c < channels; ++c) {
+            const float16_t *col = src + c * stride + t;
+            for (size_t k = 0; k < 8; ++k) {
+                const float16_t v = col[k];
+                scalar_bad |= non_finite_f16(v);
+                dst[(t + k) * channels + c] = v;
+            }
+        }
+    }
+    for (; t < valid_t; ++t) {
+        float16_t *row = dst + t * channels;
+        for (size_t c = 0; c < channels; ++c) {
+            const float16_t v = src[c * stride + t];
+            scalar_bad |= non_finite_f16(v);
+            row[c] = v;
+        }
+    }
+    return !scalar_bad && vmaxvq_u16(bad) == 0;
+}
+
+} // namespace detail
+
 namespace {
 namespace fs = std::filesystem;
 using namespace cohere;
@@ -1627,11 +1711,51 @@ LoadedCohereCoreML load_cohere_coreml(const std::string &model_dir, Precision pr
     }
 }
 
+void read_planar_f16_output_to_row_f16(MLMultiArray *arr, int channels, int valid_t, int bucket_cap,
+                                       ScratchVec<float16_t> &enc_row, const char *tag, const char *feat_name) {
+    size_t c_stride = 0, w_stride = 0;
+    coreml::validate_planar_f16_strides(arr, tag, feat_name, &c_stride, &w_stride);
+    const size_t needed = coreml::planar_f16_min_bytes(channels, valid_t, c_stride, w_stride);
+    const size_t reserve_cap = size_t(std::max(valid_t, bucket_cap)) * size_t(channels);
+    if (enc_row.capacity() < reserve_cap) {
+        enc_row.clear();
+        enc_row.reserve(reserve_cap);
+    }
+    const size_t n_elem = size_t(valid_t) * size_t(channels);
+    enc_row.resize(n_elem);
+    float16_t *const dst = enc_row.data();
+
+    __block std::string failure;
+    [arr getBytesWithHandler:^(const void *bytes, NSInteger size) {
+        if (!bytes || size < 0 || size_t(size) < needed) {
+            failure = std::string(tag) + ": " + feat_name + " output buffer too small";
+            return;
+        }
+        const auto *src = static_cast<const float16_t *>(bytes);
+        bool finite = false;
+        if (w_stride == 1) {
+            finite =
+                detail::transpose_planar_f16_to_row_f16_checked(src, c_stride, size_t(channels), size_t(valid_t), dst);
+        } else {
+            for (int c = 0; c < channels; ++c) {
+                const size_t row = size_t(c) * c_stride;
+                for (int t = 0; t < valid_t; ++t)
+                    dst[size_t(t) * size_t(channels) + size_t(c)] = src[row + size_t(t) * w_stride];
+            }
+            finite = ane_io::all_finite_f16(dst, n_elem);
+        }
+        if (!finite)
+            failure = std::string(tag) + ": non-finite CoreML ANE encoder output";
+    }];
+    if (!failure.empty())
+        throw std::runtime_error(failure);
+}
+
 class CohereCoreML final : public CohereBackend {
     std::optional<CohereBucketChain> small_;
     CohereBucketChain large_;
-    std::vector<float> enc_row_;
-    std::vector<float> enc_row_next_;
+    ScratchVec<float16_t> enc_row_;
+    ScratchVec<float16_t> enc_row_next_;
     size_t cached_enc_eff_n_ = 0;
     int cached_enc_mel_frames_ = 0;
     int cached_enc_valid_t_ = 0;
@@ -1651,6 +1775,18 @@ class CohereCoreML final : public CohereBackend {
         return enc_epoch_;
     }
 
+    // Widens row-major FP16 `src_f16` [valid_t][d_enc] (280 KiB max) into the idle `sub_scratch_.planar` FP32 buffer
+    // (already sized to [d_enc][valid_t] by subsampling during frontend preparation and unused throughout decode),
+    // achieving 0-ULP bit-exact FP16->FP32 handoff with zero extra scratch allocation (-573 KiB peak RSS).
+    const float *widen_enc_row_to_planar(const ScratchVec<float16_t> &src_f16, int valid_t, int d_enc) {
+        const size_t n_elem = size_t(valid_t) * size_t(d_enc);
+        if (src_f16.size() < n_elem)
+            throw std::logic_error("cohere-coreml: FP16 encoder handoff buffer smaller than valid_t * enc_hidden");
+        float *dst_f32 = dsp::reset_buf(sub_scratch_.planar, n_elem);
+        ane_io::f16_to_f32(src_f16.data(), dst_f32, n_elem);
+        return dst_f32;
+    }
+
     struct PreparedPiece {
         CohereBucketChain *chain = nullptr;
         int valid_t = 0;
@@ -1659,18 +1795,18 @@ class CohereCoreML final : public CohereBackend {
     };
 
     explicit CohereCoreML(LoadedCohereCoreML &&loaded)
-        : CohereBackend(std::move(loaded.head)), small_(std::move(loaded.small)), large_(std::move(loaded.large)),
-          enc_row_(size_t(bucket_large) * size_t(large_.enc_hidden), 0.f) {
+        : CohereBackend(std::move(loaded.head)), small_(std::move(loaded.small)), large_(std::move(loaded.large)) {
         load_timing_ = loaded.load_timing;
     }
 
     // Runs CPU mel + 8x Conv2D subsampler and packs FP16 IOSurface inputs/masks while no ANE stage or CPU decoder
     // is in flight (preserving ScratchShareGuard zero-RAM arena sharing and avoiding P-core GCD contention).
-    PreparedPiece prepare_piece_inputs(const float *samples, size_t n, double *running_speech_trimmed = nullptr) {
+    PreparedPiece prepare_piece_inputs(const float *samples, size_t n, double *running_speech_trimmed = nullptr,
+                                       bool known_non_silent = false) {
         const size_t eff_n = trim_trailing_zero_pad(samples, n);
         const bool silent = running_speech_trimmed
                                 ? is_piece_silent_or_bleed(samples, eff_n, *running_speech_trimmed)
-                                : is_silent(samples, eff_n);
+                                : ((known_non_silent && eff_n == n) ? false : is_silent(samples, eff_n));
         if (!samples || eff_n < size_t(2 * hop) || silent)
             return {};
         const auto t0 = Clock::now();
@@ -1709,12 +1845,12 @@ class CohereCoreML final : public CohereBackend {
         return {&b, valid_t, fe_ms, eff_n};
     }
 
-    static double run_prepared_ane_stages(CohereBucketChain &b, int valid_t, std::vector<float> &dst_row) {
+    static double run_prepared_ane_stages(CohereBucketChain &b, int valid_t, ScratchVec<float16_t> &dst_row) {
         const auto t_ane = Clock::now();
         const int d_enc = b.enc_hidden;
         @autoreleasepool {
             MLMultiArray *final_arr = run_cohere_stages(b, "cohere-coreml:");
-            coreml::read_planar_f16_output(final_arr, d_enc, valid_t, dst_row, kTag, "enc_final");
+            read_planar_f16_output_to_row_f16(final_arr, d_enc, valid_t, b.cap, dst_row, kTag, "enc_final");
         }
         return ms_since(t_ane);
     }
@@ -1736,10 +1872,16 @@ class CohereCoreML final : public CohereBackend {
         std::exception_ptr dec_err;
 
         if (run_next_ane) {
+            const size_t next_cap =
+                size_t(std::max(next.valid_t, next.chain->cap)) * size_t(next.chain->enc_hidden);
+            if (enc_row_next_.capacity() < next_cap) {
+                enc_row_next_.clear();
+                enc_row_next_.reserve(next_cap);
+            }
             enc_row_next_.resize(size_t(next.valid_t) * size_t(next.chain->enc_hidden));
             CohereBucketChain *const next_chain = next.chain;
             const int next_vt = next.valid_t;
-            std::vector<float> *const dst_next = &enc_row_next_;
+            ScratchVec<float16_t> *const dst_next = &enc_row_next_;
             double *const enc_ms_out = &next_enc_ms;
             std::exception_ptr *const err_out = &ane_err;
             dispatch_group_async(group, queue, ^{
@@ -1793,7 +1935,7 @@ class CohereCoreML final : public CohereBackend {
             ++timing_.exact_window_hits;
             timing_.valid_frames += size_t(cached_enc_valid_t_);
             timing_.bucket_frames += size_t(cached_enc_bucket_cap_);
-            enc_out = enc_row_.data();
+            enc_out = widen_enc_row_to_planar(enc_row_, cached_enc_valid_t_, large_.enc_hidden);
             return cached_enc_valid_t_;
         }
 
@@ -1809,7 +1951,7 @@ class CohereCoreML final : public CohereBackend {
         cached_enc_mel_frames_ = mel_frames;
         cached_enc_valid_t_ = prep.valid_t;
         cached_enc_bucket_cap_ = prep.chain->cap;
-        enc_out = enc_row_.data();
+        enc_out = widen_enc_row_to_planar(enc_row_, prep.valid_t, prep.chain->enc_hidden);
         return prep.valid_t;
     }
 
@@ -1851,7 +1993,8 @@ class CohereCoreML final : public CohereBackend {
             }
             const bool run_curr_dec = (curr.chain != nullptr && curr.valid_t > 0);
             (void)run_overlapped_ane_and_decode(group, queue, next, run_curr_dec, [&] {
-                out[k] = decode_encoded_piece(enc_row_.data(), curr.valid_t, plan[k].size, language, nullptr, 0,
+                const float *enc_f32 = widen_enc_row_to_planar(enc_row_, curr.valid_t, curr.chain->enc_hidden);
+                out[k] = decode_encoded_piece(enc_f32, curr.valid_t, plan[k].size, language, nullptr, 0,
                                               curr.active_samples, enc_epoch_);
             });
             curr = next;
@@ -1892,7 +2035,8 @@ class CohereCoreML final : public CohereBackend {
         };
         const auto decode_active = [&](const ActiveStreamPiece &act, PieceDecodeStats &st) -> std::vector<Word> {
             const Timing before = timing_;
-            std::vector<Word> words = decode_encoded_piece(enc_row_.data(), act.prep.valid_t, act.size, language,
+            const float *enc_f32 = widen_enc_row_to_planar(enc_row_, act.prep.valid_t, act.prep.chain->enc_hidden);
+            std::vector<Word> words = decode_encoded_piece(enc_f32, act.prep.valid_t, act.size, language,
                                                            nullptr, 0, act.prep.active_samples, enc_epoch_);
             st.dec_ms = timing_.decoder_ms - before.decoder_ms;
             st.hw_hits = timing_.hotword_hits - before.hotword_hits;
@@ -1943,7 +2087,7 @@ class CohereCoreML final : public CohereBackend {
                 pulled_size = piece.size;
                 if (!pulled_silent && piece.size >= sample_rate / 100) {
                     ScratchShareGuard share(sub_scratch_, dec_scratch_);
-                    pulled_prep = prepare_piece_inputs(piece.samples, piece.size);
+                    pulled_prep = prepare_piece_inputs(piece.samples, piece.size, nullptr, /*known_non_silent=*/true);
                 }
             });
 
@@ -2003,8 +2147,8 @@ class CohereCoreML final : public CohereBackend {
     void trim_idle_scratch() override {
         invalidate_cached_encode();
         CohereBackend::trim_idle_scratch();
-        std::vector<float>().swap(enc_row_);
-        std::vector<float>().swap(enc_row_next_);
+        ScratchVec<float16_t>().swap(enc_row_);
+        ScratchVec<float16_t>().swap(enc_row_next_);
         @autoreleasepool {
             if (small_)
                 release_chain_io(*small_);

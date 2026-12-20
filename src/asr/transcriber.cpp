@@ -603,11 +603,12 @@ bool Transcriber::is_piece_silent_or_bleed(const float *piece, size_t size, doub
         }
     }
     const double active_rms = active_cells >= 15 ? std::sqrt(active_var_sum / double(active_cells)) : 0.0;
-    const double trim_rms = trimmed_ac_level(piece, size);
-    if (running_speech_trimmed > 0.0 && trim_rms < audio::ambient_ceiling_rms &&
-        trim_rms * 16.0 < running_speech_trimmed && ac_level(piece, size) * 10.0 < running_speech_trimmed &&
-        active_rms * 8.0 < running_speech_trimmed) {
-        return true;
+    if (running_speech_trimmed > 0.0 && active_rms * 8.0 < running_speech_trimmed) {
+        const double trim_rms = trimmed_ac_level(piece, size);
+        if (trim_rms < audio::ambient_ceiling_rms && trim_rms * 16.0 < running_speech_trimmed &&
+            ac_level(piece, size) * 10.0 < running_speech_trimmed) {
+            return true;
+        }
     }
     if (active_rms >= audio::speech_gate_rms)
         running_speech_trimmed = std::max(running_speech_trimmed, active_rms);

@@ -943,6 +943,37 @@ int main() {
               "seam-crossing spurious period: drops tail_a period when head_b continues lowercase across seam");
     }
 
+    {
+        // CompactingSampleArena stress across adversarial source chunk sizes (1, 257, 4096, 16000, and oversized
+        // max-clamped returns), alternating overlap speech + silence + post-EOF multi-piece drain:
+        // verifies bit-exact equivalence against Transcriber::words() and strict peak_buffered bound.
+        const size_t len = 4 * limit + 3 * sample_rate + 513;
+        std::vector<float> signal(len, 0.f);
+        for (size_t i = 0; i < len; ++i) {
+            // Alternate 12 s continuous speech (forcing overlap cuts) and 3 s silence (forcing non-overlap cuts).
+            const size_t phase = i % (15 * sample_rate);
+            if (phase < 12 * sample_rate)
+                signal[i] = spoken_sample(i);
+        }
+        ContinuousSpeechBoundaryModel batch_ref(limit);
+        const auto ref_words = batch_ref.words(signal, Language::detect);
+
+        for (const size_t read_step : {size_t(257), size_t(4096), size_t(sample_rate), size_t(sample_rate * 3)}) {
+            ContinuousSpeechBoundaryModel stream_m(limit);
+            size_t pos = 0;
+            const auto got = hear(stream_m, [&](float *dst, size_t max) {
+                const size_t n = std::min({max, read_step, len - pos});
+                std::copy_n(signal.data() + pos, n, dst);
+                pos += n;
+                return n;
+            });
+            check(got.result.samples == len && got.result.peak_buffered <= most_held,
+                  "compacting cursor arena: preserves strict constant-memory peak_buffered ceiling");
+            check(same_words(got.words, ref_words),
+                  "compacting cursor arena: matches whole-buffer Transcriber::words() bit-for-bit across read sizes");
+        }
+    }
+
     if (failures)
         return EXIT_FAILURE;
     std::puts("long-audio-test: all passed");

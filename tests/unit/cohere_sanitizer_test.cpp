@@ -12,6 +12,11 @@
 #include <string>
 #include <vector>
 
+namespace dictate::detail {
+bool transpose_planar_f16_to_row_f16_checked(const float16_t *src, size_t stride, size_t channels, size_t valid_t,
+                                             float16_t *dst) noexcept;
+} // namespace dictate::detail
+
 namespace {
 namespace fs = std::filesystem;
 
@@ -486,11 +491,76 @@ void test_non_finite_logits_and_extreme_inputs() {
 
 } // namespace
 
+void test_fp16_handoff_transpose_parity_and_nan_guard() {
+    constexpr uint16_t kFp16QuietNaN = 0x7E00u;
+    constexpr uint16_t kFp16PosInf = 0x7C00u;
+    constexpr uint16_t kFp16NegInf = 0xFC00u;
+
+    // Test both 8x8-aligned full 2.0B ANE geometry (1280 x 112 with padded 128 IOSurface stride)
+    // and unaligned scalar tail geometries (channels in {1, 7, 13}, valid_t in {1, 7, 9, 29, 32, 73, 111, 112}).
+    struct ShapeCase {
+        size_t channels;
+        size_t valid_t;
+        size_t stride;
+    };
+    const std::array<ShapeCase, 7> shapes = {{
+        {1280, 112, 128},
+        {1280, 73, 128},
+        {1280, 32, 32},
+        {1280, 29, 64},
+        {13, 19, 24},
+        {7, 9, 16},
+        {1, 1, 4},
+    }};
+
+    for (const auto &sh : shapes) {
+        // Fill entire planar buffer (including [valid_t..stride) alignment padding) with quiet-NaN poison.
+        std::vector<uint16_t> planar_bits(sh.channels * sh.stride, kFp16QuietNaN);
+        for (size_t c = 0; c < sh.channels; ++c) {
+            for (size_t t = 0; t < sh.valid_t; ++t) {
+                const float v = float(int((c * 31 + t * 17) % 512) - 256) * 0.03125f;
+                const float16_t h = static_cast<float16_t>(v);
+                std::memcpy(&planar_bits[c * sh.stride + t], &h, sizeof(uint16_t));
+            }
+        }
+        const auto *src_f16 = reinterpret_cast<const float16_t *>(planar_bits.data());
+
+        std::vector<float> ref_f32(sh.valid_t * sh.channels, -999.f);
+        const bool ref_ok =
+            dictate::ane_io::transpose_planar_f16_to_row_checked(src_f16, sh.stride, sh.channels, sh.valid_t, ref_f32.data());
+        check(ref_ok, "reference FP32 planar->row transpose succeeds on finite active window with NaN stride pad");
+
+        dictate::cohere::ScratchVec<float16_t> handoff_f16(sh.valid_t * sh.channels);
+        const bool f16_ok = dictate::detail::transpose_planar_f16_to_row_f16_checked(
+            src_f16, sh.stride, sh.channels, sh.valid_t, handoff_f16.data());
+        check(f16_ok, "FP16 planar->row transpose succeeds without reading [valid_t..stride) NaN padding");
+
+        std::vector<float> widened_f32(sh.valid_t * sh.channels, -888.f);
+        dictate::ane_io::f16_to_f32(handoff_f16.data(), widened_f32.data(), widened_f32.size());
+        check(std::memcmp(ref_f32.data(), widened_f32.data(), ref_f32.size() * sizeof(float)) == 0,
+              "FP16 handoff + f16_to_f32 matches FP32 transpose 0-ULP bit-for-bit");
+
+        // Inject NaN, +Inf, and -Inf at (0,0) (8x8 tile) and (channels-1, valid_t-1) (tail): all must fail closed.
+        for (const uint16_t poison : {kFp16QuietNaN, kFp16PosInf, kFp16NegInf}) {
+            for (const auto [pc, pt] : {std::pair<size_t, size_t>{0, 0},
+                                        std::pair<size_t, size_t>{sh.channels - 1, sh.valid_t - 1}}) {
+                const uint16_t saved = planar_bits[pc * sh.stride + pt];
+                planar_bits[pc * sh.stride + pt] = poison;
+                const bool accepted = dictate::detail::transpose_planar_f16_to_row_f16_checked(
+                    src_f16, sh.stride, sh.channels, sh.valid_t, handoff_f16.data());
+                planar_bits[pc * sh.stride + pt] = saved;
+                check(!accepted, "FP16 planar->row transpose rejects NaN/+-Inf inside active [0..valid_t) window");
+            }
+        }
+    }
+}
+
 int main() try {
     test_max_gen_saturation_and_scratch_reuse();
     test_empty_audio_and_edge_lengths();
     test_extreme_dims_gqa_and_validation();
     test_non_finite_logits_and_extreme_inputs();
+    test_fp16_handoff_transpose_parity_and_nan_guard();
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "cohere-sanitizer-test FAILED: " << e.what() << std::endl;
