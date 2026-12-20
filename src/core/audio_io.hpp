@@ -28,6 +28,17 @@ double cell_variance_10ms(const float *samples) noexcept;
 bool is_silent(const float *samples, size_t n, double floor_rms = 0.0);
 bool is_silent(const std::vector<float> &samples);
 
+// Active syllable-modulated speech bounds returned by find_speech_span().
+struct SpeechSpan {
+    bool found = false;
+    size_t start = 0;
+    size_t end = 0;
+};
+
+// Lightweight O(N) zero-alloc active-speech detector sharing is_silent()'s 10 ms cell grid and speech-band gate.
+// Rejects stationary tones / steady fan hums whose envelope coefficient of variation is below 0.12 (Welford variance).
+SpeechSpan find_speech_span(const float *samples, size_t n) noexcept;
+
 // The AC RMS of samples[0, n) if they are ambient: below -43 dBFS and either silent or steady (the energy of their
 // 20 ms frames varies by less than half its mean, which holds for stationary noise and not for speech). nullopt for
 // anything louder or syllable-modulated, and for a non-silent span of under 80 ms.
