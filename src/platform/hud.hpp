@@ -1,4 +1,5 @@
 #pragma once
+#include "core/hud_state.hpp"
 #include "core/realtime.hpp"
 #include "core/stream.hpp"
 
@@ -9,15 +10,6 @@
 #include <string_view>
 
 namespace dictate {
-enum class HudState : uint8_t {
-    hidden,
-    listening,  // Mic open; 5-bar waveform breathes quietly below gate or tracks speech RMS, tinted by decidedness
-    finalizing, // Stop pressed ("Finishing…"); subtle spinner revealed only if finalizing takes > 100 ms
-    committing, // Session finalized cleanly (green check + "Done")
-    cancelled,  // Aborted via Esc (muted xmark + "Cancelled")
-    error,      // Actionable microphone/recorder error (orange alert + message)
-};
-
 struct HudUpdate {
     std::string_view committed_text{}; // Recent committed tail (muted tone)
     std::string_view pending_text{};   // Uncommitted live words (crisp label tone), or error message

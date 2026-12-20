@@ -1,5 +1,5 @@
 #pragma once
-#include "platform/hud.hpp"
+#include "core/hud_state.hpp"
 
 #include <cstdint>
 #include <optional>

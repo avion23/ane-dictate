@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from ane_weights.cohere.model import _silu_f64
 from ane_weights.cohere.reference import CohereReferenceModel, WeightOverlay, rmsnorm_vjp
 from ane_weights.cohere.spec import PromptSpec, TranscriptMode
 from ane_weights.interp.protocol import ActivationPatch, DecoderSpec
@@ -24,9 +25,6 @@ _DIRECT_FFN_MID_KEYS: tuple[str, ...] = (
 )
 
 
-def _silu_f64(x: np.ndarray) -> np.ndarray:
-    x64 = np.asarray(x, dtype=np.float64)
-    return x64 / (1.0 + np.exp(-np.clip(x64, -60.0, 60.0)))
 
 
 def _rmsnorm_f64(x: np.ndarray, weight: np.ndarray, eps: float) -> np.ndarray:

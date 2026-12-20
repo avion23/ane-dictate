@@ -426,7 +426,14 @@ def _check_scan_completeness(required: set[Path], scanned: set[Path], label: str
     return violations
 
 
-_EXPLICIT_FSM_FILENAMES = frozenset({"stream.cpp", "stream.hpp", "hotkey_mailbox.hpp"})
+_EXPLICIT_FSM_FILENAMES = frozenset({
+    "stream.cpp",
+    "stream.hpp",
+    "stream_agreement.cpp",
+    "stream_audio.cpp",
+    "stream_internal.hpp",
+    "hotkey_mailbox.hpp",
+})
 
 
 def _is_fsm_filename(filename: str) -> bool:
@@ -2182,6 +2189,15 @@ def test_physical_module_dag_has_zero_upward_includes() -> None:
     violations: list[str] = []
     for path in files:
         violations.extend(_find_dag_violations(_CACHE.raw(path), path.relative_to(SRC_ROOT)))
+    fsm_hdr = _CACHE.raw(SRC_ROOT / "daemon" / "session_fsm.hpp")
+    if '"platform/' in fsm_hdr or "<platform/" in fsm_hdr:
+        violations.append("daemon/session_fsm.hpp must not include platform/ headers (use core/hud_state.hpp)")
+    for ffi_path in _iter_cpp_files(SRC_ROOT / "ffi"):
+        ffi_raw = _CACHE.raw(ffi_path)
+        if '"asr/cohere/' in ffi_raw or "<asr/cohere/" in ffi_raw:
+            violations.append(
+                f"{ffi_path.relative_to(SRC_ROOT)} must not include asr/cohere/ internals (use asr/transcriber.hpp)"
+            )
     assert not violations, "Module DAG violated:\n" + "\n".join(violations)
 
 
@@ -2597,6 +2613,22 @@ def test_cohere_package_has_zero_legacy_pipeline_imports() -> None:
                         f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}: from {raw_mod} import pipeline"
                     )
     assert not violations, "Cohere package must not depend on legacy ane_weights.pipeline:\n" + "\n".join(violations)
+    exp_path = REPO_ROOT / "export" / "cohere_coreml.py"
+    exp_tree = ast.parse(_CACHE.raw(exp_path))
+    exp_violations: list[str] = []
+    for node in ast.walk(exp_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "ane_weights.cohere.pipeline" or alias.name.startswith("ane_weights.cohere.pipeline."):
+                    exp_violations.append(f"export/cohere_coreml.py:{node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "ane_weights.cohere.pipeline" or mod.startswith("ane_weights.cohere.pipeline."):
+                exp_violations.append(f"export/cohere_coreml.py:{node.lineno}: from {mod} import ...")
+    assert not exp_violations, (
+        "export/cohere_coreml.py must not import ane_weights.cohere.pipeline (use ane_weights.cohere.audit):\n"
+        + "\n".join(exp_violations)
+    )
 
 
 def test_cmake_does_not_install_legacy_parakeet_exporter() -> None:

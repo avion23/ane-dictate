@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 
 from ane_weights import asr_metrics
+from ane_weights.acoustics import make_breath, make_click, make_nasal_murmur, trim_edges
 from ane_weights.audio import pink_noise, write_wav_f32
 from ane_weights.eval.runner import invoke_eval_stream
 from ane_weights.policy import default_cache_dir, default_model_dir
@@ -36,14 +37,10 @@ from ane_weights.tts_corpus import (
     apply_room_reverb,
     apply_snr_noise,
     human_manifest_from_args,
-    make_breath,
-    make_click,
-    make_nasal_murmur,
     pad_room_floor,
     prepare_tts_text,
     scale_to_active_rms,
     synthesizer_from_args,
-    trim_edges,
     verify_all_splits_disjoint,
 )
 from ane_weights.types import RATE

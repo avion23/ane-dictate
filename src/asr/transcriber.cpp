@@ -736,4 +736,21 @@ std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string
         throw std::invalid_argument("unknown backend");
     return make_cohere_coreml_transcriber(model_dir, precision);
 }
+
+std::unique_ptr<Transcriber> make_coreml_transcriber(const std::string &model_dir, Precision precision,
+                                                     CoreMLBuckets buckets, const BundleInfo *bundle_info) {
+    return make_cohere_coreml_transcriber(model_dir, precision, buckets, bundle_info);
+}
+
+CoreMLPlanStats inspect_coreml_plan(const std::string &model_dir, Precision precision, const std::string &bucket) {
+    return inspect_cohere_coreml_plan(model_dir, precision, bucket);
+}
+
+double prewarm_coreml_e5_cache(const std::string &model_dir, Precision precision) {
+    return prewarm_cohere_e5_cache(model_dir, precision);
+}
+
+void sync_coreml_e5_cache_vault() {
+    sync_cohere_e5_cache_vault();
+}
 } // namespace dictate

@@ -1,5 +1,6 @@
 #include "asr/cohere/cohere_coreml.hpp"
 #include "asr/cohere/cohere_cpu.hpp"
+#include "asr/cohere/cohere_internal.hpp"
 #include "asr/cohere/e5rt_cache.hpp"
 #include "asr/long_audio.hpp"
 #include "core/audio_io.hpp"
@@ -4616,7 +4617,41 @@ namespace dictate::test_support {
 void test_coreml_strided_iosurface_runtime();
 }
 
+void test_cohere_detail_kernels_direct() {
+    std::array<float, 16> x{};
+    std::array<float, 16> w{};
+    for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = float(i + 1);
+        w[i] = 1.0f;
+    }
+    const float dot_ref = [&] {
+        float acc = 0.0f;
+        for (size_t i = 0; i < x.size(); ++i)
+            acc += x[i] * w[i];
+        return acc;
+    }();
+    const float dot_got = dictate::cohere_detail::dot_neon_f32(x.data(), w.data(), int(x.size()));
+    check(std::fabs(dot_got - dot_ref) < 1e-4f, "cohere_detail::dot_neon_f32 matches scalar dot");
+
+    std::array<float, 4> logits{1.0f, 2.0f, 3.0f, 4.0f};
+    check(dictate::cohere_detail::softmax_inplace(logits.data(), int(logits.size())),
+          "cohere_detail::softmax_inplace succeeds on finite logits");
+    const float prob_sum = logits[0] + logits[1] + logits[2] + logits[3];
+    check(std::fabs(prob_sum - 1.0f) < 1e-5f && logits[3] > logits[2] && logits[2] > logits[1] && logits[1] > logits[0],
+          "cohere_detail::softmax_inplace normalizes strictly monotonically");
+
+    dictate::cohere_detail::rmsnorm_inplace(x.data(), w.data(), x.size(), 1e-5f);
+    float sq_mean = 0.0f;
+    for (float v : x)
+        sq_mean += v * v;
+    sq_mean /= float(x.size());
+    check(std::fabs(sq_mean - 1.0f) < 1e-3f, "cohere_detail::rmsnorm_inplace produces unit RMS");
+    check(dictate::cohere_detail::is_punct_only_slice("...,") && !dictate::cohere_detail::is_punct_only_slice("ok."),
+          "cohere_detail::is_punct_only_slice classifies punctuation slices accurately");
+}
+
 int main() try {
+    test_cohere_detail_kernels_direct();
     dictate::test_support::test_coreml_strided_iosurface_runtime();
     test_vocab_and_prompt();
     test_cohere_hotwords_and_replacements();

@@ -39,9 +39,10 @@ import tempfile
 
 import numpy as np
 import scipy
-from scipy.signal import butter, fftconvolve, sosfilt
+from scipy.signal import fftconvolve
 
 from ane_weights import asr_metrics, audio
+from ane_weights.acoustics import make_breath, make_click, make_nasal_murmur, trim_edges
 from ane_weights.audio import pink_noise, read_wav_f32, synthesize_say, write_wav_f32
 from ane_weights.eval.runner import invoke_eval_stream
 from ane_weights.policy import default_cache_dir, default_model_dir
@@ -117,44 +118,12 @@ PAUSE_SENTENCES = [
 ]
 
 
-def trim_edges(x: np.ndarray, thresh: float = 0.005) -> np.ndarray:
-    idx = np.where(np.abs(x) > thresh)[0]
-    if len(idx) == 0:
-        return x
-    lo = max(0, int(idx[0]) - int(0.08 * RATE))
-    hi = min(len(x), int(idx[-1]) + int(0.08 * RATE))
-    return x[lo:hi]
 
 
-def make_breath(rng: np.random.Generator, dur_s: float = 0.24, rms: float = 0.032) -> np.ndarray:
-    n = int(dur_s * RATE)
-    p = pink_noise(rng, n)
-    sos = butter(3, [140.0, 900.0], btype="bandpass", fs=RATE, output="sos")
-    b = sosfilt(sos, p).astype(np.float32)
-    env = np.maximum(np.sin(np.pi * np.arange(n, dtype=np.float64) / max(n - 1, 1)), 0.0).astype(np.float32) ** 1.4
-    b *= env
-    cur = float(np.sqrt(np.mean(b**2) + 1e-12))
-    return (b * (rms / cur)).astype(np.float32)
 
 
-def make_nasal_murmur(dur_s: float = 0.26, f0: float = 145.0, rms: float = 0.028) -> np.ndarray:
-    n = int(dur_s * RATE)
-    t = np.arange(n, dtype=np.float32) / RATE
-    sig = sum((1.0 / (k**1.4)) * np.sin(2.0 * math.pi * k * f0 * t) for k in range(1, 7))
-    sos = butter(2, [100.0, 500.0], btype="bandpass", fs=RATE, output="sos")
-    m = sosfilt(sos, sig).astype(np.float32)
-    env = np.sin(np.pi * np.arange(n, dtype=np.float32) / max(n - 1, 1))
-    m *= env
-    cur = float(np.sqrt(np.mean(m**2) + 1e-12))
-    return (m * (rms / cur)).astype(np.float32)
 
 
-def make_click(rng: np.random.Generator, dur_s: float = 0.015, peak: float = 0.06) -> np.ndarray:
-    n = int(dur_s * RATE)
-    t = np.arange(n, dtype=np.float32) / RATE
-    c = rng.standard_normal(n).astype(np.float32) * np.exp(-t / 0.003)
-    c *= peak / max(float(np.max(np.abs(c))), 1e-6)
-    return c
 
 
 def apply_snr_noise_dc(rng: np.random.Generator, x: np.ndarray, snr_db: float = 12.0, dc: float = 0.015) -> np.ndarray:

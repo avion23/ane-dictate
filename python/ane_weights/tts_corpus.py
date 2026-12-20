@@ -28,9 +28,10 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import numpy as np
-from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
+from scipy.signal import fftconvolve, resample_poly
 
 from ane_weights import asr_metrics
+from ane_weights.acoustics import make_breath, make_click, trim_edges
 from ane_weights.audio import installed_say_voices, pink_noise, read_wav_pcm16, synthesize_say, write_wav_f32
 from ane_weights.eval.quality import DICTATION_CLAUSES, PAUSE_SENTENCES
 from ane_weights.policy import default_cache_dir
@@ -579,15 +580,6 @@ def resample_to_16k(samples: np.ndarray, src_sr: int) -> np.ndarray:
 
 
 
-def trim_edges(x: np.ndarray, thresh: float = 0.005, pad_s: float = 0.08) -> np.ndarray:
-    """Trims leading and trailing silence beyond ``pad_s`` around active peaks."""
-    idx = np.where(np.abs(x) > thresh)[0]
-    if len(idx) == 0:
-        return x.copy()
-    pad = int(pad_s * RATE)
-    lo = max(0, int(idx[0]) - pad)
-    hi = min(len(x), int(idx[-1]) + pad)
-    return x[lo:hi].copy()
 
 
 
@@ -681,37 +673,10 @@ def apply_room_reverb(rng: np.random.Generator, x: np.ndarray, rt60_s: float = 0
     return np.clip(y, -0.98, 0.98).astype(np.float32)
 
 
-def make_breath(rng: np.random.Generator, dur_s: float = 0.24, rms: float = 0.032) -> np.ndarray:
-    """Synthesizes a 140-900 Hz bandpass-filtered inhalation burst."""
-    n = max(int(round(dur_s * RATE)), 16)
-    p = pink_noise(rng, n)
-    sos = butter(3, [140.0, 900.0], btype="bandpass", fs=RATE, output="sos")
-    b = sosfilt(sos, p).astype(np.float64)
-    env = np.maximum(np.sin(np.pi * np.arange(n, dtype=np.float64) / max(n - 1, 1)), 0.0) ** 1.4
-    b *= env
-    cur = float(np.sqrt(np.mean(b**2) + 1e-12))
-    return (b * (rms / cur)).astype(np.float32)
 
 
-def make_nasal_murmur(dur_s: float = 0.26, f0: float = 145.0, rms: float = 0.028) -> np.ndarray:
-    """Synthesizes a harmonic low-frequency nasal murmur non-speech disturbance."""
-    n = max(int(round(dur_s * RATE)), 16)
-    t = np.arange(n, dtype=np.float64) / RATE
-    sig = sum((1.0 / (k**1.4)) * np.sin(2.0 * math.pi * k * f0 * t) for k in range(1, 7))
-    sos = butter(2, [100.0, 500.0], btype="bandpass", fs=RATE, output="sos")
-    m = sosfilt(sos, sig)
-    m *= np.sin(np.pi * np.arange(n, dtype=np.float64) / max(n - 1, 1))
-    cur = float(np.sqrt(np.mean(m**2) + 1e-12))
-    return (m * (rms / cur)).astype(np.float32)
 
 
-def make_click(rng: np.random.Generator, dur_s: float = 0.015, peak: float = 0.06) -> np.ndarray:
-    """Synthesizes a brief decaying broadband mouth/microphone click transient."""
-    n = max(int(round(dur_s * RATE)), 8)
-    t = np.arange(n, dtype=np.float64) / RATE
-    c = rng.standard_normal(n) * np.exp(-t / 0.003)
-    c *= peak / max(float(np.max(np.abs(c))), 1e-6)
-    return c.astype(np.float32)
 
 
 def add_tail_silence_and_breath(

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ane_weights.cohere.model import apply_rope_1d, fold_depthwise_bn, rmsnorm, swiglu
+from ane_weights.cohere.model import _conv2d_3x3_s2_pad1, _silu_f64, apply_rope_1d, fold_depthwise_bn, rmsnorm, swiglu
 from ane_weights.cohere.spec import CohereConfig, PromptSpec, TranscriptMode
 from ane_weights.interp.protocol import ActivationPatch, DecoderSpec, SubblockCotangents
 from ane_weights.safetensors_io import (
@@ -47,9 +47,6 @@ def _is_control_token_str(piece: str) -> bool:
     )
 
 
-def _silu_f64(x: np.ndarray) -> np.ndarray:
-    x64 = np.asarray(x, dtype=np.float64)
-    return x64 / (1.0 + np.exp(-np.clip(x64, -60.0, 60.0)))
 
 
 def _sigmoid_f64(x: np.ndarray) -> np.ndarray:
@@ -183,46 +180,6 @@ def _cohere_mel_spectrogram(samples: np.ndarray, filterbank: np.ndarray, window:
     return norm_mel
 
 
-def _conv2d_3x3_s2_pad1(
-    x: np.ndarray,
-    weight: np.ndarray,
-    bias: np.ndarray,
-    *,
-    depthwise: bool,
-    out_dtype: np.dtype,
-) -> np.ndarray:
-    """2D 3x3 stride-2 pad-1 convolution on `[C_in, H, W]` matching `CohereSubsampling::run`."""
-    c_in, h, w_in = x.shape
-    h_out = (h + 1) // 2
-    w_out = (w_in + 1) // 2
-    need_h = 2 * (h_out - 1) + 3
-    need_w = 2 * (w_out - 1) + 3
-    pad_b = max(1, need_h - h - 1)
-    pad_r = max(1, need_w - w_in - 1)
-    xp = np.pad(np.asarray(x, dtype=np.float64), ((0, 0), (1, pad_b), (1, pad_r)), mode="constant")
-    w64 = np.asarray(weight, dtype=np.float64)
-    b64 = np.asarray(bias, dtype=np.float64)
-
-    if depthwise:
-        out = np.broadcast_to(b64[:, None, None], (c_in, h_out, w_out)).copy()
-        for kh in range(3):
-            hs = slice(kh, kh + 2 * h_out, 2)
-            for kw in range(3):
-                ws = slice(kw, kw + 2 * w_out, 2)
-                out += xp[:, hs, ws] * w64[:, 0, kh, kw][:, None, None]
-        return out.astype(out_dtype)
-
-    c_out = w64.shape[0]
-    patches = np.empty((c_in * 9, h_out * w_out), dtype=np.float64)
-    row = 0
-    for kh in range(3):
-        hs = slice(kh, kh + 2 * h_out, 2)
-        for kw in range(3):
-            ws = slice(kw, kw + 2 * w_out, 2)
-            patches[row : row + c_in] = xp[:, hs, ws].reshape(c_in, h_out * w_out)
-            row += c_in
-    w_mat = w64.transpose(0, 2, 3, 1).reshape(c_out, 9 * c_in)
-    return (w_mat @ patches + b64[:, None]).reshape(c_out, h_out, w_out).astype(out_dtype)
 
 
 class CohereTokenizer:

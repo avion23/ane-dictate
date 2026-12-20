@@ -1,8 +1,8 @@
-"""Offline custom vocabulary, hotword, and replacement rule learner for Parakeet ASR.
+"""Offline custom vocabulary, hotword, and replacement rule learner for Cohere Transcribe 2.0 ASR.
 
 Pure core extraction/merging logic paired with edge I/O (JSONL/TXT parsing, optional headless
 Claude or local Ollama extraction, and atomic JSON persistence) matching the exact schema of
-``src/asr/parakeet/hotwords.cpp`` (``load_vocab_config`` / ``JsonVocabParser``).
+``src/asr/cohere/cohere_vocab.cpp`` (``load_vocab_config``).
 """
 
 from __future__ import annotations
@@ -570,7 +570,7 @@ def _format_hotword_entry(phrase: str, boost: float | None, default_boost: float
 def merge_vocab_json(existing: dict[str, Any] | None, learned: dict[str, Any]) -> dict[str, Any]:
     """Merges ``learned`` hotwords & replacements onto ``existing`` vocab JSON without duplicates.
 
-    Output strictly matches ``src/asr/parakeet/hotwords.cpp`` ``load_vocab_config`` JSON schema:
+    Output strictly matches ``src/asr/cohere/cohere_vocab.cpp`` ``load_vocab_config`` JSON schema:
     ``{"boost": float, "hotwords": [...], "replacements": {...}}``.
     User-customized root/per-phrase boosts and existing replacements are preserved.
     """

@@ -1,4 +1,4 @@
-"""Canonical ANE hardware, precision, and Parakeet quantization policy invariants."""
+"""Canonical ANE hardware, precision, and Cohere Transcribe 2.0 quantization policy invariants."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ Q4_HYBRID_MACARON_SUFFIXES: frozenset[str] = frozenset({"ff1_up", "ff1_down", "f
 
 
 class Q4Policy(StrEnum):
-    """Which Parakeet linear ops stay Q8/FP16 vs. 4-bit LUT when exporting `--precision q4`."""
+    """Which Cohere Transcribe 2.0 linear ops stay Q8/FP16 vs. 4-bit LUT when exporting `--precision q4`."""
 
     LEGACY = "legacy"
     HYBRID = "hybrid"
@@ -104,7 +104,7 @@ def default_cache_dir() -> Path:
     return Path(os.environ.get("ANE_DICTATE_CACHE_DIR", Path.home() / ".cache/ane-dictate"))
 
 
-def default_model_dir(name: str = "parakeet") -> Path:
+def default_model_dir(name: str = "cohere") -> Path:
     """Default model asset directory under ~/Library/Application Support/ane-dictate/<name>."""
     if not name or "/" in name or "\\" in name or name in (".", ".."):
         raise ValueError(f"Model directory name must be a single path segment, got {name!r}")
@@ -112,7 +112,7 @@ def default_model_dir(name: str = "parakeet") -> Path:
 
 
 def conformer_bn_scale(gamma: np.ndarray, var: np.ndarray, eps: float = NORM_EPS) -> np.ndarray:
-    """Per-channel FP32 BatchNorm scale gamma / sqrt(var + eps), the arithmetic of load_ane (parakeet_ane.cpp).
+    """Per-channel FP32 BatchNorm scale gamma / sqrt(var + eps), the arithmetic of load_ane (cohere_ane.cpp).
 
     Singular at var + eps <= 0 (the square root leaves the reals) and unbounded as it approaches 0 from above,
     so non-finite inputs, var + eps <= 0 and a non-finite result all raise instead of propagating NaN/Inf.

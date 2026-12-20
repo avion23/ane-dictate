@@ -2421,3 +2421,19 @@ def test_matrix8_zero_materialization_vitality_and_l1_bitset_q4_lut_packer() -> 
     nan_w[0, 0] = np.float16(np.nan)
     with pytest.raises(ValueError, match="NaN"):
         exporter._pack_q4_lut_tensor(nan_w, group_size=32, n_centroids=16)
+
+
+def test_audit_and_quant_pack_import_without_torch_or_coremltools() -> None:
+    """Slim seams `cohere.audit` and `cohere.quant_pack` import cleanly with zero heavy ML deps."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "import ane_weights.cohere.audit as a; "
+        "import ane_weights.cohere.quant_pack as q; "
+        "assert 'torch' not in sys.modules and 'coremltools' not in sys.modules; "
+        "assert callable(a.verify_cohere_bundle) and callable(q.quantize_matrix4_b64)"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, f"stderr={res.stderr}"

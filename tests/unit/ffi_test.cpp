@@ -2050,6 +2050,14 @@ int main() {
 
     test_ffi_stream_dropped_samples_propagation();
     test_ffi_concurrent_push_boundary_fence_stress();
+    {
+        dictate_hpf_c hpf{};
+        dictate_hpf_reset(&hpf);
+        std::vector<float> dc(1600, 0.5f);
+        const float rms = dictate_hpf_process_block(&hpf, dc.data(), dc.size());
+        check(std::isfinite(rms) && std::fabs(dc.back()) < 0.05f,
+              "ffi_primitives dictate_hpf_process_block attenuates steady DC below 0.05");
+    }
     if (failures == 0)
         std::puts("ffi_test: all checks passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

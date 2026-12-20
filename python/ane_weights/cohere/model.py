@@ -101,3 +101,50 @@ def dilated_word_boundary_logits(
     fused = np.maximum(0.0, upsampled[:t_mel] + mel_conv)
     logits = fused @ np.asarray(out_w[:, :, 0], dtype=np.float64).T + np.asarray(out_b, dtype=np.float64)
     return logits.astype(np.float32)
+
+
+def _silu_f64(x: np.ndarray) -> np.ndarray:
+    x64 = np.asarray(x, dtype=np.float64)
+    return x64 / (1.0 + np.exp(-np.clip(x64, -60.0, 60.0)))
+
+
+def _conv2d_3x3_s2_pad1(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray,
+    *,
+    depthwise: bool = False,
+    out_dtype: np.dtype | type[np.floating] = np.float32,
+) -> np.ndarray:
+    """2D 3x3 stride-2 pad-1 convolution on `[C_in, H, W]` matching `CohereSubsampling::run`."""
+    c_in, h, w_in = x.shape
+    h_out = (h + 1) // 2
+    w_out = (w_in + 1) // 2
+    need_h = 2 * (h_out - 1) + 3
+    need_w = 2 * (w_out - 1) + 3
+    pad_b = max(1, need_h - h - 1)
+    pad_r = max(1, need_w - w_in - 1)
+    xp = np.pad(np.asarray(x, dtype=np.float64), ((0, 0), (1, pad_b), (1, pad_r)), mode="constant")
+    w64 = np.asarray(weight, dtype=np.float64)
+    b64 = np.asarray(bias, dtype=np.float64)
+
+    if depthwise:
+        out = np.broadcast_to(b64[:, None, None], (c_in, h_out, w_out)).copy()
+        for kh in range(3):
+            hs = slice(kh, kh + 2 * h_out, 2)
+            for kw in range(3):
+                ws = slice(kw, kw + 2 * w_out, 2)
+                out += xp[:, hs, ws] * w64[:, 0, kh, kw][:, None, None]
+        return out.astype(out_dtype)
+
+    c_out = w64.shape[0]
+    patches = np.empty((c_in * 9, h_out * w_out), dtype=np.float64)
+    row = 0
+    for kh in range(3):
+        hs = slice(kh, kh + 2 * h_out, 2)
+        for kw in range(3):
+            ws = slice(kw, kw + 2 * w_out, 2)
+            patches[row : row + c_in] = xp[:, hs, ws].reshape(c_in, h_out * w_out)
+            row += c_in
+    w_mat = w64.transpose(0, 2, 3, 1).reshape(c_out, 9 * c_in)
+    return (w_mat @ patches + b64[:, None]).reshape(c_out, h_out, w_out).astype(out_dtype)

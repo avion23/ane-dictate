@@ -1,4 +1,5 @@
 #pragma once
+#include "asr/coreml_types.hpp"
 #include "core/stream.hpp"
 #include "core/types.hpp"
 
@@ -180,6 +181,17 @@ struct Seam {
 // pieces were merged.
 bool stitch_piece(Seam &seam, std::vector<Word> &words, size_t piece_end, bool overlaps_next, bool has_model_timestamps = true);
 
+struct BundleInfo;
+
 // Throws if the backend is unknown or `model_dir` does not hold a valid CoreML bundle.
 std::unique_ptr<Transcriber> make_transcriber(Backend backend, const std::string &model_dir, Precision precision);
+
+// Slim backend-agnostic CoreML facade for the C99 FFI layer (prevents FFI from including backend internals).
+std::unique_ptr<Transcriber> make_coreml_transcriber(const std::string &model_dir, Precision precision,
+                                                     CoreMLBuckets buckets = default_coreml_buckets,
+                                                     const BundleInfo *bundle_info = nullptr);
+CoreMLPlanStats inspect_coreml_plan(const std::string &model_dir, Precision precision,
+                                    const std::string &bucket = "encoder_t112");
+double prewarm_coreml_e5_cache(const std::string &model_dir, Precision precision);
+void sync_coreml_e5_cache_vault();
 } // namespace dictate
