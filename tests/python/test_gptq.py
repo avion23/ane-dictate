@@ -13,6 +13,7 @@ from scipy.io import wavfile
 
 from ane_weights.audio import write_wav_f32
 from ane_weights.gptq import (
+    GptqSweepCache,
     centered_covariance,
     cholesky_hessian_inv_upper,
     gptq_bias_correction,
@@ -385,14 +386,22 @@ def test_greedy_d2_constant_plateau_preserves_monotonic_bins() -> None:
 
 
 def test_oas_direct_covariance_avoids_sink_cancellation_and_unified_block_default() -> None:
+    import importlib.util
     import inspect
 
     from ane_weights.cohere.healing import solve_block_gptq_w4, solve_moment_gptq_w4
     from ane_weights.gptq import oas_uncentered_moment
 
+    exp_script = Path(__file__).resolve().parents[2] / "export" / "cohere_coreml.py"
+    exp_spec = importlib.util.spec_from_file_location("cohere_coreml_block_default_test", exp_script)
+    assert exp_spec is not None and exp_spec.loader is not None
+    exp_mod = importlib.util.module_from_spec(exp_spec)
+    exp_spec.loader.exec_module(exp_mod)
+
     assert inspect.signature(gptq_quantize_matrix).parameters["blocksize"].default == 64
     assert inspect.signature(solve_moment_gptq_w4).parameters["block_cols"].default == 64
     assert inspect.signature(solve_block_gptq_w4).parameters["block_cols"].default == 64
+    assert inspect.signature(exp_mod.run_sequential_cohere_gptq_w4).parameters["block_cols"].default == 64
 
     # mu_0 = 1e6 -> mu_0^2 = 1e12, while true variance is 1.0 (subtractive S - mu*mu^T loses ~40 bits of precision).
     d = 16
@@ -478,3 +487,73 @@ def test_searchsorted_2d_left_branchless_matches_numpy_exact() -> None:
     assert cents.shape == (3, 16)
     assert np.all(np.isfinite(cents))
     assert np.all(cents[:, 1:] >= cents[:, :-1])
+
+
+def test_gptq_sweep_cache_reuses_c_mat_and_r_scaled_bit_identically_across_grid() -> None:
+    """GptqSweepCache reuses `c_mat` across (blocksize, damp_frac) and `r_scaled` across blocksize sweeps."""
+    rng = np.random.default_rng(20261219)
+    out_c, in_c = 128, 192
+    w = rng.normal(0.0, 0.18, size=(out_c, in_c)).astype(np.float32)
+    latent = rng.normal(size=(256, 16))
+    basis = rng.normal(size=(16, in_c)) * np.geomspace(0.4, 25.0, in_c)[None, :]
+    x = latent @ basis + 0.04 * rng.normal(size=(256, in_c))
+    h = (2.0 / float(x.shape[0])) * (x.T @ x)
+    rw = rng.uniform(0.5, 2.5, size=(out_c,))
+
+    cache = GptqSweepCache(max_entries=8)
+    blocksizes = (32, 64, 128)
+    damps = (1e-4, 1e-3, 1e-2)
+    for damp in damps:
+        for bs in blocksizes:
+            q_cached = gptq_quantize_matrix(
+                w,
+                h,
+                "q4",
+                damp_frac=damp,
+                blocksize=bs,
+                group_size=32,
+                row_weights=rw,
+                balanced_lut=True,
+                sweep_cache=cache,
+            )
+            q_uncached = gptq_quantize_matrix(
+                w,
+                h,
+                "q4",
+                damp_frac=damp,
+                blocksize=bs,
+                group_size=32,
+                row_weights=rw,
+                balanced_lut=True,
+            )
+            np.testing.assert_array_equal(q_cached, q_uncached)
+
+    # 9 sweep calls: c_mat computed once (1 miss, 8 hits); r_scaled & w_h once per damp (3 misses, 6 hits).
+    assert cache.stats() == {
+        "lut_hits": 8,
+        "lut_misses": 1,
+        "chol_hits": 6,
+        "chol_misses": 3,
+        "eval_hits": 6,
+        "eval_misses": 3,
+    }
+
+    # In-place mutation of W or H never suffers stale-pointer false hits.
+    w_mut = w.copy()
+    _ = gptq_quantize_matrix(w_mut, h, "q4", damp_frac=1e-3, blocksize=64, sweep_cache=cache)
+    prev_lut_misses = cache.lut_misses
+    w_mut[0, 0] += np.float32(0.5)
+    q_mut_cached = gptq_quantize_matrix(w_mut, h, "q4", damp_frac=1e-3, blocksize=64, sweep_cache=cache)
+    q_mut_uncached = gptq_quantize_matrix(w_mut, h, "q4", damp_frac=1e-3, blocksize=64)
+    assert cache.lut_misses == prev_lut_misses + 1
+    np.testing.assert_array_equal(q_mut_cached, q_mut_uncached)
+
+    # Bounded FIFO eviction and clear() behave deterministically.
+    tiny_cache = GptqSweepCache(max_entries=1)
+    for damp in (1e-4, 1e-2):
+        _ = gptq_quantize_matrix(w, h, "q4", damp_frac=damp, blocksize=64, sweep_cache=tiny_cache)
+    assert len(tiny_cache._chol_cache) == 1
+    tiny_cache.clear()
+    assert tiny_cache.stats()["lut_hits"] == 0 and len(tiny_cache._lut_cache) == 0
+    with pytest.raises(ValueError, match="max_entries"):
+        GptqSweepCache(max_entries=0)

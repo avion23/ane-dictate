@@ -1064,7 +1064,7 @@ def run_sequential_cohere_gptq_w4(
     q4_plan: Mapping[str, tuple[PrecisionTier, str]],
     fp8_scales: Mapping[str, float] | None = None,
     damp_rel: float = 1e-2,
-    block_cols: int = 128,
+    block_cols: int = 64,
     group_rows: int = 32,
     n_centroids: int = 16,
     actorder: bool = True,
