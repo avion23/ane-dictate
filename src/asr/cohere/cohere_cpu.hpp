@@ -597,6 +597,7 @@ class CohereDecoder {
         std::vector<double> dp;          // [words * f_cap]
         std::vector<int> back;           // [words * f_cap]
         std::vector<int> onset_f;        // [words]
+        std::vector<float> frame_attn;   // [valid_t] max L2 cross-attention mass across lexical steps
         std::vector<float> l0_prompt_x;     // [6 * dec_hidden] cached post-L0 self-attn 6-token prompt residual
         std::vector<float16_t> l0_prompt_k; // [kv_heads][6][head_dim] cached post-RoPE L0 prompt self-attn K (FP16)
         std::vector<float16_t> l0_prompt_v; // [kv_heads][6][head_dim] cached L0 prompt self-attn V (FP16)
@@ -718,8 +719,8 @@ class CohereBackend : public Transcriber {
     std::vector<Word> decode_encoded_piece(const float *enc_out, int valid_t, size_t n_samples, Language language,
                                            const int *draft_ids = nullptr, size_t draft_count = 0,
                                            size_t active_samples = 0, uint64_t enc_epoch = 0);
-    static bool might_need_speech_coverage_recovery(const std::vector<Word> &words, size_t eff_n) noexcept;
-    bool recover_uncovered_speech(const float *samples, size_t n, size_t eff_n, Language language,
+    bool has_uncovered_voiced_hole(const float *samples, size_t eff_n, int valid_t) const noexcept;
+    bool recover_uncovered_speech(const float *samples, size_t n, size_t eff_n, int valid_t, Language language,
                                   std::vector<Word> &words);
 
     // Encodes samples[0..n) -> row-major [valid_t][enc_hidden] owned by subclass; returns valid_t (0 if too short).

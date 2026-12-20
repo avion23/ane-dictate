@@ -130,23 +130,6 @@ constexpr bool hyphen_compound_subsumes(std::string_view whole, std::string_view
     return sw[sep] == '-' && detail::eq_utf8_ci(sw.substr(sep + 1), sp) && has_lexical_content(sw.substr(0, sep));
 }
 
-constexpr bool intervals_compete(size_t a_start, size_t a_end, size_t b_start, size_t b_end) noexcept {
-    if (a_start >= b_end || b_start >= a_end)
-        return false;
-    const size_t lo_i = std::max(a_start, b_start);
-    const size_t hi_i = std::min(a_end, b_end);
-    const size_t inter = hi_i > lo_i ? hi_i - lo_i : 0;
-    if (inter == 0)
-        return false;
-    const size_t lo_u = std::min(a_start, b_start);
-    const size_t hi_u = std::max(a_end, b_end);
-    const size_t uni = hi_u > lo_u ? hi_u - lo_u : 1;
-    const size_t dur_a = a_end > a_start ? a_end - a_start : 0;
-    const size_t dur_b = b_end > b_start ? b_end - b_start : 0;
-    return (inter * 4 >= uni) ||
-           (b_start >= a_start && inter * 2 >= std::min(dur_a, dur_b) && dur_b <= 3 * std::max<size_t>(dur_a, 1));
-}
-
 bool competing_overlap(const Word &a, const Word &b) noexcept {
     return intervals_compete(a.start_sample, a.end_sample, b.start_sample, b.end_sample);
 }
@@ -163,9 +146,6 @@ static_assert([]() constexpr {
     return spans_correspond(100, 300, 120, 320, 200, 100, d) && d == 20 &&
            !spans_correspond(300, 400, 100, 200, 250, 500, d);
 }());
-static_assert(intervals_compete(100, 500, 200, 600) && intervals_compete(0, 1000, 0, 100) &&
-              !intervals_compete(100, 200, 200, 300) && !intervals_compete(0, 100, 0, 1000) &&
-              !intervals_compete(0, 1000, 950, 1950));
 static_assert(hyphen_compound_subsumes("Jong-Un.", "Jong", true) &&
               hyphen_compound_subsumes("Jong-Un.", "un.", false) &&
               !hyphen_compound_subsumes("Jong-Un.", "Jon", true));

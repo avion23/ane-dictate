@@ -111,7 +111,7 @@ Match locate(const Words &prefix, const Transcript &words, const std::vector<siz
                         if (!time_ok && check_starts && idx < prefix_starts->size()) {
                             const size_t cs = (*prefix_starts)[idx];
                             const size_t ws = words.start(widx);
-                            if ((cs > 0 && ws > 0) || (idx == 0 && widx == 0)) {
+                            if (ws < ce && we > cs && ((cs > 0 && ws > 0) || (idx == 0 && widx == 0))) {
                                 const size_t start_diff = ws >= cs ? ws - cs : cs - ws;
                                 time_ok = start_diff <= anchor_time_slack;
                             }
@@ -279,7 +279,7 @@ template <class Transcript> std::optional<size_t> resume_point(const Agreement &
         const size_t last_start = state.committed_starts.empty() ? 0 : state.committed_starts.back();
         const size_t ws = words.start(out);
         const size_t we = words.end(out);
-        if (ws >= last_start && ws <= frontier + anchor_time_slack && (ws + we) / 2 <= frontier + frontier_slack)
+        if (intervals_compete(last_start, frontier, ws, we))
             ++out;
     }
     return out;
@@ -1475,21 +1475,27 @@ std::string LiveStream::apply_words_impl(const float *window, size_t window_len,
             std::max(agreement_.typed_end, agreement_.committed_ends.empty() ? size_t(0) : agreement_.committed_ends.back());
         const bool has_tail_speech = !agreement_.committed.empty() && window_len > frontier + stream_rate * 3 / 2 &&
                                      !is_silent(window + frontier, window_len - frontier);
-        // Code-switch prefix-drop guard: when the decode dropped the committed prefix and starts after frontier while
-        // active speech continues beyond frontier, trim behind frontier immediately so the next tick decodes L2 cleanly.
+        // Code-switch prefix-drop guard: when two consecutive active ticks drop the committed prefix and start after
+        // frontier while active speech continues beyond frontier, trim behind frontier so the next tick decodes L2 cleanly.
         if (has_tail_speech && !timed.empty() && timed.front().start_sample > frontier) {
-            const size_t lo = std::min(frontier, window_len);
-            const size_t hi = std::clamp(timed.front().start_sample, lo, window_len);
-            const size_t cut = quietest_point(window, std::max(lo, hi - std::min(hi, pre_roll)), hi);
-            clear_words(agreement_);
-            last_words_.clear();
-            decidedness_ = 1.f;
-            punct_pass_attempted_ = false;
-            unaligned_ticks_ = 0;
-            stalled_tail_ticks_ = 0;
-            offset_ += cut;
-            seen_len_ = window_len - cut;
-            last_eval_end_ = offset_;
+            if (++unaligned_ticks_ >= 2) {
+                const size_t lo = std::min(frontier, window_len);
+                const size_t hi = std::clamp(timed.front().start_sample, lo, window_len);
+                const size_t cut = quietest_point(window, std::max(lo, hi - std::min(hi, pre_roll)), hi);
+                clear_words(agreement_);
+                last_words_.clear();
+                decidedness_ = 1.f;
+                punct_pass_attempted_ = false;
+                unaligned_ticks_ = 0;
+                stalled_tail_ticks_ = 0;
+                offset_ += cut;
+                seen_len_ = window_len - cut;
+                last_eval_end_ = offset_;
+                if (out_repaired)
+                    *out_repaired = std::move(timed);
+                return {};
+            }
+            trim_if_needed(window, window_len);
             if (out_repaired)
                 *out_repaired = std::move(timed);
             return {};
@@ -1602,9 +1608,7 @@ bool LiveStream::recover_anchor(const float *window, size_t window_len, const st
             const size_t ws = timed[covered].start_sample;
             const size_t we = timed[covered].end_sample;
             const bool adj_dup = ws < frontier && covered + 1 < timed.size() && we == timed[covered + 1].start_sample;
-            const bool overlap_dup =
-                ws >= last_start && ws <= frontier + anchor_time_slack && (ws + we) / 2 <= frontier + frontier_slack;
-            if (adj_dup || overlap_dup)
+            if (adj_dup || intervals_compete(last_start, frontier, ws, we))
                 ++covered;
         }
     } else

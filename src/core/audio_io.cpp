@@ -367,6 +367,76 @@ SpeechSpan find_speech_span(const float *samples, size_t n) noexcept {
     return span;
 }
 
+void fill_voiced_frames(const float *samples, size_t n, size_t frame_samples, uint8_t *out_voiced,
+                        size_t n_frames) noexcept {
+    if (!out_voiced || n_frames == 0)
+        return;
+    std::memset(out_voiced, 0, n_frames);
+    constexpr size_t cell = audio::sample_rate / 100; // 10 ms (160 samples)
+    constexpr double min_cell_rms = audio::speech_gate_rms;
+    constexpr double min_cell_sq = min_cell_rms * min_cell_rms * double(cell);
+    constexpr double min_diff_ratio = 0.035 * 0.035;
+    if (!samples || frame_samples == 0 || n < 2 * cell)
+        return;
+    const size_t n_cells = n / cell;
+    double prev_sum = 0.0, prev_sq = 0.0, prev_diff = 0.0;
+    float prev_last = samples[0];
+    bool prev_loud = false;
+    uint32_t mask = 0;
+    int active_run = 0;
+    bool any_voiced = false;
+    double rms_mean = 0.0;
+    double rms_m2 = 0.0;
+    size_t rms_cnt = 0;
+    for (size_t c = 0; c < n_cells; ++c) {
+        const float *p = samples + c * cell;
+        double sum = 0.0, sq = 0.0, diff = 0.0;
+        float last = (c == 0) ? p[0] : prev_last;
+        for (size_t i = 0; i < cell; ++i) {
+            const float x = p[i];
+            sum += double(x);
+            sq += double(x) * double(x);
+            const double d = double(x) - double(last);
+            diff += d * d;
+            last = x;
+        }
+        const double var = sq - (sum * sum) / double(cell);
+        const bool loud = var >= min_cell_sq;
+        const double cell_rms = std::sqrt(std::max(0.0, var / double(cell)));
+        ++rms_cnt;
+        const double delta = cell_rms - rms_mean;
+        rms_mean += delta / double(rms_cnt);
+        rms_m2 += delta * (cell_rms - rms_mean);
+        if (c > 0) {
+            const double f_sum = prev_sum + sum;
+            const double f_sq = prev_sq + sq;
+            const double f_var = f_sq - (f_sum * f_sum) / double(2 * cell);
+            const double f_diff = prev_diff + diff;
+            const bool active = prev_loud && loud && f_var > 0.0 && f_diff >= min_diff_ratio * f_var;
+            active_run -= int((mask >> 5) & 1u);
+            mask = ((mask << 1) & 0x3Fu) | (active ? 1u : 0u);
+            active_run += active ? 1 : 0;
+            if (active_run >= 3) {
+                const size_t f_lo = ((c >= 6 ? c - 6 : 0) * cell) / frame_samples;
+                const size_t f_hi = std::min(n_frames, ((c + 1) * cell + frame_samples - 1) / frame_samples);
+                for (size_t f = f_lo; f < f_hi; ++f)
+                    out_voiced[f] = 1;
+                any_voiced = true;
+            }
+        }
+        prev_sum = sum;
+        prev_sq = sq;
+        prev_diff = diff;
+        prev_loud = loud;
+        prev_last = last;
+    }
+    if (any_voiced && rms_cnt >= 10) {
+        const double rms_var = std::max(0.0, rms_m2 / double(rms_cnt));
+        if (rms_mean <= 0.0 || std::sqrt(rms_var) < 0.12 * rms_mean)
+            std::memset(out_voiced, 0, n_frames);
+    }
+}
+
 namespace {
 struct Ambient {
     double rms;  // AC RMS

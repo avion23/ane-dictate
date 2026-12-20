@@ -1197,6 +1197,7 @@ template <typename ScratchT, typename Fn> inline void visit_decoder_scratch(Scra
     fn(sc.dp);
     fn(sc.back);
     fn(sc.onset_f);
+    fn(sc.frame_attn);
     fn(sc.l0_prompt_x);
     fn(sc.l0_prompt_k);
     fn(sc.l0_prompt_v);
@@ -1341,6 +1342,7 @@ struct DecodeSession {
         dsp::reset_buf(sc.attn_cat, size_t(pf_cap) * size_t(std::max(d_dec, cq_dim)));
         dsp::reset_buf(sc.pf_gu, size_t(pf_cap) * work_stride);
         dsp::reset_buf(sc.token_attn, size_t(max_gen) * size_t(valid_t));
+        sc.frame_attn.assign(size_t(valid_t), 0.f);
 
         sc.history.clear();
         sc.history.reserve(size_t(max_pos));
@@ -1675,9 +1677,8 @@ struct DecodeSession {
     }
 
     // Guard against degenerate periodic repetition loops (periods 1..8) within generated tokens.
-    // Clean mode trims at 4x (p<=4) / 3x (p>4), and also trims 2x acoustic stutters (p=1..4) when the second
-    // repetition's mean L2 cross-attention centroid fails to advance (> 0.0 encoder frames); verbatim mode
-    // preserves intentional repetitions up to an emergency 6x cap.
+    // Clean mode trims runaway loops at 4x (p<=4) / 3x (p>4) when mean L2 cross-attention centroid fails to
+    // advance; genuine 2x word repeats (e.g. "had had", "that that") are preserved. Verbatim mode caps at 6x.
     bool trim_repetition_loop() {
         const size_t g_sz = sc.gen_ids.size();
         const auto step_centroid = [&](size_t step_idx) noexcept -> double {
@@ -1712,27 +1713,6 @@ struct DecodeSession {
                 sc.gen_margins.resize(trimmed);
                 sc.history.resize(size_t(prompt_len) + trimmed);
                 return true;
-            }
-        }
-        if (clean_mode) {
-            for (size_t p = 1; p <= 4; ++p) {
-                if (g_sz < 2u * p)
-                    continue;
-                bool match = true;
-                for (size_t off = 0; off < p; ++off) {
-                    if (sc.gen_ids[g_sz - 1 - off] != sc.gen_ids[g_sz - 1 - p - off]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match && period_mean_centroid(g_sz, p) <= period_mean_centroid(g_sz - p, p)) {
-                    const size_t trimmed = g_sz - p;
-                    sc.gen_ids.resize(trimmed);
-                    sc.gen_probs.resize(trimmed);
-                    sc.gen_margins.resize(trimmed);
-                    sc.history.resize(size_t(prompt_len) + trimmed);
-                    return true;
-                }
             }
         }
         return false;
@@ -2176,6 +2156,41 @@ struct DecodeSession {
         sc.onset_f[w_cnt - 1] = best_last_f;
         for (size_t wi = w_cnt - 1; wi > 0; --wi)
             sc.onset_f[wi - 1] = sc.back[wi * size_t(f_cap) + size_t(sc.onset_f[wi])];
+
+        // Re-anchor word 0 off frame-0 softmax sink when attention has a clear isolated peak at f >= 2.
+        if (sc.onset_f[0] == 0 && f_cap >= 4) {
+            const int hi_f = w_cnt > 1 ? std::max(1, sc.onset_f[1]) : (f_cap - 1);
+            int peak_f = 1;
+            float peak_a = onset_at(0, 1);
+            for (int f = 2; f <= hi_f && f < f_cap; ++f) {
+                const float a = onset_at(0, f);
+                if (a > peak_a) {
+                    peak_a = a;
+                    peak_f = f;
+                }
+            }
+            if (peak_f >= 2 && peak_a >= 0.05f) {
+                float gap_max = 0.f;
+                for (int f = 1; f < peak_f; ++f)
+                    gap_max = std::max(gap_max, onset_at(0, f));
+                if (gap_max < 0.02f && gap_max < 0.25f * peak_a)
+                    sc.onset_f[0] = peak_f;
+            }
+        }
+
+        // Accumulate per-encoder-frame max L2 cross-attention coverage across all lexical generated steps.
+        sc.frame_attn.assign(size_t(valid_t), 0.f);
+        for (size_t step = 0; step < sc.gen_ids.size(); ++step) {
+            const int gid = sc.gen_ids[step];
+            if (gid < 0 || gid >= n_vocab || dec.vocab.is_special[size_t(gid)])
+                continue;
+            const std::string_view bytes = dec.vocab.decoded_bytes[size_t(gid)];
+            if (is_punct_only_slice(bytes))
+                continue;
+            const float *attn = sc.token_attn.data() + step * size_t(valid_t);
+            for (int t = 0; t < valid_t; ++t)
+                sc.frame_attn[size_t(t)] = std::max(sc.frame_attn[size_t(t)], attn[t]);
+        }
 
         std::vector<Word> words;
         words.reserve(w_cnt);
@@ -3629,166 +3644,240 @@ std::vector<Word> CohereBackend::decode_encoded_piece(const float *enc_out, int 
     return words;
 }
 
-bool CohereBackend::might_need_speech_coverage_recovery(const std::vector<Word> &words, size_t eff_n) noexcept {
-    if (words.empty() || eff_n < size_t(audio::sample_rate))
-        return false;
-    constexpr size_t kTailGap = size_t(audio::sample_rate) * 65 / 100;           // 0.65 s
-    constexpr size_t kHeadGap = size_t(audio::sample_rate) * 85 / 100;           // 0.85 s
-    constexpr size_t kStretchedWordDur = size_t(audio::sample_rate) * 155 / 100; // 1.55 s
-    const size_t last_end = words.back().end_sample;
-    if (last_end > 0 && last_end < eff_n && eff_n > last_end + kTailGap)
-        return true;
-    if (words.front().end_sample > 0 && words.front().start_sample > kHeadGap)
-        return true;
-    if (eff_n >= size_t(audio::sample_rate) * 3) {
-        for (size_t wi = 0; wi < words.size() && wi < 3; ++wi) {
-            if (words[wi].end_sample > words[wi].start_sample + kStretchedWordDur)
-                return true;
+namespace {
+struct VoicedHole {
+    int t_lo = 0;
+    int t_hi = 0;
+    bool is_head = false;
+    bool is_tail = false;
+};
+
+constexpr float kHoleRobustAttnThreshold = 0.035f;
+constexpr float kSolidAttnThreshold = 0.05f;
+constexpr int kMinHoleFrames = 9;    // >= 0.72 s raw low-attention run
+constexpr int kMinVoicedSpan = 7;    // >= 0.56 s trimmed voiced span
+constexpr int kMinVoicedFrames = 5;  // >= 0.40 s active voiced frames
+
+size_t collect_uncovered_voiced_holes(const float *samples, size_t eff_n, int valid_t,
+                                      const std::vector<float> &frame_attn, std::array<VoicedHole, 4> &out_holes) {
+    if (!samples || valid_t < kMinHoleFrames + 2 || eff_n < size_t(audio::sample_rate) ||
+        frame_attn.size() != size_t(valid_t)) {
+        return 0;
+    }
+    std::array<uint8_t, bucket_large> stack_voiced{};
+    std::vector<uint8_t> heap_voiced;
+    uint8_t *voiced = stack_voiced.data();
+    std::array<float, bucket_large> stack_robust{};
+    std::vector<float> heap_robust;
+    float *robust_attn = stack_robust.data();
+    if (size_t(valid_t) > stack_voiced.size()) {
+        heap_voiced.resize(size_t(valid_t), 0);
+        voiced = heap_voiced.data();
+        heap_robust.resize(size_t(valid_t), 0.f);
+        robust_attn = heap_robust.data();
+    }
+    fill_voiced_frames(samples, eff_n, frame_samples, voiced, size_t(valid_t));
+
+    // 7-frame trimmed-mean coverage over interior frames [1, valid_t - 1), dropping the single peak element so
+    // isolated 1-frame attention spikes (e.g. BOS bleed or stray consonant peak) never shatter a missed clause.
+    const int t_start = 1;
+    const int t_end = valid_t - 1;
+    for (int t = t_start; t < t_end; ++t) {
+        const int w_lo = std::max(t_start, t - 3);
+        const int w_hi = std::min(t_end - 1, t + 3);
+        float sum = 0.f;
+        float max_v = 0.f;
+        int cnt = 0;
+        for (int w = w_lo; w <= w_hi; ++w) {
+            const float v = frame_attn[size_t(w)];
+            sum += v;
+            if (v > max_v)
+                max_v = v;
+            ++cnt;
+        }
+        robust_attn[size_t(t)] = cnt > 1 ? ((sum - max_v) / float(cnt - 1)) : sum;
+    }
+
+    std::vector<VoicedHole> all;
+    int run_lo = -1;
+    for (int t = t_start; t <= t_end; ++t) {
+        const bool low = (t < t_end) && robust_attn[size_t(t)] < kHoleRobustAttnThreshold;
+        if (low) {
+            if (run_lo < 0)
+                run_lo = t;
+        } else if (run_lo >= 0) {
+            const int run_hi = t;
+            if (run_hi - run_lo >= kMinHoleFrames) {
+                int v_lo = -1;
+                int v_hi = -1;
+                int v_cnt = 0;
+                for (int k = run_lo; k < run_hi; ++k) {
+                    if (voiced[size_t(k)] != 0) {
+                        if (v_lo < 0)
+                            v_lo = k;
+                        v_hi = k + 1;
+                        ++v_cnt;
+                    }
+                }
+                if (v_cnt >= kMinVoicedFrames && v_hi - v_lo >= kMinVoicedSpan) {
+                    bool solid_before = false;
+                    for (int k = t_start; k < v_lo; ++k) {
+                        if (robust_attn[size_t(k)] >= kSolidAttnThreshold) {
+                            solid_before = true;
+                            break;
+                        }
+                    }
+                    bool solid_after = false;
+                    for (int k = v_hi; k < t_end; ++k) {
+                        if (robust_attn[size_t(k)] >= kSolidAttnThreshold) {
+                            solid_after = true;
+                            break;
+                        }
+                    }
+                    const bool is_head = !solid_before;
+                    const bool is_tail = !solid_after;
+                    all.push_back(VoicedHole{is_head ? 0 : v_lo, is_tail ? valid_t : v_hi, is_head, is_tail});
+                }
+            }
+            run_lo = -1;
         }
     }
-    return false;
+    if (all.empty())
+        return 0;
+    std::sort(all.begin(), all.end(),
+              [](VoicedHole a, VoicedHole b) { return (a.t_hi - a.t_lo) > (b.t_hi - b.t_lo); });
+    const size_t keep = std::min<size_t>(std::min<size_t>(all.size(), 2u), out_holes.size());
+    for (size_t i = 0; i < keep; ++i)
+        out_holes[i] = all[i];
+    std::sort(out_holes.begin(), out_holes.begin() + std::ptrdiff_t(keep),
+              [](VoicedHole a, VoicedHole b) { return a.t_lo < b.t_lo; });
+    return keep;
 }
 
-bool CohereBackend::recover_uncovered_speech(const float *samples, size_t n, size_t eff_n, Language language,
-                                             std::vector<Word> &words) {
-    if (!samples || words.empty() || !might_need_speech_coverage_recovery(words, eff_n))
-        return false;
+void splice_hole_words(std::vector<Word> &words, std::vector<Word> &&hole_words, size_t slice_start,
+                       size_t slice_end, bool is_head, bool is_tail) {
+    if (hole_words.empty())
+        return;
+    for (Word &w : hole_words) {
+        if (w.end_sample > 0) {
+            w.start_sample += slice_start;
+            w.end_sample += slice_start;
+        }
+    }
+    if (words.empty()) {
+        words = std::move(hole_words);
+        return;
+    }
 
-    const SpeechSpan span = find_speech_span(samples, eff_n);
-    if (!span.found)
+    if (is_head && !is_tail) {
+        if (same_word(hole_words.back().text, words.front().text))
+            hole_words.pop_back();
+        if (hole_words.empty())
+            return;
+        for (Word &w : words) {
+            if (w.start_sample < slice_end) {
+                w.start_sample = slice_end;
+                if (w.end_sample < w.start_sample)
+                    w.end_sample = w.start_sample;
+            } else {
+                break;
+            }
+        }
+        hole_words.reserve(hole_words.size() + words.size());
+        for (Word &w : words)
+            hole_words.push_back(std::move(w));
+        words = std::move(hole_words);
+        return;
+    }
+
+    if (is_tail && !is_head) {
+        size_t start_idx = 0;
+        if (same_word(words.back().text, hole_words.front().text))
+            start_idx = 1;
+        words.reserve(words.size() + (hole_words.size() - start_idx));
+        for (size_t i = start_idx; i < hole_words.size(); ++i)
+            words.push_back(std::move(hole_words[i]));
+        return;
+    }
+
+    if (is_head && is_tail) {
+        if (hole_words.size() > words.size())
+            words = std::move(hole_words);
+        return;
+    }
+
+    // Interior hole: never discard existing words whose midpoint lies outside [slice_start, slice_end].
+    size_t insert_at = 0;
+    while (insert_at < words.size() && (words[insert_at].start_sample + words[insert_at].end_sample) / 2 <= slice_start)
+        ++insert_at;
+    size_t keep_after = insert_at;
+    while (keep_after < words.size() && (words[keep_after].start_sample + words[keep_after].end_sample) / 2 < slice_end)
+        ++keep_after;
+    size_t start_idx = 0;
+    if (insert_at > 0 && same_word(words[insert_at - 1].text, hole_words.front().text))
+        start_idx = 1;
+    size_t end_idx = hole_words.size();
+    if (end_idx > start_idx && keep_after < words.size() &&
+        same_word(hole_words[end_idx - 1].text, words[keep_after].text)) {
+        --end_idx;
+    }
+    words.insert(words.begin() + std::ptrdiff_t(insert_at),
+                 std::make_move_iterator(hole_words.begin() + std::ptrdiff_t(start_idx)),
+                 std::make_move_iterator(hole_words.begin() + std::ptrdiff_t(end_idx)));
+}
+} // namespace
+
+bool CohereBackend::has_uncovered_voiced_hole(const float *samples, size_t eff_n, int valid_t) const noexcept {
+    std::array<VoicedHole, 4> holes{};
+    return collect_uncovered_voiced_holes(samples, eff_n, valid_t, dec_scratch_.frame_attn, holes) > 0;
+}
+
+bool CohereBackend::recover_uncovered_speech(const float *samples, size_t n, size_t eff_n, int valid_t,
+                                             Language language, std::vector<Word> &words) {
+    if (!samples || valid_t <= 0)
+        return false;
+    std::array<VoicedHole, 4> holes{};
+    const size_t n_holes = collect_uncovered_voiced_holes(samples, eff_n, valid_t, dec_scratch_.frame_attn, holes);
+    if (n_holes == 0)
         return false;
 
     auto run_slice = [&](const float *buf, size_t len, size_t eff_len) -> std::vector<Word> {
         mel_scratch_.last_prefix_same = 0;
         const float *enc_out = nullptr;
-        int valid_t = 0;
+        int slice_t = 0;
         {
             ScratchShareGuard share(sub_scratch_, dec_scratch_);
-            valid_t = encode_piece(buf, len, enc_out);
+            slice_t = encode_piece(buf, len, enc_out);
         }
-        if (valid_t <= 0 || !enc_out)
+        if (slice_t <= 0 || !enc_out)
             return {};
-        (void)eff_len;
-        return decode_encoded_piece(enc_out, valid_t, len, language, nullptr, 0, eff_len, enc_epoch_);
+        return decode_encoded_piece(enc_out, slice_t, len, language, nullptr, 0, eff_len, enc_epoch_);
     };
 
-    constexpr size_t kTailGap = size_t(audio::sample_rate) * 65 / 100;  // 0.65 s
-    constexpr size_t kHeadGap = size_t(audio::sample_rate) * 85 / 100;  // 0.85 s
-    constexpr size_t kMinAdvance = size_t(audio::sample_rate) / 2;      // 0.50 s
-    constexpr size_t kTailSearchBack = size_t(audio::sample_rate) / 10; // 100 ms
-    constexpr size_t kTailSearchFwd = size_t(audio::sample_rate) / 5;   // 200 ms
-    constexpr size_t kHeadSearchBack = size_t(audio::sample_rate) * 3 / 10;
-    constexpr size_t kHeadSearchFwd = size_t(audio::sample_rate) / 10;
-
+    constexpr size_t kSnap = size_t(audio::sample_rate) * 15 / 100; // +-150 ms
     bool modified_coverage = false;
-
-    // Uncovered tail continuation (L1 decoded, L2 truncated at EOS): max depth 2.
-    size_t prev_split = 0;
-    for (int depth = 0; depth < 2; ++depth) {
-        const size_t last_end = words.back().end_sample;
-        if (last_end == 0 || last_end >= eff_n || span.end <= last_end + kTailGap)
-            break;
-        const size_t lo = std::max(last_end > kTailSearchBack ? last_end - kTailSearchBack : 0,
-                                   depth == 0 ? size_t(0) : (prev_split + kMinAdvance));
-        const size_t hi = std::min(eff_n, std::max(lo, last_end + kTailSearchFwd));
-        size_t split = (lo < hi) ? quietest_point(samples, lo, hi) : lo;
-        if (depth > 0 && split < prev_split + kMinAdvance)
-            split = prev_split + kMinAdvance;
-        if (split >= eff_n || eff_n - split < size_t(2 * hop) || is_silent(samples + split, eff_n - split))
-            break;
-        std::vector<Word> tail_words = run_slice(samples + split, n - split, eff_n - split);
-        if (tail_words.empty())
-            break;
+    for (size_t hi = 0; hi < n_holes; ++hi) {
+        const VoicedHole h = holes[hi];
+        const size_t raw_lo = size_t(h.t_lo) * frame_samples;
+        const size_t raw_hi = std::min(eff_n, size_t(h.t_hi) * frame_samples);
+        const size_t slice_start =
+            h.is_head
+                ? 0
+                : quietest_point(samples, raw_lo > kSnap ? raw_lo - kSnap : 0, std::min(eff_n, raw_lo + kSnap));
+        const size_t slice_end =
+            h.is_tail
+                ? std::min(n, eff_n)
+                : quietest_point(samples, raw_hi > kSnap ? raw_hi - kSnap : 0, std::min(eff_n, raw_hi + kSnap));
+        if (slice_end <= slice_start || slice_end - slice_start < size_t(2 * hop) ||
+            is_silent(samples + slice_start, slice_end - slice_start)) {
+            continue;
+        }
+        std::vector<Word> hole_words = run_slice(samples + slice_start, slice_end - slice_start, slice_end - slice_start);
+        if (hole_words.empty())
+            continue;
+        splice_hole_words(words, std::move(hole_words), slice_start, slice_end, h.is_head, h.is_tail);
         modified_coverage = true;
-        for (Word &w : tail_words) {
-            if (w.end_sample > 0) {
-                w.start_sample += split;
-                w.end_sample += split;
-            }
-        }
-        size_t start_idx = 0;
-        if (same_word(words.back().text, tail_words.front().text))
-            start_idx = 1;
-        for (size_t i = start_idx; i < tail_words.size(); ++i)
-            words.push_back(std::move(tail_words[i]));
-        prev_split = split;
     }
-
-    // Uncovered head recovery (L2 decoded, L1 skipped): max depth 1.
-    const size_t first_start = words.front().start_sample;
-    if (words.front().end_sample > 0 && first_start > span.start + kHeadGap && first_start <= eff_n) {
-        const size_t lo = std::max(span.start, first_start > kHeadSearchBack ? first_start - kHeadSearchBack : 0);
-        const size_t hi = std::min(eff_n, first_start + kHeadSearchFwd);
-        const size_t split = (lo < hi) ? quietest_point(samples, lo, hi) : first_start;
-        if (split >= size_t(2 * hop) && split < eff_n && !is_silent(samples, split)) {
-            std::vector<Word> head_words = run_slice(samples, split, split);
-            if (!head_words.empty()) {
-                modified_coverage = true;
-                if (same_word(head_words.back().text, words.front().text))
-                    head_words.pop_back();
-                if (!head_words.empty()) {
-                    head_words.reserve(head_words.size() + words.size());
-                    for (Word &w : words)
-                        head_words.push_back(std::move(w));
-                    words = std::move(head_words);
-                }
-            }
-        }
-    }
-
-    // Stretched-word recovery (single-window mid-sentence code-switching where the monotonic aligner stretches
-    // 1-2 L2 words across >= 1.55 s of skipped L1 speech, leaving start_sample = 0): split the stretched zone at
-    // its quietest acoustic seam and re-decode left/right ONLY when it recovers strictly more words (+>= 2 words).
-    constexpr size_t kStretchedWordDur = size_t(audio::sample_rate) * 155 / 100; // 1.55 s
-    constexpr size_t kStretchedMargin = size_t(audio::sample_rate) / 2;          // 0.50 s
-    if (!modified_coverage && eff_n >= size_t(audio::sample_rate) * 3) {
-        size_t stretch_lo = 0;
-        size_t stretch_hi = 0;
-        size_t stretch_w_end = 0;
-        for (size_t wi = 0; wi < words.size() && wi < 3; ++wi) {
-            const Word &w = words[wi];
-            if (w.end_sample > w.start_sample + kStretchedWordDur) {
-                const SpeechSpan ws = find_speech_span(samples + w.start_sample, w.end_sample - w.start_sample);
-                if (ws.found && (ws.end - ws.start) >= size_t(audio::sample_rate)) {
-                    stretch_lo = (wi == 0) ? 0 : words[wi].start_sample;
-                    stretch_hi = w.end_sample;
-                    stretch_w_end = wi + 1;
-                    while (stretch_w_end < words.size() && stretch_w_end < 3 &&
-                           words[stretch_w_end].end_sample > words[stretch_w_end].start_sample + kStretchedWordDur) {
-                        stretch_hi = words[stretch_w_end].end_sample;
-                        ++stretch_w_end;
-                    }
-                    break;
-                }
-            }
-        }
-        if (stretch_hi > stretch_lo + 2 * kStretchedMargin && stretch_hi <= eff_n) {
-            const size_t q_lo = stretch_lo + kStretchedMargin;
-            const size_t q_hi = stretch_hi - kStretchedMargin;
-            const size_t split = (q_lo < q_hi) ? quietest_point(samples, q_lo, q_hi) : (stretch_lo + stretch_hi) / 2;
-            if (split >= size_t(2 * hop) && eff_n - split >= size_t(2 * hop) &&
-                !is_silent(samples, split) && !is_silent(samples + split, eff_n - split)) {
-                std::vector<Word> left_w = run_slice(samples, split, split);
-                std::vector<Word> right_w = run_slice(samples + split, n - split, eff_n - split);
-                for (Word &w : right_w) {
-                    if (w.end_sample > 0) {
-                        w.start_sample += split;
-                        w.end_sample += split;
-                    }
-                }
-                if (!left_w.empty() && !right_w.empty() && same_word(left_w.back().text, right_w.front().text))
-                    right_w.erase(right_w.begin());
-                if (left_w.size() + right_w.size() >= words.size() + 2) {
-                    modified_coverage = true;
-                    left_w.reserve(left_w.size() + right_w.size());
-                    for (Word &w : right_w)
-                        left_w.push_back(std::move(w));
-                    words = std::move(left_w);
-                }
-            }
-        }
-    }
-
     return modified_coverage;
 }
 
@@ -3828,7 +3917,7 @@ std::vector<Word> CohereBackend::transcribe_words(const float *samples, size_t n
     draft_cache_.language = eff_lang;
     draft_cache_.clean_mode = clean_mode_;
 
-    if (recover_uncovered_speech(samples, n, eff_n, language, words))
+    if (recover_uncovered_speech(samples, n, eff_n, valid_t, language, words))
         draft_cache_.clear();
     return words;
 }

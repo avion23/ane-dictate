@@ -3022,7 +3022,7 @@ int main() {
     {
         // Boundary duplicate-word suppression after anchor drift (loc.tail == false):
         // Committed ["alpha", "principles"] ends at 16000; next decode changes "alpha" -> "beta" and shifts
-        // "principles" to [16000, 22400] (midpoint 19200 <= frontier 16000 + frontier_slack 8000).
+        // "principles" to [13600, 20000] (competes with [8000, 16000] across the same audio).
         // Must NOT re-emit "principles", and must emit "works." cleanly.
         const size_t sr = stream_rate;
         std::vector<float> audio(sr * 3, 0.f);
@@ -3035,8 +3035,8 @@ int main() {
         };
         const std::vector<Word> drifted{
             {"beta", 2000, 10000, 0.96f, 0.90f},
-            {"principles", 16000, 22400, 0.96f, 0.90f},
-            {"works.", 22400, 28800, 0.96f, 0.90f},
+            {"principles", 13600, 20000, 0.96f, 0.90f},
+            {"works.", 20000, 28800, 0.96f, 0.90f},
         };
         std::string typed;
         typed += ls.step(audio.data(), 22400, [&](const std::vector<float> &, LiveStream::Pass) { return init; }).text();
@@ -3046,6 +3046,36 @@ int main() {
         typed += ls.finish_with(audio.data(), 38400, [&](const std::vector<float> &, LiveStream::Pass) { return drifted; }).text();
         expect(typed, "alpha principles works.",
                "boundary dup: non-tail anchor drift skips overlapping duplicate committed.back()");
+    }
+    {
+        // Genuine consecutive repeated word ("had had") with disjoint acoustic intervals across a non-tail
+        // anchor drift (end_diff > anchor_time_slack so locate() does not alias it to committed.back())
+        // MUST preserve both copies.
+        const size_t sr = stream_rate;
+        std::vector<float> audio(sr * 3, 0.f);
+        for (size_t i = 2000; i < 16000; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+        LiveStream ls;
+        const std::vector<Word> init{
+            {"she", 2000, 8000, 0.96f, 0.90f},
+            {"had", 8000, 16000, 0.96f, 0.90f},
+        };
+        const std::vector<Word> drifted{
+            {"he", 2000, 10000, 0.96f, 0.90f},
+            {"had", 16000, 27000, 0.96f, 0.90f},
+            {"time.", 27000, 34000, 0.96f, 0.90f},
+        };
+        std::string typed;
+        typed += ls.step(audio.data(), 20800, [&](const std::vector<float> &, LiveStream::Pass) { return init; }).text();
+        typed += ls.step(audio.data(), 24000, [&](const std::vector<float> &, LiveStream::Pass) { return init; }).text();
+        // Resume speech past frontier so both ticks run active decode with committed == {"she", "had"}.
+        for (size_t i = 24000; i < sr * 3; ++i)
+            audio[i] = 0.15f * std::sin(2.0f * 3.1415926f * 440.0f * float(i) / float(sr));
+        for (const size_t n : {size_t(32000), size_t(33600), size_t(35200), size_t(36800)})
+            typed += ls.step(audio.data(), n, [&](const std::vector<float> &, LiveStream::Pass) { return drifted; }).text();
+        typed += ls.finish_with(audio.data(), 38400, [&](const std::vector<float> &, LiveStream::Pass) { return drifted; }).text();
+        expect(typed, "she had had time.",
+               "genuine repeat: disjoint consecutive identical word across anchor drift is preserved");
     }
 
     if (failures)

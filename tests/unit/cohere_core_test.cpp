@@ -1867,57 +1867,30 @@ void test_cohere_decoder_eternal_laws() {
               "P1.2: verbatim emergency loop cap trims stuck reps >= 6 and keeps sc.history trimmed");
     }
     {
-        // 2x acoustic-stutter guard (clean_mode=true, p=1..4):
-        // (a) Non-advancing centroid (enc_row = 0 -> delta = 0.0 <= 0.0 frames) trims 2x repetition to 1 copy.
-        auto dec_stutter = make_minimal_dec(16, 16, 14);
+        // Clean mode preserves genuine 2x word repeats ("had had", "that that") and trims runaway 4x zero-advance loops.
+        auto dec_rep = make_minimal_dec(16, 16, 14); // prompt(6) + max_gen(8)
         std::vector<float> lm(16 * 16, 0.f);
         for (size_t c = 0; c < 16; ++c)
             lm[2 * 16 + c] = 1.0f;
-        dec_stutter.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        dec_rep.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
         for (size_t c = 0; c < 16; ++c)
-            dec_stutter.special_embeds.vecs[7 * 16 + c] = 1.0f;
+            dec_rep.special_embeds.vecs[7 * 16 + c] = 1.0f;
         std::vector<float> enc_flat(8 * 16, 0.f);
         CohereDecoder::Scratch sc_flat{};
-        const auto w_flat = dec_stutter.decode(enc_flat.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1,
-                                               sc_flat);
+        const auto w_flat =
+            dec_rep.decode(enc_flat.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc_flat);
         check(sc_flat.gen_ids.size() == 1 && !w_flat.empty(),
-              "2x stutter guard: clean mode trims 2x period-1 repetition when centroid does not advance (<= 0.0)");
+              "P1.2: clean mode trims runaway 4x period-1 zero-advance loop to 1 copy");
 
-        // (b) Strongly advancing centroid (> 0.5 frames between step 0 and step 1) preserves both tokens.
-        auto dec_adv = make_minimal_dec(16, 16, 8); // prompt(6) + max_gen(2)
-        std::vector<float> lm_adv(16 * 16, 0.f);
-        lm_adv[2 * 16 + 0] = 1.0f;
-        lm_adv[2 * 16 + 8] = 1.0f;
-        dec_adv.lm_head = dictate::simd::quantize_matrix(lm_adv.data(), nullptr, 16, 16);
-        dec_adv.special_embeds.vecs[7 * 16 + 0] = 1.0f;
-        std::vector<float> sqkv(32 * 16, 0.f), so(16 * 16, 0.f);
-        sqkv[24 * 16 + 0] = 1.0f;
-        sqkv[25 * 16 + 8] = 8.0f;
-        so[10 * 16 + 0] = 1.0f;
-        so[9 * 16 + 1] = 1.0f;
-        dec_adv.layers[0].self_qkv = dictate::simd::quantize_matrix(sqkv.data(), nullptr, 32, 16);
-        dec_adv.layers[0].self_o = dictate::simd::quantize_matrix(so.data(), nullptr, 16, 16);
-        std::vector<float> cq(16 * 16, 0.f), ckv(32 * 16, 0.f);
-        cq[0 * 16 + 9] = 1.0f;
-        cq[1 * 16 + 10] = 1.0f;
-        cq[8 * 16 + 9] = 1.0f;
-        cq[9 * 16 + 10] = 1.0f;
-        for (int h = 0; h < 2; ++h) {
-            ckv[size_t(h * 8 + 0) * 16 + 0] = 1.0f;
-            ckv[size_t(h * 8 + 1) * 16 + 1] = 1.0f;
-        }
-        dec_adv.layers[0].cross_q = dictate::simd::quantize_matrix(cq.data(), nullptr, 16, 16);
-        dec_adv.layers[0].cross_kv = dictate::simd::quantize_matrix(ckv.data(), nullptr, 32, 16);
-        std::vector<float> enc_adv(8 * 16, 0.f);
-        for (int t = 0; t < 8; ++t) {
-            const float th = float(t) * 0.25f;
-            enc_adv[size_t(t) * 16 + 0] = 6.0f * std::sin(th);
-            enc_adv[size_t(t) * 16 + 1] = 6.0f * std::cos(th);
-        }
-        CohereDecoder::Scratch sc_adv{};
-        (void)dec_adv.decode(enc_adv.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc_adv);
-        check(sc_adv.gen_ids.size() == 2,
-              "2x stutter guard: clean mode preserves 2x repetition when centroid advances strictly (> 0.5)");
+        auto dec_two = make_minimal_dec(16, 16, 8); // prompt(6) + max_gen(2)
+        dec_two.lm_head = dictate::simd::quantize_matrix(lm.data(), nullptr, 16, 16);
+        for (size_t c = 0; c < 16; ++c)
+            dec_two.special_embeds.vecs[7 * 16 + c] = 1.0f;
+        CohereDecoder::Scratch sc_two{};
+        const auto w_two =
+            dec_two.decode(enc_flat.data(), 8, 8 * frame_samples, dictate::Language::en, true, 1, sc_two);
+        check(sc_two.gen_ids.size() == 2 && !w_two.empty(),
+              "P1.2: clean mode preserves genuine 2x repeat without early-aborting decode");
     }
     {
         // Clean mode with strictly advancing cross-attention centroid:

@@ -38,6 +38,10 @@ struct SpeechSpan {
 // Lightweight O(N) zero-alloc active-speech detector sharing is_silent()'s 10 ms cell grid and speech-band gate.
 // Rejects stationary tones / steady fan hums whose envelope coefficient of variation is below 0.12 (Welford variance).
 SpeechSpan find_speech_span(const float *samples, size_t n) noexcept;
+// Marks out_voiced[t] = 1 for each encoder frame t in [0, n_frames) containing syllable-modulated active speech
+// (sharing find_speech_span()'s 10 ms cell grid, speech-band gate, and CV >= 0.12 tone/hum rejection). Zero heap.
+void fill_voiced_frames(const float *samples, size_t n, size_t frame_samples, uint8_t *out_voiced,
+                        size_t n_frames) noexcept;
 
 // The AC RMS of samples[0, n) if they are ambient: below -43 dBFS and either silent or steady (the energy of their
 // 20 ms frames varies by less than half its mean, which holds for stationary noise and not for speech). nullopt for

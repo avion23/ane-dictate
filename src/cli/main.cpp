@@ -1,4 +1,5 @@
 #include "asr/bundle_manifest.hpp"
+#include "asr/long_audio.hpp"
 #include "asr/transcriber.hpp"
 #include "cli/batch.hpp"
 #include "cli/download.hpp"
@@ -32,7 +33,7 @@ namespace fs = std::filesystem;
 
 constexpr char usage[] =
     "usage: ane-dictate serve [--backend B] [--precision P] [--model DIR] [--socket PATH] [--lang LANG] [--vocab PATH] [--no-hotkey] [--no-hud] [--voice-commands]\n"
-    "       ane-dictate bench [--repeat N] [--warmup N] [--backend B] [--precision P] [--model DIR] [--lang LANG] [--vocab PATH] FILE...\n"
+    "       ane-dictate bench [--mode pipelined|serial] [--repeat N] [--warmup N] [--backend B] [--precision P] [--model DIR] [--lang LANG] [--vocab PATH] FILE...\n"
     "       ane-dictate download [--backend B] [--precision P] [--allow-metered] [--model TARGET|DIR]\n"
     "       ane-dictate doctor [--socket PATH] [--trace]\n"
     "       ane-dictate start|abort|status [--socket PATH]\n"
@@ -84,11 +85,13 @@ enum Option : unsigned {
     no_hud = 2048,        // serve --no-hud: headless daemon without AppKit HUD
     repeat_opt = 4096,    // bench --repeat N
     warmup_opt = 8192,    // bench --warmup N
+    bench_mode = 16384,   // bench --mode pipelined|serial
 };
 
 struct Args {
     Command command;
     std::string model, socket, lang, backend_name, precision_name, vocab;
+    std::string bench_mode_name = "pipelined";
     std::vector<std::string> inputs; // transcribe: recordings and directories of them
     std::string output, output_dir;
     bool recursive = false, quiet = false;
@@ -133,7 +136,7 @@ struct Spec {
 };
 constexpr Spec specs[] = {
     {"serve", Command::serve, model | socket | lang | no_hotkey | no_hud | backend | precision | vocab | voice_commands},
-    {"bench", Command::bench, model | lang | backend | precision | vocab | repeat_opt | warmup_opt},
+    {"bench", Command::bench, model | lang | backend | precision | vocab | repeat_opt | warmup_opt | bench_mode},
     {"download", Command::download, model | backend | precision | allow_metered},
     {"doctor", Command::doctor, model | socket | backend | precision | trace},
     {"start", Command::start, socket},
@@ -203,6 +206,10 @@ void tokenize_cli_args(int argc, char **argv, const Spec &spec, Args &a) {
         } else if (arg == "--no-hud") {
             allow(no_hud);
             a.no_hud = true;
+        } else if (arg == "--mode") {
+            a.bench_mode_name = value(bench_mode);
+            if (a.bench_mode_name != "pipelined" && a.bench_mode_name != "serial")
+                throw Usage("--mode expects pipelined or serial");
         } else if (arg == "--repeat") {
             const std::string raw = value(repeat_opt);
             char *end = nullptr;
@@ -578,6 +585,7 @@ int transcribe(const Args &a) {
 int bench(const Args &a) {
     const auto mask = *dictate::LanguageMask::parse(a.lang.empty() ? "auto" : a.lang);
     const dictate::Language lang = mask.primary_or_detect();
+    const bool pipelined = (a.bench_mode_name != "serial");
     struct LoadedClip {
         std::vector<float> samples;
         double audio_sec = 0.0;
@@ -594,22 +602,101 @@ int bench(const Args &a) {
     if (!a.vocab.empty())
         transcriber->set_vocab(a.vocab);
 
+    using Clock = std::chrono::steady_clock;
+    const auto run_pipelined = [&](int passes, double &out_audio_sec, size_t &out_words, size_t &out_pieces,
+                                   double &out_fe_ms, double &out_enc_ms, double &out_dec_ms,
+                                   std::vector<double> &out_lat_ms) {
+        size_t clip_idx = 0;
+        size_t sample_off = 0;
+        int pass_idx = 0;
+        auto last_emit = Clock::now();
+        const dictate::SampleSource source = [&](float *dst, size_t want) -> size_t {
+            size_t written = 0;
+            while (written < want && pass_idx < passes) {
+                const auto &s = clips[clip_idx].samples;
+                if (sample_off >= s.size()) {
+                    sample_off = 0;
+                    if (++clip_idx >= clips.size()) {
+                        clip_idx = 0;
+                        ++pass_idx;
+                    }
+                    continue;
+                }
+                const size_t n = std::min(want - written, s.size() - sample_off);
+                std::memcpy(dst + written, s.data() + sample_off, n * sizeof(float));
+                sample_off += n;
+                written += n;
+            }
+            return written;
+        };
+        const auto res = dictate::transcribe_long(
+            *transcriber, source, lang, [&](std::vector<dictate::Word> &&words, size_t /*end_sample*/) {
+                const auto now = Clock::now();
+                out_lat_ms.push_back(std::chrono::duration<double, std::milli>(now - last_emit).count());
+                last_emit = now;
+                out_words += words.size();
+            });
+        out_audio_sec = double(res.samples) / double(dictate::audio::sample_rate);
+        out_pieces = res.pieces;
+        out_fe_ms = res.frontend_ms;
+        out_enc_ms = res.encoder_ms;
+        out_dec_ms = res.decoder_ms;
+    };
+
+    if (pipelined) {
+        if (a.warmup > 0) {
+            double wu_sec = 0.0, wu_fe = 0.0, wu_enc = 0.0, wu_dec = 0.0;
+            size_t wu_w = 0, wu_p = 0;
+            std::vector<double> wu_lat;
+            run_pipelined(a.warmup, wu_sec, wu_w, wu_p, wu_fe, wu_enc, wu_dec, wu_lat);
+        }
+        double total_audio_sec = 0.0, fe_ms = 0.0, enc_ms = 0.0, dec_ms = 0.0;
+        size_t total_words = 0, total_pieces = 0;
+        std::vector<double> piece_ms;
+        const auto t_wall0 = Clock::now();
+        run_pipelined(a.repeat, total_audio_sec, total_words, total_pieces, fe_ms, enc_ms, dec_ms, piece_ms);
+        const double wall_sec = std::chrono::duration<double>(Clock::now() - t_wall0).count();
+        std::sort(piece_ms.begin(), piece_ms.end());
+        const auto pct = [&](double p) -> double {
+            if (piece_ms.empty())
+                return 0.0;
+            const size_t idx = size_t(p * double(piece_ms.size() - 1) + 0.5);
+            return piece_ms[std::min(idx, piece_ms.size() - 1)];
+        };
+        const double rtfx = wall_sec > 0.0 ? total_audio_sec / wall_sec : 0.0;
+        const double wps = wall_sec > 0.0 ? double(total_words) / wall_sec : 0.0;
+        std::printf(
+            "{\"mode\":\"pipelined\",\"clips\":%zu,\"pieces\":%zu,\"repeat\":%d,\"warmup\":%d,"
+            "\"total_audio_sec\":%.3f,\"total_words\":%zu,\"wall_sec\":%.4f,"
+            "\"steady_state_rtfx\":%.2f,\"words_per_sec\":%.2f,"
+            "\"frontend_ms\":%.2f,\"encoder_ms\":%.2f,\"decoder_ms\":%.2f,"
+            "\"p50_ms\":%.2f,\"p99_ms\":%.2f,\"min_ms\":%.2f,\"max_ms\":%.2f}\n",
+            clips.size(), total_pieces, a.repeat, a.warmup, total_audio_sec, total_words, wall_sec, rtfx, wps, fe_ms,
+            enc_ms, dec_ms, pct(0.50), pct(0.99), piece_ms.empty() ? 0.0 : piece_ms.front(),
+            piece_ms.empty() ? 0.0 : piece_ms.back());
+        return 0;
+    }
+
     for (int w = 0; w < a.warmup; ++w) {
         for (const auto &clip : clips)
             (void)transcriber->words(clip.samples.data(), clip.samples.size(), lang);
     }
 
-    using Clock = std::chrono::steady_clock;
     std::vector<double> clip_ms;
     clip_ms.reserve(clips.size() * size_t(a.repeat));
-    double total_audio_sec = 0.0;
-    size_t total_words = 0;
+    double total_audio_sec = 0.0, fe_ms = 0.0, enc_ms = 0.0, dec_ms = 0.0;
+    size_t total_words = 0, total_pieces = 0;
     const auto t_wall0 = Clock::now();
     for (int r = 0; r < a.repeat; ++r) {
         for (const auto &clip : clips) {
             const auto t0 = Clock::now();
             const auto words = transcriber->words(clip.samples.data(), clip.samples.size(), lang);
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            const auto &tm = transcriber->timing();
+            fe_ms += tm.frontend_ms;
+            enc_ms += tm.encoder_ms;
+            dec_ms += tm.decoder_ms;
+            total_pieces += tm.chunks;
             clip_ms.push_back(ms);
             total_audio_sec += clip.audio_sec;
             total_words += words.size();
@@ -626,11 +713,14 @@ int bench(const Args &a) {
     const double rtfx = wall_sec > 0.0 ? total_audio_sec / wall_sec : 0.0;
     const double wps = wall_sec > 0.0 ? double(total_words) / wall_sec : 0.0;
     std::printf(
-        "{\"clips\":%zu,\"repeat\":%d,\"warmup\":%d,\"total_audio_sec\":%.3f,\"total_words\":%zu,"
-        "\"wall_sec\":%.4f,\"steady_state_rtfx\":%.2f,\"words_per_sec\":%.2f,"
+        "{\"mode\":\"serial\",\"clips\":%zu,\"pieces\":%zu,\"repeat\":%d,\"warmup\":%d,"
+        "\"total_audio_sec\":%.3f,\"total_words\":%zu,\"wall_sec\":%.4f,"
+        "\"steady_state_rtfx\":%.2f,\"words_per_sec\":%.2f,"
+        "\"frontend_ms\":%.2f,\"encoder_ms\":%.2f,\"decoder_ms\":%.2f,"
         "\"p50_ms\":%.2f,\"p99_ms\":%.2f,\"min_ms\":%.2f,\"max_ms\":%.2f}\n",
-        clips.size(), a.repeat, a.warmup, total_audio_sec, total_words, wall_sec, rtfx, wps, pct(0.50), pct(0.99),
-        clip_ms.empty() ? 0.0 : clip_ms.front(), clip_ms.empty() ? 0.0 : clip_ms.back());
+        clips.size(), total_pieces, a.repeat, a.warmup, total_audio_sec, total_words, wall_sec, rtfx, wps, fe_ms,
+        enc_ms, dec_ms, pct(0.50), pct(0.99), clip_ms.empty() ? 0.0 : clip_ms.front(),
+        clip_ms.empty() ? 0.0 : clip_ms.back());
     return 0;
 }
 } // namespace

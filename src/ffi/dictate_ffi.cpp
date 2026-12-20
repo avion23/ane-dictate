@@ -1508,9 +1508,9 @@ void dictate_engine_stop_stream(dictate_engine_c *engine, dictate_poll_snapshot_
                 full_words.size() + 1 >= engine->session_committed_confs.size()) {
                 const std::string full_joined = join_words(full_words);
                 const auto prev_words = split_words(engine->session_committed);
-                // Conservation guard: never replace a non-empty committed transcript with one covering < 50% of the
+                // Conservation guard: never replace a non-empty committed transcript with one dropping > 25% of the
                 // committed word count (e.g. a mid-sentence code-switch pass that dropped L1 or L2).
-                const bool shrinks_severely = !prev_words.empty() && full_words.size() * 2 < prev_words.size();
+                const bool shrinks_severely = !prev_words.empty() && full_words.size() * 4 < prev_words.size() * 3;
                 if (!shrinks_severely) {
                     if (full_joined != engine->session_committed) {
                         const size_t min_n = std::min(prev_words.size(), full_words.size());
@@ -1611,8 +1611,9 @@ void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot) {
     *snapshot = {};
 }
 
-int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path, dictate_batch_result_c *out_result,
-                                  char *err_buf, size_t err_cap) {
+int dictate_engine_transcribe_wav_ex(dictate_engine_c *engine, const char *wav_path, const char *language_code,
+                                     bool clean_mode, dictate_batch_result_c *out_result, char *err_buf,
+                                     size_t err_cap) {
     if (out_result)
         *out_result = {};
     if (!wav_path || !*wav_path) {
@@ -1634,9 +1635,17 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
     }
     const int rc = ffi_try_code(err_buf, err_cap, 22, "Unknown error transcribing WAV.", [&] {
         Transcriber *tr = engine->model->transcriber.get();
+        LanguageMask active_mask = LanguageMask::all_supported();
+        if (language_code && *language_code) {
+            if (const auto parsed_mask = LanguageMask::parse_lenient(std::string_view(language_code)))
+                active_mask = *parsed_mask;
+        }
+        tr->set_active_languages(active_mask);
+        tr->set_clean_mode(clean_mode);
+        const Language eff_lang = active_mask.primary_or_detect();
         const auto samples = read_wav(wav_path);
         const double dur_sec = double(samples.size()) / double(audio::sample_rate);
-        const std::string text = (*tr)(samples, Language::detect);
+        const std::string text = (*tr)(samples, eff_lang);
         const auto &tm = tr->timing();
         const double total_ms =
             tm.elapsed_ms > 0.0 ? tm.elapsed_ms : (tm.frontend_ms + tm.encoder_ms + tm.decoder_ms);
@@ -1670,6 +1679,11 @@ int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path
     if (rc != 0 && out_result)
         dictate_batch_result_free(out_result);
     return rc;
+}
+
+int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path, dictate_batch_result_c *out_result,
+                                  char *err_buf, size_t err_cap) {
+    return dictate_engine_transcribe_wav_ex(engine, wav_path, nullptr, true, out_result, err_buf, err_cap);
 }
 
 void dictate_batch_result_free(dictate_batch_result_c *result) {

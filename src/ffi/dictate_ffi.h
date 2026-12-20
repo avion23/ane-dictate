@@ -265,6 +265,9 @@ void dictate_poll_snapshot_free(dictate_poll_snapshot_c *snapshot);
 
 int dictate_engine_transcribe_wav(dictate_engine_c *engine, const char *wav_path, dictate_batch_result_c *out_result,
                                   char *err_buf, size_t err_cap);
+int dictate_engine_transcribe_wav_ex(dictate_engine_c *engine, const char *wav_path, const char *language_code,
+                                     bool clean_mode, dictate_batch_result_c *out_result, char *err_buf,
+                                     size_t err_cap);
 void dictate_batch_result_free(dictate_batch_result_c *result);
 
 int dictate_engine_inspect_plan(const dictate_engine_c *engine, const char *bucket_name,

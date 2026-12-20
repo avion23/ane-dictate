@@ -126,4 +126,25 @@ std::string cue_lines(std::string_view text, size_t width = 42);
 std::string json_string(std::string_view text);
 // Joins words with single ASCII spaces into one line of text.
 std::string join_words(const std::vector<Word> &words);
+// True when two sample intervals [a_start, a_end) and [b_start, b_end) compete as overlapping hearings of one word.
+constexpr bool intervals_compete(size_t a_start, size_t a_end, size_t b_start, size_t b_end) noexcept {
+    if (a_start >= b_end || b_start >= a_end)
+        return false;
+    const size_t lo_i = a_start > b_start ? a_start : b_start;
+    const size_t hi_i = a_end < b_end ? a_end : b_end;
+    const size_t inter = hi_i > lo_i ? hi_i - lo_i : 0;
+    if (inter == 0)
+        return false;
+    const size_t lo_u = a_start < b_start ? a_start : b_start;
+    const size_t hi_u = a_end > b_end ? a_end : b_end;
+    const size_t uni = hi_u > lo_u ? hi_u - lo_u : 1;
+    const size_t dur_a = a_end > a_start ? a_end - a_start : 0;
+    const size_t dur_b = b_end > b_start ? b_end - b_start : 0;
+    const size_t min_dur = dur_a < dur_b ? dur_a : dur_b;
+    const size_t safe_dur_a = dur_a > 1 ? dur_a : 1;
+    return (inter * 4 >= uni) || (b_start >= a_start && inter * 2 >= min_dur && dur_b <= 3 * safe_dur_a);
+}
+static_assert(intervals_compete(100, 500, 200, 600) && intervals_compete(0, 1000, 0, 100) &&
+              !intervals_compete(100, 200, 200, 300) && !intervals_compete(0, 100, 0, 1000) &&
+              !intervals_compete(0, 1000, 950, 1950));
 } // namespace dictate
