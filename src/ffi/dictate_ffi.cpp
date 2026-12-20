@@ -449,6 +449,12 @@ struct alignas(128) dictate_engine_c {
 
     SpscSampleRing audio_ring;
 
+    dictate_engine_c() = default;
+    explicit dictate_engine_c(size_t initial_cursor) : audio_ring(initial_cursor) {
+        ctrl.reset_state.store(SegmentResetState{0u, static_cast<uint64_t>(initial_cursor)},
+                               std::memory_order_relaxed);
+    }
+
     std::unique_ptr<dictate_loaded_model_c> model;
     LiveStream stream;
     SampleWindow audio;
@@ -1281,6 +1287,7 @@ void dictate_model_destroy(dictate_loaded_model_c *model) {
 
 dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, dictate_loaded_model_c *new_model,
                                                       char *err_buf, size_t err_cap) {
+    write_str(err_buf, err_cap, {});
     if (!engine) {
         write_str(err_buf, err_cap, "Engine handle is null.");
         return new_model;
@@ -1292,13 +1299,15 @@ dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, 
     }
     dictate_loaded_model_c *result = new_model;
     (void)ffi_try_code(err_buf, err_cap, 1, "Unknown error exchanging model.", [&] {
-        engine->reset_session();
         if (new_model && new_model->transcriber && !engine->vocab_path.empty()) {
-            (void)ffi_try_code(err_buf, err_cap, 1, "Unknown error applying vocabulary.", [&] {
+            const int vocab_rc = ffi_try_code(err_buf, err_cap, 6, "Unknown error applying vocabulary.", [&] {
                 new_model->transcriber->set_vocab(engine->vocab_path);
                 return 0;
             });
+            if (vocab_rc != 0)
+                return vocab_rc;
         }
+        engine->reset_session();
         result = engine->model.release();
         engine->model.reset(new_model);
         const bool loaded = engine->model && engine->model->transcriber != nullptr;
@@ -1312,6 +1321,7 @@ dictate_loaded_model_c *dictate_engine_exchange_model(dictate_engine_c *engine, 
 
 int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate_precision_c precision,
                         bool allow_dual_buckets, dictate_load_info_c *out_info, char *err_buf, size_t err_cap) {
+    write_str(err_buf, err_cap, {});
     if (!engine) {
         write_str(err_buf, err_cap, "Engine handle is null.");
         return 1;
@@ -1332,8 +1342,20 @@ int dictate_engine_load(dictate_engine_c *engine, const char *directory, dictate
             dictate_model_load(directory, precision, allow_dual_buckets, out_info, err_buf, err_cap, &err_code);
         if (!loaded)
             return err_code != 0 ? err_code : 5;
-        dictate_loaded_model_c *retired = dictate_engine_exchange_model(engine, loaded, err_buf, err_cap);
+        char exch_err[512]{};
+        dictate_loaded_model_c *retired =
+            dictate_engine_exchange_model(engine, loaded, exch_err, sizeof(exch_err));
+        const bool rejected = (retired == loaded);
         dictate_model_destroy(retired);
+        if (rejected) {
+            if (out_info)
+                *out_info = {};
+            write_str(err_buf, err_cap,
+                      exch_err[0] != char(0) ? std::string_view(exch_err)
+                                          : std::string_view("Failed to apply vocabulary to loaded model."));
+            return 6;
+        }
+        write_str(err_buf, err_cap, {});
         return 0;
     });
 }
@@ -1587,10 +1609,12 @@ void dictate_engine_reset_segment(dictate_engine_c *engine, size_t target_write_
     ffi_try_ignore([&] {
         if (!engine->is_streaming())
             return;
-        const uint64_t now_cursor = static_cast<uint64_t>(engine->audio_ring.write_cursor());
-        const uint64_t req_cursor = static_cast<uint64_t>(target_write_cursor);
-        // Never allow a future cursor to pin reset_state.cursor ahead of written audio.
-        const uint64_t clamped_cursor = std::min(req_cursor, now_cursor);
+        const size_t ring_r = engine->audio_ring.read_cursor();
+        const size_t now_cursor = engine->audio_ring.write_cursor();
+        const size_t earliest_cursor = ring_r - engine->audio.held();
+        // Never allow a future cursor to pin reset_state.cursor ahead of written audio (wrap-safe mod 2^64).
+        const uint64_t clamped_cursor = static_cast<uint64_t>(
+            earliest_cursor + detail::bounded_cursor_distance(earliest_cursor, now_cursor, target_write_cursor));
         (void)engine->advance_reset_state(clamped_cursor);
         engine->apply_pending_segment_reset();
     });
@@ -1936,5 +1960,11 @@ namespace dictate::detail {
     loaded->loaded_family = ModelFamily::cohere;
     loaded->loaded_has_shared = false;
     return loaded.release();
+}
+
+::dictate_engine_c *create_test_engine_at_cursor(size_t initial_cursor) {
+    auto e = std::make_unique<::dictate_engine_c>(initial_cursor);
+    e->reset_session();
+    return e.release();
 }
 } // namespace dictate::detail

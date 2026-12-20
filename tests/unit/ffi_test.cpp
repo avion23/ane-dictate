@@ -28,6 +28,7 @@ namespace dictate::detail {
 dictate_load_info_c make_load_info(const BundleInfo &inspected, Precision prec, const Transcriber &tr, double load_ms,
                                    double prep_ms) noexcept;
 ::dictate_loaded_model_c *create_test_loaded_model(std::unique_ptr<Transcriber> tr);
+::dictate_engine_c *create_test_engine_at_cursor(size_t initial_cursor);
 } // namespace dictate::detail
 
 namespace {
@@ -1062,7 +1063,8 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
             dictate_engine_destroy(eng);
         }
 
-        // Throwing on set_vocab during exchange_model & dictate_engine_set_vocab.
+        // Throwing on set_vocab during exchange_model & dictate_engine_set_vocab:
+        // 1) On unloaded engine, failing set_vocab must reject the swap, return new_model to caller, leave engine unloaded.
         auto tr = std::make_unique<ThrowingTranscriber>();
         tr->mode = ThrowingTranscriber::Mode::throw_on_vocab;
         dictate_engine_c *eng = dictate_engine_create();
@@ -1071,7 +1073,35 @@ void test_atomic_segment_reset_audio_conservation_and_exception_safety() {
               "set_vocab caches path while unloaded");
         dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
         dictate_loaded_model_c *ret = dictate_engine_exchange_model(eng, model, err, sizeof(err));
-        check(ret == nullptr && std::strlen(err) > 0, "exchange_model catches vocab error into err_buf");
+        check(ret == model && !dictate_engine_is_model_loaded(eng) && std::strlen(err) > 0,
+              "exchange_model rejects vocab-failing model without swapping it in and returns new_model for cleanup");
+        dictate_model_destroy(ret);
+
+        // 2) On loaded engine, successful exchange clears stale err_buf, and failing swap preserves prior active model.
+        check(dictate_engine_set_vocab(eng, "", err, sizeof(err)) == 0, "clear cached vocab path");
+        auto good_tr = std::make_unique<RecordingSegmentTranscriber>();
+        dictate_loaded_model_c *good_model = dictate::detail::create_test_loaded_model(std::move(good_tr));
+        std::snprintf(err, sizeof(err), "stale error text");
+        check(dictate_engine_exchange_model(eng, good_model, err, sizeof(err)) == nullptr &&
+                  dictate_engine_is_model_loaded(eng) && err[0] == '\0',
+              "successful exchange_model clears stale err_buf to empty string");
+
+        check(dictate_engine_set_vocab(eng, "/tmp/active_vocab.txt", err, sizeof(err)) == 0,
+              "set_vocab succeeds on RecordingSegmentTranscriber");
+        auto bad_tr2 = std::make_unique<ThrowingTranscriber>();
+        bad_tr2->mode = ThrowingTranscriber::Mode::throw_on_vocab;
+        dictate_loaded_model_c *bad_model2 = dictate::detail::create_test_loaded_model(std::move(bad_tr2));
+        dictate_loaded_model_c *ret2 = dictate_engine_exchange_model(eng, bad_model2, err, sizeof(err));
+        check(ret2 == bad_model2 && dictate_engine_is_model_loaded(eng) && std::strlen(err) > 0,
+              "exchange_model vocab failure preserves previously loaded working model");
+        dictate_model_destroy(ret2);
+
+        // 3) dictate_engine_set_vocab on an already-loaded model catches set_vocab exception and returns 6.
+        check(dictate_engine_set_vocab(eng, "", err, sizeof(err)) == 0, "clear vocab before installing throwing model");
+        auto bad_tr3 = std::make_unique<ThrowingTranscriber>();
+        bad_tr3->mode = ThrowingTranscriber::Mode::throw_on_vocab;
+        dictate_loaded_model_c *bad_model3 = dictate::detail::create_test_loaded_model(std::move(bad_tr3));
+        dictate_model_destroy(dictate_engine_exchange_model(eng, bad_model3, err, sizeof(err)));
         err[0] = '\0';
         check(dictate_engine_set_vocab(eng, "/tmp/other_vocab.txt", err, sizeof(err)) == 6 && std::strlen(err) > 0,
               "dictate_engine_set_vocab catches exception and returns 6");
@@ -1332,6 +1362,49 @@ void test_ffi_confidence_attribution_and_future_cursor_reset_guard() {
         dictate_engine_poll_stream(eng, &snap);
         check(std::fabs(snap.recorded_audio_sec - double(post.size()) / 16000.0) < 1e-9,
               "future cursor clamped in dictate_engine_reset_segment so subsequent audio survives intact");
+        dictate_poll_snapshot_free(&snap);
+        dictate_engine_stop_stream(eng, &snap);
+        dictate_poll_snapshot_free(&snap);
+        dictate_engine_destroy(eng);
+    }
+
+    // 3. Wrap-safe 2^64 modular cursor clamping in dictate_engine_reset_segment():
+    //    When write_cursor wraps past 2^64 while target_write_cursor is pre-wrap (~size_t(0) - 20u),
+    //    std::min(req_cursor, now_cursor) falsely picked the wrapped now_cursor and wiped post-cut audio.
+    {
+        constexpr size_t kInitCursor = ~size_t(0) - 100u;
+        auto tr = std::make_unique<RecordingSegmentTranscriber>();
+        dictate_engine_c *eng = dictate::detail::create_test_engine_at_cursor(kInitCursor);
+        dictate_loaded_model_c *model = dictate::detail::create_test_loaded_model(std::move(tr));
+        char err[256]{};
+        dictate_model_destroy(dictate_engine_exchange_model(eng, model, err, sizeof(err)));
+        check(dictate_engine_start_stream(eng, "en", true, err, sizeof(err)) == 0, "start stream near 2^64 wrap");
+
+        std::vector<float> pre(80, 0.2f);
+        dictate_engine_push_audio(eng, pre.data(), pre.size(), 0.2f);
+        const size_t cut_pre_wrap = dictate_engine_write_cursor(eng); // ~size_t(0) - 20u (pre-wrap)
+        check(cut_pre_wrap == kInitCursor + 80u, "pre-wrap cut cursor sits 21 samples below 2^64");
+
+        std::vector<float> post(3200);
+        for (size_t i = 0; i < post.size(); ++i)
+            post[i] = (i & 1u) ? 0.25f : -0.25f;
+        dictate_engine_push_audio(eng, post.data(), post.size(), 0.25f);
+        const size_t wrapped_w = dictate_engine_write_cursor(eng);
+        check(wrapped_w < cut_pre_wrap, "write_cursor wrapped across 2^64");
+
+        dictate_engine_reset_segment(eng, cut_pre_wrap);
+        dictate_poll_snapshot_c snap{};
+        dictate_engine_poll_stream(eng, &snap);
+        check(std::fabs(snap.recorded_audio_sec - double(post.size()) / 16000.0) < 1e-9,
+              "dictate_engine_reset_segment preserves all 3200 post-cut samples across 2^64 cursor wrap");
+        dictate_poll_snapshot_free(&snap);
+
+        // Also clamp a future cursor across the wrapped boundary without discarding subsequent audio.
+        dictate_engine_reset_segment(eng, wrapped_w + 500000u);
+        dictate_engine_push_audio(eng, post.data(), 1600u, 0.25f);
+        dictate_engine_poll_stream(eng, &snap);
+        check(std::fabs(snap.recorded_audio_sec - 1600.0 / 16000.0) < 1e-9,
+              "dictate_engine_reset_segment clamps future cursor cleanly after 2^64 wrap");
         dictate_poll_snapshot_free(&snap);
         dictate_engine_stop_stream(eng, &snap);
         dictate_poll_snapshot_free(&snap);
