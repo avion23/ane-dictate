@@ -2315,3 +2315,48 @@ def test_cohere_v3_hybrid_keep_ffn_down_i8_and_double_quant_guard(tmp_path: Path
     assert head_rep["quant_format"] == "matrix4_b64_layers_matrix8_ffn_down_lm_head"
     assert head_rep["matrix4_count"] == 6
     assert head_rep["matrix8_count"] == 2
+
+
+def test_audit_cohere_mlmodelc_stage_accepts_multi_output_mb_split(tmp_path: Path) -> None:
+    """_audit_cohere_mlmodelc_stage parses multi-output `mb.split` MIL statements cleanly."""
+    import importlib.util
+    import subprocess
+
+    from ane_weights.cohere.pipeline import _audit_cohere_mlmodelc_stage
+
+    if importlib.util.find_spec("coremltools") is None:
+        pytest.skip("coremltools optional extra not installed")
+
+    q8_path = Path(__file__).resolve().parent / "test_cohere_q8_hygiene.py"
+    q8_spec = importlib.util.spec_from_file_location("cohere_q8_split_audit_helper", q8_path)
+    assert q8_spec is not None and q8_spec.loader is not None
+    q8_mod = importlib.util.module_from_spec(q8_spec)
+    q8_spec.loader.exec_module(q8_mod)
+
+    exporter = q8_mod._load_cohere_exporter()
+    cfg, weights = q8_mod._make_1l_cohere_weights(enc_hidden=256, enc_heads=2, enc_ffn=512)
+    fp16_m = exporter.build_stage_mil_program(
+        weights,
+        cfg,
+        layer_start=0,
+        layer_end=1,
+        t_frames=32,
+        include_final_norm=True,
+        include_attn_mask=True,
+        single_output=True,
+        use_split=True,
+    )
+    comp = exporter.compress_cohere_encoder(fp16_m, cfg, "q8", layer_start=0, layer_end=1)
+    pkg = tmp_path / "split_stage.mlpackage"
+    comp.save(str(pkg))
+    subprocess.run(["xcrun", "coremlcompiler", "compile", str(pkg), str(tmp_path)], check=True)
+    rep = _audit_cohere_mlmodelc_stage(
+        tmp_path / "split_stage.mlmodelc",
+        cfg,
+        layer_start=0,
+        layer_end=1,
+        t_cap=32,
+        is_last_stage=True,
+    )
+    assert rep["swiglu_gauged_ops"] == 2
+    assert rep["pw2_gauged_ops"] == 1

@@ -70,6 +70,7 @@ COHERE_FP16_ANE_MAC_THRESHOLD: float = 1000.0
 COHERE_Q8_MAX_SAFE_FP8_SCALE: float = 150.0
 COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD: float = 20.0
 COHERE_RANK1_ENERGY_THRESHOLD: float = 0.12
+COHERE_W4_REL_ACT_ERR_THRESHOLD: float = 0.05
 COHERE_ANE_RESIDUAL_SCALE: float = 2.0
 COHERE_QK_MAX_LIFT: float = 16.0
 # Exact power-of-two SwiGLU intermediate gauge (`1 / 16 = 0.0625 = 2^-4`, zero FP16 mantissa rounding):
@@ -785,6 +786,9 @@ def build_encoder_q4_protection_plan(
     q8_max_safe_fp8: float = COHERE_Q8_MAX_SAFE_FP8_SCALE,
     kurtosis_threshold: float = COHERE_Q8_EXCESS_KURTOSIS_THRESHOLD,
     rank1_energy_threshold: float = COHERE_RANK1_ENERGY_THRESHOLD,
+    pw2_down_gauge: float = PW2_DOWN_GAUGE,
+    w4_rel_act_errors: Mapping[str, float] | None = None,
+    w4_rel_act_err_threshold: float = COHERE_W4_REL_ACT_ERR_THRESHOLD,
     require_complete_fp8: bool = False,
 ) -> dict[str, tuple[PrecisionTier, str]]:
     """Data-driven protection table (`W4 -> Q8 | FP16` for `q4`; `Q8 -> FP16` for `q8`) for fused MIL encoder ops.
@@ -795,15 +799,34 @@ def build_encoder_q4_protection_plan(
         accumulates integer-scaled `q * x` (up to x127) inside the +-32,768 ANE fixed-point MAC accumulator before
         post-MAC `* s_c`. `SWIGLU_DOWN_GAUGE = 16.0` eliminates the `|x_j| >= 4096` cliff on SwiGLU `down_proj`
         intermediates, and ops with `fp8_scale >= 150` MUST NOT be placed in Q8 on ANE.
+      - `PW2_DOWN_GAUGE = 4.0` pre-scales `silu(dw)` by `1 / 4` before `conv.pointwise_conv2` (`pw2`), providing
+        `4x` activation and ANE MAC headroom (calibrated 2.0B `gauged_fp8 <= 64.7 < 150` across all 48 layers).
+        Smooth `pw2` body layers with `kurt < kurtosis_threshold * pw2_down_gauge` (`80.0`) and low post-`W4`
+        relative residual error (`< w4_rel_act_err_threshold`) safely remain in group-32 `W4_LUT`, while extreme
+        heavy-tail `pw2` outliers (`L35`, `L36`) and boundary layers (`L0`, `L_{N-2}`, `L_{N-1}`) stay `Q8_CHANNEL`.
       - In `q8` mode, EVERY op with `fp8_scale >= 150` is promoted to `FP16` (zero x127 MAC amplification).
       - In `q4` mode, massive-activation ops (`fp8_scale >= 1000`) use `FP16`; smooth body ops with
-        `150 <= fp8_scale < 1000` safely remain in FP16-centroid `W4_LUT`; boundary layers (`L0, L_{N-2}, L_{N-1}`),
-        heavy-tail ops (`kurt >= 20`, including `pw2`), and rank-1 spikes (`s_0^2 / ||W||_F^2 >= max(0.12, 3*MP)`)
+        `150 <= fp8_scale < 1000` safely remain in FP16-centroid `W4_LUT`; boundary layers, heavy-tail ops,
+        rank-1 spikes (`s_0^2 / ||W||_F^2 >= max(0.12, 3*MP)`), and ops exceeding `w4_rel_act_err_threshold`
         use `Q8_CHANNEL` when `fp8_scale < 150`, else `FP16`.
     """
     if precision not in ("q4", "q8"):
         raise ValueError(f"Unsupported Cohere precision {precision!r}; expected 'q4' or 'q8'")
+    if not (math.isfinite(pw2_down_gauge) and pw2_down_gauge >= 1.0):
+        raise ValueError(f"pw2_down_gauge must be finite and >= 1.0, got {pw2_down_gauge}")
+    if not (math.isfinite(w4_rel_act_err_threshold) and w4_rel_act_err_threshold > 0.0):
+        raise ValueError(f"w4_rel_act_err_threshold must be finite and > 0.0, got {w4_rel_act_err_threshold}")
     hi = cfg.enc_layers if layer_end is None else layer_end
+    if w4_rel_act_errors:
+        valid_ops = {
+            f"l{i}_{suf}" for i in range(cfg.enc_layers) for suf in COHERE_ENCODER_MIL_LINEAR_SUFFIXES
+        }
+        for op_k, err_v in w4_rel_act_errors.items():
+            if op_k not in valid_ops:
+                raise ValueError(f"w4_rel_act_errors contains unknown Cohere encoder op {op_k!r}")
+            fv = float(err_v)
+            if not (math.isfinite(fv) and fv >= 0.0):
+                raise ValueError(f"Non-finite or negative w4_rel_act_error for {op_k}: {err_v}")
     has_fp8 = bool(fp8_scales)
     op_fp8 = resolve_encoder_op_fp8_scales(
         cfg,
@@ -837,10 +860,11 @@ def build_encoder_q4_protection_plan(
                 elif precision == "q8" and max_fp8 >= q8_max_safe_fp8:
                     reasons.append(f"fp8_q8_unsafe={max_fp8:.0f}")
             if precision == "q4":
+                eff_kurt_threshold = kurtosis_threshold * pw2_down_gauge if suffix == "pw2" else kurtosis_threshold
                 present_w = [weights[k] for k in w_keys if k in weights]
                 if present_w:
                     max_kurt = max(_excess_kurtosis(w) for w in present_w)
-                    if max_kurt >= kurtosis_threshold:
+                    if max_kurt >= eff_kurt_threshold:
                         reasons.append(f"kurt={max_kurt:.1f}")
                     max_r1 = max(_top1_singular_energy_ratio(w) for w in present_w)
                     min_dim = min(min(w.shape[0], int(np.prod(w.shape[1:]))) for w in present_w if w.ndim >= 2)
@@ -848,6 +872,10 @@ def build_encoder_q4_protection_plan(
                     mp_edge = ((1.0 + math.sqrt(min_dim / max(max_dim, 1))) ** 2) / max(min_dim, 1)
                     if max_r1 >= max(rank1_energy_threshold, 3.0 * mp_edge):
                         reasons.append(f"r1={max_r1:.3f}")
+                if w4_rel_act_errors is not None and op_name in w4_rel_act_errors:
+                    rel_err = float(w4_rel_act_errors[op_name])
+                    if rel_err >= w4_rel_act_err_threshold:
+                        reasons.append(f"w4_act_err={rel_err:.4f}")
             if l_idx in (0, cfg.enc_layers - 2, cfg.enc_layers - 1):
                 reasons.append("boundary")
             if not reasons:
